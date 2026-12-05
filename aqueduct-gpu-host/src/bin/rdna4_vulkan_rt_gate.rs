@@ -2009,6 +2009,8 @@ mod tests {
                 allow_descriptor_indexing: true,
                 allow_shader_i64_f16: true,
                 allow_msaa_4x: true,
+                allow_i8_i16_dot: true,
+                allow_terminate_invocation: true,
             },
         )
         .expect("shader_validator rejected gate SPIR-V");

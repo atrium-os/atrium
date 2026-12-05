@@ -380,3 +380,71 @@ fn arrayed_non_2d_image_and_malformed_arrayed_operand_fail_closed() {
         .flat_map(|blk| blk.insts.iter())
         .any(|i| matches!(i.result.as_ref().map(|v| &v.ty), Some(Type::Image(ImageDimensionality::Dim2DArray)))));
 }
+
+#[test]
+fn workgroup_array_respects_array_stride() {
+    let mut b = Builder::new();
+    b.capability(Capability::Shader);
+    b.capability(Capability::Int8);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b.type_void();
+    let u8_t = b.type_int(8, 0);
+    let u32_t = b.type_int(32, 0);
+    let len4 = b.constant_bit32(u32_t, 4);
+    let arr_t = b.type_array(u8_t, len4);
+    b.decorate(arr_t, Decoration::ArrayStride, [Operand::LiteralBit32(4)]);
+    let ptr_arr = b.type_pointer(None, StorageClass::Workgroup, arr_t);
+    let wg0 = b.variable(ptr_arr, None, StorageClass::Workgroup, None);
+    let wg1 = b.variable(ptr_arr, None, StorageClass::Workgroup, None);
+
+    let ptr_u8 = b.type_pointer(None, StorageClass::Workgroup, u8_t);
+    let c0 = b.constant_bit32(u32_t, 0);
+    let fn_t = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let elem0 = b.access_chain(ptr_u8, None, wg0, [c0]).unwrap();
+    let elem1 = b.access_chain(ptr_u8, None, wg1, [c0]).unwrap();
+    let _l0 = b.load(u8_t, None, elem0, None, []).unwrap();
+    let _l1 = b.load(u8_t, None, elem1, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute, f, "main", [wg0, wg1]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [1u32, 1, 1]);
+
+    let ir = translate(&assemble_bytes(&b.module())).unwrap();
+    let mut offs: Vec<u32> = ir.functions[0].workgroup_var_offset.values().copied().collect();
+    offs.sort_unstable();
+    // Each u8[4] with ArrayStride=4 occupies 16 bytes -> offsets [0, 16], total 32 bytes.
+    assert_eq!(offs, vec![0, 16]);
+    assert_eq!(ir.functions[0].workgroup_size, 32);
+}
+
+#[test]
+fn bitcast_with_bool_rejected() {
+    for i_to_bool in [true, false] {
+        let mut b = Builder::new();
+        b.capability(Capability::Shader);
+        b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+        let void = b.type_void();
+        let bool_t = b.type_bool();
+        let i32_t = b.type_int(32, 1);
+        let c_true = b.constant_true(bool_t);
+        let c_1 = b.constant_bit32(i32_t, 1);
+        let fn_t = b.type_function(void, []);
+        let f = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+        b.begin_block(None).unwrap();
+        if i_to_bool {
+            let _ = b.bitcast(bool_t, None, c_1).unwrap();
+        } else {
+            let _ = b.bitcast(i32_t, None, c_true).unwrap();
+        }
+        b.ret().unwrap();
+        b.end_function().unwrap();
+        b.entry_point(ExecutionModel::GLCompute, f, "main", []);
+        b.execution_mode(f, ExecutionMode::LocalSize, [1u32, 1, 1]);
+
+        let err = translate(&assemble_bytes(&b.module()))
+            .expect_err("OpBitcast with Bool must be rejected");
+        assert!(matches!(err, FrontendError::Unsupported(_)), "got {err:?}");
+    }
+}

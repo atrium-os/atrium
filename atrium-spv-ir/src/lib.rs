@@ -104,6 +104,14 @@ pub enum Type {
     Void,
     /// 0/1 with i32 backing per constraint B4.
     Bool,
+    /// Signed 8-bit integer.
+    I8,
+    /// Unsigned 8-bit integer.
+    U8,
+    /// Signed 16-bit integer.
+    I16,
+    /// Unsigned 16-bit integer.
+    U16,
     /// Signed 32-bit integer.
     I32,
     /// Unsigned 32-bit integer.
@@ -153,6 +161,14 @@ pub enum VecElement {
     F32,
     /// 64-bit float lane (rare; backends may reject).
     F64,
+    /// Signed 8-bit integer lane.
+    I8,
+    /// Unsigned 8-bit integer lane.
+    U8,
+    /// Signed 16-bit integer lane.
+    I16,
+    /// Unsigned 16-bit integer lane.
+    U16,
     /// Signed 32-bit integer lane.
     I32,
     /// Unsigned 32-bit integer lane.
@@ -477,6 +493,19 @@ pub enum Op {
     },
     /// Dot product of two vectors (sum of per-lane products).
     Dot(Value, Value),
+    /// Integer dot product (`OpSDot`, `OpUDot`, `OpSUDot`, and `*AccSat`).
+    IntDot {
+        /// Signedness of inputs (and saturation mode when `acc` is `Some`).
+        kind: IntDotKind,
+        /// First input (vector of ints, or packed 4x8-bit i32/u32 when `packed`).
+        a: Value,
+        /// Second input (vector of ints, or packed 4x8-bit i32/u32 when `packed`).
+        b: Value,
+        /// Optional accumulator for saturating `*AccSat` forms.
+        acc: Option<Value>,
+        /// True when inputs are packed 4x8-bit integers in 32-bit scalars.
+        packed: bool,
+    },
 
     // ── Memory ─────────────────────────────────────────────────
 
@@ -1462,6 +1491,11 @@ impl Op {
             }
             ConstVec(elems) => for e in elems { out.push(e.id); },
             Phi(arms) => for arm in arms { out.push(arm.value.id); },
+            IntDot { a, b, acc, .. } => {
+                out.push(a.id);
+                out.push(b.id);
+                if let Some(c) = acc { out.push(c.id); }
+            }
         }
     }
 }
@@ -1529,9 +1563,28 @@ fn fuse_fma_block(block: &mut Block, uses: &HashMap<ValueId, u32>) {
     });
 }
 
+/// Signedness mode for integer dot product (`SPV_KHR_integer_dot_product`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IntDotKind {
+    /// Both inputs interpreted as signed (`OpSDot` / `OpSDotAccSat`).
+    Signed,
+    /// Both inputs interpreted as unsigned (`OpUDot` / `OpUDotAccSat`).
+    Unsigned,
+    /// First input signed, second input unsigned (`OpSUDot` / `OpSUDotAccSat`).
+    SignedUnsigned,
+}
+
 /// Width + signedness for integer constants and conversions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntKind {
+    /// Signed 8-bit.
+    I8,
+    /// Unsigned 8-bit.
+    U8,
+    /// Signed 16-bit.
+    I16,
+    /// Unsigned 16-bit.
+    U16,
     /// Signed 32-bit.
     I32,
     /// Unsigned 32-bit.

@@ -40,6 +40,10 @@ pub struct ValueId(pub u32);
 pub enum Scalar {
     /// One bit per invocation.
     Bool,
+    /// 8-bit integer; signedness lives in the ops.
+    I8,
+    /// 16-bit integer; signedness lives in the ops.
+    I16,
     /// 32-bit integer; signedness lives in the ops.
     I32,
     /// 64-bit integer; signedness lives in the ops.
@@ -54,9 +58,10 @@ impl Scalar {
     /// Size of one scalar in memory, in bytes (`bool` is stored as 4 bytes).
     pub fn bytes(self) -> u32 {
         match self {
+            Scalar::I8 => 1,
+            Scalar::I16 | Scalar::F16 => 2,
             Scalar::Bool | Scalar::I32 | Scalar::F32 => 4,
             Scalar::I64 => 8,
-            Scalar::F16 => 2,
         }
     }
 }
@@ -73,6 +78,10 @@ pub enum Ty {
 impl Ty {
     /// `bool`.
     pub const BOOL: Ty = Ty::S(Scalar::Bool);
+    /// `i8`.
+    pub const I8: Ty = Ty::S(Scalar::I8);
+    /// `i16`.
+    pub const I16: Ty = Ty::S(Scalar::I16);
     /// `i32`.
     pub const I32: Ty = Ty::S(Scalar::I32);
     /// `i64`.
@@ -256,6 +265,23 @@ pub enum ConvOp {
     F16ToF32,
     /// Narrow `f32` → `f16`.
     F32ToF16,
+    /// Sign-extend narrower integer to wider integer (`i8`/`i16`/`i32` → `i16`/`i32`/`i64`).
+    SExt,
+    /// Zero-extend narrower integer to wider integer (`i8`/`i16`/`i32` → `i16`/`i32`/`i64`).
+    ZExt,
+    /// Truncate wider integer to narrower integer (`i64`/`i32`/`i16` → `i32`/`i16`/`i8`).
+    Trunc,
+}
+
+/// Signedness mode for [`Op::IntDot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IntDotKind {
+    /// Both inputs signed (`OpSDot` / `OpSDotAccSat`).
+    Signed,
+    /// Both inputs unsigned (`OpUDot` / `OpUDotAccSat`).
+    Unsigned,
+    /// First input signed, second input unsigned (`OpSUDot` / `OpSUDotAccSat`).
+    SignedUnsigned,
 }
 
 /// Atomic read-modify-write ops.
@@ -671,6 +697,19 @@ pub enum Op {
     Un(UnOp, ValueId),
     /// Binary op.
     Bin(BinOp, ValueId, ValueId),
+    /// Integer dot product (`SPV_KHR_integer_dot_product`).
+    IntDot {
+        /// Signedness / saturation mode.
+        kind: IntDotKind,
+        /// First input (vector or packed 4x8-bit 32-bit int).
+        a: ValueId,
+        /// Second input (vector or packed 4x8-bit 32-bit int).
+        b: ValueId,
+        /// Optional accumulator for saturating `*AccSat`.
+        acc: Option<ValueId>,
+        /// True when `a` and `b` are packed 4x8-bit 32-bit integers.
+        packed: bool,
+    },
     /// Fused multiply-add `a * b + c` (f32).
     Fma(ValueId, ValueId, ValueId),
     /// Comparison.
@@ -1069,6 +1108,11 @@ impl Op {
                 v
             }
             Op::Fma(a, b, c) | Op::Select(a, b, c) | Op::AtomicCompareExchange(_, a, b, c) => vec![*a, *b, *c],
+            Op::IntDot { a, b, acc, .. } => {
+                let mut v = vec![*a, *b];
+                v.extend(acc);
+                v
+            }
             Op::RayQueryInitialize { ray_flags, cull_mask, origin, t_min, direction, t_max, .. } => {
                 vec![*ray_flags, *cull_mask, *origin, *t_min, *direction, *t_max]
             }
@@ -1159,6 +1203,11 @@ impl Op {
                 v
             }
             Op::Fma(a, b, c) | Op::Select(a, b, c) | Op::AtomicCompareExchange(_, a, b, c) => vec![a, b, c],
+            Op::IntDot { a, b, acc, .. } => {
+                let mut v = vec![a, b];
+                v.extend(acc.iter_mut());
+                v
+            }
             Op::RayQueryInitialize { ray_flags, cull_mask, origin, t_min, direction, t_max, .. } => {
                 vec![ray_flags, cull_mask, origin, t_min, direction, t_max]
             }
@@ -1204,7 +1253,8 @@ impl Op {
     /// True for ops without side effects, which may be removed when unused
     /// or merged when identical.
     pub fn is_pure(&self) -> bool {
-        matches!(self, Op::Const(_) | Op::ConstI64(_) | Op::Un(..) | Op::Bin(..) | Op::Fma(..) | Op::Cmp(..) | Op::Select(..)
+        matches!(self, Op::Const(_) | Op::ConstI64(_) | Op::Un(..) | Op::Bin(..) | Op::IntDot { .. }
+            | Op::Fma(..) | Op::Cmp(..) | Op::Select(..)
             | Op::Conv(..) | Op::Bitcast(_) | Op::Construct(_) | Op::Extract(..) | Op::Builtin(_) | Op::ImageQuerySize { .. })
     }
 }
@@ -1395,6 +1445,8 @@ impl fmt::Display for Ty {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let s = |s: Scalar| match s {
             Scalar::Bool => "bool",
+            Scalar::I8 => "i8",
+            Scalar::I16 => "i16",
             Scalar::I32 => "i32",
             Scalar::I64 => "i64",
             Scalar::F16 => "f16",
@@ -1430,6 +1482,9 @@ impl Function {
                         Op::ConstI64(b) => format!("const_i64 {b:#x}"),
                         Op::Un(o, a) => format!("{o:?} {a}"),
                         Op::Bin(o, a, b) => format!("{o:?} {a}, {b}"),
+                        Op::IntDot { kind, a, b, acc, packed } => {
+                            format!("int_dot.{kind:?} packed={packed} {a}, {b}, acc={acc:?}")
+                        }
                         Op::Fma(a, b, c) => format!("fma {a}, {b}, {c}"),
                         Op::Cmp(o, a, b) => format!("cmp.{o:?} {a}, {b}"),
                         Op::Select(c, a, b) => format!("select {c}, {a}, {b}"),

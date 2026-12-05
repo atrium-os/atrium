@@ -362,7 +362,7 @@ fn u64_lane(v: u64) -> Lane {
 }
 
 /// Evaluate a 64-bit integer scalar op (`Un`, `Bin`, `Conv`).
-pub(crate) fn eval64(op: &Op, x: &[Lane]) -> Option<u64> {
+pub(crate) fn eval64_typed(op: &Op, x: &[Lane], src_ty: Ty) -> Option<u64> {
     match op {
         Op::Un(o, _) => {
             let a = lane_u64(x[0]);
@@ -393,13 +393,38 @@ pub(crate) fn eval64(op: &Op, x: &[Lane]) -> Option<u64> {
         }
         Op::Conv(ConvOp::I32ToI64S, _) => Some((x[0][0] as i32 as i64) as u64),
         Op::Conv(ConvOp::I32ToI64U, _) => Some(x[0][0] as u64),
+        Op::Conv(ConvOp::SExt, _) => Some(match src_ty {
+            Ty::I8 => (x[0][0] as u8 as i8 as i64) as u64,
+            Ty::I16 => (x[0][0] as u16 as i16 as i64) as u64,
+            Ty::I32 => (x[0][0] as i32 as i64) as u64,
+            _ => lane_u64(x[0]),
+        }),
+        Op::Conv(ConvOp::ZExt, _) => Some(match src_ty {
+            Ty::I8 => (x[0][0] & 0xff) as u64,
+            Ty::I16 => (x[0][0] & 0xffff) as u64,
+            Ty::I32 => x[0][0] as u64,
+            _ => lane_u64(x[0]),
+        }),
         _ => None,
     }
 }
 
-/// Evaluate a 32-bit/bool result op whose operands include `i64` (e.g. 64-bit Cmp, `I64ToI32`).
-pub(crate) fn eval_mixed32(op: &Op, x: &[Lane]) -> Option<u32> {
+/// Evaluate a 32-bit/sub-32-bit/bool result op whose operands include `i64` (e.g. 64-bit Cmp, `I64ToI32`, `Trunc`, or `i8/i16/i32` shifted by `i64`).
+pub(crate) fn eval_mixed32_typed(op: &Op, x: &[Lane], dst_ty: Ty) -> Option<u32> {
     match op {
+        Op::Bin(o @ (BinOp::Shl | BinOp::LShr | BinOp::AShr), _, _) => {
+            let m = int_mask(dst_ty);
+            let sm = shift_mask(dst_ty);
+            let a = x[0][0];
+            let sh = x[1][0] & sm;
+            let r = match o {
+                BinOp::Shl => a.wrapping_shl(sh) & m,
+                BinOp::LShr => (a & m).wrapping_shr(sh),
+                BinOp::AShr => ((sext_i32(a, dst_ty).wrapping_shr(sh)) as u32) & m,
+                _ => unreachable!(),
+            };
+            Some(r)
+        }
         Op::Cmp(o, _, _) => {
             let (a, c) = (lane_u64(x[0]), lane_u64(x[1]));
             let r = match o {
@@ -414,21 +439,156 @@ pub(crate) fn eval_mixed32(op: &Op, x: &[Lane]) -> Option<u32> {
             Some(r as u32)
         }
         Op::Conv(ConvOp::I64ToI32, _) => Some(x[0][0]),
+        Op::Conv(ConvOp::Trunc, _) => Some(x[0][0] & int_mask(dst_ty)),
         _ => None,
     }
 }
 
+fn int_mask(ty: Ty) -> u32 {
+    match ty {
+        Ty::I8 => 0xff,
+        Ty::I16 => 0xffff,
+        _ => 0xffff_ffff,
+    }
+}
+
+fn sext_i32(bits: u32, ty: Ty) -> i32 {
+    match ty {
+        Ty::I8 => bits as u8 as i8 as i32,
+        Ty::I16 => bits as u16 as i16 as i32,
+        _ => bits as i32,
+    }
+}
+
+fn shift_mask(ty: Ty) -> u32 {
+    match ty {
+        Ty::I8 => 7,
+        Ty::I16 => 15,
+        _ => 31,
+    }
+}
+
+pub(crate) fn eval_int_dot(
+    kind: IntDotKind,
+    packed: bool,
+    a_ty: Ty,
+    res_ty: Ty,
+    a: Lane,
+    b: Lane,
+    acc: Option<Lane>,
+) -> Lane {
+    let mut dot: i128 = 0;
+    if packed {
+        for k in 0..4 {
+            let ba = ((a[0] >> (8 * k)) & 0xff) as u8;
+            let bb = ((b[0] >> (8 * k)) & 0xff) as u8;
+            let pa = match kind {
+                IntDotKind::Signed | IntDotKind::SignedUnsigned => ba as i8 as i128,
+                IntDotKind::Unsigned => ba as i128,
+            };
+            let pb = match kind {
+                IntDotKind::Signed => bb as i8 as i128,
+                IntDotKind::Unsigned | IntDotKind::SignedUnsigned => bb as i128,
+            };
+            dot += pa * pb;
+        }
+    } else {
+        let s = a_ty.scalar();
+        let n = a_ty.comps();
+        for k in 0..n {
+            let va = a[k];
+            let vb = b[k];
+            let pa = match (kind, s) {
+                (IntDotKind::Unsigned, Scalar::I8) => (va & 0xff) as i128,
+                (IntDotKind::Unsigned, Scalar::I16) => (va & 0xffff) as i128,
+                (IntDotKind::Unsigned, _) => va as i128,
+                (_, Scalar::I8) => va as u8 as i8 as i128,
+                (_, Scalar::I16) => va as u16 as i16 as i128,
+                (_, _) => va as i32 as i128,
+            };
+            let pb = match (kind, s) {
+                (IntDotKind::Signed, Scalar::I8) => vb as u8 as i8 as i128,
+                (IntDotKind::Signed, Scalar::I16) => vb as u16 as i16 as i128,
+                (IntDotKind::Signed, _) => vb as i32 as i128,
+                (_, Scalar::I8) => (vb & 0xff) as i128,
+                (_, Scalar::I16) => (vb & 0xffff) as i128,
+                (_, _) => vb as i128,
+            };
+            dot += pa * pb;
+        }
+    }
+    let val: i128 = if let Some(acc_lane) = acc {
+        let acc_v: i128 = match (kind, res_ty) {
+            (IntDotKind::Unsigned, Ty::I8) => (acc_lane[0] & 0xff) as i128,
+            (IntDotKind::Unsigned, Ty::I16) => (acc_lane[0] & 0xffff) as i128,
+            (IntDotKind::Unsigned, Ty::I32) => acc_lane[0] as i128,
+            (IntDotKind::Unsigned, Ty::I64) => lane_u64(acc_lane) as i128,
+            (_, Ty::I8) => acc_lane[0] as u8 as i8 as i128,
+            (_, Ty::I16) => acc_lane[0] as u16 as i16 as i128,
+            (_, Ty::I32) => acc_lane[0] as i32 as i128,
+            (_, Ty::I64) => lane_u64(acc_lane) as i64 as i128,
+            _ => unreachable!(),
+        };
+        let sum = dot + acc_v;
+        match (kind, res_ty) {
+            (IntDotKind::Unsigned, Ty::I8) => sum.clamp(0, u8::MAX as i128),
+            (IntDotKind::Unsigned, Ty::I16) => sum.clamp(0, u16::MAX as i128),
+            (IntDotKind::Unsigned, Ty::I32) => sum.clamp(0, u32::MAX as i128),
+            (IntDotKind::Unsigned, Ty::I64) => sum.clamp(0, u64::MAX as i128),
+            (_, Ty::I8) => sum.clamp(i8::MIN as i128, i8::MAX as i128),
+            (_, Ty::I16) => sum.clamp(i16::MIN as i128, i16::MAX as i128),
+            (_, Ty::I32) => sum.clamp(i32::MIN as i128, i32::MAX as i128),
+            (_, Ty::I64) => sum.clamp(i64::MIN as i128, i64::MAX as i128),
+            _ => unreachable!(),
+        }
+    } else {
+        dot
+    };
+    match res_ty {
+        Ty::I8 => [(val as u8) as u32, 0, 0, 0],
+        Ty::I16 => [(val as u16) as u32, 0, 0, 0],
+        Ty::I32 => [val as u32, 0, 0, 0],
+        Ty::I64 => u64_lane(val as u64),
+        _ => unreachable!(),
+    }
+}
+
+fn bitcast_lane(src: Lane, src_ty: Ty, dst_ty: Ty) -> Lane {
+    if src_ty.comps() == dst_ty.comps() && src_ty.scalar().bytes() == dst_ty.scalar().bytes() {
+        return src;
+    }
+    let mut bytes = [0u8; 16];
+    let sb = src_ty.scalar().bytes() as usize;
+    for i in 0..src_ty.comps() {
+        let v: u64 = if sb == 8 { lane_u64(src) } else { src[i] as u64 };
+        let le = v.to_le_bytes();
+        bytes[i * sb..(i + 1) * sb].copy_from_slice(&le[..sb]);
+    }
+    let db = dst_ty.scalar().bytes() as usize;
+    if db == 8 {
+        return u64_lane(u64::from_le_bytes(bytes[..8].try_into().unwrap()));
+    }
+    let mut out = [0u32; 4];
+    for i in 0..dst_ty.comps() {
+        let mut buf = [0u8; 4];
+        buf[..db].copy_from_slice(&bytes[i * db..(i + 1) * db]);
+        out[i] = u32::from_le_bytes(buf);
+    }
+    out
+}
 
 /// Evaluate a scalar arithmetic op (`Un`, `Bin`, `Fma`, `Cmp`, `Conv`) on
-/// operand bits `x`. `is_bool` says the result type is `bool`. Shared by the
-/// interpreter and constant folding so the two can never disagree.
-pub(crate) fn eval(op: &Op, x: &[u32], is_bool: bool) -> Option<u32> {
+/// operand bits `x`. `src_ty` and `dst_ty` give operand / result scalar widths.
+/// Shared by the interpreter and constant folding so the two can never disagree.
+pub(crate) fn eval(op: &Op, x: &[u32], src_ty: Ty, dst_ty: Ty) -> Option<u32> {
+    let is_bool = dst_ty == Ty::BOOL;
+    let m = int_mask(dst_ty);
     let r: Option<Lane> = match op {
                 Op::Un(o, _) => {
                     let a = x[0];
                     let r = match o {
-                        UnOp::INeg => a.wrapping_neg(),
-                        UnOp::Not => if is_bool { (a == 0) as u32 } else { !a },
+                        UnOp::INeg => a.wrapping_neg() & m,
+                        UnOp::Not => if is_bool { (a == 0) as u32 } else { (!a) & m },
                         UnOp::FNeg => a ^ 0x8000_0000,
                         UnOp::FAbs => a & 0x7fff_ffff,
                         UnOp::FSqrt => b(f(a).sqrt()),
@@ -442,20 +602,33 @@ pub(crate) fn eval(op: &Op, x: &[u32], is_bool: bool) -> Option<u32> {
                 }
                 Op::Bin(o, _, _) => {
                     let (a, c) = (x[0], x[1]);
+                    let sm = shift_mask(dst_ty);
                     let r = match o {
-                        BinOp::IAdd => a.wrapping_add(c),
-                        BinOp::ISub => a.wrapping_sub(c),
-                        BinOp::IMul => a.wrapping_mul(c),
-                        BinOp::UDiv => if c == 0 { u32::MAX } else { a / c },
-                        BinOp::SDiv => if c == 0 { u32::MAX } else { (a as i32).wrapping_div(c as i32) as u32 },
-                        BinOp::UMod => if c == 0 { u32::MAX } else { a % c },
-                        BinOp::SRem => if c == 0 { u32::MAX } else { (a as i32).wrapping_rem(c as i32) as u32 },
-                        BinOp::And => a & c,
-                        BinOp::Or => a | c,
-                        BinOp::Xor => a ^ c,
-                        BinOp::Shl => a << (c & 31),
-                        BinOp::LShr => a >> (c & 31),
-                        BinOp::AShr => ((a as i32) >> (c & 31)) as u32,
+                        BinOp::IAdd => a.wrapping_add(c) & m,
+                        BinOp::ISub => a.wrapping_sub(c) & m,
+                        BinOp::IMul => a.wrapping_mul(c) & m,
+                        BinOp::UDiv => {
+                            let (ua, uc) = (a & m, c & m);
+                            if uc == 0 { m } else { ua / uc }
+                        }
+                        BinOp::SDiv => {
+                            let (sa, sc) = (sext_i32(a, dst_ty), sext_i32(c, dst_ty));
+                            if sc == 0 { m } else { (sa.wrapping_div(sc) as u32) & m }
+                        }
+                        BinOp::UMod => {
+                            let (ua, uc) = (a & m, c & m);
+                            if uc == 0 { m } else { ua % uc }
+                        }
+                        BinOp::SRem => {
+                            let (sa, sc) = (sext_i32(a, dst_ty), sext_i32(c, dst_ty));
+                            if sc == 0 { m } else { (sa.wrapping_rem(sc) as u32) & m }
+                        }
+                        BinOp::And => (a & c) & m,
+                        BinOp::Or => (a | c) & m,
+                        BinOp::Xor => (a ^ c) & m,
+                        BinOp::Shl => a.wrapping_shl(c & sm) & m,
+                        BinOp::LShr => (a & m).wrapping_shr(c & sm),
+                        BinOp::AShr => ((sext_i32(a, dst_ty).wrapping_shr(c & sm)) as u32) & m,
                         BinOp::FAdd => b(f(a) + f(c)),
                         BinOp::FSub => b(f(a) - f(c)),
                         BinOp::FMul => b(f(a) * f(c)),
@@ -468,15 +641,16 @@ pub(crate) fn eval(op: &Op, x: &[u32], is_bool: bool) -> Option<u32> {
                 Op::Fma(..) => Some([b(f(x[0]).mul_add(f(x[1]), f(x[2]))), 0, 0, 0]),
                 Op::Cmp(o, _, _) => {
                     let (a, c) = (x[0], x[1]);
+                    let sm_src = int_mask(src_ty);
                     let (x, y) = (f(a), f(c));
                     let un = x.is_nan() || y.is_nan();
                     let r = match o {
-                        CmpOp::IEq => a == c,
-                        CmpOp::INe => a != c,
-                        CmpOp::ULt => a < c,
-                        CmpOp::ULe => a <= c,
-                        CmpOp::SLt => (a as i32) < (c as i32),
-                        CmpOp::SLe => (a as i32) <= (c as i32),
+                        CmpOp::IEq => (a & sm_src) == (c & sm_src),
+                        CmpOp::INe => (a & sm_src) != (c & sm_src),
+                        CmpOp::ULt => (a & sm_src) < (c & sm_src),
+                        CmpOp::ULe => (a & sm_src) <= (c & sm_src),
+                        CmpOp::SLt => sext_i32(a, src_ty) < sext_i32(c, src_ty),
+                        CmpOp::SLe => sext_i32(a, src_ty) <= sext_i32(c, src_ty),
                         CmpOp::FOEq => x == y,
                         CmpOp::FONe => !un && x != y,
                         CmpOp::FOLt => x < y,
@@ -488,7 +662,7 @@ pub(crate) fn eval(op: &Op, x: &[u32], is_bool: bool) -> Option<u32> {
                     };
                     Some([r as u32, 0, 0, 0])
                 }
-                                Op::Conv(o, _) => {
+                Op::Conv(o, _) => {
                     let a = x[0];
                     let r = match o {
                         ConvOp::SToF => b(a as i32 as f32),
@@ -498,6 +672,9 @@ pub(crate) fn eval(op: &Op, x: &[u32], is_bool: bool) -> Option<u32> {
                         ConvOp::BoolToI => (a != 0) as u32,
                         ConvOp::F16ToF32 => b(f16_bits_to_f32(a as u16)),
                         ConvOp::F32ToF16 => f32_to_f16_bits(f(a)) as u32,
+                        ConvOp::SExt => (sext_i32(a, src_ty) as u32) & m,
+                        ConvOp::ZExt => (a & int_mask(src_ty)) & m,
+                        ConvOp::Trunc => a & m,
                         ConvOp::I32ToI64S | ConvOp::I32ToI64U | ConvOp::I64ToI32 => return None,
                     };
                     Some([r, 0, 0, 0])
@@ -550,27 +727,48 @@ impl<'a> Wg<'a> {
     }
 
     fn load_ty(&mut self, s: Space, off: u32, ty: Ty, l: usize) -> Result<Lane, InterpError> {
-        if ty == Ty::F16 {
+        let elem_bytes = ty.scalar().bytes();
+        if elem_bytes < 4 {
+            let comps = ty.comps();
+            let total = elem_bytes as usize * comps;
             let m = self.mem(s, l)?;
-            let end = off as usize + 2;
-            if off % 2 != 0 || end > m.len() {
-                return err(format!("load of 2 bytes at {off} out of range in {s:?} (size {})", m.len()));
+            let end = off as usize + total;
+            if (elem_bytes == 2 && off % 2 != 0) || end > m.len() {
+                return err(format!("load of {total} bytes at {off} out of range in {s:?} (size {})", m.len()));
             }
-            let h = u16::from_le_bytes(m[off as usize..end].try_into().unwrap());
-            return Ok([h as u32, 0, 0, 0]);
+            let mut out = [0u32; 4];
+            for i in 0..comps {
+                let o = off as usize + i * elem_bytes as usize;
+                out[i] = if elem_bytes == 1 {
+                    m[o] as u32
+                } else {
+                    u16::from_le_bytes(m[o..o + 2].try_into().unwrap()) as u32
+                };
+            }
+            return Ok(out);
         }
         let words = (ty.bytes() / 4) as usize;
         self.load(s, off, words, l)
     }
 
     fn store_ty(&mut self, s: Space, off: u32, ty: Ty, x: Lane, l: usize) -> Result<(), InterpError> {
-        if ty == Ty::F16 {
+        let elem_bytes = ty.scalar().bytes();
+        if elem_bytes < 4 {
+            let comps = ty.comps();
+            let total = elem_bytes as usize * comps;
             let m = self.mem(s, l)?;
-            let end = off as usize + 2;
-            if off % 2 != 0 || end > m.len() {
-                return err(format!("store of 2 bytes at {off} out of range in {s:?} (size {})", m.len()));
+            let end = off as usize + total;
+            if (elem_bytes == 2 && off % 2 != 0) || end > m.len() {
+                return err(format!("store of {total} bytes at {off} out of range in {s:?} (size {})", m.len()));
             }
-            m[off as usize..end].copy_from_slice(&(x[0] as u16).to_le_bytes());
+            for i in 0..comps {
+                let o = off as usize + i * elem_bytes as usize;
+                if elem_bytes == 1 {
+                    m[o] = x[i] as u8;
+                } else {
+                    m[o..o + 2].copy_from_slice(&(x[i] as u16).to_le_bytes());
+                }
+            }
             return Ok(());
         }
         let words = (ty.bytes() / 4) as usize;
@@ -717,20 +915,28 @@ impl<'a> Wg<'a> {
                 Op::Un(..) | Op::Bin(..) | Op::Fma(..) | Op::Cmp(..) | Op::Conv(..) => {
                     let res_ty = fty.ty(inst.result.unwrap());
                     let ops = inst.op.operands();
+                    let src_ty = ops.first().map(|v| fty.ty(*v)).unwrap_or(res_ty);
                     if res_ty == Ty::I64 {
                         let lanes: Vec<Lane> = ops.iter().map(|v| self.get(*v, l)).collect();
-                        Some(u64_lane(eval64(&inst.op, &lanes).unwrap()))
+                        Some(u64_lane(eval64_typed(&inst.op, &lanes, src_ty).unwrap()))
                     } else if ops.iter().any(|v| fty.ty(*v) == Ty::I64) {
                         let lanes: Vec<Lane> = ops.iter().map(|v| self.get(*v, l)).collect();
-                        Some([eval_mixed32(&inst.op, &lanes).unwrap(), 0, 0, 0])
+                        Some([eval_mixed32_typed(&inst.op, &lanes, res_ty).unwrap(), 0, 0, 0])
                     } else {
                         let args: Vec<u32> = ops.iter().map(|v| s1(self, *v)).collect();
-                        let is_bool = res_ty == Ty::BOOL;
-                        Some([eval(&inst.op, &args, is_bool).unwrap(), 0, 0, 0])
+                        Some([eval(&inst.op, &args, src_ty, res_ty).unwrap(), 0, 0, 0])
                     }
                 }
+                Op::IntDot { kind, a, b, acc, packed } => {
+                    let res_ty = fty.ty(inst.result.unwrap());
+                    let a_ty = fty.ty(*a);
+                    let la = self.get(*a, l);
+                    let lb = self.get(*b, l);
+                    let lc = acc.map(|c| self.get(c, l));
+                    Some(eval_int_dot(*kind, *packed, a_ty, res_ty, la, lb, lc))
+                }
                 Op::Select(c, t, e) => Some(if s1(self, *c) != 0 { self.get(*t, l) } else { self.get(*e, l) }),
-                Op::Bitcast(a) => Some(self.get(*a, l)),
+                Op::Bitcast(a) => Some(bitcast_lane(self.get(*a, l), fty.ty(*a), fty.ty(inst.result.unwrap()))),
                 Op::Construct(v) => {
                     let mut x = [0; 4];
                     for (i, c) in v.iter().enumerate() {

@@ -210,7 +210,18 @@ pub fn translate_with_options(
                 | C::Int64Atomics
                 // 16-bit float & storage buffer 16-bit access (Float16 / StorageBuffer16BitAccess).
                 | C::Float16
-                | C::StorageBuffer16BitAccess);
+                | C::StorageBuffer16BitAccess
+                // 8-bit / 16-bit integers & 8/16-bit storage access.
+                | C::Int8
+                | C::Int16
+                | C::StorageBuffer8BitAccess
+                | C::UniformAndStorageBuffer8BitAccess
+                | C::UniformAndStorageBuffer16BitAccess
+                // Integer dot product (SPV_KHR_integer_dot_product).
+                | C::DotProduct
+                | C::DotProductInputAll
+                | C::DotProductInput4x8Bit
+                | C::DotProductInput4x8BitPacked);
             if !accepted {
                 return Err(FrontendError::Unsupported(format!(
                     "capability {cap:?} not supported in phase-1 v1",

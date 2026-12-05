@@ -820,7 +820,7 @@ fn wave7_resolve_image_hostile_truncated_and_overflow_wire_decode() {
         ResolveImageRegion, MAX_RESOLVE_REGIONS,
     };
 
-    assert_eq!(FrameOp::try_from(0x0068), Err(0x0068));
+    assert_eq!(FrameOp::try_from(0x006B), Err(0x006B));
 
     // ResolveImageRegion truncated / oversized.
     assert!(matches!(
@@ -928,5 +928,368 @@ fn wave7_resolve_image_hostile_truncated_and_overflow_wire_decode() {
     assert!(matches!(
         fb.push_resolve_image(&too_many_cmd),
         Err(FrameDecodeError::InvalidLength { length: 65, .. })
+    ));
+}
+
+#[test]
+fn wave8a_capability_bits_and_frame_ops_roundtrip() {
+    use aqueduct_gpu::{
+        ClearColorImageCmd, ClearDepthStencilImageCmd, DispatchBaseCmd, FrameBuilder,
+        FrameDecoder, FrameOp, ImageSubresourceRangeWire, SetBlendConstantsCmd, UpdateBufferCmd,
+        MAX_CLEAR_RANGES, MAX_UPDATE_BUFFER_BYTES,
+    };
+
+    assert_eq!(HandshakeResponse::CAPS_SHADER_I8_I16_DOT, 1 << 22);
+    assert_eq!(HandshakeResponse::CAPS_EXTENDED_CMDS, 1 << 23);
+
+    let hs = HandshakeResponse {
+        protocol_version: 1,
+        backend: BackendId::new(GpuVendor::Amd, 0x1201),
+        caps: HandshakeResponse::CAPS_SHADER_I8_I16_DOT
+            | HandshakeResponse::CAPS_EXTENDED_CMDS,
+        max_frame_bytes: 1 << 20,
+        max_fences_inflight: 32,
+    };
+    let hs_back: HandshakeResponse = roundtrip(&hs);
+    assert_eq!(hs_back.caps, hs.caps);
+
+    for (raw, expected) in [
+        (0x0052u16, FrameOp::DispatchBase),
+        (0x0068u16, FrameOp::ClearColorImage),
+        (0x0069u16, FrameOp::ClearDepthStencilImage),
+        (0x006Au16, FrameOp::UpdateBuffer),
+        (0x0088u16, FrameOp::SetBlendConstants),
+    ] {
+        assert_eq!(expected.as_u16(), raw);
+        assert_eq!(u16::from(expected), raw);
+        assert_eq!(FrameOp::from_u16(raw), Some(expected));
+        assert_eq!(FrameOp::try_from(raw), Ok(expected));
+        assert!(expected.valid_for_frame());
+    }
+
+    assert_eq!(MAX_CLEAR_RANGES, 32);
+    assert_eq!(MAX_UPDATE_BUFFER_BYTES, 65_536);
+    assert_eq!(DispatchBaseCmd::SIZE, 24);
+    assert_eq!(ImageSubresourceRangeWire::SIZE, 20);
+    assert_eq!(SetBlendConstantsCmd::SIZE, 16);
+
+    let dispatch_base = DispatchBaseCmd {
+        base_x: 1,
+        base_y: 2,
+        base_z: 3,
+        group_x: 4,
+        group_y: 5,
+        group_z: 6,
+    };
+    assert_eq!(dispatch_base.to_bytes().len(), 24);
+
+    let range = ImageSubresourceRangeWire {
+        aspect_mask: 1,
+        base_mip_level: 0,
+        level_count: 4,
+        base_array_layer: 1,
+        layer_count: 2,
+    };
+    assert_eq!(range.to_bytes().len(), 20);
+    assert_eq!(ImageSubresourceRangeWire::from_bytes(&range.to_bytes()).unwrap(), range);
+
+    let clear_color = ClearColorImageCmd {
+        image_id: 101,
+        clear_words: [0x3F80_0000, 0, 0, 0x3F80_0000],
+        ranges: vec![range; MAX_CLEAR_RANGES],
+    };
+    assert_eq!(clear_color.to_bytes().len(), 24 + MAX_CLEAR_RANGES * 20);
+
+    let clear_ds = ClearDepthStencilImageCmd {
+        image_id: 102,
+        depth: 0.5,
+        stencil: 0xAA,
+        aspect_mask: 0x06,
+        ranges: vec![range],
+    };
+    assert_eq!(clear_ds.to_bytes().len(), 20 + 20);
+
+    let update_buf = UpdateBufferCmd {
+        buffer_id: 202,
+        offset: 64,
+        data: vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04],
+    };
+    assert_eq!(update_buf.to_bytes().len(), 16 + 8);
+
+    let update_buf_max = UpdateBufferCmd {
+        buffer_id: 203,
+        offset: 0,
+        data: vec![0x5A; MAX_UPDATE_BUFFER_BYTES],
+    };
+    assert_eq!(update_buf_max.to_bytes().len(), 16 + MAX_UPDATE_BUFFER_BYTES);
+
+    let blend_consts = SetBlendConstantsCmd {
+        constants: [0.25, 0.5, 0.75, 1.0],
+    };
+    assert_eq!(blend_consts.to_bytes().len(), 16);
+
+    let mut fb = FrameBuilder::new(256 * 1024);
+    fb.push_dispatch_base(dispatch_base).unwrap();
+    fb.push_clear_color_image(&clear_color).unwrap();
+    fb.push_clear_depth_stencil_image(&clear_ds).unwrap();
+    fb.push_update_buffer(&update_buf).unwrap();
+    fb.push_update_buffer(&update_buf_max).unwrap();
+    fb.push_set_blend_constants(blend_consts).unwrap();
+
+    let buf = fb.into_buf();
+    let mut dec = FrameDecoder::new(&buf);
+
+    let (op, body) = dec.next().unwrap().unwrap();
+    assert_eq!(op, FrameOp::DispatchBase);
+    assert_eq!(DispatchBaseCmd::from_bytes(body).unwrap(), dispatch_base);
+
+    let (op, body) = dec.next().unwrap().unwrap();
+    assert_eq!(op, FrameOp::ClearColorImage);
+    assert_eq!(ClearColorImageCmd::from_bytes(body).unwrap(), clear_color);
+
+    let (op, body) = dec.next().unwrap().unwrap();
+    assert_eq!(op, FrameOp::ClearDepthStencilImage);
+    assert_eq!(ClearDepthStencilImageCmd::from_bytes(body).unwrap(), clear_ds);
+
+    let (op, body) = dec.next().unwrap().unwrap();
+    assert_eq!(op, FrameOp::UpdateBuffer);
+    assert_eq!(UpdateBufferCmd::from_bytes(body).unwrap(), update_buf);
+
+    let (op, body) = dec.next().unwrap().unwrap();
+    assert_eq!(op, FrameOp::UpdateBuffer);
+    assert_eq!(UpdateBufferCmd::from_bytes(body).unwrap(), update_buf_max);
+
+    let (op, body) = dec.next().unwrap().unwrap();
+    assert_eq!(op, FrameOp::SetBlendConstants);
+    assert_eq!(SetBlendConstantsCmd::from_bytes(body).unwrap(), blend_consts);
+
+    assert!(dec.next().unwrap().is_none());
+}
+
+#[test]
+fn wave8a_hostile_truncated_oversized_unaligned_and_nonfinite_decode() {
+    use aqueduct_gpu::{
+        ClearColorImageCmd, ClearDepthStencilImageCmd, DispatchBaseCmd, FrameBodyError,
+        FrameBuilder, FrameDecodeError, ImageSubresourceRangeWire, SetBlendConstantsCmd,
+        UpdateBufferCmd, MAX_CLEAR_RANGES, MAX_UPDATE_BUFFER_BYTES,
+    };
+
+    // Fixed-size structs reject truncated and oversized slices.
+    assert!(matches!(
+        DispatchBaseCmd::from_bytes(&[0u8; 23]),
+        Err(FrameBodyError::WrongLength { op: "DispatchBase", expected: 24, got: 23 })
+    ));
+    assert!(matches!(
+        DispatchBaseCmd::from_bytes(&[0u8; 25]),
+        Err(FrameBodyError::WrongLength { op: "DispatchBase", expected: 24, got: 25 })
+    ));
+    assert!(matches!(
+        ImageSubresourceRangeWire::from_bytes(&[0u8; 19]),
+        Err(FrameBodyError::WrongLength { op: "ImageSubresourceRangeWire", expected: 20, got: 19 })
+    ));
+    assert!(matches!(
+        ImageSubresourceRangeWire::from_bytes(&[0u8; 21]),
+        Err(FrameBodyError::WrongLength { op: "ImageSubresourceRangeWire", expected: 20, got: 21 })
+    ));
+    assert!(matches!(
+        SetBlendConstantsCmd::from_bytes(&[0u8; 15]),
+        Err(FrameBodyError::WrongLength { op: "SetBlendConstants", expected: 16, got: 15 })
+    ));
+    assert!(matches!(
+        SetBlendConstantsCmd::from_bytes(&[0u8; 17]),
+        Err(FrameBodyError::WrongLength { op: "SetBlendConstants", expected: 16, got: 17 })
+    ));
+
+    // ClearColorImage hostile cases: short header, zero ranges, > MAX_CLEAR_RANGES, u32::MAX, truncated, trailing.
+    assert!(matches!(
+        ClearColorImageCmd::from_bytes(&[0u8; 23]),
+        Err(FrameBodyError::WrongLength { op: "ClearColorImage", expected: 24, got: 23 })
+    ));
+    let mut cc_zero = [0u8; 24];
+    assert!(matches!(
+        ClearColorImageCmd::from_bytes(&cc_zero),
+        Err(FrameBodyError::CountZero { op: "ClearColorImage" })
+    ));
+    cc_zero[20..24].copy_from_slice(&((MAX_CLEAR_RANGES as u32) + 1).to_le_bytes());
+    assert!(matches!(
+        ClearColorImageCmd::from_bytes(&cc_zero),
+        Err(FrameBodyError::CountTooLarge { op: "ClearColorImage", count: 33, max: 32 })
+    ));
+    cc_zero[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        ClearColorImageCmd::from_bytes(&cc_zero),
+        Err(FrameBodyError::CountTooLarge { op: "ClearColorImage", max: 32, .. })
+    ));
+    let mut cc_short = vec![0u8; 24 + 19];
+    cc_short[20..24].copy_from_slice(&1u32.to_le_bytes());
+    assert!(matches!(
+        ClearColorImageCmd::from_bytes(&cc_short),
+        Err(FrameBodyError::WrongLength { op: "ClearColorImage", expected: 44, got: 43 })
+    ));
+    let mut cc_trailing = vec![0u8; 24 + 21];
+    cc_trailing[20..24].copy_from_slice(&1u32.to_le_bytes());
+    assert!(matches!(
+        ClearColorImageCmd::from_bytes(&cc_trailing),
+        Err(FrameBodyError::WrongLength { op: "ClearColorImage", expected: 44, got: 45 })
+    ));
+
+    // ClearDepthStencilImage hostile cases: short header, NaN/Inf depth, zero/oversized ranges, truncated/trailing.
+    assert!(matches!(
+        ClearDepthStencilImageCmd::from_bytes(&[0u8; 19]),
+        Err(FrameBodyError::WrongLength { op: "ClearDepthStencilImage", expected: 20, got: 19 })
+    ));
+    for bad_depth in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut cds_bad_float = vec![0u8; 20 + 20];
+        cds_bad_float[4..8].copy_from_slice(&bad_depth.to_le_bytes());
+        cds_bad_float[16..20].copy_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(
+            ClearDepthStencilImageCmd::from_bytes(&cds_bad_float),
+            Err(FrameBodyError::InvalidFloat { op: "ClearDepthStencilImage" })
+        ));
+    }
+    let mut cds_zero = [0u8; 20];
+    cds_zero[4..8].copy_from_slice(&1.0f32.to_le_bytes());
+    assert!(matches!(
+        ClearDepthStencilImageCmd::from_bytes(&cds_zero),
+        Err(FrameBodyError::CountZero { op: "ClearDepthStencilImage" })
+    ));
+    cds_zero[16..20].copy_from_slice(&((MAX_CLEAR_RANGES as u32) + 1).to_le_bytes());
+    assert!(matches!(
+        ClearDepthStencilImageCmd::from_bytes(&cds_zero),
+        Err(FrameBodyError::CountTooLarge { op: "ClearDepthStencilImage", count: 33, max: 32 })
+    ));
+    let mut cds_short = vec![0u8; 20 + 19];
+    cds_short[4..8].copy_from_slice(&1.0f32.to_le_bytes());
+    cds_short[16..20].copy_from_slice(&1u32.to_le_bytes());
+    assert!(matches!(
+        ClearDepthStencilImageCmd::from_bytes(&cds_short),
+        Err(FrameBodyError::WrongLength { op: "ClearDepthStencilImage", expected: 40, got: 39 })
+    ));
+    let mut cds_trailing = vec![0u8; 20 + 21];
+    cds_trailing[4..8].copy_from_slice(&1.0f32.to_le_bytes());
+    cds_trailing[16..20].copy_from_slice(&1u32.to_le_bytes());
+    assert!(matches!(
+        ClearDepthStencilImageCmd::from_bytes(&cds_trailing),
+        Err(FrameBodyError::WrongLength { op: "ClearDepthStencilImage", expected: 40, got: 41 })
+    ));
+
+    // UpdateBuffer hostile cases: short header, unaligned offset, empty data, unaligned size, > MAX, mismatch len.
+    assert!(matches!(
+        UpdateBufferCmd::from_bytes(&[0u8; 15]),
+        Err(FrameBodyError::WrongLength { op: "UpdateBuffer", expected: 16, got: 15 })
+    ));
+    let mut ub_bad_off = vec![0u8; 20];
+    ub_bad_off[4..12].copy_from_slice(&2u64.to_le_bytes());
+    ub_bad_off[12..16].copy_from_slice(&4u32.to_le_bytes());
+    assert!(matches!(
+        UpdateBufferCmd::from_bytes(&ub_bad_off),
+        Err(FrameBodyError::Unaligned { op: "UpdateBuffer", field: "offset", align: 4 })
+    ));
+    let ub_zero = [0u8; 16];
+    assert!(matches!(
+        UpdateBufferCmd::from_bytes(&ub_zero),
+        Err(FrameBodyError::CountZero { op: "UpdateBuffer" })
+    ));
+    let mut ub_over = [0u8; 16];
+    ub_over[12..16].copy_from_slice(&((MAX_UPDATE_BUFFER_BYTES as u32) + 4).to_le_bytes());
+    assert!(matches!(
+        UpdateBufferCmd::from_bytes(&ub_over),
+        Err(FrameBodyError::CountTooLarge { op: "UpdateBuffer", count: 65_540, max: 65_536 })
+    ));
+    let mut ub_unaligned_size = vec![0u8; 16 + 6];
+    ub_unaligned_size[12..16].copy_from_slice(&6u32.to_le_bytes());
+    assert!(matches!(
+        UpdateBufferCmd::from_bytes(&ub_unaligned_size),
+        Err(FrameBodyError::Unaligned { op: "UpdateBuffer", field: "size", align: 4 })
+    ));
+    let mut ub_truncated = vec![0u8; 16 + 4];
+    ub_truncated[12..16].copy_from_slice(&8u32.to_le_bytes());
+    assert!(matches!(
+        UpdateBufferCmd::from_bytes(&ub_truncated),
+        Err(FrameBodyError::WrongLength { op: "UpdateBuffer", expected: 24, got: 20 })
+    ));
+    let mut ub_trailing = vec![0u8; 16 + 9];
+    ub_trailing[12..16].copy_from_slice(&8u32.to_le_bytes());
+    assert!(matches!(
+        UpdateBufferCmd::from_bytes(&ub_trailing),
+        Err(FrameBodyError::WrongLength { op: "UpdateBuffer", expected: 24, got: 25 })
+    ));
+
+    // FrameBuilder push_* upfront rejections.
+    let mut fb = FrameBuilder::new(1 << 20);
+    let range = ImageSubresourceRangeWire {
+        aspect_mask: 1,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    assert!(matches!(
+        fb.push_clear_color_image(&ClearColorImageCmd {
+            image_id: 1,
+            clear_words: [0; 4],
+            ranges: vec![],
+        }),
+        Err(FrameDecodeError::InvalidLength { length: 0, .. })
+    ));
+    assert!(matches!(
+        fb.push_clear_color_image(&ClearColorImageCmd {
+            image_id: 1,
+            clear_words: [0; 4],
+            ranges: vec![range; MAX_CLEAR_RANGES + 1],
+        }),
+        Err(FrameDecodeError::InvalidLength { length: 33, .. })
+    ));
+    assert!(matches!(
+        fb.push_clear_depth_stencil_image(&ClearDepthStencilImageCmd {
+            image_id: 1,
+            depth: f32::NAN,
+            stencil: 0,
+            aspect_mask: 2,
+            ranges: vec![range],
+        }),
+        Err(FrameDecodeError::InvalidBody(_))
+    ));
+    assert!(matches!(
+        fb.push_clear_depth_stencil_image(&ClearDepthStencilImageCmd {
+            image_id: 1,
+            depth: 1.0,
+            stencil: 0,
+            aspect_mask: 2,
+            ranges: vec![],
+        }),
+        Err(FrameDecodeError::InvalidLength { length: 0, .. })
+    ));
+    assert!(matches!(
+        fb.push_update_buffer(&UpdateBufferCmd {
+            buffer_id: 1,
+            offset: 2,
+            data: vec![1, 2, 3, 4],
+        }),
+        Err(FrameDecodeError::InvalidBody(_))
+    ));
+    assert!(matches!(
+        fb.push_update_buffer(&UpdateBufferCmd {
+            buffer_id: 1,
+            offset: 0,
+            data: vec![],
+        }),
+        Err(FrameDecodeError::InvalidLength { length: 0, .. })
+    ));
+    assert!(matches!(
+        fb.push_update_buffer(&UpdateBufferCmd {
+            buffer_id: 1,
+            offset: 0,
+            data: vec![1, 2, 3],
+        }),
+        Err(FrameDecodeError::InvalidBody(_))
+    ));
+    assert!(matches!(
+        fb.push_update_buffer(&UpdateBufferCmd {
+            buffer_id: 1,
+            offset: 0,
+            data: vec![0; MAX_UPDATE_BUFFER_BYTES + 4],
+        }),
+        Err(FrameDecodeError::InvalidLength { length: 65_540, .. })
     ));
 }

@@ -116,6 +116,10 @@ impl TypeContext {
                 let width = read_lit(&inst.operands, 0)?;
                 let signed = read_lit(&inst.operands, 1)? != 0;
                 match (width, signed) {
+                    (8, false)  => Ok(Type::U8),
+                    (8, true)   => Ok(Type::I8),
+                    (16, false) => Ok(Type::U16),
+                    (16, true)  => Ok(Type::I16),
                     (32, false) => Ok(Type::U32),
                     (32, true)  => Ok(Type::I32),
                     (64, false) => Ok(Type::U64),
@@ -147,6 +151,10 @@ impl TypeContext {
                 let elem_kind = match elem {
                     Type::F32 => VecElement::F32,
                     Type::F64 => VecElement::F64,
+                    Type::I8  => VecElement::I8,
+                    Type::U8  => VecElement::U8,
+                    Type::I16 => VecElement::I16,
+                    Type::U16 => VecElement::U16,
                     Type::I32 => VecElement::I32,
                     Type::U32 => VecElement::U32,
                     // Arc 46: bvec<N> aliased to uvec<N>.

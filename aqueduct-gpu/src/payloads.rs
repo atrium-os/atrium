@@ -133,6 +133,12 @@ impl HandshakeResponse {
     pub const CAPS_TIMELINE_SEMAPHORE:    u64 = 1 << 20;
     /// Host supports 64-bit integer and 16-bit float shader operations (`shaderInt64`, `shaderFloat16`).
     pub const CAPS_SHADER_I64_F16:        u64 = 1 << 21;
+    /// Host supports 8-bit/16-bit shader integers, 8/16-bit storage access,
+    /// and `SPV_KHR_integer_dot_product`.
+    pub const CAPS_SHADER_I8_I16_DOT:     u64 = 1 << 22;
+    /// Host supports extended Wave 8A frame commands (`DispatchBase`, `ClearColorImage`,
+    /// `ClearDepthStencilImage`, `UpdateBuffer`, `SetBlendConstants`, and pipeline `LogicOp`).
+    pub const CAPS_EXTENDED_CMDS:         u64 = 1 << 23;
 }
 
 // ───── Memory regions ─────────────────────────────────────────────

@@ -446,6 +446,14 @@ pub enum Tier2BlendFactor {
     DstAlpha          = 8,
     /// `VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA`.
     OneMinusDstAlpha  = 9,
+    /// `VK_BLEND_FACTOR_CONSTANT_COLOR`.
+    ConstantColor          = 10,
+    /// `VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR`.
+    OneMinusConstantColor  = 11,
+    /// `VK_BLEND_FACTOR_CONSTANT_ALPHA`.
+    ConstantAlpha          = 12,
+    /// `VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA`.
+    OneMinusConstantAlpha  = 13,
 }
 
 /// Blend equation. R.5 v1 supports `Add` only.
@@ -454,6 +462,75 @@ pub enum Tier2BlendFactor {
 pub enum Tier2BlendOp {
     /// `VK_BLEND_OP_ADD`.
     Add = 0,
+}
+
+/// Logical framebuffer operation, mirror of Vulkan `VkLogicOp` (`0..=15`).
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Tier2LogicOp {
+    /// `VK_LOGIC_OP_CLEAR` (`0`, result = 0).
+    Clear        = 0,
+    /// `VK_LOGIC_OP_AND` (`1`, result = s & d).
+    And          = 1,
+    /// `VK_LOGIC_OP_AND_REVERSE` (`2`, result = s & !d).
+    AndReverse   = 2,
+    /// `VK_LOGIC_OP_COPY` (`3`, result = s).
+    #[default]
+    Copy         = 3,
+    /// `VK_LOGIC_OP_AND_INVERTED` (`4`, result = !s & d).
+    AndInverted  = 4,
+    /// `VK_LOGIC_OP_NO_OP` (`5`, result = d).
+    NoOp         = 5,
+    /// `VK_LOGIC_OP_XOR` (`6`, result = s ^ d).
+    Xor          = 6,
+    /// `VK_LOGIC_OP_OR` (`7`, result = s | d).
+    Or           = 7,
+    /// `VK_LOGIC_OP_NOR` (`8`, result = !(s | d)).
+    Nor          = 8,
+    /// `VK_LOGIC_OP_EQUIVALENT` (`9`, result = !(s ^ d)).
+    Equivalent   = 9,
+    /// `VK_LOGIC_OP_INVERT` (`10`, result = !d).
+    Invert       = 10,
+    /// `VK_LOGIC_OP_OR_REVERSE` (`11`, result = s | !d).
+    OrReverse    = 11,
+    /// `VK_LOGIC_OP_COPY_INVERTED` (`12`, result = !s).
+    CopyInverted = 12,
+    /// `VK_LOGIC_OP_OR_INVERTED` (`13`, result = !s | d).
+    OrInverted   = 13,
+    /// `VK_LOGIC_OP_NAND` (`14`, result = !(s & d)).
+    Nand         = 14,
+    /// `VK_LOGIC_OP_SET` (`15`, result = all 1s).
+    Set          = 15,
+}
+
+impl Tier2LogicOp {
+    /// Convert a Vulkan `VkLogicOp` integer (`0..=15`) into a [`Tier2LogicOp`].
+    pub const fn from_vk(v: u32) -> Option<Self> {
+        Some(match v {
+            0  => Self::Clear,
+            1  => Self::And,
+            2  => Self::AndReverse,
+            3  => Self::Copy,
+            4  => Self::AndInverted,
+            5  => Self::NoOp,
+            6  => Self::Xor,
+            7  => Self::Or,
+            8  => Self::Nor,
+            9  => Self::Equivalent,
+            10 => Self::Invert,
+            11 => Self::OrReverse,
+            12 => Self::CopyInverted,
+            13 => Self::OrInverted,
+            14 => Self::Nand,
+            15 => Self::Set,
+            _  => return None,
+        })
+    }
+
+    /// Return the Vulkan `VkLogicOp` integer value (`0..=15`).
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
 }
 
 /// Per-attachment colour-blend + write-mask state (mirror of
@@ -658,6 +735,21 @@ pub struct Tier2PipelineStateBlob {
     /// scan of the FS module.
     #[serde(default)]
     pub fs_writes_depth: bool,
+    /// Whether colour logic operations are enabled across the colour
+    /// attachments (`VkPipelineColorBlendStateCreateInfo::logicOpEnable`).
+    #[serde(default)]
+    pub logic_op_enable: bool,
+    /// Colour logic operation when `logic_op_enable` is true
+    /// (`VkPipelineColorBlendStateCreateInfo::logicOp`). Defaults to
+    /// [`Tier2LogicOp::Copy`].
+    #[serde(default)]
+    pub logic_op: Tier2LogicOp,
+    /// Static blend constant colour from
+    /// `VkPipelineColorBlendStateCreateInfo::blendConstants`.
+    /// Defaults to `[0.0; 4]` when `pColorBlendState` is null or on
+    /// blobs encoded before this field existed.
+    #[serde(default)]
+    pub blend_constants: [f32; 4],
 }
 
 fn default_sample_count() -> u32 { 1 }
@@ -809,5 +901,93 @@ mod tests {
         let bytes = postcard::to_allocvec(&blob).unwrap();
         let back: Tier2PipelineStateBlob = postcard::from_bytes(&bytes).unwrap();
         assert_eq!(back.raster.unwrap().polygon_mode, Tier2PolygonMode::Line);
+    }
+
+    #[test]
+    fn tier2_logic_op_all_variants_and_blob_roundtrip() {
+        assert_eq!(Tier2LogicOp::default(), Tier2LogicOp::Copy);
+        assert_eq!(Tier2LogicOp::from_vk(16), None);
+        assert_eq!(Tier2LogicOp::from_vk(u32::MAX), None);
+
+        let all = [
+            Tier2LogicOp::Clear,
+            Tier2LogicOp::And,
+            Tier2LogicOp::AndReverse,
+            Tier2LogicOp::Copy,
+            Tier2LogicOp::AndInverted,
+            Tier2LogicOp::NoOp,
+            Tier2LogicOp::Xor,
+            Tier2LogicOp::Or,
+            Tier2LogicOp::Nor,
+            Tier2LogicOp::Equivalent,
+            Tier2LogicOp::Invert,
+            Tier2LogicOp::OrReverse,
+            Tier2LogicOp::CopyInverted,
+            Tier2LogicOp::OrInverted,
+            Tier2LogicOp::Nand,
+            Tier2LogicOp::Set,
+        ];
+        for (idx, &op) in all.iter().enumerate() {
+            let vk = u32::try_from(idx).unwrap();
+            assert_eq!(op.as_u32(), vk);
+            assert_eq!(Tier2LogicOp::from_vk(vk), Some(op));
+
+            let blob = Tier2PipelineStateBlob {
+                logic_op_enable: true,
+                logic_op: op,
+                ..Default::default()
+            };
+            let bytes = postcard::to_allocvec(&blob).unwrap();
+            let back: Tier2PipelineStateBlob = postcard::from_bytes(&bytes).unwrap();
+            assert!(back.logic_op_enable);
+            assert_eq!(back.logic_op, op);
+        }
+
+        let default_blob = Tier2PipelineStateBlob::default();
+        assert!(!default_blob.logic_op_enable);
+        assert_eq!(default_blob.logic_op, Tier2LogicOp::Copy);
+        let bytes = postcard::to_allocvec(&default_blob).unwrap();
+        let back: Tier2PipelineStateBlob = postcard::from_bytes(&bytes).unwrap();
+        assert!(!back.logic_op_enable);
+        assert_eq!(back.logic_op, Tier2LogicOp::Copy);
+    }
+
+    #[test]
+    fn tier2_blend_factor_constant_color_roundtrip() {
+        for factor in [
+            Tier2BlendFactor::ConstantColor,
+            Tier2BlendFactor::OneMinusConstantColor,
+            Tier2BlendFactor::ConstantAlpha,
+            Tier2BlendFactor::OneMinusConstantAlpha,
+        ] {
+            let blob = Tier2PipelineStateBlob {
+                blend: Some(Tier2BlendState {
+                    enable: true,
+                    color_src: factor,
+                    color_dst: factor,
+                    alpha_src: factor,
+                    alpha_dst: factor,
+                    color_op: Tier2BlendOp::Add,
+                    alpha_op: Tier2BlendOp::Add,
+                    write_mask_rgba: [true; 4],
+                }),
+                ..Default::default()
+            };
+            let bytes = postcard::to_allocvec(&blob).unwrap();
+            let back: Tier2PipelineStateBlob = postcard::from_bytes(&bytes).unwrap();
+            assert_eq!(back.blend, blob.blend);
+        }
+    }
+
+    #[test]
+    fn tier2_blend_constants_roundtrip_and_default() {
+        assert_eq!(Tier2PipelineStateBlob::default().blend_constants, [0.0; 4]);
+        let blob = Tier2PipelineStateBlob {
+            blend_constants: [0.25, 0.5, 0.75, 1.0],
+            ..Default::default()
+        };
+        let bytes = postcard::to_allocvec(&blob).unwrap();
+        let back: Tier2PipelineStateBlob = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(back.blend_constants, [0.25, 0.5, 0.75, 1.0]);
     }
 }

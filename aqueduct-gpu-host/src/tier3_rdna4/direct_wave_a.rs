@@ -7,8 +7,8 @@
 #![cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
 
 use aqueduct_gpu::frame::{
-    BuildAsEntry, CopyBufferCmd, CopyImageCmd, DescriptorWrite, IndexType as WireIndexType,
-    ResolveImageCmd, MAX_COPY_REGIONS,
+    BuildAsEntry, CopyBufferCmd, CopyImageCmd, DescriptorWrite, ImageSubresourceRangeWire,
+    IndexType as WireIndexType, ResolveImageCmd, MAX_CLEAR_RANGES, MAX_COPY_REGIONS,
 };
 use aqueduct_gpu::payloads::{
     AccelerationStructureKind, AsBuildSizesPayload, AsBuildSizesResponse, ImageCreatePayload,
@@ -16,7 +16,7 @@ use aqueduct_gpu::payloads::{
 };
 use aqueduct_gpu::{
     Tier2BlendFactor, Tier2BlendOp, Tier2BlendState, Tier2CompareOp, Tier2CullMode,
-    Tier2DepthState, Tier2FrontFace, Tier2PipelineStateBlob, Tier2PolygonMode,
+    Tier2DepthState, Tier2FrontFace, Tier2LogicOp, Tier2PipelineStateBlob, Tier2PolygonMode,
     Tier2PrimitiveTopology, Tier2StencilOp, Tier2StencilOpState, VertexFormat as WireVertexFormat,
 };
 use atrium_gir::build::build as gir_build;
@@ -31,7 +31,7 @@ use atrium_rdna4_cmd::descriptors::{
 use atrium_rdna4_cmd::graphics::{
     sum_occlusion_slot, BlendAttachmentState, BlendFactor, BlendOp, ColorFormat, CompareOp,
     CullMode, DepthBiasState, DepthStencilFormat, DepthStencilState, FrontFace,
-    GraphicsPipelineState, IndexType, PolygonMode, PrimitiveTopology, RasterizerState,
+    GraphicsPipelineState, IndexType, LogicOp, PolygonMode, PrimitiveTopology, RasterizerState,
     StencilFaceState, StencilOp, VaryingDesc, VaryingInterp, COLOR_PITCH, OCCLUSION_SLOT_BYTES,
 };
 use atrium_rdna4_compiler::{
@@ -583,6 +583,7 @@ pub(crate) fn build_sampler_desc_from_payload(
             1 => Ok(SamplerAddressMode::MirroredRepeat),
             2 => Ok(SamplerAddressMode::ClampToEdge),
             3 => Ok(SamplerAddressMode::ClampToBorder),
+            4 => Ok(SamplerAddressMode::MirrorClampToEdge),
             other => Err(format!("unsupported sampler address mode {other}")),
         }
     };
@@ -1399,6 +1400,31 @@ fn map_blend_factor(f: Tier2BlendFactor) -> BlendFactor {
         Tier2BlendFactor::OneMinusSrcAlpha => BlendFactor::OneMinusSrcAlpha,
         Tier2BlendFactor::DstAlpha => BlendFactor::DstAlpha,
         Tier2BlendFactor::OneMinusDstAlpha => BlendFactor::OneMinusDstAlpha,
+        Tier2BlendFactor::ConstantColor => BlendFactor::ConstantColor,
+        Tier2BlendFactor::OneMinusConstantColor => BlendFactor::OneMinusConstantColor,
+        Tier2BlendFactor::ConstantAlpha => BlendFactor::ConstantAlpha,
+        Tier2BlendFactor::OneMinusConstantAlpha => BlendFactor::OneMinusConstantAlpha,
+    }
+}
+
+pub(crate) fn map_logic_op(op: Tier2LogicOp) -> LogicOp {
+    match op {
+        Tier2LogicOp::Clear => LogicOp::Clear,
+        Tier2LogicOp::And => LogicOp::And,
+        Tier2LogicOp::AndReverse => LogicOp::AndReverse,
+        Tier2LogicOp::Copy => LogicOp::Copy,
+        Tier2LogicOp::AndInverted => LogicOp::AndInverted,
+        Tier2LogicOp::NoOp => LogicOp::NoOp,
+        Tier2LogicOp::Xor => LogicOp::Xor,
+        Tier2LogicOp::Or => LogicOp::Or,
+        Tier2LogicOp::Nor => LogicOp::Nor,
+        Tier2LogicOp::Equivalent => LogicOp::Equivalent,
+        Tier2LogicOp::Invert => LogicOp::Invert,
+        Tier2LogicOp::OrReverse => LogicOp::OrReverse,
+        Tier2LogicOp::CopyInverted => LogicOp::CopyInverted,
+        Tier2LogicOp::OrInverted => LogicOp::OrInverted,
+        Tier2LogicOp::Nand => LogicOp::Nand,
+        Tier2LogicOp::Set => LogicOp::Set,
     }
 }
 
@@ -1567,6 +1593,9 @@ pub(crate) fn build_graphics_pipeline_state(
         }
     };
 
+    if !state.blend_constants.iter().all(|c| c.is_finite()) {
+        return Err("non-finite blend_constants".into());
+    }
     Ok(GraphicsPipelineState {
         vs_va,
         ps_va,
@@ -1595,7 +1624,9 @@ pub(crate) fn build_graphics_pipeline_state(
         rasterizer,
         depth_stencil: ds,
         blend_attachments,
-        blend_constants: [0.0; 4],
+        blend_constants: state.blend_constants,
+        logic_op_enable: state.logic_op_enable,
+        logic_op: map_logic_op(state.logic_op),
         sample_count,
     })
 }
@@ -1621,6 +1652,7 @@ pub(crate) struct DynamicGraphicsOverrides {
     pub depth_bias_enable: Option<bool>,
     pub depth_bias: Option<DepthBiasState>,
     pub primitive_restart_enable: Option<bool>,
+    pub blend_constants: Option<[f32; 4]>,
 }
 
 impl DynamicGraphicsOverrides {
@@ -1708,6 +1740,9 @@ impl DynamicGraphicsOverrides {
         }
         if let Some(en) = self.primitive_restart_enable {
             state.primitive_restart_enable = en;
+        }
+        if let Some(bc) = self.blend_constants {
+            state.blend_constants = bc;
         }
     }
 }
@@ -2481,6 +2516,106 @@ pub(crate) fn validate_dispatch_groups(groups: [u32; 3], op_name: &str) -> Resul
         ));
     }
     Ok(())
+}
+
+/// Validate `DispatchBase` checked `base[i] + groups[i] <= MAX_DISPATCH_DIM` and group bounds.
+/// Any `groups[i] == 0` is a valid Vulkan no-op dispatch once bounds check out.
+pub(crate) fn validate_dispatch_base(base: [u32; 3], groups: [u32; 3]) -> Result<(), String> {
+    validate_dispatch_groups(groups, "DispatchBase")?;
+    for i in 0..3 {
+        let end = base[i]
+            .checked_add(groups[i])
+            .ok_or_else(|| format!("DispatchBase base[{i}] + groups[{i}] overflow"))?;
+        if end > MAX_DISPATCH_DIM {
+            return Err(format!(
+                "DispatchBase end id {end} on axis {i} exceeds max {MAX_DISPATCH_DIM}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Resolved subresource range `(aspect_mask, mip_start..mip_end, layer_start..layer_end)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResolvedSubresourceRange {
+    pub aspect_mask: u32,
+    pub base_mip: u32,
+    pub mip_end: u32,
+    pub base_layer: u32,
+    pub layer_end: u32,
+}
+
+/// Validate and resolve bounded image clear subresource ranges (`1..=MAX_CLEAR_RANGES`),
+/// expanding `VK_REMAINING_MIP_LEVELS` / `VK_REMAINING_ARRAY_LAYERS` (`u32::MAX`).
+pub(crate) fn resolve_subresource_ranges(
+    ranges: &[ImageSubresourceRangeWire],
+    mip_levels: u32,
+    array_layers: u32,
+    allowed_aspects: u32,
+    fallback_aspect: u32,
+    op_name: &str,
+) -> Result<Vec<ResolvedSubresourceRange>, String> {
+    if ranges.is_empty() || ranges.len() > MAX_CLEAR_RANGES {
+        return Err(format!(
+            "{op_name} range count {} not in 1..={MAX_CLEAR_RANGES}",
+            ranges.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        let aspect = if r.aspect_mask == 0 {
+            fallback_aspect
+        } else {
+            r.aspect_mask
+        };
+        if aspect == 0 || (aspect & !allowed_aspects) != 0 {
+            return Err(format!(
+                "{op_name} range invalid aspect_mask {aspect:#x} (allowed {allowed_aspects:#x})"
+            ));
+        }
+        if r.base_mip_level >= mip_levels {
+            return Err(format!(
+                "{op_name} base_mip_level {} >= mip_levels {mip_levels}",
+                r.base_mip_level
+            ));
+        }
+        let mip_end = if r.level_count == u32::MAX {
+            mip_levels
+        } else if r.level_count == 0 {
+            return Err(format!("{op_name} level_count must be > 0"));
+        } else {
+            r.base_mip_level
+                .checked_add(r.level_count)
+                .filter(|&e| e <= mip_levels)
+                .ok_or_else(|| format!("{op_name} mip range exceeds mip_levels {mip_levels}"))?
+        };
+        if r.base_array_layer >= array_layers {
+            return Err(format!(
+                "{op_name} base_array_layer {} >= array_layers {array_layers}",
+                r.base_array_layer
+            ));
+        }
+        let layer_end = if r.layer_count == u32::MAX {
+            array_layers
+        } else if r.layer_count == 0 {
+            return Err(format!("{op_name} layer_count must be > 0"));
+        } else {
+            r.base_array_layer
+                .checked_add(r.layer_count)
+                .filter(|&e| e <= array_layers)
+                .ok_or_else(|| {
+                    format!("{op_name} layer range exceeds array_layers {array_layers}")
+                })?
+        };
+        out.push(ResolvedSubresourceRange {
+            aspect_mask: aspect,
+            base_mip: r.base_mip_level,
+            mip_end,
+            base_layer: r.base_array_layer,
+            layer_end,
+        });
+    }
+    Ok(out)
 }
 
 /// True if a target image is safe for the `execute_graphics_fast` linear RGBA8 path.

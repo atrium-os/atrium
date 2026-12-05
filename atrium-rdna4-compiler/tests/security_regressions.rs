@@ -851,3 +851,85 @@ fn buffer_count_128_promotes_descriptor_table_without_u8_wrap() {
         .expect_err("manual non-table 128-buffer Abi must be rejected");
     assert!(matches!(err, Error::Unsupported(_)), "got {err:?}");
 }
+
+#[test]
+fn dynamic_private_sub_dword_load_and_store_rejected() {
+    for (ty, is_load) in [(Ty::I8, true), (Ty::I8, false), (Ty::I16, true), (Ty::I16, false)] {
+        let mut f = empty_fn("dyn_priv_sub32", Stage::Compute);
+        f.privates = vec![16];
+        f.buffers = vec![(0, 0)];
+        let z = f.new_value(Ty::I32);
+        let off = f.new_value(Ty::I32);
+        f.body.push(Node::Inst(Inst { result: Some(z), op: Op::Const(0) }));
+        f.body.push(Node::Inst(Inst {
+            result: Some(off),
+            op: Op::Load(Space::Buffer { set: 0, binding: 0 }, z),
+        }));
+        if is_load {
+            let v = f.new_value(ty);
+            f.body.push(Node::Inst(Inst { result: Some(v), op: Op::Load(Space::Private(0), off) }));
+        } else {
+            let val = f.new_value(ty);
+            f.body.push(Node::Inst(Inst { result: Some(val), op: Op::Const(0x2a) }));
+            f.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::Private(0), off, val) }));
+        }
+        f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+        let err = compile(&f).expect_err("dynamic sub-32-bit private access must be rejected");
+        assert!(matches!(err, Error::Unsupported(_)), "got {err:?}");
+    }
+}
+
+#[test]
+fn fragment_input_sub32_and_unaligned_load_rejected() {
+    // Sub-32-bit Ty::I8 fragment input load
+    {
+        let mut fs = empty_fn("frag_i8_in", Stage::Fragment);
+        fs.inputs.push(Input { location: 0, ty: Ty::I8, interp: Interp::Flat });
+        fs.outputs.push(Output { kind: OutputKind::Location(0), ty: Ty::V(Scalar::F32, 4) });
+        let z = fs.new_value(Ty::I32);
+        let x = fs.new_value(Ty::I8);
+        let f0 = fs.new_value(Ty::F32);
+        let out = fs.new_value(Ty::V(Scalar::F32, 4));
+        fs.body.push(Node::Inst(Inst { result: Some(z), op: Op::Const(0) }));
+        fs.body.push(Node::Inst(Inst { result: Some(x), op: Op::Load(Space::Input(0), z) }));
+        fs.body.push(Node::Inst(Inst { result: Some(f0), op: Op::Const(0.0f32.to_bits()) }));
+        fs.body.push(Node::Inst(Inst { result: Some(out), op: Op::Construct(vec![f0, f0, f0, f0]) }));
+        fs.body.push(Node::Inst(Inst { result: None, op: Op::Export(vec![out]) }));
+        fs.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+        let err = compile(&fs).expect_err("fragment sub-32-bit Space::Input load must be rejected");
+        assert!(matches!(err, Error::Unsupported(_)), "got {err:?}");
+    }
+
+    // Unaligned (byte offset 2) fragment input load
+    {
+        let mut fs = empty_fn("frag_unaligned_in", Stage::Fragment);
+        fs.inputs.push(Input { location: 0, ty: Ty::V(Scalar::F32, 2), interp: Interp::Smooth });
+        fs.outputs.push(Output { kind: OutputKind::Location(0), ty: Ty::V(Scalar::F32, 4) });
+        let off = fs.new_value(Ty::I32);
+        let x = fs.new_value(Ty::F32);
+        let out = fs.new_value(Ty::V(Scalar::F32, 4));
+        fs.body.push(Node::Inst(Inst { result: Some(off), op: Op::Const(2) }));
+        fs.body.push(Node::Inst(Inst { result: Some(x), op: Op::Load(Space::Input(0), off) }));
+        fs.body.push(Node::Inst(Inst { result: Some(out), op: Op::Construct(vec![x, x, x, x]) }));
+        fs.body.push(Node::Inst(Inst { result: None, op: Op::Export(vec![out]) }));
+        fs.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+        let err = compile(&fs).expect_err("fragment unaligned Space::Input load must be rejected");
+        assert!(matches!(err, Error::Unsupported(_)), "got {err:?}");
+    }
+}
+
+#[test]
+fn pathological_local_size_overflow_rejected() {
+    for ls in [[1 << 16, 1 << 14, 1], [1 << 16, 1 << 16, 1]] {
+        let mut f = empty_fn("bad_local_size", Stage::Compute);
+        f.local_size = ls;
+        f.workgroup_bytes = 16;
+        f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+        let err = compile(&f).expect_err("pathological local_size overflow must be rejected");
+        assert!(matches!(err, Error::Unsupported(_)), "got {err:?}");
+    }
+}

@@ -54,9 +54,11 @@ use rspirv::spirv::{
 #[derive(Default)]
 struct RecordedOps {
     images: Vec<(ResourceId, ImageCreatePayload)>,
+    destroyed_images: Vec<ResourceId>,
     image_views: Vec<ImageViewCreatePayload>,
     destroyed_views: Vec<ResourceId>,
     samplers: Vec<(ResourceId, SamplerCreatePayload)>,
+    presents: Vec<(ResourceId, u64, u64)>,
     gfx_pipelines: Vec<(ResourceId, Tier2PipelineStateBlob)>,
     rt_pipelines: Vec<(ResourceId, usize)>,
     frame_ops: Vec<(FrameOp, Vec<u8>)>,
@@ -124,6 +126,14 @@ impl Backend for MockFullRdna4Backend {
 
     fn image_view_destroyed(&self, view_id: ResourceId) {
         self.ops.lock().unwrap().destroyed_views.push(view_id);
+    }
+
+    fn image_destroyed(&self, image_id: ResourceId) {
+        self.ops.lock().unwrap().destroyed_images.push(image_id);
+    }
+
+    fn present(&self, image_id: ResourceId, surface_id: u64, frame_id: u64) {
+        self.ops.lock().unwrap().presents.push((image_id, surface_id, frame_id));
     }
 
     fn sampler_create_checked(
@@ -2330,6 +2340,517 @@ fn wave7_msaa_timeline_i64_f16_and_templates_wire_gate() {
     assert_eq!(resolve_cmds.len(), 4);
     assert_eq!(resolve_cmds[0].regions[0].width, 64);
     assert_eq!(resolve_cmds[1].regions[0].width, 16);
+}
+
+#[test]
+fn wave8_extended_cmds_features_properties_and_swapchain_wire_gate() {
+    use std::ffi::c_void;
+
+    let sock_path = common::tmp_socket("rdna4_wave8_wire");
+    let _ = std::fs::remove_file(&sock_path);
+    let _env_guard = common::EnvLock::set(&sock_path);
+    let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+    let ops = Arc::new(Mutex::new(RecordedOps::default()));
+    let backend_ops = Arc::clone(&ops);
+    let wave8_caps = HandshakeResponse::CAPS_SHADER_I8_I16_DOT
+        | HandshakeResponse::CAPS_EXTENDED_CMDS
+        | HandshakeResponse::CAPS_SHARE_SURFACE;
+
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept client");
+        let conn = Connection::wrap(stream).expect("wrap socket");
+        let backend = Arc::new(MockFullRdna4Backend::new_with_caps(
+            backend_ops,
+            wave8_caps,
+        ));
+        let _ = Session::new(conn, backend).run();
+    });
+
+    {
+        let entry = unsafe {
+            ash::Entry::from_static_fn(ash::StaticFn {
+                get_instance_proc_addr: icd_get_instance_proc_addr,
+            })
+        };
+        let app_info = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+        let inst_exts = [c"VK_KHR_surface".as_ptr(), c"VK_EXT_atrium_surface".as_ptr()];
+        let inst_info = vk::InstanceCreateInfo::default()
+            .application_info(&app_info)
+            .enabled_extension_names(&inst_exts);
+        let instance = unsafe { entry.create_instance(&inst_info, None) }.unwrap();
+        let phys = unsafe { instance.enumerate_physical_devices() }.unwrap()[0];
+
+        let exts = unsafe { instance.enumerate_device_extension_properties(phys) }.unwrap();
+        for req_ext in [
+            b"VK_KHR_swapchain".as_slice(),
+            b"VK_KHR_shader_integer_dot_product".as_slice(),
+            b"VK_KHR_8bit_storage".as_slice(),
+            b"VK_KHR_16bit_storage".as_slice(),
+            b"VK_KHR_shader_terminate_invocation".as_slice(),
+            b"VK_KHR_zero_initialize_workgroup_memory".as_slice(),
+            b"VK_KHR_sampler_mirror_clamp_to_edge".as_slice(),
+        ] {
+            assert!(
+                exts.iter().any(|e| {
+                    let name = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
+                    name.to_bytes() == req_ext
+                }),
+                "missing device extension {:?}",
+                std::str::from_utf8(req_ext)
+            );
+        }
+
+        let mut dot_props = vk::PhysicalDeviceShaderIntegerDotProductProperties::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut dot_props);
+        unsafe { instance.get_physical_device_properties2(phys, &mut p2) };
+        assert_eq!(dot_props.integer_dot_product4x8_bit_packed_unsigned_accelerated, vk::TRUE);
+        assert_eq!(dot_props.integer_dot_product4x8_bit_packed_signed_accelerated, vk::TRUE);
+        assert_eq!(dot_props.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated, vk::TRUE);
+        assert_eq!(dot_props.integer_dot_product_accumulating_saturating4x8_bit_packed_signed_accelerated, vk::TRUE);
+        assert_eq!(dot_props.integer_dot_product_accumulating_saturating4x8_bit_packed_unsigned_accelerated, vk::TRUE);
+        assert_eq!(dot_props.integer_dot_product16_bit_signed_accelerated, vk::TRUE);
+        assert_eq!(dot_props.integer_dot_product32_bit_signed_accelerated, vk::TRUE);
+        assert_eq!(dot_props.integer_dot_product64_bit_signed_accelerated, vk::FALSE);
+
+        let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut v11)
+            .push_next(&mut v12)
+            .push_next(&mut v13);
+        unsafe { instance.get_physical_device_features2(phys, &mut f2) };
+        assert_eq!(f2.features.logic_op, vk::TRUE);
+        assert_eq!(f2.features.multi_draw_indirect, vk::TRUE);
+        assert_eq!(f2.features.draw_indirect_first_instance, vk::TRUE);
+        assert_eq!(f2.features.vertex_pipeline_stores_and_atomics, vk::TRUE);
+        assert_eq!(f2.features.shader_int16, vk::TRUE);
+        assert_eq!(f2.features.shader_storage_image_extended_formats, vk::TRUE);
+        assert_eq!(v11.uniform_and_storage_buffer16_bit_access, vk::TRUE);
+        assert_eq!(v12.storage_buffer8_bit_access, vk::TRUE);
+        assert_eq!(v12.uniform_and_storage_buffer8_bit_access, vk::TRUE);
+        assert_eq!(v12.shader_int8, vk::TRUE);
+        assert_eq!(v12.sampler_mirror_clamp_to_edge, vk::TRUE);
+        assert_eq!(v13.shader_terminate_invocation, vk::TRUE);
+        assert_eq!(v13.shader_integer_dot_product, vk::TRUE);
+        assert_eq!(v13.shader_zero_initialize_workgroup_memory, vk::TRUE);
+
+        let dev_exts = [
+            c"VK_KHR_swapchain".as_ptr(),
+            c"VK_KHR_dynamic_rendering".as_ptr(),
+            c"VK_KHR_shader_integer_dot_product".as_ptr(),
+            c"VK_KHR_8bit_storage".as_ptr(),
+            c"VK_KHR_16bit_storage".as_ptr(),
+            c"VK_KHR_shader_terminate_invocation".as_ptr(),
+            c"VK_KHR_zero_initialize_workgroup_memory".as_ptr(),
+            c"VK_KHR_sampler_mirror_clamp_to_edge".as_ptr(),
+        ];
+        let q_prio = [1.0f32];
+        let q_info = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(0)
+            .queue_priorities(&q_prio)];
+        let en_core = vk::PhysicalDeviceFeatures::default()
+            .logic_op(true)
+            .multi_draw_indirect(true)
+            .draw_indirect_first_instance(true)
+            .vertex_pipeline_stores_and_atomics(true)
+            .shader_int16(true)
+            .shader_storage_image_extended_formats(true);
+        let mut en_v11 = vk::PhysicalDeviceVulkan11Features::default()
+            .uniform_and_storage_buffer16_bit_access(true);
+        let mut en_v12 = vk::PhysicalDeviceVulkan12Features::default()
+            .storage_buffer8_bit_access(true)
+            .uniform_and_storage_buffer8_bit_access(true)
+            .shader_int8(true)
+            .sampler_mirror_clamp_to_edge(true);
+        let mut en_v13 = vk::PhysicalDeviceVulkan13Features::default()
+            .dynamic_rendering(true)
+            .shader_terminate_invocation(true)
+            .shader_integer_dot_product(true)
+            .shader_zero_initialize_workgroup_memory(true);
+        let dev_ci = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&q_info)
+            .enabled_extension_names(&dev_exts)
+            .enabled_features(&en_core)
+            .push_next(&mut en_v11)
+            .push_next(&mut en_v12)
+            .push_next(&mut en_v13);
+        let device = unsafe { instance.create_device(phys, &dev_ci, None) }.unwrap();
+        let queue = unsafe { device.get_device_queue(0, 0) };
+
+        // MirrorClampToEdge sampler.
+        let sampler = unsafe {
+            device.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::NEAREST)
+                    .min_filter(vk::Filter::NEAREST)
+                    .address_mode_u(vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+                None,
+            )
+        }
+        .unwrap();
+
+        // Graphics pipeline with logicOp=XOR and CONSTANT_COLOR blend factor.
+        let vs_words = spv_vs_pos_col();
+        let fs_words = {
+            let mut b = Builder::new();
+            b.capability(Capability::Shader);
+            b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+            let void = b.type_void();
+            let f32_t = b.type_float(32, None);
+            let v4f = b.type_vector(f32_t, 4);
+            let p_in = b.type_pointer(None, StorageClass::Input, v4f);
+            let p_out = b.type_pointer(None, StorageClass::Output, v4f);
+            let in_c = b.variable(p_in, None, StorageClass::Input, None);
+            let out_c = b.variable(p_out, None, StorageClass::Output, None);
+            b.decorate(in_c, Decoration::Location, [Operand::LiteralBit32(0)]);
+            b.decorate(out_c, Decoration::Location, [Operand::LiteralBit32(0)]);
+            let fn_t = b.type_function(void, []);
+            let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+            b.begin_block(None).unwrap();
+            let v = b.load(v4f, None, in_c, None, []).unwrap();
+            b.store(out_c, v, None, []).unwrap();
+            b.ret().unwrap();
+            b.end_function().unwrap();
+            b.entry_point(ExecutionModel::Fragment, m, "main", [in_c, out_c]);
+            b.execution_mode(m, rspirv::spirv::ExecutionMode::OriginUpperLeft, []);
+            assemble(b)
+        };
+        let vs_mod = unsafe {
+            device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&vs_words), None)
+        }
+        .unwrap();
+        let fs_mod = unsafe {
+            device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&fs_words), None)
+        }
+        .unwrap();
+        let pl = unsafe {
+            device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None)
+        }
+        .unwrap();
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vs_mod)
+                .name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(fs_mod)
+                .name(c"main"),
+        ];
+        let vi = vk::PipelineVertexInputStateCreateInfo::default();
+        let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let vp_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let rs = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0);
+        let ms = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let blend_att = [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::CONSTANT_COLOR)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let cb_state = vk::PipelineColorBlendStateCreateInfo::default()
+            .logic_op_enable(true)
+            .logic_op(vk::LogicOp::XOR)
+            .attachments(&blend_att);
+        let mut render_info = vk::PipelineRenderingCreateInfo::default()
+            .color_attachment_formats(&[vk::Format::R8G8B8A8_UNORM]);
+        let gp_ci = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vi)
+            .input_assembly_state(&ia)
+            .viewport_state(&vp_state)
+            .rasterization_state(&rs)
+            .multisample_state(&ms)
+            .color_blend_state(&cb_state)
+            .layout(pl)
+            .push_next(&mut render_info);
+        let gfx_pipe = unsafe {
+            device.create_graphics_pipelines(vk::PipelineCache::null(), &[gp_ci], None)
+        }
+        .unwrap()[0];
+
+        // Buffer + color image + depth/stencil image.
+        let mem_buf = unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default().allocation_size(4096).memory_type_index(0),
+                None,
+            )
+        }
+        .unwrap();
+        let buf = unsafe {
+            device.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(256)
+                    .usage(vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER),
+                None,
+            )
+        }
+        .unwrap();
+        unsafe { device.bind_buffer_memory(buf, mem_buf, 0) }.unwrap();
+
+        let mem_color = unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default().allocation_size(64 * 1024).memory_type_index(0),
+                None,
+            )
+        }
+        .unwrap();
+        let color_img = unsafe {
+            device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(vk::Format::R8G8B8A8_UNORM)
+                    .extent(vk::Extent3D { width: 16, height: 16, depth: 1 })
+                    .mip_levels(2)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT),
+                None,
+            )
+        }
+        .unwrap();
+        unsafe { device.bind_image_memory(color_img, mem_color, 0) }.unwrap();
+
+        let mem_ds = unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default().allocation_size(64 * 1024).memory_type_index(0),
+                None,
+            )
+        }
+        .unwrap();
+        let ds_img = unsafe {
+            device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(vk::Format::D24_UNORM_S8_UINT)
+                    .extent(vk::Extent3D { width: 16, height: 16, depth: 1 })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT),
+                None,
+            )
+        }
+        .unwrap();
+        unsafe { device.bind_image_memory(ds_img, mem_ds, 0) }.unwrap();
+
+        let cp = unsafe {
+            device.create_command_pool(&vk::CommandPoolCreateInfo::default(), None)
+        }
+        .unwrap();
+        let cb = unsafe {
+            device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(cp)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+        }
+        .unwrap()[0];
+
+        unsafe {
+            device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())
+        }
+        .unwrap();
+        let update_words: [u32; 4] = [0x11223344, 0x55667788, 0x99aabbcc, 0xddeeff00];
+        let update_bytes: Vec<u8> = update_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        unsafe { device.cmd_update_buffer(cb, buf, 16, &update_bytes) };
+        let color_clear = vk::ClearColorValue { float32: [0.25, 0.5, 0.75, 1.0] };
+        let color_range = [vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: vk::REMAINING_MIP_LEVELS,
+            base_array_layer: 0,
+            layer_count: vk::REMAINING_ARRAY_LAYERS,
+        }];
+        unsafe {
+            device.cmd_clear_color_image(
+                cb,
+                color_img,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &color_clear,
+                &color_range,
+            );
+        }
+        let ds_clear = vk::ClearDepthStencilValue { depth: 0.5, stencil: 0x3a };
+        let ds_range = [vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        }];
+        unsafe {
+            device.cmd_clear_depth_stencil_image(
+                cb,
+                ds_img,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &ds_clear,
+                &ds_range,
+            );
+        }
+        unsafe { device.cmd_set_blend_constants(cb, &[0.1, 0.2, 0.3, 0.4]) };
+        unsafe { device.cmd_dispatch_base(cb, 2, 1, 0, 2, 2, 1) };
+        unsafe { device.cmd_dispatch_base(cb, 0, 0, 0, 1, 1, 1) };
+        unsafe { device.end_command_buffer(cb) }.unwrap();
+
+        unsafe {
+            device.queue_submit(
+                queue,
+                &[vk::SubmitInfo::default().command_buffers(&[cb])],
+                vk::Fence::null(),
+            )
+        }
+        .unwrap();
+
+        // AtriumSurface + Swapchain present + oldSwapchain recreation + teardown.
+        type FnCreateAtriumSurface = unsafe extern "C" fn(
+            vk::Instance, *const c_void, *const c_void, *mut vk::SurfaceKHR
+        ) -> vk::Result;
+        let create_surf: FnCreateAtriumSurface = unsafe {
+            std::mem::transmute(
+                icd_get_instance_proc_addr(instance.handle(), c"vkCreateAtriumSurfaceEXT".as_ptr())
+                    .expect("vkCreateAtriumSurfaceEXT"),
+            )
+        };
+        let mut surface = vk::SurfaceKHR::null();
+        let surf_ci: [u32; 6] = [1000230000, 0, 0, 0, 0, 99];
+        assert_eq!(
+            unsafe { create_surf(instance.handle(), surf_ci.as_ptr().cast(), std::ptr::null(), &mut surface) },
+            vk::Result::SUCCESS
+        );
+        let khr_surf = ash::khr::surface::Instance::new(&entry, &instance);
+        let khr_sc = ash::khr::swapchain::Device::new(&instance, &device);
+        let sc1 = unsafe {
+            khr_sc.create_swapchain(
+                &vk::SwapchainCreateInfoKHR::default()
+                    .surface(surface)
+                    .min_image_count(2)
+                    .image_format(vk::Format::R8G8B8A8_UNORM)
+                    .image_extent(vk::Extent2D { width: 64, height: 64 })
+                    .image_array_layers(1)
+                    .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT),
+                None,
+            )
+        }
+        .unwrap();
+        let acq_sem = unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }.unwrap();
+        let ren_sem = unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }.unwrap();
+        let (idx, _) = unsafe { khr_sc.acquire_next_image(sc1, u64::MAX, acq_sem, vk::Fence::null()) }.unwrap();
+        unsafe {
+            device.queue_submit(
+                queue,
+                &[vk::SubmitInfo::default()
+                    .wait_semaphores(&[acq_sem])
+                    .wait_dst_stage_mask(&[vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT])
+                    .signal_semaphores(&[ren_sem])],
+                vk::Fence::null(),
+            )
+        }
+        .unwrap();
+        let mut results = [vk::Result::ERROR_UNKNOWN];
+        unsafe {
+            khr_sc.queue_present(
+                queue,
+                &vk::PresentInfoKHR::default()
+                    .wait_semaphores(&[ren_sem])
+                    .swapchains(&[sc1])
+                    .image_indices(&[idx])
+                    .results(&mut results),
+            )
+        }
+        .unwrap();
+        assert_eq!(results[0], vk::Result::SUCCESS);
+
+        let sc2 = unsafe {
+            khr_sc.create_swapchain(
+                &vk::SwapchainCreateInfoKHR::default()
+                    .surface(surface)
+                    .min_image_count(2)
+                    .image_format(vk::Format::R8G8B8A8_UNORM)
+                    .image_extent(vk::Extent2D { width: 128, height: 128 })
+                    .image_array_layers(1)
+                    .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                    .old_swapchain(sc1),
+                None,
+            )
+        }
+        .unwrap();
+        unsafe {
+            khr_sc.destroy_swapchain(sc1, None);
+            khr_sc.destroy_swapchain(sc2, None);
+            khr_surf.destroy_surface(surface, None);
+            device.destroy_semaphore(acq_sem, None);
+            device.destroy_semaphore(ren_sem, None);
+            device.destroy_command_pool(cp, None);
+            device.destroy_pipeline(gfx_pipe, None);
+            device.destroy_pipeline_layout(pl, None);
+            device.destroy_shader_module(vs_mod, None);
+            device.destroy_shader_module(fs_mod, None);
+            device.destroy_sampler(sampler, None);
+            device.destroy_image(color_img, None);
+            device.destroy_image(ds_img, None);
+            device.free_memory(mem_color, None);
+            device.free_memory(mem_ds, None);
+            device.destroy_buffer(buf, None);
+            device.free_memory(mem_buf, None);
+            device.destroy_device(None);
+            instance.destroy_instance(None);
+        }
+    }
+
+    srv.join().expect("server thread cleanly exits");
+
+    let rec = ops.lock().unwrap();
+    assert_eq!(rec.samplers.len(), 1);
+    assert_eq!(rec.samplers[0].1.address_modes, [4, 4, 2]);
+    assert_eq!(rec.gfx_pipelines.len(), 1);
+    assert!(rec.gfx_pipelines[0].1.logic_op_enable);
+    assert_eq!(rec.gfx_pipelines[0].1.logic_op, aqueduct_gpu::Tier2LogicOp::Xor);
+    let blend = rec.gfx_pipelines[0].1.blend.expect("blend state");
+    assert_eq!(blend.color_src, aqueduct_gpu::Tier2BlendFactor::ConstantColor);
+    assert_eq!(blend.color_dst, aqueduct_gpu::Tier2BlendFactor::OneMinusConstantAlpha);
+
+    assert!(rec.frame_ops.iter().any(|(op, b)| {
+        *op == FrameOp::UpdateBuffer
+            && aqueduct_gpu::frame::UpdateBufferCmd::from_bytes(b)
+                .is_ok_and(|c| c.offset == 16 && c.data.len() == 16)
+    }));
+    assert!(rec.frame_ops.iter().any(|(op, b)| {
+        *op == FrameOp::ClearColorImage
+            && aqueduct_gpu::frame::ClearColorImageCmd::from_bytes(b)
+                .is_ok_and(|c| c.ranges.len() == 1 && c.ranges[0].level_count == 2 && c.ranges[0].layer_count == 1)
+    }));
+    assert!(rec.frame_ops.iter().any(|(op, b)| {
+        *op == FrameOp::ClearDepthStencilImage
+            && aqueduct_gpu::frame::ClearDepthStencilImageCmd::from_bytes(b)
+                .is_ok_and(|c| c.aspect_mask == 6 && c.stencil == 0x3a)
+    }));
+    assert!(rec.frame_ops.iter().any(|(op, b)| {
+        *op == FrameOp::SetBlendConstants
+            && aqueduct_gpu::frame::SetBlendConstantsCmd::from_bytes(b)
+                .is_ok_and(|c| c.constants == [0.1, 0.2, 0.3, 0.4])
+    }));
+    assert!(rec.frame_ops.iter().any(|(op, b)| {
+        *op == FrameOp::DispatchBase
+            && aqueduct_gpu::frame::DispatchBaseCmd::from_bytes(b)
+                .is_ok_and(|c| [c.base_x, c.base_y, c.base_z] == [2, 1, 0] && [c.group_x, c.group_y, c.group_z] == [2, 2, 1])
+    }));
+    assert!(rec.frame_ops.iter().any(|(op, _)| *op == FrameOp::Dispatch));
+
+    assert_eq!(rec.presents.len(), 1);
+    assert_eq!(rec.presents[0].1, 99);
+    // 1 user color image + 2 sc1 images (64x64) + 2 sc2 images (128x128) = 5 color images
+    // (+ 1 ds_img = 6 total); all 5 color images destroyed cleanly via image_destroyed.
+    assert_eq!(rec.images.len(), 6);
+    assert_eq!(rec.destroyed_images.len(), 5);
 }
 
 

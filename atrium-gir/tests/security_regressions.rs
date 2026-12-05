@@ -185,3 +185,136 @@ fn sample_coord_component_count_must_match_image_dim() {
         assert!(verify(&make_sample(ImageDim::Cube, 3, kind)).is_ok());
     }
 }
+
+#[test]
+fn interp_and_fold_mixed32_shifts_with_i64_rhs() {
+    use atrium_gir::interp::{run_with_resources, Resources};
+    use atrium_gir::passes::fold::fold;
+    use atrium_gir::{BinOp, ConvOp};
+
+    for (dst_ty, lhs_val, sh_val, op, expected) in [
+        (Ty::I8, 0xf0u32, 0x1_0000_0002u64, BinOp::LShr, 0x3cu32),
+        (Ty::I8, 0xf0u32, 9u64, BinOp::LShr, 0x78u32),
+        (Ty::I8, 0xf0u32, 2u64, BinOp::AShr, 0xfcu32),
+        (Ty::I8, 0x15u32, 3u64, BinOp::Shl, 0xa8u32),
+        (Ty::I16, 0xfff0u32, 2u64, BinOp::LShr, 0x3ffcu32),
+        (Ty::I16, 0xfff0u32, 18u64, BinOp::AShr, 0xfffcu32),
+        (Ty::I32, 0x8000_0008u32, 0x2_0000_0002u64, BinOp::LShr, 0x2000_0002u32),
+        (Ty::I32, 0x8000_0008u32, 2u64, BinOp::AShr, 0xe000_0002u32),
+        (Ty::I32, 3u32, 4u64, BinOp::Shl, 48u32),
+    ] {
+        // 1) Dynamic I64 rhs loaded from SSBO -> interpreter must not panic.
+        let mut f = Function {
+            name: "mixed_shift_dyn".into(),
+            stage: Stage::Compute,
+            inputs: vec![],
+            outputs: vec![],
+            local_size: [1, 1, 1],
+            types: vec![],
+            privates: vec![],
+            workgroup_bytes: 0,
+            buffers: vec![(0, 0)],
+            push_bytes: 0,
+            descriptor_arrays: vec![],
+            body: vec![],
+        };
+        let z = f.new_value(Ty::I32);
+        let lhs = f.new_value(dst_ty);
+        let sh = f.new_value(Ty::I64);
+        let shifted = f.new_value(dst_ty);
+        f.body.push(Node::Inst(Inst { result: Some(z), op: Op::Const(0) }));
+        f.body.push(Node::Inst(Inst { result: Some(lhs), op: Op::Const(lhs_val) }));
+        f.body.push(Node::Inst(Inst { result: Some(sh), op: Op::Load(Space::Buffer { set: 0, binding: 0 }, z) }));
+        f.body.push(Node::Inst(Inst { result: Some(shifted), op: Op::Bin(op, lhs, sh) }));
+        let out_v = if dst_ty == Ty::I32 {
+            shifted
+        } else {
+            let ext = f.new_value(Ty::I32);
+            f.body.push(Node::Inst(Inst { result: Some(ext), op: Op::Conv(ConvOp::ZExt, shifted) }));
+            ext
+        };
+        f.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 0 }, z, out_v) }));
+        f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+        verify(&f).unwrap();
+        let mut res = Resources::default();
+        res.buffers.insert((0, 0), sh_val.to_le_bytes().to_vec());
+        run_with_resources(&f, [1, 1, 1], &mut res).unwrap();
+        let got = u32::from_le_bytes(res.buffers[&(0, 0)][0..4].try_into().unwrap());
+        assert_eq!(got, expected, "interp failed for {dst_ty:?} {op:?}");
+
+        // 2) Constant I64 rhs -> fold() must fold via eval_mixed32_typed and interp matches.
+        let mut ff = Function {
+            name: "mixed_shift_const".into(),
+            stage: Stage::Compute,
+            inputs: vec![],
+            outputs: vec![],
+            local_size: [1, 1, 1],
+            types: vec![],
+            privates: vec![],
+            workgroup_bytes: 0,
+            buffers: vec![(0, 0)],
+            push_bytes: 0,
+            descriptor_arrays: vec![],
+            body: vec![],
+        };
+        let z2 = ff.new_value(Ty::I32);
+        let lhs2 = ff.new_value(dst_ty);
+        let sh2 = ff.new_value(Ty::I64);
+        let shifted2 = ff.new_value(dst_ty);
+        ff.body.push(Node::Inst(Inst { result: Some(z2), op: Op::Const(0) }));
+        ff.body.push(Node::Inst(Inst { result: Some(lhs2), op: Op::Const(lhs_val) }));
+        ff.body.push(Node::Inst(Inst { result: Some(sh2), op: Op::ConstI64(sh_val) }));
+        ff.body.push(Node::Inst(Inst { result: Some(shifted2), op: Op::Bin(op, lhs2, sh2) }));
+        let out_v2 = if dst_ty == Ty::I32 {
+            shifted2
+        } else {
+            let ext2 = ff.new_value(Ty::I32);
+            ff.body.push(Node::Inst(Inst { result: Some(ext2), op: Op::Conv(ConvOp::ZExt, shifted2) }));
+            ext2
+        };
+        ff.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 0 }, z2, out_v2) }));
+        ff.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+        assert!(fold(&mut ff), "expected fold() to fold constant mixed-width shift");
+        verify(&ff).unwrap();
+        let mut res2 = Resources::default();
+        res2.buffers.insert((0, 0), vec![0u8; 4]);
+        run_with_resources(&ff, [1, 1, 1], &mut res2).unwrap();
+        let got2 = u32::from_le_bytes(res2.buffers[&(0, 0)][0..4].try_into().unwrap());
+        assert_eq!(got2, expected, "folded interp failed for {dst_ty:?} {op:?}");
+    }
+}
+
+#[test]
+fn verify_rejects_bitcast_with_bool() {
+    use atrium_gir::CmpOp;
+    for (src_ty, dst_ty) in [(Ty::I32, Ty::BOOL), (Ty::BOOL, Ty::I32)] {
+        let mut f = Function {
+            name: "bad_bitcast".into(),
+            stage: Stage::Compute,
+            inputs: vec![],
+            outputs: vec![],
+            local_size: [1, 1, 1],
+            types: vec![],
+            privates: vec![],
+            workgroup_bytes: 0,
+            buffers: vec![],
+            push_bytes: 0,
+            descriptor_arrays: vec![],
+            body: vec![],
+        };
+        let z = f.new_value(Ty::I32);
+        let src = f.new_value(src_ty);
+        let dst = f.new_value(dst_ty);
+        f.body.push(Node::Inst(Inst { result: Some(z), op: Op::Const(1) }));
+        if src_ty == Ty::BOOL {
+            f.body.push(Node::Inst(Inst { result: Some(src), op: Op::Cmp(CmpOp::IEq, z, z) }));
+        } else {
+            f.body.push(Node::Inst(Inst { result: Some(src), op: Op::Const(1) }));
+        }
+        f.body.push(Node::Inst(Inst { result: Some(dst), op: Op::Bitcast(src) }));
+        f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+        assert!(verify(&f).is_err(), "verify must reject Bitcast {src_ty} -> {dst_ty}");
+    }
+}

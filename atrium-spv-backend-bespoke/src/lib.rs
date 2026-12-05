@@ -2100,12 +2100,22 @@ fn emit_function(
             Op::ConstInt { value, kind } => {
                 let result = inst.result.as_ref().ok_or_else(||
                     BackendError::Internal("ConstInt without result".into()))?;
-                if matches!(kind, atrium_spv_ir::IntKind::I64 | atrium_spv_ir::IntKind::U64)
-                    || matches!(result.ty, Type::I64 | Type::U64)
-                {
-                    return Err(BackendError::Unsupported(
-                        "64-bit ConstInt not supported on bespoke arm64 backend".into(),
-                    ));
+                if matches!(
+                    kind,
+                    atrium_spv_ir::IntKind::I8
+                        | atrium_spv_ir::IntKind::U8
+                        | atrium_spv_ir::IntKind::I16
+                        | atrium_spv_ir::IntKind::U16
+                        | atrium_spv_ir::IntKind::I64
+                        | atrium_spv_ir::IntKind::U64
+                ) || matches!(
+                    result.ty,
+                    Type::I8 | Type::U8 | Type::I16 | Type::U16 | Type::I64 | Type::U64
+                ) {
+                    return Err(BackendError::Unsupported(format!(
+                        "ConstInt {:?} not supported on bespoke arm64 backend",
+                        result.ty
+                    )));
                 }
                 // If the constant is referenced by an int
                 // arithmetic op, it needs a W-reg.
@@ -2145,9 +2155,25 @@ fn emit_function(
                 }
             }
             Op::ConstNull => {
-                if inst.result.as_ref().is_some_and(|r| matches!(r.ty, Type::I64 | Type::U64)) {
+                if inst.result.as_ref().is_some_and(|r| {
+                    matches!(
+                        r.ty,
+                        Type::I8 | Type::U8 | Type::I16 | Type::U16 | Type::I64 | Type::U64
+                    ) || matches!(
+                        r.ty,
+                        Type::Vec2(e) | Type::Vec3(e) | Type::Vec4(e)
+                            if matches!(
+                                e,
+                                atrium_spv_ir::VecElement::I8
+                                    | atrium_spv_ir::VecElement::U8
+                                    | atrium_spv_ir::VecElement::I16
+                                    | atrium_spv_ir::VecElement::U16
+                                    | atrium_spv_ir::VecElement::F64
+                            )
+                    )
+                }) {
                     return Err(BackendError::Unsupported(
-                        "64-bit ConstNull not supported on bespoke arm64 backend".into(),
+                        "non-32-bit ConstNull not supported on bespoke arm64 backend".into(),
                     ));
                 }
                 // Treat as an orphan — no W-reg.
@@ -2523,20 +2549,17 @@ fn emit_function(
                 ints.insert(result.id, d_w);
             }
             Op::Bitcast(s, target_ty) => {
-                // Pure reinterpret between i32/u32 and f32.
-                // Three cases:
-                //   - int -> f32:  fmov_s_from_w  (W-reg -> V-reg S-lane)
-                //   - f32 -> int:  fmov_w_from_s  (V-reg S-lane -> W-reg)
-                //   - int -> int:  alias the same W-reg (i32 <-> u32
-                //                  is a no-op at the hardware level).
-                // The frontend translates SPIR-V OpBitcast for every
-                // {int,float} <-> {int,float} pairing, including the
-                // identity-shaped int<->int from `bitcast(u32, i32)`
-                // that real shaders emit when reinterpreting a signed
-                // index as an unsigned one (or vice versa).
                 let result = inst.result.as_ref().ok_or_else(||
                     BackendError::Internal(
                         "Bitcast without result".into()))?;
+                if !matches!(s.ty, Type::F32 | Type::I32 | Type::U32)
+                    || !matches!(target_ty, Type::F32 | Type::I32 | Type::U32)
+                {
+                    return Err(BackendError::Unsupported(format!(
+                        "Bitcast {:?} -> {:?} not supported on bespoke arm64 backend",
+                        s.ty, target_ty
+                    )));
+                }
                 let to_float = matches!(target_ty, Type::F32);
                 let src_in_ints = ints.contains_key(&s.id);
                 let src_in_scalars = scalars.contains_key(&s.id);
@@ -3998,6 +4021,11 @@ fn emit_function(
                             elem,
                             atrium_spv_ir::VecElement::I32
                                 | atrium_spv_ir::VecElement::U32);
+                        if !int_lanes && elem != atrium_spv_ir::VecElement::F32 {
+                            return Err(BackendError::Unsupported(format!(
+                                "vector load with {elem:?} lanes not supported on bespoke arm64 backend"
+                            )));
+                        }
                         if int_lanes {
                             int_vec_ptr.insert(result.id, (param, off));
                         } else {

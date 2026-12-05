@@ -9,7 +9,8 @@ use std::collections::{HashMap, HashSet};
 
 use atrium_spv_ir::{
     Block, BlockId, BlockKind, DescriptorArrayBinding, DescriptorArrayKind, Function,
-    IndexedAtomicOp, Inst, Op, ShaderStage, Type, Value, ValueId, VecElement,
+    IndexedAtomicOp, Inst, IntDotKind, IntKind, Op, ShaderStage, Type, Value, ValueId,
+    VecElement,
 };
 use rspirv::dr::{Function as SpvFunction, Instruction, Module, Operand};
 use rspirv::spirv::{Op as SpvOp, Word};
@@ -775,10 +776,22 @@ fn translate_inst(
                 next_value_id, insts, source_spirv_offset)?;
             let y = resolve_value(y_id, types, constants, id_map,
                 next_value_id, insts, source_spirv_offset)?;
-            let q = push_i32(Op::SDiv(x.clone(), y.clone()),
-                source_spirv_offset, insts, next_value_id);
-            let prod = push_i32(Op::IMul(y, q),
-                source_spirv_offset, insts, next_value_id);
+            let q_id = ValueId(*next_value_id);
+            *next_value_id += 1;
+            let q = Value { id: q_id, ty: result_ty.clone() };
+            insts.push(Inst {
+                op: Op::SDiv(x.clone(), y.clone()),
+                result: Some(q.clone()),
+                source_spirv_offset,
+            });
+            let prod_id = ValueId(*next_value_id);
+            *next_value_id += 1;
+            let prod = Value { id: prod_id, ty: result_ty.clone() };
+            insts.push(Inst {
+                op: Op::IMul(y, q),
+                result: Some(prod.clone()),
+                source_spirv_offset,
+            });
             let result = alloc_or_get_result(
                 result_id, result_ty, id_map, next_value_id);
             insts.push(Inst {
@@ -1049,11 +1062,29 @@ fn translate_inst(
                     Op::FConvert(src, kind)
                 }
                 SpvOp::SConvert | SpvOp::UConvert => {
+                    let elem_kind = |el: VecElement| -> Result<IntKind, FrontendError> {
+                        match el {
+                            VecElement::I8 => Ok(IntKind::I8),
+                            VecElement::U8 => Ok(IntKind::U8),
+                            VecElement::I16 => Ok(IntKind::I16),
+                            VecElement::U16 => Ok(IntKind::U16),
+                            VecElement::I32 => Ok(IntKind::I32),
+                            VecElement::U32 => Ok(IntKind::U32),
+                            other => Err(FrontendError::Unsupported(format!(
+                                "[SU]Convert vector element {other:?}",
+                            ))),
+                        }
+                    };
                     let kind = match &result_ty {
-                        Type::I32 => atrium_spv_ir::IntKind::I32,
-                        Type::U32 => atrium_spv_ir::IntKind::U32,
-                        Type::I64 => atrium_spv_ir::IntKind::I64,
-                        Type::U64 => atrium_spv_ir::IntKind::U64,
+                        Type::I8 => IntKind::I8,
+                        Type::U8 => IntKind::U8,
+                        Type::I16 => IntKind::I16,
+                        Type::U16 => IntKind::U16,
+                        Type::I32 => IntKind::I32,
+                        Type::U32 => IntKind::U32,
+                        Type::I64 => IntKind::I64,
+                        Type::U64 => IntKind::U64,
+                        Type::Vec2(e) | Type::Vec3(e) | Type::Vec4(e) => elem_kind(*e)?,
                         other => return Err(FrontendError::Unsupported(format!(
                             "[SU]Convert {:?} -> {:?}", src.ty, other))),
                     };
@@ -1114,6 +1145,11 @@ fn translate_inst(
             let src_id = expect_id(&spv_inst.operands, 0)?;
             let src = resolve_value(src_id, types, constants, id_map,
                 next_value_id, insts, source_spirv_offset)?;
+            if matches!(src.ty, Type::Bool) || matches!(result_ty, Type::Bool) {
+                return Err(FrontendError::Unsupported(
+                    "OpBitcast with Bool source or result type is invalid".into(),
+                ));
+            }
             let result = alloc_or_get_result(
                 result_id, result_ty.clone(), id_map, next_value_id);
             insts.push(Inst {
@@ -1491,6 +1527,66 @@ fn translate_inst(
             id_map, next_value_id, insts, source_spirv_offset,
             |a, b| Op::Dot(a, b),
         ),
+        SpvOp::SDot
+        | SpvOp::UDot
+        | SpvOp::SUDot
+        | SpvOp::SDotAccSat
+        | SpvOp::UDotAccSat
+        | SpvOp::SUDotAccSat => {
+            let result_id = spv_inst.result_id.ok_or_else(|| {
+                FrontendError::Malformed("IntDot without result id".into())
+            })?;
+            let result_ty_id = spv_inst.result_type.ok_or_else(|| {
+                FrontendError::Malformed("IntDot without result type".into())
+            })?;
+            let result_ty = types.get(result_ty_id)?.clone();
+            let a_id = expect_id(&spv_inst.operands, 0)?;
+            let b_id = expect_id(&spv_inst.operands, 1)?;
+            let a = resolve_value(
+                a_id, types, constants, id_map, next_value_id, insts, source_spirv_offset,
+            )?;
+            let b = resolve_value(
+                b_id, types, constants, id_map, next_value_id, insts, source_spirv_offset,
+            )?;
+            let has_acc = matches!(
+                spv_inst.class.opcode,
+                SpvOp::SDotAccSat | SpvOp::UDotAccSat | SpvOp::SUDotAccSat
+            );
+            let acc = if has_acc {
+                let acc_id = expect_id(&spv_inst.operands, 2)?;
+                Some(resolve_value(
+                    acc_id, types, constants, id_map, next_value_id, insts, source_spirv_offset,
+                )?)
+            } else {
+                None
+            };
+            let fmt_idx = if has_acc { 3 } else { 2 };
+            let packed = match spv_inst.operands.get(fmt_idx) {
+                None => false,
+                Some(Operand::PackedVectorFormat(
+                    rspirv::spirv::PackedVectorFormat::PackedVectorFormat4x8Bit,
+                ))
+                | Some(Operand::LiteralBit32(0)) => true,
+                Some(other) => {
+                    return Err(FrontendError::Unsupported(format!(
+                        "integer dot product PackedVectorFormat {other:?} not supported",
+                    )));
+                }
+            };
+            let kind = match spv_inst.class.opcode {
+                SpvOp::SDot | SpvOp::SDotAccSat => IntDotKind::Signed,
+                SpvOp::UDot | SpvOp::UDotAccSat => IntDotKind::Unsigned,
+                SpvOp::SUDot | SpvOp::SUDotAccSat => IntDotKind::SignedUnsigned,
+                _ => unreachable!(),
+            };
+            let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+            insts.push(Inst {
+                op: Op::IntDot { kind, a, b, acc, packed },
+                result: Some(result),
+                source_spirv_offset,
+            });
+            Ok(())
+        }
 
         // OpMatrixTimesVector: matrix on the left, vector
         // on the right (column-major, per SPIR-V's
@@ -2560,7 +2656,7 @@ fn translate_inst(
                                 let Operand::IdRef(mid) = op else { continue };
                                 let msz = local_type_size(types, constants, *mid)
                                     .unwrap_or_else(|| crate::interface::ir_type_size_bytes_for(&types.types, *mid));
-                                let align = msz.min(16).max(4).next_power_of_two();
+                                let align = msz.clamp(1, 16).next_power_of_two();
                                 off = off.checked_next_multiple_of(align).ok_or_else(|| {
                                     FrontendError::Malformed("struct member offset overflow".into())
                                 })?;
@@ -7017,6 +7113,10 @@ fn push_ci(
     next_value_id: &mut u32,
 ) -> Value {
     let ty = match kind {
+        atrium_spv_ir::IntKind::I8 => Type::I8,
+        atrium_spv_ir::IntKind::U8 => Type::U8,
+        atrium_spv_ir::IntKind::I16 => Type::I16,
+        atrium_spv_ir::IntKind::U16 => Type::U16,
         atrium_spv_ir::IntKind::I32 => Type::I32,
         atrium_spv_ir::IntKind::U32 => Type::U32,
         atrium_spv_ir::IntKind::I64 => Type::I64,
@@ -7914,12 +8014,13 @@ fn local_type_size_inner(
     if let Ok(t) = types.get(type_id) {
         use atrium_spv_ir::Type;
         match t {
-            Type::F16 => return Some(2),
+            Type::I8 | Type::U8 => return Some(1),
+            Type::I16 | Type::U16 | Type::F16 => return Some(2),
             Type::Bool | Type::I32 | Type::U32 | Type::F32 => return Some(4),
             Type::I64 | Type::U64 | Type::F64 => return Some(8),
-            Type::Vec2(_) => return Some(8),
-            Type::Vec3(_) => return Some(12),
-            Type::Vec4(_) => return Some(16),
+            Type::Vec2(e) => return Some(2 * crate::interface::elem_byte_size(*e)),
+            Type::Vec3(e) => return Some(3 * crate::interface::elem_byte_size(*e)),
+            Type::Vec4(e) => return Some(4 * crate::interface::elem_byte_size(*e)),
             Type::RayQuery => return Some(128),
             _ => {}
         }
@@ -7949,7 +8050,8 @@ fn local_type_size_inner(
                 for op in &raw.operands {
                     let Operand::IdRef(id) = op else { return None };
                     let member_sz = local_type_size_inner(types, constants, *id, visiting, depth + 1)?;
-                    total = total.checked_add(member_sz)?;
+                    let align = member_sz.clamp(1, 16).next_power_of_two();
+                    total = total.checked_next_multiple_of(align)?.checked_add(member_sz)?;
                 }
                 Some(total)
             }
@@ -8086,7 +8188,7 @@ fn walk_access_chain_steps(
                             let msz = local_type_size(types, constants, *mid).unwrap_or_else(|| {
                                 crate::interface::ir_type_size_bytes_for(&types.types, *mid)
                             });
-                            let align = msz.min(16).max(4).next_power_of_two();
+                            let align = msz.clamp(1, 16).next_power_of_two();
                             off = off.checked_next_multiple_of(align).ok_or_else(|| {
                                 FrontendError::Malformed("struct member offset overflow".into())
                             })?;

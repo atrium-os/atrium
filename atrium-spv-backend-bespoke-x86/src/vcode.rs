@@ -683,6 +683,9 @@ fn elem_class(e: &VecElement) -> Result<Class, BackendError> {
     match e {
         VecElement::F32 => Ok(Class::X),
         VecElement::I32 | VecElement::U32 => Ok(Class::G),
+        VecElement::I8 | VecElement::U8 | VecElement::I16 | VecElement::U16 => {
+            unsupported("8/16-bit vectors")
+        }
         VecElement::F64 => unsupported("f64 vectors"),
     }
 }
@@ -1418,7 +1421,16 @@ impl<'f> Lower<'f> {
             Op::ConvertFToU(a) => self.lanewise1(inst, a, Class::X, |d, a| M::CvtFToU { d, a })?,
             Op::SConvert(a, IntKind::I32 | IntKind::U32)
             | Op::UConvert(a, IntKind::I32 | IntKind::U32)
-            | Op::FConvert(a, FloatKind::F32) => {
+                if matches!(a.ty, Type::I32 | Type::U32) =>
+            {
+                let res = Self::result(inst)?;
+                let la = self.lanes_of(a)?;
+                if lane_classes(&res.ty)? != la.iter().map(|v| self.class_of(*v)).collect::<Vec<_>>() {
+                    return unsupported(format!("{} {:?} -> {:?}", op_name(&inst.op), a.ty, res.ty));
+                }
+                self.lanes.insert(res.id, la);
+            }
+            Op::FConvert(a, FloatKind::F32) => {
                 let res = Self::result(inst)?;
                 let la = self.lanes_of(a)?;
                 if lane_classes(&res.ty)? != la.iter().map(|v| self.class_of(*v)).collect::<Vec<_>>() {

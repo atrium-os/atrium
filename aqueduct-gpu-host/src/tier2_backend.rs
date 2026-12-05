@@ -4673,6 +4673,11 @@ fn convert_blend_factor(f: WireBlendFactor) -> BlendFactor {
         WireBlendFactor::OneMinusSrcAlpha => BlendFactor::OneMinusSrcAlpha,
         WireBlendFactor::DstAlpha         => BlendFactor::DstAlpha,
         WireBlendFactor::OneMinusDstAlpha => BlendFactor::OneMinusDstAlpha,
+        // Tier-2 CPU rasterizer does not yet evaluate constant blend colors.
+        WireBlendFactor::ConstantColor
+        | WireBlendFactor::OneMinusConstantColor
+        | WireBlendFactor::ConstantAlpha
+        | WireBlendFactor::OneMinusConstantAlpha => BlendFactor::Zero,
     }
 }
 

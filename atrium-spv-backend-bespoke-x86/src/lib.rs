@@ -593,4 +593,79 @@ mod tests {
             Err(super::BackendError::Unsupported(_))
         ));
     }
+
+    #[test]
+    fn rejects_sub32_ints_and_int_dot_cleanly() {
+        use std::collections::HashMap;
+        use atrium_spv_ir::{
+            Block, BlockId, BlockKind, EntryPoint, Function, Inst, IntDotKind, IntKind, Module,
+            Op, ShaderStage, Type, Value, ValueId,
+        };
+
+        let make_mod = |insts: Vec<Inst>| {
+            let entry_block = BlockId(0);
+            let mut blocks = HashMap::new();
+            blocks.insert(entry_block, Block { id: entry_block, kind: BlockKind::Linear, insts });
+            Module {
+                functions: vec![Function {
+                    name: "main".to_string(),
+                    stage: ShaderStage::Compute,
+                    params: Vec::new(),
+                    return_type: Type::Void,
+                    entry_block,
+                    blocks,
+                    local_size: Some((1, 1, 1)),
+                    ssbo_bindings: HashMap::new(),
+                    workgroup_size: 0,
+                    workgroup_var_offset: HashMap::new(),
+                    output_varying_byte_offset: HashMap::new(),
+                    input_varying_byte_offset: HashMap::new(),
+                    frag_depth_output: None,
+                    ubo_bindings: HashMap::new(),
+                    varying_output_bytes: 0,
+                    scratch_bytes: 0,
+                    descriptor_arrays: Vec::new(),
+                }],
+                entry_points: vec![EntryPoint { stage: ShaderStage::Compute, function_index: 0, name: "main".to_string() }],
+                uniforms: Vec::new(),
+                push_constants_size: 0,
+                vertex_inputs: Vec::new(),
+                varyings: Vec::new(),
+            }
+        };
+
+        let c8 = Value { id: ValueId(1), ty: Type::I8 };
+        let c16 = Value { id: ValueId(2), ty: Type::U16 };
+        let c32a = Value { id: ValueId(3), ty: Type::I32 };
+        let c32b = Value { id: ValueId(4), ty: Type::I32 };
+        let dot_res = Value { id: ValueId(5), ty: Type::I32 };
+        let ret = Inst { op: Op::Return, result: None, source_spirv_offset: 0 };
+
+        for insts in [
+            vec![
+                Inst { op: Op::ConstInt { value: 7, kind: IntKind::I8 }, result: Some(c8), source_spirv_offset: 0 },
+                ret.clone(),
+            ],
+            vec![
+                Inst { op: Op::ConstInt { value: 9, kind: IntKind::U16 }, result: Some(c16), source_spirv_offset: 0 },
+                ret.clone(),
+            ],
+            vec![
+                Inst { op: Op::ConstInt { value: 0x0102_0304, kind: IntKind::I32 }, result: Some(c32a.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ConstInt { value: 0x0506_0708, kind: IntKind::I32 }, result: Some(c32b.clone()), source_spirv_offset: 0 },
+                Inst {
+                    op: Op::IntDot { kind: IntDotKind::Signed, a: c32a, b: c32b, acc: None, packed: true },
+                    result: Some(dot_res),
+                    source_spirv_offset: 0,
+                },
+                ret,
+            ],
+        ] {
+            let m = make_mod(insts);
+            assert!(matches!(
+                super::compile(&m, super::Target::X86_64FreeBSD),
+                Err(super::BackendError::Unsupported(_))
+            ));
+        }
+    }
 }

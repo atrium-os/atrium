@@ -147,11 +147,15 @@ fn map_ty(t: &spv::Type) -> Result<Ty, BuildError> {
     use spv::{Type as T, VecElement as E};
     let e = |e: &E| match e {
         E::F32 => Ok(Scalar::F32),
+        E::I8 | E::U8 => Ok(Scalar::I8),
+        E::I16 | E::U16 => Ok(Scalar::I16),
         E::I32 | E::U32 => Ok(Scalar::I32),
         E::F64 => unsup("f64 vectors"),
     };
     Ok(match t {
         T::Bool => Ty::BOOL,
+        T::I8 | T::U8 => Ty::I8,
+        T::I16 | T::U16 => Ty::I16,
         T::I32 | T::U32 => Ty::I32,
         T::I64 | T::U64 => Ty::I64,
         T::F16 => Ty::F16,
@@ -572,7 +576,12 @@ impl<'a> Builder<'a> {
                     Val::V(self.konst64(*value as u64))
                 } else {
                     let t = rt()?;
-                    let bits = if t == Ty::BOOL { (*value != 0) as u32 } else { *value as u32 };
+                    let bits = match t {
+                        Ty::BOOL => (*value != 0) as u32,
+                        Ty::I8 => (*value as u32) & 0xff,
+                        Ty::I16 => (*value as u32) & 0xffff,
+                        _ => *value as u32,
+                    };
                     Val::V(self.konst(bits, t))
                 }
             }
@@ -696,17 +705,18 @@ impl<'a> Builder<'a> {
                 // sign differs from the divisor's.
                 let (a, b) = (self.val(a)?, self.val(b)?);
                 let t = rt()?;
-                let z = self.konst(0, Ty::I32);
+                let st = Ty::S(t.scalar());
+                let z = if st == Ty::I64 { self.konst64(0) } else { self.konst(0, st) };
                 let mut parts = vec![];
                 for i in 0..t.comps() {
                     let (x, y) = (self.comp(r, a, i), self.comp(r, b, i));
-                    let rem = self.emit(r, Ty::I32, Op::Bin(BinOp::SRem, x, y));
-                    let sx = self.emit(r, Ty::I32, Op::Bin(BinOp::Xor, rem, y));
+                    let rem = self.emit(r, st, Op::Bin(BinOp::SRem, x, y));
+                    let sx = self.emit(r, st, Op::Bin(BinOp::Xor, rem, y));
                     let neg = self.emit(r, Ty::BOOL, Op::Cmp(CmpOp::SLt, sx, z));
                     let nz = self.emit(r, Ty::BOOL, Op::Cmp(CmpOp::INe, rem, z));
                     let fix = self.emit(r, Ty::BOOL, Op::Bin(BinOp::And, neg, nz));
-                    let adj = self.emit(r, Ty::I32, Op::Bin(BinOp::IAdd, rem, y));
-                    parts.push(self.emit(r, Ty::I32, Op::Select(fix, adj, rem)));
+                    let adj = self.emit(r, st, Op::Bin(BinOp::IAdd, rem, y));
+                    parts.push(self.emit(r, st, Op::Select(fix, adj, rem)));
                 }
                 Val::V(if parts.len() == 1 { parts[0] } else { self.emit(r, t, Op::Construct(parts)) })
             }
@@ -794,44 +804,111 @@ impl<'a> Builder<'a> {
                 }
             }
             S::ConvertSToF(a) | S::ConvertUToF(a) | S::ConvertFToS(a) | S::ConvertFToU(a) => {
-                let o = match &inst.op {
-                    S::ConvertSToF(_) => ConvOp::SToF,
-                    S::ConvertUToF(_) => ConvOp::UToF,
-                    S::ConvertFToS(_) => ConvOp::FToS,
-                    _ => ConvOp::FToU,
-                };
+                let signed = matches!(&inst.op, S::ConvertSToF(_) | S::ConvertFToS(_));
+                let to_float = matches!(&inst.op, S::ConvertSToF(_) | S::ConvertUToF(_));
                 let a = self.val(a)?;
-                // `float(b)` on a bool: 0/1 as an integer first.
-                let a = if self.out.ty(a).scalar() == Scalar::Bool && matches!(o, ConvOp::SToF | ConvOp::UToF) {
-                    let t = self.out.ty(a);
-                    let mut parts = vec![];
-                    for i in 0..t.comps() {
-                        let c = self.comp(r, a, i);
-                        parts.push(self.emit(r, Ty::I32, Op::Conv(ConvOp::BoolToI, c)));
-                    }
-                    if parts.len() == 1 { parts[0] } else { self.emit(r, Ty::V(Scalar::I32, t.comps() as u8), Op::Construct(parts)) }
+                let src_ty = self.out.ty(a);
+                let dst_ty = rt()?;
+                let mut parts = Vec::with_capacity(dst_ty.comps());
+                for i in 0..dst_ty.comps() {
+                    let c = self.comp(r, a, i);
+                    let out_c = if to_float {
+                        let i32_v = match src_ty.scalar() {
+                            Scalar::Bool => self.emit(r, Ty::I32, Op::Conv(ConvOp::BoolToI, c)),
+                            Scalar::I8 | Scalar::I16 => {
+                                let ext = if signed { ConvOp::SExt } else { ConvOp::ZExt };
+                                self.emit(r, Ty::I32, Op::Conv(ext, c))
+                            }
+                            Scalar::I32 => c,
+                            Scalar::I64 | Scalar::F16 | Scalar::F32 => {
+                                return unsup(format!("int-to-float from {src_ty}"));
+                            }
+                        };
+                        let f32_v = self.emit(
+                            r,
+                            Ty::F32,
+                            Op::Conv(if signed { ConvOp::SToF } else { ConvOp::UToF }, i32_v),
+                        );
+                        if dst_ty.scalar() == Scalar::F16 {
+                            self.emit(r, Ty::F16, Op::Conv(ConvOp::F32ToF16, f32_v))
+                        } else {
+                            f32_v
+                        }
+                    } else {
+                        let f32_v = match src_ty.scalar() {
+                            Scalar::F16 => self.emit(r, Ty::F32, Op::Conv(ConvOp::F16ToF32, c)),
+                            Scalar::F32 => c,
+                            _ => return unsup(format!("float-to-int from {src_ty}")),
+                        };
+                        let i32_v = self.emit(
+                            r,
+                            Ty::I32,
+                            Op::Conv(if signed { ConvOp::FToS } else { ConvOp::FToU }, f32_v),
+                        );
+                        match dst_ty.scalar() {
+                            Scalar::I8 | Scalar::I16 => {
+                                self.emit(r, Ty::S(dst_ty.scalar()), Op::Conv(ConvOp::Trunc, i32_v))
+                            }
+                            Scalar::I32 => i32_v,
+                            _ => return unsup(format!("float-to-int to {dst_ty}")),
+                        }
+                    };
+                    parts.push(out_c);
+                }
+                Val::V(if parts.len() == 1 {
+                    parts[0]
                 } else {
-                    a
-                };
-                Val::V(self.map_n(r, rt()?, &[a], &|x| Op::Conv(o, x[0])))
+                    self.emit(r, dst_ty, Op::Construct(parts))
+                })
             }
             S::SConvert(a, k) | S::UConvert(a, k) => {
                 let x = self.val(a)?;
                 let src_ty = self.out.ty(x);
                 let dst_ty = rt()?;
+                let signed = matches!(&inst.op, S::SConvert(..));
                 if src_ty == dst_ty {
                     Val::V(x)
-                } else if src_ty == Ty::I32 && dst_ty == Ty::I64 {
-                    let op = if matches!(&inst.op, S::SConvert(..)) {
-                        ConvOp::I32ToI64S
-                    } else {
-                        ConvOp::I32ToI64U
-                    };
-                    Val::V(self.emit(r, Ty::I64, Op::Conv(op, x)))
-                } else if src_ty == Ty::I64 && dst_ty == Ty::I32 {
-                    Val::V(self.emit(r, Ty::I32, Op::Conv(ConvOp::I64ToI32, x)))
                 } else {
-                    return unsup(format!("integer conversion {src_ty} -> {dst_ty} ({k:?})"));
+                    let src_s = src_ty.scalar();
+                    let dst_s = dst_ty.scalar();
+                    if src_ty.comps() != dst_ty.comps()
+                        || !matches!(src_s, Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64)
+                        || !matches!(dst_s, Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64)
+                    {
+                        return unsup(format!("integer conversion {src_ty} -> {dst_ty} ({k:?})"));
+                    }
+                    let mut parts = Vec::with_capacity(dst_ty.comps());
+                    for i in 0..dst_ty.comps() {
+                        let c = self.comp(r, x, i);
+                        let converted = if src_s == dst_s {
+                            c
+                        } else if src_s == Scalar::I32 && dst_s == Scalar::I64 {
+                            let op = if signed { ConvOp::I32ToI64S } else { ConvOp::I32ToI64U };
+                            self.emit(r, Ty::I64, Op::Conv(op, c))
+                        } else if src_s == Scalar::I64 && dst_s == Scalar::I32 {
+                            self.emit(r, Ty::I32, Op::Conv(ConvOp::I64ToI32, c))
+                        } else if src_s.bytes() < dst_s.bytes() {
+                            let ext = if signed { ConvOp::SExt } else { ConvOp::ZExt };
+                            if dst_s == Scalar::I64 {
+                                let w32 = self.emit(r, Ty::I32, Op::Conv(ext, c));
+                                let op64 = if signed { ConvOp::I32ToI64S } else { ConvOp::I32ToI64U };
+                                self.emit(r, Ty::I64, Op::Conv(op64, w32))
+                            } else {
+                                self.emit(r, Ty::S(dst_s), Op::Conv(ext, c))
+                            }
+                        } else if src_s == Scalar::I64 {
+                            let w32 = self.emit(r, Ty::I32, Op::Conv(ConvOp::I64ToI32, c));
+                            self.emit(r, Ty::S(dst_s), Op::Conv(ConvOp::Trunc, w32))
+                        } else {
+                            self.emit(r, Ty::S(dst_s), Op::Conv(ConvOp::Trunc, c))
+                        };
+                        parts.push(converted);
+                    }
+                    Val::V(if parts.len() == 1 {
+                        parts[0]
+                    } else {
+                        self.emit(r, dst_ty, Op::Construct(parts))
+                    })
                 }
             }
             S::FConvert(a, k) => {
@@ -893,6 +970,20 @@ impl<'a> Builder<'a> {
                     });
                 }
                 Val::V(acc.unwrap())
+            }
+            S::IntDot { kind, a, b, acc, packed } => {
+                let a = self.val(a)?;
+                let b = self.val(b)?;
+                let acc = match acc {
+                    Some(c) => Some(self.val(c)?),
+                    None => None,
+                };
+                let kind = match kind {
+                    spv::IntDotKind::Signed => IntDotKind::Signed,
+                    spv::IntDotKind::Unsigned => IntDotKind::Unsigned,
+                    spv::IntDotKind::SignedUnsigned => IntDotKind::SignedUnsigned,
+                };
+                Val::V(self.emit(r, rt()?, Op::IntDot { kind, a, b, acc, packed: *packed }))
             }
             S::LoadBuiltin(k) => {
                 let (b, t) = match k {

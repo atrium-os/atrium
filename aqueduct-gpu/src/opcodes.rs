@@ -341,6 +341,9 @@ pub enum FrameOp {
     /// Toggle the primitive-restart path
     /// (`vkCmdSetPrimitiveRestartEnable`).  4-byte VkBool32.
     SetPrimitiveRestartEnable  = 0x0087,
+    /// Set dynamic blend constants (`vkCmdSetBlendConstants`).
+    /// Body: four f32s `[R, G, B, A]` (16 bytes).
+    SetBlendConstants          = 0x0088,
 
     /// Non-indexed draw.
     Draw            = 0x0040,
@@ -359,6 +362,8 @@ pub enum FrameOp {
     Dispatch        = 0x0050,
     /// Compute dispatch with grid dims read from a buffer.
     DispatchIndirect= 0x0051,
+    /// Compute dispatch with non-zero base workgroup offset (`vkCmdDispatchBase`).
+    DispatchBase    = 0x0052,
 
     /// Copy from a buffer to an image.
     CopyBufToImg    = 0x0060,
@@ -380,6 +385,14 @@ pub enum FrameOp {
     /// Resolve a multisampled image into a single-sampled image
     /// (`vkCmdResolveImage`).
     ResolveImage    = 0x0067,
+    /// Clear a colour image across one or more subresource ranges
+    /// (`vkCmdClearColorImage`).
+    ClearColorImage = 0x0068,
+    /// Clear a depth/stencil image across one or more subresource ranges
+    /// (`vkCmdClearDepthStencilImage`).
+    ClearDepthStencilImage = 0x0069,
+    /// Inline buffer update (`vkCmdUpdateBuffer`).
+    UpdateBuffer    = 0x006A,
 
     /// Pipeline-barrier between stages and resources.
     PipelineBarrier = 0x0070,
@@ -443,6 +456,7 @@ impl FrameOp {
             0x0085 => FrameOp::SetDepthBiasEnable,
             0x0086 => FrameOp::SetDepthBias,
             0x0087 => FrameOp::SetPrimitiveRestartEnable,
+            0x0088 => FrameOp::SetBlendConstants,
             0x0040 => FrameOp::Draw,
             0x0041 => FrameOp::DrawIndexed,
             0x0042 => FrameOp::DrawIndirect,
@@ -451,6 +465,7 @@ impl FrameOp {
             0x0045 => FrameOp::DrawIndexedIndirectCount,
             0x0050 => FrameOp::Dispatch,
             0x0051 => FrameOp::DispatchIndirect,
+            0x0052 => FrameOp::DispatchBase,
             0x0060 => FrameOp::CopyBufToImg,
             0x0061 => FrameOp::CopyImgToBuf,
             0x0062 => FrameOp::Blit,
@@ -459,6 +474,9 @@ impl FrameOp {
             0x0065 => FrameOp::CopyImage,
             0x0066 => FrameOp::ClearAttachments,
             0x0067 => FrameOp::ResolveImage,
+            0x0068 => FrameOp::ClearColorImage,
+            0x0069 => FrameOp::ClearDepthStencilImage,
+            0x006A => FrameOp::UpdateBuffer,
             0x0070 => FrameOp::PipelineBarrier,
             0x0090 => FrameOp::HostSplit,
             0x00A0 => FrameOp::BuildAccelerationStructures,
@@ -521,14 +539,16 @@ mod tests {
             FrameOp::SetStencilCompareMask, FrameOp::SetStencilWriteMask,
             FrameOp::SetStencilReference,
             FrameOp::SetDepthBiasEnable, FrameOp::SetDepthBias,
-            FrameOp::SetPrimitiveRestartEnable,
+            FrameOp::SetPrimitiveRestartEnable, FrameOp::SetBlendConstants,
             FrameOp::Draw, FrameOp::DrawIndexed, FrameOp::DrawIndirect,
             FrameOp::DrawIndexedIndirect, FrameOp::DrawIndirectCount,
             FrameOp::DrawIndexedIndirectCount,
-            FrameOp::Dispatch, FrameOp::DispatchIndirect,
+            FrameOp::Dispatch, FrameOp::DispatchIndirect, FrameOp::DispatchBase,
             FrameOp::CopyBufToImg, FrameOp::CopyImgToBuf, FrameOp::Blit,
             FrameOp::FillBuffer, FrameOp::CopyBuffer, FrameOp::CopyImage,
             FrameOp::ClearAttachments, FrameOp::ResolveImage,
+            FrameOp::ClearColorImage, FrameOp::ClearDepthStencilImage,
+            FrameOp::UpdateBuffer,
             FrameOp::PipelineBarrier,
             FrameOp::HostSplit,
             FrameOp::BuildAccelerationStructures,

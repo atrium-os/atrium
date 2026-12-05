@@ -2643,7 +2643,7 @@ fn swapchain_ring_acquire_present_round_trip() {
     assert_eq!(acquired, [0, 1, 2, 0]);
 
     // Present is a no-op success (today).
-    let mut present_info = [0u8; 56];
+    let mut present_info = [0u8; 64];
     present_info[0..4].copy_from_slice(&1000001001u32.to_le_bytes());
     let r = unsafe { vkQueuePresentKHR(queue, present_info.as_ptr() as *const _) };
     assert_eq!(r, 0);

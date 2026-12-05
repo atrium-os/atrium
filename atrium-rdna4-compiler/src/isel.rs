@@ -912,7 +912,12 @@ impl<'a> Isel<'a> {
         let rty = res.map(|r| self.ty(r));
         match &i.op {
             Op::Const(b) => {
-                self.consts.insert(res.unwrap(), *b);
+                let norm = match rty {
+                    Some(Ty::I8) => *b & 0xff,
+                    Some(Ty::I16) => *b & 0xffff,
+                    _ => *b,
+                };
+                self.consts.insert(res.unwrap(), norm);
             }
             Op::ConstI64(b) => {
                 self.consts64.insert(res.unwrap(), *b);
@@ -939,6 +944,22 @@ impl<'a> Isel<'a> {
                         self.valu_sdst("V_SUB_CO_CI_U32", O::R(d, 1), Some(c1), vec![O::Imm(0), x1, c0], 0);
                     }
                     _ => return unsup(format!("64-bit unary {o:?}")),
+                }
+            }
+            Op::Un(o, a) if matches!(rty, Some(Ty::I8) | Some(Ty::I16)) => {
+                let ty = rty.unwrap();
+                let s = self.src(*a, 0)?;
+                let d = O::R(self.def_v(res.unwrap()), 0);
+                match o {
+                    UnOp::INeg => {
+                        self.valu("V_SUB_NC_U32", d, vec![O::Imm(0), s], 0);
+                        self.mask_sub32(d, ty);
+                    }
+                    UnOp::Not => {
+                        self.valu("V_NOT_B32", d, vec![s], 0);
+                        self.mask_sub32(d, ty);
+                    }
+                    _ => return unsup(format!("sub-32-bit unary {o:?}")),
                 }
             }
             Op::Un(o, a) => {
@@ -1025,6 +1046,53 @@ impl<'a> Isel<'a> {
                     _ => return unsup(format!("64-bit binary {o:?}")),
                 }
             }
+            Op::Bin(o, a, b) if matches!(rty, Some(Ty::I8) | Some(Ty::I16)) => {
+                let ty = rty.unwrap();
+                let (x, y) = (self.src(*a, 0)?, self.src(*b, 0)?);
+                let d = O::R(self.def_v(res.unwrap()), 0);
+                match o {
+                    BinOp::IAdd => {
+                        self.valu("V_ADD_NC_U32", d, vec![x, y], 0);
+                        self.mask_sub32(d, ty);
+                    }
+                    BinOp::ISub => {
+                        self.valu("V_SUB_NC_U32", d, vec![x, y], 0);
+                        self.mask_sub32(d, ty);
+                    }
+                    BinOp::IMul => {
+                        self.valu("V_MUL_LO_U32", d, vec![x, y], 0);
+                        self.mask_sub32(d, ty);
+                    }
+                    BinOp::And => self.valu("V_AND_B32", d, vec![x, y], 0),
+                    BinOp::Or => self.valu("V_OR_B32", d, vec![x, y], 0),
+                    BinOp::Xor => self.valu("V_XOR_B32", d, vec![x, y], 0),
+                    BinOp::Shl => {
+                        let sh = self.shift_amt(y, ty);
+                        self.valu("V_LSHLREV_B32", d, vec![sh, x], 0);
+                        self.mask_sub32(d, ty);
+                    }
+                    BinOp::LShr => {
+                        let sh = self.shift_amt(y, ty);
+                        self.valu("V_LSHRREV_B32", d, vec![sh, x], 0);
+                    }
+                    BinOp::AShr => {
+                        let sx = self.sext_sub32(x, ty);
+                        let sh = self.shift_amt(y, ty);
+                        self.valu("V_ASHRREV_I32", d, vec![sh, sx], 0);
+                        self.mask_sub32(d, ty);
+                    }
+                    BinOp::UDiv | BinOp::UMod => {
+                        self.idiv(*o, d, x, y);
+                    }
+                    BinOp::SDiv | BinOp::SRem => {
+                        let sx = self.sext_sub32(x, ty);
+                        let sy = self.sext_sub32(y, ty);
+                        self.idiv(*o, d, sx, sy);
+                        self.mask_sub32(d, ty);
+                    }
+                    _ => return unsup(format!("sub-32-bit binary {o:?}")),
+                }
+            }
             Op::Bin(o, a, b) => {
                 let (x, y) = (self.src(*a, 0)?, self.src(*b, 0)?);
                 let d = O::R(self.def_v(res.unwrap()), 0);
@@ -1054,6 +1122,9 @@ impl<'a> Isel<'a> {
                 };
                 self.valu(name, d, if swap { vec![y, x] } else { vec![x, y] }, 0);
             }
+            Op::IntDot { kind, a, b, acc, packed } => {
+                self.emit_int_dot(res.unwrap(), *kind, *a, *b, *acc, *packed)?;
+            }
             Op::Fma(a, b, c) => {
                 let s = vec![self.src(*a, 0)?, self.src(*b, 0)?, self.src(*c, 0)?];
                 let d = O::R(self.def_v(res.unwrap()), 0);
@@ -1081,6 +1152,25 @@ impl<'a> Isel<'a> {
                 if self.ty(*a) == Ty::BOOL {
                     let name = if *o == CmpOp::IEq { "S_XNOR_B32" } else { "S_XOR_B32" };
                     self.salu(name, d, vec![x, y]);
+                    return Ok(());
+                }
+                let aty = self.ty(*a);
+                if matches!(aty, Ty::I8 | Ty::I16) {
+                    if matches!(o, CmpOp::SLt | CmpOp::SLe) {
+                        let sx = self.sext_sub32(x, aty);
+                        let sy = self.sext_sub32(y, aty);
+                        let name = if *o == CmpOp::SLt { "V_CMP_LT_I32" } else { "V_CMP_LE_I32" };
+                        self.valu(name, d, vec![sx, sy], 0);
+                    } else {
+                        let name = match o {
+                            CmpOp::IEq => "V_CMP_EQ_U32",
+                            CmpOp::INe => "V_CMP_NE_U32",
+                            CmpOp::ULt => "V_CMP_LT_U32",
+                            CmpOp::ULe => "V_CMP_LE_U32",
+                            _ => return Err(Error::Internal(format!("float cmp {o:?} on {aty}"))),
+                        };
+                        self.valu(name, d, vec![x, y], 0);
+                    }
                     return Ok(());
                 }
                 let name = match o {
@@ -1149,9 +1239,55 @@ impl<'a> Isel<'a> {
                     }
                     ConvOp::F16ToF32 => self.valu("V_CVT_F32_F16", d, vec![s], 0),
                     ConvOp::F32ToF16 => self.valu("V_CVT_F16_F32", d, vec![s], 0),
+                    ConvOp::SExt => {
+                        let src_ty = self.ty(*a);
+                        let dst_ty = rty.unwrap();
+                        let width = match src_ty {
+                            Ty::I8 => 8u32,
+                            Ty::I16 => 16,
+                            Ty::I32 => 32,
+                            _ => return Err(Error::Internal(format!("SExt from {src_ty}"))),
+                        };
+                        if dst_ty == Ty::I64 {
+                            if width < 32 {
+                                self.valu("V_BFE_I32", O::R(d_vr, 0), vec![s, O::Imm(0), O::Imm(width)], 0);
+                            } else {
+                                self.valu("V_MOV_B32", O::R(d_vr, 0), vec![s], 0);
+                            }
+                            self.valu("V_ASHRREV_I32", O::R(d_vr, 1), vec![O::Imm(31), O::R(d_vr, 0)], 0);
+                        } else {
+                            self.valu("V_BFE_I32", d, vec![s, O::Imm(0), O::Imm(width)], 0);
+                            self.mask_sub32(d, dst_ty);
+                        }
+                    }
+                    ConvOp::ZExt => {
+                        let dst_ty = rty.unwrap();
+                        if dst_ty == Ty::I64 {
+                            self.valu("V_MOV_B32", O::R(d_vr, 0), vec![s], 0);
+                            self.valu("V_MOV_B32", O::R(d_vr, 1), vec![O::Imm(0)], 0);
+                        } else {
+                            self.valu("V_MOV_B32", d, vec![s], 0);
+                            self.mask_sub32(d, dst_ty);
+                        }
+                    }
+                    ConvOp::Trunc => {
+                        let dst_ty = rty.unwrap();
+                        self.valu("V_MOV_B32", d, vec![s], 0);
+                        self.mask_sub32(d, dst_ty);
+                    }
                 }
             }
-            Op::Bitcast(a) if self.consts64.contains_key(a) => {
+            Op::Bitcast(a)
+                if self.ty(*a).scalar() == Scalar::Bool
+                    || rty.is_some_and(|d| d.scalar() == Scalar::Bool) =>
+            {
+                return unsup("bitcast with bool");
+            }
+            Op::Bitcast(a)
+                if self.consts64.contains_key(a)
+                    && self.ty(*a).comps() == rty.unwrap().comps()
+                    && self.ty(*a).scalar().bytes() == rty.unwrap().scalar().bytes() =>
+            {
                 let k64 = self.consts64[a];
                 if rty == Some(Ty::I64) {
                     self.consts64.insert(res.unwrap(), k64);
@@ -1163,17 +1299,26 @@ impl<'a> Isel<'a> {
                     }
                 }
             }
-            Op::Bitcast(a) | Op::Extract(a, _) if self.consts.contains_key(a) => {
-                let k = match &i.op {
-                    Op::Extract(_, _) => return unsup("extract from a constant vector"),
-                    _ => self.consts[a],
-                };
-                self.consts.insert(res.unwrap(), k);
+            Op::Bitcast(a)
+                if self.consts.contains_key(a)
+                    && self.ty(*a).comps() == rty.unwrap().comps()
+                    && self.ty(*a).scalar().bytes() == rty.unwrap().scalar().bytes() =>
+            {
+                self.consts.insert(res.unwrap(), self.consts[a]);
+            }
+            Op::Extract(a, _) if self.consts.contains_key(a) => {
+                return unsup("extract from a constant vector");
             }
             Op::Bitcast(a) => {
-                let m = self.map[a];
-                self.alias(*a, res.unwrap());
-                self.map.insert(res.unwrap(), m);
+                let src_ty = self.ty(*a);
+                let dst_ty = rty.unwrap();
+                if src_ty.comps() == dst_ty.comps() && src_ty.scalar().bytes() == dst_ty.scalar().bytes() {
+                    let m = self.map[a];
+                    self.alias(*a, res.unwrap());
+                    self.map.insert(res.unwrap(), m);
+                } else {
+                    self.emit_bitcast_repack(*a, res.unwrap(), src_ty, dst_ty)?;
+                }
             }
             Op::Extract(a, k) => {
                 let (r, o) = self.map[a];
@@ -1192,53 +1337,98 @@ impl<'a> Isel<'a> {
                 let Some(&o) = self.consts.get(off) else {
                     return unsup("a stage input read at a dynamic offset");
                 };
+                let ty = self.ty(res.unwrap());
+                let input = self.f.inputs.get(*k as usize).ok_or_else(|| Error::Unsupported("missing stage input".into()))?;
                 if self.f.stage == Stage::Vertex {
                     if self.abi.vertex_attributes().is_empty() {
                         return unsup("vertex input requires a checked fetch layout");
                     }
-                    let ty = self.ty(res.unwrap());
-                    let input = self.f.inputs.get(*k as usize).ok_or_else(|| Error::Unsupported("missing vertex input".into()))?;
                     if ty.scalar() != Scalar::F32 || o % 4 != 0 ||
                         u64::from(o) + 4 * ty.comps() as u64 > 4 * input.ty.comps() as u64 {
                         return unsup("vertex input read outside its attribute");
                     }
+                } else if !matches!(ty.scalar(), Scalar::F32 | Scalar::I32)
+                    || !matches!(input.ty.scalar(), Scalar::F32 | Scalar::I32)
+                    || o % 4 != 0
+                    || u64::from(o) + 4 * ty.comps() as u64 > 4 * input.ty.comps() as u64
+                {
+                    return unsup("fragment input must be 32-bit aligned and within its varying");
                 }
                 let r = *self.in_regs.get(*k as usize).ok_or_else(|| Error::Unsupported("missing stage input".into()))?;
                 self.map.insert(res.unwrap(), (r, (o / 4) as u8));
             }
             Op::Load(Space::Workgroup, off) => {
                 let r = res.unwrap();
-                if self.ty(r) == Ty::BOOL {
+                let ty = self.ty(r);
+                if ty == Ty::BOOL {
                     return unsup("bool load");
                 }
-                let name = if self.ty(r) == Ty::F16 {
-                    "DS_LOAD_U16"
-                } else {
-                    match Self::dwords(self.ty(r)) {
-                        1 => "DS_LOAD_B32",
-                        2 => "DS_LOAD_B64",
-                        3 => "DS_LOAD_B96",
-                        _ => "DS_LOAD_B128",
-                    }
-                };
                 let (addr, o) = self.ds_address(*off)?;
                 let d = self.def_v(r);
-                self.mi.push(MI::Ds { name, vdst: Some(O::R(d, 0)), addr, data: None, data1: None, off: o });
+                if matches!(ty.scalar(), Scalar::I8 | Scalar::I16) && ty.comps() > 1 {
+                    let elem = ty.scalar().bytes() as usize;
+                    let name = if elem == 1 { "DS_LOAD_U8" } else { "DS_LOAD_U16" };
+                    for k in 0..ty.comps() {
+                        let (ak, ok) = self.ds_address_plus(addr, o, (k * elem) as u32);
+                        self.mi.push(MI::Ds {
+                            name,
+                            vdst: Some(O::R(d, k as u8)),
+                            addr: ak,
+                            data: None,
+                            data1: None,
+                            off: ok,
+                        });
+                    }
+                } else {
+                    let name = match ty {
+                        Ty::I8 => "DS_LOAD_U8",
+                        Ty::I16 | Ty::F16 => "DS_LOAD_U16",
+                        _ => match Self::dwords(ty) {
+                            1 => "DS_LOAD_B32",
+                            2 => "DS_LOAD_B64",
+                            3 => "DS_LOAD_B96",
+                            _ => "DS_LOAD_B128",
+                        },
+                    };
+                    self.mi.push(MI::Ds { name, vdst: Some(O::R(d, 0)), addr, data: None, data1: None, off: o });
+                }
             }
             Op::Store(Space::Workgroup, off, v) => {
-                let name = if self.ty(*v) == Ty::F16 {
-                    "DS_STORE_B16"
-                } else {
-                    match Self::dwords(self.ty(*v)) {
-                        1 => "DS_STORE_B32",
-                        2 => "DS_STORE_B64",
-                        3 => "DS_STORE_B96",
-                        _ => "DS_STORE_B128",
-                    }
-                };
+                let ty = self.ty(*v);
+                if ty == Ty::BOOL {
+                    return unsup("bool store");
+                }
                 let (addr, o) = self.ds_address(*off)?;
-                let data = self.vgroup(*v)?;
-                self.mi.push(MI::Ds { name, vdst: None, addr, data: Some(data), data1: None, off: o });
+                if matches!(ty.scalar(), Scalar::I8 | Scalar::I16) && ty.comps() > 1 {
+                    let elem = ty.scalar().bytes() as usize;
+                    let name = if elem == 1 { "DS_STORE_B8" } else { "DS_STORE_B16" };
+                    for k in 0..ty.comps() {
+                        let (ak, ok) = self.ds_address_plus(addr, o, (k * elem) as u32);
+                        let s = self.src(*v, k as u8)?;
+                        let vk = match s {
+                            O::R(vr, c) if self.vregs[vr as usize].class == Class::V => O::R(vr, c),
+                            _ => {
+                                let t = O::R(self.vreg(Class::V, 1), 0);
+                                self.valu("V_MOV_B32", t, vec![s], 0);
+                                t
+                            }
+                        };
+                        self.mi.push(MI::Ds { name, vdst: None, addr: ak, data: Some(vk), data1: None, off: ok });
+                    }
+                } else {
+                    let name = match ty {
+                        Ty::I8 => "DS_STORE_B8",
+                        Ty::I16 | Ty::F16 => "DS_STORE_B16",
+                        _ => match Self::dwords(ty) {
+                            1 => "DS_STORE_B32",
+                            2 => "DS_STORE_B64",
+                            3 => "DS_STORE_B96",
+                            _ => "DS_STORE_B128",
+                        },
+                    };
+                    let data = self.vgroup(*v)?;
+                    self.mi.push(MI::Ds { name, vdst: None, addr, data: Some(data), data1: None, off: o });
+                }
             }
             Op::Atomic(o, Space::Workgroup, off, v) => {
                 let r = res.unwrap();
@@ -1296,16 +1486,20 @@ impl<'a> Isel<'a> {
             }
             Op::Load(space @ (Space::Private(idx) | Space::RayPayload(idx) | Space::HitAttribute(idx) | Space::CallableData(idx)), off) => {
                 let r = res.unwrap();
-                let n = Self::dwords(self.ty(r));
+                let ty = self.ty(r);
+                let n = Self::dwords(ty);
                 let key = Self::priv_key(*space, *idx);
                 let slots = self.priv_slots.get(&key).cloned().ok_or_else(|| {
                     Error::Internal(format!("private slot {space:?} not preallocated"))
                 })?;
-                let d = self.def_v(r);
                 if let Some(byte_off) = self.consts.get(off).copied() {
                     if byte_off % 4 != 0 {
                         return unsup("unaligned private load");
                     }
+                    if ty.scalar().bytes() < 4 && ty.comps() > 1 {
+                        return unsup("sub-32-bit vector private load");
+                    }
+                    let d = self.def_v(r);
                     let base = (byte_off / 4) as usize;
                     for c in 0..n as usize {
                         let s = slots.get(base + c).copied().ok_or_else(|| {
@@ -1317,6 +1511,10 @@ impl<'a> Isel<'a> {
                         self.valu("V_MOV_B32", O::R(d, c as u8), vec![O::R(s, 0)], 0);
                     }
                 } else {
+                    if ty.scalar().bytes() < 4 {
+                        return unsup("dynamic sub-32-bit private load");
+                    }
+                    let d = self.def_v(r);
                     let word_idx = O::R(self.vreg(Class::V, 1), 0);
                     let off_v = self.src(*off, 0)?;
                     self.valu("V_LSHRREV_B32", word_idx, vec![O::Imm(2), off_v], 0);
@@ -1334,7 +1532,8 @@ impl<'a> Isel<'a> {
                 }
             }
             Op::Store(space @ (Space::Private(idx) | Space::RayPayload(idx) | Space::HitAttribute(idx) | Space::CallableData(idx)), off, v) => {
-                let n = Self::dwords(self.ty(*v));
+                let ty = self.ty(*v);
+                let n = Self::dwords(ty);
                 let key = Self::priv_key(*space, *idx);
                 let slots = self.priv_slots.get(&key).cloned().ok_or_else(|| {
                     Error::Internal(format!("private slot {space:?} not preallocated"))
@@ -1342,6 +1541,9 @@ impl<'a> Isel<'a> {
                 if let Some(byte_off) = self.consts.get(off).copied() {
                     if byte_off % 4 != 0 {
                         return unsup("unaligned private store");
+                    }
+                    if ty.scalar().bytes() < 4 && ty.comps() > 1 {
+                        return unsup("sub-32-bit vector private store");
                     }
                     let base = (byte_off / 4) as usize;
                     for c in 0..n as usize {
@@ -1355,6 +1557,9 @@ impl<'a> Isel<'a> {
                         self.valu("V_MOV_B32", O::R(dst, 0), vec![s], 0);
                     }
                 } else {
+                    if ty.scalar().bytes() < 4 {
+                        return unsup("dynamic sub-32-bit private store");
+                    }
                     let word_idx = O::R(self.vreg(Class::V, 1), 0);
                     let off_v = self.src(*off, 0)?;
                     self.valu("V_LSHRREV_B32", word_idx, vec![O::Imm(2), off_v], 0);
@@ -1396,21 +1601,40 @@ impl<'a> Isel<'a> {
                 let saddr = self.saddr(*space)?;
                 let (vaddr, ioff) = self.address(*off)?;
                 let r = res.unwrap();
-                if self.ty(r) == Ty::BOOL {
+                let ty = self.ty(r);
+                if ty == Ty::BOOL {
                     return unsup("bool load");
                 }
-                let name = if self.ty(r) == Ty::F16 {
-                    "GLOBAL_LOAD_U16"
-                } else {
-                    match Self::dwords(self.ty(r)) {
-                        1 => "GLOBAL_LOAD_B32",
-                        2 => "GLOBAL_LOAD_B64",
-                        3 => "GLOBAL_LOAD_B96",
-                        _ => "GLOBAL_LOAD_B128",
-                    }
-                };
                 let d = self.def_v(r);
-                self.mi.push(MI::Global { name, vdst: Some(O::R(d, 0)), vaddr, saddr, data: None, ioff, th: 0, scope: 0 });
+                if matches!(ty.scalar(), Scalar::I8 | Scalar::I16) && ty.comps() > 1 {
+                    let elem = ty.scalar().bytes() as usize;
+                    let name = if elem == 1 { "GLOBAL_LOAD_U8" } else { "GLOBAL_LOAD_U16" };
+                    for k in 0..ty.comps() {
+                        let (vk, ik) = self.global_address_plus(vaddr, ioff, (k * elem) as i32);
+                        self.mi.push(MI::Global {
+                            name,
+                            vdst: Some(O::R(d, k as u8)),
+                            vaddr: vk,
+                            saddr,
+                            data: None,
+                            ioff: ik,
+                            th: 0,
+                            scope: 0,
+                        });
+                    }
+                } else {
+                    let name = match ty {
+                        Ty::I8 => "GLOBAL_LOAD_U8",
+                        Ty::I16 | Ty::F16 => "GLOBAL_LOAD_U16",
+                        _ => match Self::dwords(ty) {
+                            1 => "GLOBAL_LOAD_B32",
+                            2 => "GLOBAL_LOAD_B64",
+                            3 => "GLOBAL_LOAD_B96",
+                            _ => "GLOBAL_LOAD_B128",
+                        },
+                    };
+                    self.mi.push(MI::Global { name, vdst: Some(O::R(d, 0)), vaddr, saddr, data: None, ioff, th: 0, scope: 0 });
+                }
             }
             Op::Store(space, off, v) => {
                 let save = if matches!(space, Space::Buffer { .. }) {
@@ -1420,18 +1644,49 @@ impl<'a> Isel<'a> {
                 };
                 let saddr = self.saddr(*space)?;
                 let (vaddr, ioff) = self.address(*off)?;
-                let name = if self.ty(*v) == Ty::F16 {
-                    "GLOBAL_STORE_B16"
-                } else {
-                    match Self::dwords(self.ty(*v)) {
-                        1 => "GLOBAL_STORE_B32",
-                        2 => "GLOBAL_STORE_B64",
-                        3 => "GLOBAL_STORE_B96",
-                        _ => "GLOBAL_STORE_B128",
+                let ty = self.ty(*v);
+                if ty == Ty::BOOL {
+                    return unsup("bool store");
+                }
+                if matches!(ty.scalar(), Scalar::I8 | Scalar::I16) && ty.comps() > 1 {
+                    let elem = ty.scalar().bytes() as usize;
+                    let name = if elem == 1 { "GLOBAL_STORE_B8" } else { "GLOBAL_STORE_B16" };
+                    for k in 0..ty.comps() {
+                        let (vk, ik) = self.global_address_plus(vaddr, ioff, (k * elem) as i32);
+                        let s = self.src(*v, k as u8)?;
+                        let dk = match s {
+                            O::R(vr, c) if self.vregs[vr as usize].class == Class::V => O::R(vr, c),
+                            _ => {
+                                let t = O::R(self.vreg(Class::V, 1), 0);
+                                self.valu("V_MOV_B32", t, vec![s], 0);
+                                t
+                            }
+                        };
+                        self.mi.push(MI::Global {
+                            name,
+                            vdst: None,
+                            vaddr: vk,
+                            saddr,
+                            data: Some(dk),
+                            ioff: ik,
+                            th: 0,
+                            scope: 0,
+                        });
                     }
-                };
-                let data = self.vgroup(*v)?;
-                self.mi.push(MI::Global { name, vdst: None, vaddr, saddr, data: Some(data), ioff, th: 0, scope: 0 });
+                } else {
+                    let name = match ty {
+                        Ty::I8 => "GLOBAL_STORE_B8",
+                        Ty::I16 | Ty::F16 => "GLOBAL_STORE_B16",
+                        _ => match Self::dwords(ty) {
+                            1 => "GLOBAL_STORE_B32",
+                            2 => "GLOBAL_STORE_B64",
+                            3 => "GLOBAL_STORE_B96",
+                            _ => "GLOBAL_STORE_B128",
+                        },
+                    };
+                    let data = self.vgroup(*v)?;
+                    self.mi.push(MI::Global { name, vdst: None, vaddr, saddr, data: Some(data), ioff, th: 0, scope: 0 });
+                }
                 self.mask_fragment_side_effect_end(save);
             }
             Op::Atomic(o, space, off, v) => {
@@ -1976,52 +2231,93 @@ impl<'a> Isel<'a> {
         offset: ValueId,
         res: ValueId,
     ) -> Result<(), Error> {
-        if self.ty(res) == Ty::BOOL {
+        let ty = self.ty(res);
+        if ty == Ty::BOOL {
             return unsup("bool load");
         }
-        let comps = Self::dwords(self.ty(res));
-        let name = if self.ty(res) == Ty::F16 {
-            "GLOBAL_LOAD_U16"
-        } else {
-            match comps {
-                1 => "GLOBAL_LOAD_B32",
-                2 => "GLOBAL_LOAD_B64",
-                3 => "GLOBAL_LOAD_B96",
-                _ => "GLOBAL_LOAD_B128",
-            }
-        };
+        let comps = Self::dwords(ty);
         let (vaddr, ioff) = self.emit_buffer_vgpr_addr(offset)?;
         let d = self.def_v(res);
-        self.emit_indexed_with_bounds(
-            array_index,
-            non_uniform,
-            set,
-            binding,
-            DescriptorArrayKind::Buffer,
-            Some((d, comps)),
-            false,
-            |me, elem_va| {
-                let buf_va = me.vreg(Class::S, 2);
-                me.mi.push(MI::Smem {
-                    name: "S_LOAD_B64",
-                    sdst: O::R(buf_va, 0),
-                    sbase: elem_va,
-                    soff: None,
-                    ioff: 0,
-                });
-                me.mi.push(MI::Global {
-                    name,
-                    vdst: Some(O::R(d, 0)),
-                    vaddr,
-                    saddr: O::R(buf_va, 0),
-                    data: None,
-                    ioff,
-                    th: 0,
-                    scope: 0,
-                });
-                Ok(())
-            },
-        )
+        if matches!(ty.scalar(), Scalar::I8 | Scalar::I16) && ty.comps() > 1 {
+            let elem = ty.scalar().bytes() as usize;
+            let name = if elem == 1 { "GLOBAL_LOAD_U8" } else { "GLOBAL_LOAD_U16" };
+            let addrs: Vec<(O, i32)> = (0..ty.comps())
+                .map(|k| self.global_address_plus(vaddr, ioff, (k * elem) as i32))
+                .collect();
+            self.emit_indexed_with_bounds(
+                array_index,
+                non_uniform,
+                set,
+                binding,
+                DescriptorArrayKind::Buffer,
+                Some((d, comps)),
+                false,
+                |me, elem_va| {
+                    let buf_va = me.vreg(Class::S, 2);
+                    me.mi.push(MI::Smem {
+                        name: "S_LOAD_B64",
+                        sdst: O::R(buf_va, 0),
+                        sbase: elem_va,
+                        soff: None,
+                        ioff: 0,
+                    });
+                    for (k, &(vk, ik)) in addrs.iter().enumerate() {
+                        me.mi.push(MI::Global {
+                            name,
+                            vdst: Some(O::R(d, k as u8)),
+                            vaddr: vk,
+                            saddr: O::R(buf_va, 0),
+                            data: None,
+                            ioff: ik,
+                            th: 0,
+                            scope: 0,
+                        });
+                    }
+                    Ok(())
+                },
+            )
+        } else {
+            let name = match ty {
+                Ty::I8 => "GLOBAL_LOAD_U8",
+                Ty::I16 | Ty::F16 => "GLOBAL_LOAD_U16",
+                _ => match comps {
+                    1 => "GLOBAL_LOAD_B32",
+                    2 => "GLOBAL_LOAD_B64",
+                    3 => "GLOBAL_LOAD_B96",
+                    _ => "GLOBAL_LOAD_B128",
+                },
+            };
+            self.emit_indexed_with_bounds(
+                array_index,
+                non_uniform,
+                set,
+                binding,
+                DescriptorArrayKind::Buffer,
+                Some((d, comps)),
+                false,
+                |me, elem_va| {
+                    let buf_va = me.vreg(Class::S, 2);
+                    me.mi.push(MI::Smem {
+                        name: "S_LOAD_B64",
+                        sdst: O::R(buf_va, 0),
+                        sbase: elem_va,
+                        soff: None,
+                        ioff: 0,
+                    });
+                    me.mi.push(MI::Global {
+                        name,
+                        vdst: Some(O::R(d, 0)),
+                        vaddr,
+                        saddr: O::R(buf_va, 0),
+                        data: None,
+                        ioff,
+                        th: 0,
+                        scope: 0,
+                    });
+                    Ok(())
+                },
+            )
+        }
     }
 
     fn emit_store_indexed(
@@ -2033,48 +2329,93 @@ impl<'a> Isel<'a> {
         offset: ValueId,
         val: ValueId,
     ) -> Result<(), Error> {
-        let name = if self.ty(val) == Ty::F16 {
-            "GLOBAL_STORE_B16"
-        } else {
-            match Self::dwords(self.ty(val)) {
-                1 => "GLOBAL_STORE_B32",
-                2 => "GLOBAL_STORE_B64",
-                3 => "GLOBAL_STORE_B96",
-                _ => "GLOBAL_STORE_B128",
-            }
-        };
+        let ty = self.ty(val);
+        if ty == Ty::BOOL {
+            return unsup("bool store");
+        }
         let (vaddr, ioff) = self.emit_buffer_vgpr_addr(offset)?;
         let data = self.vgroup(val)?;
-        self.emit_indexed_with_bounds(
-            array_index,
-            non_uniform,
-            set,
-            binding,
-            DescriptorArrayKind::Buffer,
-            None,
-            true,
-            |me, elem_va| {
-                let buf_va = me.vreg(Class::S, 2);
-                me.mi.push(MI::Smem {
-                    name: "S_LOAD_B64",
-                    sdst: O::R(buf_va, 0),
-                    sbase: elem_va,
-                    soff: None,
-                    ioff: 0,
-                });
-                me.mi.push(MI::Global {
-                    name,
-                    vdst: None,
-                    vaddr,
-                    saddr: O::R(buf_va, 0),
-                    data: Some(data),
-                    ioff,
-                    th: 0,
-                    scope: 0,
-                });
-                Ok(())
-            },
-        )
+        if matches!(ty.scalar(), Scalar::I8 | Scalar::I16) && ty.comps() > 1 {
+            let elem = ty.scalar().bytes() as usize;
+            let name = if elem == 1 { "GLOBAL_STORE_B8" } else { "GLOBAL_STORE_B16" };
+            let O::R(vr, base_c) = data else { unreachable!() };
+            let addrs: Vec<(O, i32)> = (0..ty.comps())
+                .map(|k| self.global_address_plus(vaddr, ioff, (k * elem) as i32))
+                .collect();
+            self.emit_indexed_with_bounds(
+                array_index,
+                non_uniform,
+                set,
+                binding,
+                DescriptorArrayKind::Buffer,
+                None,
+                true,
+                |me, elem_va| {
+                    let buf_va = me.vreg(Class::S, 2);
+                    me.mi.push(MI::Smem {
+                        name: "S_LOAD_B64",
+                        sdst: O::R(buf_va, 0),
+                        sbase: elem_va,
+                        soff: None,
+                        ioff: 0,
+                    });
+                    for (k, &(vk, ik)) in addrs.iter().enumerate() {
+                        me.mi.push(MI::Global {
+                            name,
+                            vdst: None,
+                            vaddr: vk,
+                            saddr: O::R(buf_va, 0),
+                            data: Some(O::R(vr, base_c + k as u8)),
+                            ioff: ik,
+                            th: 0,
+                            scope: 0,
+                        });
+                    }
+                    Ok(())
+                },
+            )
+        } else {
+            let name = match ty {
+                Ty::I8 => "GLOBAL_STORE_B8",
+                Ty::I16 | Ty::F16 => "GLOBAL_STORE_B16",
+                _ => match Self::dwords(ty) {
+                    1 => "GLOBAL_STORE_B32",
+                    2 => "GLOBAL_STORE_B64",
+                    3 => "GLOBAL_STORE_B96",
+                    _ => "GLOBAL_STORE_B128",
+                },
+            };
+            self.emit_indexed_with_bounds(
+                array_index,
+                non_uniform,
+                set,
+                binding,
+                DescriptorArrayKind::Buffer,
+                None,
+                true,
+                |me, elem_va| {
+                    let buf_va = me.vreg(Class::S, 2);
+                    me.mi.push(MI::Smem {
+                        name: "S_LOAD_B64",
+                        sdst: O::R(buf_va, 0),
+                        sbase: elem_va,
+                        soff: None,
+                        ioff: 0,
+                    });
+                    me.mi.push(MI::Global {
+                        name,
+                        vdst: None,
+                        vaddr,
+                        saddr: O::R(buf_va, 0),
+                        data: Some(data),
+                        ioff,
+                        th: 0,
+                        scope: 0,
+                    });
+                    Ok(())
+                },
+            )
+        }
     }
 
     fn emit_atomic_indexed(
@@ -3385,7 +3726,7 @@ impl<'a> Isel<'a> {
             return false;
         }
         if !matches!(space, Space::Buffer { .. } | Space::Push)
-            || matches!(self.ty(r).scalar(), Scalar::Bool | Scalar::F16)
+            || matches!(self.ty(r).scalar(), Scalar::Bool | Scalar::F16 | Scalar::I8 | Scalar::I16)
         {
             return false;
         }
@@ -3689,6 +4030,7 @@ impl<'a> Isel<'a> {
         let f = self.f;
         let is_graphics = matches!(f.stage, Stage::Vertex | Stage::Fragment);
         if !is_graphics {
+            self.emit_lds_zero_init()?;
             self.region(&f.body)?;
             // Mask bookkeeping at the very end is dead: nothing runs after it.
             while let Some(MI::Salu { dst, .. }) = self.mi.last() {
@@ -4160,6 +4502,536 @@ impl<'a> Isel<'a> {
         self.mi.push(MI::Endpgm);
         Ok(())
     }
+
+    fn mask_sub32(&mut self, dst: O, ty: Ty) {
+        let mask = match ty {
+            Ty::I8 => 0xffu32,
+            Ty::I16 => 0xffffu32,
+            _ => return,
+        };
+        self.valu("V_AND_B32", dst, vec![dst, O::Imm(mask)], 0);
+    }
+
+    fn sext_sub32(&mut self, v: O, ty: Ty) -> O {
+        let width = match ty {
+            Ty::I8 => 8u32,
+            Ty::I16 => 16,
+            _ => return v,
+        };
+        let t = O::R(self.vreg(Class::V, 1), 0);
+        self.valu("V_BFE_I32", t, vec![v, O::Imm(0), O::Imm(width)], 0);
+        t
+    }
+
+    fn shift_amt(&mut self, v: O, ty: Ty) -> O {
+        let mask = match ty {
+            Ty::I8 => 7u32,
+            Ty::I16 => 15,
+            _ => return v,
+        };
+        let t = O::R(self.vreg(Class::V, 1), 0);
+        self.valu("V_AND_B32", t, vec![v, O::Imm(mask)], 0);
+        t
+    }
+
+    fn ds_address_plus(&mut self, addr: O, base_off: u16, delta: u32) -> (O, u16) {
+        if delta == 0 {
+            return (addr, base_off);
+        }
+        let sum = u32::from(base_off) + delta;
+        if sum < (1 << 16) {
+            return (addr, sum as u16);
+        }
+        let t = O::R(self.vreg(Class::V, 1), 0);
+        self.valu("V_ADD_NC_U32", t, vec![addr, O::Imm(delta)], 0);
+        (t, base_off)
+    }
+
+    fn global_address_plus(&mut self, vaddr: O, base_ioff: i32, delta: i32) -> (O, i32) {
+        if delta == 0 {
+            return (vaddr, base_ioff);
+        }
+        if let Some(sum) = base_ioff.checked_add(delta) {
+            if sum >= -(1 << 23) && sum < (1 << 23) {
+                return (vaddr, sum);
+            }
+        }
+        let t = O::R(self.vreg(Class::V, 1), 0);
+        self.valu("V_ADD_NC_U32", t, vec![vaddr, O::Imm(delta as u32)], 0);
+        (t, base_ioff)
+    }
+
+    /// Lower an `Op::Bitcast` whose component counts or element widths differ
+    /// (for example `i32 <-> vec4<i8>`, `i32 <-> vec2<i16>`, `i64 <-> vec4<i16>`).
+    fn emit_bitcast_repack(
+        &mut self,
+        src: ValueId,
+        dst: ValueId,
+        src_ty: Ty,
+        dst_ty: Ty,
+    ) -> Result<(), Error> {
+        let sb = src_ty.scalar().bytes() as usize;
+        let db = dst_ty.scalar().bytes() as usize;
+        if sb * src_ty.comps() != db * dst_ty.comps()
+            || src_ty.scalar() == Scalar::Bool
+            || dst_ty.scalar() == Scalar::Bool
+        {
+            return unsup(format!("bitcast {src_ty} -> {dst_ty}"));
+        }
+        let sbits = (sb * 8) as u32;
+        let dbits = (db * 8) as u32;
+        let src_dw = Self::dwords(src_ty) as usize;
+        let mut sregs = Vec::with_capacity(src_dw);
+        if sb == 8 {
+            for c in 0..src_ty.comps() {
+                sregs.push(self.src(src, (2 * c) as u8)?);
+                sregs.push(self.src(src, (2 * c + 1) as u8)?);
+            }
+        } else {
+            for c in 0..src_ty.comps() {
+                sregs.push(self.src(src, c as u8)?);
+            }
+        }
+        let packed_dwords = (sb * src_ty.comps()).div_ceil(4);
+        let mut dwords = Vec::with_capacity(packed_dwords);
+        if sb == 8 {
+            dwords.extend(sregs.iter().copied());
+        } else if sb == 4 {
+            dwords.extend(sregs.iter().copied());
+        } else {
+            let per_dw = 4 / sb;
+            for dw in 0..packed_dwords {
+                let mut acc = O::R(self.vreg(Class::V, 1), 0);
+                let first = dw * per_dw;
+                let end = ((dw + 1) * per_dw).min(sregs.len());
+                self.valu("V_AND_B32", acc, vec![sregs[first], O::Imm((1u32 << sbits) - 1)], 0);
+                for (lane, &s) in sregs[first + 1..end].iter().enumerate() {
+                    let sh = ((lane + 1) * sbits as usize) as u32;
+                    let masked = O::R(self.vreg(Class::V, 1), 0);
+                    let shifted = O::R(self.vreg(Class::V, 1), 0);
+                    self.valu("V_AND_B32", masked, vec![s, O::Imm((1u32 << sbits) - 1)], 0);
+                    self.valu("V_LSHLREV_B32", shifted, vec![O::Imm(sh), masked], 0);
+                    let next = O::R(self.vreg(Class::V, 1), 0);
+                    self.valu("V_OR_B32", next, vec![acc, shifted], 0);
+                    acc = next;
+                }
+                dwords.push(acc);
+            }
+        }
+        let d = self.def_v(dst);
+        if db == 8 {
+            for c in 0..dst_ty.comps() {
+                self.valu("V_MOV_B32", O::R(d, (2 * c) as u8), vec![dwords[2 * c]], 0);
+                self.valu("V_MOV_B32", O::R(d, (2 * c + 1) as u8), vec![dwords[2 * c + 1]], 0);
+            }
+        } else if db == 4 {
+            for c in 0..dst_ty.comps() {
+                self.valu("V_MOV_B32", O::R(d, c as u8), vec![dwords[c]], 0);
+            }
+        } else {
+            let per_dw = 4 / db;
+            for c in 0..dst_ty.comps() {
+                let dw = dwords[c / per_dw];
+                let bit_off = ((c % per_dw) * dbits as usize) as u32;
+                self.valu("V_BFE_U32", O::R(d, c as u8), vec![dw, O::Imm(bit_off), O::Imm(dbits)], 0);
+            }
+        }
+        Ok(())
+    }
+
+    /// Lower `Op::IntDot` (`Op{S,U,SU}Dot[AccSat]`) to verified RDNA4 ALU ops.
+    fn emit_int_dot(
+        &mut self,
+        dst: ValueId,
+        kind: IntDotKind,
+        a: ValueId,
+        b: ValueId,
+        acc: Option<ValueId>,
+        packed: bool,
+    ) -> Result<(), Error> {
+        let a_ty = self.ty(a);
+        let out_ty = self.ty(dst);
+        let a_signed = kind != IntDotKind::Unsigned;
+        let b_signed = kind == IntDotKind::Signed;
+        let (elem_bits, lanes) = if packed {
+            (8usize, 4usize)
+        } else {
+            (a_ty.scalar().bytes() as usize * 8, a_ty.comps())
+        };
+        let out_bits = out_ty.scalar().bytes() as usize * 8;
+        let d = self.def_v(dst);
+
+        if elem_bits == 8 {
+            // Fast exact 32-bit accumulation: max sum is in [-130560, 260100], fitting in i24/u24 inputs -> i32/u32 exact.
+            let mul_op = if kind == IntDotKind::Unsigned { "V_MUL_U32_U24" } else { "V_MUL_I32_I24" };
+            let mad_op = if kind == IntDotKind::Unsigned { "V_MAD_U32_U24" } else { "V_MAD_I32_I24" };
+            let mut sum = O::R(self.vreg(Class::V, 1), 0);
+            for k in 0..lanes {
+                let ax = if packed {
+                    let pa = self.src(a, 0)?;
+                    let t = O::R(self.vreg(Class::V, 1), 0);
+                    let bfe = if a_signed { "V_BFE_I32" } else { "V_BFE_U32" };
+                    self.valu(bfe, t, vec![pa, O::Imm((k * 8) as u32), O::Imm(8)], 0);
+                    t
+                } else {
+                    let va = self.src(a, k as u8)?;
+                    if a_signed { self.sext_sub32(va, Ty::I8) } else { va }
+                };
+                let bx = if packed {
+                    let pb = self.src(b, 0)?;
+                    let t = O::R(self.vreg(Class::V, 1), 0);
+                    let bfe = if b_signed { "V_BFE_I32" } else { "V_BFE_U32" };
+                    self.valu(bfe, t, vec![pb, O::Imm((k * 8) as u32), O::Imm(8)], 0);
+                    t
+                } else {
+                    let vb = self.src(b, k as u8)?;
+                    if b_signed { self.sext_sub32(vb, Ty::I8) } else { vb }
+                };
+                if k == 0 {
+                    self.valu(mul_op, sum, vec![ax, bx], 0);
+                } else {
+                    let next = O::R(self.vreg(Class::V, 1), 0);
+                    self.valu(mad_op, next, vec![ax, bx, sum], 0);
+                    sum = next;
+                }
+            }
+            if let Some(acc_v) = acc {
+                if out_bits == 64 {
+                    let dot_lo = sum;
+                    let dot_hi = O::R(self.vreg(Class::V, 1), 0);
+                    if a_signed {
+                        self.valu("V_ASHRREV_I32", dot_hi, vec![O::Imm(31), dot_lo], 0);
+                    } else {
+                        self.valu("V_MOV_B32", dot_hi, vec![O::Imm(0)], 0);
+                    }
+                    let (acc_lo, acc_hi) = (self.src(acc_v, 0)?, self.src(acc_v, 1)?);
+                    let sum_lo = O::R(self.vreg(Class::V, 1), 0);
+                    let sum_hi = O::R(self.vreg(Class::V, 1), 0);
+                    let c0 = O::R(self.vreg(Class::S, 1), 0);
+                    let c1 = O::R(self.vreg(Class::S, 1), 0);
+                    self.valu_sdst("V_ADD_CO_U32", sum_lo, Some(c0), vec![dot_lo, acc_lo], 0);
+                    self.valu_sdst("V_ADD_CO_CI_U32", sum_hi, Some(c1), vec![dot_hi, acc_hi, c0], 0);
+                    if !a_signed {
+                        self.valu("V_CNDMASK_B32", O::R(d, 0), vec![sum_lo, O::Imm(u32::MAX), c1], 0);
+                        self.valu("V_CNDMASK_B32", O::R(d, 1), vec![sum_hi, O::Imm(u32::MAX), c1], 0);
+                    } else {
+                        let t0 = O::R(self.vreg(Class::V, 1), 0);
+                        let t1 = O::R(self.vreg(Class::V, 1), 0);
+                        let ov = O::R(self.vreg(Class::V, 1), 0);
+                        let cc = O::R(self.vreg(Class::S, 1), 0);
+                        self.valu("V_XOR_B32", t0, vec![dot_hi, sum_hi], 0);
+                        self.valu("V_XOR_B32", t1, vec![acc_hi, sum_hi], 0);
+                        self.valu("V_AND_B32", ov, vec![t0, t1], 0);
+                        self.valu("V_CMP_LT_I32", cc, vec![ov, O::Imm(0)], 0);
+                        let sgn = O::R(self.vreg(Class::V, 1), 0);
+                        let sat_lo = O::R(self.vreg(Class::V, 1), 0);
+                        let sat_hi = O::R(self.vreg(Class::V, 1), 0);
+                        self.valu("V_ASHRREV_I32", sgn, vec![O::Imm(31), acc_hi], 0);
+                        self.valu("V_XOR_B32", sat_lo, vec![sgn, O::Imm(0xffff_ffff)], 0);
+                        self.valu("V_XOR_B32", sat_hi, vec![sgn, O::Imm(0x7fff_ffff)], 0);
+                        self.valu("V_CNDMASK_B32", O::R(d, 0), vec![sum_lo, sat_lo, cc], 0);
+                        self.valu("V_CNDMASK_B32", O::R(d, 1), vec![sum_hi, sat_hi, cc], 0);
+                    }
+                    return Ok(());
+                }
+                let acc0 = self.src(acc_v, 0)?;
+                if out_bits < 32 {
+                    if !a_signed {
+                        let tot = O::R(self.vreg(Class::V, 1), 0);
+                        self.valu("V_ADD_NC_U32", tot, vec![sum, acc0], 0);
+                        let max_u = if out_bits == 8 { 0xffu32 } else { 0xffffu32 };
+                        self.valu("V_MIN_U32", O::R(d, 0), vec![tot, O::Imm(max_u)], 0);
+                    } else {
+                        let acc_se = self.sext_sub32(acc0, out_ty);
+                        let tot = O::R(self.vreg(Class::V, 1), 0);
+                        self.valu("V_ADD_NC_U32", tot, vec![sum, acc_se], 0);
+                        let (min_i, max_i) = if out_bits == 8 {
+                            (-128i32 as u32, 127u32)
+                        } else {
+                            (-32768i32 as u32, 32767u32)
+                        };
+                        self.valu("V_MAX_I32", tot, vec![tot, O::Imm(min_i)], 0);
+                        self.valu("V_MIN_I32", O::R(d, 0), vec![tot, O::Imm(max_i)], 0);
+                        self.mask_sub32(O::R(d, 0), out_ty);
+                    }
+                    return Ok(());
+                }
+                if !a_signed {
+                    let s = O::R(self.vreg(Class::V, 1), 0);
+                    let carry = O::R(self.vreg(Class::S, 1), 0);
+                    self.valu_sdst("V_ADD_CO_U32", s, Some(carry), vec![sum, acc0], 0);
+                    self.valu("V_CNDMASK_B32", O::R(d, 0), vec![s, O::Imm(u32::MAX), carry], 0);
+                } else {
+                    let s = O::R(self.vreg(Class::V, 1), 0);
+                    self.valu("V_ADD_NC_U32", s, vec![sum, acc0], 0);
+                    let t0 = O::R(self.vreg(Class::V, 1), 0);
+                    let t1 = O::R(self.vreg(Class::V, 1), 0);
+                    let ov = O::R(self.vreg(Class::V, 1), 0);
+                    let cc = O::R(self.vreg(Class::S, 1), 0);
+                    self.valu("V_XOR_B32", t0, vec![sum, s], 0);
+                    self.valu("V_XOR_B32", t1, vec![acc0, s], 0);
+                    self.valu("V_AND_B32", ov, vec![t0, t1], 0);
+                    self.valu("V_CMP_LT_I32", cc, vec![ov, O::Imm(0)], 0);
+                    let sgn = O::R(self.vreg(Class::V, 1), 0);
+                    let sat = O::R(self.vreg(Class::V, 1), 0);
+                    self.valu("V_ASHRREV_I32", sgn, vec![O::Imm(31), acc0], 0);
+                    self.valu("V_XOR_B32", sat, vec![sgn, O::Imm(0x7fff_ffff)], 0);
+                    self.valu("V_CNDMASK_B32", O::R(d, 0), vec![s, sat, cc], 0);
+                }
+                return Ok(());
+            }
+            if out_bits == 64 {
+                self.valu("V_MOV_B32", O::R(d, 0), vec![sum], 0);
+                if a_signed {
+                    self.valu("V_ASHRREV_I32", O::R(d, 1), vec![O::Imm(31), sum], 0);
+                } else {
+                    self.valu("V_MOV_B32", O::R(d, 1), vec![O::Imm(0)], 0);
+                }
+            } else {
+                self.valu("V_MOV_B32", O::R(d, 0), vec![sum], 0);
+                self.mask_sub32(O::R(d, 0), out_ty);
+            }
+            return Ok(());
+        }
+
+        // General 96-bit exact accumulation for 16-bit and 32-bit vector inputs.
+        let elem_ty = a_ty.scalar();
+        let sub_ty = match elem_ty {
+            Scalar::I8 => Some(Ty::I8),
+            Scalar::I16 => Some(Ty::I16),
+            _ => None,
+        };
+        let mut acc_lo = O::R(self.vreg(Class::V, 1), 0);
+        let mut acc_hi = O::R(self.vreg(Class::V, 1), 0);
+        let mut acc_ex = O::R(self.vreg(Class::V, 1), 0);
+        self.valu("V_MOV_B32", acc_lo, vec![O::Imm(0)], 0);
+        self.valu("V_MOV_B32", acc_hi, vec![O::Imm(0)], 0);
+        self.valu("V_MOV_B32", acc_ex, vec![O::Imm(0)], 0);
+
+        for k in 0..lanes {
+            let va = self.src(a, k as u8)?;
+            let vb = self.src(b, k as u8)?;
+            let ax = match (a_signed, sub_ty) {
+                (true, Some(t)) => self.sext_sub32(va, t),
+                _ => va,
+            };
+            let bx = match (b_signed, sub_ty) {
+                (true, Some(t)) => self.sext_sub32(vb, t),
+                _ => vb,
+            };
+            let p_lo = O::R(self.vreg(Class::V, 1), 0);
+            let p_hi = O::R(self.vreg(Class::V, 1), 0);
+            let p_ex = O::R(self.vreg(Class::V, 1), 0);
+            self.valu("V_MUL_LO_U32", p_lo, vec![ax, bx], 0);
+            match kind {
+                IntDotKind::Unsigned => {
+                    self.valu("V_MUL_HI_U32", p_hi, vec![ax, bx], 0);
+                    self.valu("V_MOV_B32", p_ex, vec![O::Imm(0)], 0);
+                }
+                IntDotKind::Signed => {
+                    self.valu("V_MUL_HI_I32", p_hi, vec![ax, bx], 0);
+                    self.valu("V_ASHRREV_I32", p_ex, vec![O::Imm(31), p_hi], 0);
+                }
+                IntDotKind::SignedUnsigned => {
+                    // i32(ax) * u32(bx) = u32(ax)*u32(bx) - (ax < 0 ? (bx << 32) : 0).
+                    let hi_u = O::R(self.vreg(Class::V, 1), 0);
+                    let ax_neg = O::R(self.vreg(Class::S, 1), 0);
+                    let corr = O::R(self.vreg(Class::V, 1), 0);
+                    self.valu("V_MUL_HI_U32", hi_u, vec![ax, bx], 0);
+                    self.valu("V_CMP_LT_I32", ax_neg, vec![ax, O::Imm(0)], 0);
+                    self.valu("V_CNDMASK_B32", corr, vec![O::Imm(0), bx, ax_neg], 0);
+                    self.valu("V_SUB_NC_U32", p_hi, vec![hi_u, corr], 0);
+                    self.valu("V_ASHRREV_I32", p_ex, vec![O::Imm(31), p_hi], 0);
+                }
+            }
+            if k == 0 {
+                acc_lo = p_lo;
+                acc_hi = p_hi;
+                acc_ex = p_ex;
+            } else {
+                let n_lo = O::R(self.vreg(Class::V, 1), 0);
+                let n_hi = O::R(self.vreg(Class::V, 1), 0);
+                let n_ex = O::R(self.vreg(Class::V, 1), 0);
+                let c0 = O::R(self.vreg(Class::S, 1), 0);
+                let c1 = O::R(self.vreg(Class::S, 1), 0);
+                let c2 = O::R(self.vreg(Class::S, 1), 0);
+                self.valu_sdst("V_ADD_CO_U32", n_lo, Some(c0), vec![acc_lo, p_lo], 0);
+                self.valu_sdst("V_ADD_CO_CI_U32", n_hi, Some(c1), vec![acc_hi, p_hi, c0], 0);
+                self.valu_sdst("V_ADD_CO_CI_U32", n_ex, Some(c2), vec![acc_ex, p_ex, c1], 0);
+                acc_lo = n_lo;
+                acc_hi = n_hi;
+                acc_ex = n_ex;
+            }
+        }
+
+        if let Some(acc_v) = acc {
+            let v_lo = if out_bits < 32 && a_signed {
+                let raw = self.src(acc_v, 0)?;
+                self.sext_sub32(raw, out_ty)
+            } else {
+                self.src(acc_v, 0)?
+            };
+            let v_hi = if out_bits == 64 {
+                self.src(acc_v, 1)?
+            } else if a_signed {
+                let t = O::R(self.vreg(Class::V, 1), 0);
+                self.valu("V_ASHRREV_I32", t, vec![O::Imm(31), v_lo], 0);
+                t
+            } else {
+                O::Imm(0)
+            };
+            let v_ex = if a_signed {
+                let t = O::R(self.vreg(Class::V, 1), 0);
+                self.valu("V_ASHRREV_I32", t, vec![O::Imm(31), v_hi], 0);
+                t
+            } else {
+                O::Imm(0)
+            };
+            let s_lo = O::R(self.vreg(Class::V, 1), 0);
+            let s_hi = O::R(self.vreg(Class::V, 1), 0);
+            let s_ex = O::R(self.vreg(Class::V, 1), 0);
+            let c0 = O::R(self.vreg(Class::S, 1), 0);
+            let c1 = O::R(self.vreg(Class::S, 1), 0);
+            let c2 = O::R(self.vreg(Class::S, 1), 0);
+            self.valu_sdst("V_ADD_CO_U32", s_lo, Some(c0), vec![acc_lo, v_lo], 0);
+            self.valu_sdst("V_ADD_CO_CI_U32", s_hi, Some(c1), vec![acc_hi, v_hi, c0], 0);
+            self.valu_sdst("V_ADD_CO_CI_U32", s_ex, Some(c2), vec![acc_ex, v_ex, c1], 0);
+
+            if !a_signed {
+                if out_bits == 64 {
+                    let ov = O::R(self.vreg(Class::S, 1), 0);
+                    self.valu("V_CMP_NE_U32", ov, vec![s_ex, O::Imm(0)], 0);
+                    self.valu("V_CNDMASK_B32", O::R(d, 0), vec![s_lo, O::Imm(u32::MAX), ov], 0);
+                    self.valu("V_CNDMASK_B32", O::R(d, 1), vec![s_hi, O::Imm(u32::MAX), ov], 0);
+                } else {
+                    let hi_any = O::R(self.vreg(Class::V, 1), 0);
+                    let ov = O::R(self.vreg(Class::S, 1), 0);
+                    self.valu("V_OR_B32", hi_any, vec![s_hi, s_ex], 0);
+                    self.valu("V_CMP_NE_U32", ov, vec![hi_any, O::Imm(0)], 0);
+                    let clamped = O::R(self.vreg(Class::V, 1), 0);
+                    self.valu("V_CNDMASK_B32", clamped, vec![s_lo, O::Imm(u32::MAX), ov], 0);
+                    if out_bits < 32 {
+                        let max_u = if out_bits == 8 { 0xffu32 } else { 0xffffu32 };
+                        self.valu("V_MIN_U32", O::R(d, 0), vec![clamped, O::Imm(max_u)], 0);
+                    } else {
+                        self.valu("V_MOV_B32", O::R(d, 0), vec![clamped], 0);
+                    }
+                }
+            } else if out_bits == 64 {
+                let sgn_hi = O::R(self.vreg(Class::V, 1), 0);
+                let ov = O::R(self.vreg(Class::S, 1), 0);
+                let is_neg = O::R(self.vreg(Class::S, 1), 0);
+                self.valu("V_ASHRREV_I32", sgn_hi, vec![O::Imm(31), s_hi], 0);
+                self.valu("V_CMP_NE_U32", ov, vec![s_ex, sgn_hi], 0);
+                self.valu("V_CMP_LT_I32", is_neg, vec![s_ex, O::Imm(0)], 0);
+                let sat_lo = O::R(self.vreg(Class::V, 1), 0);
+                let sat_hi = O::R(self.vreg(Class::V, 1), 0);
+                self.valu("V_CNDMASK_B32", sat_lo, vec![O::Imm(u32::MAX), O::Imm(0), is_neg], 0);
+                self.valu("V_CNDMASK_B32", sat_hi, vec![O::Imm(0x7fff_ffff), O::Imm(0x8000_0000), is_neg], 0);
+                self.valu("V_CNDMASK_B32", O::R(d, 0), vec![s_lo, sat_lo, ov], 0);
+                self.valu("V_CNDMASK_B32", O::R(d, 1), vec![s_hi, sat_hi, ov], 0);
+            } else {
+                // Clamp 96-bit signed sum to [i32::MIN, i32::MAX], then narrow if out_bits < 32.
+                let sgn_lo = O::R(self.vreg(Class::V, 1), 0);
+                let m0 = O::R(self.vreg(Class::V, 1), 0);
+                let m1 = O::R(self.vreg(Class::V, 1), 0);
+                let diff = O::R(self.vreg(Class::V, 1), 0);
+                let ov = O::R(self.vreg(Class::S, 1), 0);
+                let is_neg = O::R(self.vreg(Class::S, 1), 0);
+                self.valu("V_ASHRREV_I32", sgn_lo, vec![O::Imm(31), s_lo], 0);
+                self.valu("V_XOR_B32", m0, vec![s_hi, sgn_lo], 0);
+                self.valu("V_XOR_B32", m1, vec![s_ex, sgn_lo], 0);
+                self.valu("V_OR_B32", diff, vec![m0, m1], 0);
+                self.valu("V_CMP_NE_U32", ov, vec![diff, O::Imm(0)], 0);
+                self.valu("V_CMP_LT_I32", is_neg, vec![s_ex, O::Imm(0)], 0);
+                let sat = O::R(self.vreg(Class::V, 1), 0);
+                let clamped = O::R(self.vreg(Class::V, 1), 0);
+                self.valu("V_CNDMASK_B32", sat, vec![O::Imm(0x7fff_ffff), O::Imm(0x8000_0000), is_neg], 0);
+                self.valu("V_CNDMASK_B32", clamped, vec![s_lo, sat, ov], 0);
+                if out_bits < 32 {
+                    let (min_i, max_i) = if out_bits == 8 {
+                        (-128i32 as u32, 127u32)
+                    } else {
+                        (-32768i32 as u32, 32767u32)
+                    };
+                    self.valu("V_MAX_I32", clamped, vec![clamped, O::Imm(min_i)], 0);
+                    self.valu("V_MIN_I32", O::R(d, 0), vec![clamped, O::Imm(max_i)], 0);
+                    self.mask_sub32(O::R(d, 0), out_ty);
+                } else {
+                    self.valu("V_MOV_B32", O::R(d, 0), vec![clamped], 0);
+                }
+            }
+        } else if out_bits == 64 {
+            self.valu("V_MOV_B32", O::R(d, 0), vec![acc_lo], 0);
+            self.valu("V_MOV_B32", O::R(d, 1), vec![acc_hi], 0);
+        } else {
+            self.valu("V_MOV_B32", O::R(d, 0), vec![acc_lo], 0);
+            self.mask_sub32(O::R(d, 0), out_ty);
+        }
+        Ok(())
+    }
+
+    /// Cooperative workgroup LDS zero-initialization prelude for compute shaders.
+    fn emit_lds_zero_init(&mut self) -> Result<(), Error> {
+        if self.lds_bytes == 0 {
+            return Ok(());
+        }
+        let aligned = self.lds_bytes.next_multiple_of(4);
+        self.lds_bytes = aligned;
+        let ls = self.f.local_size;
+        let lx = ls[0].max(1);
+        let ly = ls[1].max(1);
+        let lz = ls[2].max(1);
+        let wg_threads = lx
+            .checked_mul(ly)
+            .and_then(|t| t.checked_mul(lz))
+            .ok_or_else(|| Error::Unsupported("local_size thread count overflow".into()))?;
+        let stride = wg_threads
+            .checked_mul(4)
+            .ok_or_else(|| Error::Unsupported("local_size LDS zero-init stride overflow".into()))?;
+
+        let tid = O::R(self.vreg(Class::V, 1), 0);
+        let tmp = O::R(self.vreg(Class::V, 1), 0);
+        // Linear local_id = x + lx * (y + ly * z), leaving packed v0 untouched.
+        self.valu("V_BFE_U32", tmp, vec![O::PV(0), O::Imm(20), O::Imm(10)], 0);
+        self.valu("V_BFE_U32", tid, vec![O::PV(0), O::Imm(10), O::Imm(10)], 0);
+        self.valu("V_MAD_U32_U24", tmp, vec![tmp, O::Imm(ly), tid], 0);
+        self.valu("V_BFE_U32", tid, vec![O::PV(0), O::Imm(0), O::Imm(10)], 0);
+        self.valu("V_MAD_U32_U24", tid, vec![tmp, O::Imm(lx), tid], 0);
+
+        let off = O::R(self.vreg(Class::V, 1), 0);
+        self.valu("V_LSHLREV_B32", off, vec![O::Imm(2), tid], 0);
+
+        let save_exec = self.vreg(Class::S, 1);
+        let cond = O::R(self.vreg(Class::S, 1), 0);
+        let top = self.label();
+        let done = self.label();
+        self.salu("S_MOV_B32", O::R(save_exec, 0), vec![O::Exec]);
+        self.valu("V_CMP_LT_U32", cond, vec![off, O::Imm(aligned)], 0);
+        self.salu("S_AND_B32", O::Exec, vec![O::Exec, cond]);
+        self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: done });
+        self.mi.push(MI::LoopBegin);
+        self.mi.push(MI::Label(top));
+        let zero = O::R(self.vreg(Class::V, 1), 0);
+        self.valu("V_MOV_B32", zero, vec![O::Imm(0)], 0);
+        self.mi.push(MI::Ds {
+            name: "DS_STORE_B32",
+            vdst: None,
+            addr: off,
+            data: Some(zero),
+            data1: None,
+            off: 0,
+        });
+        self.valu("V_ADD_NC_U32", off, vec![off, O::Imm(stride)], 0);
+        self.valu("V_CMP_LT_U32", cond, vec![off, O::Imm(aligned)], 0);
+        self.salu("S_AND_B32", O::Exec, vec![O::Exec, cond]);
+        self.mi.push(MI::Branch { name: "S_CBRANCH_EXECNZ", target: top });
+        self.mi.push(MI::LoopEnd);
+        self.mi.push(MI::Label(done));
+        self.salu("S_MOV_B32", O::Exec, vec![O::R(save_exec, 0)]);
+        self.mi.push(MI::Barrier);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -4197,5 +5069,67 @@ mod tests {
         assert!(isel.sample_coord_dim(uv, ImageDim::Dim2DArray).is_err());
         assert!(isel.sample_coord_dim(uv, ImageDim::Cube).is_err());
         assert!(isel.sample_coord_dim(uv, ImageDim::Dim3D).is_err());
+    }
+
+    #[test]
+    fn bitcast_with_bool_rejected_by_isel() {
+        for (src_ty, dst_ty) in [(Ty::I32, Ty::BOOL), (Ty::BOOL, Ty::I32)] {
+            let mut f = Function {
+                name: "bitcast_bool".into(),
+                stage: Stage::Compute,
+                inputs: vec![],
+                outputs: vec![],
+                local_size: [1, 1, 1],
+                types: vec![],
+                privates: vec![],
+                workgroup_bytes: 0,
+                buffers: vec![(0, 0)],
+                push_bytes: 0,
+                descriptor_arrays: vec![],
+                body: vec![],
+            };
+            let z = f.new_value(Ty::I32);
+            let src = f.new_value(src_ty);
+            let dst = f.new_value(dst_ty);
+            f.body.push(Node::Inst(Inst { result: Some(z), op: Op::Const(0) }));
+            if src_ty == Ty::BOOL {
+                let b = f.new_value(Ty::I32);
+                f.body.push(Node::Inst(Inst { result: Some(b), op: Op::Load(Space::Buffer { set: 0, binding: 0 }, z) }));
+                f.body.push(Node::Inst(Inst { result: Some(src), op: Op::Cmp(CmpOp::INe, b, z) }));
+            } else {
+                f.body.push(Node::Inst(Inst { result: Some(src), op: Op::Load(Space::Buffer { set: 0, binding: 0 }, z) }));
+            }
+            f.body.push(Node::Inst(Inst { result: Some(dst), op: Op::Bitcast(src) }));
+            f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+            let u = atrium_gir::passes::uniformity::analyse(&f);
+            let abi = Abi::for_function(&f);
+            let mut isel = Isel::new(&f, &u, &abi);
+            let err = isel.run().expect_err("bitcast with bool must fail in isel");
+            assert!(matches!(err, Error::Unsupported(_)), "got {err:?}");
+        }
+    }
+
+    #[test]
+    fn emit_lds_zero_init_rejects_local_size_overflow() {
+        let f = Function {
+            name: "lds_overflow".into(),
+            stage: Stage::Compute,
+            inputs: vec![],
+            outputs: vec![],
+            local_size: [1 << 16, 1 << 14, 1],
+            types: vec![],
+            privates: vec![],
+            workgroup_bytes: 16,
+            buffers: vec![],
+            push_bytes: 0,
+            descriptor_arrays: vec![],
+            body: vec![Node::Inst(Inst { result: None, op: Op::Return })],
+        };
+        let u = atrium_gir::passes::uniformity::analyse(&f);
+        let abi = Abi::for_function(&f);
+        let mut isel = Isel::new(&f, &u, &abi);
+        let err = isel.emit_lds_zero_init().expect_err("wg_threads * 4 overflow must fail");
+        assert!(matches!(err, Error::Unsupported(_)), "got {err:?}");
     }
 }

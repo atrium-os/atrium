@@ -72,16 +72,17 @@ impl<'a> F<'a> {
                 })
                 .collect();
             if let Some(lanes) = operand_lanes {
+                let src_ty = op.operands().first().map(|v| self.f.ty(*v)).unwrap_or(ty);
                 if ty == Ty::I64 {
-                    if let Some(r) = crate::interp::eval64(op, &lanes) {
+                    if let Some(r) = crate::interp::eval64_typed(op, &lanes, src_ty) {
                         return Rewrite::Const64(r);
                     }
                 } else if lanes.iter().all(|l| l[1] == 0) && op.operands().iter().all(|v| self.f.ty(*v) != Ty::I64) {
                     let a: Vec<u32> = lanes.iter().map(|l| l[0]).collect();
-                    if let Some(r) = eval(op, &a, ty == Ty::BOOL) {
+                    if let Some(r) = eval(op, &a, src_ty, ty) {
                         return Rewrite::Const(r);
                     }
-                } else if let Some(r) = crate::interp::eval_mixed32(op, &lanes) {
+                } else if let Some(r) = crate::interp::eval_mixed32_typed(op, &lanes, ty) {
                     return Rewrite::Const(r);
                 }
             }

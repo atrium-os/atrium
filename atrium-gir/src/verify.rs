@@ -192,10 +192,11 @@ impl<'a> V<'a> {
             Op::Builtin(_) => matches!(res, Some(Ty::S(_))) || matches!(inst.op, Op::Builtin(_)),
             Op::Un(o, a) => {
                 let t = ty(*a);
+                let is_int = matches!(t, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64);
                 Some(t) == res
                     && match o {
-                        UnOp::Not => t == Ty::I32 || t == Ty::I64 || t == Ty::BOOL,
-                        UnOp::INeg => t == Ty::I32 || t == Ty::I64,
+                        UnOp::Not => is_int || t == Ty::BOOL,
+                        UnOp::INeg => is_int,
                         UnOp::Clz | UnOp::BitReverse => t == Ty::I32,
                         _ => t == Ty::F32,
                     }
@@ -203,40 +204,81 @@ impl<'a> V<'a> {
             Op::Bin(o, a, b) => {
                 let t = ty(*a);
                 let tb = ty(*b);
+                let is_int = |x: Ty| matches!(x, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64);
                 let shift_ok = matches!(o, BinOp::Shl | BinOp::LShr | BinOp::AShr)
-                    && t == Ty::I64
-                    && (tb == Ty::I32 || tb == Ty::I64);
+                    && is_int(t)
+                    && is_int(tb);
                 (t == tb || shift_ok)
                     && Some(t) == res
                     && match o {
-                        BinOp::And | BinOp::Or | BinOp::Xor => t == Ty::I32 || t == Ty::I64 || t == Ty::BOOL,
+                        BinOp::And | BinOp::Or | BinOp::Xor => is_int(t) || t == Ty::BOOL,
                         BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv | BinOp::FMin | BinOp::FMax => t == Ty::F32,
                         BinOp::IAdd | BinOp::ISub | BinOp::IMul | BinOp::UDiv | BinOp::SDiv | BinOp::UMod | BinOp::SRem
-                        | BinOp::Shl | BinOp::LShr | BinOp::AShr => t == Ty::I32 || t == Ty::I64,
+                        | BinOp::Shl | BinOp::LShr | BinOp::AShr => is_int(t),
                     }
+            }
+            Op::IntDot { a, b, acc, packed, .. } => {
+                let ta = ty(*a);
+                let tb = ty(*b);
+                let elem_bytes = if *packed {
+                    if ta != Ty::I32 || tb != Ty::I32 { 0 } else { 1 }
+                } else if ta == tb {
+                    match ta {
+                        Ty::V(s, n) if (2..=4).contains(&n)
+                            && matches!(s, Scalar::I8 | Scalar::I16 | Scalar::I32) => s.bytes(),
+                        _ => 0,
+                    }
+                } else {
+                    0
+                };
+                elem_bytes > 0
+                    && matches!(res, Some(r) if matches!(r, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64) && r.bytes() >= elem_bytes)
+                    && acc.map_or(true, |c| Some(ty(c)) == res)
             }
             Op::Fma(a, b, c) => [*a, *b, *c].iter().all(|v| ty(*v) == Ty::F32) && res == Some(Ty::F32),
             Op::Cmp(o, a, b) => {
                 let t = ty(*a);
+                let is_int = matches!(t, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64);
                 t == ty(*b)
                     && res == Some(Ty::BOOL)
                     && match o {
-                        CmpOp::IEq | CmpOp::INe => t == Ty::I32 || t == Ty::I64 || t == Ty::BOOL,
-                        CmpOp::ULt | CmpOp::ULe | CmpOp::SLt | CmpOp::SLe => t == Ty::I32 || t == Ty::I64,
+                        CmpOp::IEq | CmpOp::INe => is_int || t == Ty::BOOL,
+                        CmpOp::ULt | CmpOp::ULe | CmpOp::SLt | CmpOp::SLe => is_int,
                         _ => t == Ty::F32,
                     }
             }
             Op::Select(c, a, b) => ty(*c) == Ty::BOOL && ty(*a) == ty(*b) && res == Some(ty(*a)),
-            Op::Conv(o, a) => match o {
-                ConvOp::SToF | ConvOp::UToF => ty(*a) == Ty::I32 && res == Some(Ty::F32),
-                ConvOp::FToS | ConvOp::FToU => ty(*a) == Ty::F32 && res == Some(Ty::I32),
-                ConvOp::BoolToI => ty(*a) == Ty::BOOL && res == Some(Ty::I32),
-                ConvOp::I32ToI64S | ConvOp::I32ToI64U => ty(*a) == Ty::I32 && res == Some(Ty::I64),
-                ConvOp::I64ToI32 => ty(*a) == Ty::I64 && res == Some(Ty::I32),
-                ConvOp::F16ToF32 => ty(*a) == Ty::F16 && res == Some(Ty::F32),
-                ConvOp::F32ToF16 => ty(*a) == Ty::F32 && res == Some(Ty::F16),
-            },
-            Op::Bitcast(a) => res.map(|r| r.bytes()) == Some(ty(*a).bytes()),
+            Op::Conv(o, a) => {
+                let int_bytes = |t: Ty| match t {
+                    Ty::I8 => Some(1u32),
+                    Ty::I16 => Some(2),
+                    Ty::I32 => Some(4),
+                    Ty::I64 => Some(8),
+                    _ => None,
+                };
+                match o {
+                    ConvOp::SToF | ConvOp::UToF => ty(*a) == Ty::I32 && res == Some(Ty::F32),
+                    ConvOp::FToS | ConvOp::FToU => ty(*a) == Ty::F32 && res == Some(Ty::I32),
+                    ConvOp::BoolToI => ty(*a) == Ty::BOOL && res == Some(Ty::I32),
+                    ConvOp::I32ToI64S | ConvOp::I32ToI64U => ty(*a) == Ty::I32 && res == Some(Ty::I64),
+                    ConvOp::I64ToI32 => ty(*a) == Ty::I64 && res == Some(Ty::I32),
+                    ConvOp::F16ToF32 => ty(*a) == Ty::F16 && res == Some(Ty::F32),
+                    ConvOp::F32ToF16 => ty(*a) == Ty::F32 && res == Some(Ty::F16),
+                    ConvOp::SExt | ConvOp::ZExt => match (int_bytes(ty(*a)), res.and_then(int_bytes)) {
+                        (Some(sb), Some(db)) => sb < db,
+                        _ => false,
+                    },
+                    ConvOp::Trunc => match (int_bytes(ty(*a)), res.and_then(int_bytes)) {
+                        (Some(sb), Some(db)) => sb > db,
+                        _ => false,
+                    },
+                }
+            }
+            Op::Bitcast(a) => {
+                let src = ty(*a);
+                src.scalar() != Scalar::Bool
+                    && res.is_some_and(|r| r.scalar() != Scalar::Bool && r.bytes() == src.bytes())
+            }
             Op::Construct(v) => match res {
                 Some(Ty::V(s, n)) => v.len() == n as usize && v.iter().all(|x| ty(*x) == Ty::S(s)),
                 _ => false,

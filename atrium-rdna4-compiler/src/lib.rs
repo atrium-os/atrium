@@ -432,6 +432,18 @@ pub fn compile_with_abi(f: &Function, o: &Options, abi: Abi) -> Result<Binary, E
     if f.workgroup_bytes > 64 * 1024 {
         return Err(Error::Unsupported("more than 64 KiB of workgroup memory".into()));
     }
+    if !matches!(f.stage, Stage::Vertex | Stage::Fragment) {
+        let lx = f.local_size[0].max(1);
+        let ly = f.local_size[1].max(1);
+        let lz = f.local_size[2].max(1);
+        let wg_threads = lx
+            .checked_mul(ly)
+            .and_then(|t| t.checked_mul(lz))
+            .ok_or_else(|| Error::Unsupported("local_size thread count overflow".into()))?;
+        if wg_threads.checked_mul(4).is_none() {
+            return Err(Error::Unsupported("local_size stride overflow".into()));
+        }
+    }
     if abi.buffers.len() > MAX_DESC_BUFFERS
         || abi.images.len() > MAX_DESC_IMAGES
         || abi.samplers.len() > MAX_DESC_SAMPLERS

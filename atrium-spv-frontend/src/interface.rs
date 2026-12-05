@@ -780,6 +780,16 @@ fn read_string(operands: &[Operand], i: usize) -> Result<String, FrontendError> 
     }
 }
 
+pub(crate) fn elem_byte_size(e: atrium_spv_ir::VecElement) -> u32 {
+    use atrium_spv_ir::VecElement as E;
+    match e {
+        E::I8 | E::U8 => 1,
+        E::I16 | E::U16 => 2,
+        E::F32 | E::I32 | E::U32 => 4,
+        E::F64 => 8,
+    }
+}
+
 /// Byte size of a leaf IR type, looked up by SPIR-V id
 /// from the TypeContext's type map. Used to compute push-
 /// constant block totals from struct-member offsets +
@@ -790,13 +800,14 @@ pub(crate) fn ir_type_size_bytes_for(
 ) -> u32 {
     use atrium_spv_ir::Type;
     match types.get(&id) {
-        Some(Type::F16) => 2,
+        Some(Type::I8) | Some(Type::U8) => 1,
+        Some(Type::I16) | Some(Type::U16) | Some(Type::F16) => 2,
         Some(Type::Bool)
         | Some(Type::I32) | Some(Type::U32) | Some(Type::F32) => 4,
         Some(Type::I64) | Some(Type::U64) | Some(Type::F64) => 8,
-        Some(Type::Vec2(_)) => 8,
-        Some(Type::Vec3(_)) => 12,
-        Some(Type::Vec4(_)) => 16,
+        Some(Type::Vec2(e)) => 2 * elem_byte_size(*e),
+        Some(Type::Vec3(e)) => 3 * elem_byte_size(*e),
+        Some(Type::Vec4(e)) => 4 * elem_byte_size(*e),
         _ => 0,
     }
 }
@@ -862,7 +873,8 @@ fn aggregate_type_size_inner(
                 };
                 let count = constant_u32_value(module, len_id).unwrap_or(0);
                 let elem_sz = aggregate_type_size_inner(module, types, elem, visiting, depth + 1)?;
-                elem_sz.checked_mul(count).ok_or_else(|| {
+                let stride = types.array_stride(type_id).unwrap_or(elem_sz).max(elem_sz);
+                stride.checked_mul(count).ok_or_else(|| {
                     FrontendError::Unsupported("aggregate array size overflow".into())
                 })
             }
@@ -886,9 +898,13 @@ fn aggregate_type_size_inner(
                 for op in &raw.operands {
                     if let Operand::IdRef(member_ty) = op {
                         let msz = aggregate_type_size_inner(module, types, *member_ty, visiting, depth + 1)?;
-                        total = total.checked_add(msz).ok_or_else(|| {
-                            FrontendError::Unsupported("aggregate struct size overflow".into())
-                        })?;
+                        let align = msz.clamp(1, 16).next_power_of_two();
+                        total = total
+                            .checked_next_multiple_of(align)
+                            .and_then(|t| t.checked_add(msz))
+                            .ok_or_else(|| {
+                                FrontendError::Unsupported("aggregate struct size overflow".into())
+                            })?;
                     }
                 }
                 Ok(total)

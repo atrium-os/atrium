@@ -438,11 +438,12 @@ mod hw {
         pack_full_descriptor_table_with_arrays, pack_query_result_entry, pack_rt_handles,
         parse_begin_render_pass, parse_bind_color_attachments, parse_blit_regions,
         parse_buf_img_copy_regions, refit_as_from_entry, resolve_query_results,
-        resolve_view_array_slice, validate_copy_buffer, validate_copy_image_regions,
-        validate_dispatch_groups, validate_draw_vertex_bounds, validate_indirect_draw_params,
-        validate_resolve_image_cmd, validate_sbt_region, vk_format_to_image_kind, AccelDescSource,
-        BlasLookupInfo, BoundDescriptors, DirectImageKind, DynamicGraphicsOverrides,
-        ImageDescSource, ImageLayoutInfo, PreparedRtPipeline, MAX_IMAGE_BYTES, MAX_RT_VARIANTS,
+        resolve_subresource_ranges, resolve_view_array_slice, validate_copy_buffer,
+        validate_copy_image_regions, validate_dispatch_base, validate_dispatch_groups,
+        validate_draw_vertex_bounds, validate_indirect_draw_params, validate_resolve_image_cmd,
+        validate_sbt_region, vk_format_to_image_kind, AccelDescSource, BlasLookupInfo,
+        BoundDescriptors, DirectImageKind, DynamicGraphicsOverrides, ImageDescSource,
+        ImageLayoutInfo, PreparedRtPipeline, MAX_IMAGE_BYTES, MAX_RT_VARIANTS,
     };
     use super::super::BACKEND_ID;
     use super::{
@@ -456,10 +457,12 @@ mod hw {
         backends::BackendId,
         frame::{
             BeginQueryCmd, BindDepthAttachmentCmd, BindDescriptorArrayCmd, BindIndexBufCmd,
-            BuildAccelerationStructuresCmd, ClearAttachmentsCmd, CopyBufferCmd, CopyImageCmd,
-            CopyQueryPoolResultsCmd, DispatchCmd, DrawCmd, DrawIndexedCmd, ResolveImageCmd,
-            DrawIndexedIndirectCmd, DrawIndexedIndirectCountCmd, DrawIndirectCountCmd, EndQueryCmd,
-            FrameDecoder, ResetQueryPoolCmd, SetViewportCmd, TraceRaysCmd, WriteTimestampCmd,
+            BuildAccelerationStructuresCmd, ClearAttachmentsCmd, ClearColorImageCmd,
+            ClearDepthStencilImageCmd, CopyBufferCmd, CopyImageCmd, CopyQueryPoolResultsCmd,
+            DispatchBaseCmd, DispatchCmd, DrawCmd, DrawIndexedCmd, DrawIndexedIndirectCmd,
+            DrawIndexedIndirectCountCmd, DrawIndirectCountCmd, EndQueryCmd, FrameDecoder,
+            ResetQueryPoolCmd, ResolveImageCmd, SetBlendConstantsCmd, SetViewportCmd, TraceRaysCmd,
+            UpdateBufferCmd, WriteTimestampCmd, MAX_UPDATE_BUFFER_BYTES,
         },
         ids::ResourceId,
         opcodes::FrameOp,
@@ -518,6 +521,7 @@ mod hw {
     const VB_TABLE_SLOT_BYTES: usize = 64;
     const VB_TABLE_RING_SLOTS: usize = 64;
     const VB_TABLE_RING_BYTES: u64 = (VB_TABLE_RING_SLOTS * VB_TABLE_SLOT_BYTES) as u64;
+    const UPDATE_UPLOAD_RING_BYTES: u64 = 1024 * 1024;
     const DEFAULT_CMD_BO_BYTES: u64 = 128 * 1024;
     const SUBMIT_DEADLINE_NS: u32 = 0;
     const WAIT_TIMEOUT_MS: u32 = 5_000;
@@ -715,6 +719,7 @@ mod hw {
         desc_bo: Option<(Option<MappedBo>, Bo<'static>)>,
         desc_slab_bo: Option<(Option<MappedBo>, Bo<'static>)>,
         vb_table_bo: Option<(Option<MappedBo>, Bo<'static>)>,
+        upload_bo: Option<(Option<MappedBo>, Bo<'static>)>,
         cmd_bo: Option<(Option<MappedBo>, Bo<'static>, u64)>,
         next_fence: u64,
         device_lost: bool,
@@ -741,6 +746,7 @@ mod hw {
             self.desc_bo = None;
             self.desc_slab_bo = None;
             self.vb_table_bo = None;
+            self.upload_bo = None;
             self.cmd_bo = None;
             // SAFETY: all child `Bo<'static>` handles and their mappings have been
             // dropped above; `sync` and `vm` outlived every child BO and now drop
@@ -854,6 +860,38 @@ mod hw {
                     .map_err(|e| format!("push_bo write failed: {e}"))?;
             }
             Ok(base_va + off as u64)
+        }
+
+        fn ensure_upload_bo(&mut self) -> Result<u64, String> {
+            if self.upload_bo.is_none() {
+                let bo = self
+                    .vm
+                    .alloc_readonly(UPDATE_UPLOAD_RING_BYTES, BO_VRAM | BO_CPU_ACCESS)
+                    .map_err(|e| format!("upload_bo alloc failed: {e}"))?;
+                let mapped = bo.mmap(true).ok();
+                // SAFETY: cleared in `DirectState::drop` before `vm`/`gpu`.
+                let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
+                self.upload_bo = Some((mapped, bo_static));
+            }
+            Ok(self.upload_bo.as_ref().expect("upload_bo initialized").1.gpu_va())
+        }
+
+        fn stage_upload_bytes(&mut self, offset: usize, data: &[u8]) -> Result<u64, String> {
+            let end = offset
+                .checked_add(data.len())
+                .ok_or("upload_bo offset overflow")?;
+            if end > UPDATE_UPLOAD_RING_BYTES as usize {
+                return Err("UpdateBuffer staging upload exceeds ring capacity".into());
+            }
+            let base_va = self.ensure_upload_bo()?;
+            let (mapped, bo) = self.upload_bo.as_mut().expect("upload_bo initialized");
+            if let Some(m) = mapped.as_mut() {
+                m.as_mut_slice()[offset..end].copy_from_slice(data);
+            } else {
+                bo.write(offset as u64, data)
+                    .map_err(|e| format!("upload_bo write failed: {e}"))?;
+            }
+            Ok(base_va + offset as u64)
         }
 
         fn ensure_desc_bo(&mut self) -> Result<u64, String> {
@@ -1501,6 +1539,72 @@ mod hw {
             Ok(())
         }
 
+        fn fill_target_subresource_bytes(
+            &mut self,
+            id: ResourceId,
+            mip_level: u32,
+            array_layer: u32,
+            pixel: &[u8],
+        ) -> Result<(), String> {
+            let t = self
+                .targets
+                .get_mut(&id)
+                .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
+            if t.samples != 1 {
+                return Err(format!(
+                    "subresource CPU fill on {}-sample MSAA target {} is unsupported",
+                    t.samples,
+                    id.raw()
+                ));
+            }
+            let (sub_off, dst_pitch_u32, mip_w, mip_h) =
+                image_subresource_offset(&t.layout, mip_level, array_layer, t.array_layers)?;
+            let bpp = t.kind.bytes_per_pixel() as usize;
+            if pixel.len() != bpp {
+                return Err("clear pixel byte size mismatch".into());
+            }
+            if mip_w == 0 || mip_h == 0 {
+                return Ok(());
+            }
+            let row_bytes = (mip_w as usize)
+                .checked_mul(bpp)
+                .ok_or("subresource clear row bytes overflow")?;
+            let mut row_buf = Vec::with_capacity(row_bytes);
+            for _ in 0..mip_w {
+                row_buf.extend_from_slice(pixel);
+            }
+            let base_off = t
+                .va_offset
+                .checked_add(sub_off)
+                .ok_or("subresource clear base offset overflow")?;
+            let pitch = u64::from(dst_pitch_u32);
+            if let Some(m) = t.mapped.as_mut() {
+                let dst = m.as_mut_slice();
+                for row in 0..mip_h as u64 {
+                    let d0 = base_off
+                        .checked_add(row * pitch)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .ok_or("subresource clear mapped offset overflow")?;
+                    let d1 = d0
+                        .checked_add(row_bytes)
+                        .ok_or("subresource clear mapped end offset overflow")?;
+                    let slice = dst
+                        .get_mut(d0..d1)
+                        .ok_or("subresource clear exceeds mapped backing")?;
+                    slice.copy_from_slice(&row_buf);
+                }
+            } else {
+                for row in 0..mip_h as u64 {
+                    let d0 = base_off
+                        .checked_add(row * pitch)
+                        .ok_or("subresource clear bo.write offset overflow")?;
+                    t.bo.write(d0, &row_buf)
+                        .map_err(|e| format!("subresource clear bo.write failed: {e}"))?;
+                }
+            }
+            Ok(())
+        }
+
         fn target_lookup(&self, id: u32) -> Result<ImageDescSource, String> {
             Self::target_lookup_fields(&self.targets, &self.image_views, id)
         }
@@ -1860,6 +1964,7 @@ mod hw {
                 desc_bo: None,
                 desc_slab_bo: None,
                 vb_table_bo: None,
+                upload_bo: None,
                 cmd_bo: None,
                 next_fence: 0,
                 device_lost: false,
@@ -2368,6 +2473,8 @@ mod hw {
             let mut desc_slot: usize = 0;
             let mut desc_slab_cursor: usize = 0;
             let mut vb_table_slot: usize = 0;
+            let mut upload_cursor: usize = 0;
+            let mut last_blend_constants: Option<[f32; 4]> = None;
             let mut bound_vbs: HashMap<u32, (u64, u64)> = HashMap::new();
             let mut bound_ib: Option<(u64, u64, IndexType)> = None;
             let mut active_rp: Option<ActiveRenderPass> = None;
@@ -2500,7 +2607,10 @@ mod hw {
                             pre_clears_applied: false,
                             viewport: Viewport::full(width, height),
                             scissor: Scissor::full(width, height),
-                            dyn_state: DynamicGraphicsOverrides::default(),
+                            dyn_state: DynamicGraphicsOverrides {
+                                blend_constants: last_blend_constants,
+                                ..DynamicGraphicsOverrides::default()
+                            },
                             dirty_pipeline: true,
                             pending_queries: PendingQueryWrites::default(),
                         });
@@ -2810,6 +2920,21 @@ mod hw {
                         if let Some(ref mut rp) = active_rp {
                             rp.dyn_state.primitive_restart_enable = Some(raw != 0);
                             rp.dirty_pipeline = true;
+                        }
+                    }
+                    FrameOp::SetBlendConstants => {
+                        let cmd =
+                            SetBlendConstantsCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        if !cmd.constants.iter().all(|c| c.is_finite()) {
+                            return Err("SetBlendConstants values must be finite".into());
+                        }
+                        last_blend_constants = Some(cmd.constants);
+                        if let Some(ref mut rp) = active_rp {
+                            rp.dyn_state.blend_constants = Some(cmd.constants);
+                            if let Some(ref mut b) = rp.rp_builder {
+                                b.set_blend_constants(cmd.constants)
+                                    .map_err(|e| format!("set_blend_constants failed: {e}"))?;
+                            }
                         }
                     }
                     FrameOp::ClearAttachments => {
@@ -3233,7 +3358,7 @@ mod hw {
                         flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
                         Self::flush_rp_builder(st, &mut rp)?;
                     }
-                    FrameOp::Dispatch | FrameOp::DispatchIndirect => {
+                    FrameOp::Dispatch | FrameOp::DispatchIndirect | FrameOp::DispatchBase => {
                         if active_rp.is_some() {
                             return Err("compute dispatch inside active render pass".into());
                         }
@@ -3315,6 +3440,39 @@ mod hw {
                                 },
                                 [0; 3],
                             );
+                            comp_has_work = true;
+                        } else if op == FrameOp::DispatchBase {
+                            let cmd =
+                                DispatchBaseCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                            let base = [cmd.base_x, cmd.base_y, cmd.base_z];
+                            let groups = [cmd.group_x, cmd.group_y, cmd.group_z];
+                            validate_dispatch_base(base, groups)?;
+                            if !groups.contains(&0) {
+                                let user_sgprs = build_compute_user_sgprs(
+                                    &abi,
+                                    &bound_desc.buffers,
+                                    desc_table_va,
+                                    push_va,
+                                    groups,
+                                )?;
+                                emit_dispatch_at(
+                                    &mut comp_blob,
+                                    &Dispatch {
+                                        shader_va: code_va,
+                                        vgprs,
+                                        user_sgprs,
+                                        threads: local_size,
+                                        groups,
+                                        wave32: true,
+                                        lds_bytes,
+                                        scratch,
+                                    },
+                                    base,
+                                );
+                                comp_blob.cs_partial_flush();
+                                comp_blob.acquire_all();
+                                comp_has_work = true;
+                            }
                         } else {
                             if body.len() != 16 {
                                 return Err(format!(
@@ -3354,8 +3512,8 @@ mod hw {
                                 },
                             )
                             .map_err(|e| format!("dispatch_indirect failed: {e}"))?;
+                            comp_has_work = true;
                         }
-                        comp_has_work = true;
                     }
                     FrameOp::FillBuffer => {
                         if active_rp.is_some() {
@@ -3402,6 +3560,285 @@ mod hw {
                             comp_blob.dma_fill(dst_va, bytes, word);
                             comp_blob.acquire_all();
                             comp_has_work = true;
+                        }
+                    }
+                    FrameOp::UpdateBuffer => {
+                        if active_rp.is_some() {
+                            return Err("UpdateBuffer inside active render pass".into());
+                        }
+                        let cmd = UpdateBufferCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        if cmd.offset % 4 != 0
+                            || !(1..=MAX_UPDATE_BUFFER_BYTES).contains(&cmd.data.len())
+                            || cmd.data.len() % 4 != 0
+                        {
+                            return Err("UpdateBuffer invalid offset/length alignment".into());
+                        }
+                        let bid = ResourceId(cmd.buffer_id);
+                        let dst_va = {
+                            let buf = st
+                                .buffers
+                                .get(&bid)
+                                .ok_or_else(|| format!("UpdateBuffer: unknown buffer {}", bid.raw()))?;
+                            let end = cmd
+                                .offset
+                                .checked_add(cmd.data.len() as u64)
+                                .ok_or("UpdateBuffer range overflow")?;
+                            if end > buf.logical_size {
+                                return Err("UpdateBuffer exceeds buffer bounds".into());
+                            }
+                            buf.bo
+                                .gpu_va()
+                                .checked_add(cmd.offset)
+                                .ok_or("UpdateBuffer dst VA overflow")?
+                        };
+                        let aligned_len = (cmd.data.len() as u64).next_multiple_of(64) as usize;
+                        if upload_cursor + aligned_len > UPDATE_UPLOAD_RING_BYTES as usize {
+                            flush_compute(
+                                st,
+                                &mut comp_blob,
+                                &mut comp_has_work,
+                                &mut pending_compute_queries,
+                            )?;
+                            upload_cursor = 0;
+                        }
+                        let src_va = st.stage_upload_bytes(upload_cursor, &cmd.data)?;
+                        upload_cursor += aligned_len;
+                        comp_blob.dma_copy(dst_va, src_va, cmd.data.len() as u64);
+                        comp_blob.acquire_all();
+                        comp_has_work = true;
+                    }
+                    FrameOp::ClearColorImage => {
+                        if active_rp.is_some() {
+                            return Err("ClearColorImage inside active render pass".into());
+                        }
+                        let cmd =
+                            ClearColorImageCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        let iid = ResourceId(cmd.image_id);
+                        let (kind, samples, width, height, mip_levels, array_layers, base_va, logical_bytes, layout) = {
+                            let t = st
+                                .targets
+                                .get(&iid)
+                                .ok_or_else(|| format!("ClearColorImage: unknown image {}", cmd.image_id))?;
+                            if !matches!(t.kind, DirectImageKind::Color { .. }) {
+                                return Err(format!(
+                                    "ClearColorImage: image {} does not have a color format",
+                                    cmd.image_id
+                                ));
+                            }
+                            (
+                                t.kind,
+                                t.samples,
+                                t.width,
+                                t.height,
+                                t.mip_levels,
+                                t.array_layers,
+                                t.gpu_va(),
+                                t.logical_bytes,
+                                t.layout.clone(),
+                            )
+                        };
+                        let resolved = resolve_subresource_ranges(
+                            &cmd.ranges,
+                            mip_levels,
+                            array_layers,
+                            1,
+                            1,
+                            "ClearColorImage",
+                        )?;
+                        let rgba = cmd.clear_words.map(f32::from_bits);
+                        let pix = encode_color_pixel(kind, rgba);
+                        let dma_word = match pix.len() {
+                            1 => Some(u32::from_le_bytes([pix[0]; 4])),
+                            2 => Some(u32::from_le_bytes([pix[0], pix[1], pix[0], pix[1]])),
+                            4 => Some(u32::from_le_bytes([pix[0], pix[1], pix[2], pix[3]])),
+                            8 | 16 => {
+                                let w0 = u32::from_le_bytes([pix[0], pix[1], pix[2], pix[3]]);
+                                if pix.chunks_exact(4).all(|c| {
+                                    u32::from_le_bytes([c[0], c[1], c[2], c[3]]) == w0
+                                }) {
+                                    Some(w0)
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(word) = dma_word {
+                            if samples == 4 {
+                                if logical_bytes >= 4 && logical_bytes % 4 == 0 {
+                                    comp_blob.dma_fill(base_va, logical_bytes, word);
+                                    comp_blob.acquire_all();
+                                    comp_has_work = true;
+                                }
+                            } else {
+                                for r in &resolved {
+                                    for mip in r.base_mip..r.mip_end {
+                                        for layer in r.base_layer..r.layer_end {
+                                            let (sub_off, mip_pitch, _, mip_h) =
+                                                image_subresource_offset(
+                                                    &layout,
+                                                    mip,
+                                                    layer,
+                                                    array_layers,
+                                                )?;
+                                            let sub_bytes = u64::from(mip_pitch)
+                                                .checked_mul(u64::from(mip_h))
+                                                .ok_or("ClearColorImage subresource bytes overflow")?;
+                                            let sub_va = base_va
+                                                .checked_add(sub_off)
+                                                .ok_or("ClearColorImage subresource VA overflow")?;
+                                            if sub_bytes >= 4 && sub_bytes % 4 == 0 {
+                                                if comp_blob.dw.len() >= 16_384 {
+                                                    flush_compute(
+                                                        st,
+                                                        &mut comp_blob,
+                                                        &mut comp_has_work,
+                                                        &mut pending_compute_queries,
+                                                    )?;
+                                                }
+                                                comp_blob.dma_fill(sub_va, sub_bytes, word);
+                                                comp_blob.acquire_all();
+                                                comp_has_work = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            flush_compute(
+                                st,
+                                &mut comp_blob,
+                                &mut comp_has_work,
+                                &mut pending_compute_queries,
+                            )?;
+                            if samples == 4 {
+                                st.fill_target_rect_bytes(iid, 0, 0, width, height, &pix)?;
+                            } else {
+                                for r in &resolved {
+                                    for mip in r.base_mip..r.mip_end {
+                                        for layer in r.base_layer..r.layer_end {
+                                            st.fill_target_subresource_bytes(iid, mip, layer, &pix)?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    FrameOp::ClearDepthStencilImage => {
+                        if active_rp.is_some() {
+                            return Err("ClearDepthStencilImage inside active render pass".into());
+                        }
+                        let cmd = ClearDepthStencilImageCmd::from_bytes(body)
+                            .map_err(|e| e.to_string())?;
+                        if !cmd.depth.is_finite() {
+                            return Err("ClearDepthStencilImage depth must be finite".into());
+                        }
+                        if (cmd.aspect_mask & !(2 | 4)) != 0 {
+                            return Err(format!(
+                                "ClearDepthStencilImage invalid aspect_mask {:#x}",
+                                cmd.aspect_mask
+                            ));
+                        }
+                        let iid = ResourceId(cmd.image_id);
+                        let (db_format, has_stencil, mip_levels, array_layers, base_va, one_layer_bytes, stencil_va, stencil_bytes) = {
+                            let t = st.targets.get(&iid).ok_or_else(|| {
+                                format!("ClearDepthStencilImage: unknown image {}", cmd.image_id)
+                            })?;
+                            let DirectImageKind::DepthStencil {
+                                db_format,
+                                has_stencil,
+                                ..
+                            } = t.kind
+                            else {
+                                return Err(format!(
+                                    "ClearDepthStencilImage: image {} does not have a depth/stencil format",
+                                    cmd.image_id
+                                ));
+                            };
+                            (
+                                db_format,
+                                has_stencil,
+                                t.mip_levels,
+                                t.array_layers,
+                                t.gpu_va(),
+                                t.layout.one_layer_bytes,
+                                t.stencil_gpu_va(),
+                                t.stencil_bytes,
+                            )
+                        };
+                        let resolved = resolve_subresource_ranges(
+                            &cmd.ranges,
+                            mip_levels,
+                            array_layers,
+                            2 | 4,
+                            cmd.aspect_mask,
+                            "ClearDepthStencilImage",
+                        )?;
+                        let z_word = match db_format {
+                            DepthStencilFormat::D32Sfloat
+                            | DepthStencilFormat::D32SfloatS8Uint => cmd.depth.to_bits(),
+                            DepthStencilFormat::D24UnormS8Uint => {
+                                ((cmd.depth.clamp(0.0, 1.0) * 16_777_215.0 + 0.5) as u32)
+                                    & 0x00ff_ffff
+                            }
+                            DepthStencilFormat::D16Unorm => {
+                                let v = (cmd.depth.clamp(0.0, 1.0) * 65_535.0 + 0.5) as u32 & 0xffff;
+                                v | (v << 16)
+                            }
+                        };
+                        let s_word = u32::from_le_bytes([(cmd.stencil & 0xff) as u8; 4]);
+                        for r in &resolved {
+                            if (r.aspect_mask & 4) != 0 && !has_stencil {
+                                return Err(
+                                    "ClearDepthStencilImage STENCIL aspect on format without stencil"
+                                        .into(),
+                                );
+                            }
+                            if (r.aspect_mask & 2) != 0 {
+                                for layer in r.base_layer..r.layer_end {
+                                    let layer_off = u64::from(layer)
+                                        .checked_mul(one_layer_bytes)
+                                        .ok_or("ClearDepthStencilImage Z offset overflow")?;
+                                    let z_va = base_va
+                                        .checked_add(layer_off)
+                                        .ok_or("ClearDepthStencilImage Z VA overflow")?;
+                                    if one_layer_bytes >= 4 && one_layer_bytes % 4 == 0 {
+                                        if comp_blob.dw.len() >= 16_384 {
+                                            flush_compute(
+                                                st,
+                                                &mut comp_blob,
+                                                &mut comp_has_work,
+                                                &mut pending_compute_queries,
+                                            )?;
+                                        }
+                                        comp_blob.dma_fill(z_va, one_layer_bytes, z_word);
+                                        comp_blob.acquire_all();
+                                        comp_has_work = true;
+                                    }
+                                }
+                            }
+                            if (r.aspect_mask & 4) != 0 {
+                                if let Some(sva) = stencil_va {
+                                    for layer in r.base_layer..r.layer_end {
+                                        if layer != 0 {
+                                            return Err("ClearDepthStencilImage stencil clear on layer > 0 unsupported".into());
+                                        }
+                                        if stencil_bytes >= 4 && stencil_bytes % 4 == 0 {
+                                            if comp_blob.dw.len() >= 16_384 {
+                                                flush_compute(
+                                                    st,
+                                                    &mut comp_blob,
+                                                    &mut comp_has_work,
+                                                    &mut pending_compute_queries,
+                                                )?;
+                                            }
+                                            comp_blob.dma_fill(sva, stencil_bytes, s_word);
+                                            comp_blob.acquire_all();
+                                            comp_has_work = true;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     FrameOp::CopyBuffer => {
@@ -4548,6 +4985,8 @@ mod hw {
                 | HandshakeResponse::CAPS_MSAA_4X
                 | HandshakeResponse::CAPS_TIMELINE_SEMAPHORE
                 | HandshakeResponse::CAPS_SHADER_I64_F16
+                | HandshakeResponse::CAPS_SHADER_I8_I16_DOT
+                | HandshakeResponse::CAPS_EXTENDED_CMDS
         }
 
         fn max_frame_bytes(&self) -> u32 {
@@ -7653,5 +8092,191 @@ mod tests {
         gir_optimize(&mut l15_gir);
         let l15_bin = compile_rdna4(&l15_gir).unwrap();
         assert!(!l15_bin.code.is_empty());
+    }
+
+    #[test]
+    fn wave8_host_helpers_logic_op_blend_sampler_dispatch_base_and_clear_ranges() {
+        use aqueduct_gpu::frame::ImageSubresourceRangeWire;
+        use aqueduct_gpu::payloads::SamplerCreatePayload;
+        use aqueduct_gpu::{
+            Tier2BlendFactor, Tier2BlendOp, Tier2BlendState, Tier2LogicOp,
+            Tier2PipelineStateBlob,
+        };
+        use atrium_rdna4_cmd::descriptors::{build_sampler_descriptor, SamplerAddressMode, SamplerDescParams};
+        use atrium_rdna4_cmd::graphics::{BlendFactor, LogicOp};
+        use rspirv::binary::Assemble;
+        use rspirv::dr::{Builder, Operand};
+        use rspirv::spirv::{
+            AddressingModel, BuiltIn, Capability, Decoration, ExecutionModel, FunctionControl,
+            MemoryModel, StorageClass,
+        };
+        use crate::tier3_rdna4::direct_wave_a::{
+            build_graphics_pipeline_state, build_sampler_desc_from_payload, map_logic_op,
+            resolve_subresource_ranges, validate_dispatch_base, DynamicGraphicsOverrides,
+        };
+
+        // 1. Sampler MirrorClampToEdge (VK 4 -> cmd 3).
+        let samp = build_sampler_desc_from_payload(&SamplerCreatePayload {
+            sampler_id: ResourceId(1),
+            min_filter: 1,
+            mag_filter: 1,
+            mip_filter: 0,
+            address_modes: [4, 4, 4],
+            max_anisotropy: 1.0,
+            min_lod: 0.0,
+            max_lod: 1.0,
+            compare_enable: 0,
+            compare_op: 0,
+        })
+        .unwrap();
+        let expected_samp = build_sampler_descriptor(&SamplerDescParams {
+            mag_filter: atrium_rdna4_cmd::descriptors::SamplerFilter::Linear,
+            min_filter: atrium_rdna4_cmd::descriptors::SamplerFilter::Linear,
+            mipmap_mode: atrium_rdna4_cmd::descriptors::SamplerMipmapMode::Nearest,
+            address_mode_u: SamplerAddressMode::MirrorClampToEdge,
+            address_mode_v: SamplerAddressMode::MirrorClampToEdge,
+            address_mode_w: SamplerAddressMode::MirrorClampToEdge,
+            max_lod: 1.0,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(samp, expected_samp);
+
+        // 2. DynamicGraphicsOverrides blend_constants + LogicOp + ConstantColor mapping.
+        let vs_spv = {
+            let mut b = Builder::new();
+            b.capability(Capability::Shader);
+            b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+            let void = b.type_void();
+            let f32_t = b.type_float(32, None);
+            let v4f = b.type_vector(f32_t, 4);
+            let p_out = b.type_pointer(None, StorageClass::Output, v4f);
+            let pos = b.variable(p_out, None, StorageClass::Output, None);
+            b.decorate(pos, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::Position)]);
+            let c0 = b.constant_bit32(f32_t, 0.0f32.to_bits());
+            let c1 = b.constant_bit32(f32_t, 1.0f32.to_bits());
+            let v = b.constant_composite(v4f, [c0, c0, c0, c1]);
+            let fn_t = b.type_function(void, []);
+            let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+            b.begin_block(None).unwrap();
+            b.store(pos, v, None, []).unwrap();
+            b.ret().unwrap();
+            b.end_function().unwrap();
+            b.entry_point(ExecutionModel::Vertex, m, "main", [pos]);
+            b.module().assemble().into_iter().flat_map(u32::to_le_bytes).collect::<Vec<u8>>()
+        };
+        let fs_spv = {
+            let mut b = Builder::new();
+            b.capability(Capability::Shader);
+            b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+            let void = b.type_void();
+            let f32_t = b.type_float(32, None);
+            let v4f = b.type_vector(f32_t, 4);
+            let p_out = b.type_pointer(None, StorageClass::Output, v4f);
+            let col = b.variable(p_out, None, StorageClass::Output, None);
+            b.decorate(col, Decoration::Location, [Operand::LiteralBit32(0)]);
+            let c1 = b.constant_bit32(f32_t, 1.0f32.to_bits());
+            let v = b.constant_composite(v4f, [c1, c1, c1, c1]);
+            let fn_t = b.type_function(void, []);
+            let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+            b.begin_block(None).unwrap();
+            b.store(col, v, None, []).unwrap();
+            b.ret().unwrap();
+            b.end_function().unwrap();
+            b.entry_point(ExecutionModel::Fragment, m, "main", [col]);
+            b.module().assemble().into_iter().flat_map(u32::to_le_bytes).collect::<Vec<u8>>()
+        };
+        let vs_func = {
+            let m = atrium_spv_frontend::translate(&vs_spv).unwrap();
+            let mut g = atrium_gir::build::build(&m, 0).unwrap();
+            atrium_gir::passes::optimize(&mut g);
+            g
+        };
+        let fs_func = {
+            let m = atrium_spv_frontend::translate(&fs_spv).unwrap();
+            let mut g = atrium_gir::build::build(&m, 0).unwrap();
+            atrium_gir::passes::optimize(&mut g);
+            g
+        };
+        let vs_bin = atrium_rdna4_compiler::compile(&vs_func).unwrap();
+        let fs_bin = atrium_rdna4_compiler::compile(&fs_func).unwrap();
+        let mut gfx_state = build_graphics_pipeline_state(
+            0x1_0000,
+            0x2_0000,
+            &vs_bin,
+            &fs_bin,
+            &fs_func,
+            &Tier2PipelineStateBlob {
+                blend: Some(Tier2BlendState {
+                    enable: true,
+                    color_src: Tier2BlendFactor::ConstantColor,
+                    color_dst: Tier2BlendFactor::OneMinusConstantColor,
+                    alpha_src: Tier2BlendFactor::ConstantAlpha,
+                    alpha_dst: Tier2BlendFactor::OneMinusConstantAlpha,
+                    color_op: Tier2BlendOp::Add,
+                    alpha_op: Tier2BlendOp::Add,
+                    write_mask_rgba: [true; 4],
+                }),
+                logic_op_enable: true,
+                logic_op: Tier2LogicOp::Xor,
+                blend_constants: [0.1, 0.2, 0.3, 0.4],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(gfx_state.blend_constants, [0.1, 0.2, 0.3, 0.4]);
+        assert!(build_graphics_pipeline_state(
+            0x1_0000,
+            0x2_0000,
+            &vs_bin,
+            &fs_bin,
+            &fs_func,
+            &Tier2PipelineStateBlob {
+                blend_constants: [f32::NAN, 0.0, 0.0, 1.0],
+                ..Default::default()
+            },
+        ).is_err());
+        assert!(gfx_state.logic_op_enable);
+        assert_eq!(gfx_state.logic_op, LogicOp::Xor);
+        assert_eq!(gfx_state.blend_attachments[0].src_color_blend_factor, BlendFactor::ConstantColor);
+        assert_eq!(gfx_state.blend_attachments[0].dst_color_blend_factor, BlendFactor::OneMinusConstantColor);
+        assert_eq!(gfx_state.blend_attachments[0].src_alpha_blend_factor, BlendFactor::ConstantAlpha);
+        assert_eq!(gfx_state.blend_attachments[0].dst_alpha_blend_factor, BlendFactor::OneMinusConstantAlpha);
+        assert_eq!(map_logic_op(Tier2LogicOp::Equivalent), LogicOp::Equivalent);
+
+        let ov = DynamicGraphicsOverrides {
+            blend_constants: Some([0.25, 0.5, 0.75, 1.0]),
+            ..Default::default()
+        };
+        ov.apply_to(&mut gfx_state);
+        assert_eq!(gfx_state.blend_constants, [0.25, 0.5, 0.75, 1.0]);
+
+        // 3. validate_dispatch_base & resolve_subresource_ranges bounds.
+        assert!(validate_dispatch_base([2, 1, 0], [2, 2, 1]).is_ok());
+        assert!(validate_dispatch_base([2, 1, 0], [0, 1, 1]).is_ok());
+        assert!(validate_dispatch_base([65_536, 0, 0], [0, 1, 1]).is_err());
+        assert!(validate_dispatch_base([u32::MAX, 0, 0], [1, 1, 1]).is_err());
+        assert!(validate_dispatch_base([65_535, 0, 0], [1, 1, 1]).is_err());
+
+        let ranges = resolve_subresource_ranges(
+            &[ImageSubresourceRangeWire {
+                aspect_mask: 1,
+                base_mip_level: 1,
+                level_count: u32::MAX,
+                base_array_layer: 2,
+                layer_count: u32::MAX,
+            }],
+            4,
+            5,
+            1,
+            1,
+            "ClearColorImage",
+        )
+        .unwrap();
+        assert_eq!(ranges[0].base_mip, 1);
+        assert_eq!(ranges[0].mip_end, 4);
+        assert_eq!(ranges[0].base_layer, 2);
+        assert_eq!(ranges[0].layer_end, 5);
+        assert!(resolve_subresource_ranges(&[], 4, 5, 1, 1, "ClearColorImage").is_err());
     }
 }

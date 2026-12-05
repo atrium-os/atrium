@@ -1137,7 +1137,12 @@ fn declare_phi_block_param(
             let p = builder.append_block_param(cl_block, clif_types::I64);
             translator.scalars.insert(result.id, p);
         }
-        Type::Vec2(_) | Type::Vec3(_) | Type::Vec4(_) => {
+        Type::Vec2(e) | Type::Vec3(e) | Type::Vec4(e) => {
+            if !matches!(e, atrium_spv_ir::VecElement::F32 | atrium_spv_ir::VecElement::I32 | atrium_spv_ir::VecElement::U32) {
+                return Err(BackendError::Unsupported(format!(
+                    "Phi result of vector element {e:?} not supported",
+                )));
+            }
             let count = match &result.ty {
                 Type::Vec2(_) => 2,
                 Type::Vec3(_) => 3,
@@ -1311,6 +1316,11 @@ impl FnTranslator {
             Op::ConstInt { value, kind } => {
                 use atrium_spv_ir::IntKind;
                 let (clif_ty, narrowed) = match kind {
+                    IntKind::I8 | IntKind::U8 | IntKind::I16 | IntKind::U16 => {
+                        return Err(BackendError::Unsupported(format!(
+                            "8/16-bit ConstInt {kind:?} not supported in cranelift backend"
+                        )));
+                    }
                     IntKind::I32 | IntKind::U32 =>
                         (clif_types::I32, (*value as i32) as i64),
                     IntKind::I64 | IntKind::U64 =>
@@ -1364,12 +1374,19 @@ impl FnTranslator {
                             _ => 4,
                         };
                         use atrium_spv_ir::VecElement;
-                        let lanes: Vec<_> = (0..n)
-                            .map(|_| match e {
+                        let mut lanes = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            let v = match e {
                                 VecElement::F32 => builder.ins().f32const(0.0),
-                                _ => builder.ins().iconst(clif_types::I32, 0),
-                            })
-                            .collect();
+                                VecElement::I32 | VecElement::U32 => builder.ins().iconst(clif_types::I32, 0),
+                                other => {
+                                    return Err(BackendError::Unsupported(format!(
+                                        "ConstNull vector element {other:?} not supported",
+                                    )));
+                                }
+                            };
+                            lanes.push(v);
+                        }
                         self.vectors.insert(result.id, lanes);
                     }
                     other => {
@@ -2188,47 +2205,82 @@ impl FnTranslator {
                 Ok(())
             }
             Op::Bitcast(a, target_ty) => {
-                // Pure reinterpret between I32 and F32 in the
-                // Cranelift IR (single `bitcast` opcode).
+                // Pure reinterpret between 32-bit scalars or equal-lane
+                // 32-bit vectors in Cranelift IR.
                 let result = inst.result.as_ref().ok_or_else(||
                     BackendError::Internal("Bitcast without result".into()))?;
-                // Map an IR (vector) element to its lane clif type.
-                let lane_clif = |elem: &atrium_spv_ir::VecElement| {
-                    use atrium_spv_ir::VecElement as VE;
+                use atrium_spv_ir::VecElement as VE;
+                let lane_clif = |elem: VE| -> Result<clif_types::Type, BackendError> {
                     match elem {
-                        VE::F32 => clif_types::F32,
-                        _ => clif_types::I32, // I32/U32/bool-as-i32
+                        VE::F32 => Ok(clif_types::F32),
+                        VE::I32 | VE::U32 => Ok(clif_types::I32),
+                        other => Err(BackendError::Unsupported(format!(
+                            "Bitcast: unsupported vector element {other:?}"
+                        ))),
                     }
                 };
-                // Vector bitcast (e.g. uvec4 <-> vec4): reinterpret
-                // each 32-bit lane independently.
-                let vec_to = match target_ty {
-                    Type::Vec2(e) | Type::Vec3(e) | Type::Vec4(e) =>
-                        Some(lane_clif(e)),
+                let vec_shape = |ty: &Type| match ty {
+                    Type::Vec2(e) => Some((2usize, *e)),
+                    Type::Vec3(e) => Some((3, *e)),
+                    Type::Vec4(e) => Some((4, *e)),
                     _ => None,
                 };
-                if let Some(to) = vec_to {
-                    let lanes = self.vectors.get(&a.id).cloned().ok_or_else(||
-                        BackendError::Internal(format!(
-                            "Bitcast vector operand {:?} not in vectors", a.id)))?;
-                    let out: Vec<ClifValue> = lanes.into_iter()
-                        .map(|lv| builder.ins().bitcast(to, MemFlags::new(), lv))
-                        .collect();
-                    self.vectors.insert(result.id, out);
-                    return Ok(());
-                }
-                let av = self.scalars.get(&a.id).copied().ok_or_else(||
-                    BackendError::Internal(format!(
-                        "Bitcast operand {:?} not in scalars", a.id)))?;
-                let to = match target_ty {
-                    Type::F32 => clif_types::F32,
-                    Type::I32 | Type::U32 => clif_types::I32,
-                    other => return Err(BackendError::Internal(format!(
-                        "Bitcast: unsupported target type {:?}", other))),
+                let scalar_clif = |ty: &Type| -> Result<clif_types::Type, BackendError> {
+                    match ty {
+                        Type::F32 => Ok(clif_types::F32),
+                        Type::I32 | Type::U32 => Ok(clif_types::I32),
+                        other => Err(BackendError::Unsupported(format!(
+                            "Bitcast: unsupported scalar type {other:?}"
+                        ))),
+                    }
                 };
-                let v = builder.ins().bitcast(to, MemFlags::new(), av);
-                self.scalars.insert(result.id, v);
-                Ok(())
+                match (vec_shape(&a.ty), vec_shape(target_ty)) {
+                    (Some((src_n, src_e)), Some((dst_n, dst_e))) => {
+                        let from = lane_clif(src_e)?;
+                        let to = lane_clif(dst_e)?;
+                        if src_n != dst_n {
+                            return Err(BackendError::Unsupported(format!(
+                                "Bitcast: mismatched vector lane counts {:?} -> {:?}",
+                                a.ty, target_ty
+                            )));
+                        }
+                        let lanes = self.vectors.get(&a.id).cloned().ok_or_else(||
+                            BackendError::Internal(format!(
+                                "Bitcast vector operand {:?} not in vectors", a.id)))?;
+                        if lanes.len() != dst_n {
+                            return Err(BackendError::Internal(format!(
+                                "Bitcast vector operand {:?} lane count {} != {}",
+                                a.id, lanes.len(), dst_n
+                            )));
+                        }
+                        let out: Vec<ClifValue> = if from == to {
+                            lanes
+                        } else {
+                            lanes.into_iter()
+                                .map(|lv| builder.ins().bitcast(to, MemFlags::new(), lv))
+                                .collect()
+                        };
+                        self.vectors.insert(result.id, out);
+                        Ok(())
+                    }
+                    (None, None) => {
+                        let from = scalar_clif(&a.ty)?;
+                        let to = scalar_clif(target_ty)?;
+                        let av = self.scalars.get(&a.id).copied().ok_or_else(||
+                            BackendError::Internal(format!(
+                                "Bitcast operand {:?} not in scalars", a.id)))?;
+                        let v = if from == to {
+                            av
+                        } else {
+                            builder.ins().bitcast(to, MemFlags::new(), av)
+                        };
+                        self.scalars.insert(result.id, v);
+                        Ok(())
+                    }
+                    _ => Err(BackendError::Unsupported(format!(
+                        "Bitcast {:?} -> {:?} not supported", a.ty, target_ty
+                    ))),
+                }
             }
             // Integer comparisons → Bool (i32 0/1 per B4).
             Op::IEq(a, b) => self.emit_icmp(
@@ -2436,6 +2488,11 @@ impl FnTranslator {
 
             // Op::Dot: per-lane fmul, then tree-reduce
             // with fadd. Result is a scalar.
+            Op::IntDot { .. } => {
+                Err(BackendError::Unsupported(
+                    "integer dot product not supported in cranelift backend".to_string(),
+                ))
+            }
             Op::Dot(a, b) => {
                 let a_lanes = self.vectors.get(&a.id).cloned()
                     .ok_or_else(|| BackendError::Unsupported(format!(
@@ -4108,6 +4165,159 @@ mod tests {
         );
         for target in [Target::Aarch64FreeBSD, Target::X86_64FreeBSD] {
             compile(&m, target).expect("8-byte Store compiles cleanly");
+        }
+    }
+
+    #[test]
+    fn rejects_sub32_ints_and_int_dot_cleanly() {
+        use atrium_spv_ir::{IntDotKind, IntKind};
+        let c8 = Value { id: ValueId(1), ty: Type::I8 };
+        let c16 = Value { id: ValueId(2), ty: Type::U16 };
+        let c32a = Value { id: ValueId(3), ty: Type::I32 };
+        let c32b = Value { id: ValueId(4), ty: Type::I32 };
+        let dot_res = Value { id: ValueId(5), ty: Type::I32 };
+        let ret = Inst { op: Op::Return, result: None, source_spirv_offset: 0 };
+
+        for insts in [
+            vec![
+                Inst { op: Op::ConstInt { value: 7, kind: IntKind::I8 }, result: Some(c8), source_spirv_offset: 0 },
+                ret.clone(),
+            ],
+            vec![
+                Inst { op: Op::ConstInt { value: 9, kind: IntKind::U16 }, result: Some(c16), source_spirv_offset: 0 },
+                ret.clone(),
+            ],
+            vec![
+                Inst { op: Op::ConstInt { value: 0x0102_0304, kind: IntKind::I32 }, result: Some(c32a.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ConstInt { value: 0x0506_0708, kind: IntKind::I32 }, result: Some(c32b.clone()), source_spirv_offset: 0 },
+                Inst {
+                    op: Op::IntDot { kind: IntDotKind::Signed, a: c32a, b: c32b, acc: None, packed: true },
+                    result: Some(dot_res),
+                    source_spirv_offset: 0,
+                },
+                ret,
+            ],
+        ] {
+            let m = ssbo_64bit_module(insts);
+            for target in [Target::Aarch64FreeBSD, Target::X86_64FreeBSD] {
+                assert!(
+                    matches!(compile(&m, target), Err(BackendError::Unsupported(_))),
+                    "sub-32-bit int / IntDot must return Err(Unsupported) on {target:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bitcast_rejects_sub32_bool_and_shape_mismatches() {
+        use atrium_spv_ir::IntKind;
+        let i32_a = Value { id: ValueId(1), ty: Type::I32 };
+        let i32_b = Value { id: ValueId(2), ty: Type::I32 };
+        let v2_i32 = Value { id: ValueId(3), ty: Type::Vec2(VecElement::I32) };
+        let ret = Inst { op: Op::Return, result: None, source_spirv_offset: 0 };
+
+        let cases: Vec<Vec<Inst>> = vec![
+            // vec2<i32> -> vec4<i16> (sub-32-bit VecElement + lane count mismatch)
+            vec![
+                Inst { op: Op::ConstInt { value: 1, kind: IntKind::I32 }, result: Some(i32_a.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ConstInt { value: 2, kind: IntKind::I32 }, result: Some(i32_b.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ConstVec(vec![i32_a.clone(), i32_b.clone()]), result: Some(v2_i32.clone()), source_spirv_offset: 0 },
+                Inst {
+                    op: Op::Bitcast(v2_i32.clone(), Type::Vec4(VecElement::I16)),
+                    result: Some(Value { id: ValueId(4), ty: Type::Vec4(VecElement::I16) }),
+                    source_spirv_offset: 0,
+                },
+                ret.clone(),
+            ],
+            // i32 -> vec4<u8> (scalar-to-vector + sub-32-bit VecElement)
+            vec![
+                Inst { op: Op::ConstInt { value: 1, kind: IntKind::I32 }, result: Some(i32_a.clone()), source_spirv_offset: 0 },
+                Inst {
+                    op: Op::Bitcast(i32_a.clone(), Type::Vec4(VecElement::U8)),
+                    result: Some(Value { id: ValueId(4), ty: Type::Vec4(VecElement::U8) }),
+                    source_spirv_offset: 0,
+                },
+                ret.clone(),
+            ],
+            // vec2<i32> -> vec3<f32> (lane count mismatch)
+            vec![
+                Inst { op: Op::ConstInt { value: 1, kind: IntKind::I32 }, result: Some(i32_a.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ConstInt { value: 2, kind: IntKind::I32 }, result: Some(i32_b.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ConstVec(vec![i32_a.clone(), i32_b.clone()]), result: Some(v2_i32.clone()), source_spirv_offset: 0 },
+                Inst {
+                    op: Op::Bitcast(v2_i32.clone(), Type::Vec3(VecElement::F32)),
+                    result: Some(Value { id: ValueId(4), ty: Type::Vec3(VecElement::F32) }),
+                    source_spirv_offset: 0,
+                },
+                ret.clone(),
+            ],
+            // vec2<i32> -> i64 (vector-to-scalar bit-width repack)
+            vec![
+                Inst { op: Op::ConstInt { value: 1, kind: IntKind::I32 }, result: Some(i32_a.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ConstInt { value: 2, kind: IntKind::I32 }, result: Some(i32_b.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ConstVec(vec![i32_a.clone(), i32_b.clone()]), result: Some(v2_i32.clone()), source_spirv_offset: 0 },
+                Inst {
+                    op: Op::Bitcast(v2_i32.clone(), Type::I64),
+                    result: Some(Value { id: ValueId(4), ty: Type::I64 }),
+                    source_spirv_offset: 0,
+                },
+                ret.clone(),
+            ],
+            // i32 -> bool
+            vec![
+                Inst { op: Op::ConstInt { value: 1, kind: IntKind::I32 }, result: Some(i32_a.clone()), source_spirv_offset: 0 },
+                Inst {
+                    op: Op::Bitcast(i32_a.clone(), Type::Bool),
+                    result: Some(Value { id: ValueId(4), ty: Type::Bool }),
+                    source_spirv_offset: 0,
+                },
+                ret.clone(),
+            ],
+            // bool -> i32
+            vec![
+                Inst {
+                    op: Op::ConstInt { value: 1, kind: IntKind::I32 },
+                    result: Some(Value { id: ValueId(4), ty: Type::Bool }),
+                    source_spirv_offset: 0,
+                },
+                Inst {
+                    op: Op::Bitcast(Value { id: ValueId(4), ty: Type::Bool }, Type::I32),
+                    result: Some(Value { id: ValueId(5), ty: Type::I32 }),
+                    source_spirv_offset: 0,
+                },
+                ret.clone(),
+            ],
+        ];
+
+        for insts in cases {
+            let m = ssbo_64bit_module(insts);
+            for target in [Target::Aarch64FreeBSD, Target::X86_64FreeBSD] {
+                assert!(
+                    matches!(compile(&m, target), Err(BackendError::Unsupported(_))),
+                    "invalid Bitcast must return Err(Unsupported) on {target:?}"
+                );
+            }
+        }
+
+        // Valid 32-bit scalar and equal-lane 32-bit vector bitcasts still compile cleanly.
+        let valid_m = ssbo_64bit_module(vec![
+            Inst { op: Op::ConstInt { value: 0x3f80_0000, kind: IntKind::I32 }, result: Some(i32_a.clone()), source_spirv_offset: 0 },
+            Inst { op: Op::ConstInt { value: 0x4000_0000, kind: IntKind::I32 }, result: Some(i32_b.clone()), source_spirv_offset: 0 },
+            Inst { op: Op::ConstVec(vec![i32_a.clone(), i32_b.clone()]), result: Some(v2_i32.clone()), source_spirv_offset: 0 },
+            Inst {
+                op: Op::Bitcast(v2_i32, Type::Vec2(VecElement::F32)),
+                result: Some(Value { id: ValueId(4), ty: Type::Vec2(VecElement::F32) }),
+                source_spirv_offset: 0,
+            },
+            Inst {
+                op: Op::Bitcast(i32_a, Type::F32),
+                result: Some(Value { id: ValueId(5), ty: Type::F32 }),
+                source_spirv_offset: 0,
+            },
+            ret,
+        ]);
+        for target in [Target::Aarch64FreeBSD, Target::X86_64FreeBSD] {
+            compile(&valid_m, target).expect("valid 32-bit Bitcast must compile");
         }
     }
 }

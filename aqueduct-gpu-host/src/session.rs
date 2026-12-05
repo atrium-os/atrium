@@ -957,6 +957,8 @@ impl Session {
                 allow_descriptor_indexing: caps & HandshakeResponse::CAPS_DESCRIPTOR_INDEXING != 0,
                 allow_shader_i64_f16: caps & HandshakeResponse::CAPS_SHADER_I64_F16 != 0,
                 allow_msaa_4x: caps & HandshakeResponse::CAPS_MSAA_4X != 0,
+                allow_i8_i16_dot: caps & HandshakeResponse::CAPS_SHADER_I8_I16_DOT != 0,
+                allow_terminate_invocation: caps & HandshakeResponse::CAPS_FULL_GRAPHICS != 0,
             };
             if let Err(e) = crate::shader_validator::validate_spirv_with_options(
                 &req.bytecode,

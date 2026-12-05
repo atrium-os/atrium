@@ -225,6 +225,42 @@ fn translate_op_constant(
         "Constant without result type".to_string()))?;
     let ty = types.get(type_id)?;
     match ty {
+        Type::I8 | Type::U8 => {
+            let bits = match inst.operands.first() {
+                Some(Operand::LiteralBit32(v)) => *v & 0xff,
+                other => return Err(FrontendError::Malformed(format!(
+                    "Constant<i8/u8> expected LiteralBit32, got {other:?}",
+                ))),
+            };
+            let kind = if matches!(ty, Type::I8) { IntKind::I8 } else { IntKind::U8 };
+            let value = if matches!(ty, Type::I8) {
+                bits as u8 as i8 as i64
+            } else {
+                bits as i64
+            };
+            Ok(StoredConstant {
+                type_id,
+                kind: ConstantKind::Scalar(Op::ConstInt { value, kind }),
+            })
+        }
+        Type::I16 | Type::U16 => {
+            let bits = match inst.operands.first() {
+                Some(Operand::LiteralBit32(v)) => *v & 0xffff,
+                other => return Err(FrontendError::Malformed(format!(
+                    "Constant<i16/u16> expected LiteralBit32, got {other:?}",
+                ))),
+            };
+            let kind = if matches!(ty, Type::I16) { IntKind::I16 } else { IntKind::U16 };
+            let value = if matches!(ty, Type::I16) {
+                bits as u16 as i16 as i64
+            } else {
+                bits as i64
+            };
+            Ok(StoredConstant {
+                type_id,
+                kind: ConstantKind::Scalar(Op::ConstInt { value, kind }),
+            })
+        }
         Type::I32 | Type::U32 => {
             let bits = match inst.operands.first() {
                 Some(Operand::LiteralBit32(v)) => *v,
@@ -421,17 +457,45 @@ fn translate_spec_constant_op(
             operand_ids.push(*id);
         }
     }
-    let load_i64 = |id: Word| -> Result<i64, FrontendError> {
+    let load_int = |id: Word| -> Result<(i64, IntKind), FrontendError> {
         let sc = ctx.constants.get(&id).ok_or_else(||
             FrontendError::Malformed(format!(
                 "SpecConstantOp operand {id} not a resolved constant")))?;
         match &sc.kind {
-            ConstantKind::Scalar(Op::ConstInt { value, .. }) => Ok(*value),
+            ConstantKind::Scalar(Op::ConstInt { value, kind }) => Ok((*value, *kind)),
             other => Err(FrontendError::Unsupported(format!(
                 "SpecConstantOp expected integer operand, got {other:?}"))),
         }
     };
+    let as_signed = |v: i64, k: IntKind| -> i64 {
+        match k {
+            IntKind::I8 | IntKind::U8 => (v as i8) as i64,
+            IntKind::I16 | IntKind::U16 => (v as i16) as i64,
+            IntKind::I32 | IntKind::U32 => (v as i32) as i64,
+            IntKind::I64 | IntKind::U64 => v,
+        }
+    };
+    let as_unsigned = |v: i64, k: IntKind| -> u64 {
+        match k {
+            IntKind::I8 | IntKind::U8 => (v as u8) as u64,
+            IntKind::I16 | IntKind::U16 => (v as u16) as u64,
+            IntKind::I32 | IntKind::U32 => (v as u32) as u64,
+            IntKind::I64 | IntKind::U64 => v as u64,
+        }
+    };
+    let shift_mask = |k: IntKind| -> u32 {
+        match k {
+            IntKind::I8 | IntKind::U8 => 7,
+            IntKind::I16 | IntKind::U16 => 15,
+            IntKind::I32 | IntKind::U32 => 31,
+            IntKind::I64 | IntKind::U64 => 63,
+        }
+    };
     let kind_from_ty = |ty: &Type| match ty {
+        Type::I8 => IntKind::I8,
+        Type::U8 => IntKind::U8,
+        Type::I16 => IntKind::I16,
+        Type::U16 => IntKind::U16,
         Type::I32 | Type::Bool => IntKind::I32,
         Type::U32 => IntKind::U32,
         Type::I64 => IntKind::I64,
@@ -440,13 +504,24 @@ fn translate_spec_constant_op(
     };
     use rspirv::spirv::Op as SpvOp;
     let kind = kind_from_ty(&result_ty);
-    // Helper to wrap a computed i64 into a StoredConstant.
-    let wrap = |v: i64, k: IntKind| StoredConstant {
-        type_id,
-        kind: ConstantKind::Scalar(Op::ConstInt { value: v, kind: k }),
+    // Helper to wrap a computed i64 into a StoredConstant, truncating/sign-extending to `k`.
+    let wrap = |v: i64, k: IntKind| {
+        let norm = match k {
+            IntKind::I8 => (v as i8) as i64,
+            IntKind::U8 => (v as u8) as i64,
+            IntKind::I16 => (v as i16) as i64,
+            IntKind::U16 => (v as u16) as i64,
+            IntKind::I32 => (v as i32) as i64,
+            IntKind::U32 => (v as u32) as i64,
+            IntKind::I64 | IntKind::U64 => v,
+        };
+        StoredConstant {
+            type_id,
+            kind: ConstantKind::Scalar(Op::ConstInt { value: norm, kind: k }),
+        }
     };
-    // Binary integer ops: load two operands then evaluate.
-    let bin_int = |f: &dyn Fn(i64, i64) -> i64|
+    // Binary integer ops: load two operands (with source IntKind) then evaluate.
+    let bin_int = |f: &dyn Fn((i64, IntKind), (i64, IntKind)) -> i64|
         -> Result<StoredConstant, FrontendError>
     {
         if operand_ids.len() < 2 {
@@ -454,12 +529,12 @@ fn translate_spec_constant_op(
                 "SpecConstantOp {sub_op:?} needs ≥2 operands, got {}",
                 operand_ids.len())));
         }
-        let a = load_i64(operand_ids[0])?;
-        let b = load_i64(operand_ids[1])?;
+        let a = load_int(operand_ids[0])?;
+        let b = load_int(operand_ids[1])?;
         Ok(wrap(f(a, b), kind))
     };
     // Comparison: produce bool (StoredConstant carries i32 1/0).
-    let cmp = |f: &dyn Fn(i64, i64) -> bool|
+    let cmp = |f: &dyn Fn((i64, IntKind), (i64, IntKind)) -> bool|
         -> Result<StoredConstant, FrontendError>
     {
         if operand_ids.len() < 2 {
@@ -467,43 +542,48 @@ fn translate_spec_constant_op(
                 "SpecConstantOp {sub_op:?} needs ≥2 operands, got {}",
                 operand_ids.len())));
         }
-        let a = load_i64(operand_ids[0])?;
-        let b = load_i64(operand_ids[1])?;
+        let a = load_int(operand_ids[0])?;
+        let b = load_int(operand_ids[1])?;
         Ok(wrap(if f(a, b) { 1 } else { 0 }, IntKind::I32))
     };
     let result = match sub_op {
-        SpvOp::IAdd => bin_int(&|a, b| (a as i32).wrapping_add(b as i32) as i64)?,
-        SpvOp::ISub => bin_int(&|a, b| (a as i32).wrapping_sub(b as i32) as i64)?,
-        SpvOp::IMul => bin_int(&|a, b| (a as i32).wrapping_mul(b as i32) as i64)?,
-        SpvOp::SDiv => bin_int(&|a, b| {
-            let (a, b) = (a as i32, b as i32);
-            if b == 0 { 0 } else { a.wrapping_div(b) as i64 }
+        SpvOp::IAdd => bin_int(&|(a, ka), (b, kb)| {
+            as_unsigned(a, ka).wrapping_add(as_unsigned(b, kb)) as i64
         })?,
-        SpvOp::UDiv => bin_int(&|a, b| {
-            let (a, b) = (a as u32, b as u32);
-            if b == 0 { 0 } else { (a / b) as i64 }
+        SpvOp::ISub => bin_int(&|(a, ka), (b, kb)| {
+            as_unsigned(a, ka).wrapping_sub(as_unsigned(b, kb)) as i64
         })?,
-        SpvOp::SRem => bin_int(&|a, b| {
-            let (a, b) = (a as i32, b as i32);
-            if b == 0 { 0 } else { a.wrapping_rem(b) as i64 }
+        SpvOp::IMul => bin_int(&|(a, ka), (b, kb)| {
+            as_unsigned(a, ka).wrapping_mul(as_unsigned(b, kb)) as i64
         })?,
-        SpvOp::SMod => bin_int(&|a, b| {
-            let (a, b) = (a as i32, b as i32);
-            if b == 0 {
+        SpvOp::SDiv => bin_int(&|(a, ka), (b, kb)| {
+            let (sa, sb) = (as_signed(a, ka), as_signed(b, kb));
+            if sb == 0 { 0 } else { sa.wrapping_div(sb) }
+        })?,
+        SpvOp::UDiv => bin_int(&|(a, ka), (b, kb)| {
+            let (ua, ub) = (as_unsigned(a, ka), as_unsigned(b, kb));
+            if ub == 0 { 0 } else { (ua / ub) as i64 }
+        })?,
+        SpvOp::SRem => bin_int(&|(a, ka), (b, kb)| {
+            let (sa, sb) = (as_signed(a, ka), as_signed(b, kb));
+            if sb == 0 { 0 } else { sa.wrapping_rem(sb) }
+        })?,
+        SpvOp::SMod => bin_int(&|(a, ka), (b, kb)| {
+            let (sa, sb) = (as_signed(a, ka), as_signed(b, kb));
+            if sb == 0 {
                 0
             } else {
-                let r = a.wrapping_rem(b);
-                let m = if r != 0 && ((r < 0) != (b < 0)) {
-                    r.wrapping_add(b)
+                let r = sa.wrapping_rem(sb);
+                if r != 0 && ((r < 0) != (sb < 0)) {
+                    r.wrapping_add(sb)
                 } else {
                     r
-                };
-                m as i64
+                }
             }
         })?,
-        SpvOp::UMod => bin_int(&|a, b| {
-            let (a, b) = (a as u32, b as u32);
-            if b == 0 { 0 } else { (a % b) as i64 }
+        SpvOp::UMod => bin_int(&|(a, ka), (b, kb)| {
+            let (ua, ub) = (as_unsigned(a, ka), as_unsigned(b, kb));
+            if ub == 0 { 0 } else { (ua % ub) as i64 }
         })?,
         SpvOp::SNegate => {
             let Some(&op0) = operand_ids.first() else {
@@ -511,39 +591,51 @@ fn translate_spec_constant_op(
                     "SpecConstantOp SNegate needs ≥1 operand, got 0".into(),
                 ));
             };
-            let a = load_i64(op0)?;
-            wrap((a as i32).wrapping_neg() as i64, kind)
+            let (a, ka) = load_int(op0)?;
+            wrap(as_signed(a, ka).wrapping_neg(), kind)
         }
-        SpvOp::BitwiseAnd => bin_int(&|a, b| (a as u32 & b as u32) as i64)?,
-        SpvOp::BitwiseOr  => bin_int(&|a, b| (a as u32 | b as u32) as i64)?,
-        SpvOp::BitwiseXor => bin_int(&|a, b| (a as u32 ^ b as u32) as i64)?,
-        SpvOp::ShiftLeftLogical => bin_int(&|a, b|
-            ((a as u32).wrapping_shl((b as u32) & 31)) as i64)?,
-        SpvOp::ShiftRightLogical => bin_int(&|a, b|
-            ((a as u32).wrapping_shr((b as u32) & 31)) as i64)?,
-        SpvOp::ShiftRightArithmetic => bin_int(&|a, b|
-            ((a as i32).wrapping_shr((b as u32) & 31)) as i64)?,
-        SpvOp::IEqual    => cmp(&|a, b| (a as u32) == (b as u32))?,
-        SpvOp::INotEqual => cmp(&|a, b| (a as u32) != (b as u32))?,
-        SpvOp::SLessThan        => cmp(&|a, b| (a as i32) <  (b as i32))?,
-        SpvOp::SLessThanEqual   => cmp(&|a, b| (a as i32) <= (b as i32))?,
-        SpvOp::SGreaterThan     => cmp(&|a, b| (a as i32) >  (b as i32))?,
-        SpvOp::SGreaterThanEqual=> cmp(&|a, b| (a as i32) >= (b as i32))?,
-        SpvOp::ULessThan        => cmp(&|a, b| (a as u32) <  (b as u32))?,
-        SpvOp::ULessThanEqual   => cmp(&|a, b| (a as u32) <= (b as u32))?,
-        SpvOp::UGreaterThan     => cmp(&|a, b| (a as u32) >  (b as u32))?,
-        SpvOp::UGreaterThanEqual=> cmp(&|a, b| (a as u32) >= (b as u32))?,
-        SpvOp::LogicalAnd => cmp(&|a, b| (a != 0) && (b != 0))?,
-        SpvOp::LogicalOr  => cmp(&|a, b| (a != 0) || (b != 0))?,
-        SpvOp::LogicalEqual    => cmp(&|a, b| (a != 0) == (b != 0))?,
-        SpvOp::LogicalNotEqual => cmp(&|a, b| (a != 0) != (b != 0))?,
+        SpvOp::BitwiseAnd => bin_int(&|(a, ka), (b, kb)| {
+            (as_unsigned(a, ka) & as_unsigned(b, kb)) as i64
+        })?,
+        SpvOp::BitwiseOr => bin_int(&|(a, ka), (b, kb)| {
+            (as_unsigned(a, ka) | as_unsigned(b, kb)) as i64
+        })?,
+        SpvOp::BitwiseXor => bin_int(&|(a, ka), (b, kb)| {
+            (as_unsigned(a, ka) ^ as_unsigned(b, kb)) as i64
+        })?,
+        SpvOp::ShiftLeftLogical => bin_int(&|(a, ka), (b, kb)| {
+            let sh = (as_unsigned(b, kb) as u32) & shift_mask(ka);
+            as_unsigned(a, ka).wrapping_shl(sh) as i64
+        })?,
+        SpvOp::ShiftRightLogical => bin_int(&|(a, ka), (b, kb)| {
+            let sh = (as_unsigned(b, kb) as u32) & shift_mask(ka);
+            as_unsigned(a, ka).wrapping_shr(sh) as i64
+        })?,
+        SpvOp::ShiftRightArithmetic => bin_int(&|(a, ka), (b, kb)| {
+            let sh = (as_unsigned(b, kb) as u32) & shift_mask(ka);
+            as_signed(a, ka).wrapping_shr(sh)
+        })?,
+        SpvOp::IEqual    => cmp(&|(a, ka), (b, kb)| as_unsigned(a, ka) == as_unsigned(b, kb))?,
+        SpvOp::INotEqual => cmp(&|(a, ka), (b, kb)| as_unsigned(a, ka) != as_unsigned(b, kb))?,
+        SpvOp::SLessThan         => cmp(&|(a, ka), (b, kb)| as_signed(a, ka) <  as_signed(b, kb))?,
+        SpvOp::SLessThanEqual    => cmp(&|(a, ka), (b, kb)| as_signed(a, ka) <= as_signed(b, kb))?,
+        SpvOp::SGreaterThan      => cmp(&|(a, ka), (b, kb)| as_signed(a, ka) >  as_signed(b, kb))?,
+        SpvOp::SGreaterThanEqual => cmp(&|(a, ka), (b, kb)| as_signed(a, ka) >= as_signed(b, kb))?,
+        SpvOp::ULessThan         => cmp(&|(a, ka), (b, kb)| as_unsigned(a, ka) <  as_unsigned(b, kb))?,
+        SpvOp::ULessThanEqual    => cmp(&|(a, ka), (b, kb)| as_unsigned(a, ka) <= as_unsigned(b, kb))?,
+        SpvOp::UGreaterThan      => cmp(&|(a, ka), (b, kb)| as_unsigned(a, ka) >  as_unsigned(b, kb))?,
+        SpvOp::UGreaterThanEqual => cmp(&|(a, ka), (b, kb)| as_unsigned(a, ka) >= as_unsigned(b, kb))?,
+        SpvOp::LogicalAnd => cmp(&|(a, _), (b, _)| (a != 0) && (b != 0))?,
+        SpvOp::LogicalOr  => cmp(&|(a, _), (b, _)| (a != 0) || (b != 0))?,
+        SpvOp::LogicalEqual    => cmp(&|(a, _), (b, _)| (a != 0) == (b != 0))?,
+        SpvOp::LogicalNotEqual => cmp(&|(a, _), (b, _)| (a != 0) != (b != 0))?,
         SpvOp::LogicalNot => {
             let Some(&op0) = operand_ids.first() else {
                 return Err(FrontendError::Malformed(
                     "SpecConstantOp LogicalNot needs ≥1 operand, got 0".into(),
                 ));
             };
-            let a = load_i64(op0)?;
+            let (a, _) = load_int(op0)?;
             wrap(if a == 0 { 1 } else { 0 }, IntKind::I32)
         }
         SpvOp::Select => {
@@ -551,7 +643,7 @@ fn translate_spec_constant_op(
                 return Err(FrontendError::Malformed(
                     "SpecConstantOp Select needs 3 operands".into()));
             }
-            let cond = load_i64(operand_ids[0])?;
+            let (cond, _) = load_int(operand_ids[0])?;
             let pick = if cond != 0 {
                 operand_ids[1]
             } else {
@@ -799,5 +891,77 @@ mod tests {
                 "expected FrontendError::Malformed for {sub_op:?}, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn spec_constant_op_sub32_widths_and_shifts() {
+        let mut b = Builder::new();
+        b.set_version(1, 3);
+        b.capability(rspirv::spirv::Capability::Shader);
+        b.capability(rspirv::spirv::Capability::Int8);
+        b.capability(rspirv::spirv::Capability::Int16);
+        b.memory_model(
+            rspirv::spirv::AddressingModel::Logical,
+            rspirv::spirv::MemoryModel::GLSL450,
+        );
+        let bool_ty = b.type_bool();
+        let i8_ty = b.type_int(8, 1);
+        let u8_ty = b.type_int(8, 0);
+        let i16_ty = b.type_int(16, 1);
+        let u16_ty = b.type_int(16, 0);
+
+        let s_neg16_i8 = b.spec_constant_bit32(i8_ty, 0xf0u32);
+        let s_2_i8 = b.spec_constant_bit32(i8_ty, 2u32);
+        let s_9_i8 = b.spec_constant_bit32(i8_ty, 9u32);
+        let s_200_u8 = b.spec_constant_bit32(u8_ty, 200u32);
+        let s_100_u8 = b.spec_constant_bit32(u8_ty, 100u32);
+        let s_2_u8 = b.spec_constant_bit32(u8_ty, 2u32);
+        let s_neg16_i16 = b.spec_constant_bit32(i16_ty, 0xfff0u32);
+        let s_2_i16 = b.spec_constant_bit32(i16_ty, 2u32);
+        let s_18_i16 = b.spec_constant_bit32(i16_ty, 18u32);
+        let s_40000_u16 = b.spec_constant_bit32(u16_ty, 40000u32);
+        let s_1000_u16 = b.spec_constant_bit32(u16_ty, 1000u32);
+
+        let push_op = |b: &mut Builder, ty: Word, op: SpvOp, lhs: Word, rhs: Word| -> Word {
+            let id = b.spec_constant_op(ty, op);
+            let inst = b.module_mut().types_global_values.last_mut().unwrap();
+            inst.operands.push(Operand::IdRef(lhs));
+            inst.operands.push(Operand::IdRef(rhs));
+            id
+        };
+
+        // Negative i8 / i16 logical right shift must zero-extend from 8 / 16 bits, not 32 bits.
+        let srl_i8 = push_op(&mut b, i8_ty, SpvOp::ShiftRightLogical, s_neg16_i8, s_2_i8);
+        let srl_i8_mask = push_op(&mut b, i8_ty, SpvOp::ShiftRightLogical, s_neg16_i8, s_9_i8);
+        let srl_i16 = push_op(&mut b, i16_ty, SpvOp::ShiftRightLogical, s_neg16_i16, s_2_i16);
+        let sra_i16_mask = push_op(&mut b, i16_ty, SpvOp::ShiftRightArithmetic, s_neg16_i16, s_18_i16);
+        // Signed vs unsigned comparisons across u8 / i8 / u16.
+        let u8_slt = push_op(&mut b, bool_ty, SpvOp::SLessThan, s_200_u8, s_100_u8);
+        let u8_ult = push_op(&mut b, bool_ty, SpvOp::ULessThan, s_200_u8, s_100_u8);
+        let i8_ult = push_op(&mut b, bool_ty, SpvOp::ULessThan, s_neg16_i8, s_2_i8);
+        let u16_slt = push_op(&mut b, bool_ty, SpvOp::SLessThan, s_40000_u16, s_1000_u16);
+        // Division / modulo on narrow signed/unsigned types.
+        let i8_udiv = push_op(&mut b, i8_ty, SpvOp::UDiv, s_neg16_i8, s_2_i8);
+        let u8_sdiv = push_op(&mut b, u8_ty, SpvOp::SDiv, s_200_u8, s_2_u8);
+        let i8_umod = push_op(&mut b, i8_ty, SpvOp::UMod, s_neg16_i8, s_100_u8);
+
+        let module = b.module();
+        let types = TypeContext::build(&module).expect("types");
+        let ctx = ConstantContext::build(&module, &types).expect("constants");
+        let get_val = |id| match &ctx.get(id).unwrap().kind {
+            ConstantKind::Scalar(Op::ConstInt { value, .. }) => *value,
+            other => panic!("expected ConstInt, got {other:?}"),
+        };
+        assert_eq!(get_val(srl_i8), 0x3c);
+        assert_eq!(get_val(srl_i8_mask), 0x78); // 0xf0 >> (9 & 7 = 1) = 0x78
+        assert_eq!(get_val(srl_i16), 0x3ffc);
+        assert_eq!(get_val(sra_i16_mask), -4); // -16 >> (18 & 15 = 2) = -4
+        assert_eq!(get_val(u8_slt), 1); // (200 as i8 = -56) < 100
+        assert_eq!(get_val(u8_ult), 0); // 200 < 100 is false
+        assert_eq!(get_val(i8_ult), 0); // 240 < 2 is false
+        assert_eq!(get_val(u16_slt), 1); // (40000 as i16 = -25536) < 1000
+        assert_eq!(get_val(i8_udiv), 120); // 240 / 2 = 120
+        assert_eq!(get_val(u8_sdiv), 228); // (-56 / 2 = -28) as u8 = 228
+        assert_eq!(get_val(i8_umod), 40); // 240 % 100 = 40
     }
 }

@@ -69,6 +69,9 @@ pub use frame::{
     ImageSubresourceLayers, ImageCopyRegion, CopyImageCmd,
     ClearAttachment, ClearRect, ClearAttachmentsCmd,
     ResolveImageRegion, ResolveImageCmd, MAX_RESOLVE_REGIONS,
+    DispatchBaseCmd, ImageSubresourceRangeWire, ClearColorImageCmd,
+    ClearDepthStencilImageCmd, UpdateBufferCmd, SetBlendConstantsCmd,
+    MAX_CLEAR_RANGES, MAX_UPDATE_BUFFER_BYTES,
     BuildAsGeometry, BuildAsRangeInfo, BuildAsEntry, BuildAccelerationStructuresCmd,
     StridedDeviceAddressRegion, TraceRaysCmd,
     DESCRIPTOR_TYPE_SAMPLER, DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -103,7 +106,7 @@ pub use opcodes::{
 };
 pub use payloads::*;
 pub use pipeline::{
-    Tier2BlendFactor, Tier2BlendOp, Tier2BlendState,
+    Tier2BlendFactor, Tier2BlendOp, Tier2BlendState, Tier2LogicOp,
     Tier2CompareOp, Tier2ComputeStateBlob, Tier2CullMode,
     Tier2DepthState, Tier2FrontFace, Tier2PipelineStateBlob,
     Tier2PrimitiveTopology, Tier2PolygonMode, Tier2RasterState, Tier2StencilOp,

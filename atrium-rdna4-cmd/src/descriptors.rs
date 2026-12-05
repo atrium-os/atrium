@@ -457,18 +457,21 @@ pub enum SamplerFilter {
     Linear = 1,
 }
 
-/// Texture coordinate wrap/clamp addressing mode.
+/// Texture coordinate wrap/clamp addressing mode (`SQ_TEX_CLAMP` in `SQ_IMG_SAMP_WORD0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u32)]
 pub enum SamplerAddressMode {
-    /// Repeat / wrap (`SQ_TEX_WRAP`).
+    /// Repeat / wrap (`SQ_TEX_WRAP = 0`).
     #[default]
     Repeat = 0,
-    /// Mirrored repeat (`SQ_TEX_MIRROR`).
+    /// Mirrored repeat (`SQ_TEX_MIRROR = 1`).
     MirroredRepeat = 1,
-    /// Clamp to edge (`SQ_TEX_CLAMP_HALF_BORDER` / last texel).
+    /// Clamp to edge (`SQ_TEX_CLAMP_LAST_TEXEL = 2`).
     ClampToEdge = 2,
-    /// Clamp to border color (`SQ_TEX_CLAMP_BORDER`).
+    /// Mirror once, then clamp to edge (`SQ_TEX_MIRROR_ONCE_LAST_TEXEL = 3`).
+    MirrorClampToEdge = 3,
+    /// Clamp to border color (`SQ_TEX_CLAMP_HALF_BORDER = 4`; preserved for existing callers,
+    /// whereas `SQ_TEX_CLAMP_BORDER` is `6` in Mesa RADV).
     ClampToBorder = 4,
 }
 
@@ -1078,6 +1081,22 @@ mod tests {
         assert_eq!((d[2] >> 22) & 3, 1);
         assert_eq!((d[2] >> 26) & 3, 2);
         assert_eq!(d[3], 0);
+    }
+
+    #[test]
+    fn sampler_descriptor_encodes_mirror_clamp_to_edge() {
+        assert_eq!(SamplerAddressMode::MirrorClampToEdge as u32, 3);
+        let d = build_sampler_descriptor(&SamplerDescParams {
+            address_mode_u: SamplerAddressMode::MirrorClampToEdge,
+            address_mode_v: SamplerAddressMode::ClampToEdge,
+            address_mode_w: SamplerAddressMode::MirrorClampToEdge,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(d[0] & 0x7, 3);
+        assert_eq!((d[0] >> 3) & 0x7, 2);
+        assert_eq!((d[0] >> 6) & 0x7, 3);
+        assert_eq!(d[0] & 0x1ff, 3 | (2 << 3) | (3 << 6));
     }
 
     #[test]

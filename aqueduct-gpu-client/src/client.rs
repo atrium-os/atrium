@@ -889,6 +889,18 @@ impl GpuClient {
             h.caps & HandshakeResponse::CAPS_SHADER_I64_F16 != 0)
     }
 
+    /// Host supports 8-bit/16-bit integer shaders and integer dot product (`CAPS_SHADER_I8_I16_DOT`).
+    pub fn shader_i8_i16_dot(&self) -> bool {
+        self.handshake.as_ref().is_some_and(|h|
+            h.caps & HandshakeResponse::CAPS_SHADER_I8_I16_DOT != 0)
+    }
+
+    /// Host supports extended Wave 8A frame commands and logic ops (`CAPS_EXTENDED_CMDS`).
+    pub fn extended_cmds(&self) -> bool {
+        self.handshake.as_ref().is_some_and(|h|
+            h.caps & HandshakeResponse::CAPS_EXTENDED_CMDS != 0)
+    }
+
     fn send<T: serde::Serialize>(&mut self, op: u16, flags: u16, payload: &T) -> GpuClientResult<()> {
         let bytes = postcard::to_stdvec(payload)?;
         self.conn.send_message(CLASS_GPU, op, flags, &bytes)?;

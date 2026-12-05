@@ -81,6 +81,9 @@ pub enum FrameDecodeError {
         /// The cap the builder was configured with.
         cap: u32,
     },
+    /// A command body failed validation before encoding.
+    #[error("invalid frame record body: {0}")]
+    InvalidBody(&'static str),
 }
 
 impl FrameBuilder {
@@ -624,6 +627,10 @@ pub const MAX_COPY_REGIONS: usize = 4096;
 pub const MAX_CLEAR_ATTACHMENTS: usize = 64;
 /// Maximum regions in one `ResolveImage` record.
 pub const MAX_RESOLVE_REGIONS: usize = 64;
+/// Maximum subresource ranges in one `ClearColorImage` or `ClearDepthStencilImage` record.
+pub const MAX_CLEAR_RANGES: usize = 32;
+/// Maximum inline payload size in one `UpdateBuffer` record (Vulkan 64 KiB cap).
+pub const MAX_UPDATE_BUFFER_BYTES: usize = 65_536;
 /// Maximum rects in one `ClearAttachments` record.
 pub const MAX_CLEAR_RECTS: usize = 4096;
 /// Maximum acceleration structure entries in one `BuildAccelerationStructures` record.
@@ -1702,6 +1709,22 @@ pub enum FrameBodyError {
     /// `BindIndexBufCmd::index_type` was not a recognised tag.
     #[error("unknown index type {0}")]
     BadIndexType(u32),
+    /// A floating-point field was NaN or infinite where a finite value is required.
+    #[error("body for {op} contains non-finite float")]
+    InvalidFloat {
+        /// Op name.
+        op: &'static str,
+    },
+    /// A field violated required byte alignment.
+    #[error("body for {op} field {field} is not {align}-byte aligned")]
+    Unaligned {
+        /// Op name.
+        op: &'static str,
+        /// Field name.
+        field: &'static str,
+        /// Required alignment in bytes.
+        align: usize,
+    },
 }
 
 // Convenience push_* methods for FrameBuilder. Each just encodes
@@ -1896,6 +1919,77 @@ impl FrameBuilder {
         }
         self.push(FrameOp::ResolveImage, &cmd.to_bytes())
     }
+
+    /// Encode and append a [`FrameOp::DispatchBase`] record.
+    pub fn push_dispatch_base(&mut self, cmd: DispatchBaseCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        self.push(FrameOp::DispatchBase, &cmd.to_bytes())
+    }
+
+    /// Encode and append a [`FrameOp::ClearColorImage`] record.
+    /// Rejects empty or oversized subresource range lists (`1..=MAX_CLEAR_RANGES`).
+    pub fn push_clear_color_image(&mut self, cmd: &ClearColorImageCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        if cmd.ranges.is_empty() || cmd.ranges.len() > MAX_CLEAR_RANGES {
+            return Err(FrameDecodeError::InvalidLength {
+                offset: self.buf.len(),
+                length: u32::try_from(cmd.ranges.len()).unwrap_or(u32::MAX),
+            });
+        }
+        self.push(FrameOp::ClearColorImage, &cmd.to_bytes())
+    }
+
+    /// Encode and append a [`FrameOp::ClearDepthStencilImage`] record.
+    /// Rejects empty or oversized range lists (`1..=MAX_CLEAR_RANGES`) and non-finite `depth`.
+    pub fn push_clear_depth_stencil_image(&mut self, cmd: &ClearDepthStencilImageCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        if !cmd.depth.is_finite() {
+            return Err(FrameDecodeError::InvalidBody(
+                "ClearDepthStencilImage depth must be finite",
+            ));
+        }
+        if cmd.ranges.is_empty() || cmd.ranges.len() > MAX_CLEAR_RANGES {
+            return Err(FrameDecodeError::InvalidLength {
+                offset: self.buf.len(),
+                length: u32::try_from(cmd.ranges.len()).unwrap_or(u32::MAX),
+            });
+        }
+        self.push(FrameOp::ClearDepthStencilImage, &cmd.to_bytes())
+    }
+
+    /// Encode and append a [`FrameOp::UpdateBuffer`] record.
+    /// Rejects unaligned `offset` or `data.len()`, empty `data`, or `data.len() > MAX_UPDATE_BUFFER_BYTES`.
+    pub fn push_update_buffer(&mut self, cmd: &UpdateBufferCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        if cmd.offset % 4 != 0 {
+            return Err(FrameDecodeError::InvalidBody(
+                "UpdateBuffer offset must be 4-byte aligned",
+            ));
+        }
+        if cmd.data.is_empty() || cmd.data.len() > MAX_UPDATE_BUFFER_BYTES {
+            return Err(FrameDecodeError::InvalidLength {
+                offset: self.buf.len(),
+                length: u32::try_from(cmd.data.len()).unwrap_or(u32::MAX),
+            });
+        }
+        if cmd.data.len() % 4 != 0 {
+            return Err(FrameDecodeError::InvalidBody(
+                "UpdateBuffer data length must be 4-byte aligned",
+            ));
+        }
+        self.push(FrameOp::UpdateBuffer, &cmd.to_bytes())
+    }
+
+    /// Encode and append a [`FrameOp::SetBlendConstants`] record.
+    pub fn push_set_blend_constants(&mut self, cmd: SetBlendConstantsCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        self.push(FrameOp::SetBlendConstants, &cmd.to_bytes())
+    }
 }
 
 #[inline]
@@ -1932,6 +2026,24 @@ fn read_u32_le(body: &[u8], off: usize, op: &'static str) -> Result<u32, FrameBo
             got: body.len(),
         })?;
     Ok(u32::from_le_bytes(bytes))
+}
+
+#[inline]
+fn read_f32_le(body: &[u8], off: usize, op: &'static str) -> Result<f32, FrameBodyError> {
+    let end = off.checked_add(4).ok_or(FrameBodyError::WrongLength {
+        op,
+        expected: usize::MAX,
+        got: body.len(),
+    })?;
+    let bytes: [u8; 4] = body
+        .get(off..end)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(FrameBodyError::WrongLength {
+            op,
+            expected: end,
+            got: body.len(),
+        })?;
+    Ok(f32::from_le_bytes(bytes))
 }
 
 #[inline]
@@ -2512,6 +2624,427 @@ impl ResolveImageCmd {
             regions.push(ResolveImageRegion::from_bytes(slice)?);
         }
         Ok(Self { src_image_id, dst_image_id, regions })
+    }
+}
+
+/// Body of [`FrameOp::DispatchBase`] — mirrors `vkCmdDispatchBase`.
+/// 24 bytes little-endian: `{ base_x, base_y, base_z, group_x, group_y, group_z }` (`u32` each).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DispatchBaseCmd {
+    /// Base workgroup X offset.
+    pub base_x: u32,
+    /// Base workgroup Y offset.
+    pub base_y: u32,
+    /// Base workgroup Z offset.
+    pub base_z: u32,
+    /// Number of compute workgroups in X.
+    pub group_x: u32,
+    /// Number of compute workgroups in Y.
+    pub group_y: u32,
+    /// Number of compute workgroups in Z.
+    pub group_z: u32,
+}
+
+impl DispatchBaseCmd {
+    /// Serialised body length in bytes.
+    pub const SIZE: usize = 24;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[ 0.. 4].copy_from_slice(&self.base_x.to_le_bytes());
+        b[ 4.. 8].copy_from_slice(&self.base_y.to_le_bytes());
+        b[ 8..12].copy_from_slice(&self.base_z.to_le_bytes());
+        b[12..16].copy_from_slice(&self.group_x.to_le_bytes());
+        b[16..20].copy_from_slice(&self.group_y.to_le_bytes());
+        b[20..24].copy_from_slice(&self.group_z.to_le_bytes());
+        b
+    }
+
+    /// Decode from a 24-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        const OP: &str = "DispatchBase";
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: OP, expected: Self::SIZE, got: body.len(),
+            });
+        }
+        Ok(Self {
+            base_x:  read_u32_le(body,  0, OP)?,
+            base_y:  read_u32_le(body,  4, OP)?,
+            base_z:  read_u32_le(body,  8, OP)?,
+            group_x: read_u32_le(body, 12, OP)?,
+            group_y: read_u32_le(body, 16, OP)?,
+            group_z: read_u32_le(body, 20, OP)?,
+        })
+    }
+}
+
+/// Image subresource range (`VkImageSubresourceRange`). 20 bytes little-endian.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageSubresourceRangeWire {
+    /// `VkImageAspectFlags` bitmask.
+    pub aspect_mask: u32,
+    /// First mipmap level accessible to the operation.
+    pub base_mip_level: u32,
+    /// Number of mipmap levels (`VK_REMAINING_MIP_LEVELS` = `u32::MAX`).
+    pub level_count: u32,
+    /// First array layer accessible to the operation.
+    pub base_array_layer: u32,
+    /// Number of array layers (`VK_REMAINING_ARRAY_LAYERS` = `u32::MAX`).
+    pub layer_count: u32,
+}
+
+impl ImageSubresourceRangeWire {
+    /// Serialised range length in bytes.
+    pub const SIZE: usize = 20;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[ 0.. 4].copy_from_slice(&self.aspect_mask.to_le_bytes());
+        b[ 4.. 8].copy_from_slice(&self.base_mip_level.to_le_bytes());
+        b[ 8..12].copy_from_slice(&self.level_count.to_le_bytes());
+        b[12..16].copy_from_slice(&self.base_array_layer.to_le_bytes());
+        b[16..20].copy_from_slice(&self.layer_count.to_le_bytes());
+        b
+    }
+
+    /// Decode from a 20-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        const OP: &str = "ImageSubresourceRangeWire";
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: OP, expected: Self::SIZE, got: body.len(),
+            });
+        }
+        Ok(Self {
+            aspect_mask:      read_u32_le(body,  0, OP)?,
+            base_mip_level:   read_u32_le(body,  4, OP)?,
+            level_count:      read_u32_le(body,  8, OP)?,
+            base_array_layer: read_u32_le(body, 12, OP)?,
+            layer_count:      read_u32_le(body, 16, OP)?,
+        })
+    }
+}
+
+fn decode_subresource_ranges(
+    body: &[u8],
+    header_size: usize,
+    count_u32: u32,
+    op: &'static str,
+) -> Result<Vec<ImageSubresourceRangeWire>, FrameBodyError> {
+    let count = usize::try_from(count_u32).map_err(|_| FrameBodyError::CountTooLarge {
+        op,
+        count: usize::MAX,
+        max: MAX_CLEAR_RANGES,
+    })?;
+    if count == 0 {
+        return Err(FrameBodyError::CountZero { op });
+    }
+    if count > MAX_CLEAR_RANGES {
+        return Err(FrameBodyError::CountTooLarge {
+            op,
+            count,
+            max: MAX_CLEAR_RANGES,
+        });
+    }
+    let ranges_bytes = count
+        .checked_mul(ImageSubresourceRangeWire::SIZE)
+        .ok_or(FrameBodyError::CountTooLarge {
+            op,
+            count,
+            max: MAX_CLEAR_RANGES,
+        })?;
+    let expected = header_size
+        .checked_add(ranges_bytes)
+        .ok_or(FrameBodyError::CountTooLarge {
+            op,
+            count,
+            max: MAX_CLEAR_RANGES,
+        })?;
+    if body.len() != expected {
+        return Err(FrameBodyError::WrongLength {
+            op,
+            expected,
+            got: body.len(),
+        });
+    }
+    let mut ranges = Vec::with_capacity(count);
+    for i in 0..count {
+        let range_off = i
+            .checked_mul(ImageSubresourceRangeWire::SIZE)
+            .and_then(|n| header_size.checked_add(n))
+            .ok_or(FrameBodyError::WrongLength {
+                op,
+                expected,
+                got: body.len(),
+            })?;
+        let range_end = range_off
+            .checked_add(ImageSubresourceRangeWire::SIZE)
+            .ok_or(FrameBodyError::WrongLength {
+                op,
+                expected,
+                got: body.len(),
+            })?;
+        let slice = body.get(range_off..range_end).ok_or(FrameBodyError::WrongLength {
+            op,
+            expected,
+            got: body.len(),
+        })?;
+        ranges.push(ImageSubresourceRangeWire::from_bytes(slice)?);
+    }
+    Ok(ranges)
+}
+
+/// Body of [`FrameOp::ClearColorImage`] — mirrors `vkCmdClearColorImage`.
+/// Header (24 bytes): `{ image_id u32, clear_words [u32; 4], range_count u32 }`,
+/// followed by `range_count` × [`ImageSubresourceRangeWire`] (20 bytes each).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClearColorImageCmd {
+    /// Target colour image resource ID.
+    pub image_id: u32,
+    /// Raw 4 × 32-bit colour clear words (`VkClearColorValue`).
+    pub clear_words: [u32; 4],
+    /// Subresource ranges to clear (`1..=MAX_CLEAR_RANGES`).
+    pub ranges: Vec<ImageSubresourceRangeWire>,
+}
+
+impl ClearColorImageCmd {
+    /// Fixed header size in bytes.
+    pub const HEADER_SIZE: usize = 24;
+
+    /// Encode to wire bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let count = u32::try_from(self.ranges.len()).unwrap_or(u32::MAX);
+        let mut b = Vec::with_capacity(
+            Self::HEADER_SIZE
+                .saturating_add(self.ranges.len().saturating_mul(ImageSubresourceRangeWire::SIZE)),
+        );
+        b.extend_from_slice(&self.image_id.to_le_bytes());
+        for w in self.clear_words {
+            b.extend_from_slice(&w.to_le_bytes());
+        }
+        b.extend_from_slice(&count.to_le_bytes());
+        for r in &self.ranges {
+            b.extend_from_slice(&r.to_bytes());
+        }
+        b
+    }
+
+    /// Decode from wire bytes with strict length and bounded range count (`1..=MAX_CLEAR_RANGES`).
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        const OP: &str = "ClearColorImage";
+        if body.len() < Self::HEADER_SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: OP, expected: Self::HEADER_SIZE, got: body.len(),
+            });
+        }
+        let image_id = read_u32_le(body, 0, OP)?;
+        let clear_words = [
+            read_u32_le(body,  4, OP)?,
+            read_u32_le(body,  8, OP)?,
+            read_u32_le(body, 12, OP)?,
+            read_u32_le(body, 16, OP)?,
+        ];
+        let count_u32 = read_u32_le(body, 20, OP)?;
+        let ranges = decode_subresource_ranges(body, Self::HEADER_SIZE, count_u32, OP)?;
+        Ok(Self { image_id, clear_words, ranges })
+    }
+}
+
+/// Body of [`FrameOp::ClearDepthStencilImage`] — mirrors `vkCmdClearDepthStencilImage`.
+/// Header (20 bytes): `{ image_id u32, depth f32, stencil u32, aspect_mask u32, range_count u32 }`,
+/// followed by `range_count` × [`ImageSubresourceRangeWire`] (20 bytes each).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClearDepthStencilImageCmd {
+    /// Target depth/stencil image resource ID.
+    pub image_id: u32,
+    /// Depth clear value (`VkClearDepthStencilValue::depth`, must be finite).
+    pub depth: f32,
+    /// Stencil clear value (`VkClearDepthStencilValue::stencil`).
+    pub stencil: u32,
+    /// `VkImageAspectFlags` bitmask (depth and/or stencil).
+    pub aspect_mask: u32,
+    /// Subresource ranges to clear (`1..=MAX_CLEAR_RANGES`).
+    pub ranges: Vec<ImageSubresourceRangeWire>,
+}
+
+impl ClearDepthStencilImageCmd {
+    /// Fixed header size in bytes.
+    pub const HEADER_SIZE: usize = 20;
+
+    /// Encode to wire bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let count = u32::try_from(self.ranges.len()).unwrap_or(u32::MAX);
+        let mut b = Vec::with_capacity(
+            Self::HEADER_SIZE
+                .saturating_add(self.ranges.len().saturating_mul(ImageSubresourceRangeWire::SIZE)),
+        );
+        b.extend_from_slice(&self.image_id.to_le_bytes());
+        b.extend_from_slice(&self.depth.to_le_bytes());
+        b.extend_from_slice(&self.stencil.to_le_bytes());
+        b.extend_from_slice(&self.aspect_mask.to_le_bytes());
+        b.extend_from_slice(&count.to_le_bytes());
+        for r in &self.ranges {
+            b.extend_from_slice(&r.to_bytes());
+        }
+        b
+    }
+
+    /// Decode from wire bytes with strict length, finite `depth`, and bounded range count (`1..=MAX_CLEAR_RANGES`).
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        const OP: &str = "ClearDepthStencilImage";
+        if body.len() < Self::HEADER_SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: OP, expected: Self::HEADER_SIZE, got: body.len(),
+            });
+        }
+        let image_id    = read_u32_le(body,  0, OP)?;
+        let depth       = read_f32_le(body,  4, OP)?;
+        if !depth.is_finite() {
+            return Err(FrameBodyError::InvalidFloat { op: OP });
+        }
+        let stencil     = read_u32_le(body,  8, OP)?;
+        let aspect_mask = read_u32_le(body, 12, OP)?;
+        let count_u32   = read_u32_le(body, 16, OP)?;
+        let ranges = decode_subresource_ranges(body, Self::HEADER_SIZE, count_u32, OP)?;
+        Ok(Self { image_id, depth, stencil, aspect_mask, ranges })
+    }
+}
+
+/// Body of [`FrameOp::UpdateBuffer`] — mirrors `vkCmdUpdateBuffer`.
+/// Header (16 bytes): `{ buffer_id u32, offset u64, data_size u32 }`,
+/// followed by `data_size` inline bytes (`1..=MAX_UPDATE_BUFFER_BYTES`, 4-byte aligned).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateBufferCmd {
+    /// Destination buffer resource ID.
+    pub buffer_id: u32,
+    /// Byte offset into `buffer_id` (must be 4-byte aligned).
+    pub offset: u64,
+    /// Inline update bytes (`1..=MAX_UPDATE_BUFFER_BYTES`, length 4-byte aligned).
+    pub data: Vec<u8>,
+}
+
+impl UpdateBufferCmd {
+    /// Fixed header size in bytes.
+    pub const HEADER_SIZE: usize = 16;
+
+    /// Encode to wire bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let size = u32::try_from(self.data.len()).unwrap_or(u32::MAX);
+        let mut b = Vec::with_capacity(Self::HEADER_SIZE.saturating_add(self.data.len()));
+        b.extend_from_slice(&self.buffer_id.to_le_bytes());
+        b.extend_from_slice(&self.offset.to_le_bytes());
+        b.extend_from_slice(&size.to_le_bytes());
+        b.extend_from_slice(&self.data);
+        b
+    }
+
+    /// Decode from wire bytes with strict alignment, size bounds, and exact length checks.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        const OP: &str = "UpdateBuffer";
+        if body.len() < Self::HEADER_SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: OP, expected: Self::HEADER_SIZE, got: body.len(),
+            });
+        }
+        let buffer_id     = read_u32_le(body,  0, OP)?;
+        let offset        = read_u64_le(body,  4, OP)?;
+        let data_size_u32 = read_u32_le(body, 12, OP)?;
+        if offset % 4 != 0 {
+            return Err(FrameBodyError::Unaligned {
+                op: OP,
+                field: "offset",
+                align: 4,
+            });
+        }
+        let data_size = usize::try_from(data_size_u32).map_err(|_| FrameBodyError::CountTooLarge {
+            op: OP,
+            count: usize::MAX,
+            max: MAX_UPDATE_BUFFER_BYTES,
+        })?;
+        if data_size == 0 {
+            return Err(FrameBodyError::CountZero { op: OP });
+        }
+        if data_size > MAX_UPDATE_BUFFER_BYTES {
+            return Err(FrameBodyError::CountTooLarge {
+                op: OP,
+                count: data_size,
+                max: MAX_UPDATE_BUFFER_BYTES,
+            });
+        }
+        if data_size % 4 != 0 {
+            return Err(FrameBodyError::Unaligned {
+                op: OP,
+                field: "size",
+                align: 4,
+            });
+        }
+        let expected = Self::HEADER_SIZE
+            .checked_add(data_size)
+            .ok_or(FrameBodyError::CountTooLarge {
+                op: OP,
+                count: data_size,
+                max: MAX_UPDATE_BUFFER_BYTES,
+            })?;
+        if body.len() != expected {
+            return Err(FrameBodyError::WrongLength {
+                op: OP,
+                expected,
+                got: body.len(),
+            });
+        }
+        let data = body
+            .get(Self::HEADER_SIZE..expected)
+            .ok_or(FrameBodyError::WrongLength {
+                op: OP,
+                expected,
+                got: body.len(),
+            })?
+            .to_vec();
+        Ok(Self { buffer_id, offset, data })
+    }
+}
+
+/// Body of [`FrameOp::SetBlendConstants`] — mirrors `vkCmdSetBlendConstants`.
+/// 16 bytes little-endian: four `f32`s `[R, G, B, A]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SetBlendConstantsCmd {
+    /// RGBA blend constant components.
+    pub constants: [f32; 4],
+}
+
+impl SetBlendConstantsCmd {
+    /// Serialised body length in bytes.
+    pub const SIZE: usize = 16;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[ 0.. 4].copy_from_slice(&self.constants[0].to_le_bytes());
+        b[ 4.. 8].copy_from_slice(&self.constants[1].to_le_bytes());
+        b[ 8..12].copy_from_slice(&self.constants[2].to_le_bytes());
+        b[12..16].copy_from_slice(&self.constants[3].to_le_bytes());
+        b
+    }
+
+    /// Decode from a 16-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        const OP: &str = "SetBlendConstants";
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: OP, expected: Self::SIZE, got: body.len(),
+            });
+        }
+        Ok(Self {
+            constants: [
+                read_f32_le(body,  0, OP)?,
+                read_f32_le(body,  4, OP)?,
+                read_f32_le(body,  8, OP)?,
+                read_f32_le(body, 12, OP)?,
+            ],
+        })
     }
 }
 

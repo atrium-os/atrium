@@ -673,3 +673,30 @@ fn wave7_caps_and_image_create_samples_roundtrip() {
 
     host_thread.join().unwrap();
 }
+
+#[test]
+fn wave8a_caps_roundtrip() {
+    let (mut client, mut host) = paired();
+    assert!(!client.shader_i8_i16_dot());
+    assert!(!client.extended_cmds());
+
+    let host_thread = thread::spawn(move || {
+        let _ = host.recv_message().unwrap();
+        host_reply(&mut host, OP_GPU_HANDSHAKE, &HandshakeResponse {
+            protocol_version: PROTOCOL_VERSION,
+            backend: BackendId::new(GpuVendor::Amd, 0x1201),
+            caps: HandshakeResponse::CAPS_SHADER_I8_I16_DOT
+                | HandshakeResponse::CAPS_EXTENDED_CMDS,
+            max_frame_bytes: 1 << 20,
+            max_fences_inflight: 16,
+        });
+        host
+    });
+
+    client.handshake(ClientKind::VulkanIcd).unwrap();
+    assert!(client.shader_i8_i16_dot());
+    assert!(client.extended_cmds());
+    assert!(!client.shader_i64_f16());
+
+    host_thread.join().unwrap();
+}

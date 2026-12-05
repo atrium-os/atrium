@@ -80,6 +80,13 @@ mod op {
     pub const OP_FUNCTION:             u16 = 54;
     pub const OP_VARIABLE:             u16 = 59;
     pub const OP_DECORATE:             u16 = 71;
+    pub const OP_SDOT:                 u16 = rspirv::spirv::Op::SDot as u16;
+    pub const OP_UDOT:                 u16 = rspirv::spirv::Op::UDot as u16;
+    pub const OP_SUDOT:                u16 = rspirv::spirv::Op::SUDot as u16;
+    pub const OP_SDOT_ACC_SAT:         u16 = rspirv::spirv::Op::SDotAccSat as u16;
+    pub const OP_UDOT_ACC_SAT:         u16 = rspirv::spirv::Op::UDotAccSat as u16;
+    pub const OP_SUDOT_ACC_SAT:        u16 = rspirv::spirv::Op::SUDotAccSat as u16;
+    pub const OP_TERMINATE_INVOCATION: u16 = rspirv::spirv::Op::TerminateInvocation as u16;
 }
 
 /// SPIR-V `ExecutionModel` codes (spec §3.3) → required capability.
@@ -217,6 +224,12 @@ pub struct ValidatorOptions {
     pub allow_shader_i64_f16: bool,
     /// Permit multisampled `OpTypeImage` (`MS = 1`) and `OpImageFetch` (`Sample`).
     pub allow_msaa_4x: bool,
+    /// Permit 8-bit/16-bit integer shaders, 8/16-bit storage access, and
+    /// `SPV_KHR_integer_dot_product` (`CAPS_SHADER_I8_I16_DOT`).
+    pub allow_i8_i16_dot: bool,
+    /// Permit `OpTerminateInvocation` / `SPV_KHR_terminate_invocation`
+    /// (`CAPS_FULL_GRAPHICS`).
+    pub allow_terminate_invocation: bool,
 }
 
 
@@ -391,6 +404,13 @@ pub enum ValidatorError {
         /// Human-readable reason.
         why: &'static str,
     },
+    /// Module used an instruction gated by a missing backend capability.
+    ForbiddenInstruction {
+        /// SPIR-V instruction opcode.
+        opcode: u16,
+        /// Human-readable reason.
+        why: &'static str,
+    },
 }
 
 impl fmt::Display for ValidatorError {
@@ -457,6 +477,8 @@ impl fmt::Display for ValidatorError {
                 write!(f, "forbidden OpTypeImage MS={ms}: {why}"),
             ValidatorError::ForbiddenScalarType { opcode, width, why } =>
                 write!(f, "forbidden SPIR-V scalar type opcode={opcode} width={width}: {why}"),
+            ValidatorError::ForbiddenInstruction { opcode, why } =>
+                write!(f, "forbidden SPIR-V instruction opcode={opcode}: {why}"),
         }
     }
 }
@@ -576,6 +598,20 @@ fn is_allowed_capability(cap: u32, opts: &ValidatorOptions) -> bool {
     {
         return true;
     }
+    if opts.allow_i8_i16_dot
+        && (cap == C::Int8 as u32
+            || cap == C::Int16 as u32
+            || cap == C::StorageBuffer8BitAccess as u32
+            || cap == C::UniformAndStorageBuffer8BitAccess as u32
+            || cap == C::StorageBuffer16BitAccess as u32
+            || cap == C::UniformAndStorageBuffer16BitAccess as u32
+            || cap == C::DotProduct as u32
+            || cap == C::DotProductInputAll as u32
+            || cap == C::DotProductInput4x8Bit as u32
+            || cap == C::DotProductInput4x8BitPacked as u32)
+    {
+        return true;
+    }
     false
 }
 
@@ -604,6 +640,14 @@ fn forbidden_extensions() -> &'static [(&'static str, &'static str)] {
          "mesh-shader-EXT extension not supported by aqueduct-gpu wire"),
         ("SPV_EXT_descriptor_indexing",
          "descriptor-indexing extension not supported"),
+        ("SPV_KHR_8bit_storage",
+         "8-bit storage extension requires CAPS_SHADER_I8_I16_DOT"),
+        ("SPV_KHR_16bit_storage",
+         "16-bit storage extension requires CAPS_SHADER_I64_F16 or CAPS_SHADER_I8_I16_DOT"),
+        ("SPV_KHR_integer_dot_product",
+         "integer dot product extension requires CAPS_SHADER_I8_I16_DOT"),
+        ("SPV_KHR_terminate_invocation",
+         "terminate-invocation extension requires CAPS_FULL_GRAPHICS"),
     ]
 }
 
@@ -760,6 +804,22 @@ pub fn validate_spirv_with_options(
                     if opts.allow_descriptor_indexing && *forbid == "SPV_EXT_descriptor_indexing" {
                         continue;
                     }
+                    if opts.allow_i8_i16_dot
+                        && matches!(
+                            *forbid,
+                            "SPV_KHR_8bit_storage"
+                                | "SPV_KHR_16bit_storage"
+                                | "SPV_KHR_integer_dot_product"
+                        )
+                    {
+                        continue;
+                    }
+                    if opts.allow_shader_i64_f16 && *forbid == "SPV_KHR_16bit_storage" {
+                        continue;
+                    }
+                    if opts.allow_terminate_invocation && *forbid == "SPV_KHR_terminate_invocation" {
+                        continue;
+                    }
                     if name == *forbid {
                         return Err(ValidatorError::ForbiddenExtension {
                             name, why,
@@ -837,6 +897,13 @@ pub fn validate_spirv_with_options(
                         opcode: op::OP_TYPE_INT,
                         width,
                         why: "64-bit OpTypeInt requires CAPS_SHADER_I64_F16",
+                    });
+                }
+                if (width == 8 || width == 16) && !opts.allow_i8_i16_dot {
+                    return Err(ValidatorError::ForbiddenScalarType {
+                        opcode: op::OP_TYPE_INT,
+                        width,
+                        why: "8-bit/16-bit OpTypeInt requires CAPS_SHADER_I8_I16_DOT",
                     });
                 }
             }
@@ -995,6 +1062,27 @@ pub fn validate_spirv_with_options(
                     decoration::DESCRIPTOR_SET => { has_set.insert(target); }
                     decoration::BINDING        => { has_binding.insert(target); }
                     _ => {}
+                }
+            }
+            op::OP_SDOT
+            | op::OP_UDOT
+            | op::OP_SUDOT
+            | op::OP_SDOT_ACC_SAT
+            | op::OP_UDOT_ACC_SAT
+            | op::OP_SUDOT_ACC_SAT => {
+                if !opts.allow_i8_i16_dot {
+                    return Err(ValidatorError::ForbiddenInstruction {
+                        opcode,
+                        why: "integer dot product instructions require CAPS_SHADER_I8_I16_DOT",
+                    });
+                }
+            }
+            op::OP_TERMINATE_INVOCATION => {
+                if !opts.allow_terminate_invocation {
+                    return Err(ValidatorError::ForbiddenInstruction {
+                        opcode,
+                        why: "OpTerminateInvocation requires CAPS_FULL_GRAPHICS",
+                    });
                 }
             }
             _ => {}
@@ -1915,6 +2003,130 @@ mod tests {
             ),
             Err(ValidatorError::ForbiddenImageMsaa { ms: 2, .. })
         ));
+    }
+
+    #[test]
+    fn wave8_i8_i16_dot_and_terminate_invocation_capability_gating() {
+        use rspirv::spirv::Capability as C;
+        let push_inst = |buf: &mut Vec<u8>, opcode: u16, operands: &[u32]| {
+            let wc = 1 + operands.len();
+            let head = ((wc as u32) << 16) | u32::from(opcode);
+            buf.extend_from_slice(&head.to_le_bytes());
+            for &opw in operands {
+                buf.extend_from_slice(&opw.to_le_bytes());
+            }
+        };
+
+        for cap in [
+            C::Int8 as u32,
+            C::Int16 as u32,
+            C::StorageBuffer8BitAccess as u32,
+            C::UniformAndStorageBuffer8BitAccess as u32,
+            C::UniformAndStorageBuffer16BitAccess as u32,
+            C::DotProduct as u32,
+            C::DotProductInputAll as u32,
+            C::DotProductInput4x8Bit as u32,
+            C::DotProductInput4x8BitPacked as u32,
+        ] {
+            let m = header_with_capability(cap);
+            assert!(
+                matches!(validate_spirv(&m), Err(ValidatorError::ForbiddenCapability { capability, .. }) if capability == cap),
+                "capability {cap} must be rejected without allow_i8_i16_dot"
+            );
+            validate_spirv_with_options(
+                &m,
+                &ValidatorOptions { allow_i8_i16_dot: true, ..Default::default() },
+            )
+            .expect("i8/i16/dot capability allowed when allow_i8_i16_dot is true");
+        }
+
+        // OpTypeInt(8) / OpTypeInt(16) without OpCapability must fail closed when !allow_i8_i16_dot.
+        for width in [8u32, 16u32] {
+            let mut m = minimal_header(0x0001_0500);
+            push_inst(&mut m, op::OP_TYPE_INT, &[2, width, 0]);
+            assert!(matches!(
+                validate_spirv(&m),
+                Err(ValidatorError::ForbiddenScalarType { opcode: 21, width: w, .. }) if w == width
+            ));
+            validate_spirv_with_options(
+                &m,
+                &ValidatorOptions { allow_i8_i16_dot: true, ..Default::default() },
+            )
+            .expect("OpTypeInt(8/16) allowed when allow_i8_i16_dot is true");
+        }
+
+        // Op{S,U,SU}Dot{,AccSat} fail closed when !allow_i8_i16_dot.
+        for dot_op in [
+            op::OP_SDOT,
+            op::OP_UDOT,
+            op::OP_SUDOT,
+            op::OP_SDOT_ACC_SAT,
+            op::OP_UDOT_ACC_SAT,
+            op::OP_SUDOT_ACC_SAT,
+        ] {
+            let mut m = minimal_header(0x0001_0600);
+            push_inst(&mut m, dot_op, &[1, 2, 3, 4]);
+            assert!(matches!(
+                validate_spirv(&m),
+                Err(ValidatorError::ForbiddenInstruction { opcode, .. }) if opcode == dot_op
+            ));
+            validate_spirv_with_options(
+                &m,
+                &ValidatorOptions { allow_i8_i16_dot: true, ..Default::default() },
+            )
+            .expect("dot product op allowed when allow_i8_i16_dot is true");
+        }
+
+        // Extensions gated on allow_i8_i16_dot / allow_terminate_invocation.
+        for ext in [
+            "SPV_KHR_8bit_storage",
+            "SPV_KHR_16bit_storage",
+            "SPV_KHR_integer_dot_product",
+        ] {
+            let m = header_with_extension(ext);
+            assert!(matches!(validate_spirv(&m), Err(ValidatorError::ForbiddenExtension { .. })));
+            validate_spirv_with_options(
+                &m,
+                &ValidatorOptions { allow_i8_i16_dot: true, ..Default::default() },
+            )
+            .unwrap();
+        }
+        // StorageBuffer16BitAccess capability must be allowed under allow_i8_i16_dot
+        // even when allow_shader_i64_f16 is false.
+        let mut m_16bit = minimal_header(0x0001_0300);
+        push_inst(&mut m_16bit, op::OP_CAPABILITY, &[rspirv::spirv::Capability::StorageBuffer16BitAccess as u32]);
+        assert!(matches!(
+            validate_spirv(&m_16bit),
+            Err(ValidatorError::ForbiddenCapability { .. })
+        ));
+        validate_spirv_with_options(
+            &m_16bit,
+            &ValidatorOptions {
+                allow_i8_i16_dot: true,
+                allow_shader_i64_f16: false,
+                ..Default::default()
+            },
+        )
+        .expect("StorageBuffer16BitAccess allowed when allow_i8_i16_dot is true");
+        let m_term_ext = header_with_extension("SPV_KHR_terminate_invocation");
+        assert!(matches!(validate_spirv(&m_term_ext), Err(ValidatorError::ForbiddenExtension { .. })));
+        validate_spirv_with_options(
+            &m_term_ext,
+            &ValidatorOptions { allow_terminate_invocation: true, ..Default::default() },
+        )
+        .unwrap();
+
+        let mut m_term_op = minimal_header(0x0001_0600);
+        push_inst(&mut m_term_op, op::OP_TERMINATE_INVOCATION, &[]);
+        assert!(matches!(
+            validate_spirv(&m_term_op),
+            Err(ValidatorError::ForbiddenInstruction { opcode, .. }) if opcode == op::OP_TERMINATE_INVOCATION
+        ));
+        validate_spirv_with_options(
+            &m_term_op,
+            &ValidatorOptions { allow_terminate_invocation: true, ..Default::default() },
+        )
+        .unwrap();
     }
 
     #[cfg(feature = "spirv-tools-cross-check")]

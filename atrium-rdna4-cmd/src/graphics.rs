@@ -937,6 +937,75 @@ pub enum BlendOp {
     ReverseSubtract = 4,
 }
 
+/// Color framebuffer logical operation (`ROP3` in `CB_COLOR_CONTROL[23:16]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum LogicOp {
+    /// `0` (`ROP3_CLEAR`).
+    Clear = 0x00,
+    /// `s & d` (`ROP3_AND`).
+    And = 0x88,
+    /// `s & ~d` (`ROP3_AND_REVERSE`).
+    AndReverse = 0x44,
+    /// `s` (`ROP3_COPY`).
+    #[default]
+    Copy = 0xcc,
+    /// `~s & d` (`ROP3_AND_INVERTED`).
+    AndInverted = 0x22,
+    /// `d` (`ROP3_NO_OP`).
+    NoOp = 0xaa,
+    /// `s ^ d` (`ROP3_XOR`).
+    Xor = 0x66,
+    /// `s | d` (`ROP3_OR`).
+    Or = 0xee,
+    /// `~(s | d)` (`ROP3_NOR`).
+    Nor = 0x11,
+    /// `~(s ^ d)` (`ROP3_EQUIVALENT`).
+    Equivalent = 0x99,
+    /// `~d` (`ROP3_INVERT`).
+    Invert = 0x55,
+    /// `s | ~d` (`ROP3_OR_REVERSE`).
+    OrReverse = 0xdd,
+    /// `~s` (`ROP3_COPY_INVERTED`).
+    CopyInverted = 0x33,
+    /// `~s | d` (`ROP3_OR_INVERTED`).
+    OrInverted = 0xbb,
+    /// `~(s & d)` (`ROP3_NAND`).
+    Nand = 0x77,
+    /// `~0` (`ROP3_SET`).
+    Set = 0xff,
+}
+
+impl LogicOp {
+    /// Return the 8-bit GFX12 `CB_COLOR_CONTROL.ROP3` encoding.
+    pub const fn rop3(self) -> u32 {
+        self as u32
+    }
+
+    /// Convert a Vulkan `VkLogicOp` raw value (`0..=15`) to [`LogicOp`].
+    pub const fn from_vk(vk: u32) -> Option<Self> {
+        match vk {
+            0 => Some(Self::Clear),
+            1 => Some(Self::And),
+            2 => Some(Self::AndReverse),
+            3 => Some(Self::Copy),
+            4 => Some(Self::AndInverted),
+            5 => Some(Self::NoOp),
+            6 => Some(Self::Xor),
+            7 => Some(Self::Or),
+            8 => Some(Self::Nor),
+            9 => Some(Self::Equivalent),
+            10 => Some(Self::Invert),
+            11 => Some(Self::OrReverse),
+            12 => Some(Self::CopyInverted),
+            13 => Some(Self::OrInverted),
+            14 => Some(Self::Nand),
+            15 => Some(Self::Set),
+            _ => None,
+        }
+    }
+}
+
 /// Per-attachment blend and color write mask state (`CB_BLEND{0..3}_CONTROL`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlendAttachmentState {
@@ -1128,6 +1197,13 @@ pub struct GraphicsPipelineState {
     pub depth_stencil: DepthStencilState,
     /// Per-attachment blend state (`0..=4`; missing entries default to opaque RGBA write).
     pub blend_attachments: Vec<BlendAttachmentState>,
+    /// Enable color framebuffer logical operation (`CB_COLOR_CONTROL.ROP3`).
+    ///
+    /// When `true`, per-attachment blending in `CB_BLEND{0..3}_CONTROL` is forced
+    /// off (`0`) so blending does not override `ROP3`.
+    pub logic_op_enable: bool,
+    /// Logical operation applied when `logic_op_enable` is `true` (default: [`LogicOp::Copy`]).
+    pub logic_op: LogicOp,
     /// Constant blend color `[R, G, B, A]`.
     pub blend_constants: [f32; 4],
     /// MSAA sample count (`1` or `4`, must match the active render pass).
@@ -1164,6 +1240,8 @@ impl Default for GraphicsPipelineState {
             rasterizer: RasterizerState::default(),
             depth_stencil: DepthStencilState::default(),
             blend_attachments: Vec::new(),
+            logic_op_enable: false,
+            logic_op: LogicOp::Copy,
             blend_constants: [0.0; 4],
             sample_count: 1,
         }
@@ -1824,7 +1902,8 @@ impl RenderPassBuilder {
             let b = s.blend_attachments.get(i).copied().unwrap_or_default();
             target_mask |= u32::from(b.color_write_mask & 0xf) << (4 * i);
             shader_mask |= 0xf << (4 * i);
-            let reg_val = if b.blend_enable {
+            // GFX12 CB_BLENDn_CONTROL.ENABLE overrides ROP3 when set; keep 0 when logic_op_enable is true.
+            let reg_val = if !s.logic_op_enable && b.blend_enable {
                 (b.src_color_blend_factor as u32)
                     | ((b.color_blend_op as u32) << 5)
                     | ((b.dst_color_blend_factor as u32) << 8)
@@ -1841,7 +1920,17 @@ impl RenderPassBuilder {
         self.g.reg(CB_TARGET_MASK, target_mask);
         self.g.reg(CB_SHADER_MASK, shader_mask);
         let cb_mode = if self.num_color_attachments > 0 { 1u32 } else { 0u32 }; // CB_NORMAL vs CB_DISABLE
-        self.g.reg(CB_COLOR_CONTROL, (cb_mode << 4) | (0xcc << 16));
+        let rop3 = if s.logic_op_enable {
+            s.logic_op.rop3()
+        } else {
+            LogicOp::Copy.rop3()
+        };
+        // RB+ dual-quad mode is incompatible with ROP3 logic ops on GFX12 (DISABLE_DUAL_QUAD = bit 0).
+        let disable_dual_quad = u32::from(s.logic_op_enable);
+        self.g.reg(
+            CB_COLOR_CONTROL,
+            disable_dual_quad | (cb_mode << 4) | (rop3 << 16),
+        );
         self.g.regs(
             CB_BLEND_RED,
             &s.blend_constants.map(f32::to_bits),
@@ -1899,6 +1988,7 @@ impl RenderPassBuilder {
             SPI_SHADER_PGM_RSRC2_GS,
             u32::from(s.vs_scratch)
                 | ((s.vs_user_sgprs.len() as u32) << 1)
+                | (1 << 16) // ES_VGPR_COMP_CNT=1: GFX12 loads v3 (VertexID) and v4 (InstanceID)
                 | (vs_lds_field << 19),
         );
         self.g.reg(SPI_SHADER_PGM_RSRC4_GS, 0x3ff | (1 << 11) | (127 << 16));
@@ -2008,6 +2098,19 @@ impl RenderPassBuilder {
         Ok(self)
     }
 
+    /// Update constant blend color (`CB_BLEND_RED..CB_BLEND_ALPHA`, `0x28414..0x28420`)
+    /// inside an active render pass.
+    pub fn set_blend_constants(&mut self, constants: [f32; 4]) -> Result<&mut Self, &'static str> {
+        if !self.in_render_pass {
+            return Err("set_blend_constants called outside render pass");
+        }
+        if constants.iter().any(|c| !c.is_finite()) {
+            return Err("blend_constants must be finite");
+        }
+        self.g.regs(CB_BLEND_RED, &constants.map(f32::to_bits));
+        Ok(self)
+    }
+
     /// Apply any subset of [`DynamicState`] updates inside an active render pass.
     pub fn set_dynamic_state(&mut self, dyn_state: &DynamicState) -> Result<&mut Self, &'static str> {
         if !self.in_render_pass {
@@ -2046,7 +2149,7 @@ impl RenderPassBuilder {
             self.set_viewport_scissor(vp, sc)?;
         }
         if let Some(c) = dyn_state.blend_constants {
-            self.g.regs(CB_BLEND_RED, &c.map(f32::to_bits));
+            self.set_blend_constants(c)?;
         }
         if dyn_state.depth_bias.is_some() {
             self.emit_depth_bias(dyn_state.depth_bias, self.depth_format);
@@ -4189,5 +4292,228 @@ mod tests {
                 ..base_pipeline()
             })
             .is_err());
+    }
+
+    #[test]
+    fn set_blend_constants_emits_cb_blend_regs_and_rejects_invalid() {
+        assert_eq!(CB_BLEND_GREEN, CB_BLEND_RED + 4);
+        assert_eq!(CB_BLEND_BLUE, CB_BLEND_RED + 8);
+        assert_eq!(CB_BLEND_ALPHA, CB_BLEND_RED + 12);
+
+        let mut rp = RenderPassBuilder::new();
+        assert!(rp.set_blend_constants([0.1, 0.2, 0.3, 0.4]).is_err());
+
+        rp.begin_render_pass(&base_render_pass(64, 64))
+            .unwrap()
+            .set_pipeline(&base_pipeline())
+            .unwrap();
+
+        assert!(rp.set_blend_constants([f32::NAN, 0.0, 0.0, 1.0]).is_err());
+        assert!(rp
+            .set_blend_constants([0.0, f32::INFINITY, 0.0, 1.0])
+            .is_err());
+        assert!(rp
+            .set_blend_constants([0.0, 0.0, f32::NEG_INFINITY, 1.0])
+            .is_err());
+
+        let constants = [0.25_f32, 0.5, 0.75, 1.0];
+        rp.set_blend_constants(constants)
+            .unwrap()
+            .draw(3, 1, 0, 0)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+
+        assert!(rp.set_blend_constants(constants).is_err());
+
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        assert!(pkts.contains(&(
+            op::SET_CONTEXT_REG,
+            &[
+                (CB_BLEND_RED - CTX_BASE) / 4,
+                constants[0].to_bits(),
+                constants[1].to_bits(),
+                constants[2].to_bits(),
+                constants[3].to_bits(),
+            ][..]
+        )));
+    }
+
+    #[test]
+    fn logic_op_rop3_encodings_and_cb_color_control() {
+        let cases = [
+            (0u32, LogicOp::Clear, 0x00u32),
+            (1, LogicOp::And, 0x88),
+            (2, LogicOp::AndReverse, 0x44),
+            (3, LogicOp::Copy, 0xcc),
+            (4, LogicOp::AndInverted, 0x22),
+            (5, LogicOp::NoOp, 0xaa),
+            (6, LogicOp::Xor, 0x66),
+            (7, LogicOp::Or, 0xee),
+            (8, LogicOp::Nor, 0x11),
+            (9, LogicOp::Equivalent, 0x99),
+            (10, LogicOp::Invert, 0x55),
+            (11, LogicOp::OrReverse, 0xdd),
+            (12, LogicOp::CopyInverted, 0x33),
+            (13, LogicOp::OrInverted, 0xbb),
+            (14, LogicOp::Nand, 0x77),
+            (15, LogicOp::Set, 0xff),
+        ];
+        assert_eq!(LogicOp::from_vk(16), None);
+        assert_eq!(LogicOp::default(), LogicOp::Copy);
+        assert!(!GraphicsPipelineState::default().logic_op_enable);
+        assert_eq!(GraphicsPipelineState::default().logic_op, LogicOp::Copy);
+
+        for (vk, op_val, expected_rop3) in cases {
+            assert_eq!(LogicOp::from_vk(vk), Some(op_val));
+            assert_eq!(op_val.rop3(), expected_rop3);
+
+            let mut pipe = base_pipeline();
+            pipe.logic_op_enable = true;
+            pipe.logic_op = op_val;
+            pipe.blend_attachments = vec![BlendAttachmentState {
+                blend_enable: true,
+                src_color_blend_factor: BlendFactor::SrcAlpha,
+                dst_color_blend_factor: BlendFactor::OneMinusSrcAlpha,
+                ..Default::default()
+            }];
+
+            let mut rp = RenderPassBuilder::new();
+            rp.begin_render_pass(&base_render_pass(64, 64))
+                .unwrap()
+                .set_pipeline(&pipe)
+                .unwrap()
+                .draw(3, 1, 0, 0)
+                .unwrap()
+                .end_render_pass()
+                .unwrap();
+            let dw = rp.into_dwords().unwrap();
+            let pkts = packets(&dw);
+            assert!(pkts.contains(&(
+                op::SET_CONTEXT_REG,
+                &[
+                    (CB_COLOR_CONTROL - CTX_BASE) / 4,
+                    1 | (1 << 4) | (expected_rop3 << 16)
+                ][..]
+            )));
+            assert!(pkts.contains(&(
+                op::SET_CONTEXT_REG,
+                &[(CB_BLEND0_CONTROL - CTX_BASE) / 4, 0][..]
+            )));
+            assert!(pkts.iter().any(|(opc, body)| {
+                *opc == op::SET_SH_REG
+                    && body.len() == 2
+                    && body[0] == (SPI_SHADER_PGM_RSRC2_GS - SH_BASE) / 4
+                    && ((body[1] >> 16) & 0x3) == 1
+            }));
+        }
+
+        // logic_op_enable == false preserves ROP3_COPY (0xcc) even when logic_op != Copy.
+        let mut disabled_pipe = base_pipeline();
+        disabled_pipe.logic_op_enable = false;
+        disabled_pipe.logic_op = LogicOp::Xor;
+        let mut rp = RenderPassBuilder::new();
+        rp.begin_render_pass(&base_render_pass(64, 64))
+            .unwrap()
+            .set_pipeline(&disabled_pipe)
+            .unwrap()
+            .draw(3, 1, 0, 0)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        assert!(pkts.contains(&(
+            op::SET_CONTEXT_REG,
+            &[(CB_COLOR_CONTROL - CTX_BASE) / 4, (1 << 4) | (0xcc << 16)][..]
+        )));
+        assert!(pkts.iter().any(|(opc, body)| {
+            *opc == op::SET_SH_REG
+                && body.len() == 2
+                && body[0] == (SPI_SHADER_PGM_RSRC2_GS - SH_BASE) / 4
+                && ((body[1] >> 16) & 0x3) == 1
+        }));
+    }
+
+    #[test]
+    fn draw_indirect_and_indexed_indirect_multi_stride_and_first_instance() {
+        let mut rp = RenderPassBuilder::new();
+        let mut pipe = base_pipeline();
+        pipe.vs_base_vertex_sgpr_offset = Some(4);
+        pipe.vs_draw_index_sgpr_offset = Some(6);
+
+        rp.begin_render_pass(&base_render_pass(128, 128))
+            .unwrap()
+            .set_pipeline(&pipe)
+            .unwrap();
+
+        // draw_count == 0 is a no-op; draw_count == 1 ignores stride.
+        rp.draw_indirect(0x5000_0000, 0, 0)
+            .unwrap()
+            .draw_indirect(0x5000_0000, 1, 0)
+            .unwrap()
+            .draw_indirect(0x5000_0000, 3, 20)
+            .unwrap()
+            .draw_indexed_indirect(0x4000_0000, IndexType::U32, 64, 0x6000_0000, 1, 0)
+            .unwrap()
+            .draw_indexed_indirect(0x4000_0000, IndexType::U32, 64, 0x6000_0000, 3, 24)
+            .unwrap();
+
+        // Reject invalid multi-draw strides (< min or unaligned).
+        assert!(rp.draw_indirect(0x5000_0000, 3, 12).is_err());
+        assert!(rp.draw_indirect(0x5000_0000, 3, 18).is_err());
+        assert!(rp
+            .draw_indexed_indirect(0x4000_0000, IndexType::U32, 64, 0x6000_0000, 3, 16)
+            .is_err());
+        assert!(rp
+            .draw_indexed_indirect(0x4000_0000, IndexType::U32, 64, 0x6000_0000, 3, 22)
+            .is_err());
+
+        rp.end_render_pass().unwrap();
+
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        let gs0_sh = (SPI_SHADER_USER_DATA_GS_0 - SH_BASE) / 4;
+        let base_vtx_reg = gs0_sh + 4;
+        let base_inst_reg = gs0_sh + 5;
+        let draw_id_reg = gs0_sh + 6;
+
+        let indirect_pkts: Vec<&[u32]> = pkts
+            .iter()
+            .filter_map(|(opc, body)| (*opc == op::DRAW_INDIRECT).then_some(*body))
+            .collect();
+        // 1 from draw_count=1 + 3 from draw_count=3
+        assert_eq!(indirect_pkts.len(), 4);
+        assert_eq!(indirect_pkts[0], &[0, base_vtx_reg, base_inst_reg, 2][..]);
+        assert_eq!(indirect_pkts[1], &[0, base_vtx_reg, base_inst_reg, 2][..]);
+        assert_eq!(indirect_pkts[2], &[20, base_vtx_reg, base_inst_reg, 2][..]);
+        assert_eq!(indirect_pkts[3], &[40, base_vtx_reg, base_inst_reg, 2][..]);
+
+        let indexed_indirect_pkts: Vec<&[u32]> = pkts
+            .iter()
+            .filter_map(|(opc, body)| (*opc == op::DRAW_INDEX_INDIRECT).then_some(*body))
+            .collect();
+        assert_eq!(indexed_indirect_pkts.len(), 4);
+        assert_eq!(
+            indexed_indirect_pkts[0],
+            &[0, base_vtx_reg, base_inst_reg, 0][..]
+        );
+        assert_eq!(
+            indexed_indirect_pkts[1],
+            &[0, base_vtx_reg, base_inst_reg, 0][..]
+        );
+        assert_eq!(
+            indexed_indirect_pkts[2],
+            &[24, base_vtx_reg, base_inst_reg, 0][..]
+        );
+        assert_eq!(
+            indexed_indirect_pkts[3],
+            &[48, base_vtx_reg, base_inst_reg, 0][..]
+        );
+
+        assert!(pkts.contains(&(op::SET_SH_REG, &[draw_id_reg, 0][..])));
+        assert!(pkts.contains(&(op::SET_SH_REG, &[draw_id_reg, 1][..])));
+        assert!(pkts.contains(&(op::SET_SH_REG, &[draw_id_reg, 2][..])));
     }
 }
