@@ -586,7 +586,7 @@ impl View for Segmented {
             let edge_fill = if !self.enabled {
                 if on { t.border_default() } else { Color::TRANSPARENT }
             } else if on {
-                if self.multi { t.accent_mark() } else { t.border_default() }
+                t.accent_mark()
             } else {
                 Color::TRANSPARENT
             };
@@ -596,12 +596,8 @@ impl View for Segmented {
             let body = if !self.enabled {
                 if on { t.bg_surface() } else { Color::TRANSPARENT }
             } else if on {
-                if self.multi {
-                    let base = t.accent_bg();
-                    if pressed { t.state_pressed().over(base) } else if hovered { t.state_hover().over(base) } else { base }
-                } else {
-                    t.bg_elevated()
-                }
+                let base = t.accent_bg();
+                if pressed { t.state_pressed().over(base) } else if hovered { t.state_hover().over(base) } else { base }
             } else if pressed {
                 t.state_pressed()
             } else if hovered {
@@ -613,7 +609,7 @@ impl View for Segmented {
             let color = if !self.enabled {
                 t.text_disabled()
             } else if on {
-                if self.multi { t.accent_fg() } else { t.text_primary() }
+                t.accent_fg()
             } else {
                 t.text_secondary()
             };
@@ -1124,5 +1120,27 @@ mod tests {
         app.set_time(250.0);
         click(&mut app, 24.0, 16.0);
         assert_eq!(dbl.get(), Some(0));
+    }
+
+    #[test]
+    fn segmented_single_select_uses_accent_bg_distinct_from_elevated() {
+        for mode in [crate::theme::Mode::Light, crate::theme::Mode::Dark] {
+            let d = dirty();
+            let v = Mutable::with_dirty(1usize, d.clone());
+            let mut app = App::new_with_flag(
+                One(Segmented::new(v, ["Small (8%)", "Default (10%)", "Large (12%)"]).at(0.0, 0.0).width(320.0)),
+                d,
+            );
+            app.theme = crate::theme::Semantic { mode };
+            app.tick();
+            let t = app.theme;
+            assert_ne!(t.accent_bg(), t.bg_elevated());
+            assert!(app.tree().iter().any(|(_, n)| matches!(n, Node::Rect { fill, .. } if *fill == t.accent_bg())));
+            assert!(app.tree().iter().any(|(_, n)| matches!(n, Node::Rect { fill, .. } if *fill == t.accent_mark())));
+            assert!(app.tree().iter().any(|(_, n)| matches!(
+                n,
+                Node::Text { content, style, .. } if content == "Default (10%)" && style.color == t.accent_fg()
+            )));
+        }
     }
 }
