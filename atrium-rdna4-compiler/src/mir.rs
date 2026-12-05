@@ -229,6 +229,13 @@ pub enum MI {
         /// The immediate.
         imm: u16,
     },
+    /// SOPC scalar comparison setting SCC (`S_CMP_LT_U32`, etc.).
+    Sopc {
+        /// Instruction name.
+        name: &'static str,
+        /// Two scalar sources.
+        src: [O; 2],
+    },
     /// Branch target.
     Label(u32),
     /// SOPP branch to a label.
@@ -351,6 +358,11 @@ impl MI {
                 r(vaddr, false);
                 r(rsrc, false);
                 r(samp, false);
+            }
+            MI::Sopc { src, .. } => {
+                for s in src {
+                    r(s, false);
+                }
             }
             _ => {}
         }
@@ -502,6 +514,9 @@ impl MI {
                 v.push((vaddr, false, *addr_count));
                 v.push((rsrc, false, 8));
                 v.push((samp, false, 4));
+            }
+            MI::Sopc { src, .. } => {
+                v.extend(src.iter_mut().map(|s| (s, false, 1)));
             }
             _ => {}
         }

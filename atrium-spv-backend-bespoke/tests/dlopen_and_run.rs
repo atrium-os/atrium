@@ -365,6 +365,7 @@ fn bespoke_shader_runs_two_block_branch() {
             ubo_bindings: std::collections::HashMap::new(),
             varying_output_bytes: 0,
             scratch_bytes: 0,
+            descriptor_arrays: Vec::new(),
         }],
         entry_points: vec![EntryPoint {
             stage: ShaderStage::Fragment,

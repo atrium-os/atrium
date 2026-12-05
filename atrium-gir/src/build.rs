@@ -52,6 +52,22 @@ enum Val {
     Sampler(u32, u32),
     /// Combined image + sampler `(image, sampler)`.
     SampledImage((u32, u32), (u32, u32)),
+    /// Indexed image handle from a descriptor array.
+    ImageIndexed {
+        set: u32,
+        binding: u32,
+        index: ValueId,
+        non_uniform: bool,
+    },
+    /// Indexed sampler handle from a descriptor array.
+    SamplerIndexed {
+        set: u32,
+        binding: u32,
+        index: ValueId,
+        non_uniform: bool,
+    },
+    /// Combined or split sampled image involving at least one descriptor array.
+    SampledImageDyn(DescriptorSource, Option<DescriptorSource>),
     /// Acceleration structure binding `(set, binding)`.
     Accel(u32, u32),
     /// Ray query slot index.
@@ -335,7 +351,19 @@ impl<'a> Builder<'a> {
     fn val(&self, v: &spv::Value) -> Result<ValueId, BuildError> {
         match self.vals.get(&v.id) {
             Some(Val::V(x)) => Ok(*x),
-            Some(Val::Ptr(..) | Val::Block | Val::Mat4(_) | Val::Image(..) | Val::Sampler(..) | Val::SampledImage(..) | Val::Accel(..) | Val::RayQuery(_)) => {
+            Some(
+                Val::Ptr(..)
+                | Val::Block
+                | Val::Mat4(_)
+                | Val::Image(..)
+                | Val::Sampler(..)
+                | Val::SampledImage(..)
+                | Val::ImageIndexed { .. }
+                | Val::SamplerIndexed { .. }
+                | Val::SampledImageDyn(..)
+                | Val::Accel(..)
+                | Val::RayQuery(_),
+            ) => {
                 unsup(format!("non-scalar value {:?} used as data", v.id))
             }
             None => malformed(format!("value {:?} used before definition", v.id)),
@@ -377,13 +405,6 @@ impl<'a> Builder<'a> {
         unsup(format!("value {:?} is not a known pointer", v.id))
     }
 
-    fn image_handle(&self, v: &spv::Value) -> Result<(u32, u32), BuildError> {
-        match self.vals.get(&v.id) {
-            Some(Val::Image(s, b)) | Some(Val::SampledImage((s, b), _)) => Ok((*s, *b)),
-            _ => malformed(format!("value {:?} is not an image handle", v.id)),
-        }
-    }
-
     fn sampled_image_handle(&self, v: &spv::Value) -> Result<((u32, u32), (u32, u32)), BuildError> {
         match self.vals.get(&v.id) {
             Some(Val::SampledImage(i, s)) => Ok((*i, *s)),
@@ -406,9 +427,29 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn sampler_handle(&self, v: &spv::Value) -> Result<(u32, u32), BuildError> {
+    fn image_source(&self, v: &spv::Value) -> Result<DescriptorSource, BuildError> {
         match self.vals.get(&v.id) {
-            Some(Val::Sampler(s, b)) => Ok((*s, *b)),
+            Some(Val::Image(s, b)) | Some(Val::SampledImage((s, b), _)) => Ok(DescriptorSource::Scalar(*s, *b)),
+            Some(Val::ImageIndexed { set, binding, index, non_uniform }) => Ok(DescriptorSource::Array {
+                set: *set,
+                binding: *binding,
+                index: *index,
+                non_uniform: *non_uniform,
+            }),
+            Some(Val::SampledImageDyn(src, _)) => Ok(*src),
+            _ => malformed(format!("value {:?} is not an image handle", v.id)),
+        }
+    }
+
+    fn sampler_source(&self, v: &spv::Value) -> Result<DescriptorSource, BuildError> {
+        match self.vals.get(&v.id) {
+            Some(Val::Sampler(s, b)) => Ok(DescriptorSource::Scalar(*s, *b)),
+            Some(Val::SamplerIndexed { set, binding, index, non_uniform }) => Ok(DescriptorSource::Array {
+                set: *set,
+                binding: *binding,
+                index: *index,
+                non_uniform: *non_uniform,
+            }),
             _ => malformed(format!("value {:?} is not a sampler handle", v.id)),
         }
     }
@@ -827,6 +868,7 @@ impl<'a> Builder<'a> {
                     spv::BuiltinKind::InstanceIndex => (Builtin::InstanceIndex, Ty::I32),
                     spv::BuiltinKind::BaseVertex => (Builtin::BaseVertex, Ty::I32),
                     spv::BuiltinKind::BaseInstance => (Builtin::BaseInstance, Ty::I32),
+                    spv::BuiltinKind::DrawIndex => (Builtin::DrawIndex, Ty::I32),
                     spv::BuiltinKind::FragCoord => (Builtin::FragCoord, Ty::V(Scalar::F32, 4)),
                     spv::BuiltinKind::FrontFacing => (Builtin::FrontFacing, Ty::I32),
                     spv::BuiltinKind::PrimitiveId => (Builtin::PrimitiveId, Ty::I32),
@@ -939,6 +981,92 @@ impl<'a> Builder<'a> {
                 let des = self.val(desired)?;
                 Val::V(self.emit(r, Ty::I32, Op::AtomicCompareExchange(s, off, exp, des)))
             }
+            S::LoadIndexed { set, binding, array_index, non_uniform, offset } => {
+                let idx = self.val(array_index)?;
+                let off = self.val(offset)?;
+                if let Some(spv::Value { ty: spv::Type::Mat4(spv::VecElement::F32), .. }) = &inst.result {
+                    let mut cols = [ValueId(0); 4];
+                    for i in 0..4u32 {
+                        let c_off = if i == 0 {
+                            off
+                        } else {
+                            let k = self.konst(i * 16, Ty::I32);
+                            self.emit(r, Ty::I32, Op::Bin(BinOp::IAdd, off, k))
+                        };
+                        cols[i as usize] = self.emit(r, Ty::V(Scalar::F32, 4), Op::LoadIndexed {
+                            set: *set,
+                            binding: *binding,
+                            array_index: idx,
+                            non_uniform: *non_uniform,
+                            offset: c_off,
+                        });
+                    }
+                    Val::Mat4(cols)
+                } else {
+                    Val::V(self.emit(r, rt()?, Op::LoadIndexed {
+                        set: *set,
+                        binding: *binding,
+                        array_index: idx,
+                        non_uniform: *non_uniform,
+                        offset: off,
+                    }))
+                }
+            }
+            S::StoreIndexed { set, binding, array_index, non_uniform, offset, value } => {
+                let idx = self.val(array_index)?;
+                let off = self.val(offset)?;
+                let v = self.val(value)?;
+                Self::emit_void(r, Op::StoreIndexed {
+                    set: *set,
+                    binding: *binding,
+                    array_index: idx,
+                    non_uniform: *non_uniform,
+                    offset: off,
+                    val: v,
+                });
+                return Ok(());
+            }
+            S::AtomicIndexed { op, set, binding, array_index, non_uniform, offset, value } => {
+                use spv::IndexedAtomicOp as IA;
+                let ao = match op {
+                    IA::IAdd => AtomicOp::Add,
+                    IA::And => AtomicOp::And,
+                    IA::Or => AtomicOp::Or,
+                    IA::Xor => AtomicOp::Xor,
+                    IA::SMin => AtomicOp::SMin,
+                    IA::SMax => AtomicOp::SMax,
+                    IA::UMin => AtomicOp::UMin,
+                    IA::UMax => AtomicOp::UMax,
+                    IA::Exchange => AtomicOp::Exchange,
+                };
+                let idx = self.val(array_index)?;
+                let off = self.val(offset)?;
+                let v = self.val(value)?;
+                Val::V(self.emit(r, Ty::I32, Op::AtomicIndexed {
+                    op: ao,
+                    set: *set,
+                    binding: *binding,
+                    array_index: idx,
+                    non_uniform: *non_uniform,
+                    offset: off,
+                    val: v,
+                }))
+            }
+            S::AtomicCompareExchangeIndexed { set, binding, array_index, non_uniform, offset, expected, desired } => {
+                let idx = self.val(array_index)?;
+                let off = self.val(offset)?;
+                let exp = self.val(expected)?;
+                let des = self.val(desired)?;
+                Val::V(self.emit(r, Ty::I32, Op::AtomicCompareExchangeIndexed {
+                    set: *set,
+                    binding: *binding,
+                    array_index: idx,
+                    non_uniform: *non_uniform,
+                    offset: off,
+                    expected: exp,
+                    desired: des,
+                }))
+            }
             S::Barrier => {
                 Self::emit_void(r, Op::Barrier);
                 return Ok(());
@@ -965,77 +1093,184 @@ impl<'a> Builder<'a> {
                     other => return malformed(format!("ImageHandle with non-image type {other:?}")),
                 }
             }
+            S::ImageHandleIndexed { set, binding, array_index, non_uniform } => {
+                let idx = self.val(array_index)?;
+                match inst.result.as_ref().map(|v| &v.ty) {
+                    Some(spv::Type::Image(_)) => Val::ImageIndexed {
+                        set: *set,
+                        binding: *binding,
+                        index: idx,
+                        non_uniform: *non_uniform,
+                    },
+                    Some(spv::Type::Sampler) => Val::SamplerIndexed {
+                        set: *set,
+                        binding: *binding,
+                        index: idx,
+                        non_uniform: *non_uniform,
+                    },
+                    Some(spv::Type::SampledImage(_)) => Val::SampledImageDyn(
+                        DescriptorSource::Array {
+                            set: *set,
+                            binding: *binding,
+                            index: idx,
+                            non_uniform: *non_uniform,
+                        },
+                        None,
+                    ),
+                    other => return malformed(format!("ImageHandleIndexed with non-image type {other:?}")),
+                }
+            }
             S::CombineSampledImage { image, sampler } => {
-                let i = self.image_handle(image)?;
-                let s = self.sampler_handle(sampler)?;
-                Val::SampledImage(i, s)
+                let i = self.image_source(image)?;
+                let s = self.sampler_source(sampler)?;
+                match (i, s) {
+                    (DescriptorSource::Scalar(is, ib), DescriptorSource::Scalar(ss, sb)) => {
+                        Val::SampledImage((is, ib), (ss, sb))
+                    }
+                    _ => Val::SampledImageDyn(i, Some(s)),
+                }
             }
             S::ImageSampleImplicitLod { sampled_image, coord } => {
-                let (image, sampler) = self.sampled_image_handle(sampled_image)?;
                 let dim = Self::image_dim(&sampled_image.ty)?;
                 let c = self.val(coord)?;
-                Val::V(self.emit(r, rt()?, Op::ImageSample { image, sampler, coord: c, dim }))
+                if let Some(Val::SampledImageDyn(image, sampler)) = self.vals.get(&sampled_image.id).copied() {
+                    Val::V(self.emit(r, rt()?, Op::ImageSampleIndexed {
+                        image,
+                        sampler,
+                        coord: c,
+                        bias: None,
+                        lod: None,
+                        dref: None,
+                        dim,
+                    }))
+                } else {
+                    let (image, sampler) = self.sampled_image_handle(sampled_image)?;
+                    Val::V(self.emit(r, rt()?, Op::ImageSample { image, sampler, coord: c, dim }))
+                }
             }
             S::ImageSampleBias { sampled_image, coord, bias } => {
-                let (image, sampler) = self.sampled_image_handle(sampled_image)?;
                 let dim = Self::image_dim(&sampled_image.ty)?;
                 let c = self.val(coord)?;
                 let b = self.val(bias)?;
-                Val::V(self.emit(r, rt()?, Op::ImageSampleBias { image, sampler, coord: c, bias: b, dim }))
+                if let Some(Val::SampledImageDyn(image, sampler)) = self.vals.get(&sampled_image.id).copied() {
+                    Val::V(self.emit(r, rt()?, Op::ImageSampleIndexed {
+                        image,
+                        sampler,
+                        coord: c,
+                        bias: Some(b),
+                        lod: None,
+                        dref: None,
+                        dim,
+                    }))
+                } else {
+                    let (image, sampler) = self.sampled_image_handle(sampled_image)?;
+                    Val::V(self.emit(r, rt()?, Op::ImageSampleBias { image, sampler, coord: c, bias: b, dim }))
+                }
             }
             S::ImageSampleExplicitLod { sampled_image, coord, lod } => {
-                let (image, sampler) = self.sampled_image_handle(sampled_image)?;
                 let dim = Self::image_dim(&sampled_image.ty)?;
                 let c = self.val(coord)?;
                 let l = self.val(lod)?;
-                Val::V(self.emit(r, rt()?, Op::ImageSampleLod { image, sampler, coord: c, lod: l, dim }))
+                if let Some(Val::SampledImageDyn(image, sampler)) = self.vals.get(&sampled_image.id).copied() {
+                    Val::V(self.emit(r, rt()?, Op::ImageSampleIndexed {
+                        image,
+                        sampler,
+                        coord: c,
+                        bias: None,
+                        lod: Some(l),
+                        dref: None,
+                        dim,
+                    }))
+                } else {
+                    let (image, sampler) = self.sampled_image_handle(sampled_image)?;
+                    Val::V(self.emit(r, rt()?, Op::ImageSampleLod { image, sampler, coord: c, lod: l, dim }))
+                }
             }
             S::ImageSampleDref { sampled_image, coord, dref } => {
-                let (image, sampler) = self.sampled_image_handle(sampled_image)?;
                 let dim = Self::image_dim(&sampled_image.ty)?;
                 let c = self.val(coord)?;
                 let d = self.val(dref)?;
-                Val::V(self.emit(r, rt()?, Op::ImageSampleDref { image, sampler, coord: c, dref: d, lod: None, dim }))
+                if let Some(Val::SampledImageDyn(image, sampler)) = self.vals.get(&sampled_image.id).copied() {
+                    Val::V(self.emit(r, rt()?, Op::ImageSampleIndexed {
+                        image,
+                        sampler,
+                        coord: c,
+                        bias: None,
+                        lod: None,
+                        dref: Some(d),
+                        dim,
+                    }))
+                } else {
+                    let (image, sampler) = self.sampled_image_handle(sampled_image)?;
+                    Val::V(self.emit(r, rt()?, Op::ImageSampleDref { image, sampler, coord: c, dref: d, lod: None, dim }))
+                }
             }
             S::ImageSampleDrefExplicitLod { sampled_image, coord, dref, lod } => {
-                let (image, sampler) = self.sampled_image_handle(sampled_image)?;
                 let dim = Self::image_dim(&sampled_image.ty)?;
                 let c = self.val(coord)?;
                 let d = self.val(dref)?;
                 let l = self.val(lod)?;
-                Val::V(self.emit(r, rt()?, Op::ImageSampleDref { image, sampler, coord: c, dref: d, lod: Some(l), dim }))
+                if let Some(Val::SampledImageDyn(image, sampler)) = self.vals.get(&sampled_image.id).copied() {
+                    Val::V(self.emit(r, rt()?, Op::ImageSampleIndexed {
+                        image,
+                        sampler,
+                        coord: c,
+                        bias: None,
+                        lod: Some(l),
+                        dref: Some(d),
+                        dim,
+                    }))
+                } else {
+                    let (image, sampler) = self.sampled_image_handle(sampled_image)?;
+                    Val::V(self.emit(r, rt()?, Op::ImageSampleDref { image, sampler, coord: c, dref: d, lod: Some(l), dim }))
+                }
             }
-            S::ImageRead { image, coord } => {
-                let image = self.image_handle(image)?;
+            S::ImageRead { image, coord } | S::ImageFetch { image, coord, lod: None } => {
                 let c = self.val(coord)?;
-                Val::V(self.emit(r, rt()?, Op::ImageLoad { image, coord: c, lod: None }))
+                match self.image_source(image)? {
+                    DescriptorSource::Scalar(s, b) => Val::V(self.emit(r, rt()?, Op::ImageLoad { image: (s, b), coord: c, lod: None })),
+                    DescriptorSource::Array { set, binding, index, non_uniform } => {
+                        Val::V(self.emit(r, rt()?, Op::ImageLoadIndexed { set, binding, array_index: index, non_uniform, coord: c, lod: None }))
+                    }
+                }
             }
             S::ImageReadLod { image, coord, lod } | S::ImageFetch { image, coord, lod: Some(lod) } => {
-                let image = self.image_handle(image)?;
                 let c = self.val(coord)?;
                 let l = self.val(lod)?;
-                Val::V(self.emit(r, rt()?, Op::ImageLoad { image, coord: c, lod: Some(l) }))
-            }
-            S::ImageFetch { image, coord, lod: None } => {
-                let image = self.image_handle(image)?;
-                let c = self.val(coord)?;
-                Val::V(self.emit(r, rt()?, Op::ImageLoad { image, coord: c, lod: None }))
+                match self.image_source(image)? {
+                    DescriptorSource::Scalar(s, b) => Val::V(self.emit(r, rt()?, Op::ImageLoad { image: (s, b), coord: c, lod: Some(l) })),
+                    DescriptorSource::Array { set, binding, index, non_uniform } => {
+                        Val::V(self.emit(r, rt()?, Op::ImageLoadIndexed { set, binding, array_index: index, non_uniform, coord: c, lod: Some(l) }))
+                    }
+                }
             }
             S::ImageWrite { image, coord, texel } => {
-                let image = self.image_handle(image)?;
                 let c = self.val(coord)?;
                 let t = self.val(texel)?;
-                Self::emit_void(r, Op::ImageStore { image, coord: c, texel: t });
+                match self.image_source(image)? {
+                    DescriptorSource::Scalar(s, b) => Self::emit_void(r, Op::ImageStore { image: (s, b), coord: c, texel: t }),
+                    DescriptorSource::Array { set, binding, index, non_uniform } => {
+                        Self::emit_void(r, Op::ImageStoreIndexed { set, binding, array_index: index, non_uniform, coord: c, texel: t })
+                    }
+                }
                 return Ok(());
             }
             S::ImageQuerySize(image) => {
-                let image = self.image_handle(image)?;
-                Val::V(self.emit(r, rt()?, Op::ImageQuerySize { image, lod: None }))
+                match self.image_source(image)? {
+                    DescriptorSource::Scalar(s, b) => Val::V(self.emit(r, rt()?, Op::ImageQuerySize { image: (s, b), lod: None })),
+                    DescriptorSource::Array { set, binding, index, non_uniform } => {
+                        Val::V(self.emit(r, rt()?, Op::ImageQuerySizeIndexed { set, binding, array_index: index, non_uniform, lod: None }))
+                    }
+                }
             }
             S::SampledImageQuerySizeLod { image, lod } => {
-                let image = self.image_handle(image)?;
                 let l = self.val(lod)?;
-                Val::V(self.emit(r, rt()?, Op::ImageQuerySize { image, lod: Some(l) }))
+                match self.image_source(image)? {
+                    DescriptorSource::Scalar(s, b) => Val::V(self.emit(r, rt()?, Op::ImageQuerySize { image: (s, b), lod: Some(l) })),
+                    DescriptorSource::Array { set, binding, index, non_uniform } => {
+                        Val::V(self.emit(r, rt()?, Op::ImageQuerySizeIndexed { set, binding, array_index: index, non_uniform, lod: Some(l) }))
+                    }
+                }
             }
             S::AccelStructHandle { set, binding } => Val::Accel(*set, *binding),
             S::RayQueryInitialize { ray_query, accel_struct, ray_flags, cull_mask, origin, t_min, direction, t_max } => {
@@ -1447,6 +1682,24 @@ pub fn build(m: &spv::Module, entry: usize) -> Result<Function, BuildError> {
     };
     let f = &m.functions[ep.function_index];
     let (x, y, z) = f.local_size.unwrap_or((1, 1, 1));
+    let mut descriptor_arrays: Vec<DescriptorArrayDecl> = f
+        .descriptor_arrays
+        .iter()
+        .map(|d| DescriptorArrayDecl {
+            set: d.set,
+            binding: d.binding,
+            kind: match d.kind {
+                spv::DescriptorArrayKind::Buffer => DescriptorArrayKind::Buffer,
+                spv::DescriptorArrayKind::StorageImage => DescriptorArrayKind::StorageImage,
+                spv::DescriptorArrayKind::CombinedImageSampler => DescriptorArrayKind::CombinedImageSampler,
+                spv::DescriptorArrayKind::SampledImage => DescriptorArrayKind::SampledImage,
+                spv::DescriptorArrayKind::Sampler => DescriptorArrayKind::Sampler,
+            },
+            max_count: d.array_len,
+        })
+        .collect();
+    descriptor_arrays.sort();
+    descriptor_arrays.dedup();
     let mut b = Builder {
         f,
         out: Function {
@@ -1460,6 +1713,7 @@ pub fn build(m: &spv::Module, entry: usize) -> Result<Function, BuildError> {
             workgroup_bytes: f.workgroup_size,
             buffers: vec![],
             push_bytes: m.push_constants_size,
+            descriptor_arrays,
             body: vec![],
         },
         succ: HashMap::new(),

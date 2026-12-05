@@ -121,6 +121,12 @@ impl HandshakeResponse {
     pub const CAPS_RAY_QUERY:             u64 = 1 << 14;
     /// Host supports `VK_KHR_ray_tracing_pipeline`.
     pub const CAPS_RAY_TRACING_PIPELINE:  u64 = 1 << 15;
+    /// Host supports descriptor indexing (`VK_EXT_descriptor_indexing` / `BindDescriptorArray`).
+    pub const CAPS_DESCRIPTOR_INDEXING:   u64 = 1 << 16;
+    /// Host supports GPU occlusion & timestamp query pools (`OP_GPU_QUERY_POOL_*`).
+    pub const CAPS_GPU_QUERIES:           u64 = 1 << 17;
+    /// Host supports indirect draw count commands (`DrawIndirectCount` / `DrawIndexedIndirectCount`).
+    pub const CAPS_DRAW_INDIRECT_COUNT:   u64 = 1 << 18;
 }
 
 // ───── Memory regions ─────────────────────────────────────────────
@@ -706,6 +712,75 @@ pub struct RtShaderGroupHandlesResponse {
     pub handle_size: u32,
     /// Diagnostic on error; `None` on success.
     pub diagnostic: Option<String>,
+}
+
+// ───── Query pools ────────────────────────────────────────────────
+
+/// Maximum number of queries permitted in a single query pool.
+pub const MAX_QUERY_POOL_COUNT: u32 = 4096;
+
+/// Kind of GPU query in a query pool (`VkQueryType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum QueryType {
+    /// Occlusion query (`VK_QUERY_TYPE_OCCLUSION`).
+    Occlusion = 0,
+    /// Timestamp query (`VK_QUERY_TYPE_TIMESTAMP`).
+    Timestamp = 1,
+}
+
+/// Client → server: create a GPU query pool (`OP_GPU_QUERY_POOL_CREATE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryPoolCreatePayload {
+    /// Client-assigned ID for this query pool.
+    pub pool_id: ResourceId,
+    /// Query type (`Occlusion` or `Timestamp`).
+    pub query_type: QueryType,
+    /// Number of queries in the pool (`1..=MAX_QUERY_POOL_COUNT`).
+    pub query_count: u32,
+}
+
+/// Client → server: destroy a GPU query pool (`OP_GPU_QUERY_POOL_DESTROY`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryPoolDestroyPayload {
+    /// The query pool to release.
+    pub pool_id: ResourceId,
+}
+
+/// Client → server: host-reset a range of queries in a query pool
+/// (`OP_GPU_QUERY_POOL_RESET`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryPoolResetPayload {
+    /// Target query pool ID.
+    pub pool_id: ResourceId,
+    /// First query slot index to reset.
+    pub first_query: u32,
+    /// Number of consecutive query slots to reset.
+    pub query_count: u32,
+}
+
+/// Client → server: read back query pool results (`OP_GPU_QUERY_POOL_RESULTS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryPoolResultsPayload {
+    /// Target query pool ID.
+    pub pool_id: ResourceId,
+    /// First query slot index to read.
+    pub first_query: u32,
+    /// Number of consecutive query slots to read.
+    pub query_count: u32,
+    /// `VkQueryResultFlags` bitmask (64-bit, wait, with-availability, partial).
+    pub flags: u32,
+}
+
+/// Server → client: response to [`QueryPoolResultsPayload`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryPoolResultsResponse {
+    /// `true` if all requested query results are ready, `false` otherwise.
+    pub ready: bool,
+    /// Per-query result values.
+    pub values: Vec<u64>,
+    /// Per-query availability flags (`0` = unavailable, `1` = available).
+    pub availability: Vec<u64>,
 }
 
 // ───── Fences ─────────────────────────────────────────────────────

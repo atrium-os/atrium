@@ -10,7 +10,7 @@ struct K {
 
 impl K {
     fn new() -> Self {
-        K { f: Function { name: "t".into(), stage: Stage::Compute, inputs: vec![], outputs: vec![], local_size: [8, 1, 1], types: vec![], privates: vec![], workgroup_bytes: 0, buffers: vec![(0, 0)], push_bytes: 0, body: vec![] } }
+        K { f: Function { name: "t".into(), stage: Stage::Compute, inputs: vec![], outputs: vec![], local_size: [8, 1, 1], types: vec![], privates: vec![], workgroup_bytes: 0, buffers: vec![(0, 0)], push_bytes: 0, descriptor_arrays: vec![], body: vec![] } }
     }
     fn v(&mut self, ty: Ty) -> ValueId {
         self.f.new_value(ty)
@@ -312,6 +312,7 @@ fn builds_and_runs_ubo_matrix_times_vector_srem_and_frem() {
         input_varying_byte_offset: HashMap::new(),
         frag_depth_output: None,
         varying_output_bytes: 0,
+        descriptor_arrays: vec![],
     };
     let module = s::Module {
         functions: vec![func],
@@ -361,6 +362,7 @@ fn image_sample_and_storage_interp() {
         workgroup_bytes: 0,
         buffers: vec![(0, 0)],
         push_bytes: 0,
+        descriptor_arrays: vec![],
         body: vec![],
     };
     let z = f.new_value(Ty::I32);
@@ -455,6 +457,7 @@ fn ray_query_triangle_hit_and_miss_interp() {
         workgroup_bytes: 0,
         buffers: vec![(0, 1)],
         push_bytes: 0,
+        descriptor_arrays: vec![],
         body: vec![],
     };
     let lid = f.new_value(Ty::V(Scalar::I32, 3));
@@ -589,6 +592,7 @@ fn fragment_quad_derivatives_and_demote_interp() {
         workgroup_bytes: 0,
         buffers: vec![],
         push_bytes: 0,
+        descriptor_arrays: vec![],
         body: vec![],
     };
     let z = f.new_value(Ty::I32);

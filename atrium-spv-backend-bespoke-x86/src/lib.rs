@@ -361,6 +361,7 @@ mod tests {
                     ubo_bindings: HashMap::new(),
                     varying_output_bytes: 0,
                     scratch_bytes: 0,
+                    descriptor_arrays: Vec::new(),
                 }],
                 entry_points: vec![EntryPoint { stage, function_index: 0, name: "main".to_string() }],
                 uniforms: Vec::new(),
@@ -449,6 +450,7 @@ mod tests {
                     ubo_bindings: HashMap::new(),
                     varying_output_bytes: 0,
                     scratch_bytes: 0,
+                    descriptor_arrays: Vec::new(),
                 }],
                 entry_points: vec![EntryPoint { stage: ShaderStage::Fragment, function_index: 0, name: "main".to_string() }],
                 uniforms: Vec::new(),
@@ -463,5 +465,72 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn draw_index_compiles_in_vertex_and_indexed_ops_return_unsupported() {
+        use std::collections::HashMap;
+        use atrium_spv_ir::{
+            Block, BlockId, BlockKind, BuiltinKind, EntryPoint, Function, Inst, IntKind, Module,
+            Op, ShaderStage, Type, Value, ValueId,
+        };
+
+        let di = Value { id: ValueId(1), ty: Type::I32 };
+        let entry_block = BlockId(0);
+        let mut blocks = HashMap::new();
+        blocks.insert(
+            entry_block,
+            Block {
+                id: entry_block,
+                kind: BlockKind::Linear,
+                insts: vec![
+                    Inst { op: Op::LoadBuiltin(BuiltinKind::DrawIndex), result: Some(di), source_spirv_offset: 0 },
+                    Inst { op: Op::Return, result: None, source_spirv_offset: 0 },
+                ],
+            },
+        );
+        let mut m = Module {
+            functions: vec![Function {
+                name: "main".to_string(),
+                stage: ShaderStage::Vertex,
+                params: Vec::new(),
+                return_type: Type::Void,
+                entry_block,
+                blocks,
+                local_size: None,
+                ssbo_bindings: HashMap::new(),
+                workgroup_size: 0,
+                workgroup_var_offset: HashMap::new(),
+                output_varying_byte_offset: HashMap::new(),
+                input_varying_byte_offset: HashMap::new(),
+                frag_depth_output: None,
+                ubo_bindings: HashMap::new(),
+                varying_output_bytes: 0,
+                scratch_bytes: 0,
+                descriptor_arrays: Vec::new(),
+            }],
+            entry_points: vec![EntryPoint { stage: ShaderStage::Vertex, function_index: 0, name: "main".to_string() }],
+            uniforms: Vec::new(),
+            push_constants_size: 0,
+            vertex_inputs: Vec::new(),
+            varyings: Vec::new(),
+        };
+        assert!(super::compile(&m, super::Target::X86_64FreeBSD).is_ok());
+
+        let idx = Value { id: ValueId(2), ty: Type::U32 };
+        let r = Value { id: ValueId(3), ty: Type::U32 };
+        m.functions[0].blocks.get_mut(&entry_block).unwrap().insts = vec![
+            Inst { op: Op::ConstInt { value: 0, kind: IntKind::U32 }, result: Some(idx.clone()), source_spirv_offset: 0 },
+            Inst {
+                op: Op::LoadIndexed { set: 0, binding: 0, array_index: idx.clone(), non_uniform: false, offset: idx },
+                result: Some(r),
+                source_spirv_offset: 0,
+            },
+            Inst { op: Op::Return, result: None, source_spirv_offset: 0 },
+        ];
+        assert!(matches!(
+            super::compile(&m, super::Target::X86_64FreeBSD),
+            Err(super::BackendError::Unsupported(_))
+        ));
     }
 }

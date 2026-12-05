@@ -41,6 +41,12 @@ pub const TARGET_ALIGN_BYTES: u64 = 256;
 pub const DB_ALIGN_BYTES: u64 = 1 << 16;
 /// GFX12 `ADDR3_64KB_2D` swizzle mode (`SW_MODE = 3`), required for DB depth/stencil surfaces.
 pub const DB_SW_MODE_64KB_2D: u32 = 3;
+/// Byte size of one half (`begin` or `end`) of a GFX12 occlusion query slot (16 RBs × 16 B).
+pub const OCCLUSION_HALF_BYTES: u64 = 256;
+/// Total byte size of a GFX12 occlusion query slot (`begin` + `end` halves = 512 B).
+pub const OCCLUSION_SLOT_BYTES: u64 = 512;
+const MAX_OCCLUSION_RBS: usize = 16;
+const MAX_INDIRECT_DRAWS: u32 = 65_536;
 
 const VA_LIMIT: u64 = 1 << 48;
 const SH_BASE: u32 = 0xb000;
@@ -982,6 +988,11 @@ pub struct GraphicsPipelineState {
     /// Optional VS user-SGPR offset (`0..=14`) of `[base_vertex, base_instance]`
     /// for automatic update on [`RenderPassBuilder::draw`].
     pub vs_base_vertex_sgpr_offset: Option<u8>,
+    /// Optional VS user-SGPR offset (`0..=15`) of `gl_DrawID`.
+    ///
+    /// Coordinates with `Abi::draw_index_sgpr()` (`base_vertex_sgpr + 2`) so
+    /// direct draws write `0` and `DRAW_INDIRECT_MULTI` writes `[BaseVertex, BaseInstance, DrawIndex]`.
+    pub vs_draw_index_sgpr_offset: Option<u8>,
     /// Input primitive topology.
     pub topology: PrimitiveTopology,
     /// Enable primitive restart index (`0xFFFF` for u16 / `0xFFFF_FFFF` for u32, or custom).
@@ -1021,6 +1032,7 @@ impl Default for GraphicsPipelineState {
             ps_uses_kill: false,
             ps_primitive_id: false,
             vs_base_vertex_sgpr_offset: None,
+            vs_draw_index_sgpr_offset: None,
             topology: PrimitiveTopology::TriangleList,
             primitive_restart_enable: false,
             primitive_restart_index: u32::MAX,
@@ -1130,6 +1142,8 @@ pub struct RenderPassBuilder {
     has_pipeline: bool,
     db_written_since_flush: bool,
     vs_base_vertex_sgpr_offset: Option<u8>,
+    vs_draw_index_sgpr_offset: Option<u8>,
+    active_occlusion_queries: u32,
 }
 
 impl Default for RenderPassBuilder {
@@ -1151,6 +1165,8 @@ impl RenderPassBuilder {
             has_pipeline: false,
             db_written_since_flush: false,
             vs_base_vertex_sgpr_offset: None,
+            vs_draw_index_sgpr_offset: None,
+            active_occlusion_queries: 0,
         }
     }
 
@@ -1265,6 +1281,7 @@ impl RenderPassBuilder {
         self.num_color_attachments = desc.color_attachments.len();
         self.depth_format = desc.depth_stencil.map(|d| d.format);
         self.db_written_since_flush = false;
+        self.active_occlusion_queries = 0;
         Ok(self)
     }
 
@@ -1548,6 +1565,16 @@ impl RenderPassBuilder {
                 return Err("vs_base_vertex_sgpr_offset exceeds 14");
             }
         }
+        if let Some(off) = s.vs_draw_index_sgpr_offset {
+            if usize::from(off) >= MAX_USER_SGPRS {
+                return Err("vs_draw_index_sgpr_offset exceeds 15");
+            }
+            if let Some(base) = s.vs_base_vertex_sgpr_offset {
+                if off == base || off == base + 1 {
+                    return Err("vs_draw_index_sgpr_offset overlaps vs_base_vertex_sgpr_offset");
+                }
+            }
+        }
         // Flush prior DB depth/stencil writes before changing DB pipeline state.
         self.flush_db_if_dirty();
 
@@ -1755,6 +1782,7 @@ impl RenderPassBuilder {
 
         self.has_pipeline = true;
         self.vs_base_vertex_sgpr_offset = s.vs_base_vertex_sgpr_offset;
+        self.vs_draw_index_sgpr_offset = s.vs_draw_index_sgpr_offset;
         Ok(self)
     }
 
@@ -1896,8 +1924,18 @@ impl RenderPassBuilder {
         if !self.in_render_pass || !self.has_pipeline {
             return Err("draw requires an active render pass and bound pipeline");
         }
-        if let Some(off) = self.vs_base_vertex_sgpr_offset {
-            self.set_vs_user_sgprs(u32::from(off), &[first_vertex, first_instance])?;
+        match (self.vs_base_vertex_sgpr_offset, self.vs_draw_index_sgpr_offset) {
+            (Some(base), Some(draw_id)) if draw_id == base + 2 => {
+                self.set_vs_user_sgprs(u32::from(base), &[first_vertex, first_instance, 0])?;
+            }
+            (base, draw_id) => {
+                if let Some(off) = base {
+                    self.set_vs_user_sgprs(u32::from(off), &[first_vertex, first_instance])?;
+                }
+                if let Some(off) = draw_id {
+                    self.set_vs_user_sgprs(u32::from(off), &[0])?;
+                }
+            }
         }
         self.g.packet(op::NUM_INSTANCES, &[instance_count]);
         self.g.packet(op::DRAW_INDEX_AUTO, &[vertex_count, 2]);
@@ -1926,10 +1964,20 @@ impl RenderPassBuilder {
         if !valid_va(index_va, align, byte_size.max(align)) {
             return Err("invalid index buffer VA or alignment");
         }
-        if let Some(off) = self.vs_base_vertex_sgpr_offset {
-            // For indexed draws without explicit vertexOffset, caller sets vertexOffset via user SGPRs
-            // or updates first_instance cleanly.
-            self.set_vs_user_sgprs(u32::from(off) + 1, &[first_instance])?;
+        match (self.vs_base_vertex_sgpr_offset, self.vs_draw_index_sgpr_offset) {
+            (Some(base), Some(draw_id)) if draw_id == base + 2 => {
+                // For indexed draws without explicit vertexOffset, caller sets vertexOffset via user SGPRs
+                // or updates first_instance and gl_DrawID = 0 cleanly.
+                self.set_vs_user_sgprs(u32::from(base) + 1, &[first_instance, 0])?;
+            }
+            (base, draw_id) => {
+                if let Some(off) = base {
+                    self.set_vs_user_sgprs(u32::from(off) + 1, &[first_instance])?;
+                }
+                if let Some(off) = draw_id {
+                    self.set_vs_user_sgprs(u32::from(off), &[0])?;
+                }
+            }
         }
         self.g.packet(
             op::SET_UCONFIG_REG_INDEX,
@@ -1950,6 +1998,10 @@ impl RenderPassBuilder {
         Ok(self)
     }
 
+    fn sh_reg_dword_offset(user_sgpr_off: u8) -> u32 {
+        ((SPI_SHADER_USER_DATA_GS_0 + u32::from(user_sgpr_off) * 4) - SH_BASE) / 4
+    }
+
     /// Emit non-indexed indirect draw(s) (`SET_BASE` + `DRAW_INDIRECT`).
     ///
     /// Each indirect command in device memory at `indirect_va` is 16 bytes
@@ -1960,7 +2012,6 @@ impl RenderPassBuilder {
         draw_count: u32,
         stride: u32,
     ) -> Result<&mut Self, &'static str> {
-        const MAX_INDIRECT_DRAWS: u32 = 65_536;
         if !self.in_render_pass || !self.has_pipeline {
             return Err("draw_indirect requires an active render pass and bound pipeline");
         }
@@ -1983,9 +2034,7 @@ impl RenderPassBuilder {
         if !valid_va(indirect_va, 4, span) {
             return Err("invalid indirect draw buffer VA or range");
         }
-        let base_sgpr_sh = self.vs_base_vertex_sgpr_offset.map(|off| {
-            ((SPI_SHADER_USER_DATA_GS_0 + u32::from(off) * 4) - SH_BASE) / 4
-        });
+        let base_sgpr_sh = self.vs_base_vertex_sgpr_offset.map(Self::sh_reg_dword_offset);
         let base_vtx_reg = base_sgpr_sh.unwrap_or(0);
         let base_inst_reg = base_sgpr_sh.map_or(0, |r| r + 1);
 
@@ -1994,6 +2043,9 @@ impl RenderPassBuilder {
             &[1, indirect_va as u32, (indirect_va >> 32) as u32],
         );
         for i in 0..draw_count {
+            if let Some(off) = self.vs_draw_index_sgpr_offset {
+                self.set_vs_user_sgprs(u32::from(off), &[i])?;
+            }
             let offset = i * stride;
             self.g.packet(
                 op::DRAW_INDIRECT,
@@ -2023,7 +2075,6 @@ impl RenderPassBuilder {
         draw_count: u32,
         stride: u32,
     ) -> Result<&mut Self, &'static str> {
-        const MAX_INDIRECT_DRAWS: u32 = 65_536;
         if !self.in_render_pass || !self.has_pipeline {
             return Err("draw_indexed_indirect requires an active render pass and bound pipeline");
         }
@@ -2057,9 +2108,7 @@ impl RenderPassBuilder {
             return Err("invalid indirect indexed draw buffer VA or range");
         }
 
-        let base_sgpr_sh = self.vs_base_vertex_sgpr_offset.map(|off| {
-            ((SPI_SHADER_USER_DATA_GS_0 + u32::from(off) * 4) - SH_BASE) / 4
-        });
+        let base_sgpr_sh = self.vs_base_vertex_sgpr_offset.map(Self::sh_reg_dword_offset);
         let base_vtx_reg = base_sgpr_sh.unwrap_or(0);
         let base_inst_reg = base_sgpr_sh.map_or(0, |r| r + 1);
 
@@ -2075,6 +2124,9 @@ impl RenderPassBuilder {
             &[1, indirect_va as u32, (indirect_va >> 32) as u32],
         );
         for i in 0..draw_count {
+            if let Some(off) = self.vs_draw_index_sgpr_offset {
+                self.set_vs_user_sgprs(u32::from(off), &[i])?;
+            }
             let offset = i * stride;
             self.g.packet(
                 op::DRAW_INDEX_INDIRECT,
@@ -2087,6 +2139,271 @@ impl RenderPassBuilder {
             );
         }
         self.mark_db_draw();
+        Ok(self)
+    }
+
+    fn validate_indirect_count(
+        &self,
+        indirect_va: u64,
+        count_va: u64,
+        max_draw_count: u32,
+        stride: u32,
+        min_stride: u32,
+    ) -> Result<(), &'static str> {
+        if max_draw_count > MAX_INDIRECT_DRAWS {
+            return Err("indirect draw max_draw_count exceeds MAX_INDIRECT_DRAWS");
+        }
+        if stride < min_stride || stride % 4 != 0 {
+            return Err("indirect draw stride below minimum or not 4B-aligned");
+        }
+        if !valid_va(count_va, 4, 4) {
+            return Err("invalid indirect draw count buffer VA or alignment");
+        }
+        if max_draw_count == 0 {
+            if !valid_va(indirect_va, 4, 4) {
+                return Err("invalid indirect draw buffer VA or alignment");
+            }
+            return Ok(());
+        }
+        if max_draw_count.checked_mul(stride).is_none() {
+            return Err("indirect draw max_draw_count * stride overflow");
+        }
+        let max_off = u64::from(max_draw_count - 1)
+            .checked_mul(u64::from(stride))
+            .ok_or("indirect draw offset overflow")?;
+        let span = max_off
+            .checked_add(u64::from(min_stride))
+            .ok_or("indirect draw span overflow")?;
+        if !valid_va(indirect_va, 4, span) {
+            return Err("invalid indirect draw buffer VA or range");
+        }
+        Ok(())
+    }
+
+    fn emit_indirect_multi(
+        &mut self,
+        opcode: u32,
+        indirect_va: u64,
+        count_va: u64,
+        max_draw_count: u32,
+        stride: u32,
+        di_src_sel: u32,
+    ) {
+        let base_vtx_reg = self
+            .vs_base_vertex_sgpr_offset
+            .map_or(0, Self::sh_reg_dword_offset);
+        let base_inst_reg = self
+            .vs_base_vertex_sgpr_offset
+            .map_or(0, |o| Self::sh_reg_dword_offset(o + 1));
+        let draw_id_reg = self
+            .vs_draw_index_sgpr_offset
+            .map_or(0, Self::sh_reg_dword_offset);
+        let draw_index_enable = u32::from(self.vs_draw_index_sgpr_offset.is_some()) << 31;
+        let count_indirect_enable = 1u32 << 30;
+        let word5 = draw_id_reg | count_indirect_enable | draw_index_enable;
+
+        self.g.packet(
+            op::SET_BASE,
+            &[1, indirect_va as u32, (indirect_va >> 32) as u32],
+        );
+        self.g.packet(
+            opcode,
+            &[
+                0,
+                base_vtx_reg,
+                base_inst_reg,
+                word5,
+                max_draw_count,
+                count_va as u32,
+                (count_va >> 32) as u32,
+                stride,
+                di_src_sel,
+            ],
+        );
+    }
+
+    /// Emit hardware non-indexed multi-draw indirect with GPU-sourced draw count
+    /// (`SET_BASE` + `DRAW_INDIRECT_MULTI`, `COUNT_INDIRECT_ENABLE = 1`).
+    pub fn draw_indirect_count(
+        &mut self,
+        indirect_va: u64,
+        count_va: u64,
+        max_draw_count: u32,
+        stride: u32,
+    ) -> Result<&mut Self, &'static str> {
+        if !self.in_render_pass || !self.has_pipeline {
+            return Err("draw_indirect_count requires an active render pass and bound pipeline");
+        }
+        self.validate_indirect_count(indirect_va, count_va, max_draw_count, stride, 16)?;
+        if max_draw_count == 0 {
+            return Ok(self);
+        }
+        self.emit_indirect_multi(
+            op::DRAW_INDIRECT_MULTI,
+            indirect_va,
+            count_va,
+            max_draw_count,
+            stride,
+            2, // DI_SRC_SEL_AUTO_INDEX
+        );
+        self.mark_db_draw();
+        Ok(self)
+    }
+
+    /// Emit hardware indexed multi-draw indirect with GPU-sourced draw count
+    /// (`VGT_INDEX_TYPE` + `INDEX_BASE` + `INDEX_BUFFER_SIZE` + `SET_BASE` +
+    /// `DRAW_INDEX_INDIRECT_MULTI`, `COUNT_INDIRECT_ENABLE = 1`).
+    pub fn draw_indexed_indirect_count(
+        &mut self,
+        index_va: u64,
+        index_type: IndexType,
+        max_index_count: u32,
+        indirect_va: u64,
+        count_va: u64,
+        max_draw_count: u32,
+        stride: u32,
+    ) -> Result<&mut Self, &'static str> {
+        if !self.in_render_pass || !self.has_pipeline {
+            return Err(
+                "draw_indexed_indirect_count requires an active render pass and bound pipeline",
+            );
+        }
+        let align = match index_type {
+            IndexType::U16 => 2,
+            IndexType::U32 => 4,
+        };
+        let ib_bytes = u64::from(max_index_count.max(1)) * align;
+        if !valid_va(index_va, align, ib_bytes) {
+            return Err("invalid index buffer VA or alignment");
+        }
+        self.validate_indirect_count(indirect_va, count_va, max_draw_count, stride, 20)?;
+        if max_draw_count == 0 {
+            return Ok(self);
+        }
+        self.g.packet(
+            op::SET_UCONFIG_REG_INDEX,
+            &[((VGT_INDEX_TYPE - UC_BASE) / 4) | (2 << 28), index_type as u32],
+        );
+        self.g
+            .packet(op::INDEX_BASE, &[index_va as u32, (index_va >> 32) as u32]);
+        self.g.packet(op::INDEX_BUFFER_SIZE, &[max_index_count]);
+        self.emit_indirect_multi(
+            op::DRAW_INDEX_INDIRECT_MULTI,
+            indirect_va,
+            count_va,
+            max_draw_count,
+            stride,
+            0, // DI_SRC_SEL_DMA
+        );
+        self.mark_db_draw();
+        Ok(self)
+    }
+
+    /// Emit a 64-bit GPU clock counter timestamp write (`RELEASE_MEM`,
+    /// `BOTTOM_OF_PIPE_TS`, `DATA_SEL = 3`, `INT_SEL = 0`) to `va`.
+    ///
+    /// May be called either inside or outside an active render pass.
+    pub fn write_timestamp(&mut self, va: u64) -> Result<&mut Self, &'static str> {
+        self.g.0.write_timestamp(va, false)?;
+        Ok(self)
+    }
+
+    /// Begin a GFX12 hardware occlusion query targeting the buffer slot at `slot_va`.
+    ///
+    /// Configures `PIXEL_PIPE_STAT_CONTROL` (`STRIDE = 2`, 16 B interleaved per RB)
+    /// and `DB_COUNT_CONTROL` when the first nested query opens, then emits
+    /// `PS_PARTIAL_FLUSH` + `EVENT_WRITE` (`PIXEL_PIPE_STAT_DUMP`, `EVENT_INDEX = 1`)
+    /// targeting each RB's begin counter (`slot_va + 16 * rb`).
+    pub fn begin_occlusion_query(
+        &mut self,
+        slot_va: u64,
+        precise: bool,
+    ) -> Result<&mut Self, &'static str> {
+        if !self.in_render_pass {
+            return Err("begin_occlusion_query requires an active render pass");
+        }
+        if !valid_va(slot_va, 256, OCCLUSION_SLOT_BYTES) {
+            return Err("invalid occlusion query slot VA or alignment");
+        }
+        let next = self
+            .active_occlusion_queries
+            .checked_add(1)
+            .ok_or("active_occlusion_queries overflow")?;
+        let _ = precise; // GFX12 enables PERFECT_ZPASS_COUNTS + DISABLE_CONSERVATIVE_ZPASS_COUNTS per Mesa RADV.
+        if self.active_occlusion_queries == 0 {
+            const PIXEL_PIPE_STAT_CONTROL: u32 = 56;
+            const PIXEL_PIPE_STAT_COUNTER_ID_ZPASS: u32 = 0 << 3;
+            const PIXEL_PIPE_STAT_STRIDE_16B: u32 = 2 << 9;
+            const PIXEL_PIPE_STAT_INSTANCE_EN_ALL_RBS: u32 = 0xffffu32 << 11;
+            self.g.packet(
+                op::EVENT_WRITE,
+                &[
+                    PIXEL_PIPE_STAT_CONTROL | (1 << 8),
+                    PIXEL_PIPE_STAT_COUNTER_ID_ZPASS
+                        | PIXEL_PIPE_STAT_STRIDE_16B
+                        | PIXEL_PIPE_STAT_INSTANCE_EN_ALL_RBS,
+                    0,
+                ],
+            );
+
+            const PERFECT_ZPASS_COUNTS: u32 = 1 << 1;
+            const DISABLE_CONSERVATIVE_ZPASS_COUNTS: u32 = 1 << 2;
+            const ZPASS_ENABLE: u32 = 1 << 8;
+            const SLICE_EVEN_ENABLE: u32 = 1 << 24;
+            const SLICE_ODD_ENABLE: u32 = 1 << 28;
+            let db_count_control = PERFECT_ZPASS_COUNTS
+                | DISABLE_CONSERVATIVE_ZPASS_COUNTS
+                | ZPASS_ENABLE
+                | SLICE_EVEN_ENABLE
+                | SLICE_ODD_ENABLE;
+            self.g.reg(DB_COUNT_CONTROL, db_count_control);
+        }
+        self.active_occlusion_queries = next;
+        const PS_PARTIAL_FLUSH: u32 = 16;
+        const PIXEL_PIPE_STAT_DUMP: u32 = 57; // GFX11/GFX12 ZPASS occlusion counter dump
+        self.g.packet(op::EVENT_WRITE, &[PS_PARTIAL_FLUSH | (4 << 8)]);
+        self.g.packet(
+            op::EVENT_WRITE,
+            &[
+                PIXEL_PIPE_STAT_DUMP | (1 << 8),
+                slot_va as u32,
+                (slot_va >> 32) as u32,
+            ],
+        );
+        Ok(self)
+    }
+
+    /// End a GFX12 hardware occlusion query targeting `slot_va`.
+    ///
+    /// Emits `PS_PARTIAL_FLUSH` + `EVENT_WRITE` (`PIXEL_PIPE_STAT_DUMP`, `EVENT_INDEX = 1`)
+    /// targeting each RB's interleaved end counter (`slot_va + 8`), and restores
+    /// `DB_COUNT_CONTROL = 0` when the last active occlusion query closes.
+    pub fn end_occlusion_query(&mut self, slot_va: u64) -> Result<&mut Self, &'static str> {
+        if !self.in_render_pass {
+            return Err("end_occlusion_query requires an active render pass");
+        }
+        if self.active_occlusion_queries == 0 {
+            return Err("end_occlusion_query called with no active occlusion query");
+        }
+        if !valid_va(slot_va, 256, OCCLUSION_SLOT_BYTES) {
+            return Err("invalid occlusion query slot VA or alignment");
+        }
+        let end_va = slot_va + 8;
+        const PS_PARTIAL_FLUSH: u32 = 16;
+        const PIXEL_PIPE_STAT_DUMP: u32 = 57; // GFX11/GFX12 ZPASS occlusion counter dump
+        self.g.packet(op::EVENT_WRITE, &[PS_PARTIAL_FLUSH | (4 << 8)]);
+        self.g.packet(
+            op::EVENT_WRITE,
+            &[
+                PIXEL_PIPE_STAT_DUMP | (1 << 8),
+                end_va as u32,
+                (end_va >> 32) as u32,
+            ],
+        );
+        self.active_occlusion_queries -= 1;
+        if self.active_occlusion_queries == 0 {
+            self.g.reg(DB_COUNT_CONTROL, 0);
+        }
         Ok(self)
     }
 
@@ -2116,6 +2433,10 @@ impl RenderPassBuilder {
         if !self.in_render_pass {
             return Err("end_render_pass called without an active render pass");
         }
+        if self.active_occlusion_queries > 0 {
+            self.g.reg(DB_COUNT_CONTROL, 0);
+            self.active_occlusion_queries = 0;
+        }
         const CACHE_FLUSH_AND_INV_EVENT: u32 = 22;
         self.emit_db_flush_events();
         self.db_written_since_flush = false;
@@ -2138,6 +2459,40 @@ impl RenderPassBuilder {
     pub fn into_dwords(self) -> Result<Vec<u32>, &'static str> {
         Ok(self.finish()?.dw)
     }
+}
+
+/// Sum passed samples from a GFX12 occlusion query slot (16 RBs × 16 B interleaved:
+/// `begin` at `rb * 16 + 0`, `end` at `rb * 16 + 8`).
+///
+/// Each RB writes a 64-bit value with bit 63 as the hardware valid bit and bits
+/// `62:0` as the sample counter. Returns `None` if `raw.len() < 512`, if any RB
+/// has incomplete or non-zero invalid data (bit 63 clear), or if no RB has both
+/// valid bits set.
+pub fn sum_occlusion_slot(raw: &[u8]) -> Option<u64> {
+    if raw.len() < OCCLUSION_SLOT_BYTES as usize {
+        return None;
+    }
+    const VALID_BIT: u64 = 1u64 << 63;
+    const COUNT_MASK: u64 = VALID_BIT - 1;
+    let mut total = 0u64;
+    let mut any_valid = false;
+    for rb in 0..MAX_OCCLUSION_RBS {
+        let begin_off = rb * 16;
+        let end_off = begin_off + 8;
+        let start = u64::from_le_bytes(raw[begin_off..begin_off + 8].try_into().ok()?);
+        let end = u64::from_le_bytes(raw[end_off..end_off + 8].try_into().ok()?);
+        let start_valid = (start & VALID_BIT) != 0;
+        let end_valid = (end & VALID_BIT) != 0;
+        if start_valid && end_valid {
+            any_valid = true;
+            total = total.wrapping_add(end.wrapping_sub(start) & COUNT_MASK);
+        } else if start == 0 && end == 0 {
+            // Harvested / disabled RB slot left zero-initialized.
+        } else {
+            return None;
+        }
+    }
+    any_valid.then_some(total)
 }
 
 #[cfg(test)]
@@ -3119,5 +3474,352 @@ mod tests {
         let between = &pkts[draw0..draw1];
         assert!(between.contains(&(op::EVENT_WRITE, &[16 | (4 << 8)][..])));
         assert!(between.contains(&(op::EVENT_WRITE, &[42][..])));
+    }
+
+    #[test]
+    fn render_pass_write_timestamp_works_inside_and_outside_pass() {
+        let mut rp = RenderPassBuilder::new();
+        rp.write_timestamp(0x1000_0000).unwrap();
+        rp.begin_render_pass(&base_render_pass(64, 64))
+            .unwrap()
+            .write_timestamp(0x1000_0008)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        rp.write_timestamp(0x1000_0010).unwrap();
+
+        assert!(rp.write_timestamp(0).is_err());
+        assert!(rp.write_timestamp(0x1000_0004).is_err());
+
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        let ts_pkts: Vec<_> = pkts
+            .iter()
+            .filter(|(opc, _)| *opc == op::RELEASE_MEM)
+            .collect();
+        assert_eq!(ts_pkts.len(), 3);
+        for (_, body) in &ts_pkts {
+            assert_eq!(body.len(), 7);
+            assert_eq!(body[0], 0x28 | (5 << 8));
+            assert_eq!(body[1], 3 << 29);
+            assert_eq!(&body[4..7], &[0, 0, 0]);
+        }
+        assert_eq!(ts_pkts[0].1[2], 0x1000_0000);
+        assert_eq!(ts_pkts[1].1[2], 0x1000_0008);
+        assert_eq!(ts_pkts[2].1[2], 0x1000_0010);
+    }
+
+    #[test]
+    fn occlusion_queries_emit_gfx12_events_nest_cleanly_and_sum_with_wraparound() {
+        assert_eq!(OCCLUSION_HALF_BYTES, 256);
+        assert_eq!(OCCLUSION_SLOT_BYTES, 512);
+
+        let mut rp = RenderPassBuilder::new();
+        assert!(rp.begin_occlusion_query(0x3000_0000, true).is_err());
+        rp.begin_render_pass(&base_render_pass(64, 64))
+            .unwrap()
+            .set_pipeline(&base_pipeline())
+            .unwrap();
+
+        assert!(rp.end_occlusion_query(0x3000_0000).is_err());
+        assert!(rp.begin_occlusion_query(0, false).is_err());
+        assert!(rp.begin_occlusion_query(0x3000_0080, false).is_err());
+        assert!(rp
+            .begin_occlusion_query(u64::MAX - 255, false)
+            .is_err());
+
+        rp.begin_occlusion_query(0x1_0000_1000, false)
+            .unwrap()
+            .begin_occlusion_query(0x1_0000_2000, true)
+            .unwrap()
+            .draw(3, 1, 0, 0)
+            .unwrap()
+            .end_occlusion_query(0x1_0000_2000)
+            .unwrap()
+            .end_occlusion_query(0x1_0000_1000)
+            .unwrap();
+        assert!(rp.end_occlusion_query(0x1_0000_1000).is_err());
+        rp.end_render_pass().unwrap();
+
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        let expected_ctrl = (1 << 1) | (1 << 2) | (1 << 8) | (1 << 24) | (1 << 28);
+        let db_ctrl_writes: Vec<u32> = pkts
+            .iter()
+            .filter_map(|(opc, body)| {
+                if *opc == op::SET_CONTEXT_REG
+                    && body.len() == 2
+                    && body[0] == (DB_COUNT_CONTROL - CTX_BASE) / 4
+                {
+                    Some(body[1])
+                } else {
+                    None
+                }
+            })
+            .collect();
+        // begin_render_pass resets to 0, first begin enables, last end restores 0.
+        assert_eq!(db_ctrl_writes, vec![0, expected_ctrl, 0]);
+
+        let stat_cntl_events: Vec<&[u32]> = pkts
+            .iter()
+            .filter_map(|(opc, body)| {
+                if *opc == op::EVENT_WRITE && body.len() == 3 && body[0] == (56 | (1 << 8)) {
+                    Some(*body)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            stat_cntl_events,
+            vec![&[56 | (1 << 8), (2 << 9) | (0xffffu32 << 11), 0][..]]
+        );
+
+        let zpass_events: Vec<&[u32]> = pkts
+            .iter()
+            .filter_map(|(opc, body)| {
+                if *opc == op::EVENT_WRITE && body.len() == 3 && body[0] == (57 | (1 << 8)) {
+                    Some(*body)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(zpass_events.len(), 4);
+        assert_eq!(zpass_events[0], &[57 | (1 << 8), 0x0000_1000, 1][..]);
+        assert_eq!(zpass_events[1], &[57 | (1 << 8), 0x0000_2000, 1][..]);
+        assert_eq!(zpass_events[2], &[57 | (1 << 8), 0x0000_2008, 1][..]);
+        assert_eq!(zpass_events[3], &[57 | (1 << 8), 0x0000_1008, 1][..]);
+
+        // Test sum_occlusion_slot across 16 interleaved RBs + 63-bit wraparound + negative cases.
+        assert_eq!(sum_occlusion_slot(&[0u8; 511]), None);
+        assert_eq!(sum_occlusion_slot(&[0u8; 512]), None);
+
+        let valid_bit = 1u64 << 63;
+        let count_mask = valid_bit - 1;
+        let mut slot = [0u8; 512];
+        // Incomplete: begin valid, end missing.
+        slot[0..8].copy_from_slice(&(valid_bit | 100).to_le_bytes());
+        assert_eq!(sum_occlusion_slot(&slot), None);
+
+        // Non-zero without valid bit must fail.
+        slot[8..16].copy_from_slice(&200u64.to_le_bytes());
+        assert_eq!(sum_occlusion_slot(&slot), None);
+
+        // Populate all 16 RBs (interleaved +0/+8), including a 63-bit counter wraparound on RB 15.
+        for rb in 0..15usize {
+            let b = valid_bit | (1000 + rb as u64 * 10);
+            let e = valid_bit | (1000 + rb as u64 * 10 + (rb as u64 + 1));
+            slot[rb * 16..rb * 16 + 8].copy_from_slice(&b.to_le_bytes());
+            slot[rb * 16 + 8..rb * 16 + 16].copy_from_slice(&e.to_le_bytes());
+        }
+        // RB 15 wraps from (count_mask - 5) to 9 -> delta = 15.
+        slot[15 * 16..15 * 16 + 8].copy_from_slice(&(valid_bit | (count_mask - 5)).to_le_bytes());
+        slot[15 * 16 + 8..15 * 16 + 16].copy_from_slice(&(valid_bit | 9).to_le_bytes());
+        let expected_sum: u64 = (1..=15).sum::<u64>() + 15;
+        assert_eq!(sum_occlusion_slot(&slot), Some(expected_sum));
+
+        // Partial (harvested) GPU where only RB 0..4 are active and RB 4..16 are zero.
+        let mut partial = [0u8; 512];
+        for rb in 0..4usize {
+            partial[rb * 16..rb * 16 + 8].copy_from_slice(&(valid_bit | 50).to_le_bytes());
+            partial[rb * 16 + 8..rb * 16 + 16]
+                .copy_from_slice(&(valid_bit | (50 + 7)).to_le_bytes());
+        }
+        assert_eq!(sum_occlusion_slot(&partial), Some(28));
+    }
+
+    #[test]
+    fn draw_indirect_multi_and_draw_id_sgpr_encoding_and_bounds() {
+        let mut rp = RenderPassBuilder::new();
+        let mut desc = base_render_pass(128, 128);
+        desc.depth_stencil = Some(DepthStencilAttachment {
+            z_read_va: 0x3000_0000,
+            z_write_va: 0x3000_0000,
+            stencil_read_va: None,
+            stencil_write_va: None,
+            width: 128,
+            height: 128,
+            format: DepthStencilFormat::D32Sfloat,
+        });
+        rp.begin_render_pass(&desc).unwrap();
+
+        // Reject out-of-range or overlapping vs_draw_index_sgpr_offset.
+        let mut bad_pipe = base_pipeline();
+        bad_pipe.vs_draw_index_sgpr_offset = Some(16);
+        assert!(rp.set_pipeline(&bad_pipe).is_err());
+        bad_pipe.vs_base_vertex_sgpr_offset = Some(4);
+        bad_pipe.vs_draw_index_sgpr_offset = Some(4);
+        assert!(rp.set_pipeline(&bad_pipe).is_err());
+        bad_pipe.vs_draw_index_sgpr_offset = Some(5);
+        assert!(rp.set_pipeline(&bad_pipe).is_err());
+
+        // Consecutive 3-SGPR layout: [BaseVertex=4, BaseInstance=5, DrawIndex=6].
+        let mut pipe = base_pipeline();
+        pipe.vs_base_vertex_sgpr_offset = Some(4);
+        pipe.vs_draw_index_sgpr_offset = Some(6);
+        rp.set_pipeline(&pipe)
+            .unwrap()
+            .draw(3, 1, 10, 20)
+            .unwrap()
+            .draw_indexed(0x4000_0000, IndexType::U32, 36, 36, 1, 30)
+            .unwrap()
+            .draw_indirect_count(0x5000_0000, 0x5000_1000, 8, 16)
+            .unwrap()
+            .draw_indexed_indirect_count(
+                0x4000_0000,
+                IndexType::U16,
+                128,
+                0x6000_0000,
+                0x6000_1000,
+                4,
+                24,
+            )
+            .unwrap();
+
+        // Zero max_draw_count succeeds cleanly as a no-op after validation.
+        rp.draw_indirect_count(0x5000_0000, 0x5000_1000, 0, 16)
+            .unwrap()
+            .draw_indexed_indirect_count(
+                0x4000_0000,
+                IndexType::U32,
+                64,
+                0x6000_0000,
+                0x6000_1000,
+                0,
+                20,
+            )
+            .unwrap();
+
+        // Negative cases for indirect count draws.
+        assert!(rp.draw_indirect_count(0, 0x5000_1000, 4, 16).is_err());
+        assert!(rp.draw_indirect_count(0x5000_0002, 0x5000_1000, 4, 16).is_err());
+        assert!(rp.draw_indirect_count(0x5000_0000, 0, 4, 16).is_err());
+        assert!(rp.draw_indirect_count(0x5000_0000, 0x5000_1002, 4, 16).is_err());
+        assert!(rp.draw_indirect_count(0x5000_0000, 0x5000_1000, 65_537, 16).is_err());
+        assert!(rp.draw_indirect_count(0x5000_0000, 0x5000_1000, 1, 12).is_err());
+        assert!(rp.draw_indirect_count(0x5000_0000, 0x5000_1000, 4, 18).is_err());
+        assert!(rp.draw_indirect_count(0x5000_0000, 0x5000_1000, 4, 0x8000_0000).is_err());
+        assert!(rp
+            .draw_indexed_indirect_count(
+                0x4000_0000,
+                IndexType::U32,
+                64,
+                0x6000_0000,
+                0x6000_1000,
+                1,
+                16,
+            )
+            .is_err());
+        assert!(rp
+            .draw_indexed_indirect_count(
+                0x4000_0002,
+                IndexType::U32,
+                64,
+                0x6000_0000,
+                0x6000_1000,
+                1,
+                20,
+            )
+            .is_err());
+
+        // Switching pipeline after indirect count draw must emit DB flush (mark_db_draw).
+        let mut no_draw_id_pipe = base_pipeline();
+        no_draw_id_pipe.vs_base_vertex_sgpr_offset = Some(2);
+        rp.set_pipeline(&no_draw_id_pipe)
+            .unwrap()
+            .draw_indirect_count(0x7000_0000, 0x7000_1000, 2, 16)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        let gs0_sh = (SPI_SHADER_USER_DATA_GS_0 - SH_BASE) / 4;
+        // Direct draw writes [10, 20, 0] starting at GS_4.
+        assert!(pkts.contains(&(op::SET_SH_REG, &[gs0_sh + 4, 10, 20, 0][..])));
+        // Direct indexed draw writes [30, 0] starting at GS_5.
+        assert!(pkts.contains(&(op::SET_SH_REG, &[gs0_sh + 5, 30, 0][..])));
+
+        // DRAW_INDIRECT_MULTI with draw_id enabled.
+        assert!(pkts.contains(&(
+            op::DRAW_INDIRECT_MULTI,
+            &[
+                0,
+                gs0_sh + 4,
+                gs0_sh + 5,
+                (gs0_sh + 6) | (1 << 30) | (1 << 31),
+                8,
+                0x5000_1000,
+                0,
+                16,
+                2,
+            ][..]
+        )));
+        // DRAW_INDEX_INDIRECT_MULTI with draw_id enabled.
+        assert!(pkts.contains(&(
+            op::DRAW_INDEX_INDIRECT_MULTI,
+            &[
+                0,
+                gs0_sh + 4,
+                gs0_sh + 5,
+                (gs0_sh + 6) | (1 << 30) | (1 << 31),
+                4,
+                0x6000_1000,
+                0,
+                24,
+                0,
+            ][..]
+        )));
+        // DRAW_INDIRECT_MULTI without draw_id (COUNT_INDIRECT_ENABLE=1, DRAW_INDEX_ENABLE=0).
+        assert!(pkts.contains(&(
+            op::DRAW_INDIRECT_MULTI,
+            &[
+                0,
+                gs0_sh + 2,
+                gs0_sh + 3,
+                1 << 30,
+                2,
+                0x7000_1000,
+                0,
+                16,
+                2,
+            ][..]
+        )));
+    }
+
+    #[test]
+    fn unclosed_occlusion_query_restores_db_count_control_on_end_render_pass() {
+        let mut rp = RenderPassBuilder::new();
+        rp.begin_render_pass(&base_render_pass(64, 64))
+            .unwrap()
+            .set_pipeline(&base_pipeline())
+            .unwrap()
+            .begin_occlusion_query(0x1_0000_1000, false)
+            .unwrap()
+            .draw(3, 1, 0, 0)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+
+        assert_eq!(rp.active_occlusion_queries, 0);
+
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        let expected_ctrl = (1 << 1) | (1 << 2) | (1 << 8) | (1 << 24) | (1 << 28);
+        let db_ctrl_writes: Vec<u32> = pkts
+            .iter()
+            .filter_map(|(opc, body)| {
+                if *opc == op::SET_CONTEXT_REG
+                    && body.len() == 2
+                    && body[0] == (DB_COUNT_CONTROL - CTX_BASE) / 4
+                {
+                    Some(body[1])
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(db_ctrl_writes, vec![0, expected_ctrl, 0]);
     }
 }

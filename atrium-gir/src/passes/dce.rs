@@ -101,13 +101,17 @@ fn sweep(r: &mut Region, uses: &HashMap<ValueId, usize>) -> bool {
                     || matches!(
                         i.op,
                         Op::Load(..)
+                            | Op::LoadIndexed { .. }
                             | Op::Subgroup(..)
                             | Op::Deriv(..)
                             | Op::ImageSample { .. }
                             | Op::ImageSampleBias { .. }
                             | Op::ImageSampleLod { .. }
                             | Op::ImageSampleDref { .. }
+                            | Op::ImageSampleIndexed { .. }
                             | Op::ImageLoad { .. }
+                            | Op::ImageLoadIndexed { .. }
+                            | Op::ImageQuerySizeIndexed { .. }
                             | Op::RayQueryGet { .. }
                     ))
                     && i.result.map_or(false, |v| !used(&v))
@@ -200,13 +204,17 @@ fn mark(r: &Region, live: &mut std::collections::HashSet<ValueId>, ifs: &mut Vec
                     || matches!(
                         op,
                         Op::Load(..)
+                            | Op::LoadIndexed { .. }
                             | Op::Subgroup(..)
                             | Op::Deriv(..)
                             | Op::ImageSample { .. }
                             | Op::ImageSampleBias { .. }
                             | Op::ImageSampleLod { .. }
                             | Op::ImageSampleDref { .. }
+                            | Op::ImageSampleIndexed { .. }
                             | Op::ImageLoad { .. }
+                            | Op::ImageLoadIndexed { .. }
+                            | Op::ImageQuerySizeIndexed { .. }
                             | Op::RayQueryGet { .. }
                     ) => {
                     if i.result.is_some_and(|v| live.contains(&v)) {

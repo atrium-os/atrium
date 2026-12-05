@@ -405,3 +405,287 @@ fn bda_and_rt_payloads_roundtrip() {
     };
     assert_eq!(roundtrip(&img_view_destroy), img_view_destroy);
 }
+
+#[test]
+fn wave6_capability_bits_and_query_pool_payloads_roundtrip() {
+    assert_eq!(HandshakeResponse::CAPS_DESCRIPTOR_INDEXING, 1 << 16);
+    assert_eq!(HandshakeResponse::CAPS_GPU_QUERIES, 1 << 17);
+    assert_eq!(HandshakeResponse::CAPS_DRAW_INDIRECT_COUNT, 1 << 18);
+
+    let hs = HandshakeResponse {
+        protocol_version: 1,
+        backend: BackendId::new(GpuVendor::Amd, 0x1201),
+        caps: HandshakeResponse::CAPS_DESCRIPTOR_INDEXING
+            | HandshakeResponse::CAPS_GPU_QUERIES
+            | HandshakeResponse::CAPS_DRAW_INDIRECT_COUNT,
+        max_frame_bytes: 1 << 20,
+        max_fences_inflight: 32,
+    };
+    let hs_back: HandshakeResponse = roundtrip(&hs);
+    assert_eq!(hs_back.caps, hs.caps);
+
+    assert_eq!(QueryType::Occlusion as u8, 0);
+    assert_eq!(QueryType::Timestamp as u8, 1);
+    assert_eq!(MAX_QUERY_POOL_COUNT, 4096);
+
+    let pool_id = ResourceId::new(IdNamespace::IcdRuntime, 0x80);
+    let create_occ = QueryPoolCreatePayload {
+        pool_id,
+        query_type: QueryType::Occlusion,
+        query_count: 16,
+    };
+    assert_eq!(roundtrip(&create_occ), create_occ);
+
+    let create_ts = QueryPoolCreatePayload {
+        pool_id: ResourceId::new(IdNamespace::IcdRuntime, 0x81),
+        query_type: QueryType::Timestamp,
+        query_count: MAX_QUERY_POOL_COUNT,
+    };
+    assert_eq!(roundtrip(&create_ts), create_ts);
+
+    let destroy = QueryPoolDestroyPayload { pool_id };
+    assert_eq!(roundtrip(&destroy), destroy);
+
+    let reset = QueryPoolResetPayload {
+        pool_id,
+        first_query: 2,
+        query_count: 6,
+    };
+    assert_eq!(roundtrip(&reset), reset);
+
+    let results_req = QueryPoolResultsPayload {
+        pool_id,
+        first_query: 0,
+        query_count: 4,
+        flags: 0x05,
+    };
+    assert_eq!(roundtrip(&results_req), results_req);
+
+    let results_ready = QueryPoolResultsResponse {
+        ready: true,
+        values: vec![10, 20, 30, 40],
+        availability: vec![1, 1, 1, 1],
+    };
+    assert_eq!(roundtrip(&results_ready), results_ready);
+
+    let results_pending = QueryPoolResultsResponse {
+        ready: false,
+        values: vec![0, 0],
+        availability: vec![1, 0],
+    };
+    assert_eq!(roundtrip(&results_pending), results_pending);
+}
+
+#[test]
+fn wave6_frame_ops_roundtrip_and_wire_layouts() {
+    use aqueduct_gpu::{
+        BeginQueryCmd, BindDescriptorArrayCmd, CopyQueryPoolResultsCmd, DescriptorWrite,
+        DrawIndexedIndirectCountCmd, DrawIndirectCountCmd, EndQueryCmd, FrameBuilder,
+        FrameDecoder, FrameOp, ResetQueryPoolCmd, WriteTimestampCmd,
+    };
+
+    assert_eq!(FrameOp::try_from(0x0070), Ok(FrameOp::PipelineBarrier));
+    assert_eq!(FrameOp::try_from(0x0024), Ok(FrameOp::BindDescriptorArray));
+    assert_eq!(FrameOp::try_from(0x0044), Ok(FrameOp::DrawIndirectCount));
+    assert_eq!(FrameOp::try_from(0x0045), Ok(FrameOp::DrawIndexedIndirectCount));
+    assert_eq!(FrameOp::try_from(0x00B0), Ok(FrameOp::ResetQueryPool));
+    assert_eq!(FrameOp::try_from(0x00B1), Ok(FrameOp::WriteTimestamp));
+    assert_eq!(FrameOp::try_from(0x00B2), Ok(FrameOp::BeginQuery));
+    assert_eq!(FrameOp::try_from(0x00B3), Ok(FrameOp::EndQuery));
+    assert_eq!(FrameOp::try_from(0x00B4), Ok(FrameOp::CopyQueryPoolResults));
+
+    let reset_cmd = ResetQueryPoolCmd { pool_id: 11, first_query: 2, query_count: 8 };
+    let ts_cmd = WriteTimestampCmd { pool_id: 12, query: 3, stage: 0x2000 };
+    let begin_cmd = BeginQueryCmd { pool_id: 11, query: 2, flags: 1 };
+    let end_cmd = EndQueryCmd { pool_id: 11, query: 2 };
+    let copy_cmd = CopyQueryPoolResultsCmd {
+        pool_id: 11,
+        first_query: 0,
+        query_count: 4,
+        dst_buffer_id: 77,
+        dst_offset: 256,
+        stride: 16,
+        flags: 0x03,
+    };
+    let draw_ic = DrawIndirectCountCmd {
+        buffer_id: 50,
+        offset: 0x100,
+        count_buffer_id: 51,
+        count_offset: 0x40,
+        max_draw_count: 64,
+        stride: 16,
+    };
+    let draw_iic = DrawIndexedIndirectCountCmd {
+        buffer_id: 52,
+        offset: 0x200,
+        count_buffer_id: 53,
+        count_offset: 0x80,
+        max_draw_count: 128,
+        stride: 20,
+    };
+    let bind_arr = BindDescriptorArrayCmd {
+        set: 1,
+        binding: 3,
+        first_array_element: 4,
+        entries: vec![
+            DescriptorWrite::sampled_image(3, 100),
+            DescriptorWrite::combined_image_sampler(3, 101, 200),
+            DescriptorWrite::storage_buffer(3, 300, 64, 1024),
+        ],
+    };
+
+    assert_eq!(reset_cmd.to_bytes().len(), 12);
+    assert_eq!(ts_cmd.to_bytes().len(), 12);
+    assert_eq!(begin_cmd.to_bytes().len(), 12);
+    assert_eq!(end_cmd.to_bytes().len(), 8);
+    assert_eq!(copy_cmd.to_bytes().len(), 36);
+    assert_eq!(draw_ic.to_bytes().len(), 32);
+    assert_eq!(draw_iic.to_bytes().len(), 32);
+    assert_eq!(bind_arr.to_bytes().len(), 16 + 3 * DescriptorWrite::SIZE);
+
+    let mut fb = FrameBuilder::new(4096);
+    fb.push_reset_query_pool(reset_cmd).unwrap();
+    fb.push_write_timestamp(ts_cmd).unwrap();
+    fb.push_begin_query(begin_cmd).unwrap();
+    fb.push_end_query(end_cmd).unwrap();
+    fb.push_copy_query_pool_results(copy_cmd).unwrap();
+    fb.push_draw_indirect_count(draw_ic).unwrap();
+    fb.push_draw_indexed_indirect_count(draw_iic).unwrap();
+    fb.push_bind_descriptor_array(&bind_arr).unwrap();
+
+    let buf = fb.into_buf();
+    let mut dec = FrameDecoder::new(&buf);
+
+    let (op, body) = dec.next().unwrap().unwrap();
+    assert_eq!(op, FrameOp::ResetQueryPool);
+    assert_eq!(ResetQueryPoolCmd::from_bytes(body).unwrap(), reset_cmd);
+
+    let (op, body) = dec.next().unwrap().unwrap();
+    assert_eq!(op, FrameOp::WriteTimestamp);
+    assert_eq!(WriteTimestampCmd::from_bytes(body).unwrap(), ts_cmd);
+
+    let (op, body) = dec.next().unwrap().unwrap();
+    assert_eq!(op, FrameOp::BeginQuery);
+    assert_eq!(BeginQueryCmd::from_bytes(body).unwrap(), begin_cmd);
+
+    let (op, body) = dec.next().unwrap().unwrap();
+    assert_eq!(op, FrameOp::EndQuery);
+    assert_eq!(EndQueryCmd::from_bytes(body).unwrap(), end_cmd);
+
+    let (op, body) = dec.next().unwrap().unwrap();
+    assert_eq!(op, FrameOp::CopyQueryPoolResults);
+    assert_eq!(CopyQueryPoolResultsCmd::from_bytes(body).unwrap(), copy_cmd);
+
+    let (op, body) = dec.next().unwrap().unwrap();
+    assert_eq!(op, FrameOp::DrawIndirectCount);
+    assert_eq!(DrawIndirectCountCmd::from_bytes(body).unwrap(), draw_ic);
+
+    let (op, body) = dec.next().unwrap().unwrap();
+    assert_eq!(op, FrameOp::DrawIndexedIndirectCount);
+    assert_eq!(DrawIndexedIndirectCountCmd::from_bytes(body).unwrap(), draw_iic);
+
+    let (op, body) = dec.next().unwrap().unwrap();
+    assert_eq!(op, FrameOp::BindDescriptorArray);
+    assert_eq!(BindDescriptorArrayCmd::from_bytes(body).unwrap(), bind_arr);
+
+    assert!(dec.next().unwrap().is_none());
+}
+
+#[test]
+fn wave6_hostile_truncated_and_overflow_wire_decode() {
+    use aqueduct_gpu::{
+        BeginQueryCmd, BindDescriptorArrayCmd, CopyQueryPoolResultsCmd, DescriptorWrite,
+        DrawIndexedIndirectCountCmd, DrawIndirectCountCmd, EndQueryCmd, FrameBodyError,
+        FrameBuilder, FrameDecodeError, FrameOp, ResetQueryPoolCmd, WriteTimestampCmd,
+        MAX_DESCRIPTOR_ARRAY_WRITES,
+    };
+
+    // Unknown opcodes must fail TryFrom.
+    assert_eq!(FrameOp::try_from(0x00B5), Err(0x00B5));
+    assert_eq!(FrameOp::try_from(0x0025), Err(0x0025));
+
+    // Truncated and oversized fixed-size bodies must return WrongLength.
+    assert!(matches!(
+        ResetQueryPoolCmd::from_bytes(&[0u8; 11]),
+        Err(FrameBodyError::WrongLength { op: "ResetQueryPool", expected: 12, got: 11 })
+    ));
+    assert!(matches!(
+        ResetQueryPoolCmd::from_bytes(&[0u8; 13]),
+        Err(FrameBodyError::WrongLength { op: "ResetQueryPool", expected: 12, got: 13 })
+    ));
+    assert!(matches!(
+        WriteTimestampCmd::from_bytes(&[0u8; 8]),
+        Err(FrameBodyError::WrongLength { op: "WriteTimestamp", expected: 12, got: 8 })
+    ));
+    assert!(matches!(
+        BeginQueryCmd::from_bytes(&[0u8; 10]),
+        Err(FrameBodyError::WrongLength { op: "BeginQuery", expected: 12, got: 10 })
+    ));
+    assert!(matches!(
+        EndQueryCmd::from_bytes(&[0u8; 4]),
+        Err(FrameBodyError::WrongLength { op: "EndQuery", expected: 8, got: 4 })
+    ));
+    assert!(matches!(
+        EndQueryCmd::from_bytes(&[0u8; 12]),
+        Err(FrameBodyError::WrongLength { op: "EndQuery", expected: 8, got: 12 })
+    ));
+    assert!(matches!(
+        CopyQueryPoolResultsCmd::from_bytes(&[0u8; 35]),
+        Err(FrameBodyError::WrongLength { op: "CopyQueryPoolResults", expected: 36, got: 35 })
+    ));
+    assert!(matches!(
+        DrawIndirectCountCmd::from_bytes(&[0u8; 31]),
+        Err(FrameBodyError::WrongLength { op: "DrawIndirectCount", expected: 32, got: 31 })
+    ));
+    assert!(matches!(
+        DrawIndexedIndirectCountCmd::from_bytes(&[0u8; 33]),
+        Err(FrameBodyError::WrongLength { op: "DrawIndexedIndirectCount", expected: 32, got: 33 })
+    ));
+
+    // BindDescriptorArray truncated header.
+    assert!(matches!(
+        BindDescriptorArrayCmd::from_bytes(&[0u8; 15]),
+        Err(FrameBodyError::WrongLength { op: "BindDescriptorArray", expected: 16, got: 15 })
+    ));
+
+    // BindDescriptorArray exceeding MAX_DESCRIPTOR_ARRAY_WRITES.
+    let mut over_count = [0u8; 16];
+    over_count[12..16].copy_from_slice(&((MAX_DESCRIPTOR_ARRAY_WRITES as u32) + 1).to_le_bytes());
+    assert!(matches!(
+        BindDescriptorArrayCmd::from_bytes(&over_count),
+        Err(FrameBodyError::CountTooLarge {
+            op: "BindDescriptorArray",
+            count: 1025,
+            max: 1024,
+        })
+    ));
+
+    // BindDescriptorArray hostile u32::MAX count (overflow guard).
+    let mut max_count = [0u8; 16];
+    max_count[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        BindDescriptorArrayCmd::from_bytes(&max_count),
+        Err(FrameBodyError::CountTooLarge { op: "BindDescriptorArray", max: 1024, .. })
+    ));
+
+    // BindDescriptorArray declared count=2 but only 1 entry in payload.
+    let mut mismatch = vec![0u8; 16 + DescriptorWrite::SIZE];
+    mismatch[12..16].copy_from_slice(&2u32.to_le_bytes());
+    assert!(matches!(
+        BindDescriptorArrayCmd::from_bytes(&mismatch),
+        Err(FrameBodyError::WrongLength { op: "BindDescriptorArray", expected: 88, got: 52 })
+    ));
+
+    // FrameBuilder rejects oversized descriptor array writes upfront.
+    let too_many = BindDescriptorArrayCmd {
+        set: 0,
+        binding: 0,
+        first_array_element: 0,
+        entries: vec![DescriptorWrite::default(); MAX_DESCRIPTOR_ARRAY_WRITES + 1],
+    };
+    let mut fb = FrameBuilder::new(1 << 20);
+    assert!(matches!(
+        fb.push_bind_descriptor_array(&too_many),
+        Err(FrameDecodeError::InvalidLength { .. })
+    ));
+}

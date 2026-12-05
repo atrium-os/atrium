@@ -252,6 +252,68 @@ pub enum AtomicOp {
     Exchange,
 }
 
+/// Kind of descriptor held in a descriptor array binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum DescriptorArrayKind {
+    /// Storage or uniform buffer descriptor array (element stride 8B VA).
+    Buffer,
+    /// Storage image descriptor array (`SQ_IMG_RSRC`, element stride 32B).
+    StorageImage,
+    /// Combined image + sampler descriptor array (`SQ_IMG_RSRC` + `SQ_IMG_SAMP`, 48B).
+    CombinedImageSampler,
+    /// Sampled-only image descriptor array (`SQ_IMG_RSRC`, 32B).
+    SampledImage,
+    /// Sampler descriptor array (`SQ_IMG_SAMP`, 16B).
+    Sampler,
+}
+
+/// Declaration of a descriptor array binding on [`Function`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DescriptorArrayDecl {
+    /// Descriptor set.
+    pub set: u32,
+    /// Binding index within the set.
+    pub binding: u32,
+    /// Descriptor kind.
+    pub kind: DescriptorArrayKind,
+    /// Known upper bound for sized arrays (`OpTypeArray`), `None` for runtime arrays.
+    pub max_count: Option<u32>,
+}
+
+/// Source of a descriptor in an indexed image sample operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DescriptorSource {
+    /// Scalar (non-indexed) descriptor binding `(set, binding)`.
+    Scalar(u32, u32),
+    /// Descriptor indexed from a descriptor array binding.
+    Array {
+        /// Descriptor set.
+        set: u32,
+        /// Binding index within the set.
+        binding: u32,
+        /// Element index (`i32` / `u32`).
+        index: ValueId,
+        /// True when dynamically non-uniform across lanes.
+        non_uniform: bool,
+    },
+}
+
+impl DescriptorSource {
+    fn index_id(&self) -> Option<ValueId> {
+        match self {
+            DescriptorSource::Scalar(..) => None,
+            DescriptorSource::Array { index, .. } => Some(*index),
+        }
+    }
+
+    fn index_id_mut(&mut self) -> Option<&mut ValueId> {
+        match self {
+            DescriptorSource::Scalar(..) => None,
+            DescriptorSource::Array { index, .. } => Some(index),
+        }
+    }
+}
+
 /// Texture dimensionality for image sampling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ImageDim {
@@ -300,6 +362,8 @@ pub enum Builtin {
     BaseVertex,
     /// `gl_BaseInstance` (`i32`, vertex stage).
     BaseInstance,
+    /// `gl_DrawIndex` (`i32`, vertex stage).
+    DrawIndex,
     /// `gl_FragCoord` (`vec4<f32>`, fragment stage): window x, y, depth
     /// z and 1/w.
     FragCoord,
@@ -785,6 +849,128 @@ pub enum Op {
         /// Callable data slot id.
         callable_data: u32,
     },
+    /// Indexed buffer load (`(set, binding, array_index, offset) -> val`).
+    LoadIndexed {
+        /// Descriptor set.
+        set: u32,
+        /// Binding index.
+        binding: u32,
+        /// Descriptor array index (`i32`).
+        array_index: ValueId,
+        /// True when `NonUniform` across subgroup lanes.
+        non_uniform: bool,
+        /// Byte offset within the selected buffer (`i32`).
+        offset: ValueId,
+    },
+    /// Indexed buffer store (`(set, binding, array_index, offset, val)`).
+    StoreIndexed {
+        /// Descriptor set.
+        set: u32,
+        /// Binding index.
+        binding: u32,
+        /// Descriptor array index (`i32`).
+        array_index: ValueId,
+        /// True when `NonUniform` across subgroup lanes.
+        non_uniform: bool,
+        /// Byte offset within the selected buffer (`i32`).
+        offset: ValueId,
+        /// Value to store.
+        val: ValueId,
+    },
+    /// Indexed buffer atomic RMW (`(op, set, binding, array_index, offset, val) -> old`).
+    AtomicIndexed {
+        /// Atomic operation.
+        op: AtomicOp,
+        /// Descriptor set.
+        set: u32,
+        /// Binding index.
+        binding: u32,
+        /// Descriptor array index (`i32`).
+        array_index: ValueId,
+        /// True when `NonUniform` across subgroup lanes.
+        non_uniform: bool,
+        /// Byte offset within the selected buffer (`i32`).
+        offset: ValueId,
+        /// Operand value (`i32`).
+        val: ValueId,
+    },
+    /// Indexed buffer atomic compare-exchange (`(set, binding, array_index, offset, expected, desired) -> old`).
+    AtomicCompareExchangeIndexed {
+        /// Descriptor set.
+        set: u32,
+        /// Binding index.
+        binding: u32,
+        /// Descriptor array index (`i32`).
+        array_index: ValueId,
+        /// True when `NonUniform` across subgroup lanes.
+        non_uniform: bool,
+        /// Byte offset within the selected buffer (`i32`).
+        offset: ValueId,
+        /// Expected old value (`i32`).
+        expected: ValueId,
+        /// Desired new value (`i32`).
+        desired: ValueId,
+    },
+    /// Indexed texture sample (combined image+sampler array, or separate image/sampler arrays).
+    ImageSampleIndexed {
+        /// Image descriptor source (`CombinedImageSampler` when `sampler` is `None`, or `SampledImage`/`Scalar`).
+        image: DescriptorSource,
+        /// Sampler descriptor source (`None` for combined image-sampler arrays).
+        sampler: Option<DescriptorSource>,
+        /// Normalized coordinate (`f32` / `vec2<f32>` / `vec3<f32>`).
+        coord: ValueId,
+        /// Optional LOD bias (`f32`).
+        bias: Option<ValueId>,
+        /// Optional explicit mip level (`f32`).
+        lod: Option<ValueId>,
+        /// Optional depth reference (`f32`).
+        dref: Option<ValueId>,
+        /// Texture dimensionality.
+        dim: ImageDim,
+    },
+    /// Unfiltered texel load from a storage/sampled image array.
+    ImageLoadIndexed {
+        /// Descriptor set.
+        set: u32,
+        /// Binding index.
+        binding: u32,
+        /// Descriptor array index (`i32`).
+        array_index: ValueId,
+        /// True when `NonUniform` across subgroup lanes.
+        non_uniform: bool,
+        /// Integer texel coordinate (`vec2<i32>` / `vec3<i32>`).
+        coord: ValueId,
+        /// Optional mip level (`i32`).
+        lod: Option<ValueId>,
+    },
+    /// Storage image store into an image array.
+    ImageStoreIndexed {
+        /// Descriptor set.
+        set: u32,
+        /// Binding index.
+        binding: u32,
+        /// Descriptor array index (`i32`).
+        array_index: ValueId,
+        /// True when `NonUniform` across subgroup lanes.
+        non_uniform: bool,
+        /// Integer texel coordinate (`vec2<i32>` / `vec3<i32>`).
+        coord: ValueId,
+        /// Texel value (`vec4`).
+        texel: ValueId,
+    },
+    /// Query image dimensions from an image array.
+    ImageQuerySizeIndexed {
+        /// Descriptor set.
+        set: u32,
+        /// Binding index.
+        binding: u32,
+        /// Descriptor array index (`i32`).
+        array_index: ValueId,
+        /// True when `NonUniform` across subgroup lanes.
+        non_uniform: bool,
+        /// Optional mip level (`i32`).
+        lod: Option<ValueId>,
+    },
 }
 
 impl Op {
@@ -852,6 +1038,37 @@ impl Op {
             Op::TraceRay { ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max, .. } => {
                 vec![*ray_flags, *cull_mask, *sbt_offset, *sbt_stride, *miss_index, *origin, *t_min, *direction, *t_max]
             }
+            Op::LoadIndexed { array_index, offset, .. } => vec![*array_index, *offset],
+            Op::StoreIndexed { array_index, offset, val, .. } => vec![*array_index, *offset, *val],
+            Op::AtomicIndexed { array_index, offset, val, .. } => vec![*array_index, *offset, *val],
+            Op::AtomicCompareExchangeIndexed { array_index, offset, expected, desired, .. } => {
+                vec![*array_index, *offset, *expected, *desired]
+            }
+            Op::ImageSampleIndexed { image, sampler, coord, bias, lod, dref, .. } => {
+                let mut v = vec![];
+                if let Some(idx) = image.index_id() {
+                    v.push(idx);
+                }
+                if let Some(s) = sampler.as_ref().and_then(DescriptorSource::index_id) {
+                    v.push(s);
+                }
+                v.push(*coord);
+                v.extend(bias);
+                v.extend(lod);
+                v.extend(dref);
+                v
+            }
+            Op::ImageLoadIndexed { array_index, coord, lod, .. } => {
+                let mut v = vec![*array_index, *coord];
+                v.extend(lod);
+                v
+            }
+            Op::ImageStoreIndexed { array_index, coord, texel, .. } => vec![*array_index, *coord, *texel],
+            Op::ImageQuerySizeIndexed { array_index, lod, .. } => {
+                let mut v = vec![*array_index];
+                v.extend(lod);
+                v
+            }
             Op::Construct(v) | Op::Yield(v) | Op::Continue(v) | Op::Break(v) | Op::Subgroup(_, v) | Op::Export(v) => v.clone(),
         }
     }
@@ -907,6 +1124,37 @@ impl Op {
             }
             Op::TraceRay { ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max, .. } => {
                 vec![ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max]
+            }
+            Op::LoadIndexed { array_index, offset, .. } => vec![array_index, offset],
+            Op::StoreIndexed { array_index, offset, val, .. } => vec![array_index, offset, val],
+            Op::AtomicIndexed { array_index, offset, val, .. } => vec![array_index, offset, val],
+            Op::AtomicCompareExchangeIndexed { array_index, offset, expected, desired, .. } => {
+                vec![array_index, offset, expected, desired]
+            }
+            Op::ImageSampleIndexed { image, sampler, coord, bias, lod, dref, .. } => {
+                let mut v = vec![];
+                if let Some(idx) = image.index_id_mut() {
+                    v.push(idx);
+                }
+                if let Some(s) = sampler.as_mut().and_then(DescriptorSource::index_id_mut) {
+                    v.push(s);
+                }
+                v.push(coord);
+                v.extend(bias.iter_mut());
+                v.extend(lod.iter_mut());
+                v.extend(dref.iter_mut());
+                v
+            }
+            Op::ImageLoadIndexed { array_index, coord, lod, .. } => {
+                let mut v = vec![array_index, coord];
+                v.extend(lod.iter_mut());
+                v
+            }
+            Op::ImageStoreIndexed { array_index, coord, texel, .. } => vec![array_index, coord, texel],
+            Op::ImageQuerySizeIndexed { array_index, lod, .. } => {
+                let mut v = vec![array_index];
+                v.extend(lod.iter_mut());
+                v
             }
             Op::Construct(v) | Op::Yield(v) | Op::Continue(v) | Op::Break(v) | Op::Subgroup(_, v) | Op::Export(v) => v.iter_mut().collect(),
         }
@@ -1005,6 +1253,8 @@ pub struct Function {
     pub buffers: Vec<(u32, u32)>,
     /// Size of the push-constant block in bytes (0 if none).
     pub push_bytes: u32,
+    /// Descriptor array bindings declared by this function.
+    pub descriptor_arrays: Vec<DescriptorArrayDecl>,
     /// The body.
     pub body: Region,
 }
@@ -1072,6 +1322,14 @@ fn collect_region_bindings(
                 }
                 Op::RayQueryInitialize { accel, .. } | Op::TraceRay { accel, .. } => {
                     accels.push(*accel);
+                }
+                Op::ImageSampleIndexed { image, sampler, .. } => {
+                    if let DescriptorSource::Scalar(s, b) = image {
+                        images.push((*s, *b));
+                    }
+                    if let Some(DescriptorSource::Scalar(s, b)) = sampler {
+                        samplers.push((*s, *b));
+                    }
                 }
                 _ => {}
             },
@@ -1171,6 +1429,30 @@ impl Function {
                         Op::IgnoreIntersection => "ignore_isect".into(),
                         Op::TerminateRay => "terminate_ray".into(),
                         Op::ExecuteCallable { sbt_index, callable_data } => format!("exec_callable {sbt_index} data={callable_data}"),
+                        Op::LoadIndexed { set, binding, array_index, non_uniform, offset } => {
+                            format!("load_idx ({set}, {binding})[{array_index} nu={non_uniform}] + {offset}")
+                        }
+                        Op::StoreIndexed { set, binding, array_index, non_uniform, offset, val } => {
+                            format!("store_idx ({set}, {binding})[{array_index} nu={non_uniform}] + {offset}, {val}")
+                        }
+                        Op::AtomicIndexed { op, set, binding, array_index, non_uniform, offset, val } => {
+                            format!("atomic_idx.{op:?} ({set}, {binding})[{array_index} nu={non_uniform}] + {offset}, {val}")
+                        }
+                        Op::AtomicCompareExchangeIndexed { set, binding, array_index, non_uniform, offset, expected, desired } => {
+                            format!("atomic_idx.cmpxchg ({set}, {binding})[{array_index} nu={non_uniform}] + {offset}, {expected}, {desired}")
+                        }
+                        Op::ImageSampleIndexed { image, sampler, coord, bias, lod, dref, dim } => {
+                            format!("image_sample_idx.{dim:?} {image:?} {sampler:?} {coord} bias={bias:?} lod={lod:?} dref={dref:?}")
+                        }
+                        Op::ImageLoadIndexed { set, binding, array_index, non_uniform, coord, lod } => {
+                            format!("image_load_idx ({set}, {binding})[{array_index} nu={non_uniform}] {coord} lod={lod:?}")
+                        }
+                        Op::ImageStoreIndexed { set, binding, array_index, non_uniform, coord, texel } => {
+                            format!("image_store_idx ({set}, {binding})[{array_index} nu={non_uniform}] {coord}, {texel}")
+                        }
+                        Op::ImageQuerySizeIndexed { set, binding, array_index, non_uniform, lod } => {
+                            format!("image_query_size_idx ({set}, {binding})[{array_index} nu={non_uniform}] lod={lod:?}")
+                        }
                     };
                     out.push_str(&body);
                     out.push('\n');

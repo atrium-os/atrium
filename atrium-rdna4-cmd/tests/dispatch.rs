@@ -129,3 +129,30 @@ fn regression_scratch_wave_bytes_checked() {
     assert!(atrium_rdna4_cmd::Scratch::try_wave_bytes(u32::MAX, 32).is_err());
     assert_eq!(atrium_rdna4_cmd::Scratch::try_wave_bytes(2, 32), Ok(256));
 }
+
+#[test]
+fn write_timestamp_emits_verified_7_dword_gfx12_release_mem_and_validates() {
+    let mut b = Blob::compute();
+    b.write_timestamp(0x1_2345_6780, false).unwrap();
+    assert_eq!(b.dw.len(), 8);
+    assert_eq!(b.dw[0], b.header(op::RELEASE_MEM, 7));
+    assert_eq!(b.dw[1], 0x28 | (5 << 8)); // BOTTOM_OF_PIPE_TS, EVENT_INDEX=5
+    assert_eq!(b.dw[2], 3 << 29); // DATA_SEL=3 (GPU clock), INT_SEL=0 (none), DST_SEL=0
+    assert_eq!(b.dw[3], 0x2345_6780);
+    assert_eq!(b.dw[4], 0x1);
+    assert_eq!(&b.dw[5..8], &[0, 0, 0]);
+
+    let mut bf = Blob::default();
+    bf.write_timestamp(0x2000_0000, true).unwrap();
+    assert_eq!(bf.dw[0], bf.header(op::RELEASE_MEM, 7));
+    assert_eq!(
+        bf.dw[1],
+        (1 << 20) | (1 << 21) | (1 << 22) | (3 << 25) | (5 << 8) | 0x14
+    );
+    assert_eq!(bf.dw[2], 3 << 29);
+
+    assert!(bf.write_timestamp(0, false).is_err());
+    assert!(bf.write_timestamp(0x1004, false).is_err());
+    assert!(bf.write_timestamp(1 << 48, false).is_err());
+    assert!(bf.write_timestamp((1 << 48) - 4, false).is_err());
+}

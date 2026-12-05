@@ -698,6 +698,81 @@ pub enum Op {
         /// SPIR-V `Binding` decoration value.
         binding: u32,
     },
+    /// A descriptor-array handle produced by `OpLoad` on an `OpAccessChain`
+    /// into a descriptor array (`OpTypeArray` / `OpTypeRuntimeArray`) of
+    /// images, samplers, or combined sampled images.
+    ImageHandleIndexed {
+        /// SPIR-V `DescriptorSet` decoration value.
+        set: u32,
+        /// SPIR-V `Binding` decoration value.
+        binding: u32,
+        /// Dynamic or constant element index (`i32` / `u32`).
+        array_index: Value,
+        /// True if the index, access chain, or loaded handle carries `NonUniform`.
+        non_uniform: bool,
+    },
+    /// Load from an indexed buffer descriptor array.
+    LoadIndexed {
+        /// SPIR-V `DescriptorSet` decoration value.
+        set: u32,
+        /// SPIR-V `Binding` decoration value.
+        binding: u32,
+        /// Element index into the buffer array (`i32` / `u32`).
+        array_index: Value,
+        /// True if the index, access chain, or loaded value carries `NonUniform`.
+        non_uniform: bool,
+        /// Byte offset within the selected buffer (`i32` / `u32`).
+        offset: Value,
+    },
+    /// Store to an indexed buffer descriptor array.
+    StoreIndexed {
+        /// SPIR-V `DescriptorSet` decoration value.
+        set: u32,
+        /// SPIR-V `Binding` decoration value.
+        binding: u32,
+        /// Element index into the buffer array (`i32` / `u32`).
+        array_index: Value,
+        /// True if the index or access chain carries `NonUniform`.
+        non_uniform: bool,
+        /// Byte offset within the selected buffer (`i32` / `u32`).
+        offset: Value,
+        /// Value to store.
+        value: Value,
+    },
+    /// Atomic RMW on a 32-bit word inside an indexed buffer descriptor array.
+    AtomicIndexed {
+        /// Atomic operation.
+        op: IndexedAtomicOp,
+        /// SPIR-V `DescriptorSet` decoration value.
+        set: u32,
+        /// SPIR-V `Binding` decoration value.
+        binding: u32,
+        /// Element index into the buffer array (`i32` / `u32`).
+        array_index: Value,
+        /// True if the index or access chain carries `NonUniform`.
+        non_uniform: bool,
+        /// Byte offset within the selected buffer (`i32` / `u32`).
+        offset: Value,
+        /// Operand value (`i32` / `u32`).
+        value: Value,
+    },
+    /// Atomic compare-exchange on a 32-bit word inside an indexed buffer descriptor array.
+    AtomicCompareExchangeIndexed {
+        /// SPIR-V `DescriptorSet` decoration value.
+        set: u32,
+        /// SPIR-V `Binding` decoration value.
+        binding: u32,
+        /// Element index into the buffer array (`i32` / `u32`).
+        array_index: Value,
+        /// True if the index or access chain carries `NonUniform`.
+        non_uniform: bool,
+        /// Byte offset within the selected buffer (`i32` / `u32`).
+        offset: Value,
+        /// Value to compare against (`i32` / `u32`).
+        expected: Value,
+        /// Value to write if comparison succeeds (`i32` / `u32`).
+        desired: Value,
+    },
     /// Combine an image binding and a sampler binding into
     /// a sampled-image value (SPIR-V `OpSampledImage`).
     /// Both operands are descriptor references — produced
@@ -1095,6 +1170,58 @@ pub enum Op {
     },
 }
 
+/// Atomic operation for [`Op::AtomicIndexed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexedAtomicOp {
+    /// `*ptr += value`, returns old value.
+    IAdd,
+    /// Bitwise AND in place.
+    And,
+    /// Bitwise OR in place.
+    Or,
+    /// Bitwise XOR in place.
+    Xor,
+    /// Signed minimum.
+    SMin,
+    /// Signed maximum.
+    SMax,
+    /// Unsigned minimum.
+    UMin,
+    /// Unsigned maximum.
+    UMax,
+    /// Unconditional swap.
+    Exchange,
+}
+
+/// Kind of descriptor array binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum DescriptorArrayKind {
+    /// Storage or uniform buffer array.
+    Buffer,
+    /// Storage image array (`OpTypeImage` with Sampled=2).
+    StorageImage,
+    /// Combined image+sampler array (`OpTypeSampledImage`).
+    CombinedImageSampler,
+    /// Sampled image array (`OpTypeImage` with Sampled=1).
+    SampledImage,
+    /// Sampler array (`OpTypeSampler`).
+    Sampler,
+}
+
+/// A declared descriptor array binding on a [`Function`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DescriptorArrayBinding {
+    /// Descriptor set.
+    pub set: u32,
+    /// Binding within the set.
+    pub binding: u32,
+    /// Descriptor kind.
+    pub kind: DescriptorArrayKind,
+    /// Compile-time element count for `OpTypeArray`, or `None` for
+    /// unbounded `OpTypeRuntimeArray`.
+    pub array_len: Option<u32>,
+}
+
 /// Which field an `OpRayQueryGet*KHR` instruction queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RayQueryKind {
@@ -1308,6 +1435,23 @@ impl Op {
                 out.push(coord.id);
                 out.push(texel.id);
                 out.push(lod.id);
+            }
+            ImageHandleIndexed { array_index, .. } => out.push(array_index.id),
+            LoadIndexed { array_index, offset, .. } => {
+                out.push(array_index.id);
+                out.push(offset.id);
+            }
+            StoreIndexed { array_index, offset, value, .. }
+            | AtomicIndexed { array_index, offset, value, .. } => {
+                out.push(array_index.id);
+                out.push(offset.id);
+                out.push(value.id);
+            }
+            AtomicCompareExchangeIndexed { array_index, offset, expected, desired, .. } => {
+                out.push(array_index.id);
+                out.push(offset.id);
+                out.push(expected.id);
+                out.push(desired.id);
             }
             ConstVec(elems) => for e in elems { out.push(e.id); },
             Phi(arms) => for arm in arms { out.push(arm.value.id); },
@@ -1523,6 +1667,8 @@ pub struct Function {
     /// Per-variable Uniform buffer bindings (`StorageClass::Uniform`):
     /// ValueId of a Variable in this function -> `(set, binding)`.
     pub ubo_bindings: HashMap<u32, (u32, u32)>,
+    /// Descriptor array bindings declared / used by this function.
+    pub descriptor_arrays: Vec<DescriptorArrayBinding>,
     /// Total byte size of the per-workgroup scratch buffer
     /// this compute function needs, computed at frontend time
     /// from the sum of its `StorageClass::Workgroup` OpVariable
@@ -1657,6 +1803,8 @@ pub enum BuiltinKind {
     /// argument; 0 for a direct draw.  Companion to BaseInstance
     /// in Slang's `gl_VertexIndex` lowering.
     BaseVertex,
+    /// `gl_DrawID` (`DrawIndex`, Vertex only).  i32/u32.
+    DrawIndex,
     /// `gl_FrontFacing` (Fragment only).  Bool, materialised as
     /// an i32 (1 = front-facing, 0 = back) so it feeds OpSelect
     /// and integer comparisons directly.  The rasterizer derives
@@ -1771,6 +1919,9 @@ pub struct UniformBinding {
     pub offset: u32,
     /// Type of the bound resource.
     pub ty: Type,
+    /// Array length for sized descriptor array bindings (`OpTypeArray`), or
+    /// `None` for single-element bindings and unbounded runtime arrays.
+    pub array_len: Option<u32>,
 }
 
 /// One per-vertex input.

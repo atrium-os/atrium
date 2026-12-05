@@ -205,6 +205,10 @@ pub struct ValidatorOptions {
     /// `SPV_KHR_physical_storage_buffer`, `PhysicalStorageBuffer64`, and
     /// `PhysicalStorageBuffer` storage class).
     pub allow_bda: bool,
+    /// Permit descriptor indexing (`SPV_EXT_descriptor_indexing`,
+    /// `DescriptorIndexing`, `ShaderNonUniform`, `RuntimeDescriptorArray`,
+    /// and `*ArrayNonUniformIndexing` / `*ArrayDynamicIndexing` capabilities).
+    pub allow_descriptor_indexing: bool,
 }
 
 
@@ -521,6 +525,21 @@ fn is_allowed_capability(cap: u32, opts: &ValidatorOptions) -> bool {
     if cap == C::PhysicalStorageBufferAddresses as u32 {
         return opts.allow_bda;
     }
+    if opts.allow_descriptor_indexing
+        && (cap == 5300 // DescriptorIndexing
+            || cap == C::ShaderNonUniform as u32
+            || cap == C::RuntimeDescriptorArray as u32
+            || cap == C::UniformBufferArrayNonUniformIndexing as u32
+            || cap == C::SampledImageArrayNonUniformIndexing as u32
+            || cap == C::StorageBufferArrayNonUniformIndexing as u32
+            || cap == C::StorageImageArrayNonUniformIndexing as u32
+            || cap == C::UniformBufferArrayDynamicIndexing as u32
+            || cap == C::SampledImageArrayDynamicIndexing as u32
+            || cap == C::StorageBufferArrayDynamicIndexing as u32
+            || cap == C::StorageImageArrayDynamicIndexing as u32)
+    {
+        return true;
+    }
     false
 }
 
@@ -572,6 +591,7 @@ pub fn validate_spirv_with_rt_pipeline(
             allow_rt_pipeline,
             allow_ray_query: allow_rt_pipeline,
             allow_bda: false,
+            allow_descriptor_indexing: false,
         },
     )
 }
@@ -700,6 +720,9 @@ pub fn validate_spirv_with_options(
                         continue;
                     }
                     if opts.allow_bda && *forbid == "SPV_KHR_physical_storage_buffer" {
+                        continue;
+                    }
+                    if opts.allow_descriptor_indexing && *forbid == "SPV_EXT_descriptor_indexing" {
                         continue;
                     }
                     if name == *forbid {

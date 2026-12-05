@@ -7,7 +7,7 @@
 //! - `ATRIUM_VK_ICD_SOCKET`: daemon UNIX socket path (default `/tmp/atrium-gpu.sock`)
 //!
 //! CLI:
-//! - `--only L1` or `--only L1,L3,L6` to run a subset of workloads `L1..L8`
+//! - `--only L1` or `--only L1,L3,L6` to run a subset of workloads `L1..L12`
 
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
@@ -135,6 +135,7 @@ impl VkCtx {
             c"VK_KHR_acceleration_structure".as_ptr(),
             c"VK_KHR_ray_query".as_ptr(),
             c"VK_KHR_ray_tracing_pipeline".as_ptr(),
+            c"VK_EXT_descriptor_indexing".as_ptr(),
         ]
         .to_vec();
 
@@ -151,6 +152,21 @@ impl VkCtx {
             .fragment_stores_and_atomics(true)
             .shader_storage_image_read_without_format(true)
             .shader_storage_image_write_without_format(true);
+        let mut v11_feats = vk::PhysicalDeviceVulkan11Features::default()
+            .shader_draw_parameters(true);
+        let mut v12_feats = vk::PhysicalDeviceVulkan12Features::default()
+            .draw_indirect_count(true)
+            .host_query_reset(true)
+            .descriptor_indexing(true)
+            .shader_uniform_buffer_array_non_uniform_indexing(true)
+            .shader_sampled_image_array_non_uniform_indexing(true)
+            .shader_storage_buffer_array_non_uniform_indexing(true)
+            .shader_storage_image_array_non_uniform_indexing(true)
+            .descriptor_binding_partially_bound(true)
+            .descriptor_binding_variable_descriptor_count(true)
+            .runtime_descriptor_array(true)
+            .scalar_block_layout(true)
+            .uniform_buffer_standard_layout(true);
         let mut v13_feats = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true)
@@ -168,6 +184,8 @@ impl VkCtx {
             .queue_create_infos(&q_info)
             .enabled_extension_names(&exts)
             .enabled_features(&core_feats)
+            .push_next(&mut v11_feats)
+            .push_next(&mut v12_feats)
             .push_next(&mut v13_feats)
             .push_next(&mut bda_feats)
             .push_next(&mut as_feats)
@@ -3444,6 +3462,1746 @@ fn run_l8(ctx: &VkCtx) -> Result<(), String> {
     Ok(())
 }
 
+// ── Workloads L9..L12 (Phase 6B) ───────────────────────────────────────────────
+
+/// Compute shader for L9:
+/// binding 0: runtime_array of SSBOs `{ u32 data[]; }` (NonUniform indexed)
+/// binding 1: runtime_array of texture2D (NonUniform indexed)
+/// binding 2: scalar sampler
+/// binding 3: output SSBO `{ uvec4 out[]; }` (indexed by lane = GlobalInvocationID.x)
+fn spv_l9_descriptor_indexing_comp() -> Vec<u8> {
+    let mut b = Builder::new();
+    b.capability(Capability::Shader);
+    b.capability(Capability::ShaderNonUniform);
+    b.capability(Capability::RuntimeDescriptorArray);
+    b.capability(Capability::StorageBufferArrayNonUniformIndexing);
+    b.capability(Capability::SampledImageArrayNonUniformIndexing);
+    b.extension("SPV_EXT_descriptor_indexing");
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let u32_t = b.type_int(32, 0);
+    let f32_t = b.type_float(32, None);
+    let v2f = b.type_vector(f32_t, 2);
+    let v3u = b.type_vector(u32_t, 3);
+    let v4f = b.type_vector(f32_t, 4);
+    let v4u = b.type_vector(u32_t, 4);
+
+    // binding 0: runtime array of SSBO structs { u32 vals[]; }
+    let rta_u32 = b.type_runtime_array(u32_t);
+    b.decorate(rta_u32, Decoration::ArrayStride, [Operand::LiteralBit32(4)]);
+    let in_st = b.type_struct([rta_u32]);
+    b.decorate(in_st, Decoration::Block, []);
+    b.member_decorate(in_st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let in_arr_st = b.type_runtime_array(in_st);
+    let p_in_arr = b.type_pointer(None, StorageClass::StorageBuffer, in_arr_st);
+    let p_in_u32 = b.type_pointer(None, StorageClass::StorageBuffer, u32_t);
+    let v_in_bufs = b.variable(p_in_arr, None, StorageClass::StorageBuffer, None);
+    b.decorate(v_in_bufs, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(v_in_bufs, Decoration::Binding, [Operand::LiteralBit32(0)]);
+
+    // binding 1: runtime array of sampled texture2D
+    let img2d = b.type_image(f32_t, Dim::Dim2D, 0, 0, 0, 1, ImageFormat::Unknown, None);
+    let img_arr = b.type_runtime_array(img2d);
+    let p_img_arr = b.type_pointer(None, StorageClass::UniformConstant, img_arr);
+    let p_img_elem = b.type_pointer(None, StorageClass::UniformConstant, img2d);
+    let v_imgs = b.variable(p_img_arr, None, StorageClass::UniformConstant, None);
+    b.decorate(v_imgs, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(v_imgs, Decoration::Binding, [Operand::LiteralBit32(1)]);
+
+    // binding 2: scalar sampler
+    let samp_t = b.type_sampler();
+    let simg_t = b.type_sampled_image(img2d);
+    let p_samp = b.type_pointer(None, StorageClass::UniformConstant, samp_t);
+    let v_samp = b.variable(p_samp, None, StorageClass::UniformConstant, None);
+    b.decorate(v_samp, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(v_samp, Decoration::Binding, [Operand::LiteralBit32(2)]);
+
+    // binding 3: output SSBO { uvec4 results[]; }
+    let rta_v4u = b.type_runtime_array(v4u);
+    b.decorate(rta_v4u, Decoration::ArrayStride, [Operand::LiteralBit32(16)]);
+    let out_st = b.type_struct([rta_v4u]);
+    b.decorate(out_st, Decoration::Block, []);
+    b.member_decorate(out_st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_out_st = b.type_pointer(None, StorageClass::StorageBuffer, out_st);
+    let p_out_v4u = b.type_pointer(None, StorageClass::StorageBuffer, v4u);
+    let v_out = b.variable(p_out_st, None, StorageClass::StorageBuffer, None);
+    b.decorate(v_out, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(v_out, Decoration::Binding, [Operand::LiteralBit32(3)]);
+
+    // binding 4: index lookup table SSBO { uvec2 pairs[]; } -> (buf_idx, img_idx) per lane
+    let v2u = b.type_vector(u32_t, 2);
+    let rta_v2u = b.type_runtime_array(v2u);
+    b.decorate(rta_v2u, Decoration::ArrayStride, [Operand::LiteralBit32(8)]);
+    let idx_st = b.type_struct([rta_v2u]);
+    b.decorate(idx_st, Decoration::Block, []);
+    b.member_decorate(idx_st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_idx_st = b.type_pointer(None, StorageClass::StorageBuffer, idx_st);
+    let p_idx_v2u = b.type_pointer(None, StorageClass::StorageBuffer, v2u);
+    let v_idxs = b.variable(p_idx_st, None, StorageClass::StorageBuffer, None);
+    b.decorate(v_idxs, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(v_idxs, Decoration::Binding, [Operand::LiteralBit32(4)]);
+
+    let p_gid = b.type_pointer(None, StorageClass::Input, v3u);
+    let v_gid = b.variable(p_gid, None, StorageClass::Input, None);
+    b.decorate(v_gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+
+    let c0 = b.constant_bit32(u32_t, 0);
+    let cf0 = b.constant_bit32(f32_t, 0.0f32.to_bits());
+    let cf05 = b.constant_bit32(f32_t, 0.5f32.to_bits());
+    let cf255 = b.constant_bit32(f32_t, 255.0f32.to_bits());
+    let uv = b.constant_composite(v2f, [cf05, cf05]);
+
+    let fn_t = b.type_function(void, []);
+    let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+
+    let gid = b.load(v3u, None, v_gid, None, []).unwrap();
+    let lane = b.composite_extract(u32_t, None, gid, [0]).unwrap();
+    let idx_ptr = b.access_chain(p_idx_v2u, None, v_idxs, [c0, lane]).unwrap();
+    let pair = b.load(v2u, None, idx_ptr, None, []).unwrap();
+    let buf_idx = b.composite_extract(u32_t, None, pair, [0]).unwrap();
+    let img_idx = b.composite_extract(u32_t, None, pair, [1]).unwrap();
+    b.decorate(buf_idx, Decoration::NonUniform, []);
+    b.decorate(img_idx, Decoration::NonUniform, []);
+
+    let buf_ptr = b
+        .access_chain(p_in_u32, None, v_in_bufs, [buf_idx, c0, c0])
+        .unwrap();
+    b.decorate(buf_ptr, Decoration::NonUniform, []);
+    let buf_word = b.load(u32_t, None, buf_ptr, None, []).unwrap();
+
+    let img_ptr = b.access_chain(p_img_elem, None, v_imgs, [img_idx]).unwrap();
+    b.decorate(img_ptr, Decoration::NonUniform, []);
+    let img_val = b.load(img2d, None, img_ptr, None, []).unwrap();
+    let samp_val = b.load(samp_t, None, v_samp, None, []).unwrap();
+    let simg = b.sampled_image(simg_t, None, img_val, samp_val).unwrap();
+    let tex = b
+        .image_sample_explicit_lod(v4f, None, simg, uv, ImageOperands::LOD, [Operand::IdRef(cf0)])
+        .unwrap();
+    let tr = b.composite_extract(f32_t, None, tex, [0]).unwrap();
+    let tg = b.composite_extract(f32_t, None, tex, [1]).unwrap();
+    let tb = b.composite_extract(f32_t, None, tex, [2]).unwrap();
+    let sr = b.f_mul(f32_t, None, tr, cf255).unwrap();
+    let sg = b.f_mul(f32_t, None, tg, cf255).unwrap();
+    let sb = b.f_mul(f32_t, None, tb, cf255).unwrap();
+    let ur = b.convert_f_to_u(u32_t, None, sr).unwrap();
+    let ug = b.convert_f_to_u(u32_t, None, sg).unwrap();
+    let ub = b.convert_f_to_u(u32_t, None, sb).unwrap();
+
+    let res = b.composite_construct(v4u, None, [buf_word, ur, ug, ub]).unwrap();
+    let out_ptr = b.access_chain(p_out_v4u, None, v_out, [c0, lane]).unwrap();
+    b.store(out_ptr, res, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(
+        ExecutionModel::GLCompute,
+        m,
+        "main",
+        [v_in_bufs, v_imgs, v_samp, v_out, v_idxs, v_gid],
+    );
+    b.execution_mode(m, rspirv::spirv::ExecutionMode::LocalSize, [4, 1, 1]);
+    assemble(b)
+}
+
+/// Vertex shader for L11: reads `BuiltIn::DrawIndex` (`gl_DrawID`) and fetches per-draw color
+/// from an SSBO at (set=0, binding=0) bound via `VK_KHR_push_descriptor`.
+fn spv_l11_draw_id_vs() -> Vec<u8> {
+    let mut b = Builder::new();
+    b.capability(Capability::Shader);
+    b.capability(Capability::DrawParameters);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let u32_t = b.type_int(32, 0);
+    let i32_t = b.type_int(32, 1);
+    let f32_t = b.type_float(32, None);
+    let v3f = b.type_vector(f32_t, 3);
+    let v4f = b.type_vector(f32_t, 4);
+
+    let rta_v4f = b.type_runtime_array(v4f);
+    b.decorate(rta_v4f, Decoration::ArrayStride, [Operand::LiteralBit32(16)]);
+    let col_st = b.type_struct([rta_v4f]);
+    b.decorate(col_st, Decoration::Block, []);
+    b.member_decorate(col_st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_col_st = b.type_pointer(None, StorageClass::StorageBuffer, col_st);
+    let p_col_v4f = b.type_pointer(None, StorageClass::StorageBuffer, v4f);
+    let v_cols = b.variable(p_col_st, None, StorageClass::StorageBuffer, None);
+    b.decorate(v_cols, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(v_cols, Decoration::Binding, [Operand::LiteralBit32(0)]);
+
+    let p_in_v3 = b.type_pointer(None, StorageClass::Input, v3f);
+    let p_in_i32 = b.type_pointer(None, StorageClass::Input, i32_t);
+    let p_out_v4 = b.type_pointer(None, StorageClass::Output, v4f);
+
+    let in_pos = b.variable(p_in_v3, None, StorageClass::Input, None);
+    let in_draw_id = b.variable(p_in_i32, None, StorageClass::Input, None);
+    let out_pos = b.variable(p_out_v4, None, StorageClass::Output, None);
+    let out_col = b.variable(p_out_v4, None, StorageClass::Output, None);
+
+    b.decorate(in_pos, Decoration::Location, [Operand::LiteralBit32(0)]);
+    b.decorate(in_draw_id, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::DrawIndex)]);
+    b.decorate(out_pos, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::Position)]);
+    b.decorate(out_col, Decoration::Location, [Operand::LiteralBit32(0)]);
+
+    let c0 = b.constant_bit32(u32_t, 0);
+    let cf1 = b.constant_bit32(f32_t, 1.0f32.to_bits());
+    let fn_t = b.type_function(void, []);
+    let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+
+    let p3 = b.load(v3f, None, in_pos, None, []).unwrap();
+    let px = b.composite_extract(f32_t, None, p3, [0]).unwrap();
+    let py = b.composite_extract(f32_t, None, p3, [1]).unwrap();
+    let pz = b.composite_extract(f32_t, None, p3, [2]).unwrap();
+    let p4 = b.composite_construct(v4f, None, [px, py, pz, cf1]).unwrap();
+    let did = b.load(i32_t, None, in_draw_id, None, []).unwrap();
+    let did_u = b.bitcast(u32_t, None, did).unwrap();
+    let cptr = b.access_chain(p_col_v4f, None, v_cols, [c0, did_u]).unwrap();
+    let col = b.load(v4f, None, cptr, None, []).unwrap();
+    b.store(out_pos, p4, None, []).unwrap();
+    b.store(out_col, col, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(
+        ExecutionModel::Vertex,
+        m,
+        "main",
+        [v_cols, in_pos, in_draw_id, out_pos, out_col],
+    );
+    assemble(b)
+}
+
+/// Compute shader for L12 Pass 1: workgroup shared memory + subgroup addition writing a 4x4
+/// RGBA8 gradient (`[0,0,0,255]`, `[200,0,0,255]`, `[0,100,0,255]`, `[200,100,0,255]` in 2x2)
+/// so linear mipmap downsample to 2x2 averages pixel (0,0) to `(100, 50, 0, 255)`.
+fn spv_l12_subgroup_lds_comp() -> Vec<u8> {
+    let mut b = Builder::new();
+    b.capability(Capability::Shader);
+    b.capability(Capability::GroupNonUniform);
+    b.capability(Capability::GroupNonUniformArithmetic);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let i32_t = b.type_int(32, 1);
+    let u32_t = b.type_int(32, 0);
+    let f32_t = b.type_float(32, None);
+    let v2i = b.type_vector(i32_t, 2);
+    let v3u = b.type_vector(u32_t, 3);
+    let v4f = b.type_vector(f32_t, 4);
+
+    let img_t = b.type_image(f32_t, Dim::Dim2D, 0, 0, 0, 2, ImageFormat::Rgba8, None);
+    let p_img = b.type_pointer(None, StorageClass::UniformConstant, img_t);
+    let v_img = b.variable(p_img, None, StorageClass::UniformConstant, None);
+    b.decorate(v_img, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(v_img, Decoration::Binding, [Operand::LiteralBit32(0)]);
+
+    let c16_u = b.constant_bit32(u32_t, 16);
+    let lds_arr = b.type_array(u32_t, c16_u);
+    let p_lds_arr = b.type_pointer(None, StorageClass::Workgroup, lds_arr);
+    let p_lds_u32 = b.type_pointer(None, StorageClass::Workgroup, u32_t);
+    let v_lds = b.variable(p_lds_arr, None, StorageClass::Workgroup, None);
+
+    let p_lid = b.type_pointer(None, StorageClass::Input, u32_t);
+    let v_lid = b.variable(p_lid, None, StorageClass::Input, None);
+    b.decorate(v_lid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::LocalInvocationIndex)]);
+    let p_gid = b.type_pointer(None, StorageClass::Input, v3u);
+    let v_gid = b.variable(p_gid, None, StorageClass::Input, None);
+    b.decorate(v_gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+
+    let c0_u = b.constant_bit32(u32_t, 0);
+    let c1_u = b.constant_bit32(u32_t, 1);
+    let c2_u = b.constant_bit32(u32_t, 2);
+    let c3_u = b.constant_bit32(u32_t, 3); // Scope::Subgroup
+    let scope_wg = c2_u;
+    let sem_wg_barrier = b.constant_bit32(u32_t, 0x108); // AcquireRelease | WorkgroupMemory
+    let cf_r_step = b.constant_bit32(f32_t, (200.0f32 / 255.0f32).to_bits());
+    let cf_g_step = b.constant_bit32(f32_t, (100.0f32 / 255.0f32).to_bits());
+    let cf_zero = b.constant_bit32(f32_t, 0.0f32.to_bits());
+    let cf_one = b.constant_bit32(f32_t, 1.0f32.to_bits());
+    let sub_val = c1_u;
+
+    let fn_t = b.type_function(void, []);
+    let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+
+    let lid = b.load(u32_t, None, v_lid, None, []).unwrap();
+    let gid = b.load(v3u, None, v_gid, None, []).unwrap();
+    let gx = b.composite_extract(u32_t, None, gid, [0]).unwrap();
+    let gy = b.composite_extract(u32_t, None, gid, [1]).unwrap();
+
+    // Subgroup non-uniform IAdd of 1 across all 16 active lanes -> 16 (used to store/verify LDS barrier)
+    let sg_sum = b
+        .group_non_uniform_i_add(u32_t, None, c3_u, rspirv::spirv::GroupOperation::Reduce, sub_val, None)
+        .unwrap();
+    let lds_p = b.access_chain(p_lds_u32, None, v_lds, [lid]).unwrap();
+    b.store(lds_p, sg_sum, None, []).unwrap();
+    b.control_barrier(scope_wg, scope_wg, sem_wg_barrier).unwrap();
+    let lds_p0 = b.access_chain(p_lds_u32, None, v_lds, [c0_u]).unwrap();
+    let sg_check = b.load(u32_t, None, lds_p0, None, []).unwrap();
+    // Map lane parity inside top-left 2x2 (x&1, y&1) cleanly while blending sg_check != 0 check (alpha=1.0).
+    let bx = b.bitwise_and(u32_t, None, gx, c1_u).unwrap();
+    let by = b.bitwise_and(u32_t, None, gy, c1_u).unwrap();
+    let fx = b.convert_u_to_f(f32_t, None, bx).unwrap();
+    let fy = b.convert_u_to_f(f32_t, None, by).unwrap();
+    let r = b.f_mul(f32_t, None, fx, cf_r_step).unwrap();
+    let g = b.f_mul(f32_t, None, fy, cf_g_step).unwrap();
+    // Use sg_check (==16) - 16 == 0 in B channel so DCE keeps the subgroup+LDS path live.
+    let c16 = b.constant_bit32(u32_t, 16);
+    let b_u = b.i_sub(u32_t, None, sg_check, c16).unwrap();
+    let b_f = b.convert_u_to_f(f32_t, None, b_u).unwrap();
+    let b_f = b.f_add(f32_t, None, b_f, cf_zero).unwrap();
+    let rgba = b.composite_construct(v4f, None, [r, g, b_f, cf_one]).unwrap();
+
+    let stor = b.load(img_t, None, v_img, None, []).unwrap();
+    let ix = b.bitcast(i32_t, None, gx).unwrap();
+    let iy = b.bitcast(i32_t, None, gy).unwrap();
+    let xy = b.composite_construct(v2i, None, [ix, iy]).unwrap();
+    b.image_write(stor, xy, rgba, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(
+        ExecutionModel::GLCompute,
+        m,
+        "main",
+        [v_img, v_lds, v_lid, v_gid],
+    );
+    b.execution_mode(m, rspirv::spirv::ExecutionMode::LocalSize, [4, 4, 1]);
+    assemble(b)
+}
+
+/// Fragment shader for L12 Pass 3: samples `sampler2D` at explicit LOD 0.0 (from a mip-1 view).
+fn spv_l12_sample_fs() -> Vec<u8> {
+    let mut b = Builder::new();
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let f32_t = b.type_float(32, None);
+    let v2f = b.type_vector(f32_t, 2);
+    let v4f = b.type_vector(f32_t, 4);
+
+    let img_t = b.type_image(f32_t, Dim::Dim2D, 0, 0, 0, 1, ImageFormat::Unknown, None);
+    let simg_t = b.type_sampled_image(img_t);
+    let p_simg = b.type_pointer(None, StorageClass::UniformConstant, simg_t);
+    let v_tex = b.variable(p_simg, None, StorageClass::UniformConstant, None);
+    b.decorate(v_tex, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(v_tex, Decoration::Binding, [Operand::LiteralBit32(0)]);
+
+    let p_in_v2 = b.type_pointer(None, StorageClass::Input, v2f);
+    let p_out_v4 = b.type_pointer(None, StorageClass::Output, v4f);
+    let in_uv = b.variable(p_in_v2, None, StorageClass::Input, None);
+    let out_col = b.variable(p_out_v4, None, StorageClass::Output, None);
+    b.decorate(in_uv, Decoration::Location, [Operand::LiteralBit32(0)]);
+    b.decorate(out_col, Decoration::Location, [Operand::LiteralBit32(0)]);
+
+    let cf0 = b.constant_bit32(f32_t, 0.0f32.to_bits());
+    let fn_t = b.type_function(void, []);
+    let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let uv = b.load(v2f, None, in_uv, None, []).unwrap();
+    let simg = b.load(simg_t, None, v_tex, None, []).unwrap();
+    let col = b
+        .image_sample_explicit_lod(v4f, None, simg, uv, ImageOperands::LOD, [Operand::IdRef(cf0)])
+        .unwrap();
+    b.store(out_col, col, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::Fragment, m, "main", [v_tex, in_uv, out_col]);
+    assemble(b)
+}
+
+/// Compute post-process for L12 Pass 4: reads pixel (4, 4) of sampled render target and writes
+/// packed RGBA8 uvec4 into output buffer alongside timestamp check.
+fn spv_l12_postprocess_comp() -> Vec<u8> {
+    let mut b = Builder::new();
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let i32_t = b.type_int(32, 1);
+    let u32_t = b.type_int(32, 0);
+    let f32_t = b.type_float(32, None);
+    let v2i = b.type_vector(i32_t, 2);
+    let v4f = b.type_vector(f32_t, 4);
+    let v4u = b.type_vector(u32_t, 4);
+
+    let img_t = b.type_image(f32_t, Dim::Dim2D, 0, 0, 0, 2, ImageFormat::Rgba8, None);
+    let p_img = b.type_pointer(None, StorageClass::UniformConstant, img_t);
+    let v_img = b.variable(p_img, None, StorageClass::UniformConstant, None);
+    b.decorate(v_img, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(v_img, Decoration::Binding, [Operand::LiteralBit32(0)]);
+
+    let rta = b.type_runtime_array(v4u);
+    b.decorate(rta, Decoration::ArrayStride, [Operand::LiteralBit32(16)]);
+    let st = b.type_struct([rta]);
+    b.decorate(st, Decoration::Block, []);
+    b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_st = b.type_pointer(None, StorageClass::StorageBuffer, st);
+    let p_v4u = b.type_pointer(None, StorageClass::StorageBuffer, v4u);
+    let v_out = b.variable(p_st, None, StorageClass::StorageBuffer, None);
+    b.decorate(v_out, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(v_out, Decoration::Binding, [Operand::LiteralBit32(1)]);
+
+    let c0 = b.constant_bit32(u32_t, 0);
+    let ci4 = b.constant_bit32(i32_t, 4);
+    let cf255 = b.constant_bit32(f32_t, 255.0f32.to_bits());
+    let xy = b.constant_composite(v2i, [ci4, ci4]);
+
+    let fn_t = b.type_function(void, []);
+    let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let img = b.load(img_t, None, v_img, None, []).unwrap();
+    let px = b.image_read(v4f, None, img, xy, None, []).unwrap();
+    let mut chans = Vec::with_capacity(4);
+    for c in 0..4u32 {
+        let f = b.composite_extract(f32_t, None, px, [c]).unwrap();
+        let scaled = b.f_mul(f32_t, None, f, cf255).unwrap();
+        chans.push(b.convert_f_to_u(u32_t, None, scaled).unwrap());
+    }
+    let out_v = b.composite_construct(v4u, None, chans).unwrap();
+    let ptr = b.access_chain(p_v4u, None, v_out, [c0, c0]).unwrap();
+    b.store(ptr, out_v, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute, m, "main", [v_img, v_out]);
+    b.execution_mode(m, rspirv::spirv::ExecutionMode::LocalSize, [1, 1, 1]);
+    assemble(b)
+}
+
+fn run_l9(ctx: &VkCtx) -> Result<(), String> {
+    let mut di_props = vk::PhysicalDeviceDescriptorIndexingProperties::default();
+    let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut di_props);
+    unsafe { ctx.instance.get_physical_device_properties2(ctx.phys, &mut props2) };
+    if di_props.shader_storage_buffer_array_non_uniform_indexing_native == 0
+        || di_props.shader_sampled_image_array_non_uniform_indexing_native == 0
+    {
+        return Err("L9: missing descriptor indexing native properties".into());
+    }
+
+    let comp_mod = ctx.create_shader(&spv_l9_descriptor_indexing_comp())?;
+
+    // Partially-bound + variable-descriptor-count layout
+    let flags = [
+        vk::DescriptorBindingFlags::PARTIALLY_BOUND,
+        vk::DescriptorBindingFlags::PARTIALLY_BOUND,
+        vk::DescriptorBindingFlags::empty(),
+        vk::DescriptorBindingFlags::empty(),
+        vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT
+            | vk::DescriptorBindingFlags::PARTIALLY_BOUND,
+    ];
+    let mut bf_ci =
+        vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
+    let bindings = [
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(8)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(1)
+            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .descriptor_count(8)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(2)
+            .descriptor_type(vk::DescriptorType::SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(3)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(4)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE),
+    ];
+    let dsl_ci = vk::DescriptorSetLayoutCreateInfo::default()
+        .bindings(&bindings)
+        .push_next(&mut bf_ci);
+    let dsl = unsafe { ctx.device.create_descriptor_set_layout(&dsl_ci, None) }
+        .map_err(|e| format!("L9 dsl: {e:?}"))?;
+    let pl = unsafe {
+        ctx.device.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default().set_layouts(&[dsl]),
+            None,
+        )
+    }
+    .map_err(|e| format!("L9 pl: {e:?}"))?;
+    let pipe = unsafe {
+        ctx.device.create_compute_pipelines(
+            vk::PipelineCache::null(),
+            &[vk::ComputePipelineCreateInfo::default()
+                .stage(
+                    vk::PipelineShaderStageCreateInfo::default()
+                        .stage(vk::ShaderStageFlags::COMPUTE)
+                        .module(comp_mod)
+                        .name(c"main"),
+                )
+                .layout(pl)],
+            None,
+        )
+    }
+    .map_err(|(_, e)| format!("L9 pipeline: {e:?}"))?[0];
+
+    let dp = unsafe {
+        ctx.device.create_descriptor_pool(
+            &vk::DescriptorPoolCreateInfo::default()
+                .max_sets(1)
+                .pool_sizes(&[
+                    vk::DescriptorPoolSize {
+                        ty: vk::DescriptorType::STORAGE_BUFFER,
+                        descriptor_count: 16,
+                    },
+                    vk::DescriptorPoolSize {
+                        ty: vk::DescriptorType::SAMPLED_IMAGE,
+                        descriptor_count: 8,
+                    },
+                    vk::DescriptorPoolSize {
+                        ty: vk::DescriptorType::SAMPLER,
+                        descriptor_count: 1,
+                    },
+                ]),
+            None,
+        )
+    }
+    .map_err(|e| format!("L9 dp: {e:?}"))?;
+    let var_counts = [1u32];
+    let mut vdc_ai = vk::DescriptorSetVariableDescriptorCountAllocateInfo::default()
+        .descriptor_counts(&var_counts);
+    let ds = unsafe {
+        ctx.device.allocate_descriptor_sets(
+            &vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(dp)
+                .set_layouts(&[dsl])
+                .push_next(&mut vdc_ai),
+        )
+    }
+    .map_err(|e| format!("L9 alloc ds: {e:?}"))?[0];
+
+    // Two storage buffers in array slots 0 and 2 (slot 1 left unbound!).
+    let (in0_buf, in0_mem) = ctx.alloc_buffer(64, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+    let (in2_buf, in2_mem) = ctx.alloc_buffer(64, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+    ctx.upload_buffer(in0_mem, &0x1111_2222u32.to_le_bytes())?;
+    ctx.upload_buffer(in2_mem, &0x3333_4444u32.to_le_bytes())?;
+    let (out_buf, out_mem) = ctx.alloc_buffer(256, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+    let (idx_buf, idx_mem) = ctx.alloc_buffer(64, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+    // Lane 0 -> (buf=0, img=0); Lane 1 -> (buf=2, img=1); Lane 2 -> (buf=99 OOB, img=0); Lane 3 -> (buf=0, img=99 OOB)
+    let lane_pairs: [u32; 8] = [0, 0, 2, 1, 99, 0, 0, 99];
+    let lane_bytes: Vec<u8> = lane_pairs.iter().flat_map(|w| w.to_le_bytes()).collect();
+    ctx.upload_buffer(idx_mem, &lane_bytes)?;
+
+    // Two sampled 2x2 textures uploaded via staging buffer
+    let (img0, img0_mem, img0_view) = ctx.alloc_image_2d(
+        2,
+        2,
+        1,
+        1,
+        vk::Format::R8G8B8A8_UNORM,
+        vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+        vk::ImageCreateFlags::empty(),
+        vk::ImageViewType::TYPE_2D,
+        vk::ImageAspectFlags::COLOR,
+    )?;
+    let (img1, img1_mem, img1_view) = ctx.alloc_image_2d(
+        2,
+        2,
+        1,
+        1,
+        vk::Format::R8G8B8A8_UNORM,
+        vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+        vk::ImageCreateFlags::empty(),
+        vk::ImageViewType::TYPE_2D,
+        vk::ImageAspectFlags::COLOR,
+    )?;
+    let (stg, stg_mem) = ctx.alloc_buffer(64, vk::BufferUsageFlags::TRANSFER_SRC)?;
+    let px0 = [200u8, 40, 10, 255].repeat(4);
+    let px1 = [10u8, 120, 240, 255].repeat(4);
+    let mut stg_bytes = px0;
+    stg_bytes.extend_from_slice(&px1);
+    ctx.upload_buffer(stg_mem, &stg_bytes)?;
+
+    let sampler = unsafe {
+        ctx.device.create_sampler(
+            &vk::SamplerCreateInfo::default()
+                .mag_filter(vk::Filter::NEAREST)
+                .min_filter(vk::Filter::NEAREST),
+            None,
+        )
+    }
+    .map_err(|e| format!("L9 sampler: {e:?}"))?;
+
+    let bi0 = [vk::DescriptorBufferInfo::default().buffer(in0_buf).offset(0).range(64)];
+    let bi2 = [vk::DescriptorBufferInfo::default().buffer(in2_buf).offset(0).range(64)];
+    let ii = [
+        vk::DescriptorImageInfo::default()
+            .image_view(img0_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+        vk::DescriptorImageInfo::default()
+            .image_view(img1_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+    ];
+    let si = [vk::DescriptorImageInfo::default().sampler(sampler)];
+    let bo = [vk::DescriptorBufferInfo::default().buffer(out_buf).offset(0).range(256)];
+    let bidx = [vk::DescriptorBufferInfo::default().buffer(idx_buf).offset(0).range(64)];
+
+    unsafe {
+        ctx.device.update_descriptor_sets(
+            &[
+                vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(0)
+                    .dst_array_element(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&bi0),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(0)
+                    .dst_array_element(2)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&bi2),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(1)
+                    .dst_array_element(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&ii),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .image_info(&si),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(3)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&bo),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(4)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&bidx),
+            ],
+            &[],
+        );
+    }
+
+    ctx.record_and_submit(|cb| {
+        let reg0 = [vk::BufferImageCopy::default()
+            .buffer_offset(0)
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .image_extent(vk::Extent3D { width: 2, height: 2, depth: 1 })];
+        let reg1 = [vk::BufferImageCopy::default()
+            .buffer_offset(16)
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .image_extent(vk::Extent3D { width: 2, height: 2, depth: 1 })];
+        unsafe {
+            ctx.device.cmd_copy_buffer_to_image(
+                cb,
+                stg,
+                img0,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &reg0,
+            );
+            ctx.device.cmd_copy_buffer_to_image(
+                cb,
+                stg,
+                img1,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &reg1,
+            );
+            ctx.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+            ctx.device
+                .cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, pl, 0, &[ds], &[]);
+            ctx.device.cmd_dispatch(cb, 1, 1, 1);
+        }
+    })?;
+
+    let raw = ctx.read_buffer(out_mem, 64)?;
+    let u: Vec<u32> = raw
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if u[0..4] != [0x1111_2222, 200, 40, 10]
+        || u[4..8] != [0x3333_4444, 10, 120, 240]
+        || u[8] != 0
+        || u[9..12] != [200, 40, 10]
+        || u[12] != 0x1111_2222
+        || u[13..16] != [0, 0, 0]
+    {
+        return Err(format!("L9 bindless NonUniform/OOB mismatch: {:?}", &u[0..16]));
+    }
+
+    unsafe {
+        ctx.device.destroy_sampler(sampler, None);
+        ctx.device.destroy_pipeline(pipe, None);
+        ctx.device.destroy_pipeline_layout(pl, None);
+        ctx.device.destroy_shader_module(comp_mod, None);
+        ctx.device.destroy_descriptor_pool(dp, None);
+        ctx.device.destroy_descriptor_set_layout(dsl, None);
+        for (b, m) in [
+            (in0_buf, in0_mem),
+            (in2_buf, in2_mem),
+            (out_buf, out_mem),
+            (idx_buf, idx_mem),
+            (stg, stg_mem),
+        ] {
+            ctx.device.destroy_buffer(b, None);
+            ctx.device.free_memory(m, None);
+        }
+        for (i, m, v) in [(img0, img0_mem, img0_view), (img1, img1_mem, img1_view)] {
+            ctx.device.destroy_image_view(v, None);
+            ctx.device.destroy_image(i, None);
+            ctx.device.free_memory(m, None);
+        }
+    }
+    Ok(())
+}
+
+fn run_l10(ctx: &VkCtx) -> Result<(), String> {
+    let props = unsafe { ctx.instance.get_physical_device_properties(ctx.phys) };
+    let qfs = unsafe { ctx.instance.get_physical_device_queue_family_properties(ctx.phys) };
+    if props.limits.timestamp_compute_and_graphics == 0
+        || props.limits.timestamp_period <= 0.0
+        || qfs[0].timestamp_valid_bits != 64
+    {
+        return Err("L10: timestamp limits/queue properties not advertised".into());
+    }
+
+    const W: u32 = 32;
+    const H: u32 = 32;
+    let (col_img, col_mem, col_view) = ctx.alloc_image_2d(
+        W,
+        H,
+        1,
+        1,
+        vk::Format::R8G8B8A8_UNORM,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+        vk::ImageCreateFlags::empty(),
+        vk::ImageViewType::TYPE_2D,
+        vk::ImageAspectFlags::COLOR,
+    )?;
+    let (dep_img, dep_mem, dep_view) = ctx.alloc_image_2d(
+        W,
+        H,
+        1,
+        1,
+        vk::Format::D32_SFLOAT,
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        vk::ImageCreateFlags::empty(),
+        vk::ImageViewType::TYPE_2D,
+        vk::ImageAspectFlags::DEPTH,
+    )?;
+
+    let vs_mod = ctx.create_shader(&spv_pos_col_vs())?;
+    let fs_mod = ctx.create_shader(&spv_col_fs())?;
+    let pl = unsafe {
+        ctx.device
+            .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None)
+    }
+    .map_err(|e| format!("L10 pl: {e:?}"))?;
+
+    let c_fmts = [vk::Format::R8G8B8A8_UNORM];
+    let mut dyn_ren = vk::PipelineRenderingCreateInfo::default()
+        .color_attachment_formats(&c_fmts)
+        .depth_attachment_format(vk::Format::D32_SFLOAT);
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vs_mod)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(fs_mod)
+            .name(c"main"),
+    ];
+    let vbind = [vk::VertexInputBindingDescription::default()
+        .binding(0)
+        .stride(28)
+        .input_rate(vk::VertexInputRate::VERTEX)];
+    let vattr = [
+        vk::VertexInputAttributeDescription::default()
+            .location(0)
+            .binding(0)
+            .format(vk::Format::R32G32B32_SFLOAT)
+            .offset(0),
+        vk::VertexInputAttributeDescription::default()
+            .location(1)
+            .binding(0)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(12),
+    ];
+    let vi = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&vbind)
+        .vertex_attribute_descriptions(&vattr);
+    let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let vp_st = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let rs = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let ms = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let ds = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(true)
+        .depth_compare_op(vk::CompareOp::LESS);
+    let ba = [vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let cb_st = vk::PipelineColorBlendStateCreateInfo::default().attachments(&ba);
+    let dyn_st = vk::PipelineDynamicStateCreateInfo::default()
+        .dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
+    let pipe = unsafe {
+        ctx.device.create_graphics_pipelines(
+            vk::PipelineCache::null(),
+            &[vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vi)
+                .input_assembly_state(&ia)
+                .viewport_state(&vp_st)
+                .rasterization_state(&rs)
+                .multisample_state(&ms)
+                .depth_stencil_state(&ds)
+                .color_blend_state(&cb_st)
+                .dynamic_state(&dyn_st)
+                .layout(pl)
+                .push_next(&mut dyn_ren)],
+            None,
+        )
+    }
+    .map_err(|(_, e)| format!("L10 pipeline: {e:?}"))?[0];
+
+    // Two fullscreen quads: quad 0 at z=0.25 (unoccluded, passes LESS vs 0.5), quad 1 at z=0.75 (occluded)
+    let mut verts = Vec::<u8>::new();
+    let mut push_quad = |z: f32, col: [f32; 4]| {
+        let corners = [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+        for idx in [0usize, 1, 2, 0, 2, 3] {
+            for f in [corners[idx].0, corners[idx].1, z, col[0], col[1], col[2], col[3]] {
+                verts.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+    };
+    push_quad(0.25, [0.0, 1.0, 0.0, 1.0]);
+    push_quad(0.75, [1.0, 0.0, 0.0, 1.0]);
+    let (vb, vmem) = ctx.alloc_buffer(verts.len() as u64, vk::BufferUsageFlags::VERTEX_BUFFER)?;
+    ctx.upload_buffer(vmem, &verts)?;
+
+    let (copy_buf, copy_mem) = ctx.alloc_buffer(64, vk::BufferUsageFlags::TRANSFER_DST)?;
+
+    let ts_qp = unsafe {
+        ctx.device.create_query_pool(
+            &vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(2),
+            None,
+        )
+    }
+    .map_err(|e| format!("L10 ts_qp: {e:?}"))?;
+    let occ_qp = unsafe {
+        ctx.device.create_query_pool(
+            &vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::OCCLUSION)
+                .query_count(2),
+            None,
+        )
+    }
+    .map_err(|e| format!("L10 occ_qp: {e:?}"))?;
+
+    unsafe { ctx.device.reset_query_pool(ts_qp, 0, 2) };
+    let mut probe_ts = [0u64; 2];
+    let pre_res = unsafe {
+        ctx.device
+            .get_query_pool_results(ts_qp, 0, &mut probe_ts, vk::QueryResultFlags::TYPE_64)
+    };
+    if pre_res != Err(vk::Result::NOT_READY) {
+        return Err(format!("L10 expected NOT_READY before submit, got {pre_res:?}"));
+    }
+
+    ctx.record_and_submit(|cb| {
+        let ca = [vk::RenderingAttachmentInfo::default()
+            .image_view(col_view)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue {
+                color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] },
+            })];
+        let da = vk::RenderingAttachmentInfo::default()
+            .image_view(dep_view)
+            .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .clear_value(vk::ClearValue {
+                depth_stencil: vk::ClearDepthStencilValue { depth: 0.5, stencil: 0 },
+            });
+        let rinfo = vk::RenderingInfo::default()
+            .render_area(vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D { width: W, height: H },
+            })
+            .layer_count(1)
+            .color_attachments(&ca)
+            .depth_attachment(&da);
+        let vp = [vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: W as f32,
+            height: H as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }];
+        let sc = [vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D { width: W, height: H },
+        }];
+        unsafe {
+            ctx.device.cmd_reset_query_pool(cb, ts_qp, 0, 2);
+            ctx.device.cmd_reset_query_pool(cb, occ_qp, 0, 2);
+            ctx.device
+                .cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, ts_qp, 0);
+            ctx.device.cmd_begin_rendering(cb, &rinfo);
+            ctx.device
+                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipe);
+            ctx.device.cmd_set_viewport(cb, 0, &vp);
+            ctx.device.cmd_set_scissor(cb, 0, &sc);
+            ctx.device.cmd_bind_vertex_buffers(cb, 0, &[vb], &[0]);
+            ctx.device
+                .cmd_begin_query(cb, occ_qp, 0, vk::QueryControlFlags::PRECISE);
+            ctx.device.cmd_draw(cb, 6, 1, 0, 0);
+            ctx.device.cmd_end_query(cb, occ_qp, 0);
+            ctx.device
+                .cmd_begin_query(cb, occ_qp, 1, vk::QueryControlFlags::PRECISE);
+            ctx.device.cmd_draw(cb, 6, 1, 6, 0);
+            ctx.device.cmd_end_query(cb, occ_qp, 1);
+            ctx.device.cmd_end_rendering(cb);
+            ctx.device
+                .cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, ts_qp, 1);
+            ctx.device.cmd_copy_query_pool_results(
+                cb,
+                occ_qp,
+                0,
+                2,
+                copy_buf,
+                0,
+                16,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY,
+            );
+        }
+    })?;
+
+    let mut ts_res = [[0u64; 2]; 2];
+    unsafe {
+        ctx.device.get_query_pool_results(
+            ts_qp,
+            0,
+            &mut ts_res,
+            vk::QueryResultFlags::TYPE_64
+                | vk::QueryResultFlags::WITH_AVAILABILITY
+                | vk::QueryResultFlags::WAIT,
+        )
+    }
+    .map_err(|e| format!("L10 get ts results: {e:?}"))?;
+    if ts_res[0][1] != 1 || ts_res[1][1] != 1 || ts_res[0][0] == 0 || ts_res[1][0] < ts_res[0][0] {
+        return Err(format!("L10 invalid timestamps: {ts_res:?}"));
+    }
+
+    let mut occ_res = [0u64; 2];
+    unsafe {
+        ctx.device.get_query_pool_results(
+            occ_qp,
+            0,
+            &mut occ_res,
+            vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+        )
+    }
+    .map_err(|e| format!("L10 get occ results: {e:?}"))?;
+    if occ_res[0] != u64::from(W * H) || occ_res[1] != 0 {
+        return Err(format!("L10 occlusion expected [{}, 0], got {occ_res:?}", W * H));
+    }
+
+    let copied_raw = ctx.read_buffer(copy_mem, 32)?;
+    let copied: Vec<u64> = copied_raw
+        .chunks_exact(8)
+        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    if copied != [u64::from(W * H), 1, 0, 1] {
+        return Err(format!("L10 CopyQueryPoolResults mismatch: {copied:?}"));
+    }
+
+    unsafe {
+        ctx.device.destroy_query_pool(ts_qp, None);
+        ctx.device.destroy_query_pool(occ_qp, None);
+        ctx.device.destroy_pipeline(pipe, None);
+        ctx.device.destroy_pipeline_layout(pl, None);
+        ctx.device.destroy_shader_module(vs_mod, None);
+        ctx.device.destroy_shader_module(fs_mod, None);
+        ctx.device.destroy_buffer(vb, None);
+        ctx.device.free_memory(vmem, None);
+        ctx.device.destroy_buffer(copy_buf, None);
+        ctx.device.free_memory(copy_mem, None);
+        for (i, m, v) in [(col_img, col_mem, col_view), (dep_img, dep_mem, dep_view)] {
+            ctx.device.destroy_image_view(v, None);
+            ctx.device.destroy_image(i, None);
+            ctx.device.free_memory(m, None);
+        }
+    }
+    Ok(())
+}
+
+fn run_l11(ctx: &VkCtx) -> Result<(), String> {
+    const W: u32 = 64;
+    const H: u32 = 32;
+    let (col_img, col_mem, col_view) = ctx.alloc_image_2d(
+        W,
+        H,
+        1,
+        1,
+        vk::Format::R8G8B8A8_UNORM,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+        vk::ImageCreateFlags::empty(),
+        vk::ImageViewType::TYPE_2D,
+        vk::ImageAspectFlags::COLOR,
+    )?;
+
+    let vs_mod = ctx.create_shader(&spv_l11_draw_id_vs())?;
+    let fs_mod = ctx.create_shader(&spv_col_fs())?;
+    let dsl_bindings = [vk::DescriptorSetLayoutBinding::default()
+        .binding(0)
+        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+        .descriptor_count(1)
+        .stage_flags(vk::ShaderStageFlags::VERTEX)];
+    let dsl = unsafe {
+        ctx.device.create_descriptor_set_layout(
+            &vk::DescriptorSetLayoutCreateInfo::default()
+                .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
+                .bindings(&dsl_bindings),
+            None,
+        )
+    }
+    .map_err(|e| format!("L11 dsl: {e:?}"))?;
+    let pl = unsafe {
+        ctx.device.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default().set_layouts(&[dsl]),
+            None,
+        )
+    }
+    .map_err(|e| format!("L11 pl: {e:?}"))?;
+
+    let c_fmts = [vk::Format::R8G8B8A8_UNORM];
+    let mut dyn_ren = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&c_fmts);
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vs_mod)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(fs_mod)
+            .name(c"main"),
+    ];
+    let vbind = [vk::VertexInputBindingDescription::default()
+        .binding(0)
+        .stride(12)
+        .input_rate(vk::VertexInputRate::VERTEX)];
+    let vattr = [vk::VertexInputAttributeDescription::default()
+        .location(0)
+        .binding(0)
+        .format(vk::Format::R32G32B32_SFLOAT)
+        .offset(0)];
+    let vi = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&vbind)
+        .vertex_attribute_descriptions(&vattr);
+    let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let vp_st = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let rs = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let ms = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let ds = vk::PipelineDepthStencilStateCreateInfo::default();
+    let ba = [vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let cb_st = vk::PipelineColorBlendStateCreateInfo::default().attachments(&ba);
+    let dyn_st = vk::PipelineDynamicStateCreateInfo::default()
+        .dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
+    let pipe = unsafe {
+        ctx.device.create_graphics_pipelines(
+            vk::PipelineCache::null(),
+            &[vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vi)
+                .input_assembly_state(&ia)
+                .viewport_state(&vp_st)
+                .rasterization_state(&rs)
+                .multisample_state(&ms)
+                .depth_stencil_state(&ds)
+                .color_blend_state(&cb_st)
+                .dynamic_state(&dyn_st)
+                .layout(pl)
+                .push_next(&mut dyn_ren)],
+            None,
+        )
+    }
+    .map_err(|(_, e)| format!("L11 pipe: {e:?}"))?[0];
+
+    // 3 vertical strips across x=[-1..1]: left [-0.95,-0.4], center [-0.25,0.25], right [0.4,0.95]
+    let mut vbytes = Vec::new();
+    for &(x0, x1) in &[(-0.95f32, -0.4f32), (-0.25, 0.25), (0.4, 0.95)] {
+        for (vx, vy) in [(x0, -0.8f32), (x1, -0.8), (x1, 0.8), (x0, 0.8)] {
+            for f in [vx, vy, 0.5f32] {
+                vbytes.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+    }
+    let indices: [u32; 6] = [0, 1, 2, 0, 2, 3];
+    let ibytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+    let (vb, vmem) = ctx.alloc_buffer(vbytes.len() as u64, vk::BufferUsageFlags::VERTEX_BUFFER)?;
+    ctx.upload_buffer(vmem, &vbytes)?;
+    let (ib, imem) = ctx.alloc_buffer(ibytes.len() as u64, vk::BufferUsageFlags::INDEX_BUFFER)?;
+    ctx.upload_buffer(imem, &ibytes)?;
+
+    // Push-descriptor SSBO: draw 0 -> Red, draw 1 -> Green, draw 2 -> Blue
+    let draw_colors: [[f32; 4]; 3] = [
+        [1.0, 0.0, 0.0, 1.0],
+        [0.0, 1.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0, 1.0],
+    ];
+    let cbytes: Vec<u8> = draw_colors
+        .iter()
+        .flat_map(|c| c.iter())
+        .flat_map(|f| f.to_le_bytes())
+        .collect();
+    let (cbuf, cmem) = ctx.alloc_buffer(cbytes.len() as u64, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+    ctx.upload_buffer(cmem, &cbytes)?;
+
+    // 3 VkDrawIndexedIndirectCommand entries (20B each); count_buf = 2 so draw 2 is skipped.
+    let mut ind_bytes = Vec::new();
+    for draw_i in 0u32..3 {
+        let cmd = vk::DrawIndexedIndirectCommand {
+            index_count: 6,
+            instance_count: 1,
+            first_index: 0,
+            vertex_offset: (draw_i * 4) as i32,
+            first_instance: 0,
+        };
+        for w in [
+            cmd.index_count,
+            cmd.instance_count,
+            cmd.first_index,
+            cmd.vertex_offset as u32,
+            cmd.first_instance,
+        ] {
+            ind_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    let (ind_buf, ind_mem) = ctx.alloc_buffer(
+        ind_bytes.len() as u64,
+        vk::BufferUsageFlags::INDIRECT_BUFFER,
+    )?;
+    ctx.upload_buffer(ind_mem, &ind_bytes)?;
+    let (cnt_buf, cnt_mem) = ctx.alloc_buffer(16, vk::BufferUsageFlags::INDIRECT_BUFFER)?;
+    ctx.upload_buffer(cnt_mem, &2u32.to_le_bytes())?;
+
+    ctx.record_and_submit(|cb| {
+        let ca = [vk::RenderingAttachmentInfo::default()
+            .image_view(col_view)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue {
+                color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] },
+            })];
+        let rinfo = vk::RenderingInfo::default()
+            .render_area(vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D { width: W, height: H },
+            })
+            .layer_count(1)
+            .color_attachments(&ca);
+        let vp = [vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: W as f32,
+            height: H as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }];
+        let sc = [vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D { width: W, height: H },
+        }];
+        let push_bi = [vk::DescriptorBufferInfo::default()
+            .buffer(cbuf)
+            .offset(0)
+            .range(cbytes.len() as u64)];
+        let push_w = [vk::WriteDescriptorSet::default()
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&push_bi)];
+        unsafe {
+            ctx.device.cmd_begin_rendering(cb, &rinfo);
+            ctx.device
+                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipe);
+            ctx.device.cmd_set_viewport(cb, 0, &vp);
+            ctx.device.cmd_set_scissor(cb, 0, &sc);
+            ctx.push_desc_ext.cmd_push_descriptor_set(
+                cb,
+                vk::PipelineBindPoint::GRAPHICS,
+                pl,
+                0,
+                &push_w,
+            );
+            ctx.device.cmd_bind_vertex_buffers(cb, 0, &[vb], &[0]);
+            ctx.device
+                .cmd_bind_index_buffer(cb, ib, 0, vk::IndexType::UINT32);
+            ctx.device
+                .cmd_draw_indexed_indirect_count(cb, ind_buf, 0, cnt_buf, 0, 3, 20);
+            ctx.device.cmd_end_rendering(cb);
+        }
+    })?;
+
+    let raw = ctx.copy_img_to_buf(col_img, W, H, vk::ImageAspectFlags::COLOR, u64::from(W * H * 4))?;
+    let px = |x: u32, y: u32| -> &[u8] {
+        let o = ((y * W + x) * 4) as usize;
+        &raw[o..o + 4]
+    };
+    let left = px(10, 16); // x ~ -0.68 -> draw 0 (Red)
+    let mid = px(32, 16); // x ~ 0.0 -> draw 1 (Green)
+    let right = px(54, 16); // x ~ +0.68 -> draw 2 skipped -> Black clear
+    if left != [255, 0, 0, 255] || mid != [0, 255, 0, 255] || right != [0, 0, 0, 255] {
+        return Err(format!(
+            "L11 DrawIndexedIndirectCount+gl_DrawID mismatch: left={left:?} mid={mid:?} right={right:?}"
+        ));
+    }
+
+    unsafe {
+        ctx.device.destroy_pipeline(pipe, None);
+        ctx.device.destroy_pipeline_layout(pl, None);
+        ctx.device.destroy_descriptor_set_layout(dsl, None);
+        ctx.device.destroy_shader_module(vs_mod, None);
+        ctx.device.destroy_shader_module(fs_mod, None);
+        for (b, m) in [
+            (vb, vmem),
+            (ib, imem),
+            (cbuf, cmem),
+            (ind_buf, ind_mem),
+            (cnt_buf, cnt_mem),
+        ] {
+            ctx.device.destroy_buffer(b, None);
+            ctx.device.free_memory(m, None);
+        }
+        ctx.device.destroy_image_view(col_view, None);
+        ctx.device.destroy_image(col_img, None);
+        ctx.device.free_memory(col_mem, None);
+    }
+    Ok(())
+}
+
+fn run_l12(ctx: &VkCtx) -> Result<(), String> {
+    // 4x4 2-mip image: pass 1 compute (LDS+subgroup) writes mip 0, pass 2 LINEAR blit -> mip 1,
+    // pass 3 graphics samples mip 1 onto 16x16 RT with timestamps + CopyQueryPoolResults,
+    // pass 4 compute post-process extracts pixel into SSBO.
+    let (mip_img, mip_mem, mip0_view) = ctx.alloc_image_2d(
+        4,
+        4,
+        2,
+        1,
+        vk::Format::R8G8B8A8_UNORM,
+        vk::ImageUsageFlags::STORAGE
+            | vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::TRANSFER_DST,
+        vk::ImageCreateFlags::empty(),
+        vk::ImageViewType::TYPE_2D,
+        vk::ImageAspectFlags::COLOR,
+    )?;
+    let mip1_view = unsafe {
+        ctx.device.create_image_view(
+            &vk::ImageViewCreateInfo::default()
+                .image(mip_img)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(vk::Format::R8G8B8A8_UNORM)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 1,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                }),
+            None,
+        )
+    }
+    .map_err(|e| format!("L12 mip1_view: {e:?}"))?;
+
+    const RW: u32 = 16;
+    const RH: u32 = 16;
+    let (rt_img, rt_mem, rt_view) = ctx.alloc_image_2d(
+        RW,
+        RH,
+        1,
+        1,
+        vk::Format::R8G8B8A8_UNORM,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE,
+        vk::ImageCreateFlags::empty(),
+        vk::ImageViewType::TYPE_2D,
+        vk::ImageAspectFlags::COLOR,
+    )?;
+
+    let c1_mod = ctx.create_shader(&spv_l12_subgroup_lds_comp())?;
+    let vs_mod = ctx.create_shader(&spv_pos_uv_vs())?;
+    let fs_mod = ctx.create_shader(&spv_l12_sample_fs())?;
+    let c4_mod = ctx.create_shader(&spv_l12_postprocess_comp())?;
+
+    let c1_dsl = unsafe {
+        ctx.device.create_descriptor_set_layout(
+            &vk::DescriptorSetLayoutCreateInfo::default().bindings(&[
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            ]),
+            None,
+        )
+    }
+    .map_err(|e| format!("L12 c1_dsl: {e:?}"))?;
+    let c1_pl = unsafe {
+        ctx.device.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default().set_layouts(&[c1_dsl]),
+            None,
+        )
+    }
+    .map_err(|e| format!("L12 c1_pl: {e:?}"))?;
+    let c1_pipe = unsafe {
+        ctx.device.create_compute_pipelines(
+            vk::PipelineCache::null(),
+            &[vk::ComputePipelineCreateInfo::default()
+                .stage(
+                    vk::PipelineShaderStageCreateInfo::default()
+                        .stage(vk::ShaderStageFlags::COMPUTE)
+                        .module(c1_mod)
+                        .name(c"main"),
+                )
+                .layout(c1_pl)],
+            None,
+        )
+    }
+    .map_err(|(_, e)| format!("L12 c1_pipe: {e:?}"))?[0];
+
+    let g_dsl = unsafe {
+        ctx.device.create_descriptor_set_layout(
+            &vk::DescriptorSetLayoutCreateInfo::default().bindings(&[
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            ]),
+            None,
+        )
+    }
+    .map_err(|e| format!("L12 g_dsl: {e:?}"))?;
+    let g_pl = unsafe {
+        ctx.device.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default().set_layouts(&[g_dsl]),
+            None,
+        )
+    }
+    .map_err(|e| format!("L12 g_pl: {e:?}"))?;
+
+    let c_fmts = [vk::Format::R8G8B8A8_UNORM];
+    let mut dyn_ren = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&c_fmts);
+    let g_stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vs_mod)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(fs_mod)
+            .name(c"main"),
+    ];
+    let vbind = [vk::VertexInputBindingDescription::default()
+        .binding(0)
+        .stride(20)
+        .input_rate(vk::VertexInputRate::VERTEX)];
+    let vattr = [
+        vk::VertexInputAttributeDescription::default()
+            .location(0)
+            .binding(0)
+            .format(vk::Format::R32G32B32_SFLOAT)
+            .offset(0),
+        vk::VertexInputAttributeDescription::default()
+            .location(1)
+            .binding(0)
+            .format(vk::Format::R32G32_SFLOAT)
+            .offset(12),
+    ];
+    let vi = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&vbind)
+        .vertex_attribute_descriptions(&vattr);
+    let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let vp_st = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let rs = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let ms = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let ds_st = vk::PipelineDepthStencilStateCreateInfo::default();
+    let ba = [vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let cb_st = vk::PipelineColorBlendStateCreateInfo::default().attachments(&ba);
+    let dyn_st = vk::PipelineDynamicStateCreateInfo::default()
+        .dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
+    let g_pipe = unsafe {
+        ctx.device.create_graphics_pipelines(
+            vk::PipelineCache::null(),
+            &[vk::GraphicsPipelineCreateInfo::default()
+                .stages(&g_stages)
+                .vertex_input_state(&vi)
+                .input_assembly_state(&ia)
+                .viewport_state(&vp_st)
+                .rasterization_state(&rs)
+                .multisample_state(&ms)
+                .depth_stencil_state(&ds_st)
+                .color_blend_state(&cb_st)
+                .dynamic_state(&dyn_st)
+                .layout(g_pl)
+                .push_next(&mut dyn_ren)],
+            None,
+        )
+    }
+    .map_err(|(_, e)| format!("L12 g_pipe: {e:?}"))?[0];
+
+    let c4_dsl = unsafe {
+        ctx.device.create_descriptor_set_layout(
+            &vk::DescriptorSetLayoutCreateInfo::default().bindings(&[
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            ]),
+            None,
+        )
+    }
+    .map_err(|e| format!("L12 c4_dsl: {e:?}"))?;
+    let c4_pl = unsafe {
+        ctx.device.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default().set_layouts(&[c4_dsl]),
+            None,
+        )
+    }
+    .map_err(|e| format!("L12 c4_pl: {e:?}"))?;
+    let c4_pipe = unsafe {
+        ctx.device.create_compute_pipelines(
+            vk::PipelineCache::null(),
+            &[vk::ComputePipelineCreateInfo::default()
+                .stage(
+                    vk::PipelineShaderStageCreateInfo::default()
+                        .stage(vk::ShaderStageFlags::COMPUTE)
+                        .module(c4_mod)
+                        .name(c"main"),
+                )
+                .layout(c4_pl)],
+            None,
+        )
+    }
+    .map_err(|(_, e)| format!("L12 c4_pipe: {e:?}"))?[0];
+
+    let dp = unsafe {
+        ctx.device.create_descriptor_pool(
+            &vk::DescriptorPoolCreateInfo::default()
+                .max_sets(3)
+                .pool_sizes(&[
+                    vk::DescriptorPoolSize {
+                        ty: vk::DescriptorType::STORAGE_IMAGE,
+                        descriptor_count: 2,
+                    },
+                    vk::DescriptorPoolSize {
+                        ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                        descriptor_count: 1,
+                    },
+                    vk::DescriptorPoolSize {
+                        ty: vk::DescriptorType::STORAGE_BUFFER,
+                        descriptor_count: 1,
+                    },
+                ]),
+            None,
+        )
+    }
+    .map_err(|e| format!("L12 dp: {e:?}"))?;
+    let sets = unsafe {
+        ctx.device.allocate_descriptor_sets(
+            &vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(dp)
+                .set_layouts(&[c1_dsl, g_dsl, c4_dsl]),
+        )
+    }
+    .map_err(|e| format!("L12 alloc sets: {e:?}"))?;
+
+    let sampler = unsafe {
+        ctx.device.create_sampler(
+            &vk::SamplerCreateInfo::default()
+                .mag_filter(vk::Filter::NEAREST)
+                .min_filter(vk::Filter::NEAREST),
+            None,
+        )
+    }
+    .map_err(|e| format!("L12 sampler: {e:?}"))?;
+
+    // Fullscreen quad sampling UV=(0.25, 0.25) -> mip 1 texel (0,0) across entire 16x16 RT.
+    let mut vbytes = Vec::new();
+    for (x, y) in [
+        (-1.0f32, -1.0f32),
+        (1.0, -1.0),
+        (1.0, 1.0),
+        (-1.0, -1.0),
+        (1.0, 1.0),
+        (-1.0, 1.0),
+    ] {
+        for f in [x, y, 0.5f32, 0.25f32, 0.25f32] {
+            vbytes.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    let (vb, vmem) = ctx.alloc_buffer(vbytes.len() as u64, vk::BufferUsageFlags::VERTEX_BUFFER)?;
+    ctx.upload_buffer(vmem, &vbytes)?;
+    let (out_buf, out_mem) = ctx.alloc_buffer(64, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+    let (ts_buf, ts_mem) = ctx.alloc_buffer(64, vk::BufferUsageFlags::TRANSFER_DST)?;
+
+    let ts_qp = unsafe {
+        ctx.device.create_query_pool(
+            &vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(2),
+            None,
+        )
+    }
+    .map_err(|e| format!("L12 ts_qp: {e:?}"))?;
+
+    let i1 = [vk::DescriptorImageInfo::default()
+        .image_view(mip0_view)
+        .image_layout(vk::ImageLayout::GENERAL)];
+    let ig = [vk::DescriptorImageInfo::default()
+        .sampler(sampler)
+        .image_view(mip1_view)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let i4 = [vk::DescriptorImageInfo::default()
+        .image_view(rt_view)
+        .image_layout(vk::ImageLayout::GENERAL)];
+    let b4 = [vk::DescriptorBufferInfo::default().buffer(out_buf).offset(0).range(64)];
+    unsafe {
+        ctx.device.update_descriptor_sets(
+            &[
+                vk::WriteDescriptorSet::default()
+                    .dst_set(sets[0])
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&i1),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(sets[1])
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&ig),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(sets[2])
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&i4),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(sets[2])
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&b4),
+            ],
+            &[],
+        );
+    }
+
+    ctx.record_and_submit(|cb| {
+        let blit_reg = [vk::ImageBlit::default()
+            .src_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .src_offsets([
+                vk::Offset3D { x: 0, y: 0, z: 0 },
+                vk::Offset3D { x: 4, y: 4, z: 1 },
+            ])
+            .dst_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .dst_offsets([
+                vk::Offset3D { x: 0, y: 0, z: 0 },
+                vk::Offset3D { x: 2, y: 2, z: 1 },
+            ])];
+        let ca = [vk::RenderingAttachmentInfo::default()
+            .image_view(rt_view)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue {
+                color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] },
+            })];
+        let rinfo = vk::RenderingInfo::default()
+            .render_area(vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D { width: RW, height: RH },
+            })
+            .layer_count(1)
+            .color_attachments(&ca);
+        let vp = [vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: RW as f32,
+            height: RH as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }];
+        let sc = [vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D { width: RW, height: RH },
+        }];
+        unsafe {
+            ctx.device.cmd_reset_query_pool(cb, ts_qp, 0, 2);
+            // Pass 1: compute subgroup + LDS -> mip 0
+            ctx.device
+                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, c1_pipe);
+            ctx.device
+                .cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, c1_pl, 0, &[sets[0]], &[]);
+            ctx.device.cmd_dispatch(cb, 1, 1, 1);
+            // Pass 2: LINEAR mipmap blit mip 0 -> mip 1
+            ctx.device.cmd_blit_image(
+                cb,
+                mip_img,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                mip_img,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &blit_reg,
+                vk::Filter::LINEAR,
+            );
+            // Pass 3: timestamps + dynamic rendering sampling mip 1
+            ctx.device
+                .cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, ts_qp, 0);
+            ctx.device.cmd_begin_rendering(cb, &rinfo);
+            ctx.device
+                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, g_pipe);
+            ctx.device.cmd_set_viewport(cb, 0, &vp);
+            ctx.device.cmd_set_scissor(cb, 0, &sc);
+            ctx.device
+                .cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, g_pl, 0, &[sets[1]], &[]);
+            ctx.device.cmd_bind_vertex_buffers(cb, 0, &[vb], &[0]);
+            ctx.device.cmd_draw(cb, 6, 1, 0, 0);
+            ctx.device.cmd_end_rendering(cb);
+            ctx.device
+                .cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, ts_qp, 1);
+            ctx.device.cmd_copy_query_pool_results(
+                cb,
+                ts_qp,
+                0,
+                2,
+                ts_buf,
+                0,
+                16,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY,
+            );
+            // Pass 4: post-process compute reading sampled target -> out_buf
+            ctx.device
+                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, c4_pipe);
+            ctx.device
+                .cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, c4_pl, 0, &[sets[2]], &[]);
+            ctx.device.cmd_dispatch(cb, 1, 1, 1);
+        }
+    })?;
+
+    let post_raw = ctx.read_buffer(out_mem, 16)?;
+    let rgba: Vec<u32> = post_raw
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if rgba[0].abs_diff(100) > 2 || rgba[1].abs_diff(50) > 2 || rgba[2] > 1 || rgba[3] != 255 {
+        return Err(format!(
+            "L12 linear mipmap + subgroup/LDS + postprocess expected ~[100,50,0,255], got {rgba:?}"
+        ));
+    }
+
+    let ts_raw = ctx.read_buffer(ts_mem, 32)?;
+    let ts: Vec<u64> = ts_raw
+        .chunks_exact(8)
+        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    if ts[1] != 1 || ts[3] != 1 || ts[0] == 0 || ts[2] < ts[0] {
+        return Err(format!("L12 timestamp CopyQueryPoolResults invalid: {ts:?}"));
+    }
+
+    unsafe {
+        ctx.device.destroy_query_pool(ts_qp, None);
+        ctx.device.destroy_sampler(sampler, None);
+        ctx.device.destroy_pipeline(c1_pipe, None);
+        ctx.device.destroy_pipeline(g_pipe, None);
+        ctx.device.destroy_pipeline(c4_pipe, None);
+        ctx.device.destroy_pipeline_layout(c1_pl, None);
+        ctx.device.destroy_pipeline_layout(g_pl, None);
+        ctx.device.destroy_pipeline_layout(c4_pl, None);
+        ctx.device.destroy_descriptor_set_layout(c1_dsl, None);
+        ctx.device.destroy_descriptor_set_layout(g_dsl, None);
+        ctx.device.destroy_descriptor_set_layout(c4_dsl, None);
+        ctx.device.destroy_descriptor_pool(dp, None);
+        for sm in [c1_mod, vs_mod, fs_mod, c4_mod] {
+            ctx.device.destroy_shader_module(sm, None);
+        }
+        for (b, m) in [(vb, vmem), (out_buf, out_mem), (ts_buf, ts_mem)] {
+            ctx.device.destroy_buffer(b, None);
+            ctx.device.free_memory(m, None);
+        }
+        ctx.device.destroy_image_view(mip1_view, None);
+        ctx.device.destroy_image_view(mip0_view, None);
+        ctx.device.destroy_image(mip_img, None);
+        ctx.device.free_memory(mip_mem, None);
+        ctx.device.destroy_image_view(rt_view, None);
+        ctx.device.destroy_image(rt_img, None);
+        ctx.device.free_memory(rt_mem, None);
+    }
+    Ok(())
+}
+
 fn main() {
     let filter = parse_only_filter();
     let ctx = match VkCtx::new() {
@@ -3453,7 +5211,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let suites: [(&str, fn(&VkCtx) -> Result<(), String>); 8] = [
+    let suites: [(&str, fn(&VkCtx) -> Result<(), String>); 12] = [
         ("L1", run_l1),
         ("L2", run_l2),
         ("L3", run_l3),
@@ -3462,6 +5220,10 @@ fn main() {
         ("L6", run_l6),
         ("L7", run_l7),
         ("L8", run_l8),
+        ("L9", run_l9),
+        ("L10", run_l10),
+        ("L11", run_l11),
+        ("L12", run_l12),
     ];
     let mut ran = 0usize;
     let mut failed: Vec<String> = Vec::new();

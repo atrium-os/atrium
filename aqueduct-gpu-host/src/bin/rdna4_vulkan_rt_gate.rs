@@ -2005,6 +2005,7 @@ mod tests {
                 allow_rt_pipeline: true,
                 allow_ray_query: true,
                 allow_bda: true,
+                allow_descriptor_indexing: true,
             },
         )
         .expect("shader_validator rejected gate SPIR-V");

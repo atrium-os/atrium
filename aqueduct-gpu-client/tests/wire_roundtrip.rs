@@ -457,3 +457,147 @@ fn regression_rt_shader_group_handles_rejects_mismatched_length() {
     }
     host_thread.join().unwrap();
 }
+
+#[test]
+fn query_pool_lifecycle_and_results_roundtrip() {
+    let (mut client, mut host) = paired();
+
+    let host_thread = thread::spawn(move || {
+        let _ = host.recv_message().unwrap();
+        host_reply(&mut host, OP_GPU_HANDSHAKE, &HandshakeResponse {
+            protocol_version: PROTOCOL_VERSION,
+            backend: BackendId::new(GpuVendor::Amd, 0x1201),
+            caps: HandshakeResponse::CAPS_CHECKED_COMPUTE
+                | HandshakeResponse::CAPS_FULL_GRAPHICS
+                | HandshakeResponse::CAPS_DESCRIPTOR_INDEXING
+                | HandshakeResponse::CAPS_GPU_QUERIES
+                | HandshakeResponse::CAPS_DRAW_INDIRECT_COUNT,
+            max_frame_bytes: 1 << 20,
+            max_fences_inflight: 16,
+        });
+
+        let req = host.recv_message().unwrap();
+        assert_eq!(req.op, OP_GPU_QUERY_POOL_CREATE);
+        assert_ne!(req.flags & flag::RESPONSE_EXPECTED, 0);
+        let create: QueryPoolCreatePayload = postcard::from_bytes(&req.payload).unwrap();
+        assert_eq!(create.query_type, QueryType::Occlusion);
+        assert_eq!(create.query_count, 4);
+        host_reply(&mut host, OP_GPU_QUERY_POOL_CREATE, &Ok::<(), String>(()));
+
+        let req = host.recv_message().unwrap();
+        assert_eq!(req.op, OP_GPU_QUERY_POOL_RESET);
+        assert_ne!(req.flags & flag::RESPONSE_EXPECTED, 0);
+        let reset: QueryPoolResetPayload = postcard::from_bytes(&req.payload).unwrap();
+        assert_eq!(reset.pool_id, create.pool_id);
+        assert_eq!(reset.first_query, 1);
+        assert_eq!(reset.query_count, 2);
+        host_reply(&mut host, OP_GPU_QUERY_POOL_RESET, &Ok::<(), String>(()));
+
+        let req = host.recv_message().unwrap();
+        assert_eq!(req.op, OP_GPU_QUERY_POOL_RESULTS);
+        assert_ne!(req.flags & flag::RESPONSE_EXPECTED, 0);
+        let get: QueryPoolResultsPayload = postcard::from_bytes(&req.payload).unwrap();
+        assert_eq!(get.pool_id, create.pool_id);
+        assert_eq!(get.first_query, 0);
+        assert_eq!(get.query_count, 4);
+        assert_eq!(get.flags, 0x03);
+        host_reply(&mut host, OP_GPU_QUERY_POOL_RESULTS, &QueryPoolResultsResponse {
+            ready: true,
+            values: vec![10, 0, 0, 42],
+            availability: vec![1, 1, 1, 1],
+        });
+
+        let req = host.recv_message().unwrap();
+        assert_eq!(req.op, OP_GPU_QUERY_POOL_DESTROY);
+        assert_eq!(req.flags & flag::RESPONSE_EXPECTED, 0);
+        let destroy: QueryPoolDestroyPayload = postcard::from_bytes(&req.payload).unwrap();
+        assert_eq!(destroy.pool_id, create.pool_id);
+        host
+    });
+
+    client.handshake(ClientKind::VulkanIcd).unwrap();
+    assert!(client.descriptor_indexing());
+    assert!(client.gpu_queries());
+    assert!(client.draw_indirect_count());
+
+    let pool_id = client.create_query_pool(QueryType::Occlusion, 4).unwrap();
+    client.reset_query_pool(pool_id, 1, 2).unwrap();
+    let res = client.get_query_pool_results(pool_id, 0, 4, 0x03).unwrap();
+    assert!(res.ready);
+    assert_eq!(res.values, vec![10, 0, 0, 42]);
+    assert_eq!(res.availability, vec![1, 1, 1, 1]);
+    client.destroy_query_pool(pool_id).unwrap();
+
+    host_thread.join().unwrap();
+}
+
+#[test]
+fn query_pool_rejects_invalid_counts_and_malformed_response() {
+    let (mut client, mut host) = paired();
+
+    let host_thread = thread::spawn(move || {
+        let _ = host.recv_message().unwrap();
+        host_reply(&mut host, OP_GPU_HANDSHAKE, &HandshakeResponse {
+            protocol_version: PROTOCOL_VERSION,
+            backend: BackendId::new(GpuVendor::Amd, 0x1201),
+            caps: HandshakeResponse::CAPS_GPU_QUERIES,
+            max_frame_bytes: 1 << 20,
+            max_fences_inflight: 16,
+        });
+
+        let req = host.recv_message().unwrap();
+        assert_eq!(req.op, OP_GPU_QUERY_POOL_RESULTS);
+        host_reply(&mut host, OP_GPU_QUERY_POOL_RESULTS, &QueryPoolResultsResponse {
+            ready: true,
+            values: vec![1], // mismatch: requested query_count = 2
+            availability: vec![1],
+        });
+        host
+    });
+
+    client.handshake(ClientKind::VulkanIcd).unwrap();
+
+    let err = client.create_query_pool(QueryType::Timestamp, 0).unwrap_err();
+    assert!(matches!(
+        err,
+        aqueduct_gpu_client::GpuClientError::Validation { opcode: OP_GPU_QUERY_POOL_CREATE, .. }
+    ));
+
+    let err = client
+        .create_query_pool(QueryType::Timestamp, MAX_QUERY_POOL_COUNT + 1)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        aqueduct_gpu_client::GpuClientError::Validation { opcode: OP_GPU_QUERY_POOL_CREATE, .. }
+    ));
+
+    let pool_id = ResourceId::new(IdNamespace::IcdRuntime, 9);
+    let err = client.reset_query_pool(pool_id, u32::MAX - 1, 4).unwrap_err();
+    assert!(matches!(
+        err,
+        aqueduct_gpu_client::GpuClientError::Validation { opcode: OP_GPU_QUERY_POOL_RESET, .. }
+    ));
+    let err = client
+        .reset_query_pool(pool_id, 0, MAX_QUERY_POOL_COUNT + 1)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        aqueduct_gpu_client::GpuClientError::Validation { opcode: OP_GPU_QUERY_POOL_RESET, .. }
+    ));
+
+    let err = client
+        .get_query_pool_results(pool_id, 0, MAX_QUERY_POOL_COUNT + 1, 0)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        aqueduct_gpu_client::GpuClientError::Validation { opcode: OP_GPU_QUERY_POOL_RESULTS, .. }
+    ));
+
+    let err = client.get_query_pool_results(pool_id, 0, 2, 0).unwrap_err();
+    assert!(matches!(
+        err,
+        aqueduct_gpu_client::GpuClientError::Validation { opcode: OP_GPU_QUERY_POOL_RESULTS, .. }
+    ));
+
+    host_thread.join().unwrap();
+}

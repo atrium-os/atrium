@@ -1497,7 +1497,7 @@ impl<'f> Lower<'f> {
                     (ShaderStage::Fragment, BuiltinKind::PrimitiveId) => vec![self.arg(Arg::FsPrimitiveId)],
                     (ShaderStage::Vertex, BuiltinKind::VertexIndex) => vec![self.arg(Arg::VsVertexIndex)],
                     (ShaderStage::Vertex, BuiltinKind::InstanceIndex) => vec![self.arg(Arg::VsInstanceIndex)],
-                    (ShaderStage::Vertex, BuiltinKind::BaseVertex | BuiltinKind::BaseInstance) => {
+                    (ShaderStage::Vertex, BuiltinKind::BaseVertex | BuiltinKind::BaseInstance | BuiltinKind::DrawIndex) => {
                         // 0 for direct draws; the index args are absolute.
                         let d = self.vreg(Class::G);
                         self.code.push(M::GConst { d, imm: 0 });

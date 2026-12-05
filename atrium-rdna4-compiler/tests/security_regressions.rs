@@ -17,6 +17,7 @@ fn empty_fn(name: &str, stage: Stage) -> Function {
         workgroup_bytes: 0,
         buffers: vec![],
         push_bytes: 0,
+        descriptor_arrays: vec![],
         body: vec![],
     }
 }
@@ -788,4 +789,65 @@ fn image_query_size_reads_base_level_and_depth_for_2d_array_and_3d() {
     assert!(text_nolod.contains("S_CSELECT_B32"), "{text_nolod}");
     assert!(bin_nolod.code.contains(&0x5_0019), "missing BASE_LEVEL bitfield constant:\n{text_nolod}");
     assert!(bin_nolod.code.contains(&0xe_0000), "missing DEPTH bitfield constant:\n{text_nolod}");
+}
+
+#[test]
+fn buffer_count_128_promotes_descriptor_table_without_u8_wrap() {
+    use atrium_rdna4_compiler::{compile_with_abi, Abi};
+
+    let mut f = empty_fn("buf128", Stage::Compute);
+    for i in 0..128u32 {
+        f.buffers.push((0, i));
+    }
+    let z = f.new_value(Ty::I32);
+    let loaded = f.new_value(Ty::I32);
+    f.body.push(Node::Inst(Inst { result: Some(z), op: Op::Const(0) }));
+    f.body.push(Node::Inst(Inst {
+        result: Some(loaded),
+        op: Op::Load(Space::Buffer { set: 0, binding: 127 }, z),
+    }));
+    f.body.push(Node::Inst(Inst {
+        result: None,
+        op: Op::Store(Space::Buffer { set: 0, binding: 0 }, z, loaded),
+    }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    let abi = Abi::for_function(&f);
+    assert!(abi.descriptor_table, "128 buffers must promote to descriptor_table = true");
+    assert_eq!(abi.user_sgprs(), 2);
+    assert_eq!(abi.user_sgprs_usize(), 2);
+
+    let bin = compile(&f).expect("128-buffer shader must compile cleanly via descriptor table");
+    assert!(bin.abi.descriptor_table);
+    let mut i = 0;
+    while i < bin.code.len() {
+        let d = atrium_rdna4_isa::decode(&bin.code[i..])
+            .unwrap_or_else(|e| panic!("decode failed at dword {i}: {e:?}"));
+        let mut n = d.words.max(1);
+        let has_lit = d
+            .fields
+            .iter()
+            .any(|(k, v)| (k.starts_with("SRC") || k.starts_with("SSRC")) && *v == 255);
+        let dpp = d.words == 1
+            && d.fields
+                .iter()
+                .any(|(k, v)| *k == "SRC0" && (*v == 250 || *v == 233));
+        if (has_lit || dpp) && i + n < bin.code.len() {
+            n += 1;
+        }
+        i += n;
+    }
+
+    // Manual Abi with descriptor_table = false and 128 buffers must not wrap u8 and must be rejected.
+    let mut bad_abi = abi.clone();
+    bad_abi.descriptor_table = false;
+    assert_eq!(bad_abi.buf_user_sgprs_usize(), 256);
+    assert_eq!(bad_abi.buf_user_sgprs(), u8::MAX);
+    assert_eq!(bad_abi.user_sgprs_usize(), 256);
+    assert_eq!(bad_abi.user_sgprs(), u8::MAX);
+    assert_eq!(bad_abi.buffer_sgpr(127), 254);
+    assert_eq!(bad_abi.buffer_sgpr(128), u8::MAX);
+    let err = compile_with_abi(&f, &Options::default(), bad_abi)
+        .expect_err("manual non-table 128-buffer Abi must be rejected");
+    assert!(matches!(err, Error::Unsupported(_)), "got {err:?}");
 }

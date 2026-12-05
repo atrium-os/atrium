@@ -104,10 +104,14 @@ fn region(r: &mut Region, defs: &HashMap<ValueId, Op>, types: &[Ty]) -> bool {
             Node::Inst(i) => !matches!(
                 i.op,
                 Op::Store(..)
+                    | Op::StoreIndexed { .. }
                     | Op::Atomic(..)
+                    | Op::AtomicIndexed { .. }
                     | Op::AtomicCompareExchange(..)
+                    | Op::AtomicCompareExchangeIndexed { .. }
                     | Op::Barrier
                     | Op::ImageStore { .. }
+                    | Op::ImageStoreIndexed { .. }
                     | Op::RayQueryInitialize { .. }
                     | Op::RayQueryProceed(_)
                     | Op::RayQueryTerminate(_)

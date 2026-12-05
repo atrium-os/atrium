@@ -2257,6 +2257,7 @@ pub fn link_rt_uber_gir_with_bounds(
         workgroup_bytes: desc.raygen.workgroup_bytes,
         buffers: desc.raygen.buffers.clone(),
         push_bytes: desc.raygen.push_bytes,
+        descriptor_arrays: desc.raygen.descriptor_arrays.clone(),
         body: vec![],
     };
     if let Some(sbt_b) = desc.sbt.sbt_buffer {

@@ -15,7 +15,7 @@ use aqueduct_gpu::CLASS_GPU;
 use crate::backend::Backend;
 use crate::resources::{
     AsRecord, BufferRecord, FenceRecord, ImageRecord, ImageViewRecord, MemoryRecord,
-    PipelineRecord, ResourceTable, SamplerRecord, ShaderRecord,
+    PipelineRecord, QueryPoolRecord, ResourceTable, SamplerRecord, ShaderRecord,
 };
 use crate::shader_cache::{CacheKey, LookupResult, ShaderCache};
 use crate::tier2_registry::Tier2Registry;
@@ -23,6 +23,8 @@ use crate::tier2_registry::Tier2Registry;
 // Bounds logical IDs retained by one checked worker, including allocations
 // and fences, which do not themselves occupy F6 buffer/code slots.
 const MAX_CHECKED_RESOURCES: usize = 1024;
+const MAX_QUERY_POOLS_PER_SESSION: usize = 64;
+const MAX_QUERIES_PER_SESSION: u64 = 8192;
 
 /// One connection's worth of state. Constructed by the listener when
 /// a guest connects.
@@ -119,6 +121,11 @@ impl Session {
     /// OP_GPU_BUFFER_READ.  Extend here as new wire-back paths
     /// land.
     fn cleanup(&mut self) {
+        for id in self.table.query_pool_ids().collect::<Vec<_>>() {
+            if self.table.remove_query_pool(id) {
+                self.backend.destroy_query_pool(id);
+            }
+        }
         for id in self.table.as_ids().collect::<Vec<_>>() {
             if self.table.remove_as(id) {
                 self.backend.as_destroyed(id);
@@ -216,6 +223,13 @@ impl Session {
                     let outcome = self.checked_compute_mutation(&m).map_err(|e| e.to_string());
                     return self.send_response(m.op, &outcome);
                 }
+                OP_GPU_QUERY_POOL_CREATE | OP_GPU_QUERY_POOL_RESET
+                    if m.flags & flag::RESPONSE_EXPECTED != 0
+                        && caps & HandshakeResponse::CAPS_GPU_QUERIES != 0 =>
+                {
+                    let outcome = self.checked_compute_mutation(&m).map_err(|e| e.to_string());
+                    return self.send_response(m.op, &outcome);
+                }
                 OP_GPU_IMAGE_DESTROY
                     if caps & (HandshakeResponse::CAPS_CHECKED_GRAPHICS | HandshakeResponse::CAPS_FULL_GRAPHICS) != 0 => {}
                 OP_GPU_IMAGE_VIEW_DESTROY
@@ -233,6 +247,11 @@ impl Session {
                     if caps & (HandshakeResponse::CAPS_RAY_QUERY | HandshakeResponse::CAPS_RAY_TRACING_PIPELINE) != 0 => {}
                 OP_GPU_RT_PIPELINE_CREATE | OP_GPU_RT_SHADER_GROUP_HANDLES
                     if caps & HandshakeResponse::CAPS_RAY_TRACING_PIPELINE != 0 => {}
+                OP_GPU_QUERY_POOL_CREATE
+                | OP_GPU_QUERY_POOL_DESTROY
+                | OP_GPU_QUERY_POOL_RESET
+                | OP_GPU_QUERY_POOL_RESULTS
+                    if caps & HandshakeResponse::CAPS_GPU_QUERIES != 0 => {}
                 OP_GPU_HANDSHAKE | OP_GPU_MEMORY_CREATE | OP_GPU_MEMORY_DESTROY |
                 OP_GPU_BUFFER_DESTROY | OP_GPU_BUFFER_READ | OP_GPU_SHADER_RESOLVE |
                 OP_GPU_SHADER_UPLOAD | OP_GPU_PIPELINE_DESTROY |
@@ -268,6 +287,10 @@ impl Session {
             OP_GPU_AS_BUILD_SIZES          => self.handle_as_build_sizes(m),
             OP_GPU_RT_PIPELINE_CREATE      => self.handle_rt_pipeline_create(m),
             OP_GPU_RT_SHADER_GROUP_HANDLES => self.handle_rt_shader_group_handles(m),
+            OP_GPU_QUERY_POOL_CREATE       => self.handle_query_pool_create(m),
+            OP_GPU_QUERY_POOL_DESTROY      => self.handle_query_pool_destroy(m),
+            OP_GPU_QUERY_POOL_RESET        => self.handle_query_pool_reset(m),
+            OP_GPU_QUERY_POOL_RESULTS      => self.handle_query_pool_results(m),
             OP_GPU_SUBMIT_FRAME            => self.handle_submit_frame(m),
             OP_GPU_WAIT_FENCE              => self.handle_wait_fence(m),
             OP_GPU_SHARE_SURFACE           => self.handle_share_surface(m),
@@ -407,6 +430,18 @@ impl Session {
                 ResourceTable::validate_namespace(req.fence_id).map_err(anyhow::Error::msg)?;
                 ensure!(self.table.fence_signalled(req.fence_id).is_none(), "fence already exists");
                 self.table.insert_fence(req.fence_id);
+            }
+            OP_GPU_QUERY_POOL_CREATE => {
+                let caps = self.backend.caps();
+                ensure!(caps & HandshakeResponse::CAPS_GPU_QUERIES != 0, "GPU queries unavailable");
+                let req: QueryPoolCreatePayload = postcard::from_bytes(&m.payload)?;
+                self.validate_and_create_query_pool(&req).map_err(anyhow::Error::msg)?;
+            }
+            OP_GPU_QUERY_POOL_RESET => {
+                let caps = self.backend.caps();
+                ensure!(caps & HandshakeResponse::CAPS_GPU_QUERIES != 0, "GPU queries unavailable");
+                let req: QueryPoolResetPayload = postcard::from_bytes(&m.payload)?;
+                self.validate_and_reset_query_pool(&req).map_err(anyhow::Error::msg)?;
             }
             OP_GPU_SUBMIT_FRAME => {
                 let req: SubmitFramePayload = postcard::from_bytes(&m.payload)?;
@@ -910,6 +945,7 @@ impl Session {
                 allow_rt_pipeline: caps & HandshakeResponse::CAPS_RAY_TRACING_PIPELINE != 0,
                 allow_ray_query: caps & HandshakeResponse::CAPS_RAY_QUERY != 0,
                 allow_bda: caps & HandshakeResponse::CAPS_BUFFER_DEVICE_ADDRESS != 0,
+                allow_descriptor_indexing: caps & HandshakeResponse::CAPS_DESCRIPTOR_INDEXING != 0,
             };
             if let Err(e) = crate::shader_validator::validate_spirv_with_options(
                 &req.bytecode,
@@ -1435,6 +1471,144 @@ impl Session {
             }
         };
         self.send_response(OP_GPU_RT_SHADER_GROUP_HANDLES, &resp)
+    }
+
+    fn validate_and_create_query_pool(&mut self, req: &QueryPoolCreatePayload) -> Result<(), String> {
+        ResourceTable::validate_namespace(req.pool_id).map_err(str::to_string)?;
+        if self.table.get_query_pool(req.pool_id).is_some() {
+            return Err("query pool already exists".into());
+        }
+        if req.query_count == 0 || req.query_count > MAX_QUERY_POOL_COUNT {
+            return Err(format!(
+                "query_count {} out of range 1..={MAX_QUERY_POOL_COUNT}",
+                req.query_count
+            ));
+        }
+        if self.table.query_pool_count() >= MAX_QUERY_POOLS_PER_SESSION {
+            return Err("session query pool quota exceeded".into());
+        }
+        if self
+            .table
+            .total_query_count()
+            .saturating_add(u64::from(req.query_count))
+            > MAX_QUERIES_PER_SESSION
+        {
+            return Err("session total query count quota exceeded".into());
+        }
+        if self.backend.caps() & HandshakeResponse::CAPS_CHECKED_COMPUTE != 0
+            && self.table.live_count() >= MAX_CHECKED_RESOURCES
+        {
+            return Err("native session resource quota".into());
+        }
+        self.backend
+            .create_query_pool(req.pool_id, req.query_type, req.query_count)?;
+        self.table.insert_query_pool(
+            req.pool_id,
+            QueryPoolRecord {
+                query_type: req.query_type,
+                query_count: req.query_count,
+            },
+        );
+        Ok(())
+    }
+
+    fn validate_and_reset_query_pool(&self, req: &QueryPoolResetPayload) -> Result<(), String> {
+        let pool = self
+            .table
+            .get_query_pool(req.pool_id)
+            .ok_or_else(|| "query pool not created on this session".to_string())?;
+        if req
+            .first_query
+            .checked_add(req.query_count)
+            .is_none_or(|end| end > pool.query_count)
+        {
+            return Err(format!(
+                "query reset range {}..+{:?} exceeds pool count {}",
+                req.first_query, req.query_count, pool.query_count
+            ));
+        }
+        self.backend
+            .reset_query_pool(req.pool_id, req.first_query, req.query_count)
+    }
+
+    fn handle_query_pool_create(&mut self, m: Message) -> Result<()> {
+        let req: QueryPoolCreatePayload = postcard::from_bytes(&m.payload)?;
+        if let Err(why) = self.validate_and_create_query_pool(&req) {
+            self.send_validation_err(OP_GPU_QUERY_POOL_CREATE, Some(req.pool_id), &why)?;
+        }
+        Ok(())
+    }
+
+    fn handle_query_pool_destroy(&mut self, m: Message) -> Result<()> {
+        let req: QueryPoolDestroyPayload = postcard::from_bytes(&m.payload)?;
+        if self.table.remove_query_pool(req.pool_id) {
+            self.backend.destroy_query_pool(req.pool_id);
+        }
+        Ok(())
+    }
+
+    fn handle_query_pool_reset(&mut self, m: Message) -> Result<()> {
+        let req: QueryPoolResetPayload = postcard::from_bytes(&m.payload)?;
+        if let Err(why) = self.validate_and_reset_query_pool(&req) {
+            self.send_validation_err(OP_GPU_QUERY_POOL_RESET, Some(req.pool_id), &why)?;
+        }
+        Ok(())
+    }
+
+    fn handle_query_pool_results(&mut self, m: Message) -> Result<()> {
+        let req: QueryPoolResultsPayload = postcard::from_bytes(&m.payload)?;
+        let resp = match self.table.get_query_pool(req.pool_id) {
+            None => {
+                self.send_validation_err(
+                    OP_GPU_QUERY_POOL_RESULTS,
+                    Some(req.pool_id),
+                    "query pool not created on this session",
+                )?;
+                QueryPoolResultsResponse {
+                    ready: false,
+                    values: Vec::new(),
+                    availability: Vec::new(),
+                }
+            }
+            Some(pool)
+                if req
+                    .first_query
+                    .checked_add(req.query_count)
+                    .is_none_or(|end| end > pool.query_count) =>
+            {
+                self.send_validation_err(
+                    OP_GPU_QUERY_POOL_RESULTS,
+                    Some(req.pool_id),
+                    "query results range exceeds pool query_count",
+                )?;
+                QueryPoolResultsResponse {
+                    ready: false,
+                    values: Vec::new(),
+                    availability: Vec::new(),
+                }
+            }
+            Some(_) => match self.backend.get_query_pool_results(
+                req.pool_id,
+                req.first_query,
+                req.query_count,
+                req.flags,
+            ) {
+                Ok(r) => r,
+                Err(diag) => {
+                    self.send_validation_err(
+                        OP_GPU_QUERY_POOL_RESULTS,
+                        Some(req.pool_id),
+                        &diag,
+                    )?;
+                    QueryPoolResultsResponse {
+                        ready: false,
+                        values: Vec::new(),
+                        availability: Vec::new(),
+                    }
+                }
+            },
+        };
+        self.send_response(OP_GPU_QUERY_POOL_RESULTS, &resp)
     }
 
     /// `OP_GPU_PRESENT` — forward to the backend's `present` hook.

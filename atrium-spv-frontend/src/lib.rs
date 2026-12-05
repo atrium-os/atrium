@@ -190,6 +190,17 @@ pub fn translate_with_options(
                 // gl_InstanceIndex / gl_BaseInstance / gl_BaseVertex /
                 // gl_DrawID.
                 | C::DrawParameters
+                // Descriptor indexing & NonUniform (SPV_EXT_descriptor_indexing / SPIR-V 1.5).
+                | C::UniformBufferArrayDynamicIndexing
+                | C::SampledImageArrayDynamicIndexing
+                | C::StorageBufferArrayDynamicIndexing
+                | C::StorageImageArrayDynamicIndexing
+                | C::ShaderNonUniform
+                | C::RuntimeDescriptorArray
+                | C::UniformBufferArrayNonUniformIndexing
+                | C::SampledImageArrayNonUniformIndexing
+                | C::StorageBufferArrayNonUniformIndexing
+                | C::StorageImageArrayNonUniformIndexing
                 // Hardware ray tracing & ray queries (SPV_KHR_ray_query / SPV_KHR_ray_tracing).
                 | C::RayQueryKHR
                 | C::RayTracingKHR

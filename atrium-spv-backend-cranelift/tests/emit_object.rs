@@ -59,6 +59,7 @@ fn build_minimal_fragment_module() -> Module {
             ubo_bindings: std::collections::HashMap::new(),
             varying_output_bytes: 0,
             scratch_bytes: 0,
+            descriptor_arrays: Vec::new(),
     };
     Module {
         functions: vec![func],

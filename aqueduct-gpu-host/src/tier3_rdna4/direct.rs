@@ -403,21 +403,46 @@ pub(crate) fn plan_direct_graphics(
     })
 }
 
+#[derive(Debug, Default)]
+struct PendingQueryWrites {
+    entries: Vec<(ResourceId, u32)>,
+}
+
+impl PendingQueryWrites {
+    fn push(&mut self, pool_id: ResourceId, query: u32) {
+        self.entries.push((pool_id, query));
+    }
+
+    fn remove_range(&mut self, pool_id: ResourceId, first_query: u32, query_count: u32) {
+        let end = first_query.saturating_add(query_count);
+        self.entries
+            .retain(|&(pid, q)| pid != pool_id || q < first_query || q >= end);
+    }
+
+    fn commit(&mut self, mut mark_written: impl FnMut(ResourceId, u32)) {
+        for (pid, q) in self.entries.drain(..) {
+            mark_written(pid, q);
+        }
+    }
+}
+
 #[cfg(target_os = "freebsd")]
 mod hw {
+    use super::PendingQueryWrites;
     use super::super::direct_wave_a::{
         build_as_from_entry, build_graphics_pipeline_state, build_ps_user_sgprs,
         build_sampler_desc_from_payload, build_vs_user_sgprs, clip_clear_rect,
         compute_image_footprint, convert_vertex_attributes, estimate_as_build_sizes,
-        execute_blit_region_pixels, image_subresource_offset, is_fast_graphics_target,
-        map_vk_compare_op, map_vk_stencil_op, map_wire_index_type, pack_full_descriptor_table,
-        pack_rt_handles, parse_begin_render_pass, parse_bind_color_attachments,
-        parse_blit_regions, parse_buf_img_copy_regions, refit_as_from_entry,
-        resolve_view_array_slice, validate_copy_buffer, validate_copy_image_regions,
-        validate_dispatch_groups, validate_draw_vertex_bounds, validate_indirect_draw_params,
-        validate_sbt_region, vk_format_to_image_kind, AccelDescSource, BlasLookupInfo,
-        BoundDescriptors, DirectImageKind, DynamicGraphicsOverrides, ImageDescSource,
-        ImageLayoutInfo, PreparedRtPipeline, MAX_IMAGE_BYTES, MAX_RT_VARIANTS,
+        execute_blit_region_pixels_filtered, image_subresource_offset, is_fast_graphics_target,
+        map_vk_compare_op, map_vk_stencil_op, map_wire_index_type, pack_full_descriptor_table_with_arrays,
+        pack_query_result_entry, pack_rt_handles, parse_begin_render_pass,
+        parse_bind_color_attachments, parse_blit_regions, parse_buf_img_copy_regions,
+        refit_as_from_entry, resolve_query_results, resolve_view_array_slice, validate_copy_buffer,
+        validate_copy_image_regions, validate_dispatch_groups, validate_draw_vertex_bounds,
+        validate_indirect_draw_params, validate_sbt_region, vk_format_to_image_kind,
+        AccelDescSource, BlasLookupInfo, BoundDescriptors, DirectImageKind,
+        DynamicGraphicsOverrides, ImageDescSource, ImageLayoutInfo, PreparedRtPipeline,
+        MAX_IMAGE_BYTES, MAX_RT_VARIANTS,
     };
     use super::super::BACKEND_ID;
     use super::{
@@ -430,16 +455,19 @@ mod hw {
     use aqueduct_gpu::{
         backends::BackendId,
         frame::{
-            BindDepthAttachmentCmd, BindIndexBufCmd, BuildAccelerationStructuresCmd,
-            ClearAttachmentsCmd, CopyBufferCmd, CopyImageCmd, DispatchCmd, DrawCmd,
-            DrawIndexedCmd, DrawIndexedIndirectCmd, FrameDecoder, SetViewportCmd, TraceRaysCmd,
+            BeginQueryCmd, BindDepthAttachmentCmd, BindDescriptorArrayCmd, BindIndexBufCmd,
+            BuildAccelerationStructuresCmd, ClearAttachmentsCmd, CopyBufferCmd, CopyImageCmd,
+            CopyQueryPoolResultsCmd, DispatchCmd, DrawCmd, DrawIndexedCmd,
+            DrawIndexedIndirectCmd, DrawIndexedIndirectCountCmd, DrawIndirectCountCmd, EndQueryCmd,
+            FrameDecoder, ResetQueryPoolCmd, SetViewportCmd, TraceRaysCmd, WriteTimestampCmd,
         },
         ids::ResourceId,
         opcodes::FrameOp,
         payloads::{
             AccelerationStructureKind, AsBuildSizesPayload, AsBuildSizesResponse,
             AsCreatePayload, HandshakeResponse, ImageCreatePayload, ImageViewCreatePayload,
-            RtPipelineCreatePayload, SamplerCreatePayload, WireImageViewType,
+            QueryPoolResultsResponse, QueryType, RtPipelineCreatePayload, SamplerCreatePayload,
+            WireImageViewType, MAX_QUERY_POOL_COUNT,
         },
         Tier2ComputeStateBlob, Tier2PipelineStateBlob,
     };
@@ -453,10 +481,10 @@ mod hw {
         descriptors::{ImageViewType, SW_MODE_64KB_2D, SW_MODE_LINEAR},
         dispatch_indirect, emit_dispatch_at,
         graphics::{
-            draw, ColorAttachment, ColorFormat, CullMode, DepthBiasState, DepthStencilAttachment,
+            draw, ColorAttachment, CullMode, DepthBiasState, DepthStencilAttachment,
             DepthStencilFormat, Draw, FrontFace, GraphicsPipelineState, IndexType,
             PrimitiveTopology, RenderPassBuilder, RenderPassDesc, Scissor, Viewport, COLOR_PITCH,
-            DB_ALIGN_BYTES, RING_ALIGN, RING_BYTES,
+            DB_ALIGN_BYTES, OCCLUSION_SLOT_BYTES, RING_ALIGN, RING_BYTES,
         },
         Blob, Dispatch, IndirectDispatch, Scratch, MAX_SCRATCH_WAVES_PER_SE,
     };
@@ -477,13 +505,16 @@ mod hw {
     const MAX_TARGETS: usize = 512;
     const MAX_SAMPLERS: usize = 1024;
     const MAX_ACCEL_STRUCTS: usize = 1024;
+    const MAX_QUERY_POOLS: usize = 1024;
     const MAX_BUFFER_BYTES: u64 = 2u64 << 30; // 2 GiB per BO
     const PAGE_SIZE: u64 = 4096;
     const PUSH_RING_SLOTS: usize = 64;
     const PUSH_RING_BYTES: u64 = (PUSH_RING_SLOTS * MAX_PUSH_BYTES) as u64;
-    const DESC_SLOT_BYTES: usize = 4096;
+    const DESC_SLOT_BYTES: usize = 16384;
     const DESC_RING_SLOTS: usize = 64;
     const DESC_RING_BYTES: u64 = (DESC_RING_SLOTS * DESC_SLOT_BYTES) as u64;
+    const DESC_SLAB_RING_BYTES: u64 = 2 * 1024 * 1024;
+    const DESC_SLAB_RESERVE: usize = 512 * 1024;
     const VB_TABLE_SLOT_BYTES: usize = 64;
     const VB_TABLE_RING_SLOTS: usize = 64;
     const VB_TABLE_RING_BYTES: u64 = (VB_TABLE_RING_SLOTS * VB_TABLE_SLOT_BYTES) as u64;
@@ -656,6 +687,16 @@ mod hw {
         variants: HashMap<RtVariantKey, CompiledRtVariant>,
     }
 
+    struct DirectQueryPool {
+        query_type: QueryType,
+        query_count: u32,
+        mapped: Option<MappedBo>,
+        bo: Bo<'static>,
+        gpu_va: u64,
+        byte_len: usize,
+        written: Vec<bool>,
+    }
+
     struct DirectState {
         buffers: HashMap<ResourceId, DirectBuffer>,
         targets: HashMap<ResourceId, DirectTarget>,
@@ -665,10 +706,12 @@ mod hw {
         graphics_pipelines: HashMap<ResourceId, DirectGraphicsPipeline>,
         accel_structs: HashMap<ResourceId, DirectAs>,
         rt_pipelines: HashMap<ResourceId, DirectRtPipeline>,
+        query_pools: HashMap<ResourceId, DirectQueryPool>,
         rings_bo: Option<(Bo<'static>, u64)>,
         scratch_bo: Option<(Bo<'static>, u32)>,
         push_bo: Option<(Option<MappedBo>, Bo<'static>)>,
         desc_bo: Option<(Option<MappedBo>, Bo<'static>)>,
+        desc_slab_bo: Option<(Option<MappedBo>, Bo<'static>)>,
         vb_table_bo: Option<(Option<MappedBo>, Bo<'static>)>,
         cmd_bo: Option<(Option<MappedBo>, Bo<'static>, u64)>,
         next_fence: u64,
@@ -688,10 +731,12 @@ mod hw {
             self.graphics_pipelines.clear();
             self.accel_structs.clear();
             self.rt_pipelines.clear();
+            self.query_pools.clear();
             self.rings_bo = None;
             self.scratch_bo = None;
             self.push_bo = None;
             self.desc_bo = None;
+            self.desc_slab_bo = None;
             self.vb_table_bo = None;
             self.cmd_bo = None;
             // SAFETY: all child `Bo<'static>` handles and their mappings have been
@@ -705,6 +750,14 @@ mod hw {
     }
 
     impl DirectState {
+        fn mark_query_written(&mut self, pool_id: ResourceId, query: u32) {
+            if let Some(qp) = self.query_pools.get_mut(&pool_id) {
+                if let Some(slot) = qp.written.get_mut(query as usize) {
+                    *slot = true;
+                }
+            }
+        }
+
         fn alloc_exec_code(&self, code: &[u32]) -> Result<(Bo<'static>, u64), String> {
             let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
             if bytes.is_empty() {
@@ -834,6 +887,82 @@ mod hw {
                     .map_err(|e| format!("desc_bo write failed: {e}"))?;
             }
             Ok(base_va + off as u64)
+        }
+
+        fn ensure_desc_slab_bo_fields(
+            vm: &Vm<'static>,
+            desc_slab_bo: &mut Option<(Option<MappedBo>, Bo<'static>)>,
+        ) -> Result<u64, String> {
+            if desc_slab_bo.is_none() {
+                let bo = vm
+                    .alloc_readonly(DESC_SLAB_RING_BYTES, BO_VRAM | BO_CPU_ACCESS)
+                    .map_err(|e| format!("desc_slab_bo alloc failed: {e}"))?;
+                let mapped = bo.mmap(true).ok();
+                // SAFETY: cleared in `DirectState::drop` before `vm`/`gpu`.
+                let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
+                *desc_slab_bo = Some((mapped, bo_static));
+            }
+            Ok(desc_slab_bo
+                .as_ref()
+                .expect("desc_slab_bo initialized")
+                .1
+                .gpu_va())
+        }
+
+        fn pack_descriptor_table(
+            &mut self,
+            abi: &Abi,
+            bound: &BoundDescriptors,
+            slab_cursor: &mut usize,
+        ) -> Result<Vec<u8>, String> {
+            let targets = &self.targets;
+            let image_views = &self.image_views;
+            let samplers = &self.samplers;
+            let accel_structs = &self.accel_structs;
+            let desc_slab_bo = &mut self.desc_slab_bo;
+            let vm = &*self.vm;
+            pack_full_descriptor_table_with_arrays(
+                abi,
+                bound,
+                |id| Self::target_lookup_fields(targets, image_views, id),
+                |id| {
+                    samplers
+                        .get(&ResourceId(id))
+                        .copied()
+                        .ok_or_else(|| format!("unknown native sampler {id}"))
+                },
+                |id| {
+                    let a = accel_structs
+                        .get(&ResourceId(id))
+                        .ok_or_else(|| format!("unknown native acceleration structure {id}"))?;
+                    Ok(AccelDescSource {
+                        va: a.va,
+                        size_bytes: a.size,
+                    })
+                },
+                |slab| {
+                    let aligned = align_up(slab.len() as u64, 64)
+                        .ok_or("descriptor slab size overflow")?
+                        as usize;
+                    let off = *slab_cursor;
+                    let end = off
+                        .checked_add(aligned)
+                        .ok_or("descriptor slab cursor overflow")?;
+                    if end > DESC_SLAB_RING_BYTES as usize {
+                        return Err("descriptor array slab exceeded per-frame ring capacity".into());
+                    }
+                    let base_va = Self::ensure_desc_slab_bo_fields(vm, desc_slab_bo)?;
+                    let (mapped, bo) = desc_slab_bo.as_mut().expect("desc_slab_bo initialized");
+                    if let Some(m) = mapped.as_mut() {
+                        m.as_mut_slice()[off..off + slab.len()].copy_from_slice(slab);
+                    } else {
+                        bo.write(off as u64, slab)
+                            .map_err(|e| format!("desc_slab_bo write failed: {e}"))?;
+                    }
+                    *slab_cursor = end;
+                    Ok(base_va + off as u64)
+                },
+            )
         }
 
         fn ensure_vb_table_bo(&mut self) -> Result<u64, String> {
@@ -1350,10 +1479,17 @@ mod hw {
         }
 
         fn target_lookup(&self, id: u32) -> Result<ImageDescSource, String> {
+            Self::target_lookup_fields(&self.targets, &self.image_views, id)
+        }
+
+        fn target_lookup_fields(
+            targets: &HashMap<ResourceId, DirectTarget>,
+            image_views: &HashMap<ResourceId, ImageViewRecord>,
+            id: u32,
+        ) -> Result<ImageDescSource, String> {
             let rid = ResourceId(id);
-            if let Some(view) = self.image_views.get(&rid) {
-                let t = self
-                    .targets
+            if let Some(view) = image_views.get(&rid) {
+                let t = targets
                     .get(&view.image_id)
                     .ok_or_else(|| format!("image view {id} references missing image {}", view.image_id.raw()))?;
                 let kind = if view.format != 0 {
@@ -1417,8 +1553,7 @@ mod hw {
                     sw_mode,
                 });
             }
-            let t = self
-                .targets
+            let t = targets
                 .get(&rid)
                 .ok_or_else(|| format!("unknown native image {id}"))?;
             let format = t
@@ -1560,6 +1695,7 @@ mod hw {
         scissor: Scissor,
         dyn_state: DynamicGraphicsOverrides,
         dirty_pipeline: bool,
+        pending_queries: PendingQueryWrites,
     }
 
     impl Rdna4DirectBackend {
@@ -1616,10 +1752,12 @@ mod hw {
                 graphics_pipelines: HashMap::new(),
                 accel_structs: HashMap::new(),
                 rt_pipelines: HashMap::new(),
+                query_pools: HashMap::new(),
                 rings_bo: None,
                 scratch_bo: None,
                 push_bo: None,
                 desc_bo: None,
+                desc_slab_bo: None,
                 vb_table_bo: None,
                 cmd_bo: None,
                 next_fence: 0,
@@ -1800,11 +1938,13 @@ mod hw {
             rp: &'a mut ActiveRenderPass,
             comp_blob: &mut Blob,
             comp_has_work: &mut bool,
+            pending_compute: &mut PendingQueryWrites,
         ) -> Result<&'a mut RenderPassBuilder, String> {
             Self::apply_rp_pre_clears(st, rp, comp_blob, comp_has_work)?;
             if *comp_has_work {
                 comp_blob.pad(8);
                 st.submit_ib(&comp_blob.dw, ENGINE_COMPUTE, false)?;
+                pending_compute.commit(|pid, q| st.mark_query_written(pid, q));
                 *comp_blob = Blob::compute();
                 comp_blob.acquire_all();
                 *comp_has_work = false;
@@ -1888,6 +2028,7 @@ mod hw {
                 gfx_blob.dw = dw;
                 gfx_blob.pad(8);
                 st.submit_ib(&gfx_blob.dw, ENGINE_GFX, true)?;
+                rp.pending_queries.commit(|pid, q| st.mark_query_written(pid, q));
                 rp.dirty_pipeline = true;
                 rp.preserve = true;
             }
@@ -1905,6 +2046,7 @@ mod hw {
             last_push_va: &mut Option<u64>,
             push_slot: &mut usize,
             desc_slot: &mut usize,
+            desc_slab_cursor: &mut usize,
             vb_table_slot: &mut usize,
             bound_vbs: &HashMap<u32, (u64, u64)>,
             base_vertex: u32,
@@ -1912,6 +2054,7 @@ mod hw {
             draw_bounds: Option<(u32, u32, bool, i32)>,
             comp_blob: &mut Blob,
             comp_has_work: &mut bool,
+            pending_compute: &mut PendingQueryWrites,
         ) -> Result<Option<u8>, String> {
             let gid = bound_graphics.ok_or("Draw without bound graphics pipeline")?;
             let (vs_abi, ps_abi, mut gfx_state, vertex_attrs) = {
@@ -1947,14 +2090,13 @@ mod hw {
                 *last_push_va
             };
 
+            if *desc_slab_cursor + DESC_SLAB_RESERVE > DESC_SLAB_RING_BYTES as usize {
+                Self::flush_rp_builder(st, rp)?;
+                *desc_slab_cursor = 0;
+            }
+
             let vs_desc_va = if vs_abi.descriptor_table {
-                let table = pack_full_descriptor_table(
-                    &vs_abi,
-                    bound_desc,
-                    |id| st.target_lookup(id),
-                    |id| st.sampler_lookup(id),
-                    |id| st.accel_lookup(id),
-                )?;
+                let table = st.pack_descriptor_table(&vs_abi, bound_desc, desc_slab_cursor)?;
                 if *desc_slot >= DESC_RING_SLOTS {
                     Self::flush_rp_builder(st, rp)?;
                     *desc_slot = 0;
@@ -1967,13 +2109,7 @@ mod hw {
             };
 
             let ps_desc_va = if ps_abi.descriptor_table {
-                let table = pack_full_descriptor_table(
-                    &ps_abi,
-                    bound_desc,
-                    |id| st.target_lookup(id),
-                    |id| st.sampler_lookup(id),
-                    |id| st.accel_lookup(id),
-                )?;
+                let table = st.pack_descriptor_table(&ps_abi, bound_desc, desc_slab_cursor)?;
                 if *desc_slot >= DESC_RING_SLOTS {
                     Self::flush_rp_builder(st, rp)?;
                     *desc_slot = 0;
@@ -2043,7 +2179,13 @@ mod hw {
             gfx_state.ps_user_sgprs = ps_sgprs;
             let base_vtx_off = gfx_state.vs_base_vertex_sgpr_offset;
 
-            let builder = Self::ensure_rp_builder_ready(st, rp, comp_blob, comp_has_work)?;
+            let builder = Self::ensure_rp_builder_ready(
+                st,
+                rp,
+                comp_blob,
+                comp_has_work,
+                pending_compute,
+            )?;
             builder
                 .set_pipeline(&gfx_state)
                 .map_err(|e| format!("set_pipeline failed: {e}"))?;
@@ -2056,14 +2198,17 @@ mod hw {
             let mut comp_blob = Blob::compute();
             comp_blob.acquire_all();
             let mut comp_has_work = false;
+            let mut pending_compute_queries = PendingQueryWrites::default();
 
             let flush_compute = |st: &mut DirectState,
                                  blob: &mut Blob,
-                                 has_work: &mut bool|
+                                 has_work: &mut bool,
+                                 pending: &mut PendingQueryWrites|
              -> Result<(), String> {
                 if *has_work {
                     blob.pad(8);
                     st.submit_ib(&blob.dw, ENGINE_COMPUTE, false)?;
+                    pending.commit(|pid, q| st.mark_query_written(pid, q));
                     *blob = Blob::compute();
                     blob.acquire_all();
                     *has_work = false;
@@ -2080,6 +2225,7 @@ mod hw {
             let mut last_push_va: Option<u64> = None;
             let mut push_slot: usize = 0;
             let mut desc_slot: usize = 0;
+            let mut desc_slab_cursor: usize = 0;
             let mut vb_table_slot: usize = 0;
             let mut bound_vbs: HashMap<u32, (u64, u64)> = HashMap::new();
             let mut bound_ib: Option<(u64, u64, IndexType)> = None;
@@ -2148,6 +2294,17 @@ mod hw {
                             })?;
                         }
                     }
+                    FrameOp::BindDescriptorArray => {
+                        let cmd = BindDescriptorArrayCmd::from_bytes(body)
+                            .map_err(|e| e.to_string())?;
+                        bound_desc.apply_array_write(
+                            cmd.set,
+                            cmd.binding,
+                            cmd.first_array_element,
+                            &cmd.entries,
+                            |bid, off| st.resolve_buffer_va(bid, off).map(|(va, _)| va),
+                        )?;
+                    }
                     FrameOp::PushConstants => {
                         let (offset, payload) = parse_push_constants(body)?;
                         push_data[offset..offset + payload.len()].copy_from_slice(payload);
@@ -2157,7 +2314,7 @@ mod hw {
                         if active_rp.is_some() {
                             return Err("nested BeginRenderPass not supported".into());
                         }
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
                         let parsed = parse_begin_render_pass(body)?;
                         let (color_ids, width, height) = if parsed.target_image_id != 0 {
                             let tid = ResourceId(parsed.target_image_id);
@@ -2203,6 +2360,7 @@ mod hw {
                             scissor: Scissor::full(width, height),
                             dyn_state: DynamicGraphicsOverrides::default(),
                             dirty_pipeline: true,
+                            pending_queries: PendingQueryWrites::default(),
                         });
                     }
                     FrameOp::BindColorAttachments => {
@@ -2503,7 +2661,7 @@ mod hw {
                             .as_mut()
                             .ok_or("ClearAttachments outside render pass")?;
                         Self::apply_rp_pre_clears(st, rp, &mut comp_blob, &mut comp_has_work)?;
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
                         Self::flush_rp_builder(st, rp)?;
 
                         for att in &cmd.attachments {
@@ -2597,6 +2755,7 @@ mod hw {
                             &mut last_push_va,
                             &mut push_slot,
                             &mut desc_slot,
+                            &mut desc_slab_cursor,
                             &mut vb_table_slot,
                             &bound_vbs,
                             cmd.first_vertex,
@@ -2604,6 +2763,7 @@ mod hw {
                             Some((cmd.vertex_count, cmd.instance_count, false, 0)),
                             &mut comp_blob,
                             &mut comp_has_work,
+                            &mut pending_compute_queries,
                         )?;
                         let builder = rp.rp_builder.as_mut().expect("rp_builder active");
                         builder
@@ -2648,6 +2808,7 @@ mod hw {
                             &mut last_push_va,
                             &mut push_slot,
                             &mut desc_slot,
+                            &mut desc_slab_cursor,
                             &mut vb_table_slot,
                             &bound_vbs,
                             cmd.vertex_offset as u32,
@@ -2655,6 +2816,7 @@ mod hw {
                             Some((cmd.index_count, cmd.instance_count, true, cmd.vertex_offset)),
                             &mut comp_blob,
                             &mut comp_has_work,
+                            &mut pending_compute_queries,
                         )?;
                         let builder = rp.rp_builder.as_mut().expect("rp_builder active");
                         if let Some(base_off) = off {
@@ -2711,6 +2873,7 @@ mod hw {
                             &mut last_push_va,
                             &mut push_slot,
                             &mut desc_slot,
+                            &mut desc_slab_cursor,
                             &mut vb_table_slot,
                             &bound_vbs,
                             0,
@@ -2718,6 +2881,7 @@ mod hw {
                             None,
                             &mut comp_blob,
                             &mut comp_has_work,
+                            &mut pending_compute_queries,
                         )?;
                         let builder = rp.rp_builder.as_mut().expect("rp_builder active");
                         builder
@@ -2757,6 +2921,7 @@ mod hw {
                             &mut last_push_va,
                             &mut push_slot,
                             &mut desc_slot,
+                            &mut desc_slab_cursor,
                             &mut vb_table_slot,
                             &bound_vbs,
                             0,
@@ -2764,6 +2929,7 @@ mod hw {
                             None,
                             &mut comp_blob,
                             &mut comp_has_work,
+                            &mut pending_compute_queries,
                         )?;
                         let builder = rp.rp_builder.as_mut().expect("rp_builder active");
                         builder
@@ -2777,13 +2943,136 @@ mod hw {
                             )
                             .map_err(|e| format!("rp.draw_indexed_indirect failed: {e}"))?;
                     }
+                    FrameOp::DrawIndirectCount => {
+                        let cmd =
+                            DrawIndirectCountCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        if cmd.stride < 16 || cmd.stride % 4 != 0 {
+                            return Err("DrawIndirectCount invalid stride".into());
+                        }
+                        if (cmd.count_offset & 3) != 0 {
+                            return Err("DrawIndirectCount count_offset not 4-byte aligned".into());
+                        }
+                        let (ind_va, ind_rem) =
+                            st.resolve_buffer_va(cmd.buffer_id, cmd.offset)?;
+                        validate_indirect_draw_params(
+                            cmd.offset,
+                            cmd.max_draw_count,
+                            cmd.stride,
+                            16,
+                            ind_rem,
+                            "DrawIndirectCount",
+                        )?;
+                        let (count_va, count_rem) =
+                            st.resolve_buffer_va(cmd.count_buffer_id, cmd.count_offset)?;
+                        if count_rem < 4 {
+                            return Err("DrawIndirectCount count buffer range < 4 bytes".into());
+                        }
+                        let rp = active_rp
+                            .as_mut()
+                            .ok_or("DrawIndirectCount outside active render pass")?;
+                        Self::prepare_draw_pipeline(
+                            st,
+                            rp,
+                            bound_graphics,
+                            &bound_desc,
+                            &push_data,
+                            &mut push_dirty,
+                            &mut last_push_va,
+                            &mut push_slot,
+                            &mut desc_slot,
+                            &mut desc_slab_cursor,
+                            &mut vb_table_slot,
+                            &bound_vbs,
+                            0,
+                            0,
+                            None,
+                            &mut comp_blob,
+                            &mut comp_has_work,
+                            &mut pending_compute_queries,
+                        )?;
+                        let builder = rp.rp_builder.as_mut().expect("rp_builder active");
+                        builder
+                            .draw_indirect_count(ind_va, count_va, cmd.max_draw_count, cmd.stride)
+                            .map_err(|e| format!("rp.draw_indirect_count failed: {e}"))?;
+                    }
+                    FrameOp::DrawIndexedIndirectCount => {
+                        let cmd = DrawIndexedIndirectCountCmd::from_bytes(body)
+                            .map_err(|e| e.to_string())?;
+                        if cmd.stride < 20 || cmd.stride % 4 != 0 {
+                            return Err("DrawIndexedIndirectCount invalid stride".into());
+                        }
+                        if (cmd.count_offset & 3) != 0 {
+                            return Err(
+                                "DrawIndexedIndirectCount count_offset not 4-byte aligned".into()
+                            );
+                        }
+                        let (ib_va, ib_rem, index_type) =
+                            bound_ib.ok_or("DrawIndexedIndirectCount without BindIndexBuf")?;
+                        let elem_bytes = match index_type {
+                            IndexType::U16 => 2u64,
+                            IndexType::U32 => 4u64,
+                        };
+                        let max_idx_cnt = (ib_rem / elem_bytes) as u32;
+                        let (ind_va, ind_rem) =
+                            st.resolve_buffer_va(cmd.buffer_id, cmd.offset)?;
+                        validate_indirect_draw_params(
+                            cmd.offset,
+                            cmd.max_draw_count,
+                            cmd.stride,
+                            20,
+                            ind_rem,
+                            "DrawIndexedIndirectCount",
+                        )?;
+                        let (count_va, count_rem) =
+                            st.resolve_buffer_va(cmd.count_buffer_id, cmd.count_offset)?;
+                        if count_rem < 4 {
+                            return Err(
+                                "DrawIndexedIndirectCount count buffer range < 4 bytes".into()
+                            );
+                        }
+                        let rp = active_rp
+                            .as_mut()
+                            .ok_or("DrawIndexedIndirectCount outside active render pass")?;
+                        Self::prepare_draw_pipeline(
+                            st,
+                            rp,
+                            bound_graphics,
+                            &bound_desc,
+                            &push_data,
+                            &mut push_dirty,
+                            &mut last_push_va,
+                            &mut push_slot,
+                            &mut desc_slot,
+                            &mut desc_slab_cursor,
+                            &mut vb_table_slot,
+                            &bound_vbs,
+                            0,
+                            0,
+                            None,
+                            &mut comp_blob,
+                            &mut comp_has_work,
+                            &mut pending_compute_queries,
+                        )?;
+                        let builder = rp.rp_builder.as_mut().expect("rp_builder active");
+                        builder
+                            .draw_indexed_indirect_count(
+                                ib_va,
+                                index_type,
+                                max_idx_cnt,
+                                ind_va,
+                                count_va,
+                                cmd.max_draw_count,
+                                cmd.stride,
+                            )
+                            .map_err(|e| format!("rp.draw_indexed_indirect_count failed: {e}"))?;
+                    }
                     FrameOp::EndRenderPass => {
                         if !body.is_empty() {
                             return Err("EndRenderPass non-empty body".into());
                         }
                         let mut rp = active_rp.take().ok_or("EndRenderPass without active pass")?;
                         Self::apply_rp_pre_clears(st, &mut rp, &mut comp_blob, &mut comp_has_work)?;
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
                         Self::flush_rp_builder(st, &mut rp)?;
                     }
                     FrameOp::Dispatch | FrameOp::DispatchIndirect => {
@@ -2808,7 +3097,7 @@ mod hw {
                         let push_va = if abi.push {
                             if push_dirty || last_push_va.is_none() {
                                 if push_slot >= PUSH_RING_SLOTS {
-                                    flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
+                                    flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
                                     push_slot = 0;
                                 }
                                 let va = st.write_push_slot(push_slot, &push_data)?;
@@ -2823,15 +3112,17 @@ mod hw {
                             None
                         };
                         let desc_table_va = if abi.descriptor_table {
-                            let table = pack_full_descriptor_table(
+                            if desc_slab_cursor + DESC_SLAB_RESERVE > DESC_SLAB_RING_BYTES as usize {
+                                flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                                desc_slab_cursor = 0;
+                            }
+                            let table = st.pack_descriptor_table(
                                 &abi,
                                 &bound_desc,
-                                |id| st.target_lookup(id),
-                                |id| st.sampler_lookup(id),
-                                |id| st.accel_lookup(id),
+                                &mut desc_slab_cursor,
                             )?;
                             if desc_slot >= DESC_RING_SLOTS {
-                                flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
+                                flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
                                 desc_slot = 0;
                             }
                             let va = st.write_desc_slot(desc_slot, &table)?;
@@ -2994,7 +3285,7 @@ mod hw {
                         if active_rp.is_some() {
                             return Err("CopyBufToImg inside active render pass".into());
                         }
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
                         let (buf_id, img_id, regions) =
                             parse_buf_img_copy_regions(body, "CopyBufToImg")?;
                         let img = ResourceId(img_id);
@@ -3077,7 +3368,7 @@ mod hw {
                         if active_rp.is_some() {
                             return Err("CopyImgToBuf inside active render pass".into());
                         }
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
                         let (img_id, buf_id, regions) =
                             parse_buf_img_copy_regions(body, "CopyImgToBuf")?;
                         let img = ResourceId(img_id);
@@ -3164,7 +3455,7 @@ mod hw {
                         if active_rp.is_some() {
                             return Err("CopyImage inside active render pass".into());
                         }
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
                         let cmd = CopyImageCmd::from_bytes(body).map_err(|e| e.to_string())?;
                         let src_id = ResourceId(cmd.src_image_id);
                         let dst_id = ResourceId(cmd.dst_image_id);
@@ -3218,22 +3509,24 @@ mod hw {
                         if active_rp.is_some() {
                             return Err("Blit inside active render pass".into());
                         }
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
-                        let (src_id_raw, dst_id_raw, _filter, regions) = parse_blit_regions(body)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                        let (src_id_raw, dst_id_raw, filter, regions) = parse_blit_regions(body)?;
                         let src_id = ResourceId(src_id_raw);
                         let dst_id = ResourceId(dst_id_raw);
-                        let (sbpp, src_mips, src_layers, src_layout) = {
+                        let (src_kind, sbpp, src_mips, src_layers, src_layout) = {
                             let t = st.targets.get(&src_id).ok_or("Blit unknown src")?;
                             (
+                                t.kind,
                                 t.kind.bytes_per_pixel() as usize,
                                 t.mip_levels,
                                 t.array_layers,
                                 t.layout.clone(),
                             )
                         };
-                        let (dbpp, dst_mips, dst_layers, dst_layout) = {
+                        let (dst_kind, dbpp, dst_mips, dst_layers, dst_layout) = {
                             let t = st.targets.get(&dst_id).ok_or("Blit unknown dst")?;
                             (
+                                t.kind,
                                 t.kind.bytes_per_pixel() as usize,
                                 t.mip_levels,
                                 t.array_layers,
@@ -3276,9 +3569,19 @@ mod hw {
                                 let (_, full_src) = st.read_target_subresource_rect(
                                     src_id, reg.src_mip, src_layer, 0, 0, sw, sh,
                                 )?;
-                                let Some((dx0, dy0, dw, dh, dst_buf)) = execute_blit_region_pixels(
-                                    &full_src, sw, sh, dw_img, dh_img, dbpp, reg,
-                                )?
+                                let Some((dx0, dy0, dw, dh, dst_buf)) =
+                                    execute_blit_region_pixels_filtered(
+                                        &full_src,
+                                        sw,
+                                        sh,
+                                        dw_img,
+                                        dh_img,
+                                        dbpp,
+                                        reg,
+                                        Some(src_kind),
+                                        Some(dst_kind),
+                                        filter,
+                                    )?
                                 else {
                                     continue;
                                 };
@@ -3292,7 +3595,7 @@ mod hw {
                         if active_rp.is_some() {
                             return Err("BuildAccelerationStructures inside render pass".into());
                         }
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
                         let cmd = BuildAccelerationStructuresCmd::from_bytes(body)
                             .map_err(|e| e.to_string())?;
                         for entry in &cmd.entries {
@@ -3583,7 +3886,7 @@ mod hw {
                         let push_va = if abi.push {
                             if push_dirty || last_push_va.is_none() {
                                 if push_slot >= PUSH_RING_SLOTS {
-                                    flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
+                                    flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
                                     push_slot = 0;
                                 }
                                 let va = st.write_push_slot(push_slot, &push_data)?;
@@ -3598,15 +3901,17 @@ mod hw {
                             None
                         };
                         let desc_table_va = if abi.descriptor_table {
-                            let table = pack_full_descriptor_table(
+                            if desc_slab_cursor + DESC_SLAB_RESERVE > DESC_SLAB_RING_BYTES as usize {
+                                flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                                desc_slab_cursor = 0;
+                            }
+                            let table = st.pack_descriptor_table(
                                 &abi,
                                 &rt_bound,
-                                |id| st.target_lookup(id),
-                                |id| st.sampler_lookup(id),
-                                |id| st.accel_lookup(id),
+                                &mut desc_slab_cursor,
                             )?;
                             if desc_slot >= DESC_RING_SLOTS {
-                                flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
+                                flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
                                 desc_slot = 0;
                             }
                             let va = st.write_desc_slot(desc_slot, &table)?;
@@ -3640,6 +3945,173 @@ mod hw {
                         );
                         comp_has_work = true;
                     }
+                    FrameOp::ResetQueryPool => {
+                        if active_rp.is_some() {
+                            return Err("ResetQueryPool inside active render pass".into());
+                        }
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                        let cmd = ResetQueryPoolCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        pending_compute_queries.remove_range(
+                            ResourceId(cmd.pool_id),
+                            cmd.first_query,
+                            cmd.query_count,
+                        );
+                        Self::reset_query_pool_state(
+                            st,
+                            ResourceId(cmd.pool_id),
+                            cmd.first_query,
+                            cmd.query_count,
+                        )?;
+                    }
+                    FrameOp::WriteTimestamp => {
+                        let cmd = WriteTimestampCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        let pool_id = ResourceId(cmd.pool_id);
+                        let slot_va = {
+                            let qp = st
+                                .query_pools
+                                .get(&pool_id)
+                                .ok_or_else(|| format!("unknown query pool {}", cmd.pool_id))?;
+                            if qp.query_type != QueryType::Timestamp {
+                                return Err("WriteTimestamp requires Timestamp query pool".into());
+                            }
+                            if cmd.query >= qp.query_count {
+                                return Err("WriteTimestamp query index out of bounds".into());
+                            }
+                            qp.gpu_va + u64::from(cmd.query) * 8
+                        };
+                        if let Some(rp) = active_rp.as_mut() {
+                            let builder = Self::ensure_rp_builder_ready(
+                                st,
+                                rp,
+                                &mut comp_blob,
+                                &mut comp_has_work,
+                                &mut pending_compute_queries,
+                            )?;
+                            builder
+                                .write_timestamp(slot_va)
+                                .map_err(|e| format!("rp.write_timestamp failed: {e}"))?;
+                            rp.pending_queries.push(pool_id, cmd.query);
+                        } else {
+                            comp_blob.cs_partial_flush();
+                            comp_blob
+                                .write_timestamp(slot_va, true)
+                                .map_err(|e| format!("compute write_timestamp failed: {e}"))?;
+                            comp_has_work = true;
+                            pending_compute_queries.push(pool_id, cmd.query);
+                        }
+                    }
+                    FrameOp::BeginQuery => {
+                        let cmd = BeginQueryCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        let slot_va = {
+                            let qp = st
+                                .query_pools
+                                .get(&ResourceId(cmd.pool_id))
+                                .ok_or_else(|| format!("unknown query pool {}", cmd.pool_id))?;
+                            if qp.query_type != QueryType::Occlusion {
+                                return Err("BeginQuery requires Occlusion query pool".into());
+                            }
+                            if cmd.query >= qp.query_count {
+                                return Err("BeginQuery query index out of bounds".into());
+                            }
+                            qp.gpu_va + u64::from(cmd.query) * u64::from(OCCLUSION_SLOT_BYTES)
+                        };
+                        let rp = active_rp
+                            .as_mut()
+                            .ok_or("BeginQuery outside active render pass")?;
+                        let builder = Self::ensure_rp_builder_ready(
+                            st,
+                            rp,
+                            &mut comp_blob,
+                            &mut comp_has_work,
+                            &mut pending_compute_queries,
+                        )?;
+                        builder
+                            .begin_occlusion_query(slot_va, (cmd.flags & 1) != 0)
+                            .map_err(|e| format!("rp.begin_occlusion_query failed: {e}"))?;
+                    }
+                    FrameOp::EndQuery => {
+                        let cmd = EndQueryCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        let pool_id = ResourceId(cmd.pool_id);
+                        let slot_va = {
+                            let qp = st
+                                .query_pools
+                                .get(&pool_id)
+                                .ok_or_else(|| format!("unknown query pool {}", cmd.pool_id))?;
+                            if qp.query_type != QueryType::Occlusion {
+                                return Err("EndQuery requires Occlusion query pool".into());
+                            }
+                            if cmd.query >= qp.query_count {
+                                return Err("EndQuery query index out of bounds".into());
+                            }
+                            qp.gpu_va + u64::from(cmd.query) * u64::from(OCCLUSION_SLOT_BYTES)
+                        };
+                        let rp = active_rp
+                            .as_mut()
+                            .ok_or("EndQuery outside active render pass")?;
+                        let builder = Self::ensure_rp_builder_ready(
+                            st,
+                            rp,
+                            &mut comp_blob,
+                            &mut comp_has_work,
+                            &mut pending_compute_queries,
+                        )?;
+                        builder
+                            .end_occlusion_query(slot_va)
+                            .map_err(|e| format!("rp.end_occlusion_query failed: {e}"))?;
+                        rp.pending_queries.push(pool_id, cmd.query);
+                    }
+                    FrameOp::CopyQueryPoolResults => {
+                        if active_rp.is_some() {
+                            return Err("CopyQueryPoolResults inside active render pass".into());
+                        }
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                        let cmd =
+                            CopyQueryPoolResultsCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        let (_ready, values, availability) = Self::read_query_pool_results_state(
+                            st,
+                            ResourceId(cmd.pool_id),
+                            cmd.first_query,
+                            cmd.query_count,
+                        )?;
+                        let dst_id = ResourceId(cmd.dst_buffer_id);
+                        let elem_bytes = if (cmd.flags & 1) != 0 { 8usize } else { 4usize };
+                        let with_avail = (cmd.flags & 4) != 0;
+                        let entry_bytes = elem_bytes * (1 + usize::from(with_avail));
+                        if cmd.query_count > 1 && cmd.stride < entry_bytes as u64 {
+                            return Err(
+                                "CopyQueryPoolResults stride smaller than encoded entry size"
+                                    .into(),
+                            );
+                        }
+                        if cmd.query_count > 0 {
+                            let dst_size = st
+                                .buffers
+                                .get(&dst_id)
+                                .ok_or_else(|| format!("unknown dst buffer {}", cmd.dst_buffer_id))?
+                                .logical_size;
+                            let last_off = cmd
+                                .dst_offset
+                                .checked_add(
+                                    u64::from(cmd.query_count - 1)
+                                        .checked_mul(cmd.stride)
+                                        .ok_or("CopyQueryPoolResults offset overflow")?,
+                                )
+                                .and_then(|o| o.checked_add(entry_bytes as u64))
+                                .ok_or("CopyQueryPoolResults end overflow")?;
+                            if last_off > dst_size {
+                                return Err("CopyQueryPoolResults exceeds dst buffer bounds".into());
+                            }
+                            for idx in 0..cmd.query_count as usize {
+                                let off = cmd.dst_offset + (idx as u64) * cmd.stride;
+                                let packed = pack_query_result_entry(
+                                    values[idx],
+                                    availability[idx],
+                                    cmd.flags,
+                                );
+                                st.write_buffer_range(dst_id, off, &packed)?;
+                            }
+                        }
+                    }
                     #[allow(unreachable_patterns)]
                     other => {
                         return Err(format!("unsupported frame op {other:?} on RDNA4 direct backend"));
@@ -3650,7 +4122,7 @@ mod hw {
             if active_rp.is_some() {
                 return Err("frame ended without closing active render pass".into());
             }
-            flush_compute(st, &mut comp_blob, &mut comp_has_work)?;
+            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
             Ok(())
         }
     }
@@ -3671,6 +4143,9 @@ mod hw {
                 | HandshakeResponse::CAPS_BUFFER_DEVICE_ADDRESS
                 | HandshakeResponse::CAPS_RAY_QUERY
                 | HandshakeResponse::CAPS_RAY_TRACING_PIPELINE
+                | HandshakeResponse::CAPS_DESCRIPTOR_INDEXING
+                | HandshakeResponse::CAPS_GPU_QUERIES
+                | HandshakeResponse::CAPS_DRAW_INDIRECT_COUNT
         }
 
         fn max_frame_bytes(&self) -> u32 {
@@ -4270,6 +4745,161 @@ mod hw {
             self.submit_frame_checked(fence_id, timeline, frame_buf)
                 .unwrap_or(false)
         }
+
+        fn create_query_pool(
+            &self,
+            id: ResourceId,
+            query_type: QueryType,
+            query_count: u32,
+        ) -> Result<(), String> {
+            if query_count == 0 || query_count > MAX_QUERY_POOL_COUNT {
+                return Err(format!(
+                    "query_count {query_count} out of range 1..={MAX_QUERY_POOL_COUNT}"
+                ));
+            }
+            let slot_bytes = match query_type {
+                QueryType::Timestamp => 8usize,
+                QueryType::Occlusion => OCCLUSION_SLOT_BYTES as usize,
+            };
+            let byte_len = (query_count as usize)
+                .checked_mul(slot_bytes)
+                .ok_or("query pool byte size overflow")?;
+            let alloc_size = align_up((byte_len as u64).max(PAGE_SIZE), PAGE_SIZE)
+                .ok_or("query pool aligned size overflow")?;
+            let mut st = self.state()?;
+            if st.query_pools.len() >= MAX_QUERY_POOLS {
+                return Err("exceeded max query pools".into());
+            }
+            if st.query_pools.contains_key(&id) {
+                return Err(format!("duplicate query pool {}", id.raw()));
+            }
+            // Query pools MUST be in system/GTT memory (`flags = 0`, NOT `BO_VRAM`)
+            // so `bo.read()` / CPU mmap works cleanly on FreeBSD `atrium_gpu_amd`.
+            let bo = st
+                .vm
+                .alloc(alloc_size, 0)
+                .map_err(|e| format!("query pool GTT alloc failed: {e}"))?;
+            let mut mapped = bo.mmap(true).ok();
+            let zeros = vec![0u8; byte_len];
+            if let Some(m) = mapped.as_mut() {
+                m.as_mut_slice()[..byte_len].fill(0);
+            } else {
+                bo.write(0, &zeros)
+                    .map_err(|e| format!("query pool zero init failed: {e}"))?;
+            }
+            let gpu_va = bo.gpu_va();
+            // SAFETY: `DirectState::drop` clears `query_pools` before dropping `vm`/`gpu`.
+            let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
+            st.query_pools.insert(
+                id,
+                DirectQueryPool {
+                    query_type,
+                    query_count,
+                    bo: bo_static,
+                    mapped,
+                    gpu_va,
+                    byte_len,
+                    written: vec![false; query_count as usize],
+                },
+            );
+            Ok(())
+        }
+
+        fn destroy_query_pool(&self, id: ResourceId) {
+            if let Ok(mut st) = self.state() {
+                st.query_pools.remove(&id);
+            }
+        }
+
+        fn reset_query_pool(
+            &self,
+            id: ResourceId,
+            first_query: u32,
+            query_count: u32,
+        ) -> Result<(), String> {
+            let mut st = self.state()?;
+            Self::reset_query_pool_state(&mut st, id, first_query, query_count)
+        }
+
+        fn get_query_pool_results(
+            &self,
+            id: ResourceId,
+            first_query: u32,
+            query_count: u32,
+            _flags: u32,
+        ) -> Result<QueryPoolResultsResponse, String> {
+            let st = self.state()?;
+            let (ready, values, availability) =
+                Self::read_query_pool_results_state(&st, id, first_query, query_count)?;
+            Ok(QueryPoolResultsResponse {
+                ready,
+                values,
+                availability,
+            })
+        }
+    }
+
+    impl Rdna4DirectBackend {
+        fn reset_query_pool_state(
+            st: &mut DirectState,
+            id: ResourceId,
+            first_query: u32,
+            query_count: u32,
+        ) -> Result<(), String> {
+            let qp = st
+                .query_pools
+                .get_mut(&id)
+                .ok_or_else(|| format!("unknown query pool {}", id.raw()))?;
+            let end = first_query
+                .checked_add(query_count)
+                .filter(|&e| e <= qp.query_count)
+                .ok_or("reset_query_pool range out of bounds")?;
+            let slot_bytes = match qp.query_type {
+                QueryType::Timestamp => 8usize,
+                QueryType::Occlusion => OCCLUSION_SLOT_BYTES as usize,
+            };
+            let byte_off = (first_query as usize) * slot_bytes;
+            let byte_len = (query_count as usize) * slot_bytes;
+            if byte_len > 0 {
+                if let Some(m) = qp.mapped.as_mut() {
+                    m.as_mut_slice()[byte_off..byte_off + byte_len].fill(0);
+                } else {
+                    let zeros = vec![0u8; byte_len];
+                    qp.bo
+                        .write(byte_off as u64, &zeros)
+                        .map_err(|e| format!("query pool zero reset failed: {e}"))?;
+                }
+            }
+            qp.written[first_query as usize..end as usize].fill(false);
+            Ok(())
+        }
+
+        fn read_query_pool_results_state(
+            st: &DirectState,
+            id: ResourceId,
+            first_query: u32,
+            query_count: u32,
+        ) -> Result<(bool, Vec<u64>, Vec<u64>), String> {
+            let qp = st
+                .query_pools
+                .get(&id)
+                .ok_or_else(|| format!("unknown query pool {}", id.raw()))?;
+            let _end = first_query
+                .checked_add(query_count)
+                .filter(|&e| e <= qp.query_count)
+                .ok_or("query results range out of bounds")?;
+            let mut raw = vec![0u8; qp.byte_len];
+            if qp.byte_len > 0 {
+                if let Some(m) = qp.mapped.as_ref() {
+                    raw.copy_from_slice(&m.as_slice()[..qp.byte_len]);
+                } else {
+                    qp.bo
+                        .read(0, &mut raw)
+                        .map_err(|e| format!("query pool read failed: {e}"))?;
+                }
+            }
+            resolve_query_results(qp.query_type, &raw, &qp.written, first_query, query_count)
+        }
     }
 }
 
@@ -4332,6 +4962,7 @@ mod tests {
             buffers: vec![(0, 0), (0, 3)],
             push_bytes: 16,
             workgroup_bytes: 0,
+            descriptor_arrays: vec![],
             body: atrium_gir::Region::default(),
         };
         let mut abi = Abi::for_function(&f);
@@ -4487,6 +5118,7 @@ mod tests {
             buffers: vec![(0, 0)],
             push_bytes: 16,
             workgroup_bytes: 0,
+            descriptor_arrays: vec![],
             body: atrium_gir::Region::default(),
         };
         let mut abi = Abi::for_function(&f);
@@ -5060,6 +5692,7 @@ mod tests {
             buffers: vec![],
             push_bytes: 0,
             workgroup_bytes: 0,
+            descriptor_arrays: vec![],
             body: atrium_gir::Region::default(),
         };
         let dummy_fs = atrium_gir::Function {
@@ -5244,7 +5877,7 @@ mod tests {
         let layout = compute_image_layout(16, 16, 4, 4, 6, 256).unwrap();
         assert_eq!(layout.mip_offsets, vec![3584, 1536, 512, 0]);
         let (off_l1_m1, pitch_m1, mw, mh) = image_subresource_offset(&layout, 1, 1, 6).unwrap();
-        assert_eq!((mw, mh, pitch_m1), (8, 8, 128));
+        assert_eq!((mw, mh, pitch_m1), (8, 8, 256));
         assert_eq!(off_l1_m1, layout.one_layer_bytes + 1536);
         assert!(compute_image_layout(4096, 4096, 16, 1, 2, 4096 * 16).is_err());
 
@@ -5263,6 +5896,7 @@ mod tests {
             buffers: vec![],
             push_bytes: 0,
             workgroup_bytes: 0,
+            descriptor_arrays: vec![],
             body: atrium_gir::Region::default(),
         };
         let mut abi = Abi::for_function(&fs_func);
@@ -5698,5 +6332,570 @@ mod tests {
         assert!(words_exact::<3>(&[0u8; 12], "PipelineBarrier").is_ok());
         assert!(words_exact::<5>(&[0u8; 20], "PipelineBarrier").is_ok());
         assert!(words_exact::<5>(&[0u8; 8], "PipelineBarrier").is_err());
+    }
+
+    #[test]
+    fn phase6b_descriptor_array_draw_index_blit_and_query_packing() {
+        use super::super::direct_wave_a::{
+            build_vs_user_sgprs, execute_blit_region_pixels_filtered,
+            pack_full_descriptor_table_with_arrays, pack_query_result_entry, resolve_query_results,
+            BoundDescriptors, DirectImageKind, ImageBlitRegion, MAX_DESCRIPTOR_ARRAY_SLOTS,
+        };
+        use aqueduct_gpu::frame::{
+            DescriptorWrite, DESCRIPTOR_TYPE_SAMPLER, DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+            DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        };
+        use aqueduct_gpu::payloads::QueryType;
+        use atrium_gir::{DescriptorArrayDecl, DescriptorArrayKind, Stage};
+        use atrium_rdna4_cmd::descriptors::{ImageFormat, ImageViewType, SW_MODE_LINEAR};
+        use atrium_rdna4_cmd::graphics::{ColorFormat, OCCLUSION_SLOT_BYTES};
+        use atrium_rdna4_compiler::Abi;
+
+        // 1. Descriptor arrays: sparse partially-bound write, slab layout & 16B header.
+        let mut bound = BoundDescriptors::default();
+        let writes = vec![DescriptorWrite {
+            binding: 1,
+            descriptor_type: DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            buffer_id: 7,
+            image_id: 0,
+            sampler_id: 0,
+            offset: 64,
+            range: 128,
+        }];
+        bound
+            .apply_array_write(0, 1, 2, &writes, |bid, off| Ok(0x1_0000_0000 * u64::from(bid) + off))
+            .unwrap();
+        assert_eq!(bound.total_array_entries, 3);
+        let oob = bound.apply_array_write(
+            0,
+            1,
+            MAX_DESCRIPTOR_ARRAY_SLOTS as u32,
+            &writes,
+            |_, _| Ok(0),
+        );
+        assert!(oob.is_err());
+        let bad_type = bound.apply_array_write(
+            0,
+            2,
+            0,
+            &[DescriptorWrite {
+                binding: 2,
+                descriptor_type: DESCRIPTOR_TYPE_SAMPLER,
+                buffer_id: 0,
+                image_id: 0,
+                sampler_id: 0,
+                offset: 0,
+                range: 0,
+            }],
+            |_, _| Ok(0),
+        );
+        assert!(bad_type.is_err());
+
+        // Add sampled image array slot to verify 32B SQ_IMG_RSRC packing.
+        bound
+            .apply_array_write(
+                0,
+                3,
+                0,
+                &[DescriptorWrite {
+                    binding: 3,
+                    descriptor_type: DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                    buffer_id: 0,
+                    image_id: 11,
+                    sampler_id: 0,
+                    offset: 0,
+                    range: 0,
+                }],
+                |_, _| Ok(0),
+            )
+            .unwrap();
+
+        let f = atrium_gir::Function {
+            name: "arr".into(),
+            stage: Stage::Compute,
+            local_size: [64, 1, 1],
+            inputs: vec![],
+            outputs: vec![],
+            types: vec![],
+            privates: vec![],
+            buffers: vec![],
+            push_bytes: 0,
+            workgroup_bytes: 0,
+            descriptor_arrays: vec![
+                DescriptorArrayDecl {
+                    set: 0,
+                    binding: 1,
+                    kind: DescriptorArrayKind::Buffer,
+                    max_count: Some(8),
+                },
+                DescriptorArrayDecl {
+                    set: 0,
+                    binding: 3,
+                    kind: DescriptorArrayKind::SampledImage,
+                    max_count: None,
+                },
+            ],
+            body: atrium_gir::Region::default(),
+        };
+        let abi = Abi::for_function(&f);
+        assert!(abi.descriptor_table);
+        let mut slabs: Vec<Vec<u8>> = Vec::new();
+        let table = pack_full_descriptor_table_with_arrays(
+            &abi,
+            &bound,
+            |_img| {
+                Ok(super::super::direct_wave_a::ImageDescSource {
+                    va: 0x3_0000_0000,
+                    width: 4,
+                    height: 4,
+                    pitch_bytes: 256,
+                    format: ImageFormat::Rgba8Unorm,
+                    view_type: ImageViewType::Tex2D,
+                    base_level: 0,
+                    last_level: 0,
+                    mip_levels: 1,
+                    array_layers: 1,
+                    base_array_layer: 0,
+                    byte_size: Some(4096),
+                    allow_storage: false,
+                    sw_mode: SW_MODE_LINEAR,
+                })
+            },
+            |_| Ok([0; 4]),
+            |_| unreachable!(),
+            |slab| {
+                let va = 0x5_0000_0000 + (slabs.len() as u64) * 0x10000;
+                slabs.push(slab.to_vec());
+                Ok(va)
+            },
+        )
+        .unwrap();
+        assert_eq!(table.len(), abi.desc_table_bytes() as usize);
+        assert_eq!(slabs.len(), 2);
+        assert_eq!(slabs[0].len(), 3 * 8);
+        assert_eq!(u64::from_le_bytes(slabs[0][0..8].try_into().unwrap()), 0);
+        assert_eq!(u64::from_le_bytes(slabs[0][8..16].try_into().unwrap()), 0);
+        assert_eq!(
+            u64::from_le_bytes(slabs[0][16..24].try_into().unwrap()),
+            0x7_0000_0000 + 64
+        );
+        assert_eq!(slabs[1].len(), 32);
+        assert_ne!(slabs[1], vec![0u8; 32]);
+        let hdr0 = abi.desc_array_offset(0) as usize;
+        assert_eq!(u64::from_le_bytes(table[hdr0..hdr0 + 8].try_into().unwrap()), 0x5_0000_0000);
+        assert_eq!(u32::from_le_bytes(table[hdr0 + 8..hdr0 + 12].try_into().unwrap()), 3);
+        assert_eq!(u32::from_le_bytes(table[hdr0 + 12..hdr0 + 16].try_into().unwrap()), 8);
+
+        // 2. VS draw_index user SGPR slot immediately follows BaseInstance.
+        let vs_func = atrium_gir::Function {
+            name: "vs_drawid".into(),
+            stage: Stage::Vertex,
+            local_size: [1, 1, 1],
+            inputs: vec![],
+            outputs: vec![],
+            types: vec![],
+            privates: vec![],
+            buffers: vec![],
+            push_bytes: 0,
+            workgroup_bytes: 0,
+            descriptor_arrays: vec![],
+            body: atrium_gir::Region::default(),
+        };
+        let mut vs_abi = Abi::for_function(&vs_func);
+        vs_abi.draw_index = true;
+        vs_abi.push = true;
+        let sgprs = build_vs_user_sgprs(
+            &vs_abi,
+            0x1_0000_0000,
+            5,
+            9,
+            &HashMap::new(),
+            None,
+            Some(0x2_0000_0000),
+            None,
+        )
+        .unwrap();
+        assert_eq!(sgprs[0], 5);
+        assert_eq!(sgprs[1], 9);
+        assert_eq!(sgprs[2], 0); // gl_DrawID initial slot
+        assert_eq!(vs_abi.draw_index_sgpr().map(|s| s - vs_abi.user_base()), Some(2));
+
+        // 3. Bilinear blit filter=1 averages 2x2 texels into 1x1 cleanly.
+        let src_px = [
+            0u8, 0, 0, 255, // (0,0)
+            200, 0, 0, 255, // (1,0)
+            0, 100, 0, 255, // (0,1)
+            200, 100, 0, 255, // (1,1)
+        ];
+        let reg = ImageBlitRegion {
+            src_mip: 0,
+            src_base_layer: 0,
+            src_layer_count: 1,
+            src_bounds: [0, 0, 2, 2],
+            dst_mip: 1,
+            dst_base_layer: 0,
+            dst_layer_count: 1,
+            dst_bounds: [0, 0, 1, 1],
+        };
+        let kind = DirectImageKind::Color {
+            cb_format: ColorFormat::Rgba8Unorm,
+            desc_format: ImageFormat::Rgba8Unorm,
+            bpp: 4,
+            is_srgb: false,
+        };
+        let (_, _, _, _, lin) = execute_blit_region_pixels_filtered(
+            &src_px,
+            2,
+            2,
+            1,
+            1,
+            4,
+            &reg,
+            Some(kind),
+            Some(kind),
+            1,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(lin, vec![100, 50, 0, 255]);
+
+        // 4. Query result resolution and packing (Timestamp + Occlusion + availability).
+        let mut ts_raw = vec![0u8; 16];
+        ts_raw[8..16].copy_from_slice(&0x1234_5678_9abc_def0u64.to_le_bytes());
+        let (ready, vals, avails) =
+            resolve_query_results(QueryType::Timestamp, &ts_raw, &[false, true], 0, 2).unwrap();
+        assert!(!ready);
+        assert_eq!(vals, vec![0, 0x1234_5678_9abc_def0]);
+        assert_eq!(avails, vec![0, 1]);
+        let packed = pack_query_result_entry(vals[1], avails[1], 1 | 4);
+        assert_eq!(packed.len(), 16);
+        assert_eq!(u64::from_le_bytes(packed[0..8].try_into().unwrap()), 0x1234_5678_9abc_def0);
+        assert_eq!(u64::from_le_bytes(packed[8..16].try_into().unwrap()), 1);
+
+        // Verify 4x4 2-mip linear image layout uses 256-byte IMAGE_ALIGN_BYTES row pitch per mip.
+        let mip_layout = super::super::direct_wave_a::compute_image_layout(4, 4, 4, 2, 1, 256).unwrap();
+        assert_eq!(mip_layout.mip_pitches, vec![256, 256]);
+
+        let mut occ_raw = vec![0u8; OCCLUSION_SLOT_BYTES as usize];
+        occ_raw[0..8].copy_from_slice(&(10u64 | (1u64 << 63)).to_le_bytes());
+        occ_raw[8..16].copy_from_slice(&(52u64 | (1u64 << 63)).to_le_bytes());
+        let (occ_ready, occ_vals, occ_avail) =
+            resolve_query_results(QueryType::Occlusion, &occ_raw, &[true], 0, 1).unwrap();
+        assert!(occ_ready);
+        assert_eq!(occ_vals, vec![42]);
+        assert_eq!(occ_avail, vec![1]);
+    }
+
+    #[test]
+    fn scalar_bind_descriptors_clears_stale_descriptor_array() {
+        use super::super::direct_wave_a::{
+            pack_full_descriptor_table_with_arrays, BoundDescriptors,
+        };
+        use aqueduct_gpu::frame::{DescriptorWrite, DESCRIPTOR_TYPE_STORAGE_BUFFER};
+        use atrium_gir::{DescriptorArrayDecl, DescriptorArrayKind, Stage};
+        use atrium_rdna4_compiler::Abi;
+
+        let mut bound = BoundDescriptors::default();
+        let arr_writes = vec![
+            DescriptorWrite {
+                binding: 1,
+                descriptor_type: DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                buffer_id: 2,
+                image_id: 0,
+                sampler_id: 0,
+                offset: 0,
+                range: 64,
+            },
+            DescriptorWrite {
+                binding: 1,
+                descriptor_type: DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                buffer_id: 3,
+                image_id: 0,
+                sampler_id: 0,
+                offset: 128,
+                range: 64,
+            },
+        ];
+        bound
+            .apply_array_write(0, 1, 0, &arr_writes, |bid, off| {
+                Ok(0x1_0000_0000 * u64::from(bid) + off)
+            })
+            .unwrap();
+        assert_eq!(bound.descriptor_arrays.get(&(0, 1)).map(Vec::len), Some(2));
+        assert_eq!(bound.total_array_entries, 2);
+
+        // Draw 2 binds a single-element [0] scalar write at the same (set, binding).
+        let scalar = DescriptorWrite {
+            binding: 1,
+            descriptor_type: DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            buffer_id: 9,
+            image_id: 0,
+            sampler_id: 0,
+            offset: 256,
+            range: 64,
+        };
+        bound
+            .apply_write(0, &scalar, |bid, off| {
+                Ok(0x1_0000_0000 * u64::from(bid) + off)
+            })
+            .unwrap();
+        assert!(!bound.descriptor_arrays.contains_key(&(0, 1)));
+        assert_eq!(bound.total_array_entries, 0);
+
+        let f = atrium_gir::Function {
+            name: "arr_override".into(),
+            stage: Stage::Compute,
+            local_size: [64, 1, 1],
+            inputs: vec![],
+            outputs: vec![],
+            types: vec![],
+            privates: vec![],
+            buffers: vec![],
+            push_bytes: 0,
+            workgroup_bytes: 0,
+            descriptor_arrays: vec![DescriptorArrayDecl {
+                set: 0,
+                binding: 1,
+                kind: DescriptorArrayKind::Buffer,
+                max_count: Some(4),
+            }],
+            body: atrium_gir::Region::default(),
+        };
+        let abi = Abi::for_function(&f);
+        let mut slabs: Vec<Vec<u8>> = Vec::new();
+        let table = pack_full_descriptor_table_with_arrays(
+            &abi,
+            &bound,
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |slab| {
+                slabs.push(slab.to_vec());
+                Ok(0x5_0000_0000)
+            },
+        )
+        .unwrap();
+        assert_eq!(slabs.len(), 1);
+        assert_eq!(slabs[0].len(), 8);
+        assert_eq!(
+            u64::from_le_bytes(slabs[0][0..8].try_into().unwrap()),
+            0x9_0000_0000 + 256
+        );
+        let hdr = abi.desc_array_offset(0) as usize;
+        assert_eq!(u32::from_le_bytes(table[hdr + 8..hdr + 12].try_into().unwrap()), 1);
+    }
+
+    #[test]
+    fn pending_query_writes_commit_only_after_submit_succeeds() {
+        use aqueduct_gpu::{EndQueryCmd, ResetQueryPoolCmd, WriteTimestampCmd};
+
+        fn simulate_frame(
+            commands: &[u8],
+            written: &mut [bool],
+            submit_succeeds: bool,
+        ) -> Result<(), String> {
+            let pool_id = ResourceId(1);
+            let mut dec = FrameDecoder::new(commands);
+            let mut pending_compute = PendingQueryWrites::default();
+            let mut pending_gfx = PendingQueryWrites::default();
+            let mut active_rp = false;
+
+            while let Some((op, body)) = dec.next().map_err(|e| e.to_string())? {
+                match op {
+                    FrameOp::BeginRenderPass => {
+                        if !submit_succeeds {
+                            return Err("injected compute submit failure".into());
+                        }
+                        pending_compute.commit(|pid, q| {
+                            if pid == pool_id {
+                                written[q as usize] = true;
+                            }
+                        });
+                        active_rp = true;
+                    }
+                    FrameOp::WriteTimestamp => {
+                        let cmd = WriteTimestampCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        if active_rp {
+                            pending_gfx.push(ResourceId(cmd.pool_id), cmd.query);
+                        } else {
+                            pending_compute.push(ResourceId(cmd.pool_id), cmd.query);
+                        }
+                    }
+                    FrameOp::EndQuery => {
+                        let cmd = EndQueryCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        if !active_rp {
+                            return Err("EndQuery outside render pass".into());
+                        }
+                        pending_gfx.push(ResourceId(cmd.pool_id), cmd.query);
+                    }
+                    FrameOp::ResetQueryPool => {
+                        let cmd = ResetQueryPoolCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        pending_compute.remove_range(
+                            ResourceId(cmd.pool_id),
+                            cmd.first_query,
+                            cmd.query_count,
+                        );
+                        let end = (cmd.first_query + cmd.query_count) as usize;
+                        written[cmd.first_query as usize..end].fill(false);
+                    }
+                    FrameOp::EndRenderPass => {
+                        if !active_rp {
+                            return Err("EndRenderPass without active pass".into());
+                        }
+                        if !submit_succeeds {
+                            return Err("injected gfx submit failure".into());
+                        }
+                        pending_gfx.commit(|pid, q| {
+                            if pid == pool_id {
+                                written[q as usize] = true;
+                            }
+                        });
+                        active_rp = false;
+                    }
+                    _ => return Err("unexpected op".into()),
+                }
+            }
+            if active_rp {
+                return Err("frame ended without closing active render pass".into());
+            }
+            if !submit_succeeds {
+                return Err("injected final compute submit failure".into());
+            }
+            pending_compute.commit(|pid, q| {
+                if pid == pool_id {
+                    written[q as usize] = true;
+                }
+            });
+            Ok(())
+        }
+
+        // 1. Failed submit leaves qp.written = false for compute WriteTimestamp.
+        let mut fb_fail_compute = FrameBuilder::new(256);
+        fb_fail_compute
+            .push_write_timestamp(WriteTimestampCmd {
+                pool_id: 1,
+                query: 0,
+                stage: 1,
+            })
+            .unwrap();
+        let mut written = [false; 4];
+        assert!(simulate_frame(fb_fail_compute.as_bytes(), &mut written, false).is_err());
+        assert_eq!(written, [false; 4]);
+
+        // 2. Unclosed render pass leaves qp.written = false even if submit would succeed.
+        let mut fb_unclosed = FrameBuilder::new(256);
+        fb_unclosed.push(FrameOp::BeginRenderPass, &[0u8; 8]).unwrap();
+        fb_unclosed
+            .push_end_query(EndQueryCmd {
+                pool_id: 1,
+                query: 1,
+            })
+            .unwrap();
+        assert!(simulate_frame(fb_unclosed.as_bytes(), &mut written, true).is_err());
+        assert_eq!(written, [false; 4]);
+
+        // 3. ResetQueryPool removes pending queries in range before commit; remaining commit on success.
+        let mut fb_reset = FrameBuilder::new(256);
+        fb_reset
+            .push_write_timestamp(WriteTimestampCmd {
+                pool_id: 1,
+                query: 0,
+                stage: 1,
+            })
+            .unwrap();
+        fb_reset
+            .push_write_timestamp(WriteTimestampCmd {
+                pool_id: 1,
+                query: 2,
+                stage: 1,
+            })
+            .unwrap();
+        fb_reset
+            .push_reset_query_pool(ResetQueryPoolCmd {
+                pool_id: 1,
+                first_query: 0,
+                query_count: 1,
+            })
+            .unwrap();
+        assert!(simulate_frame(fb_reset.as_bytes(), &mut written, true).is_ok());
+        assert_eq!(written, [false, false, true, false]);
+    }
+
+    #[test]
+    fn cross_format_bilinear_blit_rgba8_to_bgra8_swaps_and_interpolates() {
+        use super::super::direct_wave_a::{
+            execute_blit_region_pixels_filtered, DirectImageKind, ImageBlitRegion,
+        };
+        use atrium_rdna4_cmd::descriptors::ImageFormat;
+        use atrium_rdna4_cmd::graphics::ColorFormat;
+
+        // 2x2 RGBA8 source: R averages to 150, G to 150, B to 60, A to 255.
+        let src_rgba = [
+            200u8, 100, 40, 255, // (0,0)
+            100, 100, 40, 255, // (1,0)
+            200, 200, 80, 255, // (0,1)
+            100, 200, 80, 255, // (1,1)
+        ];
+        let reg = ImageBlitRegion {
+            src_mip: 0,
+            src_base_layer: 0,
+            src_layer_count: 1,
+            src_bounds: [0, 0, 2, 2],
+            dst_mip: 0,
+            dst_base_layer: 0,
+            dst_layer_count: 1,
+            dst_bounds: [0, 0, 1, 1],
+        };
+        let rgba8 = DirectImageKind::Color {
+            cb_format: ColorFormat::Rgba8Unorm,
+            desc_format: ImageFormat::Rgba8Unorm,
+            bpp: 4,
+            is_srgb: false,
+        };
+        let bgra8 = DirectImageKind::Color {
+            cb_format: ColorFormat::Bgra8Unorm,
+            desc_format: ImageFormat::Bgra8Unorm,
+            bpp: 4,
+            is_srgb: false,
+        };
+        let (_, _, _, _, dst_bgra) = execute_blit_region_pixels_filtered(
+            &src_rgba,
+            2,
+            2,
+            1,
+            1,
+            4,
+            &reg,
+            Some(rgba8),
+            Some(bgra8),
+            1,
+        )
+        .unwrap()
+        .unwrap();
+        // BGRA8 memory order is [B, G, R, A].
+        assert_eq!(dst_bgra, vec![60, 150, 150, 255]);
+
+        // Reverse direction: 2x2 BGRA8 -> 1x1 RGBA8.
+        let src_bgra = [
+            40u8, 100, 200, 255, // (0,0): R=200, G=100, B=40
+            40, 100, 100, 255, // (1,0): R=100, G=100, B=40
+            80, 200, 200, 255, // (0,1): R=200, G=200, B=80
+            80, 200, 100, 255, // (1,1): R=100, G=200, B=80
+        ];
+        let (_, _, _, _, dst_rgba) = execute_blit_region_pixels_filtered(
+            &src_bgra,
+            2,
+            2,
+            1,
+            1,
+            4,
+            &reg,
+            Some(bgra8),
+            Some(rgba8),
+            1,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(dst_rgba, vec![150, 150, 60, 255]);
     }
 }

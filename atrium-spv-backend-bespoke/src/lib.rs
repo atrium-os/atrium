@@ -3477,7 +3477,8 @@ fn emit_function(
                     (ShaderStage::Vertex, BK::VertexIndex) => Some(Some(4)),
                     (ShaderStage::Vertex, BK::InstanceIndex) => Some(Some(5)),
                     (ShaderStage::Vertex, BK::BaseVertex)
-                    | (ShaderStage::Vertex, BK::BaseInstance) => Some(None),
+                    | (ShaderStage::Vertex, BK::BaseInstance)
+                    | (ShaderStage::Vertex, BK::DrawIndex) => Some(None),
                     (ShaderStage::Fragment, BK::FrontFacing) => Some(Some(6)),
                     (ShaderStage::Fragment, BK::PrimitiveId) => Some(Some(7)),
                     _ => None,
@@ -7813,6 +7814,7 @@ mod tests {
                 ubo_bindings: HashMap::new(),
                 varying_output_bytes: 0,
                 scratch_bytes: 0,
+                descriptor_arrays: Vec::new(),
             }],
             entry_points: vec![EntryPoint { stage, function_index: 0, name: "main".to_string() }],
             uniforms: Vec::new(),

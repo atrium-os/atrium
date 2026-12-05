@@ -276,6 +276,18 @@ impl<'a> E<'a> {
                     self.a.words.push(l);
                 }
             }
+            MI::Sopc { name, src } => {
+                let codes: Vec<u16> = src.iter().map(|s| self.code(*s)).collect();
+                self.wait_k(&codes);
+                self.sgpr_reads(&codes);
+                self.a.sopc(name, codes[0], codes[1]);
+                if let Some(l) = src.iter().find_map(|s| match s {
+                    O::Imm(b) if inline_const(*b).is_none() => Some(*b),
+                    _ => None,
+                }) {
+                    self.a.words.push(l);
+                }
+            }
             MI::Global { name, vdst, vaddr, saddr, data, ioff, th, scope } => {
                 let width = |n: &str| -> u16 {
                     if n.ends_with("B128") { 4 } else if n.ends_with("B96") { 3 } else if n.ends_with("B64") { 2 } else { 1 }

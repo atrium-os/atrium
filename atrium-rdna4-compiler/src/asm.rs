@@ -98,6 +98,11 @@ impl Asm {
         self.emit(inst, "ENC_SOP1", &[("SDST", sdst as u64), ("SSRC0", s0 as u64)]);
     }
 
+    /// SOPC `scc = cmp(s0, s1)`.
+    pub fn sopc(&mut self, inst: &str, s0: u16, s1: u16) {
+        self.emit(inst, "ENC_SOPC", &[("SSRC0", s0 as u64), ("SSRC1", s1 as u64)]);
+    }
+
     /// SOPP with an immediate.
     pub fn sopp(&mut self, inst: &str, simm16: u16) {
         self.emit(inst, "ENC_SOPP", &[("SIMM16", simm16 as u64)]);

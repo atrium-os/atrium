@@ -175,6 +175,7 @@ fn empty_module_still_produces_valid_object() {
             ubo_bindings: std::collections::HashMap::new(),
             varying_output_bytes: 0,
             scratch_bytes: 0,
+            descriptor_arrays: Vec::new(),
         }],
         entry_points: vec![EntryPoint {
             stage: ShaderStage::Fragment,

@@ -12,7 +12,7 @@ use aqueduct_gpu::frame::{
 };
 use aqueduct_gpu::payloads::{
     AccelerationStructureKind, AsBuildSizesPayload, AsBuildSizesResponse, ImageCreatePayload,
-    RtPipelineCreatePayload, SamplerCreatePayload, WireImageViewType,
+    QueryType, RtPipelineCreatePayload, SamplerCreatePayload, WireImageViewType,
 };
 use aqueduct_gpu::{
     Tier2BlendFactor, Tier2BlendOp, Tier2BlendState, Tier2CompareOp, Tier2CullMode,
@@ -21,7 +21,7 @@ use aqueduct_gpu::{
 };
 use atrium_gir::build::build as gir_build;
 use atrium_gir::passes::optimize as gir_optimize;
-use atrium_gir::{Function, Interp, Node, Op, Stage};
+use atrium_gir::{DescriptorArrayKind, Function, Interp, Node, Op, Stage};
 use atrium_rdna4_cmd::descriptors::{
     build_image_descriptor, build_sampler_descriptor, bvh_rsrc_descriptor,
     DescriptorTableBuilder, DescriptorTableLayout, ImageDescParams, ImageFormat as CmdImageFormat,
@@ -29,10 +29,10 @@ use atrium_rdna4_cmd::descriptors::{
     SamplerMipmapMode, IMAGE_ALIGN_BYTES, MAX_ARRAY_LAYERS, MAX_MIP_LEVELS,
 };
 use atrium_rdna4_cmd::graphics::{
-    BlendAttachmentState, BlendFactor, BlendOp, ColorFormat, CompareOp, CullMode, DepthBiasState,
-    DepthStencilFormat, DepthStencilState, FrontFace, GraphicsPipelineState, IndexType,
-    PolygonMode, PrimitiveTopology, RasterizerState, StencilFaceState, StencilOp, VaryingDesc,
-    VaryingInterp, COLOR_PITCH,
+    sum_occlusion_slot, BlendAttachmentState, BlendFactor, BlendOp, ColorFormat, CompareOp,
+    CullMode, DepthBiasState, DepthStencilFormat, DepthStencilState, FrontFace,
+    GraphicsPipelineState, IndexType, PolygonMode, PrimitiveTopology, RasterizerState,
+    StencilFaceState, StencilOp, VaryingDesc, VaryingInterp, COLOR_PITCH, OCCLUSION_SLOT_BYTES,
 };
 use atrium_rdna4_compiler::{
     compile_rt_uber_kernel_with_bounds, rt::RtHitGroup, rt::RtPipelineDesc, rt::RtSbtConfig,
@@ -45,7 +45,10 @@ use atrium_rdna4_rt::{
     MAX_PRIMITIVES, NODE_ALIGN_BYTES,
 };
 use atrium_spv_frontend::{translate_with_options, Options as SpvOptions};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+pub(crate) const MAX_DESCRIPTOR_ARRAY_SLOTS: usize = 1024;
+pub(crate) const MAX_DESCRIPTOR_ARRAY_TOTAL_ENTRIES: usize = 4096;
 
 pub(crate) const RT_HANDLE_SIZE: u32 = 32;
 pub(crate) const MAX_RT_STAGES: usize = 256;
@@ -245,7 +248,7 @@ pub(crate) fn compute_image_layout(
             let lh = (height >> level).max(1);
             let row_pitch = lw
                 .checked_mul(bpp)
-                .and_then(|b| b.checked_next_multiple_of(128))
+                .and_then(|b| b.checked_next_multiple_of(IMAGE_ALIGN_BYTES as u32))
                 .ok_or("image mip row pitch overflow")?;
             let slice_pitch = u64::from(row_pitch)
                 .checked_next_multiple_of(IMAGE_ALIGN_BYTES)
@@ -625,6 +628,29 @@ pub(crate) struct AccelDescSource {
     pub size_bytes: u64,
 }
 
+/// One element stored in a bound descriptor array slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoundDescEntry {
+    Buffer(u64),
+    Image(u32, ImageUsage),
+    Sampler(u32),
+    Combined {
+        image_id: u32,
+        usage: ImageUsage,
+        sampler_id: u32,
+    },
+}
+
+/// Element stride in bytes of a GPU descriptor array slab matching `isel.rs`.
+pub(crate) fn descriptor_array_stride(kind: DescriptorArrayKind) -> usize {
+    match kind {
+        DescriptorArrayKind::Buffer => 8,
+        DescriptorArrayKind::StorageImage | DescriptorArrayKind::SampledImage => 32,
+        DescriptorArrayKind::Sampler => 16,
+        DescriptorArrayKind::CombinedImageSampler => 48,
+    }
+}
+
 /// Bound descriptors per `(set, binding)` inside a frame stream.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct BoundDescriptors {
@@ -632,6 +658,8 @@ pub(crate) struct BoundDescriptors {
     pub images: HashMap<(u32, u32), (u32, ImageUsage)>,
     pub samplers: HashMap<(u32, u32), u32>,
     pub accels: HashMap<(u32, u32), u32>,
+    pub descriptor_arrays: BTreeMap<(u32, u32), Vec<Option<BoundDescEntry>>>,
+    pub total_array_entries: usize,
 }
 
 impl BoundDescriptors {
@@ -698,6 +726,116 @@ impl BoundDescriptors {
                 return Err(format!("unsupported descriptor type {other}"));
             }
         }
+        if let Some(removed) = self.descriptor_arrays.remove(&key) {
+            self.total_array_entries = self.total_array_entries.saturating_sub(removed.len());
+        }
+        Ok(())
+    }
+
+    /// Apply one decoded `BindDescriptorArray` range update.
+    pub fn apply_array_write(
+        &mut self,
+        set: u32,
+        binding: u32,
+        first_array_element: u32,
+        entries: &[DescriptorWrite],
+        resolve_buf_va: impl Fn(u32, u64) -> Result<u64, String>,
+    ) -> Result<(), String> {
+        use aqueduct_gpu::frame::{
+            DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+            DESCRIPTOR_TYPE_SAMPLER, DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            DESCRIPTOR_TYPE_UNIFORM_BUFFER, DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+        };
+        if entries.len() > MAX_DESCRIPTOR_ARRAY_SLOTS {
+            return Err(format!(
+                "descriptor array write count {} exceeds max {}",
+                entries.len(),
+                MAX_DESCRIPTOR_ARRAY_SLOTS
+            ));
+        }
+        let end = (first_array_element as usize)
+            .checked_add(entries.len())
+            .ok_or("descriptor array index overflow")?;
+        if end > MAX_DESCRIPTOR_ARRAY_SLOTS {
+            return Err(format!(
+                "descriptor array end {} exceeds max {}",
+                end, MAX_DESCRIPTOR_ARRAY_SLOTS
+            ));
+        }
+        let mut parsed = Vec::with_capacity(entries.len());
+        for w in entries {
+            let entry = match w.descriptor_type {
+                DESCRIPTOR_TYPE_SAMPLER => {
+                    if w.sampler_id == 0 {
+                        return Err("descriptor array SAMPLER missing sampler_id".into());
+                    }
+                    BoundDescEntry::Sampler(w.sampler_id)
+                }
+                DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER => {
+                    if w.image_id == 0 || w.sampler_id == 0 {
+                        return Err(
+                            "descriptor array COMBINED_IMAGE_SAMPLER missing image_id or sampler_id"
+                                .into(),
+                        );
+                    }
+                    BoundDescEntry::Combined {
+                        image_id: w.image_id,
+                        usage: ImageUsage::Sampled,
+                        sampler_id: w.sampler_id,
+                    }
+                }
+                DESCRIPTOR_TYPE_SAMPLED_IMAGE => {
+                    if w.image_id == 0 {
+                        return Err("descriptor array SAMPLED_IMAGE missing image_id".into());
+                    }
+                    BoundDescEntry::Image(w.image_id, ImageUsage::Sampled)
+                }
+                DESCRIPTOR_TYPE_STORAGE_IMAGE => {
+                    if w.image_id == 0 {
+                        return Err("descriptor array STORAGE_IMAGE missing image_id".into());
+                    }
+                    BoundDescEntry::Image(w.image_id, ImageUsage::Storage)
+                }
+                DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                | DESCRIPTOR_TYPE_STORAGE_BUFFER
+                | DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                | DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC => {
+                    if w.buffer_id == 0 {
+                        return Err("descriptor array buffer missing buffer_id".into());
+                    }
+                    BoundDescEntry::Buffer(resolve_buf_va(w.buffer_id, w.offset)?)
+                }
+                other => {
+                    return Err(format!("unsupported descriptor array element type {other}"));
+                }
+            };
+            parsed.push(entry);
+        }
+
+        let key = (set, binding);
+        let cur_len = self.descriptor_arrays.get(&key).map_or(0, Vec::len);
+        let new_len = cur_len.max(end);
+        let new_total = self
+            .total_array_entries
+            .saturating_sub(cur_len)
+            .checked_add(new_len)
+            .ok_or("descriptor array total count overflow")?;
+        if new_total > MAX_DESCRIPTOR_ARRAY_TOTAL_ENTRIES {
+            return Err(format!(
+                "total bound descriptor array entries {} exceeds max {}",
+                new_total, MAX_DESCRIPTOR_ARRAY_TOTAL_ENTRIES
+            ));
+        }
+
+        let slots = self.descriptor_arrays.entry(key).or_default();
+        if slots.len() < new_len {
+            slots.resize(new_len, None);
+        }
+        self.total_array_entries = new_total;
+        for (i, entry) in parsed.into_iter().enumerate() {
+            slots[first_array_element as usize + i] = Some(entry);
+        }
         Ok(())
     }
 }
@@ -710,6 +848,25 @@ pub(crate) fn pack_full_descriptor_table(
     lookup_sampler: impl Fn(u32) -> Result<[u32; 4], String>,
     lookup_accel: impl Fn(u32) -> Result<AccelDescSource, String>,
 ) -> Result<Vec<u8>, String> {
+    pack_full_descriptor_table_with_arrays(
+        abi,
+        bound,
+        lookup_image,
+        lookup_sampler,
+        lookup_accel,
+        |_| Err("descriptor array requires GPU slab allocator".into()),
+    )
+}
+
+/// Pack a complete GFX12 descriptor table including descriptor array headers and slabs.
+pub(crate) fn pack_full_descriptor_table_with_arrays(
+    abi: &Abi,
+    bound: &BoundDescriptors,
+    lookup_image: impl Fn(u32) -> Result<ImageDescSource, String>,
+    lookup_sampler: impl Fn(u32) -> Result<[u32; 4], String>,
+    lookup_accel: impl Fn(u32) -> Result<AccelDescSource, String>,
+    mut alloc_slab: impl FnMut(&[u8]) -> Result<u64, String>,
+) -> Result<Vec<u8>, String> {
     let layout = DescriptorTableLayout::try_new(
         abi.buffers.len(),
         abi.images.len(),
@@ -717,7 +874,9 @@ pub(crate) fn pack_full_descriptor_table(
         abi.accel_structs.len(),
     )
     .map_err(|e| e.to_string())?;
-    debug_assert_eq!(layout.try_total_bytes().ok(), Some(abi.desc_table_bytes() as usize));
+    if abi.descriptor_arrays.is_empty() {
+        debug_assert_eq!(layout.try_total_bytes().ok(), Some(abi.desc_table_bytes() as usize));
+    }
     let mut tb = DescriptorTableBuilder::try_new(layout).map_err(|e| e.to_string())?;
 
     for (idx, &(set, binding)) in abi.buffers.iter().enumerate() {
@@ -781,7 +940,182 @@ pub(crate) fn pack_full_descriptor_table(
         tb.set_accel(idx, desc).map_err(|e| e.to_string())?;
     }
 
-    Ok(tb.into_bytes())
+    let mut table = tb.into_bytes();
+    if !abi.descriptor_arrays.is_empty() {
+        let total_len = abi.desc_table_bytes() as usize;
+        if table.len() < total_len {
+            table.resize(total_len, 0);
+        }
+        for (idx, decl) in abi.descriptor_arrays.iter().enumerate() {
+            let stride = descriptor_array_stride(decl.kind);
+            let scalar_fallback = |key: (u32, u32)| -> Option<BoundDescEntry> {
+                match decl.kind {
+                    DescriptorArrayKind::Buffer => bound.buffers.get(&key).map(|&va| BoundDescEntry::Buffer(va)),
+                    DescriptorArrayKind::StorageImage => bound
+                        .images
+                        .get(&key)
+                        .map(|&(id, _)| BoundDescEntry::Image(id, ImageUsage::Storage)),
+                    DescriptorArrayKind::SampledImage => bound
+                        .images
+                        .get(&key)
+                        .map(|&(id, _)| BoundDescEntry::Image(id, ImageUsage::Sampled)),
+                    DescriptorArrayKind::Sampler => bound.samplers.get(&key).map(|&id| BoundDescEntry::Sampler(id)),
+                    DescriptorArrayKind::CombinedImageSampler => {
+                        match (bound.images.get(&key), bound.samplers.get(&key)) {
+                            (Some(&(image_id, _)), Some(&sampler_id)) => Some(BoundDescEntry::Combined {
+                                image_id,
+                                usage: ImageUsage::Sampled,
+                                sampler_id,
+                            }),
+                            _ => None,
+                        }
+                    }
+                }
+            };
+            let key = (decl.set, decl.binding);
+            let fallback_arr;
+            let entries: &[Option<BoundDescEntry>] = match bound.descriptor_arrays.get(&key) {
+                Some(v) => v.as_slice(),
+                None => {
+                    fallback_arr = scalar_fallback(key).map(|e| [Some(e)]);
+                    fallback_arr.as_ref().map_or(&[], |a| a.as_slice())
+                }
+            };
+            let capped_count = match decl.max_count {
+                Some(mc) => entries.len().min(mc as usize),
+                None => entries.len(),
+            };
+            let base_va = if capped_count > 0 {
+                let slab_bytes_len = capped_count
+                    .checked_mul(stride)
+                    .ok_or("descriptor array slab size overflow")?;
+                let mut slab = vec![0u8; slab_bytes_len];
+                for (slot_i, opt_entry) in entries[..capped_count].iter().enumerate() {
+                    let Some(entry) = opt_entry else {
+                        continue;
+                    };
+                    let off = slot_i * stride;
+                    match (decl.kind, *entry) {
+                        (DescriptorArrayKind::Buffer, BoundDescEntry::Buffer(va)) => {
+                            slab[off..off + 8].copy_from_slice(&va.to_le_bytes());
+                        }
+                        (DescriptorArrayKind::StorageImage, BoundDescEntry::Image(img_id, _)) => {
+                            let info = lookup_image(img_id)?;
+                            if !info.allow_storage {
+                                return Err(format!(
+                                    "descriptor array storage image {img_id} cannot be bound as storage"
+                                ));
+                            }
+                            let desc = build_image_descriptor(&ImageDescParams {
+                                va: info.va,
+                                width: info.width,
+                                height: info.height,
+                                format: info.format,
+                                pitch_bytes: info.pitch_bytes,
+                                usage: ImageUsage::Storage,
+                                view_type: info.view_type,
+                                base_level: info.base_level,
+                                last_level: info.last_level,
+                                mip_levels: info.mip_levels,
+                                array_layers: info.array_layers,
+                                base_array_layer: info.base_array_layer,
+                                byte_size: info.byte_size,
+                                sw_mode: info.sw_mode,
+                            })
+                            .map_err(|e| e.to_string())?;
+                            for (dw_i, dw) in desc.iter().enumerate() {
+                                slab[off + dw_i * 4..off + dw_i * 4 + 4]
+                                    .copy_from_slice(&dw.to_le_bytes());
+                            }
+                        }
+                        (DescriptorArrayKind::SampledImage, BoundDescEntry::Image(img_id, _)) => {
+                            let info = lookup_image(img_id)?;
+                            let desc = build_image_descriptor(&ImageDescParams {
+                                va: info.va,
+                                width: info.width,
+                                height: info.height,
+                                format: info.format,
+                                pitch_bytes: info.pitch_bytes,
+                                usage: ImageUsage::Sampled,
+                                view_type: info.view_type,
+                                base_level: info.base_level,
+                                last_level: info.last_level,
+                                mip_levels: info.mip_levels,
+                                array_layers: info.array_layers,
+                                base_array_layer: info.base_array_layer,
+                                byte_size: info.byte_size,
+                                sw_mode: info.sw_mode,
+                            })
+                            .map_err(|e| e.to_string())?;
+                            for (dw_i, dw) in desc.iter().enumerate() {
+                                slab[off + dw_i * 4..off + dw_i * 4 + 4]
+                                    .copy_from_slice(&dw.to_le_bytes());
+                            }
+                        }
+                        (DescriptorArrayKind::Sampler, BoundDescEntry::Sampler(samp_id)) => {
+                            let desc = lookup_sampler(samp_id)?;
+                            for (dw_i, dw) in desc.iter().enumerate() {
+                                slab[off + dw_i * 4..off + dw_i * 4 + 4]
+                                    .copy_from_slice(&dw.to_le_bytes());
+                            }
+                        }
+                        (
+                            DescriptorArrayKind::CombinedImageSampler,
+                            BoundDescEntry::Combined {
+                                image_id,
+                                usage: _,
+                                sampler_id,
+                            },
+                        ) => {
+                            let info = lookup_image(image_id)?;
+                            let img_desc = build_image_descriptor(&ImageDescParams {
+                                va: info.va,
+                                width: info.width,
+                                height: info.height,
+                                format: info.format,
+                                pitch_bytes: info.pitch_bytes,
+                                usage: ImageUsage::Sampled,
+                                view_type: info.view_type,
+                                base_level: info.base_level,
+                                last_level: info.last_level,
+                                mip_levels: info.mip_levels,
+                                array_layers: info.array_layers,
+                                base_array_layer: info.base_array_layer,
+                                byte_size: info.byte_size,
+                                sw_mode: info.sw_mode,
+                            })
+                            .map_err(|e| e.to_string())?;
+                            let samp_desc = lookup_sampler(sampler_id)?;
+                            for (dw_i, dw) in img_desc.iter().enumerate() {
+                                slab[off + dw_i * 4..off + dw_i * 4 + 4]
+                                    .copy_from_slice(&dw.to_le_bytes());
+                            }
+                            for (dw_i, dw) in samp_desc.iter().enumerate() {
+                                slab[off + 32 + dw_i * 4..off + 32 + dw_i * 4 + 4]
+                                    .copy_from_slice(&dw.to_le_bytes());
+                            }
+                        }
+                        _ => {
+                            return Err(format!(
+                                "descriptor array ({}, {}) kind {:?} mismatched entry at slot {}",
+                                decl.set, decl.binding, decl.kind, slot_i
+                            ));
+                        }
+                    }
+                }
+                alloc_slab(&slab)?
+            } else {
+                0u64
+            };
+            let hdr_off = abi.desc_array_offset(idx) as usize;
+            table[hdr_off..hdr_off + 8].copy_from_slice(&base_va.to_le_bytes());
+            table[hdr_off + 8..hdr_off + 12]
+                .copy_from_slice(&(capped_count as u32).to_le_bytes());
+            table[hdr_off + 12..hdr_off + 16].copy_from_slice(&(stride as u32).to_le_bytes());
+        }
+    }
+
+    Ok(table)
 }
 
 /// Build the 4-SGPR `SQ_BUF_RSRC` descriptor for the NGG attribute ring.
@@ -814,6 +1148,9 @@ pub(crate) fn build_vs_user_sgprs(
     }
     sgprs.push(base_vertex);
     sgprs.push(base_instance);
+    if abi.draw_index {
+        sgprs.push(0u32);
+    }
     if abi.descriptor_table {
         let va = desc_table_va
             .ok_or_else(|| "VS requires descriptor-table pointer".to_string())?;
@@ -1183,6 +1520,10 @@ pub(crate) fn build_graphics_pipeline_state(
         ps_uses_kill,
         ps_primitive_id: fs_bin.ps_primitive_id,
         vs_base_vertex_sgpr_offset: Some(vs_bin.abi.attr_ring_sgprs()),
+        vs_draw_index_sgpr_offset: vs_bin
+            .abi
+            .draw_index_sgpr()
+            .map(|s| s - vs_bin.abi.user_base()),
         topology,
         primitive_restart_enable: state.primitive_restart_enable,
         primitive_restart_index: u32::MAX,
@@ -1536,7 +1877,7 @@ pub(crate) fn parse_blit_regions(
     Ok((src_id, dst_id, filter, regions))
 }
 
-/// Perform nearest-neighbor pixel blit for one [`ImageBlitRegion`], clamping bounds
+/// Perform nearest-neighbor or bilinear pixel blit for one [`ImageBlitRegion`], clamping bounds
 /// to source and destination dimensions and using checked 64-bit arithmetic.
 pub(crate) fn execute_blit_region_pixels(
     src_pixels: &[u8],
@@ -1546,6 +1887,273 @@ pub(crate) fn execute_blit_region_pixels(
     dh_img: u32,
     bpp: usize,
     reg: &ImageBlitRegion,
+) -> Result<Option<(u32, u32, u32, u32, Vec<u8>)>, String> {
+    execute_blit_region_pixels_filtered(
+        src_pixels,
+        sw,
+        sh,
+        dw_img,
+        dh_img,
+        bpp,
+        reg,
+        None,
+        None,
+        0,
+    )
+}
+
+fn srgb_to_linear_u8(v: u8) -> f32 {
+    let s = f32::from(v) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb_u8(l: f32) -> u8 {
+    let l = l.clamp(0.0, 1.0);
+    let s = if l <= 0.0031308 {
+        l * 12.92
+    } else {
+        1.055 * l.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let frac = u32::from(bits & 0x3ff);
+    let out_bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut e = 127u32 - 14;
+            let mut m = frac;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x3ff) << 13)
+        }
+    } else if exp == 31 {
+        sign | (0xff << 23) | (frac << 13)
+    } else {
+        sign | ((exp + 127 - 15) << 23) | (frac << 13)
+    };
+    f32::from_bits(out_bits)
+}
+
+fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x007f_ffff;
+    if exp == 255 {
+        if frac == 0 {
+            return sign | 0x7c00;
+        }
+        return sign | 0x7e00 | ((frac >> 13) as u16).max(1);
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7c00;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let m = frac | 0x0080_0000;
+        let shift = 14 - new_exp;
+        return sign | ((m >> shift) as u16);
+    }
+    sign | ((new_exp as u16) << 10) | ((frac >> 13) as u16)
+}
+
+fn decode_rgba_texel(src: &[u8], off: usize, kind: DirectImageKind) -> Option<[f32; 4]> {
+    match kind {
+        DirectImageKind::Color {
+            desc_format,
+            is_srgb,
+            ..
+        } => match desc_format {
+            CmdImageFormat::R8Unorm => Some([f32::from(src[off]) / 255.0, 0.0, 0.0, 1.0]),
+            CmdImageFormat::Rg8Unorm => {
+                Some([f32::from(src[off]) / 255.0, f32::from(src[off + 1]) / 255.0, 0.0, 1.0])
+            }
+            CmdImageFormat::Rgba8Unorm | CmdImageFormat::Rgba8Srgb => {
+                if is_srgb {
+                    Some([
+                        srgb_to_linear_u8(src[off]),
+                        srgb_to_linear_u8(src[off + 1]),
+                        srgb_to_linear_u8(src[off + 2]),
+                        f32::from(src[off + 3]) / 255.0,
+                    ])
+                } else {
+                    Some([
+                        f32::from(src[off]) / 255.0,
+                        f32::from(src[off + 1]) / 255.0,
+                        f32::from(src[off + 2]) / 255.0,
+                        f32::from(src[off + 3]) / 255.0,
+                    ])
+                }
+            }
+            CmdImageFormat::Bgra8Unorm | CmdImageFormat::Bgra8Srgb => {
+                if is_srgb {
+                    Some([
+                        srgb_to_linear_u8(src[off + 2]),
+                        srgb_to_linear_u8(src[off + 1]),
+                        srgb_to_linear_u8(src[off]),
+                        f32::from(src[off + 3]) / 255.0,
+                    ])
+                } else {
+                    Some([
+                        f32::from(src[off + 2]) / 255.0,
+                        f32::from(src[off + 1]) / 255.0,
+                        f32::from(src[off]) / 255.0,
+                        f32::from(src[off + 3]) / 255.0,
+                    ])
+                }
+            }
+            CmdImageFormat::Rgb10A2Unorm => {
+                let v = u32::from_le_bytes(src[off..off + 4].try_into().ok()?);
+                Some([
+                    (v & 0x3ff) as f32 / 1023.0,
+                    ((v >> 10) & 0x3ff) as f32 / 1023.0,
+                    ((v >> 20) & 0x3ff) as f32 / 1023.0,
+                    ((v >> 30) & 0x3) as f32 / 3.0,
+                ])
+            }
+            CmdImageFormat::Rgba16F => Some([
+                f16_bits_to_f32(u16::from_le_bytes([src[off], src[off + 1]])),
+                f16_bits_to_f32(u16::from_le_bytes([src[off + 2], src[off + 3]])),
+                f16_bits_to_f32(u16::from_le_bytes([src[off + 4], src[off + 5]])),
+                f16_bits_to_f32(u16::from_le_bytes([src[off + 6], src[off + 7]])),
+            ]),
+            CmdImageFormat::Rgba32F => Some([
+                f32::from_le_bytes(src[off..off + 4].try_into().ok()?),
+                f32::from_le_bytes(src[off + 4..off + 8].try_into().ok()?),
+                f32::from_le_bytes(src[off + 8..off + 12].try_into().ok()?),
+                f32::from_le_bytes(src[off + 12..off + 16].try_into().ok()?),
+            ]),
+            _ => None,
+        },
+        DirectImageKind::StorageOnly {
+            desc_format: CmdImageFormat::R32Float,
+            ..
+        } => {
+            let v = f32::from_le_bytes(src[off..off + 4].try_into().ok()?);
+            Some([v, 0.0, 0.0, 1.0])
+        }
+        _ => None,
+    }
+}
+
+fn encode_rgba_texel(dst: &mut [u8], off: usize, kind: DirectImageKind, rgba: [f32; 4]) {
+    match kind {
+        DirectImageKind::Color {
+            desc_format,
+            is_srgb,
+            ..
+        } => match desc_format {
+            CmdImageFormat::R8Unorm => {
+                dst[off] = (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+            CmdImageFormat::Rg8Unorm => {
+                dst[off] = (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                dst[off + 1] = (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+            CmdImageFormat::Rgba8Unorm | CmdImageFormat::Rgba8Srgb => {
+                if is_srgb {
+                    dst[off] = linear_to_srgb_u8(rgba[0]);
+                    dst[off + 1] = linear_to_srgb_u8(rgba[1]);
+                    dst[off + 2] = linear_to_srgb_u8(rgba[2]);
+                    dst[off + 3] = (rgba[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+                } else {
+                    for c in 0..4 {
+                        dst[off + c] = (rgba[c].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    }
+                }
+            }
+            CmdImageFormat::Bgra8Unorm | CmdImageFormat::Bgra8Srgb => {
+                if is_srgb {
+                    dst[off] = linear_to_srgb_u8(rgba[2]);
+                    dst[off + 1] = linear_to_srgb_u8(rgba[1]);
+                    dst[off + 2] = linear_to_srgb_u8(rgba[0]);
+                    dst[off + 3] = (rgba[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+                } else {
+                    dst[off] = (rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    dst[off + 1] = (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    dst[off + 2] = (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    dst[off + 3] = (rgba[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            }
+            CmdImageFormat::Rgb10A2Unorm => {
+                let r = (rgba[0].clamp(0.0, 1.0) * 1023.0).round() as u32;
+                let g = (rgba[1].clamp(0.0, 1.0) * 1023.0).round() as u32;
+                let b = (rgba[2].clamp(0.0, 1.0) * 1023.0).round() as u32;
+                let a = (rgba[3].clamp(0.0, 1.0) * 3.0).round() as u32;
+                let packed = (r & 0x3ff) | ((g & 0x3ff) << 10) | ((b & 0x3ff) << 20) | ((a & 3) << 30);
+                dst[off..off + 4].copy_from_slice(&packed.to_le_bytes());
+            }
+            CmdImageFormat::Rgba16F => {
+                for c in 0..4 {
+                    dst[off + c * 2..off + c * 2 + 2]
+                        .copy_from_slice(&f32_to_f16_bits(rgba[c]).to_le_bytes());
+                }
+            }
+            CmdImageFormat::Rgba32F => {
+                for c in 0..4 {
+                    dst[off + c * 4..off + c * 4 + 4].copy_from_slice(&rgba[c].to_le_bytes());
+                }
+            }
+            _ => {}
+        },
+        DirectImageKind::StorageOnly {
+            desc_format: CmdImageFormat::R32Float,
+            ..
+        } => {
+            dst[off..off + 4].copy_from_slice(&rgba[0].to_le_bytes());
+        }
+        _ => {}
+    }
+}
+
+fn supports_rgba_texel(kind: DirectImageKind) -> bool {
+    matches!(
+        kind,
+        DirectImageKind::Color {
+            desc_format: CmdImageFormat::R8Unorm
+                | CmdImageFormat::Rg8Unorm
+                | CmdImageFormat::Rgba8Unorm
+                | CmdImageFormat::Rgba8Srgb
+                | CmdImageFormat::Bgra8Unorm
+                | CmdImageFormat::Bgra8Srgb
+                | CmdImageFormat::Rgb10A2Unorm
+                | CmdImageFormat::Rgba16F
+                | CmdImageFormat::Rgba32F,
+            ..
+        } | DirectImageKind::StorageOnly {
+            desc_format: CmdImageFormat::R32Float,
+            ..
+        }
+    )
+}
+
+/// Blit one region with optional `VK_FILTER_LINEAR` (`filter == 1`) bilinear sampling.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_blit_region_pixels_filtered(
+    src_pixels: &[u8],
+    sw: u32,
+    sh: u32,
+    dw_img: u32,
+    dh_img: u32,
+    bpp: usize,
+    reg: &ImageBlitRegion,
+    src_kind: Option<DirectImageKind>,
+    dst_kind: Option<DirectImageKind>,
+    filter: u32,
 ) -> Result<Option<(u32, u32, u32, u32, Vec<u8>)>, String> {
     if sw == 0 || sh == 0 || dw_img == 0 || dh_img == 0 || bpp == 0 {
         return Err("Blit zero-sized image or pixel size".into());
@@ -1577,18 +2185,146 @@ pub(crate) fn execute_blit_region_pixels(
         .and_then(|n| n.checked_mul(bpp))
         .ok_or("Blit dst buffer size overflow")?;
     let mut dst_buf = vec![0u8; dst_bytes];
-    for dy in 0..dh {
-        let sy = (u64::from(sy0) + (u64::from(dy) * u64::from(sh_reg)) / u64::from(dh))
-            .min(u64::from(sh - 1)) as u32;
-        for dx in 0..dw {
-            let sx = (u64::from(sx0) + (u64::from(dx) * u64::from(sw_reg)) / u64::from(dw))
-                .min(u64::from(sw - 1)) as u32;
-            let s_off = ((sy as usize) * (sw as usize) + (sx as usize)) * bpp;
-            let d_off = ((dy as usize) * (dw as usize) + (dx as usize)) * bpp;
-            dst_buf[d_off..d_off + bpp].copy_from_slice(&src_pixels[s_off..s_off + bpp]);
+
+    let linear_kinds = if filter == 1 {
+        match (src_kind, dst_kind) {
+            (Some(sk), Some(dk)) if supports_rgba_texel(sk) && supports_rgba_texel(dk) => {
+                Some((sk, dk))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    if let Some((sk, dk)) = linear_kinds {
+        let max_sx = f64::from(sw - 1);
+        let max_sy = f64::from(sh - 1);
+        for dy in 0..dh {
+            let fy = (f64::from(sy0)
+                + ((f64::from(dy) + 0.5) * f64::from(sh_reg) / f64::from(dh))
+                - 0.5)
+                .clamp(0.0, max_sy);
+            let y0 = fy.floor() as u32;
+            let y1 = (y0 + 1).min(sh - 1);
+            let ty = (fy - f64::from(y0)) as f32;
+            for dx in 0..dw {
+                let fx = (f64::from(sx0)
+                    + ((f64::from(dx) + 0.5) * f64::from(sw_reg) / f64::from(dw))
+                    - 0.5)
+                    .clamp(0.0, max_sx);
+                let x0 = fx.floor() as u32;
+                let x1 = (x0 + 1).min(sw - 1);
+                let tx = (fx - f64::from(x0)) as f32;
+
+                let p00 = decode_rgba_texel(src_pixels, ((y0 as usize) * (sw as usize) + (x0 as usize)) * bpp, sk).unwrap_or([0.0; 4]);
+                let p10 = decode_rgba_texel(src_pixels, ((y0 as usize) * (sw as usize) + (x1 as usize)) * bpp, sk).unwrap_or([0.0; 4]);
+                let p01 = decode_rgba_texel(src_pixels, ((y1 as usize) * (sw as usize) + (x0 as usize)) * bpp, sk).unwrap_or([0.0; 4]);
+                let p11 = decode_rgba_texel(src_pixels, ((y1 as usize) * (sw as usize) + (x1 as usize)) * bpp, sk).unwrap_or([0.0; 4]);
+                let mut out = [0.0f32; 4];
+                for c in 0..4 {
+                    let top = p00[c] + (p10[c] - p00[c]) * tx;
+                    let bot = p01[c] + (p11[c] - p01[c]) * tx;
+                    out[c] = top + (bot - top) * ty;
+                }
+                let d_off = ((dy as usize) * (dw as usize) + (dx as usize)) * bpp;
+                encode_rgba_texel(&mut dst_buf, d_off, dk, out);
+            }
+        }
+    } else {
+        for dy in 0..dh {
+            let sy = (u64::from(sy0) + (u64::from(dy) * u64::from(sh_reg)) / u64::from(dh))
+                .min(u64::from(sh - 1)) as u32;
+            for dx in 0..dw {
+                let sx = (u64::from(sx0) + (u64::from(dx) * u64::from(sw_reg)) / u64::from(dw))
+                    .min(u64::from(sw - 1)) as u32;
+                let s_off = ((sy as usize) * (sw as usize) + (sx as usize)) * bpp;
+                let d_off = ((dy as usize) * (dw as usize) + (dx as usize)) * bpp;
+                dst_buf[d_off..d_off + bpp].copy_from_slice(&src_pixels[s_off..s_off + bpp]);
+            }
         }
     }
     Ok(Some((dx0, dy0, dw, dh, dst_buf)))
+}
+
+/// Resolve raw query pool backing bytes into `(ready, values, availability)` for
+/// `first_query..first_query + query_count`.
+pub(crate) fn resolve_query_results(
+    query_type: QueryType,
+    raw: &[u8],
+    written: &[bool],
+    first_query: u32,
+    query_count: u32,
+) -> Result<(bool, Vec<u64>, Vec<u64>), String> {
+    let end = first_query
+        .checked_add(query_count)
+        .ok_or("query range overflow")?;
+    if (end as usize) > written.len() {
+        return Err("query range exceeds pool query_count".into());
+    }
+    let slot_bytes = match query_type {
+        QueryType::Timestamp => 8usize,
+        QueryType::Occlusion => OCCLUSION_SLOT_BYTES as usize,
+    };
+    let mut all_ready = true;
+    let mut values = Vec::with_capacity(query_count as usize);
+    let mut availability = Vec::with_capacity(query_count as usize);
+    for q in first_query..end {
+        let idx = q as usize;
+        let off = idx
+            .checked_mul(slot_bytes)
+            .ok_or("query slot byte offset overflow")?;
+        if !written[idx] {
+            all_ready = false;
+            values.push(0);
+            availability.push(0);
+            continue;
+        }
+        let slice = raw
+            .get(off..off + slot_bytes)
+            .ok_or("query backing buffer too short")?;
+        match query_type {
+            QueryType::Timestamp => {
+                let ts = u64::from_le_bytes(
+                    slice[..8].try_into().map_err(|_| "timestamp slice error")?,
+                );
+                values.push(ts);
+                availability.push(1);
+            }
+            QueryType::Occlusion => match sum_occlusion_slot(slice) {
+                Some(sum) => {
+                    values.push(sum);
+                    availability.push(1);
+                }
+                None => {
+                    all_ready = false;
+                    values.push(0);
+                    availability.push(0);
+                }
+            },
+        }
+    }
+    Ok((all_ready, values, availability))
+}
+
+/// Pack one query result (and optional availability) into `VK_QUERY_RESULT_*` bytes.
+pub(crate) fn pack_query_result_entry(value: u64, avail: u64, flags: u32) -> Vec<u8> {
+    let is_64 = (flags & 1) != 0;
+    let with_avail = (flags & 4) != 0;
+    let elem = if is_64 { 8 } else { 4 };
+    let mut out = Vec::with_capacity(elem * (1 + usize::from(with_avail)));
+    if is_64 {
+        out.extend_from_slice(&value.to_le_bytes());
+        if with_avail {
+            out.extend_from_slice(&avail.to_le_bytes());
+        }
+    } else {
+        out.extend_from_slice(&(value as u32).to_le_bytes());
+        if with_avail {
+            out.extend_from_slice(&(avail as u32).to_le_bytes());
+        }
+    }
+    out
 }
 
 /// Clip a `ClearAttachments` rectangle `(x, y, width, height)` to `[0, rp_w) x [0, rp_h)`,

@@ -70,13 +70,17 @@ pub struct Abi {
     pub samplers: Vec<(u32, u32)>,
     /// Acceleration structures in descriptor-table order, as (set, binding).
     pub accel_structs: Vec<(u32, u32)>,
+    /// Descriptor array declarations in deterministic `(set, binding, kind)` order.
+    pub descriptor_arrays: Vec<atrium_gir::DescriptorArrayDecl>,
     /// The kernel reads push constants.
     pub push: bool,
     /// Compute shader: reads `NumWorkgroups` (three user SGPRs after `push`).
     pub num_workgroups: bool,
+    /// Vertex shader: reads `Builtin::DrawIndex` (`base_vertex_sgpr() + 2`).
+    pub draw_index: bool,
     /// True when buffer VAs wouldn't fit inline in 16 user SGPRs or when the shader
-    /// uses images, samplers, or acceleration structures: resources are loaded from
-    /// the 64-bit descriptor table pointer (`desc_table_sgpr`).
+    /// uses images, samplers, acceleration structures, or descriptor arrays:
+    /// resources are loaded from the 64-bit descriptor table pointer (`desc_table_sgpr`).
     pub descriptor_table: bool,
     /// Vertex shader: number of varyings written to the attribute ring.
     pub vs_params: u8,
@@ -104,14 +108,21 @@ impl Abi {
         let num_workgroups = matches!(f.stage, Stage::Compute | Stage::RayGeneration)
             && (region_uses_builtin(&f.body, atrium_gir::Builtin::NumWorkgroups)
                 || region_uses_builtin(&f.body, atrium_gir::Builtin::LaunchSize));
+        let draw_index = f.stage == Stage::Vertex
+            && region_uses_builtin(&f.body, atrium_gir::Builtin::DrawIndex);
+        let mut descriptor_arrays = f.descriptor_arrays.clone();
+        descriptor_arrays.sort();
+        descriptor_arrays.dedup();
         let mut abi = Abi {
             stage: f.stage,
             buffers: f.buffers.clone(),
             images: f.images(),
             samplers: f.samplers(),
             accel_structs: f.accel_structs(),
+            descriptor_arrays,
             push: f.push_bytes > 0,
             num_workgroups,
+            draw_index,
             descriptor_table: false,
             vs_params,
             gs_prim_export: false,
@@ -123,9 +134,13 @@ impl Abi {
     /// Switch to descriptor-table mode whenever inline buffer VAs wouldn't fit in 16 user SGPRs
     /// or the shader uses images, samplers, or acceleration structures.
     pub fn promote_descriptor_table_if_needed(&mut self) {
-        if !self.images.is_empty() || !self.samplers.is_empty() || !self.accel_structs.is_empty() {
+        if !self.images.is_empty()
+            || !self.samplers.is_empty()
+            || !self.accel_structs.is_empty()
+            || !self.descriptor_arrays.is_empty()
+        {
             self.descriptor_table = true;
-        } else if !self.buffers.is_empty() && self.user_sgprs() > 16 {
+        } else if !self.buffers.is_empty() && self.user_sgprs_usize() > 16 {
             self.descriptor_table = true;
         }
     }
@@ -140,13 +155,17 @@ impl Abi {
         b.dedup();
         b
     }
-    /// Number of user SGPRs consumed by buffer/resource addresses (inline buffer pairs, or 1 descriptor-table pointer).
-    pub fn buf_user_sgprs(&self) -> u8 {
+    /// Number of user SGPRs consumed by buffer/resource addresses (inline buffer pairs, or 1 descriptor-table pointer), in `usize`.
+    pub fn buf_user_sgprs_usize(&self) -> usize {
         if self.descriptor_table {
             2
         } else {
-            2 * self.buffers.len() as u8
+            self.buffers.len().saturating_mul(2)
         }
+    }
+    /// Number of user SGPRs consumed by buffer/resource addresses (inline buffer pairs, or 1 descriptor-table pointer).
+    pub fn buf_user_sgprs(&self) -> u8 {
+        u8::try_from(self.buf_user_sgprs_usize()).unwrap_or(u8::MAX)
     }
     /// First user SGPR of the descriptor table when `descriptor_table` is true.
     pub fn desc_table_sgpr(&self) -> Option<u8> {
@@ -180,18 +199,25 @@ impl Abi {
     pub fn desc_accel_offset(&self, index: usize) -> u32 {
         self.desc_accels_base() + (index * 16) as u32
     }
+    /// Byte offset of the first 16-byte descriptor array header `{ base_va: u64, count: u32, stride: u32 }`.
+    pub fn desc_arrays_base(&self) -> u32 {
+        (self.desc_accels_base() + (self.accel_structs.len() * 16) as u32).next_multiple_of(16)
+    }
+    /// Byte offset of `descriptor_arrays[index]` (16-byte header) inside the descriptor table.
+    pub fn desc_array_offset(&self, index: usize) -> u32 {
+        self.desc_arrays_base() + (index * 16) as u32
+    }
     /// Total byte size of the descriptor table.
     pub fn desc_table_bytes(&self) -> u32 {
-        self.desc_accels_base() + (self.accel_structs.len() * 16) as u32
+        self.desc_arrays_base() + (self.descriptor_arrays.len() * 16) as u32
     }
     /// First user SGPR.
     pub fn user_base(&self) -> u8 {
         if self.stage == Stage::Vertex { 8 } else { 0 }
     }
-    /// User SGPRs before the buffer addresses (vertex: first vertex and
-    /// first instance).
+    /// User SGPRs before the buffer addresses (vertex: attribute ring + BaseVertex + BaseInstance [+ DrawIndex]).
     pub fn fixed_user(&self) -> u8 {
-        if self.stage == Stage::Vertex { 2 + self.attr_ring_sgprs() } else { 0 }
+        if self.stage == Stage::Vertex { 2 + u8::from(self.draw_index) + self.attr_ring_sgprs() } else { 0 }
     }
     /// Enable or disable per-primitive `PrimitiveId` attribute export (`gs_prim_export`),
     /// promoting descriptor-table mode if user SGPRs exceed 16.
@@ -204,47 +230,92 @@ impl Abi {
     pub fn attr_ring_sgprs(&self) -> u8 {
         if self.vs_params > 0 || self.gs_prim_export { 4 } else { 0 }
     }
-    /// SGPR of `gl_BaseVertex` (vertex shaders; `gl_BaseInstance` follows).
+    /// SGPR of `gl_BaseVertex` (vertex shaders; `gl_BaseInstance` follows at `+1`).
     pub fn base_vertex_sgpr(&self) -> u8 {
         self.user_base() + self.attr_ring_sgprs()
+    }
+    /// SGPR of `gl_DrawIndex` when `self.draw_index` is true (`base_vertex_sgpr() + 2`).
+    pub fn draw_index_sgpr(&self) -> Option<u8> {
+        (self.stage == Stage::Vertex && self.draw_index).then(|| self.base_vertex_sgpr() + 2)
     }
     /// First SGPR of the single vertex buffer VA when exactly 1 vertex binding is used.
     /// The pair follows all other user SGPRs.
     pub fn vertex_buffer_sgpr(&self) -> Option<u8> {
-        (self.vertex_bindings().len() == 1)
-            .then(|| self.user_base() + self.fixed_user() + self.buf_user_sgprs() + 2 * u8::from(self.push))
+        (self.vertex_bindings().len() == 1).then(|| {
+            u8::try_from(
+                usize::from(self.user_base())
+                    + usize::from(self.fixed_user())
+                    + self.buf_user_sgprs_usize()
+                    + 2 * usize::from(self.push),
+            )
+            .unwrap_or(u8::MAX)
+        })
     }
     /// First SGPR of the `[u64; N]` vertex buffer VA table (8B per binding in sorted binding order)
     /// when more than 1 vertex binding is used.
     pub fn vertex_table_sgpr(&self) -> Option<u8> {
-        (self.vertex_bindings().len() > 1)
-            .then(|| self.user_base() + self.fixed_user() + self.buf_user_sgprs() + 2 * u8::from(self.push))
+        (self.vertex_bindings().len() > 1).then(|| {
+            u8::try_from(
+                usize::from(self.user_base())
+                    + usize::from(self.fixed_user())
+                    + self.buf_user_sgprs_usize()
+                    + 2 * usize::from(self.push),
+            )
+            .unwrap_or(u8::MAX)
+        })
+    }
+    /// Number of user SGPRs as `usize` (never wraps `u8`).
+    pub fn user_sgprs_usize(&self) -> usize {
+        usize::from(self.fixed_user())
+            + self.buf_user_sgprs_usize()
+            + 2 * usize::from(self.push)
+            + 3 * usize::from(self.num_workgroups)
+            + 2 * usize::from(!self.vertex_attributes.is_empty())
     }
     /// Number of user SGPRs.
     pub fn user_sgprs(&self) -> u8 {
-        self.fixed_user()
-            + self.buf_user_sgprs()
-            + 2 * u8::from(self.push)
-            + 3 * u8::from(self.num_workgroups)
-            + 2 * u8::from(!self.vertex_attributes.is_empty())
+        u8::try_from(self.user_sgprs_usize()).unwrap_or(u8::MAX)
     }
     /// SGPR holding the address of `buffers[i]` (first of a pair; only meaningful when `!self.descriptor_table`).
     pub fn buffer_sgpr(&self, i: usize) -> u8 {
-        self.user_base() + self.fixed_user() + 2 * i as u8
+        let sgpr = usize::from(self.user_base())
+            .saturating_add(usize::from(self.fixed_user()))
+            .saturating_add(i.saturating_mul(2));
+        u8::try_from(sgpr).unwrap_or(u8::MAX)
     }
     /// First user SGPR of the push-constant block address.
     pub fn push_sgpr(&self) -> Option<u8> {
-        self.push.then(|| self.user_base() + self.fixed_user() + self.buf_user_sgprs())
+        self.push.then(|| {
+            u8::try_from(
+                usize::from(self.user_base())
+                    + usize::from(self.fixed_user())
+                    + self.buf_user_sgprs_usize(),
+            )
+            .unwrap_or(u8::MAX)
+        })
     }
     /// First user SGPR of the 3-dword `(num_workgroups.x, .y, .z)` grid
     /// dimensions, when the compute shader reads `Builtin::NumWorkgroups`.
     pub fn num_workgroups_sgpr(&self) -> Option<u8> {
-        self.num_workgroups.then(|| self.user_base() + self.fixed_user() + self.buf_user_sgprs() + 2 * u8::from(self.push))
+        self.num_workgroups.then(|| {
+            u8::try_from(
+                usize::from(self.user_base())
+                    + usize::from(self.fixed_user())
+                    + self.buf_user_sgprs_usize()
+                    + 2 * usize::from(self.push),
+            )
+            .unwrap_or(u8::MAX)
+        })
     }
     /// SGPRs the hardware fills before the shader starts (system and user
     /// SGPRs, and the fragment primitive mask); allocation starts after.
     pub fn input_sgprs(&self) -> u8 {
-        self.user_base() + self.user_sgprs() + if self.stage == Stage::Fragment { 1 } else { 0 }
+        u8::try_from(
+            usize::from(self.user_base())
+                + self.user_sgprs_usize()
+                + usize::from(self.stage == Stage::Fragment),
+        )
+        .unwrap_or(u8::MAX)
     }
 }
 
@@ -352,6 +423,8 @@ pub const MAX_DESC_IMAGES: usize = 1024;
 pub const MAX_DESC_SAMPLERS: usize = 256;
 /// Maximum acceleration-structure descriptors in the descriptor table.
 pub const MAX_DESC_ACCEL_STRUCTS: usize = 64;
+/// Maximum descriptor array headers in the descriptor table.
+pub const MAX_DESC_ARRAYS: usize = 512;
 
 /// Compile `f` using an explicit [`Abi`] (used by [`vertex_fetch`] and custom pipelines).
 pub fn compile_with_abi(f: &Function, o: &Options, abi: Abi) -> Result<Binary, Error> {
@@ -363,8 +436,10 @@ pub fn compile_with_abi(f: &Function, o: &Options, abi: Abi) -> Result<Binary, E
         || abi.images.len() > MAX_DESC_IMAGES
         || abi.samplers.len() > MAX_DESC_SAMPLERS
         || abi.accel_structs.len() > MAX_DESC_ACCEL_STRUCTS
+        || abi.descriptor_arrays.len() > MAX_DESC_ARRAYS
         || abi.desc_table_bytes() >= (1 << 23)
-        || abi.user_sgprs() > 16
+        || abi.user_sgprs_usize() > 16
+        || (!abi.descriptor_table && abi.buffers.len() > 8)
     {
         return Err(Error::Unsupported(
             "descriptor counts, descriptor table size (>= 8 MiB), or > 16 user SGPRs exceed limit".into(),

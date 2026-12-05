@@ -33,6 +33,16 @@ pub struct ResourceTable {
     shaders:   HashMap<ResourceId, ShaderRecord>,
     pipelines: HashMap<ResourceId, PipelineRecord>,
     accel_structs: HashMap<ResourceId, AsRecord>,
+    query_pools: HashMap<ResourceId, QueryPoolRecord>,
+}
+
+/// Query pool book-keeping (`OP_GPU_QUERY_POOL_*`).
+#[derive(Debug, Clone, Copy)]
+pub struct QueryPoolRecord {
+    /// Query type (`Occlusion` or `Timestamp`).
+    pub query_type: aqueduct_gpu::payloads::QueryType,
+    /// Number of queries in the pool.
+    pub query_count: u32,
 }
 
 /// Acceleration structure book-keeping.
@@ -339,6 +349,34 @@ impl ResourceTable {
         })
     }
 
+    /// Insert a query pool record.
+    pub fn insert_query_pool(&mut self, id: ResourceId, rec: QueryPoolRecord) {
+        self.query_pools.insert(id, rec);
+    }
+    /// Remove a query pool record.
+    pub fn remove_query_pool(&mut self, id: ResourceId) -> bool {
+        self.query_pools.remove(&id).is_some()
+    }
+    /// Look up a query pool record.
+    pub fn get_query_pool(&self, id: ResourceId) -> Option<&QueryPoolRecord> {
+        self.query_pools.get(&id)
+    }
+    /// Iterate over every query pool id in this table.
+    pub fn query_pool_ids(&self) -> impl Iterator<Item = ResourceId> + '_ {
+        self.query_pools.keys().copied()
+    }
+    /// Number of live query pools in this session.
+    pub fn query_pool_count(&self) -> usize {
+        self.query_pools.len()
+    }
+    /// Total query slots allocated across all live query pools in this session.
+    pub fn total_query_count(&self) -> u64 {
+        self.query_pools
+            .values()
+            .map(|q| u64::from(q.query_count))
+            .sum()
+    }
+
     /// Total live resource count (for telemetry / leak detection).
     pub fn live_count(&self) -> usize {
         self.memories.len()
@@ -350,6 +388,7 @@ impl ResourceTable {
             + self.shaders.len()
             + self.pipelines.len()
             + self.accel_structs.len()
+            + self.query_pools.len()
     }
 
     /// Validate that an ID's namespace is consumable on this

@@ -158,6 +158,22 @@ pub const OP_GPU_RT_PIPELINE_CREATE:      u16 = 0x0180;
 /// (`vkGetRayTracingShaderGroupHandlesKHR`).
 pub const OP_GPU_RT_SHADER_GROUP_HANDLES: u16 = 0x0181;
 
+// ─── Query pools ──
+
+/// Create a GPU query pool (`vkCreateQueryPool`).
+/// Payload: [`QueryPoolCreatePayload`](crate::payloads::QueryPoolCreatePayload).
+pub const OP_GPU_QUERY_POOL_CREATE:       u16 = 0x0190;
+/// Destroy a GPU query pool (`vkDestroyQueryPool`).
+/// Payload: [`QueryPoolDestroyPayload`](crate::payloads::QueryPoolDestroyPayload).
+pub const OP_GPU_QUERY_POOL_DESTROY:      u16 = 0x0191;
+/// Reset a range of queries in a query pool from the host (`vkResetQueryPool`).
+/// Payload: [`QueryPoolResetPayload`](crate::payloads::QueryPoolResetPayload).
+pub const OP_GPU_QUERY_POOL_RESET:        u16 = 0x0192;
+/// Read back query pool results (`vkGetQueryPoolResults`).
+/// Request: [`QueryPoolResultsPayload`](crate::payloads::QueryPoolResultsPayload);
+/// Response: [`QueryPoolResultsResponse`](crate::payloads::QueryPoolResultsResponse).
+pub const OP_GPU_QUERY_POOL_RESULTS:      u16 = 0x0193;
+
 // ─── Frame submission + sync ──
 
 /// Submit a complete frame command stream. The payload carries the
@@ -266,6 +282,8 @@ pub enum FrameOp {
     BindVertexBuf   = 0x0022,
     /// Bind an index buffer.
     BindIndexBuf    = 0x0023,
+    /// Bind a descriptor array slice (`BindDescriptorArrayCmd`).
+    BindDescriptorArray = 0x0024,
 
     /// Set the viewport (dynamic state).
     SetViewport     = 0x0030,
@@ -332,6 +350,10 @@ pub enum FrameOp {
     DrawIndirect    = 0x0042,
     /// Indirect-args indexed draw (`vkCmdDrawIndexedIndirect`).
     DrawIndexedIndirect = 0x0043,
+    /// Indirect draw with count from buffer (`vkCmdDrawIndirectCount`).
+    DrawIndirectCount = 0x0044,
+    /// Indirect indexed draw with count from buffer (`vkCmdDrawIndexedIndirectCount`).
+    DrawIndexedIndirectCount = 0x0045,
 
     /// Compute dispatch with explicit grid dimensions.
     Dispatch        = 0x0050,
@@ -370,6 +392,17 @@ pub enum FrameOp {
     BuildAccelerationStructures = 0x00A0,
     /// Dispatch ray-tracing shader grid (`vkCmdTraceRaysKHR`).
     TraceRays       = 0x00A1,
+
+    /// Reset a range of queries in a query pool (`vkCmdResetQueryPool`).
+    ResetQueryPool  = 0x00B0,
+    /// Write a GPU timestamp into a query slot (`vkCmdWriteTimestamp`).
+    WriteTimestamp  = 0x00B1,
+    /// Begin an occlusion or pipeline-statistics query (`vkCmdBeginQuery`).
+    BeginQuery      = 0x00B2,
+    /// End an active query (`vkCmdEndQuery`).
+    EndQuery        = 0x00B3,
+    /// Copy query pool results into a buffer (`vkCmdCopyQueryPoolResults`).
+    CopyQueryPoolResults = 0x00B4,
 }
 
 impl FrameOp {
@@ -386,6 +419,7 @@ impl FrameOp {
             0x0021 => FrameOp::BindDescriptors,
             0x0022 => FrameOp::BindVertexBuf,
             0x0023 => FrameOp::BindIndexBuf,
+            0x0024 => FrameOp::BindDescriptorArray,
             0x0030 => FrameOp::SetViewport,
             0x0031 => FrameOp::SetScissor,
             0x0032 => FrameOp::PushConstants,
@@ -410,6 +444,8 @@ impl FrameOp {
             0x0041 => FrameOp::DrawIndexed,
             0x0042 => FrameOp::DrawIndirect,
             0x0043 => FrameOp::DrawIndexedIndirect,
+            0x0044 => FrameOp::DrawIndirectCount,
+            0x0045 => FrameOp::DrawIndexedIndirectCount,
             0x0050 => FrameOp::Dispatch,
             0x0051 => FrameOp::DispatchIndirect,
             0x0060 => FrameOp::CopyBufToImg,
@@ -423,6 +459,11 @@ impl FrameOp {
             0x0090 => FrameOp::HostSplit,
             0x00A0 => FrameOp::BuildAccelerationStructures,
             0x00A1 => FrameOp::TraceRays,
+            0x00B0 => FrameOp::ResetQueryPool,
+            0x00B1 => FrameOp::WriteTimestamp,
+            0x00B2 => FrameOp::BeginQuery,
+            0x00B3 => FrameOp::EndQuery,
+            0x00B4 => FrameOp::CopyQueryPoolResults,
             _ => return None,
         })
     }
@@ -430,6 +471,25 @@ impl FrameOp {
     /// The u16 wire encoding of this op.
     pub const fn as_u16(self) -> u16 {
         self as u16
+    }
+
+    /// Whether this op is valid inside a frame command stream.
+    pub const fn valid_for_frame(self) -> bool {
+        true
+    }
+}
+
+impl TryFrom<u16> for FrameOp {
+    type Error = u16;
+
+    fn try_from(value: u16) -> Result<Self, Self::Error> {
+        Self::from_u16(value).ok_or(value)
+    }
+}
+
+impl From<FrameOp> for u16 {
+    fn from(op: FrameOp) -> Self {
+        op.as_u16()
     }
 }
 
@@ -445,6 +505,7 @@ mod tests {
             FrameOp::BindColorAttachments,
             FrameOp::BindPipeline, FrameOp::BindDescriptors,
             FrameOp::BindVertexBuf, FrameOp::BindIndexBuf,
+            FrameOp::BindDescriptorArray,
             FrameOp::SetViewport, FrameOp::SetScissor,
             FrameOp::PushConstants,
             FrameOp::SetCullMode, FrameOp::SetFrontFace,
@@ -458,7 +519,8 @@ mod tests {
             FrameOp::SetDepthBiasEnable, FrameOp::SetDepthBias,
             FrameOp::SetPrimitiveRestartEnable,
             FrameOp::Draw, FrameOp::DrawIndexed, FrameOp::DrawIndirect,
-            FrameOp::DrawIndexedIndirect,
+            FrameOp::DrawIndexedIndirect, FrameOp::DrawIndirectCount,
+            FrameOp::DrawIndexedIndirectCount,
             FrameOp::Dispatch, FrameOp::DispatchIndirect,
             FrameOp::CopyBufToImg, FrameOp::CopyImgToBuf, FrameOp::Blit,
             FrameOp::FillBuffer, FrameOp::CopyBuffer, FrameOp::CopyImage,
@@ -467,8 +529,15 @@ mod tests {
             FrameOp::HostSplit,
             FrameOp::BuildAccelerationStructures,
             FrameOp::TraceRays,
+            FrameOp::ResetQueryPool,
+            FrameOp::WriteTimestamp,
+            FrameOp::BeginQuery,
+            FrameOp::EndQuery,
+            FrameOp::CopyQueryPoolResults,
         ] {
             assert_eq!(FrameOp::from_u16(op.as_u16()), Some(op));
+            assert_eq!(FrameOp::try_from(u16::from(op)), Ok(op));
+            assert!(op.valid_for_frame());
         }
     }
 

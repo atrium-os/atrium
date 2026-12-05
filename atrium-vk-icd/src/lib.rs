@@ -198,6 +198,12 @@ struct AtriumInstance {
     ray_query: bool,
     /// Backend negotiated `HandshakeResponse::CAPS_RAY_TRACING_PIPELINE`.
     ray_tracing_pipeline: bool,
+    /// Backend negotiated `HandshakeResponse::CAPS_DESCRIPTOR_INDEXING`.
+    descriptor_indexing: bool,
+    /// Backend negotiated `HandshakeResponse::CAPS_GPU_QUERIES`.
+    gpu_queries: bool,
+    /// Backend negotiated `HandshakeResponse::CAPS_DRAW_INDIRECT_COUNT`.
+    draw_indirect_count: bool,
     /// Physical devices discovered via the handshake. Each is a
     /// boxed pointer the loader sees as a `VkPhysicalDevice` handle.
     /// Owned: vkDestroyInstance walks this list and frees each.
@@ -434,9 +440,8 @@ struct AtriumDevice {
     /// the sampler. `None` if the instance had no live client.
     samplers: std::sync::Mutex<std::collections::HashMap<u64, Option<aqueduct_gpu::ids::ResourceId>>>,
     next_sampler_id: std::cell::Cell<u64>,
-    /// Per-VkQueryPool / VkEvent / VkBufferView: opaque non-zero
-    /// u64 counters. Real implementations would model the per-
-    /// query data; the renderer's tier-1 has no query support.
+    /// Per-VkQueryPool state when `CAPS_GPU_QUERIES` is active (or opaque bookkeeping).
+    query_pools: std::sync::Mutex<std::collections::HashMap<u64, AtriumQueryPool>>,
     next_query_pool_id:  std::cell::Cell<u64>,
     events: std::sync::Mutex<std::collections::HashMap<u64, bool>>,
     next_event_id:       std::cell::Cell<u64>,
@@ -483,6 +488,13 @@ struct AtriumAccelerationStructure {
     device_address: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct AtriumQueryPool {
+    id: Option<aqueduct_gpu::ids::ResourceId>,
+    query_type: aqueduct_gpu::payloads::QueryType,
+    query_count: u32,
+}
+
 /// One binding write in a `VkDescriptorSet`. The variant
 /// determines which of `buffer_id` / `image_id` / `sampler_id`
 /// is meaningful; the others are zero.
@@ -490,6 +502,7 @@ struct AtriumAccelerationStructure {
 #[allow(dead_code)]
 struct AtriumDescriptorWrite {
     binding:        u32,
+    array_element:  u32,
     /// VkDescriptorType numeric value. 6=UNIFORM_BUFFER,
     /// 1=COMBINED_IMAGE_SAMPLER, 1000150000=ACCELERATION_STRUCTURE_KHR, ...
     descriptor_type: u32,
@@ -1352,6 +1365,9 @@ struct InstanceExtendedCaps {
     buffer_device_address: bool,
     ray_query: bool,
     ray_tracing_pipeline: bool,
+    descriptor_indexing: bool,
+    gpu_queries: bool,
+    draw_indirect_count: bool,
 }
 
 impl InstanceExtendedCaps {
@@ -1369,6 +1385,9 @@ unsafe fn instance_extended_caps(instance: *mut AtriumInstance) -> InstanceExten
             buffer_device_address: i.buffer_device_address,
             ray_query: i.ray_query,
             ray_tracing_pipeline: i.ray_tracing_pipeline,
+            descriptor_indexing: i.descriptor_indexing,
+            gpu_queries: i.gpu_queries,
+            draw_indirect_count: i.draw_indirect_count,
         })
         .unwrap_or_default()
 }
@@ -1446,6 +1465,9 @@ unsafe fn device_extensions_for(
     if caps.ray_tracing_pipeline {
         exts.push((b"VK_KHR_ray_tracing_pipeline\0".as_slice(), 1));
     }
+    if caps.descriptor_indexing {
+        exts.push((b"VK_EXT_descriptor_indexing\0".as_slice(), 2));
+    }
     exts
 }
 
@@ -1477,7 +1499,7 @@ unsafe fn validate_requested_device_extensions(
         return VK_SUCCESS;
     }
     // SAFETY: non-null p_create_info points to a caller-owned VkDeviceCreateInfo for this call.
-    let info = unsafe { &*(p_create_info as *const ash::vk::DeviceCreateInfo) };
+    let info = unsafe { std::ptr::read_unaligned(p_create_info as *const ash::vk::DeviceCreateInfo) };
     let count = info.enabled_extension_count;
     if count == 0 {
         return VK_SUCCESS;
@@ -1492,7 +1514,7 @@ unsafe fn validate_requested_device_extensions(
     let supported = unsafe { device_extensions_for(physical_device) };
     for i in 0..count as usize {
         // SAFETY: pp_enabled_extension_names has at least `count` pointers for this call.
-        let name_ptr = unsafe { *info.pp_enabled_extension_names.add(i) };
+        let name_ptr = unsafe { std::ptr::read_unaligned(info.pp_enabled_extension_names.add(i)) };
         // SAFETY: each element is null or a NUL-terminated extension name string.
         let Some(requested) = (unsafe { read_bounded_ext_name(name_ptr) }) else {
             return VK_ERROR_EXTENSION_NOT_PRESENT;
@@ -1556,6 +1578,19 @@ unsafe fn for_each_pnext_mut(
         cur = next;
     }
     count
+}
+
+/// Read `pNext` at byte offset 8 of a caller `pNext` node and overwrite the node unaligned.
+///
+/// # Safety
+///
+/// `node` must point to a writable `T` whose `pNext` pointer sits at byte offset 8.
+unsafe fn write_pnext_node<T>(node: *mut c_void, build: impl FnOnce(*mut c_void) -> T) {
+    // SAFETY: Vulkan pNext structs store `pNext` at byte offset 8; `read_unaligned` handles 4-byte-aligned buffers.
+    let next = unsafe { std::ptr::read_unaligned((node as *const u8).add(8) as *const *mut c_void) };
+    let val = build(next);
+    // SAFETY: caller guarantees `node` is writable for `size_of::<T>()` bytes.
+    unsafe { std::ptr::write_unaligned(node as *mut T, val) };
 }
 
 /// Bounded, cycle-safe read-only `pNext` walker for create-info validation.
@@ -1659,23 +1694,27 @@ fn any_core_feature_enabled(
     .any(|&v| v != 0)
 }
 
-fn any_vulkan11_feature_enabled(f: &ash::vk::PhysicalDeviceVulkan11Features) -> bool {
-    [
-        f.storage_buffer16_bit_access,
-        f.uniform_and_storage_buffer16_bit_access,
-        f.storage_push_constant16,
-        f.storage_input_output16,
-        f.multiview,
-        f.multiview_geometry_shader,
-        f.multiview_tessellation_shader,
-        f.variable_pointers_storage_buffer,
-        f.variable_pointers,
-        f.protected_memory,
-        f.sampler_ycbcr_conversion,
-        f.shader_draw_parameters,
-    ]
-    .iter()
-    .any(|&v| v != 0)
+fn any_vulkan11_feature_enabled(
+    f: &ash::vk::PhysicalDeviceVulkan11Features,
+    caps: InstanceExtendedCaps,
+) -> bool {
+    let draw_params = f.shader_draw_parameters != 0 && !caps.draw_indirect_count;
+    draw_params
+        || [
+            f.storage_buffer16_bit_access,
+            f.uniform_and_storage_buffer16_bit_access,
+            f.storage_push_constant16,
+            f.storage_input_output16,
+            f.multiview,
+            f.multiview_geometry_shader,
+            f.multiview_tessellation_shader,
+            f.variable_pointers_storage_buffer,
+            f.variable_pointers,
+            f.protected_memory,
+            f.sampler_ycbcr_conversion,
+        ]
+        .iter()
+        .any(|&v| v != 0)
 }
 
 fn any_vulkan12_feature_enabled(
@@ -1683,56 +1722,64 @@ fn any_vulkan12_feature_enabled(
     caps: InstanceExtendedCaps,
 ) -> bool {
     let bda = f.buffer_device_address != 0 && !caps.buffer_device_address;
-    bda || [
-        f.sampler_mirror_clamp_to_edge,
-        f.draw_indirect_count,
-        f.storage_buffer8_bit_access,
-        f.uniform_and_storage_buffer8_bit_access,
-        f.storage_push_constant8,
-        f.shader_buffer_int64_atomics,
-        f.shader_shared_int64_atomics,
-        f.shader_float16,
-        f.shader_int8,
-        f.descriptor_indexing,
-        f.shader_input_attachment_array_dynamic_indexing,
-        f.shader_uniform_texel_buffer_array_dynamic_indexing,
-        f.shader_storage_texel_buffer_array_dynamic_indexing,
-        f.shader_uniform_buffer_array_non_uniform_indexing,
-        f.shader_sampled_image_array_non_uniform_indexing,
-        f.shader_storage_buffer_array_non_uniform_indexing,
-        f.shader_storage_image_array_non_uniform_indexing,
-        f.shader_input_attachment_array_non_uniform_indexing,
-        f.shader_uniform_texel_buffer_array_non_uniform_indexing,
-        f.shader_storage_texel_buffer_array_non_uniform_indexing,
-        f.descriptor_binding_uniform_buffer_update_after_bind,
-        f.descriptor_binding_sampled_image_update_after_bind,
-        f.descriptor_binding_storage_image_update_after_bind,
-        f.descriptor_binding_storage_buffer_update_after_bind,
-        f.descriptor_binding_uniform_texel_buffer_update_after_bind,
-        f.descriptor_binding_storage_texel_buffer_update_after_bind,
-        f.descriptor_binding_update_unused_while_pending,
-        f.descriptor_binding_partially_bound,
-        f.descriptor_binding_variable_descriptor_count,
-        f.runtime_descriptor_array,
-        f.sampler_filter_minmax,
-        f.scalar_block_layout,
-        f.imageless_framebuffer,
-        f.uniform_buffer_standard_layout,
-        f.shader_subgroup_extended_types,
-        f.separate_depth_stencil_layouts,
-        f.host_query_reset,
-        f.timeline_semaphore,
-        f.buffer_device_address_capture_replay,
-        f.buffer_device_address_multi_device,
-        f.vulkan_memory_model,
-        f.vulkan_memory_model_device_scope,
-        f.vulkan_memory_model_availability_visibility_chains,
-        f.shader_output_viewport_index,
-        f.shader_output_layer,
-        f.subgroup_broadcast_dynamic_id,
-    ]
-    .iter()
-    .any(|&v| v != 0)
+    let dic = f.draw_indirect_count != 0 && !caps.draw_indirect_count;
+    let hqr = f.host_query_reset != 0 && !caps.gpu_queries;
+    let di_unsupported = !caps.descriptor_indexing
+        && [
+            f.descriptor_indexing,
+            f.shader_sampled_image_array_non_uniform_indexing,
+            f.shader_storage_buffer_array_non_uniform_indexing,
+            f.shader_storage_image_array_non_uniform_indexing,
+            f.shader_uniform_buffer_array_non_uniform_indexing,
+            f.descriptor_binding_partially_bound,
+            f.descriptor_binding_variable_descriptor_count,
+            f.runtime_descriptor_array,
+            f.scalar_block_layout,
+            f.uniform_buffer_standard_layout,
+        ]
+        .iter()
+        .any(|&v| v != 0);
+    bda || dic
+        || hqr
+        || di_unsupported
+        || [
+            f.sampler_mirror_clamp_to_edge,
+            f.storage_buffer8_bit_access,
+            f.uniform_and_storage_buffer8_bit_access,
+            f.storage_push_constant8,
+            f.shader_buffer_int64_atomics,
+            f.shader_shared_int64_atomics,
+            f.shader_float16,
+            f.shader_int8,
+            f.shader_input_attachment_array_dynamic_indexing,
+            f.shader_uniform_texel_buffer_array_dynamic_indexing,
+            f.shader_storage_texel_buffer_array_dynamic_indexing,
+            f.shader_input_attachment_array_non_uniform_indexing,
+            f.shader_uniform_texel_buffer_array_non_uniform_indexing,
+            f.shader_storage_texel_buffer_array_non_uniform_indexing,
+            f.descriptor_binding_uniform_buffer_update_after_bind,
+            f.descriptor_binding_sampled_image_update_after_bind,
+            f.descriptor_binding_storage_image_update_after_bind,
+            f.descriptor_binding_storage_buffer_update_after_bind,
+            f.descriptor_binding_uniform_texel_buffer_update_after_bind,
+            f.descriptor_binding_storage_texel_buffer_update_after_bind,
+            f.descriptor_binding_update_unused_while_pending,
+            f.sampler_filter_minmax,
+            f.imageless_framebuffer,
+            f.shader_subgroup_extended_types,
+            f.separate_depth_stencil_layouts,
+            f.timeline_semaphore,
+            f.buffer_device_address_capture_replay,
+            f.buffer_device_address_multi_device,
+            f.vulkan_memory_model,
+            f.vulkan_memory_model_device_scope,
+            f.vulkan_memory_model_availability_visibility_chains,
+            f.shader_output_viewport_index,
+            f.shader_output_layer,
+            f.subgroup_broadcast_dynamic_id,
+        ]
+        .iter()
+        .any(|&v| v != 0)
 }
 
 fn any_vulkan13_feature_enabled(
@@ -1773,11 +1820,11 @@ unsafe fn validate_requested_device_features(
     // SAFETY: physical_device is non-null and borrows a live AtriumPhysicalDevice.
     let caps = unsafe { physical_device_extended_caps(physical_device) };
     // SAFETY: non-null p_create_info points to a caller-owned VkDeviceCreateInfo.
-    let info = unsafe { &*(p_create_info as *const ash::vk::DeviceCreateInfo) };
+    let info = unsafe { std::ptr::read_unaligned(p_create_info as *const ash::vk::DeviceCreateInfo) };
     if !info.p_enabled_features.is_null() {
         // SAFETY: caller supplied a readable VkPhysicalDeviceFeatures struct.
-        let feats = unsafe { &*info.p_enabled_features };
-        if any_core_feature_enabled(feats, caps) {
+        let feats = unsafe { std::ptr::read_unaligned(info.p_enabled_features) };
+        if any_core_feature_enabled(&feats, caps) {
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
     }
@@ -1788,49 +1835,49 @@ unsafe fn validate_requested_device_features(
             match s_type {
                 ST::PHYSICAL_DEVICE_FEATURES_2 => {
                     // SAFETY: sType identifies a caller-owned VkPhysicalDeviceFeatures2.
-                    let f2 = &*(node as *const ash::vk::PhysicalDeviceFeatures2);
+                    let f2 = std::ptr::read_unaligned(node as *const ash::vk::PhysicalDeviceFeatures2);
                     if any_core_feature_enabled(&f2.features, caps) {
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
                 }
                 ST::PHYSICAL_DEVICE_VULKAN_1_1_FEATURES => {
                     // SAFETY: sType identifies a caller-owned VkPhysicalDeviceVulkan11Features.
-                    let f11 = &*(node as *const ash::vk::PhysicalDeviceVulkan11Features);
-                    if any_vulkan11_feature_enabled(f11) {
+                    let f11 = std::ptr::read_unaligned(node as *const ash::vk::PhysicalDeviceVulkan11Features);
+                    if any_vulkan11_feature_enabled(&f11, caps) {
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
                 }
                 ST::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => {
                     // SAFETY: sType identifies a caller-owned VkPhysicalDeviceVulkan12Features.
-                    let f12 = &*(node as *const ash::vk::PhysicalDeviceVulkan12Features);
-                    if any_vulkan12_feature_enabled(f12, caps) {
+                    let f12 = std::ptr::read_unaligned(node as *const ash::vk::PhysicalDeviceVulkan12Features);
+                    if any_vulkan12_feature_enabled(&f12, caps) {
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
                 }
                 ST::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES => {
                     // SAFETY: sType identifies a caller-owned VkPhysicalDeviceVulkan13Features.
-                    let f13 = &*(node as *const ash::vk::PhysicalDeviceVulkan13Features);
-                    if any_vulkan13_feature_enabled(f13, caps) {
+                    let f13 = std::ptr::read_unaligned(node as *const ash::vk::PhysicalDeviceVulkan13Features);
+                    if any_vulkan13_feature_enabled(&f13, caps) {
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
                 }
                 ST::PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES => {
                     // SAFETY: sType identifies a caller-owned VkPhysicalDeviceDynamicRenderingFeatures.
-                    let dr = &*(node as *const ash::vk::PhysicalDeviceDynamicRenderingFeatures);
+                    let dr = std::ptr::read_unaligned(node as *const ash::vk::PhysicalDeviceDynamicRenderingFeatures);
                     if dr.dynamic_rendering != 0 && !caps.full_graphics {
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
                 }
                 ST::PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES => {
                     // SAFETY: sType identifies a caller-owned VkPhysicalDeviceSynchronization2Features.
-                    let s2 = &*(node as *const ash::vk::PhysicalDeviceSynchronization2Features);
+                    let s2 = std::ptr::read_unaligned(node as *const ash::vk::PhysicalDeviceSynchronization2Features);
                     if s2.synchronization2 != 0 && !caps.full_graphics {
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
                 }
                 ST::PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES => {
                     // SAFETY: sType identifies a caller-owned VkPhysicalDeviceBufferDeviceAddressFeatures.
-                    let bda = &*(node as *const ash::vk::PhysicalDeviceBufferDeviceAddressFeatures);
+                    let bda = std::ptr::read_unaligned(node as *const ash::vk::PhysicalDeviceBufferDeviceAddressFeatures);
                     if (bda.buffer_device_address != 0 && !caps.buffer_device_address)
                         || bda.buffer_device_address_capture_replay != 0
                         || bda.buffer_device_address_multi_device != 0
@@ -1840,7 +1887,7 @@ unsafe fn validate_requested_device_features(
                 }
                 ST::PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR => {
                     // SAFETY: sType identifies a caller-owned VkPhysicalDeviceAccelerationStructureFeaturesKHR.
-                    let asf = &*(node as *const ash::vk::PhysicalDeviceAccelerationStructureFeaturesKHR);
+                    let asf = std::ptr::read_unaligned(node as *const ash::vk::PhysicalDeviceAccelerationStructureFeaturesKHR);
                     let has_as = caps.ray_query || caps.ray_tracing_pipeline;
                     if (asf.acceleration_structure != 0 && !has_as)
                         || asf.acceleration_structure_capture_replay != 0
@@ -1853,20 +1900,74 @@ unsafe fn validate_requested_device_features(
                 }
                 ST::PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR => {
                     // SAFETY: sType identifies a caller-owned VkPhysicalDeviceRayQueryFeaturesKHR.
-                    let rqf = &*(node as *const ash::vk::PhysicalDeviceRayQueryFeaturesKHR);
+                    let rqf = std::ptr::read_unaligned(node as *const ash::vk::PhysicalDeviceRayQueryFeaturesKHR);
                     if rqf.ray_query != 0 && !caps.ray_query {
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
                 }
                 ST::PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR => {
                     // SAFETY: sType identifies a caller-owned VkPhysicalDeviceRayTracingPipelineFeaturesKHR.
-                    let rtf = &*(node as *const ash::vk::PhysicalDeviceRayTracingPipelineFeaturesKHR);
+                    let rtf = std::ptr::read_unaligned(node as *const ash::vk::PhysicalDeviceRayTracingPipelineFeaturesKHR);
                     if (rtf.ray_tracing_pipeline != 0 && !caps.ray_tracing_pipeline)
                         || (rtf.ray_traversal_primitive_culling != 0 && !caps.ray_tracing_pipeline)
                         || rtf.ray_tracing_pipeline_shader_group_handle_capture_replay != 0
                         || rtf.ray_tracing_pipeline_shader_group_handle_capture_replay_mixed != 0
                         || rtf.ray_tracing_pipeline_trace_rays_indirect != 0
                     {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceDescriptorIndexingFeatures.
+                    let dif = std::ptr::read_unaligned(node as *const ash::vk::PhysicalDeviceDescriptorIndexingFeatures);
+                    let supported = [
+                        dif.shader_uniform_buffer_array_non_uniform_indexing,
+                        dif.shader_sampled_image_array_non_uniform_indexing,
+                        dif.shader_storage_buffer_array_non_uniform_indexing,
+                        dif.shader_storage_image_array_non_uniform_indexing,
+                        dif.descriptor_binding_partially_bound,
+                        dif.descriptor_binding_variable_descriptor_count,
+                        dif.runtime_descriptor_array,
+                    ];
+                    let unsupported = [
+                        dif.shader_input_attachment_array_dynamic_indexing,
+                        dif.shader_uniform_texel_buffer_array_dynamic_indexing,
+                        dif.shader_storage_texel_buffer_array_dynamic_indexing,
+                        dif.shader_input_attachment_array_non_uniform_indexing,
+                        dif.shader_uniform_texel_buffer_array_non_uniform_indexing,
+                        dif.shader_storage_texel_buffer_array_non_uniform_indexing,
+                        dif.descriptor_binding_uniform_buffer_update_after_bind,
+                        dif.descriptor_binding_sampled_image_update_after_bind,
+                        dif.descriptor_binding_storage_image_update_after_bind,
+                        dif.descriptor_binding_storage_buffer_update_after_bind,
+                        dif.descriptor_binding_uniform_texel_buffer_update_after_bind,
+                        dif.descriptor_binding_storage_texel_buffer_update_after_bind,
+                        dif.descriptor_binding_update_unused_while_pending,
+                    ];
+                    if (!caps.descriptor_indexing && supported.iter().any(|&v| v != 0))
+                        || unsupported.iter().any(|&v| v != 0)
+                    {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceHostQueryResetFeatures.
+                    let hqr = std::ptr::read_unaligned(node as *const ash::vk::PhysicalDeviceHostQueryResetFeatures);
+                    if hqr.host_query_reset != 0 && !caps.gpu_queries {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceShaderDrawParametersFeatures.
+                    let sdp = std::ptr::read_unaligned(node as *const ash::vk::PhysicalDeviceShaderDrawParametersFeatures);
+                    if sdp.shader_draw_parameters != 0 && !caps.draw_indirect_count {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceScalarBlockLayoutFeatures.
+                    let sbl = std::ptr::read_unaligned(node as *const ash::vk::PhysicalDeviceScalarBlockLayoutFeatures);
+                    if sbl.scalar_block_layout != 0 && !caps.descriptor_indexing {
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
                 }
@@ -1884,7 +1985,7 @@ unsafe fn validate_requested_device_queues(p_create_info: *const c_void) -> VkRe
         return VK_SUCCESS;
     }
     // SAFETY: non-null p_create_info points to a caller-owned VkDeviceCreateInfo.
-    let info = unsafe { &*(p_create_info as *const ash::vk::DeviceCreateInfo) };
+    let info = unsafe { std::ptr::read_unaligned(p_create_info as *const ash::vk::DeviceCreateInfo) };
     let count = info.queue_create_info_count;
     if count == 0 {
         return VK_SUCCESS;
@@ -1895,7 +1996,7 @@ unsafe fn validate_requested_device_queues(p_create_info: *const c_void) -> VkRe
     let mut seen_family_0 = false;
     for i in 0..count as usize {
         // SAFETY: p_queue_create_infos has at least `count` entries for this call.
-        let qci = unsafe { &*info.p_queue_create_infos.add(i) };
+        let qci = unsafe { std::ptr::read_unaligned(info.p_queue_create_infos.add(i)) };
         if qci.queue_family_index != 0 || seen_family_0 {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
@@ -1904,7 +2005,7 @@ unsafe fn validate_requested_device_queues(p_create_info: *const c_void) -> VkRe
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         // SAFETY: queue_count == 1 and p_queue_priorities is non-null.
-        let priority = unsafe { *qci.p_queue_priorities };
+        let priority = unsafe { std::ptr::read_unaligned(qci.p_queue_priorities) };
         if !priority.is_finite() || !(0.0..=1.0).contains(&priority) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
@@ -3033,6 +3134,10 @@ pub unsafe extern "C" fn vk_icdGetInstanceProcAddr(
             Some(std::mem::transmute::<
                 unsafe extern "C" fn(VkDevice, u64, u32, u32, usize, *mut c_void, u64, u32) -> VkResult, FnVoidPtr,
             >(vkGetQueryPoolResults)),
+        "vkCmdCopyQueryPoolResults" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkCommandBuffer, u64, u32, u32, u64, u64, u64, u32), FnVoidPtr,
+            >(vkCmdCopyQueryPoolResults)),
         // Events.
         "vkCreateEvent" =>
             Some(std::mem::transmute::<
@@ -3381,9 +3486,10 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceProperties(
     lim.sampled_image_depth_sample_counts      = sc1;
     lim.sampled_image_stencil_sample_counts    = sc1;
     lim.storage_image_sample_counts            = sc1;
+    let caps = unsafe { physical_device_extended_caps(physical_device) };
     lim.max_sample_mask_words                  = 1;
-    lim.timestamp_compute_and_graphics         = ash::vk::FALSE;
-    lim.timestamp_period                       = 0.0;
+    lim.timestamp_compute_and_graphics         = if caps.gpu_queries { ash::vk::TRUE } else { ash::vk::FALSE };
+    lim.timestamp_period                       = if caps.gpu_queries { 10.0 } else { 0.0 };
     lim.max_clip_distances                     = 8;
     lim.max_cull_distances                     = 8;
     lim.max_combined_clip_and_cull_distances   = 8;
@@ -3453,8 +3559,9 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceQueueFamilyProperties(
     if let Some(pd) = (physical_device as *const AtriumPhysicalDevice).as_ref() {
         if checked_compute(pd.instance) && !checked_graphics(pd.instance) { qfp.queue_flags = ash::vk::QueueFlags::COMPUTE; }
     }
+    let caps = unsafe { physical_device_extended_caps(physical_device) };
     qfp.queue_count          = 1;
-    qfp.timestamp_valid_bits = 0;
+    qfp.timestamp_valid_bits = if caps.gpu_queries { 64 } else { 0 };
     qfp.min_image_transfer_granularity = ash::vk::Extent3D {
         width: 1, height: 1, depth: 1,
     };
@@ -3816,11 +3923,11 @@ unsafe fn populate_properties2_pnext(
 ) {
     use ash::vk::{
         ConformanceVersion, DriverId, PhysicalDeviceAccelerationStructurePropertiesKHR,
-        PhysicalDeviceDriverProperties, PhysicalDevicePushDescriptorPropertiesKHR,
-        PhysicalDeviceRayTracingPipelinePropertiesKHR, PhysicalDeviceSubgroupProperties,
-        PhysicalDeviceVulkan11Properties, PhysicalDeviceVulkan12Properties,
-        PhysicalDeviceVulkan13Properties, PointClippingBehavior, ResolveModeFlags,
-        SampleCountFlags, ShaderFloatControlsIndependence, ShaderStageFlags,
+        PhysicalDeviceDescriptorIndexingProperties, PhysicalDeviceDriverProperties,
+        PhysicalDevicePushDescriptorPropertiesKHR, PhysicalDeviceRayTracingPipelinePropertiesKHR,
+        PhysicalDeviceSubgroupProperties, PhysicalDeviceVulkan11Properties,
+        PhysicalDeviceVulkan12Properties, PhysicalDeviceVulkan13Properties, PointClippingBehavior,
+        ResolveModeFlags, SampleCountFlags, ShaderFloatControlsIndependence, ShaderStageFlags,
         StructureType as ST, SubgroupFeatureFlags,
     };
 
@@ -3866,9 +3973,7 @@ unsafe fn populate_properties2_pnext(
         for_each_pnext_mut(p_next, |s_type, node| match s_type {
             ST::PHYSICAL_DEVICE_SUBGROUP_PROPERTIES => {
                 // SAFETY: sType identifies a writable VkPhysicalDeviceSubgroupProperties node.
-                let dst = &mut *(node as *mut PhysicalDeviceSubgroupProperties);
-                let next = dst.p_next;
-                *dst = PhysicalDeviceSubgroupProperties {
+                write_pnext_node(node, |next| PhysicalDeviceSubgroupProperties {
                     s_type: ST::PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
                     p_next: next,
                     subgroup_size,
@@ -3876,28 +3981,26 @@ unsafe fn populate_properties2_pnext(
                     supported_operations: subgroup_ops,
                     quad_operations_in_all_stages: ash::vk::FALSE,
                     ..Default::default()
-                };
+                });
             }
             ST::PHYSICAL_DEVICE_DRIVER_PROPERTIES => {
                 // SAFETY: sType identifies a writable VkPhysicalDeviceDriverProperties node.
-                let dst = &mut *(node as *mut PhysicalDeviceDriverProperties);
-                let next = dst.p_next;
-                let mut filled = PhysicalDeviceDriverProperties {
-                    s_type: ST::PHYSICAL_DEVICE_DRIVER_PROPERTIES,
-                    p_next: next,
-                    driver_id: DriverId::from_raw(0),
-                    conformance_version: conformance,
-                    ..Default::default()
-                };
-                write_c_str_field(&mut filled.driver_name, "Atrium Vulkan ICD");
-                write_c_str_field(&mut filled.driver_info, &driver_info_str);
-                *dst = filled;
+                write_pnext_node(node, |next| {
+                    let mut filled = PhysicalDeviceDriverProperties {
+                        s_type: ST::PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+                        p_next: next,
+                        driver_id: DriverId::from_raw(0),
+                        conformance_version: conformance,
+                        ..Default::default()
+                    };
+                    write_c_str_field(&mut filled.driver_name, "Atrium Vulkan ICD");
+                    write_c_str_field(&mut filled.driver_info, &driver_info_str);
+                    filled
+                });
             }
             ST::PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES => {
                 // SAFETY: sType identifies a writable VkPhysicalDeviceVulkan11Properties node.
-                let dst = &mut *(node as *mut PhysicalDeviceVulkan11Properties);
-                let next = dst.p_next;
-                *dst = PhysicalDeviceVulkan11Properties {
+                write_pnext_node(node, |next| PhysicalDeviceVulkan11Properties {
                     s_type: ST::PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES,
                     p_next: next,
                     device_uuid,
@@ -3916,33 +4019,81 @@ unsafe fn populate_properties2_pnext(
                     max_per_set_descriptors: 1024,
                     max_memory_allocation_size: max_buf_or_alloc,
                     ..Default::default()
-                };
+                });
             }
             ST::PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES => {
                 // SAFETY: sType identifies a writable VkPhysicalDeviceVulkan12Properties node.
-                let dst = &mut *(node as *mut PhysicalDeviceVulkan12Properties);
-                let next = dst.p_next;
-                let mut filled = PhysicalDeviceVulkan12Properties {
-                    s_type: ST::PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES,
-                    p_next: next,
-                    driver_id: DriverId::from_raw(0),
-                    conformance_version: conformance,
-                    denorm_behavior_independence: ShaderFloatControlsIndependence::NONE,
-                    rounding_mode_independence: ShaderFloatControlsIndependence::NONE,
-                    supported_depth_resolve_modes: ResolveModeFlags::NONE,
-                    supported_stencil_resolve_modes: ResolveModeFlags::NONE,
-                    framebuffer_integer_color_sample_counts: SampleCountFlags::TYPE_1,
-                    ..Default::default()
-                };
-                write_c_str_field(&mut filled.driver_name, "Atrium Vulkan ICD");
-                write_c_str_field(&mut filled.driver_info, &driver_info_str);
-                *dst = filled;
+                write_pnext_node(node, |next| {
+                    let mut filled = PhysicalDeviceVulkan12Properties {
+                        s_type: ST::PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES,
+                        p_next: next,
+                        driver_id: DriverId::from_raw(0),
+                        conformance_version: conformance,
+                        denorm_behavior_independence: ShaderFloatControlsIndependence::NONE,
+                        rounding_mode_independence: ShaderFloatControlsIndependence::NONE,
+                        supported_depth_resolve_modes: ResolveModeFlags::NONE,
+                        supported_stencil_resolve_modes: ResolveModeFlags::NONE,
+                        framebuffer_integer_color_sample_counts: SampleCountFlags::TYPE_1,
+                        ..Default::default()
+                    };
+                    if caps.descriptor_indexing {
+                        filled.shader_uniform_buffer_array_non_uniform_indexing_native = ash::vk::TRUE;
+                        filled.shader_sampled_image_array_non_uniform_indexing_native = ash::vk::TRUE;
+                        filled.shader_storage_buffer_array_non_uniform_indexing_native = ash::vk::TRUE;
+                        filled.shader_storage_image_array_non_uniform_indexing_native = ash::vk::TRUE;
+                        filled.max_update_after_bind_descriptors_in_all_pools = 1024;
+                        filled.max_per_stage_descriptor_update_after_bind_samplers = 1024;
+                        filled.max_per_stage_descriptor_update_after_bind_uniform_buffers = 1024;
+                        filled.max_per_stage_descriptor_update_after_bind_storage_buffers = 1024;
+                        filled.max_per_stage_descriptor_update_after_bind_sampled_images = 1024;
+                        filled.max_per_stage_descriptor_update_after_bind_storage_images = 1024;
+                        filled.max_descriptor_set_update_after_bind_samplers = 1024;
+                        filled.max_descriptor_set_update_after_bind_uniform_buffers = 1024;
+                        filled.max_descriptor_set_update_after_bind_storage_buffers = 1024;
+                        filled.max_descriptor_set_update_after_bind_sampled_images = 1024;
+                        filled.max_descriptor_set_update_after_bind_storage_images = 1024;
+                    }
+                    write_c_str_field(&mut filled.driver_name, "Atrium Vulkan ICD");
+                    write_c_str_field(&mut filled.driver_info, &driver_info_str);
+                    filled
+                });
+            }
+            ST::PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceDescriptorIndexingProperties node.
+                write_pnext_node(node, |next| {
+                    if caps.descriptor_indexing {
+                        PhysicalDeviceDescriptorIndexingProperties {
+                            s_type: ST::PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES,
+                            p_next: next,
+                            max_update_after_bind_descriptors_in_all_pools: 1024,
+                            shader_uniform_buffer_array_non_uniform_indexing_native: ash::vk::TRUE,
+                            shader_sampled_image_array_non_uniform_indexing_native: ash::vk::TRUE,
+                            shader_storage_buffer_array_non_uniform_indexing_native: ash::vk::TRUE,
+                            shader_storage_image_array_non_uniform_indexing_native: ash::vk::TRUE,
+                            max_per_stage_descriptor_update_after_bind_samplers: 1024,
+                            max_per_stage_descriptor_update_after_bind_uniform_buffers: 1024,
+                            max_per_stage_descriptor_update_after_bind_storage_buffers: 1024,
+                            max_per_stage_descriptor_update_after_bind_sampled_images: 1024,
+                            max_per_stage_descriptor_update_after_bind_storage_images: 1024,
+                            max_descriptor_set_update_after_bind_samplers: 1024,
+                            max_descriptor_set_update_after_bind_uniform_buffers: 1024,
+                            max_descriptor_set_update_after_bind_storage_buffers: 1024,
+                            max_descriptor_set_update_after_bind_sampled_images: 1024,
+                            max_descriptor_set_update_after_bind_storage_images: 1024,
+                            ..Default::default()
+                        }
+                    } else {
+                        PhysicalDeviceDescriptorIndexingProperties {
+                            s_type: ST::PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES,
+                            p_next: next,
+                            ..Default::default()
+                        }
+                    }
+                });
             }
             ST::PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES => {
                 // SAFETY: sType identifies a writable VkPhysicalDeviceVulkan13Properties node.
-                let dst = &mut *(node as *mut PhysicalDeviceVulkan13Properties);
-                let next = dst.p_next;
-                *dst = PhysicalDeviceVulkan13Properties {
+                write_pnext_node(node, |next| PhysicalDeviceVulkan13Properties {
                     s_type: ST::PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES,
                     p_next: next,
                     min_subgroup_size: subgroup_size,
@@ -3955,71 +4106,69 @@ unsafe fn populate_properties2_pnext(
                     uniform_texel_buffer_offset_single_texel_alignment: ash::vk::FALSE,
                     max_buffer_size: max_buf_or_alloc,
                     ..Default::default()
-                };
+                });
             }
             ST::PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR => {
                 // SAFETY: sType identifies a writable VkPhysicalDevicePushDescriptorPropertiesKHR node.
-                let dst = &mut *(node as *mut PhysicalDevicePushDescriptorPropertiesKHR);
-                let next = dst.p_next;
-                *dst = PhysicalDevicePushDescriptorPropertiesKHR {
+                write_pnext_node(node, |next| PhysicalDevicePushDescriptorPropertiesKHR {
                     s_type: ST::PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR,
                     p_next: next,
                     max_push_descriptors: if caps.full_graphics { 32 } else { 0 },
                     ..Default::default()
-                };
+                });
             }
             ST::PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR => {
                 // SAFETY: sType identifies a writable VkPhysicalDeviceAccelerationStructurePropertiesKHR node.
-                let dst = &mut *(node as *mut PhysicalDeviceAccelerationStructurePropertiesKHR);
-                let next = dst.p_next;
                 let has_as = caps.ray_query || caps.ray_tracing_pipeline;
-                *dst = if has_as {
-                    PhysicalDeviceAccelerationStructurePropertiesKHR {
-                        s_type: ST::PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR,
-                        p_next: next,
-                        max_geometry_count: (1 << 24) - 1,
-                        max_instance_count: (1 << 24) - 1,
-                        max_primitive_count: (1 << 29) - 1,
-                        max_per_stage_descriptor_acceleration_structures: 16,
-                        max_per_stage_descriptor_update_after_bind_acceleration_structures: 0,
-                        max_descriptor_set_acceleration_structures: 16,
-                        max_descriptor_set_update_after_bind_acceleration_structures: 0,
-                        min_acceleration_structure_scratch_offset_alignment: 128,
-                        ..Default::default()
+                write_pnext_node(node, |next| {
+                    if has_as {
+                        PhysicalDeviceAccelerationStructurePropertiesKHR {
+                            s_type: ST::PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR,
+                            p_next: next,
+                            max_geometry_count: (1 << 24) - 1,
+                            max_instance_count: (1 << 24) - 1,
+                            max_primitive_count: (1 << 29) - 1,
+                            max_per_stage_descriptor_acceleration_structures: 16,
+                            max_per_stage_descriptor_update_after_bind_acceleration_structures: 0,
+                            max_descriptor_set_acceleration_structures: 16,
+                            max_descriptor_set_update_after_bind_acceleration_structures: 0,
+                            min_acceleration_structure_scratch_offset_alignment: 128,
+                            ..Default::default()
+                        }
+                    } else {
+                        PhysicalDeviceAccelerationStructurePropertiesKHR {
+                            s_type: ST::PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR,
+                            p_next: next,
+                            ..Default::default()
+                        }
                     }
-                } else {
-                    PhysicalDeviceAccelerationStructurePropertiesKHR {
-                        s_type: ST::PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR,
-                        p_next: next,
-                        ..Default::default()
-                    }
-                };
+                });
             }
             ST::PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR => {
                 // SAFETY: sType identifies a writable VkPhysicalDeviceRayTracingPipelinePropertiesKHR node.
-                let dst = &mut *(node as *mut PhysicalDeviceRayTracingPipelinePropertiesKHR);
-                let next = dst.p_next;
-                *dst = if caps.ray_tracing_pipeline {
-                    PhysicalDeviceRayTracingPipelinePropertiesKHR {
-                        s_type: ST::PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR,
-                        p_next: next,
-                        shader_group_handle_size: residency::RT_SHADER_GROUP_HANDLE_SIZE,
-                        max_ray_recursion_depth: 2,
-                        max_shader_group_stride: 4096,
-                        shader_group_base_alignment: 64,
-                        shader_group_handle_capture_replay_size: residency::RT_SHADER_GROUP_HANDLE_SIZE,
-                        max_ray_dispatch_invocation_count: 1 << 30,
-                        shader_group_handle_alignment: 32,
-                        max_ray_hit_attribute_size: 32,
-                        ..Default::default()
+                write_pnext_node(node, |next| {
+                    if caps.ray_tracing_pipeline {
+                        PhysicalDeviceRayTracingPipelinePropertiesKHR {
+                            s_type: ST::PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR,
+                            p_next: next,
+                            shader_group_handle_size: residency::RT_SHADER_GROUP_HANDLE_SIZE,
+                            max_ray_recursion_depth: 2,
+                            max_shader_group_stride: 4096,
+                            shader_group_base_alignment: 64,
+                            shader_group_handle_capture_replay_size: residency::RT_SHADER_GROUP_HANDLE_SIZE,
+                            max_ray_dispatch_invocation_count: 1 << 30,
+                            shader_group_handle_alignment: 32,
+                            max_ray_hit_attribute_size: 32,
+                            ..Default::default()
+                        }
+                    } else {
+                        PhysicalDeviceRayTracingPipelinePropertiesKHR {
+                            s_type: ST::PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR,
+                            p_next: next,
+                            ..Default::default()
+                        }
                     }
-                } else {
-                    PhysicalDeviceRayTracingPipelinePropertiesKHR {
-                        s_type: ST::PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR,
-                        p_next: next,
-                        ..Default::default()
-                    }
-                };
+                });
             }
             _ => {}
         });
@@ -4032,13 +4181,18 @@ unsafe fn populate_features2_pnext(pd: &AtriumPhysicalDevice, p_next: *mut c_voi
     use ash::vk::{
         PhysicalDeviceAccelerationStructureFeaturesKHR,
         PhysicalDeviceBufferDeviceAddressFeatures,
+        PhysicalDeviceDescriptorIndexingFeatures,
         PhysicalDeviceDynamicRenderingFeatures,
+        PhysicalDeviceHostQueryResetFeatures,
         PhysicalDeviceRayQueryFeaturesKHR,
         PhysicalDeviceRayTracingPipelineFeaturesKHR,
+        PhysicalDeviceScalarBlockLayoutFeatures,
+        PhysicalDeviceShaderDrawParametersFeatures,
         PhysicalDeviceSynchronization2Features,
         PhysicalDeviceVulkan11Features, PhysicalDeviceVulkan12Features,
         PhysicalDeviceVulkan13Features, StructureType as ST,
     };
+    let vk_bool = |v: bool| if v { VK_TRUE } else { VK_FALSE };
     // SAFETY: pd.instance borrows the owning instance for the physical device's lifetime.
     let caps = unsafe { instance_extended_caps(pd.instance) };
     let has_as = caps.ray_query || caps.ray_tracing_pipeline;
@@ -4047,104 +4201,141 @@ unsafe fn populate_features2_pnext(pd: &AtriumPhysicalDevice, p_next: *mut c_voi
         for_each_pnext_mut(p_next, |s_type, node| match s_type {
             ST::PHYSICAL_DEVICE_VULKAN_1_1_FEATURES => {
                 // SAFETY: sType identifies a writable VkPhysicalDeviceVulkan11Features node.
-                let dst = &mut *(node as *mut PhysicalDeviceVulkan11Features);
-                let next = dst.p_next;
-                *dst = PhysicalDeviceVulkan11Features {
+                write_pnext_node(node, |next| PhysicalDeviceVulkan11Features {
                     s_type: ST::PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
                     p_next: next,
+                    shader_draw_parameters: vk_bool(caps.draw_indirect_count),
                     ..Default::default()
-                };
+                });
             }
             ST::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => {
                 // SAFETY: sType identifies a writable VkPhysicalDeviceVulkan12Features node.
-                let dst = &mut *(node as *mut PhysicalDeviceVulkan12Features);
-                let next = dst.p_next;
-                *dst = PhysicalDeviceVulkan12Features {
+                write_pnext_node(node, |next| PhysicalDeviceVulkan12Features {
                     s_type: ST::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
                     p_next: next,
-                    buffer_device_address: if caps.buffer_device_address { VK_TRUE } else { VK_FALSE },
+                    draw_indirect_count: vk_bool(caps.draw_indirect_count),
+                    descriptor_indexing: vk_bool(caps.descriptor_indexing),
+                    shader_uniform_buffer_array_non_uniform_indexing: vk_bool(caps.descriptor_indexing),
+                    shader_sampled_image_array_non_uniform_indexing: vk_bool(caps.descriptor_indexing),
+                    shader_storage_buffer_array_non_uniform_indexing: vk_bool(caps.descriptor_indexing),
+                    shader_storage_image_array_non_uniform_indexing: vk_bool(caps.descriptor_indexing),
+                    descriptor_binding_partially_bound: vk_bool(caps.descriptor_indexing),
+                    descriptor_binding_variable_descriptor_count: vk_bool(caps.descriptor_indexing),
+                    runtime_descriptor_array: vk_bool(caps.descriptor_indexing),
+                    scalar_block_layout: vk_bool(caps.descriptor_indexing),
+                    uniform_buffer_standard_layout: vk_bool(caps.descriptor_indexing),
+                    host_query_reset: vk_bool(caps.gpu_queries),
+                    buffer_device_address: vk_bool(caps.buffer_device_address),
                     ..Default::default()
-                };
+                });
             }
             ST::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES => {
                 // SAFETY: sType identifies a writable VkPhysicalDeviceVulkan13Features node.
-                let dst = &mut *(node as *mut PhysicalDeviceVulkan13Features);
-                let next = dst.p_next;
-                *dst = PhysicalDeviceVulkan13Features {
+                write_pnext_node(node, |next| PhysicalDeviceVulkan13Features {
                     s_type: ST::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
                     p_next: next,
                     synchronization2: if caps.full_graphics { VK_TRUE } else { VK_FALSE },
                     dynamic_rendering: if caps.full_graphics { VK_TRUE } else { VK_FALSE },
                     shader_demote_to_helper_invocation: if caps.full_graphics { VK_TRUE } else { VK_FALSE },
                     ..Default::default()
-                };
+                });
             }
             ST::PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES => {
                 // SAFETY: sType identifies a writable VkPhysicalDeviceDynamicRenderingFeatures node.
-                let dst = &mut *(node as *mut PhysicalDeviceDynamicRenderingFeatures);
-                let next = dst.p_next;
-                *dst = PhysicalDeviceDynamicRenderingFeatures {
+                write_pnext_node(node, |next| PhysicalDeviceDynamicRenderingFeatures {
                     s_type: ST::PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
                     p_next: next,
                     dynamic_rendering: if caps.full_graphics { VK_TRUE } else { VK_FALSE },
                     ..Default::default()
-                };
+                });
             }
             ST::PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES => {
                 // SAFETY: sType identifies a writable VkPhysicalDeviceSynchronization2Features node.
-                let dst = &mut *(node as *mut PhysicalDeviceSynchronization2Features);
-                let next = dst.p_next;
-                *dst = PhysicalDeviceSynchronization2Features {
+                write_pnext_node(node, |next| PhysicalDeviceSynchronization2Features {
                     s_type: ST::PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
                     p_next: next,
                     synchronization2: if caps.full_graphics { VK_TRUE } else { VK_FALSE },
                     ..Default::default()
-                };
+                });
             }
             ST::PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES => {
                 // SAFETY: sType identifies a writable VkPhysicalDeviceBufferDeviceAddressFeatures node.
-                let dst = &mut *(node as *mut PhysicalDeviceBufferDeviceAddressFeatures);
-                let next = dst.p_next;
-                *dst = PhysicalDeviceBufferDeviceAddressFeatures {
+                write_pnext_node(node, |next| PhysicalDeviceBufferDeviceAddressFeatures {
                     s_type: ST::PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
                     p_next: next,
                     buffer_device_address: if caps.buffer_device_address { VK_TRUE } else { VK_FALSE },
                     ..Default::default()
-                };
+                });
             }
             ST::PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR => {
                 // SAFETY: sType identifies a writable VkPhysicalDeviceAccelerationStructureFeaturesKHR node.
-                let dst = &mut *(node as *mut PhysicalDeviceAccelerationStructureFeaturesKHR);
-                let next = dst.p_next;
-                *dst = PhysicalDeviceAccelerationStructureFeaturesKHR {
+                write_pnext_node(node, |next| PhysicalDeviceAccelerationStructureFeaturesKHR {
                     s_type: ST::PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
                     p_next: next,
                     acceleration_structure: if has_as { VK_TRUE } else { VK_FALSE },
                     ..Default::default()
-                };
+                });
             }
             ST::PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR => {
                 // SAFETY: sType identifies a writable VkPhysicalDeviceRayQueryFeaturesKHR node.
-                let dst = &mut *(node as *mut PhysicalDeviceRayQueryFeaturesKHR);
-                let next = dst.p_next;
-                *dst = PhysicalDeviceRayQueryFeaturesKHR {
+                write_pnext_node(node, |next| PhysicalDeviceRayQueryFeaturesKHR {
                     s_type: ST::PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
                     p_next: next,
                     ray_query: if caps.ray_query { VK_TRUE } else { VK_FALSE },
                     ..Default::default()
-                };
+                });
             }
             ST::PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR => {
                 // SAFETY: sType identifies a writable VkPhysicalDeviceRayTracingPipelineFeaturesKHR node.
-                let dst = &mut *(node as *mut PhysicalDeviceRayTracingPipelineFeaturesKHR);
-                let next = dst.p_next;
-                *dst = PhysicalDeviceRayTracingPipelineFeaturesKHR {
+                write_pnext_node(node, |next| PhysicalDeviceRayTracingPipelineFeaturesKHR {
                     s_type: ST::PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR,
                     p_next: next,
                     ray_tracing_pipeline: if caps.ray_tracing_pipeline { VK_TRUE } else { VK_FALSE },
                     ray_traversal_primitive_culling: if caps.ray_tracing_pipeline { VK_TRUE } else { VK_FALSE },
                     ..Default::default()
-                };
+                });
+            }
+            ST::PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceDescriptorIndexingFeatures node.
+                write_pnext_node(node, |next| PhysicalDeviceDescriptorIndexingFeatures {
+                    s_type: ST::PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES,
+                    p_next: next,
+                    shader_uniform_buffer_array_non_uniform_indexing: vk_bool(caps.descriptor_indexing),
+                    shader_sampled_image_array_non_uniform_indexing: vk_bool(caps.descriptor_indexing),
+                    shader_storage_buffer_array_non_uniform_indexing: vk_bool(caps.descriptor_indexing),
+                    shader_storage_image_array_non_uniform_indexing: vk_bool(caps.descriptor_indexing),
+                    descriptor_binding_partially_bound: vk_bool(caps.descriptor_indexing),
+                    descriptor_binding_variable_descriptor_count: vk_bool(caps.descriptor_indexing),
+                    runtime_descriptor_array: vk_bool(caps.descriptor_indexing),
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceHostQueryResetFeatures node.
+                write_pnext_node(node, |next| PhysicalDeviceHostQueryResetFeatures {
+                    s_type: ST::PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES,
+                    p_next: next,
+                    host_query_reset: vk_bool(caps.gpu_queries),
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceShaderDrawParametersFeatures node.
+                write_pnext_node(node, |next| PhysicalDeviceShaderDrawParametersFeatures {
+                    s_type: ST::PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES,
+                    p_next: next,
+                    shader_draw_parameters: vk_bool(caps.draw_indirect_count),
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceScalarBlockLayoutFeatures node.
+                write_pnext_node(node, |next| PhysicalDeviceScalarBlockLayoutFeatures {
+                    s_type: ST::PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES,
+                    p_next: next,
+                    scalar_block_layout: vk_bool(caps.descriptor_indexing),
+                    ..Default::default()
+                });
             }
             _ => {}
         });
@@ -4375,6 +4566,7 @@ pub unsafe extern "C" fn vkCreateDevice(
         next_dset_id:        std::cell::Cell::new(1),
         acceleration_structures: std::sync::Mutex::new(std::collections::HashMap::new()),
         rt_pipelines:        std::sync::Mutex::new(std::collections::HashMap::new()),
+        query_pools:         std::sync::Mutex::new(std::collections::HashMap::new()),
         next_query_pool_id:  std::cell::Cell::new(1),
         events:              std::sync::Mutex::new(std::collections::HashMap::new()),
         next_event_id:       std::cell::Cell::new(1),
@@ -4447,9 +4639,17 @@ pub unsafe extern "C" fn vkDestroyDevice(
         .lock()
         .map(|mut a| a.drain().map(|(_, v)| v.as_id).collect())
         .unwrap_or_default();
+    let live_query_pools: Vec<_> = dev
+        .query_pools
+        .lock()
+        .map(|mut qps| qps.drain().filter_map(|(_, qp)| qp.id).collect())
+        .unwrap_or_default();
     // SAFETY: `dev.instance` is null or borrows the live owning AtriumInstance.
     if let Some(inst) = unsafe { dev.instance.as_ref() } {
         if let Some(mut client) = inst.client.as_ref().and_then(|c| c.lock().ok()) {
+            for qpid in live_query_pools {
+                let _ = client.destroy_query_pool(qpid);
+            }
             for as_id in live_as {
                 let _ = client.destroy_acceleration_structure(as_id);
             }
@@ -7778,17 +7978,65 @@ pub unsafe extern "C" fn vkDestroySampler(
 #[no_mangle]
 pub unsafe extern "C" fn vkCreateDescriptorSetLayout(
     device:           VkDevice,
-    _p_create_info:   *const c_void,
+    p_create_info:    *const c_void,
     _p_allocator:     *const c_void,
     p_set_layout:     *mut u64,
 ) -> VkResult {
     if device.is_null() || p_set_layout.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    if !p_create_info.is_null() {
+        // SAFETY: `device` is non-null and borrows a live AtriumDevice.
+        let caps = unsafe { device_extended_caps(device) };
+        // SAFETY: non-null `p_create_info` points to caller-owned VkDescriptorSetLayoutCreateInfo.
+        let info = unsafe {
+            std::ptr::read_unaligned(p_create_info as *const ash::vk::DescriptorSetLayoutCreateInfo)
+        };
+        if info.binding_count > residency::MAX_DESCRIPTOR_WRITES
+            || (info.binding_count > 0 && info.p_bindings.is_null())
+        {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        // SAFETY: `info.p_next` is null or bounded Vulkan pNext chain.
+        let pnext_res = unsafe {
+            for_each_pnext_const(info.p_next, |s_type, node| {
+                if s_type == ash::vk::StructureType::DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO
+                {
+                    // SAFETY: sType identifies VkDescriptorSetLayoutBindingFlagsCreateInfo.
+                    let bf = std::ptr::read_unaligned(
+                        node as *const ash::vk::DescriptorSetLayoutBindingFlagsCreateInfo,
+                    );
+                    if bf.binding_count > residency::MAX_DESCRIPTOR_WRITES
+                        || (bf.binding_count != 0 && bf.binding_count != info.binding_count)
+                        || (bf.binding_count > 0 && bf.p_binding_flags.is_null())
+                    {
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    if !bf.p_binding_flags.is_null() && bf.binding_count > 0 {
+                        for i in 0..bf.binding_count as usize {
+                            let raw = std::ptr::read_unaligned(bf.p_binding_flags.add(i)).as_raw();
+                            if raw != 0 && !caps.descriptor_indexing {
+                                return VK_ERROR_FEATURE_NOT_PRESENT;
+                            }
+                            // PARTIALLY_BOUND(0x4) | VARIABLE_DESCRIPTOR_COUNT(0x8)
+                            if (raw & !0x0cu32) != 0 {
+                                return VK_ERROR_FEATURE_NOT_PRESENT;
+                            }
+                        }
+                    }
+                }
+                VK_SUCCESS
+            })
+        };
+        if pnext_res != VK_SUCCESS {
+            return pnext_res;
+        }
+    }
     let dev = &*(device as *const AtriumDevice);
     let h = dev.next_dsl_id.get();
     dev.next_dsl_id.set(h + 1);
-    *p_set_layout = h;
+    // SAFETY: `p_set_layout` was checked non-null and caller guarantees 8 writable bytes.
+    unsafe { std::ptr::write_unaligned(p_set_layout, h); }
     VK_SUCCESS
 }
 
@@ -7841,15 +8089,59 @@ pub unsafe extern "C" fn vkAllocateDescriptorSets(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     let dev = &*(device as *const AtriumDevice);
-    let b = p_allocate_info as *const u8;
-    let count = std::ptr::read_unaligned(b.add(24) as *const u32);
+    // SAFETY: `device` is non-null and borrows a live AtriumDevice.
+    let caps = unsafe { device_extended_caps(device) };
+    // SAFETY: `p_allocate_info` points to caller-owned VkDescriptorSetAllocateInfo.
+    let alloc_info = unsafe {
+        std::ptr::read_unaligned(p_allocate_info as *const ash::vk::DescriptorSetAllocateInfo)
+    };
+    let count = alloc_info.descriptor_set_count;
+    if count > residency::MAX_DESCRIPTOR_WRITES {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    // SAFETY: `alloc_info.p_next` is null or bounded Vulkan pNext chain.
+    let pnext_res = unsafe {
+        for_each_pnext_const(alloc_info.p_next, |s_type, node| {
+            if s_type
+                == ash::vk::StructureType::DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO
+            {
+                // SAFETY: sType identifies VkDescriptorSetVariableDescriptorCountAllocateInfo.
+                let vdc = std::ptr::read_unaligned(
+                    node as *const ash::vk::DescriptorSetVariableDescriptorCountAllocateInfo,
+                );
+                if vdc.descriptor_set_count > 0 && !caps.descriptor_indexing {
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if vdc.descriptor_set_count > residency::MAX_DESCRIPTOR_WRITES
+                    || (vdc.descriptor_set_count > 0
+                        && (vdc.p_descriptor_counts.is_null()
+                            || vdc.descriptor_set_count != count))
+                {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if !vdc.p_descriptor_counts.is_null() && vdc.descriptor_set_count > 0 {
+                    for i in 0..vdc.descriptor_set_count as usize {
+                        let n = std::ptr::read_unaligned(vdc.p_descriptor_counts.add(i));
+                        if n as usize > aqueduct_gpu::MAX_DESCRIPTOR_ARRAY_WRITES {
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        }
+                    }
+                }
+            }
+            VK_SUCCESS
+        })
+    };
+    if pnext_res != VK_SUCCESS {
+        return pnext_res;
+    }
 
     if let Ok(mut sets) = dev.descriptor_sets.lock() {
         for i in 0..count {
             let h = dev.next_dset_id.get();
             dev.next_dset_id.set(h + 1);
             sets.insert(h, AtriumDescriptorSet::default());
-            *p_descriptor_sets.offset(i as isize) = h;
+            // SAFETY: caller provides `count` writable u64 slots at `p_descriptor_sets`.
+            unsafe { std::ptr::write_unaligned(p_descriptor_sets.add(i as usize), h); }
         }
     } else {
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -7916,7 +8208,9 @@ unsafe fn resolve_descriptor_writes(
                 for_each_pnext_const(p_next, |s_type, node| {
                     if s_type == ash::vk::StructureType::WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR {
                         // SAFETY: sType identifies a caller-owned VkWriteDescriptorSetAccelerationStructureKHR.
-                        let as_info = &*(node as *const ash::vk::WriteDescriptorSetAccelerationStructureKHR);
+                        let as_info = std::ptr::read_unaligned(
+                            node as *const ash::vk::WriteDescriptorSetAccelerationStructureKHR,
+                        );
                         as_count = as_info.acceleration_structure_count;
                         p_as_handles = as_info.p_acceleration_structures as *const u64;
                     }
@@ -7942,12 +8236,13 @@ unsafe fn resolve_descriptor_writes(
         }
 
         for j in 0..raw_count {
-            let binding = dst_binding
-                .checked_add(dst_array_elem)
-                .and_then(|b| b.checked_add(j))
-                .ok_or(())?;
+            let array_element = dst_array_elem.checked_add(j).ok_or(())?;
+            if array_element as usize >= aqueduct_gpu::MAX_DESCRIPTOR_ARRAY_WRITES {
+                return Err(());
+            }
             let mut write = AtriumDescriptorWrite {
-                binding,
+                binding: dst_binding,
+                array_element,
                 descriptor_type: ty,
                 ..AtriumDescriptorWrite::default()
             };
@@ -8027,6 +8322,7 @@ unsafe fn resolve_descriptor_writes(
 fn descriptor_writes_to_wire(
     cb: &mut AtriumCommandBuffer,
     writes: &[AtriumDescriptorWrite],
+    effective_array_binding: bool,
 ) -> Vec<aqueduct_gpu::DescriptorWrite> {
     let mut out = Vec::with_capacity(writes.len());
     for w in writes {
@@ -8039,8 +8335,13 @@ fn descriptor_writes_to_wire(
         if matches!(w.descriptor_type, 7 | 9) && w.buffer_id != 0 {
             residency::push_unique_bounded(&mut cb.written_buffer_ids, w.buffer_id);
         }
+        let binding = if effective_array_binding {
+            w.binding.saturating_add(w.array_element)
+        } else {
+            w.binding
+        };
         out.push(aqueduct_gpu::DescriptorWrite {
-            binding: w.binding,
+            binding,
             descriptor_type: w.descriptor_type,
             buffer_id: w.buffer_id,
             image_id: w.image_id,
@@ -8050,6 +8351,60 @@ fn descriptor_writes_to_wire(
         });
     }
     out
+}
+
+fn emit_descriptor_writes(
+    cb: &mut AtriumCommandBuffer,
+    set_idx: u32,
+    writes: &[AtriumDescriptorWrite],
+    descriptor_indexing: bool,
+) {
+    if !descriptor_indexing {
+        let wire_writes = descriptor_writes_to_wire(cb, writes, true);
+        if !wire_writes.is_empty() {
+            let _ = cb.frame.push_bind_descriptors(set_idx, &wire_writes);
+        }
+        return;
+    }
+
+    let mut by_binding: std::collections::BTreeMap<u32, Vec<AtriumDescriptorWrite>> =
+        std::collections::BTreeMap::new();
+    for &w in writes {
+        by_binding.entry(w.binding).or_default().push(w);
+    }
+
+    let mut scalar_writes: Vec<AtriumDescriptorWrite> = Vec::new();
+    for (binding, mut elems) in by_binding {
+        elems.sort_by_key(|w| w.array_element);
+        if elems.len() == 1 && elems[0].array_element == 0 {
+            scalar_writes.push(elems[0]);
+            continue;
+        }
+        let mut idx = 0usize;
+        while idx < elems.len() {
+            let start_elem = elems[idx].array_element;
+            let mut end = idx + 1;
+            while end < elems.len() && elems[end].array_element == elems[end - 1].array_element + 1
+            {
+                end += 1;
+            }
+            let wire_entries = descriptor_writes_to_wire(cb, &elems[idx..end], false);
+            let _ = cb.frame.push_bind_descriptor_array(
+                &aqueduct_gpu::BindDescriptorArrayCmd {
+                    set: set_idx,
+                    binding,
+                    first_array_element: start_elem,
+                    entries: wire_entries,
+                },
+            );
+            idx = end;
+        }
+    }
+
+    if !scalar_writes.is_empty() {
+        let wire_writes = descriptor_writes_to_wire(cb, &scalar_writes, false);
+        let _ = cb.frame.push_bind_descriptors(set_idx, &wire_writes);
+    }
 }
 
 /// `vkUpdateDescriptorSets` — process `descriptorWriteCount`
@@ -8085,7 +8440,7 @@ pub unsafe extern "C" fn vkUpdateDescriptorSets(
         let mut total_copy_descs: usize = 0;
         for i in 0..descriptor_copy_count as usize {
             // SAFETY: caller provides `descriptor_copy_count` readable VkCopyDescriptorSet structs.
-            let c = unsafe { &*copies_base.add(i) };
+            let c = unsafe { std::ptr::read_unaligned(copies_base.add(i)) };
             if c.descriptor_count > residency::MAX_DESCRIPTOR_WRITES {
                 return;
             }
@@ -8105,7 +8460,11 @@ pub unsafe extern "C" fn vkUpdateDescriptorSets(
     let mut sets = match dev.descriptor_sets.lock() { Ok(s) => s, Err(_) => return };
     for (dst_set, write) in resolved {
         let Some(set) = sets.get_mut(&dst_set) else { continue; };
-        if let Some(slot) = set.writes.iter_mut().find(|x| x.binding == write.binding) {
+        if let Some(slot) = set
+            .writes
+            .iter_mut()
+            .find(|x| x.binding == write.binding && x.array_element == write.array_element)
+        {
             *slot = write;
         } else {
             set.writes.push(write);
@@ -8116,7 +8475,7 @@ pub unsafe extern "C" fn vkUpdateDescriptorSets(
         let copies_base = p_descriptor_copies as *const ash::vk::CopyDescriptorSet;
         for i in 0..descriptor_copy_count as usize {
             // SAFETY: caller provides `descriptor_copy_count` readable VkCopyDescriptorSet structs.
-            let c = unsafe { &*copies_base.add(i) };
+            let c = unsafe { std::ptr::read_unaligned(copies_base.add(i)) };
             use ash::vk::Handle;
             let src_set_h = c.src_set.as_raw();
             let dst_set_h = c.dst_set.as_raw();
@@ -8125,15 +8484,29 @@ pub unsafe extern "C" fn vkUpdateDescriptorSets(
             };
             let Some(dst_set) = sets.get_mut(&dst_set_h) else { continue; };
             for j in 0..c.descriptor_count {
-                let Some(src_b) = c.src_binding.checked_add(c.src_array_element).and_then(|b| b.checked_add(j)) else {
+                let Some(src_ae) = c.src_array_element.checked_add(j) else {
                     break;
                 };
-                let Some(dst_b) = c.dst_binding.checked_add(c.dst_array_element).and_then(|b| b.checked_add(j)) else {
+                let Some(dst_ae) = c.dst_array_element.checked_add(j) else {
                     break;
                 };
-                if let Some(mut copied) = src_writes.iter().find(|w| w.binding == src_b).copied() {
-                    copied.binding = dst_b;
-                    if let Some(slot) = dst_set.writes.iter_mut().find(|x| x.binding == dst_b) {
+                if src_ae >= aqueduct_gpu::MAX_DESCRIPTOR_ARRAY_WRITES as u32
+                    || dst_ae >= aqueduct_gpu::MAX_DESCRIPTOR_ARRAY_WRITES as u32
+                {
+                    break;
+                }
+                if let Some(mut copied) = src_writes
+                    .iter()
+                    .find(|w| w.binding == c.src_binding && w.array_element == src_ae)
+                    .copied()
+                {
+                    copied.binding = c.dst_binding;
+                    copied.array_element = dst_ae;
+                    if let Some(slot) = dst_set
+                        .writes
+                        .iter_mut()
+                        .find(|x| x.binding == c.dst_binding && x.array_element == dst_ae)
+                    {
                         *slot = copied;
                     } else {
                         dst_set.writes.push(copied);
@@ -8179,15 +8552,16 @@ pub unsafe extern "C" fn vkCmdBindDescriptorSets(
     }
     // SAFETY: `cb.device` is non-null and borrows the owning live AtriumDevice.
     let dev = unsafe { &*(cb.device as *const AtriumDevice) };
+    // SAFETY: `cb.device` borrows the owning live `AtriumDevice`.
+    let caps = unsafe { device_extended_caps(cb.device.cast()) };
 
     let sets = match dev.descriptor_sets.lock() { Ok(s) => s, Err(_) => return };
     for i in 0..descriptor_set_count {
         let set_idx = first_set + i;
         // SAFETY: `p_descriptor_sets` holds `descriptor_set_count` u64 handles.
-        let h = unsafe { *p_descriptor_sets.add(i as usize) };
+        let h = unsafe { std::ptr::read_unaligned(p_descriptor_sets.add(i as usize)) };
         let Some(set) = sets.get(&h) else { continue; };
-        let wire_writes = descriptor_writes_to_wire(cb, &set.writes);
-        let _ = cb.frame.push_bind_descriptors(set_idx, &wire_writes);
+        emit_descriptor_writes(cb, set_idx, &set.writes, caps.descriptor_indexing);
     }
 }
 
@@ -9236,64 +9610,492 @@ pub unsafe extern "C" fn vkCmdCopyImageToBuffer(
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCreateQueryPool(
-    device:        VkDevice,
-    _p_create_info: *const c_void,
+    device:         VkDevice,
+    p_create_info:  *const c_void,
     _p_allocator:   *const c_void,
     p_query_pool:   *mut u64,
 ) -> VkResult {
     if device.is_null() || p_query_pool.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let dev = &*(device as *const AtriumDevice);
+    // SAFETY: `device` is non-null and borrows a live AtriumDevice.
+    let dev = unsafe { &*(device as *const AtriumDevice) };
+    // SAFETY: `device` borrows a live AtriumDevice.
+    let caps = unsafe { device_extended_caps(device) };
+    if !caps.gpu_queries {
+        let h = dev.next_query_pool_id.get();
+        dev.next_query_pool_id.set(h + 1);
+        if let Ok(mut qps) = dev.query_pools.lock() {
+            qps.insert(
+                h,
+                AtriumQueryPool {
+                    id: None,
+                    query_type: aqueduct_gpu::payloads::QueryType::Timestamp,
+                    query_count: 1,
+                },
+            );
+        }
+        // SAFETY: `p_query_pool` was checked non-null.
+        unsafe { std::ptr::write_unaligned(p_query_pool, h); }
+        return VK_SUCCESS;
+    }
+
+    if p_create_info.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    // SAFETY: `p_create_info` points to caller-owned VkQueryPoolCreateInfo.
+    let ci = unsafe { std::ptr::read_unaligned(p_create_info as *const ash::vk::QueryPoolCreateInfo) };
+    let query_type = match ci.query_type {
+        ash::vk::QueryType::OCCLUSION => aqueduct_gpu::payloads::QueryType::Occlusion,
+        ash::vk::QueryType::TIMESTAMP => aqueduct_gpu::payloads::QueryType::Timestamp,
+        _ => return VK_ERROR_FEATURE_NOT_PRESENT,
+    };
+    if ci.query_count == 0
+        || ci.query_count > aqueduct_gpu::payloads::MAX_QUERY_POOL_COUNT
+    {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    let Some(id) = dev.id_alloc.lock().ok().and_then(|mut a| a.next()) else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    // SAFETY: `dev.instance` is null or borrows the live owning AtriumInstance.
+    let Some(inst) = (unsafe { dev.instance.as_ref() }) else {
+        return VK_ERROR_DEVICE_LOST;
+    };
+    let Some(mut client) = inst.client.as_ref().and_then(|c| c.lock().ok()) else {
+        return VK_ERROR_DEVICE_LOST;
+    };
+    if client
+        .create_query_pool_with_id(id, query_type, ci.query_count)
+        .is_err()
+    {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     let h = dev.next_query_pool_id.get();
     dev.next_query_pool_id.set(h + 1);
-    *p_query_pool = h;
+    if let Ok(mut qps) = dev.query_pools.lock() {
+        qps.insert(
+            h,
+            AtriumQueryPool {
+                id: Some(id),
+                query_type,
+                query_count: ci.query_count,
+            },
+        );
+    } else {
+        let _ = client.destroy_query_pool(id);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    // SAFETY: `p_query_pool` was checked non-null.
+    unsafe { std::ptr::write_unaligned(p_query_pool, h); }
     VK_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vkDestroyQueryPool(
-    _device: VkDevice, _query_pool: u64, _p_allocator: *const c_void,
-) {}
+    device: VkDevice,
+    query_pool: u64,
+    _p_allocator: *const c_void,
+) {
+    if device.is_null() || query_pool == 0 {
+        return;
+    }
+    // SAFETY: `device` is non-null and borrows a live AtriumDevice.
+    let dev = unsafe { &*(device as *const AtriumDevice) };
+    let removed = dev
+        .query_pools
+        .lock()
+        .ok()
+        .and_then(|mut qps| qps.remove(&query_pool));
+    if let Some(AtriumQueryPool { id: Some(id), .. }) = removed {
+        // SAFETY: `dev.instance` is null or borrows the live owning AtriumInstance.
+        if let Some(inst) = unsafe { dev.instance.as_ref() } {
+            if let Some(mut c) = inst.client.as_ref().and_then(|m| m.lock().ok()) {
+                let _ = c.destroy_query_pool(id);
+            }
+        }
+    }
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdBeginQuery(
-    _command_buffer: VkCommandBuffer, _query_pool: u64, _query: u32, _flags: u32,
-) {}
+    command_buffer: VkCommandBuffer,
+    query_pool: u64,
+    query: u32,
+    flags: u32,
+) {
+    // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
+    let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else {
+        return;
+    };
+    if cb.device.is_null() || query_pool == 0 {
+        return;
+    }
+    // SAFETY: `cb.device` borrows the owning live AtriumDevice.
+    let caps = unsafe { device_extended_caps(cb.device.cast()) };
+    if !caps.gpu_queries {
+        return;
+    }
+    // SAFETY: `cb.device` borrows the owning live AtriumDevice.
+    let dev = unsafe { &*(cb.device as *const AtriumDevice) };
+    let qp = dev
+        .query_pools
+        .lock()
+        .ok()
+        .and_then(|qps| qps.get(&query_pool).copied());
+    let Some(AtriumQueryPool {
+        id: Some(pool_id),
+        query_type: aqueduct_gpu::payloads::QueryType::Occlusion,
+        query_count,
+    }) = qp
+    else {
+        return;
+    };
+    if query >= query_count {
+        return;
+    }
+    let _ = cb.frame.push_begin_query(aqueduct_gpu::BeginQueryCmd {
+        pool_id: pool_id.raw(),
+        query,
+        flags,
+    });
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdEndQuery(
-    _command_buffer: VkCommandBuffer, _query_pool: u64, _query: u32,
-) {}
+    command_buffer: VkCommandBuffer,
+    query_pool: u64,
+    query: u32,
+) {
+    // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
+    let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else {
+        return;
+    };
+    if cb.device.is_null() || query_pool == 0 {
+        return;
+    }
+    // SAFETY: `cb.device` borrows the owning live AtriumDevice.
+    let caps = unsafe { device_extended_caps(cb.device.cast()) };
+    if !caps.gpu_queries {
+        return;
+    }
+    // SAFETY: `cb.device` borrows the owning live AtriumDevice.
+    let dev = unsafe { &*(cb.device as *const AtriumDevice) };
+    let qp = dev
+        .query_pools
+        .lock()
+        .ok()
+        .and_then(|qps| qps.get(&query_pool).copied());
+    let Some(AtriumQueryPool {
+        id: Some(pool_id),
+        query_type: aqueduct_gpu::payloads::QueryType::Occlusion,
+        query_count,
+    }) = qp
+    else {
+        return;
+    };
+    if query >= query_count {
+        return;
+    }
+    let _ = cb.frame.push_end_query(aqueduct_gpu::EndQueryCmd {
+        pool_id: pool_id.raw(),
+        query,
+    });
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdResetQueryPool(
-    _command_buffer: VkCommandBuffer, _query_pool: u64,
-    _first_query: u32, _query_count: u32,
-) {}
+    command_buffer: VkCommandBuffer,
+    query_pool: u64,
+    first_query: u32,
+    query_count: u32,
+) {
+    // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
+    let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else {
+        return;
+    };
+    if cb.device.is_null() || query_pool == 0 || query_count == 0 {
+        return;
+    }
+    // SAFETY: `cb.device` borrows the owning live AtriumDevice.
+    let caps = unsafe { device_extended_caps(cb.device.cast()) };
+    if !caps.gpu_queries {
+        return;
+    }
+    // SAFETY: `cb.device` borrows the owning live AtriumDevice.
+    let dev = unsafe { &*(cb.device as *const AtriumDevice) };
+    let qp = dev
+        .query_pools
+        .lock()
+        .ok()
+        .and_then(|qps| qps.get(&query_pool).copied());
+    let Some(AtriumQueryPool {
+        id: Some(pool_id),
+        query_count: cap,
+        ..
+    }) = qp
+    else {
+        return;
+    };
+    if first_query.checked_add(query_count).is_none_or(|e| e > cap) {
+        return;
+    }
+    let _ = cb.frame.push_reset_query_pool(aqueduct_gpu::ResetQueryPoolCmd {
+        pool_id: pool_id.raw(),
+        first_query,
+        query_count,
+    });
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdWriteTimestamp(
-    _command_buffer: VkCommandBuffer, _stage: u32, _query_pool: u64, _query: u32,
-) {}
+    command_buffer: VkCommandBuffer,
+    stage: u32,
+    query_pool: u64,
+    query: u32,
+) {
+    // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
+    let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else {
+        return;
+    };
+    if cb.device.is_null() || query_pool == 0 {
+        return;
+    }
+    // SAFETY: `cb.device` borrows the owning live AtriumDevice.
+    let caps = unsafe { device_extended_caps(cb.device.cast()) };
+    if !caps.gpu_queries {
+        return;
+    }
+    // SAFETY: `cb.device` borrows the owning live AtriumDevice.
+    let dev = unsafe { &*(cb.device as *const AtriumDevice) };
+    let qp = dev
+        .query_pools
+        .lock()
+        .ok()
+        .and_then(|qps| qps.get(&query_pool).copied());
+    let Some(AtriumQueryPool {
+        id: Some(pool_id),
+        query_type: aqueduct_gpu::payloads::QueryType::Timestamp,
+        query_count,
+    }) = qp
+    else {
+        return;
+    };
+    if query >= query_count {
+        return;
+    }
+    let _ = cb.frame.push_write_timestamp(aqueduct_gpu::WriteTimestampCmd {
+        pool_id: pool_id.raw(),
+        query,
+        stage,
+    });
+}
 
-/// `vkGetQueryPoolResults` — return zero data + VK_NOT_READY so
-/// apps that wait on results know to stop. (Tier-1 has no
-/// hardware timestamps; reporting zeros would be a silent lie.)
+/// `vkCmdCopyQueryPoolResults` — record query results copy into a VkBuffer.
+#[no_mangle]
+pub unsafe extern "C" fn vkCmdCopyQueryPoolResults(
+    command_buffer: VkCommandBuffer,
+    query_pool: u64,
+    first_query: u32,
+    query_count: u32,
+    dst_buffer: u64,
+    dst_offset: u64,
+    stride: u64,
+    flags: u32,
+) {
+    // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
+    let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else {
+        return;
+    };
+    if cb.device.is_null() || query_pool == 0 || dst_buffer == 0 {
+        return;
+    }
+    // SAFETY: `cb.device` borrows the owning live AtriumDevice.
+    let caps = unsafe { device_extended_caps(cb.device.cast()) };
+    if !caps.gpu_queries {
+        return;
+    }
+    // SAFETY: `cb.device` borrows the owning live AtriumDevice.
+    let dev = unsafe { &*(cb.device as *const AtriumDevice) };
+    let qp = dev
+        .query_pools
+        .lock()
+        .ok()
+        .and_then(|qps| qps.get(&query_pool).copied());
+    let Some(AtriumQueryPool {
+        id: Some(pool_id),
+        query_count: cap,
+        ..
+    }) = qp
+    else {
+        return;
+    };
+    if first_query.checked_add(query_count).is_none_or(|e| e > cap) {
+        return;
+    }
+    residency::push_unique_bounded(&mut cb.referenced_buffers, dst_buffer);
+    let dst_id = resolve_buffer(cb, dst_buffer).raw();
+    if dst_id != 0 {
+        residency::push_unique_bounded(&mut cb.written_buffer_ids, dst_id);
+    }
+    let _ = cb
+        .frame
+        .push_copy_query_pool_results(aqueduct_gpu::CopyQueryPoolResultsCmd {
+            pool_id: pool_id.raw(),
+            first_query,
+            query_count,
+            dst_buffer_id: dst_id,
+            dst_offset,
+            stride,
+            flags,
+        });
+}
+
+/// `vkGetQueryPoolResults` — query hardware timestamp/occlusion results when
+/// `CAPS_GPU_QUERIES` is active; otherwise return `VK_NOT_READY` honestly.
 #[no_mangle]
 pub unsafe extern "C" fn vkGetQueryPoolResults(
-    _device:     VkDevice,
-    _query_pool: u64,
-    _first_query: u32,
-    _query_count: u32,
-    _data_size:  usize,
-    _p_data:     *mut c_void,
-    _stride:     u64,
-    _flags:      u32,
+    device:     VkDevice,
+    query_pool: u64,
+    first_query: u32,
+    query_count: u32,
+    data_size:  usize,
+    p_data:     *mut c_void,
+    stride:     u64,
+    flags:      u32,
 ) -> VkResult {
-    // Arc 94: was `3 /* VK_NOT_READY */` -- same off-by-2
-    // bug as vkGetFenceStatus.  Per spec VK_NOT_READY = 1.
-    VK_NOT_READY
+    if device.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    // SAFETY: `device` is non-null and borrows a live AtriumDevice.
+    let caps = unsafe { device_extended_caps(device) };
+    if !caps.gpu_queries {
+        // Arc 94: was `3 /* VK_NOT_READY */` -- same off-by-2
+        // bug as vkGetFenceStatus.  Per spec VK_NOT_READY = 1.
+        return VK_NOT_READY;
+    }
+    if query_pool == 0 {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    // SAFETY: `device` borrows a live AtriumDevice.
+    let dev = unsafe { &*(device as *const AtriumDevice) };
+    let qp = dev
+        .query_pools
+        .lock()
+        .ok()
+        .and_then(|qps| qps.get(&query_pool).copied());
+    let Some(AtriumQueryPool {
+        id: Some(pool_id),
+        query_count: cap,
+        ..
+    }) = qp
+    else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    if first_query.checked_add(query_count).is_none_or(|e| e > cap) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if query_count == 0 {
+        return VK_SUCCESS;
+    }
+    if p_data.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let is_64 = (flags & 1) != 0;
+    let wait_bit = (flags & 2) != 0;
+    let with_avail = (flags & 4) != 0;
+    let partial = (flags & 8) != 0;
+    let elem_bytes = if is_64 { 8usize } else { 4usize };
+    let entry_bytes = elem_bytes * (1 + usize::from(with_avail));
+    if query_count > 1 && stride < entry_bytes as u64 {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let Ok(stride_usize) = usize::try_from(stride) else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(needed_bytes) = (query_count as usize - 1)
+        .checked_mul(stride_usize)
+        .and_then(|off| off.checked_add(entry_bytes))
+    else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    if data_size < needed_bytes {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    // SAFETY: `dev.instance` is null or borrows the live owning AtriumInstance.
+    let Some(inst) = (unsafe { dev.instance.as_ref() }) else {
+        return VK_ERROR_DEVICE_LOST;
+    };
+    let Some(mut client) = inst.client.as_ref().and_then(|c| c.lock().ok()) else {
+        return VK_ERROR_DEVICE_LOST;
+    };
+    let mut resp = match client.get_query_pool_results(pool_id, first_query, query_count, flags) {
+        Ok(r) => r,
+        Err(_) => return VK_ERROR_DEVICE_LOST,
+    };
+    if wait_bit && !resp.ready && dev.fence != aqueduct_gpu::ids::ResourceId(0) {
+        let tl = dev.timeline.get();
+        if tl > 0 {
+            let _ = client.wait_fence(dev.fence, tl);
+            if let Ok(r) = client.get_query_pool_results(pool_id, first_query, query_count, flags) {
+                resp = r;
+            }
+        }
+    }
+    if resp.values.len() != query_count as usize || resp.availability.len() != query_count as usize
+    {
+        return VK_ERROR_DEVICE_LOST;
+    }
+
+    let dst_base = p_data as *mut u8;
+    for idx in 0..query_count as usize {
+        let avail = resp.availability[idx];
+        let val = resp.values[idx];
+        let off = idx * stride_usize;
+        // SAFETY: `needed_bytes <= data_size` was checked above; caller guarantees `p_data` has `data_size` writable bytes.
+        let slot_ptr = unsafe { dst_base.add(off) };
+        if avail != 0 || partial {
+            if is_64 {
+                // SAFETY: slot_ptr..+8 is within checked bounds.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), slot_ptr, 8);
+                }
+            } else {
+                // SAFETY: slot_ptr..+4 is within checked bounds.
+                unsafe {
+                    std::ptr::copy_nonoverlapping((val as u32).to_le_bytes().as_ptr(), slot_ptr, 4);
+                }
+            }
+        }
+        if with_avail {
+            if is_64 {
+                // SAFETY: slot_ptr+8..+16 is within checked bounds.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        avail.to_le_bytes().as_ptr(),
+                        slot_ptr.add(8),
+                        8,
+                    );
+                }
+            } else {
+                // SAFETY: slot_ptr+4..+8 is within checked bounds.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        (avail as u32).to_le_bytes().as_ptr(),
+                        slot_ptr.add(4),
+                        4,
+                    );
+                }
+            }
+        }
+    }
+    if resp.ready {
+        VK_SUCCESS
+    } else {
+        VK_NOT_READY
+    }
 }
 
 // ───── Events ───────────────────────────────────────────────────
@@ -9427,11 +10229,14 @@ pub unsafe extern "C" fn vkCmdWaitEvents2(
 /// supported").
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdWriteTimestamp2(
-    _command_buffer: VkCommandBuffer,
-    _stage:          u64,
-    _query_pool:     u64,
-    _query:          u32,
-) {}
+    command_buffer: VkCommandBuffer,
+    stage:          u64,
+    query_pool:     u64,
+    query:          u32,
+) {
+    // SAFETY: forwards to `vkCmdWriteTimestamp` with truncated low-32 stage mask.
+    unsafe { vkCmdWriteTimestamp(command_buffer, stage as u32, query_pool, query) };
+}
 
 // ───── VkBufferView ─────────────────────────────────────────────
 
@@ -9978,8 +10783,7 @@ pub unsafe extern "C" fn vkCmdPushDescriptorSet(
         return;
     };
     let writes: Vec<AtriumDescriptorWrite> = resolved.into_iter().map(|(_, w)| w).collect();
-    let wire_writes = descriptor_writes_to_wire(cb, &writes);
-    let _ = cb.frame.push_bind_descriptors(set, &wire_writes);
+    emit_descriptor_writes(cb, set, &writes, caps.descriptor_indexing);
 }
 
 #[no_mangle]
@@ -9991,14 +10795,47 @@ pub unsafe extern "C" fn vkCmdPushDescriptorSetWithTemplate(
     _p_data:            *const c_void,
 ) {}
 
-/// `vkResetQueryPool` — 1.2 mandatory host-side query-pool
-/// reset (vs the cmdbuf-side vkCmdResetQueryPool). Tier-1's
-/// query pool is itself a no-op (queries return NOT_READY);
-/// reset is a no-op.
+/// `vkResetQueryPool` — 1.2 host-side query-pool reset.
 #[no_mangle]
 pub unsafe extern "C" fn vkResetQueryPool(
-    _device: VkDevice, _query_pool: u64, _first_query: u32, _query_count: u32,
-) {}
+    device: VkDevice,
+    query_pool: u64,
+    first_query: u32,
+    query_count: u32,
+) {
+    if device.is_null() || query_pool == 0 || query_count == 0 {
+        return;
+    }
+    // SAFETY: `device` borrows a live AtriumDevice.
+    let caps = unsafe { device_extended_caps(device) };
+    if !caps.gpu_queries {
+        return;
+    }
+    // SAFETY: `device` borrows a live AtriumDevice.
+    let dev = unsafe { &*(device as *const AtriumDevice) };
+    let qp = dev
+        .query_pools
+        .lock()
+        .ok()
+        .and_then(|qps| qps.get(&query_pool).copied());
+    let Some(AtriumQueryPool {
+        id: Some(pool_id),
+        query_count: cap,
+        ..
+    }) = qp
+    else {
+        return;
+    };
+    if first_query.checked_add(query_count).is_none_or(|e| e > cap) {
+        return;
+    }
+    // SAFETY: `dev.instance` is null or borrows the live owning AtriumInstance.
+    if let Some(inst) = unsafe { dev.instance.as_ref() } {
+        if let Some(mut c) = inst.client.as_ref().and_then(|m| m.lock().ok()) {
+            let _ = c.reset_query_pool(pool_id, first_query, query_count);
+        }
+    }
+}
 
 // ── WSI device-group extras (VK_KHR_swapchain DG additions) ─────
 //
@@ -10662,28 +11499,92 @@ pub unsafe extern "C" fn vkGetSemaphoreCounterValue(
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdDrawIndirectCount(
-    command_buffer: VkCommandBuffer,
-    buffer:         u64,
-    offset:         u64,
-    _count_buffer:  u64,
-    _count_buffer_offset: u64,
-    max_draw_count: u32,
-    stride:         u32,
+    command_buffer:      VkCommandBuffer,
+    buffer:              u64,
+    offset:              u64,
+    count_buffer:        u64,
+    count_buffer_offset: u64,
+    max_draw_count:      u32,
+    stride:              u32,
 ) {
-    vkCmdDrawIndirect(command_buffer, buffer, offset, max_draw_count, stride)
+    // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
+    let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else {
+        return;
+    };
+    if cb.device.is_null() {
+        return;
+    }
+    // SAFETY: `cb.device` borrows the owning live AtriumDevice.
+    let caps = unsafe { device_extended_caps(cb.device.cast()) };
+    if !caps.draw_indirect_count {
+        // SAFETY: fallback preserves pre-Phase-6B static draw_count forwarding.
+        unsafe { vkCmdDrawIndirect(command_buffer, buffer, offset, max_draw_count, stride) };
+        return;
+    }
+    if buffer != 0 {
+        residency::push_unique_bounded(&mut cb.referenced_buffers, buffer);
+    }
+    if count_buffer != 0 {
+        residency::push_unique_bounded(&mut cb.referenced_buffers, count_buffer);
+    }
+    let buffer_id = resolve_buffer(cb, buffer).raw();
+    let count_buffer_id = resolve_buffer(cb, count_buffer).raw();
+    let _ = cb
+        .frame
+        .push_draw_indirect_count(aqueduct_gpu::DrawIndirectCountCmd {
+            buffer_id,
+            offset,
+            count_buffer_id,
+            count_offset: count_buffer_offset,
+            max_draw_count,
+            stride,
+        });
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdDrawIndexedIndirectCount(
-    command_buffer: VkCommandBuffer,
-    buffer:         u64,
-    offset:         u64,
-    _count_buffer:  u64,
-    _count_buffer_offset: u64,
-    max_draw_count: u32,
-    stride:         u32,
+    command_buffer:      VkCommandBuffer,
+    buffer:              u64,
+    offset:              u64,
+    count_buffer:        u64,
+    count_buffer_offset: u64,
+    max_draw_count:      u32,
+    stride:              u32,
 ) {
-    vkCmdDrawIndexedIndirect(command_buffer, buffer, offset, max_draw_count, stride)
+    // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
+    let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else {
+        return;
+    };
+    if cb.device.is_null() {
+        return;
+    }
+    // SAFETY: `cb.device` borrows the owning live AtriumDevice.
+    let caps = unsafe { device_extended_caps(cb.device.cast()) };
+    if !caps.draw_indirect_count {
+        // SAFETY: fallback preserves pre-Phase-6B static draw_count forwarding.
+        unsafe {
+            vkCmdDrawIndexedIndirect(command_buffer, buffer, offset, max_draw_count, stride);
+        }
+        return;
+    }
+    if buffer != 0 {
+        residency::push_unique_bounded(&mut cb.referenced_buffers, buffer);
+    }
+    if count_buffer != 0 {
+        residency::push_unique_bounded(&mut cb.referenced_buffers, count_buffer);
+    }
+    let buffer_id = resolve_buffer(cb, buffer).raw();
+    let count_buffer_id = resolve_buffer(cb, count_buffer).raw();
+    let _ = cb
+        .frame
+        .push_draw_indexed_indirect_count(aqueduct_gpu::DrawIndexedIndirectCountCmd {
+            buffer_id,
+            offset,
+            count_buffer_id,
+            count_offset: count_buffer_offset,
+            max_draw_count,
+            stride,
+        });
 }
 
 /// `vkCmdCopyBuffer2` — Vulkan 1.3 / `VK_KHR_copy_commands2` buffer copy.
@@ -12326,6 +13227,9 @@ pub unsafe extern "C" fn vkCreateInstance(
         buffer_device_address: false,
         ray_query: false,
         ray_tracing_pipeline: false,
+        descriptor_indexing: false,
+        gpu_queries: false,
+        draw_indirect_count: false,
         devices: Vec::new(),
     });
     let inst_ptr: *mut AtriumInstance = &mut *inst;
@@ -12350,6 +13254,9 @@ pub unsafe extern "C" fn vkCreateInstance(
         inst.buffer_device_address = client.buffer_device_address();
         inst.ray_query = client.ray_query();
         inst.ray_tracing_pipeline = client.ray_tracing_pipeline();
+        inst.descriptor_indexing = client.descriptor_indexing();
+        inst.gpu_queries = client.gpu_queries();
+        inst.draw_indirect_count = client.draw_indirect_count();
         inst.client = Some(std::sync::Mutex::new(client));
         inst.devices.push(Box::into_raw(pd));
     }
@@ -13479,6 +14386,9 @@ mod tests {
             buffer_device_address: false,
             ray_query: false,
             ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -13545,6 +14455,9 @@ mod tests {
             buffer_device_address: false,
             ray_query: false,
             ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
             devices: Vec::new(),
         };
         let headless_pd = AtriumPhysicalDevice {
@@ -13762,6 +14675,9 @@ mod tests {
             buffer_device_address: false,
             ray_query: false,
             ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -14518,6 +15434,9 @@ mod tests {
             buffer_device_address: false,
             ray_query: false,
             ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
             devices: Vec::new(),
         };
         let headless_pd = AtriumPhysicalDevice {
@@ -14547,6 +15466,9 @@ mod tests {
             buffer_device_address: false,
             ray_query: false,
             ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
             devices: Vec::new(),
         };
         let present_pd = AtriumPhysicalDevice {
@@ -14588,6 +15510,9 @@ mod tests {
             buffer_device_address: false,
             ray_query: false,
             ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
             devices: Vec::new(),
         };
         let present_pd = AtriumPhysicalDevice {
@@ -14609,6 +15534,9 @@ mod tests {
             buffer_device_address: false,
             ray_query: false,
             ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
             devices: Vec::new(),
         };
         let headless_pd = AtriumPhysicalDevice {
@@ -14713,6 +15641,9 @@ mod tests {
             buffer_device_address: false,
             ray_query: false,
             ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
             devices: Vec::new(),
         };
         let present_pd = AtriumPhysicalDevice {
@@ -14734,6 +15665,9 @@ mod tests {
             buffer_device_address: false,
             ray_query: false,
             ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
             devices: Vec::new(),
         };
         let headless_pd = AtriumPhysicalDevice {
@@ -14778,6 +15712,9 @@ mod tests {
             buffer_device_address: false,
             ray_query: false,
             ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
             devices: Vec::new(),
         };
         let amd_pd = AtriumPhysicalDevice {
@@ -14883,7 +15820,7 @@ mod tests {
         // SAFETY: amd_phys and f2 chain are valid writable structs.
         unsafe { vkGetPhysicalDeviceFeatures2(amd_phys, (&mut f2 as *mut vk::PhysicalDeviceFeatures2).cast::<c_void>()); }
         assert!(!any_core_feature_enabled(&f2.features, InstanceExtendedCaps::default()));
-        assert!(!any_vulkan11_feature_enabled(&f11));
+        assert!(!any_vulkan11_feature_enabled(&f11, InstanceExtendedCaps::default()));
         assert!(!any_vulkan12_feature_enabled(&f12, InstanceExtendedCaps::default()));
         assert!(!any_vulkan13_feature_enabled(&f13, InstanceExtendedCaps::default()));
         assert_eq!(f11.p_next, (&mut f12 as *mut vk::PhysicalDeviceVulkan12Features).cast::<c_void>());
@@ -14919,6 +15856,9 @@ mod tests {
             buffer_device_address: false,
             ray_query: false,
             ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -15063,6 +16003,9 @@ mod tests {
             buffer_device_address: false,
             ray_query: false,
             ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
             devices: Vec::new(),
         };
         let rdna4_pd = AtriumPhysicalDevice {
@@ -15144,6 +16087,9 @@ mod tests {
             buffer_device_address: false,
             ray_query: false,
             ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
             devices: Vec::new(),
         };
         let compute_pd = AtriumPhysicalDevice {
@@ -16032,6 +16978,9 @@ mod tests {
             buffer_device_address: true,
             ray_query: true,
             ray_tracing_pipeline: true,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
             devices: Vec::new(),
         };
         let rt_pd = AtriumPhysicalDevice {
@@ -16206,6 +17155,9 @@ mod tests {
             buffer_device_address: true,
             ray_query: true,
             ray_tracing_pipeline: true,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -16674,6 +17626,9 @@ mod tests {
             buffer_device_address: true,
             ray_query: true,
             ray_tracing_pipeline: true,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -16765,6 +17720,9 @@ mod tests {
             buffer_device_address: false,
             ray_query: false,
             ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
             devices: Vec::new(),
         };
         let uncap_pd = AtriumPhysicalDevice {
@@ -16864,6 +17822,9 @@ mod tests {
             buffer_device_address: true,
             ray_query: true,
             ray_tracing_pipeline: true,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
             devices: Vec::new(),
         };
         let cap_pd = AtriumPhysicalDevice {
@@ -17479,6 +18440,9 @@ mod tests {
             buffer_device_address: (caps & HandshakeResponse::CAPS_BUFFER_DEVICE_ADDRESS) != 0,
             ray_query: (caps & HandshakeResponse::CAPS_RAY_QUERY) != 0,
             ray_tracing_pipeline: (caps & HandshakeResponse::CAPS_RAY_TRACING_PIPELINE) != 0,
+            descriptor_indexing: (caps & HandshakeResponse::CAPS_DESCRIPTOR_INDEXING) != 0,
+            gpu_queries: (caps & HandshakeResponse::CAPS_GPU_QUERIES) != 0,
+            draw_indirect_count: (caps & HandshakeResponse::CAPS_DRAW_INDIRECT_COUNT) != 0,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -17911,6 +18875,9 @@ mod tests {
             buffer_device_address: false,
             ray_query: false,
             ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -18152,5 +19119,824 @@ mod tests {
         assert_eq!(rec.destroyed_pipelines, rec.created_pipelines, "rolled-back pipeline 0 must be destroyed on daemon");
         assert_eq!(rec.destroyed_views.len(), 2, "explicit vkDestroyImageView + vkDestroyDevice drain must destroy both views");
         assert_eq!(rec.destroyed_samplers.len(), 2, "vkDestroySampler + vkDestroyDevice drain must destroy both samplers");
+    }
+
+    #[test]
+    fn phase6b_icd_to_session_wire_roundtrip_in_process() {
+        use aqueduct::Connection;
+        use aqueduct_gpu::backends::{BackendId, GpuVendor};
+        use aqueduct_gpu::frame::FrameDecoder;
+        use aqueduct_gpu::opcodes::FrameOp;
+        use aqueduct_gpu::payloads::{
+            ClientKind, HandshakeResponse, QueryPoolResultsResponse, QueryType,
+        };
+        use aqueduct_gpu::{
+            BindDescriptorArrayCmd, CopyQueryPoolResultsCmd, DrawIndexedIndirectCountCmd,
+            DrawIndirectCountCmd, EndQueryCmd, ResetQueryPoolCmd, ResourceId, WriteTimestampCmd,
+        };
+        use aqueduct_gpu_client::GpuClient;
+        use aqueduct_gpu_host::{Backend, Session};
+        use ash::vk;
+        use std::os::unix::net::UnixStream;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        #[derive(Default)]
+        struct Phase6bOps {
+            query_pools: std::collections::HashMap<ResourceId, (QueryType, Vec<u64>, Vec<bool>)>,
+            destroyed_query_pools: Vec<ResourceId>,
+            reset_calls: Vec<(ResourceId, u32, u32)>,
+            frame_ops: Vec<(FrameOp, Vec<u8>)>,
+        }
+
+        struct MockPhase6bBackend {
+            ops: Arc<Mutex<Phase6bOps>>,
+            extra_caps: u64,
+        }
+
+        impl Backend for MockPhase6bBackend {
+            fn identity(&self) -> BackendId {
+                BackendId::new(GpuVendor::Amd, 0x4609)
+            }
+            fn caps(&self) -> u64 {
+                HandshakeResponse::CAPS_COMPUTE
+                    | HandshakeResponse::CAPS_CHECKED_COMPUTE
+                    | HandshakeResponse::CAPS_FULL_GRAPHICS
+                    | HandshakeResponse::CAPS_CHECKED_GRAPHICS
+                    | HandshakeResponse::CAPS_BUFFER_DEVICE_ADDRESS
+                    | self.extra_caps
+            }
+            fn max_frame_bytes(&self) -> u32 {
+                4 * 1024 * 1024
+            }
+            fn max_fences_inflight(&self) -> u32 {
+                32
+            }
+            fn allocate_memory(&self, _: u64, _: u8) -> [u8; 32] {
+                [0x5B; 32]
+            }
+            fn create_query_pool(
+                &self,
+                pool_id: ResourceId,
+                query_type: QueryType,
+                query_count: u32,
+            ) -> Result<(), String> {
+                self.ops.lock().unwrap().query_pools.insert(
+                    pool_id,
+                    (query_type, vec![0; query_count as usize], vec![false; query_count as usize]),
+                );
+                Ok(())
+            }
+            fn destroy_query_pool(&self, pool_id: ResourceId) {
+                let mut g = self.ops.lock().unwrap();
+                g.query_pools.remove(&pool_id);
+                g.destroyed_query_pools.push(pool_id);
+            }
+            fn reset_query_pool(
+                &self,
+                pool_id: ResourceId,
+                first_query: u32,
+                query_count: u32,
+            ) -> Result<(), String> {
+                let mut g = self.ops.lock().unwrap();
+                g.reset_calls.push((pool_id, first_query, query_count));
+                if let Some((_, vals, written)) = g.query_pools.get_mut(&pool_id) {
+                    for q in first_query as usize..(first_query + query_count) as usize {
+                        vals[q] = 0;
+                        written[q] = false;
+                    }
+                }
+                Ok(())
+            }
+            fn get_query_pool_results(
+                &self,
+                pool_id: ResourceId,
+                first_query: u32,
+                query_count: u32,
+                _flags: u32,
+            ) -> Result<QueryPoolResultsResponse, String> {
+                let g = self.ops.lock().unwrap();
+                let (_, vals, written) = g.query_pools.get(&pool_id).ok_or("unknown qp")?;
+                let mut ready = true;
+                let mut out_v = Vec::new();
+                let mut out_a = Vec::new();
+                for q in first_query as usize..(first_query + query_count) as usize {
+                    if written[q] {
+                        out_v.push(vals[q]);
+                        out_a.push(1);
+                    } else {
+                        ready = false;
+                        out_v.push(0);
+                        out_a.push(0);
+                    }
+                }
+                Ok(QueryPoolResultsResponse {
+                    ready,
+                    values: out_v,
+                    availability: out_a,
+                })
+            }
+            fn submit_frame(&self, _: ResourceId, _: u64, frame_buf: &[u8]) -> bool {
+                let mut dec = FrameDecoder::new(frame_buf);
+                let mut g = self.ops.lock().unwrap();
+                while let Ok(Some((op, body))) = dec.next() {
+                    match op {
+                        FrameOp::ResetQueryPool => {
+                            if let Ok(cmd) = ResetQueryPoolCmd::from_bytes(body) {
+                                if let Some((_, vals, written)) =
+                                    g.query_pools.get_mut(&ResourceId(cmd.pool_id))
+                                {
+                                    for q in cmd.first_query as usize
+                                        ..(cmd.first_query + cmd.query_count) as usize
+                                    {
+                                        vals[q] = 0;
+                                        written[q] = false;
+                                    }
+                                }
+                            }
+                        }
+                        FrameOp::WriteTimestamp => {
+                            if let Ok(cmd) = WriteTimestampCmd::from_bytes(body) {
+                                if let Some((QueryType::Timestamp, vals, written)) =
+                                    g.query_pools.get_mut(&ResourceId(cmd.pool_id))
+                                {
+                                    vals[cmd.query as usize] = 5000 + u64::from(cmd.query) * 700;
+                                    written[cmd.query as usize] = true;
+                                }
+                            }
+                        }
+                        FrameOp::EndQuery => {
+                            if let Ok(cmd) = EndQueryCmd::from_bytes(body) {
+                                if let Some((QueryType::Occlusion, vals, written)) =
+                                    g.query_pools.get_mut(&ResourceId(cmd.pool_id))
+                                {
+                                    vals[cmd.query as usize] = 256;
+                                    written[cmd.query as usize] = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    g.frame_ops.push((op, body.to_vec()));
+                }
+                true
+            }
+        }
+
+        let (a, b) = UnixStream::pair().unwrap();
+        let ops = Arc::new(Mutex::new(Phase6bOps::default()));
+        let backend = Arc::new(MockPhase6bBackend {
+            ops: Arc::clone(&ops),
+            extra_caps: HandshakeResponse::CAPS_DESCRIPTOR_INDEXING
+                | HandshakeResponse::CAPS_GPU_QUERIES
+                | HandshakeResponse::CAPS_DRAW_INDIRECT_COUNT,
+        });
+        let server = thread::spawn(move || {
+            let conn = Connection::wrap(b).unwrap();
+            Session::new(conn, backend).run()
+        });
+
+        let mut client = GpuClient::new(Connection::wrap(a).unwrap());
+        let caps = client.handshake(ClientKind::VulkanIcd).unwrap().caps;
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: Some(std::sync::Mutex::new(client)),
+            checked_compute: (caps & HandshakeResponse::CAPS_CHECKED_COMPUTE) != 0,
+            checked_graphics: (caps & HandshakeResponse::CAPS_CHECKED_GRAPHICS) != 0,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: (caps & HandshakeResponse::CAPS_FULL_GRAPHICS) != 0,
+            buffer_device_address: (caps & HandshakeResponse::CAPS_BUFFER_DEVICE_ADDRESS) != 0,
+            ray_query: false,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: (caps & HandshakeResponse::CAPS_DESCRIPTOR_INDEXING) != 0,
+            gpu_queries: (caps & HandshakeResponse::CAPS_GPU_QUERIES) != 0,
+            draw_indirect_count: (caps & HandshakeResponse::CAPS_DRAW_INDIRECT_COUNT) != 0,
+            devices: Vec::new(),
+        };
+        let pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let phys: VkPhysicalDevice = (&pd as *const AtriumPhysicalDevice).cast_mut().cast();
+
+        // Limits, queue family, properties2, features2 checks.
+        let mut props = vk::PhysicalDeviceProperties::default();
+        // SAFETY: valid `phys` and `props`.
+        unsafe { vkGetPhysicalDeviceProperties(phys, &mut props) };
+        assert_eq!(props.limits.timestamp_compute_and_graphics, vk::TRUE);
+        assert_eq!(props.limits.timestamp_period, 10.0);
+
+        let mut qf_cnt = 1u32;
+        let mut qfp = vk::QueueFamilyProperties::default();
+        // SAFETY: valid `phys`, `qf_cnt`, `qfp`.
+        unsafe { vkGetPhysicalDeviceQueueFamilyProperties(phys, &mut qf_cnt, &mut qfp) };
+        assert_eq!(qfp.timestamp_valid_bits, 64);
+
+        let mut di_props = vk::PhysicalDeviceDescriptorIndexingProperties::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut di_props);
+        // SAFETY: valid `phys` and `props2`.
+        unsafe { vkGetPhysicalDeviceProperties2(phys, (&mut props2 as *mut vk::PhysicalDeviceProperties2).cast()) };
+        assert_eq!(di_props.shader_storage_buffer_array_non_uniform_indexing_native, vk::TRUE);
+        assert_eq!(di_props.max_descriptor_set_update_after_bind_sampled_images, 1024);
+
+        let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut v11).push_next(&mut v12);
+        // SAFETY: valid `phys` and `f2`.
+        unsafe { vkGetPhysicalDeviceFeatures2(phys, (&mut f2 as *mut vk::PhysicalDeviceFeatures2).cast()) };
+        assert_eq!(v11.shader_draw_parameters, vk::TRUE);
+        assert_eq!(v12.draw_indirect_count, vk::TRUE);
+        assert_eq!(v12.host_query_reset, vk::TRUE);
+        assert_eq!(v12.descriptor_indexing, vk::TRUE);
+        assert_eq!(v12.runtime_descriptor_array, vk::TRUE);
+
+        let q_prio = 1.0f32;
+        let qci = vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(0)
+            .queue_priorities(std::slice::from_ref(&q_prio));
+        let ext_names = [c"VK_EXT_descriptor_indexing".as_ptr()];
+        let mut en_v11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
+        let mut en_v12 = vk::PhysicalDeviceVulkan12Features::default()
+            .draw_indirect_count(true)
+            .host_query_reset(true)
+            .descriptor_indexing(true)
+            .shader_storage_buffer_array_non_uniform_indexing(true)
+            .descriptor_binding_partially_bound(true)
+            .descriptor_binding_variable_descriptor_count(true)
+            .runtime_descriptor_array(true)
+            .scalar_block_layout(true)
+            .uniform_buffer_standard_layout(true);
+        let dci = vk::DeviceCreateInfo::default()
+            .queue_create_infos(std::slice::from_ref(&qci))
+            .enabled_extension_names(&ext_names)
+            .push_next(&mut en_v11)
+            .push_next(&mut en_v12);
+        let mut dev: VkDevice = std::ptr::null_mut();
+        // SAFETY: valid device create info.
+        assert_eq!(unsafe { vkCreateDevice(phys, (&dci as *const vk::DeviceCreateInfo).cast(), std::ptr::null(), &mut dev) }, VK_SUCCESS);
+
+        let mut q: VkQueue = std::ptr::null_mut();
+        // SAFETY: valid queue 0,0.
+        unsafe { vkGetDeviceQueue(dev, 0, 0, &mut q) };
+
+        let mut mem: u64 = 0;
+        let mem_ai = vk::MemoryAllocateInfo::default().allocation_size(4096).memory_type_index(0);
+        // SAFETY: valid memory alloc.
+        assert_eq!(unsafe { vkAllocateMemory(dev, (&mem_ai as *const vk::MemoryAllocateInfo).cast(), std::ptr::null(), &mut mem) }, VK_SUCCESS);
+        let mut buf: u64 = 0;
+        let buf_ci = vk::BufferCreateInfo::default()
+            .size(4096)
+            .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::TRANSFER_DST);
+        // SAFETY: valid buffer create and bind.
+        unsafe {
+            assert_eq!(vkCreateBuffer(dev, (&buf_ci as *const vk::BufferCreateInfo).cast(), std::ptr::null(), &mut buf), VK_SUCCESS);
+            assert_eq!(vkBindBufferMemory(dev, buf, mem, 0), VK_SUCCESS);
+        }
+
+        // Binding flags + variable descriptor count + sparse array update.
+        let bf = [vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT];
+        let mut bf_ci = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&bf);
+        let dsl_b = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(8).stage_flags(vk::ShaderStageFlags::COMPUTE)];
+        let dsl_ci = vk::DescriptorSetLayoutCreateInfo::default().bindings(&dsl_b).push_next(&mut bf_ci);
+        let mut dsl: u64 = 0;
+        let mut pl: u64 = 0;
+        let mut dp: u64 = 0;
+        let mut ds: u64 = 0;
+        // SAFETY: valid descriptor objects.
+        unsafe {
+            assert_eq!(vkCreateDescriptorSetLayout(dev, (&dsl_ci as *const vk::DescriptorSetLayoutCreateInfo).cast(), std::ptr::null(), &mut dsl), VK_SUCCESS);
+            let pl_ci = vk::PipelineLayoutCreateInfo::default().set_layouts(std::slice::from_ref(std::mem::transmute(&dsl)));
+            assert_eq!(vkCreatePipelineLayout(dev, (&pl_ci as *const vk::PipelineLayoutCreateInfo).cast(), std::ptr::null(), &mut pl), VK_SUCCESS);
+            let psizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 16 }];
+            let dp_ci = vk::DescriptorPoolCreateInfo::default().max_sets(2).pool_sizes(&psizes);
+            assert_eq!(vkCreateDescriptorPool(dev, (&dp_ci as *const vk::DescriptorPoolCreateInfo).cast(), std::ptr::null(), &mut dp), VK_SUCCESS);
+            let vc = [4u32];
+            let mut vdc = vk::DescriptorSetVariableDescriptorCountAllocateInfo::default().descriptor_counts(&vc);
+            let ds_ai = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(vk::Handle::from_raw(dp))
+                .set_layouts(std::slice::from_ref(std::mem::transmute(&dsl)))
+                .push_next(&mut vdc);
+            assert_eq!(vkAllocateDescriptorSets(dev, (&ds_ai as *const vk::DescriptorSetAllocateInfo).cast(), &mut ds), VK_SUCCESS);
+            let bi0 = [vk::DescriptorBufferInfo::default().buffer(vk::Handle::from_raw(buf)).offset(0).range(64)];
+            let bi23 = [
+                vk::DescriptorBufferInfo::default().buffer(vk::Handle::from_raw(buf)).offset(64).range(64),
+                vk::DescriptorBufferInfo::default().buffer(vk::Handle::from_raw(buf)).offset(128).range(64),
+            ];
+            let writes = [
+                vk::WriteDescriptorSet::default().dst_set(vk::Handle::from_raw(ds)).dst_binding(0).dst_array_element(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&bi0),
+                vk::WriteDescriptorSet::default().dst_set(vk::Handle::from_raw(ds)).dst_binding(0).dst_array_element(2).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&bi23),
+            ];
+            vkUpdateDescriptorSets(dev, 2, writes.as_ptr().cast(), 0, std::ptr::null());
+        }
+
+        // Create timestamp and occlusion query pools.
+        let mut ts_qp: u64 = 0;
+        let mut occ_qp: u64 = 0;
+        let ts_ci = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2);
+        let occ_ci = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::OCCLUSION).query_count(2);
+        // SAFETY: valid query pool create infos.
+        unsafe {
+            assert_eq!(vkCreateQueryPool(dev, (&ts_ci as *const vk::QueryPoolCreateInfo).cast(), std::ptr::null(), &mut ts_qp), VK_SUCCESS);
+            assert_eq!(vkCreateQueryPool(dev, (&occ_ci as *const vk::QueryPoolCreateInfo).cast(), std::ptr::null(), &mut occ_qp), VK_SUCCESS);
+        }
+
+        let mut cp: u64 = 0;
+        let mut cb: VkCommandBuffer = std::ptr::null_mut();
+        // SAFETY: valid command pool/buffer recording + submit.
+        unsafe {
+            assert_eq!(vkCreateCommandPool(dev, std::ptr::null(), std::ptr::null(), &mut cp), VK_SUCCESS);
+            let cb_ai = vk::CommandBufferAllocateInfo::default().command_pool(vk::Handle::from_raw(cp)).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1);
+            assert_eq!(vkAllocateCommandBuffers(dev, (&cb_ai as *const vk::CommandBufferAllocateInfo).cast(), &mut cb), VK_SUCCESS);
+            assert_eq!(vkBeginCommandBuffer(cb, std::ptr::null()), VK_SUCCESS);
+            vkCmdResetQueryPool(cb, ts_qp, 0, 2);
+            vkCmdResetQueryPool(cb, occ_qp, 0, 2);
+            vkCmdBindDescriptorSets(cb, 1, pl, 0, 1, &ds, 0, std::ptr::null());
+            vkCmdWriteTimestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE.as_raw(), ts_qp, 0);
+            vkCmdBeginQuery(cb, occ_qp, 0, 1);
+            vkCmdDrawIndirectCount(cb, buf, 0, buf, 256, 4, 16);
+            vkCmdDrawIndexedIndirectCount(cb, buf, 64, buf, 256, 4, 20);
+            vkCmdEndQuery(cb, occ_qp, 0);
+            vkCmdWriteTimestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS.as_raw(), ts_qp, 1);
+            vkCmdCopyQueryPoolResults(cb, occ_qp, 0, 1, buf, 512, 16, 1 | 4);
+            assert_eq!(vkEndCommandBuffer(cb), VK_SUCCESS);
+            let si = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(std::mem::transmute(&cb)));
+            assert_eq!(vkQueueSubmit(q, 1, (&si as *const vk::SubmitInfo).cast(), std::ptr::null_mut()), VK_SUCCESS);
+        }
+
+        let mut ts_out = [0u64; 4];
+        // SAFETY: `ts_out` holds 32 bytes for 2 x (u64 + u64 avail).
+        let res = unsafe {
+            vkGetQueryPoolResults(dev, ts_qp, 0, 2, std::mem::size_of_val(&ts_out), ts_out.as_mut_ptr().cast(), 16, 1 | 2 | 4)
+        };
+        assert_eq!(res, VK_SUCCESS);
+        assert_eq!(ts_out, [5000, 1, 5700, 1]);
+
+        let mut occ_out = [0u64; 4];
+        // SAFETY: `occ_out` holds 32 bytes; query 1 not written -> VK_NOT_READY.
+        let occ_res = unsafe {
+            vkGetQueryPoolResults(dev, occ_qp, 0, 2, std::mem::size_of_val(&occ_out), occ_out.as_mut_ptr().cast(), 16, 1 | 4)
+        };
+        assert_eq!(occ_res, VK_NOT_READY);
+        assert_eq!(occ_out, [256, 1, 0, 0]);
+
+        // Host reset clears timestamps back to NOT_READY.
+        // SAFETY: valid device and `ts_qp`.
+        unsafe { vkResetQueryPool(dev, ts_qp, 0, 2) };
+        let mut ts_after = [0u64; 2];
+        // SAFETY: valid output buffer.
+        assert_eq!(
+            unsafe { vkGetQueryPoolResults(dev, ts_qp, 0, 2, 16, ts_after.as_mut_ptr().cast(), 8, 1) },
+            VK_NOT_READY
+        );
+
+        // Let vkDestroyDevice drain one pool and explicitly destroy the other.
+        // SAFETY: valid handles.
+        unsafe {
+            vkDestroyQueryPool(dev, ts_qp, std::ptr::null());
+            vkDestroyCommandPool(dev, cp, std::ptr::null());
+            vkDestroyBuffer(dev, buf, std::ptr::null());
+            vkFreeMemory(dev, mem, std::ptr::null());
+            vkDestroyDevice(dev, std::ptr::null());
+        }
+        drop(inst);
+        server.join().unwrap().unwrap();
+
+        let rec = ops.lock().unwrap();
+        let arr_cmds: Vec<BindDescriptorArrayCmd> = rec
+            .frame_ops
+            .iter()
+            .filter(|(op, _)| *op == FrameOp::BindDescriptorArray)
+            .map(|(_, b)| BindDescriptorArrayCmd::from_bytes(b).unwrap())
+            .collect();
+        assert_eq!(arr_cmds.len(), 2);
+        assert_eq!(arr_cmds[0].first_array_element, 0);
+        assert_eq!(arr_cmds[0].entries.len(), 1);
+        assert_eq!(arr_cmds[1].first_array_element, 2);
+        assert_eq!(arr_cmds[1].entries.len(), 2);
+        assert_eq!(arr_cmds[1].entries[0].offset, 64);
+        assert_eq!(arr_cmds[1].entries[1].offset, 128);
+
+        assert_eq!(rec.frame_ops.iter().filter(|(op, _)| *op == FrameOp::DrawIndirectCount).count(), 1);
+        assert_eq!(rec.frame_ops.iter().filter(|(op, _)| *op == FrameOp::DrawIndexedIndirectCount).count(), 1);
+        assert_eq!(rec.frame_ops.iter().filter(|(op, _)| *op == FrameOp::CopyQueryPoolResults).count(), 1);
+        let dic = DrawIndirectCountCmd::from_bytes(&rec.frame_ops.iter().find(|(op, _)| *op == FrameOp::DrawIndirectCount).unwrap().1).unwrap();
+        assert_eq!((dic.count_offset, dic.max_draw_count, dic.stride), (256, 4, 16));
+        let diic = DrawIndexedIndirectCountCmd::from_bytes(&rec.frame_ops.iter().find(|(op, _)| *op == FrameOp::DrawIndexedIndirectCount).unwrap().1).unwrap();
+        assert_eq!((diic.offset, diic.count_offset, diic.stride), (64, 256, 20));
+        let copy = CopyQueryPoolResultsCmd::from_bytes(&rec.frame_ops.iter().find(|(op, _)| *op == FrameOp::CopyQueryPoolResults).unwrap().1).unwrap();
+        assert_eq!((copy.dst_offset, copy.stride, copy.flags), (512, 16, 1 | 4));
+        assert_eq!(rec.reset_calls.len(), 1);
+        assert_eq!(rec.destroyed_query_pools.len(), 2);
+        assert!(rec.query_pools.is_empty());
+    }
+
+    #[test]
+    fn unaligned_ffi_and_validation_regressions() {
+        use aqueduct::Connection;
+        use aqueduct_gpu::payloads::{ClientKind, HandshakeResponse, QueryType};
+        use aqueduct_gpu::{BackendId, GpuVendor, ResourceId};
+        use aqueduct_gpu_client::GpuClient;
+        use aqueduct_gpu_host::{Backend, Session};
+        use ash::vk;
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use std::thread;
+
+        struct UnalignedTestBackend;
+        impl Backend for UnalignedTestBackend {
+            fn identity(&self) -> BackendId {
+                BackendId::new(GpuVendor::Amd, 0x4609)
+            }
+            fn caps(&self) -> u64 {
+                HandshakeResponse::CAPS_COMPUTE
+                    | HandshakeResponse::CAPS_CHECKED_COMPUTE
+                    | HandshakeResponse::CAPS_FULL_GRAPHICS
+                    | HandshakeResponse::CAPS_CHECKED_GRAPHICS
+                    | HandshakeResponse::CAPS_DESCRIPTOR_INDEXING
+                    | HandshakeResponse::CAPS_GPU_QUERIES
+                    | HandshakeResponse::CAPS_DRAW_INDIRECT_COUNT
+            }
+            fn max_frame_bytes(&self) -> u32 {
+                1024 * 1024
+            }
+            fn max_fences_inflight(&self) -> u32 {
+                16
+            }
+            fn allocate_memory(&self, _: u64, _: u8) -> [u8; 32] {
+                [0x5B; 32]
+            }
+            fn create_query_pool(&self, _: ResourceId, _: QueryType, _: u32) -> Result<(), String> {
+                Ok(())
+            }
+            fn submit_frame(&self, _: ResourceId, _: u64, _: &[u8]) -> bool {
+                true
+            }
+        }
+
+        fn alloc_4b<T>(val: &T) -> (Vec<u32>, *mut c_void) {
+            let words = std::mem::size_of::<T>().div_ceil(4) + 4;
+            let mut buf = vec![0u32; words];
+            // SAFETY: buf has at least `words` u32 elements; picking index 0 or 1 yields addr % 8 == 4.
+            let idx = if (buf.as_ptr() as usize) % 8 == 4 { 0 } else { 1 };
+            // SAFETY: buf[idx..] has at least size_of::<T>() bytes.
+            let ptr = unsafe { buf.as_mut_ptr().add(idx) };
+            assert_eq!((ptr as usize) % 8, 4);
+            // SAFETY: non-overlapping copy into caller-sized buffer.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (val as *const T).cast::<u8>(),
+                    ptr.cast::<u8>(),
+                    std::mem::size_of::<T>(),
+                );
+            }
+            (buf, ptr.cast())
+        }
+
+        fn alloc_4b_u32_slice(vals: &[u32]) -> (Vec<u32>, *const u32) {
+            let mut buf = vec![0u32; vals.len() + 2];
+            let idx = if (buf.as_ptr() as usize) % 8 == 4 { 0 } else { 1 };
+            buf[idx..idx + vals.len()].copy_from_slice(vals);
+            // SAFETY: idx < buf.len().
+            let ptr = unsafe { buf.as_ptr().add(idx) };
+            assert_eq!((ptr as usize) % 8, 4);
+            (buf, ptr)
+        }
+
+        fn alloc_4b_u64_out(count: usize) -> (Vec<u32>, *mut u64) {
+            let mut buf = vec![0u32; count * 2 + 2];
+            let idx = if (buf.as_ptr() as usize) % 8 == 4 { 0 } else { 1 };
+            // SAFETY: buf[idx..] has count * 8 bytes.
+            let ptr = unsafe { buf.as_mut_ptr().add(idx) };
+            assert_eq!((ptr as usize) % 8, 4);
+            (buf, ptr.cast())
+        }
+
+        let (a, b) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let conn = Connection::wrap(b).unwrap();
+            Session::new(conn, Arc::new(UnalignedTestBackend)).run()
+        });
+        let mut client = GpuClient::new(Connection::wrap(a).unwrap());
+        let caps = client.handshake(ClientKind::VulkanIcd).unwrap().caps;
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: Some(std::sync::Mutex::new(client)),
+            checked_compute: true,
+            checked_graphics: true,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: false,
+            ray_query: false,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: (caps & HandshakeResponse::CAPS_DESCRIPTOR_INDEXING) != 0,
+            gpu_queries: (caps & HandshakeResponse::CAPS_GPU_QUERIES) != 0,
+            draw_indirect_count: (caps & HandshakeResponse::CAPS_DRAW_INDIRECT_COUNT) != 0,
+            devices: Vec::new(),
+        };
+        let pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let phys: VkPhysicalDevice = (&pd as *const AtriumPhysicalDevice).cast_mut().cast();
+
+        // 1. 4-byte-aligned pNext nodes for Properties2, Features2, and CreateDevice.
+        let (_di_prop_buf, di_prop_ptr) =
+            alloc_4b(&vk::PhysicalDeviceDescriptorIndexingProperties::default());
+        let mut props2 = vk::PhysicalDeviceProperties2::default();
+        props2.p_next = di_prop_ptr;
+        // SAFETY: valid phys and 4-byte-aligned pNext node.
+        unsafe {
+            vkGetPhysicalDeviceProperties2(
+                phys,
+                (&mut props2 as *mut vk::PhysicalDeviceProperties2).cast(),
+            );
+        }
+        // SAFETY: reading back 4-byte-aligned output struct.
+        let read_di_prop = unsafe {
+            std::ptr::read_unaligned(
+                di_prop_ptr as *const vk::PhysicalDeviceDescriptorIndexingProperties,
+            )
+        };
+        assert_eq!(read_di_prop.max_update_after_bind_descriptors_in_all_pools, 1024);
+
+        let (_sbl_buf, sbl_ptr) = alloc_4b(&vk::PhysicalDeviceScalarBlockLayoutFeatures::default());
+        let (_sdp_buf, sdp_ptr) = alloc_4b(&{
+            let mut s = vk::PhysicalDeviceShaderDrawParametersFeatures::default();
+            s.p_next = sbl_ptr;
+            s
+        });
+        let (_hqr_buf, hqr_ptr) = alloc_4b(&{
+            let mut s = vk::PhysicalDeviceHostQueryResetFeatures::default();
+            s.p_next = sdp_ptr;
+            s
+        });
+        let (_dif_buf, dif_ptr) = alloc_4b(&{
+            let mut s = vk::PhysicalDeviceDescriptorIndexingFeatures::default();
+            s.p_next = hqr_ptr;
+            s
+        });
+        let mut f2 = vk::PhysicalDeviceFeatures2::default();
+        f2.p_next = dif_ptr;
+        // SAFETY: valid phys and chain of 4-byte-aligned feature nodes.
+        unsafe {
+            vkGetPhysicalDeviceFeatures2(
+                phys,
+                (&mut f2 as *mut vk::PhysicalDeviceFeatures2).cast(),
+            );
+        }
+        // SAFETY: unaligned readback of each populated node.
+        unsafe {
+            assert_eq!(
+                std::ptr::read_unaligned(dif_ptr as *const vk::PhysicalDeviceDescriptorIndexingFeatures)
+                    .runtime_descriptor_array,
+                vk::TRUE
+            );
+            assert_eq!(
+                std::ptr::read_unaligned(hqr_ptr as *const vk::PhysicalDeviceHostQueryResetFeatures)
+                    .host_query_reset,
+                vk::TRUE
+            );
+            assert_eq!(
+                std::ptr::read_unaligned(sdp_ptr as *const vk::PhysicalDeviceShaderDrawParametersFeatures)
+                    .shader_draw_parameters,
+                vk::TRUE
+            );
+            assert_eq!(
+                std::ptr::read_unaligned(sbl_ptr as *const vk::PhysicalDeviceScalarBlockLayoutFeatures)
+                    .scalar_block_layout,
+                vk::TRUE
+            );
+        }
+
+        let q_prio = 1.0f32;
+        let qci = vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(0)
+            .queue_priorities(std::slice::from_ref(&q_prio));
+        let mut dci = vk::DeviceCreateInfo::default().queue_create_infos(std::slice::from_ref(&qci));
+        dci.p_next = dif_ptr;
+        let (_dci_buf, dci_ptr) = alloc_4b(&dci);
+        let mut dev: VkDevice = std::ptr::null_mut();
+        // SAFETY: 4-byte-aligned DeviceCreateInfo and pNext chain.
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, dci_ptr, std::ptr::null(), &mut dev) },
+            VK_SUCCESS
+        );
+
+        // 2. 4-byte-aligned vkCreateDescriptorSetLayout + validation checks.
+        let (_flags_buf, flags_ptr) = alloc_4b_u32_slice(&[
+            (vk::DescriptorBindingFlags::PARTIALLY_BOUND
+                | vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT)
+                .as_raw(),
+        ]);
+        let mut bf_ci = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default();
+        bf_ci.binding_count = 1;
+        bf_ci.p_binding_flags = flags_ptr.cast();
+        let (_bf_buf, bf_ptr) = alloc_4b(&bf_ci);
+        let dsl_b = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(8)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)];
+        let mut dsl_ci = vk::DescriptorSetLayoutCreateInfo::default().bindings(&dsl_b);
+        dsl_ci.p_next = bf_ptr;
+        let (_dsl_ci_buf, dsl_ci_ptr) = alloc_4b(&dsl_ci);
+        let (dsl_out_buf, dsl_out_ptr) = alloc_4b_u64_out(1);
+        // SAFETY: all input/output buffers are deliberately 4-byte aligned.
+        assert_eq!(
+            unsafe { vkCreateDescriptorSetLayout(dev, dsl_ci_ptr, std::ptr::null(), dsl_out_ptr) },
+            VK_SUCCESS
+        );
+        // SAFETY: unaligned readback of created handle.
+        let dsl = unsafe { std::ptr::read_unaligned(dsl_out_ptr) };
+        assert_ne!(dsl, 0);
+        drop(dsl_out_buf);
+
+        // Reject UPDATE_UNUSED_WHILE_PENDING (0x2).
+        let (_bad_flags_buf, bad_flags_ptr) =
+            alloc_4b_u32_slice(&[vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING.as_raw()]);
+        let mut bad_bf = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default();
+        bad_bf.binding_count = 1;
+        bad_bf.p_binding_flags = bad_flags_ptr.cast();
+        let mut bad_dsl_ci = vk::DescriptorSetLayoutCreateInfo::default().bindings(&dsl_b);
+        bad_dsl_ci.p_next = (&bad_bf as *const vk::DescriptorSetLayoutBindingFlagsCreateInfo).cast();
+        let mut bad_dsl: u64 = 0;
+        // SAFETY: valid device and create info.
+        assert_eq!(
+            unsafe {
+                vkCreateDescriptorSetLayout(
+                    dev,
+                    (&bad_dsl_ci as *const vk::DescriptorSetLayoutCreateInfo).cast(),
+                    std::ptr::null(),
+                    &mut bad_dsl,
+                )
+            },
+            VK_ERROR_FEATURE_NOT_PRESENT
+        );
+
+        // Reject binding_count mismatch when bf.binding_count != 0.
+        let (_two_flags_buf, two_flags_ptr) = alloc_4b_u32_slice(&[0, 0]);
+        bad_bf.binding_count = 2;
+        bad_bf.p_binding_flags = two_flags_ptr.cast();
+        bad_dsl_ci.p_next = (&bad_bf as *const vk::DescriptorSetLayoutBindingFlagsCreateInfo).cast();
+        // SAFETY: valid device and mismatched binding_count create info.
+        assert_eq!(
+            unsafe {
+                vkCreateDescriptorSetLayout(
+                    dev,
+                    (&bad_dsl_ci as *const vk::DescriptorSetLayoutCreateInfo).cast(),
+                    std::ptr::null(),
+                    &mut bad_dsl,
+                )
+            },
+            VK_ERROR_INITIALIZATION_FAILED
+        );
+
+        // 3. 4-byte-aligned vkAllocateDescriptorSets.
+        let mut dpool: u64 = 0;
+        // SAFETY: valid device.
+        assert_eq!(
+            unsafe { vkCreateDescriptorPool(dev, std::ptr::null(), std::ptr::null(), &mut dpool) },
+            VK_SUCCESS
+        );
+        let (_vc_buf, vc_ptr) = alloc_4b_u32_slice(&[4]);
+        let mut vdc = vk::DescriptorSetVariableDescriptorCountAllocateInfo::default();
+        vdc.descriptor_set_count = 1;
+        vdc.p_descriptor_counts = vc_ptr;
+        let (_vdc_buf, vdc_ptr) = alloc_4b(&vdc);
+        let layouts = [vk::Handle::from_raw(dsl)];
+        let mut ds_ai = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(vk::Handle::from_raw(dpool))
+            .set_layouts(&layouts);
+        ds_ai.p_next = vdc_ptr;
+        let (_ds_ai_buf, ds_ai_ptr) = alloc_4b(&ds_ai);
+        let (ds_out_buf, ds_out_ptr) = alloc_4b_u64_out(1);
+        // SAFETY: all input/output buffers are deliberately 4-byte aligned.
+        assert_eq!(
+            unsafe { vkAllocateDescriptorSets(dev, ds_ai_ptr, ds_out_ptr) },
+            VK_SUCCESS
+        );
+        // SAFETY: unaligned readback of allocated set handle.
+        let ds_src = unsafe { std::ptr::read_unaligned(ds_out_ptr) };
+        assert_ne!(ds_src, 0);
+        drop(ds_out_buf);
+
+        // 4. 4-byte-aligned vkCreateQueryPool.
+        let qp_ci = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::TIMESTAMP)
+            .query_count(2);
+        let (_qp_ci_buf, qp_ci_ptr) = alloc_4b(&qp_ci);
+        let (qp_out_buf, qp_out_ptr) = alloc_4b_u64_out(1);
+        // SAFETY: all input/output buffers are deliberately 4-byte aligned.
+        assert_eq!(
+            unsafe { vkCreateQueryPool(dev, qp_ci_ptr, std::ptr::null(), qp_out_ptr) },
+            VK_SUCCESS
+        );
+        // SAFETY: unaligned readback of query pool handle.
+        let qp = unsafe { std::ptr::read_unaligned(qp_out_ptr) };
+        assert_ne!(qp, 0);
+        drop(qp_out_buf);
+
+        // 5. vkUpdateDescriptorSets copy loop rejects src_ae / dst_ae >= MAX_DESCRIPTOR_ARRAY_WRITES.
+        let mut ds_dst: u64 = 0;
+        let ds_plain_ai = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(vk::Handle::from_raw(dpool))
+            .set_layouts(&layouts);
+        // SAFETY: valid alloc info.
+        assert_eq!(
+            unsafe {
+                vkAllocateDescriptorSets(
+                    dev,
+                    (&ds_plain_ai as *const vk::DescriptorSetAllocateInfo).cast(),
+                    &mut ds_dst,
+                )
+            },
+            VK_SUCCESS
+        );
+        let mut buf: u64 = 0;
+        let buf_ci = vk::BufferCreateInfo::default()
+            .size(1024)
+            .usage(vk::BufferUsageFlags::STORAGE_BUFFER);
+        // SAFETY: valid buffer create.
+        assert_eq!(
+            unsafe {
+                vkCreateBuffer(
+                    dev,
+                    (&buf_ci as *const vk::BufferCreateInfo).cast(),
+                    std::ptr::null(),
+                    &mut buf,
+                )
+            },
+            VK_SUCCESS
+        );
+        let bi = [vk::DescriptorBufferInfo::default()
+            .buffer(vk::Handle::from_raw(buf))
+            .offset(0)
+            .range(64)];
+        let max_arr = aqueduct_gpu::MAX_DESCRIPTOR_ARRAY_WRITES as u32;
+        let w_src = vk::WriteDescriptorSet::default()
+            .dst_set(vk::Handle::from_raw(ds_src))
+            .dst_binding(0)
+            .dst_array_element(max_arr - 1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&bi);
+        let oob_dst_copy = vk::CopyDescriptorSet::default()
+            .src_set(vk::Handle::from_raw(ds_src))
+            .src_binding(0)
+            .src_array_element(max_arr - 1)
+            .dst_set(vk::Handle::from_raw(ds_dst))
+            .dst_binding(0)
+            .dst_array_element(max_arr)
+            .descriptor_count(1);
+        let oob_src_copy = vk::CopyDescriptorSet::default()
+            .src_set(vk::Handle::from_raw(ds_src))
+            .src_binding(0)
+            .src_array_element(max_arr)
+            .dst_set(vk::Handle::from_raw(ds_dst))
+            .dst_binding(0)
+            .dst_array_element(0)
+            .descriptor_count(1);
+        let partial_copy = vk::CopyDescriptorSet::default()
+            .src_set(vk::Handle::from_raw(ds_src))
+            .src_binding(0)
+            .src_array_element(max_arr - 2)
+            .dst_set(vk::Handle::from_raw(ds_dst))
+            .dst_binding(0)
+            .dst_array_element(max_arr - 1)
+            .descriptor_count(2);
+        let copies = [oob_dst_copy, oob_src_copy, partial_copy];
+        // SAFETY: valid write and copy descriptors.
+        unsafe {
+            vkUpdateDescriptorSets(
+                dev,
+                1,
+                (&w_src as *const vk::WriteDescriptorSet).cast(),
+                copies.len() as u32,
+                copies.as_ptr().cast(),
+            );
+        }
+        // SAFETY: `dev` borrows live AtriumDevice.
+        let dev_ref = unsafe { &*(dev as *const AtriumDevice) };
+        let sets_guard = dev_ref.descriptor_sets.lock().unwrap();
+        let dst_writes = &sets_guard.get(&ds_dst).unwrap().writes;
+        assert!(
+            dst_writes.iter().all(|w| w.array_element < max_arr),
+            "copy loop must reject array_element >= MAX_DESCRIPTOR_ARRAY_WRITES: {dst_writes:?}"
+        );
+        drop(sets_guard);
+
+        // SAFETY: valid device cleanup.
+        unsafe {
+            vkDestroyQueryPool(dev, qp, std::ptr::null());
+            vkDestroyBuffer(dev, buf, std::ptr::null());
+            vkDestroyDevice(dev, std::ptr::null());
+        }
+        drop(inst);
+        server.join().unwrap().unwrap();
     }
 }

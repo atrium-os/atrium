@@ -526,6 +526,138 @@ impl GpuClient {
         Ok(resp)
     }
 
+    // ─── Query pools ───────────────────────────────────────────────
+
+    /// Create a GPU query pool (`OP_GPU_QUERY_POOL_CREATE`), allocating a fresh ID.
+    /// Rejects `query_count == 0` or `query_count > MAX_QUERY_POOL_COUNT`.
+    pub fn create_query_pool(
+        &mut self,
+        query_type: QueryType,
+        query_count: u32,
+    ) -> GpuClientResult<ResourceId> {
+        if query_count == 0 || query_count > MAX_QUERY_POOL_COUNT {
+            return Err(GpuClientError::Validation {
+                opcode: OP_GPU_QUERY_POOL_CREATE,
+                resource_id: None,
+                diagnostic: format!(
+                    "query_count {query_count} out of range 1..={MAX_QUERY_POOL_COUNT}"
+                ),
+            });
+        }
+        let pool_id = self.alloc_id()?;
+        self.create_query_pool_with_id(pool_id, query_type, query_count)?;
+        Ok(pool_id)
+    }
+
+    /// Create a GPU query pool (`OP_GPU_QUERY_POOL_CREATE`) using a caller-supplied ID.
+    /// Rejects `query_count == 0` or `query_count > MAX_QUERY_POOL_COUNT`.
+    pub fn create_query_pool_with_id(
+        &mut self,
+        pool_id: ResourceId,
+        query_type: QueryType,
+        query_count: u32,
+    ) -> GpuClientResult<()> {
+        if query_count == 0 || query_count > MAX_QUERY_POOL_COUNT {
+            return Err(GpuClientError::Validation {
+                opcode: OP_GPU_QUERY_POOL_CREATE,
+                resource_id: Some(pool_id),
+                diagnostic: format!(
+                    "query_count {query_count} out of range 1..={MAX_QUERY_POOL_COUNT}"
+                ),
+            });
+        }
+        let req = QueryPoolCreatePayload {
+            pool_id,
+            query_type,
+            query_count,
+        };
+        if self.gpu_queries() {
+            self.send_mutation(OP_GPU_QUERY_POOL_CREATE, &req)
+        } else {
+            self.send(OP_GPU_QUERY_POOL_CREATE, 0, &req)
+        }
+    }
+
+    /// Destroy a GPU query pool (`OP_GPU_QUERY_POOL_DESTROY`).
+    pub fn destroy_query_pool(&mut self, pool_id: ResourceId) -> GpuClientResult<()> {
+        let req = QueryPoolDestroyPayload { pool_id };
+        self.send(OP_GPU_QUERY_POOL_DESTROY, 0, &req)
+    }
+
+    /// Reset a range of queries in a query pool from the host (`OP_GPU_QUERY_POOL_RESET`).
+    /// Rejects `query_count > MAX_QUERY_POOL_COUNT` and `first_query + query_count` overflow.
+    pub fn reset_query_pool(
+        &mut self,
+        pool_id: ResourceId,
+        first_query: u32,
+        query_count: u32,
+    ) -> GpuClientResult<()> {
+        if query_count > MAX_QUERY_POOL_COUNT || first_query.checked_add(query_count).is_none() {
+            return Err(GpuClientError::Validation {
+                opcode: OP_GPU_QUERY_POOL_RESET,
+                resource_id: Some(pool_id),
+                diagnostic: format!(
+                    "invalid reset range first_query={first_query} query_count={query_count}"
+                ),
+            });
+        }
+        let req = QueryPoolResetPayload {
+            pool_id,
+            first_query,
+            query_count,
+        };
+        if self.gpu_queries() {
+            self.send_mutation(OP_GPU_QUERY_POOL_RESET, &req)
+        } else {
+            self.send(OP_GPU_QUERY_POOL_RESET, 0, &req)
+        }
+    }
+
+    /// Read back query pool results (`OP_GPU_QUERY_POOL_RESULTS`).
+    /// Rejects `query_count > MAX_QUERY_POOL_COUNT`, range overflow, and oversized host responses.
+    pub fn get_query_pool_results(
+        &mut self,
+        pool_id: ResourceId,
+        first_query: u32,
+        query_count: u32,
+        flags: u32,
+    ) -> GpuClientResult<QueryPoolResultsResponse> {
+        if query_count > MAX_QUERY_POOL_COUNT || first_query.checked_add(query_count).is_none() {
+            return Err(GpuClientError::Validation {
+                opcode: OP_GPU_QUERY_POOL_RESULTS,
+                resource_id: Some(pool_id),
+                diagnostic: format!(
+                    "invalid query range first_query={first_query} query_count={query_count}"
+                ),
+            });
+        }
+        let req = QueryPoolResultsPayload {
+            pool_id,
+            first_query,
+            query_count,
+            flags,
+        };
+        self.send(OP_GPU_QUERY_POOL_RESULTS, flag::RESPONSE_EXPECTED, &req)?;
+        let resp: QueryPoolResultsResponse = self.recv_response(OP_GPU_QUERY_POOL_RESULTS)?;
+        let expected_max = usize::try_from(query_count).unwrap_or(usize::MAX);
+        if resp.values.len() > expected_max
+            || resp.availability.len() > expected_max
+            || (resp.ready && resp.values.len() != expected_max)
+        {
+            return Err(GpuClientError::Validation {
+                opcode: OP_GPU_QUERY_POOL_RESULTS,
+                resource_id: Some(pool_id),
+                diagnostic: format!(
+                    "malformed query pool results response: ready={} values={} availability={} query_count={query_count}",
+                    resp.ready,
+                    resp.values.len(),
+                    resp.availability.len(),
+                ),
+            });
+        }
+        Ok(resp)
+    }
+
     // ─── Frame submit + fence wait ────────────────────────────────
 
     /// Submit a complete frame command stream. Consumes the
@@ -721,6 +853,24 @@ impl GpuClient {
             h.caps & HandshakeResponse::CAPS_RAY_TRACING_PIPELINE != 0)
     }
 
+    /// Host supports descriptor indexing (`CAPS_DESCRIPTOR_INDEXING`).
+    pub fn descriptor_indexing(&self) -> bool {
+        self.handshake.as_ref().is_some_and(|h|
+            h.caps & HandshakeResponse::CAPS_DESCRIPTOR_INDEXING != 0)
+    }
+
+    /// Host supports GPU occlusion and timestamp queries (`CAPS_GPU_QUERIES`).
+    pub fn gpu_queries(&self) -> bool {
+        self.handshake.as_ref().is_some_and(|h|
+            h.caps & HandshakeResponse::CAPS_GPU_QUERIES != 0)
+    }
+
+    /// Host supports indirect draw count commands (`CAPS_DRAW_INDIRECT_COUNT`).
+    pub fn draw_indirect_count(&self) -> bool {
+        self.handshake.as_ref().is_some_and(|h|
+            h.caps & HandshakeResponse::CAPS_DRAW_INDIRECT_COUNT != 0)
+    }
+
     fn send<T: serde::Serialize>(&mut self, op: u16, flags: u16, payload: &T) -> GpuClientResult<()> {
         let bytes = postcard::to_stdvec(payload)?;
         self.conn.send_message(CLASS_GPU, op, flags, &bytes)?;
@@ -816,6 +966,10 @@ mod tests {
         assert!(!GpuClient::is_async_event(OP_GPU_MEMORY_CREATE));
         assert!(!GpuClient::is_async_event(OP_GPU_WAIT_FENCE));
         assert!(!GpuClient::is_async_event(OP_GPU_SUBMIT_FRAME));
+        assert!(!GpuClient::is_async_event(OP_GPU_QUERY_POOL_CREATE));
+        assert!(!GpuClient::is_async_event(OP_GPU_QUERY_POOL_DESTROY));
+        assert!(!GpuClient::is_async_event(OP_GPU_QUERY_POOL_RESET));
+        assert!(!GpuClient::is_async_event(OP_GPU_QUERY_POOL_RESULTS));
     }
 
     #[test]

@@ -29,6 +29,7 @@ fn make_spv_module(blocks: HashMap<spv::BlockId, spv::Block>) -> spv::Module {
             input_varying_byte_offset: Default::default(),
             frag_depth_output: None,
             varying_output_bytes: 0,
+            descriptor_arrays: vec![],
         }],
         uniforms: vec![],
         push_constants_size: 0,
@@ -63,6 +64,7 @@ fn verify_rejects_oob_private_index() {
         workgroup_bytes: 0,
         buffers: vec![],
         push_bytes: 0,
+        descriptor_arrays: vec![],
         body: vec![],
     };
     let z = f.new_value(Ty::I32);
@@ -124,6 +126,7 @@ fn sample_coord_component_count_must_match_image_dim() {
             workgroup_bytes: 0,
             buffers: vec![],
             push_bytes: 0,
+            descriptor_arrays: vec![],
             body: vec![],
         };
         let c0 = f.new_value(Ty::F32);

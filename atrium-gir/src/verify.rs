@@ -156,6 +156,7 @@ impl<'a> V<'a> {
         let needs_result = !matches!(
             inst.op,
             Op::Store(..)
+                | Op::StoreIndexed { .. }
                 | Op::Barrier
                 | Op::Yield(_)
                 | Op::Continue(_)
@@ -165,6 +166,7 @@ impl<'a> V<'a> {
                 | Op::Demote
                 | Op::Export(_)
                 | Op::ImageStore { .. }
+                | Op::ImageStoreIndexed { .. }
                 | Op::RayQueryInitialize { .. }
                 | Op::RayQueryTerminate(_)
                 | Op::RayQueryGenerateIntersection { .. }
@@ -174,10 +176,17 @@ impl<'a> V<'a> {
                 | Op::TerminateRay
                 | Op::ExecuteCallable { .. }
         );
+        let has_desc_array = |set: u32, binding: u32, kind: DescriptorArrayKind| {
+            self.f
+                .descriptor_arrays
+                .iter()
+                .any(|d| d.set == set && d.binding == binding && d.kind == kind)
+        };
         if needs_result != res.is_some() {
             return bad();
         }
         let ok = match &inst.op {
+            Op::Builtin(Builtin::DrawIndex) => self.f.stage == Stage::Vertex && res == Some(Ty::I32),
             Op::Const(_) | Op::Builtin(_) => matches!(res, Some(Ty::S(_))) || matches!(inst.op, Op::Builtin(_)),
             Op::Un(o, a) => {
                 let t = ty(*a);
@@ -293,6 +302,92 @@ impl<'a> V<'a> {
             }
             Op::ReportIntersection { hit_t, hit_kind } => ty(*hit_t) == Ty::F32 && ty(*hit_kind) == Ty::I32 && res == Some(Ty::BOOL),
             Op::ExecuteCallable { sbt_index, .. } => ty(*sbt_index) == Ty::I32,
+            Op::LoadIndexed { set, binding, array_index, offset, .. } => {
+                has_desc_array(*set, *binding, DescriptorArrayKind::Buffer)
+                    && ty(*array_index) == Ty::I32
+                    && ty(*offset) == Ty::I32
+                    && res.is_some()
+            }
+            Op::StoreIndexed { set, binding, array_index, offset, .. } => {
+                has_desc_array(*set, *binding, DescriptorArrayKind::Buffer)
+                    && ty(*array_index) == Ty::I32
+                    && ty(*offset) == Ty::I32
+            }
+            Op::AtomicIndexed { set, binding, array_index, offset, val, .. } => {
+                has_desc_array(*set, *binding, DescriptorArrayKind::Buffer)
+                    && ty(*array_index) == Ty::I32
+                    && ty(*offset) == Ty::I32
+                    && ty(*val) == Ty::I32
+                    && res == Some(Ty::I32)
+            }
+            Op::AtomicCompareExchangeIndexed { set, binding, array_index, offset, expected, desired, .. } => {
+                has_desc_array(*set, *binding, DescriptorArrayKind::Buffer)
+                    && ty(*array_index) == Ty::I32
+                    && ty(*offset) == Ty::I32
+                    && ty(*expected) == Ty::I32
+                    && ty(*desired) == Ty::I32
+                    && res == Some(Ty::I32)
+            }
+            Op::ImageSampleIndexed { image, sampler, coord, bias, lod, dref, dim } => {
+                let src_ok = match (image, sampler) {
+                    (DescriptorSource::Array { set, binding, index, .. }, None) => {
+                        has_desc_array(*set, *binding, DescriptorArrayKind::CombinedImageSampler)
+                            && ty(*index) == Ty::I32
+                    }
+                    (img, Some(samp)) => {
+                        let img_ok = match img {
+                            DescriptorSource::Scalar(..) => true,
+                            DescriptorSource::Array { set, binding, index, .. } => {
+                                has_desc_array(*set, *binding, DescriptorArrayKind::SampledImage)
+                                    && ty(*index) == Ty::I32
+                            }
+                        };
+                        let samp_ok = match samp {
+                            DescriptorSource::Scalar(..) => true,
+                            DescriptorSource::Array { set, binding, index, .. } => {
+                                has_desc_array(*set, *binding, DescriptorArrayKind::Sampler)
+                                    && ty(*index) == Ty::I32
+                            }
+                        };
+                        img_ok && samp_ok
+                    }
+                    (DescriptorSource::Scalar(..), None) => false,
+                };
+                let res_ok = if dref.is_some() {
+                    res == Some(Ty::F32)
+                } else {
+                    matches!(res, Some(Ty::V(Scalar::F32, 4)))
+                };
+                src_ok
+                    && image_coord_ok(ty(*coord), *dim)
+                    && bias.map_or(true, |b| ty(b) == Ty::F32)
+                    && lod.map_or(true, |l| ty(l) == Ty::F32)
+                    && dref.map_or(true, |d| ty(d) == Ty::F32)
+                    && res_ok
+            }
+            Op::ImageLoadIndexed { set, binding, array_index, coord, lod, .. } => {
+                (has_desc_array(*set, *binding, DescriptorArrayKind::StorageImage)
+                    || has_desc_array(*set, *binding, DescriptorArrayKind::SampledImage)
+                    || has_desc_array(*set, *binding, DescriptorArrayKind::CombinedImageSampler))
+                    && ty(*array_index) == Ty::I32
+                    && ty(*coord).scalar() == Scalar::I32
+                    && lod.map_or(true, |l| ty(l) == Ty::I32)
+                    && matches!(res, Some(Ty::V(_, 4)))
+            }
+            Op::ImageStoreIndexed { set, binding, array_index, coord, texel, .. } => {
+                has_desc_array(*set, *binding, DescriptorArrayKind::StorageImage)
+                    && ty(*array_index) == Ty::I32
+                    && ty(*coord).scalar() == Scalar::I32
+                    && matches!(ty(*texel), Ty::V(_, 4))
+            }
+            Op::ImageQuerySizeIndexed { set, binding, array_index, lod, .. } => {
+                (has_desc_array(*set, *binding, DescriptorArrayKind::StorageImage)
+                    || has_desc_array(*set, *binding, DescriptorArrayKind::SampledImage)
+                    || has_desc_array(*set, *binding, DescriptorArrayKind::CombinedImageSampler))
+                    && ty(*array_index) == Ty::I32
+                    && lod.map_or(true, |l| ty(l) == Ty::I32)
+                    && matches!(res, Some(Ty::V(Scalar::I32, _)) | Some(Ty::I32))
+            }
             Op::Export(v) => v.len() == self.f.outputs.len() && v.iter().zip(&self.f.outputs).all(|(x, o)| ty(*x) == o.ty),
             Op::Subgroup(o, v) => {
                 let data = |t: Ty| t == Ty::I32 || t == Ty::F32;

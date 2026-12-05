@@ -45,10 +45,14 @@ pub mod op {
     pub const CONTEXT_CONTROL: u32 = 0x28;
     /// Set index buffer element size (`VGT_INDEX_16` / `VGT_INDEX_32`).
     pub const INDEX_TYPE: u32 = 0x2a;
+    /// Non-indexed multi-draw indirect (supports indirect count and `gl_DrawID`).
+    pub const DRAW_INDIRECT_MULTI: u32 = 0x2c;
     /// Non-indexed draw with hardware-generated sequential indices.
     pub const DRAW_INDEX_AUTO: u32 = 0x2d;
     /// Set instance count for subsequent draw packets.
     pub const NUM_INSTANCES: u32 = 0x2f;
+    /// Indexed multi-draw indirect (supports indirect count and `gl_DrawID`).
+    pub const DRAW_INDEX_INDIRECT_MULTI: u32 = 0x38;
     /// A pipeline event without a memory write.
     pub const EVENT_WRITE: u32 = 0x46;
     /// End-of-pipe event with a memory write.
@@ -158,6 +162,37 @@ impl Blob {
         let event = BOTTOM_OF_PIPE_TS | (5 << 8); // EVENT_INDEX 5: end-of-pipe
         let sel = (3 << 29) | (3 << 24); // DATA_SEL timestamp, INT_SEL after write confirm, DST_SEL memory
         self.packet(op::RELEASE_MEM, &[event, sel, va as u32, (va >> 32) as u32, 0, 0, 0])
+    }
+
+    /// Write the 64-bit GPU clock counter timestamp (`DATA_SEL = 3`, `INT_SEL = 0`,
+    /// no interrupt) to `va` via GFX12 7-dword `RELEASE_MEM`.
+    ///
+    /// When `flush_caches` is `true`, emits `CACHE_FLUSH_AND_INV_TS_EVENT` (`0x14`)
+    /// with GL2 writeback/invalidate and forward sequential ordering; otherwise
+    /// emits `BOTTOM_OF_PIPE_TS` (`0x28`).
+    pub fn write_timestamp(
+        &mut self,
+        va: u64,
+        flush_caches: bool,
+    ) -> Result<&mut Self, &'static str> {
+        if va == 0 || (va & 7) != 0 || va.checked_add(8).is_none_or(|end| end > VA_LIMIT) {
+            return Err("timestamp VA must be non-zero, 8-byte aligned, within 48-bit VA space");
+        }
+        const CACHE_FLUSH_AND_INV_TS_EVENT: u32 = 0x14;
+        const BOTTOM_OF_PIPE_TS: u32 = 0x28;
+        let event = if flush_caches {
+            // GL2_INV (1<<20) | GL2_WB (1<<21) | SEQ_FORWARD (1<<22) | TEMPORAL_LU (3<<25) | EVENT_INDEX(5)
+            (1 << 20) | (1 << 21) | (1 << 22) | (3 << 25) | (5 << 8) | CACHE_FLUSH_AND_INV_TS_EVENT
+        } else {
+            BOTTOM_OF_PIPE_TS | (5 << 8)
+        };
+        // DATA_SEL = 3 (64-bit GPU clock counter), INT_SEL = 0 (no interrupt), DST_SEL = 0 (MC).
+        let sel = 3 << 29;
+        self.packet(
+            op::RELEASE_MEM,
+            &[event, sel, va as u32, (va >> 32) as u32, 0, 0, 0],
+        );
+        Ok(self)
     }
 
     /// Wait for every earlier compute dispatch to finish before later

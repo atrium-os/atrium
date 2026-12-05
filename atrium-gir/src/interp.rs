@@ -153,6 +153,14 @@ pub struct Resources {
     pub samplers: HashMap<(u32, u32), SamplerData>,
     /// Acceleration structures by `(set, binding)`.
     pub accels: HashMap<(u32, u32), AccelData>,
+    /// Buffer descriptor arrays by `(set, binding)`.
+    pub buffer_arrays: HashMap<(u32, u32), Vec<Vec<u8>>>,
+    /// Image descriptor arrays (`StorageImage` / `SampledImage`) by `(set, binding)`.
+    pub image_arrays: HashMap<(u32, u32), Vec<ImageData>>,
+    /// Sampler descriptor arrays by `(set, binding)`.
+    pub sampler_arrays: HashMap<(u32, u32), Vec<SamplerData>>,
+    /// Combined image+sampler descriptor arrays by `(set, binding)`.
+    pub combined_image_arrays: HashMap<(u32, u32), Vec<(ImageData, SamplerData)>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -239,6 +247,10 @@ struct Wg<'a> {
     images: &'a mut HashMap<(u32, u32), ImageData>,
     samplers: &'a HashMap<(u32, u32), SamplerData>,
     accels: &'a HashMap<(u32, u32), AccelData>,
+    buffer_arrays: &'a mut HashMap<(u32, u32), Vec<Vec<u8>>>,
+    image_arrays: &'a mut HashMap<(u32, u32), Vec<ImageData>>,
+    sampler_arrays: &'a HashMap<(u32, u32), Vec<SamplerData>>,
+    combined_image_arrays: &'a HashMap<(u32, u32), Vec<(ImageData, SamplerData)>>,
     ray_queries: Vec<HashMap<u32, RqState>>,
     /// Staged continue values for the innermost loop, per lane.
     cont: Vec<Vec<Option<Vec<Lane>>>>,
@@ -265,6 +277,8 @@ pub struct Invocation {
     pub base_vertex: u32,
     /// `gl_BaseInstance`.
     pub base_instance: u32,
+    /// `gl_DrawIndex`.
+    pub draw_index: u32,
     /// `gl_FragCoord`.
     pub frag_coord: [f32; 4],
     /// `gl_FrontFacing`.
@@ -578,13 +592,14 @@ impl<'a> Wg<'a> {
                         Builtin::SubgroupId => [l as u32 / SUBGROUP_SIZE, 0, 0, 0],
                         Builtin::NumSubgroups => [(self.n as u32).div_ceil(SUBGROUP_SIZE), 0, 0, 0],
                         Builtin::VertexIndex | Builtin::InstanceIndex | Builtin::BaseVertex | Builtin::BaseInstance
-                        | Builtin::FragCoord | Builtin::FrontFacing | Builtin::PrimitiveId => {
+                        | Builtin::DrawIndex | Builtin::FragCoord | Builtin::FrontFacing | Builtin::PrimitiveId => {
                             let Some(g) = self.gfx.get(l) else { return err(format!("{k:?} outside a graphics stage")) };
                             match k {
                                 Builtin::VertexIndex => [g.vertex_index, 0, 0, 0],
                                 Builtin::InstanceIndex => [g.instance_index, 0, 0, 0],
                                 Builtin::BaseVertex => [g.base_vertex, 0, 0, 0],
                                 Builtin::BaseInstance => [g.base_instance, 0, 0, 0],
+                                Builtin::DrawIndex => [g.draw_index, 0, 0, 0],
                                 Builtin::FragCoord => g.frag_coord.map(f32::to_bits),
                                 Builtin::FrontFacing => [g.front_facing as u32, 0, 0, 0],
                                 _ => [g.primitive_id, 0, 0, 0],
@@ -737,6 +752,177 @@ impl<'a> Wg<'a> {
                 Op::ImageQuerySize { image, .. } => {
                     let img = self.images.get(image).ok_or_else(|| InterpError(format!("image {image:?} not bound")))?;
                     Some([img.width, img.height, img.depth, 0])
+                }
+                Op::LoadIndexed { set, binding, array_index, offset, .. } => {
+                    let comps = fty.ty(inst.result.unwrap()).comps();
+                    let idx = s1(self, *array_index) as usize;
+                    let off = s1(self, *offset) as usize;
+                    if let Some(m) = self.buffer_arrays.get(&(*set, *binding)).and_then(|a| a.get(idx)) {
+                        let end = off.saturating_add(4 * comps);
+                        if off % 4 != 0 || end > m.len() {
+                            return err(format!("indexed load of {} bytes at {off} out of range (size {})", 4 * comps, m.len()));
+                        }
+                        let mut x = [0u32; 4];
+                        for (i, c) in x.iter_mut().enumerate().take(comps) {
+                            let o = off + 4 * i;
+                            *c = u32::from_le_bytes(m[o..o + 4].try_into().unwrap());
+                        }
+                        Some(x)
+                    } else {
+                        Some([0; 4])
+                    }
+                }
+                Op::StoreIndexed { set, binding, array_index, offset, val, .. } => {
+                    if !self.demoted[l] {
+                        let idx = s1(self, *array_index) as usize;
+                        let off = s1(self, *offset) as usize;
+                        let comps = fty.ty(*val).comps();
+                        let x = self.get(*val, l);
+                        if let Some(m) = self.buffer_arrays.get_mut(&(*set, *binding)).and_then(|a| a.get_mut(idx)) {
+                            let end = off.saturating_add(4 * comps);
+                            if off % 4 != 0 || end > m.len() {
+                                return err(format!("indexed store of {} bytes at {off} out of range (size {})", 4 * comps, m.len()));
+                            }
+                            for (i, c) in x.iter().enumerate().take(comps) {
+                                let o = off + 4 * i;
+                                m[o..o + 4].copy_from_slice(&c.to_le_bytes());
+                            }
+                        }
+                    }
+                    None
+                }
+                Op::AtomicIndexed { op, set, binding, array_index, offset, val, .. } => {
+                    if self.demoted[l] {
+                        Some([0; 4])
+                    } else {
+                        let idx = s1(self, *array_index) as usize;
+                        let off = s1(self, *offset) as usize;
+                        let v = s1(self, *val);
+                        if let Some(m) = self.buffer_arrays.get_mut(&(*set, *binding)).and_then(|a| a.get_mut(idx)) {
+                            if off % 4 != 0 || off + 4 > m.len() {
+                                return err(format!("indexed atomic at {off} out of range (size {})", m.len()));
+                            }
+                            let old = u32::from_le_bytes(m[off..off + 4].try_into().unwrap());
+                            let new = match op {
+                                AtomicOp::Add => old.wrapping_add(v),
+                                AtomicOp::And => old & v,
+                                AtomicOp::Or => old | v,
+                                AtomicOp::Xor => old ^ v,
+                                AtomicOp::SMin => (old as i32).min(v as i32) as u32,
+                                AtomicOp::SMax => (old as i32).max(v as i32) as u32,
+                                AtomicOp::UMin => old.min(v),
+                                AtomicOp::UMax => old.max(v),
+                                AtomicOp::Exchange => v,
+                            };
+                            m[off..off + 4].copy_from_slice(&new.to_le_bytes());
+                            Some([old, 0, 0, 0])
+                        } else {
+                            Some([0; 4])
+                        }
+                    }
+                }
+                Op::AtomicCompareExchangeIndexed { set, binding, array_index, offset, expected, desired, .. } => {
+                    if self.demoted[l] {
+                        Some([0; 4])
+                    } else {
+                        let idx = s1(self, *array_index) as usize;
+                        let off = s1(self, *offset) as usize;
+                        let exp = s1(self, *expected);
+                        let des = s1(self, *desired);
+                        if let Some(m) = self.buffer_arrays.get_mut(&(*set, *binding)).and_then(|a| a.get_mut(idx)) {
+                            if off % 4 != 0 || off + 4 > m.len() {
+                                return err(format!("indexed cmpxchg at {off} out of range (size {})", m.len()));
+                            }
+                            let old = u32::from_le_bytes(m[off..off + 4].try_into().unwrap());
+                            if old == exp {
+                                m[off..off + 4].copy_from_slice(&des.to_le_bytes());
+                            }
+                            Some([old, 0, 0, 0])
+                        } else {
+                            Some([0; 4])
+                        }
+                    }
+                }
+                Op::ImageSampleIndexed { image, sampler, coord, dref, .. } => {
+                    let (img_opt, samp_val): (Option<&ImageData>, SamplerData) = match (image, sampler) {
+                        (DescriptorSource::Array { set, binding, index, .. }, None) => {
+                            let idx = s1(self, *index) as usize;
+                            match self.combined_image_arrays.get(&(*set, *binding)).and_then(|a| a.get(idx)) {
+                                Some((im, sa)) => (Some(im), *sa),
+                                None => (None, SamplerData::default()),
+                            }
+                        }
+                        (img_src, Some(samp_src)) => {
+                            let im = match img_src {
+                                DescriptorSource::Scalar(s, b) => self.images.get(&(*s, *b)),
+                                DescriptorSource::Array { set, binding, index, .. } => {
+                                    let idx = s1(self, *index) as usize;
+                                    self.image_arrays.get(&(*set, *binding)).and_then(|a| a.get(idx))
+                                }
+                            };
+                            let sa = match samp_src {
+                                DescriptorSource::Scalar(s, b) => self.samplers.get(&(*s, *b)).copied().unwrap_or_default(),
+                                DescriptorSource::Array { set, binding, index, .. } => {
+                                    let idx = s1(self, *index) as usize;
+                                    self.sampler_arrays.get(&(*set, *binding)).and_then(|a| a.get(idx)).copied().unwrap_or_default()
+                                }
+                            };
+                            (im, sa)
+                        }
+                        (DescriptorSource::Scalar(s, b), None) => (self.images.get(&(*s, *b)), SamplerData::default()),
+                    };
+                    if let Some(img) = img_opt {
+                        let uv = self.get(*coord, l);
+                        let rgba = img.sample(f(uv[0]), f(uv[1]), samp_val.linear, samp_val.clamp_edge);
+                        if let Some(dr) = dref {
+                            let ref_z = f(self.get(*dr, l)[0]);
+                            let pass = if ref_z <= rgba[0] { 1.0f32 } else { 0.0f32 };
+                            Some([pass.to_bits(), 0, 0, 0])
+                        } else {
+                            Some(rgba.map(f32::to_bits))
+                        }
+                    } else {
+                        Some([0; 4])
+                    }
+                }
+                Op::ImageLoadIndexed { set, binding, array_index, coord, .. } => {
+                    let idx = s1(self, *array_index) as usize;
+                    let c = self.get(*coord, l);
+                    if let Some(img) = self
+                        .image_arrays
+                        .get(&(*set, *binding))
+                        .and_then(|a| a.get(idx))
+                        .or_else(|| self.combined_image_arrays.get(&(*set, *binding)).and_then(|a| a.get(idx)).map(|(im, _)| im))
+                    {
+                        let rgba = img.fetch(c[0] as i32, c[1] as i32);
+                        Some(rgba.map(f32::to_bits))
+                    } else {
+                        Some([0; 4])
+                    }
+                }
+                Op::ImageStoreIndexed { set, binding, array_index, coord, texel, .. } => {
+                    if !self.demoted[l] {
+                        let idx = s1(self, *array_index) as usize;
+                        let c = self.get(*coord, l);
+                        let t = self.get(*texel, l).map(f);
+                        if let Some(img) = self.image_arrays.get_mut(&(*set, *binding)).and_then(|a| a.get_mut(idx)) {
+                            img.store(c[0] as i32, c[1] as i32, t);
+                        }
+                    }
+                    None
+                }
+                Op::ImageQuerySizeIndexed { set, binding, array_index, .. } => {
+                    let idx = s1(self, *array_index) as usize;
+                    if let Some(img) = self
+                        .image_arrays
+                        .get(&(*set, *binding))
+                        .and_then(|a| a.get(idx))
+                        .or_else(|| self.combined_image_arrays.get(&(*set, *binding)).and_then(|a| a.get(idx)).map(|(im, _)| im))
+                    {
+                        Some([img.width, img.height, img.depth, 0])
+                    } else {
+                        Some([0; 4])
+                    }
                 }
                 Op::RayQueryInitialize { rq, accel, ray_flags, cull_mask, origin, t_min, direction, t_max } => {
                     let o = self.get(*origin, l);
@@ -926,9 +1112,7 @@ impl<'a> Wg<'a> {
 pub fn run(f: &Function, groups: [u32; 3], buffers: &mut Buffers) -> Result<(), InterpError> {
     let mut res = Resources {
         buffers: std::mem::take(buffers),
-        images: HashMap::new(),
-        samplers: HashMap::new(),
-        accels: HashMap::new(),
+        ..Default::default()
     };
     let out = run_with_resources(f, groups, &mut res);
     *buffers = res.buffers;
@@ -960,6 +1144,10 @@ pub fn run_with_resources(f: &Function, groups: [u32; 3], res: &mut Resources) -
                     images: &mut res.images,
                     samplers: &res.samplers,
                     accels: &res.accels,
+                    buffer_arrays: &mut res.buffer_arrays,
+                    image_arrays: &mut res.image_arrays,
+                    sampler_arrays: &res.sampler_arrays,
+                    combined_image_arrays: &res.combined_image_arrays,
                     ray_queries: vec![HashMap::new(); n],
                     cont: vec![],
                     yields: vec![],
@@ -984,9 +1172,7 @@ pub fn run_with_resources(f: &Function, groups: [u32; 3], res: &mut Resources) -
 pub fn run_graphics(f: &Function, invs: &[Invocation], buffers: &mut Buffers) -> Result<Vec<Vec<u32>>, InterpError> {
     let mut res = Resources {
         buffers: std::mem::take(buffers),
-        images: HashMap::new(),
-        samplers: HashMap::new(),
-        accels: HashMap::new(),
+        ..Default::default()
     };
     let out = run_graphics_with_resources(f, invs, &mut res);
     *buffers = res.buffers;
@@ -1031,6 +1217,10 @@ pub fn run_graphics_with_resources(
         images: &mut res.images,
         samplers: &res.samplers,
         accels: &res.accels,
+        buffer_arrays: &mut res.buffer_arrays,
+        image_arrays: &mut res.image_arrays,
+        sampler_arrays: &res.sampler_arrays,
+        combined_image_arrays: &res.combined_image_arrays,
         ray_queries: vec![HashMap::new(); n],
         cont: vec![],
         yields: vec![],

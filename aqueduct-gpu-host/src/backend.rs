@@ -479,6 +479,40 @@ pub trait Backend: Send + Sync {
         token[2..6].copy_from_slice(&image_id.raw().to_le_bytes());
         Ok(token)
     }
+
+    /// Create a GPU query pool (`OP_GPU_QUERY_POOL_CREATE`).
+    fn create_query_pool(
+        &self,
+        _pool_id: ResourceId,
+        _query_type: aqueduct_gpu::payloads::QueryType,
+        _query_count: u32,
+    ) -> Result<(), String> {
+        Err("backend does not support query pools".into())
+    }
+
+    /// Destroy a GPU query pool (`OP_GPU_QUERY_POOL_DESTROY`). Default no-op.
+    fn destroy_query_pool(&self, _pool_id: ResourceId) {}
+
+    /// Reset a range of queries in a query pool from the host (`OP_GPU_QUERY_POOL_RESET`).
+    fn reset_query_pool(
+        &self,
+        _pool_id: ResourceId,
+        _first_query: u32,
+        _query_count: u32,
+    ) -> Result<(), String> {
+        Err("backend does not support query pools".into())
+    }
+
+    /// Read back query pool results (`OP_GPU_QUERY_POOL_RESULTS`).
+    fn get_query_pool_results(
+        &self,
+        _pool_id: ResourceId,
+        _first_query: u32,
+        _query_count: u32,
+        _flags: u32,
+    ) -> Result<aqueduct_gpu::payloads::QueryPoolResultsResponse, String> {
+        Err("backend does not support query pools".into())
+    }
 }
 
 /// Protocol-correct backend that does no GPU work.

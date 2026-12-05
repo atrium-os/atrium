@@ -757,6 +757,7 @@ impl<'a> TinySkiaRenderer<'a> {
                 FrameOp::BindDescriptors
                 | FrameOp::BindVertexBuf
                 | FrameOp::BindIndexBuf
+                | FrameOp::BindDescriptorArray
                 | FrameOp::BindDepthAttachment
                 | FrameOp::BindColorAttachments
                 | FrameOp::SetViewport
@@ -780,6 +781,8 @@ impl<'a> TinySkiaRenderer<'a> {
                 | FrameOp::DrawIndexed
                 | FrameOp::DrawIndirect
                 | FrameOp::DrawIndexedIndirect
+                | FrameOp::DrawIndirectCount
+                | FrameOp::DrawIndexedIndirectCount
                 | FrameOp::Dispatch
                 | FrameOp::DispatchIndirect
                 | FrameOp::ClearAttachments
@@ -792,6 +795,11 @@ impl<'a> TinySkiaRenderer<'a> {
                 | FrameOp::PipelineBarrier
                 | FrameOp::BuildAccelerationStructures
                 | FrameOp::TraceRays
+                | FrameOp::ResetQueryPool
+                | FrameOp::WriteTimestamp
+                | FrameOp::BeginQuery
+                | FrameOp::EndQuery
+                | FrameOp::CopyQueryPoolResults
                 | FrameOp::HostSplit => {
                     // Phase 1.3c-rect: not yet implemented. Subsequent
                     // commits add these in priority order: SetScissor

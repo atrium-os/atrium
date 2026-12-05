@@ -83,6 +83,8 @@ pub(crate) struct Isel<'a> {
     samp_rsrc_regs: HashMap<usize, VR>,
     /// Acceleration structure 4-SGPR BVH8 descriptors loaded from descriptor table at entry.
     accel_rsrc_regs: HashMap<usize, VR>,
+    /// Even-aligned SGPR pair copies for odd pre-assigned user SGPR pairs (e.g. Vertex with `draw_index`).
+    aligned_pairs: HashMap<u8, O>,
     /// Fragment: initial coverage mask (before WQM) and killed/demoted lane mask.
     coverage: VR,
     killed: VR,
@@ -138,7 +140,14 @@ fn scan_special(r: &Region, off_uses: &mut HashMap<ValueId, usize>, extracts: &m
     for n in r {
         match n {
             Node::Inst(i) => match &i.op {
-                Op::Load(_, o) | Op::Store(_, o, _) | Op::Atomic(_, _, o, _) | Op::AtomicCompareExchange(_, o, _, _) => {
+                Op::Load(_, o)
+                | Op::Store(_, o, _)
+                | Op::Atomic(_, _, o, _)
+                | Op::AtomicCompareExchange(_, o, _, _)
+                | Op::LoadIndexed { offset: o, .. }
+                | Op::StoreIndexed { offset: o, .. }
+                | Op::AtomicIndexed { offset: o, .. }
+                | Op::AtomicCompareExchangeIndexed { offset: o, .. } => {
                     *off_uses.entry(*o).or_default() += 1
                 }
                 Op::Extract(a, k) => {
@@ -330,7 +339,16 @@ impl<'a> Isel<'a> {
         }
         let has_demote = region_any(&f.body, &|op| matches!(op, Op::Discard | Op::Demote));
         let needs_wqm = f.stage == Stage::Fragment
-            && region_any(&f.body, &|op| matches!(op, Op::Deriv(..) | Op::ImageSample { .. } | Op::ImageSampleBias { .. }));
+            && region_any(&f.body, &|op| {
+                matches!(
+                    op,
+                    Op::Deriv(..)
+                        | Op::ImageSample { .. }
+                        | Op::ImageSampleBias { .. }
+                        | Op::ImageSampleIndexed { lod: None, dref: None, .. }
+                        | Op::ImageSampleIndexed { bias: Some(_), .. }
+                )
+            });
         let ps_primitive_id = f.stage == Stage::Fragment
             && region_any(&f.body, &|op| matches!(op, Op::Builtin(Builtin::PrimitiveId)));
         Isel {
@@ -344,6 +362,7 @@ impl<'a> Isel<'a> {
             img_rsrc_regs: HashMap::new(),
             samp_rsrc_regs: HashMap::new(),
             accel_rsrc_regs: HashMap::new(),
+            aligned_pairs: HashMap::new(),
             coverage: 0,
             killed: 0,
             has_demote,
@@ -632,6 +651,7 @@ impl<'a> Isel<'a> {
     }
 
     fn saddr(&self, s: Space) -> Result<O, Error> {
+        let user_pair = |base: u8| self.aligned_pairs.get(&base).copied().unwrap_or(O::PS(base));
         match s {
             Space::Buffer { set, binding } => {
                 let idx = self
@@ -646,27 +666,58 @@ impl<'a> Isel<'a> {
                         .map(|&vr| O::R(vr, 0))
                         .ok_or_else(|| Error::Internal(format!("buffer ({set}, {binding}) descriptor not preloaded")))
                 } else {
-                    Ok(O::PS(self.abi.buffer_sgpr(idx)))
+                    Ok(user_pair(self.abi.buffer_sgpr(idx)))
                 }
             }
             Space::Push => self
                 .abi
                 .push_sgpr()
-                .map(O::PS)
+                .map(user_pair)
                 .ok_or_else(|| Error::Internal("push load without a push block".into())),
             Space::Input(_) => unsup("stage inputs (vertex attributes, varyings) come with stage 7c-2"),
             other => unsup(format!("{other:?} memory in G3")),
         }
     }
 
+    fn aligned_user_pair(&mut self, base_sgpr: u8) -> O {
+        if base_sgpr % 2 == 0 {
+            return O::PS(base_sgpr);
+        }
+        if let Some(&o) = self.aligned_pairs.get(&base_sgpr) {
+            return o;
+        }
+        let vr = self.vreg(Class::S, 2);
+        self.salu("S_MOV_B32", O::R(vr, 0), vec![O::PS(base_sgpr)]);
+        self.salu("S_MOV_B32", O::R(vr, 1), vec![O::PS(base_sgpr + 1)]);
+        let o = O::R(vr, 0);
+        self.aligned_pairs.insert(base_sgpr, o);
+        o
+    }
+
     fn load_descriptor_table(&mut self) {
-        let Some(desc_base) = self.abi.desc_table_sgpr() else { return; };
+        if !self.abi.descriptor_table {
+            for i in 0..self.abi.buffers.len() {
+                let sg = self.abi.buffer_sgpr(i);
+                self.aligned_user_pair(sg);
+            }
+        }
+        if let Some(p) = self.abi.push_sgpr() {
+            self.aligned_user_pair(p);
+        }
+        if let Some(vb) = self.abi.vertex_buffer_sgpr() {
+            self.aligned_user_pair(vb);
+        }
+        if let Some(vt) = self.abi.vertex_table_sgpr() {
+            self.aligned_user_pair(vt);
+        }
+        let Some(desc_sgpr) = self.abi.desc_table_sgpr() else { return; };
+        let desc_base = self.aligned_user_pair(desc_sgpr);
         for i in 0..self.abi.buffers.len() {
             let vr = self.vreg(Class::S, 2);
             self.mi.push(MI::Smem {
                 name: "S_LOAD_B64",
                 sdst: O::R(vr, 0),
-                sbase: O::PS(desc_base),
+                sbase: desc_base,
                 soff: None,
                 ioff: self.abi.desc_buffer_offset(i) as i32,
             });
@@ -677,7 +728,7 @@ impl<'a> Isel<'a> {
             self.mi.push(MI::Smem {
                 name: "S_LOAD_B256",
                 sdst: O::R(vr, 0),
-                sbase: O::PS(desc_base),
+                sbase: desc_base,
                 soff: None,
                 ioff: self.abi.desc_image_offset(i) as i32,
             });
@@ -688,7 +739,7 @@ impl<'a> Isel<'a> {
             self.mi.push(MI::Smem {
                 name: "S_LOAD_B128",
                 sdst: O::R(vr, 0),
-                sbase: O::PS(desc_base),
+                sbase: desc_base,
                 soff: None,
                 ioff: self.abi.desc_sampler_offset(i) as i32,
             });
@@ -699,7 +750,7 @@ impl<'a> Isel<'a> {
             self.mi.push(MI::Smem {
                 name: "S_LOAD_B128",
                 sdst: O::R(vr, 0),
-                sbase: O::PS(desc_base),
+                sbase: desc_base,
                 soff: None,
                 ioff: self.abi.desc_accel_offset(i) as i32,
             });
@@ -1481,93 +1532,10 @@ impl<'a> Isel<'a> {
                 let O::R(rsrc_vr, _) = self.image_rsrc(*image)? else {
                     return Err(Error::Internal("image_rsrc did not return a register".into()));
                 };
-                let word1 = O::R(rsrc_vr, 1);
-                let word2 = O::R(rsrc_vr, 2);
-                // GFX12 SQ_IMG_RSRC:
-                // - WORD1[29:25] = BASE_LEVEL
-                // - WIDTH-1 = WORD1[31:30] | (WORD2[13:0] << 2)
-                // - HEIGHT-1 = WORD2[29:14]
-                // - WORD3[31:28] = TYPE (10 = 3D, 13 = 2D_ARRAY)
-                // - WORD4[13:0] = DEPTH-1 (depth for 3D, array_layers for 2DArray)
-                let s = |me: &mut Self| O::R(me.vreg(Class::S, 1), 0);
-                let (base_level, w_lo, w_hi, w_m1, w_base) = (s(self), s(self), s(self), s(self), s(self));
-                self.salu("S_BFE_U32", base_level, vec![word1, O::Imm(0x5_0019)]);
-                self.salu("S_BFE_U32", w_lo, vec![word1, O::Imm(0x2_001e)]);
-                self.salu("S_BFE_U32", w_hi, vec![word2, O::Imm(0xe_0000)]);
-                self.salu("S_LSHL_B32", w_hi, vec![w_hi, O::Imm(2)]);
-                self.salu("S_OR_B32", w_m1, vec![w_hi, w_lo]);
-                self.salu("S_ADD_CO_U32", w_base, vec![w_m1, O::Imm(1)]);
-
-                let (h_m1, h_base) = (s(self), s(self));
-                self.salu("S_BFE_U32", h_m1, vec![word2, O::Imm(0x10_000e)]);
-                self.salu("S_ADD_CO_U32", h_base, vec![h_m1, O::Imm(1)]);
-
                 let out_id = res.unwrap();
                 let comps = self.ty(out_id).comps();
                 let dst = self.def_v(out_id);
-                if let Some(l) = lod {
-                    let lod_in = self.in_vgpr(*l)?;
-                    let lod_clamped = O::R(self.vreg(Class::V, 1), 0);
-                    let lod_sum = O::R(self.vreg(Class::V, 1), 0);
-                    let lod_v = O::R(self.vreg(Class::V, 1), 0);
-                    // Clamp input lod first so lod_in + base_level cannot wrap u32, then clamp total to 31.
-                    self.valu("V_MIN_U32", lod_clamped, vec![O::Imm(31), lod_in], 0);
-                    self.valu("V_ADD_NC_U32", lod_sum, vec![lod_clamped, base_level], 0);
-                    self.valu("V_MIN_U32", lod_v, vec![O::Imm(31), lod_sum], 0);
-                    for (idx, base_s) in [(0usize, w_base), (1usize, h_base)] {
-                        if idx < comps {
-                            let sh = O::R(self.vreg(Class::V, 1), 0);
-                            self.valu("V_LSHRREV_B32", sh, vec![lod_v, base_s], 0);
-                            self.valu("V_MAX_U32", O::R(dst, idx as u8), vec![O::Imm(1), sh], 0);
-                        }
-                    }
-                    if comps >= 3 {
-                        let word3 = O::R(rsrc_vr, 3);
-                        let word4 = O::R(rsrc_vr, 4);
-                        let (depth_m1, depth_base, rsrc_type, tmp, is_3d_mask) =
-                            (s(self), s(self), s(self), s(self), s(self));
-                        self.salu("S_BFE_U32", depth_m1, vec![word4, O::Imm(0xe_0000)]);
-                        self.salu("S_ADD_CO_U32", depth_base, vec![depth_m1, O::Imm(1)]);
-                        self.salu("S_BFE_U32", rsrc_type, vec![word3, O::Imm(0x4_001c)]);
-                        // SCC = 0 iff SQ_RSRC_IMG_3D (10), where depth scales with mip level.
-                        self.salu("S_XOR_B32", tmp, vec![rsrc_type, O::Imm(10)]);
-                        self.salu("S_CSELECT_B32", is_3d_mask, vec![O::Imm(0), O::Imm(u32::MAX)]);
-                        let sh_d = O::R(self.vreg(Class::V, 1), 0);
-                        let max_d = O::R(self.vreg(Class::V, 1), 0);
-                        let depth_v = O::R(self.vreg(Class::V, 1), 0);
-                        self.valu("V_LSHRREV_B32", sh_d, vec![lod_v, depth_base], 0);
-                        self.valu("V_MAX_U32", max_d, vec![O::Imm(1), sh_d], 0);
-                        self.valu("V_MOV_B32", depth_v, vec![depth_base], 0);
-                        self.valu("V_CNDMASK_B32", O::R(dst, 2), vec![depth_v, max_d, is_3d_mask], 0);
-                    }
-                } else {
-                    for (idx, base_s) in [(0usize, w_base), (1usize, h_base)] {
-                        if idx < comps {
-                            let (sh, clamped) = (s(self), s(self));
-                            self.salu("S_LSHR_B32", sh, vec![base_s, base_level]);
-                            self.salu("S_MAX_U32", clamped, vec![O::Imm(1), sh]);
-                            self.valu("V_MOV_B32", O::R(dst, idx as u8), vec![clamped], 0);
-                        }
-                    }
-                    if comps >= 3 {
-                        let word3 = O::R(rsrc_vr, 3);
-                        let word4 = O::R(rsrc_vr, 4);
-                        let (depth_m1, depth_base, rsrc_type, d_sh, d_clamped, tmp, d_out) =
-                            (s(self), s(self), s(self), s(self), s(self), s(self), s(self));
-                        self.salu("S_BFE_U32", depth_m1, vec![word4, O::Imm(0xe_0000)]);
-                        self.salu("S_ADD_CO_U32", depth_base, vec![depth_m1, O::Imm(1)]);
-                        self.salu("S_BFE_U32", rsrc_type, vec![word3, O::Imm(0x4_001c)]);
-                        self.salu("S_LSHR_B32", d_sh, vec![depth_base, base_level]);
-                        self.salu("S_MAX_U32", d_clamped, vec![O::Imm(1), d_sh]);
-                        // SCC = 0 iff SQ_RSRC_IMG_3D (10), where depth scales with base_level.
-                        self.salu("S_XOR_B32", tmp, vec![rsrc_type, O::Imm(10)]);
-                        self.salu("S_CSELECT_B32", d_out, vec![depth_base, d_clamped]);
-                        self.valu("V_MOV_B32", O::R(dst, 2), vec![d_out], 0);
-                    }
-                }
-                for idx in 3..comps {
-                    self.valu("V_MOV_B32", O::R(dst, idx as u8), vec![O::Imm(1)], 0);
-                }
+                self.emit_image_query_size(rsrc_vr, *lod, dst, comps)?;
             }
             Op::RayQueryInitialize {
                 rq,
@@ -1592,6 +1560,930 @@ impl<'a> Isel<'a> {
             Op::IgnoreIntersection | Op::TerminateRay | Op::ReportIntersection { .. } => {
                 return unsup("IgnoreIntersection/TerminateRay/ReportIntersection require compile_rt_uber_kernel")
             }
+            Op::LoadIndexed { set, binding, array_index, non_uniform, offset } => {
+                self.emit_load_indexed(*set, *binding, *array_index, *non_uniform, *offset, res.unwrap())?;
+            }
+            Op::StoreIndexed { set, binding, array_index, non_uniform, offset, val } => {
+                self.emit_store_indexed(*set, *binding, *array_index, *non_uniform, *offset, *val)?;
+            }
+            Op::AtomicIndexed { op, set, binding, array_index, non_uniform, offset, val } => {
+                self.emit_atomic_indexed(*op, *set, *binding, *array_index, *non_uniform, *offset, *val, res.unwrap())?;
+            }
+            Op::AtomicCompareExchangeIndexed { set, binding, array_index, non_uniform, offset, expected, desired } => {
+                self.emit_atomic_cmpxchg_indexed(*set, *binding, *array_index, *non_uniform, *offset, *expected, *desired, res.unwrap())?;
+            }
+            Op::ImageSampleIndexed { image, sampler, coord, bias, lod, dref, dim } => {
+                self.emit_image_sample_indexed(*image, *sampler, *coord, *bias, *lod, *dref, *dim, res.unwrap())?;
+            }
+            Op::ImageLoadIndexed { set, binding, array_index, non_uniform, coord, lod } => {
+                self.emit_image_load_indexed(*set, *binding, *array_index, *non_uniform, *coord, *lod, res.unwrap())?;
+            }
+            Op::ImageStoreIndexed { set, binding, array_index, non_uniform, coord, texel } => {
+                self.emit_image_store_indexed(*set, *binding, *array_index, *non_uniform, *coord, *texel)?;
+            }
+            Op::ImageQuerySizeIndexed { set, binding, array_index, non_uniform, lod } => {
+                self.emit_image_query_size_indexed(*set, *binding, *array_index, *non_uniform, *lod, res.unwrap())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_vgpr(&mut self, o: O) -> O {
+        match o {
+            O::PV(_) => o,
+            O::R(vr, _) if self.vregs[vr as usize].class == Class::V => o,
+            _ => {
+                let t = self.vreg(Class::V, 1);
+                self.valu("V_MOV_B32", O::R(t, 0), vec![o], 0);
+                O::R(t, 0)
+            }
+        }
+    }
+
+    fn ensure_sgpr(&mut self, o: O) -> O {
+        match o {
+            O::Imm(_) | O::PS(_) => o,
+            O::R(vr, _) if self.vregs[vr as usize].class == Class::S => o,
+            _ => {
+                let t = self.vreg(Class::S, 1);
+                self.mi.push(MI::Valu {
+                    name: "V_READFIRSTLANE_B32",
+                    dst: O::R(t, 0),
+                    sdst: None,
+                    src: vec![o],
+                    neg: 0,
+                });
+                O::R(t, 0)
+            }
+        }
+    }
+
+    fn emit_buffer_vgpr_addr(&mut self, off: ValueId) -> Result<(O, i32), Error> {
+        let (vaddr, ioff) = self.address(off)?;
+        Ok((self.ensure_vgpr(vaddr), ioff))
+    }
+
+    fn load_desc_array_header(
+        &mut self,
+        set: u32,
+        binding: u32,
+        kind: DescriptorArrayKind,
+    ) -> Result<VR, Error> {
+        let idx = self
+            .abi
+            .descriptor_arrays
+            .iter()
+            .position(|d| d.set == set && d.binding == binding && d.kind == kind)
+            .ok_or_else(|| Error::Internal(format!("descriptor array ({set}, {binding}, {kind:?}) not in ABI")))?;
+        let desc_sgpr = self
+            .abi
+            .desc_table_sgpr()
+            .ok_or_else(|| Error::Internal("descriptor_table_sgpr missing".into()))?;
+        let desc_base = self.aligned_user_pair(desc_sgpr);
+        let hdr = self.vreg(Class::S, 4);
+        self.mi.push(MI::Smem {
+            name: "S_LOAD_B128",
+            sdst: O::R(hdr, 0),
+            sbase: desc_base,
+            soff: None,
+            ioff: self.abi.desc_array_offset(idx) as i32,
+        });
+        Ok(hdr)
+    }
+
+    /// Compute 64-bit element GPU VA `base_va + u64(idx_s) * u64(stride)` in a 2-SGPR pair.
+    fn compute_elem_va(&mut self, hdr: VR, idx_s: O) -> VR {
+        let elem_va = self.vreg(Class::S, 2);
+        let off_lo = O::R(self.vreg(Class::S, 1), 0);
+        let off_hi = O::R(self.vreg(Class::S, 1), 0);
+        self.salu("S_MUL_I32", off_lo, vec![idx_s, O::R(hdr, 3)]);
+        self.salu("S_MUL_HI_U32", off_hi, vec![idx_s, O::R(hdr, 3)]);
+        self.salu("S_ADD_CO_U32", O::R(elem_va, 0), vec![O::R(hdr, 0), off_lo]);
+        self.salu("S_ADD_CO_CI_U32", O::R(elem_va, 1), vec![O::R(hdr, 1), off_hi]);
+        elem_va
+    }
+
+    fn emit_indexed_with_bounds<F>(
+        &mut self,
+        idx: ValueId,
+        non_uniform: bool,
+        set: u32,
+        binding: u32,
+        kind: DescriptorArrayKind,
+        zero_dst: Option<(VR, u8)>,
+        frag_mask: bool,
+        emit_body: F,
+    ) -> Result<(), Error>
+    where
+        F: FnOnce(&mut Self, O) -> Result<(), Error>,
+    {
+        if let Some((zdst, zcomps)) = zero_dst {
+            for c in 0..zcomps {
+                self.valu("V_MOV_B32", O::R(zdst, c), vec![O::Imm(0)], 0);
+            }
+        }
+        let frag_save = if frag_mask {
+            self.mask_fragment_side_effect_start()
+        } else {
+            None
+        };
+        let hdr = self.load_desc_array_header(set, binding, kind)?;
+        let waterfall = non_uniform || !self.u.is_uniform(idx);
+        let idx_raw = self.src(idx, 0)?;
+
+        if !waterfall {
+            let idx_o = self.ensure_sgpr(idx_raw);
+            let skip = self.label();
+            self.mi.push(MI::Sopc {
+                name: "S_CMP_LT_U32",
+                src: [idx_o, O::R(hdr, 2)],
+            });
+            self.mi.push(MI::Branch {
+                name: "S_CBRANCH_SCC0",
+                target: skip,
+            });
+            let elem_va = self.compute_elem_va(hdr, idx_o);
+            emit_body(self, O::R(elem_va, 0))?;
+            self.mi.push(MI::Label(skip));
+        } else {
+            let v_idx = self.ensure_vgpr(idx_raw);
+            let save_exec = self.vreg(Class::S, 1);
+            self.salu("S_MOV_B32", O::R(save_exec, 0), vec![O::Exec]);
+            let in_bounds = self.vreg(Class::S, 1);
+            self.valu("V_CMP_LT_U32", O::R(in_bounds, 0), vec![v_idx, O::R(hdr, 2)], 0);
+            self.salu("S_AND_B32", O::Exec, vec![O::Exec, O::R(in_bounds, 0)]);
+            let skip = self.label();
+            let wf = self.label();
+            self.mi.push(MI::Branch {
+                name: "S_CBRANCH_EXECZ",
+                target: skip,
+            });
+            self.mi.push(MI::LoopBegin);
+            self.mi.push(MI::Label(wf));
+            let s_first = O::R(self.vreg(Class::S, 1), 0);
+            self.mi.push(MI::Valu {
+                name: "V_READFIRSTLANE_B32",
+                dst: s_first,
+                sdst: None,
+                src: vec![v_idx],
+                neg: 0,
+            });
+            let s_eq = O::R(self.vreg(Class::S, 1), 0);
+            self.valu("V_CMP_EQ_U32", s_eq, vec![s_first, v_idx], 0);
+            let s_prev = O::R(self.vreg(Class::S, 1), 0);
+            self.salu("S_AND_SAVEEXEC_B32", s_prev, vec![s_eq]);
+            let elem_va = self.compute_elem_va(hdr, s_first);
+            emit_body(self, O::R(elem_va, 0))?;
+            self.salu("S_XOR_B32", O::Exec, vec![s_prev, O::Exec]);
+            self.mi.push(MI::Branch {
+                name: "S_CBRANCH_EXECNZ",
+                target: wf,
+            });
+            self.mi.push(MI::LoopEnd);
+            self.mi.push(MI::Label(skip));
+            self.salu("S_MOV_B32", O::Exec, vec![O::R(save_exec, 0)]);
+        }
+        self.mask_fragment_side_effect_end(frag_save);
+        Ok(())
+    }
+
+    fn emit_load_indexed(
+        &mut self,
+        set: u32,
+        binding: u32,
+        array_index: ValueId,
+        non_uniform: bool,
+        offset: ValueId,
+        res: ValueId,
+    ) -> Result<(), Error> {
+        if self.ty(res) == Ty::BOOL {
+            return unsup("bool load");
+        }
+        let comps = self.ty(res).comps() as u8;
+        let name = match comps {
+            1 => "GLOBAL_LOAD_B32",
+            2 => "GLOBAL_LOAD_B64",
+            3 => "GLOBAL_LOAD_B96",
+            _ => "GLOBAL_LOAD_B128",
+        };
+        let (vaddr, ioff) = self.emit_buffer_vgpr_addr(offset)?;
+        let d = self.def_v(res);
+        self.emit_indexed_with_bounds(
+            array_index,
+            non_uniform,
+            set,
+            binding,
+            DescriptorArrayKind::Buffer,
+            Some((d, comps)),
+            false,
+            |me, elem_va| {
+                let buf_va = me.vreg(Class::S, 2);
+                me.mi.push(MI::Smem {
+                    name: "S_LOAD_B64",
+                    sdst: O::R(buf_va, 0),
+                    sbase: elem_va,
+                    soff: None,
+                    ioff: 0,
+                });
+                me.mi.push(MI::Global {
+                    name,
+                    vdst: Some(O::R(d, 0)),
+                    vaddr,
+                    saddr: O::R(buf_va, 0),
+                    data: None,
+                    ioff,
+                    th: 0,
+                    scope: 0,
+                });
+                Ok(())
+            },
+        )
+    }
+
+    fn emit_store_indexed(
+        &mut self,
+        set: u32,
+        binding: u32,
+        array_index: ValueId,
+        non_uniform: bool,
+        offset: ValueId,
+        val: ValueId,
+    ) -> Result<(), Error> {
+        let name = match self.ty(val).comps() {
+            1 => "GLOBAL_STORE_B32",
+            2 => "GLOBAL_STORE_B64",
+            3 => "GLOBAL_STORE_B96",
+            _ => "GLOBAL_STORE_B128",
+        };
+        let (vaddr, ioff) = self.emit_buffer_vgpr_addr(offset)?;
+        let data = self.vgroup(val)?;
+        self.emit_indexed_with_bounds(
+            array_index,
+            non_uniform,
+            set,
+            binding,
+            DescriptorArrayKind::Buffer,
+            None,
+            true,
+            |me, elem_va| {
+                let buf_va = me.vreg(Class::S, 2);
+                me.mi.push(MI::Smem {
+                    name: "S_LOAD_B64",
+                    sdst: O::R(buf_va, 0),
+                    sbase: elem_va,
+                    soff: None,
+                    ioff: 0,
+                });
+                me.mi.push(MI::Global {
+                    name,
+                    vdst: None,
+                    vaddr,
+                    saddr: O::R(buf_va, 0),
+                    data: Some(data),
+                    ioff,
+                    th: 0,
+                    scope: 0,
+                });
+                Ok(())
+            },
+        )
+    }
+
+    fn emit_atomic_indexed(
+        &mut self,
+        o: AtomicOp,
+        set: u32,
+        binding: u32,
+        array_index: ValueId,
+        non_uniform: bool,
+        offset: ValueId,
+        val: ValueId,
+        res: ValueId,
+    ) -> Result<(), Error> {
+        let name = match o {
+            AtomicOp::Add => "GLOBAL_ATOMIC_ADD_U32",
+            AtomicOp::And => "GLOBAL_ATOMIC_AND_B32",
+            AtomicOp::Or => "GLOBAL_ATOMIC_OR_B32",
+            AtomicOp::Xor => "GLOBAL_ATOMIC_XOR_B32",
+            AtomicOp::SMin => "GLOBAL_ATOMIC_MIN_I32",
+            AtomicOp::SMax => "GLOBAL_ATOMIC_MAX_I32",
+            AtomicOp::UMin => "GLOBAL_ATOMIC_MIN_U32",
+            AtomicOp::UMax => "GLOBAL_ATOMIC_MAX_U32",
+            AtomicOp::Exchange => "GLOBAL_ATOMIC_SWAP_B32",
+        };
+        let used = self.uses.get(&res).copied().unwrap_or(0) > 0;
+        let (vaddr, ioff) = self.emit_buffer_vgpr_addr(offset)?;
+        let data = self.vgroup(val)?;
+        let d = if used { Some(self.def_v(res)) } else { None };
+        let vdst = d.map(|vr| O::R(vr, 0));
+        self.emit_indexed_with_bounds(
+            array_index,
+            non_uniform,
+            set,
+            binding,
+            DescriptorArrayKind::Buffer,
+            d.map(|vr| (vr, 1)),
+            true,
+            |me, elem_va| {
+                let buf_va = me.vreg(Class::S, 2);
+                me.mi.push(MI::Smem {
+                    name: "S_LOAD_B64",
+                    sdst: O::R(buf_va, 0),
+                    sbase: elem_va,
+                    soff: None,
+                    ioff: 0,
+                });
+                me.mi.push(MI::Global {
+                    name,
+                    vdst,
+                    vaddr,
+                    saddr: O::R(buf_va, 0),
+                    data: Some(data),
+                    ioff,
+                    th: used as u8,
+                    scope: 2,
+                });
+                Ok(())
+            },
+        )
+    }
+
+    fn emit_atomic_cmpxchg_indexed(
+        &mut self,
+        set: u32,
+        binding: u32,
+        array_index: ValueId,
+        non_uniform: bool,
+        offset: ValueId,
+        expected: ValueId,
+        desired: ValueId,
+        res: ValueId,
+    ) -> Result<(), Error> {
+        let used = self.uses.get(&res).copied().unwrap_or(0) > 0;
+        let (vaddr, ioff) = self.emit_buffer_vgpr_addr(offset)?;
+        let data = self.vreg(Class::V, 2);
+        let des_val = self.src(desired, 0)?;
+        self.valu("V_MOV_B32", O::R(data, 0), vec![des_val], 0);
+        let exp_val = self.src(expected, 0)?;
+        self.valu("V_MOV_B32", O::R(data, 1), vec![exp_val], 0);
+        let d = if used { Some(self.def_v(res)) } else { None };
+        let vdst = d.map(|vr| O::R(vr, 0));
+        self.emit_indexed_with_bounds(
+            array_index,
+            non_uniform,
+            set,
+            binding,
+            DescriptorArrayKind::Buffer,
+            d.map(|vr| (vr, 1)),
+            true,
+            |me, elem_va| {
+                let buf_va = me.vreg(Class::S, 2);
+                me.mi.push(MI::Smem {
+                    name: "S_LOAD_B64",
+                    sdst: O::R(buf_va, 0),
+                    sbase: elem_va,
+                    soff: None,
+                    ioff: 0,
+                });
+                me.mi.push(MI::Global {
+                    name: "GLOBAL_ATOMIC_CMPSWAP_B32",
+                    vdst,
+                    vaddr,
+                    saddr: O::R(buf_va, 0),
+                    data: Some(O::R(data, 0)),
+                    ioff,
+                    th: used as u8,
+                    scope: 2,
+                });
+                Ok(())
+            },
+        )
+    }
+
+    fn emit_image_sample_indexed(
+        &mut self,
+        image: DescriptorSource,
+        sampler: Option<DescriptorSource>,
+        coord: ValueId,
+        bias: Option<ValueId>,
+        lod: Option<ValueId>,
+        dref: Option<ValueId>,
+        dim: ImageDim,
+        res: ValueId,
+    ) -> Result<(), Error> {
+        let (coords, hw_dim) = self.sample_coord_dim(coord, dim)?;
+        let (name, args, dmask, zcomps): (&'static str, Vec<O>, u8, u8) = if let Some(dr) = dref {
+            let d = self.src(dr, 0)?;
+            let mut a = Vec::with_capacity(2 + coords.len());
+            a.push(d);
+            a.extend(coords);
+            let n = if let Some(l) = lod {
+                a.push(self.src(l, 0)?);
+                "IMAGE_SAMPLE_C_L"
+            } else {
+                "IMAGE_SAMPLE_C_LZ"
+            };
+            (n, a, 0x1, 1)
+        } else if let Some(l) = lod {
+            let ls = self.src(l, 0)?;
+            let mut a = coords;
+            a.push(ls);
+            ("IMAGE_SAMPLE_L", a, 0xf, 4)
+        } else if let Some(bv) = bias {
+            let b = self.src(bv, 0)?;
+            if self.f.stage == Stage::Fragment {
+                let mut a = Vec::with_capacity(1 + coords.len());
+                a.push(b);
+                a.extend(coords);
+                ("IMAGE_SAMPLE_B", a, 0xf, 4)
+            } else {
+                let mut a = coords;
+                a.push(b);
+                ("IMAGE_SAMPLE_L", a, 0xf, 4)
+            }
+        } else {
+            let n = if self.f.stage == Stage::Fragment { "IMAGE_SAMPLE" } else { "IMAGE_SAMPLE_LZ" };
+            (n, coords, 0xf, 4)
+        };
+        let addr_count = args.len() as u8;
+        let vaddr = self.pack_vaddr(&args);
+        let dst_vr = self.def_v(res);
+        let vdst = O::R(dst_vr, 0);
+
+        match (image, sampler) {
+            (
+                DescriptorSource::Array { set, binding, index, non_uniform },
+                None,
+            ) => self.emit_indexed_with_bounds(
+                index,
+                non_uniform,
+                set,
+                binding,
+                DescriptorArrayKind::CombinedImageSampler,
+                Some((dst_vr, zcomps)),
+                false,
+                |me, elem_va| {
+                    let rsrc = me.vreg(Class::S, 8);
+                    me.mi.push(MI::Smem {
+                        name: "S_LOAD_B256",
+                        sdst: O::R(rsrc, 0),
+                        sbase: elem_va,
+                        soff: None,
+                        ioff: 0,
+                    });
+                    let samp = me.vreg(Class::S, 4);
+                    me.mi.push(MI::Smem {
+                        name: "S_LOAD_B128",
+                        sdst: O::R(samp, 0),
+                        sbase: elem_va,
+                        soff: None,
+                        ioff: 32,
+                    });
+                    me.mi.push(MI::Sample {
+                        name,
+                        vdst,
+                        vaddr,
+                        rsrc: O::R(rsrc, 0),
+                        samp: O::R(samp, 0),
+                        dim: hw_dim,
+                        dmask,
+                        unorm: false,
+                        addr_count,
+                    });
+                    Ok(())
+                },
+            ),
+            (
+                DescriptorSource::Array { set, binding, index, non_uniform },
+                Some(DescriptorSource::Scalar(ss, sb)),
+            ) => {
+                let samp = self.sampler_rsrc((ss, sb))?;
+                self.emit_indexed_with_bounds(
+                    index,
+                    non_uniform,
+                    set,
+                    binding,
+                    DescriptorArrayKind::SampledImage,
+                    Some((dst_vr, zcomps)),
+                    false,
+                    |me, elem_va| {
+                        let rsrc = me.vreg(Class::S, 8);
+                        me.mi.push(MI::Smem {
+                            name: "S_LOAD_B256",
+                            sdst: O::R(rsrc, 0),
+                            sbase: elem_va,
+                            soff: None,
+                            ioff: 0,
+                        });
+                        me.mi.push(MI::Sample {
+                            name,
+                            vdst,
+                            vaddr,
+                            rsrc: O::R(rsrc, 0),
+                            samp,
+                            dim: hw_dim,
+                            dmask,
+                            unorm: false,
+                            addr_count,
+                        });
+                        Ok(())
+                    },
+                )
+            }
+            (
+                DescriptorSource::Scalar(is, ib),
+                Some(DescriptorSource::Array { set, binding, index, non_uniform }),
+            ) => {
+                let rsrc = self.image_rsrc((is, ib))?;
+                self.emit_indexed_with_bounds(
+                    index,
+                    non_uniform,
+                    set,
+                    binding,
+                    DescriptorArrayKind::Sampler,
+                    Some((dst_vr, zcomps)),
+                    false,
+                    |me, elem_va| {
+                        let samp = me.vreg(Class::S, 4);
+                        me.mi.push(MI::Smem {
+                            name: "S_LOAD_B128",
+                            sdst: O::R(samp, 0),
+                            sbase: elem_va,
+                            soff: None,
+                            ioff: 0,
+                        });
+                        me.mi.push(MI::Sample {
+                            name,
+                            vdst,
+                            vaddr,
+                            rsrc,
+                            samp: O::R(samp, 0),
+                            dim: hw_dim,
+                            dmask,
+                            unorm: false,
+                            addr_count,
+                        });
+                        Ok(())
+                    },
+                )
+            }
+            (
+                DescriptorSource::Array { set: is, binding: ib, index: idx_i, non_uniform: nu_i },
+                Some(DescriptorSource::Array { set: ss, binding: sb, index: idx_s, non_uniform: nu_s }),
+            ) => {
+                for c in 0..zcomps {
+                    self.valu("V_MOV_B32", O::R(dst_vr, c), vec![O::Imm(0)], 0);
+                }
+                let hdr_i = self.load_desc_array_header(is, ib, DescriptorArrayKind::SampledImage)?;
+                let hdr_s = self.load_desc_array_header(ss, sb, DescriptorArrayKind::Sampler)?;
+                let waterfall = nu_i || nu_s || !self.u.is_uniform(idx_i) || !self.u.is_uniform(idx_s);
+                let ri = self.src(idx_i, 0)?;
+                let rs = self.src(idx_s, 0)?;
+                if !waterfall {
+                    let oi = self.ensure_sgpr(ri);
+                    let os = self.ensure_sgpr(rs);
+                    let skip = self.label();
+                    self.mi.push(MI::Sopc { name: "S_CMP_LT_U32", src: [oi, O::R(hdr_i, 2)] });
+                    self.mi.push(MI::Branch { name: "S_CBRANCH_SCC0", target: skip });
+                    self.mi.push(MI::Sopc { name: "S_CMP_LT_U32", src: [os, O::R(hdr_s, 2)] });
+                    self.mi.push(MI::Branch { name: "S_CBRANCH_SCC0", target: skip });
+                    let eva_i = self.compute_elem_va(hdr_i, oi);
+                    let eva_s = self.compute_elem_va(hdr_s, os);
+                    let rsrc = self.vreg(Class::S, 8);
+                    self.mi.push(MI::Smem { name: "S_LOAD_B256", sdst: O::R(rsrc, 0), sbase: O::R(eva_i, 0), soff: None, ioff: 0 });
+                    let samp = self.vreg(Class::S, 4);
+                    self.mi.push(MI::Smem { name: "S_LOAD_B128", sdst: O::R(samp, 0), sbase: O::R(eva_s, 0), soff: None, ioff: 0 });
+                    self.mi.push(MI::Sample {
+                        name,
+                        vdst,
+                        vaddr,
+                        rsrc: O::R(rsrc, 0),
+                        samp: O::R(samp, 0),
+                        dim: hw_dim,
+                        dmask,
+                        unorm: false,
+                        addr_count,
+                    });
+                    self.mi.push(MI::Label(skip));
+                } else {
+                    let vi = self.ensure_vgpr(ri);
+                    let vs = self.ensure_vgpr(rs);
+                    let save_exec = self.vreg(Class::S, 1);
+                    self.salu("S_MOV_B32", O::R(save_exec, 0), vec![O::Exec]);
+                    let ib_i = O::R(self.vreg(Class::S, 1), 0);
+                    let ib_s = O::R(self.vreg(Class::S, 1), 0);
+                    let ib_both = O::R(self.vreg(Class::S, 1), 0);
+                    self.valu("V_CMP_LT_U32", ib_i, vec![vi, O::R(hdr_i, 2)], 0);
+                    self.valu("V_CMP_LT_U32", ib_s, vec![vs, O::R(hdr_s, 2)], 0);
+                    self.salu("S_AND_B32", ib_both, vec![ib_i, ib_s]);
+                    self.salu("S_AND_B32", O::Exec, vec![O::Exec, ib_both]);
+                    let skip = self.label();
+                    let wf = self.label();
+                    self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: skip });
+                    self.mi.push(MI::LoopBegin);
+                    self.mi.push(MI::Label(wf));
+                    let fi = O::R(self.vreg(Class::S, 1), 0);
+                    let fs = O::R(self.vreg(Class::S, 1), 0);
+                    self.mi.push(MI::Valu { name: "V_READFIRSTLANE_B32", dst: fi, sdst: None, src: vec![vi], neg: 0 });
+                    self.mi.push(MI::Valu { name: "V_READFIRSTLANE_B32", dst: fs, sdst: None, src: vec![vs], neg: 0 });
+                    let eq_i = O::R(self.vreg(Class::S, 1), 0);
+                    let eq_s = O::R(self.vreg(Class::S, 1), 0);
+                    let eq_both = O::R(self.vreg(Class::S, 1), 0);
+                    self.valu("V_CMP_EQ_U32", eq_i, vec![fi, vi], 0);
+                    self.valu("V_CMP_EQ_U32", eq_s, vec![fs, vs], 0);
+                    self.salu("S_AND_B32", eq_both, vec![eq_i, eq_s]);
+                    let s_prev = O::R(self.vreg(Class::S, 1), 0);
+                    self.salu("S_AND_SAVEEXEC_B32", s_prev, vec![eq_both]);
+                    let eva_i = self.compute_elem_va(hdr_i, fi);
+                    let eva_s = self.compute_elem_va(hdr_s, fs);
+                    let rsrc = self.vreg(Class::S, 8);
+                    self.mi.push(MI::Smem { name: "S_LOAD_B256", sdst: O::R(rsrc, 0), sbase: O::R(eva_i, 0), soff: None, ioff: 0 });
+                    let samp = self.vreg(Class::S, 4);
+                    self.mi.push(MI::Smem { name: "S_LOAD_B128", sdst: O::R(samp, 0), sbase: O::R(eva_s, 0), soff: None, ioff: 0 });
+                    self.mi.push(MI::Sample {
+                        name,
+                        vdst,
+                        vaddr,
+                        rsrc: O::R(rsrc, 0),
+                        samp: O::R(samp, 0),
+                        dim: hw_dim,
+                        dmask,
+                        unorm: false,
+                        addr_count,
+                    });
+                    self.salu("S_XOR_B32", O::Exec, vec![s_prev, O::Exec]);
+                    self.mi.push(MI::Branch { name: "S_CBRANCH_EXECNZ", target: wf });
+                    self.mi.push(MI::LoopEnd);
+                    self.mi.push(MI::Label(skip));
+                    self.salu("S_MOV_B32", O::Exec, vec![O::R(save_exec, 0)]);
+                }
+                Ok(())
+            }
+            (DescriptorSource::Scalar(is, ib), Some(DescriptorSource::Scalar(ss, sb))) => {
+                let rsrc = self.image_rsrc((is, ib))?;
+                let samp = self.sampler_rsrc((ss, sb))?;
+                self.mi.push(MI::Sample {
+                    name,
+                    vdst,
+                    vaddr,
+                    rsrc,
+                    samp,
+                    dim: hw_dim,
+                    dmask,
+                    unorm: false,
+                    addr_count,
+                });
+                Ok(())
+            }
+            (DescriptorSource::Scalar(..), None) => Err(Error::Internal("scalar ImageSampleIndexed".into())),
+        }
+    }
+
+    fn image_array_kind_for(&self, set: u32, binding: u32) -> Result<DescriptorArrayKind, Error> {
+        self.abi
+            .descriptor_arrays
+            .iter()
+            .find(|d| {
+                d.set == set
+                    && d.binding == binding
+                    && matches!(
+                        d.kind,
+                        DescriptorArrayKind::StorageImage
+                            | DescriptorArrayKind::SampledImage
+                            | DescriptorArrayKind::CombinedImageSampler
+                    )
+            })
+            .map(|d| d.kind)
+            .ok_or_else(|| Error::Internal(format!("image array ({set}, {binding}) not in ABI")))
+    }
+
+    fn emit_image_load_indexed(
+        &mut self,
+        set: u32,
+        binding: u32,
+        array_index: ValueId,
+        non_uniform: bool,
+        coord: ValueId,
+        lod: Option<ValueId>,
+        res: ValueId,
+    ) -> Result<(), Error> {
+        let kind = self.image_array_kind_for(set, binding)?;
+        let n = self.ty(coord).comps() as u8;
+        let dim = if n == 1 { 0 } else if n == 2 { 1 } else { 2 };
+        let (name, vaddr, addr_count) = match lod {
+            None => ("IMAGE_LOAD", self.vgroup(coord)?, n),
+            Some(l) => {
+                let va = self.vreg(Class::V, n + 1);
+                for c in 0..n {
+                    let s = self.src(coord, c)?;
+                    self.valu("V_MOV_B32", O::R(va, c), vec![s], 0);
+                }
+                let ls = self.src(l, 0)?;
+                self.valu("V_MOV_B32", O::R(va, n), vec![ls], 0);
+                ("IMAGE_LOAD_MIP", O::R(va, 0), n + 1)
+            }
+        };
+        let dst_vr = self.def_v(res);
+        self.emit_indexed_with_bounds(
+            array_index,
+            non_uniform,
+            set,
+            binding,
+            kind,
+            Some((dst_vr, 4)),
+            false,
+            |me, elem_va| {
+                let rsrc = me.vreg(Class::S, 8);
+                me.mi.push(MI::Smem {
+                    name: "S_LOAD_B256",
+                    sdst: O::R(rsrc, 0),
+                    sbase: elem_va,
+                    soff: None,
+                    ioff: 0,
+                });
+                me.mi.push(MI::Image {
+                    name,
+                    vdst: Some(O::R(dst_vr, 0)),
+                    vaddr,
+                    rsrc: O::R(rsrc, 0),
+                    data: None,
+                    dim,
+                    dmask: 0xf,
+                    r128: false,
+                    addr_count,
+                });
+                Ok(())
+            },
+        )
+    }
+
+    fn emit_image_store_indexed(
+        &mut self,
+        set: u32,
+        binding: u32,
+        array_index: ValueId,
+        non_uniform: bool,
+        coord: ValueId,
+        texel: ValueId,
+    ) -> Result<(), Error> {
+        let n = self.ty(coord).comps() as u8;
+        let dim = if n == 1 { 0 } else if n == 2 { 1 } else { 2 };
+        let vaddr = self.vgroup(coord)?;
+        let data = self.vgroup(texel)?;
+        self.emit_indexed_with_bounds(
+            array_index,
+            non_uniform,
+            set,
+            binding,
+            DescriptorArrayKind::StorageImage,
+            None,
+            true,
+            |me, elem_va| {
+                let rsrc = me.vreg(Class::S, 8);
+                me.mi.push(MI::Smem {
+                    name: "S_LOAD_B256",
+                    sdst: O::R(rsrc, 0),
+                    sbase: elem_va,
+                    soff: None,
+                    ioff: 0,
+                });
+                me.mi.push(MI::Image {
+                    name: "IMAGE_STORE",
+                    vdst: None,
+                    vaddr,
+                    rsrc: O::R(rsrc, 0),
+                    data: Some(data),
+                    dim,
+                    dmask: 0xf,
+                    r128: false,
+                    addr_count: n,
+                });
+                Ok(())
+            },
+        )
+    }
+
+    fn emit_image_query_size_indexed(
+        &mut self,
+        set: u32,
+        binding: u32,
+        array_index: ValueId,
+        non_uniform: bool,
+        lod: Option<ValueId>,
+        res: ValueId,
+    ) -> Result<(), Error> {
+        let kind = self.image_array_kind_for(set, binding)?;
+        let comps = self.ty(res).comps();
+        let dst = self.def_v(res);
+        self.emit_indexed_with_bounds(
+            array_index,
+            non_uniform,
+            set,
+            binding,
+            kind,
+            Some((dst, comps as u8)),
+            false,
+            |me, elem_va| {
+                let rsrc = me.vreg(Class::S, 8);
+                me.mi.push(MI::Smem {
+                    name: "S_LOAD_B256",
+                    sdst: O::R(rsrc, 0),
+                    sbase: elem_va,
+                    soff: None,
+                    ioff: 0,
+                });
+                me.emit_image_query_size(rsrc, lod, dst, comps)
+            },
+        )
+    }
+
+    fn emit_image_query_size(
+        &mut self,
+        rsrc_vr: VR,
+        lod: Option<ValueId>,
+        dst: VR,
+        comps: usize,
+    ) -> Result<(), Error> {
+        let word1 = O::R(rsrc_vr, 1);
+        let word2 = O::R(rsrc_vr, 2);
+        // GFX12 SQ_IMG_RSRC:
+        // - WORD1[29:25] = BASE_LEVEL
+        // - WIDTH-1 = WORD1[31:30] | (WORD2[13:0] << 2)
+        // - HEIGHT-1 = WORD2[29:14]
+        // - WORD3[31:28] = TYPE (10 = 3D, 13 = 2D_ARRAY)
+        // - WORD4[13:0] = DEPTH-1 (depth for 3D, array_layers for 2DArray)
+        let s = |me: &mut Self| O::R(me.vreg(Class::S, 1), 0);
+        let (base_level, w_lo, w_hi, w_m1, w_base) = (s(self), s(self), s(self), s(self), s(self));
+        self.salu("S_BFE_U32", base_level, vec![word1, O::Imm(0x5_0019)]);
+        self.salu("S_BFE_U32", w_lo, vec![word1, O::Imm(0x2_001e)]);
+        self.salu("S_BFE_U32", w_hi, vec![word2, O::Imm(0xe_0000)]);
+        self.salu("S_LSHL_B32", w_hi, vec![w_hi, O::Imm(2)]);
+        self.salu("S_OR_B32", w_m1, vec![w_hi, w_lo]);
+        self.salu("S_ADD_CO_U32", w_base, vec![w_m1, O::Imm(1)]);
+
+        let (h_m1, h_base) = (s(self), s(self));
+        self.salu("S_BFE_U32", h_m1, vec![word2, O::Imm(0x10_000e)]);
+        self.salu("S_ADD_CO_U32", h_base, vec![h_m1, O::Imm(1)]);
+
+        if let Some(l) = lod {
+            let lod_in = self.in_vgpr(l)?;
+            let lod_clamped = O::R(self.vreg(Class::V, 1), 0);
+            let lod_sum = O::R(self.vreg(Class::V, 1), 0);
+            let lod_v = O::R(self.vreg(Class::V, 1), 0);
+            self.valu("V_MIN_U32", lod_clamped, vec![O::Imm(31), lod_in], 0);
+            self.valu("V_ADD_NC_U32", lod_sum, vec![lod_clamped, base_level], 0);
+            self.valu("V_MIN_U32", lod_v, vec![O::Imm(31), lod_sum], 0);
+            for (idx, base_s) in [(0usize, w_base), (1usize, h_base)] {
+                if idx < comps {
+                    let sh = O::R(self.vreg(Class::V, 1), 0);
+                    self.valu("V_LSHRREV_B32", sh, vec![lod_v, base_s], 0);
+                    self.valu("V_MAX_U32", O::R(dst, idx as u8), vec![O::Imm(1), sh], 0);
+                }
+            }
+            if comps >= 3 {
+                let word3 = O::R(rsrc_vr, 3);
+                let word4 = O::R(rsrc_vr, 4);
+                let (depth_m1, depth_base, rsrc_type, tmp, is_3d_mask) =
+                    (s(self), s(self), s(self), s(self), s(self));
+                self.salu("S_BFE_U32", depth_m1, vec![word4, O::Imm(0xe_0000)]);
+                self.salu("S_ADD_CO_U32", depth_base, vec![depth_m1, O::Imm(1)]);
+                self.salu("S_BFE_U32", rsrc_type, vec![word3, O::Imm(0x4_001c)]);
+                self.salu("S_XOR_B32", tmp, vec![rsrc_type, O::Imm(10)]);
+                self.salu("S_CSELECT_B32", is_3d_mask, vec![O::Imm(0), O::Imm(u32::MAX)]);
+                let sh_d = O::R(self.vreg(Class::V, 1), 0);
+                let max_d = O::R(self.vreg(Class::V, 1), 0);
+                let depth_v = O::R(self.vreg(Class::V, 1), 0);
+                self.valu("V_LSHRREV_B32", sh_d, vec![lod_v, depth_base], 0);
+                self.valu("V_MAX_U32", max_d, vec![O::Imm(1), sh_d], 0);
+                self.valu("V_MOV_B32", depth_v, vec![depth_base], 0);
+                self.valu("V_CNDMASK_B32", O::R(dst, 2), vec![depth_v, max_d, is_3d_mask], 0);
+            }
+        } else {
+            for (idx, base_s) in [(0usize, w_base), (1usize, h_base)] {
+                if idx < comps {
+                    let (sh, clamped) = (s(self), s(self));
+                    self.salu("S_LSHR_B32", sh, vec![base_s, base_level]);
+                    self.salu("S_MAX_U32", clamped, vec![O::Imm(1), sh]);
+                    self.valu("V_MOV_B32", O::R(dst, idx as u8), vec![clamped], 0);
+                }
+            }
+            if comps >= 3 {
+                let word3 = O::R(rsrc_vr, 3);
+                let word4 = O::R(rsrc_vr, 4);
+                let (depth_m1, depth_base, rsrc_type, d_sh, d_clamped, tmp, d_out) =
+                    (s(self), s(self), s(self), s(self), s(self), s(self), s(self));
+                self.salu("S_BFE_U32", depth_m1, vec![word4, O::Imm(0xe_0000)]);
+                self.salu("S_ADD_CO_U32", depth_base, vec![depth_m1, O::Imm(1)]);
+                self.salu("S_BFE_U32", rsrc_type, vec![word3, O::Imm(0x4_001c)]);
+                self.salu("S_LSHR_B32", d_sh, vec![depth_base, base_level]);
+                self.salu("S_MAX_U32", d_clamped, vec![O::Imm(1), d_sh]);
+                self.salu("S_XOR_B32", tmp, vec![rsrc_type, O::Imm(10)]);
+                self.salu("S_CSELECT_B32", d_out, vec![depth_base, d_clamped]);
+                self.valu("V_MOV_B32", O::R(dst, 2), vec![d_out], 0);
+            }
+        }
+        for idx in 3..comps {
+            self.valu("V_MOV_B32", O::R(dst, idx as u8), vec![O::Imm(1)], 0);
         }
         Ok(())
     }
@@ -2054,6 +2946,15 @@ impl<'a> Isel<'a> {
                 let d = O::R(self.def_v(r), 0);
                 self.valu("V_MOV_B32", d, vec![O::PS(s)], 0);
             }
+            Builtin::DrawIndex => {
+                need(Stage::Vertex)?;
+                let s = self
+                    .abi
+                    .draw_index_sgpr()
+                    .ok_or_else(|| Error::Internal("DrawIndex SGPR missing from ABI".into()))?;
+                let d = O::R(self.def_v(r), 0);
+                self.valu("V_MOV_B32", d, vec![O::PS(s)], 0);
+            }
             Builtin::FragCoord => {
                 need(Stage::Fragment)?;
                 let want = self.builtin_comps.get(&r).copied().unwrap_or(15);
@@ -2094,7 +2995,9 @@ impl<'a> Isel<'a> {
         }
         match b {
             Builtin::VertexIndex | Builtin::InstanceIndex | Builtin::BaseVertex | Builtin::BaseInstance
-            | Builtin::FragCoord | Builtin::FrontFacing | Builtin::PrimitiveId => return self.graphics_builtin(b, r),
+            | Builtin::DrawIndex | Builtin::FragCoord | Builtin::FrontFacing | Builtin::PrimitiveId => {
+                return self.graphics_builtin(b, r);
+            }
             Builtin::LocalId | Builtin::GlobalId => {
                 let d = self.def_v(r);
                 for k in (0..3u8).filter(|k| want & (1 << k) != 0) {
@@ -2723,14 +3626,16 @@ impl<'a> Isel<'a> {
                 let bindings = self.abi.vertex_bindings();
                 let mut binding_va: HashMap<u32, O> = HashMap::new();
                 if let Some(saddr) = self.abi.vertex_buffer_sgpr() {
-                    binding_va.insert(bindings[0], O::PS(saddr));
+                    let p = self.aligned_user_pair(saddr);
+                    binding_va.insert(bindings[0], p);
                 } else if let Some(vtbl) = self.abi.vertex_table_sgpr() {
+                    let vp = self.aligned_user_pair(vtbl);
                     for (idx, b) in bindings.iter().enumerate() {
                         let va = self.vreg(Class::S, 2);
                         self.mi.push(MI::Smem {
                             name: "S_LOAD_B64",
                             sdst: O::R(va, 0),
-                            sbase: O::PS(vtbl),
+                            sbase: vp,
                             soff: None,
                             ioff: (idx * 8) as i32,
                         });
@@ -3001,6 +3906,7 @@ mod tests {
             workgroup_bytes: 0,
             buffers: vec![],
             push_bytes: 0,
+            descriptor_arrays: vec![],
             body: vec![],
         };
         let c = f.new_value(Ty::F32);

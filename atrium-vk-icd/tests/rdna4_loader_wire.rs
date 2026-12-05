@@ -32,11 +32,14 @@ use aqueduct_gpu::frame::FrameDecoder;
 use aqueduct_gpu::opcodes::FrameOp;
 use aqueduct_gpu::payloads::{
     AsBuildSizesPayload, AsBuildSizesResponse, AsCreatePayload, HandshakeResponse,
-    ImageCreatePayload, ImageViewCreatePayload, RtPipelineCreatePayload, SamplerCreatePayload,
+    ImageCreatePayload, ImageViewCreatePayload, QueryPoolResultsResponse, QueryType,
+    RtPipelineCreatePayload, SamplerCreatePayload,
 };
 use aqueduct_gpu::{
-    BuildAccelerationStructuresCmd, ResourceId, Tier2PipelineStateBlob, Tier2PolygonMode,
-    Tier2PrimitiveTopology, VertexFormat,
+    BindDescriptorArrayCmd, BuildAccelerationStructuresCmd, CopyQueryPoolResultsCmd,
+    DrawIndexedIndirectCountCmd, DrawIndirectCountCmd, EndQueryCmd, ResetQueryPoolCmd, ResourceId,
+    Tier2PipelineStateBlob, Tier2PolygonMode, Tier2PrimitiveTopology, VertexFormat,
+    WriteTimestampCmd,
 };
 use aqueduct_gpu_host::{Backend, Session};
 use ash::khr::{acceleration_structure, push_descriptor, ray_tracing_pipeline};
@@ -58,15 +61,23 @@ struct RecordedOps {
     rt_pipelines: Vec<(ResourceId, usize)>,
     frame_ops: Vec<(FrameOp, Vec<u8>)>,
     as_created: Vec<AsCreatePayload>,
+    query_pools: std::collections::HashMap<ResourceId, (QueryType, Vec<u64>, Vec<bool>)>,
+    destroyed_query_pools: Vec<ResourceId>,
+    reset_query_pools: Vec<(ResourceId, u32, u32)>,
 }
 
 struct MockFullRdna4Backend {
     ops: Arc<Mutex<RecordedOps>>,
+    extra_caps: u64,
 }
 
 impl MockFullRdna4Backend {
     fn new(ops: Arc<Mutex<RecordedOps>>) -> Self {
-        Self { ops }
+        Self { ops, extra_caps: 0 }
+    }
+
+    fn new_with_caps(ops: Arc<Mutex<RecordedOps>>, extra_caps: u64) -> Self {
+        Self { ops, extra_caps }
     }
 }
 
@@ -82,6 +93,7 @@ impl Backend for MockFullRdna4Backend {
             | HandshakeResponse::CAPS_BUFFER_DEVICE_ADDRESS
             | HandshakeResponse::CAPS_RAY_QUERY
             | HandshakeResponse::CAPS_RAY_TRACING_PIPELINE
+            | self.extra_caps
     }
 
     fn max_frame_bytes(&self) -> u32 {
@@ -184,10 +196,133 @@ impl Backend for MockFullRdna4Backend {
         Ok((out, 32))
     }
 
+    fn create_query_pool(
+        &self,
+        pool_id: ResourceId,
+        query_type: QueryType,
+        query_count: u32,
+    ) -> Result<(), String> {
+        let mut ops = self.ops.lock().unwrap();
+        ops.query_pools.insert(
+            pool_id,
+            (
+                query_type,
+                vec![0u64; query_count as usize],
+                vec![false; query_count as usize],
+            ),
+        );
+        Ok(())
+    }
+
+    fn destroy_query_pool(&self, pool_id: ResourceId) {
+        let mut ops = self.ops.lock().unwrap();
+        ops.query_pools.remove(&pool_id);
+        ops.destroyed_query_pools.push(pool_id);
+    }
+
+    fn reset_query_pool(
+        &self,
+        pool_id: ResourceId,
+        first_query: u32,
+        query_count: u32,
+    ) -> Result<(), String> {
+        let mut ops = self.ops.lock().unwrap();
+        ops.reset_query_pools
+            .push((pool_id, first_query, query_count));
+        let (_, vals, written) = ops
+            .query_pools
+            .get_mut(&pool_id)
+            .ok_or("unknown mock query pool")?;
+        for q in first_query as usize..(first_query + query_count) as usize {
+            vals[q] = 0;
+            written[q] = false;
+        }
+        Ok(())
+    }
+
+    fn get_query_pool_results(
+        &self,
+        pool_id: ResourceId,
+        first_query: u32,
+        query_count: u32,
+        _flags: u32,
+    ) -> Result<QueryPoolResultsResponse, String> {
+        let ops = self.ops.lock().unwrap();
+        let (_, vals, written) = ops
+            .query_pools
+            .get(&pool_id)
+            .ok_or("unknown mock query pool")?;
+        let start = first_query as usize;
+        let end = start + query_count as usize;
+        let mut ready = true;
+        let mut out_vals = Vec::with_capacity(query_count as usize);
+        let mut out_avail = Vec::with_capacity(query_count as usize);
+        for q in start..end {
+            if written[q] {
+                out_vals.push(vals[q]);
+                out_avail.push(1);
+            } else {
+                ready = false;
+                out_vals.push(0);
+                out_avail.push(0);
+            }
+        }
+        Ok(QueryPoolResultsResponse {
+            ready,
+            values: out_vals,
+            availability: out_avail,
+        })
+    }
+
     fn submit_frame(&self, _fence_id: ResourceId, _timeline: u64, frame_buf: &[u8]) -> bool {
         let mut dec = FrameDecoder::new(frame_buf);
         let mut guard = self.ops.lock().unwrap();
         while let Ok(Some((op, body))) = dec.next() {
+            match op {
+                FrameOp::ResetQueryPool => {
+                    if let Ok(cmd) = ResetQueryPoolCmd::from_bytes(body) {
+                        if let Some((_, vals, written)) =
+                            guard.query_pools.get_mut(&ResourceId(cmd.pool_id))
+                        {
+                            for q in cmd.first_query as usize
+                                ..(cmd.first_query + cmd.query_count) as usize
+                            {
+                                if q < vals.len() {
+                                    vals[q] = 0;
+                                    written[q] = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                FrameOp::WriteTimestamp => {
+                    if let Ok(cmd) = WriteTimestampCmd::from_bytes(body) {
+                        if let Some((QueryType::Timestamp, vals, written)) =
+                            guard.query_pools.get_mut(&ResourceId(cmd.pool_id))
+                        {
+                            let idx = cmd.query as usize;
+                            if idx < vals.len() {
+                                vals[idx] = 1000 + u64::from(cmd.query) * 500;
+                                written[idx] = true;
+                            }
+                        }
+                    }
+                }
+                FrameOp::EndQuery => {
+                    if let Ok(cmd) = EndQueryCmd::from_bytes(body) {
+                        if let Some((QueryType::Occlusion, vals, written)) =
+                            guard.query_pools.get_mut(&ResourceId(cmd.pool_id))
+                        {
+                            let idx = cmd.query as usize;
+                            if idx < vals.len() {
+                                vals[idx] = 42;
+                                written[idx] = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
             guard.frame_ops.push((op, body.to_vec()));
         }
         true
@@ -1377,6 +1512,375 @@ fn rdna4_wave5b_icd_to_session_wire_roundtrip() {
     assert_eq!(as_payload.entries[0].mode, 0);
     assert_eq!(as_payload.entries[1].mode, 1);
     assert_eq!(as_payload.entries[1].src_as_id, as_payload.entries[1].dst_as_id);
+}
+
+#[test]
+fn phase6b_descriptor_indexing_queries_indirect_count_wire_gate() {
+    let sock_path = common::tmp_socket("rdna4_phase6b_wire");
+    let _ = std::fs::remove_file(&sock_path);
+    let _env_guard = common::EnvLock::set(&sock_path);
+    let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+    let ops = Arc::new(Mutex::new(RecordedOps::default()));
+    let backend_ops = Arc::clone(&ops);
+    let phase6b_caps = HandshakeResponse::CAPS_DESCRIPTOR_INDEXING
+        | HandshakeResponse::CAPS_GPU_QUERIES
+        | HandshakeResponse::CAPS_DRAW_INDIRECT_COUNT;
+
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept client");
+        let conn = Connection::wrap(stream).expect("wrap socket");
+        let backend = Arc::new(MockFullRdna4Backend::new_with_caps(
+            backend_ops,
+            phase6b_caps,
+        ));
+        let _ = Session::new(conn, backend).run();
+    });
+
+    {
+        let entry = unsafe {
+            ash::Entry::from_static_fn(ash::StaticFn {
+                get_instance_proc_addr: icd_get_instance_proc_addr,
+            })
+        };
+        let app_info = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+        let inst_info = vk::InstanceCreateInfo::default().application_info(&app_info);
+        let instance = unsafe { entry.create_instance(&inst_info, None) }.unwrap();
+        let phys = unsafe { instance.enumerate_physical_devices() }.unwrap()[0];
+
+        // 1. Capabilities, queue family timestamp bits, extensions, and features2/properties2.
+        let mut di_props = vk::PhysicalDeviceDescriptorIndexingProperties::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut di_props);
+        unsafe { instance.get_physical_device_properties2(phys, &mut props2) };
+        assert_eq!(props2.properties.limits.timestamp_compute_and_graphics, vk::TRUE);
+        assert_eq!(props2.properties.limits.timestamp_period, 10.0);
+        assert_eq!(di_props.shader_storage_buffer_array_non_uniform_indexing_native, vk::TRUE);
+        assert_eq!(di_props.shader_sampled_image_array_non_uniform_indexing_native, vk::TRUE);
+        assert_eq!(di_props.max_descriptor_set_update_after_bind_sampled_images, 1024);
+
+        let qf = unsafe { instance.get_physical_device_queue_family_properties(phys) };
+        assert_eq!(qf[0].timestamp_valid_bits, 64);
+
+        let exts = unsafe { instance.enumerate_device_extension_properties(phys) }.unwrap();
+        assert!(exts.iter().any(|e| {
+            let name = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
+            name.to_bytes() == b"VK_EXT_descriptor_indexing" && e.spec_version == 2
+        }));
+
+        let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut v11)
+            .push_next(&mut v12);
+        unsafe { instance.get_physical_device_features2(phys, &mut f2) };
+        assert_eq!(v11.shader_draw_parameters, vk::TRUE);
+        assert_eq!(v12.draw_indirect_count, vk::TRUE);
+        assert_eq!(v12.host_query_reset, vk::TRUE);
+        assert_eq!(v12.descriptor_indexing, vk::TRUE);
+        assert_eq!(v12.shader_sampled_image_array_non_uniform_indexing, vk::TRUE);
+        assert_eq!(v12.shader_storage_buffer_array_non_uniform_indexing, vk::TRUE);
+        assert_eq!(v12.descriptor_binding_partially_bound, vk::TRUE);
+        assert_eq!(v12.descriptor_binding_variable_descriptor_count, vk::TRUE);
+        assert_eq!(v12.runtime_descriptor_array, vk::TRUE);
+        assert_eq!(v12.scalar_block_layout, vk::TRUE);
+        assert_eq!(v12.uniform_buffer_standard_layout, vk::TRUE);
+
+        let dev_exts = [
+            c"VK_KHR_dynamic_rendering".as_ptr(),
+            c"VK_KHR_synchronization2".as_ptr(),
+            c"VK_EXT_descriptor_indexing".as_ptr(),
+        ];
+        let q_prio = [1.0f32];
+        let q_info = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(0)
+            .queue_priorities(&q_prio)];
+        let mut en_v11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
+        let mut en_v12 = vk::PhysicalDeviceVulkan12Features::default()
+            .draw_indirect_count(true)
+            .host_query_reset(true)
+            .descriptor_indexing(true)
+            .shader_sampled_image_array_non_uniform_indexing(true)
+            .shader_storage_buffer_array_non_uniform_indexing(true)
+            .descriptor_binding_partially_bound(true)
+            .descriptor_binding_variable_descriptor_count(true)
+            .runtime_descriptor_array(true)
+            .scalar_block_layout(true)
+            .uniform_buffer_standard_layout(true);
+        let dev_ci = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&q_info)
+            .enabled_extension_names(&dev_exts)
+            .push_next(&mut en_v11)
+            .push_next(&mut en_v12);
+        let device = unsafe { instance.create_device(phys, &dev_ci, None) }.unwrap();
+        let queue = unsafe { device.get_device_queue(0, 0) };
+
+        // 2. DescriptorSetLayoutBindingFlags + VariableDescriptorCount + sparse BindDescriptorArray.
+        let binding_flags = [
+            vk::DescriptorBindingFlags::PARTIALLY_BOUND
+                | vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT,
+        ];
+        let mut bf_ci = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default()
+            .binding_flags(&binding_flags);
+        let dsl_bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(8)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)];
+        let dsl_ci = vk::DescriptorSetLayoutCreateInfo::default()
+            .bindings(&dsl_bindings)
+            .push_next(&mut bf_ci);
+        let dsl = unsafe { device.create_descriptor_set_layout(&dsl_ci, None) }.unwrap();
+
+        let pl = unsafe {
+            device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&[dsl]),
+                None,
+            )
+        }
+        .unwrap();
+
+        let dp = unsafe {
+            device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(2)
+                    .pool_sizes(&[vk::DescriptorPoolSize {
+                        ty: vk::DescriptorType::STORAGE_BUFFER,
+                        descriptor_count: 16,
+                    }]),
+                None,
+            )
+        }
+        .unwrap();
+        let var_counts = [4u32];
+        let mut vdc_ai = vk::DescriptorSetVariableDescriptorCountAllocateInfo::default()
+            .descriptor_counts(&var_counts);
+        let ds = unsafe {
+            device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(dp)
+                    .set_layouts(&[dsl])
+                    .push_next(&mut vdc_ai),
+            )
+        }
+        .unwrap()[0];
+
+        let mem = unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(4096)
+                    .memory_type_index(0),
+                None,
+            )
+        }
+        .unwrap();
+        let buf = unsafe {
+            device.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(4096)
+                    .usage(
+                        vk::BufferUsageFlags::STORAGE_BUFFER
+                            | vk::BufferUsageFlags::INDIRECT_BUFFER
+                            | vk::BufferUsageFlags::TRANSFER_DST,
+                    ),
+                None,
+            )
+        }
+        .unwrap();
+        unsafe { device.bind_buffer_memory(buf, mem, 0) }.unwrap();
+
+        let bi_0 = [vk::DescriptorBufferInfo::default().buffer(buf).offset(0).range(64)];
+        let bi_23 = [
+            vk::DescriptorBufferInfo::default().buffer(buf).offset(64).range(64),
+            vk::DescriptorBufferInfo::default().buffer(buf).offset(128).range(64),
+        ];
+        unsafe {
+            device.update_descriptor_sets(
+                &[
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(0)
+                        .dst_array_element(0)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&bi_0),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(0)
+                        .dst_array_element(2)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&bi_23),
+                ],
+                &[],
+            );
+        }
+
+        // 3. Query pools + DrawIndirectCount + DrawIndexedIndirectCount + CopyQueryPoolResults.
+        let ts_qp = unsafe {
+            device.create_query_pool(
+                &vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::TIMESTAMP)
+                    .query_count(2),
+                None,
+            )
+        }
+        .unwrap();
+        let occ_qp = unsafe {
+            device.create_query_pool(
+                &vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::OCCLUSION)
+                    .query_count(2),
+                None,
+            )
+        }
+        .unwrap();
+
+        let cp = unsafe {
+            device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(0),
+                None,
+            )
+        }
+        .unwrap();
+        let cb = unsafe {
+            device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(cp)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+        }
+        .unwrap()[0];
+
+        unsafe {
+            device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).unwrap();
+            device.cmd_reset_query_pool(cb, ts_qp, 0, 2);
+            device.cmd_reset_query_pool(cb, occ_qp, 0, 2);
+            device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, pl, 0, &[ds], &[]);
+            device.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, ts_qp, 0);
+            device.cmd_begin_query(cb, occ_qp, 0, vk::QueryControlFlags::PRECISE);
+            device.cmd_draw_indirect_count(cb, buf, 0, buf, 256, 4, 16);
+            device.cmd_draw_indexed_indirect_count(cb, buf, 64, buf, 256, 4, 20);
+            device.cmd_end_query(cb, occ_qp, 0);
+            device.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, ts_qp, 1);
+            device.cmd_copy_query_pool_results(
+                cb,
+                occ_qp,
+                0,
+                1,
+                buf,
+                512,
+                16,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY,
+            );
+            device.end_command_buffer(cb).unwrap();
+            device
+                .queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&[cb])], vk::Fence::null())
+                .unwrap();
+        }
+
+        // Read back hardware query pool results + check NOT_READY for un-written query 1 + host reset.
+        let mut ts_out = [[0u64; 2]; 2]; // value+avail x2
+        unsafe {
+            device.get_query_pool_results(
+                ts_qp,
+                0,
+                &mut ts_out,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY | vk::QueryResultFlags::WAIT,
+            )
+        }
+        .unwrap();
+        assert_eq!(ts_out, [[1000, 1], [1500, 1]]);
+
+        let mut occ_pair = [[0u64; 2]; 2];
+        let not_ready_res = unsafe {
+            device.get_query_pool_results(
+                occ_qp,
+                0,
+                &mut occ_pair,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY,
+            )
+        };
+        assert_eq!(not_ready_res, Err(vk::Result::NOT_READY));
+        assert_eq!(occ_pair, [[42, 1], [0, 0]]);
+
+        unsafe { device.reset_query_pool(ts_qp, 0, 2) };
+        let mut ts_after_reset = [0u64; 2];
+        assert_eq!(
+            unsafe {
+                device.get_query_pool_results(
+                    ts_qp,
+                    0,
+                    &mut ts_after_reset,
+                    vk::QueryResultFlags::TYPE_64,
+                )
+            },
+            Err(vk::Result::NOT_READY)
+        );
+
+        unsafe {
+            device.destroy_query_pool(ts_qp, None);
+            device.destroy_query_pool(occ_qp, None);
+            device.destroy_command_pool(cp, None);
+            device.destroy_buffer(buf, None);
+            device.free_memory(mem, None);
+            device.destroy_descriptor_pool(dp, None);
+            device.destroy_pipeline_layout(pl, None);
+            device.destroy_descriptor_set_layout(dsl, None);
+            device.destroy_device(None);
+            instance.destroy_instance(None);
+        }
+    }
+
+    srv.join().expect("server thread cleanly exits");
+
+    let rec = ops.lock().unwrap();
+    let arr_cmds: Vec<BindDescriptorArrayCmd> = rec
+        .frame_ops
+        .iter()
+        .filter(|(op, _)| *op == FrameOp::BindDescriptorArray)
+        .map(|(_, b)| BindDescriptorArrayCmd::from_bytes(b).unwrap())
+        .collect();
+    assert_eq!(arr_cmds.len(), 2);
+    assert_eq!(arr_cmds[0].first_array_element, 0);
+    assert_eq!(arr_cmds[0].entries.len(), 1);
+    assert_eq!(arr_cmds[1].first_array_element, 2);
+    assert_eq!(arr_cmds[1].entries.len(), 2);
+    assert_eq!(arr_cmds[1].entries[0].offset, 64);
+    assert_eq!(arr_cmds[1].entries[1].offset, 128);
+
+    let dic_cmds: Vec<DrawIndirectCountCmd> = rec
+        .frame_ops
+        .iter()
+        .filter(|(op, _)| *op == FrameOp::DrawIndirectCount)
+        .map(|(_, b)| DrawIndirectCountCmd::from_bytes(b).unwrap())
+        .collect();
+    assert_eq!(dic_cmds.len(), 1);
+    assert_eq!(dic_cmds[0].count_offset, 256);
+    assert_eq!(dic_cmds[0].max_draw_count, 4);
+    assert_eq!(dic_cmds[0].stride, 16);
+
+    let diic_cmds: Vec<DrawIndexedIndirectCountCmd> = rec
+        .frame_ops
+        .iter()
+        .filter(|(op, _)| *op == FrameOp::DrawIndexedIndirectCount)
+        .map(|(_, b)| DrawIndexedIndirectCountCmd::from_bytes(b).unwrap())
+        .collect();
+    assert_eq!(diic_cmds.len(), 1);
+    assert_eq!(diic_cmds[0].offset, 64);
+    assert_eq!(diic_cmds[0].count_offset, 256);
+    assert_eq!(diic_cmds[0].stride, 20);
+
+    let copy_cmds: Vec<CopyQueryPoolResultsCmd> = rec
+        .frame_ops
+        .iter()
+        .filter(|(op, _)| *op == FrameOp::CopyQueryPoolResults)
+        .map(|(_, b)| CopyQueryPoolResultsCmd::from_bytes(b).unwrap())
+        .collect();
+    assert_eq!(copy_cmds.len(), 1);
+    assert_eq!(copy_cmds[0].dst_offset, 512);
+    assert_eq!(copy_cmds[0].stride, 16);
+    assert_eq!(copy_cmds[0].flags, 1 | 4);
+    assert_eq!(rec.reset_query_pools.len(), 1);
+    assert_eq!(rec.destroyed_query_pools.len(), 2);
+    assert!(rec.query_pools.is_empty());
 }
 
 

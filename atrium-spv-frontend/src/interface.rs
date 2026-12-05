@@ -11,9 +11,11 @@
 //! sets, per-binding decorations, vertex attribute
 //! locations, etc.) lands as needed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use atrium_spv_ir::{EntryPoint, ShaderStage, UniformBinding, Varying, VertexInput};
+use atrium_spv_ir::{
+    DescriptorArrayKind, EntryPoint, ShaderStage, UniformBinding, Varying, VertexInput,
+};
 use rspirv::dr::{Module, Operand};
 use rspirv::spirv::{Decoration, ExecutionModel, Op as SpvOp, StorageClass as SpvStorageClass, Word};
 
@@ -147,6 +149,25 @@ pub struct InterfaceContext {
     /// backends.  False (the default) lowers them to
     /// subgroupSize = 1 for the serial CPU dispatcher.
     pub native_subgroups: bool,
+    /// SPIR-V SSA IDs decorated with `Decoration::NonUniform`.
+    pub non_uniform_ids: HashSet<Word>,
+    /// SPIR-V descriptor-array `OpVariable` IDs -> descriptor array metadata.
+    pub descriptor_array_vars: HashMap<Word, DescriptorArrayInfo>,
+}
+
+/// Metadata for a descriptor-array `OpVariable` discovered during interface scanning.
+#[derive(Debug, Clone, Copy)]
+pub struct DescriptorArrayInfo {
+    /// Descriptor set.
+    pub set: u32,
+    /// Binding within the set.
+    pub binding: u32,
+    /// Kind of descriptors stored in the array.
+    pub kind: DescriptorArrayKind,
+    /// Compile-time element count for `OpTypeArray`, or `None` for `OpTypeRuntimeArray`.
+    pub array_len: Option<u32>,
+    /// SPIR-V type id of each element in the array (`OpTypeStruct`, `OpTypeImage`, etc.).
+    pub elem_type_id: Word,
 }
 
 /// One member of an `OpTypeStruct` annotated with an
@@ -402,6 +423,9 @@ impl InterfaceContext {
                 }
                 Decoration::Flat => d.flat = true,
                 Decoration::NoPerspective => d.noperspective = true,
+                Decoration::NonUniform => {
+                    ctx.non_uniform_ids.insert(target);
+                }
                 Decoration::BuiltIn => {
                     if let Some(Operand::BuiltIn(b)) = inst.operands.get(2) {
                         use rspirv::spirv::BuiltIn as SpvBuiltIn;
@@ -426,6 +450,8 @@ impl InterfaceContext {
                                 Some(atrium_spv_ir::BuiltinKind::BaseInstance),
                             SpvBuiltIn::BaseVertex =>
                                 Some(atrium_spv_ir::BuiltinKind::BaseVertex),
+                            SpvBuiltIn::DrawIndex =>
+                                Some(atrium_spv_ir::BuiltinKind::DrawIndex),
                             SpvBuiltIn::FrontFacing =>
                                 Some(atrium_spv_ir::BuiltinKind::FrontFacing),
                             SpvBuiltIn::PrimitiveId =>
@@ -490,7 +516,12 @@ impl InterfaceContext {
         // discovery (descriptor-set flattening, struct
         // member walking) lands when the first shader
         // needing it shows up.
-        for (var_id, (storage, pointee_id)) in &ctx.variables {
+        let vars_snapshot: Vec<(Word, SpvStorageClass, Word)> = ctx
+            .variables
+            .iter()
+            .map(|(vid, (sc, pt))| (*vid, *sc, *pt))
+            .collect();
+        for (var_id, storage, pointee_id) in &vars_snapshot {
             let deco = decorations.get(var_id);
             let pointee_ty = types.get(*pointee_id).ok().cloned();
             // BuiltIn variables short-circuit: they're handled
@@ -509,6 +540,40 @@ impl InterfaceContext {
                     continue;
                 }
             }
+            if matches!(
+                storage,
+                SpvStorageClass::Uniform | SpvStorageClass::UniformConstant | SpvStorageClass::StorageBuffer
+            ) {
+                if let Some(d) = deco {
+                    if let (Some(set), Some(binding)) = (d.descriptor_set, d.binding) {
+                        if let Some(arr_info) = classify_descriptor_array(
+                            module,
+                            types,
+                            constants,
+                            *storage,
+                            *pointee_id,
+                            set,
+                            binding,
+                        )? {
+                            ctx.descriptor_array_vars.insert(*var_id, arr_info);
+                            if matches!(storage, SpvStorageClass::Uniform | SpvStorageClass::UniformConstant) {
+                                let elem_ty = types
+                                    .get(arr_info.elem_type_id)
+                                    .cloned()
+                                    .unwrap_or(atrium_spv_ir::Type::Void);
+                                ctx.uniforms.push(UniformBinding {
+                                    set,
+                                    binding,
+                                    offset: 0,
+                                    ty: elem_ty,
+                                    array_len: arr_info.array_len,
+                                });
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
             match storage {
                 SpvStorageClass::Uniform | SpvStorageClass::UniformConstant => {
                     if let Some(d) = deco {
@@ -525,7 +590,7 @@ impl InterfaceContext {
                             let ty = pointee_ty.clone()
                                 .unwrap_or(atrium_spv_ir::Type::Void);
                             ctx.uniforms.push(UniformBinding {
-                                set, binding, offset: 0, ty,
+                                set, binding, offset: 0, ty, array_len: None,
                             });
                             ctx.var_binding.insert(*var_id, (set, binding));
                             if *storage == SpvStorageClass::Uniform {
@@ -746,7 +811,7 @@ fn constant_u32_value(module: &Module, id: Word) -> Option<u32> {
         // OpConstant operand 0 is the literal value.
         return match inst.operands.first() {
             Some(Operand::LiteralBit32(v)) => Some(*v),
-            Some(Operand::LiteralBit64(v)) => Some(*v as u32),
+            Some(Operand::LiteralBit64(v)) => u32::try_from(*v).ok(),
             _ => None,
         };
     }
@@ -897,6 +962,95 @@ impl InterfaceContext {
             }
         }
     }
+}
+
+fn classify_descriptor_array(
+    module: &Module,
+    types: &TypeContext,
+    constants: Option<&crate::constants::ConstantContext>,
+    storage: SpvStorageClass,
+    pointee_id: Word,
+    set: u32,
+    binding: u32,
+) -> Result<Option<DescriptorArrayInfo>, FrontendError> {
+    let Ok(raw) = types.get_raw(pointee_id) else {
+        return Ok(None);
+    };
+    let (elem_type_id, array_len) = match raw.class.opcode {
+        SpvOp::TypeArray => {
+            let elem = read_id_ref(&raw.operands, 0)?;
+            let len_id = read_id_ref(&raw.operands, 1)?;
+            let len = constants
+                .and_then(|c| c.get(len_id))
+                .and_then(|c| match &c.kind {
+                    crate::constants::ConstantKind::Scalar(atrium_spv_ir::Op::ConstInt { value, .. }) => {
+                        u32::try_from(*value).ok()
+                    }
+                    _ => None,
+                })
+                .or_else(|| constant_u32_value(module, len_id))
+                .ok_or_else(|| {
+                    FrontendError::Unsupported(format!(
+                        "descriptor array {pointee_id} length id {len_id} is not a constant u32"
+                    ))
+                })?;
+            if len == 0 {
+                return Err(FrontendError::Malformed(format!(
+                    "descriptor array {pointee_id} has zero length"
+                )));
+            }
+            (elem, Some(len))
+        }
+        SpvOp::TypeRuntimeArray => {
+            let elem = read_id_ref(&raw.operands, 0)?;
+            (elem, None)
+        }
+        _ => return Ok(None),
+    };
+    let Ok(elem_raw) = types.get_raw(elem_type_id) else {
+        return Ok(None);
+    };
+    let kind = match storage {
+        SpvStorageClass::StorageBuffer | SpvStorageClass::Uniform => {
+            if elem_raw.class.opcode == SpvOp::TypeStruct {
+                DescriptorArrayKind::Buffer
+            } else {
+                return Ok(None);
+            }
+        }
+        SpvStorageClass::UniformConstant => match elem_raw.class.opcode {
+            SpvOp::TypeSampledImage => DescriptorArrayKind::CombinedImageSampler,
+            SpvOp::TypeSampler => DescriptorArrayKind::Sampler,
+            SpvOp::TypeImage => {
+                let sampled = match elem_raw.operands.get(5) {
+                    Some(Operand::LiteralBit32(v)) => *v,
+                    other => {
+                        return Err(FrontendError::Malformed(format!(
+                            "TypeImage missing or non-literal Sampled operand: {other:?}"
+                        )));
+                    }
+                };
+                match sampled {
+                    1 => DescriptorArrayKind::SampledImage,
+                    2 => DescriptorArrayKind::StorageImage,
+                    other => {
+                        return Err(FrontendError::Unsupported(format!(
+                            "descriptor array of OpTypeImage with Sampled={other} not supported"
+                        )));
+                    }
+                }
+            }
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    Ok(Some(DescriptorArrayInfo {
+        set,
+        binding,
+        kind,
+        array_len,
+        elem_type_id,
+    }))
 }
 
 fn translate_stage(m: ExecutionModel) -> Result<ShaderStage, FrontendError> {

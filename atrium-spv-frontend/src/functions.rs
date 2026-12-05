@@ -5,11 +5,11 @@
 //! Maintains an `id_map` from SPIR-V id → IR
 //! [`ValueId`] so all SSA references stay consistent.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use atrium_spv_ir::{
-    Block, BlockId, BlockKind, Function, Inst, Op, ShaderStage, Type, Value,
-    ValueId, VecElement,
+    Block, BlockId, BlockKind, DescriptorArrayBinding, DescriptorArrayKind, Function,
+    IndexedAtomicOp, Inst, Op, ShaderStage, Type, Value, ValueId, VecElement,
 };
 use rspirv::dr::{Function as SpvFunction, Instruction, Module, Operand};
 use rspirv::spirv::{Op as SpvOp, Word};
@@ -20,6 +20,47 @@ use crate::error::FrontendError;
 use crate::interface::InterfaceContext;
 use crate::offsets::OffsetTable;
 use crate::types::TypeContext;
+
+#[derive(Debug, Clone)]
+struct IndexedDescPtr {
+    set: u32,
+    binding: u32,
+    array_index: Value,
+    non_uniform: bool,
+}
+
+#[derive(Debug, Clone)]
+struct IndexedBufPtr {
+    set: u32,
+    binding: u32,
+    array_index: Value,
+    non_uniform: bool,
+    const_offset: u32,
+    dyn_byte_offset: Option<Value>,
+}
+
+#[derive(Debug, Default)]
+struct IndexedState {
+    non_uniform_vals: HashSet<ValueId>,
+    indexed_desc_ptrs: HashMap<Word, IndexedDescPtr>,
+    indexed_buf_ptrs: HashMap<Word, IndexedBufPtr>,
+    indexed_image_handles: HashMap<Word, (u32, u32, Value, bool)>,
+    used_descriptor_arrays: Vec<DescriptorArrayBinding>,
+}
+
+impl IndexedState {
+    fn record_array(&mut self, info: crate::interface::DescriptorArrayInfo) {
+        let entry = DescriptorArrayBinding {
+            set: info.set,
+            binding: info.binding,
+            kind: info.kind,
+            array_len: info.array_len,
+        };
+        if !self.used_descriptor_arrays.contains(&entry) {
+            self.used_descriptor_arrays.push(entry);
+        }
+    }
+}
 
 /// Translate every function in the module.
 ///
@@ -117,6 +158,7 @@ fn translate_one(
     // Function-local scratch cursor (LocalAlloc offsets) — see
     // the SpvOp::Variable arm. Capped at 4 KiB (sandbox).
     let mut scratch_bytes: u32 = 0;
+    let mut idx_state = IndexedState::default();
 
     let mut label_to_block_id: HashMap<Word, BlockId> = HashMap::new();
     for (i, spv_block) in spv.blocks.iter().enumerate() {
@@ -148,8 +190,11 @@ fn translate_one(
                 Some(tid) => types.get(tid).cloned().unwrap_or(Type::Void),
                 None => Type::Void,
             };
-            let _ = alloc_or_get_result(
+            let v = alloc_or_get_result(
                 rid, ty, &mut id_map, &mut next_value_id);
+            if iface.non_uniform_ids.contains(&rid) {
+                idx_state.non_uniform_vals.insert(v.id);
+            }
         }
     }
 
@@ -225,6 +270,7 @@ fn translate_one(
                 &mut insts,
                 &mut ptr_pointee,
                 &mut scratch_bytes,
+                &mut idx_state,
                 source_offset,
             )?;
             spv_inst_index += 1;
@@ -298,6 +344,9 @@ fn translate_one(
     // typically use every declared workgroup var, so this is
     // rare; left in for spec-correctness.)
     let workgroup_size = iface.workgroup_size;
+    let mut descriptor_arrays = idx_state.used_descriptor_arrays;
+    descriptor_arrays.sort();
+    descriptor_arrays.dedup();
 
     Ok(Function {
         scratch_bytes,
@@ -310,6 +359,7 @@ fn translate_one(
         local_size,
         ssbo_bindings,
         ubo_bindings,
+        descriptor_arrays,
         workgroup_size,
         workgroup_var_offset,
         output_varying_byte_offset,
@@ -335,6 +385,7 @@ fn translate_inst_with_cfg(
     insts: &mut Vec<Inst>,
     ptr_pointee: &mut HashMap<Word, Word>,
     scratch_bytes: &mut u32,
+    idx_state: &mut IndexedState,
     source_spirv_offset: u32,
 ) -> Result<(), FrontendError> {
     match spv_inst.class.opcode {
@@ -427,7 +478,7 @@ fn translate_inst_with_cfg(
         _ => translate_inst(
             spv_inst, types, constants, iface, label_to_block_id,
             id_map, next_value_id, insts, ptr_pointee, scratch_bytes,
-            source_spirv_offset,
+            idx_state, source_spirv_offset,
         ),
     }
 }
@@ -451,6 +502,7 @@ fn translate_inst(
     insts: &mut Vec<Inst>,
     ptr_pointee: &mut HashMap<Word, Word>,
     scratch_bytes: &mut u32,
+    idx_state: &mut IndexedState,
     source_spirv_offset: u32,
 ) -> Result<(), FrontendError> {
 
@@ -533,6 +585,32 @@ fn translate_inst(
         SpvOp::Store => {
             let ptr_id = expect_id(&spv_inst.operands, 0)?;
             let value_id = expect_id(&spv_inst.operands, 1)?;
+            if let Some(buf) = idx_state.indexed_buf_ptrs.get(&ptr_id).cloned() {
+                let offset = materialize_indexed_offset(
+                    buf.const_offset,
+                    buf.dyn_byte_offset.as_ref(),
+                    source_spirv_offset,
+                    insts,
+                    next_value_id,
+                );
+                let value = resolve_value(
+                    value_id, types, constants, id_map, next_value_id, insts,
+                    source_spirv_offset,
+                )?;
+                insts.push(Inst {
+                    op: Op::StoreIndexed {
+                        set: buf.set,
+                        binding: buf.binding,
+                        array_index: buf.array_index,
+                        non_uniform: buf.non_uniform,
+                        offset,
+                        value,
+                    },
+                    result: None,
+                    source_spirv_offset,
+                });
+                return Ok(());
+            }
             // The pointer operand is usually a variable;
             // try the variable path first.
             let ptr_value = match resolve_variable(
@@ -1854,13 +1932,53 @@ fn translate_inst(
         SpvOp::CopyObject => {
             // OpCopyObject(src): produce a new SSA Result Id
             // with the same value.  We alias at the SPIR-V id
-            // level: no new IR Value, no new instruction.  The
-            // backends never see a separate op.
+            // level unless an indexed image/sampler handle needs
+            // NonUniform promotion.
             let result_id = spv_inst.result_id.ok_or_else(||
                 FrontendError::Malformed("CopyObject without result id".into()))?;
             let src_id = expect_id(&spv_inst.operands, 0)?;
+            let nu = iface.non_uniform_ids.contains(&result_id)
+                || iface.non_uniform_ids.contains(&src_id);
+            if let Some(mut d) = idx_state.indexed_desc_ptrs.get(&src_id).cloned() {
+                d.non_uniform |= nu;
+                idx_state.indexed_desc_ptrs.insert(result_id, d);
+            }
+            if let Some(mut b) = idx_state.indexed_buf_ptrs.get(&src_id).cloned() {
+                b.non_uniform |= nu;
+                idx_state.indexed_buf_ptrs.insert(result_id, b);
+            }
+            if let Some(&pt) = ptr_pointee.get(&src_id) {
+                ptr_pointee.insert(result_id, pt);
+            }
             let src = resolve_value(src_id, types, constants, id_map,
                 next_value_id, insts, source_spirv_offset)?;
+            if let Some((set, binding, idx, prev_nu)) = idx_state.indexed_image_handles.get(&src_id).cloned() {
+                let copy_nu = prev_nu
+                    || nu
+                    || idx_state.non_uniform_vals.contains(&src.id)
+                    || id_map
+                        .get(&result_id)
+                        .is_some_and(|v| idx_state.non_uniform_vals.contains(&v.id));
+                idx_state.indexed_image_handles.insert(result_id, (set, binding, idx.clone(), copy_nu));
+                if copy_nu {
+                    let promoted = alloc_or_get_result(result_id, src.ty.clone(), id_map, next_value_id);
+                    idx_state.non_uniform_vals.insert(promoted.id);
+                    insts.push(Inst {
+                        op: Op::ImageHandleIndexed {
+                            set,
+                            binding,
+                            array_index: idx,
+                            non_uniform: true,
+                        },
+                        result: Some(promoted),
+                        source_spirv_offset,
+                    });
+                    return Ok(());
+                }
+            }
+            if nu || idx_state.non_uniform_vals.contains(&src.id) {
+                idx_state.non_uniform_vals.insert(src.id);
+            }
             id_map.insert(result_id, src);
             Ok(())
         }
@@ -2046,6 +2164,130 @@ fn translate_inst(
             let result_ty = types.get(result_type_id)?.clone();
 
             let base_id = expect_id(&spv_inst.operands, 0)?;
+            // Descriptor array AccessChain (rooted at a descriptor array variable,
+            // or chained from an indexed buffer descriptor pointer).
+            if let Some(arr_info) = iface.descriptor_array_vars.get(&base_id).copied() {
+                idx_state.record_array(arr_info);
+                if spv_inst.operands.len() < 2 {
+                    return Err(FrontendError::Malformed(
+                        "AccessChain on descriptor array missing index".to_string(),
+                    ));
+                }
+                let idx0_id = expect_id(&spv_inst.operands, 1)?;
+                let array_index = resolve_value(
+                    idx0_id, types, constants, id_map, next_value_id, insts, source_spirv_offset,
+                )?;
+                if !matches!(array_index.ty, Type::I32 | Type::U32) {
+                    return Err(FrontendError::Malformed(format!(
+                        "descriptor array index must be i32/u32, got {:?}",
+                        array_index.ty
+                    )));
+                }
+                let mut non_uniform = iface.non_uniform_ids.contains(&result_id)
+                    || iface.non_uniform_ids.contains(&idx0_id)
+                    || idx_state.non_uniform_vals.contains(&array_index.id);
+                let _ = alloc_or_get_result(result_id, result_ty.clone(), id_map, next_value_id);
+                match arr_info.kind {
+                    DescriptorArrayKind::StorageImage
+                    | DescriptorArrayKind::SampledImage
+                    | DescriptorArrayKind::CombinedImageSampler
+                    | DescriptorArrayKind::Sampler => {
+                        if spv_inst.operands.len() != 2 {
+                            return Err(FrontendError::Unsupported(
+                                "multi-index AccessChain on image/sampler descriptor array".to_string(),
+                            ));
+                        }
+                        idx_state.indexed_desc_ptrs.insert(
+                            result_id,
+                            IndexedDescPtr {
+                                set: arr_info.set,
+                                binding: arr_info.binding,
+                                array_index,
+                                non_uniform,
+                            },
+                        );
+                        return Ok(());
+                    }
+                    DescriptorArrayKind::Buffer => {
+                        let tail_ops: Vec<&Operand> = spv_inst.operands.iter().skip(2).collect();
+                        let (const_offset, dyn_byte_offset, current_pointee_id) =
+                            walk_access_chain_steps(
+                                &tail_ops,
+                                arr_info.elem_type_id,
+                                types,
+                                constants,
+                                iface,
+                                id_map,
+                                next_value_id,
+                                insts,
+                                source_spirv_offset,
+                                &mut non_uniform,
+                                &idx_state.non_uniform_vals,
+                            )?;
+                        idx_state.indexed_buf_ptrs.insert(
+                            result_id,
+                            IndexedBufPtr {
+                                set: arr_info.set,
+                                binding: arr_info.binding,
+                                array_index,
+                                non_uniform,
+                                const_offset,
+                                dyn_byte_offset,
+                            },
+                        );
+                        ptr_pointee.insert(result_id, current_pointee_id);
+                        return Ok(());
+                    }
+                }
+            }
+            if let Some(prev) = idx_state.indexed_buf_ptrs.get(&base_id).cloned() {
+                let start_pointee = ptr_pointee.get(&base_id).copied().ok_or_else(|| {
+                    FrontendError::Unsupported(format!(
+                        "chained indexed buffer AccessChain base {base_id} missing pointee type"
+                    ))
+                })?;
+                let mut non_uniform = prev.non_uniform || iface.non_uniform_ids.contains(&result_id);
+                let tail_ops: Vec<&Operand> = spv_inst.operands.iter().skip(1).collect();
+                let (step_off, step_dyn, current_pointee_id) = walk_access_chain_steps(
+                    &tail_ops,
+                    start_pointee,
+                    types,
+                    constants,
+                    iface,
+                    id_map,
+                    next_value_id,
+                    insts,
+                    source_spirv_offset,
+                    &mut non_uniform,
+                    &idx_state.non_uniform_vals,
+                )?;
+                let const_offset = prev.const_offset.checked_add(step_off).ok_or_else(|| {
+                    FrontendError::Malformed("indexed AccessChain byte offset overflow".into())
+                })?;
+                let dyn_byte_offset = match (prev.dyn_byte_offset, step_dyn) {
+                    (None, d) | (d, None) => d,
+                    (Some(a), Some(b)) => Some(push_u32(
+                        Op::IAdd(a, b),
+                        source_spirv_offset,
+                        insts,
+                        next_value_id,
+                    )),
+                };
+                let _ = alloc_or_get_result(result_id, result_ty.clone(), id_map, next_value_id);
+                idx_state.indexed_buf_ptrs.insert(
+                    result_id,
+                    IndexedBufPtr {
+                        set: prev.set,
+                        binding: prev.binding,
+                        array_index: prev.array_index,
+                        non_uniform,
+                        const_offset,
+                        dyn_byte_offset,
+                    },
+                );
+                ptr_pointee.insert(result_id, current_pointee_id);
+                return Ok(());
+            }
             // A component of a vector builtin (`gl_WorkGroupID.x`): load
             // the builtin, extract the lane, and let the pointer stand for
             // that value (the Load below passes it through).
@@ -2175,7 +2417,7 @@ fn translate_inst(
                                     .and_then(|c| match &c.kind {
                                         ConstantKind::Scalar(
                                             Op::ConstInt { value, .. }) =>
-                                            Some(*value as u32),
+                                            u32::try_from(*value).ok(),
                                         _ => None,
                                     }),
                                 _ => None,
@@ -2243,7 +2485,7 @@ fn translate_inst(
                             if raw.class.opcode == rspirv::spirv::Op::TypeArray {
                                 let len = raw.operands.get(1).and_then(|op| match op {
                                     Operand::IdRef(id) => constants.get(*id).and_then(|c| match &c.kind {
-                                        ConstantKind::Scalar(Op::ConstInt { value, .. }) => Some(*value as u32),
+                                        ConstantKind::Scalar(Op::ConstInt { value, .. }) => u32::try_from(*value).ok(),
                                         _ => None,
                                     }),
                                     _ => None,
@@ -2435,6 +2677,35 @@ fn translate_inst(
                 | atrium_spv_ir::Type::SampledImage(_)
                 | atrium_spv_ir::Type::AccelerationStructure)
             {
+                if let Some(desc_ptr) = idx_state.indexed_desc_ptrs.get(&ptr_id).cloned() {
+                    if matches!(&result_ty, atrium_spv_ir::Type::AccelerationStructure) {
+                        return Err(FrontendError::Unsupported(
+                            "indexed AccelerationStructure arrays are not supported".to_string(),
+                        ));
+                    }
+                    let non_uniform = desc_ptr.non_uniform
+                        || iface.non_uniform_ids.contains(&result_id)
+                        || iface.non_uniform_ids.contains(&ptr_id);
+                    let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+                    if non_uniform {
+                        idx_state.non_uniform_vals.insert(result.id);
+                    }
+                    idx_state.indexed_image_handles.insert(
+                        result_id,
+                        (desc_ptr.set, desc_ptr.binding, desc_ptr.array_index.clone(), non_uniform),
+                    );
+                    insts.push(Inst {
+                        op: Op::ImageHandleIndexed {
+                            set: desc_ptr.set,
+                            binding: desc_ptr.binding,
+                            array_index: desc_ptr.array_index,
+                            non_uniform,
+                        },
+                        result: Some(result),
+                        source_spirv_offset,
+                    });
+                    return Ok(());
+                }
                 let (set, binding) = iface.var_binding.get(&ptr_id)
                     .copied()
                     .ok_or_else(|| FrontendError::Malformed(format!(
@@ -2449,6 +2720,32 @@ fn translate_inst(
                 let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
                 insts.push(Inst {
                     op,
+                    result: Some(result),
+                    source_spirv_offset,
+                });
+                return Ok(());
+            }
+
+            if let Some(buf) = idx_state.indexed_buf_ptrs.get(&ptr_id).cloned() {
+                let non_uniform = buf.non_uniform
+                    || iface.non_uniform_ids.contains(&result_id)
+                    || iface.non_uniform_ids.contains(&ptr_id);
+                let offset = materialize_indexed_offset(
+                    buf.const_offset,
+                    buf.dyn_byte_offset.as_ref(),
+                    source_spirv_offset,
+                    insts,
+                    next_value_id,
+                );
+                let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+                insts.push(Inst {
+                    op: Op::LoadIndexed {
+                        set: buf.set,
+                        binding: buf.binding,
+                        array_index: buf.array_index,
+                        non_uniform,
+                        offset,
+                    },
                     result: Some(result),
                     source_spirv_offset,
                 });
@@ -2535,13 +2832,59 @@ fn translate_inst(
             let result_ty = types.get(result_type_id)?.clone();
             let img_id = expect_id(&spv_inst.operands, 0)?;
             let samp_id = expect_id(&spv_inst.operands, 1)?;
-            let image = id_map.get(&img_id).cloned().ok_or_else(||
+            let nu = iface.non_uniform_ids.contains(&result_id);
+            let mut image = id_map.get(&img_id).cloned().ok_or_else(||
                 FrontendError::Malformed(format!(
                     "SampledImage image operand id {img_id} not yet defined")))?;
-            let sampler = id_map.get(&samp_id).cloned().ok_or_else(||
+            let mut sampler = id_map.get(&samp_id).cloned().ok_or_else(||
                 FrontendError::Malformed(format!(
                     "SampledImage sampler operand id {samp_id} not yet defined")))?;
+            if nu {
+                if let Some((set, binding, array_index, _)) =
+                    idx_state.indexed_image_handles.get(&img_id).cloned()
+                {
+                    let promoted = Value {
+                        id: ValueId(*next_value_id),
+                        ty: image.ty.clone(),
+                    };
+                    *next_value_id += 1;
+                    insts.push(Inst {
+                        op: Op::ImageHandleIndexed {
+                            set,
+                            binding,
+                            array_index,
+                            non_uniform: true,
+                        },
+                        result: Some(promoted.clone()),
+                        source_spirv_offset,
+                    });
+                    image = promoted;
+                }
+                if let Some((set, binding, array_index, _)) =
+                    idx_state.indexed_image_handles.get(&samp_id).cloned()
+                {
+                    let promoted = Value {
+                        id: ValueId(*next_value_id),
+                        ty: sampler.ty.clone(),
+                    };
+                    *next_value_id += 1;
+                    insts.push(Inst {
+                        op: Op::ImageHandleIndexed {
+                            set,
+                            binding,
+                            array_index,
+                            non_uniform: true,
+                        },
+                        result: Some(promoted.clone()),
+                        source_spirv_offset,
+                    });
+                    sampler = promoted;
+                }
+            }
             let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+            if nu {
+                idx_state.non_uniform_vals.insert(result.id);
+            }
             insts.push(Inst {
                 op: Op::CombineSampledImage { image, sampler },
                 result: Some(result),
@@ -3484,6 +3827,13 @@ fn translate_inst(
                     "ImageTexelPointer without result type".to_string()))?;
             let result_ty = types.get(result_type_id)?.clone();
             let img_id   = expect_id(&spv_inst.operands, 0)?;
+            if idx_state.indexed_desc_ptrs.contains_key(&img_id)
+                || idx_state.indexed_image_handles.contains_key(&img_id)
+            {
+                return Err(FrontendError::Unsupported(
+                    "ImageTexelPointer on indexed descriptor array is not supported".to_string(),
+                ));
+            }
             let coord_id = expect_id(&spv_inst.operands, 1)?;
             let image = match id_map.get(&img_id).cloned() {
                 Some(v) => v,
@@ -3533,6 +3883,9 @@ fn translate_inst(
             let si_id = expect_id(&spv_inst.operands, 0)?;
             let si = id_map.get(&si_id).cloned().ok_or_else(||
                 FrontendError::Malformed(format!("OpImage operand {si_id} not defined")))?;
+            if let Some(entry) = idx_state.indexed_image_handles.get(&si_id).cloned() {
+                idx_state.indexed_image_handles.insert(result_id, entry);
+            }
             id_map.insert(result_id, si);
             Ok(())
         }
@@ -3810,15 +4163,6 @@ fn translate_inst(
                     "AtomicI{Increment,Decrement} without result type".to_string()))?;
             let result_ty = types.get(result_type_id)?.clone();
             let ptr_id = expect_id(&spv_inst.operands, 0)?;
-            let ptr_value = match resolve_variable(
-                ptr_id, types, iface, id_map, next_value_id,
-            )? {
-                Some(v) => v,
-                None => id_map.get(&ptr_id).cloned().ok_or_else(||
-                    FrontendError::Malformed(format!(
-                        "AtomicI{{Increment,Decrement}} pointer id {ptr_id} not resolvable",
-                    )))?,
-            };
             // Materialise the +1 or -1 constant inline.
             // For Decrement we use the wrapping 0xFFFFFFFF
             // (= -1 in two's complement) so the same IAdd
@@ -3841,6 +4185,42 @@ fn translate_inst(
                     source_spirv_offset,
                 });
                 v
+            };
+            if let Some(buf) = idx_state.indexed_buf_ptrs.get(&ptr_id).cloned() {
+                let non_uniform = buf.non_uniform
+                    || iface.non_uniform_ids.contains(&result_id)
+                    || iface.non_uniform_ids.contains(&ptr_id);
+                let offset = materialize_indexed_offset(
+                    buf.const_offset,
+                    buf.dyn_byte_offset.as_ref(),
+                    source_spirv_offset,
+                    insts,
+                    next_value_id,
+                );
+                let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+                insts.push(Inst {
+                    op: Op::AtomicIndexed {
+                        op: IndexedAtomicOp::IAdd,
+                        set: buf.set,
+                        binding: buf.binding,
+                        array_index: buf.array_index,
+                        non_uniform,
+                        offset,
+                        value: synth_value,
+                    },
+                    result: Some(result),
+                    source_spirv_offset,
+                });
+                return Ok(());
+            }
+            let ptr_value = match resolve_variable(
+                ptr_id, types, iface, id_map, next_value_id,
+            )? {
+                Some(v) => v,
+                None => id_map.get(&ptr_id).cloned().ok_or_else(||
+                    FrontendError::Malformed(format!(
+                        "AtomicI{{Increment,Decrement}} pointer id {ptr_id} not resolvable",
+                    )))?,
             };
             let result = alloc_or_get_result(
                 result_id, result_ty, id_map, next_value_id);
@@ -3867,15 +4247,6 @@ fn translate_inst(
             let result_ty = types.get(result_type_id)?.clone();
             let ptr_id = expect_id(&spv_inst.operands, 0)?;
             let value_id = expect_id(&spv_inst.operands, 3)?;
-            let ptr_value = match resolve_variable(
-                ptr_id, types, iface, id_map, next_value_id,
-            )? {
-                Some(v) => v,
-                None => id_map.get(&ptr_id).cloned().ok_or_else(||
-                    FrontendError::Malformed(format!(
-                        "AtomicISub pointer id {ptr_id} not resolvable",
-                    )))?,
-            };
             let value = resolve_value(
                 value_id, types, constants, id_map,
                 next_value_id, insts, source_spirv_offset,
@@ -3906,6 +4277,42 @@ fn translate_inst(
                 });
                 v
             };
+            if let Some(buf) = idx_state.indexed_buf_ptrs.get(&ptr_id).cloned() {
+                let non_uniform = buf.non_uniform
+                    || iface.non_uniform_ids.contains(&result_id)
+                    || iface.non_uniform_ids.contains(&ptr_id);
+                let offset = materialize_indexed_offset(
+                    buf.const_offset,
+                    buf.dyn_byte_offset.as_ref(),
+                    source_spirv_offset,
+                    insts,
+                    next_value_id,
+                );
+                let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+                insts.push(Inst {
+                    op: Op::AtomicIndexed {
+                        op: IndexedAtomicOp::IAdd,
+                        set: buf.set,
+                        binding: buf.binding,
+                        array_index: buf.array_index,
+                        non_uniform,
+                        offset,
+                        value: neg_value,
+                    },
+                    result: Some(result),
+                    source_spirv_offset,
+                });
+                return Ok(());
+            }
+            let ptr_value = match resolve_variable(
+                ptr_id, types, iface, id_map, next_value_id,
+            )? {
+                Some(v) => v,
+                None => id_map.get(&ptr_id).cloned().ok_or_else(||
+                    FrontendError::Malformed(format!(
+                        "AtomicISub pointer id {ptr_id} not resolvable",
+                    )))?,
+            };
             let result = alloc_or_get_result(
                 result_id, result_ty, id_map, next_value_id);
             insts.push(Inst {
@@ -3929,6 +4336,31 @@ fn translate_inst(
                     "AtomicLoad without result type".to_string()))?;
             let result_ty = types.get(result_type_id)?.clone();
             let ptr_id = expect_id(&spv_inst.operands, 0)?;
+            if let Some(buf) = idx_state.indexed_buf_ptrs.get(&ptr_id).cloned() {
+                let non_uniform = buf.non_uniform
+                    || iface.non_uniform_ids.contains(&result_id)
+                    || iface.non_uniform_ids.contains(&ptr_id);
+                let offset = materialize_indexed_offset(
+                    buf.const_offset,
+                    buf.dyn_byte_offset.as_ref(),
+                    source_spirv_offset,
+                    insts,
+                    next_value_id,
+                );
+                let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+                insts.push(Inst {
+                    op: Op::LoadIndexed {
+                        set: buf.set,
+                        binding: buf.binding,
+                        array_index: buf.array_index,
+                        non_uniform,
+                        offset,
+                    },
+                    result: Some(result),
+                    source_spirv_offset,
+                });
+                return Ok(());
+            }
             let ptr_value = match resolve_variable(
                 ptr_id, types, iface, id_map, next_value_id,
             )? {
@@ -3953,6 +4385,33 @@ fn translate_inst(
         SpvOp::AtomicStore => {
             let ptr_id = expect_id(&spv_inst.operands, 0)?;
             let value_id = expect_id(&spv_inst.operands, 3)?;
+            let value = resolve_value(
+                value_id, types, constants, id_map,
+                next_value_id, insts, source_spirv_offset,
+            )?;
+            if let Some(buf) = idx_state.indexed_buf_ptrs.get(&ptr_id).cloned() {
+                let non_uniform = buf.non_uniform || iface.non_uniform_ids.contains(&ptr_id);
+                let offset = materialize_indexed_offset(
+                    buf.const_offset,
+                    buf.dyn_byte_offset.as_ref(),
+                    source_spirv_offset,
+                    insts,
+                    next_value_id,
+                );
+                insts.push(Inst {
+                    op: Op::StoreIndexed {
+                        set: buf.set,
+                        binding: buf.binding,
+                        array_index: buf.array_index,
+                        non_uniform,
+                        offset,
+                        value,
+                    },
+                    result: None,
+                    source_spirv_offset,
+                });
+                return Ok(());
+            }
             let ptr_value = match resolve_variable(
                 ptr_id, types, iface, id_map, next_value_id,
             )? {
@@ -3962,10 +4421,6 @@ fn translate_inst(
                         "AtomicStore pointer id {ptr_id} not resolvable",
                     )))?,
             };
-            let value = resolve_value(
-                value_id, types, constants, id_map,
-                next_value_id, insts, source_spirv_offset,
-            )?;
             insts.push(Inst {
                 op: Op::AtomicStore { ptr: ptr_value, value },
                 result: None,
@@ -4000,6 +4455,41 @@ fn translate_inst(
             // 1..4 = scope, equal_sem, unequal_sem -- ignored.
             let value_id    = expect_id(&spv_inst.operands, 4)?;
             let cmp_id      = expect_id(&spv_inst.operands, 5)?;
+            let desired = resolve_value(
+                value_id, types, constants, id_map,
+                next_value_id, insts, source_spirv_offset,
+            )?;
+            let expected = resolve_value(
+                cmp_id, types, constants, id_map,
+                next_value_id, insts, source_spirv_offset,
+            )?;
+            if let Some(buf) = idx_state.indexed_buf_ptrs.get(&ptr_id).cloned() {
+                let non_uniform = buf.non_uniform
+                    || iface.non_uniform_ids.contains(&result_id)
+                    || iface.non_uniform_ids.contains(&ptr_id);
+                let offset = materialize_indexed_offset(
+                    buf.const_offset,
+                    buf.dyn_byte_offset.as_ref(),
+                    source_spirv_offset,
+                    insts,
+                    next_value_id,
+                );
+                let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+                insts.push(Inst {
+                    op: Op::AtomicCompareExchangeIndexed {
+                        set: buf.set,
+                        binding: buf.binding,
+                        array_index: buf.array_index,
+                        non_uniform,
+                        offset,
+                        expected,
+                        desired,
+                    },
+                    result: Some(result),
+                    source_spirv_offset,
+                });
+                return Ok(());
+            }
             let ptr_value = match resolve_variable(
                 ptr_id, types, iface, id_map, next_value_id,
             )? {
@@ -4009,14 +4499,6 @@ fn translate_inst(
                         "AtomicCompareExchange pointer id {ptr_id} not resolvable",
                     )))?,
             };
-            let desired = resolve_value(
-                value_id, types, constants, id_map,
-                next_value_id, insts, source_spirv_offset,
-            )?;
-            let expected = resolve_value(
-                cmp_id, types, constants, id_map,
-                next_value_id, insts, source_spirv_offset,
-            )?;
             let result = alloc_or_get_result(
                 result_id, result_ty, id_map, next_value_id);
             insts.push(Inst {
@@ -4046,6 +4528,49 @@ fn translate_inst(
             // scalar int constants); skipped.
             let value_id = expect_id(&spv_inst.operands, 3)?;
 
+            let value = resolve_value(
+                value_id, types, constants, id_map,
+                next_value_id, insts, source_spirv_offset,
+            )?;
+            if let Some(buf) = idx_state.indexed_buf_ptrs.get(&ptr_id).cloned() {
+                let non_uniform = buf.non_uniform
+                    || iface.non_uniform_ids.contains(&result_id)
+                    || iface.non_uniform_ids.contains(&ptr_id);
+                let offset = materialize_indexed_offset(
+                    buf.const_offset,
+                    buf.dyn_byte_offset.as_ref(),
+                    source_spirv_offset,
+                    insts,
+                    next_value_id,
+                );
+                let atomic_op = match spv_inst.class.opcode {
+                    SpvOp::AtomicIAdd     => IndexedAtomicOp::IAdd,
+                    SpvOp::AtomicAnd      => IndexedAtomicOp::And,
+                    SpvOp::AtomicOr       => IndexedAtomicOp::Or,
+                    SpvOp::AtomicXor      => IndexedAtomicOp::Xor,
+                    SpvOp::AtomicSMin     => IndexedAtomicOp::SMin,
+                    SpvOp::AtomicSMax     => IndexedAtomicOp::SMax,
+                    SpvOp::AtomicUMin     => IndexedAtomicOp::UMin,
+                    SpvOp::AtomicUMax     => IndexedAtomicOp::UMax,
+                    SpvOp::AtomicExchange => IndexedAtomicOp::Exchange,
+                    _ => unreachable!(),
+                };
+                let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+                insts.push(Inst {
+                    op: Op::AtomicIndexed {
+                        op: atomic_op,
+                        set: buf.set,
+                        binding: buf.binding,
+                        array_index: buf.array_index,
+                        non_uniform,
+                        offset,
+                        value,
+                    },
+                    result: Some(result),
+                    source_spirv_offset,
+                });
+                return Ok(());
+            }
             let ptr_value = match resolve_variable(
                 ptr_id, types, iface, id_map, next_value_id,
             )? {
@@ -4056,10 +4581,6 @@ fn translate_inst(
                          and not in id_map (no prior AccessChain)",
                     )))?,
             };
-            let value = resolve_value(
-                value_id, types, constants, id_map,
-                next_value_id, insts, source_spirv_offset,
-            )?;
             let result = alloc_or_get_result(
                 result_id, result_ty, id_map, next_value_id);
             let op = match spv_inst.class.opcode {
@@ -7334,4 +7855,320 @@ fn local_type_size_inner(
     })();
     visiting.pop();
     res
+}
+
+fn walk_access_chain_steps(
+    operands: &[&Operand],
+    mut current_pointee_id: Word,
+    types: &TypeContext,
+    constants: &ConstantContext,
+    iface: &InterfaceContext,
+    id_map: &mut HashMap<Word, Value>,
+    next_value_id: &mut u32,
+    insts: &mut Vec<Inst>,
+    source_spirv_offset: u32,
+    non_uniform: &mut bool,
+    non_uniform_vals: &HashSet<ValueId>,
+) -> Result<(u32, Option<Value>, Word), FrontendError> {
+    let mut byte_offset: u32 = 0;
+    let mut dyn_byte_offset: Option<Value> = None;
+
+    for op in operands {
+        let idx_id = match op {
+            Operand::IdRef(id) => *id,
+            other => {
+                return Err(FrontendError::Malformed(format!(
+                    "AccessChain expected IdRef index, got {other:?}",
+                )))
+            }
+        };
+        if let Some(idx_const) = constants.get(idx_id) {
+            let idx_val: u32 = match &idx_const.kind {
+                ConstantKind::Scalar(Op::ConstInt { value, .. }) => *value as u32,
+                other => {
+                    return Err(FrontendError::Unsupported(format!(
+                        "AccessChain index must be a scalar int constant, got {other:?}",
+                    )))
+                }
+            };
+            if let Some(layout) = iface.struct_layouts.get(&current_pointee_id) {
+                let member = layout.get(idx_val as usize).ok_or_else(|| {
+                    FrontendError::Malformed(format!(
+                        "AccessChain index {idx_val} out of range for struct with {} members",
+                        layout.len(),
+                    ))
+                })?;
+                byte_offset = byte_offset.checked_add(member.byte_offset).ok_or_else(|| {
+                    FrontendError::Malformed("AccessChain byte offset overflow".into())
+                })?;
+                current_pointee_id = member.type_id;
+            } else if let Ok(raw) = types.get_raw(current_pointee_id) {
+                match raw.class.opcode {
+                    SpvOp::TypeRuntimeArray | SpvOp::TypeArray => {
+                        let elem_type_id = match raw.operands.first() {
+                            Some(Operand::IdRef(id)) => *id,
+                            other => {
+                                return Err(FrontendError::Malformed(format!(
+                                    "Array type missing element id: {other:?}",
+                                )))
+                            }
+                        };
+                        let stride = types
+                            .array_stride(current_pointee_id)
+                            .unwrap_or_else(|| {
+                                crate::interface::ir_type_size_bytes_for(&types.types, elem_type_id)
+                            });
+                        if stride == 0 {
+                            return Err(FrontendError::Unsupported(format!(
+                                "constant AccessChain into Array of non-leaf element type {elem_type_id}",
+                            )));
+                        }
+                        if raw.class.opcode == SpvOp::TypeArray {
+                            let len = raw.operands.get(1).and_then(|op| match op {
+                                Operand::IdRef(id) => constants.get(*id).and_then(|c| {
+                                    match &c.kind {
+                                        ConstantKind::Scalar(Op::ConstInt { value, .. }) => {
+                                            u32::try_from(*value).ok()
+                                        }
+                                        _ => None,
+                                    }
+                                }),
+                                _ => None,
+                            });
+                            if len.is_some_and(|n| idx_val >= n) {
+                                return Err(FrontendError::Unsupported(format!(
+                                    "AccessChain constant index {idx_val} past the end of an array of {} elements",
+                                    len.unwrap_or(0),
+                                )));
+                            }
+                        }
+                        byte_offset = byte_offset
+                            .checked_add(idx_val.checked_mul(stride).ok_or_else(|| {
+                                FrontendError::Malformed("AccessChain byte offset overflow".into())
+                            })?)
+                            .ok_or_else(|| {
+                                FrontendError::Malformed("AccessChain byte offset overflow".into())
+                            })?;
+                        current_pointee_id = elem_type_id;
+                    }
+                    SpvOp::TypeVector => {
+                        let elem_type_id = match raw.operands.first() {
+                            Some(Operand::IdRef(id)) => *id,
+                            other => {
+                                return Err(FrontendError::Malformed(format!(
+                                    "Vector type missing component id: {other:?}",
+                                )))
+                            }
+                        };
+                        let size = crate::interface::ir_type_size_bytes_for(&types.types, elem_type_id);
+                        if size == 0 {
+                            return Err(FrontendError::Unsupported(format!(
+                                "AccessChain into vector of unsized component {elem_type_id}",
+                            )));
+                        }
+                        byte_offset = byte_offset
+                            .checked_add(idx_val.checked_mul(size).ok_or_else(|| {
+                                FrontendError::Malformed("AccessChain vector offset overflow".into())
+                            })?)
+                            .ok_or_else(|| {
+                                FrontendError::Malformed("AccessChain vector offset overflow".into())
+                            })?;
+                        current_pointee_id = elem_type_id;
+                    }
+                    SpvOp::TypeStruct => {
+                        let mut off = 0u32;
+                        let mut chosen = None;
+                        for (i, op) in raw.operands.iter().enumerate() {
+                            let Operand::IdRef(mid) = op else { continue };
+                            let msz = local_type_size(types, constants, *mid).unwrap_or_else(|| {
+                                crate::interface::ir_type_size_bytes_for(&types.types, *mid)
+                            });
+                            let align = msz.min(16).max(4).next_power_of_two();
+                            off = off.checked_next_multiple_of(align).ok_or_else(|| {
+                                FrontendError::Malformed("struct member offset overflow".into())
+                            })?;
+                            if i as u32 == idx_val {
+                                chosen = Some((*mid, off));
+                                break;
+                            }
+                            off = off.checked_add(msz).ok_or_else(|| {
+                                FrontendError::Malformed("struct size overflow".into())
+                            })?;
+                        }
+                        let (elem_type_id, member_off) = chosen.ok_or_else(|| {
+                            FrontendError::Malformed(format!(
+                                "AccessChain index {idx_val} out of range for struct"
+                            ))
+                        })?;
+                        byte_offset = byte_offset.checked_add(member_off).ok_or_else(|| {
+                            FrontendError::Malformed("AccessChain byte offset overflow".into())
+                        })?;
+                        current_pointee_id = elem_type_id;
+                    }
+                    other => {
+                        return Err(FrontendError::Unsupported(format!(
+                            "AccessChain constant step through non-struct non-array pointee (opcode {other:?}) not supported",
+                        )))
+                    }
+                }
+            } else {
+                return Err(FrontendError::Unsupported(format!(
+                    "AccessChain step through pointee {current_pointee_id} with no struct layout or raw type info",
+                )));
+            }
+        } else {
+            let raw = types.get_raw(current_pointee_id).map_err(|_| {
+                FrontendError::Unsupported(format!(
+                    "dynamic AccessChain index but pointee type {current_pointee_id} has no raw type info",
+                ))
+            })?;
+            let elem_type_id = match raw.class.opcode {
+                SpvOp::TypeRuntimeArray | SpvOp::TypeArray => match raw.operands.first() {
+                    Some(Operand::IdRef(id)) => *id,
+                    other => {
+                        return Err(FrontendError::Malformed(format!(
+                            "Array type missing element id: {other:?}",
+                        )))
+                    }
+                },
+                other => {
+                    return Err(FrontendError::Unsupported(format!(
+                        "dynamic AccessChain through non-array pointee (opcode {other:?}) not supported",
+                    )))
+                }
+            };
+            let stride = types
+                .array_stride(current_pointee_id)
+                .unwrap_or_else(|| {
+                    crate::interface::ir_type_size_bytes_for(&types.types, elem_type_id)
+                });
+            if stride == 0 {
+                return Err(FrontendError::Unsupported(format!(
+                    "dynamic AccessChain element type {elem_type_id} has no IR size and no ArrayStride decoration",
+                )));
+            }
+            let dyn_idx_raw = resolve_value(
+                idx_id,
+                types,
+                constants,
+                id_map,
+                next_value_id,
+                insts,
+                source_spirv_offset,
+            )?;
+            if iface.non_uniform_ids.contains(&idx_id)
+                || non_uniform_vals.contains(&dyn_idx_raw.id)
+            {
+                *non_uniform = true;
+            }
+            let dyn_idx = if raw.class.opcode == SpvOp::TypeArray {
+                let arr_len = raw.operands.get(1).and_then(|op| match op {
+                    Operand::IdRef(id) => constants.get(*id).and_then(|c| match &c.kind {
+                        ConstantKind::Scalar(Op::ConstInt { value, .. }) => u32::try_from(*value).ok(),
+                        _ => None,
+                    }),
+                    _ => None,
+                });
+                if let Some(len) = arr_len {
+                    let len_c = push_ci(
+                        len as i64,
+                        atrium_spv_ir::IntKind::U32,
+                        source_spirv_offset,
+                        insts,
+                        next_value_id,
+                    );
+                    let max_c = push_ci(
+                        len.saturating_sub(1) as i64,
+                        atrium_spv_ir::IntKind::U32,
+                        source_spirv_offset,
+                        insts,
+                        next_value_id,
+                    );
+                    let in_range = push_bool(
+                        Op::ULt(dyn_idx_raw.clone(), len_c),
+                        source_spirv_offset,
+                        insts,
+                        next_value_id,
+                    );
+                    push_u32(
+                        Op::Select {
+                            cond: in_range,
+                            t_val: dyn_idx_raw,
+                            f_val: max_c,
+                        },
+                        source_spirv_offset,
+                        insts,
+                        next_value_id,
+                    )
+                } else {
+                    dyn_idx_raw
+                }
+            } else {
+                dyn_idx_raw
+            };
+            let step_bytes = if stride == 1 {
+                dyn_idx
+            } else {
+                let stride_c = push_ci(
+                    stride as i64,
+                    atrium_spv_ir::IntKind::U32,
+                    source_spirv_offset,
+                    insts,
+                    next_value_id,
+                );
+                push_u32(
+                    Op::IMul(dyn_idx, stride_c),
+                    source_spirv_offset,
+                    insts,
+                    next_value_id,
+                )
+            };
+            dyn_byte_offset = Some(match dyn_byte_offset {
+                None => step_bytes,
+                Some(prev) => push_u32(
+                    Op::IAdd(prev, step_bytes),
+                    source_spirv_offset,
+                    insts,
+                    next_value_id,
+                ),
+            });
+            current_pointee_id = elem_type_id;
+        }
+    }
+
+    Ok((byte_offset, dyn_byte_offset, current_pointee_id))
+}
+
+fn materialize_indexed_offset(
+    const_offset: u32,
+    dyn_byte_offset: Option<&Value>,
+    source_spirv_offset: u32,
+    insts: &mut Vec<Inst>,
+    next_value_id: &mut u32,
+) -> Value {
+    match dyn_byte_offset {
+        None => push_ci(
+            const_offset as i64,
+            atrium_spv_ir::IntKind::U32,
+            source_spirv_offset,
+            insts,
+            next_value_id,
+        ),
+        Some(dyn_off) if const_offset == 0 => dyn_off.clone(),
+        Some(dyn_off) => {
+            let c = push_ci(
+                const_offset as i64,
+                atrium_spv_ir::IntKind::U32,
+                source_spirv_offset,
+                insts,
+                next_value_id,
+            );
+            push_u32(
+                Op::IAdd(c, dyn_off.clone()),
+                source_spirv_offset,
+                insts,
+                next_value_id,
+            )
+        }
+    }
 }

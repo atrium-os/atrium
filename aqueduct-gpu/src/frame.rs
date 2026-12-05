@@ -616,6 +616,8 @@ impl SetScissorCmd {
 
 /// Maximum descriptor writes in one `BindDescriptors` record.
 pub const MAX_DESCRIPTOR_WRITES: usize = 4096;
+/// Maximum descriptor array entries in one `BindDescriptorArray` record.
+pub const MAX_DESCRIPTOR_ARRAY_WRITES: usize = 1024;
 /// Maximum regions in one `CopyBuffer` or `CopyImage` record.
 pub const MAX_COPY_REGIONS: usize = 4096;
 /// Maximum attachments in one `ClearAttachments` record.
@@ -1809,6 +1811,508 @@ impl FrameBuilder {
         -> Result<(), FrameDecodeError>
     {
         self.push(FrameOp::TraceRays, &cmd.to_bytes())
+    }
+
+    /// Encode and append a [`FrameOp::BindDescriptorArray`] record.
+    pub fn push_bind_descriptor_array(&mut self, cmd: &BindDescriptorArrayCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        if cmd.entries.len() > MAX_DESCRIPTOR_ARRAY_WRITES {
+            return Err(FrameDecodeError::InvalidLength {
+                offset: self.buf.len(),
+                length: u32::try_from(cmd.entries.len()).unwrap_or(u32::MAX),
+            });
+        }
+        self.push(FrameOp::BindDescriptorArray, &cmd.to_bytes())
+    }
+
+    /// Encode and append a [`FrameOp::DrawIndirectCount`] record.
+    pub fn push_draw_indirect_count(&mut self, cmd: DrawIndirectCountCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        self.push(FrameOp::DrawIndirectCount, &cmd.to_bytes())
+    }
+
+    /// Encode and append a [`FrameOp::DrawIndexedIndirectCount`] record.
+    pub fn push_draw_indexed_indirect_count(&mut self, cmd: DrawIndexedIndirectCountCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        self.push(FrameOp::DrawIndexedIndirectCount, &cmd.to_bytes())
+    }
+
+    /// Encode and append a [`FrameOp::ResetQueryPool`] record.
+    pub fn push_reset_query_pool(&mut self, cmd: ResetQueryPoolCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        self.push(FrameOp::ResetQueryPool, &cmd.to_bytes())
+    }
+
+    /// Encode and append a [`FrameOp::WriteTimestamp`] record.
+    pub fn push_write_timestamp(&mut self, cmd: WriteTimestampCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        self.push(FrameOp::WriteTimestamp, &cmd.to_bytes())
+    }
+
+    /// Encode and append a [`FrameOp::BeginQuery`] record.
+    pub fn push_begin_query(&mut self, cmd: BeginQueryCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        self.push(FrameOp::BeginQuery, &cmd.to_bytes())
+    }
+
+    /// Encode and append a [`FrameOp::EndQuery`] record.
+    pub fn push_end_query(&mut self, cmd: EndQueryCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        self.push(FrameOp::EndQuery, &cmd.to_bytes())
+    }
+
+    /// Encode and append a [`FrameOp::CopyQueryPoolResults`] record.
+    pub fn push_copy_query_pool_results(&mut self, cmd: CopyQueryPoolResultsCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        self.push(FrameOp::CopyQueryPoolResults, &cmd.to_bytes())
+    }
+}
+
+#[inline]
+fn read_u32_le(body: &[u8], off: usize, op: &'static str) -> Result<u32, FrameBodyError> {
+    let end = off.checked_add(4).ok_or(FrameBodyError::WrongLength {
+        op,
+        expected: usize::MAX,
+        got: body.len(),
+    })?;
+    let bytes: [u8; 4] = body
+        .get(off..end)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(FrameBodyError::WrongLength {
+            op,
+            expected: end,
+            got: body.len(),
+        })?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+#[inline]
+fn read_u64_le(body: &[u8], off: usize, op: &'static str) -> Result<u64, FrameBodyError> {
+    let end = off.checked_add(8).ok_or(FrameBodyError::WrongLength {
+        op,
+        expected: usize::MAX,
+        got: body.len(),
+    })?;
+    let bytes: [u8; 8] = body
+        .get(off..end)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(FrameBodyError::WrongLength {
+            op,
+            expected: end,
+            got: body.len(),
+        })?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+/// Body of [`FrameOp::BindDescriptorArray`] — 16-byte header
+/// `{ set, binding, first_array_element, count }` followed by `count` × [`DescriptorWrite`] (36 bytes each).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindDescriptorArrayCmd {
+    /// Descriptor set index (`0..maxBoundDescriptorSets`).
+    pub set: u32,
+    /// Binding slot index within `set`.
+    pub binding: u32,
+    /// Starting array element index (`dstArrayElement`).
+    pub first_array_element: u32,
+    /// Descriptor entries to write starting at `first_array_element`.
+    pub entries: Vec<DescriptorWrite>,
+}
+
+impl BindDescriptorArrayCmd {
+    /// Fixed header size in bytes.
+    pub const HEADER_SIZE: usize = 16;
+
+    /// Encode to wire bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let count = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
+        let mut body = Vec::with_capacity(
+            Self::HEADER_SIZE.saturating_add(self.entries.len().saturating_mul(DescriptorWrite::SIZE)),
+        );
+        body.extend_from_slice(&self.set.to_le_bytes());
+        body.extend_from_slice(&self.binding.to_le_bytes());
+        body.extend_from_slice(&self.first_array_element.to_le_bytes());
+        body.extend_from_slice(&count.to_le_bytes());
+        for entry in &self.entries {
+            body.extend_from_slice(&entry.to_bytes());
+        }
+        body
+    }
+
+    /// Decode from wire bytes with strict length and bounded count checks.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        const OP: &str = "BindDescriptorArray";
+        if body.len() < Self::HEADER_SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: OP, expected: Self::HEADER_SIZE, got: body.len(),
+            });
+        }
+        let set                 = read_u32_le(body,  0, OP)?;
+        let binding             = read_u32_le(body,  4, OP)?;
+        let first_array_element = read_u32_le(body,  8, OP)?;
+        let count_u32           = read_u32_le(body, 12, OP)?;
+        let count = usize::try_from(count_u32).map_err(|_| FrameBodyError::CountTooLarge {
+            op: OP, count: usize::MAX, max: MAX_DESCRIPTOR_ARRAY_WRITES,
+        })?;
+        if count > MAX_DESCRIPTOR_ARRAY_WRITES {
+            return Err(FrameBodyError::CountTooLarge {
+                op: OP, count, max: MAX_DESCRIPTOR_ARRAY_WRITES,
+            });
+        }
+        let entries_bytes = count
+            .checked_mul(DescriptorWrite::SIZE)
+            .ok_or(FrameBodyError::CountTooLarge {
+                op: OP, count, max: MAX_DESCRIPTOR_ARRAY_WRITES,
+            })?;
+        let expected = Self::HEADER_SIZE
+            .checked_add(entries_bytes)
+            .ok_or(FrameBodyError::CountTooLarge {
+                op: OP, count, max: MAX_DESCRIPTOR_ARRAY_WRITES,
+            })?;
+        if body.len() != expected {
+            return Err(FrameBodyError::WrongLength {
+                op: OP, expected, got: body.len(),
+            });
+        }
+        let mut entries = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = Self::HEADER_SIZE + i * DescriptorWrite::SIZE;
+            let slice = body.get(off..off + DescriptorWrite::SIZE).ok_or(
+                FrameBodyError::WrongLength { op: OP, expected, got: body.len() },
+            )?;
+            entries.push(DescriptorWrite::from_bytes(slice)?);
+        }
+        Ok(Self { set, binding, first_array_element, entries })
+    }
+}
+
+/// Body of [`FrameOp::DrawIndirectCount`] — mirrors `vkCmdDrawIndirectCount`.
+/// 32 bytes: `{ buffer_id u32, offset u64, count_buffer_id u32, count_offset u64, max_draw_count u32, stride u32 }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrawIndirectCountCmd {
+    /// Indirect draw parameter buffer resource ID.
+    pub buffer_id: u32,
+    /// Byte offset into `buffer_id`.
+    pub offset: u64,
+    /// Buffer resource ID containing the 32-bit draw count.
+    pub count_buffer_id: u32,
+    /// Byte offset into `count_buffer_id`.
+    pub count_offset: u64,
+    /// Maximum number of draws to execute.
+    pub max_draw_count: u32,
+    /// Byte stride between consecutive indirect parameter structs.
+    pub stride: u32,
+}
+
+impl DrawIndirectCountCmd {
+    /// Serialised body length in bytes.
+    pub const SIZE: usize = 32;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[ 0.. 4].copy_from_slice(&self.buffer_id.to_le_bytes());
+        b[ 4..12].copy_from_slice(&self.offset.to_le_bytes());
+        b[12..16].copy_from_slice(&self.count_buffer_id.to_le_bytes());
+        b[16..24].copy_from_slice(&self.count_offset.to_le_bytes());
+        b[24..28].copy_from_slice(&self.max_draw_count.to_le_bytes());
+        b[28..32].copy_from_slice(&self.stride.to_le_bytes());
+        b
+    }
+
+    /// Decode from a 32-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        const OP: &str = "DrawIndirectCount";
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: OP, expected: Self::SIZE, got: body.len(),
+            });
+        }
+        Ok(Self {
+            buffer_id:       read_u32_le(body,  0, OP)?,
+            offset:          read_u64_le(body,  4, OP)?,
+            count_buffer_id: read_u32_le(body, 12, OP)?,
+            count_offset:    read_u64_le(body, 16, OP)?,
+            max_draw_count:  read_u32_le(body, 24, OP)?,
+            stride:          read_u32_le(body, 28, OP)?,
+        })
+    }
+}
+
+/// Body of [`FrameOp::DrawIndexedIndirectCount`] — mirrors `vkCmdDrawIndexedIndirectCount`.
+/// 32 bytes: `{ buffer_id u32, offset u64, count_buffer_id u32, count_offset u64, max_draw_count u32, stride u32 }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrawIndexedIndirectCountCmd {
+    /// Indirect draw parameter buffer resource ID.
+    pub buffer_id: u32,
+    /// Byte offset into `buffer_id`.
+    pub offset: u64,
+    /// Buffer resource ID containing the 32-bit draw count.
+    pub count_buffer_id: u32,
+    /// Byte offset into `count_buffer_id`.
+    pub count_offset: u64,
+    /// Maximum number of draws to execute.
+    pub max_draw_count: u32,
+    /// Byte stride between consecutive indirect parameter structs.
+    pub stride: u32,
+}
+
+impl DrawIndexedIndirectCountCmd {
+    /// Serialised body length in bytes.
+    pub const SIZE: usize = 32;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[ 0.. 4].copy_from_slice(&self.buffer_id.to_le_bytes());
+        b[ 4..12].copy_from_slice(&self.offset.to_le_bytes());
+        b[12..16].copy_from_slice(&self.count_buffer_id.to_le_bytes());
+        b[16..24].copy_from_slice(&self.count_offset.to_le_bytes());
+        b[24..28].copy_from_slice(&self.max_draw_count.to_le_bytes());
+        b[28..32].copy_from_slice(&self.stride.to_le_bytes());
+        b
+    }
+
+    /// Decode from a 32-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        const OP: &str = "DrawIndexedIndirectCount";
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: OP, expected: Self::SIZE, got: body.len(),
+            });
+        }
+        Ok(Self {
+            buffer_id:       read_u32_le(body,  0, OP)?,
+            offset:          read_u64_le(body,  4, OP)?,
+            count_buffer_id: read_u32_le(body, 12, OP)?,
+            count_offset:    read_u64_le(body, 16, OP)?,
+            max_draw_count:  read_u32_le(body, 24, OP)?,
+            stride:          read_u32_le(body, 28, OP)?,
+        })
+    }
+}
+
+/// Body of [`FrameOp::ResetQueryPool`] — mirrors `vkCmdResetQueryPool`.
+/// 12 bytes: `{ pool_id u32, first_query u32, query_count u32 }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResetQueryPoolCmd {
+    /// Target query pool resource ID.
+    pub pool_id: u32,
+    /// First query slot index to reset.
+    pub first_query: u32,
+    /// Number of consecutive query slots to reset.
+    pub query_count: u32,
+}
+
+impl ResetQueryPoolCmd {
+    /// Serialised body length in bytes.
+    pub const SIZE: usize = 12;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..4].copy_from_slice(&self.pool_id.to_le_bytes());
+        b[4..8].copy_from_slice(&self.first_query.to_le_bytes());
+        b[8..12].copy_from_slice(&self.query_count.to_le_bytes());
+        b
+    }
+
+    /// Decode from a 12-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        const OP: &str = "ResetQueryPool";
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: OP, expected: Self::SIZE, got: body.len(),
+            });
+        }
+        Ok(Self {
+            pool_id:     read_u32_le(body, 0, OP)?,
+            first_query: read_u32_le(body, 4, OP)?,
+            query_count: read_u32_le(body, 8, OP)?,
+        })
+    }
+}
+
+/// Body of [`FrameOp::WriteTimestamp`] — mirrors `vkCmdWriteTimestamp`.
+/// 12 bytes: `{ pool_id u32, query u32, stage u32 }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteTimestampCmd {
+    /// Target query pool resource ID.
+    pub pool_id: u32,
+    /// Query slot index within the pool.
+    pub query: u32,
+    /// Pipeline stage flags (`VkPipelineStageFlags` / `VkPipelineStageFlags2`).
+    pub stage: u32,
+}
+
+impl WriteTimestampCmd {
+    /// Serialised body length in bytes.
+    pub const SIZE: usize = 12;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..4].copy_from_slice(&self.pool_id.to_le_bytes());
+        b[4..8].copy_from_slice(&self.query.to_le_bytes());
+        b[8..12].copy_from_slice(&self.stage.to_le_bytes());
+        b
+    }
+
+    /// Decode from a 12-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        const OP: &str = "WriteTimestamp";
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: OP, expected: Self::SIZE, got: body.len(),
+            });
+        }
+        Ok(Self {
+            pool_id: read_u32_le(body, 0, OP)?,
+            query:   read_u32_le(body, 4, OP)?,
+            stage:   read_u32_le(body, 8, OP)?,
+        })
+    }
+}
+
+/// Body of [`FrameOp::BeginQuery`] — mirrors `vkCmdBeginQuery`.
+/// 12 bytes: `{ pool_id u32, query u32, flags u32 }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BeginQueryCmd {
+    /// Target query pool resource ID.
+    pub pool_id: u32,
+    /// Query slot index within the pool.
+    pub query: u32,
+    /// `VkQueryControlFlags` (e.g. `VK_QUERY_CONTROL_PRECISE_BIT`).
+    pub flags: u32,
+}
+
+impl BeginQueryCmd {
+    /// Serialised body length in bytes.
+    pub const SIZE: usize = 12;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..4].copy_from_slice(&self.pool_id.to_le_bytes());
+        b[4..8].copy_from_slice(&self.query.to_le_bytes());
+        b[8..12].copy_from_slice(&self.flags.to_le_bytes());
+        b
+    }
+
+    /// Decode from a 12-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        const OP: &str = "BeginQuery";
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: OP, expected: Self::SIZE, got: body.len(),
+            });
+        }
+        Ok(Self {
+            pool_id: read_u32_le(body, 0, OP)?,
+            query:   read_u32_le(body, 4, OP)?,
+            flags:   read_u32_le(body, 8, OP)?,
+        })
+    }
+}
+
+/// Body of [`FrameOp::EndQuery`] — mirrors `vkCmdEndQuery`.
+/// 8 bytes: `{ pool_id u32, query u32 }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndQueryCmd {
+    /// Target query pool resource ID.
+    pub pool_id: u32,
+    /// Query slot index within the pool.
+    pub query: u32,
+}
+
+impl EndQueryCmd {
+    /// Serialised body length in bytes.
+    pub const SIZE: usize = 8;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..4].copy_from_slice(&self.pool_id.to_le_bytes());
+        b[4..8].copy_from_slice(&self.query.to_le_bytes());
+        b
+    }
+
+    /// Decode from an 8-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        const OP: &str = "EndQuery";
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: OP, expected: Self::SIZE, got: body.len(),
+            });
+        }
+        Ok(Self {
+            pool_id: read_u32_le(body, 0, OP)?,
+            query:   read_u32_le(body, 4, OP)?,
+        })
+    }
+}
+
+/// Body of [`FrameOp::CopyQueryPoolResults`] — mirrors `vkCmdCopyQueryPoolResults`.
+/// 36 bytes: `{ pool_id u32, first_query u32, query_count u32, dst_buffer_id u32, dst_offset u64, stride u64, flags u32 }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyQueryPoolResultsCmd {
+    /// Source query pool resource ID.
+    pub pool_id: u32,
+    /// First query slot index to copy.
+    pub first_query: u32,
+    /// Number of consecutive query slots to copy.
+    pub query_count: u32,
+    /// Destination buffer resource ID.
+    pub dst_buffer_id: u32,
+    /// Byte offset into `dst_buffer_id`.
+    pub dst_offset: u64,
+    /// Byte stride between consecutive query results in `dst_buffer_id`.
+    pub stride: u64,
+    /// `VkQueryResultFlags` bitmask.
+    pub flags: u32,
+}
+
+impl CopyQueryPoolResultsCmd {
+    /// Serialised body length in bytes.
+    pub const SIZE: usize = 36;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[ 0.. 4].copy_from_slice(&self.pool_id.to_le_bytes());
+        b[ 4.. 8].copy_from_slice(&self.first_query.to_le_bytes());
+        b[ 8..12].copy_from_slice(&self.query_count.to_le_bytes());
+        b[12..16].copy_from_slice(&self.dst_buffer_id.to_le_bytes());
+        b[16..24].copy_from_slice(&self.dst_offset.to_le_bytes());
+        b[24..32].copy_from_slice(&self.stride.to_le_bytes());
+        b[32..36].copy_from_slice(&self.flags.to_le_bytes());
+        b
+    }
+
+    /// Decode from a 36-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        const OP: &str = "CopyQueryPoolResults";
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: OP, expected: Self::SIZE, got: body.len(),
+            });
+        }
+        Ok(Self {
+            pool_id:       read_u32_le(body,  0, OP)?,
+            first_query:   read_u32_le(body,  4, OP)?,
+            query_count:   read_u32_le(body,  8, OP)?,
+            dst_buffer_id: read_u32_le(body, 12, OP)?,
+            dst_offset:    read_u64_le(body, 16, OP)?,
+            stride:        read_u64_le(body, 24, OP)?,
+            flags:         read_u32_le(body, 32, OP)?,
+        })
     }
 }
 

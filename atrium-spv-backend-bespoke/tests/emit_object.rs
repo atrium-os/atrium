@@ -38,6 +38,7 @@ fn empty_fragment_module() -> Module {
             ubo_bindings: std::collections::HashMap::new(),
             varying_output_bytes: 0,
             scratch_bytes: 0,
+            descriptor_arrays: Vec::new(),
         }],
         entry_points: vec![EntryPoint {
             stage: ShaderStage::Fragment,
@@ -191,6 +192,7 @@ fn unsupported_op_falls_back_with_unsupported_error() {
             ubo_bindings: std::collections::HashMap::new(),
             varying_output_bytes: 0,
             scratch_bytes: 0,
+            descriptor_arrays: Vec::new(),
         }],
         entry_points: vec![EntryPoint {
             stage: ShaderStage::Fragment,

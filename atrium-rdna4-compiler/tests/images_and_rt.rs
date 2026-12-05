@@ -423,6 +423,7 @@ fn compile_rt_uber_kernel_links_and_executes_hit_miss_and_sbt() {
         workgroup_bytes: 0,
         buffers: vec![(0, 1)],
         push_bytes: 0,
+        descriptor_arrays: vec![],
         body: vec![],
     };
     let lid = rg.new_value(Ty::V(Scalar::I32, 3));
@@ -494,6 +495,7 @@ fn compile_rt_uber_kernel_links_and_executes_hit_miss_and_sbt() {
         workgroup_bytes: 0,
         buffers: vec![],
         push_bytes: 0,
+        descriptor_arrays: vec![],
         body: vec![],
     };
     let mz = miss.new_value(Ty::I32);
@@ -523,6 +525,7 @@ fn compile_rt_uber_kernel_links_and_executes_hit_miss_and_sbt() {
         workgroup_bytes: 0,
         buffers: vec![],
         push_bytes: 0,
+        descriptor_arrays: vec![],
         body: vec![],
     };
     let cz = ch.new_value(Ty::I32);
@@ -933,6 +936,7 @@ fn compute_implicit_sample_uses_lz() {
         workgroup_bytes: 0,
         buffers: vec![(0, 0)],
         push_bytes: 0,
+        descriptor_arrays: vec![],
         body: vec![],
     };
     let z = f.new_value(Ty::I32);
@@ -966,6 +970,7 @@ fn rt_multi_bounce_reflection_and_depth_limit_error() {
         workgroup_bytes: 0,
         buffers: vec![],
         push_bytes: 0,
+        descriptor_arrays: vec![],
         body: vec![],
     };
 

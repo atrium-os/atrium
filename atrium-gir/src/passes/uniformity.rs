@@ -34,7 +34,7 @@ impl Uniformity {
     }
 }
 
-fn written_buffers(r: &Region, out: &mut HashSet<Space>) {
+fn written_buffers(r: &Region, out: &mut HashSet<Space>, out_arrays: &mut HashSet<(u32, u32)>) {
     for n in r {
         match n {
             Node::Inst(i) => match &i.op {
@@ -43,13 +43,18 @@ fn written_buffers(r: &Region, out: &mut HashSet<Space>) {
                 | Op::AtomicCompareExchange(s @ Space::Buffer { .. }, ..) => {
                     out.insert(*s);
                 }
+                Op::StoreIndexed { set, binding, .. }
+                | Op::AtomicIndexed { set, binding, .. }
+                | Op::AtomicCompareExchangeIndexed { set, binding, .. } => {
+                    out_arrays.insert((*set, *binding));
+                }
                 _ => {}
             },
             Node::If { then, els, .. } => {
-                written_buffers(then, out);
-                written_buffers(els, out);
+                written_buffers(then, out, out_arrays);
+                written_buffers(els, out, out_arrays);
             }
-            Node::Loop { body, .. } => written_buffers(body, out),
+            Node::Loop { body, .. } => written_buffers(body, out, out_arrays),
         }
     }
 }
@@ -57,6 +62,7 @@ fn written_buffers(r: &Region, out: &mut HashSet<Space>) {
 struct U<'a> {
     d: &'a mut Vec<bool>,
     written: HashSet<Space>,
+    written_arrays: HashSet<(u32, u32)>,
     changed: bool,
 }
 
@@ -123,19 +129,28 @@ impl<'a> U<'a> {
                                 | Builtin::NumSubgroups
                                 | Builtin::BaseVertex
                                 | Builtin::BaseInstance
+                                | Builtin::DrawIndex
                                 | Builtin::LaunchSize
                         ),
                         Op::Atomic(..)
                         | Op::AtomicCompareExchange(..)
+                        | Op::AtomicIndexed { .. }
+                        | Op::AtomicCompareExchangeIndexed { .. }
                         | Op::Deriv(..)
                         | Op::ImageSample { .. }
                         | Op::ImageSampleBias { .. }
                         | Op::ImageSampleLod { .. }
                         | Op::ImageSampleDref { .. }
+                        | Op::ImageSampleIndexed { .. }
                         | Op::ImageLoad { .. }
+                        | Op::ImageLoadIndexed { .. }
                         | Op::RayQueryProceed(_)
                         | Op::RayQueryGet { .. }
                         | Op::ReportIntersection { .. } => true,
+                        Op::ImageQuerySizeIndexed { non_uniform, .. } => *non_uniform,
+                        Op::LoadIndexed { set, binding, non_uniform, .. } => {
+                            *non_uniform || self.written_arrays.contains(&(*set, *binding))
+                        }
                         Op::Load(
                             Space::Private(_)
                             | Space::Input(_)
@@ -205,9 +220,10 @@ fn contains_return(r: &Region) -> bool {
 pub fn analyse(f: &Function) -> Uniformity {
     let mut d = vec![false; f.types.len()];
     let mut written = HashSet::new();
-    written_buffers(&f.body, &mut written);
+    let mut written_arrays = HashSet::new();
+    written_buffers(&f.body, &mut written, &mut written_arrays);
     loop {
-        let mut u = U { d: &mut d, written: written.clone(), changed: false };
+        let mut u = U { d: &mut d, written: written.clone(), written_arrays: written_arrays.clone(), changed: false };
         u.region(&f.body, false, None);
         if !u.changed {
             break;
