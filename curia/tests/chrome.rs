@@ -892,7 +892,8 @@ fn status_bar_surfaces_notices_and_limen_embeds_are_preserved() {
 #[test]
 fn app_updates_live_patch_states_comply_with_chrome_and_light_dark() {
     use curia::app_updates::{
-        ActivePatchInfo, HotswappedKmodInfo, LiveUpdateState, LiveUpdateStatus, Page as UpdatesPage,
+        ActivePatchInfo, HotswappedKmodInfo, LiveUpdateAction, LiveUpdateState, LiveUpdateStatus,
+        Page as UpdatesPage,
     };
 
     let active_status = LiveUpdateStatus {
@@ -922,6 +923,9 @@ fn app_updates_live_patch_states_comply_with_chrome_and_light_dark() {
         reloaded_services: vec!["frescod".into()],
         reboot_required: false,
         reboot_reason: String::new(),
+        ab_active_slot: Some("A".into()),
+        ab_pending_slot: None,
+        ab_last_failed_slot: None,
     };
 
     let restart_status = LiveUpdateStatus {
@@ -940,6 +944,9 @@ fn app_updates_live_patch_states_comply_with_chrome_and_light_dark() {
         reloaded_services: vec![],
         reboot_required: true,
         reboot_reason: "Base OS ABI update (struct vnode layout changed) requires a restart.".into(),
+        ab_active_slot: Some("A".into()),
+        ab_pending_slot: Some("B".into()),
+        ab_last_failed_slot: None,
     };
 
     let ready_status = LiveUpdateStatus {
@@ -958,61 +965,138 @@ fn app_updates_live_patch_states_comply_with_chrome_and_light_dark() {
         reloaded_services: vec![],
         reboot_required: false,
         reboot_reason: String::new(),
+        ab_active_slot: Some("B".into()),
+        ab_pending_slot: None,
+        ab_last_failed_slot: None,
     };
 
-    let cases: &[(&str, LiveUpdateState, &[&str])] = &[
+    let fallback_status = LiveUpdateStatus {
+        schema_version: 1,
+        klp_enabled: true,
+        verifier_registered: true,
+        require_sig: true,
+        klp_active: false,
+        active_count: 0,
+        min_epoch: 12,
+        active_epoch: 0,
+        transitions_ok: 0,
+        transitions_timeout: 0,
+        active_patches: vec![],
+        hotswapped_kmods: vec![],
+        reloaded_services: vec![],
+        reboot_required: false,
+        reboot_reason: String::new(),
+        ab_active_slot: Some("A".into()),
+        ab_pending_slot: None,
+        ab_last_failed_slot: Some("B".into()),
+    };
+
+    let cases: &[(&str, LiveUpdateState, usize, &[&str], Option<&str>)] = &[
         (
             "active",
             LiveUpdateState::Ready(active_status),
+            0,
             &[
                 "Bootless Updates",
                 "Live-patched (no reboot needed)",
                 "Verified \"boot\" key",
+                "Slot A",
                 "Epoch 12 (min 12) · 1 active patch · 1 hot-swapped module",
                 "Patch kern-cve-2026-01: target kernel · epoch 12 · key 0123456789ab",
                 "Module tessera_fs.ko: hot-swapped · epoch 11 · key fedcba987654",
-                "opifex · 1 installed app · Live-patched (epoch 12)",
+                "Check for live updates",
+                "opifex · 1 installed app · Live-patched (epoch 12) · Slot A",
             ],
+            Some("Check for live updates"),
         ),
         (
             "restart_required",
             LiveUpdateState::Ready(restart_status),
+            0,
             &[
                 "Bootless Updates",
                 "Restart required",
+                "Slot A",
+                "Trial B pending reboot",
                 "Base OS ABI update (struct vnode layout changed) requires a restart.",
                 "Epoch 12 · 1 active live patch · Restart your computer when ready",
-                "opifex · 1 installed app · Restart required",
+                "Restart to complete",
+                "opifex · 1 installed app · Restart required · Slot A",
             ],
+            Some("Restart to complete"),
         ),
         (
             "ready",
             LiveUpdateState::Ready(ready_status),
+            0,
             &[
                 "Bootless Updates",
                 "Kernel live-patch ready",
                 "Verified \"boot\" key",
+                "Slot B",
                 "Min epoch 12 · verifier active · 0 pending · boot-key verified",
-                "opifex · 1 installed app · Kernel live-patch ready",
+                "Check for live updates",
+                "opifex · 1 installed app · Kernel live-patch ready · Slot B",
             ],
+            Some("Check for live updates"),
+        ),
+        (
+            "pending_klp",
+            LiveUpdateState::Ready(LiveUpdateStatus {
+                schema_version: 1,
+                klp_enabled: true,
+                verifier_registered: true,
+                require_sig: true,
+                klp_active: false,
+                active_count: 0,
+                min_epoch: 12,
+                ab_active_slot: Some("A".into()),
+                ..Default::default()
+            }),
+            2,
+            &[
+                "Bootless Updates",
+                "Kernel live-patch ready",
+                "Slot A",
+                "Min epoch 12 · verifier active · 2 pending · boot-key verified",
+                "Apply live patch",
+            ],
+            Some("Apply live patch"),
+        ),
+        (
+            "fallback_slot",
+            LiveUpdateState::Ready(fallback_status),
+            0,
+            &[
+                "Bootless Updates",
+                "Slot A",
+                "Fallback slot active",
+                "Check for live updates",
+            ],
+            Some("Check for live updates"),
         ),
         (
             "unavailable",
             LiveUpdateState::Unavailable,
+            0,
             &[
                 "Bootless Updates",
                 "Unavailable on this host",
                 "Live kernel patching is not active on this host.",
             ],
+            None,
         ),
         (
             "degraded",
             LiveUpdateState::Degraded("liveupd status snapshot exceeds 16384 bytes".into()),
+            0,
             &[
                 "Bootless Updates",
                 "Status unavailable",
                 "liveupd status snapshot exceeds 16384 bytes",
+                "Check for live updates",
             ],
+            Some("Check for live updates"),
         ),
         (
             "unverified_sig_off",
@@ -1034,11 +1118,13 @@ fn app_updates_live_patch_states_comply_with_chrome_and_light_dark() {
                 }],
                 ..Default::default()
             }),
+            0,
             &[
                 "Bootless Updates",
                 "Live-patched (no reboot needed)",
                 "Signature unverified",
             ],
+            Some("Check for live updates"),
         ),
         (
             "unverified_mixed_role",
@@ -1066,17 +1152,19 @@ fn app_updates_live_patch_states_comply_with_chrome_and_light_dark() {
                 }],
                 ..Default::default()
             }),
+            0,
             &[
                 "Bootless Updates",
                 "Live-patched (no reboot needed)",
                 "Signature unverified",
             ],
+            Some("Check for live updates"),
         ),
     ];
 
     for &(w, h) in &[(1280.0, 720.0), (960.0, 720.0), (800.0, 600.0)] {
         for theme in [Semantic::LIGHT, Semantic::DARK] {
-            for (case_name, live_state, want_texts) in cases {
+            for (case_name, live_state, pending_klp_count, want_texts, want_cta) in cases {
                 let (mut app, view, _) = build_app(Which::AppUpdates, (w, h));
                 app.set_theme(theme);
                 view.updates.set(UpdatesPage {
@@ -1090,6 +1178,7 @@ fn app_updates_live_patch_states_comply_with_chrome_and_light_dark() {
                         ..Default::default()
                     }],
                     live_update: Some(live_state.clone()),
+                    pending_klp_count: *pending_klp_count,
                     ..Default::default()
                 });
                 app.tick();
@@ -1100,9 +1189,11 @@ fn app_updates_live_patch_states_comply_with_chrome_and_light_dark() {
                 assert_atlas_budget(tree, &label);
                 assert_no_missing_unicode_ui_glyphs(tree, &label);
                 assert_no_accent_fg_fill_misuse(tree, theme, &label);
-                assert!(
-                    count_accent_fill_ctas(tree, theme) <= 1,
-                    "{label}: expected <= 1 accent_fill CTA"
+                let cta_count = count_accent_fill_ctas(tree, theme);
+                let expected_ctas = usize::from(want_cta.is_some());
+                assert_eq!(
+                    cta_count, expected_ctas,
+                    "{label}: expected {expected_ctas} accent_fill CTA, got {cta_count}"
                 );
                 assert!(
                     tree.len() < 600,
@@ -1148,5 +1239,77 @@ fn app_updates_live_patch_states_comply_with_chrome_and_light_dark() {
                 }
             }
         }
+    }
+
+    // Verify interactive primary CTA clicks across RestartToComplete, ApplyLivePatch, and CheckLiveUpdates.
+    for (label, live_state, pending_klp_count, expected_action) in [
+        (
+            "Restart to complete",
+            LiveUpdateState::Ready(LiveUpdateStatus {
+                schema_version: 1,
+                klp_enabled: true,
+                verifier_registered: true,
+                require_sig: true,
+                reboot_required: true,
+                ab_active_slot: Some("A".into()),
+                ab_pending_slot: Some("B".into()),
+                ..Default::default()
+            }),
+            0usize,
+            LiveUpdateAction::RestartToComplete,
+        ),
+        (
+            "Apply live patch",
+            LiveUpdateState::Ready(LiveUpdateStatus {
+                schema_version: 1,
+                klp_enabled: true,
+                verifier_registered: true,
+                require_sig: true,
+                ab_active_slot: Some("B".into()),
+                ..Default::default()
+            }),
+            1usize,
+            LiveUpdateAction::ApplyLivePatch,
+        ),
+        (
+            "Check for live updates",
+            LiveUpdateState::Ready(LiveUpdateStatus {
+                schema_version: 1,
+                klp_enabled: true,
+                verifier_registered: true,
+                require_sig: true,
+                ab_active_slot: Some("A".into()),
+                ab_last_failed_slot: Some("B".into()),
+                ..Default::default()
+            }),
+            0usize,
+            LiveUpdateAction::CheckLiveUpdates,
+        ),
+    ] {
+        let (mut app, view, _) = build_app(Which::AppUpdates, (1280.0, 720.0));
+        view.updates.set(UpdatesPage {
+            live_update: Some(live_state),
+            pending_klp_count,
+            ..Default::default()
+        });
+        app.tick();
+        let btn_rect = app
+            .tree()
+            .iter()
+            .find_map(|(_, n)| match n {
+                Node::Text { rect, content, .. } if content == label => Some(*rect),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("CTA button {label:?} missing"));
+        let at = pergola::geom::Point::new(
+            btn_rect.x() + btn_rect.w() * 0.5,
+            btn_rect.y() + btn_rect.h() * 0.5,
+        );
+        app.handle_event(Event::PointerMove { at });
+        app.handle_event(Event::PointerDown { at });
+        app.handle_event(Event::PointerUp { at });
+        let page = view.updates.get_cloned();
+        assert_eq!(page.live_action, Some(expected_action));
+        assert_eq!(page.status, expected_action.status_message());
     }
 }

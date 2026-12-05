@@ -49,12 +49,13 @@ use crate::collect_live_update_status;
 #[cfg(unix)]
 use std::os::fd::{FromRawFd, OwnedFd};
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 
 pub const DEFAULT_BOOT_DIR: &str = "/boot";
 pub const DEFAULT_AB_STATE_PATH: &str = "/var/db/atrium/liveupd/private/ab-state.json";
+pub const DEFAULT_TPM_DEV_PATH: &str = "/dev/tpm0";
 pub const AB_STATE_SCHEMA_VERSION: u32 = 1;
 pub const MAX_AB_STATE_BYTES: usize = 16 * 1024;
 pub const MAX_BOOT_MANIFEST_BYTES: usize = opifex_catalog::boot::MAX_BOOT_MANIFEST_BYTES;
@@ -238,6 +239,8 @@ pub struct AbBootState {
     #[serde(default)]
     pub reboot_mode: RebootMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reboot_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot_a: Option<SlotMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot_b: Option<SlotMetadata>,
@@ -254,6 +257,7 @@ impl Default for AbBootState {
             last_fallback_from_slot: None,
             rollback_pending: false,
             reboot_mode: RebootMode::ColdReboot,
+            last_reboot_mode: None,
             slot_a: None,
             slot_b: None,
         }
@@ -288,6 +292,13 @@ impl AbBootState {
                 return Err(AbBootError::InvalidState(
                     "last_failed_reason exceeds bound or contains control chars".into(),
                 ));
+            }
+        }
+        if let Some(mode) = &self.last_reboot_mode {
+            if mode != "cold_reboot" && mode != "kexec" {
+                return Err(AbBootError::InvalidState(format!(
+                    "invalid last_reboot_mode '{mode}'"
+                )));
             }
         }
         if let Some(m) = &self.slot_a {
@@ -372,6 +383,8 @@ pub struct AbStatusReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_fallback_from_slot: Option<Slot>,
     pub reboot_mode: RebootMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reboot_mode: Option<String>,
     pub nextboot_present: bool,
     pub loader_ab_conf_present: bool,
     pub slot_a_present: bool,
@@ -1558,10 +1571,13 @@ pub fn stage_ab<B: KlpBackend>(
         ),
     };
     orch_state.mark_reboot_required(reason_text);
-    orch_state.save_root_only(req.state_path)?;
-
-    let status = collect_live_update_status(klp_backend, &orch_state);
-    write_status_snapshot(req.snapshot_path, &status)?;
+    let status = save_and_publish_ab_status(
+        &ab_state,
+        &mut orch_state,
+        req.state_path,
+        req.snapshot_path,
+        klp_backend,
+    )?;
 
     Ok(StageAbOutcome {
         staged_slot: target_slot,
@@ -1661,9 +1677,13 @@ pub fn commit_ab<B: KlpBackend, H: HealthChecker>(
             ab_state.rollback_pending = false;
             ab_state.save_root_only(req.ab_state_path)?;
             orch_state.clear_reboot_required();
-            orch_state.save_root_only(req.state_path)?;
-            let status = collect_live_update_status(klp_backend, &orch_state);
-            write_status_snapshot(req.snapshot_path, &status)?;
+            let _ = save_and_publish_ab_status(
+                &ab_state,
+                &mut orch_state,
+                req.state_path,
+                req.snapshot_path,
+                klp_backend,
+            )?;
         } else if ab_state.last_failed_slot.is_some()
             && booted_slot == ab_state.active_slot
             && orch_state.reboot_required
@@ -1672,9 +1692,13 @@ pub fn commit_ab<B: KlpBackend, H: HealthChecker>(
                 .starts_with("Trial slot failed health check")
         {
             orch_state.clear_reboot_required();
-            orch_state.save_root_only(req.state_path)?;
-            let status = collect_live_update_status(klp_backend, &orch_state);
-            write_status_snapshot(req.snapshot_path, &status)?;
+            let _ = save_and_publish_ab_status(
+                &ab_state,
+                &mut orch_state,
+                req.state_path,
+                req.snapshot_path,
+                klp_backend,
+            )?;
         }
         return Ok(CommitAbOutcome::NoPending);
     };
@@ -1699,9 +1723,13 @@ pub fn commit_ab<B: KlpBackend, H: HealthChecker>(
                 ab_state.save_root_only(req.ab_state_path)?;
 
                 orch_state.clear_reboot_required();
-                orch_state.save_root_only(req.state_path)?;
-                let status = collect_live_update_status(klp_backend, &orch_state);
-                write_status_snapshot(req.snapshot_path, &status)?;
+                let _ = save_and_publish_ab_status(
+                    &ab_state,
+                    &mut orch_state,
+                    req.state_path,
+                    req.snapshot_path,
+                    klp_backend,
+                )?;
 
                 Ok(CommitAbOutcome::Committed {
                     slot: pending,
@@ -1719,9 +1747,13 @@ pub fn commit_ab<B: KlpBackend, H: HealthChecker>(
                 orch_state.mark_reboot_required(
                     "Trial slot failed health check; reboot to restore fallback slot",
                 );
-                orch_state.save_root_only(req.state_path)?;
-                let status = collect_live_update_status(klp_backend, &orch_state);
-                write_status_snapshot(req.snapshot_path, &status)?;
+                let _ = save_and_publish_ab_status(
+                    &ab_state,
+                    &mut orch_state,
+                    req.state_path,
+                    req.snapshot_path,
+                    klp_backend,
+                )?;
 
                 Err(err)
             }
@@ -1735,9 +1767,13 @@ pub fn commit_ab<B: KlpBackend, H: HealthChecker>(
 
         if booted_slot == ab_state.active_slot || ab_state.active_slot.is_none() {
             orch_state.clear_reboot_required();
-            orch_state.save_root_only(req.state_path)?;
-            let status = collect_live_update_status(klp_backend, &orch_state);
-            write_status_snapshot(req.snapshot_path, &status)?;
+            let _ = save_and_publish_ab_status(
+                &ab_state,
+                &mut orch_state,
+                req.state_path,
+                req.snapshot_path,
+                klp_backend,
+            )?;
         }
 
         Ok(CommitAbOutcome::FallbackDetected {
@@ -1774,9 +1810,13 @@ pub fn rollback_ab<B: KlpBackend>(
             ab_state.save_root_only(req.ab_state_path)?;
 
             orch_state.clear_reboot_required();
-            orch_state.save_root_only(req.state_path)?;
-            let status = collect_live_update_status(klp_backend, &orch_state);
-            write_status_snapshot(req.snapshot_path, &status)?;
+            let _ = save_and_publish_ab_status(
+                &ab_state,
+                &mut orch_state,
+                req.state_path,
+                req.snapshot_path,
+                klp_backend,
+            )?;
 
             return Ok(RollbackAbOutcome {
                 target_slot: target,
@@ -1815,9 +1855,13 @@ pub fn rollback_ab<B: KlpBackend>(
     orch_state.mark_reboot_required(format!(
         "Rolled back boot slot to {fallback_slot}; reboot to activate"
     ));
-    orch_state.save_root_only(req.state_path)?;
-    let status = collect_live_update_status(klp_backend, &orch_state);
-    write_status_snapshot(req.snapshot_path, &status)?;
+    let _ = save_and_publish_ab_status(
+        &ab_state,
+        &mut orch_state,
+        req.state_path,
+        req.snapshot_path,
+        klp_backend,
+    )?;
 
     Ok(RollbackAbOutcome {
         target_slot: fallback_slot,
@@ -1850,6 +1894,7 @@ pub fn collect_ab_status(
         last_failed_reason: ab_state.last_failed_reason,
         last_fallback_from_slot: ab_state.last_fallback_from_slot,
         reboot_mode: ab_state.reboot_mode,
+        last_reboot_mode: ab_state.last_reboot_mode,
         nextboot_present: boot_dir.join("nextboot.conf").is_file(),
         loader_ab_conf_present: boot_dir
             .join("loader.conf.d")
@@ -1859,5 +1904,241 @@ pub fn collect_ab_status(
         slot_b_present: boot_dir.join(Slot::B.kernel_dir_name()).join("kernel").is_file(),
         slot_a: ab_state.slot_a,
         slot_b: ab_state.slot_b,
+    })
+}
+
+fn save_and_publish_ab_status<B: KlpBackend>(
+    ab_state: &AbBootState,
+    orch_state: &mut OrchestratorState,
+    state_path: &Path,
+    snapshot_path: &Path,
+    klp_backend: &B,
+) -> Result<LiveUpdateStatus, AbBootError> {
+    orch_state.sync_ab_slots(
+        ab_state.active_slot.map(|s| s.as_str()),
+        ab_state.pending_slot.map(|s| s.as_str()),
+        ab_state.last_failed_slot.map(|s| s.as_str()),
+    );
+    orch_state.save_root_only(state_path)?;
+    let status = collect_live_update_status(klp_backend, orch_state);
+    write_status_snapshot(snapshot_path, &status)?;
+    Ok(status)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RebootMethod {
+    ColdReboot,
+    Kexec,
+}
+
+impl RebootMethod {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ColdReboot => "cold_reboot",
+            Self::Kexec => "kexec",
+        }
+    }
+}
+
+pub struct RebootAbRequest<'a> {
+    pub boot_dir: &'a Path,
+    pub ab_state_path: &'a Path,
+    pub state_path: &'a Path,
+    pub snapshot_path: &'a Path,
+    pub tpm_dev_path: &'a Path,
+    pub tier_aware: bool,
+    pub prefer_kexec: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebootAbOutcome {
+    pub tpm_present: bool,
+    pub effective_tier: TpmTier,
+    pub reboot_mode: String,
+    pub allowed_modes: Vec<String>,
+    pub staged_slot: Option<Slot>,
+    pub kernel_staged: bool,
+    pub dry_run: bool,
+    pub executed: bool,
+}
+
+/// Fail-closed TPM device presence probe (`/dev/tpm0` or injectable test path).
+/// Refuses symlinks, directories, `..` traversal, and unexpected stat errors
+/// rather than silently downgrading a TPM machine to Tier N.
+pub fn detect_tpm_present(tpm_dev: &Path) -> Result<bool, AbBootError> {
+    if tpm_dev.as_os_str().is_empty() {
+        return Err(AbBootError::InvalidState(
+            "TPM device path must not be empty".into(),
+        ));
+    }
+    for comp in tpm_dev.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(AbBootError::InvalidState(format!(
+                "TPM device path '{}' must not contain '..'",
+                tpm_dev.display()
+            )));
+        }
+    }
+    match fs::symlink_metadata(tpm_dev) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err(AbBootError::InvalidState(format!(
+                    "unsafe TPM device path '{}'",
+                    tpm_dev.display()
+                )));
+            }
+            #[cfg(unix)]
+            {
+                if meta.file_type().is_char_device() || meta.is_file() {
+                    return Ok(true);
+                }
+                return Err(AbBootError::InvalidState(format!(
+                    "TPM device path '{}' has unexpected file type",
+                    tpm_dev.display()
+                )));
+            }
+            #[cfg(not(unix))]
+            Ok(meta.is_file())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(AbBootError::Io(e)),
+    }
+}
+
+fn slot_kernel_present(boot_dir: &Path, slot: Slot) -> bool {
+    let kpath = boot_dir.join(slot.kernel_dir_name()).join("kernel");
+    matches!(
+        fs::symlink_metadata(&kpath),
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() && meta.len() > 0
+    )
+}
+
+/// Enforce Tier-aware A/B reboot policy (`atrium-liveupd reboot-ab --tier-aware`):
+/// - When TPM is present (Tiers T/M), enforces `reboot_mode = "cold_reboot"`
+///   (mandatory cold reset to clear PCR 4/7/9 for `arcad` `PolicyAuthorize`) and
+///   refuses `--kexec`.
+/// - When TPM is absent (Tier N), allows `"cold_reboot"` or optional `"kexec"`
+///   when a staged A/B kernel is present on disk.
+pub fn reboot_ab<B: KlpBackend>(
+    req: &RebootAbRequest<'_>,
+    klp_backend: &B,
+) -> Result<RebootAbOutcome, AbBootError> {
+    let mut ab_state = AbBootState::load_bounded(req.ab_state_path)?;
+    let mut orch_state = OrchestratorState::load_bounded(req.state_path)?;
+
+    let staged_slot = ab_state
+        .pending_slot
+        .or_else(|| if ab_state.rollback_pending { ab_state.active_slot } else { None });
+    let kernel_staged = staged_slot.is_some_and(|slot| slot_kernel_present(req.boot_dir, slot));
+
+    // Fail closed if `--tier-aware` is disabled: never assume Tier N without checking.
+    let tpm_present = if req.tier_aware {
+        detect_tpm_present(req.tpm_dev_path)?
+    } else {
+        true
+    };
+
+    let (effective_tier, selected_mode, allowed_modes) = if tpm_present {
+        if req.prefer_kexec {
+            return Err(AbBootError::InvalidState(
+                "kexec is forbidden on TPM Tiers T/M: mandatory cold_reboot required to clear PCR 4/7/9 for arcad PolicyAuthorize".into(),
+            ));
+        }
+        ab_state.reboot_mode = RebootMode::ColdReboot;
+        (
+            TpmTier::T,
+            RebootMethod::ColdReboot,
+            vec![RebootMethod::ColdReboot.as_str().to_owned()],
+        )
+    } else {
+        ab_state.reboot_mode = RebootMode::KexecOptional;
+        if kernel_staged {
+            let modes = vec![
+                RebootMethod::ColdReboot.as_str().to_owned(),
+                RebootMethod::Kexec.as_str().to_owned(),
+            ];
+            let chosen = if req.prefer_kexec {
+                RebootMethod::Kexec
+            } else {
+                RebootMethod::ColdReboot
+            };
+            (TpmTier::N, chosen, modes)
+        } else {
+            if req.prefer_kexec {
+                return Err(AbBootError::InvalidState(
+                    "kexec requested on Tier N, but no A/B kernel is staged".into(),
+                ));
+            }
+            (
+                TpmTier::N,
+                RebootMethod::ColdReboot,
+                vec![RebootMethod::ColdReboot.as_str().to_owned()],
+            )
+        }
+    };
+
+    let reboot_mode_str = selected_mode.as_str().to_owned();
+    ab_state.last_reboot_mode = Some(reboot_mode_str.clone());
+    ab_state.save_root_only(req.ab_state_path)?;
+    let _ = save_and_publish_ab_status(
+        &ab_state,
+        &mut orch_state,
+        req.state_path,
+        req.snapshot_path,
+        klp_backend,
+    )?;
+
+    let executed = if req.dry_run {
+        false
+    } else {
+        match selected_mode {
+            RebootMethod::ColdReboot => {
+                let status = Command::new("/sbin/reboot")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map_err(|e| AbBootError::Io(io::Error::new(e.kind(), format!("exec /sbin/reboot: {e}"))))?;
+                if !status.success() {
+                    return Err(AbBootError::InvalidState(format!(
+                        "/sbin/reboot exited with status {status}"
+                    )));
+                }
+                true
+            }
+            RebootMethod::Kexec => {
+                let slot = staged_slot.ok_or_else(|| {
+                    AbBootError::InvalidState("kexec requires a staged slot".into())
+                })?;
+                let kpath = req.boot_dir.join(slot.kernel_dir_name()).join("kernel");
+                let status = Command::new("/sbin/kexec")
+                    .arg("-l")
+                    .arg(&kpath)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map_err(|e| AbBootError::Io(io::Error::new(e.kind(), format!("exec /sbin/kexec: {e}"))))?;
+                if !status.success() {
+                    return Err(AbBootError::InvalidState(format!(
+                        "/sbin/kexec exited with status {status}"
+                    )));
+                }
+                true
+            }
+        }
+    };
+
+    Ok(RebootAbOutcome {
+        tpm_present,
+        effective_tier,
+        reboot_mode: reboot_mode_str,
+        allowed_modes,
+        staged_slot,
+        kernel_staged,
+        dry_run: req.dry_run,
+        executed,
     })
 }

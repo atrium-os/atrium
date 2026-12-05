@@ -390,3 +390,35 @@ digest = SHA256("atrium-klp-sig/1\0" || envelope[0..238])
 - `atrium-liveupd rollback-ab` cancels an unbooted pending trial (`nextboot.conf` removed) or, when running a committed/trial slot, re-verifies the fallback slot's `kernel` `SHA-256` against recorded `SlotMetadata` before writing `/boot/loader.conf.d/atrium-ab.conf` to the fallback slot and setting `reboot_required = true`.
 - `atrium-liveupd ab-status [--json]` emits current `booted_kernel`, `booted_slot`, `active_slot`, `pending_slot`, `last_failed_slot`, `reboot_mode`, slot presence, and per-slot metadata.
 
+---
+
+## §Swarm 4 Addendum (Live GPU Protocol A Bridge, Tier-Aware A/B Reboot, & A/B Status Fields)
+
+### S4.1 Live GPU Protocol A Bridge (`aqueduct-gpu-host` <-> `atrium-liveupd`)
+- **Host control endpoint (`aqueduct-gpu-host/src/hotswap.rs`):**
+  - `HotswapControlServer` accepts an optional injectable Tier-3 backend factory via `with_attach_factory` (`Tier3BackendFactory: Fn() -> Result<Box<dyn Backend>, String> + Send + Sync`) or `with_attach_hook`.
+  - When `HotswapCommand::AttachTier3` arrives without a configured factory/hook, the server returns an explicit `HotswapResponse::Err` (`"no tier-3 factory configured"`); factory or attach errors are sanitized and length-bounded (`<= 1024` bytes) so every response remains strictly within the `4096`-byte `MAX_FRAME_BYTES` wire bound.
+  - On successful attach, `RoutingBackend::attach_tier3_arc` resets all pipeline certifications to `Uncertified` and clears Tier-3 residency; upon `HotswapCommand::Resume`, the next rendered frame triggers differential auto re-certification and seamless migration back to Tier-3.
+- **Orchestrator bridge (`atrium-liveupd/src/gpu_drain.rs`):**
+  - `GpuHotswapDrainOps` implements `DrainOps` for `atrium-liveupd swap-kmod ... --gpu-hotswap-sock <path>`.
+  - Validates the socket path (absolute, no `..`, `< 104` bytes, non-symlink Unix socket owned by `uid == 0 || uid == euid`, not world-writable, non-symlink/non-world-writable parent) and bounds every wire frame to `<= 4096` bytes before allocation.
+  - `drain()` sends `Drain`, polls `Status` in a bounded loop until `quiesced == true` (returning `DrainTimedOut` before `kldunload` if the `timeout_ms` deadline expires), and then sends `DetachTier3` (failing closed before `kldunload` on any error).
+  - `quiesce()` re-verifies `detached && quiesced && inflight_tier3 == 0`.
+  - `certify()` sends `AttachTier3`; if attach fails, returns `Err` so `KmodHotSwapOrchestrator` automatically unloads the bad candidate kmod and reloads the backed-up incumbent kmod (`CertifyFailedRolledBack`).
+  - `resume()` sends `Resume` and verifies active Tier-3 routing is restored.
+
+### S4.2 Tier-Aware A/B Reboot Enforcement (`atrium-liveupd reboot-ab`)
+- `atrium-liveupd reboot-ab --tier-aware [--dry-run] [--kexec] [--tpm-dev <path>]`:
+  - Probes TPM presence via `detect_tpm_present` (`/dev/tpm0` default, injectable for tests), failing closed on symlinks, directories, `..` traversal, or unexpected `lstat` errors so a TPM machine can never silently downgrade to Tier N.
+  - **TPM Tiers T/M (TPM present):** Enforces `reboot_mode = "cold_reboot"` (mandatory cold reset to clear PCR 4/7/9 for `arcad` `PolicyAuthorize`) and refuses `--kexec`.
+  - **Tier N (no TPM):** Allows `"cold_reboot"` or optional `"kexec"` when a staged A/B kernel is present on disk; refuses `--kexec` if no kernel is staged.
+  - Records `last_reboot_mode` (`"cold_reboot"` / `"kexec"`) in root-only `ab-state.json` and refreshes `status.json`.
+
+### S4.3 Backward-Compatible A/B Slot Fields in `LiveUpdateStatus`
+- `LiveUpdateStatus` (`atrium-liveupd/src/status.rs`) adds three optional fields with `#[serde(default, skip_serializing_if = "Option::is_none")]`:
+  - `ab_active_slot: Option<String>` (`"A"` or `"B"`)
+  - `ab_pending_slot: Option<String>` (`"A"` or `"B"`)
+  - `ab_last_failed_slot: Option<String>` (`"A"` or `"B"`)
+- Existing Swarm 2/3 JSON producers and consumers remain 100% backward-compatible (fields are omitted when `None`, and validated strictly as `"A"` / `"B"` when present), while `ab_boot.rs` (`stage_ab`, `commit_ab`, `rollback_ab`, `reboot_ab`) syncs them into `OrchestratorState` and `status.json` for Curia.
+
+

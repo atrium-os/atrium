@@ -18,12 +18,18 @@ path = "src/bin/atrium-klp.rs"
 name = "klpctl"
 path = "src/bin/klpctl.rs"
 
+[features]
+default = ["token-signing"]
+token-signing = ["dep:portcullis-sig", "dep:portcullis-token"]
+
 [dependencies]
 gimli = "0.33"
 hex = "0.4"
 libc = "0.2"
 object = { version = "0.36", features = ["read", "write"] }
 p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }
+portcullis-sig = { path = "../portcullis/portcullis-sig", optional = true }
+portcullis-token = { path = "../portcullis/portcullis-token", optional = true }
 sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"

@@ -84,6 +84,12 @@ pub struct LiveUpdateStatus {
     pub reboot_required: bool,
     #[serde(default)]
     pub reboot_reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ab_active_slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ab_pending_slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ab_last_failed_slot: Option<String>,
 }
 
 impl Default for LiveUpdateStatus {
@@ -104,6 +110,9 @@ impl Default for LiveUpdateStatus {
             reloaded_services: Vec::new(),
             reboot_required: false,
             reboot_reason: String::new(),
+            ab_active_slot: None,
+            ab_pending_slot: None,
+            ab_last_failed_slot: None,
         }
     }
 }
@@ -117,6 +126,17 @@ fn valid_hex_key_id(s: &str) -> bool {
 
 fn no_control_chars(s: &str) -> bool {
     !s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn validate_optional_slot(field: &str, slot: Option<&String>) -> Result<(), StatusError> {
+    if let Some(s) = slot {
+        if s != "A" && s != "B" {
+            return Err(StatusError::Invalid(format!(
+                "{field} must be 'A' or 'B', got {s:?}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl LiveUpdateStatus {
@@ -185,6 +205,9 @@ impl LiveUpdateStatus {
                 "reboot_reason exceeds bound or contains control chars".into(),
             ));
         }
+        validate_optional_slot("ab_active_slot", self.ab_active_slot.as_ref())?;
+        validate_optional_slot("ab_pending_slot", self.ab_pending_slot.as_ref())?;
+        validate_optional_slot("ab_last_failed_slot", self.ab_last_failed_slot.as_ref())?;
         Ok(())
     }
 
@@ -226,6 +249,12 @@ pub struct OrchestratorState {
     pub reboot_required: bool,
     #[serde(default)]
     pub reboot_reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ab_active_slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ab_pending_slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ab_last_failed_slot: Option<String>,
 }
 
 impl OrchestratorState {
@@ -330,6 +359,17 @@ impl OrchestratorState {
     pub fn clear_reboot_required(&mut self) {
         self.reboot_required = false;
         self.reboot_reason.clear();
+    }
+
+    pub fn sync_ab_slots(
+        &mut self,
+        active: Option<&str>,
+        pending: Option<&str>,
+        last_failed: Option<&str>,
+    ) {
+        self.ab_active_slot = active.map(str::to_owned);
+        self.ab_pending_slot = pending.map(str::to_owned);
+        self.ab_last_failed_slot = last_failed.map(str::to_owned);
     }
 }
 

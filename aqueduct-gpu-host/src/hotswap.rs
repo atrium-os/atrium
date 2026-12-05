@@ -138,6 +138,9 @@ pub enum HotswapResponse {
 /// a fresh Tier-3 backend after `kldload` / driver reload.
 pub type Tier3AttachHook = Arc<dyn Fn() -> Result<Arc<dyn Backend>, String> + Send + Sync>;
 
+/// Box-returning factory hook accepted by [`HotswapControlServer::with_attach_factory`].
+pub type Tier3BackendFactory = Arc<dyn Fn() -> Result<Box<dyn Backend>, String> + Send + Sync>;
+
 /// Bounded Unix-domain control server for [`RoutingBackend`] Protocol A operations.
 ///
 /// Each incoming frame is length-prefixed (`u32` LE) and rejected before
@@ -173,6 +176,16 @@ impl HotswapControlServer {
         F: Fn() -> Result<Arc<dyn Backend>, String> + Send + Sync + 'static,
     {
         self.attach_hook = Some(Arc::new(hook));
+        self
+    }
+
+    /// Register an injectable Tier-3 backend factory (`Box<dyn Backend>`) used when
+    /// [`HotswapCommand::AttachTier3`] arrives on the control socket.
+    pub fn with_attach_factory<F>(mut self, factory: F) -> Self
+    where
+        F: Fn() -> Result<Box<dyn Backend>, String> + Send + Sync + 'static,
+    {
+        self.attach_hook = Some(Arc::new(move || factory().map(Arc::from)));
         self
     }
 
@@ -375,7 +388,7 @@ fn dispatch_command(ctx: &ControlContext, cmd: HotswapCommand) -> HotswapRespons
             let Some(ref hook) = ctx.attach_hook else {
                 return HotswapResponse::Err {
                     code: "no_attach_hook".to_string(),
-                    message: "no Tier-3 attach hook configured on control server".to_string(),
+                    message: "no tier-3 factory configured".to_string(),
                 };
             };
             match hook() {
@@ -385,12 +398,12 @@ fn dispatch_command(ctx: &ControlContext, cmd: HotswapCommand) -> HotswapRespons
                     },
                     Err(e) => HotswapResponse::Err {
                         code: e.code().to_string(),
-                        message: e.to_string(),
+                        message: bound_error_message(&e.to_string()),
                     },
                 },
                 Err(msg) => HotswapResponse::Err {
                     code: "attach_failed".to_string(),
-                    message: msg,
+                    message: bound_error_message(&msg),
                 },
             }
         }
@@ -498,6 +511,18 @@ impl HotswapClient {
     pub fn resume(&mut self) -> io::Result<HotswapResponse> {
         self.send(HotswapCommand::Resume)
     }
+}
+
+fn bound_error_message(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(1024));
+    for ch in raw.chars() {
+        let safe = if ch.is_control() { ' ' } else { ch };
+        if out.len() + safe.len_utf8() > 1024 {
+            break;
+        }
+        out.push(safe);
+    }
+    out
 }
 
 fn geteuid() -> u32 {

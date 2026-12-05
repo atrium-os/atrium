@@ -11,19 +11,30 @@ use atrium_klp::abi::{
 use atrium_klp::diff::diff_objects_for_arch;
 use atrium_klp::emit::{emit_klp_module_for_arch, validate_patch_name};
 use atrium_klp::sig::{
-    load_signing_key_pem, load_verifying_key_pem, read_elf_build_id, read_file_bounded,
-    sign_payload, verify_envelope, EnvelopeKind,
+    load_verifying_key_pem, read_elf_build_id, read_file_bounded, verify_envelope, EnvelopeKind,
+    KLP_MAX_KEY_FILE_BYTES,
 };
+#[cfg(not(feature = "token-signing"))]
+use atrium_klp::sig::{load_signing_key_pem, sign_payload, validate_key_text_bounds};
+#[cfg(feature = "token-signing")]
+use atrium_klp::sig::sign_payload_with_key_text;
 use object::{Object, ObjectSection};
+
+const KLP_MAX_TARGET_ELF_BYTES: usize = 512 * 1024 * 1024;
 
 fn print_usage() {
     eprintln!(
         "Usage:\n  \
          atrium-klp build --base-dir <dir|file> --patched-dir <dir|file> --target-elf <elf> --target-name <name> --output <out.klp.ko> [--name <patch-name>] [--arch <aarch64|x86_64>]\n  \
-         atrium-klp sign --patch <in.klp.ko> --target-elf <elf> --target-name <name> --key <priv.pem> --output <out.sig> [--epoch <N>] [--kind <klp|kmod>] [--key-id <hex>]\n  \
+         atrium-klp sign --patch <in.klp.ko> --target-elf <elf> --target-name <name> --key <priv.pem|keyref> --output <out.sig> [--epoch <N>] [--kind <klp|kmod>] [--key-id <hex>] [--pub <pub.pem>]\n  \
          atrium-klp verify --patch <in.klp.ko> --sig <in.sig> --pubkey <pub.pem> [--target-elf <elf>] [--target-name <name>] [--min-epoch <N>]\n  \
          atrium-klp inspect <patch.klp.ko>"
     );
+}
+
+fn read_utf8_bounded(path: &Path, max_bytes: usize, label: &str) -> Result<String, String> {
+    let bytes = read_file_bounded(path, max_bytes).map_err(|e| format!("read {label}: {e}"))?;
+    String::from_utf8(bytes).map_err(|_| format!("{label} '{}' is not valid UTF-8", path.display()))
 }
 
 fn main() -> ExitCode {
@@ -152,6 +163,7 @@ fn cmd_sign(args: &[String]) -> Result<(), String> {
     let mut target_elf: Option<PathBuf> = None;
     let mut target_name: Option<String> = None;
     let mut key_path: Option<PathBuf> = None;
+    let mut pub_path: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut epoch: u64 = 1;
     let mut kind = EnvelopeKind::Klp;
@@ -168,6 +180,10 @@ fn cmd_sign(args: &[String]) -> Result<(), String> {
                 target_name = Some(take_opt(args, &mut i, "--target-name")?.to_owned())
             }
             "--key" => key_path = Some(PathBuf::from(take_opt(args, &mut i, "--key")?)),
+            "--pub" | "--pubkey" => {
+                let flag = args[i].as_str();
+                pub_path = Some(PathBuf::from(take_opt(args, &mut i, flag)?));
+            }
             "--output" | "-o" => {
                 output = Some(PathBuf::from(take_opt(args, &mut i, "--output")?))
             }
@@ -198,21 +214,49 @@ fn cmd_sign(args: &[String]) -> Result<(), String> {
     let output = output.ok_or("--output is required")?;
 
     let payload = read_file_bounded(&patch, KLP_MAX_ELF_SIZE).map_err(|e| e.to_string())?;
-    let target_bytes = fs::read(&target_elf).map_err(|e| format!("read target-elf: {e}"))?;
+    let target_bytes =
+        read_file_bounded(&target_elf, KLP_MAX_TARGET_ELF_BYTES).map_err(|e| format!("read target-elf: {e}"))?;
     let build_id = read_elf_build_id(&target_bytes).map_err(|e| e.to_string())?;
-    let key_pem = fs::read_to_string(&key_path).map_err(|e| format!("read key: {e}"))?;
-    let signing_key = load_signing_key_pem(&key_pem).map_err(|e| e.to_string())?;
+    let key_text = read_utf8_bounded(&key_path, KLP_MAX_KEY_FILE_BYTES, "key")?;
+    let expected_pub_pem = match pub_path {
+        Some(ref p) => Some(read_utf8_bounded(p, KLP_MAX_KEY_FILE_BYTES, "pubkey")?),
+        None => None,
+    };
 
-    let envelope = sign_payload(
+    #[cfg(feature = "token-signing")]
+    let envelope = sign_payload_with_key_text(
         &payload,
         &target_name,
         &build_id,
         kind,
         epoch,
-        &signing_key,
+        &key_text,
+        expected_pub_pem.as_deref(),
         key_id_override.as_deref(),
     )
     .map_err(|e| e.to_string())?;
+
+    #[cfg(not(feature = "token-signing"))]
+    let envelope = {
+        validate_key_text_bounds(&key_text).map_err(|e| e.to_string())?;
+        let signing_key = load_signing_key_pem(&key_text).map_err(|e| e.to_string())?;
+        if let Some(ref pub_pem) = expected_pub_pem {
+            let expected_vk = load_verifying_key_pem(pub_pem).map_err(|e| e.to_string())?;
+            if p256::ecdsa::VerifyingKey::from(&signing_key) != expected_vk {
+                return Err("--pub public key does not match --key signer".into());
+            }
+        }
+        sign_payload(
+            &payload,
+            &target_name,
+            &build_id,
+            kind,
+            epoch,
+            &signing_key,
+            key_id_override.as_deref(),
+        )
+        .map_err(|e| e.to_string())?
+    };
 
     if let Some(parent) = output.parent() {
         if !parent.as_os_str().is_empty() {
@@ -270,11 +314,12 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
 
     let payload = read_file_bounded(&patch, KLP_MAX_ELF_SIZE).map_err(|e| e.to_string())?;
     let sig_bytes = read_file_bounded(&sig, KLP_MAX_SIG_SIZE).map_err(|e| e.to_string())?;
-    let pub_pem = fs::read_to_string(&pubkey).map_err(|e| format!("read pubkey: {e}"))?;
+    let pub_pem = read_utf8_bounded(&pubkey, KLP_MAX_KEY_FILE_BYTES, "pubkey")?;
     let vk = load_verifying_key_pem(&pub_pem).map_err(|e| e.to_string())?;
 
     let expected_bid = if let Some(elf_path) = target_elf {
-        let elf_bytes = fs::read(&elf_path).map_err(|e| format!("read target-elf: {e}"))?;
+        let elf_bytes = read_file_bounded(&elf_path, KLP_MAX_TARGET_ELF_BYTES)
+            .map_err(|e| format!("read target-elf: {e}"))?;
         Some(read_elf_build_id(&elf_bytes).map_err(|e| e.to_string())?)
     } else {
         None

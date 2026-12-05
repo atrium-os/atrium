@@ -8,6 +8,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod ab_boot;
+pub mod gpu_drain;
 pub mod klp_driver;
 pub mod kmod_hotswap;
 pub mod service_reload;
@@ -54,6 +55,9 @@ pub fn collect_live_update_status<B: KlpBackend>(
                 reloaded_services: state.reloaded_services.clone(),
                 reboot_required: state.reboot_required,
                 reboot_reason: state.reboot_reason.clone(),
+                ab_active_slot: state.ab_active_slot.clone(),
+                ab_pending_slot: state.ab_pending_slot.clone(),
+                ab_last_failed_slot: state.ab_last_failed_slot.clone(),
             }
         }
         Err(KlpError::DeviceUnavailable(_)) | Err(_) => LiveUpdateStatus {
@@ -72,6 +76,9 @@ pub fn collect_live_update_status<B: KlpBackend>(
             reloaded_services: state.reloaded_services.clone(),
             reboot_required: state.reboot_required,
             reboot_reason: state.reboot_reason.clone(),
+            ab_active_slot: state.ab_active_slot.clone(),
+            ab_pending_slot: state.ab_pending_slot.clone(),
+            ab_last_failed_slot: state.ab_last_failed_slot.clone(),
         },
     }
 }

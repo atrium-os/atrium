@@ -269,6 +269,7 @@ impl CuriaView {
                 let mut u = self.updates.get_cloned();
                 if !u.busy {
                     u.status.clear();
+                    u.live_action = None;
                     self.updates.set(u);
                 }
             }

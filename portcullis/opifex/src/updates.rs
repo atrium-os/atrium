@@ -294,6 +294,50 @@ pub fn notice(waiting: &[Pending]) -> (String, String) {
     (title, format!("{}{more}\nOpen Settings, Updates.", lines.join("\n")))
 }
 
+fn sanitize_klp_err(err: &str) -> String {
+    let mut out = String::new();
+    for ch in err.chars() {
+        if out.chars().count() >= 200 {
+            out.push('…');
+            break;
+        }
+        if ch.is_control() {
+            if matches!(ch, '\n' | '\r' | '\t') && !out.ends_with(' ') && !out.is_empty() {
+                out.push(' ');
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        "unknown error".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Praeco notice for a newly applied live kernel patch.
+pub fn klp_applied_notice(name: &str, epoch: u64) -> (String, String) {
+    (
+        "Updates".to_string(),
+        format!("Kernel patch {name} (epoch {epoch}) applied live — no reboot needed."),
+    )
+}
+
+/// Bounded `announced` deduplication key for a KLP apply failure.
+pub fn klp_error_key(err: &str) -> String {
+    format!("klp-err {}", sanitize_klp_err(err))
+}
+
+/// Praeco notice when applying a live kernel patch fails.
+pub fn klp_error_notice(err: &str) -> (String, String) {
+    (
+        "Updates".to_string(),
+        format!("Kernel live patch failed: {}", sanitize_klp_err(err)),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,5 +371,20 @@ mod tests {
         let (t, b) = notice(&many);
         assert_eq!(t, "7 updates are waiting");
         assert!(b.contains("and 2 more"));
+    }
+
+    #[test]
+    fn klp_notices_are_plain_and_bounded() {
+        let (t, b) = klp_applied_notice("org.atrium.klp.kern-1", 4);
+        assert_eq!(t, "Updates");
+        assert_eq!(b, "Kernel patch org.atrium.klp.kern-1 (epoch 4) applied live — no reboot needed.");
+
+        let long_err = format!("fail:\x07\n{}", "x".repeat(300));
+        let (et, eb) = klp_error_notice(&long_err);
+        assert_eq!(et, "Updates");
+        assert!(eb.starts_with("Kernel live patch failed: fail: x"));
+        assert!(eb.ends_with('…'));
+        assert!(!eb.contains('\x07') && !eb.contains('\n'));
+        assert!(klp_error_key(&long_err).starts_with("klp-err fail: x"));
     }
 }

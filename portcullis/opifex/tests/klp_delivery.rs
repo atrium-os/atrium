@@ -815,3 +815,305 @@ fn klp_elf_build_id_extraction_sha1_and_sha256() {
     // 3. Missing build-id fails closed.
     assert!(extract_elf_build_id(&elf_payload(1)).is_err());
 }
+
+struct FakePraeco {
+    sock: PathBuf,
+    notices: std::sync::Arc<Mutex<Vec<(u8, String, String)>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FakePraeco {
+    fn start(sock: PathBuf) -> Self {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let _ = fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let notices_bg = notices.clone();
+        let stop_bg = stop.clone();
+
+        let handle = std::thread::spawn(move || {
+            let mut next_id = 1u64;
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut hdr = [0u8; 10];
+                        if stream.read_exact(&mut hdr).is_err() {
+                            continue;
+                        }
+                        if hdr[0] != 1 || hdr[1] != praeco::proto::CLASS {
+                            continue;
+                        }
+                        let op = u16::from_le_bytes([hdr[2], hdr[3]]);
+                        let len = u32::from_le_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]) as usize;
+                        if len > 64 * 1024 {
+                            continue;
+                        }
+                        let mut payload = vec![0u8; len];
+                        if stream.read_exact(&mut payload).is_err() {
+                            continue;
+                        }
+                        let (status, id) = if op == praeco::proto::op::POST {
+                            if let Some((urgency, title, body)) = praeco::proto::decode_post(&payload) {
+                                notices_bg.lock().unwrap().push((
+                                    urgency,
+                                    String::from_utf8_lossy(title).into_owned(),
+                                    String::from_utf8_lossy(body).into_owned(),
+                                ));
+                                let id = next_id;
+                                next_id += 1;
+                                (praeco::proto::status::OK, id)
+                            } else {
+                                (praeco::proto::status::MALFORMED, 0)
+                            }
+                        } else {
+                            (praeco::proto::status::MALFORMED, 0)
+                        };
+                        let mut resp_hdr = [0u8; 10];
+                        resp_hdr[0] = 1;
+                        resp_hdr[1] = praeco::proto::CLASS;
+                        resp_hdr[2..4].copy_from_slice(&op.to_le_bytes());
+                        resp_hdr[4..6].copy_from_slice(&4u16.to_le_bytes()); // flag::IS_RESPONSE
+                        resp_hdr[6..10].copy_from_slice(&9u32.to_le_bytes());
+                        let mut resp_body = [0u8; 9];
+                        resp_body[0] = status;
+                        resp_body[1..9].copy_from_slice(&id.to_le_bytes());
+                        let _ = stream.write_all(&resp_hdr);
+                        let _ = stream.write_all(&resp_body);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            sock,
+            notices,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn received(&self) -> Vec<(u8, String, String)> {
+        self.notices.lock().unwrap().clone()
+    }
+}
+
+impl Drop for FakePraeco {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        let _ = fs::remove_file(&self.sock);
+    }
+}
+
+fn mirror_cat_to_web(w: &World) {
+    let entries_dir = w.d.join("cat/entries");
+    for rel in ["root.toml", "root.toml.sig", "head", "head.sig"] {
+        let dst = w.d.join("web/example.org/cat").join(rel);
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::copy(w.d.join("cat").join(rel), dst).unwrap();
+    }
+    if entries_dir.is_dir() {
+        for e in fs::read_dir(&entries_dir).unwrap().flatten() {
+            let dst = w.d.join("web/example.org/cat/entries").join(e.file_name());
+            fs::create_dir_all(dst.parent().unwrap()).unwrap();
+            fs::copy(e.path(), dst).unwrap();
+        }
+    }
+}
+
+#[test]
+fn tick_auto_applies_klp_and_posts_single_praeco_notice_without_duplicates() {
+    let mut w = setup_world("tick-praeco");
+    let praeco = FakePraeco::start(w.d.join("praecod.sock"));
+    w.daemon.praeco = Some(praeco.sock.clone());
+
+    let kern_bid = vec![0x55; 20];
+    let other_bid = vec![0x66; 20];
+
+    let ko1 = elf_payload(11);
+    let sig1 = sign_klp_envelope("kernel", &kern_bid, 1, &ko1, &w.boot_k.sk, &w.boot_k.pk);
+    let (arc1, sha1, content1) = pack_klp_archive(&w.d.join("pkg1"), &ko1, &sig1);
+    fs::create_dir_all(w.d.join("web/example.org")).unwrap();
+    fs::write(w.d.join("web/example.org/auto-1.insula"), &arc1).unwrap();
+
+    let ko_arch = elf_payload(12);
+    let sig_arch = sign_klp_envelope("kernel", &kern_bid, 2, &ko_arch, &w.boot_k.sk, &w.boot_k.pk);
+    let (arc2, sha2, content2) = pack_klp_archive(&w.d.join("pkg2"), &ko_arch, &sig_arch);
+    fs::write(w.d.join("web/example.org/amd64-2.insula"), &arc2).unwrap();
+
+    let ko_bid = elf_payload(13);
+    let sig_bid = sign_klp_envelope("kernel", &other_bid, 3, &ko_bid, &w.boot_k.sk, &w.boot_k.pk);
+    let (arc3, sha3, content3) = pack_klp_archive(&w.d.join("pkg3"), &ko_bid, &sig_bid);
+    fs::write(w.d.join("web/example.org/wrong-bid-3.insula"), &arc3).unwrap();
+
+    let e1 = oc::boot::KlpCatalogEntry::sign_new(
+        "org.atrium.klp.auto-1",
+        "aarch64",
+        "kernel",
+        &oc::hex(&kern_bid),
+        1,
+        &Sha256::digest(&ko1).into(),
+        ko1.len() as u64,
+        vec!["https://example.org/auto-1.insula".into()],
+        &w.boot_k.sk,
+        &w.boot_k.pk,
+    )
+    .unwrap()
+    .with_archive(&sha1, arc1.len() as u64, &content1)
+    .unwrap();
+    let e2 = oc::boot::KlpCatalogEntry::sign_new(
+        "org.atrium.klp.amd64-2",
+        "amd64",
+        "kernel",
+        &oc::hex(&kern_bid),
+        2,
+        &Sha256::digest(&ko_arch).into(),
+        ko_arch.len() as u64,
+        vec!["https://example.org/amd64-2.insula".into()],
+        &w.boot_k.sk,
+        &w.boot_k.pk,
+    )
+    .unwrap()
+    .with_archive(&sha2, arc2.len() as u64, &content2)
+    .unwrap();
+    let e3 = oc::boot::KlpCatalogEntry::sign_new(
+        "org.atrium.klp.wrong-bid-3",
+        "aarch64",
+        "kernel",
+        &oc::hex(&other_bid),
+        3,
+        &Sha256::digest(&ko_bid).into(),
+        ko_bid.len() as u64,
+        vec!["https://example.org/wrong-bid-3.insula".into()],
+        &w.boot_k.sk,
+        &w.boot_k.pk,
+    )
+    .unwrap()
+    .with_archive(&sha3, arc3.len() as u64, &content3)
+    .unwrap();
+
+    let log = oc::Log::open(&w.d.join("cat"));
+    log.append(&[
+        oc::klp_entry(e1, now()).unwrap(),
+        oc::klp_entry(e2, now()).unwrap(),
+        oc::klp_entry(e3, now()).unwrap(),
+    ])
+    .unwrap();
+    log.sign_head(&w.cat_k.sk, now(), 14).unwrap();
+    mirror_cat_to_web(&w);
+
+    let mut targets = BTreeMap::new();
+    targets.insert("kernel".into(), kern_bid);
+    let host = MockHost {
+        arch: "aarch64".into(),
+        min_epoch: RefCell::new(0),
+        targets,
+    };
+    let applier = RecordingApplier::new();
+
+    // First Tick auto-applies only the matching entry and posts exactly one Praeco notice.
+    let t1 = w.daemon.handle_with_klp(0, Request::Tick, &applier, &host);
+    assert!(
+        matches!(t1, Response::Ticked { ref installed, waiting: 0 } if installed == &vec!["org.atrium.klp.auto-1 1".to_string()]),
+        "{t1:?}"
+    );
+    assert_eq!(applier.applied.borrow().len(), 1);
+    assert_eq!(w.daemon.klp_store().load().unwrap().min_epoch, 1);
+    assert_eq!(
+        praeco.received(),
+        vec![(
+            praeco::proto::urgency::NORMAL,
+            "Updates".to_string(),
+            "Kernel patch org.atrium.klp.auto-1 (epoch 1) applied live — no reboot needed.".to_string(),
+        )]
+    );
+
+    // Second Tick is idempotent: no re-apply and zero duplicate Praeco notices.
+    *host.min_epoch.borrow_mut() = 1;
+    let t2 = w.daemon.handle_with_klp(0, Request::Tick, &applier, &host);
+    assert!(
+        matches!(t2, Response::Ticked { ref installed, waiting: 0 } if installed.is_empty()),
+        "{t2:?}"
+    );
+    assert_eq!(applier.applied.borrow().len(), 1);
+    assert_eq!(praeco.received().len(), 1);
+}
+
+#[test]
+fn tick_posts_klp_error_notice_once_when_apply_fails() {
+    let mut w = setup_world("tick-praeco-err");
+    let praeco = FakePraeco::start(w.d.join("praecod.sock"));
+    w.daemon.praeco = Some(praeco.sock.clone());
+
+    let kern_bid = vec![0x77; 20];
+    let ko = elf_payload(21);
+    let sig = sign_klp_envelope("kernel", &kern_bid, 1, &ko, &w.boot_k.sk, &w.boot_k.pk);
+    let (arc, sha, content) = pack_klp_archive(&w.d.join("pkg"), &ko, &sig);
+    fs::create_dir_all(w.d.join("web/example.org")).unwrap();
+    fs::write(w.d.join("web/example.org/fail-1.insula"), &arc).unwrap();
+
+    let e = oc::boot::KlpCatalogEntry::sign_new(
+        "org.atrium.klp.fail-1",
+        "aarch64",
+        "kernel",
+        &oc::hex(&kern_bid),
+        1,
+        &Sha256::digest(&ko).into(),
+        ko.len() as u64,
+        vec!["https://example.org/fail-1.insula".into()],
+        &w.boot_k.sk,
+        &w.boot_k.pk,
+    )
+    .unwrap()
+    .with_archive(&sha, arc.len() as u64, &content)
+    .unwrap();
+
+    let log = oc::Log::open(&w.d.join("cat"));
+    log.append(&[oc::klp_entry(e, now()).unwrap()]).unwrap();
+    log.sign_head(&w.cat_k.sk, now(), 14).unwrap();
+    mirror_cat_to_web(&w);
+
+    let mut targets = BTreeMap::new();
+    targets.insert("kernel".into(), kern_bid);
+    let host = MockHost {
+        arch: "aarch64".into(),
+        min_epoch: RefCell::new(0),
+        targets,
+    };
+    let applier = RecordingApplier {
+        applied: RefCell::new(Vec::new()),
+        fail_with: Some("kldload failed".into()),
+    };
+
+    let t1 = w.daemon.handle_with_klp(0, Request::Tick, &applier, &host);
+    assert!(matches!(t1, Response::Ticked { ref installed, waiting: 0 } if installed.is_empty()));
+    assert_eq!(w.daemon.klp_store().load().unwrap().min_epoch, 0);
+    assert_eq!(
+        praeco.received(),
+        vec![(
+            praeco::proto::urgency::NORMAL,
+            "Updates".to_string(),
+            "Kernel live patch failed: kldload failed".to_string(),
+        )]
+    );
+
+    // Repeat Tick with the same failure does not spam Praeco.
+    let t2 = w.daemon.handle_with_klp(0, Request::Tick, &applier, &host);
+    assert!(matches!(t2, Response::Ticked { ref installed, waiting: 0 } if installed.is_empty()));
+    assert_eq!(praeco.received().len(), 1);
+}

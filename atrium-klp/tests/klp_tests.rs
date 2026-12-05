@@ -11,8 +11,10 @@ use atrium_klp::diff::{diff_objects, DiffError};
 use atrium_klp::dwarf::DwarfGuardError;
 use atrium_klp::emit::{emit_klp_module, find_ld_lld};
 use atrium_klp::sig::{
-    domain_separated_message, load_signing_key_pem, load_verifying_key_pem, read_elf_build_id,
-    sign_payload, verify_envelope, EnvelopeKind, SigEnvelope, SigError,
+    derive_key_id, domain_separated_message, load_signing_key_pem, load_verifying_key_pem,
+    parse_key_ref, parse_key_source, read_elf_build_id, sign_payload, sign_payload_with_key_text,
+    sign_payload_with_signer, verify_envelope, EnvelopeKind, KeyRefKind, KeySource, KlpSigner,
+    SigEnvelope, SigError, KLP_MAX_KEY_FILE_BYTES,
 };
 use object::read::elf::{ElfFile64, FileHeader};
 use object::{LittleEndian, Object, ObjectSection};
@@ -1116,4 +1118,536 @@ fn x86_64_dwarf_guard_and_prologue_tests() {
     compile_c_x86_64_ex(&patched_c, &ibt_patched_o, true, true, false, true);
     let ibt_diff = diff_objects(&ibt_base_o, &ibt_patched_o).expect("endbr64 + 5B nop should pass");
     assert_eq!(ibt_diff.changed_functions.len(), 1);
+}
+
+fn ssh_put_string(out: &mut Vec<u8>, data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(data);
+}
+
+fn ssh_read_string<'a>(buf: &mut &'a [u8]) -> Option<&'a [u8]> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let len = u32::from_be_bytes(buf[..4].try_into().ok()?) as usize;
+    *buf = &buf[4..];
+    if buf.len() < len {
+        return None;
+    }
+    let (head, tail) = buf.split_at(len);
+    *buf = tail;
+    Some(head)
+}
+
+fn ssh_put_mpint(out: &mut Vec<u8>, bytes: &[u8]) {
+    let trimmed = &bytes[bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len())..];
+    let pad = trimmed.first().is_some_and(|b| b & 0x80 != 0);
+    let total = trimmed.len() + usize::from(pad);
+    out.extend_from_slice(&(total as u32).to_be_bytes());
+    if pad {
+        out.push(0);
+    }
+    out.extend_from_slice(trimmed);
+}
+
+fn ssh_ecdsa_p256_blob(vk: &VerifyingKey) -> Vec<u8> {
+    let mut blob = Vec::new();
+    ssh_put_string(&mut blob, b"ecdsa-sha2-nistp256");
+    ssh_put_string(&mut blob, b"nistp256");
+    ssh_put_string(&mut blob, vk.to_encoded_point(false).as_bytes());
+    blob
+}
+
+#[test]
+fn keyref_parsing_accepts_valid_and_rejects_malformed_or_oversized() {
+    let sk = SigningKey::from_bytes(&[0x21u8; 32].into()).unwrap();
+    let vk = VerifyingKey::from(&sk);
+    let blob = ssh_ecdsa_p256_blob(&vk);
+    let agent_key = portcullis_token::agent::AgentKey {
+        blob: blob.clone(),
+        point: vk.to_encoded_point(false).as_bytes().to_vec(),
+        comment: "klp-release-key".into(),
+    };
+    let agent_text = agent_key.text();
+
+    // 1. Valid Arca SSH-agent KeyRef (`atrium-agent-key = 1`)
+    assert_eq!(
+        parse_key_ref(&agent_text).unwrap(),
+        Some(KeyRefKind::Agent(agent_key.clone()))
+    );
+    assert_eq!(
+        parse_key_source(&agent_text).unwrap(),
+        KeySource::KeyRef(KeyRefKind::Agent(agent_key))
+    );
+
+    // 2. Valid PKCS#11 KeyRef (`atrium-token-key = 1`)
+    let pkcs11_ref = portcullis_token::KeyRef {
+        format: 1,
+        module: "/opt/homebrew/lib/libykcs11.dylib".into(),
+        serial: "31234567".into(),
+        id: "01".into(),
+    };
+    let pkcs11_text = pkcs11_ref.text();
+    assert_eq!(
+        parse_key_ref(&pkcs11_text).unwrap(),
+        Some(KeyRefKind::Pkcs11(pkcs11_ref.clone()))
+    );
+    assert_eq!(
+        parse_key_source(&pkcs11_text).unwrap(),
+        KeySource::KeyRef(KeyRefKind::Pkcs11(pkcs11_ref))
+    );
+
+    // 3. PEM private key returns Ok(None) from parse_key_ref and Ok(KeySource::Pem) from parse_key_source
+    let secret = SecretKey::from_bytes(&[0x22u8; 32].into()).unwrap();
+    let pkcs8_pem = secret.to_pkcs8_pem(LineEnding::LF).unwrap();
+    assert_eq!(parse_key_ref(&pkcs8_pem).unwrap(), None);
+    assert_eq!(parse_key_source(&pkcs8_pem).unwrap(), KeySource::Pem);
+
+    // 4. Reject malformed PKCS#11 KeyRef variants
+    for bad in [
+        "atrium-token-key = 2\nmodule = \"/lib/x.so\"\nserial = \"123\"\nid = \"01\"\n",
+        "atrium-token-key = 0\nmodule = \"/lib/x.so\"\nserial = \"123\"\nid = \"01\"\n",
+        "atrium-token-key = 1\nmodule = \"/lib/x.so\"\nserial = \"123\"\nid = \"0x01\"\n",
+        "atrium-token-key = 1\nmodule = \"/lib/x.so\"\nserial = \"123\"\nid = \"1\"\n",
+        "atrium-token-key = 1\nmodule = \"/lib/x.so\"\nserial = \"123\"\nid = \"\"\n",
+        "atrium-token-key = 1\nmodule = \"\"\nserial = \"123\"\nid = \"01\"\n",
+        "atrium-token-key = 1\nmodule = \"/lib/x.so\"\nserial = \"   \"\nid = \"01\"\n",
+        "atrium-token-key = 1\nmodule = \"/lib/x.so\"\nserial = \"123\"\nid = \"01\"\npin = \"1234\"\n",
+    ] {
+        assert!(
+            matches!(parse_key_ref(bad), Err(SigError::InvalidKey(_))),
+            "expected InvalidKey for PKCS#11 KeyRef:\n{bad}"
+        );
+        assert!(matches!(parse_key_source(bad), Err(SigError::InvalidKey(_))));
+    }
+
+    // 5. Reject malformed Arca SSH-agent KeyRef variants
+    for bad in [
+        "atrium-agent-key = 2\npublic = \"ecdsa-sha2-nistp256 AAAA\"\n",
+        "atrium-agent-key = 1\npublic = \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAA test\"\n",
+        "atrium-agent-key = 1\npublic = \"ecdsa-sha2-nistp256 !!!not-base64!!!\"\n",
+        "atrium-agent-key = 1\npublic = \"ecdsa-sha2-nistp256\"\n",
+        "atrium-agent-key = 1\npublic = \"ecdsa-sha2-nistp256 AAAA\"\nextra = \"nope\"\n",
+    ] {
+        assert!(
+            matches!(parse_key_ref(bad), Err(SigError::InvalidKey(_))),
+            "expected InvalidKey for Agent KeyRef:\n{bad}"
+        );
+        assert!(matches!(parse_key_source(bad), Err(SigError::InvalidKey(_))));
+    }
+
+    // 6. Reject empty, NUL-containing, garbage, and oversized KeyRef files (> KLP_MAX_KEY_FILE_BYTES)
+    assert!(matches!(parse_key_ref(""), Err(SigError::InvalidKey(_))));
+    assert!(matches!(
+        parse_key_ref("   \n\t "),
+        Err(SigError::InvalidKey(_))
+    ));
+    assert!(matches!(
+        parse_key_ref("atrium-token-key = 1\nmodule = \"/lib/x\0.so\"\nserial = \"1\"\nid = \"01\"\n"),
+        Err(SigError::InvalidKey(_))
+    ));
+    assert!(matches!(
+        parse_key_source("not a pem and not a keyref"),
+        Err(SigError::InvalidKey(_))
+    ));
+
+    let pad_len = KLP_MAX_KEY_FILE_BYTES + 1 - agent_text.len();
+    let oversized = format!("# {}\n{agent_text}", "x".repeat(pad_len));
+    assert!(oversized.len() > KLP_MAX_KEY_FILE_BYTES);
+    assert!(matches!(
+        parse_key_ref(&oversized),
+        Err(SigError::InvalidKey(_))
+    ));
+    assert!(matches!(
+        parse_key_source(&oversized),
+        Err(SigError::InvalidKey(_))
+    ));
+}
+
+#[test]
+fn injectable_mock_hardware_token_signer_and_pem_compat() {
+    use p256::ecdsa::signature::Signer;
+    use std::cell::RefCell;
+
+    struct MockTokenSigner {
+        vk: VerifyingKey,
+        sk: SigningKey,
+        seen_msgs: RefCell<Vec<Vec<u8>>>,
+        override_der: Option<Vec<u8>>,
+    }
+
+    impl KlpSigner for MockTokenSigner {
+        fn verifying_key(&self) -> Result<VerifyingKey, SigError> {
+            Ok(self.vk)
+        }
+
+        fn sign_der(&self, msg: &[u8]) -> Result<Vec<u8>, SigError> {
+            self.seen_msgs.borrow_mut().push(msg.to_vec());
+            if let Some(ref der) = self.override_der {
+                return Ok(der.clone());
+            }
+            let sig: p256::ecdsa::DerSignature = self.sk.sign(msg);
+            Ok(sig.as_bytes().to_vec())
+        }
+    }
+
+    let secret = SecretKey::from_bytes(&[0x44u8; 32].into()).unwrap();
+    let sk = SigningKey::from(&secret);
+    let vk = VerifyingKey::from(&sk);
+    let payload = b"\x7fELFmock-token-klp-payload".to_vec();
+    let build_id = [0x5au8; 20];
+
+    let mock = MockTokenSigner {
+        vk,
+        sk: sk.clone(),
+        seen_msgs: RefCell::new(Vec::new()),
+        override_der: None,
+    };
+
+    let env_bytes = sign_payload_with_signer(
+        &payload,
+        "tessera_fs.ko",
+        &build_id,
+        EnvelopeKind::Klp,
+        11,
+        &mock,
+        None,
+    )
+    .expect("mock token sign_payload_with_signer");
+
+    // Verify canonical wire layout & exact domain-separated message passed to signer.
+    assert_eq!(env_bytes.len(), KLP_SIG_ENVELOPE_SIZE);
+    let parsed = SigEnvelope::from_bytes(&env_bytes).unwrap();
+    assert_eq!(&env_bytes[0..16], b"atrium-klp-sig/1");
+    assert_eq!(parsed.version, 1);
+    assert_eq!(parsed.kind, EnvelopeKind::Klp);
+    assert_eq!(parsed.patch_epoch, 11);
+    assert_eq!(parsed.target_name, "tessera_fs.ko");
+    assert_eq!(parsed.target_build_id, build_id);
+    assert_eq!(parsed.payload_len, payload.len() as u64);
+    assert_eq!(parsed.key_id, derive_key_id(&vk).unwrap());
+    assert!(!parsed.sig_der.is_empty() && parsed.sig_der.len() <= 80);
+
+    let expected_msg = domain_separated_message(&parsed.encode_signed_prefix().unwrap());
+    let seen = mock.seen_msgs.borrow();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0], expected_msg);
+
+    // Must verify identically with standard verify_envelope.
+    verify_envelope(
+        &env_bytes,
+        &payload,
+        Some("tessera_fs.ko"),
+        Some(&build_id),
+        10,
+        &vk,
+    )
+    .expect("verify_envelope on mock token signature");
+
+    // Preserve 100% compatibility with PEM key text signing (PKCS#8 and SEC1).
+    let pkcs8_pem = secret.to_pkcs8_pem(LineEnding::LF).unwrap();
+    let sec1_pem = secret.to_sec1_pem(LineEnding::LF).unwrap();
+    let spki_pem = vk.to_public_key_pem(LineEnding::LF).unwrap();
+    let direct_pem_env =
+        sign_payload(&payload, "tessera_fs.ko", &build_id, EnvelopeKind::Klp, 11, &sk, None)
+            .unwrap();
+    let pkcs8_env = sign_payload_with_key_text(
+        &payload,
+        "tessera_fs.ko",
+        &build_id,
+        EnvelopeKind::Klp,
+        11,
+        &pkcs8_pem,
+        Some(&spki_pem),
+        None,
+    )
+    .unwrap();
+    let sec1_env = sign_payload_with_key_text(
+        &payload,
+        "tessera_fs.ko",
+        &build_id,
+        EnvelopeKind::Klp,
+        11,
+        &sec1_pem,
+        Some(&spki_pem),
+        None,
+    )
+    .unwrap();
+    assert_eq!(pkcs8_env, direct_pem_env);
+    assert_eq!(sec1_env, direct_pem_env);
+
+    // Fail-closed negative checks for misbehaving external signers:
+    let other_sk = SigningKey::from_bytes(&[0x45u8; 32].into()).unwrap();
+    let wrong_sig: p256::ecdsa::DerSignature = other_sk.sign(&expected_msg);
+    for bad_der in [
+        vec![],
+        vec![0x30; 81],
+        vec![0xde, 0xad, 0xbe, 0xef],
+        wrong_sig.as_bytes().to_vec(),
+    ] {
+        let bad_mock = MockTokenSigner {
+            vk,
+            sk: sk.clone(),
+            seen_msgs: RefCell::new(Vec::new()),
+            override_der: Some(bad_der),
+        };
+        assert!(
+            sign_payload_with_signer(
+                &payload,
+                "tessera_fs.ko",
+                &build_id,
+                EnvelopeKind::Klp,
+                11,
+                &bad_mock,
+                None,
+            )
+            .is_err(),
+            "bad external DER signature must fail closed"
+        );
+    }
+}
+
+#[test]
+fn cli_sign_via_mock_ssh_agent_keyref_verifies_end_to_end() {
+    use p256::ecdsa::signature::Signer;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let dir = TempDir::new().unwrap();
+    let base_c = dir.path().join("base.c");
+    let patched_c = dir.path().join("patched.c");
+    let base_o = dir.path().join("base.o");
+    let patched_o = dir.path().join("patched.o");
+    let target_ko = dir.path().join("agent_target.ko");
+    let out_klp = dir.path().join("agent_fix.klp.ko");
+    let out_sig = dir.path().join("agent_fix.sig");
+    let keyref_path = dir.path().join("publisher.agent.key");
+    let pub_path = dir.path().join("publisher.pub.pem");
+    let sock_path = dir.path().join("arca-agent.sock");
+
+    fs::write(&base_c, "int fn_a(int x) { return x + 1; }\n").unwrap();
+    fs::write(&patched_c, "int fn_a(int x) { return x + 42; }\n").unwrap();
+    compile_c_arm64(&base_c, &base_o, true, true);
+    compile_c_arm64(&patched_c, &patched_o, true, true);
+    link_target_elf(&base_o, &target_ko, true);
+
+    let bin = env!("CARGO_BIN_EXE_atrium-klp");
+    let build_st = Command::new(bin)
+        .args([
+            "build",
+            "--base-dir",
+            base_o.to_str().unwrap(),
+            "--patched-dir",
+            patched_o.to_str().unwrap(),
+            "--target-elf",
+            target_ko.to_str().unwrap(),
+            "--target-name",
+            "agent_target.ko",
+            "--name",
+            "agent-fix-1",
+            "--output",
+            out_klp.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build_st.status.success(),
+        "cli build failed: {}",
+        String::from_utf8_lossy(&build_st.stderr)
+    );
+
+    // Private key lives ONLY inside the mock SSH agent thread; ZERO private key file on disk.
+    let agent_sk = SigningKey::from_bytes(&[0x61u8; 32].into()).unwrap();
+    let agent_vk = VerifyingKey::from(&agent_sk);
+    let agent_blob = ssh_ecdsa_p256_blob(&agent_vk);
+    let agent_key = portcullis_token::agent::AgentKey {
+        blob: agent_blob.clone(),
+        point: agent_vk.to_encoded_point(false).as_bytes().to_vec(),
+        comment: "arca-klp-boot".into(),
+    };
+    fs::write(&keyref_path, agent_key.text()).unwrap();
+    fs::write(&pub_path, agent_key.pem().unwrap()).unwrap();
+
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let agent_thread = std::thread::spawn(move || {
+        // Handle 1 successful sign request + 1 refused request (unknown key).
+        for (idx, stream) in listener.incoming().take(2).enumerate() {
+            let mut stream = stream.unwrap();
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).unwrap();
+            let req_len = u32::from_be_bytes(len_buf) as usize;
+            let mut req = vec![0u8; req_len];
+            stream.read_exact(&mut req).unwrap();
+
+            let mut resp = Vec::new();
+            const SSH_AGENTC_SIGN_REQUEST: u8 = 13;
+            const SSH_AGENT_SIGN_RESPONSE: u8 = 14;
+            const SSH_AGENT_FAILURE: u8 = 5;
+            if idx == 0 && req.first() == Some(&SSH_AGENTC_SIGN_REQUEST) {
+                let mut cur = &req[1..];
+                let req_blob = ssh_read_string(&mut cur).unwrap();
+                let req_data = ssh_read_string(&mut cur).unwrap();
+                assert_eq!(req_blob, agent_blob.as_slice());
+                assert_eq!(&req_data[..17], b"atrium-klp-sig/1\0");
+
+                let sig: p256::ecdsa::Signature = agent_sk.sign(req_data);
+                let raw = sig.to_bytes();
+                let mut rs = Vec::new();
+                ssh_put_mpint(&mut rs, &raw[..32]);
+                ssh_put_mpint(&mut rs, &raw[32..]);
+                let mut sig_blob = Vec::new();
+                ssh_put_string(&mut sig_blob, b"ecdsa-sha2-nistp256");
+                ssh_put_string(&mut sig_blob, &rs);
+
+                resp.push(SSH_AGENT_SIGN_RESPONSE);
+                ssh_put_string(&mut resp, &sig_blob);
+            } else {
+                resp.push(SSH_AGENT_FAILURE);
+            }
+
+            let mut framed = Vec::new();
+            ssh_put_string(&mut framed, &resp);
+            stream.write_all(&framed).unwrap();
+        }
+    });
+
+    // Sign via CLI using the `atrium-agent-key = 1` KeyRef file and `--pub` check.
+    let sign_st = Command::new(bin)
+        .env("SSH_AUTH_SOCK", &sock_path)
+        .args([
+            "sign",
+            "--patch",
+            out_klp.to_str().unwrap(),
+            "--target-elf",
+            target_ko.to_str().unwrap(),
+            "--target-name",
+            "agent_target.ko",
+            "--key",
+            keyref_path.to_str().unwrap(),
+            "--pub",
+            pub_path.to_str().unwrap(),
+            "--epoch",
+            "9",
+            "--kind",
+            "klp",
+            "--output",
+            out_sig.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sign_st.status.success(),
+        "cli sign via KeyRef failed: {}",
+        String::from_utf8_lossy(&sign_st.stderr)
+    );
+
+    // Check canonical `atrium-klp-sig/1` wire layout directly.
+    let sig_bytes = fs::read(&out_sig).unwrap();
+    assert_eq!(sig_bytes.len(), KLP_SIG_ENVELOPE_SIZE);
+    assert_eq!(&sig_bytes[0..16], b"atrium-klp-sig/1");
+    let env = SigEnvelope::from_bytes(&sig_bytes).unwrap();
+    assert_eq!(env.version, 1);
+    assert_eq!(env.kind, EnvelopeKind::Klp);
+    assert_eq!(env.patch_epoch, 9);
+    assert_eq!(env.target_name, "agent_target.ko");
+    assert_eq!(env.key_id, derive_key_id(&agent_vk).unwrap());
+    assert!(!env.sig_der.is_empty() && env.sig_der.len() <= 80);
+
+    // Verify with `atrium-klp verify`.
+    let verify_st = Command::new(bin)
+        .args([
+            "verify",
+            "--patch",
+            out_klp.to_str().unwrap(),
+            "--sig",
+            out_sig.to_str().unwrap(),
+            "--pubkey",
+            pub_path.to_str().unwrap(),
+            "--target-elf",
+            target_ko.to_str().unwrap(),
+            "--target-name",
+            "agent_target.ko",
+            "--min-epoch",
+            "8",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verify_st.status.success(),
+        "cli verify of KeyRef-signed sig failed: {}",
+        String::from_utf8_lossy(&verify_st.stderr)
+    );
+
+    // Negative CLI check 1: agent refuses signing -> fails closed and does not overwrite output.
+    let refused_sig = dir.path().join("refused.sig");
+    let refused_st = Command::new(bin)
+        .env("SSH_AUTH_SOCK", &sock_path)
+        .args([
+            "sign",
+            "--patch",
+            out_klp.to_str().unwrap(),
+            "--target-elf",
+            target_ko.to_str().unwrap(),
+            "--target-name",
+            "agent_target.ko",
+            "--key",
+            keyref_path.to_str().unwrap(),
+            "--output",
+            refused_sig.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!refused_st.status.success());
+    assert!(!refused_sig.exists());
+    agent_thread.join().unwrap();
+
+    // Negative CLI check 2: mismatched `--pub` fails closed before signing.
+    let wrong_pub = dir.path().join("wrong.pub.pem");
+    let wrong_vk = VerifyingKey::from(&SigningKey::from_bytes(&[0x62u8; 32].into()).unwrap());
+    fs::write(&wrong_pub, wrong_vk.to_public_key_pem(LineEnding::LF).unwrap()).unwrap();
+    let mismatch_st = Command::new(bin)
+        .env("SSH_AUTH_SOCK", &sock_path)
+        .args([
+            "sign",
+            "--patch",
+            out_klp.to_str().unwrap(),
+            "--target-elf",
+            target_ko.to_str().unwrap(),
+            "--target-name",
+            "agent_target.ko",
+            "--key",
+            keyref_path.to_str().unwrap(),
+            "--pub",
+            wrong_pub.to_str().unwrap(),
+            "--output",
+            refused_sig.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!mismatch_st.status.success());
+
+    // Negative CLI check 3: oversized KeyRef file (> KLP_MAX_KEY_FILE_BYTES) rejected cleanly.
+    let oversized_key = dir.path().join("oversized.agent.key");
+    fs::write(
+        &oversized_key,
+        format!("# {}\n{}", "a".repeat(KLP_MAX_KEY_FILE_BYTES), agent_key.text()),
+    )
+    .unwrap();
+    let oversized_st = Command::new(bin)
+        .args([
+            "sign",
+            "--patch",
+            out_klp.to_str().unwrap(),
+            "--target-elf",
+            target_ko.to_str().unwrap(),
+            "--target-name",
+            "agent_target.ko",
+            "--key",
+            oversized_key.to_str().unwrap(),
+            "--output",
+            refused_sig.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!oversized_st.status.success());
 }

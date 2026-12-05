@@ -6,11 +6,17 @@ use std::path::Path;
 
 use object::{Object, ObjectSection};
 use p256::ecdsa::signature::{Signer, Verifier};
-use p256::ecdsa::{DerSignature, SigningKey, VerifyingKey};
+use p256::ecdsa::{DerSignature, Signature, SigningKey, VerifyingKey};
 use p256::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePublicKey};
 use p256::SecretKey;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+
+pub const KLP_MAX_KEY_FILE_BYTES: usize = 16 * 1024;
+pub const KLP_KEYREF_MAX_MODULE_LEN: usize = 4096;
+pub const KLP_KEYREF_MAX_SERIAL_LEN: usize = 256;
+pub const KLP_KEYREF_MAX_ID_LEN: usize = 128;
+pub const KLP_KEYREF_MAX_PUBLIC_LINE_LEN: usize = 4096;
 
 use crate::abi::{
     KLP_MAX_ELF_SIZE, KLP_MAX_SIG_SIZE, KLP_SIG_DOMAIN_SEP, KLP_SIG_ENVELOPE_SIZE,
@@ -363,15 +369,186 @@ fn parse_gnu_build_id_note(data: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// Sign a `.klp.ko` (or `.ko`) payload into a 320-byte canonical `atrium-klp-sig/1` envelope.
+/// Abstract P-256 ECDSA (SHA-256 prehash) signer for `atrium-klp-sig/1` envelopes.
+pub trait KlpSigner {
+    /// Return the signer's P-256 verifying key (used to derive `key_id` and self-verify).
+    fn verifying_key(&self) -> Result<VerifyingKey, SigError>;
+
+    /// Sign `msg` (already domain-separated) with ECDSA P-256 SHA-256, returning ASN.1 DER bytes.
+    fn sign_der(&self, msg: &[u8]) -> Result<Vec<u8>, SigError>;
+}
+
+impl KlpSigner for SigningKey {
+    fn verifying_key(&self) -> Result<VerifyingKey, SigError> {
+        Ok(VerifyingKey::from(self))
+    }
+
+    fn sign_der(&self, msg: &[u8]) -> Result<Vec<u8>, SigError> {
+        let sig: DerSignature = self.sign(msg);
+        Ok(sig.as_bytes().to_vec())
+    }
+}
+
+#[cfg(feature = "token-signing")]
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeyRefKind {
+    /// PKCS#11 hardware token reference (`atrium-token-key = 1`).
+    Pkcs11(portcullis_token::KeyRef),
+    /// Arca / OpenSSH agent key reference (`atrium-agent-key = 1`).
+    Agent(portcullis_token::agent::AgentKey),
+}
+
+#[cfg(feature = "token-signing")]
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeySource {
+    /// Inline PEM private key (PKCS#8 or SEC1).
+    Pem,
+    /// External hardware token or SSH-agent reference.
+    KeyRef(KeyRefKind),
+}
+
+/// Validate raw key/KeyRef text length and control/NUL invariants before parsing.
+pub fn validate_key_text_bounds(text: &str) -> Result<(), SigError> {
+    if text.len() > KLP_MAX_KEY_FILE_BYTES {
+        return Err(SigError::InvalidKey(format!(
+            "key file length {} exceeds limit {KLP_MAX_KEY_FILE_BYTES}",
+            text.len()
+        )));
+    }
+    if text.contains('\0') {
+        return Err(SigError::InvalidKey("key file contains NUL byte".into()));
+    }
+    if text.trim().is_empty() {
+        return Err(SigError::InvalidKey("empty key file".into()));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "token-signing")]
+pub fn install_token_signer() {
+    portcullis_token::install();
+}
+
+#[cfg(feature = "token-signing")]
+fn validate_pkcs11_keyref(r: &portcullis_token::KeyRef) -> Result<(), SigError> {
+    if r.module.trim().is_empty()
+        || r.module.len() > KLP_KEYREF_MAX_MODULE_LEN
+        || r.module.chars().any(|c| c.is_control())
+    {
+        return Err(SigError::InvalidKey(
+            "token key file: invalid or oversized PKCS#11 module path".into(),
+        ));
+    }
+    if r.serial.trim().is_empty()
+        || r.serial.len() > KLP_KEYREF_MAX_SERIAL_LEN
+        || r.serial.chars().any(|c| c.is_control())
+    {
+        return Err(SigError::InvalidKey(
+            "token key file: invalid or oversized token serial".into(),
+        ));
+    }
+    if r.id.is_empty() || r.id.len() > KLP_KEYREF_MAX_ID_LEN {
+        return Err(SigError::InvalidKey(
+            "token key file: key id length out of bounds".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "token-signing")]
+fn validate_agent_key(k: &portcullis_token::agent::AgentKey) -> Result<(), SigError> {
+    if k.line().len() > KLP_KEYREF_MAX_PUBLIC_LINE_LEN
+        || k.comment.len() > KLP_KEYREF_MAX_PUBLIC_LINE_LEN
+        || k.comment.chars().any(|c| c.is_control())
+    {
+        return Err(SigError::InvalidKey(
+            "agent key file: oversized or invalid public key line".into(),
+        ));
+    }
+    VerifyingKey::from_sec1_bytes(&k.point)
+        .map_err(|_| SigError::InvalidKey("agent key file: invalid P-256 point".into()))?;
+    Ok(())
+}
+
+/// Parse a `KeyRef` file (`atrium-token-key = 1` or `atrium-agent-key = 1`),
+/// returning `Ok(None)` when `text` is a PEM block.
+#[cfg(feature = "token-signing")]
+pub fn parse_key_ref(text: &str) -> Result<Option<KeyRefKind>, SigError> {
+    validate_key_text_bounds(text)?;
+    if text.trim_start().starts_with("-----BEGIN") {
+        return Ok(None);
+    }
+    if let Some(res) = portcullis_token::agent::AgentRef::parse(text) {
+        let k = res.map_err(SigError::InvalidKey)?;
+        validate_agent_key(&k)?;
+        return Ok(Some(KeyRefKind::Agent(k)));
+    }
+    if let Some(res) = portcullis_token::KeyRef::parse(text) {
+        let r = res.map_err(SigError::InvalidKey)?;
+        validate_pkcs11_keyref(&r)?;
+        return Ok(Some(KeyRefKind::Pkcs11(r)));
+    }
+    Ok(None)
+}
+
+/// Parse a key file that is either a P-256 PEM private key or a `KeyRef`.
+#[cfg(feature = "token-signing")]
+pub fn parse_key_source(text: &str) -> Result<KeySource, SigError> {
+    validate_key_text_bounds(text)?;
+    if text.trim_start().starts_with("-----BEGIN") {
+        load_signing_key_pem(text)?;
+        return Ok(KeySource::Pem);
+    }
+    match parse_key_ref(text)? {
+        Some(k) => Ok(KeySource::KeyRef(k)),
+        None => Err(SigError::InvalidKey(
+            "expected P-256 PEM private key or KeyRef (atrium-token-key = 1 / atrium-agent-key = 1)"
+                .into(),
+        )),
+    }
+}
+
+/// Signer backed by `portcullis-sig` + `portcullis-token`, transparently handling
+/// PEM private keys, PKCS#11 hardware token `KeyRef` files, and Arca SSH-agent `KeyRef` files.
+#[cfg(feature = "token-signing")]
+pub struct PortcullisKeySigner<'a> {
+    key_text: &'a str,
+}
+
+#[cfg(feature = "token-signing")]
+impl<'a> PortcullisKeySigner<'a> {
+    pub fn new(key_text: &'a str) -> Result<Self, SigError> {
+        parse_key_source(key_text)?;
+        install_token_signer();
+        Ok(Self { key_text })
+    }
+}
+
+#[cfg(feature = "token-signing")]
+impl KlpSigner for PortcullisKeySigner<'_> {
+    fn verifying_key(&self) -> Result<VerifyingKey, SigError> {
+        let pub_pem = portcullis_sig::public_pem(self.key_text).map_err(|e| {
+            SigError::InvalidKey(format!("derive public key from signer: {e:?}"))
+        })?;
+        load_verifying_key_pem(&pub_pem)
+    }
+
+    fn sign_der(&self, msg: &[u8]) -> Result<Vec<u8>, SigError> {
+        portcullis_sig::sign(msg, self.key_text)
+            .map_err(|e| SigError::InvalidKey(format!("external signer failed: {e:?}")))
+    }
+}
+
+/// Sign a `.klp.ko` (or `.ko`) payload into a 320-byte canonical `atrium-klp-sig/1` envelope
+/// using any [`KlpSigner`] implementation (local key, mock signer, PKCS#11 token, or SSH agent).
 #[allow(clippy::too_many_arguments)]
-pub fn sign_payload(
+pub fn sign_payload_with_signer<S: KlpSigner + ?Sized>(
     payload_bytes: &[u8],
     target_name: &str,
     target_build_id: &[u8],
     kind: EnvelopeKind,
     patch_epoch: u64,
-    signing_key: &SigningKey,
+    signer: &S,
     key_id_override: Option<&str>,
 ) -> Result<[u8; KLP_SIG_ENVELOPE_SIZE], SigError> {
     if payload_bytes.is_empty() || payload_bytes.len() > KLP_MAX_ELF_SIZE {
@@ -383,7 +560,7 @@ pub fn sign_payload(
     validate_target_name(target_name)?;
     validate_build_id(target_build_id)?;
 
-    let vk = VerifyingKey::from(signing_key);
+    let vk = signer.verifying_key()?;
     let key_id = match key_id_override {
         Some(id) => {
             validate_key_id(id)?;
@@ -406,16 +583,87 @@ pub fn sign_payload(
     };
     let prefix = env.encode_signed_prefix()?;
     let msg = domain_separated_message(&prefix);
-    let sig: DerSignature = signing_key.sign(&msg);
-    let sig_bytes = sig.as_bytes();
+    let sig_bytes = signer.sign_der(&msg)?;
     if sig_bytes.is_empty() || sig_bytes.len() > KLP_SIG_MAX_DER_LEN {
         return Err(SigError::InvalidEnvelope(format!(
-            "DER signature length {} exceeds {KLP_SIG_MAX_DER_LEN}",
+            "DER signature length {} out of range 1..={KLP_SIG_MAX_DER_LEN}",
             sig_bytes.len()
         )));
     }
-    env.sig_der = sig_bytes.to_vec();
+    let der = DerSignature::from_bytes(&sig_bytes)
+        .map_err(|e| SigError::InvalidEnvelope(format!("malformed ASN.1 DER signature: {e}")))?;
+    let sig = Signature::from_der(der.as_bytes())
+        .map_err(|e| SigError::InvalidEnvelope(format!("invalid ECDSA signature: {e}")))?;
+    vk.verify(&msg, &sig).map_err(|_| {
+        SigError::InvalidKey("signer produced signature that does not verify against its public key".into())
+    })?;
+    let canonical_sig = sig.normalize_s().unwrap_or(sig);
+    let canonical_der = canonical_sig.to_der().as_bytes().to_vec();
+    if canonical_der.is_empty() || canonical_der.len() > KLP_SIG_MAX_DER_LEN {
+        return Err(SigError::InvalidEnvelope(format!(
+            "DER signature length {} out of range 1..={KLP_SIG_MAX_DER_LEN}",
+            canonical_der.len()
+        )));
+    }
+    env.sig_der = canonical_der;
     env.to_bytes()
+}
+
+/// Sign a `.klp.ko` (or `.ko`) payload using raw key text (PEM private key or `KeyRef`),
+/// optionally verifying that the signer's public key matches `expected_pub_pem`.
+#[cfg(feature = "token-signing")]
+#[allow(clippy::too_many_arguments)]
+pub fn sign_payload_with_key_text(
+    payload_bytes: &[u8],
+    target_name: &str,
+    target_build_id: &[u8],
+    kind: EnvelopeKind,
+    patch_epoch: u64,
+    key_text: &str,
+    expected_pub_pem: Option<&str>,
+    key_id_override: Option<&str>,
+) -> Result<[u8; KLP_SIG_ENVELOPE_SIZE], SigError> {
+    let signer = PortcullisKeySigner::new(key_text)?;
+    if let Some(pub_pem) = expected_pub_pem {
+        let expected_vk = load_verifying_key_pem(pub_pem)?;
+        let actual_vk = signer.verifying_key()?;
+        if actual_vk != expected_vk {
+            return Err(SigError::InvalidKey(
+                "--pub public key does not match --key signer".into(),
+            ));
+        }
+    }
+    sign_payload_with_signer(
+        payload_bytes,
+        target_name,
+        target_build_id,
+        kind,
+        patch_epoch,
+        &signer,
+        key_id_override,
+    )
+}
+
+/// Sign a `.klp.ko` (or `.ko`) payload into a 320-byte canonical `atrium-klp-sig/1` envelope.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_payload(
+    payload_bytes: &[u8],
+    target_name: &str,
+    target_build_id: &[u8],
+    kind: EnvelopeKind,
+    patch_epoch: u64,
+    signing_key: &SigningKey,
+    key_id_override: Option<&str>,
+) -> Result<[u8; KLP_SIG_ENVELOPE_SIZE], SigError> {
+    sign_payload_with_signer(
+        payload_bytes,
+        target_name,
+        target_build_id,
+        kind,
+        patch_epoch,
+        signing_key,
+        key_id_override,
+    )
 }
 
 /// Verify a canonical `atrium-klp-sig/1` envelope against payload bytes, target metadata, and P-256 public key.

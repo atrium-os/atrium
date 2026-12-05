@@ -787,6 +787,14 @@ impl Daemon {
 
     pub fn prefs(&self) -> PrefStore { PrefStore::new(&self.state) }
 
+    fn praeco_post(&self, urgency: u8, title: &str, body: &str) {
+        if let Some(sock) = &self.praeco {
+            if let Err(e) = praeco::client::post(sock, urgency, title, body) {
+                eprintln!("opifexd: praecod: {e}");
+            }
+        }
+    }
+
     /// Whether `signer` publishes for the same publisher as `have`: from this
     /// catalog, and the same key or, in the Atrium catalog where the platform
     /// is the only publisher, a platform key of the current root (a rotated
@@ -1005,39 +1013,91 @@ impl Daemon {
                 Action::Refused => eprintln!("opifexd: update {} {} refused: {}", u.id, u.to, u.why),
             }
         }
-        match self.locked(|| self.apply_klp_with(None, applier, host)) {
-            Ok(Response::KlpApplied { applied, .. }) => {
-                for k in applied {
-                    installed.push(format!("{} {}", k.id, k.patch_epoch));
+        let (klp_applied, klp_err) = {
+            let _g = self.lock.lock().map_err(|_| "opifexd: lock poisoned".to_string())?;
+            crate::revision::recover(&self.root, &self.state)?;
+            if !catalogs::atrium(&self.state).client.dir.join(oc::ROOT).is_file() {
+                (Vec::new(), None)
+            } else {
+                let before = self.klp_store().load()?.applied;
+                match self.apply_klp_with(None, applier, host) {
+                    Ok(Response::KlpApplied { applied, .. }) => (applied, None),
+                    Ok(_) => (Vec::new(), None),
+                    Err(e) => {
+                        let after = self.klp_store().load().map(|s| s.applied).unwrap_or_default();
+                        let newly_applied = after
+                            .into_iter()
+                            .filter(|a| {
+                                !before.iter().any(|b| {
+                                    b.id == a.id
+                                        && b.arch == a.arch
+                                        && b.target_name == a.target_name
+                                        && b.target_build_id == a.target_build_id
+                                        && b.patch_epoch == a.patch_epoch
+                                })
+                            })
+                            .map(|a| KlpUpdate {
+                                id: a.id,
+                                arch: a.arch,
+                                target_name: a.target_name,
+                                target_build_id: a.target_build_id,
+                                patch_epoch: a.patch_epoch,
+                                status: "applied".into(),
+                                why: String::new(),
+                            })
+                            .collect();
+                        (newly_applied, Some(e))
+                    }
                 }
             }
-            Ok(_) => {}
-            Err(e) => eprintln!("opifexd: klp update: {e}"),
+        };
+        for k in &klp_applied {
+            installed.push(format!("{} {}", k.id, k.patch_epoch));
         }
+
         let mut p = ps.load();
+        let mut prefs_dirty = false;
         // Installed versions signed by a revoked key: told at once, loudly.
         let revoked: Vec<String> = self.revoked_installed()?.into_iter()
             .filter(|k| !p.announced.contains(&format!("revoked {k}"))).collect();
         if !revoked.is_empty() {
             let title = if revoked.len() == 1 { format!("{} was revoked", revoked[0]) } else { format!("{} installed packages were revoked", revoked.len()) };
             let body = format!("{}\nTheir signing key was revoked by Atrium. Update or remove them in Settings, Updates.", revoked.join("\n"));
-            if let Some(sock) = &self.praeco {
-                if let Err(e) = praeco::client::post(sock, praeco::proto::urgency::HIGH, &title, &body) {
-                    eprintln!("opifexd: praecod: {e}");
-                }
-            }
+            self.praeco_post(praeco::proto::urgency::HIGH, &title, &body);
             p.announced.extend(revoked.iter().map(|k| format!("revoked {k}")));
-            ps.save(&p)?;
+            prefs_dirty = true;
         }
         let new: Vec<Pending> = waiting.iter().filter(|u| !p.announced.contains(&format!("{} {}", u.id, u.to))).cloned().collect();
         if !new.is_empty() {
             let (title, body) = updates::notice(&new);
-            if let Some(sock) = &self.praeco {
-                if let Err(e) = praeco::client::post(sock, praeco::proto::urgency::LOW, &title, &body) {
-                    eprintln!("opifexd: praecod: {e}");
-                }
-            }
+            self.praeco_post(praeco::proto::urgency::LOW, &title, &body);
             p.announced.extend(new.iter().map(|u| format!("{} {}", u.id, u.to)));
+            prefs_dirty = true;
+        }
+        for k in &klp_applied {
+            let key = format!("klp {} {}", k.id, k.patch_epoch);
+            if !p.announced.contains(&key) {
+                let (title, body) = updates::klp_applied_notice(&k.id, k.patch_epoch);
+                self.praeco_post(praeco::proto::urgency::NORMAL, &title, &body);
+                p.announced.push(key);
+                prefs_dirty = true;
+            }
+        }
+        if let Some(err) = klp_err {
+            eprintln!("opifexd: klp update: {err}");
+            let err_key = updates::klp_error_key(&err);
+            if !p.announced.contains(&err_key) {
+                let (title, body) = updates::klp_error_notice(&err);
+                self.praeco_post(praeco::proto::urgency::NORMAL, &title, &body);
+                p.announced.retain(|s| !s.starts_with("klp-err "));
+                p.announced.push(err_key);
+                prefs_dirty = true;
+            }
+        } else if p.announced.iter().any(|s| s.starts_with("klp-err ")) {
+            p.announced.retain(|s| !s.starts_with("klp-err "));
+            prefs_dirty = true;
+        }
+        if prefs_dirty {
             ps.save(&p)?;
         }
         Ok(Response::Ticked { installed, waiting: waiting.len() })

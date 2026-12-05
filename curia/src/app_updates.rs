@@ -80,6 +80,34 @@ pub struct LiveUpdateStatus {
     pub reloaded_services: Vec<String>,
     pub reboot_required: bool,
     pub reboot_reason: String,
+    pub ab_active_slot: Option<String>,
+    pub ab_pending_slot: Option<String>,
+    pub ab_last_failed_slot: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveUpdateAction {
+    RestartToComplete,
+    ApplyLivePatch,
+    CheckLiveUpdates,
+}
+
+impl LiveUpdateAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RestartToComplete => "Restart to complete",
+            Self::ApplyLivePatch => "Apply live patch",
+            Self::CheckLiveUpdates => "Check for live updates",
+        }
+    }
+
+    pub fn status_message(self) -> &'static str {
+        match self {
+            Self::RestartToComplete => "Restart requested to complete the pending system update.",
+            Self::ApplyLivePatch => "Applying pending live kernel patch…",
+            Self::CheckLiveUpdates => "Checking for live updates…",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -97,6 +125,8 @@ pub struct Page {
     pub review: Option<String>,
     pub busy: bool,
     pub live_update: Option<LiveUpdateState>,
+    pub pending_klp_count: usize,
+    pub live_action: Option<LiveUpdateAction>,
 }
 
 impl Page {
@@ -114,14 +144,33 @@ impl Page {
         let base = format!("opifex · {app_count} installed {noun}");
         match self.effective_live_state() {
             Some(LiveUpdateState::Ready(st)) if st.reboot_required => {
-                format!("{base} · Restart required")
+                if let Some(ref slot) = st.ab_active_slot {
+                    format!("{base} · Restart required · Slot {slot}")
+                } else {
+                    format!("{base} · Restart required")
+                }
             }
             Some(LiveUpdateState::Ready(st)) if is_live_patched(&st) => {
                 let epoch = st.active_epoch.max(st.min_epoch);
-                format!("{base} · Live-patched (epoch {epoch})")
+                if let Some(ref slot) = st.ab_active_slot {
+                    format!("{base} · Live-patched (epoch {epoch}) · Slot {slot}")
+                } else {
+                    format!("{base} · Live-patched (epoch {epoch})")
+                }
             }
             Some(LiveUpdateState::Ready(st)) if st.klp_enabled => {
-                format!("{base} · Kernel live-patch ready")
+                if let Some(ref slot) = st.ab_active_slot {
+                    format!("{base} · Kernel live-patch ready · Slot {slot}")
+                } else {
+                    format!("{base} · Kernel live-patch ready")
+                }
+            }
+            Some(LiveUpdateState::Ready(st)) => {
+                if let Some(ref slot) = st.ab_active_slot {
+                    format!("{base} · Slot {slot}")
+                } else {
+                    base
+                }
             }
             _ => base,
         }
@@ -736,6 +785,28 @@ fn expect_str(val: &JsonVal, key: &str) -> Result<String, String> {
     }
 }
 
+fn expect_opt_slot(val: &JsonVal, key: &str) -> Result<Option<String>, String> {
+    match val {
+        JsonVal::Null => Ok(None),
+        JsonVal::Str(s) => {
+            if s.len() > MAX_JSON_STRING_BYTES {
+                return Err(format!("JSON field {key:?} exceeds byte bound"));
+            }
+            let cleaned = sanitize_display_text(s, MAX_JSON_STRING_BYTES);
+            if cleaned.is_empty() {
+                Ok(None)
+            } else if cleaned.eq_ignore_ascii_case("A") {
+                Ok(Some("A".into()))
+            } else if cleaned.eq_ignore_ascii_case("B") {
+                Ok(Some("B".into()))
+            } else {
+                Err(format!("JSON field {key:?} must be \"A\" or \"B\""))
+            }
+        }
+        _ => Err(format!("JSON field {key:?} must be a string or null")),
+    }
+}
+
 fn parse_active_patch_obj(val: &JsonVal) -> Result<ActivePatchInfo, String> {
     let JsonVal::Object(fields) = val else {
         return Err("active_patches entry must be an object".into());
@@ -813,6 +884,9 @@ pub fn parse_live_update_status_json(bytes: &[u8]) -> Result<LiveUpdateStatus, S
     let mut reloaded_services = Vec::new();
     let mut reboot_required: Option<bool> = None;
     let mut reboot_reason = String::new();
+    let mut ab_active_slot: Option<String> = None;
+    let mut ab_pending_slot: Option<String> = None;
+    let mut ab_last_failed_slot: Option<String> = None;
 
     for (k, v) in &fields {
         match k.as_str() {
@@ -857,6 +931,11 @@ pub fn parse_live_update_status_json(bytes: &[u8]) -> Result<LiveUpdateStatus, S
             }
             "reboot_required" => reboot_required = Some(expect_bool(v, "reboot_required")?),
             "reboot_reason" => reboot_reason = expect_str(v, "reboot_reason")?,
+            "ab_active_slot" => ab_active_slot = expect_opt_slot(v, "ab_active_slot")?,
+            "ab_pending_slot" => ab_pending_slot = expect_opt_slot(v, "ab_pending_slot")?,
+            "ab_last_failed_slot" => {
+                ab_last_failed_slot = expect_opt_slot(v, "ab_last_failed_slot")?
+            }
             _ => {}
         }
     }
@@ -883,6 +962,9 @@ pub fn parse_live_update_status_json(bytes: &[u8]) -> Result<LiveUpdateStatus, S
         reloaded_services,
         reboot_required: reboot_required.ok_or_else(|| "missing reboot_required".to_string())?,
         reboot_reason,
+        ab_active_slot,
+        ab_pending_slot,
+        ab_last_failed_slot,
     })
 }
 
@@ -897,6 +979,9 @@ pub fn parse_klpctl_status_json(bytes: &[u8]) -> Result<LiveUpdateStatus, String
     let mut require_sig: Option<bool> = None;
     let mut verifier_registered: Option<bool> = None;
     let mut active_name = String::new();
+    let mut ab_active_slot: Option<String> = None;
+    let mut ab_pending_slot: Option<String> = None;
+    let mut ab_last_failed_slot: Option<String> = None;
 
     for (k, v) in &fields {
         match k.as_str() {
@@ -910,6 +995,11 @@ pub fn parse_klpctl_status_json(bytes: &[u8]) -> Result<LiveUpdateStatus, String
                 verifier_registered = Some(expect_bool(v, "verifier_registered")?)
             }
             "active_name" => active_name = expect_str(v, "active_name")?,
+            "ab_active_slot" => ab_active_slot = expect_opt_slot(v, "ab_active_slot")?,
+            "ab_pending_slot" => ab_pending_slot = expect_opt_slot(v, "ab_pending_slot")?,
+            "ab_last_failed_slot" => {
+                ab_last_failed_slot = expect_opt_slot(v, "ab_last_failed_slot")?
+            }
             _ => {}
         }
     }
@@ -952,6 +1042,9 @@ pub fn parse_klpctl_status_json(bytes: &[u8]) -> Result<LiveUpdateStatus, String
         reloaded_services: Vec::new(),
         reboot_required: false,
         reboot_reason: String::new(),
+        ab_active_slot,
+        ab_pending_slot,
+        ab_last_failed_slot,
     })
 }
 
@@ -1002,10 +1095,63 @@ struct LiveCardView {
     header_color: Color,
     primary_badge: BadgeSpec,
     secondary_badge: Option<BadgeSpec>,
+    ab_badges: Vec<BadgeSpec>,
     headline: String,
     headline_color: Color,
     headline_weight: Weight,
     details: Vec<String>,
+    cta: Option<(&'static str, LiveUpdateAction)>,
+}
+
+fn build_ab_badges(ctx: &Ctx, st: &LiveUpdateStatus) -> Vec<BadgeSpec> {
+    let t = ctx.theme;
+    let mut out = Vec::new();
+    if let Some(ref slot) = st.ab_active_slot {
+        out.push(BadgeSpec {
+            glyph: ph::STACK_SIMPLE,
+            label: format!("Slot {slot}"),
+            fg: t.text_primary(),
+            border: t.border_default(),
+            bg: t.bg_surface(),
+        });
+    }
+    if let Some(ref pending) = st.ab_pending_slot {
+        out.push(BadgeSpec {
+            glyph: ph::ARROW_CLOCKWISE,
+            label: format!("Trial {pending} pending reboot"),
+            fg: t.warning_fg(),
+            border: t.accent_mark(),
+            bg: t.accent_bg(),
+        });
+    }
+    if st.ab_last_failed_slot.is_some() {
+        out.push(BadgeSpec {
+            glyph: ph::WARNING,
+            label: "Fallback slot active".into(),
+            fg: t.warning_fg(),
+            border: t.accent_mark(),
+            bg: t.accent_bg(),
+        });
+    }
+    out
+}
+
+fn build_live_cta(state: &Page, st: &LiveUpdateStatus) -> Option<(&'static str, LiveUpdateAction)> {
+    if st.reboot_required {
+        Some((
+            LiveUpdateAction::RestartToComplete.label(),
+            LiveUpdateAction::RestartToComplete,
+        ))
+    } else if st.klp_enabled {
+        let action = if state.pending_klp_count > 0 {
+            LiveUpdateAction::ApplyLivePatch
+        } else {
+            LiveUpdateAction::CheckLiveUpdates
+        };
+        Some((action.label(), action))
+    } else {
+        None
+    }
 }
 
 fn build_live_card(ctx: &Ctx, state: &Page) -> LiveCardView {
@@ -1023,10 +1169,12 @@ fn build_live_card(ctx: &Ctx, state: &Page) -> LiveCardView {
                 bg: t.bg_surface(),
             },
             secondary_badge: None,
+            ab_badges: Vec::new(),
             headline: "Reading live kernel patching status…".into(),
             headline_color: t.text_secondary(),
             headline_weight: Weight::Regular,
             details: Vec::new(),
+            cta: None,
         },
         None | Some(LiveUpdateState::Unavailable) => LiveCardView {
             header_glyph: ph::INFO,
@@ -1039,10 +1187,12 @@ fn build_live_card(ctx: &Ctx, state: &Page) -> LiveCardView {
                 bg: t.bg_surface(),
             },
             secondary_badge: None,
+            ab_badges: Vec::new(),
             headline: "Live kernel patching is not active on this host.".into(),
             headline_color: t.text_secondary(),
             headline_weight: Weight::Regular,
             details: Vec::new(),
+            cta: None,
         },
         Some(LiveUpdateState::Degraded(reason)) => LiveCardView {
             header_glyph: ph::SHIELD_WARNING,
@@ -1055,6 +1205,7 @@ fn build_live_card(ctx: &Ctx, state: &Page) -> LiveCardView {
                 bg: t.accent_bg(),
             },
             secondary_badge: None,
+            ab_badges: Vec::new(),
             headline: if reason.is_empty() {
                 "Could not verify live-update status.".into()
             } else {
@@ -1063,6 +1214,10 @@ fn build_live_card(ctx: &Ctx, state: &Page) -> LiveCardView {
             headline_color: t.text_secondary(),
             headline_weight: Weight::Regular,
             details: Vec::new(),
+            cta: Some((
+                LiveUpdateAction::CheckLiveUpdates.label(),
+                LiveUpdateAction::CheckLiveUpdates,
+            )),
         },
         Some(LiveUpdateState::Ready(st)) if st.reboot_required => {
             let reason = if st.reboot_reason.is_empty() {
@@ -1102,6 +1257,8 @@ fn build_live_card(ctx: &Ctx, state: &Page) -> LiveCardView {
             } else {
                 None
             };
+            let ab_badges = build_ab_badges(ctx, &st);
+            let cta = build_live_cta(state, &st);
             LiveCardView {
                 header_glyph: ph::WARNING,
                 header_color: t.warning_fg(),
@@ -1113,10 +1270,12 @@ fn build_live_card(ctx: &Ctx, state: &Page) -> LiveCardView {
                     bg: t.accent_bg(),
                 },
                 secondary_badge,
+                ab_badges,
                 headline: reason,
                 headline_color: t.text_primary(),
                 headline_weight: Weight::Medium,
                 details: vec![detail],
+                cta,
             }
         }
         Some(LiveUpdateState::Ready(st)) if is_live_patched(&st) => {
@@ -1207,6 +1366,8 @@ fn build_live_card(ctx: &Ctx, state: &Page) -> LiveCardView {
                 ));
             }
 
+            let ab_badges = build_ab_badges(ctx, &st);
+            let cta = build_live_cta(state, &st);
             LiveCardView {
                 header_glyph: if boot_verified {
                     ph::SHIELD_CHECK
@@ -1226,10 +1387,12 @@ fn build_live_card(ctx: &Ctx, state: &Page) -> LiveCardView {
                     bg: t.bg_surface(),
                 },
                 secondary_badge,
+                ab_badges,
                 headline,
                 headline_color: t.text_primary(),
                 headline_weight: Weight::Medium,
                 details,
+                cta,
             }
         }
         Some(LiveUpdateState::Ready(st)) if st.klp_enabled => {
@@ -1244,8 +1407,8 @@ fn build_live_card(ctx: &Ctx, state: &Page) -> LiveCardView {
                 "signature unverified"
             };
             let headline = format!(
-                "Min epoch {} · {vstate} · 0 pending · {sstate}",
-                st.min_epoch
+                "Min epoch {} · {vstate} · {} pending · {sstate}",
+                st.min_epoch, state.pending_klp_count
             );
             let mut details = Vec::new();
             if !st.reloaded_services.is_empty() {
@@ -1261,6 +1424,8 @@ fn build_live_card(ctx: &Ctx, state: &Page) -> LiveCardView {
                 border: t.border_strong(),
                 bg: t.bg_surface(),
             });
+            let ab_badges = build_ab_badges(ctx, &st);
+            let cta = build_live_cta(state, &st);
             LiveCardView {
                 header_glyph: if st.verifier_registered {
                     ph::SHIELD_CHECK
@@ -1280,13 +1445,15 @@ fn build_live_card(ctx: &Ctx, state: &Page) -> LiveCardView {
                     bg: t.bg_surface(),
                 },
                 secondary_badge,
+                ab_badges,
                 headline,
                 headline_color: t.text_secondary(),
                 headline_weight: Weight::Regular,
                 details,
+                cta,
             }
         }
-        Some(LiveUpdateState::Ready(_)) => LiveCardView {
+        Some(LiveUpdateState::Ready(st)) => LiveCardView {
             header_glyph: ph::INFO,
             header_color: t.text_secondary(),
             primary_badge: BadgeSpec {
@@ -1297,12 +1464,33 @@ fn build_live_card(ctx: &Ctx, state: &Page) -> LiveCardView {
                 bg: t.bg_surface(),
             },
             secondary_badge: None,
+            ab_badges: build_ab_badges(ctx, &st),
             headline: "Kernel live patching is disabled in the running kernel.".into(),
             headline_color: t.text_secondary(),
             headline_weight: Weight::Regular,
             details: Vec::new(),
+            cta: None,
         },
     }
+}
+
+fn ab_badge_rows(badges: &[BadgeSpec], max_row_w: f32) -> usize {
+    if badges.is_empty() {
+        return 0;
+    }
+    let mut rows = 1usize;
+    let mut row_w = 0.0f32;
+    for b in badges {
+        let bw = badge_width(&b.label);
+        let gap = if row_w > 0.0 { em(8.0) } else { 0.0 };
+        if row_w > 0.0 && row_w + gap + bw > max_row_w {
+            rows += 1;
+            row_w = bw;
+        } else {
+            row_w += gap + bw;
+        }
+    }
+    rows
 }
 
 impl CuriaView {
@@ -1326,6 +1514,9 @@ impl CuriaView {
                 .as_ref()
                 .is_some_and(|b2| em(16.0) + b1_w + em(8.0) + badge_width(&b2.label) + em(16.0) > w);
 
+        let max_text_w = (w - em(32.0)).max(em(120.0));
+        let ab_rows = ab_badge_rows(&vm.ab_badges, max_text_w);
+
         let mut card_h = em(42.0);
         if wrap_badges {
             card_h += em(30.0);
@@ -1335,6 +1526,10 @@ impl CuriaView {
         }
         card_h += em(22.0); // headline
         card_h += em(18.0) * vm.details.len() as f32;
+        card_h += em(30.0) * ab_rows as f32;
+        if vm.cta.is_some() {
+            card_h += em(38.0);
+        }
         card_h += em(12.0);
 
         card(ctx, x, *y, w, card_h);
@@ -1381,7 +1576,6 @@ impl CuriaView {
             draw_badge_pill(ctx, bx, *y + em(10.0), &vm.primary_badge);
         }
 
-        let max_text_w = (w - em(32.0)).max(em(120.0));
         let head_style = TextStyle {
             family: font::SANS.into(),
             size: type_size::SM,
@@ -1418,6 +1612,45 @@ impl CuriaView {
                 t.text_secondary(),
             );
             cur_y += em(18.0);
+        }
+
+        if !vm.ab_badges.is_empty() {
+            let mut bx = x + em(16.0);
+            let mut row_w = 0.0f32;
+            for b in &vm.ab_badges {
+                let bw = badge_width(&b.label);
+                let gap = if row_w > 0.0 { em(8.0) } else { 0.0 };
+                if row_w > 0.0 && row_w + gap + bw > max_text_w {
+                    cur_y += em(30.0);
+                    bx = x + em(16.0);
+                    row_w = 0.0;
+                } else if row_w > 0.0 {
+                    bx += gap;
+                    row_w += gap;
+                }
+                draw_badge_pill(ctx, bx, cur_y, b);
+                bx += bw;
+                row_w += bw;
+            }
+            cur_y += em(30.0);
+        }
+
+        if let Some((cta_label, action)) = vm.cta {
+            let page = self.updates.clone();
+            button(
+                ctx,
+                x + em(16.0),
+                cur_y + em(4.0),
+                cta_label,
+                Look::Primary,
+                !state.busy,
+                move || {
+                    let mut s = page.get_cloned();
+                    s.live_action = Some(action);
+                    s.status = action.status_message().into();
+                    page.set(s);
+                },
+            );
         }
 
         *y += card_h + em(14.0);
@@ -1639,7 +1872,10 @@ mod tests {
             ],
             "reloaded_services": ["frescod", "cryptad"],
             "reboot_required": false,
-            "reboot_reason": ""
+            "reboot_reason": "",
+            "ab_active_slot": "A",
+            "ab_pending_slot": "B",
+            "ab_last_failed_slot": null
         }"#;
         let st = parse_live_update_status_json(raw).unwrap();
         assert!(st.klp_enabled);
@@ -1654,6 +1890,25 @@ mod tests {
         assert_eq!(st.hotswapped_kmods[0].name, "atrium-gpu-amd");
         assert_eq!(st.reloaded_services, vec!["frescod", "cryptad"]);
         assert!(!st.reboot_required);
+        assert_eq!(st.ab_active_slot.as_deref(), Some("A"));
+        assert_eq!(st.ab_pending_slot.as_deref(), Some("B"));
+        assert_eq!(st.ab_last_failed_slot, None);
+
+        // Fallback slot parsing and invalid/oversized A/B slot rejection.
+        let fallback_raw = br#"{"schema_version":1,"klp_enabled":true,"verifier_registered":true,"require_sig":true,"klp_active":false,"active_count":0,"min_epoch":2,"reboot_required":false,"ab_active_slot":"A","ab_last_failed_slot":"B"}"#;
+        let fst = parse_live_update_status_json(fallback_raw).unwrap();
+        assert_eq!(fst.ab_active_slot.as_deref(), Some("A"));
+        assert_eq!(fst.ab_pending_slot, None);
+        assert_eq!(fst.ab_last_failed_slot.as_deref(), Some("B"));
+
+        assert!(parse_live_update_status_json(
+            br#"{"schema_version":1,"klp_enabled":true,"verifier_registered":true,"require_sig":true,"active_count":0,"min_epoch":0,"reboot_required":false,"ab_active_slot":"C"}"#
+        ).is_err());
+        let too_long_slot = format!(
+            "{{\"schema_version\":1,\"klp_enabled\":true,\"verifier_registered\":true,\"require_sig\":true,\"active_count\":0,\"min_epoch\":0,\"reboot_required\":false,\"ab_active_slot\":\"{}\"}}",
+            "A".repeat(MAX_JSON_STRING_BYTES + 1)
+        );
+        assert!(parse_live_update_status_json(too_long_slot.as_bytes()).is_err());
 
         // klpctl status --json fallback shape
         let klpctl_raw = br#"{"min_epoch":6,"active_epoch":6,"active_count":1,"transitions_ok":12,"transitions_timeout":0,"require_sig":true,"verifier_registered":true,"active_name":"tessera-vop-close-v1"}"#;

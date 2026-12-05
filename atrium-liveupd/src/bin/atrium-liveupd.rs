@@ -5,15 +5,17 @@ use std::process::ExitCode;
 
 use atrium_ksig::BootKey;
 use atrium_liveupd::ab_boot::{
-    collect_ab_status, commit_ab, rollback_ab, stage_ab, CommitAbOutcome, CommitAbRequest,
-    RollbackAbRequest, StageAbRequest, SysctlHealthChecker, TpmTier, DEFAULT_AB_STATE_PATH,
-    DEFAULT_BOOT_DIR, MAX_BUNDLE_TOTAL_BYTES,
+    collect_ab_status, commit_ab, reboot_ab, rollback_ab, stage_ab, CommitAbOutcome,
+    CommitAbRequest, RebootAbRequest, RollbackAbRequest, StageAbRequest, SysctlHealthChecker,
+    TpmTier, DEFAULT_AB_STATE_PATH, DEFAULT_BOOT_DIR, DEFAULT_TPM_DEV_PATH,
+    MAX_BUNDLE_TOTAL_BYTES,
 };
 use atrium_liveupd::collect_live_update_status;
+use atrium_liveupd::gpu_drain::GpuHotswapDrainOps;
 use atrium_liveupd::klp_driver::{DevKlpBackend, KlpCoordinator, KLP_TIMEOUT_DEFAULT_MS};
 use atrium_liveupd::kmod_hotswap::{
-    FreeBsdDrainOps, FreeBsdKmodOps, HotSwapError, HotSwapOutcome, KmodHotSwapOrchestrator,
-    KmodPolicyRegistry, SwapRequest, DEFAULT_STAGING_DIR,
+    DrainOps, FreeBsdDrainOps, FreeBsdKmodOps, HotSwapError, HotSwapOutcome,
+    KmodHotSwapOrchestrator, KmodPolicyRegistry, SwapRequest, DEFAULT_STAGING_DIR,
 };
 use atrium_liveupd::service_reload::{
     reload_service_via_socket, DEFAULT_SUPERVISOR_SOCKET_PATH, SERVICE_RELOAD_DEFAULT_TIMEOUT_MS,
@@ -35,13 +37,14 @@ fn print_usage() {
     eprintln!(
         "Usage:\n  \
          atrium-liveupd status [--json]\n  \
-         atrium-liveupd swap-kmod <name> <new.ko> <new.sig> [--boot-key <pem>] [--root-toml <toml>] [--min-epoch N] [--timeout-ms N] [--dry-run]\n  \
+         atrium-liveupd swap-kmod <name> <new.ko> <new.sig> [--boot-key <pem>] [--root-toml <toml>] [--min-epoch N] [--timeout-ms N] [--gpu-hotswap-sock <path>] [--dry-run]\n  \
          atrium-liveupd reload-service <name> [--timeout-ms N] [--socket <path>]\n  \
          atrium-liveupd apply-klp <patch.klp.ko> <patch.sig> [--boot-key <pem>] [--timeout-ms N]\n  \
          atrium-liveupd revert-klp <name> [--timeout-ms N]\n  \
          atrium-liveupd stage-ab --bundle-dir <dir> --manifest <boot.manifest> --sig <boot.manifest.sig> [--boot-key <pem>] [--root-toml <toml>] [--reason <str>] [--tpm-tier T|M|N]\n  \
          atrium-liveupd commit-ab [--boot-dir <dir>] [--bootfile <path>] [--health-cmd <path>]\n  \
          atrium-liveupd rollback-ab [--boot-dir <dir>] [--bootfile <path>]\n  \
+         atrium-liveupd reboot-ab [--tier-aware] [--dry-run] [--kexec] [--tpm-dev <path>] [--boot-dir <dir>] [--json]\n  \
          atrium-liveupd ab-status [--json] [--boot-dir <dir>] [--bootfile <path>]\n  \
          atrium-liveupd serve [--socket <path>] [--snapshot <path>]"
     );
@@ -67,6 +70,7 @@ fn main() -> ExitCode {
         "stage-ab" => cmd_stage_ab(&args[1..]),
         "commit-ab" => cmd_commit_ab(&args[1..]),
         "rollback-ab" => cmd_rollback_ab(&args[1..]),
+        "reboot-ab" => cmd_reboot_ab(&args[1..]),
         "ab-status" => cmd_ab_status(&args[1..]),
         "serve" => cmd_serve(&args[1..]),
         other => Err(format!("unknown subcommand '{other}'")),
@@ -161,14 +165,77 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
         if !status.reboot_reason.is_empty() {
             println!("reboot_reason: {}", status.reboot_reason);
         }
+        if let Some(ref s) = status.ab_active_slot {
+            println!("ab_active_slot: {s}");
+        }
+        if let Some(ref s) = status.ab_pending_slot {
+            println!("ab_pending_slot: {s}");
+        }
+        if let Some(ref s) = status.ab_last_failed_slot {
+            println!("ab_last_failed_slot: {s}");
+        }
     }
     Ok(())
+}
+
+fn execute_kmod_swap<D: DrainOps>(
+    drain_ops: D,
+    req: &SwapRequest<'_>,
+    state_path: &Path,
+    state: &mut OrchestratorState,
+) -> Result<(), String> {
+    let orch = KmodHotSwapOrchestrator::new(
+        KmodPolicyRegistry::with_defaults(),
+        FreeBsdKmodOps,
+        drain_ops,
+        PathBuf::from(DEFAULT_STAGING_DIR),
+    );
+
+    match orch.swap(req) {
+        Ok(HotSwapOutcome::DryRunVerified { module, meta, .. }) => {
+            println!(
+                "dry-run verified {module} (epoch={}, key_id={})",
+                meta.patch_epoch, meta.key_id
+            );
+            Ok(())
+        }
+        Ok(HotSwapOutcome::Swapped { module, meta, .. }) => {
+            state.record_hotswapped_kmod(HotswappedKmodStatus {
+                name: module.clone(),
+                epoch: meta.patch_epoch,
+                key_id: meta.key_id.clone(),
+                key_role: "boot".to_owned(),
+            });
+            state.save_root_only(state_path).map_err(|e| e.to_string())?;
+            refresh_snapshot(state, Path::new(DEFAULT_STATUS_SNAPSHOT_PATH));
+            println!(
+                "hot-swapped {module} (epoch={}, key_id={})",
+                meta.patch_epoch, meta.key_id
+            );
+            Ok(())
+        }
+        Err(HotSwapError::RollbackFailed {
+            reason,
+            rollback_err,
+        }) => {
+            state.mark_reboot_required(format!(
+                "kmod {} swap and rollback failed: {reason}",
+                req.module_name
+            ));
+            let _ = state.save_root_only(state_path);
+            refresh_snapshot(state, Path::new(DEFAULT_STATUS_SNAPSHOT_PATH));
+            Err(format!(
+                "CRITICAL: swap failed ({reason}) and rollback failed ({rollback_err})"
+            ))
+        }
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 fn cmd_swap_kmod(args: &[String]) -> Result<(), String> {
     if args.len() < 3 {
         return Err(
-            "usage: atrium-liveupd swap-kmod <name> <new.ko> <new.sig> [--boot-key <pem>] [--root-toml <toml>] [--min-epoch N] [--timeout-ms N] [--dry-run]".into(),
+            "usage: atrium-liveupd swap-kmod <name> <new.ko> <new.sig> [--boot-key <pem>] [--root-toml <toml>] [--min-epoch N] [--timeout-ms N] [--gpu-hotswap-sock <path>] [--dry-run]".into(),
         );
     }
     let module_name = &args[0];
@@ -179,6 +246,7 @@ fn cmd_swap_kmod(args: &[String]) -> Result<(), String> {
     let mut root_toml: Option<PathBuf> = None;
     let mut min_epoch = 0u64;
     let mut timeout_ms: Option<u32> = None;
+    let mut gpu_hotswap_sock: Option<PathBuf> = None;
     let mut dry_run = false;
 
     let mut i = 3;
@@ -205,6 +273,10 @@ fn cmd_swap_kmod(args: &[String]) -> Result<(), String> {
                 timeout_ms = Some(v);
                 i += 1;
             }
+            "--gpu-hotswap-sock" if i + 1 < args.len() => {
+                gpu_hotswap_sock = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
             "--dry-run" => dry_run = true,
             other => return Err(format!("unexpected argument '{other}'")),
         }
@@ -222,13 +294,6 @@ fn cmd_swap_kmod(args: &[String]) -> Result<(), String> {
         min_epoch = min_epoch.max(prev.epoch);
     }
 
-    let orch = KmodHotSwapOrchestrator::new(
-        KmodPolicyRegistry::with_defaults(),
-        FreeBsdKmodOps,
-        FreeBsdDrainOps,
-        PathBuf::from(DEFAULT_STAGING_DIR),
-    );
-
     let req = SwapRequest {
         module_name,
         candidate_ko_path: ko_path,
@@ -239,43 +304,11 @@ fn cmd_swap_kmod(args: &[String]) -> Result<(), String> {
         dry_run,
     };
 
-    match orch.swap(&req) {
-        Ok(HotSwapOutcome::DryRunVerified { module, meta, .. }) => {
-            println!(
-                "dry-run verified {module} (epoch={}, key_id={})",
-                meta.patch_epoch, meta.key_id
-            );
-            Ok(())
-        }
-        Ok(HotSwapOutcome::Swapped { module, meta, .. }) => {
-            state.record_hotswapped_kmod(HotswappedKmodStatus {
-                name: module.clone(),
-                epoch: meta.patch_epoch,
-                key_id: meta.key_id.clone(),
-                key_role: "boot".to_owned(),
-            });
-            state.save_root_only(state_path).map_err(|e| e.to_string())?;
-            refresh_snapshot(&state, Path::new(DEFAULT_STATUS_SNAPSHOT_PATH));
-            println!(
-                "hot-swapped {module} (epoch={}, key_id={})",
-                meta.patch_epoch, meta.key_id
-            );
-            Ok(())
-        }
-        Err(HotSwapError::RollbackFailed {
-            reason,
-            rollback_err,
-        }) => {
-            state.mark_reboot_required(format!(
-                "kmod {module_name} swap and rollback failed: {reason}"
-            ));
-            let _ = state.save_root_only(state_path);
-            refresh_snapshot(&state, Path::new(DEFAULT_STATUS_SNAPSHOT_PATH));
-            Err(format!(
-                "CRITICAL: swap failed ({reason}) and rollback failed ({rollback_err})"
-            ))
-        }
-        Err(e) => Err(e.to_string()),
+    if let Some(sock_path) = gpu_hotswap_sock {
+        let drain_ops = GpuHotswapDrainOps::new(sock_path).map_err(|e| e.to_string())?;
+        execute_kmod_swap(drain_ops, &req, state_path, &mut state)
+    } else {
+        execute_kmod_swap(FreeBsdDrainOps, &req, state_path, &mut state)
     }
 }
 
@@ -720,6 +753,72 @@ fn cmd_rollback_ab(args: &[String]) -> Result<(), String> {
             out.target_slot,
             out.previous_slot.map_or("none".to_owned(), |s| s.to_string()),
             out.reboot_required
+        );
+    }
+    Ok(())
+}
+
+fn cmd_reboot_ab(args: &[String]) -> Result<(), String> {
+    let mut tier_aware = true;
+    let mut dry_run = false;
+    let mut prefer_kexec = false;
+    let mut json = false;
+    let mut tpm_dev = PathBuf::from(DEFAULT_TPM_DEV_PATH);
+    let mut boot_dir = PathBuf::from(DEFAULT_BOOT_DIR);
+    let mut ab_state_path = PathBuf::from(DEFAULT_AB_STATE_PATH);
+    let mut state_path = PathBuf::from(DEFAULT_STATE_PATH);
+    let mut snapshot_path = PathBuf::from(DEFAULT_STATUS_SNAPSHOT_PATH);
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tier-aware" => tier_aware = true,
+            "--dry-run" => dry_run = true,
+            "--kexec" => prefer_kexec = true,
+            "--json" => json = true,
+            "--tpm-dev" if i + 1 < args.len() => {
+                tpm_dev = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--boot-dir" if i + 1 < args.len() => {
+                boot_dir = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--ab-state" if i + 1 < args.len() => {
+                ab_state_path = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--state" if i + 1 < args.len() => {
+                state_path = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--snapshot" if i + 1 < args.len() => {
+                snapshot_path = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let req = RebootAbRequest {
+        boot_dir: &boot_dir,
+        ab_state_path: &ab_state_path,
+        state_path: &state_path,
+        snapshot_path: &snapshot_path,
+        tpm_dev_path: &tpm_dev,
+        tier_aware,
+        prefer_kexec,
+        dry_run,
+    };
+    let out = reboot_ab(&req, &DevKlpBackend).map_err(|e| e.to_string())?;
+    if json {
+        let encoded = serde_json::to_string(&out).map_err(|e| e.to_string())?;
+        println!("{encoded}");
+    } else {
+        println!(
+            "reboot_mode={} tpm_present={} kernel_staged={} dry_run={} executed={}",
+            out.reboot_mode, out.tpm_present, out.kernel_staged, out.dry_run, out.executed
         );
     }
     Ok(())

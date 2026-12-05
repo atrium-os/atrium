@@ -751,3 +751,214 @@ fn live_gpu_client_session_continues_across_protocol_a_swap_with_zero_errors() {
     drop(client);
     let _ = server;
 }
+
+#[test]
+fn remote_unix_socket_protocol_a_end_to_end_with_auto_recertify() {
+    let t2 = MockRenderBackend::new(GpuVendor::Software);
+    let t3_v1_dropped = Arc::new(AtomicBool::new(false));
+    let t3_v1 = MockRenderBackend::with_drop_flag(GpuVendor::Apple, Arc::clone(&t3_v1_dropped));
+    let rb = make_router(t2.clone(), t3_v1.clone());
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let gpu_sock = dir.path().join("aqueduct-remote-e2e.sock");
+    let ctl_sock = dir.path().join("hotswap-remote-e2e.ctl");
+
+    let listener = Listener::bind(&gpu_sock, rb.clone() as Arc<dyn Backend>).unwrap();
+    let _server = thread::spawn(move || {
+        let _ = listener.accept_loop();
+    });
+    thread::sleep(Duration::from_millis(30));
+
+    let t3_v2 = MockRenderBackend::new(GpuVendor::Apple);
+    let t3_v2_factory = t3_v2.clone();
+    let ctl_handle = HotswapControlServer::bind(&ctl_sock, Arc::clone(&rb))
+        .unwrap()
+        .with_attach_factory(move || Ok(Box::new(SharedMock(t3_v2_factory.clone())) as Box<dyn Backend>))
+        .spawn()
+        .unwrap();
+
+    let conn = Connection::connect(&gpu_sock).unwrap();
+    let mut gpu_client = GpuClient::new(conn);
+    let hs = gpu_client.handshake(ClientKind::VulkanIcd).unwrap().clone();
+
+    const W: u32 = 1024;
+    const H: u32 = 1024;
+    let img_mem = gpu_client
+        .allocate_memory((W * H * 4) as u64, MemoryUsage::ImageBacking)
+        .unwrap();
+    let image = gpu_client
+        .create_image(ImageCreatePayload {
+            image_id: ResourceId(0),
+            backing_region: img_mem.region_id,
+            region_offset: 0,
+            format: 37,
+            width: W,
+            height: H,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            usage: 0x07,
+            samples: 1,
+        })
+        .unwrap();
+    let buf_mem = gpu_client
+        .allocate_memory((W * H * 4) as u64, MemoryUsage::Staging)
+        .unwrap();
+    let buffer = gpu_client
+        .create_buffer(BufferCreatePayload {
+            buffer_id: ResourceId(0),
+            backing_region: buf_mem.region_id,
+            region_offset: 0,
+            size: (W * H * 4) as u64,
+            usage: 0x01,
+        })
+        .unwrap();
+    let vs_id = gpu_client
+        .upload_shader([3u8; 32], ShaderKind::SpirV, hs.backend, spirv_alu(40))
+        .unwrap();
+    let fs_id = gpu_client
+        .upload_shader([4u8; 32], ShaderKind::SpirV, hs.backend, spirv_alu(200))
+        .unwrap();
+    let pipe = gpu_client
+        .create_pipeline(PipelineKind::Graphics, vec![vs_id, fs_id], Vec::new())
+        .unwrap();
+
+    let submit_and_check = |c: &mut GpuClient, timeline: u64, rgba: [u8; 4]| {
+        let fence = c.create_fence().unwrap();
+        let mut fb = c.frame_builder();
+        let mut brp = image.raw().to_le_bytes().to_vec();
+        brp.extend_from_slice(&rgba);
+        brp.extend_from_slice(&0u32.to_le_bytes());
+        fb.push(FrameOp::BeginRenderPass, &brp).unwrap();
+        fb.push(FrameOp::BindPipeline, &pipe.raw().to_le_bytes()).unwrap();
+        let mut draw = 3u32.to_le_bytes().to_vec();
+        draw.extend_from_slice(&1u32.to_le_bytes());
+        draw.extend_from_slice(&[0u8; 8]);
+        fb.push(FrameOp::Draw, &draw).unwrap();
+        fb.push(FrameOp::EndRenderPass, &[]).unwrap();
+        let mut cib = image.raw().to_le_bytes().to_vec();
+        cib.extend_from_slice(&buffer.raw().to_le_bytes());
+        cib.extend_from_slice(&[0u8; 8]);
+        fb.push(FrameOp::CopyImgToBuf, &cib).unwrap();
+        c.submit_frame(fence, fb, timeline).unwrap();
+        assert!(c.wait_fence(fence, 5_000_000_000).unwrap());
+        assert_eq!(c.read_buffer(buffer, 0, 4).unwrap(), rgba);
+    };
+
+    let mut t = 0u64;
+    for i in 1..=14u8 {
+        t += 1;
+        submit_and_check(&mut gpu_client, t, [i, 40, 80, 255]);
+    }
+    assert_eq!(rb.pipeline_certification(pipe), Certification::Certified);
+    assert_eq!(rb.assignment_counts(), (0, 1));
+    assert!(t3_v1.submit_count() > 0);
+    drop(t3_v1);
+
+    // Drive full Protocol A remotely over the Unix control socket:
+    // Drain -> Status(quiesced) -> DetachTier3 -> AttachTier3 -> Resume.
+    let mut ctl = HotswapClient::connect(&ctl_sock).unwrap();
+    let HotswapResponse::Ok { status } = ctl.drain().unwrap() else {
+        panic!("expected Ok drain");
+    };
+    assert!(status.drained);
+
+    let HotswapResponse::Ok { status } = ctl.status().unwrap() else {
+        panic!("expected Ok status");
+    };
+    assert!(status.quiesced);
+
+    let HotswapResponse::Ok { status } = ctl.detach_tier3().unwrap() else {
+        panic!("expected Ok detach");
+    };
+    assert!(status.detached);
+    assert!(t3_v1_dropped.load(Ordering::Acquire));
+
+    // Render continuously on Tier-2 while Tier-3 is detached.
+    for i in 20..=24u8 {
+        t += 1;
+        submit_and_check(&mut gpu_client, t, [i, 120, 180, 255]);
+    }
+
+    let HotswapResponse::Ok { status } = ctl.attach_tier3().unwrap() else {
+        panic!("expected Ok attach_tier3");
+    };
+    assert!(!status.detached);
+    assert_eq!(status.generation, 1);
+    assert_eq!(status.certified_count, 0);
+    assert_eq!(rb.pipeline_certification(pipe), Certification::Uncertified);
+
+    let HotswapResponse::Ok { status } = ctl.resume().unwrap() else {
+        panic!("expected Ok resume");
+    };
+    assert!(status.active && !status.drained && status.generation == 1);
+
+    // Post-swap frame triggers auto re-certification and migrates onto Tier-3 v2.
+    t += 1;
+    submit_and_check(&mut gpu_client, t, [91, 92, 93, 255]);
+    assert_eq!(rb.pipeline_certification(pipe), Certification::Certified);
+    assert_eq!(rb.assignment_counts(), (0, 1));
+    assert!(t3_v2.submit_count() >= 1);
+
+    let HotswapResponse::Ok { status } = ctl.status().unwrap() else {
+        panic!("expected Ok final status");
+    };
+    assert_eq!(status.certified_count, 1);
+    assert_eq!(status.generation, 1);
+
+    drop(ctl);
+    drop(gpu_client);
+    ctl_handle.shutdown();
+}
+
+#[test]
+fn attach_tier3_without_factory_and_failing_factory_return_bounded_errors() {
+    let dir = tempfile::TempDir::new().unwrap();
+
+    // Case 1: no factory configured.
+    let rb1 = make_router(
+        MockRenderBackend::new(GpuVendor::Software),
+        MockRenderBackend::new(GpuVendor::Apple),
+    );
+    let sock1 = dir.path().join("no-factory.ctl");
+    let h1 = HotswapControlServer::bind(&sock1, rb1)
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let mut c1 = HotswapClient::connect(&sock1).unwrap();
+    assert!(matches!(c1.drain().unwrap(), HotswapResponse::Ok { .. }));
+    assert!(matches!(c1.detach_tier3().unwrap(), HotswapResponse::Ok { .. }));
+    let HotswapResponse::Err { code, message } = c1.attach_tier3().unwrap() else {
+        panic!("expected Err when no factory configured");
+    };
+    assert_eq!(code, "no_attach_hook");
+    assert!(message.contains("no tier-3 factory configured"));
+    drop(c1);
+    h1.shutdown();
+
+    // Case 2: factory returns oversized (> 4 KiB) error -> bounded cleanly inside MAX_FRAME_BYTES.
+    let rb2 = make_router(
+        MockRenderBackend::new(GpuVendor::Software),
+        MockRenderBackend::new(GpuVendor::Apple),
+    );
+    let sock2 = dir.path().join("failing-factory.ctl");
+    let h2 = HotswapControlServer::bind(&sock2, rb2)
+        .unwrap()
+        .with_attach_factory(|| Err("X".repeat(MAX_FRAME_BYTES * 2)))
+        .spawn()
+        .unwrap();
+    let mut c2 = HotswapClient::connect(&sock2).unwrap();
+    assert!(matches!(c2.drain().unwrap(), HotswapResponse::Ok { .. }));
+    assert!(matches!(c2.detach_tier3().unwrap(), HotswapResponse::Ok { .. }));
+    let HotswapResponse::Err { code, message } = c2.attach_tier3().unwrap() else {
+        panic!("expected Err from failing factory");
+    };
+    assert_eq!(code, "attach_failed");
+    assert!(message.len() <= 1024);
+    let HotswapResponse::Ok { status } = c2.status().unwrap() else {
+        panic!("server must stay healthy after bounded error");
+    };
+    assert!(status.detached);
+    drop(c2);
+    h2.shutdown();
+}

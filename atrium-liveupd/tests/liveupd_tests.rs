@@ -888,6 +888,9 @@ fn status_snapshot_socket_and_hostile_json_bounds() {
         reloaded_services: vec!["atrium-frescod".into()],
         reboot_required: false,
         reboot_reason: String::new(),
+        ab_active_slot: None,
+        ab_pending_slot: None,
+        ab_last_failed_slot: None,
     };
 
     write_status_snapshot(&snap, &status).unwrap();
