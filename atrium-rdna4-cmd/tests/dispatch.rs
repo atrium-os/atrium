@@ -47,3 +47,24 @@ fn acquire_all_matches_the_linux_mem_sync_packet() {
     assert_eq!(b.dw[0], (3 << 30) | (6 << 16) | (0x58 << 8) | 2);
     assert_eq!(&b.dw[1..], &[0, 0xffff_ffff, 0x00ff_ffff, 0, 0, 0xa, 0xc3b1]);
 }
+
+#[test]
+fn dma_copy_and_fill_chunk_large_transfers() {
+    let mut b = Blob::compute();
+    let big = ((1u64 << 26) - 4) + 1024;
+    b.dma_copy(0x2_0000_0000, 0x1_0000_0000, big);
+    assert_eq!(b.dw.len(), 14);
+    assert_eq!(b.dw[0], (3 << 30) | (5 << 16) | (0x50 << 8) | 2);
+    assert_eq!(b.dw[6], ((1u32 << 26) - 4));
+    assert_eq!(b.dw[7], (3 << 30) | (5 << 16) | (0x50 << 8) | 2);
+    assert_eq!(b.dw[13], 1024);
+
+    let mut bf = Blob::compute();
+    bf.dma_fill(0x3_0000_0000, 4096, 0xdead_beef);
+    assert_eq!(bf.dw.len(), 7);
+    assert_eq!(bf.dw[0], (3 << 30) | (5 << 16) | (0x50 << 8) | 2);
+    assert_eq!(bf.dw[2], 0xdead_beef);
+    assert_eq!(bf.dw[4], 0x0000_0000);
+    assert_eq!(bf.dw[5], 3);
+    assert_eq!(bf.dw[6], 4096);
+}

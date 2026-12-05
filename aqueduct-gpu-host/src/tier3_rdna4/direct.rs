@@ -107,21 +107,45 @@ pub(crate) fn parse_push_constants(body: &[u8]) -> Result<(usize, &[u8]), String
     Ok((offset, payload))
 }
 
-/// Pack user SGPR dwords (`<= 16`) for a compiled RDNA4 compute dispatch.
-pub(crate) fn build_compute_user_sgprs(
+/// Pack descriptor table `[u64; N]` for `abi.buffers` in order.
+pub(crate) fn pack_descriptor_table(
     abi: &Abi,
     bindings: &HashMap<(u32, u32), u64>,
-    push_va: Option<u64>,
-    groups: [u32; 3],
-) -> Result<Vec<u32>, String> {
-    let mut sgprs = Vec::with_capacity(abi.user_sgprs() as usize);
+) -> Result<Vec<u8>, String> {
+    let mut table = Vec::with_capacity(abi.buffers.len() * 8);
     for &(set, binding) in &abi.buffers {
         let va = bindings
             .get(&(set, binding))
             .copied()
             .ok_or_else(|| format!("missing buffer binding ({set}, {binding})"))?;
+        table.extend_from_slice(&va.to_le_bytes());
+    }
+    Ok(table)
+}
+
+/// Pack user SGPR dwords (`<= 16`) for a compiled RDNA4 compute dispatch.
+pub(crate) fn build_compute_user_sgprs(
+    abi: &Abi,
+    bindings: &HashMap<(u32, u32), u64>,
+    desc_table_va: Option<u64>,
+    push_va: Option<u64>,
+    groups: [u32; 3],
+) -> Result<Vec<u32>, String> {
+    let mut sgprs = Vec::with_capacity(abi.user_sgprs() as usize);
+    if abi.descriptor_table {
+        let va = desc_table_va
+            .ok_or_else(|| "shader requires descriptor-table buffer pointer".to_string())?;
         sgprs.push(va as u32);
         sgprs.push((va >> 32) as u32);
+    } else {
+        for &(set, binding) in &abi.buffers {
+            let va = bindings
+                .get(&(set, binding))
+                .copied()
+                .ok_or_else(|| format!("missing buffer binding ({set}, {binding})"))?;
+            sgprs.push(va as u32);
+            sgprs.push((va >> 32) as u32);
+        }
     }
     if abi.push {
         let va = push_va.ok_or_else(|| "shader requires push constants".to_string())?;
@@ -401,6 +425,9 @@ mod hw {
     const PAGE_SIZE: u64 = 4096;
     const PUSH_RING_SLOTS: usize = 16;
     const PUSH_RING_BYTES: u64 = (PUSH_RING_SLOTS * MAX_PUSH_BYTES) as u64;
+    const DESC_SLOT_BYTES: usize = 4096;
+    const DESC_RING_SLOTS: usize = 16;
+    const DESC_RING_BYTES: u64 = (DESC_RING_SLOTS * DESC_SLOT_BYTES) as u64;
     const DEFAULT_CMD_BO_BYTES: u64 = 64 * 1024;
     const SUBMIT_DEADLINE_NS: u32 = 0;
     const WAIT_TIMEOUT_MS: u32 = 5_000;
@@ -447,6 +474,7 @@ mod hw {
         rings_bo: Option<(Bo<'static>, u64)>,
         scratch_bo: Option<(Bo<'static>, u32)>,
         push_bo: Option<(Option<MappedBo>, Bo<'static>)>,
+        desc_bo: Option<(Option<MappedBo>, Bo<'static>)>,
         cmd_bo: Option<(Option<MappedBo>, Bo<'static>, u64)>,
         next_fence: u64,
         sync: ManuallyDrop<Syncobj<'static>>,
@@ -463,6 +491,7 @@ mod hw {
             self.rings_bo = None;
             self.scratch_bo = None;
             self.push_bo = None;
+            self.desc_bo = None;
             self.cmd_bo = None;
             // SAFETY: all child `Bo<'static>` handles and their mappings have been
             // dropped above; `sync` and `vm` outlived every child BO and now drop
@@ -562,6 +591,39 @@ mod hw {
             } else {
                 bo.write(off as u64, data)
                     .map_err(|e| format!("push_bo write failed: {e}"))?;
+            }
+            Ok(base_va + off as u64)
+        }
+
+        fn ensure_desc_bo(&mut self) -> Result<u64, String> {
+            if self.desc_bo.is_none() {
+                let bo = self
+                    .vm
+                    .alloc_readonly(DESC_RING_BYTES, BO_VRAM | BO_CPU_ACCESS)
+                    .map_err(|e| format!("desc_bo alloc failed: {e}"))?;
+                let mapped = bo.mmap(true).ok();
+                // SAFETY: cleared in `DirectState::drop` before `vm`/`gpu`.
+                let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
+                self.desc_bo = Some((mapped, bo_static));
+            }
+            Ok(self.desc_bo.as_ref().expect("desc_bo initialized").1.gpu_va())
+        }
+
+        fn write_desc_slot(&mut self, slot: usize, table: &[u8]) -> Result<u64, String> {
+            if slot >= DESC_RING_SLOTS {
+                return Err("exceeded per-frame descriptor-table slot cap".into());
+            }
+            if table.len() > DESC_SLOT_BYTES {
+                return Err(format!("descriptor table {} bytes exceeds {DESC_SLOT_BYTES}", table.len()));
+            }
+            let base_va = self.ensure_desc_bo()?;
+            let off = slot * DESC_SLOT_BYTES;
+            let (mapped, bo) = self.desc_bo.as_mut().expect("desc_bo initialized");
+            if let Some(m) = mapped.as_mut() {
+                m.as_mut_slice()[off..off + table.len()].copy_from_slice(table);
+            } else {
+                bo.write(off as u64, table)
+                    .map_err(|e| format!("desc_bo write failed: {e}"))?;
             }
             Ok(base_va + off as u64)
         }
@@ -810,6 +872,7 @@ mod hw {
                 rings_bo: None,
                 scratch_bo: None,
                 push_bo: None,
+                desc_bo: None,
                 cmd_bo: None,
                 next_fence: 0,
                 sync: ManuallyDrop::new(sync_static),
@@ -947,10 +1010,11 @@ mod hw {
             let mut push_dirty = true;
             let mut push_slot: usize = 0;
             let mut last_push_va: Option<u64> = None;
+            let mut desc_slot: usize = 0;
 
             let mut blob = Blob::compute();
             blob.acquire_all();
-            let mut has_dispatches = false;
+            let mut has_work = false;
 
             while let Some((op, body)) = decoder.next().map_err(|e| e.to_string())? {
                 match op {
@@ -1017,11 +1081,12 @@ mod hw {
                             if push_dirty || last_push_va.is_none() {
                                 if push_slot >= PUSH_RING_SLOTS {
                                     // Flush accumulated dispatches before wrapping push ring.
-                                    if has_dispatches {
+                                    if has_work {
                                         blob.pad(8);
                                         st.submit_ib(&blob.dw, ENGINE_COMPUTE, false)?;
                                         blob = Blob::compute();
                                         blob.acquire_all();
+                                        has_work = false;
                                     }
                                     push_slot = 0;
                                 }
@@ -1036,8 +1101,31 @@ mod hw {
                         } else {
                             None
                         };
-                        let user_sgprs =
-                            build_compute_user_sgprs(&abi, &bindings, push_va, groups)?;
+                        let desc_table_va = if abi.descriptor_table {
+                            let table = pack_descriptor_table(&abi, &bindings)?;
+                            if desc_slot >= DESC_RING_SLOTS {
+                                if has_work {
+                                    blob.pad(8);
+                                    st.submit_ib(&blob.dw, ENGINE_COMPUTE, false)?;
+                                    blob = Blob::compute();
+                                    blob.acquire_all();
+                                    has_work = false;
+                                }
+                                desc_slot = 0;
+                            }
+                            let va = st.write_desc_slot(desc_slot, &table)?;
+                            desc_slot += 1;
+                            Some(va)
+                        } else {
+                            None
+                        };
+                        let user_sgprs = build_compute_user_sgprs(
+                            &abi,
+                            &bindings,
+                            desc_table_va,
+                            push_va,
+                            groups,
+                        )?;
                         let scratch = st.ensure_scratch(scratch_dwords)?;
                         emit_dispatch_at(
                             &mut blob,
@@ -1053,11 +1141,11 @@ mod hw {
                             },
                             [0; 3],
                         );
-                        has_dispatches = true;
+                        has_work = true;
                     }
                     FrameOp::PipelineBarrier => {
                         let _ = words_exact::<5>(body, "PipelineBarrier")?;
-                        if has_dispatches {
+                        if has_work {
                             blob.cs_partial_flush();
                             blob.acquire_all();
                         }
@@ -1065,13 +1153,6 @@ mod hw {
                     FrameOp::FillBuffer => {
                         if body.len() != 28 {
                             return Err(format!("FillBuffer length {} != 28", body.len()));
-                        }
-                        if has_dispatches {
-                            blob.pad(8);
-                            st.submit_ib(&blob.dw, ENGINE_COMPUTE, false)?;
-                            blob = Blob::compute();
-                            blob.acquire_all();
-                            has_dispatches = false;
                         }
                         let bid = ResourceId(u32::from_le_bytes([body[0], body[1], body[2], body[3]]));
                         let off = u64::from_le_bytes([
@@ -1084,7 +1165,34 @@ mod hw {
                         ]);
                         let word =
                             u32::from_le_bytes([body[24], body[25], body[26], body[27]]);
-                        st.fill_buffer_words(bid, off, sz, word)?;
+                        let dst_va_range = {
+                            let buf = st
+                                .buffers
+                                .get(&bid)
+                                .ok_or_else(|| format!("FillBuffer: unknown buffer {}", bid.raw()))?;
+                            if off > buf.logical_size || off % 4 != 0 {
+                                return Err("FillBuffer: invalid offset".into());
+                            }
+                            let end = if sz == u64::MAX {
+                                buf.logical_size
+                            } else {
+                                off.checked_add(sz)
+                                    .ok_or("FillBuffer: range overflow")?
+                                    .min(buf.logical_size)
+                            };
+                            let bytes = (end - off) & !3u64;
+                            let dst_va = buf
+                                .bo
+                                .gpu_va()
+                                .checked_add(off)
+                                .ok_or("FillBuffer VA overflow")?;
+                            (dst_va, bytes)
+                        };
+                        if dst_va_range.1 > 0 {
+                            blob.dma_fill(dst_va_range.0, dst_va_range.1, word);
+                            blob.acquire_all();
+                            has_work = true;
+                        }
                     }
                     other => {
                         return Err(format!("unsupported compute frame op {other:?}"));
@@ -1092,7 +1200,7 @@ mod hw {
                 }
             }
 
-            if has_dispatches {
+            if has_work {
                 blob.pad(8);
                 st.submit_ib(&blob.dw, ENGINE_COMPUTE, false)?;
             }
@@ -1380,7 +1488,8 @@ mod tests {
         let mut map = HashMap::new();
         map.insert((0, 0), 0x1_0000_2000);
         map.insert((0, 3), 0x2_0000_4000);
-        let sgprs = build_compute_user_sgprs(&abi, &map, Some(0x3_0000_8000), [8, 2, 1]).unwrap();
+        let sgprs =
+            build_compute_user_sgprs(&abi, &map, None, Some(0x3_0000_8000), [8, 2, 1]).unwrap();
         assert_eq!(
             sgprs,
             vec![
@@ -1395,6 +1504,28 @@ mod tests {
                 1,
             ]
         );
+
+        // Descriptor-table mode (> 8 buffers): 2 SGPRs for table + 3 for NumWorkgroups.
+        let mut f10 = f;
+        f10.buffers = (0..10).map(|b| (0, b)).collect();
+        f10.push_bytes = 0;
+        let mut abi10 = Abi::for_function(&f10);
+        abi10.num_workgroups = true;
+        assert!(abi10.descriptor_table);
+        let mut map10 = HashMap::new();
+        for b in 0..10u32 {
+            map10.insert((0, b), 0x1_0000_0000 + u64::from(b) * 0x1000);
+        }
+        let table = pack_descriptor_table(&abi10, &map10).unwrap();
+        assert_eq!(table.len(), 80);
+        assert_eq!(
+            u64::from_le_bytes(table[72..80].try_into().unwrap()),
+            0x1_0000_9000
+        );
+        let sgprs10 =
+            build_compute_user_sgprs(&abi10, &map10, Some(0x5_0000_4000), None, [4, 1, 1])
+                .unwrap();
+        assert_eq!(sgprs10, vec![0x0000_4000, 5, 4, 1, 1]);
     }
 
     #[test]

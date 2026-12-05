@@ -62,6 +62,9 @@ pub struct Abi {
     pub push: bool,
     /// Compute shader: reads `NumWorkgroups` (three user SGPRs after `push`).
     pub num_workgroups: bool,
+    /// True when buffer VAs wouldn't fit inline in 16 user SGPRs: `buffers` are
+    /// loaded at shader entry from a 64-bit descriptor table pointer (`desc_table_sgpr`).
+    pub descriptor_table: bool,
     /// Vertex shader: number of varyings written to the attribute ring.
     pub vs_params: u8,
     vertex_fetch: Option<vertex_fetch::Layout>,
@@ -77,7 +80,35 @@ impl Abi {
         };
         let num_workgroups = f.stage == Stage::Compute
             && region_uses_builtin(&f.body, atrium_gir::Builtin::NumWorkgroups);
-        Abi { stage: f.stage, buffers: f.buffers.clone(), push: f.push_bytes > 0, num_workgroups, vs_params, vertex_fetch: None }
+        let mut abi = Abi {
+            stage: f.stage,
+            buffers: f.buffers.clone(),
+            push: f.push_bytes > 0,
+            num_workgroups,
+            descriptor_table: false,
+            vs_params,
+            vertex_fetch: None,
+        };
+        abi.promote_descriptor_table_if_needed();
+        abi
+    }
+    /// Switch to descriptor-table mode whenever inline buffer VAs wouldn't fit in 16 user SGPRs.
+    pub fn promote_descriptor_table_if_needed(&mut self) {
+        if !self.buffers.is_empty() && self.user_sgprs() > 16 {
+            self.descriptor_table = true;
+        }
+    }
+    /// Number of user SGPRs consumed by buffer addresses (inline pairs, or 1 descriptor-table pointer).
+    pub fn buf_user_sgprs(&self) -> u8 {
+        if self.descriptor_table {
+            2
+        } else {
+            2 * self.buffers.len() as u8
+        }
+    }
+    /// First user SGPR of the 64-bit `[u64; N]` buffer descriptor table when `descriptor_table` is true.
+    pub fn desc_table_sgpr(&self) -> Option<u8> {
+        self.descriptor_table.then(|| self.user_base() + self.fixed_user())
     }
     /// First user SGPR.
     pub fn user_base(&self) -> u8 {
@@ -100,28 +131,28 @@ impl Abi {
     /// First SGPR of the checked vertex buffer base when packed fetch is enabled.
     /// The pair follows all other user SGPRs.
     pub fn vertex_buffer_sgpr(&self) -> Option<u8> {
-        self.vertex_fetch.map(|_| self.buffer_sgpr(self.buffers.len()) + 2 * u8::from(self.push))
+        self.vertex_fetch.map(|_| self.user_base() + self.fixed_user() + self.buf_user_sgprs() + 2 * u8::from(self.push))
     }
     /// Number of user SGPRs.
     pub fn user_sgprs(&self) -> u8 {
         self.fixed_user()
-            + 2 * self.buffers.len() as u8
+            + self.buf_user_sgprs()
             + 2 * u8::from(self.push)
             + 3 * u8::from(self.num_workgroups)
             + 2 * u8::from(self.vertex_fetch.is_some())
     }
-    /// SGPR holding the address of `buffers[i]` (first of a pair).
+    /// SGPR holding the address of `buffers[i]` (first of a pair; only meaningful when `!self.descriptor_table`).
     pub fn buffer_sgpr(&self, i: usize) -> u8 {
         self.user_base() + self.fixed_user() + 2 * i as u8
     }
     /// First user SGPR of the push-constant block address.
     pub fn push_sgpr(&self) -> Option<u8> {
-        self.push.then(|| self.buffer_sgpr(self.buffers.len()))
+        self.push.then(|| self.user_base() + self.fixed_user() + self.buf_user_sgprs())
     }
     /// First user SGPR of the 3-dword `(num_workgroups.x, .y, .z)` grid
     /// dimensions, when the compute shader reads `Builtin::NumWorkgroups`.
     pub fn num_workgroups_sgpr(&self) -> Option<u8> {
-        self.num_workgroups.then(|| self.buffer_sgpr(self.buffers.len()) + 2 * u8::from(self.push))
+        self.num_workgroups.then(|| self.user_base() + self.fixed_user() + self.buf_user_sgprs() + 2 * u8::from(self.push))
     }
     /// SGPRs the hardware fills before the shader starts (system and user
     /// SGPRs, and the fragment primitive mask); allocation starts after.
@@ -225,8 +256,8 @@ fn compile_with_abi(f: &Function, o: &Options, abi: Abi) -> Result<Binary, Error
     if f.workgroup_bytes > 64 * 1024 {
         return Err(Error::Unsupported("more than 64 KiB of workgroup memory".into()));
     }
-    if abi.buffers.len() > 8 || abi.user_sgprs() > 16 {
-        return Err(Error::Unsupported("more than 16 user SGPRs (8 buffers, or 7 plus push constants; one fewer in a vertex shader)".into()));
+    if abi.buffers.len() > 512 || abi.user_sgprs() > 16 {
+        return Err(Error::Unsupported("more than 16 user SGPRs or > 512 descriptor buffers".into()));
     }
     let u = atrium_gir::passes::uniformity::analyse(f);
     let mut is = isel::Isel::new(f, &u, &abi);

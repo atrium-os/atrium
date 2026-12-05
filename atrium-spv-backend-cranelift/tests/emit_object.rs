@@ -56,6 +56,7 @@ fn build_minimal_fragment_module() -> Module {
             output_varying_byte_offset: std::collections::HashMap::new(),
             input_varying_byte_offset: std::collections::HashMap::new(),
             frag_depth_output: None,
+            ubo_bindings: std::collections::HashMap::new(),
             varying_output_bytes: 0,
             scratch_bytes: 0,
     };

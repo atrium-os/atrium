@@ -247,3 +247,103 @@ fn num_workgroups_and_atomic_cmpxchg() {
     // Specifically, wg_final == 42 (lid 0 won LDS CAS), nwg_prod == 6 -> 42 + 6 + 100 = 148.
     assert!(words[1] == 42 + 6 + 7 || words[1] == 42 + 6 + 100, "unexpected slot1={}", words[1]);
 }
+
+#[test]
+fn builds_and_runs_ubo_matrix_times_vector_srem_and_frem() {
+    use atrium_spv_ir as s;
+    let ty_f32 = s::Type::F32;
+    let ty_vec4 = s::Type::Vec4(s::VecElement::F32);
+    let ty_mat4 = s::Type::Mat4(s::VecElement::F32);
+    let ty_ptr_ubo_mat = s::Type::Pointer(s::StorageClass::Uniform, Box::new(ty_mat4.clone()));
+    let ty_ptr_ssbo_v4 = s::Type::Pointer(s::StorageClass::StorageBuffer, Box::new(ty_vec4.clone()));
+
+    let v_ubo = s::Value { id: s::ValueId(1), ty: s::Type::Pointer(s::StorageClass::Uniform, Box::new(s::Type::Void)) };
+    let v_in = s::Value { id: s::ValueId(2), ty: s::Type::Pointer(s::StorageClass::StorageBuffer, Box::new(s::Type::Void)) };
+    let v_out = s::Value { id: s::ValueId(3), ty: s::Type::Pointer(s::StorageClass::StorageBuffer, Box::new(s::Type::Void)) };
+    let p_mat = s::Value { id: s::ValueId(4), ty: ty_ptr_ubo_mat };
+    let mat = s::Value { id: s::ValueId(5), ty: ty_mat4 };
+    let p_vec = s::Value { id: s::ValueId(6), ty: ty_ptr_ssbo_v4.clone() };
+    let vec_in = s::Value { id: s::ValueId(7), ty: ty_vec4.clone() };
+    let mv = s::Value { id: s::ValueId(8), ty: ty_vec4 };
+    let p_out_mv = s::Value { id: s::ValueId(9), ty: ty_ptr_ssbo_v4 };
+    let c_fneg7 = s::Value { id: s::ValueId(14), ty: ty_f32.clone() };
+    let c_f2 = s::Value { id: s::ValueId(15), ty: ty_f32.clone() };
+    let frem_v = s::Value { id: s::ValueId(16), ty: ty_f32.clone() };
+    let p_out_frem = s::Value { id: s::ValueId(17), ty: s::Type::Pointer(s::StorageClass::StorageBuffer, Box::new(ty_f32)) };
+
+    let mk = |result: Option<s::Value>, op: s::Op| s::Inst { result, op, source_spirv_offset: 0 };
+    let insts = vec![
+        mk(Some(p_mat.clone()), s::Op::AccessChain { base: v_ubo, byte_offset: 0 }),
+        mk(Some(mat.clone()), s::Op::Load(p_mat)),
+        mk(Some(p_vec.clone()), s::Op::AccessChain { base: v_in, byte_offset: 0 }),
+        mk(Some(vec_in.clone()), s::Op::Load(p_vec)),
+        mk(Some(mv.clone()), s::Op::MatrixTimesVector { matrix: mat, vector: vec_in }),
+        mk(Some(p_out_mv.clone()), s::Op::AccessChain { base: v_out.clone(), byte_offset: 0 }),
+        mk(None, s::Op::Store { ptr: p_out_mv, value: mv }),
+        mk(Some(c_fneg7.clone()), s::Op::ConstFloat { value: -7.5, kind: s::FloatKind::F32 }),
+        mk(Some(c_f2.clone()), s::Op::ConstFloat { value: 2.0, kind: s::FloatKind::F32 }),
+        mk(Some(frem_v.clone()), s::Op::FRem(c_fneg7, c_f2)),
+        mk(Some(p_out_frem.clone()), s::Op::AccessChain { base: v_out, byte_offset: 16 }),
+        mk(None, s::Op::Store { ptr: p_out_frem, value: frem_v }),
+        mk(None, s::Op::Return),
+    ];
+
+    let mut blocks = HashMap::new();
+    blocks.insert(s::BlockId(0), s::Block { id: s::BlockId(0), kind: s::BlockKind::Linear, insts });
+    let mut ubo_bindings = HashMap::new();
+    ubo_bindings.insert(1, (0, 0));
+    let mut ssbo_bindings = HashMap::new();
+    ssbo_bindings.insert(2, (0, 1));
+    ssbo_bindings.insert(3, (0, 2));
+    let func = s::Function {
+        name: "main".into(),
+        stage: s::ShaderStage::Compute,
+        params: vec![],
+        return_type: s::Type::Void,
+        entry_block: s::BlockId(0),
+        blocks,
+        local_size: Some((1, 1, 1)),
+        ssbo_bindings,
+        ubo_bindings,
+        workgroup_size: 0,
+        scratch_bytes: 0,
+        workgroup_var_offset: HashMap::new(),
+        output_varying_byte_offset: HashMap::new(),
+        input_varying_byte_offset: HashMap::new(),
+        frag_depth_output: None,
+        varying_output_bytes: 0,
+    };
+    let module = s::Module {
+        functions: vec![func],
+        entry_points: vec![s::EntryPoint { stage: s::ShaderStage::Compute, function_index: 0, name: "main".into() }],
+        uniforms: vec![],
+        push_constants_size: 0,
+        vertex_inputs: vec![],
+        varyings: vec![],
+    };
+
+    let mut gir = build::build(&module, 0).expect("build GIR");
+    passes::optimize(&mut gir);
+    verify::verify(&gir).expect("verify GIR");
+    assert_eq!(gir.buffers, vec![(0, 0), (0, 1), (0, 2)]);
+
+    // Column-major matrix: col0=[1,0,0,0], col1=[0,2,0,0], col2=[0,0,3,0], col3=[10,20,30,1]
+    let mat_vals: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 2.0, 0.0, 0.0,
+        0.0, 0.0, 3.0, 0.0,
+        10.0, 20.0, 30.0, 1.0,
+    ];
+    let ubo_bytes: Vec<u8> = mat_vals.iter().flat_map(|f| f.to_le_bytes()).collect();
+    let in_bytes: Vec<u8> = [2.0f32, 3.0, 4.0, 1.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+    let mut bufs: interp::Buffers = HashMap::from([
+        ((0, 0), ubo_bytes),
+        ((0, 1), in_bytes),
+        ((0, 2), vec![0u8; 24]),
+    ]);
+    interp::run(&gir, [1, 1, 1], &mut bufs).unwrap();
+    let out = &bufs[&(0, 2)];
+    let got_f = |i: usize| f32::from_le_bytes(out[i * 4..i * 4 + 4].try_into().unwrap());
+    assert_eq!((got_f(0), got_f(1), got_f(2), got_f(3)), (12.0, 26.0, 42.0, 1.0));
+    assert_eq!(got_f(4), -1.5); // -7.5 frem 2.0 == -1.5
+}

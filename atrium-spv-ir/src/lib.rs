@@ -1315,6 +1315,9 @@ pub struct Function {
     /// resolved via `Op::ImageHandle { set, binding }` which
     /// carries the binding inline.
     pub ssbo_bindings: HashMap<u32, (u32, u32)>,
+    /// Per-variable Uniform buffer bindings (`StorageClass::Uniform`):
+    /// ValueId of a Variable in this function -> `(set, binding)`.
+    pub ubo_bindings: HashMap<u32, (u32, u32)>,
     /// Total byte size of the per-workgroup scratch buffer
     /// this compute function needs, computed at frontend time
     /// from the sum of its `StorageClass::Workgroup` OpVariable

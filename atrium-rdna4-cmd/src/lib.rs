@@ -35,6 +35,8 @@ pub mod op {
     pub const EVENT_WRITE: u32 = 0x46;
     /// End-of-pipe event with a memory write.
     pub const RELEASE_MEM: u32 = 0x49;
+    /// CP DMA copy or constant fill.
+    pub const DMA_DATA: u32 = 0x50;
     /// Wait for and invalidate / write back caches.
     pub const ACQUIRE_MEM: u32 = 0x58;
 }
@@ -154,6 +156,62 @@ impl Blob {
         // CP_COHER_CNTL, CP_COHER_SIZE (lo, hi: everything), CP_COHER_BASE
         // (lo, hi), POLL_INTERVAL, GCR_CNTL.
         self.packet(op::ACQUIRE_MEM, &[0, 0xffff_ffff, 0x00ff_ffff, 0, 0, 0xa, gcr])
+    }
+
+    /// Copy `bytes` from `src_va` to `dst_va` through L2 using CP `DMA_DATA`.
+    pub fn dma_copy(&mut self, dst_va: u64, src_va: u64, mut bytes: u64) -> &mut Self {
+        const DMA_DATA_CP_SYNC: u32 = 1 << 31;
+        const DMA_DATA_SRC_SEL_L2: u32 = 3 << 29;
+        const DMA_DATA_DST_SEL_L2: u32 = 3 << 20;
+        const MAX_CHUNK: u64 = (1 << 26) - 4;
+        let ctl = DMA_DATA_CP_SYNC | DMA_DATA_SRC_SEL_L2 | DMA_DATA_DST_SEL_L2;
+        let mut src = src_va;
+        let mut dst = dst_va;
+        while bytes > 0 {
+            let chunk = bytes.min(MAX_CHUNK);
+            self.packet(
+                op::DMA_DATA,
+                &[
+                    ctl,
+                    src as u32,
+                    (src >> 32) as u32,
+                    dst as u32,
+                    (dst >> 32) as u32,
+                    chunk as u32,
+                ],
+            );
+            src += chunk;
+            dst += chunk;
+            bytes -= chunk;
+        }
+        self
+    }
+
+    /// Fill `bytes` at `dst_va` with repeated `value` using CP `DMA_DATA`.
+    pub fn dma_fill(&mut self, dst_va: u64, mut bytes: u64, value: u32) -> &mut Self {
+        const DMA_DATA_CP_SYNC: u32 = 1 << 31;
+        const DMA_DATA_SRC_SEL_DATA: u32 = 2 << 29;
+        const DMA_DATA_DST_SEL_L2: u32 = 3 << 20;
+        const MAX_CHUNK: u64 = (1 << 26) - 4;
+        let ctl = DMA_DATA_CP_SYNC | DMA_DATA_SRC_SEL_DATA | DMA_DATA_DST_SEL_L2;
+        let mut dst = dst_va;
+        while bytes > 0 {
+            let chunk = bytes.min(MAX_CHUNK);
+            self.packet(
+                op::DMA_DATA,
+                &[
+                    ctl,
+                    value,
+                    0,
+                    dst as u32,
+                    (dst >> 32) as u32,
+                    chunk as u32,
+                ],
+            );
+            dst += chunk;
+            bytes -= chunk;
+        }
+        self
     }
 
     /// Little-endian bytes.

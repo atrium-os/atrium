@@ -362,6 +362,7 @@ fn bespoke_shader_runs_two_block_branch() {
             output_varying_byte_offset: std::collections::HashMap::new(),
             input_varying_byte_offset: std::collections::HashMap::new(),
             frag_depth_output: None,
+            ubo_bindings: std::collections::HashMap::new(),
             varying_output_bytes: 0,
             scratch_bytes: 0,
         }],

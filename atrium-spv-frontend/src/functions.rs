@@ -247,6 +247,7 @@ fn translate_one(
     // mapping here so the backend can look up the binding
     // by ValueId without needing the SPIR-V Word.
     let mut ssbo_bindings: HashMap<u32, (u32, u32)> = HashMap::new();
+    let mut ubo_bindings: HashMap<u32, (u32, u32)> = HashMap::new();
     let mut workgroup_var_offset: HashMap<ValueId, u32> = HashMap::new();
     let mut output_varying_byte_offset: HashMap<ValueId, u32> = HashMap::new();
     let mut input_varying_byte_offset: HashMap<ValueId, u32> = HashMap::new();
@@ -263,6 +264,11 @@ fn translate_one(
         if iface.storage_buffer_vars.contains(spv_var_id) {
             if let Some(&(set, binding)) = iface.var_binding.get(spv_var_id) {
                 ssbo_bindings.insert(value.id.0, (set, binding));
+            }
+        }
+        if iface.uniform_buffer_vars.contains(spv_var_id) {
+            if let Some(&(set, binding)) = iface.var_binding.get(spv_var_id) {
+                ubo_bindings.insert(value.id.0, (set, binding));
             }
         }
         if let Some(&off) = iface.workgroup_var_offset.get(spv_var_id) {
@@ -298,6 +304,7 @@ fn translate_one(
         blocks,
         local_size,
         ssbo_bindings,
+        ubo_bindings,
         workgroup_size,
         workgroup_var_offset,
         output_varying_byte_offset,

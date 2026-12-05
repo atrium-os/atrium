@@ -85,6 +85,10 @@ pub struct InterfaceContext {
     /// which then misreads the SSBO pointer-param as a
     /// descriptor-table base and dereferences garbage.
     pub storage_buffer_vars: std::collections::HashSet<Word>,
+    /// Subset of `var_binding`: SPIR-V var ids whose storage
+    /// class is `StorageClass::Uniform` (UBOs, distinct from
+    /// opaque `UniformConstant` image/sampler handles).
+    pub uniform_buffer_vars: std::collections::HashSet<Word>,
     /// SPIR-V variable id → byte offset within the VS's
     /// `out_varyings` buffer for Location-decorated
     /// `Output`-storage variables.  Vars are sorted by
@@ -498,6 +502,9 @@ impl InterfaceContext {
                                 set, binding, offset: 0, ty,
                             });
                             ctx.var_binding.insert(*var_id, (set, binding));
+                            if *storage == SpvStorageClass::Uniform {
+                                ctx.uniform_buffer_vars.insert(*var_id);
+                            }
                         }
                     }
                 }

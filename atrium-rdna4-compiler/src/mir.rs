@@ -72,8 +72,8 @@ pub enum MI {
         vdst: Option<O>,
         /// 32-bit offset VGPR.
         vaddr: O,
-        /// First SGPR of the 64-bit base address.
-        saddr: u8,
+        /// First SGPR operand of the 64-bit base address.
+        saddr: O,
         /// Stored data.
         data: Option<O>,
         /// Immediate byte offset.
@@ -91,8 +91,8 @@ pub enum MI {
         name: &'static str,
         /// Destination SGPR group.
         sdst: O,
-        /// First SGPR of the 64-bit base address.
-        sbase: u8,
+        /// First SGPR operand of the 64-bit base address.
+        sbase: O,
         /// Dynamic byte offset SGPR.
         soff: Option<O>,
         /// Immediate byte offset (signed 24-bit).
@@ -236,8 +236,9 @@ impl MI {
                     r(s, false);
                 }
             }
-            MI::Smem { sdst, soff, .. } => {
+            MI::Smem { sdst, sbase, soff, .. } => {
                 r(sdst, true);
+                r(sbase, false);
                 if let Some(x) = soff {
                     r(x, false);
                 }
@@ -254,11 +255,12 @@ impl MI {
                     r(x, false);
                 }
             }
-            MI::Global { vdst, vaddr, data, .. } => {
+            MI::Global { vdst, vaddr, saddr, data, .. } => {
                 if let Some(x) = vdst {
                     r(x, true);
                 }
                 r(vaddr, false);
+                r(saddr, false);
                 if let Some(x) = data {
                     r(x, false);
                 }
@@ -325,7 +327,7 @@ impl MI {
                 v.push((dst, true, 1));
                 v.extend(src.iter_mut().map(|s| (s, false, 1)));
             }
-            MI::Global { name, vdst, vaddr, data, .. } => {
+            MI::Global { name, vdst, vaddr, saddr, data, .. } => {
                 let dw = if name.contains("ATOMIC") { 1 } else { width(name) };
                 let sw = if name.contains("CMPSWAP_B32") {
                     2
@@ -338,6 +340,7 @@ impl MI {
                     v.push((x, true, dw));
                 }
                 v.push((vaddr, false, 1));
+                v.push((saddr, false, 2));
                 if let Some(x) = data {
                     v.push((x, false, sw));
                 }
@@ -364,7 +367,7 @@ impl MI {
                     v.push((x, false, w));
                 }
             }
-            MI::Smem { name, sdst, soff, .. } => {
+            MI::Smem { name, sdst, sbase, soff, .. } => {
                 let w = match *name {
                     "S_LOAD_B32" => 1,
                     "S_LOAD_B64" => 2,
@@ -374,6 +377,7 @@ impl MI {
                     _ => 16,
                 };
                 v.push((sdst, true, w));
+                v.push((sbase, false, 2));
                 if let Some(x) = soff {
                     v.push((x, false, 1));
                 }

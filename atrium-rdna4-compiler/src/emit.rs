@@ -268,10 +268,13 @@ impl<'a> E<'a> {
                 let dregs = vdst.map(|x| self.regs(x, dw)).unwrap_or_default();
                 touch.extend(dregs.iter().copied());
                 self.wait_for(&touch);
-                self.sgpr_reads(&[*saddr as u16, *saddr as u16 + 1]);
+                let sa = self.code(*saddr) as u8;
+                debug_assert_eq!(sa % 2, 0);
+                self.wait_k(&[sa as u16, sa as u16 + 1]);
+                self.sgpr_reads(&[sa as u16, sa as u16 + 1]);
                 let mut f: Vec<(&str, u64)> = vec![
                     ("VADDR", (self.code(*vaddr) - 256) as u64),
-                    ("SADDR", *saddr as u64),
+                    ("SADDR", sa as u64),
                     ("IOFFSET", (*ioff as u32 & 0xff_ffff) as u64),
                     ("TH", *th as u64),
                     ("SCOPE", *scope as u64),
@@ -297,8 +300,10 @@ impl<'a> E<'a> {
                     _ => 16,
                 };
                 let d = self.code(*sdst);
+                let sb = self.code(*sbase);
+                debug_assert_eq!(sb % 2, 0);
                 let so = soff.map(|o| self.code(o));
-                let mut reads = vec![*sbase as u16, *sbase as u16 + 1];
+                let mut reads = vec![sb, sb + 1];
                 reads.extend(so);
                 let mut k = reads.clone();
                 k.extend(d..d + n);
@@ -310,7 +315,7 @@ impl<'a> E<'a> {
                 }
                 self.a.emit(name, "ENC_SMEM", &[
                     ("SDATA", d as u64),
-                    ("SBASE", (*sbase / 2) as u64),
+                    ("SBASE", (sb / 2) as u64),
                     ("SOFFSET", so.unwrap_or(crate::asm::NULL) as u64),
                     ("IOFFSET", (*ioff as u32 & 0xff_ffff) as u64),
                 ]);

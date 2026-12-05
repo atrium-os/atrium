@@ -21,10 +21,15 @@ path = "src/bin/main.rs"
 name = "aqueduct-shader-tool"
 path = "src/bin/shader_tool.rs"
 
+[[bin]]
+name = "rdna4-direct-gate"
+path = "src/bin/rdna4_direct_gate.rs"
+
 
 [dependencies]
 aqueduct       = { path = "../aqueduct" }
 aqueduct-gpu   = { path = "../aqueduct-gpu" }
+aqueduct-gpu-client = { path = "../aqueduct-gpu-client" }
 serde          = { version = "1", features = ["derive"] }
 postcard       = { version = "1", features = ["use-std"] }
 thiserror      = "1"

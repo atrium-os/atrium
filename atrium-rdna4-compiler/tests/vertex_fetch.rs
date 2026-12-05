@@ -219,5 +219,12 @@ fn vertex_pointer_follows_existing_buffer_and_push_arguments() {
     assert_eq!(b.abi.vertex_buffer_sgpr(), Some(14));
     assert_eq!(b.abi.user_sgprs(), 8);
     f.buffers = (0..7).map(|binding| (0, binding)).collect();
+    let b7 = vertex_fetch::compile(&f, &[PACKED_POSITION]).unwrap();
+    assert!(b7.abi.descriptor_table);
+    assert_eq!(b7.abi.desc_table_sgpr(), Some(10));
+    assert_eq!(b7.abi.push_sgpr(), Some(12));
+    assert_eq!(b7.abi.vertex_buffer_sgpr(), Some(14));
+    assert_eq!(b7.abi.user_sgprs(), 8);
+    f.buffers = (0..513).map(|binding| (0, binding)).collect();
     assert!(vertex_fetch::compile(&f, &[PACKED_POSITION]).is_err());
 }

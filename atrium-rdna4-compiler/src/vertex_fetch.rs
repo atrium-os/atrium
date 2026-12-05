@@ -97,6 +97,7 @@ pub fn compile(f: &Function, attributes: &[VertexAttribute]) -> Result<Binary, E
     }
     let mut abi = crate::Abi::for_function(f);
     abi.vertex_fetch = Some(layout);
+    abi.promote_descriptor_table_if_needed();
     crate::compile_with_abi(f, &Options::default(), abi)
 }
 

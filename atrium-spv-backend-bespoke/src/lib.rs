@@ -7805,6 +7805,7 @@ mod tests {
                 output_varying_byte_offset: HashMap::new(),
                 input_varying_byte_offset: HashMap::new(),
                 frag_depth_output: None,
+                ubo_bindings: HashMap::new(),
                 varying_output_bytes: 0,
                 scratch_bytes: 0,
             }],

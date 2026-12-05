@@ -102,3 +102,57 @@ fn atomic_compare_exchange_global_and_lds_encode_and_decode() {
     assert!(asm.contains("DS_CMPSTORE_B32"), "expected DS_CMPSTORE_B32:\n{asm}");
     assert!(asm.contains("GLOBAL_ATOMIC_CMPSWAP_B32"), "expected GLOBAL_ATOMIC_CMPSWAP_B32:\n{asm}");
 }
+
+#[test]
+fn descriptor_table_abi_supports_ten_buffers() {
+    let buffers: Vec<(u32, u32)> = (0..10).map(|b| (0, b)).collect();
+    let mut f = Function {
+        name: "ten_bufs".into(),
+        stage: Stage::Compute,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [64, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers,
+        push_bytes: 0,
+        body: vec![],
+    };
+    let z = f.new_value(Ty::I32);
+    let mut nodes = vec![Node::Inst(Inst { result: Some(z), op: Op::Const(0) })];
+    let mut acc = None;
+    for b in 0..9u32 {
+        let v = f.new_value(Ty::I32);
+        nodes.push(Node::Inst(Inst {
+            result: Some(v),
+            op: Op::Load(Space::Buffer { set: 0, binding: b }, z),
+        }));
+        acc = Some(match acc {
+            None => v,
+            Some(prev) => {
+                let s = f.new_value(Ty::I32);
+                nodes.push(Node::Inst(Inst {
+                    result: Some(s),
+                    op: Op::Bin(BinOp::IAdd, prev, v),
+                }));
+                s
+            }
+        });
+    }
+    let out_val = acc.unwrap();
+    nodes.push(Node::Inst(Inst {
+        result: None,
+        op: Op::Store(Space::Buffer { set: 0, binding: 9 }, z, out_val),
+    }));
+    nodes.push(Node::Inst(Inst { result: None, op: Op::Return }));
+    f.body = nodes;
+
+    let (bin, asm) = compile_and_check(&f);
+    assert!(bin.abi.descriptor_table, "expected descriptor_table for 10 buffers");
+    assert_eq!(bin.abi.user_sgprs(), 2);
+    assert_eq!(bin.abi.desc_table_sgpr(), Some(0));
+    assert!(asm.contains("S_LOAD_B64"), "expected S_LOAD_B64 from descriptor table:\n{asm}");
+    assert!(asm.contains("S_WAIT_KMCNT"), "expected S_WAIT_KMCNT before global access:\n{asm}");
+    assert!(asm.contains("GLOBAL_STORE_B32"), "expected GLOBAL_STORE_B32:\n{asm}");
+}

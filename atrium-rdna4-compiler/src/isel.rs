@@ -71,6 +71,8 @@ pub(crate) struct Isel<'a> {
     exp_regs: Vec<VR>,
     /// Fragment: each input's interpolated components, set at entry.
     in_regs: Vec<VR>,
+    /// Buffer VA SGPR pairs loaded from descriptor table at entry when `abi.descriptor_table` is true.
+    buf_va_regs: HashMap<usize, VR>,
 }
 
 /// `s_sendmsg` id of GS_ALLOC_REQ (GFX11+).
@@ -289,6 +291,7 @@ impl<'a> Isel<'a> {
             exports: vec![],
             exp_regs: vec![],
             in_regs: vec![],
+            buf_va_regs: HashMap::new(),
             addr_only,
             builtin_comps,
             f,
@@ -568,18 +571,46 @@ impl<'a> Isel<'a> {
         find(&self.f.body, v)
     }
 
-    fn saddr(&self, s: Space) -> Result<u8, Error> {
+    fn saddr(&self, s: Space) -> Result<O, Error> {
         match s {
-            Space::Buffer { set, binding } => self
+            Space::Buffer { set, binding } => {
+                let idx = self
+                    .abi
+                    .buffers
+                    .iter()
+                    .position(|b| *b == (set, binding))
+                    .ok_or_else(|| Error::Internal(format!("buffer ({set}, {binding}) not in the ABI")))?;
+                if self.abi.descriptor_table {
+                    self.buf_va_regs
+                        .get(&idx)
+                        .map(|&vr| O::R(vr, 0))
+                        .ok_or_else(|| Error::Internal(format!("buffer ({set}, {binding}) descriptor not preloaded")))
+                } else {
+                    Ok(O::PS(self.abi.buffer_sgpr(idx)))
+                }
+            }
+            Space::Push => self
                 .abi
-                .buffers
-                .iter()
-                .position(|b| *b == (set, binding))
-                .map(|i| self.abi.buffer_sgpr(i))
-                .ok_or_else(|| Error::Internal(format!("buffer ({set}, {binding}) not in the ABI"))),
-            Space::Push => self.abi.push_sgpr().ok_or_else(|| Error::Internal("push load without a push block".into())),
+                .push_sgpr()
+                .map(O::PS)
+                .ok_or_else(|| Error::Internal("push load without a push block".into())),
             Space::Input(_) => unsup("stage inputs (vertex attributes, varyings) come with stage 7c-2"),
             other => unsup(format!("{other:?} memory in G3")),
+        }
+    }
+
+    fn load_descriptor_table(&mut self) {
+        let Some(desc_base) = self.abi.desc_table_sgpr() else { return; };
+        for i in 0..self.abi.buffers.len() {
+            let vr = self.vreg(Class::S, 2);
+            self.mi.push(MI::Smem {
+                name: "S_LOAD_B64",
+                sdst: O::R(vr, 0),
+                sbase: O::PS(desc_base),
+                soff: None,
+                ioff: (i * 8) as i32,
+            });
+            self.buf_va_regs.insert(i, vr);
         }
     }
 
@@ -1094,7 +1125,7 @@ impl<'a> Isel<'a> {
     /// have seen in lane order). Lanes contending on one counter is the
     /// common append pattern, and per-lane atomics serialise at the L2.
     #[allow(clippy::too_many_arguments)]
-    fn wave_atomic_add(&mut self, name: &'static str, saddr: u8, vaddr: O, ioff: i32, v: ValueId, r: ValueId, used: bool) -> Result<(), Error> {
+    fn wave_atomic_add(&mut self, name: &'static str, saddr: O, vaddr: O, ioff: i32, v: ValueId, r: ValueId, used: bool) -> Result<(), Error> {
         let s = |me: &mut Self| O::R(me.vreg(Class::S, 1), 0);
         // The per-lane addend as a scalar (constant, or read from lane 0 of
         // the active lanes: it is the same in all of them).
@@ -1148,7 +1179,7 @@ impl<'a> Isel<'a> {
     /// exclusive prefix sum (in lane order) and the total; the first active
     /// lane adds the total; each lane's result is old + its prefix.
     #[allow(clippy::too_many_arguments)]
-    fn wave_atomic_add_scan(&mut self, name: &'static str, saddr: u8, vaddr: O, ioff: i32, v: ValueId, r: ValueId, used: bool) -> Result<(), Error> {
+    fn wave_atomic_add_scan(&mut self, name: &'static str, saddr: O, vaddr: O, ioff: i32, v: ValueId, r: ValueId, used: bool) -> Result<(), Error> {
         let s = |me: &mut Self| O::R(me.vreg(Class::S, 1), 0);
         let val = self.src(v, 0)?;
         let val = if let O::Imm(_) = val {
@@ -1694,6 +1725,7 @@ impl<'a> Isel<'a> {
     }
 
     pub fn run(&mut self) -> Result<(), Error> {
+        self.load_descriptor_table();
         self.ret = self.vreg(Class::S, 1);
         let r = self.ret;
         self.salu("S_MOV_B32", O::R(r, 0), vec![O::Imm(0)]);
@@ -1857,7 +1889,7 @@ impl<'a> Isel<'a> {
                     };
                     let dest = self.vreg(Class::V, width);
                     self.mi.push(MI::Global { name, vdst: Some(O::R(dest, 0)), vaddr: address,
-                        saddr, data: None, ioff, th: 0, scope: 0 });
+                        saddr: O::PS(saddr), data: None, ioff, th: 0, scope: 0 });
                     self.in_regs.push(dest);
                 }
             }
