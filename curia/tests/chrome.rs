@@ -364,6 +364,7 @@ fn populate_all_pages(v: &CuriaView) {
         p.apply(DispGot::State(Ok(DispSnapshot {
             dark: true,
             text_size: 1300,
+            dock_mode: forum_ctl::DockMode::AutoHide,
             dock_size_pct: 10,
             outputs: vec![out(0, 0), out(1, 1920)],
             modes: vec![

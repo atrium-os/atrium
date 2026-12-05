@@ -345,7 +345,7 @@ impl Compositor {
         // half the monitor is the bar; one below another counts too.
         loop {
             let under = self.windows.values()
-                .filter(|w| w.role == WmRole::Chrome && w.popup.is_none() && !w.hidden)
+                .filter(|w| w.role == WmRole::Chrome && w.popup.is_none() && !w.hidden && w.rendering)
                 .filter(|w| {
                     let (l, r) = (w.pos.0.max(b[0]), (w.pos.0 + w.size.0).min(b[0] + b[2]));
                     r - l >= b[2] / 2.0 && w.pos.1 <= top + 0.5 && w.pos.1 + w.size.1 > top + 0.5
@@ -357,11 +357,26 @@ impl Compositor {
             }
             top = under;
         }
-        let cut = top - b[1];
-        if cut <= 0.0 || cut >= b[3] {
+        // Also keep untrusted app pop-ups above any visible, rendering
+        // bottom-edge Chrome surface (such as the floating dock overlay).
+        let mut bottom = b[1] + b[3];
+        let dock_top = self.windows.values()
+            .filter(|w| w.role == WmRole::Chrome && w.popup.is_none() && !w.hidden && w.rendering && w.size.1 > 0.0)
+            .filter(|w| {
+                let (l, r) = (w.pos.0.max(b[0]), (w.pos.0 + w.size.0).min(b[0] + b[2]));
+                r > l && w.pos.1 > top + 0.5 && w.pos.1 + w.size.1 >= b[1] + b[3] - 64.0
+            })
+            .map(|w| w.pos.1)
+            .fold(bottom, f32::min);
+        if dock_top - top >= b[3] / 2.0 {
+            bottom = dock_top;
+        }
+        let cut = (top - b[1]).max(0.0);
+        let h = bottom - (b[1] + cut);
+        if cut >= b[3] || h <= 0.0 {
             return Some(b);
         }
-        Some([b[0], b[1] + cut, b[2], b[3] - cut])
+        Some([b[0], b[1] + cut, b[2], h])
     }
 
     /// Put every open pop-up where it hangs, above everything but the
@@ -379,6 +394,8 @@ impl Compositor {
             .map(|(&id, _)| (self.popup_depth(id), id))
             .collect();
         if open.is_empty() {
+            self.layer_chrome();
+            self.layer_notifications();
             return;
         }
         open.sort();
@@ -756,5 +773,31 @@ mod tests {
         c.grant_popup(9, bar, anchor, popup_side::BELOW, 0, (300, 400), [3; 16]).unwrap();
         c.popup_grants[0].at -= std::time::Duration::from_millis(fresco_protocol::POPUP_GRANT_TTL_MS + 1);
         assert_eq!(c.claim_popup(5, [3; 16], (300, 400)), Err(PopupRefused::UnknownWindow));
+    }
+
+    #[test]
+    fn untrusted_popup_clamps_above_visible_bottom_chrome_dock_and_not_when_hidden() {
+        let (mut c, _rx) = comp();
+        c.popup_bounds = vec![[0.0, 0.0, 1280.0, 720.0]];
+        c.popup_top = 0.0;
+        let dock = c.create(9, (340, 62));
+        {
+            let w = c.windows.get_mut(&dock).unwrap();
+            w.role = WmRole::Chrome;
+            w.pos = (470.0, 647.0);
+        }
+        let app = c.create(3, (1280, 682));
+        c.windows.get_mut(&app).unwrap().pos = (0.0, 38.0);
+        c.set_focus_no_raise(Some(app));
+
+        // While the dock overlay is visible & rendering, an app pop-up near the
+        // bottom stays above `y = 647`.
+        let p = c.open_popup(3, app, [500.0, 560.0, 80.0, 20.0], popup_side::BELOW, 0, (200, 200), true).unwrap();
+        assert!(c.windows[&p].pos.1 + c.windows[&p].size.1 <= 647.0, "clamped above visible dock: pos={:?} size={:?}", c.windows[&p].pos, c.windows[&p].size);
+
+        // Once Intellihide gates the dock (`rendering = false`), the full bottom is available.
+        c.windows.get_mut(&dock).unwrap().rendering = false;
+        let b = c.bounds_at(540.0, 570.0, false).unwrap();
+        assert_eq!(b, [0.0, 0.0, 1280.0, 720.0]);
     }
 }

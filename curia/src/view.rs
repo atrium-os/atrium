@@ -1411,8 +1411,8 @@ impl CuriaView {
                 text(ctx, pad, y + em(15.0), l, type_size::SM, Weight::Medium, ctx.theme.text_secondary());
             };
 
-            // Appearance, Text Size & Dock Size elevated card.
-            let gen_h = em(148.0);
+            // Appearance, Text Size, Dock & Dock Size elevated card.
+            let gen_h = em(192.0);
             card(ctx, 0.0, y, pw, gen_h);
             let ry = y + em(14.0);
             label(ctx, ry, "Appearance");
@@ -1442,7 +1442,28 @@ impl CuriaView {
                 });
             }
             let ry3 = ry2 + em(44.0);
-            label(ctx, ry3, "Dock size");
+            label(ctx, ry3, "Dock");
+            {
+                let pg = self.disp.clone();
+                let cur = match s.dock_mode {
+                    forum_ctl::DockMode::AutoHide => 0,
+                    forum_ctl::DockMode::Always => 1,
+                };
+                segmented_row(
+                    ctx,
+                    lx,
+                    ry3,
+                    avail_w,
+                    vec!["Auto-hide".into(), "Always visible".into()],
+                    cur,
+                    move |idx| {
+                        let mode = if idx == 1 { forum_ctl::DockMode::Always } else { forum_ctl::DockMode::AutoHide };
+                        with_disp(&pg, |p| p.set_dock_mode(mode));
+                    },
+                );
+            }
+            let ry4 = ry3 + em(44.0);
+            label(ctx, ry4, "Dock size");
             {
                 let pcts = forum_ctl::DOCK_SIZE_PERCENTS;
                 let labels: Vec<String> = pcts
@@ -1462,7 +1483,7 @@ impl CuriaView {
                 };
                 let cur = pcts.iter().position(|&p| p == cur_pct).unwrap_or(1);
                 let pg = self.disp.clone();
-                segmented_row(ctx, lx, ry3, avail_w, labels, cur, move |idx| {
+                segmented_row(ctx, lx, ry4, avail_w, labels, cur, move |idx| {
                     if let Some(&pct) = pcts.get(idx) {
                         with_disp(&pg, |p| p.set_dock_size(pct));
                     }
@@ -2739,12 +2760,12 @@ mod tests {
         with_disp(&v.disp, |p| p.apply(Got::State(Err("forum-wm is not answering".into()))));
         assert!(texts(&v).iter().any(|s| s == "forum-wm is not answering; trying again"));
         let o = |n: u32, x: i32| WmOutput { output: n, identity: 9 + n as u64, rect: WmRect { x, y: 0, w: 1920, h: 1080 }, refresh_mhz: 60000, present: true, scale_milli: 1000, auto_scale_milli: 1000, ui_size_milli: 1000, ui_size_set: false, internal: false, mirror_of: 0, width_mm: 0, height_mm: 0, flapping: false };
-        with_disp(&v.disp, |p| p.apply(Got::State(Ok(Snapshot { dark: true, text_size: 1300, dock_size_pct: 12, outputs: vec![o(0, 0), o(1, 1920)], modes: vec![WmDisplayMode { width: 1920, height: 1080, refresh_mhz: 60000, preferred: true }], current: 0 }))));
+        with_disp(&v.disp, |p| p.apply(Got::State(Ok(Snapshot { dark: true, text_size: 1300, dock_mode: forum_ctl::DockMode::AutoHide, dock_size_pct: 12, outputs: vec![o(0, 0), o(1, 1920)], modes: vec![WmDisplayMode { width: 1920, height: 1080, refresh_mhz: 60000, preferred: true }], current: 0 }))));
         with_disp(&v.disp, DispPage::toggle_modes);
         let all = texts(&v);
         let (tree, _) = pergola::view::render(&v, Semantic::LIGHT);
         assert!(tree.iter().any(|(_, n)| matches!(n, Node::Scroll { .. })), "the settings scroll");
-        for want in ["Display", "Appearance", "Light", "Dark", "Text size", "130%", "Dock size", "Small (8%)", "Default (10%)", "Large (12%)", "XL (15%)", "Display 1", "Display 2", "UI size", "Smaller", "Default", "150%", "Resolution", "1920 × 1080 · 60 Hz", "1920 × 1080 · 60 Hz (native)", "Place", "Right of", "Mirror Display 1"] {
+        for want in ["Display", "Appearance", "Light", "Dark", "Text size", "130%", "Dock", "Auto-hide", "Always visible", "Dock size", "Small (8%)", "Default (10%)", "Large (12%)", "XL (15%)", "Display 1", "Display 2", "UI size", "Smaller", "Default", "150%", "Resolution", "1920 × 1080 · 60 Hz", "1920 × 1080 · 60 Hz (native)", "Place", "Right of", "Mirror Display 1"] {
             assert!(all.iter().any(|s| s == want), "{want} missing from {all:?}");
         }
     }

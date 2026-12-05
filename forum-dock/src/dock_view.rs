@@ -165,13 +165,175 @@ fn item_w(i: &Item, m: DockMetrics) -> f32 {
     }
 }
 
-/// The panel's rect for `items` on a `w` x `h` window at `dock_size_pct`.
-pub fn panel(items: &[Item], w: f32, h: f32, dock_size_pct: u32) -> Rect {
-    let m = metrics(h, dock_size_pct);
+/// Floating panel size `(width_pt, height_pt, margin_pt)` for `items` on a
+/// display of height `screen_h` at `dock_size_pct`.
+pub fn panel_size(items: &[Item], screen_h: f32, dock_size_pct: u32) -> (f32, f32, f32) {
+    let m = metrics(screen_h, dock_size_pct);
     let inner: f32 = items.iter().map(|i| item_w(i, m)).sum::<f32>() + m.gap * (items.len().saturating_sub(1)) as f32;
     let pw = m.pad * 2.0 + inner;
     let ph = m.pad * 2.0 + m.tile;
-    Rect::new((w - pw) / 2.0, h - ph - m.margin, pw, ph)
+    (pw, ph, m.margin)
+}
+
+/// The panel's rect for `items` on a `w` x `h` window at `dock_size_pct`.
+pub fn panel(items: &[Item], w: f32, h: f32, dock_size_pct: u32) -> Rect {
+    let (pw, ph, margin) = panel_size(items, h, dock_size_pct);
+    Rect::new((w - pw) / 2.0, h - ph - margin, pw, ph)
+}
+
+fn render_dock_panel(
+    ctx: &mut Ctx,
+    s: &DockState,
+    items: &[Item],
+    m: DockMetrics,
+    p: Rect,
+    actions: &Rc<RefCell<Vec<DockAction>>>,
+) {
+    let t = ctx.theme;
+    let push_act = |a: DockAction| {
+        let q = actions.clone();
+        move || q.borrow_mut().push(a.clone())
+    };
+    // Floating dock container: 1 px border_default + bg_elevated fill (§5).
+    ctx.add(Node::Rect { rect: p, fill: t.border_default(), radius: radius::LG });
+    ctx.add(Node::Rect {
+        rect: Rect::new(
+            p.x() + stroke::DEFAULT,
+            p.y() + stroke::DEFAULT,
+            (p.w() - 2.0 * stroke::DEFAULT).max(0.0),
+            (p.h() - 2.0 * stroke::DEFAULT).max(0.0),
+        ),
+        fill: t.bg_elevated(),
+        radius: (radius::LG - stroke::DEFAULT).max(0.0),
+    });
+
+    let tile = m.tile;
+    let gs = em(m.glyph_pt);
+    let mut x = p.x() + m.pad;
+    let y = p.y() + m.pad;
+    for (k, it) in items.iter().enumerate() {
+        match it {
+            Item::Divider => {
+                ctx.add(Node::Rect {
+                    rect: Rect::new(x, y + (tile * 0.16).round(), stroke::DEFAULT, tile - (tile * 0.32).round()),
+                    fill: t.border_default(),
+                    radius: 0.0,
+                });
+            }
+            Item::Apps => {
+                ctx.key(10);
+                let r = Rect::new(x, y, tile, tile);
+                let id = ctx.push(Node::Rect { rect: r, fill: Color::TRANSPARENT, radius: radius::TILE });
+                let base = if s.apps_open { t.accent_fill() } else { t.bg_surface() };
+                let fill = if ctx.is_pressed(id) {
+                    t.state_pressed().over(base)
+                } else if ctx.is_hovered(id) {
+                    t.state_hover().over(base)
+                } else {
+                    base
+                };
+                let ink = if s.apps_open { t.text_on_accent() } else { t.text_primary() };
+                if !s.apps_open {
+                    ctx.add(Node::Rect { rect: r, fill: t.border_default(), radius: radius::TILE });
+                    ctx.add(Node::Rect {
+                        rect: Rect::new(r.x() + stroke::DEFAULT, r.y() + stroke::DEFAULT, tile - 2.0 * stroke::DEFAULT, tile - 2.0 * stroke::DEFAULT),
+                        fill,
+                        radius: (radius::TILE - stroke::DEFAULT).max(0.0),
+                    });
+                } else if let Some(Node::Rect { fill: f, .. }) = ctx.tree.get_mut(id) {
+                    *f = fill;
+                }
+                Glyph::new(phosphor::SQUARES_FOUR)
+                    .size(m.glyph_pt)
+                    .color(ink)
+                    .at(x + (tile - gs) / 2.0, y + (tile - gs) / 2.0)
+                    .emit(ctx);
+                ctx.on_click(id, push_act(DockAction::ToggleApps));
+                ctx.tooltip(id, "Applications (Super+A)");
+                ctx.pop();
+            }
+            Item::App { app, running, persona } => {
+                ctx.key(100 + k as u64);
+                let r = Rect::new(x, y, tile, tile);
+                let id = ctx.push(Node::Rect { rect: r, fill: Color::TRANSPARENT, radius: radius::TILE });
+                let hovered = ctx.is_hovered(id);
+                let pressed = ctx.is_pressed(id);
+                let plate = if pressed {
+                    t.state_pressed().over(t.bg_surface())
+                } else if hovered {
+                    t.state_hover().over(t.bg_surface())
+                } else {
+                    t.bg_surface()
+                };
+                draw_icon_sized(ctx, app, x, y, tile, m.glyph_pt, plate, t.text_primary());
+                if app.vector.is_some() || matches!(crate::icons::for_app(&app.id, &app.name, app.icon.as_deref()), crate::icons::AppIcon::Letter(..)) {
+                    if pressed {
+                        ctx.add(Node::Rect { rect: r, fill: t.state_pressed(), radius: radius::TILE });
+                    } else if hovered {
+                        ctx.add(Node::Rect { rect: r, fill: t.state_hover(), radius: radius::TILE });
+                    }
+                }
+                match persona {
+                    None => {
+                        ctx.on_click(id, push_act(DockAction::Launch(app.id.clone())));
+                        ctx.tooltip(id, app.name.clone());
+                    }
+                    Some(i) => {
+                        ctx.on_click(id, push_act(DockAction::LaunchIn(app.id.clone(), i.persona.clone())));
+                        ctx.tooltip(id, format!("{} \u{00b7} {}", app.name, fresco_protocol::persona::label(&i.persona)));
+                    }
+                }
+                ctx.pop();
+                if let Some(i) = persona {
+                    let fill = i.colour.as_deref().and_then(persona_view::colour).unwrap_or_else(persona_view::unknown_colour);
+                    persona_view::badge(ctx, x + tile + em(4.0), y - em(4.0), em(18.0), &i.persona, fill);
+                }
+                if *running {
+                    let d = em(4.0);
+                    let dy = (m.pad - d - stroke::DEFAULT).max(2.0) * 0.5;
+                    ctx.add(Node::Rect {
+                        rect: Rect::new(x + (tile - d) / 2.0, y + tile + dy, d, d),
+                        fill: t.accent_mark(),
+                        radius: radius::PILL,
+                    });
+                }
+            }
+        }
+        x += item_w(it, m) + m.gap;
+    }
+}
+
+pub struct WallpaperView {
+    pub size: Mutable<(f32, f32)>,
+}
+
+impl View for WallpaperView {
+    fn render(&self, ctx: &mut Ctx) {
+        let (w, h) = self.size.get();
+        let _wp = ctx.push(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: Color::TRANSPARENT, radius: 0.0 });
+        draw_wallpaper(ctx, w, h);
+        ctx.pop();
+    }
+}
+
+pub struct DockOverlayView {
+    pub state: Mutable<DockState>,
+    pub screen_size: Mutable<(f32, f32)>,
+    pub actions: Rc<RefCell<Vec<DockAction>>>,
+}
+
+impl View for DockOverlayView {
+    fn render(&self, ctx: &mut Ctx) {
+        let (_sw, sh) = self.screen_size.get();
+        let s = self.state.get_cloned();
+        let items = s.items();
+        let m = metrics(sh, s.dock_size_pct);
+        let (pw, ph, _) = panel_size(&items, sh, s.dock_size_pct);
+        let root = ctx.push(Node::Rect { rect: Rect::new(0.0, 0.0, pw, ph), fill: Color::TRANSPARENT, radius: 0.0 });
+        render_dock_panel(ctx, &s, &items, m, Rect::new(0.0, 0.0, pw, ph), &self.actions);
+        let _ = root;
+        ctx.pop();
+    }
 }
 
 pub struct DockView {
@@ -180,16 +342,8 @@ pub struct DockView {
     pub actions: Rc<RefCell<Vec<DockAction>>>,
 }
 
-impl DockView {
-    fn act(&self, a: DockAction) -> impl Fn() + 'static {
-        let q = self.actions.clone();
-        move || q.borrow_mut().push(a.clone())
-    }
-}
-
 impl View for DockView {
     fn render(&self, ctx: &mut Ctx) {
-        let t = ctx.theme;
         let (w, h) = self.size.get();
         let s = self.state.get_cloned();
 
@@ -200,113 +354,7 @@ impl View for DockView {
         let items = s.items();
         let m = metrics(h, s.dock_size_pct);
         let p = panel(&items, w, h, s.dock_size_pct);
-        // Floating dock container: 1 px border_default + bg_elevated fill (§5).
-        ctx.add(Node::Rect { rect: p, fill: t.border_default(), radius: radius::LG });
-        ctx.add(Node::Rect {
-            rect: Rect::new(
-                p.x() + stroke::DEFAULT,
-                p.y() + stroke::DEFAULT,
-                (p.w() - 2.0 * stroke::DEFAULT).max(0.0),
-                (p.h() - 2.0 * stroke::DEFAULT).max(0.0),
-            ),
-            fill: t.bg_elevated(),
-            radius: (radius::LG - stroke::DEFAULT).max(0.0),
-        });
-
-        let tile = m.tile;
-        let gs = em(m.glyph_pt);
-        let mut x = p.x() + m.pad;
-        let y = p.y() + m.pad;
-        for (k, it) in items.iter().enumerate() {
-            match it {
-                Item::Divider => {
-                    ctx.add(Node::Rect {
-                        rect: Rect::new(x, y + (tile * 0.16).round(), stroke::DEFAULT, tile - (tile * 0.32).round()),
-                        fill: t.border_default(),
-                        radius: 0.0,
-                    });
-                }
-                Item::Apps => {
-                    ctx.key(10);
-                    let r = Rect::new(x, y, tile, tile);
-                    let id = ctx.push(Node::Rect { rect: r, fill: Color::TRANSPARENT, radius: radius::TILE });
-                    let base = if s.apps_open { t.accent_fill() } else { t.bg_surface() };
-                    let fill = if ctx.is_pressed(id) {
-                        t.state_pressed().over(base)
-                    } else if ctx.is_hovered(id) {
-                        t.state_hover().over(base)
-                    } else {
-                        base
-                    };
-                    let ink = if s.apps_open { t.text_on_accent() } else { t.text_primary() };
-                    if !s.apps_open {
-                        ctx.add(Node::Rect { rect: r, fill: t.border_default(), radius: radius::TILE });
-                        ctx.add(Node::Rect {
-                            rect: Rect::new(r.x() + stroke::DEFAULT, r.y() + stroke::DEFAULT, tile - 2.0 * stroke::DEFAULT, tile - 2.0 * stroke::DEFAULT),
-                            fill,
-                            radius: (radius::TILE - stroke::DEFAULT).max(0.0),
-                        });
-                    } else if let Some(Node::Rect { fill: f, .. }) = ctx.tree.get_mut(id) {
-                        *f = fill;
-                    }
-                    Glyph::new(phosphor::SQUARES_FOUR)
-                        .size(m.glyph_pt)
-                        .color(ink)
-                        .at(x + (tile - gs) / 2.0, y + (tile - gs) / 2.0)
-                        .emit(ctx);
-                    ctx.on_click(id, self.act(DockAction::ToggleApps));
-                    ctx.tooltip(id, "Applications (Super+A)");
-                    ctx.pop();
-                }
-                Item::App { app, running, persona } => {
-                    ctx.key(100 + k as u64);
-                    let r = Rect::new(x, y, tile, tile);
-                    let id = ctx.push(Node::Rect { rect: r, fill: Color::TRANSPARENT, radius: radius::TILE });
-                    let hovered = ctx.is_hovered(id);
-                    let pressed = ctx.is_pressed(id);
-                    let plate = if pressed {
-                        t.state_pressed().over(t.bg_surface())
-                    } else if hovered {
-                        t.state_hover().over(t.bg_surface())
-                    } else {
-                        t.bg_surface()
-                    };
-                    draw_icon_sized(ctx, app, x, y, tile, m.glyph_pt, plate, t.text_primary());
-                    if app.vector.is_some() || matches!(crate::icons::for_app(&app.id, &app.name, app.icon.as_deref()), crate::icons::AppIcon::Letter(..)) {
-                        if pressed {
-                            ctx.add(Node::Rect { rect: r, fill: t.state_pressed(), radius: radius::TILE });
-                        } else if hovered {
-                            ctx.add(Node::Rect { rect: r, fill: t.state_hover(), radius: radius::TILE });
-                        }
-                    }
-                    match persona {
-                        None => {
-                            ctx.on_click(id, self.act(DockAction::Launch(app.id.clone())));
-                            ctx.tooltip(id, app.name.clone());
-                        }
-                        Some(i) => {
-                            ctx.on_click(id, self.act(DockAction::LaunchIn(app.id.clone(), i.persona.clone())));
-                            ctx.tooltip(id, format!("{} \u{00b7} {}", app.name, fresco_protocol::persona::label(&i.persona)));
-                        }
-                    }
-                    ctx.pop();
-                    if let Some(i) = persona {
-                        let fill = i.colour.as_deref().and_then(persona_view::colour).unwrap_or_else(persona_view::unknown_colour);
-                        persona_view::badge(ctx, x + tile + em(4.0), y - em(4.0), em(18.0), &i.persona, fill);
-                    }
-                    if *running {
-                        let d = em(4.0);
-                        let dy = (m.pad - d - stroke::DEFAULT).max(2.0) * 0.5;
-                        ctx.add(Node::Rect {
-                            rect: Rect::new(x + (tile - d) / 2.0, y + tile + dy, d, d),
-                            fill: t.accent_mark(),
-                            radius: radius::PILL,
-                        });
-                    }
-                }
-            }
-            x += item_w(it, m) + m.gap;
-        }
+        render_dock_panel(ctx, &s, &items, m, p, &self.actions);
         let _ = wp;
         ctx.pop();
     }
@@ -423,6 +471,15 @@ mod tests {
             assert!(tree.iter().any(|(_, n)| matches!(n, Node::Rect { fill, .. } if *fill == theme.bg_elevated())));
             assert!(tree.iter().any(|(_, n)| matches!(n, Node::Rect { fill, radius, .. } if *fill == theme.accent_mark() && *radius == radius::PILL)));
             assert!(tree.iter().any(|(_, n)| matches!(n, Node::Rect { radius, .. } if *radius == radius::TILE)));
+
+            let ov = DockOverlayView {
+                state: Mutable::new(s.clone()),
+                screen_size: Mutable::new((1280.0, 720.0)),
+                actions: Default::default(),
+            };
+            let (ov_tree, _) = pergola::view::render(&ov, theme);
+            assert!(ov_tree.iter().any(|(_, n)| matches!(n, Node::Rect { fill, radius, .. } if *fill == theme.bg_elevated() && *radius == (radius::LG - stroke::DEFAULT).max(0.0))));
+            assert!(ov_tree.iter().any(|(_, n)| matches!(n, Node::Rect { radius, .. } if *radius == radius::TILE)));
         }
     }
 }

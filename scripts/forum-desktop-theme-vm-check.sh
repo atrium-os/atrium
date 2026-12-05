@@ -56,7 +56,7 @@ if [ ! -x "$LLVM_STRIP" ]; then
     LLVM_STRIP="$(command -v llvm-strip 2>/dev/null || true)"
 fi
 
-gate_begin forum-desktop-theme-vm-check 9
+gate_begin forum-desktop-theme-vm-check 10
 
 [ -n "$VAAHANA_BIN" ] && [ -x "$VAAHANA_BIN" ] \
     || gate_abort "VAAHANA_BIN missing or not executable: $VAAHANA_BIN"
@@ -179,6 +179,7 @@ ROOT_PROMPT_RX = rb"(?:root@[^\r\n]*#|\r?\n# )"
 EXPECTED_CHECKS = (
     "host_stage_binaries",
     "guest_desktop_light_shot",
+    "guest_desktop_dock_reveal_shot",
     "guest_desktop_dark_shot",
     "guest_desktop_dock_xl_shot",
     "guest_desktop_app_menu_shot",
@@ -343,11 +344,11 @@ def analyze_rgba(pw, ph, rgba):
     }
 
 
-def region_diff_pixels(rgba_a, rgba_b, pw, y_start, y_end):
+def rect_diff_pixels(rgba_a, rgba_b, pw, x_start, x_end, y_start, y_end):
     diff = 0
     for y in range(y_start, y_end):
         row = y * pw * 4
-        for x in range(pw):
+        for x in range(x_start, x_end):
             o = row + x * 4
             if (
                 abs(rgba_a[o] - rgba_b[o]) > 8
@@ -356,6 +357,10 @@ def region_diff_pixels(rgba_a, rgba_b, pw, y_start, y_end):
             ):
                 diff += 1
     return diff
+
+
+def region_diff_pixels(rgba_a, rgba_b, pw, y_start, y_end):
+    return rect_diff_pixels(rgba_a, rgba_b, pw, 0, pw, y_start, y_end)
 
 
 class SerialReader:
@@ -611,7 +616,9 @@ try:
                 f"done; "
                 f"APP_STATE=$(env {ENV} /usr/local/bin/forum-ctl appearance 2>&1 || true); "
                 f"DOCK_STATE=$(env {ENV} /usr/local/bin/forum-ctl dock-size 2>&1 || true); "
-                f"printf 'LIGHT_APP=%s\\nLIGHT_DOCK=%s\\n' \"$APP_STATE\" \"$DOCK_STATE\"; "
+                f"DOCK_MODE=$(env {ENV} /usr/local/bin/forum-ctl dock-mode 2>&1 || true); "
+                f"SURF_LIGHT=$(env {ENV} /usr/local/bin/forum-ctl surfaces 2>/dev/null || true); "
+                f"printf 'LIGHT_APP=%s\\nLIGHT_DOCK=%s\\nLIGHT_MODE=%s\\n__SURF_LIGHT__\\n%s\\n__SURF_LIGHT_END__\\n' \"$APP_STATE\" \"$DOCK_STATE\" \"$DOCK_MODE\" \"$SURF_LIGHT\"; "
                 f"if [ -n \"$s\" ] && [ -s \"$s\" ]; then "
                 f"  cp \"$s\" {RUN}/desktop-light.png; "
                 f"  printf '__PNG_BEGIN__\\n'; b64encode {RUN}/desktop-light.png dummy | sed '1d;$d'; printf '\\n__PNG_END__\\n'; "
@@ -627,6 +634,7 @@ try:
             c2_note = "desktop light shot failed"
             m_app = re.search(r"^LIGHT_APP=(.+)\r?$", c2_out, re.M)
             m_dock = re.search(r"^LIGHT_DOCK=(.+)\r?$", c2_out, re.M)
+            m_mode = re.search(r"^LIGHT_MODE=(.+)\r?$", c2_out, re.M)
             if light_png:
                 light_path = os.path.join(EVIDENCE_DIR, "desktop-light.png")
                 with open(light_path, "wb") as pf:
@@ -636,8 +644,9 @@ try:
                 light_stats = analyze_rgba(pw, ph, light_rgba)
                 app_ok = bool(m_app and "light" in m_app.group(1))
                 dock_ok = bool(m_dock and "dock 10%" in m_dock.group(1))
+                mode_ok = bool(m_mode and "dock auto" in m_mode.group(1))
                 clicked_ok = bool(re.search(r"^CLICKED=\d+,\d+\r?$", c2_out, re.M))
-                unified_y_ok = bool(re.search(r"Document\s+\S+\s+\d+x\d+\+-?\d+\+38\b", c2_out))
+                unified_y_ok = bool(re.search(r"Document\s+\S+\s+1280x682\+-?\d+\+38\b", c2_out))
                 px_ok = (
                     light_stats["n_colors_64"] >= 16
                     and light_stats["capsule_luma"] < 45.0
@@ -645,22 +654,82 @@ try:
                     and light_stats["mean_luma"] > 140.0
                     and light_stats["teal_1px"] >= 50
                 )
-                if app_ok and dock_ok and clicked_ok and unified_y_ok and px_ok:
+                if app_ok and dock_ok and mode_ok and clicked_ok and unified_y_ok and px_ok:
                     c2_ok = True
                     c2_note = (
-                        f"1280x720 unified y=38 light luma={light_stats['mean_luma']:.1f} "
+                        f"1280x720 unified y=38 h=682 (auto-hide +73px) light luma={light_stats['mean_luma']:.1f} "
                         f"capsule_luma={light_stats['capsule_luma']:.1f} bar_side={light_stats['bar_side_luma']:.1f} "
-                        f"teal_px={light_stats['teal_1px']} dock='10%' -> {light_path}"
+                        f"teal_px={light_stats['teal_1px']} -> {light_path}"
                     )
                 else:
                     c2_note = (
                         f"checks app_ok={app_ok}({m_app.group(1) if m_app else '?'}) "
                         f"dock_ok={dock_ok}({m_dock.group(1) if m_dock else '?'}) "
-                        f"clicked={clicked_ok} unified_y={unified_y_ok} stats={light_stats}"
+                        f"mode_ok={mode_ok}({m_mode.group(1) if m_mode else '?'}) "
+                        f"clicked={clicked_ok} unified_y_h682={unified_y_ok} stats={light_stats}"
                     )
             else:
                 c2_note = f"no desktop-light PNG captured: {c2_out[-260:]}"
             results["guest_desktop_light_shot"] = (0 if c2_ok else 1, c2_note)
+
+            # ── Check 2b: guest_desktop_dock_reveal_shot ──
+            reveal_cmd = (
+                f"rm -f {RUN}/screen*.png; "
+                f"printf 'MOVE 640 719\\n' | nc -w 3 -N -U {RUN}/inject.sock; "
+                f"sleep 3; "
+                f"i=0; s=''; "
+                f"while [ $i -lt 30 ]; do "
+                f"  s=$(ls -t {RUN}/screen*.png 2>/dev/null | head -1); "
+                f"  if [ -n \"$s\" ] && [ -s \"$s\" ]; then sleep 0.5; break; fi; "
+                f"  sleep 0.5; i=$((i+1)); "
+                f"done; "
+                f"if [ -n \"$s\" ] && [ -s \"$s\" ]; then "
+                f"  cp \"$s\" {RUN}/desktop-dock-reveal.png; "
+                f"  printf '__PNG_BEGIN__\\n'; b64encode {RUN}/desktop-dock-reveal.png dummy | sed '1d;$d'; printf '\\n__PNG_END__\\n'; "
+                f"fi; "
+                f"rm -f {RUN}/screen*.png; "
+                f"printf 'MOVE 640 300\\n' | nc -w 3 -N -U {RUN}/inject.sock; "
+                f"sleep 3; "
+                f"i=0; shide=''; "
+                f"while [ $i -lt 30 ]; do "
+                f"  shide=$(ls -t {RUN}/screen*.png 2>/dev/null | head -1); "
+                f"  if [ -n \"$shide\" ] && [ -s \"$shide\" ]; then sleep 0.5; break; fi; "
+                f"  sleep 0.5; i=$((i+1)); "
+                f"done; "
+                f"if [ -n \"$shide\" ] && [ -s \"$shide\" ]; then "
+                f"  cp \"$shide\" {RUN}/desktop-dock-hidden.png; "
+                f"  printf '__PNG2_BEGIN__\\n'; b64encode {RUN}/desktop-dock-hidden.png dummy | sed '1d;$d'; printf '\\n__PNG2_END__\\n'; "
+                f"fi"
+            )
+            c2b_out = send_cmd(proc, reader, reveal_cmd, "C2REVEAL", 120)
+            write_evidence("guest_desktop_dock_reveal_shot.log", c2b_out)
+            rev_png = extract_b64_png(c2b_out)
+            m_hid = re.search(r"__PNG2_BEGIN__\r?\n(.*?)\r?\n__PNG2_END__", c2b_out, re.S)
+            hid_png = base64.b64decode(re.sub(r"\s+", "", m_hid.group(1))) if m_hid else None
+            c2b_ok = False
+            c2b_note = "desktop dock reveal shot failed"
+            if rev_png and hid_png and light_rgba is not None:
+                rev_path = os.path.join(EVIDENCE_DIR, "desktop-dock-reveal.png")
+                with open(rev_path, "wb") as pf:
+                    pf.write(rev_png)
+                pw, ph, rev_rgba = decode_png_rgba(rev_png, 1280, 720)
+                _, _, hid_rgba = decode_png_rgba(hid_png, 1280, 720)
+                center_diff = rect_diff_pixels(light_rgba, rev_rgba, pw, 440, 840, 640, 715)
+                left_wing_diff = rect_diff_pixels(light_rgba, rev_rgba, pw, 20, 300, 650, 715)
+                right_wing_diff = rect_diff_pixels(light_rgba, rev_rgba, pw, 980, 1260, 650, 715)
+                hide_diff = rect_diff_pixels(light_rgba, hid_rgba, pw, 440, 840, 640, 715)
+                if center_diff > 4000 and left_wing_diff < 300 and right_wing_diff < 300 and hide_diff < 300:
+                    c2b_ok = True
+                    c2b_note = (
+                        f"center_pill_diff={center_diff}px wings=({left_wing_diff},{right_wing_diff}) "
+                        f"after_hide_diff={hide_diff}px -> {rev_path}"
+                    )
+                else:
+                    c2b_note = (
+                        f"reveal mismatch center={center_diff} wings=({left_wing_diff},{right_wing_diff}) "
+                        f"hide_diff={hide_diff}"
+                    )
+            results["guest_desktop_dock_reveal_shot"] = (0 if c2b_ok else 1, c2b_note)
 
             # ── Check 3: guest_desktop_dark_shot ──
             dark_cmd = (
@@ -713,6 +782,7 @@ try:
             dock_xl_cmd = (
                 f"rm -f {RUN}/screen*.png; "
                 f"env {ENV} /usr/local/bin/forum-ctl appearance light; "
+                f"env {ENV} /usr/local/bin/forum-ctl dock-mode always; "
                 f"env {ENV} /usr/local/bin/forum-ctl dock-size 15; "
                 f"sleep 4; "
                 f"i=0; s=''; "
@@ -722,10 +792,13 @@ try:
                 f"  sleep 0.5; i=$((i+1)); "
                 f"done; "
                 f"DOCK15=$(env {ENV} /usr/local/bin/forum-ctl dock-size 2>&1 || true); "
-                f"printf 'DOCK15=%s\\n' \"$DOCK15\"; "
+                f"DOCKM15=$(env {ENV} /usr/local/bin/forum-ctl dock-mode 2>&1 || true); "
+                f"printf 'DOCK15=%s\\nDOCKM15=%s\\n' \"$DOCK15\" \"$DOCKM15\"; "
                 f"env {ENV} /usr/local/bin/forum-ctl dock-size 10 >/dev/null 2>&1 || true; "
+                f"env {ENV} /usr/local/bin/forum-ctl dock-mode auto >/dev/null 2>&1 || true; "
                 f"DOCK10_RESET=$(env {ENV} /usr/local/bin/forum-ctl dock-size 2>&1 || true); "
-                f"printf 'DOCK10_RESET=%s\\n' \"$DOCK10_RESET\"; "
+                f"DOCKM_RESET=$(env {ENV} /usr/local/bin/forum-ctl dock-mode 2>&1 || true); "
+                f"printf 'DOCK10_RESET=%s\\nDOCKM_RESET=%s\\n' \"$DOCK10_RESET\" \"$DOCKM_RESET\"; "
                 f"if [ -n \"$s\" ] && [ -s \"$s\" ]; then "
                 f"  cp \"$s\" {RUN}/desktop-dock-xl.png; "
                 f"  printf '__PNG_BEGIN__\\n'; b64encode {RUN}/desktop-dock-xl.png dummy | sed '1d;$d'; printf '\\n__PNG_END__\\n'; "
@@ -737,7 +810,9 @@ try:
             c4_ok = False
             c4_note = "desktop dock XL shot failed"
             m_d15 = re.search(r"^DOCK15=(.+)\r?$", c4_out, re.M)
+            m_dm15 = re.search(r"^DOCKM15=(.+)\r?$", c4_out, re.M)
             m_d10 = re.search(r"^DOCK10_RESET=(.+)\r?$", c4_out, re.M)
+            m_dm10 = re.search(r"^DOCKM_RESET=(.+)\r?$", c4_out, re.M)
             if xl_png and light_rgba is not None:
                 xl_path = os.path.join(EVIDENCE_DIR, "desktop-dock-xl.png")
                 with open(xl_path, "wb") as pf:
@@ -749,20 +824,26 @@ try:
                 if (
                     m_d15
                     and "dock 15%" in m_d15.group(1)
+                    and m_dm15
+                    and "dock always" in m_dm15.group(1)
                     and m_d10
                     and "dock 10%" in m_d10.group(1)
+                    and m_dm10
+                    and "dock auto" in m_dm10.group(1)
                     and xl_stats["n_colors_64"] >= 16
                     and xl_sha != light_sha
                     and bottom_diff > 500
                 ):
                     c4_ok = True
                     c4_note = (
-                        f"dock 15% bottom_diff={bottom_diff}px (y=600..720), reset dock 10% -> {xl_path}"
+                        f"dock always+15% bottom_diff={bottom_diff}px (y=600..720), reset auto+10% -> {xl_path}"
                     )
                 else:
                     c4_note = (
                         f"dock XL mismatch d15={m_d15.group(1) if m_d15 else '?'} "
-                        f"d10={m_d10.group(1) if m_d10 else '?'} bottom_diff={bottom_diff}"
+                        f"dm15={m_dm15.group(1) if m_dm15 else '?'} "
+                        f"d10={m_d10.group(1) if m_d10 else '?'} "
+                        f"dm10={m_dm10.group(1) if m_dm10 else '?'} bottom_diff={bottom_diff}"
                     )
             results["guest_desktop_dock_xl_shot"] = (0 if c4_ok else 1, c4_note)
 
@@ -770,7 +851,7 @@ try:
             app_menu_cmd = (
                 f"pkill -f 'demo-app-menu' 2>/dev/null || true; "
                 f"env {ENV} /usr/local/bin/forum-ctl appearance light >/dev/null 2>&1 || true; "
-                f"env {ENV} /usr/local/bin/forum-ctl dock-size 10 >/dev/null 2>&1 || true; "
+                f"env {ENV} /usr/local/bin/forum-ctl dock-mode auto >/dev/null 2>&1 || true; "
                 f"sleep 1; rm -f {RUN}/screen*.png; "
                 f"daemon -f -o {RUN}/demo-menu.log env {ENV} /usr/local/bin/forum-ctl demo-app-menu Settings </dev/null; "
                 f"i=0; menu_out=''; "
@@ -779,7 +860,7 @@ try:
                 f"  case \"$menu_out\" in *File*Edit*) break ;; esac; "
                 f"  sleep 0.5; i=$((i+1)); "
                 f"done; "
-                f"sleep 3; "
+                f"sleep 4; "
                 f"i=0; s=''; "
                 f"while [ $i -lt 30 ]; do "
                 f"  s=$(ls -t {RUN}/screen*.png 2>/dev/null | head -1); "

@@ -39,6 +39,7 @@ pub enum Want {
     Refresh,
     Dark(bool),
     TextSize(u32),
+    DockMode(forum_ctl::DockMode),
     DockSize(u32),
     UiSize { output: u32, milli: u32 },
     Mode { width: u32, height: u32, refresh_mhz: u32 },
@@ -51,6 +52,7 @@ pub enum Want {
 pub struct Snapshot {
     pub dark: bool,
     pub text_size: u32,
+    pub dock_mode: forum_ctl::DockMode,
     pub dock_size_pct: u32,
     pub outputs: Vec<WmOutput>,
     pub modes: Vec<WmDisplayMode>,
@@ -153,6 +155,7 @@ impl DispPage {
                         self.notice = Some(format!("{}: {e}", match &what {
                             Want::Dark(_) => "Light or dark",
                             Want::TextSize(_) => "Text size",
+                            Want::DockMode(_) => "Dock",
                             Want::DockSize(_) => "Dock size",
                             Want::UiSize { .. } => "UI size",
                             Want::Mode { .. } => "Resolution",
@@ -186,6 +189,12 @@ impl DispPage {
     pub fn set_text_size(&mut self, milli: u32) {
         if TEXT_SIZES.contains(&milli) && self.snapshot().is_some_and(|s| s.text_size != milli) {
             self.act(Want::TextSize(milli));
+        }
+    }
+
+    pub fn set_dock_mode(&mut self, mode: forum_ctl::DockMode) {
+        if self.snapshot().is_some_and(|s| s.dock_mode != mode) {
+            self.act(Want::DockMode(mode));
         }
     }
 
@@ -354,6 +363,7 @@ mod tests {
         p.apply(Got::State(Ok(Snapshot {
             dark: false,
             text_size: 1000,
+            dock_mode: forum_ctl::DockMode::AutoHide,
             dock_size_pct: 10,
             outputs: vec![out(0, 0, true), out(1, 1920, false)],
             modes: vec![mode(1920, 1080, 60000), mode(1920, 1080, 59940), mode(1280, 720, 60000), mode(2560, 1440, 59951)],
@@ -368,13 +378,15 @@ mod tests {
         p.set_dark(false);
         p.set_text_size(1000);
         p.set_text_size(1234);
+        p.set_dock_mode(forum_ctl::DockMode::AutoHide);
         p.set_dock_size(10);
         p.set_dock_size(99);
         assert!(p.take_wants().is_empty());
         p.set_dark(true);
         p.set_text_size(1300);
+        p.set_dock_mode(forum_ctl::DockMode::Always);
         p.set_dock_size(15);
-        assert_eq!(p.take_wants(), vec![Want::Dark(true), Want::TextSize(1300), Want::DockSize(15)]);
+        assert_eq!(p.take_wants(), vec![Want::Dark(true), Want::TextSize(1300), Want::DockMode(forum_ctl::DockMode::Always), Want::DockSize(15)]);
     }
 
     #[test]
@@ -409,6 +421,7 @@ mod tests {
         p.apply(Got::State(Ok(Snapshot {
             dark: false,
             text_size: 1000,
+            dock_mode: forum_ctl::DockMode::AutoHide,
             dock_size_pct: 10,
             outputs: vec![out(0, 0, true)],
             modes: vec![native, mode(1920, 1080, 120000), mode(1280, 720, 60000)],
@@ -424,6 +437,7 @@ mod tests {
         p.apply(Got::State(Ok(Snapshot {
             dark: false,
             text_size: 1000,
+            dock_mode: forum_ctl::DockMode::AutoHide,
             dock_size_pct: 10,
             outputs: vec![out(0, 0, true)],
             modes: vec![mode(1920, 1080, 59940), native, mode(1280, 720, 60000)],

@@ -119,6 +119,16 @@ pub fn reserve_bottom(pt: u32) -> io::Result<()> {
     ack(intent(&forum_ctl::Intent::ReserveBottom { pt }))
 }
 
+/// Register the session's floating `WmRole::Chrome` dock overlay with `forum-wm`.
+pub fn register_dock_overlay(surface_id: u32, w_pt: u32, h_pt: u32, margin_pt: u32) -> io::Result<()> {
+    ack(intent(&forum_ctl::Intent::DockOverlay { surface_id, w_pt, h_pt, margin_pt }))
+}
+
+/// Temporarily pin or unpin the floating dock overlay visible.
+pub fn set_dock_reveal(show: bool) -> io::Result<()> {
+    ack(intent(&forum_ctl::Intent::DockReveal { show }))
+}
+
 /// Active relative dock size percentage from `forum-wm`.
 pub fn dock_size_pct() -> Option<u32> {
     match intent(&forum_ctl::Intent::GetDockSize).ok()? {

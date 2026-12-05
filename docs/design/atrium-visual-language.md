@@ -619,12 +619,23 @@ by frescod, not by Pergola: the credential slot's gold ring and key tab (arca-au
 compositor-owned `#0E1114` trusted origin capsule centered inside the unified `38 pt` top bar
 (with a `240 pt` reserved center slot in `forum-bar` that `frescod` always composites on top,
 falling back to a full-width `24 pt` strip only when no shell bar covers the top edge or
-`FRESCOD_UNIFIED_BAR=0`), and the Vestibulum lock screen. Inside them the controls follow this
+`FRESCOD_UNIFIED_BAR=0`), the Intellihide bottom floating dock pill (`forum-dock`, declared
+`WmRole::Chrome`), and the Vestibulum lock screen. Inside them the controls follow this
 section, so Arca's field is a text field with Atrium's caret, selection and focus ring.
 
 When the focused app publishes top-level menus through `forum-wm` (`SetAppMenu`), `forum-bar`
 draws compact attached menu triggers in its left zone and folds trailing overflow into `»` before
 entering the reserved center capsule; apps never render pixels inside `forum-bar`.
+
+Likewise, the floating dock pill only mounts when declared by an allowed system shell component
+(`frescod::notify::chrome_may` grants `WmRole::Chrome` strictly to `forum-*`), `forum-wm`
+rejects `DockOverlay` registrations from any non-`Chrome` surface, `frescod` keeps `Chrome`
+surfaces (and `forum-*` popups) ordered strictly above every `Document`, `Panel`, `Dialog`, `Pip`,
+and untrusted app popup (`layer_chrome`), and untrusted app popups clamp above any visible bottom
+`Chrome` dock pill (`bounds_at`). Apps cannot write into or draw over the dock overlay. In
+`Auto-hide` (the default), full screen height below the `38 pt` bar is given to applications, and
+the dock pill stays visible on empty desktops or reveals on bottom `4 px` hot-edge motion and
+`Super+A`; switching to `Always visible` in Curia reserves the bottom strip (`ReserveBottom`).
 
 ## §15. Appearance, set once for the desktop *(rev. 2)*
 
@@ -752,5 +763,10 @@ Verified: host unit suites plus 8-check headless split-mode Vaahana arm64 gate (
 Trigger: stacking `frescod`’s `24 px` trusted origin strip above `forum-bar` (`38 px`) and per-app menu headers consumed excessive vertical chrome while leaving most of the top strip empty.
 Changes: `frescod` (`chrome.rs`, `main.rs`, `bootfb_scanout`) defaults `reserved_top` to `0` (`FRESCOD_UNIFIED_BAR=0` restores legacy strip) and composites a centered `240 pt × 24 pt` `#0E1114` trusted capsule sealed with `1 px` `#0A808C` Deep Teal above `forum-bar` (naming Navigator origin or registered focused app id + persona pill); `forum-bar` lays out a strict 3-zone bar (`left_zone` / empty `240 pt` `center_slot` / `right_zone`) so app menus, surface chips, and status controls can never overlap the capsule; `forum-ctl` & `forum-wm` add bounded focused-app bar menus (`SetAppMenu`/`GetAppMenu`/`PickAppMenu`) mapped from the launch registry (`owner_uid`).
 Verified: `frescod` chrome tests (`13/13`), `forum-ctl` (`5/5`), `forum-wm` (`68/68`), `forum-bar` (`34/34`), and 9-check Vaahana arm64 gate (`scripts/forum-desktop-theme-vm-check.sh`, `9 ok, 0 failed`) confirming `y = 38` app placement, centered `org.atrium.curia` trusted capsule, and live compact app menus (`File  Edit  Format  View  Window  Help`).
+
+**Rev. 5 — 2026-12-05 — Intellihide `WmRole::Chrome` floating dock overlay with `Auto-hide` default.**
+Trigger: an always-reserved bottom dock strip (`72 px` at `10%`) consumed usable vertical space even alongside maximized or single-app layouts, and needed the same tamper-resistance guarantees as the unified top bar.
+Changes: `fresco-scene-server` adds `layer_chrome()` (`WmRole::Chrome` and `forum-*` popups stay strictly above `Document`/`Panel`/`Dialog`/`Pip`/app popups in `raise_by()`, `handle_window_create()`, `handle_wm_declare_layout()`, and `place_popups()`) and clamps untrusted app popups above any visible, rendering bottom `Chrome` dock in `bounds_at()`; `forum-ctl` & `forum-wm` add `DockMode::{AutoHide, Always}`, `DockOverlay` (rejecting non-`Chrome` roles and resolving the `forum-dock` overlay surface via registry identity), `DockReveal`, `4 px` bottom hot-edge pointer reveal with sticky hover, empty-desktop always-shown rule, click-to-dismiss on app surfaces, and transient 3s resize preview; `forum-dock` splits the fullscreen `WmRole::Background` wallpaper from the centered `WmRole::Chrome` floating dock pill (gracefully falling back when Chrome is refused outside a session); `curia` Display adds `Dock: Auto-hide | Always visible`.
+Verified: `fresco-scene-server` (`122/122`, +2 Chrome/popup clamping tests), `frescod-wm-harness` (`44/44`), `forum-ctl` (`5/5`), `forum-wm` (`71/71`), `forum-dock` (`26/26`), `forum-bar` (`34/34`), `curia` (`76/76`), and 10-check Vaahana arm64 gate (`scripts/forum-desktop-theme-vm-check.sh`, `10 ok, 0 failed`) confirming `1280×682+0+38` (`+73 px`) work area, centered dock pill reveal (`center_pill_diff=6920px`, `wings=(0,0)`), `Always visible` + `XL (15%)` live reservation, and immediate app menu display.
 
 

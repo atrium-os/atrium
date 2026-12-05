@@ -1943,6 +1943,7 @@ impl EnvelopeFrontend {
             let token = comp.windows[&new_id].embed_token;
             comp.emit(crate::window::DisplayEvent::EmbedToken { window_id: new_id as u32, token });
         }
+        comp.layer_chrome();
         comp.layer_notifications();
 
         /* Reply with the assigned window_id. Wire encoding mirrors the
@@ -2099,6 +2100,7 @@ impl EnvelopeFrontend {
             if let Some(w) = comp.windows.get_mut(&id) { w.z = i as u32; }
         }
         comp.z_order = new_z;
+        comp.layer_chrome();
         comp.layer_notifications();
         comp.place_slots(); // each slot back right above its parent
 

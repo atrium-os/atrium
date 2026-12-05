@@ -75,6 +75,8 @@ pub fn settings_intent(i: &Intent) -> bool {
             | Intent::GetAppearance
             | Intent::GetDockSize
             | Intent::SetDockSize { .. }
+            | Intent::GetDockMode
+            | Intent::SetDockMode { .. }
     )
 }
 
@@ -195,10 +197,32 @@ pub enum Intent {
     GetDockSize,
     /// Set relative dock height percentage (`DOCK_SIZE_PERCENTS`).
     SetDockSize { pct: u32 },
+    /// Current dock visibility mode (`AutoHide` / `Always`).
+    GetDockMode,
+    /// Set dock visibility mode (`AutoHide` / `Always`).
+    SetDockMode { mode: DockMode },
+    /// Register the session's floating `WmRole::Chrome` dock overlay surface
+    /// and its centered bottom dimensions (in points). Rejected unless `surface_id`
+    /// has `WmRole::Chrome` (granted only to declared session components).
+    DockOverlay { surface_id: u32, w_pt: u32, h_pt: u32, margin_pt: u32 },
+    /// Temporarily pin or unpin the dock overlay visible (e.g. while the
+    /// Applications view is open). Ignored outside `forum-control`.
+    DockReveal { show: bool },
     /// Focused application's bar menus (if any) for `forum-bar`.
     GetAppMenu,
     /// User picked entry `index` of menu section `menu` in `app_id`'s app menu bar.
     PickAppMenu { app_id: String, menu: u32, index: u32 },
+}
+
+/// Dock visibility mode (docs/design/atrium-visual-language.md §14.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DockMode {
+    /// Intellihide / auto-hide floating overlay: reclaims the bottom band when
+    /// any app surface is present; reveals on bottom-edge hover or `Super`.
+    #[default]
+    AutoHide,
+    /// Always visible floating pill at the bottom; reserves bottom work area.
+    Always,
 }
 
 /// Allowed dock height percentages of screen height (relative screen budget).
@@ -614,6 +638,8 @@ pub enum Reply {
     Appearance { dark: bool, text_size_milli: u32 },
     /// Relative dock height percentage — answer to `GetDockSize`.
     DockSize { pct: u32 },
+    /// Dock visibility mode — answer to `GetDockMode`.
+    DockMode { mode: DockMode },
     /// Focused application's menu bar — answer to `GetAppMenu`.
     AppMenu { menu: Option<AppMenuBar> },
 }
@@ -682,6 +708,9 @@ mod tests {
                   Intent::MirrorOutput { output: 1, of: Some(0) }, Intent::MirrorOutput { output: 1, of: None },
                   Intent::PlaceOutput { output: 1, side: "left-of".parse().unwrap(), of: 0 },
                   Intent::GetDockSize, Intent::SetDockSize { pct: 12 },
+                  Intent::GetDockMode, Intent::SetDockMode { mode: DockMode::Always },
+                  Intent::DockOverlay { surface_id: 4, w_pt: 337, h_pt: 62, margin_pt: 11 },
+                  Intent::DockReveal { show: true },
                   Intent::GetAppMenu, Intent::PickAppMenu { app_id: "org.atrium.write".into(), menu: 0, index: 1 }] {
             let b = encode(&i).unwrap();
             assert_eq!(decode::<Intent>(&b).unwrap(), i);
@@ -724,9 +753,12 @@ mod tests {
         assert!(settings_intent(&Intent::GetAppearance));
         assert!(settings_intent(&Intent::GetDockSize));
         assert!(settings_intent(&Intent::SetDockSize { pct: 12 }));
+        assert!(settings_intent(&Intent::GetDockMode));
+        assert!(settings_intent(&Intent::SetDockMode { mode: DockMode::AutoHide }));
         assert!(settings_intent(&Intent::SetOutputUiSize { output: 0, ui_size_milli: 1250 }));
         for i in [Intent::ListSurfaces, Intent::Focus { surface_id: 1 }, Intent::ReserveTop { pt: 30 },
-                  Intent::ReserveBottom { pt: 200 }, Intent::TakeBackPad { device_id: 0 }, Intent::WaitAppsKey,
+                  Intent::ReserveBottom { pt: 200 }, Intent::DockOverlay { surface_id: 2, w_pt: 300, h_pt: 62, margin_pt: 11 },
+                  Intent::DockReveal { show: true }, Intent::TakeBackPad { device_id: 0 }, Intent::WaitAppsKey,
                   Intent::ToggleZoom, Intent::MoveToNextMonitor] {
             assert!(!settings_intent(&i), "{i:?}");
         }
@@ -734,6 +766,8 @@ mod tests {
         assert_eq!(decode::<Reply>(&encode(&r).unwrap()).unwrap(), r);
         let d = Reply::DockSize { pct: 15 };
         assert_eq!(decode::<Reply>(&encode(&d).unwrap()).unwrap(), d);
+        let dm = Reply::DockMode { mode: DockMode::Always };
+        assert_eq!(decode::<Reply>(&encode(&dm).unwrap()).unwrap(), dm);
     }
 
     #[test]

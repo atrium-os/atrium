@@ -1580,6 +1580,35 @@ impl Compositor {
         }
     }
 
+    fn is_chrome_layer(&self, id: WindowId) -> bool {
+        let Some(w) = self.windows.get(&id) else {
+            return false;
+        };
+        w.role == WmRole::Chrome
+            || (w.popup.is_some()
+                && self.hosted_by(id).is_none()
+                && self
+                    .windows
+                    .get(&self.popup_root(id))
+                    .is_some_and(|r| r.role == WmRole::Chrome))
+    }
+
+    /// Put shell chrome (`WmRole::Chrome`) and its own pop-ups above every
+    /// application surface so apps cannot draw over the bar or dock overlay.
+    pub fn layer_chrome(&mut self) {
+        let (mut z, chrome): (Vec<WindowId>, Vec<WindowId>) =
+            self.z_order.iter().partition(|&&id| !self.is_chrome_layer(id));
+        z.extend(chrome);
+        if z != self.z_order {
+            for (i, &id) in z.iter().enumerate() {
+                if let Some(w) = self.windows.get_mut(&id) {
+                    w.z = i as u32;
+                }
+            }
+            self.z_order = z;
+        }
+    }
+
     fn is_notification(&self, id: WindowId) -> bool {
         self.windows.get(&id).is_some_and(|w| w.role == WmRole::Notification)
     }
@@ -1866,6 +1895,7 @@ impl Compositor {
         }
         self.z_order.retain(|&w| w != id);
         self.z_order.push(id);
+        self.layer_chrome();
         self.layer_notifications();
         if self.focus != Some(id) {
             self.focus_dismisses_popups(Some(id));
@@ -2996,5 +3026,25 @@ mod notification_tests {
         assert_eq!(c.bind_slot_keep(e, p, kind::PLAIN, None, 0, true), Ok(()));
         assert!(c.destroy(p, 1));
         assert!(c.windows[&e].hidden && !c.z_order.contains(&e) && c.windows[&e].kept_by.is_none());
+    }
+
+    #[test]
+    fn chrome_stacks_above_documents_and_dialogs_even_without_popups() {
+        let mut c = Compositor::new();
+        let bar = c.create(9, (1280, 38));
+        c.windows.get_mut(&bar).unwrap().role = WmRole::Chrome;
+        let dock = c.create(9, (340, 62));
+        c.windows.get_mut(&dock).unwrap().role = WmRole::Chrome;
+        let doc = c.create(3, (1280, 682));
+        let dlg = c.create(4, (400, 300));
+        c.windows.get_mut(&dlg).unwrap().role = WmRole::Dialog;
+        c.layer_chrome();
+        let pos = |c: &Compositor, id| c.z_order.iter().position(|&w| w == id).unwrap();
+        assert!(pos(&c, doc) < pos(&c, bar) && pos(&c, dlg) < pos(&c, bar), "chrome bar above doc & dialog");
+        assert!(pos(&c, doc) < pos(&c, dock) && pos(&c, dlg) < pos(&c, dock), "chrome dock above doc & dialog");
+        // Raising an app document or dialog cannot cross above Chrome.
+        c.raise(doc);
+        c.raise(dlg);
+        assert!(pos(&c, dlg) < pos(&c, bar) && pos(&c, dlg) < pos(&c, dock), "raise preserves chrome barrier");
     }
 }

@@ -328,6 +328,7 @@ fn spawn_input_poller(core: Core) {
             // and note whether the surface set changed (a window appeared or
             // disappeared — the WM must re-place the survivors).
             let mut clicked: Option<u32> = None;
+            let mut pointer_motion: Option<(u32, f32, f32)> = None;
             let mut surfaces_changed = false;
             let mut created: Option<u32> = None;
             let mut cycle = false;
@@ -350,6 +351,9 @@ fn spawn_input_poller(core: Core) {
                         Ok(Some(Event::PointerButton {
                             window_id, pressed: true, button: 1, ..
                         })) if window_id != 0 => clicked = Some(window_id),
+                        Ok(Some(Event::PointerMotion { window_id, x, y })) => {
+                            pointer_motion = Some((window_id, x, y));
+                        }
                         Ok(Some(Event::WindowCreated { window_id })) => {
                             surfaces_changed = true;
                             created = Some(window_id); // a new doc opens focused
@@ -610,6 +614,22 @@ fn spawn_input_poller(core: Core) {
                     Ok(Some(f)) => eprintln!("forum-wm: focus-follows-click → surface {f}"),
                     Ok(None) => {}               // click didn't change focus
                     Err(e) => eprintln!("forum-wm: focus_click error: {e}"),
+                }
+            }
+
+            if let Some((wid, x, y)) = pointer_motion {
+                let mut g = core.lock().unwrap();
+                let (wm, conn) = { let c = &mut *g; (&mut c.0, &mut c.1) };
+                if let Err(e) = wm.on_pointer_motion(conn, wid, x, y) {
+                    eprintln!("forum-wm: dock hover reconcile error: {e}");
+                }
+            }
+
+            {
+                let mut g = core.lock().unwrap();
+                let (wm, conn) = { let c = &mut *g; (&mut c.0, &mut c.1) };
+                if let Err(e) = wm.tick_dock_preview(conn) {
+                    eprintln!("forum-wm: dock preview tick error: {e}");
                 }
             }
 

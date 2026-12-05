@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use forum_dock::apps::{self, Move};
 use forum_dock::apps_view::{self, Action, AppsState, AppsView, Note};
-use forum_dock::dock_view::{reserve_pt_for, DockAction, DockState, DockView};
+use forum_dock::dock_view::{panel_size, reserve_pt_for, DockAction, DockOverlayView, DockState, DockView, WallpaperView};
 use forum_dock::launch::{self, PreLaunch};
 use forum_dock::persona_view::{self, Answer, PersonaView, Question};
 use forum_dock::pins::{self, Pins};
@@ -46,14 +46,31 @@ fn apps_dir() -> PathBuf {
 
 /// What both windows show. `version` moves on every change, so a window
 /// redraws only when something it shows changed.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Shared {
     apps: Vec<AppEntry>,
     pins: Pins,
     running: HashSet<u32>,
     apps_open: bool,
     dock_size_pct: u32,
+    screen_size: (f32, f32),
+    overlay_active: bool,
     version: u64,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            apps: Vec::new(),
+            pins: Pins::default(),
+            running: HashSet::new(),
+            apps_open: false,
+            dock_size_pct: forum_ctl::DOCK_SIZE_DEFAULT_PCT,
+            screen_size: (1280.0, 720.0),
+            overlay_active: false,
+            version: 0,
+        }
+    }
 }
 
 type SharedRef = Arc<Mutex<Shared>>;
@@ -327,9 +344,18 @@ fn apps_thread(rx: Receiver<ToApps>, to_self: Sender<ToApps>, shared: SharedRef)
     }
 }
 
+struct RevealGuard;
+impl Drop for RevealGuard {
+    fn drop(&mut self) {
+        let _ = launch::set_dock_reveal(false);
+    }
+}
+
 fn run_apps_view(rx: &Receiver<ToApps>, to_self: &Sender<ToApps>, shared: &SharedRef) -> io::Result<()> {
     // New installs show up each time it opens.
     refresh_catalog(shared);
+    let _reveal_guard = RevealGuard;
+    let _ = launch::set_dock_reveal(true);
     let mut desc = WindowDesc::new("Applications", SizeSpec::FullScreen);
     desc.hints = WindowHints { role: Some(WmRole::Dialog), server_decorations: Some(false), ..Default::default() };
     let mut win = Window::open(&desc)?;
@@ -589,9 +615,141 @@ fn key_thread(to_apps: Sender<ToApps>) {
 
 /// How often the dock looks for a change it shows (the Applications view
 /// opened or closed, a pin): a cheap version check, no drawing unless it moved.
-const DOCK_CHECK: Duration = Duration::from_millis(300);
+const DOCK_CHECK: Duration = Duration::from_millis(100);
 /// How often the dock checks for updates from forum-wm.
 const RUNNING_POLL: Duration = Duration::from_secs(1);
+
+struct BackgroundRoot {
+    overlay_active: Mutable<bool>,
+    wallpaper: WallpaperView,
+    dock: DockView,
+}
+
+impl pergola::View for BackgroundRoot {
+    fn render(&self, ctx: &mut pergola::view::Ctx) {
+        if self.overlay_active.get() {
+            self.wallpaper.render(ctx);
+        } else {
+            self.dock.render(ctx);
+        }
+    }
+}
+
+fn overlay_spec(ds: &DockState, screen_h: f32) -> (u32, u32, u32) {
+    let items = ds.items();
+    let (pw, ph, margin) = panel_size(&items, screen_h, ds.dock_size_pct);
+    ((pw.ceil() as u32).max(48), (ph.ceil() as u32).max(24), margin.round() as u32)
+}
+
+fn overlay_thread(shared: SharedRef, to_apps: Sender<ToApps>) {
+    let (ds0, scr0, mut seen) = {
+        let s = shared.lock().unwrap();
+        (s.dock_state(), s.screen_size, s.version)
+    };
+    let (w0, h0, m0) = overlay_spec(&ds0, scr0.1);
+    let mut desc = WindowDesc::new("forum-dock-bar", SizeSpec::Fixed(w0, h0));
+    desc.hints = WindowHints {
+        role: Some(WmRole::Chrome),
+        server_decorations: Some(false),
+        min_size: Some((w0, h0)),
+        ..Default::default()
+    };
+    let mut win = match Window::open(&desc) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("forum-dock: could not open floating overlay ({e}); using wallpaper dock");
+            return;
+        }
+    };
+    let dirty = Arc::new(AtomicBool::new(true));
+    let state = Mutable::with_dirty(ds0, dirty.clone());
+    let screen_size = Mutable::with_dirty(scr0, dirty.clone());
+    let actions: std::rc::Rc<std::cell::RefCell<Vec<DockAction>>> = Default::default();
+    let view = DockOverlayView {
+        state: state.clone(),
+        screen_size: screen_size.clone(),
+        actions: std::rc::Rc::clone(&actions),
+    };
+    let mut app = App::new_with_flag(view, dirty);
+    let _ = win.paint(&mut app);
+
+    let mut registered = (w0, h0, m0);
+    // Retry briefly while forum-wm starts up or fresco-renderer delivers
+    // WindowCreate + WindowMinSize into WM_ENUMERATE.
+    let mut active = false;
+    for attempt in 0..10 {
+        match launch::register_dock_overlay(0, w0, h0, m0) {
+            Ok(()) => {
+                active = true;
+                break;
+            }
+            Err(e) => {
+                if attempt < 9 {
+                    std::thread::sleep(Duration::from_millis(150));
+                    continue;
+                }
+                eprintln!("forum-dock: floating Chrome overlay unavailable ({e}); falling back to wallpaper dock");
+                return;
+            }
+        }
+    }
+    if !active {
+        return;
+    }
+    {
+        let mut s = shared.lock().unwrap();
+        s.overlay_active = true;
+        s.bump();
+    }
+    let mut apps_button = (0.0f32, 0.0f32);
+    let mut last_win_size = (win.width, win.height);
+    let _ = win.paint(&mut app);
+
+    loop {
+        match win.step(&mut app, Some(DOCK_CHECK)) {
+            Ok(StepResult::Closed) | Err(_) => return,
+            Ok(StepResult::Event(_)) | Ok(StepResult::Timeout) => {}
+        }
+        if (win.width, win.height) != last_win_size {
+            last_win_size = (win.width, win.height);
+            let _ = win.paint(&mut app);
+        }
+        for a in std::mem::take(&mut *actions.borrow_mut()) {
+            match a {
+                DockAction::ToggleApps => {
+                    let _ = to_apps.send(ToApps::Toggle);
+                }
+                DockAction::Launch(id) => start_launch(id.clone(), name_of(&shared, &id), to_apps.clone()),
+                DockAction::LaunchIn(id, persona) => start_launch_in(id.clone(), name_of(&shared, &id), persona.clone(), to_apps.clone()),
+            }
+        }
+        let fresh = {
+            let s = shared.lock().unwrap();
+            (s.version != seen).then(|| (s.version, s.dock_state(), s.screen_size))
+        };
+        if let Some((v, ds, scr)) = fresh {
+            seen = v;
+            let spec = overlay_spec(&ds, scr.1);
+            if spec != registered {
+                if let Err(e) = launch::register_dock_overlay(0, spec.0, spec.1, spec.2) {
+                    eprintln!("forum-dock: could not update dock overlay geometry: {e}");
+                } else {
+                    registered = spec;
+                }
+            }
+            let dm = forum_dock::dock_view::metrics(scr.1, ds.dock_size_pct);
+            let p = forum_dock::dock_view::panel(&ds.items(), scr.0, scr.1, ds.dock_size_pct);
+            let b = (p.x() + dm.pad + dm.tile / 2.0, p.y() + p.h() / 2.0);
+            if b != apps_button {
+                apps_button = b;
+                eprintln!("forum-dock: Applications button at {:.0},{:.0}", b.0, b.1);
+            }
+            screen_size.set(scr);
+            state.set(ds);
+            let _ = win.paint(&mut app);
+        }
+    }
+}
 
 fn poll_running(shared: &SharedRef) {
     let pct = launch::dock_size_pct();
@@ -641,12 +799,16 @@ fn render_dock() -> io::Result<()> {
     let shared: SharedRef = Arc::new(Mutex::new(Shared { pins, dock_size_pct, ..Default::default() }));
     refresh_catalog(&shared);
 
-    // The dock paints the full-screen wallpaper and the launcher row, so it is
-    // the background surface: the WM places it behind everything, and the row
-    // in the bottom strip it reserves stays visible.
+    // The dock paints the full-screen wallpaper and owns the launcher overlay:
+    // the background window stays behind everything; when Chrome is granted, a
+    // dedicated WmRole::Chrome floating pill overlays windows on reveal.
     let mut desc = WindowDesc::new("forum-dock", SizeSpec::FullScreen);
     desc.hints = WindowHints { role: Some(WmRole::Background), ..Default::default() };
     let mut win = Window::open(&desc)?;
+    {
+        let mut s = shared.lock().unwrap();
+        s.screen_size = (win.width, win.height);
+    }
 
     let (to_apps, apps_rx) = channel();
     {
@@ -657,15 +819,24 @@ fn render_dock() -> io::Result<()> {
         let to_apps = to_apps.clone();
         std::thread::Builder::new().name("forum-dock-keys".into()).spawn(move || key_thread(to_apps))?;
     }
+    {
+        let (shared, to_apps) = (shared.clone(), to_apps.clone());
+        std::thread::Builder::new().name("forum-dock-overlay".into()).spawn(move || overlay_thread(shared, to_apps))?;
+    }
 
     let dirty = Arc::new(AtomicBool::new(true));
-    let (state, mut seen) = {
+    let (state, mut seen, overlay_active) = {
         let s = shared.lock().unwrap();
-        (Mutable::with_dirty(s.dock_state(), dirty.clone()), s.version)
+        (Mutable::with_dirty(s.dock_state(), dirty.clone()), s.version, s.overlay_active)
     };
     let size = Mutable::with_dirty((win.width, win.height), dirty.clone());
+    let overlay_m = Mutable::with_dirty(overlay_active, dirty.clone());
     let actions = Default::default();
-    let view = DockView { state: state.clone(), size: size.clone(), actions: std::rc::Rc::clone(&actions) };
+    let view = BackgroundRoot {
+        overlay_active: overlay_m.clone(),
+        wallpaper: WallpaperView { size: size.clone() },
+        dock: DockView { state: state.clone(), size: size.clone(), actions: std::rc::Rc::clone(&actions) },
+    };
     let mut app = App::new_with_flag(view, dirty);
     let mut reserved = 0u32;
     let mut last_poll = Instant::now() - RUNNING_POLL;
@@ -681,10 +852,13 @@ fn render_dock() -> io::Result<()> {
         }
         if size.get() != (win.width, win.height) {
             size.set((win.width, win.height));
+            let mut s = shared.lock().unwrap();
+            s.screen_size = (win.width, win.height);
+            s.bump();
         }
         // Tell the WM how tall the dock draws, so a maximized window ends
-        // above it (resolution-independence.md §7.2); scales with screen
-        // height, user dock-size percentage, and text size.
+        // above it in Always mode (resolution-independence.md §7.2); ignored in
+        // AutoHide mode while the Chrome overlay is active.
         let cur_pct = state.get_cloned().dock_size_pct;
         let want = reserve_pt_for(win.height, cur_pct);
         if want != reserved {
@@ -712,17 +886,20 @@ fn render_dock() -> io::Result<()> {
         }
         let fresh = {
             let s = shared.lock().unwrap();
-            (s.version != seen).then(|| (s.version, s.dock_state()))
+            (s.version != seen).then(|| (s.version, s.dock_state(), s.overlay_active))
         };
-        if let Some((v, ds)) = fresh {
+        if let Some((v, ds, oa)) = fresh {
             seen = v;
-            // Where the Applications button is, for checks that press it.
-            let dm = forum_dock::dock_view::metrics(win.height, ds.dock_size_pct);
-            let p = forum_dock::dock_view::panel(&ds.items(), win.width, win.height, ds.dock_size_pct);
-            let b = (p.x() + dm.pad + dm.tile / 2.0, p.y() + p.h() / 2.0);
-            if b != apps_button {
-                apps_button = b;
-                eprintln!("forum-dock: Applications button at {:.0},{:.0}", b.0, b.1);
+            overlay_m.set(oa);
+            if !oa {
+                // Fallback placement logging when drawing on wallpaper.
+                let dm = forum_dock::dock_view::metrics(win.height, ds.dock_size_pct);
+                let p = forum_dock::dock_view::panel(&ds.items(), win.width, win.height, ds.dock_size_pct);
+                let b = (p.x() + dm.pad + dm.tile / 2.0, p.y() + p.h() / 2.0);
+                if b != apps_button {
+                    apps_button = b;
+                    eprintln!("forum-dock: Applications button at {:.0},{:.0}", b.0, b.1);
+                }
             }
             state.set(ds);
             win.paint(&mut app)?;

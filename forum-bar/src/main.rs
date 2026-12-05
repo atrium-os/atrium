@@ -1953,6 +1953,12 @@ fn main() -> std::io::Result<()> {
                 Err(e) => eprintln!("forum-bar: appearance: {e}"),
             }
         }
+        // Poll-driven updates (app menu, status items, clock, pads) mutate
+        // state after `step()` returns; paint right away instead of waiting
+        // another full 1s timeout before presenting them.
+        if dirty_flag.load(Ordering::Relaxed) {
+            window.paint(&mut app)?;
+        }
     }
 }
 

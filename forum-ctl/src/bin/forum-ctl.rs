@@ -25,11 +25,11 @@
 //!   forum-ctl status-press APP ID press button ID of APP's bar panel
 //!   forum-ctl app-menu            show the focused app's top-bar menus
 
-use forum_ctl::{default_socket_path, encode, read_frame, request, status_socket_path, write_frame, AppMenuSection, Intent, Reply, StatusEntry, ToStatus};
+use forum_ctl::{default_socket_path, encode, read_frame, request, status_socket_path, write_frame, AppMenuSection, DockMode, Intent, Reply, StatusEntry, ToStatus};
 
 fn usage() -> ! {
     eprintln!("usage: forum-ctl surfaces | focus ID | modes | mode WxH[@Hz] | outputs \
-               | arrange A right-of|left-of|above|below B | move-monitor | ui-size N smaller|default|larger|F | text-size 85..200 | appearance [light|dark] | dock-size [8|10|12|15] | mirror A B|off \
+               | arrange A right-of|left-of|above|below B | move-monitor | ui-size N smaller|default|larger|F | text-size 85..200 | appearance [light|dark] | dock-size [8|10|12|15] | dock-mode [auto|always] | dock-reveal on|off | mirror A B|off \
                | zoom | span A [B..] [gap PX | bezel MM] | spans | span-app APP on|off \
                | pads | take-back [ID] | status | status-pick APP I | status-press APP ID | app-menu | demo-app-menu NAME");
     std::process::exit(2)
@@ -119,6 +119,11 @@ fn main() {
         ["dock-size", p] => Intent::SetDockSize {
             pct: p.trim_end_matches('%').parse::<u32>().unwrap_or_else(|_| usage()),
         },
+        ["dock-mode"] => Intent::GetDockMode,
+        ["dock-mode", "auto"] => Intent::SetDockMode { mode: DockMode::AutoHide },
+        ["dock-mode", "always"] => Intent::SetDockMode { mode: DockMode::Always },
+        ["dock-reveal", "on"] => Intent::DockReveal { show: true },
+        ["dock-reveal", "off"] => Intent::DockReveal { show: false },
         ["zoom"] => Intent::ToggleZoom,
         ["spans"] => Intent::ListSpanGroups,
         ["span-app", app, on] => Intent::SetAppSpans {
@@ -198,6 +203,9 @@ fn main() {
         }
         Ok(Reply::DockSize { pct }) => {
             println!("dock {pct}%");
+        }
+        Ok(Reply::DockMode { mode }) => {
+            println!("dock {}", match mode { DockMode::AutoHide => "auto", DockMode::Always => "always" });
         }
         Ok(Reply::AppMenu { menu: None }) => {
             println!("none");

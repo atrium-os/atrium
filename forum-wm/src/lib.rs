@@ -566,6 +566,8 @@ pub mod displays {
         pub text_size_milli: u32,
         /// Relative dock height as a percentage of screen height (`0` = default 10%).
         pub dock_size_pct: u32,
+        /// Dock visibility mode (`AutoHide` = Intellihide default, `Always` = fixed).
+        pub dock_mode: forum_ctl::DockMode,
     }
 
     /// The set a list of monitors makes, as `sets` keys it: every monitor
@@ -688,6 +690,9 @@ pub mod displays {
             if self.dock_size_pct != 0 {
                 lines.push(format!("docksize {}", self.dock_size_pct));
             }
+            if self.dock_mode == forum_ctl::DockMode::Always {
+                lines.push("dockmode always".into());
+            }
             let mut t = String::from("# forum-wm: where each set of monitors sat, monitor UI sizes, span groups\n");
             for l in lines {
                 t.push_str(&l);
@@ -733,6 +738,11 @@ pub mod displays {
                             }
                         }
                     }
+                    Some(&"dockmode") if w.len() == 2 => match w[1] {
+                        "always" => m.dock_mode = forum_ctl::DockMode::Always,
+                        "auto" => m.dock_mode = forum_ctl::DockMode::AutoHide,
+                        _ => {}
+                    },
                     Some(&"bar") if w.len() == 2 => {
                         if let Ok(pt) = w[1].parse::<u32>() {
                             m.bar_pt = pt.clamp(forum_ctl::MIN_BAR_PT, forum_ctl::MAX_BAR_PT);
@@ -933,6 +943,15 @@ pub mod daemon {
         pub rect: WmRect,
     }
 
+    /// Registered floating `WmRole::Chrome` dock overlay geometry (points).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct DockOverlaySpec {
+        pub surface_id: u32,
+        pub w_pt: u32,
+        pub h_pt: u32,
+        pub margin_pt: u32,
+    }
+
     /// The WM core state: output geometry, the human's focus intent, and the
     /// space model (N virtual desktops + which is active + each app
     /// surface's space assignment).
@@ -1005,6 +1024,16 @@ pub mod daemon {
         /// Notifications for the user, (title, body), that the binary posts
         /// to Praeco: a span member held out for flapping (fresco-span.md §6).
         pub notices: Vec<(String, String)>,
+        /// Session-owned `WmRole::Chrome` dock overlay surface + point size.
+        dock_overlay: std::cell::Cell<Option<DockOverlaySpec>>,
+        /// Revealed by bottom hot-edge hover while in `AutoHide` mode.
+        dock_revealed: bool,
+        /// Temporarily pinned open (e.g. while the Applications view is open).
+        dock_pinned_open: bool,
+        /// Temporary preview deadline after resizing the dock in `AutoHide`.
+        dock_preview_until: std::cell::Cell<Option<std::time::Instant>>,
+        /// Last declared slot rects + monitor scale for pointer hit-mapping.
+        last_slots: std::cell::RefCell<Vec<(u32, WmRect, u32)>>,
     }
 
     pub use forum_ctl::Side;
@@ -1036,6 +1065,11 @@ pub mod daemon {
                 span_up: RefCell::new(None),
                 span_refused: RefCell::new(None),
                 notices: Vec::new(),
+                dock_overlay: std::cell::Cell::new(None),
+                dock_revealed: false,
+                dock_pinned_open: false,
+                dock_preview_until: std::cell::Cell::new(None),
+                last_slots: RefCell::new(Vec::new()),
             }
         }
 
@@ -1078,7 +1112,7 @@ pub mod daemon {
             Screen {
                 rect: WmRect { x: m.rect.x, y, w: m.rect.w, h },
                 bar_h: if primary { self.screen.bar_h } else { 0 },
-                dock_h: if primary { self.screen.dock_h } else { 0 },
+                dock_h: if primary { self.effective_dock_h() } else { 0 },
                 scale_milli: m.scale_milli,
             }
         }
@@ -1454,6 +1488,35 @@ pub mod daemon {
             }
         }
 
+        /// Active dock visibility mode (`AutoHide` or `Always`).
+        pub fn dock_mode(&self) -> forum_ctl::DockMode {
+            self.displays.dock_mode
+        }
+
+        /// Registered floating dock overlay (`WmRole::Chrome`), if active.
+        pub fn dock_overlay(&self) -> Option<DockOverlaySpec> {
+            self.dock_overlay.get()
+        }
+
+        /// Work-area bottom reservation actually withheld from windows (`0` when
+        /// the dock runs as an Intellihide Chrome overlay).
+        pub fn effective_dock_h(&self) -> i32 {
+            if self.displays.dock_mode == forum_ctl::DockMode::AutoHide && self.dock_overlay.get().is_some() {
+                0
+            } else {
+                self.screen.dock_h
+            }
+        }
+
+        /// Primary monitor screen in device pixels (using `monitors()` if known).
+        fn primary_screen(&self) -> Screen {
+            let mons = self.monitors();
+            match mons.first() {
+                Some(m) => self.screen_of(m, true),
+                None => Screen { dock_h: self.effective_dock_h(), ..self.screen },
+            }
+        }
+
         /// Set relative dock height percentage (`DOCK_SIZE_PERCENTS`; 0/10 = default).
         pub fn set_dock_size_pct(&mut self, pct: u32) -> io::Result<()> {
             if !forum_ctl::DOCK_SIZE_PERCENTS.contains(&pct) {
@@ -1464,7 +1527,188 @@ pub mod daemon {
                 self.displays.dock_size_pct = stored;
                 self.save_displays();
             }
+            if self.displays.dock_mode == forum_ctl::DockMode::AutoHide {
+                self.dock_preview_until.set(Some(
+                    std::time::Instant::now() + std::time::Duration::from_secs(3),
+                ));
+            }
             Ok(())
+        }
+
+        /// Switch between Intellihide (`AutoHide`) and always-visible (`Always`) dock.
+        pub fn set_dock_mode(&mut self, conn: &mut impl FrescoConn, mode: forum_ctl::DockMode) -> io::Result<()> {
+            if self.displays.dock_mode != mode {
+                self.displays.dock_mode = mode;
+                self.save_displays();
+            }
+            if mode == forum_ctl::DockMode::Always {
+                self.dock_revealed = false;
+                self.dock_preview_until.set(None);
+            }
+            let surfaces = conn.enumerate()?;
+            self.declare(conn, &surfaces).map(|_| ())
+        }
+
+        /// Register the session's floating `WmRole::Chrome` dock overlay surface.
+        /// When `surface_id == 0`, resolves the session's dock Chrome surface by
+        /// registry identity (`org.atrium.forum-dock`) or matching `min_size`.
+        /// Any caller trying to register a non-`Chrome` surface is denied.
+        pub fn set_dock_overlay(
+            &mut self,
+            conn: &mut impl FrescoConn,
+            surface_id: u32,
+            w_pt: u32,
+            h_pt: u32,
+            margin_pt: u32,
+        ) -> io::Result<()> {
+            let surfaces = conn.enumerate()?;
+            let resolved_id = if surface_id != 0 {
+                surfaces
+                    .iter()
+                    .find(|s| s.surface_id == surface_id && s.role == WmRole::Chrome)
+                    .map(|s| s.surface_id)
+            } else {
+                self.dock_overlay
+                    .get()
+                    .map(|d| d.surface_id)
+                    .filter(|&id| surfaces.iter().any(|s| s.surface_id == id && s.role == WmRole::Chrome))
+                    .or_else(|| {
+                        surfaces
+                            .iter()
+                            .find(|s| {
+                                s.role == WmRole::Chrome
+                                    && self
+                                        .registry
+                                        .resolve(s.owner_uid)
+                                        .is_some_and(|(_, app)| app == "org.atrium.forum-dock")
+                            })
+                            .map(|s| s.surface_id)
+                    })
+                    .or_else(|| {
+                        surfaces
+                            .iter()
+                            .find(|s| s.role == WmRole::Chrome && s.min_size == (w_pt, h_pt))
+                            .map(|s| s.surface_id)
+                    })
+            };
+            let Some(target_id) = resolved_id else {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "dock overlay requires a WmRole::Chrome surface",
+                ));
+            };
+            self.dock_overlay.set(Some(DockOverlaySpec {
+                surface_id: target_id,
+                w_pt: w_pt.clamp(48, 4096),
+                h_pt: h_pt.clamp(24, forum_ctl::MAX_RESERVE_PT),
+                margin_pt: margin_pt.min(64),
+            }));
+            self.declare(conn, &surfaces).map(|_| ())
+        }
+
+        /// Pin or unpin the dock overlay open (used by `Applications` view).
+        pub fn set_dock_reveal(&mut self, conn: &mut impl FrescoConn, show: bool) -> io::Result<()> {
+            self.dock_pinned_open = show;
+            if !show {
+                self.dock_revealed = false;
+            }
+            let surfaces = conn.enumerate()?;
+            self.declare(conn, &surfaces).map(|_| ())
+        }
+
+        /// Bottom-centered screen rectangle (device px) for the Chrome dock overlay.
+        pub fn dock_overlay_rect(&self, screen: &Screen, spec: DockOverlaySpec) -> WmRect {
+            let w = screen.px(spec.w_pt as i32).clamp(1, screen.rect.w.max(1));
+            let h = screen.px(spec.h_pt as i32).clamp(1, screen.rect.h.max(1));
+            let m = screen.px(spec.margin_pt as i32);
+            let x = screen.rect.x + (screen.rect.w - w) / 2;
+            let bar_bottom = screen.rect.y + screen.px(screen.bar_h);
+            let y = (screen.rect.y + screen.rect.h - h - m).max(bar_bottom);
+            WmRect { x, y, w, h }
+        }
+
+        fn dock_overlay_visible(&self, active_primary: &[WmSurfaceInfo], now: std::time::Instant) -> bool {
+            let preview = self.dock_preview_until.get().is_some_and(|until| {
+                if now < until {
+                    true
+                } else {
+                    self.dock_preview_until.set(None);
+                    false
+                }
+            });
+            if self.displays.dock_mode == forum_ctl::DockMode::Always
+                || self.dock_pinned_open
+                || self.dock_revealed
+                || preview
+            {
+                return true;
+            }
+            !active_primary.iter().any(|s| {
+                matches!(s.role, WmRole::Document | WmRole::Panel | WmRole::Dialog | WmRole::Pip)
+            })
+        }
+
+        /// React to pointer motion (coordinates in points relative to `window_id`)
+        /// for bottom hot-edge Intellihide reveal and sticky auto-hide.
+        pub fn on_pointer_motion(
+            &mut self,
+            conn: &mut impl FrescoConn,
+            window_id: u32,
+            x_pt: f32,
+            y_pt: f32,
+        ) -> io::Result<bool> {
+            let Some(spec) = self.dock_overlay.get() else {
+                return Ok(false);
+            };
+            if self.displays.dock_mode != forum_ctl::DockMode::AutoHide {
+                return Ok(false);
+            }
+            let primary = self.primary_screen();
+            let (ox, oy, scale_milli) = if window_id == 0 {
+                (0.0_f32, 0.0_f32, primary.scale_milli.max(1))
+            } else if let Some((_, r, sc)) = self.last_slots.borrow().iter().find(|(id, _, _)| *id == window_id) {
+                (r.x as f32, r.y as f32, (*sc).max(1))
+            } else {
+                return Ok(false);
+            };
+            let scale = scale_milli as f32 / 1000.0;
+            let gx = ox + x_pt * scale;
+            let gy = oy + y_pt * scale;
+            let sr = primary.rect;
+            let on_primary = gx >= sr.x as f32
+                && gx < (sr.x + sr.w) as f32
+                && gy >= sr.y as f32
+                && gy <= (sr.y + sr.h) as f32;
+            let hot_px = primary.px(4).max(2) as f32;
+            let dock_r = self.dock_overlay_rect(&primary, spec);
+            let reveal = if self.dock_revealed {
+                window_id == spec.surface_id
+                    || (on_primary
+                        && gy >= (dock_r.y - primary.px(14)) as f32
+                        && gx >= (dock_r.x - primary.px(24)) as f32
+                        && gx <= (dock_r.x + dock_r.w + primary.px(24)) as f32)
+            } else {
+                on_primary && gy >= (sr.y + sr.h) as f32 - hot_px
+            };
+            if reveal == self.dock_revealed {
+                return Ok(false);
+            }
+            self.dock_revealed = reveal;
+            self.reconcile(conn)?;
+            Ok(true)
+        }
+
+        /// Expire temporary dock size preview timer when due.
+        pub fn tick_dock_preview(&mut self, conn: &mut impl FrescoConn) -> io::Result<bool> {
+            let Some(until) = self.dock_preview_until.get() else {
+                return Ok(false);
+            };
+            if std::time::Instant::now() < until {
+                return Ok(false);
+            }
+            self.dock_preview_until.set(None);
+            self.reconcile(conn)?;
+            Ok(true)
         }
 
         /// The dock reported how tall it draws (`Intent::ReserveBottom`, in
@@ -1748,7 +1992,10 @@ pub mod daemon {
                 return WmDeclareLayoutPayload { slots, focus: su.window, focus_cause: 0 };
             }
             match mons.as_slice() {
-                [] => return self.layout_on(&self.screen, active, self.focus_intent),
+                [] => {
+                    let sc = Screen { dock_h: self.effective_dock_h(), ..self.screen };
+                    return self.layout_on(&sc, active, self.focus_intent);
+                }
                 // One monitor left (the others gone, or within their grace):
                 // everything on it, sized to it rather than to the desktop.
                 [m] => return self.layout_on(&self.screen_of(m, true), active, self.focus_intent),
@@ -1784,6 +2031,14 @@ pub mod daemon {
             let mut l = self.layout_on_roles(screen, active, focus_intent);
             crate::fit_min_sizes(&mut l, screen, active);
             crate::place_pip(&mut l, screen, active, self.pip_corner);
+            if let Some(spec) = self.dock_overlay.get() {
+                if active.iter().any(|s| s.surface_id == spec.surface_id && s.role == WmRole::Chrome) {
+                    if let Some(slot) = l.slots.iter_mut().find(|s| s.surface_id == spec.surface_id) {
+                        slot.rect = self.dock_overlay_rect(screen, spec);
+                        slot.layer = crate::layer(WmRole::Chrome);
+                    }
+                }
+            }
             l
         }
 
@@ -1823,6 +2078,11 @@ pub mod daemon {
         fn declare(&self, conn: &mut impl FrescoConn, surfaces: &[WmSurfaceInfo])
             -> io::Result<WmDeclareLayoutPayload>
         {
+            if let Some(spec) = self.dock_overlay.get() {
+                if !surfaces.iter().any(|s| s.surface_id == spec.surface_id && s.role == WmRole::Chrome) {
+                    self.dock_overlay.set(None);
+                }
+            }
             let active: Vec<WmSurfaceInfo> = surfaces
                 .iter()
                 .filter(|s| shown_in_space(s, &self.assignment, self.active))
@@ -1834,8 +2094,63 @@ pub mod daemon {
             conn.declare_layout(&layout)?;
             self.declared_focus.set(layout.focus);
 
+            let mons = self.monitors();
+            {
+                let mut ls = self.last_slots.borrow_mut();
+                ls.clear();
+                for s in &layout.slots {
+                    let sc = if mons.len() > 1 {
+                        active
+                            .iter()
+                            .find(|info| info.surface_id == s.surface_id)
+                            .and_then(|info| {
+                                let mid = self.monitor_of(info, &mons);
+                                mons.iter().find(|m| m.identity == mid).map(|m| m.scale_milli)
+                            })
+                            .unwrap_or(self.screen.scale_milli)
+                    } else if let Some(m) = mons.first() {
+                        m.scale_milli
+                    } else {
+                        self.screen.scale_milli
+                    };
+                    ls.push((s.surface_id, s.rect, sc));
+                }
+            }
+
+            let dock_id = self
+                .dock_overlay
+                .get()
+                .map(|d| d.surface_id)
+                .filter(|id| layout.slots.iter().any(|s| s.surface_id == *id))
+                .filter(|id| active.iter().any(|s| s.surface_id == *id && s.role == WmRole::Chrome));
+            let dock_visible = if dock_id.is_some() {
+                let primary = mons.first().map_or(0, |m| m.identity);
+                let active_primary: Vec<WmSurfaceInfo> = if mons.len() > 1 {
+                    active.iter().filter(|s| self.monitor_of(s, &mons) == primary).cloned().collect()
+                } else {
+                    active.clone()
+                };
+                self.dock_overlay_visible(&active_primary, std::time::Instant::now())
+            } else {
+                true
+            };
+
             let placed: HashSet<u32> = layout.slots.iter().map(|s| s.surface_id).collect();
-            let mut decisions = rendering_decisions(&layout); // occlusion among placed
+            let mut decisions = if let Some(did) = dock_id.filter(|_| !dock_visible) {
+                let mut vis_layout = layout.clone();
+                vis_layout.slots.retain(|s| s.surface_id != did);
+                let mut d = rendering_decisions(&vis_layout);
+                d.push(WmSetRenderingPayload { surface_id: did, rendering: false });
+                d
+            } else {
+                let mut d = rendering_decisions(&layout); // occlusion among placed
+                if let Some(did) = dock_id {
+                    if let Some(entry) = d.iter_mut().find(|x| x.surface_id == did) {
+                        entry.rendering = true;
+                    }
+                }
+                d
+            };
             for s in surfaces.iter().filter(|s| !placed.contains(&s.surface_id)) {
                 decisions.push(WmSetRenderingPayload { surface_id: s.surface_id, rendering: false });
             }
@@ -1896,6 +2211,13 @@ pub mod daemon {
             } else {
                 conn.embed_parent(clicked)?.unwrap_or(clicked)
             };
+            if !self.dock_overlay.get().is_some_and(|d| d.surface_id == clicked)
+                && (self.dock_revealed || self.dock_preview_until.get().is_some())
+            {
+                self.dock_revealed = false;
+                self.dock_preview_until.set(None);
+                let _ = self.declare(conn, &surfaces);
+            }
             match resolve_click_focus(&active, clicked, Some(resolved)) {
                 Some(id) => {
                     self.focus_intent = Some(id);
@@ -2106,6 +2428,26 @@ pub mod control {
             },
             Intent::GetDockSize => Reply::DockSize { pct: wm.dock_size_pct() },
             Intent::SetDockSize { pct } => match wm.set_dock_size_pct(pct) {
+                Ok(()) => {
+                    if wm.dock_mode() == forum_ctl::DockMode::AutoHide && wm.dock_overlay().is_some() {
+                        let _ = wm.reconcile(conn);
+                    }
+                    Reply::Ack
+                }
+                Err(e) => Reply::Err { message: e.to_string() },
+            },
+            Intent::GetDockMode => Reply::DockMode { mode: wm.dock_mode() },
+            Intent::SetDockMode { mode } => match wm.set_dock_mode(conn, mode) {
+                Ok(()) => Reply::Ack,
+                Err(e) => Reply::Err { message: e.to_string() },
+            },
+            Intent::DockOverlay { surface_id, w_pt, h_pt, margin_pt } => {
+                match wm.set_dock_overlay(conn, surface_id, w_pt, h_pt, margin_pt) {
+                    Ok(()) => Reply::Ack,
+                    Err(e) => Reply::Err { message: e.to_string() },
+                }
+            }
+            Intent::DockReveal { show } => match wm.set_dock_reveal(conn, show) {
                 Ok(()) => Reply::Ack,
                 Err(e) => Reply::Err { message: e.to_string() },
             },
@@ -3368,6 +3710,86 @@ mod tests {
         assert_eq!(handle_intent(&mut wm, &mut conn, Intent::SetDockSize { pct: 10 }), Reply::Ack);
         assert_eq!(wm.displays.dock_size_pct, 0);
         assert_eq!(handle_intent(&mut wm, &mut conn, Intent::GetDockSize), Reply::DockSize { pct: 10 });
+    }
+
+    #[test]
+    fn dock_overlay_requires_chrome_and_intellihide_reclaims_work_area() {
+        let mut wm = Wm::new(screen());
+        let mut conn = MockConn {
+            surfaces: vec![
+                surf(1, WmRole::Background),
+                surf(2, WmRole::Chrome), // bar
+                surf(3, WmRole::Chrome), // dock overlay
+                surf(4, WmRole::Document),
+            ],
+            ..Default::default()
+        };
+        // Non-Chrome surface cannot register as dock overlay.
+        assert!(matches!(
+            handle_intent(&mut wm, &mut conn, Intent::DockOverlay { surface_id: 4, w_pt: 340, h_pt: 62, margin_pt: 11 }),
+            Reply::Err { .. }
+        ));
+        // ReserveBottom keeps its value for Always mode, while AutoHide reclaims full work area.
+        assert_eq!(handle_intent(&mut wm, &mut conn, Intent::ReserveBottom { pt: 73 }), Reply::Ack);
+        assert_eq!(
+            handle_intent(&mut wm, &mut conn, Intent::DockOverlay { surface_id: 3, w_pt: 340, h_pt: 62, margin_pt: 11 }),
+            Reply::Ack
+        );
+        let doc_slot = conn.declared.as_ref().unwrap().slots.iter().find(|s| s.surface_id == 4).unwrap().rect;
+        assert_eq!(doc_slot, WmRect { x: 0, y: 24, w: 1920, h: 1080 - 24 }, "AutoHide gives full work area");
+        let dock_ren = conn.rendering.iter().find(|r| r.surface_id == 3).unwrap().rendering;
+        assert!(!dock_ren, "dock overlay hidden while document is open and cursor is away");
+
+        // Hot-edge hover at the bottom reveals the centered floating dock overlay.
+        assert!(wm.on_pointer_motion(&mut conn, 4, 500.0, (1080 - 24 - 1) as f32).unwrap());
+        let dock_slot = conn.declared.as_ref().unwrap().slots.iter().find(|s| s.surface_id == 3).unwrap().rect;
+        assert_eq!(dock_slot, WmRect { x: (1920 - 340) / 2, y: 1080 - 62 - 11, w: 340, h: 62 });
+        assert!(conn.rendering.iter().find(|r| r.surface_id == 3).unwrap().rendering, "revealed on bottom hover");
+
+        // Hovering inside the revealed overlay keeps it open; moving up into document hides it.
+        assert!(!wm.on_pointer_motion(&mut conn, 3, 100.0, 20.0).unwrap());
+        assert!(wm.on_pointer_motion(&mut conn, 4, 500.0, 200.0).unwrap());
+        assert!(!conn.rendering.iter().find(|r| r.surface_id == 3).unwrap().rendering, "hides when cursor leaves");
+
+        // Switching to Always mode reserves the bottom band and keeps the overlay visible; DisplayMemory persists it.
+        assert_eq!(handle_intent(&mut wm, &mut conn, Intent::SetDockMode { mode: forum_ctl::DockMode::Always }), Reply::Ack);
+        let doc_slot = conn.declared.as_ref().unwrap().slots.iter().find(|s| s.surface_id == 4).unwrap().rect;
+        assert_eq!(doc_slot.h, 1080 - 24 - 73, "Always mode reserves dock height");
+        assert!(conn.rendering.iter().find(|r| r.surface_id == 3).unwrap().rendering);
+        let parsed = crate::displays::DisplayMemory::from_text(&wm.displays.to_text());
+        assert_eq!(parsed.dock_mode, forum_ctl::DockMode::Always);
+    }
+
+    #[test]
+    fn empty_desktop_keeps_autohide_dock_visible() {
+        let mut wm = Wm::new(screen());
+        let mut conn = MockConn {
+            surfaces: vec![surf(1, WmRole::Background), surf(2, WmRole::Chrome), surf(3, WmRole::Chrome)],
+            ..Default::default()
+        };
+        assert_eq!(
+            handle_intent(&mut wm, &mut conn, Intent::DockOverlay { surface_id: 3, w_pt: 340, h_pt: 62, margin_pt: 11 }),
+            Reply::Ack
+        );
+        assert!(conn.rendering.iter().find(|r| r.surface_id == 3).unwrap().rendering, "visible when no app covers desktop");
+    }
+
+    #[test]
+    fn dock_overlay_zero_id_resolves_dock_and_ignores_top_bar() {
+        let mut wm = Wm::new(screen());
+        let bar = surf(1, WmRole::Chrome);
+        let dock_ov = WmSurfaceInfo { min_size: (337, 62), ..surf(3, WmRole::Chrome) };
+        let mut conn = MockConn {
+            surfaces: vec![bar, surf(2, WmRole::Background), dock_ov, surf(4, WmRole::Document)],
+            ..Default::default()
+        };
+        assert_eq!(
+            handle_intent(&mut wm, &mut conn, Intent::DockOverlay { surface_id: 0, w_pt: 337, h_pt: 62, margin_pt: 11 }),
+            Reply::Ack
+        );
+        assert_eq!(wm.dock_overlay().map(|d| d.surface_id), Some(3));
+        let bar_slot = conn.declared.as_ref().unwrap().slots.iter().find(|s| s.surface_id == 1).unwrap().rect;
+        assert_eq!(bar_slot, WmRect { x: 0, y: 0, w: 1920, h: 24 }, "forum-bar stays full width at top");
     }
 
     #[test]
