@@ -12,7 +12,8 @@
 #
 # Environment overrides:
 #   VAAHANA_BIN      default: $HOME/src/vaahana/target/release/vaahana
-#   VAAHANA_UEFI_X86 default: $HOME/src/vaahana/guest/uefi/vaahana-uefi-x86.fd
+#   VAAHANA_UEFI_X86 default: $HOME/src/vaahana/guest/uefi/vaahana-uefi-x86-tpm2.fd (fallback: vaahana-uefi-x86.fd)
+#   REQUIRE_FW_PCR9  1 to require firmware EFI_TCG2_PROTOCOL PCR 9 + non-zero PCR 4 (auto=1 when using *-tpm2.fd)
 #   BASE_RAW         default: $HOME/atrium-vm/vaahana-amd64/base.raw
 #   KLP_OBJ_ROOT     default: $HOME/atrium-vm/klp-obj-amd64 (read-only)
 #   LOADER_LUA_EFI   default: /tmp/atrium-p5b-obj/Users/girivs/src/bsd/freebsd-src/usr/src/amd64.amd64/stand/efi/loader_lua/loader_lua.efi
@@ -45,7 +46,20 @@ VAAHANA_BIN="${VAAHANA_BIN:-$HOME/src/vaahana/target/release/vaahana}"
 if [ ! -x "$VAAHANA_BIN" ]; then
     VAAHANA_BIN="$(command -v vaahana 2>/dev/null || true)"
 fi
-VAAHANA_UEFI_X86="${VAAHANA_UEFI_X86:-$HOME/src/vaahana/guest/uefi/vaahana-uefi-x86.fd}"
+if [ -z "${VAAHANA_UEFI_X86:-}" ]; then
+    if [ -f "$HOME/src/vaahana/guest/uefi/vaahana-uefi-x86-tpm2.fd" ]; then
+        VAAHANA_UEFI_X86="$HOME/src/vaahana/guest/uefi/vaahana-uefi-x86-tpm2.fd"
+    else
+        VAAHANA_UEFI_X86="$HOME/src/vaahana/guest/uefi/vaahana-uefi-x86.fd"
+    fi
+fi
+if [ -z "${REQUIRE_FW_PCR9:-}" ]; then
+    case "$VAAHANA_UEFI_X86" in
+        *-tpm2.fd|*-tpm2-*.fd) REQUIRE_FW_PCR9=1 ;;
+        *) REQUIRE_FW_PCR9=0 ;;
+    esac
+fi
+export REQUIRE_FW_PCR9
 BASE_RAW="${BASE_RAW:-$HOME/atrium-vm/vaahana-amd64/base.raw}"
 KLP_OBJ_ROOT="${KLP_OBJ_ROOT:-$HOME/atrium-vm/klp-obj-amd64}"
 KLP_KERNEL_OBJ="${KLP_KERNEL_OBJ:-$KLP_OBJ_ROOT/Users/girivs/src/bsd/freebsd-src/usr/src/amd64.amd64/sys/ATRIUM-NODEBUG}"
@@ -769,12 +783,12 @@ if [ "$UMACH" = "amd64" ] && [ "$KIDENT" = "ATRIUM-NODEBUG" ] && [ "$KFILE" = "/
    [ "$EN" = "1" ] && [ "$KS" = "1" ] && [ "$KCNT" = "1" ]; then
     if [ "$PCR9" = "1" ]; then
         rec "boot_p5b_swtpm_measured" 0 "amd64 ATRIUM-NODEBUG /dev/tpm0 present manifest_verified=1 pcr9_measured=1 (firmware TCG2) release=$MREL key_count=1"
-    elif [ "$PCR9" = "0" ]; then
+    elif [ "$PCR9" = "0" ] && [ "__REQ_FW_PCR9__" != "1" ]; then
         MANIFEST_SHA256=$(sha256 -q /boot/kernel/boot.manifest)
         /usr/local/bin/arca-probe - pcr-extend /dev/tpm0 9 "$MANIFEST_SHA256" >/dev/null
         rec "boot_p5b_swtpm_measured" 0 "amd64 ATRIUM-NODEBUG /dev/tpm0 present manifest_verified=1 pcr9_measured=0 (vaahana-uefi-x86.fd CloudHvX64 lacks Tcg2Dxe; extended PCR9 with SHA256(boot.manifest)) release=$MREL key_count=1"
     else
-        rec "boot_p5b_swtpm_measured" 1 "unexpected pcr9_measured='$PCR9'"
+        rec "boot_p5b_swtpm_measured" 1 "unexpected pcr9_measured='$PCR9' (REQUIRE_FW_PCR9=__REQ_FW_PCR9__)"
     fi
 else
     rec "boot_p5b_swtpm_measured" 1 "m=$UMACH i=$KIDENT bf=$KFILE tpm0=$TPM0_OK mver=$MVER mrel=$MREL pcr9=$PCR9 en=$EN ks=$KS kcnt=$KCNT"
@@ -792,10 +806,11 @@ EXP_TOOL=$(printf '%s\n' "$PCR9_OUT" | sed -n 's/^EXPECTED_PCR9=//p')
 PCR9_MATCH=$(printf '%s\n' "$PCR9_OUT" | sed -n 's/^PCR9_MATCH=//p')
 if [ $PROBE_RC -eq 0 ] && [ $PCR9_RC -eq 0 ] && [ "$PCR9_MATCH" = "1" ] && \
    [ -n "$LIVE_PCR9" ] && [ "$LIVE_PCR9" = "$EXP_HOST" ] && [ "$LIVE_PCR9" = "$EXP_TOOL" ] && \
+   ( [ "__REQ_FW_PCR9__" != "1" ] || ( [ -n "$LIVE_PCR4" ] && [ "$LIVE_PCR4" != "0000000000000000000000000000000000000000000000000000000000000000" ] ) ) && \
    echo "$PROBE_OUT" | grep -q "present: true" && echo "$PROBE_OUT" | grep -q "loader_measured: true"; then
-    rec "atrium_tpm_live_pcr9_match" 0 "live swtpm PCR9=$LIVE_PCR9 == SHA256(0^32||SHA256(boot.manifest))"
+    rec "atrium_tpm_live_pcr9_match" 0 "live swtpm PCR4=$LIVE_PCR4 PCR9=$LIVE_PCR9 == SHA256(0^32||SHA256(boot.manifest))"
 else
-    rec "atrium_tpm_live_pcr9_match" 1 "probe_rc=$PROBE_RC pcr9_rc=$PCR9_RC match=$PCR9_MATCH live=$LIVE_PCR9 host=$EXP_HOST tool=$EXP_TOOL"
+    rec "atrium_tpm_live_pcr9_match" 1 "probe_rc=$PROBE_RC pcr9_rc=$PCR9_RC match=$PCR9_MATCH pcr4=$LIVE_PCR4 live=$LIVE_PCR9 host=$EXP_HOST tool=$EXP_TOOL"
 fi
 
 # 3. Prepare devfs ruleset 32 + arcad users + ATRMBPL2 PolicyAuthorize boot.policy over real PCR 4 + PCR 9
@@ -985,6 +1000,7 @@ kenv > "$D/final_kenv.txt" 2>&1
 sysctl kern.klp kern.kld kern.atrium_ksig kern.supported_archs > "$D/final_sysctls.txt" 2>&1
 cp "$LOG_DIR"/*.log "$D/" 2>/dev/null || true
 """
+        guest_script = guest_script.replace("__REQ_FW_PCR9__", os.environ.get("REQUIRE_FW_PCR9", "0"))
         b64 = base64.b64encode(guest_script.encode()).decode()
         send_cmd(proc, reader, f"printf '%s' '{b64}' | b64decode -r > /var/tmp/w5p5b/run_gate.sh && chmod 755 /var/tmp/w5p5b/run_gate.sh", "WRSCR", 60)
         guest_out = send_cmd(proc, reader, "sh /var/tmp/w5p5b/run_gate.sh; echo GUEST_DONE=$?", "GRUN", 300)
