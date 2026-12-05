@@ -431,7 +431,13 @@ impl BarView {
 /// A right-row icon: Phosphor glyph centered inside a 22×22 hover/press pill.
 fn icon_glyph(ctx: &mut Ctx, glyph: char, on_click: Option<Box<dyn Fn() + 'static>>) {
     let t = ctx.theme;
-    let id = ctx.push(Node::Rect { rect: Rect::new(0.0, 0.0, 22.0, 22.0), fill: Color::TRANSPARENT, radius: radius::SM });
+    let id = ctx.push(Node::stack_filled(
+        Axis::Horizontal,
+        Rect::new(0.0, 0.0, 22.0, 22.0),
+        0.0,
+        Color::TRANSPARENT,
+        radius::SM,
+    ));
     ctx.set_flex(id, FlexStyle {
         align: pergola::Align::Center,
         justify: pergola::Justify::Center,
@@ -440,8 +446,8 @@ fn icon_glyph(ctx: &mut Ctx, glyph: char, on_click: Option<Box<dyn Fn() + 'stati
     let hovered = ctx.is_hovered(id);
     let pressed = ctx.is_pressed(id);
     if pressed || hovered {
-        if let Some(Node::Rect { fill, .. }) = ctx.tree.get_mut(id) {
-            *fill = if pressed { t.state_pressed() } else { t.state_hover() };
+        if let Some(Node::Stack { fill, .. }) = ctx.tree.get_mut(id) {
+            *fill = Some(if pressed { t.state_pressed() } else { t.state_hover() });
         }
     }
     let ink = if hovered || pressed { t.accent_fg() } else { t.text_secondary() };
@@ -482,21 +488,26 @@ impl View for BarView {
         // Brand: 18px architectural deep-teal emblem + `atrium` in Mono 600.
         let brand = ctx.push(Node::hstack(Rect::ZERO_SIZED, 8.0));
         ctx.set_flex(brand, FlexStyle { align: pergola::Align::Center, ..FlexStyle::default() });
-        let mark = ctx.push(Node::Rect {
-            rect: Rect::new(0.0, 0.0, 18.0, 18.0),
-            fill: t.brand_border(),
-            radius: radius::XS,
-        });
+        let mark = ctx.push(Node::stack_filled(
+            Axis::Horizontal,
+            Rect::new(0.0, 0.0, 18.0, 18.0),
+            0.0,
+            t.brand_border(),
+            radius::XS,
+        ));
         ctx.set_flex(mark, FlexStyle {
             padding: stroke::DEFAULT,
             align: pergola::Align::Center,
+            justify: pergola::Justify::Center,
             ..FlexStyle::default()
         });
-        let inner = ctx.push(Node::Rect {
-            rect: Rect::new(0.0, 0.0, 16.0, 16.0),
-            fill: t.brand_bg(),
-            radius: (radius::XS - stroke::DEFAULT).max(0.0),
-        });
+        let inner = ctx.push(Node::stack_filled(
+            Axis::Horizontal,
+            Rect::new(0.0, 0.0, 16.0, 16.0),
+            0.0,
+            t.brand_bg(),
+            (radius::XS - stroke::DEFAULT).max(0.0),
+        ));
         ctx.set_flex(inner, FlexStyle {
             padding_x: Some(3.0),
             align: pergola::Align::Center,
@@ -2138,5 +2149,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn right_row_icons_and_brand_bar_lay_out_in_place_not_origin() {
+        pergola::text::clear_measurer();
+        let view = sample_view();
+        view.w.set(1280.0);
+        let (mut tree, _) = render(&view, Semantic::LIGHT);
+        let roots: Vec<_> = tree.roots().collect();
+        for r in roots {
+            pergola::layout::layout(&mut tree, r);
+        }
+
+        let expected = [
+            phosphor::BATTERY_CHARGING,
+            phosphor::PULSE,
+            phosphor::MOON,
+            phosphor::BELL,
+            phosphor::LOCK_SIMPLE,
+        ];
+        let mut prev_x = 700.0_f32;
+        for g in expected {
+            let s = g.to_string();
+            let rect = tree.iter().find_map(|(_, n)| match n {
+                Node::Text { content, rect, .. } if *content == s => Some(*rect),
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing bar glyph {g:?}"));
+            assert!(rect.x() > prev_x, "glyph {g:?} collapsed/out-of-order at x={} (prev {prev_x})", rect.x());
+            assert!(rect.y() > 5.0 && rect.y() < 38.0, "glyph {g:?} y={} outside bar", rect.y());
+            prev_x = rect.x();
+        }
+
+        let brand_bar = tree.iter().find_map(|(_, n)| match n {
+            Node::Rect { rect, fill, .. }
+                if rect.w() == 2.0 && rect.h() == 10.0 && *fill == Semantic::LIGHT.brand_fg() => Some(*rect),
+            _ => None,
+        }).expect("missing brand accent bar");
+        assert!(brand_bar.x() >= 14.0 && brand_bar.x() <= 32.0, "brand bar unplaced at {:?}", brand_bar);
+        assert!(brand_bar.y() > 5.0, "brand bar y={} outside emblem", brand_bar.y());
     }
 }
