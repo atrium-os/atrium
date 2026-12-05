@@ -7,12 +7,13 @@ pub mod cli;
 pub mod first_boot;
 pub mod gpu_trial_sheet;
 pub mod oobe_config;
+pub mod provision;
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
     use std::os::unix::fs::MetadataExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
 
@@ -1329,6 +1330,678 @@ cross_persona_crossing = false
         run_first_boot_cli(&oobe_path, &pass_ok, None, &backend_stdout).unwrap();
         assert!(!oobe_path.exists());
         assert!(backend_stdout.record().is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // 6. Account Provisioning (--provision-account) & rc.d/atrium-oobe tests
+    // ────────────────────────────────────────────────────────────────────────
+
+    struct MockProvisionOps {
+        users: std::sync::Mutex<std::collections::BTreeMap<String, (u32, u32)>>,
+        groups: std::sync::Mutex<std::collections::BTreeMap<String, u32>>,
+        next_uid: std::sync::atomic::AtomicU32,
+        next_gid: std::sync::atomic::AtomicU32,
+        created_users: std::sync::Mutex<Vec<(String, String, PathBuf)>>,
+        created_groups: std::sync::Mutex<Vec<String>>,
+        chown_calls: std::sync::Mutex<Vec<(PathBuf, u32, u32)>>,
+    }
+
+    impl MockProvisionOps {
+        fn new(with_ostiarius: bool) -> Self {
+            let mut users = std::collections::BTreeMap::new();
+            if with_ostiarius {
+                users.insert("_ostiarius".to_string(), (50093, 50093));
+            }
+            Self {
+                users: std::sync::Mutex::new(users),
+                groups: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+                next_uid: std::sync::atomic::AtomicU32::new(1001),
+                next_gid: std::sync::atomic::AtomicU32::new(1001),
+                created_users: std::sync::Mutex::new(Vec::new()),
+                created_groups: std::sync::Mutex::new(Vec::new()),
+                chown_calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn recorded_owner(&self, path: &Path) -> Option<(u32, u32)> {
+            self.chown_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|(p, _, _)| p == path)
+                .map(|(_, u, g)| (*u, *g))
+        }
+
+        fn recorded_temp_owner(&self, dir: &Path, prefix: &str) -> Option<(u32, u32)> {
+            self.chown_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|(p, _, _)| {
+                    p.parent() == Some(dir)
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with(prefix))
+                })
+                .map(|(_, u, g)| (*u, *g))
+        }
+    }
+
+    impl crate::provision::ProvisionOps for MockProvisionOps {
+        fn lookup_user(&self, user: &str) -> Result<Option<(u32, u32)>, String> {
+            Ok(self.users.lock().unwrap().get(user).copied())
+        }
+
+        fn create_user(
+            &self,
+            user: &str,
+            full_name: &str,
+            home_dir: &Path,
+        ) -> Result<(u32, u32), String> {
+            let uid = self.next_uid.fetch_add(1, Ordering::Relaxed);
+            let gid = uid;
+            std::fs::create_dir_all(home_dir).map_err(|e| e.to_string())?;
+            self.users
+                .lock()
+                .unwrap()
+                .insert(user.to_string(), (uid, gid));
+            self.created_users.lock().unwrap().push((
+                user.to_string(),
+                full_name.to_string(),
+                home_dir.to_path_buf(),
+            ));
+            Ok((uid, gid))
+        }
+
+        fn lookup_group(&self, group: &str) -> Result<Option<u32>, String> {
+            Ok(self.groups.lock().unwrap().get(group).copied())
+        }
+
+        fn create_group(&self, group: &str) -> Result<u32, String> {
+            let gid = self.next_gid.fetch_add(1, Ordering::Relaxed);
+            self.groups.lock().unwrap().insert(group.to_string(), gid);
+            self.created_groups.lock().unwrap().push(group.to_string());
+            Ok(gid)
+        }
+
+        fn chown_path(&self, path: &Path, uid: u32, gid: u32) -> Result<(), String> {
+            self.chown_calls
+                .lock()
+                .unwrap()
+                .push((path.to_path_buf(), uid, gid));
+            Ok(())
+        }
+
+        fn verify_dir_owner(&self, _path: &Path, _expected_uid: u32) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cli_parses_provision_account_and_rejects_bad_flags() {
+        use crate::provision::{
+            resolve_oobe_pending_path_in, DEFAULT_HANDOFF_DIR, DEFAULT_HANDOFF_USER,
+            DEFAULT_HOME_BASE, DEFAULT_POLICY_DIR,
+        };
+        use crate::oobe_config::DEFAULT_OOBE_PENDING_PATH;
+
+        assert!(USAGE.contains("--provision-account"));
+
+        // Defaults
+        assert_eq!(
+            parse_args(["--provision-account"]).unwrap(),
+            Command::ProvisionAccount {
+                oobe_file: PathBuf::from(DEFAULT_OOBE_PENDING_PATH),
+                policy_dir: PathBuf::from(DEFAULT_POLICY_DIR),
+                home_base: PathBuf::from(DEFAULT_HOME_BASE),
+                handoff_dir: Some(PathBuf::from(DEFAULT_HANDOFF_DIR)),
+                handoff_user: Some(DEFAULT_HANDOFF_USER.to_string()),
+            }
+        );
+
+        // Explicit overrides
+        assert_eq!(
+            parse_args([
+                "--provision-account",
+                "--oobe-file",
+                "/tmp/oobe.toml",
+                "--policy-dir",
+                "/tmp/pol",
+                "--home-base",
+                "/tmp/homes",
+                "--handoff-dir",
+                "/tmp/handoff",
+                "--handoff-user",
+                "_custom_ost",
+            ])
+            .unwrap(),
+            Command::ProvisionAccount {
+                oobe_file: PathBuf::from("/tmp/oobe.toml"),
+                policy_dir: PathBuf::from("/tmp/pol"),
+                home_base: PathBuf::from("/tmp/homes"),
+                handoff_dir: Some(PathBuf::from("/tmp/handoff")),
+                handoff_user: Some("_custom_ost".to_string()),
+            }
+        );
+
+        // --no-handoff clears both handoff_dir and handoff_user
+        assert_eq!(
+            parse_args(["--provision-account", "--no-handoff"]).unwrap(),
+            Command::ProvisionAccount {
+                oobe_file: PathBuf::from(DEFAULT_OOBE_PENDING_PATH),
+                policy_dir: PathBuf::from(DEFAULT_POLICY_DIR),
+                home_base: PathBuf::from(DEFAULT_HOME_BASE),
+                handoff_dir: None,
+                handoff_user: None,
+            }
+        );
+
+        // Missing flag values
+        for flag in [
+            "--oobe-file",
+            "--policy-dir",
+            "--home-base",
+            "--handoff-dir",
+            "--handoff-user",
+        ] {
+            assert_eq!(
+                parse_args(["--provision-account", flag]),
+                Err(CliError::MissingValue(flag))
+            );
+            assert_eq!(
+                parse_args(["--provision-account", flag, ""]),
+                Err(CliError::MissingValue(flag))
+            );
+        }
+
+        // Bad --handoff-user
+        for bad in ["root", "toor", "ROOT", "../evil", "bad;user", "-dash"] {
+            assert_eq!(
+                parse_args(["--provision-account", "--handoff-user", bad]),
+                Err(CliError::InvalidHandoffUser(bad.to_string()))
+            );
+        }
+
+        // --no-handoff conflict
+        assert_eq!(
+            parse_args(["--provision-account", "--no-handoff", "--handoff-dir", "/tmp/h"]),
+            Err(CliError::ConflictingHandoffFlags)
+        );
+        assert_eq!(
+            parse_args([
+                "--provision-account",
+                "--handoff-user",
+                "_ostiarius",
+                "--no-handoff"
+            ]),
+            Err(CliError::ConflictingHandoffFlags)
+        );
+
+        // Mode & flag exclusions
+        assert_eq!(
+            parse_args(["--provision-account", "--first-boot"]),
+            Err(CliError::ConflictingModes)
+        );
+        assert_eq!(
+            parse_args(["--provision-account", "--demo"]),
+            Err(CliError::FlagNotAllowedForMode("--demo"))
+        );
+        assert_eq!(
+            parse_args(["--first-boot", "--policy-dir", "/tmp/pol"]),
+            Err(CliError::FlagNotAllowedForMode("--policy-dir"))
+        );
+
+        // Default oobe-pending resolution helper prefers handoff if present (non-symlink), else primary.
+        let dir = temp_dir("resolve-oobe-default");
+        let primary = dir.join("oobe-pending.toml");
+        let handoff = dir.join("oobe").join("oobe-pending.toml");
+        std::fs::create_dir_all(handoff.parent().unwrap()).unwrap();
+        std::fs::write(&primary, "schema = 1\nusername = \"alice\"\n").unwrap();
+        assert_eq!(resolve_oobe_pending_path_in(&handoff, &primary), primary);
+        std::fs::write(&handoff, "schema = 1\nusername = \"alice\"\n").unwrap();
+        assert_eq!(resolve_oobe_pending_path_in(&handoff, &primary), handoff);
+        // Symlinked handoff is ignored -> falls back to primary.
+        std::fs::remove_file(&handoff).unwrap();
+        std::os::unix::fs::symlink(&primary, &handoff).unwrap();
+        assert_eq!(resolve_oobe_pending_path_in(&handoff, &primary), primary);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provision_account_validates_config_colours_groups_and_symlinks() {
+        use crate::provision::{
+            map_persona_colour, persona_group, provision_account, ProvisionConfig, ProvisionError,
+        };
+
+        // Colour token mappings (all 8 canonical colours)
+        assert_eq!(map_persona_colour("teal"), Some("teal"));
+        assert_eq!(map_persona_colour("blue"), Some("blue"));
+        assert_eq!(map_persona_colour("indigo"), Some("purple"));
+        assert_eq!(map_persona_colour("purple"), Some("purple"));
+        assert_eq!(map_persona_colour("violet"), Some("pink"));
+        assert_eq!(map_persona_colour("pink"), Some("pink"));
+        assert_eq!(map_persona_colour("rose"), Some("red"));
+        assert_eq!(map_persona_colour("red"), Some("red"));
+        assert_eq!(map_persona_colour("amber"), Some("orange"));
+        assert_eq!(map_persona_colour("orange"), Some("orange"));
+        assert_eq!(map_persona_colour("emerald"), Some("green"));
+        assert_eq!(map_persona_colour("green"), Some("green"));
+        assert_eq!(map_persona_colour("slate"), Some("yellow"));
+        assert_eq!(map_persona_colour("yellow"), Some("yellow"));
+        assert_eq!(map_persona_colour("neon"), None);
+
+        // Persona group parity with portcullisd/src/home.rs:554
+        assert_eq!(persona_group("alice", "work"), "files-alice-work");
+        let long = persona_group("alice", "a-very-long-persona-name-indeed");
+        assert!(long.len() <= 32 && long.starts_with("files-alice-"));
+        assert_eq!(
+            long,
+            persona_group("alice", "a-very-long-persona-name-indeed")
+        );
+
+        let dir = temp_dir("provision-validation");
+        let oobe_file = dir.join("oobe-pending.toml");
+        let base_cfg = || ProvisionConfig {
+            oobe_file: oobe_file.clone(),
+            policy_dir: dir.join("policy"),
+            home_base: dir.join("home"),
+            handoff_dir: Some(dir.join("oobe")),
+            handoff_user: Some("_ostiarius".to_string()),
+        };
+
+        // Reserved usernames rejected with exit 2 (Config)
+        for reserved in ["root", "toor", "daemon", "wheel", "nobody"] {
+            std::fs::write(
+                &oobe_file,
+                format!("schema = 1\nusername = \"{reserved}\"\nfull_name = \"Test\"\n"),
+            )
+            .unwrap();
+            let ops = MockProvisionOps::new(true);
+            let err = provision_account(&base_cfg(), &ops).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "reserved {reserved} must exit 2");
+            assert!(ops.created_users.lock().unwrap().is_empty());
+        }
+
+        // Colon in full_name rejected with exit 2
+        std::fs::write(
+            &oobe_file,
+            "schema = 1\nusername = \"alice\"\nfull_name = \"Alice:Admin\"\n",
+        )
+        .unwrap();
+        let ops = MockProvisionOps::new(true);
+        assert_eq!(
+            provision_account(&base_cfg(), &ops).unwrap_err().exit_code(),
+            2
+        );
+
+        // Invalid work_persona name ("personal") and unknown color_token rejected with exit 2
+        std::fs::write(
+            &oobe_file,
+            "schema = 1\nusername = \"alice\"\n[work_persona]\nname = \"personal\"\ncolor_token = \"amber\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            provision_account(&base_cfg(), &MockProvisionOps::new(true))
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        std::fs::write(
+            &oobe_file,
+            "schema = 1\nusername = \"alice\"\n[work_persona]\nname = \"work\"\ncolor_token = \"neon\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            provision_account(&base_cfg(), &MockProvisionOps::new(true))
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+
+        // Symlinked oobe-pending.toml rejected with exit 2
+        let real_file = dir.join("real.toml");
+        std::fs::write(&real_file, "schema = 1\nusername = \"alice\"\n").unwrap();
+        std::fs::remove_file(&oobe_file).unwrap();
+        std::os::unix::fs::symlink(&real_file, &oobe_file).unwrap();
+        let ops = MockProvisionOps::new(true);
+        let err = provision_account(&base_cfg(), &ops).unwrap_err();
+        assert!(matches!(err, ProvisionError::Config(_)));
+        assert_eq!(err.exit_code(), 2);
+        assert!(ops.created_users.lock().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provision_account_end_to_end_work_persona_scratch_handoff_and_idempotent() {
+        use crate::provision::{
+            provision_account, ProvisionConfig, ProvisionError, FOLDERS, SCRATCH_WORKSPACE_TOML,
+        };
+
+        let dir = temp_dir("provision-e2e");
+        let oobe_file = dir.join("oobe-pending.toml");
+        let policy_dir = dir.join("policy");
+        let home_base = dir.join("home");
+        let handoff_dir = dir.join("oobe");
+
+        let oobe_toml = "\
+schema = 1
+username = \"alice\"
+full_name = \"Alice Atrium\"
+hostname = \"alice-atrium\"
+timezone = \"UTC\"
+keymap = \"us\"
+use_24h_clock = true
+enable_scratch_workspace = true
+gpu_trial_armed = false
+tpm_tier_detected = \"N\"
+
+[work_persona]
+name = \"work\"
+color_token = \"amber\"
+cross_persona_crossing = false
+";
+        std::fs::write(&oobe_file, oobe_toml).unwrap();
+
+        let cfg = ProvisionConfig {
+            oobe_file: oobe_file.clone(),
+            policy_dir: policy_dir.clone(),
+            home_base: home_base.clone(),
+            handoff_dir: Some(handoff_dir.clone()),
+            handoff_user: Some("_ostiarius".to_string()),
+        };
+
+        let ops = MockProvisionOps::new(true);
+        let outcome = provision_account(&cfg, &ops).unwrap();
+        assert_eq!(outcome.user, "alice");
+        assert_eq!(outcome.uid, 1001);
+        assert_eq!(outcome.files_group, "files-alice");
+        assert_eq!(outcome.work_persona.as_deref(), Some("work"));
+        assert_eq!(outcome.work_colour.as_deref(), Some("orange"));
+        assert!(outcome.scratch);
+        let expected_handoff = handoff_dir.join("oobe-pending.toml");
+        assert_eq!(outcome.handoff.as_ref(), Some(&expected_handoff));
+        assert_eq!(
+            outcome.format_summary(),
+            format!(
+                "oobe_provision=ok user=alice uid=1001 files_group=files-alice work_persona=work work_colour=orange scratch=1 handoff={}",
+                expected_handoff.display()
+            )
+        );
+
+        // Verify home & folders modes and recorded owners
+        let home = home_base.join("alice");
+        assert_eq!(std::fs::metadata(&home).unwrap().mode() & 0o7777, 0o700);
+        assert_eq!(ops.recorded_owner(&home), Some((1001, 1001)));
+
+        let atrium = home.join(".atrium");
+        assert_eq!(std::fs::metadata(&atrium).unwrap().mode() & 0o7777, 0o755);
+        assert_eq!(ops.recorded_owner(&atrium), Some((0, 0)));
+
+        let files_gid = ops.groups.lock().unwrap()["files-alice"];
+        for f in FOLDERS {
+            let p = home.join(f);
+            assert_eq!(std::fs::metadata(&p).unwrap().mode() & 0o7777, 0o2770);
+            assert_eq!(ops.recorded_owner(&p), Some((1001, files_gid)));
+        }
+
+        // Verify work persona dirs & policy.toml
+        let work_gid = ops.groups.lock().unwrap()["files-alice-work"];
+        let personas_root = atrium.join("personas");
+        let work_dir = personas_root.join("work");
+        assert_eq!(
+            std::fs::metadata(&personas_root).unwrap().mode() & 0o7777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(&work_dir).unwrap().mode() & 0o7777,
+            0o755
+        );
+        assert_eq!(ops.recorded_owner(&personas_root), Some((0, 0)));
+        assert_eq!(ops.recorded_owner(&work_dir), Some((0, 0)));
+        for f in FOLDERS {
+            let p = work_dir.join(f);
+            assert_eq!(std::fs::metadata(&p).unwrap().mode() & 0o7777, 0o2770);
+            assert_eq!(ops.recorded_owner(&p), Some((1001, work_gid)));
+        }
+
+        let user_pol_dir = policy_dir.join("alice");
+        let pol_file = user_pol_dir.join("policy.toml");
+        assert_eq!(
+            std::fs::metadata(&user_pol_dir).unwrap().mode() & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&pol_file).unwrap().mode() & 0o7777,
+            0o600
+        );
+        assert_eq!(ops.recorded_owner(&user_pol_dir), Some((0, 0)));
+        assert_eq!(ops.recorded_owner(&pol_file), Some((0, 0)));
+        let pol = portcullis_policy::Policy::load(&pol_file).unwrap();
+        assert_eq!(
+            pol.personas.get("work").map(|d| d.colour.as_str()),
+            Some("orange")
+        );
+        assert!(pol.crossings.is_empty());
+
+        // Verify scratch workspace layout & workspace.toml
+        let ws_root = atrium.join("workspaces");
+        let scratch = ws_root.join("scratch");
+        let scratch_work = scratch.join("work");
+        let scratch_state = scratch.join(".state");
+        let scratch_state_root = scratch_state.join("root");
+        let ws_toml = scratch_state.join("workspace.toml");
+        assert_eq!(
+            std::fs::metadata(&ws_root).unwrap().mode() & 0o7777,
+            0o750
+        );
+        assert_eq!(ops.recorded_owner(&ws_root), Some((0, files_gid)));
+        assert_eq!(
+            std::fs::metadata(&scratch).unwrap().mode() & 0o7777,
+            0o750
+        );
+        assert_eq!(ops.recorded_owner(&scratch), Some((0, files_gid)));
+        assert_eq!(
+            std::fs::metadata(&scratch_work).unwrap().mode() & 0o7777,
+            0o2770
+        );
+        assert_eq!(ops.recorded_owner(&scratch_work), Some((1001, files_gid)));
+        assert_eq!(
+            std::fs::metadata(&scratch_state).unwrap().mode() & 0o7777,
+            0o700
+        );
+        assert_eq!(ops.recorded_owner(&scratch_state), Some((0, 0)));
+        assert_eq!(
+            std::fs::metadata(&scratch_state_root).unwrap().mode() & 0o7777,
+            0o755
+        );
+        assert_eq!(ops.recorded_owner(&scratch_state_root), Some((0, 0)));
+        assert_eq!(std::fs::metadata(&ws_toml).unwrap().mode() & 0o7777, 0o600);
+        assert_eq!(
+            ops.recorded_temp_owner(&scratch_state, ".workspace.toml.tmp."),
+            Some((0, 0))
+        );
+        assert_eq!(
+            std::fs::read_to_string(&ws_toml).unwrap(),
+            SCRATCH_WORKSPACE_TOML
+        );
+
+        // Verify handoff file & original unlinked
+        assert!(!oobe_file.exists(), "original oobe_file must be unlinked");
+        assert!(expected_handoff.is_file());
+        assert_eq!(
+            std::fs::metadata(&handoff_dir).unwrap().mode() & 0o7777,
+            0o700
+        );
+        assert_eq!(ops.recorded_owner(&handoff_dir), Some((50093, 50093)));
+        assert_eq!(
+            std::fs::metadata(&expected_handoff).unwrap().mode() & 0o7777,
+            0o600
+        );
+        assert_eq!(
+            ops.recorded_temp_owner(&handoff_dir, ".oobe-pending.toml.tmp."),
+            Some((50093, 50093))
+        );
+        assert_eq!(
+            std::fs::read_to_string(&expected_handoff).unwrap(),
+            oobe_toml
+        );
+
+        // Idempotent re-run after original oobe_file was unlinked:
+        // modify workspace.toml slightly to prove it is preserved on re-run.
+        let custom_ws = "name = \"scratch\"\ntoolchain = \"rust\"\npersona = \"personal\"\nnetwork = \"none\"\nuses = []\nobject-cache = false\nlayers = []\n";
+        std::fs::write(&ws_toml, custom_ws).unwrap();
+        let outcome2 = provision_account(&cfg, &ops).unwrap();
+        assert_eq!(outcome2.uid, 1001);
+        assert_eq!(ops.created_users.lock().unwrap().len(), 1);
+        assert_eq!(ops.created_groups.lock().unwrap().len(), 2);
+        assert_eq!(std::fs::read_to_string(&ws_toml).unwrap(), custom_ws);
+
+        // Policy colour conflict fails closed with exit 2
+        let mut bad_pol = portcullis_policy::Policy::load(&pol_file).unwrap();
+        bad_pol.set_persona_colour("work", "blue").unwrap();
+        bad_pol.save(&pol_file).unwrap();
+        let err = provision_account(&cfg, &ops).unwrap_err();
+        assert!(matches!(err, ProvisionError::Config(_)));
+        assert_eq!(err.exit_code(), 2);
+
+        // --no-handoff leaves oobe_file intact and reports handoff=none
+        let oobe2 = dir.join("oobe-no-handoff.toml");
+        std::fs::write(&oobe2, "schema = 1\nusername = \"bob\"\nfull_name = \"Bob\"\n").unwrap();
+        let cfg_no_handoff = ProvisionConfig {
+            oobe_file: oobe2.clone(),
+            policy_dir: policy_dir.clone(),
+            home_base: home_base.clone(),
+            handoff_dir: None,
+            handoff_user: None,
+        };
+        let out_bob = provision_account(&cfg_no_handoff, &ops).unwrap();
+        assert!(oobe2.exists());
+        assert!(out_bob.handoff.is_none());
+        assert_eq!(out_bob.work_persona, None);
+        assert_eq!(out_bob.work_colour, None);
+        assert!(!out_bob.scratch);
+        assert_eq!(
+            out_bob.format_summary(),
+            "oobe_provision=ok user=bob uid=1002 files_group=files-bob work_persona=none work_colour=none scratch=0 handoff=none"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rc_d_atrium_oobe_script_validates_and_invokes_provision_account() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("etc")
+            .join("rc.d")
+            .join("atrium-oobe");
+        assert!(script_path.is_file(), "etc/rc.d/atrium-oobe must exist");
+        let mode = std::fs::metadata(&script_path).unwrap().mode() & 0o777;
+        assert_eq!(mode & 0o111, 0o111, "etc/rc.d/atrium-oobe must be executable");
+
+        let syn = Command::new("sh")
+            .arg("-n")
+            .arg(&script_path)
+            .output()
+            .expect("sh -n");
+        assert!(
+            syn.status.success(),
+            "sh -n failed: {}",
+            String::from_utf8_lossy(&syn.stderr)
+        );
+
+        let script_src = std::fs::read_to_string(&script_path).unwrap();
+        assert!(script_src.contains("# PROVIDE: atrium_oobe"));
+        assert!(script_src.contains("# REQUIRE: FILESYSTEMS atrium_gpu_trial"));
+        assert!(script_src.contains("# BEFORE: LOGIN"));
+        assert!(script_src.contains("rcvar=\"oobe_pending\""));
+        assert!(
+            !script_src.lines().any(|l| {
+                let t = l.trim();
+                !t.starts_with('#') && t.contains("eval ")
+            }),
+            "rc.d script must never use eval"
+        );
+
+        let dir = temp_dir("rc-atrium-oobe");
+        let stub_rc_subr = dir.join("rc.subr");
+        std::fs::write(
+            &stub_rc_subr,
+            "load_rc_config() { :; }\nrun_rc_command() { eval \"$start_cmd\"; }\nwarn() { printf 'WARN: %s\\n' \"$*\" >&2; }\n",
+        )
+        .unwrap();
+        let patched = script_src.replace(
+            ". /etc/rc.subr",
+            &format!(". \"{}\"", stub_rc_subr.display()),
+        );
+        let test_script = dir.join("atrium-oobe.test.sh");
+        std::fs::write(&test_script, patched).unwrap();
+
+        let arg_log = dir.join("args.log");
+        let fake_oobe = dir.join("atrium-oobe");
+        std::fs::write(
+            &fake_oobe,
+            format!("#!/bin/sh\necho \"$*\" >> \"{}\"\n", arg_log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_oobe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let pending = dir.join("oobe-pending.toml");
+        let handoff = dir.join("oobe-handoff.toml");
+
+        // 1. Neither marker exists -> no invocation, exit 0
+        let out = Command::new("sh")
+            .arg(&test_script)
+            .arg("start")
+            .env("oobe_pending", "YES")
+            .env("atrium_oobe_bin", &fake_oobe)
+            .env("atrium_oobe_pending", &pending)
+            .env("atrium_oobe_handoff", &handoff)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(!arg_log.exists());
+
+        // 2. Pending marker exists -> runs --provision-account
+        std::fs::write(&pending, "schema = 1\nusername = \"alice\"\n").unwrap();
+        let out = Command::new("sh")
+            .arg(&test_script)
+            .arg("start")
+            .env("oobe_pending", "YES")
+            .env("atrium_oobe_bin", &fake_oobe)
+            .env("atrium_oobe_pending", &pending)
+            .env("atrium_oobe_handoff", &handoff)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            std::fs::read_to_string(&arg_log).unwrap().trim(),
+            "--provision-account"
+        );
+
+        // 3. Symlinked marker -> refused (non-zero, does not invoke binary)
+        let _ = std::fs::remove_file(&arg_log);
+        let _ = std::fs::remove_file(&pending);
+        std::fs::write(&handoff, "schema = 1\nusername = \"alice\"\n").unwrap();
+        std::os::unix::fs::symlink(&handoff, &pending).unwrap();
+        let out = Command::new("sh")
+            .arg(&test_script)
+            .arg("start")
+            .env("oobe_pending", "YES")
+            .env("atrium_oobe_bin", &fake_oobe)
+            .env("atrium_oobe_pending", &pending)
+            .env("atrium_oobe_handoff", &handoff)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(!arg_log.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

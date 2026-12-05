@@ -1,18 +1,23 @@
 //! Strict CLI argument parser for `atrium-oobe`.
 //!
-//! Six mutually exclusive modes (`docs/spec/conditor.md` §4.3 & §6.2):
+//! Seven mutually exclusive modes (`docs/spec/conditor.md` §4.3 & §6.2):
 //! - `--gpu-boot-decide [--state PATH]`
 //! - `--gpu-trial [--driver NAME] [--state PATH] [--demo]`
 //! - `--gpu-trial-arm --driver NAME [--state PATH]`
 //! - `--first-boot [--oobe-file PATH] [--demo]`
 //! - `--first-boot-cli --oobe-file PATH --passcode-file PATH [--recovery-out PATH] [--demo]`
 //! - `--recover-cli --user NAME --recovery-file PATH --new-passcode-file PATH [--demo]`
+//! - `--provision-account [--oobe-file PATH] [--policy-dir PATH] [--home-base PATH] [--handoff-dir PATH] [--handoff-user NAME] [--no-handoff]`
 
 use std::path::PathBuf;
 
 use ostiarius::gpu_trial::{is_valid_driver_token, DEFAULT_STATE_PATH};
 
 use crate::oobe_config::{is_valid_username, DEFAULT_OOBE_PENDING_PATH};
+use crate::provision::{
+    is_valid_handoff_user, resolve_default_oobe_pending_path, DEFAULT_HANDOFF_DIR,
+    DEFAULT_HANDOFF_USER, DEFAULT_HOME_BASE, DEFAULT_POLICY_DIR,
+};
 
 /// Parsed CLI command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +56,14 @@ pub enum Command {
         new_passcode_file: PathBuf,
         demo: bool,
     },
+    /// Mode 6: Headless first-boot Unix account, persona, policy & scratch provisioning CLI.
+    ProvisionAccount {
+        oobe_file: PathBuf,
+        policy_dir: PathBuf,
+        home_base: PathBuf,
+        handoff_dir: Option<PathBuf>,
+        handoff_user: Option<String>,
+    },
     /// Print CLI usage and exit 0.
     Help,
 }
@@ -64,6 +77,8 @@ pub enum CliError {
     MissingRequiredFlag(&'static str),
     InvalidDriver(String),
     InvalidUser(String),
+    InvalidHandoffUser(String),
+    ConflictingHandoffFlags,
     UnknownFlag(String),
     FlagNotAllowedForMode(&'static str),
 }
@@ -73,11 +88,11 @@ impl core::fmt::Display for CliError {
         match self {
             CliError::MissingMode => write!(
                 f,
-                "expected one mode: --gpu-boot-decide, --gpu-trial, --gpu-trial-arm, --first-boot, --first-boot-cli, or --recover-cli"
+                "expected one mode: --gpu-boot-decide, --gpu-trial, --gpu-trial-arm, --first-boot, --first-boot-cli, --recover-cli, or --provision-account"
             ),
             CliError::ConflictingModes => write!(
                 f,
-                "only one of --gpu-boot-decide, --gpu-trial, --gpu-trial-arm, --first-boot, --first-boot-cli, or --recover-cli may be specified"
+                "only one of --gpu-boot-decide, --gpu-trial, --gpu-trial-arm, --first-boot, --first-boot-cli, --recover-cli, or --provision-account may be specified"
             ),
             CliError::MissingValue(flag) => write!(f, "{flag} requires a value"),
             CliError::MissingRequiredFlag(flag) => {
@@ -88,6 +103,15 @@ impl core::fmt::Display for CliError {
             }
             CliError::InvalidUser(user) => {
                 write!(f, "invalid --user token {user:?} (must match ^[a-z][a-z0-9_-]{{0,31}}$)")
+            }
+            CliError::InvalidHandoffUser(user) => {
+                write!(
+                    f,
+                    "invalid --handoff-user token {user:?} (must match ^[a-z_][a-z0-9_-]{{0,31}}$ and not be root)"
+                )
+            }
+            CliError::ConflictingHandoffFlags => {
+                write!(f, "--no-handoff cannot be combined with --handoff-dir or --handoff-user")
             }
             CliError::UnknownFlag(flag) => write!(f, "unknown argument: {flag}"),
             CliError::FlagNotAllowedForMode(flag) => {
@@ -107,11 +131,12 @@ enum Mode {
     FirstBoot,
     FirstBootCli,
     RecoverCli,
+    ProvisionAccount,
 }
 
 /// Usage text for `--help`.
 pub const USAGE: &str = "\
-atrium-oobe — Atrium first-boot OOBE, headless sealing/recovery CLI, GPU trial sheet & rc boot-decide CLI
+atrium-oobe — Atrium first-boot OOBE, headless sealing/recovery/provisioning CLI, GPU trial sheet & rc boot-decide CLI
 
 USAGE:
   atrium-oobe --gpu-boot-decide [--state PATH]
@@ -120,12 +145,13 @@ USAGE:
   atrium-oobe --first-boot [--oobe-file PATH] [--demo]
   atrium-oobe --first-boot-cli --oobe-file PATH --passcode-file PATH [--recovery-out PATH] [--demo]
   atrium-oobe --recover-cli --user NAME --recovery-file PATH --new-passcode-file PATH [--demo]
+  atrium-oobe --provision-account [--oobe-file PATH] [--policy-dir PATH] [--home-base PATH] [--handoff-dir PATH] [--handoff-user NAME] [--no-handoff]
   atrium-oobe --help
 
 EXIT CODES:
   0  Success (or GPU trial confirmed in --gpu-trial)
   1  Operational / usage error
-  2  GPU trial reverted, or invalid/missing --driver in --gpu-trial-arm
+  2  GPU trial reverted, invalid/missing --driver in --gpu-trial-arm, or config/validation error in --provision-account
 ";
 
 fn next_non_empty_path<I, S>(iter: &mut I, flag: &'static str) -> Result<PathBuf, CliError>
@@ -138,6 +164,31 @@ where
         return Err(CliError::MissingValue(flag));
     }
     Ok(PathBuf::from(val.as_ref()))
+}
+
+fn reject_provision_flags(
+    policy_dir: &Option<PathBuf>,
+    home_base: &Option<PathBuf>,
+    handoff_dir: &Option<PathBuf>,
+    handoff_user: &Option<String>,
+    no_handoff: bool,
+) -> Result<(), CliError> {
+    if policy_dir.is_some() {
+        return Err(CliError::FlagNotAllowedForMode("--policy-dir"));
+    }
+    if home_base.is_some() {
+        return Err(CliError::FlagNotAllowedForMode("--home-base"));
+    }
+    if handoff_dir.is_some() {
+        return Err(CliError::FlagNotAllowedForMode("--handoff-dir"));
+    }
+    if handoff_user.is_some() {
+        return Err(CliError::FlagNotAllowedForMode("--handoff-user"));
+    }
+    if no_handoff {
+        return Err(CliError::FlagNotAllowedForMode("--no-handoff"));
+    }
+    Ok(())
 }
 
 /// Parse argv slice (excluding argv[0]).
@@ -155,6 +206,11 @@ where
     let mut user: Option<String> = None;
     let mut recovery_file: Option<PathBuf> = None;
     let mut new_passcode_file: Option<PathBuf> = None;
+    let mut policy_dir: Option<PathBuf> = None;
+    let mut home_base: Option<PathBuf> = None;
+    let mut handoff_dir: Option<PathBuf> = None;
+    let mut handoff_user: Option<String> = None;
+    let mut no_handoff = false;
     let mut demo = false;
 
     let mut iter = args.into_iter();
@@ -192,6 +248,11 @@ where
                     return Err(CliError::ConflictingModes);
                 }
             }
+            "--provision-account" => {
+                if mode.replace(Mode::ProvisionAccount).is_some() {
+                    return Err(CliError::ConflictingModes);
+                }
+            }
             "--state" => {
                 state_path = Some(next_non_empty_path(&mut iter, "--state")?);
             }
@@ -226,6 +287,29 @@ where
             "--new-passcode-file" => {
                 new_passcode_file = Some(next_non_empty_path(&mut iter, "--new-passcode-file")?);
             }
+            "--policy-dir" => {
+                policy_dir = Some(next_non_empty_path(&mut iter, "--policy-dir")?);
+            }
+            "--home-base" => {
+                home_base = Some(next_non_empty_path(&mut iter, "--home-base")?);
+            }
+            "--handoff-dir" => {
+                handoff_dir = Some(next_non_empty_path(&mut iter, "--handoff-dir")?);
+            }
+            "--handoff-user" => {
+                let val = iter.next().ok_or(CliError::MissingValue("--handoff-user"))?;
+                let tok = val.as_ref();
+                if tok.is_empty() {
+                    return Err(CliError::MissingValue("--handoff-user"));
+                }
+                if !is_valid_handoff_user(tok) {
+                    return Err(CliError::InvalidHandoffUser(tok.to_string()));
+                }
+                handoff_user = Some(tok.to_string());
+            }
+            "--no-handoff" => {
+                no_handoff = true;
+            }
             "--demo" => {
                 demo = true;
             }
@@ -257,6 +341,7 @@ where
             if new_passcode_file.is_some() {
                 return Err(CliError::FlagNotAllowedForMode("--new-passcode-file"));
             }
+            reject_provision_flags(&policy_dir, &home_base, &handoff_dir, &handoff_user, no_handoff)?;
             if demo {
                 return Err(CliError::FlagNotAllowedForMode("--demo"));
             }
@@ -283,6 +368,7 @@ where
             if new_passcode_file.is_some() {
                 return Err(CliError::FlagNotAllowedForMode("--new-passcode-file"));
             }
+            reject_provision_flags(&policy_dir, &home_base, &handoff_dir, &handoff_user, no_handoff)?;
             Ok(Command::GpuTrial {
                 driver,
                 state_path: state_path.unwrap_or_else(|| PathBuf::from(DEFAULT_STATE_PATH)),
@@ -308,6 +394,7 @@ where
             if new_passcode_file.is_some() {
                 return Err(CliError::FlagNotAllowedForMode("--new-passcode-file"));
             }
+            reject_provision_flags(&policy_dir, &home_base, &handoff_dir, &handoff_user, no_handoff)?;
             if demo {
                 return Err(CliError::FlagNotAllowedForMode("--demo"));
             }
@@ -342,10 +429,13 @@ where
             if new_passcode_file.is_some() {
                 return Err(CliError::FlagNotAllowedForMode("--new-passcode-file"));
             }
-            Ok(Command::FirstBoot {
-                oobe_file: oobe_file.unwrap_or_else(|| PathBuf::from(DEFAULT_OOBE_PENDING_PATH)),
-                demo,
-            })
+            reject_provision_flags(&policy_dir, &home_base, &handoff_dir, &handoff_user, no_handoff)?;
+            let oobe_file = match oobe_file {
+                Some(p) => p,
+                None if demo => PathBuf::from(DEFAULT_OOBE_PENDING_PATH),
+                None => resolve_default_oobe_pending_path(),
+            };
+            Ok(Command::FirstBoot { oobe_file, demo })
         }
         Some(Mode::FirstBootCli) => {
             if state_path.is_some() {
@@ -363,6 +453,7 @@ where
             if new_passcode_file.is_some() {
                 return Err(CliError::FlagNotAllowedForMode("--new-passcode-file"));
             }
+            reject_provision_flags(&policy_dir, &home_base, &handoff_dir, &handoff_user, no_handoff)?;
             let oobe_file =
                 oobe_file.ok_or(CliError::MissingRequiredFlag("--oobe-file"))?;
             let passcode_file =
@@ -390,6 +481,7 @@ where
             if recovery_out.is_some() {
                 return Err(CliError::FlagNotAllowedForMode("--recovery-out"));
             }
+            reject_provision_flags(&policy_dir, &home_base, &handoff_dir, &handoff_user, no_handoff)?;
             let user = user.ok_or(CliError::MissingRequiredFlag("--user"))?;
             let recovery_file =
                 recovery_file.ok_or(CliError::MissingRequiredFlag("--recovery-file"))?;
@@ -400,6 +492,50 @@ where
                 recovery_file,
                 new_passcode_file,
                 demo,
+            })
+        }
+        Some(Mode::ProvisionAccount) => {
+            if state_path.is_some() {
+                return Err(CliError::FlagNotAllowedForMode("--state"));
+            }
+            if driver.is_some() {
+                return Err(CliError::FlagNotAllowedForMode("--driver"));
+            }
+            if passcode_file.is_some() {
+                return Err(CliError::FlagNotAllowedForMode("--passcode-file"));
+            }
+            if recovery_out.is_some() {
+                return Err(CliError::FlagNotAllowedForMode("--recovery-out"));
+            }
+            if user.is_some() {
+                return Err(CliError::FlagNotAllowedForMode("--user"));
+            }
+            if recovery_file.is_some() {
+                return Err(CliError::FlagNotAllowedForMode("--recovery-file"));
+            }
+            if new_passcode_file.is_some() {
+                return Err(CliError::FlagNotAllowedForMode("--new-passcode-file"));
+            }
+            if demo {
+                return Err(CliError::FlagNotAllowedForMode("--demo"));
+            }
+            if no_handoff && (handoff_dir.is_some() || handoff_user.is_some()) {
+                return Err(CliError::ConflictingHandoffFlags);
+            }
+            let (handoff_dir, handoff_user) = if no_handoff {
+                (None, None)
+            } else {
+                (
+                    Some(handoff_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_HANDOFF_DIR))),
+                    Some(handoff_user.unwrap_or_else(|| DEFAULT_HANDOFF_USER.to_string())),
+                )
+            };
+            Ok(Command::ProvisionAccount {
+                oobe_file: oobe_file.unwrap_or_else(|| PathBuf::from(DEFAULT_OOBE_PENDING_PATH)),
+                policy_dir: policy_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_POLICY_DIR)),
+                home_base: home_base.unwrap_or_else(|| PathBuf::from(DEFAULT_HOME_BASE)),
+                handoff_dir,
+                handoff_user,
             })
         }
     }

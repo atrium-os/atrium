@@ -7,6 +7,7 @@
 //! - `--first-boot [--oobe-file PATH] [--demo]`
 //! - `--first-boot-cli --oobe-file PATH --passcode-file PATH [--recovery-out PATH] [--demo]`
 //! - `--recover-cli --user NAME --recovery-file PATH --new-passcode-file PATH [--demo]`
+//! - `--provision-account [--oobe-file PATH] [--policy-dir PATH] [--home-base PATH] [--handoff-dir PATH] [--handoff-user NAME] [--no-handoff]`
 
 use std::process::ExitCode;
 
@@ -19,16 +20,25 @@ use atrium_oobe::first_boot::{
 use atrium_oobe::gpu_trial_sheet::{
     arm_gpu_trial, run_gpu_trial_sheet, GpuTrialArmError, EXIT_ERROR, EXIT_REVERTED,
 };
+use atrium_oobe::provision::{provision_account, ProvisionConfig, SystemProvisionOps};
 
 fn main() -> ExitCode {
-    let cmd = match parse_args(std::env::args().skip(1)) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let is_provision = args.iter().any(|a| a == "--provision-account");
+    let cmd = match parse_args(&args) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("atrium-oobe: {e}\n\n{USAGE}");
             let code = match e {
                 CliError::InvalidDriver(_)
                 | CliError::MissingRequiredFlag("--driver")
-                | CliError::MissingValue("--driver") => EXIT_REVERTED,
+                | CliError::MissingValue("--driver")
+                | CliError::InvalidHandoffUser(_)
+                | CliError::ConflictingHandoffFlags
+                | CliError::MissingValue(
+                    "--policy-dir" | "--home-base" | "--handoff-dir" | "--handoff-user",
+                ) => EXIT_REVERTED,
+                CliError::MissingValue(_) if is_provision => EXIT_REVERTED,
                 _ => EXIT_ERROR,
             };
             return ExitCode::from(code as u8);
@@ -126,6 +136,31 @@ fn main() -> ExitCode {
                 Err(e) => {
                     eprintln!("atrium-oobe --recover-cli failed: {e}");
                     ExitCode::from(EXIT_ERROR as u8)
+                }
+            }
+        }
+        Command::ProvisionAccount {
+            oobe_file,
+            policy_dir,
+            home_base,
+            handoff_dir,
+            handoff_user,
+        } => {
+            let cfg = ProvisionConfig {
+                oobe_file,
+                policy_dir,
+                home_base,
+                handoff_dir,
+                handoff_user,
+            };
+            match provision_account(&cfg, &SystemProvisionOps) {
+                Ok(outcome) => {
+                    println!("{}", outcome.format_summary());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("atrium-oobe --provision-account failed: {e}");
+                    ExitCode::from(e.exit_code() as u8)
                 }
             }
         }

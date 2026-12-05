@@ -1,0 +1,48 @@
+#!/bin/sh
+#
+# PROVIDE: atrium_oobe
+# REQUIRE: FILESYSTEMS atrium_gpu_trial
+# BEFORE: LOGIN
+# KEYWORD: nojail
+#
+# First-boot account, home directory, Work persona, policy.toml, and scratch
+# workspace provisioning (docs/spec/conditor.md §6.2).
+#
+# Checks non-symlink /var/db/atrium/oobe-pending.toml or
+# /var/db/atrium/oobe/oobe-pending.toml and runs
+# `/usr/local/bin/atrium-oobe --provision-account` before LOGIN/vestibulum.
+
+. /etc/rc.subr
+
+name="atrium_oobe"
+rcvar="oobe_pending"
+
+load_rc_config "$name"
+: ${oobe_pending:="NO"}
+: ${atrium_oobe_bin:="/usr/local/bin/atrium-oobe"}
+: ${atrium_oobe_pending:="/var/db/atrium/oobe-pending.toml"}
+: ${atrium_oobe_handoff:="/var/db/atrium/oobe/oobe-pending.toml"}
+
+start_cmd="atrium_oobe_start"
+stop_cmd=":"
+
+atrium_oobe_start()
+{
+	if [ -L "$atrium_oobe_pending" ] || [ -L "$atrium_oobe_handoff" ]; then
+		warn "atrium_oobe: refusing symlinked oobe-pending marker"
+		return 1
+	fi
+
+	if [ ! -f "$atrium_oobe_pending" ] && [ ! -f "$atrium_oobe_handoff" ]; then
+		return 0
+	fi
+
+	if [ ! -x "$atrium_oobe_bin" ]; then
+		warn "atrium_oobe: missing executable $atrium_oobe_bin"
+		return 1
+	fi
+
+	"$atrium_oobe_bin" --provision-account
+}
+
+run_rc_command "$1"
