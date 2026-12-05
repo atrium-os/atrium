@@ -166,12 +166,45 @@ fn line(px: Px) -> i32 {
     px.font().line
 }
 
-/// Height of the strip at the top of the screen that only frescod draws,
-/// in points ([`Px::strip`] in device pixels).
+/// Height of the compositor's trusted identity strip/capsule, in points.
 pub const STRIP_PT: u32 = 24;
 
-/// Trusted identity strip fill (`neutral-950` `#0E1114` in linear sRGB).
+/// Height of the unified system top bar (`forum-bar`) when merged with
+/// frescod's centered trusted capsule, in points. Matches `shell::BAR_H`.
+pub const UNIFIED_BAR_PT: u32 = 38;
+
+/// Width reserved in the center of `forum-bar` for `frescod`'s
+/// compositor-sealed trusted capsule, in points.
+pub const TRUSTED_SLOT_PT: u32 = 240;
+
+/// Trusted identity strip / capsule fill (`neutral-950` `#0E1114` in linear sRGB).
 const STRIP_COLOR: [f32; 4] = [0.00439, 0.00561, 0.00700, 1.0];
+
+/// Screen rectangle `[x0, y0, x1, y1]` (device px) reserved for `frescod`'s
+/// centered trusted origin capsule inside the unified `38 pt` top bar.
+pub fn trusted_capsule_rect(px: Px, screen_w: u32) -> [i32; 4] {
+    let sw = screen_w as i32;
+    let bar_h = px.p(UNIFIED_BAR_PT as i32).max(px.strip());
+    let cap_h = px.strip().min(bar_h);
+    let cy0 = (bar_h - cap_h) / 2;
+    let max_frac = (sw * 28 / 100).max(px.p(80));
+    let cap_w = px.p(TRUSTED_SLOT_PT as i32).min(max_frac).min(sw - px.p(16)).max(1);
+    let cx0 = ((sw - cap_w) / 2).max(0);
+    [cx0, cy0, (cx0 + cap_w).min(sw), cy0 + cap_h]
+}
+
+/// True when a top-edge shell bar cover (such as `forum-bar`) is present at
+/// `y <= 2 pt`, wide across the display, and at least `28 pt` tall, so
+/// `frescod` renders its compact centered trusted capsule inside that bar
+/// instead of a separate full-width top strip.
+pub fn has_unified_bar(px: Px, screen_w: u32, covers: &[[i32; 4]]) -> bool {
+    let sw = screen_w as i32;
+    let top_tol = px.p(2);
+    let min_h = px.p(28);
+    covers.iter().any(|&[x0, y0, x1, y1]| {
+        y0 <= top_tol && (x1 - x0) >= sw / 2 && (y1 - y0) >= min_h
+    })
+}
 
 /// The chrome for this frame, on a `screen_w`-wide screen, given the
 /// focused window and where each window is (`shown`: id and screen rect,
@@ -197,9 +230,14 @@ pub fn build(px: Px, screen_w: u32, focus: Option<u16>, origin: impl Fn(u16) -> 
 #[allow(clippy::too_many_arguments)]
 pub fn build_with(px: Px, screen_w: u32, focus: Option<u16>, origin: impl Fn(u16) -> Option<String>, note: Option<&str>, shown: &[(u32, [i32; 4])], slots: &[[i32; 4]], covers: &[[i32; 4]], hosted: &[([i32; 4], String, bool)], islands: &[Island], chip: Option<(&str, [u8; 3])>) -> WindowFrame {
     let sw = screen_w as i32;
-    let strip = px.strip();
+    let unified = has_unified_bar(px, screen_w, covers);
+    let strip = if unified { px.p(UNIFIED_BAR_PT as i32) } else { px.strip() };
     let ring = px.p(RING);
-    let mut rects = vec![rect(0, 0, sw, strip, STRIP_COLOR)];
+    let mut rects = if unified {
+        Vec::new()
+    } else {
+        vec![rect(0, 0, sw, strip, STRIP_COLOR)]
+    };
     let mut bottom = strip;
     for i in islands {
         bottom = bottom.max(island_frame(&mut rects, px, i, strip));
@@ -211,10 +249,11 @@ pub fn build_with(px: Px, screen_w: u32, focus: Option<u16>, origin: impl Fn(u16
         bottom = bottom.max(slot_frame(&mut rects, px, s));
     }
     let focused = focus.filter(|&f| f != 0).and_then(|f| shown.iter().find(|(id, _)| *id == f as u32).map(|&(_, r)| (f, r)));
-    if let Some((f, [x0, y0, x1, y1])) = focused {
-        // The ring, clipped to the screen below the strip.
+    if let Some((_, [x0, y0, x1, y1])) = focused {
+        // The ring clipped to the screen, letting `uncovered` keep it
+        // below the bar (`forum-bar`) and any open shell menu.
         let (x0, x1) = (x0.max(0), x1.min(sw));
-        let y0 = y0.max(strip);
+        let y0 = if unified { y0.max(0) } else { y0.max(strip) };
         let (w, h) = (x1 - x0, y1 - y0);
         if w > 2 * ring && h > 2 * ring {
             let sides = [
@@ -230,6 +269,58 @@ pub fn build_with(px: Px, screen_w: u32, focus: Option<u16>, origin: impl Fn(u16
             }
             bottom = bottom.max(y1);
         }
+    }
+
+    if unified {
+        // Compositor-owned `#0E1114` trusted origin capsule centered inside
+        // `forum-bar`'s reserved slot, always drawn above `WmRole::Chrome`.
+        let [cx0, cy0, cx1, cy1] = trusted_capsule_rect(px, screen_w);
+        let cw = cx1 - cx0;
+        let ch = cy1 - cy0;
+        let seal = px.p(1).max(1);
+        let mut outer = rect(cx0, cy0, cw, ch, RING_COLOR);
+        outer.radius = px.p(6) as f32;
+        rects.push(outer);
+        let mut inner = rect(cx0 + seal, cy0 + seal, (cw - 2 * seal).max(1), (ch - 2 * seal).max(1), STRIP_COLOR);
+        inner.radius = px.p(5) as f32;
+        rects.push(inner);
+
+        let mut tx = cx0 + px.p(2 * PAD);
+        let max_x = cx1 - px.p(2 * PAD);
+        let text_y = cy0 + (ch - line(px)) / 2;
+
+        if let Some((name, colour)) = chip.filter(|_| focused.is_some()) {
+            let ph = ch - 2 * px.p(3);
+            let pw = (text_width(px, name) + px.p(4 * PAD)).min((max_x - tx) / 2);
+            if pw > px.p(16) && ph > 2 {
+                let mut pill = rect(tx, cy0 + px.p(3), pw, ph, rgb(colour));
+                pill.radius = ph as f32 / 2.0;
+                rects.push(pill);
+                text(&mut rects, px, name, tx + px.p(2 * PAD), text_y, pw - px.p(3 * PAD));
+                tx += pw + px.p(PAD);
+            }
+        }
+        let orig = focused
+            .and_then(|(f, _)| origin(f))
+            .filter(|o| !o.is_empty())
+            .unwrap_or_else(|| "atrium".to_string());
+        rects.push(rect(tx, cy0 + px.p(4), ring, (ch - 2 * px.p(4)).max(2), RING_COLOR));
+        tx += ring + px.p(2 * PAD);
+        if max_x > tx {
+            text(&mut rects, px, &orig, tx, text_y, max_x - tx);
+        }
+        if let Some(n) = note.filter(|_| focused.is_some()) {
+            let nw = text_width(px, n) + px.p(6 * PAD);
+            let nx = (sw - px.p(3 * PAD) - nw).max(cx1 + px.p(2 * PAD));
+            if nx + px.p(4 * PAD) < sw {
+                let mut warn_bg = rect(nx, cy0, (sw - px.p(2 * PAD) - nx).min(nw), ch, STRIP_COLOR);
+                warn_bg.radius = px.p(5) as f32;
+                rects.push(warn_bg);
+                rects.push(rect(nx + px.p(PAD), cy0 + px.p(4), ring, (ch - 2 * px.p(4)).max(2), SLOT_COLOR));
+                text(&mut rects, px, n, nx + ring + px.p(3 * PAD), text_y, (sw - px.p(3 * PAD)) - (nx + ring + px.p(3 * PAD)));
+            }
+        }
+    } else if let Some((f, _)) = focused {
         // The persona chip: a pill in the persona's colour with its name.
         let mut left = 0;
         if let Some((name, colour)) = chip {
@@ -380,11 +471,15 @@ fn island_frame(out: &mut Vec<SceneNode>, px: Px, i: &Island, top: i32) -> i32 {
 /// registry's id for `uid` (`uid-N` when it has none), in the characters
 /// the chrome font draws. The registry is read again every few seconds.
 pub fn app_label(uid: u32) -> String {
-    let id = with_registry(uid, |r| r.resolve(uid).map(|(_, app)| app.to_ascii_lowercase()));
-    match id {
-        Some(a) => a.bytes().filter(|&c| fresco_split::chrome::origin_char(c)).map(char::from).collect(),
-        None => format!("uid-{uid}"),
-    }
+    registered_app(uid).unwrap_or_else(|| format!("uid-{uid}"))
+}
+
+/// Launch-registry app id for `uid`, filtered to origin characters (`None`
+/// if `uid` is not in `FRESCOD_APP_REGISTRY`).
+pub fn registered_app(uid: u32) -> Option<String> {
+    with_registry(uid, |r| r.resolve(uid).map(|(_, app)| {
+        app.to_ascii_lowercase().bytes().filter(|&c| fresco_split::chrome::origin_char(c)).map(char::from).collect()
+    }))
 }
 
 /// Whether the dev build `app` (as [`app_label`] gives it) runs under the
@@ -960,5 +1055,37 @@ mod tests {
         assert!(none.is_none());
         assert!(paint(&n2, w, h)[(12 * w as usize + 10) * 4] > 128);
         assert_eq!(chrome_name("Shankar G\u{202e}iri!"), "shankargiri");
+    }
+
+    #[test]
+    fn unified_bar_draws_centered_trusted_capsule_without_full_width_strip() {
+        let bar = [0, 0, 1280, 38];
+        let shown = [(5u32, [0, 38, 1280, 648])];
+        let blue = [0x25, 0x63, 0xeb];
+        let f = build_with(
+            Px::ONE,
+            1280,
+            Some(5),
+            |_| Some("org.atrium.curia".into()),
+            None,
+            &shown,
+            &[],
+            &[bar],
+            &[],
+            &[],
+            Some(("work", blue)),
+        );
+        // No full-width black strip when unified bar cover is present.
+        assert!(!f.rects.iter().any(|n| n.color == STRIP_COLOR && n.size[0] >= 640.0));
+        // Centered `#0E1114` capsule inside `trusted_capsule_rect` with `RING_COLOR` seal.
+        let cap = trusted_capsule_rect(Px::ONE, 1280);
+        let inner = f.rects.iter().find(|n| n.color == STRIP_COLOR && n.radius > 0.0).expect("trusted capsule fill");
+        assert!(inner.position[0] >= cap[0] as f32 && inner.position[1] >= cap[1] as f32);
+        assert!(inner.position[0] + inner.size[0] <= cap[2] as f32 && inner.position[1] + inner.size[1] <= cap[3] as f32);
+        assert!(f.rects.iter().any(|n| n.color == RING_COLOR && n.radius > 0.0));
+        // Focus ring starts at `y = 38` and never crosses into `forum-bar` (`y < 38`).
+        let ring_rects: Vec<_> = f.rects.iter().filter(|n| n.color == RING_COLOR && n.radius == 0.0 && n.size[0] > 10.0).collect();
+        assert!(!ring_rects.is_empty());
+        assert!(ring_rects.iter().all(|n| n.position[1] >= 38.0));
     }
 }

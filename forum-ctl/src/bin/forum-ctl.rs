@@ -23,14 +23,15 @@
 //!   forum-ctl status              the apps' bar items and their menus
 //!   forum-ctl status-pick APP I   pick entry I of APP's bar menu
 //!   forum-ctl status-press APP ID press button ID of APP's bar panel
+//!   forum-ctl app-menu            show the focused app's top-bar menus
 
-use forum_ctl::{default_socket_path, request, Intent, Reply};
+use forum_ctl::{default_socket_path, encode, read_frame, request, status_socket_path, write_frame, AppMenuSection, Intent, Reply, StatusEntry, ToStatus};
 
 fn usage() -> ! {
     eprintln!("usage: forum-ctl surfaces | focus ID | modes | mode WxH[@Hz] | outputs \
                | arrange A right-of|left-of|above|below B | move-monitor | ui-size N smaller|default|larger|F | text-size 85..200 | appearance [light|dark] | dock-size [8|10|12|15] | mirror A B|off \
                | zoom | span A [B..] [gap PX | bezel MM] | spans | span-app APP on|off \
-               | pads | take-back [ID] | status | status-pick APP I | status-press APP ID");
+               | pads | take-back [ID] | status | status-pick APP I | status-press APP ID | app-menu | demo-app-menu NAME");
     std::process::exit(2)
 }
 
@@ -47,8 +48,39 @@ fn parse_mode(s: &str) -> Option<(u32, u32, u32)> {
     Some((w.parse().ok()?, h.parse().ok()?, mhz))
 }
 
+fn run_demo_app_menu(app_name: &str) -> ! {
+    let sock = status_socket_path();
+    let mut s = std::os::unix::net::UnixStream::connect(&sock).unwrap_or_else(|e| {
+        eprintln!("forum-ctl: {}: {e}", sock.display());
+        std::process::exit(1);
+    });
+    let act = |l: &str| StatusEntry::Action { label: l.into(), enabled: true };
+    let menus = vec![
+        AppMenuSection { title: "File".into(), items: vec![act("New"), act("Open…"), act("Save"), StatusEntry::Separator, act("Close")] },
+        AppMenuSection { title: "Edit".into(), items: vec![act("Undo"), act("Redo"), StatusEntry::Separator, act("Copy"), act("Paste")] },
+        AppMenuSection { title: "Format".into(), items: vec![act("Bold"), act("Italic"), act("Heading")] },
+        AppMenuSection { title: "View".into(), items: vec![act("Zoom In"), act("Zoom Out"), act("Sidebar")] },
+        AppMenuSection { title: "Window".into(), items: vec![act("Minimize"), act("Zoom")] },
+        AppMenuSection { title: "Help".into(), items: vec![act("Documentation"), act("About")] },
+    ];
+    let payload = encode(&ToStatus::SetAppMenu { app_name: app_name.into(), menus }).expect("encode SetAppMenu");
+    write_frame(&mut s, &payload).unwrap_or_else(|e| {
+        eprintln!("forum-ctl: send SetAppMenu: {e}");
+        std::process::exit(1);
+    });
+    println!("READY");
+    // Drain replies cleanly until the daemon shuts down or we receive SIGTERM.
+    while read_frame(&mut s).is_ok() {}
+    std::process::exit(0);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [cmd, name] = args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        if *cmd == "demo-app-menu" {
+            run_demo_app_menu(name);
+        }
+    }
     let intent = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["surfaces"] => Intent::ListSurfaces,
         ["focus", id] => Intent::Focus { surface_id: id.parse().unwrap_or_else(|_| usage()) },
@@ -111,6 +143,7 @@ fn main() {
         },
         ["take-back"] => Intent::TakeBackPad { device_id: 0 },
         ["take-back", id] => Intent::TakeBackPad { device_id: id.parse().ok().filter(|&d| d != 0).unwrap_or_else(|| usage()) },
+        ["app-menu"] => Intent::GetAppMenu,
         _ => usage(),
     };
     let sock = default_socket_path();
@@ -165,6 +198,13 @@ fn main() {
         }
         Ok(Reply::DockSize { pct }) => {
             println!("dock {pct}%");
+        }
+        Ok(Reply::AppMenu { menu: None }) => {
+            println!("none");
+        }
+        Ok(Reply::AppMenu { menu: Some(m) }) => {
+            let titles: Vec<&str> = m.menus.iter().map(|s| s.title.as_str()).collect();
+            println!("{} ({}): {}", m.app_name, m.app_id, titles.join(" "));
         }
         Ok(Reply::StatusItems { items }) => {
             if items.is_empty() { println!("no status items"); }

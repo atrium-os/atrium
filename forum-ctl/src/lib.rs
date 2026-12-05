@@ -195,6 +195,10 @@ pub enum Intent {
     GetDockSize,
     /// Set relative dock height percentage (`DOCK_SIZE_PERCENTS`).
     SetDockSize { pct: u32 },
+    /// Focused application's bar menus (if any) for `forum-bar`.
+    GetAppMenu,
+    /// User picked entry `index` of menu section `menu` in `app_id`'s app menu bar.
+    PickAppMenu { app_id: String, menu: u32, index: u32 },
 }
 
 /// Allowed dock height percentages of screen height (relative screen budget).
@@ -219,6 +223,44 @@ pub const DEV_STATUS_SOCKET: &str = "/tmp/forum-status.sock";
 pub const STATUS_MAX_ENTRIES: usize = 32;
 /// Longest label or tooltip, in characters (longer ones are cut).
 pub const STATUS_MAX_LABEL: usize = 64;
+/// Most top-level menus an app may publish to `forum-bar`.
+pub const APP_MENU_MAX_MENUS: usize = 8;
+/// Most items per top-level menu in `AppMenuSection`.
+pub const APP_MENU_MAX_ITEMS: usize = 32;
+/// Longest top-level menu or app title in `forum-bar`.
+pub const APP_MENU_MAX_TITLE: usize = 24;
+
+/// Sanitize a single-line bar title: strip control characters and cap length.
+pub fn sanitize_bar_title(s: &str, max_chars: usize) -> String {
+    s.chars().filter(|c| !c.is_control()).take(max_chars).collect()
+}
+
+/// One top-level menu in a focused app's menu bar (`File`, `Edit`, …).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AppMenuSection {
+    pub title: String,
+    pub items: Vec<StatusEntry>,
+}
+
+impl AppMenuSection {
+    /// Enforce bounds and strip control characters on title and entries.
+    pub fn bounded(self) -> Self {
+        Self {
+            title: sanitize_bar_title(&self.title, APP_MENU_MAX_TITLE),
+            items: self.items.into_iter().take(APP_MENU_MAX_ITEMS).map(StatusEntry::bounded).collect(),
+        }
+    }
+}
+
+/// Focused app's bar menus as reported by `forum-wm` to `forum-bar`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AppMenuBar {
+    /// Authoritative launch-registry id (from `forum-wm`, never app-claimed).
+    pub app_id: String,
+    pub app_name: String,
+    pub menus: Vec<AppMenuSection>,
+    pub generation: u64,
+}
 
 /// `$FORUM_STATUS_SOCKET` → the in-jail path (if mounted) → the dev fallback.
 pub fn status_socket_path() -> std::path::PathBuf {
@@ -472,6 +514,10 @@ pub enum ToStatus {
     /// needs to stay readable.
     Set { glyph: char, svg: Option<String>, tint: Option<[u8; 3]>, tooltip: String, content: StatusContent },
     Remove,
+    /// Publish (or replace) this app's top-level menus shown when focused in `forum-bar`.
+    SetAppMenu { app_name: String, menus: Vec<AppMenuSection> },
+    /// Remove this app's published menu bar entries.
+    ClearAppMenu,
 }
 
 /// forum-wm → app on the status socket: what the user did.
@@ -479,6 +525,8 @@ pub enum ToStatus {
 pub enum FromStatus {
     /// Menu entry `index` was picked.
     Picked { index: u32 },
+    /// Focused app bar menu `menu`, entry `index` was picked.
+    AppMenuPicked { menu: u32, index: u32 },
     /// Menu slider `index` moved.
     Slid { index: u32, value: f32 },
     /// Panel control `id` was worked.
@@ -566,6 +614,8 @@ pub enum Reply {
     Appearance { dark: bool, text_size_milli: u32 },
     /// Relative dock height percentage — answer to `GetDockSize`.
     DockSize { pct: u32 },
+    /// Focused application's menu bar — answer to `GetAppMenu`.
+    AppMenu { menu: Option<AppMenuBar> },
 }
 
 /// Encode a message for the wire.
@@ -631,10 +681,31 @@ mod tests {
                   Intent::SetOutputUiSize { output: 2, ui_size_milli: 1250 },
                   Intent::MirrorOutput { output: 1, of: Some(0) }, Intent::MirrorOutput { output: 1, of: None },
                   Intent::PlaceOutput { output: 1, side: "left-of".parse().unwrap(), of: 0 },
-                  Intent::GetDockSize, Intent::SetDockSize { pct: 12 }] {
+                  Intent::GetDockSize, Intent::SetDockSize { pct: 12 },
+                  Intent::GetAppMenu, Intent::PickAppMenu { app_id: "org.atrium.write".into(), menu: 0, index: 1 }] {
             let b = encode(&i).unwrap();
             assert_eq!(decode::<Intent>(&b).unwrap(), i);
         }
+    }
+
+    #[test]
+    fn app_menu_bounds_strip_control_chars_and_cap_counts() {
+        let sec = AppMenuSection {
+            title: "Fi\x1ble\n\t".to_string() + &"x".repeat(40),
+            items: (0..50).map(|i| StatusEntry::Action { label: format!("Item {i}"), enabled: true }).collect(),
+        }.bounded();
+        assert!(!sec.title.chars().any(|c| c.is_control()));
+        assert_eq!(sec.title.chars().count(), APP_MENU_MAX_TITLE);
+        assert_eq!(sec.items.len(), APP_MENU_MAX_ITEMS);
+
+        let bar = AppMenuBar {
+            app_id: "org.atrium.write".into(),
+            app_name: "Write".into(),
+            menus: vec![sec],
+            generation: 7,
+        };
+        let r = Reply::AppMenu { menu: Some(bar) };
+        assert_eq!(decode::<Reply>(&encode(&r).unwrap()).unwrap(), r);
     }
 
     #[test]

@@ -58,6 +58,16 @@ mod heads;
 mod outputs;
 mod video;
 mod span;
+
+/// Top strip reservation in points: `0` when the unified `38 pt` top bar
+/// (`forum-bar` + centered compositor trusted capsule) is enabled, or
+/// `chrome::STRIP_PT` (`24 pt`) if `FRESCOD_UNIFIED_BAR=0`.
+pub(crate) fn strip_pt_from_env() -> u32 {
+    match std::env::var("FRESCOD_UNIFIED_BAR").ok().as_deref() {
+        Some("0") => chrome::STRIP_PT,
+        _ => 0,
+    }
+}
 mod lock;
 mod viewed;
 mod frame_stats;
@@ -269,7 +279,7 @@ fn main() -> std::io::Result<()> {
         wm_sock.as_deref(),
     )?;
     if let Some(b) = &split {
-        frontend.lock().unwrap().set_strip_pt(chrome::STRIP_PT);
+        frontend.lock().unwrap().set_strip_pt(strip_pt_from_env());
         b.set_subs(event_subs.clone());
         if let Ok(p) = std::env::var("FRESCOD_CHROME_SOCK") {
             b.serve_chrome(Path::new(&p))?;
@@ -1558,7 +1568,7 @@ fn run_headless(png: &str) -> std::io::Result<()> {
         },
         &sock, wm_sock.as_deref())?;
     if let Some(b) = &split {
-        frontend.lock().unwrap().set_strip_pt(chrome::STRIP_PT);
+        frontend.lock().unwrap().set_strip_pt(strip_pt_from_env());
         b.set_subs(subs.clone());
         if let Ok(p) = std::env::var("FRESCOD_CHROME_SOCK") {
             b.serve_chrome(Path::new(&p))?;
@@ -2029,12 +2039,15 @@ pub(crate) fn render_one_frame(
     if let Some(b) = split {
         /* The focus read and released first: origin() takes the broker's
          * window locks, which a renderer's thread takes before comp. */
-        let (focus, covers, hosted, focus_parent) = {
+        let (focus, covers, hosted, focus_parent, focus_uid) = {
             let c = comp.lock().unwrap();
             /* The strip follows the page (navigator-ui.md §6.1): a focused
              * slot child with no origin of its own (a Limen child, the
              * Navigator's page) is named by the window it is bound into. */
             let focus_parent = c.focus.and_then(|f| c.windows.get(&(f as u16))).and_then(|w| w.slot.map(|s| s.parent));
+            let focus_uid = c.focus.and_then(|f| c.windows.get(&(f as u16)))
+                .filter(|w| !matches!(w.role, fresco_protocol::WmRole::Chrome | fresco_protocol::WmRole::Background))
+                .map(|w| w.owner_uid);
             /* Panels apps hang from the bar by its grant: a label over
              * each names the app (forum-status-items.md §4). */
             let hosted: Vec<([i32; 4], String, bool)> = rects.iter()
@@ -2051,9 +2064,15 @@ pub(crate) fn render_one_frame(
                 .filter(|(id, _)| Some(*id as u16) != c.focus.map(|f| f as u16) && u16::try_from(*id).is_ok_and(|w| c.shell_layer(w)))
                 .map(|&(_, r)| r)
                 .collect();
-            (c.focus, covers, hosted, focus_parent)
+            (c.focus, covers, hosted, focus_parent, focus_uid)
         };
-        let origin = |id: u16| b.origin(id).or_else(|| focus_parent.filter(|_| focus.map(|f| f as u16) == Some(id)).and_then(|p| b.origin(p)));
+        let unified_bar = chrome::has_unified_bar(px, screen_w, &covers);
+        let focus_app = unified_bar.then_some(()).and(focus_uid).and_then(chrome::registered_app);
+        let origin = |id: u16| {
+            b.origin(id)
+                .or_else(|| focus_parent.filter(|_| focus.map(|f| f as u16) == Some(id)).and_then(|p| b.origin(p)))
+                .or_else(|| focus_app.clone().filter(|_| focus.map(|f| f as u16) == Some(id)))
+        };
         let islands: Vec<chrome::Island> = island_ids.iter().filter_map(|&id| island_at(id, u16::try_from(id).ok().and_then(|w| b.origin(w)))).collect();
         let note = focus.and_then(|f| activation::strip_note(u32::from(f)));
         /* The persona chip (personas.md §7): the focused window's named
@@ -2085,7 +2104,12 @@ pub(crate) fn render_one_frame(
             }
         };
         let mut c = chrome::build_with(px, screen_w, focus, origin, note.as_deref(), &rects, &slots, &covers, &hosted, &islands, chip.as_ref().map(|(n, c)| (n.as_str(), *c)));
-        chrome::sheet_frames(&mut c, px, &sheets, px.strip());
+        let top_edge = if chrome::has_unified_bar(px, screen_w, &covers) {
+            px.p(chrome::UNIFIED_BAR_PT as i32)
+        } else {
+            px.strip()
+        };
+        chrome::sheet_frames(&mut c, px, &sheets, top_edge);
         live_pills(&mut c, px);
         c.size = (c.size.0.min(screen_w), c.size.1.min(screen_h));
         b.send_chrome(&c);

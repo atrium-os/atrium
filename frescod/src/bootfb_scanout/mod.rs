@@ -164,7 +164,7 @@ pub fn run_bootfb(device_path: &str) -> std::io::Result<()> {
         wm_sock.as_deref(),
     )?;
     if let Some(b) = &split {
-        lock_or_recover(&frontend).set_strip_pt(chrome::STRIP_PT);
+        lock_or_recover(&frontend).set_strip_pt(crate::strip_pt_from_env());
         b.set_subs(event_subs.clone());
         if let Ok(p) = std::env::var("FRESCOD_CHROME_SOCK") {
             b.serve_chrome(Path::new(&p))?;

@@ -56,7 +56,7 @@ if [ ! -x "$LLVM_STRIP" ]; then
     LLVM_STRIP="$(command -v llvm-strip 2>/dev/null || true)"
 fi
 
-gate_begin forum-desktop-theme-vm-check 8
+gate_begin forum-desktop-theme-vm-check 9
 
 [ -n "$VAAHANA_BIN" ] && [ -x "$VAAHANA_BIN" ] \
     || gate_abort "VAAHANA_BIN missing or not executable: $VAAHANA_BIN"
@@ -181,6 +181,7 @@ EXPECTED_CHECKS = (
     "guest_desktop_light_shot",
     "guest_desktop_dark_shot",
     "guest_desktop_dock_xl_shot",
+    "guest_desktop_app_menu_shot",
     "guest_overview_light_shot",
     "guest_overview_dark_shot",
     "guest_poweroff",
@@ -297,8 +298,10 @@ def analyze_rgba(pw, ph, rgba):
     distinct = set()
     luma_sum = 0.0
     luma_n = 0
-    strip_luma_sum = 0.0
-    strip_n = 0
+    capsule_luma_sum = 0.0
+    capsule_n = 0
+    bar_side_luma_sum = 0.0
+    bar_side_n = 0
     teal_ring_px = 0
     for y in range(0, ph, 2):
         row = y * pw * 4
@@ -310,15 +313,20 @@ def analyze_rgba(pw, ph, rgba):
             y_val = 0.2126 * r + 0.7152 * g + 0.0722 * b
             luma_sum += y_val
             luma_n += 1
-            if y < 24:
-                strip_luma_sum += y_val
-                strip_n += 1
-            # Deep Teal (#0A808C = 10, 128, 140) focus ring / accent brand detection
+            # Centered frescod #0E1114 trusted capsule (x=520..760, y=7..31 -> inner 530..750, 10..28)
+            if 10 <= y <= 28 and 530 <= x <= 750:
+                capsule_luma_sum += y_val
+                capsule_n += 1
+            # Left/right forum-bar surface outside capsule (proves no 24px full-width black strip)
+            if 6 <= y <= 32 and 120 <= x <= 420:
+                bar_side_luma_sum += y_val
+                bar_side_n += 1
+            # Deep Teal (#0A808C = 10, 128, 140) focus ring / capsule seal detection
             if r <= 45 and 80 <= g <= 185 and 95 <= b <= 200 and g > r + 40 and b > r + 45:
                 teal_ring_px += 1
-    # Also scan 1px step around full frame for thin 3px focus ring edge
+    # Also scan 1px step around full frame for thin 3px focus ring edge + capsule seal
     teal_1px = 0
-    for y in range(24, ph):
+    for y in range(0, ph):
         row = y * pw * 4
         for x in range(pw):
             o = row + x * 4
@@ -328,7 +336,8 @@ def analyze_rgba(pw, ph, rgba):
     return {
         "n_colors_64": len(distinct),
         "mean_luma": luma_sum / max(1, luma_n),
-        "strip_luma": strip_luma_sum / max(1, strip_n),
+        "capsule_luma": capsule_luma_sum / max(1, capsule_n),
+        "bar_side_luma": bar_side_luma_sum / max(1, bar_side_n),
         "teal_2x": teal_ring_px,
         "teal_1px": teal_1px,
     }
@@ -549,6 +558,7 @@ try:
                 f"    \"$id\" \"$name\" \"$icon\" > {RUN}/apps/$id/atrium.toml; "
                 f"done && "
                 f"printf 'org.atrium.navigator\\norg.atrium.scrinium\\norg.atrium.write\\norg.atrium.curia\\norg.atrium.stoa\\n' > {RUN}/pins && "
+                f"printf '0 root org.atrium.curia\\n' > {RUN}/registry && "
                 f"printf '\\nPREP_OK=1\\n'"
             )
             prep_out = send_cmd(proc, reader, prep_cmd, "PREP", 180)
@@ -559,17 +569,18 @@ try:
             # ── Check 2: guest_desktop_light_shot ──
             start_and_light = (
                 f"pkill -x curia forum-overview forum-shelf forum-dock forum-bar forum-wm fresco-renderer frescod 2>/dev/null || true; "
+                f"pkill -f 'demo-app-menu' 2>/dev/null || true; "
                 f"sleep 0.5; "
                 f"cd {RUN} && "
                 f"env RUST_LOG=warn FRESCOD_SPLIT=1 FRESCOD_RENDERER=compute "
                 f"FRESCOD_RENDERER_LAUNCHER=unconfined FRESCOD_RENDERER_BIN=/usr/local/bin/fresco-renderer "
-                f"FRESCOD_APP_REGISTRY={RUN}/none FRESCOD_CHROME_UIDS=0 "
+                f"FRESCOD_APP_REGISTRY={RUN}/registry FRESCOD_CHROME_UIDS=0 "
                 f"FRESCOD_HEADLESS_OUTPUTS=1280x720 FRESCOD_HEADLESS_PNG={RUN}/screen "
                 f"FRESCOD_SOCK={RUN}/fresco.sock FRESCOD_WM_SOCK={RUN}/wm.sock "
                 f"FRESCOD_INPUT_SOCK={RUN}/inject.sock "
                 f"daemon -f -o {RUN}/frescod.log /usr/local/bin/frescod </dev/null; "
                 f"i=0; while [ $i -lt 40 ] && [ ! -S {RUN}/fresco.sock ]; do sleep 0.5; i=$((i+1)); done; "
-                f"env {ENV} daemon -f -o {RUN}/wm.log /usr/local/bin/forum-wm </dev/null; "
+                f"env {ENV} FORUM_STATUS_APP_REGISTRY={RUN}/registry daemon -f -o {RUN}/wm.log /usr/local/bin/forum-wm </dev/null; "
                 f"i=0; while [ $i -lt 30 ] && [ ! -S {RUN}/ctl.sock ]; do sleep 0.5; i=$((i+1)); done; "
                 f"env {ENV} daemon -f -o {RUN}/bar.log /usr/local/bin/forum-bar </dev/null; sleep 2; "
                 f"env {ENV} FORUM_APPS_DIR={RUN}/apps FORUM_DOCK_PINS={RUN}/pins "
@@ -626,24 +637,26 @@ try:
                 app_ok = bool(m_app and "light" in m_app.group(1))
                 dock_ok = bool(m_dock and "dock 10%" in m_dock.group(1))
                 clicked_ok = bool(re.search(r"^CLICKED=\d+,\d+\r?$", c2_out, re.M))
+                unified_y_ok = bool(re.search(r"Document\s+\S+\s+\d+x\d+\+-?\d+\+38\b", c2_out))
                 px_ok = (
                     light_stats["n_colors_64"] >= 16
-                    and light_stats["strip_luma"] < 40.0
+                    and light_stats["capsule_luma"] < 45.0
+                    and light_stats["bar_side_luma"] > 180.0
                     and light_stats["mean_luma"] > 140.0
                     and light_stats["teal_1px"] >= 50
                 )
-                if app_ok and dock_ok and clicked_ok and px_ok:
+                if app_ok and dock_ok and clicked_ok and unified_y_ok and px_ok:
                     c2_ok = True
                     c2_note = (
-                        f"1280x720 light luma={light_stats['mean_luma']:.1f} "
-                        f"strip_luma={light_stats['strip_luma']:.1f} teal_px={light_stats['teal_1px']} "
-                        f"dock='10%' -> {light_path}"
+                        f"1280x720 unified y=38 light luma={light_stats['mean_luma']:.1f} "
+                        f"capsule_luma={light_stats['capsule_luma']:.1f} bar_side={light_stats['bar_side_luma']:.1f} "
+                        f"teal_px={light_stats['teal_1px']} dock='10%' -> {light_path}"
                     )
                 else:
                     c2_note = (
                         f"checks app_ok={app_ok}({m_app.group(1) if m_app else '?'}) "
                         f"dock_ok={dock_ok}({m_dock.group(1) if m_dock else '?'}) "
-                        f"clicked_ok={clicked_ok} stats={light_stats}"
+                        f"clicked={clicked_ok} unified_y={unified_y_ok} stats={light_stats}"
                     )
             else:
                 c2_note = f"no desktop-light PNG captured: {c2_out[-260:]}"
@@ -752,6 +765,59 @@ try:
                         f"d10={m_d10.group(1) if m_d10 else '?'} bottom_diff={bottom_diff}"
                     )
             results["guest_desktop_dock_xl_shot"] = (0 if c4_ok else 1, c4_note)
+
+            # ── Check 5: guest_desktop_app_menu_shot ──
+            app_menu_cmd = (
+                f"pkill -f 'demo-app-menu' 2>/dev/null || true; "
+                f"env {ENV} /usr/local/bin/forum-ctl appearance light >/dev/null 2>&1 || true; "
+                f"env {ENV} /usr/local/bin/forum-ctl dock-size 10 >/dev/null 2>&1 || true; "
+                f"sleep 1; rm -f {RUN}/screen*.png; "
+                f"daemon -f -o {RUN}/demo-menu.log env {ENV} /usr/local/bin/forum-ctl demo-app-menu Settings </dev/null; "
+                f"i=0; menu_out=''; "
+                f"while [ $i -lt 20 ]; do "
+                f"  menu_out=$(env {ENV} /usr/local/bin/forum-ctl app-menu 2>&1 || true); "
+                f"  case \"$menu_out\" in *File*Edit*) break ;; esac; "
+                f"  sleep 0.5; i=$((i+1)); "
+                f"done; "
+                f"sleep 3; "
+                f"i=0; s=''; "
+                f"while [ $i -lt 30 ]; do "
+                f"  s=$(ls -t {RUN}/screen*.png 2>/dev/null | head -1); "
+                f"  if [ -n \"$s\" ] && [ -s \"$s\" ]; then sleep 0.5; break; fi; "
+                f"  sleep 0.5; i=$((i+1)); "
+                f"done; "
+                f"printf 'APP_MENU_STATE=%s\\n' \"$menu_out\"; "
+                f"if [ -n \"$s\" ] && [ -s \"$s\" ]; then "
+                f"  cp \"$s\" {RUN}/desktop-app-menu-light.png; "
+                f"  printf '__PNG_BEGIN__\\n'; b64encode {RUN}/desktop-app-menu-light.png dummy | sed '1d;$d'; printf '\\n__PNG_END__\\n'; "
+                f"fi; "
+                f"pkill -f 'demo-app-menu' 2>/dev/null || true; sleep 0.5"
+            )
+            c_am_out = send_cmd(proc, reader, app_menu_cmd, "C4APPMENU", 120)
+            write_evidence("guest_desktop_app_menu_shot.log", c_am_out)
+            am_png = extract_b64_png(c_am_out)
+            c_am_ok = False
+            c_am_note = "desktop app menu shot failed"
+            m_am = re.search(r"^APP_MENU_STATE=(.+)\r?$", c_am_out, re.M)
+            if am_png and light_rgba is not None:
+                am_path = os.path.join(EVIDENCE_DIR, "desktop-app-menu-light.png")
+                with open(am_path, "wb") as pf:
+                    pf.write(am_png)
+                pw, ph, am_rgba = decode_png_rgba(am_png, 1280, 720)
+                am_stats = analyze_rgba(pw, ph, am_rgba)
+                bar_diff = region_diff_pixels(light_rgba, am_rgba, pw, 0, 38)
+                am_text_ok = bool(m_am and "Settings (org.atrium.curia): File Edit Format View Window Help" in m_am.group(1))
+                if am_text_ok and am_stats["n_colors_64"] >= 16 and am_stats["capsule_luma"] < 45.0 and bar_diff > 300:
+                    c_am_ok = True
+                    c_am_note = (
+                        f"app menu bar_diff={bar_diff}px (y=0..38) capsule_luma={am_stats['capsule_luma']:.1f} -> {am_path}"
+                    )
+                else:
+                    c_am_note = (
+                        f"app menu mismatch text_ok={am_text_ok}({m_am.group(1) if m_am else '?'}) "
+                        f"bar_diff={bar_diff} stats={am_stats}"
+                    )
+            results["guest_desktop_app_menu_shot"] = (0 if c_am_ok else 1, c_am_note)
 
             # ── Check 5: guest_overview_light_shot ──
             ov_light_cmd = (

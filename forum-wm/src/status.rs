@@ -9,7 +9,10 @@
 use std::sync::mpsc::Sender;
 use std::sync::Mutex;
 
-use forum_ctl::{FromStatus, StatusContent, StatusEntry, StatusItem, StatusValue, ToStatus, STATUS_MAX_LABEL};
+use forum_ctl::{
+    sanitize_bar_title, AppMenuBar, AppMenuSection, FromStatus, StatusContent, StatusEntry,
+    StatusItem, StatusValue, ToStatus, APP_MENU_MAX_MENUS, APP_MENU_MAX_TITLE, STATUS_MAX_LABEL,
+};
 
 struct Slot {
     item: StatusItem,
@@ -18,12 +21,23 @@ struct Slot {
     tx: Sender<FromStatus>,
 }
 
+struct AppMenuSlot {
+    bar: AppMenuBar,
+    conn: u64,
+    tx: Sender<FromStatus>,
+}
+
 struct Board {
     slots: Vec<Slot>,
+    app_menus: Vec<AppMenuSlot>,
     generation: u64,
 }
 
-static BOARD: Mutex<Board> = Mutex::new(Board { slots: Vec::new(), generation: 0 });
+static BOARD: Mutex<Board> = Mutex::new(Board {
+    slots: Vec::new(),
+    app_menus: Vec::new(),
+    generation: 0,
+});
 
 /// Connection `conn` of app `app_id` (its events to `tx`) sent `m`.
 pub fn apply(app_id: &str, conn: u64, tx: &Sender<FromStatus>, m: ToStatus) {
@@ -48,13 +62,56 @@ pub fn apply(app_id: &str, conn: u64, tx: &Sender<FromStatus>, m: ToStatus) {
             }
         }
         ToStatus::Remove => b.slots.retain(|s| s.item.app_id != app_id),
+        ToStatus::SetAppMenu { app_name, menus } => {
+            let clean_name = sanitize_bar_title(&app_name, APP_MENU_MAX_TITLE);
+            let fallback_name = app_id.rsplit('.').next().unwrap_or(app_id).to_string();
+            let app_name = if clean_name.is_empty() { fallback_name } else { clean_name };
+            let menus: Vec<AppMenuSection> = menus
+                .into_iter()
+                .take(APP_MENU_MAX_MENUS)
+                .map(AppMenuSection::bounded)
+                .filter(|m| !m.title.is_empty())
+                .collect();
+            let bar = AppMenuBar { app_id: app_id.to_string(), app_name, menus, generation };
+            let slot = AppMenuSlot { bar, conn, tx: tx.clone() };
+            match b.app_menus.iter_mut().find(|s| s.bar.app_id == app_id) {
+                Some(s) => *s = slot,
+                None => b.app_menus.push(slot),
+            }
+        }
+        ToStatus::ClearAppMenu => b.app_menus.retain(|s| s.bar.app_id != app_id),
     }
 }
 
 /// Connection `conn` closed: its item goes (not one a newer connection of
 /// the same app set since).
 pub fn closed(conn: u64) {
-    BOARD.lock().unwrap().slots.retain(|s| s.conn != conn);
+    let mut b = BOARD.lock().unwrap();
+    b.slots.retain(|s| s.conn != conn);
+    b.app_menus.retain(|s| s.conn != conn);
+}
+
+/// Focused app's bar menus, if that app registered any.
+pub fn app_menu_for(app_id: &str) -> Option<AppMenuBar> {
+    if app_id.is_empty() {
+        return None;
+    }
+    BOARD.lock().unwrap().app_menus.iter().find(|s| s.bar.app_id == app_id).map(|s| s.bar.clone())
+}
+
+/// Deliver a bar app-menu pick `(menu, index)` to `app_id`.
+pub fn pick_app_menu(app_id: &str, menu: u32, index: u32) -> Result<(), String> {
+    let b = BOARD.lock().unwrap();
+    let s = b.app_menus.iter().find(|s| s.bar.app_id == app_id).ok_or("no app menu for surface")?;
+    let sec = s.bar.menus.get(menu as usize).ok_or("no such menu section")?;
+    match sec.items.get(index as usize) {
+        Some(
+            StatusEntry::Action { enabled: true, .. }
+            | StatusEntry::Check { enabled: true, .. }
+            | StatusEntry::Radio { enabled: true, .. },
+        ) => s.tx.send(FromStatus::AppMenuPicked { menu, index }).map_err(|_| "the app is gone".into()),
+        _ => Err("not a pickable app menu entry".into()),
+    }
 }
 
 /// The items, in the order they were added.
@@ -117,6 +174,7 @@ pub fn open_panel(app_id: &str, token: [u8; 16]) -> Result<(), String> {
 pub(crate) fn reset() {
     let mut b = BOARD.lock().unwrap();
     b.slots.clear();
+    b.app_menus.clear();
 }
 
 #[cfg(test)]
@@ -233,5 +291,36 @@ mod tests {
         assert!(pick("org.test.draw", 0).is_err(), "no menu");
         apply("org.test.menu", 8, &tx, ToStatus::Set { glyph: 'x', svg: None, tint: None, tooltip: "t".into(), content: StatusContent::Menu(Vec::new()) });
         assert!(open_panel("org.test.menu", [4; 16]).is_err(), "not drawn");
+    }
+
+    #[test]
+    fn app_menus_bound_pick_and_cleanup_on_disconnect() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let (tx, rx) = channel();
+        let sections: Vec<AppMenuSection> = (0..12)
+            .map(|i| AppMenuSection {
+                title: format!("M{i}\n"),
+                items: vec![
+                    StatusEntry::Action { label: "Save".into(), enabled: true },
+                    StatusEntry::Separator,
+                    StatusEntry::Action { label: "Disabled".into(), enabled: false },
+                ],
+            })
+            .collect();
+        apply("org.atrium.write", 42, &tx, ToStatus::SetAppMenu { app_name: "Write\x07".into(), menus: sections });
+        let bar = app_menu_for("org.atrium.write").expect("menu registered");
+        assert_eq!(bar.app_name, "Write");
+        assert_eq!(bar.menus.len(), APP_MENU_MAX_MENUS);
+        assert_eq!(bar.menus[0].title, "M0");
+
+        pick_app_menu("org.atrium.write", 0, 0).unwrap();
+        assert_eq!(rx.try_recv(), Ok(FromStatus::AppMenuPicked { menu: 0, index: 0 }));
+        assert!(pick_app_menu("org.atrium.write", 0, 1).is_err(), "separator rejected");
+        assert!(pick_app_menu("org.atrium.write", 0, 2).is_err(), "disabled rejected");
+        assert!(app_menu_for("org.atrium.other").is_none());
+
+        closed(42);
+        assert!(app_menu_for("org.atrium.write").is_none());
     }
 }

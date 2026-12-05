@@ -20,7 +20,7 @@ mod vpn;
 mod bluetooth;
 mod status_panel;
 
-use forum_ctl::{Intent, PadInfo, Reply, StatusContent, StatusEntry, StatusItem};
+use forum_ctl::{AppMenuBar, AppMenuSection, Intent, PadInfo, Reply, StatusContent, StatusEntry, StatusItem};
 use lyra_protocol::wire::{action, FromControl, FromMedia, MediaAction, NowPlaying, SessionState, ToControl, ToMedia, VolumeMode};
 use fresco_protocol::{WindowHints, WmRole};
 use pergola::geom::{Axis, Rect};
@@ -161,6 +161,106 @@ struct BarView {
     want_bg: Mutable<Option<background::BgAction>>,
     /// The overflow menu: what the row had no room for (§ "Fitting").
     more_open: Mutable<MenuState>,
+    /// Focused app's bar menus (optional), with open MenuState per section + overflow.
+    app_menu: Mutable<Option<AppMenuShown>>,
+    /// Set after picking an app menu entry so the main loop refreshes promptly.
+    app_menu_stale: Arc<AtomicBool>,
+}
+
+/// Focused app's top-bar menu sections plus persistent `MenuState`s.
+#[derive(Clone)]
+struct AppMenuShown {
+    bar: AppMenuBar,
+    states: Vec<Mutable<MenuState>>,
+    overflow: Mutable<MenuState>,
+}
+
+/// Width reserved in the center of `forum-bar` for `frescod`'s trusted
+/// origin capsule (`240 pt` on standard screens, proportional on tiny screens).
+const TRUSTED_SLOT_PT: f32 = 240.0;
+
+fn trusted_slot_w(bar_w: f32) -> f32 {
+    let em = pergola::theme::size::em;
+    let max_frac = (bar_w * 0.28).max(em(80.0));
+    em(TRUSTED_SLOT_PT).min(max_frac).min((bar_w - 28.0).max(0.0)).max(0.0)
+}
+
+fn app_menu_items(items: &[StatusEntry]) -> (Vec<MenuItem>, Vec<Option<u32>>) {
+    let mut out = Vec::new();
+    let mut wire = Vec::new();
+    let mut separate = false;
+    for (i, e) in items.iter().enumerate() {
+        let m = match e {
+            StatusEntry::Separator => {
+                separate = true;
+                continue;
+            }
+            StatusEntry::Action { label, enabled } => MenuItem::new(label.clone()).enabled(*enabled),
+            StatusEntry::Check { label, on, enabled } => MenuItem::new(label.clone()).checked(*on).enabled(*enabled),
+            StatusEntry::Radio { label, on, enabled } => MenuItem::new(label.clone()).radio(*on).enabled(*enabled),
+            StatusEntry::Slider { label, value } => MenuItem::slider(label.clone(), *value as f64),
+        };
+        out.push(if separate { m.separated() } else { m });
+        wire.push(Some(i as u32));
+        separate = false;
+    }
+    (out, wire)
+}
+
+fn app_menu_overflow_items(sections: &[(usize, &AppMenuSection)]) -> (Vec<MenuItem>, Vec<Option<(u32, u32)>>) {
+    let mut out = Vec::new();
+    let mut wire = Vec::new();
+    for (sec_idx, sec) in sections {
+        let mut head = MenuItem::new(sec.title.clone()).enabled(false);
+        if !out.is_empty() {
+            head = head.separated();
+        }
+        out.push(head);
+        wire.push(None);
+        let (items, idx_map) = app_menu_items(&sec.items);
+        for (item, orig) in items.into_iter().zip(idx_map) {
+            out.push(item);
+            wire.push(orig.map(|i| (*sec_idx as u32, i)));
+        }
+    }
+    (out, wire)
+}
+
+fn merge_app_menu(old: Option<&AppMenuShown>, new: Option<AppMenuBar>, dirty: Option<&Arc<AtomicBool>>) -> Option<Option<AppMenuShown>> {
+    match (old, new) {
+        (None, None) => None,
+        (Some(_), None) => Some(None),
+        (Some(o), Some(n)) if o.bar == n => None,
+        (old_opt, Some(n)) => {
+            let mk_state = || match dirty {
+                Some(d) => Mutable::with_dirty(MenuState::default(), d.clone()),
+                None => Mutable::new(MenuState::default()),
+            };
+            let states = n.menus.iter().enumerate().map(|(i, sec)| {
+                if let Some(o) = old_opt.filter(|o| o.bar.app_id == n.app_id) {
+                    if let Some(idx) = o.bar.menus.iter().position(|os| os.title == sec.title) {
+                        if let Some(st) = o.states.get(idx) {
+                            return st.clone();
+                        }
+                    } else if let Some(st) = o.states.get(i) {
+                        return st.clone();
+                    }
+                }
+                mk_state()
+            }).collect();
+            let overflow = old_opt
+                .filter(|o| o.bar.app_id == n.app_id)
+                .map_or_else(mk_state, |o| o.overflow.clone());
+            Some(Some(AppMenuShown { bar: n, states, overflow }))
+        }
+    }
+}
+
+fn poll_app_menu() -> Option<AppMenuBar> {
+    match forum_ctl::request(forum_ctl::default_socket_path(), &Intent::GetAppMenu) {
+        Ok(Reply::AppMenu { menu }) => menu,
+        _ => None,
+    }
 }
 
 /// An app's own panel to open (forum-status-items.md §4): under the icon
@@ -337,11 +437,11 @@ enum Shed {
     Surfaces,
     /// The word "atrium" (the mark stays).
     BrandWord,
+    /// The workspace chip (`atelier #a3f8`) when a bar is extremely narrow.
+    Space,
     /// The date under the time.
     Date,
 }
-
-const SHED_ORDER: [Shed; 7] = [Shed::Session, Shed::NowLine, Shed::Idle, Shed::Actions, Shed::Surfaces, Shed::BrandWord, Shed::Date];
 
 /// How many of `optional` (widths, in `SHED_ORDER`) to leave out, from
 /// the front, so the row fits `avail`: `base` is what always shows, and
@@ -385,46 +485,74 @@ impl BarView {
         if h >= b && h < b + 1.0 { h } else { b }
     }
 
+    fn zone_widths(&self) -> (f32, f32) {
+        let w = self.w.get();
+        let slot_w = trusted_slot_w(w);
+        let side_w = ((w - 28.0 - slot_w) / 2.0).max(0.0);
+        (side_w, slot_w)
+    }
+
     fn shed(&self) -> Vec<Shed> {
         use pergola::theme::font;
+        let (side_w, _) = self.zone_widths();
         let glyph = |g: char, sz: f32| text_w(&g.to_string(), font::ICONS, sz, Weight::Regular);
         let trig = trigger_w();
         let (gap, row_gap) = (16.0, 14.0);
-        // Padding, the architectural brand mark (18 pt), the divider, the spacers either side
-        // of the space, the right row and the clock, and a little slack.
-        let mut base = 2.0 * 14.0 + 18.0 + (gap + 1.0) + 3.0 * gap + 2.0 * gap + 8.0;
-        let (ws_name, ws_hash) = self.space.get_cloned();
-        base += 2.0 * 10.0 + glyph(phosphor::STACK_SIMPLE, 13.0) + 7.0 + text_w(&ws_name, font::MONO, type_size::XS, Weight::Regular)
-            + 7.0 + text_w(&format!("#{ws_hash}"), font::MONO, type_size::XS, Weight::Regular);
+
+        // Left zone shedding against `side_w` (keeps centered trusted capsule untouched).
+        let mut out = Vec::new();
+        if self.app_menu.get_cloned().is_none() {
+            let base_l = 18.0 + gap + 1.0 + 4.0;
+            let chips = self.chips.get_cloned();
+            let chip_w: f32 = chips.iter().map(|c| 2.0 * 9.0 + glyph(c.glyph, 14.0) + 6.0 + 5.0).sum::<f32>() + 4.0 * (chips.len().max(1) - 1) as f32;
+            let opt_l = [
+                (Shed::Session, gap + text_w(SESSION_LINE, font::MONO, type_size::XS, Weight::Regular)),
+                (Shed::Surfaces, gap + chip_w),
+                (Shed::BrandWord, 8.0 + text_w("atrium", font::MONO, type_size::SM, Weight::Semibold)),
+            ];
+            let w_l: Vec<f32> = opt_l.iter().map(|x| x.1).collect();
+            let k_l = shed_count(side_w, base_l, &w_l, w_l.len(), 0.0);
+            for (s, _) in &opt_l[..k_l] {
+                out.push(*s);
+            }
+        }
+
+        // Right zone shedding against `side_w` (space pill + status + system icons + clock).
+        let mut base_r = 4.0;
         let mut now_line = 0.0;
         if let Some(n) = self.now.get_cloned() {
-            base += gap + glyph(phosphor::MUSIC_NOTE_SIMPLE, 13.0) + if n.can_toggle { 6.0 + glyph(phosphor::PLAY, 15.0) } else { 0.0 };
+            base_r += gap + glyph(phosphor::MUSIC_NOTE_SIMPLE, 13.0) + if n.can_toggle { 6.0 + glyph(phosphor::PLAY, 15.0) } else { 0.0 };
             now_line = 6.0 + text_w(&n.line, font::SANS, type_size::XS, Weight::Regular);
         }
         let status = self.status.get_cloned().len() as f32;
         if status > 0.0 {
-            base += gap + status * trig + 10.0 * (status - 1.0) + gap + 1.0;
+            base_r += gap + status * trig + 10.0 * (status - 1.0) + gap + 1.0;
         }
         let menus = 2.0 + f32::from(!self.sticks.get_cloned().is_empty()) + f32::from(!self.pads.get_cloned().is_empty());
-        base += menus * trig + (menus - 1.0) * row_gap;
+        base_r += menus * trig + (menus - 1.0) * row_gap;
         let time = text_w(&self.time.get_cloned(), font::SANS, type_size::SM, Weight::Medium);
         let date = text_w(&self.date.get_cloned(), font::MONO, type_size::XXS, Weight::Regular);
-        base += time;
-        let chips = self.chips.get_cloned();
-        let chip_w: f32 = chips.iter().map(|c| 2.0 * 9.0 + glyph(c.glyph, 14.0) + 6.0 + 5.0).sum::<f32>() + 4.0 * (chips.len().max(1) - 1) as f32;
+        base_r += gap + time;
+        let (ws_name, ws_hash) = self.space.get_cloned();
+        let space_w = gap + 2.0 * 10.0 + glyph(phosphor::STACK_SIMPLE, 13.0) + 7.0
+            + text_w(&ws_name, font::MONO, type_size::XS, Weight::Regular)
+            + 7.0
+            + text_w(&format!("#{ws_hash}"), font::MONO, type_size::XS, Weight::Regular);
         let one = |g: char| row_gap + glyph(g, 15.0).max(22.0);
-        let optional = [
-            gap + text_w(SESSION_LINE, font::MONO, type_size::XS, Weight::Regular),
-            now_line,
-            one(phosphor::BATTERY_CHARGING) + one(phosphor::PULSE) + one(phosphor::BELL),
-            one(phosphor::MOON) + one(phosphor::LOCK_SIMPLE),
-            gap + chip_w,
-            8.0 + text_w("atrium", font::MONO, type_size::SM, Weight::Semibold),
-            (date - time).max(0.0),
+        let opt_r = [
+            (Shed::NowLine, now_line),
+            (Shed::Idle, one(phosphor::BATTERY_CHARGING) + one(phosphor::PULSE) + one(phosphor::BELL)),
+            (Shed::Actions, one(phosphor::MOON) + one(phosphor::LOCK_SIMPLE)),
+            (Shed::Space, space_w),
+            (Shed::Date, (date - time).max(0.0)),
         ];
-        let actions = SHED_ORDER.iter().position(|s| *s == Shed::Actions).unwrap_or(0);
-        let k = shed_count(self.w.get(), base, &optional, actions, row_gap + trig);
-        SHED_ORDER[..k].to_vec()
+        let w_r: Vec<f32> = opt_r.iter().map(|x| x.1).collect();
+        let k_r = shed_count(side_w, base_r, &w_r, 1, row_gap + trig);
+        for (s, _) in &opt_r[..k_r] {
+            out.push(*s);
+        }
+        out.sort();
+        out
     }
 }
 
@@ -465,17 +593,16 @@ impl View for BarView {
         let shed = self.shed();
         let gone = |s: Shed| shed.contains(&s);
 
-        // The bar body: full-width horizontal flex, 16px gaps, 14px
-        // side padding, children vertically centered. The 1px bottom
-        // hairline is a separate absolute rect below the fill.
-        // The whole window to its foot first, under the body and the
-        // hairline: at a fractional scale their snapped edges may stop a
-        // pixel row short of it, and that row must not show the wallpaper.
+        let (side_w, slot_w) = self.zone_widths();
+
+        // Top bar body: 3 strict horizontal zones (`left_zone`, empty
+        // centered `center_slot` reserved for frescod's `#0E1114` trusted
+        // capsule, and `right_zone`), preventing any menu/item overlap.
         ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, self.w.get(), self.bottom()), fill: t.bg_surface(), radius: 0.0 });
         let root = ctx.push(Node::stack_filled(
             Axis::Horizontal,
             Rect::new(0.0, 0.0, self.w.get(), self.bottom() - 1.0),
-            16.0,
+            0.0,
             t.bg_surface(),
             0.0,
         ));
@@ -485,7 +612,18 @@ impl View for BarView {
             ..FlexStyle::default()
         });
 
-        // Brand: 18px architectural deep-teal emblem + `atrium` in Mono 600.
+        // ── Left zone: Atrium mark + focused-app menus (or session/chips) ──
+        let left_zone = ctx.push(Node::hstack(Rect::new(0.0, 0.0, side_w, 0.0), 12.0));
+        ctx.set_flex(left_zone, FlexStyle {
+            basis: Some(side_w),
+            max_width: Some(side_w),
+            align: pergola::Align::Center,
+            ..FlexStyle::default()
+        });
+
+        let app_menu = self.app_menu.get_cloned();
+
+        // Brand: 18px architectural deep-teal emblem + app name (or `atrium`).
         let brand = ctx.push(Node::hstack(Rect::ZERO_SIZED, 8.0));
         ctx.set_flex(brand, FlexStyle { align: pergola::Align::Center, ..FlexStyle::default() });
         let mark = ctx.push(Node::stack_filled(
@@ -520,80 +658,185 @@ impl View for BarView {
         });
         ctx.pop();
         ctx.pop();
-        if !gone(Shed::BrandWord) {
+        let mut brand_w = 18.0_f32;
+        if let Some(ref am) = app_menu {
+            Label::new(am.bar.app_name.clone())
+                .size(type_size::SM)
+                .weight(Weight::Semibold)
+                .emit(ctx);
+            brand_w += 8.0 + text_w(&am.bar.app_name, pergola::theme::font::SANS, type_size::SM, Weight::Semibold);
+        } else if !gone(Shed::BrandWord) {
             Label::new("atrium")
                 .mono()
                 .size(type_size::SM)
                 .weight(Weight::Semibold)
                 .emit(ctx);
+            brand_w += 8.0 + text_w("atrium", pergola::theme::font::MONO, type_size::SM, Weight::Semibold);
         }
-        ctx.pop();
+        ctx.pop(); // brand
 
-        // Session line.
-        if !gone(Shed::Session) {
-            Label::new(SESSION_LINE)
-                .mono()
-                .size(type_size::XS)
-                .color(t.text_secondary())
-                .emit(ctx);
-        }
-
-        Divider::vertical(16.0).emit(ctx);
-
-        // Surface strip: one chip per live surface.
-        let strip = ctx.push(Node::hstack(Rect::ZERO_SIZED, 4.0));
-        ctx.set_flex(strip, FlexStyle { align: pergola::Align::Center, ..FlexStyle::default() });
-        let chips = if gone(Shed::Surfaces) { Vec::new() } else { self.chips.get_cloned() };
-        for chip in chips {
-            let glyph = chip.glyph;
-            let (_, tint) = app_identity(&chip.owner, t);
-            let dot = match chip.state {
-                StateKind::Deadline => t.accent_mark(),
-                StateKind::BestEffort => t.info_fg(),
+        if let Some(am) = app_menu {
+            Divider::vertical(16.0).emit(ctx);
+            let menu_row = ctx.push(Node::hstack(Rect::ZERO_SIZED, 4.0));
+            ctx.set_flex(menu_row, FlexStyle { align: pergola::Align::Center, ..FlexStyle::default() });
+            let avail_menus = (side_w - brand_w - 25.0).max(0.0);
+            let measure_btn = |title: &str| {
+                MenuButton::new(title, Mutable::new(MenuState::default()), Vec::new(), |_| {})
+                    .width(0.0)
+                    .compact()
+                    .attached()
+                    .natural_width()
             };
-            let sid = chip.surface_id;
-            Chip::new(
-                shell::SURFACE_CHIP_H,
-                Draw(move |ctx: &mut Ctx| {
-                    Glyph::new(glyph).size(14.0).color(tint).emit(ctx);
-                    Dot::new(5.0, dot).emit(ctx);
-                }),
-            )
-            .active(chip.focused)
-            .on_click(move || {
-                let sock = forum_ctl::default_socket_path();
-                let _ = forum_ctl::request(&sock, &Intent::Focus { surface_id: sid });
-            })
-            .render(ctx);
-        }
-        ctx.pop();
-
-        // Center spacer | space chip | spacer.
-        let sp = ctx.add(Node::hstack(Rect::ZERO_SIZED, 0.0));
-        ctx.set_flex(sp, FlexStyle::grow(1.0));
-
-        let (ws_name, ws_hash) = self.space.get_cloned();
-        Chip::new(
-            shell::SPACE_CHIP_H,
-            Draw(move |ctx: &mut Ctx| {
-                let t = ctx.theme;
-                Glyph::new(phosphor::STACK_SIMPLE).size(13.0).color(t.accent_fg()).emit(ctx);
-                Label::new(ws_name.clone()).mono().size(type_size::XS).emit(ctx);
-                Label::new(format!("#{ws_hash}"))
+            let overflow_w = measure_btn("»") + 4.0;
+            let widths: Vec<f32> = am.bar.menus.iter().map(|s| measure_btn(&s.title)).collect();
+            let total_w: f32 = widths.iter().sum::<f32>() + 4.0 * widths.len().saturating_sub(1) as f32;
+            let mut fit = 0usize;
+            if total_w <= avail_menus {
+                fit = am.bar.menus.len();
+            } else {
+                let mut used = 0.0_f32;
+                let cap = (avail_menus - overflow_w).max(0.0);
+                for (i, w) in widths.iter().enumerate() {
+                    let step = *w + if i > 0 { 4.0 } else { 0.0 };
+                    if used + step <= cap {
+                        used += step;
+                        fit += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            for (sec_idx, sec) in am.bar.menus.iter().take(fit).enumerate() {
+                let Some(open) = am.states.get(sec_idx).cloned() else { continue };
+                let (items, wire) = app_menu_items(&sec.items);
+                let wire = Rc::new(wire);
+                let app_id = am.bar.app_id.clone();
+                let stale = self.app_menu_stale.clone();
+                let sec_u = sec_idx as u32;
+                let button = MenuButton::new(sec.title.clone(), open, items, move |i| {
+                    let Some(&Some(index)) = wire.get(i) else { return };
+                    let r = forum_ctl::request(
+                        forum_ctl::default_socket_path(),
+                        &Intent::PickAppMenu { app_id: app_id.clone(), menu: sec_u, index },
+                    );
+                    if !matches!(r, Ok(Reply::Ack)) {
+                        eprintln!("forum-bar: pick app menu {app_id} {sec_u}:{index}: {r:?}");
+                    }
+                    stale.store(true, Ordering::Relaxed);
+                })
+                .width(0.0)
+                .compact()
+                .attached();
+                ctx.place(button);
+            }
+            if fit < am.bar.menus.len() {
+                let tail: Vec<(usize, &AppMenuSection)> = am.bar.menus.iter().enumerate().skip(fit).collect();
+                let (items, wire) = app_menu_overflow_items(&tail);
+                let wire = Rc::new(wire);
+                let app_id = am.bar.app_id.clone();
+                let stale = self.app_menu_stale.clone();
+                let button = MenuButton::new("»", am.overflow, items, move |i| {
+                    let Some(&Some((menu, index))) = wire.get(i) else { return };
+                    let r = forum_ctl::request(
+                        forum_ctl::default_socket_path(),
+                        &Intent::PickAppMenu { app_id: app_id.clone(), menu, index },
+                    );
+                    if !matches!(r, Ok(Reply::Ack)) {
+                        eprintln!("forum-bar: pick overflow menu {app_id} {menu}:{index}: {r:?}");
+                    }
+                    stale.store(true, Ordering::Relaxed);
+                })
+                .width(0.0)
+                .compact()
+                .attached();
+                ctx.place(button);
+            }
+            ctx.pop();
+        } else {
+            // Session line.
+            if !gone(Shed::Session) {
+                Label::new(SESSION_LINE)
                     .mono()
                     .size(type_size::XS)
                     .color(t.text_secondary())
                     .emit(ctx);
-            }),
-        )
-        .active(true)
-        .gap(7.0)
-        .pad(10.0)
-        .on_click(|| {})
-        .render(ctx);
+            }
 
-        let sp = ctx.add(Node::hstack(Rect::ZERO_SIZED, 0.0));
-        ctx.set_flex(sp, FlexStyle::grow(1.0));
+            if !gone(Shed::Session) || !gone(Shed::Surfaces) {
+                Divider::vertical(16.0).emit(ctx);
+            }
+
+            // Surface strip: one chip per live surface.
+            let strip = ctx.push(Node::hstack(Rect::ZERO_SIZED, 4.0));
+            ctx.set_flex(strip, FlexStyle { align: pergola::Align::Center, ..FlexStyle::default() });
+            let chips = if gone(Shed::Surfaces) { Vec::new() } else { self.chips.get_cloned() };
+            for chip in chips {
+                let glyph = chip.glyph;
+                let (_, tint) = app_identity(&chip.owner, t);
+                let dot = match chip.state {
+                    StateKind::Deadline => t.accent_mark(),
+                    StateKind::BestEffort => t.info_fg(),
+                };
+                let sid = chip.surface_id;
+                Chip::new(
+                    shell::SURFACE_CHIP_H,
+                    Draw(move |ctx: &mut Ctx| {
+                        Glyph::new(glyph).size(14.0).color(tint).emit(ctx);
+                        Dot::new(5.0, dot).emit(ctx);
+                    }),
+                )
+                .active(chip.focused)
+                .on_click(move || {
+                    let sock = forum_ctl::default_socket_path();
+                    let _ = forum_ctl::request(&sock, &Intent::Focus { surface_id: sid });
+                })
+                .render(ctx);
+            }
+            ctx.pop();
+        }
+        let left_sp = ctx.add(Node::hstack(Rect::ZERO_SIZED, 0.0));
+        ctx.set_flex(left_sp, FlexStyle::grow(1.0));
+        ctx.pop(); // left_zone
+
+        // ── Center reserved slot: frescod composites the #0E1114 trusted capsule here ──
+        let center_slot = ctx.add(Node::hstack(Rect::new(0.0, 0.0, slot_w, 0.0), 0.0));
+        ctx.set_flex(center_slot, FlexStyle {
+            basis: Some(slot_w),
+            max_width: Some(slot_w),
+            ..FlexStyle::default()
+        });
+
+        // ── Right zone: workspace chip, now playing, status, system icons, clock ──
+        let right_zone = ctx.push(Node::hstack(Rect::new(0.0, 0.0, side_w, 0.0), 14.0));
+        ctx.set_flex(right_zone, FlexStyle {
+            basis: Some(side_w),
+            max_width: Some(side_w),
+            align: pergola::Align::Center,
+            justify: pergola::Justify::End,
+            ..FlexStyle::default()
+        });
+
+        if !gone(Shed::Space) {
+            let (ws_name, ws_hash) = self.space.get_cloned();
+            Chip::new(
+                shell::SPACE_CHIP_H,
+                Draw(move |ctx: &mut Ctx| {
+                    let t = ctx.theme;
+                    Glyph::new(phosphor::STACK_SIMPLE).size(13.0).color(t.accent_fg()).emit(ctx);
+                    Label::new(ws_name.clone()).mono().size(type_size::XS).emit(ctx);
+                    Label::new(format!("#{ws_hash}"))
+                        .mono()
+                        .size(type_size::XS)
+                        .color(t.text_secondary())
+                        .emit(ctx);
+                }),
+            )
+            .active(true)
+            .gap(7.0)
+            .pad(10.0)
+            .on_click(|| {})
+            .render(ctx);
+        }
 
         // Now playing: a note, what it is, and play/pause.
         if let Some(n) = self.now.get_cloned() {
@@ -945,8 +1188,8 @@ impl View for BarView {
                 .color(t.text_secondary())
                 .emit(ctx);
         }
-        ctx.pop();
-
+        ctx.pop(); // clock block
+        ctx.pop(); // right_zone
         ctx.pop(); // root
 
         // Bottom hairline.
@@ -1351,6 +1594,8 @@ fn main() -> std::io::Result<()> {
     let want_bg = Mutable::with_dirty(None, dirty.clone());
     let (bg_events, bg_tx) = background::follow();
     let mut bg_was_open = false;
+    let app_menu = Mutable::with_dirty(None, dirty.clone());
+    let app_menu_stale = Arc::new(AtomicBool::new(true));
     // The grants handed to apps for their own panels: token, app.
     let mut drawn: Vec<([u8; 16], String)> = Vec::new();
     let dirty_flag = dirty.clone();
@@ -1396,6 +1641,8 @@ fn main() -> std::io::Result<()> {
         bg_open: bg_open.clone(),
         want_bg: want_bg.clone(),
         more_open: Mutable::new(MenuState::default()),
+        app_menu: app_menu.clone(),
+        app_menu_stale: app_menu_stale.clone(),
     };
     let mut app = App::new_with_flag(view, dirty).with_theme(mode);
 
@@ -1456,6 +1703,14 @@ fn main() -> std::io::Result<()> {
                 }
                 pads_stale.store(true, Ordering::Relaxed);
                 status_stale.store(true, Ordering::Relaxed);
+                app_menu_stale.store(true, Ordering::Relaxed);
+            }
+        }
+        // Focused app's bar menus: refreshed on 1s poll or pick.
+        if app_menu_stale.swap(false, Ordering::Relaxed) {
+            let old = app_menu.get_cloned();
+            if let Some(next) = merge_app_menu(old.as_ref(), poll_app_menu(), Some(&dirty_flag)) {
+                app_menu.set(next);
             }
         }
         // Apps' status items: every second, and at once after a pick (the
@@ -1750,6 +2005,8 @@ mod tests {
             bg_open: Mutable::new(MenuState::default()),
             want_bg: Mutable::new(None),
             more_open: Mutable::new(MenuState::default()),
+            app_menu: Mutable::new(None),
+            app_menu_stale: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -2188,5 +2445,60 @@ mod tests {
         }).expect("missing brand accent bar");
         assert!(brand_bar.x() >= 14.0 && brand_bar.x() <= 32.0, "brand bar unplaced at {:?}", brand_bar);
         assert!(brand_bar.y() > 5.0, "brand bar y={} outside emblem", brand_bar.y());
+    }
+
+    #[test]
+    fn trusted_center_slot_is_never_obscured_with_or_without_app_menus() {
+        pergola::text::clear_measurer();
+        let sections: Vec<AppMenuSection> = ["File", "Edit", "Format", "View", "Insert", "Tools", "Window", "Help"]
+            .into_iter()
+            .map(|t| AppMenuSection {
+                title: t.into(),
+                items: vec![StatusEntry::Action { label: "Action".into(), enabled: true }],
+            })
+            .collect();
+        let shown = AppMenuShown {
+            bar: AppMenuBar {
+                app_id: "org.atrium.write".into(),
+                app_name: "Atrium Write".into(),
+                menus: sections,
+                generation: 1,
+            },
+            states: (0..8).map(|_| Mutable::new(MenuState::default())).collect(),
+            overflow: Mutable::new(MenuState::default()),
+        };
+
+        for (with_app, bar_w) in [(false, 1280.0_f32), (true, 1280.0_f32), (true, 960.0_f32)] {
+            let view = sample_view();
+            view.w.set(bar_w);
+            if with_app {
+                view.app_menu.set(Some(shown.clone()));
+            }
+            let (mut tree, _) = render(&view, Semantic::LIGHT);
+            let roots: Vec<_> = tree.roots().collect();
+            for r in roots {
+                pergola::layout::layout(&mut tree, r);
+            }
+            let slot_w = trusted_slot_w(bar_w);
+            let slot_l = (bar_w - slot_w) / 2.0;
+            let slot_r = (bar_w + slot_w) / 2.0;
+
+            for (_, n) in tree.iter() {
+                if let Node::Text { content, rect, .. } = n {
+                    let overlaps = rect.x() + rect.w() > slot_l + 0.5 && rect.x() < slot_r - 0.5;
+                    assert!(
+                        !overlaps,
+                        "text {content:?} at {:?} overlaps trusted capsule [{slot_l}..{slot_r}] at width {bar_w}",
+                        rect
+                    );
+                }
+            }
+            if with_app && bar_w == 960.0 {
+                assert!(
+                    tree.iter().any(|(_, n)| matches!(n, Node::Text { content, .. } if content == "»")),
+                    "narrow 960px bar with 8 app menus should fold overflow into »"
+                );
+            }
+        }
     }
 }

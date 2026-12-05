@@ -2182,6 +2182,25 @@ pub mod control {
                 Ok(()) => Reply::Ack,
                 Err(message) => Reply::Err { message },
             },
+            Intent::GetAppMenu => match conn.enumerate() {
+                Ok(surfaces) => {
+                    let focus = super::arrange(&wm.screen, &surfaces, wm.focus_intent).focus;
+                    let menu = surfaces.iter().find(|s| s.surface_id == focus).and_then(|s| {
+                        crate::status::app_menu_for(&s.owner_app).or_else(|| {
+                            let reg_path = std::env::var("FORUM_STATUS_APP_REGISTRY")
+                                .unwrap_or_else(|_| portcullis_peer::DEFAULT_REGISTRY.into());
+                            let reg = portcullis_peer::AppRegistry::load(&reg_path).unwrap_or_default();
+                            reg.resolve(s.owner_uid).and_then(|(_, id)| crate::status::app_menu_for(id))
+                        })
+                    });
+                    Reply::AppMenu { menu }
+                }
+                Err(e) => Reply::Err { message: e.to_string() },
+            },
+            Intent::PickAppMenu { app_id, menu, index } => match crate::status::pick_app_menu(&app_id, menu, index) {
+                Ok(()) => Reply::Ack,
+                Err(message) => Reply::Err { message },
+            },
             // Answered late, by the server loop (`apps_key`): it parks the
             // connection instead of calling here.
             Intent::WaitAppsKey => Reply::Err { message: "WaitAppsKey is answered by the forum-ctl server".into() },
@@ -3349,6 +3368,49 @@ mod tests {
         assert_eq!(handle_intent(&mut wm, &mut conn, Intent::SetDockSize { pct: 10 }), Reply::Ack);
         assert_eq!(wm.displays.dock_size_pct, 0);
         assert_eq!(handle_intent(&mut wm, &mut conn, Intent::GetDockSize), Reply::DockSize { pct: 10 });
+    }
+
+    #[test]
+    fn focused_app_menu_follows_focus_and_routes_picks() {
+        crate::status::reset();
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::status::apply(
+            "org.atrium.write",
+            99,
+            &tx,
+            forum_ctl::ToStatus::SetAppMenu {
+                app_name: "Write".into(),
+                menus: vec![forum_ctl::AppMenuSection {
+                    title: "File".into(),
+                    items: vec![forum_ctl::StatusEntry::Action { label: "Save".into(), enabled: true }],
+                }],
+            },
+        );
+        let mut s1 = surf(1, WmRole::Document);
+        s1.owner_app = "org.atrium.write".into();
+        let mut s2 = surf(2, WmRole::Document);
+        s2.owner_app = "org.atrium.curia".into();
+
+        let mut wm = Wm::new(screen());
+        let mut conn = MockConn { surfaces: vec![s1, s2], ..Default::default() };
+
+        handle_intent(&mut wm, &mut conn, Intent::Focus { surface_id: 1 });
+        match handle_intent(&mut wm, &mut conn, Intent::GetAppMenu) {
+            Reply::AppMenu { menu: Some(bar) } => {
+                assert_eq!(bar.app_id, "org.atrium.write");
+                assert_eq!(bar.menus[0].title, "File");
+            }
+            other => panic!("expected Write menu, got {other:?}"),
+        }
+        assert_eq!(
+            handle_intent(&mut wm, &mut conn, Intent::PickAppMenu { app_id: "org.atrium.write".into(), menu: 0, index: 0 }),
+            Reply::Ack
+        );
+        assert_eq!(rx.try_recv(), Ok(forum_ctl::FromStatus::AppMenuPicked { menu: 0, index: 0 }));
+
+        handle_intent(&mut wm, &mut conn, Intent::Focus { surface_id: 2 });
+        assert_eq!(handle_intent(&mut wm, &mut conn, Intent::GetAppMenu), Reply::AppMenu { menu: None });
+        crate::status::closed(99);
     }
 
 #[cfg(test)]
