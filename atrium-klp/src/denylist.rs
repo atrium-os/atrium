@@ -1,9 +1,11 @@
-//! Unpatchable function denylist, `.klp.nopatch` guard, and AArch64 prologue validation.
+//! Unpatchable function denylist, `.klp.nopatch` guard, and target prologue validation.
 
 use std::collections::HashSet;
 
 use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget};
 use thiserror::Error;
+
+use crate::abi::KlpArch;
 
 pub const DENYLIST_PREFIXES: &[&str] = &[
     "klp_",
@@ -18,13 +20,21 @@ pub const DENYLIST_PREFIXES: &[&str] = &[
 pub const ARM64_BTI_C: u32 = 0xd503_245f;
 pub const ARM64_NOP: u32 = 0xd503_201f;
 
+pub const X86_ENDBR64: [u8; 4] = [0xf3, 0x0f, 0x1e, 0xfa];
+pub const X86_NOP5_VARIANTS: [[u8; 5]; 4] = [
+    [0x0f, 0x1f, 0x44, 0x00, 0x00],
+    [0x0f, 0x1f, 0x44, 0x00, 0x08],
+    [0x66, 0x66, 0x66, 0x66, 0x90],
+    [0x90, 0x90, 0x90, 0x90, 0x90],
+];
+
 #[derive(Debug, Error)]
 pub enum DenylistError {
     #[error("function '{0}' is unpatchable: matches denylist prefix '{1}'")]
     PrefixMatch(String, &'static str),
     #[error("function '{0}' is marked unpatchable in .klp.nopatch")]
     NoPatchSection(String),
-    #[error("function '{0}' lacks patchable arm64 entry (expected `bti c; nop; nop` or `nop; nop`): {1}")]
+    #[error("function '{0}' lacks patchable entry prologue: {1}")]
     BadPrologue(String, String),
 }
 
@@ -109,11 +119,45 @@ pub fn validate_arm64_prologue(name: &str, code: &[u8]) -> Result<(), DenylistEr
     ))
 }
 
-pub fn validate_patchable_function(
+/// Verify that x86_64 function machine code begins with a recognized 5-byte NOP
+/// (or `endbr64` followed by a 5-byte NOP) plus at least 1 body instruction byte.
+pub fn validate_x86_64_prologue(name: &str, code: &[u8]) -> Result<(), DenylistError> {
+    if code.len() < 6 {
+        return Err(DenylistError::BadPrologue(
+            name.to_owned(),
+            format!("function size {} < 6 bytes", code.len()),
+        ));
+    }
+    let nop_off = if code[0..4] == X86_ENDBR64 {
+        if code.len() < 10 {
+            return Err(DenylistError::BadPrologue(
+                name.to_owned(),
+                format!("endbr64 function size {} < 10 bytes", code.len()),
+            ));
+        }
+        4
+    } else {
+        0
+    };
+    let slot = &code[nop_off..nop_off + 5];
+    if X86_NOP5_VARIANTS.iter().any(|v| v.as_slice() == slot) {
+        return Ok(());
+    }
+    Err(DenylistError::BadPrologue(
+        name.to_owned(),
+        format!(
+            "expected 5-byte nop at +{nop_off}, got [{:02x} {:02x} {:02x} {:02x} {:02x}]",
+            slot[0], slot[1], slot[2], slot[3], slot[4]
+        ),
+    ))
+}
+
+pub fn validate_patchable_function_for_arch(
     name: &str,
     section_name: &str,
     code: &[u8],
     nopatch_syms: &HashSet<String>,
+    arch: KlpArch,
 ) -> Result<(), DenylistError> {
     check_symbol_prefix(name)?;
     if section_name == ".klp.nopatch"
@@ -122,6 +166,18 @@ pub fn validate_patchable_function(
     {
         return Err(DenylistError::NoPatchSection(name.to_owned()));
     }
-    validate_arm64_prologue(name, code)?;
+    match arch {
+        KlpArch::Aarch64 => validate_arm64_prologue(name, code)?,
+        KlpArch::X86_64 => validate_x86_64_prologue(name, code)?,
+    }
     Ok(())
+}
+
+pub fn validate_patchable_function(
+    name: &str,
+    section_name: &str,
+    code: &[u8],
+    nopatch_syms: &HashSet<String>,
+) -> Result<(), DenylistError> {
+    validate_patchable_function_for_arch(name, section_name, code, nopatch_syms, KlpArch::Aarch64)
 }

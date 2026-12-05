@@ -3,6 +3,69 @@
 
 use std::mem::{align_of, size_of};
 
+use object::{elf, Architecture, Object};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KlpArch {
+    Aarch64,
+    X86_64,
+}
+
+impl KlpArch {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "aarch64" | "arm64" => Ok(Self::Aarch64),
+            "x86_64" | "amd64" => Ok(Self::X86_64),
+            _ => Err(format!(
+                "unsupported architecture '{s}' (expected aarch64 or x86_64)"
+            )),
+        }
+    }
+
+    pub fn from_object_arch(arch: Architecture) -> Result<Self, String> {
+        match arch {
+            Architecture::Aarch64 => Ok(Self::Aarch64),
+            Architecture::X86_64 => Ok(Self::X86_64),
+            other => Err(format!("unsupported ELF architecture {other:?}")),
+        }
+    }
+
+    pub fn detect_from_elf_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let obj = object::File::parse(bytes).map_err(|e| format!("failed to parse ELF: {e}"))?;
+        Self::from_object_arch(obj.architecture())
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Aarch64 => "aarch64",
+            Self::X86_64 => "x86_64",
+        }
+    }
+
+    pub fn object_arch(self) -> Architecture {
+        match self {
+            Self::Aarch64 => Architecture::Aarch64,
+            Self::X86_64 => Architecture::X86_64,
+        }
+    }
+
+    pub fn ld_emulation(self) -> &'static str {
+        match self {
+            Self::Aarch64 => "aarch64elf",
+            Self::X86_64 => "elf_x86_64_fbsd",
+        }
+    }
+
+    pub fn e_machine(self) -> u16 {
+        match self {
+            Self::Aarch64 => elf::EM_AARCH64,
+            Self::X86_64 => elf::EM_X86_64,
+        }
+    }
+}
+
+pub const KLP_SELF_TARGET_OBJ: &str = "__klp_self__";
+
 pub const KLP_FUNCS_SEC: &str = ".klp.funcs";
 pub const KLP_RELOC_SEC: &str = ".klp.reloc";
 pub const KLP_NOPATCH_SEC: &str = ".klp.nopatch";

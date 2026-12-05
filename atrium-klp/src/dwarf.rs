@@ -31,6 +31,12 @@ const R_AARCH64_ABS64: u32 = 257;
 const R_AARCH64_ABS32: u32 = 258;
 const R_AARCH64_PREL32: u32 = 261;
 
+const R_X86_64_64: u32 = 1;
+const R_X86_64_PC32: u32 = 2;
+const R_X86_64_32: u32 = 10;
+const R_X86_64_32S: u32 = 11;
+const R_X86_64_PC64: u32 = 24;
+
 type DwarfReader<'a> = EndianSlice<'a, LittleEndian>;
 
 struct OwnedDwarfSections {
@@ -39,6 +45,7 @@ struct OwnedDwarfSections {
 
 impl OwnedDwarfSections {
     fn load(obj: &object::File<'_>) -> Result<Self, DwarfGuardError> {
+        let arch = obj.architecture();
         let mut sections: HashMap<SectionId, Vec<u8>> = HashMap::new();
         let mut sec_idx_to_debug_id: HashMap<SectionIndex, SectionId> = HashMap::new();
 
@@ -102,21 +109,30 @@ impl OwnedDwarfSections {
                     object::RelocationFlags::Elf { r_type } => r_type,
                     _ => continue,
                 };
-                match r_type {
-                    R_AARCH64_ABS64 => {
+                match (arch, r_type) {
+                    (object::Architecture::Aarch64, R_AARCH64_ABS64)
+                    | (object::Architecture::X86_64, R_X86_64_64) => {
                         if off + 8 <= buf.len() {
                             buf[off..off + 8].copy_from_slice(&(target_val as u64).to_le_bytes());
                         }
                     }
-                    R_AARCH64_ABS32 => {
+                    (object::Architecture::Aarch64, R_AARCH64_ABS32)
+                    | (object::Architecture::X86_64, R_X86_64_32 | R_X86_64_32S) => {
                         if off + 4 <= buf.len() {
                             buf[off..off + 4].copy_from_slice(&(target_val as u32).to_le_bytes());
                         }
                     }
-                    R_AARCH64_PREL32 => {
+                    (object::Architecture::Aarch64, R_AARCH64_PREL32)
+                    | (object::Architecture::X86_64, R_X86_64_PC32) => {
                         if off + 4 <= buf.len() {
                             let val = target_val.wrapping_sub(offset as i64);
                             buf[off..off + 4].copy_from_slice(&(val as u32).to_le_bytes());
+                        }
+                    }
+                    (object::Architecture::X86_64, R_X86_64_PC64) => {
+                        if off + 8 <= buf.len() {
+                            let val = target_val.wrapping_sub(offset as i64);
+                            buf[off..off + 8].copy_from_slice(&(val as u64).to_le_bytes());
                         }
                     }
                     _ => {}

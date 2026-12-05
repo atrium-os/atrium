@@ -775,3 +775,345 @@ fn dwarf_guard_handles_dense_cyclic_structs_in_linear_time() {
         "expected nested cyclic struct ABI error, got: {msg}"
     );
 }
+
+fn compile_c_x86_64_ex(
+    src: &Path,
+    obj: &Path,
+    patchable: bool,
+    dwarf: bool,
+    pic: bool,
+    ibt: bool,
+) {
+    let clang = find_clang();
+    let mut cmd = Command::new(&clang);
+    cmd.arg("--target=x86_64-unknown-freebsd16")
+        .arg("-O2")
+        .arg("-ffunction-sections")
+        .arg("-fdata-sections");
+    if pic {
+        cmd.arg("-fPIC");
+    } else {
+        cmd.arg("-mcmodel=kernel");
+    }
+    if ibt {
+        cmd.arg("-fcf-protection=branch");
+    }
+    if dwarf {
+        cmd.arg("-gdwarf-4");
+    }
+    if patchable {
+        cmd.arg("-fpatchable-function-entry=5,0");
+    }
+    let out = cmd
+        .arg("-c")
+        .arg(src)
+        .arg("-o")
+        .arg(obj)
+        .output()
+        .expect("run clang");
+    assert!(
+        out.status.success(),
+        "clang x86_64 failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn compile_c_x86_64(src: &Path, obj: &Path, patchable: bool, dwarf: bool) {
+    compile_c_x86_64_ex(src, obj, patchable, dwarf, false, false);
+}
+
+fn link_target_elf_x86_64(obj: &Path, target_elf: &Path) {
+    let ld_lld = find_ld_lld().expect("find ld.lld");
+    let out = Command::new(&ld_lld)
+        .arg("-m")
+        .arg("elf_x86_64_fbsd")
+        .arg("--build-id=sha1")
+        .arg("-e")
+        .arg("target_fn")
+        .arg(obj)
+        .arg("-o")
+        .arg(target_elf)
+        .output()
+        .expect("run ld.lld");
+    assert!(
+        out.status.success(),
+        "ld.lld x86_64 target link failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn x86_64_c_fixture_build_and_sign_verify() {
+    let dir = TempDir::new().unwrap();
+    let base_c = dir.path().join("base.c");
+    let patched_c = dir.path().join("patched.c");
+    let base_o = dir.path().join("base.o");
+    let patched_o = dir.path().join("patched.o");
+    let target_elf = dir.path().join("kernel");
+    let out_klp = dir.path().join("fix_x86.klp.ko");
+    let out_sig = dir.path().join("fix_x86.sig");
+    let key_pem = dir.path().join("boot.key.pem");
+    let pub_pem = dir.path().join("boot.pub.pem");
+
+    let base_src = r#"
+struct widget {
+    int id;
+    long flags;
+};
+
+int g_counter = 13;
+
+__attribute__((noinline))
+static int unchanged_static_helper(int x) {
+    return x * 5 + 3;
+}
+
+__attribute__((noinline))
+int target_fn(struct widget *w) {
+    return unchanged_static_helper(w->id) + g_counter + (int)w->flags;
+}
+"#;
+
+    let patched_src = r#"
+struct widget {
+    int id;
+    long flags;
+};
+
+int g_counter = 13;
+
+__attribute__((noinline))
+static int unchanged_static_helper(int x) {
+    return x * 5 + 3;
+}
+
+__attribute__((noinline))
+int target_fn(struct widget *w) {
+    const char *msg = "patched-x86-v2";
+    return unchanged_static_helper(w->id) + g_counter + (int)w->flags + (int)msg[w->id & 3];
+}
+"#;
+
+    fs::write(&base_c, base_src).unwrap();
+    fs::write(&patched_c, patched_src).unwrap();
+    compile_c_x86_64(&base_c, &base_o, true, true);
+    compile_c_x86_64(&patched_c, &patched_o, true, true);
+    link_target_elf_x86_64(&base_o, &target_elf);
+
+    let bin = env!("CARGO_BIN_EXE_atrium-klp");
+
+    // Autodetect architecture from --target-elf e_machine
+    let build_auto = Command::new(bin)
+        .args([
+            "build",
+            "--base-dir",
+            base_o.to_str().unwrap(),
+            "--patched-dir",
+            patched_o.to_str().unwrap(),
+            "--target-elf",
+            target_elf.to_str().unwrap(),
+            "--target-name",
+            "kernel",
+            "--name",
+            "fix-x86-1",
+            "--output",
+            out_klp.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build_auto.status.success(),
+        "x86_64 autodetect build failed: {}",
+        String::from_utf8_lossy(&build_auto.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&build_auto.stdout).contains("arch=x86_64"),
+        "expected arch=x86_64 in stdout: {}",
+        String::from_utf8_lossy(&build_auto.stdout)
+    );
+
+    // Mismatched --arch aarch64 must fail closed
+    let bad_arch = Command::new(bin)
+        .args([
+            "build",
+            "--arch",
+            "aarch64",
+            "--base-dir",
+            base_o.to_str().unwrap(),
+            "--patched-dir",
+            patched_o.to_str().unwrap(),
+            "--target-elf",
+            target_elf.to_str().unwrap(),
+            "--target-name",
+            "kernel",
+            "--output",
+            out_klp.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_arch.status.success());
+
+    let klp_bytes = fs::read(&out_klp).unwrap();
+    let elf = ElfFile64::<LittleEndian>::parse(klp_bytes.as_slice()).unwrap();
+    assert_eq!(elf.elf_header().e_type(LittleEndian), object::elf::ET_DYN);
+    assert_eq!(
+        elf.elf_header().e_machine(LittleEndian),
+        object::elf::EM_X86_64
+    );
+
+    let funcs_sec = elf.section_by_name(KLP_FUNCS_SEC).expect(".klp.funcs");
+    let fd = KlpFuncDesc::from_le_bytes(funcs_sec.data().unwrap()).unwrap();
+    assert_eq!(read_cstr(&fd.target_obj), "kernel");
+    assert_eq!(read_cstr(&fd.old_name), "target_fn");
+    assert!(fd.old_size >= 6);
+    assert!(fd.new_size >= 6);
+
+    let reloc_sec = elf.section_by_name(KLP_RELOC_SEC).expect(".klp.reloc");
+    let relocs: Vec<KlpRelocDesc> = reloc_sec
+        .data()
+        .unwrap()
+        .chunks_exact(224)
+        .map(|c| KlpRelocDesc::from_le_bytes(c).unwrap())
+        .collect();
+    assert!(
+        relocs
+            .iter()
+            .any(|r| read_cstr(&r.sym_name) == "unchanged_static_helper" && r.sympos >= 1),
+        "expected static helper in .klp.reloc: {relocs:?}"
+    );
+    assert!(
+        relocs.iter().any(|r| read_cstr(&r.sym_name) == "g_counter"),
+        "expected g_counter in .klp.reloc: {relocs:?}"
+    );
+    assert!(
+        relocs
+            .iter()
+            .any(|r| read_cstr(&r.target_obj) == "__klp_self__"),
+        "expected __klp_self__ rodata reloc in .klp.reloc: {relocs:?}"
+    );
+
+    let secret = SecretKey::from_bytes(&[0x66u8; 32].into()).unwrap();
+    fs::write(&key_pem, secret.to_pkcs8_pem(LineEnding::LF).unwrap().as_str()).unwrap();
+    fs::write(
+        &pub_pem,
+        VerifyingKey::from(&SigningKey::from(&secret))
+            .to_public_key_pem(LineEnding::LF)
+            .unwrap(),
+    )
+    .unwrap();
+
+    let sign_st = Command::new(bin)
+        .args([
+            "sign",
+            "--patch",
+            out_klp.to_str().unwrap(),
+            "--target-elf",
+            target_elf.to_str().unwrap(),
+            "--target-name",
+            "kernel",
+            "--key",
+            key_pem.to_str().unwrap(),
+            "--epoch",
+            "2",
+            "--output",
+            out_sig.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sign_st.status.success(),
+        "x86_64 sign failed: {}",
+        String::from_utf8_lossy(&sign_st.stderr)
+    );
+
+    let verify_st = Command::new(bin)
+        .args([
+            "verify",
+            "--patch",
+            out_klp.to_str().unwrap(),
+            "--sig",
+            out_sig.to_str().unwrap(),
+            "--pubkey",
+            pub_pem.to_str().unwrap(),
+            "--target-elf",
+            target_elf.to_str().unwrap(),
+            "--target-name",
+            "kernel",
+            "--min-epoch",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verify_st.status.success(),
+        "x86_64 verify failed: {}",
+        String::from_utf8_lossy(&verify_st.stderr)
+    );
+}
+
+#[test]
+fn x86_64_dwarf_guard_and_prologue_tests() {
+    let dir = TempDir::new().unwrap();
+    let base_c = dir.path().join("base.c");
+    let patched_c = dir.path().join("patched.c");
+    let bad_dwarf_c = dir.path().join("bad_dwarf.c");
+    let base_o = dir.path().join("base.o");
+    let patched_o = dir.path().join("patched.o");
+    let no_patch_o = dir.path().join("nopatch.o");
+    let no_dwarf_o = dir.path().join("nodwarf.o");
+    let bad_dwarf_o = dir.path().join("bad_dwarf.o");
+    let ibt_base_o = dir.path().join("ibt_base.o");
+    let ibt_patched_o = dir.path().join("ibt_patched.o");
+
+    fs::write(
+        &base_c,
+        "struct s { int a; long b; };\nint fn_x86(struct s *p) { return p->a + (int)p->b; }\n",
+    )
+    .unwrap();
+    fs::write(
+        &patched_c,
+        "struct s { int a; long b; };\nint fn_x86(struct s *p) { return p->a + (int)p->b + 7; }\n",
+    )
+    .unwrap();
+    fs::write(
+        &bad_dwarf_c,
+        "struct s { int a; int pad; long b; };\nint fn_x86(struct s *p) { return p->a + p->pad + (int)p->b; }\n",
+    )
+    .unwrap();
+
+    compile_c_x86_64(&base_c, &base_o, true, true);
+    compile_c_x86_64(&patched_c, &patched_o, true, true);
+    compile_c_x86_64(&bad_dwarf_c, &bad_dwarf_o, true, true);
+    compile_c_x86_64(&patched_c, &no_patch_o, false, true);
+    compile_c_x86_64(&patched_c, &no_dwarf_o, true, false);
+
+    // 1. DWARF guard rejects struct layout change on x86_64
+    let err = diff_objects(&base_o, &bad_dwarf_o).unwrap_err();
+    assert!(
+        matches!(err, DiffError::DwarfGuard(DwarfGuardError::AbiLayoutChanged { .. })),
+        "expected AbiLayoutChanged, got: {err}"
+    );
+
+    // 2. Missing -gdwarf-4 fails closed
+    let err2 = diff_objects(&base_o, &no_dwarf_o).unwrap_err();
+    assert!(
+        matches!(
+            err2,
+            DiffError::DwarfGuard(DwarfGuardError::MissingFunctionDebugInfo(_))
+        ),
+        "expected MissingFunctionDebugInfo, got: {err2}"
+    );
+
+    // 3. Missing -fpatchable-function-entry=5,0 fails closed
+    let err3 = diff_objects(&base_o, &no_patch_o).unwrap_err();
+    assert!(
+        matches!(err3, DiffError::Denylist(DenylistError::BadPrologue(_, _))),
+        "expected BadPrologue, got: {err3}"
+    );
+
+    // 4. endbr64 + 5-byte NOP (-fcf-protection=branch -fpatchable-function-entry=5,0) passes
+    compile_c_x86_64_ex(&base_c, &ibt_base_o, true, true, false, true);
+    compile_c_x86_64_ex(&patched_c, &ibt_patched_o, true, true, false, true);
+    let ibt_diff = diff_objects(&ibt_base_o, &ibt_patched_o).expect("endbr64 + 5B nop should pass");
+    assert_eq!(ibt_diff.changed_functions.len(), 1);
+}

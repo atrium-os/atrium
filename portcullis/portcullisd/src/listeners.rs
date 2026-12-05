@@ -8,12 +8,31 @@
 //! service accepts; a crash and restart keeps the same socket.
 
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 
 use crate::system_services::ManifestSocket;
+
+/// Mark `fd` close-on-exec (`FD_CLOEXEC`) so supervisor-held descriptors never
+/// leak across unrelated child `execve`s.
+pub fn set_cloexec(fd: &impl AsRawFd) -> io::Result<()> {
+    #[allow(unsafe_code)]
+    unsafe {
+        // SAFETY: `fd` is an open file descriptor borrowed for this fcntl call.
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFD);
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (flags & libc::FD_CLOEXEC) == 0
+            && libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
 
 /// Bind one `[[sockets]]` entry: replace a stale socket left by an earlier
 /// boot (never any other kind of file), bind, then set owner and mode. The
@@ -34,9 +53,11 @@ pub fn bind(s: &ManifestSocket) -> io::Result<OwnedFd> {
         Err(e) => return Err(e),
     }
     let l = UnixListener::bind(path)?;
+    let fd = OwnedFd::from(l);
+    set_cloexec(&fd)?;
     std::os::unix::fs::chown(path, Some(s.owner), Some(s.group))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
-    Ok(OwnedFd::from(l))
+    Ok(fd)
 }
 
 /// Bind all of a service's sockets, or none: if one fails, the ones already

@@ -53,10 +53,10 @@ use serde::{Deserialize, Serialize};
 use portcullis_peer::account_uid;
 
 use jaild::protocol::{
-    CreateJailRequest, EnvPair, ExecSpec, MountKind, MountSpec, NetworkConfig,
+    CreateJailRequest, EnvPair, ExecSpec, MountKind, MountSpec, NetworkConfig, TmpfsOwner,
 };
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ServiceManifest {
     /// Operator switch — disabled services are loaded but skipped
     /// at launch time. Default true.
@@ -212,6 +212,11 @@ pub struct Capabilities {
     /// group (`SessionStateDir`, stoa.md §5.4a). Default-deny.
     #[serde(default)]
     pub session_state: bool,
+
+    /// If true, the service (`atrium-liveupd`) is authorized to request
+    /// `ReloadService` on the supervisor admin control socket. Default-deny.
+    #[serde(default)]
+    pub service_reload: bool,
 }
 
 fn default_true() -> bool { true }
@@ -332,7 +337,7 @@ fn default_cooldown_after_burst_secs() -> u64 { 30 }
 fn default_failure_budget_secs() -> u64 { 25 }
 fn default_min_lifetime_for_success_secs() -> u64 { 5 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ManifestMount {
     pub source: String,
     pub dest:   String,
@@ -724,6 +729,153 @@ pub fn load_dir(dir: &Path) -> io::Result<LoadOutcome> {
 pub struct LoadOutcome {
     pub manifests: Vec<ServiceManifest>,
     pub errors:    Vec<(PathBuf, io::Error)>,
+}
+
+/// Derive per-capability mounts for a system service manifest (e.g.
+/// `attach_mount = true` -> ro_nullfs mount of the portcullisd capability
+/// socket directory). Shared by bootstrap and live reload.
+pub fn capability_mounts(m: &ServiceManifest) -> Vec<MountSpec> {
+    let mut out = Vec::new();
+    if m.capabilities.attach_mount {
+        out.push(MountSpec {
+            noexec: false,
+            source: "/var/run/atrium/caps/portcullisd/".into(),
+            dest: "/atrium/sockets/portcullisd/".into(),
+            kind: MountKind::RoNullfs,
+            size_mb: None,
+            owner: None,
+        });
+    }
+    out
+}
+
+/// Resolve a manifest's `[[volumes]]` into `MountSpec`s (and `(name, host_path)`
+/// pairs for persistent volumes). Shared by bootstrap and live reload.
+pub fn resolve_volumes(
+    m: &ServiceManifest,
+    volumes: &mut Option<crate::volumes_client::Client>,
+) -> Result<(Vec<MountSpec>, Vec<(String, String)>), String> {
+    use atrium_volumes::protocol::{ProvisionRequest, Request as VReq, Response as VResp};
+
+    let mut mounts: Vec<MountSpec> = Vec::with_capacity(m.volumes.len());
+    let mut host_paths: Vec<(String, String)> = Vec::new();
+    for v in &m.volumes {
+        match v.kind {
+            ManifestVolumeKind::Tmpfs => {
+                mounts.push(MountSpec {
+                    noexec: false,
+                    source: format!("tmpfs::{}/{}", m.name, v.name),
+                    dest: v.mount_at.clone(),
+                    kind: MountKind::Tmpfs,
+                    size_mb: None,
+                    owner: Some(TmpfsOwner {
+                        mode: v.mode,
+                        uid: v.owner_uid,
+                        gid: v.owner_gid,
+                    }),
+                });
+            }
+            ManifestVolumeKind::Persistent => {
+                let client = volumes.as_mut().ok_or_else(|| {
+                    format!(
+                        "volume {:?}: kind = \"persistent\" but volume allocator is unavailable",
+                        v.name
+                    )
+                })?;
+                let req = VReq::Provision(ProvisionRequest {
+                    jail_name: m.name.clone(),
+                    volume: v.to_volume_spec(),
+                });
+                let host_path = match client.send(&req) {
+                    Ok(VResp::Provisioned { host_path })
+                    | Ok(VResp::AlreadyProvisioned { host_path }) => host_path,
+                    Ok(VResp::PolicyDenied { rule, detail }) => {
+                        return Err(format!(
+                            "volume {:?}: policy denied: {rule}: {detail}",
+                            v.name
+                        ));
+                    }
+                    Ok(VResp::BackendUnavailable { name, configured }) => {
+                        return Err(format!(
+                            "volume {:?}: backend {name:?} not configured (have: {configured:?})",
+                            v.name
+                        ));
+                    }
+                    Ok(other) => {
+                        return Err(format!(
+                            "volume {:?}: unexpected response: {other:?}",
+                            v.name
+                        ));
+                    }
+                    Err(e) => return Err(format!("volume {:?}: rpc: {e}", v.name)),
+                };
+                mounts.push(MountSpec {
+                    noexec: false,
+                    source: host_path.clone(),
+                    dest: v.mount_at.clone(),
+                    kind: MountKind::RwNullfs,
+                    size_mb: None,
+                    owner: None,
+                });
+                host_paths.push((v.name.clone(), host_path));
+            }
+        }
+    }
+    Ok((mounts, host_paths))
+}
+
+/// Load the single enabled manifest named `name` from `dir`, failing closed if
+/// missing, disabled, duplicated, or if parse errors prevent confident lookup.
+pub fn load_enabled_manifest(dir: &Path, name: &str) -> io::Result<ServiceManifest> {
+    let outcome = load_dir(dir)?;
+    let mut matches: Vec<ServiceManifest> = outcome
+        .manifests
+        .into_iter()
+        .filter(|m| m.enabled && m.name == name)
+        .collect();
+    if matches.is_empty() {
+        if let Some((bad_path, bad_err)) = outcome.errors.first() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "service {name:?} not found and manifest {} failed to parse: {bad_err}",
+                    bad_path.display()
+                ),
+            ));
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no enabled manifest named {name:?} in {}", dir.display()),
+        ));
+    }
+    if matches.len() > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("multiple enabled manifests named {name:?} in {}", dir.display()),
+        ));
+    }
+    matches
+        .pop()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "manifest vanished"))
+}
+
+/// Return any non-root UIDs explicitly granted `capabilities.service_reload`
+/// for `atrium-liveupd` in `dir`.
+pub fn authorized_reload_uids(dir: &Path) -> Vec<u32> {
+    let Ok(outcome) = load_dir(dir) else {
+        return Vec::new();
+    };
+    let mut uids = Vec::new();
+    for m in outcome.manifests {
+        if m.enabled && m.name == "atrium-liveupd" && m.capabilities.service_reload {
+            if let Some(exec) = m.exec {
+                if exec.uid != 0 && !uids.contains(&exec.uid) {
+                    uids.push(exec.uid);
+                }
+            }
+        }
+    }
+    uids
 }
 
 #[cfg(test)]

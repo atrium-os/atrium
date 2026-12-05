@@ -37,6 +37,7 @@ pub use portcullis_trust as manifest_trust;
 /// Rate and concurrency limits for the one-shot jail path — the first daemon
 /// verb a program calls in a loop rather than a person clicking something.
 pub mod ratelimit;
+pub mod reload_protocol;
 /// Renderer extension generation/output leases and active-worker authority re-evaluation.
 pub mod renderer_leases;
 /// A persona's route domain (vpn.md §5.4).

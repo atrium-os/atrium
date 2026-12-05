@@ -11,7 +11,10 @@ use object::{
 };
 use thiserror::Error;
 
-use crate::denylist::{collect_nopatch_symbols, validate_patchable_function, DenylistError};
+use crate::abi::KlpArch;
+use crate::denylist::{
+    collect_nopatch_symbols, validate_patchable_function_for_arch, DenylistError,
+};
 use crate::dwarf::{verify_dwarf_abi_unchanged, DwarfGuardError};
 
 #[derive(Debug, Error)]
@@ -66,6 +69,7 @@ pub enum ExtractedRelocTarget {
         symbol_name: Option<String>,
         is_local: bool,
         st_size: u64,
+        sym_addend: i64,
     },
     /// Targets an external / undefined symbol (or global symbol to be resolved in `--target-elf`).
     ExternalSymbol {
@@ -110,12 +114,36 @@ pub struct ChangedFunctionPair {
 
 #[derive(Debug)]
 pub struct DiffResult {
+    pub arch: KlpArch,
     pub changed_functions: Vec<ChangedFunctionPair>,
     pub extra_functions: Vec<FunctionSlice>,
     pub bundled_rodata: Vec<RodataSlice>,
 }
 
+pub fn reloc_pc_bias(arch: KlpArch, r_type: u32) -> i64 {
+    match arch {
+        KlpArch::Aarch64 => 0,
+        KlpArch::X86_64 => match r_type {
+            elf::R_X86_64_PC32
+            | elf::R_X86_64_PLT32
+            | elf::R_X86_64_GOTPCREL
+            | elf::R_X86_64_GOTPCRELX
+            | elf::R_X86_64_REX_GOTPCRELX => 4,
+            elf::R_X86_64_PC64 => 8,
+            _ => 0,
+        },
+    }
+}
+
 pub fn diff_objects(base_path: &Path, patched_path: &Path) -> Result<DiffResult, DiffError> {
+    diff_objects_for_arch(base_path, patched_path, None)
+}
+
+pub fn diff_objects_for_arch(
+    base_path: &Path,
+    patched_path: &Path,
+    expected_arch: Option<KlpArch>,
+) -> Result<DiffResult, DiffError> {
     let pairs = collect_object_pairs(base_path, patched_path)?;
     if pairs.is_empty() {
         return Err(DiffError::NoMatchingObjects(
@@ -124,6 +152,7 @@ pub fn diff_objects(base_path: &Path, patched_path: &Path) -> Result<DiffResult,
         ));
     }
 
+    let mut detected_arch: Option<KlpArch> = expected_arch;
     let mut changed_functions = Vec::new();
     let mut extra_functions = Vec::new();
     let mut bundled_rodata = Vec::new();
@@ -141,11 +170,37 @@ pub fn diff_objects(base_path: &Path, patched_path: &Path) -> Result<DiffResult,
             msg: e.to_string(),
         })?;
 
+        let b_arch = KlpArch::from_object_arch(b_obj.architecture())
+            .map_err(|msg| DiffError::Elf { path: b_path.display().to_string(), msg })?;
+        let p_arch = KlpArch::from_object_arch(p_obj.architecture())
+            .map_err(|msg| DiffError::Elf { path: p_path.display().to_string(), msg })?;
+        if b_arch != p_arch {
+            return Err(DiffError::Unsupported(format!(
+                "architecture mismatch between '{}' ({}) and '{}' ({})",
+                b_path.display(),
+                b_arch.as_str(),
+                p_path.display(),
+                p_arch.as_str()
+            )));
+        }
+        if let Some(exp) = detected_arch {
+            if b_arch != exp {
+                return Err(DiffError::Unsupported(format!(
+                    "object '{}' has architecture {}, expected {}",
+                    p_path.display(),
+                    b_arch.as_str(),
+                    exp.as_str()
+                )));
+            }
+        } else {
+            detected_arch = Some(b_arch);
+        }
+
         let b_nopatch = collect_nopatch_symbols(&b_obj);
         let p_nopatch = collect_nopatch_symbols(&p_obj);
 
-        let b_funcs = extract_functions(&b_obj, unit_id, &rel_label);
-        let p_funcs = extract_functions(&p_obj, unit_id, &rel_label);
+        let b_funcs = extract_functions(&b_obj, b_arch, unit_id, &rel_label);
+        let p_funcs = extract_functions(&p_obj, p_arch, unit_id, &rel_label);
 
         let b_map: HashMap<(String, bool), FunctionInfo<'_>> = b_funcs
             .into_iter()
@@ -162,17 +217,19 @@ pub fn diff_objects(base_path: &Path, patched_path: &Path) -> Result<DiffResult,
             let key = (pf.slice.name.clone(), pf.slice.is_local);
             if let Some(bf) = b_map.get(&key) {
                 if bf.slice.code != pf.slice.code || bf.norm_relocs != pf.norm_relocs {
-                    validate_patchable_function(
+                    validate_patchable_function_for_arch(
                         &bf.slice.name,
                         &bf.slice.section_name,
                         &bf.slice.code,
                         &b_nopatch,
+                        b_arch,
                     )?;
-                    validate_patchable_function(
+                    validate_patchable_function_for_arch(
                         &pf.slice.name,
                         &pf.slice.section_name,
                         &pf.slice.code,
                         &p_nopatch,
+                        p_arch,
                     )?;
                     unit_changed_names.push(pf.slice.name.clone());
                     base_reloc_syms.insert(bf.slice.name.clone(), bf.referenced_syms.clone());
@@ -246,7 +303,7 @@ pub fn diff_objects(base_path: &Path, patched_path: &Path) -> Result<DiffResult,
                         msg: e.to_string(),
                     })?
                     .to_vec();
-                let relocs = extract_section_relocs(&p_obj, &sec, 0, data.len() as u64);
+                let relocs = extract_section_relocs(&p_obj, p_arch, &sec, 0, data.len() as u64);
                 for r in &relocs {
                     if let ExtractedRelocTarget::LocalSection {
                         section_index,
@@ -319,7 +376,9 @@ pub fn diff_objects(base_path: &Path, patched_path: &Path) -> Result<DiffResult,
         return Err(DiffError::NoChangesDetected);
     }
 
+    let arch = detected_arch.ok_or(DiffError::NoChangesDetected)?;
     Ok(DiffResult {
+        arch,
         changed_functions,
         extra_functions,
         bundled_rodata,
@@ -387,6 +446,7 @@ struct FunctionInfo<'a> {
 
 fn extract_functions<'a>(
     obj: &'a object::File<'a>,
+    arch: KlpArch,
     unit_id: usize,
     source_obj_rel: &str,
 ) -> Vec<FunctionInfo<'a>> {
@@ -429,9 +489,9 @@ fn extract_functions<'a>(
         }
         let code = sec_data[start..end].to_vec();
         let is_local = sym.scope() == SymbolScope::Compilation;
-        let relocs = extract_section_relocs(obj, &sec, sym.address(), sym.size());
+        let relocs = extract_section_relocs(obj, arch, &sec, sym.address(), sym.size());
         let (norm_relocs, referenced_syms) =
-            normalize_relocs(obj, &sec, sym.address(), sym.size());
+            normalize_relocs(obj, arch, &sec, sym.address(), sym.size());
 
         out.push(FunctionInfo {
             slice: FunctionSlice {
@@ -457,6 +517,7 @@ fn extract_functions<'a>(
 
 fn extract_section_relocs(
     obj: &object::File<'_>,
+    arch: KlpArch,
     sec: &object::Section<'_, '_>,
     slice_start: u64,
     slice_size: u64,
@@ -471,6 +532,7 @@ fn extract_section_relocs(
             RelocationFlags::Elf { r_type } => r_type,
             _ => continue,
         };
+        let pc_bias = reloc_pc_bias(arch, r_type);
         let target = match reloc.target() {
             RelocationTarget::Symbol(sym_idx) => {
                 let Ok(sym) = obj.symbol_by_index(sym_idx) else {
@@ -485,15 +547,21 @@ fn extract_section_relocs(
                     let sym_name = sym.name().ok().map(|s| s.to_owned());
                     let is_local = sym.scope() == SymbolScope::Compilation;
                     // For STT_SECTION symbols, sym.name() may be empty or section name;
-                    // check if there is a named symbol at `(t_sec_idx, sym.address() + addend)`.
+                    // check if there is a named symbol at `(t_sec_idx, sym.address() + addend + pc_bias)`.
                     let resolved_sym = if sym.kind() == SymbolKind::Section {
-                        find_named_symbol_at(obj, t_sec_idx, sym.address(), reloc.addend())
+                        find_named_symbol_at(obj, t_sec_idx, sym.address(), reloc.addend(), pc_bias)
                     } else {
                         sym_name.map(|n| (n, is_local, sym.size(), reloc.addend()))
                     };
 
                     if t_sec_name.starts_with(".text") || t_sec_name.starts_with(".rodata") {
-                        let offset_in_section = (sym.address() as i64).saturating_add(reloc.addend());
+                        let offset_in_section = (sym.address() as i64)
+                            .saturating_add(reloc.addend())
+                            .saturating_add(pc_bias);
+                        let sym_addend = resolved_sym
+                            .as_ref()
+                            .map(|r| r.3)
+                            .unwrap_or(reloc.addend());
                         ExtractedRelocTarget::LocalSection {
                             section_index: t_sec_idx.0,
                             section_name: t_sec_name,
@@ -501,6 +569,7 @@ fn extract_section_relocs(
                             symbol_name: resolved_sym.as_ref().map(|r| r.0.clone()),
                             is_local: resolved_sym.as_ref().map(|r| r.1).unwrap_or(true),
                             st_size: resolved_sym.as_ref().map(|r| r.2).unwrap_or(0),
+                            sym_addend,
                         }
                     } else if let Some((rname, rlocal, rsize, raddend)) = resolved_sym {
                         ExtractedRelocTarget::ExternalSymbol {
@@ -540,8 +609,11 @@ fn find_named_symbol_at(
     sec_idx: SectionIndex,
     base_addr: u64,
     addend: i64,
+    pc_bias: i64,
 ) -> Option<(String, bool, u64, i64)> {
-    let target_off = (base_addr as i64).saturating_add(addend);
+    let target_off = (base_addr as i64)
+        .saturating_add(addend)
+        .saturating_add(pc_bias);
     // Prefer exact address match, else enclosing symbol within [addr, addr+size)
     let mut best: Option<(String, bool, u64, i64)> = None;
     for sym in obj.symbols() {
@@ -560,7 +632,7 @@ fn find_named_symbol_at(
                 name.to_owned(),
                 sym.scope() == SymbolScope::Compilation,
                 sym.size(),
-                0,
+                -pc_bias,
             ));
         }
         if sym.size() > 0 && target_off >= s_addr && target_off < s_addr + (sym.size() as i64) {
@@ -568,7 +640,7 @@ fn find_named_symbol_at(
                 name.to_owned(),
                 sym.scope() == SymbolScope::Compilation,
                 sym.size(),
-                target_off - s_addr,
+                (target_off - s_addr) - pc_bias,
             ));
         }
     }
@@ -586,7 +658,7 @@ fn find_named_symbol_at(
                     name.to_owned(),
                     sym.scope() == SymbolScope::Compilation,
                     sym.size(),
-                    target_off,
+                    target_off - pc_bias,
                 ));
             }
         }
@@ -596,6 +668,7 @@ fn find_named_symbol_at(
 
 fn normalize_relocs(
     obj: &object::File<'_>,
+    arch: KlpArch,
     sec: &object::Section<'_, '_>,
     slice_start: u64,
     slice_size: u64,
@@ -612,7 +685,8 @@ fn normalize_relocs(
             RelocationFlags::Elf { r_type } => r_type,
             _ => 0,
         };
-        let target = normalize_target(obj, &reloc, &mut syms);
+        let pc_bias = reloc_pc_bias(arch, r_type);
+        let target = normalize_target(obj, &reloc, pc_bias, &mut syms);
         norm.push(NormReloc {
             rel_offset: off - slice_start,
             r_type,
@@ -626,6 +700,7 @@ fn normalize_relocs(
 fn normalize_target(
     obj: &object::File<'_>,
     reloc: &Relocation,
+    pc_bias: i64,
     syms: &mut HashSet<String>,
 ) -> NormRelocTarget {
     match reloc.target() {
@@ -641,7 +716,9 @@ fn normalize_target(
                 if sec_name.starts_with(".rodata") {
                     if let Ok(sec) = obj.section_by_index(sec_idx) {
                         if let Ok(data) = sec.data() {
-                            let off = (sym.address() as i64).saturating_add(reloc.addend());
+                            let off = (sym.address() as i64)
+                                .saturating_add(reloc.addend())
+                                .saturating_add(pc_bias);
                             if off >= 0 && (off as usize) < data.len() {
                                 let slice = &data[off as usize..];
                                 let bytes = if sec_name.contains(".str") {
@@ -669,7 +746,7 @@ fn normalize_target(
                 }
                 if sym.kind() == SymbolKind::Section {
                     if let Some((name, _, _, add)) =
-                        find_named_symbol_at(obj, sec_idx, sym.address(), reloc.addend())
+                        find_named_symbol_at(obj, sec_idx, sym.address(), reloc.addend(), pc_bias)
                     {
                         syms.insert(name.clone());
                         return NormRelocTarget::NamedSymbol { name, addend: add };

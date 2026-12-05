@@ -1,0 +1,597 @@
+//! Fail-closed `atrium-klp-sig/1` verification, bounded file I/O, token
+//! validation, and root-only artifact staging.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use atrium_ksig::{
+    verify_klp, verify_kmod, BootKey, SigKind, SignedEnvelope, VerifyError, ENVELOPE_SIZE,
+    MAX_BOOT_KEYS, MAX_PAYLOAD_LEN, MAX_SIG_SIZE,
+};
+use object::{Object, ObjectSection};
+use p256::ecdsa::VerifyingKey;
+use p256::pkcs8::{DecodePublicKey, EncodePublicKey};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+/// Maximum size of a `.klp.ko` or `.ko` binary payload (16 MiB).
+pub const MAX_ELF_PAYLOAD_BYTES: usize = MAX_PAYLOAD_LEN as usize;
+/// Maximum size of a boot-key PEM or `root.toml` file (128 KiB).
+pub const MAX_KEY_FILE_BYTES: usize = 128 * 1024;
+/// Maximum allowed kmod/service/patch token length.
+pub const MAX_TOKEN_LEN: usize = 64;
+
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Error)]
+pub enum SigVerifyError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid identifier token '{0}': {1}")]
+    InvalidToken(String, String),
+    #[error("bounded read rejected ({0}): {1}")]
+    BoundedRead(String, String),
+    #[error("invalid boot key material: {0}")]
+    InvalidKey(String),
+    #[error("ELF parse or NT_GNU_BUILD_ID error: {0}")]
+    BuildId(String),
+    #[error("signature verification failed: {0:?}")]
+    Verify(VerifyError),
+    #[error("unsafe staging path '{0}': {1}")]
+    UnsafeStagingPath(PathBuf, String),
+    #[error("staged payload SHA-256 verification mismatch")]
+    StagingHashMismatch,
+}
+
+impl From<VerifyError> for SigVerifyError {
+    fn from(v: VerifyError) -> Self {
+        Self::Verify(v)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedArtifactMeta {
+    pub kind: SigKind,
+    pub patch_epoch: u64,
+    pub target_name: String,
+    pub target_build_id: Vec<u8>,
+    pub payload_sha256: [u8; 32],
+    pub key_id: String,
+}
+
+/// Validate a kernel module token (`1..=64` ASCII `[a-zA-Z0-9_-]`, must start
+/// with ASCII alphanumeric so it can never be parsed as a CLI option).
+pub fn validate_kmod_token(name: &str) -> Result<(), SigVerifyError> {
+    if name.is_empty() || name.len() > MAX_TOKEN_LEN {
+        return Err(SigVerifyError::InvalidToken(
+            name.to_owned(),
+            format!("length {} out of range 1..={MAX_TOKEN_LEN}", name.len()),
+        ));
+    }
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(SigVerifyError::InvalidToken(
+            name.to_owned(),
+            "must start with ASCII alphanumeric".into(),
+        ));
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(SigVerifyError::InvalidToken(
+            name.to_owned(),
+            "disallowed characters (expected [a-zA-Z0-9_-])".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate an Atrium identifier token (`[a-zA-Z0-9._-]`, starts with
+/// alphanumeric, no `..` traversal). Used for service names, patch names, and
+/// `target_name`.
+pub fn validate_ident_token(name: &str, max_len: usize) -> Result<(), SigVerifyError> {
+    if name.is_empty() || name.len() > max_len {
+        return Err(SigVerifyError::InvalidToken(
+            name.to_owned(),
+            format!("length {} out of range 1..={max_len}", name.len()),
+        ));
+    }
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(SigVerifyError::InvalidToken(
+            name.to_owned(),
+            "must start with ASCII alphanumeric".into(),
+        ));
+    }
+    if name.contains("..") {
+        return Err(SigVerifyError::InvalidToken(
+            name.to_owned(),
+            "must not contain '..'".into(),
+        ));
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(SigVerifyError::InvalidToken(
+            name.to_owned(),
+            "disallowed characters (expected [a-zA-Z0-9._-])".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Open and read a regular, non-symlink file strictly bounded to
+/// `[min_bytes, max_bytes]`.
+pub fn read_file_bounded(
+    path: &Path,
+    min_bytes: usize,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, SigVerifyError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+
+    let file = opts.open(path).map_err(|e| {
+        SigVerifyError::BoundedRead(
+            label.to_owned(),
+            format!("open '{}': {e}", path.display()),
+        )
+    })?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(SigVerifyError::BoundedRead(
+            label.to_owned(),
+            format!("'{}' is not a regular file", path.display()),
+        ));
+    }
+    if meta.len() < min_bytes as u64 || meta.len() > max_bytes as u64 {
+        return Err(SigVerifyError::BoundedRead(
+            label.to_owned(),
+            format!(
+                "'{}' size {} out of bounds ({min_bytes}..={max_bytes})",
+                path.display(),
+                meta.len()
+            ),
+        ));
+    }
+    let cap = usize::try_from(meta.len()).unwrap_or(max_bytes).min(max_bytes);
+    let mut buf = Vec::with_capacity(cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() < min_bytes || buf.len() > max_bytes {
+        return Err(SigVerifyError::BoundedRead(
+            label.to_owned(),
+            format!(
+                "'{}' read {} bytes outside ({min_bytes}..={max_bytes})",
+                path.display(),
+                buf.len()
+            ),
+        ));
+    }
+    Ok(buf)
+}
+
+/// Compute SHA-256 of `bytes`.
+pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// Derive canonical lowercase-hex `key_id` = `SHA256(SPKI_DER)`.
+pub fn derive_spki_key_id(vk: &VerifyingKey) -> Result<String, SigVerifyError> {
+    let der = vk
+        .to_public_key_der()
+        .map_err(|e| SigVerifyError::InvalidKey(format!("SPKI encode failed: {e}")))?;
+    Ok(hex::encode(Sha256::digest(der.as_bytes())))
+}
+
+/// Parse one or more SPKI PEM public keys (`-----BEGIN PUBLIC KEY-----`) into
+/// `atrium_ksig::BootKey`s bound to their canonical SPKI SHA-256 `key_id`.
+pub fn parse_spki_pem_keys(pem_text: &str) -> Result<Vec<BootKey>, SigVerifyError> {
+    if pem_text.len() > MAX_KEY_FILE_BYTES {
+        return Err(SigVerifyError::InvalidKey(
+            "PEM key file exceeds size bound".into(),
+        ));
+    }
+    let mut keys = Vec::new();
+    let mut rest = pem_text;
+    let begin_marker = "-----BEGIN PUBLIC KEY-----";
+    let end_marker = "-----END PUBLIC KEY-----";
+
+    while let Some(start) = rest.find(begin_marker) {
+        let after_begin = &rest[start..];
+        let Some(end_rel) = after_begin.find(end_marker) else {
+            return Err(SigVerifyError::InvalidKey(
+                "unterminated PEM public key block".into(),
+            ));
+        };
+        let block_end = end_rel + end_marker.len();
+        let block = &after_begin[..block_end];
+        let vk = VerifyingKey::from_public_key_pem(block)
+            .map_err(|e| SigVerifyError::InvalidKey(format!("invalid P-256 SPKI PEM: {e}")))?;
+        let key_id = derive_spki_key_id(&vk)?;
+        let sec1 = vk.to_encoded_point(false);
+        let bk = BootKey::from_sec1(key_id.as_bytes(), sec1.as_bytes())?;
+        if !keys.iter().any(|existing: &BootKey| existing.key_id() == bk.key_id()) {
+            if keys.len() >= MAX_BOOT_KEYS {
+                return Err(SigVerifyError::InvalidKey(format!(
+                    "more than {MAX_BOOT_KEYS} boot keys"
+                )));
+            }
+            keys.push(bk);
+        }
+        rest = &after_begin[block_end..];
+    }
+
+    if keys.is_empty() {
+        return Err(SigVerifyError::InvalidKey(
+            "no P-256 SPKI PUBLIC KEY blocks found".into(),
+        ));
+    }
+    Ok(keys)
+}
+
+/// Load `"boot"`-role P-256 public keys from an Opifex `root.toml` document.
+/// Keys without the `"boot"` role (such as `"platform"` or `"catalog"`) are
+/// unconditionally skipped/refused.
+pub fn parse_root_toml_boot_keys(toml_text: &str) -> Result<Vec<BootKey>, SigVerifyError> {
+    if toml_text.len() > MAX_KEY_FILE_BYTES {
+        return Err(SigVerifyError::InvalidKey(
+            "root.toml exceeds size bound".into(),
+        ));
+    }
+    let root = opifex_catalog::Root::parse(toml_text)
+        .map_err(|e| SigVerifyError::InvalidKey(format!("invalid root.toml: {e}")))?;
+    let mut keys = Vec::new();
+    for k in root.boot_keys() {
+        if k.roles.as_slice() != ["boot"] {
+            continue;
+        }
+        let parsed = parse_spki_pem_keys(&k.pem)?;
+        for bk in parsed {
+            if !keys.iter().any(|existing: &BootKey| existing.key_id() == bk.key_id()) {
+                if keys.len() >= MAX_BOOT_KEYS {
+                    return Err(SigVerifyError::InvalidKey(format!(
+                        "more than {MAX_BOOT_KEYS} boot keys"
+                    )));
+                }
+                keys.push(bk);
+            }
+        }
+    }
+    if keys.is_empty() {
+        return Err(SigVerifyError::InvalidKey(
+            "root.toml contains no exclusive 'boot' role keys".into(),
+        ));
+    }
+    Ok(keys)
+}
+
+/// Extract `NT_GNU_BUILD_ID` (20-byte SHA-1 or 32-byte SHA-256) from an ELF.
+pub fn extract_elf_build_id(elf_bytes: &[u8]) -> Result<Vec<u8>, SigVerifyError> {
+    let obj = object::File::parse(elf_bytes)
+        .map_err(|e| SigVerifyError::BuildId(format!("ELF parse failed: {e}")))?;
+    if let Ok(Some(id)) = obj.build_id() {
+        if id.len() == 20 || id.len() == 32 {
+            return Ok(id.to_vec());
+        }
+        return Err(SigVerifyError::BuildId(format!(
+            "unsupported NT_GNU_BUILD_ID length {}",
+            id.len()
+        )));
+    }
+    for sec in obj.sections() {
+        if sec.name() == Ok(".note.gnu.build-id") {
+            if let Ok(data) = sec.data() {
+                if let Some(id) = parse_gnu_build_id_note(data) {
+                    if id.len() == 20 || id.len() == 32 {
+                        return Ok(id);
+                    }
+                }
+            }
+        }
+    }
+    Err(SigVerifyError::BuildId(
+        "ELF lacks NT_GNU_BUILD_ID".into(),
+    ))
+}
+
+fn parse_gnu_build_id_note(data: &[u8]) -> Option<Vec<u8>> {
+    let mut off = 0usize;
+    while off.saturating_add(12) <= data.len() {
+        let namesz = u32::from_le_bytes(data.get(off..off + 4)?.try_into().ok()?) as usize;
+        let descsz = u32::from_le_bytes(data.get(off + 4..off + 8)?.try_into().ok()?) as usize;
+        let ntype = u32::from_le_bytes(data.get(off + 8..off + 12)?.try_into().ok()?);
+        off += 12;
+        let name_aligned = namesz.checked_add(3)? & !3;
+        let desc_aligned = descsz.checked_add(3)? & !3;
+        let total = name_aligned.checked_add(desc_aligned)?;
+        if off.checked_add(total)? > data.len() {
+            return None;
+        }
+        let name = data.get(off..off + namesz)?;
+        let desc = data.get(off + name_aligned..off + name_aligned + descsz)?;
+        if ntype == 3 && name == b"GNU\0" {
+            return Some(desc.to_vec());
+        }
+        off += total;
+    }
+    None
+}
+
+/// Fail-closed pre-load verification for a candidate kernel module `.ko`
+/// (`kind = KMOD (2)`, `patch_epoch >= min_epoch`).
+pub fn verify_kmod_candidate(
+    kmod_bytes: &[u8],
+    sig_bytes: &[u8],
+    expected_target_name: &str,
+    min_epoch: u64,
+    keys: &[BootKey],
+) -> Result<VerifiedArtifactMeta, SigVerifyError> {
+    validate_ident_token(expected_target_name, MAX_TOKEN_LEN)?;
+    if sig_bytes.len() != ENVELOPE_SIZE || sig_bytes.len() > MAX_SIG_SIZE {
+        return Err(SigVerifyError::Verify(VerifyError::InvalidLength));
+    }
+    let build_id = extract_elf_build_id(kmod_bytes)?;
+    let env = SignedEnvelope::parse(sig_bytes)?;
+    let epoch = verify_kmod(
+        kmod_bytes,
+        sig_bytes,
+        expected_target_name.as_bytes(),
+        &build_id,
+        min_epoch,
+        keys,
+    )?;
+    let key_id = std::str::from_utf8(env.key_id)
+        .map_err(|_| SigVerifyError::Verify(VerifyError::InvalidKeyId))?
+        .to_owned();
+    Ok(VerifiedArtifactMeta {
+        kind: SigKind::Kmod,
+        patch_epoch: epoch,
+        target_name: expected_target_name.to_owned(),
+        target_build_id: build_id,
+        payload_sha256: env.payload_sha256,
+        key_id,
+    })
+}
+
+/// Fail-closed host-side verification for a `.klp.ko` live patch
+/// (`kind = KLP (1)`, `patch_epoch > min_epoch`).
+pub fn verify_klp_candidate(
+    elf_bytes: &[u8],
+    sig_bytes: &[u8],
+    target_build_id: Option<&[u8]>,
+    min_epoch: u64,
+    keys: &[BootKey],
+) -> Result<VerifiedArtifactMeta, SigVerifyError> {
+    if sig_bytes.len() != ENVELOPE_SIZE || sig_bytes.len() > MAX_SIG_SIZE {
+        return Err(SigVerifyError::Verify(VerifyError::InvalidLength));
+    }
+    let env = SignedEnvelope::parse(sig_bytes)?;
+    let build_id = match target_build_id {
+        Some(bid) => bid,
+        None => env.target_build_id,
+    };
+    let epoch = verify_klp(
+        elf_bytes,
+        sig_bytes,
+        env.target_name,
+        build_id,
+        min_epoch,
+        keys,
+    )?;
+    let target_name = std::str::from_utf8(env.target_name)
+        .map_err(|_| SigVerifyError::Verify(VerifyError::InvalidTargetName))?
+        .to_owned();
+    let key_id = std::str::from_utf8(env.key_id)
+        .map_err(|_| SigVerifyError::Verify(VerifyError::InvalidKeyId))?
+        .to_owned();
+    Ok(VerifiedArtifactMeta {
+        kind: SigKind::Klp,
+        patch_epoch: epoch,
+        target_name,
+        target_build_id: env.target_build_id.to_vec(),
+        payload_sha256: env.payload_sha256,
+        key_id,
+    })
+}
+
+/// Ensure `dir` exists as a real directory (not a symlink), owned by current
+/// euid, with exact `mode` permissions (`0o700` or `0o755`). Checks ownership
+/// and non-symlink status *before* and *after* `set_permissions`.
+pub fn ensure_owned_dir(dir: &Path, expected_mode: u32) -> Result<(), SigVerifyError> {
+    if !dir.is_absolute() {
+        return Err(SigVerifyError::UnsafeStagingPath(
+            dir.to_path_buf(),
+            "directory must be an absolute path".into(),
+        ));
+    }
+    if let Some(parent) = dir.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    #[cfg(unix)]
+    // SAFETY: `geteuid()` has no preconditions and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(SigVerifyError::UnsafeStagingPath(
+                    dir.to_path_buf(),
+                    "exists and is not a real directory".into(),
+                ));
+            }
+            #[cfg(unix)]
+            if meta.uid() != euid {
+                return Err(SigVerifyError::UnsafeStagingPath(
+                    dir.to_path_buf(),
+                    format!("directory owned by uid {}, expected {euid}", meta.uid()),
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new().mode(expected_mode).create(dir)?;
+            }
+            #[cfg(not(unix))]
+            fs::create_dir(dir)?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+
+    #[cfg(unix)]
+    {
+        let pre = fs::symlink_metadata(dir)?;
+        if pre.file_type().is_symlink() || !pre.is_dir() || pre.uid() != euid {
+            return Err(SigVerifyError::UnsafeStagingPath(
+                dir.to_path_buf(),
+                "directory failed pre-chmod ownership/symlink check".into(),
+            ));
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(expected_mode))?;
+        let post = fs::symlink_metadata(dir)?;
+        if post.file_type().is_symlink() || !post.is_dir() || post.uid() != euid {
+            return Err(SigVerifyError::UnsafeStagingPath(
+                dir.to_path_buf(),
+                "directory replaced during setup".into(),
+            ));
+        }
+        if (post.mode() & 0o777) != expected_mode {
+            return Err(SigVerifyError::UnsafeStagingPath(
+                dir.to_path_buf(),
+                format!(
+                    "directory mode {:o} is not {:o}",
+                    post.mode() & 0o777,
+                    expected_mode
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Ensure `dir` exists as a real directory (not a symlink), owned by current
+/// euid, with strict `0700` permissions.
+pub fn ensure_root_only_dir(dir: &Path) -> Result<(), SigVerifyError> {
+    ensure_owned_dir(dir, 0o700)
+}
+
+/// Write verified bytes to `<module>.ko` (`O_EXCL`, `0600`) inside a fresh
+/// per-transaction `0700` subdirectory under `staging_root`, sync, then
+/// re-read and verify `expected_sha256` before returning the staged path.
+///
+/// Keeping the basename `<module>.ko` preserves FreeBSD `kldstat(2)` /
+/// `kldunload(2)` `lf->filename` matching while still guaranteeing an
+/// unpredictable, root-only, `O_EXCL` staging location.
+pub fn stage_verified_file(
+    staging_root: &Path,
+    tx_prefix: &str,
+    module_name: &str,
+    verified_bytes: &[u8],
+    expected_sha256: &[u8; 32],
+) -> Result<PathBuf, SigVerifyError> {
+    use std::io::Write;
+
+    validate_ident_token(tx_prefix, 32)?;
+    validate_kmod_token(module_name)?;
+    ensure_root_only_dir(staging_root)?;
+
+    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let pid = std::process::id();
+    let tx_dir = staging_root.join(format!("{tx_prefix}-{pid}-{seq}-{nanos}"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&tx_dir)?;
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(&tx_dir)?;
+
+    if let Err(e) = ensure_root_only_dir(&tx_dir) {
+        let _ = fs::remove_dir(&tx_dir);
+        return Err(e);
+    }
+
+    let path = tx_dir.join(format!("{module_name}.ko"));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+
+    let mut file: File = match opts.open(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = fs::remove_dir(&tx_dir);
+            return Err(e.into());
+        }
+    };
+    if let Err(e) = file.write_all(verified_bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir(&tx_dir);
+        return Err(e.into());
+    }
+    #[cfg(unix)]
+    if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir(&tx_dir);
+        return Err(e.into());
+    }
+    drop(file);
+
+    #[cfg(unix)]
+    {
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() || (meta.mode() & 0o777) != 0o600 {
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_dir(&tx_dir);
+            return Err(SigVerifyError::UnsafeStagingPath(
+                path,
+                "staged file failed 0600 regular-file invariant".into(),
+            ));
+        }
+    }
+
+    // Re-read bounded from the root-only staged location and re-verify SHA-256.
+    let reread = match read_file_bounded(&path, 1, MAX_ELF_PAYLOAD_BYTES, "staged kmod") {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_dir(&tx_dir);
+            return Err(e);
+        }
+    };
+    if &sha256_bytes(&reread) != expected_sha256 {
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir(&tx_dir);
+        return Err(SigVerifyError::StagingHashMismatch);
+    }
+
+    Ok(path)
+}
+
+/// Remove a staged `<staging_root>/<tx_dir>/<module>.ko` file and its empty
+/// per-transaction subdirectory.
+pub fn cleanup_staged_tx(staged_ko_path: &Path) {
+    let _ = fs::remove_file(staged_ko_path);
+    if let Some(tx_dir) = staged_ko_path.parent() {
+        let _ = fs::remove_dir(tx_dir);
+    }
+}

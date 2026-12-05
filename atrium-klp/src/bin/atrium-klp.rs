@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use atrium_klp::abi::{
-    read_cstr, KlpFuncDesc, KlpRelocDesc, KLP_FUNCS_SEC, KLP_MAX_ELF_SIZE, KLP_MAX_SIG_SIZE,
-    KLP_RELOC_SEC,
+    read_cstr, KlpArch, KlpFuncDesc, KlpRelocDesc, KLP_FUNCS_SEC, KLP_MAX_ELF_SIZE,
+    KLP_MAX_SIG_SIZE, KLP_RELOC_SEC,
 };
-use atrium_klp::diff::diff_objects;
-use atrium_klp::emit::{emit_klp_module, validate_patch_name};
+use atrium_klp::diff::diff_objects_for_arch;
+use atrium_klp::emit::{emit_klp_module_for_arch, validate_patch_name};
 use atrium_klp::sig::{
     load_signing_key_pem, load_verifying_key_pem, read_elf_build_id, read_file_bounded,
     sign_payload, verify_envelope, EnvelopeKind,
@@ -19,7 +19,7 @@ use object::{Object, ObjectSection};
 fn print_usage() {
     eprintln!(
         "Usage:\n  \
-         atrium-klp build --base-dir <dir|file> --patched-dir <dir|file> --target-elf <elf> --target-name <name> --output <out.klp.ko> [--name <patch-name>]\n  \
+         atrium-klp build --base-dir <dir|file> --patched-dir <dir|file> --target-elf <elf> --target-name <name> --output <out.klp.ko> [--name <patch-name>] [--arch <aarch64|x86_64>]\n  \
          atrium-klp sign --patch <in.klp.ko> --target-elf <elf> --target-name <name> --key <priv.pem> --output <out.sig> [--epoch <N>] [--kind <klp|kmod>] [--key-id <hex>]\n  \
          atrium-klp verify --patch <in.klp.ko> --sig <in.sig> --pubkey <pub.pem> [--target-elf <elf>] [--target-name <name>] [--min-epoch <N>]\n  \
          atrium-klp inspect <patch.klp.ko>"
@@ -69,6 +69,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let mut target_name: Option<String> = None;
     let mut output: Option<PathBuf> = None;
     let mut patch_name: Option<String> = None;
+    let mut arch_override: Option<KlpArch> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -87,6 +88,10 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
                 output = Some(PathBuf::from(take_opt(args, &mut i, "--output")?))
             }
             "--name" => patch_name = Some(take_opt(args, &mut i, "--name")?.to_owned()),
+            "--arch" => {
+                let v = take_opt(args, &mut i, "--arch")?;
+                arch_override = Some(KlpArch::parse(v)?);
+            }
             other => return Err(format!("unexpected argument '{other}'")),
         }
         i += 1;
@@ -100,17 +105,39 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let patch_name = patch_name.unwrap_or_else(|| target_name.clone());
     validate_patch_name(&patch_name).map_err(|e| e.to_string())?;
 
-    let diff = diff_objects(&base_dir, &patched_dir).map_err(|e| e.to_string())?;
+    let target_bytes = fs::read(&target_elf).map_err(|e| format!("read target-elf: {e}"))?;
+    let detected_arch = KlpArch::detect_from_elf_bytes(&target_bytes)?;
+    if let Some(explicit) = arch_override {
+        if explicit != detected_arch {
+            return Err(format!(
+                "--arch {} does not match --target-elf architecture {}",
+                explicit.as_str(),
+                detected_arch.as_str()
+            ));
+        }
+    }
+    let target_arch = arch_override.unwrap_or(detected_arch);
+
+    let diff = diff_objects_for_arch(&base_dir, &patched_dir, Some(target_arch))
+        .map_err(|e| e.to_string())?;
     let func_count = diff.changed_functions.len();
     let extra_count = diff.extra_functions.len();
     let ro_count = diff.bundled_rodata.len();
 
-    emit_klp_module(&diff, &target_elf, &target_name, &patch_name, &output)
-        .map_err(|e| e.to_string())?;
+    emit_klp_module_for_arch(
+        &diff,
+        &target_elf,
+        &target_name,
+        &patch_name,
+        &output,
+        Some(target_arch),
+    )
+    .map_err(|e| e.to_string())?;
 
     println!(
-        "built {} (name='{}', target='{}', changed_funcs={}, helpers={}, rodata_secs={})",
+        "built {} (arch={}, name='{}', target='{}', changed_funcs={}, helpers={}, rodata_secs={})",
         output.display(),
+        target_arch.as_str(),
         patch_name,
         target_name,
         func_count,

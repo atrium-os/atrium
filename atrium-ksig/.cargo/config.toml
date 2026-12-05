@@ -6,3 +6,14 @@ rustflags = [
     "-C", "force-frame-pointers=true",
     "-Z", "emit-stack-sizes",
 ]
+
+[target.x86_64-unknown-none]
+rustflags = [
+    "-C", "code-model=kernel",
+    "-C", "relocation-model=static",
+    "-C", "relro-level=off",
+    "-C", "no-redzone=true",
+    "-C", "force-frame-pointers=true",
+    "-C", "target-feature=-sse,-sse2,-sse3,-sse4.1,-sse4.2,-avx,-avx2",
+    "-Z", "emit-stack-sizes",
+]

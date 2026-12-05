@@ -1,0 +1,31 @@
+[package]
+name = "atrium-liveupd"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR BSD-2-Clause"
+publish = false
+description = "Atrium live-update orchestrator for KLP kernel patches, fail-closed kmod hot-swap, and zero-drop service reloads"
+
+[lib]
+name = "atrium_liveupd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "atrium-liveupd"
+path = "src/bin/atrium-liveupd.rs"
+
+[dependencies]
+atrium-ksig = { path = "../atrium-ksig", features = ["std"] }
+opifex-catalog = { path = "../portcullis/opifex-catalog" }
+hex = "0.4"
+libc = "0.2"
+object = { version = "0.36", features = ["read"] }
+p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"

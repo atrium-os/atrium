@@ -2,7 +2,7 @@
 #
 # Links the C KLD glue (atrium_ksig_kmod.c) against the no_std Rust
 # staticlib (libatrium_ksig.a) prebuilt on the host for
-# aarch64-unknown-none-softfloat.
+# aarch64-unknown-none-softfloat or x86_64-unknown-none.
 
 KMOD=		atrium_ksig
 SRCS=		atrium_ksig_kmod.c
@@ -13,6 +13,7 @@ CFLAGS+=	-I${.CURDIR}/../include
 CFLAGS+=	-Wframe-larger-than=1024
 RUST_TARGET=	aarch64-unknown-none-softfloat
 .elif ${MACHINE_ARCH} == "amd64"
+CFLAGS+=	-Wframe-larger-than=1024
 RUST_TARGET=	x86_64-unknown-none
 .endif
 

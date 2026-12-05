@@ -29,19 +29,21 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use jaild::protocol::{CreateJailRequest, ExecSpec, MountKind, MountSpec, Request, Response, TmpfsOwner};
+use jaild::protocol::{CreateJailRequest, ExecSpec, MountKind, Request, Response};
 use log::{error, info, warn};
 use portcullisd::host_mount;
 use portcullisd::init_phase::{self, InitOutcome};
 use portcullisd::jaild_client::Client;
 use portcullisd::listeners;
-use portcullisd::supervisor::{self, Supervisor};
-use portcullisd::system_services::{self, LoadOutcome, ManifestVolumeKind, ServiceManifest};
+use portcullisd::reload_protocol;
+use portcullisd::supervisor::{self, AdminPolicy, Supervisor};
+use portcullisd::system_services::{self, LoadOutcome, ServiceManifest};
 use portcullisd::volumes_client;
 
 const DEFAULT_SOCKET: &str = "/var/run/atrium/jaild.sock";
 const DEFAULT_SVCDIR: &str = "/etc/atrium/services.d";
 const DEFAULT_VOLUMES_SOCKET: &str = "/var/run/atrium/atrium-volumes.sock";
+const DEFAULT_ADMIN_SOCKET: &str = reload_protocol::SUPERVISOR_SOCKET_PATH;
 
 /// How long to wait for jaild's and atrium-volumes' sockets at boot.
 /// One line per service: ready, or why not (fast-boot.md §6.2).
@@ -88,6 +90,11 @@ usage:
                                      persistent volumes will then
                                      fail to launch)
         [--services-dir <path>]      (default: {DEFAULT_SVCDIR})
+        [--admin-socket <path>]      supervisor control socket
+                                     (default: {DEFAULT_ADMIN_SOCKET};
+                                     empty disables)
+        [--reload <name>]            request zero-drop live reload via admin socket
+        [--timeout-ms <ms>]          timeout for --reload (500..=30000, default 5000)
         [--once]                     launch + exit (no supervision;
                                      exec'd jails die when fd closes)
         [--dry-run]                  parse + log manifests, don't
@@ -148,6 +155,9 @@ fn main() -> ExitCode {
     let mut socket_path     = PathBuf::from(DEFAULT_SOCKET);
     let mut volumes_socket  = Some(PathBuf::from(DEFAULT_VOLUMES_SOCKET));
     let mut services_dir    = PathBuf::from(DEFAULT_SVCDIR);
+    let mut admin_socket    = Some(PathBuf::from(DEFAULT_ADMIN_SOCKET));
+    let mut reload_target: Option<String> = None;
+    let mut reload_timeout_ms: u64 = reload_protocol::DEFAULT_TIMEOUT_MS;
     let mut once            = false;
     let mut dry_run         = false;
 
@@ -170,11 +180,61 @@ fn main() -> ExitCode {
             "--services-dir"    => match args.next() {
                 Some(v) => services_dir = v.into(), None => return usage(),
             },
+            "--admin-socket"    => match args.next() {
+                Some(v) => {
+                    admin_socket = if v.is_empty() {
+                        None
+                    } else {
+                        Some(v.into())
+                    };
+                },
+                None => return usage(),
+            },
+            "--reload"          => match args.next() {
+                Some(v) => reload_target = Some(v), None => return usage(),
+            },
+            "--timeout-ms"      => match args.next() {
+                Some(v) => match v.parse::<u64>() {
+                    Ok(n) => reload_timeout_ms = n,
+                    Err(_) => {
+                        eprintln!("invalid --timeout-ms {v:?}");
+                        return ExitCode::from(2);
+                    }
+                },
+                None => return usage(),
+            },
             "--once"            => once    = true,
             "--dry-run"         => dry_run = true,
             "--help" | "-h"     => return usage(),
             other => { eprintln!("unknown arg: {other}"); return ExitCode::from(2); }
         }
+    }
+
+    if let Some(target) = reload_target {
+        let Some(sock) = admin_socket else {
+            error!("--reload requires a non-empty --admin-socket");
+            return ExitCode::from(2);
+        };
+        return match reload_protocol::reload_service(&sock, &target, reload_timeout_ms) {
+            Ok(out) => {
+                if out.rolled_back {
+                    warn!(
+                        "reload of {} rolled back (pid={:?}): {}",
+                        out.name,
+                        out.pid,
+                        out.reason.as_deref().unwrap_or("replacement failed")
+                    );
+                    ExitCode::FAILURE
+                } else {
+                    info!("reloaded {} cleanly (pid={:?})", out.name, out.pid);
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(e) => {
+                error!("reload {target} failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     let LoadOutcome { manifests, errors } = match system_services::load_dir(&services_dir) {
@@ -295,7 +355,7 @@ fn main() -> ExitCode {
          * volumes are V1. */
         let mut persistent_host_paths: Vec<(String, String)> = Vec::new();
         if !m.volumes.is_empty() {
-            match resolve_volumes(&m, &mut volumes) {
+            match system_services::resolve_volumes(&m, &mut volumes) {
                 Ok((extra_mounts, host_paths)) => {
                     create_req.mounts.extend(extra_mounts);
                     persistent_host_paths = host_paths;
@@ -308,14 +368,7 @@ fn main() -> ExitCode {
             }
         }
 
-        /* Capability-derived mounts. Per `docs/spec/aqueduct.md`
-         * §6.1, the capability boundary is the filesystem: jails
-         * granted [capabilities] attach_mount = true get the
-         * portcullisd socket nullfs-mounted into their chroot,
-         * jails without the grant simply don't see the directory.
-         * Source path comes from jaild's policy ro_paths
-         * allow-list (operator-curated). */
-        for mount in capability_mounts(&m) {
+        for mount in system_services::capability_mounts(&m) {
             create_req.mounts.push(mount);
         }
 
@@ -420,6 +473,18 @@ fn main() -> ExitCode {
 
     match driver {
         Driver::Supervise(mut sup) => {
+            sup.set_reload_context(services_dir.clone(), volumes_socket.clone());
+            if let Some(admin_sock) = admin_socket {
+                let policy = AdminPolicy {
+                    allow_root: true,
+                    allowed_uids: system_services::authorized_reload_uids(&services_dir),
+                };
+                if let Err(e) = sup.bind_admin_socket(&admin_sock, policy) {
+                    error!("bind supervisor admin socket {}: {e}", admin_sock.display());
+                    return ExitCode::FAILURE;
+                }
+                info!("supervisor admin socket listening on {}", admin_sock.display());
+            }
             /* Launch in boot order: login class first, each service once
              * what it is `after` is ready, idle ones after the login ones. */
             sup.start(graph, pending, Some(PathBuf::from(BOOT_STATUS)));
@@ -475,102 +540,6 @@ fn main() -> ExitCode {
 
     let _ = Duration::from_secs(0);  // silence unused-import lint
     if launch_failures == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
-}
-
-/// Walk the manifest's `[capabilities]` block and emit the
-/// per-capability mounts to add to the CreateJailRequest.
-///
-/// Currently the only capability that materializes as a mount is
-/// `attach_mount = true` → ro_nullfs mount of the portcullisd
-/// daemon's per-capability directory. Future caps (clipboard,
-/// notify, audio, ...) follow the same shape: each has a
-/// `/var/run/atrium/caps/<name>/` directory on the host (curated
-/// by jaild policy ro_paths) and shows up in the jail at
-/// `/atrium/sockets/<name>/`. Per `docs/spec/aqueduct.md` §6.1.
-fn capability_mounts(m: &ServiceManifest) -> Vec<MountSpec> {
-    let mut out = Vec::new();
-    if m.capabilities.attach_mount {
-        out.push(MountSpec { noexec: false,
-            source: "/var/run/atrium/caps/portcullisd/".into(),
-            dest:   "/atrium/sockets/portcullisd/".into(),
-            kind:   MountKind::RoNullfs,
-            size_mb: None,
-            owner: None,
-        });
-    }
-    out
-}
-
-/// Walk the manifest's `[[volumes]]` and turn each into a
-/// `MountSpec` for the jail. Persistent volumes go through
-/// atrium-volumes (Provision returns a host path). Tmpfs
-/// volumes are direct (jaild handles the mount; source ignored
-/// per atrium-volumes V0).
-fn resolve_volumes(
-    m:        &ServiceManifest,
-    volumes:  &mut Option<volumes_client::Client>,
-) -> Result<(Vec<MountSpec>, Vec<(String, String)>), String> {
-    use atrium_volumes::protocol::{ProvisionRequest, Request as VReq, Response as VResp};
-
-    let mut mounts:     Vec<MountSpec>          = Vec::with_capacity(m.volumes.len());
-    let mut host_paths: Vec<(String, String)>   = Vec::new();
-    for v in &m.volumes {
-        match v.kind {
-            ManifestVolumeKind::Tmpfs => {
-                mounts.push(MountSpec { noexec: false,
-                    source: format!("tmpfs::{}/{}", m.name, v.name),
-                    dest:   v.mount_at.clone(),
-                    kind:   MountKind::Tmpfs,
-                    // A manifest volume states no size today, so it gets
-                    // jaild's policy ceiling — bounded, where it used to be
-                    // all of RAM. A per-volume `size_mb` in the manifest is
-                    // the natural next step once a service needs less.
-                    size_mb: None,
-                    // The manifest's mode and owner: the service's own
-                    // uid, so a non-root service can write its scratch.
-                    owner: Some(TmpfsOwner { mode: v.mode, uid: v.owner_uid, gid: v.owner_gid }),
-                });
-            }
-            ManifestVolumeKind::Persistent => {
-                let client = volumes.as_mut().ok_or_else(|| format!(
-                    "volume {:?}: kind = \"persistent\" but bootstrap was started \
-                     with --volumes-socket \"\" (allocator unavailable)",
-                    v.name))?;
-                let req = VReq::Provision(ProvisionRequest {
-                    jail_name: m.name.clone(),
-                    volume:    v.to_volume_spec(),
-                });
-                let host_path = match client.send(&req) {
-                    Ok(VResp::Provisioned { host_path })
-                    | Ok(VResp::AlreadyProvisioned { host_path }) => host_path,
-                    Ok(VResp::PolicyDenied { rule, detail }) => {
-                        return Err(format!("volume {:?}: policy denied: {rule}: {detail}",
-                            v.name));
-                    }
-                    Ok(VResp::BackendUnavailable { name, configured }) => {
-                        return Err(format!(
-                            "volume {:?}: backend {name:?} not configured (have: {configured:?})",
-                            v.name));
-                    }
-                    Ok(other) => {
-                        return Err(format!("volume {:?}: unexpected response: {other:?}",
-                            v.name));
-                    }
-                    Err(e) => return Err(format!("volume {:?}: rpc: {e}", v.name)),
-                };
-                info!("{}: provisioned volume {} → {}", m.name, v.name, host_path);
-                mounts.push(MountSpec { noexec: false,
-                    source: host_path.clone(),
-                    dest:   v.mount_at.clone(),
-                    kind:   MountKind::RwNullfs,
-                    size_mb: None,
-                    owner: None,
-                });
-                host_paths.push((v.name.clone(), host_path));
-            }
-        }
-    }
-    Ok((mounts, host_paths))
 }
 
 #[cfg(test)]

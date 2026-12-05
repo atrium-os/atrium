@@ -122,7 +122,7 @@ pub fn palette_entries() -> Vec<PaletteEntry<CuriaCmd>> {
         PaletteEntry::new("Sound — Volume, Outputs & App Levels", CuriaCmd::Page(Which::Sound)).category("Settings"),
         PaletteEntry::new("Devices — Hardware & Secure Boot", CuriaCmd::Page(Which::Devices)).category("Settings"),
         PaletteEntry::new("Apps — Permissions, Links & Share Sheet", CuriaCmd::Page(Which::Apps)).category("Settings"),
-        PaletteEntry::new("App updates — Revisions & Security Findings", CuriaCmd::Page(Which::AppUpdates)).category("Settings"),
+        PaletteEntry::new("App updates — Live Patches, Revisions & Security Findings", CuriaCmd::Page(Which::AppUpdates)).category("Settings"),
         PaletteEntry::new("Personas — Profiles & Crossings", CuriaCmd::Page(Which::Personas)).category("Settings"),
         PaletteEntry::new("Printers — Saved Printers & Print History", CuriaCmd::Page(Which::Printers)).category("Settings"),
         PaletteEntry::new("VPN — WireGuard & Corporate Tunnels", CuriaCmd::Page(Which::Vpn)).category("Settings"),
@@ -366,7 +366,7 @@ impl CuriaView {
                 } else {
                     let n = u.rows.len();
                     let noun = if n == 1 { "app" } else { "apps" };
-                    (format!("opifex · {n} installed {noun}"), false)
+                    (u.status_bar_summary(n, noun), false)
                 }
             }
             Which::Personas => {

@@ -280,5 +280,81 @@ digest = SHA256("atrium-klp-sig/1\0" || envelope[0..238])
    - Any symbol matching prefix: `klp_`, `stack_save`, `unwind_frame`, `cpu_switch`, `pmap_change_prot`, `atrium_ksig_`, `handle_el1`.
    - Any function failing `klp_md_validate_site()`.
 
-3. **Kernel stack budget:**
-   - FreeBSD `arm64` kernel stacks are 16 KiB. Kernel C and `atrium_ksig` verification code must keep frame sizes small (`< 512 B` per frame) and heap-allocate scratch buffers (`M_KLP`, `M_WAITOK | M_ZERO`).
+## 6. Kernel Stack Budget & Swarm 2 Addendum
+
+### 6.1 Kernel Stack Budget
+- FreeBSD `arm64` and `amd64` kernel stacks are 16 KiB. Kernel C and `atrium_ksig` verification code must keep frame sizes small (`< 512 B` per frame in C, `< 1024 B` in Rust) and heap-allocate scratch buffers (`M_KLP`, `M_WAITOK | M_ZERO`).
+
+---
+
+## §Swarm 2 Addendum (`amd64` KLP, Kmod Hot-Swap, Zero-Drop Reload, & `atrium-liveupd` Status)
+
+### S2.1 `amd64` (`x86_64`) KLP Backend
+- **Build-time preparation (`kern.mk` / `kmod.mk` / `ldscript.amd64`):**
+  - Objects under `options KLP` compile with `-fpatchable-function-entry=5,0` (emitting a 5-byte NOP sequence at function entry `+0`) and link with `--build-id=sha1`.
+  - `ldscript.amd64` reserves `.klp_stub_pool` (64 KiB `RX` within ±2 GiB of `.text` for `jmp rel32`), `.klp.nopatch` (`__klp_nopatch_start`/`__klp_nopatch_end`), and preserves `.note.gnu.build-id` (`__build_id_start`/`__build_id_end`).
+- **Relocations (`EM_X86_64` in `kern_klp.c`):**
+  - Supports `R_X86_64_64`, `R_X86_64_PC32`, `R_X86_64_PLT32`, `R_X86_64_32`, `R_X86_64_32S`, and `R_X86_64_GOTPCREL`/`GOTPCRELX`/`REX_GOTPCRELX` using an allocated RO GOT arena, with strict bounds and `pmap_klookup()` checks.
+- **5-byte `jmp rel32` callsite patching & `%gs:PC_CURTHREAD` veneer (`sys/amd64/amd64/klp_machdep.c`):**
+  - `klp_md_validate_site()` validates exact 5-byte NOP prologue forms at `+0` (refusing unrecognized prologues).
+  - `klp_md_alloc_veneer_ex()` emits a `.klp_stub_pool` veneer using only SysV AMD64 volatile scratch `%r11`: reads `%gs:PC_CURTHREAD`, checks `td->td_klp_universe` against `target_universe` (unless `KLP_UNIVERSE_SETTLED == 0xff`), and dispatches to `new_addr` or `fallback_addr` / `old_addr + 5` (`jmp *target(%rip)`) while preserving all argument/return/callee-saved registers.
+  - `klp_md_patch_callsite()` / `klp_md_restore_callsite()` verify the signed `rel32` fits within ±2 GiB, write through a temporary single-page DMAP RW+NX alias (never creating global `RWX` mappings) coordinated across online CPUs via `smp_rendezvous` serialization.
+- **Fail-closed `amd64` stack check (`klp_md_check_thread_stack`):**
+  - Unwinds sleeping/non-running thread stacks across `calltrap`, `Xfast_syscall`, and IRQ trapframes checking `tf_rip` and all active `[old_start, old_end)` / `[new_start, new_end)` / `.klp_stub_pool` PC ranges, failing closed (`EBUSY`) on corrupt or unrecognized frames.
+
+### S2.2 Generic Kernel Module Hot-Swap State Machine (`atrium-liveupd`)
+`atrium-liveupd` (`atrium-liveupd/src/kmod_hotswap.rs`) provides a policy-driven, fail-closed state machine for kernel modules that support clean detach/re-attach (`atrium-gpu-amd`, `atrium-gpu-amd-display`, `fresco`, `aura_wlan`, `hospes_trap`, `atrium_bootfb`, `carillon`), reusing the drain/re-certify substrate from `docs/spec/gpu-driver-hotswap.md` and `docs/spec/fresco-recovery.md`:
+
+1. **`VerifyCandidate` (pre-`kldload`, before `kldunload`):**
+   - Validates module name token (`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`; zero shell execution — direct `/sbin/kldstat`, `/sbin/kldunload`, `/sbin/kldload` exec).
+   - Reads candidate `.ko` (`1..=16 MiB`, `O_NOFOLLOW`) and `.sig` (`320` bytes) bounded.
+   - Extracts `NT_GNU_BUILD_ID` from candidate `.ko` and verifies the canonical `atrium-klp-sig/1` envelope with `kind = 2 (KMOD)`, pinned `"boot"` P-256 key(s), `patch_epoch >= min_epoch`, exact `target_name` (`<module>.ko`), and `payload_sha256`.
+   - Refuses unsigned, wrong-key, tampered, wrong-kind, or replayed `.ko` **before** unloading the incumbent.
+   - Stages verified bytes into a per-transaction `0700` subdirectory under `/var/db/atrium/liveupd/staged` (`<tx>/<module>.ko`, created via `O_EXCL` `0600`), syncs, and re-reads/re-hashes (`SHA-256`) before `kldload` to eliminate TOCTOU while preserving FreeBSD `kldstat`/`kldunload` `<module>.ko` matching. Internal state (`state.json`) lives under `/var/db/atrium/liveupd/private/` (`0700`/`0600`), separate from `/var/db/atrium/liveupd/status.json` (`0755`/`0644`).
+2. **`BackupIncumbent`:** Copies the incumbent `.ko` into the root-only `0700`/`0600` staging directory before unloading; aborts before `kldunload` if no backup can be secured.
+3. **`Drain(timeout_ms)` & `Quiesce`:** Bounded drain (`100..=60000 ms`) per policy (e.g., force-pinning GPU surfaces to Tier-2 CPU rendering or holding DCN scanout CRTC); drain timeout or quiesce failure aborts cleanly without calling `kldunload`.
+4. **`UnloadOld` -> `LoadNew` -> `Certify` -> `Resume`:**
+   - If `kldload(new)` fails, automatically runs `kldload(backup_old)` and `Resume`.
+   - If post-load `Certify` fails, automatically unloads `new`, reloads `backup_old`, and calls `Resume`.
+   - If both swap and rollback fail, `atrium-liveupd` sets `reboot_required = true` with a plain-language `reboot_reason`.
+
+### S2.3 Zero-Drop Jailed Service Reload (`portcullisd` Supervisor IPC)
+- `portcullisd`'s `Supervisor` (`atrium-portcullisd-bootstrap`) listens on `/var/run/atrium/portcullisd-supervisor.sock` (`0600` / authorized `atrium-liveupd` uid via `getpeereid`), speaking newline-delimited JSON (`MAX_FRAME_BYTES = 16384`, `PROTO_VERSION = 1`).
+- Wire protocol (`atrium-liveupd/src/service_reload.rs`):
+  - Handshake: `{"op":"hello","version":1}` -> `{"kind":"hello","version":1}`
+  - Request: `{"op":"reload_service","name":"<service>","timeout_ms":5000}` (`name` validated `[a-zA-Z0-9._-]`, `timeout_ms` in `500..=30000`)
+  - Response: `{"kind":"service_reloaded","name":"<service>","rolled_back":false,"pid":<i32>}` (or `"rolled_back":true,"reason":"..."` / `{"kind":"error","message":"..."}`).
+- `portcullisd` retains its pre-bound `[[sockets]]` listening `OwnedFd`s across `SIGTERM` stop of the old jail and `ExecSpec::listen` launch of the replacement revision, preventing `ECONNREFUSED` or dropped queued connections and automatically rolling back to the prior working revision if readiness fails within `timeout_ms`.
+
+### S2.4 `atrium-liveupd` CLI, Opifex Receipts, & `LiveUpdateStatus` Schema
+- **CLI subcommands:** `status [--json]`, `swap-kmod <name> <new.ko> <new.sig> [--boot-key <pem>] [--root-toml <toml>] [--min-epoch N] [--timeout-ms N] [--dry-run]`, `reload-service <name> [--timeout-ms N] [--socket <path>]`, `apply-klp <patch.klp.ko> <patch.sig> [--boot-key <pem>] [--timeout-ms N]`, `revert-klp <name> [--timeout-ms N]`, `serve [--socket <path>] [--snapshot <path>]`.
+- **Opifex `kind = "klp"` receipts:** Verified exclusively against `"boot"` keys in `root.toml` (`opifex_catalog::boot::KlpCatalogEntry::verify_with_root`) and persisted under `/var/db/atrium/liveupd/receipts/` (`0700`/`0600`).
+- **Read-only status endpoints (16 KiB bounded):**
+  1. Unix socket: `/atrium/sockets/liveupd/liveupd.sock` (writes one JSON line on accept and closes).
+  2. Snapshot file: `/var/db/atrium/liveupd/status.json` (atomic `0644` snapshot).
+  3. CLI fallback: `klpctl status --json`.
+- **Canonical `LiveUpdateStatus` JSON schema (`schema_version = 1`):**
+  ```json
+  {
+    "schema_version": 1,
+    "klp_enabled": true,
+    "verifier_registered": true,
+    "require_sig": true,
+    "klp_active": true,
+    "active_count": 1,
+    "min_epoch": 6,
+    "active_epoch": 6,
+    "transitions_ok": 12,
+    "transitions_timeout": 0,
+    "active_patches": [
+      { "name": "kern-mib-v1", "target": "kernel", "epoch": 6, "key_id": "<hex>", "key_role": "boot" }
+    ],
+    "hotswapped_kmods": [
+      { "name": "atrium-gpu-amd", "epoch": 2, "key_id": "<hex>", "key_role": "boot" }
+    ],
+    "reloaded_services": ["atrium-frescod"],
+    "reboot_required": false,
+    "reboot_reason": ""
+  }
+  ```
+- Curia (`curia/src/app_updates.rs`) consumes this schema read-only (bounded `<= 16 KiB` with `.take()`), rendering live-patch status (`"Live-patched (no reboot needed)"`, `"Restart required"`, or `"Kernel live-patch ready"`) using `atrium-chrome` and `theme::Semantic`.

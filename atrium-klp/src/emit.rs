@@ -7,23 +7,24 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use object::elf;
 use object::read::elf::{ElfFile64, ProgramHeader};
 use object::write::{
     Object as WriteObject, Relocation as WriteRelocation, SectionId as WriteSectionId,
     StandardSection, Symbol as WriteSymbol, SymbolId as WriteSymbolId, SymbolSection,
 };
 use object::{
-    Architecture, BinaryFormat, Endianness, LittleEndian, Object, ObjectSection, ObjectSymbol,
+    BinaryFormat, Endianness, LittleEndian, Object, ObjectSection, ObjectSymbol,
     RelocationFlags, SectionFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope,
 };
 use tempfile::TempDir;
 use thiserror::Error;
 
 use crate::abi::{
-    copy_cstr_padded, KlpFuncDesc, KlpRelocDesc, KLP_FUNCS_SEC, KLP_FUNC_DESC_MAGIC,
-    KLP_FUNC_DESC_VERSION, KLP_RELOC_SEC,
+    copy_cstr_padded, KlpArch, KlpFuncDesc, KlpRelocDesc, KLP_FUNCS_SEC, KLP_FUNC_DESC_MAGIC,
+    KLP_FUNC_DESC_VERSION, KLP_RELOC_SEC, KLP_SELF_TARGET_OBJ,
 };
-use crate::diff::{DiffResult, ExtractedRelocTarget};
+use crate::diff::{reloc_pc_bias, DiffResult, ExtractedRelocTarget};
 
 #[derive(Debug, Error)]
 pub enum EmitError {
@@ -226,9 +227,18 @@ struct PendingReloc {
     r_type: u32,
 }
 
+struct PendingSelfReloc {
+    anchor_sym: String,
+    offset_in_slice: u64,
+    target_anchor_sym: String,
+    target_offset_in_anchor: i64,
+    r_type: u32,
+}
+
 #[derive(Clone)]
 struct BundledAnchor {
     sym_id: WriteSymbolId,
+    sym_name: String,
     base_addr_in_unit_sec: u64,
 }
 
@@ -270,17 +280,48 @@ pub fn emit_klp_module(
     patch_name: &str,
     output_path: &Path,
 ) -> Result<(), EmitError> {
+    emit_klp_module_for_arch(diff, target_elf_path, target_name, patch_name, output_path, None)
+}
+
+pub fn emit_klp_module_for_arch(
+    diff: &DiffResult,
+    target_elf_path: &Path,
+    target_name: &str,
+    patch_name: &str,
+    output_path: &Path,
+    expected_arch: Option<KlpArch>,
+) -> Result<(), EmitError> {
     validate_patch_name(patch_name)?;
     let _ = copy_cstr_padded::<64>(target_name).map_err(EmitError::InvalidName)?;
 
     let target_bytes = fs::read(target_elf_path)?;
+    let target_arch = KlpArch::detect_from_elf_bytes(&target_bytes)
+        .map_err(|e| EmitError::TargetElf(format!("{target_name}: {e}")))?;
+    if let Some(exp) = expected_arch {
+        if target_arch != exp {
+            return Err(EmitError::TargetElf(format!(
+                "target ELF '{target_name}' architecture is {}, expected {}",
+                target_arch.as_str(),
+                exp.as_str()
+            )));
+        }
+    }
+    if target_arch != diff.arch {
+        return Err(EmitError::TargetElf(format!(
+            "architecture mismatch: diff objects are {}, target ELF '{target_name}' is {}",
+            diff.arch.as_str(),
+            target_arch.as_str()
+        )));
+    }
+
     let target_index = TargetSymbolIndex::parse(&target_bytes, target_name)?;
 
     let mut out_obj = WriteObject::new(
         BinaryFormat::Elf,
-        Architecture::Aarch64,
+        target_arch.object_arch(),
         Endianness::Little,
     );
+    let text_align = if target_arch == KlpArch::X86_64 { 16 } else { 4 };
 
     // Track bundled slices keyed by `(unit_id, orig_section_index, addr_in_sec)` for
     // functions, and `(unit_id, orig_section_index)` for rodata sections.
@@ -307,7 +348,7 @@ pub fn emit_klp_module(
         let sec_id = out_obj.add_section(vec![], sec_name.into_bytes(), SectionKind::Text);
         out_obj
             .section_mut(sec_id)
-            .set_data(cp.patched.code.clone(), 4);
+            .set_data(cp.patched.code.clone(), text_align);
 
         let anchor_sym = format!("__klp_fn_{idx}");
         let sym_id = out_obj.add_symbol(WriteSymbol {
@@ -329,6 +370,7 @@ pub fn emit_klp_module(
             ),
             BundledAnchor {
                 sym_id,
+                sym_name: anchor_sym.clone(),
                 base_addr_in_unit_sec: cp.patched.addr_in_sec,
             },
         );
@@ -352,7 +394,9 @@ pub fn emit_klp_module(
     for (idx, ef) in diff.extra_functions.iter().enumerate() {
         let sec_name = format!(".text.klp.helper.{idx}");
         let sec_id = out_obj.add_section(vec![], sec_name.into_bytes(), SectionKind::Text);
-        out_obj.section_mut(sec_id).set_data(ef.code.clone(), 4);
+        out_obj
+            .section_mut(sec_id)
+            .set_data(ef.code.clone(), text_align);
 
         let anchor_sym = format!("__klp_helper_{idx}");
         let sym_id = out_obj.add_symbol(WriteSymbol {
@@ -370,6 +414,7 @@ pub fn emit_klp_module(
             (ef.unit_id, ef.section_index, ef.addr_in_sec),
             BundledAnchor {
                 sym_id,
+                sym_name: anchor_sym.clone(),
                 base_addr_in_unit_sec: ef.addr_in_sec,
             },
         );
@@ -404,6 +449,7 @@ pub fn emit_klp_module(
             (ro.unit_id, ro.section_index),
             BundledAnchor {
                 sym_id,
+                sym_name: anchor_sym.clone(),
                 base_addr_in_unit_sec: 0,
             },
         );
@@ -413,8 +459,18 @@ pub fn emit_klp_module(
         });
     }
 
-    // 4. Route relocations: internal -> `patch_code.o` ELF reloc; external -> `.klp.reloc`
+    // 4. Route relocations: internal -> `patch_code.o` ELF reloc (or `__klp_self__`
+    // for x86_64 kernel-model absolute relocs forbidden in ET_DYN); external -> `.klp.reloc`
     let mut pending_relocs: Vec<PendingReloc> = Vec::new();
+    let mut pending_self_relocs: Vec<PendingSelfReloc> = Vec::new();
+
+    let is_x86_abs_in_dyn = |r_type: u32| -> bool {
+        target_arch == KlpArch::X86_64
+            && matches!(
+                r_type,
+                elf::R_X86_64_32S | elf::R_X86_64_32 | elf::R_X86_64_64
+            )
+    };
 
     let mut route_relocs = |unit_id: usize,
                             file_hint: Option<&str>,
@@ -423,6 +479,7 @@ pub fn emit_klp_module(
                             relocs: &[crate::diff::ExtractedReloc]|
      -> Result<(), EmitError> {
         for r in relocs {
+            let pc_bias = reloc_pc_bias(target_arch, r.r_type);
             match &r.target {
                 ExtractedRelocTarget::LocalSection {
                     section_index,
@@ -431,37 +488,59 @@ pub fn emit_klp_module(
                     symbol_name,
                     is_local,
                     st_size,
+                    sym_addend,
                 } => {
                     if section_name.starts_with(".rodata") {
                         if let Some(anchor) = bundled_ro_map.get(&(unit_id, *section_index)) {
-                            out_obj
-                                .add_relocation(
-                                    out_sec_id,
-                                    WriteRelocation {
-                                        offset: r.offset_in_slice,
-                                        symbol: anchor.sym_id,
-                                        addend: offset_in_section
-                                            .saturating_sub(anchor.base_addr_in_unit_sec as i64),
-                                        flags: RelocationFlags::Elf { r_type: r.r_type },
-                                    },
-                                )
-                                .map_err(|e| EmitError::ObjectWrite(e.to_string()))?;
+                            let target_off = offset_in_section
+                                .saturating_sub(anchor.base_addr_in_unit_sec as i64);
+                            if is_x86_abs_in_dyn(r.r_type) {
+                                pending_self_relocs.push(PendingSelfReloc {
+                                    anchor_sym: anchor_sym.to_owned(),
+                                    offset_in_slice: r.offset_in_slice,
+                                    target_anchor_sym: anchor.sym_name.clone(),
+                                    target_offset_in_anchor: target_off,
+                                    r_type: r.r_type,
+                                });
+                            } else {
+                                out_obj
+                                    .add_relocation(
+                                        out_sec_id,
+                                        WriteRelocation {
+                                            offset: r.offset_in_slice,
+                                            symbol: anchor.sym_id,
+                                            addend: target_off.saturating_sub(pc_bias),
+                                            flags: RelocationFlags::Elf { r_type: r.r_type },
+                                        },
+                                    )
+                                    .map_err(|e| EmitError::ObjectWrite(e.to_string()))?;
+                            }
                             continue;
                         }
                     } else if section_name.starts_with(".text") {
                         let key = (unit_id, *section_index, (*offset_in_section).max(0) as u64);
                         if let Some(anchor) = bundled_fn_map.get(&key) {
-                            out_obj
-                                .add_relocation(
-                                    out_sec_id,
-                                    WriteRelocation {
-                                        offset: r.offset_in_slice,
-                                        symbol: anchor.sym_id,
-                                        addend: 0,
-                                        flags: RelocationFlags::Elf { r_type: r.r_type },
-                                    },
-                                )
-                                .map_err(|e| EmitError::ObjectWrite(e.to_string()))?;
+                            if is_x86_abs_in_dyn(r.r_type) {
+                                pending_self_relocs.push(PendingSelfReloc {
+                                    anchor_sym: anchor_sym.to_owned(),
+                                    offset_in_slice: r.offset_in_slice,
+                                    target_anchor_sym: anchor.sym_name.clone(),
+                                    target_offset_in_anchor: 0,
+                                    r_type: r.r_type,
+                                });
+                            } else {
+                                out_obj
+                                    .add_relocation(
+                                        out_sec_id,
+                                        WriteRelocation {
+                                            offset: r.offset_in_slice,
+                                            symbol: anchor.sym_id,
+                                            addend: -pc_bias,
+                                            flags: RelocationFlags::Elf { r_type: r.r_type },
+                                        },
+                                    )
+                                    .map_err(|e| EmitError::ObjectWrite(e.to_string()))?;
+                            }
                             continue;
                         }
                     }
@@ -478,7 +557,7 @@ pub fn emit_klp_module(
                         offset_in_slice: r.offset_in_slice,
                         sym_name: sname.clone(),
                         sympos,
-                        addend: r.addend,
+                        addend: *sym_addend,
                         r_type: r.r_type,
                     });
                 }
@@ -546,10 +625,11 @@ pub fn emit_klp_module(
         .section_mut(funcs_sec)
         .set_data(vec![0u8; diff.changed_functions.len() * 240], 8);
 
+    let total_reloc_count = pending_relocs.len() + pending_self_relocs.len();
     let reloc_sec = out_obj.add_section(vec![], KLP_RELOC_SEC.as_bytes().to_vec(), SectionKind::ReadOnlyData);
     out_obj
         .section_mut(reloc_sec)
-        .set_data(vec![0u8; pending_relocs.len() * 224], 8);
+        .set_data(vec![0u8; total_reloc_count * 224], 8);
 
     // Ensure non-executable stack note is present
     let _gnu_stack = out_obj.section_id(StandardSection::Data);
@@ -567,8 +647,9 @@ pub fn emit_klp_module(
     let ld_lld = find_ld_lld()?;
     let status = Command::new(&ld_lld)
         .arg("-m")
-        .arg("aarch64elf")
+        .arg(target_arch.ld_emulation())
         .arg("-shared")
+        .arg("-Bsymbolic")
         .arg("-znotext")
         .arg("-znorelro")
         .arg("-z")
@@ -646,7 +727,7 @@ pub fn emit_klp_module(
             funcs_buf.extend_from_slice(&desc.to_le_bytes());
         }
 
-        let mut reloc_buf = Vec::with_capacity(pending_relocs.len() * 224);
+        let mut reloc_buf = Vec::with_capacity(total_reloc_count * 224);
         for pr in &pending_relocs {
             let vaddr = sym_addrs.get(&pr.anchor_sym).copied().ok_or_else(|| {
                 EmitError::LinkedOutput(format!(
@@ -665,6 +746,47 @@ pub fn emit_klp_module(
                 patch_offset,
                 addend: pr.addend,
                 reloc_type: pr.r_type,
+                reserved: 0,
+            };
+            reloc_buf.extend_from_slice(&desc.to_le_bytes());
+        }
+        let self_obj_bytes =
+            copy_cstr_padded::<64>(KLP_SELF_TARGET_OBJ).map_err(EmitError::InvalidName)?;
+        let self_sym_bytes =
+            copy_cstr_padded::<128>(KLP_SELF_TARGET_OBJ).map_err(EmitError::InvalidName)?;
+        for psr in &pending_self_relocs {
+            let vaddr = sym_addrs.get(&psr.anchor_sym).copied().ok_or_else(|| {
+                EmitError::LinkedOutput(format!(
+                    "missing anchor symbol '{}' for self-reloc in linked .klp.ko",
+                    psr.anchor_sym
+                ))
+            })?;
+            let target_vaddr = sym_addrs
+                .get(&psr.target_anchor_sym)
+                .copied()
+                .ok_or_else(|| {
+                    EmitError::LinkedOutput(format!(
+                        "missing target anchor symbol '{}' for self-reloc in linked .klp.ko",
+                        psr.target_anchor_sym
+                    ))
+                })?;
+            let patch_offset = vaddr
+                .checked_add(psr.offset_in_slice)
+                .and_then(|v| v.checked_sub(base_vaddr))
+                .ok_or_else(|| EmitError::LinkedOutput("self-reloc patch_offset overflow".into()))?;
+            let target_rel = target_vaddr.checked_sub(base_vaddr).ok_or_else(|| {
+                EmitError::LinkedOutput("self-reloc target vaddr below base_vaddr".into())
+            })?;
+            let addend = (target_rel as i64)
+                .checked_add(psr.target_offset_in_anchor)
+                .ok_or_else(|| EmitError::LinkedOutput("self-reloc addend overflow".into()))?;
+            let desc = KlpRelocDesc {
+                target_obj: self_obj_bytes,
+                sym_name: self_sym_bytes,
+                sympos: 0,
+                patch_offset,
+                addend,
+                reloc_type: psr.r_type,
                 reserved: 0,
             };
             reloc_buf.extend_from_slice(&desc.to_le_bytes());

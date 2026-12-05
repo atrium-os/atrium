@@ -888,3 +888,265 @@ fn status_bar_surfaces_notices_and_limen_embeds_are_preserved() {
     app.tick();
     assert_eq!(count_accent_fill_ctas(app.tree(), Semantic::LIGHT), 0);
 }
+
+#[test]
+fn app_updates_live_patch_states_comply_with_chrome_and_light_dark() {
+    use curia::app_updates::{
+        ActivePatchInfo, HotswappedKmodInfo, LiveUpdateState, LiveUpdateStatus, Page as UpdatesPage,
+    };
+
+    let active_status = LiveUpdateStatus {
+        schema_version: 1,
+        klp_enabled: true,
+        verifier_registered: true,
+        require_sig: true,
+        klp_active: true,
+        active_count: 1,
+        min_epoch: 12,
+        active_epoch: 12,
+        transitions_ok: 5,
+        transitions_timeout: 0,
+        active_patches: vec![ActivePatchInfo {
+            name: "kern-cve-2026-01".into(),
+            target: "kernel".into(),
+            epoch: 12,
+            key_id: "0123456789abcdef0123456789abcdef".into(),
+            key_role: "boot".into(),
+        }],
+        hotswapped_kmods: vec![HotswappedKmodInfo {
+            name: "tessera_fs.ko".into(),
+            epoch: 11,
+            key_id: "fedcba9876543210fedcba9876543210".into(),
+            key_role: "boot".into(),
+        }],
+        reloaded_services: vec!["frescod".into()],
+        reboot_required: false,
+        reboot_reason: String::new(),
+    };
+
+    let restart_status = LiveUpdateStatus {
+        schema_version: 1,
+        klp_enabled: true,
+        verifier_registered: true,
+        require_sig: true,
+        klp_active: true,
+        active_count: 1,
+        min_epoch: 12,
+        active_epoch: 12,
+        transitions_ok: 5,
+        transitions_timeout: 0,
+        active_patches: vec![],
+        hotswapped_kmods: vec![],
+        reloaded_services: vec![],
+        reboot_required: true,
+        reboot_reason: "Base OS ABI update (struct vnode layout changed) requires a restart.".into(),
+    };
+
+    let ready_status = LiveUpdateStatus {
+        schema_version: 1,
+        klp_enabled: true,
+        verifier_registered: true,
+        require_sig: true,
+        klp_active: false,
+        active_count: 0,
+        min_epoch: 12,
+        active_epoch: 0,
+        transitions_ok: 0,
+        transitions_timeout: 0,
+        active_patches: vec![],
+        hotswapped_kmods: vec![],
+        reloaded_services: vec![],
+        reboot_required: false,
+        reboot_reason: String::new(),
+    };
+
+    let cases: &[(&str, LiveUpdateState, &[&str])] = &[
+        (
+            "active",
+            LiveUpdateState::Ready(active_status),
+            &[
+                "Bootless Updates",
+                "Live-patched (no reboot needed)",
+                "Verified \"boot\" key",
+                "Epoch 12 (min 12) · 1 active patch · 1 hot-swapped module",
+                "Patch kern-cve-2026-01: target kernel · epoch 12 · key 0123456789ab",
+                "Module tessera_fs.ko: hot-swapped · epoch 11 · key fedcba987654",
+                "opifex · 1 installed app · Live-patched (epoch 12)",
+            ],
+        ),
+        (
+            "restart_required",
+            LiveUpdateState::Ready(restart_status),
+            &[
+                "Bootless Updates",
+                "Restart required",
+                "Base OS ABI update (struct vnode layout changed) requires a restart.",
+                "Epoch 12 · 1 active live patch · Restart your computer when ready",
+                "opifex · 1 installed app · Restart required",
+            ],
+        ),
+        (
+            "ready",
+            LiveUpdateState::Ready(ready_status),
+            &[
+                "Bootless Updates",
+                "Kernel live-patch ready",
+                "Verified \"boot\" key",
+                "Min epoch 12 · verifier active · 0 pending · boot-key verified",
+                "opifex · 1 installed app · Kernel live-patch ready",
+            ],
+        ),
+        (
+            "unavailable",
+            LiveUpdateState::Unavailable,
+            &[
+                "Bootless Updates",
+                "Unavailable on this host",
+                "Live kernel patching is not active on this host.",
+            ],
+        ),
+        (
+            "degraded",
+            LiveUpdateState::Degraded("liveupd status snapshot exceeds 16384 bytes".into()),
+            &[
+                "Bootless Updates",
+                "Status unavailable",
+                "liveupd status snapshot exceeds 16384 bytes",
+            ],
+        ),
+        (
+            "unverified_sig_off",
+            LiveUpdateState::Ready(LiveUpdateStatus {
+                schema_version: 1,
+                klp_enabled: true,
+                verifier_registered: true,
+                require_sig: false,
+                klp_active: true,
+                active_count: 1,
+                min_epoch: 12,
+                active_epoch: 12,
+                active_patches: vec![ActivePatchInfo {
+                    name: "kern-test".into(),
+                    target: "kernel".into(),
+                    epoch: 12,
+                    key_id: "0123456789ab".into(),
+                    key_role: "boot".into(),
+                }],
+                ..Default::default()
+            }),
+            &[
+                "Bootless Updates",
+                "Live-patched (no reboot needed)",
+                "Signature unverified",
+            ],
+        ),
+        (
+            "unverified_mixed_role",
+            LiveUpdateState::Ready(LiveUpdateStatus {
+                schema_version: 1,
+                klp_enabled: true,
+                verifier_registered: true,
+                require_sig: true,
+                klp_active: true,
+                active_count: 1,
+                min_epoch: 12,
+                active_epoch: 12,
+                active_patches: vec![ActivePatchInfo {
+                    name: "kern-cve".into(),
+                    target: "kernel".into(),
+                    epoch: 12,
+                    key_id: "0123456789ab".into(),
+                    key_role: "boot".into(),
+                }],
+                hotswapped_kmods: vec![HotswappedKmodInfo {
+                    name: "atrium-gpu-amd".into(),
+                    epoch: 12,
+                    key_id: "fedcba987654".into(),
+                    key_role: "publisher".into(),
+                }],
+                ..Default::default()
+            }),
+            &[
+                "Bootless Updates",
+                "Live-patched (no reboot needed)",
+                "Signature unverified",
+            ],
+        ),
+    ];
+
+    for &(w, h) in &[(1280.0, 720.0), (960.0, 720.0), (800.0, 600.0)] {
+        for theme in [Semantic::LIGHT, Semantic::DARK] {
+            for (case_name, live_state, want_texts) in cases {
+                let (mut app, view, _) = build_app(Which::AppUpdates, (w, h));
+                app.set_theme(theme);
+                view.updates.set(UpdatesPage {
+                    rows: vec![opifex::health::AppStatus {
+                        id: "org.atrium.reader".into(),
+                        version: "1".into(),
+                        publisher: "Atrium".into(),
+                        source: "catalog:Atrium".into(),
+                        update: Some("2".into()),
+                        notes: vec!["Security update available".into()],
+                        ..Default::default()
+                    }],
+                    live_update: Some(live_state.clone()),
+                    ..Default::default()
+                });
+                app.tick();
+                let tree = app.tree();
+                let label = format!("AppUpdates:{case_name} {w}x{h} {:?}", theme.mode);
+
+                assert_header_zero_overlap(tree, theme, w, "App updates", &label);
+                assert_atlas_budget(tree, &label);
+                assert_no_missing_unicode_ui_glyphs(tree, &label);
+                assert_no_accent_fg_fill_misuse(tree, theme, &label);
+                assert!(
+                    count_accent_fill_ctas(tree, theme) <= 1,
+                    "{label}: expected <= 1 accent_fill CTA"
+                );
+                assert!(
+                    tree.len() < 600,
+                    "{label}: scene op count {} >= 600",
+                    tree.len()
+                );
+
+                let all_texts = texts(tree);
+                for expected in *want_texts {
+                    assert!(
+                        all_texts.iter().any(|s| s == expected),
+                        "{label}: missing {expected:?} in {all_texts:?}"
+                    );
+                }
+
+                if *case_name == "active" {
+                    assert!(
+                        all_texts.iter().any(|s| *s == phosphor::SHIELD_CHECK.to_string()),
+                        "{label}: missing SHIELD_CHECK icon"
+                    );
+                    assert!(
+                        all_texts.iter().any(|s| *s == phosphor::CHECK_CIRCLE.to_string()),
+                        "{label}: missing CHECK_CIRCLE icon"
+                    );
+                } else if *case_name == "restart_required" {
+                    assert!(
+                        all_texts.iter().any(|s| *s == phosphor::WARNING.to_string()),
+                        "{label}: missing WARNING icon"
+                    );
+                    assert!(
+                        all_texts.iter().any(|s| *s == phosphor::ARROW_CLOCKWISE.to_string()),
+                        "{label}: missing ARROW_CLOCKWISE icon"
+                    );
+                } else if case_name.starts_with("unverified_") {
+                    assert!(
+                        !all_texts.iter().any(|s| s == "Verified \"boot\" key"),
+                        "{label}: must NOT display Verified boot key when unverified"
+                    );
+                    assert!(
+                        all_texts.iter().any(|s| *s == phosphor::SHIELD_WARNING.to_string()),
+                        "{label}: missing SHIELD_WARNING icon"
+                    );
+                }
+            }
+        }
+    }
+}
