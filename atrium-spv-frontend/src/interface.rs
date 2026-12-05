@@ -790,6 +790,7 @@ pub(crate) fn ir_type_size_bytes_for(
 ) -> u32 {
     use atrium_spv_ir::Type;
     match types.get(&id) {
+        Some(Type::F16) => 2,
         Some(Type::Bool)
         | Some(Type::I32) | Some(Type::U32) | Some(Type::F32) => 4,
         Some(Type::I64) | Some(Type::U64) | Some(Type::F64) => 8,

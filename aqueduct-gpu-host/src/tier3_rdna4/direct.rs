@@ -430,19 +430,19 @@ impl PendingQueryWrites {
 mod hw {
     use super::PendingQueryWrites;
     use super::super::direct_wave_a::{
-        build_as_from_entry, build_graphics_pipeline_state, build_ps_user_sgprs,
-        build_sampler_desc_from_payload, build_vs_user_sgprs, clip_clear_rect,
-        compute_image_footprint, convert_vertex_attributes, estimate_as_build_sizes,
-        execute_blit_region_pixels_filtered, image_subresource_offset, is_fast_graphics_target,
-        map_vk_compare_op, map_vk_stencil_op, map_wire_index_type, pack_full_descriptor_table_with_arrays,
-        pack_query_result_entry, pack_rt_handles, parse_begin_render_pass,
-        parse_bind_color_attachments, parse_blit_regions, parse_buf_img_copy_regions,
-        refit_as_from_entry, resolve_query_results, resolve_view_array_slice, validate_copy_buffer,
-        validate_copy_image_regions, validate_dispatch_groups, validate_draw_vertex_bounds,
-        validate_indirect_draw_params, validate_sbt_region, vk_format_to_image_kind,
-        AccelDescSource, BlasLookupInfo, BoundDescriptors, DirectImageKind,
-        DynamicGraphicsOverrides, ImageDescSource, ImageLayoutInfo, PreparedRtPipeline,
-        MAX_IMAGE_BYTES, MAX_RT_VARIANTS,
+        build_as_from_entry, build_graphics_pipeline_state, build_msaa4x_resolve_compute_spv,
+        build_ps_user_sgprs, build_sampler_desc_from_payload, build_vs_user_sgprs,
+        clip_clear_rect, compute_image_footprint, convert_vertex_attributes,
+        estimate_as_build_sizes, execute_blit_region_pixels_filtered, image_subresource_offset,
+        is_fast_graphics_target, map_vk_compare_op, map_vk_stencil_op, map_wire_index_type,
+        pack_full_descriptor_table_with_arrays, pack_query_result_entry, pack_rt_handles,
+        parse_begin_render_pass, parse_bind_color_attachments, parse_blit_regions,
+        parse_buf_img_copy_regions, refit_as_from_entry, resolve_query_results,
+        resolve_view_array_slice, validate_copy_buffer, validate_copy_image_regions,
+        validate_dispatch_groups, validate_draw_vertex_bounds, validate_indirect_draw_params,
+        validate_resolve_image_cmd, validate_sbt_region, vk_format_to_image_kind, AccelDescSource,
+        BlasLookupInfo, BoundDescriptors, DirectImageKind, DynamicGraphicsOverrides,
+        ImageDescSource, ImageLayoutInfo, PreparedRtPipeline, MAX_IMAGE_BYTES, MAX_RT_VARIANTS,
     };
     use super::super::BACKEND_ID;
     use super::{
@@ -457,7 +457,7 @@ mod hw {
         frame::{
             BeginQueryCmd, BindDepthAttachmentCmd, BindDescriptorArrayCmd, BindIndexBufCmd,
             BuildAccelerationStructuresCmd, ClearAttachmentsCmd, CopyBufferCmd, CopyImageCmd,
-            CopyQueryPoolResultsCmd, DispatchCmd, DrawCmd, DrawIndexedCmd,
+            CopyQueryPoolResultsCmd, DispatchCmd, DrawCmd, DrawIndexedCmd, ResolveImageCmd,
             DrawIndexedIndirectCmd, DrawIndexedIndirectCountCmd, DrawIndirectCountCmd, EndQueryCmd,
             FrameDecoder, ResetQueryPoolCmd, SetViewportCmd, TraceRaysCmd, WriteTimestampCmd,
         },
@@ -478,7 +478,7 @@ mod hw {
         ENGINE_GFX,
     };
     use atrium_rdna4_cmd::{
-        descriptors::{ImageViewType, SW_MODE_64KB_2D, SW_MODE_LINEAR},
+        descriptors::{ImageUsage, ImageViewType, SW_MODE_64KB_2D, SW_MODE_LINEAR},
         dispatch_indirect, emit_dispatch_at,
         graphics::{
             draw, ColorAttachment, CullMode, DepthBiasState, DepthStencilAttachment,
@@ -614,6 +614,7 @@ mod hw {
         va_offset: u64,
         width: u32,
         height: u32,
+        samples: u8,
         mip_levels: u32,
         array_layers: u32,
         kind: DirectImageKind,
@@ -707,6 +708,7 @@ mod hw {
         accel_structs: HashMap<ResourceId, DirectAs>,
         rt_pipelines: HashMap<ResourceId, DirectRtPipeline>,
         query_pools: HashMap<ResourceId, DirectQueryPool>,
+        resolve_kernel: Option<DirectComputePipeline>,
         rings_bo: Option<(Bo<'static>, u64)>,
         scratch_bo: Option<(Bo<'static>, u32)>,
         push_bo: Option<(Option<MappedBo>, Bo<'static>)>,
@@ -732,6 +734,7 @@ mod hw {
             self.accel_structs.clear();
             self.rt_pipelines.clear();
             self.query_pools.clear();
+            self.resolve_kernel = None;
             self.rings_bo = None;
             self.scratch_bo = None;
             self.push_bo = None;
@@ -1188,6 +1191,13 @@ mod hw {
                 .targets
                 .get_mut(&id)
                 .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
+            if t.samples != 1 {
+                return Err(format!(
+                    "linear host upload on {}-sample MSAA target {} is unsupported",
+                    t.samples,
+                    id.raw()
+                ));
+            }
             let (sub_off, dst_pitch_u32, mip_w, mip_h) =
                 image_subresource_offset(&t.layout, mip_level, array_layer, t.array_layers)?;
             let base_off = t
@@ -1275,6 +1285,13 @@ mod hw {
                 .targets
                 .get(&id)
                 .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
+            if t.samples != 1 {
+                return Err(format!(
+                    "linear host readback on {}-sample MSAA target {} is unsupported",
+                    t.samples,
+                    id.raw()
+                ));
+            }
             let (sub_off, src_pitch_u32, mip_w, mip_h) =
                 image_subresource_offset(&t.layout, mip_level, array_layer, t.array_layers)?;
             let base_off = t
@@ -1351,7 +1368,7 @@ mod hw {
             for _ in 0..w {
                 row_buf.extend_from_slice(pixel);
             }
-            if matches!(t.kind, DirectImageKind::DepthStencil { .. })
+            if (matches!(t.kind, DirectImageKind::DepthStencil { .. }) || t.samples == 4)
                 && x == 0
                 && y == 0
                 && w == t.width
@@ -1385,6 +1402,9 @@ mod hw {
                     }
                 }
                 return Ok(());
+            }
+            if t.samples == 4 {
+                return Err("partial clear on 4x MSAA SW_64KB_2D target is unsupported".into());
             }
             let pitch = t.pitch_bytes as usize;
             let x_off = (x as usize) * bpp;
@@ -1453,6 +1473,9 @@ mod hw {
                 }
                 return Ok(());
             }
+            if t.samples == 4 {
+                return Err("partial stencil clear on 4x MSAA SW_64KB_2D target is unsupported".into());
+            }
             let row_buf = vec![stencil; w as usize];
             let stride = (t.width as usize).next_multiple_of(256);
             if let Some(m) = t.stencil_mapped.as_mut() {
@@ -1506,10 +1529,6 @@ mod hw {
                 let format = kind
                     .desc_format()
                     .ok_or_else(|| format!("image view {id} format cannot be bound as sampled/storage image"))?;
-                let allow_storage = matches!(
-                    kind,
-                    DirectImageKind::Color { .. } | DirectImageKind::StorageOnly { .. }
-                );
                 let last_level = view
                     .base_mip_level
                     .checked_add(view.level_count.saturating_sub(1))
@@ -1523,6 +1542,32 @@ mod hw {
                 {
                     return Err(format!("image view {id} array layer range out of bounds"));
                 }
+                if t.samples == 4 {
+                    if view.view_type != WireImageViewType::Tex2D {
+                        return Err(format!("4x MSAA image view {id} must be Tex2D"));
+                    }
+                    return Ok(ImageDescSource {
+                        va: t.gpu_va(),
+                        width: t.width,
+                        height: t.height,
+                        pitch_bytes: 0,
+                        format,
+                        view_type: ImageViewType::Tex2DMsaa,
+                        base_level: 0,
+                        last_level: 0,
+                        mip_levels: 1,
+                        array_layers: 1,
+                        base_array_layer: 0,
+                        byte_size: Some(t.logical_bytes),
+                        allow_storage: false,
+                        sw_mode: SW_MODE_64KB_2D,
+                        samples: 4,
+                    });
+                }
+                let allow_storage = matches!(
+                    kind,
+                    DirectImageKind::Color { .. } | DirectImageKind::StorageOnly { .. }
+                );
                 let (va, view_type, array_layers, base_array_layer, slice_bytes) =
                     resolve_view_array_slice(
                         t.gpu_va(),
@@ -1551,6 +1596,7 @@ mod hw {
                     byte_size: Some(slice_bytes),
                     allow_storage,
                     sw_mode,
+                    samples: t.samples,
                 });
             }
             let t = targets
@@ -1560,6 +1606,25 @@ mod hw {
                 .kind
                 .desc_format()
                 .ok_or_else(|| format!("image {id} cannot be bound as sampled/storage image"))?;
+            if t.samples == 4 {
+                return Ok(ImageDescSource {
+                    va: t.gpu_va(),
+                    width: t.width,
+                    height: t.height,
+                    pitch_bytes: 0,
+                    format,
+                    view_type: ImageViewType::Tex2DMsaa,
+                    base_level: 0,
+                    last_level: 0,
+                    mip_levels: 1,
+                    array_layers: 1,
+                    base_array_layer: 0,
+                    byte_size: Some(t.logical_bytes),
+                    allow_storage: false,
+                    sw_mode: SW_MODE_64KB_2D,
+                    samples: 4,
+                });
+            }
             let allow_storage = matches!(
                 t.kind,
                 DirectImageKind::Color { .. } | DirectImageKind::StorageOnly { .. }
@@ -1589,6 +1654,7 @@ mod hw {
                 byte_size: Some(t.logical_bytes),
                 allow_storage,
                 sw_mode,
+                samples: t.samples,
             })
         }
 
@@ -1662,6 +1728,39 @@ mod hw {
             }
             Ok(())
         }
+
+        fn ensure_resolve_kernel(
+            &mut self,
+        ) -> Result<(u64, Abi, u32, [u32; 3], u32, u32), String> {
+            if self.resolve_kernel.is_none() {
+                let spv = build_msaa4x_resolve_compute_spv();
+                let func = compile_spirv_to_gir(&spv)?;
+                let bin = compile_rdna4(&func)
+                    .map_err(|e| format!("RDNA4 resolve compute compiler error: {e:?}"))?;
+                let (code_bo, code_va) = self.alloc_exec_code(&bin.code)?;
+                self.resolve_kernel = Some(DirectComputePipeline {
+                    _code_bo: code_bo,
+                    code_va,
+                    abi: bin.abi,
+                    vgprs: bin.vgprs.max(1),
+                    local_size: bin.local_size,
+                    lds_bytes: bin.lds_bytes,
+                    scratch_dwords: bin.scratch_dwords,
+                });
+            }
+            let p = self
+                .resolve_kernel
+                .as_ref()
+                .expect("resolve_kernel initialized");
+            Ok((
+                p.code_va,
+                p.abi.clone(),
+                p.vgprs,
+                p.local_size,
+                p.lds_bytes,
+                p.scratch_dwords,
+            ))
+        }
     }
 
     fn compile_spirv_to_gir(spirv: &[u8]) -> Result<atrium_gir::Function, String> {
@@ -1684,6 +1783,7 @@ mod hw {
     struct ActiveRenderPass {
         color_ids: Vec<ResourceId>,
         depth_id: Option<ResourceId>,
+        sample_count: u8,
         clear_f32: [f32; 4],
         depth_clear: f32,
         preserve: bool,
@@ -1753,6 +1853,7 @@ mod hw {
                 accel_structs: HashMap::new(),
                 rt_pipelines: HashMap::new(),
                 query_pools: HashMap::new(),
+                resolve_kernel: None,
                 rings_bo: None,
                 scratch_bo: None,
                 push_bo: None,
@@ -1785,7 +1886,12 @@ mod hw {
                     .targets
                     .get_mut(&plan.target_id)
                     .ok_or("missing native target")?;
-                if !is_fast_graphics_target(target.kind, target.pitch_bytes, COLOR_PITCH) {
+                if !is_fast_graphics_target(
+                    target.kind,
+                    target.pitch_bytes,
+                    COLOR_PITCH,
+                    target.samples,
+                ) {
                     return Err("fast graphics path requires Rgba8Unorm COLOR_PITCH target".into());
                 }
                 let mut clear_row = vec![0u8; plan.width as usize * 4];
@@ -1951,12 +2057,25 @@ mod hw {
             }
             if rp.rp_builder.is_none() {
                 let rings_va = st.ensure_rings_bo()?;
+                let pass_samples = if rp.sample_count == 0 {
+                    1
+                } else {
+                    rp.sample_count
+                };
                 let mut color_atts = Vec::with_capacity(rp.color_ids.len());
                 for &cid in &rp.color_ids {
                     let t = st
                         .targets
                         .get(&cid)
                         .ok_or_else(|| format!("unknown color attachment {}", cid.raw()))?;
+                    if t.samples != pass_samples {
+                        return Err(format!(
+                            "color attachment {} sample count {} != render pass {}",
+                            cid.raw(),
+                            t.samples,
+                            pass_samples
+                        ));
+                    }
                     let fmt = match t.kind {
                         DirectImageKind::Color { cb_format, .. } => cb_format,
                         _ => {
@@ -1972,6 +2091,7 @@ mod hw {
                         height: t.height,
                         pitch_bytes: t.pitch_bytes,
                         format: fmt,
+                        sample_count: t.samples,
                     });
                 }
                 let depth_att = if let Some(did) = rp.depth_id {
@@ -1979,6 +2099,14 @@ mod hw {
                         .targets
                         .get(&did)
                         .ok_or_else(|| format!("unknown depth attachment {}", did.raw()))?;
+                    if t.samples != pass_samples {
+                        return Err(format!(
+                            "depth attachment {} sample count {} != render pass {}",
+                            did.raw(),
+                            t.samples,
+                            pass_samples
+                        ));
+                    }
                     let fmt = t
                         .kind
                         .depth_format()
@@ -1992,6 +2120,7 @@ mod hw {
                         width: t.width,
                         height: t.height,
                         format: fmt,
+                        sample_count: t.samples,
                     })
                 } else {
                     None
@@ -2005,6 +2134,7 @@ mod hw {
                         height: rp.height,
                         color_attachments: color_atts,
                         depth_stencil: depth_att,
+                        sample_count: pass_samples,
                     })
                     .map_err(|e| format!("begin_render_pass failed: {e}"))?;
                 builder
@@ -2175,6 +2305,17 @@ mod hw {
             let ps_sgprs = build_ps_user_sgprs(&ps_abi, &bound_desc.buffers, ps_desc_va, push_va)?;
 
             rp.dyn_state.apply_to(&mut gfx_state);
+            let pass_samples = if rp.sample_count == 0 {
+                1
+            } else {
+                rp.sample_count
+            };
+            if gfx_state.sample_count != pass_samples {
+                return Err(format!(
+                    "pipeline sample_count {} != render pass sample_count {pass_samples}",
+                    gfx_state.sample_count
+                ));
+            }
             gfx_state.vs_user_sgprs = vs_sgprs;
             gfx_state.ps_user_sgprs = ps_sgprs;
             let base_vtx_off = gfx_state.vs_base_vertex_sgpr_offset;
@@ -2316,7 +2457,7 @@ mod hw {
                         }
                         flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
                         let parsed = parse_begin_render_pass(body)?;
-                        let (color_ids, width, height) = if parsed.target_image_id != 0 {
+                        let (color_ids, sample_count, width, height) = if parsed.target_image_id != 0 {
                             let tid = ResourceId(parsed.target_image_id);
                             let t = st
                                 .targets
@@ -2337,9 +2478,9 @@ mod hw {
                                     );
                                 }
                             }
-                            (vec![tid], t.width, t.height)
+                            (vec![tid], t.samples, t.width, t.height)
                         } else if let Some((_, _, w, h)) = parsed.area {
-                            (Vec::new(), w, h)
+                            (Vec::new(), 0, w, h)
                         } else {
                             return Err("BeginRenderPass has neither target image nor area".into());
                         };
@@ -2349,6 +2490,7 @@ mod hw {
                         active_rp = Some(ActiveRenderPass {
                             color_ids,
                             depth_id: None,
+                            sample_count,
                             clear_f32: parsed.clear_f32,
                             depth_clear: 1.0,
                             preserve: parsed.preserve,
@@ -2387,6 +2529,14 @@ mod hw {
                                     t.width, t.height, rp.width, rp.height
                                 ));
                             }
+                            if rp.sample_count == 0 {
+                                rp.sample_count = t.samples;
+                            } else if t.samples != rp.sample_count {
+                                return Err(format!(
+                                    "MRT color attachment {raw} sample count {} != render pass {}",
+                                    t.samples, rp.sample_count
+                                ));
+                            }
                             if rp.color_ids.len() >= 4 {
                                 return Err("total color attachments exceeds 4".into());
                             }
@@ -2417,6 +2567,14 @@ mod hw {
                             return Err(format!(
                                 "depth attachment {} ({}x{}) smaller than render pass ({}x{})",
                                 cmd.image_id, t.width, t.height, rp.width, rp.height
+                            ));
+                        }
+                        if rp.sample_count == 0 {
+                            rp.sample_count = t.samples;
+                        } else if t.samples != rp.sample_count {
+                            return Err(format!(
+                                "depth attachment {} sample count {} != render pass {}",
+                                cmd.image_id, t.samples, rp.sample_count
                             ));
                         }
                         rp.depth_id = Some(did);
@@ -3294,6 +3452,12 @@ mod hw {
                                 .targets
                                 .get(&img)
                                 .ok_or_else(|| format!("CopyBufToImg unknown image {img_id}"))?;
+                            if t.samples != 1 {
+                                return Err(format!(
+                                    "CopyBufToImg target {img_id} must be single-sampled (got {}x)",
+                                    t.samples
+                                ));
+                            }
                             (t.kind.bytes_per_pixel(), t.mip_levels, t.array_layers, t.layout.clone())
                         };
                         for r in &regions {
@@ -3377,6 +3541,12 @@ mod hw {
                                 .targets
                                 .get(&img)
                                 .ok_or_else(|| format!("CopyImgToBuf unknown image {img_id}"))?;
+                            if t.samples != 1 {
+                                return Err(format!(
+                                    "CopyImgToBuf source {img_id} must be single-sampled (got {}x)",
+                                    t.samples
+                                ));
+                            }
                             (t.kind.bytes_per_pixel(), t.mip_levels, t.array_layers)
                         };
                         for r in &regions {
@@ -3461,10 +3631,22 @@ mod hw {
                         let dst_id = ResourceId(cmd.dst_image_id);
                         let (src_bpp, src_mips, src_layers, src_layout) = {
                             let t = st.targets.get(&src_id).ok_or("CopyImage unknown src image")?;
+                            if t.samples != 1 {
+                                return Err(format!(
+                                    "CopyImage src {} must be single-sampled (got {}x)",
+                                    cmd.src_image_id, t.samples
+                                ));
+                            }
                             (t.kind.bytes_per_pixel(), t.mip_levels, t.array_layers, t.layout.clone())
                         };
                         let (dst_bpp, dst_mips, dst_layers, dst_layout) = {
                             let t = st.targets.get(&dst_id).ok_or("CopyImage unknown dst image")?;
+                            if t.samples != 1 {
+                                return Err(format!(
+                                    "CopyImage dst {} must be single-sampled (got {}x)",
+                                    cmd.dst_image_id, t.samples
+                                ));
+                            }
                             (t.kind.bytes_per_pixel(), t.mip_levels, t.array_layers, t.layout.clone())
                         };
                         validate_copy_image_regions(
@@ -3515,6 +3697,12 @@ mod hw {
                         let dst_id = ResourceId(dst_id_raw);
                         let (src_kind, sbpp, src_mips, src_layers, src_layout) = {
                             let t = st.targets.get(&src_id).ok_or("Blit unknown src")?;
+                            if t.samples != 1 {
+                                return Err(format!(
+                                    "Blit src {src_id_raw} must be single-sampled (got {}x)",
+                                    t.samples
+                                ));
+                            }
                             (
                                 t.kind,
                                 t.kind.bytes_per_pixel() as usize,
@@ -3525,6 +3713,12 @@ mod hw {
                         };
                         let (dst_kind, dbpp, dst_mips, dst_layers, dst_layout) = {
                             let t = st.targets.get(&dst_id).ok_or("Blit unknown dst")?;
+                            if t.samples != 1 {
+                                return Err(format!(
+                                    "Blit dst {dst_id_raw} must be single-sampled (got {}x)",
+                                    t.samples
+                                ));
+                            }
                             (
                                 t.kind,
                                 t.kind.bytes_per_pixel() as usize,
@@ -3588,6 +3782,211 @@ mod hw {
                                 st.write_target_subresource_rect(
                                     dst_id, reg.dst_mip, dst_layer, dx0, dy0, dw, dh, 0, &dst_buf,
                                 )?;
+                            }
+                        }
+                    }
+                    FrameOp::ResolveImage => {
+                        if active_rp.is_some() {
+                            return Err("ResolveImage inside active render pass".into());
+                        }
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                        let cmd = ResolveImageCmd::from_bytes(body).map_err(|e| e.to_string())?;
+
+                        let src_target_id = if let Some(v) = st.image_views.get(&ResourceId(cmd.src_image_id)) {
+                            if v.view_type != WireImageViewType::Tex2D {
+                                return Err("ResolveImage src view must be Tex2D".into());
+                            }
+                            v.image_id
+                        } else {
+                            ResourceId(cmd.src_image_id)
+                        };
+                        let (dst_target_id, dst_mip, dst_layer, dst_view_fmt) =
+                            if let Some(v) = st.image_views.get(&ResourceId(cmd.dst_image_id)) {
+                                if v.view_type != WireImageViewType::Tex2D {
+                                    return Err("ResolveImage dst view must be Tex2D".into());
+                                }
+                                (v.image_id, v.base_mip_level, v.base_array_layer, v.format)
+                            } else {
+                                (ResourceId(cmd.dst_image_id), 0, 0, 0)
+                            };
+
+                        let src_desc = {
+                            let t = st
+                                .targets
+                                .get(&src_target_id)
+                                .ok_or_else(|| format!("ResolveImage unknown src {}", cmd.src_image_id))?;
+                            let fmt = t
+                                .kind
+                                .desc_format()
+                                .ok_or("ResolveImage src has no descriptor format")?;
+                            (
+                                t.kind,
+                                t.samples,
+                                t.width,
+                                t.height,
+                                ImageDescSource {
+                                    va: t.gpu_va(),
+                                    width: t.width,
+                                    height: t.height,
+                                    pitch_bytes: 0,
+                                    format: fmt,
+                                    view_type: ImageViewType::Tex2DMsaa,
+                                    base_level: 0,
+                                    last_level: 0,
+                                    mip_levels: 1,
+                                    array_layers: 1,
+                                    base_array_layer: 0,
+                                    byte_size: Some(t.logical_bytes),
+                                    allow_storage: false,
+                                    sw_mode: SW_MODE_64KB_2D,
+                                    samples: t.samples,
+                                },
+                            )
+                        };
+                        let dst_desc = {
+                            let t = st
+                                .targets
+                                .get(&dst_target_id)
+                                .ok_or_else(|| format!("ResolveImage unknown dst {}", cmd.dst_image_id))?;
+                            let dst_kind = if dst_view_fmt != 0 {
+                                vk_format_to_image_kind(dst_view_fmt)?
+                            } else {
+                                t.kind
+                            };
+                            if dst_kind.bytes_per_pixel() != t.kind.bytes_per_pixel() {
+                                return Err("ResolveImage dst view bpp mismatches backing image".into());
+                            }
+                            let fmt = dst_kind
+                                .desc_format()
+                                .ok_or("ResolveImage dst has no descriptor format")?;
+                            let (sub_off, sub_pitch, mip_w, mip_h) = image_subresource_offset(
+                                &t.layout,
+                                dst_mip,
+                                dst_layer,
+                                t.array_layers,
+                            )?;
+                            let byte_size = u64::from(sub_pitch)
+                                .checked_mul(u64::from(mip_h))
+                                .ok_or("ResolveImage dst byte size overflow")?;
+                            (
+                                dst_kind,
+                                t.samples,
+                                mip_w,
+                                mip_h,
+                                ImageDescSource {
+                                    va: t.gpu_va() + sub_off,
+                                    width: mip_w,
+                                    height: mip_h,
+                                    pitch_bytes: sub_pitch,
+                                    format: fmt,
+                                    view_type: ImageViewType::Tex2D,
+                                    base_level: 0,
+                                    last_level: 0,
+                                    mip_levels: 1,
+                                    array_layers: 1,
+                                    base_array_layer: 0,
+                                    byte_size: Some(byte_size),
+                                    allow_storage: matches!(
+                                        dst_kind,
+                                        DirectImageKind::Color { .. } | DirectImageKind::StorageOnly { .. }
+                                    ),
+                                    sw_mode: SW_MODE_LINEAR,
+                                    samples: t.samples,
+                                },
+                            )
+                        };
+                        validate_resolve_image_cmd(
+                            &cmd,
+                            src_desc.0,
+                            src_desc.1,
+                            src_desc.2,
+                            src_desc.3,
+                            dst_desc.0,
+                            dst_desc.1,
+                            dst_desc.2,
+                            dst_desc.3,
+                        )?;
+
+                        if !cmd.regions.is_empty() {
+                            let (code_va, abi, vgprs, local_size, lds_bytes, scratch_dwords) =
+                                st.ensure_resolve_kernel()?;
+                            let mut resolve_bound = BoundDescriptors::default();
+                            resolve_bound.images.insert((0, 0), (1, ImageUsage::Sampled));
+                            resolve_bound.images.insert((0, 1), (2, ImageUsage::Storage));
+                            let src_img_src = src_desc.4;
+                            let dst_img_src = dst_desc.4;
+                            let table = pack_full_descriptor_table_with_arrays(
+                                &abi,
+                                &resolve_bound,
+                                |img_key| match img_key {
+                                    1 => Ok(src_img_src.clone()),
+                                    2 => Ok(dst_img_src.clone()),
+                                    _ => Err("unexpected ResolveImage image key".into()),
+                                },
+                                |_| Err("unexpected ResolveImage sampler lookup".into()),
+                                |_| Err("unexpected ResolveImage AS lookup".into()),
+                                |_| Err("unexpected ResolveImage slab lookup".into()),
+                            )?;
+                            if desc_slot >= DESC_RING_SLOTS {
+                                flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                                desc_slot = 0;
+                            }
+                            let desc_table_va = st.write_desc_slot(desc_slot, &table)?;
+                            desc_slot += 1;
+                            let scratch = st.ensure_scratch(scratch_dwords)?;
+                            let empty_bufs = HashMap::new();
+
+                            for r in &cmd.regions {
+                                if push_slot >= PUSH_RING_SLOTS {
+                                    flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                                    push_slot = 0;
+                                }
+                                let mut resolve_push = [0u8; MAX_PUSH_BYTES];
+                                let words = [
+                                    r.src_x,
+                                    r.src_y,
+                                    r.dst_x,
+                                    r.dst_y,
+                                    i32::try_from(r.width).map_err(|_| "ResolveImage width exceeds i32")?,
+                                    i32::try_from(r.height).map_err(|_| "ResolveImage height exceeds i32")?,
+                                ];
+                                for (idx, w) in words.iter().enumerate() {
+                                    resolve_push[idx * 4..(idx + 1) * 4]
+                                        .copy_from_slice(&w.to_le_bytes());
+                                }
+                                let region_push_va = st.write_push_slot(push_slot, &resolve_push)?;
+                                push_slot += 1;
+                                push_dirty = true;
+                                last_push_va = None;
+
+                                let groups = [r.width.div_ceil(8), r.height.div_ceil(8), 1];
+                                validate_dispatch_groups(groups, "ResolveImage")?;
+                                let user_sgprs = build_compute_user_sgprs(
+                                    &abi,
+                                    &empty_bufs,
+                                    Some(desc_table_va),
+                                    Some(region_push_va),
+                                    groups,
+                                )?;
+                                emit_dispatch_at(
+                                    &mut comp_blob,
+                                    &Dispatch {
+                                        shader_va: code_va,
+                                        vgprs,
+                                        user_sgprs,
+                                        threads: local_size,
+                                        groups,
+                                        wave32: true,
+                                        lds_bytes,
+                                        scratch,
+                                    },
+                                    [0; 3],
+                                );
+                                comp_has_work = true;
+                            }
+                            if comp_has_work {
+                                comp_blob.cs_partial_flush();
+                                comp_blob.acquire_all();
                             }
                         }
                     }
@@ -4146,6 +4545,9 @@ mod hw {
                 | HandshakeResponse::CAPS_DESCRIPTOR_INDEXING
                 | HandshakeResponse::CAPS_GPU_QUERIES
                 | HandshakeResponse::CAPS_DRAW_INDIRECT_COUNT
+                | HandshakeResponse::CAPS_MSAA_4X
+                | HandshakeResponse::CAPS_TIMELINE_SEMAPHORE
+                | HandshakeResponse::CAPS_SHADER_I64_F16
         }
 
         fn max_frame_bytes(&self) -> u32 {
@@ -4241,14 +4643,16 @@ mod hw {
             }
             let footprint = compute_image_footprint(req)?;
             let kind = footprint.kind;
+            let samples = footprint.samples;
             let pitch_bytes = footprint.pitch_bytes;
             let layout = footprint.layout;
             let logical_bytes = layout.total_bytes;
             let alloc_sz = footprint.alloc_bytes;
-            let bo_alloc_sz = if matches!(kind, DirectImageKind::DepthStencil { .. }) {
+            let needs_64kb_align = matches!(kind, DirectImageKind::DepthStencil { .. }) || samples == 4;
+            let bo_alloc_sz = if needs_64kb_align {
                 alloc_sz
                     .checked_add(DB_ALIGN_BYTES)
-                    .ok_or("depth/stencil BO align overflow")?
+                    .ok_or("SW_64KB_2D BO align overflow")?
             } else {
                 alloc_sz
             };
@@ -4256,7 +4660,7 @@ mod hw {
                 .vm
                 .alloc(bo_alloc_sz, BO_VRAM | BO_CPU_ACCESS)
                 .map_err(|e| format!("image vm.alloc failed: {e}"))?;
-            let va_offset = if matches!(kind, DirectImageKind::DepthStencil { .. }) {
+            let va_offset = if needs_64kb_align {
                 let base = bo.gpu_va();
                 let aligned = align_up(base, DB_ALIGN_BYTES).ok_or("DB VA alignment overflow")?;
                 aligned - base
@@ -4271,9 +4675,12 @@ mod hw {
                 DirectImageKind::DepthStencil {
                     has_stencil: true, ..
                 } => {
-                    let s_bytes =
-                        DepthStencilFormat::sw_64kb_2d_stencil_bytes(req.width, req.height)
-                            .ok_or("stencil SW_64KB_2D size overflow")?;
+                    let s_bytes = DepthStencilFormat::sw_64kb_2d_msaa_stencil_bytes(
+                        req.width,
+                        req.height,
+                        samples,
+                    )
+                    .ok_or("stencil SW_64KB_2D size overflow")?;
                     if s_bytes > MAX_IMAGE_BYTES {
                         return Err(format!(
                             "stencil footprint {s_bytes} exceeds max {MAX_IMAGE_BYTES}"
@@ -4307,6 +4714,7 @@ mod hw {
                     va_offset,
                     width: req.width,
                     height: req.height,
+                    samples,
                     mip_levels: req.mip_levels,
                     array_layers: req.array_layers,
                     kind,
@@ -4394,6 +4802,7 @@ mod hw {
                     depth: 1,
                     mip_levels: 1,
                     array_layers: 1,
+                    samples: 1,
                     usage: 0x10 | 0x02 | 0x01,
                 },
             )
@@ -4718,7 +5127,7 @@ mod hw {
                 commands,
                 |id| {
                     st.targets.get(&id).and_then(|t| {
-                        is_fast_graphics_target(t.kind, t.pitch_bytes, COLOR_PITCH)
+                        is_fast_graphics_target(t.kind, t.pitch_bytes, COLOR_PITCH, t.samples)
                             .then_some((t.width, t.height))
                     })
                 },
@@ -5153,6 +5562,7 @@ mod tests {
                     byte_size: None,
                     allow_storage: true,
                     sw_mode: atrium_rdna4_cmd::descriptors::SW_MODE_LINEAR,
+                    samples: 1,
                 })
             },
             |samp_id| {
@@ -5442,11 +5852,12 @@ mod tests {
         let d32 = vk_format_to_image_kind(126).unwrap();
         let rgba8 = vk_format_to_image_kind(37).unwrap();
         let bgra8 = vk_format_to_image_kind(44).unwrap();
-        assert!(!is_fast_graphics_target(d32, 128, 256));
-        assert!(!is_fast_graphics_target(d32, 256, 256));
-        assert!(!is_fast_graphics_target(bgra8, 256, 256));
-        assert!(!is_fast_graphics_target(rgba8, 512, 256));
-        assert!(is_fast_graphics_target(rgba8, 256, 256));
+        assert!(!is_fast_graphics_target(d32, 128, 256, 1));
+        assert!(!is_fast_graphics_target(d32, 256, 256, 1));
+        assert!(!is_fast_graphics_target(bgra8, 256, 256, 1));
+        assert!(!is_fast_graphics_target(rgba8, 512, 256, 1));
+        assert!(!is_fast_graphics_target(rgba8, 256, 256, 4));
+        assert!(is_fast_graphics_target(rgba8, 256, 256, 1));
     }
 
     #[test]
@@ -5817,6 +6228,7 @@ mod tests {
             depth: 1,
             mip_levels: 1,
             array_layers: 1,
+            samples: 1,
             usage: 0x20,
         })
         .unwrap();
@@ -5834,6 +6246,7 @@ mod tests {
             depth: 1,
             mip_levels: 1,
             array_layers: 1,
+            samples: 1,
             usage: 0x20,
         })
         .unwrap();
@@ -5850,6 +6263,7 @@ mod tests {
             depth: 1,
             mip_levels: 1,
             array_layers: 1,
+            samples: 1,
             usage: 0x20,
         })
         .unwrap();
@@ -5866,6 +6280,7 @@ mod tests {
             depth: 1,
             mip_levels: 1,
             array_layers: 1,
+            samples: 1,
             usage: 0x20,
         })
         .unwrap();
@@ -5921,6 +6336,7 @@ mod tests {
                     byte_size: Some(layout.total_bytes),
                     allow_storage: false,
                     sw_mode: SW_MODE_LINEAR,
+                    samples: 1,
                 })
             },
             |_| {
@@ -5966,6 +6382,7 @@ mod tests {
                     byte_size: Some(65_536),
                     allow_storage: false,
                     sw_mode: SW_MODE_64KB_2D,
+                    samples: 1,
                 })
             },
             |_| Err("unused".into()),
@@ -6247,6 +6664,7 @@ mod tests {
             base_array_layer: arr_base,
             byte_size: Some(arr_sz),
             sw_mode: atrium_rdna4_cmd::descriptors::SW_MODE_LINEAR,
+            samples: 1,
         })
         .unwrap();
         // SQ_IMG_RSRC_WORD4: DEPTH = layer_count - 1 = 2, BASE_ARRAY = 0
@@ -6276,6 +6694,7 @@ mod tests {
             base_array_layer: cube_base,
             byte_size: Some(cube_sz),
             sw_mode: atrium_rdna4_cmd::descriptors::SW_MODE_LINEAR,
+            samples: 1,
         })
         .unwrap();
         assert_eq!(desc_cube[4] & 0x3fff, 5);
@@ -6459,6 +6878,7 @@ mod tests {
                     byte_size: Some(4096),
                     allow_storage: false,
                     sw_mode: SW_MODE_LINEAR,
+                    samples: 1,
                 })
             },
             |_| Ok([0; 4]),
@@ -6897,5 +7317,341 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(dst_rgba, vec![150, 150, 60, 255]);
+    }
+
+    #[test]
+    fn wave7_msaa_4x_footprint_pipeline_and_resolve_kernel_compile() {
+        use super::super::direct_wave_a::{
+            build_graphics_pipeline_state, build_msaa4x_resolve_compute_spv,
+            compute_image_footprint, pack_full_descriptor_table_with_arrays,
+            validate_resolve_image_cmd, vk_format_to_image_kind, BoundDescriptors,
+            DirectImageKind, ImageDescSource,
+        };
+        use aqueduct_gpu::frame::{ResolveImageCmd, ResolveImageRegion};
+        use aqueduct_gpu::payloads::ImageCreatePayload;
+        use aqueduct_gpu::ResourceId;
+        use atrium_gir::build::build as gir_build;
+        use atrium_gir::passes::optimize as gir_optimize;
+        use atrium_rdna4_cmd::descriptors::{
+            ImageFormat, ImageUsage, ImageViewType, SW_MODE_64KB_2D, SW_MODE_LINEAR,
+        };
+        use atrium_rdna4_cmd::graphics::DepthStencilFormat;
+        use atrium_rdna4_compiler::{compile as compile_rdna4, Abi, Binary};
+        use atrium_spv_frontend::{translate_with_options, Options as SpvOptions};
+
+        // 1. 4x MSAA RGBA8 color + D32F depth SW_64KB_2D footprints.
+        let msaa_rgba = compute_image_footprint(&ImageCreatePayload {
+            image_id: ResourceId(1),
+            backing_region: ResourceId(1),
+            region_offset: 0,
+            format: 37,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            samples: 4,
+            usage: 0x10 | 0x04,
+        })
+        .unwrap();
+        assert_eq!(msaa_rgba.samples, 4);
+        assert_eq!(msaa_rgba.pitch_bytes, 0);
+        assert_eq!(msaa_rgba.layout.total_bytes, 65_536);
+
+        let msaa_d32 = compute_image_footprint(&ImageCreatePayload {
+            image_id: ResourceId(2),
+            backing_region: ResourceId(2),
+            region_offset: 0,
+            format: 126,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            samples: 4,
+            usage: 0x20,
+        })
+        .unwrap();
+        assert_eq!(msaa_d32.samples, 4);
+        assert_eq!(
+            msaa_d32.layout.total_bytes,
+            DepthStencilFormat::D32Sfloat
+                .sw_64kb_2d_msaa_z_bytes(64, 64, 4)
+                .unwrap()
+        );
+
+        // Multi-mip MSAA & 8x MSAA rejected.
+        assert!(compute_image_footprint(&ImageCreatePayload {
+            image_id: ResourceId(3),
+            backing_region: ResourceId(3),
+            region_offset: 0,
+            format: 37,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mip_levels: 2,
+            array_layers: 1,
+            samples: 4,
+            usage: 0x10,
+        })
+        .is_err());
+        assert!(compute_image_footprint(&ImageCreatePayload {
+            image_id: ResourceId(4),
+            backing_region: ResourceId(4),
+            region_offset: 0,
+            format: 37,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            samples: 8,
+            usage: 0x10,
+        })
+        .is_err());
+
+        // 2. Built-in 4x -> 1x resolve SPIR-V compiles cleanly through frontend -> GIR -> RDNA4.
+        let spv = build_msaa4x_resolve_compute_spv();
+        let module = translate_with_options(
+            &spv,
+            &SpvOptions {
+                native_subgroups: true,
+                builtin_blocks: true,
+                ..SpvOptions::default()
+            },
+        )
+        .unwrap();
+        let mut func = gir_build(&module, 0).unwrap();
+        gir_optimize(&mut func);
+        let bin = compile_rdna4(&func).unwrap();
+        assert!(!bin.code.is_empty());
+        assert!(bin.abi.push);
+        assert!(bin.abi.descriptor_table);
+
+        // Descriptor table packs Tex2DMsaa (0,0) + Tex2D Storage (0,1).
+        let mut bound = BoundDescriptors::default();
+        bound.images.insert((0, 0), (1, ImageUsage::Sampled));
+        bound.images.insert((0, 1), (2, ImageUsage::Storage));
+        let table = pack_full_descriptor_table_with_arrays(
+            &bin.abi,
+            &bound,
+            |k| match k {
+                1 => Ok(ImageDescSource {
+                    va: 0x2_0000_0000,
+                    width: 64,
+                    height: 64,
+                    pitch_bytes: 0,
+                    format: ImageFormat::Rgba8Unorm,
+                    view_type: ImageViewType::Tex2DMsaa,
+                    base_level: 0,
+                    last_level: 0,
+                    mip_levels: 1,
+                    array_layers: 1,
+                    base_array_layer: 0,
+                    byte_size: Some(65_536),
+                    allow_storage: false,
+                    sw_mode: SW_MODE_64KB_2D,
+                    samples: 4,
+                }),
+                2 => Ok(ImageDescSource {
+                    va: 0x3_0000_0000,
+                    width: 64,
+                    height: 64,
+                    pitch_bytes: 256,
+                    format: ImageFormat::Rgba8Unorm,
+                    view_type: ImageViewType::Tex2D,
+                    base_level: 0,
+                    last_level: 0,
+                    mip_levels: 1,
+                    array_layers: 1,
+                    base_array_layer: 0,
+                    byte_size: Some(16_384),
+                    allow_storage: true,
+                    sw_mode: SW_MODE_LINEAR,
+                    samples: 1,
+                }),
+                _ => unreachable!(),
+            },
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(table.len(), 64);
+
+        // 3. Graphics pipeline state accepts sample_count == 4 and rejects 2.
+        let dummy_bin = Binary {
+            code: vec![0xbf80_0000],
+            vgprs: 4,
+            sgprs: 8,
+            lds_bytes: 0,
+            scratch_dwords: 0,
+            local_size: [1, 1, 1],
+            abi: Abi::for_function(&func),
+            vs_params: vec![],
+            ps_inputs: vec![],
+            ps_input_ena: 0,
+            exports: vec![],
+            ps_primitive_id: false,
+            gs_prim_export: false,
+        };
+        let fs_dummy = atrium_gir::Function {
+            name: "fs".into(),
+            stage: atrium_gir::Stage::Fragment,
+            local_size: [1, 1, 1],
+            inputs: vec![],
+            outputs: vec![],
+            types: vec![],
+            privates: vec![],
+            buffers: vec![],
+            push_bytes: 0,
+            workgroup_bytes: 0,
+            descriptor_arrays: vec![],
+            body: atrium_gir::Region::default(),
+        };
+        let mut s4 = Tier2PipelineStateBlob::default();
+        s4.sample_count = 4;
+        let gps = build_graphics_pipeline_state(0x1000, 0x2000, &dummy_bin, &dummy_bin, &fs_dummy, &s4)
+            .unwrap();
+        assert_eq!(gps.sample_count, 4);
+        let mut s2 = Tier2PipelineStateBlob::default();
+        s2.sample_count = 2;
+        assert!(build_graphics_pipeline_state(0x1000, 0x2000, &dummy_bin, &dummy_bin, &fs_dummy, &s2).is_err());
+
+        // 4. ResolveImage validation rules.
+        let rgba8: DirectImageKind = vk_format_to_image_kind(37).unwrap();
+        let ok_cmd = ResolveImageCmd {
+            src_image_id: 1,
+            dst_image_id: 2,
+            regions: vec![ResolveImageRegion {
+                src_x: 0,
+                src_y: 0,
+                dst_x: 0,
+                dst_y: 0,
+                width: 64,
+                height: 64,
+                src_layer: 0,
+                dst_layer: 0,
+                layer_count: 1,
+            }],
+        };
+        assert!(validate_resolve_image_cmd(&ok_cmd, rgba8, 4, 64, 64, rgba8, 1, 64, 64).is_ok());
+        assert!(validate_resolve_image_cmd(&ok_cmd, rgba8, 1, 64, 64, rgba8, 1, 64, 64).is_err());
+        assert!(validate_resolve_image_cmd(&ok_cmd, rgba8, 4, 64, 64, rgba8, 4, 64, 64).is_err());
+        assert!(validate_resolve_image_cmd(&ok_cmd, rgba8, 4, 32, 64, rgba8, 1, 64, 64).is_err());
+
+        // 5. Combined Int64 + Int64Atomics + Float16 + StorageBuffer16BitAccess SPIR-V validates and compiles to RDNA4.
+        let l15_spv = {
+            use rspirv::binary::Assemble;
+            use rspirv::dr::{Builder, Operand};
+            use rspirv::spirv::{
+                AddressingModel, BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel,
+                FunctionControl, MemoryModel, MemorySemantics, Scope, StorageClass,
+            };
+            let mut b = Builder::new();
+            b.set_version(1, 3);
+            b.capability(Capability::Shader);
+            b.capability(Capability::Int64);
+            b.capability(Capability::Int64Atomics);
+            b.capability(Capability::Float16);
+            b.capability(Capability::StorageBuffer16BitAccess);
+            b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+            let void = b.type_void();
+            let u32_t = b.type_int(32, 0);
+            let u64_t = b.type_int(64, 0);
+            let f16_t = b.type_float(16, None);
+            let f32_t = b.type_float(32, None);
+            let uvec3 = b.type_vector(u32_t, 3);
+
+            let rarr_u64 = b.type_runtime_array(u64_t);
+            b.decorate(rarr_u64, Decoration::ArrayStride, [Operand::LiteralBit32(8)]);
+            let st_u64 = b.type_struct([rarr_u64]);
+            b.decorate(st_u64, Decoration::Block, []);
+            b.member_decorate(st_u64, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+            let p_st_u64 = b.type_pointer(None, StorageClass::StorageBuffer, st_u64);
+            let p_u64 = b.type_pointer(None, StorageClass::StorageBuffer, u64_t);
+            let ssbo_u64 = b.variable(p_st_u64, None, StorageClass::StorageBuffer, None);
+            b.decorate(ssbo_u64, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+            b.decorate(ssbo_u64, Decoration::Binding, [Operand::LiteralBit32(0)]);
+
+            let rarr_f16 = b.type_runtime_array(f16_t);
+            b.decorate(rarr_f16, Decoration::ArrayStride, [Operand::LiteralBit32(2)]);
+            let st_f16 = b.type_struct([rarr_f16]);
+            b.decorate(st_f16, Decoration::Block, []);
+            b.member_decorate(st_f16, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+            let p_st_f16 = b.type_pointer(None, StorageClass::StorageBuffer, st_f16);
+            let p_f16 = b.type_pointer(None, StorageClass::StorageBuffer, f16_t);
+            let ssbo_f16 = b.variable(p_st_f16, None, StorageClass::StorageBuffer, None);
+            b.decorate(ssbo_f16, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+            b.decorate(ssbo_f16, Decoration::Binding, [Operand::LiteralBit32(1)]);
+
+            let p_in = b.type_pointer(None, StorageClass::Input, uvec3);
+            let gid = b.variable(p_in, None, StorageClass::Input, None);
+            b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+
+            let c0 = b.constant_bit32(u32_t, 0);
+            let c1 = b.constant_bit32(u32_t, 1);
+            let c2 = b.constant_bit32(u32_t, 2);
+            let c_add64 = b.constant_bit64(u64_t, 0x10);
+            let c_hi64 = b.constant_bit64(u64_t, 5u64 << 32);
+            let c_100 = b.constant_bit64(u64_t, 100);
+            let c_7 = b.constant_bit64(u64_t, 7);
+            let c_scope = b.constant_bit32(u32_t, Scope::Device as u32);
+            let c_sem = b.constant_bit32(u32_t, MemorySemantics::empty().bits());
+            let cf2 = b.constant_bit32(f32_t, 2.0f32.to_bits());
+            let cf1 = b.constant_bit32(f32_t, 1.0f32.to_bits());
+
+            let fn_t = b.type_function(void, []);
+            let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+            b.begin_block(None).unwrap();
+            let g = b.load(uvec3, None, gid, None, []).unwrap();
+            let gx = b.composite_extract(u32_t, None, g, [0]).unwrap();
+            let gx64 = b.u_convert(u64_t, None, gx).unwrap();
+
+            let p_sum = b.access_chain(p_u64, None, ssbo_u64, [c0, c0]).unwrap();
+            let old_add = b.atomic_i_add(u64_t, None, p_sum, c_scope, c_sem, c_add64).unwrap();
+            let out_idx = b.i_add(u32_t, None, gx, c2).unwrap();
+            let p_trace = b.access_chain(p_u64, None, ssbo_u64, [c0, out_idx]).unwrap();
+            b.store(p_trace, old_add, None, []).unwrap();
+
+            let mul = b.i_mul(u64_t, None, gx64, c_100).unwrap();
+            let lo = b.i_add(u64_t, None, mul, c_7).unwrap();
+            let cand = b.bitwise_or(u64_t, None, c_hi64, lo).unwrap();
+            let p_max = b.access_chain(p_u64, None, ssbo_u64, [c0, c1]).unwrap();
+            let _ = b.atomic_u_max(u64_t, None, p_max, c_scope, c_sem, cand).unwrap();
+
+            let pf = b.access_chain(p_f16, None, ssbo_f16, [c0, gx]).unwrap();
+            let h = b.load(f16_t, None, pf, None, []).unwrap();
+            let f = b.f_convert(f32_t, None, h).unwrap();
+            let f2 = b.f_mul(f32_t, None, f, cf2).unwrap();
+            let f3 = b.f_add(f32_t, None, f2, cf1).unwrap();
+            let h_out = b.f_convert(f16_t, None, f3).unwrap();
+            b.store(pf, h_out, None, []).unwrap();
+
+            b.ret().unwrap();
+            b.end_function().unwrap();
+            b.entry_point(ExecutionModel::GLCompute, m, "main", [ssbo_u64, ssbo_f16, gid]);
+            b.execution_mode(m, ExecutionMode::LocalSize, [4u32, 1, 1]);
+            b.module().assemble().into_iter().flat_map(u32::to_le_bytes).collect::<Vec<u8>>()
+        };
+        let opts = crate::shader_validator::ValidatorOptions {
+            allow_shader_i64_f16: true,
+            ..crate::shader_validator::ValidatorOptions::default()
+        };
+        crate::shader_validator::validate_spirv_with_options(&l15_spv, &opts).unwrap();
+        let l15_mod = translate_with_options(
+            &l15_spv,
+            &SpvOptions {
+                native_subgroups: true,
+                builtin_blocks: true,
+                ..SpvOptions::default()
+            },
+        )
+        .unwrap();
+        let mut l15_gir = gir_build(&l15_mod, 0).unwrap();
+        gir_optimize(&mut l15_gir);
+        let l15_bin = compile_rdna4(&l15_gir).unwrap();
+        assert!(!l15_bin.code.is_empty());
     }
 }

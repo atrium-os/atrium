@@ -117,7 +117,8 @@ impl<'a> M<'a> {
         }
         let zero = |m: &mut Self, s: Scalar| {
             let v = m.f.new_value(Ty::S(s));
-            m.prelude.push(Node::Inst(Inst { result: Some(v), op: Op::Const(0) }));
+            let op = if s == Scalar::I64 { Op::ConstI64(0) } else { Op::Const(0) };
+            m.prelude.push(Node::Inst(Inst { result: Some(v), op }));
             v
         };
         let v = match ty {

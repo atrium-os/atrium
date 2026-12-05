@@ -112,6 +112,8 @@ pub enum Type {
     I64,
     /// Unsigned 64-bit integer.
     U64,
+    /// IEEE 754 binary16.
+    F16,
     /// IEEE 754 binary32.
     F32,
     /// IEEE 754 binary64. Rarely used; backends may reject.
@@ -209,6 +211,8 @@ pub enum ImageDimensionality {
     Dim2D,
     /// 2D texture array.
     Dim2DArray,
+    /// 2D multisample texture (`MS = 1`).
+    Dim2DMS,
     /// 3D texture.
     Dim3D,
     /// Cube map.
@@ -866,6 +870,8 @@ pub enum Op {
         coord: Value,
         /// Mip level (or 0).
         lod: Option<Value>,
+        /// Sample index for multisample (`MS = 1`) textures.
+        sample: Option<Value>,
     },
     /// Read a texel from a storage image (`OpImageRead`).
     /// Unfiltered, no sampler — the texel address is pure
@@ -1420,10 +1426,11 @@ impl Op {
                 out.push(d.id);
             }
 
-            ImageFetch { image, coord, lod } => {
+            ImageFetch { image, coord, lod, sample } => {
                 out.push(image.id);
                 out.push(coord.id);
                 if let Some(l) = lod { out.push(l.id); }
+                if let Some(s) = sample { out.push(s.id); }
             }
             ImageWrite { image, coord, texel } => {
                 out.push(image.id);
@@ -1538,6 +1545,8 @@ pub enum IntKind {
 /// Width for float constants and conversions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FloatKind {
+    /// 16-bit.
+    F16,
     /// 32-bit.
     F32,
     /// 64-bit.

@@ -390,7 +390,7 @@ fn image_sample_and_storage_interp() {
     f.body.push(Node::Inst(Inst { result: Some(xy), op: Op::Construct(vec![one_i, z]) }));
     f.body.push(Node::Inst(Inst {
         result: Some(loaded),
-        op: Op::ImageLoad { image: (0, 1), coord: xy, lod: None },
+        op: Op::ImageLoad { image: (0, 1), coord: xy, lod: None, sample: None },
     }));
     f.body.push(Node::Inst(Inst {
         result: None,

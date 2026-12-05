@@ -127,6 +127,12 @@ impl HandshakeResponse {
     pub const CAPS_GPU_QUERIES:           u64 = 1 << 17;
     /// Host supports indirect draw count commands (`DrawIndirectCount` / `DrawIndexedIndirectCount`).
     pub const CAPS_DRAW_INDIRECT_COUNT:   u64 = 1 << 18;
+    /// Host supports 4x MSAA images and `FrameOp::ResolveImage` (`VK_SAMPLE_COUNT_4_BIT`).
+    pub const CAPS_MSAA_4X:               u64 = 1 << 19;
+    /// Host supports timeline semaphores (`VK_KHR_timeline_semaphore`).
+    pub const CAPS_TIMELINE_SEMAPHORE:    u64 = 1 << 20;
+    /// Host supports 64-bit integer and 16-bit float shader operations (`shaderInt64`, `shaderFloat16`).
+    pub const CAPS_SHADER_I64_F16:        u64 = 1 << 21;
 }
 
 // ───── Memory regions ─────────────────────────────────────────────
@@ -183,8 +189,12 @@ pub struct MemoryDestroyPayload {
 
 // ───── Images ─────────────────────────────────────────────────────
 
+fn default_image_samples() -> u32 {
+    1
+}
+
 /// Client → server: create an image. ID pre-assigned; no response.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageCreatePayload {
     /// Client-assigned ID.
     pub image_id: ResourceId,
@@ -210,6 +220,9 @@ pub struct ImageCreatePayload {
     /// Image usage flags. Encoded as VkImageUsageFlags bitset for
     /// portability.
     pub usage: u32,
+    /// Sample count (`1` for single-sampled or `4` for 4x MSAA; default `1`).
+    #[serde(default = "default_image_samples")]
+    pub samples: u32,
 }
 
 /// Destroy an image.

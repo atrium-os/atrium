@@ -7,7 +7,7 @@
 //! - `ATRIUM_VK_ICD_SOCKET`: daemon UNIX socket path (default `/tmp/atrium-gpu.sock`)
 //!
 //! CLI:
-//! - `--only L1` or `--only L1,L3,L6` to run a subset of workloads `L1..L12`
+//! - `--only L1` or `--only L1,L3,L6` to run a subset of workloads `L1..L16`
 
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
@@ -18,8 +18,9 @@ use ash::vk;
 use rspirv::binary::Assemble;
 use rspirv::dr::{Builder, Operand};
 use rspirv::spirv::{
-    AddressingModel, BuiltIn, Capability, Decoration, Dim, ExecutionModel, FunctionControl,
-    ImageFormat, ImageOperands, LoopControl, MemoryModel, StorageClass,
+    AddressingModel, BuiltIn, Capability, Decoration, Dim, ExecutionMode, ExecutionModel,
+    FunctionControl, ImageFormat, ImageOperands, LoopControl, MemoryModel, MemorySemantics, Scope,
+    StorageClass,
 };
 
 fn assemble(b: Builder) -> Vec<u8> {
@@ -136,6 +137,7 @@ impl VkCtx {
             c"VK_KHR_ray_query".as_ptr(),
             c"VK_KHR_ray_tracing_pipeline".as_ptr(),
             c"VK_EXT_descriptor_indexing".as_ptr(),
+            c"VK_KHR_timeline_semaphore".as_ptr(),
         ]
         .to_vec();
 
@@ -151,12 +153,17 @@ impl VkCtx {
             .image_cube_array(true)
             .fragment_stores_and_atomics(true)
             .shader_storage_image_read_without_format(true)
-            .shader_storage_image_write_without_format(true);
+            .shader_storage_image_write_without_format(true)
+            .shader_int64(true);
         let mut v11_feats = vk::PhysicalDeviceVulkan11Features::default()
-            .shader_draw_parameters(true);
+            .shader_draw_parameters(true)
+            .storage_buffer16_bit_access(true);
         let mut v12_feats = vk::PhysicalDeviceVulkan12Features::default()
             .draw_indirect_count(true)
             .host_query_reset(true)
+            .timeline_semaphore(true)
+            .shader_buffer_int64_atomics(true)
+            .shader_float16(true)
             .descriptor_indexing(true)
             .shader_uniform_buffer_array_non_uniform_indexing(true)
             .shader_sampled_image_array_non_uniform_indexing(true)
@@ -288,12 +295,13 @@ impl VkCtx {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn alloc_image_2d(
+    fn alloc_image_2d_sampled(
         &self,
         width: u32,
         height: u32,
         mip_levels: u32,
         array_layers: u32,
+        samples: vk::SampleCountFlags,
         format: vk::Format,
         usage: vk::ImageUsageFlags,
         flags: vk::ImageCreateFlags,
@@ -311,7 +319,7 @@ impl VkCtx {
             })
             .mip_levels(mip_levels)
             .array_layers(array_layers)
-            .samples(vk::SampleCountFlags::TYPE_1)
+            .samples(samples)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage);
         let img = unsafe { self.device.create_image(&info, None) }
@@ -338,6 +346,33 @@ impl VkCtx {
         let view = unsafe { self.device.create_image_view(&v_info, None) }
             .map_err(|e| format!("create_image_view({view_type:?}): {e:?}"))?;
         Ok((img, mem, view))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_image_2d(
+        &self,
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        array_layers: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        flags: vk::ImageCreateFlags,
+        view_type: vk::ImageViewType,
+        aspect: vk::ImageAspectFlags,
+    ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), String> {
+        self.alloc_image_2d_sampled(
+            width,
+            height,
+            mip_levels,
+            array_layers,
+            vk::SampleCountFlags::TYPE_1,
+            format,
+            usage,
+            flags,
+            view_type,
+            aspect,
+        )
     }
 
     fn create_shader(&self, spv: &[u8]) -> Result<vk::ShaderModule, String> {
@@ -5202,6 +5237,1124 @@ fn run_l12(ctx: &VkCtx) -> Result<(), String> {
     Ok(())
 }
 
+// ── L13: 4× MSAA + Depth + Dynamic Rendering Auto-Resolve + ResolveImage2 ───
+
+fn run_l13(ctx: &VkCtx) -> Result<(), String> {
+    const W: u32 = 64;
+    const H: u32 = 64;
+
+    let (msaa_img, msaa_mem, msaa_view) = ctx.alloc_image_2d_sampled(
+        W,
+        H,
+        1,
+        1,
+        vk::SampleCountFlags::TYPE_4,
+        vk::Format::R8G8B8A8_UNORM,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+        vk::ImageCreateFlags::empty(),
+        vk::ImageViewType::TYPE_2D,
+        vk::ImageAspectFlags::COLOR,
+    )?;
+    let (depth_img, depth_mem, depth_view) = ctx.alloc_image_2d_sampled(
+        W,
+        H,
+        1,
+        1,
+        vk::SampleCountFlags::TYPE_4,
+        vk::Format::D32_SFLOAT,
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        vk::ImageCreateFlags::empty(),
+        vk::ImageViewType::TYPE_2D,
+        vk::ImageAspectFlags::DEPTH,
+    )?;
+    let (auto_img, auto_mem, auto_view) = ctx.alloc_image_2d(
+        W,
+        H,
+        1,
+        1,
+        vk::Format::R8G8B8A8_UNORM,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST,
+        vk::ImageCreateFlags::empty(),
+        vk::ImageViewType::TYPE_2D,
+        vk::ImageAspectFlags::COLOR,
+    )?;
+    let (exp_img, exp_mem, exp_view) = ctx.alloc_image_2d(
+        W,
+        H,
+        1,
+        1,
+        vk::Format::R8G8B8A8_UNORM,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST,
+        vk::ImageCreateFlags::empty(),
+        vk::ImageViewType::TYPE_2D,
+        vk::ImageAspectFlags::COLOR,
+    )?;
+
+    // Diagonal triangle spanning (-1,-1), (1,-1), (-1,1) -> upper-left interior red,
+    // lower-right exterior black, diagonal pixels resolved with partial coverage.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct PosColVtx {
+        pos: [f32; 3],
+        col: [f32; 4],
+    }
+    let verts = [
+        PosColVtx { pos: [-1.0, -1.0, 0.5], col: [1.0, 0.0, 0.0, 1.0] },
+        PosColVtx { pos: [ 1.0, -1.0, 0.5], col: [1.0, 0.0, 0.0, 1.0] },
+        PosColVtx { pos: [-1.0,  1.0, 0.5], col: [1.0, 0.0, 0.0, 1.0] },
+    ];
+    let vbytes: &[u8] = unsafe {
+        std::slice::from_raw_parts(
+            verts.as_ptr() as *const u8,
+            std::mem::size_of_val(&verts),
+        )
+    };
+    let (vb, vmem) = ctx.alloc_buffer(vbytes.len() as u64, vk::BufferUsageFlags::VERTEX_BUFFER)?;
+    ctx.upload_buffer(vmem, vbytes)?;
+
+    let vs_mod = ctx.create_shader(&spv_pos_col_vs())?;
+    let fs_mod = ctx.create_shader(&spv_col_fs())?;
+    let g_pl = unsafe {
+        ctx.device
+            .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None)
+    }
+    .map_err(|e| format!("L13 create_pipeline_layout: {e:?}"))?;
+
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vs_mod)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(fs_mod)
+            .name(c"main"),
+    ];
+    let v_bind = [vk::VertexInputBindingDescription::default()
+        .binding(0)
+        .stride(28)
+        .input_rate(vk::VertexInputRate::VERTEX)];
+    let v_attr = [
+        vk::VertexInputAttributeDescription::default()
+            .location(0)
+            .binding(0)
+            .format(vk::Format::R32G32B32_SFLOAT)
+            .offset(0),
+        vk::VertexInputAttributeDescription::default()
+            .location(1)
+            .binding(0)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(12),
+    ];
+    let vi = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&v_bind)
+        .vertex_attribute_descriptions(&v_attr);
+    let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let vp_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let rs = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .line_width(1.0);
+    let ms = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_4);
+    let ds = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(true)
+        .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
+    let cb_att = [vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let cb_state = vk::PipelineColorBlendStateCreateInfo::default().attachments(&cb_att);
+    let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dyn_info = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+    let color_fmts = [vk::Format::R8G8B8A8_UNORM];
+    let mut rend_ci = vk::PipelineRenderingCreateInfo::default()
+        .color_attachment_formats(&color_fmts)
+        .depth_attachment_format(vk::Format::D32_SFLOAT);
+    let gpci = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vi)
+        .input_assembly_state(&ia)
+        .viewport_state(&vp_state)
+        .rasterization_state(&rs)
+        .multisample_state(&ms)
+        .depth_stencil_state(&ds)
+        .color_blend_state(&cb_state)
+        .dynamic_state(&dyn_info)
+        .layout(g_pl)
+        .push_next(&mut rend_ci);
+    let g_pipe = unsafe {
+        ctx.device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &[gpci], None)
+    }
+    .map_err(|e| format!("L13 create_graphics_pipelines: {e:?}"))?[0];
+
+    ctx.record_and_submit(|cb| {
+        let ca = [vk::RenderingAttachmentInfo::default()
+            .image_view(msaa_view)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .resolve_mode(vk::ResolveModeFlags::AVERAGE)
+            .resolve_image_view(auto_view)
+            .resolve_image_layout(vk::ImageLayout::GENERAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue {
+                color: vk::ClearColorValue {
+                    float32: [0.0, 0.0, 0.0, 1.0],
+                },
+            })];
+        let da = vk::RenderingAttachmentInfo::default()
+            .image_view(depth_view)
+            .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .clear_value(vk::ClearValue {
+                depth_stencil: vk::ClearDepthStencilValue {
+                    depth: 1.0,
+                    stencil: 0,
+                },
+            });
+        let rinfo = vk::RenderingInfo::default()
+            .render_area(vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D {
+                    width: W,
+                    height: H,
+                },
+            })
+            .layer_count(1)
+            .color_attachments(&ca)
+            .depth_attachment(&da);
+        let vp = [vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: W as f32,
+            height: H as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }];
+        let sc = [vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D {
+                width: W,
+                height: H,
+            },
+        }];
+        let exp_reg = [vk::ImageResolve2::default()
+            .src_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .dst_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .extent(vk::Extent3D {
+                width: W,
+                height: H,
+                depth: 1,
+            })];
+        let exp_info = vk::ResolveImageInfo2::default()
+            .src_image(msaa_img)
+            .src_image_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+            .dst_image(exp_img)
+            .dst_image_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .regions(&exp_reg);
+        unsafe {
+            ctx.device.cmd_begin_rendering(cb, &rinfo);
+            ctx.device
+                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, g_pipe);
+            ctx.device.cmd_set_viewport(cb, 0, &vp);
+            ctx.device.cmd_set_scissor(cb, 0, &sc);
+            ctx.device.cmd_bind_vertex_buffers(cb, 0, &[vb], &[0]);
+            ctx.device.cmd_draw(cb, 3, 1, 0, 0);
+            ctx.device.cmd_end_rendering(cb);
+            ctx.device.cmd_resolve_image2(cb, &exp_info);
+        }
+    })?;
+
+    let auto_px = ctx.copy_img_to_buf(
+        auto_img,
+        W,
+        H,
+        vk::ImageAspectFlags::COLOR,
+        u64::from(W * H * 4),
+    )?;
+    let exp_px = ctx.copy_img_to_buf(
+        exp_img,
+        W,
+        H,
+        vk::ImageAspectFlags::COLOR,
+        u64::from(W * H * 4),
+    )?;
+    let px_at = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * W + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let interior = px_at(&auto_px, 4, 4);
+    let exterior = px_at(&auto_px, 59, 59);
+    if interior != [255, 0, 0, 255] {
+        return Err(format!("L13 interior expected [255,0,0,255], got {interior:?}"));
+    }
+    if exterior != [0, 0, 0, 255] {
+        return Err(format!("L13 exterior expected [0,0,0,255], got {exterior:?}"));
+    }
+    let has_partial = auto_px
+        .chunks_exact(4)
+        .any(|p| p[0] > 0 && p[0] < 255);
+    if !has_partial {
+        return Err("L13 expected partial MSAA coverage (0 < R < 255) on diagonal boundary".into());
+    }
+    if auto_px != exp_px {
+        return Err("L13 auto-resolve and explicit vkCmdResolveImage2 outputs differ".into());
+    }
+
+    unsafe {
+        ctx.device.destroy_pipeline(g_pipe, None);
+        ctx.device.destroy_pipeline_layout(g_pl, None);
+        ctx.device.destroy_shader_module(vs_mod, None);
+        ctx.device.destroy_shader_module(fs_mod, None);
+        ctx.device.destroy_buffer(vb, None);
+        ctx.device.free_memory(vmem, None);
+        for (i, m, v) in [
+            (msaa_img, msaa_mem, msaa_view),
+            (depth_img, depth_mem, depth_view),
+            (auto_img, auto_mem, auto_view),
+            (exp_img, exp_mem, exp_view),
+        ] {
+            ctx.device.destroy_image_view(v, None);
+            ctx.device.destroy_image(i, None);
+            ctx.device.free_memory(m, None);
+        }
+    }
+    Ok(())
+}
+
+// ── L14: Cross-Thread Vulkan 1.2 Timeline Semaphores (`vkQueueSubmit2`) ────
+
+fn spv_l14_write_const(val: u32) -> Vec<u8> {
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let u32_t = b.type_int(32, 0);
+    let uvec3 = b.type_vector(u32_t, 3);
+    let rarr = b.type_runtime_array(u32_t);
+    b.decorate(rarr, Decoration::ArrayStride, [Operand::LiteralBit32(4)]);
+    let st = b.type_struct([rarr]);
+    b.decorate(st, Decoration::Block, []);
+    b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_st = b.type_pointer(None, StorageClass::StorageBuffer, st);
+    let p_u32 = b.type_pointer(None, StorageClass::StorageBuffer, u32_t);
+    let ssbo = b.variable(p_st, None, StorageClass::StorageBuffer, None);
+    b.decorate(ssbo, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(ssbo, Decoration::Binding, [Operand::LiteralBit32(0)]);
+
+    let p_in = b.type_pointer(None, StorageClass::Input, uvec3);
+    let gid = b.variable(p_in, None, StorageClass::Input, None);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+
+    let c0 = b.constant_bit32(u32_t, 0);
+    let cv = b.constant_bit32(u32_t, val);
+    let fn_t = b.type_function(void, []);
+    let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let ptr = b.access_chain(p_u32, None, ssbo, [c0, c0]).unwrap();
+    b.store(ptr, cv, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute, m, "main", [ssbo, gid]);
+    b.execution_mode(m, ExecutionMode::LocalSize, [1u32, 1, 1]);
+    assemble(b)
+}
+
+fn spv_l14_add_slot(delta: u32) -> Vec<u8> {
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let u32_t = b.type_int(32, 0);
+    let uvec3 = b.type_vector(u32_t, 3);
+    let rarr = b.type_runtime_array(u32_t);
+    b.decorate(rarr, Decoration::ArrayStride, [Operand::LiteralBit32(4)]);
+    let st = b.type_struct([rarr]);
+    b.decorate(st, Decoration::Block, []);
+    b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_st = b.type_pointer(None, StorageClass::StorageBuffer, st);
+    let p_u32 = b.type_pointer(None, StorageClass::StorageBuffer, u32_t);
+    let ssbo = b.variable(p_st, None, StorageClass::StorageBuffer, None);
+    b.decorate(ssbo, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(ssbo, Decoration::Binding, [Operand::LiteralBit32(0)]);
+
+    let p_in = b.type_pointer(None, StorageClass::Input, uvec3);
+    let gid = b.variable(p_in, None, StorageClass::Input, None);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+
+    let c0 = b.constant_bit32(u32_t, 0);
+    let c1 = b.constant_bit32(u32_t, 1);
+    let cdelta = b.constant_bit32(u32_t, delta);
+    let fn_t = b.type_function(void, []);
+    let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let p0 = b.access_chain(p_u32, None, ssbo, [c0, c0]).unwrap();
+    let p1 = b.access_chain(p_u32, None, ssbo, [c0, c1]).unwrap();
+    let x = b.load(u32_t, None, p0, None, []).unwrap();
+    let y = b.i_add(u32_t, None, x, cdelta).unwrap();
+    b.store(p1, y, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute, m, "main", [ssbo, gid]);
+    b.execution_mode(m, ExecutionMode::LocalSize, [1u32, 1, 1]);
+    assemble(b)
+}
+
+fn run_l14(ctx: &VkCtx) -> Result<(), String> {
+    let mut stci = vk::SemaphoreTypeCreateInfo::default()
+        .semaphore_type(vk::SemaphoreType::TIMELINE)
+        .initial_value(0);
+    let tsem = unsafe {
+        ctx.device
+            .create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut stci), None)
+    }
+    .map_err(|e| format!("L14 create_semaphore: {e:?}"))?;
+
+    let v0 = unsafe { ctx.device.get_semaphore_counter_value(tsem) }
+        .map_err(|e| format!("L14 get_semaphore_counter_value: {e:?}"))?;
+    if v0 != 0 {
+        return Err(format!("L14 expected initial counter 0, got {v0}"));
+    }
+    let timeout_res = unsafe {
+        ctx.device.wait_semaphores(
+            &vk::SemaphoreWaitInfo::default()
+                .semaphores(&[tsem])
+                .values(&[1]),
+            0,
+        )
+    };
+    if timeout_res != Err(vk::Result::TIMEOUT) {
+        return Err(format!("L14 expected VK_TIMEOUT for timeout=0, got {timeout_res:?}"));
+    }
+
+    let (ssbo, s_mem) = ctx.alloc_buffer(64, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+    ctx.upload_buffer(s_mem, &[0u8; 64])?;
+
+    let dsl = unsafe {
+        ctx.device.create_descriptor_set_layout(
+            &vk::DescriptorSetLayoutCreateInfo::default().bindings(&[
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            ]),
+            None,
+        )
+    }
+    .map_err(|e| format!("L14 create_dsl: {e:?}"))?;
+    let pl = unsafe {
+        ctx.device
+            .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[dsl]), None)
+    }
+    .map_err(|e| format!("L14 create_pl: {e:?}"))?;
+    let dp = unsafe {
+        ctx.device.create_descriptor_pool(
+            &vk::DescriptorPoolCreateInfo::default()
+                .max_sets(1)
+                .pool_sizes(&[vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::STORAGE_BUFFER,
+                    descriptor_count: 1,
+                }]),
+            None,
+        )
+    }
+    .map_err(|e| format!("L14 create_dp: {e:?}"))?;
+    let ds = unsafe {
+        ctx.device.allocate_descriptor_sets(
+            &vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(dp)
+                .set_layouts(&[dsl]),
+        )
+    }
+    .map_err(|e| format!("L14 alloc_ds: {e:?}"))?[0];
+    let dbi = [vk::DescriptorBufferInfo::default()
+        .buffer(ssbo)
+        .offset(0)
+        .range(64)];
+    unsafe {
+        ctx.device.update_descriptor_sets(
+            &[vk::WriteDescriptorSet::default()
+                .dst_set(ds)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&dbi)],
+            &[],
+        );
+    }
+
+    let m1 = ctx.create_shader(&spv_l14_write_const(0x1122_3344))?;
+    let m2 = ctx.create_shader(&spv_l14_add_slot(0x0011_0022))?;
+    let cp_infos = [
+        vk::ComputePipelineCreateInfo::default()
+            .stage(
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(m1)
+                    .name(c"main"),
+            )
+            .layout(pl),
+        vk::ComputePipelineCreateInfo::default()
+            .stage(
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(m2)
+                    .name(c"main"),
+            )
+            .layout(pl),
+    ];
+    let pipes = unsafe {
+        ctx.device
+            .create_compute_pipelines(vk::PipelineCache::null(), &cp_infos, None)
+    }
+    .map_err(|e| format!("L14 create_compute_pipelines: {e:?}"))?;
+
+    let cbs = unsafe {
+        ctx.device.allocate_command_buffers(
+            &vk::CommandBufferAllocateInfo::default()
+                .command_pool(ctx.cmd_pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(2),
+        )
+    }
+    .map_err(|e| format!("L14 allocate_command_buffers: {e:?}"))?;
+    for (i, pipe) in pipes.iter().copied().enumerate() {
+        unsafe {
+            ctx.device
+                .begin_command_buffer(cbs[i], &vk::CommandBufferBeginInfo::default())
+                .map_err(|e| format!("L14 begin cb{i}: {e:?}"))?;
+            ctx.device
+                .cmd_bind_pipeline(cbs[i], vk::PipelineBindPoint::COMPUTE, pipe);
+            ctx.device
+                .cmd_bind_descriptor_sets(cbs[i], vk::PipelineBindPoint::COMPUTE, pl, 0, &[ds], &[]);
+            ctx.device.cmd_dispatch(cbs[i], 1, 1, 1);
+            ctx.device
+                .end_command_buffer(cbs[i])
+                .map_err(|e| format!("L14 end cb{i}: {e:?}"))?;
+        }
+    }
+
+    let dev2 = ctx.device.clone();
+    let q2 = ctx.queue;
+    let cb1 = cbs[0];
+    let sem2 = tsem;
+    let worker = std::thread::spawn(move || -> Result<(), String> {
+        let w = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(sem2)
+            .value(1)
+            .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)];
+        let s = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(sem2)
+            .value(2)
+            .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)];
+        let c = [vk::CommandBufferSubmitInfo::default().command_buffer(cb1)];
+        let si = [vk::SubmitInfo2::default()
+            .wait_semaphore_infos(&w)
+            .command_buffer_infos(&c)
+            .signal_semaphore_infos(&s)];
+        unsafe { dev2.queue_submit2(q2, &si, vk::Fence::null()) }
+            .map_err(|e| format!("L14 worker queue_submit2: {e:?}"))
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    unsafe {
+        ctx.device
+            .signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(tsem).value(1))
+    }
+    .map_err(|e| format!("L14 signal 1: {e:?}"))?;
+    worker.join().map_err(|_| "L14 worker panicked".to_string())??;
+
+    unsafe {
+        ctx.device.queue_submit2(
+            ctx.queue,
+            &[vk::SubmitInfo2::default()
+                .wait_semaphore_infos(&[vk::SemaphoreSubmitInfo::default()
+                    .semaphore(tsem)
+                    .value(2)
+                    .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)])
+                .command_buffer_infos(&[vk::CommandBufferSubmitInfo::default().command_buffer(cbs[1])])
+                .signal_semaphore_infos(&[vk::SemaphoreSubmitInfo::default()
+                    .semaphore(tsem)
+                    .value(3)
+                    .stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)])],
+            vk::Fence::null(),
+        )
+    }
+    .map_err(|e| format!("L14 pass2 queue_submit2: {e:?}"))?;
+
+    unsafe {
+        ctx.device.wait_semaphores(
+            &vk::SemaphoreWaitInfo::default()
+                .semaphores(&[tsem])
+                .values(&[3]),
+            5_000_000_000,
+        )
+    }
+    .map_err(|e| format!("L14 wait 3: {e:?}"))?;
+
+    let v3 = unsafe { ctx.device.get_semaphore_counter_value(tsem) }
+        .map_err(|e| format!("L14 get counter 3: {e:?}"))?;
+    if v3 != 3 {
+        return Err(format!("L14 expected final counter 3, got {v3}"));
+    }
+    let raw = ctx.read_buffer(s_mem, 8)?;
+    let slot0 = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+    let slot1 = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+    if slot0 != 0x1122_3344 || slot1 != 0x1133_3366 {
+        return Err(format!("L14 expected [0x11223344, 0x11333366], got [{slot0:#x}, {slot1:#x}]"));
+    }
+
+    unsafe {
+        ctx.device.free_command_buffers(ctx.cmd_pool, &cbs);
+        ctx.device.destroy_semaphore(tsem, None);
+        for p in pipes {
+            ctx.device.destroy_pipeline(p, None);
+        }
+        ctx.device.destroy_shader_module(m1, None);
+        ctx.device.destroy_shader_module(m2, None);
+        ctx.device.destroy_descriptor_pool(dp, None);
+        ctx.device.destroy_pipeline_layout(pl, None);
+        ctx.device.destroy_descriptor_set_layout(dsl, None);
+        ctx.device.destroy_buffer(ssbo, None);
+        ctx.device.free_memory(s_mem, None);
+    }
+    Ok(())
+}
+
+// ── L15: Shader Int64 + shaderBufferInt64Atomics + Float16 16-bit Storage ────
+
+fn spv_l15_i64_atomics_and_f16() -> Vec<u8> {
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::Int64);
+    b.capability(Capability::Int64Atomics);
+    b.capability(Capability::Float16);
+    b.capability(Capability::StorageBuffer16BitAccess);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let u32_t = b.type_int(32, 0);
+    let u64_t = b.type_int(64, 0);
+    let f16_t = b.type_float(16, None);
+    let f32_t = b.type_float(32, None);
+    let uvec3 = b.type_vector(u32_t, 3);
+
+    // Binding 0: u64[] SSBO
+    let rarr_u64 = b.type_runtime_array(u64_t);
+    b.decorate(rarr_u64, Decoration::ArrayStride, [Operand::LiteralBit32(8)]);
+    let st_u64 = b.type_struct([rarr_u64]);
+    b.decorate(st_u64, Decoration::Block, []);
+    b.member_decorate(st_u64, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_st_u64 = b.type_pointer(None, StorageClass::StorageBuffer, st_u64);
+    let p_u64 = b.type_pointer(None, StorageClass::StorageBuffer, u64_t);
+    let ssbo_u64 = b.variable(p_st_u64, None, StorageClass::StorageBuffer, None);
+    b.decorate(ssbo_u64, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(ssbo_u64, Decoration::Binding, [Operand::LiteralBit32(0)]);
+
+    // Binding 1: f16[] SSBO
+    let rarr_f16 = b.type_runtime_array(f16_t);
+    b.decorate(rarr_f16, Decoration::ArrayStride, [Operand::LiteralBit32(2)]);
+    let st_f16 = b.type_struct([rarr_f16]);
+    b.decorate(st_f16, Decoration::Block, []);
+    b.member_decorate(st_f16, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_st_f16 = b.type_pointer(None, StorageClass::StorageBuffer, st_f16);
+    let p_f16 = b.type_pointer(None, StorageClass::StorageBuffer, f16_t);
+    let ssbo_f16 = b.variable(p_st_f16, None, StorageClass::StorageBuffer, None);
+    b.decorate(ssbo_f16, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(ssbo_f16, Decoration::Binding, [Operand::LiteralBit32(1)]);
+
+    let p_in = b.type_pointer(None, StorageClass::Input, uvec3);
+    let gid = b.variable(p_in, None, StorageClass::Input, None);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+
+    let c0 = b.constant_bit32(u32_t, 0);
+    let c1 = b.constant_bit32(u32_t, 1);
+    let c2 = b.constant_bit32(u32_t, 2);
+    let c_add64 = b.constant_bit64(u64_t, 0x10);
+    let c_hi64 = b.constant_bit64(u64_t, 5u64 << 32);
+    let c_100 = b.constant_bit64(u64_t, 100);
+    let c_7 = b.constant_bit64(u64_t, 7);
+    let c_scope = b.constant_bit32(u32_t, Scope::Device as u32);
+    let c_sem = b.constant_bit32(u32_t, MemorySemantics::empty().bits());
+    let cf2 = b.constant_bit32(f32_t, 2.0f32.to_bits());
+    let cf1 = b.constant_bit32(f32_t, 1.0f32.to_bits());
+
+    let fn_t = b.type_function(void, []);
+    let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let g = b.load(uvec3, None, gid, None, []).unwrap();
+    let gx = b.composite_extract(u32_t, None, g, [0]).unwrap();
+    let gx64 = b.u_convert(u64_t, None, gx).unwrap();
+
+    // 64-bit atomic add across 2^32 boundary into u64[0]
+    let p_sum = b.access_chain(p_u64, None, ssbo_u64, [c0, c0]).unwrap();
+    let old_add = b.atomic_i_add(u64_t, None, p_sum, c_scope, c_sem, c_add64).unwrap();
+    let out_idx = b.i_add(u32_t, None, gx, c2).unwrap();
+    let p_trace = b.access_chain(p_u64, None, ssbo_u64, [c0, out_idx]).unwrap();
+    b.store(p_trace, old_add, None, []).unwrap();
+
+    // 64-bit atomic UMax into u64[1]
+    let mul = b.i_mul(u64_t, None, gx64, c_100).unwrap();
+    let lo = b.i_add(u64_t, None, mul, c_7).unwrap();
+    let cand = b.bitwise_or(u64_t, None, c_hi64, lo).unwrap();
+    let p_max = b.access_chain(p_u64, None, ssbo_u64, [c0, c1]).unwrap();
+    let _ = b.atomic_u_max(u64_t, None, p_max, c_scope, c_sem, cand).unwrap();
+
+    // Float16 load -> f32 (* 2 + 1) -> f16 store at f16[gx]
+    let pf = b.access_chain(p_f16, None, ssbo_f16, [c0, gx]).unwrap();
+    let h = b.load(f16_t, None, pf, None, []).unwrap();
+    let f = b.f_convert(f32_t, None, h).unwrap();
+    let f2 = b.f_mul(f32_t, None, f, cf2).unwrap();
+    let f3 = b.f_add(f32_t, None, f2, cf1).unwrap();
+    let h_out = b.f_convert(f16_t, None, f3).unwrap();
+    b.store(pf, h_out, None, []).unwrap();
+
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute, m, "main", [ssbo_u64, ssbo_f16, gid]);
+    b.execution_mode(m, ExecutionMode::LocalSize, [4u32, 1, 1]);
+    assemble(b)
+}
+
+fn run_l15(ctx: &VkCtx) -> Result<(), String> {
+    let (u64_buf, u64_mem) = ctx.alloc_buffer(64, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+    let (f16_buf, f16_mem) = ctx.alloc_buffer(64, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+
+    let mut init_u64 = [0u64; 8];
+    init_u64[0] = 0x0000_0000_FFFF_FFF0u64;
+    init_u64[1] = 0x0000_0002_0000_0001u64;
+    let init_u64_bytes: Vec<u8> = init_u64.iter().flat_map(|v| v.to_le_bytes()).collect();
+    ctx.upload_buffer(u64_mem, &init_u64_bytes)?;
+
+    // IEEE 754 binary16: 1.5 (0x3E00), -2.0 (0xC000), 4.25 (0x4440), 0.5 (0x3800)
+    let init_f16 = [0x3E00u16, 0xC000u16, 0x4440u16, 0x3800u16];
+    let init_f16_bytes: Vec<u8> = init_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+    ctx.upload_buffer(f16_mem, &init_f16_bytes)?;
+
+    let dsl = unsafe {
+        ctx.device.create_descriptor_set_layout(
+            &vk::DescriptorSetLayoutCreateInfo::default().bindings(&[
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            ]),
+            None,
+        )
+    }
+    .map_err(|e| format!("L15 create_dsl: {e:?}"))?;
+    let pl = unsafe {
+        ctx.device
+            .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[dsl]), None)
+    }
+    .map_err(|e| format!("L15 create_pl: {e:?}"))?;
+    let dp = unsafe {
+        ctx.device.create_descriptor_pool(
+            &vk::DescriptorPoolCreateInfo::default()
+                .max_sets(1)
+                .pool_sizes(&[vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::STORAGE_BUFFER,
+                    descriptor_count: 2,
+                }]),
+            None,
+        )
+    }
+    .map_err(|e| format!("L15 create_dp: {e:?}"))?;
+    let ds = unsafe {
+        ctx.device.allocate_descriptor_sets(
+            &vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(dp)
+                .set_layouts(&[dsl]),
+        )
+    }
+    .map_err(|e| format!("L15 alloc_ds: {e:?}"))?[0];
+    let b0 = [vk::DescriptorBufferInfo::default()
+        .buffer(u64_buf)
+        .offset(0)
+        .range(64)];
+    let b1 = [vk::DescriptorBufferInfo::default()
+        .buffer(f16_buf)
+        .offset(0)
+        .range(64)];
+    unsafe {
+        ctx.device.update_descriptor_sets(
+            &[
+                vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&b0),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&b1),
+            ],
+            &[],
+        );
+    }
+
+    let cmod = ctx.create_shader(&spv_l15_i64_atomics_and_f16())?;
+    let cpipe = unsafe {
+        ctx.device.create_compute_pipelines(
+            vk::PipelineCache::null(),
+            &[vk::ComputePipelineCreateInfo::default()
+                .stage(
+                    vk::PipelineShaderStageCreateInfo::default()
+                        .stage(vk::ShaderStageFlags::COMPUTE)
+                        .module(cmod)
+                        .name(c"main"),
+                )
+                .layout(pl)],
+            None,
+        )
+    }
+    .map_err(|e| format!("L15 create_compute_pipelines: {e:?}"))?[0];
+
+    ctx.record_and_submit(|cb| unsafe {
+        ctx.device
+            .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, cpipe);
+        ctx.device
+            .cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, pl, 0, &[ds], &[]);
+        ctx.device.cmd_dispatch(cb, 1, 1, 1);
+    })?;
+
+    let out_u64_raw = ctx.read_buffer(u64_mem, 48)?;
+    let out_u64: Vec<u64> = out_u64_raw
+        .chunks_exact(8)
+        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    if out_u64[0] != 0x0000_0001_0000_0030u64 {
+        return Err(format!(
+            "L15 u64 atomic add crossing 2^32 expected 0x100000030, got {:#x}",
+            out_u64[0]
+        ));
+    }
+    if out_u64[1] != 0x0000_0005_0000_0133u64 {
+        return Err(format!(
+            "L15 u64 atomic max expected 0x500000133, got {:#x}",
+            out_u64[1]
+        ));
+    }
+    let out_f16_raw = ctx.read_buffer(f16_mem, 8)?;
+    let out_f16: Vec<u16> = out_f16_raw
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    // 1.5*2+1=4.0 (0x4400), -2.0*2+1=-3.0 (0xC200), 4.25*2+1=9.5 (0x48C0), 0.5*2+1=2.0 (0x4000)
+    if out_f16 != [0x4400, 0xC200, 0x48C0, 0x4000] {
+        return Err(format!(
+            "L15 f16 SSBO expected [0x4400, 0xc200, 0x48c0, 0x4000], got {out_f16:#x?}"
+        ));
+    }
+
+    unsafe {
+        ctx.device.destroy_pipeline(cpipe, None);
+        ctx.device.destroy_shader_module(cmod, None);
+        ctx.device.destroy_descriptor_pool(dp, None);
+        ctx.device.destroy_pipeline_layout(pl, None);
+        ctx.device.destroy_descriptor_set_layout(dsl, None);
+        for (b, m) in [(u64_buf, u64_mem), (f16_buf, f16_mem)] {
+            ctx.device.destroy_buffer(b, None);
+            ctx.device.free_memory(m, None);
+        }
+    }
+    Ok(())
+}
+
+// ── L16: Descriptor Update Templates (DESCRIPTOR_SET + PUSH_DESCRIPTORS_KHR) ──
+
+fn spv_l16_copy_add5() -> Vec<u8> {
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let u32_t = b.type_int(32, 0);
+    let uvec3 = b.type_vector(u32_t, 3);
+    let rarr = b.type_runtime_array(u32_t);
+    b.decorate(rarr, Decoration::ArrayStride, [Operand::LiteralBit32(4)]);
+    let st = b.type_struct([rarr]);
+    b.decorate(st, Decoration::Block, []);
+    b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_st = b.type_pointer(None, StorageClass::StorageBuffer, st);
+    let p_u32 = b.type_pointer(None, StorageClass::StorageBuffer, u32_t);
+
+    let src = b.variable(p_st, None, StorageClass::StorageBuffer, None);
+    b.decorate(src, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(src, Decoration::Binding, [Operand::LiteralBit32(0)]);
+    let dst = b.variable(p_st, None, StorageClass::StorageBuffer, None);
+    b.decorate(dst, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(dst, Decoration::Binding, [Operand::LiteralBit32(1)]);
+
+    let p_in = b.type_pointer(None, StorageClass::Input, uvec3);
+    let gid = b.variable(p_in, None, StorageClass::Input, None);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+
+    let c0 = b.constant_bit32(u32_t, 0);
+    let c5 = b.constant_bit32(u32_t, 5);
+    let fn_t = b.type_function(void, []);
+    let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let g = b.load(uvec3, None, gid, None, []).unwrap();
+    let gx = b.composite_extract(u32_t, None, g, [0]).unwrap();
+    let ps = b.access_chain(p_u32, None, src, [c0, gx]).unwrap();
+    let pd = b.access_chain(p_u32, None, dst, [c0, gx]).unwrap();
+    let v = b.load(u32_t, None, ps, None, []).unwrap();
+    let sum = b.i_add(u32_t, None, v, c5).unwrap();
+    b.store(pd, sum, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute, m, "main", [src, dst, gid]);
+    b.execution_mode(m, ExecutionMode::LocalSize, [4u32, 1, 1]);
+    assemble(b)
+}
+
+fn run_l16(ctx: &VkCtx) -> Result<(), String> {
+    let (src_buf, src_mem) = ctx.alloc_buffer(64, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+    let (dst_buf, dst_mem) = ctx.alloc_buffer(64, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+    let init_a: Vec<u8> = [10u32, 20, 30, 40].iter().flat_map(|v| v.to_le_bytes()).collect();
+    ctx.upload_buffer(src_mem, &init_a)?;
+    ctx.upload_buffer(dst_mem, &[0u8; 64])?;
+
+    let bindings = [
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE),
+    ];
+    let dsl_ds = unsafe {
+        ctx.device
+            .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None)
+    }
+    .map_err(|e| format!("L16 dsl_ds: {e:?}"))?;
+    let dsl_push = unsafe {
+        ctx.device.create_descriptor_set_layout(
+            &vk::DescriptorSetLayoutCreateInfo::default()
+                .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
+                .bindings(&bindings),
+            None,
+        )
+    }
+    .map_err(|e| format!("L16 dsl_push: {e:?}"))?;
+
+    let pl_ds = unsafe {
+        ctx.device.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default().set_layouts(&[dsl_ds]),
+            None,
+        )
+    }
+    .map_err(|e| format!("L16 pl_ds: {e:?}"))?;
+    let pl_push = unsafe {
+        ctx.device.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default().set_layouts(&[dsl_push]),
+            None,
+        )
+    }
+    .map_err(|e| format!("L16 pl_push: {e:?}"))?;
+
+    let dp = unsafe {
+        ctx.device.create_descriptor_pool(
+            &vk::DescriptorPoolCreateInfo::default()
+                .max_sets(1)
+                .pool_sizes(&[vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::STORAGE_BUFFER,
+                    descriptor_count: 2,
+                }]),
+            None,
+        )
+    }
+    .map_err(|e| format!("L16 dp: {e:?}"))?;
+    let ds = unsafe {
+        ctx.device.allocate_descriptor_sets(
+            &vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(dp)
+                .set_layouts(&[dsl_ds]),
+        )
+    }
+    .map_err(|e| format!("L16 ds: {e:?}"))?[0];
+
+    #[repr(C)]
+    struct TemplateData {
+        src: vk::DescriptorBufferInfo,
+        dst: vk::DescriptorBufferInfo,
+    }
+    let entries = [
+        vk::DescriptorUpdateTemplateEntry::default()
+            .dst_binding(0)
+            .descriptor_count(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .offset(0)
+            .stride(24),
+        vk::DescriptorUpdateTemplateEntry::default()
+            .dst_binding(1)
+            .descriptor_count(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .offset(std::mem::size_of::<vk::DescriptorBufferInfo>())
+            .stride(24),
+    ];
+    let tmpl_ds = unsafe {
+        ctx.device.create_descriptor_update_template(
+            &vk::DescriptorUpdateTemplateCreateInfo::default()
+                .descriptor_update_entries(&entries)
+                .template_type(vk::DescriptorUpdateTemplateType::DESCRIPTOR_SET)
+                .descriptor_set_layout(dsl_ds),
+            None,
+        )
+    }
+    .map_err(|e| format!("L16 tmpl_ds: {e:?}"))?;
+    let tmpl_push = unsafe {
+        ctx.device.create_descriptor_update_template(
+            &vk::DescriptorUpdateTemplateCreateInfo::default()
+                .descriptor_update_entries(&entries)
+                .template_type(vk::DescriptorUpdateTemplateType::PUSH_DESCRIPTORS_KHR)
+                .pipeline_bind_point(vk::PipelineBindPoint::COMPUTE)
+                .pipeline_layout(pl_push)
+                .set(0),
+            None,
+        )
+    }
+    .map_err(|e| format!("L16 tmpl_push: {e:?}"))?;
+
+    let cmod = ctx.create_shader(&spv_l16_copy_add5())?;
+    let pipes = unsafe {
+        ctx.device.create_compute_pipelines(
+            vk::PipelineCache::null(),
+            &[
+                vk::ComputePipelineCreateInfo::default()
+                    .stage(
+                        vk::PipelineShaderStageCreateInfo::default()
+                            .stage(vk::ShaderStageFlags::COMPUTE)
+                            .module(cmod)
+                            .name(c"main"),
+                    )
+                    .layout(pl_ds),
+                vk::ComputePipelineCreateInfo::default()
+                    .stage(
+                        vk::PipelineShaderStageCreateInfo::default()
+                            .stage(vk::ShaderStageFlags::COMPUTE)
+                            .module(cmod)
+                            .name(c"main"),
+                    )
+                    .layout(pl_push),
+            ],
+            None,
+        )
+    }
+    .map_err(|e| format!("L16 pipelines: {e:?}"))?;
+
+    let td = TemplateData {
+        src: vk::DescriptorBufferInfo::default()
+            .buffer(src_buf)
+            .offset(0)
+            .range(64),
+        dst: vk::DescriptorBufferInfo::default()
+            .buffer(dst_buf)
+            .offset(0)
+            .range(64),
+    };
+    unsafe {
+        ctx.device
+            .update_descriptor_set_with_template(ds, tmpl_ds, (&td as *const TemplateData).cast());
+    }
+    ctx.record_and_submit(|cb| unsafe {
+        ctx.device
+            .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipes[0]);
+        ctx.device
+            .cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, pl_ds, 0, &[ds], &[]);
+        ctx.device.cmd_dispatch(cb, 1, 1, 1);
+    })?;
+    let out1_raw = ctx.read_buffer(dst_mem, 16)?;
+    let out1: Vec<u32> = out1_raw
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    if out1 != [15, 25, 35, 45] {
+        return Err(format!("L16 DESCRIPTOR_SET template expected [15,25,35,45], got {out1:?}"));
+    }
+
+    let init_b: Vec<u8> = [100u32, 200, 300, 400]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    ctx.upload_buffer(src_mem, &init_b)?;
+    ctx.upload_buffer(dst_mem, &[0u8; 64])?;
+
+    ctx.record_and_submit(|cb| unsafe {
+        ctx.device
+            .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipes[1]);
+        ctx.push_desc_ext.cmd_push_descriptor_set_with_template(
+            cb,
+            tmpl_push,
+            pl_push,
+            0,
+            (&td as *const TemplateData).cast(),
+        );
+        ctx.device.cmd_dispatch(cb, 1, 1, 1);
+    })?;
+    let out2_raw = ctx.read_buffer(dst_mem, 16)?;
+    let out2: Vec<u32> = out2_raw
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    if out2 != [105, 205, 305, 405] {
+        return Err(format!(
+            "L16 PUSH_DESCRIPTORS_KHR template expected [105,205,305,405], got {out2:?}"
+        ));
+    }
+
+    unsafe {
+        ctx.device.destroy_descriptor_update_template(tmpl_ds, None);
+        ctx.device.destroy_descriptor_update_template(tmpl_push, None);
+        for p in pipes {
+            ctx.device.destroy_pipeline(p, None);
+        }
+        ctx.device.destroy_shader_module(cmod, None);
+        ctx.device.destroy_descriptor_pool(dp, None);
+        ctx.device.destroy_pipeline_layout(pl_ds, None);
+        ctx.device.destroy_pipeline_layout(pl_push, None);
+        ctx.device.destroy_descriptor_set_layout(dsl_ds, None);
+        ctx.device.destroy_descriptor_set_layout(dsl_push, None);
+        for (b, m) in [(src_buf, src_mem), (dst_buf, dst_mem)] {
+            ctx.device.destroy_buffer(b, None);
+            ctx.device.free_memory(m, None);
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let filter = parse_only_filter();
     let ctx = match VkCtx::new() {
@@ -5211,7 +6364,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let suites: [(&str, fn(&VkCtx) -> Result<(), String>); 12] = [
+    let suites: [(&str, fn(&VkCtx) -> Result<(), String>); 16] = [
         ("L1", run_l1),
         ("L2", run_l2),
         ("L3", run_l3),
@@ -5224,6 +6377,10 @@ fn main() {
         ("L10", run_l10),
         ("L11", run_l11),
         ("L12", run_l12),
+        ("L13", run_l13),
+        ("L14", run_l14),
+        ("L15", run_l15),
+        ("L16", run_l16),
     ];
     let mut ran = 0usize;
     let mut failed: Vec<String> = Vec::new();

@@ -135,8 +135,9 @@ pub fn assign(vregs: &[VRegInfo], start: &[usize], end: &[usize], v_first: u8, s
             })
         };
         // SMEM destinations: 2 SGPRs even-aligned, 3+ aligned to 4.
+        // 64-bit VGPR pairs (`size == 2`) are also even-aligned.
         let align = match (info.class, info.size) {
-            (Class::S, 2) => 2,
+            (Class::S, 2) | (Class::V, 2) => 2,
             (Class::S, n) if n > 2 => 4,
             _ => 1,
         };

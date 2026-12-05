@@ -377,6 +377,9 @@ pub enum FrameOp {
     /// Clear active render-pass / dynamic-rendering attachments
     /// (`vkCmdClearAttachments`).
     ClearAttachments = 0x0066,
+    /// Resolve a multisampled image into a single-sampled image
+    /// (`vkCmdResolveImage`).
+    ResolveImage    = 0x0067,
 
     /// Pipeline-barrier between stages and resources.
     PipelineBarrier = 0x0070,
@@ -455,6 +458,7 @@ impl FrameOp {
             0x0064 => FrameOp::CopyBuffer,
             0x0065 => FrameOp::CopyImage,
             0x0066 => FrameOp::ClearAttachments,
+            0x0067 => FrameOp::ResolveImage,
             0x0070 => FrameOp::PipelineBarrier,
             0x0090 => FrameOp::HostSplit,
             0x00A0 => FrameOp::BuildAccelerationStructures,
@@ -524,7 +528,7 @@ mod tests {
             FrameOp::Dispatch, FrameOp::DispatchIndirect,
             FrameOp::CopyBufToImg, FrameOp::CopyImgToBuf, FrameOp::Blit,
             FrameOp::FillBuffer, FrameOp::CopyBuffer, FrameOp::CopyImage,
-            FrameOp::ClearAttachments,
+            FrameOp::ClearAttachments, FrameOp::ResolveImage,
             FrameOp::PipelineBarrier,
             FrameOp::HostSplit,
             FrameOp::BuildAccelerationStructures,

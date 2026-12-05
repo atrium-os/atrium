@@ -296,6 +296,128 @@ fn b(x: f32) -> u32 {
     x.to_bits()
 }
 
+pub(crate) fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = (bits >> 10) & 0x1f;
+    let frac = (bits & 0x03ff) as u32;
+    let out = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut m = frac;
+            let mut e = 127u32 - 15 + 1;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            sign | (e << 23) | (m << 13)
+        }
+    } else if exp == 0x1f {
+        sign | 0x7f80_0000 | (frac << 13)
+    } else {
+        sign | (((exp as u32) + (127 - 15)) << 23) | (frac << 13)
+    };
+    f32::from_bits(out)
+}
+
+pub(crate) fn f32_to_f16_bits(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let abs = bits & 0x7fff_ffff;
+    if abs >= 0x7f80_0000 {
+        let frac = bits & 0x007f_ffff;
+        return sign | if frac == 0 { 0x7c00 } else { 0x7e00 | ((frac >> 13) as u16) };
+    }
+    if abs >= 0x4780_0000 {
+        return sign | 0x7c00;
+    }
+    if abs < 0x3880_0000 {
+        if abs < 0x3300_0000 {
+            return sign;
+        }
+        let exp = (abs >> 23) as i32;
+        let mant = (abs & 0x007f_ffff) | 0x0080_0000;
+        let shift = 113 - exp + 13;
+        let half = (mant >> shift) as u16;
+        let rem = mant & ((1u32 << shift) - 1);
+        let mid = 1u32 << (shift - 1);
+        let round = if rem > mid || (rem == mid && (half & 1) != 0) { 1 } else { 0 };
+        return sign | (half + round);
+    }
+    let exp = ((abs >> 23) as i32 - 127 + 15) as u32;
+    let mant = (abs & 0x007f_ffff) >> 13;
+    let rem = abs & 0x1fff;
+    let half = ((exp << 10) | mant) as u16;
+    let round = if rem > 0x1000 || (rem == 0x1000 && (half & 1) != 0) { 1 } else { 0 };
+    sign | (half + round)
+}
+
+fn lane_u64(l: Lane) -> u64 {
+    (l[0] as u64) | ((l[1] as u64) << 32)
+}
+
+fn u64_lane(v: u64) -> Lane {
+    [v as u32, (v >> 32) as u32, 0, 0]
+}
+
+/// Evaluate a 64-bit integer scalar op (`Un`, `Bin`, `Conv`).
+pub(crate) fn eval64(op: &Op, x: &[Lane]) -> Option<u64> {
+    match op {
+        Op::Un(o, _) => {
+            let a = lane_u64(x[0]);
+            Some(match o {
+                UnOp::INeg => a.wrapping_neg(),
+                UnOp::Not => !a,
+                _ => return None,
+            })
+        }
+        Op::Bin(o, _, _) => {
+            let (a, c) = (lane_u64(x[0]), lane_u64(x[1]));
+            Some(match o {
+                BinOp::IAdd => a.wrapping_add(c),
+                BinOp::ISub => a.wrapping_sub(c),
+                BinOp::IMul => a.wrapping_mul(c),
+                BinOp::UDiv => if c == 0 { u64::MAX } else { a / c },
+                BinOp::SDiv => if c == 0 { u64::MAX } else { (a as i64).wrapping_div(c as i64) as u64 },
+                BinOp::UMod => if c == 0 { u64::MAX } else { a % c },
+                BinOp::SRem => if c == 0 { u64::MAX } else { (a as i64).wrapping_rem(c as i64) as u64 },
+                BinOp::And => a & c,
+                BinOp::Or => a | c,
+                BinOp::Xor => a ^ c,
+                BinOp::Shl => a.wrapping_shl((c & 63) as u32),
+                BinOp::LShr => a.wrapping_shr((c & 63) as u32),
+                BinOp::AShr => ((a as i64).wrapping_shr((c & 63) as u32)) as u64,
+                _ => return None,
+            })
+        }
+        Op::Conv(ConvOp::I32ToI64S, _) => Some((x[0][0] as i32 as i64) as u64),
+        Op::Conv(ConvOp::I32ToI64U, _) => Some(x[0][0] as u64),
+        _ => None,
+    }
+}
+
+/// Evaluate a 32-bit/bool result op whose operands include `i64` (e.g. 64-bit Cmp, `I64ToI32`).
+pub(crate) fn eval_mixed32(op: &Op, x: &[Lane]) -> Option<u32> {
+    match op {
+        Op::Cmp(o, _, _) => {
+            let (a, c) = (lane_u64(x[0]), lane_u64(x[1]));
+            let r = match o {
+                CmpOp::IEq => a == c,
+                CmpOp::INe => a != c,
+                CmpOp::ULt => a < c,
+                CmpOp::ULe => a <= c,
+                CmpOp::SLt => (a as i64) < (c as i64),
+                CmpOp::SLe => (a as i64) <= (c as i64),
+                _ => return None,
+            };
+            Some(r as u32)
+        }
+        Op::Conv(ConvOp::I64ToI32, _) => Some(x[0][0]),
+        _ => None,
+    }
+}
+
 
 /// Evaluate a scalar arithmetic op (`Un`, `Bin`, `Fma`, `Cmp`, `Conv`) on
 /// operand bits `x`. `is_bool` says the result type is `bool`. Shared by the
@@ -374,6 +496,9 @@ pub(crate) fn eval(op: &Op, x: &[u32], is_bool: bool) -> Option<u32> {
                         ConvOp::FToS => f(a) as i32 as u32,
                         ConvOp::FToU => f(a) as u32,
                         ConvOp::BoolToI => (a != 0) as u32,
+                        ConvOp::F16ToF32 => b(f16_bits_to_f32(a as u16)),
+                        ConvOp::F32ToF16 => f32_to_f16_bits(f(a)) as u32,
+                        ConvOp::I32ToI64S | ConvOp::I32ToI64U | ConvOp::I64ToI32 => return None,
                     };
                     Some([r, 0, 0, 0])
                 }
@@ -422,6 +547,34 @@ impl<'a> Wg<'a> {
                 return err(format!("unsupported space {s:?} in interpreter"));
             }
         })
+    }
+
+    fn load_ty(&mut self, s: Space, off: u32, ty: Ty, l: usize) -> Result<Lane, InterpError> {
+        if ty == Ty::F16 {
+            let m = self.mem(s, l)?;
+            let end = off as usize + 2;
+            if off % 2 != 0 || end > m.len() {
+                return err(format!("load of 2 bytes at {off} out of range in {s:?} (size {})", m.len()));
+            }
+            let h = u16::from_le_bytes(m[off as usize..end].try_into().unwrap());
+            return Ok([h as u32, 0, 0, 0]);
+        }
+        let words = (ty.bytes() / 4) as usize;
+        self.load(s, off, words, l)
+    }
+
+    fn store_ty(&mut self, s: Space, off: u32, ty: Ty, x: Lane, l: usize) -> Result<(), InterpError> {
+        if ty == Ty::F16 {
+            let m = self.mem(s, l)?;
+            let end = off as usize + 2;
+            if off % 2 != 0 || end > m.len() {
+                return err(format!("store of 2 bytes at {off} out of range in {s:?} (size {})", m.len()));
+            }
+            m[off as usize..end].copy_from_slice(&(x[0] as u16).to_le_bytes());
+            return Ok(());
+        }
+        let words = (ty.bytes() / 4) as usize;
+        self.store(s, off, words, x, l)
     }
 
     fn load(&mut self, s: Space, off: u32, comps: usize, l: usize) -> Result<Lane, InterpError> {
@@ -560,10 +713,21 @@ impl<'a> Wg<'a> {
             let s1 = |w: &Self, v: ValueId| w.s(v, l);
             let x: Option<Lane> = match &inst.op {
                 Op::Const(c) => Some([*c, 0, 0, 0]),
+                Op::ConstI64(c) => Some(u64_lane(*c)),
                 Op::Un(..) | Op::Bin(..) | Op::Fma(..) | Op::Cmp(..) | Op::Conv(..) => {
-                    let args: Vec<u32> = inst.op.operands().iter().map(|v| s1(self, *v)).collect();
-                    let is_bool = fty.ty(inst.result.unwrap()) == Ty::BOOL;
-                    Some([eval(&inst.op, &args, is_bool).unwrap(), 0, 0, 0])
+                    let res_ty = fty.ty(inst.result.unwrap());
+                    let ops = inst.op.operands();
+                    if res_ty == Ty::I64 {
+                        let lanes: Vec<Lane> = ops.iter().map(|v| self.get(*v, l)).collect();
+                        Some(u64_lane(eval64(&inst.op, &lanes).unwrap()))
+                    } else if ops.iter().any(|v| fty.ty(*v) == Ty::I64) {
+                        let lanes: Vec<Lane> = ops.iter().map(|v| self.get(*v, l)).collect();
+                        Some([eval_mixed32(&inst.op, &lanes).unwrap(), 0, 0, 0])
+                    } else {
+                        let args: Vec<u32> = ops.iter().map(|v| s1(self, *v)).collect();
+                        let is_bool = res_ty == Ty::BOOL;
+                        Some([eval(&inst.op, &args, is_bool).unwrap(), 0, 0, 0])
+                    }
                 }
                 Op::Select(c, t, e) => Some(if s1(self, *c) != 0 { self.get(*t, l) } else { self.get(*e, l) }),
                 Op::Bitcast(a) => Some(self.get(*a, l)),
@@ -618,23 +782,40 @@ impl<'a> Wg<'a> {
                     })
                 }
                 Op::Load(s, o) => {
-                    let comps = fty.ty(inst.result.unwrap()).comps();
+                    let ty = fty.ty(inst.result.unwrap());
                     let off = s1(self, *o);
-                    Some(self.load(*s, off, comps, l)?)
+                    Some(self.load_ty(*s, off, ty, l)?)
                 }
                 Op::Store(s, o, v) => {
                     if self.demoted[l] && !matches!(s, Space::Private(_)) {
                         None
                     } else {
-                        let comps = fty.ty(*v).comps();
+                        let ty = fty.ty(*v);
                         let (off, x) = (s1(self, *o), self.get(*v, l));
-                        self.store(*s, off, comps, x, l)?;
+                        self.store_ty(*s, off, ty, x, l)?;
                         None
                     }
                 }
                 Op::Atomic(o, s, off, v) => {
                     if self.demoted[l] && !matches!(s, Space::Private(_)) {
                         Some([0; 4])
+                    } else if fty.ty(*v) == Ty::I64 {
+                        let off = s1(self, *off);
+                        let v = lane_u64(self.get(*v, l));
+                        let old = lane_u64(self.load(*s, off, 2, l)?);
+                        let new = match o {
+                            AtomicOp::Add => old.wrapping_add(v),
+                            AtomicOp::And => old & v,
+                            AtomicOp::Or => old | v,
+                            AtomicOp::Xor => old ^ v,
+                            AtomicOp::SMin => (old as i64).min(v as i64) as u64,
+                            AtomicOp::SMax => (old as i64).max(v as i64) as u64,
+                            AtomicOp::UMin => old.min(v),
+                            AtomicOp::UMax => old.max(v),
+                            AtomicOp::Exchange => v,
+                        };
+                        self.store(*s, off, 2, u64_lane(new), l)?;
+                        Some(u64_lane(old))
                     } else {
                         let (off, v) = (s1(self, *off), s1(self, *v));
                         let old = self.load(*s, off, 1, l)?[0];
@@ -656,6 +837,15 @@ impl<'a> Wg<'a> {
                 Op::AtomicCompareExchange(s, off, exp, des) => {
                     if self.demoted[l] && !matches!(s, Space::Private(_)) {
                         Some([0; 4])
+                    } else if fty.ty(*des) == Ty::I64 {
+                        let off = s1(self, *off);
+                        let exp = lane_u64(self.get(*exp, l));
+                        let des = lane_u64(self.get(*des, l));
+                        let old = lane_u64(self.load(*s, off, 2, l)?);
+                        if old == exp {
+                            self.store(*s, off, 2, u64_lane(des), l)?;
+                        }
+                        Some(u64_lane(old))
                     } else {
                         let off = self.get(*off, l)[0];
                         let exp = self.get(*exp, l)[0];
@@ -754,20 +944,30 @@ impl<'a> Wg<'a> {
                     Some([img.width, img.height, img.depth, 0])
                 }
                 Op::LoadIndexed { set, binding, array_index, offset, .. } => {
-                    let comps = fty.ty(inst.result.unwrap()).comps();
+                    let ty = fty.ty(inst.result.unwrap());
                     let idx = s1(self, *array_index) as usize;
                     let off = s1(self, *offset) as usize;
                     if let Some(m) = self.buffer_arrays.get(&(*set, *binding)).and_then(|a| a.get(idx)) {
-                        let end = off.saturating_add(4 * comps);
-                        if off % 4 != 0 || end > m.len() {
-                            return err(format!("indexed load of {} bytes at {off} out of range (size {})", 4 * comps, m.len()));
+                        if ty == Ty::F16 {
+                            let end = off.saturating_add(2);
+                            if off % 2 != 0 || end > m.len() {
+                                return err(format!("indexed load of 2 bytes at {off} out of range (size {})", m.len()));
+                            }
+                            let h = u16::from_le_bytes(m[off..end].try_into().unwrap());
+                            Some([h as u32, 0, 0, 0])
+                        } else {
+                            let words = (ty.bytes() / 4) as usize;
+                            let end = off.saturating_add(4 * words);
+                            if off % 4 != 0 || end > m.len() {
+                                return err(format!("indexed load of {} bytes at {off} out of range (size {})", 4 * words, m.len()));
+                            }
+                            let mut x = [0u32; 4];
+                            for (i, c) in x.iter_mut().enumerate().take(words) {
+                                let o = off + 4 * i;
+                                *c = u32::from_le_bytes(m[o..o + 4].try_into().unwrap());
+                            }
+                            Some(x)
                         }
-                        let mut x = [0u32; 4];
-                        for (i, c) in x.iter_mut().enumerate().take(comps) {
-                            let o = off + 4 * i;
-                            *c = u32::from_le_bytes(m[o..o + 4].try_into().unwrap());
-                        }
-                        Some(x)
                     } else {
                         Some([0; 4])
                     }
@@ -776,16 +976,25 @@ impl<'a> Wg<'a> {
                     if !self.demoted[l] {
                         let idx = s1(self, *array_index) as usize;
                         let off = s1(self, *offset) as usize;
-                        let comps = fty.ty(*val).comps();
+                        let ty = fty.ty(*val);
                         let x = self.get(*val, l);
                         if let Some(m) = self.buffer_arrays.get_mut(&(*set, *binding)).and_then(|a| a.get_mut(idx)) {
-                            let end = off.saturating_add(4 * comps);
-                            if off % 4 != 0 || end > m.len() {
-                                return err(format!("indexed store of {} bytes at {off} out of range (size {})", 4 * comps, m.len()));
-                            }
-                            for (i, c) in x.iter().enumerate().take(comps) {
-                                let o = off + 4 * i;
-                                m[o..o + 4].copy_from_slice(&c.to_le_bytes());
+                            if ty == Ty::F16 {
+                                let end = off.saturating_add(2);
+                                if off % 2 != 0 || end > m.len() {
+                                    return err(format!("indexed store of 2 bytes at {off} out of range (size {})", m.len()));
+                                }
+                                m[off..end].copy_from_slice(&(x[0] as u16).to_le_bytes());
+                            } else {
+                                let words = (ty.bytes() / 4) as usize;
+                                let end = off.saturating_add(4 * words);
+                                if off % 4 != 0 || end > m.len() {
+                                    return err(format!("indexed store of {} bytes at {off} out of range (size {})", 4 * words, m.len()));
+                                }
+                                for (i, c) in x.iter().enumerate().take(words) {
+                                    let o = off + 4 * i;
+                                    m[o..o + 4].copy_from_slice(&c.to_le_bytes());
+                                }
                             }
                         }
                     }
@@ -797,25 +1006,48 @@ impl<'a> Wg<'a> {
                     } else {
                         let idx = s1(self, *array_index) as usize;
                         let off = s1(self, *offset) as usize;
-                        let v = s1(self, *val);
+                        let val_lane = self.get(*val, l);
+                        let is_64 = fty.ty(*val) == Ty::I64;
                         if let Some(m) = self.buffer_arrays.get_mut(&(*set, *binding)).and_then(|a| a.get_mut(idx)) {
-                            if off % 4 != 0 || off + 4 > m.len() {
-                                return err(format!("indexed atomic at {off} out of range (size {})", m.len()));
+                            if is_64 {
+                                if off % 4 != 0 || off + 8 > m.len() {
+                                    return err(format!("indexed 64-bit atomic at {off} out of range (size {})", m.len()));
+                                }
+                                let v = lane_u64(val_lane);
+                                let old = u64::from_le_bytes(m[off..off + 8].try_into().unwrap());
+                                let new = match op {
+                                    AtomicOp::Add => old.wrapping_add(v),
+                                    AtomicOp::And => old & v,
+                                    AtomicOp::Or => old | v,
+                                    AtomicOp::Xor => old ^ v,
+                                    AtomicOp::SMin => (old as i64).min(v as i64) as u64,
+                                    AtomicOp::SMax => (old as i64).max(v as i64) as u64,
+                                    AtomicOp::UMin => old.min(v),
+                                    AtomicOp::UMax => old.max(v),
+                                    AtomicOp::Exchange => v,
+                                };
+                                m[off..off + 8].copy_from_slice(&new.to_le_bytes());
+                                Some(u64_lane(old))
+                            } else {
+                                let v = val_lane[0];
+                                if off % 4 != 0 || off + 4 > m.len() {
+                                    return err(format!("indexed atomic at {off} out of range (size {})", m.len()));
+                                }
+                                let old = u32::from_le_bytes(m[off..off + 4].try_into().unwrap());
+                                let new = match op {
+                                    AtomicOp::Add => old.wrapping_add(v),
+                                    AtomicOp::And => old & v,
+                                    AtomicOp::Or => old | v,
+                                    AtomicOp::Xor => old ^ v,
+                                    AtomicOp::SMin => (old as i32).min(v as i32) as u32,
+                                    AtomicOp::SMax => (old as i32).max(v as i32) as u32,
+                                    AtomicOp::UMin => old.min(v),
+                                    AtomicOp::UMax => old.max(v),
+                                    AtomicOp::Exchange => v,
+                                };
+                                m[off..off + 4].copy_from_slice(&new.to_le_bytes());
+                                Some([old, 0, 0, 0])
                             }
-                            let old = u32::from_le_bytes(m[off..off + 4].try_into().unwrap());
-                            let new = match op {
-                                AtomicOp::Add => old.wrapping_add(v),
-                                AtomicOp::And => old & v,
-                                AtomicOp::Or => old | v,
-                                AtomicOp::Xor => old ^ v,
-                                AtomicOp::SMin => (old as i32).min(v as i32) as u32,
-                                AtomicOp::SMax => (old as i32).max(v as i32) as u32,
-                                AtomicOp::UMin => old.min(v),
-                                AtomicOp::UMax => old.max(v),
-                                AtomicOp::Exchange => v,
-                            };
-                            m[off..off + 4].copy_from_slice(&new.to_le_bytes());
-                            Some([old, 0, 0, 0])
                         } else {
                             Some([0; 4])
                         }
@@ -827,17 +1059,33 @@ impl<'a> Wg<'a> {
                     } else {
                         let idx = s1(self, *array_index) as usize;
                         let off = s1(self, *offset) as usize;
-                        let exp = s1(self, *expected);
-                        let des = s1(self, *desired);
+                        let exp_lane = self.get(*expected, l);
+                        let des_lane = self.get(*desired, l);
+                        let is_64 = fty.ty(*desired) == Ty::I64;
                         if let Some(m) = self.buffer_arrays.get_mut(&(*set, *binding)).and_then(|a| a.get_mut(idx)) {
-                            if off % 4 != 0 || off + 4 > m.len() {
-                                return err(format!("indexed cmpxchg at {off} out of range (size {})", m.len()));
+                            if is_64 {
+                                if off % 4 != 0 || off + 8 > m.len() {
+                                    return err(format!("indexed 64-bit cmpxchg at {off} out of range (size {})", m.len()));
+                                }
+                                let exp = lane_u64(exp_lane);
+                                let des = lane_u64(des_lane);
+                                let old = u64::from_le_bytes(m[off..off + 8].try_into().unwrap());
+                                if old == exp {
+                                    m[off..off + 8].copy_from_slice(&des.to_le_bytes());
+                                }
+                                Some(u64_lane(old))
+                            } else {
+                                let exp = exp_lane[0];
+                                let des = des_lane[0];
+                                if off % 4 != 0 || off + 4 > m.len() {
+                                    return err(format!("indexed cmpxchg at {off} out of range (size {})", m.len()));
+                                }
+                                let old = u32::from_le_bytes(m[off..off + 4].try_into().unwrap());
+                                if old == exp {
+                                    m[off..off + 4].copy_from_slice(&des.to_le_bytes());
+                                }
+                                Some([old, 0, 0, 0])
                             }
-                            let old = u32::from_le_bytes(m[off..off + 4].try_into().unwrap());
-                            if old == exp {
-                                m[off..off + 4].copy_from_slice(&des.to_le_bytes());
-                            }
-                            Some([old, 0, 0, 0])
                         } else {
                             Some([0; 4])
                         }

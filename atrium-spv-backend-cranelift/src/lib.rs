@@ -466,14 +466,32 @@ fn emit_function(
         ))?;
 
     let mut ctx = ClifContext::new();
-    ctx.func = ClifFunction::with_name_signature(
+    ctx.func = build_clif_function(
+        func,
+        pointer_type,
         UserFuncName::user(0, func_id.as_u32()),
-        sig.clone(),
-    );
+        sig,
+    )?;
+
+    clif_module
+        .define_function(func_id, &mut ctx)
+        .map_err(|e| BackendError::Internal(
+            format!("define_function({symbol_name}): {e:?}"),
+        ))?;
+    Ok(())
+}
+
+fn build_clif_function(
+    func: &atrium_spv_ir::Function,
+    pointer_type: cranelift_codegen::ir::Type,
+    name: UserFuncName,
+    sig: Signature,
+) -> Result<ClifFunction, BackendError> {
+    let mut clif_func = ClifFunction::with_name_signature(name, sig);
 
     let mut builder_ctx = FunctionBuilderContext::new();
     {
-        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut builder_ctx);
+        let mut builder = FunctionBuilder::new(&mut clif_func, &mut builder_ctx);
         let entry = builder.create_block();
         builder.switch_to_block(entry);
         builder.append_block_params_for_function_params(entry);
@@ -782,12 +800,7 @@ fn emit_function(
         builder.finalize();
     }
 
-    clif_module
-        .define_function(func_id, &mut ctx)
-        .map_err(|e| BackendError::Internal(
-            format!("define_function({symbol_name}): {e:?}"),
-        ))?;
-    Ok(())
+    Ok(clif_func)
 }
 
 /// Build the Cranelift signature for the span fragment entry
@@ -1318,9 +1331,9 @@ impl FnTranslator {
                 self.scalars.insert(result.id, v);
                 Ok(())
             }
-            Op::ConstFloat { value: _, kind: FloatKind::F64 } => {
+            Op::ConstFloat { value: _, kind: FloatKind::F16 | FloatKind::F64 } => {
                 Err(BackendError::Unsupported(
-                    "F64 constants not supported in phase 2 v2".to_string()))
+                    "F16/F64 constants not supported in cranelift backend".to_string()))
             }
             Op::ConstNull => {
                 // Typed zero (OpConstantNull, or OpUndef folded to
@@ -1399,7 +1412,7 @@ impl FnTranslator {
                 // fall through to offset 0.
                 let bytes = match self.vectors.get(&value.id) {
                     Some(l) => 4 * l.len() as u32,
-                    None => 4,
+                    None => byte_width_for_scalar_ty(&value.ty)?,
                 };
                 let (ptr_param, base_off) = self.checked_pointer(builder, ptr, bytes)?;
                 // Vector value: emit one store per lane at
@@ -1414,10 +1427,15 @@ impl FnTranslator {
                     return Ok(());
                 }
                 // Scalar value: one store sized to the pointee
-                // type (f32 / i32 / u32 / bool all land as a
-                // 4-byte little-endian store via Cranelift's
-                // type-sized i.store insn).
+                // type (f32 / i32 / u32 / bool -> 4 bytes;
+                // i64 / u64 -> 8 bytes).
                 if let Some(s) = self.scalars.get(&value.id).copied() {
+                    if builder.func.dfg.value_type(s).bytes() != bytes {
+                        return Err(BackendError::Unsupported(format!(
+                            "Op::Store scalar width mismatch for {:?}",
+                            value.ty,
+                        )));
+                    }
                     builder.ins().store(MemFlags::new(), s, ptr_param, base_off);
                     return Ok(());
                 }
@@ -1450,6 +1468,7 @@ impl FnTranslator {
                 let result = inst.result.as_ref().ok_or_else(||
                     BackendError::Internal(
                         "AtomicLoad without result".to_string()))?;
+                reject_non_32bit_atomic(ptr, &[&result.ty])?;
                 let addr = self.atomic_addr(builder, ptr)?;
                 let v = builder.ins().atomic_load(
                     clif_types::I32, atomic_flags(), addr);
@@ -1457,6 +1476,7 @@ impl FnTranslator {
                 Ok(())
             }
             Op::AtomicStore { ptr, value } => {
+                reject_non_32bit_atomic(ptr, &[&value.ty])?;
                 let addr = self.atomic_addr(builder, ptr)?;
                 let val = *self.scalars.get(&value.id).ok_or_else(||
                     BackendError::Internal(format!(
@@ -1468,6 +1488,7 @@ impl FnTranslator {
                 let result = inst.result.as_ref().ok_or_else(||
                     BackendError::Internal(
                         "AtomicCompareExchange without result".to_string()))?;
+                reject_non_32bit_atomic(ptr, &[&result.ty, &expected.ty, &desired.ty])?;
                 let addr = self.atomic_addr(builder, ptr)?;
                 let exp = *self.scalars.get(&expected.id).ok_or_else(||
                     BackendError::Internal(format!(
@@ -1496,6 +1517,7 @@ impl FnTranslator {
                 let result = inst.result.as_ref().ok_or_else(||
                     BackendError::Internal(
                         "Atomic op without result".to_string()))?;
+                reject_non_32bit_atomic(ptr, &[&result.ty, &value.ty])?;
                 let addr = self.atomic_addr(builder, ptr)?;
                 let val = *self.scalars.get(&value.id).ok_or_else(||
                     BackendError::Internal(format!(
@@ -2833,7 +2855,18 @@ impl FnTranslator {
                 self.vectors.insert(result.id, lanes);
                 Ok(())
             }
-            Op::ImageFetch { image, coord, lod } => {
+            Op::ImageFetch { image, coord, lod, sample } => {
+                if sample.is_some()
+                    || matches!(
+                        image.ty,
+                        Type::Image(atrium_spv_ir::ImageDimensionality::Dim2DMS)
+                            | Type::SampledImage(atrium_spv_ir::ImageDimensionality::Dim2DMS)
+                    )
+                {
+                    return Err(BackendError::Unsupported(
+                        "MSAA ImageFetch not supported in cranelift backend".to_string(),
+                    ));
+                }
                 let result = inst.result.as_ref().ok_or_else(||
                     BackendError::Internal(
                         "ImageFetch without result".to_string()))?;
@@ -3633,6 +3666,37 @@ fn build_signature(
 /// (`atrium_vs_main` / `atrium_fs_main` / `atrium_cs_main`)
 /// regardless of their atrium-spv-ir `Function.name` —
 /// that's the contract the daemon loads against.
+fn byte_width_for_scalar_ty(ty: &Type) -> Result<u32, BackendError> {
+    match ty {
+        Type::I64 | Type::U64 => Ok(8),
+        Type::F32 | Type::I32 | Type::U32 | Type::Bool => Ok(4),
+        other => Err(BackendError::Unsupported(format!(
+            "Op::Store scalar type {other:?} not supported on Cranelift CPU backend"
+        ))),
+    }
+}
+
+fn reject_non_32bit_atomic(
+    ptr: &atrium_spv_ir::Value,
+    tys: &[&Type],
+) -> Result<(), BackendError> {
+    let pointee_is_64 = matches!(
+        &ptr.ty,
+        Type::Pointer(_, inner) if matches!(**inner, Type::I64 | Type::U64)
+    );
+    if pointee_is_64 || tys.iter().any(|ty| matches!(ty, Type::I64 | Type::U64)) {
+        return Err(BackendError::Unsupported(
+            "64-bit SSBO atomics not supported on Cranelift CPU backend".into(),
+        ));
+    }
+    if tys.iter().any(|ty| !matches!(ty, Type::I32 | Type::U32)) {
+        return Err(BackendError::Unsupported(
+            "non-32-bit SSBO atomics not supported on Cranelift CPU backend".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Flags for SPIR-V atomics: always little-endian, aligned and
 /// non-trapping like the rest of our memory accesses.
 fn atomic_flags() -> cranelift_codegen::ir::MemFlags {
@@ -3880,5 +3944,170 @@ mod tests {
             Inst { op: Op::Return, result: None, source_spirv_offset: 0 },
         ];
         assert!(matches!(compile(&m, Target::Aarch64FreeBSD), Err(BackendError::Unsupported(_))));
+    }
+
+    fn ssbo_64bit_module(insts: Vec<Inst>) -> Module {
+        let entry_block = BlockId(0);
+        let mut blocks = HashMap::new();
+        blocks.insert(entry_block, Block { id: entry_block, kind: BlockKind::Linear, insts });
+        let mut ssbo_bindings = HashMap::new();
+        ssbo_bindings.insert(100, (0, 0));
+        Module {
+            functions: vec![Function {
+                name: "main".to_string(),
+                stage: ShaderStage::Compute,
+                params: Vec::new(),
+                return_type: Type::Void,
+                entry_block,
+                blocks,
+                local_size: Some((1, 1, 1)),
+                ssbo_bindings,
+                workgroup_size: 0,
+                workgroup_var_offset: HashMap::new(),
+                output_varying_byte_offset: HashMap::new(),
+                input_varying_byte_offset: HashMap::new(),
+                frag_depth_output: None,
+                ubo_bindings: HashMap::new(),
+                varying_output_bytes: 0,
+                scratch_bytes: 0,
+                descriptor_arrays: Vec::new(),
+            }],
+            entry_points: vec![EntryPoint {
+                stage: ShaderStage::Compute,
+                function_index: 0,
+                name: "main".to_string(),
+            }],
+            uniforms: Vec::new(),
+            push_constants_size: 0,
+            vertex_inputs: Vec::new(),
+            varyings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn rejects_64bit_atomics_and_msaa_image_fetch_without_sample() {
+        use atrium_spv_ir::{ImageDimensionality, IntKind};
+        let ssbo_ptr = Value {
+            id: ValueId(100),
+            ty: Type::Pointer(StorageClass::StorageBuffer, Box::new(Type::U64)),
+        };
+        let c64 = Value { id: ValueId(1), ty: Type::U64 };
+        let res64 = Value { id: ValueId(2), ty: Type::U64 };
+        let c64_inst = Inst {
+            op: Op::ConstInt { value: 1, kind: IntKind::U64 },
+            result: Some(c64.clone()),
+            source_spirv_offset: 0,
+        };
+        let ret_inst = Inst { op: Op::Return, result: None, source_spirv_offset: 0 };
+
+        let atomic_cases = vec![
+            vec![
+                Inst { op: Op::AtomicLoad(ssbo_ptr.clone()), result: Some(res64.clone()), source_spirv_offset: 0 },
+                ret_inst.clone(),
+            ],
+            vec![
+                c64_inst.clone(),
+                Inst { op: Op::AtomicStore { ptr: ssbo_ptr.clone(), value: c64.clone() }, result: None, source_spirv_offset: 0 },
+                ret_inst.clone(),
+            ],
+            vec![
+                c64_inst.clone(),
+                Inst { op: Op::AtomicIAdd { ptr: ssbo_ptr.clone(), value: c64.clone() }, result: Some(res64.clone()), source_spirv_offset: 0 },
+                ret_inst.clone(),
+            ],
+            vec![
+                c64_inst.clone(),
+                Inst {
+                    op: Op::AtomicCompareExchange {
+                        ptr: ssbo_ptr.clone(),
+                        expected: c64.clone(),
+                        desired: c64.clone(),
+                    },
+                    result: Some(res64.clone()),
+                    source_spirv_offset: 0,
+                },
+                ret_inst.clone(),
+            ],
+        ];
+
+        for insts in atomic_cases {
+            let m = ssbo_64bit_module(insts);
+            for target in [Target::Aarch64FreeBSD, Target::X86_64FreeBSD] {
+                assert!(
+                    matches!(compile(&m, target), Err(BackendError::Unsupported(_))),
+                    "64-bit atomic must return Err(Unsupported) on {target:?}"
+                );
+            }
+        }
+
+        // Defense in depth: ImageFetch on Dim2DMS without sample operand.
+        let img = Value { id: ValueId(10), ty: Type::Image(ImageDimensionality::Dim2DMS) };
+        let c_zero = Value { id: ValueId(11), ty: Type::I32 };
+        let coord = Value { id: ValueId(12), ty: Type::Vec2(VecElement::I32) };
+        let tex = Value { id: ValueId(13), ty: Type::Vec4(VecElement::F32) };
+        let mut msaa_m = ssbo_64bit_module(vec![
+            Inst { op: Op::ImageHandle { set: 0, binding: 0 }, result: Some(img.clone()), source_spirv_offset: 0 },
+            Inst { op: Op::ConstInt { value: 0, kind: IntKind::I32 }, result: Some(c_zero.clone()), source_spirv_offset: 0 },
+            Inst { op: Op::ConstVec(vec![c_zero.clone(), c_zero]), result: Some(coord.clone()), source_spirv_offset: 0 },
+            Inst { op: Op::ImageFetch { image: img, coord, lod: None, sample: None }, result: Some(tex), source_spirv_offset: 0 },
+            ret_inst,
+        ]);
+        msaa_m.functions[0].stage = ShaderStage::Fragment;
+        msaa_m.entry_points[0].stage = ShaderStage::Fragment;
+        msaa_m.functions[0].ssbo_bindings.clear();
+        for target in [Target::Aarch64FreeBSD, Target::X86_64FreeBSD] {
+            assert!(
+                matches!(compile(&msaa_m, target), Err(BackendError::Unsupported(_))),
+                "Dim2DMS ImageFetch without sample must return Err(Unsupported) on {target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn store_64bit_guards_8_bytes() {
+        use atrium_spv_ir::IntKind;
+        let base_ptr = Value {
+            id: ValueId(100),
+            ty: Type::Pointer(StorageClass::StorageBuffer, Box::new(Type::U64)),
+        };
+        let ptr = Value {
+            id: ValueId(101),
+            ty: Type::Pointer(StorageClass::StorageBuffer, Box::new(Type::U64)),
+        };
+        let val = Value { id: ValueId(1), ty: Type::U64 };
+        let m = ssbo_64bit_module(vec![
+            Inst {
+                op: Op::ConstInt { value: 0x0102_0304_0506_0708_u64 as i64, kind: IntKind::U64 },
+                result: Some(val.clone()),
+                source_spirv_offset: 0,
+            },
+            Inst {
+                op: Op::AccessChain { base: base_ptr, byte_offset: 4 },
+                result: Some(ptr.clone()),
+                source_spirv_offset: 0,
+            },
+            Inst { op: Op::Store { ptr, value: val }, result: None, source_spirv_offset: 0 },
+            Inst { op: Op::Return, result: None, source_spirv_offset: 0 },
+        ]);
+        let sig = build_signature(ShaderStage::Compute, clif_types::I64).unwrap();
+        let clif = build_clif_function(
+            &m.functions[0],
+            clif_types::I64,
+            UserFuncName::user(0, 0),
+            sig,
+        )
+        .expect("build_clif_function");
+        let ir = clif.display().to_string();
+        assert!(
+            ir.contains("iadd_imm") && ir.contains(", 12"),
+            "expected 8-byte store at offset 4 to guard end = 12 in CLIF IR:\n{ir}"
+        );
+        assert!(
+            ir.contains("store ") && ir.contains("v"),
+            "expected store instruction in CLIF IR:\n{ir}"
+        );
+        for target in [Target::Aarch64FreeBSD, Target::X86_64FreeBSD] {
+            compile(&m, target).expect("8-byte Store compiles cleanly");
+        }
     }
 }

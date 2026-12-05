@@ -136,6 +136,8 @@ fn fire_and_forget_image_create_does_not_block() {
         assert_eq!(req.op, OP_GPU_IMAGE_CREATE);
         assert_eq!(req.flags & flag::RESPONSE_EXPECTED, 0,
             "fire-and-forget ops must not set RESPONSE_EXPECTED");
+        let p: ImageCreatePayload = postcard::from_bytes(&req.payload).unwrap();
+        assert_eq!(p.samples, 1);
         host
     });
 
@@ -145,7 +147,7 @@ fn fire_and_forget_image_create_does_not_block() {
         backing_region: ResourceId::new(IdNamespace::IcdRuntime, 0x1),
         region_offset: 0,
         format: 37, width: 1280, height: 720, depth: 1,
-        mip_levels: 1, array_layers: 1, usage: 0x07,
+        mip_levels: 1, array_layers: 1, usage: 0x07, samples: 1,
     }).unwrap();
     assert_eq!(id.namespace(), Some(IdNamespace::IcdRuntime));
 
@@ -598,6 +600,76 @@ fn query_pool_rejects_invalid_counts_and_malformed_response() {
         err,
         aqueduct_gpu_client::GpuClientError::Validation { opcode: OP_GPU_QUERY_POOL_RESULTS, .. }
     ));
+
+    host_thread.join().unwrap();
+}
+
+#[test]
+fn wave7_caps_and_image_create_samples_roundtrip() {
+    let (mut client, mut host) = paired();
+    assert!(!client.msaa_4x());
+    assert!(!client.timeline_semaphore());
+    assert!(!client.shader_i64_f16());
+
+    let host_thread = thread::spawn(move || {
+        let _ = host.recv_message().unwrap();
+        host_reply(&mut host, OP_GPU_HANDSHAKE, &HandshakeResponse {
+            protocol_version: PROTOCOL_VERSION,
+            backend: BackendId::new(GpuVendor::Amd, 0x1201),
+            caps: HandshakeResponse::CAPS_MSAA_4X
+                | HandshakeResponse::CAPS_TIMELINE_SEMAPHORE
+                | HandshakeResponse::CAPS_SHADER_I64_F16,
+            max_frame_bytes: 1 << 20,
+            max_fences_inflight: 16,
+        });
+
+        let req1 = host.recv_message().unwrap();
+        assert_eq!(req1.op, OP_GPU_IMAGE_CREATE);
+        let p1: ImageCreatePayload = postcard::from_bytes(&req1.payload).unwrap();
+        assert_eq!(p1.samples, 1);
+
+        let req4 = host.recv_message().unwrap();
+        assert_eq!(req4.op, OP_GPU_IMAGE_CREATE);
+        let p4: ImageCreatePayload = postcard::from_bytes(&req4.payload).unwrap();
+        assert_eq!(p4.samples, 4);
+        assert_eq!(p4.width, 800);
+        assert_eq!(p4.height, 600);
+        host
+    });
+
+    client.handshake(ClientKind::VulkanIcd).unwrap();
+    assert!(client.msaa_4x());
+    assert!(client.timeline_semaphore());
+    assert!(client.shader_i64_f16());
+
+    let backing = ResourceId::new(IdNamespace::IcdRuntime, 0x10);
+    let _img1 = client.create_image(ImageCreatePayload {
+        image_id: ResourceId(0),
+        backing_region: backing,
+        region_offset: 0,
+        format: 37,
+        width: 800,
+        height: 600,
+        depth: 1,
+        mip_levels: 1,
+        array_layers: 1,
+        usage: 0x17,
+        samples: 1,
+    }).unwrap();
+
+    let _img4 = client.create_image(ImageCreatePayload {
+        image_id: ResourceId(0),
+        backing_region: backing,
+        region_offset: 0,
+        format: 37,
+        width: 800,
+        height: 600,
+        depth: 1,
+        mip_levels: 1,
+        array_layers: 1,
+        usage: 0x17,
+        samples: 4,
+    }).unwrap();
 
     host_thread.join().unwrap();
 }

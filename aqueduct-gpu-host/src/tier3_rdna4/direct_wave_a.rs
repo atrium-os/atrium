@@ -8,7 +8,7 @@
 
 use aqueduct_gpu::frame::{
     BuildAsEntry, CopyBufferCmd, CopyImageCmd, DescriptorWrite, IndexType as WireIndexType,
-    MAX_COPY_REGIONS,
+    ResolveImageCmd, MAX_COPY_REGIONS,
 };
 use aqueduct_gpu::payloads::{
     AccelerationStructureKind, AsBuildSizesPayload, AsBuildSizesResponse, ImageCreatePayload,
@@ -319,9 +319,10 @@ pub(crate) struct ComputedImageFootprint {
     pub pitch_bytes: u32,
     pub layout: ImageLayoutInfo,
     pub alloc_bytes: u64,
+    pub samples: u8,
 }
 
-/// Compute the 256B-aligned mip/layer layout and page-aligned minimum VRAM allocation (including the 64x64 color floor).
+/// Compute the 256B-aligned mip/layer layout (or 64 KiB tiled MSAA layout) and page-aligned minimum VRAM allocation.
 pub(crate) fn compute_image_footprint(
     req: &ImageCreatePayload,
 ) -> Result<ComputedImageFootprint, String> {
@@ -333,8 +334,57 @@ pub(crate) fn compute_image_footprint(
     {
         return Err("invalid native image dimensions or mip/layer count".into());
     }
+    let samples = match req.samples {
+        0 | 1 => 1u8,
+        4 => 4u8,
+        other => {
+            return Err(format!(
+                "unsupported native image sample count {other} (expected 1 or 4)"
+            ))
+        }
+    };
+    if samples == 4 && (req.mip_levels != 1 || req.array_layers != 1) {
+        return Err("4x MSAA images require mip_levels == 1 and array_layers == 1".into());
+    }
     let kind = vk_format_to_image_kind(req.format)?;
     let bpp = kind.bytes_per_pixel();
+    if samples == 4 {
+        let total_bytes = match kind {
+            DirectImageKind::Color { cb_format, .. } => cb_format
+                .sw_64kb_2d_msaa_bytes(req.width, req.height, 4)
+                .ok_or("4x MSAA color SW_64KB_2D byte footprint overflow")?,
+            DirectImageKind::DepthStencil { db_format, .. } => db_format
+                .sw_64kb_2d_msaa_z_bytes(req.width, req.height, 4)
+                .ok_or("4x MSAA depth/stencil SW_64KB_2D byte footprint overflow")?,
+            DirectImageKind::StorageOnly { .. } => {
+                return Err("4x MSAA unsupported for storage-only image format".into());
+            }
+        };
+        if total_bytes > MAX_IMAGE_BYTES {
+            return Err(format!(
+                "image footprint {total_bytes} exceeds max {MAX_IMAGE_BYTES}"
+            ));
+        }
+        let layout = ImageLayoutInfo {
+            one_layer_bytes: total_bytes,
+            total_bytes,
+            mip_offsets: vec![0],
+            mip_pitches: vec![0],
+            mip_extents: vec![(req.width, req.height)],
+        };
+        let alloc_bytes = total_bytes
+            .max(IMAGE_PAGE_SIZE)
+            .checked_next_multiple_of(IMAGE_PAGE_SIZE)
+            .ok_or("image alloc overflow")?;
+        return Ok(ComputedImageFootprint {
+            kind,
+            pitch_bytes: 0,
+            layout,
+            alloc_bytes,
+            samples: 4,
+        });
+    }
+
     let row = req
         .width
         .checked_mul(bpp)
@@ -396,6 +446,7 @@ pub(crate) fn compute_image_footprint(
         pitch_bytes,
         layout,
         alloc_bytes,
+        samples: 1,
     })
 }
 
@@ -619,6 +670,7 @@ pub(crate) struct ImageDescSource {
     pub byte_size: Option<u64>,
     pub allow_storage: bool,
     pub sw_mode: u32,
+    pub samples: u8,
 }
 
 /// Metadata required to build a 4-dword BVH8 `SQ_IMG_RSRC`.
@@ -915,6 +967,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
             base_array_layer: info.base_array_layer,
             byte_size: info.byte_size,
             sw_mode: info.sw_mode,
+            samples: info.samples,
         })
         .map_err(|e| e.to_string())?;
         tb.set_image(idx, desc).map_err(|e| e.to_string())?;
@@ -1021,6 +1074,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 base_array_layer: info.base_array_layer,
                                 byte_size: info.byte_size,
                                 sw_mode: info.sw_mode,
+                                samples: info.samples,
                             })
                             .map_err(|e| e.to_string())?;
                             for (dw_i, dw) in desc.iter().enumerate() {
@@ -1045,6 +1099,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 base_array_layer: info.base_array_layer,
                                 byte_size: info.byte_size,
                                 sw_mode: info.sw_mode,
+                                samples: info.samples,
                             })
                             .map_err(|e| e.to_string())?;
                             for (dw_i, dw) in desc.iter().enumerate() {
@@ -1083,6 +1138,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 base_array_layer: info.base_array_layer,
                                 byte_size: info.byte_size,
                                 sw_mode: info.sw_mode,
+                                samples: info.samples,
                             })
                             .map_err(|e| e.to_string())?;
                             let samp_desc = lookup_sampler(sampler_id)?;
@@ -1501,6 +1557,15 @@ pub(crate) fn build_graphics_pipeline_state(
 
     let ps_writes_depth = state.fs_writes_depth || fs_bin.exports.iter().any(|&(t, _)| t == 8);
     let ps_uses_kill = gir_uses_kill(fs_func);
+    let sample_count = match state.sample_count {
+        0 | 1 => 1u8,
+        4 => 4u8,
+        other => {
+            return Err(format!(
+                "unsupported graphics pipeline sample_count {other} (expected 1 or 4)"
+            ))
+        }
+    };
 
     Ok(GraphicsPipelineState {
         vs_va,
@@ -1531,6 +1596,7 @@ pub(crate) fn build_graphics_pipeline_state(
         depth_stencil: ds,
         blend_attachments,
         blend_constants: [0.0; 4],
+        sample_count,
     })
 }
 
@@ -2422,8 +2488,9 @@ pub(crate) fn is_fast_graphics_target(
     kind: DirectImageKind,
     pitch_bytes: u32,
     color_pitch: u32,
+    samples: u8,
 ) -> bool {
-    kind.color_format() == Some(ColorFormat::Rgba8Unorm) && pitch_bytes == color_pitch
+    samples == 1 && kind.color_format() == Some(ColorFormat::Rgba8Unorm) && pitch_bytes == color_pitch
 }
 
 /// Validate one non-empty SBT region (`Miss`, `HitGroup`, or `Callable`) in `TraceRays`.
@@ -3304,4 +3371,291 @@ pub(crate) fn pack_rt_handles(
         dst[8..12].copy_from_slice(&(g_idx as u32).to_le_bytes());
     }
     Ok((out, RT_HANDLE_SIZE))
+}
+
+fn color_formats_resolve_compatible(src: ColorFormat, dst: ColorFormat) -> bool {
+    src == dst
+        || matches!(
+            (src, dst),
+            (ColorFormat::Rgba8Unorm, ColorFormat::Rgba8Srgb)
+                | (ColorFormat::Rgba8Srgb, ColorFormat::Rgba8Unorm)
+                | (ColorFormat::Bgra8Unorm, ColorFormat::Bgra8Srgb)
+                | (ColorFormat::Bgra8Srgb, ColorFormat::Bgra8Unorm)
+        )
+}
+
+/// Validate a [`ResolveImageCmd`] against resident `src` (4× MSAA) and `dst` (1×) metadata.
+pub(crate) fn validate_resolve_image_cmd(
+    cmd: &ResolveImageCmd,
+    src_kind: DirectImageKind,
+    src_samples: u8,
+    src_width: u32,
+    src_height: u32,
+    dst_kind: DirectImageKind,
+    dst_samples: u8,
+    dst_width: u32,
+    dst_height: u32,
+) -> Result<(), String> {
+    if src_samples != 4 {
+        return Err(format!(
+            "ResolveImage src image {} must be 4x MSAA (got {src_samples}x)",
+            cmd.src_image_id
+        ));
+    }
+    if dst_samples != 1 {
+        return Err(format!(
+            "ResolveImage dst image {} must be 1x single-sampled (got {dst_samples}x)",
+            cmd.dst_image_id
+        ));
+    }
+    let Some(src_fmt) = src_kind.color_format() else {
+        return Err(format!(
+            "ResolveImage src image {} must have a color format",
+            cmd.src_image_id
+        ));
+    };
+    let Some(dst_fmt) = dst_kind.color_format() else {
+        return Err(format!(
+            "ResolveImage dst image {} must have a color format",
+            cmd.dst_image_id
+        ));
+    };
+    if !color_formats_resolve_compatible(src_fmt, dst_fmt) {
+        return Err(format!(
+            "ResolveImage incompatible color formats {src_fmt:?} -> {dst_fmt:?}"
+        ));
+    }
+    for r in &cmd.regions {
+        if r.layer_count != 1 || r.src_layer != 0 || r.dst_layer != 0 {
+            return Err("ResolveImage requires layer_count == 1 and src_layer == dst_layer == 0".into());
+        }
+        if r.width == 0 || r.height == 0 {
+            return Err("ResolveImage region width and height must be > 0".into());
+        }
+        if r.src_x < 0 || r.src_y < 0 || r.dst_x < 0 || r.dst_y < 0 {
+            return Err("ResolveImage region offsets must be non-negative".into());
+        }
+        let sx_end = u64::from(r.src_x as u32)
+            .checked_add(u64::from(r.width))
+            .ok_or("ResolveImage src x range overflow")?;
+        let sy_end = u64::from(r.src_y as u32)
+            .checked_add(u64::from(r.height))
+            .ok_or("ResolveImage src y range overflow")?;
+        let dx_end = u64::from(r.dst_x as u32)
+            .checked_add(u64::from(r.width))
+            .ok_or("ResolveImage dst x range overflow")?;
+        let dy_end = u64::from(r.dst_y as u32)
+            .checked_add(u64::from(r.height))
+            .ok_or("ResolveImage dst y range overflow")?;
+        if sx_end > u64::from(src_width) || sy_end > u64::from(src_height) {
+            return Err("ResolveImage src region out of bounds".into());
+        }
+        if dx_end > u64::from(dst_width) || dy_end > u64::from(dst_height) {
+            return Err("ResolveImage dst region out of bounds".into());
+        }
+    }
+    Ok(())
+}
+
+/// Build the built-in GFX12 4× MSAA -> 1× color resolve compute shader SPIR-V.
+///
+/// Bindings:
+/// - `(0, 0)`: `OpTypeImage(f32, Dim2D, depth=0, arrayed=0, ms=1, sampled=1)` (`src`)
+/// - `(0, 1)`: `OpTypeImage(f32, Dim2D, depth=0, arrayed=0, ms=0, sampled=2, Rgba8)` (`dst`)
+/// - Push constant (24 B): `[src_x, src_y, dst_x, dst_y, width, height]` (`i32 × 6`)
+pub(crate) fn build_msaa4x_resolve_compute_spv() -> Vec<u8> {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::{Builder, Operand};
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, Dim, ExecutionMode, ExecutionModel,
+        FunctionControl, ImageFormat as SpvImageFormat, ImageOperands, MemoryModel,
+        SelectionControl, StorageClass,
+    };
+
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let bool_ty = b.type_bool();
+    let u32_ty = b.type_int(32, 0);
+    let i32_ty = b.type_int(32, 1);
+    let f32_ty = b.type_float(32, None);
+    let ivec2 = b.type_vector(i32_ty, 2);
+    let uvec3 = b.type_vector(u32_ty, 3);
+    let vec4 = b.type_vector(f32_ty, 4);
+    let fn_void = b.type_function(void, vec![]);
+
+    let src_img_ty = b.type_image(
+        f32_ty,
+        Dim::Dim2D,
+        0,
+        0,
+        1,
+        1,
+        SpvImageFormat::Unknown,
+        None,
+    );
+    let dst_img_ty = b.type_image(
+        f32_ty,
+        Dim::Dim2D,
+        0,
+        0,
+        0,
+        2,
+        SpvImageFormat::Rgba8,
+        None,
+    );
+    let ptr_src = b.type_pointer(None, StorageClass::UniformConstant, src_img_ty);
+    let ptr_dst = b.type_pointer(None, StorageClass::UniformConstant, dst_img_ty);
+    let src_var = b.variable(ptr_src, None, StorageClass::UniformConstant, None);
+    b.decorate(src_var, Decoration::DescriptorSet, vec![Operand::LiteralBit32(0)]);
+    b.decorate(src_var, Decoration::Binding, vec![Operand::LiteralBit32(0)]);
+    let dst_var = b.variable(ptr_dst, None, StorageClass::UniformConstant, None);
+    b.decorate(dst_var, Decoration::DescriptorSet, vec![Operand::LiteralBit32(0)]);
+    b.decorate(dst_var, Decoration::Binding, vec![Operand::LiteralBit32(1)]);
+
+    let push_st = b.type_struct(vec![i32_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty]);
+    b.decorate(push_st, Decoration::Block, vec![]);
+    for m in 0..6u32 {
+        b.member_decorate(
+            push_st,
+            m,
+            Decoration::Offset,
+            vec![Operand::LiteralBit32(m * 4)],
+        );
+    }
+    let ptr_push_st = b.type_pointer(None, StorageClass::PushConstant, push_st);
+    let ptr_push_i32 = b.type_pointer(None, StorageClass::PushConstant, i32_ty);
+    let push_var = b.variable(ptr_push_st, None, StorageClass::PushConstant, None);
+
+    let ptr_in_uvec3 = b.type_pointer(None, StorageClass::Input, uvec3);
+    let gid_var = b.variable(ptr_in_uvec3, None, StorageClass::Input, None);
+    b.decorate(
+        gid_var,
+        Decoration::BuiltIn,
+        vec![Operand::BuiltIn(BuiltIn::GlobalInvocationId)],
+    );
+
+    let c_u: Vec<_> = (0..6u32).map(|i| b.constant_bit32(u32_ty, i)).collect();
+    let c_s: Vec<_> = (0..4u32).map(|i| b.constant_bit32(i32_ty, i)).collect();
+    let c_quarter = b.constant_bit32(f32_ty, 0.25f32.to_bits());
+
+    let main = b
+        .begin_function(void, None, FunctionControl::NONE, fn_void)
+        .expect("begin_function");
+    b.begin_block(None).expect("entry block");
+
+    let gid = b.load(uvec3, None, gid_var, None, vec![]).expect("load gid");
+    let gx_u = b.composite_extract(u32_ty, None, gid, vec![0]).unwrap();
+    let gy_u = b.composite_extract(u32_ty, None, gid, vec![1]).unwrap();
+    let gx = b.bitcast(i32_ty, None, gx_u).unwrap();
+    let gy = b.bitcast(i32_ty, None, gy_u).unwrap();
+
+    let pw = b.access_chain(ptr_push_i32, None, push_var, vec![c_u[4]]).unwrap();
+    let ph = b.access_chain(ptr_push_i32, None, push_var, vec![c_u[5]]).unwrap();
+    let w_i = b.load(i32_ty, None, pw, None, vec![]).unwrap();
+    let h_i = b.load(i32_ty, None, ph, None, vec![]).unwrap();
+    let w_u = b.bitcast(u32_ty, None, w_i).unwrap();
+    let h_u = b.bitcast(u32_ty, None, h_i).unwrap();
+
+    let in_x = b.u_less_than(bool_ty, None, gx_u, w_u).unwrap();
+    let in_y = b.u_less_than(bool_ty, None, gy_u, h_u).unwrap();
+    let in_bounds = b.logical_and(bool_ty, None, in_x, in_y).unwrap();
+
+    let then_blk = b.id();
+    let merge_blk = b.id();
+    b.selection_merge(merge_blk, SelectionControl::NONE).unwrap();
+    b.branch_conditional(in_bounds, then_blk, merge_blk, vec![]).unwrap();
+
+    b.begin_block(Some(then_blk)).unwrap();
+    let psx = b.access_chain(ptr_push_i32, None, push_var, vec![c_u[0]]).unwrap();
+    let psy = b.access_chain(ptr_push_i32, None, push_var, vec![c_u[1]]).unwrap();
+    let pdx = b.access_chain(ptr_push_i32, None, push_var, vec![c_u[2]]).unwrap();
+    let pdy = b.access_chain(ptr_push_i32, None, push_var, vec![c_u[3]]).unwrap();
+    let sx0 = b.load(i32_ty, None, psx, None, vec![]).unwrap();
+    let sy0 = b.load(i32_ty, None, psy, None, vec![]).unwrap();
+    let dx0 = b.load(i32_ty, None, pdx, None, vec![]).unwrap();
+    let dy0 = b.load(i32_ty, None, pdy, None, vec![]).unwrap();
+
+    let sx = b.i_add(i32_ty, None, sx0, gx).unwrap();
+    let sy = b.i_add(i32_ty, None, sy0, gy).unwrap();
+    let dx = b.i_add(i32_ty, None, dx0, gx).unwrap();
+    let dy = b.i_add(i32_ty, None, dy0, gy).unwrap();
+
+    let src_coord = b.composite_construct(ivec2, None, vec![sx, sy]).unwrap();
+    let dst_coord = b.composite_construct(ivec2, None, vec![dx, dy]).unwrap();
+
+    let src_img = b.load(src_img_ty, None, src_var, None, vec![]).unwrap();
+    let dst_img = b.load(dst_img_ty, None, dst_var, None, vec![]).unwrap();
+
+    let s0 = b
+        .image_fetch(
+            vec4,
+            None,
+            src_img,
+            src_coord,
+            Some(ImageOperands::SAMPLE),
+            vec![Operand::IdRef(c_s[0])],
+        )
+        .unwrap();
+    let s1 = b
+        .image_fetch(
+            vec4,
+            None,
+            src_img,
+            src_coord,
+            Some(ImageOperands::SAMPLE),
+            vec![Operand::IdRef(c_s[1])],
+        )
+        .unwrap();
+    let s2 = b
+        .image_fetch(
+            vec4,
+            None,
+            src_img,
+            src_coord,
+            Some(ImageOperands::SAMPLE),
+            vec![Operand::IdRef(c_s[2])],
+        )
+        .unwrap();
+    let s3 = b
+        .image_fetch(
+            vec4,
+            None,
+            src_img,
+            src_coord,
+            Some(ImageOperands::SAMPLE),
+            vec![Operand::IdRef(c_s[3])],
+        )
+        .unwrap();
+
+    let s01 = b.f_add(vec4, None, s0, s1).unwrap();
+    let s23 = b.f_add(vec4, None, s2, s3).unwrap();
+    let sum = b.f_add(vec4, None, s01, s23).unwrap();
+    let scale = b
+        .composite_construct(vec4, None, vec![c_quarter, c_quarter, c_quarter, c_quarter])
+        .unwrap();
+    let avg = b.f_mul(vec4, None, sum, scale).unwrap();
+    b.image_write(dst_img, dst_coord, avg, None, vec![]).unwrap();
+    b.branch(merge_blk).unwrap();
+
+    b.begin_block(Some(merge_blk)).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+
+    b.entry_point(
+        ExecutionModel::GLCompute,
+        main,
+        "main",
+        vec![src_var, dst_var, push_var, gid_var],
+    );
+    b.execution_mode(main, ExecutionMode::LocalSize, [8u32, 8, 1]);
+
+    b.module()
+        .assemble()
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()
 }

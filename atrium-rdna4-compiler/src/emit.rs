@@ -173,22 +173,32 @@ impl<'a> E<'a> {
     fn emit(&mut self, m: &MI) {
         match m {
             MI::Valu { name, dst, sdst, src, neg } => {
+                let (dw, sws) = valu_widths(name);
                 let codes: Vec<u16> = src.iter().map(|s| self.code(*s)).collect();
-                let vreads: Vec<u16> = codes.iter().copied().filter(|c| *c >= 256).collect();
-                let sreads: Vec<u16> = codes.iter().copied().filter(|c| *c < 106 || *c == VCC_LO).collect();
-                let mut sreads = sreads;
+                let mut vreads: Vec<u16> = vec![];
+                let mut sreads: Vec<u16> = vec![];
+                for (i, s) in src.iter().enumerate() {
+                    let sw = sws.get(i).copied().unwrap_or(1) as u16;
+                    for r in self.regs(*s, sw) {
+                        if r >= 256 {
+                            vreads.push(r);
+                        } else if r < 106 || r == VCC_LO {
+                            sreads.push(r);
+                        }
+                    }
+                }
                 if *name == "V_DIV_FMAS_F32" {
                     sreads.push(VCC_LO);
                 }
                 let d = self.code(*dst);
                 let mut touch = vreads.clone();
                 if d >= 256 {
-                    touch.push(d);
+                    touch.extend(d..d + dw as u16);
                 }
                 self.wait_for(&touch);
                 let mut kregs = sreads.clone();
                 if d < 256 {
-                    kregs.push(d);
+                    kregs.extend(d..d + dw as u16);
                 }
                 if let Some(sd) = sdst {
                     kregs.push(self.code(*sd));
@@ -289,18 +299,9 @@ impl<'a> E<'a> {
                 }
             }
             MI::Global { name, vdst, vaddr, saddr, data, ioff, th, scope } => {
-                let width = |n: &str| -> u16 {
-                    if n.ends_with("B128") { 4 } else if n.ends_with("B96") { 3 } else if n.ends_with("B64") { 2 } else { 1 }
-                };
-                let w = width(name);
-                let dw = if name.contains("ATOMIC") { 1 } else { w };
-                let sw = if name.contains("CMPSWAP_B32") {
-                    2
-                } else if name.contains("CMPSWAP_B64") {
-                    4
-                } else {
-                    dw
-                };
+                let (dw, sw) = global_widths(name);
+                let dw = dw as u16;
+                let sw = sw as u16;
                 let mut touch = self.regs(*vaddr, 1);
                 if let Some(x) = data {
                     touch.extend(self.regs(*x, sw));
@@ -369,7 +370,7 @@ impl<'a> E<'a> {
                 } else if *name == "DS_BVH_STACK_PUSH4_POP1_RTN_B32" {
                     (1, 1, 4)
                 } else {
-                    let w = if name.ends_with("B128") { 4 } else if name.ends_with("B64") { 2 } else { 1 };
+                    let w = ds_width(name) as u16;
                     (w, w, w)
                 };
                 let mut touch = self.regs(*addr, 1);

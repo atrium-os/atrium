@@ -88,11 +88,13 @@ fn image_create_roundtrip() {
         mip_levels: 1,
         array_layers: 1,
         usage: 0x07,
+        samples: 1,
     };
     let r: ImageCreatePayload = roundtrip(&p);
     assert_eq!(r.width, 1280);
     assert_eq!(r.height, 720);
     assert_eq!(r.image_id, p.image_id);
+    assert_eq!(r.samples, 1);
 }
 
 #[test]
@@ -687,5 +689,244 @@ fn wave6_hostile_truncated_and_overflow_wire_decode() {
     assert!(matches!(
         fb.push_bind_descriptor_array(&too_many),
         Err(FrameDecodeError::InvalidLength { .. })
+    ));
+}
+
+#[test]
+fn wave7_capability_bits_and_image_samples_roundtrip() {
+    assert_eq!(HandshakeResponse::CAPS_MSAA_4X, 1 << 19);
+    assert_eq!(HandshakeResponse::CAPS_TIMELINE_SEMAPHORE, 1 << 20);
+    assert_eq!(HandshakeResponse::CAPS_SHADER_I64_F16, 1 << 21);
+
+    let hs = HandshakeResponse {
+        protocol_version: 1,
+        backend: BackendId::new(GpuVendor::Amd, 0x1201),
+        caps: HandshakeResponse::CAPS_MSAA_4X
+            | HandshakeResponse::CAPS_TIMELINE_SEMAPHORE
+            | HandshakeResponse::CAPS_SHADER_I64_F16,
+        max_frame_bytes: 1 << 20,
+        max_fences_inflight: 32,
+    };
+    let hs_back: HandshakeResponse = roundtrip(&hs);
+    assert_eq!(hs_back.caps, hs.caps);
+
+    for samples in [1u32, 4u32] {
+        let img = ImageCreatePayload {
+            image_id: ResourceId::new(IdNamespace::IcdRuntime, 0x90 + samples),
+            backing_region: ResourceId::new(IdNamespace::IcdRuntime, 0x91),
+            region_offset: 4096,
+            format: 37,
+            width: 1920,
+            height: 1080,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 2,
+            usage: 0x17,
+            samples,
+        };
+        let back: ImageCreatePayload = roundtrip(&img);
+        assert_eq!(back, img);
+        assert_eq!(back.samples, samples);
+    }
+}
+
+#[test]
+fn wave7_resolve_image_roundtrip_and_wire_layout() {
+    use aqueduct_gpu::{
+        FrameBuilder, FrameDecoder, FrameOp, ResolveImageCmd, ResolveImageRegion,
+        MAX_RESOLVE_REGIONS,
+    };
+
+    assert_eq!(FrameOp::ResolveImage.as_u16(), 0x0067);
+    assert_eq!(u16::from(FrameOp::ResolveImage), 0x0067);
+    assert_eq!(FrameOp::from_u16(0x0067), Some(FrameOp::ResolveImage));
+    assert_eq!(FrameOp::try_from(0x0067), Ok(FrameOp::ResolveImage));
+    assert!(FrameOp::ResolveImage.valid_for_frame());
+    assert_eq!(MAX_RESOLVE_REGIONS, 64);
+    assert_eq!(ResolveImageRegion::SIZE, 36);
+    assert_eq!(ResolveImageCmd::HEADER_SIZE, 12);
+
+    let region = ResolveImageRegion {
+        src_x: -4,
+        src_y: -8,
+        dst_x: 16,
+        dst_y: 32,
+        width: 640,
+        height: 480,
+        src_layer: 1,
+        dst_layer: 2,
+        layer_count: 3,
+    };
+    let rbytes = region.to_bytes();
+    assert_eq!(&rbytes[0..4], &(-4i32).to_le_bytes());
+    assert_eq!(&rbytes[4..8], &(-8i32).to_le_bytes());
+    assert_eq!(&rbytes[8..12], &16i32.to_le_bytes());
+    assert_eq!(&rbytes[12..16], &32i32.to_le_bytes());
+    assert_eq!(&rbytes[16..20], &640u32.to_le_bytes());
+    assert_eq!(&rbytes[20..24], &480u32.to_le_bytes());
+    assert_eq!(&rbytes[24..28], &1u32.to_le_bytes());
+    assert_eq!(&rbytes[28..32], &2u32.to_le_bytes());
+    assert_eq!(&rbytes[32..36], &3u32.to_le_bytes());
+    assert_eq!(ResolveImageRegion::from_bytes(&rbytes).unwrap(), region);
+
+    let cmd1 = ResolveImageCmd {
+        src_image_id: 100,
+        dst_image_id: 200,
+        regions: vec![region],
+    };
+    assert_eq!(cmd1.to_bytes().len(), 12 + 36);
+
+    let regions_max: Vec<ResolveImageRegion> = (0..MAX_RESOLVE_REGIONS as u32)
+        .map(|i| ResolveImageRegion {
+            src_x: i as i32,
+            src_y: (i * 2) as i32,
+            dst_x: (i * 3) as i32,
+            dst_y: (i * 4) as i32,
+            width: 16 + i,
+            height: 32 + i,
+            src_layer: i % 4,
+            dst_layer: (i + 1) % 4,
+            layer_count: 1,
+        })
+        .collect();
+    let cmd_max = ResolveImageCmd {
+        src_image_id: 300,
+        dst_image_id: 400,
+        regions: regions_max,
+    };
+    assert_eq!(cmd_max.to_bytes().len(), 12 + MAX_RESOLVE_REGIONS * 36);
+
+    let mut fb = FrameBuilder::new(8192);
+    fb.push_resolve_image(&cmd1).unwrap();
+    fb.push_resolve_image(&cmd_max).unwrap();
+    let buf = fb.into_buf();
+
+    let mut dec = FrameDecoder::new(&buf);
+    let (op, body) = dec.next().unwrap().unwrap();
+    assert_eq!(op, FrameOp::ResolveImage);
+    assert_eq!(ResolveImageCmd::from_bytes(body).unwrap(), cmd1);
+
+    let (op, body) = dec.next().unwrap().unwrap();
+    assert_eq!(op, FrameOp::ResolveImage);
+    assert_eq!(ResolveImageCmd::from_bytes(body).unwrap(), cmd_max);
+
+    assert!(dec.next().unwrap().is_none());
+}
+
+#[test]
+fn wave7_resolve_image_hostile_truncated_and_overflow_wire_decode() {
+    use aqueduct_gpu::{
+        FrameBodyError, FrameBuilder, FrameDecodeError, FrameOp, ResolveImageCmd,
+        ResolveImageRegion, MAX_RESOLVE_REGIONS,
+    };
+
+    assert_eq!(FrameOp::try_from(0x0068), Err(0x0068));
+
+    // ResolveImageRegion truncated / oversized.
+    assert!(matches!(
+        ResolveImageRegion::from_bytes(&[0u8; 35]),
+        Err(FrameBodyError::WrongLength { op: "ResolveImageRegion", expected: 36, got: 35 })
+    ));
+    assert!(matches!(
+        ResolveImageRegion::from_bytes(&[0u8; 37]),
+        Err(FrameBodyError::WrongLength { op: "ResolveImageRegion", expected: 36, got: 37 })
+    ));
+
+    // ResolveImageCmd truncated header.
+    assert!(matches!(
+        ResolveImageCmd::from_bytes(&[]),
+        Err(FrameBodyError::WrongLength { op: "ResolveImage", expected: 12, got: 0 })
+    ));
+    assert!(matches!(
+        ResolveImageCmd::from_bytes(&[0u8; 11]),
+        Err(FrameBodyError::WrongLength { op: "ResolveImage", expected: 12, got: 11 })
+    ));
+
+    // Zero region count is rejected.
+    let zero_count = [0u8; 12];
+    assert!(matches!(
+        ResolveImageCmd::from_bytes(&zero_count),
+        Err(FrameBodyError::CountZero { op: "ResolveImage" })
+    ));
+
+    // Exceeding MAX_RESOLVE_REGIONS (64) is rejected.
+    let mut over_count = [0u8; 12];
+    over_count[8..12].copy_from_slice(&((MAX_RESOLVE_REGIONS as u32) + 1).to_le_bytes());
+    assert!(matches!(
+        ResolveImageCmd::from_bytes(&over_count),
+        Err(FrameBodyError::CountTooLarge {
+            op: "ResolveImage",
+            count: 65,
+            max: 64,
+        })
+    ));
+
+    // Hostile u32::MAX region count (overflow guard).
+    let mut max_count = [0u8; 12];
+    max_count[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        ResolveImageCmd::from_bytes(&max_count),
+        Err(FrameBodyError::CountTooLarge {
+            op: "ResolveImage",
+            max: 64,
+            ..
+        })
+    ));
+
+    // Declared region_count=2 with only 1 region present.
+    let mut short_body = vec![0u8; 12 + ResolveImageRegion::SIZE];
+    short_body[8..12].copy_from_slice(&2u32.to_le_bytes());
+    assert!(matches!(
+        ResolveImageCmd::from_bytes(&short_body),
+        Err(FrameBodyError::WrongLength {
+            op: "ResolveImage",
+            expected: 84,
+            got: 48,
+        })
+    ));
+
+    // Trailing extra byte after valid 1-region body.
+    let mut trailing_body = vec![0u8; 12 + ResolveImageRegion::SIZE + 1];
+    trailing_body[8..12].copy_from_slice(&1u32.to_le_bytes());
+    assert!(matches!(
+        ResolveImageCmd::from_bytes(&trailing_body),
+        Err(FrameBodyError::WrongLength {
+            op: "ResolveImage",
+            expected: 48,
+            got: 49,
+        })
+    ));
+
+    // FrameBuilder rejects empty or oversized region vectors upfront.
+    let mut fb = FrameBuilder::new(1 << 20);
+    let empty_cmd = ResolveImageCmd {
+        src_image_id: 1,
+        dst_image_id: 2,
+        regions: Vec::new(),
+    };
+    assert!(matches!(
+        fb.push_resolve_image(&empty_cmd),
+        Err(FrameDecodeError::InvalidLength { length: 0, .. })
+    ));
+
+    let region = ResolveImageRegion {
+        src_x: 0,
+        src_y: 0,
+        dst_x: 0,
+        dst_y: 0,
+        width: 16,
+        height: 16,
+        src_layer: 0,
+        dst_layer: 0,
+        layer_count: 1,
+    };
+    let too_many_cmd = ResolveImageCmd {
+        src_image_id: 1,
+        dst_image_id: 2,
+        regions: vec![region; MAX_RESOLVE_REGIONS + 1],
+    };
+    assert!(matches!(
+        fb.push_resolve_image(&too_many_cmd),
+        Err(FrameDecodeError::InvalidLength { length: 65, .. })
     ));
 }

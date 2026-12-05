@@ -13,6 +13,7 @@ use std::collections::HashMap;
 struct F<'a> {
     f: &'a mut Function,
     k: HashMap<ValueId, u32>,
+    k64: HashMap<ValueId, u64>,
     tz: HashMap<ValueId, u32>,
     subst: HashMap<ValueId, ValueId>,
     new_consts: HashMap<u32, ValueId>,
@@ -25,6 +26,7 @@ enum Rewrite {
     Keep,
     Alias(ValueId),
     Const(u32),
+    Const64(u64),
     Op(Op),
 }
 
@@ -55,18 +57,42 @@ impl<'a> F<'a> {
     fn rewrite(&mut self, op: &Op, res: ValueId) -> Rewrite {
         let ty = self.f.ty(res);
         let kv = |v: &ValueId| self.k.get(v).copied();
+        let kv64 = |v: &ValueId| self.k64.get(v).copied();
         // Full constant evaluation of scalar ops.
         if matches!(op, Op::Un(..) | Op::Bin(..) | Op::Fma(..) | Op::Cmp(..) | Op::Conv(..)) {
-            let args: Option<Vec<u32>> = op.operands().iter().map(kv).collect();
-            if let Some(a) = args {
-                if let Some(r) = eval(op, &a, ty == Ty::BOOL) {
+            let operand_lanes: Option<Vec<[u32; 4]>> = op
+                .operands()
+                .iter()
+                .map(|v| {
+                    if self.f.ty(*v) == Ty::I64 {
+                        kv64(v).map(|x| [x as u32, (x >> 32) as u32, 0, 0])
+                    } else {
+                        kv(v).map(|x| [x, 0, 0, 0])
+                    }
+                })
+                .collect();
+            if let Some(lanes) = operand_lanes {
+                if ty == Ty::I64 {
+                    if let Some(r) = crate::interp::eval64(op, &lanes) {
+                        return Rewrite::Const64(r);
+                    }
+                } else if lanes.iter().all(|l| l[1] == 0) && op.operands().iter().all(|v| self.f.ty(*v) != Ty::I64) {
+                    let a: Vec<u32> = lanes.iter().map(|l| l[0]).collect();
+                    if let Some(r) = eval(op, &a, ty == Ty::BOOL) {
+                        return Rewrite::Const(r);
+                    }
+                } else if let Some(r) = crate::interp::eval_mixed32(op, &lanes) {
                     return Rewrite::Const(r);
                 }
             }
         }
         match op {
-            Op::Bitcast(a) if ty.comps() == 1 => match kv(a) {
+            Op::Bitcast(a) if ty.comps() == 1 && ty.bytes() == 4 => match kv(a) {
                 Some(b) => Rewrite::Const(b),
+                None => Rewrite::Keep,
+            },
+            Op::Bitcast(a) if ty == Ty::I64 => match kv64(a) {
+                Some(b) => Rewrite::Const64(b),
                 None => Rewrite::Keep,
             },
             Op::Select(c, t, e) => match kv(c) {
@@ -183,6 +209,10 @@ impl<'a> F<'a> {
                                 inst.op = Op::Const(b);
                                 self.changed = true;
                             }
+                            Rewrite::Const64(b) => {
+                                inst.op = Op::ConstI64(b);
+                                self.changed = true;
+                            }
                             Rewrite::Op(op) => {
                                 inst.op = op;
                                 self.changed = true;
@@ -190,6 +220,8 @@ impl<'a> F<'a> {
                         }
                         if let Op::Const(b) = inst.op {
                             self.k.insert(res, b);
+                        } else if let Op::ConstI64(b) = inst.op {
+                            self.k64.insert(res, b);
                         }
                         self.note_tz(res, &inst.op);
                         self.defs.insert(res, inst.op.clone());
@@ -243,6 +275,7 @@ pub fn fold(f: &mut Function) -> bool {
     let mut s = F {
         f,
         k: HashMap::new(),
+        k64: HashMap::new(),
         tz: HashMap::new(),
         subst: HashMap::new(),
         new_consts: HashMap::new(),

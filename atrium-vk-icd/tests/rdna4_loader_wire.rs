@@ -1883,4 +1883,453 @@ fn phase6b_descriptor_indexing_queries_indirect_count_wire_gate() {
     assert!(rec.query_pools.is_empty());
 }
 
+#[test]
+fn wave7_msaa_timeline_i64_f16_and_templates_wire_gate() {
+    use ash::vk::Handle;
+    use std::ffi::c_void;
+    use std::time::Duration;
+
+    let sock_path = common::tmp_socket("rdna4_wave7_wire");
+    let _ = std::fs::remove_file(&sock_path);
+    let _env_guard = common::EnvLock::set(&sock_path);
+    let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+    let ops = Arc::new(Mutex::new(RecordedOps::default()));
+    let backend_ops = Arc::clone(&ops);
+    let wave7_caps = HandshakeResponse::CAPS_DESCRIPTOR_INDEXING
+        | HandshakeResponse::CAPS_MSAA_4X
+        | HandshakeResponse::CAPS_TIMELINE_SEMAPHORE
+        | HandshakeResponse::CAPS_SHADER_I64_F16;
+
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept client");
+        let conn = Connection::wrap(stream).expect("wrap socket");
+        let backend = Arc::new(MockFullRdna4Backend::new_with_caps(
+            backend_ops,
+            wave7_caps,
+        ));
+        let _ = Session::new(conn, backend).run();
+    });
+
+    {
+        let entry = unsafe {
+            ash::Entry::from_static_fn(ash::StaticFn {
+                get_instance_proc_addr: icd_get_instance_proc_addr,
+            })
+        };
+        let app_info = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+        let inst_info = vk::InstanceCreateInfo::default().application_info(&app_info);
+        let instance = unsafe { entry.create_instance(&inst_info, None) }.unwrap();
+        let phys = unsafe { instance.enumerate_physical_devices() }.unwrap()[0];
+
+        let mut v12_props = vk::PhysicalDeviceVulkan12Properties::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut v12_props);
+        unsafe { instance.get_physical_device_properties2(phys, &mut props2) };
+        let sc14 = vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4;
+        assert!(props2.properties.limits.framebuffer_color_sample_counts.contains(sc14));
+        assert!(props2.properties.limits.framebuffer_depth_sample_counts.contains(sc14));
+        assert_eq!(props2.properties.limits.storage_image_sample_counts, vk::SampleCountFlags::TYPE_1);
+        assert!(v12_props.framebuffer_integer_color_sample_counts.contains(sc14));
+
+        let ifp_rgba = unsafe {
+            instance.get_physical_device_image_format_properties(
+                phys,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageType::TYPE_2D,
+                vk::ImageTiling::OPTIMAL,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+                vk::ImageCreateFlags::empty(),
+            )
+        }
+        .unwrap();
+        assert_eq!(ifp_rgba.sample_counts, sc14);
+
+        let exts = unsafe { instance.enumerate_device_extension_properties(phys) }.unwrap();
+        assert!(exts.iter().any(|e| {
+            let name = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
+            name.to_bytes() == b"VK_KHR_timeline_semaphore" && e.spec_version == 2
+        }));
+
+        let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut v11)
+            .push_next(&mut v12);
+        unsafe { instance.get_physical_device_features2(phys, &mut f2) };
+        assert_eq!(f2.features.shader_int64, vk::TRUE);
+        assert_eq!(v11.storage_buffer16_bit_access, vk::TRUE);
+        assert_eq!(v12.timeline_semaphore, vk::TRUE);
+        assert_eq!(v12.shader_buffer_int64_atomics, vk::TRUE);
+        assert_eq!(v12.shader_float16, vk::TRUE);
+
+        let dev_exts = [
+            c"VK_KHR_dynamic_rendering".as_ptr(),
+            c"VK_KHR_synchronization2".as_ptr(),
+            c"VK_KHR_timeline_semaphore".as_ptr(),
+            c"VK_KHR_push_descriptor".as_ptr(),
+        ];
+        let q_prio = [1.0f32];
+        let q_info = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(0)
+            .queue_priorities(&q_prio)];
+        let en_core = vk::PhysicalDeviceFeatures::default().shader_int64(true);
+        let mut en_v11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
+        let mut en_v12 = vk::PhysicalDeviceVulkan12Features::default()
+            .timeline_semaphore(true)
+            .shader_buffer_int64_atomics(true)
+            .shader_float16(true);
+        let dev_ci = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&q_info)
+            .enabled_extension_names(&dev_exts)
+            .enabled_features(&en_core)
+            .push_next(&mut en_v11)
+            .push_next(&mut en_v12);
+        let device = unsafe { instance.create_device(phys, &dev_ci, None) }.unwrap();
+        let queue = unsafe { device.get_device_queue(0, 0) };
+
+        // 4x MSAA image + 1x resolve target + D32F 4x image.
+        let mem_msaa = unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default().allocation_size(256 * 1024).memory_type_index(0),
+                None,
+            )
+        }
+        .unwrap();
+        let mem_dst = unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default().allocation_size(256 * 1024).memory_type_index(0),
+                None,
+            )
+        }
+        .unwrap();
+        let mem_buf = unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default().allocation_size(4096).memory_type_index(0),
+                None,
+            )
+        }
+        .unwrap();
+
+        let msaa_ci = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D { width: 64, height: 64, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_4)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC);
+        let msaa_img = unsafe { device.create_image(&msaa_ci, None) }.unwrap();
+        let reqs = unsafe { device.get_image_memory_requirements(msaa_img) };
+        assert_eq!((reqs.size, reqs.alignment), (65_536, 65_536));
+        unsafe { device.bind_image_memory(msaa_img, mem_msaa, 0) }.unwrap();
+
+        let dst_img = unsafe {
+            device.create_image(
+                &vk::ImageCreateInfo {
+                    samples: vk::SampleCountFlags::TYPE_1,
+                    usage: vk::ImageUsageFlags::COLOR_ATTACHMENT
+                        | vk::ImageUsageFlags::TRANSFER_SRC
+                        | vk::ImageUsageFlags::TRANSFER_DST,
+                    ..msaa_ci
+                },
+                None,
+            )
+        }
+        .unwrap();
+        unsafe { device.bind_image_memory(dst_img, mem_dst, 0) }.unwrap();
+
+        let subr = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .level_count(1)
+            .layer_count(1);
+        let msaa_view = unsafe {
+            device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(msaa_img)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(vk::Format::R8G8B8A8_UNORM)
+                    .subresource_range(subr),
+                None,
+            )
+        }
+        .unwrap();
+        let dst_view = unsafe {
+            device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(dst_img)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(vk::Format::R8G8B8A8_UNORM)
+                    .subresource_range(subr),
+                None,
+            )
+        }
+        .unwrap();
+
+        let buf = unsafe {
+            device.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(256)
+                    .usage(vk::BufferUsageFlags::STORAGE_BUFFER),
+                None,
+            )
+        }
+        .unwrap();
+        unsafe { device.bind_buffer_memory(buf, mem_buf, 0) }.unwrap();
+
+        let dsl = unsafe {
+            device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&[
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(0)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                ]),
+                None,
+            )
+        }
+        .unwrap();
+        let pl = unsafe {
+            device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&[dsl]),
+                None,
+            )
+        }
+        .unwrap();
+        let dp = unsafe {
+            device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(1)
+                    .pool_sizes(&[vk::DescriptorPoolSize {
+                        ty: vk::DescriptorType::STORAGE_BUFFER,
+                        descriptor_count: 1,
+                    }]),
+                None,
+            )
+        }
+        .unwrap();
+        let ds = unsafe {
+            device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(dp)
+                    .set_layouts(&[dsl]),
+            )
+        }
+        .unwrap()[0];
+
+        let tmpl_entries = [vk::DescriptorUpdateTemplateEntry::default()
+            .dst_binding(0)
+            .descriptor_count(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .offset(0)
+            .stride(24)];
+        let tmpl_ds = unsafe {
+            device.create_descriptor_update_template(
+                &vk::DescriptorUpdateTemplateCreateInfo::default()
+                    .descriptor_update_entries(&tmpl_entries)
+                    .template_type(vk::DescriptorUpdateTemplateType::DESCRIPTOR_SET)
+                    .descriptor_set_layout(dsl),
+                None,
+            )
+        }
+        .unwrap();
+        let tmpl_push = unsafe {
+            device.create_descriptor_update_template(
+                &vk::DescriptorUpdateTemplateCreateInfo::default()
+                    .descriptor_update_entries(&tmpl_entries)
+                    .template_type(vk::DescriptorUpdateTemplateType::PUSH_DESCRIPTORS_KHR)
+                    .pipeline_bind_point(vk::PipelineBindPoint::COMPUTE)
+                    .pipeline_layout(pl)
+                    .set(0),
+                None,
+            )
+        }
+        .unwrap();
+        let dbi = vk::DescriptorBufferInfo::default().buffer(buf).offset(0).range(128);
+        unsafe {
+            device.update_descriptor_set_with_template(
+                ds,
+                tmpl_ds,
+                (&dbi as *const vk::DescriptorBufferInfo).cast(),
+            );
+        }
+
+        let cp = unsafe {
+            device.create_command_pool(&vk::CommandPoolCreateInfo::default(), None)
+        }
+        .unwrap();
+        let cb = unsafe {
+            device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(cp)
+                    .command_buffer_count(1),
+            )
+        }
+        .unwrap()[0];
+        unsafe {
+            device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).unwrap();
+            let push_khr = vk::CommandBuffer::from_raw(cb.as_raw());
+            let push_fn_ptr = instance
+                .get_device_proc_addr(device.handle(), c"vkCmdPushDescriptorSetWithTemplateKHR".as_ptr())
+                .expect("vkCmdPushDescriptorSetWithTemplateKHR");
+            let push_fn: unsafe extern "C" fn(vk::CommandBuffer, vk::DescriptorUpdateTemplate, vk::PipelineLayout, u32, *const c_void) =
+                std::mem::transmute(push_fn_ptr);
+            push_fn(push_khr, tmpl_push, pl, 0, (&dbi as *const vk::DescriptorBufferInfo).cast());
+
+            let catt = vk::RenderingAttachmentInfo::default()
+                .image_view(msaa_view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .resolve_mode(vk::ResolveModeFlags::AVERAGE)
+                .resolve_image_view(dst_view)
+                .resolve_image_layout(vk::ImageLayout::GENERAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::DONT_CARE);
+            let ri = vk::RenderingInfo::default()
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: vk::Extent2D { width: 64, height: 64 },
+                })
+                .layer_count(1)
+                .color_attachments(std::slice::from_ref(&catt));
+            device.cmd_begin_rendering(cb, &ri);
+            device.cmd_end_rendering(cb);
+            device.cmd_resolve_image2(
+                cb,
+                &vk::ResolveImageInfo2::default()
+                    .src_image(msaa_img)
+                    .src_image_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .dst_image(dst_img)
+                    .dst_image_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .regions(&[vk::ImageResolve2::default()
+                        .src_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .dst_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .extent(vk::Extent3D { width: 16, height: 16, depth: 1 })]),
+            );
+            device.end_command_buffer(cb).unwrap();
+        }
+
+        // Cross-thread Vulkan 1.2 timeline semaphore synchronization.
+        let mut stci = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(0);
+        let tsem = unsafe {
+            device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut stci), None)
+        }
+        .unwrap();
+        assert_eq!(unsafe { device.get_semaphore_counter_value(tsem) }, Ok(0));
+        assert_eq!(
+            unsafe {
+                device.wait_semaphores(
+                    &vk::SemaphoreWaitInfo::default()
+                        .semaphores(&[tsem])
+                        .values(&[1]),
+                    0,
+                )
+            },
+            Err(vk::Result::TIMEOUT)
+        );
+
+        let d2 = device.clone();
+        let q_raw = queue.as_raw();
+        let cb_raw = cb.as_raw();
+        let sem_raw = tsem.as_raw();
+        let submitter = thread::spawn(move || {
+            let q2 = vk::Queue::from_raw(q_raw);
+            let s2 = vk::Semaphore::from_raw(sem_raw);
+            let cb2 = vk::CommandBuffer::from_raw(cb_raw);
+            let wait_1 = [1u64];
+            let sig_2 = [2u64];
+            let mut tssi = vk::TimelineSemaphoreSubmitInfo::default()
+                .wait_semaphore_values(&wait_1)
+                .signal_semaphore_values(&sig_2);
+            let si = vk::SubmitInfo::default()
+                .wait_semaphores(std::slice::from_ref(&s2))
+                .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS])
+                .command_buffers(std::slice::from_ref(&cb2))
+                .signal_semaphores(std::slice::from_ref(&s2))
+                .push_next(&mut tssi);
+            unsafe { d2.queue_submit(q2, &[si], vk::Fence::null()) }.unwrap();
+            unsafe {
+                d2.wait_semaphores(
+                    &vk::SemaphoreWaitInfo::default()
+                        .semaphores(&[s2])
+                        .values(&[2]),
+                    2_000_000_000,
+                )
+            }
+            .unwrap();
+        });
+        thread::sleep(Duration::from_millis(15));
+        unsafe {
+            device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(tsem).value(1))
+        }
+        .unwrap();
+        submitter.join().unwrap();
+
+        unsafe {
+            device.queue_submit2(
+                queue,
+                &[vk::SubmitInfo2::default()
+                    .wait_semaphore_infos(&[vk::SemaphoreSubmitInfo::default()
+                        .semaphore(tsem)
+                        .value(2)])
+                    .command_buffer_infos(&[vk::CommandBufferSubmitInfo::default()
+                        .command_buffer(cb)])
+                    .signal_semaphore_infos(&[vk::SemaphoreSubmitInfo::default()
+                        .semaphore(tsem)
+                        .value(3)])],
+                vk::Fence::null(),
+            )
+        }
+        .unwrap();
+        assert_eq!(unsafe { device.get_semaphore_counter_value(tsem) }, Ok(3));
+
+        unsafe {
+            device.destroy_semaphore(tsem, None);
+            device.destroy_descriptor_update_template(tmpl_ds, None);
+            device.destroy_descriptor_update_template(tmpl_push, None);
+            device.destroy_command_pool(cp, None);
+            device.destroy_buffer(buf, None);
+            device.free_memory(mem_buf, None);
+            device.destroy_image_view(msaa_view, None);
+            device.destroy_image_view(dst_view, None);
+            device.destroy_image(msaa_img, None);
+            device.destroy_image(dst_img, None);
+            device.free_memory(mem_msaa, None);
+            device.free_memory(mem_dst, None);
+            device.destroy_descriptor_pool(dp, None);
+            device.destroy_pipeline_layout(pl, None);
+            device.destroy_descriptor_set_layout(dsl, None);
+            device.destroy_device(None);
+            instance.destroy_instance(None);
+        }
+    }
+
+    srv.join().expect("server thread cleanly exits");
+
+    let rec = ops.lock().unwrap();
+    assert_eq!(rec.images.len(), 2);
+    assert_eq!(rec.images[0].1.samples, 4);
+    assert_eq!(rec.images[1].1.samples, 1);
+    let resolve_cmds: Vec<aqueduct_gpu::frame::ResolveImageCmd> = rec
+        .frame_ops
+        .iter()
+        .filter(|(op, _)| *op == FrameOp::ResolveImage)
+        .map(|(_, b)| aqueduct_gpu::frame::ResolveImageCmd::from_bytes(b).unwrap())
+        .collect();
+    assert_eq!(resolve_cmds.len(), 4);
+    assert_eq!(resolve_cmds[0].regions[0].width, 64);
+    assert_eq!(resolve_cmds[1].regions[0].width, 16);
+}
+
 

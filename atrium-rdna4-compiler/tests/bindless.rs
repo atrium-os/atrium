@@ -210,7 +210,7 @@ fn descriptor_array_abi_layout_is_sorted_and_16_byte_aligned() {
     }));
     f.body.push(Node::Inst(Inst {
         result: Some(img),
-        op: Op::ImageLoadIndexed { set: 0, binding: 3, array_index: z, non_uniform: false, coord: xy, lod: None },
+        op: Op::ImageLoadIndexed { set: 0, binding: 3, array_index: z, non_uniform: false, coord: xy, lod: None, sample: None },
     }));
     f.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 0 }, z, r) }));
     f.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 0 }, z, samp) }));

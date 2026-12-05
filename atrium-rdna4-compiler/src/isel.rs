@@ -35,6 +35,7 @@ pub(crate) struct Isel<'a> {
     pub vregs: Vec<VRegInfo>,
     map: HashMap<ValueId, (VR, u8)>,
     pub(crate) consts: HashMap<ValueId, u32>,
+    pub(crate) consts64: HashMap<ValueId, u64>,
     uses: HashMap<ValueId, usize>,
     /// `IAdd(x, k)` values used only as memory offsets: folded into the
     /// instruction's immediate offset, never computed.
@@ -380,6 +381,7 @@ impl<'a> Isel<'a> {
             vregs: vec![],
             map: HashMap::new(),
             consts: HashMap::new(),
+            consts64: HashMap::new(),
             uses,
             labels: 0,
             ret: 0,
@@ -410,6 +412,11 @@ impl<'a> Isel<'a> {
 
     /// VALU op; materialises extra distinct literals (VOP3 takes one).
     pub(crate) fn valu(&mut self, name: &'static str, dst: O, src: Vec<O>, neg: u8) {
+        self.valu_sdst(name, dst, None, src, neg);
+    }
+
+    /// VALU op with optional scalar destination (`VOP3_SDST_ENC`), materialising extra literals.
+    pub(crate) fn valu_sdst(&mut self, name: &'static str, dst: O, sdst: Option<O>, src: Vec<O>, neg: u8) {
         let mut lit: Option<u32> = None;
         let mut src2 = vec![];
         for s in src {
@@ -429,7 +436,16 @@ impl<'a> Isel<'a> {
                 _ => src2.push(s),
             }
         }
-        self.mi.push(MI::Valu { name, dst, sdst: None, src: src2, neg });
+        self.mi.push(MI::Valu { name, dst, sdst, src: src2, neg });
+    }
+
+    /// Number of 32-bit VGPR/dword slots occupied by `ty`.
+    pub(crate) fn dwords(ty: Ty) -> u8 {
+        if ty.scalar() == Scalar::I64 {
+            2 * ty.comps() as u8
+        } else {
+            ty.comps() as u8
+        }
     }
 
     pub(crate) fn ty(&self, v: ValueId) -> Ty {
@@ -441,6 +457,9 @@ impl<'a> Isel<'a> {
 
     /// Operand for component `c` of value `v`.
     pub(crate) fn src(&self, v: ValueId, c: u8) -> Result<O, Error> {
+        if let Some(b) = self.consts64.get(&v) {
+            return Ok(O::Imm(if c == 0 { *b as u32 } else { (*b >> 32) as u32 }));
+        }
         if let Some(b) = self.consts.get(&v) {
             return Ok(O::Imm(if self.ty(v) == Ty::BOOL { if *b != 0 { u32::MAX } else { 0 } } else { *b }));
         }
@@ -455,10 +474,10 @@ impl<'a> Isel<'a> {
         if self.ty(v).scalar() == Scalar::Bool {
             return unsup("bool vector data");
         }
-        if let (Some((r, o)), None) = (self.map.get(&v).copied(), self.consts.get(&v)) {
+        if let (Some((r, o)), None, None) = (self.map.get(&v).copied(), self.consts.get(&v), self.consts64.get(&v)) {
             return Ok(O::R(r, o));
         }
-        let n = self.ty(v).comps() as u8;
+        let n = Self::dwords(self.ty(v));
         let g = self.vreg(Class::V, n);
         for c in 0..n {
             let s = self.src(v, c)?;
@@ -468,7 +487,7 @@ impl<'a> Isel<'a> {
     }
 
     pub(crate) fn def_v(&mut self, v: ValueId) -> VR {
-        let n = self.ty(v).comps() as u8;
+        let n = Self::dwords(self.ty(v));
         let r = self.vreg(Class::V, n);
         self.map.insert(v, (r, 0));
         r
@@ -500,12 +519,16 @@ impl<'a> Isel<'a> {
     /// constant, a component of something else, or aliased by another
     /// value), and every use of it is counted in `inside`.
     fn shareable(&self, q: ValueId) -> bool {
-        if self.consts.contains_key(&q) || self.ty(q) == Ty::BOOL || self.alias_root.contains_key(&q) {
+        if self.consts.contains_key(&q)
+            || self.consts64.contains_key(&q)
+            || self.ty(q) == Ty::BOOL
+            || self.alias_root.contains_key(&q)
+        {
             return false;
         }
         let Some(&(r, 0)) = self.map.get(&q) else { return false };
         let info = self.vregs[r as usize];
-        if info.class != Class::V || info.size as usize != self.ty(q).comps() {
+        if info.class != Class::V || info.size != Self::dwords(self.ty(q)) {
             return false;
         }
         true
@@ -537,8 +560,8 @@ impl<'a> Isel<'a> {
     /// a temporary first; copies onto the same register are dropped.
     fn parallel_copy(&mut self, pairs: &[(ValueId, ValueId)]) -> Result<(), Error> {
         let regs_of = |s: &Self, v: ValueId| -> Vec<(VR, u8)> {
-            match (s.consts.get(&v), s.map.get(&v)) {
-                (None, Some(&(r, o))) => (0..s.ty(v).comps() as u8).map(|c| (r, o + c)).collect(),
+            match (s.consts.get(&v).is_some() || s.consts64.contains_key(&v), s.map.get(&v)) {
+                (false, Some(&(r, o))) => (0..Self::dwords(s.ty(v))).map(|c| (r, o + c)).collect(),
                 _ => vec![],
             }
         };
@@ -549,7 +572,7 @@ impl<'a> Isel<'a> {
                 *s2 != *src && regs_of(self, *d).iter().any(|x| sr.contains(x))
             });
             if clobbered && self.ty(*src) != Ty::BOOL {
-                let n = self.ty(*src).comps() as u8;
+                let n = Self::dwords(self.ty(*src));
                 let t = self.vreg(Class::V, n);
                 for c in 0..n {
                     let s = self.src(*src, c)?;
@@ -586,7 +609,7 @@ impl<'a> Isel<'a> {
             }
             return Ok(());
         }
-        for c in 0..self.ty(dst).comps() as u8 {
+        for c in 0..Self::dwords(self.ty(dst)) {
             let s = self.src(src, c)?;
             if s != O::R(d, o + c) {
                 self.valu("V_MOV_B32", O::R(d, o + c), vec![s], 0);
@@ -891,11 +914,32 @@ impl<'a> Isel<'a> {
             Op::Const(b) => {
                 self.consts.insert(res.unwrap(), *b);
             }
+            Op::ConstI64(b) => {
+                self.consts64.insert(res.unwrap(), *b);
+            }
             Op::Un(o, a) if rty == Some(Ty::BOOL) => {
                 debug_assert_eq!(*o, UnOp::Not);
                 let s = self.src(*a, 0)?;
                 let d = self.def_s(res.unwrap());
                 self.salu("S_NOT_B32", O::R(d, 0), vec![s]);
+            }
+            Op::Un(o, a) if rty == Some(Ty::I64) => {
+                let x0 = self.src(*a, 0)?;
+                let x1 = self.src(*a, 1)?;
+                let d = self.def_v(res.unwrap());
+                match o {
+                    UnOp::Not => {
+                        self.valu("V_NOT_B32", O::R(d, 0), vec![x0], 0);
+                        self.valu("V_NOT_B32", O::R(d, 1), vec![x1], 0);
+                    }
+                    UnOp::INeg => {
+                        let c0 = O::R(self.vreg(Class::S, 1), 0);
+                        let c1 = O::R(self.vreg(Class::S, 1), 0);
+                        self.valu_sdst("V_SUB_CO_U32", O::R(d, 0), Some(c0), vec![O::Imm(0), x0], 0);
+                        self.valu_sdst("V_SUB_CO_CI_U32", O::R(d, 1), Some(c1), vec![O::Imm(0), x1, c0], 0);
+                    }
+                    _ => return unsup(format!("64-bit unary {o:?}")),
+                }
             }
             Op::Un(o, a) => {
                 let s = self.src(*a, 0)?;
@@ -927,6 +971,59 @@ impl<'a> Isel<'a> {
                     _ => return Err(Error::Internal(format!("{o:?} on bool"))),
                 };
                 self.salu(name, O::R(d, 0), vec![x, y]);
+            }
+            Op::Bin(o, a, b) if rty == Some(Ty::I64) => {
+                let d = self.def_v(res.unwrap());
+                match o {
+                    BinOp::IAdd | BinOp::ISub => {
+                        let (x0, x1) = (self.src(*a, 0)?, self.src(*a, 1)?);
+                        let (y0, y1) = (self.src(*b, 0)?, self.src(*b, 1)?);
+                        let c0 = O::R(self.vreg(Class::S, 1), 0);
+                        let c1 = O::R(self.vreg(Class::S, 1), 0);
+                        let (lo_op, hi_op) = if *o == BinOp::IAdd {
+                            ("V_ADD_CO_U32", "V_ADD_CO_CI_U32")
+                        } else {
+                            ("V_SUB_CO_U32", "V_SUB_CO_CI_U32")
+                        };
+                        self.valu_sdst(lo_op, O::R(d, 0), Some(c0), vec![x0, y0], 0);
+                        self.valu_sdst(hi_op, O::R(d, 1), Some(c1), vec![x1, y1, c0], 0);
+                    }
+                    BinOp::IMul => {
+                        let (x0, x1) = (self.src(*a, 0)?, self.src(*a, 1)?);
+                        let (y0, y1) = (self.src(*b, 0)?, self.src(*b, 1)?);
+                        let hi0 = O::R(self.vreg(Class::V, 1), 0);
+                        let p1 = O::R(self.vreg(Class::V, 1), 0);
+                        let p2 = O::R(self.vreg(Class::V, 1), 0);
+                        self.valu("V_MUL_LO_U32", O::R(d, 0), vec![x0, y0], 0);
+                        self.valu("V_MUL_HI_U32", hi0, vec![x0, y0], 0);
+                        self.valu("V_MUL_LO_U32", p1, vec![x0, y1], 0);
+                        self.valu("V_MUL_LO_U32", p2, vec![x1, y0], 0);
+                        self.valu("V_ADD_NC_U32", O::R(d, 1), vec![hi0, p1], 0);
+                        self.valu("V_ADD_NC_U32", O::R(d, 1), vec![O::R(d, 1), p2], 0);
+                    }
+                    BinOp::And | BinOp::Or | BinOp::Xor => {
+                        let name = match o {
+                            BinOp::And => "V_AND_B32",
+                            BinOp::Or => "V_OR_B32",
+                            _ => "V_XOR_B32",
+                        };
+                        let (x0, x1) = (self.src(*a, 0)?, self.src(*a, 1)?);
+                        let (y0, y1) = (self.src(*b, 0)?, self.src(*b, 1)?);
+                        self.valu(name, O::R(d, 0), vec![x0, y0], 0);
+                        self.valu(name, O::R(d, 1), vec![x1, y1], 0);
+                    }
+                    BinOp::Shl | BinOp::LShr | BinOp::AShr => {
+                        let name = match o {
+                            BinOp::Shl => "V_LSHLREV_B64",
+                            BinOp::LShr => "V_LSHRREV_B64",
+                            _ => "V_ASHRREV_I64",
+                        };
+                        let shift = self.src(*b, 0)?;
+                        let val = self.vgroup(*a)?;
+                        self.valu(name, O::R(d, 0), vec![shift, val], 0);
+                    }
+                    _ => return unsup(format!("64-bit binary {o:?}")),
+                }
             }
             Op::Bin(o, a, b) => {
                 let (x, y) = (self.src(*a, 0)?, self.src(*b, 0)?);
@@ -963,6 +1060,22 @@ impl<'a> Isel<'a> {
                 self.valu("V_FMA_F32", d, s, 0);
             }
             Op::Cmp(o, a, b) => {
+                if self.ty(*a) == Ty::I64 {
+                    let x = self.vgroup(*a)?;
+                    let y = self.vgroup(*b)?;
+                    let d = O::R(self.def_s(res.unwrap()), 0);
+                    let name = match o {
+                        CmpOp::IEq => "V_CMP_EQ_U64",
+                        CmpOp::INe => "V_CMP_NE_U64",
+                        CmpOp::ULt => "V_CMP_LT_U64",
+                        CmpOp::ULe => "V_CMP_LE_U64",
+                        CmpOp::SLt => "V_CMP_LT_I64",
+                        CmpOp::SLe => "V_CMP_LE_I64",
+                        _ => return Err(Error::Internal(format!("float cmp {o:?} on i64"))),
+                    };
+                    self.valu(name, d, vec![x, y], 0);
+                    return Ok(());
+                }
                 let (x, y) = (self.src(*a, 0)?, self.src(*b, 0)?);
                 let d = O::R(self.def_s(res.unwrap()), 0);
                 if self.ty(*a) == Ty::BOOL {
@@ -1006,7 +1119,7 @@ impl<'a> Isel<'a> {
                     self.salu("S_OR_B32", O::R(d, 0), vec![O::R(d, 0), O::R(tmp, 0)]);
                     return Ok(());
                 }
-                let n = self.ty(r).comps() as u8;
+                let n = Self::dwords(self.ty(r));
                 let d = self.def_v(r);
                 for k in 0..n {
                     let (x, y) = (self.src(*t, k)?, self.src(*e, k)?);
@@ -1015,13 +1128,39 @@ impl<'a> Isel<'a> {
             }
             Op::Conv(o, a) => {
                 let s = self.src(*a, 0)?;
-                let d = O::R(self.def_v(res.unwrap()), 0);
+                let d_vr = self.def_v(res.unwrap());
+                let d = O::R(d_vr, 0);
                 match o {
                     ConvOp::SToF => self.valu("V_CVT_F32_I32", d, vec![s], 0),
                     ConvOp::UToF => self.valu("V_CVT_F32_U32", d, vec![s], 0),
                     ConvOp::FToS => self.valu("V_CVT_I32_F32", d, vec![s], 0),
                     ConvOp::FToU => self.valu("V_CVT_U32_F32", d, vec![s], 0),
                     ConvOp::BoolToI => self.valu("V_CNDMASK_B32", d, vec![O::Imm(0), O::Imm(1), s], 0),
+                    ConvOp::I32ToI64U => {
+                        self.valu("V_MOV_B32", O::R(d_vr, 0), vec![s], 0);
+                        self.valu("V_MOV_B32", O::R(d_vr, 1), vec![O::Imm(0)], 0);
+                    }
+                    ConvOp::I32ToI64S => {
+                        self.valu("V_MOV_B32", O::R(d_vr, 0), vec![s], 0);
+                        self.valu("V_ASHRREV_I32", O::R(d_vr, 1), vec![O::Imm(31), O::R(d_vr, 0)], 0);
+                    }
+                    ConvOp::I64ToI32 => {
+                        self.valu("V_MOV_B32", d, vec![s], 0);
+                    }
+                    ConvOp::F16ToF32 => self.valu("V_CVT_F32_F16", d, vec![s], 0),
+                    ConvOp::F32ToF16 => self.valu("V_CVT_F16_F32", d, vec![s], 0),
+                }
+            }
+            Op::Bitcast(a) if self.consts64.contains_key(a) => {
+                let k64 = self.consts64[a];
+                if rty == Some(Ty::I64) {
+                    self.consts64.insert(res.unwrap(), k64);
+                } else {
+                    let d = self.def_v(res.unwrap());
+                    self.valu("V_MOV_B32", O::R(d, 0), vec![O::Imm(k64 as u32)], 0);
+                    if Self::dwords(self.ty(res.unwrap())) > 1 {
+                        self.valu("V_MOV_B32", O::R(d, 1), vec![O::Imm((k64 >> 32) as u32)], 0);
+                    }
                 }
             }
             Op::Bitcast(a) | Op::Extract(a, _) if self.consts.contains_key(a) => {
@@ -1072,22 +1211,30 @@ impl<'a> Isel<'a> {
                 if self.ty(r) == Ty::BOOL {
                     return unsup("bool load");
                 }
-                let name = match self.ty(r).comps() {
-                    1 => "DS_LOAD_B32",
-                    2 => "DS_LOAD_B64",
-                    3 => "DS_LOAD_B96",
-                    _ => "DS_LOAD_B128",
+                let name = if self.ty(r) == Ty::F16 {
+                    "DS_LOAD_U16"
+                } else {
+                    match Self::dwords(self.ty(r)) {
+                        1 => "DS_LOAD_B32",
+                        2 => "DS_LOAD_B64",
+                        3 => "DS_LOAD_B96",
+                        _ => "DS_LOAD_B128",
+                    }
                 };
                 let (addr, o) = self.ds_address(*off)?;
                 let d = self.def_v(r);
                 self.mi.push(MI::Ds { name, vdst: Some(O::R(d, 0)), addr, data: None, data1: None, off: o });
             }
             Op::Store(Space::Workgroup, off, v) => {
-                let name = match self.ty(*v).comps() {
-                    1 => "DS_STORE_B32",
-                    2 => "DS_STORE_B64",
-                    3 => "DS_STORE_B96",
-                    _ => "DS_STORE_B128",
+                let name = if self.ty(*v) == Ty::F16 {
+                    "DS_STORE_B16"
+                } else {
+                    match Self::dwords(self.ty(*v)) {
+                        1 => "DS_STORE_B32",
+                        2 => "DS_STORE_B64",
+                        3 => "DS_STORE_B96",
+                        _ => "DS_STORE_B128",
+                    }
                 };
                 let (addr, o) = self.ds_address(*off)?;
                 let data = self.vgroup(*v)?;
@@ -1096,17 +1243,33 @@ impl<'a> Isel<'a> {
             Op::Atomic(o, Space::Workgroup, off, v) => {
                 let r = res.unwrap();
                 let used = self.uses.get(&r).copied().unwrap_or(0) > 0;
-                let name = match (o, used) {
-                    (AtomicOp::Add, true) => "DS_ADD_RTN_U32",
-                    (AtomicOp::Add, false) => "DS_ADD_U32",
-                    (AtomicOp::And, _) => "DS_AND_RTN_B32",
-                    (AtomicOp::Or, _) => "DS_OR_RTN_B32",
-                    (AtomicOp::Xor, _) => "DS_XOR_RTN_B32",
-                    (AtomicOp::SMin, _) => "DS_MIN_RTN_I32",
-                    (AtomicOp::SMax, _) => "DS_MAX_RTN_I32",
-                    (AtomicOp::UMin, _) => "DS_MIN_RTN_U32",
-                    (AtomicOp::UMax, _) => "DS_MAX_RTN_U32",
-                    (AtomicOp::Exchange, _) => "DS_STOREXCHG_RTN_B32",
+                let is_64 = self.ty(*v) == Ty::I64;
+                let name = if is_64 {
+                    match (o, used) {
+                        (AtomicOp::Add, true) => "DS_ADD_RTN_U64",
+                        (AtomicOp::Add, false) => "DS_ADD_U64",
+                        (AtomicOp::And, _) => "DS_AND_RTN_B64",
+                        (AtomicOp::Or, _) => "DS_OR_RTN_B64",
+                        (AtomicOp::Xor, _) => "DS_XOR_RTN_B64",
+                        (AtomicOp::SMin, _) => "DS_MIN_RTN_I64",
+                        (AtomicOp::SMax, _) => "DS_MAX_RTN_I64",
+                        (AtomicOp::UMin, _) => "DS_MIN_RTN_U64",
+                        (AtomicOp::UMax, _) => "DS_MAX_RTN_U64",
+                        (AtomicOp::Exchange, _) => "DS_STOREXCHG_RTN_B64",
+                    }
+                } else {
+                    match (o, used) {
+                        (AtomicOp::Add, true) => "DS_ADD_RTN_U32",
+                        (AtomicOp::Add, false) => "DS_ADD_U32",
+                        (AtomicOp::And, _) => "DS_AND_RTN_B32",
+                        (AtomicOp::Or, _) => "DS_OR_RTN_B32",
+                        (AtomicOp::Xor, _) => "DS_XOR_RTN_B32",
+                        (AtomicOp::SMin, _) => "DS_MIN_RTN_I32",
+                        (AtomicOp::SMax, _) => "DS_MAX_RTN_I32",
+                        (AtomicOp::UMin, _) => "DS_MIN_RTN_U32",
+                        (AtomicOp::UMax, _) => "DS_MAX_RTN_U32",
+                        (AtomicOp::Exchange, _) => "DS_STOREXCHG_RTN_B32",
+                    }
                 };
                 let (addr, off) = self.ds_address(*off)?;
                 let data = self.vgroup(*v)?;
@@ -1117,7 +1280,13 @@ impl<'a> Isel<'a> {
             Op::AtomicCompareExchange(Space::Workgroup, off, exp, des) => {
                 let r = res.unwrap();
                 let used = self.uses.get(&r).copied().unwrap_or(0) > 0;
-                let name = if used { "DS_CMPSTORE_RTN_B32" } else { "DS_CMPSTORE_B32" };
+                let is_64 = self.ty(*des) == Ty::I64;
+                let name = match (is_64, used) {
+                    (true, true) => "DS_CMPSTORE_RTN_B64",
+                    (true, false) => "DS_CMPSTORE_B64",
+                    (false, true) => "DS_CMPSTORE_RTN_B32",
+                    (false, false) => "DS_CMPSTORE_B32",
+                };
                 let (addr, off) = self.ds_address(*off)?;
                 // RDNA4 DS_CMPSTORE: DATA0 = cmp (expected), DATA1 = src (desired).
                 let cmp = self.vgroup(*exp)?;
@@ -1127,7 +1296,7 @@ impl<'a> Isel<'a> {
             }
             Op::Load(space @ (Space::Private(idx) | Space::RayPayload(idx) | Space::HitAttribute(idx) | Space::CallableData(idx)), off) => {
                 let r = res.unwrap();
-                let n = self.ty(r).comps() as u8;
+                let n = Self::dwords(self.ty(r));
                 let key = Self::priv_key(*space, *idx);
                 let slots = self.priv_slots.get(&key).cloned().ok_or_else(|| {
                     Error::Internal(format!("private slot {space:?} not preallocated"))
@@ -1165,7 +1334,7 @@ impl<'a> Isel<'a> {
                 }
             }
             Op::Store(space @ (Space::Private(idx) | Space::RayPayload(idx) | Space::HitAttribute(idx) | Space::CallableData(idx)), off, v) => {
-                let n = self.ty(*v).comps() as u8;
+                let n = Self::dwords(self.ty(*v));
                 let key = Self::priv_key(*space, *idx);
                 let slots = self.priv_slots.get(&key).cloned().ok_or_else(|| {
                     Error::Internal(format!("private slot {space:?} not preallocated"))
@@ -1205,7 +1374,7 @@ impl<'a> Isel<'a> {
             Op::Load(space, off) if self.smem_ok(*space, *off, res.unwrap()) => {
                 let sbase = self.saddr(*space)?;
                 let r = res.unwrap();
-                let n = self.ty(r).comps() as u8;
+                let n = Self::dwords(self.ty(r));
                 let name = ["S_LOAD_B32", "S_LOAD_B64", "S_LOAD_B96", "S_LOAD_B128"][n as usize - 1];
                 let (soff, ioff) = match self.consts.get(off).copied() {
                     Some(k) => (None, k as i32),
@@ -1227,15 +1396,19 @@ impl<'a> Isel<'a> {
                 let saddr = self.saddr(*space)?;
                 let (vaddr, ioff) = self.address(*off)?;
                 let r = res.unwrap();
-                let name = match self.ty(r).comps() {
-                    1 => "GLOBAL_LOAD_B32",
-                    2 => "GLOBAL_LOAD_B64",
-                    3 => "GLOBAL_LOAD_B96",
-                    _ => "GLOBAL_LOAD_B128",
-                };
                 if self.ty(r) == Ty::BOOL {
                     return unsup("bool load");
                 }
+                let name = if self.ty(r) == Ty::F16 {
+                    "GLOBAL_LOAD_U16"
+                } else {
+                    match Self::dwords(self.ty(r)) {
+                        1 => "GLOBAL_LOAD_B32",
+                        2 => "GLOBAL_LOAD_B64",
+                        3 => "GLOBAL_LOAD_B96",
+                        _ => "GLOBAL_LOAD_B128",
+                    }
+                };
                 let d = self.def_v(r);
                 self.mi.push(MI::Global { name, vdst: Some(O::R(d, 0)), vaddr, saddr, data: None, ioff, th: 0, scope: 0 });
             }
@@ -1247,11 +1420,15 @@ impl<'a> Isel<'a> {
                 };
                 let saddr = self.saddr(*space)?;
                 let (vaddr, ioff) = self.address(*off)?;
-                let name = match self.ty(*v).comps() {
-                    1 => "GLOBAL_STORE_B32",
-                    2 => "GLOBAL_STORE_B64",
-                    3 => "GLOBAL_STORE_B96",
-                    _ => "GLOBAL_STORE_B128",
+                let name = if self.ty(*v) == Ty::F16 {
+                    "GLOBAL_STORE_B16"
+                } else {
+                    match Self::dwords(self.ty(*v)) {
+                        1 => "GLOBAL_STORE_B32",
+                        2 => "GLOBAL_STORE_B64",
+                        3 => "GLOBAL_STORE_B96",
+                        _ => "GLOBAL_STORE_B128",
+                    }
                 };
                 let data = self.vgroup(*v)?;
                 self.mi.push(MI::Global { name, vdst: None, vaddr, saddr, data: Some(data), ioff, th: 0, scope: 0 });
@@ -1265,20 +1442,35 @@ impl<'a> Isel<'a> {
                 };
                 let saddr = self.saddr(*space)?;
                 let (vaddr, ioff) = self.address(*off)?;
-                let name = match o {
-                    AtomicOp::Add => "GLOBAL_ATOMIC_ADD_U32",
-                    AtomicOp::And => "GLOBAL_ATOMIC_AND_B32",
-                    AtomicOp::Or => "GLOBAL_ATOMIC_OR_B32",
-                    AtomicOp::Xor => "GLOBAL_ATOMIC_XOR_B32",
-                    AtomicOp::SMin => "GLOBAL_ATOMIC_MIN_I32",
-                    AtomicOp::SMax => "GLOBAL_ATOMIC_MAX_I32",
-                    AtomicOp::UMin => "GLOBAL_ATOMIC_MIN_U32",
-                    AtomicOp::UMax => "GLOBAL_ATOMIC_MAX_U32",
-                    AtomicOp::Exchange => "GLOBAL_ATOMIC_SWAP_B32",
+                let is_64 = self.ty(*v) == Ty::I64;
+                let name = if is_64 {
+                    match o {
+                        AtomicOp::Add => "GLOBAL_ATOMIC_ADD_U64",
+                        AtomicOp::And => "GLOBAL_ATOMIC_AND_B64",
+                        AtomicOp::Or => "GLOBAL_ATOMIC_OR_B64",
+                        AtomicOp::Xor => "GLOBAL_ATOMIC_XOR_B64",
+                        AtomicOp::SMin => "GLOBAL_ATOMIC_MIN_I64",
+                        AtomicOp::SMax => "GLOBAL_ATOMIC_MAX_I64",
+                        AtomicOp::UMin => "GLOBAL_ATOMIC_MIN_U64",
+                        AtomicOp::UMax => "GLOBAL_ATOMIC_MAX_U64",
+                        AtomicOp::Exchange => "GLOBAL_ATOMIC_SWAP_B64",
+                    }
+                } else {
+                    match o {
+                        AtomicOp::Add => "GLOBAL_ATOMIC_ADD_U32",
+                        AtomicOp::And => "GLOBAL_ATOMIC_AND_B32",
+                        AtomicOp::Or => "GLOBAL_ATOMIC_OR_B32",
+                        AtomicOp::Xor => "GLOBAL_ATOMIC_XOR_B32",
+                        AtomicOp::SMin => "GLOBAL_ATOMIC_MIN_I32",
+                        AtomicOp::SMax => "GLOBAL_ATOMIC_MAX_I32",
+                        AtomicOp::UMin => "GLOBAL_ATOMIC_MIN_U32",
+                        AtomicOp::UMax => "GLOBAL_ATOMIC_MAX_U32",
+                        AtomicOp::Exchange => "GLOBAL_ATOMIC_SWAP_B32",
+                    }
                 };
                 let r = res.unwrap();
                 let used = self.uses.get(&r).copied().unwrap_or(0) > 0;
-                if *o == AtomicOp::Add && self.u.is_uniform(*off) && save.is_none() {
+                if !is_64 && *o == AtomicOp::Add && self.u.is_uniform(*off) && save.is_none() {
                     if self.u.is_uniform(*v) {
                         return self.wave_atomic_add(name, saddr, vaddr, ioff, *v, r, used);
                     }
@@ -1296,15 +1488,29 @@ impl<'a> Isel<'a> {
                 let (vaddr, ioff) = self.address(*off)?;
                 let r = res.unwrap();
                 let used = self.uses.get(&r).copied().unwrap_or(0) > 0;
-                // RDNA4 GLOBAL_ATOMIC_CMPSWAP_B32: VSRC[31:0] = desired (src), VSRC[63:32] = expected (cmp).
-                let data = self.vreg(Class::V, 2);
-                let des_val = self.src(*des, 0)?;
-                self.valu("V_MOV_B32", O::R(data, 0), vec![des_val], 0);
-                let exp_val = self.src(*exp, 0)?;
-                self.valu("V_MOV_B32", O::R(data, 1), vec![exp_val], 0);
+                let is_64 = self.ty(*des) == Ty::I64;
+                let (name, data) = if is_64 {
+                    // RDNA4 GLOBAL_ATOMIC_CMPSWAP_B64: VSRC[63:0] = desired, VSRC[127:64] = expected.
+                    let data = self.vreg(Class::V, 4);
+                    for c in 0..2u8 {
+                        let d = self.src(*des, c)?;
+                        self.valu("V_MOV_B32", O::R(data, c), vec![d], 0);
+                        let e = self.src(*exp, c)?;
+                        self.valu("V_MOV_B32", O::R(data, 2 + c), vec![e], 0);
+                    }
+                    ("GLOBAL_ATOMIC_CMPSWAP_B64", data)
+                } else {
+                    // RDNA4 GLOBAL_ATOMIC_CMPSWAP_B32: VSRC[31:0] = desired (src), VSRC[63:32] = expected (cmp).
+                    let data = self.vreg(Class::V, 2);
+                    let des_val = self.src(*des, 0)?;
+                    self.valu("V_MOV_B32", O::R(data, 0), vec![des_val], 0);
+                    let exp_val = self.src(*exp, 0)?;
+                    self.valu("V_MOV_B32", O::R(data, 1), vec![exp_val], 0);
+                    ("GLOBAL_ATOMIC_CMPSWAP_B32", data)
+                };
                 let vdst = if used { Some(O::R(self.def_v(r), 0)) } else { None };
                 self.mi.push(MI::Global {
-                    name: "GLOBAL_ATOMIC_CMPSWAP_B32",
+                    name,
                     vdst,
                     vaddr,
                     saddr,
@@ -1478,13 +1684,27 @@ impl<'a> Isel<'a> {
                     addr_count: args.len() as u8,
                 });
             }
-            Op::ImageLoad { image, coord, lod } => {
+            Op::ImageLoad { image, coord, lod, sample } => {
                 let rsrc = self.image_rsrc(*image)?;
                 let n = self.ty(*coord).comps() as u8;
-                let dim = if n == 1 { 0 } else if n == 2 { 1 } else { 2 };
-                let (name, vaddr, addr_count) = match lod {
-                    None => ("IMAGE_LOAD", self.vgroup(*coord)?, n),
-                    Some(l) => {
+                let (dim, name, vaddr, addr_count) = match (sample, lod) {
+                    (Some(s), _) => {
+                        let va = self.vreg(Class::V, n + 1);
+                        for c in 0..n {
+                            let sc = self.src(*coord, c)?;
+                            self.valu("V_MOV_B32", O::R(va, c), vec![sc], 0);
+                        }
+                        let ss = self.src(*s, 0)?;
+                        self.valu("V_MOV_B32", O::R(va, n), vec![ss], 0);
+                        let ms_dim = if n == 2 { 6 } else { 7 };
+                        (ms_dim, "IMAGE_LOAD", O::R(va, 0), n + 1)
+                    }
+                    (None, None) => {
+                        let dim = if n == 1 { 0 } else if n == 2 { 1 } else { 2 };
+                        (dim, "IMAGE_LOAD", self.vgroup(*coord)?, n)
+                    }
+                    (None, Some(l)) => {
+                        let dim = if n == 1 { 0 } else if n == 2 { 1 } else { 2 };
                         let va = self.vreg(Class::V, n + 1);
                         for c in 0..n {
                             let s = self.src(*coord, c)?;
@@ -1492,7 +1712,7 @@ impl<'a> Isel<'a> {
                         }
                         let ls = self.src(*l, 0)?;
                         self.valu("V_MOV_B32", O::R(va, n), vec![ls], 0);
-                        ("IMAGE_LOAD_MIP", O::R(va, 0), n + 1)
+                        (dim, "IMAGE_LOAD_MIP", O::R(va, 0), n + 1)
                     }
                 };
                 let vdst = O::R(self.def_v(res.unwrap()), 0);
@@ -1575,8 +1795,8 @@ impl<'a> Isel<'a> {
             Op::ImageSampleIndexed { image, sampler, coord, bias, lod, dref, dim } => {
                 self.emit_image_sample_indexed(*image, *sampler, *coord, *bias, *lod, *dref, *dim, res.unwrap())?;
             }
-            Op::ImageLoadIndexed { set, binding, array_index, non_uniform, coord, lod } => {
-                self.emit_image_load_indexed(*set, *binding, *array_index, *non_uniform, *coord, *lod, res.unwrap())?;
+            Op::ImageLoadIndexed { set, binding, array_index, non_uniform, coord, lod, sample } => {
+                self.emit_image_load_indexed(*set, *binding, *array_index, *non_uniform, *coord, *lod, *sample, res.unwrap())?;
             }
             Op::ImageStoreIndexed { set, binding, array_index, non_uniform, coord, texel } => {
                 self.emit_image_store_indexed(*set, *binding, *array_index, *non_uniform, *coord, *texel)?;
@@ -1759,12 +1979,16 @@ impl<'a> Isel<'a> {
         if self.ty(res) == Ty::BOOL {
             return unsup("bool load");
         }
-        let comps = self.ty(res).comps() as u8;
-        let name = match comps {
-            1 => "GLOBAL_LOAD_B32",
-            2 => "GLOBAL_LOAD_B64",
-            3 => "GLOBAL_LOAD_B96",
-            _ => "GLOBAL_LOAD_B128",
+        let comps = Self::dwords(self.ty(res));
+        let name = if self.ty(res) == Ty::F16 {
+            "GLOBAL_LOAD_U16"
+        } else {
+            match comps {
+                1 => "GLOBAL_LOAD_B32",
+                2 => "GLOBAL_LOAD_B64",
+                3 => "GLOBAL_LOAD_B96",
+                _ => "GLOBAL_LOAD_B128",
+            }
         };
         let (vaddr, ioff) = self.emit_buffer_vgpr_addr(offset)?;
         let d = self.def_v(res);
@@ -1809,11 +2033,15 @@ impl<'a> Isel<'a> {
         offset: ValueId,
         val: ValueId,
     ) -> Result<(), Error> {
-        let name = match self.ty(val).comps() {
-            1 => "GLOBAL_STORE_B32",
-            2 => "GLOBAL_STORE_B64",
-            3 => "GLOBAL_STORE_B96",
-            _ => "GLOBAL_STORE_B128",
+        let name = if self.ty(val) == Ty::F16 {
+            "GLOBAL_STORE_B16"
+        } else {
+            match Self::dwords(self.ty(val)) {
+                1 => "GLOBAL_STORE_B32",
+                2 => "GLOBAL_STORE_B64",
+                3 => "GLOBAL_STORE_B96",
+                _ => "GLOBAL_STORE_B128",
+            }
         };
         let (vaddr, ioff) = self.emit_buffer_vgpr_addr(offset)?;
         let data = self.vgroup(val)?;
@@ -1860,29 +2088,45 @@ impl<'a> Isel<'a> {
         val: ValueId,
         res: ValueId,
     ) -> Result<(), Error> {
-        let name = match o {
-            AtomicOp::Add => "GLOBAL_ATOMIC_ADD_U32",
-            AtomicOp::And => "GLOBAL_ATOMIC_AND_B32",
-            AtomicOp::Or => "GLOBAL_ATOMIC_OR_B32",
-            AtomicOp::Xor => "GLOBAL_ATOMIC_XOR_B32",
-            AtomicOp::SMin => "GLOBAL_ATOMIC_MIN_I32",
-            AtomicOp::SMax => "GLOBAL_ATOMIC_MAX_I32",
-            AtomicOp::UMin => "GLOBAL_ATOMIC_MIN_U32",
-            AtomicOp::UMax => "GLOBAL_ATOMIC_MAX_U32",
-            AtomicOp::Exchange => "GLOBAL_ATOMIC_SWAP_B32",
+        let is_64 = self.ty(val) == Ty::I64;
+        let name = if is_64 {
+            match o {
+                AtomicOp::Add => "GLOBAL_ATOMIC_ADD_U64",
+                AtomicOp::And => "GLOBAL_ATOMIC_AND_B64",
+                AtomicOp::Or => "GLOBAL_ATOMIC_OR_B64",
+                AtomicOp::Xor => "GLOBAL_ATOMIC_XOR_B64",
+                AtomicOp::SMin => "GLOBAL_ATOMIC_MIN_I64",
+                AtomicOp::SMax => "GLOBAL_ATOMIC_MAX_I64",
+                AtomicOp::UMin => "GLOBAL_ATOMIC_MIN_U64",
+                AtomicOp::UMax => "GLOBAL_ATOMIC_MAX_U64",
+                AtomicOp::Exchange => "GLOBAL_ATOMIC_SWAP_B64",
+            }
+        } else {
+            match o {
+                AtomicOp::Add => "GLOBAL_ATOMIC_ADD_U32",
+                AtomicOp::And => "GLOBAL_ATOMIC_AND_B32",
+                AtomicOp::Or => "GLOBAL_ATOMIC_OR_B32",
+                AtomicOp::Xor => "GLOBAL_ATOMIC_XOR_B32",
+                AtomicOp::SMin => "GLOBAL_ATOMIC_MIN_I32",
+                AtomicOp::SMax => "GLOBAL_ATOMIC_MAX_I32",
+                AtomicOp::UMin => "GLOBAL_ATOMIC_MIN_U32",
+                AtomicOp::UMax => "GLOBAL_ATOMIC_MAX_U32",
+                AtomicOp::Exchange => "GLOBAL_ATOMIC_SWAP_B32",
+            }
         };
         let used = self.uses.get(&res).copied().unwrap_or(0) > 0;
         let (vaddr, ioff) = self.emit_buffer_vgpr_addr(offset)?;
         let data = self.vgroup(val)?;
         let d = if used { Some(self.def_v(res)) } else { None };
         let vdst = d.map(|vr| O::R(vr, 0));
+        let dw = if is_64 { 2 } else { 1 };
         self.emit_indexed_with_bounds(
             array_index,
             non_uniform,
             set,
             binding,
             DescriptorArrayKind::Buffer,
-            d.map(|vr| (vr, 1)),
+            d.map(|vr| (vr, dw)),
             true,
             |me, elem_va| {
                 let buf_va = me.vreg(Class::S, 2);
@@ -1921,11 +2165,24 @@ impl<'a> Isel<'a> {
     ) -> Result<(), Error> {
         let used = self.uses.get(&res).copied().unwrap_or(0) > 0;
         let (vaddr, ioff) = self.emit_buffer_vgpr_addr(offset)?;
-        let data = self.vreg(Class::V, 2);
-        let des_val = self.src(desired, 0)?;
-        self.valu("V_MOV_B32", O::R(data, 0), vec![des_val], 0);
-        let exp_val = self.src(expected, 0)?;
-        self.valu("V_MOV_B32", O::R(data, 1), vec![exp_val], 0);
+        let is_64 = self.ty(desired) == Ty::I64;
+        let (name, data, dw) = if is_64 {
+            let data = self.vreg(Class::V, 4);
+            for c in 0..2u8 {
+                let d_val = self.src(desired, c)?;
+                self.valu("V_MOV_B32", O::R(data, c), vec![d_val], 0);
+                let e_val = self.src(expected, c)?;
+                self.valu("V_MOV_B32", O::R(data, 2 + c), vec![e_val], 0);
+            }
+            ("GLOBAL_ATOMIC_CMPSWAP_B64", data, 2)
+        } else {
+            let data = self.vreg(Class::V, 2);
+            let des_val = self.src(desired, 0)?;
+            self.valu("V_MOV_B32", O::R(data, 0), vec![des_val], 0);
+            let exp_val = self.src(expected, 0)?;
+            self.valu("V_MOV_B32", O::R(data, 1), vec![exp_val], 0);
+            ("GLOBAL_ATOMIC_CMPSWAP_B32", data, 1)
+        };
         let d = if used { Some(self.def_v(res)) } else { None };
         let vdst = d.map(|vr| O::R(vr, 0));
         self.emit_indexed_with_bounds(
@@ -1934,7 +2191,7 @@ impl<'a> Isel<'a> {
             set,
             binding,
             DescriptorArrayKind::Buffer,
-            d.map(|vr| (vr, 1)),
+            d.map(|vr| (vr, dw)),
             true,
             |me, elem_va| {
                 let buf_va = me.vreg(Class::S, 2);
@@ -1946,7 +2203,7 @@ impl<'a> Isel<'a> {
                     ioff: 0,
                 });
                 me.mi.push(MI::Global {
-                    name: "GLOBAL_ATOMIC_CMPSWAP_B32",
+                    name,
                     vdst,
                     vaddr,
                     saddr: O::R(buf_va, 0),
@@ -2265,14 +2522,29 @@ impl<'a> Isel<'a> {
         non_uniform: bool,
         coord: ValueId,
         lod: Option<ValueId>,
+        sample: Option<ValueId>,
         res: ValueId,
     ) -> Result<(), Error> {
         let kind = self.image_array_kind_for(set, binding)?;
         let n = self.ty(coord).comps() as u8;
-        let dim = if n == 1 { 0 } else if n == 2 { 1 } else { 2 };
-        let (name, vaddr, addr_count) = match lod {
-            None => ("IMAGE_LOAD", self.vgroup(coord)?, n),
-            Some(l) => {
+        let (dim, name, vaddr, addr_count) = match (sample, lod) {
+            (Some(s), _) => {
+                let va = self.vreg(Class::V, n + 1);
+                for c in 0..n {
+                    let sc = self.src(coord, c)?;
+                    self.valu("V_MOV_B32", O::R(va, c), vec![sc], 0);
+                }
+                let ss = self.src(s, 0)?;
+                self.valu("V_MOV_B32", O::R(va, n), vec![ss], 0);
+                let ms_dim = if n == 2 { 6 } else { 7 };
+                (ms_dim, "IMAGE_LOAD", O::R(va, 0), n + 1)
+            }
+            (None, None) => {
+                let dim = if n == 1 { 0 } else if n == 2 { 1 } else { 2 };
+                (dim, "IMAGE_LOAD", self.vgroup(coord)?, n)
+            }
+            (None, Some(l)) => {
+                let dim = if n == 1 { 0 } else if n == 2 { 1 } else { 2 };
                 let va = self.vreg(Class::V, n + 1);
                 for c in 0..n {
                     let s = self.src(coord, c)?;
@@ -2280,7 +2552,7 @@ impl<'a> Isel<'a> {
                 }
                 let ls = self.src(l, 0)?;
                 self.valu("V_MOV_B32", O::R(va, n), vec![ls], 0);
-                ("IMAGE_LOAD_MIP", O::R(va, 0), n + 1)
+                (dim, "IMAGE_LOAD_MIP", O::R(va, 0), n + 1)
             }
         };
         let dst_vr = self.def_v(res);
@@ -3112,7 +3384,9 @@ impl<'a> Isel<'a> {
         if !self.exec_live || self.written.contains(&space) || !self.u.is_uniform(off) {
             return false;
         }
-        if !matches!(space, Space::Buffer { .. } | Space::Push) || self.ty(r).scalar() == Scalar::Bool {
+        if !matches!(space, Space::Buffer { .. } | Space::Push)
+            || matches!(self.ty(r).scalar(), Scalar::Bool | Scalar::F16)
+        {
             return false;
         }
         match self.consts.get(&off) {
@@ -3316,7 +3590,7 @@ impl<'a> Isel<'a> {
                 }
                 Op::Load(sp @ (Space::Private(idx) | Space::RayPayload(idx) | Space::HitAttribute(idx) | Space::CallableData(idx)), off) => {
                     let key = Self::priv_key(*sp, *idx);
-                    let comps = i.result.map_or(1, |r| f.ty(r).comps() as u32);
+                    let comps = i.result.map_or(1, |r| Self::dwords(f.ty(r)) as u32);
                     let need = match consts_pre.get(off) {
                         Some(&o) => match o.checked_div(4).and_then(|w| w.checked_add(comps)) {
                             Some(n) => n,
@@ -3338,7 +3612,7 @@ impl<'a> Isel<'a> {
                 }
                 Op::Store(sp @ (Space::Private(idx) | Space::RayPayload(idx) | Space::HitAttribute(idx) | Space::CallableData(idx)), off, v) => {
                     let key = Self::priv_key(*sp, *idx);
-                    let comps = f.ty(*v).comps() as u32;
+                    let comps = Self::dwords(f.ty(*v)) as u32;
                     let need = match consts_pre.get(off) {
                         Some(&o) => match o.checked_div(4).and_then(|w| w.checked_add(comps)) {
                             Some(n) => n,

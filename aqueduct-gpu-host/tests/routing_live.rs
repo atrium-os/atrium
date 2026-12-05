@@ -90,7 +90,7 @@ fn routing_migrates_a_heavy_surface_and_reads_back_correctly() {
     let img_mem = client.allocate_memory((W * H * 4) as u64, MemoryUsage::ImageBacking).unwrap();
     let image = client.create_image(ImageCreatePayload {
         image_id: ResourceId(0), backing_region: img_mem.region_id, region_offset: 0,
-        format: 37, width: W, height: H, depth: 1, mip_levels: 1, array_layers: 1, usage: 0x07,
+        format: 37, width: W, height: H, depth: 1, mip_levels: 1, array_layers: 1, usage: 0x07, samples: 1,
     }).unwrap();
     let buf_mem = client.allocate_memory((W * H * 4) as u64, MemoryUsage::Staging).unwrap();
     let buffer = client.create_buffer(BufferCreatePayload {
@@ -248,7 +248,7 @@ fn routing_certifies_a_pipeline_for_real_then_migrates_no_trust() {
     let img_mem = client.allocate_memory((W * H * 4) as u64, MemoryUsage::ImageBacking).unwrap();
     let image = client.create_image(ImageCreatePayload {
         image_id: ResourceId(0), backing_region: img_mem.region_id, region_offset: 0,
-        format: 37, width: W, height: H, depth: 1, mip_levels: 1, array_layers: 1, usage: 0x07,
+        format: 37, width: W, height: H, depth: 1, mip_levels: 1, array_layers: 1, usage: 0x07, samples: 1,
     }).unwrap();
     let buf_mem = client.allocate_memory((W * H * 4) as u64, MemoryUsage::Staging).unwrap();
     let buffer = client.create_buffer(BufferCreatePayload {
@@ -377,7 +377,7 @@ fn routing_auto_certifies_on_first_frame_then_migrates() {
     let img_mem = client.allocate_memory((W * H * 4) as u64, MemoryUsage::ImageBacking).unwrap();
     let image = client.create_image(ImageCreatePayload {
         image_id: ResourceId(0), backing_region: img_mem.region_id, region_offset: 0,
-        format: 37, width: W, height: H, depth: 1, mip_levels: 1, array_layers: 1, usage: 0x07,
+        format: 37, width: W, height: H, depth: 1, mip_levels: 1, array_layers: 1, usage: 0x07, samples: 1,
     }).unwrap();
     let buf_mem = client.allocate_memory((W * H * 4) as u64, MemoryUsage::Staging).unwrap();
     let buffer = client.create_buffer(BufferCreatePayload {

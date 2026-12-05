@@ -34,6 +34,8 @@ pub const SQ_RSRC_IMG_TYPE_2D: u32 = 9;
 pub const SQ_RSRC_IMG_TYPE_CUBE: u32 = 11;
 /// Hardware 2D array image resource type tag (`SQ_RSRC_IMG_2D_ARRAY`) in `SQ_IMG_RSRC_WORD3[31:28]`.
 pub const SQ_RSRC_IMG_TYPE_2D_ARRAY: u32 = 13;
+/// Hardware 2D MSAA image resource type tag (`SQ_RSRC_IMG_2D_MSAA`) in `SQ_IMG_RSRC_WORD3[31:28]`.
+pub const SQ_RSRC_IMG_TYPE_2D_MSAA: u32 = 14;
 
 const VA_LIMIT: u64 = 1 << 48;
 
@@ -163,6 +165,8 @@ pub enum ImageViewType {
     Tex2DArray = SQ_RSRC_IMG_TYPE_2D_ARRAY,
     /// Cubemap or cubemap array (`SQ_RSRC_IMG_CUBE = 11`, `6 * k` layers).
     Cube = SQ_RSRC_IMG_TYPE_CUBE,
+    /// 2D multisampled image (`SQ_RSRC_IMG_2D_MSAA = 14`, single-mip, single-layer, `SW_MODE_64KB_2D`).
+    Tex2DMsaa = SQ_RSRC_IMG_TYPE_2D_MSAA,
 }
 
 /// Parameters for building an 8-dword GFX12 `SQ_IMG_RSRC` linear image descriptor.
@@ -210,6 +214,8 @@ pub struct ImageDescParams {
     pub byte_size: Option<u64>,
     /// GFX12 swizzle mode (`SW_MODE_LINEAR = 0` or `SW_MODE_64KB_2D = 3`).
     pub sw_mode: u32,
+    /// MSAA sample count (`1` for single-sample or `4` for 4× MSAA `Tex2DMsaa`).
+    pub samples: u8,
 }
 
 impl Default for ImageDescParams {
@@ -229,6 +235,7 @@ impl Default for ImageDescParams {
             base_array_layer: 0,
             byte_size: None,
             sw_mode: SW_MODE_LINEAR,
+            samples: 1,
         }
     }
 }
@@ -237,6 +244,19 @@ impl Default for ImageDescParams {
 pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static str> {
     if p.sw_mode != SW_MODE_LINEAR && p.sw_mode != SW_MODE_64KB_2D {
         return Err("unsupported image sw_mode (expected SW_MODE_LINEAR=0 or SW_MODE_64KB_2D=3)");
+    }
+    if p.samples != 1 && p.samples != 4 {
+        return Err("unsupported image sample count (expected 1 or 4)");
+    }
+    if p.samples == 4 {
+        if p.view_type != ImageViewType::Tex2DMsaa {
+            return Err("4x MSAA image descriptor requires view_type == ImageViewType::Tex2DMsaa");
+        }
+        if p.sw_mode != SW_MODE_64KB_2D {
+            return Err("4x MSAA image descriptor requires SW_MODE_64KB_2D");
+        }
+    } else if p.view_type == ImageViewType::Tex2DMsaa {
+        return Err("Tex2DMsaa image descriptor requires samples == 4");
     }
     if p.va == 0 || p.va & (IMAGE_ALIGN_BYTES - 1) != 0 {
         return Err("image VA must be non-zero and 256-byte aligned");
@@ -266,9 +286,11 @@ pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static 
         return Err("image base_array_layer + 1 must be <= array_layers");
     }
     match p.view_type {
-        ImageViewType::Tex2D => {
+        ImageViewType::Tex2D | ImageViewType::Tex2DMsaa => {
             if p.array_layers != 1 || p.base_array_layer != 0 {
-                return Err("Tex2D view requires array_layers == 1 and base_array_layer == 0");
+                return Err(
+                    "Tex2D and Tex2DMsaa views require array_layers == 1 and base_array_layer == 0",
+                );
             }
         }
         ImageViewType::Tex2DArray => {}
@@ -286,7 +308,10 @@ pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static 
     let bpp = p.format.bytes_per_pixel();
     let (pitch_pixels, computed_total_bytes) = if p.sw_mode == SW_MODE_64KB_2D {
         let log2_bpp = bpp.trailing_zeros();
-        let block_bits = 16u32.saturating_sub(log2_bpp);
+        let log2_samples = u32::from(p.samples).trailing_zeros();
+        let block_bits = 16u32
+            .checked_sub(log2_bpp + log2_samples)
+            .ok_or("SW_64KB_2D bpp * samples exceeds 64 KiB block")?;
         let bw = 1u32 << ((block_bits >> 1) + (block_bits & 1));
         let bh = 1u32 << (block_bits >> 1);
         let one_layer = u64::from(p.width.div_ceil(bw))
@@ -366,10 +391,17 @@ pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static 
 
     // SQ_IMG_RSRC_WORD0: BASE_ADDRESS[39:8]
     let word0 = ((p.va >> 8) & 0xffff_ffff) as u32;
+    // GFX12 MSAA surfaces encode log2(samples) in both MAX_MIP[16:12] and LAST_LEVEL[19:15].
+    let (hw_max_mip, hw_last_level) = if p.samples > 1 {
+        let log2_samples = u32::from(p.samples).trailing_zeros();
+        (log2_samples, log2_samples)
+    } else {
+        (p.mip_levels - 1, p.last_level)
+    };
     // SQ_IMG_RSRC_WORD1:
     // BASE_ADDRESS_HI[7:0] | MAX_MIP[16:12] | FORMAT[24:17] | BASE_LEVEL[29:25] | WIDTH_LO[31:30]
     let word1 = (((p.va >> 40) & 0xff) as u32)
-        | (((p.mip_levels - 1) & 0x1f) << 12)
+        | ((hw_max_mip & 0x1f) << 12)
         | ((p.format.hw_format() & 0xff) << 17)
         | ((p.base_level & 0x1f) << 25)
         | ((w_m1 & 0x3) << 30);
@@ -382,12 +414,12 @@ pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static 
         | ((sw[1] as u32) << 3)
         | ((sw[2] as u32) << 6)
         | ((sw[3] as u32) << 9)
-        | ((p.last_level & 0x1f) << 15)
+        | ((hw_last_level & 0x1f) << 15)
         | ((p.sw_mode & 0x1f) << 20)
         | ((p.view_type as u32) << 28);
     // SQ_IMG_RSRC_WORD4:
     // - Tex2D (SW_MODE_LINEAR): DEPTH[13:0] | PITCH_MSB[15:14] = pitch_pixels - 1, BASE_ARRAY[29:16] = 0.
-    // - Tex2D (SW_MODE_64KB_2D): 0 (custom linear pitch is linear-only on GFX12).
+    // - Tex2D (SW_MODE_64KB_2D) / Tex2DMsaa: 0 (custom linear pitch is linear-only on GFX12).
     // - Tex2DArray / Cube: DEPTH[13:0] = array_layers - 1, BASE_ARRAY[29:16] = base_array_layer.
     let word4 = match p.view_type {
         ImageViewType::Tex2D => {
@@ -397,6 +429,7 @@ pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static 
                 0
             }
         }
+        ImageViewType::Tex2DMsaa => 0,
         ImageViewType::Tex2DArray | ImageViewType::Cube => {
             ((p.array_layers - 1) & 0x3fff) | ((p.base_array_layer & 0x3fff) << 16)
         }
@@ -1217,6 +1250,7 @@ mod tests {
             base_array_layer: 3,
             byte_size: None,
             sw_mode: SW_MODE_LINEAR,
+            samples: 1,
         })
         .unwrap();
         assert_eq!((arr[1] >> 12) & 0x1f, 7); // MAX_MIP = mip_levels - 1
@@ -1242,6 +1276,7 @@ mod tests {
             base_array_layer: 6,
             byte_size: None,
             sw_mode: SW_MODE_LINEAR,
+            samples: 1,
         })
         .unwrap();
         assert_eq!((cube[1] >> 12) & 0x1f, 6);
@@ -1395,6 +1430,130 @@ mod tests {
             format: ImageFormat::D32Sfloat,
             mip_levels: 2,
             sw_mode: SW_MODE_64KB_2D,
+            ..Default::default()
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn image_descriptor_encodes_tex2d_msaa_4x_and_rejects_invalid_configs() {
+        // 4x MSAA RGBA8 64x64 fits in 1 x 64 KiB block (64x64 * 4B * 4 samples = 65536 B).
+        let msaa_rgba8 = build_image_descriptor(&ImageDescParams {
+            va: 0x50_0000,
+            width: 64,
+            height: 64,
+            format: ImageFormat::Rgba8Unorm,
+            usage: ImageUsage::Sampled,
+            view_type: ImageViewType::Tex2DMsaa,
+            sw_mode: SW_MODE_64KB_2D,
+            samples: 4,
+            byte_size: Some(65_536),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!((msaa_rgba8[1] >> 12) & 0x1f, 2); // MAX_MIP = log2(4) = 2
+        assert_eq!((msaa_rgba8[1] >> 25) & 0x1f, 0); // BASE_LEVEL = 0
+        assert_eq!((msaa_rgba8[3] >> 15) & 0x1f, 2); // LAST_LEVEL = log2(4) = 2
+        assert_eq!((msaa_rgba8[3] >> 20) & 0x1f, SW_MODE_64KB_2D);
+        assert_eq!(msaa_rgba8[3] >> 28, SQ_RSRC_IMG_TYPE_2D_MSAA);
+        assert_eq!(msaa_rgba8[4], 0);
+
+        // 4x MSAA RGBA16F (8 bpp): 64x32 macrotile, so 64x64 requires 2 x 64 KiB blocks = 131072 B.
+        let msaa_rgba16f = build_image_descriptor(&ImageDescParams {
+            va: 0x60_0000,
+            width: 64,
+            height: 64,
+            format: ImageFormat::Rgba16F,
+            usage: ImageUsage::Sampled,
+            view_type: ImageViewType::Tex2DMsaa,
+            sw_mode: SW_MODE_64KB_2D,
+            samples: 4,
+            byte_size: Some(2 * 65_536),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!((msaa_rgba16f[1] >> 12) & 0x1f, 2);
+        assert_eq!((msaa_rgba16f[3] >> 15) & 0x1f, 2);
+        assert_eq!(msaa_rgba16f[3] >> 28, SQ_RSRC_IMG_TYPE_2D_MSAA);
+
+        // Reject under-sized 4x MSAA RGBA16F (1 block is too small for 64x64 at 8bpp*4).
+        assert!(build_image_descriptor(&ImageDescParams {
+            va: 0x60_0000,
+            width: 64,
+            height: 64,
+            format: ImageFormat::Rgba16F,
+            view_type: ImageViewType::Tex2DMsaa,
+            sw_mode: SW_MODE_64KB_2D,
+            samples: 4,
+            byte_size: Some(65_536),
+            ..Default::default()
+        })
+        .is_err());
+
+        // Reject invalid sample counts (0, 2, 8).
+        for bad_samples in [0u8, 2, 8] {
+            assert!(build_image_descriptor(&ImageDescParams {
+                va: 0x50_0000,
+                width: 64,
+                height: 64,
+                view_type: ImageViewType::Tex2DMsaa,
+                sw_mode: SW_MODE_64KB_2D,
+                samples: bad_samples,
+                ..Default::default()
+            })
+            .is_err());
+        }
+
+        // Reject Tex2DMsaa with samples=1, or samples=4 with Tex2D / linear / mip_levels>1 / array_layers>1.
+        assert!(build_image_descriptor(&ImageDescParams {
+            va: 0x50_0000,
+            width: 64,
+            height: 64,
+            view_type: ImageViewType::Tex2DMsaa,
+            sw_mode: SW_MODE_64KB_2D,
+            samples: 1,
+            ..Default::default()
+        })
+        .is_err());
+        assert!(build_image_descriptor(&ImageDescParams {
+            va: 0x50_0000,
+            width: 64,
+            height: 64,
+            view_type: ImageViewType::Tex2D,
+            sw_mode: SW_MODE_64KB_2D,
+            samples: 4,
+            ..Default::default()
+        })
+        .is_err());
+        assert!(build_image_descriptor(&ImageDescParams {
+            va: 0x50_0000,
+            width: 64,
+            height: 64,
+            view_type: ImageViewType::Tex2DMsaa,
+            sw_mode: SW_MODE_LINEAR,
+            samples: 4,
+            ..Default::default()
+        })
+        .is_err());
+        assert!(build_image_descriptor(&ImageDescParams {
+            va: 0x50_0000,
+            width: 64,
+            height: 64,
+            view_type: ImageViewType::Tex2DMsaa,
+            sw_mode: SW_MODE_64KB_2D,
+            mip_levels: 2,
+            samples: 4,
+            ..Default::default()
+        })
+        .is_err());
+        assert!(build_image_descriptor(&ImageDescParams {
+            va: 0x50_0000,
+            width: 64,
+            height: 64,
+            view_type: ImageViewType::Tex2DMsaa,
+            sw_mode: SW_MODE_64KB_2D,
+            array_layers: 2,
+            samples: 4,
             ..Default::default()
         })
         .is_err());

@@ -533,4 +533,64 @@ mod tests {
             Err(super::BackendError::Unsupported(_))
         ));
     }
+
+    #[test]
+    fn rejects_msaa_image_fetch_without_sample() {
+        use std::collections::HashMap;
+        use atrium_spv_ir::{
+            Block, BlockId, BlockKind, EntryPoint, Function, ImageDimensionality, Inst, IntKind,
+            Module, Op, ShaderStage, Type, Value, ValueId, VecElement,
+        };
+
+        let img = Value { id: ValueId(1), ty: Type::Image(ImageDimensionality::Dim2DMS) };
+        let c_zero = Value { id: ValueId(2), ty: Type::I32 };
+        let coord = Value { id: ValueId(3), ty: Type::Vec2(VecElement::I32) };
+        let tex = Value { id: ValueId(4), ty: Type::Vec4(VecElement::F32) };
+        let entry_block = BlockId(0);
+        let mut blocks = HashMap::new();
+        blocks.insert(
+            entry_block,
+            Block {
+                id: entry_block,
+                kind: BlockKind::Linear,
+                insts: vec![
+                    Inst { op: Op::ImageHandle { set: 0, binding: 0 }, result: Some(img.clone()), source_spirv_offset: 0 },
+                    Inst { op: Op::ConstInt { value: 0, kind: IntKind::I32 }, result: Some(c_zero.clone()), source_spirv_offset: 0 },
+                    Inst { op: Op::ConstVec(vec![c_zero.clone(), c_zero]), result: Some(coord.clone()), source_spirv_offset: 0 },
+                    Inst { op: Op::ImageFetch { image: img, coord, lod: None, sample: None }, result: Some(tex), source_spirv_offset: 0 },
+                    Inst { op: Op::Return, result: None, source_spirv_offset: 0 },
+                ],
+            },
+        );
+        let m = Module {
+            functions: vec![Function {
+                name: "main".to_string(),
+                stage: ShaderStage::Fragment,
+                params: Vec::new(),
+                return_type: Type::Void,
+                entry_block,
+                blocks,
+                local_size: None,
+                ssbo_bindings: HashMap::new(),
+                workgroup_size: 0,
+                workgroup_var_offset: HashMap::new(),
+                output_varying_byte_offset: HashMap::new(),
+                input_varying_byte_offset: HashMap::new(),
+                frag_depth_output: None,
+                ubo_bindings: HashMap::new(),
+                varying_output_bytes: 0,
+                scratch_bytes: 0,
+                descriptor_arrays: Vec::new(),
+            }],
+            entry_points: vec![EntryPoint { stage: ShaderStage::Fragment, function_index: 0, name: "main".to_string() }],
+            uniforms: Vec::new(),
+            push_constants_size: 0,
+            vertex_inputs: Vec::new(),
+            varyings: Vec::new(),
+        };
+        assert!(matches!(
+            super::compile(&m, super::Target::X86_64FreeBSD),
+            Err(super::BackendError::Unsupported(_))
+        ));
+    }
 }

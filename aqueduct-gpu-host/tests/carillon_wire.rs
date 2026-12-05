@@ -129,7 +129,7 @@ fn real_frame_through_carillon_bridge_to_metal() {
                 region_offset: 0,
                 format: 37, // RGBA8_UNORM
                 width: W, height: H, depth: 1,
-                mip_levels: 1, array_layers: 1, usage: 0x07,
+                mip_levels: 1, array_layers: 1, usage: 0x07, samples: 1,
             })
             .unwrap();
         let buf_mem = client

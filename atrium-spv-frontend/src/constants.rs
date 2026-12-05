@@ -192,6 +192,31 @@ impl ConstantContext {
     }
 }
 
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = (bits >> 10) & 0x1f;
+    let frac = (bits & 0x03ff) as u32;
+    let out = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut m = frac;
+            let mut e = 127u32 - 15 + 1;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            sign | (e << 23) | (m << 13)
+        }
+    } else if exp == 0x1f {
+        sign | 0x7f80_0000 | (frac << 13)
+    } else {
+        sign | (((exp as u32) + (127 - 15)) << 23) | (frac << 13)
+    };
+    f32::from_bits(out)
+}
+
 fn translate_op_constant(
     inst: &Instruction,
     types: &TypeContext,
@@ -241,6 +266,21 @@ fn translate_op_constant(
             Ok(StoredConstant {
                 type_id,
                 kind: ConstantKind::Scalar(Op::ConstInt { value, kind }),
+            })
+        }
+        Type::F16 => {
+            let bits = match inst.operands.first() {
+                Some(Operand::LiteralBit32(v)) => (*v & 0xffff) as u16,
+                other => return Err(FrontendError::Malformed(format!(
+                    "Constant<f16> expected LiteralBit32, got {other:?}",
+                ))),
+            };
+            Ok(StoredConstant {
+                type_id,
+                kind: ConstantKind::Scalar(Op::ConstFloat {
+                    value: f16_bits_to_f32(bits) as f64,
+                    kind: FloatKind::F16,
+                }),
             })
         }
         Type::F32 => {

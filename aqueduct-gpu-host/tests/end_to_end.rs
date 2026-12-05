@@ -199,6 +199,7 @@ fn software_backend_renders_rect_end_to_end() {
         mip_levels: 1,
         array_layers: 1,
         usage: 0x07,
+        samples: 1,
     }).unwrap();
 
     // Give the session thread a moment to dispatch image_created
@@ -290,7 +291,7 @@ fn software_backend_renders_textured_rect_end_to_end() {
         backing_region: atlas_mem.region_id,
         region_offset: 0,
         format: 37, width: 4, height: 4, depth: 1,
-        mip_levels: 1, array_layers: 1, usage: 0x07,
+        mip_levels: 1, array_layers: 1, usage: 0x07, samples: 1,
     }).unwrap();
 
     // Target.
@@ -299,7 +300,7 @@ fn software_backend_renders_textured_rect_end_to_end() {
         backing_region: target_mem.region_id,
         region_offset: 0,
         format: 37, width: 64, height: 64, depth: 1,
-        mip_levels: 1, array_layers: 1, usage: 0x07,
+        mip_levels: 1, array_layers: 1, usage: 0x07, samples: 1,
     }).unwrap();
 
     // Let session register both images in the backend.
@@ -391,12 +392,12 @@ fn write_image_region_patches_subrect_only() {
     let atlas = client.create_image(ImageCreatePayload {
         image_id: ResourceId(0), backing_region: atlas_mem.region_id, region_offset: 0,
         format: 37, width: 16, height: 16, depth: 1,
-        mip_levels: 1, array_layers: 1, usage: 0x07,
+        mip_levels: 1, array_layers: 1, usage: 0x07, samples: 1,
     }).unwrap();
     let target = client.create_image(ImageCreatePayload {
         image_id: ResourceId(0), backing_region: target_mem.region_id, region_offset: 0,
         format: 37, width: 64, height: 64, depth: 1,
-        mip_levels: 1, array_layers: 1, usage: 0x07,
+        mip_levels: 1, array_layers: 1, usage: 0x07, samples: 1,
     }).unwrap();
     thread::sleep(Duration::from_millis(30));
 
@@ -487,7 +488,7 @@ fn software_backend_handles_multi_renderpass_frame() {
         image_id: ResourceId(0),
         backing_region: atlas_mem.region_id, region_offset: 0,
         format: 37, width: 8, height: 8, depth: 1,
-        mip_levels: 1, array_layers: 1, usage: 0x07,
+        mip_levels: 1, array_layers: 1, usage: 0x07, samples: 1,
     }).unwrap();
     // Pass-2 target: 64×64 screen.
     let screen_mem = client.allocate_memory(64 * 64 * 4, MemoryUsage::ImageBacking).unwrap();
@@ -495,7 +496,7 @@ fn software_backend_handles_multi_renderpass_frame() {
         image_id: ResourceId(0),
         backing_region: screen_mem.region_id, region_offset: 0,
         format: 37, width: 64, height: 64, depth: 1,
-        mip_levels: 1, array_layers: 1, usage: 0x07,
+        mip_levels: 1, array_layers: 1, usage: 0x07, samples: 1,
     }).unwrap();
     thread::sleep(Duration::from_millis(30));
 
@@ -604,14 +605,14 @@ fn software_backend_renders_glyph_run_end_to_end() {
         backing_region: atlas_mem.region_id,
         region_offset: 0,
         format: 37, width: 16, height: 16, depth: 1,
-        mip_levels: 1, array_layers: 1, usage: 0x07,
+        mip_levels: 1, array_layers: 1, usage: 0x07, samples: 1,
     }).unwrap();
     let target_id = client.create_image(ImageCreatePayload {
         image_id: ResourceId(0),
         backing_region: target_mem.region_id,
         region_offset: 0,
         format: 37, width: 64, height: 64, depth: 1,
-        mip_levels: 1, array_layers: 1, usage: 0x07,
+        mip_levels: 1, array_layers: 1, usage: 0x07, samples: 1,
     }).unwrap();
 
     thread::sleep(Duration::from_millis(30));
@@ -839,7 +840,7 @@ fn software_backend_scissor_no_clear_partial_redraw() {
         backing_region: mem.region_id,
         region_offset: 0,
         format: 37, width: 64, height: 64, depth: 1,
-        mip_levels: 1, array_layers: 1, usage: 0x07,
+        mip_levels: 1, array_layers: 1, usage: 0x07, samples: 1,
     }).unwrap();
     thread::sleep(Duration::from_millis(20));
 
@@ -1058,7 +1059,7 @@ fn checked_graphics_reports_image_failure_and_prevents_backing_aliases() {
     assert!(c.checked_graphics());
     let mem = c.allocate_memory(256,MemoryUsage::BufferBacking).unwrap().region_id;
     let target = ImageCreatePayload {image_id:ResourceId(0),backing_region:mem,region_offset:0,
-        format:37,width:8,height:8,depth:1,mip_levels:1,array_layers:1,usage:0x11};
+        format:37,width:8,height:8,depth:1,mip_levels:1,array_layers:1,usage:0x11,samples:1};
     let buffer = BufferCreatePayload {buffer_id:ResourceId(0),backing_region:mem,region_offset:0,size:4,usage:0x80};
     assert!(c.create_image(ImageCreatePayload{width:7,..target.clone()}).is_err());
     assert!(c.create_image(ImageCreatePayload{width:9,..target.clone()}).is_err());
@@ -1259,6 +1260,7 @@ fn wave_a_session_dispatches_bda_as_rt_and_full_graphics() {
             mip_levels: 1,
             array_layers: 1,
             usage: 0x20,
+            samples: 1,
         })
         .unwrap();
     let tok = client.share_surface(img, "scanout").unwrap();
@@ -1557,6 +1559,7 @@ fn session_security_regressions_isolation_cleanup_and_validation() {
             mip_levels: 1,
             array_layers: 1,
             usage: 0x11,
+            samples: 1,
         })
         .unwrap();
     let samp1 = c1
@@ -1624,6 +1627,7 @@ fn session_security_regressions_isolation_cleanup_and_validation() {
             mip_levels: 1,
             array_layers: 1,
             usage: 0x11,
+            samples: 1,
         })
         .is_err());
     assert!(c1
@@ -1638,6 +1642,7 @@ fn session_security_regressions_isolation_cleanup_and_validation() {
             mip_levels: 1,
             array_layers: 1,
             usage: 0x11,
+            samples: 1,
         })
         .is_err());
 
@@ -1681,6 +1686,7 @@ fn session_security_regressions_isolation_cleanup_and_validation() {
             mip_levels: 1,
             array_layers: 1,
             usage: 0x11,
+            samples: 1,
         })
         .is_err());
 
@@ -1717,6 +1723,7 @@ fn session_security_regressions_isolation_cleanup_and_validation() {
                 mip_levels: 1,
                 array_layers: 1,
                 usage: 0x11,
+                samples: 1,
             })
             .unwrap();
         assert!(backend.images.lock().unwrap().contains(&i3));

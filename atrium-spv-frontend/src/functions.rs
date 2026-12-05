@@ -1033,12 +1033,45 @@ fn translate_inst(
             let src_id = expect_id(&spv_inst.operands, 0)?;
             let src = resolve_value(src_id, types, constants, id_map,
                 next_value_id, insts, source_spirv_offset)?;
-            if src.ty != result_ty {
-                return Err(FrontendError::Unsupported(format!(
-                    "[SUF]Convert {:?} -> {:?} (width change)",
-                    src.ty, result_ty)));
+            if src.ty == result_ty {
+                id_map.insert(result_id, src);
+                return Ok(());
             }
-            id_map.insert(result_id, src);
+            let op = match spv_inst.class.opcode {
+                SpvOp::FConvert => {
+                    let kind = match &result_ty {
+                        Type::F16 => atrium_spv_ir::FloatKind::F16,
+                        Type::F32 => atrium_spv_ir::FloatKind::F32,
+                        Type::F64 => atrium_spv_ir::FloatKind::F64,
+                        other => return Err(FrontendError::Unsupported(format!(
+                            "FConvert {:?} -> {:?}", src.ty, other))),
+                    };
+                    Op::FConvert(src, kind)
+                }
+                SpvOp::SConvert | SpvOp::UConvert => {
+                    let kind = match &result_ty {
+                        Type::I32 => atrium_spv_ir::IntKind::I32,
+                        Type::U32 => atrium_spv_ir::IntKind::U32,
+                        Type::I64 => atrium_spv_ir::IntKind::I64,
+                        Type::U64 => atrium_spv_ir::IntKind::U64,
+                        other => return Err(FrontendError::Unsupported(format!(
+                            "[SU]Convert {:?} -> {:?}", src.ty, other))),
+                    };
+                    if spv_inst.class.opcode == SpvOp::SConvert {
+                        Op::SConvert(src, kind)
+                    } else {
+                        Op::UConvert(src, kind)
+                    }
+                }
+                _ => unreachable!(),
+            };
+            let result = alloc_or_get_result(
+                result_id, result_ty, id_map, next_value_id);
+            insts.push(Inst {
+                op,
+                result: Some(result),
+                source_spirv_offset,
+            });
             Ok(())
         }
         // Arc 59: debug-info ops -- silently ignored.
@@ -3378,21 +3411,49 @@ fn translate_inst(
             let image = id_map.get(&img_id).cloned().ok_or_else(||
                 FrontendError::Malformed(format!(
                     "ImageFetch image id {img_id} not yet defined")))?;
-            let coord = id_map.get(&coord_id).cloned().ok_or_else(||
-                FrontendError::Malformed(format!(
-                    "ImageFetch coord id {coord_id} not yet defined")))?;
-            // ImageFetch operand 2 (if present) is an Image
-            // Operands mask; we don't decode `lod` yet (the
-            // runtime helper ignores it in v1).  Arc 41 adds
-            // ConstOffset / Offset support: if present, lift
-            // the ivec2 offset id and emit per-lane IAdd to
-            // form a new integer coord before dispatching.
-            let lod = None;
+            let coord = resolve_value(
+                coord_id, types, constants, id_map, next_value_id, insts, source_spirv_offset,
+            )?;
+            let lod = if let Some(lod_id) = extract_image_operand_lod(&spv_inst.operands, 2)? {
+                Some(resolve_value(
+                    lod_id, types, constants, id_map, next_value_id, insts, source_spirv_offset,
+                )?)
+            } else {
+                None
+            };
+            let is_msaa = matches!(
+                image.ty,
+                Type::Image(atrium_spv_ir::ImageDimensionality::Dim2DMS)
+                    | Type::SampledImage(atrium_spv_ir::ImageDimensionality::Dim2DMS)
+            );
+            let sample = if let Some(sample_id) = extract_image_operand_sample(&spv_inst.operands, 2)? {
+                if !is_msaa {
+                    return Err(FrontendError::Unsupported(format!(
+                        "ImageOperands::Sample requires multisampled image, got {:?}",
+                        image.ty
+                    )));
+                }
+                if lod.is_some() {
+                    return Err(FrontendError::Malformed(
+                        "ImageFetch cannot combine ImageOperands::Lod and Sample".to_string(),
+                    ));
+                }
+                Some(resolve_value(
+                    sample_id, types, constants, id_map, next_value_id, insts, source_spirv_offset,
+                )?)
+            } else if is_msaa {
+                return Err(FrontendError::Malformed(
+                    "ImageFetch on multisampled image (Dim2DMS) requires ImageOperands::Sample"
+                        .to_string(),
+                ));
+            } else {
+                None
+            };
             let offset_id = extract_image_operand_offset(&spv_inst.operands, 2)?;
             let coord = if let Some(off_id) = offset_id {
-                let off = id_map.get(&off_id).cloned().ok_or_else(||
-                    FrontendError::Malformed(format!(
-                        "ImageFetch offset id {off_id} not yet defined")))?;
+                let off = resolve_value(
+                    off_id, types, constants, id_map, next_value_id, insts, source_spirv_offset,
+                )?;
                 lane_add_int_vec(coord, off,
                     source_spirv_offset, insts, next_value_id)?
             } else {
@@ -3400,7 +3461,7 @@ fn translate_inst(
             };
             let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
             insts.push(Inst {
-                op: Op::ImageFetch { image, coord, lod },
+                op: Op::ImageFetch { image, coord, lod, sample },
                 result: Some(result),
                 source_spirv_offset,
             });
@@ -4172,6 +4233,7 @@ fn translate_inst(
             } else {
                 -1
             };
+            let const_kind = atomic_int_kind(&result_ty, "AtomicI{Increment,Decrement}")?;
             let synth_value = {
                 let id = ValueId(*next_value_id);
                 *next_value_id += 1;
@@ -4179,7 +4241,7 @@ fn translate_inst(
                 insts.push(Inst {
                     op: Op::ConstInt {
                         value: const_val,
-                        kind: atrium_spv_ir::IntKind::U32,
+                        kind: const_kind,
                     },
                     result: Some(v.clone()),
                     source_spirv_offset,
@@ -4252,6 +4314,7 @@ fn translate_inst(
                 next_value_id, insts, source_spirv_offset,
             )?;
             // Negate the value: synth ISub(0, value).
+            let zero_kind = atomic_int_kind(&result_ty, "AtomicISub")?;
             let zero = {
                 let id = ValueId(*next_value_id);
                 *next_value_id += 1;
@@ -4259,7 +4322,7 @@ fn translate_inst(
                 insts.push(Inst {
                     op: Op::ConstInt {
                         value: 0,
-                        kind: atrium_spv_ir::IntKind::U32,
+                        kind: zero_kind,
                     },
                     result: Some(v.clone()),
                     source_spirv_offset,
@@ -6790,6 +6853,33 @@ fn extract_image_operand_offset(
     }
 }
 
+fn extract_image_operand_sample(
+    operands: &[Operand],
+    start: usize,
+) -> Result<Option<Word>, FrontendError> {
+    use rspirv::spirv::ImageOperands as IO;
+    let Some(first) = operands.get(start) else { return Ok(None); };
+    let mask = match first {
+        Operand::ImageOperands(m) => *m,
+        _ => return Ok(None),
+    };
+    if !mask.contains(IO::SAMPLE) {
+        return Ok(None);
+    }
+    let mut idx = start + 1;
+    if mask.contains(IO::BIAS) { idx += 1; }
+    if mask.contains(IO::LOD) { idx += 1; }
+    if mask.contains(IO::GRAD) { idx += 2; }
+    if mask.contains(IO::CONST_OFFSET) { idx += 1; }
+    if mask.contains(IO::OFFSET) { idx += 1; }
+    if mask.contains(IO::CONST_OFFSETS) { idx += 1; }
+    match operands.get(idx) {
+        Some(Operand::IdRef(id)) => Ok(Some(*id)),
+        other => Err(FrontendError::Malformed(format!(
+            "Image-Operands::Sample expected IdRef at {idx}, got {other:?}"))),
+    }
+}
+
 /// Add an integer-vector `offset` to `coord` lane-wise,
 /// returning a new coord Value of the same type.  Used by the
 /// `Image-Operands::ConstOffset / Offset` lowerings for
@@ -6907,6 +6997,18 @@ fn push_u32(
 }
 
 /// Emit an integer ConstInt with the given value/kind.
+fn atomic_int_kind(ty: &Type, op_name: &str) -> Result<atrium_spv_ir::IntKind, FrontendError> {
+    match ty {
+        Type::I32 => Ok(atrium_spv_ir::IntKind::I32),
+        Type::U32 => Ok(atrium_spv_ir::IntKind::U32),
+        Type::I64 => Ok(atrium_spv_ir::IntKind::I64),
+        Type::U64 => Ok(atrium_spv_ir::IntKind::U64),
+        other => Err(FrontendError::Unsupported(format!(
+            "{op_name} requires 32/64-bit integer result type, got {other:?}"
+        ))),
+    }
+}
+
 fn push_ci(
     value: i64,
     kind: atrium_spv_ir::IntKind,
@@ -7812,6 +7914,7 @@ fn local_type_size_inner(
     if let Ok(t) = types.get(type_id) {
         use atrium_spv_ir::Type;
         match t {
+            Type::F16 => return Some(2),
             Type::Bool | Type::I32 | Type::U32 | Type::F32 => return Some(4),
             Type::I64 | Type::U64 | Type::F64 => return Some(8),
             Type::Vec2(_) => return Some(8),

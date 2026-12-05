@@ -2128,7 +2128,16 @@ impl<'f> Lower<'f> {
                 self.call_helper(table, 40, args, None);
                 self.out_buf_result(inst, 4)?;
             }
-            Op::ImageFetch { image, coord, lod } => {
+            Op::ImageFetch { image, coord, lod, sample } => {
+                if sample.is_some()
+                    || matches!(
+                        image.ty,
+                        Type::Image(ImageDimensionality::Dim2DMS)
+                            | Type::SampledImage(ImageDimensionality::Dim2DMS)
+                    )
+                {
+                    return unsupported("MSAA ImageFetch");
+                }
                 self.require_stage(ShaderStage::Fragment, &name)?;
                 let b = self.binding_of(image)?;
                 let c = self.lanes_class(coord, Class::G, 2, &name)?;

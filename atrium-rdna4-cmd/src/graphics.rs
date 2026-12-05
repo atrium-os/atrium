@@ -48,6 +48,27 @@ pub const OCCLUSION_SLOT_BYTES: u64 = 512;
 const MAX_OCCLUSION_RBS: usize = 16;
 const MAX_INDIRECT_DRAWS: u32 = 65_536;
 
+/// Pack 4 signed 4-bit sub-pixel sample `(x, y)` coordinates (in `1/16` pixel
+/// units relative to pixel center) into `PA_SC_AA_SAMPLE_LOCS_PIXEL_*_0`.
+const fn pack_sample_locs_4x(locs: [(i8, i8); 4]) -> u32 {
+    let mut word = 0u32;
+    let mut i = 0;
+    while i < 4 {
+        let (x, y) = locs[i];
+        let nx = (x as i32 & 0xf) as u32;
+        let ny = (y as i32 & 0xf) as u32;
+        word |= (nx | (ny << 4)) << (i * 8);
+        i += 1;
+    }
+    word
+}
+
+/// Standard Vulkan 4× MSAA sample locations `[(-2,-6), (6,-2), (-6,2), (2,6)]`
+/// packed for `PA_SC_AA_SAMPLE_LOCS_PIXEL_{X0Y0,X1Y0,X0Y1,X1Y1}_0`.
+const SAMPLE_LOCS_4X_PACKED: u32 = pack_sample_locs_4x([(-2, -6), (6, -2), (-6, 2), (2, 6)]);
+const CENTROID_PRIORITY_4X: u32 = 0x3210_3210;
+const MAX_SAMPLE_DIST_4X: u32 = 6;
+
 const VA_LIMIT: u64 = 1 << 48;
 const SH_BASE: u32 = 0xb000;
 const CTX_BASE: u32 = 0x28000;
@@ -277,6 +298,10 @@ impl Graphics {
         self.regs(PA_SC_AA_MASK_X0Y0_X1Y0, &[u32::MAX; 2]);
 
         self.regs(PA_SC_CENTROID_PRIORITY_0, &[0; 2]);
+        self.reg(PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0, 0);
+        self.reg(PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0, 0);
+        self.reg(PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0, 0);
+        self.reg(PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0, 0);
         self.reg(PA_SC_SAMPLE_PROPERTIES, 0);
         self.reg(PA_SC_MODE_CNTL_0, 1 << 1 | 1 << 5);
         self.reg(PA_SC_MODE_CNTL_1, 0);
@@ -516,22 +541,60 @@ impl ColorFormat {
         let _ = self;
         9
     }
+
+    /// Required byte footprint for a single-mip `SW_64KB_2D` color plane with
+    /// `samples` (`1` or `4`), returning `None` on invalid inputs or `u64` overflow.
+    ///
+    /// GFX12 `ADDR3_64KB_2D` packs `65536 / (bpp * samples)` pixels per 64 KiB block:
+    /// - `4` bpp, `4x` (`16` B/px): `64 x 64` pixels per 64 KiB block
+    /// - `8` bpp, `4x` (`32` B/px): `64 x 32` pixels per 64 KiB block
+    pub const fn sw_64kb_2d_msaa_bytes(self, width: u32, height: u32, samples: u8) -> Option<u64> {
+        if width == 0 || height == 0 || (samples != 1 && samples != 4) {
+            return None;
+        }
+        let log2_bpp = self.bytes_per_pixel().trailing_zeros();
+        let log2_samples = (samples as u32).trailing_zeros();
+        let block_bits = 16u32 - (log2_bpp + log2_samples);
+        let bw = 1u32 << ((block_bits >> 1) + (block_bits & 1));
+        let bh = 1u32 << (block_bits >> 1);
+        let bx = width.div_ceil(bw) as u64;
+        let by = height.div_ceil(bh) as u64;
+        match bx.checked_mul(by) {
+            Some(blocks) => blocks.checked_mul(DB_ALIGN_BYTES),
+            None => None,
+        }
+    }
 }
 
-/// Linear color attachment bound to `CB_COLOR{0..3}`.
+/// Color attachment bound to `CB_COLOR{0..3}` (`1x` linear or `4x` `SW_64KB_2D`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColorAttachment {
-    /// 256-byte aligned GPU VA of the color surface.
+    /// GPU VA of the color surface (256B-aligned for `1x` linear, 64 KiB-aligned for `4x` `SW_64KB_2D`).
     pub va: u64,
     /// Logical width in pixels (`1..=4096`).
     pub width: u32,
     /// Logical height in pixels (`1..=4096`).
     pub height: u32,
-    /// Linear row stride in bytes (`0` = auto-align `width * bpp` to 256 bytes;
-    /// otherwise must be `>= width * bpp` and 256-byte aligned).
+    /// Linear row stride in bytes (`0` = auto-align `width * bpp` to 256 bytes for `1x`,
+    /// or must be `0` for `4x` `SW_64KB_2D`; otherwise must be `>= width * bpp` and 256-byte aligned).
     pub pitch_bytes: u32,
     /// Surface pixel format.
     pub format: ColorFormat,
+    /// MSAA sample count (`1` or `4`).
+    pub sample_count: u8,
+}
+
+impl Default for ColorAttachment {
+    fn default() -> Self {
+        Self {
+            va: 0,
+            width: 1,
+            height: 1,
+            pitch_bytes: 0,
+            format: ColorFormat::Rgba8Unorm,
+            sample_count: 1,
+        }
+    }
 }
 
 /// Depth/stencil attachment formats supported by GFX12 DB.
@@ -574,12 +637,29 @@ impl DepthStencilFormat {
     /// - 16bpp (`D16Unorm`): `256 x 128` pixels per 64 KiB block
     /// - 32bpp (`D32Sfloat`, `D24UnormS8Uint`, `D32SfloatS8Uint`): `128 x 128` pixels per 64 KiB block
     pub const fn sw_64kb_2d_z_bytes(self, width: u32, height: u32) -> Option<u64> {
-        if width == 0 || height == 0 {
+        self.sw_64kb_2d_msaa_z_bytes(width, height, 1)
+    }
+
+    /// Required byte footprint for a single-mip `SW_64KB_2D` depth plane with
+    /// `samples` (`1` or `4`), returning `None` on invalid inputs or `u64` overflow.
+    ///
+    /// - `16` bpp (`D16Unorm`): `256 x 128` (`1x`), `128 x 64` (`4x`)
+    /// - `32` bpp (`D32Sfloat`, `D24UnormS8Uint`, `D32SfloatS8Uint`): `128 x 128` (`1x`), `64 x 64` (`4x`)
+    pub const fn sw_64kb_2d_msaa_z_bytes(
+        self,
+        width: u32,
+        height: u32,
+        samples: u8,
+    ) -> Option<u64> {
+        if width == 0 || height == 0 || (samples != 1 && samples != 4) {
             return None;
         }
-        let (bw, bh) = match self {
-            Self::D16Unorm => (256u32, 128u32),
-            Self::D32Sfloat | Self::D24UnormS8Uint | Self::D32SfloatS8Uint => (128u32, 128u32),
+        let (bw, bh) = match (self, samples) {
+            (Self::D16Unorm, 1) => (256u32, 128u32),
+            (Self::D16Unorm, 4) => (128u32, 64u32),
+            (Self::D32Sfloat | Self::D24UnormS8Uint | Self::D32SfloatS8Uint, 1) => (128u32, 128u32),
+            (Self::D32Sfloat | Self::D24UnormS8Uint | Self::D32SfloatS8Uint, 4) => (64u32, 64u32),
+            _ => return None,
         };
         let bx = width.div_ceil(bw) as u64;
         let by = height.div_ceil(bh) as u64;
@@ -589,13 +669,24 @@ impl DepthStencilFormat {
         }
     }
 
-    /// Required byte footprint for a single-mip `SW_64KB_2D` 8-bit stencil plane (`256 x 256` per 64 KiB block).
+    /// Required byte footprint for a single-mip `SW_64KB_2D` 8-bit stencil plane (`256 x 256` per 64 KiB block, `1xAA`).
     pub const fn sw_64kb_2d_stencil_bytes(width: u32, height: u32) -> Option<u64> {
-        if width == 0 || height == 0 {
+        Self::sw_64kb_2d_msaa_stencil_bytes(width, height, 1)
+    }
+
+    /// Required byte footprint for a single-mip `SW_64KB_2D` 8-bit stencil plane
+    /// with `samples` (`1` -> `256 x 256`, `4` -> `128 x 128`).
+    pub const fn sw_64kb_2d_msaa_stencil_bytes(
+        width: u32,
+        height: u32,
+        samples: u8,
+    ) -> Option<u64> {
+        if width == 0 || height == 0 || (samples != 1 && samples != 4) {
             return None;
         }
-        let bx = width.div_ceil(256) as u64;
-        let by = height.div_ceil(256) as u64;
+        let (bw, bh) = if samples == 4 { (128u32, 128u32) } else { (256u32, 256u32) };
+        let bx = width.div_ceil(bw) as u64;
+        let by = height.div_ceil(bh) as u64;
         match bx.checked_mul(by) {
             Some(blocks) => blocks.checked_mul(DB_ALIGN_BYTES),
             None => None,
@@ -606,13 +697,13 @@ impl DepthStencilFormat {
 /// Depth/stencil attachment configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DepthStencilAttachment {
-    /// 256-byte aligned depth read base GPU VA.
+    /// 64 KiB-aligned depth read base GPU VA.
     pub z_read_va: u64,
-    /// 256-byte aligned depth write base GPU VA (usually equal to `z_read_va`).
+    /// 64 KiB-aligned depth write base GPU VA (usually equal to `z_read_va`).
     pub z_write_va: u64,
-    /// Optional 256-byte aligned stencil read base GPU VA (for `S8` formats).
+    /// Optional 64 KiB-aligned stencil read base GPU VA (for `S8` formats).
     pub stencil_read_va: Option<u64>,
-    /// Optional 256-byte aligned stencil write base GPU VA.
+    /// Optional 64 KiB-aligned stencil write base GPU VA.
     pub stencil_write_va: Option<u64>,
     /// Attachment width in pixels (`1..=4096`).
     pub width: u32,
@@ -620,6 +711,23 @@ pub struct DepthStencilAttachment {
     pub height: u32,
     /// Depth/stencil format.
     pub format: DepthStencilFormat,
+    /// MSAA sample count (`1` or `4`).
+    pub sample_count: u8,
+}
+
+impl Default for DepthStencilAttachment {
+    fn default() -> Self {
+        Self {
+            z_read_va: 0,
+            z_write_va: 0,
+            stencil_read_va: None,
+            stencil_write_va: None,
+            width: 1,
+            height: 1,
+            format: DepthStencilFormat::D32Sfloat,
+            sample_count: 1,
+        }
+    }
 }
 
 /// Render pass target configuration passed to [`RenderPassBuilder::begin_render_pass`].
@@ -635,6 +743,21 @@ pub struct RenderPassDesc {
     pub color_attachments: Vec<ColorAttachment>,
     /// Optional depth/stencil attachment.
     pub depth_stencil: Option<DepthStencilAttachment>,
+    /// Render pass MSAA sample count (`1` or `4`).
+    pub sample_count: u8,
+}
+
+impl Default for RenderPassDesc {
+    fn default() -> Self {
+        Self {
+            rings_va: 0,
+            width: 1,
+            height: 1,
+            color_attachments: Vec::new(),
+            depth_stencil: None,
+            sample_count: 1,
+        }
+    }
 }
 
 /// Depth and stencil comparison function (`CompareFrag` in `gfx12.json`).
@@ -1007,6 +1130,8 @@ pub struct GraphicsPipelineState {
     pub blend_attachments: Vec<BlendAttachmentState>,
     /// Constant blend color `[R, G, B, A]`.
     pub blend_constants: [f32; 4],
+    /// MSAA sample count (`1` or `4`, must match the active render pass).
+    pub sample_count: u8,
 }
 
 /// Alias matching [`GraphicsPipelineState`].
@@ -1040,6 +1165,7 @@ impl Default for GraphicsPipelineState {
             depth_stencil: DepthStencilState::default(),
             blend_attachments: Vec::new(),
             blend_constants: [0.0; 4],
+            sample_count: 1,
         }
     }
 }
@@ -1137,6 +1263,7 @@ pub struct RenderPassBuilder {
     in_render_pass: bool,
     pass_ended: bool,
     pass_extent: (u32, u32),
+    pass_sample_count: u8,
     num_color_attachments: usize,
     depth_format: Option<DepthStencilFormat>,
     has_pipeline: bool,
@@ -1160,6 +1287,7 @@ impl RenderPassBuilder {
             in_render_pass: false,
             pass_ended: false,
             pass_extent: (0, 0),
+            pass_sample_count: 1,
             num_color_attachments: 0,
             depth_format: None,
             has_pipeline: false,
@@ -1182,6 +1310,9 @@ impl RenderPassBuilder {
         if desc.color_attachments.len() > MAX_COLOR_ATTACHMENTS {
             return Err("at most 4 color attachments supported");
         }
+        if desc.sample_count != 1 && desc.sample_count != 4 {
+            return Err("unsupported render pass sample_count (expected 1 or 4)");
+        }
         if !valid_va(desc.rings_va, RING_ALIGN, RING_BYTES) {
             return Err("invalid NGG ring GPU address or range");
         }
@@ -1189,47 +1320,73 @@ impl RenderPassBuilder {
             if !(1..=MAX_EXTENT).contains(&att.width) || !(1..=MAX_EXTENT).contains(&att.height) {
                 return Err("color attachment extent must be within 1..=4096");
             }
-            let bpp = att.format.bytes_per_pixel();
-            let min_pitch = att
-                .width
-                .checked_mul(bpp)
-                .ok_or("color attachment row byte size overflow")?;
-            let pitch_bytes = if att.pitch_bytes == 0 {
-                att.format
-                    .checked_aligned_pitch_bytes(att.width)
-                    .ok_or("color attachment aligned pitch overflow")?
-            } else {
-                if att.pitch_bytes < min_pitch
-                    || att.pitch_bytes % (TARGET_ALIGN_BYTES as u32) != 0
-                {
-                    return Err("color attachment pitch must be >= width * bpp and 256B-aligned");
-                }
-                att.pitch_bytes
-            };
-            let pitch_pixels = pitch_bytes / bpp;
-            if pitch_pixels == 0 || pitch_pixels > 16384 {
-                return Err("color attachment pitch_pixels must be within 1..=16384");
+            if att.sample_count != 1 && att.sample_count != 4 {
+                return Err("unsupported color attachment sample_count (expected 1 or 4)");
             }
-            let total_bytes = u64::from(pitch_bytes) * u64::from(att.height);
-            if !valid_va(att.va, TARGET_ALIGN_BYTES, total_bytes) {
-                return Err("invalid color attachment GPU address or range");
+            if att.sample_count != desc.sample_count {
+                return Err("color attachment sample_count does not match render pass sample_count");
+            }
+            if att.sample_count == 4 {
+                if att.pitch_bytes != 0 {
+                    return Err("4x MSAA color attachment requires SW_64KB_2D tiling (pitch_bytes == 0)");
+                }
+                let total_bytes = att
+                    .format
+                    .sw_64kb_2d_msaa_bytes(att.width, att.height, 4)
+                    .ok_or("4x MSAA color attachment SW_64KB_2D size overflow")?;
+                if !valid_va(att.va, DB_ALIGN_BYTES, total_bytes) {
+                    return Err("invalid 4x MSAA color attachment GPU address or range");
+                }
+            } else {
+                let bpp = att.format.bytes_per_pixel();
+                let min_pitch = att
+                    .width
+                    .checked_mul(bpp)
+                    .ok_or("color attachment row byte size overflow")?;
+                let pitch_bytes = if att.pitch_bytes == 0 {
+                    att.format
+                        .checked_aligned_pitch_bytes(att.width)
+                        .ok_or("color attachment aligned pitch overflow")?
+                } else {
+                    if att.pitch_bytes < min_pitch
+                        || att.pitch_bytes % (TARGET_ALIGN_BYTES as u32) != 0
+                    {
+                        return Err("color attachment pitch must be >= width * bpp and 256B-aligned");
+                    }
+                    att.pitch_bytes
+                };
+                let pitch_pixels = pitch_bytes / bpp;
+                if pitch_pixels == 0 || pitch_pixels > 16384 {
+                    return Err("color attachment pitch_pixels must be within 1..=16384");
+                }
+                let total_bytes = u64::from(pitch_bytes) * u64::from(att.height);
+                if !valid_va(att.va, TARGET_ALIGN_BYTES, total_bytes) {
+                    return Err("invalid color attachment GPU address or range");
+                }
             }
         }
         if let Some(ds) = &desc.depth_stencil {
             if !(1..=MAX_EXTENT).contains(&ds.width) || !(1..=MAX_EXTENT).contains(&ds.height) {
                 return Err("depth/stencil attachment extent must be within 1..=4096");
             }
+            if ds.sample_count != 1 && ds.sample_count != 4 {
+                return Err("unsupported depth/stencil attachment sample_count (expected 1 or 4)");
+            }
+            if ds.sample_count != desc.sample_count {
+                return Err("depth/stencil attachment sample_count does not match render pass sample_count");
+            }
             let z_bytes = ds
                 .format
-                .sw_64kb_2d_z_bytes(ds.width, ds.height)
+                .sw_64kb_2d_msaa_z_bytes(ds.width, ds.height, ds.sample_count)
                 .ok_or("depth attachment SW_64KB_2D size overflow")?;
             if !valid_va(ds.z_read_va, DB_ALIGN_BYTES, z_bytes)
                 || !valid_va(ds.z_write_va, DB_ALIGN_BYTES, z_bytes)
             {
                 return Err("invalid depth attachment GPU address or range");
             }
-            let s_bytes = DepthStencilFormat::sw_64kb_2d_stencil_bytes(ds.width, ds.height)
-                .ok_or("stencil attachment SW_64KB_2D size overflow")?;
+            let s_bytes =
+                DepthStencilFormat::sw_64kb_2d_msaa_stencil_bytes(ds.width, ds.height, ds.sample_count)
+                    .ok_or("stencil attachment SW_64KB_2D size overflow")?;
             if ds.format.has_stencil()
                 && (ds.stencil_read_va.is_none() || ds.stencil_write_va.is_none())
             {
@@ -1250,17 +1407,13 @@ impl RenderPassBuilder {
         self.g.preamble();
         self.g.rings(desc.rings_va);
         self.emit_color_targets(&desc.color_attachments)?;
-        self.emit_depth_target(desc.depth_stencil.as_ref());
+        self.emit_depth_target(desc.depth_stencil.as_ref(), desc.sample_count);
         self.emit_viewport_scissor_raw(
             Viewport::full(desc.width, desc.height),
             Scissor::full(desc.width, desc.height),
         );
         self.g.reg(PA_SC_CLIPRECT_RULE, 0xffff);
-        self.g.reg(PA_SC_AA_CONFIG, 0);
-        self.g.regs(PA_SC_AA_MASK_X0Y0_X1Y0, &[u32::MAX; 2]);
-        self.g.regs(PA_SC_CENTROID_PRIORITY_0, &[0; 2]);
-        self.g.reg(PA_SC_SAMPLE_PROPERTIES, 0);
-        self.g.reg(PA_SC_MODE_CNTL_0, 1 << 1 | 1 << 5);
+        self.emit_msaa_state(desc.sample_count);
         self.g.reg(PA_SC_MODE_CNTL_1, 0);
         self.g.reg(PA_SC_LINE_CNTL, 0);
         self.g.reg(PA_SU_LINE_CNTL, 8);
@@ -1278,11 +1431,42 @@ impl RenderPassBuilder {
 
         self.in_render_pass = true;
         self.pass_extent = (desc.width, desc.height);
+        self.pass_sample_count = desc.sample_count;
         self.num_color_attachments = desc.color_attachments.len();
         self.depth_format = desc.depth_stencil.map(|d| d.format);
         self.db_written_since_flush = false;
         self.active_occlusion_queries = 0;
         Ok(self)
+    }
+
+    fn emit_msaa_state(&mut self, sample_count: u8) {
+        if sample_count == 4 {
+            self.g.reg(PA_SC_AA_CONFIG, (2 << 0) | (2 << 20));
+            self.g.regs(PA_SC_AA_MASK_X0Y0_X1Y0, &[u32::MAX; 2]);
+            self.g
+                .regs(PA_SC_CENTROID_PRIORITY_0, &[CENTROID_PRIORITY_4X; 2]);
+            self.g
+                .reg(PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0, SAMPLE_LOCS_4X_PACKED);
+            self.g
+                .reg(PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0, SAMPLE_LOCS_4X_PACKED);
+            self.g
+                .reg(PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0, SAMPLE_LOCS_4X_PACKED);
+            self.g
+                .reg(PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0, SAMPLE_LOCS_4X_PACKED);
+            self.g.reg(PA_SC_SAMPLE_PROPERTIES, MAX_SAMPLE_DIST_4X);
+            self.g
+                .reg(PA_SC_MODE_CNTL_0, (1 << 0) | (1 << 1) | (1 << 5));
+        } else {
+            self.g.reg(PA_SC_AA_CONFIG, 0);
+            self.g.regs(PA_SC_AA_MASK_X0Y0_X1Y0, &[u32::MAX; 2]);
+            self.g.regs(PA_SC_CENTROID_PRIORITY_0, &[0; 2]);
+            self.g.reg(PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0, 0);
+            self.g.reg(PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0, 0);
+            self.g.reg(PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0, 0);
+            self.g.reg(PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0, 0);
+            self.g.reg(PA_SC_SAMPLE_PROPERTIES, 0);
+            self.g.reg(PA_SC_MODE_CNTL_0, (1 << 1) | (1 << 5));
+        }
     }
 
     fn emit_color_targets(&mut self, atts: &[ColorAttachment]) -> Result<(), &'static str> {
@@ -1348,23 +1532,29 @@ impl RenderPassBuilder {
         for (i, att) in atts.iter().enumerate() {
             let (r_base, r_view, r_view2, r_attrib, r_fdcc, r_attrib2, r_attrib3, r_ext, r_info) =
                 CB_BASE_REGS[i];
-            let bpp = att.format.bytes_per_pixel();
-            let pitch_bytes = if att.pitch_bytes == 0 {
-                att.format
-                    .checked_aligned_pitch_bytes(att.width)
-                    .ok_or("color attachment aligned pitch overflow")?
+            let (num_fragments, mip0_width, color_sw_mode) = if att.sample_count == 4 {
+                (2u32, att.width - 1, DB_SW_MODE_64KB_2D)
             } else {
-                att.pitch_bytes
+                let bpp = att.format.bytes_per_pixel();
+                let pitch_bytes = if att.pitch_bytes == 0 {
+                    att.format
+                        .checked_aligned_pitch_bytes(att.width)
+                        .ok_or("color attachment aligned pitch overflow")?
+                } else {
+                    att.pitch_bytes
+                };
+                let pitch_pixels = pitch_bytes / bpp;
+                (0u32, pitch_pixels - 1, 0u32)
             };
-            let pitch_pixels = pitch_bytes / bpp;
             self.g.reg(r_base, (att.va >> 8) as u32);
             self.g.reg(r_view, 0);
             self.g.reg(r_view2, 0);
-            self.g.reg(r_attrib, 0);
+            self.g.reg(r_attrib, num_fragments);
             self.g.reg(r_fdcc, (1 << 2) | (1 << 28));
             self.g
-                .reg(r_attrib2, (att.height - 1) | ((pitch_pixels - 1) << 16));
-            self.g.reg(r_attrib3, 1 << 24);
+                .reg(r_attrib2, (att.height - 1) | (mip0_width << 16));
+            self.g
+                .reg(r_attrib3, (color_sw_mode << 15) | (1 << 24));
             self.g.reg(r_ext, (att.va >> 40) as u32);
             self.g.reg(r_info, att.format.cb_color_info());
         }
@@ -1375,17 +1565,6 @@ impl RenderPassBuilder {
         // Emit default masks & export format matching active attachments.
         let mut mask = 0u32;
         let mut spi_col_fmt = 0u32;
-        if atts.is_empty() {
-            // Enable RB+ for depth-only rendering (CB_DISABLE + dummy COLOR_32 FLOAT MRT0).
-            self.g.reg(CB_COLOR0_INFO, 4 | (7 << 8));
-            for i in 1..8 {
-                self.g.reg(CB_COLOR0_INFO + 4 * (i as u32), 0);
-            }
-            self.g.reg(CB_TARGET_MASK, 0);
-            self.g.reg(CB_SHADER_MASK, 0);
-            self.g.reg(SPI_SHADER_COL_FORMAT, 1); // SPI_SHADER_32_R
-            return Ok(());
-        }
 
         for (i, att) in atts.iter().enumerate() {
             mask |= 0xf << (4 * i);
@@ -1397,7 +1576,13 @@ impl RenderPassBuilder {
         Ok(())
     }
 
-    fn emit_depth_target(&mut self, ds: Option<&DepthStencilAttachment>) {
+    fn emit_depth_target(&mut self, ds: Option<&DepthStencilAttachment>, sample_count: u8) {
+        let num_samples_log2 = if sample_count == 4 { 2u32 } else { 0u32 };
+        let db_eqaa = if sample_count == 4 {
+            (2 << 8) | (2 << 12) | (1 << 16) | (1 << 20)
+        } else {
+            (1 << 16) | (1 << 20)
+        };
         match ds {
             None => {
                 self.g.reg(DB_Z_INFO, 3 << 2);
@@ -1408,7 +1593,7 @@ impl RenderPassBuilder {
                 self.g.reg(DB_RENDER_OVERRIDE, 1 << 12);
                 self.g.reg(DB_DEPTH_CONTROL, 0);
                 self.g.reg(DB_STENCIL_CONTROL, 0);
-                self.g.reg(DB_EQAA, (1 << 16) | (1 << 20));
+                self.g.reg(DB_EQAA, db_eqaa);
                 self.g.reg(DB_COUNT_CONTROL, 0);
                 self.g.reg(DB_ALPHA_TO_MASK, 0);
                 self.g.reg(DB_SHADER_CONTROL, 1 << 4);
@@ -1418,8 +1603,12 @@ impl RenderPassBuilder {
                 self.g.reg(DB_DEPTH_VIEW1, 0);
                 self.g
                     .reg(DB_DEPTH_SIZE_XY, (ds.width - 1) | ((ds.height - 1) << 16));
-                self.g
-                    .reg(DB_Z_INFO, ds.format.db_z_format() | (DB_SW_MODE_64KB_2D << 4));
+                self.g.reg(
+                    DB_Z_INFO,
+                    ds.format.db_z_format()
+                        | (num_samples_log2 << 2)
+                        | (DB_SW_MODE_64KB_2D << 4),
+                );
                 self.g.reg(DB_Z_READ_BASE, (ds.z_read_va >> 8) as u32);
                 self.g.reg(DB_Z_READ_BASE_HI, (ds.z_read_va >> 40) as u32);
                 self.g.reg(DB_Z_WRITE_BASE, (ds.z_write_va >> 8) as u32);
@@ -1445,7 +1634,7 @@ impl RenderPassBuilder {
                 self.g.reg(PA_SC_HIS_INFO, 0);
                 self.g.reg(DB_RENDER_OVERRIDE2, 1 << 27);
                 self.g.reg(DB_RENDER_OVERRIDE, 1 << 12);
-                self.g.reg(DB_EQAA, (1 << 16) | (1 << 20));
+                self.g.reg(DB_EQAA, db_eqaa);
                 self.g.reg(DB_COUNT_CONTROL, 0);
                 self.g.reg(DB_ALPHA_TO_MASK, 0);
             }
@@ -1513,6 +1702,12 @@ impl RenderPassBuilder {
     pub fn set_pipeline(&mut self, s: &GraphicsPipelineState) -> Result<&mut Self, &'static str> {
         if !self.in_render_pass {
             return Err("set_pipeline called outside begin_render_pass/end_render_pass");
+        }
+        if s.sample_count != 1 && s.sample_count != 4 {
+            return Err("unsupported pipeline sample_count (expected 1 or 4)");
+        }
+        if s.sample_count != self.pass_sample_count {
+            return Err("pipeline sample_count does not match active render pass sample_count");
         }
         if !valid_va(s.vs_va, 256, 256) || !valid_va(s.ps_va, 256, 256) {
             return Err("shader VA must be non-zero, 256-byte aligned, within 48-bit VA space");
@@ -2441,6 +2636,10 @@ impl RenderPassBuilder {
         self.emit_db_flush_events();
         self.db_written_since_flush = false;
         self.g.packet(op::EVENT_WRITE, &[CACHE_FLUSH_AND_INV_EVENT]);
+        if self.pass_sample_count == 4 {
+            self.emit_msaa_state(1);
+            self.g.reg(DB_EQAA, (1 << 16) | (1 << 20));
+        }
         self.g.0.acquire_all();
         self.in_render_pass = false;
         self.pass_ended = true;
@@ -2624,8 +2823,10 @@ mod tests {
                 height,
                 pitch_bytes: 0,
                 format: ColorFormat::Rgba8Unorm,
+                sample_count: 1,
             }],
             depth_stencil: None,
+            sample_count: 1,
         }
     }
 
@@ -2653,6 +2854,7 @@ mod tests {
                     height: 4096,
                     pitch_bytes: 0,
                     format: ColorFormat::Rgba8Unorm,
+                    sample_count: 1,
                 },
                 ColorAttachment {
                     va: 0x2_0000_0000,
@@ -2660,6 +2862,7 @@ mod tests {
                     height: 4096,
                     pitch_bytes: 0,
                     format: ColorFormat::Bgra8Unorm,
+                    sample_count: 1,
                 },
                 ColorAttachment {
                     va: 0x3_0000_0000,
@@ -2667,6 +2870,7 @@ mod tests {
                     height: 4096,
                     pitch_bytes: 0,
                     format: ColorFormat::Rgba8Srgb,
+                    sample_count: 1,
                 },
                 ColorAttachment {
                     va: 0x4_0000_0000,
@@ -2674,9 +2878,11 @@ mod tests {
                     height: 4096,
                     pitch_bytes: 0,
                     format: ColorFormat::Rgba16F,
+                    sample_count: 1,
                 },
             ],
             depth_stencil: None,
+            sample_count: 1,
         })
         .unwrap()
         .set_pipeline(&base_pipeline())
@@ -2732,6 +2938,7 @@ mod tests {
             width: 1920,
             height: 1080,
             format: DepthStencilFormat::D32SfloatS8Uint,
+            sample_count: 1,
         });
 
         let mut pipe = base_pipeline();
@@ -2902,10 +3109,12 @@ mod tests {
                         height: 64,
                         pitch_bytes: 0,
                         format: ColorFormat::Rgba8Unorm,
+                        sample_count: 1,
                     };
                     5
                 ],
                 depth_stencil: None,
+                sample_count: 1,
             })
             .is_err());
 
@@ -2961,6 +3170,7 @@ mod tests {
             width: 512,
             height: 512,
             format: DepthStencilFormat::D24UnormS8Uint,
+            sample_count: 1,
         });
         let mut pipe = base_pipeline();
         pipe.vs_base_vertex_sgpr_offset = Some(0);
@@ -3046,6 +3256,7 @@ mod tests {
             width: 64,
             height: 64,
             format: DepthStencilFormat::D24UnormS8Uint,
+            sample_count: 1,
         });
         assert!(RenderPassBuilder::new()
             .begin_render_pass(&missing_stencil)
@@ -3115,6 +3326,7 @@ mod tests {
                 height: 512,
                 pitch_bytes: 0,
                 format: ColorFormat::R8Unorm,
+                sample_count: 1,
             },
             ColorAttachment {
                 va: 0x2000_0000,
@@ -3122,6 +3334,7 @@ mod tests {
                 height: 512,
                 pitch_bytes: 0,
                 format: ColorFormat::Rg8Unorm,
+                sample_count: 1,
             },
             ColorAttachment {
                 va: 0x3000_0000,
@@ -3129,6 +3342,7 @@ mod tests {
                 height: 512,
                 pitch_bytes: 0,
                 format: ColorFormat::Bgra8Srgb,
+                sample_count: 1,
             },
             ColorAttachment {
                 va: 0x4000_0000,
@@ -3136,6 +3350,7 @@ mod tests {
                 height: 512,
                 pitch_bytes: 0,
                 format: ColorFormat::Rgb10A2Unorm,
+                sample_count: 1,
             },
         ];
         desc.depth_stencil = Some(DepthStencilAttachment {
@@ -3146,6 +3361,7 @@ mod tests {
             width: 512,
             height: 512,
             format: DepthStencilFormat::D16Unorm,
+            sample_count: 1,
         });
 
         let mut pipe = base_pipeline();
@@ -3340,6 +3556,7 @@ mod tests {
             width: 64,
             height: 64,
             format: DepthStencilFormat::D32Sfloat,
+            sample_count: 1,
         });
         assert!(RenderPassBuilder::new().begin_render_pass(&bad_z).is_err());
 
@@ -3352,6 +3569,7 @@ mod tests {
             width: 32,
             height: 32,
             format: DepthStencilFormat::D32SfloatS8Uint,
+            sample_count: 1,
         });
         assert!(RenderPassBuilder::new().begin_render_pass(&bad_s).is_err());
 
@@ -3370,7 +3588,9 @@ mod tests {
                 width: 64,
                 height: 64,
                 format: DepthStencilFormat::D32Sfloat,
+                sample_count: 1,
             }),
+            sample_count: 1,
         })
         .unwrap()
         .set_pipeline(&base_pipeline())
@@ -3433,6 +3653,7 @@ mod tests {
                 height: 64,
                 pitch_bytes: 256,
                 format: ColorFormat::Rgba8Unorm,
+                sample_count: 1,
             }],
             depth_stencil: Some(DepthStencilAttachment {
                 z_read_va: 0x3000_0000,
@@ -3442,7 +3663,9 @@ mod tests {
                 width: 64,
                 height: 64,
                 format: DepthStencilFormat::D32SfloatS8Uint,
+                sample_count: 1,
             }),
+            sample_count: 1,
         })
         .unwrap()
         .set_pipeline(&p_write)
@@ -3641,6 +3864,7 @@ mod tests {
             width: 128,
             height: 128,
             format: DepthStencilFormat::D32Sfloat,
+            sample_count: 1,
         });
         rp.begin_render_pass(&desc).unwrap();
 
@@ -3821,5 +4045,149 @@ mod tests {
             })
             .collect();
         assert_eq!(db_ctrl_writes, vec![0, expected_ctrl, 0]);
+    }
+
+    #[test]
+    fn msaa_4x_sw_64kb_2d_footprint_and_register_state_and_validation() {
+        // 1. Verify SW_64KB_2D footprint math (color + depth/stencil) and overflow protection.
+        assert_eq!(ColorFormat::Rgba8Unorm.sw_64kb_2d_msaa_bytes(64, 64, 1), Some(65_536));
+        assert_eq!(ColorFormat::Rgba8Unorm.sw_64kb_2d_msaa_bytes(64, 64, 4), Some(65_536));
+        assert_eq!(ColorFormat::Rgba8Unorm.sw_64kb_2d_msaa_bytes(65, 64, 4), Some(2 * 65_536));
+        assert_eq!(ColorFormat::Rgba16F.sw_64kb_2d_msaa_bytes(64, 32, 4), Some(65_536));
+        assert_eq!(ColorFormat::Rgba16F.sw_64kb_2d_msaa_bytes(64, 64, 4), Some(2 * 65_536));
+        assert_eq!(ColorFormat::Rgba8Unorm.sw_64kb_2d_msaa_bytes(0, 64, 4), None);
+        assert_eq!(ColorFormat::Rgba8Unorm.sw_64kb_2d_msaa_bytes(64, 64, 2), None);
+        assert_eq!(ColorFormat::Rgba32F.sw_64kb_2d_msaa_bytes(u32::MAX, u32::MAX, 4), None);
+
+        assert_eq!(DepthStencilFormat::D32Sfloat.sw_64kb_2d_msaa_z_bytes(64, 64, 4), Some(65_536));
+        assert_eq!(DepthStencilFormat::D32Sfloat.sw_64kb_2d_msaa_z_bytes(65, 64, 4), Some(2 * 65_536));
+        assert_eq!(DepthStencilFormat::D16Unorm.sw_64kb_2d_msaa_z_bytes(128, 64, 4), Some(65_536));
+        assert_eq!(DepthStencilFormat::D16Unorm.sw_64kb_2d_msaa_z_bytes(128, 65, 4), Some(2 * 65_536));
+        assert_eq!(DepthStencilFormat::sw_64kb_2d_msaa_stencil_bytes(128, 128, 4), Some(65_536));
+        assert_eq!(DepthStencilFormat::D32Sfloat.sw_64kb_2d_msaa_z_bytes(64, 64, 2), None);
+        assert_eq!(DepthStencilFormat::D32Sfloat.sw_64kb_2d_msaa_z_bytes(u32::MAX, u32::MAX, 4), None);
+
+        // 2. Verify packed Vulkan 4x sample locations [(-2,-6), (6,-2), (-6,2), (2,6)].
+        assert_eq!(SAMPLE_LOCS_4X_PACKED, 0x622a_e6ae);
+
+        // 3. Emit full 4x MSAA render pass with RGBA8 color + D32Sfloat depth and check registers + 1x restore.
+        let desc = RenderPassDesc {
+            rings_va: 0x1800_0000,
+            width: 128,
+            height: 96,
+            color_attachments: vec![ColorAttachment {
+                va: 0x2000_0000,
+                width: 128,
+                height: 96,
+                pitch_bytes: 0,
+                format: ColorFormat::Rgba8Unorm,
+                sample_count: 4,
+            }],
+            depth_stencil: Some(DepthStencilAttachment {
+                z_read_va: 0x3000_0000,
+                z_write_va: 0x3000_0000,
+                stencil_read_va: None,
+                stencil_write_va: None,
+                width: 128,
+                height: 96,
+                format: DepthStencilFormat::D32Sfloat,
+                sample_count: 4,
+            }),
+            sample_count: 4,
+        };
+        let pipe = GraphicsState {
+            sample_count: 4,
+            ..base_pipeline()
+        };
+        let mut rp = RenderPassBuilder::new();
+        rp.begin_render_pass(&desc)
+            .unwrap()
+            .set_pipeline(&pipe)
+            .unwrap()
+            .draw(3, 1, 0, 0)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+
+        // CB_COLOR0_ATTRIB = 2 (NUM_FRAGMENTS = log2(4) = 2), ATTRIB2 = (95 | 127<<16), ATTRIB3 = SW_64KB_2D (3<<15) | RESOURCE_TYPE=1 (1<<24).
+        assert!(pkts.contains(&(0x69, &[(CB_COLOR0_ATTRIB - CTX_BASE) / 4, 2][..])));
+        assert!(pkts.contains(&(0x69, &[(CB_COLOR0_ATTRIB2 - CTX_BASE) / 4, 95 | (127 << 16)][..])));
+        assert!(pkts.contains(&(
+            0x69,
+            &[(CB_COLOR0_ATTRIB3 - CTX_BASE) / 4, (DB_SW_MODE_64KB_2D << 15) | (1 << 24)][..]
+        )));
+        // DB_Z_INFO: Z_32_FLOAT (3) | NUM_SAMPLES=2 (2<<2) | SW_64KB_2D (3<<4).
+        assert!(pkts.contains(&(
+            0x69,
+            &[(DB_Z_INFO - CTX_BASE) / 4, 3 | (2 << 2) | (DB_SW_MODE_64KB_2D << 4)][..]
+        )));
+        // DB_EQAA: MASK_EXPORT_NUM_SAMPLES(2) | ALPHA_TO_MASK_NUM_SAMPLES(2) | HIGH_QUALITY_INTERSECTIONS(1) | STATIC_ANCHOR_ASSOCIATIONS(1).
+        let expected_eqaa_4x = (2 << 8) | (2 << 12) | (1 << 16) | (1 << 20);
+        assert!(pkts.contains(&(0x69, &[(DB_EQAA - CTX_BASE) / 4, expected_eqaa_4x][..])));
+        // PA_SC_AA_CONFIG: MSAA_NUM_SAMPLES(2) | MSAA_EXPOSED_SAMPLES(2).
+        assert!(pkts.contains(&(0x69, &[(PA_SC_AA_CONFIG - CTX_BASE) / 4, 2 | (2 << 20)][..])));
+        // PA_SC_MODE_CNTL_0: MSAA_ENABLE(1) | VPORT_SCISSOR_ENABLE(1) | ALTERNATE_RBS_PER_TILE(1).
+        assert!(pkts.contains(&(0x69, &[(PA_SC_MODE_CNTL_0 - CTX_BASE) / 4, 1 | (1 << 1) | (1 << 5)][..])));
+        // PA_SC_SAMPLE_PROPERTIES: MAX_SAMPLE_DIST = 6.
+        assert!(pkts.contains(&(0x69, &[(PA_SC_SAMPLE_PROPERTIES - CTX_BASE) / 4, 6][..])));
+        // PA_SC_CENTROID_PRIORITY_{0,1} = 0x3210_3210.
+        assert!(pkts.contains(&(
+            0x69,
+            &[(PA_SC_CENTROID_PRIORITY_0 - CTX_BASE) / 4, 0x3210_3210, 0x3210_3210][..]
+        )));
+        // PA_SC_AA_SAMPLE_LOCS_PIXEL_{X0Y0,X1Y0,X0Y1,X1Y1}_0 = 0x622a_e6ae.
+        for reg in [
+            PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y0_0,
+            PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y0_0,
+            PA_SC_AA_SAMPLE_LOCS_PIXEL_X0Y1_0,
+            PA_SC_AA_SAMPLE_LOCS_PIXEL_X1Y1_0,
+        ] {
+            assert!(pkts.contains(&(0x69, &[(reg - CTX_BASE) / 4, 0x622a_e6ae][..])));
+        }
+
+        // Verify end_render_pass restores clean 1x defaults after 4x MSAA.
+        let draw_pos = pkts
+            .iter()
+            .position(|(opc, _)| *opc == op::DRAW_INDEX_AUTO)
+            .unwrap();
+        let tail = &pkts[draw_pos + 1..];
+        assert!(tail.contains(&(0x69, &[(PA_SC_AA_CONFIG - CTX_BASE) / 4, 0][..])));
+        assert!(tail.contains(&(0x69, &[(PA_SC_MODE_CNTL_0 - CTX_BASE) / 4, (1 << 1) | (1 << 5)][..])));
+        assert!(tail.contains(&(0x69, &[(PA_SC_SAMPLE_PROPERTIES - CTX_BASE) / 4, 0][..])));
+        assert!(tail.contains(&(0x69, &[(DB_EQAA - CTX_BASE) / 4, (1 << 16) | (1 << 20)][..])));
+
+        // 4. Reject invalid sample counts, linear pitch on 4x, unaligned VA, and mismatches.
+        let mut bad_pass_samples = desc.clone();
+        bad_pass_samples.sample_count = 2;
+        assert!(RenderPassBuilder::new().begin_render_pass(&bad_pass_samples).is_err());
+
+        let mut bad_color_mismatch = desc.clone();
+        bad_color_mismatch.color_attachments[0].sample_count = 1;
+        assert!(RenderPassBuilder::new().begin_render_pass(&bad_color_mismatch).is_err());
+
+        let mut bad_linear_pitch = desc.clone();
+        bad_linear_pitch.color_attachments[0].pitch_bytes = 512;
+        assert!(RenderPassBuilder::new().begin_render_pass(&bad_linear_pitch).is_err());
+
+        let mut bad_unaligned_va = desc.clone();
+        bad_unaligned_va.color_attachments[0].va = 0x2000_0100;
+        assert!(RenderPassBuilder::new().begin_render_pass(&bad_unaligned_va).is_err());
+
+        let mut bad_ds_mismatch = desc.clone();
+        bad_ds_mismatch.depth_stencil.as_mut().unwrap().sample_count = 1;
+        assert!(RenderPassBuilder::new().begin_render_pass(&bad_ds_mismatch).is_err());
+
+        let mut rp_mismatch = RenderPassBuilder::new();
+        rp_mismatch.begin_render_pass(&desc).unwrap();
+        assert!(rp_mismatch.set_pipeline(&base_pipeline()).is_err()); // 1x pipeline on 4x pass
+        assert!(rp_mismatch
+            .set_pipeline(&GraphicsState {
+                sample_count: 8,
+                ..base_pipeline()
+            })
+            .is_err());
     }
 }

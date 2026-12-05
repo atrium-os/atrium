@@ -96,6 +96,7 @@ fn tier3_draw_triangle_icd_to_metal_over_socket() {
             mip_levels: 1,
             array_layers: 1,
             usage: 0x07,
+            samples: 1,
         })
         .unwrap();
 

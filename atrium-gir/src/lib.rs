@@ -42,8 +42,23 @@ pub enum Scalar {
     Bool,
     /// 32-bit integer; signedness lives in the ops.
     I32,
+    /// 64-bit integer; signedness lives in the ops.
+    I64,
+    /// 16-bit IEEE float.
+    F16,
     /// 32-bit IEEE float.
     F32,
+}
+
+impl Scalar {
+    /// Size of one scalar in memory, in bytes (`bool` is stored as 4 bytes).
+    pub fn bytes(self) -> u32 {
+        match self {
+            Scalar::Bool | Scalar::I32 | Scalar::F32 => 4,
+            Scalar::I64 => 8,
+            Scalar::F16 => 2,
+        }
+    }
 }
 
 /// Value types.
@@ -60,6 +75,10 @@ impl Ty {
     pub const BOOL: Ty = Ty::S(Scalar::Bool);
     /// `i32`.
     pub const I32: Ty = Ty::S(Scalar::I32);
+    /// `i64`.
+    pub const I64: Ty = Ty::S(Scalar::I64);
+    /// `f16`.
+    pub const F16: Ty = Ty::S(Scalar::F16);
     /// `f32`.
     pub const F32: Ty = Ty::S(Scalar::F32);
 
@@ -80,7 +99,7 @@ impl Ty {
 
     /// Size in memory, in bytes (`bool` is stored as 4 bytes).
     pub fn bytes(self) -> u32 {
-        4 * self.comps() as u32
+        self.scalar().bytes() * self.comps() as u32
     }
 }
 
@@ -227,6 +246,16 @@ pub enum ConvOp {
     FToU,
     /// `bool` → `i32` (0 or 1).
     BoolToI,
+    /// Sign-extend `i32` → `i64`.
+    I32ToI64S,
+    /// Zero-extend `i32` → `i64`.
+    I32ToI64U,
+    /// Truncate `i64` → `i32`.
+    I64ToI32,
+    /// Widen `f16` → `f32`.
+    F16ToF32,
+    /// Narrow `f32` → `f16`.
+    F32ToF16,
 }
 
 /// Atomic read-modify-write ops.
@@ -634,8 +663,10 @@ pub enum RayQueryField {
 /// An instruction.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Op {
-    /// A constant: raw bits of a scalar (`bool`: 0 or 1).
+    /// A constant: raw bits of a scalar (`bool`: 0 or 1; `f16`: low 16 bits).
     Const(u32),
+    /// A 64-bit integer constant.
+    ConstI64(u64),
     /// Unary op.
     Un(UnOp, ValueId),
     /// Binary op.
@@ -740,7 +771,7 @@ pub enum Op {
         /// Texture dimensionality.
         dim: ImageDim,
     },
-    /// Unfiltered texel load (`(image, coord, lod) -> vec4`).
+    /// Unfiltered texel load (`(image, coord, lod, sample) -> vec4`).
     ImageLoad {
         /// Image binding `(set, binding)`.
         image: (u32, u32),
@@ -748,6 +779,8 @@ pub enum Op {
         coord: ValueId,
         /// Optional mip level (`i32`).
         lod: Option<ValueId>,
+        /// Optional multisample sample index (`i32`).
+        sample: Option<ValueId>,
     },
     /// Storage image store (`(image, coord, texel)`).
     ImageStore {
@@ -942,6 +975,8 @@ pub enum Op {
         coord: ValueId,
         /// Optional mip level (`i32`).
         lod: Option<ValueId>,
+        /// Optional multisample sample index (`i32`).
+        sample: Option<ValueId>,
     },
     /// Storage image store into an image array.
     ImageStoreIndexed {
@@ -992,6 +1027,7 @@ impl Op {
     pub fn operands(&self) -> Vec<ValueId> {
         match self {
             Op::Const(_)
+            | Op::ConstI64(_)
             | Op::Builtin(_)
             | Op::Barrier
             | Op::Return
@@ -1013,9 +1049,10 @@ impl Op {
             | Op::ImageSample { coord: a, .. }
             | Op::RayQueryGenerateIntersection { hit_t: a, .. }
             | Op::ExecuteCallable { sbt_index: a, .. } => vec![*a],
-            Op::ImageLoad { coord: a, lod, .. } => {
+            Op::ImageLoad { coord: a, lod, sample, .. } => {
                 let mut v = vec![*a];
                 v.extend(lod);
+                v.extend(sample);
                 v
             }
             Op::Bin(_, a, b)
@@ -1058,9 +1095,10 @@ impl Op {
                 v.extend(dref);
                 v
             }
-            Op::ImageLoadIndexed { array_index, coord, lod, .. } => {
+            Op::ImageLoadIndexed { array_index, coord, lod, sample, .. } => {
                 let mut v = vec![*array_index, *coord];
                 v.extend(lod);
+                v.extend(sample);
                 v
             }
             Op::ImageStoreIndexed { array_index, coord, texel, .. } => vec![*array_index, *coord, *texel],
@@ -1079,6 +1117,7 @@ impl Op {
     pub fn operands_mut(&mut self) -> Vec<&mut ValueId> {
         match self {
             Op::Const(_)
+            | Op::ConstI64(_)
             | Op::Builtin(_)
             | Op::Barrier
             | Op::Return
@@ -1100,9 +1139,10 @@ impl Op {
             | Op::ImageSample { coord: a, .. }
             | Op::RayQueryGenerateIntersection { hit_t: a, .. }
             | Op::ExecuteCallable { sbt_index: a, .. } => vec![a],
-            Op::ImageLoad { coord: a, lod, .. } => {
+            Op::ImageLoad { coord: a, lod, sample, .. } => {
                 let mut v = vec![a];
                 v.extend(lod.iter_mut());
+                v.extend(sample.iter_mut());
                 v
             }
             Op::Bin(_, a, b)
@@ -1145,9 +1185,10 @@ impl Op {
                 v.extend(dref.iter_mut());
                 v
             }
-            Op::ImageLoadIndexed { array_index, coord, lod, .. } => {
+            Op::ImageLoadIndexed { array_index, coord, lod, sample, .. } => {
                 let mut v = vec![array_index, coord];
                 v.extend(lod.iter_mut());
+                v.extend(sample.iter_mut());
                 v
             }
             Op::ImageStoreIndexed { array_index, coord, texel, .. } => vec![array_index, coord, texel],
@@ -1163,7 +1204,7 @@ impl Op {
     /// True for ops without side effects, which may be removed when unused
     /// or merged when identical.
     pub fn is_pure(&self) -> bool {
-        matches!(self, Op::Const(_) | Op::Un(..) | Op::Bin(..) | Op::Fma(..) | Op::Cmp(..) | Op::Select(..)
+        matches!(self, Op::Const(_) | Op::ConstI64(_) | Op::Un(..) | Op::Bin(..) | Op::Fma(..) | Op::Cmp(..) | Op::Select(..)
             | Op::Conv(..) | Op::Bitcast(_) | Op::Construct(_) | Op::Extract(..) | Op::Builtin(_) | Op::ImageQuerySize { .. })
     }
 }
@@ -1355,6 +1396,8 @@ impl fmt::Display for Ty {
         let s = |s: Scalar| match s {
             Scalar::Bool => "bool",
             Scalar::I32 => "i32",
+            Scalar::I64 => "i64",
+            Scalar::F16 => "f16",
             Scalar::F32 => "f32",
         };
         match self {
@@ -1381,8 +1424,10 @@ impl Function {
                     let body = match &i.op {
                         Op::Const(b) => match i.result.map(|v| self.ty(v)) {
                             Some(Ty::S(Scalar::F32)) => format!("const {:?}", f32::from_bits(*b)),
+                            Some(Ty::S(Scalar::F16)) => format!("const_f16 {:#06x}", *b & 0xffff),
                             _ => format!("const {}", *b as i32),
                         },
+                        Op::ConstI64(b) => format!("const_i64 {b:#x}"),
                         Op::Un(o, a) => format!("{o:?} {a}"),
                         Op::Bin(o, a, b) => format!("{o:?} {a}, {b}"),
                         Op::Fma(a, b, c) => format!("fma {a}, {b}, {c}"),
@@ -1411,7 +1456,7 @@ impl Function {
                         Op::ImageSampleBias { image, sampler, coord, bias, dim } => format!("image_sample_bias.{dim:?} {image:?} {sampler:?} {coord}, bias={bias}"),
                         Op::ImageSampleLod { image, sampler, coord, lod, dim } => format!("image_sample_lod.{dim:?} {image:?} {sampler:?} {coord}, {lod}"),
                         Op::ImageSampleDref { image, sampler, coord, dref, lod, dim } => format!("image_sample_dref.{dim:?} {image:?} {sampler:?} {coord}, dref={dref} lod={lod:?}"),
-                        Op::ImageLoad { image, coord, lod } => format!("image_load {image:?} {coord} lod={lod:?}"),
+                        Op::ImageLoad { image, coord, lod, sample } => format!("image_load {image:?} {coord} lod={lod:?} sample={sample:?}"),
                         Op::ImageStore { image, coord, texel } => format!("image_store {image:?} {coord}, {texel}"),
                         Op::ImageQuerySize { image, lod } => format!("image_query_size {image:?} lod={lod:?}"),
                         Op::RayQueryInitialize { rq, accel, origin, t_min, direction, t_max, .. } => {
@@ -1444,8 +1489,8 @@ impl Function {
                         Op::ImageSampleIndexed { image, sampler, coord, bias, lod, dref, dim } => {
                             format!("image_sample_idx.{dim:?} {image:?} {sampler:?} {coord} bias={bias:?} lod={lod:?} dref={dref:?}")
                         }
-                        Op::ImageLoadIndexed { set, binding, array_index, non_uniform, coord, lod } => {
-                            format!("image_load_idx ({set}, {binding})[{array_index} nu={non_uniform}] {coord} lod={lod:?}")
+                        Op::ImageLoadIndexed { set, binding, array_index, non_uniform, coord, lod, sample } => {
+                            format!("image_load_idx ({set}, {binding})[{array_index} nu={non_uniform}] {coord} lod={lod:?} sample={sample:?}")
                         }
                         Op::ImageStoreIndexed { set, binding, array_index, non_uniform, coord, texel } => {
                             format!("image_store_idx ({set}, {binding})[{array_index} nu={non_uniform}] {coord}, {texel}")

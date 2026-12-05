@@ -800,6 +800,7 @@ impl<'a> TinySkiaRenderer<'a> {
                 | FrameOp::BeginQuery
                 | FrameOp::EndQuery
                 | FrameOp::CopyQueryPoolResults
+                | FrameOp::ResolveImage
                 | FrameOp::HostSplit => {
                     // Phase 1.3c-rect: not yet implemented. Subsequent
                     // commits add these in priority order: SetScissor

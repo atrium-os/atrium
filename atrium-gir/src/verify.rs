@@ -187,24 +187,32 @@ impl<'a> V<'a> {
         }
         let ok = match &inst.op {
             Op::Builtin(Builtin::DrawIndex) => self.f.stage == Stage::Vertex && res == Some(Ty::I32),
-            Op::Const(_) | Op::Builtin(_) => matches!(res, Some(Ty::S(_))) || matches!(inst.op, Op::Builtin(_)),
+            Op::Const(_) => matches!(res, Some(Ty::S(s)) if s != Scalar::I64),
+            Op::ConstI64(_) => res == Some(Ty::I64),
+            Op::Builtin(_) => matches!(res, Some(Ty::S(_))) || matches!(inst.op, Op::Builtin(_)),
             Op::Un(o, a) => {
                 let t = ty(*a);
                 Some(t) == res
                     && match o {
-                        UnOp::Not => t == Ty::I32 || t == Ty::BOOL,
-                        UnOp::INeg | UnOp::Clz | UnOp::BitReverse => t == Ty::I32,
+                        UnOp::Not => t == Ty::I32 || t == Ty::I64 || t == Ty::BOOL,
+                        UnOp::INeg => t == Ty::I32 || t == Ty::I64,
+                        UnOp::Clz | UnOp::BitReverse => t == Ty::I32,
                         _ => t == Ty::F32,
                     }
             }
             Op::Bin(o, a, b) => {
                 let t = ty(*a);
-                t == ty(*b)
+                let tb = ty(*b);
+                let shift_ok = matches!(o, BinOp::Shl | BinOp::LShr | BinOp::AShr)
+                    && t == Ty::I64
+                    && (tb == Ty::I32 || tb == Ty::I64);
+                (t == tb || shift_ok)
                     && Some(t) == res
                     && match o {
-                        BinOp::And | BinOp::Or | BinOp::Xor => t == Ty::I32 || t == Ty::BOOL,
+                        BinOp::And | BinOp::Or | BinOp::Xor => t == Ty::I32 || t == Ty::I64 || t == Ty::BOOL,
                         BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv | BinOp::FMin | BinOp::FMax => t == Ty::F32,
-                        _ => t == Ty::I32,
+                        BinOp::IAdd | BinOp::ISub | BinOp::IMul | BinOp::UDiv | BinOp::SDiv | BinOp::UMod | BinOp::SRem
+                        | BinOp::Shl | BinOp::LShr | BinOp::AShr => t == Ty::I32 || t == Ty::I64,
                     }
             }
             Op::Fma(a, b, c) => [*a, *b, *c].iter().all(|v| ty(*v) == Ty::F32) && res == Some(Ty::F32),
@@ -213,8 +221,8 @@ impl<'a> V<'a> {
                 t == ty(*b)
                     && res == Some(Ty::BOOL)
                     && match o {
-                        CmpOp::IEq | CmpOp::INe => t == Ty::I32 || t == Ty::BOOL,
-                        CmpOp::ULt | CmpOp::ULe | CmpOp::SLt | CmpOp::SLe => t == Ty::I32,
+                        CmpOp::IEq | CmpOp::INe => t == Ty::I32 || t == Ty::I64 || t == Ty::BOOL,
+                        CmpOp::ULt | CmpOp::ULe | CmpOp::SLt | CmpOp::SLe => t == Ty::I32 || t == Ty::I64,
                         _ => t == Ty::F32,
                     }
             }
@@ -223,8 +231,12 @@ impl<'a> V<'a> {
                 ConvOp::SToF | ConvOp::UToF => ty(*a) == Ty::I32 && res == Some(Ty::F32),
                 ConvOp::FToS | ConvOp::FToU => ty(*a) == Ty::F32 && res == Some(Ty::I32),
                 ConvOp::BoolToI => ty(*a) == Ty::BOOL && res == Some(Ty::I32),
+                ConvOp::I32ToI64S | ConvOp::I32ToI64U => ty(*a) == Ty::I32 && res == Some(Ty::I64),
+                ConvOp::I64ToI32 => ty(*a) == Ty::I64 && res == Some(Ty::I32),
+                ConvOp::F16ToF32 => ty(*a) == Ty::F16 && res == Some(Ty::F32),
+                ConvOp::F32ToF16 => ty(*a) == Ty::F32 && res == Some(Ty::F16),
             },
-            Op::Bitcast(a) => res.map(|r| r.comps()) == Some(ty(*a).comps()),
+            Op::Bitcast(a) => res.map(|r| r.bytes()) == Some(ty(*a).bytes()),
             Op::Construct(v) => match res {
                 Some(Ty::V(s, n)) => v.len() == n as usize && v.iter().all(|x| ty(*x) == Ty::S(s)),
                 _ => false,
@@ -235,9 +247,13 @@ impl<'a> V<'a> {
             },
             Op::Load(sp, o) => space_ok(sp) && ty(*o) == Ty::I32,
             Op::Store(sp, o, _) => space_ok(sp) && ty(*o) == Ty::I32,
-            Op::Atomic(_, sp, o, v) => space_ok(sp) && ty(*o) == Ty::I32 && ty(*v) == Ty::I32 && res == Some(Ty::I32),
+            Op::Atomic(_, sp, o, v) => {
+                let vt = ty(*v);
+                space_ok(sp) && ty(*o) == Ty::I32 && (vt == Ty::I32 || vt == Ty::I64) && res == Some(vt)
+            }
             Op::AtomicCompareExchange(sp, o, e, d) => {
-                space_ok(sp) && ty(*o) == Ty::I32 && ty(*e) == Ty::I32 && ty(*d) == Ty::I32 && res == Some(Ty::I32)
+                let et = ty(*e);
+                space_ok(sp) && ty(*o) == Ty::I32 && (et == Ty::I32 || et == Ty::I64) && ty(*d) == et && res == Some(et)
             }
             Op::Barrier
             | Op::Yield(_)
@@ -255,7 +271,12 @@ impl<'a> V<'a> {
             Op::ImageSampleDref { coord, dref, lod, dim, .. } => {
                 image_coord_ok(ty(*coord), *dim) && ty(*dref) == Ty::F32 && lod.map_or(true, |l| ty(l) == Ty::F32) && res == Some(Ty::F32)
             }
-            Op::ImageLoad { coord, lod, .. } => ty(*coord).scalar() == Scalar::I32 && lod.map_or(true, |l| ty(l) == Ty::I32) && matches!(res, Some(Ty::V(_, 4))),
+            Op::ImageLoad { coord, lod, sample, .. } => {
+                ty(*coord).scalar() == Scalar::I32
+                    && lod.map_or(true, |l| ty(l) == Ty::I32)
+                    && sample.map_or(true, |s| ty(s) == Ty::I32 && lod.is_none() && (2..=3).contains(&ty(*coord).comps()))
+                    && matches!(res, Some(Ty::V(_, 4)))
+            }
             Op::ImageStore { coord, texel, .. } => ty(*coord).scalar() == Scalar::I32 && matches!(ty(*texel), Ty::V(_, 4)),
             Op::ImageQuerySize { lod, .. } => lod.map_or(true, |l| ty(l) == Ty::I32) && matches!(res, Some(Ty::V(Scalar::I32, _)) | Some(Ty::I32)),
             Op::RayQueryInitialize { ray_flags, cull_mask, origin, t_min, direction, t_max, .. } => {
@@ -314,19 +335,21 @@ impl<'a> V<'a> {
                     && ty(*offset) == Ty::I32
             }
             Op::AtomicIndexed { set, binding, array_index, offset, val, .. } => {
+                let vt = ty(*val);
                 has_desc_array(*set, *binding, DescriptorArrayKind::Buffer)
                     && ty(*array_index) == Ty::I32
                     && ty(*offset) == Ty::I32
-                    && ty(*val) == Ty::I32
-                    && res == Some(Ty::I32)
+                    && (vt == Ty::I32 || vt == Ty::I64)
+                    && res == Some(vt)
             }
             Op::AtomicCompareExchangeIndexed { set, binding, array_index, offset, expected, desired, .. } => {
+                let et = ty(*expected);
                 has_desc_array(*set, *binding, DescriptorArrayKind::Buffer)
                     && ty(*array_index) == Ty::I32
                     && ty(*offset) == Ty::I32
-                    && ty(*expected) == Ty::I32
-                    && ty(*desired) == Ty::I32
-                    && res == Some(Ty::I32)
+                    && (et == Ty::I32 || et == Ty::I64)
+                    && ty(*desired) == et
+                    && res == Some(et)
             }
             Op::ImageSampleIndexed { image, sampler, coord, bias, lod, dref, dim } => {
                 let src_ok = match (image, sampler) {
@@ -365,13 +388,14 @@ impl<'a> V<'a> {
                     && dref.map_or(true, |d| ty(d) == Ty::F32)
                     && res_ok
             }
-            Op::ImageLoadIndexed { set, binding, array_index, coord, lod, .. } => {
+            Op::ImageLoadIndexed { set, binding, array_index, coord, lod, sample, .. } => {
                 (has_desc_array(*set, *binding, DescriptorArrayKind::StorageImage)
                     || has_desc_array(*set, *binding, DescriptorArrayKind::SampledImage)
                     || has_desc_array(*set, *binding, DescriptorArrayKind::CombinedImageSampler))
                     && ty(*array_index) == Ty::I32
                     && ty(*coord).scalar() == Scalar::I32
                     && lod.map_or(true, |l| ty(l) == Ty::I32)
+                    && sample.map_or(true, |s| ty(s) == Ty::I32 && lod.is_none() && (2..=3).contains(&ty(*coord).comps()))
                     && matches!(res, Some(Ty::V(_, 4)))
             }
             Op::ImageStoreIndexed { set, binding, array_index, coord, texel, .. } => {

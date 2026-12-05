@@ -622,6 +622,8 @@ pub const MAX_DESCRIPTOR_ARRAY_WRITES: usize = 1024;
 pub const MAX_COPY_REGIONS: usize = 4096;
 /// Maximum attachments in one `ClearAttachments` record.
 pub const MAX_CLEAR_ATTACHMENTS: usize = 64;
+/// Maximum regions in one `ResolveImage` record.
+pub const MAX_RESOLVE_REGIONS: usize = 64;
 /// Maximum rects in one `ClearAttachments` record.
 pub const MAX_CLEAR_RECTS: usize = 4096;
 /// Maximum acceleration structure entries in one `BuildAccelerationStructures` record.
@@ -1691,6 +1693,12 @@ pub enum FrameBodyError {
         /// Maximum allowed count.
         max: usize,
     },
+    /// A variable-length record's declared count was zero where at least one is required.
+    #[error("body for {op} must have count >= 1")]
+    CountZero {
+        /// Op name.
+        op: &'static str,
+    },
     /// `BindIndexBufCmd::index_type` was not a recognised tag.
     #[error("unknown index type {0}")]
     BadIndexType(u32),
@@ -1874,6 +1882,38 @@ impl FrameBuilder {
     {
         self.push(FrameOp::CopyQueryPoolResults, &cmd.to_bytes())
     }
+
+    /// Encode and append a [`FrameOp::ResolveImage`] record.
+    /// Rejects empty or oversized region lists (`1..=MAX_RESOLVE_REGIONS`).
+    pub fn push_resolve_image(&mut self, cmd: &ResolveImageCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        if cmd.regions.is_empty() || cmd.regions.len() > MAX_RESOLVE_REGIONS {
+            return Err(FrameDecodeError::InvalidLength {
+                offset: self.buf.len(),
+                length: u32::try_from(cmd.regions.len()).unwrap_or(u32::MAX),
+            });
+        }
+        self.push(FrameOp::ResolveImage, &cmd.to_bytes())
+    }
+}
+
+#[inline]
+fn read_i32_le(body: &[u8], off: usize, op: &'static str) -> Result<i32, FrameBodyError> {
+    let end = off.checked_add(4).ok_or(FrameBodyError::WrongLength {
+        op,
+        expected: usize::MAX,
+        got: body.len(),
+    })?;
+    let bytes: [u8; 4] = body
+        .get(off..end)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(FrameBodyError::WrongLength {
+            op,
+            expected: end,
+            got: body.len(),
+        })?;
+    Ok(i32::from_le_bytes(bytes))
 }
 
 #[inline]
@@ -2313,6 +2353,165 @@ impl CopyQueryPoolResultsCmd {
             stride:        read_u64_le(body, 24, OP)?,
             flags:         read_u32_le(body, 32, OP)?,
         })
+    }
+}
+
+/// Single multisample image resolve region (`VkImageResolve`). 36 bytes little-endian:
+/// `{ src_x i32, src_y i32, dst_x i32, dst_y i32, width u32, height u32,
+///    src_layer u32, dst_layer u32, layer_count u32 }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolveImageRegion {
+    /// Source texel X offset.
+    pub src_x: i32,
+    /// Source texel Y offset.
+    pub src_y: i32,
+    /// Destination texel X offset.
+    pub dst_x: i32,
+    /// Destination texel Y offset.
+    pub dst_y: i32,
+    /// Region width in texels.
+    pub width: u32,
+    /// Region height in texels.
+    pub height: u32,
+    /// First source array layer.
+    pub src_layer: u32,
+    /// First destination array layer.
+    pub dst_layer: u32,
+    /// Number of array layers to resolve.
+    pub layer_count: u32,
+}
+
+impl ResolveImageRegion {
+    /// Serialised region length in bytes.
+    pub const SIZE: usize = 36;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[ 0.. 4].copy_from_slice(&self.src_x.to_le_bytes());
+        b[ 4.. 8].copy_from_slice(&self.src_y.to_le_bytes());
+        b[ 8..12].copy_from_slice(&self.dst_x.to_le_bytes());
+        b[12..16].copy_from_slice(&self.dst_y.to_le_bytes());
+        b[16..20].copy_from_slice(&self.width.to_le_bytes());
+        b[20..24].copy_from_slice(&self.height.to_le_bytes());
+        b[24..28].copy_from_slice(&self.src_layer.to_le_bytes());
+        b[28..32].copy_from_slice(&self.dst_layer.to_le_bytes());
+        b[32..36].copy_from_slice(&self.layer_count.to_le_bytes());
+        b
+    }
+
+    /// Decode from a 36-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        const OP: &str = "ResolveImageRegion";
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: OP, expected: Self::SIZE, got: body.len(),
+            });
+        }
+        Ok(Self {
+            src_x:       read_i32_le(body,  0, OP)?,
+            src_y:       read_i32_le(body,  4, OP)?,
+            dst_x:       read_i32_le(body,  8, OP)?,
+            dst_y:       read_i32_le(body, 12, OP)?,
+            width:       read_u32_le(body, 16, OP)?,
+            height:      read_u32_le(body, 20, OP)?,
+            src_layer:   read_u32_le(body, 24, OP)?,
+            dst_layer:   read_u32_le(body, 28, OP)?,
+            layer_count: read_u32_le(body, 32, OP)?,
+        })
+    }
+}
+
+/// Body of [`FrameOp::ResolveImage`] — mirrors `vkCmdResolveImage`.
+/// Header (12 bytes): `{ src_image_id u32, dst_image_id u32, region_count u32 }`,
+/// followed by `region_count` × [`ResolveImageRegion`] (36 bytes each).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolveImageCmd {
+    /// Multisampled source image resource ID.
+    pub src_image_id: u32,
+    /// Single-sampled destination image resource ID.
+    pub dst_image_id: u32,
+    /// Resolve regions (`1..=MAX_RESOLVE_REGIONS`).
+    pub regions: Vec<ResolveImageRegion>,
+}
+
+impl ResolveImageCmd {
+    /// Fixed header size in bytes.
+    pub const HEADER_SIZE: usize = 12;
+
+    /// Encode to wire bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let count = u32::try_from(self.regions.len()).unwrap_or(u32::MAX);
+        let mut b = Vec::with_capacity(
+            Self::HEADER_SIZE
+                .saturating_add(self.regions.len().saturating_mul(ResolveImageRegion::SIZE)),
+        );
+        b.extend_from_slice(&self.src_image_id.to_le_bytes());
+        b.extend_from_slice(&self.dst_image_id.to_le_bytes());
+        b.extend_from_slice(&count.to_le_bytes());
+        for r in &self.regions {
+            b.extend_from_slice(&r.to_bytes());
+        }
+        b
+    }
+
+    /// Decode from wire bytes with strict length and bounded region count checks
+    /// (`1..=MAX_RESOLVE_REGIONS`).
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        const OP: &str = "ResolveImage";
+        if body.len() < Self::HEADER_SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: OP, expected: Self::HEADER_SIZE, got: body.len(),
+            });
+        }
+        let src_image_id = read_u32_le(body, 0, OP)?;
+        let dst_image_id = read_u32_le(body, 4, OP)?;
+        let count_u32    = read_u32_le(body, 8, OP)?;
+        let count = usize::try_from(count_u32).map_err(|_| FrameBodyError::CountTooLarge {
+            op: OP, count: usize::MAX, max: MAX_RESOLVE_REGIONS,
+        })?;
+        if count == 0 {
+            return Err(FrameBodyError::CountZero { op: OP });
+        }
+        if count > MAX_RESOLVE_REGIONS {
+            return Err(FrameBodyError::CountTooLarge {
+                op: OP, count, max: MAX_RESOLVE_REGIONS,
+            });
+        }
+        let regions_bytes = count
+            .checked_mul(ResolveImageRegion::SIZE)
+            .ok_or(FrameBodyError::CountTooLarge {
+                op: OP, count, max: MAX_RESOLVE_REGIONS,
+            })?;
+        let expected = Self::HEADER_SIZE
+            .checked_add(regions_bytes)
+            .ok_or(FrameBodyError::CountTooLarge {
+                op: OP, count, max: MAX_RESOLVE_REGIONS,
+            })?;
+        if body.len() != expected {
+            return Err(FrameBodyError::WrongLength {
+                op: OP, expected, got: body.len(),
+            });
+        }
+        let mut regions = Vec::with_capacity(count);
+        for i in 0..count {
+            let region_off = i
+                .checked_mul(ResolveImageRegion::SIZE)
+                .and_then(|n| Self::HEADER_SIZE.checked_add(n))
+                .ok_or(FrameBodyError::WrongLength {
+                    op: OP, expected, got: body.len(),
+                })?;
+            let region_end = region_off
+                .checked_add(ResolveImageRegion::SIZE)
+                .ok_or(FrameBodyError::WrongLength {
+                    op: OP, expected, got: body.len(),
+                })?;
+            let slice = body.get(region_off..region_end).ok_or(
+                FrameBodyError::WrongLength { op: OP, expected, got: body.len() },
+            )?;
+            regions.push(ResolveImageRegion::from_bytes(slice)?);
+        }
+        Ok(Self { src_image_id, dst_image_id, regions })
     }
 }
 

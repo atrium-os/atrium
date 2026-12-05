@@ -871,6 +871,24 @@ impl GpuClient {
             h.caps & HandshakeResponse::CAPS_DRAW_INDIRECT_COUNT != 0)
     }
 
+    /// Host supports 4x MSAA images and `FrameOp::ResolveImage` (`CAPS_MSAA_4X`).
+    pub fn msaa_4x(&self) -> bool {
+        self.handshake.as_ref().is_some_and(|h|
+            h.caps & HandshakeResponse::CAPS_MSAA_4X != 0)
+    }
+
+    /// Host supports timeline semaphores (`CAPS_TIMELINE_SEMAPHORE`).
+    pub fn timeline_semaphore(&self) -> bool {
+        self.handshake.as_ref().is_some_and(|h|
+            h.caps & HandshakeResponse::CAPS_TIMELINE_SEMAPHORE != 0)
+    }
+
+    /// Host supports 64-bit integer and 16-bit float shader operations (`CAPS_SHADER_I64_F16`).
+    pub fn shader_i64_f16(&self) -> bool {
+        self.handshake.as_ref().is_some_and(|h|
+            h.caps & HandshakeResponse::CAPS_SHADER_I64_F16 != 0)
+    }
+
     fn send<T: serde::Serialize>(&mut self, op: u16, flags: u16, payload: &T) -> GpuClientResult<()> {
         let bytes = postcard::to_stdvec(payload)?;
         self.conn.send_message(CLASS_GPU, op, flags, &bytes)?;

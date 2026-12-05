@@ -326,6 +326,14 @@ impl Session {
                 ensure!(self.table.get_image(req.image_id).is_none(), "image already exists");
                 let mem = self.table.get_memory(req.backing_region).context("image backing memory not in session")?;
                 if caps & HandshakeResponse::CAPS_FULL_GRAPHICS != 0 {
+                    ensure!(
+                        matches!(req.samples, 0 | 1 | 4),
+                        "unsupported image sample count"
+                    );
+                    ensure!(
+                        req.samples != 4 || (caps & HandshakeResponse::CAPS_MSAA_4X != 0),
+                        "4x MSAA image requires CAPS_MSAA_4X"
+                    );
                     let footprint = crate::tier3_rdna4::direct_wave_a::compute_image_footprint(&req)
                         .map_err(anyhow::Error::msg)?;
                     let end = req
@@ -341,7 +349,8 @@ impl Session {
                     self.backend.image_create_full(req.image_id, &req).map_err(anyhow::Error::msg)?;
                 } else {
                     ensure!(req.format == 37 && req.usage == 0x11 && req.depth == 1 && req.mip_levels == 1
-                        && req.array_layers == 1 && (1..=64).contains(&req.width) && (1..=64).contains(&req.height),
+                        && req.array_layers == 1 && matches!(req.samples, 0 | 1)
+                        && (1..=64).contains(&req.width) && (1..=64).contains(&req.height),
                         "unsupported native image");
                     ensure!(req.region_offset == 0 && 4 * u64::from(req.width) * u64::from(req.height) <= mem.size
                         && !self.table.image_in_region(req.backing_region)
@@ -946,6 +955,8 @@ impl Session {
                 allow_ray_query: caps & HandshakeResponse::CAPS_RAY_QUERY != 0,
                 allow_bda: caps & HandshakeResponse::CAPS_BUFFER_DEVICE_ADDRESS != 0,
                 allow_descriptor_indexing: caps & HandshakeResponse::CAPS_DESCRIPTOR_INDEXING != 0,
+                allow_shader_i64_f16: caps & HandshakeResponse::CAPS_SHADER_I64_F16 != 0,
+                allow_msaa_4x: caps & HandshakeResponse::CAPS_MSAA_4X != 0,
             };
             if let Err(e) = crate::shader_validator::validate_spirv_with_options(
                 &req.bytecode,
@@ -1829,6 +1840,7 @@ mod tests {
             mip_levels: 13,
             array_layers: 64,
             usage: 0x04,
+            samples: 1,
         };
         conn.send_message(CLASS_GPU, OP_GPU_IMAGE_CREATE, flag::RESPONSE_EXPECTED, &postcard::to_stdvec(&img_mip_req).unwrap()).unwrap();
         let res: Result<(), String> = postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
@@ -1859,6 +1871,7 @@ mod tests {
             mip_levels: 1,
             array_layers: 1,
             usage: 0x10,
+            samples: 1,
         };
         conn.send_message(CLASS_GPU, OP_GPU_IMAGE_CREATE, flag::RESPONSE_EXPECTED, &postcard::to_stdvec(&img_1x1_req).unwrap()).unwrap();
         let res_1x1: Result<(), String> = postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
@@ -1934,6 +1947,7 @@ mod tests {
                 mip_levels: 1,
                 array_layers: 6,
                 usage: 0x04,
+                samples: 1,
             }).unwrap(),
         ).unwrap();
         let img_res: Result<(), String> = postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
@@ -2004,6 +2018,7 @@ mod tests {
                 mip_levels: 1,
                 array_layers: 6,
                 usage: 0x04,
+                samples: 1,
             }).unwrap(),
         ).unwrap();
         let img_res2: Result<(), String> = postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
@@ -2054,6 +2069,7 @@ mod tests {
                 mip_levels: 1,
                 array_layers: 6,
                 usage: 0x04,
+                samples: 1,
             }).unwrap(),
         ).unwrap();
         // Invalid Cube with 3 layers -> validation error event

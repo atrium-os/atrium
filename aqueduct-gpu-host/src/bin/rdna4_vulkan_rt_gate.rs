@@ -130,6 +130,7 @@ fn alloc_img(
         mip_levels: 1,
         array_layers: 1,
         usage,
+        samples: 1,
     })?;
     Ok(iid)
 }
@@ -2006,6 +2007,8 @@ mod tests {
                 allow_ray_query: true,
                 allow_bda: true,
                 allow_descriptor_indexing: true,
+                allow_shader_i64_f16: true,
+                allow_msaa_4x: true,
             },
         )
         .expect("shader_validator rejected gate SPIR-V");

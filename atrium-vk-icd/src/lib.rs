@@ -204,6 +204,12 @@ struct AtriumInstance {
     gpu_queries: bool,
     /// Backend negotiated `HandshakeResponse::CAPS_DRAW_INDIRECT_COUNT`.
     draw_indirect_count: bool,
+    /// Backend negotiated `HandshakeResponse::CAPS_MSAA_4X`.
+    msaa_4x: bool,
+    /// Backend negotiated `HandshakeResponse::CAPS_TIMELINE_SEMAPHORE`.
+    timeline_semaphore: bool,
+    /// Backend negotiated `HandshakeResponse::CAPS_SHADER_I64_F16`.
+    shader_i64_f16: bool,
     /// Physical devices discovered via the handshake. Each is a
     /// boxed pointer the loader sees as a `VkPhysicalDevice` handle.
     /// Owned: vkDestroyInstance walks this list and frees each.
@@ -300,6 +306,13 @@ struct AtriumCommandBuffer {
     push_constants_len: usize,
     /// Last emitted `(stage_flags_low_byte, payload_bytes)` in the current pass/scope.
     last_emitted_push_constants: Option<(u8, Vec<u8>)>,
+    /// Deferred `FrameOp::ResolveImage` commands recorded on dynamic rendering attachments
+    /// with `resolveMode != NONE`, emitted immediately after `FrameOp::EndRenderPass`.
+    pending_resolves: Vec<(
+        aqueduct_gpu::ids::ResourceId,
+        aqueduct_gpu::ids::ResourceId,
+        aqueduct_gpu::frame::ResolveImageRegion,
+    )>,
 }
 
 /// Test-only accessor — peek at a cmdbuf's recorded byte stream.
@@ -354,7 +367,7 @@ struct AtriumDevice {
     /// client (offline / handshake failed).
     fence: aqueduct_gpu::ids::ResourceId,
     /// Monotonic timeline value; incremented per submit.
-    timeline: std::cell::Cell<u64>,
+    timeline: std::sync::atomic::AtomicU64,
     /// BackendId carried over from the physical device this
     /// VkDevice was created from. Needed by shader upload/resolve
     /// (the host endpoint keys its shader cache by
@@ -372,12 +385,12 @@ struct AtriumDevice {
     pipelines: std::sync::Mutex<residency::LivePipelineRegistry>,
     /// Monotonic counter for aliased `VkPipeline` handles (>= 1 << 32 so they
     /// never collide with 32-bit `ResourceId::raw()` handles).
-    next_pipeline_alias_id: std::cell::Cell<u64>,
+    next_pipeline_alias_id: std::sync::atomic::AtomicU64,
     /// Bounded device-local cache of validated/uploaded SPIR-V shaders keyed by SHA-256.
     shader_cache: std::sync::Mutex<residency::DeviceShaderCache>,
     /// Per-VkPipelineCache state (bounded count & per-cache byte cap).
     pipeline_caches: std::sync::Mutex<std::collections::HashMap<u64, residency::AtriumPipelineCache>>,
-    next_pipeline_cache_id: std::cell::Cell<u64>,
+    next_pipeline_cache_id: std::sync::atomic::AtomicU64,
     /// Cross-submit residency and cache hit/miss telemetry.
     residency_stats: std::sync::Mutex<ResidencyStats>,
     /// Per-VkDeviceMemory state. Each entry owns a host-allocated
@@ -392,66 +405,72 @@ struct AtriumDevice {
     /// Non-dispatchable handles don't carry ICD_LOADER_MAGIC;
     /// they're opaque u64. We use a per-device counter so
     /// handles are stable within a device's lifetime.
-    next_memory_id: std::cell::Cell<u64>,
+    next_memory_id: std::sync::atomic::AtomicU64,
     /// Per-VkBuffer state. Records the size requested at
     /// vkCreateBuffer + the memory binding (if any) installed
     /// later by vkBindBufferMemory. Buffers without bindings are
     /// valid but unusable in commands.
     buffers: std::sync::Mutex<std::collections::HashMap<u64, AtriumBuffer>>,
     /// Monotonic counter for VkBuffer handles.
-    next_buffer_id: std::cell::Cell<u64>,
+    next_buffer_id: std::sync::atomic::AtomicU64,
     /// Per-VkImage state. Mirrors `buffers` for the image side.
     images: std::sync::Mutex<std::collections::HashMap<u64, AtriumImage>>,
     /// Monotonic counter for VkImage handles.
-    next_image_id: std::cell::Cell<u64>,
+    next_image_id: std::sync::atomic::AtomicU64,
     /// Per-VkShaderModule state. vkCreateShaderModule hashes the
     /// bytecode + calls resolve_shader (cache hit) or upload_shader
     /// (cold path); stores the returned ResourceId so future
     /// vkCreateGraphicsPipelines can wire it into a pipeline.
     shaders: std::sync::Mutex<std::collections::HashMap<u64, AtriumShaderModule>>,
     /// Monotonic counter for VkShaderModule handles.
-    next_shader_id: std::cell::Cell<u64>,
+    next_shader_id: std::sync::atomic::AtomicU64,
     /// Per-VkImageView state. Each view records the VkImage it
     /// references and, on `CAPS_FULL_GRAPHICS`, the daemon-side
     /// `view_id` created via `OP_GPU_IMAGE_VIEW_CREATE`.
     image_views: std::sync::Mutex<std::collections::HashMap<u64, AtriumImageView>>,
-    next_image_view_id: std::cell::Cell<u64>,
+    next_image_view_id: std::sync::atomic::AtomicU64,
     /// Per-VkRenderPass state. Today: opaque non-zero u64 with
     /// no fields tracked (the host endpoint's renderer abstracts
     /// over render-pass details; we only need a valid handle).
-    next_render_pass_id: std::cell::Cell<u64>,
+    next_render_pass_id: std::sync::atomic::AtomicU64,
     /// Per-VkFramebuffer state. Records the attachments + extent
     /// so vkCmdBeginRenderPass can find the target image view.
     framebuffers: std::sync::Mutex<std::collections::HashMap<u64, AtriumFramebuffer>>,
-    next_framebuffer_id: std::cell::Cell<u64>,
+    next_framebuffer_id: std::sync::atomic::AtomicU64,
     /// Per-VkFence state: just a "signaled" bool. Submits today
     /// are synchronous from the ICD's POV (vkQueueSubmit returns
     /// before the host has fully processed), so vkWaitForFences
     /// returns immediately. Future async submit grows this into
     /// a wait-on-aqueduct-fence story.
     fences: std::sync::Mutex<std::collections::HashMap<u64, bool>>,
-    next_fence_id: std::cell::Cell<u64>,
-    /// Per-VkSemaphore — opaque non-zero u64. Atrium's wire
-    /// timeline (one per VkQueueSubmit) handles serialization;
-    /// semaphores are bookkeeping-only today.
-    next_semaphore_id: std::cell::Cell<u64>,
+    next_fence_id: std::sync::atomic::AtomicU64,
+    /// Per-VkSemaphore state: Binary (sequentially ordered on the ICD wire queue)
+    /// or Vulkan 1.2 Timeline counter with condvar waiters.
+    semaphores: std::sync::Mutex<std::collections::HashMap<u64, AtriumSemaphore>>,
+    next_semaphore_id: std::sync::atomic::AtomicU64,
+    /// Device-wide epoch+condvar woken whenever any timeline semaphore advances,
+    /// so `VK_SEMAPHORE_WAIT_ANY_BIT` wakes immediately without lock nesting.
+    timeline_notify: (std::sync::Mutex<u64>, std::sync::Condvar),
+    /// Per-VkDescriptorUpdateTemplate definitions.
+    descriptor_update_templates: std::sync::Mutex<std::collections::HashMap<u64, AtriumDescriptorUpdateTemplate>>,
+    next_template_id: std::sync::atomic::AtomicU64,
     /// Per-VkSampler: maps VkSampler u64 → daemon-side
     /// ResourceId so future descriptor-set updates can reference
     /// the sampler. `None` if the instance had no live client.
     samplers: std::sync::Mutex<std::collections::HashMap<u64, Option<aqueduct_gpu::ids::ResourceId>>>,
-    next_sampler_id: std::cell::Cell<u64>,
+    next_sampler_id: std::sync::atomic::AtomicU64,
     /// Per-VkQueryPool state when `CAPS_GPU_QUERIES` is active (or opaque bookkeeping).
     query_pools: std::sync::Mutex<std::collections::HashMap<u64, AtriumQueryPool>>,
-    next_query_pool_id:  std::cell::Cell<u64>,
+    next_query_pool_id:  std::sync::atomic::AtomicU64,
     events: std::sync::Mutex<std::collections::HashMap<u64, bool>>,
-    next_event_id:       std::cell::Cell<u64>,
-    next_buffer_view_id: std::cell::Cell<u64>,
+    next_event_id:       std::sync::atomic::AtomicU64,
+    next_buffer_view_id: std::sync::atomic::AtomicU64,
     /// WSI — VkSwapchainKHR state. Each swapchain holds a Vec of
     /// the VkImage handles in its ring + the next-acquire index.
     /// VK_KHR_surface design sketch lives in docs/spec/
     /// aqueduct-gpu.md §7.1.1.
     swapchains: std::sync::Mutex<std::collections::HashMap<u64, AtriumSwapchain>>,
-    next_swapchain_id: std::cell::Cell<u64>,
+    next_swapchain_id: std::sync::atomic::AtomicU64,
     /// Per-VkRenderPass colour attachment 0 `loadOp` (raw
     /// VkAttachmentLoadOp: LOAD=0, CLEAR=1, DONT_CARE=2).  Read by
     /// vkCmdBeginRenderPass to set BEGIN_RP_FLAG_NO_CLEAR when the
@@ -461,15 +480,15 @@ struct AtriumDevice {
     /// Per-VkDescriptorSetLayout state. Today: opaque non-zero
     /// u64 (we don't track per-binding type info — the host's
     /// pipeline / shader knows its expected layout).
-    next_dsl_id: std::cell::Cell<u64>,
+    next_dsl_id: std::sync::atomic::AtomicU64,
     /// Per-VkDescriptorPool state. Same: opaque non-zero u64.
-    next_dpool_id: std::cell::Cell<u64>,
+    next_dpool_id: std::sync::atomic::AtomicU64,
     /// Per-VkDescriptorSet state. Each set holds an array of
     /// binding writes installed by vkUpdateDescriptorSets — those
     /// are what vkCmdBindDescriptorSets references when packing
     /// the BindDescriptors FrameOp.
     descriptor_sets: std::sync::Mutex<std::collections::HashMap<u64, AtriumDescriptorSet>>,
-    next_dset_id: std::cell::Cell<u64>,
+    next_dset_id: std::sync::atomic::AtomicU64,
     /// Per-VkAccelerationStructureKHR state.
     acceleration_structures: std::sync::Mutex<std::collections::HashMap<u64, AtriumAccelerationStructure>>,
     /// Per-ray-tracing-pipeline shader group counts (for handle queries).
@@ -1145,6 +1164,36 @@ struct AtriumImageView {
     view_id: Option<aqueduct_gpu::ids::ResourceId>,
 }
 
+#[derive(Clone)]
+enum AtriumSemaphore {
+    Binary,
+    Timeline {
+        state: std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
+    },
+}
+
+const MAX_SEMAPHORE_WAIT_HANDLES: u32 = 256;
+const MAX_SEMAPHORE_SUBMIT_INFOS: u32 = 256;
+const MAX_DESCRIPTOR_UPDATE_TEMPLATE_ENTRIES: u32 = 256;
+const MAX_TEMPLATE_ENTRY_DESCRIPTORS: u32 = 1024;
+const MAX_TEMPLATE_TOTAL_DESCRIPTORS: u32 = 4096;
+
+#[derive(Debug, Clone, Copy)]
+struct AtriumDescriptorTemplateEntry {
+    dst_binding: u32,
+    dst_array_element: u32,
+    descriptor_count: u32,
+    descriptor_type: u32,
+    offset: usize,
+    stride: usize,
+}
+
+#[derive(Debug, Clone)]
+struct AtriumDescriptorUpdateTemplate {
+    template_type: u32,
+    entries: Vec<AtriumDescriptorTemplateEntry>,
+}
+
 #[derive(Debug, Clone, Copy)]
 #[allow(dead_code)] // many fields feed future render-pass / descriptor paths
 struct AtriumImage {
@@ -1153,6 +1202,7 @@ struct AtriumImage {
     depth:        u32,
     mip_levels:   u32,
     array_layers: u32,
+    samples:      u8,
     format:       u32, /* VkFormat */
     usage:        u32, /* VkImageUsageFlags */
     /// `VK_IMAGE_TYPE_1D`, `_2D`, or `_3D` numeric value
@@ -1368,6 +1418,9 @@ struct InstanceExtendedCaps {
     descriptor_indexing: bool,
     gpu_queries: bool,
     draw_indirect_count: bool,
+    msaa_4x: bool,
+    timeline_semaphore: bool,
+    shader_i64_f16: bool,
 }
 
 impl InstanceExtendedCaps {
@@ -1388,6 +1441,9 @@ unsafe fn instance_extended_caps(instance: *mut AtriumInstance) -> InstanceExten
             descriptor_indexing: i.descriptor_indexing,
             gpu_queries: i.gpu_queries,
             draw_indirect_count: i.draw_indirect_count,
+            msaa_4x: i.msaa_4x,
+            timeline_semaphore: i.timeline_semaphore,
+            shader_i64_f16: i.shader_i64_f16,
         })
         .unwrap_or_default()
 }
@@ -1467,6 +1523,9 @@ unsafe fn device_extensions_for(
     }
     if caps.descriptor_indexing {
         exts.push((b"VK_EXT_descriptor_indexing\0".as_slice(), 2));
+    }
+    if caps.timeline_semaphore {
+        exts.push((b"VK_KHR_timeline_semaphore\0".as_slice(), 2));
     }
     exts
 }
@@ -1632,7 +1691,8 @@ fn any_core_feature_enabled(
     caps: InstanceExtendedCaps,
 ) -> bool {
     let fg = caps.full_graphics;
-    (!fg && (
+    let i64_bad = f.shader_int64 != 0 && !caps.shader_i64_f16;
+    i64_bad || (!fg && (
         f.full_draw_index_uint32 != 0
         || f.image_cube_array != 0
         || f.independent_blend != 0
@@ -1674,7 +1734,6 @@ fn any_core_feature_enabled(
         f.shader_clip_distance,
         f.shader_cull_distance,
         f.shader_float64,
-        f.shader_int64,
         f.shader_int16,
         f.shader_resource_residency,
         f.shader_resource_min_lod,
@@ -1699,9 +1758,10 @@ fn any_vulkan11_feature_enabled(
     caps: InstanceExtendedCaps,
 ) -> bool {
     let draw_params = f.shader_draw_parameters != 0 && !caps.draw_indirect_count;
+    let s16_bad = f.storage_buffer16_bit_access != 0 && !caps.shader_i64_f16;
     draw_params
+        || s16_bad
         || [
-            f.storage_buffer16_bit_access,
             f.uniform_and_storage_buffer16_bit_access,
             f.storage_push_constant16,
             f.storage_input_output16,
@@ -1724,6 +1784,9 @@ fn any_vulkan12_feature_enabled(
     let bda = f.buffer_device_address != 0 && !caps.buffer_device_address;
     let dic = f.draw_indirect_count != 0 && !caps.draw_indirect_count;
     let hqr = f.host_query_reset != 0 && !caps.gpu_queries;
+    let ts = f.timeline_semaphore != 0 && !caps.timeline_semaphore;
+    let i64_f16_bad = !caps.shader_i64_f16
+        && (f.shader_buffer_int64_atomics != 0 || f.shader_float16 != 0);
     let di_unsupported = !caps.descriptor_indexing
         && [
             f.descriptor_indexing,
@@ -1741,15 +1804,15 @@ fn any_vulkan12_feature_enabled(
         .any(|&v| v != 0);
     bda || dic
         || hqr
+        || ts
+        || i64_f16_bad
         || di_unsupported
         || [
             f.sampler_mirror_clamp_to_edge,
             f.storage_buffer8_bit_access,
             f.uniform_and_storage_buffer8_bit_access,
             f.storage_push_constant8,
-            f.shader_buffer_int64_atomics,
             f.shader_shared_int64_atomics,
-            f.shader_float16,
             f.shader_int8,
             f.shader_input_attachment_array_dynamic_indexing,
             f.shader_uniform_texel_buffer_array_dynamic_indexing,
@@ -1768,7 +1831,6 @@ fn any_vulkan12_feature_enabled(
             f.imageless_framebuffer,
             f.shader_subgroup_extended_types,
             f.separate_depth_stencil_layouts,
-            f.timeline_semaphore,
             f.buffer_device_address_capture_replay,
             f.buffer_device_address_multi_device,
             f.vulkan_memory_model,
@@ -1968,6 +2030,40 @@ unsafe fn validate_requested_device_features(
                     // SAFETY: sType identifies a caller-owned VkPhysicalDeviceScalarBlockLayoutFeatures.
                     let sbl = std::ptr::read_unaligned(node as *const ash::vk::PhysicalDeviceScalarBlockLayoutFeatures);
                     if sbl.scalar_block_layout != 0 && !caps.descriptor_indexing {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceTimelineSemaphoreFeatures.
+                    let tsf = std::ptr::read_unaligned(node as *const ash::vk::PhysicalDeviceTimelineSemaphoreFeatures);
+                    if tsf.timeline_semaphore != 0 && !caps.timeline_semaphore {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDevice16BitStorageFeatures.
+                    let s16 = std::ptr::read_unaligned(node as *const ash::vk::PhysicalDevice16BitStorageFeatures);
+                    if (s16.storage_buffer16_bit_access != 0 && !caps.shader_i64_f16)
+                        || s16.uniform_and_storage_buffer16_bit_access != 0
+                        || s16.storage_push_constant16 != 0
+                        || s16.storage_input_output16 != 0
+                    {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceShaderFloat16Int8Features.
+                    let f16 = std::ptr::read_unaligned(node as *const ash::vk::PhysicalDeviceShaderFloat16Int8Features);
+                    if (f16.shader_float16 != 0 && !caps.shader_i64_f16) || f16.shader_int8 != 0 {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceShaderAtomicInt64Features.
+                    let a64 = std::ptr::read_unaligned(node as *const ash::vk::PhysicalDeviceShaderAtomicInt64Features);
+                    if (a64.shader_buffer_int64_atomics != 0 && !caps.shader_i64_f16)
+                        || a64.shader_shared_int64_atomics != 0
+                    {
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
                 }
@@ -3473,20 +3569,25 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceProperties(
     lim.min_interpolation_offset               = -0.5;
     lim.max_interpolation_offset               = 0.4375;
     lim.sub_pixel_interpolation_offset_bits    = 4;
+    let caps = unsafe { physical_device_extended_caps(physical_device) };
+    let sc_msaa = if is_fg && caps.msaa_4x {
+        sc1 | ash::vk::SampleCountFlags::TYPE_4
+    } else {
+        sc1
+    };
     lim.max_framebuffer_width                  = if is_fg { 4096 } else { 16384 };
     lim.max_framebuffer_height                 = if is_fg { 4096 } else { 16384 };
     lim.max_framebuffer_layers                 = 256;
-    lim.framebuffer_color_sample_counts        = sc1;
-    lim.framebuffer_depth_sample_counts        = sc1;
-    lim.framebuffer_stencil_sample_counts      = sc1;
-    lim.framebuffer_no_attachments_sample_counts = sc1;
+    lim.framebuffer_color_sample_counts        = sc_msaa;
+    lim.framebuffer_depth_sample_counts        = sc_msaa;
+    lim.framebuffer_stencil_sample_counts      = sc_msaa;
+    lim.framebuffer_no_attachments_sample_counts = sc_msaa;
     lim.max_color_attachments                  = 4;
-    lim.sampled_image_color_sample_counts      = sc1;
-    lim.sampled_image_integer_sample_counts    = sc1;
-    lim.sampled_image_depth_sample_counts      = sc1;
-    lim.sampled_image_stencil_sample_counts    = sc1;
+    lim.sampled_image_color_sample_counts      = sc_msaa;
+    lim.sampled_image_integer_sample_counts    = sc_msaa;
+    lim.sampled_image_depth_sample_counts      = sc_msaa;
+    lim.sampled_image_stencil_sample_counts    = sc_msaa;
     lim.storage_image_sample_counts            = sc1;
-    let caps = unsafe { physical_device_extended_caps(physical_device) };
     lim.max_sample_mask_words                  = 1;
     lim.timestamp_compute_and_graphics         = if caps.gpu_queries { ash::vk::TRUE } else { ash::vk::FALSE };
     lim.timestamp_period                       = if caps.gpu_queries { 10.0 } else { 0.0 };
@@ -3584,7 +3685,11 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFeatures(
     if !physical_device.is_null() {
         // SAFETY: `physical_device` borrows a live AtriumPhysicalDevice whose instance outlives it.
         let pd = unsafe { &*(physical_device as *const AtriumPhysicalDevice) };
-        if unsafe { full_graphics(pd.instance) } {
+        let caps = unsafe { instance_extended_caps(pd.instance) };
+        if caps.shader_i64_f16 {
+            f.shader_int64 = ash::vk::TRUE;
+        }
+        if caps.full_graphics {
             f.full_draw_index_uint32 = ash::vk::TRUE;
             f.image_cube_array = ash::vk::TRUE;
             f.independent_blend = ash::vk::TRUE;
@@ -3815,6 +3920,12 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceImageFormatProperties(
     }
 
     let is_fg = pd_inst.is_some_and(|i| i.full_graphics);
+    let can_msaa_4x = is_fg
+        && pd_inst.is_some_and(|i| i.msaa_4x)
+        && flags.is_empty()
+        && tiling == ash::vk::ImageTiling::OPTIMAL
+        && !usage.contains(ash::vk::ImageUsageFlags::STORAGE)
+        && !matches!(format, Fmt::R32_UINT | Fmt::R32_SFLOAT);
     let supported = if is_fg {
         let base_ok = matches!(format,
             Fmt::R8_UNORM | Fmt::R8G8_UNORM
@@ -3847,9 +3958,13 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceImageFormatProperties(
     props.max_extent = ash::vk::Extent3D { width: max_dim, height: max_dim, depth: 1 };
     props.max_mip_levels   = 14;
     props.max_array_layers = 256;
-    props.sample_counts    = ash::vk::SampleCountFlags::TYPE_1;
+    props.sample_counts    = if can_msaa_4x {
+        ash::vk::SampleCountFlags::TYPE_1 | ash::vk::SampleCountFlags::TYPE_4
+    } else {
+        ash::vk::SampleCountFlags::TYPE_1
+    };
     props.max_resource_size = if is_fg { 256 * 1024 * 1024 } else { 16384u64 * 16384u64 * 16u64 };
-    *p_image_format_properties = props;
+    std::ptr::write_unaligned(p_image_format_properties, props);
     VK_SUCCESS
 }
 
@@ -4024,6 +4139,11 @@ unsafe fn populate_properties2_pnext(
             ST::PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES => {
                 // SAFETY: sType identifies a writable VkPhysicalDeviceVulkan12Properties node.
                 write_pnext_node(node, |next| {
+                    let sc_msaa = if caps.full_graphics && caps.msaa_4x {
+                        SampleCountFlags::TYPE_1 | SampleCountFlags::TYPE_4
+                    } else {
+                        SampleCountFlags::TYPE_1
+                    };
                     let mut filled = PhysicalDeviceVulkan12Properties {
                         s_type: ST::PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES,
                         p_next: next,
@@ -4033,7 +4153,12 @@ unsafe fn populate_properties2_pnext(
                         rounding_mode_independence: ShaderFloatControlsIndependence::NONE,
                         supported_depth_resolve_modes: ResolveModeFlags::NONE,
                         supported_stencil_resolve_modes: ResolveModeFlags::NONE,
-                        framebuffer_integer_color_sample_counts: SampleCountFlags::TYPE_1,
+                        framebuffer_integer_color_sample_counts: sc_msaa,
+                        max_timeline_semaphore_value_difference: if caps.timeline_semaphore {
+                            u64::MAX
+                        } else {
+                            0
+                        },
                         ..Default::default()
                     };
                     if caps.descriptor_indexing {
@@ -4170,6 +4295,19 @@ unsafe fn populate_properties2_pnext(
                     }
                 });
             }
+            ST::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_PROPERTIES => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceTimelineSemaphoreProperties node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceTimelineSemaphoreProperties {
+                    s_type: ST::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_PROPERTIES,
+                    p_next: next,
+                    max_timeline_semaphore_value_difference: if caps.timeline_semaphore {
+                        u64::MAX
+                    } else {
+                        0
+                    },
+                    ..Default::default()
+                });
+            }
             _ => {}
         });
     }
@@ -4204,6 +4342,7 @@ unsafe fn populate_features2_pnext(pd: &AtriumPhysicalDevice, p_next: *mut c_voi
                 write_pnext_node(node, |next| PhysicalDeviceVulkan11Features {
                     s_type: ST::PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
                     p_next: next,
+                    storage_buffer16_bit_access: vk_bool(caps.shader_i64_f16),
                     shader_draw_parameters: vk_bool(caps.draw_indirect_count),
                     ..Default::default()
                 });
@@ -4214,6 +4353,8 @@ unsafe fn populate_features2_pnext(pd: &AtriumPhysicalDevice, p_next: *mut c_voi
                     s_type: ST::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
                     p_next: next,
                     draw_indirect_count: vk_bool(caps.draw_indirect_count),
+                    shader_buffer_int64_atomics: vk_bool(caps.shader_i64_f16),
+                    shader_float16: vk_bool(caps.shader_i64_f16),
                     descriptor_indexing: vk_bool(caps.descriptor_indexing),
                     shader_uniform_buffer_array_non_uniform_indexing: vk_bool(caps.descriptor_indexing),
                     shader_sampled_image_array_non_uniform_indexing: vk_bool(caps.descriptor_indexing),
@@ -4224,6 +4365,7 @@ unsafe fn populate_features2_pnext(pd: &AtriumPhysicalDevice, p_next: *mut c_voi
                     runtime_descriptor_array: vk_bool(caps.descriptor_indexing),
                     scalar_block_layout: vk_bool(caps.descriptor_indexing),
                     uniform_buffer_standard_layout: vk_bool(caps.descriptor_indexing),
+                    timeline_semaphore: vk_bool(caps.timeline_semaphore),
                     host_query_reset: vk_bool(caps.gpu_queries),
                     buffer_device_address: vk_bool(caps.buffer_device_address),
                     ..Default::default()
@@ -4334,6 +4476,42 @@ unsafe fn populate_features2_pnext(pd: &AtriumPhysicalDevice, p_next: *mut c_voi
                     s_type: ST::PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES,
                     p_next: next,
                     scalar_block_layout: vk_bool(caps.descriptor_indexing),
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceTimelineSemaphoreFeatures node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceTimelineSemaphoreFeatures {
+                    s_type: ST::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+                    p_next: next,
+                    timeline_semaphore: vk_bool(caps.timeline_semaphore),
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES => {
+                // SAFETY: sType identifies a caller-owned VkPhysicalDevice16BitStorageFeatures node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDevice16BitStorageFeatures {
+                    s_type: ST::PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
+                    p_next: next,
+                    storage_buffer16_bit_access: vk_bool(caps.shader_i64_f16),
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceShaderFloat16Int8Features node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceShaderFloat16Int8Features {
+                    s_type: ST::PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
+                    p_next: next,
+                    shader_float16: vk_bool(caps.shader_i64_f16),
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceShaderAtomicInt64Features node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceShaderAtomicInt64Features {
+                    s_type: ST::PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES,
+                    p_next: next,
+                    shader_buffer_int64_atomics: vk_bool(caps.shader_i64_f16),
                     ..Default::default()
                 });
             }
@@ -4522,7 +4700,7 @@ pub unsafe extern "C" fn vkCreateDevice(
         queues:   Vec::with_capacity(1),
         instance: inst_ptr,
         fence,
-        timeline: std::cell::Cell::new(0),
+        timeline: std::sync::atomic::AtomicU64::new(0),
         backend: aqueduct_gpu::backends::BackendId::new(
             pd.backend_vendor, pd.backend_generation,
         ),
@@ -4537,43 +4715,47 @@ pub unsafe extern "C" fn vkCreateDevice(
             ),
         ),
         pipelines: std::sync::Mutex::new(residency::LivePipelineRegistry::default()),
-        next_pipeline_alias_id: std::cell::Cell::new(1u64 << 32),
+        next_pipeline_alias_id: std::sync::atomic::AtomicU64::new(1u64 << 32),
         shader_cache: std::sync::Mutex::new(residency::DeviceShaderCache::default()),
         pipeline_caches: std::sync::Mutex::new(std::collections::HashMap::new()),
-        next_pipeline_cache_id: std::cell::Cell::new(1),
+        next_pipeline_cache_id: std::sync::atomic::AtomicU64::new(1),
         residency_stats: std::sync::Mutex::new(ResidencyStats::default()),
         memories:  std::sync::Mutex::new(std::collections::HashMap::new()),
-        next_memory_id: std::cell::Cell::new(1),
+        next_memory_id: std::sync::atomic::AtomicU64::new(1),
         buffers:        std::sync::Mutex::new(std::collections::HashMap::new()),
-        next_buffer_id: std::cell::Cell::new(1),
+        next_buffer_id: std::sync::atomic::AtomicU64::new(1),
         images:         std::sync::Mutex::new(std::collections::HashMap::new()),
-        next_image_id:  std::cell::Cell::new(1),
+        next_image_id:  std::sync::atomic::AtomicU64::new(1),
         shaders:        std::sync::Mutex::new(std::collections::HashMap::new()),
-        next_shader_id: std::cell::Cell::new(1),
+        next_shader_id: std::sync::atomic::AtomicU64::new(1),
         image_views:        std::sync::Mutex::new(std::collections::HashMap::new()),
-        next_image_view_id: std::cell::Cell::new(1),
-        next_render_pass_id: std::cell::Cell::new(1),
+        next_image_view_id: std::sync::atomic::AtomicU64::new(1),
+        next_render_pass_id: std::sync::atomic::AtomicU64::new(1),
         framebuffers:        std::sync::Mutex::new(std::collections::HashMap::new()),
-        next_framebuffer_id: std::cell::Cell::new(1),
+        next_framebuffer_id: std::sync::atomic::AtomicU64::new(1),
         fences:              std::sync::Mutex::new(std::collections::HashMap::new()),
-        next_fence_id:       std::cell::Cell::new(1),
-        next_semaphore_id:   std::cell::Cell::new(1),
+        next_fence_id:       std::sync::atomic::AtomicU64::new(1),
+        semaphores:          std::sync::Mutex::new(std::collections::HashMap::new()),
+        next_semaphore_id:   std::sync::atomic::AtomicU64::new(1),
+        timeline_notify:     (std::sync::Mutex::new(0), std::sync::Condvar::new()),
+        descriptor_update_templates: std::sync::Mutex::new(std::collections::HashMap::new()),
+        next_template_id:    std::sync::atomic::AtomicU64::new(1),
         samplers:            std::sync::Mutex::new(std::collections::HashMap::new()),
-        next_sampler_id:     std::cell::Cell::new(1),
-        next_dsl_id:         std::cell::Cell::new(1),
-        next_dpool_id:       std::cell::Cell::new(1),
+        next_sampler_id:     std::sync::atomic::AtomicU64::new(1),
+        next_dsl_id:         std::sync::atomic::AtomicU64::new(1),
+        next_dpool_id:       std::sync::atomic::AtomicU64::new(1),
         descriptor_sets:     std::sync::Mutex::new(std::collections::HashMap::new()),
-        next_dset_id:        std::cell::Cell::new(1),
+        next_dset_id:        std::sync::atomic::AtomicU64::new(1),
         acceleration_structures: std::sync::Mutex::new(std::collections::HashMap::new()),
         rt_pipelines:        std::sync::Mutex::new(std::collections::HashMap::new()),
         query_pools:         std::sync::Mutex::new(std::collections::HashMap::new()),
-        next_query_pool_id:  std::cell::Cell::new(1),
+        next_query_pool_id:  std::sync::atomic::AtomicU64::new(1),
         events:              std::sync::Mutex::new(std::collections::HashMap::new()),
-        next_event_id:       std::cell::Cell::new(1),
-        next_buffer_view_id: std::cell::Cell::new(1),
+        next_event_id:       std::sync::atomic::AtomicU64::new(1),
+        next_buffer_view_id: std::sync::atomic::AtomicU64::new(1),
         swapchains:          std::sync::Mutex::new(std::collections::HashMap::new()),
         render_pass_load_ops: std::sync::Mutex::new(std::collections::HashMap::new()),
-        next_swapchain_id:   std::cell::Cell::new(1),
+        next_swapchain_id:   std::sync::atomic::AtomicU64::new(1),
     });
     let dev_ptr: *mut AtriumDevice = &mut *dev;
     let q = Box::new(AtriumQueue {
@@ -4820,9 +5002,9 @@ pub unsafe extern "C" fn vkCreateGraphicsPipelines(
             };
             if let Ok(mut pipelines) = dev.pipelines.lock() {
                 if let Some(existing_id) = pipelines.acquire_live(&key_hash) {
-                    let alias_handle = dev.next_pipeline_alias_id.get();
-                    dev.next_pipeline_alias_id
-                        .set(alias_handle.wrapping_add(1).max(1u64 << 32));
+                    let alias_handle = dev
+                        .next_pipeline_alias_id
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     pipelines.insert_alias(alias_handle, existing_id, key_hash);
                     drop(pipelines);
                     // SAFETY: `i < create_info_count`, so `p_pipelines.add(i)` is in-bounds and writable.
@@ -4929,9 +5111,9 @@ pub unsafe extern "C" fn vkCreateGraphicsPipelines(
             if let Some((shaders, state_blob, key_hash)) = unsafe { build_tier2_pipeline_blob(dev, info) } {
                 if let Ok(mut pipelines) = dev.pipelines.lock() {
                     if let Some(existing_id) = pipelines.acquire_live(&key_hash) {
-                        let alias_handle = dev.next_pipeline_alias_id.get();
-                        dev.next_pipeline_alias_id
-                            .set(alias_handle.wrapping_add(1).max(1u64 << 32));
+                        let alias_handle = dev
+                            .next_pipeline_alias_id
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         pipelines.insert_alias(alias_handle, existing_id, key_hash);
                         drop(pipelines);
                         // SAFETY: `i < create_info_count`, so `p_pipelines.offset(i)` is in-bounds and writable.
@@ -5503,8 +5685,9 @@ pub unsafe extern "C" fn vkAllocateMemory(
     }
 
     let storage: Box<[u8]> = vec![0u8; size as usize].into_boxed_slice();
-    let handle = dev.next_memory_id.get();
-    dev.next_memory_id.set(handle + 1);
+    let handle = dev
+        .next_memory_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     // If the instance has a live client, register a daemon-side
     // memory region. Best-effort — failure leaves region_id=None
@@ -5790,8 +5973,9 @@ pub unsafe extern "C" fn vkCreateBuffer(
     let usage = std::ptr::read_unaligned(bytes.add(32) as *const u32);
     if size == 0 { return VK_ERROR_INITIALIZATION_FAILED; }
 
-    let handle = dev.next_buffer_id.get();
-    dev.next_buffer_id.set(handle + 1);
+    let handle = dev
+        .next_buffer_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut b) = dev.buffers.lock() {
         b.insert(handle, AtriumBuffer {
             size, memory: None, memory_offset: 0, usage,
@@ -6535,8 +6719,11 @@ pub unsafe extern "C" fn vkCreateImage(
     }
     let dev = &*(device as *const AtriumDevice);
     if checked_compute(dev.instance) && !full_graphics(dev.instance) && (!checked_graphics(dev.instance) ||
-        !native_graphics::image(&*p_create_info.cast::<ash::vk::ImageCreateInfo>())) {return VK_ERROR_FORMAT_NOT_SUPPORTED;}
+        !native_graphics::image(&std::ptr::read_unaligned(p_create_info.cast::<ash::vk::ImageCreateInfo>()))) {return VK_ERROR_FORMAT_NOT_SUPPORTED;}
+    const _: () = assert!(std::mem::offset_of!(ash::vk::ImageCreateInfo, flags) == 16);
+    const _: () = assert!(std::mem::offset_of!(ash::vk::ImageCreateInfo, samples) == 48);
     let b = p_create_info as *const u8;
+    let flags        = ash::vk::ImageCreateFlags::from_raw(std::ptr::read_unaligned(b.add(16) as *const u32));
     let image_type   = std::ptr::read_unaligned(b.add(20) as *const u32);
     let format       = std::ptr::read_unaligned(b.add(24) as *const u32);
     let width        = std::ptr::read_unaligned(b.add(28) as *const u32);
@@ -6544,26 +6731,44 @@ pub unsafe extern "C" fn vkCreateImage(
     let depth        = std::ptr::read_unaligned(b.add(36) as *const u32).max(1);
     let mip_levels   = std::ptr::read_unaligned(b.add(40) as *const u32).max(1);
     let array_layers = std::ptr::read_unaligned(b.add(44) as *const u32).max(1);
+    let raw_samples  = std::ptr::read_unaligned(b.add(48) as *const u32);
+    let samples      = if raw_samples == 0 { 1 } else { raw_samples };
     let usage        = std::ptr::read_unaligned(b.add(56) as *const u32);
     if width == 0 || height == 0 {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if full_graphics(dev.instance)
-        && (image_type != 1
+    let caps = unsafe { device_extended_caps(device) };
+    if caps.full_graphics {
+        if image_type != 1
             || depth != 1
             || !(1..=4096).contains(&width)
             || !(1..=4096).contains(&height)
             || !(1..=14).contains(&mip_levels)
-            || !(1..=256).contains(&array_layers))
-    {
+            || !(1..=256).contains(&array_layers)
+        {
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        match samples {
+            1 => {}
+            4 if caps.msaa_4x => {
+                let is_storage = (usage & ash::vk::ImageUsageFlags::STORAGE.as_raw()) != 0;
+                if !flags.is_empty() || mip_levels != 1 || array_layers != 1 || is_storage {
+                    return VK_ERROR_FORMAT_NOT_SUPPORTED;
+                }
+            }
+            _ => return VK_ERROR_FORMAT_NOT_SUPPORTED,
+        }
+    } else if samples != 1 {
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
 
-    let handle = dev.next_image_id.get();
-    dev.next_image_id.set(handle + 1);
+    let handle = dev
+        .next_image_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut i) = dev.images.lock() {
         i.insert(handle, AtriumImage {
             width, height, depth, mip_levels, array_layers,
+            samples: samples as u8,
             format, usage, image_type,
             memory: None, memory_offset: 0,
             image_id: None,
@@ -6571,7 +6776,7 @@ pub unsafe extern "C" fn vkCreateImage(
     } else {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    *p_image = handle;
+    std::ptr::write_unaligned(p_image, handle);
     VK_SUCCESS
 }
 
@@ -6615,9 +6820,19 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements(
         .and_then(|m| m.get(&image).copied())
         .map(|img| {
             let bpp = bpp_for_vk_format(img.format) as u64;
+            let samples = u32::from(img.samples.max(1));
             if is_fg && img.image_type == 1 {
-                if matches!(img.format, 124 | 126 | 129 | 130) {
-                    let (bw, bh) = if img.format == 124 { (256u64, 128u64) } else { (128u64, 128u64) };
+                if samples == 4 || matches!(img.format, 124 | 126 | 129 | 130) {
+                    let plane_bpp = match img.format {
+                        124 => 2u32,
+                        126 | 129 | 130 => 4u32,
+                        _ => (bpp as u32).max(1).next_power_of_two(),
+                    };
+                    let log2_bpp = plane_bpp.trailing_zeros();
+                    let log2_samples = samples.trailing_zeros();
+                    let block_bits = 16u32.saturating_sub(log2_bpp + log2_samples);
+                    let bw = 1u64 << ((block_bits >> 1) + (block_bits & 1));
+                    let bh = 1u64 << (block_bits >> 1);
                     let one_layer = (img.width.max(1) as u64)
                         .div_ceil(bw)
                         .saturating_mul((img.height.max(1) as u64).div_ceil(bh))
@@ -6665,11 +6880,14 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements(
         }).unwrap_or((0, 256));
     // SAFETY: `p_requirements` is non-null and points to a writable `VkMemoryRequirements`.
     unsafe {
-        *p_requirements = ash::vk::MemoryRequirements {
-            size,
-            alignment,
-            memory_type_bits: 0b1,
-        };
+        std::ptr::write_unaligned(
+            p_requirements,
+            ash::vk::MemoryRequirements {
+                size,
+                alignment,
+                memory_type_bits: 0b1,
+            },
+        );
     }
 }
 
@@ -6722,6 +6940,7 @@ pub unsafe extern "C" fn vkBindImageMemory(
                         depth:          img.depth,
                         mip_levels:     img.mip_levels,
                         array_layers:   img.array_layers,
+                        samples:        u32::from(img.samples),
                         usage:          img.usage,
                     }).ok()
                 })
@@ -6798,8 +7017,9 @@ pub unsafe extern "C" fn vkCreateShaderModule(
         if let Ok(mut stats) = dev.residency_stats.lock() {
             stats.shader_cache_hits += 1;
         }
-        let handle = dev.next_shader_id.get();
-        dev.next_shader_id.set(handle + 1);
+        let handle = dev
+            .next_shader_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut s) = dev.shaders.lock() {
             s.insert(handle, AtriumShaderModule {
                 shader_id: Some(cached.shader_id),
@@ -6874,8 +7094,9 @@ pub unsafe extern "C" fn vkCreateShaderModule(
             );
         }
     }
-    let handle = dev.next_shader_id.get();
-    dev.next_shader_id.set(handle + 1);
+    let handle = dev
+        .next_shader_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut s) = dev.shaders.lock() {
         s.insert(handle, AtriumShaderModule {
             shader_id, bytecode_hash, local_size, ssbo_binding_count,
@@ -6998,8 +7219,9 @@ pub unsafe extern "C" fn vkCreateImageView(
         }
     }
 
-    let handle = dev.next_image_view_id.get();
-    dev.next_image_view_id.set(handle + 1);
+    let handle = dev
+        .next_image_view_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut v) = dev.image_views.lock() {
         v.insert(handle, AtriumImageView { image, view_id });
     } else {
@@ -7059,8 +7281,9 @@ pub unsafe extern "C" fn vkCreateRenderPass(
     let dev = &*(device as *const AtriumDevice);
     if legacy_checked_graphics(dev.instance) && !p_create_info.cast::<ash::vk::RenderPassCreateInfo>().as_ref()
         .is_some_and(|info| native_graphics::pass(info)) {return ash::vk::Result::ERROR_FEATURE_NOT_PRESENT.as_raw();}
-    let h = dev.next_render_pass_id.get();
-    dev.next_render_pass_id.set(h + 1);
+    let h = dev
+        .next_render_pass_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     *p_render_pass = h;
 
     // Capture attachment 0's loadOp so vkCmdBeginRenderPass can
@@ -7205,8 +7428,9 @@ pub unsafe extern "C" fn vkCreateFramebuffer(
             attachments.push(*p_attachments.offset(i as isize));
         }
     }
-    let handle = dev.next_framebuffer_id.get();
-    dev.next_framebuffer_id.set(handle + 1);
+    let handle = dev
+        .next_framebuffer_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut f) = dev.framebuffers.lock() {
         f.insert(handle, AtriumFramebuffer { width, height, attachments });
     } else {
@@ -7450,10 +7674,26 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
     if !caps.full_graphics && !unsafe { device_has_legacy_sw_client(cb.device.cast()) } {
         return;
     }
+    const _: () = assert!(std::mem::size_of::<ash::vk::RenderingInfo>() == 72);
+    const _: () = assert!(std::mem::offset_of!(ash::vk::RenderingInfo, render_area) == 20);
+    const _: () = assert!(std::mem::offset_of!(ash::vk::RenderingInfo, layer_count) == 36);
+    const _: () = assert!(std::mem::offset_of!(ash::vk::RenderingInfo, color_attachment_count) == 44);
+    const _: () = assert!(std::mem::offset_of!(ash::vk::RenderingInfo, p_color_attachments) == 48);
+    const _: () = assert!(std::mem::offset_of!(ash::vk::RenderingInfo, p_depth_attachment) == 56);
+    const _: () = assert!(std::mem::offset_of!(ash::vk::RenderingInfo, p_stencil_attachment) == 64);
+    const _: () = assert!(std::mem::size_of::<ash::vk::RenderingAttachmentInfo>() == 72);
+    const _: () = assert!(std::mem::offset_of!(ash::vk::RenderingAttachmentInfo, resolve_mode) == 28);
+    const _: () = assert!(std::mem::offset_of!(ash::vk::RenderingAttachmentInfo, resolve_image_view) == 32);
+
     // SAFETY: `cb.device` is non-null and borrows a live AtriumDevice.
     let dev = unsafe { &*(cb.device as *const AtriumDevice) };
     let info = p_rendering_info as *const u8;
     // SAFETY: `p_rendering_info` points to a readable 72-byte VkRenderingInfo.
+    let area_x = unsafe { std::ptr::read_unaligned(info.add(20) as *const i32) };
+    let area_y = unsafe { std::ptr::read_unaligned(info.add(24) as *const i32) };
+    let area_w = unsafe { std::ptr::read_unaligned(info.add(28) as *const u32) };
+    let area_h = unsafe { std::ptr::read_unaligned(info.add(32) as *const u32) };
+    let layer_count = unsafe { std::ptr::read_unaligned(info.add(36) as *const u32) };
     let color_count = unsafe { std::ptr::read_unaligned(info.add(44) as *const u32) };
     if color_count > residency::MAX_COLOR_ATTACHMENTS {
         return;
@@ -7469,21 +7709,28 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
     }
 
     const ATT_STRIDE: usize = 72;
-    let resolve_view_to_image = |view: u64| -> (Option<u64>, Option<aqueduct_gpu::ids::ResourceId>, bool) {
+    let resolve_view_to_image = |view: u64| -> (
+        Option<u64>,
+        Option<aqueduct_gpu::ids::ResourceId>,
+        Option<aqueduct_gpu::ids::ResourceId>,
+        bool,
+    ) {
         if view == 0 {
-            return (None, None, false);
+            return (None, None, None, false);
         }
-        let img = dev.image_views.lock().ok()
-            .and_then(|v| v.get(&view).map(|iv| iv.image));
+        let (img, view_id) = dev.image_views.lock().ok()
+            .and_then(|v| v.get(&view).map(|iv| (Some(iv.image), iv.view_id)))
+            .unwrap_or((None, None));
         let (image_id, is_srgb) = img.and_then(|i| {
             dev.images.lock().ok()
                 .and_then(|m| m.get(&i).map(|x| (x.image_id, matches!(x.format, 43 | 50))))
         }).unwrap_or((None, false));
-        (img, image_id, is_srgb)
+        (img, image_id, view_id, is_srgb)
     };
 
     let mut color_slots: Vec<aqueduct_gpu::ids::ResourceId> = Vec::with_capacity(color_count as usize);
     let mut tracked_imgs: Vec<u64> = Vec::new();
+    let mut pending_resolves = Vec::new();
     let mut clear_rgba8 = [0u8, 0, 0, 255];
     let mut preserve = false;
 
@@ -7492,12 +7739,41 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
         let att = unsafe { p_color.add(idx * ATT_STRIDE) };
         // SAFETY: offset 16 in VkRenderingAttachmentInfo is `imageView`.
         let view = unsafe { std::ptr::read_unaligned(att.add(16) as *const u64) };
-        let (img_handle, image_id, is_srgb) = resolve_view_to_image(view);
+        let (img_handle, image_id, _view_id, is_srgb) = resolve_view_to_image(view);
         if view != 0 && img_handle.is_none() {
             return;
         }
         if let Some(ih) = img_handle.filter(|&h| h != 0) {
             tracked_imgs.push(ih);
+        }
+        let resolve_mode = unsafe { std::ptr::read_unaligned(att.add(28) as *const u32) };
+        let resolve_view = unsafe { std::ptr::read_unaligned(att.add(32) as *const u64) };
+        if resolve_mode != 0 && resolve_view != 0 {
+            if !caps.msaa_4x || area_x < 0 || area_y < 0 || area_w == 0 || area_h == 0 || layer_count > 1 {
+                return;
+            }
+            let (res_img_handle, res_image_id, res_view_id, _) = resolve_view_to_image(resolve_view);
+            let Some(res_ih) = res_img_handle.filter(|&h| h != 0) else {
+                return;
+            };
+            tracked_imgs.push(res_ih);
+            if let (Some(src_id), Some(dst_id)) = (image_id, res_view_id.or(res_image_id)) {
+                pending_resolves.push((
+                    src_id,
+                    dst_id,
+                    aqueduct_gpu::frame::ResolveImageRegion {
+                        src_x: area_x,
+                        src_y: area_y,
+                        dst_x: area_x,
+                        dst_y: area_y,
+                        width: area_w,
+                        height: area_h,
+                        src_layer: 0,
+                        dst_layer: 0,
+                        layer_count: layer_count.max(1),
+                    },
+                ));
+            }
         }
         if idx == 0 {
             // SAFETY: offsets 44 and 52..68 in VkRenderingAttachmentInfo are `loadOp` and `clearValue`.
@@ -7521,7 +7797,7 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
     if !p_depth.is_null() {
         // SAFETY: `p_depth` points to a readable 72-byte VkRenderingAttachmentInfo.
         let view = unsafe { std::ptr::read_unaligned(p_depth.add(16) as *const u64) };
-        let (img_handle, image_id, _) = resolve_view_to_image(view);
+        let (img_handle, image_id, _, _) = resolve_view_to_image(view);
         if view != 0 && img_handle.is_none() {
             return;
         }
@@ -7538,7 +7814,7 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
     if !p_stencil.is_null() && p_stencil != p_depth {
         // SAFETY: `p_stencil` points to a readable 72-byte VkRenderingAttachmentInfo.
         let view = unsafe { std::ptr::read_unaligned(p_stencil.add(16) as *const u64) };
-        let (img_handle, image_id, _) = resolve_view_to_image(view);
+        let (img_handle, image_id, _, _) = resolve_view_to_image(view);
         if view != 0 && img_handle.is_none() {
             return;
         }
@@ -7561,18 +7837,13 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
     }
 
     cb.last_emitted_push_constants = None;
+    cb.pending_resolves = pending_resolves;
     for ih in tracked_imgs {
         residency::push_unique_bounded(&mut cb.referenced_images, ih);
     }
 
     let tid = color_slots.first().map(|i| i.raw()).unwrap_or(0);
     if tid == 0 {
-        const _: () = assert!(std::mem::offset_of!(ash::vk::RenderingInfo, render_area) == 20);
-        // SAFETY: `p_rendering_info` points to a readable 72-byte VkRenderingInfo; `renderArea` is at offsets 20..36.
-        let area_x = unsafe { std::ptr::read_unaligned(info.add(20) as *const i32) };
-        let area_y = unsafe { std::ptr::read_unaligned(info.add(24) as *const i32) };
-        let area_w = unsafe { std::ptr::read_unaligned(info.add(28) as *const u32) };
-        let area_h = unsafe { std::ptr::read_unaligned(info.add(32) as *const u32) };
         if area_x < 0 || area_y < 0 || area_w == 0 || area_h == 0 {
             return;
         }
@@ -7646,6 +7917,14 @@ pub unsafe extern "C" fn vkCmdEndRendering(
     }
     cb.in_dynamic_rendering = false;
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::EndRenderPass, &[]);
+    let pending_resolves = std::mem::take(&mut cb.pending_resolves);
+    for (src_id, dst_id, region) in pending_resolves {
+        let _ = cb.frame.push_resolve_image(&aqueduct_gpu::frame::ResolveImageCmd {
+            src_image_id: src_id.raw(),
+            dst_image_id: dst_id.raw(),
+            regions: vec![region],
+        });
+    }
 }
 
 /// `vkCreateFence` — allocate a u64 handle + signaled bit. Reads
@@ -7669,8 +7948,9 @@ pub unsafe extern "C" fn vkCreateFence(
         flags & 0x1 != 0
     } else { false };
 
-    let h = dev.next_fence_id.get();
-    dev.next_fence_id.set(h + 1);
+    let h = dev
+        .next_fence_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut f) = dev.fences.lock() {
         f.insert(h, signaled);
     } else {
@@ -7720,7 +8000,7 @@ fn encode_clear_rgba8(r: f32, g: f32, b: f32, a: f32, srgb: bool) -> [u8; 4] {
 unsafe fn sync_device_queue(dev: &AtriumDevice, timeout_ns: u64) -> VkResult {
     if dev.instance.is_null()
         || dev.fence == aqueduct_gpu::ids::ResourceId(0)
-        || dev.timeline.get() == 0
+        || dev.timeline.load(std::sync::atomic::Ordering::Acquire) == 0
     {
         return VK_SUCCESS;
     }
@@ -7825,7 +8105,7 @@ pub unsafe extern "C" fn vkGetFenceStatus(
 #[no_mangle]
 pub unsafe extern "C" fn vkCreateSemaphore(
     device:           VkDevice,
-    _p_create_info:   *const c_void,
+    p_create_info:    *const c_void,
     _p_allocator:     *const c_void,
     p_semaphore:      *mut u64,
 ) -> VkResult {
@@ -7833,18 +8113,65 @@ pub unsafe extern "C" fn vkCreateSemaphore(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     let dev = &*(device as *const AtriumDevice);
-    let h = dev.next_semaphore_id.get();
-    dev.next_semaphore_id.set(h + 1);
-    *p_semaphore = h;
+    let caps = unsafe { device_extended_caps(device) };
+    let mut sem_type = ash::vk::SemaphoreType::BINARY;
+    let mut initial_value = 0u64;
+    if !p_create_info.is_null() {
+        let ci = std::ptr::read_unaligned(p_create_info as *const ash::vk::SemaphoreCreateInfo);
+        let pnext_res = for_each_pnext_const(ci.p_next, |s_type, node| {
+            if s_type == ash::vk::StructureType::SEMAPHORE_TYPE_CREATE_INFO {
+                let stci = std::ptr::read_unaligned(
+                    node as *const ash::vk::SemaphoreTypeCreateInfo,
+                );
+                sem_type = stci.semaphore_type;
+                initial_value = stci.initial_value;
+            }
+            VK_SUCCESS
+        });
+        if pnext_res != VK_SUCCESS {
+            return pnext_res;
+        }
+    }
+    let sem = match sem_type {
+        ash::vk::SemaphoreType::BINARY => AtriumSemaphore::Binary,
+        ash::vk::SemaphoreType::TIMELINE => {
+            if !caps.timeline_semaphore {
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            AtriumSemaphore::Timeline {
+                state: std::sync::Arc::new((
+                    std::sync::Mutex::new(initial_value),
+                    std::sync::Condvar::new(),
+                )),
+            }
+        }
+        _ => return VK_ERROR_INITIALIZATION_FAILED,
+    };
+    let h = dev
+        .next_semaphore_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let Ok(mut map) = dev.semaphores.lock() else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    map.insert(h, sem);
+    std::ptr::write_unaligned(p_semaphore, h);
     VK_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vkDestroySemaphore(
-    _device:      VkDevice,
-    _semaphore:   u64,
+    device:       VkDevice,
+    semaphore:    u64,
     _p_allocator: *const c_void,
-) {}
+) {
+    if device.is_null() || semaphore == 0 {
+        return;
+    }
+    let dev = &*(device as *const AtriumDevice);
+    if let Ok(mut map) = dev.semaphores.lock() {
+        map.remove(&semaphore);
+    }
+}
 
 /// `vkCreateSampler` — read filter/address/lod fields and call
 /// GpuClient::create_sampler.
@@ -7928,8 +8255,9 @@ pub unsafe extern "C" fn vkCreateSampler(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
-    let h = dev.next_sampler_id.get();
-    dev.next_sampler_id.set(h + 1);
+    let h = dev
+        .next_sampler_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut s) = dev.samplers.lock() {
         s.insert(h, sid);
     } else {
@@ -8033,8 +8361,9 @@ pub unsafe extern "C" fn vkCreateDescriptorSetLayout(
         }
     }
     let dev = &*(device as *const AtriumDevice);
-    let h = dev.next_dsl_id.get();
-    dev.next_dsl_id.set(h + 1);
+    let h = dev
+        .next_dsl_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: `p_set_layout` was checked non-null and caller guarantees 8 writable bytes.
     unsafe { std::ptr::write_unaligned(p_set_layout, h); }
     VK_SUCCESS
@@ -8060,8 +8389,9 @@ pub unsafe extern "C" fn vkCreateDescriptorPool(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     let dev = &*(device as *const AtriumDevice);
-    let h = dev.next_dpool_id.get();
-    dev.next_dpool_id.set(h + 1);
+    let h = dev
+        .next_dpool_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     *p_pool = h;
     VK_SUCCESS
 }
@@ -8137,8 +8467,9 @@ pub unsafe extern "C" fn vkAllocateDescriptorSets(
 
     if let Ok(mut sets) = dev.descriptor_sets.lock() {
         for i in 0..count {
-            let h = dev.next_dset_id.get();
-            dev.next_dset_id.set(h + 1);
+            let h = dev
+                .next_dset_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             sets.insert(h, AtriumDescriptorSet::default());
             // SAFETY: caller provides `count` writable u64 slots at `p_descriptor_sets`.
             unsafe { std::ptr::write_unaligned(p_descriptor_sets.add(i as usize), h); }
@@ -8240,76 +8571,27 @@ unsafe fn resolve_descriptor_writes(
             if array_element as usize >= aqueduct_gpu::MAX_DESCRIPTOR_ARRAY_WRITES {
                 return Err(());
             }
-            let mut write = AtriumDescriptorWrite {
-                binding: dst_binding,
-                array_element,
-                descriptor_type: ty,
-                ..AtriumDescriptorWrite::default()
-            };
-            match ty {
-                // 6 = UNIFORM_BUFFER, 7 = STORAGE_BUFFER,
-                // 8 = UNIFORM_BUFFER_DYNAMIC, 9 = STORAGE_BUFFER_DYNAMIC.
-                6 | 7 | 8 | 9 => {
-                    // SAFETY: `p_buffer_info` holds `raw_count` 24-byte VkDescriptorBufferInfo records.
-                    let bi = unsafe { p_buffer_info.add(24 * j as usize) };
-                    // SAFETY: offset 0 is `buffer`.
-                    let buf = unsafe { std::ptr::read_unaligned(bi as *const u64) };
-                    // SAFETY: offset 8 is `offset`.
-                    let offset = unsafe { std::ptr::read_unaligned(bi.add(8) as *const u64) };
-                    // SAFETY: offset 16 is `range`.
-                    let range = unsafe { std::ptr::read_unaligned(bi.add(16) as *const u64) };
-                    let bid = buffers.as_ref()
-                        .and_then(|b| b.get(&buf).and_then(|x| x.buffer_id))
-                        .map(|r| r.raw()).unwrap_or(0);
-                    write.buffer_id = bid;
-                    write.offset = offset;
-                    write.range = range;
-                    write.buffer_handle = buf;
-                }
-                // 0 = SAMPLER, 1 = COMBINED_IMAGE_SAMPLER,
-                // 2 = SAMPLED_IMAGE, 3 = STORAGE_IMAGE.
-                0 | 1 | 2 | 3 => {
-                    // SAFETY: `p_image_info` holds `raw_count` 24-byte VkDescriptorImageInfo records.
-                    let ii = unsafe { p_image_info.add(24 * j as usize) };
-                    // SAFETY: offset 0 is `sampler`.
-                    let sampler = unsafe { std::ptr::read_unaligned(ii as *const u64) };
-                    // SAFETY: offset 8 is `imageView`.
-                    let image_view = unsafe { std::ptr::read_unaligned(ii.add(8) as *const u64) };
-                    let sid = if matches!(ty, 0 | 1) {
-                        samplers.as_ref()
-                            .and_then(|s| s.get(&sampler).and_then(|o| *o))
-                            .map(|r| r.raw()).unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    let (img, iid) = if matches!(ty, 1 | 2 | 3) {
-                        let iv = image_views.as_ref()
-                            .and_then(|v| v.get(&image_view).copied());
-                        let img = iv.map(|x| x.image).unwrap_or(0);
-                        let raw_img_id = images.as_ref()
-                            .and_then(|m| m.get(&img).and_then(|x| x.image_id))
-                            .map(|r| r.raw()).unwrap_or(0);
-                        let iid = iv.and_then(|x| x.view_id).map(|r| r.raw()).unwrap_or(raw_img_id);
-                        (img, iid)
-                    } else {
-                        (0, 0)
-                    };
-                    write.sampler_id = sid;
-                    write.image_id = iid;
-                    write.image_handle = img;
-                }
-                // 1000150000 = ACCELERATION_STRUCTURE_KHR.
+            let elem_ptr = match ty {
+                6..=9 => unsafe { p_buffer_info.add(24 * j as usize) },
+                0..=3 => unsafe { p_image_info.add(24 * j as usize) },
                 t if t == aqueduct_gpu::DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
-                    // SAFETY: `j < raw_count <= as_count` and `p_as_handles` points to `as_count` u64 handles.
-                    let as_handle = unsafe { std::ptr::read_unaligned(p_as_handles.add(j as usize)) };
-                    let as_id = accel_structs.as_ref()
-                        .and_then(|m| m.get(&as_handle).map(|entry| entry.as_id.raw()))
-                        .unwrap_or(0);
-                    write.buffer_id = as_id;
-                    write.as_handle = as_handle;
+                    unsafe { (p_as_handles.add(j as usize)) as *const u8 }
                 }
-                _ => {}
-            }
+                _ => std::ptr::null(),
+            };
+            let write = unsafe {
+                resolve_single_descriptor_element(
+                    dst_binding,
+                    array_element,
+                    ty,
+                    elem_ptr,
+                    buffers.as_deref(),
+                    images.as_deref(),
+                    image_views.as_deref(),
+                    samplers.as_deref(),
+                    accel_structs.as_deref(),
+                )
+            };
             if resolved.len() >= residency::MAX_DESCRIPTOR_WRITES as usize {
                 return Err(());
             }
@@ -8317,6 +8599,154 @@ unsafe fn resolve_descriptor_writes(
         }
     }
     Ok(resolved)
+}
+
+unsafe fn resolve_single_descriptor_element(
+    binding: u32,
+    array_element: u32,
+    ty: u32,
+    elem_ptr: *const u8,
+    buffers: Option<&std::collections::HashMap<u64, AtriumBuffer>>,
+    images: Option<&std::collections::HashMap<u64, AtriumImage>>,
+    image_views: Option<&std::collections::HashMap<u64, AtriumImageView>>,
+    samplers: Option<&std::collections::HashMap<u64, Option<aqueduct_gpu::ids::ResourceId>>>,
+    accel_structs: Option<&std::collections::HashMap<u64, AtriumAccelerationStructure>>,
+) -> AtriumDescriptorWrite {
+    let mut write = AtriumDescriptorWrite {
+        binding,
+        array_element,
+        descriptor_type: ty,
+        ..AtriumDescriptorWrite::default()
+    };
+    if elem_ptr.is_null() {
+        return write;
+    }
+    match ty {
+        // 6 = UNIFORM_BUFFER, 7 = STORAGE_BUFFER,
+        // 8 = UNIFORM_BUFFER_DYNAMIC, 9 = STORAGE_BUFFER_DYNAMIC.
+        6 | 7 | 8 | 9 => {
+            let buf = unsafe { std::ptr::read_unaligned(elem_ptr as *const u64) };
+            let offset = unsafe { std::ptr::read_unaligned(elem_ptr.add(8) as *const u64) };
+            let range = unsafe { std::ptr::read_unaligned(elem_ptr.add(16) as *const u64) };
+            let bid = buffers
+                .and_then(|b| b.get(&buf).and_then(|x| x.buffer_id))
+                .map(|r| r.raw())
+                .unwrap_or(0);
+            write.buffer_id = bid;
+            write.offset = offset;
+            write.range = range;
+            write.buffer_handle = buf;
+        }
+        // 0 = SAMPLER, 1 = COMBINED_IMAGE_SAMPLER,
+        // 2 = SAMPLED_IMAGE, 3 = STORAGE_IMAGE.
+        0 | 1 | 2 | 3 => {
+            let sampler = unsafe { std::ptr::read_unaligned(elem_ptr as *const u64) };
+            let image_view = unsafe { std::ptr::read_unaligned(elem_ptr.add(8) as *const u64) };
+            let sid = if matches!(ty, 0 | 1) {
+                samplers
+                    .and_then(|s| s.get(&sampler).and_then(|o| *o))
+                    .map(|r| r.raw())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let (img, iid) = if matches!(ty, 1 | 2 | 3) {
+                let iv = image_views.and_then(|v| v.get(&image_view).copied());
+                let img = iv.map(|x| x.image).unwrap_or(0);
+                let raw_img_id = images
+                    .and_then(|m| m.get(&img).and_then(|x| x.image_id))
+                    .map(|r| r.raw())
+                    .unwrap_or(0);
+                let iid = iv.and_then(|x| x.view_id).map(|r| r.raw()).unwrap_or(raw_img_id);
+                (img, iid)
+            } else {
+                (0, 0)
+            };
+            write.sampler_id = sid;
+            write.image_id = iid;
+            write.image_handle = img;
+        }
+        // 1000150000 = ACCELERATION_STRUCTURE_KHR.
+        t if t == aqueduct_gpu::DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
+            let as_handle = unsafe { std::ptr::read_unaligned(elem_ptr as *const u64) };
+            let as_id = accel_structs
+                .and_then(|m| m.get(&as_handle).map(|entry| entry.as_id.raw()))
+                .unwrap_or(0);
+            write.buffer_id = as_id;
+            write.as_handle = as_handle;
+        }
+        _ => {}
+    }
+    write
+}
+
+unsafe fn resolve_template_writes(
+    dev: &AtriumDevice,
+    tmpl: &AtriumDescriptorUpdateTemplate,
+    p_data: *const c_void,
+) -> Result<Vec<AtriumDescriptorWrite>, ()> {
+    if p_data.is_null() {
+        return Err(());
+    }
+    let buffers = dev.buffers.lock().ok();
+    let images = dev.images.lock().ok();
+    let image_views = dev.image_views.lock().ok();
+    let samplers = dev.samplers.lock().ok();
+    let accel_structs = dev.acceleration_structures.lock().ok();
+
+    let base = p_data as *const u8;
+    let mut out = Vec::new();
+    for e in &tmpl.entries {
+        let elem_bytes = match e.descriptor_type {
+            6..=9 | 0..=3 => 24usize,
+            t if t == aqueduct_gpu::DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => 8usize,
+            _ => 0usize,
+        };
+        for j in 0..e.descriptor_count {
+            let array_element = e.dst_array_element.checked_add(j).ok_or(())?;
+            if array_element as usize >= aqueduct_gpu::MAX_DESCRIPTOR_ARRAY_WRITES {
+                return Err(());
+            }
+            let byte_off = (j as usize)
+                .checked_mul(e.stride)
+                .and_then(|d| e.offset.checked_add(d))
+                .ok_or(())?;
+            if byte_off.checked_add(elem_bytes).is_none_or(|end| end > isize::MAX as usize) {
+                return Err(());
+            }
+            let ptr = unsafe { base.add(byte_off) };
+            let w = unsafe {
+                resolve_single_descriptor_element(
+                    e.dst_binding,
+                    array_element,
+                    e.descriptor_type,
+                    ptr,
+                    buffers.as_deref(),
+                    images.as_deref(),
+                    image_views.as_deref(),
+                    samplers.as_deref(),
+                    accel_structs.as_deref(),
+                )
+            };
+            if out.len() >= MAX_TEMPLATE_TOTAL_DESCRIPTORS as usize {
+                return Err(());
+            }
+            out.push(w);
+        }
+    }
+    Ok(out)
+}
+
+fn upsert_descriptor_set_write(set: &mut AtriumDescriptorSet, write: AtriumDescriptorWrite) {
+    if let Some(slot) = set
+        .writes
+        .iter_mut()
+        .find(|x| x.binding == write.binding && x.array_element == write.array_element)
+    {
+        *slot = write;
+    } else {
+        set.writes.push(write);
+    }
 }
 
 fn descriptor_writes_to_wire(
@@ -8460,15 +8890,7 @@ pub unsafe extern "C" fn vkUpdateDescriptorSets(
     let mut sets = match dev.descriptor_sets.lock() { Ok(s) => s, Err(_) => return };
     for (dst_set, write) in resolved {
         let Some(set) = sets.get_mut(&dst_set) else { continue; };
-        if let Some(slot) = set
-            .writes
-            .iter_mut()
-            .find(|x| x.binding == write.binding && x.array_element == write.array_element)
-        {
-            *slot = write;
-        } else {
-            set.writes.push(write);
-        }
+        upsert_descriptor_set_write(set, write);
     }
 
     if descriptor_copy_count > 0 && !p_descriptor_copies.is_null() {
@@ -8929,9 +9351,9 @@ pub unsafe extern "C" fn vkCreateComputePipelines(
                 PreparedComputeStage::LiveReuse { key_hash, state_bytes } => {
                     if let Ok(mut pipelines) = dev.pipelines.lock() {
                         if let Some(existing_id) = pipelines.acquire_live(&key_hash) {
-                            let alias_handle = dev.next_pipeline_alias_id.get();
-                            dev.next_pipeline_alias_id
-                                .set(alias_handle.wrapping_add(1).max(1u64 << 32));
+                            let alias_handle = dev
+                                .next_pipeline_alias_id
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             pipelines.insert_alias(alias_handle, existing_id, key_hash);
                             drop(pipelines);
                             if pipeline_cache != 0 {
@@ -9529,18 +9951,111 @@ pub unsafe extern "C" fn vkCmdBlitImage(
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::Blit, &body);
 }
 
-/// `vkCmdResolveImage` — MSAA resolve. Tier-1 software doesn't
-/// support MSAA; no-op.
+fn emit_resolve_image_regions(
+    cb: &mut AtriumCommandBuffer,
+    src_image: u64,
+    dst_image: u64,
+    regions: Vec<aqueduct_gpu::frame::ResolveImageRegion>,
+) {
+    if cb.device.is_null() || cb.in_dynamic_rendering || regions.is_empty() {
+        return;
+    }
+    if regions.len() > aqueduct_gpu::frame::MAX_RESOLVE_REGIONS {
+        return;
+    }
+    // SAFETY: `cb.device` is non-null and borrows a live AtriumDevice.
+    let caps = unsafe { device_extended_caps(cb.device.cast()) };
+    if !caps.full_graphics || !caps.msaa_4x {
+        return;
+    }
+    // SAFETY: `cb.device` borrows a live AtriumDevice.
+    let dev = unsafe { &*(cb.device as *const AtriumDevice) };
+    let Ok(imgs) = dev.images.lock() else { return; };
+    let (Some(src), Some(dst)) = (imgs.get(&src_image), imgs.get(&dst_image)) else {
+        return;
+    };
+    let (Some(src_id), Some(dst_id)) = (src.image_id, dst.image_id) else {
+        return;
+    };
+    if src.samples != 4 || dst.samples != 1 {
+        return;
+    }
+    for r in &regions {
+        if r.layer_count != 1
+            || r.src_layer != 0
+            || r.dst_layer != 0
+            || r.width == 0
+            || r.height == 0
+            || r.src_x < 0
+            || r.src_y < 0
+            || r.dst_x < 0
+            || r.dst_y < 0
+        {
+            return;
+        }
+        let sx_end = (r.src_x as u64).checked_add(u64::from(r.width));
+        let sy_end = (r.src_y as u64).checked_add(u64::from(r.height));
+        let dx_end = (r.dst_x as u64).checked_add(u64::from(r.width));
+        let dy_end = (r.dst_y as u64).checked_add(u64::from(r.height));
+        if sx_end.is_none_or(|e| e > u64::from(src.width))
+            || sy_end.is_none_or(|e| e > u64::from(src.height))
+            || dx_end.is_none_or(|e| e > u64::from(dst.width))
+            || dy_end.is_none_or(|e| e > u64::from(dst.height))
+        {
+            return;
+        }
+    }
+    drop(imgs);
+    residency::push_unique_bounded(&mut cb.referenced_images, src_image);
+    residency::push_unique_bounded(&mut cb.referenced_images, dst_image);
+    let _ = cb.frame.push_resolve_image(&aqueduct_gpu::frame::ResolveImageCmd {
+        src_image_id: src_id.raw(),
+        dst_image_id: dst_id.raw(),
+        regions,
+    });
+}
+
+/// `vkCmdResolveImage` — explicit 4× MSAA -> 1× color resolve.
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdResolveImage(
-    _command_buffer:  VkCommandBuffer,
-    _src_image:       u64,
+    command_buffer:   VkCommandBuffer,
+    src_image:        u64,
     _src_image_layout: u32,
-    _dst_image:       u64,
+    dst_image:        u64,
     _dst_image_layout: u32,
-    _region_count:    u32,
-    _p_regions:       *const c_void,
-) {}
+    region_count:     u32,
+    p_regions:        *const c_void,
+) {
+    // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
+    let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
+    if region_count == 0
+        || region_count as usize > aqueduct_gpu::frame::MAX_RESOLVE_REGIONS
+        || p_regions.is_null()
+    {
+        return;
+    }
+    let ptr = p_regions as *const ash::vk::ImageResolve;
+    let mut regions = Vec::with_capacity(region_count as usize);
+    for i in 0..region_count as usize {
+        // SAFETY: caller provides `region_count` readable VkImageResolve entries.
+        let r = unsafe { std::ptr::read_unaligned(ptr.add(i)) };
+        if r.src_offset.z != 0 || r.dst_offset.z != 0 || r.extent.depth != 1 {
+            return;
+        }
+        regions.push(aqueduct_gpu::frame::ResolveImageRegion {
+            src_x: r.src_offset.x,
+            src_y: r.src_offset.y,
+            dst_x: r.dst_offset.x,
+            dst_y: r.dst_offset.y,
+            width: r.extent.width,
+            height: r.extent.height,
+            src_layer: r.src_subresource.base_array_layer,
+            dst_layer: r.dst_subresource.base_array_layer,
+            layer_count: r.src_subresource.layer_count.min(r.dst_subresource.layer_count),
+        });
+    }
+    emit_resolve_image_regions(cb, src_image, dst_image, regions);
+}
 
 /// `vkCmdCopyImageToBuffer` — image readback. Body:
 /// src_image_id u32 + dst_buffer_id u32 + src_layout u32 +
@@ -9623,8 +10138,9 @@ pub unsafe extern "C" fn vkCreateQueryPool(
     // SAFETY: `device` borrows a live AtriumDevice.
     let caps = unsafe { device_extended_caps(device) };
     if !caps.gpu_queries {
-        let h = dev.next_query_pool_id.get();
-        dev.next_query_pool_id.set(h + 1);
+        let h = dev
+            .next_query_pool_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut qps) = dev.query_pools.lock() {
             qps.insert(
                 h,
@@ -9672,8 +10188,9 @@ pub unsafe extern "C" fn vkCreateQueryPool(
     {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let h = dev.next_query_pool_id.get();
-    dev.next_query_pool_id.set(h + 1);
+    let h = dev
+        .next_query_pool_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut qps) = dev.query_pools.lock() {
         qps.insert(
             h,
@@ -10036,7 +10553,7 @@ pub unsafe extern "C" fn vkGetQueryPoolResults(
         Err(_) => return VK_ERROR_DEVICE_LOST,
     };
     if wait_bit && !resp.ready && dev.fence != aqueduct_gpu::ids::ResourceId(0) {
-        let tl = dev.timeline.get();
+        let tl = dev.timeline.load(std::sync::atomic::Ordering::Acquire);
         if tl > 0 {
             let _ = client.wait_fence(dev.fence, tl);
             if let Ok(r) = client.get_query_pool_results(pool_id, first_query, query_count, flags) {
@@ -10111,8 +10628,9 @@ pub unsafe extern "C" fn vkCreateEvent(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     let dev = &*(device as *const AtriumDevice);
-    let h = dev.next_event_id.get();
-    dev.next_event_id.set(h + 1);
+    let h = dev
+        .next_event_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut e) = dev.events.lock() {
         e.insert(h, false);
     } else {
@@ -10251,8 +10769,9 @@ pub unsafe extern "C" fn vkCreateBufferView(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     let dev = &*(device as *const AtriumDevice);
-    let h = dev.next_buffer_view_id.get();
-    dev.next_buffer_view_id.set(h + 1);
+    let h = dev
+        .next_buffer_view_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     *p_view = h;
     VK_SUCCESS
 }
@@ -10419,6 +10938,7 @@ pub unsafe extern "C" fn vkAllocateCommandBuffers(
             push_constants: [0u8; residency::MAX_PUSH_CONSTANT_BYTES],
             push_constants_len: 0,
             last_emitted_push_constants: None,
+            pending_resolves: Vec::new(),
         });
         let cb_raw = Box::into_raw(cb);
         pool.buffers.push(cb_raw);
@@ -10482,6 +11002,7 @@ pub unsafe extern "C" fn vkBeginCommandBuffer(
     cb.push_constants.fill(0);
     cb.push_constants_len = 0;
     cb.last_emitted_push_constants = None;
+    cb.pending_resolves.clear();
     VK_SUCCESS
 }
 
@@ -10531,6 +11052,7 @@ pub unsafe extern "C" fn vkResetCommandBuffer(
     cb.push_constants.fill(0);
     cb.push_constants_len = 0;
     cb.last_emitted_push_constants = None;
+    cb.pending_resolves.clear();
     VK_SUCCESS
 }
 
@@ -10722,30 +11244,135 @@ pub unsafe extern "C" fn vkGetDeviceImageMemoryRequirements(
 /// recognise it.
 #[no_mangle]
 pub unsafe extern "C" fn vkCreateDescriptorUpdateTemplate(
-    _device:         VkDevice,
-    _p_create_info:  *const c_void,
-    _p_allocator:    *const c_void,
-    p_template:      *mut u64,
+    device:         VkDevice,
+    p_create_info:  *const c_void,
+    _p_allocator:   *const c_void,
+    p_template:     *mut u64,
 ) -> VkResult {
-    if p_template.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
-    static NEXT_ID: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(1);
-    *p_template = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if device.is_null() || p_create_info.is_null() || p_template.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let dev = &*(device as *const AtriumDevice);
+    let ci = std::ptr::read_unaligned(
+        p_create_info as *const ash::vk::DescriptorUpdateTemplateCreateInfo,
+    );
+    let pnext_res = for_each_pnext_const(ci.p_next, |_, _| VK_SUCCESS);
+    if pnext_res != VK_SUCCESS {
+        return pnext_res;
+    }
+    let entry_count = ci.descriptor_update_entry_count;
+    if entry_count == 0
+        || entry_count > MAX_DESCRIPTOR_UPDATE_TEMPLATE_ENTRIES
+        || ci.p_descriptor_update_entries.is_null()
+    {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let template_type = ci.template_type.as_raw() as u32;
+    if template_type > 1 {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let mut entries = Vec::with_capacity(entry_count as usize);
+    let mut total_descs: u32 = 0;
+    for i in 0..entry_count as usize {
+        let e = std::ptr::read_unaligned(ci.p_descriptor_update_entries.add(i));
+        if e.descriptor_count == 0 || e.descriptor_count > MAX_TEMPLATE_ENTRY_DESCRIPTORS {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let Some(end_ae) = e.dst_array_element.checked_add(e.descriptor_count) else {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        };
+        if end_ae as usize > aqueduct_gpu::MAX_DESCRIPTOR_ARRAY_WRITES {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let Some(next_total) = total_descs.checked_add(e.descriptor_count) else {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        };
+        if next_total > MAX_TEMPLATE_TOTAL_DESCRIPTORS {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        total_descs = next_total;
+        let last_off = (e.descriptor_count as usize - 1)
+            .checked_mul(e.stride)
+            .and_then(|d| e.offset.checked_add(d));
+        if last_off.is_none_or(|o| o > isize::MAX as usize - 24) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        entries.push(AtriumDescriptorTemplateEntry {
+            dst_binding: e.dst_binding,
+            dst_array_element: e.dst_array_element,
+            descriptor_count: e.descriptor_count,
+            descriptor_type: e.descriptor_type.as_raw() as u32,
+            offset: e.offset,
+            stride: e.stride,
+        });
+    }
+    let h = dev
+        .next_template_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let Ok(mut templates) = dev.descriptor_update_templates.lock() else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    templates.insert(
+        h,
+        AtriumDescriptorUpdateTemplate {
+            template_type,
+            entries,
+        },
+    );
+    std::ptr::write_unaligned(p_template, h);
     VK_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vkDestroyDescriptorUpdateTemplate(
-    _device: VkDevice, _template: u64, _p_allocator: *const c_void,
-) {}
+    device:       VkDevice,
+    template:     u64,
+    _p_allocator: *const c_void,
+) {
+    if device.is_null() || template == 0 {
+        return;
+    }
+    let dev = &*(device as *const AtriumDevice);
+    if let Ok(mut templates) = dev.descriptor_update_templates.lock() {
+        templates.remove(&template);
+    }
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn vkUpdateDescriptorSetWithTemplate(
-    _device:    VkDevice,
-    _set:       u64,
-    _template:  u64,
-    _p_data:    *const c_void,
-) {}
+    device:    VkDevice,
+    set:       u64,
+    template:  u64,
+    p_data:    *const c_void,
+) {
+    if device.is_null() || set == 0 || template == 0 || p_data.is_null() {
+        return;
+    }
+    let dev = &*(device as *const AtriumDevice);
+    let tmpl = dev
+        .descriptor_update_templates
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&template).cloned());
+    let Some(tmpl) = tmpl else {
+        return;
+    };
+    if tmpl.template_type != 0 {
+        return;
+    }
+    let Ok(writes) = (unsafe { resolve_template_writes(dev, &tmpl, p_data) }) else {
+        return;
+    };
+    let Ok(mut sets) = dev.descriptor_sets.lock() else {
+        return;
+    };
+    let Some(dst_set) = sets.get_mut(&set) else {
+        return;
+    };
+    for write in writes {
+        upsert_descriptor_set_write(dst_set, write);
+    }
+}
 
 /// `vkCmdPushDescriptorSet` — `VK_KHR_push_descriptor` inline descriptor
 /// binding encoded as `FrameOp::BindDescriptors`.
@@ -10788,12 +11415,40 @@ pub unsafe extern "C" fn vkCmdPushDescriptorSet(
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdPushDescriptorSetWithTemplate(
-    _command_buffer:    VkCommandBuffer,
-    _template:          u64,
-    _layout:            u64,
-    _set:               u32,
-    _p_data:            *const c_void,
-) {}
+    command_buffer: VkCommandBuffer,
+    template:       u64,
+    _layout:        u64,
+    set:            u32,
+    p_data:         *const c_void,
+) {
+    // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
+    let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
+    if cb.device.is_null() || template == 0 || p_data.is_null() {
+        return;
+    }
+    // SAFETY: `cb.device` borrows the owning live `AtriumDevice`.
+    let caps = unsafe { device_extended_caps(cb.device.cast()) };
+    if !caps.full_graphics {
+        return;
+    }
+    // SAFETY: `cb.device` borrows the owning live `AtriumDevice`.
+    let dev = unsafe { &*(cb.device as *const AtriumDevice) };
+    let tmpl = dev
+        .descriptor_update_templates
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&template).cloned());
+    let Some(tmpl) = tmpl else {
+        return;
+    };
+    if tmpl.template_type != 1 {
+        return;
+    }
+    let Ok(writes) = (unsafe { resolve_template_writes(dev, &tmpl, p_data) }) else {
+        return;
+    };
+    emit_descriptor_writes(cb, set, &writes, caps.descriptor_indexing);
+}
 
 /// `vkResetQueryPool` — 1.2 host-side query-pool reset.
 #[no_mangle]
@@ -11329,8 +11984,9 @@ pub unsafe extern "C" fn vkCreatePipelineCache(
     if caches.len() >= residency::MAX_PIPELINE_CACHES {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let handle = dev.next_pipeline_cache_id.get();
-    dev.next_pipeline_cache_id.set(handle + 1);
+    let handle = dev
+        .next_pipeline_cache_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     caches.insert(handle, cache);
     *p_cache = handle;
     VK_SUCCESS
@@ -11453,30 +12109,244 @@ pub unsafe extern "C" fn vkResetDescriptorPool(
 /// (each vkQueueSubmit returns after the daemon has queued the
 /// work), so any wait on a signaled value is already satisfied
 /// by the time the next call lands. Returns SUCCESS.
+fn advance_timeline_semaphore_state(
+    state: &(std::sync::Mutex<u64>, std::sync::Condvar),
+    dev_notify: &(std::sync::Mutex<u64>, std::sync::Condvar),
+    value: u64,
+    strict_monotonic: bool,
+) -> VkResult {
+    let advanced = {
+        let Ok(mut cur) = state.0.lock() else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if strict_monotonic && value <= *cur {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if value > *cur {
+            *cur = value;
+            state.1.notify_all();
+            true
+        } else {
+            false
+        }
+    };
+    if advanced {
+        if let Ok(mut epoch) = dev_notify.0.lock() {
+            *epoch = epoch.wrapping_add(1);
+            dev_notify.1.notify_all();
+        }
+    }
+    VK_SUCCESS
+}
+
+fn wait_timeline_semaphores(
+    dev: &AtriumDevice,
+    waits: &[(u64, u64)],
+    wait_all: bool,
+    timeout_ns: u64,
+) -> VkResult {
+    if waits.is_empty() {
+        return VK_SUCCESS;
+    }
+    let mut targets = Vec::with_capacity(waits.len());
+    {
+        let Ok(map) = dev.semaphores.lock() else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        for &(handle, val) in waits {
+            match map.get(&handle) {
+                Some(AtriumSemaphore::Timeline { state }) => {
+                    targets.push((std::sync::Arc::clone(state), val));
+                }
+                _ => return VK_ERROR_INITIALIZATION_FAILED,
+            }
+        }
+    }
+
+    let check_satisfied = |list: &[(std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>, u64)]| -> Result<bool, VkResult> {
+        let mut any = false;
+        let mut all = true;
+        for (st, want) in list {
+            let Ok(cur) = st.0.lock() else {
+                return Err(VK_ERROR_DEVICE_LOST);
+            };
+            let met = *cur >= *want;
+            drop(cur);
+            any |= met;
+            all &= met;
+            if !wait_all && any {
+                return Ok(true);
+            }
+            if wait_all && !all {
+                return Ok(false);
+            }
+        }
+        Ok(if wait_all { all } else { any })
+    };
+
+    let deadline = if timeout_ns == 0 || timeout_ns == u64::MAX {
+        None
+    } else {
+        std::time::Instant::now().checked_add(std::time::Duration::from_nanos(timeout_ns))
+    };
+
+    loop {
+        let observed_epoch = {
+            let Ok(ep) = dev.timeline_notify.0.lock() else {
+                return VK_ERROR_DEVICE_LOST;
+            };
+            *ep
+        };
+
+        match check_satisfied(&targets) {
+            Ok(true) => return VK_SUCCESS,
+            Ok(false) => {}
+            Err(r) => return r,
+        }
+        if timeout_ns == 0 {
+            return VK_TIMEOUT;
+        }
+        if let Some(dl) = deadline {
+            if std::time::Instant::now() >= dl {
+                return VK_TIMEOUT;
+            }
+        }
+
+        let Ok(mut ep) = dev.timeline_notify.0.lock() else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        while *ep == observed_epoch {
+            if let Some(dl) = deadline {
+                let rem = dl.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    drop(ep);
+                    return match check_satisfied(&targets) {
+                        Ok(true) => VK_SUCCESS,
+                        Ok(false) => VK_TIMEOUT,
+                        Err(r) => r,
+                    };
+                }
+                let Ok((next_ep, wait_res)) = dev.timeline_notify.1.wait_timeout(ep, rem) else {
+                    return VK_ERROR_DEVICE_LOST;
+                };
+                ep = next_ep;
+                if *ep != observed_epoch {
+                    break;
+                }
+                if wait_res.timed_out() {
+                    drop(ep);
+                    return match check_satisfied(&targets) {
+                        Ok(true) => VK_SUCCESS,
+                        Ok(false) => VK_TIMEOUT,
+                        Err(r) => r,
+                    };
+                }
+            } else {
+                let Ok(next_ep) = dev.timeline_notify.1.wait(ep) else {
+                    return VK_ERROR_DEVICE_LOST;
+                };
+                ep = next_ep;
+            }
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn vkSignalSemaphore(
-    _device: VkDevice, _p_signal_info: *const c_void,
-) -> VkResult { VK_SUCCESS }
+    device:        VkDevice,
+    p_signal_info: *const c_void,
+) -> VkResult {
+    if device.is_null() || p_signal_info.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let caps = unsafe { device_extended_caps(device) };
+    if !caps.timeline_semaphore {
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    let dev = &*(device as *const AtriumDevice);
+    let si = std::ptr::read_unaligned(p_signal_info as *const ash::vk::SemaphoreSignalInfo);
+    let pnext_res = for_each_pnext_const(si.p_next, |_, _| VK_SUCCESS);
+    if pnext_res != VK_SUCCESS {
+        return pnext_res;
+    }
+    use ash::vk::Handle;
+    let handle = si.semaphore.as_raw();
+    let state = {
+        let Ok(map) = dev.semaphores.lock() else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        match map.get(&handle) {
+            Some(AtriumSemaphore::Timeline { state }) => std::sync::Arc::clone(state),
+            _ => return VK_ERROR_INITIALIZATION_FAILED,
+        }
+    };
+    advance_timeline_semaphore_state(&state, &dev.timeline_notify, si.value, true)
+}
 
-/// `vkWaitSemaphores` — host-side wait for one-or-more timeline
-/// semaphores to reach given values. With our sequential submit
-/// model every prior signal has already happened on the daemon
-/// side; return SUCCESS immediately regardless of timeout.
 #[no_mangle]
 pub unsafe extern "C" fn vkWaitSemaphores(
-    _device: VkDevice, _p_wait_info: *const c_void, _timeout: u64,
-) -> VkResult { VK_SUCCESS }
+    device:      VkDevice,
+    p_wait_info: *const c_void,
+    timeout:     u64,
+) -> VkResult {
+    if device.is_null() || p_wait_info.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let caps = unsafe { device_extended_caps(device) };
+    if !caps.timeline_semaphore {
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    let dev = &*(device as *const AtriumDevice);
+    let wi = std::ptr::read_unaligned(p_wait_info as *const ash::vk::SemaphoreWaitInfo);
+    let pnext_res = for_each_pnext_const(wi.p_next, |_, _| VK_SUCCESS);
+    if pnext_res != VK_SUCCESS {
+        return pnext_res;
+    }
+    let count = wi.semaphore_count;
+    if count == 0 {
+        return VK_SUCCESS;
+    }
+    if count > MAX_SEMAPHORE_WAIT_HANDLES || wi.p_semaphores.is_null() || wi.p_values.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    use ash::vk::Handle;
+    let mut waits = Vec::with_capacity(count as usize);
+    for i in 0..count as usize {
+        let s = std::ptr::read_unaligned(wi.p_semaphores.add(i)).as_raw();
+        let v = std::ptr::read_unaligned(wi.p_values.add(i));
+        waits.push((s, v));
+    }
+    let wait_all = !wi.flags.contains(ash::vk::SemaphoreWaitFlags::ANY);
+    wait_timeline_semaphores(dev, &waits, wait_all, timeout)
+}
 
-/// `vkGetSemaphoreCounterValue` — return the current value of a
-/// timeline semaphore. Without real timeline tracking on the
-/// ICD side we return 0 (the spec-mandated initial value);
-/// well-behaved apps subsequently call vkSignalSemaphore /
-/// vkWaitSemaphores rather than treating this as authoritative.
 #[no_mangle]
 pub unsafe extern "C" fn vkGetSemaphoreCounterValue(
-    _device: VkDevice, _semaphore: u64, p_value: *mut u64,
+    device:    VkDevice,
+    semaphore: u64,
+    p_value:   *mut u64,
 ) -> VkResult {
-    if !p_value.is_null() { *p_value = 0; }
+    if device.is_null() || semaphore == 0 || p_value.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let caps = unsafe { device_extended_caps(device) };
+    if !caps.timeline_semaphore {
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    let dev = &*(device as *const AtriumDevice);
+    let state = {
+        let Ok(map) = dev.semaphores.lock() else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        match map.get(&semaphore) {
+            Some(AtriumSemaphore::Timeline { state }) => std::sync::Arc::clone(state),
+            _ => return VK_ERROR_INITIALIZATION_FAILED,
+        }
+    };
+    let Ok(val) = state.0.lock().map(|g| *g) else {
+        return VK_ERROR_DEVICE_LOST;
+    };
+    std::ptr::write_unaligned(p_value, val);
     VK_SUCCESS
 }
 
@@ -12682,8 +13552,44 @@ pub unsafe extern "C" fn vkCmdBlitImage2(
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdResolveImage2(
-    _command_buffer: VkCommandBuffer, _p_resolve_info: *const c_void,
-) {}
+    command_buffer:  VkCommandBuffer,
+    p_resolve_info:  *const c_void,
+) {
+    // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
+    let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
+    if p_resolve_info.is_null() {
+        return;
+    }
+    let info = std::ptr::read_unaligned(p_resolve_info as *const ash::vk::ResolveImageInfo2);
+    if info.region_count == 0
+        || info.region_count as usize > aqueduct_gpu::frame::MAX_RESOLVE_REGIONS
+        || info.p_regions.is_null()
+    {
+        return;
+    }
+    use ash::vk::Handle;
+    let src_image = info.src_image.as_raw();
+    let dst_image = info.dst_image.as_raw();
+    let mut regions = Vec::with_capacity(info.region_count as usize);
+    for i in 0..info.region_count as usize {
+        let r = std::ptr::read_unaligned(info.p_regions.add(i));
+        if r.src_offset.z != 0 || r.dst_offset.z != 0 || r.extent.depth != 1 {
+            return;
+        }
+        regions.push(aqueduct_gpu::frame::ResolveImageRegion {
+            src_x: r.src_offset.x,
+            src_y: r.src_offset.y,
+            dst_x: r.dst_offset.x,
+            dst_y: r.dst_offset.y,
+            width: r.extent.width,
+            height: r.extent.height,
+            src_layer: r.src_subresource.base_array_layer,
+            dst_layer: r.dst_subresource.base_array_layer,
+            layer_count: r.src_subresource.layer_count.min(r.dst_subresource.layer_count),
+        });
+    }
+    emit_resolve_image_regions(cb, src_image, dst_image, regions);
+}
 
 /// `vkResetCommandPool` — reset all cmdbufs in a pool. Today this
 /// is a SUCCESS no-op: atrium-vk-icd doesn't track which cmdbufs
@@ -12987,6 +13893,38 @@ fn mark_cmdbuf_written_buffers_dirty(dev: &AtriumDevice, cb: &AtriumCommandBuffe
 /// regardless. Wait-semaphores + signal-semaphores are ignored —
 /// the timeline counter ordering handles serialization, and
 /// VkFence (the last arg) is also ignored for now.
+fn collect_timeline_semaphores(
+    dev: &AtriumDevice,
+    pairs: &[(u64, u64)],
+) -> Result<Vec<(std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>, u64)>, VkResult> {
+    if pairs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Ok(map) = dev.semaphores.lock() else {
+        return Err(VK_ERROR_DEVICE_LOST);
+    };
+    let mut out = Vec::new();
+    for &(handle, value) in pairs {
+        if let Some(AtriumSemaphore::Timeline { state }) = map.get(&handle) {
+            out.push((std::sync::Arc::clone(state), value));
+        }
+    }
+    Ok(out)
+}
+
+fn signal_timeline_semaphores(
+    dev: &AtriumDevice,
+    signals: &[(std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>, u64)],
+) -> VkResult {
+    for (state, val) in signals {
+        let r = advance_timeline_semaphore_state(state, &dev.timeline_notify, *val, false);
+        if r != VK_SUCCESS {
+            return r;
+        }
+    }
+    VK_SUCCESS
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn vkQueueSubmit(
     queue:         VkQueue,
@@ -13000,58 +13938,150 @@ pub unsafe extern "C" fn vkQueueSubmit(
     let dev = &*(q._device as *const AtriumDevice);
     if dev.instance.is_null() { return VK_SUCCESS; }
     let inst = &*(dev.instance as *const AtriumInstance);
+    let has_live_client = inst.client.is_some() && dev.fence != aqueduct_gpu::ids::ResourceId(0);
 
-    let Some(client_mu) = inst.client.as_ref() else { return VK_SUCCESS; };
-    if dev.fence == aqueduct_gpu::ids::ResourceId(0) { return VK_SUCCESS; }
-
-    if submit_count == 0 { return VK_SUCCESS; }
+    if submit_count == 0 {
+        let fence_handle = fence as usize as u64;
+        if fence_handle != 0 {
+            if let Ok(mut f) = dev.fences.lock() {
+                f.insert(fence_handle, true);
+            }
+        }
+        return VK_SUCCESS;
+    }
     if p_submits.is_null() || submit_count > residency::MAX_SUBMIT_COUNT {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
-    // Make the app's pre-frame host writes (persistently-mapped
-    // HOST_COHERENT buffers) visible to the daemon before it runs
-    // this frame's compute / draws.
-    if !flush_host_buffers_to_daemon(dev, None) && inst.checked_compute { return VK_ERROR_DEVICE_LOST; }
+    const _: () = assert!(std::mem::size_of::<ash::vk::SubmitInfo>() == 72);
+    const _: () = assert!(std::mem::offset_of!(ash::vk::SubmitInfo, wait_semaphore_count) == 16);
+    const _: () = assert!(std::mem::offset_of!(ash::vk::SubmitInfo, p_wait_semaphores) == 24);
+    const _: () = assert!(std::mem::offset_of!(ash::vk::SubmitInfo, command_buffer_count) == 40);
+    const _: () = assert!(std::mem::offset_of!(ash::vk::SubmitInfo, p_command_buffers) == 48);
+    const _: () = assert!(std::mem::offset_of!(ash::vk::SubmitInfo, signal_semaphore_count) == 56);
+    const _: () = assert!(std::mem::offset_of!(ash::vk::SubmitInfo, p_signal_semaphores) == 64);
 
-    // Walk each VkSubmitInfo. Stride is 72 bytes.
     let submits_base = p_submits as *const u8;
     for s in 0..submit_count {
         let info = submits_base.add(72 * s as usize);
+        let p_next = std::ptr::read_unaligned(info.add(8) as *const *const c_void);
+        let wait_sem_count = std::ptr::read_unaligned(info.add(16) as *const u32);
+        let p_wait_sems = std::ptr::read_unaligned(info.add(24) as *const *const u64);
         let cb_count    = std::ptr::read_unaligned(info.add(40) as *const u32);
         let cb_array_pp = std::ptr::read_unaligned(info.add(48) as *const *const VkCommandBuffer);
-        if cb_count == 0 || cb_array_pp.is_null() { continue; }
-        if cb_count > residency::MAX_CMDBUFS_PER_SUBMIT { return VK_ERROR_INITIALIZATION_FAILED; }
+        let signal_sem_count = std::ptr::read_unaligned(info.add(56) as *const u32);
+        let p_signal_sems = std::ptr::read_unaligned(info.add(64) as *const *const u64);
 
-        for c in 0..cb_count {
-            let cb_handle = *cb_array_pp.offset(c as isize);
-            if cb_handle.is_null() { continue; }
-            // SAFETY: the submit references a live command buffer whose recording is complete.
-            let cb = unsafe { &*(cb_handle as *const AtriumCommandBuffer) };
-            if !validate_cmdbuf_resources_live(dev, cb) {
+        if wait_sem_count > MAX_SEMAPHORE_SUBMIT_INFOS
+            || signal_sem_count > MAX_SEMAPHORE_SUBMIT_INFOS
+            || (wait_sem_count > 0 && p_wait_sems.is_null())
+            || (signal_sem_count > 0 && p_signal_sems.is_null())
+        {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if cb_count > residency::MAX_CMDBUFS_PER_SUBMIT || (cb_count > 0 && cb_array_pp.is_null()) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+
+        let mut wait_values: Vec<u64> = Vec::new();
+        let mut signal_values: Vec<u64> = Vec::new();
+        let pnext_res = for_each_pnext_const(p_next, |s_type, node| {
+            if s_type == ash::vk::StructureType::TIMELINE_SEMAPHORE_SUBMIT_INFO {
+                let tssi = std::ptr::read_unaligned(
+                    node as *const ash::vk::TimelineSemaphoreSubmitInfo,
+                );
+                if tssi.wait_semaphore_value_count > MAX_SEMAPHORE_SUBMIT_INFOS
+                    || tssi.signal_semaphore_value_count > MAX_SEMAPHORE_SUBMIT_INFOS
+                {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if tssi.wait_semaphore_value_count > 0 && tssi.p_wait_semaphore_values.is_null() {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if tssi.signal_semaphore_value_count > 0 && tssi.p_signal_semaphore_values.is_null() {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                wait_values.clear();
+                for i in 0..tssi.wait_semaphore_value_count as usize {
+                    wait_values.push(std::ptr::read_unaligned(tssi.p_wait_semaphore_values.add(i)));
+                }
+                signal_values.clear();
+                for i in 0..tssi.signal_semaphore_value_count as usize {
+                    signal_values.push(std::ptr::read_unaligned(tssi.p_signal_semaphore_values.add(i)));
+                }
+            }
+            VK_SUCCESS
+        });
+        if pnext_res != VK_SUCCESS {
+            return pnext_res;
+        }
+
+        let mut wait_pairs = Vec::with_capacity(wait_sem_count as usize);
+        for i in 0..wait_sem_count as usize {
+            let h = std::ptr::read_unaligned(p_wait_sems.add(i));
+            let v = wait_values.get(i).copied().unwrap_or(0);
+            wait_pairs.push((h, v));
+        }
+        let timeline_waits = match collect_timeline_semaphores(dev, &wait_pairs) {
+            Ok(w) => w,
+            Err(r) => return r,
+        };
+        if !timeline_waits.is_empty() {
+            let mut raw_waits = Vec::with_capacity(wait_pairs.len());
+            for &(h, v) in &wait_pairs {
+                if dev.semaphores.lock().ok().is_some_and(|m| matches!(m.get(&h), Some(AtriumSemaphore::Timeline { .. }))) {
+                    raw_waits.push((h, v));
+                }
+            }
+            let r = wait_timeline_semaphores(dev, &raw_waits, true, u64::MAX);
+            if r != VK_SUCCESS {
+                return r;
+            }
+        }
+
+        let mut signal_pairs = Vec::with_capacity(signal_sem_count as usize);
+        for i in 0..signal_sem_count as usize {
+            let h = std::ptr::read_unaligned(p_signal_sems.add(i));
+            let v = signal_values.get(i).copied().unwrap_or(0);
+            signal_pairs.push((h, v));
+        }
+        let timeline_signals = match collect_timeline_semaphores(dev, &signal_pairs) {
+            Ok(sigs) => sigs,
+            Err(r) => return r,
+        };
+
+        if has_live_client && cb_count > 0 {
+            if !flush_host_buffers_to_daemon(dev, None) && inst.checked_compute {
                 return VK_ERROR_DEVICE_LOST;
             }
-            if cb.frame.is_empty() { continue; }
-            let snapshot = cb.frame.clone();
+            let client_mu = inst.client.as_ref().expect("has_live_client");
+            for c in 0..cb_count as usize {
+                let cb_handle = std::ptr::read_unaligned(cb_array_pp.add(c));
+                if cb_handle.is_null() { continue; }
+                // SAFETY: the submit references a live command buffer whose recording is complete.
+                let cb = unsafe { &*(cb_handle as *const AtriumCommandBuffer) };
+                if !validate_cmdbuf_resources_live(dev, cb) {
+                    return VK_ERROR_DEVICE_LOST;
+                }
+                if cb.frame.is_empty() { continue; }
+                let snapshot = cb.frame.clone();
 
-            let Ok(mut c) = client_mu.lock() else { return VK_ERROR_DEVICE_LOST; };
-            dev.timeline.set(dev.timeline.get() + 1);
-            let timeline = dev.timeline.get();
-            if let Err(e) = c.submit_frame(dev.fence, snapshot, timeline) {
-                eprintln!("atrium-vk-icd: submit_frame failed: {e}");
-                if inst.checked_compute { return VK_ERROR_DEVICE_LOST; }
+                let Ok(mut cli) = client_mu.lock() else { return VK_ERROR_DEVICE_LOST; };
+                let timeline = dev.timeline.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                if let Err(e) = cli.submit_frame(dev.fence, snapshot, timeline) {
+                    eprintln!("atrium-vk-icd: submit_frame failed: {e}");
+                    if inst.checked_compute { return VK_ERROR_DEVICE_LOST; }
+                }
+                drop(cli);
+                mark_cmdbuf_written_buffers_dirty(dev, cb);
             }
-            drop(c);
-            mark_cmdbuf_written_buffers_dirty(dev, cb);
+        }
+
+        let sig_res = signal_timeline_semaphores(dev, &timeline_signals);
+        if sig_res != VK_SUCCESS {
+            return sig_res;
         }
     }
-    // Spec: signal the supplied VkFence once the submitted work
-    // completes. Our submit_frame is synchronous (the daemon has
-    // queued the work by the time it returns) — equivalent to
-    // "complete" from the spec's POV, so flip the fence bit now.
-    // VkFence is a non-dispatchable handle: u64 on every Vulkan
-    // ABI we support, transported through the C *mut c_void
-    // slot.
     let fence_handle = fence as usize as u64;
     if fence_handle != 0 {
         if let Ok(mut f) = dev.fences.lock() {
@@ -13100,53 +14130,104 @@ pub unsafe extern "C" fn vkQueueSubmit2(
     let dev = &*(q._device as *const AtriumDevice);
     if dev.instance.is_null() { return VK_SUCCESS; }
     let inst = &*(dev.instance as *const AtriumInstance);
-    let Some(client_mu) = inst.client.as_ref() else { return VK_SUCCESS; };
-    if dev.fence == aqueduct_gpu::ids::ResourceId(0) { return VK_SUCCESS; }
-    if submit_count == 0 { return VK_SUCCESS; }
+    let has_live_client = inst.client.is_some() && dev.fence != aqueduct_gpu::ids::ResourceId(0);
+    if submit_count == 0 {
+        let fence_handle = fence as usize as u64;
+        if fence_handle != 0 {
+            if let Ok(mut f) = dev.fences.lock() {
+                f.insert(fence_handle, true);
+            }
+        }
+        return VK_SUCCESS;
+    }
     if p_submits.is_null() || submit_count > residency::MAX_SUBMIT_COUNT {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
-    // Make the app's pre-frame host writes visible to the daemon
-    // (see vkQueueSubmit).
-    if !flush_host_buffers_to_daemon(dev, None) && inst.checked_compute { return VK_ERROR_DEVICE_LOST; }
+    const _: () = assert!(std::mem::size_of::<ash::vk::SubmitInfo2>() == 64);
+    const _: () = assert!(std::mem::size_of::<ash::vk::CommandBufferSubmitInfo>() == 32);
+    const _: () = assert!(std::mem::size_of::<ash::vk::SemaphoreSubmitInfo>() == 48);
 
-    const SUBMIT_INFO_2_STRIDE: usize = 64;
-    const CMDBUF_INFO_STRIDE: usize = 32;
-    let submits_base = p_submits as *const u8;
-    for s in 0..submit_count {
-        let info = submits_base.add(SUBMIT_INFO_2_STRIDE * s as usize);
-        let cb_count    = std::ptr::read_unaligned(info.add(32) as *const u32);
-        let cb_array_p  = std::ptr::read_unaligned(info.add(40) as *const *const u8);
-        if cb_count == 0 || cb_array_p.is_null() { continue; }
-        if cb_count > residency::MAX_CMDBUFS_PER_SUBMIT { return VK_ERROR_INITIALIZATION_FAILED; }
-        for c in 0..cb_count {
-            let cbi = cb_array_p.add(CMDBUF_INFO_STRIDE * c as usize);
-            let cb_handle = std::ptr::read_unaligned(cbi.add(16) as *const VkCommandBuffer);
-            if cb_handle.is_null() { continue; }
-            let cb = &mut *(cb_handle as *mut AtriumCommandBuffer);
-            if !validate_cmdbuf_resources_live(dev, cb) {
+    use ash::vk::Handle;
+    let submits_base = p_submits as *const ash::vk::SubmitInfo2;
+    for s in 0..submit_count as usize {
+        let info = std::ptr::read_unaligned(submits_base.add(s));
+        let pnext_res = for_each_pnext_const(info.p_next, |_, _| VK_SUCCESS);
+        if pnext_res != VK_SUCCESS {
+            return pnext_res;
+        }
+        if info.wait_semaphore_info_count > MAX_SEMAPHORE_SUBMIT_INFOS
+            || info.signal_semaphore_info_count > MAX_SEMAPHORE_SUBMIT_INFOS
+            || (info.wait_semaphore_info_count > 0 && info.p_wait_semaphore_infos.is_null())
+            || (info.signal_semaphore_info_count > 0 && info.p_signal_semaphore_infos.is_null())
+        {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if info.command_buffer_info_count > residency::MAX_CMDBUFS_PER_SUBMIT
+            || (info.command_buffer_info_count > 0 && info.p_command_buffer_infos.is_null())
+        {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+
+        let mut raw_waits = Vec::new();
+        for i in 0..info.wait_semaphore_info_count as usize {
+            let wi = std::ptr::read_unaligned(info.p_wait_semaphore_infos.add(i));
+            let h = wi.semaphore.as_raw();
+            if dev.semaphores.lock().ok().is_some_and(|m| matches!(m.get(&h), Some(AtriumSemaphore::Timeline { .. }))) {
+                raw_waits.push((h, wi.value));
+            }
+        }
+        if !raw_waits.is_empty() {
+            let r = wait_timeline_semaphores(dev, &raw_waits, true, u64::MAX);
+            if r != VK_SUCCESS {
+                return r;
+            }
+        }
+
+        let mut signal_pairs = Vec::with_capacity(info.signal_semaphore_info_count as usize);
+        for i in 0..info.signal_semaphore_info_count as usize {
+            let si = std::ptr::read_unaligned(info.p_signal_semaphore_infos.add(i));
+            signal_pairs.push((si.semaphore.as_raw(), si.value));
+        }
+        let timeline_signals = match collect_timeline_semaphores(dev, &signal_pairs) {
+            Ok(sigs) => sigs,
+            Err(r) => return r,
+        };
+
+        if has_live_client && info.command_buffer_info_count > 0 {
+            if !flush_host_buffers_to_daemon(dev, None) && inst.checked_compute {
                 return VK_ERROR_DEVICE_LOST;
             }
-            let snapshot = if inst.checked_compute { cb.frame.clone() } else {
-                std::mem::replace(&mut cb.frame,
-                    aqueduct_gpu::frame::FrameBuilder::new(ATRIUM_CMDBUF_INITIAL_CAPACITY))
-            };
-            if snapshot.is_empty() { continue; }
-            let Ok(mut c) = client_mu.lock() else { return VK_ERROR_DEVICE_LOST; };
-            dev.timeline.set(dev.timeline.get() + 1);
-            let timeline = dev.timeline.get();
-            if let Err(e) = c.submit_frame(dev.fence, snapshot, timeline) {
-                eprintln!("atrium-vk-icd: submit_frame failed: {e}");
-                if inst.checked_compute { return VK_ERROR_DEVICE_LOST; }
+            let client_mu = inst.client.as_ref().expect("has_live_client");
+            for c in 0..info.command_buffer_info_count as usize {
+                let cbi = std::ptr::read_unaligned(info.p_command_buffer_infos.add(c));
+                let cb_handle = cbi.command_buffer.as_raw() as VkCommandBuffer;
+                if cb_handle.is_null() { continue; }
+                let cb = &mut *(cb_handle as *mut AtriumCommandBuffer);
+                if !validate_cmdbuf_resources_live(dev, cb) {
+                    return VK_ERROR_DEVICE_LOST;
+                }
+                let snapshot = if inst.checked_compute { cb.frame.clone() } else {
+                    std::mem::replace(&mut cb.frame,
+                        aqueduct_gpu::frame::FrameBuilder::new(ATRIUM_CMDBUF_INITIAL_CAPACITY))
+                };
+                if snapshot.is_empty() { continue; }
+                let Ok(mut cli) = client_mu.lock() else { return VK_ERROR_DEVICE_LOST; };
+                let timeline = dev.timeline.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                if let Err(e) = cli.submit_frame(dev.fence, snapshot, timeline) {
+                    eprintln!("atrium-vk-icd: submit_frame failed: {e}");
+                    if inst.checked_compute { return VK_ERROR_DEVICE_LOST; }
+                }
+                drop(cli);
+                mark_cmdbuf_written_buffers_dirty(dev, cb);
             }
-            drop(c);
-            mark_cmdbuf_written_buffers_dirty(dev, cb);
+        }
+
+        let sig_res = signal_timeline_semaphores(dev, &timeline_signals);
+        if sig_res != VK_SUCCESS {
+            return sig_res;
         }
     }
-    // Same fence-signal contract as vkQueueSubmit (see comment
-    // there): non-null fence becomes signaled because our submit
-    // path is synchronous.
     let fence_handle = fence as usize as u64;
     if fence_handle != 0 {
         if let Ok(mut f) = dev.fences.lock() {
@@ -13230,6 +14311,9 @@ pub unsafe extern "C" fn vkCreateInstance(
         descriptor_indexing: false,
         gpu_queries: false,
         draw_indirect_count: false,
+        msaa_4x: false,
+        timeline_semaphore: false,
+        shader_i64_f16: false,
         devices: Vec::new(),
     });
     let inst_ptr: *mut AtriumInstance = &mut *inst;
@@ -13257,6 +14341,12 @@ pub unsafe extern "C" fn vkCreateInstance(
         inst.descriptor_indexing = client.descriptor_indexing();
         inst.gpu_queries = client.gpu_queries();
         inst.draw_indirect_count = client.draw_indirect_count();
+        inst.msaa_4x = client.handshake_response().is_some_and(|h|
+            (h.caps & aqueduct_gpu::payloads::HandshakeResponse::CAPS_MSAA_4X) != 0);
+        inst.timeline_semaphore = client.handshake_response().is_some_and(|h|
+            (h.caps & aqueduct_gpu::payloads::HandshakeResponse::CAPS_TIMELINE_SEMAPHORE) != 0);
+        inst.shader_i64_f16 = client.handshake_response().is_some_and(|h|
+            (h.caps & aqueduct_gpu::payloads::HandshakeResponse::CAPS_SHADER_I64_F16) != 0);
         inst.client = Some(std::sync::Mutex::new(client));
         inst.devices.push(Box::into_raw(pd));
     }
@@ -14044,8 +15134,9 @@ pub unsafe extern "C" fn vkCreateSwapchainKHR(
         images.push(handle);
     }
 
-    let h = dev.next_swapchain_id.get();
-    dev.next_swapchain_id.set(h + 1);
+    let h = dev
+        .next_swapchain_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut s) = dev.swapchains.lock() {
         s.insert(h, AtriumSwapchain {
             surface, images, next_acquire: 0, width, height, format,
@@ -14249,9 +15340,9 @@ pub unsafe extern "C" fn vkQueuePresentKHR(
         };
 
         // Send OP_GPU_PRESENT with a monotonic frame_id.
-        dev.timeline.set(dev.timeline.get() + 1);
+        let frame_id = dev.timeline.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
         if let Ok(mut c) = client_mu.lock() {
-            let _ = c.present(image_id, surface_id, dev.timeline.get());
+            let _ = c.present(image_id, surface_id, frame_id);
         }
         if !p_results.is_null() {
             *p_results.offset(i as isize) = VK_SUCCESS;
@@ -14389,6 +15480,9 @@ mod tests {
             descriptor_indexing: false,
             gpu_queries: false,
             draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -14458,6 +15552,9 @@ mod tests {
             descriptor_indexing: false,
             gpu_queries: false,
             draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
             devices: Vec::new(),
         };
         let headless_pd = AtriumPhysicalDevice {
@@ -14678,6 +15775,9 @@ mod tests {
             descriptor_indexing: false,
             gpu_queries: false,
             draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -15121,30 +16221,72 @@ mod tests {
                 std::str::from_utf8(&name[..name.len()-1]).unwrap());
         }
 
-        // GetSemaphoreCounterValue should write the spec-mandated
-        // initial value (0) to *p_value.
-        let f = lookup(b"vkGetSemaphoreCounterValue\0").unwrap();
-        let g: unsafe extern "C" fn(VkDevice, u64, *mut u64) -> VkResult =
-            unsafe { std::mem::transmute(f) };
+        // Validating entry points reject null device handles cleanly, while
+        // real timeline semaphores report initial value and non-blocking timeout=0.
+        let f_val = lookup(b"vkGetSemaphoreCounterValue\0").unwrap();
+        let g_val: unsafe extern "C" fn(VkDevice, u64, *mut u64) -> VkResult =
+            unsafe { std::mem::transmute(f_val) };
         let mut v: u64 = 0xdead_beef_dead_beef;
-        let r = unsafe { g(std::ptr::null_mut(), 1, &mut v) };
-        assert_eq!(r, VK_SUCCESS);
-        assert_eq!(v, 0, "must overwrite the caller buffer with 0");
+        assert_eq!(unsafe { g_val(std::ptr::null_mut(), 1, &mut v) }, VK_ERROR_INITIALIZATION_FAILED);
+        assert_eq!(unsafe { g_val(std::ptr::null_mut(), 1, std::ptr::null_mut()) }, VK_ERROR_INITIALIZATION_FAILED);
 
-        // Null p_value must not crash.
-        let r = unsafe { g(std::ptr::null_mut(), 1, std::ptr::null_mut()) };
-        assert_eq!(r, VK_SUCCESS);
+        let f_wait = lookup(b"vkWaitSemaphores\0").unwrap();
+        let g_wait: unsafe extern "C" fn(VkDevice, *const c_void, u64) -> VkResult =
+            unsafe { std::mem::transmute(f_wait) };
+        assert_eq!(unsafe { g_wait(std::ptr::null_mut(), std::ptr::null(), u64::MAX) }, VK_ERROR_INITIALIZATION_FAILED);
 
-        // vkWaitSemaphores must return immediately regardless of
-        // the timeout we pass.
-        let f = lookup(b"vkWaitSemaphores\0").unwrap();
-        let g: unsafe extern "C" fn(VkDevice, *const c_void, u64) -> VkResult =
-            unsafe { std::mem::transmute(f) };
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: false,
+            ray_query: false,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: true,
+            shader_i64_f16: false,
+            devices: Vec::new(),
+        };
+        let pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu::backends::GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let phys: VkPhysicalDevice = (&pd as *const AtriumPhysicalDevice).cast_mut().cast();
+        let mut dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(unsafe { vkCreateDevice(phys, std::ptr::null(), std::ptr::null(), &mut dev) }, VK_SUCCESS);
+
+        use ash::vk;
+        let mut stci = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(0);
+        let sci = vk::SemaphoreCreateInfo::default().push_next(&mut stci);
+        let mut sem = 0u64;
+        assert_eq!(unsafe { vkCreateSemaphore(dev, (&sci as *const vk::SemaphoreCreateInfo).cast(), std::ptr::null(), &mut sem) }, VK_SUCCESS);
+        assert_eq!(unsafe { g_val(dev, sem, &mut v) }, VK_SUCCESS);
+        assert_eq!(v, 0, "initial counter value must be 0");
+
+        let wait_sems = [vk::Handle::from_raw(sem)];
+        let wait_vals = [1u64];
+        let wi = vk::SemaphoreWaitInfo::default()
+            .semaphores(&wait_sems)
+            .values(&wait_vals);
         let t0 = std::time::Instant::now();
-        let r = unsafe { g(std::ptr::null_mut(), std::ptr::null(), u64::MAX) };
-        assert_eq!(r, VK_SUCCESS);
-        assert!(t0.elapsed() < std::time::Duration::from_millis(50),
-            "stub must NOT actually wait the timeout");
+        assert_eq!(unsafe { g_wait(dev, (&wi as *const vk::SemaphoreWaitInfo).cast(), 0) }, VK_TIMEOUT);
+        assert!(t0.elapsed() < std::time::Duration::from_millis(50));
+
+        unsafe {
+            vkDestroySemaphore(dev, sem, std::ptr::null());
+            vkDestroyDevice(dev, std::ptr::null());
+        }
     }
 
     #[test]
@@ -15437,6 +16579,9 @@ mod tests {
             descriptor_indexing: false,
             gpu_queries: false,
             draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
             devices: Vec::new(),
         };
         let headless_pd = AtriumPhysicalDevice {
@@ -15469,6 +16614,9 @@ mod tests {
             descriptor_indexing: false,
             gpu_queries: false,
             draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
             devices: Vec::new(),
         };
         let present_pd = AtriumPhysicalDevice {
@@ -15513,6 +16661,9 @@ mod tests {
             descriptor_indexing: false,
             gpu_queries: false,
             draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
             devices: Vec::new(),
         };
         let present_pd = AtriumPhysicalDevice {
@@ -15537,6 +16688,9 @@ mod tests {
             descriptor_indexing: false,
             gpu_queries: false,
             draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
             devices: Vec::new(),
         };
         let headless_pd = AtriumPhysicalDevice {
@@ -15644,6 +16798,9 @@ mod tests {
             descriptor_indexing: false,
             gpu_queries: false,
             draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
             devices: Vec::new(),
         };
         let present_pd = AtriumPhysicalDevice {
@@ -15668,6 +16825,9 @@ mod tests {
             descriptor_indexing: false,
             gpu_queries: false,
             draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
             devices: Vec::new(),
         };
         let headless_pd = AtriumPhysicalDevice {
@@ -15715,6 +16875,9 @@ mod tests {
             descriptor_indexing: false,
             gpu_queries: false,
             draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
             devices: Vec::new(),
         };
         let amd_pd = AtriumPhysicalDevice {
@@ -15859,6 +17022,9 @@ mod tests {
             descriptor_indexing: false,
             gpu_queries: false,
             draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -16006,6 +17172,9 @@ mod tests {
             descriptor_indexing: false,
             gpu_queries: false,
             draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
             devices: Vec::new(),
         };
         let rdna4_pd = AtriumPhysicalDevice {
@@ -16090,6 +17259,9 @@ mod tests {
             descriptor_indexing: false,
             gpu_queries: false,
             draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
             devices: Vec::new(),
         };
         let compute_pd = AtriumPhysicalDevice {
@@ -16138,16 +17310,62 @@ mod tests {
                 std::str::from_utf8(&name[..name.len()-1]).unwrap());
         }
 
-        // Create returns distinct handles.
+        // Create rejects null inputs and returns distinct handles for valid calls.
         let f = lookup(b"vkCreateDescriptorUpdateTemplate\0").unwrap();
         let g: unsafe extern "C" fn(VkDevice, *const c_void, *const c_void, *mut u64) -> VkResult =
             unsafe { std::mem::transmute(f) };
         let mut t1: u64 = 0;
         let mut t2: u64 = 0;
-        unsafe { g(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), &mut t1); }
-        unsafe { g(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), &mut t2); }
+        assert_eq!(unsafe { g(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), &mut t1) }, VK_ERROR_INITIALIZATION_FAILED);
+
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: false,
+            ray_query: false,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
+            devices: Vec::new(),
+        };
+        let pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu::backends::GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let phys: VkPhysicalDevice = (&pd as *const AtriumPhysicalDevice).cast_mut().cast();
+        let mut dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(unsafe { vkCreateDevice(phys, std::ptr::null(), std::ptr::null(), &mut dev) }, VK_SUCCESS);
+
+        use ash::vk;
+        let entries = [vk::DescriptorUpdateTemplateEntry::default()
+            .dst_binding(0)
+            .descriptor_count(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .offset(0)
+            .stride(24)];
+        let dci = vk::DescriptorUpdateTemplateCreateInfo::default()
+            .descriptor_update_entries(&entries)
+            .template_type(vk::DescriptorUpdateTemplateType::DESCRIPTOR_SET);
+        assert_eq!(unsafe { g(dev, (&dci as *const vk::DescriptorUpdateTemplateCreateInfo).cast(), std::ptr::null(), &mut t1) }, VK_SUCCESS);
+        assert_eq!(unsafe { g(dev, (&dci as *const vk::DescriptorUpdateTemplateCreateInfo).cast(), std::ptr::null(), &mut t2) }, VK_SUCCESS);
         assert_ne!(t1, 0);
         assert_ne!(t1, t2, "successive Create returns distinct handles");
+        unsafe {
+            vkDestroyDescriptorUpdateTemplate(dev, t1, std::ptr::null());
+            vkDestroyDescriptorUpdateTemplate(dev, t2, std::ptr::null());
+            vkDestroyDevice(dev, std::ptr::null());
+        }
 
         // Cmd stubs accept null cmdbuf without panicking.
         let f = lookup(b"vkCmdPushDescriptorSet\0").unwrap();
@@ -16981,6 +18199,9 @@ mod tests {
             descriptor_indexing: false,
             gpu_queries: false,
             draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
             devices: Vec::new(),
         };
         let rt_pd = AtriumPhysicalDevice {
@@ -17158,6 +18379,9 @@ mod tests {
             descriptor_indexing: false,
             gpu_queries: false,
             draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -17629,6 +18853,9 @@ mod tests {
             descriptor_indexing: false,
             gpu_queries: false,
             draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -17723,6 +18950,9 @@ mod tests {
             descriptor_indexing: false,
             gpu_queries: false,
             draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
             devices: Vec::new(),
         };
         let uncap_pd = AtriumPhysicalDevice {
@@ -17825,6 +19055,9 @@ mod tests {
             descriptor_indexing: false,
             gpu_queries: false,
             draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
             devices: Vec::new(),
         };
         let cap_pd = AtriumPhysicalDevice {
@@ -18443,6 +19676,9 @@ mod tests {
             descriptor_indexing: (caps & HandshakeResponse::CAPS_DESCRIPTOR_INDEXING) != 0,
             gpu_queries: (caps & HandshakeResponse::CAPS_GPU_QUERIES) != 0,
             draw_indirect_count: (caps & HandshakeResponse::CAPS_DRAW_INDIRECT_COUNT) != 0,
+            msaa_4x: (caps & HandshakeResponse::CAPS_MSAA_4X) != 0,
+            timeline_semaphore: (caps & HandshakeResponse::CAPS_TIMELINE_SEMAPHORE) != 0,
+            shader_i64_f16: (caps & HandshakeResponse::CAPS_SHADER_I64_F16) != 0,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -18878,6 +20114,9 @@ mod tests {
             descriptor_indexing: false,
             gpu_queries: false,
             draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -19312,6 +20551,9 @@ mod tests {
             descriptor_indexing: (caps & HandshakeResponse::CAPS_DESCRIPTOR_INDEXING) != 0,
             gpu_queries: (caps & HandshakeResponse::CAPS_GPU_QUERIES) != 0,
             draw_indirect_count: (caps & HandshakeResponse::CAPS_DRAW_INDIRECT_COUNT) != 0,
+            msaa_4x: (caps & HandshakeResponse::CAPS_MSAA_4X) != 0,
+            timeline_semaphore: (caps & HandshakeResponse::CAPS_TIMELINE_SEMAPHORE) != 0,
+            shader_i64_f16: (caps & HandshakeResponse::CAPS_SHADER_I64_F16) != 0,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -19635,6 +20877,9 @@ mod tests {
             descriptor_indexing: (caps & HandshakeResponse::CAPS_DESCRIPTOR_INDEXING) != 0,
             gpu_queries: (caps & HandshakeResponse::CAPS_GPU_QUERIES) != 0,
             draw_indirect_count: (caps & HandshakeResponse::CAPS_DRAW_INDIRECT_COUNT) != 0,
+            msaa_4x: (caps & HandshakeResponse::CAPS_MSAA_4X) != 0,
+            timeline_semaphore: (caps & HandshakeResponse::CAPS_TIMELINE_SEMAPHORE) != 0,
+            shader_i64_f16: (caps & HandshakeResponse::CAPS_SHADER_I64_F16) != 0,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -19938,5 +21183,644 @@ mod tests {
         }
         drop(inst);
         server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn wave7_msaa_timeline_templates_i64_f16_and_unaligned_regressions() {
+        use aqueduct::Connection;
+        use aqueduct_gpu::backends::{BackendId, GpuVendor};
+        use aqueduct_gpu::frame::{FrameDecoder, ResolveImageCmd};
+        use aqueduct_gpu::ids::ResourceId;
+        use aqueduct_gpu::opcodes::FrameOp;
+        use aqueduct_gpu::payloads::{ClientKind, HandshakeResponse, ImageCreatePayload, ImageViewCreatePayload};
+        use aqueduct_gpu_client::GpuClient;
+        use aqueduct_gpu_host::{Backend, Session};
+        use ash::vk;
+        use std::os::unix::net::UnixStream;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        #[derive(Default)]
+        struct Wave7State {
+            created_images: Vec<ImageCreatePayload>,
+            submitted_frames: Vec<Vec<u8>>,
+        }
+
+        struct MockWave7Backend {
+            state: Arc<Mutex<Wave7State>>,
+        }
+
+        impl Backend for MockWave7Backend {
+            fn identity(&self) -> BackendId {
+                BackendId::new(GpuVendor::Amd, 0x4609)
+            }
+            fn caps(&self) -> u64 {
+                HandshakeResponse::CAPS_COMPUTE
+                    | HandshakeResponse::CAPS_CHECKED_COMPUTE
+                    | HandshakeResponse::CAPS_FULL_GRAPHICS
+                    | HandshakeResponse::CAPS_CHECKED_GRAPHICS
+                    | HandshakeResponse::CAPS_DESCRIPTOR_INDEXING
+                    | HandshakeResponse::CAPS_MSAA_4X
+                    | HandshakeResponse::CAPS_TIMELINE_SEMAPHORE
+                    | HandshakeResponse::CAPS_SHADER_I64_F16
+            }
+            fn max_frame_bytes(&self) -> u32 {
+                1024 * 1024
+            }
+            fn max_fences_inflight(&self) -> u32 {
+                16
+            }
+            fn allocate_memory(&self, _: u64, _: u8) -> [u8; 32] {
+                [0x7C; 32]
+            }
+            fn image_create_full(&self, id: ResourceId, req: &ImageCreatePayload) -> Result<(), String> {
+                let mut g = self.state.lock().unwrap();
+                let mut r = req.clone();
+                r.image_id = id;
+                g.created_images.push(r);
+                Ok(())
+            }
+            fn submit_frame(&self, _: ResourceId, _: u64, frame_buf: &[u8]) -> bool {
+                self.state.lock().unwrap().submitted_frames.push(frame_buf.to_vec());
+                true
+            }
+            fn image_view_create(&self, _: &ImageViewCreatePayload) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        fn alloc_4b<T>(val: &T) -> (Vec<u32>, *mut c_void) {
+            let words = std::mem::size_of::<T>().div_ceil(4) + 4;
+            let mut buf = vec![0u32; words];
+            let idx = if (buf.as_ptr() as usize) % 8 == 4 { 0 } else { 1 };
+            let ptr = unsafe { buf.as_mut_ptr().add(idx) };
+            assert_eq!((ptr as usize) % 8, 4);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (val as *const T).cast::<u8>(),
+                    ptr.cast::<u8>(),
+                    std::mem::size_of::<T>(),
+                );
+            }
+            (buf, ptr.cast())
+        }
+
+        // 1. Strict capability gating when Wave 7 caps are disabled.
+        let mut base_inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: false,
+            ray_query: false,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
+            devices: Vec::new(),
+        };
+        let base_pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut base_inst as *mut AtriumInstance,
+        };
+        let base_phys: VkPhysicalDevice = (&base_pd as *const AtriumPhysicalDevice).cast_mut().cast();
+        let mut ext_cnt = 0u32;
+        assert_eq!(unsafe { vkEnumerateDeviceExtensionProperties(base_phys, std::ptr::null(), &mut ext_cnt, std::ptr::null_mut()) }, VK_SUCCESS);
+        let mut exts = vec![VkExtensionProperties { extensionName: [0; 256], specVersion: 0 }; ext_cnt as usize];
+        assert_eq!(unsafe { vkEnumerateDeviceExtensionProperties(base_phys, std::ptr::null(), &mut ext_cnt, exts.as_mut_ptr()) }, VK_SUCCESS);
+        assert!(exts.iter().all(|e| unsafe { CStr::from_ptr(e.extensionName.as_ptr()) }.to_bytes() != b"VK_KHR_timeline_semaphore"));
+        let mut base_ifp = vk::ImageFormatProperties::default();
+        assert_eq!(
+            unsafe {
+                vkGetPhysicalDeviceImageFormatProperties(
+                    base_phys,
+                    vk::Format::R8G8B8A8_UNORM,
+                    vk::ImageType::TYPE_2D,
+                    vk::ImageTiling::OPTIMAL,
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                    vk::ImageCreateFlags::empty(),
+                    &mut base_ifp,
+                )
+            },
+            VK_SUCCESS
+        );
+        assert_eq!(base_ifp.sample_counts, vk::SampleCountFlags::TYPE_1);
+        let mut base_f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+        let base_dci = vk::DeviceCreateInfo::default().push_next(&mut base_f12);
+        let mut dummy_dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(unsafe { vkCreateDevice(base_phys, (&base_dci as *const vk::DeviceCreateInfo).cast(), std::ptr::null(), &mut dummy_dev) }, VK_ERROR_FEATURE_NOT_PRESENT);
+        let mut base_i64 = vk::PhysicalDeviceFeatures::default().shader_int64(true);
+        let base_dci2 = vk::DeviceCreateInfo::default().enabled_features(&mut base_i64);
+        assert_eq!(unsafe { vkCreateDevice(base_phys, (&base_dci2 as *const vk::DeviceCreateInfo).cast(), std::ptr::null(), &mut dummy_dev) }, VK_ERROR_FEATURE_NOT_PRESENT);
+
+        // 2. Full Wave 7 endpoint over UnixStream::pair.
+        let (a, b) = UnixStream::pair().unwrap();
+        let w7_state = Arc::new(Mutex::new(Wave7State::default()));
+        let backend = Arc::new(MockWave7Backend {
+            state: Arc::clone(&w7_state),
+        });
+        let server = thread::spawn(move || {
+            let conn = Connection::wrap(b).unwrap();
+            Session::new(conn, backend).run()
+        });
+        let mut client = GpuClient::new(Connection::wrap(a).unwrap());
+        let caps = client.handshake(ClientKind::VulkanIcd).unwrap().caps;
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: Some(std::sync::Mutex::new(client)),
+            checked_compute: true,
+            checked_graphics: true,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: false,
+            ray_query: false,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: true,
+            gpu_queries: false,
+            draw_indirect_count: false,
+            msaa_4x: (caps & HandshakeResponse::CAPS_MSAA_4X) != 0,
+            timeline_semaphore: (caps & HandshakeResponse::CAPS_TIMELINE_SEMAPHORE) != 0,
+            shader_i64_f16: (caps & HandshakeResponse::CAPS_SHADER_I64_F16) != 0,
+            devices: Vec::new(),
+        };
+        let pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let phys: VkPhysicalDevice = (&pd as *const AtriumPhysicalDevice).cast_mut().cast();
+
+        // Check advertised caps & properties2 & features2.
+        let mut w7_cnt = 0u32;
+        assert_eq!(unsafe { vkEnumerateDeviceExtensionProperties(phys, std::ptr::null(), &mut w7_cnt, std::ptr::null_mut()) }, VK_SUCCESS);
+        let mut w7_exts = vec![VkExtensionProperties { extensionName: [0; 256], specVersion: 0 }; w7_cnt as usize];
+        assert_eq!(unsafe { vkEnumerateDeviceExtensionProperties(phys, std::ptr::null(), &mut w7_cnt, w7_exts.as_mut_ptr()) }, VK_SUCCESS);
+        assert!(w7_exts.iter().any(|e| unsafe { CStr::from_ptr(e.extensionName.as_ptr()) }.to_bytes() == b"VK_KHR_timeline_semaphore" && e.specVersion == 2));
+
+        let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12);
+        unsafe { vkGetPhysicalDeviceFeatures2(phys, (&mut f2 as *mut vk::PhysicalDeviceFeatures2).cast()) };
+        assert_eq!(f2.features.shader_int64, vk::TRUE);
+        assert_eq!(f11.storage_buffer16_bit_access, vk::TRUE);
+        assert_eq!(f12.timeline_semaphore, vk::TRUE);
+        assert_eq!(f12.shader_buffer_int64_atomics, vk::TRUE);
+        assert_eq!(f12.shader_float16, vk::TRUE);
+
+        let mut p12 = vk::PhysicalDeviceVulkan12Properties::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p12);
+        unsafe { vkGetPhysicalDeviceProperties2(phys, (&mut p2 as *mut vk::PhysicalDeviceProperties2).cast()) };
+        assert!(p2.properties.limits.framebuffer_color_sample_counts.contains(vk::SampleCountFlags::TYPE_4));
+        assert!(p12.framebuffer_integer_color_sample_counts.contains(vk::SampleCountFlags::TYPE_4));
+
+        // Create device with unaligned 4-byte feature nodes + VK_KHR_timeline_semaphore.
+        let mut f_core = vk::PhysicalDeviceFeatures::default().shader_int64(true);
+        let mut req_f11 = vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
+        let req_f12 = vk::PhysicalDeviceVulkan12Features::default()
+            .timeline_semaphore(true)
+            .shader_buffer_int64_atomics(true)
+            .shader_float16(true);
+        let (_f12_buf, f12_ptr) = alloc_4b(&req_f12);
+        req_f11.p_next = f12_ptr;
+        let ts_ext = b"VK_KHR_timeline_semaphore\0".as_ptr().cast::<c_char>();
+        let mut dci = vk::DeviceCreateInfo::default()
+            .enabled_extension_names(std::slice::from_ref(&ts_ext))
+            .enabled_features(&mut f_core);
+        dci.p_next = (&mut req_f11 as *mut vk::PhysicalDeviceVulkan11Features).cast();
+        let mut dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(unsafe { vkCreateDevice(phys, (&dci as *const vk::DeviceCreateInfo).cast(), std::ptr::null(), &mut dev) }, VK_SUCCESS);
+
+        // 3. 4x MSAA image creation, SW_64KB_2D memory requirements, resolve & dynamic rendering auto-resolve.
+        let mem_ai = vk::MemoryAllocateInfo::default().allocation_size(256 * 1024);
+        let mut mem_msaa = 0u64;
+        let mut mem_dst = 0u64;
+        let mut mem_buf = 0u64;
+        assert_eq!(unsafe { vkAllocateMemory(dev, (&mem_ai as *const vk::MemoryAllocateInfo).cast(), std::ptr::null(), &mut mem_msaa) }, VK_SUCCESS);
+        assert_eq!(unsafe { vkAllocateMemory(dev, (&mem_ai as *const vk::MemoryAllocateInfo).cast(), std::ptr::null(), &mut mem_dst) }, VK_SUCCESS);
+        assert_eq!(unsafe { vkAllocateMemory(dev, (&mem_ai as *const vk::MemoryAllocateInfo).cast(), std::ptr::null(), &mut mem_buf) }, VK_SUCCESS);
+        let msaa_ci = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D { width: 64, height: 64, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_4)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC);
+        let mut msaa_img = 0u64;
+        assert_eq!(unsafe { vkCreateImage(dev, (&msaa_ci as *const vk::ImageCreateInfo).cast(), std::ptr::null(), &mut msaa_img) }, VK_SUCCESS);
+        let mut reqs = vk::MemoryRequirements::default();
+        unsafe { vkGetImageMemoryRequirements(dev, msaa_img, &mut reqs) };
+        assert_eq!((reqs.size, reqs.alignment), (65_536, 65_536));
+        assert_eq!(unsafe { vkBindImageMemory(dev, msaa_img, mem_msaa, 0) }, VK_SUCCESS);
+
+        let dst_ci = vk::ImageCreateInfo { samples: vk::SampleCountFlags::TYPE_1, ..msaa_ci };
+        let mut dst_img = 0u64;
+        assert_eq!(unsafe { vkCreateImage(dev, (&dst_ci as *const vk::ImageCreateInfo).cast(), std::ptr::null(), &mut dst_img) }, VK_SUCCESS);
+        assert_eq!(unsafe { vkBindImageMemory(dev, dst_img, mem_dst, 0) }, VK_SUCCESS);
+
+        // Reject multi-mip 4x MSAA & storage 4x MSAA.
+        let bad_msaa = vk::ImageCreateInfo { mip_levels: 2, ..msaa_ci };
+        let mut bad_img = 0u64;
+        assert_eq!(unsafe { vkCreateImage(dev, (&bad_msaa as *const vk::ImageCreateInfo).cast(), std::ptr::null(), &mut bad_img) }, VK_ERROR_FORMAT_NOT_SUPPORTED);
+
+        // Views for dynamic rendering auto-resolve.
+        let mut msaa_view = 0u64;
+        let mut dst_view = 0u64;
+        let subr = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .level_count(1)
+            .layer_count(1);
+        let mvci = vk::ImageViewCreateInfo::default()
+            .image(vk::Handle::from_raw(msaa_img))
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .subresource_range(subr);
+        let dvci = vk::ImageViewCreateInfo { image: vk::Handle::from_raw(dst_img), ..mvci };
+        assert_eq!(unsafe { vkCreateImageView(dev, (&mvci as *const vk::ImageViewCreateInfo).cast(), std::ptr::null(), &mut msaa_view) }, VK_SUCCESS);
+        assert_eq!(unsafe { vkCreateImageView(dev, (&dvci as *const vk::ImageViewCreateInfo).cast(), std::ptr::null(), &mut dst_view) }, VK_SUCCESS);
+
+        // Descriptor update templates (DESCRIPTOR_SET + PUSH_DESCRIPTORS_KHR) via unaligned p_data.
+        let buf_ci = vk::BufferCreateInfo::default().size(256).usage(vk::BufferUsageFlags::STORAGE_BUFFER);
+        let mut buf = 0u64;
+        assert_eq!(unsafe { vkCreateBuffer(dev, (&buf_ci as *const vk::BufferCreateInfo).cast(), std::ptr::null(), &mut buf) }, VK_SUCCESS);
+        assert_eq!(unsafe { vkBindBufferMemory(dev, buf, mem_buf, 0) }, VK_SUCCESS);
+
+        let mut dpool = 0u64;
+        let psize = [vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(4)];
+        let dpci = vk::DescriptorPoolCreateInfo::default().max_sets(2).pool_sizes(&psize);
+        assert_eq!(unsafe { vkCreateDescriptorPool(dev, (&dpci as *const vk::DescriptorPoolCreateInfo).cast(), std::ptr::null(), &mut dpool) }, VK_SUCCESS);
+        let mut dsl = 0u64;
+        let dslb = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
+        let dslci = vk::DescriptorSetLayoutCreateInfo::default().bindings(&dslb);
+        assert_eq!(unsafe { vkCreateDescriptorSetLayout(dev, (&dslci as *const vk::DescriptorSetLayoutCreateInfo).cast(), std::ptr::null(), &mut dsl) }, VK_SUCCESS);
+        let mut dset = 0u64;
+        let dsl_handles = [vk::Handle::from_raw(dsl)];
+        let dsai = vk::DescriptorSetAllocateInfo::default().descriptor_pool(vk::Handle::from_raw(dpool)).set_layouts(&dsl_handles);
+        assert_eq!(unsafe { vkAllocateDescriptorSets(dev, (&dsai as *const vk::DescriptorSetAllocateInfo).cast(), &mut dset) }, VK_SUCCESS);
+
+        let t_entries = [vk::DescriptorUpdateTemplateEntry::default()
+            .dst_binding(0)
+            .descriptor_count(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .offset(0)
+            .stride(24)];
+        let dt_ds = vk::DescriptorUpdateTemplateCreateInfo::default()
+            .descriptor_update_entries(&t_entries)
+            .template_type(vk::DescriptorUpdateTemplateType::DESCRIPTOR_SET)
+            .descriptor_set_layout(vk::Handle::from_raw(dsl));
+        let mut tmpl_ds = 0u64;
+        assert_eq!(unsafe { vkCreateDescriptorUpdateTemplate(dev, (&dt_ds as *const vk::DescriptorUpdateTemplateCreateInfo).cast(), std::ptr::null(), &mut tmpl_ds) }, VK_SUCCESS);
+        let dt_push = vk::DescriptorUpdateTemplateCreateInfo {
+            template_type: vk::DescriptorUpdateTemplateType::PUSH_DESCRIPTORS_KHR,
+            ..dt_ds
+        };
+        let mut tmpl_push = 0u64;
+        assert_eq!(unsafe { vkCreateDescriptorUpdateTemplate(dev, (&dt_push as *const vk::DescriptorUpdateTemplateCreateInfo).cast(), std::ptr::null(), &mut tmpl_push) }, VK_SUCCESS);
+
+        let dbi = vk::DescriptorBufferInfo::default().buffer(vk::Handle::from_raw(buf)).offset(0).range(128);
+        let (_dbi_buf, dbi_ptr) = alloc_4b(&dbi);
+        unsafe { vkUpdateDescriptorSetWithTemplate(dev, dset, tmpl_ds, dbi_ptr) };
+
+        // Record dynamic rendering auto-resolve + explicit resolve2 + push template into a cmdbuf.
+        let mut cpool = 0u64;
+        let cpci = vk::CommandPoolCreateInfo::default();
+        assert_eq!(unsafe { vkCreateCommandPool(dev, (&cpci as *const vk::CommandPoolCreateInfo).cast(), std::ptr::null(), &mut cpool) }, VK_SUCCESS);
+        let mut cb: VkCommandBuffer = std::ptr::null_mut();
+        let cbai = vk::CommandBufferAllocateInfo::default().command_pool(vk::Handle::from_raw(cpool)).command_buffer_count(1);
+        assert_eq!(unsafe { vkAllocateCommandBuffers(dev, (&cbai as *const vk::CommandBufferAllocateInfo).cast(), &mut cb) }, VK_SUCCESS);
+        assert_eq!(unsafe { vkBeginCommandBuffer(cb, std::ptr::null()) }, VK_SUCCESS);
+
+        unsafe { vkCmdPushDescriptorSetWithTemplate(cb, tmpl_push, 0, 0, dbi_ptr) };
+        let catt = vk::RenderingAttachmentInfo::default()
+            .image_view(vk::Handle::from_raw(msaa_view))
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .resolve_mode(vk::ResolveModeFlags::AVERAGE)
+            .resolve_image_view(vk::Handle::from_raw(dst_view))
+            .resolve_image_layout(vk::ImageLayout::GENERAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::DONT_CARE);
+        let ri = vk::RenderingInfo::default()
+            .render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: 64, height: 64 } })
+            .layer_count(1)
+            .color_attachments(std::slice::from_ref(&catt));
+        unsafe {
+            vkCmdBeginRendering(cb, (&ri as *const vk::RenderingInfo).cast());
+            vkCmdEndRendering(cb);
+        }
+        let reg2 = vk::ImageResolve2::default()
+            .src_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+            .dst_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+            .extent(vk::Extent3D { width: 32, height: 32, depth: 1 });
+        let rinfo2 = vk::ResolveImageInfo2::default()
+            .src_image(vk::Handle::from_raw(msaa_img))
+            .dst_image(vk::Handle::from_raw(dst_img))
+            .regions(std::slice::from_ref(&reg2));
+        unsafe { vkCmdResolveImage2(cb, (&rinfo2 as *const vk::ResolveImageInfo2).cast()) };
+        assert_eq!(unsafe { vkEndCommandBuffer(cb) }, VK_SUCCESS);
+
+        let rec = cmdbuf_recorded_bytes(cb);
+        let mut ops = Vec::new();
+        let mut dec = FrameDecoder::new(&rec);
+        while let Some((op, body)) = dec.next().unwrap() {
+            ops.push((op, body.to_vec()));
+        }
+        assert_eq!(ops[0].0, FrameOp::BindDescriptors);
+        assert_eq!(ops[1].0, FrameOp::BeginRenderPass);
+        assert_eq!(ops[2].0, FrameOp::EndRenderPass);
+        assert_eq!(ops[3].0, FrameOp::ResolveImage);
+        let auto_res = ResolveImageCmd::from_bytes(&ops[3].1).unwrap();
+        assert_eq!(auto_res.regions[0].width, 64);
+        let dev_ref = unsafe { &*(dev as *const AtriumDevice) };
+        let dst_img_id = dev_ref.images.lock().unwrap().get(&dst_img).unwrap().image_id.unwrap();
+        let dst_view_id = dev_ref.image_views.lock().unwrap().get(&dst_view).unwrap().view_id.unwrap();
+        assert_ne!(dst_view_id, dst_img_id);
+        assert_eq!(auto_res.dst_image_id, dst_view_id.raw());
+        assert_eq!(ops[4].0, FrameOp::ResolveImage);
+        let exp_res = ResolveImageCmd::from_bytes(&ops[4].1).unwrap();
+        assert_eq!(exp_res.regions[0].width, 32);
+
+        // 4. Real cross-thread timeline semaphores with vkQueueSubmit + vkQueueSubmit2.
+        let mut stci = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(0);
+        let sci = vk::SemaphoreCreateInfo::default().push_next(&mut stci);
+        let mut tsem = 0u64;
+        assert_eq!(unsafe { vkCreateSemaphore(dev, (&sci as *const vk::SemaphoreCreateInfo).cast(), std::ptr::null(), &mut tsem) }, VK_SUCCESS);
+
+        let mut q: VkQueue = std::ptr::null_mut();
+        unsafe { vkGetDeviceQueue(dev, 0, 0, &mut q) };
+
+        let dev_addr = dev as usize;
+        let q_addr = q as usize;
+        let cb_addr = cb as usize;
+        let waiter = thread::spawn(move || {
+            let d = dev_addr as VkDevice;
+            let q = q_addr as VkQueue;
+            let cbh_vk: vk::CommandBuffer = vk::Handle::from_raw(cb_addr as u64);
+            let sems = [vk::Handle::from_raw(tsem)];
+            let wait_1 = [1u64];
+            let sig_2 = [2u64];
+            let mut tssi = vk::TimelineSemaphoreSubmitInfo::default()
+                .wait_semaphore_values(&wait_1)
+                .signal_semaphore_values(&sig_2);
+            let si = vk::SubmitInfo::default()
+                .wait_semaphores(&sems)
+                .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS])
+                .command_buffers(std::slice::from_ref(&cbh_vk))
+                .signal_semaphores(&sems)
+                .push_next(&mut tssi);
+            assert_eq!(unsafe { vkQueueSubmit(q, 1, (&si as *const vk::SubmitInfo).cast(), std::ptr::null_mut()) }, VK_SUCCESS);
+            let wi2 = vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&sig_2);
+            assert_eq!(unsafe { vkWaitSemaphores(d, (&wi2 as *const vk::SemaphoreWaitInfo).cast(), 2_000_000_000) }, VK_SUCCESS);
+        });
+
+        thread::sleep(std::time::Duration::from_millis(15));
+        let sig1 = vk::SemaphoreSignalInfo::default().semaphore(vk::Handle::from_raw(tsem)).value(1);
+        assert_eq!(unsafe { vkSignalSemaphore(dev, (&sig1 as *const vk::SemaphoreSignalInfo).cast()) }, VK_SUCCESS);
+        waiter.join().unwrap();
+
+        let w2 = [vk::SemaphoreSubmitInfo::default().semaphore(vk::Handle::from_raw(tsem)).value(2)];
+        let s3 = [vk::SemaphoreSubmitInfo::default().semaphore(vk::Handle::from_raw(tsem)).value(3)];
+        let cb_s = [vk::CommandBufferSubmitInfo::default().command_buffer(vk::Handle::from_raw(cb as u64))];
+        let si2 = vk::SubmitInfo2::default()
+            .wait_semaphore_infos(&w2)
+            .command_buffer_infos(&cb_s)
+            .signal_semaphore_infos(&s3);
+        assert_eq!(unsafe { vkQueueSubmit2(q, 1, (&si2 as *const vk::SubmitInfo2).cast(), std::ptr::null_mut()) }, VK_SUCCESS);
+        let mut cur_val = 0u64;
+        assert_eq!(unsafe { vkGetSemaphoreCounterValue(dev, tsem, &mut cur_val) }, VK_SUCCESS);
+        assert_eq!(cur_val, 3);
+
+        assert_eq!(w7_state.lock().unwrap().created_images[0].samples, 4);
+        assert_eq!(w7_state.lock().unwrap().submitted_frames.len(), 2);
+
+        unsafe {
+            vkDestroySemaphore(dev, tsem, std::ptr::null());
+            vkDestroyDescriptorUpdateTemplate(dev, tmpl_ds, std::ptr::null());
+            vkDestroyDescriptorUpdateTemplate(dev, tmpl_push, std::ptr::null());
+            vkFreeCommandBuffers(dev, cpool, 1, &cb);
+            vkDestroyCommandPool(dev, cpool, std::ptr::null());
+            vkDestroyDescriptorPool(dev, dpool, std::ptr::null());
+            vkDestroyDescriptorSetLayout(dev, dsl, std::ptr::null());
+            vkDestroyImageView(dev, msaa_view, std::ptr::null());
+            vkDestroyImageView(dev, dst_view, std::ptr::null());
+            vkDestroyImage(dev, msaa_img, std::ptr::null());
+            vkDestroyImage(dev, dst_img, std::ptr::null());
+            vkDestroyBuffer(dev, buf, std::ptr::null());
+            vkFreeMemory(dev, mem_msaa, std::ptr::null());
+            vkFreeMemory(dev, mem_dst, std::ptr::null());
+            vkFreeMemory(dev, mem_buf, std::ptr::null());
+            vkDestroyDevice(dev, std::ptr::null());
+        }
+        drop(inst);
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn wave7_timeline_wait_any_non_monotonic_signal_and_concurrent_handles() {
+        use aqueduct_gpu::backends::GpuVendor;
+        use ash::vk;
+        use std::collections::HashSet;
+        use std::thread;
+
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: false,
+            ray_query: false,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: true,
+            gpu_queries: false,
+            draw_indirect_count: false,
+            msaa_4x: true,
+            timeline_semaphore: true,
+            shader_i64_f16: true,
+            devices: Vec::new(),
+        };
+        let pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let phys: VkPhysicalDevice = (&pd as *const AtriumPhysicalDevice).cast_mut().cast();
+        let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+        let ts_ext = b"VK_KHR_timeline_semaphore\0".as_ptr().cast::<c_char>();
+        let dci = vk::DeviceCreateInfo::default()
+            .enabled_extension_names(std::slice::from_ref(&ts_ext))
+            .push_next(&mut f12);
+        let mut dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, (&dci as *const vk::DeviceCreateInfo).cast(), std::ptr::null(), &mut dev) },
+            VK_SUCCESS
+        );
+
+        // 1. VK_SEMAPHORE_WAIT_ANY_BIT with targets[1] signaled from another thread:
+        //    must return VK_TIMEOUT for timeout=0, and wake immediately without
+        //    self-deadlock when semaphore #2 is signaled.
+        let mut stci = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(0);
+        let sci = vk::SemaphoreCreateInfo::default().push_next(&mut stci);
+        let mut sem1 = 0u64;
+        let mut sem2 = 0u64;
+        assert_eq!(unsafe { vkCreateSemaphore(dev, (&sci as *const vk::SemaphoreCreateInfo).cast(), std::ptr::null(), &mut sem1) }, VK_SUCCESS);
+        assert_eq!(unsafe { vkCreateSemaphore(dev, (&sci as *const vk::SemaphoreCreateInfo).cast(), std::ptr::null(), &mut sem2) }, VK_SUCCESS);
+
+        let sems = [vk::Handle::from_raw(sem1), vk::Handle::from_raw(sem2)];
+        let vals = [1u64, 1u64];
+        let wi_any = vk::SemaphoreWaitInfo::default()
+            .flags(vk::SemaphoreWaitFlags::ANY)
+            .semaphores(&sems)
+            .values(&vals);
+        assert_eq!(
+            unsafe { vkWaitSemaphores(dev, (&wi_any as *const vk::SemaphoreWaitInfo).cast(), 0) },
+            VK_TIMEOUT
+        );
+
+        let dev_addr = dev as usize;
+        let signaler = thread::spawn(move || {
+            thread::sleep(std::time::Duration::from_millis(15));
+            let d = dev_addr as VkDevice;
+            let si = vk::SemaphoreSignalInfo::default()
+                .semaphore(vk::Handle::from_raw(sem2))
+                .value(1);
+            assert_eq!(
+                unsafe { vkSignalSemaphore(d, (&si as *const vk::SemaphoreSignalInfo).cast()) },
+                VK_SUCCESS
+            );
+        });
+
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            unsafe { vkWaitSemaphores(dev, (&wi_any as *const vk::SemaphoreWaitInfo).cast(), 2_000_000_000) },
+            VK_SUCCESS
+        );
+        assert!(t0.elapsed() < std::time::Duration::from_secs(1));
+        signaler.join().unwrap();
+
+        let mut v1 = 99u64;
+        let mut v2 = 99u64;
+        assert_eq!(unsafe { vkGetSemaphoreCounterValue(dev, sem1, &mut v1) }, VK_SUCCESS);
+        assert_eq!(unsafe { vkGetSemaphoreCounterValue(dev, sem2, &mut v2) }, VK_SUCCESS);
+        assert_eq!((v1, v2), (0, 1));
+
+        // 2. Non-monotonic vkSignalSemaphore (value <= current) must be rejected
+        //    without corrupting the semaphore counter.
+        let sig_same = vk::SemaphoreSignalInfo::default()
+            .semaphore(vk::Handle::from_raw(sem2))
+            .value(1);
+        assert_ne!(
+            unsafe { vkSignalSemaphore(dev, (&sig_same as *const vk::SemaphoreSignalInfo).cast()) },
+            VK_SUCCESS
+        );
+        let sig_lower = vk::SemaphoreSignalInfo::default()
+            .semaphore(vk::Handle::from_raw(sem2))
+            .value(0);
+        assert_ne!(
+            unsafe { vkSignalSemaphore(dev, (&sig_lower as *const vk::SemaphoreSignalInfo).cast()) },
+            VK_SUCCESS
+        );
+        let mut v2_after = 99u64;
+        assert_eq!(unsafe { vkGetSemaphoreCounterValue(dev, sem2, &mut v2_after) }, VK_SUCCESS);
+        assert_eq!(v2_after, 1);
+        let sig_higher = vk::SemaphoreSignalInfo::default()
+            .semaphore(vk::Handle::from_raw(sem2))
+            .value(2);
+        assert_eq!(
+            unsafe { vkSignalSemaphore(dev, (&sig_higher as *const vk::SemaphoreSignalInfo).cast()) },
+            VK_SUCCESS
+        );
+        assert_eq!(unsafe { vkGetSemaphoreCounterValue(dev, sem2, &mut v2_after) }, VK_SUCCESS);
+        assert_eq!(v2_after, 2);
+
+        // 3. Concurrent handle creation across threads must produce unique handles
+        //    and preserve every entry in the device maps.
+        let mut dsl = 0u64;
+        let dslb = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)];
+        let dslci = vk::DescriptorSetLayoutCreateInfo::default().bindings(&dslb);
+        assert_eq!(
+            unsafe { vkCreateDescriptorSetLayout(dev, (&dslci as *const vk::DescriptorSetLayoutCreateInfo).cast(), std::ptr::null(), &mut dsl) },
+            VK_SUCCESS
+        );
+
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 32;
+        let mut workers = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            workers.push(thread::spawn(move || {
+                let d = dev_addr as VkDevice;
+                let mut created_sems = Vec::with_capacity(PER_THREAD);
+                let mut created_tmpls = Vec::with_capacity(PER_THREAD);
+                let mut created_fences = Vec::with_capacity(PER_THREAD);
+                let t_entries = [vk::DescriptorUpdateTemplateEntry::default()
+                    .dst_binding(0)
+                    .descriptor_count(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .offset(0)
+                    .stride(24)];
+                let dtci = vk::DescriptorUpdateTemplateCreateInfo::default()
+                    .descriptor_update_entries(&t_entries)
+                    .template_type(vk::DescriptorUpdateTemplateType::DESCRIPTOR_SET)
+                    .descriptor_set_layout(vk::Handle::from_raw(dsl));
+                let sci_bin = vk::SemaphoreCreateInfo::default();
+                let fci = vk::FenceCreateInfo::default();
+                for _ in 0..PER_THREAD {
+                    let mut sh = 0u64;
+                    assert_eq!(unsafe { vkCreateSemaphore(d, (&sci_bin as *const vk::SemaphoreCreateInfo).cast(), std::ptr::null(), &mut sh) }, VK_SUCCESS);
+                    created_sems.push(sh);
+                    let mut th = 0u64;
+                    assert_eq!(unsafe { vkCreateDescriptorUpdateTemplate(d, (&dtci as *const vk::DescriptorUpdateTemplateCreateInfo).cast(), std::ptr::null(), &mut th) }, VK_SUCCESS);
+                    created_tmpls.push(th);
+                    let mut fh = 0u64;
+                    assert_eq!(unsafe { vkCreateFence(d, (&fci as *const vk::FenceCreateInfo).cast(), std::ptr::null(), &mut fh) }, VK_SUCCESS);
+                    created_fences.push(fh);
+                }
+                (created_sems, created_tmpls, created_fences)
+            }));
+        }
+
+        let mut all_sems = HashSet::new();
+        let mut all_tmpls = HashSet::new();
+        let mut all_fences = HashSet::new();
+        for w in workers {
+            let (s, t, f) = w.join().unwrap();
+            for h in s { assert!(all_sems.insert(h), "duplicate semaphore handle {h}"); }
+            for h in t { assert!(all_tmpls.insert(h), "duplicate template handle {h}"); }
+            for h in f { assert!(all_fences.insert(h), "duplicate fence handle {h}"); }
+        }
+        assert_eq!(all_sems.len(), THREADS * PER_THREAD);
+        assert_eq!(all_tmpls.len(), THREADS * PER_THREAD);
+        assert_eq!(all_fences.len(), THREADS * PER_THREAD);
+
+        unsafe {
+            for h in all_sems { vkDestroySemaphore(dev, h, std::ptr::null()); }
+            for h in all_tmpls { vkDestroyDescriptorUpdateTemplate(dev, h, std::ptr::null()); }
+            for h in all_fences { vkDestroyFence(dev, h, std::ptr::null()); }
+            vkDestroyDescriptorSetLayout(dev, dsl, std::ptr::null());
+            vkDestroySemaphore(dev, sem1, std::ptr::null());
+            vkDestroySemaphore(dev, sem2, std::ptr::null());
+            vkDestroyDevice(dev, std::ptr::null());
+        }
     }
 }

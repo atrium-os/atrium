@@ -82,6 +82,7 @@ struct Builder<'a> {
     vals: HashMap<spv::ValueId, Val>,
     prelude: Region,
     consts: HashMap<(u32, Ty), ValueId>,
+    consts64: HashMap<u64, ValueId>,
     /// Phi demotion: stores each predecessor performs before its terminator.
     pred_stores: HashMap<B, Vec<(u32, spv::ValueId)>>,
     /// Phi result → its private variable.
@@ -152,6 +153,8 @@ fn map_ty(t: &spv::Type) -> Result<Ty, BuildError> {
     Ok(match t {
         T::Bool => Ty::BOOL,
         T::I32 | T::U32 => Ty::I32,
+        T::I64 | T::U64 => Ty::I64,
+        T::F16 => Ty::F16,
         T::F32 => Ty::F32,
         T::Vec2(x) => Ty::V(e(x)?, 2),
         T::Vec3(x) => Ty::V(e(x)?, 3),
@@ -335,6 +338,16 @@ impl<'a> Builder<'a> {
         let v = self.out.new_value(ty);
         self.prelude.push(Node::Inst(Inst { result: Some(v), op: Op::Const(bits) }));
         self.consts.insert((bits, ty), v);
+        v
+    }
+
+    fn konst64(&mut self, bits: u64) -> ValueId {
+        if let Some(v) = self.consts64.get(&bits) {
+            return *v;
+        }
+        let v = self.out.new_value(Ty::I64);
+        self.prelude.push(Node::Inst(Inst { result: Some(v), op: Op::ConstI64(bits) }));
+        self.consts64.insert(bits, v);
         v
     }
 
@@ -556,22 +569,29 @@ impl<'a> Builder<'a> {
         let out: Val = match &inst.op {
             S::ConstInt { value, kind } => {
                 if matches!(kind, spv::IntKind::I64 | spv::IntKind::U64) {
-                    return unsup("64-bit integer constant");
+                    Val::V(self.konst64(*value as u64))
+                } else {
+                    let t = rt()?;
+                    let bits = if t == Ty::BOOL { (*value != 0) as u32 } else { *value as u32 };
+                    Val::V(self.konst(bits, t))
                 }
-                let t = rt()?;
-                let bits = if t == Ty::BOOL { (*value != 0) as u32 } else { *value as u32 };
-                Val::V(self.konst(bits, t))
             }
-            S::ConstFloat { value, kind } => {
-                if *kind != spv::FloatKind::F32 {
-                    return unsup("f64 constant");
+            S::ConstFloat { value, kind } => match kind {
+                spv::FloatKind::F16 => {
+                    let bits = crate::interp::f32_to_f16_bits(*value as f32) as u32;
+                    Val::V(self.konst(bits, Ty::F16))
                 }
-                Val::V(self.konst((*value as f32).to_bits(), Ty::F32))
-            }
+                spv::FloatKind::F32 => Val::V(self.konst((*value as f32).to_bits(), Ty::F32)),
+                spv::FloatKind::F64 => return unsup("f64 constant"),
+            },
             S::ConstNull => {
                 let t = rt()?;
-                let z = self.konst(0, Ty::S(t.scalar()));
-                if t.comps() == 1 { Val::V(z) } else { Val::V(self.emit(r, t, Op::Construct(vec![z; t.comps()]))) }
+                if t == Ty::I64 {
+                    Val::V(self.konst64(0))
+                } else {
+                    let z = self.konst(0, Ty::S(t.scalar()));
+                    if t.comps() == 1 { Val::V(z) } else { Val::V(self.emit(r, t, Op::Construct(vec![z; t.comps()]))) }
+                }
             }
             S::ConstVec(elems) => {
                 let t = rt()?;
@@ -796,16 +816,37 @@ impl<'a> Builder<'a> {
                 Val::V(self.map_n(r, rt()?, &[a], &|x| Op::Conv(o, x[0])))
             }
             S::SConvert(a, k) | S::UConvert(a, k) => {
-                if matches!(k, spv::IntKind::I64 | spv::IntKind::U64) {
-                    return unsup("64-bit integer conversion");
+                let x = self.val(a)?;
+                let src_ty = self.out.ty(x);
+                let dst_ty = rt()?;
+                if src_ty == dst_ty {
+                    Val::V(x)
+                } else if src_ty == Ty::I32 && dst_ty == Ty::I64 {
+                    let op = if matches!(&inst.op, S::SConvert(..)) {
+                        ConvOp::I32ToI64S
+                    } else {
+                        ConvOp::I32ToI64U
+                    };
+                    Val::V(self.emit(r, Ty::I64, Op::Conv(op, x)))
+                } else if src_ty == Ty::I64 && dst_ty == Ty::I32 {
+                    Val::V(self.emit(r, Ty::I32, Op::Conv(ConvOp::I64ToI32, x)))
+                } else {
+                    return unsup(format!("integer conversion {src_ty} -> {dst_ty} ({k:?})"));
                 }
-                Val::V(self.val(a)?)
             }
             S::FConvert(a, k) => {
-                if *k != spv::FloatKind::F32 {
-                    return unsup("f64 conversion");
+                let x = self.val(a)?;
+                let src_ty = self.out.ty(x);
+                let dst_ty = rt()?;
+                if src_ty == dst_ty {
+                    Val::V(x)
+                } else if src_ty == Ty::F16 && dst_ty == Ty::F32 {
+                    Val::V(self.emit(r, Ty::F32, Op::Conv(ConvOp::F16ToF32, x)))
+                } else if src_ty == Ty::F32 && dst_ty == Ty::F16 {
+                    Val::V(self.emit(r, Ty::F16, Op::Conv(ConvOp::F32ToF16, x)))
+                } else {
+                    return unsup(format!("float conversion {src_ty} -> {dst_ty} ({k:?})"));
                 }
-                Val::V(self.val(a)?)
             }
             S::Bitcast(a, _) => {
                 let a = self.val(a)?;
@@ -973,13 +1014,15 @@ impl<'a> Builder<'a> {
                 };
                 let (s, off) = self.ptr(ptr)?;
                 let v = self.val(value)?;
-                Val::V(self.emit(r, Ty::I32, Op::Atomic(o, s, off, v)))
+                let t = rt()?;
+                Val::V(self.emit(r, t, Op::Atomic(o, s, off, v)))
             }
             S::AtomicCompareExchange { ptr, expected, desired } => {
                 let (s, off) = self.ptr(ptr)?;
                 let exp = self.val(expected)?;
                 let des = self.val(desired)?;
-                Val::V(self.emit(r, Ty::I32, Op::AtomicCompareExchange(s, off, exp, des)))
+                let t = rt()?;
+                Val::V(self.emit(r, t, Op::AtomicCompareExchange(s, off, exp, des)))
             }
             S::LoadIndexed { set, binding, array_index, non_uniform, offset } => {
                 let idx = self.val(array_index)?;
@@ -1042,7 +1085,8 @@ impl<'a> Builder<'a> {
                 let idx = self.val(array_index)?;
                 let off = self.val(offset)?;
                 let v = self.val(value)?;
-                Val::V(self.emit(r, Ty::I32, Op::AtomicIndexed {
+                let t = rt()?;
+                Val::V(self.emit(r, t, Op::AtomicIndexed {
                     op: ao,
                     set: *set,
                     binding: *binding,
@@ -1057,7 +1101,8 @@ impl<'a> Builder<'a> {
                 let off = self.val(offset)?;
                 let exp = self.val(expected)?;
                 let des = self.val(desired)?;
-                Val::V(self.emit(r, Ty::I32, Op::AtomicCompareExchangeIndexed {
+                let t = rt()?;
+                Val::V(self.emit(r, t, Op::AtomicCompareExchangeIndexed {
                     set: *set,
                     binding: *binding,
                     array_index: idx,
@@ -1225,22 +1270,33 @@ impl<'a> Builder<'a> {
                     Val::V(self.emit(r, rt()?, Op::ImageSampleDref { image, sampler, coord: c, dref: d, lod: Some(l), dim }))
                 }
             }
-            S::ImageRead { image, coord } | S::ImageFetch { image, coord, lod: None } => {
+            S::ImageRead { image, coord } => {
                 let c = self.val(coord)?;
                 match self.image_source(image)? {
-                    DescriptorSource::Scalar(s, b) => Val::V(self.emit(r, rt()?, Op::ImageLoad { image: (s, b), coord: c, lod: None })),
+                    DescriptorSource::Scalar(s, b) => Val::V(self.emit(r, rt()?, Op::ImageLoad { image: (s, b), coord: c, lod: None, sample: None })),
                     DescriptorSource::Array { set, binding, index, non_uniform } => {
-                        Val::V(self.emit(r, rt()?, Op::ImageLoadIndexed { set, binding, array_index: index, non_uniform, coord: c, lod: None }))
+                        Val::V(self.emit(r, rt()?, Op::ImageLoadIndexed { set, binding, array_index: index, non_uniform, coord: c, lod: None, sample: None }))
                     }
                 }
             }
-            S::ImageReadLod { image, coord, lod } | S::ImageFetch { image, coord, lod: Some(lod) } => {
+            S::ImageReadLod { image, coord, lod } => {
                 let c = self.val(coord)?;
                 let l = self.val(lod)?;
                 match self.image_source(image)? {
-                    DescriptorSource::Scalar(s, b) => Val::V(self.emit(r, rt()?, Op::ImageLoad { image: (s, b), coord: c, lod: Some(l) })),
+                    DescriptorSource::Scalar(s, b) => Val::V(self.emit(r, rt()?, Op::ImageLoad { image: (s, b), coord: c, lod: Some(l), sample: None })),
                     DescriptorSource::Array { set, binding, index, non_uniform } => {
-                        Val::V(self.emit(r, rt()?, Op::ImageLoadIndexed { set, binding, array_index: index, non_uniform, coord: c, lod: Some(l) }))
+                        Val::V(self.emit(r, rt()?, Op::ImageLoadIndexed { set, binding, array_index: index, non_uniform, coord: c, lod: Some(l), sample: None }))
+                    }
+                }
+            }
+            S::ImageFetch { image, coord, lod, sample } => {
+                let c = self.val(coord)?;
+                let l = lod.as_ref().map(|v| self.val(v)).transpose()?;
+                let samp = sample.as_ref().map(|v| self.val(v)).transpose()?;
+                match self.image_source(image)? {
+                    DescriptorSource::Scalar(s, b) => Val::V(self.emit(r, rt()?, Op::ImageLoad { image: (s, b), coord: c, lod: l, sample: samp })),
+                    DescriptorSource::Array { set, binding, index, non_uniform } => {
+                        Val::V(self.emit(r, rt()?, Op::ImageLoadIndexed { set, binding, array_index: index, non_uniform, coord: c, lod: l, sample: samp }))
                     }
                 }
             }
@@ -1722,6 +1778,7 @@ pub fn build(m: &spv::Module, entry: usize) -> Result<Function, BuildError> {
         vals: HashMap::new(),
         prelude: vec![],
         consts: HashMap::new(),
+        consts64: HashMap::new(),
         pred_stores: HashMap::new(),
         phi_var: HashMap::new(),
         escape: HashMap::new(),

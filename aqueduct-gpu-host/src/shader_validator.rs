@@ -71,6 +71,9 @@ mod op {
     pub const OP_MEMORY_MODEL:         u16 = 14;
     pub const OP_ENTRY_POINT:          u16 = 15;
     pub const OP_EXECUTION_MODE:       u16 = 16;
+    pub const OP_TYPE_INT:             u16 = 21;
+    pub const OP_TYPE_FLOAT:           u16 = 22;
+    pub const OP_TYPE_IMAGE:           u16 = 25;
     pub const OP_TYPE_POINTER:         u16 = 32;
     pub const OP_TYPE_FORWARD_POINTER: u16 = 39;
     pub const OP_LOOP_MERGE:           u16 = 246;
@@ -209,6 +212,11 @@ pub struct ValidatorOptions {
     /// `DescriptorIndexing`, `ShaderNonUniform`, `RuntimeDescriptorArray`,
     /// and `*ArrayNonUniformIndexing` / `*ArrayDynamicIndexing` capabilities).
     pub allow_descriptor_indexing: bool,
+    /// Permit 64-bit integer and 16-bit float capabilities (`Int64`,
+    /// `Int64Atomics`, `Float16`, `StorageBuffer16BitAccess`).
+    pub allow_shader_i64_f16: bool,
+    /// Permit multisampled `OpTypeImage` (`MS = 1`) and `OpImageFetch` (`Sample`).
+    pub allow_msaa_4x: bool,
 }
 
 
@@ -367,6 +375,22 @@ pub enum ValidatorError {
         /// Maximum total invocations allowed.
         max_invocations: u32,
     },
+    /// `OpTypeImage` declared multisampling (`MS >= 1`) when disallowed or unsupported.
+    ForbiddenImageMsaa {
+        /// `MS` operand value from `OpTypeImage`.
+        ms: u32,
+        /// Human-readable reason.
+        why: &'static str,
+    },
+    /// `OpTypeInt` or `OpTypeFloat` declared a gated bit width when disallowed.
+    ForbiddenScalarType {
+        /// SPIR-V opcode (`21` = `OpTypeInt`, `22` = `OpTypeFloat`).
+        opcode: u16,
+        /// Declared bit width.
+        width: u32,
+        /// Human-readable reason.
+        why: &'static str,
+    },
 }
 
 impl fmt::Display for ValidatorError {
@@ -429,6 +453,10 @@ impl fmt::Display for ValidatorError {
                 write!(f, "workgroup LocalSize ({x}, {y}, {z}) invalid or exceeds limit \
                           (max ({MAX_WORKGROUP_SIZE_X}, {MAX_WORKGROUP_SIZE_Y}, {MAX_WORKGROUP_SIZE_Z}), \
                           invocations <= {max_invocations})"),
+            ValidatorError::ForbiddenImageMsaa { ms, why } =>
+                write!(f, "forbidden OpTypeImage MS={ms}: {why}"),
+            ValidatorError::ForbiddenScalarType { opcode, width, why } =>
+                write!(f, "forbidden SPIR-V scalar type opcode={opcode} width={width}: {why}"),
         }
     }
 }
@@ -540,6 +568,14 @@ fn is_allowed_capability(cap: u32, opts: &ValidatorOptions) -> bool {
     {
         return true;
     }
+    if opts.allow_shader_i64_f16
+        && (cap == C::Int64 as u32
+            || cap == C::Int64Atomics as u32
+            || cap == C::Float16 as u32
+            || cap == C::StorageBuffer16BitAccess as u32)
+    {
+        return true;
+    }
     false
 }
 
@@ -590,8 +626,7 @@ pub fn validate_spirv_with_rt_pipeline(
         &ValidatorOptions {
             allow_rt_pipeline,
             allow_ray_query: allow_rt_pipeline,
-            allow_bda: false,
-            allow_descriptor_indexing: false,
+            ..ValidatorOptions::default()
         },
     )
 }
@@ -789,6 +824,53 @@ pub fn validate_spirv_with_options(
                             max_invocations: MAX_WORKGROUP_INVOCATIONS,
                         });
                     }
+                }
+            }
+            op::OP_TYPE_INT => {
+                // OpTypeInt layout: result_id, width, signedness (4 words).
+                if word_count < 4 {
+                    return Err(ValidatorError::Truncated { word_offset: idx });
+                }
+                let width = words[idx + 2];
+                if width == 64 && !opts.allow_shader_i64_f16 {
+                    return Err(ValidatorError::ForbiddenScalarType {
+                        opcode: op::OP_TYPE_INT,
+                        width,
+                        why: "64-bit OpTypeInt requires CAPS_SHADER_I64_F16",
+                    });
+                }
+            }
+            op::OP_TYPE_FLOAT => {
+                // OpTypeFloat layout: result_id, width, [fp_encoding] (>= 3 words).
+                if word_count < 3 {
+                    return Err(ValidatorError::Truncated { word_offset: idx });
+                }
+                let width = words[idx + 2];
+                if width == 16 && !opts.allow_shader_i64_f16 {
+                    return Err(ValidatorError::ForbiddenScalarType {
+                        opcode: op::OP_TYPE_FLOAT,
+                        width,
+                        why: "16-bit OpTypeFloat requires CAPS_SHADER_I64_F16",
+                    });
+                }
+            }
+            op::OP_TYPE_IMAGE => {
+                // OpTypeImage layout: result_id, sampled_type, dim, depth, arrayed, ms, sampled, format, [access].
+                if word_count < 9 {
+                    return Err(ValidatorError::Truncated { word_offset: idx });
+                }
+                let ms = words[idx + 6];
+                if ms == 1 && !opts.allow_msaa_4x {
+                    return Err(ValidatorError::ForbiddenImageMsaa {
+                        ms,
+                        why: "multisampled OpTypeImage requires CAPS_MSAA_4X",
+                    });
+                }
+                if ms > 1 {
+                    return Err(ValidatorError::ForbiddenImageMsaa {
+                        ms,
+                        why: "unsupported OpTypeImage MS operand > 1",
+                    });
                 }
             }
             op::OP_TYPE_POINTER => {
@@ -1761,6 +1843,78 @@ mod tests {
         push_inst(&mut m, 15, &[5313, 1, 0x6e69_616d, 0]); // OpEntryPoint RayGenerationKHR %1 "main"
         assert!(validate_spirv(&m).is_err());
         validate_spirv_with_rt_pipeline(&m, true).expect("RT pipeline allowed when capability set");
+    }
+
+    #[test]
+    fn gates_i64_f16_and_msaa_image_when_negotiated() {
+        use rspirv::spirv::Capability as C;
+        for cap in [
+            C::Int64 as u32,
+            C::Int64Atomics as u32,
+            C::Float16 as u32,
+            C::StorageBuffer16BitAccess as u32,
+        ] {
+            let m = header_with_capability(cap);
+            assert!(
+                matches!(validate_spirv(&m), Err(ValidatorError::ForbiddenCapability { capability, .. }) if capability == cap),
+                "capability {cap} must be rejected without allow_shader_i64_f16"
+            );
+            validate_spirv_with_options(
+                &m,
+                &ValidatorOptions { allow_shader_i64_f16: true, ..Default::default() },
+            )
+            .expect("i64/f16 capability allowed when allow_shader_i64_f16 is true");
+        }
+
+        // OpTypeInt(64) / OpTypeFloat(16) without OpCapability Int64 / Float16
+        // must still be rejected unless allow_shader_i64_f16 is enabled.
+        let mut m_i64 = minimal_header(0x0001_0300);
+        push_inst(&mut m_i64, op::OP_TYPE_INT, &[2, 64, 0]);
+        assert!(matches!(
+            validate_spirv_with_options(&m_i64, &ValidatorOptions::default()),
+            Err(ValidatorError::ForbiddenScalarType { opcode: 21, width: 64, .. })
+        ));
+        validate_spirv_with_options(
+            &m_i64,
+            &ValidatorOptions { allow_shader_i64_f16: true, ..Default::default() },
+        )
+        .expect("OpTypeInt(64) allowed when allow_shader_i64_f16 is true");
+
+        let mut m_f16 = minimal_header(0x0001_0300);
+        push_inst(&mut m_f16, op::OP_TYPE_FLOAT, &[2, 16]);
+        assert!(matches!(
+            validate_spirv_with_options(&m_f16, &ValidatorOptions::default()),
+            Err(ValidatorError::ForbiddenScalarType { opcode: 22, width: 16, .. })
+        ));
+        validate_spirv_with_options(
+            &m_f16,
+            &ValidatorOptions { allow_shader_i64_f16: true, ..Default::default() },
+        )
+        .expect("OpTypeFloat(16) allowed when allow_shader_i64_f16 is true");
+
+        // OpTypeImage with MS=1 (Dim2D=1, depth=0, arrayed=0, ms=1, sampled=1, format=0)
+        let mut m_ms = minimal_header(0x0001_0300);
+        push_inst(&mut m_ms, op::OP_TYPE_IMAGE, &[2, 1, 1, 0, 0, 1, 1, 0]);
+        assert!(matches!(
+            validate_spirv(&m_ms),
+            Err(ValidatorError::ForbiddenImageMsaa { ms: 1, .. })
+        ));
+        validate_spirv_with_options(
+            &m_ms,
+            &ValidatorOptions { allow_msaa_4x: true, ..Default::default() },
+        )
+        .expect("MS=1 OpTypeImage allowed when allow_msaa_4x is true");
+
+        // OpTypeImage with MS=2 always rejected
+        let mut m_ms2 = minimal_header(0x0001_0300);
+        push_inst(&mut m_ms2, op::OP_TYPE_IMAGE, &[2, 1, 1, 0, 0, 2, 1, 0]);
+        assert!(matches!(
+            validate_spirv_with_options(
+                &m_ms2,
+                &ValidatorOptions { allow_msaa_4x: true, ..Default::default() },
+            ),
+            Err(ValidatorError::ForbiddenImageMsaa { ms: 2, .. })
+        ));
     }
 
     #[cfg(feature = "spirv-tools-cross-check")]

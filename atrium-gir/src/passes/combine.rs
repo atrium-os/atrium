@@ -68,7 +68,7 @@ fn region(r: &mut Region, defs: &HashMap<ValueId, Op>, types: &[Ty]) -> bool {
         let Op::Construct(parts) = &i.op else { continue };
         let Some(res) = i.result else { continue };
         let ty = types[res.0 as usize];
-        if ty.scalar() == Scalar::Bool || !(2..=4).contains(&parts.len()) {
+        if ty.scalar().bytes() != 4 || ty.scalar() == Scalar::Bool || !(2..=4).contains(&parts.len()) {
             continue;
         }
         let mut space = None;

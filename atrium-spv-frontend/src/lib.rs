@@ -204,7 +204,13 @@ pub fn translate_with_options(
                 // Hardware ray tracing & ray queries (SPV_KHR_ray_query / SPV_KHR_ray_tracing).
                 | C::RayQueryKHR
                 | C::RayTracingKHR
-                | C::RayTraversalPrimitiveCullingKHR);
+                | C::RayTraversalPrimitiveCullingKHR
+                // 64-bit integer & atomic support (Int64 / Int64Atomics).
+                | C::Int64
+                | C::Int64Atomics
+                // 16-bit float & storage buffer 16-bit access (Float16 / StorageBuffer16BitAccess).
+                | C::Float16
+                | C::StorageBuffer16BitAccess);
             if !accepted {
                 return Err(FrontendError::Unsupported(format!(
                     "capability {cap:?} not supported in phase-1 v1",

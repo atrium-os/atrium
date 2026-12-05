@@ -129,10 +129,11 @@ impl TypeContext {
             Op::TypeFloat => {
                 let width = read_lit(&inst.operands, 0)?;
                 match width {
+                    16 => Ok(Type::F16),
                     32 => Ok(Type::F32),
                     64 => Ok(Type::F64),
                     other => Err(FrontendError::Unsupported(format!(
-                        "OpTypeFloat width={other} not supported (need 32 or 64)",
+                        "OpTypeFloat width={other} not supported (need 16, 32, or 64)",
                     ))),
                 }
             }
@@ -241,7 +242,28 @@ impl TypeContext {
                     }
                     None => false,
                 };
-                let translated = if arrayed {
+                let ms = match inst.operands.get(4) {
+                    Some(Operand::LiteralBit32(v)) => *v,
+                    Some(other) => {
+                        return Err(FrontendError::Malformed(format!(
+                            "TypeImage operand 4 (MS) is not LiteralBit32: {other:?}",
+                        )));
+                    }
+                    None => 0,
+                };
+                let translated = if ms == 1 {
+                    if !arrayed && matches!(dim, rspirv::spirv::Dim::Dim2D) {
+                        ImageDimensionality::Dim2DMS
+                    } else {
+                        return Err(FrontendError::Unsupported(format!(
+                            "multisampled image dim={dim:?} arrayed={arrayed} not supported",
+                        )));
+                    }
+                } else if ms > 1 {
+                    return Err(FrontendError::Unsupported(format!(
+                        "TypeImage MS={ms} not supported",
+                    )));
+                } else if arrayed {
                     if matches!(dim, rspirv::spirv::Dim::Dim2D) {
                         ImageDimensionality::Dim2DArray
                     } else {

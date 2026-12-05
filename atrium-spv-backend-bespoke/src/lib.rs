@@ -2097,9 +2097,16 @@ fn emit_function(
         }
 
         match &inst.op {
-            Op::ConstInt { value, kind: _ } => {
+            Op::ConstInt { value, kind } => {
                 let result = inst.result.as_ref().ok_or_else(||
                     BackendError::Internal("ConstInt without result".into()))?;
+                if matches!(kind, atrium_spv_ir::IntKind::I64 | atrium_spv_ir::IntKind::U64)
+                    || matches!(result.ty, Type::I64 | Type::U64)
+                {
+                    return Err(BackendError::Unsupported(
+                        "64-bit ConstInt not supported on bespoke arm64 backend".into(),
+                    ));
+                }
                 // If the constant is referenced by an int
                 // arithmetic op, it needs a W-reg.
                 // Orphan ConstInts (e.g. AccessChain index
@@ -2138,6 +2145,11 @@ fn emit_function(
                 }
             }
             Op::ConstNull => {
+                if inst.result.as_ref().is_some_and(|r| matches!(r.ty, Type::I64 | Type::U64)) {
+                    return Err(BackendError::Unsupported(
+                        "64-bit ConstNull not supported on bespoke arm64 backend".into(),
+                    ));
+                }
                 // Treat as an orphan — no W-reg.
             }
             Op::IAdd(l, r) => emit_int_addsub(
@@ -3203,6 +3215,7 @@ fn emit_function(
                 let result = inst.result.as_ref().ok_or_else(||
                     BackendError::Internal(
                         "AtomicLoad without result".into()))?;
+                reject_non_32bit_atomic(ptr, &[&result.ty])?;
                 let (x_base, base_off) =
                     resolve_ptr_spill(&mut a, &deferred_ptr, &ints, &phi_const_val, &inst.op, ptr, &mut pointers, func.stage)?;
                 let (x_base, base_off) =
@@ -3216,6 +3229,7 @@ fn emit_function(
                 ints.insert(result.id, w_dst);
             }
             Op::AtomicStore { ptr, value } => {
+                reject_non_32bit_atomic(ptr, &[&value.ty])?;
                 let (x_base, base_off) =
                     resolve_ptr_spill(&mut a, &deferred_ptr, &ints, &phi_const_val, &inst.op, ptr, &mut pointers, func.stage)?;
                 let (x_base, base_off) =
@@ -3233,6 +3247,7 @@ fn emit_function(
                 let result = inst.result.as_ref().ok_or_else(||
                     BackendError::Internal(
                         "AtomicCompareExchange without result".into()))?;
+                reject_non_32bit_atomic(ptr, &[&result.ty, &expected.ty, &desired.ty])?;
                 let (x_base, base_off) =
                     resolve_ptr_spill(&mut a, &deferred_ptr, &ints, &phi_const_val, &inst.op, ptr, &mut pointers, func.stage)?;
                 let (x_base, base_off) =
@@ -3300,6 +3315,7 @@ fn emit_function(
                 let result = inst.result.as_ref().ok_or_else(||
                     BackendError::Internal(
                         "Atomic op without result".into()))?;
+                reject_non_32bit_atomic(ptr, &[&result.ty, &value.ty])?;
                 let (x_base, base_off) =
                     resolve_ptr_spill(&mut a, &deferred_ptr, &ints, &phi_const_val, &inst.op, ptr, &mut pointers, func.stage)?;
                 let (x_base, base_off) =
@@ -4954,7 +4970,18 @@ fn emit_function(
             // slot that holds the shader's out_color, so
             // it gets saved/restored across the call as
             // before).
-            Op::ImageFetch { image, coord, lod } => {
+            Op::ImageFetch { image, coord, lod, sample } => {
+                if sample.is_some()
+                    || matches!(
+                        image.ty,
+                        Type::Image(atrium_spv_ir::ImageDimensionality::Dim2DMS)
+                            | Type::SampledImage(atrium_spv_ir::ImageDimensionality::Dim2DMS)
+                    )
+                {
+                    return Err(BackendError::Unsupported(
+                        "MSAA ImageFetch not supported in bespoke backend".into(),
+                    ));
+                }
                 let result = inst.result.as_ref().ok_or_else(||
                     BackendError::Internal(
                         "ImageFetch without result".into()))?;
@@ -5939,6 +5966,25 @@ fn resolve_ptr_spill(
         return Ok((x9, base_off));
     }
     resolve_or_make_pointer(v, pointers, stage)
+}
+
+/// Reject 64-bit and non-32-bit integer atomics on the AArch64 bespoke backend.
+fn reject_non_32bit_atomic(ptr: &Value, tys: &[&Type]) -> Result<(), BackendError> {
+    let pointee_is_64 = matches!(
+        &ptr.ty,
+        Type::Pointer(_, inner) if matches!(**inner, Type::I64 | Type::U64)
+    );
+    if pointee_is_64 || tys.iter().any(|ty| matches!(ty, Type::I64 | Type::U64)) {
+        return Err(BackendError::Unsupported(
+            "64-bit atomics not supported on bespoke arm64 backend".into(),
+        ));
+    }
+    if tys.iter().any(|ty| !matches!(ty, Type::I32 | Type::U32)) {
+        return Err(BackendError::Unsupported(
+            "non-32-bit atomics not supported on bespoke arm64 backend".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Bytes a load or store of `ty` touches.
@@ -7166,10 +7212,11 @@ fn compute_last_use_flat(
                 mark(image.id);
                 mark(lod.id);
             }
-            Op::ImageFetch { image, coord, lod } => {
+            Op::ImageFetch { image, coord, lod, sample } => {
                 mark(image.id);
                 mark(coord.id);
                 if let Some(l) = lod { mark(l.id); }
+                if let Some(s) = sample { mark(s.id); }
                 if let Some(lane_ids) = vec_lanes.get(&coord.id).cloned() {
                     for lid in &lane_ids { mark(*lid); }
                 }
@@ -7836,6 +7883,119 @@ mod tests {
             for target in [Target::Aarch64FreeBSD, Target::Aarch64Darwin] {
                 assert!(matches!(compile(&m, target), Err(BackendError::Unsupported(_))));
             }
+        }
+    }
+
+    #[test]
+    fn rejects_64bit_const_int_atomics_and_msaa_image_fetch_without_sample() {
+        use atrium_spv_ir::{ImageDimensionality, IntKind};
+        let wrap_cs = |insts: Vec<Inst>| -> Module {
+            let entry_block = BlockId(0);
+            let mut blocks = HashMap::new();
+            blocks.insert(entry_block, Block { id: entry_block, kind: BlockKind::Linear, insts });
+            let mut ssbo_bindings = HashMap::new();
+            ssbo_bindings.insert(100, (0, 0));
+            Module {
+                functions: vec![Function {
+                    name: "main".to_string(),
+                    stage: ShaderStage::Compute,
+                    params: Vec::new(),
+                    return_type: Type::Void,
+                    entry_block,
+                    blocks,
+                    local_size: Some((1, 1, 1)),
+                    ssbo_bindings,
+                    workgroup_size: 0,
+                    workgroup_var_offset: HashMap::new(),
+                    output_varying_byte_offset: HashMap::new(),
+                    input_varying_byte_offset: HashMap::new(),
+                    frag_depth_output: None,
+                    ubo_bindings: HashMap::new(),
+                    varying_output_bytes: 0,
+                    scratch_bytes: 0,
+                    descriptor_arrays: Vec::new(),
+                }],
+                entry_points: vec![EntryPoint {
+                    stage: ShaderStage::Compute,
+                    function_index: 0,
+                    name: "main".to_string(),
+                }],
+                uniforms: Vec::new(),
+                push_constants_size: 0,
+                vertex_inputs: Vec::new(),
+                varyings: Vec::new(),
+            }
+        };
+
+        let ssbo_ptr = Value {
+            id: ValueId(100),
+            ty: Type::Pointer(StorageClass::StorageBuffer, Box::new(Type::U64)),
+        };
+        let c64 = Value { id: ValueId(1), ty: Type::U64 };
+        let res64 = Value { id: ValueId(2), ty: Type::U64 };
+        let c64_inst = Inst {
+            op: Op::ConstInt { value: 0x1_0000_0001_u64 as i64, kind: IntKind::U64 },
+            result: Some(c64.clone()),
+            source_spirv_offset: 0,
+        };
+        let ret_inst = Inst { op: Op::Return, result: None, source_spirv_offset: 0 };
+
+        // Orphan 64-bit ConstInt and 64-bit atomics must fail cleanly with Unsupported.
+        let cases = vec![
+            vec![c64_inst.clone(), ret_inst.clone()],
+            vec![
+                Inst { op: Op::AtomicLoad(ssbo_ptr.clone()), result: Some(res64.clone()), source_spirv_offset: 0 },
+                ret_inst.clone(),
+            ],
+            vec![
+                c64_inst.clone(),
+                Inst { op: Op::AtomicIAdd { ptr: ssbo_ptr.clone(), value: c64.clone() }, result: Some(res64.clone()), source_spirv_offset: 0 },
+                ret_inst.clone(),
+            ],
+            vec![
+                c64_inst.clone(),
+                Inst {
+                    op: Op::AtomicCompareExchange {
+                        ptr: ssbo_ptr,
+                        expected: c64.clone(),
+                        desired: c64,
+                    },
+                    result: Some(res64),
+                    source_spirv_offset: 0,
+                },
+                ret_inst.clone(),
+            ],
+        ];
+        for insts in cases {
+            let m = wrap_cs(insts);
+            for target in [Target::Aarch64FreeBSD, Target::Aarch64Darwin] {
+                assert!(
+                    matches!(compile(&m, target), Err(BackendError::Unsupported(_))),
+                    "64-bit ConstInt/atomic must return Err(Unsupported) on {target:?}"
+                );
+            }
+        }
+
+        // Defense in depth: Dim2DMS ImageFetch without sample operand.
+        let img = Value { id: ValueId(10), ty: Type::Image(ImageDimensionality::Dim2DMS) };
+        let c_zero = Value { id: ValueId(11), ty: Type::I32 };
+        let coord = Value { id: ValueId(12), ty: Type::Vec2(VecElement::I32) };
+        let tex = Value { id: ValueId(13), ty: Type::Vec4(VecElement::F32) };
+        let mut msaa_m = wrap_cs(vec![
+            Inst { op: Op::ImageHandle { set: 0, binding: 0 }, result: Some(img.clone()), source_spirv_offset: 0 },
+            Inst { op: Op::ConstInt { value: 0, kind: IntKind::I32 }, result: Some(c_zero.clone()), source_spirv_offset: 0 },
+            Inst { op: Op::ConstVec(vec![c_zero.clone(), c_zero]), result: Some(coord.clone()), source_spirv_offset: 0 },
+            Inst { op: Op::ImageFetch { image: img, coord, lod: None, sample: None }, result: Some(tex), source_spirv_offset: 0 },
+            ret_inst,
+        ]);
+        msaa_m.functions[0].stage = ShaderStage::Fragment;
+        msaa_m.entry_points[0].stage = ShaderStage::Fragment;
+        msaa_m.functions[0].ssbo_bindings.clear();
+        for target in [Target::Aarch64FreeBSD, Target::Aarch64Darwin] {
+            assert!(
+                matches!(compile(&msaa_m, target), Err(BackendError::Unsupported(_))),
+                "Dim2DMS ImageFetch without sample must return Err(Unsupported) on {target:?}"
+            );
         }
     }
 }

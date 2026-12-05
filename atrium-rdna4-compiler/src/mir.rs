@@ -253,6 +253,55 @@ pub enum MI {
     Endpgm,
 }
 
+/// Register widths `(dst_regs, &[src_regs...])` for VALU ops with 64-bit operands.
+pub(crate) fn valu_widths(name: &str) -> (u8, &'static [u8]) {
+    match name {
+        "V_LSHLREV_B64" | "V_LSHRREV_B64" | "V_ASHRREV_I64" => (2, &[1, 2]),
+        n if n.starts_with("V_CMP_") && (n.ends_with("_U64") || n.ends_with("_I64")) => (1, &[2, 2]),
+        _ => (1, &[1, 1, 1]),
+    }
+}
+
+/// Register widths `(vdst_regs, vsrc_regs)` for `GLOBAL_*` instructions.
+pub(crate) fn global_widths(name: &str) -> (u8, u8) {
+    let is_64 = name.ends_with("B64") || name.ends_with("U64") || name.ends_with("I64");
+    if name.contains("ATOMIC") {
+        let dw = if is_64 { 2 } else { 1 };
+        let sw = if name.contains("CMPSWAP_B64") {
+            4
+        } else if name.contains("CMPSWAP_B32") {
+            2
+        } else {
+            dw
+        };
+        (dw, sw)
+    } else {
+        let w = if name.ends_with("B128") {
+            4
+        } else if name.ends_with("B96") {
+            3
+        } else if is_64 {
+            2
+        } else {
+            1
+        };
+        (w, w)
+    }
+}
+
+/// Register width for `DS_*` instructions (standard forms).
+pub(crate) fn ds_width(name: &str) -> u8 {
+    if name.ends_with("B128") {
+        4
+    } else if name.ends_with("B96") {
+        3
+    } else if name.ends_with("B64") || name.ends_with("U64") || name.ends_with("I64") {
+        2
+    } else {
+        1
+    }
+}
+
 impl MI {
     /// Virtual registers read and written: (uses, defs).
     pub fn regs(&self) -> (Vec<VR>, Vec<VR>) {
@@ -371,10 +420,8 @@ impl MI {
     /// Every register operand, mutably, each with whether it is a
     /// definition and how many consecutive registers it covers.
     pub fn operands_mut(&mut self) -> Vec<(&mut O, bool, u8)> {
-        fn width(name: &str) -> u8 {
-            if name.contains("ATOMIC") {
-                1
-            } else if name.ends_with("B128") {
+        fn scratch_width(name: &str) -> u8 {
+            if name.ends_with("B128") {
                 4
             } else if name.ends_with("B96") {
                 3
@@ -386,26 +433,23 @@ impl MI {
         }
         let mut v: Vec<(&mut O, bool, u8)> = vec![];
         match self {
-            MI::Valu { dst, sdst, src, .. } => {
-                v.push((dst, true, 1));
+            MI::Valu { name, dst, sdst, src, .. } => {
+                let (dw, sws) = valu_widths(name);
+                v.push((dst, true, dw));
                 if let Some(s) = sdst {
                     v.push((s, true, 1));
                 }
-                v.extend(src.iter_mut().map(|s| (s, false, 1)));
+                for (i, s) in src.iter_mut().enumerate() {
+                    let sw = sws.get(i).copied().unwrap_or(1);
+                    v.push((s, false, sw));
+                }
             }
             MI::Salu { dst, src, .. } => {
                 v.push((dst, true, 1));
                 v.extend(src.iter_mut().map(|s| (s, false, 1)));
             }
             MI::Global { name, vdst, vaddr, saddr, data, .. } => {
-                let dw = if name.contains("ATOMIC") { 1 } else { width(name) };
-                let sw = if name.contains("CMPSWAP_B32") {
-                    2
-                } else if name.contains("CMPSWAP_B64") {
-                    4
-                } else {
-                    dw
-                };
+                let (dw, sw) = global_widths(name);
                 if let Some(x) = vdst {
                     v.push((x, true, dw));
                 }
@@ -439,7 +483,7 @@ impl MI {
                         v.push((x, false, 4));
                     }
                 } else {
-                    let w = width(name);
+                    let w = ds_width(name);
                     if let Some(x) = vdst {
                         v.push((x, true, w));
                     }
@@ -453,7 +497,7 @@ impl MI {
                 }
             }
             MI::Scratch { name, vdst, data, .. } => {
-                let w = width(name);
+                let w = scratch_width(name);
                 if let Some(x) = vdst {
                     v.push((x, true, w));
                 }

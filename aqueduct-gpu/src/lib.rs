@@ -68,6 +68,7 @@ pub use frame::{
     BufferCopyRegion, CopyBufferCmd,
     ImageSubresourceLayers, ImageCopyRegion, CopyImageCmd,
     ClearAttachment, ClearRect, ClearAttachmentsCmd,
+    ResolveImageRegion, ResolveImageCmd, MAX_RESOLVE_REGIONS,
     BuildAsGeometry, BuildAsRangeInfo, BuildAsEntry, BuildAccelerationStructuresCmd,
     StridedDeviceAddressRegion, TraceRaysCmd,
     DESCRIPTOR_TYPE_SAMPLER, DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,

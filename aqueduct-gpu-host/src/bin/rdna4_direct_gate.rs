@@ -1019,6 +1019,7 @@ fn run_w6_graphics_triangle(
         mip_levels: 1,
         array_layers: 1,
         usage: 0x11, // COLOR_ATTACHMENT | TRANSFER_SRC
+        samples: 1,
     })?;
 
     // 3 vertices: Position (f32x3) + Color (f32x4) = 28 bytes each.
