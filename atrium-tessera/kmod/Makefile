@@ -75,6 +75,11 @@ CFLAGS+=    -flto=thin
 # ~2100 MiB/s. Digests are byte-identical to the portable backend (#89),
 # which is the property that makes this safe to switch on at all.
 .if ${MACHINE_ARCH} == "aarch64"
+SRCS+=		klp_stub_pool.c
+EXPORT_SYMS=	klp_stub_pool_start klp_stub_pool_end
+.if empty(LDFLAGS:M*--build-id*)
+LDFLAGS+=	--build-id=sha1
+.endif
 CFLAGS+=    -DBLAKE3_USE_NEON=1
 
 # ★ #114: kernel stack-frame ceiling.
@@ -196,4 +201,13 @@ rustroot-lto.o: ${RUSTROOT_A}
 	    -o ${.TARGET} rustroot-lto.d/all.bc
 CLEANFILES+=	rustroot-lto.o
 CLEANDIRS+=	rustroot-lto.d
+.endif
+
+.if ${MACHINE_ARCH} == "aarch64"
+.if empty(CFLAGS:M-fpatchable-function-entry=*)
+CFLAGS+=	-fpatchable-function-entry=2,0
+.endif
+.if defined(RUST_SRCS) && !empty(RUST_SRCS) && empty(RUSTFLAGS:M-Zpatchable-function-entry=*)
+RUSTFLAGS+=	-Zpatchable-function-entry=2,0
+.endif
 .endif

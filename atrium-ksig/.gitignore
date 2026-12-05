@@ -1,0 +1,14 @@
+/target/
+*.ko
+*.kld
+*.o
+*.a
+.depend.*
+machine
+x86
+arm64
+opt_*.h
+*_if.h
+export_syms
+offset.inc
+genoffset.o

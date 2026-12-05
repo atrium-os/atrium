@@ -1,0 +1,332 @@
+//! Host KLP patch builder, signer, and verifier (`atrium-klp`).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use atrium_klp::abi::{
+    read_cstr, KlpFuncDesc, KlpRelocDesc, KLP_FUNCS_SEC, KLP_MAX_ELF_SIZE, KLP_MAX_SIG_SIZE,
+    KLP_RELOC_SEC,
+};
+use atrium_klp::diff::diff_objects;
+use atrium_klp::emit::{emit_klp_module, validate_patch_name};
+use atrium_klp::sig::{
+    load_signing_key_pem, load_verifying_key_pem, read_elf_build_id, read_file_bounded,
+    sign_payload, verify_envelope, EnvelopeKind,
+};
+use object::{Object, ObjectSection};
+
+fn print_usage() {
+    eprintln!(
+        "Usage:\n  \
+         atrium-klp build --base-dir <dir|file> --patched-dir <dir|file> --target-elf <elf> --target-name <name> --output <out.klp.ko> [--name <patch-name>]\n  \
+         atrium-klp sign --patch <in.klp.ko> --target-elf <elf> --target-name <name> --key <priv.pem> --output <out.sig> [--epoch <N>] [--kind <klp|kmod>] [--key-id <hex>]\n  \
+         atrium-klp verify --patch <in.klp.ko> --sig <in.sig> --pubkey <pub.pem> [--target-elf <elf>] [--target-name <name>] [--min-epoch <N>]\n  \
+         atrium-klp inspect <patch.klp.ko>"
+    );
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        print_usage();
+        return if args.is_empty() {
+            ExitCode::from(2)
+        } else {
+            ExitCode::SUCCESS
+        };
+    }
+
+    let res = match args[0].as_str() {
+        "build" => cmd_build(&args[1..]),
+        "sign" => cmd_sign(&args[1..]),
+        "verify" => cmd_verify(&args[1..]),
+        "inspect" => cmd_inspect(&args[1..]),
+        other => Err(format!("unknown subcommand '{other}'")),
+    };
+
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("atrium-klp: error: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn take_opt<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *i += 1;
+    if *i >= args.len() {
+        return Err(format!("missing value for {flag}"));
+    }
+    Ok(args[*i].as_str())
+}
+
+fn cmd_build(args: &[String]) -> Result<(), String> {
+    let mut base_dir: Option<PathBuf> = None;
+    let mut patched_dir: Option<PathBuf> = None;
+    let mut target_elf: Option<PathBuf> = None;
+    let mut target_name: Option<String> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut patch_name: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--base-dir" => base_dir = Some(PathBuf::from(take_opt(args, &mut i, "--base-dir")?)),
+            "--patched-dir" => {
+                patched_dir = Some(PathBuf::from(take_opt(args, &mut i, "--patched-dir")?))
+            }
+            "--target-elf" => {
+                target_elf = Some(PathBuf::from(take_opt(args, &mut i, "--target-elf")?))
+            }
+            "--target-name" => {
+                target_name = Some(take_opt(args, &mut i, "--target-name")?.to_owned())
+            }
+            "--output" | "-o" => {
+                output = Some(PathBuf::from(take_opt(args, &mut i, "--output")?))
+            }
+            "--name" => patch_name = Some(take_opt(args, &mut i, "--name")?.to_owned()),
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let base_dir = base_dir.ok_or("--base-dir is required")?;
+    let patched_dir = patched_dir.ok_or("--patched-dir is required")?;
+    let target_elf = target_elf.ok_or("--target-elf is required")?;
+    let target_name = target_name.ok_or("--target-name is required")?;
+    let output = output.ok_or("--output is required")?;
+    let patch_name = patch_name.unwrap_or_else(|| target_name.clone());
+    validate_patch_name(&patch_name).map_err(|e| e.to_string())?;
+
+    let diff = diff_objects(&base_dir, &patched_dir).map_err(|e| e.to_string())?;
+    let func_count = diff.changed_functions.len();
+    let extra_count = diff.extra_functions.len();
+    let ro_count = diff.bundled_rodata.len();
+
+    emit_klp_module(&diff, &target_elf, &target_name, &patch_name, &output)
+        .map_err(|e| e.to_string())?;
+
+    println!(
+        "built {} (name='{}', target='{}', changed_funcs={}, helpers={}, rodata_secs={})",
+        output.display(),
+        patch_name,
+        target_name,
+        func_count,
+        extra_count,
+        ro_count
+    );
+    Ok(())
+}
+
+fn cmd_sign(args: &[String]) -> Result<(), String> {
+    let mut patch: Option<PathBuf> = None;
+    let mut target_elf: Option<PathBuf> = None;
+    let mut target_name: Option<String> = None;
+    let mut key_path: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut epoch: u64 = 1;
+    let mut kind = EnvelopeKind::Klp;
+    let mut key_id_override: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--patch" => patch = Some(PathBuf::from(take_opt(args, &mut i, "--patch")?)),
+            "--target-elf" => {
+                target_elf = Some(PathBuf::from(take_opt(args, &mut i, "--target-elf")?))
+            }
+            "--target-name" => {
+                target_name = Some(take_opt(args, &mut i, "--target-name")?.to_owned())
+            }
+            "--key" => key_path = Some(PathBuf::from(take_opt(args, &mut i, "--key")?)),
+            "--output" | "-o" => {
+                output = Some(PathBuf::from(take_opt(args, &mut i, "--output")?))
+            }
+            "--epoch" => {
+                let v = take_opt(args, &mut i, "--epoch")?;
+                epoch = v
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --epoch '{v}': {e}"))?;
+            }
+            "--kind" => {
+                let v = take_opt(args, &mut i, "--kind")?;
+                kind = match v {
+                    "klp" | "KLP" => EnvelopeKind::Klp,
+                    "kmod" | "KMOD" => EnvelopeKind::Kmod,
+                    _ => return Err(format!("invalid --kind '{v}' (expected klp or kmod)")),
+                };
+            }
+            "--key-id" => key_id_override = Some(take_opt(args, &mut i, "--key-id")?.to_owned()),
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let patch = patch.ok_or("--patch is required")?;
+    let target_elf = target_elf.ok_or("--target-elf is required")?;
+    let target_name = target_name.ok_or("--target-name is required")?;
+    let key_path = key_path.ok_or("--key is required")?;
+    let output = output.ok_or("--output is required")?;
+
+    let payload = read_file_bounded(&patch, KLP_MAX_ELF_SIZE).map_err(|e| e.to_string())?;
+    let target_bytes = fs::read(&target_elf).map_err(|e| format!("read target-elf: {e}"))?;
+    let build_id = read_elf_build_id(&target_bytes).map_err(|e| e.to_string())?;
+    let key_pem = fs::read_to_string(&key_path).map_err(|e| format!("read key: {e}"))?;
+    let signing_key = load_signing_key_pem(&key_pem).map_err(|e| e.to_string())?;
+
+    let envelope = sign_payload(
+        &payload,
+        &target_name,
+        &build_id,
+        kind,
+        epoch,
+        &signing_key,
+        key_id_override.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    fs::write(&output, envelope).map_err(|e| format!("write {}: {e}", output.display()))?;
+
+    println!(
+        "signed {} -> {} (target='{}', build_id={}, epoch={}, bytes={})",
+        patch.display(),
+        output.display(),
+        target_name,
+        hex::encode(&build_id),
+        epoch,
+        envelope.len()
+    );
+    Ok(())
+}
+
+fn cmd_verify(args: &[String]) -> Result<(), String> {
+    let mut patch: Option<PathBuf> = None;
+    let mut sig: Option<PathBuf> = None;
+    let mut pubkey: Option<PathBuf> = None;
+    let mut target_elf: Option<PathBuf> = None;
+    let mut target_name: Option<String> = None;
+    let mut min_epoch: u64 = 0;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--patch" => patch = Some(PathBuf::from(take_opt(args, &mut i, "--patch")?)),
+            "--sig" => sig = Some(PathBuf::from(take_opt(args, &mut i, "--sig")?)),
+            "--pubkey" => pubkey = Some(PathBuf::from(take_opt(args, &mut i, "--pubkey")?)),
+            "--target-elf" => {
+                target_elf = Some(PathBuf::from(take_opt(args, &mut i, "--target-elf")?))
+            }
+            "--target-name" => {
+                target_name = Some(take_opt(args, &mut i, "--target-name")?.to_owned())
+            }
+            "--min-epoch" => {
+                let v = take_opt(args, &mut i, "--min-epoch")?;
+                min_epoch = v
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --min-epoch '{v}': {e}"))?;
+            }
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let patch = patch.ok_or("--patch is required")?;
+    let sig = sig.ok_or("--sig is required")?;
+    let pubkey = pubkey.ok_or("--pubkey is required")?;
+
+    let payload = read_file_bounded(&patch, KLP_MAX_ELF_SIZE).map_err(|e| e.to_string())?;
+    let sig_bytes = read_file_bounded(&sig, KLP_MAX_SIG_SIZE).map_err(|e| e.to_string())?;
+    let pub_pem = fs::read_to_string(&pubkey).map_err(|e| format!("read pubkey: {e}"))?;
+    let vk = load_verifying_key_pem(&pub_pem).map_err(|e| e.to_string())?;
+
+    let expected_bid = if let Some(elf_path) = target_elf {
+        let elf_bytes = fs::read(&elf_path).map_err(|e| format!("read target-elf: {e}"))?;
+        Some(read_elf_build_id(&elf_bytes).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+
+    let env = verify_envelope(
+        &sig_bytes,
+        &payload,
+        target_name.as_deref(),
+        expected_bid.as_deref(),
+        min_epoch,
+        &vk,
+    )
+    .map_err(|e| e.to_string())?;
+
+    println!(
+        "verified {} (target='{}', kind={:?}, epoch={}, build_id={}, key_id={})",
+        patch.display(),
+        env.target_name,
+        env.kind,
+        env.patch_epoch,
+        hex::encode(&env.target_build_id),
+        env.key_id
+    );
+    Ok(())
+}
+
+fn cmd_inspect(args: &[String]) -> Result<(), String> {
+    if args.len() != 1 {
+        return Err("usage: atrium-klp inspect <patch.klp.ko>".into());
+    }
+    let bytes = read_file_bounded(Path::new(&args[0]), KLP_MAX_ELF_SIZE).map_err(|e| e.to_string())?;
+    let obj = object::File::parse(bytes.as_slice()).map_err(|e| e.to_string())?;
+
+    if let Some(name_sec) = obj.section_by_name(".klp.name") {
+        let data = name_sec.data().map_err(|e| e.to_string())?;
+        println!("patch_name: {}", read_cstr(data));
+    }
+
+    if let Some(funcs_sec) = obj.section_by_name(KLP_FUNCS_SEC) {
+        let data = funcs_sec.data().map_err(|e| e.to_string())?;
+        if data.len() % 240 != 0 {
+            return Err(format!(".klp.funcs size {} not a multiple of 240", data.len()));
+        }
+        println!("funcs ({}):", data.len() / 240);
+        for chunk in data.chunks_exact(240) {
+            let d = KlpFuncDesc::from_le_bytes(chunk).unwrap();
+            println!(
+                "  magic=0x{:08x} v{} obj='{}' fn='{}' sympos={} new_addr=0x{:x} old_sz={} new_sz={}",
+                d.magic,
+                d.version,
+                read_cstr(&d.target_obj),
+                read_cstr(&d.old_name),
+                d.old_sympos,
+                d.new_addr,
+                d.old_size,
+                d.new_size
+            );
+        }
+    }
+
+    if let Some(reloc_sec) = obj.section_by_name(KLP_RELOC_SEC) {
+        let data = reloc_sec.data().map_err(|e| e.to_string())?;
+        if data.len() % 224 != 0 {
+            return Err(format!(".klp.reloc size {} not a multiple of 224", data.len()));
+        }
+        println!("relocs ({}):", data.len() / 224);
+        for chunk in data.chunks_exact(224) {
+            let d = KlpRelocDesc::from_le_bytes(chunk).unwrap();
+            println!(
+                "  obj='{}' sym='{}' sympos={} patch_off=0x{:x} addend={} type={}",
+                read_cstr(&d.target_obj),
+                read_cstr(&d.sym_name),
+                d.sympos,
+                d.patch_offset,
+                d.addend,
+                d.reloc_type
+            );
+        }
+    }
+    Ok(())
+}

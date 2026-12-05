@@ -1,0 +1,29 @@
+[package]
+name = "atrium-ksig"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR BSD-2-Clause"
+repository = "https://github.com/atrium-os/atrium"
+description = "In-kernel and host verifier for signed atrium-klp-sig/1 live patches and kernel modules."
+
+[lib]
+name = "atrium_ksig"
+crate-type = ["rlib", "staticlib"]
+doctest = false
+
+[features]
+default = []
+std = ["p256/std", "sha2/std"]
+kernel-panic = []
+no-panic-handler = []
+
+[dependencies]
+p256 = { version = "0.13.2", default-features = false, features = ["ecdsa"] }
+sha2 = { version = "0.10.9", default-features = false }
+subtle = { version = "2.6.1", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

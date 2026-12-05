@@ -1,0 +1,4 @@
+/target/
+*.klp.ko
+*.o
+*.sig

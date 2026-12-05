@@ -1,0 +1,29 @@
+[package]
+name = "atrium-klp"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR BSD-2-Clause"
+publish = false
+description = "Clean-room host live-patch builder (atrium-klp) and FreeBSD guest CLI (klpctl) for Atrium bootless updates"
+
+[lib]
+name = "atrium_klp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "atrium-klp"
+path = "src/bin/atrium-klp.rs"
+
+[[bin]]
+name = "klpctl"
+path = "src/bin/klpctl.rs"
+
+[dependencies]
+gimli = "0.33"
+hex = "0.4"
+libc = "0.2"
+object = { version = "0.36", features = ["read", "write"] }
+p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"

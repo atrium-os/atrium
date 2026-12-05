@@ -9369,8 +9369,13 @@ fail_close:
 	}
 	if (sb_a) free(sb_a, M_TESSERA);
 	if (sb_b) free(sb_b, M_TESSERA);
-	/* With devvp locked, as g_vfs_close requires (see unmount). */
-	g_vfs_close_unlocked(cp);
+	/* Keep devvp locked across g_vfs_close(), matching unmount. */
+	if (VOP_ISLOCKED(devvp) != LK_EXCLUSIVE)
+		vn_lock(devvp, LK_EXCLUSIVE | LK_RETRY);
+	g_topology_lock();
+	g_vfs_close(cp);
+	g_topology_unlock();
+	VOP_UNLOCK(devvp);
 	dev_rel(dev);
 	return (err);
 }

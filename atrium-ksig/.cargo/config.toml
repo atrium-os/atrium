@@ -1,0 +1,8 @@
+[target.aarch64-unknown-none-softfloat]
+rustflags = [
+    "-Z", "fixed-x18",
+    "-Z", "branch-protection=bti,pac-ret",
+    "-C", "relocation-model=pic",
+    "-C", "force-frame-pointers=true",
+    "-Z", "emit-stack-sizes",
+]
