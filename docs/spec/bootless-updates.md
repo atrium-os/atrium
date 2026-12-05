@@ -438,5 +438,24 @@ digest = SHA256("atrium-klp-sig/1\0" || envelope[0..238])
 - **Clean-room validation:** Bounds kernel ELF64 to `<= 64 MiB`, `PT_LOAD` segments to `1..=16`, requires `4096`-byte page alignment (`p_paddr`, `p_memsz`), checked `p_paddr + p_memsz` / `p_offset + p_filesz`, non-overlapping physical intervals, physical `e_entry` resolution, and full containment of each segment within a single parsed `vm.phys_segs` range.
 - **Strict Tier-N-only policy:** `atrium-liveupd reboot-ab --tier-aware --kexec [--dry-run] [--json]` fails closed (`RefusedTpmRequiresColdReboot`, JSON `"action":"refused_tpm_requires_cold_reboot"`, non-zero exit) whenever `/dev/tpm0` exists (or cannot be proven absent) or `SecurityTier != TierN`; on Tier N, stages via `kexec_load(2)`, persists `ab-state.json`, and executes `reboot(RB_KEXEC)`.
 
+---
+
+## §Swarm 6 Addendum (Protocol B `HoldScanoutCrtc`, FreeBSD `arm64` KVA `kexec` Relocator/Trampoline, & `--stage-only`)
+
+### S6.1 Protocol B (`HoldScanoutCrtc`) via `SysctlOps` (`atrium-liveupd/src/kmod_hotswap.rs`)
+- **`SysctlOps` & `PolicyDrainOps<K, S>`:** Wires `DrainStrategy::HoldScanoutCrtc` (used by `atrium_gpu_amd_display` / `atrium-gpu-amd-display`) in `FreeBsdDrainOps` via `/sbin/sysctl` (with injectable `SysctlOps` for deterministic tests):
+  - `drain()`: checks `hw.atrium_display.preserve_crtc_on_detach` exists (`read_int`, failing closed before `kldunload` if missing) and writes `1`.
+  - `quiesce()`: verifies `hw.atrium_display.preserve_crtc_on_detach == 1`.
+  - `certify()`: verifies the reloaded module is reported loaded by `kldstat` (`KmodOps::is_loaded`).
+  - `resume()`: verifies the one-shot sysctl was consumed (`0`) by `atrium_display_detach()` and explicitly resets it to `0` if still `1` on both normal and failure/rollback paths (`quiesce`, `kldunload`, `kldload`, `certify` failures) so no stale flag lingers.
+
+### S6.2 Tier-N-Only FreeBSD `arm64` KVA `kexec` Relocator & Trampoline (`atrium-liveupd/src/kexec_stub.rs`)
+- **`build_freebsd_arm64_kexec_plan`:** Invoked by `kexec.rs` when staging a FreeBSD `EM_AARCH64` kernel whose `PT_LOAD` segments use KVA addresses (`p_paddr >= 0xffff000000000000`, `KERNBASE`); raw physical-addressed ELF64 kernels keep their direct segment path.
+- **Single-`vm_phys_seg` layout:** Finds a single `vm.phys_segs` range fitting `[trampoline (4 KiB, seg 0) | 2 MiB-aligned relocated kernel image (seg 1) | page-aligned envp + optional dtb + modulep (seg 2)]` with checked arithmetic and `KEXEC_SEGMENT_MAX = 16` enforcement, relocating all `PT_LOAD` segments by `p_vaddr - KERNBASE` (preserving sub-page `.data`/`.bss` alignment from `ldscript.arm64`).
+- **Preload metadata (`modulep`) & `locore.S` / `machdep.c` ABI:** Synthesizes 8-byte-aligned `preload_metadata` (`MODINFO_NAME = "kernel"`, `MODINFO_TYPE = "elf kernel"`, `MODINFO_ADDR = 0xffff000000000000`, `MODINFO_SIZE`, `MODINFOMD_HOWTO`, `MODINFOMD_ENVP`, optional `MODINFOMD_DTBP`, `MODINFOMD_KERNEND`, `MODINFO_END`). Places `envp`, optional `dtbp`, and `modulep` after `kernel_pa` so their addresses are TTBR1 KVAs (`>= KERNBASE`), avoiding `locore.S`'s `booti_fdt` TTBR0 path and keeping `preload_metadata` / `md_envp` mapped after `initarm()` clears `TTBR0`.
+- **AArch64 trampoline page:** Emits a 4 KiB position-independent page at `tramp_pa` (`entry = tramp_pa`, segment 0) loading `x0 = modulep_va` and `x1 = kernel_entry_pa = kernel_pa + (e_entry - KERNBASE)` from an in-page literal pool (`0x20`/`0x28`), zeroing `x2/x3`, and executing `dsb sy; isb; br x1`.
+- **`--stage-only` (`atrium-liveupd reboot-ab --tier-aware --kexec --stage-only [--dry-run]`):** Strictly refuses `/dev/tpm0` presence or `SecurityTier != TierN` (`RefusedTpmRequiresColdReboot`). On FreeBSD Tier N, calls `SYS_kexec_load (599)` to verify `kern_kexec_load()` + `kexec_load_md()` acceptance, outputs JSON `"staged":true`, and cleanly unloads (`kexec_load(0, 0, NULL, 0)`) without rebooting.
+
+
 
 

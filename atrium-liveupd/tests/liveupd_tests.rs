@@ -16,7 +16,7 @@ use atrium_liveupd::klp_driver::{
 };
 use atrium_liveupd::kmod_hotswap::{
     DrainOps, HotSwapError, HotSwapOutcome, HotSwapPhase, KmodHotSwapOrchestrator, KmodOps,
-    KmodPolicy, KmodPolicyRegistry, SwapRequest,
+    KmodPolicy, KmodPolicyRegistry, PolicyDrainOps, SwapRequest, SysctlOps, PRESERVE_CRTC_SYSCTL,
 };
 use atrium_liveupd::service_reload::{
     reload_service_via_socket, ServiceReloadError, MAX_FRAME_BYTES,
@@ -1240,4 +1240,288 @@ fn require_sig_1_co_stages_incumbent_sig_for_rollback_and_refuses_missing_sig_pr
     assert!(!staged_ko.exists());
     assert!(!staged_sig.exists());
     assert!(!staged_ko.parent().unwrap().exists());
+}
+
+#[derive(Clone)]
+struct MockProtocolBKmodOps {
+    loaded: std::rc::Rc<RefCell<bool>>,
+    loaded_bytes: std::rc::Rc<RefCell<Vec<u8>>>,
+    incumbent_file: PathBuf,
+    unload_calls: std::rc::Rc<RefCell<usize>>,
+    load_calls: std::rc::Rc<RefCell<usize>>,
+    fail_unload: bool,
+    fail_load_once: std::rc::Rc<RefCell<bool>>,
+    report_unloaded_on_certify: bool,
+    preserve_sysctl: std::rc::Rc<RefCell<Option<i32>>>,
+    consume_on_unload: bool,
+}
+
+impl MockProtocolBKmodOps {
+    fn new(
+        incumbent_file: PathBuf,
+        initial_bytes: Vec<u8>,
+        preserve_sysctl: std::rc::Rc<RefCell<Option<i32>>>,
+    ) -> Self {
+        Self {
+            loaded: std::rc::Rc::new(RefCell::new(true)),
+            loaded_bytes: std::rc::Rc::new(RefCell::new(initial_bytes)),
+            incumbent_file,
+            unload_calls: std::rc::Rc::new(RefCell::new(0)),
+            load_calls: std::rc::Rc::new(RefCell::new(0)),
+            fail_unload: false,
+            fail_load_once: std::rc::Rc::new(RefCell::new(false)),
+            report_unloaded_on_certify: false,
+            preserve_sysctl,
+            consume_on_unload: true,
+        }
+    }
+}
+
+impl KmodOps for MockProtocolBKmodOps {
+    fn is_loaded(&self, _module: &str) -> Result<bool, HotSwapError> {
+        if self.report_unloaded_on_certify && *self.load_calls.borrow() == 1 {
+            return Ok(false);
+        }
+        Ok(*self.loaded.borrow())
+    }
+
+    fn incumbent_path(&self, _module: &str) -> Result<PathBuf, HotSwapError> {
+        Ok(self.incumbent_file.clone())
+    }
+
+    fn kldunload(&self, module: &str) -> Result<(), HotSwapError> {
+        *self.unload_calls.borrow_mut() += 1;
+        if self.fail_unload {
+            return Err(HotSwapError::UnloadFailed(
+                module.to_owned(),
+                "device busy".into(),
+            ));
+        }
+        *self.loaded.borrow_mut() = false;
+        if self.consume_on_unload {
+            // Simulate atrium_display_detach() atomic_swap_int(&preserve_crtc_on_detach, 0).
+            if self.preserve_sysctl.borrow().is_some() {
+                *self.preserve_sysctl.borrow_mut() = Some(0);
+            }
+        }
+        Ok(())
+    }
+
+    fn kldload(&self, path: &Path) -> Result<(), HotSwapError> {
+        *self.load_calls.borrow_mut() += 1;
+        if *self.fail_load_once.borrow() {
+            *self.fail_load_once.borrow_mut() = false;
+            return Err(HotSwapError::Command("injected kldload failure".into()));
+        }
+        let bytes = fs::read(path).map_err(|e| HotSwapError::Command(e.to_string()))?;
+        *self.loaded_bytes.borrow_mut() = bytes;
+        *self.loaded.borrow_mut() = true;
+        Ok(())
+    }
+}
+
+struct MockSysctlOps {
+    preserve_val: std::rc::Rc<RefCell<Option<i32>>>,
+    writes: std::rc::Rc<RefCell<Vec<(String, i32)>>>,
+}
+
+impl MockSysctlOps {
+    fn new(initial: Option<i32>) -> Self {
+        Self {
+            preserve_val: std::rc::Rc::new(RefCell::new(initial)),
+            writes: std::rc::Rc::new(RefCell::new(Vec::new())),
+        }
+    }
+}
+
+impl SysctlOps for MockSysctlOps {
+    fn read_int(&self, name: &str) -> Result<i32, HotSwapError> {
+        if name != PRESERVE_CRTC_SYSCTL {
+            return Err(HotSwapError::DrainFailed(format!("unknown oid {name}")));
+        }
+        self.preserve_val
+            .borrow()
+            .ok_or_else(|| HotSwapError::DrainFailed(format!("sysctl {name} unknown oid")))
+    }
+
+    fn write_int(&self, name: &str, value: i32) -> Result<(), HotSwapError> {
+        if name != PRESERVE_CRTC_SYSCTL {
+            return Err(HotSwapError::DrainFailed(format!("unknown oid {name}")));
+        }
+        if self.preserve_val.borrow().is_none() {
+            return Err(HotSwapError::DrainFailed(format!("sysctl {name} unknown oid")));
+        }
+        if value != 0 && value != 1 {
+            return Err(HotSwapError::DrainFailed("EINVAL".into()));
+        }
+        *self.preserve_val.borrow_mut() = Some(value);
+        self.writes.borrow_mut().push((name.to_owned(), value));
+        Ok(())
+    }
+}
+
+#[test]
+fn protocol_b_hold_scanout_crtc_normal_swap_rollback_reset_and_missing_sysctl_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sk, _skp, _pkp, key_id, bk) = gen_test_keypair(0x81);
+
+    let old_bid = [0x81u8; 20];
+    let new_bid = [0x82u8; 20];
+    let old_ko = make_minimal_elf_with_build_id(&old_bid, 1);
+    let new_ko = make_minimal_elf_with_build_id(&new_bid, 2);
+
+    let old_path = dir.path().join("atrium_gpu_amd_display.ko");
+    let new_path = dir.path().join("atrium_gpu_amd_display.new.ko");
+    let sig_path = dir.path().join("atrium_gpu_amd_display.new.sig");
+    fs::write(&old_path, &old_ko).unwrap();
+    fs::write(&new_path, &new_ko).unwrap();
+    fs::write(
+        &sig_path,
+        sign_test_envelope(
+            &sk,
+            &key_id,
+            SigKind::Kmod,
+            10,
+            "atrium_gpu_amd_display.ko",
+            &new_bid,
+            &new_ko,
+        ),
+    )
+    .unwrap();
+
+    // 1. Missing sysctl -> fail-closed DrainFailed BEFORE kldunload.
+    let sysctl_missing = MockSysctlOps::new(None);
+    let kmod_missing = MockProtocolBKmodOps::new(
+        old_path.clone(),
+        old_ko.clone(),
+        std::rc::Rc::clone(&sysctl_missing.preserve_val),
+    );
+    let drain_missing = PolicyDrainOps::new(kmod_missing.clone(), sysctl_missing);
+    let orch_missing = KmodHotSwapOrchestrator::new(
+        KmodPolicyRegistry::with_defaults(),
+        kmod_missing,
+        drain_missing,
+        dir.path().join("staged-missing"),
+    );
+    let err_missing = orch_missing
+        .swap(&SwapRequest {
+            module_name: "atrium_gpu_amd_display",
+            candidate_ko_path: &new_path,
+            candidate_sig_path: &sig_path,
+            min_epoch: 1,
+            boot_keys: std::slice::from_ref(&bk),
+            timeout_ms: None,
+            dry_run: false,
+        })
+        .unwrap_err();
+    assert!(matches!(err_missing, HotSwapError::DrainFailed(_)));
+    assert_eq!(*orch_missing.kmod_ops.unload_calls.borrow(), 0);
+
+    // 2. Normal Protocol B swap: drain sets 1, quiesce verifies 1, detach consumes -> 0,
+    //    certify checks module loaded, resume confirms 0.
+    let sysctl_ok = MockSysctlOps::new(Some(0));
+    let kmod_ok = MockProtocolBKmodOps::new(
+        old_path.clone(),
+        old_ko.clone(),
+        std::rc::Rc::clone(&sysctl_ok.preserve_val),
+    );
+    let writes_ok = std::rc::Rc::clone(&sysctl_ok.writes);
+    let drain_ok = PolicyDrainOps::new(kmod_ok.clone(), sysctl_ok);
+    let orch_ok = KmodHotSwapOrchestrator::new(
+        KmodPolicyRegistry::with_defaults(),
+        kmod_ok,
+        drain_ok,
+        dir.path().join("staged-ok"),
+    );
+    let out = orch_ok
+        .swap(&SwapRequest {
+            module_name: "atrium_gpu_amd_display",
+            candidate_ko_path: &new_path,
+            candidate_sig_path: &sig_path,
+            min_epoch: 1,
+            boot_keys: std::slice::from_ref(&bk),
+            timeout_ms: None,
+            dry_run: false,
+        })
+        .unwrap();
+    assert!(matches!(out, HotSwapOutcome::Swapped { .. }));
+    assert_eq!(*orch_ok.kmod_ops.loaded_bytes.borrow(), new_ko);
+    assert_eq!(*writes_ok.borrow(), vec![(PRESERVE_CRTC_SYSCTL.to_owned(), 1)]);
+    assert_eq!(*orch_ok.drain_ops.sysctl_ops.preserve_val.borrow(), Some(0));
+
+    // 3. Rollback on kldunload failure (flag still 1) -> resume MUST reset sysctl back to 0!
+    let sysctl_unload_fail = MockSysctlOps::new(Some(0));
+    let mut kmod_unload_fail = MockProtocolBKmodOps::new(
+        old_path.clone(),
+        old_ko.clone(),
+        std::rc::Rc::clone(&sysctl_unload_fail.preserve_val),
+    );
+    kmod_unload_fail.fail_unload = true;
+    let writes_uf = std::rc::Rc::clone(&sysctl_unload_fail.writes);
+    let drain_uf = PolicyDrainOps::new(kmod_unload_fail.clone(), sysctl_unload_fail);
+    let orch_uf = KmodHotSwapOrchestrator::new(
+        KmodPolicyRegistry::with_defaults(),
+        kmod_unload_fail,
+        drain_uf,
+        dir.path().join("staged-uf"),
+    );
+    let err_uf = orch_uf
+        .swap(&SwapRequest {
+            module_name: "atrium_gpu_amd_display",
+            candidate_ko_path: &new_path,
+            candidate_sig_path: &sig_path,
+            min_epoch: 1,
+            boot_keys: std::slice::from_ref(&bk),
+            timeout_ms: None,
+            dry_run: false,
+        })
+        .unwrap_err();
+    assert!(matches!(err_uf, HotSwapError::UnloadFailed(_, _)));
+    assert_eq!(
+        *writes_uf.borrow(),
+        vec![
+            (PRESERVE_CRTC_SYSCTL.to_owned(), 1),
+            (PRESERVE_CRTC_SYSCTL.to_owned(), 0),
+        ]
+    );
+    assert_eq!(*orch_uf.drain_ops.sysctl_ops.preserve_val.borrow(), Some(0));
+
+    // 4. Rollback on kldload(new) failure (even if flag wasn't consumed) -> reloads old.ko and resets 1 -> 0!
+    let sysctl_rb = MockSysctlOps::new(Some(0));
+    let mut kmod_rb = MockProtocolBKmodOps::new(
+        old_path,
+        old_ko.clone(),
+        std::rc::Rc::clone(&sysctl_rb.preserve_val),
+    );
+    *kmod_rb.fail_load_once.borrow_mut() = true;
+    kmod_rb.consume_on_unload = false;
+    let writes_rb = std::rc::Rc::clone(&sysctl_rb.writes);
+    let drain_rb = PolicyDrainOps::new(kmod_rb.clone(), sysctl_rb);
+    let orch_rb = KmodHotSwapOrchestrator::new(
+        KmodPolicyRegistry::with_defaults(),
+        kmod_rb,
+        drain_rb,
+        dir.path().join("staged-rb-b"),
+    );
+    let err_rb = orch_rb
+        .swap(&SwapRequest {
+            module_name: "atrium_gpu_amd_display",
+            candidate_ko_path: &new_path,
+            candidate_sig_path: &sig_path,
+            min_epoch: 1,
+            boot_keys: &[bk],
+            timeout_ms: None,
+            dry_run: false,
+        })
+        .unwrap_err();
+    assert!(matches!(err_rb, HotSwapError::LoadNewRolledBack { .. }));
+    assert_eq!(*orch_rb.kmod_ops.loaded_bytes.borrow(), old_ko);
+    assert_eq!(
+        *writes_rb.borrow(),
+        vec![
+            (PRESERVE_CRTC_SYSCTL.to_owned(), 1),
+            (PRESERVE_CRTC_SYSCTL.to_owned(), 0),
+        ]
+    );
+    assert_eq!(*orch_rb.drain_ops.sysctl_ops.preserve_val.borrow(), Some(0));
 }

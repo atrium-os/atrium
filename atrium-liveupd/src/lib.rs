@@ -10,6 +10,7 @@
 pub mod ab_boot;
 pub mod gpu_drain;
 pub mod kexec;
+pub mod kexec_stub;
 pub mod klp_driver;
 pub mod kmod_hotswap;
 pub mod service_reload;

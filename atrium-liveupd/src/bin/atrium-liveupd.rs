@@ -5,10 +5,10 @@ use std::process::ExitCode;
 
 use atrium_ksig::BootKey;
 use atrium_liveupd::ab_boot::{
-    collect_ab_status, commit_ab, reboot_ab_with_options, rollback_ab, stage_ab, AbBootError,
-    CommitAbOutcome, CommitAbRequest, RebootAbRequest, RollbackAbRequest, StageAbRequest,
-    SysctlHealthChecker, TpmTier, DEFAULT_AB_STATE_PATH, DEFAULT_BOOT_DIR, DEFAULT_TPM_DEV_PATH,
-    MAX_BUNDLE_TOTAL_BYTES,
+    collect_ab_status, commit_ab, reboot_ab_with_kexec_options, rollback_ab, stage_ab,
+    AbBootError, CommitAbOutcome, CommitAbRequest, RebootAbRequest, RollbackAbRequest,
+    StageAbRequest, SysctlHealthChecker, TpmTier, DEFAULT_AB_STATE_PATH, DEFAULT_BOOT_DIR,
+    DEFAULT_TPM_DEV_PATH, MAX_BUNDLE_TOTAL_BYTES,
 };
 use atrium_liveupd::collect_live_update_status;
 use atrium_liveupd::gpu_drain::GpuHotswapDrainOps;
@@ -45,7 +45,7 @@ fn print_usage() {
          atrium-liveupd stage-ab --bundle-dir <dir> --manifest <boot.manifest> --sig <boot.manifest.sig> [--boot-key <pem>] [--root-toml <toml>] [--reason <str>] [--tpm-tier T|M|N]\n  \
          atrium-liveupd commit-ab [--boot-dir <dir>] [--bootfile <path>] [--health-cmd <path>]\n  \
          atrium-liveupd rollback-ab [--boot-dir <dir>] [--bootfile <path>]\n  \
-         atrium-liveupd reboot-ab [--tier-aware] [--dry-run] [--kexec] [--tpm-dev <path>] [--tpm-tier T|M|N] [--phys-segs-file <path>] [--boot-dir <dir>] [--json]\n  \
+         atrium-liveupd reboot-ab [--tier-aware] [--dry-run] [--kexec] [--stage-only] [--tpm-dev <path>] [--tpm-tier T|M|N] [--phys-segs-file <path>] [--boot-dir <dir>] [--json]\n  \
          atrium-liveupd ab-status [--json] [--boot-dir <dir>] [--bootfile <path>]\n  \
          atrium-liveupd serve [--socket <path>] [--snapshot <path>]"
     );
@@ -763,6 +763,7 @@ fn cmd_reboot_ab(args: &[String]) -> Result<(), String> {
     let mut tier_aware = true;
     let mut dry_run = false;
     let mut prefer_kexec = false;
+    let mut stage_only = false;
     let mut json = false;
     let mut tpm_dev = PathBuf::from(DEFAULT_TPM_DEV_PATH);
     let mut tpm_tier: Option<TpmTier> = None;
@@ -778,6 +779,7 @@ fn cmd_reboot_ab(args: &[String]) -> Result<(), String> {
             "--tier-aware" => tier_aware = true,
             "--dry-run" => dry_run = true,
             "--kexec" => prefer_kexec = true,
+            "--stage-only" => stage_only = true,
             "--json" => json = true,
             "--tpm-dev" if i + 1 < args.len() => {
                 tpm_dev = PathBuf::from(&args[i + 1]);
@@ -833,11 +835,12 @@ fn cmd_reboot_ab(args: &[String]) -> Result<(), String> {
         prefer_kexec,
         dry_run,
     };
-    let out = match reboot_ab_with_options(
+    let out = match reboot_ab_with_kexec_options(
         &req,
         &DevKlpBackend,
         tpm_tier,
         phys_segs_override.as_deref(),
+        stage_only,
     ) {
         Ok(out) => out,
         Err(AbBootError::RefusedTpmRequiresColdReboot(msg)) => {
@@ -846,6 +849,7 @@ fn cmd_reboot_ab(args: &[String]) -> Result<(), String> {
                     "action": "refused_tpm_requires_cold_reboot",
                     "tpm_present": true,
                     "reboot_mode": "cold_reboot",
+                    "staged": false,
                     "error": msg,
                 });
                 println!("{refusal}");
@@ -859,8 +863,13 @@ fn cmd_reboot_ab(args: &[String]) -> Result<(), String> {
         println!("{encoded}");
     } else {
         println!(
-            "reboot_mode={} tpm_present={} kernel_staged={} dry_run={} executed={}",
-            out.reboot_mode, out.tpm_present, out.kernel_staged, out.dry_run, out.executed
+            "reboot_mode={} tpm_present={} kernel_staged={} staged={} dry_run={} executed={}",
+            out.reboot_mode,
+            out.tpm_present,
+            out.kernel_staged,
+            out.staged,
+            out.dry_run,
+            out.executed
         );
     }
     Ok(())

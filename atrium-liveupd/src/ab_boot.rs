@@ -36,8 +36,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::kexec::{
-    enforce_tier_n_only, exec_kexec_reboot, parse_vm_phys_segs, stage_kexec_kernel, KexecError,
-    KexecOutcome, SecurityTier,
+    enforce_tier_n_only, exec_kexec_reboot, parse_vm_phys_segs, stage_kexec_kernel_with_options,
+    KexecError, KexecOutcome, SecurityTier,
 };
 use crate::klp_driver::KlpBackend;
 use crate::sig::{
@@ -1978,6 +1978,8 @@ pub struct RebootAbOutcome {
     pub allowed_modes: Vec<String>,
     pub staged_slot: Option<Slot>,
     pub kernel_staged: bool,
+    #[serde(default)]
+    pub staged: bool,
     pub dry_run: bool,
     pub executed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2060,6 +2062,23 @@ pub fn reboot_ab_with_options<B: KlpBackend>(
     tier_override: Option<TpmTier>,
     phys_segs_override: Option<&str>,
 ) -> Result<RebootAbOutcome, AbBootError> {
+    reboot_ab_with_kexec_options(req, klp_backend, tier_override, phys_segs_override, false)
+}
+
+/// Extended entry point for `reboot_ab` also supporting `--stage-only` (`kexec_load(2)`
+/// verification + clean unload without rebooting, strictly Tier-N-only).
+pub fn reboot_ab_with_kexec_options<B: KlpBackend>(
+    req: &RebootAbRequest<'_>,
+    klp_backend: &B,
+    tier_override: Option<TpmTier>,
+    phys_segs_override: Option<&str>,
+    stage_only: bool,
+) -> Result<RebootAbOutcome, AbBootError> {
+    if stage_only && !req.prefer_kexec {
+        return Err(AbBootError::InvalidState(
+            "--stage-only requires --kexec".into(),
+        ));
+    }
     let mut ab_state = AbBootState::load_bounded(req.ab_state_path)?;
     let mut orch_state = OrchestratorState::load_bounded(req.state_path)?;
 
@@ -2136,7 +2155,7 @@ pub fn reboot_ab_with_options<B: KlpBackend>(
 
     let reboot_mode_str = selected_mode.as_str().to_owned();
 
-    let (action, kexec_outcome, executed) = match selected_mode {
+    let (action, kexec_outcome, staged, executed) = match selected_mode {
         RebootMethod::ColdReboot => {
             ab_state.last_reboot_mode = Some(reboot_mode_str.clone());
             ab_state.save_root_only(req.ab_state_path)?;
@@ -2149,7 +2168,7 @@ pub fn reboot_ab_with_options<B: KlpBackend>(
             )?;
 
             if req.dry_run {
-                (Some("cold_reboot_dry_run".to_owned()), None, false)
+                (Some("cold_reboot_dry_run".to_owned()), None, false, false)
             } else {
                 let status = Command::new("/sbin/reboot")
                     .stdin(Stdio::null())
@@ -2167,7 +2186,7 @@ pub fn reboot_ab_with_options<B: KlpBackend>(
                         "/sbin/reboot exited with status {status}"
                     )));
                 }
-                (Some("cold_reboot".to_owned()), None, true)
+                (Some("cold_reboot".to_owned()), None, false, true)
             }
         }
         RebootMethod::Kexec => {
@@ -2178,12 +2197,13 @@ pub fn reboot_ab_with_options<B: KlpBackend>(
                 Some(text) => Some(parse_vm_phys_segs(text)?),
                 None => None,
             };
-            let kout = stage_kexec_kernel(
+            let kout = stage_kexec_kernel_with_options(
                 &kpath,
                 req.tpm_dev_path,
                 SecurityTier::from(effective_tier),
                 parsed_phys.as_deref(),
                 req.dry_run,
+                stage_only,
             )
             .map_err(|e| match e {
                 KexecError::RefusedTpmRequiresColdReboot(m) => {
@@ -2202,11 +2222,13 @@ pub fn reboot_ab_with_options<B: KlpBackend>(
                 klp_backend,
             )?;
 
-            if req.dry_run {
-                (Some(kout.action.clone()), Some(kout), false)
+            if req.dry_run || stage_only {
+                let act = kout.action.clone();
+                let stg = kout.staged;
+                (Some(act), Some(kout), stg, false)
             } else {
                 exec_kexec_reboot()?;
-                (Some("kexec_executed".to_owned()), Some(kout), true)
+                (Some("kexec_executed".to_owned()), Some(kout), true, true)
             }
         }
     };
@@ -2218,6 +2240,7 @@ pub fn reboot_ab_with_options<B: KlpBackend>(
         allowed_modes,
         staged_slot,
         kernel_staged,
+        staged,
         dry_run: req.dry_run,
         executed,
         action,

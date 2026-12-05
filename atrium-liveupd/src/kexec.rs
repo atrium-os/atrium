@@ -18,6 +18,10 @@ use std::path::{Component, Path};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::kexec_stub::{
+    build_freebsd_arm64_kexec_plan, is_freebsd_arm64_kva_elf, Arm64KexecBufferSegment,
+    FreeBsdArm64BootParams,
+};
 use crate::sig::{read_file_bounded, SigVerifyError};
 
 #[cfg(unix)]
@@ -126,6 +130,8 @@ pub struct KexecOutcome {
     pub entry_paddr: u64,
     pub segment_count: usize,
     pub segments: Vec<ParsedKexecSegment>,
+    #[serde(default)]
+    pub staged: bool,
     pub dry_run: bool,
     pub executed: bool,
 }
@@ -714,6 +720,26 @@ pub fn stage_kexec_kernel(
     phys_segs_override: Option<&[PhysMemRange]>,
     dry_run: bool,
 ) -> Result<KexecOutcome, KexecError> {
+    stage_kexec_kernel_with_options(
+        kernel_path,
+        tpm_dev_path,
+        tier,
+        phys_segs_override,
+        dry_run,
+        false,
+    )
+}
+
+/// Extended `kexec` staging entry point supporting `--stage-only` (invokes real
+/// `SYS_kexec_load` to verify kernel acceptance, then cleanly unloads without rebooting).
+pub fn stage_kexec_kernel_with_options(
+    kernel_path: &Path,
+    tpm_dev_path: &Path,
+    tier: SecurityTier,
+    phys_segs_override: Option<&[PhysMemRange]>,
+    dry_run: bool,
+    stage_only: bool,
+) -> Result<KexecOutcome, KexecError> {
     enforce_tier_n_only(tpm_dev_path, tier)?;
 
     let elf_bytes = read_file_bounded(
@@ -722,6 +748,122 @@ pub fn stage_kexec_kernel(
         MAX_KEXEC_ELF_BYTES,
         "kexec kernel ELF",
     )?;
+
+    if is_freebsd_arm64_kva_elf(&elf_bytes)? {
+        let resolved_phys: Option<Vec<PhysMemRange>> = match phys_segs_override {
+            Some(segs) => Some(segs.to_vec()),
+            None => {
+                #[cfg(target_os = "freebsd")]
+                {
+                    Some(read_vm_phys_segs_sysctl()?)
+                }
+                #[cfg(not(target_os = "freebsd"))]
+                {
+                    if !dry_run {
+                        return Err(KexecError::UnsupportedPlatform(
+                            "cannot execute kexec_load(2) outside FreeBSD".into(),
+                        ));
+                    }
+                    None
+                }
+            }
+        };
+
+        if let Some(segs) = resolved_phys.as_deref() {
+            let plan = build_freebsd_arm64_kexec_plan(
+                &elf_bytes,
+                segs,
+                &FreeBsdArm64BootParams::default(),
+            )?;
+            let parsed_segs: Vec<ParsedKexecSegment> = plan
+                .segments
+                .iter()
+                .map(|s| ParsedKexecSegment {
+                    file_offset: 0,
+                    bufsz: s.data.len(),
+                    mem_paddr: s.mem_paddr,
+                    memsz: s.memsz,
+                    vaddr: s.vaddr,
+                })
+                .collect();
+
+            if dry_run {
+                return Ok(KexecOutcome {
+                    action: if stage_only {
+                        "kexec_stage_only_dry_run".to_owned()
+                    } else {
+                        "kexec_dry_run".to_owned()
+                    },
+                    entry_paddr: plan.tramp_pa,
+                    segment_count: parsed_segs.len(),
+                    segments: parsed_segs,
+                    staged: false,
+                    dry_run: true,
+                    executed: false,
+                });
+            }
+
+            stage_kexec_plan_syscall(plan.tramp_pa, &plan.segments)?;
+            if stage_only {
+                unload_kexec_image()?;
+                return Ok(KexecOutcome {
+                    action: "kexec_stage_only".to_owned(),
+                    entry_paddr: plan.tramp_pa,
+                    segment_count: parsed_segs.len(),
+                    segments: parsed_segs,
+                    staged: true,
+                    dry_run: false,
+                    executed: false,
+                });
+            }
+
+            return Ok(KexecOutcome {
+                action: "kexec_staged".to_owned(),
+                entry_paddr: plan.tramp_pa,
+                segment_count: parsed_segs.len(),
+                segments: parsed_segs,
+                staged: true,
+                dry_run: false,
+                executed: true,
+            });
+        }
+
+        // Dry-run outside FreeBSD with no --phys-segs-file: still validate KVA ELF structure.
+        let synthetic_probe = [PhysMemRange {
+            start: 0x4000_0000,
+            end: 0x4000_0000 + MAX_KEXEC_TOTAL_MEM_BYTES,
+        }];
+        let plan = build_freebsd_arm64_kexec_plan(
+            &elf_bytes,
+            &synthetic_probe,
+            &FreeBsdArm64BootParams::default(),
+        )?;
+        let parsed_segs: Vec<ParsedKexecSegment> = plan
+            .segments
+            .iter()
+            .map(|s| ParsedKexecSegment {
+                file_offset: 0,
+                bufsz: s.data.len(),
+                mem_paddr: s.mem_paddr,
+                memsz: s.memsz,
+                vaddr: s.vaddr,
+            })
+            .collect();
+        return Ok(KexecOutcome {
+            action: if stage_only {
+                "kexec_stage_only_dry_run".to_owned()
+            } else {
+                "kexec_dry_run".to_owned()
+            },
+            entry_paddr: plan.tramp_pa,
+            segment_count: parsed_segs.len(),
+            segments: parsed_segs,
+            staged: false,
+            dry_run: true,
+            executed: false,
+        });
+    }
+
     let image = parse_kernel_elf64(&elf_bytes)?;
 
     match phys_segs_override {
@@ -743,25 +885,133 @@ pub fn stage_kexec_kernel(
 
     if dry_run {
         return Ok(KexecOutcome {
-            action: "kexec_dry_run".to_owned(),
+            action: if stage_only {
+                "kexec_stage_only_dry_run".to_owned()
+            } else {
+                "kexec_dry_run".to_owned()
+            },
             entry_paddr: image.entry_paddr,
             segment_count: image.segments.len(),
             segments: image.segments,
+            staged: false,
             dry_run: true,
             executed: false,
         });
     }
 
     stage_kexec_syscall(&elf_bytes, &image)?;
+    if stage_only {
+        unload_kexec_image()?;
+        return Ok(KexecOutcome {
+            action: "kexec_stage_only".to_owned(),
+            entry_paddr: image.entry_paddr,
+            segment_count: image.segments.len(),
+            segments: image.segments,
+            staged: true,
+            dry_run: false,
+            executed: false,
+        });
+    }
 
     Ok(KexecOutcome {
         action: "kexec_staged".to_owned(),
         entry_paddr: image.entry_paddr,
         segment_count: image.segments.len(),
         segments: image.segments,
+        staged: true,
         dry_run: false,
         executed: true,
     })
+}
+
+#[cfg(target_os = "freebsd")]
+fn stage_kexec_plan_syscall(
+    entry_paddr: u64,
+    segments: &[Arm64KexecBufferSegment],
+) -> Result<(), KexecError> {
+    if segments.is_empty() || segments.len() > KEXEC_SEGMENT_MAX {
+        return Err(KexecError::SegmentValidation(format!(
+            "kexec segment count {} outside 1..={KEXEC_SEGMENT_MAX}",
+            segments.len()
+        )));
+    }
+    let mut kexec_segs: Vec<KexecSegment> = Vec::with_capacity(segments.len());
+    for seg in segments {
+        if seg.data.len() > seg.memsz || seg.memsz == 0 {
+            return Err(KexecError::SegmentValidation(
+                "invalid kexec buffer segment bounds".into(),
+            ));
+        }
+        kexec_segs.push(KexecSegment {
+            buf: seg.data.as_ptr().cast(),
+            bufsz: seg.data.len(),
+            mem: seg.mem_paddr,
+            memsz: seg.memsz,
+        });
+    }
+
+    // SAFETY:
+    // 1. Every `seg.data` buffer in `segments` stays alive and unmoved for the entire syscall.
+    // 2. Each `kexec_segs[i]` has `bufsz <= memsz`, page-aligned `mem`/`memsz`, and fits
+    //    within a single `vm.phys_segs` range.
+    // 3. `kexec_segs` is a valid `repr(C)` slice of `1..=KEXEC_SEGMENT_MAX` `KexecSegment`s,
+    //    and `flags` is `0` per `kexec_load(2)`.
+    let rc = unsafe {
+        libc::syscall(
+            SYS_KEXEC_LOAD,
+            entry_paddr,
+            kexec_segs.len() as libc::c_ulong,
+            kexec_segs.as_ptr(),
+            0 as libc::c_ulong,
+        )
+    };
+    if rc != 0 {
+        return Err(KexecError::SyscallFailed(format!(
+            "SYS_kexec_load({SYS_KEXEC_LOAD}) failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "freebsd"))]
+fn stage_kexec_plan_syscall(
+    _entry_paddr: u64,
+    _segments: &[Arm64KexecBufferSegment],
+) -> Result<(), KexecError> {
+    Err(KexecError::UnsupportedPlatform(
+        "kexec_load(2) requires FreeBSD".into(),
+    ))
+}
+
+/// Unload any currently staged `kexec` image (`kexec_load(0, 0, NULL, 0)`).
+#[cfg(target_os = "freebsd")]
+pub fn unload_kexec_image() -> Result<(), KexecError> {
+    // SAFETY: `nseg == 0` with `segments == NULL` and `flags == 0` is the documented
+    // `kern_kexec_load` unload invocation freeing any staged `kexec_obj`.
+    let rc = unsafe {
+        libc::syscall(
+            SYS_KEXEC_LOAD,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            std::ptr::null::<KexecSegment>(),
+            0 as libc::c_ulong,
+        )
+    };
+    if rc != 0 {
+        return Err(KexecError::SyscallFailed(format!(
+            "SYS_kexec_load({SYS_KEXEC_LOAD}) unload failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "freebsd"))]
+pub fn unload_kexec_image() -> Result<(), KexecError> {
+    Err(KexecError::UnsupportedPlatform(
+        "kexec_load(2) requires FreeBSD".into(),
+    ))
 }
 
 #[cfg(target_os = "freebsd")]

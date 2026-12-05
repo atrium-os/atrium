@@ -1268,9 +1268,20 @@ pub fn validate_db_esl(
 
 // ── CMS / PKCS#7 SignedData (for EFI_VARIABLE_AUTHENTICATION_2 & PE) ─────────
 
+enum EncapContent {
+    /// Standard CMS `[0] EXPLICIT OCTET STRING` (`0x04`): `bytes` is both the
+    /// encapsulated payload and the `messageDigest` preimage.
+    OctetString(Vec<u8>),
+    /// Authenticode / FreeBSD `uefisign(8)` `[0] EXPLICIT SEQUENCE` (`0x30`):
+    /// `tlv` is the full `SpcIndirectDataContent` `SEQUENCE` TLV (`0x30 || len || value`),
+    /// and `value` is the inner content octets hashed for `messageDigest` (RFC 2315 §9.3 /
+    /// OpenSSL `PKCS7_dataDigest` / `uefisign.c`).
+    Sequence { tlv: Vec<u8>, value: Vec<u8> },
+}
+
 struct ParsedSignedData {
     encap_oid: Vec<u8>,
-    encap_content: Option<Vec<u8>>,
+    encap_content: Option<EncapContent>,
     certs_der: Vec<Vec<u8>>,
     signer_issuer_der: Vec<u8>,
     signer_serial_der: Vec<u8>,
@@ -1405,7 +1416,18 @@ fn parse_cms_signed_data(der: &[u8]) -> Result<ParsedSignedData> {
         let mut wc = DerCursor::new(wrap.value);
         let inner = wc.next_tlv()?;
         wc.ensure_empty()?;
-        Some(inner.value.to_vec())
+        match inner.tag {
+            TAG_OCTET_STRING => Some(EncapContent::OctetString(inner.value.to_vec())),
+            TAG_SEQUENCE if encap_oid == OID_SPC_INDIRECT_DATA => Some(EncapContent::Sequence {
+                tlv: inner.tlv.to_vec(),
+                value: inner.value.to_vec(),
+            }),
+            _ => {
+                return Err(TpmError::Framing(
+                    "CMS encapContentInfo has unsupported inner tag",
+                ));
+            }
+        }
     } else {
         None
     };
@@ -1452,6 +1474,13 @@ fn parse_cms_signed_data(der: &[u8]) -> Result<ParsedSignedData> {
     let mut sda_cur = DerCursor::new(si_dig_alg.value);
     if sda_cur.expect_tag(TAG_OID)?.value != OID_SHA256 {
         return Err(TpmError::Crypto("CMS SignerInfo digestAlgorithm is not SHA-256"));
+    }
+    if !sda_cur.is_empty() {
+        let param = sda_cur.expect_tag(TAG_NULL)?;
+        if !param.value.is_empty() {
+            return Err(TpmError::Framing("CMS SignerInfo SHA-256 parameter must be NULL"));
+        }
+        sda_cur.ensure_empty()?;
     }
 
     let signed_attrs = s_cur.expect_tag(0xA0)?;
@@ -2097,6 +2126,10 @@ fn extract_spc_indirect_sha256(content: &[u8]) -> Result<[u8; 32]> {
     if data_oid.value != OID_SPC_PE_IMAGE_DATA {
         return Err(TpmError::Framing("Authenticode SpcIndirectData is not PE image data"));
     }
+    if !d_cur.is_empty() {
+        let _ = d_cur.next_tlv()?;
+        d_cur.ensure_empty()?;
+    }
 
     let mut di_cur = DerCursor::new(digest_info.value);
     let alg = di_cur.expect_tag(TAG_SEQUENCE)?;
@@ -2106,6 +2139,13 @@ fn extract_spc_indirect_sha256(content: &[u8]) -> Result<[u8; 32]> {
     let mut a_cur = DerCursor::new(alg.value);
     if a_cur.expect_tag(TAG_OID)?.value != OID_SHA256 {
         return Err(TpmError::Crypto("Authenticode DigestInfo algorithm is not SHA-256"));
+    }
+    if !a_cur.is_empty() {
+        let param = a_cur.expect_tag(TAG_NULL)?;
+        if !param.value.is_empty() {
+            return Err(TpmError::Framing("Authenticode DigestInfo SHA-256 parameter must be NULL"));
+        }
+        a_cur.ensure_empty()?;
     }
     let arr: [u8; 32] = dig
         .value
@@ -2248,17 +2288,18 @@ pub fn verify_pe_image_p256(
     if cms.encap_oid != OID_SPC_INDIRECT_DATA {
         return Err(TpmError::Framing("PE CMS content is not SPC_INDIRECT_DATA_OBJID"));
     }
-    let spc_content = cms
-        .encap_content
-        .as_deref()
-        .ok_or(TpmError::Framing("PE CMS missing SpcIndirectDataContent"))?;
-    let embedded_digest = extract_spc_indirect_sha256(spc_content)?;
+    let (spc_tlv, digest_preimage): (&[u8], &[u8]) = match cms.encap_content.as_ref() {
+        Some(EncapContent::OctetString(bytes)) => (bytes.as_slice(), bytes.as_slice()),
+        Some(EncapContent::Sequence { tlv, value }) => (tlv.as_slice(), value.as_slice()),
+        None => return Err(TpmError::Framing("PE CMS missing SpcIndirectDataContent")),
+    };
+    let embedded_digest = extract_spc_indirect_sha256(spc_tlv)?;
     let actual_digest = pe_authenticode_sha256(image)?;
     if !ct_eq(&embedded_digest, &actual_digest) {
         return Err(TpmError::Crypto("PE Authenticode SHA-256 digest mismatch"));
     }
 
-    let spc_digest = sha256(spc_content);
+    let spc_digest = sha256(digest_preimage);
     let signer_cert_sha256 = verify_cms_p256(&cms, &spc_digest, trusted_certs_der)?;
 
     Ok(PeVerification {

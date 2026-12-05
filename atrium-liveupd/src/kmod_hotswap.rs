@@ -364,18 +364,136 @@ impl KmodOps for FreeBsdKmodOps {
     }
 }
 
-/// Default FreeBSD drain/certify implementation verifying module presence
-/// and honoring policy bounds; subsystem-specific hooks (e.g. `frescod` tier-2
-/// pin or `wpa_supplicant` quiesce) plug into this seam.
-#[derive(Debug, Default, Clone)]
-pub struct FreeBsdDrainOps;
+/// FreeBSD sysctl OID controlling Protocol B one-shot CRTC scanout
+/// preservation across `atrium_gpu_amd_display` detach.
+pub const PRESERVE_CRTC_SYSCTL: &str = "hw.atrium_display.preserve_crtc_on_detach";
 
-impl DrainOps for FreeBsdDrainOps {
-    fn drain(&self, _policy: &KmodPolicy, _timeout_ms: u32) -> Result<(), HotSwapError> {
+/// Abstraction over integer sysctl read/write operations for deterministic
+/// unit testing and real FreeBSD `/sbin/sysctl` execution.
+pub trait SysctlOps {
+    fn read_int(&self, name: &str) -> Result<i32, HotSwapError>;
+    fn write_int(&self, name: &str, value: i32) -> Result<(), HotSwapError>;
+}
+
+fn validate_sysctl_oid(name: &str) -> Result<(), HotSwapError> {
+    if name.is_empty() || name.len() > 128 {
+        return Err(HotSwapError::DrainFailed(format!(
+            "invalid sysctl OID '{name}': length out of range 1..=128"
+        )));
+    }
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        return Err(HotSwapError::DrainFailed(format!(
+            "invalid sysctl OID '{name}': must start and end with ASCII alphanumeric"
+        )));
+    }
+    if name.contains("..") {
+        return Err(HotSwapError::DrainFailed(format!(
+            "invalid sysctl OID '{name}': must not contain '..'"
+        )));
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+    {
+        return Err(HotSwapError::DrainFailed(format!(
+            "invalid sysctl OID '{name}': disallowed characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Real FreeBSD `/sbin/sysctl` implementation (zero shell invocation).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FreeBsdSysctlOps;
+
+impl SysctlOps for FreeBsdSysctlOps {
+    fn read_int(&self, name: &str) -> Result<i32, HotSwapError> {
+        validate_sysctl_oid(name)?;
+        let out = Command::new("/sbin/sysctl")
+            .arg("-n")
+            .arg(name)
+            .output()
+            .map_err(|e| HotSwapError::DrainFailed(format!("exec /sbin/sysctl {name}: {e}")))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(HotSwapError::DrainFailed(format!(
+                "sysctl {name} unavailable: {}",
+                stderr.trim()
+            )));
+        }
+        if out.stdout.len() > 64 {
+            return Err(HotSwapError::DrainFailed(format!(
+                "sysctl {name} output exceeds 64 bytes"
+            )));
+        }
+        let raw = std::str::from_utf8(&out.stdout).map_err(|_| {
+            HotSwapError::DrainFailed(format!("sysctl {name} output is not valid UTF-8"))
+        })?;
+        raw.trim().parse::<i32>().map_err(|_| {
+            HotSwapError::DrainFailed(format!(
+                "unparseable sysctl {name} integer value '{}'",
+                raw.trim()
+            ))
+        })
+    }
+
+    fn write_int(&self, name: &str, value: i32) -> Result<(), HotSwapError> {
+        validate_sysctl_oid(name)?;
+        let arg = format!("{name}={value}");
+        let out = Command::new("/sbin/sysctl")
+            .arg(&arg)
+            .output()
+            .map_err(|e| HotSwapError::DrainFailed(format!("exec /sbin/sysctl {arg}: {e}")))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(HotSwapError::DrainFailed(format!(
+                "sysctl {arg} failed: {}",
+                stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Policy-driven [`DrainOps`] implementation wiring [`DrainStrategy::HoldScanoutCrtc`]
+/// (Protocol B) via injectable [`KmodOps`] and [`SysctlOps`].
+#[derive(Debug, Clone)]
+pub struct PolicyDrainOps<K: KmodOps, S: SysctlOps> {
+    pub kmod_ops: K,
+    pub sysctl_ops: S,
+}
+
+impl<K: KmodOps, S: SysctlOps> PolicyDrainOps<K, S> {
+    pub fn new(kmod_ops: K, sysctl_ops: S) -> Self {
+        Self {
+            kmod_ops,
+            sysctl_ops,
+        }
+    }
+}
+
+impl<K: KmodOps, S: SysctlOps> DrainOps for PolicyDrainOps<K, S> {
+    fn drain(&self, policy: &KmodPolicy, _timeout_ms: u32) -> Result<(), HotSwapError> {
+        if policy.strategy != DrainStrategy::HoldScanoutCrtc {
+            return Ok(());
+        }
+        // Fail closed before kldunload if the Protocol B sysctl does not exist.
+        let _current = self.sysctl_ops.read_int(PRESERVE_CRTC_SYSCTL)?;
+        self.sysctl_ops.write_int(PRESERVE_CRTC_SYSCTL, 1)?;
         Ok(())
     }
 
-    fn quiesce(&self, _policy: &KmodPolicy) -> Result<(), HotSwapError> {
+    fn quiesce(&self, policy: &KmodPolicy) -> Result<(), HotSwapError> {
+        if policy.strategy != DrainStrategy::HoldScanoutCrtc {
+            return Ok(());
+        }
+        let val = self.sysctl_ops.read_int(PRESERVE_CRTC_SYSCTL)?;
+        if val != 1 {
+            return Err(HotSwapError::DrainFailed(format!(
+                "{PRESERVE_CRTC_SYSCTL} is {val}, expected 1 before kldunload"
+            )));
+        }
         Ok(())
     }
 
@@ -383,8 +501,7 @@ impl DrainOps for FreeBsdDrainOps {
         if !policy.certify_required {
             return Ok(());
         }
-        let ops = FreeBsdKmodOps;
-        if !ops.is_loaded(&policy.name)? {
+        if !self.kmod_ops.is_loaded(&policy.name)? {
             return Err(HotSwapError::Command(format!(
                 "post-load check: module '{}' not reported loaded by kldstat",
                 policy.name
@@ -393,8 +510,44 @@ impl DrainOps for FreeBsdDrainOps {
         Ok(())
     }
 
-    fn resume(&self, _policy: &KmodPolicy) -> Result<(), HotSwapError> {
+    fn resume(&self, policy: &KmodPolicy) -> Result<(), HotSwapError> {
+        if policy.strategy != DrainStrategy::HoldScanoutCrtc {
+            return Ok(());
+        }
+        let val = self
+            .sysctl_ops
+            .read_int(PRESERVE_CRTC_SYSCTL)
+            .map_err(|e| HotSwapError::Command(e.to_string()))?;
+        if val != 0 {
+            self.sysctl_ops
+                .write_int(PRESERVE_CRTC_SYSCTL, 0)
+                .map_err(|e| HotSwapError::Command(e.to_string()))?;
+        }
         Ok(())
+    }
+}
+
+/// Default FreeBSD drain/certify implementation verifying module presence,
+/// executing Protocol B (`HoldScanoutCrtc`) via `/sbin/sysctl`, and honoring
+/// policy bounds; GPU Protocol A socket hooks plug into [`crate::gpu_drain::GpuHotswapDrainOps`].
+#[derive(Debug, Default, Clone)]
+pub struct FreeBsdDrainOps;
+
+impl DrainOps for FreeBsdDrainOps {
+    fn drain(&self, policy: &KmodPolicy, timeout_ms: u32) -> Result<(), HotSwapError> {
+        PolicyDrainOps::new(FreeBsdKmodOps, FreeBsdSysctlOps).drain(policy, timeout_ms)
+    }
+
+    fn quiesce(&self, policy: &KmodPolicy) -> Result<(), HotSwapError> {
+        PolicyDrainOps::new(FreeBsdKmodOps, FreeBsdSysctlOps).quiesce(policy)
+    }
+
+    fn certify(&self, policy: &KmodPolicy) -> Result<(), HotSwapError> {
+        PolicyDrainOps::new(FreeBsdKmodOps, FreeBsdSysctlOps).certify(policy)
+    }
+
+    fn resume(&self, policy: &KmodPolicy) -> Result<(), HotSwapError> {
+        PolicyDrainOps::new(FreeBsdKmodOps, FreeBsdSysctlOps).resume(policy)
     }
 }
 

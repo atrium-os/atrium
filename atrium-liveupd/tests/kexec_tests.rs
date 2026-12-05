@@ -7,7 +7,14 @@ use atrium_liveupd::ab_boot::{
 use atrium_liveupd::klp_driver::{KlpBackend, KlpError, KlpStatusSnapshot};
 use atrium_liveupd::kexec::{
     enforce_tier_n_only, parse_kernel_elf64, parse_vm_phys_segs, stage_kexec_kernel,
-    validate_segments_in_phys_segs, KexecError, SecurityTier, KEXEC_SEGMENT_MAX,
+    stage_kexec_kernel_with_options, validate_segments_in_phys_segs, KexecError, SecurityTier,
+    KEXEC_SEGMENT_MAX,
+};
+use atrium_liveupd::kexec_stub::{
+    build_freebsd_arm64_kexec_plan, is_freebsd_arm64_kva_elf, FreeBsdArm64BootParams,
+    ARM64_TRAMPOLINE_INSNS, FREEBSD_ARM64_KERNBASE, FREEBSD_ARM64_KERNEL_ALIGN,
+    FREEBSD_ARM64_TRAMP_SIZE, MODINFOMD_DTBP, MODINFOMD_ENVP, MODINFOMD_HOWTO, MODINFOMD_KERNEND,
+    MODINFO_ADDR, MODINFO_END, MODINFO_METADATA, MODINFO_NAME, MODINFO_SIZE, MODINFO_TYPE,
 };
 
 #[derive(Default)]
@@ -551,5 +558,376 @@ fn kexec_refuses_tpm_dev_and_non_tier_n_with_json_action_and_nonzero_exit() {
             None,
         ),
         Err(AbBootError::RefusedTpmRequiresColdReboot(_))
+    ));
+}
+
+#[test]
+fn freebsd_arm64_kva_kexec_plan_relocates_builds_modulep_and_validates_trampoline() {
+    // Realistic FreeBSD arm64 ELF64:
+    // - Segment 0 (RX text): p_vaddr = KERNBASE + 0x1c0 (unaligned text_start), p_paddr = same
+    // - Segment 1 (RW data+bss): p_vaddr = KERNBASE + 0x2080 (sub-page aligned), unaligned p_memsz
+    let seg0_off = 0x1c0usize;
+    let seg0_bytes = vec![0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let seg1_off = 0x1080usize;
+    let seg1_bytes = vec![0xaau8, 0xbb, 0xcc, 0xdd];
+    let e_entry = FREEBSD_ARM64_KERNBASE + 0x1c4;
+
+    let mut elf = build_elf64(
+        183, // EM_AARCH64
+        e_entry,
+        &[
+            PhdrSpec {
+                p_type: 1, // PT_LOAD RX
+                p_flags: 5,
+                p_offset: seg0_off as u64,
+                p_vaddr: FREEBSD_ARM64_KERNBASE + 0x1c0,
+                p_paddr: FREEBSD_ARM64_KERNBASE + 0x1c0,
+                p_filesz: seg0_bytes.len() as u64,
+                p_memsz: 0x1000,
+            },
+            PhdrSpec {
+                p_type: 1, // PT_LOAD RW with sub-page offset and BSS tail
+                p_flags: 6,
+                p_offset: seg1_off as u64,
+                p_vaddr: FREEBSD_ARM64_KERNBASE + 0x2080,
+                p_paddr: FREEBSD_ARM64_KERNBASE + 0x2080,
+                p_filesz: seg1_bytes.len() as u64,
+                p_memsz: 0x1230,
+            },
+        ],
+        0x2000,
+    );
+    elf[seg0_off..seg0_off + seg0_bytes.len()].copy_from_slice(&seg0_bytes);
+    elf[seg1_off..seg1_off + seg1_bytes.len()].copy_from_slice(&seg1_bytes);
+
+    assert!(is_freebsd_arm64_kva_elf(&elf).unwrap());
+
+    let phys_segs = parse_vm_phys_segs(SYNTHETIC_PHYS_SEGS).unwrap();
+    // Minimal synthetic FDT blob (magic 0xd00dfeed, totalsize 40).
+    let mut dtb = vec![0u8; 64];
+    dtb[0..4].copy_from_slice(&[0xd0, 0x0d, 0xfe, 0xed]);
+    dtb[4..8].copy_from_slice(&64u32.to_be_bytes());
+
+    let plan = build_freebsd_arm64_kexec_plan(
+        &elf,
+        &phys_segs,
+        &FreeBsdArm64BootParams {
+            boothowto: 0x1000,
+            kenv: &[("acpi.rsdp", "0x41000000"), ("vfs.root.mountfrom", "tessera:root")],
+            dtb_bytes: Some(&dtb),
+        },
+    )
+    .unwrap();
+
+    // Verify 2 MiB alignment of kernel_pa, trampoline seg 0, and ascending physical addresses.
+    assert_eq!(plan.segments.len(), 3);
+    assert_eq!(plan.tramp_pa, 0x4000_0000);
+    assert_eq!(plan.segments[0].mem_paddr, plan.tramp_pa);
+    assert_eq!(plan.segments[0].memsz, FREEBSD_ARM64_TRAMP_SIZE);
+    assert_eq!(plan.kernel_pa % FREEBSD_ARM64_KERNEL_ALIGN, 0);
+    assert_eq!(plan.kernel_pa, 0x4020_0000);
+    assert_eq!(plan.kernel_entry_pa, plan.kernel_pa + 0x1c4);
+    assert_eq!(plan.segments[1].mem_paddr, plan.kernel_pa);
+    assert!(plan.segments[2].mem_paddr >= plan.kernel_pa + plan.segments[1].memsz as u64);
+
+    // Verify relocated PT_LOAD bytes inside contiguous kernel buffer.
+    let kbuf = &plan.segments[1].data;
+    assert_eq!(&kbuf[0x1c0..0x1c0 + seg0_bytes.len()], seg0_bytes.as_slice());
+    assert_eq!(&kbuf[0x2080..0x2080 + seg1_bytes.len()], seg1_bytes.as_slice());
+    assert!(kbuf[0x2080 + seg1_bytes.len()..0x2080 + 0x1230].iter().all(|&b| b == 0));
+
+    // Verify modulep KVA is >= KERNBASE and preload_metadata parses cleanly per subr_module.c.
+    assert!(plan.modulep_va >= FREEBSD_ARM64_KERNBASE);
+    assert_eq!(
+        plan.modulep_va - FREEBSD_ARM64_KERNBASE,
+        plan.modulep_pa - plan.kernel_pa
+    );
+    let meta_seg = &plan.segments[2];
+    let mod_off = (plan.modulep_pa - meta_seg.mem_paddr) as usize;
+    let mod_bytes = &meta_seg.data[mod_off..];
+    let mut cur = 0usize;
+    let mut saw = Vec::new();
+    loop {
+        let tag = u32::from_le_bytes(mod_bytes[cur..cur + 4].try_into().unwrap());
+        let len = u32::from_le_bytes(mod_bytes[cur + 4..cur + 8].try_into().unwrap()) as usize;
+        if tag == MODINFO_END && len == 0 {
+            break;
+        }
+        let payload = &mod_bytes[cur + 8..cur + 8 + len];
+        match tag {
+            MODINFO_NAME => assert_eq!(payload, b"kernel\0"),
+            MODINFO_TYPE => assert_eq!(payload, b"elf kernel\0"),
+            MODINFO_ADDR => assert_eq!(
+                u64::from_le_bytes(payload.try_into().unwrap()),
+                FREEBSD_ARM64_KERNBASE
+            ),
+            MODINFO_SIZE => assert_eq!(
+                u64::from_le_bytes(payload.try_into().unwrap()),
+                plan.kernel_span
+            ),
+            x if x == (MODINFO_METADATA | MODINFOMD_HOWTO) => {
+                assert_eq!(u32::from_le_bytes(payload.try_into().unwrap()), 0x1000)
+            }
+            x if x == (MODINFO_METADATA | MODINFOMD_ENVP) => {
+                assert_eq!(u64::from_le_bytes(payload.try_into().unwrap()), plan.envp_va)
+            }
+            x if x == (MODINFO_METADATA | MODINFOMD_DTBP) => assert_eq!(
+                u64::from_le_bytes(payload.try_into().unwrap()),
+                plan.dtbp_va.unwrap()
+            ),
+            x if x == (MODINFO_METADATA | MODINFOMD_KERNEND) => assert_eq!(
+                u64::from_le_bytes(payload.try_into().unwrap()),
+                plan.kernend_va
+            ),
+            other => panic!("unexpected modinfo tag {other:#x}"),
+        }
+        saw.push(tag);
+        let step = (8 + len + 7) & !7;
+        cur += step;
+    }
+    assert_eq!(
+        saw,
+        vec![
+            MODINFO_NAME,
+            MODINFO_TYPE,
+            MODINFO_ADDR,
+            MODINFO_SIZE,
+            MODINFO_METADATA | MODINFOMD_HOWTO,
+            MODINFO_METADATA | MODINFOMD_ENVP,
+            MODINFO_METADATA | MODINFOMD_DTBP,
+            MODINFO_METADATA | MODINFOMD_KERNEND,
+        ]
+    );
+
+    // Verify exact 32-bit AArch64 trampoline instruction encodings and literal pool.
+    let tramp = &plan.segments[0].data;
+    assert_eq!(tramp.len(), FREEBSD_ARM64_TRAMP_SIZE);
+    for (idx, expected) in ARM64_TRAMPOLINE_INSNS.iter().enumerate() {
+        let word = u32::from_le_bytes(tramp[idx * 4..idx * 4 + 4].try_into().unwrap());
+        assert_eq!(word, *expected, "trampoline insn {idx} mismatch");
+    }
+    assert_eq!(
+        u64::from_le_bytes(tramp[0x20..0x28].try_into().unwrap()),
+        plan.modulep_va
+    );
+    assert_eq!(
+        u64::from_le_bytes(tramp[0x28..0x30].try_into().unwrap()),
+        plan.kernel_entry_pa
+    );
+}
+
+#[test]
+fn kexec_stage_only_cli_supports_kva_dry_run_and_refuses_tpm_or_non_tier_n() {
+    let dir = tempfile::tempdir().unwrap();
+    let boot_dir = dir.path().join("boot");
+    let ab_state_path = dir.path().join("private/ab-state.json");
+    let state_path = dir.path().join("private/state.json");
+    let snapshot_path = dir.path().join("status.json");
+    let tpm_dev = dir.path().join("tpm0");
+    let absent_tpm = dir.path().join("no-tpm0");
+    let phys_file = dir.path().join("vm.phys_segs");
+
+    fs::write(&tpm_dev, b"tpm").unwrap();
+    fs::write(&phys_file, SYNTHETIC_PHYS_SEGS).unwrap();
+    fs::create_dir_all(boot_dir.join("kernel.B")).unwrap();
+
+    let kva_elf = build_elf64(
+        183,
+        FREEBSD_ARM64_KERNBASE + 0x100,
+        &[PhdrSpec {
+            p_type: 1,
+            p_flags: 5,
+            p_offset: 0x100,
+            p_vaddr: FREEBSD_ARM64_KERNBASE + 0x100,
+            p_paddr: FREEBSD_ARM64_KERNBASE + 0x100,
+            p_filesz: 256,
+            p_memsz: 0x2000,
+        }],
+        0x1000,
+    );
+    let kpath = boot_dir.join("kernel.B/kernel");
+    fs::write(&kpath, &kva_elf).unwrap();
+
+    let mut ab = AbBootState::default();
+    ab.active_slot = Some(Slot::A);
+    ab.pending_slot = Some(Slot::B);
+    ab.save_root_only(&ab_state_path).unwrap();
+
+    // stage_kexec_kernel_with_options dry_run + stage_only works on Tier N.
+    let phys_segs = parse_vm_phys_segs(SYNTHETIC_PHYS_SEGS).unwrap();
+    let out = stage_kexec_kernel_with_options(
+        &kpath,
+        &absent_tpm,
+        SecurityTier::TierN,
+        Some(&phys_segs),
+        true,
+        true,
+    )
+    .unwrap();
+    assert_eq!(out.action, "kexec_stage_only_dry_run");
+    assert_eq!(out.segment_count, 3);
+    assert_eq!(out.entry_paddr, 0x4000_0000);
+    assert!(!out.staged);
+
+    // CLI `--kexec --stage-only --dry-run` succeeds on Tier N.
+    let bin = env!("CARGO_BIN_EXE_atrium-liveupd");
+    let ok_cli = Command::new(bin)
+        .args([
+            "reboot-ab",
+            "--tier-aware",
+            "--kexec",
+            "--stage-only",
+            "--dry-run",
+            "--json",
+            "--tpm-dev",
+            absent_tpm.to_str().unwrap(),
+            "--phys-segs-file",
+            phys_file.to_str().unwrap(),
+            "--boot-dir",
+            boot_dir.to_str().unwrap(),
+            "--ab-state",
+            ab_state_path.to_str().unwrap(),
+            "--state",
+            state_path.to_str().unwrap(),
+            "--snapshot",
+            snapshot_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_cli.status.success(),
+        "cli stderr: {}",
+        String::from_utf8_lossy(&ok_cli.stderr)
+    );
+    let json_ok: serde_json::Value = serde_json::from_slice(&ok_cli.stdout).unwrap();
+    assert_eq!(json_ok["action"], "kexec_stage_only_dry_run");
+    assert_eq!(json_ok["kexec"]["segment_count"], 3);
+    assert_eq!(json_ok["staged"], false);
+    assert_eq!(json_ok["executed"], false);
+
+    // CLI `--kexec --stage-only` MUST refuse when /dev/tpm0 exists (even with --dry-run).
+    let ref_tpm = Command::new(bin)
+        .args([
+            "reboot-ab",
+            "--tier-aware",
+            "--kexec",
+            "--stage-only",
+            "--dry-run",
+            "--json",
+            "--tpm-dev",
+            tpm_dev.to_str().unwrap(),
+            "--phys-segs-file",
+            phys_file.to_str().unwrap(),
+            "--boot-dir",
+            boot_dir.to_str().unwrap(),
+            "--ab-state",
+            ab_state_path.to_str().unwrap(),
+            "--state",
+            state_path.to_str().unwrap(),
+            "--snapshot",
+            snapshot_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!ref_tpm.status.success());
+    let json_tpm: serde_json::Value = serde_json::from_slice(&ref_tpm.stdout).unwrap();
+    assert_eq!(json_tpm["action"], "refused_tpm_requires_cold_reboot");
+
+    // CLI `--kexec --stage-only` MUST refuse when SecurityTier != TierN.
+    let ref_tier = Command::new(bin)
+        .args([
+            "reboot-ab",
+            "--tier-aware",
+            "--kexec",
+            "--stage-only",
+            "--json",
+            "--tpm-dev",
+            absent_tpm.to_str().unwrap(),
+            "--tpm-tier",
+            "T",
+            "--boot-dir",
+            boot_dir.to_str().unwrap(),
+            "--ab-state",
+            ab_state_path.to_str().unwrap(),
+            "--state",
+            state_path.to_str().unwrap(),
+            "--snapshot",
+            snapshot_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!ref_tier.status.success());
+    let json_tier: serde_json::Value = serde_json::from_slice(&ref_tier.stdout).unwrap();
+    assert_eq!(json_tier["action"], "refused_tpm_requires_cold_reboot");
+}
+
+#[test]
+fn freebsd_arm64_kva_kexec_plan_rejects_malformed_and_undersized_phys_segs() {
+    let phys_segs = parse_vm_phys_segs(SYNTHETIC_PHYS_SEGS).unwrap();
+
+    // 1. Mixed physical + KVA PT_LOAD segments refused fail-closed.
+    let mixed = build_elf64(
+        183,
+        FREEBSD_ARM64_KERNBASE,
+        &[
+            PhdrSpec {
+                p_type: 1,
+                p_flags: 5,
+                p_offset: 0,
+                p_vaddr: FREEBSD_ARM64_KERNBASE,
+                p_paddr: FREEBSD_ARM64_KERNBASE,
+                p_filesz: 256,
+                p_memsz: 4096,
+            },
+            PhdrSpec {
+                p_type: 1,
+                p_flags: 6,
+                p_offset: 0,
+                p_vaddr: 0x4000_0000,
+                p_paddr: 0x4000_0000,
+                p_filesz: 256,
+                p_memsz: 4096,
+            },
+        ],
+        4096,
+    );
+    assert!(matches!(
+        is_freebsd_arm64_kva_elf(&mixed),
+        Err(KexecError::InvalidElf(_))
+    ));
+
+    // 2. Undersized vm.phys_segs (cannot fit 2 MiB alignment + kernel + metadata) rejected.
+    let valid_kva = build_elf64(
+        183,
+        FREEBSD_ARM64_KERNBASE + 0x100,
+        &[PhdrSpec {
+            p_type: 1,
+            p_flags: 5,
+            p_offset: 0x100,
+            p_vaddr: FREEBSD_ARM64_KERNBASE + 0x100,
+            p_paddr: FREEBSD_ARM64_KERNBASE + 0x100,
+            p_filesz: 256,
+            p_memsz: 4096,
+        }],
+        4096,
+    );
+    let tiny_segs = parse_vm_phys_segs("SEGMENT 0:\nstart: 0x40000000\nend: 0x40100000\n").unwrap();
+    assert!(matches!(
+        build_freebsd_arm64_kexec_plan(&valid_kva, &tiny_segs, &FreeBsdArm64BootParams::default()),
+        Err(KexecError::SegmentValidation(_))
+    ));
+
+    // 3. Bad DTB magic rejected fail-closed.
+    assert!(matches!(
+        build_freebsd_arm64_kexec_plan(
+            &valid_kva,
+            &phys_segs,
+            &FreeBsdArm64BootParams {
+                boothowto: 0,
+                kenv: &[],
+                dtb_bytes: Some(&[0u8; 64]),
+            },
+        ),
+        Err(KexecError::SegmentValidation(_))
     ));
 }
