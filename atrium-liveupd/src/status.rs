@@ -326,6 +326,11 @@ impl OrchestratorState {
         self.reboot_required = true;
         self.reboot_reason = r;
     }
+
+    pub fn clear_reboot_required(&mut self) {
+        self.reboot_required = false;
+        self.reboot_reason.clear();
+    }
 }
 
 /// Write a public read-only JSON snapshot atomically (`0644` inside a `0755` dir).

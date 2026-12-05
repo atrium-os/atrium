@@ -358,3 +358,35 @@ digest = SHA256("atrium-klp-sig/1\0" || envelope[0..238])
   }
   ```
 - Curia (`curia/src/app_updates.rs`) consumes this schema read-only (bounded `<= 16 KiB` with `.take()`), rendering live-patch status (`"Live-patched (no reboot needed)"`, `"Restart required"`, or `"Kernel live-patch ready"`) using `atrium-chrome` and `theme::Semantic`.
+
+---
+
+## §Swarm 3 Addendum (Tier 3 A/B Kernel/Base Slots, One-Shot `nextboot` Trial, & Health-Gated Commit)
+
+### S3.1 Dual Kernel Slots & Root-Only State
+- **Slots (`atrium-liveupd/src/ab_boot.rs`):** Exactly two validated kernel slots, `A` (`/boot/kernel.A`) and `B` (`/boot/kernel.B`), configurable via `--boot-dir` for isolated tests.
+- **Persistent state:** Root-only (`0700`/`0600`) JSON state at `/var/db/atrium/liveupd/private/ab-state.json` (`schema_version = 1`), recording `active_slot`, `pending_slot`, `last_failed_slot`, `last_failed_reason`, `last_fallback_from_slot`, `rollback_pending`, `reboot_mode` (`cold_reboot` vs `kexec_optional`), and per-slot verified `SlotMetadata` (`release`, `manifest_sha256`, `pcr9_digest`, `signer_key_id`, `kernel_sha256`, `file_count`, `staged_at_unix`).
+- **Public status schema preserved:** `LiveUpdateStatus` (`status.json` `0755`/`0644`, `schema_version = 1`) retains its exact existing fields; A/B transitions drive `reboot_required` and `reboot_reason` cleanly without breaking Curia consumers.
+
+### S3.2 Fail-Closed Staging (`atrium-liveupd stage-ab`)
+1. **Boot manifest & signature verification:** Parses canonical `atrium-boot-manifest/1` (`BootManifest::parse`) and verifies `boot.manifest.sig` before touching any slot or boot configuration. Supports native `opifex-catalog` `SignedBootManifest` (`<key_id> <base64_der_sig>` verified exclusively against `"boot"`-role P-256 keys in `root.toml` or `--boot-key <pem>`) as well as `atrium-klp-sig/1` 320-byte envelopes over `boot.manifest`.
+2. **Hostile bundle guards:** Walks `--bundle-dir` using step-by-step `openat(..., O_NOFOLLOW | O_CLOEXEC)` so intermediate or leaf symlinks are refused (`ELOOP`). Rejects setuid/setgid bits (`0o6000`), non-regular files, `..` traversal or paths escaping the manifest's `/boot/<kernel_dir>/` prefix, per-file sizes above `128 MiB`, and bundles exceeding `256 MiB` total.
+3. **Atomic slot swap:** Streams and verifies every manifest file's `SHA-256` into an `O_EXCL` `0755` staging directory under `/boot`, writes executables (`kernel`, `*.ko`) as `0555` and data files as `0444`, re-reads and re-hashes every staged file from disk, and atomically swaps the directory into the inactive slot (`kernel.A` or `kernel.B`).
+4. **One-shot trial latch & TPM tier posture:** Atomically writes `/boot/nextboot.conf` (`0644`) containing strictly:
+   ```text
+   nextboot_enable="YES"
+   kernel="kernel.<slot>"
+   ```
+   On TPM Tiers `T` and `M` (`docs/spec/tpm-boot.md`), marks `reboot_mode = cold_reboot` so PCR 4/7/9 reflect the new release cleanly; on Tier `N`, marks `kexec_optional`. Updates `status.json` with `reboot_required = true`.
+
+### S3.3 Health-Gated Commit & Auto-Rollback (`atrium-liveupd commit-ab`, `etc/rc.d/atrium-ab-commit`)
+- `etc/rc.d/atrium-ab-commit` (`PROVIDE: atrium_ab_commit`, `REQUIRE: FILESYSTEMS`, `BEFORE: LOGIN`) invokes `atrium-liveupd commit-ab` at boot:
+  - **Trial slot booted (`pending_slot == booted_slot`):** Checks `kern.klp.enabled == 1`, `kern.klp.verifier_registered == 1`, and optional `--health-cmd` (absolute non-symlink executable exiting `0` within `30 s`).
+    - **PASS:** Atomically writes `/boot/loader.conf.d/atrium-ab.conf` (`kernel="kernel.<pending_slot>"\n`, `0644`), removes `/boot/nextboot.conf`, sets `active_slot = pending_slot`, clears `pending_slot`, and clears `reboot_required = false` / `reboot_reason = ""` in `status.json`.
+    - **FAIL:** Leaves `/boot/loader.conf.d/atrium-ab.conf` untouched (preserving the previous `active_slot` as default), removes `/boot/nextboot.conf`, records `last_failed_slot`, sets `reboot_required = true` (`"Trial slot failed health check; reboot to restore fallback slot"`), and exits non-zero.
+  - **Fallback boot (`pending_slot != booted_slot`):** Clears stale `pending_slot` and records `last_fallback_from_slot` without corrupting `active_slot`, removing any leftover `/boot/nextboot.conf`.
+
+### S3.4 Explicit Rollback & A/B Status (`rollback-ab`, `ab-status`)
+- `atrium-liveupd rollback-ab` cancels an unbooted pending trial (`nextboot.conf` removed) or, when running a committed/trial slot, re-verifies the fallback slot's `kernel` `SHA-256` against recorded `SlotMetadata` before writing `/boot/loader.conf.d/atrium-ab.conf` to the fallback slot and setting `reboot_required = true`.
+- `atrium-liveupd ab-status [--json]` emits current `booted_kernel`, `booted_slot`, `active_slot`, `pending_slot`, `last_failed_slot`, `reboot_mode`, slot presence, and per-slot metadata.
+

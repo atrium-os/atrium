@@ -34,4 +34,6 @@ atrium_ksig_rust.o: ${ATRIUM_KSIG_RUST_A}
 	    --undefined=atrium_ksig_workspace_align \
 	    --undefined=atrium_ksig_verify_klp_ws \
 	    --undefined=atrium_ksig_verify_klp \
+	    --undefined=atrium_ksig_verify_kld_ws \
+	    --undefined=atrium_ksig_verify_kld \
 	    -o ${.TARGET} ${ATRIUM_KSIG_RUST_A}

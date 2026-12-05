@@ -43,6 +43,93 @@ pub struct Pending {
     pub why: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KlpUpdate {
+    pub id: String,
+    pub arch: String,
+    pub target_name: String,
+    pub target_build_id: String,
+    pub patch_epoch: u64,
+    /// `"pending"`, `"applied"`, `"incompatible_build_id"`, or `"superseded"`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub why: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct KlpInstalledRecord {
+    pub id: String,
+    pub arch: String,
+    pub target_name: String,
+    pub target_build_id: String,
+    pub patch_epoch: u64,
+    pub payload_sha256: String,
+    pub payload_size: u64,
+    pub archive_sha256: String,
+    pub signer: String,
+    pub applied_at: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KlpInstalledState {
+    #[serde(default)]
+    pub min_epoch: u64,
+    #[serde(default, rename = "klp")]
+    pub applied: Vec<KlpInstalledRecord>,
+}
+
+pub struct KlpStore { pub path: PathBuf }
+
+impl KlpStore {
+    pub fn new(state: &Path) -> KlpStore { KlpStore { path: state.join("klp_installed.toml") } }
+
+    pub fn load(&self) -> Result<KlpInstalledState, String> {
+        match fs::read_to_string(&self.path) {
+            Ok(t) => toml::from_str(&t).map_err(|e| format!("{}: {e}", self.path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(KlpInstalledState::default()),
+            Err(e) => Err(format!("{}: {e}", self.path.display())),
+        }
+    }
+
+    pub fn save(&self, st: &KlpInstalledState) -> Result<(), String> {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if let Some(d) = self.path.parent() {
+            fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+        let encoded = toml::to_string(st).map_err(|e| e.to_string())?;
+        let tmp = self.path.with_extension(format!("tmp.{}", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        f.write_all(encoded.as_bytes()).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        f.sync_all().map_err(|e| format!("{}: {e}", tmp.display()))?;
+        f.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+        drop(f);
+        fs::rename(&tmp, &self.path).map_err(|e| format!("{}: {e}", self.path.display()))
+    }
+
+    pub fn record_applied(&self, rec: KlpInstalledRecord) -> Result<KlpInstalledState, String> {
+        let mut st = self.load()?;
+        st.min_epoch = st.min_epoch.max(rec.patch_epoch);
+        st.applied.retain(|r| {
+            !(r.id == rec.id
+                && r.arch == rec.arch
+                && r.target_name == rec.target_name
+                && r.target_build_id == rec.target_build_id)
+        });
+        st.applied.push(rec);
+        st.applied.sort_by(|a, b| a.patch_epoch.cmp(&b.patch_epoch).then_with(|| a.id.cmp(&b.id)));
+        self.save(&st)?;
+        Ok(st)
+    }
+}
+
 /// The capabilities a manifest asks for, by key: every app has a window, and
 /// `false` and `network = "none"` grant nothing.
 pub fn caps(manifest: &str) -> Vec<String> {

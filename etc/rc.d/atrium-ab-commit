@@ -1,0 +1,49 @@
+#!/bin/sh
+#
+# PROVIDE: atrium_ab_commit
+# REQUIRE: FILESYSTEMS
+# BEFORE: LOGIN
+# KEYWORD: nojail
+#
+# Tier 3 A/B kernel/base one-shot nextboot trial verifier & health-gated commit
+# (docs/spec/bootless-updates.md §Swarm 3 Addendum).
+#
+# Runs at boot before LOGIN. If an A/B trial slot was staged via nextboot.conf
+# and the system booted into it, verifies kern.klp.enabled=1,
+# kern.klp.verifier_registered=1, and optional atrium_ab_commit_health_cmd.
+# On pass, promotes /boot/loader.conf.d/atrium-ab.conf and clears nextboot.conf
+# and reboot_required; on fail, removes nextboot.conf without promoting
+# loader.conf.d/atrium-ab.conf so the next reboot restores the fallback slot.
+
+. /etc/rc.subr
+
+name="atrium_ab_commit"
+rcvar="atrium_ab_commit_enable"
+
+load_rc_config "$name"
+: ${atrium_ab_commit_enable:="YES"}
+: ${atrium_ab_commit_bin:="/usr/local/bin/atrium-liveupd"}
+: ${atrium_ab_commit_health_cmd:=""}
+
+start_cmd="atrium_ab_commit_start"
+stop_cmd=":"
+
+atrium_ab_commit_start()
+{
+	if [ ! -x "$atrium_ab_commit_bin" ]; then
+		warn "atrium_ab_commit: missing executable $atrium_ab_commit_bin"
+		return 1
+	fi
+
+	if [ -n "$atrium_ab_commit_health_cmd" ]; then
+		if [ ! -x "$atrium_ab_commit_health_cmd" ] || [ -L "$atrium_ab_commit_health_cmd" ]; then
+			warn "atrium_ab_commit: invalid health command $atrium_ab_commit_health_cmd"
+			return 1
+		fi
+		"$atrium_ab_commit_bin" commit-ab --health-cmd "$atrium_ab_commit_health_cmd"
+	else
+		"$atrium_ab_commit_bin" commit-ab
+	fi
+}
+
+run_rc_command "$1"

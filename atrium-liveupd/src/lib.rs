@@ -7,6 +7,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod ab_boot;
 pub mod klp_driver;
 pub mod kmod_hotswap;
 pub mod service_reload;

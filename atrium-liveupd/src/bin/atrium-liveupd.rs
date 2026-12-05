@@ -4,6 +4,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use atrium_ksig::BootKey;
+use atrium_liveupd::ab_boot::{
+    collect_ab_status, commit_ab, rollback_ab, stage_ab, CommitAbOutcome, CommitAbRequest,
+    RollbackAbRequest, StageAbRequest, SysctlHealthChecker, TpmTier, DEFAULT_AB_STATE_PATH,
+    DEFAULT_BOOT_DIR, MAX_BUNDLE_TOTAL_BYTES,
+};
 use atrium_liveupd::collect_live_update_status;
 use atrium_liveupd::klp_driver::{DevKlpBackend, KlpCoordinator, KLP_TIMEOUT_DEFAULT_MS};
 use atrium_liveupd::kmod_hotswap::{
@@ -21,6 +26,7 @@ use atrium_liveupd::status::{
     OrchestratorState, DEFAULT_STATE_PATH, DEFAULT_STATUS_SNAPSHOT_PATH,
     DEFAULT_STATUS_SOCKET_PATH,
 };
+use opifex_catalog::Root;
 
 const DEFAULT_BOOT_KEY_PEM_PATH: &str = "/etc/atrium/boot-keys.pem";
 const DEFAULT_ROOT_TOML_PATH: &str = "/etc/atrium/opifex/root.toml";
@@ -33,6 +39,10 @@ fn print_usage() {
          atrium-liveupd reload-service <name> [--timeout-ms N] [--socket <path>]\n  \
          atrium-liveupd apply-klp <patch.klp.ko> <patch.sig> [--boot-key <pem>] [--timeout-ms N]\n  \
          atrium-liveupd revert-klp <name> [--timeout-ms N]\n  \
+         atrium-liveupd stage-ab --bundle-dir <dir> --manifest <boot.manifest> --sig <boot.manifest.sig> [--boot-key <pem>] [--root-toml <toml>] [--reason <str>] [--tpm-tier T|M|N]\n  \
+         atrium-liveupd commit-ab [--boot-dir <dir>] [--bootfile <path>] [--health-cmd <path>]\n  \
+         atrium-liveupd rollback-ab [--boot-dir <dir>] [--bootfile <path>]\n  \
+         atrium-liveupd ab-status [--json] [--boot-dir <dir>] [--bootfile <path>]\n  \
          atrium-liveupd serve [--socket <path>] [--snapshot <path>]"
     );
 }
@@ -54,6 +64,10 @@ fn main() -> ExitCode {
         "reload-service" => cmd_reload_service(&args[1..]),
         "apply-klp" => cmd_apply_klp(&args[1..]),
         "revert-klp" => cmd_revert_klp(&args[1..]),
+        "stage-ab" => cmd_stage_ab(&args[1..]),
+        "commit-ab" => cmd_commit_ab(&args[1..]),
+        "rollback-ab" => cmd_rollback_ab(&args[1..]),
+        "ab-status" => cmd_ab_status(&args[1..]),
         "serve" => cmd_serve(&args[1..]),
         other => Err(format!("unknown subcommand '{other}'")),
     };
@@ -440,5 +454,332 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         status
     })
     .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn load_optional_root(root_toml: Option<&Path>) -> Result<Option<Root>, String> {
+    let target = match root_toml {
+        Some(p) => Some(p),
+        None => {
+            let def = Path::new(DEFAULT_ROOT_TOML_PATH);
+            if def.exists() {
+                Some(def)
+            } else {
+                None
+            }
+        }
+    };
+    let Some(p) = target else {
+        return Ok(None);
+    };
+    let bytes =
+        read_file_bounded(p, 1, MAX_KEY_FILE_BYTES, "root.toml").map_err(|e| e.to_string())?;
+    let text =
+        std::str::from_utf8(&bytes).map_err(|_| "root.toml is not valid UTF-8".to_owned())?;
+    let root = Root::parse(text).map_err(|e| format!("invalid root.toml: {e}"))?;
+    Ok(Some(root))
+}
+
+fn cmd_stage_ab(args: &[String]) -> Result<(), String> {
+    let mut bundle_dir: Option<PathBuf> = None;
+    let mut manifest_path: Option<PathBuf> = None;
+    let mut sig_path: Option<PathBuf> = None;
+    let mut boot_key_pem: Option<PathBuf> = None;
+    let mut root_toml: Option<PathBuf> = None;
+    let mut reason: Option<String> = None;
+    let mut tpm_tier = TpmTier::T;
+    let mut boot_dir = PathBuf::from(DEFAULT_BOOT_DIR);
+    let mut ab_state_path = PathBuf::from(DEFAULT_AB_STATE_PATH);
+    let mut state_path = PathBuf::from(DEFAULT_STATE_PATH);
+    let mut snapshot_path = PathBuf::from(DEFAULT_STATUS_SNAPSHOT_PATH);
+    let mut bootfile: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bundle-dir" if i + 1 < args.len() => {
+                bundle_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--manifest" if i + 1 < args.len() => {
+                manifest_path = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--sig" if i + 1 < args.len() => {
+                sig_path = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--boot-key" if i + 1 < args.len() => {
+                boot_key_pem = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--root-toml" if i + 1 < args.len() => {
+                root_toml = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--reason" if i + 1 < args.len() => {
+                reason = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--tpm-tier" if i + 1 < args.len() => {
+                tpm_tier = TpmTier::parse(&args[i + 1]).map_err(|e| e.to_string())?;
+                i += 1;
+            }
+            "--boot-dir" if i + 1 < args.len() => {
+                boot_dir = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--ab-state" if i + 1 < args.len() => {
+                ab_state_path = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--state" if i + 1 < args.len() => {
+                state_path = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--snapshot" if i + 1 < args.len() => {
+                snapshot_path = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--bootfile" if i + 1 < args.len() => {
+                bootfile = Some(args[i + 1].clone());
+                i += 1;
+            }
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let bundle_dir = bundle_dir.ok_or("stage-ab requires --bundle-dir <dir>")?;
+    let manifest_path = manifest_path.ok_or("stage-ab requires --manifest <boot.manifest>")?;
+    let sig_path = sig_path.ok_or("stage-ab requires --sig <boot.manifest.sig>")?;
+
+    let boot_keys = load_boot_keys(boot_key_pem.as_deref(), root_toml.as_deref())?;
+    let root = if boot_key_pem.is_some()
+        || (root_toml.is_none() && Path::new(DEFAULT_BOOT_KEY_PEM_PATH).exists())
+    {
+        None
+    } else {
+        load_optional_root(root_toml.as_deref())?
+    };
+
+    let req = StageAbRequest {
+        bundle_dir: &bundle_dir,
+        manifest_path: &manifest_path,
+        sig_path: &sig_path,
+        boot_keys: &boot_keys,
+        root: root.as_ref(),
+        boot_dir: &boot_dir,
+        ab_state_path: &ab_state_path,
+        state_path: &state_path,
+        snapshot_path: &snapshot_path,
+        bootfile_override: bootfile.as_deref(),
+        reason: reason.as_deref(),
+        tpm_tier,
+        max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+    };
+
+    let out = stage_ab(&req, &DevKlpBackend).map_err(|e| e.to_string())?;
+    println!(
+        "staged A/B slot {} (release={}, files={}, bytes={}, pcr9={}, mode={})",
+        out.staged_slot,
+        out.release,
+        out.file_count,
+        out.total_bytes,
+        out.pcr9_digest,
+        out.reboot_mode.description()
+    );
+    Ok(())
+}
+
+fn cmd_commit_ab(args: &[String]) -> Result<(), String> {
+    let mut boot_dir = PathBuf::from(DEFAULT_BOOT_DIR);
+    let mut ab_state_path = PathBuf::from(DEFAULT_AB_STATE_PATH);
+    let mut state_path = PathBuf::from(DEFAULT_STATE_PATH);
+    let mut snapshot_path = PathBuf::from(DEFAULT_STATUS_SNAPSHOT_PATH);
+    let mut bootfile: Option<String> = None;
+    let mut health_cmd: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--boot-dir" if i + 1 < args.len() => {
+                boot_dir = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--ab-state" if i + 1 < args.len() => {
+                ab_state_path = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--state" if i + 1 < args.len() => {
+                state_path = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--snapshot" if i + 1 < args.len() => {
+                snapshot_path = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--bootfile" if i + 1 < args.len() => {
+                bootfile = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--health-cmd" if i + 1 < args.len() => {
+                health_cmd = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let req = CommitAbRequest {
+        boot_dir: &boot_dir,
+        ab_state_path: &ab_state_path,
+        state_path: &state_path,
+        snapshot_path: &snapshot_path,
+        bootfile_override: bootfile.as_deref(),
+        health_cmd: health_cmd.as_deref(),
+    };
+    match commit_ab(&req, &DevKlpBackend, &SysctlHealthChecker).map_err(|e| e.to_string())? {
+        CommitAbOutcome::Committed { slot, release } => {
+            println!(
+                "committed A/B slot {} (release={})",
+                slot,
+                release.as_deref().unwrap_or("unknown")
+            );
+        }
+        CommitAbOutcome::FallbackDetected {
+            active_slot,
+            skipped_pending_slot,
+        } => {
+            println!(
+                "detected A/B fallback from pending slot {} (active={})",
+                skipped_pending_slot,
+                active_slot.map_or("none".to_owned(), |s| s.to_string())
+            );
+        }
+        CommitAbOutcome::NoPending => {
+            println!("no pending A/B trial slot");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_rollback_ab(args: &[String]) -> Result<(), String> {
+    let mut boot_dir = PathBuf::from(DEFAULT_BOOT_DIR);
+    let mut ab_state_path = PathBuf::from(DEFAULT_AB_STATE_PATH);
+    let mut state_path = PathBuf::from(DEFAULT_STATE_PATH);
+    let mut snapshot_path = PathBuf::from(DEFAULT_STATUS_SNAPSHOT_PATH);
+    let mut bootfile: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--boot-dir" if i + 1 < args.len() => {
+                boot_dir = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--ab-state" if i + 1 < args.len() => {
+                ab_state_path = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--state" if i + 1 < args.len() => {
+                state_path = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--snapshot" if i + 1 < args.len() => {
+                snapshot_path = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--bootfile" if i + 1 < args.len() => {
+                bootfile = Some(args[i + 1].clone());
+                i += 1;
+            }
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let req = RollbackAbRequest {
+        boot_dir: &boot_dir,
+        ab_state_path: &ab_state_path,
+        state_path: &state_path,
+        snapshot_path: &snapshot_path,
+        bootfile_override: bootfile.as_deref(),
+    };
+    let out = rollback_ab(&req, &DevKlpBackend).map_err(|e| e.to_string())?;
+    if out.cancelled_pending_only {
+        println!(
+            "cancelled pending trial slot {}; active slot {} remains selected",
+            out.previous_slot.map_or("none".to_owned(), |s| s.to_string()),
+            out.target_slot
+        );
+    } else {
+        println!(
+            "rolled back A/B slot to {} (from {}; reboot_required={})",
+            out.target_slot,
+            out.previous_slot.map_or("none".to_owned(), |s| s.to_string()),
+            out.reboot_required
+        );
+    }
+    Ok(())
+}
+
+fn cmd_ab_status(args: &[String]) -> Result<(), String> {
+    let mut json = false;
+    let mut boot_dir = PathBuf::from(DEFAULT_BOOT_DIR);
+    let mut ab_state_path = PathBuf::from(DEFAULT_AB_STATE_PATH);
+    let mut bootfile: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json = true,
+            "--boot-dir" if i + 1 < args.len() => {
+                boot_dir = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--ab-state" if i + 1 < args.len() => {
+                ab_state_path = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--bootfile" if i + 1 < args.len() => {
+                bootfile = Some(args[i + 1].clone());
+                i += 1;
+            }
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let report = collect_ab_status(&boot_dir, &ab_state_path, bootfile.as_deref())
+        .map_err(|e| e.to_string())?;
+    if json {
+        let encoded = serde_json::to_string(&report).map_err(|e| e.to_string())?;
+        println!("{encoded}");
+    } else {
+        println!("booted_kernel: {}", report.booted_kernel);
+        println!(
+            "booted_slot: {}",
+            report.booted_slot.map_or("none".to_owned(), |s| s.to_string())
+        );
+        println!(
+            "active_slot: {}",
+            report.active_slot.map_or("none".to_owned(), |s| s.to_string())
+        );
+        println!(
+            "pending_slot: {}",
+            report.pending_slot.map_or("none".to_owned(), |s| s.to_string())
+        );
+        println!(
+            "last_failed_slot: {}",
+            report.last_failed_slot.map_or("none".to_owned(), |s| s.to_string())
+        );
+        println!("reboot_mode: {}", report.reboot_mode.description());
+        println!("nextboot_present: {}", report.nextboot_present);
+        println!("loader_ab_conf_present: {}", report.loader_ab_conf_present);
+        println!("slot_a_present: {}", report.slot_a_present);
+        println!("slot_b_present: {}", report.slot_b_present);
+    }
     Ok(())
 }

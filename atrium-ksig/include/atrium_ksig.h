@@ -91,4 +91,32 @@ int atrium_ksig_verify_klp(const uint8_t *elf, size_t elf_len,
     const uint8_t *target_build_id, size_t build_id_len,
     uint64_t min_epoch, uint64_t *out_epoch);
 
+/*
+ * Verify a signed KMOD envelope ("atrium-klp-sig/1", kind = 2) and .ko payload
+ * using a caller-supplied heap workspace of at least
+ * atrium_ksig_workspace_size() bytes.
+ *
+ * Basename rule: `path` is reduced to its final component (after the last '/'),
+ * validated as a non-empty token (not "." or ".."), and matched against the
+ * envelope's `target_name` with optional ".ko" suffix normalization (e.g.
+ * "/boot/modules/hospes_trap.ko" matches "hospes_trap.ko" or "hospes_trap",
+ * and "/tmp/fresco" matches "fresco" or "fresco.ko"). Rejects mismatched stems,
+ * extra extensions (e.g. "fresco.ko.bak"), trailing '/', empty basenames, or
+ * patch_epoch < min_epoch.
+ */
+int atrium_ksig_verify_kld_ws(const char *path, const uint8_t *ko_bytes,
+    size_t ko_len, const uint8_t *sig_bytes, size_t sig_len,
+    const uint8_t *ko_build_id, size_t build_id_len,
+    uint64_t min_epoch, uint64_t *out_epoch,
+    void *ws, size_t ws_len);
+
+/*
+ * Verify a signed KMOD envelope ("atrium-klp-sig/1", kind = 2) and .ko payload.
+ * Matches kld_verify_fn_t in <sys/klp.h>.
+ */
+int atrium_ksig_verify_kld(const char *path, const uint8_t *ko_bytes,
+    size_t ko_len, const uint8_t *sig_bytes, size_t sig_len,
+    const uint8_t *ko_build_id, size_t build_id_len,
+    uint64_t min_epoch, uint64_t *out_epoch);
+
 #endif /* !_ATRIUM_KSIG_H_ */

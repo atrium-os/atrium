@@ -86,7 +86,7 @@ fn main() -> ExitCode {
         "token"     => token::cmd(&args[2..]),
         "sign"      => cmd_sign(&args[2..]),
         "component-users" | "components" | "app-updates" | "describe" | "search" | "installed" | "get" | "sync" | "remove" | "side-load"
-        | "updates" | "update-care" | "tick" | "refresh-base" | "catalogs" | "follow" | "unfollow" => ask_daemon(&args[1..]),
+        | "updates" | "update-care" | "tick" | "refresh-base" | "catalogs" | "follow" | "unfollow" | "klp-list" | "klp-apply" => ask_daemon(&args[1..]),
         "help" | "-h" | "--help" => { usage(); Ok(()) }
         other => { eprintln!("opifex: unknown command: {other}"); usage(); return ExitCode::from(2); }
     };
@@ -118,6 +118,7 @@ fn usage() {
            catalog verify-root <cat> --sha256 <approved-root-digest>\n  \
            catalog root-sign <cat> --key <key> [--pub <pem>]\n  \
            catalog add <cat> <pkg-dir> --arch <a> --archive <file> --url <https://...>\n  \
+           catalog klp-add <cat> --id <id> --arch <a> (--ko <k.klp.ko> --sig <k.sig> [--archive <out.insula>] | --archive <file.insula>) --url <https://...>\n  \
            catalog yank <cat> <id> <version> --reason <text> --key <pem> [--pub <pem>]\n  \
            catalog head <cat> --key <catalog.pem> [--days 14]\n  \
            catalog sync <state> --from <cat> [--root <root.toml>]\n  \
@@ -145,6 +146,8 @@ fn usage() {
            side-load <path>    install a bundle folder or .insula file (root)\n  \
            remove <id> | sync [https://… | <catalog-dir>]   (root; no argument: the network)\n  \
            updates             what is waiting, and why\n  \
+           klp-list            list verified boot-key-signed KLP live-patch catalog releases\n  \
+           klp-apply [<id>]    download, verify, stage, and apply pending KLP patch(es) (root)\n  \
            update-care <id> notify|auto   wait for me / the publisher's timing\n  \
            tick                the daily round now (root)\n  \
            refresh-base        give every app the base's current rtld and libraries (root; after a base update)\n  \
@@ -332,6 +335,8 @@ fn ask_daemon(args: &[String]) -> Result<(), String> {
             Some(_) => std::fs::canonicalize(arg(1)?).map_err(|e| e.to_string())?.display().to_string(),
         } },
         "updates" => Request::Updates,
+        "klp-list" => Request::KlpList,
+        "klp-apply" => Request::KlpApply { id: args.get(1).cloned() },
         "update-care" => Request::SetUpdates { id: arg(1)?, care: arg(2)? },
         "tick" => Request::Tick,
         "refresh-base" => Request::RefreshBase,
@@ -364,8 +369,12 @@ fn ask_daemon(args: &[String]) -> Result<(), String> {
         }
         Response::Found { ids } => { for i in ids { println!("  {i}"); } Ok(()) }
         Response::Done { id, version } => { println!("opifex: {id} {version}: done"); Ok(()) }
-        Response::Synced { entries, releases, others } => {
-            println!("opifex: catalog checked: {entries} entries, {releases} releases");
+        Response::Synced { entries, releases, others, klp_releases } => {
+            if klp_releases > 0 {
+                println!("opifex: catalog checked: {entries} entries, {releases} releases, {klp_releases} klp");
+            } else {
+                println!("opifex: catalog checked: {entries} entries, {releases} releases");
+            }
             for o in others {
                 println!("  {o}");
             }
@@ -386,10 +395,10 @@ fn ask_daemon(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Response::CatalogAdded { slug, name, summary } => { println!("opifex: following {name} as {slug}: {summary}"); Ok(()) }
-        Response::Updates { items, last_sync, last_error } => {
+        Response::Updates { items, last_sync, last_error, klp } => {
             println!("last checked: {}{}", if last_sync == 0 { "never".into() } else { format!("{last_sync} (unix time)") },
                      if last_error.is_empty() { String::new() } else { format!(", failed: {last_error}") });
-            if items.is_empty() { println!("  everything is up to date"); }
+            if items.is_empty() && klp.is_empty() { println!("  everything is up to date"); }
             for u in items {
                 let what = match u.action {
                     opifex::updates::Action::Background => "goes in on its own".to_string(),
@@ -398,6 +407,32 @@ fn ask_daemon(args: &[String]) -> Result<(), String> {
                     opifex::updates::Action::Refused => format!("refused: {}", u.why),
                 };
                 println!("  {:<32} {} -> {}  {what}", u.id, u.from, u.to);
+            }
+            for k in klp {
+                let detail = if k.why.is_empty() { k.status.clone() } else { format!("{} ({})", k.status, k.why) };
+                println!("  {:<32} klp epoch {} [{}]  {detail}", k.id, k.patch_epoch, k.target_name);
+            }
+            Ok(())
+        }
+        Response::KlpListed { items, min_epoch } => {
+            println!("klp min_epoch: {min_epoch}");
+            if items.is_empty() {
+                println!("  no klp entries for this architecture");
+            }
+            for k in items {
+                let detail = if k.why.is_empty() { k.status.clone() } else { format!("{} ({})", k.status, k.why) };
+                println!("  {:<32} epoch {:<4} {:<16} {:<8} {detail}", k.id, k.patch_epoch, k.target_name, k.arch);
+            }
+            Ok(())
+        }
+        Response::KlpApplied { applied, min_epoch } => {
+            if applied.is_empty() {
+                println!("opifex: no pending klp patches (min_epoch={min_epoch})");
+            } else {
+                for k in applied {
+                    println!("opifex: applied klp {} (target={}, epoch={})", k.id, k.target_name, k.patch_epoch);
+                }
+                println!("opifex: klp min_epoch={min_epoch}");
             }
             Ok(())
         }

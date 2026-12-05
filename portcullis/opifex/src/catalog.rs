@@ -7,6 +7,7 @@
 //!                            --catalog <key> [--platform <key>] [--boot <key>] [--years 5] [--next yes [--retire-at <entry>]]
 //! opifex catalog root-sign <cat> --key <root key> [--pub <root.pub.pem>]
 //! opifex catalog add <cat> <pkg-dir> --arch <a> --archive <file> --url <https://…> [--url …]
+//! opifex catalog klp-add <cat> --id <id> --arch <aarch64|amd64> (--ko <patch.klp.ko> --sig <patch.sig> [--archive <out.insula>] | --archive <file.insula>) --url <https://…> [--url …]
 //! opifex catalog yank <cat> <id> <version> --reason <text> --key <pem> [--pub <pem>]
 //! ```
 //!
@@ -146,6 +147,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
             println!("opifex: added entry {} (archive sha256 {sha}); sign a new head to publish it", n - 1);
             Ok(())
         }
+        ["klp-add", cat] => klp_add(Path::new(cat), &flags),
         ["yank", cat, id, version] => {
             let key = one("key")?;
             let e = oc::yank_entry(id, version, &one("reason")?, &read(&key)?, &pub_for(&flags, &key)?, now())?;
@@ -171,7 +173,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
             let src = std::path::PathBuf::from(&from);
             let fetch = move |p: &str| std::fs::read(src.join(p)).map_err(|e| format!("{p}: {e}"));
             let l = c.update(&fetch, now())?;
-            println!("opifex: catalog {:?} checked: {} entries, {} releases", l.name, l.size, l.releases.len());
+            println!("opifex: catalog {:?} checked: {} entries, {} releases, {} klp", l.name, l.size, l.releases.len(), l.klps.len());
             Ok(())
         }
         ["list", state] => {
@@ -180,6 +182,9 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
                 let mut v: Vec<String> = rs.iter().map(|r| format!("{} ({})", r.version, r.arch)).collect();
                 v.dedup();
                 println!("  {id:<32} {:<6} {}", rs[0].kind, v.join(", "));
+            }
+            for k in &l.klps {
+                println!("  {:<32} {:<6} epoch {} ({}, {})", k.id, oc::boot::KLP_KIND, k.patch_epoch, k.arch, k.target_name);
             }
             Ok(())
         }
@@ -216,8 +221,124 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        _ => Err("catalog: root-new | root-sign | verify-root | add | yank | head | publish | sync | list | init | register | publisher | publishers (see opifex help)".into()),
+        _ => Err("catalog: root-new | root-sign | verify-root | add | klp-add | yank | head | publish | sync | list | init | register | publisher | publishers (see opifex help)".into()),
     }
+}
+
+fn read_bounded_nofollow(p: &Path, min: usize, max: u64, label: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let f = opifex::content::open_nofollow(p)?;
+    let meta = f.metadata().map_err(|e| format!("{label}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{label}: not a regular file"));
+    }
+    if meta.len() < min as u64 || meta.len() > max {
+        return Err(format!("{label}: size {} out of bounds ({min}..={max})", meta.len()));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    f.take(max + 1).read_to_end(&mut buf).map_err(|e| format!("{label}: {e}"))?;
+    if buf.len() < min || buf.len() as u64 > max {
+        return Err(format!("{label}: read {} bytes outside ({min}..={max})", buf.len()));
+    }
+    Ok(buf)
+}
+
+fn klp_add(cat: &Path, flags: &Flags) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let one = |f: &str| flags.get(f).and_then(|v| v.last()).cloned().ok_or_else(|| format!("--{f} is needed"));
+    let id = one("id")?;
+    let arch = one("arch")?;
+    let urls = flags.get("url").cloned().ok_or("--url <https://...> is needed")?;
+
+    let log = oc::Log::for_dir(cat)?;
+    if log.third_party {
+        return Err("klp-add: third-party catalogs cannot distribute klp".into());
+    }
+    let root = log.root()?;
+
+    let tmp_dir = cat.join(format!(".klp-add-{}", oc::hex(&random_seed()?[..16])));
+    std::fs::DirBuilder::new().mode(0o700).create(&tmp_dir)
+        .map_err(|e| format!("{}: {e}", tmp_dir.display()))?;
+
+    let res = (|| {
+        let (ko_bytes, sig_bytes, archive_bytes, content_digest) =
+            if let (Some(ko_p), Some(sig_p)) = (flags.get("ko").and_then(|v| v.last()), flags.get("sig").and_then(|v| v.last())) {
+                let ko_bytes = read_bounded_nofollow(Path::new(ko_p), 1, oc::boot::MAX_KLP_ARCHIVE_BYTES, ".klp.ko")?;
+                let sig_bytes = read_bounded_nofollow(Path::new(sig_p), 1, oc::boot::MAX_KLP_SIG_BYTES as u64, ".sig")?;
+                let stage = tmp_dir.join("pkg");
+                std::fs::create_dir(&stage).map_err(|e| e.to_string())?;
+                std::fs::write(stage.join("patch.klp.ko"), &ko_bytes).map_err(|e| e.to_string())?;
+                std::fs::set_permissions(stage.join("patch.klp.ko"), std::fs::Permissions::from_mode(0o444)).map_err(|e| e.to_string())?;
+                std::fs::write(stage.join("patch.sig"), &sig_bytes).map_err(|e| e.to_string())?;
+                std::fs::set_permissions(stage.join("patch.sig"), std::fs::Permissions::from_mode(0o444)).map_err(|e| e.to_string())?;
+                let entries = opifex::content::index_tree(&stage)?;
+                let idx_text = opifex::content::index_text(&entries);
+                let content_digest = opifex::content::digest_text(&idx_text);
+                std::fs::write(stage.join(opifex::content::CONTENT_INDEX), &idx_text).map_err(|e| e.to_string())?;
+                let archive_bytes = opifex::archive::pack(&stage)?;
+                if let Some(out_archive) = flags.get("archive").and_then(|v| v.last()) {
+                    let out_p = Path::new(out_archive);
+                    if let Some(parent) = out_p.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    std::fs::write(out_p, &archive_bytes).map_err(|e| format!("{out_archive}: {e}"))?;
+                }
+                (ko_bytes, sig_bytes, archive_bytes, content_digest)
+            } else {
+                let archive_path = one("archive")?;
+                let archive_bytes = read_bounded_nofollow(Path::new(&archive_path), 1, oc::boot::MAX_KLP_PACKED_ARCHIVE_BYTES, "archive")?;
+                let unpacked = tmp_dir.join("unpacked");
+                std::fs::create_dir(&unpacked).map_err(|e| e.to_string())?;
+                opifex::archive::unpack(&archive_bytes[..], archive_bytes.len() as u64, &unpacked)?;
+                let idx_bytes = read_bounded_nofollow(&unpacked.join(opifex::content::CONTENT_INDEX), 1, 64 * 1024, "content.index")?;
+                let idx_text = std::str::from_utf8(&idx_bytes).map_err(|_| "content.index: not UTF-8".to_string())?;
+                let content_digest = opifex::content::digest_text(idx_text);
+                let entries = opifex::content::parse_index(idx_text)?;
+                let mut ko_name = None;
+                let mut sig_name = None;
+                for e in &entries {
+                    if e.kind != opifex::content::Kind::File || e.path.contains('/') {
+                        return Err(format!("klp archive: disallowed entry {}", e.path));
+                    }
+                    if e.path.ends_with(".klp.ko") && ko_name.is_none() {
+                        ko_name = Some(e.path.clone());
+                    } else if e.path.ends_with(".sig") && sig_name.is_none() {
+                        sig_name = Some(e.path.clone());
+                    } else {
+                        return Err(format!("klp archive: unexpected entry {}", e.path));
+                    }
+                }
+                let (Some(ko_name), Some(sig_name)) = (ko_name, sig_name) else {
+                    return Err("klp archive must contain exactly one .klp.ko and one .sig".into());
+                };
+                let staged = tmp_dir.join("verified");
+                std::fs::create_dir(&staged).map_err(|e| e.to_string())?;
+                opifex::content::place(&unpacked, &staged, &entries)?;
+                let ko_bytes = read_bounded_nofollow(&staged.join(&ko_name), 1, oc::boot::MAX_KLP_ARCHIVE_BYTES, ".klp.ko")?;
+                let sig_bytes = read_bounded_nofollow(&staged.join(&sig_name), 1, oc::boot::MAX_KLP_SIG_BYTES as u64, ".sig")?;
+                (ko_bytes, sig_bytes, archive_bytes, content_digest)
+            };
+
+        let meta = oc::boot::verify_klp_artifact(&ko_bytes, &sig_bytes, &root)?;
+        let archive_sha = oc::hex(&Sha256::digest(&archive_bytes));
+        let entry = oc::boot::KlpCatalogEntry::from_verified_artifact(
+            id,
+            arch,
+            meta,
+            &archive_sha,
+            archive_bytes.len() as u64,
+            content_digest,
+            urls,
+        )?;
+        let n = log.append(&[oc::klp_entry(entry.clone(), now())?])?;
+        println!(
+            "opifex: added klp entry {} ({} epoch {} arch {} archive sha256 {archive_sha}); sign a new head to publish it",
+            n - 1, entry.id, entry.patch_epoch, entry.arch
+        );
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    res
 }
 
 type Flags = std::collections::HashMap<String, Vec<String>>;

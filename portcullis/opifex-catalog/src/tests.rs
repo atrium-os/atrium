@@ -47,7 +47,7 @@ fn app_manifest(id: &str, version: &str) -> String {
 fn release(_w: &World, id: &str, version: &str, signer: &Keys) -> Entry {
     let manifest = app_manifest(id, version);
     let sig = b64(&portcullis_sig::sign(manifest.as_bytes(), &signer.sk).unwrap());
-    Entry { kind: "release".into(), time: NOW, yank: None, locations: None, publisher: None, release: Some(Release {
+    Entry { kind: "release".into(), time: NOW, yank: None, locations: None, publisher: None, klp: None, release: Some(Release {
         id: id.into(), version: version.into(), arch: "aarch64".into(), kind: "app".into(),
         signer: key_id(&signer.pk).unwrap(), manifest, sig, archive_sha256: "cd".repeat(32), archive_size: 10,
         urls: vec![format!("https://example.org/{id}-{version}.insula")], publisher: String::new() }) }
@@ -571,4 +571,228 @@ fn boot_golden_vectors_match_atrium_tpm() {
         "1153e76a39728a27817efaaa441342d55ccc86296fe1a437b6437c1f0d1a4bdb MEQCIANcsK9mLSPMV0yOpm9SqLOOqYE9PMbLNwXQ9QqkUzdkAiBj71FLpjS5QIQKkOlhgwwCzgFX66txBEPxWRnnU1Au+g==\n"
     );
     SignedBootManifest::parse_and_verify(&signed.raw, &signed.sig_line(), &root).unwrap();
+}
+
+#[test]
+fn klp_merkle_log_append_sync_and_monotonic_epochs() {
+    use boot::KlpCatalogEntry;
+
+    let w = world("klp-sync");
+    let boot_k = key(51);
+    let base = root_text(&[&w.roots[0], &w.roots[1], &w.roots[2]], &w.cat, &w.plat, 1);
+    let root_with_boot = format!("{base}\n[[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"boot\"]\n", boot_k.pk);
+    let sigs = sign_root(&root_with_boot, &w.roots[0].sk, &w.roots[0].pk).unwrap()
+        + &sign_root(&root_with_boot, &w.roots[1].sk, &w.roots[1].pk).unwrap();
+    let cat = w.dir.join("cat");
+    fs::write(cat.join(ROOT), &root_with_boot).unwrap();
+    fs::write(cat.join(ROOT_SIG), sigs).unwrap();
+
+    let log = Log::open(&cat);
+    let bid_sha1 = "ab".repeat(20);
+    let bid_sha256 = "cd".repeat(32);
+
+    let k1 = KlpCatalogEntry::sign_new(
+        "org.atrium.klp.kern-1",
+        "aarch64",
+        "kernel",
+        &bid_sha1,
+        1,
+        &[0x11u8; 32],
+        2048,
+        vec!["https://updates.atrium-os.example/klp-1.insula".into()],
+        &boot_k.sk,
+        &boot_k.pk,
+    )
+    .unwrap()
+    .with_archive("22".repeat(32), 2560, format!("sha256:{}", "33".repeat(32)))
+    .unwrap();
+
+    let k2 = KlpCatalogEntry::sign_new(
+        "org.atrium.klp.kern-1",
+        "aarch64",
+        "kernel",
+        &bid_sha1,
+        2,
+        &[0x44u8; 32],
+        4096,
+        vec!["https://updates.atrium-os.example/klp-2.insula".into()],
+        &boot_k.sk,
+        &boot_k.pk,
+    )
+    .unwrap()
+    .with_archive("55".repeat(32), 4608, format!("sha256:{}", "66".repeat(32)))
+    .unwrap();
+
+    let k_amd64 = KlpCatalogEntry::sign_new(
+        "org.atrium.klp.tessera-1",
+        "amd64",
+        "tessera_fs.ko",
+        &bid_sha256,
+        1,
+        &[0x77u8; 32],
+        3072,
+        vec!["https://updates.atrium-os.example/klp-amd64-1.insula".into()],
+        &boot_k.sk,
+        &boot_k.pk,
+    )
+    .unwrap()
+    .with_archive("88".repeat(32), 3584, format!("sha256:{}", "99".repeat(32)))
+    .unwrap();
+
+    log.append(&[
+        klp_entry(k1.clone(), NOW).unwrap(),
+        klp_entry(k_amd64.clone(), NOW + 1).unwrap(),
+    ])
+    .unwrap();
+    log.sign_head(&w.cat.sk, NOW + 2, 14).unwrap();
+
+    let c = Client::init(&w.dir.join("state"), &root_with_boot).unwrap();
+    let local = c.update(&fetcher(cat.clone()), NOW + 2).unwrap();
+    assert_eq!(local.size, 2);
+    assert_eq!(local.klps.len(), 2);
+    assert_eq!(local.latest_klp("org.atrium.klp.kern-1", "aarch64").unwrap().patch_epoch, 1);
+    assert_eq!(local.latest_klp("org.atrium.klp.tessera-1", "amd64").unwrap().patch_epoch, 1);
+
+    // Non-monotonic / duplicate epoch on the same target/id/arch is refused.
+    assert!(log.append(&[klp_entry(k1.clone(), NOW + 3).unwrap()]).unwrap_err().contains("published already"));
+    let k_downgrade = KlpCatalogEntry::sign_new(
+        "org.atrium.klp.kern-other",
+        "aarch64",
+        "kernel",
+        &bid_sha1,
+        1,
+        &[0xaau8; 32],
+        1024,
+        vec!["https://updates.atrium-os.example/klp-old.insula".into()],
+        &boot_k.sk,
+        &boot_k.pk,
+    )
+    .unwrap();
+    assert!(log.append(&[klp_entry(k_downgrade, NOW + 3).unwrap()]).unwrap_err().contains("non-monotonic"));
+
+    // Advancing epoch succeeds and syncs incrementally.
+    log.append(&[klp_entry(k2.clone(), NOW + 4).unwrap()]).unwrap();
+    log.sign_head(&w.cat.sk, NOW + 5, 14).unwrap();
+    let local = c.update(&fetcher(cat.clone()), NOW + 5).unwrap();
+    assert_eq!(local.size, 3);
+    assert_eq!(local.klps.len(), 3);
+    assert_eq!(local.latest_klp("org.atrium.klp.kern-1", "aarch64").unwrap().patch_epoch, 2);
+    assert_eq!(c.local().unwrap().klp_by_id("aarch64").len(), 1);
+}
+
+#[test]
+fn klp_merkle_log_refuses_non_boot_keys_and_third_party() {
+    use boot::KlpCatalogEntry;
+
+    let w = world("klp-refuse");
+    let boot_k = key(52);
+    let pub_k = key(53);
+    let base = root_text(&[&w.roots[0], &w.roots[1], &w.roots[2]], &w.cat, &w.plat, 1);
+    let root_with_boot = format!("{base}\n[[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"boot\"]\n", boot_k.pk);
+    let cat = w.dir.join("cat");
+    fs::write(cat.join(ROOT), &root_with_boot).unwrap();
+    let log = Log::open(&cat);
+
+    let pub_id = publisher::publisher_id(&pub_k.pk).unwrap();
+    log.append(&[pub_entry("register", &pub_id, &["example.com"], &["app"], &pub_k, &[&pub_k])]).unwrap();
+
+    let bid = "aa".repeat(20);
+    // Platform, catalog, root, and publisher keys must all be refused for type = "klp".
+    for (label, k, want) in [
+        ("platform", &w.plat, "platform"),
+        ("catalog", &w.cat, "boot role"),
+        ("root", &w.roots[0], "boot role"),
+        ("publisher", &pub_k, "publisher"),
+    ] {
+        let bad = KlpCatalogEntry::sign_new(
+            "org.atrium.klp.bad",
+            "aarch64",
+            "kernel",
+            &bid,
+            1,
+            &[0x11u8; 32],
+            1024,
+            vec!["https://updates.atrium-os.example/bad.insula".into()],
+            &k.sk,
+            &k.pk,
+        )
+        .unwrap();
+        let err = log.append(&[klp_entry(bad, NOW).unwrap()]).unwrap_err();
+        assert!(err.contains(want), "{label}: got {err}");
+    }
+
+    // type = "release" cannot smuggle kind = "klp".
+    let mut smuggled = release(&w, "org.atrium.klp.smuggle", "1", &w.plat);
+    smuggled.release.as_mut().unwrap().kind = "klp".into();
+    assert!(log.append(&[smuggled]).unwrap_err().contains("type = \"klp\""));
+
+    // Client::update also fails closed if a forged non-boot KLP entry is placed in a bundle
+    // even with a validly signed catalog head!
+    let plat_klp = KlpCatalogEntry::sign_new(
+        "org.atrium.klp.forged",
+        "aarch64",
+        "kernel",
+        &bid,
+        1,
+        &[0x11u8; 32],
+        1024,
+        vec!["https://updates.atrium-os.example/forged.insula".into()],
+        &w.plat.sk,
+        &w.plat.pk,
+    )
+    .unwrap();
+    let mut entries = log.entries().unwrap();
+    entries.push(klp_entry(plat_klp, NOW).unwrap().bytes());
+    fs::write(cat.join(format!("entries/000000.p{}", entries.len())), encode_bundle(&entries)).unwrap();
+    let _ = fs::remove_file(cat.join("entries/000000.p1"));
+    log.sign_head(&w.cat.sk, NOW, 14).unwrap();
+    let c = Client::init(&w.dir.join("state"), &root_with_boot).unwrap();
+    assert!(c.update(&fetcher(cat.clone()), NOW).unwrap_err().contains("platform"));
+    assert_eq!(c.local().unwrap().size, 0);
+
+    // Third-party catalog strictly refuses type = "klp" even if a boot key is in its root.toml.
+    let tw = third_world("klp-third");
+    let tcat = tw.dir.join("cat");
+    let troot = fs::read_to_string(tcat.join(ROOT)).unwrap();
+    let troot_boot = format!("{troot}\n[[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"boot\"]\n", boot_k.pk);
+    let tsigs = sign_root(&troot_boot, &tw.roots[0].sk, &tw.roots[0].pk).unwrap()
+        + &sign_root(&troot_boot, &tw.roots[1].sk, &tw.roots[1].pk).unwrap();
+    fs::write(tcat.join(ROOT), &troot_boot).unwrap();
+    fs::write(tcat.join(ROOT_SIG), tsigs).unwrap();
+    let valid_klp = KlpCatalogEntry::sign_new(
+        "org.atrium.klp.ok",
+        "aarch64",
+        "kernel",
+        &bid,
+        1,
+        &[0x11u8; 32],
+        1024,
+        vec!["https://updates.example/ok.insula".into()],
+        &boot_k.sk,
+        &boot_k.pk,
+    )
+    .unwrap();
+    let tlog = Log::third_party(&tcat);
+    assert!(tlog.append(&[klp_entry(valid_klp.clone(), NOW).unwrap()]).unwrap_err().contains("third-party"));
+    // And Client::third_party refuses on sync too.
+    fs::create_dir_all(tcat.join(ENTRIES)).unwrap();
+    fs::write(tcat.join("entries/000000.p1"), encode_bundle(&[klp_entry(valid_klp, NOW).unwrap().bytes()])).unwrap();
+    Log::third_party(&tcat).sign_head(&tw.cat.sk, NOW, 14).unwrap();
+    let tc = Client::third_party(&Client::init(&tw.dir.join("state"), &troot_boot).unwrap().dir);
+    assert!(tc.update(&fetcher(tcat), NOW).unwrap_err().contains("third-party"));
+
+    // Invalid arch and oversized archive fail validation.
+    let bad_arch = KlpCatalogEntry::sign_new(
+        "org.atrium.klp.arch",
+        "riscv64",
+        "kernel",
+        &bid,
+        1,
+        &[0x11u8; 32],
+        1024,
+        vec!["https://updates.atrium-os.example/r.insula".into()],
+        &boot_k.sk,
+        &boot_k.pk,
+    );
+    assert!(bad_arch.unwrap_err().contains("aarch64 or amd64"));
 }

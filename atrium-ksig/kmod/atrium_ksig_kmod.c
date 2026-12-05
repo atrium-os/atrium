@@ -62,11 +62,12 @@ static const size_t builtin_boot_key_count = 0;
 #endif
 
 static volatile uint32_t ksig_registered;
+static volatile uint32_t ksig_kld_registered;
 static volatile uint32_t ksig_verifies_ok;
 static volatile uint32_t ksig_verifies_fail;
 
 SYSCTL_NODE(_kern, OID_AUTO, atrium_ksig, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
-    "Atrium KLP in-kernel signature verifier");
+    "Atrium KLP/KLD in-kernel signature verifier");
 
 static int
 ksig_sysctl_key_count(SYSCTL_HANDLER_ARGS)
@@ -96,6 +97,11 @@ SYSCTL_PROC(_kern_atrium_ksig, OID_AUTO, registered,
     CTLTYPE_U32 | CTLFLAG_RD | CTLFLAG_MPSAFE,
     __DEVOLATILE(void *, &ksig_registered), 0,
     ksig_sysctl_u32, "IU", "Whether verifier is registered with kern_klp");
+
+SYSCTL_PROC(_kern_atrium_ksig, OID_AUTO, kld_registered,
+    CTLTYPE_U32 | CTLFLAG_RD | CTLFLAG_MPSAFE,
+    __DEVOLATILE(void *, &ksig_kld_registered), 0,
+    ksig_sysctl_u32, "IU", "Whether verifier is registered with kern_linker");
 
 SYSCTL_PROC(_kern_atrium_ksig, OID_AUTO, verifies_ok,
     CTLTYPE_U32 | CTLFLAG_RD | CTLFLAG_MPSAFE,
@@ -188,7 +194,8 @@ ksig_load_boot_keys(void)
 		count = builtin_boot_key_count;
 	}
 
-	if (TUNABLE_STR_FETCH("kern.klp.boot_keys", tunable, KSIG_TUNABLE_MAX)) {
+	if (TUNABLE_STR_FETCH("kern.klp.boot_keys", tunable, KSIG_TUNABLE_MAX) ||
+	    TUNABLE_STR_FETCH("kern.kld.boot_keys", tunable, KSIG_TUNABLE_MAX)) {
 		size_t tlen = strnlen(tunable, KSIG_TUNABLE_MAX);
 		size_t start = 0;
 
@@ -261,6 +268,72 @@ ksig_verify_wrapper(const uint8_t *elf, size_t elf_len,
 	return (rc);
 }
 
+/*
+ * kld_verify_fn_t trampoline registered with kern_linker.c.
+ * Heap-allocates the ECC/SHA scratch workspace to stay well within arm64's
+ * 16 KiB kernel stack budget.
+ */
+static int
+ksig_verify_kld_wrapper(const char *path, const uint8_t *ko_bytes,
+    size_t ko_len, const uint8_t *sig_bytes, size_t sig_len,
+    const uint8_t *ko_build_id, size_t build_id_len,
+    uint64_t min_epoch, uint64_t *out_epoch)
+{
+	size_t ws_len = atrium_ksig_workspace_size();
+	void *ws;
+	int rc;
+
+	if (out_epoch == NULL || ws_len == 0)
+		return (EINVAL);
+
+	ws = malloc(ws_len, M_ATRIUM_KSIG, M_WAITOK | M_ZERO);
+	sx_xlock(&ksig_lock);
+	rc = atrium_ksig_verify_kld_ws(path, ko_bytes, ko_len, sig_bytes,
+	    sig_len, ko_build_id, build_id_len, min_epoch, out_epoch,
+	    ws, ws_len);
+	sx_xunlock(&ksig_lock);
+	explicit_bzero(ws, ws_len);
+	free(ws, M_ATRIUM_KSIG);
+
+	if (rc == 0)
+		atomic_add_32(&ksig_verifies_ok, 1);
+	else
+		atomic_add_32(&ksig_verifies_fail, 1);
+
+	return (rc);
+}
+
+static int
+ksig_require_sig_active(const char *sysctl_name)
+{
+	char namebuf[32];
+	uint32_t u32_val = 0;
+	int int_val = 0;
+	size_t sz;
+	int error;
+
+	strlcpy(namebuf, sysctl_name, sizeof(namebuf));
+	if (strcmp(sysctl_name, "kern.klp.require_sig") == 0) {
+		sz = sizeof(u32_val);
+		error = kernel_sysctlbyname(curthread, namebuf, &u32_val, &sz,
+		    NULL, 0, NULL, 0);
+		if (error == ENOENT)
+			return (0);
+		if (error != 0)
+			return (1);
+		return (u32_val != 0 ? 1 : 0);
+	}
+
+	sz = sizeof(int_val);
+	error = kernel_sysctlbyname(curthread, namebuf, &int_val, &sz,
+	    NULL, 0, NULL, 0);
+	if (error == ENOENT)
+		return (0);
+	if (error != 0)
+		return (1);
+	return (int_val != 0 ? 1 : 0);
+}
+
 static int
 atrium_ksig_modevent(module_t mod __unused, int type, void *data __unused)
 {
@@ -287,25 +360,50 @@ atrium_ksig_modevent(module_t mod __unused, int type, void *data __unused)
 			    error);
 			return (error);
 		}
+		error = kld_register_verifier(ksig_verify_kld_wrapper);
+		if (error != 0) {
+			(void)klp_unregister_verifier(ksig_verify_wrapper);
+			sx_xlock(&ksig_lock);
+			atrium_ksig_set_boot_keys(NULL, 0);
+			sx_xunlock(&ksig_lock);
+			printf("atrium_ksig: kld_register_verifier failed (%d)\n",
+			    error);
+			return (error);
+		}
 		atomic_store_rel_32(&ksig_registered, 1);
+		atomic_store_rel_32(&ksig_kld_registered, 1);
 		sx_xlock(&ksig_lock);
 		count = atrium_ksig_boot_key_count();
 		sx_xunlock(&ksig_lock);
-		printf("atrium_ksig: registered KLP verifier (%zu pinned key(s))\n",
+		printf("atrium_ksig: registered KLP+KLD verifiers (%zu pinned key(s))\n",
 		    count);
 		break;
 
 	case MOD_UNLOAD:
-		if (atomic_load_acq_32(&ksig_registered) != 0) {
-			error = klp_unregister_verifier(ksig_verify_wrapper);
+		if (ksig_require_sig_active("kern.kld.require_sig") ||
+		    ksig_require_sig_active("kern.klp.require_sig"))
+			return (EBUSY);
+		if (atomic_load_acq_32(&ksig_kld_registered) != 0) {
+			error = kld_unregister_verifier(ksig_verify_kld_wrapper);
 			if (error != 0)
 				return (error);
+			atomic_store_rel_32(&ksig_kld_registered, 0);
+		}
+		if (atomic_load_acq_32(&ksig_registered) != 0) {
+			error = klp_unregister_verifier(ksig_verify_wrapper);
+			if (error != 0) {
+				if (kld_register_verifier(
+				    ksig_verify_kld_wrapper) == 0)
+					atomic_store_rel_32(
+					    &ksig_kld_registered, 1);
+				return (error);
+			}
 			atomic_store_rel_32(&ksig_registered, 0);
 		}
 		sx_xlock(&ksig_lock);
 		atrium_ksig_set_boot_keys(NULL, 0);
 		sx_xunlock(&ksig_lock);
-		printf("atrium_ksig: unregistered KLP verifier\n");
+		printf("atrium_ksig: unregistered KLP+KLD verifiers\n");
 		break;
 
 	case MOD_QUIESCE:

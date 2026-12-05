@@ -17,12 +17,294 @@ use std::sync::Mutex;
 use opifex_catalog as oc;
 use sha2::{Digest, Sha256};
 
-use crate::{app, shared_runtime};
+use crate::app;
+use crate::shared_runtime;
 use crate::catalogs::{self, Cat};
 use crate::fetch;
-use crate::updates::{self, Action, Pending, PrefStore};
+use crate::updates::{self, Action, KlpInstalledRecord, KlpStore, KlpUpdate, Pending, PrefStore};
 use crate::installed::{Record, Store};
 use crate::proto::{Described, Request, Response};
+
+pub const MAX_KLP_ELF_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_KLP_SIG_BYTES: usize = 4096;
+pub const DEFAULT_LIVEUPD_BIN: &str = "/usr/local/bin/atrium-liveupd";
+pub const DEFAULT_KLPCTL_BIN: &str = "/usr/local/bin/klpctl";
+
+/// Host environment observed (or injected in tests) for `kind = "klp"` catalog matching.
+pub trait KlpHost {
+    fn arch(&self) -> &str;
+    fn min_epoch(&self) -> Result<u64, String>;
+    fn target_build_id(&self, target_name: &str) -> Result<Option<Vec<u8>>, String>;
+}
+
+/// Applies a verified `.klp.ko` + `.sig` pair to the live kernel (or test double).
+pub trait KlpApplier {
+    fn apply_klp(
+        &self,
+        ko_path: &Path,
+        sig_path: &Path,
+        entry: &oc::boot::KlpCatalogEntry,
+    ) -> Result<(), String>;
+}
+
+pub struct SystemKlpHost;
+
+impl KlpHost for SystemKlpHost {
+    fn arch(&self) -> &str {
+        portcullis_toml::layer::host_arch()
+    }
+
+    fn min_epoch(&self) -> Result<u64, String> {
+        #[cfg(target_os = "freebsd")]
+        {
+            if let Ok(out) = Command::new("/sbin/sysctl").args(["-n", "kern.klp.min_epoch"]).output() {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !s.is_empty() {
+                        return s.parse::<u64>().map_err(|e| format!("kern.klp.min_epoch: {e}"));
+                    }
+                }
+            }
+        }
+        Ok(0)
+    }
+
+    fn target_build_id(&self, target_name: &str) -> Result<Option<Vec<u8>>, String> {
+        if target_name.is_empty()
+            || target_name.len() > oc::boot::MAX_KLP_TARGET_NAME_LEN
+            || !target_name.as_bytes()[0].is_ascii_alphanumeric()
+            || target_name.contains("..")
+            || !target_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(format!("invalid klp target_name {target_name:?}"));
+        }
+        #[cfg(target_os = "freebsd")]
+        {
+            let bootfile = Command::new("/sbin/sysctl")
+                .args(["-n", "kern.bootfile"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            let candidate_path: Option<PathBuf> = if target_name == "kernel" {
+                bootfile.map(PathBuf::from)
+            } else {
+                let mut dirs: Vec<PathBuf> = Vec::new();
+                if let Some(bf) = bootfile.as_deref() {
+                    if let Some(p) = Path::new(bf).parent() {
+                        dirs.push(p.to_path_buf());
+                    }
+                }
+                if let Ok(out) = Command::new("/sbin/sysctl").args(["-n", "kern.module_path"]).output() {
+                    if out.status.success() {
+                        for d in String::from_utf8_lossy(&out.stdout).trim().split(';') {
+                            if !d.is_empty() {
+                                dirs.push(PathBuf::from(d));
+                            }
+                        }
+                    }
+                }
+                dirs.into_iter()
+                    .flat_map(|d| [d.join(target_name), d.join(format!("{target_name}.ko"))])
+                    .find(|p| p.is_file())
+            };
+
+            let Some(path) = candidate_path else {
+                return Ok(None);
+            };
+            let bytes = read_bounded_file(&path, 64, 128 * 1024 * 1024, "klp target")?;
+            return extract_elf_build_id(&bytes).map(Some);
+        }
+        #[cfg(not(target_os = "freebsd"))]
+        {
+            let _ = target_name;
+            Ok(None)
+        }
+    }
+}
+
+pub struct SystemKlpApplier;
+
+fn validate_staged_arg(p: &Path, label: &str) -> Result<String, String> {
+    let meta = fs::symlink_metadata(p).map_err(|e| format!("{label} {}: {e}", p.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{label} {} is not a regular file", p.display()));
+    }
+    let s = p.to_str().ok_or_else(|| format!("{label} path is not UTF-8"))?;
+    if s.is_empty() || s.starts_with('-') || s.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(format!("{label} path contains disallowed characters"));
+    }
+    Ok(s.to_string())
+}
+
+impl KlpApplier for SystemKlpApplier {
+    fn apply_klp(
+        &self,
+        ko_path: &Path,
+        sig_path: &Path,
+        _entry: &oc::boot::KlpCatalogEntry,
+    ) -> Result<(), String> {
+        let ko = validate_staged_arg(ko_path, "klp payload")?;
+        let sig = validate_staged_arg(sig_path, "klp signature")?;
+        let (bin, subcmd): (&str, &str) = if Path::new(DEFAULT_LIVEUPD_BIN).is_file() {
+            (DEFAULT_LIVEUPD_BIN, "apply-klp")
+        } else if Path::new(DEFAULT_KLPCTL_BIN).is_file() {
+            (DEFAULT_KLPCTL_BIN, "apply")
+        } else {
+            return Err(format!(
+                "no KLP applier found ({DEFAULT_LIVEUPD_BIN} or {DEFAULT_KLPCTL_BIN})"
+            ));
+        };
+        let out = Command::new(bin)
+            .args([subcmd, &ko, &sig])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env_clear()
+            .output()
+            .map_err(|e| format!("{bin}: {e}"))?;
+        if !out.status.success() {
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if msg.is_empty() {
+                format!("{bin} {subcmd} failed with {}", out.status)
+            } else {
+                format!("{bin} {subcmd}: {msg}")
+            });
+        }
+        Ok(())
+    }
+}
+
+fn read_bounded_file(p: &Path, min: usize, max: usize, label: &str) -> Result<Vec<u8>, String> {
+    let f = crate::content::open_nofollow(p)?;
+    let meta = f.metadata().map_err(|e| format!("{label}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{label} {}: not a regular file", p.display()));
+    }
+    if meta.len() < min as u64 || meta.len() > max as u64 {
+        return Err(format!(
+            "{label} {}: size {} out of bounds ({min}..={max})",
+            p.display(),
+            meta.len()
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    f.take((max as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{label}: {e}"))?;
+    if buf.len() < min || buf.len() > max {
+        return Err(format!(
+            "{label} {}: read {} bytes outside ({min}..={max})",
+            p.display(),
+            buf.len()
+        ));
+    }
+    Ok(buf)
+}
+
+fn parse_gnu_build_id_note(data: &[u8]) -> Option<Vec<u8>> {
+    let mut off = 0usize;
+    for _ in 0..1024 {
+        if off.checked_add(12)? > data.len() {
+            break;
+        }
+        let namesz = u32::from_le_bytes(data.get(off..off + 4)?.try_into().ok()?) as usize;
+        let descsz = u32::from_le_bytes(data.get(off + 4..off + 8)?.try_into().ok()?) as usize;
+        let ntype = u32::from_le_bytes(data.get(off + 8..off + 12)?.try_into().ok()?);
+        off += 12;
+        let name_aligned = namesz.checked_add(3)? & !3;
+        let desc_aligned = descsz.checked_add(3)? & !3;
+        let total = name_aligned.checked_add(desc_aligned)?;
+        if off.checked_add(total)? > data.len() {
+            return None;
+        }
+        let name = data.get(off..off + namesz)?;
+        let desc = data.get(off + name_aligned..off + name_aligned + descsz)?;
+        if ntype == 3 && name == b"GNU\0" && (descsz == 20 || descsz == 32) {
+            return Some(desc.to_vec());
+        }
+        off += total;
+    }
+    None
+}
+
+/// Extract `NT_GNU_BUILD_ID` (20-byte SHA-1 or 32-byte SHA-256) from an ELF64 little-endian file.
+pub fn extract_elf_build_id(b: &[u8]) -> Result<Vec<u8>, String> {
+    if b.len() < 64 || b.get(0..4) != Some(b"\x7fELF") || b[4] != 2 || b[5] != 1 {
+        return Err("ELF target is not ELF64 little-endian".into());
+    }
+    let rd_u16 = |off: usize| -> Option<u16> {
+        Some(u16::from_le_bytes(b.get(off..off + 2)?.try_into().ok()?))
+    };
+    let rd_u32 = |off: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
+    };
+    let rd_u64 = |off: usize| -> Option<u64> {
+        Some(u64::from_le_bytes(b.get(off..off + 8)?.try_into().ok()?))
+    };
+
+    let phoff = usize::try_from(rd_u64(0x20).ok_or("ELF: bad e_phoff")?).map_err(|_| "ELF: e_phoff")?;
+    let phentsize = usize::from(rd_u16(0x36).ok_or("ELF: bad e_phentsize")?);
+    let phnum = usize::from(rd_u16(0x38).ok_or("ELF: bad e_phnum")?);
+    if phnum > 0 && phentsize >= 56 && phnum <= 4096 {
+        if let Some(table_sz) = phnum.checked_mul(phentsize) {
+            if let Some(ph_end) = phoff.checked_add(table_sz) {
+                if let Some(ph_bytes) = b.get(phoff..ph_end) {
+                    for ph in ph_bytes.chunks_exact(phentsize) {
+                        let p_type = u32::from_le_bytes(ph[0..4].try_into().unwrap());
+                        if p_type == 4 {
+                            // PT_NOTE
+                            let p_off = usize::try_from(u64::from_le_bytes(ph[8..16].try_into().unwrap())).ok();
+                            let p_sz = usize::try_from(u64::from_le_bytes(ph[32..40].try_into().unwrap())).ok();
+                            if let (Some(off), Some(sz)) = (p_off, p_sz) {
+                                if let Some(end) = off.checked_add(sz) {
+                                    if let Some(sec) = b.get(off..end) {
+                                        if let Some(id) = parse_gnu_build_id_note(sec) {
+                                            return Ok(id);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let shoff = usize::try_from(rd_u64(0x28).ok_or("ELF: bad e_shoff")?).map_err(|_| "ELF: e_shoff")?;
+    let shentsize = usize::from(rd_u16(0x3a).ok_or("ELF: bad e_shentsize")?);
+    let shnum = usize::from(rd_u16(0x3c).ok_or("ELF: bad e_shnum")?);
+    if shnum > 0 && shentsize >= 64 && shnum <= 8192 {
+        let table_sz = shnum.checked_mul(shentsize).ok_or("ELF: section table overflow")?;
+        let sh_end = shoff.checked_add(table_sz).ok_or("ELF: section table overflow")?;
+        if let Some(sh_bytes) = b.get(shoff..sh_end) {
+            for sh in sh_bytes.chunks_exact(shentsize) {
+                let sh_type = u32::from_le_bytes(sh[4..8].try_into().unwrap());
+                if sh_type == 7 {
+                    // SHT_NOTE
+                    let sh_off = usize::try_from(u64::from_le_bytes(sh[24..32].try_into().unwrap())).ok();
+                    let sh_sz = usize::try_from(u64::from_le_bytes(sh[32..40].try_into().unwrap())).ok();
+                    if let (Some(off), Some(sz)) = (sh_off, sh_sz) {
+                        if let Some(end) = off.checked_add(sz) {
+                            if let Some(sec) = b.get(off..end) {
+                                if let Some(id) = parse_gnu_build_id_note(sec) {
+                                    return Ok(id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = rd_u32;
+    Err("ELF lacks valid 20/32-byte NT_GNU_BUILD_ID".into())
+}
 
 pub struct Daemon {
     /// The Atrium state root (`/var/lib/atrium`): `apps/`, `opifex/`.
@@ -78,6 +360,7 @@ pub(crate) fn now() -> u64 {
 impl Daemon {
     pub fn catalog(&self) -> oc::Client { oc::Client::open(&self.state.join("catalog")) }
     pub fn store(&self) -> Store { Store::new(&self.state.join("installed.toml")) }
+    pub fn klp_store(&self) -> KlpStore { KlpStore::new(&self.state) }
     pub fn downloads(&self) -> PathBuf { self.state.join("dl") }
 
     /// [`Daemon::handle`], for a request that may have come with a file
@@ -92,6 +375,17 @@ impl Daemon {
     }
 
     pub fn handle(&self, uid: u32, r: Request) -> Response {
+        self.handle_with_klp(uid, r, &SystemKlpApplier, &SystemKlpHost)
+    }
+
+    /// Dispatch a daemon request with injectable KLP applier and host environment (for tests).
+    pub fn handle_with_klp(
+        &self,
+        uid: u32,
+        r: Request,
+        applier: &dyn KlpApplier,
+        host: &dyn KlpHost,
+    ) -> Response {
         let admin = uid == 0;
         let res = match r {
             Request::CheckAppUpdates => self.person_for(uid).and_then(|person| self.locked(|| self.check_app_updates(person))),
@@ -134,10 +428,21 @@ impl Daemon {
                 catalogs::remove(&self.state, &slug)?;
                 Ok(Response::Ok)
             }),
-            Request::Updates => self.locked(|| self.visible_apps(uid).and_then(|visible| self.updates_for(&visible, &catalogs::all(&self.state), self.person_for(uid)?).map(|items| {
-                let p = self.prefs().load();
-                Response::Updates { items, last_sync: p.last_sync, last_error: if admin || p.last_error.is_empty() { p.last_error } else { "Catalog check failed".into() } }
-            }))),
+            Request::Updates => self.locked(|| self.visible_apps(uid).and_then(|visible| {
+                self.updates_for(&visible, &catalogs::all(&self.state), self.person_for(uid)?).and_then(|items| {
+                    let (klp, _) = self.klp_updates_with(host)?;
+                    let p = self.prefs().load();
+                    Ok(Response::Updates {
+                        items,
+                        last_sync: p.last_sync,
+                        last_error: if admin || p.last_error.is_empty() { p.last_error } else { "Catalog check failed".into() },
+                        klp,
+                    })
+                })
+            })),
+            Request::KlpList => self.locked(|| self.klp_updates_with(host).map(|(items, min_epoch)| {
+                Response::KlpListed { items, min_epoch }
+            })),
             Request::SetUpdates { id, care } => self.set_care(uid, &id, &care).map(|_| Response::Ok),
             Request::InstallApproved { id, manifest_sha256, for_uid } if admin || Some(uid) == self.sheet_uid =>
                 self.locked(|| self.install_catalog(&id, Some(&manifest_sha256), self.person_for(for_uid)?)),
@@ -153,8 +458,9 @@ impl Daemon {
             Request::Rollback { id } => self.locked(|| self.rollback(&id, None)),
             Request::ConfirmRollback { id, current, target } => self.locked(|| self.rollback(&id, Some((&current, &target)))),
             Request::Sync { from } => self.locked(|| self.sync(Path::new(&from))),
-            Request::Tick => self.tick(true),
+            Request::Tick => self.tick_with_klp(true, applier, host),
             Request::RefreshBase => self.locked(|| self.refresh_base()),
+            Request::KlpApply { id } => self.locked(|| self.apply_klp_with(id.as_deref(), applier, host)),
         };
         res.unwrap_or_else(|message| Response::Error { message })
     }
@@ -362,7 +668,7 @@ impl Daemon {
             }
         }
         let l = atrium.map_err(|e| if others.is_empty() { e } else { format!("{e} (others: {})", others.join("; ")) })?;
-        Ok(Response::Synced { entries: l.size, releases: l.releases.len(), others })
+        Ok(Response::Synced { entries: l.size, releases: l.releases.len(), others, klp_releases: l.klps.len() })
     }
 
     /// Sync one added catalog through the open fetcher, then check the
@@ -663,6 +969,10 @@ impl Daemon {
     /// go in the background (each for the person who installed it), announce
     /// what waits on a person, once per version.
     pub fn tick(&self, net: bool) -> Result<Response, String> {
+        self.tick_with_klp(net, &SystemKlpApplier, &SystemKlpHost)
+    }
+
+    pub fn tick_with_klp(&self, net: bool, applier: &dyn KlpApplier, host: &dyn KlpHost) -> Result<Response, String> {
         self.locked(|| { crate::revision::collect_unused(&self.root, &self.state)?; self.collect_runtimes()?; Ok(Response::Ok) })?;
         let ps = self.prefs();
         if net {
@@ -695,6 +1005,15 @@ impl Daemon {
                 Action::Refused => eprintln!("opifexd: update {} {} refused: {}", u.id, u.to, u.why),
             }
         }
+        match self.locked(|| self.apply_klp_with(None, applier, host)) {
+            Ok(Response::KlpApplied { applied, .. }) => {
+                for k in applied {
+                    installed.push(format!("{} {}", k.id, k.patch_epoch));
+                }
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("opifexd: klp update: {e}"),
+        }
         let mut p = ps.load();
         // Installed versions signed by a revoked key: told at once, loudly.
         let revoked: Vec<String> = self.revoked_installed()?.into_iter()
@@ -724,24 +1043,395 @@ impl Daemon {
         Ok(Response::Ticked { installed, waiting: waiting.len() })
     }
 
-    /// Fetch `r`'s archive from its URLs into `to`, checked by size and hash
-    /// before it is kept.
-    pub(crate) fn download_from(&self, r: &oc::Release, to: &Path, third_party: bool) -> Result<(), String> {
-        let mut net = fetch::Fetcher::new(if third_party { self.fetch_any_cmd.clone() } else { self.fetch_cmd.clone() });
+    // ── kind = "klp" catalog inspection, checked unpack, and apply ─────────
+
+    /// Inspect verified `kind = "klp"` releases in the Atrium catalog ONLY
+    /// (never third-party catalogs) against `host` arch, running build-id,
+    /// `min_epoch`, and recorded `klp_installed.toml` state.
+    pub fn klp_updates_with(&self, host: &dyn KlpHost) -> Result<(Vec<KlpUpdate>, u64), String> {
+        let klp_state = self.klp_store().load()?;
+        let effective_min_epoch = host.min_epoch()?.max(klp_state.min_epoch);
+        let cat = catalogs::atrium(&self.state);
+        if cat.third_party() {
+            return Err("klp: third-party catalogs cannot distribute klp".into());
+        }
+        if !cat.client.dir.join(oc::ROOT).is_file() {
+            return Ok((Vec::new(), effective_min_epoch));
+        }
+        let (local, root) = (cat.client.local()?, cat.client.root()?);
+        // Never silently skip wrong-signer entries: re-verify every entry in catalog.toml.
+        for k in &local.klps {
+            k.verify_with_root(&root, 0)?;
+        }
+
+        let arch = host.arch();
+        let mut newest_by_key: std::collections::BTreeMap<(String, String, String), u64> =
+            std::collections::BTreeMap::new();
+        for k in local.klps.iter().filter(|k| k.arch == arch) {
+            let key = (k.id.clone(), k.target_name.clone(), k.target_build_id.clone());
+            newest_by_key
+                .entry(key)
+                .and_modify(|e| *e = (*e).max(k.patch_epoch))
+                .or_insert(k.patch_epoch);
+        }
+
+        let mut out = Vec::new();
+        for k in local.klps.iter().filter(|k| k.arch == arch) {
+            let already_applied = klp_state.applied.iter().any(|a| {
+                a.id == k.id
+                    && a.arch == k.arch
+                    && a.target_name == k.target_name
+                    && a.target_build_id == k.target_build_id
+                    && a.patch_epoch == k.patch_epoch
+                    && a.payload_sha256 == k.payload_sha256
+            });
+            let (status, why) = if already_applied {
+                ("applied".to_string(), String::new())
+            } else if k.patch_epoch <= effective_min_epoch {
+                (
+                    "superseded".to_string(),
+                    format!("patch_epoch {} <= min_epoch {effective_min_epoch}", k.patch_epoch),
+                )
+            } else {
+                let key = (k.id.clone(), k.target_name.clone(), k.target_build_id.clone());
+                if newest_by_key.get(&key).copied().unwrap_or(0) > k.patch_epoch {
+                    (
+                        "superseded".to_string(),
+                        "superseded by newer patch_epoch in catalog".to_string(),
+                    )
+                } else {
+                    match host.target_build_id(&k.target_name)? {
+                        None => (
+                            "incompatible_build_id".to_string(),
+                            format!("target {} is not loaded", k.target_name),
+                        ),
+                        Some(running) if running != k.decoded_build_id()? => (
+                            "incompatible_build_id".to_string(),
+                            format!("target {} build-id mismatch", k.target_name),
+                        ),
+                        Some(_) => ("pending".to_string(), String::new()),
+                    }
+                }
+            };
+            out.push(KlpUpdate {
+                id: k.id.clone(),
+                arch: k.arch.clone(),
+                target_name: k.target_name.clone(),
+                target_build_id: k.target_build_id.clone(),
+                patch_epoch: k.patch_epoch,
+                status,
+                why,
+            });
+        }
+        Ok((out, effective_min_epoch))
+    }
+
+    /// Download, unpack via `opifex-check`, re-hash, and apply pending KLP patch(es).
+    pub fn apply_klp_with(
+        &self,
+        id: Option<&str>,
+        applier: &dyn KlpApplier,
+        host: &dyn KlpHost,
+    ) -> Result<Response, String> {
+        let klp_state = self.klp_store().load()?;
+        let mut effective_min_epoch = host.min_epoch()?.max(klp_state.min_epoch);
+        let cat = catalogs::atrium(&self.state);
+        if cat.third_party() {
+            return Err("klp: third-party catalogs cannot distribute klp".into());
+        }
+        if !cat.client.dir.join(oc::ROOT).is_file() {
+            return Err("Atrium catalog not synced yet".into());
+        }
+        let (local, root) = (cat.client.local()?, cat.client.root()?);
+        for k in &local.klps {
+            k.verify_with_root(&root, 0)?;
+        }
+
+        let arch = host.arch();
+        let candidates: Vec<oc::boot::KlpCatalogEntry> = if let Some(want_id) = id {
+            let entry = local
+                .latest_klp(want_id, arch)
+                .ok_or_else(|| format!("{want_id}: no klp release for {arch} in the Atrium catalog"))?
+                .clone();
+            entry.verify_with_root(&root, effective_min_epoch)?;
+            let expected_bid = entry.decoded_build_id()?;
+            match host.target_build_id(&entry.target_name)? {
+                None => {
+                    return Err(format!(
+                        "{}: target {} is not loaded",
+                        entry.id, entry.target_name
+                    ));
+                }
+                Some(running) if running != expected_bid => {
+                    return Err(format!(
+                        "{}: target {} build-id mismatch",
+                        entry.id, entry.target_name
+                    ));
+                }
+                Some(_) => {}
+            }
+            vec![entry]
+        } else {
+            let (updates, _) = self.klp_updates_with(host)?;
+            let mut pending: Vec<oc::boot::KlpCatalogEntry> = updates
+                .into_iter()
+                .filter(|u| u.status == "pending")
+                .filter_map(|u| {
+                    local
+                        .klps
+                        .iter()
+                        .find(|k| {
+                            k.id == u.id
+                                && k.arch == u.arch
+                                && k.target_name == u.target_name
+                                && k.target_build_id == u.target_build_id
+                                && k.patch_epoch == u.patch_epoch
+                        })
+                        .cloned()
+                })
+                .collect();
+            pending.sort_by(|a, b| a.patch_epoch.cmp(&b.patch_epoch).then_with(|| a.id.cmp(&b.id)));
+            pending
+        };
+
+        let mut applied = Vec::new();
+        for entry in candidates {
+            effective_min_epoch = host.min_epoch()?.max(self.klp_store().load()?.min_epoch);
+            self.stage_and_apply_klp(&entry, &root, effective_min_epoch, applier)?;
+            let st = self.klp_store().record_applied(KlpInstalledRecord {
+                id: entry.id.clone(),
+                arch: entry.arch.clone(),
+                target_name: entry.target_name.clone(),
+                target_build_id: entry.target_build_id.clone(),
+                patch_epoch: entry.patch_epoch,
+                payload_sha256: entry.payload_sha256.clone(),
+                payload_size: entry.payload_size,
+                archive_sha256: entry.archive_sha256.clone(),
+                signer: entry.signer.clone(),
+                applied_at: now(),
+            })?;
+            effective_min_epoch = effective_min_epoch.max(st.min_epoch);
+            applied.push(KlpUpdate {
+                id: entry.id,
+                arch: entry.arch,
+                target_name: entry.target_name,
+                target_build_id: entry.target_build_id,
+                patch_epoch: entry.patch_epoch,
+                status: "applied".into(),
+                why: String::new(),
+            });
+        }
+        Ok(Response::KlpApplied {
+            applied,
+            min_epoch: effective_min_epoch,
+        })
+    }
+
+    fn stage_and_apply_klp(
+        &self,
+        entry: &oc::boot::KlpCatalogEntry,
+        root: &oc::Root,
+        min_epoch: u64,
+        applier: &dyn KlpApplier,
+    ) -> Result<(), String> {
+        use std::os::unix::fs::DirBuilderExt;
+
+        entry.verify_with_root(root, min_epoch)?;
+        entry.require_archive()?;
+        let expected_env = entry.decode_and_check_envelope()?;
+
+        let archive = self.downloads().join(format!("{}.insula", entry.archive_sha256));
+        if !archive.is_file() {
+            self.download_checked_urls(
+                &entry.id,
+                &entry.urls,
+                entry.archive_size,
+                &entry.archive_sha256,
+                &archive,
+                false,
+            )?;
+        }
+
+        let archive_bytes = read_bounded_file(
+            &archive,
+            1,
+            oc::boot::MAX_KLP_PACKED_ARCHIVE_BYTES as usize,
+            "klp archive",
+        )?;
+        if archive_bytes.len() as u64 != entry.archive_size
+            || oc::hex(&Sha256::digest(&archive_bytes)) != entry.archive_sha256
+        {
+            let _ = fs::remove_file(&archive);
+            return Err(format!(
+                "{}: the klp archive is not the one the catalog names (removed)",
+                entry.id
+            ));
+        }
+
+        let unpack_dir = self.unpack(&archive, archive_bytes.len() as u64)?;
+        let stage_base = self.state.join("klp-stage");
+        let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(&stage_base);
+        static KLP_STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = KLP_STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stage_dir = stage_base.join(format!("job-{}-{}-{seq}", std::process::id(), now()));
+
+        let res = (|| {
+            let idx_bytes = read_bounded_file(
+                &unpack_dir.join(crate::content::CONTENT_INDEX),
+                1,
+                64 * 1024,
+                "content.index",
+            )?;
+            let idx_text = std::str::from_utf8(&idx_bytes)
+                .map_err(|_| format!("{}: content.index is not UTF-8", entry.id))?;
+            if !entry.content.is_empty() && crate::content::digest_text(idx_text) != entry.content {
+                return Err(format!(
+                    "{}: content.index differs from the catalog entry",
+                    entry.id
+                ));
+            }
+            let entries = crate::content::parse_index(idx_text)?;
+            let mut ko_name: Option<String> = None;
+            let mut sig_name: Option<String> = None;
+            for e in &entries {
+                if e.kind != crate::content::Kind::File || e.path.contains('/') {
+                    return Err(format!(
+                        "{}: klp package forbids directories, symlinks, and nested paths ({})",
+                        entry.id, e.path
+                    ));
+                }
+                if e.mode & 0o7000 != 0 {
+                    return Err(format!("{}: setuid/setgid/sticky bit refused", e.path));
+                }
+                if e.path.ends_with(".klp.ko") && ko_name.is_none() {
+                    if e.size == 0 || e.size > MAX_KLP_ELF_BYTES as u64 {
+                        return Err(format!("{}: .klp.ko size out of bounds", entry.id));
+                    }
+                    ko_name = Some(e.path.clone());
+                } else if e.path.ends_with(".sig") && sig_name.is_none() {
+                    if e.size == 0 || e.size > MAX_KLP_SIG_BYTES as u64 {
+                        return Err(format!("{}: .sig size out of bounds", entry.id));
+                    }
+                    sig_name = Some(e.path.clone());
+                } else {
+                    return Err(format!("{}: unexpected entry {} in klp archive", entry.id, e.path));
+                }
+            }
+            let (Some(ko_name), Some(sig_name)) = (ko_name, sig_name) else {
+                return Err(format!(
+                    "{}: klp archive must contain exactly one .klp.ko and one .sig",
+                    entry.id
+                ));
+            };
+
+            // Reject any unindexed file or symlink left inside unpack_dir.
+            for item in fs::read_dir(&unpack_dir).map_err(|e| e.to_string())? {
+                let item = item.map_err(|e| e.to_string())?;
+                let fname = item.file_name().to_string_lossy().into_owned();
+                if fname != ko_name && fname != sig_name && fname != crate::content::CONTENT_INDEX {
+                    return Err(format!(
+                        "{}: unindexed file {fname} in unpacked klp archive",
+                        entry.id
+                    ));
+                }
+            }
+
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&stage_dir)
+                .map_err(|e| format!("{}: {e}", stage_dir.display()))?;
+            crate::content::place(&unpack_dir, &stage_dir, &entries)?;
+
+            let staged_ko = stage_dir.join(&ko_name);
+            let staged_sig = stage_dir.join(&sig_name);
+            let ko_bytes = read_bounded_file(&staged_ko, 4, MAX_KLP_ELF_BYTES, ".klp.ko")?;
+            let sig_bytes = read_bounded_file(&staged_sig, 1, MAX_KLP_SIG_BYTES, ".sig")?;
+
+            if ko_bytes.get(0..4) != Some(b"\x7fELF") {
+                return Err(format!("{}: .klp.ko payload is not an ELF object", entry.id));
+            }
+            if ko_bytes.len() as u64 != entry.payload_size
+                || oc::hex(&Sha256::digest(&ko_bytes)) != entry.payload_sha256
+            {
+                return Err(format!(
+                    "{}: staged .klp.ko payload differs from catalog digest",
+                    entry.id
+                ));
+            }
+            if sig_bytes.as_slice() != expected_env.as_slice() {
+                return Err(format!(
+                    "{}: staged .sig envelope differs from verified catalog envelope",
+                    entry.id
+                ));
+            }
+            oc::boot::verify_klp_artifact(&ko_bytes, &sig_bytes, root)?;
+
+            applier.apply_klp(&staged_ko, &staged_sig, entry)
+        })();
+
+        let _ = fs::remove_dir_all(&stage_dir);
+        let _ = fs::remove_dir_all(&unpack_dir);
+        res
+    }
+
+    fn download_checked_urls(
+        &self,
+        id: &str,
+        urls: &[String],
+        size: u64,
+        sha256: &str,
+        to: &Path,
+        third_party: bool,
+    ) -> Result<(), String> {
+        let mut net = fetch::Fetcher::new(if third_party {
+            self.fetch_any_cmd.clone()
+        } else {
+            self.fetch_cmd.clone()
+        });
         let mut why = Vec::new();
-        for url in &r.urls {
-            match net.get(url, r.archive_size) {
-                Ok(b) if b.len() as u64 == r.archive_size && oc::hex(&Sha256::digest(&b)) == r.archive_sha256 => {
-                    fs::create_dir_all(self.downloads()).map_err(|e| e.to_string())?;
-                    let tmp = to.with_extension("part");
-                    fs::write(&tmp, &b).and_then(|_| fs::rename(&tmp, to)).map_err(|e| format!("{}: {e}", to.display()))?;
+        for url in urls {
+            match net.get(url, size) {
+                Ok(b) if b.len() as u64 == size && oc::hex(&Sha256::digest(&b)) == sha256 => {
+                    use std::io::Write;
+                    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+                    static DL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let dl_dir = self.downloads();
+                    if !dl_dir.exists() {
+                        fs::DirBuilder::new().recursive(true).mode(0o700).create(&dl_dir).map_err(|e| e.to_string())?;
+                    }
+                    let seq = DL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let tmp = dl_dir.join(format!(".part-{}-{seq}", std::process::id()));
+                    let mut f = fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&tmp)
+                        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+                    if let Err(e) = f.write_all(&b).and_then(|_| f.sync_all()) {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(format!("{}: {e}", to.display()));
+                    }
+                    drop(f);
+                    fs::rename(&tmp, to).map_err(|e| {
+                        let _ = fs::remove_file(&tmp);
+                        format!("{}: {e}", to.display())
+                    })?;
                     return Ok(());
                 }
                 Ok(_) => why.push(format!("{url}: not the archive the catalog names")),
                 Err(e) => why.push(e),
             }
         }
-        Err(format!("{}: download failed: {}", r.id, if why.is_empty() { "no URLs".into() } else { why.join("; ") }))
+        Err(format!(
+            "{id}: download failed: {}",
+            if why.is_empty() { "no URLs".into() } else { why.join("; ") }
+        ))
+    }
+
+    /// Fetch `r`'s archive from its URLs into `to`, checked by size and hash
+    /// before it is kept.
+    pub(crate) fn download_from(&self, r: &oc::Release, to: &Path, third_party: bool) -> Result<(), String> {
+        self.download_checked_urls(&r.id, &r.urls, r.archive_size, &r.archive_sha256, to, third_party)
     }
 
     fn install_catalog(&self, id: &str, approved: Option<&str>, uid: u32) -> Result<Response, String> {

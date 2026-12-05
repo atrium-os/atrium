@@ -374,19 +374,30 @@ pub struct Entry {
     pub locations: Option<Locations>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publisher: Option<PublisherEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub klp: Option<boot::KlpCatalogEntry>,
 }
 
 impl Entry {
     pub fn parse(bytes: &[u8]) -> Result<Entry, String> {
         let t = std::str::from_utf8(bytes).map_err(|_| "entry: not UTF-8")?;
         let e: Entry = toml::from_str(t).map_err(|e| format!("entry: {e}"))?;
-        let n = [e.release.is_some(), e.yank.is_some(), e.locations.is_some(), e.publisher.is_some()]
-            .iter().filter(|x| **x).count();
+        let n = [
+            e.release.is_some(),
+            e.yank.is_some(),
+            e.locations.is_some(),
+            e.publisher.is_some(),
+            e.klp.is_some(),
+        ]
+        .iter()
+        .filter(|x| **x)
+        .count();
         let want = match e.kind.as_str() {
             "release" => e.release.is_some(),
             "yank" => e.yank.is_some(),
             "locations" => e.locations.is_some(),
             "publisher" => e.publisher.is_some(),
+            "klp" => e.klp.is_some(),
             _ => false,
         };
         if n != 1 || !want {
@@ -478,6 +489,9 @@ fn signer_of<'a>(r: &Release, s: &'a Scope) -> Result<(&'a str, &'a [String], &'
 /// Check one release against its signer's scopes and its own signature.
 pub fn check_release(r: &Release, s: &Scope) -> Result<(), String> {
     let what = format!("{} {} {}", r.id, r.version, r.arch);
+    if r.kind == boot::KLP_KIND {
+        return Err(format!("{what}: klp entries must use type = \"klp\" signed by a boot key"));
+    }
     let (pem, prefixes, kinds) = signer_of(r, s)?;
     if s.third_party && (!matches!(r.kind.as_str(), "app" | "runtime") || r.id.starts_with("org.atrium.")) {
         return Err(format!("{what}: a third-party catalog allows only apps and scoped runtimes, never org.atrium."));
@@ -613,8 +627,7 @@ impl Log {
         let mut all = self.entries()?;
         // Replay what is there, exactly as a machine will, then the new ones.
         let mut local = self.replay()?;
-        let mut seen: HashSet<(String, String, String, String)> = local.releases.iter()
-            .map(|r| (r.kind.clone(), r.id.clone(), r.version.clone(), r.arch.clone())).collect();
+        let mut seen = seen_set(&local);
         for e in new {
             let idx = all.len() as u64;
             let signer = e.release.as_ref().filter(|r| r.publisher.is_empty()).map(|r| &r.signer)
@@ -679,6 +692,21 @@ pub fn release_entry(pkg: &Path, arch: &str, archive_sha256: &str, archive_size:
         yank: None,
         locations: None,
         publisher: None,
+        klp: None,
+    })
+}
+
+/// Build a `type = "klp"` log entry from a validated `KlpCatalogEntry`.
+pub fn klp_entry(entry: boot::KlpCatalogEntry, now: u64) -> Result<Entry, String> {
+    entry.validate()?;
+    Ok(Entry {
+        kind: boot::KLP_KIND.into(),
+        time: now,
+        release: None,
+        yank: None,
+        locations: None,
+        publisher: None,
+        klp: Some(entry),
     })
 }
 
@@ -691,6 +719,7 @@ pub fn yank_entry(id: &str, version: &str, reason: &str, key_pem: &str, pub_pem:
                           sig: sign(Yank::message(id, version, reason).as_bytes(), key_pem)? }),
         locations: None,
         publisher: None,
+        klp: None,
     })
 }
 
@@ -722,6 +751,9 @@ pub struct Local {
     /// after its `until`: never offered, and installed copies are flagged.
     #[serde(default)]
     pub revoked: Vec<(String, String, String)>,
+    /// Verified boot-key-signed `kind = "klp"` live-patch entries.
+    #[serde(default, rename = "klp")]
+    pub klps: Vec<boot::KlpCatalogEntry>,
 }
 
 impl Local {
@@ -734,6 +766,28 @@ impl Local {
         self.releases.iter()
             .filter(|r| r.id == id && (r.arch == arch || r.arch == font::ARCH) && !self.yanked.iter().any(|(i, v)| i == id && *v == r.version))
             .max_by(|a, b| version_cmp(&a.version, &b.version))
+    }
+
+    /// The highest-epoch `kind = "klp"` entry for `id` and `arch`.
+    pub fn latest_klp(&self, id: &str, arch: &str) -> Option<&boot::KlpCatalogEntry> {
+        self.klps
+            .iter()
+            .filter(|k| k.id == id && k.arch == arch)
+            .max_by_key(|k| k.patch_epoch)
+    }
+
+    /// All `kind = "klp"` entries for `arch`, grouped by id keeping the highest `patch_epoch`.
+    pub fn klp_by_id(&self, arch: &str) -> BTreeMap<String, &boot::KlpCatalogEntry> {
+        let mut m: BTreeMap<String, &boot::KlpCatalogEntry> = BTreeMap::new();
+        for k in self.klps.iter().filter(|k| k.arch == arch) {
+            match m.get(&k.id) {
+                Some(prev) if prev.patch_epoch >= k.patch_epoch => {}
+                _ => {
+                    m.insert(k.id.clone(), k);
+                }
+            }
+        }
+        m
     }
 }
 
@@ -825,8 +879,7 @@ impl Client {
         // under it (old entries still against the leaves seen before).
         let mut local = if new_root { Local::default() } else { self.local()? };
         local.name = root.name.clone();
-        let mut seen: HashSet<(String, String, String, String)> = local.releases.iter()
-            .map(|r| (r.kind.clone(), r.id.clone(), r.version.clone(), r.arch.clone())).collect();
+        let mut seen = seen_set(&local);
         let mut n = if new_root { 0 } else { old / BUNDLE };
         while n * BUNDLE < head.size {
             let count = (head.size - n * BUNDLE).min(BUNDLE);
@@ -926,7 +979,33 @@ fn apply(e: &Entry, idx: u64, root: &Root, third_party: bool, local: &mut Local,
         }
         local.locations = l.urls.clone();
     }
+    if let Some(k) = &e.klp {
+        let scope = Scope { root, third_party, publishers: &local.publishers };
+        k.verify_with_scope(&scope, 0)?;
+        if !seen.insert((k.kind.clone(), k.id.clone(), k.patch_epoch.to_string(), k.arch.clone())) {
+            return Err(format!("klp: {} epoch {} ({}) is published already", k.id, k.patch_epoch, k.arch));
+        }
+        if let Some(prev) = local.klps.iter().filter(|p| {
+            p.arch == k.arch && ((p.target_name == k.target_name && p.target_build_id == k.target_build_id) || p.id == k.id)
+        }).max_by_key(|p| p.patch_epoch) {
+            if k.patch_epoch <= prev.patch_epoch {
+                return Err(format!(
+                    "klp: non-monotonic patch_epoch {} (previous {}) for {} {} ({})",
+                    k.patch_epoch, prev.patch_epoch, k.id, k.target_name, k.arch
+                ));
+            }
+        }
+        local.klps.push(k.clone());
+    }
     Ok(())
+}
+
+fn seen_set(local: &Local) -> HashSet<(String, String, String, String)> {
+    let mut seen: HashSet<(String, String, String, String)> = local.releases.iter()
+        .map(|r| (r.kind.clone(), r.id.clone(), r.version.clone(), r.arch.clone()))
+        .collect();
+    seen.extend(local.klps.iter().map(|k| (k.kind.clone(), k.id.clone(), k.patch_epoch.to_string(), k.arch.clone())));
+    seen
 }
 
 /// Group releases by id for listing: id → versions.

@@ -74,6 +74,7 @@ pub use carillon_transport as carillon;
 pub mod certify;
 pub mod cost_model;
 pub mod frame_resources;
+pub mod hotswap;
 pub mod router;
 pub mod listener;
 pub mod moltenvk;
@@ -121,5 +122,9 @@ pub use carillon_transport::{
 pub use listener::Listener;
 pub use residency::ResidencyTracker;
 pub use resources::ResourceTable;
+pub use hotswap::{
+    HotswapClient, HotswapCommand, HotswapControlHandle, HotswapControlServer, HotswapError,
+    HotswapResponse, HotswapState, HotswapStatus, MAX_FRAME_BYTES,
+};
 pub use routing_backend::RoutingBackend;
 pub use session::Session;

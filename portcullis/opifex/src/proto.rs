@@ -70,6 +70,10 @@ pub enum Request {
     AddCatalog { url: String, root_sha256: String, machine: bool, for_uid: u32 },
     /// Stop following a catalog: an administrator, or the person who added it.
     RemoveCatalog { slug: String },
+    /// List verified boot-key-signed `kind = "klp"` catalog patches for this host.
+    KlpList,
+    /// Download, verify, stage, and apply pending `kind = "klp"` patch(es) (root).
+    KlpApply { #[serde(default)] id: Option<String> },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -125,11 +129,13 @@ pub enum Response {
     LocalPreview { token: String, app: Described },
     Found { ids: Vec<String> },
     Done { id: String, version: String },
-    Synced { entries: u64, releases: usize, #[serde(default)] others: Vec<String> },
+    Synced { entries: u64, releases: usize, #[serde(default)] others: Vec<String>, #[serde(default)] klp_releases: usize },
     Catalogs { items: Vec<crate::catalogs::Listed> },
     CatalogPreview { url: String, name: String, root_sha256: String, warning: String },
     CatalogAdded { slug: String, name: String, summary: String },
-    Updates { items: Vec<crate::updates::Pending>, last_sync: u64, last_error: String },
+    Updates { items: Vec<crate::updates::Pending>, last_sync: u64, last_error: String, #[serde(default, skip_serializing_if = "Vec::is_empty")] klp: Vec<crate::updates::KlpUpdate> },
+    KlpListed { items: Vec<crate::updates::KlpUpdate>, min_epoch: u64 },
+    KlpApplied { applied: Vec<crate::updates::KlpUpdate>, min_epoch: u64 },
     Ticked { installed: Vec<String>, waiting: usize },
     Refreshed { apps: Vec<String>, failed: Vec<String> },
     Ok,

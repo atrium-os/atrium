@@ -403,8 +403,15 @@ pub const MAX_KLP_TARGET_NAME_LEN: usize = 64;
 pub const KLP_BUILD_ID_SHA1_LEN: usize = 20;
 pub const KLP_BUILD_ID_SHA256_LEN: usize = 32;
 pub const MAX_KLP_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
+pub const KLP_ARCHIVE_OVERHEAD_BYTES: u64 = 64 * 1024;
+pub const MAX_KLP_PACKED_ARCHIVE_BYTES: u64 = MAX_KLP_ARCHIVE_BYTES + KLP_ARCHIVE_OVERHEAD_BYTES;
+pub const KLP_ARCHES: [&str; 2] = ["aarch64", "amd64"];
 pub const MAX_KLP_URLS: usize = 16;
 pub const MAX_KLP_URL_LEN: usize = 512;
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
 
 /// Catalog entry metadata for a bootless kernel/kmod live update (`kind = "klp"`).
 ///
@@ -429,11 +436,33 @@ pub struct KlpCatalogEntry {
     /// Must remain empty: third-party publisher keys cannot issue `klp` entries.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub publisher: String,
+    /// `.insula` archive SHA-256 (lowercase hex) and size when published in the catalog.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub archive_sha256: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub archive_size: u64,
+    /// `sha256:<hex>` of `content.index` inside the `.insula` archive.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content: String,
+}
+
+/// Parsed canonical 320-byte `atrium-klp-sig/1` envelope fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KlpEnvelopeMeta {
+    pub patch_epoch: u64,
+    pub target_name: String,
+    pub target_build_id: String,
+    pub payload_sha256: String,
+    pub payload_size: u64,
+    pub signer: String,
+    pub sig_b64: String,
 }
 
 fn klp_ident_ok(s: &str, max_len: usize) -> bool {
     !s.is_empty()
         && s.len() <= max_len
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && !s.contains("..")
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
@@ -468,6 +497,141 @@ fn lower_hex32(s: &str, field: &str) -> Result<Hash, String> {
     unhex32(s).ok_or_else(|| format!("klp catalog entry: invalid {field} hex"))
 }
 
+fn parse_raw_klp_envelope(raw: &[u8]) -> Result<([u8; KLP_SIG_ENVELOPE_BYTES], KlpEnvelopeMeta), String> {
+    if raw.len() != KLP_SIG_ENVELOPE_BYTES {
+        return Err(format!(
+            "klp catalog entry: envelope must be {KLP_SIG_ENVELOPE_BYTES} bytes, got {}",
+            raw.len()
+        ));
+    }
+    let env: [u8; KLP_SIG_ENVELOPE_BYTES] = raw.try_into().unwrap();
+    if &env[0..16] != KLP_SIG_MAGIC {
+        return Err("klp catalog entry: bad envelope magic".into());
+    }
+    if u32::from_be_bytes(env[16..20].try_into().unwrap()) != 1 {
+        return Err("klp catalog entry: bad envelope version".into());
+    }
+    if u32::from_be_bytes(env[20..24].try_into().unwrap()) != 1 {
+        return Err("klp catalog entry: envelope kind must be KLP (1)".into());
+    }
+    let patch_epoch = u64::from_be_bytes(env[24..32].try_into().unwrap());
+    if patch_epoch == 0 {
+        return Err("klp catalog entry: patch_epoch must be >= 1".into());
+    }
+
+    let tname_len = u16::from_be_bytes(env[32..34].try_into().unwrap()) as usize;
+    if tname_len == 0 || tname_len > MAX_KLP_TARGET_NAME_LEN {
+        return Err("klp catalog entry: invalid envelope target_name_len".into());
+    }
+    let target_name = std::str::from_utf8(&env[34..34 + tname_len])
+        .map_err(|_| "klp catalog entry: invalid envelope target_name UTF-8".to_string())?
+        .to_string();
+    if !klp_ident_ok(&target_name, MAX_KLP_TARGET_NAME_LEN)
+        || !env[34 + tname_len..98].iter().all(|&b| b == 0)
+    {
+        return Err("klp catalog entry: invalid envelope target_name or non-zero padding".into());
+    }
+
+    let bid_len = u16::from_be_bytes(env[98..100].try_into().unwrap()) as usize;
+    if bid_len != KLP_BUILD_ID_SHA1_LEN && bid_len != KLP_BUILD_ID_SHA256_LEN {
+        return Err("klp catalog entry: invalid envelope target_build_id_len".into());
+    }
+    if !env[100 + bid_len..132].iter().all(|&b| b == 0) {
+        return Err("klp catalog entry: non-zero envelope target_build_id padding".into());
+    }
+    let target_build_id = hex(&env[100..100 + bid_len]);
+
+    let payload_size = u64::from_be_bytes(env[132..140].try_into().unwrap());
+    if payload_size == 0 || payload_size > MAX_KLP_ARCHIVE_BYTES {
+        return Err("klp catalog entry: envelope payload_len out of bounds".into());
+    }
+    let payload_sha256 = hex(&env[140..172]);
+
+    let kid_len = u16::from_be_bytes(env[172..174].try_into().unwrap()) as usize;
+    if kid_len == 0 || kid_len > 64 {
+        return Err("klp catalog entry: invalid envelope key_id_len".into());
+    }
+    let signer = std::str::from_utf8(&env[174..174 + kid_len])
+        .map_err(|_| "klp catalog entry: invalid envelope key_id UTF-8".to_string())?
+        .to_string();
+    if lower_hex32(&signer, "signer").is_err()
+        || !env[174 + kid_len..238].iter().all(|&b| b == 0)
+    {
+        return Err("klp catalog entry: invalid envelope key_id or non-zero padding".into());
+    }
+
+    let sig_len = u16::from_be_bytes(env[238..240].try_into().unwrap()) as usize;
+    if sig_len == 0 || sig_len > 80 || !env[240 + sig_len..320].iter().all(|&b| b == 0) {
+        return Err("klp catalog entry: invalid envelope sig_der_len or non-zero padding".into());
+    }
+
+    Ok((
+        env,
+        KlpEnvelopeMeta {
+            patch_epoch,
+            target_name,
+            target_build_id,
+            payload_sha256,
+            payload_size,
+            signer,
+            sig_b64: base64::engine::general_purpose::STANDARD.encode(env),
+        },
+    ))
+}
+
+fn verify_envelope_boot_sig(
+    env: &[u8; KLP_SIG_ENVELOPE_BYTES],
+    signer: &str,
+    root: &Root,
+) -> Result<(), String> {
+    let key = root
+        .key(signer)
+        .ok_or("klp catalog entry: signer not in root.toml")?;
+    if key.roles.iter().any(|r| r == "platform") {
+        return Err(
+            "klp catalog entry: platform keys are not permitted to sign klp updates".into(),
+        );
+    }
+    if key.roles.as_slice() != ["boot"] {
+        return Err("klp catalog entry: signer does not have the boot role".into());
+    }
+    let sig_len = u16::from_be_bytes(env[238..240].try_into().unwrap()) as usize;
+    let sig_der = env
+        .get(240..240 + sig_len)
+        .ok_or("klp catalog entry: invalid sig_der_len")?;
+    let mut msg = Vec::with_capacity(KLP_SIG_DOMAIN.len() + KLP_SIG_HEADER_SIGNED_END);
+    msg.extend_from_slice(KLP_SIG_DOMAIN);
+    msg.extend_from_slice(&env[..KLP_SIG_HEADER_SIGNED_END]);
+    portcullis_sig::verify_one(&msg, sig_der, &key.pem)
+        .map_err(|_| "klp catalog entry: bad boot key signature".to_string())
+}
+
+/// Parse a raw 320-byte `atrium-klp-sig/1` `.sig` file, verify its payload
+/// length and SHA-256 against `elf_bytes`, and verify its ECDSA P-256
+/// signature exclusively against a `"boot"` key in `root`.
+pub fn verify_klp_artifact(
+    elf_bytes: &[u8],
+    sig_bytes: &[u8],
+    root: &Root,
+) -> Result<KlpEnvelopeMeta, String> {
+    if elf_bytes.is_empty() || elf_bytes.len() as u64 > MAX_KLP_ARCHIVE_BYTES {
+        return Err("klp artifact: .klp.ko size out of bounds".into());
+    }
+    if sig_bytes.len() > MAX_KLP_SIG_BYTES {
+        return Err("klp artifact: .sig exceeds bound".into());
+    }
+    let (env, meta) = parse_raw_klp_envelope(sig_bytes)?;
+    if elf_bytes.len() as u64 != meta.payload_size {
+        return Err("klp artifact: .klp.ko length differs from envelope".into());
+    }
+    let actual_sha: Hash = Sha256::digest(elf_bytes).into();
+    if hex(&actual_sha) != meta.payload_sha256 {
+        return Err("klp artifact: .klp.ko sha256 differs from envelope".into());
+    }
+    verify_envelope_boot_sig(&env, &meta.signer, root)?;
+    Ok(meta)
+}
+
 impl KlpCatalogEntry {
     /// Parse a TOML `kind = "klp"` catalog entry and validate all bounds.
     pub fn from_toml(text: &str) -> Result<Self, String> {
@@ -475,6 +639,83 @@ impl KlpCatalogEntry {
             toml::from_str(text).map_err(|e| format!("klp catalog entry: {e}"))?;
         entry.validate()?;
         Ok(entry)
+    }
+
+    /// Return the decoded 20-byte SHA-1 or 32-byte SHA-256 `target_build_id`.
+    pub fn decoded_build_id(&self) -> Result<Vec<u8>, String> {
+        decode_lower_hex_build_id(&self.target_build_id)
+    }
+
+    /// Return the decoded 320-byte `atrium-klp-sig/1` envelope after validating
+    /// field consistency.
+    pub fn decode_and_check_envelope(&self) -> Result<[u8; KLP_SIG_ENVELOPE_BYTES], String> {
+        if self.sig.trim().len() > MAX_KLP_SIG_BYTES * 2 {
+            return Err("klp catalog entry: signature exceeds bound".into());
+        }
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(self.sig.trim())
+            .map_err(|_| "klp catalog entry: bad base64 envelope".to_string())?;
+        let (env, meta) = parse_raw_klp_envelope(&raw)?;
+        if meta.patch_epoch != self.patch_epoch {
+            return Err("klp catalog entry: envelope patch_epoch mismatch".into());
+        }
+        if meta.target_name != self.target_name {
+            return Err("klp catalog entry: envelope target_name mismatch".into());
+        }
+        if meta.target_build_id != self.target_build_id {
+            return Err("klp catalog entry: envelope target_build_id mismatch".into());
+        }
+        if meta.payload_size != self.payload_size {
+            return Err("klp catalog entry: envelope payload_len mismatch".into());
+        }
+        if meta.payload_sha256 != self.payload_sha256 {
+            return Err("klp catalog entry: envelope payload_sha256 mismatch".into());
+        }
+        if meta.signer != self.signer {
+            return Err("klp catalog entry: envelope key_id mismatch".into());
+        }
+        Ok(env)
+    }
+
+    /// Attach `.insula` archive metadata (`archive_sha256`, `archive_size`, `content`)
+    /// and re-validate.
+    pub fn with_archive(
+        mut self,
+        archive_sha256: impl Into<String>,
+        archive_size: u64,
+        content: impl Into<String>,
+    ) -> Result<Self, String> {
+        self.archive_sha256 = archive_sha256.into();
+        self.archive_size = archive_size;
+        self.content = content.into();
+        self.require_archive()?;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Require that `.insula` archive digest and size are present and bounded.
+    pub fn require_archive(&self) -> Result<(), String> {
+        if self.archive_sha256.is_empty() || self.archive_size == 0 {
+            return Err(format!(
+                "klp catalog entry {}: missing archive_sha256 or archive_size",
+                self.id
+            ));
+        }
+        let _ = lower_hex32(&self.archive_sha256, "archive_sha256")?;
+        if self.archive_size > MAX_KLP_PACKED_ARCHIVE_BYTES {
+            return Err(format!(
+                "klp catalog entry {}: archive_size {} exceeds bound",
+                self.id, self.archive_size
+            ));
+        }
+        if !self.content.is_empty() {
+            let hex_part = self
+                .content
+                .strip_prefix("sha256:")
+                .ok_or("klp catalog entry: content must start with sha256:")?;
+            let _ = lower_hex32(hex_part, "content")?;
+        }
+        Ok(())
     }
 
     /// Validate metadata fields, bounds, and canonical `atrium-klp-sig/1` envelope consistency.
@@ -490,11 +731,14 @@ impl KlpCatalogEntry {
                 "klp catalog entry: third-party publisher keys are forbidden for klp".into(),
             );
         }
-        if !klp_ident_ok(&self.id, MAX_KLP_ID_LEN) {
+        if !klp_ident_ok(&self.id, MAX_KLP_ID_LEN) || self.id.starts_with("dev.") {
             return Err("klp catalog entry: invalid id".into());
         }
-        if !klp_ident_ok(&self.arch, MAX_KLP_ARCH_LEN) {
-            return Err("klp catalog entry: invalid arch".into());
+        if !KLP_ARCHES.contains(&self.arch.as_str()) {
+            return Err(format!(
+                "klp catalog entry: arch must be aarch64 or amd64, got {:?}",
+                self.arch
+            ));
         }
         if !klp_ident_ok(&self.target_name, MAX_KLP_TARGET_NAME_LEN) {
             return Err("klp catalog entry: invalid target_name".into());
@@ -508,96 +752,37 @@ impl KlpCatalogEntry {
             return Err("klp catalog entry: payload_size out of bounds".into());
         }
         let _ = lower_hex32(&self.signer, "signer")?;
+        if !self.archive_sha256.is_empty() || self.archive_size != 0 {
+            let _ = lower_hex32(&self.archive_sha256, "archive_sha256")?;
+            if self.archive_size == 0 || self.archive_size > MAX_KLP_PACKED_ARCHIVE_BYTES {
+                return Err("klp catalog entry: archive_size out of bounds".into());
+            }
+        }
+        if !self.content.is_empty() {
+            let hex_part = self
+                .content
+                .strip_prefix("sha256:")
+                .ok_or("klp catalog entry: content must start with sha256:")?;
+            let _ = lower_hex32(hex_part, "content")?;
+        }
         if self.urls.is_empty() || self.urls.len() > MAX_KLP_URLS {
             return Err("klp catalog entry: urls empty or exceeds bound".into());
         }
         for url in &self.urls {
+            let host = url
+                .strip_prefix("https://")
+                .map(|r| r.split('/').next().unwrap_or(""))
+                .unwrap_or("");
             if url.len() > MAX_KLP_URL_LEN
-                || !url.starts_with("https://")
-                || url.bytes().any(|b| b < 0x20 || b == 0x7f)
+                || host.is_empty()
+                || host.contains('@')
+                || !url.bytes().all(|b| b.is_ascii_graphic())
             {
                 return Err("klp catalog entry: invalid url (must be bounded https://)".into());
             }
         }
         let _ = self.decode_and_check_envelope()?;
         Ok(())
-    }
-
-    /// Decode base64 `sig` into a canonical 320-byte `atrium-klp-sig/1` envelope and
-    /// verify every envelope field matches this catalog entry.
-    pub fn decode_and_check_envelope(&self) -> Result<[u8; KLP_SIG_ENVELOPE_BYTES], String> {
-        if self.sig.trim().len() > MAX_KLP_SIG_BYTES * 2 {
-            return Err("klp catalog entry: signature exceeds bound".into());
-        }
-        let raw = base64::engine::general_purpose::STANDARD
-            .decode(self.sig.trim())
-            .map_err(|_| "klp catalog entry: bad base64 envelope".to_string())?;
-        if raw.len() != KLP_SIG_ENVELOPE_BYTES {
-            return Err(format!(
-                "klp catalog entry: envelope must be {KLP_SIG_ENVELOPE_BYTES} bytes, got {}",
-                raw.len()
-            ));
-        }
-        let env: [u8; KLP_SIG_ENVELOPE_BYTES] = raw.try_into().unwrap();
-        if &env[0..16] != KLP_SIG_MAGIC {
-            return Err("klp catalog entry: bad envelope magic".into());
-        }
-        if u32::from_be_bytes(env[16..20].try_into().unwrap()) != 1 {
-            return Err("klp catalog entry: bad envelope version".into());
-        }
-        if u32::from_be_bytes(env[20..24].try_into().unwrap()) != 1 {
-            return Err("klp catalog entry: envelope kind must be KLP (1)".into());
-        }
-        let env_epoch = u64::from_be_bytes(env[24..32].try_into().unwrap());
-        if env_epoch != self.patch_epoch {
-            return Err("klp catalog entry: envelope patch_epoch mismatch".into());
-        }
-
-        let tname_len = u16::from_be_bytes(env[32..34].try_into().unwrap()) as usize;
-        if tname_len == 0 || tname_len > MAX_KLP_TARGET_NAME_LEN {
-            return Err("klp catalog entry: invalid envelope target_name_len".into());
-        }
-        if &env[34..34 + tname_len] != self.target_name.as_bytes()
-            || !env[34 + tname_len..98].iter().all(|&b| b == 0)
-        {
-            return Err("klp catalog entry: envelope target_name mismatch or non-zero padding".into());
-        }
-
-        let bid_len = u16::from_be_bytes(env[98..100].try_into().unwrap()) as usize;
-        let expected_bid = decode_lower_hex_build_id(&self.target_build_id)?;
-        if bid_len != expected_bid.len()
-            || &env[100..100 + bid_len] != expected_bid.as_slice()
-            || !env[100 + bid_len..132].iter().all(|&b| b == 0)
-        {
-            return Err(
-                "klp catalog entry: envelope target_build_id mismatch or non-zero padding".into(),
-            );
-        }
-
-        let env_plen = u64::from_be_bytes(env[132..140].try_into().unwrap());
-        if env_plen != self.payload_size {
-            return Err("klp catalog entry: envelope payload_len mismatch".into());
-        }
-        let expected_sha = lower_hex32(&self.payload_sha256, "payload_sha256")?;
-        if env[140..172] != expected_sha {
-            return Err("klp catalog entry: envelope payload_sha256 mismatch".into());
-        }
-
-        let kid_len = u16::from_be_bytes(env[172..174].try_into().unwrap()) as usize;
-        if kid_len == 0 || kid_len > 64 {
-            return Err("klp catalog entry: invalid envelope key_id_len".into());
-        }
-        if &env[174..174 + kid_len] != self.signer.as_bytes()
-            || !env[174 + kid_len..238].iter().all(|&b| b == 0)
-        {
-            return Err("klp catalog entry: envelope key_id mismatch or non-zero padding".into());
-        }
-
-        let sig_len = u16::from_be_bytes(env[238..240].try_into().unwrap()) as usize;
-        if sig_len == 0 || sig_len > 80 || !env[240 + sig_len..320].iter().all(|&b| b == 0) {
-            return Err("klp catalog entry: invalid envelope sig_der_len or non-zero padding".into());
-        }
-        Ok(env)
     }
 
     /// Verify a `kind = "klp"` catalog entry against `root.toml` and `min_epoch`.
@@ -612,27 +797,8 @@ impl KlpCatalogEntry {
                 self.patch_epoch
             ));
         }
-        let key = root
-            .key(&self.signer)
-            .ok_or("klp catalog entry: signer not in root.toml")?;
-        if key.roles.iter().any(|r| r == "platform") {
-            return Err(
-                "klp catalog entry: platform keys are not permitted to sign klp updates".into(),
-            );
-        }
-        if key.roles.as_slice() != ["boot"] {
-            return Err("klp catalog entry: signer does not have the boot role".into());
-        }
-
         let env = self.decode_and_check_envelope()?;
-        let sig_len = u16::from_be_bytes(env[238..240].try_into().unwrap()) as usize;
-        let sig_der = &env[240..240 + sig_len];
-
-        let mut msg = Vec::with_capacity(KLP_SIG_DOMAIN.len() + KLP_SIG_HEADER_SIGNED_END);
-        msg.extend_from_slice(KLP_SIG_DOMAIN);
-        msg.extend_from_slice(&env[..KLP_SIG_HEADER_SIGNED_END]);
-        portcullis_sig::verify_one(&msg, sig_der, &key.pem)
-            .map_err(|_| "klp catalog entry: bad boot key signature".to_string())
+        verify_envelope_boot_sig(&env, &self.signer, root)
     }
 
     /// Verify a `kind = "klp"` catalog entry in a catalog `Scope`.
@@ -648,6 +814,39 @@ impl KlpCatalogEntry {
             return Err("klp catalog entry: publisher keys cannot sign klp".into());
         }
         self.verify_with_root(scope.root, min_epoch)
+    }
+
+    /// Construct a `KlpCatalogEntry` from an already-verified `atrium-klp-sig/1`
+    /// envelope and its packed `.insula` archive metadata.
+    pub fn from_verified_artifact(
+        id: impl Into<String>,
+        arch: impl Into<String>,
+        meta: KlpEnvelopeMeta,
+        archive_sha256: impl Into<String>,
+        archive_size: u64,
+        content: impl Into<String>,
+        urls: Vec<String>,
+    ) -> Result<Self, String> {
+        let entry = Self {
+            kind: KLP_KIND.into(),
+            id: id.into(),
+            arch: arch.into(),
+            target_name: meta.target_name,
+            target_build_id: meta.target_build_id,
+            patch_epoch: meta.patch_epoch,
+            payload_sha256: meta.payload_sha256,
+            payload_size: meta.payload_size,
+            signer: meta.signer,
+            sig: meta.sig_b64,
+            urls,
+            publisher: String::new(),
+            archive_sha256: archive_sha256.into(),
+            archive_size,
+            content: content.into(),
+        };
+        entry.require_archive()?;
+        entry.validate()?;
+        Ok(entry)
     }
 
     /// Build and sign a `kind = "klp"` catalog entry with a `"boot"` key PEM.
@@ -715,6 +914,9 @@ impl KlpCatalogEntry {
             sig: base64::engine::general_purpose::STANDARD.encode(env),
             urls,
             publisher: String::new(),
+            archive_sha256: String::new(),
+            archive_size: 0,
+            content: String::new(),
         };
         entry.validate()?;
         Ok(entry)

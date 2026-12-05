@@ -9,8 +9,9 @@ use std::vec;
 use std::vec::Vec;
 
 use crate::ffi::{
-    atrium_ksig_boot_key_count, atrium_ksig_set_boot_keys, atrium_ksig_verify_klp,
-    atrium_ksig_verify_klp_ws, atrium_ksig_workspace_size, AtriumKsigBootKey,
+    atrium_ksig_boot_key_count, atrium_ksig_set_boot_keys, atrium_ksig_verify_kld,
+    atrium_ksig_verify_kld_ws, atrium_ksig_verify_klp, atrium_ksig_verify_klp_ws,
+    atrium_ksig_workspace_size, AtriumKsigBootKey,
 };
 use crate::{
     encode_envelope, encode_header, signing_digest_for_header, verify_klp, verify_kmod, BootKey,
@@ -477,6 +478,272 @@ fn ffi_set_boot_keys_and_verify_klp_round_trip() {
         )
     };
     assert_eq!(rc, 22);
+
+    // Clean up global store.
+    assert_eq!(unsafe { atrium_ksig_set_boot_keys(core::ptr::null(), 0) }, 0);
+}
+
+#[test]
+fn ffi_verify_kld_ws_enforces_kmod_kind_basename_build_id_key_and_epoch() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let (sk1, key_id1, _, sec1) = test_key(0x71);
+    let (sk_wrong, key_id_wrong, _, _) = test_key(0x72);
+
+    let ko = b"\x7fELF-fake-kmod-payload-hospes-trap";
+    let bid = [0x99u8; 20];
+    let env_ko = sign_envelope(&sk1, &key_id1, SigKind::Kmod, 5, b"hospes_trap.ko", &bid, ko);
+    let env_stem = sign_envelope(&sk1, &key_id1, SigKind::Kmod, 5, b"hospes_trap", &bid, ko);
+    let env_fresco = sign_envelope(&sk1, &key_id1, SigKind::Kmod, 7, b"fresco.ko", &bid, ko);
+    let env_wrong_key = sign_envelope(
+        &sk_wrong,
+        &key_id_wrong,
+        SigKind::Kmod,
+        5,
+        b"hospes_trap.ko",
+        &bid,
+        ko,
+    );
+    let env_wrong_kind = sign_envelope(&sk1, &key_id1, SigKind::Klp, 5, b"hospes_trap.ko", &bid, ko);
+
+    let mut c_key = AtriumKsigBootKey {
+        key_id: key_id1,
+        key_id_len: 64,
+        pubkey: [0u8; 65],
+        pubkey_len: sec1.len() as u16,
+    };
+    c_key.pubkey[..sec1.len()].copy_from_slice(&sec1);
+    assert_eq!(unsafe { atrium_ksig_set_boot_keys(&c_key, 1) }, 0);
+
+    let mut ws_buf = vec![0u64; (atrium_ksig_workspace_size() + 7) / 8];
+    let ws_ptr = ws_buf.as_mut_ptr().cast();
+    let ws_len = ws_buf.len() * 8;
+    let mut out_epoch = 0u64;
+
+    // 1. Valid KMOD with full path and ".ko" basename (min_epoch == patch_epoch allowed for KMOD).
+    let rc = unsafe {
+        atrium_ksig_verify_kld_ws(
+            c"/boot/modules/hospes_trap.ko".as_ptr(),
+            ko.as_ptr(),
+            ko.len(),
+            env_ko.as_ptr(),
+            env_ko.len(),
+            bid.as_ptr(),
+            bid.len(),
+            5,
+            &mut out_epoch,
+            ws_ptr,
+            ws_len,
+        )
+    };
+    assert_eq!(rc, 0);
+    assert_eq!(out_epoch, 5);
+
+    // 2. Valid KMOD when envelope target_name omits ".ko" and path includes ".ko".
+    out_epoch = 0;
+    let rc = unsafe {
+        atrium_ksig_verify_kld_ws(
+            c"/var/db/atrium/liveupd/staged/tx1/hospes_trap.ko".as_ptr(),
+            ko.as_ptr(),
+            ko.len(),
+            env_stem.as_ptr(),
+            env_stem.len(),
+            bid.as_ptr(),
+            bid.len(),
+            5,
+            &mut out_epoch,
+            ws_ptr,
+            ws_len,
+        )
+    };
+    assert_eq!(rc, 0);
+    assert_eq!(out_epoch, 5);
+
+    // 3. Valid KMOD when path omits ".ko" and envelope target_name includes ".ko".
+    out_epoch = 0;
+    let rc = unsafe {
+        atrium_ksig_verify_kld_ws(
+            c"/tmp/hospes_trap".as_ptr(),
+            ko.as_ptr(),
+            ko.len(),
+            env_ko.as_ptr(),
+            env_ko.len(),
+            bid.as_ptr(),
+            bid.len(),
+            0,
+            &mut out_epoch,
+            ws_ptr,
+            ws_len,
+        )
+    };
+    assert_eq!(rc, 0);
+    assert_eq!(out_epoch, 5);
+
+    // 4. Valid KMOD via direct kld_verify_fn_t entry point ("fresco.ko").
+    out_epoch = 0;
+    let rc = unsafe {
+        atrium_ksig_verify_kld(
+            c"/boot/modules/fresco.ko".as_ptr(),
+            ko.as_ptr(),
+            ko.len(),
+            env_fresco.as_ptr(),
+            env_fresco.len(),
+            bid.as_ptr(),
+            bid.len(),
+            7,
+            &mut out_epoch,
+        )
+    };
+    assert_eq!(rc, 0);
+    assert_eq!(out_epoch, 7);
+
+    // 5. Wrong signing key rejected (EACCES = 13).
+    out_epoch = 99;
+    let rc = unsafe {
+        atrium_ksig_verify_kld_ws(
+            c"/boot/modules/hospes_trap.ko".as_ptr(),
+            ko.as_ptr(),
+            ko.len(),
+            env_wrong_key.as_ptr(),
+            env_wrong_key.len(),
+            bid.as_ptr(),
+            bid.len(),
+            0,
+            &mut out_epoch,
+            ws_ptr,
+            ws_len,
+        )
+    };
+    assert_eq!(rc, 13);
+    assert_eq!(out_epoch, 0);
+
+    // 6. Tampered .ko payload rejected (EACCES = 13).
+    let mut tampered_ko = ko.to_vec();
+    tampered_ko[5] ^= 0x55;
+    let rc = unsafe {
+        atrium_ksig_verify_kld_ws(
+            c"/boot/modules/hospes_trap.ko".as_ptr(),
+            tampered_ko.as_ptr(),
+            tampered_ko.len(),
+            env_ko.as_ptr(),
+            env_ko.len(),
+            bid.as_ptr(),
+            bid.len(),
+            0,
+            &mut out_epoch,
+            ws_ptr,
+            ws_len,
+        )
+    };
+    assert_eq!(rc, 13);
+    assert_eq!(out_epoch, 0);
+
+    // 7. Wrong build-id rejected (EACCES = 13).
+    let mut wrong_bid = bid;
+    wrong_bid[0] ^= 0x01;
+    let rc = unsafe {
+        atrium_ksig_verify_kld_ws(
+            c"/boot/modules/hospes_trap.ko".as_ptr(),
+            ko.as_ptr(),
+            ko.len(),
+            env_ko.as_ptr(),
+            env_ko.len(),
+            wrong_bid.as_ptr(),
+            wrong_bid.len(),
+            0,
+            &mut out_epoch,
+            ws_ptr,
+            ws_len,
+        )
+    };
+    assert_eq!(rc, 13);
+    assert_eq!(out_epoch, 0);
+
+    // 8. Stale epoch (patch_epoch < min_epoch) rejected (EACCES = 13).
+    let rc = unsafe {
+        atrium_ksig_verify_kld_ws(
+            c"/boot/modules/hospes_trap.ko".as_ptr(),
+            ko.as_ptr(),
+            ko.len(),
+            env_ko.as_ptr(),
+            env_ko.len(),
+            bid.as_ptr(),
+            bid.len(),
+            6,
+            &mut out_epoch,
+            ws_ptr,
+            ws_len,
+        )
+    };
+    assert_eq!(rc, 13);
+    assert_eq!(out_epoch, 0);
+
+    // 9. Kind confusion (KLP envelope passed to KLD verifier) rejected (EACCES = 13).
+    let rc = unsafe {
+        atrium_ksig_verify_kld_ws(
+            c"/boot/modules/hospes_trap.ko".as_ptr(),
+            ko.as_ptr(),
+            ko.len(),
+            env_wrong_kind.as_ptr(),
+            env_wrong_kind.len(),
+            bid.as_ptr(),
+            bid.len(),
+            0,
+            &mut out_epoch,
+            ws_ptr,
+            ws_len,
+        )
+    };
+    assert_eq!(rc, 13);
+
+    // 10. Basename mismatch and extra extension rejected (EACCES = 13).
+    for bad_path in [
+        c"/boot/modules/other.ko".as_ptr(),
+        c"/boot/modules/hospes_trap.ko.bak".as_ptr(),
+        c"/boot/modules/hospes_trap_v2.ko".as_ptr(),
+    ] {
+        let rc = unsafe {
+            atrium_ksig_verify_kld_ws(
+                bad_path,
+                ko.as_ptr(),
+                ko.len(),
+                env_ko.as_ptr(),
+                env_ko.len(),
+                bid.as_ptr(),
+                bid.len(),
+                0,
+                &mut out_epoch,
+                ws_ptr,
+                ws_len,
+            )
+        };
+        assert_eq!(rc, 13);
+    }
+
+    // 11. Invalid path forms rejected (EINVAL = 22).
+    for invalid_path in [
+        c"".as_ptr(),
+        c"/boot/modules/".as_ptr(),
+        c"/boot/modules/.".as_ptr(),
+        c"/boot/modules/..".as_ptr(),
+        c"/boot/modules/.ko".as_ptr(),
+    ] {
+        let rc = unsafe {
+            atrium_ksig_verify_kld_ws(
+                invalid_path,
+                ko.as_ptr(),
+                ko.len(),
+                env_ko.as_ptr(),
+                env_ko.len(),
+                bid.as_ptr(),
+                bid.len(),
+                0,
+                &mut out_epoch,
+                ws_ptr,
+                ws_len,
+            )
+        };
+        assert_eq!(rc, 22);
+    }
 
     // Clean up global store.
     assert_eq!(unsafe { atrium_ksig_set_boot_keys(core::ptr::null(), 0) }, 0);
