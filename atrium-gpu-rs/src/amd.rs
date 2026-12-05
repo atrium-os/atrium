@@ -55,11 +55,25 @@ const D: u8 = b'D'; // display ioctl group
 // request structs (mirror atrium-gpu-amd/atrium_gpu_amd_abi.h + atrium_display_abi.h)
 // ---------------------------------------------------------------------------
 
-/// BO placement: device VRAM (else System/GTT). VRAM BOs are GPU-only (no CPU
-/// map): populate via a GPU copy from a System staging BO.
+/// BO placement: device VRAM (else System/GTT).
 pub const BO_VRAM: u32 = 0x1;
+/// Request CPU mmap access (required on VRAM BOs to mmap through BAR0).
+pub const BO_CPU_ACCESS: u32 = 0x2;
 pub const ENGINE_GFX: u32 = 0;
 pub const ENGINE_COMPUTE: u32 = 1;
+
+pub const CLIENT_ALLOW_USER_QUEUES: u32 = 0x1;
+pub const CLIENT_ALLOW_PERF: u32 = 0x2;
+
+pub const BOQ_SEALED: u32 = 0x1;
+pub const BOQ_LOST: u32 = 0x2;
+pub const BOQ_SCANOUT: u32 = 0x4;
+pub const BOQ_CPU_ACCESS: u32 = 0x8;
+pub const BOQ_IMPORTED: u32 = 0x10;
+
+pub const QFAM_USER_MODE: u32 = 0x1;
+pub const QFAM_TIMESTAMPS: u32 = 0x2;
+pub const QFAM_PREEMPT_MID: u32 = 0x4;
 
 // PM4 type-3 header + the one opcode the offset-model scanout path needs:
 // IT_DMA_DATA (CP DMA copy, memory<->memory) to blit a System staging BO into
@@ -143,6 +157,121 @@ struct SyncobjWait { value: u64, syncobj_fd: u32, timeout_ms: u32 }
 #[repr(C)]
 #[derive(Default)]
 struct CapsQuery { caps_ptr: u64, caps_size: u64 }
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct QueueFamilyInfo {
+    pub family_id: u32,
+    pub engine: u32,
+    pub flags: u32,
+    pub priority_levels: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Quota {
+    pub vram_bytes: u64,
+    pub system_bytes: u64,
+    pub va_bytes: u64,
+    pub max_vms: u32,
+    pub max_queues: u32,
+    pub max_syncobjs: u32,
+    pub max_inflight: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct ClientOpen {
+    struct_size: u32,
+    flags: u32,
+    jail_id: i32,
+    sched_weight: u32,
+    quota: Quota,
+    out_device_fd: i32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct SetQuota {
+    struct_size: u32,
+    jail_id: i32,
+    quota: Quota,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct QueryUsage {
+    struct_size: u32,
+    jail_id: i32,
+    out_used: Quota,
+    out_limit: Quota,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct BoMmapInfo {
+    struct_size: u32,
+    reserved: u32,
+    out_offset: u64,
+    out_size: u64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct BoQuery {
+    struct_size: u32,
+    reserved: u32,
+    out_size: u64,
+    out_heap_index: u32,
+    out_flags: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoInfo {
+    pub size: u64,
+    pub heap_index: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct BoSeal {
+    struct_size: u32,
+    flags: u32,
+    wait_syncobj_fd: i32,
+    pad: u32,
+    wait_value: u64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct BoExportShare {
+    struct_size: u32,
+    flags: u32,
+    out_share_fd: i32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct BoImportShare {
+    struct_size: u32,
+    flags: u32,
+    share_fd: i32,
+    out_bo_fd: i32,
+}
+
+const _: () = assert!(std::mem::size_of::<QueueFamilyInfo>() == 16);
+const _: () = assert!(std::mem::size_of::<Quota>() == 40);
+const _: () = assert!(std::mem::size_of::<ClientOpen>() == 64);
+const _: () = assert!(std::mem::size_of::<SetQuota>() == 48);
+const _: () = assert!(std::mem::size_of::<QueryUsage>() == 88);
+const _: () = assert!(std::mem::size_of::<BoMmapInfo>() == 24);
+const _: () = assert!(std::mem::size_of::<BoQuery>() == 24);
+const _: () = assert!(std::mem::size_of::<BoSeal>() == 24);
+const _: () = assert!(std::mem::size_of::<BoExportShare>() == 16);
+const _: () = assert!(std::mem::size_of::<BoImportShare>() == 16);
 
 // display
 #[repr(C)]
@@ -477,6 +606,7 @@ pub struct Caps {
     pub isa_family: u32,
     pub isa_revision: u32,
     pub isa_name: String,
+    pub queue_families: Vec<QueueFamilyInfo>,
 }
 
 /// CAP_ISA families.
@@ -489,6 +619,10 @@ pub const BIND_FEAT_READ_ONLY: u64 = 0x2;
 impl Gpu {
     pub fn open() -> io::Result<Self> {
         Ok(Self { fd: open_rdwr("/dev/atrium-gpu0")? })
+    }
+
+    pub fn from_owned_fd(fd: OwnedFd) -> Self {
+        Self { fd: fd.into_raw_fd() }
     }
 
     /// Whether the device is the gpusim model, whose PM4 differs from the
@@ -553,6 +687,16 @@ impl Gpu {
                     let n = name.iter().position(|&b| b == 0).unwrap_or(name.len());
                     caps.isa_name = String::from_utf8_lossy(&name[..n]).into_owned();
                 }
+                4 => {
+                    for f in data.chunks_exact(16) {
+                        caps.queue_families.push(QueueFamilyInfo {
+                            family_id: u32::from_le_bytes(f[0..4].try_into().unwrap()),
+                            engine: u32::from_le_bytes(f[4..8].try_into().unwrap()),
+                            flags: u32::from_le_bytes(f[8..12].try_into().unwrap()),
+                            priority_levels: u32::from_le_bytes(f[12..16].try_into().unwrap()),
+                        });
+                    }
+                }
                 _ => {}
             }
             i += 8 + ((cap_size + 3) & !3); // pad to 4 bytes
@@ -585,6 +729,30 @@ impl Gpu {
         let mut q = Irqs::default();
         unsafe { call(self.fd, ior(G, 6, std::mem::size_of::<Irqs>()), &mut q)? };
         Ok(q.count)
+    }
+
+    pub fn query_usage(&self) -> io::Result<(Quota, Quota)> {
+        let mut q = QueryUsage {
+            struct_size: std::mem::size_of::<QueryUsage>() as u32,
+            ..Default::default()
+        };
+        unsafe { call(self.fd, iowr(G, 67, std::mem::size_of::<QueryUsage>()), &mut q)? };
+        Ok((q.out_used, q.out_limit))
+    }
+
+    pub fn import_share(&self, share_fd: RawFd) -> io::Result<OwnedFd> {
+        let mut im = BoImportShare {
+            struct_size: std::mem::size_of::<BoImportShare>() as u32,
+            flags: 0,
+            share_fd,
+            out_bo_fd: -1,
+        };
+        unsafe { call(self.fd, iowr(G, 77, std::mem::size_of::<BoImportShare>()), &mut im)? };
+        if im.out_bo_fd < 0 {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        // SAFETY: kernel installed a fresh fd owned by caller.
+        Ok(unsafe { OwnedFd::from_raw_fd(im.out_bo_fd) })
     }
 }
 
@@ -631,6 +799,52 @@ impl GpuCtl {
     /// frame-pacing path (a compositor's target vblank).
     pub fn sched_set_deadline(&self, q: u32, deadline_ns: u32) -> io::Result<()> {
         self.sched(Sched { op: 4, arg: q, deadline_ns, ..Default::default() }).map(|_| ())
+    }
+
+    /// Mint a jailed / unprivileged GPU device handle (`CLIENT_OPEN`).
+    pub fn client_open(
+        &self,
+        jail_id: i32,
+        flags: u32,
+        sched_weight: u32,
+        quota: Quota,
+    ) -> io::Result<Gpu> {
+        let mut co = ClientOpen {
+            struct_size: std::mem::size_of::<ClientOpen>() as u32,
+            flags,
+            jail_id,
+            sched_weight,
+            quota,
+            out_device_fd: -1,
+            pad: 0,
+        };
+        unsafe { call(self.fd, iowr(G, 65, std::mem::size_of::<ClientOpen>()), &mut co)? };
+        if co.out_device_fd < 0 {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        // SAFETY: freshly minted device fd owned by caller.
+        Ok(Gpu::from_owned_fd(unsafe { OwnedFd::from_raw_fd(co.out_device_fd) }))
+    }
+
+    /// Configure quotas for `jail_id` (`SET_QUOTA`).
+    pub fn set_quota(&self, jail_id: i32, quota: Quota) -> io::Result<()> {
+        let mut sq = SetQuota {
+            struct_size: std::mem::size_of::<SetQuota>() as u32,
+            jail_id,
+            quota,
+        };
+        unsafe { call(self.fd, iow(G, 66, std::mem::size_of::<SetQuota>()), &mut sq) }
+    }
+
+    /// Query resource usage and effective quota limits for `jail_id` (`QUERY_USAGE`).
+    pub fn query_usage(&self, jail_id: i32) -> io::Result<(Quota, Quota)> {
+        let mut q = QueryUsage {
+            struct_size: std::mem::size_of::<QueryUsage>() as u32,
+            jail_id,
+            ..Default::default()
+        };
+        unsafe { call(self.fd, iowr(G, 67, std::mem::size_of::<QueryUsage>()), &mut q)? };
+        Ok((q.out_used, q.out_limit))
     }
 }
 
@@ -736,11 +950,38 @@ impl<'a> Vm<'a> {
     /// any VM (ABI-v2), so the same object maps into many VMs at independent
     /// GPU-VAs. On success the returned BO owns `bo_fd`. On error the caller keeps it.
     pub fn import(&self, bo_fd: RawFd, size: u64) -> io::Result<Bo<'a>> {
+        self.import_with_flags(bo_fd, size, 0)
+    }
+
+    pub fn import_with_flags(&self, bo_fd: RawFd, size: u64, bind_flags: u32) -> io::Result<Bo<'a>> {
         let unbind_vm = duplicate(self.fd)?;
-        let mut b = VmBind { va: 0, vm_fd: self.fd as u32, bo_fd: bo_fd as u32 };
+        let mut b = VmBind2 { vm_fd: self.fd as u32, bo_fd: bo_fd as u32, flags: bind_flags, ..Default::default() };
         // SAFETY: the ioctl validates bo_fd and writes the address into b.va.
-        unsafe { call(self.gpu.fd, iowr(G, 13, std::mem::size_of::<VmBind>()), &mut b)? };
+        unsafe { call(self.gpu.fd, iowr(G, 27, std::mem::size_of::<VmBind2>()), &mut b)? };
         Ok(Bo { gpu: self.gpu, fd: bo_fd, gpu_va: b.va, size, unbind_vm: Some(unbind_vm) })
+    }
+
+    pub fn alloc_with_bind(
+        &self,
+        va: u64,
+        size: u64,
+        alloc_flags: u32,
+        bind_flags: u32,
+    ) -> io::Result<Bo<'a>> {
+        let mut a = BoAlloc { size, flags: alloc_flags, ..Default::default() };
+        unsafe { call(self.gpu.fd, iowr(G, 0, std::mem::size_of::<BoAlloc>()), &mut a)? };
+        let mut b = VmBind2 {
+            va,
+            vm_fd: self.fd as u32,
+            bo_fd: a.bo_fd,
+            flags: bind_flags,
+            pad: 0,
+        };
+        if let Err(e) = unsafe { call(self.gpu.fd, iowr(G, 27, std::mem::size_of::<VmBind2>()), &mut b) } {
+            unsafe { libc::close(a.bo_fd as RawFd) };
+            return Err(e);
+        }
+        Ok(Bo { gpu: self.gpu, fd: a.bo_fd as RawFd, gpu_va: b.va, size, unbind_vm: None })
     }
 
     /// This VM's queue fd for `engine`, made on first use. On silicon (no
@@ -840,6 +1081,40 @@ impl<'a> Vm<'a> {
         };
         unsafe { call(q, iowr(G, 83, std::mem::size_of::<QueueSubmit>()), &mut s) }
     }
+
+    pub fn submit_multi(
+        &self,
+        ring: &Bo<'_>,
+        n_dwords: u32,
+        engine: u32,
+        require_graphics: bool,
+        in_deps: &[(&Syncobj<'_>, u64)],
+        out_deps: &[(&Syncobj<'_>, u64)],
+        deadline_ns: u32,
+    ) -> io::Result<u64> {
+        let q = self.queue(engine, require_graphics)?;
+        let ins: Vec<SyncobjPoint> = in_deps
+            .iter()
+            .map(|(s, v)| SyncobjPoint { syncobj_fd: s.fd, pad: 0, value: *v })
+            .collect();
+        let outs: Vec<SyncobjPoint> = out_deps
+            .iter()
+            .map(|(s, v)| SyncobjPoint { syncobj_fd: s.fd, pad: 0, value: *v })
+            .collect();
+        let mut s = QueueSubmit {
+            struct_size: std::mem::size_of::<QueueSubmit>() as u32,
+            blob_va: ring.gpu_va,
+            blob_size: n_dwords as u64 * 4,
+            in_dep_ptr: if ins.is_empty() { 0 } else { ins.as_ptr() as u64 },
+            in_dep_count: ins.len() as u32,
+            deadline_ns,
+            out_dep_ptr: if outs.is_empty() { 0 } else { outs.as_ptr() as u64 },
+            out_dep_count: outs.len() as u32,
+            ..Default::default()
+        };
+        unsafe { call(q, iowr(G, 83, std::mem::size_of::<QueueSubmit>()), &mut s)? };
+        Ok(s.out_seqno)
+    }
 }
 
 fn duplicate(fd: RawFd) -> io::Result<OwnedFd> {
@@ -910,6 +1185,116 @@ impl<'a> Bo<'a> {
             pad: 0,
         };
         unsafe { call(self.gpu.fd, iow(G, 2, std::mem::size_of::<BoXfer>()), &mut x) }
+    }
+
+    pub fn mmap_info(&self) -> io::Result<(u64, u64)> {
+        let mut mi = BoMmapInfo {
+            struct_size: std::mem::size_of::<BoMmapInfo>() as u32,
+            ..Default::default()
+        };
+        unsafe { call(self.fd, iowr(G, 71, std::mem::size_of::<BoMmapInfo>()), &mut mi)? };
+        Ok((mi.out_offset, mi.out_size))
+    }
+
+    pub fn query(&self) -> io::Result<BoInfo> {
+        let mut bq = BoQuery {
+            struct_size: std::mem::size_of::<BoQuery>() as u32,
+            ..Default::default()
+        };
+        unsafe { call(self.fd, iowr(G, 72, std::mem::size_of::<BoQuery>()), &mut bq)? };
+        Ok(BoInfo {
+            size: bq.out_size,
+            heap_index: bq.out_heap_index,
+            flags: bq.out_flags,
+        })
+    }
+
+    pub fn seal(&self, wait: Option<(&Syncobj<'_>, u64)>) -> io::Result<()> {
+        let mut bs = BoSeal {
+            struct_size: std::mem::size_of::<BoSeal>() as u32,
+            flags: 0,
+            wait_syncobj_fd: wait.map_or(-1, |(s, _)| s.fd),
+            pad: 0,
+            wait_value: wait.map_or(0, |(_, v)| v),
+        };
+        unsafe { call(self.fd, iow(G, 75, std::mem::size_of::<BoSeal>()), &mut bs) }
+    }
+
+    pub fn export_share(&self) -> io::Result<OwnedFd> {
+        let mut ex = BoExportShare {
+            struct_size: std::mem::size_of::<BoExportShare>() as u32,
+            flags: 0,
+            out_share_fd: -1,
+            pad: 0,
+        };
+        unsafe { call(self.fd, iowr(G, 76, std::mem::size_of::<BoExportShare>()), &mut ex)? };
+        if ex.out_share_fd < 0 {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        // SAFETY: kernel installed a fresh share fd owned by caller.
+        Ok(unsafe { OwnedFd::from_raw_fd(ex.out_share_fd) })
+    }
+
+    /// Map this BO into CPU address space (System BOs, or `BO_VRAM | BO_CPU_ACCESS`).
+    /// The returned `MappedBo` outlives `Bo` cleanly (kernel refcounts the backing).
+    pub fn mmap(&self, writable: bool) -> io::Result<MappedBo> {
+        let (off, len) = self.mmap_info()?;
+        let prot = if writable {
+            libc::PROT_READ | libc::PROT_WRITE
+        } else {
+            libc::PROT_READ
+        };
+        // SAFETY: valid file descriptor, length > 0, page-aligned offset from BO_MMAP_INFO.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len as usize,
+                prot,
+                libc::MAP_SHARED,
+                self.fd,
+                off as libc::off_t,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(MappedBo {
+            ptr: ptr as *mut u8,
+            len: len as usize,
+            logical_len: self.size as usize,
+        })
+    }
+}
+
+/// RAII CPU mapping of a [`Bo`].
+pub struct MappedBo {
+    ptr: *mut u8,
+    len: usize,
+    logical_len: usize,
+}
+
+unsafe impl Send for MappedBo {}
+unsafe impl Sync for MappedBo {}
+
+impl MappedBo {
+    pub fn as_ptr(&self) -> *const u8 { self.ptr }
+    pub fn as_mut_ptr(&mut self) -> *mut u8 { self.ptr }
+    pub fn len(&self) -> usize { self.logical_len }
+    pub fn mapped_len(&self) -> usize { self.len }
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: valid shared mmap of `len >= logical_len` bytes until Drop unmaps it.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.logical_len) }
+    }
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: valid writable shared mmap until Drop unmaps it.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.logical_len) }
+    }
+}
+
+impl Drop for MappedBo {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` and `self.len` came from a successful `mmap`.
+        unsafe { libc::munmap(self.ptr as *mut c_void, self.len) };
     }
 }
 
@@ -1643,15 +2028,11 @@ impl EventWatch {
         if kq < 0 {
             return Err(io::Error::last_os_error());
         }
-        let chg = libc::kevent {
-            ident: dpy.fd as libc::uintptr_t,
-            filter: libc::EVFILT_READ,
-            flags: libc::EV_ADD | libc::EV_CLEAR,
-            fflags: notes,
-            data: 0,
-            udata: std::ptr::null_mut(),
-            ext: [0; 4],
-        };
+        let mut chg: libc::kevent = unsafe { std::mem::zeroed() };
+        chg.ident = dpy.fd as libc::uintptr_t;
+        chg.filter = libc::EVFILT_READ;
+        chg.flags = libc::EV_ADD | libc::EV_CLEAR;
+        chg.fflags = notes;
         if unsafe { libc::kevent(kq, &chg, 1, std::ptr::null_mut(), 0, std::ptr::null()) } != 0 {
             let e = io::Error::last_os_error();
             unsafe { libc::close(kq) };
@@ -1700,15 +2081,11 @@ impl VblankWatch {
         if kq < 0 {
             return Err(io::Error::last_os_error());
         }
-        let chg = libc::kevent {
-            ident: dpy.fd as libc::uintptr_t,
-            filter: libc::EVFILT_READ,
-            flags: libc::EV_ADD | libc::EV_CLEAR,
-            fflags: outputs,
-            data: 0,
-            udata: std::ptr::null_mut(),
-            ext: [0; 4],
-        };
+        let mut chg: libc::kevent = unsafe { std::mem::zeroed() };
+        chg.ident = dpy.fd as libc::uintptr_t;
+        chg.filter = libc::EVFILT_READ;
+        chg.flags = libc::EV_ADD | libc::EV_CLEAR;
+        chg.fflags = outputs;
         if unsafe { libc::kevent(kq, &chg, 1, std::ptr::null_mut(), 0, std::ptr::null()) } != 0 {
             let e = io::Error::last_os_error();
             unsafe { libc::close(kq) };
@@ -1747,15 +2124,11 @@ impl ResetWatch {
         if kq < 0 {
             return Err(io::Error::last_os_error());
         }
-        let chg = libc::kevent {
-            ident: dpy.fd as libc::uintptr_t,
-            filter: libc::EVFILT_READ,
-            flags: libc::EV_ADD | libc::EV_CLEAR,
-            fflags: NOTE_RESET,
-            data: 0,
-            udata: std::ptr::null_mut(),
-            ext: [0; 4],
-        };
+        let mut chg: libc::kevent = unsafe { std::mem::zeroed() };
+        chg.ident = dpy.fd as libc::uintptr_t;
+        chg.filter = libc::EVFILT_READ;
+        chg.flags = libc::EV_ADD | libc::EV_CLEAR;
+        chg.fflags = NOTE_RESET;
         if unsafe { libc::kevent(kq, &chg, 1, std::ptr::null_mut(), 0, std::ptr::null()) } != 0 {
             let e = io::Error::last_os_error();
             unsafe { libc::close(kq) };
@@ -1794,4 +2167,70 @@ impl Drop for Display { fn drop(&mut self) { unsafe { libc::close(self.fd) }; } 
 pub fn gpu_reset(ctl: &GpuCtl) -> io::Result<()> {
     let r = unsafe { ioctl(ctl.fd, io(G, 16) as _, 0 as c_int) };
     if r != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Restrict `device_fd` to client ABI ioctls and enter FreeBSD Capsicum capability mode.
+#[cfg(target_os = "freebsd")]
+pub fn enter_capsicum(device_fd: RawFd) -> io::Result<()> {
+    unsafe extern "C" {
+        fn cap_ioctls_limit(
+            fd: c_int,
+            cmds: *const libc::c_ulong,
+            ncmds: libc::size_t,
+        ) -> c_int;
+        fn cap_enter() -> c_int;
+    }
+    let allowed: [libc::c_ulong; 15] = [
+        iowr(G, 0, std::mem::size_of::<BoAlloc>()) as libc::c_ulong,
+        iow(G, 1, std::mem::size_of::<BoXfer>()) as libc::c_ulong,
+        iow(G, 2, std::mem::size_of::<BoXfer>()) as libc::c_ulong,
+        ior(G, 6, std::mem::size_of::<Irqs>()) as libc::c_ulong,
+        iowr(G, 8, std::mem::size_of::<SyncobjCreate>()) as libc::c_ulong,
+        iow(G, 9, std::mem::size_of::<SyncobjOp>()) as libc::c_ulong,
+        iowr(G, 10, std::mem::size_of::<SyncobjOp>()) as libc::c_ulong,
+        iow(G, 11, std::mem::size_of::<SyncobjWait>()) as libc::c_ulong,
+        iowr(G, 12, std::mem::size_of::<VmCreate>()) as libc::c_ulong,
+        iowr(G, 13, std::mem::size_of::<VmBind>()) as libc::c_ulong,
+        iowr(G, 15, std::mem::size_of::<CapsQuery>()) as libc::c_ulong,
+        iowr(G, 27, std::mem::size_of::<VmBind2>()) as libc::c_ulong,
+        iow(G, 28, std::mem::size_of::<VmUnbind>()) as libc::c_ulong,
+        iowr(G, 67, std::mem::size_of::<QueryUsage>()) as libc::c_ulong,
+        iowr(G, 77, std::mem::size_of::<BoImportShare>()) as libc::c_ulong,
+    ];
+    // SAFETY: `allowed` is a valid C array of `allowed.len()` ioctl commands.
+    if unsafe { cap_ioctls_limit(device_fd, allowed.as_ptr(), allowed.len()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: enters capability mode for the current process irreversibly.
+    if unsafe { cap_enter() } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abi_v23_sizes_and_ioctls() {
+        assert_eq!(std::mem::size_of::<QueueFamilyInfo>(), 16);
+        assert_eq!(std::mem::size_of::<Quota>(), 40);
+        assert_eq!(std::mem::size_of::<ClientOpen>(), 64);
+        assert_eq!(std::mem::size_of::<SetQuota>(), 48);
+        assert_eq!(std::mem::size_of::<QueryUsage>(), 88);
+        assert_eq!(std::mem::size_of::<BoMmapInfo>(), 24);
+        assert_eq!(std::mem::size_of::<BoQuery>(), 24);
+        assert_eq!(std::mem::size_of::<BoSeal>(), 24);
+        assert_eq!(std::mem::size_of::<BoExportShare>(), 16);
+        assert_eq!(std::mem::size_of::<BoImportShare>(), 16);
+        assert_eq!(iowr(G, 65, 64) & 0xff, 65);
+        assert_eq!(iow(G, 66, 48) & 0xff, 66);
+        assert_eq!(iowr(G, 67, 88) & 0xff, 67);
+        assert_eq!(iowr(G, 71, 24) & 0xff, 71);
+        assert_eq!(iowr(G, 72, 24) & 0xff, 72);
+        assert_eq!(iow(G, 75, 24) & 0xff, 75);
+        assert_eq!(iowr(G, 76, 16) & 0xff, 76);
+        assert_eq!(iowr(G, 77, 16) & 0xff, 77);
+    }
 }

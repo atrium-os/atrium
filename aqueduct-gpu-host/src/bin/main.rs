@@ -104,20 +104,23 @@ enum BackendKind {
     Routing,
     /// Per-connection native R9700 compute worker using the GPU service.
     Rdna4,
+    /// Direct-to-hardware RDNA4 backend for Capsicum-confined workers.
+    Rdna4Direct,
 }
 
 impl BackendKind {
     fn from_str(s: &str) -> Result<Self> {
         Ok(match s {
-            "stub"     => BackendKind::Stub,
-            "software" => BackendKind::Software,
-            "moltenvk" => BackendKind::MoltenVk,
-            "tier2"    => BackendKind::Tier2,
-            "routing"  => BackendKind::Routing,
-            "rdna4"    => BackendKind::Rdna4,
+            "stub"         => BackendKind::Stub,
+            "software"     => BackendKind::Software,
+            "moltenvk"     => BackendKind::MoltenVk,
+            "tier2"        => BackendKind::Tier2,
+            "routing"      => BackendKind::Routing,
+            "rdna4"        => BackendKind::Rdna4,
+            "rdna4-direct" => BackendKind::Rdna4Direct,
             other => return Err(anyhow!(
                 "unknown --backend {other:?}; \
-                 valid: stub | software | moltenvk | tier2 | routing | rdna4"
+                 valid: stub | software | moltenvk | tier2 | routing | rdna4 | rdna4-direct"
             )),
         })
     }
@@ -285,7 +288,7 @@ fn parse_args() -> Result<Args> {
                 println!("usage: aqueduct-gpu-host [--socket PATH] \
                     [--transport socket|carillon|broker|stdin] \
                     [--carillon-sock PATH] [--carillon-shm PATH] \
-                    [--backend stub|software|moltenvk|tier2|routing] \
+                    [--backend stub|software|moltenvk|tier2|routing|rdna4|rdna4-direct] \
                     [--tier2] [--cache-root PATH] [--compile-binary PATH] \
                     [--spirv-opt-binary PATH] \
                     [--device-profile passthrough|uma-apple-m4-max|discrete-rdna3-pcie4x16] \
@@ -316,6 +319,15 @@ fn parse_args() -> Result<Args> {
     if backend == BackendKind::Rdna4 &&
         (transport != Transport::Stdin || tier2 || device_profile.is_some()) {
         anyhow::bail!("rdna4 requires one stdin worker, without a Tier-2 registry or cost model");
+    }
+    if backend == BackendKind::Rdna4Direct
+        && (!matches!(transport, Transport::Broker | Transport::Stdin)
+            || tier2
+            || device_profile.is_some())
+    {
+        anyhow::bail!(
+            "rdna4-direct requires broker or stdin worker transport, without --tier2 or --device-profile"
+        );
     }
     if backend == BackendKind::Tier2 && !tier2 {
         return Err(anyhow!(
@@ -464,6 +476,13 @@ fn make_backend(
         )),
         #[cfg(not(target_os = "freebsd"))]
         BackendKind::Rdna4 => anyhow::bail!("native RDNA4 execution requires the FreeBSD GPU service"),
+        #[cfg(target_os = "freebsd")]
+        BackendKind::Rdna4Direct => Ok(Arc::new(
+            aqueduct_gpu_host::tier3_rdna4::Rdna4DirectBackend::open_from_env()
+                .map_err(anyhow::Error::msg)?
+        )),
+        #[cfg(not(target_os = "freebsd"))]
+        BackendKind::Rdna4Direct => anyhow::bail!("direct RDNA4 execution requires FreeBSD"),
         BackendKind::Stub     => Ok(finish(StubBackend::new(), &device_profile, route, calibrate)),
         BackendKind::Software => Ok(finish(SoftwareBackend::new(), &device_profile, route, calibrate)),
         BackendKind::MoltenVk => match MoltenVkBackend::new() {

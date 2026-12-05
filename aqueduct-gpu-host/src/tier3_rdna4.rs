@@ -14,10 +14,13 @@ mod retained;
 mod shader;
 
 use aqueduct_gpu::backends::{BackendId, GpuVendor};
+pub mod direct;
 #[cfg(target_os = "freebsd")]
 mod device;
 #[cfg(target_os = "freebsd")]
 pub use device::Rdna4Backend;
+#[cfg(target_os = "freebsd")]
+pub use direct::Rdna4DirectBackend;
 
 /// Navi48 (gfx1201) through Atrium's native GPU service.
 pub const BACKEND_ID: BackendId = BackendId::new(GpuVendor::Amd, 0x1201);

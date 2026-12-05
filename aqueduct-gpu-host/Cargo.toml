@@ -76,6 +76,7 @@ atrium-spv-frontend = { path = "../atrium-spv-frontend" }
 atrium-spv-ir = { path = "../atrium-spv-ir" }
 atrium-gir = { path = "../atrium-gir" }
 atrium-rdna4-compiler = { path = "../atrium-rdna4-compiler" }
+atrium-rdna4-cmd = { path = "../atrium-rdna4-cmd" }
 atrium-gpu-app = { path = "../atrium-gpu-app" }
 rspirv = "0.13"
 
@@ -96,6 +97,7 @@ portcullis-ipc = { path = "../portcullis/portcullis-ipc" }
 
 
 [target.'cfg(target_os = "freebsd")'.dependencies]
+atrium-gpu = { package = "atrium-gpu-rs", path = "../atrium-gpu-rs" }
 fresco-split = { path = "../fresco-split" }
 
 [dev-dependencies]

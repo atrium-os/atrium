@@ -260,6 +260,11 @@ guest-cmd)
     [ -f "$TEST_BIN" ] && stage_file "$TEST_BIN" /root/si-client-test
     [ -f "$SUITE_BIN" ] && stage_file "$SUITE_BIN" /root/atrium-gpu-test
     [ -f "$ISO_BIN" ] && stage_file "$ISO_BIN" /root/test-gpu-isolation
+    for extra in ${EXTRA_BINS:-}; do
+        [ -f "$extra" ] || die "missing EXTRA_BINS entry: $extra"
+        stage_file "$extra" "/root/$(basename "$extra")"
+        gssh "chmod 755 '/root/$(basename "$extra")'"
+    done
     gssh "chmod 755 /root/atrium-gpu-probe /root/atrium-gpu-runner /root/si-client-test /root/atrium-gpu-test /root/test-gpu-isolation 2>/dev/null || true"
     gssh "$1" | tee "$EVIDENCE_DIR/guest-cmd.log"
     ;;

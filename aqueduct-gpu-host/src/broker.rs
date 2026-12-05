@@ -90,16 +90,61 @@ enum Proc {
 }
 
 impl Proc {
-    fn spawn(launch: &WorkerLaunch, instance: &str, client: UnixStream) -> io::Result<Proc> {
+    fn spawn(launch: &WorkerLaunch, instance: &str, uid: u32, client: UnixStream) -> io::Result<Proc> {
         match launch {
             WorkerLaunch::Unconfined { exe, args } => {
-                let child = Command::new(exe).args(args)
+                let mut cmd = Command::new(exe);
+                cmd.args(args)
                     .stdin(Stdio::from(OwnedFd::from(client)))
-                    .stdout(Stdio::null())
-                    .spawn()?;
+                    .stdout(Stdio::null());
+                #[cfg(target_os = "freebsd")]
+                let minted_gpu = if args.iter().any(|a| a == "rdna4-direct") {
+                    match atrium_gpu::amd::GpuCtl::open().and_then(|ctl| {
+                        let quota = atrium_gpu::amd::Quota::default();
+                        ctl.client_open(uid as i32, 0, 100, quota)
+                    }) {
+                        Ok(gpu) => {
+                            let fd = gpu.as_raw_fd();
+                            // SAFETY: `fd` is a valid owned device fd open in this process;
+                            // clearing FD_CLOEXEC passes the minted ClientFile across execve
+                            // before this parent drops its copy right after spawn.
+                            let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+                            if rc >= 0 {
+                                cmd.env("ATRIUM_GPU_DEVICE_FD", fd.to_string())
+                                    .env("ATRIUM_GPU_CAPSICUM", "1");
+                                Some(gpu)
+                            } else {
+                                log::warn!(
+                                    "broker: fcntl(F_SETFD, 0) failed for minted GPU fd: {}",
+                                    io::Error::last_os_error()
+                                );
+                                cmd.env("ATRIUM_GPU_CAPSICUM", "1");
+                                None
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "broker: GpuCtl client_open(uid={uid}) failed ({e}); \
+                                 worker will open device directly before Capsicum"
+                            );
+                            cmd.env("ATRIUM_GPU_CAPSICUM", "1");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                #[cfg(not(target_os = "freebsd"))]
+                let _ = uid;
+                let child = cmd.spawn()?;
+                #[cfg(target_os = "freebsd")]
+                drop(minted_gpu);
                 Ok(Proc::Child(child))
             }
-            WorkerLaunch::Portcullisd { app } => jail(app, instance, client.into()),
+            WorkerLaunch::Portcullisd { app } => {
+                let _ = uid;
+                jail(app, instance, client.into())
+            }
         }
     }
 
@@ -237,7 +282,7 @@ pub fn run(socket: &Path, launch: WorkerLaunch) -> Result<()> {
         // can't block the next client.
         let instance = format!("gpu{next}");
         next += 1;
-        let mut proc_ = match Proc::spawn(&launch, &instance, client) {
+        let mut proc_ = match Proc::spawn(&launch, &instance, uid, client) {
             Ok(p) => p,
             Err(e) => {
                 log::error!("broker: uid {uid}: REFUSED, no worker: {e}");
