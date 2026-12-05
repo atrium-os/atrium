@@ -565,6 +565,17 @@ elif [ "$DRY_RUN" -eq 0 ] && [ "$STAGE_ONLY" -eq 0 ]; then
     die "missing required rc.d script: $GPU_TRIAL_RC_SRC"
 fi
 
+# Stage atrium-oobe/etc/rc.d/atrium-oobe when present.
+OOBE_RC_SRC="$ROOT/atrium-oobe/etc/rc.d/atrium-oobe"
+OOBE_RC_STAGED=0
+if [ -f "$OOBE_RC_SRC" ]; then
+    cp "$OOBE_RC_SRC" "$ROOT_STAGE/etc/rc.d/atrium-oobe"
+    chmod 0755 "$ROOT_STAGE/etc/rc.d/atrium-oobe"
+    OOBE_RC_STAGED=1
+elif [ "$DRY_RUN" -eq 0 ] && [ "$STAGE_ONLY" -eq 0 ]; then
+    die "missing required rc.d script: $OOBE_RC_SRC"
+fi
+
 # ── 5. Stage fonts (Phosphor icon font + IBM Plex Sans/Mono) ──
 PHOSPHOR_SRC="$ROOT/fonts/phosphor/Phosphor.ttf"
 [ -f "$PHOSPHOR_SRC" ] || die "missing required icon font: $PHOSPHOR_SRC"
@@ -677,6 +688,10 @@ else
         cp "$ROOT_STAGE/etc/rc.d/atrium-gpu-trial" "$PAYLOAD_TREE/etc/rc.d/atrium-gpu-trial"
         chmod 0755 "$PAYLOAD_TREE/etc/rc.d/atrium-gpu-trial"
     fi
+    if [ "$OOBE_RC_STAGED" -eq 1 ]; then
+        cp "$ROOT_STAGE/etc/rc.d/atrium-oobe" "$PAYLOAD_TREE/etc/rc.d/atrium-oobe"
+        chmod 0755 "$PAYLOAD_TREE/etc/rc.d/atrium-oobe"
+    fi
     for target_bin in atrium-oobe frescod tactusd; do
         if [ -f "$ROOT_STAGE/usr/local/bin/$target_bin" ]; then
             cp "$ROOT_STAGE/usr/local/bin/$target_bin" "$PAYLOAD_TREE/usr/local/bin/$target_bin"
@@ -782,6 +797,7 @@ root_fs=${ROOT_FS}
 efi_fallback=${EFI_FALLBACK}
 loader_stub=${LOADER_STUB}
 gpu_trial_rc_staged=${GPU_TRIAL_RC_STAGED}
+oobe_rc_staged=${OOBE_RC_STAGED}
 atrium_core_spv=${CORE_SPV_COUNT}
 atrium_text_spv=${TEXT_SPV_COUNT}
 staged_binaries=${STAGED_BINS}
