@@ -67,6 +67,7 @@ pub struct FrescoBridgeConfig {
     pub title: String,
     pub client_decorations: bool,
     pub hidpi_aware: bool,
+    pub translate_hid_to_evdev: bool,
 }
 
 impl Default for FrescoBridgeConfig {
@@ -75,6 +76,7 @@ impl Default for FrescoBridgeConfig {
             title: "Peregrinus".to_owned(),
             client_decorations: false,
             hidpi_aware: true,
+            translate_hid_to_evdev: false,
         }
     }
 }
@@ -1057,9 +1059,17 @@ impl FrescoBridge {
                     if pressed && !repeat && activation != peregrinus_input::ACTIVATION_NONE {
                         self.ledger.record(guest_win, activation, now);
                     }
+                    let usage = if self.config.translate_hid_to_evdev {
+                        let Some(evdev) = peregrinus_input::hid_to_evdev(hid_usage) else {
+                            return Ok(());
+                        };
+                        evdev
+                    } else {
+                        hid_usage
+                    };
                     let msg = HostMessage::Input(InputEvent::Key {
                         window: guest_win,
-                        usage: hid_usage,
+                        usage,
                         pressed,
                         modifiers,
                     });

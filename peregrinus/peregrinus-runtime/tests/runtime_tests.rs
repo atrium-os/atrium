@@ -1,13 +1,52 @@
-use std::ffi::CString;
+use std::ffi::{CString, OsString};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixStream, UnixStream as StdUnixStream};
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::sync::Mutex;
+use std::thread;
+use std::time::Duration;
 
+use aqueduct::{classes::CLASS_DISPLAY, flag, Connection as AqConn};
+use fresco_protocol::{control, encode, WindowCreateReply};
 use libc::c_char;
-use peregrinus::bridge_server::FenestraBridgeServer;
-use peregrinus::peregrinus_run_bundle;
+use peregrinus::bridge_server::{serve_stream, FenestraBridgeServer};
+use peregrinus::{build_windows_env, peregrinus_run_bundle, validate_theme_name};
 use peregrinus_bridge::FrescoBridgeConfig;
-use peregrinus_wire::{GuestMessage, WindowHeader};
+use peregrinus_wire::{
+    op, tag, Ack, FrameBegin, GuestMessage, HostMessage, OpRecord, PixelFormat, SceneOp,
+    WindowHeader, MAX_RECORD_BYTES,
+};
+use sha2::{Digest, Sha256};
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvRestore {
+    key: &'static str,
+    prev: Option<OsString>,
+}
+
+impl EnvRestore {
+    fn set(key: &'static str, val: Option<&str>) -> Self {
+        let prev = std::env::var_os(key);
+        match val {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        }
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.prev {
+            std::env::set_var(self.key, p);
+        } else {
+            std::env::remove_var(self.key);
+        }
+    }
+}
 
 #[test]
 fn ffi_rejects_null_and_invalid_inputs() {
@@ -32,6 +71,8 @@ fn ffi_rejects_null_and_invalid_inputs() {
 
 #[test]
 fn ffi_runs_cli_bundle_with_overlay_write_and_exit_code() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _engine = EnvRestore::set("PEREGRINUS_ENGINE", Some("mock"));
     let dir = tempfile::tempdir().unwrap();
     let toml_path = dir.path().join("peregrinus.toml");
     std::fs::write(
@@ -119,11 +160,12 @@ fn fenestra_bridge_server_uses_private_0700_dir_and_joins_cleanly() {
 #[cfg(feature = "vaahana-engine")]
 #[test]
 fn vaahana_engine_extracts_rootfs_tar_and_enforces_target_gate() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _engine = EnvRestore::set("PEREGRINUS_ENGINE", None);
     let dir = tempfile::tempdir().unwrap();
     let overlay_home = dir.path().join("home");
     std::fs::create_dir_all(&overlay_home).unwrap();
-    let prev_home = std::env::var_os("HOME");
-    std::env::set_var("HOME", &overlay_home);
+    let _home = EnvRestore::set("HOME", Some(overlay_home.to_str().unwrap()));
 
     // Build a valid minimal ustar tar containing bin/hello.
     let mut tar = Vec::new();
@@ -177,9 +219,284 @@ guest_image = "guest/rootfs.tar"
     let err_nul = peregrinus::run_bundle_path(&toml_path, &["bad\0arg".into()]).unwrap_err();
     assert!(err_nul.contains("NUL"), "got {err_nul}");
 
-    if let Some(h) = prev_home {
-        std::env::set_var("HOME", h);
-    } else {
-        std::env::remove_var("HOME");
+    // Target::WindowsX86_64 also routes into vaahana-engine (run_windows_pe) and validates entrypoint + NUL args.
+    std::fs::write(dir.path().join("guest/hello.exe"), b"MZ").unwrap();
+    let win_toml = dir.path().join("win.toml");
+    std::fs::write(
+        &win_toml,
+        r#"
+schema = 1
+target = "windows-x86_64"
+mode = "cli"
+entrypoint = "guest/hello.exe"
+"#,
+    )
+    .unwrap();
+    let win_err = peregrinus::run_bundle_path(&win_toml, &[]).unwrap_err();
+    assert!(
+        win_err.contains("vaahana run_windows_pe") || win_err.contains("only supported on aarch64"),
+        "unexpected win error: {win_err}"
+    );
+    let win_err_nul = peregrinus::run_bundle_path(&win_toml, &["bad\0arg".into()]).unwrap_err();
+    assert!(win_err_nul.contains("NUL"), "got {win_err_nul}");
+}
+
+#[test]
+fn windows_env_sets_font_dir_and_validates_theme() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(validate_theme_name("atrium-light"), Some("atrium-light"));
+    assert_eq!(validate_theme_name("atrium-dark"), Some("atrium-dark"));
+    for bad in ["", "dark", "atrium-blue", "ATRIUM-LIGHT", "atrium-dark\0", "atrium-dark;rm"] {
+        assert_eq!(validate_theme_name(bad), None, "must reject {bad:?}");
+    }
+
+    let _p = EnvRestore::set("PEREGRINUS_THEME", Some("invalid-theme"));
+    let _a = EnvRestore::set("ATRIUM_THEME", Some("atrium-dark"));
+    let env = build_windows_env(Some(Path::new("/tmp/fen.sock")));
+    assert_eq!(
+        env,
+        vec![
+            ("VAAHANA_FONT_DIR".to_owned(), "/usr/share/fonts".to_owned()),
+            ("VAAHANA_THEME".to_owned(), "atrium-dark".to_owned()),
+            ("VAAHANA_FENESTRA_SOCK".to_owned(), "/tmp/fen.sock".to_owned()),
+        ]
+    );
+
+    let _p2 = EnvRestore::set("PEREGRINUS_THEME", Some("atrium-light"));
+    let env2 = build_windows_env(None);
+    assert_eq!(
+        env2,
+        vec![
+            ("VAAHANA_FONT_DIR".to_owned(), "/usr/share/fonts".to_owned()),
+            ("VAAHANA_THEME".to_owned(), "atrium-light".to_owned()),
+        ]
+    );
+
+    let _p3 = EnvRestore::set("PEREGRINUS_THEME", Some("bogus"));
+    let _a3 = EnvRestore::set("ATRIUM_THEME", Some("also-bogus"));
+    let env3 = build_windows_env(None);
+    assert_eq!(
+        env3,
+        vec![("VAAHANA_FONT_DIR".to_owned(), "/usr/share/fonts".to_owned())]
+    );
+}
+
+fn spawn_mock_frescod(stream: StdUnixStream) -> thread::JoinHandle<Vec<u16>> {
+    thread::spawn(move || {
+        let mut conn = AqConn::wrap(stream).expect("mock frescod wrap");
+        conn.set_cache_cap(16 * 1024 * 1024);
+        let mut ops = Vec::new();
+        let mut next_win = 10u32;
+        loop {
+            match conn.recv_message() {
+                Ok(msg) => {
+                    ops.push(msg.op);
+                    if msg.op == control::OP_WINDOW_CREATE || msg.op == control::OP_POPUP_CREATE {
+                        let id = next_win;
+                        next_win += 1;
+                        let reply = encode(&WindowCreateReply {
+                            window_id: id,
+                            scale_milli: 1000,
+                        })
+                        .unwrap();
+                        let _ = conn.send_message(CLASS_DISPLAY, msg.op, flag::IS_RESPONSE, &reply);
+                    }
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+        ops
+    })
+}
+
+#[test]
+fn bridge_server_accepts_window_header_stream_over_socketpair() {
+    let (fc_client, fc_server) = StdUnixStream::pair().unwrap();
+    fc_client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    fc_server
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let frescod = spawn_mock_frescod(fc_server);
+    let fresco = fresco_client::Connection::wrap(fc_client).unwrap();
+
+    let (mut guest, server_stream) = StdUnixStream::pair().unwrap();
+    let stop = AtomicBool::new(false);
+    let srv = thread::spawn(move || {
+        serve_stream(server_stream, fresco, None, FrescoBridgeConfig::default(), &stop)
+    });
+
+    WindowHeader {
+        window: 1,
+        epoch: 1,
+    }
+    .write_to(&mut guest)
+    .unwrap();
+    GuestMessage::WindowClose { window: 1 }
+        .write_to(&mut guest)
+        .unwrap();
+    guest.flush().unwrap();
+    drop(guest);
+
+    assert_eq!(srv.join().unwrap().unwrap(), 1);
+    let _ = frescod.join().unwrap();
+}
+
+#[test]
+fn bridge_server_accepts_raw_win_fenestra_stream_and_replies_with_ack() {
+    let (fc_client, fc_server) = StdUnixStream::pair().unwrap();
+    fc_client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    fc_server
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let frescod = spawn_mock_frescod(fc_server);
+    let fresco = fresco_client::Connection::wrap(fc_client).unwrap();
+
+    let (mut guest, server_stream) = StdUnixStream::pair().unwrap();
+    guest
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let stop = AtomicBool::new(false);
+    let srv = thread::spawn(move || {
+        serve_stream(
+            server_stream,
+            fresco,
+            None,
+            FrescoBridgeConfig {
+                translate_hid_to_evdev: true,
+                ..Default::default()
+            },
+            &stop,
+        )
+    });
+
+    // Build exact wire bytes matching vaahana's rt/win/fenestra.rs::present():
+    // BEGIN + BLOB + OP_SLOT_SET_BLOB(FMT_XRGB8=3) + OP_NODE_SET_SURFACE + END (no WindowHeader).
+    let w = 2u32;
+    let h = 2u32;
+    // 2x2 BGRX pixels
+    let pixels = vec![0x10u8, 0x20, 0x30, 0x00].repeat(4);
+    let digest: [u8; 32] = Sha256::digest(&pixels).into();
+
+    let begin = FrameBegin {
+        window: 1,
+        epoch: 1,
+        base: 0,
+        version: 1,
+        width: w,
+        height: h,
+        features: 0,
+    };
+    let mut slot_payload = Vec::with_capacity(45);
+    slot_payload.extend_from_slice(&1u32.to_le_bytes()); // slot_id = window
+    slot_payload.extend_from_slice(&w.to_le_bytes());
+    slot_payload.extend_from_slice(&h.to_le_bytes());
+    slot_payload.push(PixelFormat::Xrgb8 as u8); // FMT_XRGB8 = 3
+    slot_payload.extend_from_slice(&digest);
+
+    let mut node_payload = Vec::with_capacity(28);
+    node_payload.extend_from_slice(&1u32.to_le_bytes()); // node_id
+    node_payload.extend_from_slice(&0i32.to_le_bytes()); // z
+    node_payload.extend_from_slice(&0i32.to_le_bytes()); // x
+    node_payload.extend_from_slice(&0i32.to_le_bytes()); // y
+    node_payload.extend_from_slice(&w.to_le_bytes());
+    node_payload.extend_from_slice(&h.to_le_bytes());
+    node_payload.extend_from_slice(&1u32.to_le_bytes()); // slot_id = window
+
+    let mut wire_bytes = Vec::new();
+    let push_rec = |buf: &mut Vec<u8>, rtag: u8, body: &[u8]| {
+        buf.extend_from_slice(&((1 + body.len()) as u32).to_le_bytes());
+        buf.push(rtag);
+        buf.extend_from_slice(body);
+    };
+    push_rec(&mut wire_bytes, tag::BEGIN, &begin.encode());
+    push_rec(&mut wire_bytes, tag::BLOB, &pixels);
+    let mut slot_rec = Vec::with_capacity(47);
+    slot_rec.extend_from_slice(&op::SLOT_SET_BLOB.to_le_bytes());
+    slot_rec.extend_from_slice(&slot_payload);
+    push_rec(&mut wire_bytes, tag::OP, &slot_rec);
+    let mut node_rec = Vec::with_capacity(30);
+    node_rec.extend_from_slice(&op::NODE_SET_SURFACE.to_le_bytes());
+    node_rec.extend_from_slice(&node_payload);
+    push_rec(&mut wire_bytes, tag::OP, &node_rec);
+    push_rec(&mut wire_bytes, tag::END, &1u64.to_le_bytes());
+
+    // Confirm raw OpRecord bytes decode identically via SceneOp.
+    assert!(matches!(
+        OpRecord::decode(&slot_rec).unwrap().decode_scene_op().unwrap(),
+        SceneOp::SlotSetBlob {
+            slot_id: 1,
+            width: 2,
+            height: 2,
+            format: PixelFormat::Xrgb8,
+            ..
+        }
+    ));
+    assert!(matches!(
+        OpRecord::decode(&node_rec).unwrap().decode_scene_op().unwrap(),
+        SceneOp::NodeSetSurface {
+            node_id: 1,
+            width: 2,
+            height: 2,
+            slot_id: 1,
+            ..
+        }
+    ));
+
+    guest.write_all(&wire_bytes).unwrap();
+    guest.flush().unwrap();
+
+    let ack = HostMessage::read_from(&mut guest).unwrap().unwrap();
+    assert_eq!(
+        ack,
+        HostMessage::Ack(Ack::Holds {
+            window: 1,
+            epoch: 1,
+            version: 1,
+        })
+    );
+
+    GuestMessage::WindowClose { window: 1 }
+        .write_to(&mut guest)
+        .unwrap();
+    guest.flush().unwrap();
+    drop(guest);
+
+    assert_eq!(srv.join().unwrap().unwrap(), 6);
+    let ops = frescod.join().unwrap();
+    assert!(ops.contains(&control::OP_WINDOW_CREATE));
+    assert!(ops.contains(&control::OP_SLOT_SET));
+    assert!(ops.contains(&control::OP_WINDOW_PRESENT_DAMAGE));
+}
+
+#[test]
+fn bridge_server_rejects_oversized_or_corrupt_first_4_bytes() {
+    for bad_len in [0u32, (MAX_RECORD_BYTES as u32) + 1, 0xDEAD_BEEF] {
+        let (fc_client, _fc_server) = StdUnixStream::pair().unwrap();
+        let fresco = fresco_client::Connection::wrap(fc_client).unwrap();
+        let (mut guest, server_stream) = StdUnixStream::pair().unwrap();
+        let stop = AtomicBool::new(false);
+        let srv = thread::spawn(move || {
+            serve_stream(server_stream, fresco, None, FrescoBridgeConfig::default(), &stop)
+        });
+
+        guest.write_all(&bad_len.to_le_bytes()).unwrap();
+        guest.flush().unwrap();
+
+        let err = srv.join().unwrap().unwrap_err();
+        drop(guest);
+        assert!(
+            err.contains("invalid FEN1 first record length"),
+            "unexpected error for {bad_len:#x}: {err}"
+        );
     }
 }

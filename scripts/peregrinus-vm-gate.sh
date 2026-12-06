@@ -1,12 +1,13 @@
 #!/bin/sh
-# peregrinus-vm-gate.sh: Track A + Track B end-to-end Vaahana VM gate for
+# peregrinus-vm-gate.sh: Track A + Track B + Track C end-to-end Vaahana VM gate for
 # Peregrinus on FreeBSD 16 (aarch64 HVF).
 #
 # Verifies:
-#   1. Host cross-builds (with `--features vaahana-engine`) + x86_64 Linux static ELFs.
+#   1. Host cross-builds (with `--features vaahana-engine`) + x86_64 Linux static
+#      ELFs + freestanding Windows x86_64 PE32+ binaries (`win-x64-cli.exe`, `win-x64-gui.exe`).
 #   2. Host ELF contract (`libperegrinus.so.1` < 32 MiB, DT_SONAME == libperegrinus.so.1,
-#      no PT_INTERP, zero Liberation/OFL/hidapi strings; `launch` DT_NEEDED ==
-#      libperegrinus.so.1).
+#      no PT_INTERP, zero Liberation/Selawik/OFL/hidapi strings on stripped binary;
+#      `launch` DT_NEEDED == libperegrinus.so.1).
 #   3. Guest FreeBSD 16 kernel `sysfil` availability (nextboot ATRIUM_KERNEL if
 #      base.raw lacks `security.jail.param.sysfil.mode`).
 #   4. Guest `readelf -d` / `ldd` dynamic link resolution of `/usr/lib/libperegrinus.so.1`.
@@ -38,9 +39,20 @@
 #      + `peregrinus-bridge` -> real `frescod` under `jail-sysfil mode=2`: live
 #      `FEN1` upload, `ACK` (`0x81`), live HID `INPUT` (`0x82`) key delivery,
 #      `sysfil.denied == 0`, clean exit `0`.
-#  15. Guest non-interference (`dmesg` panics/traps = 0, daemons healthy).
-#  16. Clean `PSCI SYSTEM_OFF` poweroff.
-#  17. Disposable `.raw` disk cleanup via `scripts/disposable-vm-cleanup.py`.
+#  15. Track C: Opifex `target = "windows-x86_64"` + `guest/app.exe` `.insula`
+#      pack/verify/unarchive for Windows x86_64 PE32+ CLI & GUI bundles (no `rootfs.tar`).
+#  16. Track C: real Windows `x86_64` PE32+ CLI (`win-x64-cli.exe`) through
+#      `launch` -> `libperegrinus.so.1` -> Vaahana JIT under `jail-sysfil mode=2`
+#      + `PEREGRINUS_THEME=atrium-dark`: `VirtualAlloc` + `VirtualProtect`,
+#      `GetSysColor(15) == 0x002e2822`, `sysfil.denied == 0`, exit `42`.
+#  17. Track C: real Windows `x86_64` PE32+ GUI (`win-x64-gui.exe`) through
+#      `launch` -> `libperegrinus.so.1` -> Vaahana JIT + `peregrinus-bridge` ->
+#      real `frescod` under `jail-sysfil mode=2`: `WM_PAINT` + `BeginPaint`/
+#      `FillRect`/`EndPaint`, live HID `KEY 0x04 1 0x02` -> `WM_KEYDOWN` `vk=0x41`,
+#      `sysfil.denied == 0`, clean exit `0`.
+#  18. Guest non-interference (`dmesg` panics/traps = 0, daemons healthy).
+#  19. Clean `PSCI SYSTEM_OFF` poweroff.
+#  20. Disposable `.raw` disk cleanup via `scripts/disposable-vm-cleanup.py`.
 #
 # Usage:
 #   sh scripts/peregrinus-vm-gate.sh [--skip-build]
@@ -97,6 +109,8 @@ EVIDENCE_DIR="${EVIDENCE_DIR:-$ROOT/scratch/peregrinus-vm-gate}"
 LLVM_READELF="${LLVM_READELF:-/opt/homebrew/opt/llvm/bin/llvm-readelf}"
 LLVM_STRIP="${LLVM_STRIP:-/opt/homebrew/opt/llvm/bin/llvm-strip}"
 LLVM_CLANG="${LLVM_CLANG:-/opt/homebrew/opt/llvm/bin/clang}"
+LLVM_DLLTOOL="${LLVM_DLLTOOL:-/opt/homebrew/opt/llvm/bin/llvm-dlltool}"
+LLD_LINK="${LLD_LINK:-/opt/homebrew/bin/lld-link}"
 POL="$ROOT/etc/jaild.policy.toml"
 
 LIB_BIN="$ROOT/peregrinus/peregrinus-runtime/target/$RUST_TARGET/release/libperegrinus.so.1"
@@ -107,9 +121,9 @@ OPIFEX_BIN="$ROOT/portcullis/target/$RUST_TARGET/release/opifex"
 TABULAD_BIN="$ROOT/tabula/target/$RUST_TARGET/release/tabulad"
 FRESCOD_BIN="${FRESCOD_BIN:-$ROOT/frescod/target/$RUST_TARGET/release/frescod}"
 
-# 17 checks (14 Track A + 3 Track B):
-#   1  prerequisites + cross-builds (--features vaahana-engine) + x86_64 Linux ELFs
-#   2  host ELF contract (libperegrinus.so.1 < 32 MiB, DT_SONAME, zero OFL/hidapi, launch DT_NEEDED)
+# 20 checks (14 Track A + 3 Track B + 3 Track C):
+#   1  prerequisites + cross-builds (--features vaahana-engine) + x86_64 Linux ELFs + Windows PE32+ binaries
+#   2  host ELF contract (libperegrinus.so.1 < 32 MiB, DT_SONAME, zero OFL/Selawik/hidapi on stripped lib, launch DT_NEEDED)
 #   3  guest kernel sysfil availability
 #   4  guest readelf/ldd verification of /usr/lib/libperegrinus.so.1
 #   5  opifex runtime pack/verify/unarchive (org.atrium.runtime.peregrinus + .insula)
@@ -122,10 +136,13 @@ FRESCOD_BIN="${FRESCOD_BIN:-$ROOT/frescod/target/$RUST_TARGET/release/frescod}"
 #  12  Track B: Opifex linux-x86_64 + guest/rootfs.tar .insula pack/verify/unarchive
 #  13  Track B: linux-x64-cli.elf (guest/rootfs.tar) Vaahana JIT + sysfil mode=2
 #  14  Track B: linux-x64-gui.elf (guest/rootfs.tar) Vaahana JIT + FEN1 + frescod HID
-#  15  guest non-interference (dmesg panics/traps=0, daemons healthy)
-#  16  clean PSCI SYSTEM_OFF poweroff
-#  17  disposable .raw cleanup via disposable-vm-cleanup.py
-gate_begin peregrinus-vm-gate 17
+#  15  Track C: Opifex windows-x86_64 + guest/app.exe .insula pack/verify/unarchive
+#  16  Track C: win-x64-cli.exe Vaahana JIT + Atrium Dark theme + sysfil mode=2
+#  17  Track C: win-x64-gui.exe Vaahana JIT + FEN1 + frescod HID + sysfil mode=2
+#  18  guest non-interference (dmesg panics/traps=0, daemons healthy)
+#  19  clean PSCI SYSTEM_OFF poweroff
+#  20  disposable .raw cleanup via disposable-vm-cleanup.py
+gate_begin peregrinus-vm-gate 20
 
 [ -n "$VAAHANA_BIN" ] && [ -x "$VAAHANA_BIN" ] || gate_abort "VAAHANA_BIN missing: $VAAHANA_BIN"
 [ -f "$VAAHANA_UEFI" ] || gate_abort "VAAHANA_UEFI missing: $VAAHANA_UEFI"
@@ -135,7 +152,8 @@ gate_begin peregrinus-vm-gate 17
 [ -f "$SYSROOT/usr/lib/Scrt1.o" ] && [ -f "$SYSROOT/libexec/ld-elf.so.1" ] \
     || gate_abort "sysroot incomplete in $SYSROOT"
 [ -x "$LLVM_READELF" ] && [ -x "$LLVM_STRIP" ] && [ -x "$LLVM_CLANG" ] \
-    || gate_abort "llvm-readelf/llvm-strip/clang missing"
+    && [ -x "$LLVM_DLLTOOL" ] && [ -x "$LLD_LINK" ] \
+    || gate_abort "llvm-readelf/llvm-strip/clang/llvm-dlltool/lld-link missing"
 [ -f "$POL" ] || gate_abort "jaild policy missing: $POL"
 [ -f "$ROOT/scripts/sysfil/resolve-profile.py" ] || gate_abort "resolve-profile.py missing"
 [ -f "$ROOT/scripts/disposable-vm-cleanup.py" ] || gate_abort "disposable-vm-cleanup.py missing"
@@ -237,6 +255,7 @@ fn cmd_tiled() -> Result<(), String> {
             title: "Peregrinus Tiled Probe".into(),
             client_decorations: false,
             hidpi_aware: true,
+            translate_hid_to_evdev: false,
         },
     );
 
@@ -358,6 +377,7 @@ fn cmd_hid_key(inject_sock: &str) -> Result<(), String> {
             title: "Peregrinus HID Probe".into(),
             client_decorations: false,
             hidpi_aware: true,
+            translate_hid_to_evdev: false,
         },
     );
     setup_visible_window(&mut bridge, 1, 640, 480)?;
@@ -421,6 +441,7 @@ fn cmd_tabula(inject_sock: &str) -> Result<(), String> {
             title: "Peregrinus Tabula Probe".into(),
             client_decorations: false,
             hidpi_aware: true,
+            translate_hid_to_evdev: false,
         },
     );
     bridge.set_tabula(tabula);
@@ -1196,10 +1217,348 @@ TARPY
     || gate_abort "cross-build peregrinus-vm-probe ($RUST_TARGET) failed"
 PROBE_BIN="$PROBE_DIR/target/$RUST_TARGET/release/peregrinus-vm-probe"
 
-for f in "$LIB_BIN" "$LAUNCH_BIN" "$PACK_BIN" "$MOCK_GUEST_BIN" "$OPIFEX_BIN" "$TABULAD_BIN" "$FRESCOD_BIN" "$PROBE_BIN" "$X64_CLI_TAR" "$X64_GUI_TAR"; do
+# Build freestanding Windows x86_64 PE32+ guests on macOS host (zero external SDKs).
+WIN64_DIR="$WORK_DIR/win64-guests"
+mkdir -p "$WIN64_DIR"
+
+cat > "$WIN64_DIR/kernel32.def" <<'DEF'
+LIBRARY kernel32.dll
+EXPORTS
+ExitProcess
+GetStdHandle
+WriteFile
+VirtualAlloc
+VirtualProtect
+DEF
+
+cat > "$WIN64_DIR/user32.def" <<'DEF'
+LIBRARY user32.dll
+EXPORTS
+GetSysColor
+GetSysColorBrush
+RegisterClassExW
+CreateWindowExW
+DestroyWindow
+ShowWindow
+UpdateWindow
+BeginPaint
+EndPaint
+FillRect
+GetMessageW
+TranslateMessage
+DispatchMessageW
+PostQuitMessage
+DefWindowProcW
+SetTimer
+KillTimer
+DEF
+
+"$LLVM_DLLTOOL" -m i386:x86-64 -d "$WIN64_DIR/kernel32.def" -l "$WIN64_DIR/kernel32.lib" \
+    || gate_abort "llvm-dlltool kernel32.lib failed"
+"$LLVM_DLLTOOL" -m i386:x86-64 -d "$WIN64_DIR/user32.def" -l "$WIN64_DIR/user32.lib" \
+    || gate_abort "llvm-dlltool user32.lib failed"
+
+cat > "$WIN64_DIR/win-x64-cli.c" <<'C'
+#include <stdint.h>
+
+__declspec(dllimport) void *GetStdHandle(uint32_t nStdHandle);
+__declspec(dllimport) int WriteFile(void *hFile, const void *lpBuffer, uint32_t nNumberOfBytesToWrite, uint32_t *lpNumberOfBytesWritten, void *lpOverlapped);
+__declspec(dllimport) __attribute__((noreturn)) void ExitProcess(uint32_t uExitCode);
+__declspec(dllimport) void *VirtualAlloc(void *lpAddress, uint64_t dwSize, uint32_t flAllocationType, uint32_t flProtect);
+__declspec(dllimport) int VirtualProtect(void *lpAddress, uint64_t dwSize, uint32_t flNewProtect, uint32_t *lpflOldProtect);
+__declspec(dllimport) uint32_t GetSysColor(int nIndex);
+
+#define STD_OUTPUT_HANDLE ((uint32_t)-11)
+#define MEM_COMMIT  0x1000U
+#define MEM_RESERVE 0x2000U
+#define PAGE_NOACCESS  1U
+#define PAGE_READONLY  2U
+#define PAGE_READWRITE 4U
+#define COLOR_BTNFACE  15
+
+static uint32_t fmt_hex32(char *dst, uint32_t v) {
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 8; i++) {
+        dst[i] = hex[(v >> ((7 - i) * 4)) & 0xFU];
+    }
+    return 8U;
+}
+
+static uint32_t fmt_u32(char *dst, uint32_t v) {
+    char tmp[16];
+    uint32_t n = 0;
+    if (v == 0) {
+        dst[0] = '0';
+        return 1U;
+    }
+    while (v > 0) {
+        tmp[n++] = (char)('0' + (v % 10U));
+        v /= 10U;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        dst[i] = tmp[n - 1U - i];
+    }
+    return n;
+}
+
+void mainCRTStartup(void) {
+    void *res = VirtualAlloc(0, 4096ULL, MEM_RESERVE, PAGE_NOACCESS);
+    if (!res) ExitProcess(10U);
+    void *com = VirtualAlloc(res, 4096ULL, MEM_COMMIT, PAGE_READWRITE);
+    if (com != res) ExitProcess(11U);
+
+    volatile uint32_t *slot = (volatile uint32_t *)com;
+    *slot = 1222U;
+    uint32_t old_prot = 0;
+    if (!VirtualProtect(com, 4096ULL, PAGE_READONLY, &old_prot)) ExitProcess(12U);
+    uint32_t mem_val = *slot;
+
+    uint32_t color = GetSysColor(COLOR_BTNFACE);
+
+    char msg[128];
+    const char p1[] = "WIN_X64_CLI_OK color=0x";
+    const char p2[] = " mem=";
+    uint32_t pos = 0;
+    for (uint32_t i = 0; i < (uint32_t)(sizeof(p1) - 1U); i++) msg[pos++] = p1[i];
+    pos += fmt_hex32(msg + pos, color);
+    for (uint32_t i = 0; i < (uint32_t)(sizeof(p2) - 1U); i++) msg[pos++] = p2[i];
+    pos += fmt_u32(msg + pos, mem_val);
+    msg[pos++] = '\n';
+
+    void *hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    uint32_t written = 0;
+    WriteFile(hOut, msg, pos, &written, 0);
+    ExitProcess(42U);
+}
+C
+
+cat > "$WIN64_DIR/win-x64-gui.c" <<'C'
+#include <stdint.h>
+
+typedef struct {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+} RECT;
+
+typedef struct {
+    int32_t x;
+    int32_t y;
+} POINT;
+
+typedef struct {
+    uint32_t cbSize;
+    uint32_t style;
+    void    *lpfnWndProc;
+    int32_t  cbClsExtra;
+    int32_t  cbWndExtra;
+    void    *hInstance;
+    void    *hIcon;
+    void    *hCursor;
+    void    *hbrBackground;
+    const uint16_t *lpszMenuName;
+    const uint16_t *lpszClassName;
+    void    *hIconSm;
+} WNDCLASSEXW;
+
+typedef struct {
+    void    *hdc;
+    int32_t  fErase;
+    RECT     rcPaint;
+    int32_t  fRestore;
+    int32_t  fIncUpdate;
+    uint8_t  rgbReserved[32];
+} PAINTSTRUCT;
+
+typedef struct {
+    void    *hwnd;
+    uint32_t message;
+    uint64_t wParam;
+    int64_t  lParam;
+    uint32_t time;
+    POINT    pt;
+} MSG;
+
+__declspec(dllimport) void *GetStdHandle(uint32_t nStdHandle);
+__declspec(dllimport) int WriteFile(void *hFile, const void *lpBuffer, uint32_t nNumberOfBytesToWrite, uint32_t *lpNumberOfBytesWritten, void *lpOverlapped);
+__declspec(dllimport) __attribute__((noreturn)) void ExitProcess(uint32_t uExitCode);
+
+__declspec(dllimport) void *GetSysColorBrush(int nIndex);
+__declspec(dllimport) uint16_t RegisterClassExW(const WNDCLASSEXW *lpWndClass);
+__declspec(dllimport) void *CreateWindowExW(uint32_t dwExStyle, const uint16_t *lpClassName, const uint16_t *lpWindowName, uint32_t dwStyle, int32_t X, int32_t Y, int32_t nWidth, int32_t nHeight, void *hWndParent, void *hMenu, void *hInstance, void *lpParam);
+__declspec(dllimport) int DestroyWindow(void *hWnd);
+__declspec(dllimport) int ShowWindow(void *hWnd, int nCmdShow);
+__declspec(dllimport) int UpdateWindow(void *hWnd);
+__declspec(dllimport) void *BeginPaint(void *hWnd, PAINTSTRUCT *lpPaint);
+__declspec(dllimport) int EndPaint(void *hWnd, const PAINTSTRUCT *lpPaint);
+__declspec(dllimport) int FillRect(void *hDC, const RECT *lprc, void *hbr);
+__declspec(dllimport) int GetMessageW(MSG *lpMsg, void *hWnd, uint32_t wMsgFilterMin, uint32_t wMsgFilterMax);
+__declspec(dllimport) int TranslateMessage(const MSG *lpMsg);
+__declspec(dllimport) int64_t DispatchMessageW(const MSG *lpMsg);
+__declspec(dllimport) void PostQuitMessage(int32_t nExitCode);
+__declspec(dllimport) int64_t DefWindowProcW(void *hWnd, uint32_t Msg, uint64_t wParam, int64_t lParam);
+__declspec(dllimport) uint64_t SetTimer(void *hWnd, uint64_t nIDEvent, uint32_t uElapse, void *lpTimerFunc);
+__declspec(dllimport) int KillTimer(void *hWnd, uint64_t uIDEvent);
+
+#define STD_OUTPUT_HANDLE ((uint32_t)-11)
+#define WS_OVERLAPPEDWINDOW 0x00CF0000U
+#define SW_SHOW 5
+#define COLOR_BTNFACE 15
+#define WM_DESTROY 0x0002U
+#define WM_PAINT   0x000FU
+#define WM_KEYDOWN 0x0100U
+#define WM_TIMER   0x0113U
+
+static int g_paint_reported = 0;
+
+static void write_str(const char *s, uint32_t len) {
+    void *hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    uint32_t written = 0;
+    WriteFile(hOut, s, len, &written, 0);
+}
+
+static uint32_t fmt_hex64_min(char *dst, uint64_t v) {
+    static const char hex[] = "0123456789abcdef";
+    char tmp[16];
+    uint32_t n = 0;
+    if (v == 0) {
+        dst[0] = '0';
+        return 1U;
+    }
+    while (v > 0) {
+        tmp[n++] = hex[v & 0xFULL];
+        v >>= 4;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        dst[i] = tmp[n - 1U - i];
+    }
+    return n;
+}
+
+static int64_t WndProc(void *hwnd, uint32_t msg, uint64_t wParam, int64_t lParam) {
+    switch (msg) {
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            for (uint64_t i = 0; i < sizeof(ps); i++) ((volatile uint8_t *)&ps)[i] = 0;
+            void *hdc = BeginPaint(hwnd, &ps);
+            if (hdc) {
+                FillRect(hdc, &ps.rcPaint, GetSysColorBrush(COLOR_BTNFACE));
+                EndPaint(hwnd, &ps);
+                if (!g_paint_reported) {
+                    g_paint_reported = 1;
+                    const char m[] = "WIN_X64_GUI_PAINT_OK\n";
+                    write_str(m, (uint32_t)(sizeof(m) - 1U));
+                }
+            }
+            return 0;
+        }
+        case WM_KEYDOWN: {
+            char buf[64];
+            const char p[] = "WIN_X64_GUI_KEY_OK vk=0x";
+            uint32_t pos = 0;
+            for (uint32_t i = 0; i < (uint32_t)(sizeof(p) - 1U); i++) buf[pos++] = p[i];
+            pos += fmt_hex64_min(buf + pos, wParam);
+            buf[pos++] = '\n';
+            write_str(buf, pos);
+            if (wParam == 0x41ULL) {
+                KillTimer(hwnd, 1ULL);
+                PostQuitMessage(0);
+            }
+            return 0;
+        }
+        case WM_TIMER: {
+            if (wParam == 1ULL) {
+                KillTimer(hwnd, 1ULL);
+                PostQuitMessage(2);
+            }
+            return 0;
+        }
+        case WM_DESTROY: {
+            PostQuitMessage(0);
+            return 0;
+        }
+        default:
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
+
+void mainCRTStartup(void) {
+    static const uint16_t cls_name[] = u"WinX64GateClass";
+    static const uint16_t win_title[] = u"WinX64Gate";
+
+    WNDCLASSEXW wc;
+    for (uint64_t i = 0; i < sizeof(wc); i++) ((volatile uint8_t *)&wc)[i] = 0;
+    wc.cbSize = (uint32_t)sizeof(WNDCLASSEXW);
+    wc.lpfnWndProc = (void *)WndProc;
+    wc.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
+    wc.lpszClassName = cls_name;
+
+    if (!RegisterClassExW(&wc)) ExitProcess(10U);
+    void *hwnd = CreateWindowExW(
+        0U, cls_name, win_title, WS_OVERLAPPEDWINDOW,
+        100, 100, 320, 240, 0, 0, 0, 0
+    );
+    if (!hwnd) ExitProcess(11U);
+
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+    SetTimer(hwnd, 1ULL, 15000U, 0);
+
+    MSG msg;
+    for (uint64_t i = 0; i < sizeof(msg); i++) ((volatile uint8_t *)&msg)[i] = 0;
+    while (GetMessageW(&msg, 0, 0U, 0U) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    ExitProcess((uint32_t)msg.wParam);
+}
+C
+
+WIN_CLI_EXE="$WIN64_DIR/win-x64-cli.exe"
+WIN_GUI_EXE="$WIN64_DIR/win-x64-gui.exe"
+
+"$LLVM_CLANG" --target=x86_64-pc-windows-msvc -ffreestanding -fno-builtin \
+    -fno-stack-protector -mno-stack-arg-probe -O2 -Wall -Wextra \
+    -c "$WIN64_DIR/win-x64-cli.c" -o "$WIN64_DIR/win-x64-cli.obj" \
+    || gate_abort "compile win-x64-cli.c failed"
+"$LLD_LINK" /subsystem:console /entry:mainCRTStartup /nodefaultlib \
+    "$WIN64_DIR/win-x64-cli.obj" "$WIN64_DIR/kernel32.lib" "$WIN64_DIR/user32.lib" \
+    /out:"$WIN_CLI_EXE" \
+    || gate_abort "link win-x64-cli.exe failed"
+
+"$LLVM_CLANG" --target=x86_64-pc-windows-msvc -ffreestanding -fno-builtin \
+    -fno-stack-protector -mno-stack-arg-probe -O2 -Wall -Wextra \
+    -c "$WIN64_DIR/win-x64-gui.c" -o "$WIN64_DIR/win-x64-gui.obj" \
+    || gate_abort "compile win-x64-gui.c failed"
+"$LLD_LINK" /subsystem:windows /entry:mainCRTStartup /nodefaultlib \
+    "$WIN64_DIR/win-x64-gui.obj" "$WIN64_DIR/kernel32.lib" "$WIN64_DIR/user32.lib" \
+    /out:"$WIN_GUI_EXE" \
+    || gate_abort "link win-x64-gui.exe failed"
+
+python3 - "$WIN_CLI_EXE" "$WIN_GUI_EXE" <<'PEPY' || gate_abort "PE32+ header check failed"
+import struct, sys
+
+for path in sys.argv[1:]:
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:2] != b"MZ":
+        raise SystemExit(f"{path}: missing MZ signature")
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    if data[pe_off:pe_off+4] != b"PE\0\0":
+        raise SystemExit(f"{path}: missing PE signature")
+    machine = struct.unpack_from("<H", data, pe_off + 4)[0]
+    if machine != 0x8664:
+        raise SystemExit(f"{path}: expected machine 0x8664, got {machine:#x}")
+    magic = struct.unpack_from("<H", data, pe_off + 24)[0]
+    if magic != 0x20B:
+        raise SystemExit(f"{path}: expected PE32+ magic 0x20B, got {magic:#x}")
+PEPY
+
+for f in "$LIB_BIN" "$LAUNCH_BIN" "$PACK_BIN" "$MOCK_GUEST_BIN" "$OPIFEX_BIN" "$TABULAD_BIN" "$FRESCOD_BIN" "$PROBE_BIN" "$X64_CLI_TAR" "$X64_GUI_TAR" "$WIN_CLI_EXE" "$WIN_GUI_EXE"; do
     [ -f "$f" ] || gate_abort "missing cross-built artifact: $f"
 done
-ok "prerequisites, cross-builds (--features vaahana-engine), and x86_64 static ELFs ($RUST_TARGET)"
+ok "prerequisites, cross-builds (--features vaahana-engine), x86_64 ELFs, and Windows PE32+ binaries ($RUST_TARGET)"
 
 # Check 2: Host ELF contract
 LIB_SIZE=$(wc -c < "$LIB_BIN" | tr -d ' ')
@@ -1209,12 +1568,15 @@ LIB_SIZE=$(wc -c < "$LIB_BIN" | tr -d ' ')
 if "$LLVM_READELF" -l "$LIB_BIN" | grep -q 'INTERP'; then
     gate_abort "libperegrinus.so.1 unexpectedly has PT_INTERP"
 fi
-if strings -n 4 "$LIB_BIN" | grep -qiE 'LiberationSans|LiberationMono|LiberationSerif|Open Font License|hidapi'; then
-    gate_abort "libperegrinus.so.1 contains disallowed OFL/Liberation/hidapi marker"
+LIB_STRIPPED="$WORK_DIR/libperegrinus.so.1.stripped"
+cp "$LIB_BIN" "$LIB_STRIPPED"
+"$LLVM_STRIP" --strip-debug "$LIB_STRIPPED" || gate_abort "strip libperegrinus.so.1 failed"
+if strings -n 4 "$LIB_STRIPPED" | grep -qiE 'LiberationSans|LiberationMono|LiberationSerif|Selawik-Regular|Selawik-Bold|Selawik-OFL|Open Font License|hidapi'; then
+    gate_abort "stripped libperegrinus.so.1 contains disallowed OFL/Liberation/Selawik/hidapi marker"
 fi
 "$LLVM_READELF" -d "$LAUNCH_BIN" | grep -q 'NEEDED.*\[libperegrinus\.so\.1\]' \
     || gate_abort "launch missing DT_NEEDED libperegrinus.so.1"
-ok "host ELF contract (libperegrinus.so.1=${LIB_SIZE}B < 32MiB, DT_SONAME=libperegrinus.so.1, zero OFL/hidapi, launch DT_NEEDED)"
+ok "host ELF contract (libperegrinus.so.1=${LIB_SIZE}B < 32MiB, DT_SONAME=libperegrinus.so.1, zero OFL/Selawik/hidapi, launch DT_NEEDED)"
 
 # Resolve jail-sysfil app profile parameters on host
 PARAMS_FILE="$WORK_DIR/resolved-params.sh"
@@ -1240,7 +1602,7 @@ py_rc=0
 python3 - "$ROOT" "$VAAHANA_BIN" "$VAAHANA_UEFI" "$BASE_RAW" "$ATRIUM_KERNEL" "$ATRIUM_NULLFS_KO" "$VAAHANA_LOCK" \
     "$LLVM_STRIP" "$EVIDENCE_DIR" "$RESULTS_FILE" "$VM_DIR" "$RUN_RAW_NAME" "$STAGE_TAR" \
     "$LIB_BIN" "$LAUNCH_BIN" "$PACK_BIN" "$MOCK_GUEST_BIN" "$OPIFEX_BIN" "$TABULAD_BIN" "$FRESCOD_BIN" "$PROBE_BIN" "$PARAMS_FILE" \
-    "$X64_CLI_TAR" "$X64_GUI_TAR" <<'PY' || py_rc=$?
+    "$X64_CLI_TAR" "$X64_GUI_TAR" "$WIN_CLI_EXE" "$WIN_GUI_EXE" <<'PY' || py_rc=$?
 import fcntl
 import os
 import re
@@ -1255,7 +1617,7 @@ import time
 (ROOT, VAAHANA, UEFI, BASE_RAW, ATRIUM_KERNEL, ATRIUM_NULLFS_KO, LOCK_PATH,
  LLVM_STRIP, EVIDENCE_DIR, RESULTS_FILE, VM_DIR, RUN_RAW_NAME, STAGE_TAR,
  LIB_BIN, LAUNCH_BIN, PACK_BIN, MOCK_GUEST_BIN, OPIFEX_BIN, TABULAD_BIN, FRESCOD_BIN, PROBE_BIN, PARAMS_FILE,
- X64_CLI_TAR, X64_GUI_TAR) = sys.argv[1:25]
+ X64_CLI_TAR, X64_GUI_TAR, WIN_CLI_EXE, WIN_GUI_EXE) = sys.argv[1:27]
 
 RUN_RAW = os.path.join(VM_DIR, RUN_RAW_NAME)
 SERIAL_LOG = os.path.join(EVIDENCE_DIR, "vaahana-peregrinus-serial.log")
@@ -1327,6 +1689,8 @@ with tempfile.TemporaryDirectory(prefix="pg-stage-") as td:
             ("resolved-params.sh", PARAMS_FILE, False),
             ("linux-x64-cli-rootfs.tar", X64_CLI_TAR, False),
             ("linux-x64-gui-rootfs.tar", X64_GUI_TAR, False),
+            ("win-x64-cli.exe", WIN_CLI_EXE, False),
+            ("win-x64-gui.exe", WIN_GUI_EXE, False),
             ("atrium-kernel/kernel", ATRIUM_KERNEL, False),
             ("atrium-kernel/nullfs.ko", ATRIUM_NULLFS_KO, False),
         ):
@@ -1369,7 +1733,7 @@ try:
             "mkdir -p /var/tmp/pg-stage && tar xf /dev/vtbd1 -C /var/tmp/pg-stage && "
             "chmod 755 /var/tmp/pg-stage/launch /var/tmp/pg-stage/peregrinus-pack /var/tmp/pg-stage/peregrinus-mock-guest "
             "/var/tmp/pg-stage/opifex /var/tmp/pg-stage/tabulad /var/tmp/pg-stage/frescod /var/tmp/pg-stage/peregrinus-vm-probe && "
-            "chmod 644 /var/tmp/pg-stage/libperegrinus.so.1 && "
+            "chmod 644 /var/tmp/pg-stage/libperegrinus.so.1 /var/tmp/pg-stage/win-x64-cli.exe /var/tmp/pg-stage/win-x64-gui.exe && "
             "SYSFIL_M=$(sysctl -n security.jail.param.sysfil.mode 2>&1); "
             "echo \"SYSFIL_M=$SYSFIL_M\"",
             "PREP", 180,
@@ -1471,7 +1835,7 @@ try:
                 ". /var/tmp/pg-stage/resolved-params.sh && "
                 "jail -c name=pg_cli path=$J persist $PARAMS_app >/dev/null && "
                 "SMODE=$(jls -j pg_cli -h sysfil.mode | tail -1) && "
-                "OUT=$(jexec pg_cli /bin/launch); LRC=$?; "
+                "OUT=$(PEREGRINUS_ENGINE=mock jexec pg_cli /bin/launch); LRC=$?; "
                 "DEN1=$(jls -j pg_cli -h sysfil.denied | tail -1) && "
                 "WRITE=$(cat $J/out/cli-probe.txt 2>&1 || true) && "
                 "jexec pg_cli /bin/vm-probe sysfil-deny; DRC=$?; "
@@ -1540,7 +1904,7 @@ try:
                 "printf 'schema = 1\\ntarget = \"windows-x86_64\"\\nmode = \"gui\"\\nentrypoint = \"guest/demo.exe\"\\n[display]\\nlogical_width = 320\\nlogical_height = 240\\n' > $J/peregrinus.toml && "
                 ". /var/tmp/pg-stage/resolved-params.sh && "
                 "jail -c name=pg_gui path=$J persist $PARAMS_app >/dev/null && "
-                "jexec pg_gui /bin/launch; GRC=$?; "
+                "PEREGRINUS_ENGINE=mock jexec pg_gui /bin/launch; GRC=$?; "
                 "DEN=$(jls -j pg_gui -h sysfil.denied | tail -1); "
                 "jail -r pg_gui >/dev/null 2>&1 || true; "
                 "umount $J/atrium/sockets/fresco $J/usr/lib $J/lib $J/libexec >/dev/null 2>&1 || true; "
@@ -1731,6 +2095,134 @@ try:
                 rows.append(("track_b_linux_x64_gui_fresco_hid_roundtrip", 1, tb_gui_out.strip().replace("\r", "").replace("\n", " | ")[-280:]))
         else:
             rows.append(("track_b_linux_x64_gui_fresco_hid_roundtrip", 1, "skipped because sysfil/daemons/pack unavailable"))
+
+        # Check 18 (Track C): Opifex target="windows-x86_64" + guest/app.exe .insula pack/verify/unarchive (no rootfs.tar).
+        tc_pack_out = send_cmd(
+            proc, reader,
+            "rm -rf /var/tmp/pg-pack-c && mkdir -p /var/tmp/pg-pack-c && cd /var/tmp/pg-pack-c && "
+            "cp /var/tmp/pg-pack/plat.pem plat.pem && "
+            "/var/tmp/pg-stage/peregrinus-pack app --id org.example.wincli --name \"Win x64 CLI\" "
+            "--launch /var/tmp/pg-stage/launch --target windows-x86_64 --mode cli "
+            "--entrypoint guest/app.exe --guest /var/tmp/pg-stage/win-x64-cli.exe "
+            "--out win-cli-app --archive win-cli-app.insula --sign plat.pem && "
+            "/var/tmp/pg-stage/opifex unarchive win-cli-app.insula win-cli-unpacked && "
+            "grep -q 'target = \"windows-x86_64\"' win-cli-unpacked/peregrinus.toml && "
+            "grep -q 'entrypoint = \"guest/app.exe\"' win-cli-unpacked/peregrinus.toml && "
+            "grep -q 'id = \"org.atrium.runtime.peregrinus\"' win-cli-unpacked/atrium.toml && "
+            "test -f win-cli-unpacked/guest/app.exe && "
+            "! test -e win-cli-unpacked/guest/rootfs.tar && "
+            "/var/tmp/pg-stage/peregrinus-pack app --id org.example.wingui --name \"Win x64 GUI\" "
+            "--launch /var/tmp/pg-stage/launch --target windows-x86_64 --mode gui "
+            "--entrypoint guest/app.exe --guest /var/tmp/pg-stage/win-x64-gui.exe "
+            "--out win-gui-app --archive win-gui-app.insula --sign plat.pem && "
+            "/var/tmp/pg-stage/opifex unarchive win-gui-app.insula win-gui-unpacked && "
+            "grep -q 'target = \"windows-x86_64\"' win-gui-unpacked/peregrinus.toml && "
+            "grep -q 'entrypoint = \"guest/app.exe\"' win-gui-unpacked/peregrinus.toml && "
+            "grep -q 'graphics = \"fresco\"' win-gui-unpacked/atrium.toml && "
+            "test -f win-gui-unpacked/guest/app.exe && "
+            "! test -e win-gui-unpacked/guest/rootfs.tar && "
+            "echo TRACK_C_PACK_OK",
+            "PACKC", 120,
+        )
+        with open(os.path.join(EVIDENCE_DIR, "guest-trackc-pack.log"), "w") as f:
+            f.write(tc_pack_out)
+        tc_packed = "TRACK_C_PACK_OK" in tc_pack_out
+        if tc_packed:
+            rows.append(("track_c_opifex_windows_pe_pack_and_verify", 0, "windows-x86_64 CLI + GUI .insula bundles (guest/app.exe, no rootfs.tar) packed & unarchived cleanly"))
+        else:
+            rows.append(("track_c_opifex_windows_pe_pack_and_verify", 1, tc_pack_out.strip().replace("\r", "").replace("\n", " | ")[-260:]))
+
+        # Check 19 (Track C): win-x64-cli.exe through launch -> libperegrinus.so.1 -> Vaahana JIT + Atrium Dark theme under sysfil.mode=2.
+        if sysfil_ready and tc_packed:
+            tc_cli_cmd = (
+                "J=/var/tmp/pg-jail-win-cli; "
+                "jail -r pg_win_cli >/dev/null 2>&1 || true; "
+                "umount $J/libexec $J/lib $J/usr/lib >/dev/null 2>&1 || true; "
+                "rm -rf $J && mkdir -p $J/bin $J/libexec $J/lib $J/usr/lib $J/overlay && "
+                "mount_nullfs -o ro /libexec $J/libexec && "
+                "mount_nullfs -o ro /lib $J/lib && "
+                "mount_nullfs -o ro /usr/lib $J/usr/lib && "
+                "cp -R /var/tmp/pg-pack-c/win-cli-unpacked/* $J/ && "
+                "chmod 755 $J/bin/launch && "
+                ". /var/tmp/pg-stage/resolved-params.sh && "
+                "jail -c name=pg_win_cli path=$J persist $PARAMS_app >/dev/null && "
+                "SMODE=$(jls -j pg_win_cli -h sysfil.mode | tail -1) && "
+                "OUT=$(HOME=/overlay PEREGRINUS_THEME=atrium-dark jexec pg_win_cli /bin/launch 2>$J/overlay/cli.err); LRC=$?; "
+                "DEN=$(jls -j pg_win_cli -h sysfil.denied | tail -1) && "
+                "ERR=$(cat $J/overlay/cli.err 2>&1 | tr '\\n' ' ' || true) && "
+                "jail -r pg_win_cli >/dev/null 2>&1 || true; "
+                "umount $J/usr/lib $J/lib $J/libexec >/dev/null 2>&1 || true; "
+                "echo \"TC_CLI mode=$SMODE lrc=$LRC den=$DEN out=$OUT err=$ERR\""
+            )
+            tc_cli_out = send_cmd(proc, reader, tc_cli_cmd, "TCCLI", 180)
+            with open(os.path.join(EVIDENCE_DIR, "guest-trackc-cli.log"), "w") as f:
+                f.write(tc_cli_out)
+            m_tc_cli = re.search(
+                r"TC_CLI mode=(\d+) lrc=(\d+) den=(\d+) out=([^\r\n]*) err=([^\r\n]*)",
+                tc_cli_out,
+            )
+            if (m_tc_cli and m_tc_cli.group(1) == "2" and m_tc_cli.group(2) == "42"
+                    and m_tc_cli.group(3) == "0"
+                    and "WIN_X64_CLI_OK color=0x002e2822 mem=1222" in m_tc_cli.group(4)):
+                rows.append(("track_c_win_x64_cli_vaahana_jit_and_theme", 0, "win-x64-cli.exe Vaahana JIT exit=42, sysfil.denied=0, WIN_X64_CLI_OK color=0x002e2822 mem=1222"))
+            else:
+                rows.append(("track_c_win_x64_cli_vaahana_jit_and_theme", 1, tc_cli_out.strip().replace("\r", "").replace("\n", " | ")[-280:]))
+        else:
+            rows.append(("track_c_win_x64_cli_vaahana_jit_and_theme", 1, "skipped because sysfil kernel or Track C pack unavailable"))
+
+        # Check 20 (Track C): win-x64-gui.exe through launch -> libperegrinus.so.1 -> Vaahana JIT + FEN1 + real frescod HID.
+        if sysfil_ready and daemons_up and tc_packed:
+            tc_gui_cmd = (
+                "J=/var/tmp/pg-jail-win-gui; "
+                "jail -r pg_win_gui >/dev/null 2>&1 || true; "
+                "umount $J/atrium/sockets/fresco $J/usr/lib $J/lib $J/libexec >/dev/null 2>&1 || true; "
+                "rm -rf $J && mkdir -p $J/bin $J/libexec $J/lib $J/usr/lib $J/atrium/sockets/fresco $J/overlay $J/out && "
+                "mount_nullfs -o ro /libexec $J/libexec && "
+                "mount_nullfs -o ro /lib $J/lib && "
+                "mount_nullfs -o ro /usr/lib $J/usr/lib && "
+                "mount_nullfs -o ro /atrium/sockets/fresco $J/atrium/sockets/fresco && "
+                "cp -R /var/tmp/pg-pack-c/win-gui-unpacked/* $J/ && "
+                "chmod 755 $J/bin/launch && "
+                ". /var/tmp/pg-stage/resolved-params.sh && "
+                "jail -c name=pg_win_gui path=$J persist $PARAMS_app >/dev/null && "
+                "SMODE=$(jls -j pg_win_gui -h sysfil.mode | tail -1) && "
+                "HOME=/overlay PEREGRINUS_THEME=atrium-dark jexec pg_win_gui /bin/launch >$J/out/gui.stdout 2>$J/out/gui.stderr & "
+                "LPID=$!; "
+                "i=0; while [ $i -lt 150 ]; do "
+                "if grep -q 'WIN_X64_GUI_PAINT_OK' $J/out/gui.stdout 2>/dev/null; then break; fi; "
+                "if ! kill -0 $LPID 2>/dev/null; then break; fi; "
+                "sleep 0.2; i=$((i+1)); "
+                "done; "
+                "if grep -q 'WIN_X64_GUI_PAINT_OK' $J/out/gui.stdout 2>/dev/null; then "
+                "sleep 0.5; "
+                "/var/tmp/pg-stage/peregrinus-vm-probe inject /var/tmp/pg-gui/inject.sock || true; "
+                "fi; "
+                "w=0; while [ $w -lt 100 ] && kill -0 $LPID 2>/dev/null; do sleep 0.2; w=$((w+1)); done; "
+                "if kill -0 $LPID 2>/dev/null; then kill -TERM $LPID 2>/dev/null || true; sleep 0.5; kill -KILL $LPID 2>/dev/null || true; fi; "
+                "wait $LPID; GRC=$?; "
+                "DEN=$(jls -j pg_win_gui -h sysfil.denied | tail -1) && "
+                "jail -r pg_win_gui >/dev/null 2>&1 || true; "
+                "umount $J/atrium/sockets/fresco $J/usr/lib $J/lib $J/libexec >/dev/null 2>&1 || true; "
+                "OUT=$(tr '\\n' ' ' < $J/out/gui.stdout 2>/dev/null || true); "
+                "ERR=$(tail -20 $J/out/gui.stderr 2>/dev/null | tr '\\n' ' ' || true); "
+                "echo \"TC_GUI mode=$SMODE grc=$GRC den=$DEN out=$OUT err=$ERR\""
+            )
+            tc_gui_out = send_cmd(proc, reader, tc_gui_cmd, "TCGUI", 180)
+            with open(os.path.join(EVIDENCE_DIR, "guest-trackc-gui.log"), "w") as f:
+                f.write(tc_gui_out)
+            m_tc_gui = re.search(
+                r"TC_GUI mode=(\d+) grc=(\d+) den=(\d+) out=([^\r\n]*) err=([^\r\n]*)",
+                tc_gui_out,
+            )
+            if (m_tc_gui and m_tc_gui.group(1) == "2" and m_tc_gui.group(2) == "0"
+                    and m_tc_gui.group(3) == "0"
+                    and "WIN_X64_GUI_PAINT_OK" in m_tc_gui.group(4)
+                    and "WIN_X64_GUI_KEY_OK vk=0x41" in m_tc_gui.group(4)):
+                rows.append(("track_c_win_x64_gui_fresco_hid_roundtrip", 0, "win-x64-gui.exe Vaahana JIT + WM_PAINT + live frescod HID (WM_KEYDOWN vk=0x41), sysfil.denied=0, exit=0"))
+            else:
+                rows.append(("track_c_win_x64_gui_fresco_hid_roundtrip", 1, tc_gui_out.strip().replace("\r", "").replace("\n", " | ")[-280:]))
+        else:
+            rows.append(("track_c_win_x64_gui_fresco_hid_roundtrip", 1, "skipped because sysfil/daemons/pack unavailable"))
 
         # Capture daemon logs & check non-interference before shutdown.
         ni_out = send_cmd(

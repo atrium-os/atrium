@@ -337,6 +337,7 @@ pub fn run_mock_gui_bundle(
             title: manifest.entrypoint.clone(),
             client_decorations: manifest.display.client_decorations,
             hidpi_aware: manifest.display.hidpi_aware,
+            translate_hid_to_evdev: false,
         },
     );
     if let Some(tab) = tabula {

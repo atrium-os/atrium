@@ -811,6 +811,106 @@ fn fen1_framing_fails_closed_on_unframed_nested_or_version_mismatch() {
     let _ = server_thread.join();
 }
 
+#[test]
+fn key_event_translates_hid_to_evdev_only_when_configured() {
+    let now = Instant::now();
+
+    // 1. Default (translate_hid_to_evdev = false): HID 0x0004 stays 0x0004.
+    let (c1, s1) = UnixStream::pair().unwrap();
+    let (_rx1, _ev1, t1) = spawn_mock_frescod(s1, 10);
+    let mut b_hid = FrescoBridge::new(
+        FrescoConn::wrap(c1).unwrap(),
+        FrescoBridgeConfig::default(),
+    );
+    assert!(!FrescoBridgeConfig::default().translate_hid_to_evdev);
+    let fwin1 = b_hid.ensure_window(1, 320, 240).unwrap();
+    let mut out_hid = Vec::new();
+    b_hid
+        .dispatch_fresco_event(
+            fresco_client::Event::Key {
+                window_id: fwin1,
+                hid_usage: 0x0004,
+                pressed: true,
+                modifiers: 0x02,
+                activation: [0; 16],
+                repeat: false,
+            },
+            &mut out_hid,
+            now,
+        )
+        .unwrap();
+    let msg_hid = HostMessage::read_from(&mut Cursor::new(out_hid))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        msg_hid,
+        HostMessage::Input(InputEvent::Key {
+            window: 1,
+            usage: 0x0004,
+            pressed: true,
+            modifiers: 0x02,
+        })
+    );
+    drop(b_hid);
+    let _ = t1.join();
+
+    // 2. WindowsX86_64 config (translate_hid_to_evdev = true): HID 0x0004 ('A') -> evdev 30;
+    //    unmapped HID usage is ignored without writing a key event.
+    let (c2, s2) = UnixStream::pair().unwrap();
+    let (_rx2, _ev2, t2) = spawn_mock_frescod(s2, 10);
+    let mut b_evdev = FrescoBridge::new(
+        FrescoConn::wrap(c2).unwrap(),
+        FrescoBridgeConfig {
+            translate_hid_to_evdev: true,
+            ..Default::default()
+        },
+    );
+    let fwin2 = b_evdev.ensure_window(1, 320, 240).unwrap();
+    let mut out_evdev = Vec::new();
+    b_evdev
+        .dispatch_fresco_event(
+            fresco_client::Event::Key {
+                window_id: fwin2,
+                hid_usage: 0x0004,
+                pressed: true,
+                modifiers: 0x02,
+                activation: [0; 16],
+                repeat: false,
+            },
+            &mut out_evdev,
+            now,
+        )
+        .unwrap();
+    b_evdev
+        .dispatch_fresco_event(
+            fresco_client::Event::Key {
+                window_id: fwin2,
+                hid_usage: 0xFFFF,
+                pressed: true,
+                modifiers: 0,
+                activation: [0; 16],
+                repeat: false,
+            },
+            &mut out_evdev,
+            now,
+        )
+        .unwrap();
+    let mut cur = Cursor::new(out_evdev);
+    let msg_evdev = HostMessage::read_from(&mut cur).unwrap().unwrap();
+    assert_eq!(
+        msg_evdev,
+        HostMessage::Input(InputEvent::Key {
+            window: 1,
+            usage: 30,
+            pressed: true,
+            modifiers: 0x02,
+        })
+    );
+    assert!(HostMessage::read_from(&mut cur).unwrap().is_none());
+    drop(b_evdev);
+    let _ = t2.join();
+}
+
 #[allow(dead_code)]
 fn _unused_silence_check(_m: HashMap<u32, u32>) {
     let _ = (

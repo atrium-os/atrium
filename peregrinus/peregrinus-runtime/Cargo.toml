@@ -21,7 +21,10 @@ libc = "0.2"
 peregrinus-bridge = { path = "../peregrinus-bridge" }
 peregrinus-manifest = { path = "../peregrinus-manifest" }
 peregrinus-wire = { path = "../peregrinus-wire" }
-vaahana-x86-user = { git = "https://github.com/girivs82/vaahana.git", rev = "4eff604fb78a9a50453ff3ddc5f957687f2d563c", default-features = false, optional = true }
+vaahana-x86-user = { git = "https://github.com/girivs82/vaahana.git", rev = "31d6c3bc9d35cd40c407be88a6f2a36d1385f62d", default-features = false, features = ["win-rt"], optional = true }
 
 [dev-dependencies]
+aqueduct = { path = "../../aqueduct" }
+fresco-protocol = { path = "../../fresco-protocol" }
+sha2 = "0.10"
 tempfile = "3"

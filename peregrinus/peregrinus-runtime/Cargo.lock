@@ -9,6 +9,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "allocator-api2"
+version = "0.2.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
+
+[[package]]
 name = "anyhow"
 version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -104,6 +110,12 @@ checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
 dependencies = [
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "color_quant"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
 
 [[package]]
 name = "core_maths"
@@ -210,12 +222,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "foldhash"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
+
+[[package]]
 name = "font-types"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b3971f9a5ca983419cdc386941ba3b9e1feba01a0ab888adf78739feb2798492"
 dependencies = [
  "bytemuck",
+]
+
+[[package]]
+name = "fontdue"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e796cb6894e6418daacea84b28dd4f98d3b32c74d5bb452ba1ecfbf5ad8e84ca"
+dependencies = [
+ "hashbrown 0.15.5",
+ "ttf-parser",
 ]
 
 [[package]]
@@ -271,12 +299,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "gif"
+version = "0.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ae047235e33e2829703574b54fdec96bfbad892062d97fed2f76022287de61b"
+dependencies = [
+ "color_quant",
+ "weezl",
+]
+
+[[package]]
 name = "hash32"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b0c35f58762feb77d74ebe43bdbc3210f09be9fe6742234d573bacc26ed92b67"
 dependencies = [
  "byteorder",
+]
+
+[[package]]
+name = "hashbrown"
+version = "0.15.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
+dependencies = [
+ "allocator-api2",
+ "equivalent",
+ "foldhash",
 ]
 
 [[package]]
@@ -315,7 +364,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
- "hashbrown",
+ "hashbrown 0.17.2",
 ]
 
 [[package]]
@@ -443,11 +492,14 @@ dependencies = [
 name = "peregrinus-runtime"
 version = "0.1.0"
 dependencies = [
+ "aqueduct",
  "fresco-client",
+ "fresco-protocol",
  "libc",
  "peregrinus-bridge",
  "peregrinus-manifest",
  "peregrinus-wire",
+ "sha2",
  "tempfile",
  "vaahana-x86-user",
 ]
@@ -891,7 +943,7 @@ checksum = "aa04c955db05429d464c74d495c1ee677e1866e783a4c3747f9c0cef7756cabf"
 [[package]]
 name = "vaahana-codegen-arm64"
 version = "0.1.0"
-source = "git+https://github.com/girivs82/vaahana.git?rev=4eff604fb78a9a50453ff3ddc5f957687f2d563c#4eff604fb78a9a50453ff3ddc5f957687f2d563c"
+source = "git+https://github.com/girivs82/vaahana.git?rev=31d6c3bc9d35cd40c407be88a6f2a36d1385f62d#31d6c3bc9d35cd40c407be88a6f2a36d1385f62d"
 dependencies = [
  "anyhow",
  "iced-x86",
@@ -902,7 +954,7 @@ dependencies = [
 [[package]]
 name = "vaahana-core"
 version = "0.1.0"
-source = "git+https://github.com/girivs82/vaahana.git?rev=4eff604fb78a9a50453ff3ddc5f957687f2d563c#4eff604fb78a9a50453ff3ddc5f957687f2d563c"
+source = "git+https://github.com/girivs82/vaahana.git?rev=31d6c3bc9d35cd40c407be88a6f2a36d1385f62d#31d6c3bc9d35cd40c407be88a6f2a36d1385f62d"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -910,12 +962,12 @@ dependencies = [
 [[package]]
 name = "vaahana-hvf"
 version = "0.1.0"
-source = "git+https://github.com/girivs82/vaahana.git?rev=4eff604fb78a9a50453ff3ddc5f957687f2d563c#4eff604fb78a9a50453ff3ddc5f957687f2d563c"
+source = "git+https://github.com/girivs82/vaahana.git?rev=31d6c3bc9d35cd40c407be88a6f2a36d1385f62d#31d6c3bc9d35cd40c407be88a6f2a36d1385f62d"
 
 [[package]]
 name = "vaahana-x86"
 version = "0.1.0"
-source = "git+https://github.com/girivs82/vaahana.git?rev=4eff604fb78a9a50453ff3ddc5f957687f2d563c#4eff604fb78a9a50453ff3ddc5f957687f2d563c"
+source = "git+https://github.com/girivs82/vaahana.git?rev=31d6c3bc9d35cd40c407be88a6f2a36d1385f62d#31d6c3bc9d35cd40c407be88a6f2a36d1385f62d"
 dependencies = [
  "anyhow",
  "tracing",
@@ -926,14 +978,19 @@ dependencies = [
 [[package]]
 name = "vaahana-x86-user"
 version = "0.1.0"
-source = "git+https://github.com/girivs82/vaahana.git?rev=4eff604fb78a9a50453ff3ddc5f957687f2d563c#4eff604fb78a9a50453ff3ddc5f957687f2d563c"
+source = "git+https://github.com/girivs82/vaahana.git?rev=31d6c3bc9d35cd40c407be88a6f2a36d1385f62d#31d6c3bc9d35cd40c407be88a6f2a36d1385f62d"
 dependencies = [
  "anyhow",
  "cc",
+ "fontdue",
+ "gif",
  "libc",
+ "miniz_oxide",
  "object",
+ "sha2",
  "vaahana-codegen-arm64",
  "vaahana-x86",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -941,6 +998,12 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "weezl"
+version = "0.1.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "windows-link"
@@ -989,3 +1052,18 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zune-core"
+version = "0.4.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f423a2c17029964870cfaabb1f13dfab7d092a62a29a89264f4d36990ca414a"
+
+[[package]]
+name = "zune-jpeg"
+version = "0.4.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29ce2c8a9384ad323cf564b67da86e21d3cfdff87908bc1223ed5c99bc792713"
+dependencies = [
+ "zune-core",
+]

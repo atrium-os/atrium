@@ -34,18 +34,76 @@ fn read_bounded_manifest(path: &Path) -> Result<String, String> {
     String::from_utf8(buf).map_err(|_| format!("{}: manifest is not valid UTF-8", path.display()))
 }
 
+/// Validate a theme name against the strict Atrium theme allowlist.
+pub fn validate_theme_name(raw: &str) -> Option<&'static str> {
+    match raw {
+        "atrium-light" => Some("atrium-light"),
+        "atrium-dark" => Some("atrium-dark"),
+        _ => None,
+    }
+}
+
+/// Build environment overrides passed to `vaahana_x86_user::run_windows_pe`.
+pub fn build_windows_env(sock_path: Option<&Path>) -> Vec<(String, String)> {
+    let mut env = vec![(
+        "VAAHANA_FONT_DIR".to_owned(),
+        "/usr/share/fonts".to_owned(),
+    )];
+    let theme = std::env::var("PEREGRINUS_THEME")
+        .ok()
+        .and_then(|v| validate_theme_name(&v))
+        .or_else(|| {
+            std::env::var("ATRIUM_THEME")
+                .ok()
+                .and_then(|v| validate_theme_name(&v))
+        });
+    if let Some(t) = theme {
+        env.push(("VAAHANA_THEME".to_owned(), t.to_owned()));
+    }
+    if let Some(sock) = sock_path {
+        env.push((
+            "VAAHANA_FENESTRA_SOCK".to_owned(),
+            sock.to_string_lossy().into_owned(),
+        ));
+    }
+    env
+}
+
+#[cfg(feature = "vaahana-engine")]
+fn build_vaahana_env(target: Target, sock_path: Option<&Path>) -> Vec<(String, String)> {
+    match target {
+        Target::WindowsX86_64 => build_windows_env(sock_path),
+        Target::LinuxX86_64 => match sock_path {
+            Some(sock) => vec![(
+                "VAAHANA_FENESTRA_SOCK".to_owned(),
+                sock.to_string_lossy().into_owned(),
+            )],
+            None => Vec::new(),
+        },
+    }
+}
+
+#[cfg(feature = "vaahana-engine")]
+fn run_vaahana_target(
+    target: Target,
+    entry: &Path,
+    args: &[String],
+    env: &[(String, String)],
+) -> Result<i32, String> {
+    match target {
+        Target::LinuxX86_64 => vaahana_x86_user::run_linux_elf(entry, args, env)
+            .map_err(|e| format!("vaahana run_linux_elf: {e}")),
+        Target::WindowsX86_64 => vaahana_x86_user::run_windows_pe(entry, args, env)
+            .map_err(|e| format!("vaahana run_windows_pe: {e}")),
+    }
+}
+
 #[cfg(feature = "vaahana-engine")]
 fn run_vaahana_engine(
     manifest: &PeregrinusManifest,
     bundle_root: &Path,
     extra_args: &[String],
 ) -> Result<i32, String> {
-    if manifest.target != Target::LinuxX86_64 {
-        return Err(format!(
-            "vaahana-engine currently supports Target::LinuxX86_64 only, got {:?}",
-            manifest.target
-        ));
-    }
     manifest
         .validate()
         .map_err(|e| format!("invalid peregrinus.toml: {e}"))?;
@@ -76,8 +134,10 @@ fn run_vaahana_engine(
     }
 
     match manifest.mode {
-        Mode::Cli => vaahana_x86_user::run_linux_elf(&entry, &combined_args, &[])
-            .map_err(|e| format!("vaahana run_linux_elf: {e}")),
+        Mode::Cli => {
+            let env = build_vaahana_env(manifest.target, None);
+            run_vaahana_target(manifest.target, &entry, &combined_args, &env)
+        }
         Mode::Gui => {
             let fresco = fresco_client::Connection::connect_default()
                 .map_err(|e| format!("connect frescod: {e}"))?;
@@ -88,18 +148,16 @@ fn run_vaahana_engine(
                 title: manifest.entrypoint.clone(),
                 client_decorations: manifest.display.client_decorations,
                 hidpi_aware: manifest.display.hidpi_aware,
+                translate_hid_to_evdev: manifest.target == Target::WindowsX86_64,
             };
             let bridge =
                 bridge_server::FenestraBridgeServer::start(&overlay_base, fresco, tabula, config)?;
-            let env = vec![(
-                "VAAHANA_FENESTRA_SOCK".to_owned(),
-                bridge.sock_path().to_string_lossy().into_owned(),
-            )];
-            let run_res = vaahana_x86_user::run_linux_elf(&entry, &combined_args, &env);
+            let env = build_vaahana_env(manifest.target, Some(bridge.sock_path()));
+            let run_res = run_vaahana_target(manifest.target, &entry, &combined_args, &env);
             let finish_res = bridge.finish();
             match (run_res, finish_res) {
                 (Ok(code), Ok(_)) => Ok(code),
-                (Err(e), _) => Err(format!("vaahana run_linux_elf: {e}")),
+                (Err(e), _) => Err(e),
                 (Ok(_), Err(e)) => Err(format!("FEN1 bridge error: {e}")),
             }
         }
@@ -121,7 +179,10 @@ pub fn run_bundle_path(toml_path: &Path, extra_args: &[String]) -> Result<i32, S
         let engine_env = std::env::var("PEREGRINUS_ENGINE").ok();
         let force_mock = engine_env.as_deref() == Some("mock");
         let force_vaahana = engine_env.as_deref() == Some("vaahana");
-        if !force_mock && (manifest.target == Target::LinuxX86_64 || force_vaahana) {
+        if !force_mock
+            && (matches!(manifest.target, Target::LinuxX86_64 | Target::WindowsX86_64)
+                || force_vaahana)
+        {
             return run_vaahana_engine(&manifest, bundle_root, extra_args);
         }
     }

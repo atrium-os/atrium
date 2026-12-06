@@ -2,7 +2,7 @@
 //! (e.g. `vaahana-engine` with `VAAHANA_FENESTRA_SOCK`).
 
 use std::fs::{self, Permissions};
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 
 use fresco_client::Connection as FrescoConn;
 use peregrinus_bridge::{FrescoBridge, FrescoBridgeConfig, SliceGuestMemory, TabulaClient};
-use peregrinus_wire::{GuestMessage, WindowHeader};
+use peregrinus_wire::{
+    GuestMessage, WindowHeader, MAX_RECORD_BYTES, WINDOW_HEADER_LEN, WINDOW_MAGIC,
+};
 
 use crate::rootfs::{create_private_short_dir, PrivateDirGuard};
 
@@ -161,16 +163,65 @@ fn accept_until_stop(
     }
 }
 
-fn serve_listener(
-    listener: UnixListener,
+enum StreamPreamble {
+    Eof,
+    WindowHeader,
+    FirstMessage(GuestMessage),
+}
+
+fn read_preamble_or_first_message(stream: &mut UnixStream) -> Result<StreamPreamble, String> {
+    let mut first4 = [0u8; 4];
+    let mut got = 0usize;
+    while got < 4 {
+        match stream.read(&mut first4[got..]) {
+            Ok(0) => {
+                if got == 0 {
+                    return Ok(StreamPreamble::Eof);
+                }
+                return Err("truncated FEN1 stream header".to_string());
+            }
+            Ok(n) => got = got.saturating_add(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read FEN1 stream header: {e}")),
+        }
+    }
+
+    let first4_u32 = u32::from_le_bytes(first4);
+    if first4_u32 == WINDOW_MAGIC {
+        let mut hdr_buf = [0u8; WINDOW_HEADER_LEN];
+        hdr_buf[..4].copy_from_slice(&first4);
+        stream
+            .read_exact(&mut hdr_buf[4..])
+            .map_err(|e| format!("read FEN1 window header: {e}"))?;
+        let _hdr = WindowHeader::decode(&hdr_buf)
+            .map_err(|e| format!("read FEN1 window header: {e}"))?;
+        return Ok(StreamPreamble::WindowHeader);
+    }
+
+    let first_len =
+        usize::try_from(first4_u32).map_err(|_| "FEN1 record length overflow".to_string())?;
+    if first_len == 0 || first_len > MAX_RECORD_BYTES {
+        return Err(format!(
+            "invalid FEN1 first record length {first_len} (expected WINDOW_MAGIC or 1..={MAX_RECORD_BYTES})"
+        ));
+    }
+
+    let mut chained = io::Cursor::new(first4).chain(stream);
+    let msg = GuestMessage::read_from(&mut chained)
+        .map_err(|e| format!("read first FEN1 guest message: {e}"))?
+        .ok_or_else(|| "unexpected EOF in first FEN1 guest message".to_string())?;
+    Ok(StreamPreamble::FirstMessage(msg))
+}
+
+/// Serve a single connected FEN1 guest stream (either `WindowHeader`-prefixed
+/// or raw-record `BEGIN`-prefixed) until EOF or `stop_flag`.
+pub fn serve_stream(
+    mut stream: UnixStream,
     fresco: FrescoConn,
     tabula: Option<TabulaClient>,
     config: FrescoBridgeConfig,
-    stop_flag: Arc<AtomicBool>,
+    stop_flag: &AtomicBool,
 ) -> Result<u64, String> {
-    let Some(mut stream) = accept_until_stop(&listener, &stop_flag)? else {
-        return Ok(0);
-    };
     stream
         .set_nonblocking(false)
         .map_err(|e| format!("set blocking on FEN1 stream: {e}"))?;
@@ -182,15 +233,18 @@ fn serve_listener(
         .map_err(|e| format!("set write timeout on FEN1 stream: {e}"))?;
 
     loop {
-        match poll_readable(stream.as_raw_fd(), &stop_flag)? {
+        match poll_readable(stream.as_raw_fd(), stop_flag)? {
             PollState::Readable => break,
             PollState::Idle => continue,
             PollState::Stopped => return Ok(0),
         }
     }
 
-    let _hdr = WindowHeader::read_from(&mut stream)
-        .map_err(|e| format!("read FEN1 window header: {e}"))?;
+    let first_msg = match read_preamble_or_first_message(&mut stream)? {
+        StreamPreamble::Eof => return Ok(0),
+        StreamPreamble::WindowHeader => None,
+        StreamPreamble::FirstMessage(msg) => Some(msg),
+    };
 
     let mut writer = stream
         .try_clone()
@@ -202,12 +256,20 @@ fn serve_listener(
     let mem = SliceGuestMemory::default();
     let mut records = 0u64;
 
+    if let Some(msg) = first_msg {
+        records = records.saturating_add(1);
+        bridge
+            .handle_guest_message(msg, &mem, Some(&mut writer), Instant::now())
+            .map_err(|e| format!("handle FEN1 guest message: {e}"))?;
+        let _ = bridge.poll_fresco_events(&mut writer, Instant::now());
+    }
+
     loop {
         bridge
             .poll_fresco_events(&mut writer, Instant::now())
             .map_err(|e| format!("poll frescod events: {e}"))?;
 
-        match poll_readable(stream.as_raw_fd(), &stop_flag)? {
+        match poll_readable(stream.as_raw_fd(), stop_flag)? {
             PollState::Stopped => break,
             PollState::Idle => continue,
             PollState::Readable => {}
@@ -226,4 +288,17 @@ fn serve_listener(
     }
 
     Ok(records)
+}
+
+fn serve_listener(
+    listener: UnixListener,
+    fresco: FrescoConn,
+    tabula: Option<TabulaClient>,
+    config: FrescoBridgeConfig,
+    stop_flag: Arc<AtomicBool>,
+) -> Result<u64, String> {
+    let Some(stream) = accept_until_stop(&listener, &stop_flag)? else {
+        return Ok(0);
+    };
+    serve_stream(stream, fresco, tabula, config, &stop_flag)
 }
