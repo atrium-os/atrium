@@ -637,6 +637,8 @@ pub const MAX_CLEAR_RECTS: usize = 4096;
 pub const MAX_AS_BUILD_ENTRIES: usize = 256;
 /// Maximum geometries per acceleration structure build entry.
 pub const MAX_AS_BUILD_GEOMETRIES: usize = 4096;
+/// Maximum event IDs in one `WaitEvents` record.
+pub const MAX_WAIT_EVENTS: usize = 64;
 
 /// `VkDescriptorType::SAMPLER` (0).
 pub const DESCRIPTOR_TYPE_SAMPLER: u32 = 0;
@@ -1990,6 +1992,41 @@ impl FrameBuilder {
     {
         self.push(FrameOp::SetBlendConstants, &cmd.to_bytes())
     }
+
+    /// Encode and append a [`FrameOp::SetViewIndex`] record.
+    pub fn push_set_view_index(&mut self, view_index: u32)
+        -> Result<(), FrameDecodeError>
+    {
+        self.push(FrameOp::SetViewIndex, &view_index.to_le_bytes())
+    }
+
+    /// Encode and append a [`FrameOp::SetEvent`] record.
+    pub fn push_set_event(&mut self, cmd: SetEventCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        self.push(FrameOp::SetEvent, &cmd.to_bytes())
+    }
+
+    /// Encode and append a [`FrameOp::ResetEvent`] record.
+    pub fn push_reset_event(&mut self, cmd: ResetEventCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        self.push(FrameOp::ResetEvent, &cmd.to_bytes())
+    }
+
+    /// Encode and append a [`FrameOp::WaitEvents`] record.
+    /// Rejects empty or oversized event ID lists (`1..=MAX_WAIT_EVENTS`).
+    pub fn push_wait_events(&mut self, cmd: &WaitEventsCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        if cmd.event_ids.is_empty() || cmd.event_ids.len() > MAX_WAIT_EVENTS {
+            return Err(FrameDecodeError::InvalidLength {
+                offset: self.buf.len(),
+                length: u32::try_from(cmd.event_ids.len()).unwrap_or(u32::MAX),
+            });
+        }
+        self.push(FrameOp::WaitEvents, &cmd.to_bytes())
+    }
 }
 
 #[inline]
@@ -3045,6 +3082,194 @@ impl SetBlendConstantsCmd {
                 read_f32_le(body, 12, OP)?,
             ],
         })
+    }
+}
+
+/// Body of [`FrameOp::SetViewIndex`] — sets active multiview index.
+/// 4 bytes little-endian: `{ view_index u32 }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetViewIndexCmd {
+    /// Active multiview layer index.
+    pub view_index: u32,
+}
+
+impl SetViewIndexCmd {
+    /// Serialised body length in bytes.
+    pub const SIZE: usize = 4;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        self.view_index.to_le_bytes()
+    }
+
+    /// Decode from a 4-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        const OP: &str = "SetViewIndex";
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: OP, expected: Self::SIZE, got: body.len(),
+            });
+        }
+        Ok(Self {
+            view_index: read_u32_le(body, 0, OP)?,
+        })
+    }
+}
+
+impl From<u32> for SetViewIndexCmd {
+    fn from(view_index: u32) -> Self {
+        Self { view_index }
+    }
+}
+
+fn encode_event_stage(event_id: u32, stage_mask: u64) -> [u8; 12] {
+    let mut b = [0u8; 12];
+    b[0..4].copy_from_slice(&event_id.to_le_bytes());
+    b[4..12].copy_from_slice(&stage_mask.to_le_bytes());
+    b
+}
+
+fn decode_event_stage(body: &[u8], op: &'static str) -> Result<(u32, u64), FrameBodyError> {
+    if body.len() != 12 {
+        return Err(FrameBodyError::WrongLength {
+            op, expected: 12, got: body.len(),
+        });
+    }
+    Ok((read_u32_le(body, 0, op)?, read_u64_le(body, 4, op)?))
+}
+
+/// Body of [`FrameOp::SetEvent`] — mirrors `vkCmdSetEvent` / `vkCmdSetEvent2`.
+/// 12 bytes little-endian: `{ event_id u32, stage_mask u64 }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetEventCmd {
+    /// GPU event identifier.
+    pub event_id: u32,
+    /// Pipeline stage mask (`VkPipelineStageFlags2`).
+    pub stage_mask: u64,
+}
+
+impl SetEventCmd {
+    /// Serialised body length in bytes.
+    pub const SIZE: usize = 12;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        encode_event_stage(self.event_id, self.stage_mask)
+    }
+
+    /// Decode from a 12-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        let (event_id, stage_mask) = decode_event_stage(body, "SetEvent")?;
+        Ok(Self { event_id, stage_mask })
+    }
+}
+
+/// Body of [`FrameOp::ResetEvent`] — mirrors `vkCmdResetEvent` / `vkCmdResetEvent2`.
+/// 12 bytes little-endian: `{ event_id u32, stage_mask u64 }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResetEventCmd {
+    /// GPU event identifier.
+    pub event_id: u32,
+    /// Pipeline stage mask (`VkPipelineStageFlags2`).
+    pub stage_mask: u64,
+}
+
+impl ResetEventCmd {
+    /// Serialised body length in bytes.
+    pub const SIZE: usize = 12;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        encode_event_stage(self.event_id, self.stage_mask)
+    }
+
+    /// Decode from a 12-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        let (event_id, stage_mask) = decode_event_stage(body, "ResetEvent")?;
+        Ok(Self { event_id, stage_mask })
+    }
+}
+
+/// Body of [`FrameOp::WaitEvents`] — mirrors `vkCmdWaitEvents` / `vkCmdWaitEvents2`.
+/// Header (20 bytes): `{ event_count u32, src_stage_mask u64, dst_stage_mask u64 }`,
+/// followed by `event_count` × `u32` event IDs (`1..=MAX_WAIT_EVENTS`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitEventsCmd {
+    /// Source pipeline stage mask (`VkPipelineStageFlags2`).
+    pub src_stage_mask: u64,
+    /// Destination pipeline stage mask (`VkPipelineStageFlags2`).
+    pub dst_stage_mask: u64,
+    /// GPU event identifiers to wait on (`1..=MAX_WAIT_EVENTS`).
+    pub event_ids: Vec<u32>,
+}
+
+impl WaitEventsCmd {
+    /// Fixed header size in bytes.
+    pub const HEADER_SIZE: usize = 20;
+
+    /// Encode to wire bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let count = u32::try_from(self.event_ids.len()).unwrap_or(u32::MAX);
+        let mut b = Vec::with_capacity(
+            Self::HEADER_SIZE.saturating_add(self.event_ids.len().saturating_mul(4)),
+        );
+        b.extend_from_slice(&count.to_le_bytes());
+        b.extend_from_slice(&self.src_stage_mask.to_le_bytes());
+        b.extend_from_slice(&self.dst_stage_mask.to_le_bytes());
+        for &event_id in &self.event_ids {
+            b.extend_from_slice(&event_id.to_le_bytes());
+        }
+        b
+    }
+
+    /// Decode from wire bytes with strict length and bounded event count (`1..=MAX_WAIT_EVENTS`).
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        const OP: &str = "WaitEvents";
+        if body.len() < Self::HEADER_SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: OP, expected: Self::HEADER_SIZE, got: body.len(),
+            });
+        }
+        let count_u32      = read_u32_le(body,  0, OP)?;
+        let src_stage_mask = read_u64_le(body,  4, OP)?;
+        let dst_stage_mask = read_u64_le(body, 12, OP)?;
+        let count = usize::try_from(count_u32).map_err(|_| FrameBodyError::CountTooLarge {
+            op: OP, count: usize::MAX, max: MAX_WAIT_EVENTS,
+        })?;
+        if count == 0 {
+            return Err(FrameBodyError::CountZero { op: OP });
+        }
+        if count > MAX_WAIT_EVENTS {
+            return Err(FrameBodyError::CountTooLarge {
+                op: OP, count, max: MAX_WAIT_EVENTS,
+            });
+        }
+        let ids_bytes = count
+            .checked_mul(4)
+            .ok_or(FrameBodyError::CountTooLarge {
+                op: OP, count, max: MAX_WAIT_EVENTS,
+            })?;
+        let expected = Self::HEADER_SIZE
+            .checked_add(ids_bytes)
+            .ok_or(FrameBodyError::CountTooLarge {
+                op: OP, count, max: MAX_WAIT_EVENTS,
+            })?;
+        if body.len() != expected {
+            return Err(FrameBodyError::WrongLength {
+                op: OP, expected, got: body.len(),
+            });
+        }
+        let mut event_ids = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = i
+                .checked_mul(4)
+                .and_then(|n| Self::HEADER_SIZE.checked_add(n))
+                .ok_or(FrameBodyError::WrongLength {
+                    op: OP, expected, got: body.len(),
+                })?;
+            event_ids.push(read_u32_le(body, off, OP)?);
+        }
+        Ok(Self { src_stage_mask, dst_stage_mask, event_ids })
     }
 }
 

@@ -166,7 +166,7 @@ fn verify_and_optimize_msaa_image_load_sample() {
         Node::Inst(Inst { result: Some(xy), op: Op::Construct(vec![c1, c0]) }),
         Node::Inst(Inst {
             result: Some(tex),
-            op: Op::ImageLoad { image: (0, 1), coord: xy, lod: None, sample: Some(c2) },
+            op: Op::ImageLoad { image: (0, 1), coord: xy, lod: None, sample: Some(c2), dim: ImageDim::Dim2D },
         }),
         Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 0 }, c0, tex) }),
         Node::Inst(Inst { result: None, op: Op::Return }),
@@ -267,7 +267,7 @@ fn verify_rejects_invalid_i64_f16_and_msaa_forms() {
             Node::Inst(Inst { result: Some(xy), op: Op::Construct(vec![z, z]) }),
             Node::Inst(Inst {
                 result: Some(out),
-                op: Op::ImageLoad { image: (0, 1), coord: xy, lod: Some(z), sample: Some(z) },
+                op: Op::ImageLoad { image: (0, 1), coord: xy, lod: Some(z), sample: Some(z), dim: ImageDim::Dim2D },
             }),
             Node::Inst(Inst { result: None, op: Op::Return }),
         ];
@@ -286,7 +286,7 @@ fn verify_rejects_invalid_i64_f16_and_msaa_forms() {
             Node::Inst(Inst { result: Some(xy), op: Op::Construct(vec![z, z]) }),
             Node::Inst(Inst {
                 result: Some(out),
-                op: Op::ImageLoad { image: (0, 1), coord: xy, lod: None, sample: Some(sf) },
+                op: Op::ImageLoad { image: (0, 1), coord: xy, lod: None, sample: Some(sf), dim: ImageDim::Dim2D },
             }),
             Node::Inst(Inst { result: None, op: Op::Return }),
         ];

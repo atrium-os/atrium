@@ -487,7 +487,7 @@ fn excessive_descriptor_counts_rejected() {
         let v = f.new_value(Ty::V(Scalar::F32, 4));
         f.body.push(Node::Inst(Inst {
             result: Some(v),
-            op: Op::ImageLoad { image: (0, b), coord, lod: None, sample: None },
+            op: Op::ImageLoad { image: (0, b), coord, lod: None, sample: None, dim: ImageDim::Dim2D },
         }));
     }
     f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));

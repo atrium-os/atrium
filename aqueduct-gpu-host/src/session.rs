@@ -26,6 +26,22 @@ const MAX_CHECKED_RESOURCES: usize = 1024;
 const MAX_QUERY_POOLS_PER_SESSION: usize = 64;
 const MAX_QUERIES_PER_SESSION: u64 = 8192;
 
+fn validate_frame_caps(caps: u64, command_buf: &[u8]) -> Result<(), String> {
+    if (caps & HandshakeResponse::CAPS_MULTIVIEW_SUBPASS) != 0 {
+        return Ok(());
+    }
+    let mut decoder = aqueduct_gpu::frame::FrameDecoder::new(command_buf);
+    while let Ok(Some((op, _body))) = decoder.next() {
+        if matches!(
+            op,
+            FrameOp::SetViewIndex | FrameOp::SetEvent | FrameOp::ResetEvent | FrameOp::WaitEvents
+        ) {
+            return Err(format!("FrameOp::{op:?} requires CAPS_MULTIVIEW_SUBPASS"));
+        }
+    }
+    Ok(())
+}
+
 /// One connection's worth of state. Constructed by the listener when
 /// a guest connects.
 pub struct Session {
@@ -334,6 +350,12 @@ impl Session {
                         req.samples != 4 || (caps & HandshakeResponse::CAPS_MSAA_4X != 0),
                         "4x MSAA image requires CAPS_MSAA_4X"
                     );
+                    if let Ok(fmt) = aqueduct_gpu::payloads::WireImageFormat::try_from(req.format) {
+                        ensure!(
+                            !fmt.is_bc() || (caps & HandshakeResponse::CAPS_BC_FORMATS != 0),
+                            "BC compressed image format requires CAPS_BC_FORMATS"
+                        );
+                    }
                     let footprint = crate::tier3_rdna4::direct_wave_a::compute_image_footprint(&req)
                         .map_err(anyhow::Error::msg)?;
                     let end = req
@@ -457,6 +479,8 @@ impl Session {
                 ensure!(self.table.fence_signalled(req.fence_id).is_some(), "fence not in session");
                 ensure!(req.timeline > self.last_timeline, "non-monotonic submit");
                 ensure!(req.command_buf.len() <= self.backend.max_frame_bytes() as usize, "frame exceeds executor limit");
+                validate_frame_caps(self.backend.caps(), &req.command_buf)
+                    .map_err(anyhow::Error::msg)?;
                 ensure!(self.backend.submit_frame_checked(req.fence_id, req.timeline, &req.command_buf)
                     .map_err(anyhow::Error::msg)?, "device fence did not complete");
                 self.last_timeline = req.timeline;
@@ -959,6 +983,7 @@ impl Session {
                 allow_msaa_4x: caps & HandshakeResponse::CAPS_MSAA_4X != 0,
                 allow_i8_i16_dot: caps & HandshakeResponse::CAPS_SHADER_I8_I16_DOT != 0,
                 allow_terminate_invocation: caps & HandshakeResponse::CAPS_FULL_GRAPHICS != 0,
+                allow_multiview_subpass: caps & HandshakeResponse::CAPS_MULTIVIEW_SUBPASS != 0,
             };
             if let Err(e) = crate::shader_validator::validate_spirv_with_options(
                 &req.bytecode,
@@ -1221,6 +1246,10 @@ impl Session {
 
     fn handle_submit_frame(&mut self, m: Message) -> Result<()> {
         let req: SubmitFramePayload = postcard::from_bytes(&m.payload)?;
+        if let Err(why) = validate_frame_caps(self.backend.caps(), &req.command_buf) {
+            self.send_validation_err(OP_GPU_SUBMIT_FRAME, Some(req.fence_id), &why)?;
+            return Ok(());
+        }
         if req.timeline <= self.last_timeline && self.last_timeline > 0 {
             log::warn!("non-monotonic timeline: {} <= {}",
                        req.timeline, self.last_timeline);
@@ -2111,5 +2140,47 @@ mod tests {
 
         drop(c2);
         join2.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn wave9_event_and_view_index_require_caps_multiview_subpass() {
+        use aqueduct_gpu::frame::{FrameBuilder, ResetEventCmd, SetEventCmd, WaitEventsCmd};
+        for op_name in ["SetViewIndex", "SetEvent", "ResetEvent", "WaitEvents"] {
+            let mut fb = FrameBuilder::new(4096);
+            match op_name {
+                "SetViewIndex" => fb.push_set_view_index(1).unwrap(),
+                "SetEvent" => fb
+                    .push_set_event(SetEventCmd {
+                        event_id: 1,
+                        stage_mask: 1,
+                    })
+                    .unwrap(),
+                "ResetEvent" => fb
+                    .push_reset_event(ResetEventCmd {
+                        event_id: 1,
+                        stage_mask: 1,
+                    })
+                    .unwrap(),
+                "WaitEvents" => fb
+                    .push_wait_events(&WaitEventsCmd {
+                        src_stage_mask: 1,
+                        dst_stage_mask: 1,
+                        event_ids: vec![1],
+                    })
+                    .unwrap(),
+                _ => unreachable!(),
+            }
+            let err = super::validate_frame_caps(
+                HandshakeResponse::CAPS_CHECKED_COMPUTE | HandshakeResponse::CAPS_FULL_GRAPHICS,
+                fb.as_bytes(),
+            )
+            .expect_err("must reject multiview/event ops without CAPS_MULTIVIEW_SUBPASS");
+            assert!(err.contains("CAPS_MULTIVIEW_SUBPASS"), "{op_name}: {err}");
+            assert!(super::validate_frame_caps(
+                HandshakeResponse::CAPS_MULTIVIEW_SUBPASS,
+                fb.as_bytes()
+            )
+            .is_ok());
+        }
     }
 }

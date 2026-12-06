@@ -130,6 +130,7 @@ impl<'a> U<'a> {
                                 | Builtin::BaseVertex
                                 | Builtin::BaseInstance
                                 | Builtin::DrawIndex
+                                | Builtin::ViewIndex
                                 | Builtin::LaunchSize
                         ),
                         Op::Atomic(..)

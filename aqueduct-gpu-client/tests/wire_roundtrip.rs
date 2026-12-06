@@ -700,3 +700,107 @@ fn wave8a_caps_roundtrip() {
 
     host_thread.join().unwrap();
 }
+
+#[test]
+fn wave9a_caps_formats_and_frame_ops_roundtrip() {
+    use aqueduct_gpu::{
+        FrameDecoder, FrameOp, ResetEventCmd, SetEventCmd, SetViewIndexCmd, WaitEventsCmd,
+    };
+    use aqueduct_gpu_client::payloads::WireImageFormat;
+
+    let (mut client, mut host) = paired();
+    assert!(!client.bc_formats());
+    assert!(!client.multiview_subpass());
+
+    let host_thread = thread::spawn(move || {
+        let _ = host.recv_message().unwrap();
+        host_reply(&mut host, OP_GPU_HANDSHAKE, &HandshakeResponse {
+            protocol_version: PROTOCOL_VERSION,
+            backend: BackendId::new(GpuVendor::Amd, 0x1201),
+            caps: HandshakeResponse::CAPS_BC_FORMATS
+                | HandshakeResponse::CAPS_MULTIVIEW_SUBPASS,
+            max_frame_bytes: 1 << 20,
+            max_fences_inflight: 16,
+        });
+
+        let req_img = host.recv_message().unwrap();
+        assert_eq!(req_img.op, OP_GPU_IMAGE_CREATE);
+        let p_img: ImageCreatePayload = postcard::from_bytes(&req_img.payload).unwrap();
+        assert_eq!(p_img.format, WireImageFormat::Bc7Srgb.to_u32());
+        assert!(p_img.validate().is_ok());
+
+        let req_fence = host.recv_message().unwrap();
+        assert_eq!(req_fence.op, OP_GPU_FENCE_CREATE);
+
+        let req_frame = host.recv_message().unwrap();
+        assert_eq!(req_frame.op, OP_GPU_SUBMIT_FRAME);
+        let frame_payload: SubmitFramePayload = postcard::from_bytes(&req_frame.payload).unwrap();
+        assert_eq!(frame_payload.timeline, 42);
+        let mut dec = FrameDecoder::new(&frame_payload.command_buf);
+
+        let (op, body) = dec.next().unwrap().unwrap();
+        assert_eq!(op, FrameOp::SetEvent);
+        assert_eq!(
+            SetEventCmd::from_bytes(body).unwrap(),
+            SetEventCmd { event_id: 11, stage_mask: 0x80 }
+        );
+
+        let (op, body) = dec.next().unwrap().unwrap();
+        assert_eq!(op, FrameOp::WaitEvents);
+        assert_eq!(
+            WaitEventsCmd::from_bytes(body).unwrap(),
+            WaitEventsCmd { src_stage_mask: 0x80, dst_stage_mask: 0x200, event_ids: vec![11, 12] }
+        );
+
+        let (op, body) = dec.next().unwrap().unwrap();
+        assert_eq!(op, FrameOp::SetViewIndex);
+        assert_eq!(
+            SetViewIndexCmd::from_bytes(body).unwrap(),
+            SetViewIndexCmd { view_index: 2 }
+        );
+
+        let (op, body) = dec.next().unwrap().unwrap();
+        assert_eq!(op, FrameOp::ResetEvent);
+        assert_eq!(
+            ResetEventCmd::from_bytes(body).unwrap(),
+            ResetEventCmd { event_id: 11, stage_mask: 0x40 }
+        );
+
+        assert!(dec.next().unwrap().is_none());
+        host
+    });
+
+    client.handshake(ClientKind::VulkanIcd).unwrap();
+    assert!(client.bc_formats());
+    assert!(client.multiview_subpass());
+    assert!(!client.extended_cmds());
+
+    let backing = ResourceId::new(IdNamespace::IcdRuntime, 0x20);
+    let _img = client.create_image(ImageCreatePayload {
+        image_id: ResourceId(0),
+        backing_region: backing,
+        region_offset: 0,
+        format: WireImageFormat::Bc7Srgb.to_u32(),
+        width: 128,
+        height: 128,
+        depth: 1,
+        mip_levels: 8,
+        array_layers: 1,
+        usage: 0x04,
+        samples: 1,
+    }).unwrap();
+
+    let fence = client.create_fence().unwrap();
+    let mut fb = client.frame_builder();
+    fb.push_set_event(SetEventCmd { event_id: 11, stage_mask: 0x80 }).unwrap();
+    fb.push_wait_events(&WaitEventsCmd {
+        src_stage_mask: 0x80,
+        dst_stage_mask: 0x200,
+        event_ids: vec![11, 12],
+    }).unwrap();
+    fb.push_set_view_index(2).unwrap();
+    fb.push_reset_event(ResetEventCmd { event_id: 11, stage_mask: 0x40 }).unwrap();
+    client.submit_frame(fence, fb, 42).unwrap();
+
+    host_thread.join().unwrap();
+}

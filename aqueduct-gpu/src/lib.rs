@@ -72,6 +72,7 @@ pub use frame::{
     DispatchBaseCmd, ImageSubresourceRangeWire, ClearColorImageCmd,
     ClearDepthStencilImageCmd, UpdateBufferCmd, SetBlendConstantsCmd,
     MAX_CLEAR_RANGES, MAX_UPDATE_BUFFER_BYTES,
+    SetViewIndexCmd, SetEventCmd, ResetEventCmd, WaitEventsCmd, MAX_WAIT_EVENTS,
     BuildAsGeometry, BuildAsRangeInfo, BuildAsEntry, BuildAccelerationStructuresCmd,
     StridedDeviceAddressRegion, TraceRaysCmd,
     DESCRIPTOR_TYPE_SAMPLER, DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,

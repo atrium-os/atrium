@@ -344,6 +344,9 @@ pub enum FrameOp {
     /// Set dynamic blend constants (`vkCmdSetBlendConstants`).
     /// Body: four f32s `[R, G, B, A]` (16 bytes).
     SetBlendConstants          = 0x0088,
+    /// Set active multiview index for subsequent draws.
+    /// Body: `view_index: u32` (4 bytes).
+    SetViewIndex               = 0x0089,
 
     /// Non-indexed draw.
     Draw            = 0x0040,
@@ -396,6 +399,16 @@ pub enum FrameOp {
 
     /// Pipeline-barrier between stages and resources.
     PipelineBarrier = 0x0070,
+    /// Signal a GPU event (`vkCmdSetEvent`).
+    /// Body: `event_id: u32`, `stage_mask: u64` (12 bytes).
+    SetEvent        = 0x0078,
+    /// Reset a GPU event (`vkCmdResetEvent`).
+    /// Body: `event_id: u32`, `stage_mask: u64` (12 bytes).
+    ResetEvent      = 0x0079,
+    /// Wait for one or more GPU events (`vkCmdWaitEvents`).
+    /// Body: `event_count: u32`, `src_stage_mask: u64`, `dst_stage_mask: u64`,
+    /// followed by `event_count` × `u32` event IDs (bounded by `MAX_WAIT_EVENTS`).
+    WaitEvents      = 0x007A,
 
     /// Split the frame for host work on the same queue: the host ends and
     /// submits the commands so far, runs its registered split callback with
@@ -457,6 +470,7 @@ impl FrameOp {
             0x0086 => FrameOp::SetDepthBias,
             0x0087 => FrameOp::SetPrimitiveRestartEnable,
             0x0088 => FrameOp::SetBlendConstants,
+            0x0089 => FrameOp::SetViewIndex,
             0x0040 => FrameOp::Draw,
             0x0041 => FrameOp::DrawIndexed,
             0x0042 => FrameOp::DrawIndirect,
@@ -478,6 +492,9 @@ impl FrameOp {
             0x0069 => FrameOp::ClearDepthStencilImage,
             0x006A => FrameOp::UpdateBuffer,
             0x0070 => FrameOp::PipelineBarrier,
+            0x0078 => FrameOp::SetEvent,
+            0x0079 => FrameOp::ResetEvent,
+            0x007A => FrameOp::WaitEvents,
             0x0090 => FrameOp::HostSplit,
             0x00A0 => FrameOp::BuildAccelerationStructures,
             0x00A1 => FrameOp::TraceRays,
@@ -490,6 +507,78 @@ impl FrameOp {
         })
     }
 
+    /// All `FrameOp` variants in the wire dictionary.
+    pub const ALL: &'static [Self] = &[
+        FrameOp::BeginRenderPass,
+        FrameOp::EndRenderPass,
+        FrameOp::BindDepthAttachment,
+        FrameOp::BindColorAttachments,
+        FrameOp::BindPipeline,
+        FrameOp::BindDescriptors,
+        FrameOp::BindVertexBuf,
+        FrameOp::BindIndexBuf,
+        FrameOp::BindDescriptorArray,
+        FrameOp::SetViewport,
+        FrameOp::SetScissor,
+        FrameOp::PushConstants,
+        FrameOp::SetCullMode,
+        FrameOp::SetFrontFace,
+        FrameOp::SetDepthTestEnable,
+        FrameOp::SetDepthWriteEnable,
+        FrameOp::SetDepthCompareOp,
+        FrameOp::SetPrimitiveTopology,
+        FrameOp::SetRasterizerDiscardEnable,
+        FrameOp::SetDepthBoundsTestEnable,
+        FrameOp::SetDepthBounds,
+        FrameOp::SetStencilTestEnable,
+        FrameOp::SetStencilOp,
+        FrameOp::SetStencilCompareMask,
+        FrameOp::SetStencilWriteMask,
+        FrameOp::SetStencilReference,
+        FrameOp::SetDepthBiasEnable,
+        FrameOp::SetDepthBias,
+        FrameOp::SetPrimitiveRestartEnable,
+        FrameOp::SetBlendConstants,
+        FrameOp::SetViewIndex,
+        FrameOp::Draw,
+        FrameOp::DrawIndexed,
+        FrameOp::DrawIndirect,
+        FrameOp::DrawIndexedIndirect,
+        FrameOp::DrawIndirectCount,
+        FrameOp::DrawIndexedIndirectCount,
+        FrameOp::Dispatch,
+        FrameOp::DispatchIndirect,
+        FrameOp::DispatchBase,
+        FrameOp::CopyBufToImg,
+        FrameOp::CopyImgToBuf,
+        FrameOp::Blit,
+        FrameOp::FillBuffer,
+        FrameOp::CopyBuffer,
+        FrameOp::CopyImage,
+        FrameOp::ClearAttachments,
+        FrameOp::ResolveImage,
+        FrameOp::ClearColorImage,
+        FrameOp::ClearDepthStencilImage,
+        FrameOp::UpdateBuffer,
+        FrameOp::PipelineBarrier,
+        FrameOp::SetEvent,
+        FrameOp::ResetEvent,
+        FrameOp::WaitEvents,
+        FrameOp::HostSplit,
+        FrameOp::BuildAccelerationStructures,
+        FrameOp::TraceRays,
+        FrameOp::ResetQueryPool,
+        FrameOp::WriteTimestamp,
+        FrameOp::BeginQuery,
+        FrameOp::EndQuery,
+        FrameOp::CopyQueryPoolResults,
+    ];
+
+    /// Return the slice of all `FrameOp` variants.
+    pub const fn all() -> &'static [Self] {
+        Self::ALL
+    }
+
     /// The u16 wire encoding of this op.
     pub const fn as_u16(self) -> u16 {
         self as u16
@@ -498,6 +587,82 @@ impl FrameOp {
     /// Whether this op is valid inside a frame command stream.
     pub const fn valid_for_frame(self) -> bool {
         true
+    }
+
+    /// Whether this op is permitted while a render pass is active (Vulkan
+    /// `Inside` or `Both` render pass scope).
+    ///
+    /// Note: `PipelineBarrier` and `WaitEvents` are permitted both inside and
+    /// outside render passes (consistent with `vkCmdPipelineBarrier` and
+    /// `vkCmdWaitEvents`), whereas `SetEvent` and `ResetEvent` are only valid
+    /// outside render passes. `SetViewIndex` is for render pass / draw updates.
+    pub const fn is_valid_in_render_pass(self) -> bool {
+        match self {
+            FrameOp::BeginRenderPass
+            | FrameOp::Dispatch
+            | FrameOp::DispatchIndirect
+            | FrameOp::DispatchBase
+            | FrameOp::CopyBufToImg
+            | FrameOp::CopyImgToBuf
+            | FrameOp::Blit
+            | FrameOp::FillBuffer
+            | FrameOp::CopyBuffer
+            | FrameOp::CopyImage
+            | FrameOp::ResolveImage
+            | FrameOp::ClearColorImage
+            | FrameOp::ClearDepthStencilImage
+            | FrameOp::UpdateBuffer
+            | FrameOp::SetEvent
+            | FrameOp::ResetEvent
+            | FrameOp::HostSplit
+            | FrameOp::BuildAccelerationStructures
+            | FrameOp::TraceRays
+            | FrameOp::ResetQueryPool
+            | FrameOp::CopyQueryPoolResults => false,
+
+            FrameOp::EndRenderPass
+            | FrameOp::BindDepthAttachment
+            | FrameOp::BindColorAttachments
+            | FrameOp::BindPipeline
+            | FrameOp::BindDescriptors
+            | FrameOp::BindVertexBuf
+            | FrameOp::BindIndexBuf
+            | FrameOp::BindDescriptorArray
+            | FrameOp::SetViewport
+            | FrameOp::SetScissor
+            | FrameOp::PushConstants
+            | FrameOp::SetCullMode
+            | FrameOp::SetFrontFace
+            | FrameOp::SetDepthTestEnable
+            | FrameOp::SetDepthWriteEnable
+            | FrameOp::SetDepthCompareOp
+            | FrameOp::SetPrimitiveTopology
+            | FrameOp::SetRasterizerDiscardEnable
+            | FrameOp::SetDepthBoundsTestEnable
+            | FrameOp::SetDepthBounds
+            | FrameOp::SetStencilTestEnable
+            | FrameOp::SetStencilOp
+            | FrameOp::SetStencilCompareMask
+            | FrameOp::SetStencilWriteMask
+            | FrameOp::SetStencilReference
+            | FrameOp::SetDepthBiasEnable
+            | FrameOp::SetDepthBias
+            | FrameOp::SetPrimitiveRestartEnable
+            | FrameOp::SetBlendConstants
+            | FrameOp::SetViewIndex
+            | FrameOp::Draw
+            | FrameOp::DrawIndexed
+            | FrameOp::DrawIndirect
+            | FrameOp::DrawIndexedIndirect
+            | FrameOp::DrawIndirectCount
+            | FrameOp::DrawIndexedIndirectCount
+            | FrameOp::ClearAttachments
+            | FrameOp::PipelineBarrier
+            | FrameOp::WaitEvents
+            | FrameOp::WriteTimestamp
+            | FrameOp::BeginQuery
+            | FrameOp::EndQuery => true,
+        }
     }
 }
 
@@ -521,48 +686,21 @@ mod tests {
 
     #[test]
     fn frame_op_roundtrip() {
-        for op in [
-            FrameOp::BeginRenderPass, FrameOp::EndRenderPass,
-            FrameOp::BindDepthAttachment,
-            FrameOp::BindColorAttachments,
-            FrameOp::BindPipeline, FrameOp::BindDescriptors,
-            FrameOp::BindVertexBuf, FrameOp::BindIndexBuf,
-            FrameOp::BindDescriptorArray,
-            FrameOp::SetViewport, FrameOp::SetScissor,
-            FrameOp::PushConstants,
-            FrameOp::SetCullMode, FrameOp::SetFrontFace,
-            FrameOp::SetDepthTestEnable, FrameOp::SetDepthWriteEnable,
-            FrameOp::SetDepthCompareOp, FrameOp::SetPrimitiveTopology,
-            FrameOp::SetRasterizerDiscardEnable,
-            FrameOp::SetDepthBoundsTestEnable, FrameOp::SetDepthBounds,
-            FrameOp::SetStencilTestEnable, FrameOp::SetStencilOp,
-            FrameOp::SetStencilCompareMask, FrameOp::SetStencilWriteMask,
-            FrameOp::SetStencilReference,
-            FrameOp::SetDepthBiasEnable, FrameOp::SetDepthBias,
-            FrameOp::SetPrimitiveRestartEnable, FrameOp::SetBlendConstants,
-            FrameOp::Draw, FrameOp::DrawIndexed, FrameOp::DrawIndirect,
-            FrameOp::DrawIndexedIndirect, FrameOp::DrawIndirectCount,
-            FrameOp::DrawIndexedIndirectCount,
-            FrameOp::Dispatch, FrameOp::DispatchIndirect, FrameOp::DispatchBase,
-            FrameOp::CopyBufToImg, FrameOp::CopyImgToBuf, FrameOp::Blit,
-            FrameOp::FillBuffer, FrameOp::CopyBuffer, FrameOp::CopyImage,
-            FrameOp::ClearAttachments, FrameOp::ResolveImage,
-            FrameOp::ClearColorImage, FrameOp::ClearDepthStencilImage,
-            FrameOp::UpdateBuffer,
-            FrameOp::PipelineBarrier,
-            FrameOp::HostSplit,
-            FrameOp::BuildAccelerationStructures,
-            FrameOp::TraceRays,
-            FrameOp::ResetQueryPool,
-            FrameOp::WriteTimestamp,
-            FrameOp::BeginQuery,
-            FrameOp::EndQuery,
-            FrameOp::CopyQueryPoolResults,
-        ] {
+        let mut seen = std::collections::HashSet::new();
+        for &op in FrameOp::all() {
+            assert!(seen.insert(op.as_u16()), "duplicate FrameOp wire code {:#06x}", op.as_u16());
             assert_eq!(FrameOp::from_u16(op.as_u16()), Some(op));
             assert_eq!(FrameOp::try_from(u16::from(op)), Ok(op));
             assert!(op.valid_for_frame());
         }
+        assert!(FrameOp::SetViewIndex.is_valid_in_render_pass());
+        assert!(!FrameOp::SetEvent.is_valid_in_render_pass());
+        assert!(!FrameOp::ResetEvent.is_valid_in_render_pass());
+        assert!(FrameOp::WaitEvents.is_valid_in_render_pass());
+        assert_eq!(
+            FrameOp::WaitEvents.is_valid_in_render_pass(),
+            FrameOp::PipelineBarrier.is_valid_in_render_pass()
+        );
     }
 
     #[test]

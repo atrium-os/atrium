@@ -1293,3 +1293,435 @@ fn wave8a_hostile_truncated_oversized_unaligned_and_nonfinite_decode() {
         Err(FrameDecodeError::InvalidLength { length: 65_540, .. })
     ));
 }
+
+#[test]
+fn wave9a_capability_bits_and_image_formats_roundtrip() {
+    use std::collections::HashSet;
+
+    assert_eq!(HandshakeResponse::CAPS_BC_FORMATS, 1 << 24);
+    assert_eq!(HandshakeResponse::CAPS_MULTIVIEW_SUBPASS, 1 << 25);
+
+    let hs = HandshakeResponse {
+        protocol_version: 1,
+        backend: BackendId::new(GpuVendor::Amd, 0x1201),
+        caps: HandshakeResponse::CAPS_BC_FORMATS
+            | HandshakeResponse::CAPS_MULTIVIEW_SUBPASS,
+        max_frame_bytes: 1 << 20,
+        max_fences_inflight: 32,
+    };
+    let hs_back: HandshakeResponse = roundtrip(&hs);
+    assert_eq!(hs_back.caps, hs.caps);
+
+    let bc_formats = [
+        WireImageFormat::Bc1RgbUnorm,
+        WireImageFormat::Bc1RgbSrgb,
+        WireImageFormat::Bc1RgbaUnorm,
+        WireImageFormat::Bc1RgbaSrgb,
+        WireImageFormat::Bc2Unorm,
+        WireImageFormat::Bc2Srgb,
+        WireImageFormat::Bc3Unorm,
+        WireImageFormat::Bc3Srgb,
+        WireImageFormat::Bc4Unorm,
+        WireImageFormat::Bc4Snorm,
+        WireImageFormat::Bc5Unorm,
+        WireImageFormat::Bc5Snorm,
+        WireImageFormat::Bc6hUfloat,
+        WireImageFormat::Bc6hSfloat,
+        WireImageFormat::Bc7Unorm,
+        WireImageFormat::Bc7Srgb,
+    ];
+    let wave9a_uncompressed = [
+        (WireImageFormat::R5G6B5Unorm, 2u32),
+        (WireImageFormat::R8Snorm, 1),
+        (WireImageFormat::R8Uint, 1),
+        (WireImageFormat::R8Sint, 1),
+        (WireImageFormat::Rg8Snorm, 2),
+        (WireImageFormat::Rg8Uint, 2),
+        (WireImageFormat::Rg8Sint, 2),
+        (WireImageFormat::Rgba8Snorm, 4),
+        (WireImageFormat::Rgba8Uint, 4),
+        (WireImageFormat::Rgba8Sint, 4),
+        (WireImageFormat::R16Unorm, 2),
+        (WireImageFormat::R16Snorm, 2),
+        (WireImageFormat::R16Uint, 2),
+        (WireImageFormat::R16Sint, 2),
+        (WireImageFormat::R16Sfloat, 2),
+        (WireImageFormat::Rg16Unorm, 4),
+        (WireImageFormat::Rg16Snorm, 4),
+        (WireImageFormat::Rg16Uint, 4),
+        (WireImageFormat::Rg16Sint, 4),
+        (WireImageFormat::Rg16Sfloat, 4),
+        (WireImageFormat::Rgba16Unorm, 8),
+        (WireImageFormat::Rgba16Snorm, 8),
+        (WireImageFormat::Rgba16Uint, 8),
+        (WireImageFormat::Rgba16Sint, 8),
+        (WireImageFormat::R32Sint, 4),
+        (WireImageFormat::Rg32Uint, 8),
+        (WireImageFormat::Rg32Sint, 8),
+        (WireImageFormat::Rg32Sfloat, 8),
+        (WireImageFormat::Rgba32Uint, 16),
+        (WireImageFormat::Rgba32Sint, 16),
+        (WireImageFormat::B10G11R11Ufloat, 4),
+    ];
+
+    assert_eq!(bc_formats.len(), 16);
+    assert_eq!(wave9a_uncompressed.len(), 31);
+    assert_eq!(WireImageFormat::all().len(), 62);
+
+    let mut seen_discriminants = HashSet::new();
+    for &fmt in WireImageFormat::all() {
+        let raw = fmt.to_u32();
+        assert!(seen_discriminants.insert(raw), "duplicate WireImageFormat discriminant {raw}");
+        assert_eq!(WireImageFormat::from_u32(raw), Some(fmt));
+        assert_eq!(WireImageFormat::try_from(raw), Ok(fmt));
+        assert_eq!(u32::from(fmt), raw);
+        let back: WireImageFormat = roundtrip(&fmt);
+        assert_eq!(back, fmt);
+        assert!(fmt.bytes_per_pixel() >= 1);
+    }
+
+    assert_eq!(WireImageFormat::from_u32(0), None);
+    assert_eq!(WireImageFormat::from_u32(u32::MAX), None);
+
+    for fmt in bc_formats {
+        assert!(fmt.is_bc());
+        assert_eq!(fmt.block_extent(), (4, 4));
+        assert_eq!(fmt.bytes_per_pixel(), 1);
+        let expected_block_bytes = match fmt {
+            WireImageFormat::Bc1RgbUnorm
+            | WireImageFormat::Bc1RgbSrgb
+            | WireImageFormat::Bc1RgbaUnorm
+            | WireImageFormat::Bc1RgbaSrgb
+            | WireImageFormat::Bc4Unorm
+            | WireImageFormat::Bc4Snorm => 8,
+            _ => 16,
+        };
+        assert_eq!(fmt.block_bytes(), expected_block_bytes);
+    }
+
+    for (fmt, expected_bpp) in wave9a_uncompressed {
+        assert!(!fmt.is_bc());
+        assert_eq!(fmt.block_extent(), (1, 1));
+        assert_eq!(fmt.bytes_per_pixel(), expected_bpp);
+        assert_eq!(fmt.block_bytes(), expected_bpp);
+    }
+
+    let bc_img = ImageCreatePayload {
+        image_id: ResourceId::new(IdNamespace::IcdRuntime, 0x9A01),
+        backing_region: ResourceId::new(IdNamespace::IcdRuntime, 0x9A02),
+        region_offset: 0,
+        format: WireImageFormat::Bc7Srgb.to_u32(),
+        width: 256,
+        height: 256,
+        depth: 1,
+        mip_levels: 9,
+        array_layers: 1,
+        usage: 0x04,
+        samples: 1,
+    };
+    assert!(bc_img.validate().is_ok());
+    assert_eq!(roundtrip(&bc_img), bc_img);
+}
+
+#[test]
+fn wave9a_image_create_validate_bc_and_overflow() {
+    let base = ImageCreatePayload {
+        image_id: ResourceId::new(IdNamespace::IcdRuntime, 1),
+        backing_region: ResourceId::new(IdNamespace::IcdRuntime, 2),
+        region_offset: 0,
+        format: WireImageFormat::Bc1RgbaUnorm.to_u32(),
+        width: 16,
+        height: 16,
+        depth: 1,
+        mip_levels: 5, // 16, 8, 4, 2, 1
+        array_layers: 2,
+        usage: 0x04,
+        samples: 1,
+    };
+    assert!(base.validate().is_ok());
+
+    // Non-multiple-of-4 BC dimensions (partial block) are valid.
+    let mut partial_bc = base.clone();
+    partial_bc.width = 6;
+    partial_bc.height = 6;
+    partial_bc.mip_levels = 3;
+    assert!(partial_bc.validate().is_ok());
+
+    // Valid uncompressed 4x MSAA and packed formats.
+    for fmt in [
+        WireImageFormat::R5G6B5Unorm,
+        WireImageFormat::B10G11R11Ufloat,
+        WireImageFormat::Rg32Sfloat,
+        WireImageFormat::Rgba16Unorm,
+    ] {
+        let img = ImageCreatePayload {
+            format: fmt.to_u32(),
+            mip_levels: 1,
+            samples: 4,
+            ..base.clone()
+        };
+        assert!(img.validate().is_ok(), "expected {fmt:?} to validate");
+    }
+
+    // Unknown format.
+    let mut bad_fmt = base.clone();
+    bad_fmt.format = 999_999;
+    assert!(bad_fmt.validate().is_err());
+
+    // Zero extents / mip_levels / array_layers.
+    for mut bad in [base.clone(), base.clone(), base.clone(), base.clone(), base.clone()] {
+        bad.width = 0;
+        assert!(bad.validate().is_err());
+    }
+    let mut bad_h = base.clone();
+    bad_h.height = 0;
+    assert!(bad_h.validate().is_err());
+    let mut bad_d = base.clone();
+    bad_d.depth = 0;
+    assert!(bad_d.validate().is_err());
+    let mut bad_m = base.clone();
+    bad_m.mip_levels = 0;
+    assert!(bad_m.validate().is_err());
+    let mut bad_l = base.clone();
+    bad_l.array_layers = 0;
+    assert!(bad_l.validate().is_err());
+
+    // Excessive mip levels.
+    let mut too_many_mips = base.clone();
+    too_many_mips.mip_levels = 6; // max for 16x16 is 5
+    assert!(too_many_mips.validate().is_err());
+
+    let mut shift_overflow_mips = base.clone();
+    shift_overflow_mips.mip_levels = 33;
+    assert!(shift_overflow_mips.validate().is_err());
+
+    // BC + 4x MSAA rejected; BC + depth > 1 rejected; invalid samples rejected.
+    let mut bc_msaa = base.clone();
+    bc_msaa.mip_levels = 1;
+    bc_msaa.array_layers = 1;
+    bc_msaa.samples = 4;
+    assert!(bc_msaa.validate().is_err());
+
+    let mut bc_3d = base.clone();
+    bc_3d.depth = 2;
+    assert!(bc_3d.validate().is_err());
+
+    // BC + STORAGE (0x08), COLOR_ATTACHMENT (0x10), DEPTH_STENCIL_ATTACHMENT (0x20) rejected.
+    for bad_usage in [0x08u32, 0x10, 0x20, 0x04 | 0x08, 0x04 | 0x10, 0x04 | 0x20] {
+        let mut bc_bad_usage = base.clone();
+        bc_bad_usage.usage = bad_usage;
+        assert!(
+            bc_bad_usage.validate().is_err(),
+            "expected BC usage {bad_usage:#x} to be rejected"
+        );
+    }
+
+    let mut bad_samples = base.clone();
+    bad_samples.format = WireImageFormat::Rgba8Unorm.to_u32();
+    bad_samples.samples = 2;
+    assert!(bad_samples.validate().is_err());
+
+    // Footprint and region_offset overflow checks.
+    let overflow_dim = ImageCreatePayload {
+        format: WireImageFormat::Rgba32Uint.to_u32(),
+        width: u32::MAX,
+        height: u32::MAX,
+        depth: 1,
+        mip_levels: 1,
+        array_layers: 1,
+        ..base.clone()
+    };
+    assert!(overflow_dim.validate().is_err());
+
+    let overflow_bc = ImageCreatePayload {
+        format: WireImageFormat::Bc7Unorm.to_u32(),
+        width: u32::MAX,
+        height: u32::MAX,
+        depth: 1,
+        mip_levels: 1,
+        array_layers: 16,
+        ..base.clone()
+    };
+    assert!(overflow_bc.validate().is_err());
+
+    let mut overflow_offset = base.clone();
+    overflow_offset.region_offset = u64::MAX - 4;
+    assert!(overflow_offset.validate().is_err());
+}
+
+#[test]
+fn wave9a_frame_ops_roundtrip_and_wire_layouts() {
+    use aqueduct_gpu::{
+        FrameBuilder, FrameDecoder, FrameOp, ResetEventCmd, SetEventCmd, SetViewIndexCmd,
+        WaitEventsCmd, MAX_WAIT_EVENTS,
+    };
+
+    for (raw, expected) in [
+        (0x0089u16, FrameOp::SetViewIndex),
+        (0x0078u16, FrameOp::SetEvent),
+        (0x0079u16, FrameOp::ResetEvent),
+        (0x007Au16, FrameOp::WaitEvents),
+    ] {
+        assert_eq!(expected.as_u16(), raw);
+        assert_eq!(u16::from(expected), raw);
+        assert_eq!(FrameOp::from_u16(raw), Some(expected));
+        assert_eq!(FrameOp::try_from(raw), Ok(expected));
+        assert!(expected.valid_for_frame());
+        assert!(FrameOp::all().contains(&expected));
+    }
+
+    assert!(FrameOp::SetViewIndex.is_valid_in_render_pass());
+    assert!(!FrameOp::SetEvent.is_valid_in_render_pass());
+    assert!(!FrameOp::ResetEvent.is_valid_in_render_pass());
+    assert!(FrameOp::WaitEvents.is_valid_in_render_pass());
+    assert!(FrameOp::PipelineBarrier.is_valid_in_render_pass());
+
+    assert_eq!(MAX_WAIT_EVENTS, 64);
+    assert_eq!(SetViewIndexCmd::SIZE, 4);
+    assert_eq!(SetEventCmd::SIZE, 12);
+    assert_eq!(ResetEventCmd::SIZE, 12);
+    assert_eq!(WaitEventsCmd::HEADER_SIZE, 20);
+
+    let set_view = SetViewIndexCmd { view_index: 3 };
+    let set_ev = SetEventCmd {
+        event_id: 42,
+        stage_mask: 0x0000_0001_0000_0800,
+    };
+    let reset_ev = ResetEventCmd {
+        event_id: 42,
+        stage_mask: 0x0000_0000_0000_0400,
+    };
+    let wait_ev = WaitEventsCmd {
+        src_stage_mask: 0x0000_0000_0000_0800,
+        dst_stage_mask: 0x0000_0000_0000_2000,
+        event_ids: vec![42, 43, 44],
+    };
+    let wait_ev_max = WaitEventsCmd {
+        src_stage_mask: 1,
+        dst_stage_mask: 2,
+        event_ids: (1..=(MAX_WAIT_EVENTS as u32)).collect(),
+    };
+
+    assert_eq!(wait_ev.to_bytes().len(), 20 + 3 * 4);
+    assert_eq!(wait_ev_max.to_bytes().len(), 20 + MAX_WAIT_EVENTS * 4);
+
+    let mut fb = FrameBuilder::new(64 * 1024);
+    fb.push_set_event(set_ev).unwrap();
+    fb.push_wait_events(&wait_ev).unwrap();
+    fb.push_wait_events(&wait_ev_max).unwrap();
+    fb.push_set_view_index(set_view.view_index).unwrap();
+    fb.push_reset_event(reset_ev).unwrap();
+
+    let buf = fb.into_buf();
+    let mut dec = FrameDecoder::new(&buf);
+
+    let (op, body) = dec.next().unwrap().unwrap();
+    assert_eq!(op, FrameOp::SetEvent);
+    assert_eq!(SetEventCmd::from_bytes(body).unwrap(), set_ev);
+
+    let (op, body) = dec.next().unwrap().unwrap();
+    assert_eq!(op, FrameOp::WaitEvents);
+    assert_eq!(WaitEventsCmd::from_bytes(body).unwrap(), wait_ev);
+
+    let (op, body) = dec.next().unwrap().unwrap();
+    assert_eq!(op, FrameOp::WaitEvents);
+    assert_eq!(WaitEventsCmd::from_bytes(body).unwrap(), wait_ev_max);
+
+    let (op, body) = dec.next().unwrap().unwrap();
+    assert_eq!(op, FrameOp::SetViewIndex);
+    assert_eq!(SetViewIndexCmd::from_bytes(body).unwrap(), set_view);
+
+    let (op, body) = dec.next().unwrap().unwrap();
+    assert_eq!(op, FrameOp::ResetEvent);
+    assert_eq!(ResetEventCmd::from_bytes(body).unwrap(), reset_ev);
+
+    assert!(dec.next().unwrap().is_none());
+}
+
+#[test]
+fn wave9a_hostile_truncated_oversized_and_overflow_wire_decode() {
+    use aqueduct_gpu::{
+        FrameBodyError, FrameBuilder, FrameDecodeError, ResetEventCmd, SetEventCmd,
+        SetViewIndexCmd, WaitEventsCmd, MAX_WAIT_EVENTS,
+    };
+
+    // Fixed-size Wave 9A structs reject truncated and trailing bytes.
+    assert!(matches!(
+        SetViewIndexCmd::from_bytes(&[0u8; 3]),
+        Err(FrameBodyError::WrongLength { op: "SetViewIndex", expected: 4, got: 3 })
+    ));
+    assert!(matches!(
+        SetViewIndexCmd::from_bytes(&[0u8; 5]),
+        Err(FrameBodyError::WrongLength { op: "SetViewIndex", expected: 4, got: 5 })
+    ));
+    assert!(matches!(
+        SetEventCmd::from_bytes(&[0u8; 11]),
+        Err(FrameBodyError::WrongLength { op: "SetEvent", expected: 12, got: 11 })
+    ));
+    assert!(matches!(
+        SetEventCmd::from_bytes(&[0u8; 13]),
+        Err(FrameBodyError::WrongLength { op: "SetEvent", expected: 12, got: 13 })
+    ));
+    assert!(matches!(
+        ResetEventCmd::from_bytes(&[0u8; 11]),
+        Err(FrameBodyError::WrongLength { op: "ResetEvent", expected: 12, got: 11 })
+    ));
+    assert!(matches!(
+        ResetEventCmd::from_bytes(&[0u8; 13]),
+        Err(FrameBodyError::WrongLength { op: "ResetEvent", expected: 12, got: 13 })
+    ));
+
+    // WaitEvents hostile cases: short header, count == 0, count > 64, u32::MAX, truncated, trailing.
+    assert!(matches!(
+        WaitEventsCmd::from_bytes(&[0u8; 19]),
+        Err(FrameBodyError::WrongLength { op: "WaitEvents", expected: 20, got: 19 })
+    ));
+    let mut we_hdr = [0u8; 20];
+    assert!(matches!(
+        WaitEventsCmd::from_bytes(&we_hdr),
+        Err(FrameBodyError::CountZero { op: "WaitEvents" })
+    ));
+    we_hdr[0..4].copy_from_slice(&((MAX_WAIT_EVENTS as u32) + 1).to_le_bytes());
+    assert!(matches!(
+        WaitEventsCmd::from_bytes(&we_hdr),
+        Err(FrameBodyError::CountTooLarge { op: "WaitEvents", count: 65, max: 64 })
+    ));
+    we_hdr[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        WaitEventsCmd::from_bytes(&we_hdr),
+        Err(FrameBodyError::CountTooLarge { op: "WaitEvents", max: 64, .. })
+    ));
+
+    let mut we_truncated = vec![0u8; 20 + 4];
+    we_truncated[0..4].copy_from_slice(&2u32.to_le_bytes());
+    assert!(matches!(
+        WaitEventsCmd::from_bytes(&we_truncated),
+        Err(FrameBodyError::WrongLength { op: "WaitEvents", expected: 28, got: 24 })
+    ));
+
+    let mut we_trailing = vec![0u8; 20 + 5];
+    we_trailing[0..4].copy_from_slice(&1u32.to_le_bytes());
+    assert!(matches!(
+        WaitEventsCmd::from_bytes(&we_trailing),
+        Err(FrameBodyError::WrongLength { op: "WaitEvents", expected: 24, got: 25 })
+    ));
+
+    // FrameBuilder push_wait_events upfront rejections.
+    let mut fb = FrameBuilder::new(1 << 20);
+    assert!(matches!(
+        fb.push_wait_events(&WaitEventsCmd {
+            src_stage_mask: 1,
+            dst_stage_mask: 2,
+            event_ids: vec![],
+        }),
+        Err(FrameDecodeError::InvalidLength { length: 0, .. })
+    ));
+    assert!(matches!(
+        fb.push_wait_events(&WaitEventsCmd {
+            src_stage_mask: 1,
+            dst_stage_mask: 2,
+            event_ids: vec![1; MAX_WAIT_EVENTS + 1],
+        }),
+        Err(FrameDecodeError::InvalidLength { length: 65, .. })
+    ));
+}

@@ -75,6 +75,12 @@ pub(crate) enum DirectImageKind {
         z_bpp: u32,
         has_stencil: bool,
     },
+    BlockCompressed {
+        desc_format: CmdImageFormat,
+        block_w: u32,
+        block_h: u32,
+        block_bytes: u32,
+    },
 }
 
 impl DirectImageKind {
@@ -82,6 +88,26 @@ impl DirectImageKind {
         match self {
             Self::Color { bpp, .. } | Self::StorageOnly { bpp, .. } => bpp,
             Self::DepthStencil { z_bpp, .. } => z_bpp,
+            Self::BlockCompressed { block_bytes, .. } => block_bytes,
+        }
+    }
+
+    pub const fn is_bc(self) -> bool {
+        matches!(self, Self::BlockCompressed { .. })
+    }
+
+    pub const fn block_extent(self) -> (u32, u32) {
+        match self {
+            Self::BlockCompressed { block_w, block_h, .. } => (block_w, block_h),
+            _ => (1, 1),
+        }
+    }
+
+    pub const fn block_bytes(self) -> u32 {
+        match self {
+            Self::Color { bpp, .. } | Self::StorageOnly { bpp, .. } => bpp,
+            Self::DepthStencil { z_bpp, .. } => z_bpp,
+            Self::BlockCompressed { block_bytes, .. } => block_bytes,
         }
     }
 
@@ -94,9 +120,9 @@ impl DirectImageKind {
 
     pub fn desc_format(self) -> Option<CmdImageFormat> {
         match self {
-            Self::Color { desc_format, .. } | Self::StorageOnly { desc_format, .. } => {
-                Some(desc_format)
-            }
+            Self::Color { desc_format, .. }
+            | Self::StorageOnly { desc_format, .. }
+            | Self::BlockCompressed { desc_format, .. } => Some(desc_format),
             Self::DepthStencil { desc_format, .. } => desc_format,
         }
     }
@@ -111,69 +137,66 @@ impl DirectImageKind {
 
 /// Map a Vulkan `VkFormat` integer to [`DirectImageKind`].
 pub(crate) fn vk_format_to_image_kind(vk_format: u32) -> Result<DirectImageKind, String> {
+    let color = |cb_format, desc_format, bpp, is_srgb| {
+        Ok(DirectImageKind::Color { cb_format, desc_format, bpp, is_srgb })
+    };
+    let bc = |desc_format, block_bytes| {
+        Ok(DirectImageKind::BlockCompressed {
+            desc_format,
+            block_w: 4,
+            block_h: 4,
+            block_bytes,
+        })
+    };
     match vk_format {
-        9 => Ok(DirectImageKind::Color {
-            cb_format: ColorFormat::R8Unorm,
-            desc_format: CmdImageFormat::R8Unorm,
-            bpp: 1,
-            is_srgb: false,
-        }),
-        16 => Ok(DirectImageKind::Color {
-            cb_format: ColorFormat::Rg8Unorm,
-            desc_format: CmdImageFormat::Rg8Unorm,
-            bpp: 2,
-            is_srgb: false,
-        }),
-        37 => Ok(DirectImageKind::Color {
-            cb_format: ColorFormat::Rgba8Unorm,
-            desc_format: CmdImageFormat::Rgba8Unorm,
-            bpp: 4,
-            is_srgb: false,
-        }),
-        43 => Ok(DirectImageKind::Color {
-            cb_format: ColorFormat::Rgba8Srgb,
-            desc_format: CmdImageFormat::Rgba8Srgb,
-            bpp: 4,
-            is_srgb: true,
-        }),
-        44 => Ok(DirectImageKind::Color {
-            cb_format: ColorFormat::Bgra8Unorm,
-            desc_format: CmdImageFormat::Bgra8Unorm,
-            bpp: 4,
-            is_srgb: false,
-        }),
-        50 => Ok(DirectImageKind::Color {
-            cb_format: ColorFormat::Bgra8Srgb,
-            desc_format: CmdImageFormat::Bgra8Srgb,
-            bpp: 4,
-            is_srgb: true,
-        }),
-        64 => Ok(DirectImageKind::Color {
-            cb_format: ColorFormat::Rgb10A2Unorm,
-            desc_format: CmdImageFormat::Rgb10A2Unorm,
-            bpp: 4,
-            is_srgb: false,
-        }),
-        97 => Ok(DirectImageKind::Color {
-            cb_format: ColorFormat::Rgba16F,
-            desc_format: CmdImageFormat::Rgba16F,
-            bpp: 8,
-            is_srgb: false,
-        }),
-        109 => Ok(DirectImageKind::Color {
-            cb_format: ColorFormat::Rgba32F,
-            desc_format: CmdImageFormat::Rgba32F,
-            bpp: 16,
-            is_srgb: false,
-        }),
+        4 => color(ColorFormat::R5G6B5Unorm, CmdImageFormat::R5G6B5Unorm, 2, false),
+        9 => color(ColorFormat::R8Unorm, CmdImageFormat::R8Unorm, 1, false),
+        10 => color(ColorFormat::R8Snorm, CmdImageFormat::R8Snorm, 1, false),
+        13 => color(ColorFormat::R8Uint, CmdImageFormat::R8Uint, 1, false),
+        14 => color(ColorFormat::R8Sint, CmdImageFormat::R8Sint, 1, false),
+        16 => color(ColorFormat::Rg8Unorm, CmdImageFormat::Rg8Unorm, 2, false),
+        17 => color(ColorFormat::Rg8Snorm, CmdImageFormat::Rg8Snorm, 2, false),
+        20 => color(ColorFormat::Rg8Uint, CmdImageFormat::Rg8Uint, 2, false),
+        21 => color(ColorFormat::Rg8Sint, CmdImageFormat::Rg8Sint, 2, false),
+        37 => color(ColorFormat::Rgba8Unorm, CmdImageFormat::Rgba8Unorm, 4, false),
+        38 => color(ColorFormat::Rgba8Snorm, CmdImageFormat::Rgba8Snorm, 4, false),
+        41 => color(ColorFormat::Rgba8Uint, CmdImageFormat::Rgba8Uint, 4, false),
+        42 => color(ColorFormat::Rgba8Sint, CmdImageFormat::Rgba8Sint, 4, false),
+        43 => color(ColorFormat::Rgba8Srgb, CmdImageFormat::Rgba8Srgb, 4, true),
+        44 => color(ColorFormat::Bgra8Unorm, CmdImageFormat::Bgra8Unorm, 4, false),
+        50 => color(ColorFormat::Bgra8Srgb, CmdImageFormat::Bgra8Srgb, 4, true),
+        64 => color(ColorFormat::Rgb10A2Unorm, CmdImageFormat::Rgb10A2Unorm, 4, false),
+        70 => color(ColorFormat::R16Unorm, CmdImageFormat::R16Unorm, 2, false),
+        71 => color(ColorFormat::R16Snorm, CmdImageFormat::R16Snorm, 2, false),
+        74 => color(ColorFormat::R16Uint, CmdImageFormat::R16Uint, 2, false),
+        75 => color(ColorFormat::R16Sint, CmdImageFormat::R16Sint, 2, false),
+        76 => color(ColorFormat::R16Sfloat, CmdImageFormat::R16Sfloat, 2, false),
+        77 => color(ColorFormat::Rg16Unorm, CmdImageFormat::Rg16Unorm, 4, false),
+        78 => color(ColorFormat::Rg16Snorm, CmdImageFormat::Rg16Snorm, 4, false),
+        81 => color(ColorFormat::Rg16Uint, CmdImageFormat::Rg16Uint, 4, false),
+        82 => color(ColorFormat::Rg16Sint, CmdImageFormat::Rg16Sint, 4, false),
+        83 => color(ColorFormat::Rg16Sfloat, CmdImageFormat::Rg16Sfloat, 4, false),
+        91 => color(ColorFormat::Rgba16Unorm, CmdImageFormat::Rgba16Unorm, 8, false),
+        92 => color(ColorFormat::Rgba16Snorm, CmdImageFormat::Rgba16Snorm, 8, false),
+        95 => color(ColorFormat::Rgba16Uint, CmdImageFormat::Rgba16Uint, 8, false),
+        96 => color(ColorFormat::Rgba16Sint, CmdImageFormat::Rgba16Sint, 8, false),
+        97 => color(ColorFormat::Rgba16F, CmdImageFormat::Rgba16F, 8, false),
         98 => Ok(DirectImageKind::StorageOnly {
             desc_format: CmdImageFormat::R32Uint,
             bpp: 4,
         }),
+        99 => color(ColorFormat::R32Sint, CmdImageFormat::R32Sint, 4, false),
         100 => Ok(DirectImageKind::StorageOnly {
             desc_format: CmdImageFormat::R32Float,
             bpp: 4,
         }),
+        101 => color(ColorFormat::Rg32Uint, CmdImageFormat::Rg32Uint, 8, false),
+        102 => color(ColorFormat::Rg32Sint, CmdImageFormat::Rg32Sint, 8, false),
+        103 => color(ColorFormat::Rg32Sfloat, CmdImageFormat::Rg32Sfloat, 8, false),
+        107 => color(ColorFormat::Rgba32Uint, CmdImageFormat::Rgba32Uint, 16, false),
+        108 => color(ColorFormat::Rgba32Sint, CmdImageFormat::Rgba32Sint, 16, false),
+        109 => color(ColorFormat::Rgba32F, CmdImageFormat::Rgba32F, 16, false),
+        122 => color(ColorFormat::B10G11R11Ufloat, CmdImageFormat::B10G11R11Ufloat, 4, false),
         124 => Ok(DirectImageKind::DepthStencil {
             db_format: DepthStencilFormat::D16Unorm,
             desc_format: Some(CmdImageFormat::D16Unorm),
@@ -198,6 +221,22 @@ pub(crate) fn vk_format_to_image_kind(vk_format: u32) -> Result<DirectImageKind,
             z_bpp: 4,
             has_stencil: true,
         }),
+        131 => bc(CmdImageFormat::Bc1RgbUnorm, 8),
+        132 => bc(CmdImageFormat::Bc1RgbSrgb, 8),
+        133 => bc(CmdImageFormat::Bc1RgbaUnorm, 8),
+        134 => bc(CmdImageFormat::Bc1RgbaSrgb, 8),
+        135 => bc(CmdImageFormat::Bc2Unorm, 16),
+        136 => bc(CmdImageFormat::Bc2Srgb, 16),
+        137 => bc(CmdImageFormat::Bc3Unorm, 16),
+        138 => bc(CmdImageFormat::Bc3Srgb, 16),
+        139 => bc(CmdImageFormat::Bc4Unorm, 8),
+        140 => bc(CmdImageFormat::Bc4Snorm, 8),
+        141 => bc(CmdImageFormat::Bc5Unorm, 16),
+        142 => bc(CmdImageFormat::Bc5Snorm, 16),
+        143 => bc(CmdImageFormat::Bc6hUfloat, 16),
+        144 => bc(CmdImageFormat::Bc6hSfloat, 16),
+        145 => bc(CmdImageFormat::Bc7Unorm, 16),
+        146 => bc(CmdImageFormat::Bc7Srgb, 16),
         other => Err(format!("unsupported VkFormat {other} on RDNA4 direct backend")),
     }
 }
@@ -213,10 +252,35 @@ pub(crate) struct ImageLayoutInfo {
 }
 
 /// Compute checked layer-major linear mip/array offsets bounded by [`MAX_IMAGE_BYTES`].
+#[allow(dead_code)]
 pub(crate) fn compute_image_layout(
     width: u32,
     height: u32,
     bpp: u32,
+    mip_levels: u32,
+    array_layers: u32,
+    base_pitch: u32,
+) -> Result<ImageLayoutInfo, String> {
+    compute_image_layout_blocks(
+        width,
+        height,
+        1,
+        1,
+        bpp,
+        mip_levels,
+        array_layers,
+        base_pitch,
+    )
+}
+
+/// Compute checked layer-major linear mip/array offsets for texel or block-compressed surfaces.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_image_layout_blocks(
+    width: u32,
+    height: u32,
+    block_w: u32,
+    block_h: u32,
+    block_bytes: u32,
     mip_levels: u32,
     array_layers: u32,
     base_pitch: u32,
@@ -227,6 +291,9 @@ pub(crate) fn compute_image_layout(
     if !(1..=MAX_ARRAY_LAYERS).contains(&array_layers) {
         return Err(format!("image array_layers {array_layers} not in 1..={MAX_ARRAY_LAYERS}"));
     }
+    if block_w == 0 || block_h == 0 || block_bytes == 0 {
+        return Err("invalid image block dimensions".into());
+    }
     let mut one_layer_bytes = 0u64;
     let mut mip_offsets = vec![0u64; mip_levels as usize];
     let mut mip_pitches = Vec::with_capacity(mip_levels as usize);
@@ -235,8 +302,9 @@ pub(crate) fn compute_image_layout(
     if mip_levels == 1 && array_layers == 1 {
         let lw = width;
         let lh = height;
+        let lh_blocks = lh.div_ceil(block_h);
         let level_bytes = u64::from(base_pitch)
-            .checked_mul(u64::from(lh))
+            .checked_mul(u64::from(lh_blocks))
             .ok_or("image mip byte footprint overflow")?;
         mip_pitches.push(base_pitch);
         mip_extents.push((lw, lh));
@@ -246,15 +314,17 @@ pub(crate) fn compute_image_layout(
         for level in 0..mip_levels {
             let lw = (width >> level).max(1);
             let lh = (height >> level).max(1);
-            let row_pitch = lw
-                .checked_mul(bpp)
+            let lw_blocks = lw.div_ceil(block_w);
+            let lh_blocks = lh.div_ceil(block_h);
+            let row_pitch = lw_blocks
+                .checked_mul(block_bytes)
                 .and_then(|b| b.checked_next_multiple_of(IMAGE_ALIGN_BYTES as u32))
                 .ok_or("image mip row pitch overflow")?;
             let slice_pitch = u64::from(row_pitch)
                 .checked_next_multiple_of(IMAGE_ALIGN_BYTES)
                 .ok_or("image mip slice pitch overflow")?;
             let level_bytes = slice_pitch
-                .checked_mul(u64::from(lh))
+                .checked_mul(u64::from(lh_blocks))
                 .ok_or("image mip byte footprint overflow")?;
             mip_pitches.push(row_pitch);
             mip_extents.push((lw, lh));
@@ -347,7 +417,14 @@ pub(crate) fn compute_image_footprint(
         return Err("4x MSAA images require mip_levels == 1 and array_layers == 1".into());
     }
     let kind = vk_format_to_image_kind(req.format)?;
-    let bpp = kind.bytes_per_pixel();
+    if kind.is_bc() && (req.usage & (0x08 | 0x10 | 0x20) != 0) {
+        return Err(
+            "block-compressed BCn images cannot use STORAGE, COLOR_ATTACHMENT, or DEPTH_STENCIL_ATTACHMENT"
+                .into(),
+        );
+    }
+    let (blk_w, blk_h) = kind.block_extent();
+    let blk_bytes = kind.block_bytes();
     if samples == 4 {
         let total_bytes = match kind {
             DirectImageKind::Color { cb_format, .. } => cb_format
@@ -358,6 +435,9 @@ pub(crate) fn compute_image_footprint(
                 .ok_or("4x MSAA depth/stencil SW_64KB_2D byte footprint overflow")?,
             DirectImageKind::StorageOnly { .. } => {
                 return Err("4x MSAA unsupported for storage-only image format".into());
+            }
+            DirectImageKind::BlockCompressed { .. } => {
+                return Err("4x MSAA unsupported for block-compressed BCn image format".into());
             }
         };
         if total_bytes > MAX_IMAGE_BYTES {
@@ -387,7 +467,8 @@ pub(crate) fn compute_image_footprint(
 
     let row = req
         .width
-        .checked_mul(bpp)
+        .div_ceil(blk_w)
+        .checked_mul(blk_bytes)
         .ok_or("image stride overflow")?;
     let aligned = u64::from(row)
         .checked_next_multiple_of(IMAGE_ALIGN_BYTES)
@@ -416,10 +497,12 @@ pub(crate) fn compute_image_footprint(
             mip_extents: vec![(req.width, req.height)],
         }
     } else {
-        compute_image_layout(
+        compute_image_layout_blocks(
             req.width,
             req.height,
-            bpp,
+            blk_w,
+            blk_h,
+            blk_bytes,
             req.mip_levels,
             req.array_layers,
             pitch_bytes,
@@ -430,7 +513,7 @@ pub(crate) fn compute_image_footprint(
         && req.height <= 64
         && req.mip_levels == 1
         && req.array_layers == 1
-        && bpp == 4
+        && blk_bytes == 4
         && kind.color_format().is_some()
     {
         (u64::from(COLOR_PITCH) * 64).max(logical_bytes)
@@ -747,9 +830,9 @@ impl BoundDescriptors {
                 self.images.insert(key, (w.image_id, ImageUsage::Sampled));
                 self.samplers.insert(key, w.sampler_id);
             }
-            DESCRIPTOR_TYPE_SAMPLED_IMAGE => {
+            DESCRIPTOR_TYPE_SAMPLED_IMAGE | 10 => {
                 if w.image_id == 0 {
-                    return Err("SAMPLED_IMAGE descriptor write missing image_id".into());
+                    return Err("SAMPLED_IMAGE / INPUT_ATTACHMENT descriptor write missing image_id".into());
                 }
                 self.images.insert(key, (w.image_id, ImageUsage::Sampled));
             }
@@ -1193,6 +1276,7 @@ pub(crate) fn build_vs_user_sgprs(
     rings_va: u64,
     base_vertex: u32,
     base_instance: u32,
+    view_index: u32,
     buffers: &HashMap<(u32, u32), u64>,
     desc_table_va: Option<u64>,
     push_va: Option<u64>,
@@ -1207,6 +1291,9 @@ pub(crate) fn build_vs_user_sgprs(
     sgprs.push(base_instance);
     if abi.draw_index {
         sgprs.push(0u32);
+    }
+    if abi.view_index {
+        sgprs.push(view_index);
     }
     if abi.descriptor_table {
         let va = desc_table_va
@@ -1246,11 +1333,15 @@ pub(crate) fn build_vs_user_sgprs(
 /// Pack PS user SGPRs (`SPI_SHADER_USER_DATA_PS_0..15`, max 16 dwords).
 pub(crate) fn build_ps_user_sgprs(
     abi: &Abi,
+    view_index: u32,
     buffers: &HashMap<(u32, u32), u64>,
     desc_table_va: Option<u64>,
     push_va: Option<u64>,
 ) -> Result<Vec<u32>, String> {
     let mut sgprs = Vec::with_capacity(abi.user_sgprs() as usize);
+    if abi.view_index {
+        sgprs.push(view_index);
+    }
     if abi.descriptor_table {
         let va = desc_table_va
             .ok_or_else(|| "PS requires descriptor-table pointer".to_string())?;
@@ -1618,6 +1709,14 @@ pub(crate) fn build_graphics_pipeline_state(
             .abi
             .draw_index_sgpr()
             .map(|s| s - vs_bin.abi.user_base()),
+        vs_view_index_sgpr_offset: vs_bin
+            .abi
+            .view_index_sgpr()
+            .map(|s| s - vs_bin.abi.user_base()),
+        ps_view_index_sgpr_offset: fs_bin
+            .abi
+            .view_index_sgpr()
+            .map(|s| s - fs_bin.abi.user_base()),
         topology,
         primitive_restart_enable: state.primitive_restart_enable,
         primitive_restart_index: u32::MAX,
@@ -1628,6 +1727,7 @@ pub(crate) fn build_graphics_pipeline_state(
         logic_op_enable: state.logic_op_enable,
         logic_op: map_logic_op(state.logic_op),
         sample_count,
+        ps_fp16_export_mask: 0,
     })
 }
 

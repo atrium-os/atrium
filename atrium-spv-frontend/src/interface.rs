@@ -421,6 +421,23 @@ impl InterfaceContext {
                         d.location = Some(*v);
                     }
                 }
+                Decoration::InputAttachmentIndex => {
+                    match inst.operands.get(2) {
+                        Some(Operand::LiteralBit32(v)) if (*v as i32) >= 0 => {
+                            d.input_attachment_index = Some(*v);
+                        }
+                        Some(other) => {
+                            return Err(FrontendError::Malformed(format!(
+                                "Decoration::InputAttachmentIndex expected non-negative LiteralBit32, got {other:?}",
+                            )));
+                        }
+                        None => {
+                            return Err(FrontendError::Malformed(
+                                "Decoration::InputAttachmentIndex missing index operand".to_string(),
+                            ));
+                        }
+                    }
+                }
                 Decoration::Flat => d.flat = true,
                 Decoration::NoPerspective => d.noperspective = true,
                 Decoration::NonUniform => {
@@ -456,6 +473,8 @@ impl InterfaceContext {
                                 Some(atrium_spv_ir::BuiltinKind::FrontFacing),
                             SpvBuiltIn::PrimitiveId =>
                                 Some(atrium_spv_ir::BuiltinKind::PrimitiveId),
+                            SpvBuiltIn::ViewIndex =>
+                                Some(atrium_spv_ir::BuiltinKind::ViewIndex),
                             SpvBuiltIn::FragCoord =>
                                 Some(atrium_spv_ir::BuiltinKind::FragCoord),
                             SpvBuiltIn::SubgroupSize =>
@@ -751,6 +770,9 @@ struct VarDecorations {
     flat: bool,
     /// `Decoration::NoPerspective`.
     noperspective: bool,
+    /// `Decoration::InputAttachmentIndex`.
+    #[allow(dead_code)]
+    input_attachment_index: Option<u32>,
 }
 
 fn read_execution_model(operands: &[Operand], i: usize) -> Result<ExecutionModel, FrontendError> {

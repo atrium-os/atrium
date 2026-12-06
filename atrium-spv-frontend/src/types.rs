@@ -241,6 +241,15 @@ impl TypeContext {
                     _ => return Err(FrontendError::Malformed(
                         "TypeImage operand 1 is not Dim".to_string())),
                 };
+                let depth = match inst.operands.get(2) {
+                    Some(Operand::LiteralBit32(v)) => *v,
+                    Some(other) => {
+                        return Err(FrontendError::Malformed(format!(
+                            "TypeImage operand 2 (Depth) is not LiteralBit32: {other:?}",
+                        )));
+                    }
+                    None => 0,
+                };
                 let arrayed = match inst.operands.get(3) {
                     Some(Operand::LiteralBit32(v)) => *v != 0,
                     Some(other) => {
@@ -259,7 +268,41 @@ impl TypeContext {
                     }
                     None => 0,
                 };
-                let translated = if ms == 1 {
+                let sampled = match inst.operands.get(5) {
+                    Some(Operand::LiteralBit32(v)) => *v,
+                    Some(other) => {
+                        return Err(FrontendError::Malformed(format!(
+                            "TypeImage operand 5 (Sampled) is not LiteralBit32: {other:?}",
+                        )));
+                    }
+                    None => 0,
+                };
+                let translated = if matches!(dim, rspirv::spirv::Dim::DimSubpassData) {
+                    if arrayed {
+                        return Err(FrontendError::Unsupported(format!(
+                            "arrayed image dimensionality {dim:?} not supported",
+                        )));
+                    }
+                    if depth != 0 {
+                        return Err(FrontendError::Unsupported(format!(
+                            "SubpassData image with Depth={depth} not supported",
+                        )));
+                    }
+                    if !matches!(sampled, 0 | 2) {
+                        return Err(FrontendError::Unsupported(format!(
+                            "SubpassData image with Sampled={sampled} not supported",
+                        )));
+                    }
+                    if ms == 1 {
+                        ImageDimensionality::SubpassDataMs
+                    } else if ms == 0 {
+                        ImageDimensionality::SubpassData
+                    } else {
+                        return Err(FrontendError::Unsupported(format!(
+                            "TypeImage MS={ms} not supported",
+                        )));
+                    }
+                } else if ms == 1 {
                     if !arrayed && matches!(dim, rspirv::spirv::Dim::Dim2D) {
                         ImageDimensionality::Dim2DMS
                     } else {
@@ -293,6 +336,11 @@ impl TypeContext {
                         "TypeSampledImage references unknown image type {img_id}",
                     )))?;
                 let dim = match img {
+                    Type::Image(d) if d.is_subpass() => {
+                        return Err(FrontendError::Unsupported(
+                            "TypeSampledImage cannot wrap SubpassData image".to_string(),
+                        ));
+                    }
                     Type::Image(d) => *d,
                     other => return Err(FrontendError::Malformed(format!(
                         "TypeSampledImage's image is not an Image type: {other:?}",
@@ -381,6 +429,7 @@ fn translate_dim(d: rspirv::spirv::Dim) -> Result<ImageDimensionality, FrontendE
         Dim::DimCube   => Ok(ImageDimensionality::Cube),
         Dim::DimRect   => Ok(ImageDimensionality::Rect),
         Dim::DimBuffer => Ok(ImageDimensionality::Buffer),
+        Dim::DimSubpassData => Ok(ImageDimensionality::SubpassData),
         other => Err(FrontendError::Unsupported(format!(
             "image dimensionality {other:?} not supported",
         ))),

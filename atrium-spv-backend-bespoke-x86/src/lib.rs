@@ -668,4 +668,91 @@ mod tests {
             ));
         }
     }
+
+    #[test]
+    fn rejects_view_index_and_subpass_data_cleanly() {
+        use std::collections::HashMap;
+        use atrium_spv_ir::{
+            Block, BlockId, BlockKind, BuiltinKind, EntryPoint, Function, ImageDimensionality,
+            Inst, IntKind, Module, Op, ShaderStage, Type, Value, ValueId, VecElement,
+        };
+        let make_stage = |stage: ShaderStage, insts: Vec<Inst>| Module {
+            functions: vec![Function {
+                name: "main".into(),
+                stage,
+                params: vec![],
+                return_type: Type::Void,
+                entry_block: BlockId(0),
+                blocks: HashMap::from([(BlockId(0), Block { id: BlockId(0), kind: BlockKind::Linear, insts })]),
+                local_size: (stage == ShaderStage::Compute).then_some((1, 1, 1)),
+                ssbo_bindings: HashMap::new(),
+                workgroup_size: 0,
+                workgroup_var_offset: HashMap::new(),
+                output_varying_byte_offset: HashMap::new(),
+                input_varying_byte_offset: HashMap::new(),
+                frag_depth_output: None,
+                ubo_bindings: HashMap::new(),
+                varying_output_bytes: 0,
+                scratch_bytes: 0,
+                descriptor_arrays: vec![],
+            }],
+            entry_points: vec![EntryPoint { stage, function_index: 0, name: "main".into() }],
+            uniforms: vec![],
+            push_constants_size: 0,
+            vertex_inputs: vec![],
+            varyings: vec![],
+        };
+        let ret = Inst { op: Op::Return, result: None, source_spirv_offset: 0 };
+        let vi = Value { id: ValueId(1), ty: Type::I32 };
+        let img = Value { id: ValueId(2), ty: Type::Image(ImageDimensionality::SubpassData) };
+        let img_ms = Value { id: ValueId(2), ty: Type::Image(ImageDimensionality::SubpassDataMs) };
+        let z = Value { id: ValueId(3), ty: Type::I32 };
+        let coord = Value { id: ValueId(4), ty: Type::Vec2(VecElement::I32) };
+        let tex = Value { id: ValueId(5), ty: Type::Vec4(VecElement::F32) };
+        let qsize = Value { id: ValueId(6), ty: Type::Vec2(VecElement::U32) };
+        let ptr_texel = Value { id: ValueId(7), ty: Type::Pointer(atrium_spv_ir::StorageClass::Image, Box::new(Type::F32)) };
+        let mut cases = vec![
+            make_stage(ShaderStage::Fragment, vec![Inst { op: Op::LoadBuiltin(BuiltinKind::ViewIndex), result: Some(vi), source_spirv_offset: 0 }, ret.clone()]),
+        ];
+        for sub in [img, img_ms] {
+            cases.push(make_stage(ShaderStage::Fragment, vec![
+                Inst { op: Op::ImageHandle { set: 0, binding: 0 }, result: Some(sub.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ConstInt { value: 0, kind: IntKind::I32 }, result: Some(z.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ConstVec(vec![z.clone(), z.clone()]), result: Some(coord.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ImageRead { image: sub.clone(), coord: coord.clone() }, result: Some(tex.clone()), source_spirv_offset: 0 },
+                ret.clone(),
+            ]));
+            cases.push(make_stage(ShaderStage::Fragment, vec![
+                Inst { op: Op::ImageHandle { set: 0, binding: 0 }, result: Some(sub.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ConstInt { value: 0, kind: IntKind::I32 }, result: Some(z.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ConstVec(vec![z.clone(), z.clone()]), result: Some(coord.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ImageFetch { image: sub.clone(), coord: coord.clone(), lod: None, sample: None }, result: Some(tex.clone()), source_spirv_offset: 0 },
+                ret.clone(),
+            ]));
+            cases.push(make_stage(ShaderStage::Fragment, vec![
+                Inst { op: Op::ImageHandle { set: 0, binding: 0 }, result: Some(sub.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ConstInt { value: 0, kind: IntKind::I32 }, result: Some(z.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::SampledImageQuerySizeLod { image: sub.clone(), lod: z.clone() }, result: Some(qsize.clone()), source_spirv_offset: 0 },
+                ret.clone(),
+            ]));
+            cases.push(make_stage(ShaderStage::Compute, vec![
+                Inst { op: Op::ImageHandle { set: 0, binding: 0 }, result: Some(sub.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ImageQuerySize(sub.clone()), result: Some(qsize.clone()), source_spirv_offset: 0 },
+                ret.clone(),
+            ]));
+            cases.push(make_stage(ShaderStage::Compute, vec![
+                Inst { op: Op::ImageHandle { set: 0, binding: 0 }, result: Some(sub.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ConstInt { value: 0, kind: IntKind::I32 }, result: Some(z.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ConstVec(vec![z.clone(), z.clone()]), result: Some(coord.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ImageTexelPointer { image: sub, coord: coord.clone() }, result: Some(ptr_texel.clone()), source_spirv_offset: 0 },
+                ret.clone(),
+            ]));
+        }
+        for m in cases {
+            assert!(matches!(
+                super::compile(&m, super::Target::X86_64FreeBSD),
+                Err(super::BackendError::Unsupported(_))
+            ));
+        }
+    }
 }

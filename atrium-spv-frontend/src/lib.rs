@@ -190,6 +190,10 @@ pub fn translate_with_options(
                 // gl_InstanceIndex / gl_BaseInstance / gl_BaseVertex /
                 // gl_DrawID.
                 | C::DrawParameters
+                // Multiview (`BuiltIn::ViewIndex`).
+                | C::MultiView
+                // Subpass input attachments (`Dim::SubpassData`, `InputAttachmentIndex`).
+                | C::InputAttachment
                 // Descriptor indexing & NonUniform (SPV_EXT_descriptor_indexing / SPIR-V 1.5).
                 | C::UniformBufferArrayDynamicIndexing
                 | C::SampledImageArrayDynamicIndexing

@@ -2042,6 +2042,9 @@ impl<'f> Lower<'f> {
                 self.images.insert(res.id, (*set, *binding));
             }
             Op::CombineSampledImage { image, .. } => {
+                if is_subpass_ty(&image.ty) {
+                    return unsupported("SubpassData CombineSampledImage");
+                }
                 let res = Self::result(inst)?;
                 let h = self
                     .images
@@ -2067,6 +2070,9 @@ impl<'f> Lower<'f> {
             }
             Op::ImageSampleImplicitLod { sampled_image, coord }
             | Op::ImageSampleExplicitLod { sampled_image, coord, .. } => {
+                if is_subpass_ty(&sampled_image.ty) {
+                    return unsupported("SubpassData image sample");
+                }
                 self.require_stage(ShaderStage::Fragment, &name)?;
                 let b = self.binding_of(sampled_image)?;
                 let c = self.lanes_class(coord, Class::X, 2, &name)?;
@@ -2104,6 +2110,9 @@ impl<'f> Lower<'f> {
                 return unsupported("ImageSampleBias / ImageSampleDrefExplicitLod");
             }
             Op::ImageSampleDref { sampled_image, coord, dref } => {
+                if is_subpass_ty(&sampled_image.ty) {
+                    return unsupported("SubpassData ImageSampleDref");
+                }
                 self.require_stage(ShaderStage::Fragment, &name)?;
                 if !matches!(sampled_image.ty, Type::SampledImage(ImageDimensionality::Dim2D)) {
                     return unsupported("ImageSampleDref non-Dim2D");
@@ -2124,6 +2133,9 @@ impl<'f> Lower<'f> {
                 self.out_buf_result(inst, 1)?;
             }
             Op::ImageGather { sampled_image, coord, component } => {
+                if is_subpass_ty(&sampled_image.ty) {
+                    return unsupported("SubpassData ImageGather");
+                }
                 self.require_stage(ShaderStage::Fragment, &name)?;
                 let b = self.binding_of(sampled_image)?;
                 let c = self.lanes_class(coord, Class::X, 2, &name)?;
@@ -2141,6 +2153,9 @@ impl<'f> Lower<'f> {
                 self.out_buf_result(inst, 4)?;
             }
             Op::ImageFetch { image, coord, lod, sample } => {
+                if is_subpass_ty(&image.ty) {
+                    return unsupported("SubpassData ImageFetch");
+                }
                 if sample.is_some()
                     || matches!(
                         image.ty,
@@ -2163,6 +2178,9 @@ impl<'f> Lower<'f> {
                 self.out_buf_result(inst, 4)?;
             }
             Op::SampledImageQuerySizeLod { image, .. } => {
+                if is_subpass_ty(&image.ty) {
+                    return unsupported("SubpassData SampledImageQuerySizeLod");
+                }
                 self.require_stage(ShaderStage::Fragment, &name)?;
                 let b = self.binding_of(image)?;
                 let res = Self::result(inst)?;
@@ -2180,6 +2198,9 @@ impl<'f> Lower<'f> {
                 }
             }
             Op::ImageQuerySize(image) => {
+                if is_subpass_ty(&image.ty) {
+                    return unsupported("SubpassData ImageQuerySize");
+                }
                 self.require_stage(ShaderStage::Compute, &name)?;
                 let b = self.binding_of(image)?;
                 let res = Self::result(inst)?;
@@ -2195,6 +2216,9 @@ impl<'f> Lower<'f> {
                 }
             }
             Op::ImageTexelPointer { image, coord } => {
+                if is_subpass_ty(&image.ty) {
+                    return unsupported("SubpassData ImageTexelPointer");
+                }
                 self.require_stage(ShaderStage::Compute, &name)?;
                 let b = self.binding_of(image)?;
                 let c = self.lanes_class(coord, Class::G, 2, &name)?;
@@ -2245,6 +2269,9 @@ impl<'f> Lower<'f> {
             | Op::ImageWrite { image, coord, .. }
             | Op::ImageReadLod { image, coord, .. }
             | Op::ImageWriteLod { image, coord, .. } => {
+                if is_subpass_ty(&image.ty) {
+                    return unsupported("SubpassData image read/write");
+                }
                 self.require_stage(ShaderStage::Compute, &name)?;
                 let b = self.binding_of(image)?;
                 let c = self.lanes_class(coord, Class::G, 2, &name)?;
@@ -2577,6 +2604,13 @@ pub(crate) fn fold_immediates(vc: &mut VCode) {
             *inst = n;
         }
     }
+}
+
+fn is_subpass_ty(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Image(d) | Type::SampledImage(d) if d.is_subpass()
+    )
 }
 
 /// Lane count of an f32 vector type worth packing.

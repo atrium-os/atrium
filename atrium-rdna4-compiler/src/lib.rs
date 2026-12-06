@@ -78,6 +78,8 @@ pub struct Abi {
     pub num_workgroups: bool,
     /// Vertex shader: reads `Builtin::DrawIndex` (`base_vertex_sgpr() + 2`).
     pub draw_index: bool,
+    /// Vertex/Fragment shader: reads `Builtin::ViewIndex` (`view_index_sgpr()`).
+    pub view_index: bool,
     /// True when buffer VAs wouldn't fit inline in 16 user SGPRs or when the shader
     /// uses images, samplers, acceleration structures, or descriptor arrays:
     /// resources are loaded from the 64-bit descriptor table pointer (`desc_table_sgpr`).
@@ -110,6 +112,8 @@ impl Abi {
                 || region_uses_builtin(&f.body, atrium_gir::Builtin::LaunchSize));
         let draw_index = f.stage == Stage::Vertex
             && region_uses_builtin(&f.body, atrium_gir::Builtin::DrawIndex);
+        let view_index = matches!(f.stage, Stage::Vertex | Stage::Fragment)
+            && region_uses_builtin(&f.body, atrium_gir::Builtin::ViewIndex);
         let mut descriptor_arrays = f.descriptor_arrays.clone();
         descriptor_arrays.sort();
         descriptor_arrays.dedup();
@@ -123,6 +127,7 @@ impl Abi {
             push: f.push_bytes > 0,
             num_workgroups,
             draw_index,
+            view_index,
             descriptor_table: false,
             vs_params,
             gs_prim_export: false,
@@ -215,9 +220,15 @@ impl Abi {
     pub fn user_base(&self) -> u8 {
         if self.stage == Stage::Vertex { 8 } else { 0 }
     }
-    /// User SGPRs before the buffer addresses (vertex: attribute ring + BaseVertex + BaseInstance [+ DrawIndex]).
+    /// User SGPRs before the buffer addresses (vertex: attribute ring + BaseVertex + BaseInstance [+ DrawIndex] [+ ViewIndex]; fragment: [+ ViewIndex]).
     pub fn fixed_user(&self) -> u8 {
-        if self.stage == Stage::Vertex { 2 + u8::from(self.draw_index) + self.attr_ring_sgprs() } else { 0 }
+        match self.stage {
+            Stage::Vertex => {
+                2 + u8::from(self.draw_index) + u8::from(self.view_index) + self.attr_ring_sgprs()
+            }
+            Stage::Fragment => u8::from(self.view_index),
+            _ => 0,
+        }
     }
     /// Enable or disable per-primitive `PrimitiveId` attribute export (`gs_prim_export`),
     /// promoting descriptor-table mode if user SGPRs exceed 16.
@@ -237,6 +248,19 @@ impl Abi {
     /// SGPR of `gl_DrawIndex` when `self.draw_index` is true (`base_vertex_sgpr() + 2`).
     pub fn draw_index_sgpr(&self) -> Option<u8> {
         (self.stage == Stage::Vertex && self.draw_index).then(|| self.base_vertex_sgpr() + 2)
+    }
+    /// SGPR of `gl_ViewIndex` when `self.view_index` is true
+    /// (Vertex: `base_vertex_sgpr() + 2 + u8::from(self.draw_index)`;
+    /// Fragment: `user_base()`).
+    pub fn view_index_sgpr(&self) -> Option<u8> {
+        if !self.view_index {
+            return None;
+        }
+        match self.stage {
+            Stage::Vertex => Some(self.base_vertex_sgpr() + 2 + u8::from(self.draw_index)),
+            Stage::Fragment => Some(self.user_base()),
+            _ => None,
+        }
     }
     /// First SGPR of the single vertex buffer VA when exactly 1 vertex binding is used.
     /// The pair follows all other user SGPRs.
@@ -415,6 +439,11 @@ pub fn compile_with(f: &Function, o: &Options) -> Result<Binary, Error> {
     compile_with_abi(f, o, Abi::for_function(f))
 }
 
+/// Compile with options and a fragment FP16 export mask (`bit n`: pack `Location(n)` as 2×f16).
+pub fn compile_with_fp16(f: &Function, o: &Options, fp16_export_mask: u8) -> Result<Binary, Error> {
+    compile_with_abi_fp16(f, o, Abi::for_function(f), fp16_export_mask)
+}
+
 /// Maximum descriptor counts accepted in [`compile_with_abi`].
 pub const MAX_DESC_BUFFERS: usize = 512;
 /// Maximum image descriptors in the descriptor table.
@@ -428,6 +457,17 @@ pub const MAX_DESC_ARRAYS: usize = 512;
 
 /// Compile `f` using an explicit [`Abi`] (used by [`vertex_fetch`] and custom pipelines).
 pub fn compile_with_abi(f: &Function, o: &Options, abi: Abi) -> Result<Binary, Error> {
+    compile_with_abi_fp16(f, o, abi, 0)
+}
+
+/// Compile `f` using an explicit [`Abi`] and a fragment FP16 export mask (`bit n`
+/// packs `OutputKind::Location(n)` as 2×f16 for `SPI_SHADER_FP16_ABGR`).
+pub fn compile_with_abi_fp16(
+    f: &Function,
+    o: &Options,
+    abi: Abi,
+    fp16_export_mask: u8,
+) -> Result<Binary, Error> {
     atrium_gir::verify::verify(f).map_err(|e| Error::Internal(format!("invalid GIR: {e:?}")))?;
     if f.workgroup_bytes > 64 * 1024 {
         return Err(Error::Unsupported("more than 64 KiB of workgroup memory".into()));
@@ -469,7 +509,7 @@ pub fn compile_with_abi(f: &Function, o: &Options, abi: Abi) -> Result<Binary, E
         return Err(Error::Unsupported("more than 16 stage varyings".into()));
     }
     let u = atrium_gir::passes::uniformity::analyse(f);
-    let mut is = isel::Isel::new(f, &u, &abi);
+    let mut is = isel::Isel::new(f, &u, &abi, fp16_export_mask);
     is.run()?;
     let total_lds = is.lds_bytes.max(f.workgroup_bytes);
     if total_lds > 64 * 1024 {

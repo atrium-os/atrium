@@ -150,6 +150,7 @@ impl<'a> V<'a> {
                 ImageDim::Dim1D => 1,
                 ImageDim::Dim2D => 2,
                 ImageDim::Dim3D | ImageDim::Dim2DArray | ImageDim::Cube => 3,
+                ImageDim::SubpassData | ImageDim::SubpassDataMs => return false,
             };
             coord_ty.scalar() == Scalar::F32 && coord_ty.comps() >= min_comps
         };
@@ -187,6 +188,7 @@ impl<'a> V<'a> {
         }
         let ok = match &inst.op {
             Op::Builtin(Builtin::DrawIndex) => self.f.stage == Stage::Vertex && res == Some(Ty::I32),
+            Op::Builtin(Builtin::ViewIndex) => matches!(self.f.stage, Stage::Vertex | Stage::Fragment) && res == Some(Ty::I32),
             Op::Const(_) => matches!(res, Some(Ty::S(s)) if s != Scalar::I64),
             Op::ConstI64(_) => res == Some(Ty::I64),
             Op::Builtin(_) => matches!(res, Some(Ty::S(_))) || matches!(inst.op, Op::Builtin(_)),
@@ -313,8 +315,24 @@ impl<'a> V<'a> {
             Op::ImageSampleDref { coord, dref, lod, dim, .. } => {
                 image_coord_ok(ty(*coord), *dim) && ty(*dref) == Ty::F32 && lod.map_or(true, |l| ty(l) == Ty::F32) && res == Some(Ty::F32)
             }
-            Op::ImageLoad { coord, lod, sample, .. } => {
-                ty(*coord).scalar() == Scalar::I32
+            Op::ImageLoad { coord, lod, sample, dim, .. } => {
+                let subpass_ok = match dim {
+                    ImageDim::SubpassData => {
+                        self.f.stage == Stage::Fragment
+                            && lod.is_none()
+                            && sample.is_none()
+                            && ty(*coord) == Ty::V(Scalar::I32, 2)
+                    }
+                    ImageDim::SubpassDataMs => {
+                        self.f.stage == Stage::Fragment
+                            && lod.is_none()
+                            && sample.is_some()
+                            && ty(*coord) == Ty::V(Scalar::I32, 2)
+                    }
+                    _ => true,
+                };
+                subpass_ok
+                    && ty(*coord).scalar() == Scalar::I32
                     && lod.map_or(true, |l| ty(l) == Ty::I32)
                     && sample.map_or(true, |s| ty(s) == Ty::I32 && lod.is_none() && (2..=3).contains(&ty(*coord).comps()))
                     && matches!(res, Some(Ty::V(_, 4)))

@@ -285,6 +285,8 @@ pub struct Invocation {
     pub front_facing: bool,
     /// `gl_PrimitiveID`.
     pub primitive_id: u32,
+    /// `gl_ViewIndex`.
+    pub view_index: u32,
     /// Raw bits of each of [`Function::inputs`], per component.
     pub inputs: Vec<Vec<u32>>,
 }
@@ -962,7 +964,8 @@ impl<'a> Wg<'a> {
                         Builtin::SubgroupId => [l as u32 / SUBGROUP_SIZE, 0, 0, 0],
                         Builtin::NumSubgroups => [(self.n as u32).div_ceil(SUBGROUP_SIZE), 0, 0, 0],
                         Builtin::VertexIndex | Builtin::InstanceIndex | Builtin::BaseVertex | Builtin::BaseInstance
-                        | Builtin::DrawIndex | Builtin::FragCoord | Builtin::FrontFacing | Builtin::PrimitiveId => {
+                        | Builtin::DrawIndex | Builtin::FragCoord | Builtin::FrontFacing | Builtin::PrimitiveId
+                        | Builtin::ViewIndex => {
                             let Some(g) = self.gfx.get(l) else { return err(format!("{k:?} outside a graphics stage")) };
                             match k {
                                 Builtin::VertexIndex => [g.vertex_index, 0, 0, 0],
@@ -972,6 +975,7 @@ impl<'a> Wg<'a> {
                                 Builtin::DrawIndex => [g.draw_index, 0, 0, 0],
                                 Builtin::FragCoord => g.frag_coord.map(f32::to_bits),
                                 Builtin::FrontFacing => [g.front_facing as u32, 0, 0, 0],
+                                Builtin::ViewIndex => [g.view_index, 0, 0, 0],
                                 _ => [g.primitive_id, 0, 0, 0],
                             }
                         }
@@ -1130,10 +1134,22 @@ impl<'a> Wg<'a> {
                     let pass = if ref_z <= rgba[0] { 1.0f32 } else { 0.0f32 };
                     Some([pass.to_bits(), 0, 0, 0])
                 }
-                Op::ImageLoad { image, coord, .. } => {
+                Op::ImageLoad { image, coord, dim, .. } => {
                     let img = self.images.get(image).ok_or_else(|| InterpError(format!("image {image:?} not bound")))?;
                     let c = self.get(*coord, l);
-                    let rgba = img.fetch(c[0] as i32, c[1] as i32);
+                    let rgba = if dim.is_subpass() {
+                        if self.f.stage != Stage::Fragment {
+                            return err("SubpassData ImageLoad outside Fragment stage".into());
+                        }
+                        let Some(g) = self.gfx.get(l) else {
+                            return err("SubpassData ImageLoad outside a graphics stage".into());
+                        };
+                        let px = (g.frag_coord[0].floor() as i32).wrapping_add(c[0] as i32);
+                        let py = (g.frag_coord[1].floor() as i32).wrapping_add(c[1] as i32);
+                        img.fetch(px, py)
+                    } else {
+                        img.fetch(c[0] as i32, c[1] as i32)
+                    };
                     Some(rgba.map(f32::to_bits))
                 }
                 Op::ImageStore { image, coord, texel } => {

@@ -461,37 +461,150 @@ pub fn draw(d: &Draw) -> Result<Vec<u32>, &'static str> {
 pub enum ColorFormat {
     /// 8-bit single-channel R UNORM (`COLOR_8`, `NUMBER_UNORM`, `SWAP_STD`).
     R8Unorm,
+    /// 8-bit single-channel R SNORM (`COLOR_8`, `NUMBER_SNORM`, `SWAP_STD`).
+    R8Snorm,
+    /// 8-bit single-channel R UINT (`COLOR_8`, `NUMBER_UINT`, `SWAP_STD`).
+    R8Uint,
+    /// 8-bit single-channel R SINT (`COLOR_8`, `NUMBER_SINT`, `SWAP_STD`).
+    R8Sint,
     /// 8-bit two-channel RG UNORM (`COLOR_8_8`, `NUMBER_UNORM`, `SWAP_STD`).
     Rg8Unorm,
+    /// 8-bit two-channel RG SNORM (`COLOR_8_8`, `NUMBER_SNORM`, `SWAP_STD`).
+    Rg8Snorm,
+    /// 8-bit two-channel RG UINT (`COLOR_8_8`, `NUMBER_UINT`, `SWAP_STD`).
+    Rg8Uint,
+    /// 8-bit two-channel RG SINT (`COLOR_8_8`, `NUMBER_SINT`, `SWAP_STD`).
+    Rg8Sint,
     /// 8-bit per channel RGBA UNORM (`COLOR_8_8_8_8`, `NUMBER_UNORM`, `SWAP_STD`).
     Rgba8Unorm,
+    /// 8-bit per channel RGBA SNORM (`COLOR_8_8_8_8`, `NUMBER_SNORM`, `SWAP_STD`).
+    Rgba8Snorm,
+    /// 8-bit per channel RGBA UINT (`COLOR_8_8_8_8`, `NUMBER_UINT`, `SWAP_STD`).
+    Rgba8Uint,
+    /// 8-bit per channel RGBA SINT (`COLOR_8_8_8_8`, `NUMBER_SINT`, `SWAP_STD`).
+    Rgba8Sint,
     /// 8-bit per channel BGRA UNORM (`COLOR_8_8_8_8`, `NUMBER_UNORM`, `SWAP_ALT`).
     Bgra8Unorm,
     /// 8-bit per channel RGBA sRGB (`COLOR_8_8_8_8`, `NUMBER_SRGB`, `SWAP_STD`).
     Rgba8Srgb,
     /// 8-bit per channel BGRA sRGB (`COLOR_8_8_8_8`, `NUMBER_SRGB`, `SWAP_ALT`).
     Bgra8Srgb,
-    /// Packed 10-bit RGB, 2-bit Alpha UNORM (`COLOR_2_10_10_10`, `NUMBER_UNORM`, `SWAP_STD`).
-    Rgb10A2Unorm,
+    /// 16-bit single-channel R UNORM (`COLOR_16`, `NUMBER_UNORM`, `SWAP_STD`).
+    R16Unorm,
+    /// 16-bit single-channel R SNORM (`COLOR_16`, `NUMBER_SNORM`, `SWAP_STD`).
+    R16Snorm,
+    /// 16-bit single-channel R UINT (`COLOR_16`, `NUMBER_UINT`, `SWAP_STD`).
+    R16Uint,
+    /// 16-bit single-channel R SINT (`COLOR_16`, `NUMBER_SINT`, `SWAP_STD`).
+    R16Sint,
+    /// 16-bit single-channel R half-float (`COLOR_16`, `NUMBER_FLOAT`, `SWAP_STD`).
+    R16Sfloat,
+    /// 16-bit two-channel RG UNORM (`COLOR_16_16`, `NUMBER_UNORM`, `SWAP_STD`).
+    Rg16Unorm,
+    /// 16-bit two-channel RG SNORM (`COLOR_16_16`, `NUMBER_SNORM`, `SWAP_STD`).
+    Rg16Snorm,
+    /// 16-bit two-channel RG UINT (`COLOR_16_16`, `NUMBER_UINT`, `SWAP_STD`).
+    Rg16Uint,
+    /// 16-bit two-channel RG SINT (`COLOR_16_16`, `NUMBER_SINT`, `SWAP_STD`).
+    Rg16Sint,
+    /// 16-bit two-channel RG half-float (`COLOR_16_16`, `NUMBER_FLOAT`, `SWAP_STD`).
+    Rg16Sfloat,
+    /// 16-bit per channel RGBA UNORM (`COLOR_16_16_16_16`, `NUMBER_UNORM`, `SWAP_STD`).
+    Rgba16Unorm,
+    /// 16-bit per channel RGBA SNORM (`COLOR_16_16_16_16`, `NUMBER_SNORM`, `SWAP_STD`).
+    Rgba16Snorm,
+    /// 16-bit per channel RGBA UINT (`COLOR_16_16_16_16`, `NUMBER_UINT`, `SWAP_STD`).
+    Rgba16Uint,
+    /// 16-bit per channel RGBA SINT (`COLOR_16_16_16_16`, `NUMBER_SINT`, `SWAP_STD`).
+    Rgba16Sint,
     /// 16-bit half-float RGBA (`COLOR_16_16_16_16`, `NUMBER_FLOAT`, `SWAP_STD`).
     Rgba16F,
+    /// 32-bit single-channel R SINT (`COLOR_32`, `NUMBER_SINT`, `SWAP_STD`).
+    R32Sint,
+    /// 32-bit two-channel RG UINT (`COLOR_32_32`, `NUMBER_UINT`, `SWAP_STD`).
+    Rg32Uint,
+    /// 32-bit two-channel RG SINT (`COLOR_32_32`, `NUMBER_SINT`, `SWAP_STD`).
+    Rg32Sint,
+    /// 32-bit two-channel RG float (`COLOR_32_32`, `NUMBER_FLOAT`, `SWAP_STD`).
+    Rg32Sfloat,
+    /// 32-bit per channel RGBA UINT (`COLOR_32_32_32_32`, `NUMBER_UINT`, `SWAP_STD`).
+    Rgba32Uint,
+    /// 32-bit per channel RGBA SINT (`COLOR_32_32_32_32`, `NUMBER_SINT`, `SWAP_STD`).
+    Rgba32Sint,
     /// 32-bit float RGBA (`COLOR_32_32_32_32`, `NUMBER_FLOAT`, `SWAP_STD`).
     Rgba32F,
+    /// Packed 10-bit RGB, 2-bit Alpha UNORM (`COLOR_2_10_10_10`, `NUMBER_UNORM`, `SWAP_STD`).
+    Rgb10A2Unorm,
+    /// Packed 11-bit R, 11-bit G, 10-bit B unsigned float (`COLOR_10_11_11`, `NUMBER_FLOAT`, `SWAP_STD`).
+    B10G11R11Ufloat,
+    /// Packed 5-bit R, 6-bit G, 5-bit B UNORM (`COLOR_5_6_5`, `NUMBER_UNORM`, `SWAP_ALT`).
+    R5G6B5Unorm,
 }
 
 impl ColorFormat {
+    /// Returns `true` for integer (`Uint` / `Sint`) color formats, where GFX12 CB
+    /// blending must be bypassed (`BLEND_BYPASS = 1`, `CB_BLENDn_CONTROL = 0`).
+    pub const fn is_integer(self) -> bool {
+        matches!(
+            self,
+            Self::R8Uint
+                | Self::R8Sint
+                | Self::Rg8Uint
+                | Self::Rg8Sint
+                | Self::Rgba8Uint
+                | Self::Rgba8Sint
+                | Self::R16Uint
+                | Self::R16Sint
+                | Self::Rg16Uint
+                | Self::Rg16Sint
+                | Self::Rgba16Uint
+                | Self::Rgba16Sint
+                | Self::R32Sint
+                | Self::Rg32Uint
+                | Self::Rg32Sint
+                | Self::Rgba32Uint
+                | Self::Rgba32Sint
+        )
+    }
+
     /// Bytes per pixel.
     pub const fn bytes_per_pixel(self) -> u32 {
         match self {
-            Self::R8Unorm => 1,
-            Self::Rg8Unorm => 2,
+            Self::R8Unorm | Self::R8Snorm | Self::R8Uint | Self::R8Sint => 1,
+            Self::Rg8Unorm
+            | Self::Rg8Snorm
+            | Self::Rg8Uint
+            | Self::Rg8Sint
+            | Self::R16Unorm
+            | Self::R16Snorm
+            | Self::R16Uint
+            | Self::R16Sint
+            | Self::R16Sfloat
+            | Self::R5G6B5Unorm => 2,
             Self::Rgba8Unorm
+            | Self::Rgba8Snorm
+            | Self::Rgba8Uint
+            | Self::Rgba8Sint
             | Self::Bgra8Unorm
             | Self::Rgba8Srgb
             | Self::Bgra8Srgb
-            | Self::Rgb10A2Unorm => 4,
-            Self::Rgba16F => 8,
-            Self::Rgba32F => 16,
+            | Self::Rg16Unorm
+            | Self::Rg16Snorm
+            | Self::Rg16Uint
+            | Self::Rg16Sint
+            | Self::Rg16Sfloat
+            | Self::R32Sint
+            | Self::Rgb10A2Unorm
+            | Self::B10G11R11Ufloat => 4,
+            Self::Rgba16Unorm
+            | Self::Rgba16Snorm
+            | Self::Rgba16Uint
+            | Self::Rgba16Sint
+            | Self::Rgba16F
+            | Self::Rg32Uint
+            | Self::Rg32Sint
+            | Self::Rg32Sfloat => 8,
+            Self::Rgba32Uint | Self::Rgba32Sint | Self::Rgba32F => 16,
         }
     }
 
@@ -516,30 +629,126 @@ impl ColorFormat {
     }
 
     /// Packed `CB_COLORn_INFO` value for linear targets.
-    const fn cb_color_info(self) -> u32 {
+    pub const fn cb_color_info(self) -> u32 {
         // ColorFormat enum in gfx12.json:
-        // COLOR_8 = 1, COLOR_8_8 = 3, COLOR_2_10_10_10 = 9,
-        // COLOR_8_8_8_8 = 10, COLOR_16_16_16_16 = 12, COLOR_32_32_32_32 = 14
-        // SurfaceNumber: UNORM = 0, SRGB = 6, FLOAT = 7
+        // COLOR_8 = 1, COLOR_16 = 2, COLOR_8_8 = 3, COLOR_32 = 4, COLOR_16_16 = 5,
+        // COLOR_10_11_11 = 6, COLOR_2_10_10_10 = 9, COLOR_8_8_8_8 = 10,
+        // COLOR_32_32 = 11, COLOR_16_16_16_16 = 12, COLOR_32_32_32_32 = 14,
+        // COLOR_5_6_5 = 16
+        // SurfaceNumber: UNORM = 0, SNORM = 1, UINT = 4, SINT = 5, SRGB = 6, FLOAT = 7
         // SurfaceSwap: SWAP_STD = 0, SWAP_ALT = 1
         let (fmt, num_type, swap, blend_clamp) = match self {
             Self::R8Unorm => (1u32, 0u32, 0u32, 1u32),
+            Self::R8Snorm => (1, 1, 0, 1),
+            Self::R8Uint => (1, 4, 0, 0),
+            Self::R8Sint => (1, 5, 0, 0),
             Self::Rg8Unorm => (3, 0, 0, 1),
+            Self::Rg8Snorm => (3, 1, 0, 1),
+            Self::Rg8Uint => (3, 4, 0, 0),
+            Self::Rg8Sint => (3, 5, 0, 0),
             Self::Rgba8Unorm => (10, 0, 0, 1),
+            Self::Rgba8Snorm => (10, 1, 0, 1),
+            Self::Rgba8Uint => (10, 4, 0, 0),
+            Self::Rgba8Sint => (10, 5, 0, 0),
             Self::Bgra8Unorm => (10, 0, 1, 1),
             Self::Rgba8Srgb => (10, 6, 0, 1),
             Self::Bgra8Srgb => (10, 6, 1, 1),
-            Self::Rgb10A2Unorm => (9, 0, 0, 1),
+            Self::R16Unorm => (2, 0, 0, 1),
+            Self::R16Snorm => (2, 1, 0, 1),
+            Self::R16Uint => (2, 4, 0, 0),
+            Self::R16Sint => (2, 5, 0, 0),
+            Self::R16Sfloat => (2, 7, 0, 0),
+            Self::Rg16Unorm => (5, 0, 0, 1),
+            Self::Rg16Snorm => (5, 1, 0, 1),
+            Self::Rg16Uint => (5, 4, 0, 0),
+            Self::Rg16Sint => (5, 5, 0, 0),
+            Self::Rg16Sfloat => (5, 7, 0, 0),
+            Self::Rgba16Unorm => (12, 0, 0, 1),
+            Self::Rgba16Snorm => (12, 1, 0, 1),
+            Self::Rgba16Uint => (12, 4, 0, 0),
+            Self::Rgba16Sint => (12, 5, 0, 0),
             Self::Rgba16F => (12, 7, 0, 0),
+            Self::R32Sint => (4, 5, 0, 0),
+            Self::Rg32Uint => (11, 4, 0, 0),
+            Self::Rg32Sint => (11, 5, 0, 0),
+            Self::Rg32Sfloat => (11, 7, 0, 0),
+            Self::Rgba32Uint => (14, 4, 0, 0),
+            Self::Rgba32Sint => (14, 5, 0, 0),
             Self::Rgba32F => (14, 7, 0, 0),
+            Self::Rgb10A2Unorm => (9, 0, 0, 1),
+            Self::B10G11R11Ufloat => (6, 7, 0, 0),
+            Self::R5G6B5Unorm => (16, 0, 1, 1),
         };
-        fmt | (num_type << 8) | (swap << 11) | (blend_clamp << 15) | (1 << 17) // SIMPLE_FLOAT = 1
+        let blend_bypass = if self.is_integer() { 1u32 << 16 } else { 0u32 };
+        fmt | (num_type << 8)
+            | (swap << 11)
+            | (blend_clamp << 15)
+            | blend_bypass
+            | (1 << 17) // SIMPLE_FLOAT = 1
     }
 
-    /// `SPI_SHADER_COL_FORMAT` nibble (`SPI_SHADER_32_ABGR = 9`).
-    const fn spi_col_format(self) -> u32 {
+    /// `SPI_SHADER_COL_FORMAT` nibble (`SPI_SHADER_32_ABGR = 9` for uncompressed 32-bit PS exports).
+    pub const fn spi_shader_col_format(self) -> u32 {
         let _ = self;
         9
+    }
+
+    /// True if this format supports (and on GFX12 requires for full separate
+    /// alpha blending / RB+ downconversion) packed FP16 PS exports
+    /// (`SPI_SHADER_FP16_ABGR = 4`).
+    pub const fn prefers_fp16_export(self) -> bool {
+        matches!(
+            self,
+            Self::R8Unorm
+                | Self::R8Snorm
+                | Self::Rg8Unorm
+                | Self::Rg8Snorm
+                | Self::Rgba8Unorm
+                | Self::Rgba8Snorm
+                | Self::Bgra8Unorm
+                | Self::Rgba8Srgb
+                | Self::Bgra8Srgb
+                | Self::R5G6B5Unorm
+                | Self::Rgb10A2Unorm
+                | Self::B10G11R11Ufloat
+                | Self::R16Sfloat
+                | Self::Rg16Sfloat
+                | Self::Rgba16F
+        )
+    }
+
+    /// `SX_PS_DOWNCONVERT` 4-bit field when using `SPI_SHADER_FP16_ABGR`.
+    pub const fn sx_ps_downconvert_fp16(self) -> u32 {
+        match self {
+            Self::R8Unorm
+            | Self::R8Snorm
+            | Self::Rg8Unorm
+            | Self::Rg8Snorm
+            | Self::Rgba8Unorm
+            | Self::Rgba8Snorm
+            | Self::Bgra8Unorm
+            | Self::Rgba8Srgb
+            | Self::Bgra8Srgb => 5, // SX_RT_EXPORT_8_8_8_8
+            Self::R5G6B5Unorm => 6,     // SX_RT_EXPORT_5_6_5
+            Self::Rgb10A2Unorm => 4,    // SX_RT_EXPORT_2_10_10_10
+            Self::B10G11R11Ufloat => 3, // SX_RT_EXPORT_10_11_11
+            _ => 0,                     // SX_RT_EXPORT_NO_CONVERSION
+        }
+    }
+
+    /// `SX_BLEND_OPT_EPSILON` 4-bit field when using `SPI_SHADER_FP16_ABGR`.
+    pub const fn sx_blend_opt_epsilon_fp16(self) -> u32 {
+        match self {
+            Self::R8Unorm
+            | Self::R8Snorm
+            | Self::Rg8Unorm
+            | Self::Rg8Snorm
+            | Self::Rgba8Unorm
+            | Self::Rgba8Snorm
+            | Self::Bgra8Unorm => 6, // 8BIT_FORMAT_0_5
+            Self::R5G6B5Unorm => 4, // 6BIT_FORMAT_0_5
+            _ => 0,
+        }
     }
 
     /// Required byte footprint for a single-mip `SW_64KB_2D` color plane with
@@ -1185,6 +1394,10 @@ pub struct GraphicsPipelineState {
     /// Coordinates with `Abi::draw_index_sgpr()` (`base_vertex_sgpr + 2`) so
     /// direct draws write `0` and `DRAW_INDIRECT_MULTI` writes `[BaseVertex, BaseInstance, DrawIndex]`.
     pub vs_draw_index_sgpr_offset: Option<u8>,
+    /// Optional VS user-SGPR offset (`0..=15`) of `gl_ViewIndex` (`BuiltIn::ViewIndex`).
+    pub vs_view_index_sgpr_offset: Option<u8>,
+    /// Optional PS user-SGPR offset (`0..=15`) of `gl_ViewIndex` (`BuiltIn::ViewIndex`).
+    pub ps_view_index_sgpr_offset: Option<u8>,
     /// Input primitive topology.
     pub topology: PrimitiveTopology,
     /// Enable primitive restart index (`0xFFFF` for u16 / `0xFFFF_FFFF` for u32, or custom).
@@ -1208,6 +1421,10 @@ pub struct GraphicsPipelineState {
     pub blend_constants: [f32; 4],
     /// MSAA sample count (`1` or `4`, must match the active render pass).
     pub sample_count: u8,
+    /// Bitmask of color attachments (`0..num_color_attachments`) whose fragment
+    /// shader writes packed 2×f16 exports (`SPI_SHADER_FP16_ABGR = 4`) with
+    /// matching `SX_PS_DOWNCONVERT` / `SX_BLEND_OPT_EPSILON`.
+    pub ps_fp16_export_mask: u8,
 }
 
 /// Alias matching [`GraphicsPipelineState`].
@@ -1234,6 +1451,8 @@ impl Default for GraphicsPipelineState {
             ps_primitive_id: false,
             vs_base_vertex_sgpr_offset: None,
             vs_draw_index_sgpr_offset: None,
+            vs_view_index_sgpr_offset: None,
+            ps_view_index_sgpr_offset: None,
             topology: PrimitiveTopology::TriangleList,
             primitive_restart_enable: false,
             primitive_restart_index: u32::MAX,
@@ -1244,6 +1463,7 @@ impl Default for GraphicsPipelineState {
             logic_op: LogicOp::Copy,
             blend_constants: [0.0; 4],
             sample_count: 1,
+            ps_fp16_export_mask: 0,
         }
     }
 }
@@ -1343,11 +1563,14 @@ pub struct RenderPassBuilder {
     pass_extent: (u32, u32),
     pass_sample_count: u8,
     num_color_attachments: usize,
+    color_formats: Vec<ColorFormat>,
     depth_format: Option<DepthStencilFormat>,
     has_pipeline: bool,
     db_written_since_flush: bool,
     vs_base_vertex_sgpr_offset: Option<u8>,
     vs_draw_index_sgpr_offset: Option<u8>,
+    vs_view_index_sgpr_offset: Option<u8>,
+    ps_view_index_sgpr_offset: Option<u8>,
     active_occlusion_queries: u32,
 }
 
@@ -1367,11 +1590,14 @@ impl RenderPassBuilder {
             pass_extent: (0, 0),
             pass_sample_count: 1,
             num_color_attachments: 0,
+            color_formats: Vec::new(),
             depth_format: None,
             has_pipeline: false,
             db_written_since_flush: false,
             vs_base_vertex_sgpr_offset: None,
             vs_draw_index_sgpr_offset: None,
+            vs_view_index_sgpr_offset: None,
+            ps_view_index_sgpr_offset: None,
             active_occlusion_queries: 0,
         }
     }
@@ -1511,6 +1737,7 @@ impl RenderPassBuilder {
         self.pass_extent = (desc.width, desc.height);
         self.pass_sample_count = desc.sample_count;
         self.num_color_attachments = desc.color_attachments.len();
+        self.color_formats = desc.color_attachments.iter().map(|a| a.format).collect();
         self.depth_format = desc.depth_stencil.map(|d| d.format);
         self.db_written_since_flush = false;
         self.active_occlusion_queries = 0;
@@ -1646,7 +1873,7 @@ impl RenderPassBuilder {
 
         for (i, att) in atts.iter().enumerate() {
             mask |= 0xf << (4 * i);
-            spi_col_fmt |= att.format.spi_col_format() << (4 * i);
+            spi_col_fmt |= att.format.spi_shader_col_format() << (4 * i);
         }
         self.g.reg(CB_TARGET_MASK, mask);
         self.g.reg(CB_SHADER_MASK, mask);
@@ -1848,6 +2075,26 @@ impl RenderPassBuilder {
                 }
             }
         }
+        if let Some(off) = s.vs_view_index_sgpr_offset {
+            if usize::from(off) >= MAX_USER_SGPRS {
+                return Err("vs_view_index_sgpr_offset exceeds 15");
+            }
+            if let Some(base) = s.vs_base_vertex_sgpr_offset {
+                if off == base || off == base + 1 {
+                    return Err("vs_view_index_sgpr_offset overlaps vs_base_vertex_sgpr_offset");
+                }
+            }
+            if let Some(draw_id) = s.vs_draw_index_sgpr_offset {
+                if off == draw_id {
+                    return Err("vs_view_index_sgpr_offset overlaps vs_draw_index_sgpr_offset");
+                }
+            }
+        }
+        if let Some(off) = s.ps_view_index_sgpr_offset {
+            if usize::from(off) >= MAX_USER_SGPRS {
+                return Err("ps_view_index_sgpr_offset exceeds 15");
+            }
+        }
         // Flush prior DB depth/stencil writes before changing DB pipeline state.
         self.flush_db_if_dirty();
 
@@ -1902,8 +2149,10 @@ impl RenderPassBuilder {
             let b = s.blend_attachments.get(i).copied().unwrap_or_default();
             target_mask |= u32::from(b.color_write_mask & 0xf) << (4 * i);
             shader_mask |= 0xf << (4 * i);
-            // GFX12 CB_BLENDn_CONTROL.ENABLE overrides ROP3 when set; keep 0 when logic_op_enable is true.
-            let reg_val = if !s.logic_op_enable && b.blend_enable {
+            let is_integer_att = self.color_formats.get(i).is_some_and(|f| f.is_integer());
+            // GFX12 CB_BLENDn_CONTROL.ENABLE overrides ROP3 when set; keep 0 when logic_op_enable
+            // is true or when the bound attachment is an integer format.
+            let reg_val = if !s.logic_op_enable && !is_integer_att && b.blend_enable {
                 (b.src_color_blend_factor as u32)
                     | ((b.color_blend_op as u32) << 5)
                     | ((b.dst_color_blend_factor as u32) << 8)
@@ -1919,6 +2168,34 @@ impl RenderPassBuilder {
         }
         self.g.reg(CB_TARGET_MASK, target_mask);
         self.g.reg(CB_SHADER_MASK, shader_mask);
+        let valid_mask: u8 = if self.num_color_attachments >= 8 {
+            u8::MAX
+        } else {
+            (1u8 << self.num_color_attachments) - 1
+        };
+        if (s.ps_fp16_export_mask & !valid_mask) != 0 {
+            return Err("ps_fp16_export_mask references unbound color attachment");
+        }
+        if self.num_color_attachments > 0 {
+            let mut spi_col_fmt = 0u32;
+            let mut sx_downconvert = 0u32;
+            let mut sx_epsilon = 0u32;
+            for (i, &fmt) in self.color_formats.iter().enumerate() {
+                if (s.ps_fp16_export_mask & (1u8 << i)) != 0 {
+                    if !fmt.prefers_fp16_export() {
+                        return Err("ps_fp16_export_mask set for incompatible color format");
+                    }
+                    spi_col_fmt |= 4u32 << (4 * i);
+                    sx_downconvert |= fmt.sx_ps_downconvert_fp16() << (4 * i);
+                    sx_epsilon |= fmt.sx_blend_opt_epsilon_fp16() << (4 * i);
+                } else {
+                    spi_col_fmt |= fmt.spi_shader_col_format() << (4 * i);
+                }
+            }
+            self.g.reg(SPI_SHADER_COL_FORMAT, spi_col_fmt);
+            self.g.reg(SX_PS_DOWNCONVERT, sx_downconvert);
+            self.g.reg(SX_BLEND_OPT_EPSILON, sx_epsilon);
+        }
         let cb_mode = if self.num_color_attachments > 0 { 1u32 } else { 0u32 }; // CB_NORMAL vs CB_DISABLE
         let rop3 = if s.logic_op_enable {
             s.logic_op.rop3()
@@ -2068,6 +2345,8 @@ impl RenderPassBuilder {
         self.has_pipeline = true;
         self.vs_base_vertex_sgpr_offset = s.vs_base_vertex_sgpr_offset;
         self.vs_draw_index_sgpr_offset = s.vs_draw_index_sgpr_offset;
+        self.vs_view_index_sgpr_offset = s.vs_view_index_sgpr_offset;
+        self.ps_view_index_sgpr_offset = s.ps_view_index_sgpr_offset;
         Ok(self)
     }
 
@@ -2208,6 +2487,21 @@ impl RenderPassBuilder {
         }
         self.g
             .regs(SPI_SHADER_USER_DATA_PS_0 + start_idx * 4, values);
+        Ok(self)
+    }
+
+    /// Update the Multiview `gl_ViewIndex` (`BuiltIn::ViewIndex`) user SGPR(s)
+    /// inside an active render pass with a bound pipeline.
+    pub fn set_view_index(&mut self, view_index: u32) -> Result<&mut Self, &'static str> {
+        if !self.in_render_pass || !self.has_pipeline {
+            return Err("set_view_index requires an active render pass and bound pipeline");
+        }
+        if let Some(off) = self.vs_view_index_sgpr_offset {
+            self.set_vs_user_sgprs(u32::from(off), &[view_index])?;
+        }
+        if let Some(off) = self.ps_view_index_sgpr_offset {
+            self.set_ps_user_sgprs(u32::from(off), &[view_index])?;
+        }
         Ok(self)
     }
 
@@ -4515,5 +4809,333 @@ mod tests {
         assert!(pkts.contains(&(op::SET_SH_REG, &[draw_id_reg, 0][..])));
         assert!(pkts.contains(&(op::SET_SH_REG, &[draw_id_reg, 1][..])));
         assert!(pkts.contains(&(op::SET_SH_REG, &[draw_id_reg, 2][..])));
+    }
+
+    #[test]
+    fn extended_color_format_encodings_and_render_pass_emission() {
+        let cases = [
+            // (ColorFormat, bpp, expected_cb_color_info, expected_spi_shader_col_format)
+            (ColorFormat::R8Snorm, 1u32, 1u32 | (1 << 8) | (1 << 15) | (1 << 17), 9u32),
+            (ColorFormat::R8Uint, 1, 1 | (4 << 8) | (1 << 16) | (1 << 17), 9),
+            (ColorFormat::R8Sint, 1, 1 | (5 << 8) | (1 << 16) | (1 << 17), 9),
+            (ColorFormat::Rg8Snorm, 2, 3 | (1 << 8) | (1 << 15) | (1 << 17), 9),
+            (ColorFormat::Rg8Uint, 2, 3 | (4 << 8) | (1 << 16) | (1 << 17), 9),
+            (ColorFormat::Rg8Sint, 2, 3 | (5 << 8) | (1 << 16) | (1 << 17), 9),
+            (ColorFormat::Rgba8Snorm, 4, 10 | (1 << 8) | (1 << 15) | (1 << 17), 9),
+            (ColorFormat::Rgba8Uint, 4, 10 | (4 << 8) | (1 << 16) | (1 << 17), 9),
+            (ColorFormat::Rgba8Sint, 4, 10 | (5 << 8) | (1 << 16) | (1 << 17), 9),
+            (ColorFormat::R16Unorm, 2, 2 | (0 << 8) | (1 << 15) | (1 << 17), 9),
+            (ColorFormat::R16Snorm, 2, 2 | (1 << 8) | (1 << 15) | (1 << 17), 9),
+            (ColorFormat::R16Uint, 2, 2 | (4 << 8) | (1 << 16) | (1 << 17), 9),
+            (ColorFormat::R16Sint, 2, 2 | (5 << 8) | (1 << 16) | (1 << 17), 9),
+            (ColorFormat::R16Sfloat, 2, 2 | (7 << 8) | (1 << 17), 9),
+            (ColorFormat::Rg16Unorm, 4, 5 | (0 << 8) | (1 << 15) | (1 << 17), 9),
+            (ColorFormat::Rg16Snorm, 4, 5 | (1 << 8) | (1 << 15) | (1 << 17), 9),
+            (ColorFormat::Rg16Uint, 4, 5 | (4 << 8) | (1 << 16) | (1 << 17), 9),
+            (ColorFormat::Rg16Sint, 4, 5 | (5 << 8) | (1 << 16) | (1 << 17), 9),
+            (ColorFormat::Rg16Sfloat, 4, 5 | (7 << 8) | (1 << 17), 9),
+            (ColorFormat::Rgba16Unorm, 8, 12 | (0 << 8) | (1 << 15) | (1 << 17), 9),
+            (ColorFormat::Rgba16Snorm, 8, 12 | (1 << 8) | (1 << 15) | (1 << 17), 9),
+            (ColorFormat::Rgba16Uint, 8, 12 | (4 << 8) | (1 << 16) | (1 << 17), 9),
+            (ColorFormat::Rgba16Sint, 8, 12 | (5 << 8) | (1 << 16) | (1 << 17), 9),
+            (ColorFormat::R32Sint, 4, 4 | (5 << 8) | (1 << 16) | (1 << 17), 9),
+            (ColorFormat::Rg32Uint, 8, 11 | (4 << 8) | (1 << 16) | (1 << 17), 9),
+            (ColorFormat::Rg32Sint, 8, 11 | (5 << 8) | (1 << 16) | (1 << 17), 9),
+            (ColorFormat::Rg32Sfloat, 8, 11 | (7 << 8) | (1 << 17), 9),
+            (ColorFormat::Rgba32Uint, 16, 14 | (4 << 8) | (1 << 16) | (1 << 17), 9),
+            (ColorFormat::Rgba32Sint, 16, 14 | (5 << 8) | (1 << 16) | (1 << 17), 9),
+            (ColorFormat::B10G11R11Ufloat, 4, 6 | (7 << 8) | (1 << 17), 9),
+            (ColorFormat::R5G6B5Unorm, 2, 16 | (0 << 8) | (1 << 11) | (1 << 15) | (1 << 17), 9),
+        ];
+
+        for (fmt, bpp, expected_info, expected_spi) in cases {
+            assert_eq!(fmt.bytes_per_pixel(), bpp);
+            assert_eq!(fmt.cb_color_info(), expected_info);
+            assert_eq!(fmt.spi_shader_col_format(), expected_spi);
+            assert_eq!(
+                fmt.checked_aligned_pitch_bytes(64),
+                Some((64 * bpp).next_multiple_of(256))
+            );
+
+            let mut desc = base_render_pass(64, 64);
+            desc.color_attachments[0].format = fmt;
+            let mut rp = RenderPassBuilder::new();
+            rp.begin_render_pass(&desc)
+                .unwrap()
+                .set_pipeline(&base_pipeline())
+                .unwrap()
+                .draw(3, 1, 0, 0)
+                .unwrap()
+                .end_render_pass()
+                .unwrap();
+            let dw = rp.into_dwords().unwrap();
+            let pkts = packets(&dw);
+            assert!(pkts.contains(&(
+                op::SET_CONTEXT_REG,
+                &[(CB_COLOR0_INFO - CTX_BASE) / 4, expected_info][..]
+            )));
+            assert!(pkts.contains(&(
+                op::SET_CONTEXT_REG,
+                &[(SPI_SHADER_COL_FORMAT - CTX_BASE) / 4, expected_spi][..]
+            )));
+        }
+    }
+
+    #[test]
+    fn multiview_set_view_index_validation_and_sgpr_updates() {
+        // Default offsets are None.
+        let def = GraphicsPipelineState::default();
+        assert_eq!(def.vs_view_index_sgpr_offset, None);
+        assert_eq!(def.ps_view_index_sgpr_offset, None);
+
+        // Reject set_view_index outside render pass or before set_pipeline.
+        let mut rp_bad = RenderPassBuilder::new();
+        assert!(rp_bad.set_view_index(0).is_err());
+        rp_bad.begin_render_pass(&base_render_pass(64, 64)).unwrap();
+        assert!(rp_bad.set_view_index(0).is_err());
+
+        // Reject out-of-range and overlapping ViewIndex SGPR offsets in set_pipeline.
+        let mut bad_vs_range = base_pipeline();
+        bad_vs_range.vs_view_index_sgpr_offset = Some(16);
+        assert!(rp_bad.set_pipeline(&bad_vs_range).is_err());
+
+        let mut bad_ps_range = base_pipeline();
+        bad_ps_range.ps_view_index_sgpr_offset = Some(16);
+        assert!(rp_bad.set_pipeline(&bad_ps_range).is_err());
+
+        for overlap in [4u8, 5u8] {
+            let mut bad_base_overlap = base_pipeline();
+            bad_base_overlap.vs_base_vertex_sgpr_offset = Some(4);
+            bad_base_overlap.vs_view_index_sgpr_offset = Some(overlap);
+            assert!(rp_bad.set_pipeline(&bad_base_overlap).is_err());
+        }
+
+        let mut bad_draw_overlap = base_pipeline();
+        bad_draw_overlap.vs_base_vertex_sgpr_offset = Some(4);
+        bad_draw_overlap.vs_draw_index_sgpr_offset = Some(6);
+        bad_draw_overlap.vs_view_index_sgpr_offset = Some(6);
+        assert!(rp_bad.set_pipeline(&bad_draw_overlap).is_err());
+
+        // Valid VS + PS ViewIndex SGPRs emit both SPI_SHADER_USER_DATA_GS_{off} and _PS_{off}.
+        let mut rp = RenderPassBuilder::new();
+        let mut pipe = base_pipeline();
+        pipe.vs_base_vertex_sgpr_offset = Some(4);
+        pipe.vs_draw_index_sgpr_offset = Some(6);
+        pipe.vs_view_index_sgpr_offset = Some(7);
+        pipe.ps_view_index_sgpr_offset = Some(3);
+
+        rp.begin_render_pass(&base_render_pass(64, 64))
+            .unwrap()
+            .set_pipeline(&pipe)
+            .unwrap()
+            .set_view_index(2)
+            .unwrap()
+            .draw(3, 1, 0, 0)
+            .unwrap()
+            .set_view_index(5)
+            .unwrap()
+            .draw(3, 1, 0, 0)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+
+        // Reject set_view_index after end_render_pass.
+        assert!(rp.set_view_index(0).is_err());
+
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        let gs7_sh = (SPI_SHADER_USER_DATA_GS_0 - SH_BASE) / 4 + 7;
+        let ps3_sh = (SPI_SHADER_USER_DATA_PS_0 - SH_BASE) / 4 + 3;
+        assert!(pkts.contains(&(op::SET_SH_REG, &[gs7_sh, 2][..])));
+        assert!(pkts.contains(&(op::SET_SH_REG, &[ps3_sh, 2][..])));
+        assert!(pkts.contains(&(op::SET_SH_REG, &[gs7_sh, 5][..])));
+        assert!(pkts.contains(&(op::SET_SH_REG, &[ps3_sh, 5][..])));
+    }
+
+    #[test]
+    fn integer_color_formats_set_blend_bypass_and_suppress_blend_control() {
+        let int_formats = [
+            ColorFormat::R8Uint,
+            ColorFormat::R8Sint,
+            ColorFormat::Rg8Uint,
+            ColorFormat::Rg8Sint,
+            ColorFormat::Rgba8Uint,
+            ColorFormat::Rgba8Sint,
+            ColorFormat::R16Uint,
+            ColorFormat::R16Sint,
+            ColorFormat::Rg16Uint,
+            ColorFormat::Rg16Sint,
+            ColorFormat::Rgba16Uint,
+            ColorFormat::Rgba16Sint,
+            ColorFormat::R32Sint,
+            ColorFormat::Rg32Uint,
+            ColorFormat::Rg32Sint,
+            ColorFormat::Rgba32Uint,
+            ColorFormat::Rgba32Sint,
+        ];
+        for fmt in int_formats {
+            assert!(fmt.is_integer());
+            assert_ne!(fmt.cb_color_info() & (1 << 16), 0);
+        }
+        for non_int in [
+            ColorFormat::Rgba8Unorm,
+            ColorFormat::Rgba16F,
+            ColorFormat::Rg32Sfloat,
+            ColorFormat::Rgba32F,
+            ColorFormat::B10G11R11Ufloat,
+            ColorFormat::R5G6B5Unorm,
+        ] {
+            assert!(!non_int.is_integer());
+            assert_eq!(non_int.cb_color_info() & (1 << 16), 0);
+        }
+
+        // Mixed attachments: MRT0 is integer (Rgba8Uint), MRT1 is float (Rgba8Unorm).
+        // Even with blend_enable = true on both, MRT0 gets CB_BLEND0_CONTROL = 0 + BLEND_BYPASS,
+        // while MRT1 still gets blending enabled.
+        let mut desc = base_render_pass(64, 64);
+        desc.color_attachments = vec![
+            ColorAttachment {
+                va: 0x2000_0000,
+                width: 64,
+                height: 64,
+                pitch_bytes: 0,
+                format: ColorFormat::Rgba8Uint,
+                sample_count: 1,
+            },
+            ColorAttachment {
+                va: 0x2100_0000,
+                width: 64,
+                height: 64,
+                pitch_bytes: 0,
+                format: ColorFormat::Rgba8Unorm,
+                sample_count: 1,
+            },
+        ];
+        let mut pipe = base_pipeline();
+        pipe.blend_attachments = vec![
+            BlendAttachmentState {
+                blend_enable: true,
+                ..Default::default()
+            },
+            BlendAttachmentState {
+                blend_enable: true,
+                src_color_blend_factor: BlendFactor::SrcAlpha,
+                dst_color_blend_factor: BlendFactor::OneMinusSrcAlpha,
+                color_blend_op: BlendOp::Add,
+                src_alpha_blend_factor: BlendFactor::One,
+                dst_alpha_blend_factor: BlendFactor::Zero,
+                alpha_blend_op: BlendOp::Add,
+                color_write_mask: 0xf,
+            },
+        ];
+
+        let mut rp = RenderPassBuilder::new();
+        rp.begin_render_pass(&desc)
+            .unwrap()
+            .set_pipeline(&pipe)
+            .unwrap()
+            .draw(3, 1, 0, 0)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        assert!(pkts.contains(&(
+            op::SET_CONTEXT_REG,
+            &[(CB_COLOR0_INFO - CTX_BASE) / 4, ColorFormat::Rgba8Uint.cb_color_info()][..]
+        )));
+        assert!(pkts.contains(&(
+            op::SET_CONTEXT_REG,
+            &[(CB_BLEND0_CONTROL - CTX_BASE) / 4, 0][..]
+        )));
+        let expected_blend1 = (BlendFactor::SrcAlpha as u32)
+            | ((BlendOp::Add as u32) << 5)
+            | ((BlendFactor::OneMinusSrcAlpha as u32) << 8)
+            | ((BlendFactor::One as u32) << 16)
+            | ((BlendOp::Add as u32) << 21)
+            | ((BlendFactor::Zero as u32) << 24)
+            | (1 << 29)
+            | (1 << 30);
+        assert!(pkts.contains(&(
+            op::SET_CONTEXT_REG,
+            &[(CB_BLEND1_CONTROL - CTX_BASE) / 4, expected_blend1][..]
+        )));
+    }
+
+    #[test]
+    fn set_pipeline_fp16_export_emits_spi_and_sx_downconvert_and_validates() {
+        // Single RGBA8 target with ps_fp16_export_mask = 1 -> SPI=0x4, DOWNCONVERT=0x5, EPSILON=0x6.
+        let mut rp = RenderPassBuilder::new();
+        let mut pipe = base_pipeline();
+        pipe.ps_fp16_export_mask = 1;
+        rp.begin_render_pass(&base_render_pass(64, 64))
+            .unwrap()
+            .set_pipeline(&pipe)
+            .unwrap()
+            .draw(3, 1, 0, 0)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        assert!(pkts.contains(&(0x69, &[(SPI_SHADER_COL_FORMAT - CTX_BASE) / 4, 0x4][..])));
+        assert!(pkts.contains(&(0x69, &[(SX_PS_DOWNCONVERT - CTX_BASE) / 4, 0x5][..])));
+        assert!(pkts.contains(&(0x69, &[(SX_BLEND_OPT_EPSILON - CTX_BASE) / 4, 0x6][..])));
+
+        // Mixed MRT: MRT0 = Rgba8Unorm (FP16), MRT1 = Rgba32F (32_ABGR).
+        let mut mrt_desc = base_render_pass(64, 64);
+        mrt_desc.color_attachments.push(ColorAttachment {
+            va: 0x3000_0000,
+            width: 64,
+            height: 64,
+            pitch_bytes: 0,
+            format: ColorFormat::Rgba32F,
+            sample_count: 1,
+        });
+        let mut rp_mrt = RenderPassBuilder::new();
+        rp_mrt
+            .begin_render_pass(&mrt_desc)
+            .unwrap()
+            .set_pipeline(&pipe)
+            .unwrap()
+            .draw(3, 1, 0, 0)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw_mrt = rp_mrt.into_dwords().unwrap();
+        let pkts_mrt = packets(&dw_mrt);
+        assert!(pkts_mrt.contains(&(0x69, &[(SPI_SHADER_COL_FORMAT - CTX_BASE) / 4, 0x94][..])));
+        assert!(pkts_mrt.contains(&(0x69, &[(SX_PS_DOWNCONVERT - CTX_BASE) / 4, 0x05][..])));
+        assert!(pkts_mrt.contains(&(0x69, &[(SX_BLEND_OPT_EPSILON - CTX_BASE) / 4, 0x06][..])));
+
+        // Reject ps_fp16_export_mask for Rgba32F, Rgba8Uint, and depth-only passes.
+        for fmt in [ColorFormat::Rgba32F, ColorFormat::Rgba8Uint] {
+            let mut bad_desc = base_render_pass(64, 64);
+            bad_desc.color_attachments[0].format = fmt;
+            let mut rp_bad = RenderPassBuilder::new();
+            rp_bad.begin_render_pass(&bad_desc).unwrap();
+            assert!(rp_bad.set_pipeline(&pipe).is_err(), "expected err for {fmt:?}");
+        }
+        let mut rp_depth = RenderPassBuilder::new();
+        rp_depth
+            .begin_render_pass(&RenderPassDesc {
+                rings_va: 0x1800_0000,
+                width: 64,
+                height: 64,
+                color_attachments: vec![],
+                depth_stencil: Some(DepthStencilAttachment {
+                    z_read_va: 0x2000_0000,
+                    z_write_va: 0x2000_0000,
+                    stencil_read_va: None,
+                    stencil_write_va: None,
+                    width: 64,
+                    height: 64,
+                    format: DepthStencilFormat::D32Sfloat,
+                    sample_count: 1,
+                }),
+                sample_count: 1,
+            })
+            .unwrap();
+        assert!(rp_depth.set_pipeline(&pipe).is_err());
     }
 }

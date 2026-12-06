@@ -64,64 +64,287 @@ pub use crate::graphics::CompareOp;
 pub enum ImageFormat {
     /// 8-bit single-channel normalized unsigned (`VK_FORMAT_R8_UNORM`).
     R8Unorm,
+    /// 8-bit single-channel normalized signed (`VK_FORMAT_R8_SNORM`).
+    R8Snorm,
+    /// 8-bit single-channel unsigned integer (`VK_FORMAT_R8_UINT`).
+    R8Uint,
+    /// 8-bit single-channel signed integer (`VK_FORMAT_R8_SINT`).
+    R8Sint,
     /// 8-bit two-channel RG normalized unsigned (`VK_FORMAT_R8G8_UNORM`).
     Rg8Unorm,
+    /// 8-bit two-channel RG normalized signed (`VK_FORMAT_R8G8_SNORM`).
+    Rg8Snorm,
+    /// 8-bit two-channel RG unsigned integer (`VK_FORMAT_R8G8_UINT`).
+    Rg8Uint,
+    /// 8-bit two-channel RG signed integer (`VK_FORMAT_R8G8_SINT`).
+    Rg8Sint,
     /// 8-bit per channel RGBA normalized unsigned (`VK_FORMAT_R8G8B8A8_UNORM`).
     Rgba8Unorm,
+    /// 8-bit per channel RGBA normalized signed (`VK_FORMAT_R8G8B8A8_SNORM`).
+    Rgba8Snorm,
+    /// 8-bit per channel RGBA unsigned integer (`VK_FORMAT_R8G8B8A8_UINT`).
+    Rgba8Uint,
+    /// 8-bit per channel RGBA signed integer (`VK_FORMAT_R8G8B8A8_SINT`).
+    Rgba8Sint,
     /// 8-bit per channel BGRA normalized unsigned (`VK_FORMAT_B8G8R8A8_UNORM`).
     Bgra8Unorm,
     /// 8-bit per channel RGBA sRGB (`VK_FORMAT_R8G8B8A8_SRGB`).
     Rgba8Srgb,
     /// 8-bit per channel BGRA sRGB (`VK_FORMAT_B8G8R8A8_SRGB`).
     Bgra8Srgb,
-    /// Packed 10-bit RGB, 2-bit Alpha normalized unsigned (`VK_FORMAT_A2B10G10R10_UNORM_PACK32`).
-    Rgb10A2Unorm,
+    /// 16-bit single-channel normalized unsigned (`VK_FORMAT_R16_UNORM`).
+    R16Unorm,
+    /// 16-bit single-channel normalized signed (`VK_FORMAT_R16_SNORM`).
+    R16Snorm,
+    /// 16-bit single-channel unsigned integer (`VK_FORMAT_R16_UINT`).
+    R16Uint,
+    /// 16-bit single-channel signed integer (`VK_FORMAT_R16_SINT`).
+    R16Sint,
+    /// 16-bit single-channel half-float (`VK_FORMAT_R16_SFLOAT`).
+    R16Sfloat,
+    /// 16-bit two-channel RG normalized unsigned (`VK_FORMAT_R16G16_UNORM`).
+    Rg16Unorm,
+    /// 16-bit two-channel RG normalized signed (`VK_FORMAT_R16G16_SNORM`).
+    Rg16Snorm,
+    /// 16-bit two-channel RG unsigned integer (`VK_FORMAT_R16G16_UINT`).
+    Rg16Uint,
+    /// 16-bit two-channel RG signed integer (`VK_FORMAT_R16G16_SINT`).
+    Rg16Sint,
+    /// 16-bit two-channel RG half-float (`VK_FORMAT_R16G16_SFLOAT`).
+    Rg16Sfloat,
+    /// 16-bit per channel RGBA normalized unsigned (`VK_FORMAT_R16G16B16A16_UNORM`).
+    Rgba16Unorm,
+    /// 16-bit per channel RGBA normalized signed (`VK_FORMAT_R16G16B16A16_SNORM`).
+    Rgba16Snorm,
+    /// 16-bit per channel RGBA unsigned integer (`VK_FORMAT_R16G16B16A16_UINT`).
+    Rgba16Uint,
+    /// 16-bit per channel RGBA signed integer (`VK_FORMAT_R16G16B16A16_SINT`).
+    Rgba16Sint,
     /// 16-bit half-float per channel RGBA (`VK_FORMAT_R16G16B16A16_SFLOAT`).
     Rgba16F,
+    /// 32-bit per channel RGBA unsigned integer (`VK_FORMAT_R32G32B32A32_UINT`).
+    Rgba32Uint,
+    /// 32-bit per channel RGBA signed integer (`VK_FORMAT_R32G32B32A32_SINT`).
+    Rgba32Sint,
     /// 32-bit float per channel RGBA (`VK_FORMAT_R32G32B32A32_SFLOAT`).
     Rgba32F,
     /// Single-channel 32-bit unsigned integer (`VK_FORMAT_R32_UINT`).
     R32Uint,
+    /// Single-channel 32-bit signed integer (`VK_FORMAT_R32_SINT`).
+    R32Sint,
     /// Single-channel 32-bit float (`VK_FORMAT_R32_SFLOAT`).
     R32Float,
+    /// Two-channel 32-bit RG unsigned integer (`VK_FORMAT_R32G32_UINT`).
+    Rg32Uint,
+    /// Two-channel 32-bit RG signed integer (`VK_FORMAT_R32G32_SINT`).
+    Rg32Sint,
+    /// Two-channel 32-bit RG float (`VK_FORMAT_R32G32_SFLOAT`).
+    Rg32Sfloat,
+    /// Packed 10-bit RGB, 2-bit Alpha normalized unsigned (`VK_FORMAT_A2B10G10R10_UNORM_PACK32`).
+    Rgb10A2Unorm,
+    /// Packed 11-bit R, 11-bit G, 10-bit B unsigned float (`VK_FORMAT_B10G11R11_UFLOAT_PACK32`).
+    B10G11R11Ufloat,
+    /// Packed 5-bit R, 6-bit G, 5-bit B normalized unsigned (`VK_FORMAT_R5G6B5_UNORM_PACK16`).
+    R5G6B5Unorm,
     /// 16-bit unsigned normalized depth sampled as R (`VK_FORMAT_D16_UNORM`).
     D16Unorm,
     /// 32-bit floating-point depth sampled as R (`VK_FORMAT_D32_SFLOAT`).
     D32Sfloat,
+    /// BC1 RGB normalized unsigned (`VK_FORMAT_BC1_RGB_UNORM_BLOCK`, 4×4 block, 8B).
+    Bc1RgbUnorm,
+    /// BC1 RGB sRGB (`VK_FORMAT_BC1_RGB_SRGB_BLOCK`, 4×4 block, 8B).
+    Bc1RgbSrgb,
+    /// BC1 RGBA normalized unsigned (`VK_FORMAT_BC1_RGBA_UNORM_BLOCK`, 4×4 block, 8B).
+    Bc1RgbaUnorm,
+    /// BC1 RGBA sRGB (`VK_FORMAT_BC1_RGBA_SRGB_BLOCK`, 4×4 block, 8B).
+    Bc1RgbaSrgb,
+    /// BC2 RGBA normalized unsigned (`VK_FORMAT_BC2_UNORM_BLOCK`, 4×4 block, 16B).
+    Bc2Unorm,
+    /// BC2 RGBA sRGB (`VK_FORMAT_BC2_SRGB_BLOCK`, 4×4 block, 16B).
+    Bc2Srgb,
+    /// BC3 RGBA normalized unsigned (`VK_FORMAT_BC3_UNORM_BLOCK`, 4×4 block, 16B).
+    Bc3Unorm,
+    /// BC3 RGBA sRGB (`VK_FORMAT_BC3_SRGB_BLOCK`, 4×4 block, 16B).
+    Bc3Srgb,
+    /// BC4 R normalized unsigned (`VK_FORMAT_BC4_UNORM_BLOCK`, 4×4 block, 8B).
+    Bc4Unorm,
+    /// BC4 R normalized signed (`VK_FORMAT_BC4_SNORM_BLOCK`, 4×4 block, 8B).
+    Bc4Snorm,
+    /// BC5 RG normalized unsigned (`VK_FORMAT_BC5_UNORM_BLOCK`, 4×4 block, 16B).
+    Bc5Unorm,
+    /// BC5 RG normalized signed (`VK_FORMAT_BC5_SNORM_BLOCK`, 4×4 block, 16B).
+    Bc5Snorm,
+    /// BC6H RGB unsigned half-float (`VK_FORMAT_BC6H_UFLOAT_BLOCK`, 4×4 block, 16B).
+    Bc6hUfloat,
+    /// BC6H RGB signed half-float (`VK_FORMAT_BC6H_SFLOAT_BLOCK`, 4×4 block, 16B).
+    Bc6hSfloat,
+    /// BC7 RGBA normalized unsigned (`VK_FORMAT_BC7_UNORM_BLOCK`, 4×4 block, 16B).
+    Bc7Unorm,
+    /// BC7 RGBA sRGB (`VK_FORMAT_BC7_SRGB_BLOCK`, 4×4 block, 16B).
+    Bc7Srgb,
 }
 
 impl ImageFormat {
-    /// Bytes per pixel/texel.
-    pub const fn bytes_per_pixel(self) -> u32 {
-        match self {
-            Self::R8Unorm => 1,
-            Self::Rg8Unorm | Self::D16Unorm => 2,
-            Self::Rgba8Unorm
-            | Self::Bgra8Unorm
-            | Self::Rgba8Srgb
-            | Self::Bgra8Srgb
-            | Self::Rgb10A2Unorm
-            | Self::R32Uint
-            | Self::R32Float
-            | Self::D32Sfloat => 4,
-            Self::Rgba16F => 8,
-            Self::Rgba32F => 16,
+    /// Returns `true` if this format is a 4×4 BC1–BC7 block-compressed format.
+    pub const fn is_bc(self) -> bool {
+        matches!(
+            self,
+            Self::Bc1RgbUnorm
+                | Self::Bc1RgbSrgb
+                | Self::Bc1RgbaUnorm
+                | Self::Bc1RgbaSrgb
+                | Self::Bc2Unorm
+                | Self::Bc2Srgb
+                | Self::Bc3Unorm
+                | Self::Bc3Srgb
+                | Self::Bc4Unorm
+                | Self::Bc4Snorm
+                | Self::Bc5Unorm
+                | Self::Bc5Snorm
+                | Self::Bc6hUfloat
+                | Self::Bc6hSfloat
+                | Self::Bc7Unorm
+                | Self::Bc7Srgb
+        )
+    }
+
+    /// Texel block extent `(width, height)` (`(4, 4)` for BC1–BC7, `(1, 1)` otherwise).
+    pub const fn block_extent(self) -> (u32, u32) {
+        if self.is_bc() {
+            (4, 4)
+        } else {
+            (1, 1)
         }
     }
 
-    /// Unified RDNA3/RDNA4 Buffer & Image Data Format ID.
+    /// Bytes per compression block (`8` for BC1/BC4, `16` for BC2/BC3/BC5/BC6H/BC7,
+    /// or [`Self::bytes_per_pixel`] for uncompressed formats).
+    pub const fn block_bytes(self) -> u32 {
+        match self {
+            Self::R8Unorm | Self::R8Snorm | Self::R8Uint | Self::R8Sint => 1,
+            Self::Rg8Unorm
+            | Self::Rg8Snorm
+            | Self::Rg8Uint
+            | Self::Rg8Sint
+            | Self::R16Unorm
+            | Self::R16Snorm
+            | Self::R16Uint
+            | Self::R16Sint
+            | Self::R16Sfloat
+            | Self::R5G6B5Unorm
+            | Self::D16Unorm => 2,
+            Self::Rgba8Unorm
+            | Self::Rgba8Snorm
+            | Self::Rgba8Uint
+            | Self::Rgba8Sint
+            | Self::Bgra8Unorm
+            | Self::Rgba8Srgb
+            | Self::Bgra8Srgb
+            | Self::Rg16Unorm
+            | Self::Rg16Snorm
+            | Self::Rg16Uint
+            | Self::Rg16Sint
+            | Self::Rg16Sfloat
+            | Self::Rgb10A2Unorm
+            | Self::B10G11R11Ufloat
+            | Self::R32Uint
+            | Self::R32Sint
+            | Self::R32Float
+            | Self::D32Sfloat => 4,
+            Self::Rgba16Unorm
+            | Self::Rgba16Snorm
+            | Self::Rgba16Uint
+            | Self::Rgba16Sint
+            | Self::Rgba16F
+            | Self::Rg32Uint
+            | Self::Rg32Sint
+            | Self::Rg32Sfloat
+            | Self::Bc1RgbUnorm
+            | Self::Bc1RgbSrgb
+            | Self::Bc1RgbaUnorm
+            | Self::Bc1RgbaSrgb
+            | Self::Bc4Unorm
+            | Self::Bc4Snorm => 8,
+            Self::Rgba32Uint
+            | Self::Rgba32Sint
+            | Self::Rgba32F
+            | Self::Bc2Unorm
+            | Self::Bc2Srgb
+            | Self::Bc3Unorm
+            | Self::Bc3Srgb
+            | Self::Bc5Unorm
+            | Self::Bc5Snorm
+            | Self::Bc6hUfloat
+            | Self::Bc6hSfloat
+            | Self::Bc7Unorm
+            | Self::Bc7Srgb => 16,
+        }
+    }
+
+    /// Bytes per pixel/texel for uncompressed formats (returns [`Self::block_bytes`]
+    /// for block-compressed formats; callers handling BCn must check [`Self::is_bc`]
+    /// and use [`Self::block_bytes`] / [`Self::block_extent`]).
+    pub const fn bytes_per_pixel(self) -> u32 {
+        self.block_bytes()
+    }
+
+    /// Unified RDNA3/RDNA4 Buffer & Image Data Format ID (`GFX11_FORMAT`).
     pub const fn hw_format(self) -> u32 {
         match self {
-            Self::R8Unorm => 1,                        // IMG_FORMAT_8_UNORM
-            Self::D16Unorm => 7,                       // IMG_FORMAT_16_UNORM
-            Self::Rg8Unorm => 14,                      // IMG_FORMAT_8_8_UNORM
-            Self::R32Uint => 20,                       // IMG_FORMAT_32_UINT
-            Self::R32Float | Self::D32Sfloat => 22,    // IMG_FORMAT_32_FLOAT
-            Self::Rgb10A2Unorm => 36,                  // IMG_FORMAT_2_10_10_10_UNORM
-            Self::Rgba8Unorm | Self::Bgra8Unorm => 42, // IMG_FORMAT_8_8_8_8_UNORM
-            Self::Rgba16F => 57,                       // IMG_FORMAT_16_16_16_16_FLOAT
-            Self::Rgba32F => 63,                       // IMG_FORMAT_32_32_32_32_FLOAT
-            Self::Rgba8Srgb | Self::Bgra8Srgb => 66,   // IMG_FORMAT_8_8_8_8_SRGB
+            Self::R8Unorm => 1,                         // IMG_FORMAT_8_UNORM
+            Self::R8Snorm => 2,                         // IMG_FORMAT_8_SNORM
+            Self::R8Uint => 5,                          // IMG_FORMAT_8_UINT
+            Self::R8Sint => 6,                          // IMG_FORMAT_8_SINT
+            Self::R16Unorm | Self::D16Unorm => 7,       // IMG_FORMAT_16_UNORM
+            Self::R16Snorm => 8,                        // IMG_FORMAT_16_SNORM
+            Self::R16Uint => 11,                        // IMG_FORMAT_16_UINT
+            Self::R16Sint => 12,                        // IMG_FORMAT_16_SINT
+            Self::R16Sfloat => 13,                      // IMG_FORMAT_16_FLOAT
+            Self::Rg8Unorm => 14,                       // IMG_FORMAT_8_8_UNORM
+            Self::Rg8Snorm => 15,                       // IMG_FORMAT_8_8_SNORM
+            Self::Rg8Uint => 18,                        // IMG_FORMAT_8_8_UINT
+            Self::Rg8Sint => 19,                        // IMG_FORMAT_8_8_SINT
+            Self::R32Uint => 20,                        // IMG_FORMAT_32_UINT
+            Self::R32Sint => 21,                        // IMG_FORMAT_32_SINT
+            Self::R32Float | Self::D32Sfloat => 22,     // IMG_FORMAT_32_FLOAT
+            Self::Rg16Unorm => 23,                      // IMG_FORMAT_16_16_UNORM
+            Self::Rg16Snorm => 24,                      // IMG_FORMAT_16_16_SNORM
+            Self::Rg16Uint => 27,                       // IMG_FORMAT_16_16_UINT
+            Self::Rg16Sint => 28,                       // IMG_FORMAT_16_16_SINT
+            Self::Rg16Sfloat => 29,                     // IMG_FORMAT_16_16_FLOAT
+            Self::B10G11R11Ufloat => 30,                // IMG_FORMAT_10_11_11_FLOAT
+            Self::Rgb10A2Unorm => 36,                   // IMG_FORMAT_2_10_10_10_UNORM
+            Self::Rgba8Unorm | Self::Bgra8Unorm => 42,  // IMG_FORMAT_8_8_8_8_UNORM
+            Self::Rgba8Snorm => 43,                     // IMG_FORMAT_8_8_8_8_SNORM
+            Self::Rgba8Uint => 46,                      // IMG_FORMAT_8_8_8_8_UINT
+            Self::Rgba8Sint => 47,                      // IMG_FORMAT_8_8_8_8_SINT
+            Self::Rg32Uint => 48,                       // IMG_FORMAT_32_32_UINT
+            Self::Rg32Sint => 49,                       // IMG_FORMAT_32_32_SINT
+            Self::Rg32Sfloat => 50,                     // IMG_FORMAT_32_32_FLOAT
+            Self::Rgba16Unorm => 51,                    // IMG_FORMAT_16_16_16_16_UNORM
+            Self::Rgba16Snorm => 52,                    // IMG_FORMAT_16_16_16_16_SNORM
+            Self::Rgba16Uint => 55,                     // IMG_FORMAT_16_16_16_16_UINT
+            Self::Rgba16Sint => 56,                     // IMG_FORMAT_16_16_16_16_SINT
+            Self::Rgba16F => 57,                        // IMG_FORMAT_16_16_16_16_FLOAT
+            Self::Rgba32Uint => 61,                     // IMG_FORMAT_32_32_32_32_UINT
+            Self::Rgba32Sint => 62,                     // IMG_FORMAT_32_32_32_32_SINT
+            Self::Rgba32F => 63,                        // IMG_FORMAT_32_32_32_32_FLOAT
+            Self::Rgba8Srgb | Self::Bgra8Srgb => 66,    // IMG_FORMAT_8_8_8_8_SRGB
+            Self::R5G6B5Unorm => 68,                    // IMG_FORMAT_5_6_5_UNORM
+            Self::Bc1RgbUnorm | Self::Bc1RgbaUnorm => 109, // IMG_FORMAT_BC1_UNORM
+            Self::Bc1RgbSrgb | Self::Bc1RgbaSrgb => 110, // IMG_FORMAT_BC1_SRGB
+            Self::Bc2Unorm => 111,                      // IMG_FORMAT_BC2_UNORM
+            Self::Bc2Srgb => 112,                       // IMG_FORMAT_BC2_SRGB
+            Self::Bc3Unorm => 113,                      // IMG_FORMAT_BC3_UNORM
+            Self::Bc3Srgb => 114,                       // IMG_FORMAT_BC3_SRGB
+            Self::Bc4Unorm => 115,                      // IMG_FORMAT_BC4_UNORM
+            Self::Bc4Snorm => 116,                      // IMG_FORMAT_BC4_SNORM
+            Self::Bc5Unorm => 117,                      // IMG_FORMAT_BC5_UNORM
+            Self::Bc5Snorm => 118,                      // IMG_FORMAT_BC5_SNORM
+            Self::Bc6hUfloat => 119,                    // IMG_FORMAT_BC6_UFLOAT
+            Self::Bc6hSfloat => 120,                    // IMG_FORMAT_BC6_SFLOAT
+            Self::Bc7Unorm => 121,                      // IMG_FORMAT_BC7_UNORM
+            Self::Bc7Srgb => 122,                       // IMG_FORMAT_BC7_SRGB
         }
     }
 
@@ -129,15 +352,64 @@ impl ImageFormat {
     pub const fn swizzle(self) -> [ChannelSwizzle; 4] {
         use ChannelSwizzle::*;
         match self {
-            Self::R8Unorm | Self::R32Uint | Self::R32Float | Self::D16Unorm | Self::D32Sfloat => {
-                [R, Zero, Zero, One]
-            }
-            Self::Rg8Unorm => [R, G, Zero, One],
+            Self::R8Unorm
+            | Self::R8Snorm
+            | Self::R8Uint
+            | Self::R8Sint
+            | Self::R16Unorm
+            | Self::R16Snorm
+            | Self::R16Uint
+            | Self::R16Sint
+            | Self::R16Sfloat
+            | Self::R32Uint
+            | Self::R32Sint
+            | Self::R32Float
+            | Self::D16Unorm
+            | Self::D32Sfloat
+            | Self::Bc4Unorm
+            | Self::Bc4Snorm => [R, Zero, Zero, One],
+            Self::Rg8Unorm
+            | Self::Rg8Snorm
+            | Self::Rg8Uint
+            | Self::Rg8Sint
+            | Self::Rg16Unorm
+            | Self::Rg16Snorm
+            | Self::Rg16Uint
+            | Self::Rg16Sint
+            | Self::Rg16Sfloat
+            | Self::Rg32Uint
+            | Self::Rg32Sint
+            | Self::Rg32Sfloat
+            | Self::Bc5Unorm
+            | Self::Bc5Snorm => [R, G, Zero, One],
+            Self::B10G11R11Ufloat
+            | Self::Bc1RgbUnorm
+            | Self::Bc1RgbSrgb
+            | Self::Bc6hUfloat
+            | Self::Bc6hSfloat => [R, G, B, One],
+            Self::R5G6B5Unorm => [B, G, R, One],
             Self::Rgba8Unorm
+            | Self::Rgba8Snorm
+            | Self::Rgba8Uint
+            | Self::Rgba8Sint
             | Self::Rgba8Srgb
             | Self::Rgb10A2Unorm
+            | Self::Rgba16Unorm
+            | Self::Rgba16Snorm
+            | Self::Rgba16Uint
+            | Self::Rgba16Sint
             | Self::Rgba16F
-            | Self::Rgba32F => [R, G, B, A],
+            | Self::Rgba32Uint
+            | Self::Rgba32Sint
+            | Self::Rgba32F
+            | Self::Bc1RgbaUnorm
+            | Self::Bc1RgbaSrgb
+            | Self::Bc2Unorm
+            | Self::Bc2Srgb
+            | Self::Bc3Unorm
+            | Self::Bc3Srgb
+            | Self::Bc7Unorm
+            | Self::Bc7Srgb => [R, G, B, A],
             Self::Bgra8Unorm | Self::Bgra8Srgb => [B, G, R, A],
         }
     }
@@ -305,9 +577,21 @@ pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static 
             }
         }
     }
-    let bpp = p.format.bytes_per_pixel();
-    let (pitch_pixels, computed_total_bytes) = if p.sw_mode == SW_MODE_64KB_2D {
-        let log2_bpp = bpp.trailing_zeros();
+    if p.format.is_bc() {
+        if p.usage != ImageUsage::Sampled {
+            return Err("block-compressed BCn images only support ImageUsage::Sampled");
+        }
+        if p.sw_mode != SW_MODE_LINEAR {
+            return Err("block-compressed BCn images only support SW_MODE_LINEAR");
+        }
+        if p.samples != 1 {
+            return Err("block-compressed BCn images do not support MSAA");
+        }
+    }
+    let (blk_w, blk_h) = p.format.block_extent();
+    let blk_bytes = p.format.block_bytes();
+    let (pitch_elems, computed_total_bytes) = if p.sw_mode == SW_MODE_64KB_2D {
+        let log2_bpp = blk_bytes.trailing_zeros();
         let log2_samples = u32::from(p.samples).trailing_zeros();
         let block_bits = 16u32
             .checked_sub(log2_bpp + log2_samples)
@@ -323,9 +607,9 @@ pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static 
             .ok_or("SW_64KB_2D tiled total byte footprint overflow")?;
         (0u32, total)
     } else {
-        let min_pitch = p
-            .width
-            .checked_mul(bpp)
+        let width_blocks = p.width.div_ceil(blk_w);
+        let min_pitch = width_blocks
+            .checked_mul(blk_bytes)
             .ok_or("image row byte size overflow")?;
         let aligned_min_pitch = min_pitch
             .checked_next_multiple_of(IMAGE_ALIGN_BYTES as u32)
@@ -334,7 +618,7 @@ pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static 
             aligned_min_pitch
         } else {
             if p.pitch_bytes < min_pitch || p.pitch_bytes % (IMAGE_ALIGN_BYTES as u32) != 0 {
-                return Err("image pitch_bytes must be >= width * bpp and 256-byte aligned");
+                return Err("image pitch_bytes must be >= min_row and 256-byte aligned");
             }
             if matches!(p.view_type, ImageViewType::Tex2DArray | ImageViewType::Cube)
                 && p.pitch_bytes != aligned_min_pitch
@@ -343,25 +627,27 @@ pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static 
             }
             p.pitch_bytes
         };
-        let pitch_pixels = pitch_bytes / bpp;
-        if pitch_pixels == 0 || pitch_pixels > MAX_IMAGE_DIM {
-            return Err("image pitch in pixels must be within 1..=16384");
+        let pitch_elems = pitch_bytes / blk_bytes;
+        if pitch_elems == 0 || pitch_elems > MAX_IMAGE_DIM {
+            return Err("image pitch in pixels/blocks must be within 1..=16384");
         }
 
         let mut one_layer_bytes: u64 = 0;
         for level in 0..p.mip_levels {
             let lw = (p.width >> level).max(1);
             let lh = (p.height >> level).max(1);
+            let lw_blocks = lw.div_ceil(blk_w);
+            let lh_blocks = lh.div_ceil(blk_h);
             let lp = if level == 0 {
                 u64::from(pitch_bytes)
             } else {
-                u64::from(lw)
-                    .checked_mul(u64::from(bpp))
+                u64::from(lw_blocks)
+                    .checked_mul(u64::from(blk_bytes))
                     .and_then(|b| b.checked_next_multiple_of(IMAGE_ALIGN_BYTES))
                     .ok_or("image mip row byte size overflow")?
             };
             let level_bytes = lp
-                .checked_mul(u64::from(lh))
+                .checked_mul(u64::from(lh_blocks))
                 .ok_or("image mip byte footprint overflow")?;
             one_layer_bytes = one_layer_bytes
                 .checked_add(level_bytes)
@@ -370,7 +656,7 @@ pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static 
         let computed_total_bytes = one_layer_bytes
             .checked_mul(u64::from(p.array_layers))
             .ok_or("image byte footprint overflow")?;
-        (pitch_pixels, computed_total_bytes)
+        (pitch_elems, computed_total_bytes)
     };
     let total_bytes = match p.byte_size {
         Some(sz) => {
@@ -418,13 +704,13 @@ pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static 
         | ((p.sw_mode & 0x1f) << 20)
         | ((p.view_type as u32) << 28);
     // SQ_IMG_RSRC_WORD4:
-    // - Tex2D (SW_MODE_LINEAR): DEPTH[13:0] | PITCH_MSB[15:14] = pitch_pixels - 1, BASE_ARRAY[29:16] = 0.
+    // - Tex2D (SW_MODE_LINEAR): DEPTH[13:0] | PITCH_MSB[15:14] = pitch_elems - 1 (pixels, or 4x4 blocks for BCn), BASE_ARRAY[29:16] = 0.
     // - Tex2D (SW_MODE_64KB_2D) / Tex2DMsaa: 0 (custom linear pitch is linear-only on GFX12).
     // - Tex2DArray / Cube: DEPTH[13:0] = array_layers - 1, BASE_ARRAY[29:16] = base_array_layer.
     let word4 = match p.view_type {
         ImageViewType::Tex2D => {
             if p.sw_mode == SW_MODE_LINEAR {
-                (pitch_pixels - 1) & 0xffff
+                (pitch_elems - 1) & 0xffff
             } else {
                 0
             }
@@ -1576,5 +1862,212 @@ mod tests {
             ..Default::default()
         })
         .is_err());
+    }
+
+    #[test]
+    fn image_descriptor_bc1_to_bc7_and_mandatory_formats() {
+        let bc_cases = [
+            (ImageFormat::Bc1RgbUnorm, 109u32, [4u32, 5, 6, 1], 8u32),
+            (ImageFormat::Bc1RgbSrgb, 110, [4, 5, 6, 1], 8),
+            (ImageFormat::Bc1RgbaUnorm, 109, [4, 5, 6, 7], 8),
+            (ImageFormat::Bc1RgbaSrgb, 110, [4, 5, 6, 7], 8),
+            (ImageFormat::Bc2Unorm, 111, [4, 5, 6, 7], 16),
+            (ImageFormat::Bc2Srgb, 112, [4, 5, 6, 7], 16),
+            (ImageFormat::Bc3Unorm, 113, [4, 5, 6, 7], 16),
+            (ImageFormat::Bc3Srgb, 114, [4, 5, 6, 7], 16),
+            (ImageFormat::Bc4Unorm, 115, [4, 0, 0, 1], 8),
+            (ImageFormat::Bc4Snorm, 116, [4, 0, 0, 1], 8),
+            (ImageFormat::Bc5Unorm, 117, [4, 5, 0, 1], 16),
+            (ImageFormat::Bc5Snorm, 118, [4, 5, 0, 1], 16),
+            (ImageFormat::Bc6hUfloat, 119, [4, 5, 6, 1], 16),
+            (ImageFormat::Bc6hSfloat, 120, [4, 5, 6, 1], 16),
+            (ImageFormat::Bc7Unorm, 121, [4, 5, 6, 7], 16),
+            (ImageFormat::Bc7Srgb, 122, [4, 5, 6, 7], 16),
+        ];
+
+        for (fmt, hw, sw, blk_bytes) in bc_cases {
+            assert!(fmt.is_bc());
+            assert_eq!(fmt.block_extent(), (4, 4));
+            assert_eq!(fmt.block_bytes(), blk_bytes);
+
+            // 64x64 -> 16x16 blocks -> min_row = 16 * blk_bytes (128 or 256) -> aligned to 256B.
+            // pitch_blocks = 256 / blk_bytes (32 for 8B, 16 for 16B).
+            // footprint = 256 * 16 = 4096 bytes.
+            let d = build_image_descriptor(&ImageDescParams {
+                va: 0x10_0000,
+                width: 64,
+                height: 64,
+                format: fmt,
+                usage: ImageUsage::Sampled,
+                byte_size: Some(4096),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!((d[1] >> 17) & 0xff, hw);
+            // WIDTH/HEIGHT stay in texels (63, 63).
+            assert_eq!(d[1] >> 30, 63 & 3);
+            assert_eq!(d[2] & 0x3fff, 63 >> 2);
+            assert_eq!((d[2] >> 14) & 0xffff, 63);
+            assert_eq!(d[3] & 0xfff, sw[0] | (sw[1] << 3) | (sw[2] << 6) | (sw[3] << 9));
+            let expected_pitch_blocks = 256 / blk_bytes;
+            assert_eq!(d[4] & 0x3fff, expected_pitch_blocks - 1);
+
+            // Reject undersized byte_size (4095 < 4096).
+            assert!(build_image_descriptor(&ImageDescParams {
+                va: 0x10_0000,
+                width: 64,
+                height: 64,
+                format: fmt,
+                usage: ImageUsage::Sampled,
+                byte_size: Some(4095),
+                ..Default::default()
+            })
+            .is_err());
+        }
+
+        // Non-multiple-of-4 dimensions (e.g. 5x5 -> 2x2 blocks) and explicit block pitch.
+        let bc1_5x5 = build_image_descriptor(&ImageDescParams {
+            va: 0x10_0000,
+            width: 5,
+            height: 5,
+            format: ImageFormat::Bc1RgbUnorm,
+            pitch_bytes: 512,
+            usage: ImageUsage::Sampled,
+            byte_size: Some(512 * 2),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(bc1_5x5[1] >> 30, 4 & 3);
+        assert_eq!(bc1_5x5[2] & 0x3fff, 4 >> 2);
+        assert_eq!((bc1_5x5[2] >> 14) & 0xffff, 4);
+        assert_eq!(bc1_5x5[4] & 0x3fff, (512 / 8) - 1);
+
+        // Multi-mip BC7 8x8 (mips: 8x8 -> 2x2 blocks (512B), 4x4 -> 1x1 (256B), 2x2 -> 1x1 (256B), 1x1 -> 1x1 (256B)) = 1280B.
+        assert!(build_image_descriptor(&ImageDescParams {
+            va: 0x10_0000,
+            width: 8,
+            height: 8,
+            format: ImageFormat::Bc7Unorm,
+            mip_levels: 4,
+            last_level: 3,
+            byte_size: Some(1280),
+            ..Default::default()
+        })
+        .is_ok());
+        assert!(build_image_descriptor(&ImageDescParams {
+            va: 0x10_0000,
+            width: 8,
+            height: 8,
+            format: ImageFormat::Bc7Unorm,
+            mip_levels: 4,
+            last_level: 3,
+            byte_size: Some(1279),
+            ..Default::default()
+        })
+        .is_err());
+
+        // Reject Storage, SampledAndStorage, SW_MODE_64KB_2D, and MSAA 4x for BCn.
+        for bad_usage in [ImageUsage::Storage, ImageUsage::SampledAndStorage] {
+            assert!(build_image_descriptor(&ImageDescParams {
+                va: 0x10_0000,
+                width: 64,
+                height: 64,
+                format: ImageFormat::Bc7Unorm,
+                usage: bad_usage,
+                ..Default::default()
+            })
+            .is_err());
+        }
+        assert!(build_image_descriptor(&ImageDescParams {
+            va: 0x10_0000,
+            width: 64,
+            height: 64,
+            format: ImageFormat::Bc1RgbaUnorm,
+            sw_mode: SW_MODE_64KB_2D,
+            ..Default::default()
+        })
+        .is_err());
+        assert!(build_image_descriptor(&ImageDescParams {
+            va: 0x10_0000,
+            width: 64,
+            height: 64,
+            format: ImageFormat::Bc3Unorm,
+            view_type: ImageViewType::Tex2DMsaa,
+            sw_mode: SW_MODE_64KB_2D,
+            samples: 4,
+            ..Default::default()
+        })
+        .is_err());
+        // Reject too-small pitch (< ceil(width/4) * block_bytes) and > MAX_IMAGE_DIM pitch_blocks.
+        assert!(build_image_descriptor(&ImageDescParams {
+            va: 0x10_0000,
+            width: 128, // 32 blocks * 16B = 512B minimum
+            height: 64,
+            format: ImageFormat::Bc7Unorm,
+            pitch_bytes: 256,
+            ..Default::default()
+        })
+        .is_err());
+        assert!(build_image_descriptor(&ImageDescParams {
+            va: 0x10_0000,
+            width: 64,
+            height: 64,
+            format: ImageFormat::Bc1RgbUnorm,
+            pitch_bytes: 16384 * 8 + 256,
+            ..Default::default()
+        })
+        .is_err());
+
+        // Verify all 31 newly added uncompressed mandatory Vulkan 1.3 formats.
+        let uncomp_cases = [
+            (ImageFormat::R8Snorm, 2u32, [4u32, 0, 0, 1], 1u32),
+            (ImageFormat::R8Uint, 5, [4, 0, 0, 1], 1),
+            (ImageFormat::R8Sint, 6, [4, 0, 0, 1], 1),
+            (ImageFormat::R16Unorm, 7, [4, 0, 0, 1], 2),
+            (ImageFormat::R16Snorm, 8, [4, 0, 0, 1], 2),
+            (ImageFormat::R16Uint, 11, [4, 0, 0, 1], 2),
+            (ImageFormat::R16Sint, 12, [4, 0, 0, 1], 2),
+            (ImageFormat::R16Sfloat, 13, [4, 0, 0, 1], 2),
+            (ImageFormat::Rg8Snorm, 15, [4, 5, 0, 1], 2),
+            (ImageFormat::Rg8Uint, 18, [4, 5, 0, 1], 2),
+            (ImageFormat::Rg8Sint, 19, [4, 5, 0, 1], 2),
+            (ImageFormat::Rg16Unorm, 23, [4, 5, 0, 1], 4),
+            (ImageFormat::Rg16Snorm, 24, [4, 5, 0, 1], 4),
+            (ImageFormat::Rg16Uint, 27, [4, 5, 0, 1], 4),
+            (ImageFormat::Rg16Sint, 28, [4, 5, 0, 1], 4),
+            (ImageFormat::Rg16Sfloat, 29, [4, 5, 0, 1], 4),
+            (ImageFormat::R32Sint, 21, [4, 0, 0, 1], 4),
+            (ImageFormat::B10G11R11Ufloat, 30, [4, 5, 6, 1], 4),
+            (ImageFormat::Rgba8Snorm, 43, [4, 5, 6, 7], 4),
+            (ImageFormat::Rgba8Uint, 46, [4, 5, 6, 7], 4),
+            (ImageFormat::Rgba8Sint, 47, [4, 5, 6, 7], 4),
+            (ImageFormat::Rg32Uint, 48, [4, 5, 0, 1], 8),
+            (ImageFormat::Rg32Sint, 49, [4, 5, 0, 1], 8),
+            (ImageFormat::Rg32Sfloat, 50, [4, 5, 0, 1], 8),
+            (ImageFormat::Rgba16Unorm, 51, [4, 5, 6, 7], 8),
+            (ImageFormat::Rgba16Snorm, 52, [4, 5, 6, 7], 8),
+            (ImageFormat::Rgba16Uint, 55, [4, 5, 6, 7], 8),
+            (ImageFormat::Rgba16Sint, 56, [4, 5, 6, 7], 8),
+            (ImageFormat::Rgba32Uint, 61, [4, 5, 6, 7], 16),
+            (ImageFormat::Rgba32Sint, 62, [4, 5, 6, 7], 16),
+            (ImageFormat::R5G6B5Unorm, 68, [6, 5, 4, 1], 2),
+        ];
+        for (fmt, hw, sw, bpp) in uncomp_cases {
+            assert!(!fmt.is_bc());
+            assert_eq!(fmt.block_extent(), (1, 1));
+            assert_eq!(fmt.block_bytes(), bpp);
+            assert_eq!(fmt.bytes_per_pixel(), bpp);
+            let d = build_image_descriptor(&ImageDescParams {
+                va: 0x20_0000,
+                width: 64,
+                height: 32,
+                format: fmt,
+                usage: ImageUsage::SampledAndStorage,
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!((d[1] >> 17) & 0xff, hw);
+            assert_eq!(d[3] & 0xfff, sw[0] | (sw[1] << 3) | (sw[2] << 6) | (sw[3] << 9));
+        }
     }
 }

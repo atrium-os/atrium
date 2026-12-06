@@ -426,9 +426,154 @@ impl PendingQueryWrites {
     }
 }
 
+/// Compute `(subresource_byte_offset, mip0_clear_bytes)` for one multiview layer's
+/// pre-clear, bounded strictly by `bo_avail_bytes` (`bo.size() - va_offset`).
+#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+pub(crate) fn compute_multiview_preclear_span(
+    layout: &super::direct_wave_a::ImageLayoutInfo,
+    view_index: u32,
+    array_layers: u32,
+    bo_avail_bytes: u64,
+    is_depth_stencil: bool,
+) -> Result<(u64, u64), String> {
+    let (sub_off, mip_pitch, _, mip_h) =
+        super::direct_wave_a::image_subresource_offset(layout, 0, view_index, array_layers)?;
+    let clear_bytes = if is_depth_stencil {
+        layout.one_layer_bytes
+    } else {
+        u64::from(mip_pitch)
+            .checked_mul(u64::from(mip_h))
+            .ok_or("multiview clear byte span overflow")?
+    };
+    let end = sub_off
+        .checked_add(clear_bytes)
+        .ok_or("multiview clear end offset overflow")?;
+    if end > bo_avail_bytes {
+        return Err(format!(
+            "multiview clear range {sub_off}..{end} exceeds BO available {bo_avail_bytes}"
+        ));
+    }
+    Ok((sub_off, clear_bytes))
+}
+
+/// Compute `(per_layer_stencil_bytes, total_stencil_bytes)` for a layered `SW_64KB_2D`
+/// 8-bit stencil plane bounded by `max_bytes`.
+#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+pub(crate) fn compute_layered_stencil_layout(
+    width: u32,
+    height: u32,
+    samples: u8,
+    array_layers: u32,
+    max_bytes: u64,
+) -> Result<(u64, u64), String> {
+    if array_layers == 0 {
+        return Err("stencil array_layers must be >= 1".into());
+    }
+    let per_layer = graphics::DepthStencilFormat::sw_64kb_2d_msaa_stencil_bytes(
+        width,
+        height,
+        samples,
+    )
+    .ok_or("stencil SW_64KB_2D size overflow")?;
+    let total = per_layer
+        .checked_mul(u64::from(array_layers))
+        .ok_or("stencil total byte footprint overflow")?;
+    if total > max_bytes {
+        return Err(format!(
+            "stencil footprint {total} exceeds max {max_bytes}"
+        ));
+    }
+    Ok((per_layer, total))
+}
+
+/// Resolve `(byte_offset, per_layer_bytes)` for one array layer of a stencil BO.
+#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+pub(crate) fn stencil_layer_offset(
+    per_layer_bytes: u64,
+    total_bytes: u64,
+    view_index: u32,
+    array_layers: u32,
+) -> Result<(u64, u64), String> {
+    if view_index >= array_layers {
+        return Err(format!(
+            "stencil layer {view_index} >= array_layers {array_layers}"
+        ));
+    }
+    let off = u64::from(view_index)
+        .checked_mul(per_layer_bytes)
+        .ok_or("stencil layer offset overflow")?;
+    let end = off
+        .checked_add(per_layer_bytes)
+        .ok_or("stencil layer end offset overflow")?;
+    if end > total_bytes {
+        return Err(format!(
+            "stencil layer range {off}..{end} exceeds stencil_bytes {total_bytes}"
+        ));
+    }
+    Ok((off, per_layer_bytes))
+}
+
+/// Unconditionally validate `view_index < array_layers` (rejecting `view_index >= 1`
+/// even on single-layer `array_layers == 1` targets).
+#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+pub(crate) fn validate_view_index_against_layers(
+    view_index: u32,
+    array_layers: u32,
+    role: &str,
+    id: ResourceId,
+) -> Result<(), String> {
+    if view_index >= array_layers {
+        return Err(format!(
+            "SetViewIndex {view_index} >= {role} attachment {} array_layers {array_layers}",
+            id.raw()
+        ));
+    }
+    Ok(())
+}
+
+/// Bounds-checked write into a CPU-mapped BO slice.
+#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+pub(crate) fn checked_mapped_write(
+    dst: &mut [u8],
+    offset: usize,
+    src: &[u8],
+    label: &str,
+) -> Result<(), String> {
+    let end = offset
+        .checked_add(src.len())
+        .ok_or_else(|| format!("{label} mapped end offset overflow"))?;
+    let slice = dst
+        .get_mut(offset..end)
+        .ok_or_else(|| format!("{label} exceeds mapped backing"))?;
+    slice.copy_from_slice(src);
+    Ok(())
+}
+
+/// Bounds-checked read from a CPU-mapped BO slice.
+#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+pub(crate) fn checked_mapped_read(
+    src: &[u8],
+    offset: usize,
+    dst: &mut [u8],
+    label: &str,
+) -> Result<(), String> {
+    let end = offset
+        .checked_add(dst.len())
+        .ok_or_else(|| format!("{label} mapped end offset overflow"))?;
+    let slice = src
+        .get(offset..end)
+        .ok_or_else(|| format!("{label} exceeds mapped backing"))?;
+    dst.copy_from_slice(slice);
+    Ok(())
+}
+
 #[cfg(target_os = "freebsd")]
 mod hw {
-    use super::PendingQueryWrites;
+    use super::{
+        checked_mapped_read, checked_mapped_write, compute_layered_stencil_layout,
+        compute_multiview_preclear_span, stencil_layer_offset, validate_view_index_against_layers,
+        PendingQueryWrites,
+    };
     use super::super::direct_wave_a::{
         build_as_from_entry, build_graphics_pipeline_state, build_msaa4x_resolve_compute_spv,
         build_ps_user_sgprs, build_sampler_desc_from_payload, build_vs_user_sgprs,
@@ -461,8 +606,9 @@ mod hw {
             ClearDepthStencilImageCmd, CopyBufferCmd, CopyImageCmd, CopyQueryPoolResultsCmd,
             DispatchBaseCmd, DispatchCmd, DrawCmd, DrawIndexedCmd, DrawIndexedIndirectCmd,
             DrawIndexedIndirectCountCmd, DrawIndirectCountCmd, EndQueryCmd, FrameDecoder,
-            ResetQueryPoolCmd, ResolveImageCmd, SetBlendConstantsCmd, SetViewportCmd, TraceRaysCmd,
-            UpdateBufferCmd, WriteTimestampCmd, MAX_UPDATE_BUFFER_BYTES,
+            ResetEventCmd, ResetQueryPoolCmd, ResolveImageCmd, SetBlendConstantsCmd, SetEventCmd,
+            SetViewIndexCmd, SetViewportCmd, TraceRaysCmd, UpdateBufferCmd, WaitEventsCmd,
+            WriteTimestampCmd, MAX_UPDATE_BUFFER_BYTES, MAX_WAIT_EVENTS,
         },
         ids::ResourceId,
         opcodes::FrameOp,
@@ -492,8 +638,8 @@ mod hw {
         Blob, Dispatch, IndirectDispatch, Scratch, MAX_SCRATCH_WAVES_PER_SE,
     };
     use atrium_rdna4_compiler::{
-        compile as compile_rdna4, vertex_fetch, Abi, Binary, Options as CompilerOptions,
-        RtSbtConfig,
+        compile as compile_rdna4, compile_with_fp16 as compile_rdna4_with_fp16, vertex_fetch, Abi,
+        Binary, Options as CompilerOptions, RtSbtConfig,
     };
     use atrium_rdna4_rt::ACCEL_HEADER_BYTES;
     use atrium_spv_frontend::{translate_with_options, Options as SpvOptions};
@@ -501,7 +647,7 @@ mod hw {
     use std::collections::HashMap;
     use std::mem::ManuallyDrop;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::{Arc, Mutex, MutexGuard};
 
     const MAX_BUFFERS: usize = 4096;
     const MAX_PIPELINES: usize = 1024;
@@ -551,38 +697,170 @@ mod hw {
         sign | ((exp16 as u16) << 10) | ((frac >> 13) as u16)
     }
 
+    fn f32_to_uf11(v: f32) -> u32 {
+        if !v.is_finite() {
+            return if v.is_sign_negative() { 0 } else if v.is_nan() { 0x7ff } else { 0x7c0 };
+        }
+        if v <= 0.0 {
+            return 0;
+        }
+        let bits = v.to_bits();
+        let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+        let mant = bits & 0x007f_ffff;
+        if exp <= 0 {
+            if exp < -5 {
+                return 0;
+            }
+            let m = mant | 0x0080_0000;
+            return (m >> (18 - exp)) & 0x3f;
+        }
+        if exp >= 31 {
+            return 0x7bf;
+        }
+        ((exp as u32) << 6) | (mant >> 17)
+    }
+
+    fn f32_to_uf10(v: f32) -> u32 {
+        if !v.is_finite() {
+            return if v.is_sign_negative() { 0 } else if v.is_nan() { 0x3ff } else { 0x3e0 };
+        }
+        if v <= 0.0 {
+            return 0;
+        }
+        let bits = v.to_bits();
+        let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+        let mant = bits & 0x007f_ffff;
+        if exp <= 0 {
+            if exp < -4 {
+                return 0;
+            }
+            let m = mant | 0x0080_0000;
+            return (m >> (19 - exp)) & 0x1f;
+        }
+        if exp >= 31 {
+            return 0x3df;
+        }
+        ((exp as u32) << 5) | (mant >> 18)
+    }
+
     fn encode_color_pixel(kind: DirectImageKind, rgba: [f32; 4]) -> Vec<u8> {
+        use atrium_rdna4_cmd::graphics::ColorFormat;
         let clamp_u8 = |f: f32| (f.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        let clamp_i8 = |f: f32| (f.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8;
+        let clamp_u8_int = |f: f32| f.round().clamp(0.0, 255.0) as u8;
+        let clamp_i8_int = |f: f32| f.round().clamp(-128.0, 127.0) as i8 as u8;
+        let clamp_u16 = |f: f32| (f.clamp(0.0, 1.0) * 65_535.0 + 0.5) as u16;
+        let clamp_i16 = |f: f32| (f.clamp(-1.0, 1.0) * 32_767.0).round() as i16 as u16;
+        let clamp_u16_int = |f: f32| f.round().clamp(0.0, 65_535.0) as u16;
+        let clamp_i16_int = |f: f32| f.round().clamp(-32_768.0, 32_767.0) as i16 as u16;
+        let clamp_u32_int = |f: f32| f.round().clamp(0.0, u32::MAX as f32) as u32;
+        let clamp_i32_int = |f: f32| f.round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
         match kind {
             DirectImageKind::Color { cb_format, .. } => match cb_format {
-                atrium_rdna4_cmd::graphics::ColorFormat::R8Unorm => vec![clamp_u8(rgba[0])],
-                atrium_rdna4_cmd::graphics::ColorFormat::Rg8Unorm => {
-                    vec![clamp_u8(rgba[0]), clamp_u8(rgba[1])]
+                ColorFormat::R5G6B5Unorm => {
+                    let r5 = (rgba[0].clamp(0.0, 1.0) * 31.0 + 0.5) as u16 & 0x1f;
+                    let g6 = (rgba[1].clamp(0.0, 1.0) * 63.0 + 0.5) as u16 & 0x3f;
+                    let b5 = (rgba[2].clamp(0.0, 1.0) * 31.0 + 0.5) as u16 & 0x1f;
+                    ((r5 << 11) | (g6 << 5) | b5).to_le_bytes().to_vec()
                 }
-                atrium_rdna4_cmd::graphics::ColorFormat::Rgba8Unorm
-                | atrium_rdna4_cmd::graphics::ColorFormat::Rgba8Srgb => {
-                    rgba.map(clamp_u8).to_vec()
-                }
-                atrium_rdna4_cmd::graphics::ColorFormat::Bgra8Unorm
-                | atrium_rdna4_cmd::graphics::ColorFormat::Bgra8Srgb => {
-                    vec![
-                        clamp_u8(rgba[2]),
-                        clamp_u8(rgba[1]),
-                        clamp_u8(rgba[0]),
-                        clamp_u8(rgba[3]),
-                    ]
-                }
-                atrium_rdna4_cmd::graphics::ColorFormat::Rgb10A2Unorm => {
+                ColorFormat::R8Unorm => vec![clamp_u8(rgba[0])],
+                ColorFormat::R8Snorm => vec![clamp_i8(rgba[0])],
+                ColorFormat::R8Uint => vec![clamp_u8_int(rgba[0])],
+                ColorFormat::R8Sint => vec![clamp_i8_int(rgba[0])],
+                ColorFormat::Rg8Unorm => vec![clamp_u8(rgba[0]), clamp_u8(rgba[1])],
+                ColorFormat::Rg8Snorm => vec![clamp_i8(rgba[0]), clamp_i8(rgba[1])],
+                ColorFormat::Rg8Uint => vec![clamp_u8_int(rgba[0]), clamp_u8_int(rgba[1])],
+                ColorFormat::Rg8Sint => vec![clamp_i8_int(rgba[0]), clamp_i8_int(rgba[1])],
+                ColorFormat::Rgba8Unorm | ColorFormat::Rgba8Srgb => rgba.map(clamp_u8).to_vec(),
+                ColorFormat::Rgba8Snorm => rgba.map(clamp_i8).to_vec(),
+                ColorFormat::Rgba8Uint => rgba.map(clamp_u8_int).to_vec(),
+                ColorFormat::Rgba8Sint => rgba.map(clamp_i8_int).to_vec(),
+                ColorFormat::Bgra8Unorm | ColorFormat::Bgra8Srgb => vec![
+                    clamp_u8(rgba[2]),
+                    clamp_u8(rgba[1]),
+                    clamp_u8(rgba[0]),
+                    clamp_u8(rgba[3]),
+                ],
+                ColorFormat::Rgb10A2Unorm => {
                     let q10 = |c: f32| (c.clamp(0.0, 1.0) * 1023.0 + 0.5) as u32 & 0x3ff;
                     let a2 = (rgba[3].clamp(0.0, 1.0) * 3.0 + 0.5) as u32 & 0x3;
-                    let packed = q10(rgba[0]) | (q10(rgba[1]) << 10) | (q10(rgba[2]) << 20) | (a2 << 30);
+                    let packed =
+                        q10(rgba[0]) | (q10(rgba[1]) << 10) | (q10(rgba[2]) << 20) | (a2 << 30);
                     packed.to_le_bytes().to_vec()
                 }
-                atrium_rdna4_cmd::graphics::ColorFormat::Rgba16F => rgba
+                ColorFormat::B10G11R11Ufloat => {
+                    let packed = f32_to_uf11(rgba[0])
+                        | (f32_to_uf11(rgba[1]) << 11)
+                        | (f32_to_uf10(rgba[2]) << 22);
+                    packed.to_le_bytes().to_vec()
+                }
+                ColorFormat::R16Unorm => clamp_u16(rgba[0]).to_le_bytes().to_vec(),
+                ColorFormat::R16Snorm => clamp_i16(rgba[0]).to_le_bytes().to_vec(),
+                ColorFormat::R16Uint => clamp_u16_int(rgba[0]).to_le_bytes().to_vec(),
+                ColorFormat::R16Sint => clamp_i16_int(rgba[0]).to_le_bytes().to_vec(),
+                ColorFormat::R16Sfloat => f32_to_f16(rgba[0]).to_le_bytes().to_vec(),
+                ColorFormat::Rg16Unorm => [clamp_u16(rgba[0]), clamp_u16(rgba[1])]
+                    .into_iter()
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+                ColorFormat::Rg16Snorm => [clamp_i16(rgba[0]), clamp_i16(rgba[1])]
+                    .into_iter()
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+                ColorFormat::Rg16Uint => [clamp_u16_int(rgba[0]), clamp_u16_int(rgba[1])]
+                    .into_iter()
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+                ColorFormat::Rg16Sint => [clamp_i16_int(rgba[0]), clamp_i16_int(rgba[1])]
+                    .into_iter()
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+                ColorFormat::Rg16Sfloat => [f32_to_f16(rgba[0]), f32_to_f16(rgba[1])]
+                    .into_iter()
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+                ColorFormat::Rgba16Unorm => rgba
+                    .into_iter()
+                    .flat_map(|c| clamp_u16(c).to_le_bytes())
+                    .collect(),
+                ColorFormat::Rgba16Snorm => rgba
+                    .into_iter()
+                    .flat_map(|c| clamp_i16(c).to_le_bytes())
+                    .collect(),
+                ColorFormat::Rgba16Uint => rgba
+                    .into_iter()
+                    .flat_map(|c| clamp_u16_int(c).to_le_bytes())
+                    .collect(),
+                ColorFormat::Rgba16Sint => rgba
+                    .into_iter()
+                    .flat_map(|c| clamp_i16_int(c).to_le_bytes())
+                    .collect(),
+                ColorFormat::Rgba16F => rgba
                     .iter()
                     .flat_map(|&c| f32_to_f16(c).to_le_bytes())
                     .collect(),
-                atrium_rdna4_cmd::graphics::ColorFormat::Rgba32F => rgba
+                ColorFormat::R32Sint => clamp_i32_int(rgba[0]).to_le_bytes().to_vec(),
+                ColorFormat::Rg32Uint => [clamp_u32_int(rgba[0]), clamp_u32_int(rgba[1])]
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect(),
+                ColorFormat::Rg32Sint => [clamp_i32_int(rgba[0]), clamp_i32_int(rgba[1])]
+                    .into_iter()
+                    .flat_map(i32::to_le_bytes)
+                    .collect(),
+                ColorFormat::Rg32Sfloat => [rgba[0], rgba[1]]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect(),
+                ColorFormat::Rgba32Uint => rgba
+                    .into_iter()
+                    .flat_map(|c| clamp_u32_int(c).to_le_bytes())
+                    .collect(),
+                ColorFormat::Rgba32Sint => rgba
+                    .into_iter()
+                    .flat_map(|c| clamp_i32_int(c).to_le_bytes())
+                    .collect(),
+                ColorFormat::Rgba32F => rgba
                     .iter()
                     .flat_map(|&c| c.to_le_bytes())
                     .collect(),
@@ -602,6 +880,7 @@ mod hw {
                 d16.to_le_bytes().to_vec()
             }
             DirectImageKind::DepthStencil { .. } => rgba[0].to_le_bytes().to_vec(),
+            DirectImageKind::BlockCompressed { .. } => Vec::new(),
         }
     }
 
@@ -629,6 +908,7 @@ mod hw {
         stencil_bo: Option<Bo<'static>>,
         stencil_va_offset: u64,
         stencil_bytes: u64,
+        stencil_one_layer_bytes: u64,
         share_fd: Option<OwnedFd>,
         present_count: u64,
     }
@@ -655,11 +935,21 @@ mod hw {
         scratch_dwords: u32,
     }
 
+    struct CompiledFsVariant {
+        _code_bo: Bo<'static>,
+        ps_va: u64,
+        ps_vgprs: u32,
+        ps_lds_bytes: u32,
+        ps_scratch: bool,
+    }
+
     struct DirectGraphicsPipeline {
         _vs_bo: Bo<'static>,
-        _fs_bo: Bo<'static>,
         vs_abi: Abi,
         ps_abi: Abi,
+        fs_func: atrium_gir::Function,
+        fs_f32_output_mask: u8,
+        fs_variants: HashMap<u8, CompiledFsVariant>,
         base_state: GraphicsPipelineState,
         legacy_mode: Option<GraphicsVertexMode>,
         vertex_attrs: Vec<vertex_fetch::VertexAttribute>,
@@ -1250,9 +1540,20 @@ mod hw {
             if w == 0 || h == 0 {
                 return Ok(());
             }
-            let bpp = t.kind.bytes_per_pixel();
-            let row_bytes = (w as usize)
-                .checked_mul(bpp as usize)
+            let (blk_w, blk_h) = t.kind.block_extent();
+            let blk_bytes = t.kind.block_bytes();
+            if (blk_w > 1 || blk_h > 1)
+                && (dst_x % blk_w != 0
+                    || dst_y % blk_h != 0
+                    || (w % blk_w != 0 && dst_x + w != mip_w)
+                    || (h % blk_h != 0 && dst_y + h != mip_h))
+            {
+                return Err("BC target write offset/extent must be block-aligned".into());
+            }
+            let w_blocks = w.div_ceil(blk_w);
+            let h_blocks = h.div_ceil(blk_h);
+            let row_bytes = (w_blocks as usize)
+                .checked_mul(blk_bytes as usize)
                 .ok_or("target row bytes overflow")?;
             let src_stride = if src_row_pitch == 0 {
                 row_bytes
@@ -1263,7 +1564,7 @@ mod hw {
                 }
                 s
             };
-            let need = (h as usize - 1)
+            let need = (h_blocks as usize - 1)
                 .checked_mul(src_stride)
                 .and_then(|n| n.checked_add(row_bytes))
                 .ok_or("source pixel size overflow")?;
@@ -1274,22 +1575,23 @@ mod hw {
                 ));
             }
             let dst_pitch = dst_pitch_u32 as u64;
-            let dst_x_off = u64::from(dst_x) * u64::from(bpp);
+            let dst_x_off = u64::from(dst_x / blk_w) * u64::from(blk_bytes);
+            let dst_y_blk = u64::from(dst_y / blk_h);
             if let Some(m) = t.mapped.as_mut() {
                 let dst = m.as_mut_slice();
-                for row in 0..h as usize {
+                for row in 0..h_blocks as usize {
                     let s0 = row * src_stride;
                     let d0 = base_off
-                        .checked_add((u64::from(dst_y) + row as u64) * dst_pitch + dst_x_off)
+                        .checked_add((dst_y_blk + row as u64) * dst_pitch + dst_x_off)
                         .and_then(|v| usize::try_from(v).ok())
                         .ok_or("target write offset overflow")?;
-                    dst[d0..d0 + row_bytes].copy_from_slice(&pixels[s0..s0 + row_bytes]);
+                    checked_mapped_write(dst, d0, &pixels[s0..s0 + row_bytes], "target write")?;
                 }
             } else {
-                for row in 0..h as usize {
+                for row in 0..h_blocks as usize {
                     let s0 = row * src_stride;
                     let d0 = base_off
-                        .checked_add((u64::from(dst_y) + row as u64) * dst_pitch + dst_x_off)
+                        .checked_add((dst_y_blk + row as u64) * dst_pitch + dst_x_off)
                         .ok_or("target bo.write offset overflow")?;
                     t.bo.write(d0, &pixels[s0..s0 + row_bytes])
                         .map_err(|e| format!("target bo.write failed: {e}"))?;
@@ -1341,40 +1643,122 @@ mod hw {
             {
                 return Err("target read subrect out of bounds".into());
             }
-            let bpp = t.kind.bytes_per_pixel();
-            let row_bytes = (w as usize)
-                .checked_mul(bpp as usize)
+            let (blk_w, blk_h) = t.kind.block_extent();
+            let blk_bytes = t.kind.block_bytes();
+            if (blk_w > 1 || blk_h > 1)
+                && (src_x % blk_w != 0
+                    || src_y % blk_h != 0
+                    || (w % blk_w != 0 && src_x + w != mip_w)
+                    || (h % blk_h != 0 && src_y + h != mip_h))
+            {
+                return Err("BC target read offset/extent must be block-aligned".into());
+            }
+            let w_blocks = w.div_ceil(blk_w);
+            let h_blocks = h.div_ceil(blk_h);
+            let row_bytes = (w_blocks as usize)
+                .checked_mul(blk_bytes as usize)
                 .ok_or("target read row bytes overflow")?;
             let total = row_bytes
-                .checked_mul(h as usize)
+                .checked_mul(h_blocks as usize)
                 .ok_or("target read buffer overflow")?;
             let mut out = vec![0u8; total];
             if w == 0 || h == 0 {
-                return Ok((bpp, out));
+                return Ok((blk_bytes, out));
             }
             let src_pitch = src_pitch_u32 as u64;
-            let src_x_off = u64::from(src_x) * u64::from(bpp);
+            let src_x_off = u64::from(src_x / blk_w) * u64::from(blk_bytes);
+            let src_y_blk = u64::from(src_y / blk_h);
             if let Some(m) = t.mapped.as_ref() {
                 let src = m.as_slice();
-                for row in 0..h as usize {
+                for row in 0..h_blocks as usize {
                     let s0 = base_off
-                        .checked_add((u64::from(src_y) + row as u64) * src_pitch + src_x_off)
+                        .checked_add((src_y_blk + row as u64) * src_pitch + src_x_off)
                         .and_then(|v| usize::try_from(v).ok())
                         .ok_or("target read offset overflow")?;
                     let d0 = row * row_bytes;
-                    out[d0..d0 + row_bytes].copy_from_slice(&src[s0..s0 + row_bytes]);
+                    checked_mapped_read(src, s0, &mut out[d0..d0 + row_bytes], "target read")?;
                 }
             } else {
-                for row in 0..h as usize {
+                for row in 0..h_blocks as usize {
                     let s0 = base_off
-                        .checked_add((u64::from(src_y) + row as u64) * src_pitch + src_x_off)
+                        .checked_add((src_y_blk + row as u64) * src_pitch + src_x_off)
                         .ok_or("target bo.read offset overflow")?;
                     let d0 = row * row_bytes;
                     t.bo.read(s0, &mut out[d0..d0 + row_bytes])
                         .map_err(|e| format!("target bo.read failed: {e}"))?;
                 }
             }
-            Ok((bpp, out))
+            Ok((blk_bytes, out))
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn fill_target_subresource_rect_bytes(
+            &mut self,
+            id: ResourceId,
+            mip_level: u32,
+            array_layer: u32,
+            x: u32,
+            y: u32,
+            w: u32,
+            h: u32,
+            pixel: &[u8],
+        ) -> Result<(), String> {
+            if w == 0 || h == 0 {
+                return Ok(());
+            }
+            let t = self
+                .targets
+                .get_mut(&id)
+                .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
+            if t.samples != 1 {
+                return Err(format!(
+                    "partial subresource clear on {}-sample MSAA target {} is unsupported",
+                    t.samples,
+                    id.raw()
+                ));
+            }
+            let (sub_off, pitch_u32, mw, mh) =
+                image_subresource_offset(&t.layout, mip_level, array_layer, t.array_layers)?;
+            if x.checked_add(w).is_none_or(|e| e > mw)
+                || y.checked_add(h).is_none_or(|e| e > mh)
+            {
+                return Err("clear rect out of bounds".into());
+            }
+            let bpp = t.kind.bytes_per_pixel() as usize;
+            if pixel.len() != bpp {
+                return Err("clear pixel byte size mismatch".into());
+            }
+            let mut row_buf = Vec::with_capacity((w as usize) * bpp);
+            for _ in 0..w {
+                row_buf.extend_from_slice(pixel);
+            }
+            let base_off = t
+                .va_offset
+                .checked_add(sub_off)
+                .ok_or("subresource clear base offset overflow")?;
+            let pitch = pitch_u32 as usize;
+            let x_off = (x as usize) * bpp;
+            if let Some(m) = t.mapped.as_mut() {
+                let base = usize::try_from(base_off).map_err(|_| "target va_offset overflow")?;
+                let dst = m.as_mut_slice();
+                for row in 0..h as usize {
+                    let row_off = (y as usize + row)
+                        .checked_mul(pitch)
+                        .and_then(|v| v.checked_add(x_off))
+                        .ok_or("subresource clear row offset overflow")?;
+                    let d0 = base
+                        .checked_add(row_off)
+                        .ok_or("subresource clear offset overflow")?;
+                    checked_mapped_write(dst, d0, &row_buf, "subresource clear")?;
+                }
+            } else {
+                for row in 0..h as usize {
+                    let d0 = base_off + ((y as u64) + row as u64) * (pitch as u64) + x_off as u64;
+                    t.bo.write(d0, &row_buf)
+                        .map_err(|e| format!("target clear write failed: {e}"))?;
+                }
+            }
+            Ok(())
         }
 
         fn fill_target_rect_bytes(
@@ -1386,10 +1770,29 @@ mod hw {
             h: u32,
             pixel: &[u8],
         ) -> Result<(), String> {
+            self.fill_target_layer_rect_bytes(id, 0, x, y, w, h, pixel)
+        }
+
+        fn fill_target_layer_rect_bytes(
+            &mut self,
+            id: ResourceId,
+            array_layer: u32,
+            x: u32,
+            y: u32,
+            w: u32,
+            h: u32,
+            pixel: &[u8],
+        ) -> Result<(), String> {
             let t = self
                 .targets
                 .get_mut(&id)
                 .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
+            if array_layer >= t.array_layers {
+                return Err(format!(
+                    "clear array_layer {array_layer} >= array_layers {}",
+                    t.array_layers
+                ));
+            }
             if x.checked_add(w).is_none_or(|e| e > t.width)
                 || y.checked_add(h).is_none_or(|e| e > t.height)
             {
@@ -1406,16 +1809,31 @@ mod hw {
             for _ in 0..w {
                 row_buf.extend_from_slice(pixel);
             }
+            let layer_off = if array_layer == 0 {
+                0u64
+            } else {
+                u64::from(array_layer)
+                    .checked_mul(t.layout.one_layer_bytes)
+                    .ok_or("target clear layer offset overflow")?
+            };
+            let target_va_off = t
+                .va_offset
+                .checked_add(layer_off)
+                .ok_or("target clear va_offset overflow")?;
             if (matches!(t.kind, DirectImageKind::DepthStencil { .. }) || t.samples == 4)
                 && x == 0
                 && y == 0
                 && w == t.width
                 && h == t.height
             {
-                let total = usize::try_from(t.logical_bytes)
+                let layer_bytes = t.layout.one_layer_bytes;
+                let total = usize::try_from(layer_bytes)
                     .map_err(|_| "depth/stencil fill size overflow")?;
-                let base_off = usize::try_from(t.va_offset)
+                let base_off = usize::try_from(target_va_off)
                     .map_err(|_| "depth/stencil va_offset overflow")?;
+                let end_off = base_off
+                    .checked_add(total)
+                    .ok_or("depth/stencil clear end offset overflow")?;
                 let mut fill_chunk = Vec::with_capacity(4096);
                 while fill_chunk.len() + bpp <= 4096 {
                     fill_chunk.extend_from_slice(pixel);
@@ -1423,18 +1841,18 @@ mod hw {
                 if let Some(m) = t.mapped.as_mut() {
                     let dst = m
                         .as_mut_slice()
-                        .get_mut(base_off..base_off + total)
+                        .get_mut(base_off..end_off)
                         .ok_or("depth/stencil clear exceeds mapped backing")?;
                     for px in dst.chunks_exact_mut(bpp) {
                         px.copy_from_slice(pixel);
                     }
                 } else {
                     let mut written = 0u64;
-                    while written < t.logical_bytes {
-                        let rem = (t.logical_bytes - written) as usize;
+                    while written < layer_bytes {
+                        let rem = (layer_bytes - written) as usize;
                         let n = rem.min(fill_chunk.len());
                         let aligned_n = (n / bpp) * bpp;
-                        t.bo.write(t.va_offset + written, &fill_chunk[..aligned_n])
+                        t.bo.write(target_va_off + written, &fill_chunk[..aligned_n])
                             .map_err(|e| format!("depth/stencil clear write failed: {e}"))?;
                         written += aligned_n as u64;
                     }
@@ -1447,16 +1865,24 @@ mod hw {
             let pitch = t.pitch_bytes as usize;
             let x_off = (x as usize) * bpp;
             if let Some(m) = t.mapped.as_mut() {
-                let base = usize::try_from(t.va_offset)
+                let base = usize::try_from(target_va_off)
                     .map_err(|_| "target va_offset overflow")?;
                 let dst = m.as_mut_slice();
                 for row in 0..h as usize {
-                    let d0 = base + (y as usize + row) * pitch + x_off;
-                    dst[d0..d0 + row_buf.len()].copy_from_slice(&row_buf);
+                    let row_off = (y as usize + row)
+                        .checked_mul(pitch)
+                        .and_then(|v| v.checked_add(x_off))
+                        .ok_or("target clear row offset overflow")?;
+                    let d0 = base
+                        .checked_add(row_off)
+                        .ok_or("target clear offset overflow")?;
+                    checked_mapped_write(dst, d0, &row_buf, "target clear")?;
                 }
             } else {
                 for row in 0..h as usize {
-                    let d0 = t.va_offset + ((y as u64) + row as u64) * (pitch as u64) + x_off as u64;
+                    let d0 = target_va_off
+                        + ((y as u64) + row as u64) * (pitch as u64)
+                        + x_off as u64;
                     t.bo.write(d0, &row_buf)
                         .map_err(|e| format!("target clear write failed: {e}"))?;
                 }
@@ -1464,9 +1890,10 @@ mod hw {
             Ok(())
         }
 
-        fn fill_stencil_rect(
+        fn fill_stencil_layer_rect(
             &mut self,
             id: ResourceId,
+            array_layer: u32,
             x: u32,
             y: u32,
             w: u32,
@@ -1477,6 +1904,12 @@ mod hw {
                 .targets
                 .get_mut(&id)
                 .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
+            if array_layer >= t.array_layers {
+                return Err(format!(
+                    "stencil clear array_layer {array_layer} >= array_layers {}",
+                    t.array_layers
+                ));
+            }
             if x.checked_add(w).is_none_or(|e| e > t.width)
                 || y.checked_add(h).is_none_or(|e| e > t.height)
             {
@@ -1488,23 +1921,36 @@ mod hw {
             if w == 0 || h == 0 {
                 return Ok(());
             }
+            let (layer_off, layer_bytes) = stencil_layer_offset(
+                t.stencil_one_layer_bytes,
+                t.stencil_bytes,
+                array_layer,
+                t.array_layers,
+            )?;
+            let layer_va_off = t
+                .stencil_va_offset
+                .checked_add(layer_off)
+                .ok_or("stencil va_offset overflow")?;
             if x == 0 && y == 0 && w == t.width && h == t.height {
-                let s_total = usize::try_from(t.stencil_bytes)
+                let s_total = usize::try_from(layer_bytes)
                     .map_err(|_| "stencil clear size overflow")?;
-                let s_off = usize::try_from(t.stencil_va_offset)
+                let s_off = usize::try_from(layer_va_off)
                     .map_err(|_| "stencil va_offset overflow")?;
+                let s_end = s_off
+                    .checked_add(s_total)
+                    .ok_or("stencil clear end offset overflow")?;
                 if let Some(m) = t.stencil_mapped.as_mut() {
                     let dst = m
                         .as_mut_slice()
-                        .get_mut(s_off..s_off + s_total)
+                        .get_mut(s_off..s_end)
                         .ok_or("stencil clear exceeds mapped backing")?;
                     dst.fill(stencil);
                 } else {
                     let chunk = vec![stencil; 4096];
                     let mut written = 0u64;
-                    while written < t.stencil_bytes {
-                        let n = ((t.stencil_bytes - written) as usize).min(chunk.len());
-                        sbo.write(t.stencil_va_offset + written, &chunk[..n])
+                    while written < layer_bytes {
+                        let n = ((layer_bytes - written) as usize).min(chunk.len());
+                        sbo.write(layer_va_off + written, &chunk[..n])
                             .map_err(|e| format!("stencil clear write failed: {e}"))?;
                         written += n as u64;
                     }
@@ -1517,19 +1963,22 @@ mod hw {
             let row_buf = vec![stencil; w as usize];
             let stride = (t.width as usize).next_multiple_of(256);
             if let Some(m) = t.stencil_mapped.as_mut() {
-                let s_off = usize::try_from(t.stencil_va_offset)
+                let s_off = usize::try_from(layer_va_off)
                     .map_err(|_| "stencil va_offset overflow")?;
                 let dst = m.as_mut_slice();
                 for row in 0..h as usize {
-                    let d0 = s_off + (y as usize + row) * stride + x as usize;
-                    let slice = dst
-                        .get_mut(d0..d0 + row_buf.len())
-                        .ok_or("stencil clear rect exceeds mapped backing")?;
-                    slice.copy_from_slice(&row_buf);
+                    let row_off = (y as usize + row)
+                        .checked_mul(stride)
+                        .and_then(|v| v.checked_add(x as usize))
+                        .ok_or("stencil clear row offset overflow")?;
+                    let d0 = s_off
+                        .checked_add(row_off)
+                        .ok_or("stencil clear offset overflow")?;
+                    checked_mapped_write(dst, d0, &row_buf, "stencil clear rect")?;
                 }
             } else {
                 for row in 0..h as usize {
-                    let d0 = t.stencil_va_offset
+                    let d0 = layer_va_off
                         + ((y as u64) + row as u64) * (stride as u64)
                         + u64::from(x);
                     sbo.write(d0, &row_buf)
@@ -1881,8 +2330,14 @@ mod hw {
         Ok(func)
     }
 
+    type DirectPresentHook =
+        Arc<dyn Fn(&Rdna4DirectBackend, ResourceId, u64, u64) + Send + Sync>;
+
     /// Direct-to-hardware RDNA4 backend for Capsicum-confined workers.
-    pub struct Rdna4DirectBackend(Mutex<DirectState>);
+    pub struct Rdna4DirectBackend {
+        state: Mutex<DirectState>,
+        present_hook: Mutex<Option<DirectPresentHook>>,
+    }
 
     struct ActiveRenderPass {
         color_ids: Vec<ResourceId>,
@@ -1893,6 +2348,8 @@ mod hw {
         preserve: bool,
         width: u32,
         height: u32,
+        view_index: u32,
+        multiview: bool,
         rp_builder: Option<RenderPassBuilder>,
         pre_clears_applied: bool,
         viewport: Viewport,
@@ -1947,35 +2404,70 @@ mod hw {
             // SAFETY: see above; `sync` is dropped before `gpu_box`.
             let sync_static: Syncobj<'static> = unsafe { std::mem::transmute(sync) };
 
-            Ok(Self(Mutex::new(DirectState {
-                buffers: HashMap::new(),
-                targets: HashMap::new(),
-                image_views: HashMap::new(),
-                samplers: HashMap::new(),
-                compute_pipelines: HashMap::new(),
-                graphics_pipelines: HashMap::new(),
-                accel_structs: HashMap::new(),
-                rt_pipelines: HashMap::new(),
-                query_pools: HashMap::new(),
-                resolve_kernel: None,
-                rings_bo: None,
-                scratch_bo: None,
-                push_bo: None,
-                desc_bo: None,
-                desc_slab_bo: None,
-                vb_table_bo: None,
-                upload_bo: None,
-                cmd_bo: None,
-                next_fence: 0,
-                device_lost: false,
-                sync: ManuallyDrop::new(sync_static),
-                vm: ManuallyDrop::new(vm_static),
-                _gpu: gpu_box,
-            })))
+            Ok(Self {
+                state: Mutex::new(DirectState {
+                    buffers: HashMap::new(),
+                    targets: HashMap::new(),
+                    image_views: HashMap::new(),
+                    samplers: HashMap::new(),
+                    compute_pipelines: HashMap::new(),
+                    graphics_pipelines: HashMap::new(),
+                    accel_structs: HashMap::new(),
+                    rt_pipelines: HashMap::new(),
+                    query_pools: HashMap::new(),
+                    resolve_kernel: None,
+                    rings_bo: None,
+                    scratch_bo: None,
+                    push_bo: None,
+                    desc_bo: None,
+                    desc_slab_bo: None,
+                    vb_table_bo: None,
+                    upload_bo: None,
+                    cmd_bo: None,
+                    next_fence: 0,
+                    device_lost: false,
+                    sync: ManuallyDrop::new(sync_static),
+                    vm: ManuallyDrop::new(vm_static),
+                    _gpu: gpu_box,
+                }),
+                present_hook: Mutex::new(None),
+            })
+        }
+
+        /// Install a live present callback invoked from `present()` with the presented target ID.
+        pub fn set_present_hook<F>(&self, hook: F)
+        where
+            F: Fn(&Rdna4DirectBackend, ResourceId, u64, u64) + Send + Sync + 'static,
+        {
+            if let Ok(mut h) = self.present_hook.lock() {
+                *h = Some(Arc::new(hook));
+            }
+        }
+
+        /// Remove any previously installed present callback.
+        pub fn clear_present_hook(&self) {
+            if let Ok(mut h) = self.present_hook.lock() {
+                *h = None;
+            }
+        }
+
+        /// Read back tightly-packed row-major pixels from layer 0, mip 0 of a linear target.
+        pub fn read_image_pixels(&self, image_id: ResourceId) -> Option<Vec<u8>> {
+            let st = self.state().ok()?;
+            let (w, h, samples, is_bc) = {
+                let t = st.targets.get(&image_id)?;
+                (t.width, t.height, t.samples, t.kind.is_bc())
+            };
+            if samples != 1 || is_bc {
+                return None;
+            }
+            st.read_target_subrect(image_id, 0, 0, w, h)
+                .ok()
+                .map(|(_, px)| px)
         }
 
         fn state(&self) -> Result<MutexGuard<'_, DirectState>, String> {
-            self.0
+            self.state
                 .lock()
                 .map_err(|_| "rdna4-direct state mutex poisoned".into())
         }
@@ -2085,12 +2577,32 @@ mod hw {
                 return Ok(());
             }
             for &cid in &rp.color_ids.clone() {
-                let (kind, bo_va, logical_bytes) = {
+                let (kind, bo_va, logical_bytes, clear_layer, is_layered) = {
                     let t = st
                         .targets
                         .get(&cid)
                         .ok_or_else(|| format!("missing color attachment {}", cid.raw()))?;
-                    (t.kind, t.gpu_va(), t.logical_bytes)
+                    if rp.multiview && t.array_layers > 1 {
+                        let bo_avail = t
+                            .bo
+                            .size()
+                            .checked_sub(t.va_offset)
+                            .ok_or("color target va_offset exceeds bo")?;
+                        let (sub_off, mip0_bytes) = compute_multiview_preclear_span(
+                            &t.layout,
+                            rp.view_index,
+                            t.array_layers,
+                            bo_avail,
+                            false,
+                        )?;
+                        let va = t
+                            .gpu_va()
+                            .checked_add(sub_off)
+                            .ok_or("multiview color clear VA overflow")?;
+                        (t.kind, va, mip0_bytes, rp.view_index, true)
+                    } else {
+                        (t.kind, t.gpu_va(), t.logical_bytes, 0, false)
+                    }
                 };
                 let pix = encode_color_pixel(kind, rp.clear_f32);
                 if pix.len() == 4 && logical_bytes >= 4 && (logical_bytes % 4 == 0) {
@@ -2098,6 +2610,8 @@ mod hw {
                     comp_blob.dma_fill(bo_va, logical_bytes, word);
                     comp_blob.acquire_all();
                     *comp_has_work = true;
+                } else if is_layered {
+                    st.fill_target_subresource_bytes(cid, 0, clear_layer, &pix)?;
                 } else {
                     st.fill_target_rect_bytes(cid, 0, 0, rp.width, rp.height, &pix)?;
                 }
@@ -2112,8 +2626,46 @@ mod hw {
                         .kind
                         .depth_format()
                         .ok_or("bound depth attachment does not have a depth format")?;
-                    let s_info = t.stencil_gpu_va().map(|sva| (sva, t.stencil_bytes));
-                    (fmt, t.gpu_va(), t.logical_bytes, s_info)
+                    let (z_va, z_bytes) = if rp.multiview && t.array_layers > 1 {
+                        let bo_avail = t
+                            .bo
+                            .size()
+                            .checked_sub(t.va_offset)
+                            .ok_or("depth target va_offset exceeds bo")?;
+                        let (sub_off, z_layer_bytes) = compute_multiview_preclear_span(
+                            &t.layout,
+                            rp.view_index,
+                            t.array_layers,
+                            bo_avail,
+                            true,
+                        )?;
+                        let va = t
+                            .gpu_va()
+                            .checked_add(sub_off)
+                            .ok_or("multiview depth clear VA overflow")?;
+                        (va, z_layer_bytes)
+                    } else {
+                        (t.gpu_va(), t.logical_bytes)
+                    };
+                    let s_info = if let Some(sva) = t.stencil_gpu_va() {
+                        if rp.multiview && t.array_layers > 1 {
+                            let (s_off, s_layer_bytes) = stencil_layer_offset(
+                                t.stencil_one_layer_bytes,
+                                t.stencil_bytes,
+                                rp.view_index,
+                                t.array_layers,
+                            )?;
+                            let layer_sva = sva
+                                .checked_add(s_off)
+                                .ok_or("multiview stencil clear VA overflow")?;
+                            Some((layer_sva, s_layer_bytes))
+                        } else {
+                            Some((sva, t.stencil_bytes))
+                        }
+                    } else {
+                        None
+                    };
+                    (fmt, z_va, z_bytes, s_info)
                 };
                 let z_word = match db_fmt {
                     atrium_rdna4_cmd::graphics::DepthStencilFormat::D32Sfloat
@@ -2190,8 +2742,17 @@ mod hw {
                             ))
                         }
                     };
+                    let att_va = if rp.multiview && t.array_layers > 1 {
+                        let (sub_off, _, _, _) =
+                            image_subresource_offset(&t.layout, 0, rp.view_index, t.array_layers)?;
+                        t.gpu_va()
+                            .checked_add(sub_off)
+                            .ok_or("multiview color attachment VA overflow")?
+                    } else {
+                        t.gpu_va()
+                    };
                     color_atts.push(ColorAttachment {
-                        va: t.gpu_va(),
+                        va: att_va,
                         width: t.width,
                         height: t.height,
                         pitch_bytes: t.pitch_bytes,
@@ -2216,10 +2777,37 @@ mod hw {
                         .kind
                         .depth_format()
                         .ok_or_else(|| format!("image {} is not a depth image", did.raw()))?;
-                    let s_va = t.stencil_gpu_va();
+                    let z_va = if rp.multiview && t.array_layers > 1 {
+                        let (sub_off, _, _, _) =
+                            image_subresource_offset(&t.layout, 0, rp.view_index, t.array_layers)?;
+                        t.gpu_va()
+                            .checked_add(sub_off)
+                            .ok_or("multiview depth attachment VA overflow")?
+                    } else {
+                        t.gpu_va()
+                    };
+                    let s_va = if let Some(base_sva) = t.stencil_gpu_va() {
+                        if rp.multiview && t.array_layers > 1 {
+                            let (s_off, _) = stencil_layer_offset(
+                                t.stencil_one_layer_bytes,
+                                t.stencil_bytes,
+                                rp.view_index,
+                                t.array_layers,
+                            )?;
+                            Some(
+                                base_sva
+                                    .checked_add(s_off)
+                                    .ok_or("multiview stencil attachment VA overflow")?,
+                            )
+                        } else {
+                            Some(base_sva)
+                        }
+                    } else {
+                        None
+                    };
                     Some(DepthStencilAttachment {
-                        z_read_va: t.gpu_va(),
-                        z_write_va: t.gpu_va(),
+                        z_read_va: z_va,
+                        z_write_va: z_va,
                         stencil_read_va: s_va,
                         stencil_write_va: s_va,
                         width: t.width,
@@ -2292,7 +2880,7 @@ mod hw {
             pending_compute: &mut PendingQueryWrites,
         ) -> Result<Option<u8>, String> {
             let gid = bound_graphics.ok_or("Draw without bound graphics pipeline")?;
-            let (vs_abi, ps_abi, mut gfx_state, vertex_attrs) = {
+            let (vs_abi, ps_abi, fs_f32_output_mask, mut gfx_state, vertex_attrs) = {
                 let p = st
                     .graphics_pipelines
                     .get(&gid)
@@ -2300,10 +2888,70 @@ mod hw {
                 (
                     p.vs_abi.clone(),
                     p.ps_abi.clone(),
+                    p.fs_f32_output_mask,
                     p.base_state.clone(),
                     p.vertex_attrs.clone(),
                 )
             };
+            let mut fp16_mask = 0u8;
+            for (i, &cid) in rp.color_ids.iter().enumerate().take(4) {
+                if let Some(t) = st.targets.get(&cid) {
+                    if let DirectImageKind::Color { cb_format, .. } = t.kind {
+                        let bit = 1u8 << (i as u8);
+                        if cb_format.prefers_fp16_export() && (fs_f32_output_mask & bit) != 0 {
+                            fp16_mask |= bit;
+                        }
+                    }
+                }
+            }
+            let cached_variant = {
+                let p = st
+                    .graphics_pipelines
+                    .get(&gid)
+                    .ok_or("bound graphics pipeline disappeared")?;
+                p.fs_variants
+                    .get(&fp16_mask)
+                    .map(|v| (v.ps_va, v.ps_vgprs, v.ps_lds_bytes, v.ps_scratch))
+            };
+            let (ps_va, ps_vgprs, ps_lds_bytes, ps_scratch) = match cached_variant {
+                Some(v) => v,
+                None => {
+                    let fs_func = st
+                        .graphics_pipelines
+                        .get(&gid)
+                        .ok_or("bound graphics pipeline disappeared")?
+                        .fs_func
+                        .clone();
+                    let fs_bin = compile_rdna4_with_fp16(
+                        &fs_func,
+                        &CompilerOptions::default(),
+                        fp16_mask,
+                    )
+                    .map_err(|e| format!("RDNA4 fragment FP16 variant compiler error: {e:?}"))?;
+                    let (fs_bo, ps_va) = st.alloc_exec_code(&fs_bin.code)?;
+                    let ps_vgprs = fs_bin.vgprs.max(1);
+                    let ps_lds_bytes = fs_bin.lds_bytes;
+                    let ps_scratch = fs_bin.scratch_dwords > 0;
+                    if let Some(p) = st.graphics_pipelines.get_mut(&gid) {
+                        p.fs_variants.insert(
+                            fp16_mask,
+                            CompiledFsVariant {
+                                _code_bo: fs_bo,
+                                ps_va,
+                                ps_vgprs,
+                                ps_lds_bytes,
+                                ps_scratch,
+                            },
+                        );
+                    }
+                    (ps_va, ps_vgprs, ps_lds_bytes, ps_scratch)
+                }
+            };
+            gfx_state.ps_va = ps_va;
+            gfx_state.ps_vgprs = ps_vgprs;
+            gfx_state.ps_lds_bytes = ps_lds_bytes;
+            gfx_state.ps_scratch = ps_scratch;
+            gfx_state.ps_fp16_export_mask = fp16_mask;
             let rings_va = st.ensure_rings_bo()?;
 
             let need_push = vs_abi.push || ps_abi.push;
@@ -2402,12 +3050,19 @@ mod hw {
                 rings_va,
                 base_vertex,
                 base_instance,
+                rp.view_index,
                 &bound_desc.buffers,
                 vs_desc_va,
                 push_va,
                 vb_va,
             )?;
-            let ps_sgprs = build_ps_user_sgprs(&ps_abi, &bound_desc.buffers, ps_desc_va, push_va)?;
+            let ps_sgprs = build_ps_user_sgprs(
+                &ps_abi,
+                rp.view_index,
+                &bound_desc.buffers,
+                ps_desc_va,
+                push_va,
+            )?;
 
             rp.dyn_state.apply_to(&mut gfx_state);
             let pass_samples = if rp.sample_count == 0 {
@@ -2603,6 +3258,8 @@ mod hw {
                             preserve: parsed.preserve,
                             width,
                             height,
+                            view_index: 0,
+                            multiview: false,
                             rp_builder: None,
                             pre_clears_applied: false,
                             viewport: Viewport::full(width, height),
@@ -2965,27 +3622,51 @@ mod hw {
                                 if (att.aspect_mask & 1) != 0 {
                                     let idx = att.color_attachment as usize;
                                     if let Some(&cid) = rp.color_ids.get(idx) {
-                                        let kind = st
-                                            .targets
-                                            .get(&cid)
-                                            .ok_or("ClearAttachments missing color target")?
-                                            .kind;
+                                        let (kind, array_layers) = {
+                                            let t = st
+                                                .targets
+                                                .get(&cid)
+                                                .ok_or("ClearAttachments missing color target")?;
+                                            (t.kind, t.array_layers)
+                                        };
                                         let pix = encode_color_pixel(
                                             kind,
                                             [rf(0), rf(4), rf(8), rf(12)],
                                         );
-                                        st.fill_target_rect_bytes(cid, x0, y0, w, h, &pix)?;
+                                        if rp.multiview && array_layers > 1 {
+                                            st.fill_target_subresource_rect_bytes(
+                                                cid,
+                                                0,
+                                                rp.view_index,
+                                                x0,
+                                                y0,
+                                                w,
+                                                h,
+                                                &pix,
+                                            )?;
+                                        } else {
+                                            st.fill_target_rect_bytes(cid, x0, y0, w, h, &pix)?;
+                                        }
                                     }
                                 }
                                 if (att.aspect_mask & (2 | 4)) != 0 {
                                     if let Some(did) = rp.depth_id {
-                                        let db_fmt = st
-                                            .targets
-                                            .get(&did)
-                                            .ok_or("ClearAttachments missing depth target")?
-                                            .kind
-                                            .depth_format()
-                                            .ok_or("ClearAttachments invalid depth target")?;
+                                        let (db_fmt, d_array_layers) = {
+                                            let t = st
+                                                .targets
+                                                .get(&did)
+                                                .ok_or("ClearAttachments missing depth target")?;
+                                            let fmt = t
+                                                .kind
+                                                .depth_format()
+                                                .ok_or("ClearAttachments invalid depth target")?;
+                                            (fmt, t.array_layers)
+                                        };
+                                        let d_layer = if rp.multiview && d_array_layers > 1 {
+                                            rp.view_index
+                                        } else {
+                                            0
+                                        };
                                         if (att.aspect_mask & 2) != 0 {
                                             let z = rf(0);
                                             let z_bytes: Vec<u8> = match db_fmt {
@@ -2999,8 +3680,9 @@ mod hw {
                                                 }
                                                 _ => z.to_bits().to_le_bytes().to_vec(),
                                             };
-                                            st.fill_target_rect_bytes(
+                                            st.fill_target_layer_rect_bytes(
                                                 did,
+                                                d_layer,
                                                 x0,
                                                 y0,
                                                 w,
@@ -3016,7 +3698,7 @@ mod hw {
                                                 att.clear_value[7],
                                             ]) & 0xff)
                                                 as u8;
-                                            st.fill_stencil_rect(did, x0, y0, w, h, s)?;
+                                            st.fill_stencil_layer_rect(did, d_layer, x0, y0, w, h, s)?;
                                         }
                                     }
                                 }
@@ -3357,6 +4039,77 @@ mod hw {
                         Self::apply_rp_pre_clears(st, &mut rp, &mut comp_blob, &mut comp_has_work)?;
                         flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
                         Self::flush_rp_builder(st, &mut rp)?;
+                    }
+                    FrameOp::SetViewIndex => {
+                        let cmd = SetViewIndexCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        let rp = active_rp
+                            .as_mut()
+                            .ok_or("SetViewIndex outside active render pass")?;
+                        for &cid in &rp.color_ids {
+                            let t = st
+                                .targets
+                                .get(&cid)
+                                .ok_or("SetViewIndex missing color attachment")?;
+                            validate_view_index_against_layers(
+                                cmd.view_index,
+                                t.array_layers,
+                                "color",
+                                cid,
+                            )?;
+                        }
+                        if let Some(did) = rp.depth_id {
+                            let t = st
+                                .targets
+                                .get(&did)
+                                .ok_or("SetViewIndex missing depth attachment")?;
+                            validate_view_index_against_layers(
+                                cmd.view_index,
+                                t.array_layers,
+                                "depth",
+                                did,
+                            )?;
+                        }
+                        let view_changed = rp.view_index != cmd.view_index;
+                        if view_changed && rp.rp_builder.is_some() {
+                            Self::flush_rp_builder(st, rp)?;
+                            rp.pre_clears_applied = false;
+                        }
+                        rp.view_index = cmd.view_index;
+                        rp.multiview = true;
+                        if let Some(ref mut builder) = rp.rp_builder {
+                            builder
+                                .set_view_index(cmd.view_index)
+                                .map_err(|e| format!("rp.set_view_index failed: {e}"))?;
+                        }
+                    }
+                    FrameOp::SetEvent => {
+                        if active_rp.is_some() {
+                            return Err("SetEvent inside active render pass".into());
+                        }
+                        let _cmd = SetEventCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                        comp_blob.acquire_all();
+                    }
+                    FrameOp::ResetEvent => {
+                        if active_rp.is_some() {
+                            return Err("ResetEvent inside active render pass".into());
+                        }
+                        let _cmd = ResetEventCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                    }
+                    FrameOp::WaitEvents => {
+                        let cmd = WaitEventsCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        if cmd.event_ids.is_empty() || cmd.event_ids.len() > MAX_WAIT_EVENTS {
+                            return Err("WaitEvents event count out of bounds".into());
+                        }
+                        if let Some(ref mut rp) = active_rp {
+                            Self::apply_rp_pre_clears(st, rp, &mut comp_blob, &mut comp_has_work)?;
+                            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                            Self::flush_rp_builder(st, rp)?;
+                        } else {
+                            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                            comp_blob.acquire_all();
+                        }
                     }
                     FrameOp::Dispatch | FrameOp::DispatchIndirect | FrameOp::DispatchBase => {
                         if active_rp.is_some() {
@@ -3740,7 +4493,17 @@ mod hw {
                             ));
                         }
                         let iid = ResourceId(cmd.image_id);
-                        let (db_format, has_stencil, mip_levels, array_layers, base_va, one_layer_bytes, stencil_va, stencil_bytes) = {
+                        let (
+                            db_format,
+                            has_stencil,
+                            mip_levels,
+                            array_layers,
+                            base_va,
+                            one_layer_bytes,
+                            stencil_va,
+                            stencil_bytes,
+                            stencil_one_layer_bytes,
+                        ) = {
                             let t = st.targets.get(&iid).ok_or_else(|| {
                                 format!("ClearDepthStencilImage: unknown image {}", cmd.image_id)
                             })?;
@@ -3764,6 +4527,7 @@ mod hw {
                                 t.layout.one_layer_bytes,
                                 t.stencil_gpu_va(),
                                 t.stencil_bytes,
+                                t.stencil_one_layer_bytes,
                             )
                         };
                         let resolved = resolve_subresource_ranges(
@@ -3820,10 +4584,16 @@ mod hw {
                             if (r.aspect_mask & 4) != 0 {
                                 if let Some(sva) = stencil_va {
                                     for layer in r.base_layer..r.layer_end {
-                                        if layer != 0 {
-                                            return Err("ClearDepthStencilImage stencil clear on layer > 0 unsupported".into());
-                                        }
-                                        if stencil_bytes >= 4 && stencil_bytes % 4 == 0 {
+                                        let (s_off, s_layer_bytes) = stencil_layer_offset(
+                                            stencil_one_layer_bytes,
+                                            stencil_bytes,
+                                            layer,
+                                            array_layers,
+                                        )?;
+                                        let layer_sva = sva
+                                            .checked_add(s_off)
+                                            .ok_or("ClearDepthStencilImage stencil VA overflow")?;
+                                        if s_layer_bytes >= 4 && s_layer_bytes % 4 == 0 {
                                             if comp_blob.dw.len() >= 16_384 {
                                                 flush_compute(
                                                     st,
@@ -3832,7 +4602,7 @@ mod hw {
                                                     &mut pending_compute_queries,
                                                 )?;
                                             }
-                                            comp_blob.dma_fill(sva, stencil_bytes, s_word);
+                                            comp_blob.dma_fill(layer_sva, s_layer_bytes, s_word);
                                             comp_blob.acquire_all();
                                             comp_has_work = true;
                                         }
@@ -3884,7 +4654,7 @@ mod hw {
                         let (buf_id, img_id, regions) =
                             parse_buf_img_copy_regions(body, "CopyBufToImg")?;
                         let img = ResourceId(img_id);
-                        let (bpp, mip_levels, array_layers, layout) = {
+                        let (blk_w, blk_h, blk_bytes, mip_levels, array_layers, layout) = {
                             let t = st
                                 .targets
                                 .get(&img)
@@ -3895,7 +4665,15 @@ mod hw {
                                     t.samples
                                 ));
                             }
-                            (t.kind.bytes_per_pixel(), t.mip_levels, t.array_layers, t.layout.clone())
+                            let (bw, bh) = t.kind.block_extent();
+                            (
+                                bw,
+                                bh,
+                                t.kind.block_bytes(),
+                                t.mip_levels,
+                                t.array_layers,
+                                t.layout.clone(),
+                            )
                         };
                         for r in &regions {
                             if r.mip_level >= mip_levels
@@ -3934,15 +4712,25 @@ mod hw {
                             } else {
                                 r.buffer_image_height
                             };
-                            let row_pitch_bytes = row_pitch_px
-                                .checked_mul(bpp)
+                            let row_pitch_blocks = row_pitch_px.div_ceil(blk_w);
+                            let cols_blocks = r.extent_w.div_ceil(blk_w);
+                            let rows_blocks = r.extent_h.div_ceil(blk_h);
+                            let img_h_blocks = img_h_px.div_ceil(blk_h);
+                            let row_pitch_bytes = row_pitch_blocks
+                                .checked_mul(blk_bytes)
                                 .ok_or("CopyBufToImg row pitch overflow")?;
-                            let span = (u64::from(r.extent_h - 1))
+                            let span = (u64::from(rows_blocks - 1))
                                 .checked_mul(u64::from(row_pitch_bytes))
-                                .and_then(|n| n.checked_add(u64::from(r.extent_w) * u64::from(bpp)))
+                                .and_then(|n| {
+                                    n.checked_add(
+                                        u64::from(cols_blocks)
+                                            .checked_mul(u64::from(blk_bytes))
+                                            .unwrap_or(u64::MAX),
+                                    )
+                                })
                                 .ok_or("CopyBufToImg byte span overflow")?;
                             let layer_stride = u64::from(row_pitch_bytes)
-                                .checked_mul(u64::from(img_h_px))
+                                .checked_mul(u64::from(img_h_blocks))
                                 .ok_or("CopyBufToImg layer stride overflow")?;
                             for layer_off in 0..r.layer_count {
                                 let buf_off = r
@@ -3973,7 +4761,7 @@ mod hw {
                         let (img_id, buf_id, regions) =
                             parse_buf_img_copy_regions(body, "CopyImgToBuf")?;
                         let img = ResourceId(img_id);
-                        let (bpp, mip_levels, array_layers) = {
+                        let (blk_w, blk_h, blk_bytes, mip_levels, array_layers) = {
                             let t = st
                                 .targets
                                 .get(&img)
@@ -3984,7 +4772,8 @@ mod hw {
                                     t.samples
                                 ));
                             }
-                            (t.kind.bytes_per_pixel(), t.mip_levels, t.array_layers)
+                            let (bw, bh) = t.kind.block_extent();
+                            (bw, bh, t.kind.block_bytes(), t.mip_levels, t.array_layers)
                         };
                         for r in &regions {
                             if r.mip_level >= mip_levels
@@ -4017,9 +4806,13 @@ mod hw {
                             } else {
                                 r.buffer_image_height
                             };
-                            let layer_stride = u64::from(row_pitch_px)
-                                .checked_mul(u64::from(img_h_px))
-                                .and_then(|px| px.checked_mul(u64::from(bpp)))
+                            let row_pitch_blocks = row_pitch_px.div_ceil(blk_w);
+                            let cols_blocks = r.extent_w.div_ceil(blk_w);
+                            let rows_blocks = r.extent_h.div_ceil(blk_h);
+                            let img_h_blocks = img_h_px.div_ceil(blk_h);
+                            let layer_stride = u64::from(row_pitch_blocks)
+                                .checked_mul(u64::from(img_h_blocks))
+                                .and_then(|b| b.checked_mul(u64::from(blk_bytes)))
                                 .ok_or("CopyImgToBuf layer stride overflow")?;
                             for layer_off in 0..r.layer_count {
                                 let layer_buf_off = r
@@ -4035,16 +4828,16 @@ mod hw {
                                     r.extent_w,
                                     r.extent_h,
                                 )?;
-                                if r.buffer_row_length == 0 || r.buffer_row_length == r.extent_w {
+                                if r.buffer_row_length == 0 || row_pitch_blocks == cols_blocks {
                                     st.write_buffer_range(
                                         ResourceId(buf_id),
                                         layer_buf_off,
                                         &pixels,
                                     )?;
                                 } else {
-                                    let tight = (r.extent_w as usize) * (bpp as usize);
-                                    let dst_stride = u64::from(r.buffer_row_length) * u64::from(bpp);
-                                    for row in 0..r.extent_h as usize {
+                                    let tight = (cols_blocks as usize) * (blk_bytes as usize);
+                                    let dst_stride = u64::from(row_pitch_blocks) * u64::from(blk_bytes);
+                                    for row in 0..rows_blocks as usize {
                                         let off = layer_buf_off
                                             .checked_add((row as u64) * dst_stride)
                                             .ok_or("CopyImgToBuf offset overflow")?;
@@ -4066,7 +4859,7 @@ mod hw {
                         let cmd = CopyImageCmd::from_bytes(body).map_err(|e| e.to_string())?;
                         let src_id = ResourceId(cmd.src_image_id);
                         let dst_id = ResourceId(cmd.dst_image_id);
-                        let (src_bpp, src_mips, src_layers, src_layout) = {
+                        let (src_kind, src_bpp, src_mips, src_layers, src_layout) = {
                             let t = st.targets.get(&src_id).ok_or("CopyImage unknown src image")?;
                             if t.samples != 1 {
                                 return Err(format!(
@@ -4074,9 +4867,9 @@ mod hw {
                                     cmd.src_image_id, t.samples
                                 ));
                             }
-                            (t.kind.bytes_per_pixel(), t.mip_levels, t.array_layers, t.layout.clone())
+                            (t.kind, t.kind.block_bytes(), t.mip_levels, t.array_layers, t.layout.clone())
                         };
-                        let (dst_bpp, dst_mips, dst_layers, dst_layout) = {
+                        let (dst_kind, dst_bpp, dst_mips, dst_layers, dst_layout) = {
                             let t = st.targets.get(&dst_id).ok_or("CopyImage unknown dst image")?;
                             if t.samples != 1 {
                                 return Err(format!(
@@ -4084,8 +4877,11 @@ mod hw {
                                     cmd.dst_image_id, t.samples
                                 ));
                             }
-                            (t.kind.bytes_per_pixel(), t.mip_levels, t.array_layers, t.layout.clone())
+                            (t.kind, t.kind.block_bytes(), t.mip_levels, t.array_layers, t.layout.clone())
                         };
+                        if src_kind.block_extent() != dst_kind.block_extent() {
+                            return Err("CopyImage incompatible image block extent".into());
+                        }
                         validate_copy_image_regions(
                             &cmd,
                             src_bpp,
@@ -4164,6 +4960,9 @@ mod hw {
                                 t.layout.clone(),
                             )
                         };
+                        if src_kind.is_bc() || dst_kind.is_bc() {
+                            return Err("Blit does not support block-compressed formats".into());
+                        }
                         if sbpp != dbpp {
                             return Err("Blit incompatible pixel bpp".into());
                         }
@@ -4987,6 +5786,8 @@ mod hw {
                 | HandshakeResponse::CAPS_SHADER_I64_F16
                 | HandshakeResponse::CAPS_SHADER_I8_I16_DOT
                 | HandshakeResponse::CAPS_EXTENDED_CMDS
+                | HandshakeResponse::CAPS_BC_FORMATS
+                | HandshakeResponse::CAPS_MULTIVIEW_SUBPASS
         }
 
         fn max_frame_bytes(&self) -> u32 {
@@ -5110,21 +5911,23 @@ mod hw {
             // SAFETY: cleared in `DirectState::drop` before `vm`/`gpu`.
             let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
 
-            let (stencil_mapped, stencil_bo, stencil_va_offset, stencil_bytes) = match kind {
+            let (
+                stencil_mapped,
+                stencil_bo,
+                stencil_va_offset,
+                stencil_bytes,
+                stencil_one_layer_bytes,
+            ) = match kind {
                 DirectImageKind::DepthStencil {
                     has_stencil: true, ..
                 } => {
-                    let s_bytes = DepthStencilFormat::sw_64kb_2d_msaa_stencil_bytes(
+                    let (s_layer_bytes, s_bytes) = compute_layered_stencil_layout(
                         req.width,
                         req.height,
                         samples,
-                    )
-                    .ok_or("stencil SW_64KB_2D size overflow")?;
-                    if s_bytes > MAX_IMAGE_BYTES {
-                        return Err(format!(
-                            "stencil footprint {s_bytes} exceeds max {MAX_IMAGE_BYTES}"
-                        ));
-                    }
+                        req.array_layers,
+                        MAX_IMAGE_BYTES,
+                    )?;
                     let s_alloc = s_bytes
                         .checked_add(DB_ALIGN_BYTES)
                         .and_then(|n| align_up(n, PAGE_SIZE))
@@ -5140,9 +5943,9 @@ mod hw {
                     let s_off = s_aligned - s_base;
                     // SAFETY: cleared in `DirectState::drop` before `vm`/`gpu`.
                     let sbo_static: Bo<'static> = unsafe { std::mem::transmute(sbo) };
-                    (sm, Some(sbo_static), s_off, s_bytes)
+                    (sm, Some(sbo_static), s_off, s_bytes, s_layer_bytes)
                 }
-                _ => (None, None, 0, 0),
+                _ => (None, None, 0, 0, 0),
             };
 
             st.targets.insert(
@@ -5164,6 +5967,7 @@ mod hw {
                     stencil_bo,
                     stencil_va_offset,
                     stencil_bytes,
+                    stencil_one_layer_bytes,
                     share_fd: None,
                     present_count: 0,
                 },
@@ -5200,8 +6004,11 @@ mod hw {
             }
             if req.format != 0 {
                 let vk = vk_format_to_image_kind(req.format)?;
-                if vk.bytes_per_pixel() != t.kind.bytes_per_pixel() {
-                    return Err("image view format bpp incompatible with backing image".into());
+                if vk.is_bc() != t.kind.is_bc()
+                    || vk.block_extent() != t.kind.block_extent()
+                    || vk.block_bytes() != t.kind.block_bytes()
+                {
+                    return Err("image view format bpp or block extent incompatible with backing image".into());
                 }
                 if vk.desc_format().is_none() && vk.depth_format().is_none() {
                     return Err("image view format unsupported".into());
@@ -5435,13 +6242,34 @@ mod hw {
             let (fs_bo, ps_va) = st.alloc_exec_code(&fs_bin.code)?;
             let base_state =
                 build_graphics_pipeline_state(vs_va, ps_va, &vs_bin, &fs_bin, &fs_func, state)?;
+            let mut fs_f32_output_mask = 0xffu8;
+            for out in &fs_func.outputs {
+                if let atrium_gir::OutputKind::Location(loc) = out.kind {
+                    if loc < 8 && out.ty.scalar() != atrium_gir::Scalar::F32 {
+                        fs_f32_output_mask &= !(1u8 << (loc as u8));
+                    }
+                }
+            }
+            let mut fs_variants = HashMap::new();
+            fs_variants.insert(
+                0,
+                CompiledFsVariant {
+                    _code_bo: fs_bo,
+                    ps_va,
+                    ps_vgprs: base_state.ps_vgprs,
+                    ps_lds_bytes: base_state.ps_lds_bytes,
+                    ps_scratch: base_state.ps_scratch,
+                },
+            );
             st.graphics_pipelines.insert(
                 id,
                 DirectGraphicsPipeline {
                     _vs_bo: vs_bo,
-                    _fs_bo: fs_bo,
                     vs_abi: vs_bin.abi,
                     ps_abi: fs_bin.abi,
+                    fs_func,
+                    fs_f32_output_mask,
+                    fs_variants,
                     base_state,
                     legacy_mode,
                     vertex_attrs: attrs,
@@ -5541,11 +6369,19 @@ mod hw {
             Ok(hasher.finalize().into())
         }
 
-        fn present(&self, image_id: ResourceId, _surface_id: u64, _frame_id: u64) {
+        fn present(&self, image_id: ResourceId, surface_id: u64, frame_id: u64) {
             if let Ok(mut st) = self.state() {
                 if let Some(t) = st.targets.get_mut(&image_id) {
                     t.present_count = t.present_count.saturating_add(1);
                 }
+            }
+            let hook = self
+                .present_hook
+                .lock()
+                .ok()
+                .and_then(|h| h.as_ref().map(Arc::clone));
+            if let Some(hook) = hook {
+                hook(self, image_id, surface_id, frame_id);
             }
         }
 
@@ -6034,9 +6870,14 @@ mod tests {
             0x1_0000_2000
         );
 
-        let ps_sgprs =
-            build_ps_user_sgprs(&abi, &bound.buffers, Some(0x4_0000_1000), Some(0x5_0000_2000))
-                .unwrap();
+        let ps_sgprs = build_ps_user_sgprs(
+            &abi,
+            0,
+            &bound.buffers,
+            Some(0x4_0000_1000),
+            Some(0x5_0000_2000),
+        )
+        .unwrap();
         assert_eq!(
             ps_sgprs,
             vec![0x0000_1000, 4, 0x0000_2000, 5]
@@ -6056,6 +6897,7 @@ mod tests {
             0x8_0000_0000,
             3,
             1,
+            0,
             &bound.buffers,
             None,
             Some(0x5_0000_2000),
@@ -6911,6 +7753,7 @@ mod tests {
             0x2000_0000,
             0,
             0,
+            0,
             &HashMap::new(),
             None,
             None,
@@ -7368,6 +8211,7 @@ mod tests {
             0x1_0000_0000,
             5,
             9,
+            0,
             &HashMap::new(),
             None,
             Some(0x2_0000_0000),
@@ -8278,5 +9122,185 @@ mod tests {
         assert_eq!(ranges[0].base_layer, 2);
         assert_eq!(ranges[0].layer_end, 5);
         assert!(resolve_subresource_ranges(&[], 4, 5, 1, 1, "ClearColorImage").is_err());
+    }
+
+    #[test]
+    fn wave9b_bc_formats_view_index_sgprs_and_input_attachment() {
+        use super::super::direct_wave_a::*;
+        use aqueduct_gpu::frame::DescriptorWrite;
+        use aqueduct_gpu::payloads::{ImageCreatePayload, WireImageFormat};
+
+        for &fmt in WireImageFormat::all() {
+            let usage = if fmt.is_bc() { 0x04 } else { 0x04 | 0x02 };
+            let fp = compute_image_footprint(&ImageCreatePayload {
+                image_id: ResourceId(1),
+                backing_region: ResourceId(1),
+                region_offset: 0,
+                format: fmt as u32,
+                width: 13,
+                height: 9,
+                depth: 1,
+                mip_levels: 1,
+                array_layers: 1,
+                samples: 1,
+                usage,
+            })
+            .unwrap_or_else(|e| panic!("footprint failed for {fmt:?}: {e}"));
+            if fmt.is_bc() {
+                assert!(fp.kind.is_bc());
+                assert_eq!(fp.pitch_bytes, 256); // ceil(13/4)=4 blocks * (8 or 16) <= 64 -> 256
+                assert_eq!(fp.layout.total_bytes, 256 * 3); // ceil(9/4)=3 block rows
+                for bad_usage in [0x08u32, 0x10, 0x20] {
+                    assert!(compute_image_footprint(&ImageCreatePayload {
+                        image_id: ResourceId(2),
+                        backing_region: ResourceId(2),
+                        region_offset: 0,
+                        format: fmt as u32,
+                        width: 8,
+                        height: 8,
+                        depth: 1,
+                        mip_levels: 1,
+                        array_layers: 1,
+                        samples: 1,
+                        usage: bad_usage,
+                    })
+                    .is_err());
+                }
+                assert!(compute_image_footprint(&ImageCreatePayload {
+                    image_id: ResourceId(3),
+                    backing_region: ResourceId(3),
+                    region_offset: 0,
+                    format: fmt as u32,
+                    width: 8,
+                    height: 8,
+                    depth: 1,
+                    mip_levels: 1,
+                    array_layers: 1,
+                    samples: 4,
+                    usage: 0x04,
+                })
+                .is_err());
+            }
+        }
+
+        // ViewIndex user SGPR order for VS + PS.
+        let mut vs_func = atrium_gir::Function {
+            name: "vs".into(),
+            stage: Stage::Vertex,
+            local_size: [1, 1, 1],
+            inputs: vec![],
+            outputs: vec![],
+            types: vec![],
+            privates: vec![],
+            buffers: vec![],
+            push_bytes: 0,
+            workgroup_bytes: 0,
+            descriptor_arrays: vec![],
+            body: atrium_gir::Region::default(),
+        };
+        let mut vs_abi = Abi::for_function(&vs_func);
+        vs_abi.draw_index = true;
+        vs_abi.view_index = true;
+        let vs_sgprs = build_vs_user_sgprs(
+            &vs_abi,
+            0x1_0000_0000,
+            7,
+            8,
+            3,
+            &HashMap::new(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(vs_sgprs, vec![7, 8, 0, 3]);
+        assert_eq!(vs_abi.view_index_sgpr().map(|s| s - vs_abi.user_base()), Some(3));
+
+        vs_func.stage = Stage::Fragment;
+        let mut ps_abi = Abi::for_function(&vs_func);
+        ps_abi.view_index = true;
+        ps_abi.push = true;
+        let ps_sgprs = build_ps_user_sgprs(
+            &ps_abi,
+            5,
+            &HashMap::new(),
+            None,
+            Some(0x2_0000_0000),
+        )
+        .unwrap();
+        assert_eq!(ps_sgprs, vec![5, 0x0000_0000, 2]);
+        assert_eq!(ps_abi.view_index_sgpr().map(|s| s - ps_abi.user_base()), Some(0));
+
+        // VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT (10) maps cleanly.
+        let mut bd = BoundDescriptors::default();
+        bd.apply_write(
+            0,
+            &DescriptorWrite {
+                binding: 2,
+                descriptor_type: 10,
+                buffer_id: 0,
+                image_id: 42,
+                sampler_id: 0,
+                offset: 0,
+                range: 0,
+            },
+            |_, _| Err("unused".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            bd.images.get(&(0, 2)),
+            Some(&(42, atrium_rdna4_cmd::descriptors::ImageUsage::Sampled))
+        );
+    }
+
+    #[test]
+    fn wave9_security_regressions_multiview_preclear_stencil_and_bounds() {
+        // Finding 1: multiview pre-clear on mipmapped layered image must clear only mip 0's span,
+        // never `one_layer_bytes` from `mip_offsets[0]` (which would overrun BO or next layer).
+        let layout = super::super::direct_wave_a::compute_image_layout(64, 64, 4, 4, 2, 256).unwrap();
+        assert!(layout.mip_offsets[0] > 0);
+        let mip0_bytes = u64::from(layout.mip_pitches[0]) * 64;
+        assert!(mip0_bytes < layout.one_layer_bytes);
+        let bo_avail = layout.total_bytes;
+        let (off0, len0) =
+            super::compute_multiview_preclear_span(&layout, 0, 2, bo_avail, false).unwrap();
+        assert_eq!(off0, layout.mip_offsets[0]);
+        assert_eq!(len0, mip0_bytes);
+        assert!(off0 + len0 <= layout.one_layer_bytes);
+        let (off1, len1) =
+            super::compute_multiview_preclear_span(&layout, 1, 2, bo_avail, false).unwrap();
+        assert_eq!(off1, layout.one_layer_bytes + layout.mip_offsets[0]);
+        assert_eq!(len1, mip0_bytes);
+        assert_eq!(off1 + len1, bo_avail);
+        // Tight BO boundary check must fail if BO is smaller than off1 + len1.
+        assert!(
+            super::compute_multiview_preclear_span(&layout, 1, 2, bo_avail - 1, false).is_err()
+        );
+
+        // Finding 2: layered DepthStencil stencil BO layout & per-layer offsets.
+        let (per_layer_s, total_s) =
+            super::compute_layered_stencil_layout(64, 64, 1, 3, 256 * 1024 * 1024).unwrap();
+        assert_eq!(per_layer_s, 65_536);
+        assert_eq!(total_s, 3 * 65_536);
+        assert_eq!(
+            super::stencil_layer_offset(per_layer_s, total_s, 2, 3).unwrap(),
+            (2 * 65_536, 65_536)
+        );
+        assert!(super::stencil_layer_offset(per_layer_s, total_s, 3, 3).is_err());
+
+        // Finding 3: SetViewIndex must reject view_index >= 1 even on single-layer targets.
+        assert!(super::validate_view_index_against_layers(0, 1, "color", ResourceId(1)).is_ok());
+        assert!(super::validate_view_index_against_layers(1, 1, "color", ResourceId(1)).is_err());
+        assert!(super::validate_view_index_against_layers(2, 2, "depth", ResourceId(2)).is_err());
+
+        // Finding 7: checked_mapped_{write,read} must reject out-of-bounds / overflow cleanly.
+        let mut backing = vec![0u8; 16];
+        assert!(super::checked_mapped_write(&mut backing, 12, &[1, 2, 3, 4], "w").is_ok());
+        assert!(super::checked_mapped_write(&mut backing, 13, &[1, 2, 3, 4], "w").is_err());
+        assert!(super::checked_mapped_write(&mut backing, usize::MAX - 1, &[1, 2], "w").is_err());
+        let mut out = [0u8; 4];
+        assert!(super::checked_mapped_read(&backing, 12, &mut out, "r").is_ok());
+        assert_eq!(out, [1, 2, 3, 4]);
+        assert!(super::checked_mapped_read(&backing, 13, &mut out, "r").is_err());
     }
 }

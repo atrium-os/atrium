@@ -230,6 +230,9 @@ pub struct ValidatorOptions {
     /// Permit `OpTerminateInvocation` / `SPV_KHR_terminate_invocation`
     /// (`CAPS_FULL_GRAPHICS`).
     pub allow_terminate_invocation: bool,
+    /// Permit `MultiView`, `InputAttachment`, `SPV_KHR_multiview`, and
+    /// `OpTypeImage` with `Dim::SubpassData` (`CAPS_MULTIVIEW_SUBPASS`).
+    pub allow_multiview_subpass: bool,
 }
 
 
@@ -612,6 +615,11 @@ fn is_allowed_capability(cap: u32, opts: &ValidatorOptions) -> bool {
     {
         return true;
     }
+    if opts.allow_multiview_subpass
+        && (cap == C::MultiView as u32 || cap == C::InputAttachment as u32)
+    {
+        return true;
+    }
     false
 }
 
@@ -648,6 +656,8 @@ fn forbidden_extensions() -> &'static [(&'static str, &'static str)] {
          "integer dot product extension requires CAPS_SHADER_I8_I16_DOT"),
         ("SPV_KHR_terminate_invocation",
          "terminate-invocation extension requires CAPS_FULL_GRAPHICS"),
+        ("SPV_KHR_multiview",
+         "multiview extension requires CAPS_MULTIVIEW_SUBPASS"),
     ]
 }
 
@@ -820,6 +830,9 @@ pub fn validate_spirv_with_options(
                     if opts.allow_terminate_invocation && *forbid == "SPV_KHR_terminate_invocation" {
                         continue;
                     }
+                    if opts.allow_multiview_subpass && *forbid == "SPV_KHR_multiview" {
+                        continue;
+                    }
                     if name == *forbid {
                         return Err(ValidatorError::ForbiddenExtension {
                             name, why,
@@ -925,6 +938,13 @@ pub fn validate_spirv_with_options(
                 // OpTypeImage layout: result_id, sampled_type, dim, depth, arrayed, ms, sampled, format, [access].
                 if word_count < 9 {
                     return Err(ValidatorError::Truncated { word_offset: idx });
+                }
+                let dim = words[idx + 3];
+                if dim == rspirv::spirv::Dim::DimSubpassData as u32 && !opts.allow_multiview_subpass {
+                    return Err(ValidatorError::ForbiddenCapability {
+                        capability: rspirv::spirv::Capability::InputAttachment as u32,
+                        why: "SubpassData OpTypeImage requires CAPS_MULTIVIEW_SUBPASS",
+                    });
                 }
                 let ms = words[idx + 6];
                 if ms == 1 && !opts.allow_msaa_4x {
@@ -2127,6 +2147,36 @@ mod tests {
             &ValidatorOptions { allow_terminate_invocation: true, ..Default::default() },
         )
         .unwrap();
+
+        for (cap, name) in [
+            (rspirv::spirv::Capability::MultiView as u32, "MultiView"),
+            (rspirv::spirv::Capability::InputAttachment as u32, "InputAttachment"),
+        ] {
+            let mut m_mv = minimal_header(0x0001_0300);
+            push_inst(&mut m_mv, op::OP_CAPABILITY, &[cap]);
+            assert!(
+                matches!(validate_spirv(&m_mv), Err(ValidatorError::ForbiddenCapability { .. })),
+                "{name} must be rejected without allow_multiview_subpass"
+            );
+            validate_spirv_with_options(
+                &m_mv,
+                &ValidatorOptions { allow_multiview_subpass: true, ..Default::default() },
+            )
+            .unwrap_or_else(|e| panic!("{name} allowed with allow_multiview_subpass: {e}"));
+        }
+        let mut m_subpass_img = minimal_header(0x0001_0300);
+        // OpTypeVoid %1, OpTypeImage %2 = %1 DimSubpassData(6) 0 0 0 2 Unknown
+        push_inst(&mut m_subpass_img, op::OP_TYPE_FLOAT, &[1, 32]);
+        push_inst(&mut m_subpass_img, op::OP_TYPE_IMAGE, &[2, 1, 6, 0, 0, 0, 2, 0]);
+        assert!(matches!(
+            validate_spirv(&m_subpass_img),
+            Err(ValidatorError::ForbiddenCapability { .. })
+        ));
+        validate_spirv_with_options(
+            &m_subpass_img,
+            &ValidatorOptions { allow_multiview_subpass: true, ..Default::default() },
+        )
+        .expect("SubpassData OpTypeImage allowed with allow_multiview_subpass");
     }
 
     #[cfg(feature = "spirv-tools-cross-check")]

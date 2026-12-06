@@ -2011,6 +2011,7 @@ mod tests {
                 allow_msaa_4x: true,
                 allow_i8_i16_dot: true,
                 allow_terminate_invocation: true,
+                allow_multiview_subpass: true,
             },
         )
         .expect("shader_validator rejected gate SPIR-V");

@@ -2853,4 +2853,650 @@ fn wave8_extended_cmds_features_properties_and_swapchain_wire_gate() {
     assert_eq!(rec.destroyed_images.len(), 5);
 }
 
+#[test]
+fn wave9b_caps_gating_rejects_unsupported_bc_and_multiview() {
+    let sock_path = common::tmp_socket("rdna4_wave9b_gating");
+    let _ = std::fs::remove_file(&sock_path);
+    let _env_guard = common::EnvLock::set(&sock_path);
+    let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+    let ops = Arc::new(Mutex::new(RecordedOps::default()));
+    let backend_ops = Arc::clone(&ops);
+
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept client");
+        let conn = Connection::wrap(stream).expect("wrap socket");
+        let backend = Arc::new(MockFullRdna4Backend::new_with_caps(backend_ops, 0));
+        let _ = Session::new(conn, backend).run();
+    });
+
+    {
+        let entry = unsafe {
+            ash::Entry::from_static_fn(ash::StaticFn {
+                get_instance_proc_addr: icd_get_instance_proc_addr,
+            })
+        };
+        let app_info = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+        let inst_info = vk::InstanceCreateInfo::default().application_info(&app_info);
+        let instance = unsafe { entry.create_instance(&inst_info, None) }.unwrap();
+        let phys = unsafe { instance.enumerate_physical_devices() }.unwrap()[0];
+
+        let exts = unsafe { instance.enumerate_device_extension_properties(phys) }.unwrap();
+        for absent in [b"VK_KHR_multiview".as_slice(), b"VK_KHR_create_renderpass2".as_slice()] {
+            assert!(!exts.iter().any(|e| {
+                let name = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
+                name.to_bytes() == absent
+            }));
+        }
+
+        let mut mv_props = vk::PhysicalDeviceMultiviewProperties::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut mv_props);
+        unsafe { instance.get_physical_device_properties2(phys, &mut p2) };
+        assert_eq!(mv_props.max_multiview_view_count, 0);
+        assert_eq!(mv_props.max_multiview_instance_index, 0);
+
+        let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut mv_feat = vk::PhysicalDeviceMultiviewFeatures::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut v11)
+            .push_next(&mut mv_feat);
+        unsafe { instance.get_physical_device_features2(phys, &mut f2) };
+        assert_eq!(f2.features.texture_compression_bc, vk::FALSE);
+        assert_eq!(v11.multiview, vk::FALSE);
+        assert_eq!(mv_feat.multiview, vk::FALSE);
+
+        let q_prio = [1.0f32];
+        let q_info = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(0)
+            .queue_priorities(&q_prio)];
+        assert_eq!(
+            unsafe {
+                instance.create_device(
+                    phys,
+                    &vk::DeviceCreateInfo::default()
+                        .queue_create_infos(&q_info)
+                        .enabled_features(&vk::PhysicalDeviceFeatures::default().texture_compression_bc(true)),
+                    None,
+                )
+            }
+            .err(),
+            Some(vk::Result::ERROR_FEATURE_NOT_PRESENT)
+        );
+        let mut bad_v11 = vk::PhysicalDeviceVulkan11Features::default().multiview(true);
+        assert_eq!(
+            unsafe {
+                instance.create_device(
+                    phys,
+                    &vk::DeviceCreateInfo::default()
+                        .queue_create_infos(&q_info)
+                        .push_next(&mut bad_v11),
+                    None,
+                )
+            }
+            .err(),
+            Some(vk::Result::ERROR_FEATURE_NOT_PRESENT)
+        );
+        assert_eq!(
+            unsafe {
+                instance.create_device(
+                    phys,
+                    &vk::DeviceCreateInfo::default()
+                        .queue_create_infos(&q_info)
+                        .enabled_extension_names(&[c"VK_KHR_multiview".as_ptr()]),
+                    None,
+                )
+            }
+            .err(),
+            Some(vk::Result::ERROR_EXTENSION_NOT_PRESENT)
+        );
+
+        let device = unsafe {
+            instance.create_device(phys, &vk::DeviceCreateInfo::default().queue_create_infos(&q_info), None)
+        }
+        .unwrap();
+        assert_eq!(
+            unsafe {
+                device.create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(vk::Format::BC1_RGBA_UNORM_BLOCK)
+                        .extent(vk::Extent3D { width: 8, height: 8, depth: 1 })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST),
+                    None,
+                )
+            }
+            .err(),
+            Some(vk::Result::ERROR_FORMAT_NOT_SUPPORTED)
+        );
+        let att = [vk::AttachmentDescription2::default()
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)];
+        let col_ref = [vk::AttachmentReference2::default()
+            .attachment(0)
+            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let sub = [vk::SubpassDescription2::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&col_ref)
+            .view_mask(0b11)];
+        assert_eq!(
+            unsafe {
+                device.create_render_pass2(
+                    &vk::RenderPassCreateInfo2::default()
+                        .attachments(&att)
+                        .subpasses(&sub),
+                    None,
+                )
+            }
+            .err(),
+            Some(vk::Result::ERROR_FEATURE_NOT_PRESENT)
+        );
+
+        unsafe {
+            device.destroy_device(None);
+            instance.destroy_instance(None);
+        }
+    }
+    srv.join().expect("server thread exits cleanly");
+}
+
+#[test]
+fn wave9b_bc_multiview_subpass_input_attachment_and_events_wire_gate() {
+    use std::ffi::c_void;
+
+    let sock_path = common::tmp_socket("rdna4_wave9b_wire");
+    let _ = std::fs::remove_file(&sock_path);
+    let _env_guard = common::EnvLock::set(&sock_path);
+    let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+    let ops = Arc::new(Mutex::new(RecordedOps::default()));
+    let backend_ops = Arc::clone(&ops);
+    let wave9_caps = HandshakeResponse::CAPS_BC_FORMATS
+        | HandshakeResponse::CAPS_MULTIVIEW_SUBPASS
+        | HandshakeResponse::CAPS_SHADER_I8_I16_DOT
+        | HandshakeResponse::CAPS_EXTENDED_CMDS;
+
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept client");
+        let conn = Connection::wrap(stream).expect("wrap socket");
+        let backend = Arc::new(MockFullRdna4Backend::new_with_caps(backend_ops, wave9_caps));
+        let _ = Session::new(conn, backend).run();
+    });
+
+    {
+        let entry = unsafe {
+            ash::Entry::from_static_fn(ash::StaticFn {
+                get_instance_proc_addr: icd_get_instance_proc_addr,
+            })
+        };
+        let app_info = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+        let inst_info = vk::InstanceCreateInfo::default().application_info(&app_info);
+        let instance = unsafe { entry.create_instance(&inst_info, None) }.unwrap();
+        let phys = unsafe { instance.enumerate_physical_devices() }.unwrap()[0];
+
+        let exts = unsafe { instance.enumerate_device_extension_properties(phys) }.unwrap();
+        for req in [b"VK_KHR_multiview".as_slice(), b"VK_KHR_create_renderpass2".as_slice()] {
+            assert!(exts.iter().any(|e| {
+                let name = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
+                name.to_bytes() == req
+            }));
+        }
+
+        let mut mv_props = vk::PhysicalDeviceMultiviewProperties::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut mv_props);
+        unsafe { instance.get_physical_device_properties2(phys, &mut p2) };
+        assert_eq!(mv_props.max_multiview_view_count, 6);
+        assert_eq!(mv_props.max_multiview_instance_index, i32::MAX as u32);
+
+        let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut mv_feat = vk::PhysicalDeviceMultiviewFeatures::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut v11)
+            .push_next(&mut mv_feat);
+        unsafe { instance.get_physical_device_features2(phys, &mut f2) };
+        assert_eq!(f2.features.texture_compression_bc, vk::TRUE);
+        assert_eq!(v11.multiview, vk::TRUE);
+        assert_eq!(mv_feat.multiview, vk::TRUE);
+
+        let bc_fp = unsafe {
+            instance.get_physical_device_format_properties(phys, vk::Format::BC7_UNORM_BLOCK)
+        };
+        assert!(bc_fp.optimal_tiling_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE));
+        assert!(!bc_fp.optimal_tiling_features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT));
+
+        let q_prio = [1.0f32];
+        let q_info = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(0)
+            .queue_priorities(&q_prio)];
+        let en_exts = [c"VK_KHR_multiview".as_ptr(), c"VK_KHR_create_renderpass2".as_ptr(), c"VK_KHR_dynamic_rendering".as_ptr(), c"VK_KHR_synchronization2".as_ptr(), c"VK_KHR_push_descriptor".as_ptr()];
+        let en_feats = vk::PhysicalDeviceFeatures::default().texture_compression_bc(true);
+        let mut en_v11 = vk::PhysicalDeviceVulkan11Features::default().multiview(true);
+        let mut en_v13 = vk::PhysicalDeviceVulkan13Features::default()
+            .dynamic_rendering(true)
+            .synchronization2(true);
+        let device = unsafe {
+            instance.create_device(
+                phys,
+                &vk::DeviceCreateInfo::default()
+                    .queue_create_infos(&q_info)
+                    .enabled_extension_names(&en_exts)
+                    .enabled_features(&en_feats)
+                    .push_next(&mut en_v11)
+                    .push_next(&mut en_v13),
+                None,
+            )
+        }
+        .unwrap();
+        let queue = unsafe { device.get_device_queue(0, 0) };
+
+        // BC image creation & rejection of storage usage.
+        let bc_img = unsafe {
+            device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(vk::Format::BC1_RGBA_UNORM_BLOCK)
+                    .extent(vk::Extent3D { width: 8, height: 8, depth: 1 })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST),
+                None,
+            )
+        }
+        .unwrap();
+        let bc_req = unsafe { device.get_image_memory_requirements(bc_img) };
+        assert_eq!(bc_req.size, 4096);
+        assert_eq!(bc_req.alignment, 256);
+        assert_eq!(
+            unsafe {
+                device.create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(vk::Format::BC7_UNORM_BLOCK)
+                        .extent(vk::Extent3D { width: 4, height: 4, depth: 1 })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(vk::ImageUsageFlags::STORAGE),
+                    None,
+                )
+            }
+            .err(),
+            Some(vk::Result::ERROR_FORMAT_NOT_SUPPORTED)
+        );
+
+        // 3-layer multiview target + 2 subpass attachments.
+        let mv_img = unsafe {
+            device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(vk::Format::R8G8B8A8_UNORM)
+                    .extent(vk::Extent3D { width: 8, height: 8, depth: 1 })
+                    .mip_levels(1)
+                    .array_layers(3)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED),
+                None,
+            )
+        }
+        .unwrap();
+        let mv_req = unsafe { device.get_image_memory_requirements(mv_img) };
+        let mv_mem = unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default().allocation_size(mv_req.size),
+                None,
+            )
+        }
+        .unwrap();
+        unsafe { device.bind_image_memory(mv_img, mv_mem, 0) }.unwrap();
+        let mv_view = unsafe {
+            device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(mv_img)
+                    .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
+                    .format(vk::Format::R8G8B8A8_UNORM)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 3,
+                    }),
+                None,
+            )
+        }
+        .unwrap();
+
+        let make_att = |w: u32, h: u32| {
+            let img = unsafe {
+                device.create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(vk::Format::R8G8B8A8_UNORM)
+                        .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(
+                            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                                | vk::ImageUsageFlags::INPUT_ATTACHMENT,
+                        ),
+                    None,
+                )
+            }
+            .unwrap();
+            let req = unsafe { device.get_image_memory_requirements(img) };
+            let mem = unsafe {
+                device.allocate_memory(
+                    &vk::MemoryAllocateInfo::default().allocation_size(req.size),
+                    None,
+                )
+            }
+            .unwrap();
+            unsafe { device.bind_image_memory(img, mem, 0) }.unwrap();
+            let view = unsafe {
+                device.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(img)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(vk::Format::R8G8B8A8_UNORM)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        }),
+                    None,
+                )
+            }
+            .unwrap();
+            (img, mem, view)
+        };
+        let (sp_img0, sp_mem0, sp_view0) = make_att(8, 8);
+        let (sp_img1, sp_mem1, sp_view1) = make_att(8, 8);
+
+        // 2-subpass VkRenderPass2 + Framebuffer + InputAttachment descriptor write.
+        let rp_atts = [
+            vk::AttachmentDescription2::default()
+                .format(vk::Format::R8G8B8A8_UNORM)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE),
+            vk::AttachmentDescription2::default()
+                .format(vk::Format::R8G8B8A8_UNORM)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE),
+        ];
+        let sp0_col = [vk::AttachmentReference2::default()
+            .attachment(0)
+            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let sp1_in = [vk::AttachmentReference2::default()
+            .attachment(0)
+            .layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .aspect_mask(vk::ImageAspectFlags::COLOR)];
+        let sp1_col = [vk::AttachmentReference2::default()
+            .attachment(1)
+            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let rp_subs = [
+            vk::SubpassDescription2::default()
+                .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+                .color_attachments(&sp0_col),
+            vk::SubpassDescription2::default()
+                .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+                .input_attachments(&sp1_in)
+                .color_attachments(&sp1_col),
+        ];
+        let rp2 = unsafe {
+            device.create_render_pass2(
+                &vk::RenderPassCreateInfo2::default()
+                    .attachments(&rp_atts)
+                    .subpasses(&rp_subs),
+                None,
+            )
+        }
+        .unwrap();
+        let fb_views = [sp_view0, sp_view1];
+        let fb = unsafe {
+            device.create_framebuffer(
+                &vk::FramebufferCreateInfo::default()
+                    .render_pass(rp2)
+                    .attachments(&fb_views)
+                    .width(8)
+                    .height(8)
+                    .layers(1),
+                None,
+            )
+        }
+        .unwrap();
+
+        let dsl = unsafe {
+            device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&[
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(0)
+                        .descriptor_type(vk::DescriptorType::INPUT_ATTACHMENT)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                ]),
+                None,
+            )
+        }
+        .unwrap();
+        let pl = unsafe {
+            device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&[dsl]),
+                None,
+            )
+        }
+        .unwrap();
+        let dp = unsafe {
+            device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(1)
+                    .pool_sizes(&[vk::DescriptorPoolSize::default()
+                        .ty(vk::DescriptorType::INPUT_ATTACHMENT)
+                        .descriptor_count(1)]),
+                None,
+            )
+        }
+        .unwrap();
+        let ds = unsafe {
+            device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(dp)
+                    .set_layouts(&[dsl]),
+            )
+        }
+        .unwrap()[0];
+        let in_ii = [vk::DescriptorImageInfo::default()
+            .image_view(sp_view0)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        unsafe {
+            device.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::INPUT_ATTACHMENT)
+                    .image_info(&in_ii)],
+                &[],
+            );
+        }
+
+        let ev = unsafe { device.create_event(&vk::EventCreateInfo::default(), None) }.unwrap();
+        assert_eq!(unsafe { device.get_event_status(ev) }, Ok(false));
+
+        let cp = unsafe {
+            device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(0)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
+        }
+        .unwrap();
+        let cb = unsafe {
+            device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(cp)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+        }
+        .unwrap()[0];
+
+        unsafe {
+            device
+                .begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())
+                .unwrap();
+
+            // Event set + wait.
+            let mb = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_GRAPHICS)];
+            let dep = vk::DependencyInfo::default().memory_barriers(&mb);
+            device.cmd_set_event2(cb, ev, &dep);
+            device.cmd_wait_events2(cb, &[ev], std::slice::from_ref(&dep));
+
+            // Multiview dynamic rendering viewMask = 0b101.
+            let mv_att = [vk::RenderingAttachmentInfo::default()
+                .image_view(mv_view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)];
+            device.cmd_begin_rendering(
+                cb,
+                &vk::RenderingInfo::default()
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D { width: 8, height: 8 },
+                    })
+                    .layer_count(1)
+                    .view_mask(0b101)
+                    .color_attachments(&mv_att),
+            );
+            device.cmd_draw(cb, 3, 1, 0, 0);
+            device.cmd_end_rendering(cb);
+
+            // 2-subpass VkRenderPass2 + INPUT_ATTACHMENT bind.
+            let clears = [
+                vk::ClearValue { color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] } },
+                vk::ClearValue { color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] } },
+            ];
+            device.cmd_begin_render_pass2(
+                cb,
+                &vk::RenderPassBeginInfo::default()
+                    .render_pass(rp2)
+                    .framebuffer(fb)
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D { width: 8, height: 8 },
+                    })
+                    .clear_values(&clears),
+                &vk::SubpassBeginInfo::default().contents(vk::SubpassContents::INLINE),
+            );
+            device.cmd_draw(cb, 3, 1, 0, 0);
+            device.cmd_next_subpass2(
+                cb,
+                &vk::SubpassBeginInfo::default().contents(vk::SubpassContents::INLINE),
+                &vk::SubpassEndInfo::default(),
+            );
+            device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, pl, 0, &[ds], &[]);
+            device.cmd_draw(cb, 3, 1, 0, 0);
+            device.cmd_end_render_pass2(cb, &vk::SubpassEndInfo::default());
+            device.end_command_buffer(cb).unwrap();
+        }
+
+        let cbs = [cb];
+        let submits = [vk::SubmitInfo::default().command_buffers(&cbs)];
+        unsafe { device.queue_submit(queue, &submits, vk::Fence::null()) }.unwrap();
+        assert_eq!(unsafe { device.get_event_status(ev) }, Ok(true));
+
+        // Reset event cleanly.
+        unsafe {
+            device.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).unwrap();
+            device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).unwrap();
+            device.cmd_reset_event2(cb, ev, vk::PipelineStageFlags2::ALL_COMMANDS);
+            device.end_command_buffer(cb).unwrap();
+            let cb_info = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+            let sub2 = [vk::SubmitInfo2::default().command_buffer_infos(&cb_info)];
+            device.queue_submit2(queue, &sub2, vk::Fence::null()).unwrap();
+        }
+        assert_eq!(unsafe { device.get_event_status(ev) }, Ok(false));
+
+        unsafe {
+            device.destroy_event(ev, None);
+            device.destroy_command_pool(cp, None);
+            device.destroy_descriptor_pool(dp, None);
+            device.destroy_pipeline_layout(pl, None);
+            device.destroy_descriptor_set_layout(dsl, None);
+            device.destroy_framebuffer(fb, None);
+            device.destroy_render_pass(rp2, None);
+            device.destroy_image_view(mv_view, None);
+            device.destroy_image(mv_img, None);
+            device.free_memory(mv_mem, None);
+            device.destroy_image_view(sp_view0, None);
+            device.destroy_image(sp_img0, None);
+            device.free_memory(sp_mem0, None);
+            device.destroy_image_view(sp_view1, None);
+            device.destroy_image(sp_img1, None);
+            device.free_memory(sp_mem1, None);
+            device.destroy_image(bc_img, None);
+            let _ = std::ptr::null::<c_void>();
+            device.destroy_device(None);
+            instance.destroy_instance(None);
+        }
+    }
+
+    srv.join().expect("server thread cleanly exits");
+
+    let rec = ops.lock().unwrap();
+    let mv_views: Vec<u32> = rec
+        .frame_ops
+        .iter()
+        .filter_map(|(op, b)| {
+            (*op == FrameOp::SetViewIndex)
+                .then(|| aqueduct_gpu::frame::SetViewIndexCmd::from_bytes(b).ok())
+                .flatten()
+                .map(|c| c.view_index)
+        })
+        .collect();
+    assert_eq!(mv_views, vec![0, 2], "viewMask=0b101 must replay views 0 and 2");
+
+    assert!(rec.frame_ops.iter().any(|(op, _)| *op == FrameOp::SetEvent));
+    assert!(rec.frame_ops.iter().any(|(op, _)| *op == FrameOp::WaitEvents));
+    assert!(rec.frame_ops.iter().any(|(op, _)| *op == FrameOp::ResetEvent));
+
+    // Confirm subpass 2 bound INPUT_ATTACHMENT (descriptor_type == 10).
+    let has_input_att = rec.frame_ops.iter().any(|(op, b)| {
+        *op == FrameOp::BindDescriptors
+            && aqueduct_gpu::frame::BindDescriptorsCmd::from_bytes(b)
+                .is_ok_and(|cmd| cmd.writes.iter().any(|w| w.descriptor_type == 10 && w.image_id != 0))
+    });
+    assert!(has_input_att, "subpass 1 must bind VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT (10)");
+
+    // Confirm multi-subpass emitted BeginRenderPass(att0) -> EndRenderPass -> PipelineBarrier -> BeginRenderPass(att1) -> EndRenderPass.
+    let begin_rps: Vec<u32> = rec
+        .frame_ops
+        .iter()
+        .filter_map(|(op, b)| {
+            (*op == FrameOp::BeginRenderPass && b.len() >= 4)
+                .then(|| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        })
+        .collect();
+    // 2 multiview passes + 2 subpasses = 4 BeginRenderPass ops with distinct subpass targets on subpass 0 vs 1.
+    assert_eq!(begin_rps.len(), 4);
+    assert_ne!(begin_rps[2], begin_rps[3]);
+    assert!(rec.frame_ops.iter().any(|(op, _)| *op == FrameOp::PipelineBarrier));
+}
+
+
 

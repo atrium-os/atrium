@@ -444,6 +444,30 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn image_load_dim(ty: &spv::Type) -> Result<ImageDim, BuildError> {
+        let d = match ty {
+            spv::Type::Image(d) | spv::Type::SampledImage(d) => d,
+            other => return malformed(format!("expected Image/SampledImage type, got {other:?}")),
+        };
+        match d {
+            spv::ImageDimensionality::Dim1D => Ok(ImageDim::Dim1D),
+            spv::ImageDimensionality::Dim2D | spv::ImageDimensionality::Dim2DMS => Ok(ImageDim::Dim2D),
+            spv::ImageDimensionality::Dim2DArray => Ok(ImageDim::Dim2DArray),
+            spv::ImageDimensionality::Dim3D => Ok(ImageDim::Dim3D),
+            spv::ImageDimensionality::Cube => Ok(ImageDim::Cube),
+            spv::ImageDimensionality::SubpassData => Ok(ImageDim::SubpassData),
+            spv::ImageDimensionality::SubpassDataMs => Ok(ImageDim::SubpassDataMs),
+            other => unsup(format!("image dimensionality {other:?}")),
+        }
+    }
+
+    fn reject_subpass_image_ty(ty: &spv::Type, op_name: &str) -> Result<(), BuildError> {
+        if matches!(ty, spv::Type::Image(d) | spv::Type::SampledImage(d) if d.is_subpass()) {
+            return unsup(format!("{op_name} is not supported on SubpassData"));
+        }
+        Ok(())
+    }
+
     fn image_source(&self, v: &spv::Value) -> Result<DescriptorSource, BuildError> {
         match self.vals.get(&v.id) {
             Some(Val::Image(s, b)) | Some(Val::SampledImage((s, b), _)) => Ok(DescriptorSource::Scalar(*s, *b)),
@@ -1004,6 +1028,12 @@ impl<'a> Builder<'a> {
                     spv::BuiltinKind::FragCoord => (Builtin::FragCoord, Ty::V(Scalar::F32, 4)),
                     spv::BuiltinKind::FrontFacing => (Builtin::FrontFacing, Ty::I32),
                     spv::BuiltinKind::PrimitiveId => (Builtin::PrimitiveId, Ty::I32),
+                    spv::BuiltinKind::ViewIndex => {
+                        if !matches!(self.out.stage, Stage::Vertex | Stage::Fragment) {
+                            return unsup(format!("ViewIndex in {:?} stage", self.out.stage));
+                        }
+                        (Builtin::ViewIndex, Ty::I32)
+                    }
                     spv::BuiltinKind::LaunchId => (Builtin::LaunchId, Ty::V(Scalar::I32, 3)),
                     spv::BuiltinKind::LaunchSize => (Builtin::LaunchSize, Ty::V(Scalar::I32, 3)),
                     spv::BuiltinKind::WorldRayOrigin => (Builtin::WorldRayOrigin, Ty::V(Scalar::F32, 3)),
@@ -1362,36 +1392,67 @@ impl<'a> Builder<'a> {
                 }
             }
             S::ImageRead { image, coord } => {
+                let dim = Self::image_load_dim(&image.ty)?;
+                if dim.is_subpass() && self.out.stage != Stage::Fragment {
+                    return unsup(format!("SubpassData ImageRead in {:?} stage", self.out.stage));
+                }
+                if dim == ImageDim::SubpassDataMs {
+                    return unsup("SubpassDataMs ImageRead requires sample (use ImageFetch)");
+                }
                 let c = self.val(coord)?;
                 match self.image_source(image)? {
-                    DescriptorSource::Scalar(s, b) => Val::V(self.emit(r, rt()?, Op::ImageLoad { image: (s, b), coord: c, lod: None, sample: None })),
+                    DescriptorSource::Scalar(s, b) => Val::V(self.emit(r, rt()?, Op::ImageLoad { image: (s, b), coord: c, lod: None, sample: None, dim })),
                     DescriptorSource::Array { set, binding, index, non_uniform } => {
+                        if dim.is_subpass() {
+                            return unsup("descriptor-array SubpassData not supported");
+                        }
                         Val::V(self.emit(r, rt()?, Op::ImageLoadIndexed { set, binding, array_index: index, non_uniform, coord: c, lod: None, sample: None }))
                     }
                 }
             }
             S::ImageReadLod { image, coord, lod } => {
+                let dim = Self::image_load_dim(&image.ty)?;
+                if dim.is_subpass() {
+                    return unsup("SubpassData ImageRead does not support Lod");
+                }
                 let c = self.val(coord)?;
                 let l = self.val(lod)?;
                 match self.image_source(image)? {
-                    DescriptorSource::Scalar(s, b) => Val::V(self.emit(r, rt()?, Op::ImageLoad { image: (s, b), coord: c, lod: Some(l), sample: None })),
+                    DescriptorSource::Scalar(s, b) => Val::V(self.emit(r, rt()?, Op::ImageLoad { image: (s, b), coord: c, lod: Some(l), sample: None, dim })),
                     DescriptorSource::Array { set, binding, index, non_uniform } => {
                         Val::V(self.emit(r, rt()?, Op::ImageLoadIndexed { set, binding, array_index: index, non_uniform, coord: c, lod: Some(l), sample: None }))
                     }
                 }
             }
             S::ImageFetch { image, coord, lod, sample } => {
+                let dim = Self::image_load_dim(&image.ty)?;
+                if dim.is_subpass() && self.out.stage != Stage::Fragment {
+                    return unsup(format!("SubpassData ImageFetch in {:?} stage", self.out.stage));
+                }
+                if dim.is_subpass() && lod.is_some() {
+                    return unsup("SubpassData ImageFetch does not support Lod");
+                }
+                if dim == ImageDim::SubpassData && sample.is_some() {
+                    return unsup("SubpassData (MS=0) ImageFetch does not support sample");
+                }
+                if dim == ImageDim::SubpassDataMs && sample.is_none() {
+                    return unsup("SubpassDataMs (MS=1) ImageFetch requires sample");
+                }
                 let c = self.val(coord)?;
                 let l = lod.as_ref().map(|v| self.val(v)).transpose()?;
                 let samp = sample.as_ref().map(|v| self.val(v)).transpose()?;
                 match self.image_source(image)? {
-                    DescriptorSource::Scalar(s, b) => Val::V(self.emit(r, rt()?, Op::ImageLoad { image: (s, b), coord: c, lod: l, sample: samp })),
+                    DescriptorSource::Scalar(s, b) => Val::V(self.emit(r, rt()?, Op::ImageLoad { image: (s, b), coord: c, lod: l, sample: samp, dim })),
                     DescriptorSource::Array { set, binding, index, non_uniform } => {
+                        if dim.is_subpass() {
+                            return unsup("descriptor-array SubpassData not supported");
+                        }
                         Val::V(self.emit(r, rt()?, Op::ImageLoadIndexed { set, binding, array_index: index, non_uniform, coord: c, lod: l, sample: samp }))
                     }
                 }
             }
             S::ImageWrite { image, coord, texel } => {
+                Self::reject_subpass_image_ty(&image.ty, "ImageWrite")?;
                 let c = self.val(coord)?;
                 let t = self.val(texel)?;
                 match self.image_source(image)? {
@@ -1403,6 +1464,7 @@ impl<'a> Builder<'a> {
                 return Ok(());
             }
             S::ImageQuerySize(image) => {
+                Self::reject_subpass_image_ty(&image.ty, "ImageQuerySize")?;
                 match self.image_source(image)? {
                     DescriptorSource::Scalar(s, b) => Val::V(self.emit(r, rt()?, Op::ImageQuerySize { image: (s, b), lod: None })),
                     DescriptorSource::Array { set, binding, index, non_uniform } => {
@@ -1411,6 +1473,7 @@ impl<'a> Builder<'a> {
                 }
             }
             S::SampledImageQuerySizeLod { image, lod } => {
+                Self::reject_subpass_image_ty(&image.ty, "SampledImageQuerySizeLod")?;
                 let l = self.val(lod)?;
                 match self.image_source(image)? {
                     DescriptorSource::Scalar(s, b) => Val::V(self.emit(r, rt()?, Op::ImageQuerySize { image: (s, b), lod: Some(l) })),

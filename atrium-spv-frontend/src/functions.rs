@@ -284,6 +284,36 @@ fn translate_one(
         });
     }
 
+    if iface.entry_function_ids.contains_key(&fn_id) && stage != ShaderStage::Fragment {
+        for block in blocks.values() {
+            for inst in &block.insts {
+                let uses_subpass = match &inst.op {
+                    Op::ImageRead { image, .. }
+                    | Op::ImageReadLod { image, .. }
+                    | Op::ImageFetch { image, .. }
+                    | Op::ImageWrite { image, .. }
+                    | Op::ImageWriteLod { image, .. }
+                    | Op::ImageQuerySize(image)
+                    | Op::SampledImageQuerySizeLod { image, .. }
+                    | Op::ImageTexelPointer { image, .. }
+                    | Op::CombineSampledImage { image, .. } => is_subpass_image_ty(&image.ty),
+                    Op::ImageSampleImplicitLod { sampled_image, .. }
+                    | Op::ImageSampleBias { sampled_image, .. }
+                    | Op::ImageSampleExplicitLod { sampled_image, .. }
+                    | Op::ImageSampleDref { sampled_image, .. }
+                    | Op::ImageSampleDrefExplicitLod { sampled_image, .. }
+                    | Op::ImageGather { sampled_image, .. } => is_subpass_image_ty(&sampled_image.ty),
+                    _ => false,
+                };
+                if uses_subpass {
+                    return Err(FrontendError::Unsupported(format!(
+                        "SubpassData image operation only allowed in Fragment stage, got {stage:?}"
+                    )));
+                }
+            }
+        }
+    }
+
     let entry_block_id = label_to_block_id
         .get(&spv.blocks.first()
              .and_then(|b| b.label.as_ref().and_then(|l| l.result_id))
@@ -2965,6 +2995,11 @@ fn translate_inst(
             let mut image = id_map.get(&img_id).cloned().ok_or_else(||
                 FrontendError::Malformed(format!(
                     "SampledImage image operand id {img_id} not yet defined")))?;
+            if is_subpass_image_ty(&image.ty) {
+                return Err(FrontendError::Unsupported(
+                    "OpSampledImage is not allowed on SubpassData".to_string(),
+                ));
+            }
             let mut sampler = id_map.get(&samp_id).cloned().ok_or_else(||
                 FrontendError::Malformed(format!(
                     "SampledImage sampler operand id {samp_id} not yet defined")))?;
@@ -3063,6 +3098,11 @@ fn translate_inst(
             let sampled_image = id_map.get(&si_id).cloned().ok_or_else(||
                 FrontendError::Malformed(format!(
                     "ImageSampleDref sampled_image {si_id} not defined")))?;
+            if is_subpass_image_ty(&sampled_image.ty) {
+                return Err(FrontendError::Unsupported(
+                    "ImageSampleDref is not allowed on SubpassData".to_string(),
+                ));
+            }
             let raw_coord = id_map.get(&coord_id).cloned().ok_or_else(||
                 FrontendError::Malformed(format!(
                     "ImageSampleDref coord {coord_id} not defined")))?;
@@ -3176,6 +3216,11 @@ fn translate_inst(
             let sampled_image = id_map.get(&si_id).cloned().ok_or_else(||
                 FrontendError::Malformed(format!(
                     "ImageSample sampled_image id {si_id} not yet defined")))?;
+            if is_subpass_image_ty(&sampled_image.ty) {
+                return Err(FrontendError::Unsupported(
+                    "ImageSample is not allowed on SubpassData".to_string(),
+                ));
+            }
             let raw_coord = id_map.get(&coord_id).cloned().ok_or_else(||
                 FrontendError::Malformed(format!(
                     "ImageSample coord id {coord_id} not yet defined")))?;
@@ -3377,6 +3422,11 @@ fn translate_inst(
             let sampled_image = id_map.get(&img_id).cloned()
                 .ok_or_else(|| FrontendError::Malformed(format!(
                     "ImageGather image id {img_id} not yet defined")))?;
+            if is_subpass_image_ty(&sampled_image.ty) {
+                return Err(FrontendError::Unsupported(
+                    "OpImageGather is not allowed on SubpassData".to_string(),
+                ));
+            }
             let coord = resolve_value(coord_id, types, constants, id_map,
                 next_value_id, insts, source_spirv_offset)?;
             let component = resolve_value(comp_id, types, constants, id_map,
@@ -3417,6 +3467,11 @@ fn translate_inst(
             let sampled_image = id_map.get(&img_id).cloned()
                 .ok_or_else(|| FrontendError::Malformed(format!(
                     "ImageDrefGather image id {img_id} not yet defined")))?;
+            if is_subpass_image_ty(&sampled_image.ty) {
+                return Err(FrontendError::Unsupported(
+                    "OpImageDrefGather is not allowed on SubpassData".to_string(),
+                ));
+            }
             let coord = resolve_value(coord_id, types, constants, id_map,
                 next_value_id, insts, source_spirv_offset)?;
             let dref = resolve_value(dref_id, types, constants, id_map,
@@ -3507,6 +3562,11 @@ fn translate_inst(
             let image = id_map.get(&img_id).cloned().ok_or_else(||
                 FrontendError::Malformed(format!(
                     "ImageFetch image id {img_id} not yet defined")))?;
+            if is_subpass_image_ty(&image.ty) {
+                return Err(FrontendError::Unsupported(
+                    "OpImageFetch is not allowed on SubpassData (use OpImageRead)".to_string(),
+                ));
+            }
             let coord = resolve_value(
                 coord_id, types, constants, id_map, next_value_id, insts, source_spirv_offset,
             )?;
@@ -3534,9 +3594,16 @@ fn translate_inst(
                         "ImageFetch cannot combine ImageOperands::Lod and Sample".to_string(),
                     ));
                 }
-                Some(resolve_value(
+                let s = resolve_value(
                     sample_id, types, constants, id_map, next_value_id, insts, source_spirv_offset,
-                )?)
+                )?;
+                if !matches!(s.ty, Type::I32 | Type::U32) {
+                    return Err(FrontendError::Malformed(format!(
+                        "ImageOperands::Sample operand must be a 32-bit integer scalar, got {:?}",
+                        s.ty
+                    )));
+                }
+                Some(s)
             } else if is_msaa {
                 return Err(FrontendError::Malformed(
                     "ImageFetch on multisampled image (Dim2DMS) requires ImageOperands::Sample"
@@ -3583,9 +3650,60 @@ fn translate_inst(
             let image = id_map.get(&img_id).cloned().ok_or_else(||
                 FrontendError::Malformed(format!(
                     "ImageRead image id {img_id} not yet defined")))?;
+            let is_subpass_no_ms = matches!(
+                image.ty,
+                Type::Image(atrium_spv_ir::ImageDimensionality::SubpassData)
+            );
+            let is_subpass_ms = matches!(
+                image.ty,
+                Type::Image(atrium_spv_ir::ImageDimensionality::SubpassDataMs)
+            );
+            let is_subpass = is_subpass_no_ms || is_subpass_ms;
+            if let Some(op2) = spv_inst.operands.get(2) {
+                let Operand::ImageOperands(mask) = op2 else {
+                    return Err(FrontendError::Malformed(format!(
+                        "OpImageRead operand 2 expected ImageOperands, got {op2:?}"
+                    )));
+                };
+                use rspirv::spirv::ImageOperands as IO;
+                if mask.contains(IO::BIAS) {
+                    return Err(FrontendError::Unsupported(
+                        "ImageOperands::Bias is not allowed on OpImageRead".to_string(),
+                    ));
+                }
+                if mask.intersects(IO::GRAD | IO::MIN_LOD | IO::CONST_OFFSETS) {
+                    return Err(FrontendError::Unsupported(format!(
+                        "ImageOperands {mask:?} not supported on OpImageRead"
+                    )));
+                }
+                if is_subpass && mask.intersects(IO::LOD | IO::CONST_OFFSET | IO::OFFSET) {
+                    return Err(FrontendError::Unsupported(format!(
+                        "SubpassData OpImageRead does not support ImageOperands {mask:?}"
+                    )));
+                }
+            }
             let coord = resolve_value(coord_id, types, constants, id_map,
                 next_value_id, insts, source_spirv_offset)?;
             let lod_id = extract_image_operand_lod(&spv_inst.operands, 2)?;
+            let sample_id = extract_image_operand_sample(&spv_inst.operands, 2)?;
+            if is_subpass_no_ms && sample_id.is_some() {
+                return Err(FrontendError::Unsupported(
+                    "SubpassData (MS=0) OpImageRead does not allow ImageOperands::Sample"
+                        .to_string(),
+                ));
+            }
+            if is_subpass_ms && sample_id.is_none() {
+                return Err(FrontendError::Malformed(
+                    "SubpassDataMs (MS=1) OpImageRead requires ImageOperands::Sample"
+                        .to_string(),
+                ));
+            }
+            if sample_id.is_some() && !is_subpass {
+                return Err(FrontendError::Unsupported(
+                    "ImageRead with ImageOperands::Sample is only supported for SubpassDataMs"
+                        .to_string(),
+                ));
+            }
             // Arc 43: Image-Operands::ConstOffset / Offset.
             let offset_id = extract_image_operand_offset(&spv_inst.operands, 2)?;
             let coord = if let Some(off_id) = offset_id {
@@ -3599,7 +3717,17 @@ fn translate_inst(
             };
             let result = alloc_or_get_result(
                 result_id, result_ty, id_map, next_value_id);
-            let op = if let Some(lid) = lod_id {
+            let op = if let Some(sid) = sample_id {
+                let sample = resolve_value(sid, types, constants, id_map,
+                    next_value_id, insts, source_spirv_offset)?;
+                if !matches!(sample.ty, Type::I32 | Type::U32) {
+                    return Err(FrontendError::Malformed(format!(
+                        "ImageOperands::Sample operand must be a 32-bit integer scalar, got {:?}",
+                        sample.ty
+                    )));
+                }
+                Op::ImageFetch { image, coord, lod: None, sample: Some(sample) }
+            } else if let Some(lid) = lod_id {
                 let lod = resolve_value(lid, types, constants, id_map,
                     next_value_id, insts, source_spirv_offset)?;
                 Op::ImageReadLod { image, coord, lod }
@@ -3621,6 +3749,11 @@ fn translate_inst(
             let image = id_map.get(&img_id).cloned().ok_or_else(||
                 FrontendError::Malformed(format!(
                     "ImageWrite image id {img_id} not yet defined")))?;
+            if is_subpass_image_ty(&image.ty) {
+                return Err(FrontendError::Unsupported(
+                    "OpImageWrite is not allowed on SubpassData".to_string(),
+                ));
+            }
             let coord = resolve_value(coord_id, types, constants, id_map,
                 next_value_id, insts, source_spirv_offset)?;
             let texel = resolve_value(texel_id, types, constants, id_map,
@@ -3822,6 +3955,11 @@ fn translate_inst(
             let image = id_map.get(&img_id).cloned().ok_or_else(||
                 FrontendError::Malformed(format!(
                     "ImageQuerySize image id {img_id} not yet defined")))?;
+            if is_subpass_image_ty(&image.ty) {
+                return Err(FrontendError::Unsupported(
+                    "OpImageQuerySize is not allowed on SubpassData".to_string(),
+                ));
+            }
             let result = alloc_or_get_result(
                 result_id, result_ty, id_map, next_value_id);
             insts.push(Inst {
@@ -3853,6 +3991,11 @@ fn translate_inst(
             let image = id_map.get(&img_id).cloned().ok_or_else(||
                 FrontendError::Malformed(format!(
                     "ImageQuerySizeLod image id {img_id} not yet defined")))?;
+            if is_subpass_image_ty(&image.ty) {
+                return Err(FrontendError::Unsupported(
+                    "OpImageQuerySizeLod is not allowed on SubpassData".to_string(),
+                ));
+            }
             let lod = resolve_value(lod_id, types, constants, id_map,
                 next_value_id, insts, source_spirv_offset)?;
             let result = alloc_or_get_result(
@@ -4021,6 +4164,11 @@ fn translate_inst(
                     handle
                 }
             };
+            if is_subpass_image_ty(&image.ty) {
+                return Err(FrontendError::Unsupported(
+                    "OpImageTexelPointer is not allowed on SubpassData".to_string(),
+                ));
+            }
             let coord = resolve_value(coord_id, types, constants, id_map,
                 next_value_id, insts, source_spirv_offset)?;
             let result = alloc_or_get_result(
@@ -6841,6 +6989,13 @@ fn push_cf(
     push_f32(
         Op::ConstFloat { value: val, kind: atrium_spv_ir::FloatKind::F32 },
         source_spirv_offset, insts, next_value_id,
+    )
+}
+
+fn is_subpass_image_ty(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Image(d) | Type::SampledImage(d) if d.is_subpass()
     )
 }
 

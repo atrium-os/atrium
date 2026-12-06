@@ -139,6 +139,11 @@ impl HandshakeResponse {
     /// Host supports extended Wave 8A frame commands (`DispatchBase`, `ClearColorImage`,
     /// `ClearDepthStencilImage`, `UpdateBuffer`, `SetBlendConstants`, and pipeline `LogicOp`).
     pub const CAPS_EXTENDED_CMDS:         u64 = 1 << 23;
+    /// Host supports BC1-BC7 block-compressed image formats (`WireImageFormat::is_bc()`).
+    pub const CAPS_BC_FORMATS:            u64 = 1 << 24;
+    /// Host supports multiview render passes (`FrameOp::SetViewIndex`) and GPU events
+    /// (`FrameOp::SetEvent`, `FrameOp::ResetEvent`, `FrameOp::WaitEvents`).
+    pub const CAPS_MULTIVIEW_SUBPASS:     u64 = 1 << 25;
 }
 
 // ───── Memory regions ─────────────────────────────────────────────
@@ -199,6 +204,423 @@ fn default_image_samples() -> u32 {
     1
 }
 
+/// Wire image format encoded using Vulkan `VkFormat` numeric discriminants.
+///
+/// Covers the base colour/depth formats, mandatory Vulkan 1.3 uncompressed
+/// formats, and BC1-BC7 block-compressed formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u32)]
+pub enum WireImageFormat {
+    /// `VK_FORMAT_R5G6B5_UNORM_PACK16` (2 bytes/pixel).
+    R5G6B5Unorm     = 4,
+    /// `VK_FORMAT_R8_UNORM` (1 byte/pixel).
+    R8Unorm         = 9,
+    /// `VK_FORMAT_R8_SNORM` (1 byte/pixel).
+    R8Snorm         = 10,
+    /// `VK_FORMAT_R8_UINT` (1 byte/pixel).
+    R8Uint          = 13,
+    /// `VK_FORMAT_R8_SINT` (1 byte/pixel).
+    R8Sint          = 14,
+    /// `VK_FORMAT_R8G8_UNORM` (2 bytes/pixel).
+    Rg8Unorm        = 16,
+    /// `VK_FORMAT_R8G8_SNORM` (2 bytes/pixel).
+    Rg8Snorm        = 17,
+    /// `VK_FORMAT_R8G8_UINT` (2 bytes/pixel).
+    Rg8Uint         = 20,
+    /// `VK_FORMAT_R8G8_SINT` (2 bytes/pixel).
+    Rg8Sint         = 21,
+    /// `VK_FORMAT_R8G8B8A8_UNORM` (4 bytes/pixel).
+    Rgba8Unorm      = 37,
+    /// `VK_FORMAT_R8G8B8A8_SNORM` (4 bytes/pixel).
+    Rgba8Snorm      = 38,
+    /// `VK_FORMAT_R8G8B8A8_UINT` (4 bytes/pixel).
+    Rgba8Uint       = 41,
+    /// `VK_FORMAT_R8G8B8A8_SINT` (4 bytes/pixel).
+    Rgba8Sint       = 42,
+    /// `VK_FORMAT_R8G8B8A8_SRGB` (4 bytes/pixel).
+    Rgba8Srgb       = 43,
+    /// `VK_FORMAT_B8G8R8A8_UNORM` (4 bytes/pixel).
+    Bgra8Unorm      = 44,
+    /// `VK_FORMAT_B8G8R8A8_SRGB` (4 bytes/pixel).
+    Bgra8Srgb       = 50,
+    /// `VK_FORMAT_A2B10G10R10_UNORM_PACK32` (4 bytes/pixel).
+    A2b10g10r10Unorm = 64,
+    /// `VK_FORMAT_R16_UNORM` (2 bytes/pixel).
+    R16Unorm        = 70,
+    /// `VK_FORMAT_R16_SNORM` (2 bytes/pixel).
+    R16Snorm        = 71,
+    /// `VK_FORMAT_R16_UINT` (2 bytes/pixel).
+    R16Uint         = 74,
+    /// `VK_FORMAT_R16_SINT` (2 bytes/pixel).
+    R16Sint         = 75,
+    /// `VK_FORMAT_R16_SFLOAT` (2 bytes/pixel).
+    R16Sfloat       = 76,
+    /// `VK_FORMAT_R16G16_UNORM` (4 bytes/pixel).
+    Rg16Unorm       = 77,
+    /// `VK_FORMAT_R16G16_SNORM` (4 bytes/pixel).
+    Rg16Snorm       = 78,
+    /// `VK_FORMAT_R16G16_UINT` (4 bytes/pixel).
+    Rg16Uint        = 81,
+    /// `VK_FORMAT_R16G16_SINT` (4 bytes/pixel).
+    Rg16Sint        = 82,
+    /// `VK_FORMAT_R16G16_SFLOAT` (4 bytes/pixel).
+    Rg16Sfloat      = 83,
+    /// `VK_FORMAT_R16G16B16A16_UNORM` (8 bytes/pixel).
+    Rgba16Unorm     = 91,
+    /// `VK_FORMAT_R16G16B16A16_SNORM` (8 bytes/pixel).
+    Rgba16Snorm     = 92,
+    /// `VK_FORMAT_R16G16B16A16_UINT` (8 bytes/pixel).
+    Rgba16Uint      = 95,
+    /// `VK_FORMAT_R16G16B16A16_SINT` (8 bytes/pixel).
+    Rgba16Sint      = 96,
+    /// `VK_FORMAT_R16G16B16A16_SFLOAT` (8 bytes/pixel).
+    Rgba16Sfloat    = 97,
+    /// `VK_FORMAT_R32_UINT` (4 bytes/pixel).
+    R32Uint         = 98,
+    /// `VK_FORMAT_R32_SINT` (4 bytes/pixel).
+    R32Sint         = 99,
+    /// `VK_FORMAT_R32_SFLOAT` (4 bytes/pixel).
+    R32Sfloat       = 100,
+    /// `VK_FORMAT_R32G32_UINT` (8 bytes/pixel).
+    Rg32Uint        = 101,
+    /// `VK_FORMAT_R32G32_SINT` (8 bytes/pixel).
+    Rg32Sint        = 102,
+    /// `VK_FORMAT_R32G32_SFLOAT` (8 bytes/pixel).
+    Rg32Sfloat      = 103,
+    /// `VK_FORMAT_R32G32B32A32_UINT` (16 bytes/pixel).
+    Rgba32Uint      = 107,
+    /// `VK_FORMAT_R32G32B32A32_SINT` (16 bytes/pixel).
+    Rgba32Sint      = 108,
+    /// `VK_FORMAT_R32G32B32A32_SFLOAT` (16 bytes/pixel).
+    Rgba32Sfloat    = 109,
+    /// `VK_FORMAT_B10G11R11_UFLOAT_PACK32` (4 bytes/pixel).
+    B10G11R11Ufloat = 122,
+    /// `VK_FORMAT_D16_UNORM` (2 bytes/pixel).
+    D16Unorm        = 124,
+    /// `VK_FORMAT_D32_SFLOAT` (4 bytes/pixel).
+    D32Sfloat       = 126,
+    /// `VK_FORMAT_D24_UNORM_S8_UINT` (4 bytes/pixel).
+    D24UnormS8Uint  = 129,
+    /// `VK_FORMAT_D32_SFLOAT_S8_UINT` (8 bytes/pixel).
+    D32SfloatS8Uint = 130,
+    /// `VK_FORMAT_BC1_RGB_UNORM_BLOCK` (4x4 block, 8 bytes/block).
+    Bc1RgbUnorm     = 131,
+    /// `VK_FORMAT_BC1_RGB_SRGB_BLOCK` (4x4 block, 8 bytes/block).
+    Bc1RgbSrgb      = 132,
+    /// `VK_FORMAT_BC1_RGBA_UNORM_BLOCK` (4x4 block, 8 bytes/block).
+    Bc1RgbaUnorm    = 133,
+    /// `VK_FORMAT_BC1_RGBA_SRGB_BLOCK` (4x4 block, 8 bytes/block).
+    Bc1RgbaSrgb     = 134,
+    /// `VK_FORMAT_BC2_UNORM_BLOCK` (4x4 block, 16 bytes/block).
+    Bc2Unorm        = 135,
+    /// `VK_FORMAT_BC2_SRGB_BLOCK` (4x4 block, 16 bytes/block).
+    Bc2Srgb         = 136,
+    /// `VK_FORMAT_BC3_UNORM_BLOCK` (4x4 block, 16 bytes/block).
+    Bc3Unorm        = 137,
+    /// `VK_FORMAT_BC3_SRGB_BLOCK` (4x4 block, 16 bytes/block).
+    Bc3Srgb         = 138,
+    /// `VK_FORMAT_BC4_UNORM_BLOCK` (4x4 block, 8 bytes/block).
+    Bc4Unorm        = 139,
+    /// `VK_FORMAT_BC4_SNORM_BLOCK` (4x4 block, 8 bytes/block).
+    Bc4Snorm        = 140,
+    /// `VK_FORMAT_BC5_UNORM_BLOCK` (4x4 block, 16 bytes/block).
+    Bc5Unorm        = 141,
+    /// `VK_FORMAT_BC5_SNORM_BLOCK` (4x4 block, 16 bytes/block).
+    Bc5Snorm        = 142,
+    /// `VK_FORMAT_BC6H_UFLOAT_BLOCK` (4x4 block, 16 bytes/block).
+    Bc6hUfloat      = 143,
+    /// `VK_FORMAT_BC6H_SFLOAT_BLOCK` (4x4 block, 16 bytes/block).
+    Bc6hSfloat      = 144,
+    /// `VK_FORMAT_BC7_UNORM_BLOCK` (4x4 block, 16 bytes/block).
+    Bc7Unorm        = 145,
+    /// `VK_FORMAT_BC7_SRGB_BLOCK` (4x4 block, 16 bytes/block).
+    Bc7Srgb         = 146,
+}
+
+impl WireImageFormat {
+    /// All known `WireImageFormat` variants in ascending `VkFormat` order.
+    pub const ALL: &'static [Self] = &[
+        Self::R5G6B5Unorm,
+        Self::R8Unorm,
+        Self::R8Snorm,
+        Self::R8Uint,
+        Self::R8Sint,
+        Self::Rg8Unorm,
+        Self::Rg8Snorm,
+        Self::Rg8Uint,
+        Self::Rg8Sint,
+        Self::Rgba8Unorm,
+        Self::Rgba8Snorm,
+        Self::Rgba8Uint,
+        Self::Rgba8Sint,
+        Self::Rgba8Srgb,
+        Self::Bgra8Unorm,
+        Self::Bgra8Srgb,
+        Self::A2b10g10r10Unorm,
+        Self::R16Unorm,
+        Self::R16Snorm,
+        Self::R16Uint,
+        Self::R16Sint,
+        Self::R16Sfloat,
+        Self::Rg16Unorm,
+        Self::Rg16Snorm,
+        Self::Rg16Uint,
+        Self::Rg16Sint,
+        Self::Rg16Sfloat,
+        Self::Rgba16Unorm,
+        Self::Rgba16Snorm,
+        Self::Rgba16Uint,
+        Self::Rgba16Sint,
+        Self::Rgba16Sfloat,
+        Self::R32Uint,
+        Self::R32Sint,
+        Self::R32Sfloat,
+        Self::Rg32Uint,
+        Self::Rg32Sint,
+        Self::Rg32Sfloat,
+        Self::Rgba32Uint,
+        Self::Rgba32Sint,
+        Self::Rgba32Sfloat,
+        Self::B10G11R11Ufloat,
+        Self::D16Unorm,
+        Self::D32Sfloat,
+        Self::D24UnormS8Uint,
+        Self::D32SfloatS8Uint,
+        Self::Bc1RgbUnorm,
+        Self::Bc1RgbSrgb,
+        Self::Bc1RgbaUnorm,
+        Self::Bc1RgbaSrgb,
+        Self::Bc2Unorm,
+        Self::Bc2Srgb,
+        Self::Bc3Unorm,
+        Self::Bc3Srgb,
+        Self::Bc4Unorm,
+        Self::Bc4Snorm,
+        Self::Bc5Unorm,
+        Self::Bc5Snorm,
+        Self::Bc6hUfloat,
+        Self::Bc6hSfloat,
+        Self::Bc7Unorm,
+        Self::Bc7Srgb,
+    ];
+
+    /// Return the slice of all known `WireImageFormat` variants.
+    pub const fn all() -> &'static [Self] {
+        Self::ALL
+    }
+
+    /// Decode a Vulkan `VkFormat` numeric value into `WireImageFormat`.
+    pub const fn from_u32(v: u32) -> Option<Self> {
+        Some(match v {
+            4 => Self::R5G6B5Unorm,
+            9 => Self::R8Unorm,
+            10 => Self::R8Snorm,
+            13 => Self::R8Uint,
+            14 => Self::R8Sint,
+            16 => Self::Rg8Unorm,
+            17 => Self::Rg8Snorm,
+            20 => Self::Rg8Uint,
+            21 => Self::Rg8Sint,
+            37 => Self::Rgba8Unorm,
+            38 => Self::Rgba8Snorm,
+            41 => Self::Rgba8Uint,
+            42 => Self::Rgba8Sint,
+            43 => Self::Rgba8Srgb,
+            44 => Self::Bgra8Unorm,
+            50 => Self::Bgra8Srgb,
+            64 => Self::A2b10g10r10Unorm,
+            70 => Self::R16Unorm,
+            71 => Self::R16Snorm,
+            74 => Self::R16Uint,
+            75 => Self::R16Sint,
+            76 => Self::R16Sfloat,
+            77 => Self::Rg16Unorm,
+            78 => Self::Rg16Snorm,
+            81 => Self::Rg16Uint,
+            82 => Self::Rg16Sint,
+            83 => Self::Rg16Sfloat,
+            91 => Self::Rgba16Unorm,
+            92 => Self::Rgba16Snorm,
+            95 => Self::Rgba16Uint,
+            96 => Self::Rgba16Sint,
+            97 => Self::Rgba16Sfloat,
+            98 => Self::R32Uint,
+            99 => Self::R32Sint,
+            100 => Self::R32Sfloat,
+            101 => Self::Rg32Uint,
+            102 => Self::Rg32Sint,
+            103 => Self::Rg32Sfloat,
+            107 => Self::Rgba32Uint,
+            108 => Self::Rgba32Sint,
+            109 => Self::Rgba32Sfloat,
+            122 => Self::B10G11R11Ufloat,
+            124 => Self::D16Unorm,
+            126 => Self::D32Sfloat,
+            129 => Self::D24UnormS8Uint,
+            130 => Self::D32SfloatS8Uint,
+            131 => Self::Bc1RgbUnorm,
+            132 => Self::Bc1RgbSrgb,
+            133 => Self::Bc1RgbaUnorm,
+            134 => Self::Bc1RgbaSrgb,
+            135 => Self::Bc2Unorm,
+            136 => Self::Bc2Srgb,
+            137 => Self::Bc3Unorm,
+            138 => Self::Bc3Srgb,
+            139 => Self::Bc4Unorm,
+            140 => Self::Bc4Snorm,
+            141 => Self::Bc5Unorm,
+            142 => Self::Bc5Snorm,
+            143 => Self::Bc6hUfloat,
+            144 => Self::Bc6hSfloat,
+            145 => Self::Bc7Unorm,
+            146 => Self::Bc7Srgb,
+            _ => return None,
+        })
+    }
+
+    /// Return the Vulkan `VkFormat` numeric discriminant.
+    pub const fn to_u32(self) -> u32 {
+        self as u32
+    }
+
+    /// Whether this format is a BC1-BC7 4x4 block-compressed format.
+    pub const fn is_bc(self) -> bool {
+        matches!(
+            self,
+            Self::Bc1RgbUnorm
+                | Self::Bc1RgbSrgb
+                | Self::Bc1RgbaUnorm
+                | Self::Bc1RgbaSrgb
+                | Self::Bc2Unorm
+                | Self::Bc2Srgb
+                | Self::Bc3Unorm
+                | Self::Bc3Srgb
+                | Self::Bc4Unorm
+                | Self::Bc4Snorm
+                | Self::Bc5Unorm
+                | Self::Bc5Snorm
+                | Self::Bc6hUfloat
+                | Self::Bc6hSfloat
+                | Self::Bc7Unorm
+                | Self::Bc7Srgb
+        )
+    }
+
+    /// Texel block dimensions `(width, height)`: `(4, 4)` for BC1-BC7, `(1, 1)` otherwise.
+    pub const fn block_extent(self) -> (u32, u32) {
+        if self.is_bc() {
+            (4, 4)
+        } else {
+            (1, 1)
+        }
+    }
+
+    /// Bytes per compressed block (`8` for BC1/BC4, `16` for BC2/BC3/BC5/BC6H/BC7),
+    /// or `bytes_per_pixel()` for uncompressed formats.
+    pub const fn block_bytes(self) -> u32 {
+        match self {
+            Self::Bc1RgbUnorm
+            | Self::Bc1RgbSrgb
+            | Self::Bc1RgbaUnorm
+            | Self::Bc1RgbaSrgb
+            | Self::Bc4Unorm
+            | Self::Bc4Snorm => 8,
+            Self::Bc2Unorm
+            | Self::Bc2Srgb
+            | Self::Bc3Unorm
+            | Self::Bc3Srgb
+            | Self::Bc5Unorm
+            | Self::Bc5Snorm
+            | Self::Bc6hUfloat
+            | Self::Bc6hSfloat
+            | Self::Bc7Unorm
+            | Self::Bc7Srgb => 16,
+            _ => self.bytes_per_pixel(),
+        }
+    }
+
+    /// Bytes per pixel for uncompressed formats.
+    ///
+    /// For BC1-BC7 block-compressed formats this returns `1` as a safe non-zero
+    /// sentinel; callers checking [`Self::is_bc`] must use [`Self::block_bytes`]
+    /// and [`Self::block_extent`] instead.
+    pub const fn bytes_per_pixel(self) -> u32 {
+        match self {
+            Self::R8Unorm | Self::R8Snorm | Self::R8Uint | Self::R8Sint => 1,
+            Self::R5G6B5Unorm
+            | Self::Rg8Unorm
+            | Self::Rg8Snorm
+            | Self::Rg8Uint
+            | Self::Rg8Sint
+            | Self::R16Unorm
+            | Self::R16Snorm
+            | Self::R16Uint
+            | Self::R16Sint
+            | Self::R16Sfloat
+            | Self::D16Unorm => 2,
+            Self::Rgba8Unorm
+            | Self::Rgba8Snorm
+            | Self::Rgba8Uint
+            | Self::Rgba8Sint
+            | Self::Rgba8Srgb
+            | Self::Bgra8Unorm
+            | Self::Bgra8Srgb
+            | Self::A2b10g10r10Unorm
+            | Self::Rg16Unorm
+            | Self::Rg16Snorm
+            | Self::Rg16Uint
+            | Self::Rg16Sint
+            | Self::Rg16Sfloat
+            | Self::R32Uint
+            | Self::R32Sint
+            | Self::R32Sfloat
+            | Self::B10G11R11Ufloat
+            | Self::D32Sfloat
+            | Self::D24UnormS8Uint => 4,
+            Self::Rgba16Unorm
+            | Self::Rgba16Snorm
+            | Self::Rgba16Uint
+            | Self::Rgba16Sint
+            | Self::Rgba16Sfloat
+            | Self::Rg32Uint
+            | Self::Rg32Sint
+            | Self::Rg32Sfloat
+            | Self::D32SfloatS8Uint => 8,
+            Self::Rgba32Uint | Self::Rgba32Sint | Self::Rgba32Sfloat => 16,
+            Self::Bc1RgbUnorm
+            | Self::Bc1RgbSrgb
+            | Self::Bc1RgbaUnorm
+            | Self::Bc1RgbaSrgb
+            | Self::Bc2Unorm
+            | Self::Bc2Srgb
+            | Self::Bc3Unorm
+            | Self::Bc3Srgb
+            | Self::Bc4Unorm
+            | Self::Bc4Snorm
+            | Self::Bc5Unorm
+            | Self::Bc5Snorm
+            | Self::Bc6hUfloat
+            | Self::Bc6hSfloat
+            | Self::Bc7Unorm
+            | Self::Bc7Srgb => 1,
+        }
+    }
+}
+
+impl TryFrom<u32> for WireImageFormat {
+    type Error = u32;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::from_u32(value).ok_or(value)
+    }
+}
+
+impl From<WireImageFormat> for u32 {
+    fn from(fmt: WireImageFormat) -> Self {
+        fmt.to_u32()
+    }
+}
+
 /// Client → server: create an image. ID pre-assigned; no response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageCreatePayload {
@@ -229,6 +651,91 @@ pub struct ImageCreatePayload {
     /// Sample count (`1` for single-sampled or `4` for 4x MSAA; default `1`).
     #[serde(default = "default_image_samples")]
     pub samples: u32,
+}
+
+impl ImageCreatePayload {
+    /// Validate image format, dimensions, mip/layer bounds, sample count,
+    /// block-compressed constraints, and checked byte-size overflow.
+    pub fn validate(&self) -> Result<(), String> {
+        let fmt = WireImageFormat::from_u32(self.format)
+            .ok_or_else(|| format!("unknown image format {}", self.format))?;
+
+        if self.width == 0 || self.height == 0 || self.depth == 0 {
+            return Err("image extent dimensions must be >= 1".into());
+        }
+        if self.mip_levels == 0 || self.array_layers == 0 {
+            return Err("image mip_levels and array_layers must be >= 1".into());
+        }
+
+        let max_dim = self.width.max(self.height).max(self.depth);
+        let max_mips = 32 - max_dim.leading_zeros();
+        if self.mip_levels > max_mips {
+            return Err(format!(
+                "image mip_levels {} exceeds maximum {} for {}x{}x{}",
+                self.mip_levels, max_mips, self.width, self.height, self.depth
+            ));
+        }
+
+        match self.samples {
+            1 => {}
+            4 => {
+                if fmt.is_bc() {
+                    return Err("block-compressed formats do not support multisampling".into());
+                }
+                if self.depth != 1 {
+                    return Err("4x MSAA images require depth == 1".into());
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unsupported image sample count {other} (expected 1 or 4)"
+                ));
+            }
+        }
+
+        if fmt.is_bc() && self.depth != 1 {
+            return Err("block-compressed formats require depth == 1".into());
+        }
+        if fmt.is_bc() && (self.usage & (0x08 | 0x10 | 0x20) != 0) {
+            return Err(
+                "block-compressed formats cannot use STORAGE, COLOR_ATTACHMENT, or DEPTH_STENCIL_ATTACHMENT"
+                    .into(),
+            );
+        }
+
+        let (bw, bh) = fmt.block_extent();
+        let block_bytes = u64::from(fmt.block_bytes());
+        let mut one_layer_bytes = 0u64;
+        for level in 0..self.mip_levels {
+            let lw = (self.width >> level).max(1);
+            let lh = (self.height >> level).max(1);
+            let ld = (self.depth >> level).max(1);
+            let blocks_x = u64::from(lw.div_ceil(bw));
+            let blocks_y = u64::from(lh.div_ceil(bh));
+            let row_bytes = blocks_x
+                .checked_mul(block_bytes)
+                .ok_or("image row byte footprint overflow")?;
+            let slice_bytes = row_bytes
+                .checked_mul(blocks_y)
+                .ok_or("image slice byte footprint overflow")?;
+            let mip_bytes = slice_bytes
+                .checked_mul(u64::from(ld))
+                .ok_or("image mip byte footprint overflow")?;
+            one_layer_bytes = one_layer_bytes
+                .checked_add(mip_bytes)
+                .ok_or("image layer byte footprint overflow")?;
+        }
+
+        let total_bytes = one_layer_bytes
+            .checked_mul(u64::from(self.array_layers))
+            .and_then(|b| b.checked_mul(u64::from(self.samples)))
+            .ok_or("image total byte footprint overflow")?;
+        self.region_offset
+            .checked_add(total_bytes)
+            .ok_or("image region offset + size overflow")?;
+
+        Ok(())
+    }
 }
 
 /// Destroy an image.

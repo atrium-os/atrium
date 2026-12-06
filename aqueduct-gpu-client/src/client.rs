@@ -901,6 +901,18 @@ impl GpuClient {
             h.caps & HandshakeResponse::CAPS_EXTENDED_CMDS != 0)
     }
 
+    /// Host supports BC1-BC7 block-compressed image formats (`CAPS_BC_FORMATS`).
+    pub fn bc_formats(&self) -> bool {
+        self.handshake.as_ref().is_some_and(|h|
+            h.caps & HandshakeResponse::CAPS_BC_FORMATS != 0)
+    }
+
+    /// Host supports multiview render passes and GPU events (`CAPS_MULTIVIEW_SUBPASS`).
+    pub fn multiview_subpass(&self) -> bool {
+        self.handshake.as_ref().is_some_and(|h|
+            h.caps & HandshakeResponse::CAPS_MULTIVIEW_SUBPASS != 0)
+    }
+
     fn send<T: serde::Serialize>(&mut self, op: u16, flags: u16, payload: &T) -> GpuClientResult<()> {
         let bytes = postcard::to_stdvec(payload)?;
         self.conn.send_message(CLASS_GPU, op, flags, &bytes)?;

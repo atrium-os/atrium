@@ -218,6 +218,10 @@ struct AtriumInstance {
     shader_i8_i16_dot: bool,
     /// Backend negotiated `HandshakeResponse::CAPS_EXTENDED_CMDS`.
     extended_cmds: bool,
+    /// Backend negotiated `HandshakeResponse::CAPS_BC_FORMATS`.
+    bc_formats: bool,
+    /// Backend negotiated `HandshakeResponse::CAPS_MULTIVIEW_SUBPASS`.
+    multiview_subpass: bool,
     /// Physical devices discovered via the handshake. Each is a
     /// boxed pointer the loader sees as a `VkPhysicalDevice` handle.
     /// Owned: vkDestroyInstance walks this list and frees each.
@@ -323,6 +327,66 @@ struct AtriumCommandBuffer {
         aqueduct_gpu::ids::ResourceId,
         aqueduct_gpu::frame::ResolveImageRegion,
     )>,
+    /// Active multi-subpass `VkRenderPass` tracking when inside `vkCmdBeginRenderPass{,2}`.
+    active_render_pass: Option<ActiveRenderPassState>,
+    /// Captured inner commands when the active pass/subpass has `viewMask != 0`.
+    multiview_capture: Option<ActiveMultiviewCapture>,
+    /// Pending host-side `VkEvent` state transitions queued by `vkCmdSetEvent{,2}` /
+    /// `vkCmdResetEvent{,2}` and committed to `dev.events` when submitted on a queue.
+    pending_event_updates: Vec<(u64, bool)>,
+    /// True if command recording failed (e.g., multiview replay overflow, invalid
+    /// viewMask/attachment layers, nested render pass, or invalid event/barrier args).
+    recording_error: bool,
+}
+
+const MAX_RP_ATTACHMENTS: usize = 16;
+const MAX_RP_SUBPASSES: usize = 16;
+const VK_ATTACHMENT_UNUSED: u32 = u32::MAX;
+const MAX_MULTIVIEW_VIEW_COUNT: u32 = 6;
+const MAX_MULTIVIEW_INSTANCE_INDEX: u32 = i32::MAX as u32;
+
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+struct AtriumRpAttachment {
+    format: u32,
+    load_op: u32,
+    store_op: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+struct AtriumRpSubpass {
+    color_attachments: Vec<u32>,
+    depth_attachment: Option<u32>,
+    input_attachments: Vec<u32>,
+    view_mask: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct AtriumRenderPass {
+    attachments: Vec<AtriumRpAttachment>,
+    subpasses: Vec<AtriumRpSubpass>,
+}
+
+struct ActiveMultiviewCapture {
+    view_mask: u32,
+    primary_color_id: u32,
+    extra_color_ids: Vec<u32>,
+    depth_att: Option<(u32, f32)>,
+    clear_rgba8: [u8; 4],
+    preserve: bool,
+    depth_only_area: Option<(i32, i32, u32, u32)>,
+    saved_outer_frame: aqueduct_gpu::frame::FrameBuilder,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveRenderPassState {
+    rp: AtriumRenderPass,
+    fb_attachments: Vec<u64>,
+    clear_values: Vec<[u8; 16]>,
+    cleared_attachments: Vec<bool>,
+    subpass_index: usize,
+    area: (i32, i32, u32, u32),
 }
 
 /// Test-only accessor — peek at a cmdbuf's recorded byte stream.
@@ -487,7 +551,7 @@ struct AtriumDevice {
     /// vkCmdBeginRenderPass to set BEGIN_RP_FLAG_NO_CLEAR when the
     /// app asked to PRESERVE (LOAD) the framebuffer — the basis of
     /// damage / dirty-rect rendering.
-    render_pass_load_ops: std::sync::Mutex<std::collections::HashMap<u64, u32>>,
+    render_passes: std::sync::Mutex<std::collections::HashMap<u64, AtriumRenderPass>>,
     /// Per-VkDescriptorSetLayout state. Today: opaque non-zero
     /// u64 (we don't track per-binding type info — the host's
     /// pipeline / shader knows its expected layout).
@@ -1174,6 +1238,8 @@ fn scan_spirv_local_size(spirv: &[u8]) -> Option<(u32, u32, u32)> {
 struct AtriumImageView {
     image: u64,
     view_id: Option<aqueduct_gpu::ids::ResourceId>,
+    base_array_layer: u32,
+    layer_count: u32,
 }
 
 #[derive(Clone)]
@@ -1422,6 +1488,96 @@ unsafe fn can_present(instance: *mut AtriumInstance) -> bool {
     unsafe { instance.as_ref() }.is_some_and(|i| i.can_present)
 }
 
+fn bc_block_bytes(format: i32) -> Option<u64> {
+    use ash::vk::Format as F;
+    match F::from_raw(format) {
+        F::BC1_RGB_UNORM_BLOCK
+        | F::BC1_RGB_SRGB_BLOCK
+        | F::BC1_RGBA_UNORM_BLOCK
+        | F::BC1_RGBA_SRGB_BLOCK
+        | F::BC4_UNORM_BLOCK
+        | F::BC4_SNORM_BLOCK => Some(8),
+        F::BC2_UNORM_BLOCK
+        | F::BC2_SRGB_BLOCK
+        | F::BC3_UNORM_BLOCK
+        | F::BC3_SRGB_BLOCK
+        | F::BC5_UNORM_BLOCK
+        | F::BC5_SNORM_BLOCK
+        | F::BC6H_UFLOAT_BLOCK
+        | F::BC6H_SFLOAT_BLOCK
+        | F::BC7_UNORM_BLOCK
+        | F::BC7_SRGB_BLOCK => Some(16),
+        _ => None,
+    }
+}
+
+fn is_bc_vk_format(format: i32) -> bool {
+    bc_block_bytes(format).is_some()
+}
+
+fn is_wave9b_uncompressed_format(f: ash::vk::Format) -> bool {
+    use ash::vk::Format as Fmt;
+    matches!(
+        f,
+        Fmt::R5G6B5_UNORM_PACK16
+            | Fmt::R8_SNORM
+            | Fmt::R8_UINT
+            | Fmt::R8_SINT
+            | Fmt::R8G8_SNORM
+            | Fmt::R8G8_UINT
+            | Fmt::R8G8_SINT
+            | Fmt::R8G8B8A8_SNORM
+            | Fmt::R8G8B8A8_UINT
+            | Fmt::R8G8B8A8_SINT
+            | Fmt::R16_UNORM
+            | Fmt::R16_SNORM
+            | Fmt::R16_UINT
+            | Fmt::R16_SINT
+            | Fmt::R16_SFLOAT
+            | Fmt::R16G16_UNORM
+            | Fmt::R16G16_SNORM
+            | Fmt::R16G16_UINT
+            | Fmt::R16G16_SINT
+            | Fmt::R16G16_SFLOAT
+            | Fmt::R16G16B16A16_UNORM
+            | Fmt::R16G16B16A16_SNORM
+            | Fmt::R16G16B16A16_UINT
+            | Fmt::R16G16B16A16_SINT
+            | Fmt::R32_SINT
+            | Fmt::R32G32_UINT
+            | Fmt::R32G32_SINT
+            | Fmt::R32G32_SFLOAT
+            | Fmt::R32G32B32A32_UINT
+            | Fmt::R32G32B32A32_SINT
+            | Fmt::B10G11R11_UFLOAT_PACK32
+    )
+}
+
+fn is_integer_vk_format(f: ash::vk::Format) -> bool {
+    use ash::vk::Format as Fmt;
+    matches!(
+        f,
+        Fmt::R8_UINT
+            | Fmt::R8_SINT
+            | Fmt::R8G8_UINT
+            | Fmt::R8G8_SINT
+            | Fmt::R8G8B8A8_UINT
+            | Fmt::R8G8B8A8_SINT
+            | Fmt::R16_UINT
+            | Fmt::R16_SINT
+            | Fmt::R16G16_UINT
+            | Fmt::R16G16_SINT
+            | Fmt::R16G16B16A16_UINT
+            | Fmt::R16G16B16A16_SINT
+            | Fmt::R32_UINT
+            | Fmt::R32_SINT
+            | Fmt::R32G32_UINT
+            | Fmt::R32G32_SINT
+            | Fmt::R32G32B32A32_UINT
+            | Fmt::R32G32B32A32_SINT
+    )
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct InstanceExtendedCaps {
     can_present: bool,
@@ -1437,6 +1593,8 @@ struct InstanceExtendedCaps {
     shader_i64_f16: bool,
     shader_i8_i16_dot: bool,
     extended_cmds: bool,
+    bc_formats: bool,
+    multiview_subpass: bool,
 }
 
 impl InstanceExtendedCaps {
@@ -1462,6 +1620,8 @@ unsafe fn instance_extended_caps(instance: *mut AtriumInstance) -> InstanceExten
             shader_i64_f16: i.shader_i64_f16,
             shader_i8_i16_dot: i.shader_i8_i16_dot,
             extended_cmds: i.extended_cmds,
+            bc_formats: i.bc_formats,
+            multiview_subpass: i.multiview_subpass,
         })
         .unwrap_or_default()
 }
@@ -1554,6 +1714,10 @@ unsafe fn device_extensions_for(
         exts.push((b"VK_KHR_8bit_storage\0".as_slice(), 1));
         exts.push((b"VK_KHR_shader_integer_dot_product\0".as_slice(), 1));
         exts.push((b"VK_KHR_zero_initialize_workgroup_memory\0".as_slice(), 1));
+    }
+    if caps.multiview_subpass {
+        exts.push((b"VK_KHR_multiview\0".as_slice(), 1));
+        exts.push((b"VK_KHR_create_renderpass2\0".as_slice(), 1));
     }
     exts
 }
@@ -1722,7 +1886,8 @@ fn any_core_feature_enabled(
     let i64_bad = f.shader_int64 != 0 && !caps.shader_i64_f16;
     let i16_bad = f.shader_int16 != 0 && !caps.shader_i8_i16_dot;
     let logic_bad = f.logic_op != 0 && !caps.extended_cmds;
-    i64_bad || i16_bad || logic_bad || (!fg && (
+    let bc_bad = f.texture_compression_bc != 0 && !caps.bc_formats;
+    i64_bad || i16_bad || logic_bad || bc_bad || (!fg && (
         f.full_draw_index_uint32 != 0
         || f.image_cube_array != 0
         || f.independent_blend != 0
@@ -1751,7 +1916,6 @@ fn any_core_feature_enabled(
         f.multi_viewport,
         f.texture_compression_etc2,
         f.texture_compression_astc_ldr,
-        f.texture_compression_bc,
         f.occlusion_query_precise,
         f.pipeline_statistics_query,
         f.shader_tessellation_and_geometry_point_size,
@@ -1788,13 +1952,14 @@ fn any_vulkan11_feature_enabled(
     let draw_params = f.shader_draw_parameters != 0 && !caps.draw_indirect_count;
     let s16_bad = f.storage_buffer16_bit_access != 0 && !(caps.shader_i64_f16 || caps.shader_i8_i16_dot);
     let ubo16_bad = f.uniform_and_storage_buffer16_bit_access != 0 && !caps.shader_i8_i16_dot;
+    let mv_bad = f.multiview != 0 && !caps.multiview_subpass;
     draw_params
         || s16_bad
         || ubo16_bad
+        || mv_bad
         || [
             f.storage_push_constant16,
             f.storage_input_output16,
-            f.multiview,
             f.multiview_geometry_shader,
             f.multiview_tessellation_shader,
             f.variable_pointers_storage_buffer,
@@ -2129,6 +2294,16 @@ unsafe fn validate_requested_device_features(
                     let a64 = std::ptr::read_unaligned(node as *const ash::vk::PhysicalDeviceShaderAtomicInt64Features);
                     if (a64.shader_buffer_int64_atomics != 0 && !caps.shader_i64_f16)
                         || a64.shader_shared_int64_atomics != 0
+                    {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_MULTIVIEW_FEATURES => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceMultiviewFeatures.
+                    let mf = std::ptr::read_unaligned(node as *const ash::vk::PhysicalDeviceMultiviewFeatures);
+                    if (mf.multiview != 0 && !caps.multiview_subpass)
+                        || mf.multiview_geometry_shader != 0
+                        || mf.multiview_tessellation_shader != 0
                     {
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
@@ -3765,6 +3940,9 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFeatures(
         if caps.extended_cmds {
             f.logic_op = ash::vk::TRUE;
         }
+        if caps.bc_formats {
+            f.texture_compression_bc = ash::vk::TRUE;
+        }
         if caps.full_graphics {
             f.full_draw_index_uint32 = ash::vk::TRUE;
             f.image_cube_array = ash::vk::TRUE;
@@ -3882,6 +4060,27 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties(
         | F::TRANSFER_SRC
         | F::TRANSFER_DST;
 
+    let bc_features =
+          F::SAMPLED_IMAGE
+        | F::TRANSFER_SRC
+        | F::TRANSFER_DST
+        | F::SAMPLED_IMAGE_FILTER_LINEAR;
+    let color_int_features =
+          F::SAMPLED_IMAGE
+        | F::COLOR_ATTACHMENT
+        | F::STORAGE_IMAGE
+        | F::BLIT_SRC
+        | F::BLIT_DST
+        | F::TRANSFER_SRC
+        | F::TRANSFER_DST;
+
+    if pd_inst.is_some_and(|i| i.bc_formats && i.full_graphics) && is_bc_vk_format(format.as_raw()) {
+        props.optimal_tiling_features = bc_features;
+        props.linear_tiling_features = bc_features;
+        *p_format_properties = props;
+        return;
+    }
+
     match format {
         Fmt::R8_UNORM | Fmt::R8G8_UNORM
         | Fmt::R8G8B8A8_SRGB
@@ -3904,6 +4103,29 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties(
             props.optimal_tiling_features = color_features | F::STORAGE_IMAGE;
             props.linear_tiling_features  = color_features | F::STORAGE_IMAGE;
             props.buffer_features         = F::VERTEX_BUFFER;
+        }
+        f if pd_inst.is_some_and(|i| i.full_graphics) && is_wave9b_uncompressed_format(f) => {
+            let tf = if is_integer_vk_format(f) {
+                color_int_features
+            } else {
+                color_features | F::STORAGE_IMAGE
+            };
+            props.optimal_tiling_features = tf;
+            props.linear_tiling_features  = tf;
+            props.buffer_features         = F::VERTEX_BUFFER
+                | if matches!(
+                    f,
+                    Fmt::R32_SINT
+                        | Fmt::R32G32_UINT
+                        | Fmt::R32G32_SINT
+                        | Fmt::R32G32_SFLOAT
+                        | Fmt::R32G32B32A32_UINT
+                        | Fmt::R32G32B32A32_SINT
+                ) {
+                    F::UNIFORM_TEXEL_BUFFER | F::STORAGE_TEXEL_BUFFER
+                } else {
+                    F::empty()
+                };
         }
         // Depth / depth-stencil attachment formats (`D24S8`/`D32S8` have `desc_format: None` on host).
         Fmt::D16_UNORM | Fmt::D32_SFLOAT => {
@@ -4000,25 +4222,37 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceImageFormatProperties(
     }
 
     let is_fg = pd_inst.is_some_and(|i| i.full_graphics);
+    let is_bc_fmt = is_bc_vk_format(format.as_raw());
+    let has_bc_caps = pd_inst.is_some_and(|i| i.bc_formats);
     let can_msaa_4x = is_fg
         && pd_inst.is_some_and(|i| i.msaa_4x)
         && flags.is_empty()
         && tiling == ash::vk::ImageTiling::OPTIMAL
+        && !is_bc_fmt
         && !usage.contains(ash::vk::ImageUsageFlags::STORAGE)
         && !matches!(format, Fmt::R32_UINT | Fmt::R32_SFLOAT);
     let supported = if is_fg {
-        let base_ok = matches!(format,
-            Fmt::R8_UNORM | Fmt::R8G8_UNORM
-            | Fmt::R8G8B8A8_UNORM | Fmt::R8G8B8A8_SRGB
-            | Fmt::B8G8R8A8_UNORM | Fmt::B8G8R8A8_SRGB
-            | Fmt::A2B10G10R10_UNORM_PACK32
-            | Fmt::R16G16B16A16_SFLOAT | Fmt::R32G32B32A32_SFLOAT
-            | Fmt::R32_UINT | Fmt::R32_SFLOAT
-            | Fmt::D16_UNORM | Fmt::D32_SFLOAT
-            | Fmt::D24_UNORM_S8_UINT | Fmt::D32_SFLOAT_S8_UINT);
-        base_ok
-            && !(matches!(format, Fmt::D24_UNORM_S8_UINT | Fmt::D32_SFLOAT_S8_UINT)
-                && usage.contains(ash::vk::ImageUsageFlags::SAMPLED))
+        if is_bc_fmt {
+            let forbidden = ash::vk::ImageUsageFlags::STORAGE
+                | ash::vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | ash::vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | ash::vk::ImageUsageFlags::INPUT_ATTACHMENT;
+            has_bc_caps && (usage & forbidden).is_empty()
+        } else {
+            let base_ok = matches!(format,
+                Fmt::R8_UNORM | Fmt::R8G8_UNORM
+                | Fmt::R8G8B8A8_UNORM | Fmt::R8G8B8A8_SRGB
+                | Fmt::B8G8R8A8_UNORM | Fmt::B8G8R8A8_SRGB
+                | Fmt::A2B10G10R10_UNORM_PACK32
+                | Fmt::R16G16B16A16_SFLOAT | Fmt::R32G32B32A32_SFLOAT
+                | Fmt::R32_UINT | Fmt::R32_SFLOAT
+                | Fmt::D16_UNORM | Fmt::D32_SFLOAT
+                | Fmt::D24_UNORM_S8_UINT | Fmt::D32_SFLOAT_S8_UINT)
+                || is_wave9b_uncompressed_format(format);
+            base_ok
+                && !(matches!(format, Fmt::D24_UNORM_S8_UINT | Fmt::D32_SFLOAT_S8_UINT)
+                    && usage.contains(ash::vk::ImageUsageFlags::SAMPLED))
+        }
     } else {
         if !flags.is_empty() {
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -4208,8 +4442,8 @@ unsafe fn populate_properties2_pnext(
                     subgroup_supported_operations: subgroup_ops,
                     subgroup_quad_operations_in_all_stages: ash::vk::FALSE,
                     point_clipping_behavior: PointClippingBehavior::ALL_CLIP_PLANES,
-                    max_multiview_view_count: 0,
-                    max_multiview_instance_index: 0,
+                    max_multiview_view_count: if caps.multiview_subpass { MAX_MULTIVIEW_VIEW_COUNT } else { 0 },
+                    max_multiview_instance_index: if caps.multiview_subpass { MAX_MULTIVIEW_INSTANCE_INDEX } else { 0 },
                     protected_no_fault: ash::vk::FALSE,
                     max_per_set_descriptors: 1024,
                     max_memory_allocation_size: max_buf_or_alloc,
@@ -4448,6 +4682,16 @@ unsafe fn populate_properties2_pnext(
                     ..Default::default()
                 });
             }
+            ST::PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceMultiviewProperties node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceMultiviewProperties {
+                    s_type: ST::PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES,
+                    p_next: next,
+                    max_multiview_view_count: if caps.multiview_subpass { MAX_MULTIVIEW_VIEW_COUNT } else { 0 },
+                    max_multiview_instance_index: if caps.multiview_subpass { MAX_MULTIVIEW_INSTANCE_INDEX } else { 0 },
+                    ..Default::default()
+                });
+            }
             _ => {}
         });
     }
@@ -4484,6 +4728,7 @@ unsafe fn populate_features2_pnext(pd: &AtriumPhysicalDevice, p_next: *mut c_voi
                     p_next: next,
                     storage_buffer16_bit_access: vk_bool(caps.shader_i64_f16 || caps.shader_i8_i16_dot),
                     uniform_and_storage_buffer16_bit_access: vk_bool(caps.shader_i8_i16_dot),
+                    multiview: vk_bool(caps.multiview_subpass),
                     shader_draw_parameters: vk_bool(caps.draw_indirect_count),
                     ..Default::default()
                 });
@@ -4699,6 +4944,17 @@ unsafe fn populate_features2_pnext(pd: &AtriumPhysicalDevice, p_next: *mut c_voi
                     s_type: ST::PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES,
                     p_next: next,
                     shader_buffer_int64_atomics: vk_bool(caps.shader_i64_f16),
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_MULTIVIEW_FEATURES => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceMultiviewFeatures node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceMultiviewFeatures {
+                    s_type: ST::PHYSICAL_DEVICE_MULTIVIEW_FEATURES,
+                    p_next: next,
+                    multiview: vk_bool(caps.multiview_subpass),
+                    multiview_geometry_shader: VK_FALSE,
+                    multiview_tessellation_shader: VK_FALSE,
                     ..Default::default()
                 });
             }
@@ -4941,7 +5197,7 @@ pub unsafe extern "C" fn vkCreateDevice(
         next_event_id:       std::sync::atomic::AtomicU64::new(1),
         next_buffer_view_id: std::sync::atomic::AtomicU64::new(1),
         swapchains:          std::sync::Mutex::new(std::collections::HashMap::new()),
-        render_pass_load_ops: std::sync::Mutex::new(std::collections::HashMap::new()),
+        render_passes: std::sync::Mutex::new(std::collections::HashMap::new()),
         next_swapchain_id:   std::sync::atomic::AtomicU64::new(1),
         next_present_frame_id: std::sync::atomic::AtomicU64::new(0),
     });
@@ -5176,7 +5432,7 @@ pub unsafe extern "C" fn vkCreateGraphicsPipelines(
             let info = unsafe { &*p_create_infos.cast::<ash::vk::GraphicsPipelineCreateInfo>().add(i) };
             if !full_graphics(dev.instance)
                 && (!native_graphics::pipeline(info, inst.vertex_color)
-                    || !dev.render_pass_load_ops.lock().is_ok_and(|p| {
+                    || !dev.render_passes.lock().is_ok_and(|p| {
                         p.contains_key(&ash::vk::Handle::as_raw(info.render_pass))
                     }))
             {
@@ -6391,7 +6647,7 @@ pub unsafe extern "C" fn vkCmdBindPipeline(
 unsafe fn cmdbuf_recording(cb: VkCommandBuffer) -> Option<&'static mut AtriumCommandBuffer> {
     if cb.is_null() { return None; }
     let cbref = &mut *(cb as *mut AtriumCommandBuffer);
-    if cbref.state != CmdBufferState::Recording { return None; }
+    if cbref.state != CmdBufferState::Recording || cbref.recording_error { return None; }
     Some(cbref)
 }
 
@@ -6968,6 +7224,16 @@ pub unsafe extern "C" fn vkCreateImage(
             }
             _ => return VK_ERROR_FORMAT_NOT_SUPPORTED,
         }
+        if is_bc_vk_format(format as i32) {
+            let forbidden_bc = (ash::vk::ImageUsageFlags::STORAGE
+                | ash::vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | ash::vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | ash::vk::ImageUsageFlags::INPUT_ATTACHMENT)
+                .as_raw();
+            if !caps.bc_formats || samples != 1 || (usage & forbidden_bc) != 0 {
+                return VK_ERROR_FORMAT_NOT_SUPPORTED;
+            }
+        }
     } else if samples != 1 {
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
@@ -7032,7 +7298,17 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements(
             let bpp = bpp_for_vk_format(img.format) as u64;
             let samples = u32::from(img.samples.max(1));
             if is_fg && img.image_type == 1 {
-                if samples == 4 || matches!(img.format, 124 | 126 | 129 | 130) {
+                if let Some(blk_bytes) = bc_block_bytes(img.format as i32) {
+                    let mut one_layer = 0u64;
+                    for l in 0..img.mip_levels {
+                        let lw_blocks = ((img.width >> l).max(1) as u64).div_ceil(4);
+                        let lh_blocks = ((img.height >> l).max(1) as u64).div_ceil(4);
+                        let pitch = (lw_blocks.saturating_mul(blk_bytes)).next_multiple_of(256);
+                        one_layer = one_layer.saturating_add(pitch.saturating_mul(lh_blocks));
+                    }
+                    let logical = one_layer.saturating_mul(img.array_layers.max(1) as u64);
+                    (logical.next_multiple_of(4096), 256u64)
+                } else if samples == 4 || matches!(img.format, 124 | 126 | 129 | 130) {
                     let plane_bpp = match img.format {
                         124 => 2u32,
                         126 | 129 | 130 => 4u32,
@@ -7062,10 +7338,20 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements(
                         matches!(
                             ash::vk::Format::from_raw(raw),
                             ash::vk::Format::R8G8B8A8_UNORM
+                                | ash::vk::Format::R8G8B8A8_SNORM
+                                | ash::vk::Format::R8G8B8A8_UINT
+                                | ash::vk::Format::R8G8B8A8_SINT
                                 | ash::vk::Format::R8G8B8A8_SRGB
                                 | ash::vk::Format::B8G8R8A8_UNORM
                                 | ash::vk::Format::B8G8R8A8_SRGB
                                 | ash::vk::Format::A2B10G10R10_UNORM_PACK32
+                                | ash::vk::Format::R16G16_UNORM
+                                | ash::vk::Format::R16G16_SNORM
+                                | ash::vk::Format::R16G16_UINT
+                                | ash::vk::Format::R16G16_SINT
+                                | ash::vk::Format::R16G16_SFLOAT
+                                | ash::vk::Format::R32_SINT
+                                | ash::vk::Format::B10G11R11_UFLOAT_PACK32
                         )
                     });
                     let min_alloc = if img.width <= 64
@@ -7376,9 +7662,20 @@ pub unsafe extern "C" fn vkCreateImageView(
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
 
+    let sr = info.subresource_range;
+    let img_snap = dev.images.lock().ok().and_then(|m| m.get(&image).copied());
+    let base_array_layer = sr.base_array_layer;
+    let layer_count = if sr.layer_count == ash::vk::REMAINING_ARRAY_LAYERS {
+        img_snap
+            .map(|i| i.array_layers.saturating_sub(base_array_layer))
+            .unwrap_or(1)
+    } else {
+        sr.layer_count
+    };
+
     let mut view_id: Option<aqueduct_gpu::ids::ResourceId> = None;
     if full_graphics(dev.instance) {
-        let Some(img_snap) = dev.images.lock().ok().and_then(|m| m.get(&image).copied()) else {
+        let Some(img_snap) = img_snap else {
             return VK_ERROR_INITIALIZATION_FAILED;
         };
         let view_type = match info.view_type {
@@ -7387,19 +7684,12 @@ pub unsafe extern "C" fn vkCreateImageView(
             ash::vk::ImageViewType::CUBE => aqueduct_gpu::payloads::WireImageViewType::Cube,
             _ => return VK_ERROR_FORMAT_NOT_SUPPORTED,
         };
-        let sr = info.subresource_range;
-        let base_mip_level = sr.base_mip_level;
         let level_count = if sr.level_count == ash::vk::REMAINING_MIP_LEVELS {
-            img_snap.mip_levels.saturating_sub(base_mip_level)
+            img_snap.mip_levels.saturating_sub(sr.base_mip_level)
         } else {
             sr.level_count
         };
-        let base_array_layer = sr.base_array_layer;
-        let layer_count = if sr.layer_count == ash::vk::REMAINING_ARRAY_LAYERS {
-            img_snap.array_layers.saturating_sub(base_array_layer)
-        } else {
-            sr.layer_count
-        };
+        let base_mip_level = sr.base_mip_level;
         if level_count == 0
             || layer_count == 0
             || base_mip_level.checked_add(level_count).is_none_or(|e| e > img_snap.mip_levels)
@@ -7433,7 +7723,15 @@ pub unsafe extern "C" fn vkCreateImageView(
         .next_image_view_id
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut v) = dev.image_views.lock() {
-        v.insert(handle, AtriumImageView { image, view_id });
+        v.insert(
+            handle,
+            AtriumImageView {
+                image,
+                view_id,
+                base_array_layer,
+                layer_count,
+            },
+        );
     } else {
         // SAFETY: `dev.instance` is null or borrows the live owning `AtriumInstance`.
         if let (Some(vid), Some(inst)) = (view_id, unsafe { dev.instance.as_ref() }) {
@@ -7491,33 +7789,109 @@ pub unsafe extern "C" fn vkCreateRenderPass(
     let dev = &*(device as *const AtriumDevice);
     if legacy_checked_graphics(dev.instance) && !p_create_info.cast::<ash::vk::RenderPassCreateInfo>().as_ref()
         .is_some_and(|info| native_graphics::pass(info)) {return ash::vk::Result::ERROR_FEATURE_NOT_PRESENT.as_raw();}
+    let caps = unsafe { device_extended_caps(device) };
+
+    let mut rp = AtriumRenderPass::default();
+    if !p_create_info.is_null() {
+        // SAFETY: caller supplied a readable VkRenderPassCreateInfo.
+        let ci = std::ptr::read_unaligned(p_create_info as *const ash::vk::RenderPassCreateInfo);
+        if ci.attachment_count as usize > MAX_RP_ATTACHMENTS
+            || ci.subpass_count as usize > MAX_RP_SUBPASSES
+            || (ci.attachment_count > 0 && ci.p_attachments.is_null())
+            || (ci.subpass_count > 0 && ci.p_subpasses.is_null())
+        {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        for i in 0..ci.attachment_count as usize {
+            let a = std::ptr::read_unaligned(ci.p_attachments.add(i));
+            rp.attachments.push(AtriumRpAttachment {
+                format: a.format.as_raw() as u32,
+                load_op: a.load_op.as_raw() as u32,
+                store_op: a.store_op.as_raw() as u32,
+            });
+        }
+        for i in 0..ci.subpass_count as usize {
+            let s = std::ptr::read_unaligned(ci.p_subpasses.add(i));
+            if s.color_attachment_count as usize > MAX_RP_ATTACHMENTS
+                || s.input_attachment_count as usize > MAX_RP_ATTACHMENTS
+                || (s.color_attachment_count > 0 && s.p_color_attachments.is_null())
+                || (s.input_attachment_count > 0 && s.p_input_attachments.is_null())
+            {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            let mut color_attachments = Vec::with_capacity(s.color_attachment_count as usize);
+            for c in 0..s.color_attachment_count as usize {
+                let r = std::ptr::read_unaligned(s.p_color_attachments.add(c));
+                if r.attachment != VK_ATTACHMENT_UNUSED && r.attachment as usize >= rp.attachments.len() {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                color_attachments.push(r.attachment);
+            }
+            let mut input_attachments = Vec::with_capacity(s.input_attachment_count as usize);
+            for inp in 0..s.input_attachment_count as usize {
+                let r = std::ptr::read_unaligned(s.p_input_attachments.add(inp));
+                if r.attachment != VK_ATTACHMENT_UNUSED && r.attachment as usize >= rp.attachments.len() {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                input_attachments.push(r.attachment);
+            }
+            let depth_attachment = if !s.p_depth_stencil_attachment.is_null() {
+                let r = std::ptr::read_unaligned(s.p_depth_stencil_attachment);
+                if r.attachment == VK_ATTACHMENT_UNUSED {
+                    None
+                } else if (r.attachment as usize) >= rp.attachments.len() {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                } else {
+                    Some(r.attachment)
+                }
+            } else {
+                None
+            };
+            rp.subpasses.push(AtriumRpSubpass {
+                color_attachments,
+                depth_attachment,
+                input_attachments,
+                view_mask: 0,
+            });
+        }
+        let pnext_res = for_each_pnext_const(ci.p_next, |s_type, node| {
+            if s_type == ash::vk::StructureType::RENDER_PASS_MULTIVIEW_CREATE_INFO {
+                let mv = std::ptr::read_unaligned(
+                    node as *const ash::vk::RenderPassMultiviewCreateInfo,
+                );
+                if mv.subpass_count > 0 {
+                    if mv.p_view_masks.is_null() || mv.subpass_count as usize != rp.subpasses.len() {
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    for s_idx in 0..mv.subpass_count as usize {
+                        let mask = std::ptr::read_unaligned(mv.p_view_masks.add(s_idx));
+                        if mask != 0 && (!caps.multiview_subpass || (mask & !0x3F) != 0) {
+                            return VK_ERROR_FEATURE_NOT_PRESENT;
+                        }
+                        rp.subpasses[s_idx].view_mask = mask;
+                    }
+                }
+            }
+            VK_SUCCESS
+        });
+        if pnext_res != VK_SUCCESS {
+            return pnext_res;
+        }
+    }
+
     let h = dev
         .next_render_pass_id
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    *p_render_pass = h;
-
-    // Capture attachment 0's loadOp so vkCmdBeginRenderPass can
-    // honour LOAD (preserve) vs CLEAR.  VkRenderPassCreateInfo
-    // (64-bit): sType@0, pNext@8, flags@16, attachmentCount@20,
-    // pAttachments@24; each VkAttachmentDescription is 36 B with
-    // loadOp @ +12.  Attachment 0 is the colour attachment in
-    // every render pass we build; depth (when present) is
-    // attachment 1.
-    if !p_create_info.is_null() {
-        let b = p_create_info as *const u8;
-        let attachment_count = std::ptr::read_unaligned(b.add(20) as *const u32);
-        let p_atts = std::ptr::read_unaligned(b.add(24) as *const *const u8);
-        if attachment_count >= 1 && !p_atts.is_null() {
-            let load_op = std::ptr::read_unaligned(p_atts.add(12) as *const u32);
-            if let Ok(mut m) = dev.render_pass_load_ops.lock() {
-                m.insert(h, load_op);
-            }
-        }
+    if let Ok(mut m) = dev.render_passes.lock() {
+        m.insert(h, rp);
+    } else {
+        return VK_ERROR_INITIALIZATION_FAILED;
     }
+    *p_render_pass = h;
     VK_SUCCESS
 }
 
-/// `vkDestroyRenderPass` — no-op; we don't track per-handle state.
+/// `vkDestroyRenderPass` — drop cached `AtriumRenderPass` metadata.
 #[no_mangle]
 pub unsafe extern "C" fn vkDestroyRenderPass(
     device:        VkDevice,
@@ -7525,25 +7899,108 @@ pub unsafe extern "C" fn vkDestroyRenderPass(
     _p_allocator:   *const c_void,
 ) {
     if let Some(dev) = device.cast::<AtriumDevice>().as_ref() {
-        if let Ok(mut passes) = dev.render_pass_load_ops.lock() {passes.remove(&render_pass);}
+        if let Ok(mut passes) = dev.render_passes.lock() {passes.remove(&render_pass);}
     }
 }
 
-/// `vkCreateRenderPass2` — Vulkan 1.2 mandatory richer variant of
-/// vkCreateRenderPass (per-subpass view masks, per-attachment
-/// stencil layouts, depth-stencil resolve). atrium-vk-icd
-/// allocates a handle the same way the 1.0 entry does and
-/// ignores the create-info — the daemon's render-pass model is
-/// driven by per-frame Begin/EndRenderPass FrameOps, not by
-/// vkCreateRenderPass metadata.
+/// `vkCreateRenderPass2` — Vulkan 1.2 / `VK_KHR_create_renderpass2` variant
+/// parsing `VkRenderPassCreateInfo2`, per-subpass `viewMask`, and attachment ops.
 #[no_mangle]
 pub unsafe extern "C" fn vkCreateRenderPass2(
     device:          VkDevice,
     p_create_info:   *const c_void,
-    p_allocator:     *const c_void,
+    _p_allocator:    *const c_void,
     p_render_pass:   *mut u64,
 ) -> VkResult {
-    vkCreateRenderPass(device, p_create_info, p_allocator, p_render_pass)
+    if device.is_null() || p_create_info.is_null() || p_render_pass.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let dev = &*(device as *const AtriumDevice);
+    if legacy_checked_graphics(dev.instance) {
+        return ash::vk::Result::ERROR_FEATURE_NOT_PRESENT.as_raw();
+    }
+    let caps = unsafe { device_extended_caps(device) };
+    let ci = std::ptr::read_unaligned(p_create_info as *const ash::vk::RenderPassCreateInfo2);
+    if ci.attachment_count as usize > MAX_RP_ATTACHMENTS
+        || ci.subpass_count as usize > MAX_RP_SUBPASSES
+        || (ci.attachment_count > 0 && ci.p_attachments.is_null())
+        || (ci.subpass_count > 0 && ci.p_subpasses.is_null())
+    {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let pnext_res = for_each_pnext_const(ci.p_next, |_, _| VK_SUCCESS);
+    if pnext_res != VK_SUCCESS {
+        return pnext_res;
+    }
+    let mut rp = AtriumRenderPass {
+        attachments: Vec::with_capacity(ci.attachment_count as usize),
+        subpasses: Vec::with_capacity(ci.subpass_count as usize),
+    };
+    for i in 0..ci.attachment_count as usize {
+        let a = std::ptr::read_unaligned(ci.p_attachments.add(i));
+        rp.attachments.push(AtriumRpAttachment {
+            format: a.format.as_raw() as u32,
+            load_op: a.load_op.as_raw() as u32,
+            store_op: a.store_op.as_raw() as u32,
+        });
+    }
+    for i in 0..ci.subpass_count as usize {
+        let s = std::ptr::read_unaligned(ci.p_subpasses.add(i));
+        if s.color_attachment_count as usize > MAX_RP_ATTACHMENTS
+            || s.input_attachment_count as usize > MAX_RP_ATTACHMENTS
+            || (s.color_attachment_count > 0 && s.p_color_attachments.is_null())
+            || (s.input_attachment_count > 0 && s.p_input_attachments.is_null())
+        {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if s.view_mask != 0 && (!caps.multiview_subpass || (s.view_mask & !0x3F) != 0) {
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        let mut color_attachments = Vec::with_capacity(s.color_attachment_count as usize);
+        for c in 0..s.color_attachment_count as usize {
+            let r = std::ptr::read_unaligned(s.p_color_attachments.add(c));
+            if r.attachment != VK_ATTACHMENT_UNUSED && r.attachment as usize >= rp.attachments.len() {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            color_attachments.push(r.attachment);
+        }
+        let mut input_attachments = Vec::with_capacity(s.input_attachment_count as usize);
+        for inp in 0..s.input_attachment_count as usize {
+            let r = std::ptr::read_unaligned(s.p_input_attachments.add(inp));
+            if r.attachment != VK_ATTACHMENT_UNUSED && r.attachment as usize >= rp.attachments.len() {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            input_attachments.push(r.attachment);
+        }
+        let depth_attachment = if !s.p_depth_stencil_attachment.is_null() {
+            let r = std::ptr::read_unaligned(s.p_depth_stencil_attachment);
+            if r.attachment == VK_ATTACHMENT_UNUSED {
+                None
+            } else if (r.attachment as usize) >= rp.attachments.len() {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            } else {
+                Some(r.attachment)
+            }
+        } else {
+            None
+        };
+        rp.subpasses.push(AtriumRpSubpass {
+            color_attachments,
+            depth_attachment,
+            input_attachments,
+            view_mask: s.view_mask,
+        });
+    }
+    let h = dev
+        .next_render_pass_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut m) = dev.render_passes.lock() {
+        m.insert(h, rp);
+    } else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    *p_render_pass = h;
+    VK_SUCCESS
 }
 
 /// `vkCmdBeginRenderPass2` — Vulkan 1.2 variant. Takes a second
@@ -7626,7 +8083,7 @@ pub unsafe extern "C" fn vkCreateFramebuffer(
     if legacy_checked_graphics(dev.instance) {
         let info = &*p_create_info.cast::<ash::vk::FramebufferCreateInfo>();
         if !info.p_next.is_null() || !info.flags.is_empty() || info.layers != 1 || attachment_count != 1 ||
-            p_attachments.is_null() || !dev.render_pass_load_ops.lock().is_ok_and(|p|
+            p_attachments.is_null() || !dev.render_passes.lock().is_ok_and(|p|
                 p.contains_key(&ash::vk::Handle::as_raw(info.render_pass))) {return VK_ERROR_INITIALIZATION_FAILED;}
         let img = dev.image_views.lock().ok().and_then(|v| v.get(&*p_attachments).map(|iv| iv.image));
         if !dev.images.lock().is_ok_and(|m| img.and_then(|id| m.get(&id)).is_some_and(|i|
@@ -7676,51 +8133,176 @@ pub unsafe extern "C" fn vkDestroyFramebuffer(
 /// VkClearValue is a 16-byte union — first 4 bytes are r as f32,
 /// next 4 g, next 4 b, next 4 a. We read all four as f32 and
 /// quantize to u8 for the FrameOp body.
-#[no_mangle]
-pub unsafe extern "C" fn vkCmdBeginRenderPass(
-    command_buffer:    VkCommandBuffer,
-    p_render_pass_begin: *const c_void,
-    _contents:         u32, /* VkSubpassContents */
-) {
-    let Some(cb) = cmdbuf_recording(command_buffer) else { return };
-    if p_render_pass_begin.is_null() || cb.device.is_null() { return; }
-    cb.in_render_pass = true;
-    cb.last_emitted_push_constants = None;
-    let dev = &*(cb.device as *const AtriumDevice);
-    let b = p_render_pass_begin as *const u8;
-    let render_pass = std::ptr::read_unaligned(b.add(16) as *const u64);
-    let framebuffer = std::ptr::read_unaligned(b.add(24) as *const u64);
-    let clear_count = std::ptr::read_unaligned(b.add(48) as *const u32);
-    let p_clears    = std::ptr::read_unaligned(b.add(56) as *const *const u8);
-    // PRESERVE the framebuffer (damage / dirty-rect rendering) when
-    // the colour attachment's loadOp is LOAD (0).  CLEAR (1) and
-    // DONT_CARE (2) take the clear path.
-    let preserve = dev.render_pass_load_ops.lock().ok()
-        .and_then(|m| m.get(&render_pass).copied())
-        .map(|op| op == 0)
-        .unwrap_or(false);
+fn emit_begin_rp_ops(
+    frame: &mut aqueduct_gpu::frame::FrameBuilder,
+    primary_color_id: u32,
+    extra_color_ids: &[u32],
+    depth_att: Option<(u32, f32)>,
+    clear_rgba8: [u8; 4],
+    preserve: bool,
+    depth_only_area: Option<(i32, i32, u32, u32)>,
+) -> Result<(), aqueduct_gpu::frame::FrameDecodeError> {
+    let flags: u32 = if preserve { 0x1 } else { 0 };
+    if primary_color_id == 0 {
+        if let Some((area_x, area_y, area_w, area_h)) = depth_only_area {
+            let mut ext = [0u8; 44];
+            ext[4..8].copy_from_slice(&clear_rgba8);
+            ext[8..12].copy_from_slice(&flags.to_le_bytes());
+            ext[28..32].copy_from_slice(&(area_x as u32).to_le_bytes());
+            ext[32..36].copy_from_slice(&(area_y as u32).to_le_bytes());
+            ext[36..40].copy_from_slice(&area_w.to_le_bytes());
+            ext[40..44].copy_from_slice(&area_h.to_le_bytes());
+            frame.push(aqueduct_gpu::opcodes::FrameOp::BeginRenderPass, &ext)?;
+        } else {
+            let mut body = [0u8; 12];
+            body[4..8].copy_from_slice(&clear_rgba8);
+            body[8..12].copy_from_slice(&flags.to_le_bytes());
+            frame.push(aqueduct_gpu::opcodes::FrameOp::BeginRenderPass, &body)?;
+        }
+    } else {
+        let mut body = [0u8; 12];
+        body[0..4].copy_from_slice(&primary_color_id.to_le_bytes());
+        body[4..8].copy_from_slice(&clear_rgba8);
+        body[8..12].copy_from_slice(&flags.to_le_bytes());
+        frame.push(aqueduct_gpu::opcodes::FrameOp::BeginRenderPass, &body)?;
+    }
+    if !extra_color_ids.is_empty() {
+        let mut mrt_body = Vec::with_capacity(4 + extra_color_ids.len() * 4);
+        mrt_body.extend_from_slice(&(extra_color_ids.len() as u32).to_le_bytes());
+        for &id in extra_color_ids {
+            mrt_body.extend_from_slice(&id.to_le_bytes());
+        }
+        frame.push(
+            aqueduct_gpu::opcodes::FrameOp::BindColorAttachments,
+            &mrt_body,
+        )?;
+    }
+    if let Some((did, depth_clear)) = depth_att {
+        frame.push_bind_depth_attachment(aqueduct_gpu::frame::BindDepthAttachmentCmd {
+            image_id: did,
+            clear_value: depth_clear,
+        })?;
+    }
+    Ok(())
+}
 
-    // Resolve framebuffer → attachments + walk for color +
-    // (optional) depth image_ids.  Convention: attachments[0]
-    // is the colour target, attachments[1] (if present) is
-    // the depth target.  Real Vulkan apps put them in this
-    // order in the renderpass + framebuffer attachment lists.
-    let attachments = dev.framebuffers.lock().ok()
-        .and_then(|f| f.get(&framebuffer).map(|fb| fb.attachments.clone()))
-        .unwrap_or_default();
-    let resolve_image_id = |view: u64| -> Option<aqueduct_gpu::ids::ResourceId> {
-        let img = dev.image_views.lock().ok()
-            .and_then(|v| v.get(&view).map(|iv| iv.image))?;
-        dev.images.lock().ok()
-            .and_then(|m| m.get(&img).and_then(|x| x.image_id))
+const MULTIVIEW_REPLAY_MAX_BYTES: usize = ATRIUM_CMDBUF_INITIAL_CAPACITY as usize;
+
+fn validate_view_multiview_layers(dev: &AtriumDevice, view: u64, needed_views: u32) -> bool {
+    if view == 0 || needed_views == 0 {
+        return false;
+    }
+    let Ok(views) = dev.image_views.lock() else {
+        return false;
     };
-    // Resolve a view to (image_id, is_depth_format).  MRT:
-    // partition the framebuffer attachments into colour
-    // (non-depth formats) and depth (VkFormat 124..=130) so
-    // multiple colour attachments are bound as MRT targets
-    // rather than mis-assumed as colour[0] + depth[1].
-    let resolve_full = |view: u64| -> Option<(u64, aqueduct_gpu::ids::ResourceId, bool, bool)> {
-        let img = dev.image_views.lock().ok()
+    let Some(iv) = views.get(&view).copied() else {
+        return false;
+    };
+    let Ok(images) = dev.images.lock() else {
+        return false;
+    };
+    let Some(img) = images.get(&iv.image).copied() else {
+        return false;
+    };
+    iv.layer_count >= needed_views
+        && img.array_layers >= needed_views
+        && iv
+            .base_array_layer
+            .checked_add(needed_views)
+            .is_some_and(|e| e <= img.array_layers)
+}
+
+fn replay_multiview_capture(
+    cb: &mut AtriumCommandBuffer,
+    cap: ActiveMultiviewCapture,
+) {
+    let captured = std::mem::replace(&mut cb.frame, cap.saved_outer_frame);
+    let captured_bytes = captured.as_bytes();
+    let view_count = (cap.view_mask & 0x3F).count_ones() as usize;
+    let est_total = cb
+        .frame
+        .len()
+        .saturating_add(view_count.saturating_mul(captured_bytes.len().saturating_add(128)));
+    if est_total > MULTIVIEW_REPLAY_MAX_BYTES {
+        cb.recording_error = true;
+        return;
+    }
+    let rollback = cb.frame.clone();
+    for v in 0..MAX_MULTIVIEW_VIEW_COUNT {
+        if (cap.view_mask & (1u32 << v)) == 0 {
+            continue;
+        }
+        if emit_begin_rp_ops(
+            &mut cb.frame,
+            cap.primary_color_id,
+            &cap.extra_color_ids,
+            cap.depth_att,
+            cap.clear_rgba8,
+            cap.preserve,
+            cap.depth_only_area,
+        )
+        .is_err()
+            || cb.frame.push_set_view_index(v).is_err()
+        {
+            cb.frame = rollback;
+            cb.recording_error = true;
+            return;
+        }
+        let mut decoder = aqueduct_gpu::frame::FrameDecoder::new(captured_bytes);
+        loop {
+            match decoder.next() {
+                Ok(Some((op, body))) => {
+                    if cb.frame.push(op, body).is_err() {
+                        cb.frame = rollback;
+                        cb.recording_error = true;
+                        return;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    cb.frame = rollback;
+                    cb.recording_error = true;
+                    return;
+                }
+            }
+        }
+        if cb
+            .frame
+            .push(aqueduct_gpu::opcodes::FrameOp::EndRenderPass, &[])
+            .is_err()
+        {
+            cb.frame = rollback;
+            cb.recording_error = true;
+            return;
+        }
+    }
+}
+
+fn end_current_subpass(cb: &mut AtriumCommandBuffer) {
+    if let Some(cap) = cb.multiview_capture.take() {
+        replay_multiview_capture(cb, cap);
+    } else if cb
+        .frame
+        .push(aqueduct_gpu::opcodes::FrameOp::EndRenderPass, &[])
+        .is_err()
+    {
+        cb.recording_error = true;
+    }
+}
+
+fn begin_rp_subpass(
+    cb: &mut AtriumCommandBuffer,
+    dev: &AtriumDevice,
+    subpass_idx: usize,
+) -> bool {
+    let Some(state) = cb.active_render_pass.as_mut() else {
+        return true;
+    };
+    let resolve_view = |view: u64| -> Option<(u64, aqueduct_gpu::ids::ResourceId, bool, bool)> {
+        let img = dev
+            .image_views
+            .lock()
+            .ok()
             .and_then(|v| v.get(&view).map(|iv| iv.image))?;
         let images = dev.images.lock().ok()?;
         let entry = images.get(&img)?;
@@ -7729,119 +8311,387 @@ pub unsafe extern "C" fn vkCmdBeginRenderPass(
         let is_srgb = matches!(entry.format, 43 | 50);
         Some((img, id, is_depth, is_srgb))
     };
-    let mut color_ids: Vec<aqueduct_gpu::ids::ResourceId> = Vec::new();
+
+    let mut color_ids: Vec<u32> = Vec::new();
     let mut color_srgb = false;
-    let mut depth_image_id: Option<aqueduct_gpu::ids::ResourceId> = None;
-    for &view in &attachments {
-        if let Ok(views) = dev.image_views.lock() {
-            if let Some(iv) = views.get(&view) {
-                if iv.image != 0 {
-                    residency::push_unique_bounded(&mut cb.referenced_images, iv.image);
+    let mut first_color_att_idx: Option<usize> = None;
+    let mut depth_att: Option<(u32, f32)> = None;
+    let mut view_mask: u32 = 0;
+
+    if let Some(sp) = state.rp.subpasses.get(subpass_idx) {
+        view_mask = sp.view_mask;
+        if view_mask != 0 {
+            let caps = unsafe { device_extended_caps(cb.device.cast()) };
+            if !caps.multiview_subpass || (view_mask & !0x3F) != 0 {
+                cb.recording_error = true;
+                return false;
+            }
+            let needed_views = 32 - view_mask.leading_zeros();
+            for &att_idx in &sp.color_attachments {
+                if att_idx == VK_ATTACHMENT_UNUSED {
+                    continue;
+                }
+                let Some(&view) = state.fb_attachments.get(att_idx as usize) else {
+                    cb.recording_error = true;
+                    return false;
+                };
+                if !validate_view_multiview_layers(dev, view, needed_views) {
+                    cb.recording_error = true;
+                    return false;
+                }
+            }
+            if let Some(d_idx) = sp.depth_attachment {
+                if d_idx != VK_ATTACHMENT_UNUSED {
+                    let Some(&view) = state.fb_attachments.get(d_idx as usize) else {
+                        cb.recording_error = true;
+                        return false;
+                    };
+                    if !validate_view_multiview_layers(dev, view, needed_views) {
+                        cb.recording_error = true;
+                        return false;
+                    }
+                }
+            }
+            for &inp_idx in &sp.input_attachments {
+                if inp_idx == VK_ATTACHMENT_UNUSED {
+                    continue;
+                }
+                let Some(&view) = state.fb_attachments.get(inp_idx as usize) else {
+                    cb.recording_error = true;
+                    return false;
+                };
+                if !validate_view_multiview_layers(dev, view, needed_views) {
+                    cb.recording_error = true;
+                    return false;
                 }
             }
         }
-        match resolve_full(view) {
-            Some((_, id, true, _))  => { if depth_image_id.is_none() { depth_image_id = Some(id); } }
-            Some((_, id, false, srgb)) => {
-                if color_ids.is_empty() { color_srgb = srgb; }
+        for &att_idx in &sp.color_attachments {
+            if att_idx == VK_ATTACHMENT_UNUSED {
+                continue;
+            }
+            let a_usize = att_idx as usize;
+            if let Some(&view) = state.fb_attachments.get(a_usize) {
+                if let Some((img, id, _, srgb)) = resolve_view(view) {
+                    if img != 0 {
+                        residency::push_unique_bounded(&mut cb.referenced_images, img);
+                    }
+                    if first_color_att_idx.is_none() {
+                        first_color_att_idx = Some(a_usize);
+                        color_srgb = srgb;
+                    }
+                    color_ids.push(id.raw());
+                }
+            }
+        }
+        if let Some(d_idx) = sp.depth_attachment {
+            if d_idx != VK_ATTACHMENT_UNUSED {
+                let d_usize = d_idx as usize;
+                if let Some(&view) = state.fb_attachments.get(d_usize) {
+                    if let Some((img, id, _, _)) = resolve_view(view) {
+                        if img != 0 {
+                            residency::push_unique_bounded(&mut cb.referenced_images, img);
+                        }
+                        let mut depth_clear = 1.0f32;
+                        if let Some(cv) = state.clear_values.get(d_usize) {
+                            depth_clear = f32::from_le_bytes([cv[0], cv[1], cv[2], cv[3]]);
+                        }
+                        if d_usize < state.cleared_attachments.len()
+                            && !state.cleared_attachments[d_usize]
+                            && state
+                                .rp
+                                .attachments
+                                .get(d_usize)
+                                .is_some_and(|a| a.load_op != 0)
+                        {
+                            state.cleared_attachments[d_usize] = true;
+                        }
+                        depth_att = Some((id.raw(), depth_clear));
+                    }
+                }
+            }
+        }
+    } else {
+        for (idx, &view) in state.fb_attachments.iter().enumerate() {
+            if let Some((img, id, is_depth, srgb)) = resolve_view(view) {
+                if img != 0 {
+                    residency::push_unique_bounded(&mut cb.referenced_images, img);
+                }
+                if is_depth {
+                    if depth_att.is_none() {
+                        let depth_clear = state
+                            .clear_values
+                            .get(idx)
+                            .map(|cv| f32::from_le_bytes([cv[0], cv[1], cv[2], cv[3]]))
+                            .unwrap_or(1.0);
+                        depth_att = Some((id.raw(), depth_clear));
+                    }
+                } else {
+                    if first_color_att_idx.is_none() {
+                        first_color_att_idx = Some(idx);
+                        color_srgb = srgb;
+                    }
+                    color_ids.push(id.raw());
+                }
+            }
+        }
+    }
+
+    let preserve = if let Some(ci) = first_color_att_idx {
+        let already_cleared = state.cleared_attachments.get(ci).copied().unwrap_or(false);
+        let load_is_preserve = state
+            .rp
+            .attachments
+            .get(ci)
+            .is_some_and(|a| a.load_op == 0);
+        if already_cleared || load_is_preserve {
+            true
+        } else {
+            if ci < state.cleared_attachments.len() {
+                state.cleared_attachments[ci] = true;
+            }
+            false
+        }
+    } else {
+        false
+    };
+
+    let mut clear_rgba8 = [0u8, 0, 0, 255];
+    let clear_slot = first_color_att_idx.unwrap_or(0);
+    if let Some(cv) = state.clear_values.get(clear_slot) {
+        let r = f32::from_le_bytes([cv[0], cv[1], cv[2], cv[3]]);
+        let g = f32::from_le_bytes([cv[4], cv[5], cv[6], cv[7]]);
+        let b = f32::from_le_bytes([cv[8], cv[9], cv[10], cv[11]]);
+        let a = f32::from_le_bytes([cv[12], cv[13], cv[14], cv[15]]);
+        clear_rgba8 = encode_clear_rgba8(r, g, b, a, color_srgb);
+    }
+
+    let primary_color_id = color_ids.first().copied().unwrap_or(0);
+    let extra_color_ids = if color_ids.len() > 1 {
+        color_ids[1..].to_vec()
+    } else {
+        Vec::new()
+    };
+    let depth_only_area = if primary_color_id == 0
+        && state.area.0 >= 0
+        && state.area.1 >= 0
+        && state.area.2 > 0
+        && state.area.3 > 0
+    {
+        Some(state.area)
+    } else {
+        None
+    };
+
+    cb.last_emitted_push_constants = None;
+    if view_mask != 0 {
+        let saved_outer = std::mem::replace(
+            &mut cb.frame,
+            aqueduct_gpu::frame::FrameBuilder::new(ATRIUM_CMDBUF_INITIAL_CAPACITY),
+        );
+        cb.multiview_capture = Some(ActiveMultiviewCapture {
+            view_mask,
+            primary_color_id,
+            extra_color_ids,
+            depth_att,
+            clear_rgba8,
+            preserve,
+            depth_only_area,
+            saved_outer_frame: saved_outer,
+        });
+    } else if emit_begin_rp_ops(
+        &mut cb.frame,
+        primary_color_id,
+        &extra_color_ids,
+        depth_att,
+        clear_rgba8,
+        preserve,
+        depth_only_area,
+    )
+    .is_err()
+    {
+        cb.recording_error = true;
+        return false;
+    }
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vkCmdBeginRenderPass(
+    command_buffer:    VkCommandBuffer,
+    p_render_pass_begin: *const c_void,
+    _contents:         u32, /* VkSubpassContents */
+) {
+    let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    if p_render_pass_begin.is_null() || cb.device.is_null() { return; }
+    if cb.in_render_pass || cb.in_dynamic_rendering || cb.multiview_capture.is_some() {
+        cb.recording_error = true;
+        return;
+    }
+    cb.in_render_pass = true;
+    cb.last_emitted_push_constants = None;
+    let dev = &*(cb.device as *const AtriumDevice);
+    let b = p_render_pass_begin as *const u8;
+    let render_pass = std::ptr::read_unaligned(b.add(16) as *const u64);
+    let framebuffer = std::ptr::read_unaligned(b.add(24) as *const u64);
+    let area_x = std::ptr::read_unaligned(b.add(32) as *const i32);
+    let area_y = std::ptr::read_unaligned(b.add(36) as *const i32);
+    let area_w = std::ptr::read_unaligned(b.add(40) as *const u32);
+    let area_h = std::ptr::read_unaligned(b.add(44) as *const u32);
+    let clear_count = std::ptr::read_unaligned(b.add(48) as *const u32);
+    let p_clears    = std::ptr::read_unaligned(b.add(56) as *const *const u8);
+
+    let attachments = dev.framebuffers.lock().ok()
+        .and_then(|f| f.get(&framebuffer).map(|fb| fb.attachments.clone()))
+        .unwrap_or_default();
+
+    if legacy_checked_graphics(dev.instance) {
+        let rp_meta = dev.render_passes.lock().ok().and_then(|m| m.get(&render_pass).cloned());
+        let first_load_op = rp_meta
+            .as_ref()
+            .and_then(|rp| rp.attachments.first())
+            .map(|a| a.load_op);
+        let preserve = first_load_op == Some(0);
+        let resolve_image_id = |view: u64| -> Option<aqueduct_gpu::ids::ResourceId> {
+            let img = dev.image_views.lock().ok()
+                .and_then(|v| v.get(&view).map(|iv| iv.image))?;
+            dev.images.lock().ok()
+                .and_then(|m| m.get(&img).and_then(|x| x.image_id))
+        };
+        let resolve_full = |view: u64| -> Option<(u64, aqueduct_gpu::ids::ResourceId, bool, bool)> {
+            let img = dev.image_views.lock().ok()
+                .and_then(|v| v.get(&view).map(|iv| iv.image))?;
+            let images = dev.images.lock().ok()?;
+            let entry = images.get(&img)?;
+            let id = entry.image_id?;
+            let is_depth = (124..=130).contains(&entry.format);
+            let is_srgb = matches!(entry.format, 43 | 50);
+            Some((img, id, is_depth, is_srgb))
+        };
+        let mut color_ids: Vec<aqueduct_gpu::ids::ResourceId> = Vec::new();
+        let mut color_srgb = false;
+        let mut depth_image_id: Option<aqueduct_gpu::ids::ResourceId> = None;
+        for &view in &attachments {
+            if let Ok(views) = dev.image_views.lock() {
+                if let Some(iv) = views.get(&view) {
+                    if iv.image != 0 {
+                        residency::push_unique_bounded(&mut cb.referenced_images, iv.image);
+                    }
+                }
+            }
+            match resolve_full(view) {
+                Some((_, id, true, _))  => { if depth_image_id.is_none() { depth_image_id = Some(id); } }
+                Some((_, id, false, srgb)) => {
+                    if color_ids.is_empty() { color_srgb = srgb; }
+                    color_ids.push(id);
+                }
+                None => {}
+            }
+        }
+        if color_ids.is_empty() {
+            if let Some(id) = attachments.first().copied().and_then(resolve_image_id) {
                 color_ids.push(id);
             }
-            None => {}
+            if depth_image_id.is_none() {
+                depth_image_id = attachments.get(1).copied().and_then(resolve_image_id);
+            }
         }
-    }
-    // Fallback for the legacy heuristic when format lookup
-    // fails (keeps single-colour passes working even if the
-    // image table is momentarily unavailable).
-    if color_ids.is_empty() {
-        if let Some(id) = attachments.first().copied().and_then(resolve_image_id) {
-            color_ids.push(id);
+        let color_image_id = color_ids.first().copied();
+        let mut clear_rgba8 = [0u8, 0, 0, 255];
+        let mut depth_clear: f32 = 1.0;
+        if clear_count > 0 && !p_clears.is_null() {
+            let r = std::ptr::read_unaligned(p_clears as *const f32);
+            let g = std::ptr::read_unaligned(p_clears.add(4) as *const f32);
+            let bl = std::ptr::read_unaligned(p_clears.add(8) as *const f32);
+            let a = std::ptr::read_unaligned(p_clears.add(12) as *const f32);
+            clear_rgba8 = encode_clear_rgba8(r, g, bl, a, color_srgb);
+            if clear_count > 1 {
+                depth_clear = std::ptr::read_unaligned(p_clears.add(16) as *const f32);
+            }
         }
-        if depth_image_id.is_none() {
-            depth_image_id = attachments.get(1).copied().and_then(resolve_image_id);
-        }
-    }
-    let color_image_id = color_ids.first().copied();
-
-    // Clear color: read 4 f32, quantize to RGBA8 (sRGB-encoding RGB when
-    // attachment 0 uses an sRGB format such as R8G8B8A8_SRGB / B8G8R8A8_SRGB).
-    // Clear values are laid out per attachment in the same order:
-    // pClearValues[0] is the colour clear, pClearValues[1] is
-    // the depth clear (VkClearValue.depthStencil.depth at
-    // offset 0 of the 16-byte union).
-    let mut clear_rgba8 = [0u8, 0, 0, 255];
-    let mut depth_clear: f32 = 1.0;
-    if clear_count > 0 && !p_clears.is_null() {
-        let r = std::ptr::read_unaligned(p_clears as *const f32);
-        let g = std::ptr::read_unaligned(p_clears.add(4) as *const f32);
-        let bl = std::ptr::read_unaligned(p_clears.add(8) as *const f32);
-        let a = std::ptr::read_unaligned(p_clears.add(12) as *const f32);
-        clear_rgba8 = encode_clear_rgba8(r, g, bl, a, color_srgb);
-        if clear_count > 1 {
-            depth_clear = std::ptr::read_unaligned(p_clears.add(16) as *const f32);
-        }
-    }
-
-    // BeginRenderPass body: 12 bytes (target_image_id u32 +
-    // clear_color_rgba8 [u8;4] + flags u32).  flags bit0 =
-    // BEGIN_RP_FLAG_NO_CLEAR: set when loadOp == LOAD so the daemon
-    // PRESERVES the prior framebuffer (damage / dirty-rect path).
-    let mut body = [0u8; 12];
-    let tid = color_image_id.map(|i| i.raw()).unwrap_or(0);
-    body[ 0.. 4].copy_from_slice(&tid.to_le_bytes());
-    body[ 4.. 8].copy_from_slice(&clear_rgba8);
-    let flags: u32 = if preserve { 0x1 } else { 0 };
-    body[ 8..12].copy_from_slice(&flags.to_le_bytes());
-    if legacy_checked_graphics(dev.instance) {
+        let mut body = [0u8; 12];
+        let tid = color_image_id.map(|i| i.raw()).unwrap_or(0);
+        body[0..4].copy_from_slice(&tid.to_le_bytes());
+        body[4..8].copy_from_slice(&clear_rgba8);
+        let flags: u32 = if preserve { 0x1 } else { 0 };
+        body[8..12].copy_from_slice(&flags.to_le_bytes());
         let info = &*p_render_pass_begin.cast::<ash::vk::RenderPassBeginInfo>();
         let mut extended = body.to_vec();
-        if info.p_next.is_null() && _contents == 0 && clear_count == 1 && !p_clears.is_null() &&
-            dev.render_pass_load_ops.lock().is_ok_and(|m| m.get(&render_pass) == Some(&1)) &&
-            attachments.len() == 1 && color_ids.len() == 1 {
-            for i in 0..4 {extended.extend_from_slice(&std::ptr::read_unaligned(p_clears.cast::<u32>().add(i)).to_le_bytes());}
+        if info.p_next.is_null() && _contents == 0 && clear_count == 1 && !p_clears.is_null()
+            && first_load_op == Some(1)
+            && attachments.len() == 1 && color_ids.len() == 1
+        {
+            for i in 0..4 {
+                extended.extend_from_slice(&std::ptr::read_unaligned(p_clears.cast::<u32>().add(i)).to_le_bytes());
+            }
             extended.extend_from_slice(&info.render_area.offset.x.to_le_bytes());
             extended.extend_from_slice(&info.render_area.offset.y.to_le_bytes());
             extended.extend_from_slice(&info.render_area.extent.width.to_le_bytes());
             extended.extend_from_slice(&info.render_area.extent.height.to_le_bytes());
         }
         let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::BeginRenderPass, &extended);
-    } else {
-        let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::BeginRenderPass, &body);
-    }
-
-    // MRT: bind colour attachments 1..N (attachment 0 is the
-    // BeginRenderPass primary target above).  Body: count u32
-    // + count × image_id u32.
-    if color_ids.len() > 1 {
-        let extra = &color_ids[1..];
-        let mut mrt_body = Vec::with_capacity(4 + extra.len() * 4);
-        mrt_body.extend_from_slice(&(extra.len() as u32).to_le_bytes());
-        for id in extra {
-            mrt_body.extend_from_slice(&id.raw().to_le_bytes());
+        if color_ids.len() > 1 {
+            let extra = &color_ids[1..];
+            let mut mrt_body = Vec::with_capacity(4 + extra.len() * 4);
+            mrt_body.extend_from_slice(&(extra.len() as u32).to_le_bytes());
+            for id in extra {
+                mrt_body.extend_from_slice(&id.raw().to_le_bytes());
+            }
+            let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::BindColorAttachments, &mrt_body);
         }
-        let _ = cb.frame.push(
-            aqueduct_gpu::opcodes::FrameOp::BindColorAttachments, &mrt_body);
+        if let Some(did) = depth_image_id {
+            let _ = cb.frame.push_bind_depth_attachment(
+                aqueduct_gpu::frame::BindDepthAttachmentCmd {
+                    image_id: did.raw(),
+                    clear_value: depth_clear,
+                },
+            );
+        }
+        return;
     }
 
-    // Optional follow-up: depth attachment.  Tier-1 ignores
-    // this op; tier-2 wires it into the persistent depth-
-    // image storage for the duration of this render pass.
-    if let Some(did) = depth_image_id {
-        let _ = cb.frame.push_bind_depth_attachment(
-            aqueduct_gpu::frame::BindDepthAttachmentCmd {
-                image_id: did.raw(),
-                clear_value: depth_clear,
-            });
+    let rp = dev
+        .render_passes
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&render_pass).cloned())
+        .unwrap_or_default();
+    let bounded_clears = (clear_count as usize).min(MAX_RP_ATTACHMENTS);
+    let mut clear_values = Vec::with_capacity(bounded_clears);
+    if !p_clears.is_null() {
+        for idx in 0..bounded_clears {
+            let mut raw16 = [0u8; 16];
+            std::ptr::copy_nonoverlapping(p_clears.add(idx * 16), raw16.as_mut_ptr(), 16);
+            clear_values.push(raw16);
+        }
+    }
+    let cleared_len = rp.attachments.len().max(attachments.len());
+    cb.active_render_pass = Some(ActiveRenderPassState {
+        rp,
+        fb_attachments: attachments,
+        clear_values,
+        cleared_attachments: vec![false; cleared_len],
+        subpass_index: 0,
+        area: (area_x, area_y, area_w, area_h),
+    });
+    if !begin_rp_subpass(cb, dev, 0) {
+        cb.in_render_pass = false;
+        cb.active_render_pass = None;
     }
 }
 
-/// `vkCmdEndRenderPass` — push `EndRenderPass`.
+/// `vkCmdEndRenderPass` — close the current subpass (replaying multiview if active).
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdEndRenderPass(
     command_buffer: VkCommandBuffer,
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    if !cb.in_render_pass {
+        return;
+    }
+    end_current_subpass(cb);
     cb.in_render_pass = false;
-    let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::EndRenderPass, &[]);
+    cb.active_render_pass = None;
 }
 
 /// `vkCmdBeginRendering` — Vulkan 1.3 dynamic-rendering entry.
@@ -7877,6 +8727,10 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
     // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
     if p_rendering_info.is_null() || cb.device.is_null() { return; }
+    if cb.in_render_pass || cb.in_dynamic_rendering || cb.multiview_capture.is_some() {
+        cb.recording_error = true;
+        return;
+    }
     // SAFETY: `cb.device` is non-null and borrows the owning live AtriumDevice.
     let caps = unsafe { device_extended_caps(cb.device.cast()) };
     // Allow SoftwareBackend / Tier2Backend (which predate CAPS_FULL_GRAPHICS and lower
@@ -7906,6 +8760,16 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
     let area_w = unsafe { std::ptr::read_unaligned(info.add(28) as *const u32) };
     let area_h = unsafe { std::ptr::read_unaligned(info.add(32) as *const u32) };
     let layer_count = unsafe { std::ptr::read_unaligned(info.add(36) as *const u32) };
+    let view_mask = unsafe { std::ptr::read_unaligned(info.add(40) as *const u32) };
+    if view_mask != 0 && (!caps.multiview_subpass || (view_mask & !0x3F) != 0) {
+        cb.recording_error = true;
+        return;
+    }
+    let needed_views = if view_mask != 0 {
+        32 - view_mask.leading_zeros()
+    } else {
+        0
+    };
     let color_count = unsafe { std::ptr::read_unaligned(info.add(44) as *const u32) };
     if color_count > residency::MAX_COLOR_ATTACHMENTS {
         return;
@@ -7953,6 +8817,10 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
         let view = unsafe { std::ptr::read_unaligned(att.add(16) as *const u64) };
         let (img_handle, image_id, _view_id, is_srgb) = resolve_view_to_image(view);
         if view != 0 && img_handle.is_none() {
+            return;
+        }
+        if view != 0 && needed_views > 0 && !validate_view_multiview_layers(dev, view, needed_views) {
+            cb.recording_error = true;
             return;
         }
         if let Some(ih) = img_handle.filter(|&h| h != 0) {
@@ -8013,6 +8881,10 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
         if view != 0 && img_handle.is_none() {
             return;
         }
+        if view != 0 && needed_views > 0 && !validate_view_multiview_layers(dev, view, needed_views) {
+            cb.recording_error = true;
+            return;
+        }
         if let Some(ih) = img_handle.filter(|&h| h != 0) {
             tracked_imgs.push(ih);
             depth_img_handle = Some(ih);
@@ -8028,6 +8900,10 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
         let view = unsafe { std::ptr::read_unaligned(p_stencil.add(16) as *const u64) };
         let (img_handle, image_id, _, _) = resolve_view_to_image(view);
         if view != 0 && img_handle.is_none() {
+            return;
+        }
+        if view != 0 && needed_views > 0 && !validate_view_multiview_layers(dev, view, needed_views) {
+            cb.recording_error = true;
             return;
         }
         if let Some(ih) = img_handle.filter(|&h| h != 0) {
@@ -8055,56 +8931,52 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
     }
 
     let tid = color_slots.first().map(|i| i.raw()).unwrap_or(0);
-    if tid == 0 {
-        if area_x < 0 || area_y < 0 || area_w == 0 || area_h == 0 {
-            return;
-        }
-        let flags: u32 = if preserve { 0x1 } else { 0 };
-        let mut ext = [0u8; 44];
-        ext[ 0.. 4].copy_from_slice(&tid.to_le_bytes());
-        ext[ 4.. 8].copy_from_slice(&clear_rgba8);
-        ext[ 8..12].copy_from_slice(&flags.to_le_bytes());
-        // [12..28] stay 0 (f32 clear color = [0.0; 4] for depth-only pass).
-        ext[28..32].copy_from_slice(&(area_x as u32).to_le_bytes());
-        ext[32..36].copy_from_slice(&(area_y as u32).to_le_bytes());
-        ext[36..40].copy_from_slice(&area_w.to_le_bytes());
-        ext[40..44].copy_from_slice(&area_h.to_le_bytes());
-        let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::BeginRenderPass, &ext);
+    if tid == 0 && (area_x < 0 || area_y < 0 || area_w == 0 || area_h == 0) {
+        return;
+    }
+    let extra_color_ids: Vec<u32> = if color_slots.len() > 1 {
+        color_slots[1..].iter().map(|id| id.raw()).collect()
     } else {
-        let mut body = [0u8; 12];
-        body[ 0.. 4].copy_from_slice(&tid.to_le_bytes());
-        body[ 4.. 8].copy_from_slice(&clear_rgba8);
-        let flags: u32 = if preserve { 0x1 } else { 0 };
-        body[ 8..12].copy_from_slice(&flags.to_le_bytes());
-        let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::BeginRenderPass, &body);
-    }
+        Vec::new()
+    };
+    let depth_att_pair = depth_bind.map(|(did, dc)| (did.raw(), dc));
+    let depth_only_area = (tid == 0).then_some((area_x, area_y, area_w, area_h));
+
     cb.in_dynamic_rendering = true;
-
-    if color_slots.len() > 1 {
-        let extra = &color_slots[1..];
-        let mut mrt_body = Vec::with_capacity(4 + extra.len() * 4);
-        mrt_body.extend_from_slice(&(extra.len() as u32).to_le_bytes());
-        for id in extra {
-            mrt_body.extend_from_slice(&id.raw().to_le_bytes());
-        }
-        let _ = cb.frame.push(
-            aqueduct_gpu::opcodes::FrameOp::BindColorAttachments,
-            &mrt_body,
+    if view_mask != 0 {
+        let saved_outer = std::mem::replace(
+            &mut cb.frame,
+            aqueduct_gpu::frame::FrameBuilder::new(ATRIUM_CMDBUF_INITIAL_CAPACITY),
         );
-    }
-
-    if let Some((did, depth_clear)) = depth_bind {
-        let _ = cb.frame.push_bind_depth_attachment(
-            aqueduct_gpu::frame::BindDepthAttachmentCmd {
-                image_id: did.raw(),
-                clear_value: depth_clear,
-            },
-        );
+        cb.multiview_capture = Some(ActiveMultiviewCapture {
+            view_mask,
+            primary_color_id: tid,
+            extra_color_ids,
+            depth_att: depth_att_pair,
+            clear_rgba8,
+            preserve,
+            depth_only_area,
+            saved_outer_frame: saved_outer,
+        });
+    } else if emit_begin_rp_ops(
+        &mut cb.frame,
+        tid,
+        &extra_color_ids,
+        depth_att_pair,
+        clear_rgba8,
+        preserve,
+        depth_only_area,
+    )
+    .is_err()
+    {
+        cb.in_dynamic_rendering = false;
+        cb.recording_error = true;
+        return;
     }
 }
 
 /// `vkCmdEndRendering` — 1.3 dynamic-rendering counterpart to
-/// vkCmdEndRenderPass. Emits the same EndRenderPass FrameOp.
+/// vkCmdEndRenderPass. Emits `EndRenderPass` (or replays multiview passes).
 ///
 /// # Safety
 ///
@@ -8128,14 +9000,25 @@ pub unsafe extern "C" fn vkCmdEndRendering(
         return;
     }
     cb.in_dynamic_rendering = false;
-    let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::EndRenderPass, &[]);
+    end_current_subpass(cb);
+    if cb.recording_error {
+        cb.pending_resolves.clear();
+        return;
+    }
     let pending_resolves = std::mem::take(&mut cb.pending_resolves);
     for (src_id, dst_id, region) in pending_resolves {
-        let _ = cb.frame.push_resolve_image(&aqueduct_gpu::frame::ResolveImageCmd {
-            src_image_id: src_id.raw(),
-            dst_image_id: dst_id.raw(),
-            regions: vec![region],
-        });
+        if cb
+            .frame
+            .push_resolve_image(&aqueduct_gpu::frame::ResolveImageCmd {
+                src_image_id: src_id.raw(),
+                dst_image_id: dst_id.raw(),
+                regions: vec![region],
+            })
+            .is_err()
+        {
+            cb.recording_error = true;
+            return;
+        }
     }
 }
 
@@ -8770,7 +9653,7 @@ unsafe fn resolve_descriptor_writes(
         if raw_count > 0 && matches!(ty, 6..=9) && p_buffer_info.is_null() {
             return Err(());
         }
-        if raw_count > 0 && matches!(ty, 0..=3) && p_image_info.is_null() {
+        if raw_count > 0 && matches!(ty, 0..=3 | 10) && p_image_info.is_null() {
             return Err(());
         }
         if raw_count > 0
@@ -8787,7 +9670,7 @@ unsafe fn resolve_descriptor_writes(
             }
             let elem_ptr = match ty {
                 6..=9 => unsafe { p_buffer_info.add(24 * j as usize) },
-                0..=3 => unsafe { p_image_info.add(24 * j as usize) },
+                0..=3 | 10 => unsafe { p_image_info.add(24 * j as usize) },
                 t if t == aqueduct_gpu::DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
                     unsafe { (p_as_handles.add(j as usize)) as *const u8 }
                 }
@@ -8852,8 +9735,8 @@ unsafe fn resolve_single_descriptor_element(
             write.buffer_handle = buf;
         }
         // 0 = SAMPLER, 1 = COMBINED_IMAGE_SAMPLER,
-        // 2 = SAMPLED_IMAGE, 3 = STORAGE_IMAGE.
-        0 | 1 | 2 | 3 => {
+        // 2 = SAMPLED_IMAGE, 3 = STORAGE_IMAGE, 10 = INPUT_ATTACHMENT.
+        0 | 1 | 2 | 3 | 10 => {
             let sampler = unsafe { std::ptr::read_unaligned(elem_ptr as *const u64) };
             let image_view = unsafe { std::ptr::read_unaligned(elem_ptr.add(8) as *const u64) };
             let sid = if matches!(ty, 0 | 1) {
@@ -8864,7 +9747,7 @@ unsafe fn resolve_single_descriptor_element(
             } else {
                 0
             };
-            let (img, iid) = if matches!(ty, 1 | 2 | 3) {
+            let (img, iid) = if matches!(ty, 1 | 2 | 3 | 10) {
                 let iv = image_views.and_then(|v| v.get(&image_view).copied());
                 let img = iv.map(|x| x.image).unwrap_or(0);
                 let raw_img_id = images
@@ -8912,7 +9795,7 @@ unsafe fn resolve_template_writes(
     let mut out = Vec::new();
     for e in &tmpl.entries {
         let elem_bytes = match e.descriptor_type {
-            6..=9 | 0..=3 => 24usize,
+            6..=9 | 0..=3 | 10 => 24usize,
             t if t == aqueduct_gpu::DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => 8usize,
             _ => 0usize,
         };
@@ -9941,9 +10824,42 @@ pub unsafe extern "C" fn vkCmdUpdateBuffer(
 /// as if the subpasses are merged.
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdNextSubpass(
-    _command_buffer: VkCommandBuffer,
-    _contents:       u32,
-) {}
+    command_buffer: VkCommandBuffer,
+    _contents:      u32,
+) {
+    let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    if !cb.in_render_pass || cb.device.is_null() {
+        return;
+    }
+    let next_idx = match cb.active_render_pass.as_ref() {
+        Some(state) if state.subpass_index + 1 < state.rp.subpasses.len() => state.subpass_index + 1,
+        _ => return,
+    };
+    end_current_subpass(cb);
+    if cb.recording_error {
+        cb.in_render_pass = false;
+        cb.active_render_pass = None;
+        return;
+    }
+    if cb
+        .frame
+        .push(aqueduct_gpu::opcodes::FrameOp::PipelineBarrier, &[0u8; 12])
+        .is_err()
+    {
+        cb.recording_error = true;
+        cb.in_render_pass = false;
+        cb.active_render_pass = None;
+        return;
+    }
+    if let Some(state) = cb.active_render_pass.as_mut() {
+        state.subpass_index = next_idx;
+    }
+    let dev = &*(cb.device as *const AtriumDevice);
+    if !begin_rp_subpass(cb, dev, next_idx) {
+        cb.in_render_pass = false;
+        cb.active_render_pass = None;
+    }
+}
 
 /// `vkCmdDrawIndirect` — push `DrawIndirect`. Body:
 /// buffer_id u32 + _pad u32 + offset u64 + draw_count u32 + stride u32
@@ -11035,6 +11951,9 @@ pub unsafe extern "C" fn vkCreateEvent(
     let h = dev
         .next_event_id
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if h == 0 || u32::try_from(h).is_err() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     if let Ok(mut e) = dev.events.lock() {
         e.insert(h, false);
     } else {
@@ -11089,59 +12008,357 @@ pub unsafe extern "C" fn vkGetEventStatus(device: VkDevice, event: u64) -> VkRes
     }
 }
 
+const MAX_EVENT_BARRIERS: u32 = 64;
+
+fn validate_event_handle(dev: &AtriumDevice, event: u64) -> Option<u32> {
+    if event == 0 {
+        return None;
+    }
+    let ev_u32 = u32::try_from(event).ok()?;
+    let events = dev.events.lock().ok()?;
+    events.contains_key(&event).then_some(ev_u32)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdSetEvent(
-    _command_buffer: VkCommandBuffer, _event: u64, _stage_mask: u32,
-) {}
+    command_buffer: VkCommandBuffer,
+    event:          u64,
+    stage_mask:     u32,
+) {
+    let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    if cb.device.is_null() {
+        return;
+    }
+    let caps = unsafe { device_extended_caps(cb.device.cast()) };
+    if !caps.multiview_subpass {
+        return;
+    }
+    if cb.in_render_pass || cb.in_dynamic_rendering {
+        cb.recording_error = true;
+        return;
+    }
+    let dev = &*(cb.device as *const AtriumDevice);
+    let Some(event_id) = validate_event_handle(dev, event) else {
+        cb.recording_error = true;
+        return;
+    };
+    if cb.pending_event_updates.len() >= residency::MAX_CB_TRACKED_RESOURCES {
+        cb.recording_error = true;
+        return;
+    }
+    if cb
+        .frame
+        .push_set_event(aqueduct_gpu::frame::SetEventCmd {
+            event_id,
+            stage_mask: u64::from(stage_mask),
+        })
+        .is_err()
+    {
+        cb.recording_error = true;
+        return;
+    }
+    cb.pending_event_updates.push((event, true));
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdResetEvent(
-    _command_buffer: VkCommandBuffer, _event: u64, _stage_mask: u32,
-) {}
+    command_buffer: VkCommandBuffer,
+    event:          u64,
+    stage_mask:     u32,
+) {
+    let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    if cb.device.is_null() {
+        return;
+    }
+    let caps = unsafe { device_extended_caps(cb.device.cast()) };
+    if !caps.multiview_subpass {
+        return;
+    }
+    if cb.in_render_pass || cb.in_dynamic_rendering {
+        cb.recording_error = true;
+        return;
+    }
+    let dev = &*(cb.device as *const AtriumDevice);
+    let Some(event_id) = validate_event_handle(dev, event) else {
+        cb.recording_error = true;
+        return;
+    };
+    if cb.pending_event_updates.len() >= residency::MAX_CB_TRACKED_RESOURCES {
+        cb.recording_error = true;
+        return;
+    }
+    if cb
+        .frame
+        .push_reset_event(aqueduct_gpu::frame::ResetEventCmd {
+            event_id,
+            stage_mask: u64::from(stage_mask),
+        })
+        .is_err()
+    {
+        cb.recording_error = true;
+        return;
+    }
+    cb.pending_event_updates.push((event, false));
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdWaitEvents(
-    _command_buffer:           VkCommandBuffer,
-    _event_count:              u32,
-    _p_events:                 *const u64,
-    _src_stage_mask:           u32,
-    _dst_stage_mask:           u32,
-    _memory_barrier_count:     u32,
-    _p_memory_barriers:        *const c_void,
-    _buffer_barrier_count:     u32,
-    _p_buffer_memory_barriers: *const c_void,
-    _image_barrier_count:      u32,
-    _p_image_memory_barriers:  *const c_void,
-) {}
+    command_buffer:            VkCommandBuffer,
+    event_count:               u32,
+    p_events:                  *const u64,
+    src_stage_mask:            u32,
+    dst_stage_mask:            u32,
+    memory_barrier_count:      u32,
+    p_memory_barriers:         *const c_void,
+    buffer_barrier_count:      u32,
+    p_buffer_memory_barriers:  *const c_void,
+    image_barrier_count:       u32,
+    p_image_memory_barriers:   *const c_void,
+) {
+    let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    if cb.device.is_null() {
+        return;
+    }
+    let caps = unsafe { device_extended_caps(cb.device.cast()) };
+    if !caps.multiview_subpass {
+        return;
+    }
+    if p_events.is_null()
+        || event_count == 0
+        || event_count as usize > aqueduct_gpu::frame::MAX_WAIT_EVENTS
+        || memory_barrier_count > MAX_EVENT_BARRIERS
+        || (memory_barrier_count > 0 && p_memory_barriers.is_null())
+        || buffer_barrier_count > MAX_EVENT_BARRIERS
+        || (buffer_barrier_count > 0 && p_buffer_memory_barriers.is_null())
+        || image_barrier_count > MAX_EVENT_BARRIERS
+        || (image_barrier_count > 0 && p_image_memory_barriers.is_null())
+    {
+        cb.recording_error = true;
+        return;
+    }
+    let dev = &*(cb.device as *const AtriumDevice);
+    let Ok(events_map) = dev.events.lock() else {
+        cb.recording_error = true;
+        return;
+    };
+    let mut event_ids = Vec::with_capacity(event_count as usize);
+    for i in 0..event_count as usize {
+        let ev = std::ptr::read_unaligned(p_events.add(i));
+        let Ok(ev_u32) = u32::try_from(ev) else {
+            cb.recording_error = true;
+            return;
+        };
+        if ev == 0 || !events_map.contains_key(&ev) {
+            cb.recording_error = true;
+            return;
+        }
+        event_ids.push(ev_u32);
+    }
+    drop(events_map);
+    if cb
+        .frame
+        .push_wait_events(&aqueduct_gpu::frame::WaitEventsCmd {
+            src_stage_mask: u64::from(src_stage_mask),
+            dst_stage_mask: u64::from(dst_stage_mask),
+            event_ids,
+        })
+        .is_err()
+    {
+        cb.recording_error = true;
+    }
+}
 
-// ── Vulkan 1.3 sync2 event variants ─────────────────────────────
-//
-// All three are no-ops on tier-1 (sequential submission +
-// daemon-side fence sync make events redundant). Wired so the
-// 1.3 / VK_KHR_synchronization2 dispatch table resolves them
-// instead of bailing.
+unsafe fn dependency_info_stage_masks(dep: &ash::vk::DependencyInfo) -> Result<(u64, u64), ()> {
+    if for_each_pnext_const(dep.p_next, |_, _| VK_SUCCESS) != VK_SUCCESS {
+        return Err(());
+    }
+    if dep.memory_barrier_count > MAX_EVENT_BARRIERS
+        || (dep.memory_barrier_count > 0 && dep.p_memory_barriers.is_null())
+        || dep.buffer_memory_barrier_count > MAX_EVENT_BARRIERS
+        || (dep.buffer_memory_barrier_count > 0 && dep.p_buffer_memory_barriers.is_null())
+        || dep.image_memory_barrier_count > MAX_EVENT_BARRIERS
+        || (dep.image_memory_barrier_count > 0 && dep.p_image_memory_barriers.is_null())
+    {
+        return Err(());
+    }
+    let mut src: u64 = 0;
+    let mut dst: u64 = 0;
+    for i in 0..dep.memory_barrier_count as usize {
+        let b = std::ptr::read_unaligned(dep.p_memory_barriers.add(i));
+        src |= b.src_stage_mask.as_raw();
+        dst |= b.dst_stage_mask.as_raw();
+    }
+    for i in 0..dep.buffer_memory_barrier_count as usize {
+        let b = std::ptr::read_unaligned(dep.p_buffer_memory_barriers.add(i));
+        src |= b.src_stage_mask.as_raw();
+        dst |= b.dst_stage_mask.as_raw();
+    }
+    for i in 0..dep.image_memory_barrier_count as usize {
+        let b = std::ptr::read_unaligned(dep.p_image_memory_barriers.add(i));
+        src |= b.src_stage_mask.as_raw();
+        dst |= b.dst_stage_mask.as_raw();
+    }
+    Ok((src, dst))
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdSetEvent2(
-    _command_buffer:    VkCommandBuffer,
-    _event:             u64,
-    _p_dependency_info: *const c_void,
-) {}
+    command_buffer:    VkCommandBuffer,
+    event:             u64,
+    p_dependency_info: *const c_void,
+) {
+    let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    if cb.device.is_null() {
+        return;
+    }
+    let caps = unsafe { device_extended_caps(cb.device.cast()) };
+    if !caps.multiview_subpass {
+        return;
+    }
+    if cb.in_render_pass || cb.in_dynamic_rendering {
+        cb.recording_error = true;
+        return;
+    }
+    let dev = &*(cb.device as *const AtriumDevice);
+    let Some(event_id) = validate_event_handle(dev, event) else {
+        cb.recording_error = true;
+        return;
+    };
+    if cb.pending_event_updates.len() >= residency::MAX_CB_TRACKED_RESOURCES {
+        cb.recording_error = true;
+        return;
+    }
+    let stage_mask = if !p_dependency_info.is_null() {
+        let dep = std::ptr::read_unaligned(p_dependency_info as *const ash::vk::DependencyInfo);
+        match dependency_info_stage_masks(&dep) {
+            Ok((s, _)) => s,
+            Err(()) => {
+                cb.recording_error = true;
+                return;
+            }
+        }
+    } else {
+        0
+    };
+    if cb
+        .frame
+        .push_set_event(aqueduct_gpu::frame::SetEventCmd {
+            event_id,
+            stage_mask,
+        })
+        .is_err()
+    {
+        cb.recording_error = true;
+        return;
+    }
+    cb.pending_event_updates.push((event, true));
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdResetEvent2(
-    _command_buffer: VkCommandBuffer,
-    _event:          u64,
-    _stage_mask:     u64, /* VkPipelineStageFlags2 — wider than 1.0 */
-) {}
+    command_buffer: VkCommandBuffer,
+    event:          u64,
+    stage_mask:     u64, /* VkPipelineStageFlags2 — wider than 1.0 */
+) {
+    let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    if cb.device.is_null() {
+        return;
+    }
+    let caps = unsafe { device_extended_caps(cb.device.cast()) };
+    if !caps.multiview_subpass {
+        return;
+    }
+    if cb.in_render_pass || cb.in_dynamic_rendering {
+        cb.recording_error = true;
+        return;
+    }
+    let dev = &*(cb.device as *const AtriumDevice);
+    let Some(event_id) = validate_event_handle(dev, event) else {
+        cb.recording_error = true;
+        return;
+    };
+    if cb.pending_event_updates.len() >= residency::MAX_CB_TRACKED_RESOURCES {
+        cb.recording_error = true;
+        return;
+    }
+    if cb
+        .frame
+        .push_reset_event(aqueduct_gpu::frame::ResetEventCmd {
+            event_id,
+            stage_mask,
+        })
+        .is_err()
+    {
+        cb.recording_error = true;
+        return;
+    }
+    cb.pending_event_updates.push((event, false));
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdWaitEvents2(
-    _command_buffer:     VkCommandBuffer,
-    _event_count:        u32,
-    _p_events:           *const u64,
-    _p_dependency_infos: *const c_void,
-) {}
+    command_buffer:     VkCommandBuffer,
+    event_count:        u32,
+    p_events:           *const u64,
+    p_dependency_infos: *const c_void,
+) {
+    let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    if cb.device.is_null() {
+        return;
+    }
+    let caps = unsafe { device_extended_caps(cb.device.cast()) };
+    if !caps.multiview_subpass {
+        return;
+    }
+    if p_events.is_null()
+        || p_dependency_infos.is_null()
+        || event_count == 0
+        || event_count as usize > aqueduct_gpu::frame::MAX_WAIT_EVENTS
+    {
+        cb.recording_error = true;
+        return;
+    }
+    let dev = &*(cb.device as *const AtriumDevice);
+    let Ok(events_map) = dev.events.lock() else {
+        cb.recording_error = true;
+        return;
+    };
+    let mut event_ids = Vec::with_capacity(event_count as usize);
+    let mut src_stage_mask: u64 = 0;
+    let mut dst_stage_mask: u64 = 0;
+    let deps_ptr = p_dependency_infos as *const ash::vk::DependencyInfo;
+    for i in 0..event_count as usize {
+        let ev = std::ptr::read_unaligned(p_events.add(i));
+        let Ok(ev_u32) = u32::try_from(ev) else {
+            cb.recording_error = true;
+            return;
+        };
+        if ev == 0 || !events_map.contains_key(&ev) {
+            cb.recording_error = true;
+            return;
+        }
+        event_ids.push(ev_u32);
+        let dep = std::ptr::read_unaligned(deps_ptr.add(i));
+        let Ok((s, d)) = dependency_info_stage_masks(&dep) else {
+            cb.recording_error = true;
+            return;
+        };
+        src_stage_mask |= s;
+        dst_stage_mask |= d;
+    }
+    drop(events_map);
+    if cb
+        .frame
+        .push_wait_events(&aqueduct_gpu::frame::WaitEventsCmd {
+            src_stage_mask,
+            dst_stage_mask,
+            event_ids,
+        })
+        .is_err()
+    {
+        cb.recording_error = true;
+    }
+}
 
 /// `vkCmdWriteTimestamp2` — 1.3 timestamp write. tier-1 has no
 /// real query pool (queries are SUCCESS no-ops); writing a
@@ -11344,6 +12561,10 @@ pub unsafe extern "C" fn vkAllocateCommandBuffers(
             push_constants_len: 0,
             last_emitted_push_constants: None,
             pending_resolves: Vec::new(),
+            active_render_pass: None,
+            multiview_capture: None,
+            pending_event_updates: Vec::new(),
+            recording_error: false,
         });
         let cb_raw = Box::into_raw(cb);
         pool.buffers.push(cb_raw);
@@ -11409,6 +12630,10 @@ pub unsafe extern "C" fn vkBeginCommandBuffer(
     cb.push_constants_len = 0;
     cb.last_emitted_push_constants = None;
     cb.pending_resolves.clear();
+    cb.active_render_pass = None;
+    cb.multiview_capture = None;
+    cb.pending_event_updates.clear();
+    cb.recording_error = false;
     VK_SUCCESS
 }
 
@@ -11425,7 +12650,7 @@ pub unsafe extern "C" fn vkEndCommandBuffer(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     let cb = &mut *(command_buffer as *mut AtriumCommandBuffer);
-    if cb.state != CmdBufferState::Recording {
+    if cb.state != CmdBufferState::Recording || cb.recording_error {
         // Vk spec: vkEndCommandBuffer on a non-Recording buffer is
         // undefined behavior. We return a soft error instead of
         // panicking.
@@ -11460,6 +12685,10 @@ pub unsafe extern "C" fn vkResetCommandBuffer(
     cb.push_constants_len = 0;
     cb.last_emitted_push_constants = None;
     cb.pending_resolves.clear();
+    cb.active_render_pass = None;
+    cb.multiview_capture = None;
+    cb.pending_event_updates.clear();
+    cb.recording_error = false;
     VK_SUCCESS
 }
 
@@ -14671,30 +15900,57 @@ pub unsafe extern "C" fn vkQueueSubmit(
             Err(r) => return r,
         };
 
-        if has_live_client && cb_count > 0 {
-            if !flush_host_buffers_to_daemon(dev, None) && inst.checked_compute {
-                return VK_ERROR_DEVICE_LOST;
-            }
-            let client_mu = inst.client.as_ref().expect("has_live_client");
+        if cb_count > 0 {
             for c in 0..cb_count as usize {
                 let cb_handle = std::ptr::read_unaligned(cb_array_pp.add(c));
                 if cb_handle.is_null() { continue; }
-                // SAFETY: the submit references a live command buffer whose recording is complete.
                 let cb = unsafe { &*(cb_handle as *const AtriumCommandBuffer) };
-                if !validate_cmdbuf_resources_live(dev, cb) {
+                if cb.recording_error {
                     return VK_ERROR_DEVICE_LOST;
                 }
-                if cb.frame.is_empty() { continue; }
-                let snapshot = cb.frame.clone();
+            }
+        }
 
-                let Ok(mut cli) = client_mu.lock() else { return VK_ERROR_DEVICE_LOST; };
-                let timeline = dev.timeline.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-                if let Err(e) = cli.submit_frame(dev.fence, snapshot, timeline) {
-                    eprintln!("atrium-vk-icd: submit_frame failed: {e}");
-                    if inst.checked_compute { return VK_ERROR_DEVICE_LOST; }
+        if has_live_client {
+            if !flush_host_buffers_to_daemon(dev, None) && inst.checked_compute {
+                return VK_ERROR_DEVICE_LOST;
+            }
+            if cb_count > 0 {
+                let client_mu = inst.client.as_ref().expect("has_live_client");
+                for c in 0..cb_count as usize {
+                    let cb_handle = std::ptr::read_unaligned(cb_array_pp.add(c));
+                    if cb_handle.is_null() { continue; }
+                    // SAFETY: the submit references a live command buffer whose recording is complete.
+                    let cb = unsafe { &*(cb_handle as *const AtriumCommandBuffer) };
+                    if !validate_cmdbuf_resources_live(dev, cb) {
+                        return VK_ERROR_DEVICE_LOST;
+                    }
+                    if cb.frame.is_empty() { continue; }
+                    let snapshot = cb.frame.clone();
+
+                    let Ok(mut cli) = client_mu.lock() else { return VK_ERROR_DEVICE_LOST; };
+                    let timeline = dev.timeline.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                    if let Err(e) = cli.submit_frame(dev.fence, snapshot, timeline) {
+                        eprintln!("atrium-vk-icd: submit_frame failed: {e}");
+                        if inst.checked_compute { return VK_ERROR_DEVICE_LOST; }
+                    }
+                    drop(cli);
+                    mark_cmdbuf_written_buffers_dirty(dev, cb);
                 }
-                drop(cli);
-                mark_cmdbuf_written_buffers_dirty(dev, cb);
+            }
+        }
+        if cb_count > 0 {
+            if let Ok(mut events) = dev.events.lock() {
+                for c in 0..cb_count as usize {
+                    let cb_handle = std::ptr::read_unaligned(cb_array_pp.add(c));
+                    if cb_handle.is_null() { continue; }
+                    let cb = unsafe { &*(cb_handle as *const AtriumCommandBuffer) };
+                    for &(ev, val) in &cb.pending_event_updates {
+                        if events.contains_key(&ev) {
+                            events.insert(ev, val);
+                        }
+                    }
+                }
             }
         }
 
@@ -14814,32 +16070,61 @@ pub unsafe extern "C" fn vkQueueSubmit2(
             Err(r) => return r,
         };
 
-        if has_live_client && info.command_buffer_info_count > 0 {
-            if !flush_host_buffers_to_daemon(dev, None) && inst.checked_compute {
-                return VK_ERROR_DEVICE_LOST;
-            }
-            let client_mu = inst.client.as_ref().expect("has_live_client");
+        if info.command_buffer_info_count > 0 {
             for c in 0..info.command_buffer_info_count as usize {
                 let cbi = std::ptr::read_unaligned(info.p_command_buffer_infos.add(c));
                 let cb_handle = cbi.command_buffer.as_raw() as VkCommandBuffer;
                 if cb_handle.is_null() { continue; }
-                let cb = &mut *(cb_handle as *mut AtriumCommandBuffer);
-                if !validate_cmdbuf_resources_live(dev, cb) {
+                let cb = unsafe { &*(cb_handle as *const AtriumCommandBuffer) };
+                if cb.recording_error {
                     return VK_ERROR_DEVICE_LOST;
                 }
-                let snapshot = if inst.checked_compute { cb.frame.clone() } else {
-                    std::mem::replace(&mut cb.frame,
-                        aqueduct_gpu::frame::FrameBuilder::new(ATRIUM_CMDBUF_INITIAL_CAPACITY))
-                };
-                if snapshot.is_empty() { continue; }
-                let Ok(mut cli) = client_mu.lock() else { return VK_ERROR_DEVICE_LOST; };
-                let timeline = dev.timeline.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-                if let Err(e) = cli.submit_frame(dev.fence, snapshot, timeline) {
-                    eprintln!("atrium-vk-icd: submit_frame failed: {e}");
-                    if inst.checked_compute { return VK_ERROR_DEVICE_LOST; }
+            }
+        }
+
+        if has_live_client {
+            if !flush_host_buffers_to_daemon(dev, None) && inst.checked_compute {
+                return VK_ERROR_DEVICE_LOST;
+            }
+            if info.command_buffer_info_count > 0 {
+                let client_mu = inst.client.as_ref().expect("has_live_client");
+                for c in 0..info.command_buffer_info_count as usize {
+                    let cbi = std::ptr::read_unaligned(info.p_command_buffer_infos.add(c));
+                    let cb_handle = cbi.command_buffer.as_raw() as VkCommandBuffer;
+                    if cb_handle.is_null() { continue; }
+                    let cb = &mut *(cb_handle as *mut AtriumCommandBuffer);
+                    if !validate_cmdbuf_resources_live(dev, cb) {
+                        return VK_ERROR_DEVICE_LOST;
+                    }
+                    let snapshot = if inst.checked_compute { cb.frame.clone() } else {
+                        std::mem::replace(&mut cb.frame,
+                            aqueduct_gpu::frame::FrameBuilder::new(ATRIUM_CMDBUF_INITIAL_CAPACITY))
+                    };
+                    if snapshot.is_empty() { continue; }
+                    let Ok(mut cli) = client_mu.lock() else { return VK_ERROR_DEVICE_LOST; };
+                    let timeline = dev.timeline.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                    if let Err(e) = cli.submit_frame(dev.fence, snapshot, timeline) {
+                        eprintln!("atrium-vk-icd: submit_frame failed: {e}");
+                        if inst.checked_compute { return VK_ERROR_DEVICE_LOST; }
+                    }
+                    drop(cli);
+                    mark_cmdbuf_written_buffers_dirty(dev, cb);
                 }
-                drop(cli);
-                mark_cmdbuf_written_buffers_dirty(dev, cb);
+            }
+        }
+        if info.command_buffer_info_count > 0 {
+            if let Ok(mut events) = dev.events.lock() {
+                for c in 0..info.command_buffer_info_count as usize {
+                    let cbi = std::ptr::read_unaligned(info.p_command_buffer_infos.add(c));
+                    let cb_handle = cbi.command_buffer.as_raw() as VkCommandBuffer;
+                    if cb_handle.is_null() { continue; }
+                    let cb = unsafe { &*(cb_handle as *const AtriumCommandBuffer) };
+                    for &(ev, val) in &cb.pending_event_updates {
+                        if events.contains_key(&ev) {
+                            events.insert(ev, val);
+                        }
+                    }
+                }
             }
         }
 
@@ -14940,6 +16225,8 @@ pub unsafe extern "C" fn vkCreateInstance(
         shader_i64_f16: false,
         shader_i8_i16_dot: false,
         extended_cmds: false,
+        bc_formats: false,
+        multiview_subpass: false,
         devices: Vec::new(),
     });
     let inst_ptr: *mut AtriumInstance = &mut *inst;
@@ -14975,6 +16262,8 @@ pub unsafe extern "C" fn vkCreateInstance(
             (h.caps & aqueduct_gpu::payloads::HandshakeResponse::CAPS_SHADER_I64_F16) != 0);
         inst.shader_i8_i16_dot = client.shader_i8_i16_dot();
         inst.extended_cmds = client.extended_cmds();
+        inst.bc_formats = client.bc_formats();
+        inst.multiview_subpass = client.multiview_subpass();
         inst.client = Some(std::sync::Mutex::new(client));
         inst.devices.push(Box::into_raw(pd));
     }
@@ -16229,6 +17518,8 @@ mod tests {
             shader_i64_f16: false,
             shader_i8_i16_dot: false,
             extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -16303,6 +17594,8 @@ mod tests {
             shader_i64_f16: false,
             shader_i8_i16_dot: false,
             extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let headless_pd = AtriumPhysicalDevice {
@@ -16528,6 +17821,8 @@ mod tests {
             shader_i64_f16: false,
             shader_i8_i16_dot: false,
             extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -17004,6 +18299,8 @@ mod tests {
             shader_i64_f16: false,
             shader_i8_i16_dot: false,
             extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -17336,6 +18633,8 @@ mod tests {
             shader_i64_f16: false,
             shader_i8_i16_dot: false,
             extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let headless_pd = AtriumPhysicalDevice {
@@ -17373,6 +18672,8 @@ mod tests {
             shader_i64_f16: false,
             shader_i8_i16_dot: false,
             extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let present_pd = AtriumPhysicalDevice {
@@ -17422,6 +18723,8 @@ mod tests {
             shader_i64_f16: false,
             shader_i8_i16_dot: false,
             extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let present_pd = AtriumPhysicalDevice {
@@ -17451,6 +18754,8 @@ mod tests {
             shader_i64_f16: false,
             shader_i8_i16_dot: false,
             extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let headless_pd = AtriumPhysicalDevice {
@@ -17563,6 +18868,8 @@ mod tests {
             shader_i64_f16: false,
             shader_i8_i16_dot: false,
             extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let present_pd = AtriumPhysicalDevice {
@@ -17592,6 +18899,8 @@ mod tests {
             shader_i64_f16: false,
             shader_i8_i16_dot: false,
             extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let headless_pd = AtriumPhysicalDevice {
@@ -17644,6 +18953,8 @@ mod tests {
             shader_i64_f16: false,
             shader_i8_i16_dot: false,
             extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let amd_pd = AtriumPhysicalDevice {
@@ -17793,6 +19104,8 @@ mod tests {
             shader_i64_f16: false,
             shader_i8_i16_dot: false,
             extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -17945,6 +19258,8 @@ mod tests {
             shader_i64_f16: false,
             shader_i8_i16_dot: false,
             extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let rdna4_pd = AtriumPhysicalDevice {
@@ -18034,6 +19349,8 @@ mod tests {
             shader_i64_f16: false,
             shader_i8_i16_dot: false,
             extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let compute_pd = AtriumPhysicalDevice {
@@ -18109,6 +19426,8 @@ mod tests {
             shader_i64_f16: false,
             shader_i8_i16_dot: false,
             extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -18978,6 +20297,8 @@ mod tests {
             shader_i64_f16: false,
             shader_i8_i16_dot: false,
             extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let rt_pd = AtriumPhysicalDevice {
@@ -19160,6 +20481,8 @@ mod tests {
             shader_i64_f16: false,
             shader_i8_i16_dot: false,
             extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -19636,6 +20959,8 @@ mod tests {
             shader_i64_f16: false,
             shader_i8_i16_dot: false,
             extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -19735,6 +21060,8 @@ mod tests {
             shader_i64_f16: false,
             shader_i8_i16_dot: false,
             extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let uncap_pd = AtriumPhysicalDevice {
@@ -19842,6 +21169,8 @@ mod tests {
             shader_i64_f16: false,
             shader_i8_i16_dot: false,
             extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let cap_pd = AtriumPhysicalDevice {
@@ -20465,6 +21794,8 @@ mod tests {
             shader_i64_f16: (caps & HandshakeResponse::CAPS_SHADER_I64_F16) != 0,
             shader_i8_i16_dot: (caps & HandshakeResponse::CAPS_SHADER_I8_I16_DOT) != 0,
             extended_cmds: (caps & HandshakeResponse::CAPS_EXTENDED_CMDS) != 0,
+            bc_formats: (caps & HandshakeResponse::CAPS_BC_FORMATS) != 0,
+            multiview_subpass: (caps & HandshakeResponse::CAPS_MULTIVIEW_SUBPASS) != 0,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -20905,6 +22236,8 @@ mod tests {
             shader_i64_f16: false,
             shader_i8_i16_dot: false,
             extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -21344,6 +22677,8 @@ mod tests {
             shader_i64_f16: (caps & HandshakeResponse::CAPS_SHADER_I64_F16) != 0,
             shader_i8_i16_dot: (caps & HandshakeResponse::CAPS_SHADER_I8_I16_DOT) != 0,
             extended_cmds: (caps & HandshakeResponse::CAPS_EXTENDED_CMDS) != 0,
+            bc_formats: (caps & HandshakeResponse::CAPS_BC_FORMATS) != 0,
+            multiview_subpass: (caps & HandshakeResponse::CAPS_MULTIVIEW_SUBPASS) != 0,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -21672,6 +23007,8 @@ mod tests {
             shader_i64_f16: (caps & HandshakeResponse::CAPS_SHADER_I64_F16) != 0,
             shader_i8_i16_dot: (caps & HandshakeResponse::CAPS_SHADER_I8_I16_DOT) != 0,
             extended_cmds: (caps & HandshakeResponse::CAPS_EXTENDED_CMDS) != 0,
+            bc_formats: (caps & HandshakeResponse::CAPS_BC_FORMATS) != 0,
+            multiview_subpass: (caps & HandshakeResponse::CAPS_MULTIVIEW_SUBPASS) != 0,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -22077,6 +23414,8 @@ mod tests {
             shader_i64_f16: false,
             shader_i8_i16_dot: false,
             extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let base_pd = AtriumPhysicalDevice {
@@ -22146,6 +23485,8 @@ mod tests {
             shader_i64_f16: (caps & HandshakeResponse::CAPS_SHADER_I64_F16) != 0,
             shader_i8_i16_dot: (caps & HandshakeResponse::CAPS_SHADER_I8_I16_DOT) != 0,
             extended_cmds: (caps & HandshakeResponse::CAPS_EXTENDED_CMDS) != 0,
+            bc_formats: (caps & HandshakeResponse::CAPS_BC_FORMATS) != 0,
+            multiview_subpass: (caps & HandshakeResponse::CAPS_MULTIVIEW_SUBPASS) != 0,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -22449,6 +23790,8 @@ mod tests {
             shader_i64_f16: true,
             shader_i8_i16_dot: true,
             extended_cmds: true,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
@@ -22662,6 +24005,8 @@ mod tests {
             shader_i64_f16: false,
             shader_i8_i16_dot: false,
             extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let mut uncap_pd = AtriumPhysicalDevice {
@@ -22704,6 +24049,8 @@ mod tests {
             shader_i64_f16: true,
             shader_i8_i16_dot: true,
             extended_cmds: true,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let mut cap_pd = AtriumPhysicalDevice {
@@ -22858,6 +24205,8 @@ mod tests {
             shader_i64_f16: true,
             shader_i8_i16_dot: true,
             extended_cmds: true,
+            bc_formats: false,
+            multiview_subpass: false,
             devices: Vec::new(),
         };
         let mut cap_pd = AtriumPhysicalDevice {
@@ -23325,6 +24674,8 @@ mod tests {
                 shader_i64_f16: false,
                 shader_i8_i16_dot: false,
                 extended_cmds: (caps & HandshakeResponse::CAPS_EXTENDED_CMDS) != 0,
+                bc_formats: (caps & HandshakeResponse::CAPS_BC_FORMATS) != 0,
+                multiview_subpass: (caps & HandshakeResponse::CAPS_MULTIVIEW_SUBPASS) != 0,
                 client: Some(std::sync::Mutex::new(client)),
                 devices: Vec::new(),
             };
@@ -23446,5 +24797,475 @@ mod tests {
             vkDestroySemaphore(dev, tsem, std::ptr::null());
             vkDestroyDevice(dev, std::ptr::null());
         }
+    }
+
+    #[test]
+    fn wave9_security_regressions_multiview_events_and_formats() {
+        use ash::vk::{self, Handle};
+
+        // Finding 8: full_graphics preserves UNIFORM_TEXEL_BUFFER | STORAGE_TEXEL_BUFFER
+        // on R32_SINT, R32G32_{UINT,SINT,SFLOAT}, R32G32B32A32_{UINT,SINT}.
+        let mut mv_inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: false,
+            ray_query: false,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
+            shader_i8_i16_dot: false,
+            extended_cmds: true,
+            bc_formats: false,
+            multiview_subpass: true,
+            devices: Vec::new(),
+        };
+        let mv_pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu::backends::GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut mv_inst as *mut AtriumInstance,
+        };
+        let phys: VkPhysicalDevice = (&mv_pd as *const AtriumPhysicalDevice).cast_mut().cast();
+        for fmt in [
+            vk::Format::R32_SINT,
+            vk::Format::R32G32_UINT,
+            vk::Format::R32G32_SINT,
+            vk::Format::R32G32_SFLOAT,
+            vk::Format::R32G32B32A32_UINT,
+            vk::Format::R32G32B32A32_SINT,
+        ] {
+            let mut props = vk::FormatProperties::default();
+            unsafe { vkGetPhysicalDeviceFormatProperties(phys, fmt, &mut props) };
+            assert!(
+                props.buffer_features.contains(
+                    vk::FormatFeatureFlags::VERTEX_BUFFER
+                        | vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER
+                        | vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER
+                ),
+                "expected texel buffer flags preserved for {fmt:?}, got {:?}",
+                props.buffer_features
+            );
+        }
+
+        // Create device with multiview_subpass=true and a second device with multiview_subpass=false.
+        let mut dev: VkDevice = std::ptr::null_mut();
+        let dci = vk::DeviceCreateInfo::default();
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, (&dci as *const vk::DeviceCreateInfo).cast(), std::ptr::null(), &mut dev) },
+            VK_SUCCESS
+        );
+        let dev_ref = unsafe { &*(dev as *const AtriumDevice) };
+        let mut pool: VkCommandPool = 0;
+        let cpci = vk::CommandPoolCreateInfo::default();
+        assert_eq!(
+            unsafe { vkCreateCommandPool(dev, (&cpci as *const vk::CommandPoolCreateInfo).cast(), std::ptr::null(), &mut pool) },
+            VK_SUCCESS
+        );
+        let alloc_cb = |d: VkDevice, p: VkCommandPool| -> VkCommandBuffer {
+            let mut cb: VkCommandBuffer = std::ptr::null_mut();
+            let cbai = vk::CommandBufferAllocateInfo::default()
+                .command_pool(vk::CommandPool::from_raw(p))
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            assert_eq!(
+                unsafe { vkAllocateCommandBuffers(d, (&cbai as *const vk::CommandBufferAllocateInfo).cast(), &mut cb) },
+                VK_SUCCESS
+            );
+            cb
+        };
+        let cb = alloc_cb(dev, pool);
+
+        // Create 1-layer and 2-layer images + views.
+        let make_img_view = |layers: u32, view_base: u32, view_layers: u32, rid: u32| -> (u64, u64) {
+            let mut img: u64 = 0;
+            let ici = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(vk::Format::R8G8B8A8_UNORM)
+                .extent(vk::Extent3D { width: 16, height: 16, depth: 1 })
+                .mip_levels(1)
+                .array_layers(layers)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT);
+            assert_eq!(
+                unsafe { vkCreateImage(dev, (&ici as *const vk::ImageCreateInfo).cast(), std::ptr::null(), &mut img) },
+                VK_SUCCESS
+            );
+            dev_ref.images.lock().unwrap().get_mut(&img).unwrap().image_id =
+                Some(aqueduct_gpu::ids::ResourceId(rid));
+            let mut view: u64 = 0;
+            let vci = vk::ImageViewCreateInfo::default()
+                .image(vk::Image::from_raw(img))
+                .view_type(if view_layers > 1 { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D })
+                .format(vk::Format::R8G8B8A8_UNORM)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: view_base,
+                    layer_count: view_layers,
+                });
+            assert_eq!(
+                unsafe { vkCreateImageView(dev, (&vci as *const vk::ImageViewCreateInfo).cast(), std::ptr::null(), &mut view) },
+                VK_SUCCESS
+            );
+            (img, view)
+        };
+        let (img1, view1) = make_img_view(1, 0, 1, 101);
+        let (img2, view2_single) = make_img_view(2, 0, 1, 102);
+        let mut view2_both: u64 = 0;
+        let vci_both = vk::ImageViewCreateInfo::default()
+            .image(vk::Image::from_raw(img2))
+            .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 2,
+            });
+        assert_eq!(
+            unsafe { vkCreateImageView(dev, (&vci_both as *const vk::ImageViewCreateInfo).cast(), std::ptr::null(), &mut view2_both) },
+            VK_SUCCESS
+        );
+
+        // Finding 3: viewMask=0b11 (needs 2 views) must fail against 1-layer image AND 1-layer view of 2-layer image.
+        for bad_view in [view1, view2_single] {
+            assert_eq!(unsafe { vkBeginCommandBuffer(cb, std::ptr::null()) }, VK_SUCCESS);
+            let att = [vk::RenderingAttachmentInfo::default()
+                .image_view(vk::ImageView::from_raw(bad_view))
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+            let ri = vk::RenderingInfo::default()
+                .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: 16, height: 16 } })
+                .layer_count(1)
+                .view_mask(0b11)
+                .color_attachments(&att);
+            unsafe { vkCmdBeginRendering(cb, (&ri as *const vk::RenderingInfo).cast()) };
+            assert_ne!(unsafe { vkEndCommandBuffer(cb) }, VK_SUCCESS);
+            assert!(cmdbuf_recorded_bytes(cb).is_empty());
+        }
+
+        // Also check vkCmdBeginRenderPass2 with viewMask=0b100 (needs 3 views) on 2-layer image fails cleanly.
+        let rp_att = [vk::AttachmentDescription2::default()
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)];
+        let color_ref = [vk::AttachmentReference2::default()
+            .attachment(0)
+            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let sp = [vk::SubpassDescription2::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&color_ref)
+            .view_mask(0b100)];
+        let rp2ci = vk::RenderPassCreateInfo2::default()
+            .attachments(&rp_att)
+            .subpasses(&sp);
+        let mut rp2: u64 = 0;
+        assert_eq!(
+            unsafe { vkCreateRenderPass2(dev, (&rp2ci as *const vk::RenderPassCreateInfo2).cast(), std::ptr::null(), &mut rp2) },
+            VK_SUCCESS
+        );
+        let fb_atts = [vk::ImageView::from_raw(view2_both)];
+        let fbci = vk::FramebufferCreateInfo::default()
+            .render_pass(vk::RenderPass::from_raw(rp2))
+            .attachments(&fb_atts)
+            .width(16)
+            .height(16)
+            .layers(2);
+        let mut fb: u64 = 0;
+        assert_eq!(
+            unsafe { vkCreateFramebuffer(dev, (&fbci as *const vk::FramebufferCreateInfo).cast(), std::ptr::null(), &mut fb) },
+            VK_SUCCESS
+        );
+        assert_eq!(unsafe { vkBeginCommandBuffer(cb, std::ptr::null()) }, VK_SUCCESS);
+        let rpbi = vk::RenderPassBeginInfo::default()
+            .render_pass(vk::RenderPass::from_raw(rp2))
+            .framebuffer(vk::Framebuffer::from_raw(fb))
+            .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: 16, height: 16 } });
+        let sbi = vk::SubpassBeginInfo::default().contents(vk::SubpassContents::INLINE);
+        unsafe { vkCmdBeginRenderPass2(cb, (&rpbi as *const vk::RenderPassBeginInfo).cast(), (&sbi as *const vk::SubpassBeginInfo).cast()) };
+        assert_ne!(unsafe { vkEndCommandBuffer(cb) }, VK_SUCCESS);
+        assert!(cmdbuf_recorded_bytes(cb).is_empty());
+
+        // Finding 4: replay_multiview_capture overflow restores saved_outer_frame and marks error.
+        let mut img6: u64 = 0;
+        let ici6 = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D { width: 16, height: 16, depth: 1 })
+            .mip_levels(1)
+            .array_layers(6)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT);
+        assert_eq!(
+            unsafe { vkCreateImage(dev, (&ici6 as *const vk::ImageCreateInfo).cast(), std::ptr::null(), &mut img6) },
+            VK_SUCCESS
+        );
+        dev_ref.images.lock().unwrap().get_mut(&img6).unwrap().image_id =
+            Some(aqueduct_gpu::ids::ResourceId(106));
+        let mut view6: u64 = 0;
+        let vci6 = vk::ImageViewCreateInfo::default()
+            .image(vk::Image::from_raw(img6))
+            .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 6,
+            });
+        assert_eq!(
+            unsafe { vkCreateImageView(dev, (&vci6 as *const vk::ImageViewCreateInfo).cast(), std::ptr::null(), &mut view6) },
+            VK_SUCCESS
+        );
+        assert_eq!(unsafe { vkBeginCommandBuffer(cb, std::ptr::null()) }, VK_SUCCESS);
+        // Emit one outer command before multiview pass to confirm saved_outer_frame is preserved cleanly.
+        let vp = vk::Viewport { x: 0.0, y: 0.0, width: 16.0, height: 16.0, min_depth: 0.0, max_depth: 1.0 };
+        unsafe { vkCmdSetViewport(cb, 0, 1, &vp) };
+        let outer_bytes_before = cmdbuf_recorded_bytes(cb).len();
+        let att6 = [vk::RenderingAttachmentInfo::default()
+            .image_view(vk::ImageView::from_raw(view6))
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let ri6 = vk::RenderingInfo::default()
+            .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: 16, height: 16 } })
+            .layer_count(1)
+            .view_mask(0b111111) // 6 views
+            .color_attachments(&att6);
+        unsafe { vkCmdBeginRendering(cb, (&ri6 as *const vk::RenderingInfo).cast()) };
+        // Emit ~64 KiB inside capture so 6x replay exceeds 256 KiB FrameBuilder cap.
+        for _ in 0..2400 {
+            unsafe { vkCmdDraw(cb, 3, 1, 0, 0) };
+        }
+        unsafe { vkCmdEndRendering(cb) };
+        assert_ne!(unsafe { vkEndCommandBuffer(cb) }, VK_SUCCESS);
+        assert_eq!(cmdbuf_recorded_bytes(cb).len(), outer_bytes_before);
+
+        // Finding 5: nested vkCmdBeginRendering / vkCmdBeginRenderPass2 does not clobber multiview_capture.
+        assert_eq!(unsafe { vkBeginCommandBuffer(cb, std::ptr::null()) }, VK_SUCCESS);
+        let ri2_ok = vk::RenderingInfo { view_mask: 0b11, ..ri6 };
+        unsafe {
+            vkCmdBeginRendering(cb, (&ri2_ok as *const vk::RenderingInfo).cast());
+            vkCmdBeginRendering(cb, (&ri2_ok as *const vk::RenderingInfo).cast());
+        }
+        assert!(unsafe { &*(cb as *const AtriumCommandBuffer) }.multiview_capture.is_some());
+        assert_ne!(unsafe { vkEndCommandBuffer(cb) }, VK_SUCCESS);
+
+        // Finding 6: event handle validation, > u32::MAX rejection, barrier bounds, null pointers.
+        let mut ev: u64 = 0;
+        assert_eq!(unsafe { vkCreateEvent(dev, std::ptr::null(), std::ptr::null(), &mut ev) }, VK_SUCCESS);
+        // Unknown / >u32::MAX event rejected cleanly.
+        for bad_ev in [0u64, ev + 999, 0x1_0000_0000u64 | ev] {
+            assert_eq!(unsafe { vkBeginCommandBuffer(cb, std::ptr::null()) }, VK_SUCCESS);
+            unsafe { vkCmdSetEvent(cb, bad_ev, 1) };
+            assert_ne!(unsafe { vkEndCommandBuffer(cb) }, VK_SUCCESS);
+            assert!(unsafe { &*(cb as *const AtriumCommandBuffer) }.pending_event_updates.is_empty());
+        }
+        // Null pDependencyInfos / >64 barriers / null barrier ptr with count > 0 rejected.
+        assert_eq!(unsafe { vkBeginCommandBuffer(cb, std::ptr::null()) }, VK_SUCCESS);
+        unsafe { vkCmdWaitEvents2(cb, 1, &ev, std::ptr::null()) };
+        assert_ne!(unsafe { vkEndCommandBuffer(cb) }, VK_SUCCESS);
+
+        assert_eq!(unsafe { vkBeginCommandBuffer(cb, std::ptr::null()) }, VK_SUCCESS);
+        let mut bad_dep = vk::DependencyInfo::default();
+        bad_dep.memory_barrier_count = 65;
+        let mb = vk::MemoryBarrier2::default();
+        bad_dep.p_memory_barriers = &mb;
+        unsafe { vkCmdWaitEvents2(cb, 1, &ev, (&bad_dep as *const vk::DependencyInfo).cast()) };
+        assert_ne!(unsafe { vkEndCommandBuffer(cb) }, VK_SUCCESS);
+
+        assert_eq!(unsafe { vkBeginCommandBuffer(cb, std::ptr::null()) }, VK_SUCCESS);
+        let mut null_ptr_dep = vk::DependencyInfo::default();
+        null_ptr_dep.buffer_memory_barrier_count = 1;
+        unsafe { vkCmdWaitEvents2(cb, 1, &ev, (&null_ptr_dep as *const vk::DependencyInfo).cast()) };
+        assert_ne!(unsafe { vkEndCommandBuffer(cb) }, VK_SUCCESS);
+
+        assert_eq!(unsafe { vkBeginCommandBuffer(cb, std::ptr::null()) }, VK_SUCCESS);
+        unsafe { vkCmdWaitEvents(cb, 1, &ev, 1, 1, 65, &mb as *const _ as *const c_void, 0, std::ptr::null(), 0, std::ptr::null()) };
+        assert_ne!(unsafe { vkEndCommandBuffer(cb) }, VK_SUCCESS);
+
+        // Capability gating: device without CAPS_MULTIVIEW_SUBPASS ignores vkCmd*Event*.
+        let mut nomv_inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: false,
+            ray_query: false,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
+            shader_i8_i16_dot: false,
+            extended_cmds: true,
+            bc_formats: false,
+            multiview_subpass: false,
+            devices: Vec::new(),
+        };
+        let nomv_pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu::backends::GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut nomv_inst as *mut AtriumInstance,
+        };
+        let mut nomv_dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkCreateDevice(&nomv_pd as *const _ as VkPhysicalDevice, (&dci as *const vk::DeviceCreateInfo).cast(), std::ptr::null(), &mut nomv_dev) },
+            VK_SUCCESS
+        );
+        let mut nomv_pool: VkCommandPool = 0;
+        assert_eq!(
+            unsafe { vkCreateCommandPool(nomv_dev, (&cpci as *const vk::CommandPoolCreateInfo).cast(), std::ptr::null(), &mut nomv_pool) },
+            VK_SUCCESS
+        );
+        let nomv_cb = alloc_cb(nomv_dev, nomv_pool);
+        let mut nomv_ev: u64 = 0;
+        assert_eq!(unsafe { vkCreateEvent(nomv_dev, std::ptr::null(), std::ptr::null(), &mut nomv_ev) }, VK_SUCCESS);
+        let dep_ok = vk::DependencyInfo::default();
+        assert_eq!(unsafe { vkBeginCommandBuffer(nomv_cb, std::ptr::null()) }, VK_SUCCESS);
+        unsafe {
+            vkCmdSetEvent(nomv_cb, nomv_ev, 1);
+            vkCmdWaitEvents(nomv_cb, 1, &nomv_ev, 1, 1, 0, std::ptr::null(), 0, std::ptr::null(), 0, std::ptr::null());
+            vkCmdResetEvent(nomv_cb, nomv_ev, 1);
+            vkCmdSetEvent2(nomv_cb, nomv_ev, (&dep_ok as *const vk::DependencyInfo).cast());
+            vkCmdWaitEvents2(nomv_cb, 1, &nomv_ev, (&dep_ok as *const vk::DependencyInfo).cast());
+            vkCmdResetEvent2(nomv_cb, nomv_ev, 1);
+        }
+        assert_eq!(unsafe { vkEndCommandBuffer(nomv_cb) }, VK_SUCCESS);
+        assert!(cmdbuf_recorded_bytes(nomv_cb).is_empty());
+
+        unsafe {
+            vkDestroyEvent(nomv_dev, nomv_ev, std::ptr::null());
+            vkFreeCommandBuffers(nomv_dev, nomv_pool, 1, &nomv_cb);
+            vkDestroyCommandPool(nomv_dev, nomv_pool, std::ptr::null());
+            vkDestroyDevice(nomv_dev, std::ptr::null());
+
+            vkDestroyEvent(dev, ev, std::ptr::null());
+            vkDestroyFramebuffer(dev, fb, std::ptr::null());
+            vkDestroyRenderPass(dev, rp2, std::ptr::null());
+            vkDestroyImageView(dev, view6, std::ptr::null());
+            vkDestroyImage(dev, img6, std::ptr::null());
+            vkDestroyImageView(dev, view2_both, std::ptr::null());
+            vkDestroyImageView(dev, view2_single, std::ptr::null());
+            vkDestroyImage(dev, img2, std::ptr::null());
+            vkDestroyImageView(dev, view1, std::ptr::null());
+            vkDestroyImage(dev, img1, std::ptr::null());
+            vkFreeCommandBuffers(dev, pool, 1, &cb);
+            vkDestroyCommandPool(dev, pool, std::ptr::null());
+            vkDestroyDevice(dev, std::ptr::null());
+        }
+    }
+
+    #[test]
+    fn vk_get_image_memory_requirements_4bpp_color_min_alloc_matches_host() {
+        use ash::vk::Handle;
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: false,
+            ray_query: false,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
+            shader_i8_i16_dot: false,
+            extended_cmds: true,
+            bc_formats: true,
+            multiview_subpass: true,
+            devices: Vec::new(),
+        };
+        let pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu::backends::GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let dci = ash::vk::DeviceCreateInfo::default();
+        let mut dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                vkCreateDevice(
+                    &pd as *const _ as VkPhysicalDevice,
+                    (&dci as *const ash::vk::DeviceCreateInfo).cast(),
+                    std::ptr::null(),
+                    &mut dev,
+                )
+            },
+            VK_SUCCESS
+        );
+        let formats = [
+            ash::vk::Format::R8G8B8A8_UNORM,
+            ash::vk::Format::R8G8B8A8_SNORM,
+            ash::vk::Format::R8G8B8A8_UINT,
+            ash::vk::Format::R8G8B8A8_SINT,
+            ash::vk::Format::R8G8B8A8_SRGB,
+            ash::vk::Format::B8G8R8A8_UNORM,
+            ash::vk::Format::B8G8R8A8_SRGB,
+            ash::vk::Format::A2B10G10R10_UNORM_PACK32,
+            ash::vk::Format::R16G16_UNORM,
+            ash::vk::Format::R16G16_SNORM,
+            ash::vk::Format::R16G16_UINT,
+            ash::vk::Format::R16G16_SINT,
+            ash::vk::Format::R16G16_SFLOAT,
+            ash::vk::Format::R32_SINT,
+            ash::vk::Format::B10G11R11_UFLOAT_PACK32,
+        ];
+        for fmt in formats {
+            let ici = ash::vk::ImageCreateInfo::default()
+                .image_type(ash::vk::ImageType::TYPE_2D)
+                .format(fmt)
+                .extent(ash::vk::Extent3D { width: 4, height: 4, depth: 1 })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(ash::vk::SampleCountFlags::TYPE_1)
+                .tiling(ash::vk::ImageTiling::OPTIMAL)
+                .usage(ash::vk::ImageUsageFlags::SAMPLED | ash::vk::ImageUsageFlags::TRANSFER_DST);
+            let mut img: u64 = 0;
+            assert_eq!(
+                unsafe {
+                    vkCreateImage(
+                        dev,
+                        (&ici as *const ash::vk::ImageCreateInfo).cast(),
+                        std::ptr::null(),
+                        &mut img,
+                    )
+                },
+                VK_SUCCESS,
+                "vkCreateImage failed for {fmt:?}"
+            );
+            let mut req = ash::vk::MemoryRequirements::default();
+            unsafe { vkGetImageMemoryRequirements(dev, img, &mut req) };
+            assert_eq!(req.size, 16384, "unexpected min_alloc size for {fmt:?}");
+            assert_eq!(req.alignment, 256, "unexpected alignment for {fmt:?}");
+            unsafe { vkDestroyImage(dev, img, std::ptr::null()) };
+        }
+        unsafe { vkDestroyDevice(dev, std::ptr::null()) };
+        let _ = ash::vk::Image::null().as_raw();
     }
 }

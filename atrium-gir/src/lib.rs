@@ -382,6 +382,18 @@ pub enum ImageDim {
     Dim3D,
     /// Cube map texture.
     Cube,
+    /// Subpass input attachment (`Dim = SubpassData`, `MS = 0`, fragment stage only).
+    SubpassData,
+    /// Multisampled subpass input attachment (`Dim = SubpassData`, `MS = 1`, fragment stage only).
+    SubpassDataMs,
+}
+
+impl ImageDim {
+    /// Returns `true` for subpass input attachment dimensionalities
+    /// (`SubpassData` and `SubpassDataMs`).
+    pub const fn is_subpass(self) -> bool {
+        matches!(self, Self::SubpassData | Self::SubpassDataMs)
+    }
 }
 
 /// Shader inputs.
@@ -426,6 +438,8 @@ pub enum Builtin {
     FrontFacing,
     /// `gl_PrimitiveID` (`i32`, fragment stage).
     PrimitiveId,
+    /// `gl_ViewIndex` (`i32`, vertex/fragment stage, multiview).
+    ViewIndex,
     /// `gl_LaunchIDEXT` (`vec3<i32>`, ray tracing).
     LaunchId,
     /// `gl_LaunchSizeEXT` (`vec3<i32>`, ray tracing).
@@ -814,12 +828,14 @@ pub enum Op {
     ImageLoad {
         /// Image binding `(set, binding)`.
         image: (u32, u32),
-        /// Integer texel coordinate (`vec2<i32>` / `vec3<i32>`).
+        /// Integer texel coordinate (`vec2<i32>` / `vec3<i32>`), or relative offset for `SubpassData`.
         coord: ValueId,
         /// Optional mip level (`i32`).
         lod: Option<ValueId>,
         /// Optional multisample sample index (`i32`).
         sample: Option<ValueId>,
+        /// Image dimensionality (`SubpassData` for input attachments).
+        dim: ImageDim,
     },
     /// Storage image store (`(image, coord, texel)`).
     ImageStore {
@@ -1511,7 +1527,7 @@ impl Function {
                         Op::ImageSampleBias { image, sampler, coord, bias, dim } => format!("image_sample_bias.{dim:?} {image:?} {sampler:?} {coord}, bias={bias}"),
                         Op::ImageSampleLod { image, sampler, coord, lod, dim } => format!("image_sample_lod.{dim:?} {image:?} {sampler:?} {coord}, {lod}"),
                         Op::ImageSampleDref { image, sampler, coord, dref, lod, dim } => format!("image_sample_dref.{dim:?} {image:?} {sampler:?} {coord}, dref={dref} lod={lod:?}"),
-                        Op::ImageLoad { image, coord, lod, sample } => format!("image_load {image:?} {coord} lod={lod:?} sample={sample:?}"),
+                        Op::ImageLoad { image, coord, lod, sample, dim } => format!("image_load.{dim:?} {image:?} {coord} lod={lod:?} sample={sample:?}"),
                         Op::ImageStore { image, coord, texel } => format!("image_store {image:?} {coord}, {texel}"),
                         Op::ImageQuerySize { image, lod } => format!("image_query_size {image:?} lod={lod:?}"),
                         Op::RayQueryInitialize { rq, accel, origin, t_min, direction, t_max, .. } => {

@@ -2,7 +2,10 @@
 //! word must decode; the stage interface (exports, PS inputs) must match
 //! what the pipeline sets up.
 
-use atrium_rdna4_compiler::{asm::EXEC_LO, compile, listing, ps_input, Binary};
+use atrium_rdna4_compiler::{
+    asm::EXEC_LO, compile, compile_with, compile_with_fp16, listing, ps_input, Binary, Error,
+    Options,
+};
 use atrium_rdna4_isa::{decode, Decoded};
 
 fn build(name: &str) -> Binary {
@@ -75,4 +78,130 @@ fn varyings() {
     let compare = instructions.iter().position(|op| op.inst == "V_CMP_EQ_U32").expect("tag == 7");
     let export = instructions.iter().position(|op| op.inst == "EXPORT").expect("colour export");
     assert!(expand + 1 + restore < compare && compare < export);
+}
+
+#[test]
+fn fragment_fp16_export_packs_two_vgprs() {
+    let bytes = std::fs::read(format!(
+        "{}/../atrium-gir/tests/shaders/tri.frag.spv",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let opts = atrium_spv_frontend::Options {
+        native_subgroups: true,
+        builtin_blocks: true,
+        ..Default::default()
+    };
+    let m = atrium_spv_frontend::translate_with_options(&bytes, &opts).unwrap();
+    let mut g = atrium_gir::build::build(&m, 0).unwrap();
+    atrium_gir::passes::optimize(&mut g);
+
+    let bin32 = compile_with(&g, &Options::default()).unwrap();
+    assert_eq!(bin32.exports, vec![(0, 0xf)]);
+    let dis32 = listing(&bin32.code);
+    assert!(!dis32.contains('<'), "undecodable words:\n{dis32}");
+    assert!(!dis32.contains("V_CVT_PK_RTZ_F16_F32"), "unexpected pack:\n{dis32}");
+
+    let bin16 = compile_with_fp16(&g, &Options::default(), 1).unwrap();
+    assert_eq!(bin16.exports, vec![(0, 0x3)]);
+    let dis16 = listing(&bin16.code);
+    assert!(!dis16.contains('<'), "undecodable words:\n{dis16}");
+    let pack_count = dis16.matches("V_CVT_PK_RTZ_F16_F32").count();
+    assert!(pack_count >= 2, "expected 2 pack ops, got {pack_count}:\n{dis16}");
+    assert!(dis16.contains("EXPORT"), "missing EXPORT:\n{dis16}");
+}
+
+#[test]
+fn fragment_fp16_export_pads_narrow_f32_and_rejects_int() {
+    use atrium_gir::{Function, Inst, Node, Op, Output, OutputKind, Scalar, Stage, Ty};
+
+    for comps in [1u8, 2u8] {
+        let out_ty = if comps == 1 { Ty::F32 } else { Ty::V(Scalar::F32, comps) };
+        let mut f = Function {
+            name: format!("frag_f32x{comps}"),
+            stage: Stage::Fragment,
+            inputs: vec![],
+            outputs: vec![Output {
+                kind: OutputKind::Location(0),
+                ty: out_ty,
+            }],
+            local_size: [1, 1, 1],
+            types: vec![],
+            privates: vec![],
+            workgroup_bytes: 0,
+            buffers: vec![],
+            push_bytes: 0,
+            descriptor_arrays: vec![],
+            body: vec![],
+        };
+        let half = f.new_value(Ty::F32);
+        f.body.push(Node::Inst(Inst {
+            result: Some(half),
+            op: Op::Const(0.5f32.to_bits()),
+        }));
+        let out_val = if comps == 1 {
+            half
+        } else {
+            let v = f.new_value(out_ty);
+            f.body.push(Node::Inst(Inst {
+                result: Some(v),
+                op: Op::Construct(vec![half; comps as usize]),
+            }));
+            v
+        };
+        f.body.push(Node::Inst(Inst {
+            result: None,
+            op: Op::Export(vec![out_val]),
+        }));
+        f.body.push(Node::Inst(Inst {
+            result: None,
+            op: Op::Return,
+        }));
+
+        let bin = compile_with_fp16(&f, &Options::default(), 1).unwrap();
+        assert_eq!(bin.exports, vec![(0, 0x3)]);
+        let dis = listing(&bin.code);
+        assert!(!dis.contains('<'), "undecodable words:\n{dis}");
+        assert!(dis.matches("V_CVT_PK_RTZ_F16_F32").count() >= 2, "{dis}");
+    }
+
+    let mut fi = Function {
+        name: "frag_i32".into(),
+        stage: Stage::Fragment,
+        inputs: vec![],
+        outputs: vec![Output {
+            kind: OutputKind::Location(0),
+            ty: Ty::V(Scalar::I32, 4),
+        }],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        body: vec![],
+    };
+    let one = fi.new_value(Ty::I32);
+    let vec_i = fi.new_value(Ty::V(Scalar::I32, 4));
+    fi.body.push(Node::Inst(Inst {
+        result: Some(one),
+        op: Op::Const(1),
+    }));
+    fi.body.push(Node::Inst(Inst {
+        result: Some(vec_i),
+        op: Op::Construct(vec![one; 4]),
+    }));
+    fi.body.push(Node::Inst(Inst {
+        result: None,
+        op: Op::Export(vec![vec_i]),
+    }));
+    fi.body.push(Node::Inst(Inst {
+        result: None,
+        op: Op::Return,
+    }));
+
+    let err = compile_with_fp16(&fi, &Options::default(), 1)
+        .expect_err("integer output must reject fp16 export");
+    assert!(matches!(err, Error::Unsupported(_)), "got {err:?}");
 }

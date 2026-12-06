@@ -4582,6 +4582,11 @@ fn emit_function(
                 image_handles.insert(result.id, (*set, *binding));
             }
             Op::CombineSampledImage { image, sampler: _ } => {
+                if is_subpass_ty(&image.ty) {
+                    return Err(BackendError::Unsupported(
+                        "SubpassData CombineSampledImage not supported in bespoke backend".into(),
+                    ));
+                }
                 let result = inst.result.as_ref().ok_or_else(||
                     BackendError::Internal(
                         "CombineSampledImage without result".into()))?;
@@ -4659,6 +4664,11 @@ fn emit_function(
             }
             Op::ImageSampleImplicitLod { sampled_image, coord }
             | Op::ImageSampleExplicitLod { sampled_image, coord, .. } => {
+                if is_subpass_ty(&sampled_image.ty) {
+                    return Err(BackendError::Unsupported(
+                        "SubpassData image sample not supported in bespoke backend".into(),
+                    ));
+                }
                 let result = inst.result.as_ref().ok_or_else(||
                     BackendError::Internal(
                         "ImageSampleImplicitLod without result".into()))?;
@@ -4892,6 +4902,11 @@ fn emit_function(
             // slot; everything else (V-reg spill window,
             // 4-lane result load) follows the sample arm.
             Op::ImageGather { sampled_image, coord, component } => {
+                if is_subpass_ty(&sampled_image.ty) {
+                    return Err(BackendError::Unsupported(
+                        "SubpassData ImageGather not supported in bespoke backend".into(),
+                    ));
+                }
                 let result = inst.result.as_ref().ok_or_else(||
                     BackendError::Internal(
                         "ImageGather without result".into()))?;
@@ -4999,6 +5014,11 @@ fn emit_function(
             // it gets saved/restored across the call as
             // before).
             Op::ImageFetch { image, coord, lod, sample } => {
+                if is_subpass_ty(&image.ty) {
+                    return Err(BackendError::Unsupported(
+                        "SubpassData ImageFetch not supported in bespoke backend".into(),
+                    ));
+                }
                 if sample.is_some()
                     || matches!(
                         image.ty,
@@ -5136,6 +5156,11 @@ fn emit_function(
             // LSE atomic arm then resolves it via
             // resolve_or_make_pointer with no relocation.
             Op::ImageTexelPointer { image, coord } => {
+                if is_subpass_ty(&image.ty) {
+                    return Err(BackendError::Unsupported(
+                        "SubpassData ImageTexelPointer not supported in bespoke backend".into(),
+                    ));
+                }
                 let result = inst.result.as_ref().ok_or_else(||
                     BackendError::Internal(
                         "ImageTexelPointer without result".into()))?;
@@ -5222,6 +5247,11 @@ fn emit_function(
             // uvec2 (image2D) or uvec3 (image3D); the lane
             // count comes from the result Type variant.
             Op::ImageQuerySize(image) => {
+                if is_subpass_ty(&image.ty) {
+                    return Err(BackendError::Unsupported(
+                        "SubpassData ImageQuerySize not supported in bespoke backend".into(),
+                    ));
+                }
                 let result = inst.result.as_ref().ok_or_else(||
                     BackendError::Internal(
                         "ImageQuerySize without result".into()))?;
@@ -5259,6 +5289,12 @@ fn emit_function(
             // liveness but ignored at codegen (Tier-2 v1 is
             // single-mip from the sampler's perspective).
             Op::SampledImageQuerySizeLod { image, lod: _ } => {
+                if is_subpass_ty(&image.ty) {
+                    return Err(BackendError::Unsupported(
+                        "SubpassData SampledImageQuerySizeLod not supported in bespoke backend"
+                            .into(),
+                    ));
+                }
                 let result = inst.result.as_ref().ok_or_else(||
                     BackendError::Internal(
                         "SampledImageQuerySizeLod without result".into()))?;
@@ -5324,6 +5360,11 @@ fn emit_function(
             | Op::ImageWrite { image, coord, .. }
             | Op::ImageReadLod { image, coord, .. }
             | Op::ImageWriteLod { image, coord, .. } => {
+                if is_subpass_ty(&image.ty) {
+                    return Err(BackendError::Unsupported(
+                        "SubpassData image read/write not supported in bespoke backend".into(),
+                    ));
+                }
                 let is_write = matches!(&inst.op,
                     Op::ImageWrite { .. } | Op::ImageWriteLod { .. });
                 let is_lod = matches!(&inst.op,
@@ -7820,6 +7861,13 @@ fn emit_fragment_span_thunk(
     Some(a.into_bytes())
 }
 
+fn is_subpass_ty(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Image(d) | Type::SampledImage(d) if d.is_subpass()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8024,6 +8072,67 @@ mod tests {
                 matches!(compile(&msaa_m, target), Err(BackendError::Unsupported(_))),
                 "Dim2DMS ImageFetch without sample must return Err(Unsupported) on {target:?}"
             );
+        }
+
+        // ViewIndex and SubpassData{,Ms} must fail cleanly with Err(Unsupported).
+        let vi = Value { id: ValueId(20), ty: Type::I32 };
+        let sub_img = Value { id: ValueId(21), ty: Type::Image(ImageDimensionality::SubpassData) };
+        let sub_img_ms = Value { id: ValueId(21), ty: Type::Image(ImageDimensionality::SubpassDataMs) };
+        let cz = Value { id: ValueId(22), ty: Type::I32 };
+        let sub_coord = Value { id: ValueId(23), ty: Type::Vec2(VecElement::I32) };
+        let sub_tex = Value { id: ValueId(24), ty: Type::Vec4(VecElement::F32) };
+        let qsize = Value { id: ValueId(25), ty: Type::Vec2(VecElement::U32) };
+        let ptr_texel = Value { id: ValueId(26), ty: Type::Pointer(StorageClass::Image, Box::new(Type::F32)) };
+        let ret = Inst { op: Op::Return, result: None, source_spirv_offset: 0 };
+        let mut fs_vi = wrap_cs(vec![
+            Inst { op: Op::LoadBuiltin(BuiltinKind::ViewIndex), result: Some(vi), source_spirv_offset: 0 },
+            ret.clone(),
+        ]);
+        fs_vi.functions[0].stage = ShaderStage::Fragment;
+        fs_vi.entry_points[0].stage = ShaderStage::Fragment;
+        fs_vi.functions[0].ssbo_bindings.clear();
+
+        let mut cases = vec![fs_vi];
+        for sub in [sub_img, sub_img_ms] {
+            let mut m_read = wrap_cs(vec![
+                Inst { op: Op::ImageHandle { set: 0, binding: 0 }, result: Some(sub.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ConstInt { value: 0, kind: IntKind::I32 }, result: Some(cz.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ConstVec(vec![cz.clone(), cz.clone()]), result: Some(sub_coord.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ImageRead { image: sub.clone(), coord: sub_coord.clone() }, result: Some(sub_tex.clone()), source_spirv_offset: 0 },
+                ret.clone(),
+            ]);
+            m_read.functions[0].stage = ShaderStage::Fragment;
+            m_read.entry_points[0].stage = ShaderStage::Fragment;
+            m_read.functions[0].ssbo_bindings.clear();
+            cases.push(m_read);
+
+            cases.push(wrap_cs(vec![
+                Inst { op: Op::ImageHandle { set: 0, binding: 0 }, result: Some(sub.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ImageQuerySize(sub.clone()), result: Some(qsize.clone()), source_spirv_offset: 0 },
+                ret.clone(),
+            ]));
+            cases.push(wrap_cs(vec![
+                Inst { op: Op::ImageHandle { set: 0, binding: 0 }, result: Some(sub.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ConstInt { value: 0, kind: IntKind::I32 }, result: Some(cz.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::SampledImageQuerySizeLod { image: sub.clone(), lod: cz.clone() }, result: Some(qsize.clone()), source_spirv_offset: 0 },
+                ret.clone(),
+            ]));
+            cases.push(wrap_cs(vec![
+                Inst { op: Op::ImageHandle { set: 0, binding: 0 }, result: Some(sub.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ConstInt { value: 0, kind: IntKind::I32 }, result: Some(cz.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ConstVec(vec![cz.clone(), cz.clone()]), result: Some(sub_coord.clone()), source_spirv_offset: 0 },
+                Inst { op: Op::ImageTexelPointer { image: sub, coord: sub_coord.clone() }, result: Some(ptr_texel.clone()), source_spirv_offset: 0 },
+                ret.clone(),
+            ]));
+        }
+
+        for m in cases {
+            for target in [Target::Aarch64FreeBSD, Target::Aarch64Darwin] {
+                assert!(
+                    matches!(compile(&m, target), Err(BackendError::Unsupported(_))),
+                    "ViewIndex/SubpassData must return Err(Unsupported) on {target:?}"
+                );
+            }
         }
     }
 }

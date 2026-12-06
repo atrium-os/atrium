@@ -806,7 +806,11 @@ impl<'a> TinySkiaRenderer<'a> {
                 | FrameOp::DispatchBase
                 | FrameOp::ClearColorImage
                 | FrameOp::ClearDepthStencilImage
-                | FrameOp::UpdateBuffer => {
+                | FrameOp::UpdateBuffer
+                | FrameOp::SetViewIndex
+                | FrameOp::SetEvent
+                | FrameOp::ResetEvent
+                | FrameOp::WaitEvents => {
                     // Phase 1.3c-rect: not yet implemented. Subsequent
                     // commits add these in priority order: SetScissor
                     // (compositor uses it for partial redraw),

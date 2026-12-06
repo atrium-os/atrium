@@ -237,6 +237,18 @@ pub enum ImageDimensionality {
     Rect,
     /// Buffer texture (1D, linear layout).
     Buffer,
+    /// Subpass input attachment (`Dim = SubpassData`, `MS = 0`).
+    SubpassData,
+    /// Multisampled subpass input attachment (`Dim = SubpassData`, `MS = 1`).
+    SubpassDataMs,
+}
+
+impl ImageDimensionality {
+    /// Returns `true` for subpass input attachment dimensionalities
+    /// (`SubpassData` and `SubpassDataMs`).
+    pub const fn is_subpass(self) -> bool {
+        matches!(self, Self::SubpassData | Self::SubpassDataMs)
+    }
 }
 
 // ── Values ──────────────────────────────────────────────────────
@@ -1880,6 +1892,8 @@ pub enum BuiltinKind {
     /// supplies it as the FS entry's trailing `primitive_id`
     /// parameter.
     PrimitiveId,
+    /// `gl_ViewIndex` (Vertex / Fragment, Multiview).  i32/u32.
+    ViewIndex,
     /// `gl_FragCoord` (Fragment only).  vec4 (window-space x, y,
     /// depth z, 1/w).  Unlike the per-primitive fragment builtins
     /// above, this varies per pixel: the rasterizer passes the
