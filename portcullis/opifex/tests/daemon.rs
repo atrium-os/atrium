@@ -1090,6 +1090,631 @@ fn bootstrap_install_rechecks_ownership_under_the_activation_lock() {
     assert!(!active.join("bin/hello").exists());
 }
 
+fn sample_provenance(commit_hex_pair: &str) -> oc::source::SourceProvenance {
+    oc::source::SourceProvenance {
+        url: "https://github.com/atrium-os/atrium.git".into(),
+        commit: commit_hex_pair.repeat(20),
+        lock_sha256: "ab".repeat(32),
+        toolchains: vec!["rust@1.91.0".into()],
+        build_kind: "cargo".into(),
+        subdir: "apps/hello".into(),
+        vendor_url: String::new(),
+        vendor_sha256: String::new(),
+        source_date_epoch: 1_796_572_800,
+    }
+}
+
+fn publish_with_source(w: &W, v: &str, body: &[u8], prov: oc::source::SourceProvenance) -> PathBuf {
+    let b = w.d.join(format!("b{v}"));
+    let _ = fs::remove_dir_all(&b);
+    fs::create_dir_all(b.join("bin")).unwrap();
+    fs::write(b.join("bin/hello"), body).unwrap();
+    fs::write(
+        b.join("atrium.toml"),
+        format!(
+            "[app]\nid = \"{ID}\"\nname = \"Hello\"\nversion = \"{v}\"\nentry = \"bin/hello\"\ndescription = \"Says hello\"\n\n[capabilities]\nclipboard = true\n"
+        ),
+    )
+    .unwrap();
+    opifex::app::pack(&b, Some(&w.plat.sk)).unwrap();
+    let bytes = opifex::archive::pack(&b).unwrap();
+    let sha = oc::hex(&Sha256::digest(&bytes));
+    fs::create_dir_all(w.daemon.downloads()).unwrap();
+    fs::write(w.daemon.downloads().join(format!("{sha}.insula")), &bytes).unwrap();
+    fs::create_dir_all(w.d.join("web/example.org")).unwrap();
+    fs::write(w.d.join(format!("web/example.org/{v}.insula")), &bytes).unwrap();
+    let e = oc::release_entry_with_source(
+        &b,
+        opifex_arch(),
+        &sha,
+        bytes.len() as u64,
+        vec![format!("https://example.org/{v}.insula")],
+        &w.plat.pk,
+        1_800_000_000,
+        prov,
+    )
+    .unwrap();
+    let log = oc::Log::open(&w.d.join("cat"));
+    log.append(&[e]).unwrap();
+    log.sign_head(&w.cat.sk, now(), 14).unwrap();
+    b
+}
+
+fn write_stub_fabrica(dir: &Path, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    if !dir.exists() {
+        fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+    }
+    let p = dir.join(name);
+    fs::write(&p, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+#[test]
+fn rebuild_source_approved_enforces_auth_binding_provenance_and_verified_match() {
+    use opifex::daemon::SourceRebuildConfig;
+    let mut w = world("rebuild-match");
+    let bin_dir = w.d.join("stub-bin");
+    let src_dir = w.d.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    let marker = w.d.join("fabrica-called.txt");
+
+    let sentinel_fabrica = write_stub_fabrica(
+        &bin_dir,
+        "sentinel-fabrica",
+        &format!("echo called > '{}'\nexit 99", marker.display()),
+    );
+    let sentinel_cfg = SourceRebuildConfig {
+        fabrica_bin: Some(sentinel_fabrica),
+        source_dir: Some(src_dir.clone()),
+        ..SourceRebuildConfig::default()
+    };
+
+    // 1.0 has NO [release.source] provenance.
+    publish(&w, "1.0", &elf(1));
+    assert!(matches!(sync(&w), Response::Synced { entries: 1, .. }));
+    let sha10 = match ask(&w, 1001, Request::Describe { id: ID.into(), for_uid: None }) {
+        Response::Described { app } => {
+            assert_eq!(app.source_summary, None);
+            app.manifest_sha256
+        }
+        other => panic!("{other:?}"),
+    };
+
+    let req = |id: &str, sha: &str, for_uid: u32| Request::RebuildSourceApproved {
+        id: id.into(),
+        manifest_sha256: sha.into(),
+        for_uid,
+    };
+
+    // Non-sheet, non-root caller is refused.
+    assert!(
+        err(w.daemon.handle_with_rebuild(1001, req(ID, &sha10, 1001), &sentinel_cfg))
+            .contains("install sheet")
+    );
+    // When sheet_uid is None, even 65042 is refused.
+    w.daemon.sheet_uid = None;
+    assert!(
+        err(w.daemon.handle_with_rebuild(65042, req(ID, &sha10, 1001), &sentinel_cfg))
+            .contains("install sheet")
+    );
+    w.daemon.sheet_uid = Some(65042);
+
+    // Invalid app ids and invalid manifest_sha256 are rejected before invoking fabrica.
+    for bad_id in ["dev.local.org.atrium.hello", "../etc.passwd", "nodot", ""] {
+        assert!(
+            err(w.daemon.handle_with_rebuild(65042, req(bad_id, &sha10, 1001), &sentinel_cfg))
+                .contains("source rebuild")
+        );
+    }
+    for bad_sha in ["short", &"AB".repeat(32), &"zz".repeat(32)] {
+        assert!(
+            err(w.daemon.handle_with_rebuild(65042, req(ID, bad_sha, 1001), &sentinel_cfg))
+                .contains("manifest_sha256")
+        );
+    }
+
+    // Release without [release.source] fails closed with "source not published".
+    let no_src_err = err(w.daemon.handle_with_rebuild(65042, req(ID, &sha10, 1001), &sentinel_cfg));
+    assert!(no_src_err.contains("source not published"), "got: {no_src_err}");
+    assert!(!marker.exists(), "fabrica must never be invoked when source is absent");
+
+    // 1.1 publishes signed [release.source] provenance.
+    let bundle11 = publish_with_source(&w, "1.1", &elf(11), sample_provenance("a1"));
+    assert!(matches!(sync(&w), Response::Synced { entries: 2, .. }));
+    let sha11 = match ask(&w, 1001, Request::Describe { id: ID.into(), for_uid: None }) {
+        Response::Described { app } => {
+            assert_eq!(
+                app.source_summary.as_deref(),
+                Some("Source: github.com/atrium-os/atrium@a1a1a1a1a1a1 (cargo)")
+            );
+            app.manifest_sha256
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_ne!(sha10, sha11);
+
+    // Stale manifest_sha256 from 1.0 is refused after 1.1 synced.
+    let stale_err = err(w.daemon.handle_with_rebuild(65042, req(ID, &sha10, 1001), &sentinel_cfg));
+    assert!(stale_err.contains("catalog changed"), "got: {stale_err}");
+    assert!(!marker.exists(), "fabrica must never be invoked on stale manifest_sha256");
+
+    // VerifiedMatch stub: audits temp file/dir modes (0600 release.toml, 0700 parent, 0700 --out),
+    // checks scrubbed ambient secret env var, and copies verified b1.1 into --out.
+    let audit_log = w.d.join("fabrica-audit.txt");
+    let match_fabrica = write_stub_fabrica(
+        &bin_dir,
+        "match-fabrica",
+        &format!(
+            r#"
+mode_of() {{ stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }}
+sub="$1"; shift
+rel="$1"; shift
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --out) out="$2"; shift 2 ;;
+    --source-dir|--vendor-dir|--vendor-archive|--fetch-cmd|--fetch-dir|--jaild-socket) shift 2 ;;
+    *) shift ;;
+  esac
+done
+parent="$(dirname "$rel")"
+printf 'sub=%s rel=%s parent=%s out=%s secret=%s\n' \
+  "$sub" "$(mode_of "$rel")" "$(mode_of "$parent")" "$(mode_of "$out")" "${{ARCA_TEST_SECRET:-absent}}" \
+  > '{}'
+cp -R '{}'/. "$out"/
+"#,
+            audit_log.display(),
+            bundle11.display()
+        ),
+    );
+    let match_cfg = SourceRebuildConfig {
+        fabrica_bin: Some(match_fabrica),
+        source_dir: Some(src_dir),
+        ..SourceRebuildConfig::default()
+    };
+
+    // Ensure ambient secrets are scrubbed when opifexd invokes fabrica.
+    std::env::set_var("ARCA_TEST_SECRET", "must-not-leak");
+    let resp = w.daemon.handle_with_rebuild(65042, req(ID, &sha11, 1001), &match_cfg);
+    std::env::remove_var("ARCA_TEST_SECRET");
+    assert_eq!(resp, Response::Done { id: ID.into(), version: "1.1".into() });
+
+    let audit = fs::read_to_string(&audit_log).unwrap();
+    assert_eq!(
+        audit.trim(),
+        "sub=rebuild-release rel=600 parent=700 out=700 secret=absent",
+        "unexpected fabrica invocation environment/permissions: {audit}"
+    );
+
+    // Installed binary and record preserve publisher identity and record for_uid (1001).
+    let app_dir = w.daemon.root.join("apps").join(ID);
+    assert_eq!(fs::read(app_dir.join("bin/hello")).unwrap(), elf(11));
+    let rec = w.daemon.store().get(ID).unwrap().unwrap();
+    assert_eq!(rec.version, "1.1");
+    assert_eq!(rec.source, "catalog:Atrium");
+    assert_eq!(rec.publisher, oc::key_id(&w.plat.pk).unwrap());
+    assert_eq!(rec.installed_by, 1001, "must be recorded for the person, not the sheet");
+
+    // Temp job directory cleaned up via RAII Drop.
+    assert_eq!(fs::read_dir(w.daemon.state.join("rebuild")).unwrap().count(), 0);
+}
+
+#[test]
+fn rebuild_source_approved_refuses_diverged_and_tampered_outputs_without_mutating_apps() {
+    use opifex::daemon::SourceRebuildConfig;
+    let w = world("rebuild-diverge");
+    let bin_dir = w.d.join("stub-bin");
+    let src_dir = w.d.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    // Install 1.0 first so we can verify installed apps remain completely untouched.
+    publish(&w, "1.0", &elf(1));
+    sync(&w);
+    assert_eq!(
+        ask(&w, 0, Request::Install { id: ID.into() }),
+        Response::Done { id: ID.into(), version: "1.0".into() }
+    );
+
+    // Publish 1.1 with signed provenance.
+    let bundle11 = publish_with_source(&w, "1.1", &elf(11), sample_provenance("b2"));
+    sync(&w);
+    let sha11 = match ask(&w, 1001, Request::Describe { id: ID.into(), for_uid: None }) {
+        Response::Described { app } => app.manifest_sha256,
+        other => panic!("{other:?}"),
+    };
+
+    // Prepare a diverged unsigned dev.local.org.atrium.hello fixture matching fabrica's Diverged output.
+    let dev_fixture = w.d.join("diverged-dev");
+    fs::create_dir_all(dev_fixture.join("bin")).unwrap();
+    fs::write(dev_fixture.join("bin/hello"), elf(99)).unwrap();
+    let dev_entries = opifex::content::index_tree(&dev_fixture).unwrap();
+    let dev_idx = opifex::content::index_text(&dev_entries);
+    let dev_digest = opifex::content::digest_text(&dev_idx);
+    fs::write(dev_fixture.join("content.index"), &dev_idx).unwrap();
+    fs::write(
+        dev_fixture.join("atrium.toml"),
+        format!(
+            "[app]\nid = \"dev.local.{ID}\"\nname = \"Hello\"\nversion = \"1.1\"\nentry = \"bin/hello\"\ndescription = \"Says hello\"\n\n[bundle]\ncontent = \"{dev_digest}\"\n\n[capabilities]\nclipboard = true\n"
+        ),
+    )
+    .unwrap();
+
+    let copy_script = |src: &Path, extra: &str| {
+        format!(
+            r#"
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --out) out="$2"; shift 2 ;;
+    --source-dir|--vendor-dir|--vendor-archive|--fetch-cmd|--fetch-dir|--jaild-socket) shift 2 ;;
+    *) shift ;;
+  esac
+done
+cp -R '{}'/. "$out"/
+{extra}
+"#,
+            src.display()
+        )
+    };
+
+    let req = Request::RebuildSourceApproved {
+        id: ID.into(),
+        manifest_sha256: sha11,
+        for_uid: 1001,
+    };
+
+    // Case 1: Diverged -> dev.local.* unsigned bundle: MUST fail and leave 1.0 untouched.
+    let div_fabrica = write_stub_fabrica(&bin_dir, "div-fabrica", &copy_script(&dev_fixture, ""));
+    let div_cfg = SourceRebuildConfig {
+        fabrica_bin: Some(div_fabrica),
+        source_dir: Some(src_dir.clone()),
+        ..SourceRebuildConfig::default()
+    };
+    let div_err = err(w.daemon.handle_with_rebuild(65042, req.clone(), &div_cfg));
+    assert!(div_err.contains("diverged"), "got: {div_err}");
+    assert!(!w.daemon.root.join("apps").join(format!("dev.local.{ID}")).exists());
+    assert_eq!(w.daemon.store().get(ID).unwrap().unwrap().version, "1.0");
+    assert_eq!(fs::read(w.daemon.root.join("apps").join(ID).join("bin/hello")).unwrap(), elf(1));
+    assert_eq!(fs::read_dir(w.daemon.state.join("rebuild")).unwrap().count(), 0);
+
+    // Case 2: Missing atrium.toml.sig on matching manifest -> refused.
+    let nosig_fabrica = write_stub_fabrica(
+        &bin_dir,
+        "nosig-fabrica",
+        &copy_script(&bundle11, r#"rm -f "$out/atrium.toml.sig""#),
+    );
+    let nosig_err = err(w.daemon.handle_with_rebuild(
+        65042,
+        req.clone(),
+        &SourceRebuildConfig {
+            fabrica_bin: Some(nosig_fabrica),
+            source_dir: Some(src_dir.clone()),
+            ..SourceRebuildConfig::default()
+        },
+    ));
+    assert!(nosig_err.contains("atrium.toml.sig"), "got: {nosig_err}");
+    assert_eq!(w.daemon.store().get(ID).unwrap().unwrap().version, "1.0");
+
+    // Case 3: Wrong signer's atrium.toml.sig -> refused.
+    let rogue = key(99);
+    let manifest11 = fs::read(bundle11.join("atrium.toml")).unwrap();
+    let rogue_sig_der = portcullis_sig::sign(&manifest11, &rogue.sk).unwrap();
+    let rogue_sig_path = w.d.join("rogue.sig");
+    fs::write(&rogue_sig_path, rogue_sig_der).unwrap();
+    let badsig_fabrica = write_stub_fabrica(
+        &bin_dir,
+        "badsig-fabrica",
+        &copy_script(
+            &bundle11,
+            &format!(r#"cp '{}' "$out/atrium.toml.sig""#, rogue_sig_path.display()),
+        ),
+    );
+    let badsig_err = err(w.daemon.handle_with_rebuild(
+        65042,
+        req.clone(),
+        &SourceRebuildConfig {
+            fabrica_bin: Some(badsig_fabrica),
+            source_dir: Some(src_dir.clone()),
+            ..SourceRebuildConfig::default()
+        },
+    ));
+    assert!(badsig_err.contains("signature"), "got: {badsig_err}");
+    assert_eq!(w.daemon.store().get(ID).unwrap().unwrap().version, "1.0");
+
+    // Case 4: Tampered binary after content.index -> caught by verified staging, 1.0 untouched.
+    let tamper_fabrica = write_stub_fabrica(
+        &bin_dir,
+        "tamper-fabrica",
+        &copy_script(&bundle11, r#"printf 'X' >> "$out/bin/hello""#),
+    );
+    let tamper_err = err(w.daemon.handle_with_rebuild(
+        65042,
+        req,
+        &SourceRebuildConfig {
+            fabrica_bin: Some(tamper_fabrica),
+            source_dir: Some(src_dir),
+            ..SourceRebuildConfig::default()
+        },
+    ));
+    assert!(
+        tamper_err.contains("bigger than the index") || tamper_err.contains("not the file"),
+        "got: {tamper_err}"
+    );
+    assert_eq!(w.daemon.store().get(ID).unwrap().unwrap().version, "1.0");
+    assert_eq!(fs::read(w.daemon.root.join("apps").join(ID).join("bin/hello")).unwrap(), elf(1));
+    assert_eq!(fs::read_dir(w.daemon.state.join("rebuild")).unwrap().count(), 0);
+}
+
+#[test]
+fn rebuild_source_approved_bounds_timeout_output_and_rejects_unsafe_fabrica() {
+    use opifex::daemon::SourceRebuildConfig;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let w = world("rebuild-hardening");
+    let bin_dir = w.d.join("stub-bin");
+    let src_dir = w.d.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    publish_with_source(&w, "1.0", &elf(1), sample_provenance("c3"));
+    sync(&w);
+    let sha = match ask(&w, 1001, Request::Describe { id: ID.into(), for_uid: None }) {
+        Response::Described { app } => app.manifest_sha256,
+        other => panic!("{other:?}"),
+    };
+    let req = Request::RebuildSourceApproved {
+        id: ID.into(),
+        manifest_sha256: sha,
+        for_uid: 1001,
+    };
+
+    // Bare name ($PATH lookup), symlink, and world-writable fabrica binaries are all refused.
+    let ok_stub = write_stub_fabrica(&bin_dir, "ok-stub", "exit 0");
+    let link_stub = bin_dir.join("link-stub");
+    std::os::unix::fs::symlink(&ok_stub, &link_stub).unwrap();
+    let ww_stub = write_stub_fabrica(&bin_dir, "ww-stub", "exit 0");
+    fs::set_permissions(&ww_stub, fs::Permissions::from_mode(0o777)).unwrap();
+    for bad in [PathBuf::from("fabrica"), link_stub, ww_stub] {
+        let e = err(w.daemon.handle_with_rebuild(
+            65042,
+            req.clone(),
+            &SourceRebuildConfig {
+                fabrica_bin: Some(bad.clone()),
+                source_dir: Some(src_dir.clone()),
+                ..SourceRebuildConfig::default()
+            },
+        ));
+        assert!(e.contains("source rebuild"), "expected refusal for {}: {e}", bad.display());
+    }
+
+    // Hanging fabrica is killed by bounded wall-clock timeout without wedging opifexd.
+    let hang_stub = write_stub_fabrica(&bin_dir, "hang-stub", "sleep 30");
+    let start = Instant::now();
+    let hang_err = err(w.daemon.handle_with_rebuild(
+        65042,
+        req.clone(),
+        &SourceRebuildConfig {
+            fabrica_bin: Some(hang_stub),
+            source_dir: Some(src_dir.clone()),
+            timeout: Duration::from_secs(1),
+            ..SourceRebuildConfig::default()
+        },
+    ));
+    assert!(hang_err.contains("timed out"), "got: {hang_err}");
+    assert!(start.elapsed() < Duration::from_secs(8), "timeout wait took too long: {:?}", start.elapsed());
+    assert_eq!(fs::read_dir(w.daemon.state.join("rebuild")).unwrap().count(), 0);
+
+    // Chatty failing fabrica emitting >128 KiB + ANSI escapes produces bounded printable-ASCII error.
+    let chatty_stub = write_stub_fabrica(
+        &bin_dir,
+        "chatty-stub",
+        "printf '\\033[31mboom ' >&2; dd if=/dev/zero bs=1024 count=160 2>/dev/null | tr '\\0' 'A' >&2; exit 2",
+    );
+    let chatty_err = err(w.daemon.handle_with_rebuild(
+        65042,
+        req.clone(),
+        &SourceRebuildConfig {
+            fabrica_bin: Some(chatty_stub),
+            source_dir: Some(src_dir.clone()),
+            timeout: Duration::from_secs(10),
+            ..SourceRebuildConfig::default()
+        },
+    ));
+    assert!(chatty_err.contains("status 2"), "got: {chatty_err}");
+    assert!(chatty_err.len() <= 600, "diagnostic unbounded: {}", chatty_err.len());
+    assert!(!chatty_err.contains('\x1b'));
+    assert!(chatty_err.bytes().all(|b| (0x20..=0x7e).contains(&b)));
+    assert_eq!(fs::read_dir(w.daemon.state.join("rebuild")).unwrap().count(), 0);
+
+    // Pre-existing world-writable or symlinked state/rebuild directory is refused fail-closed.
+    let rebuild_dir = w.daemon.state.join("rebuild");
+    fs::set_permissions(&rebuild_dir, fs::Permissions::from_mode(0o777)).unwrap();
+    let ww_dir_err = err(w.daemon.handle_with_rebuild(
+        65042,
+        req.clone(),
+        &SourceRebuildConfig {
+            fabrica_bin: Some(ok_stub.clone()),
+            source_dir: Some(src_dir.clone()),
+            ..SourceRebuildConfig::default()
+        },
+    ));
+    assert!(ww_dir_err.contains("world-writable"), "got: {ww_dir_err}");
+    fs::remove_dir_all(&rebuild_dir).unwrap();
+    let real_target = w.d.join("symlink-target");
+    fs::create_dir_all(&real_target).unwrap();
+    std::os::unix::fs::symlink(&real_target, &rebuild_dir).unwrap();
+    let link_dir_err = err(w.daemon.handle_with_rebuild(
+        65042,
+        req.clone(),
+        &SourceRebuildConfig {
+            fabrica_bin: Some(ok_stub),
+            source_dir: Some(src_dir.clone()),
+            ..SourceRebuildConfig::default()
+        },
+    ));
+    assert!(link_dir_err.contains("not a non-symlink directory"), "got: {link_dir_err}");
+    fs::remove_file(&rebuild_dir).unwrap();
+
+    // Detached grandchild holding stdout/stderr open cannot block run_fabrica_bounded past grace.
+    let grandchild_stub = write_stub_fabrica(&bin_dir, "grandchild-stub", "(sleep 3 &) ; echo fail >&2 ; exit 3");
+    let g_start = Instant::now();
+    let g_err = err(w.daemon.handle_with_rebuild(
+        65042,
+        req,
+        &SourceRebuildConfig {
+            fabrica_bin: Some(grandchild_stub),
+            source_dir: Some(src_dir),
+            timeout: Duration::from_secs(10),
+            ..SourceRebuildConfig::default()
+        },
+    ));
+    assert!(g_err.contains("status 3"), "got: {g_err}");
+    assert!(g_start.elapsed() < Duration::from_secs(2), "grandchild blocked wait: {:?}", g_start.elapsed());
+}
+
+#[test]
+fn rebuild_source_approved_releases_lock_during_build_and_rejects_concurrent_catalog_change() {
+    use opifex::daemon::SourceRebuildConfig;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let w = Arc::new(world("rebuild-concurrent"));
+    let bin_dir = w.d.join("stub-bin");
+    let src_dir = w.d.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    let bundle10 = publish_with_source(&w, "1.0", &elf(10), sample_provenance("d4"));
+    assert!(matches!(sync(&w), Response::Synced { entries: 1, .. }));
+    let sha10 = match ask(&w, 1001, Request::Describe { id: ID.into(), for_uid: None }) {
+        Response::Described { app } => app.manifest_sha256,
+        other => panic!("{other:?}"),
+    };
+
+    // Part A: slow stub fabrica signals `started` then waits for `release`; while it runs,
+    // concurrent read-only requests MUST complete without blocking on Daemon::lock.
+    let started_a = w.d.join("started-a");
+    let release_a = w.d.join("release-a");
+    let gated_stub = |name: &str, started: &Path, release: &Path, bundle: &Path| {
+        write_stub_fabrica(
+            &bin_dir,
+            name,
+            &format!(
+                r#"
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --out) out="$2"; shift 2 ;;
+    --source-dir|--vendor-dir|--vendor-archive|--fetch-cmd|--fetch-dir|--jaild-socket) shift 2 ;;
+    *) shift ;;
+  esac
+done
+touch '{}'
+i=0
+while [ ! -f '{}' ] && [ "$i" -lt 200 ]; do
+  sleep 0.05
+  i=$((i + 1))
+done
+cp -R '{}'/. "$out"/
+"#,
+                started.display(),
+                release.display(),
+                bundle.display()
+            ),
+        )
+    };
+
+    let stub_a = gated_stub("gated-a", &started_a, &release_a, &bundle10);
+    let w_bg = Arc::clone(&w);
+    let src_bg = src_dir.clone();
+    let sha10_bg = sha10.clone();
+    let rebuild_thr = std::thread::spawn(move || {
+        w_bg.daemon.handle_with_rebuild(
+            65042,
+            Request::RebuildSourceApproved {
+                id: ID.into(),
+                manifest_sha256: sha10_bg,
+                for_uid: 1001,
+            },
+            &SourceRebuildConfig {
+                fabrica_bin: Some(stub_a),
+                source_dir: Some(src_bg),
+                timeout: Duration::from_secs(15),
+                ..SourceRebuildConfig::default()
+            },
+        )
+    });
+
+    let wait_start = Instant::now();
+    while !started_a.exists() {
+        assert!(wait_start.elapsed() < Duration::from_secs(5), "stub A did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // While stub A is paused mid-build, read-only requests complete immediately (no lock held).
+    let ro_start = Instant::now();
+    assert!(matches!(ask(&w, 1001, Request::Installed), Response::Installed { .. }));
+    assert!(matches!(
+        ask(&w, 1001, Request::Describe { id: ID.into(), for_uid: None }),
+        Response::Described { .. }
+    ));
+    assert!(matches!(ask(&w, 1001, Request::Updates), Response::Updates { .. }));
+    assert!(ro_start.elapsed() < Duration::from_secs(2), "read-only ops blocked: {:?}", ro_start.elapsed());
+
+    fs::write(&release_a, b"go").unwrap();
+    assert_eq!(rebuild_thr.join().unwrap(), Response::Done { id: ID.into(), version: "1.0".into() });
+    assert_eq!(w.daemon.store().get(ID).unwrap().unwrap().version, "1.0");
+
+    // Part B: TOCTOU guard — while 1.1 is rebuilding unlocked, 1.2 is published and synced;
+    // Phase 3 re-check under lock MUST fail closed and never install stale 1.1.
+    let bundle11 = publish_with_source(&w, "1.1", &elf(11), sample_provenance("e5"));
+    assert!(matches!(sync(&w), Response::Synced { entries: 2, .. }));
+    let sha11 = match ask(&w, 1001, Request::Describe { id: ID.into(), for_uid: None }) {
+        Response::Described { app } => app.manifest_sha256,
+        other => panic!("{other:?}"),
+    };
+
+    let started_b = w.d.join("started-b");
+    let release_b = w.d.join("release-b");
+    let stub_b = gated_stub("gated-b", &started_b, &release_b, &bundle11);
+    let w_bg2 = Arc::clone(&w);
+    let src_bg2 = src_dir;
+    let rebuild_thr2 = std::thread::spawn(move || {
+        w_bg2.daemon.handle_with_rebuild(
+            65042,
+            Request::RebuildSourceApproved {
+                id: ID.into(),
+                manifest_sha256: sha11,
+                for_uid: 1001,
+            },
+            &SourceRebuildConfig {
+                fabrica_bin: Some(stub_b),
+                source_dir: Some(src_bg2),
+                timeout: Duration::from_secs(15),
+                ..SourceRebuildConfig::default()
+            },
+        )
+    });
+
+    let wait_start2 = Instant::now();
+    while !started_b.exists() {
+        assert!(wait_start2.elapsed() < Duration::from_secs(5), "stub B did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Publish and sync 1.2 while 1.1 is mid-rebuild, then release stub B.
+    publish_with_source(&w, "1.2", &elf(12), sample_provenance("f6"));
+    assert!(matches!(sync(&w), Response::Synced { entries: 3, .. }));
+    fs::write(&release_b, b"go").unwrap();
+
+    let toctou_err = err(rebuild_thr2.join().unwrap());
+    assert!(toctou_err.contains("catalog changed"), "got: {toctou_err}");
+    // Installed app must remain 1.0 (stale 1.1 never committed).
+    assert_eq!(w.daemon.store().get(ID).unwrap().unwrap().version, "1.0");
+    assert_eq!(fs::read(w.daemon.root.join("apps").join(ID).join("bin/hello")).unwrap(), elf(10));
+    assert_eq!(fs::read_dir(w.daemon.state.join("rebuild")).unwrap().count(), 0);
+}
+
 #[path = "renderer/cases.rs"]
 mod renderer_cases;
 

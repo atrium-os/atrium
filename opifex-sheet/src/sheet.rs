@@ -9,6 +9,7 @@ use opifex::proto::Described;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Install,
+    RebuildFromSource,
     NotNow,
 }
 
@@ -17,7 +18,8 @@ pub enum Do {
     Nothing,
     Redraw,
     NextPage,
-    /// Spend `token` with frescod; if it counts, Install.
+    /// Spend `token` with frescod; if it counts, perform the pending approval action
+    /// (`Install` or `RebuildFromSource`).
     Spend { token: [u8; 16] },
     Done(Outcome),
 }
@@ -25,10 +27,12 @@ pub enum Do {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Row {
     Install,
+    RebuildFromSource,
     NotNow,
 }
 
 pub const ROWS: [Row; 2] = [Row::Install, Row::NotNow];
+pub const ROWS_WITH_REBUILD: [Row; 3] = [Row::Install, Row::RebuildFromSource, Row::NotNow];
 
 /// How a line of text is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +62,7 @@ pub struct Sheet {
     pub source_summary: Option<String>,
     page: usize,
     pub focus: usize,
+    pending: Outcome,
     pub notice: Option<&'static str>,
 }
 
@@ -67,18 +72,67 @@ impl Sheet {
             .source_summary
             .as_deref()
             .and_then(opifex::proto::sanitize_source_summary);
-        // Not now is the default: Enter alone never installs.
-        Sheet { app, adding: None, source_summary, page: 0, focus: 1, notice: None }
+        let mut sheet = Sheet {
+            app,
+            adding: None,
+            source_summary,
+            page: 0,
+            focus: 1,
+            pending: Outcome::Install,
+            notice: None,
+        };
+        // Not now is always the default: Enter alone never installs or rebuilds.
+        sheet.focus = sheet.not_now_index();
+        sheet
     }
 
     pub fn catalog(a: Adding) -> Sheet {
-        Sheet { app: Described::default(), adding: Some(a), source_summary: None, page: 0, focus: 1, notice: None }
+        Sheet {
+            app: Described::default(),
+            adding: Some(a),
+            source_summary: None,
+            page: 0,
+            focus: 1,
+            pending: Outcome::Install,
+            notice: None,
+        }
     }
 
     /// Override the displayed source provenance line, sanitizing and bounding it.
     pub fn with_source_summary(mut self, summary: Option<&str>) -> Sheet {
         self.source_summary = summary.and_then(opifex::proto::sanitize_source_summary);
+        self.focus = self.not_now_index();
+        self.pending = Outcome::Install;
         self
+    }
+
+    /// Whether this sheet offers the interactive *Rebuild from source* row.
+    pub fn can_rebuild_from_source(&self) -> bool {
+        self.adding.is_none()
+            && !self.app.local
+            && !self.runtime_only()
+            && self.app.kind == "app"
+            && self
+                .source_summary
+                .as_deref()
+                .and_then(opifex::proto::sanitize_source_summary)
+                .is_some()
+    }
+
+    /// Action rows shown on this sheet, top down.
+    /// Keeps the exact 2-row `[Install, NotNow]` layout unless signed source
+    /// provenance is available on a non-local, non-runtime-only catalog install.
+    pub fn rows(&self) -> &'static [Row] {
+        if self.can_rebuild_from_source() {
+            &ROWS_WITH_REBUILD
+        } else {
+            &ROWS
+        }
+    }
+
+    /// Index of `Row::NotNow` in [`Sheet::rows`] (always the default focus).
+    pub fn not_now_index(&self) -> usize {
+        self.rows().len() - 1
     }
 
     /// The sanitized source provenance line shown for a release, if applicable.
@@ -229,26 +283,47 @@ impl Sheet {
             (Row::Install, _) if self.adding.is_some() => "Add",
             (Row::Install, false) => "Install",
             (Row::Install, true) => "Update",
+            (Row::RebuildFromSource, _) => "Rebuild from source",
             (Row::NotNow, _) => "Not now",
         }
     }
 
     pub fn press(&mut self, i: usize, token: [u8; 16]) -> Do {
-        match ROWS.get(i) {
-            Some(Row::Install) => Do::Spend { token },
-            Some(Row::NotNow) => Do::Done(Outcome::NotNow),
+        match self.rows().get(i).copied() {
+            Some(Row::Install) => {
+                self.pending = Outcome::Install;
+                Do::Spend { token }
+            }
+            Some(Row::RebuildFromSource) => {
+                if self.more() {
+                    return Do::Nothing;
+                }
+                self.pending = Outcome::RebuildFromSource;
+                Do::Spend { token }
+            }
+            Some(Row::NotNow) => {
+                self.pending = Outcome::Install;
+                Do::Done(Outcome::NotNow)
+            }
             None => Do::Nothing,
         }
     }
 
-    /// What frescod said of the press on Install.
+    /// What frescod said of the press on Install or Rebuild from source.
     pub fn spent(&mut self, counted: bool) -> Do {
         if counted && self.more() {
             self.page += 1;
-            self.focus = 1;
+            self.focus = self.not_now_index();
+            self.pending = Outcome::Install;
             Do::NextPage
         } else if counted {
-            Do::Done(Outcome::Install)
+            let outcome = if self.pending == Outcome::RebuildFromSource && self.can_rebuild_from_source() {
+                Outcome::RebuildFromSource
+            } else {
+                Outcome::Install
+            };
+            self.pending = Outcome::Install;
+            Do::Done(outcome)
         } else {
             self.notice = Some("That press didn't count: the sheet was covered or had just moved. Press again.");
             Do::Redraw
@@ -256,14 +331,21 @@ impl Sheet {
     }
 
     pub fn key(&mut self, k: Key, token: [u8; 16]) -> Do {
+        let rows = self.rows();
+        let n = rows.len();
+        let cur = self.focus.min(n - 1);
         match k {
-            Key::Up | Key::Down | Key::Tab => {
-                self.focus = 1 - self.focus;
+            Key::Up => {
+                self.focus = (cur + n - 1) % n;
+                Do::Redraw
+            }
+            Key::Down | Key::Tab => {
+                self.focus = (cur + 1) % n;
                 Do::Redraw
             }
             // frescod counts a key for PROMPT only if it is Enter.
-            Key::Enter => self.press(self.focus, token),
-            Key::Space if self.focus == 1 => Do::Done(Outcome::NotNow),
+            Key::Enter => self.press(cur, token),
+            Key::Space if rows.get(cur) == Some(&Row::NotNow) => Do::Done(Outcome::NotNow),
             Key::Escape => Do::Done(Outcome::NotNow),
             Key::Space | Key::Other => Do::Nothing,
         }
@@ -457,5 +539,135 @@ mod tests {
         sheet.source_summary = Some("\x1b[31m\r\n\t\0\u{202E}   ".into());
         assert_eq!(sheet.source_line().as_deref(), Some("Source: not published"));
         assert!(sheet.lines().contains(&("Source: not published".into(), Tone::Quiet)));
+        assert_eq!(sheet.rows(), &ROWS);
+    }
+
+    #[test]
+    fn rebuild_from_source_row_only_appears_with_signed_catalog_provenance() {
+        // Without source_summary: exact 2-row [Install, NotNow] layout, focus on NotNow (1).
+        let no_src = Sheet::new(described(None));
+        assert_eq!(no_src.rows(), &ROWS);
+        assert_eq!(no_src.focus, 1);
+
+        // Catalog addition: exact 2-row layout.
+        let cat = Sheet::catalog(Adding {
+            name: "Example".into(),
+            url: "https://example.org/cat/".into(),
+            root_sha256: "ab".repeat(32),
+            warning: "warn".into(),
+        });
+        assert_eq!(cat.rows(), &ROWS);
+        assert_eq!(cat.focus, 1);
+
+        // Local side-load even with source_summary: exact 2-row layout.
+        let local = Sheet::new(Described {
+            local: true,
+            source_summary: Some("Source: github.com/atrium-os/atrium@a1b2c3d4e5f6 (cargo)".into()),
+            ..described(None)
+        });
+        assert_eq!(local.rows(), &ROWS);
+        assert_eq!(local.focus, 1);
+
+        // Runtime-only update even with source_summary: exact 2-row layout.
+        let rt_only = Sheet::new(Described {
+            runtime_only: true,
+            source_summary: Some("Source: github.com/atrium-os/atrium@a1b2c3d4e5f6 (cargo)".into()),
+            ..described(None)
+        });
+        assert_eq!(rt_only.rows(), &ROWS);
+        assert_eq!(rt_only.focus, 1);
+
+        // Non-app package (e.g. font) even with source_summary: exact 2-row layout.
+        let font = Sheet::new(Described {
+            kind: "font".into(),
+            source_summary: Some("Source: github.com/atrium-os/atrium@a1b2c3d4e5f6 (cargo)".into()),
+            ..described(None)
+        });
+        assert_eq!(font.rows(), &ROWS);
+        assert_eq!(font.focus, 1);
+        assert!(!font.can_rebuild_from_source());
+
+        // Catalog release with signed provenance: 3-row [Install, RebuildFromSource, NotNow],
+        // default focus strictly on NotNow (index 2).
+        let with_src = Sheet::new(Described {
+            source_summary: Some("Source: github.com/atrium-os/atrium@a1b2c3d4e5f6 (cargo)".into()),
+            ..described(None)
+        });
+        assert_eq!(with_src.rows(), &ROWS_WITH_REBUILD);
+        assert_eq!(with_src.focus, 2, "Not now must keep default focus");
+        assert_eq!(with_src.label(Row::Install), "Install");
+        assert_eq!(with_src.label(Row::RebuildFromSource), "Rebuild from source");
+        assert_eq!(with_src.label(Row::NotNow), "Not now");
+
+        // with_source_summary keeps default focus on NotNow as row count changes.
+        let upgraded = no_src.with_source_summary(Some("github.com/atrium-os/atrium@a1b2c3d4e5f6 (cargo)"));
+        assert_eq!(upgraded.rows(), &ROWS_WITH_REBUILD);
+        assert_eq!(upgraded.focus, 2);
+        let downgraded = upgraded.with_source_summary(None);
+        assert_eq!(downgraded.rows(), &ROWS);
+        assert_eq!(downgraded.focus, 1);
+    }
+
+    #[test]
+    fn rebuild_from_source_requires_counted_press_and_preserves_notnow_default() {
+        let mut s = Sheet::new(Described {
+            source_summary: Some("Source: github.com/atrium-os/atrium@a1b2c3d4e5f6 (cargo)".into()),
+            ..described(None)
+        });
+        // Default focus is NotNow (2): Enter or Space alone never installs or rebuilds.
+        assert_eq!(s.focus, 2);
+        assert_eq!(s.key(Key::Enter, [1; 16]), Do::Done(Outcome::NotNow));
+        assert_eq!(s.key(Key::Space, [1; 16]), Do::Done(Outcome::NotNow));
+
+        // Up once moves to RebuildFromSource (1); Space is ignored (frescod only counts Enter).
+        assert_eq!(s.key(Key::Up, [0; 16]), Do::Redraw);
+        assert_eq!(s.focus, 1);
+        assert_eq!(s.key(Key::Space, [2; 16]), Do::Nothing);
+        assert_eq!(s.key(Key::Enter, [2; 16]), Do::Spend { token: [2; 16] });
+        // Uncounted press shows notice and never triggers RebuildFromSource.
+        assert_eq!(s.spent(false), Do::Redraw);
+        assert!(s.lines().iter().any(|(l, t)| l.contains("didn't count") && *t == Tone::Marked));
+        // Counted press triggers Outcome::RebuildFromSource.
+        assert_eq!(s.press(1, [3; 16]), Do::Spend { token: [3; 16] });
+        assert_eq!(s.spent(true), Do::Done(Outcome::RebuildFromSource));
+
+        // Pressing Install (0) after a failed RebuildFromSource spend switches pending back to Install.
+        assert_eq!(s.press(1, [4; 16]), Do::Spend { token: [4; 16] });
+        assert_eq!(s.spent(false), Do::Redraw);
+        assert_eq!(s.press(0, [5; 16]), Do::Spend { token: [5; 16] });
+        assert_eq!(s.spent(true), Do::Done(Outcome::Install));
+
+        // Keyboard cycling across all 3 rows works cleanly in both directions.
+        s.focus = 2;
+        assert_eq!(s.key(Key::Down, [0; 16]), Do::Redraw);
+        assert_eq!(s.focus, 0);
+        assert_eq!(s.key(Key::Tab, [0; 16]), Do::Redraw);
+        assert_eq!(s.focus, 1);
+        assert_eq!(s.key(Key::Tab, [0; 16]), Do::Redraw);
+        assert_eq!(s.focus, 2);
+        assert_eq!(s.press(2, [6; 16]), Do::Done(Outcome::NotNow));
+        assert_eq!(s.press(3, [6; 16]), Do::Nothing);
+    }
+
+    #[test]
+    fn rebuild_from_source_cannot_bypass_multipage_runtime_consent() {
+        let mut app = described(None);
+        app.source_summary = Some("Source: github.com/atrium-os/atrium@a1b2c3d4e5f6 (cargo)".into());
+        app.runtime_updates = vec!["org.atrium.codec 1.0".into(); 12];
+        let mut sheet = Sheet::new(app);
+        assert_eq!(sheet.rows(), &ROWS_WITH_REBUILD);
+        assert_eq!(sheet.focus, 2);
+        assert_eq!(sheet.label(Row::Install), "Continue");
+        // Pressing RebuildFromSource before seeing every runtime page must not complete.
+        assert_eq!(sheet.press(1, [9; 16]), Do::Nothing);
+        // Advance through all pages via Continue + Spend.
+        while sheet.label(Row::Install) == "Continue" {
+            assert_eq!(sheet.press(0, [1; 16]), Do::Spend { token: [1; 16] });
+            assert_eq!(sheet.spent(true), Do::NextPage);
+            assert_eq!(sheet.focus, 2, "focus resets to NotNow on every page");
+        }
+        // On the final page, RebuildFromSource requires Spend and then returns RebuildFromSource.
+        assert_eq!(sheet.press(1, [8; 16]), Do::Spend { token: [8; 16] });
+        assert_eq!(sheet.spent(true), Do::Done(Outcome::RebuildFromSource));
     }
 }

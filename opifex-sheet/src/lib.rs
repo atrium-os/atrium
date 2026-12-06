@@ -60,10 +60,11 @@ pub fn socket() -> PathBuf {
     std::env::var_os(SOCKET_ENV).map(PathBuf::from).unwrap_or_else(|| SOCKET.into())
 }
 
-/// Ask for `id` to be installed; waits for the person (up to two minutes).
+/// Ask for `id` to be installed (or rebuilt from source); waits for the person
+/// and opifexd (up to 1920s to accommodate source rebuilds).
 pub fn install(id: &str) -> io::Result<Answer> {
     let mut s = UnixStream::connect(socket())?;
-    s.set_read_timeout(Some(Duration::from_secs(150)))?;
+    s.set_read_timeout(Some(Duration::from_secs(1920)))?;
     let mut line = serde_json::to_vec(&Ask::Install { id: id.into(), for_uid: None })?;
     line.push(b'\n');
     s.write_all(&line)?;

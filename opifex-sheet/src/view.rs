@@ -81,30 +81,60 @@ fn head(lines: usize, t: f32) -> f32 {
     PAD + TITLE_PT * t + lines as f32 * BODY_PT * t * LINE + 16.0
 }
 
-/// The sheet's size in points, for `lines` lines at text size `text`.
+/// The sheet's size in points, for `lines` lines and `row_count` action rows at text size `text`.
+pub fn size_for(lines: usize, row_count: usize, text: f32) -> (f32, f32) {
+    let t = text.max(0.5);
+    let n = row_count as f32;
+    let gaps = row_count.saturating_sub(1) as f32 * ROW_GAP;
+    ((W - 2.0 * PAD) * t + 2.0 * PAD, head(lines, t) + n * ROW_H * t + gaps + PAD)
+}
+
+/// The sheet's size in points, for `lines` lines (2-row layout) at text size `text`.
 pub fn size(lines: usize, text: f32) -> (f32, f32) {
-    let t = text.max(0.5);
-    let n = ROWS.len() as f32;
-    ((W - 2.0 * PAD) * t + 2.0 * PAD, head(lines, t) + n * ROW_H * t + (n - 1.0) * ROW_GAP + PAD)
+    size_for(lines, ROWS.len(), text)
 }
 
-/// The rows' rects in points, top down.
+/// The action rows' rects in points, top down, for `row_count` rows.
+pub fn rows_for(lines: usize, row_count: usize, w: f32, text: f32) -> Vec<Rect> {
+    let t = text.max(0.5);
+    (0..row_count)
+        .map(|i| Rect {
+            x: PAD,
+            y: head(lines, t) + i as f32 * (ROW_H * t + ROW_GAP),
+            w: w - 2.0 * PAD,
+            h: ROW_H * t,
+        })
+        .collect()
+}
+
+/// The rows' rects in points, top down (2-row layout).
 pub fn rows(lines: usize, w: f32, text: f32) -> Vec<Rect> {
-    let t = text.max(0.5);
-    (0..ROWS.len()).map(|i| Rect { x: PAD, y: head(lines, t) + i as f32 * (ROW_H * t + ROW_GAP), w: w - 2.0 * PAD, h: ROW_H * t }).collect()
+    rows_for(lines, ROWS.len(), w, text)
 }
 
-/// Both rows: the window's guard. Its height is fixed by `lines`, so the
-/// notice (one more line) is counted in from the start: the guard never
-/// moves after it is set.
-pub fn guard(lines: usize, w: f32, text: f32) -> Rect {
-    let r = rows(lines, w, text);
-    let (a, b) = (r[0], r[r.len() - 1]);
+/// All action rows: the window's guard. Its height is fixed by `lines` and
+/// `row_count`, so the notice (one more line) is counted in from the start:
+/// the guard never moves after it is set.
+pub fn guard_for(lines: usize, row_count: usize, w: f32, text: f32) -> Rect {
+    let r = rows_for(lines, row_count, w, text);
+    let (Some(&a), Some(&b)) = (r.first(), r.last()) else {
+        return Rect { x: PAD, y: head(lines, text.max(0.5)), w: (w - 2.0 * PAD).max(0.0), h: 0.0 };
+    };
     Rect { x: a.x, y: a.y, w: a.w, h: b.y + b.h - a.y }
 }
 
+/// Both rows (2-row layout): the window's guard.
+pub fn guard(lines: usize, w: f32, text: f32) -> Rect {
+    guard_for(lines, ROWS.len(), w, text)
+}
+
+/// Hit-test a pointer position against `row_count` action rows.
+pub fn hit_for(lines: usize, row_count: usize, w: f32, text: f32, x: f32, y: f32) -> Option<usize> {
+    rows_for(lines, row_count, w, text).iter().position(|r| r.contains(x, y))
+}
+
 pub fn hit(lines: usize, w: f32, text: f32, x: f32, y: f32) -> Option<usize> {
-    rows(lines, w, text).iter().position(|r| r.contains(x, y))
+    hit_for(lines, ROWS.len(), w, text, x, y)
 }
 
 fn truncate(s: &str, width: f32, size: f32) -> String {
@@ -240,8 +270,10 @@ pub fn draw(
             )?;
         }
     }
-    for (i, (row, r)) in ROWS.iter().zip(rows(lines, w, t)).enumerate() {
-        if i == s.focus {
+    let sheet_rows = s.rows();
+    let focus = s.focus.min(sheet_rows.len().saturating_sub(1));
+    for (i, (row, r)) in sheet_rows.iter().zip(rows_for(lines, sheet_rows.len(), w, t)).enumerate() {
+        if i == focus {
             px.focus_ring(r, th, 6.0)?;
         }
         let is_primary = *row == Row::Install;
@@ -252,9 +284,14 @@ pub fn draw(
             px.boxed(r, th.border_strong(), th.bg_canvas(), 6.0)?;
             th.text_primary()
         };
-        let label_x = if is_primary && has_icon {
+        let row_icon = match row {
+            Row::Install => Some(phosphor::DOWNLOAD_SIMPLE),
+            Row::RebuildFromSource => Some(phosphor::HAMMER),
+            Row::NotNow => None,
+        };
+        let label_x = if let (Some(ch), true) = (row_icon, has_icon) {
             let icon_y = r.y + (r.h - ICON_PT) * 0.5;
-            px.icon(icon_font, ICON_PT, r.x + ROW_PAD_X, icon_y, label_fg, phosphor::DOWNLOAD_SIMPLE)?;
+            px.icon(icon_font, ICON_PT, r.x + ROW_PAD_X, icon_y, label_fg, ch)?;
             r.x + ROW_PAD_X + ICON_PT + ROW_ICON_GAP
         } else {
             r.x + ROW_PAD_X
@@ -293,7 +330,7 @@ mod tests {
         let (client_sock, server_sock) = UnixStream::pair().expect("UnixStream::pair");
         let mut conn = Connection::wrap(client_sock).expect("wrap client");
         let mut server = aqueduct::Connection::wrap(server_sock).expect("wrap server");
-        let (w, h) = size(lines, text);
+        let (w, h) = size_for(lines, s.rows().len(), text);
         let sans = Font { id: 1, ascent: 1.025 };
         draw(&mut conn, sans, icon_font, theme, s, lines, w, h, k, text).expect("draw");
         drop(conn);
@@ -503,18 +540,25 @@ mod tests {
         });
         let without_src = Sheet::new(described(None));
 
+        assert_eq!(without_src.rows().len(), 2);
+        assert_eq!(with_src.rows().len(), 3);
+
         for (sheet, expected) in [
             (&with_src, published_line),
             (&without_src, opifex::proto::SOURCE_NOT_PUBLISHED),
         ] {
             let lines = sheet.lines().len() + 1;
-            let (w, _h) = size(lines, 1.0);
-            let r = rows(lines, w, 1.0);
-            let g = guard(lines, w, 1.0);
-            assert_eq!(hit(lines, w, 1.0, r[0].x + 5.0, r[0].y + 5.0), Some(0));
-            assert_eq!(hit(lines, w, 1.0, r[1].x + 5.0, r[1].y + 5.0), Some(1));
+            let n = sheet.rows().len();
+            let (w, h) = size_for(lines, n, 1.0);
+            let r = rows_for(lines, n, w, 1.0);
+            let g = guard_for(lines, n, w, 1.0);
+            assert_eq!(r.len(), n);
+            assert!(r[n - 1].y + r[n - 1].h <= h - PAD + 0.01);
+            for (i, rect) in r.iter().enumerate() {
+                assert_eq!(hit_for(lines, n, w, 1.0, rect.x + 5.0, rect.y + 5.0), Some(i));
+            }
             assert!(g.contains(r[0].x + 1.0, r[0].y + 1.0));
-            assert!(g.contains(r[1].x + 1.0, r[1].y + r[1].h - 1.0));
+            assert!(g.contains(r[n - 1].x + 1.0, r[n - 1].y + r[n - 1].h - 1.0));
 
             for theme in [Semantic::LIGHT, Semantic::DARK] {
                 let (rects, texts) = capture_draw(Some(7), theme, sheet, lines, 1.0, 1.0);
@@ -527,13 +571,84 @@ mod tests {
                     }),
                     "expected quiet source provenance text {expected:?} to render"
                 );
-                // Strictly <= 1 solid accent_fill CTA per sheet.
-                let cta_count = rects
+                // Strictly <= 1 solid accent_fill CTA per sheet, always on Install (r[0]).
+                let cta_rects: Vec<_> = rects
                     .iter()
                     .filter(|rp| same_rgba([rp.r, rp.g, rp.b, rp.a], theme.accent_fill()))
-                    .count();
-                assert_eq!(cta_count, 1);
+                    .collect();
+                assert_eq!(cta_rects.len(), 1);
+                assert_eq!(
+                    (cta_rects[0].x, cta_rects[0].y, cta_rects[0].w, cta_rects[0].h),
+                    snap_rect(r[0].x, r[0].y, r[0].w, r[0].h, 1.0)
+                );
             }
+        }
+    }
+
+    #[test]
+    fn three_row_rebuild_from_source_layout_hits_all_rows_and_keeps_single_cta() {
+        let with_src = Sheet::new(Described {
+            source_summary: Some("Source: github.com/atrium-os/atrium@a1b2c3d4e5f6 (cargo)".into()),
+            ..described(None)
+        });
+        let lines = with_src.lines().len() + 1;
+
+        for text in [0.85, 1.0, 2.0] {
+            let (w, h) = size_for(lines, 3, text);
+            let r = rows_for(lines, 3, w, text);
+            assert_eq!(r.len(), 3);
+            assert!(r[0].y >= PAD + TITLE_PT * text + lines as f32 * BODY_PT * text * LINE);
+            assert!(r[2].y + r[2].h <= h - PAD + 0.01);
+            for (i, q) in r.iter().enumerate() {
+                assert_eq!(hit_for(lines, 3, w, text, q.x + 4.0, q.y + q.h / 2.0), Some(i));
+            }
+            // Gaps between rows hit nothing.
+            assert_eq!(hit_for(lines, 3, w, text, r[0].x + 4.0, r[0].y + r[0].h + 2.0), None);
+            assert_eq!(hit_for(lines, 3, w, text, r[1].x + 4.0, r[1].y + r[1].h + 2.0), None);
+            let g = guard_for(lines, 3, w, text);
+            for q in &r {
+                assert!(g.contains(q.x + 1.0, q.y + 1.0));
+                assert!(g.contains(q.x + q.w - 1.0, q.y + q.h - 1.0));
+            }
+        }
+
+        let (w, _) = size_for(lines, 3, 1.0);
+        let r = rows_for(lines, 3, w, 1.0);
+        for theme in [Semantic::LIGHT, Semantic::DARK] {
+            let (rects, texts) = capture_draw(Some(7), theme, &with_src, lines, 1.0, 1.0);
+            // Strictly 1 accent_fill CTA (Install = r[0]), RebuildFromSource = r[1] is secondary.
+            let cta_rects: Vec<_> = rects
+                .iter()
+                .filter(|rp| same_rgba([rp.r, rp.g, rp.b, rp.a], theme.accent_fill()))
+                .collect();
+            assert_eq!(cta_rects.len(), 1);
+            assert_eq!(
+                (cta_rects[0].x, cta_rects[0].y, cta_rects[0].w, cta_rects[0].h),
+                snap_rect(r[0].x, r[0].y, r[0].w, r[0].h, 1.0)
+            );
+            // Default focus ring sits on r[2] (Not now), NEVER on Install or RebuildFromSource.
+            let focus_rects: Vec<_> = rects
+                .iter()
+                .filter(|rp| same_rgba([rp.r, rp.g, rp.b, rp.a], theme.focus_ring()))
+                .collect();
+            assert_eq!(focus_rects.len(), 1);
+            let fr2 = r[2].inflate(FOCUS_RING);
+            assert_eq!(
+                (focus_rects[0].x, focus_rects[0].y, focus_rects[0].w, focus_rects[0].h),
+                snap_rect(fr2.x, fr2.y, fr2.w, fr2.h, 1.0)
+            );
+            // All three labels and both verified Phosphor row icons render cleanly.
+            assert!(texts.iter().any(|tr| tr.font_id == 1 && tr.text == "Install"));
+            assert!(texts.iter().any(|tr| tr.font_id == 1 && tr.text == "Rebuild from source" && same_rgba([tr.r, tr.g, tr.b, tr.a], theme.text_primary())));
+            assert!(texts.iter().any(|tr| tr.font_id == 1 && tr.text == "Not now" && same_rgba([tr.r, tr.g, tr.b, tr.a], theme.text_primary())));
+            assert_eq!(
+                texts.iter().filter(|tr| tr.font_id == 7 && tr.text == phosphor::HAMMER.to_string() && same_rgba([tr.r, tr.g, tr.b, tr.a], theme.text_primary())).count(),
+                1
+            );
+            // Graceful fallback with no icon font: all 3 labels still render, 0 icon runs.
+            let (_, m_texts) = capture_draw(None, theme, &with_src, lines, 1.0, 1.0);
+            assert!(m_texts.iter().all(|tr| tr.font_id == 1));
+            assert!(m_texts.iter().any(|tr| tr.text == "Rebuild from source"));
         }
     }
 }

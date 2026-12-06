@@ -1,0 +1,12 @@
+# Reference Atrium bundle manifest overlay for recipes/examples/hello-cmake.
+# Passed to Fabrica via `--manifest-dir recipes/examples/hello-cmake`.
+[app]
+id          = "org.example.hello-cmake"
+name        = "Hello CMake"
+version     = "0.1.0"
+entry       = "bin/hello-cmake"
+description = "Minimal C/CMake reference bundle demonstrating Fabrica private shared libraries and typed configure options."
+
+[capabilities]
+network = "none"
+embeds  = []

@@ -29,6 +29,58 @@ pub const MAX_KLP_ELF_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_KLP_SIG_BYTES: usize = 4096;
 pub const DEFAULT_LIVEUPD_BIN: &str = "/usr/local/bin/atrium-liveupd";
 pub const DEFAULT_KLPCTL_BIN: &str = "/usr/local/bin/klpctl";
+pub const DEFAULT_FABRICA_BIN: &str = "/usr/local/bin/fabrica";
+pub const DEFAULT_OPIFEX_FETCH_BIN: &str = "/usr/local/bin/opifex-fetch";
+const FALLBACK_OPIFEX_FETCH_BIN: &str = "/usr/local/libexec/opifex-fetch";
+pub const MAX_RELEASE_TOML_BYTES: usize = 512 * 1024;
+const MAX_JAILD_SOCKET_PATH_BYTES: usize = 104;
+const DEFAULT_FABRICA_TIMEOUT_SECS: u64 = 1800;
+const MAX_FABRICA_TIMEOUT_SECS: u64 = 7200;
+const MAX_FABRICA_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_FABRICA_DIAG_BYTES: usize = 512;
+
+/// Configuration for invoking `fabrica rebuild-release` on [`Request::RebuildSourceApproved`].
+#[derive(Debug, Clone)]
+pub struct SourceRebuildConfig {
+    /// Explicit `fabrica` binary path (validated without `$PATH`). When `None`,
+    /// checks sibling of `current_exe()`, then [`DEFAULT_FABRICA_BIN`].
+    pub fabrica_bin: Option<PathBuf>,
+    /// Optional local source tree passed via `--source-dir`.
+    pub source_dir: Option<PathBuf>,
+    /// Optional local vendor tree passed via `--vendor-dir` (mutually exclusive with `vendor_archive`).
+    pub vendor_dir: Option<PathBuf>,
+    /// Optional local vendor tarball passed via `--vendor-archive` (mutually exclusive with `vendor_dir`).
+    pub vendor_archive: Option<PathBuf>,
+    /// Explicit fetcher binary passed via `--fetch-cmd`.
+    pub fetch_cmd: Option<PathBuf>,
+    /// Explicit fetcher fixture directory passed via `--fetch-dir`.
+    pub fetch_dir: Option<PathBuf>,
+    /// Whether to pass `--jail` (`None` defaults to [`Daemon::sandbox`]).
+    pub use_jail: Option<bool>,
+    /// Explicit `jaild` Unix socket passed via `--jaild-socket` (requires `use_jail`).
+    pub jaild_socket: Option<PathBuf>,
+    /// Pass `--enforce-license` to `fabrica rebuild-release` (defaults to `true`).
+    pub enforce_license: bool,
+    /// Hard wall-clock deadline for `fabrica rebuild-release` (`1s..=7200s`).
+    pub timeout: std::time::Duration,
+}
+
+impl Default for SourceRebuildConfig {
+    fn default() -> Self {
+        Self {
+            fabrica_bin: None,
+            source_dir: None,
+            vendor_dir: None,
+            vendor_archive: None,
+            fetch_cmd: None,
+            fetch_dir: None,
+            use_jail: None,
+            jaild_socket: None,
+            enforce_license: true,
+            timeout: std::time::Duration::from_secs(DEFAULT_FABRICA_TIMEOUT_SECS),
+        }
+    }
+}
 
 /// Host environment observed (or injected in tests) for `kind = "klp"` and `kind = "os"` matching.
 pub trait KlpHost {
@@ -544,7 +596,31 @@ impl Daemon {
     }
 
     pub fn handle(&self, uid: u32, r: Request) -> Response {
-        self.handle_with_all(uid, r, &SystemKlpApplier, &SystemKlpHost, &SystemOsStager)
+        self.handle_with_backends(
+            uid,
+            r,
+            &SystemKlpApplier,
+            &SystemKlpHost,
+            &SystemOsStager,
+            &SourceRebuildConfig::default(),
+        )
+    }
+
+    /// Dispatch a daemon request with custom [`SourceRebuildConfig`] (for tests and custom setups).
+    pub fn handle_with_rebuild(
+        &self,
+        uid: u32,
+        r: Request,
+        rebuild: &SourceRebuildConfig,
+    ) -> Response {
+        self.handle_with_backends(
+            uid,
+            r,
+            &SystemKlpApplier,
+            &SystemKlpHost,
+            &SystemOsStager,
+            rebuild,
+        )
     }
 
     /// Dispatch a daemon request with injectable KLP applier and host environment (for tests).
@@ -566,6 +642,26 @@ impl Daemon {
         applier: &dyn KlpApplier,
         host: &dyn KlpHost,
         stager: &dyn OsStager,
+    ) -> Response {
+        self.handle_with_backends(
+            uid,
+            r,
+            applier,
+            host,
+            stager,
+            &SourceRebuildConfig::default(),
+        )
+    }
+
+    /// Dispatch a daemon request with injectable KLP, OS staging, and source-rebuild backends.
+    pub fn handle_with_backends(
+        &self,
+        uid: u32,
+        r: Request,
+        applier: &dyn KlpApplier,
+        host: &dyn KlpHost,
+        stager: &dyn OsStager,
+        rebuild: &SourceRebuildConfig,
     ) -> Response {
         let admin = uid == 0;
         let res = match r {
@@ -630,11 +726,16 @@ impl Daemon {
             Request::SetUpdates { id, care } => self.set_care(uid, &id, &care).map(|_| Response::Ok),
             Request::InstallApproved { id, manifest_sha256, for_uid } if admin || Some(uid) == self.sheet_uid =>
                 self.locked(|| self.install_catalog(&id, Some(&manifest_sha256), self.person_for(for_uid)?)),
+            Request::RebuildSourceApproved { id, manifest_sha256, for_uid } if admin || Some(uid) == self.sheet_uid =>
+                self.person_for(for_uid).and_then(|person| self.rebuild_source_approved(&id, &manifest_sha256, person, rebuild)),
             Request::PreviewLocal { .. } => Err("a preview comes with the file itself".into()),
             Request::InstallLocalApproved { token, manifest_sha256, for_uid } if admin || Some(uid) == self.sheet_uid =>
                 self.locked(|| self.install_held(&token, &manifest_sha256, for_uid)),
             _ if !admin => Err("only an administrator, or a person on the install sheet, may change what is installed".into()),
-            Request::InstallApproved { .. } | Request::AddCatalog { .. } | Request::InstallLocalApproved { .. } =>
+            Request::InstallApproved { .. }
+            | Request::RebuildSourceApproved { .. }
+            | Request::AddCatalog { .. }
+            | Request::InstallLocalApproved { .. } =>
                 unreachable!("matched above"),
             Request::Install { id } => self.locked(|| self.install_catalog(&id, None, uid)),
             Request::InstallLocal { path } => self.locked(|| self.install_local(Path::new(&path), uid, None)),
@@ -2767,43 +2868,600 @@ impl Daemon {
                 }
                 _ => {}
             }
-            let opts = app::Opts { root: &self.root, trust: &self.trust, allow_unsigned: false,
-                                   require_content: true, catalog_key: Some(&signer) };
-            let (m, stage) = app::stage(&dir, &opts)?;
-            if !stage.join(m.entry()).is_file() {
-                let _ = fs::remove_dir_all(&stage);
-                return Err(format!("{id}: entry {} missing", m.entry()));
-            }
-            // A catalog package ships its own libraries; the base's (rtld,
-            // libc, …) always come from this machine's base, never the
-            // package's (§7.5).
-            let runtimes = match self.materialize(&stage,plan) {
-                Ok(r) => r, Err(e) => { let _ = fs::remove_dir_all(&stage); return Err(e); }
-            };
-            let base = match crate::runtime::resolve(&stage.join(m.entry()), &stage, &self.sysroot, false) {
-                Ok(r) => r.base,
-                Err(e) => { let _ = fs::remove_dir_all(&stage); return Err(format!("{id}: {e}")); }
-            };
-            // WebAuthn RP ids: only those whose site names this app (§7.3).
-            let verified_rps = if crate::rp::rp_ids(&r.manifest).is_empty() { Vec::new() } else {
-                let mut net = fetch::Fetcher::new(self.fetch_any_cmd.clone());
-                let (ok, dropped) = crate::rp::verify(&r.manifest, &publisher, id, &mut |u| net.get(u, fetch::PROOF_MAX));
-                for d in dropped {
-                    eprintln!("opifexd: {id}: WebAuthn RP dropped: {d}");
-                }
-                ok
-            };
-            let rec = Record {
-                id: m.app.id.clone(), version: m.app.version.clone(), kind: r.kind.clone(), publisher: publisher.clone(),
-                source: source.clone(), archive_sha256: r.archive_sha256.clone(),
-                content: m.bundle.as_ref().and_then(|b| b.content.clone()).unwrap_or_default(),
-                installed_by: owner, time: now(), verified_rps, recoveries, base,
-                arch: r.arch.clone(), manifest_sha256: oc::hex(&Sha256::digest(&r.manifest)), inventory: None, runtimes,
-            };
-            self.finish(&stage, &m, rec, Vec::new())
+            self.commit_verified_catalog_app(&dir, &r, &signer, &publisher, recoveries, &source, owner, plan)
         })();
         let _ = fs::remove_dir_all(&dir);
         res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_verified_catalog_app(
+        &self,
+        bundle_dir: &Path,
+        r: &oc::Release,
+        signer: &str,
+        publisher: &str,
+        recoveries: u64,
+        source: &str,
+        owner: u32,
+        plan: Vec<shared_runtime::Selection>,
+    ) -> Result<Response, String> {
+        let id = r.id.as_str();
+        let opts = app::Opts {
+            root: &self.root,
+            trust: &self.trust,
+            allow_unsigned: false,
+            require_content: true,
+            catalog_key: Some(signer),
+        };
+        let (m, stage) = app::stage(bundle_dir, &opts)?;
+        let entry_path = stage.join(m.entry());
+        if fs::symlink_metadata(&entry_path).map_or(true, |sm| !sm.file_type().is_file()) {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(format!("{id}: entry {} missing", m.entry()));
+        }
+        // A catalog package ships its own libraries; the base's (rtld,
+        // libc, …) always come from this machine's base, never the
+        // package's (§7.5).
+        let runtimes = match self.materialize(&stage, plan) {
+            Ok(rt) => rt,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&stage);
+                return Err(e);
+            }
+        };
+        let base = match crate::runtime::resolve(&entry_path, &stage, &self.sysroot, false) {
+            Ok(rt) => rt.base,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&stage);
+                return Err(format!("{id}: {e}"));
+            }
+        };
+        // WebAuthn RP ids: only those whose site names this app (§7.3).
+        let verified_rps = if crate::rp::rp_ids(&r.manifest).is_empty() {
+            Vec::new()
+        } else {
+            let mut net = fetch::Fetcher::new(self.fetch_any_cmd.clone());
+            let (ok, dropped) = crate::rp::verify(&r.manifest, publisher, id, &mut |u| {
+                net.get(u, fetch::PROOF_MAX)
+            });
+            for d in dropped {
+                eprintln!("opifexd: {id}: WebAuthn RP dropped: {d}");
+            }
+            ok
+        };
+        let rec = Record {
+            id: m.app.id.clone(),
+            version: m.app.version.clone(),
+            kind: r.kind.clone(),
+            publisher: publisher.to_string(),
+            source: source.to_string(),
+            archive_sha256: r.archive_sha256.clone(),
+            content: m.bundle.as_ref().and_then(|b| b.content.clone()).unwrap_or_default(),
+            installed_by: owner,
+            time: now(),
+            verified_rps,
+            recoveries,
+            base,
+            arch: r.arch.clone(),
+            manifest_sha256: oc::hex(&Sha256::digest(&r.manifest)),
+            inventory: None,
+            runtimes,
+        };
+        match self.finish(&stage, &m, rec, Vec::new()) {
+            Ok(resp) => Ok(resp),
+            Err(e) => {
+                let _ = fs::remove_dir_all(&stage);
+                Err(e)
+            }
+        }
+    }
+
+    // ── interactive source rebuild through the sheet (opifex.md §10.5) ──────
+
+    fn derive_rebuild_fetch_args(&self) -> Result<(Option<PathBuf>, Option<PathBuf>), String> {
+        for cmd in [&self.fetch_any_cmd, &self.fetch_cmd] {
+            if cmd.len() == 3 && cmd[1] == "--dir" {
+                let bin = validate_exec_bin("fetch-cmd", Path::new(&cmd[0]))?;
+                let dir = validate_existing_safe_dir("fetch-dir", Path::new(&cmd[2]))?;
+                return Ok((Some(bin), Some(dir)));
+            }
+            if cmd.len() == 1 {
+                let bin = validate_exec_bin("fetch-cmd", Path::new(&cmd[0]))?;
+                return Ok((Some(bin), None));
+            }
+        }
+        let bin = resolve_default_fetch_bin()?;
+        Ok((Some(bin), None))
+    }
+
+    fn with_lock<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let _g = self.lock.lock().map_err(|_| "opifexd: lock poisoned".to_string())?;
+        crate::revision::recover(&self.root, &self.state)?;
+        f()
+    }
+
+    /// Resolve and verify all catalog, approval, provenance, publisher, and
+    /// signature invariants for `Request::RebuildSourceApproved`. Must be called
+    /// while holding [`Daemon::lock`].
+    fn preflight_source_rebuild(
+        &self,
+        id: &str,
+        manifest_sha256: &str,
+        uid: u32,
+    ) -> Result<PreflightRebuild, String> {
+        if self.runtime_only(id, uid)?.is_some() {
+            return Err(format!("{id}: runtime-only update cannot be rebuilt from source"));
+        }
+        let (cat, local, r) = self
+            .find(id, uid)
+            .map_err(|e| e.replace("not in the catalog", "not in the catalog for this machine"))?;
+        if local.is_revoked(&r.id, &r.version) {
+            return Err(format!("{id}: release {} has been revoked", r.version));
+        }
+        if r.kind != "app" {
+            return Err(format!(
+                "{id}: rebuild from source supports app bundles only (got {})",
+                r.kind
+            ));
+        }
+        let root = cat.client.root()?;
+        let old = self.store().get(id)?;
+        let (owner, plan) = self.app_plan(&r.manifest, uid, old.as_ref())?;
+        if shared_runtime::app_approval(&r.manifest, &plan, old.as_ref())? != manifest_sha256 {
+            return Err(format!(
+                "{id}: the catalog changed since the sheet was shown; ask again"
+            ));
+        }
+
+        let Some(prov) = &r.source else {
+            return Err(format!("{id}: source not published"));
+        };
+        prov.validate()
+            .map_err(|e| format!("{id}: invalid source provenance: {e}"))?;
+
+        let pubrec = local
+            .publishers
+            .iter()
+            .find(|p| !r.publisher.is_empty() && p.id == r.publisher)
+            .cloned();
+        let signer = match &pubrec {
+            Some(p) => {
+                if p.key_id == r.signer {
+                    p.key.clone()
+                } else if let Some(idx) = p.past.iter().position(|k| k == &r.signer) {
+                    p.past_keys
+                        .get(idx)
+                        .cloned()
+                        .ok_or_else(|| format!("{id}: rotated publisher key {} missing PEM", r.signer))?
+                } else {
+                    return Err(format!(
+                        "{id}: release signer {} does not match publisher {}",
+                        r.signer, r.publisher
+                    ));
+                }
+            }
+            None if !r.publisher.is_empty() => {
+                return Err(format!("{id}: publisher {} not found in catalog", r.publisher));
+            }
+            None => root
+                .key(&r.signer)
+                .ok_or_else(|| "signer gone from root.toml".to_string())?
+                .pem
+                .clone(),
+        };
+        let (publisher, recoveries) = match &pubrec {
+            Some(p) => (p.id.clone(), p.recoveries),
+            None => (r.signer.clone(), 0),
+        };
+        let source_tag = cat.tag(&local);
+        if let Some(have) = &old {
+            if !self.same_publisher(have, &r, &cat, &local, &root) {
+                return Err(format!(
+                    "{id}: this release is from another publisher than the installed one; not installed"
+                ));
+            }
+        }
+
+        let expected_manifest = portcullis_toml::Manifest::from_str(&r.manifest)
+            .map_err(|e| format!("{id}: catalog manifest parse error: {e:?}"))?;
+        let expected_report = portcullis_toml::validate(&expected_manifest);
+        if !expected_report.is_ok() {
+            return Err(format!(
+                "{id}: catalog manifest invalid: {}",
+                expected_report.errors.join("; ")
+            ));
+        }
+        if expected_manifest.app.id != r.id || expected_manifest.app.version != r.version {
+            return Err(format!("{id}: catalog release metadata disagrees with manifest"));
+        }
+        let expected_content = expected_manifest
+            .bundle
+            .as_ref()
+            .and_then(|b| b.content.as_deref())
+            .ok_or_else(|| format!("{id}: catalog manifest lacks [bundle].content"))?
+            .to_string();
+        let expected_content_digest = portcullis_toml::layer::content_digest(&expected_content)
+            .ok_or_else(|| format!("{id}: catalog manifest has invalid [bundle].content"))?;
+        let rel_sig_der = portcullis_sig::sig_from_base64(r.sig.trim())
+            .map_err(|e| format!("{id}: catalog release signature is malformed ({e:?})"))?;
+        portcullis_sig::verify_one(r.manifest.as_bytes(), &rel_sig_der, &signer).map_err(|e| {
+            format!(
+                "{id}: catalog release signature does not verify against catalog signer ({e:?})"
+            )
+        })?;
+
+        Ok(PreflightRebuild {
+            release: r,
+            signer,
+            publisher,
+            recoveries,
+            source_tag,
+            expected_content,
+            expected_content_digest,
+            owner,
+            plan,
+        })
+    }
+
+    fn ensure_private_rebuild_base(&self, euid: u32) -> Result<PathBuf, String> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+        let rebuild_base = self.state.join("rebuild");
+        for _ in 0..2 {
+            match fs::symlink_metadata(&rebuild_base) {
+                Ok(m) => {
+                    if m.file_type().is_symlink() || !m.file_type().is_dir() {
+                        return Err(format!(
+                            "{}: not a non-symlink directory",
+                            rebuild_base.display()
+                        ));
+                    }
+                    let mode = m.mode();
+                    if mode & 0o002 != 0 {
+                        return Err(format!(
+                            "{}: refusing world-writable rebuild directory (mode {:04o})",
+                            rebuild_base.display(),
+                            mode & 0o7777
+                        ));
+                    }
+                    if euid == 0 && (m.uid() != 0 || mode & 0o020 != 0) {
+                        return Err(format!(
+                            "{}: rebuild directory must be root-owned and not group-writable when invoked as root",
+                            rebuild_base.display()
+                        ));
+                    }
+                    if mode & 0o7777 != 0o700 {
+                        fs::set_permissions(&rebuild_base, fs::Permissions::from_mode(0o700))
+                            .map_err(|e| format!("chmod {}: {e}", rebuild_base.display()))?;
+                    }
+                    return Ok(rebuild_base);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    match fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(&rebuild_base)
+                    {
+                        Ok(()) => {
+                            fs::set_permissions(&rebuild_base, fs::Permissions::from_mode(0o700))
+                                .map_err(|e| format!("chmod {}: {e}", rebuild_base.display()))?;
+                            continue;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(err) => return Err(format!("{}: {err}", rebuild_base.display())),
+                    }
+                }
+                Err(e) => return Err(format!("{}: {e}", rebuild_base.display())),
+            }
+        }
+        Err(format!("{}: failed to prepare private rebuild directory", rebuild_base.display()))
+    }
+
+    /// Rebuild a catalog app from its signed `[release.source]` provenance via
+    /// `fabrica rebuild-release` in 3 lock-safe phases so `Daemon::lock` is never
+    /// held across the long-running `fabrica` subprocess:
+    /// 1. Under `self.lock`: preflight catalog/approval/provenance/signature checks & serialize `release.toml`.
+    /// 2. Unlocked: validate invocation paths, create private `0700` temp dir, run `fabrica rebuild-release`.
+    /// 3. Under `self.lock`: re-verify catalog/approval/revocation/publisher (zero TOCTOU),
+    ///    verify `<out>` `VerifiedMatch`, and commit through `commit_verified_catalog_app`.
+    fn rebuild_source_approved(
+        &self,
+        id: &str,
+        manifest_sha256: &str,
+        uid: u32,
+        cfg: &SourceRebuildConfig,
+    ) -> Result<Response, String> {
+        use std::io::Write;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+        validate_rebuild_pkg_id(id)?;
+        if oc::unhex32_lower(manifest_sha256).is_none() {
+            return Err("invalid manifest_sha256: expected 64 lowercase hex characters".into());
+        }
+        if cfg.timeout.is_zero() || cfg.timeout.as_secs() > MAX_FABRICA_TIMEOUT_SECS {
+            return Err(format!(
+                "source rebuild timeout must be within 1..={MAX_FABRICA_TIMEOUT_SECS}s"
+            ));
+        }
+        if cfg.vendor_dir.is_some() && cfg.vendor_archive.is_some() {
+            return Err("source rebuild: specify at most one of vendor_dir or vendor_archive".into());
+        }
+        let use_jail = cfg.use_jail.unwrap_or(self.sandbox);
+        if cfg.jaild_socket.is_some() && !use_jail {
+            return Err("source rebuild: jaild_socket requires jail mode".into());
+        }
+
+        // Phase 1 (locked): preflight catalog state, approval binding, provenance & signature,
+        // and serialize `release.toml` (`<= 512 KiB`) before releasing `self.lock`.
+        let (initial_release, release_toml, has_vendor_url) = self.with_lock(|| {
+            let pre = self.preflight_source_rebuild(id, manifest_sha256, uid)?;
+            let release_toml = toml::to_string(&pre.release)
+                .map_err(|e| format!("{id}: serialize release: {e}"))?;
+            if release_toml.len() > MAX_RELEASE_TOML_BYTES {
+                return Err(format!(
+                    "{id}: serialized release exceeds {MAX_RELEASE_TOML_BYTES} byte limit"
+                ));
+            }
+            let has_vendor = pre
+                .release
+                .source
+                .as_ref()
+                .is_some_and(|p| !p.vendor_url.is_empty());
+            Ok((pre.release, release_toml, has_vendor))
+        })?;
+
+        // Phase 2 (unlocked): validate fabrica binary & args without $PATH, stage private
+        // `/dev/urandom` temp dir (`0700`) + `0600 O_EXCL | O_NOFOLLOW` `release.toml` + `0700` `out/`,
+        // and execute `fabrica rebuild-release` with scrubbed env, bounded pipes, and hard timeout.
+        let fabrica_bin = resolve_fabrica_bin(cfg.fabrica_bin.as_deref())?;
+        let source_dir = match &cfg.source_dir {
+            Some(p) => Some(validate_existing_safe_dir("source-dir", p)?),
+            None => None,
+        };
+        let vendor_dir = match &cfg.vendor_dir {
+            Some(p) => Some(validate_existing_safe_dir("vendor-dir", p)?),
+            None => None,
+        };
+        let vendor_archive = match &cfg.vendor_archive {
+            Some(p) => Some(validate_existing_safe_file("vendor-archive", p)?),
+            None => None,
+        };
+        let jaild_socket = match &cfg.jaild_socket {
+            Some(p) => Some(validate_jaild_socket_path(p)?),
+            None => None,
+        };
+        let mut fetch_cmd = match &cfg.fetch_cmd {
+            Some(p) => Some(validate_exec_bin("fetch-cmd", p)?),
+            None => None,
+        };
+        let mut fetch_dir = match &cfg.fetch_dir {
+            Some(p) => Some(validate_existing_safe_dir("fetch-dir", p)?),
+            None => None,
+        };
+        let need_fetch = source_dir.is_none()
+            || (has_vendor_url && vendor_dir.is_none() && vendor_archive.is_none());
+        if need_fetch && fetch_cmd.is_none() && fetch_dir.is_none() {
+            let (derived_cmd, derived_dir) = self.derive_rebuild_fetch_args()?;
+            fetch_cmd = derived_cmd;
+            fetch_dir = derived_dir;
+        }
+        if source_dir.is_none() && fetch_cmd.is_none() && fetch_dir.is_none() {
+            return Err("source rebuild: neither source directory nor fetcher is configured".into());
+        }
+
+        // SAFETY: geteuid has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        let rebuild_base = self.ensure_private_rebuild_base(euid)?;
+
+        let mut rand_bytes = [0u8; 16];
+        fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut rand_bytes))
+            .map_err(|e| format!("source rebuild: /dev/urandom: {e}"))?;
+        let job_dir = rebuild_base.join(format!("job-{}", oc::hex(&rand_bytes)));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&job_dir)
+            .map_err(|e| format!("source rebuild: create temp dir: {e}"))?;
+        let _job_guard = RebuildTempGuard(job_dir.clone());
+        fs::set_permissions(&job_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("source rebuild: chmod temp dir: {e}"))?;
+
+        let release_file = job_dir.join("release.toml");
+        let mut rf = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&release_file)
+            .map_err(|e| format!("source rebuild: create release.toml: {e}"))?;
+        rf.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("source rebuild: chmod release.toml: {e}"))?;
+        rf.write_all(release_toml.as_bytes())
+            .map_err(|e| format!("source rebuild: write release.toml: {e}"))?;
+        rf.sync_all()
+            .map_err(|e| format!("source rebuild: sync release.toml: {e}"))?;
+        drop(rf);
+
+        let out_dir = job_dir.join("out");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&out_dir)
+            .map_err(|e| format!("source rebuild: create output dir: {e}"))?;
+        fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("source rebuild: chmod output dir: {e}"))?;
+
+        // Invoke `fabrica rebuild-release` strictly via Command::arg (zero sh -c),
+        // with scrubbed env, dedicated process group, bounded non-blocking pipe drain, and hard timeout.
+        let mut cmd = Command::new(&fabrica_bin);
+        cmd.arg("rebuild-release").arg(&release_file);
+        if let Some(src) = &source_dir {
+            cmd.arg("--source-dir").arg(src);
+        }
+        if let Some(vdir) = &vendor_dir {
+            cmd.arg("--vendor-dir").arg(vdir);
+        }
+        if let Some(varc) = &vendor_archive {
+            cmd.arg("--vendor-archive").arg(varc);
+        }
+        if let Some(fc) = &fetch_cmd {
+            cmd.arg("--fetch-cmd").arg(fc);
+        }
+        if let Some(fd) = &fetch_dir {
+            cmd.arg("--fetch-dir").arg(fd);
+        }
+        cmd.arg("--out").arg(&out_dir);
+        if cfg.enforce_license {
+            cmd.arg("--enforce-license");
+        }
+        if use_jail {
+            cmd.arg("--jail");
+        }
+        if let Some(sock) = &jaild_socket {
+            cmd.arg("--jaild-socket").arg(sock);
+        }
+        cmd.env_clear();
+        if euid == 0 {
+            cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+        } else if let Some(path) = std::env::var_os("PATH") {
+            cmd.env("PATH", path);
+        } else {
+            cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+        }
+        cmd.env("LC_ALL", "C");
+        cmd.env("TZ", "UTC");
+
+        let (status, stdout, stderr) = run_fabrica_bounded(cmd, cfg.timeout)?;
+        if !status.success() {
+            let detail = sanitize_fabrica_diag(if !stderr.trim().is_empty() {
+                &stderr
+            } else {
+                &stdout
+            });
+            return Err(if let Some(code) = status.code() {
+                if detail.is_empty() {
+                    format!("{id}: source rebuild failed (fabrica exited with status {code})")
+                } else {
+                    format!("{id}: source rebuild failed (status {code}): {detail}")
+                }
+            } else if detail.is_empty() {
+                format!("{id}: source rebuild failed (fabrica terminated by signal)")
+            } else {
+                format!("{id}: source rebuild failed (signal): {detail}")
+            });
+        }
+
+        // Phase 3 (locked): re-verify every catalog/approval/revocation/publisher invariant
+        // (eliminating TOCTOU if Sync/install/uninstall ran during Phase 2), inspect `<out>`
+        // strictly for `VerifiedMatch`, and commit through the verified catalog install path.
+        self.with_lock(|| {
+            let pre = self.preflight_source_rebuild(id, manifest_sha256, uid)?;
+            if pre.release.id != initial_release.id
+                || pre.release.version != initial_release.version
+                || pre.release.manifest != initial_release.manifest
+            {
+                return Err(format!(
+                    "{id}: the catalog changed during source rebuild; ask again"
+                ));
+            }
+            let r = &pre.release;
+
+            let out_meta = fs::symlink_metadata(&out_dir)
+                .map_err(|e| format!("{id}: source rebuild output dir: {e}"))?;
+            if !out_meta.file_type().is_dir() {
+                return Err(format!(
+                    "{id}: source rebuild output path is not a real directory"
+                ));
+            }
+
+            let rebuilt_manifest_bytes = crate::content::read_regular_nofollow(
+                &out_dir.join(crate::content::MANIFEST),
+                crate::content::MAX_MANIFEST,
+            )
+            .map_err(|e| format!("{id}: source rebuild output manifest: {e}"))?;
+            let rebuilt_manifest_text = std::str::from_utf8(&rebuilt_manifest_bytes)
+                .map_err(|_| format!("{id}: source rebuild atrium.toml is not UTF-8"))?;
+            let rebuilt_manifest = portcullis_toml::Manifest::from_str(rebuilt_manifest_text)
+                .map_err(|e| format!("{id}: source rebuild atrium.toml parse error: {e:?}"))?;
+            let rebuilt_report = portcullis_toml::validate(&rebuilt_manifest);
+            if !rebuilt_report.is_ok() {
+                return Err(format!(
+                    "{id}: source rebuild atrium.toml invalid: {}",
+                    rebuilt_report.errors.join("; ")
+                ));
+            }
+
+            let sig_bytes = crate::content::read_optional_regular_nofollow(
+                &out_dir.join(crate::content::SIG),
+                crate::content::MAX_SIG,
+            )
+            .map_err(|e| format!("{id}: source rebuild output signature: {e}"))?;
+
+            // Strict VerifiedMatch vs Diverged identity gate: NEVER install a diverged
+            // or tampered rebuild under publisher identity.
+            if portcullis_trust::is_dev(&rebuilt_manifest.app.id) {
+                return Err(format!(
+                    "{id}: source rebuild diverged from the published release {} (downgraded to {}; not installed under publisher identity)",
+                    r.version, rebuilt_manifest.app.id
+                ));
+            }
+            if rebuilt_manifest.app.id != r.id {
+                return Err(format!(
+                    "{id}: source rebuild diverged from the published release (rebuilt id {:?} does not match {:?}; not installed)",
+                    rebuilt_manifest.app.id, r.id
+                ));
+            }
+            if rebuilt_manifest_bytes != r.manifest.as_bytes()
+                || rebuilt_manifest.app.version != r.version
+            {
+                return Err(format!(
+                    "{id}: source rebuild diverged from the published release {} (manifest mismatch; not installed)",
+                    r.version
+                ));
+            }
+            let Some(sig_raw) = sig_bytes.as_deref() else {
+                return Err(format!(
+                    "{id}: source rebuild diverged from the published release (missing {}; refusing unsigned install)",
+                    crate::content::SIG
+                ));
+            };
+            let sig_der = std::str::from_utf8(sig_raw)
+                .ok()
+                .and_then(|t| portcullis_sig::sig_from_base64(t.trim()).ok())
+                .unwrap_or_else(|| sig_raw.to_vec());
+            portcullis_sig::verify_one(&rebuilt_manifest_bytes, &sig_der, &pre.signer).map_err(|e| {
+                format!(
+                    "{id}: source rebuild signature does not verify against catalog signer ({e:?})"
+                )
+            })?;
+            if rebuilt_manifest
+                .bundle
+                .as_ref()
+                .and_then(|b| b.content.as_deref())
+                != Some(pre.expected_content.as_str())
+            {
+                return Err(format!(
+                    "{id}: source rebuild diverged from the published release ([bundle].content mismatch)"
+                ));
+            }
+            let _ = crate::content::read_index_bytes(&out_dir, pre.expected_content_digest)
+                .map_err(|e| {
+                    format!(
+                        "{id}: source rebuild diverged from the published release (content.index mismatch: {e})"
+                    )
+                })?;
+
+            self.commit_verified_catalog_app(
+                &out_dir,
+                r,
+                &pre.signer,
+                &pre.publisher,
+                pre.recoveries,
+                &pre.source_tag,
+                pre.owner,
+                pre.plan,
+            )
+        })
     }
 
     // ── side-loading through the sheet (§7.4) ───────────────────────────────
@@ -3219,3 +3877,913 @@ fn prefetch_cas_chunks_to_store(
     Ok((fetched, wire_bytes))
 }
 
+struct PreflightRebuild {
+    release: oc::Release,
+    signer: String,
+    publisher: String,
+    recoveries: u64,
+    source_tag: String,
+    expected_content: String,
+    expected_content_digest: [u8; 32],
+    owner: u32,
+    plan: Vec<shared_runtime::Selection>,
+}
+
+struct RebuildTempGuard(PathBuf);
+
+impl Drop for RebuildTempGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn validate_rebuild_pkg_id(id: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id.contains('.')
+        || !portcullis_toml::validate::is_valid_app_id(id)
+    {
+        return Err(format!("source rebuild: invalid app id {id:?}"));
+    }
+    if portcullis_trust::is_dev(id) || id.starts_with("dev.") {
+        return Err(format!("source rebuild: dev. id {id:?} is never in a catalog"));
+    }
+    Ok(())
+}
+
+fn validate_path_arg(label: &str, value: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(format!("source rebuild: invalid {label} path {value:?}"));
+    }
+    Ok(())
+}
+
+fn resolve_fabrica_bin(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        return validate_exec_bin("fabrica", p);
+    }
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("fabrica"));
+        }
+    }
+    candidates.push(PathBuf::from(DEFAULT_FABRICA_BIN));
+    for cand in candidates {
+        match fs::symlink_metadata(&cand) {
+            Ok(_) => return validate_exec_bin("fabrica", &cand),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("source rebuild: fabrica {}: {e}", cand.display())),
+        }
+    }
+    Err(format!(
+        "source rebuild: fabrica binary not found (checked sibling of opifexd and {DEFAULT_FABRICA_BIN})"
+    ))
+}
+
+fn resolve_default_fetch_bin() -> Result<PathBuf, String> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("opifex-fetch"));
+        }
+    }
+    candidates.push(PathBuf::from(DEFAULT_OPIFEX_FETCH_BIN));
+    candidates.push(PathBuf::from(FALLBACK_OPIFEX_FETCH_BIN));
+    for cand in candidates {
+        match fs::symlink_metadata(&cand) {
+            Ok(_) => return validate_exec_bin("fetch-cmd", &cand),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("source rebuild: fetch-cmd {}: {e}", cand.display())),
+        }
+    }
+    Err(format!(
+        "source rebuild: opifex-fetch binary not found (checked sibling of opifexd, {DEFAULT_OPIFEX_FETCH_BIN}, and {FALLBACK_OPIFEX_FETCH_BIN})"
+    ))
+}
+
+fn validate_exec_bin(label: &str, p: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
+    let raw = p
+        .to_str()
+        .ok_or_else(|| format!("source rebuild: {label}: path is not valid UTF-8"))?;
+    validate_path_arg(label, raw)?;
+    if !p.is_absolute() && !raw.contains('/') {
+        return Err(format!(
+            "source rebuild: {label} {raw:?}: must be an explicit path (no $PATH lookup)"
+        ));
+    }
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!("source rebuild: {label} {raw:?}: '..' is not allowed"));
+    }
+
+    let meta = fs::symlink_metadata(p)
+        .map_err(|e| format!("source rebuild: {label} {}: {e}", p.display()))?;
+    check_exec_metadata(label, p, &meta)?;
+
+    let canon = fs::canonicalize(p)
+        .map_err(|e| format!("source rebuild: {label} {}: {e}", p.display()))?;
+    if !canon.is_absolute() {
+        return Err(format!(
+            "source rebuild: {label} {} did not resolve to an absolute path",
+            p.display()
+        ));
+    }
+    let canon_meta = fs::symlink_metadata(&canon)
+        .map_err(|e| format!("source rebuild: {label} {}: {e}", canon.display()))?;
+    check_exec_metadata(label, &canon, &canon_meta)?;
+    if (canon_meta.dev(), canon_meta.ino()) != (meta.dev(), meta.ino()) {
+        return Err(format!(
+            "source rebuild: {label} {} changed during verification",
+            p.display()
+        ));
+    }
+    check_safe_ancestors(label, &canon, true)?;
+    Ok(canon)
+}
+
+fn check_exec_metadata(label: &str, p: &Path, meta: &fs::Metadata) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "source rebuild: {label} {}: symlinks are not allowed",
+            p.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "source rebuild: {label} {}: not a regular file",
+            p.display()
+        ));
+    }
+    let mode = meta.mode();
+    if mode & 0o002 != 0 {
+        return Err(format!(
+            "source rebuild: {label} {}: refusing world-writable binary (mode {:04o})",
+            p.display(),
+            mode & 0o7777
+        ));
+    }
+    if mode & 0o6000 != 0 {
+        return Err(format!(
+            "source rebuild: {label} {}: refusing setuid/setgid binary (mode {:04o})",
+            p.display(),
+            mode & 0o7777
+        ));
+    }
+    if mode & 0o111 == 0 {
+        return Err(format!(
+            "source rebuild: {label} {}: binary is not executable (mode {:04o})",
+            p.display(),
+            mode & 0o7777
+        ));
+    }
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if euid == 0 {
+        if meta.uid() != 0 {
+            return Err(format!(
+                "source rebuild: {label} {}: must be root-owned when invoked as root",
+                p.display()
+            ));
+        }
+        if mode & 0o020 != 0 {
+            return Err(format!(
+                "source rebuild: {label} {}: refusing group-writable binary when invoked as root",
+                p.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_ancestor_mode(
+    label: &str,
+    canon: &Path,
+    anc: &Path,
+    depth: usize,
+    uid: u32,
+    pmode: u32,
+    euid: u32,
+    forbid_sticky_immediate_parent: bool,
+) -> Result<(), String> {
+    let immediate_world_writable = depth == 0 && (forbid_sticky_immediate_parent || euid == 0);
+    if pmode & 0o002 != 0 && (pmode & 0o1000 == 0 || immediate_world_writable) {
+        return Err(format!(
+            "source rebuild: {label} {}: refusing path in world-writable directory {} (mode {:04o})",
+            canon.display(),
+            anc.display(),
+            pmode & 0o7777
+        ));
+    }
+    // When invoked as root, every ancestor must be root-owned and not group-writable
+    // (except sticky depth > 0 such as root-owned 1777 /tmp above a root-owned 0700 dir).
+    if euid == 0 {
+        if uid != 0 {
+            return Err(format!(
+                "source rebuild: {label} {}: ancestor {} must be root-owned when invoked as root (uid {uid})",
+                canon.display(),
+                anc.display()
+            ));
+        }
+        if pmode & 0o020 != 0 && (pmode & 0o1000 == 0 || depth == 0) {
+            return Err(format!(
+                "source rebuild: {label} {}: ancestor {} must not be group-writable when invoked as root (mode {:04o})",
+                canon.display(),
+                anc.display(),
+                pmode & 0o7777
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_safe_ancestors(
+    label: &str,
+    canon: &Path,
+    forbid_sticky_immediate_parent: bool,
+) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    for (depth, anc) in canon.ancestors().skip(1).enumerate() {
+        let pm = fs::symlink_metadata(anc)
+            .map_err(|e| format!("source rebuild: {label} ancestor {}: {e}", anc.display()))?;
+        check_ancestor_mode(
+            label,
+            canon,
+            anc,
+            depth,
+            pm.uid(),
+            pm.mode(),
+            euid,
+            forbid_sticky_immediate_parent,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_existing_safe_dir(label: &str, p: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
+    let raw = p
+        .to_str()
+        .ok_or_else(|| format!("source rebuild: {label}: path is not valid UTF-8"))?;
+    validate_path_arg(label, raw)?;
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!("source rebuild: {label} {raw:?}: '..' is not allowed"));
+    }
+    let meta = fs::symlink_metadata(p)
+        .map_err(|e| format!("source rebuild: {label} {}: {e}", p.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "source rebuild: {label} {}: symlinks are not allowed",
+            p.display()
+        ));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(format!(
+            "source rebuild: {label} {}: not a directory",
+            p.display()
+        ));
+    }
+    let mode = meta.mode();
+    if mode & 0o002 != 0 {
+        return Err(format!(
+            "source rebuild: {label} {}: refusing world-writable directory (mode {:04o})",
+            p.display(),
+            mode & 0o7777
+        ));
+    }
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if euid == 0 && (meta.uid() != 0 || mode & 0o020 != 0) {
+        return Err(format!(
+            "source rebuild: {label} {}: must be root-owned and not group-writable when invoked as root",
+            p.display()
+        ));
+    }
+    let canon = fs::canonicalize(p)
+        .map_err(|e| format!("source rebuild: {label} {}: {e}", p.display()))?;
+    let canon_meta = fs::symlink_metadata(&canon)
+        .map_err(|e| format!("source rebuild: {label} {}: {e}", canon.display()))?;
+    if (canon_meta.dev(), canon_meta.ino()) != (meta.dev(), meta.ino()) {
+        return Err(format!(
+            "source rebuild: {label} {} changed during verification",
+            p.display()
+        ));
+    }
+    check_safe_ancestors(label, &canon, false)?;
+    Ok(canon)
+}
+
+fn validate_existing_safe_file(label: &str, p: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
+    let raw = p
+        .to_str()
+        .ok_or_else(|| format!("source rebuild: {label}: path is not valid UTF-8"))?;
+    validate_path_arg(label, raw)?;
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!("source rebuild: {label} {raw:?}: '..' is not allowed"));
+    }
+    let meta = fs::symlink_metadata(p)
+        .map_err(|e| format!("source rebuild: {label} {}: {e}", p.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "source rebuild: {label} {}: symlinks are not allowed",
+            p.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "source rebuild: {label} {}: not a regular file",
+            p.display()
+        ));
+    }
+    let mode = meta.mode();
+    if mode & 0o002 != 0 {
+        return Err(format!(
+            "source rebuild: {label} {}: refusing world-writable file (mode {:04o})",
+            p.display(),
+            mode & 0o7777
+        ));
+    }
+    if mode & 0o6000 != 0 {
+        return Err(format!(
+            "source rebuild: {label} {}: refusing setuid/setgid file (mode {:04o})",
+            p.display(),
+            mode & 0o7777
+        ));
+    }
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if euid == 0 && (meta.uid() != 0 || mode & 0o020 != 0) {
+        return Err(format!(
+            "source rebuild: {label} {}: must be root-owned and not group-writable when invoked as root",
+            p.display()
+        ));
+    }
+    let canon = fs::canonicalize(p)
+        .map_err(|e| format!("source rebuild: {label} {}: {e}", p.display()))?;
+    let canon_meta = fs::symlink_metadata(&canon)
+        .map_err(|e| format!("source rebuild: {label} {}: {e}", canon.display()))?;
+    if !canon_meta.file_type().is_file()
+        || (canon_meta.dev(), canon_meta.ino()) != (meta.dev(), meta.ino())
+    {
+        return Err(format!(
+            "source rebuild: {label} {} changed during verification",
+            p.display()
+        ));
+    }
+    check_safe_ancestors(label, &canon, true)?;
+    Ok(canon)
+}
+
+fn validate_jaild_socket_path(p: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::path::Component;
+
+    let raw = p
+        .to_str()
+        .ok_or_else(|| "source rebuild: jaild-socket path is not valid UTF-8".to_string())?;
+    validate_path_arg("jaild-socket", raw)?;
+    if raw.len() > MAX_JAILD_SOCKET_PATH_BYTES {
+        return Err(format!(
+            "source rebuild: jaild-socket path exceeds {MAX_JAILD_SOCKET_PATH_BYTES} byte limit"
+        ));
+    }
+    if !raw.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(
+            "source rebuild: jaild-socket path must contain printable ASCII without whitespace"
+                .into(),
+        );
+    }
+    if !p.is_absolute() {
+        return Err(format!(
+            "source rebuild: jaild-socket {raw:?} must be an absolute path"
+        ));
+    }
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "source rebuild: jaild-socket {raw:?}: '..' is not allowed"
+        ));
+    }
+    let meta = fs::symlink_metadata(p)
+        .map_err(|e| format!("source rebuild: jaild-socket {}: {e}", p.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "source rebuild: jaild-socket {}: symlinks are not allowed",
+            p.display()
+        ));
+    }
+    if !meta.file_type().is_socket() {
+        return Err(format!(
+            "source rebuild: jaild-socket {}: not a Unix domain socket",
+            p.display()
+        ));
+    }
+    let mode = meta.mode();
+    if mode & 0o002 != 0 {
+        return Err(format!(
+            "source rebuild: jaild-socket {}: refusing world-writable socket (mode {:04o})",
+            p.display(),
+            mode & 0o7777
+        ));
+    }
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if euid == 0 && (meta.uid() != 0 || mode & 0o020 != 0) {
+        return Err(format!(
+            "source rebuild: jaild-socket {}: must be root-owned and not group-writable when invoked as root",
+            p.display()
+        ));
+    }
+    let parent = p
+        .parent()
+        .ok_or_else(|| "source rebuild: jaild-socket missing parent directory".to_string())?;
+    let file_name = p
+        .file_name()
+        .ok_or_else(|| "source rebuild: jaild-socket missing socket name".to_string())?;
+    let canon_parent = fs::canonicalize(parent)
+        .map_err(|e| format!("source rebuild: jaild-socket parent {}: {e}", parent.display()))?;
+    let canon = canon_parent.join(file_name);
+    let canon_str = canon.to_str().ok_or_else(|| {
+        "source rebuild: jaild-socket canonical path is not valid UTF-8".to_string()
+    })?;
+    if canon_str.len() > MAX_JAILD_SOCKET_PATH_BYTES {
+        return Err(format!(
+            "source rebuild: jaild-socket canonical path exceeds {MAX_JAILD_SOCKET_PATH_BYTES} byte limit"
+        ));
+    }
+    let canon_meta = fs::symlink_metadata(&canon)
+        .map_err(|e| format!("source rebuild: jaild-socket {}: {e}", canon.display()))?;
+    if !canon_meta.file_type().is_socket()
+        || (canon_meta.dev(), canon_meta.ino()) != (meta.dev(), meta.ino())
+    {
+        return Err(format!(
+            "source rebuild: jaild-socket {} changed during verification",
+            p.display()
+        ));
+    }
+    check_safe_ancestors("jaild-socket", &canon, true)?;
+    Ok(canon)
+}
+
+fn set_fd_nonblocking(fd: std::os::fd::RawFd) -> Result<(), String> {
+    // SAFETY: fcntl(F_GETFL) operates on a valid pipe descriptor owned by this process.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(format!(
+            "source rebuild: fcntl(F_GETFL): {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: fcntl(F_SETFL) adds O_NONBLOCK on our owned pipe descriptor.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(format!(
+            "source rebuild: fcntl(F_SETFL): {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+const MAX_DRAIN_READS_PER_TICK: usize = 16;
+
+/// Drain up to `MAX_DRAIN_READS_PER_TICK` chunks (64 KiB) from a non-blocking pipe.
+/// Returns `true` if the per-tick read budget was exhausted while data remained
+/// available, so the caller can check `try_wait()` / `deadline` and continue draining
+/// without sleeping or allowing an infinite output flood to bypass the timeout.
+fn drain_nonblocking_pipe(pipe: &mut Option<fs::File>, kept: &mut Vec<u8>, limit: usize) -> bool {
+    let Some(reader) = pipe.as_mut() else {
+        return false;
+    };
+    let mut scratch = [0u8; 4096];
+    for _ in 0..MAX_DRAIN_READS_PER_TICK {
+        match reader.read(&mut scratch) {
+            Ok(0) => {
+                *pipe = None;
+                return false;
+            }
+            Ok(n) => {
+                if kept.len() < limit {
+                    let take = n.min(limit - kept.len());
+                    kept.extend_from_slice(&scratch[..take]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return false,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                *pipe = None;
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn kill_child_process_group(child: &mut std::process::Child) {
+    if let Ok(pgid) = i32::try_from(child.id()) {
+        if pgid > 0 {
+            // SAFETY: kill(-pgid, SIGKILL) targets only the dedicated process group
+            // created for this child via setpgid(0, 0) in pre_exec.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn run_fabrica_bounded(
+    mut cmd: Command,
+    timeout: std::time::Duration,
+) -> Result<(std::process::ExitStatus, String, String), String> {
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: pre_exec runs in the forked child before exec; it only calls
+    // POSIX async-signal-safe setpgid(0, 0) and reads errno on failure.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("source rebuild: spawn fabrica: {e}"))?;
+    let mut stdout_pipe = child.stdout.take().map(|p| fs::File::from(OwnedFd::from(p)));
+    let mut stderr_pipe = child.stderr.take().map(|p| fs::File::from(OwnedFd::from(p)));
+    if let Some(f) = stdout_pipe.as_ref() {
+        if let Err(e) = set_fd_nonblocking(f.as_raw_fd()) {
+            kill_child_process_group(&mut child);
+            return Err(e);
+        }
+    }
+    if let Some(f) = stderr_pipe.as_ref() {
+        if let Err(e) = set_fd_nonblocking(f.as_raw_fd()) {
+            kill_child_process_group(&mut child);
+            return Err(e);
+        }
+    }
+
+    let mut stdout_kept = Vec::new();
+    let mut stderr_kept = Vec::new();
+    let deadline = std::time::Instant::now() + timeout;
+    let mut exit_status: Option<std::process::ExitStatus> = None;
+    let mut post_exit_deadline: Option<std::time::Instant> = None;
+
+    loop {
+        let mut out_busy =
+            drain_nonblocking_pipe(&mut stdout_pipe, &mut stdout_kept, MAX_FABRICA_OUTPUT_BYTES);
+        let mut err_busy =
+            drain_nonblocking_pipe(&mut stderr_pipe, &mut stderr_kept, MAX_FABRICA_OUTPUT_BYTES);
+
+        if exit_status.is_none() {
+            match child.try_wait() {
+                Ok(Some(st)) => {
+                    exit_status = Some(st);
+                    // Short bounded grace to finish draining kernel pipe buffers after exit;
+                    // a detached grandchild holding stdout/stderr open cannot block past this.
+                    let grace = std::time::Instant::now() + std::time::Duration::from_millis(200);
+                    post_exit_deadline = Some(grace.min(deadline));
+                    out_busy |= drain_nonblocking_pipe(
+                        &mut stdout_pipe,
+                        &mut stdout_kept,
+                        MAX_FABRICA_OUTPUT_BYTES,
+                    );
+                    err_busy |= drain_nonblocking_pipe(
+                        &mut stderr_pipe,
+                        &mut stderr_kept,
+                        MAX_FABRICA_OUTPUT_BYTES,
+                    );
+                }
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        kill_child_process_group(&mut child);
+                        drop(stdout_pipe);
+                        drop(stderr_pipe);
+                        return Err(format!(
+                            "source rebuild timed out after {}s",
+                            timeout.as_secs()
+                        ));
+                    }
+                }
+                Err(e) => {
+                    kill_child_process_group(&mut child);
+                    drop(stdout_pipe);
+                    drop(stderr_pipe);
+                    return Err(format!("source rebuild wait failed: {e}"));
+                }
+            }
+        }
+
+        if exit_status.is_some() {
+            if stdout_pipe.is_none() && stderr_pipe.is_none() {
+                break;
+            }
+            let stop_at = post_exit_deadline.unwrap_or(deadline);
+            if std::time::Instant::now() >= stop_at {
+                drop(stdout_pipe);
+                drop(stderr_pipe);
+                break;
+            }
+        }
+
+        // If either pipe hit its 64 KiB per-tick drain budget while the deadline has not
+        // expired, loop immediately without polling so legitimate high-throughput output
+        // drains at full speed while still checking try_wait() and deadline every tick.
+        if out_busy || err_busy {
+            continue;
+        }
+
+        let target = post_exit_deadline.unwrap_or(deadline);
+        let remaining = target.saturating_duration_since(std::time::Instant::now());
+        let step = remaining.min(std::time::Duration::from_millis(25));
+
+        let mut pfds = [
+            libc::pollfd {
+                fd: -1,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: -1,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let mut nfds = 0usize;
+        if let Some(f) = stdout_pipe.as_ref() {
+            pfds[nfds].fd = f.as_raw_fd();
+            nfds += 1;
+        }
+        if let Some(f) = stderr_pipe.as_ref() {
+            pfds[nfds].fd = f.as_raw_fd();
+            nfds += 1;
+        }
+        if nfds > 0 {
+            let wait_ms = if remaining.is_zero() {
+                0
+            } else {
+                i32::try_from(step.as_millis()).unwrap_or(25).max(1)
+            };
+            // SAFETY: pfds points to a valid stack array of `nfds` pollfd entries
+            // containing open pipe fds owned by `stdout_pipe` / `stderr_pipe`.
+            let _ = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, wait_ms) };
+        } else if !step.is_zero() {
+            std::thread::sleep(step);
+        }
+    }
+
+    let status = exit_status.ok_or_else(|| "source rebuild exited without status".to_string())?;
+    Ok((
+        status,
+        String::from_utf8_lossy(&stdout_kept).into_owned(),
+        String::from_utf8_lossy(&stderr_kept).into_owned(),
+    ))
+}
+
+fn sanitize_fabrica_diag(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(MAX_FABRICA_DIAG_BYTES);
+    let mut bytes = raw.bytes().take(MAX_FABRICA_OUTPUT_BYTES).peekable();
+    while let Some(b) = bytes.next() {
+        match b {
+            0x1b => match bytes.peek().copied() {
+                Some(b'[') => {
+                    let _ = bytes.next();
+                    while let Some(next) = bytes.peek().copied() {
+                        if (0x20..=0x3f).contains(&next) {
+                            let _ = bytes.next();
+                        } else if (0x40..=0x7e).contains(&next) {
+                            let _ = bytes.next();
+                            break;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                Some(b']') => {
+                    let _ = bytes.next();
+                    while let Some(next) = bytes.next() {
+                        if next == 0x07 {
+                            break;
+                        }
+                        if next == 0x1b && bytes.peek().copied() == Some(b'\\') {
+                            let _ = bytes.next();
+                            break;
+                        }
+                    }
+                }
+                Some(next) if (0x40..=0x5f).contains(&next) => {
+                    let _ = bytes.next();
+                }
+                _ => {}
+            },
+            b'\n' | b'\r' | b'\t' | b' ' => {
+                if !cleaned.is_empty() && !cleaned.ends_with(' ') {
+                    cleaned.push(' ');
+                }
+            }
+            0x21..=0x7e => cleaned.push(b as char),
+            _ => {}
+        }
+        if cleaned.len() >= MAX_FABRICA_DIAG_BYTES + 4 {
+            break;
+        }
+    }
+    let mut out = cleaned.trim().to_string();
+    if out.len() > MAX_FABRICA_DIAG_BYTES {
+        out.truncate(MAX_FABRICA_DIAG_BYTES.saturating_sub(3));
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push_str("...");
+    }
+    out
+}
+
+#[cfg(test)]
+mod rebuild_security_tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    #[test]
+    fn validate_rebuild_pkg_id_rejects_dev_and_hostile_ids() {
+        assert!(validate_rebuild_pkg_id("org.atrium.hello").is_ok());
+        assert!(validate_rebuild_pkg_id("com.example.my-app2").is_ok());
+        for bad in [
+            "",
+            "nodot",
+            "dev.local.org.atrium.hello",
+            "dev.foo",
+            "../etc.passwd",
+            "-org.atrium.hello",
+            ".org.atrium.hello",
+            "org.atrium..hello",
+            "org.atrium.hello/",
+            "org.atrium.HELLO",
+            &format!("org.atrium.{}", "a".repeat(130)),
+        ] {
+            assert!(validate_rebuild_pkg_id(bad).is_err(), "expected rejection for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn check_ancestor_mode_enforces_root_and_sticky_boundaries() {
+        let target = Path::new("/tmp/u/sub/fabrica");
+        let anc_u = Path::new("/tmp/u");
+        let anc_tmp = Path::new("/tmp");
+        let anc_bin = Path::new("/usr/local/bin");
+
+        assert!(check_ancestor_mode("fabrica", target, anc_u, 0, 1001, 0o755, 0, false).is_err());
+        assert!(check_ancestor_mode("fabrica", target, anc_u, 1, 1001, 0o755, 0, true).is_err());
+        assert!(check_ancestor_mode("fabrica", target, anc_u, 1, 0, 0o775, 0, true).is_err());
+        assert!(check_ancestor_mode("fabrica", Path::new("/tmp/fabrica"), anc_tmp, 0, 0, 0o1777, 0, true).is_err());
+        assert!(check_ancestor_mode("fabrica", Path::new("/tmp/fabrica"), anc_tmp, 0, 0, 0o1777, 1000, true).is_err());
+        assert!(check_ancestor_mode("fabrica", target, anc_u, 2, 0, 0o777, 1000, true).is_err());
+
+        assert!(check_ancestor_mode("fabrica", Path::new("/usr/local/bin/fabrica"), anc_bin, 0, 0, 0o755, 0, true).is_ok());
+        assert!(check_ancestor_mode("fabrica", Path::new("/usr/local/bin/fabrica"), anc_bin, 0, 0, 0o755, 1000, true).is_ok());
+        assert!(check_ancestor_mode("fabrica", target, anc_tmp, 1, 0, 0o1777, 0, true).is_ok());
+        assert!(check_ancestor_mode("fabrica", target, anc_tmp, 1, 0, 0o1777, 1000, true).is_ok());
+    }
+
+    #[test]
+    fn validate_exec_bin_refuses_path_lookup_symlink_world_writable_and_non_exec() {
+        // Bare name (would search $PATH) is refused.
+        assert!(validate_exec_bin("fabrica", Path::new("fabrica")).is_err());
+        assert!(validate_exec_bin("fabrica", Path::new("--help")).is_err());
+
+        let base = std::env::temp_dir().join(format!("opifex-daemon-exec-check-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+
+        let good = base.join("fabrica-ok");
+        fs::write(&good, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&good, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(validate_exec_bin("fabrica", &good).is_ok());
+
+        let link = base.join("fabrica-link");
+        std::os::unix::fs::symlink(&good, &link).unwrap();
+        assert!(validate_exec_bin("fabrica", &link).is_err());
+
+        let ww = base.join("fabrica-ww");
+        fs::write(&ww, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&ww, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(validate_exec_bin("fabrica", &ww).is_err());
+
+        let noexec = base.join("fabrica-noexec");
+        fs::write(&noexec, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&noexec, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(validate_exec_bin("fabrica", &noexec).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sanitize_fabrica_diag_strips_ansi_control_and_bounds_length() {
+        let hostile = "\x1b[31m\x1b]0;title\x07boom\u{202E}\r\n\t\0line2";
+        let clean = sanitize_fabrica_diag(hostile);
+        assert_eq!(clean, "boom line2");
+        assert!(clean.bytes().all(|b| (0x20..=0x7e).contains(&b)));
+
+        let huge = "x".repeat(2000);
+        let bounded = sanitize_fabrica_diag(&huge);
+        assert!(bounded.len() <= MAX_FABRICA_DIAG_BYTES);
+        assert!(bounded.ends_with("..."));
+    }
+
+    #[test]
+    fn derive_rebuild_fetch_args_falls_back_from_launcher_to_fetch_cmd() {
+        let base = std::env::temp_dir().join(format!("opifex-daemon-fetch-fb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+        let fake_fetch = base.join("opifex-fetch");
+        fs::write(&fake_fetch, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake_fetch, fs::Permissions::from_mode(0o755)).unwrap();
+        let web_dir = base.join("web");
+        fs::DirBuilder::new().mode(0o700).create(&web_dir).unwrap();
+
+        let daemon = Daemon {
+            root: base.join("root"),
+            state: base.join("state"),
+            root_toml: base.join("root.toml"),
+            check_bin: fake_fetch.clone(),
+            sandbox: false,
+            worker_uid: 0,
+            sheet_uid: Some(65042),
+            trust: portcullis_trust::Trust::new(base.join("pubs"), true),
+            require_content: true,
+            fetch_cmd: vec![
+                fake_fetch.display().to_string(),
+                "--dir".into(),
+                web_dir.display().to_string(),
+            ],
+            catalog_url: "https://example.org/cat/".into(),
+            fetch_any_cmd: fetch::FETCH_ANY_CMD.iter().map(|s| s.to_string()).collect(),
+            praeco: None,
+            fonts: base.join("fonts"),
+            system: base.join("sys"),
+            sysroot: base.join("sysroot"),
+            app_registry: base.join("reg"),
+            lock: Mutex::new(()),
+        };
+        let (bin, dir) = daemon.derive_rebuild_fetch_args().expect("fallback to fetch_cmd");
+        assert_eq!(bin, Some(fs::canonicalize(&fake_fetch).unwrap()));
+        assert_eq!(dir, Some(fs::canonicalize(&web_dir).unwrap()));
+        assert_eq!(DEFAULT_OPIFEX_FETCH_BIN, "/usr/local/bin/opifex-fetch");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn run_fabrica_bounded_returns_promptly_when_detached_grandchild_holds_pipes() {
+        let start = std::time::Instant::now();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg("(sleep 3 &) ; echo done ; exit 0");
+        let (status, stdout, _) =
+            run_fabrica_bounded(cmd, std::time::Duration::from_secs(5)).expect("bounded run");
+        assert!(status.success());
+        assert_eq!(stdout.trim(), "done");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "detached grandchild blocked pipe drain: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn run_fabrica_bounded_enforces_timeout_on_infinite_output_flood() {
+        let start = std::time::Instant::now();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg("exec cat /dev/zero");
+        let err = run_fabrica_bounded(cmd, std::time::Duration::from_secs(1))
+            .expect_err("infinite stdout flood must time out");
+        assert!(err.contains("timed out"), "got: {err}");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(3),
+            "infinite output flood bypassed timeout: {:?}",
+            start.elapsed()
+        );
+    }
+}

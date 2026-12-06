@@ -1,0 +1,44 @@
+# First-party Atrium Cargo recipe for Workspaces (atrium-workspaces/).
+#
+# Manifest:  atrium-workspaces/atrium.toml (`org.atrium.workspaces` 0.1.0)
+# Lockfile:  atrium-workspaces/Cargo.lock at pinned commit
+# Toolchain: signed Atrium `rust` layer (scripts/layers/build-rust-layer.sh)
+#
+# When publishing to `atrium-os/catalog`, attach the pinned crate vendor
+# archive (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` /
+# `--vendor-archive` during local/CI builds.
+
+[package]
+id = "org.atrium.workspaces"
+kind = "app"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "b60ea3c15f2011ed8592c0933c846e0d2c386d60"
+lock_sha256 = "bc8caae2c115c6f42fe9820f80f5709c08921a2c34031e987142988cba429afc"
+subdir = "atrium-workspaces"
+source_date_epoch = 1796585987
+
+[toolchain]
+layers = ["rust@1.100.0"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+manifest = "atrium.toml"
+bins = ["atrium-workspaces"]
+profile = "release"
+target = "aarch64-unknown-freebsd"
+
+[output]
+strip = true
+
+[limits]
+timeout_secs = 1800
+max_output_bytes = 268435456
+max_ram_mb = 4096
+max_procs = 256
+pcpu = 400
+work_disk_mb = 4096

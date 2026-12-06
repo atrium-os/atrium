@@ -14,7 +14,7 @@
 //! (opifexd), `OPIFEX_SHEET_ACTIVATION` (frescod's activation socket).
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -53,7 +53,11 @@ fn opifexd_with(r: &Request, wait: Duration, file: Option<std::os::fd::RawFd>) -
     line.push(b'\n');
     opifex::fdpass::write_line(&s, &line, file).map_err(|e| format!("opifexd: {e}"))?;
     let mut back = String::new();
-    BufReader::new(s).read_line(&mut back).map_err(|e| format!("opifexd: {e}"))?;
+    const MAX_REPLY: usize = 16 * 1024 * 1024;
+    BufReader::new(s).take((MAX_REPLY + 1) as u64).read_line(&mut back).map_err(|e| format!("opifexd: {e}"))?;
+    if back.len() > MAX_REPLY || !back.ends_with('\n') {
+        return Err("opifexd: incomplete or oversized reply".into());
+    }
     serde_json::from_str(back.trim_end()).map_err(|e| format!("opifexd: {e}"))
 }
 
@@ -96,6 +100,15 @@ fn decide(asker: u32, id: &str, show: impl FnOnce(Sheet) -> Result<Outcome, Stri
                 Err(why) => Answer::Failed { why },
             }
         }
+        Ok(Outcome::RebuildFromSource) => {
+            let r = Request::RebuildSourceApproved { id: id.into(), manifest_sha256, for_uid: asker };
+            match opifexd(&r, Duration::from_secs(1800)) {
+                Ok(Response::Done { .. }) => Answer::Installed,
+                Ok(Response::Error { message }) => Answer::Failed { why: message },
+                Ok(other) => Answer::Failed { why: format!("opifexd: {other:?}") },
+                Err(why) => Answer::Failed { why },
+            }
+        }
     }
 }
 
@@ -115,6 +128,7 @@ fn decide_catalog(asker: u32, url: &str, show: impl FnOnce(Sheet) -> Result<Outc
     let sha = root_sha256.clone();
     match show(Sheet::catalog(Adding { name, url: url.into(), root_sha256, warning })) {
         Ok(Outcome::NotNow) => Answer::Declined,
+        Ok(Outcome::RebuildFromSource) => Answer::Failed { why: "catalogs cannot be rebuilt from source".into() },
         Err(why) => Answer::Failed { why },
         Ok(Outcome::Install) => {
             let r = Request::AddCatalog { url: url.into(), root_sha256: sha, machine: false, for_uid: asker };
@@ -146,6 +160,7 @@ fn decide_local(asker: u32, file: Option<std::os::fd::OwnedFd>, show: impl FnOnc
     let manifest_sha256 = app.manifest_sha256.clone();
     match show(Sheet::new(app)) {
         Ok(Outcome::NotNow) => Answer::Declined,
+        Ok(Outcome::RebuildFromSource) => Answer::Failed { why: "local files cannot be rebuilt from source".into() },
         Err(why) => Answer::Failed { why },
         Ok(Outcome::Install) => {
             let r = Request::InstallLocalApproved { token, manifest_sha256, for_uid: asker };
@@ -249,12 +264,13 @@ fn show(mut s: Sheet) -> Result<Outcome, String> {
     let _one = SHEET.lock().unwrap_or_else(|e| e.into_inner());
     // Room for every line and the notice, fixed now so the guard never moves.
     let lines = s.lines().len() + 1;
+    let row_count = s.rows().len();
     let fresco = fresco_client::default_socket_path();
     let mut win = Connection::connect(&fresco).map_err(|e| format!("frescod ({}): {e}", fresco.display()))?;
     let appearance = win.appearance().ok();
     let text = appearance.map(|a| a.text_scale()).unwrap_or(1.0);
     let mut theme = appearance.map(|a| view::theme_for_scheme(a.scheme)).unwrap_or(pergola::theme::Semantic::LIGHT);
-    let (w, h) = view::size(lines, text);
+    let (w, h) = view::size_for(lines, row_count, text);
     let hints = WindowHints { role: Some(WmRole::Dialog), server_decorations: Some(false), min_size: Some((w.ceil() as u32, h.ceil() as u32)), ..Default::default() };
     let id = win.window_create(w.ceil() as u32, h.ceil() as u32, s.window_title(), hints).map_err(|e| format!("frescod: {e}"))?;
     win.set_default_window(id as u16);
@@ -268,15 +284,21 @@ fn show(mut s: Sheet) -> Result<Outcome, String> {
     let mut scene_commit = 0u64;
     let mut page_commit = 0u64;
     let guard = |win: &mut Connection, size: (f32, f32), k: f32| {
-        let g = view::guard(lines, size.0, text);
+        let g = view::guard_for(lines, row_count, size.0, text);
         let g = if runtime_pages { view::Rect { x: 0.0, y: 0.0, w: size.0, h: size.1 } } else { g };
         let r = [(g.x * k).ceil() as i32, (g.y * k).ceil() as i32, (g.w * k).floor() as i32, (g.h * k).floor() as i32];
         win.window_guard(id, Some(r))
     };
     let at = |r: view::Rect| (((r.x + 24.0) * k) as i32, ((r.y + r.h / 2.0) * k) as i32);
-    let rs = view::rows(lines, size.0, text);
-    let (a, b) = (at(rs[0]), at(rs[1]));
-    eprintln!("opifex-sheetd: asking about {} {} (install={},{} notnow={},{})", s.adding.as_ref().map(|c| c.url.as_str()).unwrap_or(&s.app.id), s.app.latest, a.0, a.1, b.0, b.1);
+    let rs = view::rows_for(lines, row_count, size.0, text);
+    let target = s.adding.as_ref().map(|c| c.url.as_str()).unwrap_or(&s.app.id);
+    if rs.len() == 3 {
+        let (a, rb, b) = (at(rs[0]), at(rs[1]), at(rs[2]));
+        eprintln!("opifex-sheetd: asking about {target} {} (install={},{} rebuild={},{} notnow={},{})", s.app.latest, a.0, a.1, rb.0, rb.1, b.0, b.1);
+    } else {
+        let (a, b) = (at(rs[0]), at(rs[1]));
+        eprintln!("opifex-sheetd: asking about {target} {} (install={},{} notnow={},{})", s.app.latest, a.0, a.1, b.0, b.1);
+    }
     let until = Instant::now() + SHEET_FOR;
     let mut dirty = true;
     let mut input = PageInput::NeedsDraw;
@@ -331,7 +353,7 @@ fn show(mut s: Sheet) -> Result<Outcome, String> {
                     }
                 }
                 Event::Key { window_id, hid_usage, pressed: true, repeat: false, activation, .. } if window_id == id => input.accept(|| s.key(Key::from_hid(hid_usage), activation)),
-                Event::PointerButton { window_id, x, y, pressed: true, activation, .. } if window_id == id => match view::hit(lines, size.0, text, x, y) {
+                Event::PointerButton { window_id, x, y, pressed: true, activation, .. } if window_id == id => match view::hit_for(lines, row_count, size.0, text, x, y) {
                     Some(i) => input.accept(|| s.press(i, activation)),
                     None => Do::Nothing,
                 },
@@ -541,6 +563,33 @@ mod tests {
         assert_eq!(press(&mut input,&mut s),Do::Done(Outcome::Install));
     }
 
+    #[test]
+    fn rebuild_from_source_press_requires_ready_page_and_counted_token() {
+        use opifex_sheet::sheet::Do;
+        let mut a = app(None);
+        a.source_summary = Some("Source: github.com/atrium-os/atrium@a1b2c3d4e5f6 (cargo)".into());
+        let mut s = Sheet::new(a);
+        assert_eq!(s.rows().len(), 3);
+        assert_eq!(s.focus, 2);
+        let mut input = PageInput::NeedsDraw;
+        // Before draw completes, clicks on RebuildFromSource are dropped.
+        let action = input.accept(|| s.press(1, [9; 16]));
+        assert_eq!(input.dispatch(&mut s, action, |_| true), Do::Nothing);
+        input.submitted(|| Ok(())).unwrap();
+        // While draining queued input, clicks are still dropped.
+        let action = input.accept(|| s.press(1, [9; 16]));
+        assert_eq!(input.dispatch(&mut s, action, |_| true), Do::Nothing);
+        input.drained();
+        // Uncounted token never approves rebuild.
+        let action = input.accept(|| s.press(1, [9; 16]));
+        assert_eq!(action, Do::Spend { token: [9; 16] });
+        assert_eq!(input.dispatch(&mut s, action, |_| false), Do::Redraw);
+        // Counted token approves Outcome::RebuildFromSource.
+        let action = input.accept(|| s.press(1, [7; 16]));
+        assert_eq!(action, Do::Spend { token: [7; 16] });
+        assert_eq!(input.dispatch(&mut s, action, |_| true), Do::Done(Outcome::RebuildFromSource));
+    }
+
     // One test: OPIFEX_SOCKET is process-wide.
     #[test]
     fn only_monstrator_asks_for_another_app() {
@@ -556,7 +605,7 @@ mod tests {
         let mut app_with_src = app(None);
         app_with_src.source_summary = Some("Source: github.com/atrium-os/atrium@a1b2c3d4e5f6 (cargo)".into());
         let (p, h) = fake("yes", vec![
-            Response::Described { app: app_with_src },
+            Response::Described { app: app_with_src.clone() },
             Response::Done { id: "org.atrium.hello".into(), version: "1.1".into() },
         ]);
         std::env::set_var("OPIFEX_SOCKET", &p);
@@ -572,11 +621,39 @@ mod tests {
         let got = h.join().unwrap();
         assert_eq!(got[1], Request::InstallApproved { id: "org.atrium.hello".into(), manifest_sha256: "ab".repeat(32), for_uid: 1001 });
 
-        // Not now: opifexd is asked nothing more; missing provenance shows "Source: not published".
+        // Rebuild from source: forwards Request::RebuildSourceApproved to opifexd (never runs fabrica in sheet).
+        let (p, h) = fake("rebuild-ok", vec![
+            Response::Described { app: app_with_src.clone() },
+            Response::Done { id: "org.atrium.hello".into(), version: "1.1".into() },
+        ]);
+        std::env::set_var("OPIFEX_SOCKET", &p);
+        assert_eq!(decide(1001, "org.atrium.hello", |s| {
+            assert_eq!(s.rows().len(), 3);
+            assert_eq!(s.focus, 2, "Not now keeps default focus");
+            Ok(Outcome::RebuildFromSource)
+        }), Answer::Installed);
+        let got = h.join().unwrap();
+        assert_eq!(got[1], Request::RebuildSourceApproved { id: "org.atrium.hello".into(), manifest_sha256: "ab".repeat(32), for_uid: 1001 });
+
+        // Diverged source rebuild error from opifexd propagates as Answer::Failed.
+        let (p, h) = fake("rebuild-div", vec![
+            Response::Described { app: app_with_src },
+            Response::Error { message: "org.atrium.hello: source rebuild diverged from the published release".into() },
+        ]);
+        std::env::set_var("OPIFEX_SOCKET", &p);
+        assert!(matches!(
+            decide(1001, "org.atrium.hello", |_| Ok(Outcome::RebuildFromSource)),
+            Answer::Failed { why } if why.contains("diverged")
+        ));
+        let got = h.join().unwrap();
+        assert_eq!(got[1], Request::RebuildSourceApproved { id: "org.atrium.hello".into(), manifest_sha256: "ab".repeat(32), for_uid: 1001 });
+
+        // Not now: opifexd is asked nothing more; missing provenance shows "Source: not published" and 2 rows.
         let (p, h) = fake("no", vec![Response::Described { app: app(None) }]);
         std::env::set_var("OPIFEX_SOCKET", &p);
         assert_eq!(decide(1001, "org.atrium.hello", |s| {
             assert_eq!(s.source_line().as_deref(), Some("Source: not published"));
+            assert_eq!(s.rows().len(), 2);
             Ok(Outcome::NotNow)
         }), Answer::Declined);
         assert_eq!(h.join().unwrap().len(), 1);
@@ -602,12 +679,25 @@ mod tests {
         std::env::set_var("OPIFEX_SOCKET", &p);
         let a = decide_catalog(1001, "https://apps.example.com/", |s| {
             assert_eq!(s.title(), "Add the catalog Example Apps?");
+            assert_eq!(s.rows().len(), 2);
             Ok(Outcome::Install)
         });
         assert_eq!(a, Answer::Added { name: "Example Apps".into() });
         let got = h.join().unwrap();
         assert_eq!(got[1], Request::AddCatalog { url: "https://apps.example.com/".into(), root_sha256: "cd".repeat(32), machine: false, for_uid: 1001 });
         assert_eq!(decide_catalog(1001, "http://x/", |_| panic!("no sheet")), Answer::Failed { why: "not an https address".into() });
+
+        // Catalog addition fails closed if Outcome::RebuildFromSource is ever returned.
+        let (p, h) = fake("cat-rb", vec![
+            Response::CatalogPreview { url: "https://apps.example.com/".into(), name: "Example Apps".into(),
+                                       root_sha256: "cd".repeat(32), warning: "w".into() },
+        ]);
+        std::env::set_var("OPIFEX_SOCKET", &p);
+        assert!(matches!(
+            decide_catalog(1001, "https://apps.example.com/", |_| Ok(Outcome::RebuildFromSource)),
+            Answer::Failed { why } if why.contains("cannot be rebuilt")
+        ));
+        assert_eq!(h.join().unwrap().len(), 1);
 
         // A file: handed to opifexd as a descriptor, shown as from a file, the held copy installed.
         let local = Described { local: true, catalog: String::new(), ..app(None) };
@@ -622,6 +712,7 @@ mod tests {
         let a = decide_local(1001, Some(fd), |s| {
             assert!(s.lines().iter().any(|(x, _)| x.contains("from a file, signed by key")));
             assert!(s.lines().iter().any(|(x, _)| x.starts_with("Not from a catalog")));
+            assert_eq!(s.rows().len(), 2);
             Ok(Outcome::Install)
         });
         assert_eq!(a, Answer::Installed);
@@ -629,6 +720,18 @@ mod tests {
         assert_eq!(got[0], Request::PreviewLocal { for_uid: 1001 });
         assert_eq!(got[1], Request::InstallLocalApproved { token: "ef".repeat(16), manifest_sha256: "ab".repeat(32), for_uid: 1001 });
         assert_eq!(FILES.lock().unwrap().as_slice(), ["the bundle's bytes"], "the file itself went to opifexd, once");
+
+        // Local file fails closed if Outcome::RebuildFromSource is ever returned.
+        let (p, h) = fake("file-rb", vec![
+            Response::LocalPreview { token: "ef".repeat(16), app: local },
+        ]);
+        std::env::set_var("OPIFEX_SOCKET", &p);
+        let fd2 = std::os::fd::OwnedFd::from(std::fs::File::open(&f).unwrap());
+        assert!(matches!(
+            decide_local(1001, Some(fd2), |_| Ok(Outcome::RebuildFromSource)),
+            Answer::Failed { why } if why.contains("cannot be rebuilt")
+        ));
+        assert_eq!(h.join().unwrap().len(), 1);
         assert_eq!(decide_local(1001, None, |_| panic!("no sheet")), Answer::Failed { why: "no file came with the request".into() });
         let _ = std::fs::remove_file(&f);
 

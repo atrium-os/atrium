@@ -1,0 +1,56 @@
+# Reference C/CMake Fabrica recipe demonstrating:
+#   - [build] kind = "cmake" (Ninja generator, FetchContent disconnected,
+#     prefix-mapped reproducible compilation via `c-dev` toolchain layer)
+#   - [build.configure] strictly typed project-defined options (all CMAKE_*,
+#     FETCHCONTENT_*, and compiler/toolchain overrides are rejected fail-closed)
+#   - [output] libs private shared library audit (`lib/libhellohelper.so`,
+#     resolved via `$ORIGIN/../lib`; base system libraries are forbidden)
+#   - Out-of-tree manifest overlay (`atrium.toml`, passed via `--manifest-dir`)
+#   - Permissive SPDX licensing (`BSD-2-Clause`)
+#
+# `url` and `commit` are RFC 2606 reference placeholders for standalone recipe
+# authoring; `lock_sha256` pins the exact SHA-256 of the bundled
+# `src/CMakeLists.txt` so this recipe can be built and repro-checked locally:
+#
+#   fabrica repro-check recipes/examples/hello-cmake/recipe.toml \
+#     --source-dir recipes/examples/hello-cmake/src \
+#     --manifest-dir recipes/examples/hello-cmake \
+#     --enforce-license
+
+[package]
+id = "org.example.hello-cmake"
+kind = "app"
+version = "0.1.0"
+license = "BSD-2-Clause"
+
+[source]
+url = "https://example.org/hello-cmake.git"
+commit = "b60ea3c15f2011ed8592c0933c846e0d2c386d60"
+lock_sha256 = "fdb568eeaac5cdd4dff883496e3098871583bf9d4551b154e1ad30f6447dcabf"
+source_date_epoch = 1796585987
+
+[toolchain]
+layers = ["c-dev@2026.11"]
+arch = "aarch64"
+
+[build]
+kind = "cmake"
+manifest = "atrium.toml"
+bins = ["hello-cmake"]
+profile = "release"
+
+[build.configure]
+HELLO_ENABLE_BANNER = "ON"
+HELLO_GREETING_TAG = "atrium"
+
+[output]
+strip = true
+libs = ["libhellohelper.so"]
+
+[limits]
+timeout_secs = 600
+max_output_bytes = 67108864
+max_ram_mb = 1024
+max_procs = 128
+pcpu = 400
+work_disk_mb = 1024

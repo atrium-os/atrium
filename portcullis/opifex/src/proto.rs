@@ -2,8 +2,8 @@
 //! `/atrium/sockets/opifex/opifex.sock`. Who may ask what is decided by the
 //! caller's uid (opifex.md §6.6, §7.1): anyone may ask the read-only
 //! questions; installs, removals, rollbacks and syncs are root's, except
-//! that the install sheet's uid may install a catalog app a person approved
-//! on it (`InstallApproved`, C3).
+//! that the install sheet's uid may install or rebuild from source a catalog
+//! app a person approved on it (`InstallApproved`, `RebuildSourceApproved`, C3).
 
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +35,13 @@ pub enum Request {
     /// manifest hashes to `manifest_sha256` (what the sheet showed). A newer
     /// release synced meanwhile is refused, not installed (C3).
     InstallApproved { id: String, manifest_sha256: String, for_uid: u32 },
+    /// From the install sheet only (`opifex-sheet`, its own uid) or root:
+    /// rebuild `id` from its signed catalog `[release.source]` provenance via
+    /// `fabrica rebuild-release` for `for_uid`, only if the release's approval
+    /// digest still matches `manifest_sha256` (what the sheet showed) and the
+    /// rebuild verifies bit-for-bit (`VerifiedMatch`) against the published
+    /// release (opifex.md §10.5, fabrica.md §5.2).
+    RebuildSourceApproved { id: String, manifest_sha256: String, for_uid: u32 },
     /// From the install sheet only, with the `.insula` file attached
     /// (fdpass): check it as a side-load (its signer on the side-load list)
     /// and hold it for `for_uid`; answered with `LocalPreview` (§7.4).
@@ -305,6 +312,7 @@ pub fn ask(req: &Request) -> Result<Response, String> {
     let sock = std::env::var("OPIFEX_SOCKET").unwrap_or_else(|_| SOCKET.into());
     let mut s = std::os::unix::net::UnixStream::connect(&sock).map_err(|e| format!("opifexd ({sock}): {e}"))?;
     let timeout_secs = match req {
+        Request::RebuildSourceApproved { .. } => 1800,
         Request::StageOs { .. } | Request::OsApply { .. } | Request::Install { .. } | Request::Tick => 600,
         _ => 30,
     };
@@ -378,5 +386,36 @@ mod tests {
         assert_eq!(sanitize_source_summary(""), None);
         assert_eq!(sanitize_source_summary("   \r\n\t\x00\x1b[31m  "), None);
         assert_eq!(sanitize_source_summary("Source: \x1b[0m   \u{202E}"), None);
+    }
+
+    #[test]
+    fn rebuild_source_approved_wire_json_round_trips_and_preserves_install_approved() {
+        let sha = "ab".repeat(32);
+        let req = Request::RebuildSourceApproved {
+            id: "org.atrium.hello".into(),
+            manifest_sha256: sha.clone(),
+            for_uid: 1001,
+        };
+        let wire = serde_json::to_string(&req).expect("serialize RebuildSourceApproved");
+        assert_eq!(
+            wire,
+            format!(
+                r#"{{"op":"rebuild_source_approved","id":"org.atrium.hello","manifest_sha256":"{sha}","for_uid":1001}}"#
+            )
+        );
+        assert_eq!(serde_json::from_str::<Request>(&wire).expect("deserialize"), req);
+
+        // Existing InstallApproved wire format stays 100% unchanged.
+        let legacy = format!(
+            r#"{{"op":"install_approved","id":"org.atrium.hello","manifest_sha256":"{sha}","for_uid":1001}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Request>(&legacy).expect("deserialize InstallApproved"),
+            Request::InstallApproved {
+                id: "org.atrium.hello".into(),
+                manifest_sha256: sha,
+                for_uid: 1001,
+            }
+        );
     }
 }
