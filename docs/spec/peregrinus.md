@@ -1,0 +1,339 @@
+# Peregrinus — Windows & Linux Foreign-App Runtime on Atrium
+
+Status: proposed design specification (2026-12-06)
+
+Applies to:
+- Atrium integration layer (`~/src/bsd/peregrinus/`): `peregrinus-wire`, `peregrinus-manifest`, `peregrinus-input`, `peregrinus-bridge`, `peregrinus-runtime` (`libperegrinus.so.1`), `peregrinus-launch`, `peregrinus-pack`, `peregrinus-wrap`
+- Atrium platform specs (`~/src/bsd/docs/spec/`): [portcullis.md](portcullis.md), [opifex.md](opifex.md), [atrium-bundle-format.md](atrium-bundle-format.md), [app-composition.md](app-composition.md), [jail-sysfil.md](jail-sysfil.md), [fresco-surfaces.md](fresco-surfaces.md), [atrium-input.md](atrium-input.md), [tabula.md](tabula.md), [scrinium.md](scrinium.md), [lyra-v1.md](lyra-v1.md), [printing.md](printing.md), [opening-links.md](opening-links.md), [cli-and-headless.md](cli-and-headless.md), [dev-tools.md](dev-tools.md), [hospes.md](hospes.md)
+- Upstream translator (`~/src/vaahana` + `~/src/pptk`, embedded as a library, **not forked**): `crates/vaahana-x86-user`, `crates/vaahana-x86`, `crates/vaahana-x86-sys`, `crates/vaahana-virt`, `crates/vaahana-audio`, `crates/vaahana-sandbox`, `crates/vaahana-usb` (`--no-default-features`), `crates/pptk` (`~/src/pptk`)
+
+---
+
+## 1. Purpose, Non-Goals, and Repository Boundary
+
+Atrium prefers native Rust applications built on Pergola, Fresco scenegraphs, and Aqueduct IPC. As a pragmatic stopgap for users who depend on existing **Windows** (PE32+) and **Linux** (ELF) CLI and GUI software, **Peregrinus** (`org.atrium.runtime.peregrinus`) runs foreign binaries inside signed `.insula` bundles as first-class jailed Atrium apps—without adding Linux/Windows ABIs to the FreeBSD kernel and without breaking Portcullis's capability and sandbox guarantees.
+
+### Repository & Ownership Boundary: Peregrinus vs. Vaahana
+
+- **Vaahana (`~/src/vaahana`, `~/src/pptk`) remains the upstream cross-platform translator embedded as a library (NOT forked).** FreeBSD host support (`rt/sys.rs`, `rt/signal.rs`, `rt/prof.rs`, `rt/win/host.rs`, `rt/syscall_freebsd.rs`, `SHM_ANON` W^X cache, `pptk` emit/codegen) lives cleanly upstream in `vaahana` and `pptk`.
+- **Peregrinus (`~/src/bsd/peregrinus/`) is the Atrium integration layer.** It owns the Atrium-specific wire framing (`peregrinus-wire`), strict bundle execution descriptor (`peregrinus-manifest` for `peregrinus.toml`), HID/HiDPI/Tabula activation mediation (`peregrinus-input`), Fresco/Tabula/Lyra/Scrinium/Monstrator service bridge (`peregrinus-bridge`), shared runtime `cdylib` (`peregrinus-runtime` -> `libperegrinus.so.1`), native stub launcher (`peregrinus-launch`), `.insula`/Opifex packager (`peregrinus-pack`), and sandboxed user-download wrapper (`peregrinus-wrap`).
+
+### Feasibility Conclusion
+
+Yes, this is feasible—and **Windows PE32+ apps are the cleanest Day-1 target**:
+1. Vaahana's Windows user-mode runtime (`vaahana-x86-user/src/rt/win/*`, 36 MIT files, zero Wine) has **zero raw Linux syscall dependencies**: it requires only guest virtual memory reservation (`VirtualAlloc`), fault-safe guest copies (`copy_{from,to}_guest`), SEH/C++ exception unwinding via signal redirect, pthreads/`_umtx_op`, `FEN1` window/pixel events (`rt/win/fenestra.rs`), and PCM audio (`VAAHANA_AUDIO_SOCK`).
+2. Atrium's `FEN1` wireframe and pixel model matches Fresco's explicit-texture path (**Path A** via `fresco-client`), requiring **zero `frescod` server changes** for Day-1 rasterization.
+3. FreeBSD 16's `kern.elf64.allow_wx=0` (`MAP_WXORX`) permits W^X JITs via dual-mapped `shm_open(SHM_ANON)` (`PROT_READ|PROT_EXEC` + `PROT_READ|PROT_WRITE`, closing the fd immediately).
+
+### Explicit Non-Goals
+
+- **No FreeBSD kernel Linuxulator / `linuxkpi` / `COMPAT_FREEBSD32` / Wine / XWayland:** `sys/conf/std.atrium` intentionally strips `linux`, `linuxkpi`, `COMPAT_FREEBSD32`, `SYSV*`, `vmm`, `evdev/uinput` ([kernel-hardening.md](kernel-hardening.md), [2026-11-07-linux-compat-scoping.md](../reviews/2026-11-07-linux-compat-scoping.md)). All foreign syscall/API emulation stays inside the untrusted app jail.
+- **No Pergola translation of foreign UIs:** Foreign apps keep their own rasterized pixel buffers framed by Atrium window chrome/bar/dock rules; we do not attempt Win32-to-Pergola or GTK/Qt-to-Pergola widget synthesis.
+- **No kernel hypervisor (`vmm.ko` / `Solum`):** Solum was dropped (2026-12-01). When strict Linux syscall isolation or `fork`/`execve` beyond process-emulator limits is needed later, user-space emulation (`vaahana-x86-sys::soft` / `Capsicum`) is preferred over kernel hypervisors unless explicitly revisited.
+- **No GPL/LGPL/OFL runtime components:** Zero Wine, zero LGPL Qt/GTK bundles shipped in the Atrium runtime, zero OFL/non-permissive fonts embedded in binaries (`vaahana-x86-user/fonts/` must be stripped/disabled—see §5.3 and [LICENSING-POLICY.md](../LICENSING-POLICY.md)).
+
+### Relationship to Hospes
+
+| Mechanism | Target | Isolation & Scope | Role |
+| :--- | :--- | :--- | :--- |
+| **Hospes** ([hospes.md](hospes.md)) | Native-ISA single ELF `ET_DYN` shared libraries | `#![no_std]` in-process sandbox + `hospes_trap.ko` syscall guard; no `PT_INTERP`, `fork`, `execve`, sockets, GUI | Embedded foreign *codecs/parsers* inside native Atrium apps |
+| **Peregrinus** (this spec) | Complete Windows PE32+ and Linux ELF CLI & GUI programs | Full Portcullis jail + `jail-sysfil` (`mode = 2`) + vnet + overlay Tessera volume + `peregrinus-bridge` (or `[[workers]]` two-process split) | Complete third-party *applications & CLI tools* |
+
+---
+
+## 2. Host × Guest Architecture Matrix
+
+Atrium targets both `aarch64` (primary) and `x86_64` (`amd64`, port in progress). Guest workloads are primarily `x86_64` (Windows PE32+ and Linux `x86_64` ELF), with optional `aarch64` ELF/PE64.
+
+| Host (`Atrium / FreeBSD 16`) | Guest (`Foreign Binary`) | Execution Engine | Primary Notes |
+| :--- | :--- | :--- | :--- |
+| **`aarch64`** | **Windows x86-64 (PE32+)** | `vaahana-x86-user` (`pptk-codegen-arm64`) + `rt/win/*` | **P0 Day-1 target.** Dynamic binary translation x86-64 -> arm64; Win32/GDI/User32 handled natively in Rust runtime. |
+| **`aarch64`** | **Linux x86-64 (ELF)** | `vaahana-x86-user` (`pptk-codegen-arm64`) + `rt/syscall_freebsd.rs` + `wayland_shim` | **P1 target.** Dynamic binary translation + in-process Linux-to-FreeBSD/Atrium syscall translator; GUI via Wayland -> `FEN1`. |
+| **`aarch64`** | **Linux arm64 (ELF)** | Future `rt/arm64-linux` (`svc 0` `SIGSYS`/trap rewrite -> `rt/syscall_freebsd.rs`) | Low priority; requires replacing Linux `svc 0` (e.g. `SYS_PROCCTL`/trap or static `svc` binary rewrite) with Atrium syscalls. |
+| **`amd64`** | **Windows x86-64 (PE32+)** | **Same-ISA host PE loader + SEH/`GS:` TEB shim + `rt/win/*`** | **P0/P1 parity target.** No `pptk` JIT needed; trap `syscall`/exceptions, maintain guest `GS:` TEB via `amd64_set_gsbase` (`sysarch`), reuse `rt/win/*` unchanged. |
+| **`amd64`** | **Linux x86-64 (ELF)** | Same-ISA `iced-x86` `syscall`-rewrite JIT -> `rt/syscall_freebsd.rs` (or `vaahana-x86-sys::soft`) | Rewrites raw `syscall` instructions to safe trampoline calls into `rt/syscall_freebsd.rs` (mirrors `vaahana-x86-sys::soft` pattern; W^X `SHM_ANON`). |
+| `amd64` / `aarch64` | 32-bit x86 (`PE32` / `i386` ELF) | Deferred (`WOW64`-style thunk or deferred) | Not in V0–V3; `COMPAT_FREEBSD32` remains disabled in the kernel. |
+
+> **Key boundary:** Unlike macOS/Linux, `vaahana-x86-user` currently compiles only for `aarch64` hosts because `vaahana-x86` links `pptk-codegen-arm64`. Porting the runtime cleanly means factoring `rt/win/*` and `rt/syscall*` behind a `GuestMemory + HostContext` trait so `arm64` JIT (`pptk`) and `amd64` direct/rewrite execution share identical Win32, Linux, `FEN1`, and Fresco logic.
+
+---
+
+## 3. Custom App Rasterization & Input Flow in Fresco
+
+Foreign GUI apps produce pixels (Win32 GDI `BitBlt`/DIB sections, Direct2D/software framebuffers, Linux `wl_shm` buffers), not Fresco `SceneNode` trees. Peregrinus bridges them cleanly inside the app's jail via **`peregrinus-bridge`** compiled into `libperegrinus.so.1` (and optionally split across a `[[workers]]` two-process boundary—see §7.5).
+
+```
++-------------------------------------------------------------------+
+|  App Jail (Portcullis uid, Tessera overlay, jail-sysfil mode=2)   |
+|                                                                   |
+|  +-----------------------+      in-process       +-------------+  |
+|  | Foreign App + Vaahana | <--- FEN1 wire -----> | peregrinus- |  |
+|  |  - rt/win/fenestra.rs |   (in-mem channel     |   bridge    |  |
+|  |  - wayland_shim.rs    |    or socketpair)     |             |  |
+|  +-----------------------+                       +------+------+  |
+|   (or zero-cap [[workers]] child via socketpair — §7.5) |         |
++---------------------------------------------------------|---------+
+                                                          | Aqueduct (fdpass + caps)
+          +-----------------------+-----------------------+----------------------+
+          v                       v                       v                      v
+      frescod                  Tabula                  Lyra                 Scrinium
+ (Slot + Window +          (Clipboard w/          (Audio stream        (File open/save
+  HID / Resize)           activation token)       per persona)          via Portals)
+```
+
+Note: In the baseline single-process profile, `rt/win/fenestra.rs` (or `wayland_shim.rs`) and `peregrinus-bridge` live in the same sandboxed Portcullis jail (paired via in-memory channel or `socketpair` / `VAAHANA_FENESTRA_SOCK` compatibility mode) and talk to **`frescod` over the standard sandboxed Fresco socket**, preserving Fresco as the sole compositor. For high-isolation deployments, the `[[workers]]` option (§7.5) isolates the Vaahana translator in a zero-capability worker child across a `socketpair`.
+
+### 3.1 Pixel Surface Flow: Path A (Day-1) vs Path B (`OP_VIDEO_LAYER_*`)
+
+We evaluated the two existing pixel-ingest mechanisms in `frescod` ([fresco-surfaces.md](fresco-surfaces.md)):
+
+| Criterion | **Path A: Explicit Texture Slot** (`OP_SLOT_SET` + `OP_SLOT_UPDATE_REGION`) | **Path B: Video Layer** (`OP_VIDEO_LAYER_*`) |
+| :--- | :--- | :--- |
+| **Backends supported** | **`Backend::Compute` AND `Backend::Gpu`** (plus remote Fenestra) | **`Backend::Compute` ONLY** (`takes_pixels()`; rejected/unavailable on GPU path) |
+| **Damage / dirty rects** | **Yes** (`slot_update_region` `0x0022` + `window_present_with_damage` `0x0506`) | **No** (full-frame upload & resample every frame) |
+| **Alpha / shaped popups** | **Yes** (`TextureFormat::Rgba8UnormSrgb`, supports ARGB splash/tooltips) | **No** (opaque `0xff00_0000` hardcoded in `frescod`) |
+| **Per-client limit** | `MAX_TEXTURE_BYTES = 96 MiB` (`16 MiB` per `upload_blob` chunk) | `64 MiB` cap, max `2` layers/window, `4` layers/client |
+| **Zero-copy IPC** | Copy via `upload_blob` (`<= 16 MiB`) Day-1; extensible with `OP_SLOT_SET_SHM` | Zero-copy sealed `memfd_create` (`F_SEAL_SHRINK\|GROW\|SEAL`) |
+
+**Decision:**
+- **Day-1 (V0–V2) uses Path A (`fresco-client` explicit texture slots + `OP_SLOT_SET` + `OP_SLOT_UPDATE_REGION` + `ATRIUM_CORE_TEXTURE` `0x1001` scene node + `window_present_with_damage`)**:
+  - Works identically on both `Compute` and `Gpu` backends with **zero `frescod` changes**.
+  - On `window_create` (`0x0500`), the bridge sets `WindowHints` and honors `scale_milli` from the reply (translating Win32 `GetDpiForWindow` / Wayland `wl_output::scale` and mapping between logical points and physical pixels via `Connection::in_device_px`).
+  - Window resize triggers `EV_WINDOW_RESIZED` (`0x0580`), updating the backing slot texture atomically with the next `FEN1` frame (`SHM_SURFACE` / `BLOB` -> BGRA-to-RGBA swizzle if needed, upload, `window_present_with_damage`).
+  - Large initial/full frames `> 16 MiB` (`aqueduct::envelope::MAX_PAYLOAD`, e.g., 4K 32-bit `3840×2160×4 = 33.17 MiB`) MUST be **tiled into `<= 16 MiB` horizontal bands** via `upload_blob` + `slot_update_region` before calling `window_present_with_damage` (already validated pattern in `frescod`).
+  - Multi-window & popup support: Win32 owned popups/menus and Wayland `xdg_popup` map to either secondary `window_create` windows (for top-level dialogs) or Fresco `OP_POPUP_CREATE` (`0x0507`) / `OP_POPUP_PLACE` (`0x0508`) anchored popups (`EV_POPUP_PLACED` `0x058b`, `EV_POPUP_DISMISSED` `0x058c`), each with its own texture slot inside the `96 MiB` per-client budget.
+- **Phase 2 performance optimization (`OP_SLOT_SET_SHM` / `OP_SLOT_DAMAGE_SHM`)**:
+  - Once GPU drivers are active or high-FPS games/video run under Peregrinus, add a sealed-`memfd` slot backing op (`OP_SLOT_SET_SHM`, `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`, double/triple-buffered with `EV_SLOT_RELEASED`) modeled on `fresco_sink.rs`'s `ptr::read_volatile` copy pattern, usable on **both** `Compute` and `Gpu` texture slots without breaking Path A semantics or `MAX_TEXTURE_BYTES` accounting.
+
+### 3.2 Window Chrome & Visual Language Alignment
+
+- Native Atrium apps use `atrium-chrome` ([atrium-visual-language.md](../design/atrium-visual-language.md) §17). Foreign raster apps cannot draw Pergola chrome inside their client pixels cleanly, so:
+  - **`frescod` / `forum-wm` draws server-side Atrium titlebars, close/minimize/maximize affordances, and focus rings** around foreign app surfaces (`WindowHints` non-CSD default; server-side decoration bit), keeping visual integration consistent with Forum without trusting the foreign pixel buffer for window controls.
+  - Apps that draw custom client-side frames (rare stopgap cases) opt in via `peregrinus.toml` `[display] client_decorations = true`.
+  - Window title updates, icon uploads (`FEN1` `SET_ICON`), cursor shapes (`FEN1` `SET_CURSOR`), and urgency/notification badges route cleanly through `frescod` / `Praeco` without leaking raw window handles across apps.
+
+### 3.3 Input, HID Translation, Pointer Lock & Tabula Clipboard
+
+Fresco does not expose X11 keysyms, evdev codes, or implicit server key-repeat translation to UTF-8 characters ([atrium-input.md](atrium-input.md)):
+
+1. **Keyboard (`EV_INPUT_KEY = 0x0700`):**
+   - Fresco delivers `hid_usage: u16` (USB HID Usage Page `0x07`), `pressed: bool`, `modifiers`, `repeat: bool`, and `activation: [u8; 16]`.
+   - `peregrinus-input` maintains the single authoritative table:
+     - `HID Page 0x07 -> Windows Virtual-Key (VK_*) + AT Set-1 scancode + ToUnicode UTF-16` (for `WM_KEYDOWN` / `WM_CHAR` in `rt/win/user32`), and
+     - `HID Page 0x07 -> Linux evdev keycode` (offset `evdev + 8` for Wayland `wl_keyboard::key` + libxkbcommon keymap table in `wayland_shim`).
+   - Current keymap layout is read from `Curia` (`input.keyboard.layout` read-only setting, or default US ANSI when ungranted).
+2. **Pointer (`0x0701..0x0704`), Relative Capture, and Gamepad (`0x0706..0x070b`):**
+   - Logical points (`f32`) are converted to physical client coordinates using `Connection::in_device_px` and current `scale_milli` before dispatching `WM_MOUSEMOVE` / `wl_pointer::motion`.
+   - **`input.pointer_lock`**: Portcullis already declares `input.pointer_lock` in `portcullis-toml`; once `frescod` implements the `POINTER_LOCK` protocol op noted as pending in [atrium-input.md](atrium-input.md), `FEN1` `SET_POINTER_LOCK` maps directly to it rather than host-warping cursors.
+   - **Gamepads**: Fresco already implements `OP_PAD_CLAIM` (`0x070b`) and `EV_GAMEPAD_*` (`0x0706..0x070a`), which `peregrinus-bridge` maps directly to Vaahana's `xinput` / `dinput` / Linux `evdev` game controller state—no host `hidapi` or raw `/dev/uhid*` access is ever granted (`vaahana-usb` is built with `--no-default-features`).
+3. **Clipboard (`Tabula` + `activation` tokens):**
+   - Per [tabula.md](tabula.md), `/atrium/sockets/clipboard/clipboard.sock` (`CLASS_CLIPBOARD = 2`) requires spending a fresh (`<= 1 s`) focused `activation: [u8; 16]` token from a copy-eligible or paste-eligible gesture (`Ctrl+C`/`Ctrl+V`/`Ctrl+X`/`Insert` or pointer press for edit menu paste).
+   - **Rule:** `peregrinus-input`'s `ActivationLedger` caches the latest eligible `activation` token and timestamp from `EV_INPUT_KEY` / `EV_INPUT_POINTER_BUTTON` **outside** the guest's linear memory. When the guest invokes `SetClipboardData`/`GetClipboardData` or `wl_data_device`, `peregrinus-bridge` spends that host-held token ONLY if `age <= 1s` and the window holds focus (consuming it once); unsolicited background clipboard reads/writes by a foreign binary are denied (`EmptyClipboard` / zero bytes) and never forge `Tabula` requests.
+   - Plain UTF-8 text and PNG/BMP image paste (`CF_UNICODETEXT` / `CF_DIB` <-> Tabula MIME `text/plain;charset=utf-8`, `image/png`) are supported; rich custom clipboard formats stay private inside the app process unless explicitly typed.
+
+---
+
+## 4. Atrium Capability Mediation & CLI Execution Model
+
+Foreign apps run inside standard Portcullis jails (`portcullisd/src/launch.rs`) with **zero special escapes in `portcullisd`**. Every external resource is gated by the bundle's signed `atrium.toml` `[capabilities]` section:
+
+### 4.1 Capability Mapping Table
+
+| Foreign App Need | Atrium Service / Mechanism | `atrium.toml` Requirement | Mediation Behavior |
+| :--- | :--- | :--- | :--- |
+| **App install & own writable config/saves** | Tessera per-(person, persona, app) overlay unionfs (`0700` to `app_uid`) | Implicit `storage` quota (`256 MiB` default, declared in `atrium.toml`) | Mapped to guest `C:\Users\atrium\AppData` / Windows registry hive file, or Linux `$HOME` / `/var`. Read-only app payload at bundle mount; writes land only in persona-scoped encrypted overlay. |
+| **Opening / saving user files** | `Scrinium` portal picker + `atrium-fdpass` ([scrinium.md](scrinium.md), [opening-files.md](opening-files.md)) | `files.portal = true` (no arbitrary filesystem paths) | Win32 `GetOpenFileNameW`/`GetSaveFileNameW` (`IFileDialog`) and Linux `xdg-desktop-portal` / `vaahana-agent` file-picker interceptors call Scrinium; only selected FDs are exposed via virtual `Z:\chosen\...` or `/run/portal/<id>/...` inside guest memory. |
+| **Drag-and-drop / "Open With"** | `Monstrator` launch payload ([opening-files.md](opening-files.md)) | `files.handlers = [...]` | Only the dropped/passed file FD is staged in the jail's handoff descriptor. |
+| **Audio output / capture** | `Lyra` ([lyra-v1.md](lyra-v1.md)) | `audio.playback = true`, `audio.capture = true` | `vaahana-audio` (`VAAHANA_AUDIO_SOCK`) bridges through `peregrinus-bridge` to `Lyra` client stream instead of `/dev/dsp`; silence/no-device returned when denied. |
+| **Networking (TCP/UDP/DNS)** | App-specific `vnet` + `pf` (`portcullisd`) | `network.hosts = [...]` or `network.internet = true` | `rt/win/winsock` and `rt/syscall_freebsd.rs` socket calls execute inside the jail's own `vnet`; when `network` is omitted, the jail has no outbound vnet interface and Winsock/Linux sockets fail cleanly with `WSAENETDOWN`/`ENETUNREACH`. |
+| **Printing** | `Prelum` ([printing.md](printing.md)) | `printing = true` | Virtual GDI/PostScript/PDF print driver emits a raster/PDF spool to `Prelum` (via `frescod` print dialog/portal), never raw USB/CUPS. |
+| **Opening web links** | `Monstrator` ([opening-links.md](opening-links.md)) | `links.open = true` | `ShellExecuteW("https://...")` / `xdg-open` forwards validated `http:`/`https:` URLs (no control chars) to `Monstrator` rather than spawning a browser inside the jail. |
+| **3D GPU (`Vulkan` / `D3D11`)** | `vaahana.gpu` / `frescod` `CLASS_GPU` (`aqueduct_gpu.rs`) | Future `gpu.compute = true` | **Out of scope for Day-1 (V0–V2)**: D3D/Vulkan stubs remain disabled (`~/src/vaahana/docs/windows-user.md`); 2D GDI / software raster covers V0–V2 cleanly. Phase 3 evaluates gated `CLASS_GPU` allowlist forwarding. |
+| **Raw USB / Camera / Bluetooth / System Secrets** | Denied by default | Never granted to foreign stopgap apps without explicit spec update | `Arca` secrets are never readable; `vaahana-usb` built with `--no-default-features` (no raw USB / `hidapi`); `/dev` stays tightly restricted by `devfs` ruleset. |
+
+### 4.2 CLI Execution Model
+
+Foreign CLI programs (e.g., Windows console build/conversion tools or Linux CLI utilities) work via two existing Atrium mechanisms without changing `portcullisd`:
+1. **Interactive / workspace invocation (Day-1, [cli-and-headless.md](cli-and-headless.md), [dev-tools.md](dev-tools.md)):**
+   - Inside a terminal workspace jail (`ExecInJail`), stdin/stdout/stderr already connect to the caller's PTY (`PtyData`/pipes) and declared working directory paths are bound via Portcullis workspace grants.
+   - `peregrinus-bridge` operates in headless CLI mode (`mode = "cli"` or when `display` capability is absent): skips `frescod` connection completely, disables Win32 `USER32`/`GDI32` window creation (headless console `AllocConsole` attaches to host stdio/PTY, translating ANSI/VT sequences via Win32 Console Host in `vaahana-x86-user`), and exits with the guest's exit code.
+2. **Exported command binaries (Long-term, [dev-tools.md](dev-tools.md) § `kind = "command"`):**
+   - Once Opifex `kind = "command"` bundles land, a foreign CLI app exposes a standard `peregrinus-launch` wrapper executable in `bin/<tool>` dynamically linked against `libperegrinus.so.1` to run `guest/<tool>.exe` (or `guest/rootfs.tar`), indistinguishable from a native command.
+
+---
+
+## 5. Opifex `.insula` Bundle Format, Shared Runtime & Packaging
+
+### 5.1 Shared Runtime Package: `org.atrium.runtime.peregrinus`
+
+Per `portcullis/opifex-catalog/src/runtime.rs` and `opifex/src/runtime.rs`:
+- A `kind = "runtime"` Opifex package **only** exports `ET_DYN` shared libraries matching `lib<stem>.so[.<digits>] == DT_SONAME`, bounded at `<= 32 MiB` per `.so` and `<= 128 MiB` per archive.
+- We define **`org.atrium.runtime.peregrinus`** (versioned, e.g. `abi = 1`) shipping:
+  - `libperegrinus.so.1`: C-ABI entry point (`peregrinus_run_bundle(const char *toml_path, int argc, char **argv) -> int`) built from `peregrinus-runtime`, bundling the upstream `vaahana-x86-user` / `pptk` translator library + `peregrinus-wire` + `peregrinus-manifest` + `peregrinus-input` + `peregrinus-bridge` + `vaahana-audio` Lyra client (`vaahana-usb` compiled with `--no-default-features`).
+  - Estimated single `.so` size: ~`6–12 MiB` stripped `aarch64-unknown-freebsd` release binary—well below the `32 MiB` per-lib cap.
+- Each foreign app `.insula` declares `[[shared-runtime]]` pointing to `org.atrium.runtime.peregrinus`, so Opifex hard-links `libperegrinus.so.1` into the app's read-only `/usr/lib/` (deduplicated once on disk across all installed foreign apps, and updated cleanly via existing Opifex runtime updates).
+
+### 5.2 Foreign App `.insula` Layout, `peregrinus.toml`, `peregrinus-launch` & `peregrinus-pack`
+
+Each app bundle contains:
+```text
+<app-bundle>/
+  atrium.toml              # Signed Portcullis manifest + [[shared-runtime]] -> org.atrium.runtime.peregrinus
+  peregrinus.toml          # Guest execution descriptor (validated by peregrinus-manifest!)
+  bin/<app-id>             # Tiny (~30 KB) native FreeBSD peregrinus-launch stub ELF calling
+                           #   peregrinus_run_bundle("/peregrinus.toml", argc, argv) via libperegrinus.so.1
+  guest/                   # Guest payload (e.g. app.exe + DLLs, or packed guest/rootfs.tar)
+```
+
+- **`peregrinus-launch`**: Minimal native FreeBSD ELF (`bin/launch` / `bin/<app-id>`) dynamically linked against `/usr/lib/libperegrinus.so.1` (`DT_NEEDED = "libperegrinus.so.1"`), whose sole job is passing `"/peregrinus.toml"`, `argc`, and `argv` into `peregrinus_run_bundle(...)` and returning its exit status.
+- **`peregrinus-pack`**: Developer/packager CLI producing both:
+  1. the `kind = "runtime"` Opifex package directory/manifest for `org.atrium.runtime.peregrinus` (`libperegrinus.so.1`), and
+  2. signed or stageable `.insula` app bundles containing `atrium.toml`, validated `peregrinus.toml`, `bin/launch` (`peregrinus-launch`), and `guest/` (`app.exe` or `guest/rootfs.tar`).
+- **`peregrinus-wrap`**: End-user CLI for wrapping downloaded `.exe`/`.zip`/`setup.exe` artifacts inside a disposable networkless Portcullis jail (see §7.4).
+
+`peregrinus.toml` schema (enforced by `peregrinus-manifest` with `serde::Deserialize` + `deny_unknown_fields`, strict relative-path validation—no `..`, no `.`, no leading `/`, no NUL, bounded string lengths):
+- `schema = 1`
+- `target = "windows-x86_64" | "linux-x86_64"`
+- `mode = "gui" | "cli"`
+- `entrypoint = "guest/bin/foo.exe"` (or relative path inside `guest/rootfs.tar`)
+- `args = [...]` (optional bounded fixed flags prepended before passed CLI args / `%f` handoff)
+- `guest_image = "guest/rootfs.tar"` (optional packed read-only container image, see §5.3)
+- `[limits]`: `guest_mem_mib` (default `512`, capped by ceiling and jail memory limit), `jit_cache_mib` (default `64`), `max_threads` (default `64`), `max_processes` (default `1` for Windows single-process Day-1, up to `16` for multi-thread/sub-emulator)
+- `[display]`: `logical_width`, `logical_height`, `client_decorations = false`, `hidpi_aware = true`
+
+### 5.3 Linux Payload Container (`guest/rootfs.tar`) & Font Licensing
+
+As verified in `portcullis/opifex/src/runtime.rs` (`elf_files()`): during `.insula` installation, Opifex scans **every** `\x7fELF` file inside the bundle tree and verifies that all its `DT_NEEDED` libraries exist either in the bundle, in `[[shared-runtime]]`, or in Atrium's FreeBSD base libraries—failing install if a library is missing!
+- **Windows PE32+ bundles:** Unaffected (`.exe` / `.dll` start with `MZ`, not `\x7fELF`). Only `bin/<app-id>` (`peregrinus-launch`) is ELF and depends solely on `libperegrinus.so.1` + FreeBSD base libs.
+- **Linux ELF bundles (`guest/rootfs.tar`):** Loose Linux ELFs under `guest/` carry Linux `DT_NEEDED` such as `libc.so.6` / `ld-linux-x86-64.so.2` which **do not exist** on FreeBSD and would fail installation. Therefore, Peregrinus **always packs Linux guest trees inside `guest/rootfs.tar`**, mounted/unpacked in memory or into the jail's private writable overlay at startup—requiring **zero Opifex ELF inspection relaxation** (`opifex/src/runtime.rs` remains strict for every bundle) and avoiding hundreds of tiny files per bundle.
+- **Zero GPL/LGPL/OFL font embedding:** `vaahana-x86-user/fonts/` embeds OFL-1.1 Liberation TTFs, which do not meet Atrium's permissive-only licensing bar ([LICENSING-POLICY.md](../LICENSING-POLICY.md)). Inside `org.atrium.runtime.peregrinus`, embedded Liberation/OFL fonts are **stripped/disabled** at build time (`scripts/licence-audit.py` clean), and GDI/font fallback resolves against **Atrium's existing read-only `/usr/share/fonts` directory** inside the jail (plus permissive-only fallback metrics if needed).
+
+---
+
+## 6. FreeBSD 16 Host Porting Spec (`vaahana` & `pptk`)
+
+Upstream porting of `vaahana-x86-user` from `aarch64-unknown-linux` to `aarch64-unknown-freebsd` breaks down cleanly into **7 localized areas**:
+
+| # | Crate & File(s) | Current Linux Behavior | Required FreeBSD 16 Change |
+| :--- | :--- | :--- | :--- |
+| **1** | `vaahana-x86-user/src/rt/sys.rs` | Raw Linux `aarch64` `svc 0` syscalls, `memfd_create`, `MAP_FIXED_NOREPLACE`, `MAP_NORESERVE`, `process_vm_{readv,writev}`, `/proc/self/{maps,auxv,cmdline}` | Gate `mod linux` vs `mod freebsd` using `libc` FFI: `shm_open(SHM_ANON, O_RDWR\|O_CREAT, 0)`, `MAP_FIXED \| MAP_EXCL`, drop `MAP_NORESERVE` (FreeBSD lazy zero-fills anonymous `mmap` without swap-commit abort under default overcommit, or use `MAP_GUARD` for uncommitted reservations upgraded via `MAP_FIXED`!), `kinfo_getvmmap` / `sysctl(KERN_PROC_VMMAP)` instead of `/proc/self/maps`, `sysctl(KERN_PROC_ARGS)` for cmdline, **`mmap(MAP_FIXED \| MAP_ANON)` instead of `MADV_DONTNEED`** in `sys::discard` (FreeBSD `MADV_DONTNEED` does *not* guarantee zeroed private anon pages!), and fault-catching/thread-local `setjmp` or safe `vm_fault` probe for `copy_{from,to}_guest` (since `process_vm_readv` does not exist; self-process memory stays in the same address space anyway). |
+| **2** | `vaahana-x86-user/src/rt/win/host.rs` | Linux `MAP_NORESERVE`, `MAP_FIXED_NOREPLACE`, `process_vm_{readv,writev}` | Same clean split: `MAP_GUARD` for `MEM_RESERVE` + `MAP_FIXED` on `MEM_COMMIT`, `MAP_FIXED \| MAP_EXCL` for fixed allocs, and safe host-guarded slice/fault-handler copy for `copy_{from,to}_guest`. **Note: Zero other changes needed across the 36 `rt/win/*` files.** |
+| **3** | `vaahana-x86-user` + `pptk` W^X JIT allocator | `memfd_create` / dual-map or `PROT_RWX` expectations | Comply strictly with FreeBSD `kern.elf64.allow_wx=0` (`sys/vm/vm_map.c` `MAP_WXORX`) via **dual-mapped `shm_open(SHM_ANON)`**: `shm_open(SHM_ANON)` -> `ftruncate` -> `mmap(PROT_READ\|PROT_WRITE)` (writable view) + `mmap(PROT_READ\|PROT_EXEC)` (RX execute view), then `close(shm_fd)` immediately (`shm_open(SHM_ANON)` needs zero filesystem path and avoids per-patch `mprotect` overhead; `mprotect` and `shm_open2` are both permitted in `jail-sysfil` `base`). |
+| **4** | `vaahana-x86-user/src/rt/{signal.rs,prof.rs}` & `vaahana-x86/src/lib.rs` | Hardcoded Linux `aarch64` `ucontext_t` (`UC_REGS=184`, `UC_SP=432`, `UC_PC=440`), 8-byte `sigset_t`, Linux signals (`SIGBUS=7`, `SIGUSR1=10`, `SIGSYS=31`), `cfg(target_os = "linux")` on `icache` (`ctr_el0` + `dc cvau`/`ic ivau`) | Use `libc::ucontext_t` (`uc_mcontext.mc_gpregs.{gp_x, gp_sp, gp_lr, gp_elr, gp_spsr}` on FreeBSD `arm64`, 16-byte `__sigset_t`), OS-independent signal constants (`libc::SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGTRAP`, `SIGFPE`, `SIGALRM`), and enable `aarch64` `icache` flush on `cfg(any(target_os = "linux", target_os = "freebsd"))` (`ctr_el0`, `dc cvau`, `ic ivau` are standard unprivileged ARMv8 instructions supported on FreeBSD `arm64`). |
+| **5** | `vaahana-x86-user/build.rs` & `.cargo/config.toml` & `pptk-emit` | `build.rs` compiles `pptk-emit/src/variadic_wrappers.c` with Linux/musl flags; binary pinned at `0xe0000000` (`VA_TOP` guest clearance) | Add `target_os = "freebsd"` branch in `build.rs` compiling `variadic_wrappers.c` against Atrium's FreeBSD sysroot; **remove `-Ttext-segment=0xe0000000` when building `libperegrinus.so.1` as PIE `ET_DYN`**—instead, reserve the low `0..GUEST_TOP` guest VA window (e.g. `0x10000..0x7fff_0000_0000` or dynamic `0x0000_0000_0000`..`0x0000_7fff_ffff_ffff` on a `48-bit` host VA space) via `MAP_GUARD` **at runtime startup** before loading guest sections, or pin only `peregrinus-launch` high while allowing ASLR for `libperegrinus.so.1` cleanly. |
+| **6** | `vaahana-x86-user/src/rt/syscall*.rs` (Linux guests only) | ~145 Linux syscalls (`futex`, `epoll`, `eventfd2`, `timerfd`, `signalfd4`, `inotify`) | Factor Linux-guest emulation into `rt/syscall_freebsd.rs` translating: `futex` -> `_umtx_op(UMTX_OP_WAIT_UINT_PRIVATE / UMTX_OP_WAKE_PRIVATE)`; `epoll`/`eventfd`/`timerfd`/`signalfd` -> FreeBSD **`kqueue` (`EVFILT_USER`, `EVFILT_TIMER`, `EVFILT_SIGNAL`, `EVFILT_READ`, `EVFILT_VNODE`)**; `clone(CLONE_THREAD)` -> `pthread_create` (`thr_new`). |
+| **7** | `vaahana-sandbox` + `vaahana-usb` | FreeBSD `cap_enter()` without `cap_rights_limit(2)`; `vaahana-usb` pulls `hidapi` by default | Keep Portcullis jail as primary outer sandbox; apply `cap_rights_limit` + `cap_enter()` inside zero-capability `[[workers]]` children (§7.5) after opening the bridge `socketpair`; always build `vaahana-usb` with **`--no-default-features`** (no raw USB / `hidapi`). |
+
+### Special Attention: VA Reservation on ASLR + PIE `libperegrinus.so.1`
+
+FreeBSD enables PIE + ASLR by default (`kern.elf64.aslr.pie_enable`). Because `libperegrinus.so.1` is an `ET_DYN` shared library loaded by `peregrinus-launch`:
+- `peregrinus-launch` (or `libperegrinus.so.1` early `.init_array` / `peregrinus_run_bundle`) must account for host ASLR placing heap/libs above `0x0000_7fff_ffff_ffff` (`VA_BITS=48` gives user space `0..0x0000_ffff_ffff_ffff`, or `vaahana-x86-user`'s `GUEST_TOP = 1u64 << 47`).
+- By placing the tiny stub text or pre-reserving `0x1_0000..0x7ffe_ffff_f000` with `MAP_GUARD | MAP_EXCL` (or lowering `VA_GUEST_TOP` e.g. `44`–`47` bits with fallback `MAP_GUARD` probing), Windows x86-64 / Linux x86-64 low-47-bit guest addresses stay collision-free with PIE/ASLR FreeBSD mappings.
+
+---
+
+## 7. Security, `jail-sysfil`, W^X / PAC / BTI, and Process Isolation
+
+### 7.1 `etc/jaild.policy.toml` (`mode = 2` Enforcing) Audit
+
+We audited `etc/jaild.policy.toml` (`app` and `networked` profiles, see [jail-sysfil.md](jail-sysfil.md)):
+
+| Syscall Group Needed by Peregrinus / Vaahana | Status in `jail-sysfil` `base` / `app` | Notes / Required Action |
+| :--- | :--- | :--- |
+| `mmap`, `munmap`, `mprotect`, `madvise` | **Allowed in `base`** | Works Day-1. |
+| `shm_open2`, `ftruncate`, `close`, `fstat` | **Allowed in `base`** | Enables dual-mapped `SHM_ANON` W^X JIT cache and sealed `memfd` buffers without filesystem paths. |
+| `thr_new`, `thr_exit`, `thr_self`, `thr_kill`, `thr_wake`, `_umtx_op` | **Allowed in `base`** | Guest multi-threading & `futex` work Day-1. |
+| `sigaltstack`, `sigaction`, `sigprocmask`, `sigreturn`, `getcontext`, `setcontext` | **Allowed in `base`** | SEH, hardware exception forwarding, and JIT fault recovery work Day-1. |
+| `kqueue`, `kevent`, `poll`, `select`, `pipe2`, `socketpair`, `recvmsg`, `sendmsg` | **Allowed in `base`** | `epoll`/`eventfd` emulation, `[[workers]]` `socketpair`, & `atrium-fdpass` work Day-1. |
+| `sysctl` (`__sysctl`, `__sysctlbyname`) | **Check exact sysfil `base` entries before V0** | Needed once at startup for `KERN_PROC_VMMAP` / `AT_PAGESIZE` / `ncpu`; if restricted in `base`, avoid `KERN_PROC_VMMAP` by tracking reservations solely in `vaahana-x86-user`'s allocator table (zero `sysctl` needed). |
+| `fork`, `vfork`, `rfork`, `execve`, `wait4`, `wait6`, `pdfork` | **`fork`/`vfork`/`wait4`/`wait6` NOT allowed in `app`/`networked`** (`wait4` only in `terminal`; `pdfork` only in `networked`) | **Critical architectural boundary.** |
+
+### 7.2 Multi-Process Foreign Apps (`fork` / `CreateProcess`)
+
+Foreign apps (updaters, helper tools, installers, browser multi-process models) sometimes call `CreateProcessW` (Windows) or `fork`/`execve` (Linux):
+- **Why `fork()` must NOT be blindly unlocked in `app`:** Expanding `jail-sysfil` `app` to allow arbitrary `fork`/`execve` weakens Atrium's strict process-model confinement and risks untrusted guest processes escaping memory/handle accounting or re-execing arbitrary paths.
+- **Atrium-native model for child processes (recommended V0–V2 rule):**
+  1. **V0–V2 (`max_processes = 1`, with explicit safe helpers):** Child execution requests (`CreateProcess` / `posix_spawn` / `execve`) targeting another binary **inside the same bundle's `guest/` tree** do NOT call host `fork()`/`execve()`. Instead, Vaahana spawns a **second isolated guest instance inside the same `libperegrinus` runtime address-space slot** (or denies external arbitrary commands: URL opens route via `Monstrator` when `ShellExecute("https://...")`, system commands fail closed).
+  2. **Multi-process apps (V3):** If needed later for real apps (e.g. compiler drivers invoking `cc1`/`ld`), route child launches through Portcullis `[[workers]]` rather than raw `fork`/`execve` in `app` jails.
+
+### 7.3 Hostile-Input & Security Invariants (Per `AGENTS.md`)
+
+- **Untrusted guest != trusted host runtime:** Guest code is treated as hostile. Bounds-check every guest pointer, descriptor count, window title length, cursor hotspot/dimension (`w, h <= 256`, `checked_mul` for `w * h * 4`), texture dimension (`w * h * 4` via `checked_mul`, clamped against `MAX_TEXTURE_BYTES = 96 MiB` and `16 MiB` `MAX_PAYLOAD` framing), and `peregrinus.toml` token before calling Fresco/Tabula/Lyra/Scrinium.
+- **No `SHM_ANON` fd leak into guest table:** Immediately `close(jit_shm_fd)` after creating the `RW` and `RX` mappings, and never expose JIT `RW` virtual addresses inside guest page tables or virtual fd tables.
+- **Tabula `activation` isolation:** Store `activation: [u8; 16]` tokens strictly in `peregrinus-input`'s `ActivationLedger` outside the guest VA range (`[0..GUEST_TOP)`), and enforce single-use, `focused_window == Some(window_id)`, and `age <= 1s` before spending at `Tabula`.
+- **Dual-mapped JIT W^X invariant:** JIT code emission buffers (`PROT_READ | PROT_WRITE`) live at separate virtual addresses from executable code (`PROT_READ | PROT_EXEC`). On `arm64`, validate BTI/PAC hygiene for `pptk-codegen-arm64` host frames so signal unwind (`sigaltstack` + `setcontext`/`sigreturn`) preserves host control-flow integrity.
+
+### 7.4 Sandboxed `peregrinus-wrap` Flow (User-Downloaded `.exe` / `.zip` / `setup.exe`)
+
+Users frequently download standalone Windows/Linux binaries, ZIP archives, or installers (`setup.exe`, `.msi`) outside the signed Atrium catalog. **`peregrinus-wrap`** ensures that neither the host user session nor the outer packaging process ever parses or executes untrusted downloaded binaries directly:
+
+```
+  User-downloaded .exe / .zip / setup.exe (read-only FD passed into jail)
+         |
+         v
+  +-------------------------------------------------------------------+
+  |  Disposable Networkless Portcullis Wrap Jail                      |
+  |   - network = "none", audio = false, files.portal = false         |
+  |   - jail-sysfil mode = 2, no Arca secrets, bounded RAM/CPU/disk   |
+  |   - Untrusted ZIP/PE/MSI inspection + setup.exe run under Vaahana |
+  |   - Writes land ONLY in disposable private Tessera overlay        |
+  +-------------------------------------------------------------------+
+         |
+         |  Extract ONLY validated overlay outputs -> guest/ (bounded size/paths,
+         |  no symlinks escaping guest/, no raw host ELFs outside guest/rootfs.tar)
+         v
+  +-------------------------------------------------------------------+
+  |  Generated .insula Bundle                                         |
+  |   - atrium.toml: least-privilege (display + private overlay ONLY; |
+  |       NO network, NO audio, NO file portal unless opted in)       |
+  |   - peregrinus.toml + bin/launch (peregrinus-launch) + guest/     |
+  |   - Signed with local-wrap P-256 key (distinct from catalog keys) |
+  +-------------------------------------------------------------------+
+```
+
+1. **Untrusted inspection & installer execution in a disposable networkless jail:** `peregrinus-wrap` passes the user-selected download FD into a throwaway Portcullis jail with **`network = "none"`, no audio, no file portal, no Arca access, and strict CPU/RAM/storage ceilings**. Any `.zip` extraction, PE/MSI parsing, and `setup.exe` / installer execution run strictly inside that disposable jail.
+2. **Overlay-only output capture into `guest/`:** Once the installer finishes (or the archive unpacks), `peregrinus-wrap` harvests **only** the newly created/modified application files from the disposable jail's private overlay into `guest/` (rejecting path traversal, escaping symlinks, and unbounded output). For Linux downloads, outputs are packed into `guest/rootfs.tar` (§5.3).
+3. **Least-privilege `atrium.toml` defaults:** `peregrinus-wrap` generates an `atrium.toml` granting **only display (`graphics = "fresco"`) and a private Tessera overlay (`[storage]`)**—**no network, no audio, and no file portal** (`files.portal` disabled) unless the user explicitly opts in during wrapping or via Portcullis consent.
+4. **Local-wrap signing key separation:** The resulting `.insula` bundle is signed with a **local-wrap key** generated on-device (distinct from official Atrium catalog root/publisher keys and verified third-party publisher keys in Opifex's `/etc/atrium/publishers`). Opifex installs it solely as a local wrapped app (never eligible for catalog auto-updates, never matching catalog publisher identities, and clearly labeled as locally wrapped in consent/install sheets).
+
+### 7.5 `[[workers]]` Two-Process Hardening Option
+
+In the baseline Day-1 layout (§3), `peregrinus-bridge` and Vaahana's translator share one Portcullis jail process, relying on `GUEST_TOP` VA fencing and in-process `FEN1` validation. For untrusted third-party binaries or defense-in-depth parity with native split-privilege Atrium apps ([app-composition.md](app-composition.md) §4), Peregrinus supports a **two-process `[[workers]]` hardening mode**:
+
+```
+  +-----------------------------------+        socketpair        +-------------------------------------+
+  |  Trusted Core: peregrinus-bridge  | <====== FEN1 wire =====> |  [[workers]] Child: vaahana-worker  |
+  |   - [bundle].entry                |   (+ sealed SHM bufs)    |   - capabilities = none (C3)        |
+  |   - holds Aqueduct sockets:       |                          |   - separate Portcullis worker UID  |
+  |     frescod, Tabula, Lyra,        |                          |   - jail-sysfil mode=2 + cap_enter()|
+  |     Scrinium, Monstrator          |                          |   - runs Vaahana JIT + PE/ELF guest |
+  |   - holds Tabula activation tokens|                          |   - ZERO Aqueduct sockets or tokens |
+  +-----------------------------------+                          +-------------------------------------+
+```
+
+1. **Zero-capability `[[workers]]` translator child:** `atrium.toml` declares a `[[workers]]` entry (`capabilities = none`, separate per-(person, app, worker) UID under Portcullis, `lifetime = "session"`, bounded `memory` / `cpu`) that runs Vaahana's binary translator, guest VA space, PE/ELF loader, and `rt/win/*` or `rt/syscall_freebsd.rs`. After receiving its `socketpair` fd from Portcullis, the worker enters `cap_enter()` (`vaahana-sandbox`) and holds **zero** Aqueduct sockets, zero filesystem portals, and zero clipboard tokens.
+2. **Small trusted `peregrinus-bridge` parent:** The `[bundle].entry` core runs `peregrinus-bridge` without linking Vaahana's JIT or guest memory space. It holds the app's granted Aqueduct sockets (`frescod`, `Tabula`, `Lyra`, `Scrinium`, `Monstrator`), validates every `FEN1` record (`peregrinus-wire`) arriving over the `socketpair` before allocating or forwarding, manages `ActivationLedger` (`peregrinus-input`) strictly in its own private address space, and enforces `MAX_TEXTURE_BYTES` and `Monstrator` URL validation.
+3. **Containment boundary:** Even a full RCE or memory-corruption escape inside Vaahana's JIT or Win32/Linux runtime cannot directly invoke Aqueduct services, impersonate `frescod` calls, or scrape/replay `Tabula` `activation` tokens—all side effects must traverse the typed `FEN1` boundary checked by the separate bridge process.
+
+---
+
+## 8. Phased Delivery Plan & Acceptance Gates
+
+| Phase | Deliverable | Gate / Verification |
+| :--- | :--- | :--- |
+| **V0: `vaahana-x86-user` FreeBSD 16 Host Bring-Up (CLI)** | Port upstream `rt/sys.rs`, `rt/signal.rs`, `rt/prof.rs`, `rt/win/host.rs`, `pptk-shim` (`build.rs`), `vaahana-x86` `icache`, and dual-mapped `SHM_ANON` W^X JIT cache to `aarch64-unknown-freebsd`. Integrate `peregrinus-wire`, `peregrinus-manifest`, `peregrinus-input`, `peregrinus-bridge` (CLI), `peregrinus-runtime` (`libperegrinus.so.1`), `peregrinus-launch`, and `peregrinus-pack`. | Cross-build on macOS host -> stage into Atrium VM -> pass unit/integration suite running `peregrinus-launch` + `libperegrinus.so.1` on `peregrinus-mock-guest` and a real **Windows x86-64 CLI `.exe`** inside an enforcing Portcullis jail (`jail-sysfil mode = 2`, stdio + Tessera overlay write + crash/SEH unwinding). |
+| **V1: Windows x86-64 GUI + `peregrinus-bridge` (Fresco Path A)** | Complete GUI `peregrinus-bridge` (`FEN1` -> `fresco-client` `OP_SLOT_SET` / `OP_SLOT_UPDATE_REGION` / `OP_WINDOW_PRESENT_DAMAGE`, `<= 16 MiB` horizontal-band tiling, HID `0x07` -> Win32 VK/UTF-16, `Tabula` `ActivationLedger`, `Lyra` audio sink, `Scrinium` portal, `Monstrator` URL filter). Package `org.atrium.runtime.peregrinus` (`libperegrinus.so.1`). | Boot Forum + `frescod` in Atrium VM (`vaahana-mac-gate.sh` / `peregrinus-vm-gate.sh`) -> launch signed Windows GUI `.insula` -> automated pixel verification, `> 16 MiB` tiled frame check, HID typing, HiDPI resize, Tabula activation-gated copy/paste, audio playback, `Scrinium` portal, all under `jail-sysfil mode = 2`. |
+| **V2: Linux x86-64 CLI & Wayland GUI + `peregrinus-wrap` + `[[workers]]`** | Upstream `rt/syscall_freebsd.rs` (`_umtx_op`, `kqueue`) + `wayland_shim` -> `peregrinus-bridge`; packed `guest/rootfs.tar` bundles; sandboxed `peregrinus-wrap` (§7.4) and `[[workers]]` two-process hardening (§7.5). | Run Linux x86-64 CLI and `wl_shm` 2D GUI `.insula` bundles (`guest/rootfs.tar`, zero Opifex ELF relaxation), wrap an untrusted download with `peregrinus-wrap` in a networkless jail, and verify `[[workers]]` two-process split under `jail-sysfil mode = 2`. |
+| **V3: `amd64` Host Parity + Phase 2 Zero-Copy `OP_SLOT_SET_SHM` + `OP_PAD_CLAIM`** | Add `amd64` FreeBSD host loader (`rt/win/*` + `amd64_set_gsbase` + same-ISA `iced-x86` syscall rewriter for Linux); optionally add `OP_SLOT_SET_SHM` in `frescod` for zero-copy high-FPS texture slots across `Compute` + `Gpu` + wire `EV_GAMEPAD_*`. | `ARCH=amd64` Vaahana gate (`scripts/run-vm.sh` / `vaahana x86-sys`) passing both Windows PE32+ and Linux x86-64 smoke GUI & CLI bundles; benchmark frame latency on 60 FPS raster loop. |
+| **V4 (Optional): GPU Forwarding Assessment** | Evaluate `aqueduct_gpu.rs` (`CLASS_GPU`) + strict SPIR-V/command-buffer validation inside jail vs keeping software raster stopgap. | Separate security spec required before enabling `gpu.compute` for foreign apps. |
+
+---
+
+## 9. Architectural Decisions (Settled)
+
+1. **Canonical Codename & Upstream Boundary:** **Peregrinus** (`org.atrium.runtime.peregrinus`, `libperegrinus.so.1`, `peregrinus.toml`, `peregrinus-launch`, `peregrinus-pack`, `peregrinus-wrap`) is the Atrium integration layer in `~/src/bsd/peregrinus/`; **Vaahana** (`~/src/vaahana`) remains the upstream cross-platform translator embedded as a library (never forked).
+2. **V0/V1 Priority Order — Windows PE32+ First:** Ship **V0 (Windows CLI + Track A `peregrinus-mock-guest`) -> V1 (Windows GUI)** first (zero Linux syscalls needed in `rt/win/*`, 36 clean files ready today), then **V2 (Linux `rt/syscall_freebsd.rs` + `wayland_shim` + `peregrinus-wrap` + `[[workers]]`)**, then **V3 (`amd64` host parity)**.
+3. **Linux Bundle Payload Packaging:** Pack Linux guest trees into **`guest/rootfs.tar`** mounted/extracted into the app's overlay—requiring **zero relaxation** of `portcullis/opifex/src/runtime.rs`'s strict FreeBSD ELF `DT_NEEDED` audit.
+4. **W^X Strategy on FreeBSD (`kern.elf64.allow_wx=0`):** Use **dual-mapped `shm_open(SHM_ANON)`** (`RW` emit view + `RX` execution view, closing `fd` immediately)—zero `mprotect` syscall per JIT block patch, fully compliant with `MAP_WXORX`.
+5. **Fresco Pixel Ingestion:** Ship **Day-1 (V1) with zero `frescod` changes** using **Path A** (`OP_SLOT_SET` + `OP_SLOT_UPDATE_REGION` + `OP_WINDOW_PRESENT_DAMAGE`, tiling `> 16 MiB` frames into `<= 16 MiB` horizontal bands), deferring zero-copy `OP_SLOT_SET_SHM` to Phase 2 / V3.
+6. **Licensing & USB Hygiene:** Zero GPL/LGPL/OFL font embedding (strip/disable `vaahana-x86-user/fonts/` OFL-1.1 Liberation TTFs and resolve from Atrium's read-only `/usr/share/fonts`), and always build `vaahana-usb` with **`--no-default-features`** (`scripts/licence-audit.py` clean across every `peregrinus/` crate).

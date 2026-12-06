@@ -1,0 +1,35 @@
+[package]
+name = "peregrinus-bridge"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "FEN1 <-> Fresco Path A, Tabula, Lyra, and Monstrator bridge for Peregrinus."
+
+[lib]
+name = "peregrinus_bridge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "peregrinus-mock-guest"
+path = "src/bin/peregrinus-mock-guest.rs"
+
+[dependencies]
+aqueduct = { path = "../../aqueduct" }
+fresco-client = { path = "../../fresco-client" }
+fresco-protocol = { path = "../../fresco-protocol" }
+libc = "0.2"
+log = "0.4"
+lyra-protocol = { path = "../../lyra-protocol" }
+peregrinus-input = { path = "../peregrinus-input" }
+peregrinus-manifest = { path = "../peregrinus-manifest" }
+peregrinus-wire = { path = "../peregrinus-wire" }
+postcard = { version = "1", features = ["use-std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "1"
+
+[dev-dependencies]
+tabula = { path = "../../tabula" }
+tempfile = "3"

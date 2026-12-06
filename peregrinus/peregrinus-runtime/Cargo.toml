@@ -1,0 +1,25 @@
+[package]
+name = "peregrinus-runtime"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Shared runtime library (libperegrinus.so.1) hosting the Peregrinus bridge and guest execution engines."
+
+[lib]
+name = "peregrinus"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["mock-guest"]
+mock-guest = []
+vaahana-engine = []
+
+[dependencies]
+fresco-client = { path = "../../fresco-client" }
+libc = "0.2"
+peregrinus-bridge = { path = "../peregrinus-bridge" }
+peregrinus-manifest = { path = "../peregrinus-manifest" }
+
+[dev-dependencies]
+tempfile = "3"

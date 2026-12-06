@@ -1,0 +1,27 @@
+[package]
+name = "peregrinus-pack"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Packager for org.atrium.runtime.peregrinus Opifex runtimes and Peregrinus .insula app bundles."
+
+[lib]
+name = "peregrinus_pack"
+path = "src/lib.rs"
+
+[[bin]]
+name = "peregrinus-pack"
+path = "src/main.rs"
+
+[dependencies]
+opifex = { path = "../../portcullis/opifex" }
+opifex-catalog = { path = "../../portcullis/opifex-catalog" }
+peregrinus-manifest = { path = "../peregrinus-manifest" }
+portcullis-toml = { path = "../../portcullis/portcullis-toml" }
+serde = { version = "1", features = ["derive"] }
+thiserror = "1"
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"

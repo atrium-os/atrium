@@ -1,0 +1,14 @@
+[package]
+name = "peregrinus-launch"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Minimal native FreeBSD stub ELF (bin/launch) dynamically linked against libperegrinus.so.1."
+
+[[bin]]
+name = "launch"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"

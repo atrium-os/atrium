@@ -1,0 +1,10 @@
+[package]
+name = "peregrinus-wire"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "FEN1 Fenestra wire protocol framing, validation, and codec for Peregrinus."
+
+[dependencies]
+thiserror = "1"

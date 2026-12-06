@@ -1,0 +1,7 @@
+[package]
+name = "peregrinus-input"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "HID Page 0x07 keymap translations, HiDPI scaling, and host-isolated Tabula activation ledger for Peregrinus."
