@@ -567,12 +567,96 @@ pub(crate) fn checked_mapped_read(
     Ok(())
 }
 
+/// Build the internal GFX12 RB fast-clear vertex and fragment GIR functions:
+/// 3-vertex full-screen triangle (`DRAW_INDEX_AUTO`) + 16-byte push constant `vec4<f32>` clear colour.
+#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+pub(crate) fn build_fast_clear_gir() -> (atrium_gir::Function, atrium_gir::Function) {
+    use atrium_gir::{
+        BinOp, Builtin, ConvOp, Function, Inst, Node, Op, Output, OutputKind, Scalar, Space, Stage,
+        Ty,
+    };
+
+    let mut vs = Function {
+        name: "atrium_fast_clear_vs".into(),
+        stage: Stage::Vertex,
+        inputs: vec![],
+        outputs: vec![Output {
+            kind: OutputKind::Position,
+            ty: Ty::V(Scalar::F32, 4),
+        }],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        body: vec![],
+    };
+    let vid = vs.new_value(Ty::I32);
+    let c1 = vs.new_value(Ty::I32);
+    let c2 = vs.new_value(Ty::I32);
+    let zero_f = vs.new_value(Ty::F32);
+    let one_f = vs.new_value(Ty::F32);
+    let b0 = vs.new_value(Ty::I32);
+    let b1 = vs.new_value(Ty::I32);
+    let xi = vs.new_value(Ty::I32);
+    let yi = vs.new_value(Ty::I32);
+    let xf = vs.new_value(Ty::F32);
+    let yf = vs.new_value(Ty::F32);
+    let x = vs.new_value(Ty::F32);
+    let y = vs.new_value(Ty::F32);
+    let pos = vs.new_value(Ty::V(Scalar::F32, 4));
+    vs.body.push(Node::Inst(Inst { result: Some(vid), op: Op::Builtin(Builtin::VertexIndex) }));
+    vs.body.push(Node::Inst(Inst { result: Some(c1), op: Op::Const(1) }));
+    vs.body.push(Node::Inst(Inst { result: Some(c2), op: Op::Const(2) }));
+    vs.body.push(Node::Inst(Inst { result: Some(zero_f), op: Op::Const(0.0f32.to_bits()) }));
+    vs.body.push(Node::Inst(Inst { result: Some(one_f), op: Op::Const(1.0f32.to_bits()) }));
+    vs.body.push(Node::Inst(Inst { result: Some(b0), op: Op::Bin(BinOp::And, vid, c1) }));
+    vs.body.push(Node::Inst(Inst { result: Some(xi), op: Op::Bin(BinOp::Shl, b0, c2) }));
+    vs.body.push(Node::Inst(Inst { result: Some(xf), op: Op::Conv(ConvOp::UToF, xi) }));
+    vs.body.push(Node::Inst(Inst { result: Some(x), op: Op::Bin(BinOp::FSub, xf, one_f) }));
+    vs.body.push(Node::Inst(Inst { result: Some(b1), op: Op::Bin(BinOp::And, vid, c2) }));
+    vs.body.push(Node::Inst(Inst { result: Some(yi), op: Op::Bin(BinOp::Shl, b1, c1) }));
+    vs.body.push(Node::Inst(Inst { result: Some(yf), op: Op::Conv(ConvOp::UToF, yi) }));
+    vs.body.push(Node::Inst(Inst { result: Some(y), op: Op::Bin(BinOp::FSub, yf, one_f) }));
+    vs.body.push(Node::Inst(Inst { result: Some(pos), op: Op::Construct(vec![x, y, zero_f, one_f]) }));
+    vs.body.push(Node::Inst(Inst { result: None, op: Op::Export(vec![pos]) }));
+    vs.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    let mut ps = Function {
+        name: "atrium_fast_clear_ps".into(),
+        stage: Stage::Fragment,
+        inputs: vec![],
+        outputs: vec![Output {
+            kind: OutputKind::Location(0),
+            ty: Ty::V(Scalar::F32, 4),
+        }],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 16,
+        descriptor_arrays: vec![],
+        body: vec![],
+    };
+    let z = ps.new_value(Ty::I32);
+    let col = ps.new_value(Ty::V(Scalar::F32, 4));
+    ps.body.push(Node::Inst(Inst { result: Some(z), op: Op::Const(0) }));
+    ps.body.push(Node::Inst(Inst { result: Some(col), op: Op::Load(Space::Push, z) }));
+    ps.body.push(Node::Inst(Inst { result: None, op: Op::Export(vec![col]) }));
+    ps.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    (vs, ps)
+}
+
 #[cfg(target_os = "freebsd")]
 mod hw {
     use super::{
         checked_mapped_read, checked_mapped_write, compute_layered_stencil_layout,
         compute_multiview_preclear_span, stencil_layer_offset, validate_view_index_against_layers,
-        PendingQueryWrites,
+        build_fast_clear_gir, PendingQueryWrites,
     };
     use super::super::direct_wave_a::{
         build_as_from_entry, build_detile_64kb_2d_spv, build_graphics_pipeline_state_with_kill,
@@ -636,9 +720,10 @@ mod hw {
         dispatch_indirect, emit_dispatch_at, emit_dispatch_direct_only,
         graphics::{
             draw, ColorAttachment, ColorFormat, CullMode, DepthBiasState, DepthStencilAttachment,
-            DepthStencilFormat, Draw, FrontFace, GraphicsPipelineState, IndexType,
-            PrimitiveTopology, RenderPassBuilder, RenderPassDesc, Scissor, Viewport, COLOR_PITCH,
-            DB_ALIGN_BYTES, OCCLUSION_SLOT_BYTES, RING_ALIGN, RING_BYTES,
+            DepthStencilFormat, DepthStencilState, Draw, FrontFace, GraphicsPipelineState,
+            IndexType, PrimitiveTopology, RasterizerState, RenderPassBuilder, RenderPassDesc,
+            Scissor, Viewport, COLOR_PITCH, DB_ALIGN_BYTES, OCCLUSION_SLOT_BYTES, RING_ALIGN,
+            RING_BYTES,
         },
         Blob, Dispatch, IndirectDispatch, Scratch, MAX_SCRATCH_WAVES_PER_SE,
     };
@@ -671,6 +756,81 @@ mod hw {
                 .unwrap_or(true)
         })
     }
+
+    fn gfx_fast_clear_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("ATRIUM_RDNA4_GFX_FAST_CLEAR")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        })
+    }
+
+    fn gfx_defer_flush_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("ATRIUM_RDNA4_GFX_DEFER_FLUSH")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        })
+    }
+
+    fn ps_sched_tune_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("ATRIUM_RDNA4_PS_SCHED_TUNE")
+                .map(|v| v == "1")
+                .unwrap_or(false)
+        })
+    }
+
+    fn ps_wave64_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("ATRIUM_RDNA4_PS_WAVE64")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        })
+    }
+
+    fn gfx_rast_tune_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("ATRIUM_RDNA4_GFX_RAST_TUNE")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        })
+    }
+
+    fn gfx_hoist_preamble_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("ATRIUM_RDNA4_GFX_HOIST_PREAMBLE")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        })
+    }
+
+    fn gfx_binning_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("ATRIUM_RDNA4_GFX_BINNING")
+                .map(|v| v == "1")
+                .unwrap_or(false)
+        })
+    }
+
+    fn ps_fma_mix_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("ATRIUM_RDNA4_PS_FMA_MIX")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        })
+    }
+
+    const FAST_CLEAR_PUSH_SLOTS: usize = 256;
+    const FAST_CLEAR_PUSH_BYTES: u64 = (FAST_CLEAR_PUSH_SLOTS * 16) as u64;
 
     const MAX_BUFFERS: usize = 4096;
     const MAX_PIPELINES: usize = 1024;
@@ -978,6 +1138,15 @@ mod hw {
         ps_vgprs: u32,
         ps_lds_bytes: u32,
         ps_scratch: bool,
+        ps_wave64_safe: bool,
+    }
+
+    struct FastClearPipeline {
+        _vs_bo: Option<Bo<'static>>,
+        _ps_bo: Option<Bo<'static>>,
+        ps_abi: Abi,
+        ps_wave64_safe: bool,
+        base_state: GraphicsPipelineState,
     }
 
     struct DirectGraphicsPipeline {
@@ -987,7 +1156,7 @@ mod hw {
         fs_spirv: Vec<u8>,
         fs_func: Option<atrium_gir::Function>,
         fs_f32_output_mask: u8,
-        fs_variants: HashMap<u8, CompiledFsVariant>,
+        fs_variants: HashMap<(u8, bool, bool), CompiledFsVariant>,
         base_state: GraphicsPipelineState,
         legacy_mode: Option<GraphicsVertexMode>,
         vertex_attrs: Vec<vertex_fetch::VertexAttribute>,
@@ -1043,6 +1212,9 @@ mod hw {
         resolve_kernel: Option<DirectComputePipeline>,
         detile_kernel: Option<DirectComputePipeline>,
         retile_kernel: Option<DirectComputePipeline>,
+        fast_clear_pipeline: Option<FastClearPipeline>,
+        fast_clear_push_bo: Option<(Option<MappedBo>, Bo<'static>)>,
+        fast_clear_slot: usize,
         tile_scratch_bo: Option<(Option<MappedBo>, Bo<'static>, u64)>,
         rings_bo: Option<(Bo<'static>, u64)>,
         scratch_bo: Option<(Bo<'static>, u32)>,
@@ -1074,6 +1246,8 @@ mod hw {
             self.resolve_kernel = None;
             self.detile_kernel = None;
             self.retile_kernel = None;
+            self.fast_clear_pipeline = None;
+            self.fast_clear_push_bo = None;
             self.tile_scratch_bo = None;
             self.rings_bo = None;
             self.scratch_bo = None;
@@ -1228,6 +1402,118 @@ mod hw {
                 bo.write(0, &bytes)
                     .map_err(|e| format!("cmd_bo write failed: {e}"))
             }
+        }
+
+        fn ensure_fast_clear_push_bo(&mut self) -> Result<u64, String> {
+            if self.fast_clear_push_bo.is_none() {
+                let bo = self
+                    .vm
+                    .alloc_readonly(FAST_CLEAR_PUSH_BYTES, BO_VRAM | BO_CPU_ACCESS)
+                    .map_err(|e| format!("fast_clear_push_bo alloc failed: {e}"))?;
+                let mapped = bo.mmap(true).ok();
+                // SAFETY: cleared in `DirectState::drop` before `vm`/`gpu`.
+                let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
+                self.fast_clear_push_bo = Some((mapped, bo_static));
+            }
+            Ok(self
+                .fast_clear_push_bo
+                .as_ref()
+                .expect("fast_clear_push_bo initialized")
+                .1
+                .gpu_va())
+        }
+
+        fn write_fast_clear_push_slot(&mut self, clear_f32: [f32; 4]) -> Result<u64, String> {
+            let slot = self.fast_clear_slot;
+            if slot >= FAST_CLEAR_PUSH_SLOTS {
+                return Err("exceeded fast_clear_push_bo slot capacity".into());
+            }
+            self.fast_clear_slot = slot + 1;
+            let base_va = self.ensure_fast_clear_push_bo()?;
+            let off = slot * 16;
+            let mut bytes = [0u8; 16];
+            for (i, c) in clear_f32.iter().enumerate() {
+                bytes[i * 4..(i + 1) * 4].copy_from_slice(&c.to_le_bytes());
+            }
+            let (mapped, bo) = self
+                .fast_clear_push_bo
+                .as_mut()
+                .expect("fast_clear_push_bo initialized");
+            if let Some(m) = mapped.as_mut() {
+                m.as_mut_slice()[off..off + 16].copy_from_slice(&bytes);
+            } else {
+                bo.write(off as u64, &bytes)
+                    .map_err(|e| format!("fast_clear_push_bo write failed: {e}"))?;
+            }
+            Ok(base_va + off as u64)
+        }
+
+        fn ensure_fast_clear_pipeline(&mut self) -> Result<(), String> {
+            if self.fast_clear_pipeline.is_some() {
+                return Ok(());
+            }
+            let (vs_func, ps_func) = build_fast_clear_gir();
+            let want_ps_wave64 = ps_wave64_enabled();
+            let vs_bin = compile_rdna4(&vs_func)
+                .map_err(|e| format!("fast clear VS compile failed: {e:?}"))?;
+            let ps_bin = compile_rdna4_with_fp16(
+                &ps_func,
+                &CompilerOptions {
+                    ps_wave64: want_ps_wave64,
+                    ps_fma_mix: false,
+                    ..CompilerOptions::default()
+                },
+                0,
+            )
+            .map_err(|e| format!("fast clear PS compile failed: {e:?}"))?;
+            let (vs_bo, vs_va) = self.alloc_exec_code(&vs_bin.code)?;
+            let (ps_bo, ps_va) = self.alloc_exec_code(&ps_bin.code)?;
+            let base_state = GraphicsPipelineState {
+                vs_va,
+                ps_va,
+                vs_vgprs: vs_bin.vgprs.max(1),
+                ps_vgprs: ps_bin.vgprs.max(1),
+                vs_lds_bytes: vs_bin.lds_bytes,
+                ps_lds_bytes: ps_bin.lds_bytes,
+                vs_scratch: vs_bin.scratch_dwords > 0,
+                ps_scratch: ps_bin.scratch_dwords > 0,
+                vs_user_sgprs: Vec::new(),
+                ps_user_sgprs: Vec::new(),
+                vs_export_count: 0,
+                varyings: Vec::new(),
+                ps_input_ena: ps_bin.ps_input_ena,
+                ps_writes_depth: false,
+                ps_uses_kill: false,
+                ps_primitive_id: false,
+                vs_base_vertex_sgpr_offset: Some(vs_bin.abi.attr_ring_sgprs()),
+                vs_draw_index_sgpr_offset: None,
+                vs_view_index_sgpr_offset: None,
+                ps_view_index_sgpr_offset: None,
+                topology: PrimitiveTopology::TriangleList,
+                primitive_restart_enable: false,
+                primitive_restart_index: u32::MAX,
+                rasterizer: RasterizerState {
+                    cull_mode: CullMode::None,
+                    ..RasterizerState::default()
+                },
+                depth_stencil: DepthStencilState::default(),
+                blend_attachments: Vec::new(),
+                logic_op_enable: false,
+                logic_op: atrium_rdna4_cmd::graphics::LogicOp::Copy,
+                blend_constants: [0.0; 4],
+                sample_count: 1,
+                ps_fp16_export_mask: 0,
+                ps_wave32: !(want_ps_wave64 && ps_bin.wave64_safe),
+                ps_sched_tune: ps_sched_tune_enabled(),
+            };
+            self.fast_clear_pipeline = Some(FastClearPipeline {
+                _vs_bo: vs_bo,
+                _ps_bo: ps_bo,
+                ps_abi: ps_bin.abi,
+                ps_wave64_safe: ps_bin.wave64_safe,
+                base_state,
+            });
+            Ok(())
         }
 
         fn ensure_push_bo(&mut self) -> Result<u64, String> {
@@ -3019,6 +3305,7 @@ mod hw {
         multiview: bool,
         rp_builder: Option<RenderPassBuilder>,
         pre_clears_applied: bool,
+        pending_fast_clear: bool,
         viewport: Viewport,
         scissor: Scissor,
         dyn_state: DynamicGraphicsOverrides,
@@ -3087,6 +3374,9 @@ mod hw {
                 resolve_kernel: None,
                 detile_kernel: None,
                 retile_kernel: None,
+                fast_clear_pipeline: None,
+                fast_clear_push_bo: None,
+                fast_clear_slot: 0,
                 tile_scratch_bo: None,
                 rings_bo: None,
                 scratch_bo: None,
@@ -3240,16 +3530,62 @@ mod hw {
             Ok(())
         }
 
+        fn can_use_fast_rb_clear(st: &DirectState, rp: &ActiveRenderPass) -> bool {
+            if !gfx_fast_clear_enabled()
+                || rp.preserve
+                || rp.color_ids.len() != 1
+                || rp.depth_id.is_some()
+                || rp.multiview
+                || rp.sample_count > 1
+                || st.fast_clear_slot >= FAST_CLEAR_PUSH_SLOTS
+                || !rp.clear_f32.iter().all(|c| c.is_finite())
+            {
+                return false;
+            }
+            let Some(t) = st.targets.get(&rp.color_ids[0]) else {
+                return false;
+            };
+            if t.samples != 1 || t.width != rp.width || t.height != rp.height {
+                return false;
+            }
+            matches!(
+                t.kind,
+                DirectImageKind::Color {
+                    cb_format: ColorFormat::Rgba8Unorm
+                        | ColorFormat::Bgra8Unorm
+                        | ColorFormat::Rgba16F
+                        | ColorFormat::Rgba32F,
+                    ..
+                }
+            )
+        }
+
         fn apply_rp_pre_clears(
             st: &mut DirectState,
             rp: &mut ActiveRenderPass,
+            allow_fast_clear: bool,
         ) -> Result<(), String> {
             if rp.pre_clears_applied {
                 return Ok(());
             }
             rp.pre_clears_applied = true;
-            if rp.rp_builder.is_none() && (!rp.preserve || !rp.leading_timestamps.is_empty()) {
-                rp.rp_builder = Some(RenderPassBuilder::new());
+            let fast_clear = allow_fast_clear && Self::can_use_fast_rb_clear(st, rp);
+            if rp.rp_builder.is_none()
+                && ((!rp.preserve && !fast_clear) || !rp.leading_timestamps.is_empty())
+            {
+                let mut builder = RenderPassBuilder::new();
+                builder
+                    .set_rast_tune(gfx_rast_tune_enabled())
+                    .set_binning_enabled(gfx_binning_enabled());
+                rp.rp_builder = Some(builder);
+            }
+            if !rp.leading_timestamps.is_empty() && gfx_hoist_preamble_enabled() {
+                let rings_va = st.ensure_rings_bo()?;
+                if let Some(ref mut builder) = rp.rp_builder {
+                    builder
+                        .emit_preamble_and_rings(rings_va)
+                        .map_err(|e| format!("rp.emit_preamble_and_rings failed: {e}"))?;
+                }
             }
             if let Some(ref mut builder) = rp.rp_builder {
                 for (va, pool_id, query) in rp.leading_timestamps.drain(..) {
@@ -3260,6 +3596,10 @@ mod hw {
                 }
             }
             if rp.preserve {
+                return Ok(());
+            }
+            if fast_clear {
+                rp.pending_fast_clear = true;
                 return Ok(());
             }
             for &cid in &rp.color_ids.clone() {
@@ -3403,7 +3743,7 @@ mod hw {
                 comp_blob.acquire_all();
                 *comp_has_work = false;
             }
-            Self::apply_rp_pre_clears(st, rp)?;
+            Self::apply_rp_pre_clears(st, rp, true)?;
             if !rp.pass_began {
                 let rings_va = st.ensure_rings_bo()?;
                 let pass_samples = if rp.sample_count == 0 {
@@ -3512,7 +3852,15 @@ mod hw {
                     None
                 };
 
-                let builder = rp.rp_builder.get_or_insert_with(RenderPassBuilder::new);
+                let builder = rp.rp_builder.get_or_insert_with(|| {
+                    let mut b = RenderPassBuilder::new();
+                    b.set_rast_tune(gfx_rast_tune_enabled())
+                        .set_binning_enabled(gfx_binning_enabled());
+                    b
+                });
+                builder
+                    .set_rast_tune(gfx_rast_tune_enabled())
+                    .set_binning_enabled(gfx_binning_enabled());
                 for (va, pool_id, query) in rp.leading_timestamps.drain(..) {
                     builder
                         .write_timestamp(va)
@@ -3529,6 +3877,39 @@ mod hw {
                         sample_count: pass_samples,
                     })
                     .map_err(|e| format!("begin_render_pass failed: {e}"))?;
+                if rp.pending_fast_clear {
+                    rp.pending_fast_clear = false;
+                    let clear_push_va = st.write_fast_clear_push_slot(rp.clear_f32)?;
+                    st.ensure_fast_clear_pipeline()?;
+                    let (mut clear_state, ps_abi, ps_wave64_safe) = {
+                        let fc = st
+                            .fast_clear_pipeline
+                            .as_ref()
+                            .expect("fast_clear_pipeline initialized");
+                        (fc.base_state.clone(), fc.ps_abi.clone(), fc.ps_wave64_safe)
+                    };
+                    clear_state.ps_wave32 = !(ps_wave64_enabled() && ps_wave64_safe);
+                    clear_state.ps_sched_tune = ps_sched_tune_enabled();
+                    clear_state.ps_user_sgprs = build_ps_user_sgprs(
+                        &ps_abi,
+                        rp.view_index,
+                        &HashMap::new(),
+                        None,
+                        Some(clear_push_va),
+                    )?;
+                    builder
+                        .set_viewport_scissor(
+                            Viewport::full(rp.width, rp.height),
+                            Scissor::full(rp.width, rp.height),
+                        )
+                        .map_err(|e| format!("fast clear viewport_scissor failed: {e}"))?;
+                    builder
+                        .set_pipeline(&clear_state)
+                        .map_err(|e| format!("fast clear set_pipeline failed: {e}"))?;
+                    builder
+                        .draw(3, 1, 0, 0)
+                        .map_err(|e| format!("fast clear draw failed: {e}"))?;
+                }
                 builder
                     .set_viewport_scissor(rp.viewport, rp.scissor)
                     .map_err(|e| format!("set_viewport_scissor failed: {e}"))?;
@@ -3543,11 +3924,18 @@ mod hw {
         ) -> Result<Option<(RenderPassBuilder, PendingQueryWrites)>, String> {
             if let Some(mut builder) = rp.rp_builder.take() {
                 if rp.pass_began {
-                    builder
-                        .end_render_pass()
-                        .map_err(|e| format!("end_render_pass failed: {e}"))?;
+                    if gfx_defer_flush_enabled() {
+                        builder
+                            .end_render_pass_deferred_flush()
+                            .map_err(|e| format!("end_render_pass_deferred_flush failed: {e}"))?;
+                    } else {
+                        builder
+                            .end_render_pass()
+                            .map_err(|e| format!("end_render_pass failed: {e}"))?;
+                    }
                 }
                 rp.pass_began = false;
+                rp.pending_fast_clear = false;
                 rp.dirty_pipeline = true;
                 rp.preserve = true;
                 let pq = std::mem::take(&mut rp.pending_queries);
@@ -3566,6 +3954,7 @@ mod hw {
                 gfx_blob.dw = dw;
                 gfx_blob.pad(8);
                 st.submit_ib(&gfx_blob.dw, ENGINE_GFX, true)?;
+                st.fast_clear_slot = 0;
                 pq.commit(|pid, q| st.mark_query_written(pid, q));
             }
             Ok(())
@@ -3617,16 +4006,18 @@ mod hw {
                     }
                 }
             }
+            let want_ps_wave64 = ps_wave64_enabled();
+            let want_ps_fma_mix = ps_fma_mix_enabled() && fp16_mask != 0;
             let cached_variant = {
                 let p = st
                     .graphics_pipelines
                     .get(&gid)
                     .ok_or("bound graphics pipeline disappeared")?;
                 p.fs_variants
-                    .get(&fp16_mask)
-                    .map(|v| (v.ps_va, v.ps_vgprs, v.ps_lds_bytes, v.ps_scratch))
+                    .get(&(fp16_mask, want_ps_wave64, want_ps_fma_mix))
+                    .map(|v| (v.ps_va, v.ps_vgprs, v.ps_lds_bytes, v.ps_scratch, v.ps_wave64_safe))
             };
-            let (ps_va, ps_vgprs, ps_lds_bytes, ps_scratch) = match cached_variant {
+            let (ps_va, ps_vgprs, ps_lds_bytes, ps_scratch, ps_wave64_safe) = match cached_variant {
                 Some(v) => v,
                 None => {
                     let (cached_fs_func, fs_spirv) = {
@@ -3637,8 +4028,11 @@ mod hw {
                         (p.fs_func.clone(), p.fs_spirv.clone())
                     };
                     let fs_key = isa_cache::compute_cache_key(
-                        b"graphics-fs-v1",
-                        &[&fs_spirv, &[fp16_mask]],
+                        b"graphics-fs-v3",
+                        &[
+                            &fs_spirv,
+                            &[fp16_mask, u8::from(want_ps_wave64), u8::from(want_ps_fma_mix)],
+                        ],
                     );
                     let fs_bin = if let Some(hit) = isa_cache::lookup(&fs_key) {
                         hit.binary
@@ -3649,7 +4043,11 @@ mod hw {
                         };
                         let bin = compile_rdna4_with_fp16(
                             &fs_func,
-                            &CompilerOptions::default(),
+                            &CompilerOptions {
+                                ps_wave64: want_ps_wave64,
+                                ps_fma_mix: want_ps_fma_mix,
+                                ..CompilerOptions::default()
+                            },
                             fp16_mask,
                         )
                         .map_err(|e| format!("RDNA4 fragment FP16 variant compiler error: {e:?}"))?;
@@ -3665,19 +4063,21 @@ mod hw {
                     let ps_vgprs = fs_bin.vgprs.max(1);
                     let ps_lds_bytes = fs_bin.lds_bytes;
                     let ps_scratch = fs_bin.scratch_dwords > 0;
+                    let ps_wave64_safe = fs_bin.wave64_safe;
                     if let Some(p) = st.graphics_pipelines.get_mut(&gid) {
                         p.fs_variants.insert(
-                            fp16_mask,
+                            (fp16_mask, want_ps_wave64, want_ps_fma_mix),
                             CompiledFsVariant {
                                 _code_bo: fs_bo,
                                 ps_va,
                                 ps_vgprs,
                                 ps_lds_bytes,
                                 ps_scratch,
+                                ps_wave64_safe,
                             },
                         );
                     }
-                    (ps_va, ps_vgprs, ps_lds_bytes, ps_scratch)
+                    (ps_va, ps_vgprs, ps_lds_bytes, ps_scratch, ps_wave64_safe)
                 }
             };
             gfx_state.ps_va = ps_va;
@@ -3685,6 +4085,8 @@ mod hw {
             gfx_state.ps_lds_bytes = ps_lds_bytes;
             gfx_state.ps_scratch = ps_scratch;
             gfx_state.ps_fp16_export_mask = fp16_mask;
+            gfx_state.ps_wave32 = !(want_ps_wave64 && ps_wave64_safe);
+            gfx_state.ps_sched_tune = ps_sched_tune_enabled();
             let rings_va = st.ensure_rings_bo()?;
 
             let need_push = vs_abi.push || ps_abi.push;
@@ -3912,6 +4314,7 @@ mod hw {
                         gfx_blob.dw = dw;
                         gfx_blob.pad(8);
                         st.submit_ib(&gfx_blob.dw, ENGINE_GFX, true)?;
+                        st.fast_clear_slot = 0;
                         pq.commit(|pid, q| st.mark_query_written(pid, q));
                     }
                     Ok(())
@@ -4082,6 +4485,7 @@ mod hw {
                             multiview: false,
                             rp_builder: None,
                             pre_clears_applied: false,
+                            pending_fast_clear: false,
                             viewport: Viewport::full(width, height),
                             scissor: Scissor::full(width, height),
                             dyn_state: DynamicGraphicsOverrides {
@@ -4423,7 +4827,7 @@ mod hw {
                             .as_mut()
                             .ok_or("ClearAttachments outside render pass")?;
                         flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
-                        Self::apply_rp_pre_clears(st, rp)?;
+                        Self::apply_rp_pre_clears(st, rp, false)?;
                         Self::flush_rp_builder(st, rp)?;
 
                         for att in &cmd.attachments {
@@ -4859,7 +5263,7 @@ mod hw {
                         }
                         let mut rp = active_rp.take().ok_or("EndRenderPass without active pass")?;
                         flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
-                        Self::apply_rp_pre_clears(st, &mut rp)?;
+                        Self::apply_rp_pre_clears(st, &mut rp, false)?;
                         if let Some(built) = Self::finish_rp_builder(&mut rp)? {
                             trailing_gfx = Some(built);
                         }
@@ -4928,7 +5332,7 @@ mod hw {
                         }
                         if let Some(ref mut rp) = active_rp {
                             flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
-                            Self::apply_rp_pre_clears(st, rp)?;
+                            Self::apply_rp_pre_clears(st, rp, false)?;
                             Self::flush_rp_builder(st, rp)?;
                         } else {
                             flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
@@ -7238,7 +7642,11 @@ mod hw {
                 attr_key.extend_from_slice(&a.stride.to_le_bytes());
                 attr_key.push(u8::from(a.per_instance));
             }
-            let fs_key = isa_cache::compute_cache_key(b"graphics-fs-v1", &[fs, &[0u8]]);
+            let want_ps_wave64 = ps_wave64_enabled();
+            let fs_key = isa_cache::compute_cache_key(
+                b"graphics-fs-v3",
+                &[fs, &[0u8, u8::from(want_ps_wave64), 0u8]],
+            );
             let (fs_bin, mut fs_func, fs_f32_output_mask, ps_uses_kill) =
                 if let Some(hit) = isa_cache::lookup(&fs_key) {
                     (hit.binary, None, hit.extra_u8, hit.extra_bool)
@@ -7250,8 +7658,16 @@ mod hw {
                             fs_func.stage
                         ));
                     }
-                    let fs_bin = compile_rdna4(&fs_func)
-                        .map_err(|e| format!("RDNA4 fragment compiler error: {e:?}"))?;
+                    let fs_bin = compile_rdna4_with_fp16(
+                        &fs_func,
+                        &CompilerOptions {
+                            ps_wave64: want_ps_wave64,
+                            ps_fma_mix: false,
+                            ..CompilerOptions::default()
+                        },
+                        0,
+                    )
+                    .map_err(|e| format!("RDNA4 fragment compiler error: {e:?}"))?;
                     let mut mask = 0xffu8;
                     for out in &fs_func.outputs {
                         if let atrium_gir::OutputKind::Location(loc) = out.kind {
@@ -7303,13 +7719,14 @@ mod hw {
             )?;
             let mut fs_variants = HashMap::new();
             fs_variants.insert(
-                0,
+                (0, want_ps_wave64, false),
                 CompiledFsVariant {
                     _code_bo: fs_bo,
                     ps_va,
                     ps_vgprs: base_state.ps_vgprs,
                     ps_lds_bytes: base_state.ps_lds_bytes,
                     ps_scratch: base_state.ps_scratch,
+                    ps_wave64_safe: fs_bin.wave64_safe,
                 },
             );
             st.graphics_pipelines.insert(
@@ -10642,5 +11059,35 @@ mod tests {
         assert!(dis.contains("S_CMP_LT_U32"), "expected scalar loop compare in:\n{dis}");
         assert!(dis.contains("S_CBRANCH_SCC1"), "expected scalar loop backedge in:\n{dis}");
         assert!(!dis.contains("S_WAIT_LOADCNT") || dis.find("S_WAIT_LOADCNT").unwrap() < dis.find("V_FMAAK_F32").unwrap());
+    }
+
+    #[test]
+    fn fast_clear_gir_verifies_and_compiles_cleanly() {
+        let (vs_func, ps_func) = build_fast_clear_gir();
+        atrium_gir::verify::verify(&vs_func).expect("fast clear VS GIR verify");
+        atrium_gir::verify::verify(&ps_func).expect("fast clear PS GIR verify");
+
+        let vs_bin = atrium_rdna4_compiler::compile(&vs_func).expect("fast clear VS compile");
+        assert_eq!(vs_bin.abi.vs_params, 0);
+        assert_eq!(vs_bin.exports, vec![(12, 0xf)]);
+        let vs_dis = atrium_rdna4_compiler::listing(&vs_bin.code);
+        assert!(!vs_dis.contains('<'), "undecodable VS words:\n{vs_dis}");
+
+        let ps_bin = atrium_rdna4_compiler::compile_with_fp16(
+            &ps_func,
+            &atrium_rdna4_compiler::Options {
+                ps_wave64: true,
+                ..Default::default()
+            },
+            0,
+        )
+        .expect("fast clear PS compile");
+        assert!(ps_bin.wave64_safe, "expected fast clear PS to be wave64_safe");
+        assert!(ps_bin.abi.push, "expected fast clear PS to use push constants");
+        assert_eq!(ps_bin.exports, vec![(0, 0xf)]);
+        let ps_dis = atrium_rdna4_compiler::listing(&ps_bin.code);
+        assert!(!ps_dis.contains('<'), "undecodable PS words:\n{ps_dis}");
+        assert!(ps_dis.contains("S_LOAD_B128"), "expected S_LOAD_B128:\n{ps_dis}");
+        assert!(ps_dis.contains("EXPORT"), "missing EXPORT:\n{ps_dis}");
     }
 }

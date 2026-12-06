@@ -323,7 +323,7 @@ pub fn compile_stages(spv: &[u8], caps: (u32, u32)) -> [u64; 5] {
     let c = lap();
     atrium_gir::verify::verify(&g).expect("verify");
     let d = lap();
-    let co = atrium_rdna4_compiler::Options { max_vgprs: caps.0, max_sgprs: caps.1 };
+    let co = atrium_rdna4_compiler::Options { max_vgprs: caps.0, max_sgprs: caps.1, ..Default::default() };
     std::hint::black_box(atrium_rdna4_compiler::compile_with(&g, &co).expect("backend"));
     [a, b, c, d, lap()]
 }

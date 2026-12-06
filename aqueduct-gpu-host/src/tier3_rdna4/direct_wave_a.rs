@@ -1816,6 +1816,8 @@ pub(crate) fn build_graphics_pipeline_state_with_kill(
         logic_op: map_logic_op(state.logic_op),
         sample_count,
         ps_fp16_export_mask: 0,
+        ps_wave32: true,
+        ps_sched_tune: false,
     })
 }
 

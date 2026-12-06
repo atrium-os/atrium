@@ -1428,6 +1428,11 @@ pub struct GraphicsPipelineState {
     /// shader writes packed 2×f16 exports (`SPI_SHADER_FP16_ABGR = 4`) with
     /// matching `SX_PS_DOWNCONVERT` / `SX_BLEND_OPT_EPSILON`.
     pub ps_fp16_export_mask: u8,
+    /// Pixel shader executes in Wave32 (`true`, default) or Wave64 (`false`, requires `S_WQM_B64`).
+    pub ps_wave32: bool,
+    /// Enable verified GFX12 scheduler/prefetch tuning (`FWD_PROGRESS` on PS/GS, `WGP_MODE` on
+    /// LDS-free GS, and `INST_PREF_SIZE = 16` on PS).
+    pub ps_sched_tune: bool,
 }
 
 /// Alias matching [`GraphicsPipelineState`].
@@ -1467,6 +1472,8 @@ impl Default for GraphicsPipelineState {
             blend_constants: [0.0; 4],
             sample_count: 1,
             ps_fp16_export_mask: 0,
+            ps_wave32: true,
+            ps_sched_tune: false,
         }
     }
 }
@@ -1575,6 +1582,10 @@ pub struct RenderPassBuilder {
     vs_view_index_sgpr_offset: Option<u8>,
     ps_view_index_sgpr_offset: Option<u8>,
     active_occlusion_queries: u32,
+    deferred_flush_pending: bool,
+    rast_tune: bool,
+    binning_enabled: bool,
+    preamble_emitted: bool,
 }
 
 impl Default for RenderPassBuilder {
@@ -1602,7 +1613,42 @@ impl RenderPassBuilder {
             vs_view_index_sgpr_offset: None,
             ps_view_index_sgpr_offset: None,
             active_occlusion_queries: 0,
+            deferred_flush_pending: false,
+            rast_tune: false,
+            binning_enabled: true,
+            preamble_emitted: false,
         }
+    }
+
+    /// Enable GFX12 rasterizer/DB tuning (`PA_SC_MODE_CNTL_1` walk-fence / SE prim-discard
+    /// and clean depthless `DB_Z_INFO` / `DB_RENDER_OVERRIDE`).
+    pub fn set_rast_tune(&mut self, enabled: bool) -> &mut Self {
+        self.rast_tune = enabled;
+        self
+    }
+
+    /// Enable or disable primitive batch binning (`PA_SC_BINNER_CNTL_0.BINNING_MODE`).
+    pub fn set_binning_enabled(&mut self, enabled: bool) -> &mut Self {
+        self.binning_enabled = enabled;
+        self
+    }
+
+    /// Emit GFX12 context preamble and NGG ring base registers before `begin_render_pass`
+    /// (e.g. before a leading `write_timestamp` so one-time preamble writes are not billed to
+    /// the pass GPU interval).
+    pub fn emit_preamble_and_rings(&mut self, rings_va: u64) -> Result<&mut Self, &'static str> {
+        if self.in_render_pass || self.pass_ended {
+            return Err("emit_preamble_and_rings called after pass began");
+        }
+        if !valid_va(rings_va, RING_ALIGN, RING_BYTES) {
+            return Err("invalid NGG ring GPU address or range");
+        }
+        if !self.preamble_emitted {
+            self.g.preamble();
+            self.g.rings(rings_va);
+            self.preamble_emitted = true;
+        }
+        Ok(self)
     }
 
     /// Begin a render pass: emit GFX12 preamble, NGG rings, color targets (`CB_COLOR0..3`),
@@ -1722,8 +1768,11 @@ impl RenderPassBuilder {
             }
         }
 
-        self.g.preamble();
-        self.g.rings(desc.rings_va);
+        if !self.preamble_emitted {
+            self.g.preamble();
+            self.g.rings(desc.rings_va);
+            self.preamble_emitted = true;
+        }
         self.emit_color_targets(&desc.color_attachments)?;
         self.emit_depth_target(desc.depth_stencil.as_ref(), desc.sample_count);
         self.emit_viewport_scissor_raw(
@@ -1732,13 +1781,26 @@ impl RenderPassBuilder {
         );
         self.g.reg(PA_SC_CLIPRECT_RULE, 0xffff);
         self.emit_msaa_state(desc.sample_count);
-        self.g.reg(PA_SC_MODE_CNTL_1, 0);
+        let sc_mode_cntl_1 = if self.rast_tune {
+            (1 << 2)   // WALK_ALIGN8_PRIM_FITS_ST
+                | (1 << 3)  // WALK_FENCE_ENABLE
+                | (2 << 4)  // WALK_FENCE_SIZE
+                | (1 << 7)  // SUPERTILE_WALK_ORDER_ENABLE
+                | (1 << 8)  // TILE_WALK_ORDER_ENABLE
+                | (1 << 17) // MULTI_SHADER_ENGINE_PRIM_DISCARD_ENABLE
+                | (1 << 25) // FORCE_EOV_CNTDWN_ENABLE
+                | (1 << 26) // FORCE_EOV_REZ_ENABLE
+        } else {
+            0
+        };
+        self.g.reg(PA_SC_MODE_CNTL_1, sc_mode_cntl_1);
         self.g.reg(PA_SC_LINE_CNTL, 0);
         self.g.reg(PA_SU_LINE_CNTL, 8);
+        let binning_mode = if self.binning_enabled { 0u32 } else { 3u32 };
         self.g.reg(
             PA_SC_BINNER_CNTL_0,
-            // Enable Primitive Batch Binning (`BINNING_MODE = 0` = BINNING_ALLOWED).
-            0 | 2 << 4 | 2 << 7 | 1 << 18 | 63 << 19 | 1 << 27 | 1 << 28,
+            // BINNING_MODE: 0 = BINNING_ALLOWED, 3 = DISABLE_BINNING_USE_LEGACY_SC.
+            binning_mode | (2 << 4) | (2 << 7) | (1 << 18) | (63 << 19) | (1 << 27) | (1 << 28),
         );
         self.g.reg(
             SX_PS_DOWNCONVERT,
@@ -1907,12 +1969,18 @@ impl RenderPassBuilder {
         };
         match ds {
             None => {
-                self.g.reg(DB_Z_INFO, 3 << 2);
+                let (db_z_info, db_render_override) = if self.rast_tune {
+                    let z_samples = if sample_count == 4 { 2 << 2 } else { 0 };
+                    (z_samples, 0)
+                } else {
+                    (3 << 2, 1 << 12)
+                };
+                self.g.reg(DB_Z_INFO, db_z_info);
                 self.g.reg(DB_STENCIL_INFO, 1 << 29);
                 self.g.reg(PA_SC_HIZ_INFO, 0);
                 self.g.reg(PA_SC_HIS_INFO, 0);
                 self.g.reg(DB_RENDER_OVERRIDE2, 1 << 27);
-                self.g.reg(DB_RENDER_OVERRIDE, 1 << 12);
+                self.g.reg(DB_RENDER_OVERRIDE, db_render_override);
                 self.g.reg(DB_DEPTH_CONTROL, 0);
                 self.g.reg(DB_STENCIL_CONTROL, 0);
                 self.g.reg(DB_EQAA, db_eqaa);
@@ -2272,11 +2340,17 @@ impl RenderPassBuilder {
         let vs_vgpr_field = (s.vs_vgprs - 1) / 8;
         let vs_lds_field = s.vs_lds_bytes.div_ceil(crate::LDS_SIZE_UNIT);
         let gs_vgpr_comp_cnt = u32::from(s.ps_primitive_id);
+        let gs_sched = if s.ps_sched_tune {
+            (1u32 << 26) // FWD_PROGRESS
+                | if s.vs_lds_bytes == 0 { 1u32 << 27 } else { 0 } // WGP_MODE
+        } else {
+            0
+        };
         self.g.reg(SPI_SHADER_PGM_LO_ES, (s.vs_va >> 8) as u32);
         self.g.reg(SPI_SHADER_PGM_HI_ES, (s.vs_va >> 40) as u32);
         self.g.reg(
             SPI_SHADER_PGM_RSRC1_GS,
-            vs_vgpr_field | (0xc0 << 12) | (gs_vgpr_comp_cnt << 29),
+            vs_vgpr_field | (0xc0 << 12) | gs_sched | (gs_vgpr_comp_cnt << 29),
         );
         self.g.reg(
             SPI_SHADER_PGM_RSRC2_GS,
@@ -2300,12 +2374,18 @@ impl RenderPassBuilder {
         self.g.reg(VGT_SHADER_STAGES_EN, 1 << 22); // GS_W32_EN
 
         // Fragment Stage (`PS`)
-        let ps_vgpr_field = (s.ps_vgprs - 1) / 8;
+        let ps_vgpr_granule = if s.ps_wave32 { 8 } else { 4 };
+        let ps_vgpr_field = (s.ps_vgprs.max(1) + ps_vgpr_granule - 1) / ps_vgpr_granule - 1;
+        let ps_sched = if s.ps_sched_tune { 1u32 << 26 } else { 0 }; // FWD_PROGRESS
         let ps_extra_lds = s.ps_lds_bytes.div_ceil(crate::LDS_SIZE_UNIT);
         self.g.reg(SPI_SHADER_PGM_LO_PS, (s.ps_va >> 8) as u32);
         self.g.reg(SPI_SHADER_PGM_HI_PS, (s.ps_va >> 40) as u32);
         self.g
-            .reg(SPI_SHADER_PGM_RSRC1_PS, ps_vgpr_field | (0xc0 << 12));
+            .reg(SPI_SHADER_PGM_RSRC1_PS, ps_vgpr_field | (0xc0 << 12) | ps_sched);
+        if s.ps_sched_tune {
+            self.g
+                .reg(SPI_SHADER_PGM_RSRC4_PS, 0x3ff | (1 << 10) | (16 << 16));
+        }
         self.g.reg(
             SPI_SHADER_PGM_RSRC2_PS,
             u32::from(s.ps_scratch)
@@ -2348,7 +2428,8 @@ impl RenderPassBuilder {
             }
             self.g.regs(SPI_PS_INPUT_CNTL_0, &cntls);
         }
-        self.g.reg(SPI_PS_IN_CONTROL, 1 << 15); // PS_W32_EN
+        self.g
+            .reg(SPI_PS_IN_CONTROL, if s.ps_wave32 { 1 << 15 } else { 0 }); // PS_W32_EN
         self.g.reg(PA_SC_HISZ_CONTROL, 2);
         self.g
             .reg(SPI_SHADER_Z_FORMAT, u32::from(s.ps_writes_depth));
@@ -3052,9 +3133,7 @@ impl RenderPassBuilder {
         }
     }
 
-    /// End the render pass: flush CB/DB caches (`PS_PARTIAL_FLUSH` + `CACHE_FLUSH_AND_INV_EVENT`)
-    /// and emit `ACQUIRE_MEM` (`acquire_all`) so rendered targets are coherent in L2/memory.
-    pub fn end_render_pass(&mut self) -> Result<&mut Self, &'static str> {
+    fn end_render_pass_common(&mut self, defer_cache_flush: bool) -> Result<&mut Self, &'static str> {
         if !self.in_render_pass {
             return Err("end_render_pass called without an active render pass");
         }
@@ -3062,24 +3141,57 @@ impl RenderPassBuilder {
             self.g.reg(DB_COUNT_CONTROL, 0);
             self.active_occlusion_queries = 0;
         }
-        const CACHE_FLUSH_AND_INV_EVENT: u32 = 22;
-        self.emit_db_flush_events();
+        const PS_PARTIAL_FLUSH: u32 = 16;
+        const DB_CACHE_FLUSH_AND_INV: u32 = 42;
+        self.g.packet(op::EVENT_WRITE, &[PS_PARTIAL_FLUSH | (4 << 8)]);
+        if self.depth_format.is_some() {
+            self.g.packet(op::EVENT_WRITE, &[DB_CACHE_FLUSH_AND_INV]);
+        }
         self.db_written_since_flush = false;
-        self.g.packet(op::EVENT_WRITE, &[CACHE_FLUSH_AND_INV_EVENT]);
         if self.pass_sample_count == 4 {
             self.emit_msaa_state(1);
             self.g.reg(DB_EQAA, (1 << 16) | (1 << 20));
         }
-        self.g.0.acquire_all();
         self.in_render_pass = false;
         self.pass_ended = true;
+        if defer_cache_flush {
+            self.deferred_flush_pending = true;
+        } else {
+            self.flush_caches()?;
+        }
         Ok(self)
     }
 
+    /// Flush CB caches (`CACHE_FLUSH_AND_INV_EVENT` + `ACQUIRE_MEM` `acquire_all`) after a
+    /// [`Self::end_render_pass_deferred_flush`] / trailing timestamp sequence.
+    pub fn flush_caches(&mut self) -> Result<&mut Self, &'static str> {
+        const CACHE_FLUSH_AND_INV_EVENT: u32 = 22;
+        self.g.packet(op::EVENT_WRITE, &[CACHE_FLUSH_AND_INV_EVENT]);
+        self.g.0.acquire_all();
+        self.deferred_flush_pending = false;
+        Ok(self)
+    }
+
+    /// End the render pass: flush CB/DB caches (`PS_PARTIAL_FLUSH` + `CACHE_FLUSH_AND_INV_EVENT`)
+    /// and emit `ACQUIRE_MEM` (`acquire_all`) so rendered targets are coherent in L2/memory.
+    pub fn end_render_pass(&mut self) -> Result<&mut Self, &'static str> {
+        self.end_render_pass_common(false)
+    }
+
+    /// End the render pass (`PS_PARTIAL_FLUSH` + depth flush when a depth target is bound),
+    /// deferring `CACHE_FLUSH_AND_INV_EVENT` and `acquire_all()` until [`Self::flush_caches`] or
+    /// [`Self::finish`] so an immediate trailing timestamp only measures draw/RB work.
+    pub fn end_render_pass_deferred_flush(&mut self) -> Result<&mut Self, &'static str> {
+        self.end_render_pass_common(true)
+    }
+
     /// Consume the builder and return the constructed [`Blob`].
-    pub fn finish(self) -> Result<Blob, &'static str> {
+    pub fn finish(mut self) -> Result<Blob, &'static str> {
         if self.in_render_pass {
             return Err("render pass was begun but end_render_pass was not called");
+        }
+        if self.deferred_flush_pending {
+            self.flush_caches()?;
         }
         Ok(self.g.0)
     }
@@ -5223,6 +5335,170 @@ mod tests {
         assert!(pkts.contains(&(
             op::SET_CONTEXT_REG,
             &[(CB_COLOR0_ATTRIB3 - CTX_BASE) / 4, (DB_SW_MODE_64KB_2D << 15) | (1 << 24)][..]
+        )));
+    }
+
+    #[test]
+    fn ps_wave64_and_sched_tune_program_verified_gfx12_bits() {
+        let mut rp = RenderPassBuilder::new();
+        let mut pipe = base_pipeline();
+        pipe.ps_vgprs = 9;
+        pipe.ps_wave32 = false;
+        pipe.ps_sched_tune = true;
+        rp.begin_render_pass(&base_render_pass(64, 64))
+            .unwrap()
+            .set_pipeline(&pipe)
+            .unwrap()
+            .draw(3, 1, 0, 0)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        // PS_W32_EN (bit 15) must be clear when ps_wave32 is false.
+        assert!(pkts.contains(&(0x69, &[(SPI_PS_IN_CONTROL - CTX_BASE) / 4, 0][..])));
+        // Wave64 VGPR granule = 4 => 9 VGPRs -> (9 + 3)/4 - 1 = 2; FWD_PROGRESS bit 26 set; bit 29 (FP16_OVFL) clear.
+        let rsrc1_ps = pkts
+            .iter()
+            .filter(|(opcode, _)| *opcode == op::SET_SH_REG)
+            .filter_map(|(_, payload)| {
+                let off = (SPI_SHADER_PGM_RSRC1_PS - SH_BASE) / 4;
+                (payload.first() == Some(&off)).then(|| payload[1])
+            })
+            .last()
+            .expect("SPI_SHADER_PGM_RSRC1_PS");
+        assert_eq!(rsrc1_ps & 0x3f, 2);
+        assert_ne!(rsrc1_ps & (1 << 26), 0);
+        assert_eq!(rsrc1_ps & (1 << 29), 0);
+        assert!(pkts.contains(&(
+            op::SET_SH_REG,
+            &[
+                (SPI_SHADER_PGM_RSRC4_PS - SH_BASE) / 4,
+                0x3ff | (1 << 10) | (16 << 16),
+            ][..]
+        )));
+        let rsrc1_gs = pkts
+            .iter()
+            .filter(|(opcode, _)| *opcode == op::SET_SH_REG)
+            .filter_map(|(_, payload)| {
+                let off = (SPI_SHADER_PGM_RSRC1_GS - SH_BASE) / 4;
+                (payload.first() == Some(&off)).then(|| payload[1])
+            })
+            .last()
+            .expect("SPI_SHADER_PGM_RSRC1_GS");
+        assert_ne!(rsrc1_gs & (1 << 26), 0); // FWD_PROGRESS
+        assert_ne!(rsrc1_gs & (1 << 27), 0); // WGP_MODE
+    }
+
+    #[test]
+    fn depthless_end_render_pass_skips_db_flush_and_deferred_flush_orders_after_timestamp() {
+        let mut depthless = RenderPassBuilder::new();
+        depthless
+            .begin_render_pass(&base_render_pass(64, 64))
+            .unwrap()
+            .set_pipeline(&base_pipeline())
+            .unwrap()
+            .draw(3, 1, 0, 0)
+            .unwrap()
+            .end_render_pass_deferred_flush()
+            .unwrap()
+            .write_timestamp(0x1900_0008)
+            .unwrap();
+        let dw = depthless.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        // Depthless pass must not emit DB_CACHE_FLUSH_AND_INV (EVENT_WRITE 42).
+        assert!(!pkts.iter().any(|(opcode, p)| *opcode == op::EVENT_WRITE && p.first() == Some(&42)));
+        // Deferred flush places CACHE_FLUSH_AND_INV_EVENT (22) AFTER trailing RELEASE_MEM timestamp.
+        let rel_pos = pkts
+            .iter()
+            .rposition(|(opcode, _)| *opcode == op::RELEASE_MEM)
+            .expect("RELEASE_MEM timestamp");
+        let flush_pos = pkts
+            .iter()
+            .rposition(|(opcode, p)| *opcode == op::EVENT_WRITE && p.first() == Some(&22))
+            .expect("CACHE_FLUSH_AND_INV_EVENT");
+        let acq_pos = pkts
+            .iter()
+            .rposition(|(opcode, _)| *opcode == op::ACQUIRE_MEM)
+            .expect("ACQUIRE_MEM");
+        assert!(rel_pos < flush_pos && flush_pos < acq_pos);
+
+        // Depth-bearing pass must still emit DB_CACHE_FLUSH_AND_INV (42).
+        let mut with_depth_desc = base_render_pass(64, 64);
+        with_depth_desc.depth_stencil = Some(DepthStencilAttachment {
+            z_read_va: 0x2200_0000,
+            z_write_va: 0x2200_0000,
+            stencil_read_va: None,
+            stencil_write_va: None,
+            width: 64,
+            height: 64,
+            format: DepthStencilFormat::D32Sfloat,
+            sample_count: 1,
+        });
+        let mut with_depth = RenderPassBuilder::new();
+        with_depth
+            .begin_render_pass(&with_depth_desc)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let depth_dw = with_depth.into_dwords().unwrap();
+        let depth_pkts = packets(&depth_dw);
+        assert!(depth_pkts
+            .iter()
+            .any(|(opcode, p)| *opcode == op::EVENT_WRITE && p.first() == Some(&42)));
+    }
+
+    #[test]
+    fn rast_tune_binning_toggle_and_preamble_hoist_emit_expected_packets() {
+        let mut rp = RenderPassBuilder::new();
+        rp.set_rast_tune(true)
+            .set_binning_enabled(false)
+            .emit_preamble_and_rings(0x1800_0000)
+            .unwrap()
+            .write_timestamp(0x1900_0000)
+            .unwrap()
+            .begin_render_pass(&base_render_pass(64, 64))
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        let ctx_pos = pkts
+            .iter()
+            .position(|(opcode, _)| *opcode == op::CONTEXT_CONTROL)
+            .expect("CONTEXT_CONTROL");
+        let ts_pos = pkts
+            .iter()
+            .position(|(opcode, _)| *opcode == op::RELEASE_MEM)
+            .expect("leading RELEASE_MEM");
+        assert!(ctx_pos < ts_pos, "preamble must precede leading timestamp");
+        // No duplicate CONTEXT_CONTROL after leading timestamp.
+        assert_eq!(
+            pkts.iter()
+                .filter(|(opcode, _)| *opcode == op::CONTEXT_CONTROL)
+                .count(),
+            1
+        );
+        let expected_sc_mode_cntl_1 =
+            (1 << 2) | (1 << 3) | (2 << 4) | (1 << 7) | (1 << 8) | (1 << 17) | (1 << 25) | (1 << 26);
+        assert!(pkts.contains(&(
+            op::SET_CONTEXT_REG,
+            &[(PA_SC_MODE_CNTL_1 - CTX_BASE) / 4, expected_sc_mode_cntl_1][..]
+        )));
+        assert!(pkts.contains(&(
+            op::SET_CONTEXT_REG,
+            &[
+                (PA_SC_BINNER_CNTL_0 - CTX_BASE) / 4,
+                3 | (2 << 4) | (2 << 7) | (1 << 18) | (63 << 19) | (1 << 27) | (1 << 28),
+            ][..]
+        )));
+        assert!(pkts.contains(&(
+            op::SET_CONTEXT_REG,
+            &[(DB_Z_INFO - CTX_BASE) / 4, 0][..]
+        )));
+        assert!(pkts.contains(&(
+            op::SET_CONTEXT_REG,
+            &[(DB_RENDER_OVERRIDE - CTX_BASE) / 4, 0][..]
         )));
     }
 }

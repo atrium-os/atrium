@@ -129,7 +129,7 @@ pub(crate) fn cap() -> u32 {
 
 /// Compile under the current cap.
 pub(crate) fn compile(g: &atrium_gir::Function) -> Result<atrium_rdna4_compiler::Binary, atrium_rdna4_compiler::Error> {
-    atrium_rdna4_compiler::compile_with(g, &atrium_rdna4_compiler::Options { max_vgprs: cap(), max_sgprs: scap() })
+    atrium_rdna4_compiler::compile_with(g, &atrium_rdna4_compiler::Options { max_vgprs: cap(), max_sgprs: scap(), ..Default::default() })
 }
 
 /// GPU address of the scratch ring (above every data slot).

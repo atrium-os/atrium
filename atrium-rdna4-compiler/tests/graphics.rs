@@ -205,3 +205,118 @@ fn fragment_fp16_export_pads_narrow_f32_and_rejects_int() {
         .expect_err("integer output must reject fp16 export");
     assert!(matches!(err, Error::Unsupported(_)), "got {err:?}");
 }
+
+#[test]
+fn fragment_smooth_wave64_clean_prologue_epilogue() {
+    use atrium_gir::{Function, Input, Inst, Interp, Node, Op, Output, OutputKind, Scalar, Space, Stage, Ty};
+
+    // Straight-line smooth varying fragment shader matching W3_GRAPHICS.
+    let mut f = Function {
+        name: "smooth_col_fs".into(),
+        stage: Stage::Fragment,
+        inputs: vec![Input {
+            location: 0,
+            ty: Ty::V(Scalar::F32, 4),
+            interp: Interp::Smooth,
+        }],
+        outputs: vec![Output {
+            kind: OutputKind::Location(0),
+            ty: Ty::V(Scalar::F32, 4),
+        }],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        body: vec![],
+    };
+    let z = f.new_value(Ty::I32);
+    let col = f.new_value(Ty::V(Scalar::F32, 4));
+    f.body.push(Node::Inst(Inst { result: Some(z), op: Op::Const(0) }));
+    f.body.push(Node::Inst(Inst { result: Some(col), op: Op::Load(Space::Input(0), z) }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Export(vec![col]) }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    let bin = compile_with_fp16(&f, &Options { ps_wave64: true, ..Default::default() }, 1).unwrap();
+    assert!(bin.wave64_safe, "expected smooth straight-line PS to be wave64_safe");
+    assert_eq!(bin.exports, vec![(0, 0x3)]);
+    let dis = listing(&bin.code);
+    assert!(!dis.contains('<'), "undecodable words:\n{dis}");
+    assert!(dis.contains("S_WQM_B64"), "expected S_WQM_B64:\n{dis}");
+    assert!(!dis.contains("S_WQM_B32"), "unexpected S_WQM_B32:\n{dis}");
+    assert!(!dis.contains("S_OR_B32"), "unexpected S_OR_B32 exec/ret overhead:\n{dis}");
+    assert!(dis.contains("EXPORT"), "missing EXPORT:\n{dis}");
+
+    // Shader with Discard or control flow (Select/Cmp) must fall back cleanly to Wave32.
+    let bytes = std::fs::read(format!(
+        "{}/../atrium-gir/tests/shaders/tri_color.frag.spv",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let opts = atrium_spv_frontend::Options { native_subgroups: true, builtin_blocks: true, ..Default::default() };
+    let m = atrium_spv_frontend::translate_with_options(&bytes, &opts).unwrap();
+    let mut g = atrium_gir::build::build(&m, 0).unwrap();
+    atrium_gir::passes::optimize(&mut g);
+    let fb = compile_with(&g, &Options { ps_wave64: true, ..Default::default() }).unwrap();
+    assert!(!fb.wave64_safe, "branched tri_color FS must fall back to Wave32");
+    let fb_dis = listing(&fb.code);
+    assert!(fb_dis.contains("S_WQM_B32"), "expected Wave32 fallback:\n{fb_dis}");
+    assert!(!fb_dis.contains("S_WQM_B64"), "unexpected Wave64 op after fallback:\n{fb_dis}");
+}
+
+#[test]
+fn fragment_smooth_wave64_fma_mix_dpp_matches_radv_16_ops() {
+    use atrium_gir::{Function, Input, Inst, Interp, Node, Op, Output, OutputKind, Scalar, Space, Stage, Ty};
+
+    let mut f = Function {
+        name: "smooth_col_fs_mix".into(),
+        stage: Stage::Fragment,
+        inputs: vec![Input {
+            location: 0,
+            ty: Ty::V(Scalar::F32, 4),
+            interp: Interp::Smooth,
+        }],
+        outputs: vec![Output {
+            kind: OutputKind::Location(0),
+            ty: Ty::V(Scalar::F32, 4),
+        }],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        body: vec![],
+    };
+    let z = f.new_value(Ty::I32);
+    let col = f.new_value(Ty::V(Scalar::F32, 4));
+    f.body.push(Node::Inst(Inst { result: Some(z), op: Op::Const(0) }));
+    f.body.push(Node::Inst(Inst { result: Some(col), op: Op::Load(Space::Input(0), z) }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Export(vec![col]) }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    let bin = compile_with_fp16(
+        &f,
+        &Options {
+            ps_wave64: true,
+            ps_fma_mix: true,
+            ..Default::default()
+        },
+        1,
+    )
+    .unwrap();
+    assert!(bin.wave64_safe);
+    assert_eq!(bin.exports, vec![(0, 0x3)]);
+    let dis = listing(&bin.code);
+    assert!(!dis.contains('<'), "undecodable words:\n{dis}");
+    assert_eq!(dis.matches("V_FMA_MIXLO_F16").count(), 2, "{dis}");
+    assert_eq!(dis.matches("V_FMA_MIXHI_F16").count(), 2, "{dis}");
+    assert!(!dis.contains("V_INTERP_P2_F32"), "unexpected P2:\n{dis}");
+    assert!(!dis.contains("V_CVT_PK_RTZ_F16_F32"), "unexpected cvt_pk:\n{dis}");
+    assert!(dis.contains("S_WQM_B64"), "{dis}");
+    assert!(dis.contains("EXPORT"), "{dis}");
+    assert!(bin.vgprs <= 12, "expected <= 12 vgprs (single Wave64 granule <= 3), got {}:\n{dis}", bin.vgprs);
+}

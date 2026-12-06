@@ -6,7 +6,7 @@ fn report(n: &str, bytes: &[u8]) {
     atrium_gir::passes::optimize(&mut g);
     let cap = std::env::var("MAX_VGPRS").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
     let scap = std::env::var("MAX_SGPRS").ok().and_then(|v| v.parse().ok()).unwrap_or(106);
-    match atrium_rdna4_compiler::compile_with(&g, &atrium_rdna4_compiler::Options { max_vgprs: cap, max_sgprs: scap }) {
+    match atrium_rdna4_compiler::compile_with(&g, &atrium_rdna4_compiler::Options { max_vgprs: cap, max_sgprs: scap, ..Default::default() }) {
         Ok(b) => println!("{n:<14} {:4} dwords {:3} vgprs {:3} sgprs {:3} scratch dwords", b.code.len(), b.vgprs, b.sgprs, b.scratch_dwords),
         Err(e) => println!("{n:<14} {e:?}"),
     }

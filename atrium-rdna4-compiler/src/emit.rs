@@ -599,6 +599,29 @@ impl<'a> E<'a> {
                     ("BANK_MASK", 0xf),
                 ]);
             }
+            MI::FmaMixF16Dpp { hi, vdst, p, bary_j, t, ctrl } => {
+                let mut regs = self.regs(*p, 1);
+                regs.extend(self.regs(*bary_j, 1));
+                regs.extend(self.regs(*t, 1));
+                regs.extend(self.regs(*vdst, 1));
+                self.wait_for(&regs);
+                self.flush_alu();
+                let inst = if *hi { "V_FMA_MIXHI_F16" } else { "V_FMA_MIXLO_F16" };
+                self.a.emit_cond(inst, "VOP3P_VOP_DPP16", "has_dpp16", &[
+                    ("VDST", (self.code(*vdst) - 256) as u64),
+                    ("SRC0", 250),
+                    ("VSRC0", (self.code(*p) - 256) as u64),
+                    ("SRC1", self.code(*bary_j) as u64),
+                    ("SRC2", self.code(*t) as u64),
+                    ("OPSEL_HI", 0),
+                    ("OPSEL", 0),
+                    ("DPP_CTRL", *ctrl as u64),
+                    ("BOUND_CTRL", 0),
+                    ("FI", 1),
+                    ("ROW_MASK", 0xf),
+                    ("BANK_MASK", 0xf),
+                ]);
+            }
             MI::Image { name, vdst, vaddr, rsrc, data, dim, dmask, r128, addr_count } => {
                 let dw = if *name == "IMAGE_BVH8_INTERSECT_RAY" {
                     10u16

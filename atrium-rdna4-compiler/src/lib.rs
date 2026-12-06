@@ -421,8 +421,9 @@ pub struct Binary {
     pub scratch_dwords: u32,
     /// True when the shader contains a workgroup execution/memory barrier (`MI::Barrier`).
     pub uses_barrier: bool,
-    /// True when a compute shader has a clean divergence-free Wave64-safe machine stream
-    /// (`local_size[0] >= 64`, `wg_threads % 64 == 0`, no barriers/LDS/scratch, no EXEC/VCC ops).
+    /// True when the shader has a clean divergence-free Wave64-safe machine stream
+    /// (`Stage::Compute` with `local_size[0] >= 64`, `wg_threads % 64 == 0`, or straight-line
+    /// pure `Stage::Fragment` compiled with `Options::ps_wave64`, with no barriers/LDS/scratch or Wave32-only EXEC/VCC ops).
     pub wave64_safe: bool,
     /// Fragment shaders: `SPI_PS_INPUT_ENA` (and `_ADDR`) for the input
     /// VGPRs the code reads; 0 otherwise.
@@ -466,11 +467,18 @@ pub struct Options {
     /// SGPR budget (at most 106). Values that do not fit spill into
     /// VGPR lanes.
     pub max_sgprs: u32,
+    /// When `true` and compiling a clean straight-line `Stage::Fragment` shader,
+    /// target Wave64 PS (`S_WQM_B64`); automatically falls back to Wave32 if
+    /// the generated machine stream is not Wave64-safe.
+    pub ps_wave64: bool,
+    /// When `true` alongside FP16 MRT exports, fuse smooth varying interpolation +
+    /// F16 packing directly into `V_FMA_MIXLO_F16` / `V_FMA_MIXHI_F16` with DPP16 `P20`.
+    pub ps_fma_mix: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { max_vgprs: 256, max_sgprs: 106 }
+        Options { max_vgprs: 256, max_sgprs: 106, ps_wave64: false, ps_fma_mix: false }
     }
 }
 
@@ -554,7 +562,8 @@ pub fn compile_with_abi_fp16(
         return Err(Error::Unsupported("more than 16 stage varyings".into()));
     }
     let u = atrium_gir::passes::uniformity::analyse(f);
-    let mut is = isel::Isel::new(f, &u, &abi, fp16_export_mask);
+    let ps_wave64 = f.stage == Stage::Fragment && o.ps_wave64 && isel::fragment_is_straight_line_pure(f);
+    let mut is = isel::Isel::new_with_options(f, &u, &abi, fp16_export_mask, ps_wave64, o.ps_fma_mix);
     is.run()?;
     let total_lds = is.lds_bytes.max(f.workgroup_bytes);
     if total_lds > 64 * 1024 {
@@ -584,18 +593,56 @@ pub fn compile_with_abi_fp16(
         !ops.iter().any(|o| matches!(o, mir::O::Exec | mir::O::Vcc))
     }
 
-    fn is_wave64_safe(f: &Function, mi: &[mir::MI], vregs: &[mir::VRegInfo], uses_barrier: bool, lds_bytes: u32, scratch_dwords: u32) -> bool {
-        if f.stage != Stage::Compute || uses_barrier || lds_bytes != 0 || scratch_dwords != 0 {
+    fn is_wave64_safe(
+        f: &Function,
+        ps_wave64: bool,
+        mi: &[mir::MI],
+        vregs: &[mir::VRegInfo],
+        uses_barrier: bool,
+        lds_bytes: u32,
+        scratch_dwords: u32,
+    ) -> bool {
+        if uses_barrier || lds_bytes != 0 || scratch_dwords != 0 {
             return false;
         }
-        let wg_threads = f.local_size[0].saturating_mul(f.local_size[1].max(1)).saturating_mul(f.local_size[2].max(1));
-        if f.local_size[0] < 64 || wg_threads % 64 != 0 {
-            return false;
-        }
+        let is_fragment = match f.stage {
+            Stage::Compute => {
+                let wg_threads = f.local_size[0]
+                    .saturating_mul(f.local_size[1].max(1))
+                    .saturating_mul(f.local_size[2].max(1));
+                if f.local_size[0] < 64 || wg_threads % 64 != 0 {
+                    return false;
+                }
+                false
+            }
+            Stage::Fragment => {
+                if !ps_wave64 || !isel::fragment_is_straight_line_pure(f) {
+                    return false;
+                }
+                true
+            }
+            _ => return false,
+        };
         mi.iter().all(|inst| match inst {
             mir::MI::Label(_) | mir::MI::LoopBegin | mir::MI::LoopEnd | mir::MI::Endpgm => true,
-            mir::MI::Smem { .. } | mir::MI::Global { .. } => true,
+            mir::MI::Smem { .. } => true,
+            mir::MI::Global { name, .. } => {
+                !is_fragment || (!name.contains("STORE") && !name.contains("ATOMIC"))
+            }
+            mir::MI::ParamLoad { .. }
+            | mir::MI::Interp { .. }
+            | mir::MI::MovDpp { .. }
+            | mir::MI::FmaMixF16Dpp { .. }
+            | mir::MI::Export { .. }
+            | mir::MI::Sopp { .. }
+            | mir::MI::Sample { .. } if is_fragment => true,
+            mir::MI::Image { name, .. } if is_fragment => {
+                !name.contains("STORE") && !name.contains("ATOMIC")
+            }
             mir::MI::Salu { name, dst, src } => {
+                if is_fragment && *name == "S_WQM_B64" && *dst == mir::O::Exec && src.as_slice() == [mir::O::Exec] {
+                    return true;
+                }
                 !matches!(dst, mir::O::Exec | mir::O::Vcc)
                     && !name.contains("EXEC")
                     && !name.contains("WQM")
@@ -629,7 +676,12 @@ pub fn compile_with_abi_fp16(
     }
 
     let uses_barrier = is.mi.iter().any(|m| matches!(m, mir::MI::Barrier));
-    let wave64_safe = is_wave64_safe(f, &is.mi, &is.vregs, uses_barrier, total_lds, scratch_dwords);
+    let wave64_safe = is_wave64_safe(f, ps_wave64, &is.mi, &is.vregs, uses_barrier, total_lds, scratch_dwords);
+    if f.stage == Stage::Fragment && ps_wave64 && !wave64_safe {
+        let mut fallback = o.clone();
+        fallback.ps_wave64 = false;
+        return compile_with_abi_fp16(f, &fallback, abi, fp16_export_mask);
+    }
     let code = emit::emit(&is.mi, &is.vregs, &asg);
     let (ps_input_ena, ps_primitive_id, exports) = (is.ps_input_ena, is.ps_primitive_id, is.exports.clone());
     let gs_prim_export = f.stage == Stage::Vertex && abi.gs_prim_export;
@@ -667,8 +719,8 @@ pub fn listing(code: &[u32]) -> String {
             Ok(d) => {
                 let mut n = d.words.max(1);
                 let has_lit = d.fields.iter().any(|(k, v)| (k.starts_with("SRC") || k.starts_with("SSRC")) && *v == 255);
-                // DPP16 (src0 250) and DPP8 (233) forms carry a second dword.
-                let dpp = d.words == 1 && d.fields.iter().any(|(k, v)| *k == "SRC0" && (*v == 250 || *v == 233));
+                // DPP16 (src0 250) and DPP8 (233) forms carry an extension dword (VOP1/VOP2/VOP3/VOP3P).
+                let dpp = d.words <= 2 && d.fields.iter().any(|(k, v)| *k == "SRC0" && (*v == 250 || *v == 233));
                 let lit = if has_lit && i + n < code.len() {
                     n += 1;
                     format!(" lit=0x{:08x}", code[i + n - 1])

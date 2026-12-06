@@ -182,6 +182,22 @@ pub enum MI {
         /// `DPP_CTRL`.
         ctrl: u16,
     },
+    /// Fused `v_fma_mixlo_f16` / `v_fma_mixhi_f16` with DPP16 on `SRC0` (`P20` broadcast)
+    /// for single-op smooth fragment interpolation + FP16 packing.
+    FmaMixF16Dpp {
+        /// `false` -> `V_FMA_MIXLO_F16` (low 16 bits), `true` -> `V_FMA_MIXHI_F16` (high 16 bits).
+        hi: bool,
+        /// Destination packed VGPR (`vdst`).
+        vdst: O,
+        /// Parameter VGPR loaded via `DS_PARAM_LOAD` (DPP16 `VSRC0`).
+        p: O,
+        /// Perspective/linear `j` barycentric physical VGPR (`SRC1`).
+        bary_j: O,
+        /// Intermediate `P10 * i + P0` VGPR from `V_INTERP_P10_F32` (`SRC2`).
+        t: O,
+        /// `DPP_CTRL` (e.g. `0xAA` = `quad_perm:[2,2,2,2]`).
+        ctrl: u16,
+    },
     /// `ENC_VIMAGE` instruction (`IMAGE_LOAD`, `IMAGE_STORE`, `IMAGE_GET_RESINFO`, `IMAGE_BVH8_INTERSECT_RAY`).
     Image {
         /// Instruction name.
@@ -394,6 +410,15 @@ impl MI {
                 r(vdst, true);
                 r(src, false);
             }
+            MI::FmaMixF16Dpp { hi, vdst, p, bary_j, t, .. } => {
+                r(vdst, true);
+                if *hi {
+                    r(vdst, false);
+                }
+                r(p, false);
+                r(bary_j, false);
+                r(t, false);
+            }
             MI::Image { vdst, vaddr, rsrc, data, .. } => {
                 if let Some(x) = vdst {
                     r(x, true);
@@ -538,6 +563,12 @@ impl MI {
             MI::MovDpp { vdst, src, .. } => {
                 v.push((vdst, true, 1));
                 v.push((src, false, 1));
+            }
+            MI::FmaMixF16Dpp { vdst, p, bary_j, t, .. } => {
+                v.push((vdst, true, 1));
+                v.push((p, false, 1));
+                v.push((bary_j, false, 1));
+                v.push((t, false, 1));
             }
             MI::Image { name, vdst, vaddr, rsrc, data, dmask, r128, addr_count, .. } => {
                 let dw = if *name == "IMAGE_BVH8_INTERSECT_RAY" {

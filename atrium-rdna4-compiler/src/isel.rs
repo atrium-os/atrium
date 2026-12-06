@@ -112,6 +112,48 @@ pub(crate) struct Isel<'a> {
     hoisted_consts: HashMap<u32, O>,
     /// `Op::Cmp` condition fused directly into `MI::Sopc` + `S_CBRANCH_SCC*`.
     skip_cmp_values: HashSet<ValueId>,
+    /// True when fragment body is straight-line with no side effects or early returns.
+    simple_ps_return: bool,
+    /// True when compiling a fragment shader for Wave64 execution (`S_WQM_B64`).
+    ps_wave64: bool,
+    /// Map from `f.inputs` index to `f.outputs` index for fused `V_FMA_MIX{LO,HI}_F16` DPP16 export.
+    fused_ps_export_inputs: HashMap<usize, usize>,
+    /// Output indices fused by `fused_ps_export_inputs`.
+    fused_ps_outputs: HashSet<usize>,
+    /// GIR `Op::Load(Space::Input(_))` values fused by `fused_ps_export_inputs`.
+    fused_ps_loads: HashSet<ValueId>,
+    /// Packed `(rg, ba)` VGPR pairs written during `ps_inputs` for each fused output index.
+    fused_fp16_exports: HashMap<usize, (VR, VR)>,
+}
+
+/// True when `f` is a straight-line fragment shader with no control flow,
+/// discard/demote, barriers, or memory stores/atomics, and at most one trailing
+/// `Op::Return`. Safe to omit `s_ret` and helper-coverage save/restore.
+pub(crate) fn fragment_is_straight_line_pure(f: &Function) -> bool {
+    if f.stage != Stage::Fragment {
+        return false;
+    }
+    let last = f.body.len();
+    for (idx, n) in f.body.iter().enumerate() {
+        match n {
+            Node::If { .. } | Node::Loop { .. } => return false,
+            Node::Inst(inst) => match &inst.op {
+                Op::Return if idx + 1 == last => {}
+                Op::Return
+                | Op::Discard
+                | Op::Demote
+                | Op::Barrier
+                | Op::Cmp(..)
+                | Op::Select(..)
+                | Op::Atomic(..)
+                | Op::AtomicCompareExchange(..)
+                | Op::ImageStore { .. } => return false,
+                Op::Store(sp, ..) if !matches!(sp, Space::Private(_)) => return false,
+                _ => {}
+            },
+        }
+    }
+    true
 }
 
 /// `s_sendmsg` id of GS_ALLOC_REQ (GFX11+).
@@ -290,7 +332,19 @@ fn inline(bits: u32) -> bool {
 }
 
 impl<'a> Isel<'a> {
+    #[allow(dead_code)]
     pub fn new(f: &'a Function, u: &'a Uniformity, abi: &'a Abi, fp16_export_mask: u8) -> Self {
+        Self::new_with_options(f, u, abi, fp16_export_mask, false, false)
+    }
+
+    pub fn new_with_options(
+        f: &'a Function,
+        u: &'a Uniformity,
+        abi: &'a Abi,
+        fp16_export_mask: u8,
+        ps_wave64: bool,
+        ps_fma_mix: bool,
+    ) -> Self {
         let mut uses = HashMap::new();
         count_uses(&f.body, &mut uses);
         let (mut off_uses, mut extracts) = (HashMap::new(), HashMap::new());
@@ -370,6 +424,66 @@ impl<'a> Isel<'a> {
             });
         let ps_primitive_id = f.stage == Stage::Fragment
             && region_any(&f.body, &|op| matches!(op, Op::Builtin(Builtin::PrimitiveId)));
+        let simple_ps_return = fragment_is_straight_line_pure(f);
+        let mut fused_ps_export_inputs: HashMap<usize, usize> = HashMap::new();
+        let mut fused_ps_outputs: HashSet<usize> = HashSet::new();
+        let mut fused_ps_loads: HashSet<ValueId> = HashSet::new();
+        if ps_fma_mix && simple_ps_return && !ps_primitive_id && fp16_export_mask != 0 {
+            let mut input_load_counts: HashMap<u32, usize> = HashMap::new();
+            let mut input_load_defs: HashMap<ValueId, (u32, ValueId)> = HashMap::new();
+            let mut export_nodes: Vec<&Vec<ValueId>> = vec![];
+            for node in &f.body {
+                if let Node::Inst(inst) = node {
+                    match &inst.op {
+                        Op::Load(Space::Input(k), off) => {
+                            *input_load_counts.entry(*k).or_default() += 1;
+                            if let Some(r) = inst.result {
+                                input_load_defs.insert(r, (*k, *off));
+                            }
+                        }
+                        Op::Export(vals) => export_nodes.push(vals),
+                        _ => {}
+                    }
+                }
+            }
+            let zero_consts: HashSet<ValueId> = defs
+                .iter()
+                .filter_map(|i| match (i.op.clone(), i.result) {
+                    (Op::Const(0), Some(r)) => Some(r),
+                    _ => None,
+                })
+                .collect();
+            if export_nodes.len() == 1 && export_nodes[0].len() == f.outputs.len() {
+                for (out_idx, &val_id) in export_nodes[0].iter().enumerate() {
+                    let out = f.outputs[out_idx];
+                    let OutputKind::Location(loc) = out.kind else { continue };
+                    if loc >= 8
+                        || (fp16_export_mask & (1u8 << (loc as u8))) == 0
+                        || out.ty != Ty::V(Scalar::F32, 4)
+                    {
+                        continue;
+                    }
+                    let Some(&(inp_k, off)) = input_load_defs.get(&val_id) else { continue };
+                    if !zero_consts.contains(&off) || uses.get(&val_id) != Some(&1) {
+                        continue;
+                    }
+                    if input_load_counts.get(&inp_k) != Some(&1) {
+                        continue;
+                    }
+                    let inp_idx = inp_k as usize;
+                    let Some(inp) = f.inputs.get(inp_idx) else { continue };
+                    if inp.ty != Ty::V(Scalar::F32, 4) || inp.interp == Interp::Flat {
+                        continue;
+                    }
+                    if fused_ps_export_inputs.contains_key(&inp_idx) {
+                        continue;
+                    }
+                    fused_ps_export_inputs.insert(inp_idx, out_idx);
+                    fused_ps_outputs.insert(out_idx);
+                    fused_ps_loads.insert(val_id);
+                }
+            }
+        }
         Isel {
             ps_input_ena,
             ps_primitive_id,
@@ -397,6 +511,12 @@ impl<'a> Isel<'a> {
             scalar_loop_depth: 0,
             hoisted_consts: HashMap::new(),
             skip_cmp_values: HashSet::new(),
+            simple_ps_return,
+            ps_wave64,
+            fused_ps_export_inputs,
+            fused_ps_outputs,
+            fused_ps_loads,
+            fused_fp16_exports: HashMap::new(),
             addr_only,
             builtin_comps,
             f,
@@ -1619,6 +1739,7 @@ impl<'a> Isel<'a> {
                 }
             }
             Op::Builtin(b) => self.builtin(*b, res.unwrap())?,
+            Op::Load(Space::Input(_), _) if self.fused_ps_loads.contains(&res.unwrap()) => {}
             Op::Load(Space::Input(k), off) => {
                 let Some(&o) = self.consts.get(off) else {
                     return unsup("a stage input read at a dynamic offset");
@@ -2088,6 +2209,9 @@ impl<'a> Isel<'a> {
             }
             Op::Export(vals) => {
                 for (k, v) in vals.iter().enumerate() {
+                    if self.fused_ps_outputs.contains(&k) {
+                        continue;
+                    }
                     let n = self.ty(*v).comps() as u8;
                     for c in 0..n {
                         let s = self.src(*v, c)?;
@@ -2096,10 +2220,12 @@ impl<'a> Isel<'a> {
                 }
             }
             Op::Return => {
-                self.exec_live = false;
-                let r = self.ret;
-                self.salu("S_OR_B32", O::R(r, 0), vec![O::R(r, 0), O::Exec]);
-                self.salu("S_MOV_B32", O::Exec, vec![O::Imm(0)]);
+                if !self.simple_ps_return {
+                    self.exec_live = false;
+                    let r = self.ret;
+                    self.salu("S_OR_B32", O::R(r, 0), vec![O::R(r, 0), O::Exec]);
+                    self.salu("S_MOV_B32", O::Exec, vec![O::Imm(0)]);
+                }
             }
             Op::Discard => {
                 self.exec_live = false;
@@ -4714,12 +4840,15 @@ impl<'a> Isel<'a> {
     pub fn run(&mut self) -> Result<(), Error> {
         self.load_descriptor_table();
         self.preallocate_entry_state()?;
-        self.ret = self.vreg(Class::S, 1);
-        let r = self.ret;
-        self.salu("S_MOV_B32", O::R(r, 0), vec![O::Imm(0)]);
+        if !self.simple_ps_return {
+            self.ret = self.vreg(Class::S, 1);
+            let r = self.ret;
+            self.salu("S_MOV_B32", O::R(r, 0), vec![O::Imm(0)]);
+        }
         let f = self.f;
         let is_graphics = matches!(f.stage, Stage::Vertex | Stage::Fragment);
         if !is_graphics {
+            let r = self.ret;
             self.emit_lds_zero_init()?;
             self.region(&f.body)?;
             // Mask bookkeeping at the very end is dead: nothing runs after it.
@@ -4744,10 +4873,16 @@ impl<'a> Isel<'a> {
         // is uncovered. Restore exact coverage before running the shader body
         // unless the body itself requires whole-quad mode.
         let local_coverage = if !self.needs_wqm {
-            let cov = O::R(self.vreg(Class::S, 1), 0);
-            self.salu("S_MOV_B32", cov, vec![O::Exec]);
-            self.salu("S_WQM_B32", O::Exec, vec![cov]);
-            Some(cov)
+            if self.simple_ps_return {
+                let wqm = if self.ps_wave64 { "S_WQM_B64" } else { "S_WQM_B32" };
+                self.salu(wqm, O::Exec, vec![O::Exec]);
+                None
+            } else {
+                let cov = O::R(self.vreg(Class::S, 1), 0);
+                self.salu("S_MOV_B32", cov, vec![O::Exec]);
+                self.salu("S_WQM_B32", O::Exec, vec![cov]);
+                Some(cov)
+            }
         } else {
             None
         };
@@ -4782,6 +4917,7 @@ impl<'a> Isel<'a> {
         };
         enum PsInterpItem {
             Smooth { d: O, p: O, b: u8, t: O },
+            FusedMix { out_idx: usize, comp: u8, p: O, b: u8, t: O },
             Flat { d: O, p: O },
         }
         let mut items = vec![];
@@ -4792,19 +4928,30 @@ impl<'a> Isel<'a> {
                 Interp::NoPerspective => Some(self.ps_vgpr(crate::ps_input::LINEAR_CENTER)),
                 Interp::Flat => None,
             };
+            let fused_out = self.fused_ps_export_inputs.get(&i).copied();
             for (c, p) in raw[i].clone().into_iter().enumerate() {
                 let d = O::R(r, c as u8);
-                match bary {
-                    Some(b) => {
+                match (bary, fused_out) {
+                    (Some(b), Some(out_idx)) => {
+                        let t = O::R(self.vreg(Class::V, 1), 0);
+                        items.push(PsInterpItem::FusedMix {
+                            out_idx,
+                            comp: c as u8,
+                            p,
+                            b,
+                            t,
+                        });
+                    }
+                    (Some(b), None) => {
                         let t = O::R(self.vreg(Class::V, 1), 0);
                         items.push(PsInterpItem::Smooth { d, p, b, t });
                     }
-                    None => items.push(PsInterpItem::Flat { d, p }),
+                    (None, _) => items.push(PsInterpItem::Flat { d, p }),
                 }
             }
         }
         let all_smooth = !self.ps_primitive_id
-            && items.iter().all(|it| matches!(it, PsInterpItem::Smooth { .. }));
+            && items.iter().all(|it| matches!(it, PsInterpItem::Smooth { .. } | PsInterpItem::FusedMix { .. }));
         let pipeline_wait_exp = all_smooth && !items.is_empty() && items.len() <= 7;
         if !pipeline_wait_exp {
             self.mi.push(MI::Sopp { name: "S_WAIT_EXPCNT", imm: 0 });
@@ -4813,7 +4960,7 @@ impl<'a> Isel<'a> {
         // P2 writes together for copy-coalescing.
         let p10_total = items.len();
         for (k, item) in items.iter().enumerate() {
-            if let PsInterpItem::Smooth { p, b, t, .. } = item {
+            if let PsInterpItem::Smooth { p, b, t, .. } | PsInterpItem::FusedMix { p, b, t, .. } = item {
                 let wait_exp = if pipeline_wait_exp { (p10_total - 1 - k) as u8 } else { 7 };
                 self.mi.push(MI::Interp {
                     name: "V_INTERP_P10_F32",
@@ -4831,6 +4978,24 @@ impl<'a> Isel<'a> {
                         vdst: d,
                         src: [p, O::PV(b + 1), t],
                         wait_exp: 7,
+                    });
+                }
+                PsInterpItem::FusedMix { out_idx, comp, p, b, t } => {
+                    let (rg, ba) = if let Some(&pair) = self.fused_fp16_exports.get(&out_idx) {
+                        pair
+                    } else {
+                        let pair = (self.vreg(Class::V, 1), self.vreg(Class::V, 1));
+                        self.fused_fp16_exports.insert(out_idx, pair);
+                        pair
+                    };
+                    let dst = if comp < 2 { rg } else { ba };
+                    self.mi.push(MI::FmaMixF16Dpp {
+                        hi: (comp & 1) != 0,
+                        vdst: O::R(dst, 0),
+                        p,
+                        bary_j: O::PV(b + 1),
+                        t,
+                        ctrl: 0xAA,
                     });
                 }
                 // Lane 0 of each quad holds P0: the provoking vertex.
@@ -4894,10 +5059,15 @@ impl<'a> Isel<'a> {
                 self.salu("S_MOV_B32", O::R(k, 0), vec![O::Imm(0)]);
             }
             if self.needs_wqm {
-                let cov = self.vreg(Class::S, 1);
-                self.coverage = cov;
-                self.salu("S_MOV_B32", O::R(cov, 0), vec![O::Exec]);
-                self.salu("S_WQM_B32", O::Exec, vec![O::R(cov, 0)]);
+                if self.simple_ps_return {
+                    let wqm = if self.ps_wave64 { "S_WQM_B64" } else { "S_WQM_B32" };
+                    self.salu(wqm, O::Exec, vec![O::Exec]);
+                } else {
+                    let cov = self.vreg(Class::S, 1);
+                    self.coverage = cov;
+                    self.salu("S_MOV_B32", O::R(cov, 0), vec![O::Exec]);
+                    self.salu("S_WQM_B32", O::Exec, vec![O::R(cov, 0)]);
+                }
             }
             if !f.inputs.is_empty() || self.ps_primitive_id {
                 self.ps_inputs()?;
@@ -5199,16 +5369,18 @@ impl<'a> Isel<'a> {
         }
         self.exec_live = true;
         self.region(&f.body)?;
-        let r = self.ret;
-        self.salu("S_OR_B32", O::Exec, vec![O::Exec, O::R(r, 0)]);
-        if f.stage == Stage::Fragment {
-            if self.needs_wqm {
-                let cov = self.coverage;
-                self.salu("S_AND_B32", O::Exec, vec![O::Exec, O::R(cov, 0)]);
-            }
-            if self.has_demote {
-                let kil = self.killed;
-                self.salu("S_AND_NOT1_B32", O::Exec, vec![O::Exec, O::R(kil, 0)]);
+        if !self.simple_ps_return {
+            let r = self.ret;
+            self.salu("S_OR_B32", O::Exec, vec![O::Exec, O::R(r, 0)]);
+            if f.stage == Stage::Fragment {
+                if self.needs_wqm {
+                    let cov = self.coverage;
+                    self.salu("S_AND_B32", O::Exec, vec![O::Exec, O::R(cov, 0)]);
+                }
+                if self.has_demote {
+                    let kil = self.killed;
+                    self.salu("S_AND_NOT1_B32", O::Exec, vec![O::Exec, O::R(kil, 0)]);
+                }
             }
         }
         // Exports: depth first, then colours / position; the last is `done`.
@@ -5225,7 +5397,10 @@ impl<'a> Isel<'a> {
                 (st, k) => return unsup(format!("{k:?} output in a {st:?} shader")),
             };
             let mut src = [None; 4];
-            if f.stage == Stage::Fragment
+            if let Some(&(rg, ba)) = self.fused_fp16_exports.get(&i) {
+                src[0] = Some(O::R(rg, 0));
+                src[1] = Some(O::R(ba, 0));
+            } else if f.stage == Stage::Fragment
                 && matches!(o.kind, OutputKind::Location(n) if n < 8 && (self.fp16_export_mask & (1u8 << (n as u8))) != 0)
             {
                 if o.ty.scalar() != atrium_gir::Scalar::F32 {

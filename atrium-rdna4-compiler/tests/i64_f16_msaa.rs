@@ -415,7 +415,7 @@ fn rdna4_i64_two_vgpr_spilling_under_low_vgpr_limit() {
     f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
 
     verify::verify(&f).unwrap();
-    let bin = compile_with(&f, &Options { max_vgprs: 8, max_sgprs: 106 })
+    let bin = compile_with(&f, &Options { max_vgprs: 8, max_sgprs: 106, ..Default::default() })
         .expect("should spill 2-VGPR I64 values cleanly under 8-VGPR cap");
     let dec = decode_all(&bin.code);
     let names: Vec<&str> = dec.iter().map(|d| d.inst).collect();

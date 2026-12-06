@@ -81,7 +81,7 @@ impl Kernel {
         }
         atrium_gir::passes::optimize(&mut g);
         atrium_gir::verify::verify(&g).map_err(|e| Error::Gir(format!("{e:?}")))?;
-        let co = atrium_rdna4_compiler::Options { max_vgprs: opts.max_vgprs.unwrap_or(256), max_sgprs: opts.max_sgprs.unwrap_or(106) };
+        let co = atrium_rdna4_compiler::Options { max_vgprs: opts.max_vgprs.unwrap_or(256), max_sgprs: opts.max_sgprs.unwrap_or(106), ..Default::default() };
         let bin = atrium_rdna4_compiler::compile_with(&g, &co).map_err(|e| Error::Compile(format!("{e:?}")))?;
         Ok(Kernel { name: g.name.clone(), bin })
     }
