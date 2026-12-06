@@ -4,8 +4,8 @@
 use atrium_gir::*;
 use atrium_rdna4_compiler::asm::Asm;
 use atrium_rdna4_compiler::{
-    compile, compile_rt_uber_kernel, link_rt_uber_gir, listing, Options, RtHitGroup, RtPipelineDesc,
-    RtSbtConfig,
+    compile, compile_rt_uber_kernel, compile_with, link_rt_uber_gir, listing, Options, RtHitGroup,
+    RtPipelineDesc, RtSbtConfig,
 };
 use atrium_rdna4_isa::decode;
 use rspirv::{
@@ -407,6 +407,30 @@ fn spv_ray_query_compiles_to_native_bvh8() {
         (field(bvh_inst, "VADDR0"), field(bvh_inst, "VADDR1"), field(bvh_inst, "VADDR2"), field(bvh_inst, "VADDR3"), field(bvh_inst, "VADDR4")),
         (v0, v0 + 2, v0 + 4, v0 + 7, v0 + 10)
     );
+
+    let bin_legacy = compile_with(
+        &gir,
+        &Options {
+            rt_fast_traversal: false,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        bin.vgprs < bin_legacy.vgprs,
+        "expected fast ray_query traversal VGPRs {} < legacy {}",
+        bin.vgprs,
+        bin_legacy.vgprs
+    );
+    assert!(
+        bin.code.len() < bin_legacy.code.len(),
+        "expected fast ray_query traversal code words {} < legacy {}",
+        bin.code.len(),
+        bin_legacy.code.len()
+    );
+    assert!(text.contains("S_SUB_CO_U32"), "expected scalar step budget S_SUB_CO_U32:\n{text}");
+    assert!(text.contains("V_AND_B32"), "expected box-slot V_AND_B32 reduction:\n{text}");
+    assert!(text.contains("S_CBRANCH_SCC1"), "expected S_CBRANCH_SCC1 cold-skip guards:\n{text}");
 }
 
 #[test]

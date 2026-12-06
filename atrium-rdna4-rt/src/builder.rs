@@ -320,7 +320,7 @@ pub fn build_blas(tris: &[TriangleInput], opts: BuildOptions) -> Result<BuiltBvh
     };
 
     // Pack into 8-wide tree starting at byte offset 128 (`ACCEL_HEADER_BYTES`).
-    let mut node_dwords: Vec<[u32; 32]> = Vec::new();
+    let mut node_dwords: Vec<[u32; 32]> = Vec::with_capacity(tris.len());
     let mut internal_count = 0u32;
     let mut leaf_count = 0u32;
 
@@ -340,7 +340,7 @@ pub fn build_blas(tris: &[TriangleInput], opts: BuildOptions) -> Result<BuiltBvh
         BinNode::Internal { .. } => collect_8_children(&bin_nodes, root_bin),
     };
 
-    let mut queue = VecDeque::new();
+    let mut queue = VecDeque::with_capacity(tris.len() / 2 + 1);
     queue.push_back(PendingBox {
         slot: 0,
         children: root_children,
@@ -348,10 +348,16 @@ pub fn build_blas(tris: &[TriangleInput], opts: BuildOptions) -> Result<BuiltBvh
         child_index: 0,
     });
 
+    let mut child_inputs = Vec::with_capacity(8);
+    let mut internal_children = Vec::with_capacity(8);
+    let mut leaf_children = Vec::with_capacity(8);
+    let mut leaf_block_map: Vec<(u8, u8)> = Vec::with_capacity(8);
+
     while let Some(pending) = queue.pop_front() {
-        let mut child_inputs = Vec::with_capacity(pending.children.len());
-        let mut internal_children = Vec::new();
-        let mut leaf_children = Vec::new();
+        child_inputs.clear();
+        internal_children.clear();
+        leaf_children.clear();
+        leaf_block_map.clear();
 
         for (c_idx, &bin_idx) in pending.children.iter().enumerate() {
             match &bin_nodes[bin_idx] {
@@ -378,16 +384,16 @@ pub fn build_blas(tris: &[TriangleInput], opts: BuildOptions) -> Result<BuiltBvh
             NodeType::BoxQuantizedBvh8,
         )?;
 
-        for (c_idx, bin_idx, _, _) in &internal_children {
+        for &(c_idx, bin_idx, _, _) in &internal_children {
             let child_slot = node_dwords.len();
             node_dwords.push([0u32; 32]);
             internal_count += 1;
-            let grand_children = collect_8_children(&bin_nodes, *bin_idx);
+            let grand_children = collect_8_children(&bin_nodes, bin_idx);
             queue.push_back(PendingBox {
                 slot: child_slot,
                 children: grand_children,
                 parent_ptr: parent_self_ptr,
-                child_index: *c_idx,
+                child_index: c_idx,
             });
         }
 
@@ -399,8 +405,7 @@ pub fn build_blas(tris: &[TriangleInput], opts: BuildOptions) -> Result<BuiltBvh
             pack_node_ptr(off, NodeType::Triangle0)?
         };
 
-        let mut leaf_block_map: Vec<(u8, u8)> = Vec::with_capacity(leaf_children.len());
-        for (c_idx, _, _, blocks) in leaf_children {
+        for (c_idx, _, _, blocks) in leaf_children.drain(..) {
             if blocks.is_empty() || blocks.len() > 15 {
                 return Err(RtError::OutOfBounds {
                     what: "leaf PrimitiveStructure block count",
@@ -1483,12 +1488,14 @@ fn finalize_built_bvh(
         leaf_node_count,
         primitive_count,
     };
-    let mut bytes = Vec::with_capacity(total_bytes);
-    bytes.extend_from_slice(&header.to_bytes());
-    for dw in node_dwords {
-        for word in dw {
-            bytes.extend_from_slice(&word.to_le_bytes());
-        }
+    let mut bytes = vec![0u8; total_bytes];
+    bytes[..ACCEL_HEADER_BYTES].copy_from_slice(&header.to_bytes());
+    for (slot_idx, dw) in node_dwords.iter().enumerate() {
+        write_node_dwords(
+            &mut bytes[ACCEL_HEADER_BYTES + slot_idx * NODE_ALIGN_BYTES
+                ..ACCEL_HEADER_BYTES + (slot_idx + 1) * NODE_ALIGN_BYTES],
+            dw,
+        );
     }
     Ok(BuiltBvh {
         bytes,

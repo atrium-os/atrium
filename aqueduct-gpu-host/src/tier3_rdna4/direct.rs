@@ -596,7 +596,8 @@ pub(crate) fn build_fast_clear_gir() -> (atrium_gir::Function, atrium_gir::Funct
     let vid = vs.new_value(Ty::I32);
     let c1 = vs.new_value(Ty::I32);
     let c2 = vs.new_value(Ty::I32);
-    let zero_f = vs.new_value(Ty::F32);
+    let c16 = vs.new_value(Ty::I32);
+    let z_clear = vs.new_value(Ty::F32);
     let one_f = vs.new_value(Ty::F32);
     let b0 = vs.new_value(Ty::I32);
     let b1 = vs.new_value(Ty::I32);
@@ -607,10 +608,12 @@ pub(crate) fn build_fast_clear_gir() -> (atrium_gir::Function, atrium_gir::Funct
     let x = vs.new_value(Ty::F32);
     let y = vs.new_value(Ty::F32);
     let pos = vs.new_value(Ty::V(Scalar::F32, 4));
+    vs.push_bytes = 20;
     vs.body.push(Node::Inst(Inst { result: Some(vid), op: Op::Builtin(Builtin::VertexIndex) }));
     vs.body.push(Node::Inst(Inst { result: Some(c1), op: Op::Const(1) }));
     vs.body.push(Node::Inst(Inst { result: Some(c2), op: Op::Const(2) }));
-    vs.body.push(Node::Inst(Inst { result: Some(zero_f), op: Op::Const(0.0f32.to_bits()) }));
+    vs.body.push(Node::Inst(Inst { result: Some(c16), op: Op::Const(16) }));
+    vs.body.push(Node::Inst(Inst { result: Some(z_clear), op: Op::Load(Space::Push, c16) }));
     vs.body.push(Node::Inst(Inst { result: Some(one_f), op: Op::Const(1.0f32.to_bits()) }));
     vs.body.push(Node::Inst(Inst { result: Some(b0), op: Op::Bin(BinOp::And, vid, c1) }));
     vs.body.push(Node::Inst(Inst { result: Some(xi), op: Op::Bin(BinOp::Shl, b0, c2) }));
@@ -620,7 +623,7 @@ pub(crate) fn build_fast_clear_gir() -> (atrium_gir::Function, atrium_gir::Funct
     vs.body.push(Node::Inst(Inst { result: Some(yi), op: Op::Bin(BinOp::Shl, b1, c1) }));
     vs.body.push(Node::Inst(Inst { result: Some(yf), op: Op::Conv(ConvOp::UToF, yi) }));
     vs.body.push(Node::Inst(Inst { result: Some(y), op: Op::Bin(BinOp::FSub, yf, one_f) }));
-    vs.body.push(Node::Inst(Inst { result: Some(pos), op: Op::Construct(vec![x, y, zero_f, one_f]) }));
+    vs.body.push(Node::Inst(Inst { result: Some(pos), op: Op::Construct(vec![x, y, z_clear, one_f]) }));
     vs.body.push(Node::Inst(Inst { result: None, op: Op::Export(vec![pos]) }));
     vs.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
 
@@ -667,11 +670,12 @@ mod hw {
         is_fast_graphics_target, map_vk_compare_op, map_vk_stencil_op, map_wire_index_type,
         pack_full_descriptor_table_with_arrays, pack_query_result_entry, pack_rt_handles,
         parse_begin_render_pass, parse_bind_color_attachments, parse_blit_regions,
-        parse_buf_img_copy_regions, refit_as_from_entry, resolve_query_results,
-        resolve_subresource_ranges, resolve_view_array_slice, validate_copy_buffer,
-        validate_copy_image_regions, validate_dispatch_base, validate_dispatch_groups,
-        validate_draw_vertex_bounds, validate_indirect_draw_params, validate_resolve_image_cmd,
-        validate_sbt_region, vk_format_to_image_kind, AccelDescSource, BlasLookupInfo,
+        parse_buf_img_copy_regions, ps_push_sgpr_offset, refit_as_from_entry,
+        resolve_query_results, resolve_subresource_ranges, resolve_view_array_slice,
+        rt_fast_traversal_enabled, validate_copy_buffer, validate_copy_image_regions,
+        validate_dispatch_base, validate_dispatch_groups, validate_draw_vertex_bounds,
+        validate_indirect_draw_params, validate_resolve_image_cmd, validate_sbt_region,
+        vk_format_to_image_kind, vs_push_sgpr_offset, AccelDescSource, BlasLookupInfo,
         BoundDescriptors, DirectImageKind, DynamicGraphicsOverrides, ImageDescSource,
         ImageLayoutInfo, PreparedRtPipeline, MAX_IMAGE_BYTES, MAX_RT_VARIANTS,
     };
@@ -719,17 +723,18 @@ mod hw {
         },
         dispatch_indirect, emit_dispatch_at, emit_dispatch_direct_only,
         graphics::{
-            draw, ColorAttachment, ColorFormat, CullMode, DepthBiasState, DepthStencilAttachment,
-            DepthStencilFormat, DepthStencilState, Draw, FrontFace, GraphicsPipelineState,
-            IndexType, PrimitiveTopology, RasterizerState, RenderPassBuilder, RenderPassDesc,
-            Scissor, Viewport, COLOR_PITCH, DB_ALIGN_BYTES, OCCLUSION_SLOT_BYTES, RING_ALIGN,
-            RING_BYTES,
+            draw, ColorAttachment, ColorFormat, CompareOp, CullMode, DepthBiasState,
+            DepthStencilAttachment, DepthStencilFormat, DepthStencilState, Draw, FrontFace,
+            GraphicsPipelineState, IndexType, PrimitiveTopology, RasterizerState,
+            RenderPassBuilder, RenderPassDesc, Scissor, Viewport, COLOR_PITCH, DB_ALIGN_BYTES,
+            OCCLUSION_SLOT_BYTES, RING_ALIGN, RING_BYTES,
         },
         Blob, Dispatch, IndirectDispatch, Scratch, MAX_SCRATCH_WAVES_PER_SE,
     };
     use atrium_rdna4_compiler::{
-        compile as compile_rdna4, compile_with_fp16 as compile_rdna4_with_fp16, vertex_fetch, Abi,
-        Binary, Options as CompilerOptions, RtSbtConfig,
+        compile as compile_rdna4, compile_with as compile_rdna4_with,
+        compile_with_fp16 as compile_rdna4_with_fp16, vertex_fetch, Abi, Binary,
+        Options as CompilerOptions, RtSbtConfig,
     };
     use atrium_rdna4_rt::ACCEL_HEADER_BYTES;
     use atrium_spv_frontend::{translate_with_options, Options as SpvOptions};
@@ -829,8 +834,27 @@ mod hw {
         })
     }
 
+    fn gfx_fast_draw_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("ATRIUM_RDNA4_GFX_FAST_DRAW")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        })
+    }
+
+    fn gfx_fast_depth_clear_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("ATRIUM_RDNA4_GFX_FAST_DEPTH_CLEAR")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        })
+    }
+
     const FAST_CLEAR_PUSH_SLOTS: usize = 256;
-    const FAST_CLEAR_PUSH_BYTES: u64 = (FAST_CLEAR_PUSH_SLOTS * 16) as u64;
+    const FAST_CLEAR_PUSH_SLOT_BYTES: usize = 32;
+    const FAST_CLEAR_PUSH_BYTES: u64 = (FAST_CLEAR_PUSH_SLOTS * FAST_CLEAR_PUSH_SLOT_BYTES) as u64;
 
     const MAX_BUFFERS: usize = 4096;
     const MAX_PIPELINES: usize = 1024;
@@ -840,15 +864,15 @@ mod hw {
     const MAX_QUERY_POOLS: usize = 1024;
     const MAX_BUFFER_BYTES: u64 = 2u64 << 30; // 2 GiB per BO
     const PAGE_SIZE: u64 = 4096;
-    const PUSH_RING_SLOTS: usize = 64;
+    const PUSH_RING_SLOTS: usize = 1024;
     const PUSH_RING_BYTES: u64 = (PUSH_RING_SLOTS * MAX_PUSH_BYTES) as u64;
     const DESC_SLOT_BYTES: usize = 16384;
-    const DESC_RING_SLOTS: usize = 64;
+    const DESC_RING_SLOTS: usize = 256;
     const DESC_RING_BYTES: u64 = (DESC_RING_SLOTS * DESC_SLOT_BYTES) as u64;
     const DESC_SLAB_RING_BYTES: u64 = 2 * 1024 * 1024;
     const DESC_SLAB_RESERVE: usize = 512 * 1024;
     const VB_TABLE_SLOT_BYTES: usize = 64;
-    const VB_TABLE_RING_SLOTS: usize = 64;
+    const VB_TABLE_RING_SLOTS: usize = 256;
     const VB_TABLE_RING_BYTES: u64 = (VB_TABLE_RING_SLOTS * VB_TABLE_SLOT_BYTES) as u64;
     const UPDATE_UPLOAD_RING_BYTES: u64 = 1024 * 1024;
     const DEFAULT_CMD_BO_BYTES: u64 = 128 * 1024;
@@ -1144,8 +1168,15 @@ mod hw {
     struct FastClearPipeline {
         _vs_bo: Option<Bo<'static>>,
         _ps_bo: Option<Bo<'static>>,
+        _ps_fp16_bo: Option<Bo<'static>>,
+        vs_abi: Abi,
         ps_abi: Abi,
         ps_wave64_safe: bool,
+        ps_fp16_va: u64,
+        ps_fp16_vgprs: u32,
+        ps_fp16_lds_bytes: u32,
+        ps_fp16_scratch: bool,
+        ps_fp16_wave64_safe: bool,
         base_state: GraphicsPipelineState,
     }
 
@@ -1423,24 +1454,29 @@ mod hw {
                 .gpu_va())
         }
 
-        fn write_fast_clear_push_slot(&mut self, clear_f32: [f32; 4]) -> Result<u64, String> {
+        fn write_fast_clear_push_slot(
+            &mut self,
+            clear_f32: [f32; 4],
+            depth_clear: f32,
+        ) -> Result<u64, String> {
             let slot = self.fast_clear_slot;
             if slot >= FAST_CLEAR_PUSH_SLOTS {
                 return Err("exceeded fast_clear_push_bo slot capacity".into());
             }
             self.fast_clear_slot = slot + 1;
             let base_va = self.ensure_fast_clear_push_bo()?;
-            let off = slot * 16;
-            let mut bytes = [0u8; 16];
+            let off = slot * FAST_CLEAR_PUSH_SLOT_BYTES;
+            let mut bytes = [0u8; FAST_CLEAR_PUSH_SLOT_BYTES];
             for (i, c) in clear_f32.iter().enumerate() {
                 bytes[i * 4..(i + 1) * 4].copy_from_slice(&c.to_le_bytes());
             }
+            bytes[16..20].copy_from_slice(&depth_clear.to_le_bytes());
             let (mapped, bo) = self
                 .fast_clear_push_bo
                 .as_mut()
                 .expect("fast_clear_push_bo initialized");
             if let Some(m) = mapped.as_mut() {
-                m.as_mut_slice()[off..off + 16].copy_from_slice(&bytes);
+                m.as_mut_slice()[off..off + FAST_CLEAR_PUSH_SLOT_BYTES].copy_from_slice(&bytes);
             } else {
                 bo.write(off as u64, &bytes)
                     .map_err(|e| format!("fast_clear_push_bo write failed: {e}"))?;
@@ -1456,18 +1492,18 @@ mod hw {
             let want_ps_wave64 = ps_wave64_enabled();
             let vs_bin = compile_rdna4(&vs_func)
                 .map_err(|e| format!("fast clear VS compile failed: {e:?}"))?;
-            let ps_bin = compile_rdna4_with_fp16(
-                &ps_func,
-                &CompilerOptions {
-                    ps_wave64: want_ps_wave64,
-                    ps_fma_mix: false,
-                    ..CompilerOptions::default()
-                },
-                0,
-            )
-            .map_err(|e| format!("fast clear PS compile failed: {e:?}"))?;
+            let ps_opts = CompilerOptions {
+                ps_wave64: want_ps_wave64,
+                ps_fma_mix: false,
+                ..CompilerOptions::default()
+            };
+            let ps_bin = compile_rdna4_with_fp16(&ps_func, &ps_opts, 0)
+                .map_err(|e| format!("fast clear PS compile failed: {e:?}"))?;
+            let ps_fp16_bin = compile_rdna4_with_fp16(&ps_func, &ps_opts, 1)
+                .map_err(|e| format!("fast clear FP16 PS compile failed: {e:?}"))?;
             let (vs_bo, vs_va) = self.alloc_exec_code(&vs_bin.code)?;
             let (ps_bo, ps_va) = self.alloc_exec_code(&ps_bin.code)?;
+            let (ps_fp16_bo, ps_fp16_va) = self.alloc_exec_code(&ps_fp16_bin.code)?;
             let base_state = GraphicsPipelineState {
                 vs_va,
                 ps_va,
@@ -1509,8 +1545,15 @@ mod hw {
             self.fast_clear_pipeline = Some(FastClearPipeline {
                 _vs_bo: vs_bo,
                 _ps_bo: ps_bo,
+                _ps_fp16_bo: ps_fp16_bo,
+                vs_abi: vs_bin.abi,
                 ps_abi: ps_bin.abi,
                 ps_wave64_safe: ps_bin.wave64_safe,
+                ps_fp16_va,
+                ps_fp16_vgprs: ps_fp16_bin.vgprs.max(1),
+                ps_fp16_lds_bytes: ps_fp16_bin.lds_bytes,
+                ps_fp16_scratch: ps_fp16_bin.scratch_dwords > 0,
+                ps_fp16_wave64_safe: ps_fp16_bin.wave64_safe,
                 base_state,
             });
             Ok(())
@@ -3292,6 +3335,15 @@ mod hw {
         present_hook: Mutex<Option<DirectPresentHook>>,
     }
 
+    struct CachedDrawPipeline {
+        pipeline_id: ResourceId,
+        vs_push_sgpr_offset: Option<u32>,
+        ps_push_sgpr_offset: Option<u32>,
+        vs_base_vertex_sgpr_offset: Option<u8>,
+        last_base_vertex: u32,
+        vb_bindings: Vec<u32>,
+    }
+
     struct ActiveRenderPass {
         color_ids: Vec<ResourceId>,
         depth_id: Option<ResourceId>,
@@ -3310,6 +3362,9 @@ mod hw {
         scissor: Scissor,
         dyn_state: DynamicGraphicsOverrides,
         dirty_pipeline: bool,
+        desc_dirty: bool,
+        vb_dirty: bool,
+        cached_draw: Option<CachedDrawPipeline>,
         pending_queries: PendingQueryWrites,
         leading_timestamps: Vec<(u64, ResourceId, u32)>,
         pass_began: bool,
@@ -3534,7 +3589,6 @@ mod hw {
             if !gfx_fast_clear_enabled()
                 || rp.preserve
                 || rp.color_ids.len() != 1
-                || rp.depth_id.is_some()
                 || rp.multiview
                 || rp.sample_count > 1
                 || st.fast_clear_slot >= FAST_CLEAR_PUSH_SLOTS
@@ -3548,7 +3602,7 @@ mod hw {
             if t.samples != 1 || t.width != rp.width || t.height != rp.height {
                 return false;
             }
-            matches!(
+            let color_ok = matches!(
                 t.kind,
                 DirectImageKind::Color {
                     cb_format: ColorFormat::Rgba8Unorm
@@ -3557,7 +3611,35 @@ mod hw {
                         | ColorFormat::Rgba32F,
                     ..
                 }
-            )
+            );
+            if !color_ok {
+                return false;
+            }
+            if let Some(did) = rp.depth_id {
+                if !gfx_fast_depth_clear_enabled()
+                    || !rp.depth_clear.is_finite()
+                    || !(0.0..=1.0).contains(&rp.depth_clear)
+                {
+                    return false;
+                }
+                let Some(dt) = st.targets.get(&did) else {
+                    return false;
+                };
+                if dt.samples != 1 || dt.width != rp.width || dt.height != rp.height {
+                    return false;
+                }
+                if !matches!(
+                    dt.kind,
+                    DirectImageKind::DepthStencil {
+                        db_format: DepthStencilFormat::D32Sfloat | DepthStencilFormat::D16Unorm,
+                        has_stencil: false,
+                        ..
+                    }
+                ) {
+                    return false;
+                }
+            }
+            true
         }
 
         fn apply_rp_pre_clears(
@@ -3879,17 +3961,49 @@ mod hw {
                     .map_err(|e| format!("begin_render_pass failed: {e}"))?;
                 if rp.pending_fast_clear {
                     rp.pending_fast_clear = false;
-                    let clear_push_va = st.write_fast_clear_push_slot(rp.clear_f32)?;
+                    let clear_push_va =
+                        st.write_fast_clear_push_slot(rp.clear_f32, rp.depth_clear)?;
+                    let use_fp16_clear = rp.color_ids.first().is_some_and(|cid| {
+                        st.targets.get(cid).is_some_and(|t| {
+                            matches!(
+                                t.kind,
+                                DirectImageKind::Color { cb_format, .. }
+                                    if cb_format.prefers_fp16_export()
+                            )
+                        })
+                    });
                     st.ensure_fast_clear_pipeline()?;
-                    let (mut clear_state, ps_abi, ps_wave64_safe) = {
+                    let (mut clear_state, vs_abi, ps_abi, ps_wave64_safe) = {
                         let fc = st
                             .fast_clear_pipeline
                             .as_ref()
                             .expect("fast_clear_pipeline initialized");
-                        (fc.base_state.clone(), fc.ps_abi.clone(), fc.ps_wave64_safe)
+                        let mut state = fc.base_state.clone();
+                        let safe = if use_fp16_clear {
+                            state.ps_va = fc.ps_fp16_va;
+                            state.ps_vgprs = fc.ps_fp16_vgprs;
+                            state.ps_lds_bytes = fc.ps_fp16_lds_bytes;
+                            state.ps_scratch = fc.ps_fp16_scratch;
+                            state.ps_fp16_export_mask = 1;
+                            fc.ps_fp16_wave64_safe
+                        } else {
+                            fc.ps_wave64_safe
+                        };
+                        (state, fc.vs_abi.clone(), fc.ps_abi.clone(), safe)
                     };
                     clear_state.ps_wave32 = !(ps_wave64_enabled() && ps_wave64_safe);
                     clear_state.ps_sched_tune = ps_sched_tune_enabled();
+                    clear_state.vs_user_sgprs = build_vs_user_sgprs(
+                        &vs_abi,
+                        rings_va,
+                        0,
+                        0,
+                        rp.view_index,
+                        &HashMap::new(),
+                        None,
+                        Some(clear_push_va),
+                        None,
+                    )?;
                     clear_state.ps_user_sgprs = build_ps_user_sgprs(
                         &ps_abi,
                         rp.view_index,
@@ -3897,6 +4011,11 @@ mod hw {
                         None,
                         Some(clear_push_va),
                     )?;
+                    if rp.depth_id.is_some() {
+                        clear_state.depth_stencil.depth_test_enable = true;
+                        clear_state.depth_stencil.depth_write_enable = true;
+                        clear_state.depth_stencil.depth_compare_op = CompareOp::Always;
+                    }
                     builder
                         .set_viewport_scissor(
                             Viewport::full(rp.width, rp.height),
@@ -3915,6 +4034,7 @@ mod hw {
                     .map_err(|e| format!("set_viewport_scissor failed: {e}"))?;
                 rp.pass_began = true;
                 rp.dirty_pipeline = true;
+                rp.cached_draw = None;
             }
             Ok(rp.rp_builder.as_mut().expect("rp_builder initialized"))
         }
@@ -3937,6 +4057,9 @@ mod hw {
                 rp.pass_began = false;
                 rp.pending_fast_clear = false;
                 rp.dirty_pipeline = true;
+                rp.desc_dirty = true;
+                rp.vb_dirty = true;
+                rp.cached_draw = None;
                 rp.preserve = true;
                 let pq = std::mem::take(&mut rp.pending_queries);
                 Ok(Some((builder, pq)))
@@ -3980,8 +4103,87 @@ mod hw {
             comp_blob: &mut Blob,
             comp_has_work: &mut bool,
             pending_compute: &mut PendingQueryWrites,
-        ) -> Result<Option<u8>, String> {
+        ) -> Result<(), String> {
             let gid = bound_graphics.ok_or("Draw without bound graphics pipeline")?;
+            if gfx_fast_draw_enabled()
+                && !rp.dirty_pipeline
+                && !rp.desc_dirty
+                && !rp.vb_dirty
+                && rp.pass_began
+                && rp.rp_builder.is_some()
+            {
+                let cached_hit = rp
+                    .cached_draw
+                    .as_ref()
+                    .filter(|c| c.pipeline_id == gid)
+                    .map(|c| {
+                        (
+                            c.vs_push_sgpr_offset,
+                            c.ps_push_sgpr_offset,
+                            c.vs_base_vertex_sgpr_offset,
+                            c.last_base_vertex,
+                        )
+                    });
+                if let Some((vs_push_off, ps_push_off, base_off_opt, last_bv)) = cached_hit {
+                    if let Some((vtx_count, inst_count, indexed, vertex_offset)) = draw_bounds {
+                        let p = st
+                            .graphics_pipelines
+                            .get(&gid)
+                            .ok_or("bound graphics pipeline disappeared")?;
+                        let cached_ref = rp.cached_draw.as_ref().expect("checked cached_draw");
+                        validate_draw_vertex_bounds(
+                            &p.vertex_attrs,
+                            &cached_ref.vb_bindings,
+                            bound_vbs,
+                            base_vertex,
+                            vtx_count,
+                            base_instance,
+                            inst_count,
+                            indexed,
+                            vertex_offset,
+                        )?;
+                    }
+                    let need_push = vs_push_off.is_some() || ps_push_off.is_some();
+                    let can_emit_push_in_place =
+                        !need_push || (!*push_dirty && last_push_va.is_some()) || *push_slot < PUSH_RING_SLOTS;
+                    if can_emit_push_in_place {
+                        let new_push_va = if need_push && (*push_dirty || last_push_va.is_none()) {
+                            let va = st.write_push_slot(*push_slot, push_data)?;
+                            *push_slot += 1;
+                            *push_dirty = false;
+                            *last_push_va = Some(va);
+                            Some(va)
+                        } else {
+                            None
+                        };
+                        let builder = rp.rp_builder.as_mut().expect("rp_builder active");
+                        if let Some(va) = new_push_va {
+                            let pair = [va as u32, (va >> 32) as u32];
+                            if let Some(off) = vs_push_off {
+                                builder
+                                    .set_vs_user_sgprs(off, &pair)
+                                    .map_err(|e| format!("fast set_vs_user_sgprs(push) failed: {e}"))?;
+                            }
+                            if let Some(off) = ps_push_off {
+                                builder
+                                    .set_ps_user_sgprs(off, &pair)
+                                    .map_err(|e| format!("fast set_ps_user_sgprs(push) failed: {e}"))?;
+                            }
+                        }
+                        if let Some(base_off) = base_off_opt {
+                            if base_vertex != last_bv {
+                                builder
+                                    .set_vs_user_sgprs(u32::from(base_off), &[base_vertex])
+                                    .map_err(|e| format!("fast set_vs_user_sgprs(base_vertex) failed: {e}"))?;
+                                if let Some(ref mut c) = rp.cached_draw {
+                                    c.last_base_vertex = base_vertex;
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+            }
             let (vs_abi, ps_abi, fs_f32_output_mask, mut gfx_state, vertex_attrs) = {
                 let p = st
                     .graphics_pipelines
@@ -4164,7 +4366,7 @@ mod hw {
                 Some(va)
             } else {
                 let mut vas = Vec::with_capacity(vb_bindings.len());
-                for b in vb_bindings {
+                for &b in &vb_bindings {
                     let (va, _) = bound_vbs
                         .get(&b)
                         .copied()
@@ -4214,6 +4416,14 @@ mod hw {
             gfx_state.vs_user_sgprs = vs_sgprs;
             gfx_state.ps_user_sgprs = ps_sgprs;
             let base_vtx_off = gfx_state.vs_base_vertex_sgpr_offset;
+            let cached_draw = CachedDrawPipeline {
+                pipeline_id: gid,
+                vs_push_sgpr_offset: vs_push_sgpr_offset(&vs_abi),
+                ps_push_sgpr_offset: ps_push_sgpr_offset(&ps_abi),
+                vs_base_vertex_sgpr_offset: base_vtx_off,
+                last_base_vertex: base_vertex,
+                vb_bindings,
+            };
 
             let builder = Self::ensure_rp_builder_ready(
                 st,
@@ -4226,7 +4436,10 @@ mod hw {
                 .set_pipeline(&gfx_state)
                 .map_err(|e| format!("set_pipeline failed: {e}"))?;
             rp.dirty_pipeline = false;
-            Ok(base_vtx_off)
+            rp.desc_dirty = false;
+            rp.vb_dirty = false;
+            rp.cached_draw = Some(cached_draw);
+            Ok(())
         }
 
         fn execute_wave_a_frame(&self, st: &mut DirectState, commands: &[u8]) -> Result<(), String> {
@@ -4408,6 +4621,9 @@ mod hw {
                         }
                         desc_dirty = true;
                         last_compute_desc_table = None;
+                        if let Some(ref mut rp) = active_rp {
+                            rp.desc_dirty = true;
+                        }
                     }
                     FrameOp::BindDescriptorArray => {
                         let cmd = BindDescriptorArrayCmd::from_bytes(body)
@@ -4421,6 +4637,9 @@ mod hw {
                         )?;
                         desc_dirty = true;
                         last_compute_desc_table = None;
+                        if let Some(ref mut rp) = active_rp {
+                            rp.desc_dirty = true;
+                        }
                     }
                     FrameOp::PushConstants => {
                         let (offset, payload) = parse_push_constants(body)?;
@@ -4493,6 +4712,9 @@ mod hw {
                                 ..DynamicGraphicsOverrides::default()
                             },
                             dirty_pipeline: true,
+                            desc_dirty: true,
+                            vb_dirty: true,
+                            cached_draw: None,
                             pending_queries: PendingQueryWrites::default(),
                             leading_timestamps: std::mem::take(&mut deferred_ts),
                             pass_began: false,
@@ -4579,6 +4801,9 @@ mod hw {
                         let offset = u64::from(off_lo) | (u64::from(off_hi) << 32);
                         let (va, rem) = st.resolve_buffer_va(buf_id, offset)?;
                         bound_vbs.insert(binding, (va, rem));
+                        if let Some(ref mut rp) = active_rp {
+                            rp.vb_dirty = true;
+                        }
                     }
                     FrameOp::BindIndexBuf => {
                         let cmd = BindIndexBufCmd::from_bytes(body).map_err(|e| e.to_string())?;
@@ -4989,7 +5214,7 @@ mod hw {
                         let rp = active_rp
                             .as_mut()
                             .ok_or("DrawIndexed outside active render pass")?;
-                        let off = Self::prepare_draw_pipeline(
+                        Self::prepare_draw_pipeline(
                             st,
                             rp,
                             bound_graphics,
@@ -5010,14 +5235,6 @@ mod hw {
                             &mut pending_compute_queries,
                         )?;
                         let builder = rp.rp_builder.as_mut().expect("rp_builder active");
-                        if let Some(base_off) = off {
-                            builder
-                                .set_vs_user_sgprs(
-                                    u32::from(base_off),
-                                    &[cmd.vertex_offset as u32, cmd.first_instance],
-                                )
-                                .map_err(|e| format!("set_vs_user_sgprs failed: {e}"))?;
-                        }
                         builder
                             .draw_indexed(
                                 slice_va,
@@ -7585,7 +7802,11 @@ mod hw {
                 spec_key.extend_from_slice(&k.to_le_bytes());
                 spec_key.extend_from_slice(&v.to_le_bytes());
             }
-            let key = isa_cache::compute_cache_key(b"compute-v1", &[spirv, &spec_key]);
+            let want_fast_rt = rt_fast_traversal_enabled();
+            let key = isa_cache::compute_cache_key(
+                b"compute-v2",
+                &[spirv, &spec_key, &[u8::from(want_fast_rt)]],
+            );
             let bin: Binary = if let Some(hit) = isa_cache::lookup(&key) {
                 hit.binary
             } else {
@@ -7596,8 +7817,14 @@ mod hw {
                         func.stage
                     ));
                 }
-                let bin = compile_rdna4(&func)
-                    .map_err(|e| format!("RDNA4 compute compiler error: {e:?}"))?;
+                let bin = compile_rdna4_with(
+                    &func,
+                    &CompilerOptions {
+                        rt_fast_traversal: want_fast_rt,
+                        ..CompilerOptions::default()
+                    },
+                )
+                .map_err(|e| format!("RDNA4 compute compiler error: {e:?}"))?;
                 isa_cache::store(key, &bin, 0, 0, false);
                 bin
             };
@@ -11064,30 +11291,122 @@ mod tests {
     #[test]
     fn fast_clear_gir_verifies_and_compiles_cleanly() {
         let (vs_func, ps_func) = build_fast_clear_gir();
+        assert_eq!(vs_func.push_bytes, 20);
         atrium_gir::verify::verify(&vs_func).expect("fast clear VS GIR verify");
         atrium_gir::verify::verify(&ps_func).expect("fast clear PS GIR verify");
 
         let vs_bin = atrium_rdna4_compiler::compile(&vs_func).expect("fast clear VS compile");
         assert_eq!(vs_bin.abi.vs_params, 0);
+        assert!(vs_bin.abi.push, "expected fast clear VS to use push constants");
         assert_eq!(vs_bin.exports, vec![(12, 0xf)]);
         let vs_dis = atrium_rdna4_compiler::listing(&vs_bin.code);
         assert!(!vs_dis.contains('<'), "undecodable VS words:\n{vs_dis}");
+        assert!(vs_dis.contains("S_LOAD_B32"), "expected S_LOAD_B32 for depth clear:\n{vs_dis}");
 
-        let ps_bin = atrium_rdna4_compiler::compile_with_fp16(
-            &ps_func,
-            &atrium_rdna4_compiler::Options {
-                ps_wave64: true,
-                ..Default::default()
-            },
-            0,
-        )
-        .expect("fast clear PS compile");
-        assert!(ps_bin.wave64_safe, "expected fast clear PS to be wave64_safe");
-        assert!(ps_bin.abi.push, "expected fast clear PS to use push constants");
-        assert_eq!(ps_bin.exports, vec![(0, 0xf)]);
-        let ps_dis = atrium_rdna4_compiler::listing(&ps_bin.code);
-        assert!(!ps_dis.contains('<'), "undecodable PS words:\n{ps_dis}");
-        assert!(ps_dis.contains("S_LOAD_B128"), "expected S_LOAD_B128:\n{ps_dis}");
-        assert!(ps_dis.contains("EXPORT"), "missing EXPORT:\n{ps_dis}");
+        for fp16_mask in [0u8, 1u8] {
+            let ps_bin = atrium_rdna4_compiler::compile_with_fp16(
+                &ps_func,
+                &atrium_rdna4_compiler::Options {
+                    ps_wave64: true,
+                    ..Default::default()
+                },
+                fp16_mask,
+            )
+            .expect("fast clear PS compile");
+            assert!(ps_bin.wave64_safe, "expected fast clear PS (fp16={fp16_mask}) to be wave64_safe");
+            assert!(ps_bin.abi.push, "expected fast clear PS to use push constants");
+            let exp_en = if fp16_mask == 0 { 0xf } else { 0x3 };
+            assert_eq!(ps_bin.exports, vec![(0, exp_en)]);
+            let ps_dis = atrium_rdna4_compiler::listing(&ps_bin.code);
+            assert!(!ps_dis.contains('<'), "undecodable PS words:\n{ps_dis}");
+            assert!(ps_dis.contains("S_LOAD_B128"), "expected S_LOAD_B128:\n{ps_dis}");
+            assert!(ps_dis.contains("EXPORT"), "missing EXPORT:\n{ps_dis}");
+        }
+    }
+
+    #[test]
+    fn push_sgpr_offset_matches_build_user_sgprs() {
+        use super::super::direct_wave_a::{
+            build_ps_user_sgprs, build_vs_user_sgprs, ps_push_sgpr_offset, vs_push_sgpr_offset,
+        };
+        use atrium_rdna4_compiler::Abi;
+        use std::collections::HashMap;
+
+        let push_va = 0xdead_beef_cafe_1234u64;
+        for &desc_table in &[false, true] {
+            for &draw_idx in &[false, true] {
+                for &view_idx in &[false, true] {
+                    for &n_bufs in &[0usize, 1, 2] {
+                        if desc_table && n_bufs > 0 {
+                            continue;
+                        }
+                        let bufs: Vec<(u32, u32)> = (0..n_bufs).map(|i| (0, i as u32)).collect();
+                        let mut buf_map = HashMap::new();
+                        for (i, k) in bufs.iter().enumerate() {
+                            buf_map.insert(*k, 0x1000_0000u64 + (i as u64) * 0x100);
+                        }
+                        let vs_abi = Abi::from_parts(
+                            atrium_gir::Stage::Vertex,
+                            bufs.clone(),
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            true,
+                            false,
+                            draw_idx,
+                            view_idx,
+                            desc_table,
+                            2,
+                            false,
+                            Vec::new(),
+                        );
+                        let vs_sgprs = build_vs_user_sgprs(
+                            &vs_abi,
+                            0x2000_0000,
+                            0,
+                            0,
+                            0,
+                            &buf_map,
+                            desc_table.then_some(0x3000_0000),
+                            Some(push_va),
+                            None,
+                        )
+                        .unwrap();
+                        let off = vs_push_sgpr_offset(&vs_abi).unwrap() as usize;
+                        assert_eq!(vs_sgprs[off], push_va as u32);
+                        assert_eq!(vs_sgprs[off + 1], (push_va >> 32) as u32);
+
+                        let ps_abi = Abi::from_parts(
+                            atrium_gir::Stage::Fragment,
+                            bufs,
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            true,
+                            false,
+                            false,
+                            view_idx,
+                            desc_table,
+                            0,
+                            false,
+                            Vec::new(),
+                        );
+                        let ps_sgprs = build_ps_user_sgprs(
+                            &ps_abi,
+                            0,
+                            &buf_map,
+                            desc_table.then_some(0x4000_0000),
+                            Some(push_va),
+                        )
+                        .unwrap();
+                        let poff = ps_push_sgpr_offset(&ps_abi).unwrap() as usize;
+                        assert_eq!(ps_sgprs[poff], push_va as u32);
+                        assert_eq!(ps_sgprs[poff + 1], (push_va >> 32) as u32);
+                    }
+                }
+            }
+        }
     }
 }

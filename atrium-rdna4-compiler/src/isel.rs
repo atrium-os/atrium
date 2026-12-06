@@ -124,6 +124,8 @@ pub(crate) struct Isel<'a> {
     fused_ps_loads: HashSet<ValueId>,
     /// Packed `(rg, ba)` VGPR pairs written during `ps_inputs` for each fused output index.
     fused_fp16_exports: HashMap<usize, (VR, VR)>,
+    /// Enable low-VGPR, coalesced-push `ray_query_proceed` traversal codegen.
+    pub(crate) rt_fast_traversal: bool,
 }
 
 /// True when `f` is a straight-line fragment shader with no control flow,
@@ -517,6 +519,7 @@ impl<'a> Isel<'a> {
             fused_ps_outputs,
             fused_ps_loads,
             fused_fp16_exports: HashMap::new(),
+            rt_fast_traversal: true,
             addr_only,
             builtin_comps,
             f,

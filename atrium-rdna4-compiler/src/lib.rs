@@ -474,11 +474,20 @@ pub struct Options {
     /// When `true` alongside FP16 MRT exports, fuse smooth varying interpolation +
     /// F16 packing directly into `V_FMA_MIXLO_F16` / `V_FMA_MIXHI_F16` with DPP16 `P20`.
     pub ps_fma_mix: bool,
+    /// When `true`, emit the low-VGPR, coalesced-push, scalar-budget hardware BVH8
+    /// `ray_query_proceed` traversal loop (`ATRIUM_RDNA4_RT_FAST_TRAVERSAL`).
+    pub rt_fast_traversal: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { max_vgprs: 256, max_sgprs: 106, ps_wave64: false, ps_fma_mix: false }
+        Options {
+            max_vgprs: 256,
+            max_sgprs: 106,
+            ps_wave64: false,
+            ps_fma_mix: false,
+            rt_fast_traversal: true,
+        }
     }
 }
 
@@ -564,6 +573,7 @@ pub fn compile_with_abi_fp16(
     let u = atrium_gir::passes::uniformity::analyse(f);
     let ps_wave64 = f.stage == Stage::Fragment && o.ps_wave64 && isel::fragment_is_straight_line_pure(f);
     let mut is = isel::Isel::new_with_options(f, &u, &abi, fp16_export_mask, ps_wave64, o.ps_fma_mix);
+    is.rt_fast_traversal = o.rt_fast_traversal;
     is.run()?;
     let total_lds = is.lds_bytes.max(f.workgroup_bytes);
     if total_lds > 64 * 1024 {

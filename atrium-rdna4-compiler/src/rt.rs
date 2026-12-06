@@ -41,32 +41,56 @@ const RAY_FLAG_SKIP_CLOSEST_HIT_SHADER: u32 = 8;
 /// Maximum inline recursion depth when `ClosestHit` issues nested `TraceRay` (e.g., shadow rays).
 const MAX_RT_INLINE_DEPTH: usize = 2;
 
+/// VGPR base + dword component offset within an allocation (`O::R(vr, off)`).
+#[derive(Clone, Copy)]
+pub(crate) struct VSlot {
+    pub(crate) vr: VR,
+    pub(crate) off: u8,
+}
+
+impl VSlot {
+    #[inline]
+    fn o(self) -> O {
+        O::R(self.vr, self.off)
+    }
+
+    #[inline]
+    fn at(self, comp: u8) -> O {
+        O::R(self.vr, self.off + comp)
+    }
+}
+
 /// Per-`RayQuery` slot VGPR state held across `Initialize`, `Proceed`, and `Get`.
 #[derive(Clone)]
 pub(crate) struct RayQueryRegs {
-    /// Per-lane 64-bit active BVH base address shifted right by 3 bits (`va >> 3`, `Class::V, 2`).
-    cur_bvh_base: VR,
+    /// When `Some`, packed 11-VGPR contiguous `IMAGE_BVH8_INTERSECT_RAY` `VADDR` block
+    /// holding `[cur_bvh_base(2), t_max, cull_mask, cur_orig(3), cur_dir(3), node_ptr]`.
+    bvh_vaddr: Option<VR>,
+    /// Per-lane 64-bit active BVH base address shifted right by 3 bits (`va >> 3`, 2 VGPRs).
+    cur_bvh_base: VSlot,
     /// Per-lane 64-bit TLAS base VA saved on `RayQueryInitialize` (`Class::V, 2`).
     tlas_va: VR,
     /// Current 32-bit BVH8 node pointer.
-    node_ptr: VR,
+    node_ptr: VSlot,
     /// Per-lane LDS traversal stack byte base (`tid * BVH_STACK_STRIDE_BYTES + slot_lds_base`).
     stack_base_v: VR,
-    /// Per-lane LDS traversal stack depth (`0..32`).
+    /// When `Some`, direct byte-pointer end bound (`stack_base_v + BVH_STACK_STRIDE_BYTES`).
+    stack_limit_v: Option<VR>,
+    /// Per-lane LDS traversal stack depth (`0..32`) or direct LDS byte pointer when `stack_limit_v.is_some()`.
     stack_sp: VR,
-    /// Saved TLAS stack depth when descending into a BLAS instance.
+    /// Saved TLAS stack depth / byte pointer when descending into a BLAS instance.
     tlas_sp: VR,
     /// Non-zero while traversing inside a BLAS instance.
     in_blas: VR,
     /// `ray_flags` (`u32`) and `cull_mask` (`u32`).
     flags: VR,
-    cull_mask: VR,
+    cull_mask: VSlot,
     t_min: VR,
-    t_max: VR,
+    t_max: VSlot,
     world_orig: [VR; 3],
     world_dir: [VR; 3],
-    cur_orig: [VR; 3],
-    cur_dir: [VR; 3],
+    cur_orig: [VSlot; 3],
+    cur_dir: [VSlot; 3],
     /// Temporary active instance metadata during BLAS traversal.
     cur_inst_id: VR,
     cur_inst_custom: VR,
@@ -98,25 +122,59 @@ pub(crate) struct RayQueryRegs {
 
 impl<'a> Isel<'a> {
     fn alloc_rq_regs(&mut self) -> RayQueryRegs {
-        let cur_bvh_base = self.vreg(Class::V, 2);
         let tlas_va = self.vreg(Class::V, 2);
+        let (bvh_vaddr, cur_bvh_base, t_max, cull_mask, cur_orig, cur_dir, node_ptr, stack_limit_v) =
+            if self.rt_fast_traversal {
+                let bv = self.vreg(Class::V, 11);
+                let vs = |off| VSlot { vr: bv, off };
+                (
+                    Some(bv),
+                    vs(0),
+                    vs(2),
+                    vs(3),
+                    [vs(4), vs(5), vs(6)],
+                    [vs(7), vs(8), vs(9)],
+                    vs(10),
+                    Some(self.vreg(Class::V, 1)),
+                )
+            } else {
+                let s1 = |me: &mut Self| VSlot {
+                    vr: me.vreg(Class::V, 1),
+                    off: 0,
+                };
+                (
+                    None,
+                    VSlot {
+                        vr: self.vreg(Class::V, 2),
+                        off: 0,
+                    },
+                    s1(self),
+                    s1(self),
+                    [s1(self), s1(self), s1(self)],
+                    [s1(self), s1(self), s1(self)],
+                    s1(self),
+                    None,
+                )
+            };
         let mut reg1 = || self.vreg(Class::V, 1);
         RayQueryRegs {
+            bvh_vaddr,
             cur_bvh_base,
             tlas_va,
-            node_ptr: reg1(),
+            node_ptr,
             stack_base_v: reg1(),
+            stack_limit_v,
             stack_sp: reg1(),
             tlas_sp: reg1(),
             in_blas: reg1(),
             flags: reg1(),
-            cull_mask: reg1(),
+            cull_mask,
             t_min: reg1(),
-            t_max: reg1(),
+            t_max,
             world_orig: [reg1(), reg1(), reg1()],
             world_dir: [reg1(), reg1(), reg1()],
-            cur_orig: [reg1(), reg1(), reg1()],
-            cur_dir: [reg1(), reg1(), reg1()],
+            cur_orig,
+            cur_dir,
             cur_inst_id: reg1(),
             cur_inst_custom: reg1(),
             cur_sbt_off: reg1(),
@@ -148,6 +206,10 @@ impl<'a> Isel<'a> {
         self.valu("V_MOV_B32", O::R(dst, 0), vec![src], 0);
     }
 
+    fn copy_slot(&mut self, dst: VSlot, src: O) {
+        self.valu("V_MOV_B32", dst.o(), vec![src], 0);
+    }
+
     fn zero_rq_regs(&mut self, rq: &RayQueryRegs) {
         let zeros = [
             rq.stack_base_v,
@@ -155,9 +217,7 @@ impl<'a> Isel<'a> {
             rq.tlas_sp,
             rq.in_blas,
             rq.flags,
-            rq.cull_mask,
             rq.t_min,
-            rq.t_max,
             rq.cur_inst_id,
             rq.cur_inst_custom,
             rq.cur_sbt_off,
@@ -186,15 +246,20 @@ impl<'a> Isel<'a> {
         for v in zeros {
             self.copy_vr(v, O::Imm(0));
         }
-        self.copy_vr(rq.node_ptr, O::Imm(INVALID_NODE));
+        if let Some(lim) = rq.stack_limit_v {
+            self.copy_vr(lim, O::Imm(0));
+        }
+        self.copy_slot(rq.cull_mask, O::Imm(0));
+        self.copy_slot(rq.t_max, O::Imm(0));
+        self.copy_slot(rq.node_ptr, O::Imm(INVALID_NODE));
         for k in 0..3 {
             self.copy_vr(rq.world_orig[k], O::Imm(0));
             self.copy_vr(rq.world_dir[k], O::Imm(0));
-            self.copy_vr(rq.cur_orig[k], O::Imm(0));
-            self.copy_vr(rq.cur_dir[k], O::Imm(0));
+            self.copy_slot(rq.cur_orig[k], O::Imm(0));
+            self.copy_slot(rq.cur_dir[k], O::Imm(0));
         }
         for c in 0..2u8 {
-            self.valu("V_MOV_B32", O::R(rq.cur_bvh_base, c), vec![O::Imm(0)], 0);
+            self.valu("V_MOV_B32", rq.cur_bvh_base.at(c), vec![O::Imm(0)], 0);
             self.valu("V_MOV_B32", O::R(rq.tlas_va, c), vec![O::Imm(0)], 0);
         }
     }
@@ -217,7 +282,7 @@ impl<'a> Isel<'a> {
     }
 
     /// Store `(va_s >> 3)` into a 2-VGPR `cur_bvh_base`.
-    fn set_bvh_base_from_sgpr(&mut self, dst: VR, va_s: VR) {
+    fn set_bvh_base_from_sgpr(&mut self, dst: VSlot, va_s: VR) {
         let lo_s = O::R(self.vreg(Class::S, 1), 0);
         let hi_s = O::R(self.vreg(Class::S, 1), 0);
         let hi_sh = O::R(self.vreg(Class::S, 1), 0);
@@ -225,22 +290,57 @@ impl<'a> Isel<'a> {
         self.salu("S_LSHL_B32", hi_sh, vec![O::R(va_s, 1), O::Imm(29)]);
         self.salu("S_OR_B32", lo_s, vec![lo_s, hi_sh]);
         self.salu("S_LSHR_B32", hi_s, vec![O::R(va_s, 1), O::Imm(3)]);
-        self.valu("V_MOV_B32", O::R(dst, 0), vec![lo_s], 0);
-        self.valu("V_MOV_B32", O::R(dst, 1), vec![hi_s], 0);
+        self.valu("V_MOV_B32", dst.at(0), vec![lo_s], 0);
+        self.valu("V_MOV_B32", dst.at(1), vec![hi_s], 0);
     }
 
     /// Store `(va_v >> 3)` into a 2-VGPR `cur_bvh_base`.
-    fn set_bvh_base_from_vgpr(&mut self, dst: VR, va_v: VR) {
+    fn set_bvh_base_from_vgpr(&mut self, dst: VSlot, va_v: VR) {
         let lo_v = O::R(self.vreg(Class::V, 1), 0);
         let hi_sh = O::R(self.vreg(Class::V, 1), 0);
         self.valu("V_LSHRREV_B32", lo_v, vec![O::Imm(3), O::R(va_v, 0)], 0);
         self.valu("V_LSHLREV_B32", hi_sh, vec![O::Imm(29), O::R(va_v, 1)], 0);
-        self.valu("V_OR_B32", O::R(dst, 0), vec![lo_v, hi_sh], 0);
-        self.valu("V_LSHRREV_B32", O::R(dst, 1), vec![O::Imm(3), O::R(va_v, 1)], 0);
+        self.valu("V_OR_B32", dst.at(0), vec![lo_v, hi_sh], 0);
+        self.valu("V_LSHRREV_B32", dst.at(1), vec![O::Imm(3), O::R(va_v, 1)], 0);
     }
 
-    /// Push one BVH node pointer onto the bounded per-lane LDS stack (`stack_sp < 32`).
-    fn push_bvh_stack(&mut self, rq: &RayQueryRegs, node_v: O) {
+    /// Push one BVH node pointer onto the bounded per-lane LDS stack.
+    fn push_bvh_stack_ex(&mut self, rq: &RayQueryRegs, node_v: O, check_not_inv: bool) {
+        if let Some(limit_v) = rq.stack_limit_v {
+            let has_room = O::R(self.vreg(Class::S, 1), 0);
+            self.valu(
+                "V_CMP_LT_U32",
+                has_room,
+                vec![O::R(rq.stack_sp, 0), O::R(limit_v, 0)],
+                0,
+            );
+            let do_push = if check_not_inv {
+                let not_inv = O::R(self.vreg(Class::S, 1), 0);
+                let combined = O::R(self.vreg(Class::S, 1), 0);
+                self.valu("V_CMP_NE_U32", not_inv, vec![node_v, O::Imm(INVALID_NODE)], 0);
+                self.salu("S_AND_B32", combined, vec![not_inv, has_room]);
+                combined
+            } else {
+                has_room
+            };
+            let save = O::R(self.vreg(Class::S, 1), 0);
+            let l_skip = self.label();
+            self.sopc("S_CMP_EQ_U32", [do_push, O::Imm(0)]);
+            self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: l_skip });
+            self.salu("S_AND_SAVEEXEC_B32", save, vec![do_push]);
+            self.mi.push(MI::Ds {
+                name: "DS_STORE_B32",
+                vdst: None,
+                addr: O::R(rq.stack_sp, 0),
+                data: Some(node_v),
+                data1: None,
+                off: 0,
+            });
+            self.valu("V_ADD_NC_U32", O::R(rq.stack_sp, 0), vec![O::R(rq.stack_sp, 0), O::Imm(4)], 0);
+            self.salu("S_MOV_B32", O::Exec, vec![save]);
+            self.mi.push(MI::Label(l_skip));
+            return;
+        }
         let not_inv = O::R(self.vreg(Class::S, 1), 0);
         let has_room = O::R(self.vreg(Class::S, 1), 0);
         let do_push = O::R(self.vreg(Class::S, 1), 0);
@@ -269,32 +369,49 @@ impl<'a> Isel<'a> {
     }
 
     /// Pop one BVH node pointer from the bounded per-lane LDS stack, returning `INVALID_NODE`
-    /// when `stack_sp <= (in_blas != 0 ? tlas_sp : 0)`.
-    fn pop_bvh_stack(&mut self, rq: &RayQueryRegs, dst_node_ptr: VR) {
+    /// when `stack_sp <= (in_blas != 0 ? tlas_sp : floor)`.
+    fn pop_bvh_stack(&mut self, rq: &RayQueryRegs, dst_node_ptr: VSlot) {
         let in_b = O::R(self.vreg(Class::S, 1), 0);
         let min_sp = O::R(self.vreg(Class::V, 1), 0);
+        let floor = if rq.stack_limit_v.is_some() {
+            O::R(rq.stack_base_v, 0)
+        } else {
+            O::Imm(0)
+        };
         self.valu("V_CMP_NE_U32", in_b, vec![O::R(rq.in_blas, 0), O::Imm(0)], 0);
-        self.valu("V_CNDMASK_B32", min_sp, vec![O::Imm(0), O::R(rq.tlas_sp, 0), in_b], 0);
+        self.valu("V_CNDMASK_B32", min_sp, vec![floor, O::R(rq.tlas_sp, 0), in_b], 0);
         let can_pop = O::R(self.vreg(Class::S, 1), 0);
         self.valu("V_CMP_GT_U32", can_pop, vec![O::R(rq.stack_sp, 0), min_sp], 0);
-        self.copy_vr(dst_node_ptr, O::Imm(INVALID_NODE));
+        self.copy_slot(dst_node_ptr, O::Imm(INVALID_NODE));
         let save = O::R(self.vreg(Class::S, 1), 0);
         let l_skip = self.label();
         self.salu("S_AND_SAVEEXEC_B32", save, vec![can_pop]);
         self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_skip });
-        self.valu("V_SUB_NC_U32", O::R(rq.stack_sp, 0), vec![O::R(rq.stack_sp, 0), O::Imm(1)], 0);
-        let off = O::R(self.vreg(Class::V, 1), 0);
-        let addr = O::R(self.vreg(Class::V, 1), 0);
-        self.valu("V_LSHLREV_B32", off, vec![O::Imm(2), O::R(rq.stack_sp, 0)], 0);
-        self.valu("V_ADD_NC_U32", addr, vec![O::R(rq.stack_base_v, 0), off], 0);
-        self.mi.push(MI::Ds {
-            name: "DS_LOAD_B32",
-            vdst: Some(O::R(dst_node_ptr, 0)),
-            addr,
-            data: None,
-            data1: None,
-            off: 0,
-        });
+        if rq.stack_limit_v.is_some() {
+            self.valu("V_SUB_NC_U32", O::R(rq.stack_sp, 0), vec![O::R(rq.stack_sp, 0), O::Imm(4)], 0);
+            self.mi.push(MI::Ds {
+                name: "DS_LOAD_B32",
+                vdst: Some(dst_node_ptr.o()),
+                addr: O::R(rq.stack_sp, 0),
+                data: None,
+                data1: None,
+                off: 0,
+            });
+        } else {
+            self.valu("V_SUB_NC_U32", O::R(rq.stack_sp, 0), vec![O::R(rq.stack_sp, 0), O::Imm(1)], 0);
+            let off = O::R(self.vreg(Class::V, 1), 0);
+            let addr = O::R(self.vreg(Class::V, 1), 0);
+            self.valu("V_LSHLREV_B32", off, vec![O::Imm(2), O::R(rq.stack_sp, 0)], 0);
+            self.valu("V_ADD_NC_U32", addr, vec![O::R(rq.stack_base_v, 0), off], 0);
+            self.mi.push(MI::Ds {
+                name: "DS_LOAD_B32",
+                vdst: Some(dst_node_ptr.o()),
+                addr,
+                data: None,
+                data1: None,
+                off: 0,
+            });
+        }
         self.mi.push(MI::Label(l_skip));
         self.salu("S_MOV_B32", O::Exec, vec![save]);
     }
@@ -323,6 +440,11 @@ impl<'a> Isel<'a> {
             let stack_off = O::R(self.vreg(Class::V, 1), 0);
             self.valu("V_MUL_LO_U32", stack_off, vec![tid, O::Imm(BVH_STACK_STRIDE_BYTES)], 0);
             self.valu("V_ADD_NC_U32", O::R(regs.stack_base_v, 0), vec![stack_off, O::Imm(lds)], 0);
+            if let Some(lim) = regs.stack_limit_v {
+                self.copy_vr(regs.stack_sp, O::R(regs.stack_base_v, 0));
+                self.copy_vr(regs.tlas_sp, O::R(regs.stack_base_v, 0));
+                self.valu("V_ADD_NC_U32", O::R(lim, 0), vec![O::R(regs.stack_base_v, 0), O::Imm(BVH_STACK_STRIDE_BYTES)], 0);
+            }
             self.rq_stack_base.insert(rq_id, lds);
             lds = lds.saturating_add(wg_threads.saturating_mul(BVH_STACK_STRIDE_BYTES));
             self.ray_queries.insert(rq_id, regs);
@@ -368,24 +490,39 @@ impl<'a> Isel<'a> {
         let stack_off = O::R(self.vreg(Class::V, 1), 0);
         self.valu("V_MUL_LO_U32", stack_off, vec![tid, O::Imm(BVH_STACK_STRIDE_BYTES)], 0);
         self.valu("V_ADD_NC_U32", O::R(rq.stack_base_v, 0), vec![stack_off, O::Imm(stack_base)], 0);
-        self.copy_vr(rq.stack_sp, O::Imm(0));
-        self.copy_vr(rq.tlas_sp, O::Imm(0));
+        if let Some(lim) = rq.stack_limit_v {
+            self.copy_vr(rq.stack_sp, O::R(rq.stack_base_v, 0));
+            self.copy_vr(rq.tlas_sp, O::R(rq.stack_base_v, 0));
+            self.valu(
+                "V_ADD_NC_U32",
+                O::R(lim, 0),
+                vec![O::R(rq.stack_base_v, 0), O::Imm(BVH_STACK_STRIDE_BYTES)],
+                0,
+            );
+        } else {
+            self.copy_vr(rq.stack_sp, O::Imm(0));
+            self.copy_vr(rq.tlas_sp, O::Imm(0));
+        }
 
         let rf = self.src(ray_flags, 0)?;
         let cm = self.src(cull_mask, 0)?;
         let t0 = self.src(t_min, 0)?;
         let t1 = self.src(t_max, 0)?;
         self.copy_vr(rq.flags, rf);
-        self.copy_vr(rq.cull_mask, cm);
+        if rq.bvh_vaddr.is_some() {
+            self.valu("V_AND_B32", rq.cull_mask.o(), vec![cm, O::Imm(0xff)], 0);
+        } else {
+            self.copy_slot(rq.cull_mask, cm);
+        }
         self.copy_vr(rq.t_min, t0);
-        self.copy_vr(rq.t_max, t1);
+        self.copy_slot(rq.t_max, t1);
         for k in 0..3 {
             let o = self.src(origin, k as u8)?;
             let d = self.src(direction, k as u8)?;
             self.copy_vr(rq.world_orig[k], o);
-            self.copy_vr(rq.cur_orig[k], o);
+            self.copy_slot(rq.cur_orig[k], o);
             self.copy_vr(rq.world_dir[k], d);
-            self.copy_vr(rq.cur_dir[k], d);
+            self.copy_slot(rq.cur_dir[k], d);
         }
 
         // Load root_node_ptr from AccelStructHeader dword 2 (offset 8): 0x15 or INVALID_NODE,
@@ -409,7 +546,7 @@ impl<'a> Isel<'a> {
         self.valu("V_CMP_EQ_U32", is_zero, vec![root_v, O::Imm(0)], 0);
         self.valu(
             "V_CNDMASK_B32",
-            O::R(rq.node_ptr, 0),
+            rq.node_ptr.o(),
             vec![root_v, O::Imm(DEFAULT_ROOT_NODE_PTR), is_zero],
             0,
         );
@@ -426,7 +563,7 @@ impl<'a> Isel<'a> {
         let rq = self.ray_queries.get(&rq_id).cloned().ok_or_else(|| {
             Error::Internal(format!("ray query {rq_id} was not preallocated"))
         })?;
-        self.copy_vr(rq.node_ptr, O::Imm(INVALID_NODE));
+        self.copy_slot(rq.node_ptr, O::Imm(INVALID_NODE));
         self.copy_vr(rq.in_blas, O::Imm(0));
         Ok(())
     }
@@ -442,7 +579,7 @@ impl<'a> Isel<'a> {
         let ok = O::R(self.vreg(Class::S, 1), 0);
         self.valu("V_CMP_EQ_U32", c_aabb, vec![O::R(rq.cand_type, 0), O::Imm(2)], 0);
         self.valu("V_CMP_GE_F32", c_ge, vec![ht, O::R(rq.t_min, 0)], 0);
-        self.valu("V_CMP_LE_F32", c_le, vec![ht, O::R(rq.t_max, 0)], 0);
+        self.valu("V_CMP_LE_F32", c_le, vec![ht, rq.t_max.o()], 0);
         self.salu("S_AND_B32", ok, vec![c_aabb, c_ge]);
         self.salu("S_AND_B32", ok, vec![ok, c_le]);
         self.valu(
@@ -476,7 +613,7 @@ impl<'a> Isel<'a> {
         self.copy_vr(rq.comm_inst_custom, O::R(rq.cand_inst_custom, 0));
         self.copy_vr(rq.comm_sbt_off, O::R(rq.cand_sbt_off, 0));
         self.copy_vr(rq.comm_front_face, O::R(rq.cand_front_face, 0));
-        self.copy_vr(rq.t_max, O::R(rq.cand_t, 0));
+        self.copy_slot(rq.t_max, O::R(rq.cand_t, 0));
         Ok(())
     }
 
@@ -587,13 +724,13 @@ impl<'a> Isel<'a> {
             RayQueryField::ObjectRayOrigin => {
                 let d = self.def_v(res);
                 for k in 0..3 {
-                    self.valu("V_MOV_B32", O::R(d, k as u8), vec![O::R(rq.cur_orig[k], 0)], 0);
+                    self.valu("V_MOV_B32", O::R(d, k as u8), vec![rq.cur_orig[k].o()], 0);
                 }
             }
             RayQueryField::ObjectRayDirection => {
                 let d = self.def_v(res);
                 for k in 0..3 {
-                    self.valu("V_MOV_B32", O::R(d, k as u8), vec![O::R(rq.cur_dir[k], 0)], 0);
+                    self.valu("V_MOV_B32", O::R(d, k as u8), vec![rq.cur_dir[k].o()], 0);
                 }
             }
         }
@@ -604,6 +741,7 @@ impl<'a> Isel<'a> {
         let rq = self.ray_queries.get(&rq_id).cloned().ok_or_else(|| {
             Error::Internal(format!("ray query {rq_id} was not preallocated"))
         })?;
+        let fast_tr = self.rt_fast_traversal;
         let proceed_mask = self.def_s(res);
         self.salu("S_MOV_B32", O::R(proceed_mask, 0), vec![O::Imm(0)]);
 
@@ -617,57 +755,136 @@ impl<'a> Isel<'a> {
             self.salu("S_MOV_B32", O::R(global_bvh_rsrc, c as u8), vec![O::Imm(word)]);
         }
 
-        let step_budget = self.vreg(Class::V, 1);
-        self.copy_vr(step_budget, O::Imm(BVH_STEP_BUDGET));
+        let step_budget = if fast_tr {
+            let s = self.vreg(Class::S, 1);
+            self.salu("S_MOV_B32", O::R(s, 0), vec![O::Imm(BVH_STEP_BUDGET)]);
+            s
+        } else {
+            let v = self.vreg(Class::V, 1);
+            self.copy_vr(v, O::Imm(BVH_STEP_BUDGET));
+            v
+        };
+
+        // Precompute loop-invariant ray-flag masks over active lanes when fast_tr is enabled.
+        let hoisted_flags = if fast_tr {
+            let f_and1 = O::R(self.vreg(Class::V, 1), 0);
+            let f_and2 = O::R(self.vreg(Class::V, 1), 0);
+            let f_and3 = O::R(self.vreg(Class::V, 1), 0);
+            let force_opq = O::R(self.vreg(Class::S, 1), 0);
+            let no_opq = O::R(self.vreg(Class::S, 1), 0);
+            let term_flag = O::R(self.vreg(Class::S, 1), 0);
+            self.valu("V_AND_B32", f_and1, vec![O::R(rq.flags, 0), O::Imm(RAY_FLAG_OPAQUE)], 0);
+            self.valu("V_AND_B32", f_and2, vec![O::R(rq.flags, 0), O::Imm(RAY_FLAG_NO_OPAQUE)], 0);
+            self.valu(
+                "V_AND_B32",
+                f_and3,
+                vec![O::R(rq.flags, 0), O::Imm(RAY_FLAG_TERMINATE_ON_FIRST_HIT)],
+                0,
+            );
+            self.valu("V_CMP_NE_U32", force_opq, vec![f_and1, O::Imm(0)], 0);
+            self.valu("V_CMP_NE_U32", no_opq, vec![f_and2, O::Imm(0)], 0);
+            self.valu("V_CMP_NE_U32", term_flag, vec![f_and3, O::Imm(0)], 0);
+            Some((force_opq, no_opq, term_flag))
+        } else {
+            None
+        };
 
         let l_top = self.label();
         self.mi.push(MI::LoopBegin);
         self.mi.push(MI::Label(l_top));
 
-        // 0) Guard against GPU hang: drop lanes whose traversal step budget reaches 0.
-        let has_budget = O::R(self.vreg(Class::S, 1), 0);
-        self.valu("V_CMP_NE_U32", has_budget, vec![O::R(step_budget, 0), O::Imm(0)], 0);
-        self.salu("S_AND_B32", O::Exec, vec![O::Exec, has_budget]);
-        self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_done });
-        self.valu("V_SUB_NC_U32", O::R(step_budget, 0), vec![O::R(step_budget, 0), O::Imm(1)], 0);
-
-        // 1) If node_ptr == INVALID_NODE and we were traversing a BLAS, pop back to TLAS.
-        let is_inv = O::R(self.vreg(Class::S, 1), 0);
-        let is_blas = O::R(self.vreg(Class::S, 1), 0);
-        let blas_ret = O::R(self.vreg(Class::S, 1), 0);
-        self.valu("V_CMP_EQ_U32", is_inv, vec![O::R(rq.node_ptr, 0), O::Imm(INVALID_NODE)], 0);
-        self.valu("V_CMP_NE_U32", is_blas, vec![O::R(rq.in_blas, 0), O::Imm(0)], 0);
-        self.salu("S_AND_B32", blas_ret, vec![is_inv, is_blas]);
-        let save_blas = O::R(self.vreg(Class::S, 1), 0);
-        let l_skip_blas_ret = self.label();
-        self.salu("S_AND_SAVEEXEC_B32", save_blas, vec![blas_ret]);
-        self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_skip_blas_ret });
-        self.copy_vr(rq.in_blas, O::Imm(0));
-        for k in 0..3 {
-            self.copy_vr(rq.cur_orig[k], O::R(rq.world_orig[k], 0));
-            self.copy_vr(rq.cur_dir[k], O::R(rq.world_dir[k], 0));
+        // 0) Guard against GPU hang: drop / break when traversal step budget reaches 0.
+        if fast_tr {
+            self.sopc("S_CMP_EQ_U32", [O::R(step_budget, 0), O::Imm(0)]);
+            self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: l_done });
+            self.salu(
+                "S_SUB_CO_U32",
+                O::R(step_budget, 0),
+                vec![O::R(step_budget, 0), O::Imm(1)],
+            );
+        } else {
+            let has_budget = O::R(self.vreg(Class::S, 1), 0);
+            self.valu("V_CMP_NE_U32", has_budget, vec![O::R(step_budget, 0), O::Imm(0)], 0);
+            self.salu("S_AND_B32", O::Exec, vec![O::Exec, has_budget]);
+            self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_done });
+            self.valu("V_SUB_NC_U32", O::R(step_budget, 0), vec![O::R(step_budget, 0), O::Imm(1)], 0);
         }
-        self.set_bvh_base_from_vgpr(rq.cur_bvh_base, rq.tlas_va);
-        self.pop_bvh_stack(&rq, rq.node_ptr);
-        self.mi.push(MI::Label(l_skip_blas_ret));
-        self.salu("S_MOV_B32", O::Exec, vec![save_blas]);
 
-        // 2) Drop lanes whose traversal ended (node_ptr == INVALID_NODE).
-        let still_inv = O::R(self.vreg(Class::S, 1), 0);
-        self.valu("V_CMP_EQ_U32", still_inv, vec![O::R(rq.node_ptr, 0), O::Imm(INVALID_NODE)], 0);
-        self.salu("S_AND_NOT1_B32", O::Exec, vec![O::Exec, still_inv]);
-        self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_done });
+        // 1-2) Handle INVALID_NODE (BLAS->TLAS return & finished lanes).
+        if fast_tr {
+            let is_inv = O::R(self.vreg(Class::S, 1), 0);
+            self.valu("V_CMP_EQ_U32", is_inv, vec![rq.node_ptr.o(), O::Imm(INVALID_NODE)], 0);
+            let l_not_inv = self.label();
+            self.sopc("S_CMP_EQ_U32", [is_inv, O::Imm(0)]);
+            self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: l_not_inv });
+            {
+                let is_blas = O::R(self.vreg(Class::S, 1), 0);
+                let blas_ret = O::R(self.vreg(Class::S, 1), 0);
+                self.valu("V_CMP_NE_U32", is_blas, vec![O::R(rq.in_blas, 0), O::Imm(0)], 0);
+                self.salu("S_AND_B32", blas_ret, vec![is_inv, is_blas]);
+                let save_blas = O::R(self.vreg(Class::S, 1), 0);
+                let l_skip_blas_ret = self.label();
+                self.salu("S_AND_SAVEEXEC_B32", save_blas, vec![blas_ret]);
+                self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_skip_blas_ret });
+                self.copy_vr(rq.in_blas, O::Imm(0));
+                for k in 0..3 {
+                    self.copy_slot(rq.cur_orig[k], O::R(rq.world_orig[k], 0));
+                    self.copy_slot(rq.cur_dir[k], O::R(rq.world_dir[k], 0));
+                }
+                self.set_bvh_base_from_vgpr(rq.cur_bvh_base, rq.tlas_va);
+                self.pop_bvh_stack(&rq, rq.node_ptr);
+                self.mi.push(MI::Label(l_skip_blas_ret));
+                self.salu("S_MOV_B32", O::Exec, vec![save_blas]);
+
+                let still_inv = O::R(self.vreg(Class::S, 1), 0);
+                self.valu("V_CMP_EQ_U32", still_inv, vec![rq.node_ptr.o(), O::Imm(INVALID_NODE)], 0);
+                self.salu("S_AND_NOT1_B32", O::Exec, vec![O::Exec, still_inv]);
+                self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_done });
+            }
+            self.mi.push(MI::Label(l_not_inv));
+        } else {
+            let is_inv = O::R(self.vreg(Class::S, 1), 0);
+            let is_blas = O::R(self.vreg(Class::S, 1), 0);
+            let blas_ret = O::R(self.vreg(Class::S, 1), 0);
+            self.valu("V_CMP_EQ_U32", is_inv, vec![rq.node_ptr.o(), O::Imm(INVALID_NODE)], 0);
+            self.valu("V_CMP_NE_U32", is_blas, vec![O::R(rq.in_blas, 0), O::Imm(0)], 0);
+            self.salu("S_AND_B32", blas_ret, vec![is_inv, is_blas]);
+            let save_blas = O::R(self.vreg(Class::S, 1), 0);
+            let l_skip_blas_ret = self.label();
+            self.salu("S_AND_SAVEEXEC_B32", save_blas, vec![blas_ret]);
+            self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_skip_blas_ret });
+            self.copy_vr(rq.in_blas, O::Imm(0));
+            for k in 0..3 {
+                self.copy_slot(rq.cur_orig[k], O::R(rq.world_orig[k], 0));
+                self.copy_slot(rq.cur_dir[k], O::R(rq.world_dir[k], 0));
+            }
+            self.set_bvh_base_from_vgpr(rq.cur_bvh_base, rq.tlas_va);
+            self.pop_bvh_stack(&rq, rq.node_ptr);
+            self.mi.push(MI::Label(l_skip_blas_ret));
+            self.salu("S_MOV_B32", O::Exec, vec![save_blas]);
+
+            let still_inv = O::R(self.vreg(Class::S, 1), 0);
+            self.valu("V_CMP_EQ_U32", still_inv, vec![rq.node_ptr.o(), O::Imm(INVALID_NODE)], 0);
+            self.salu("S_AND_NOT1_B32", O::Exec, vec![O::Exec, still_inv]);
+            self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_done });
+        }
 
         let node_type = O::R(self.vreg(Class::V, 1), 0);
-        self.valu("V_AND_B32", node_type, vec![O::R(rq.node_ptr, 0), O::Imm(0xf)], 0);
+        self.valu("V_AND_B32", node_type, vec![rq.node_ptr.o(), O::Imm(0xf)], 0);
 
         // 3) Case Instance node (node_type == 6): load HwInstanceNode and enter BLAS.
         let is_inst = O::R(self.vreg(Class::S, 1), 0);
         self.valu("V_CMP_EQ_U32", is_inst, vec![node_type, O::Imm(6)], 0);
         let save_inst = O::R(self.vreg(Class::S, 1), 0);
         let l_after_inst = self.label();
-        self.salu("S_AND_SAVEEXEC_B32", save_inst, vec![is_inst]);
-        self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_after_inst });
+        if fast_tr {
+            self.sopc("S_CMP_EQ_U32", [is_inst, O::Imm(0)]);
+            self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: l_after_inst });
+            self.salu("S_AND_SAVEEXEC_B32", save_inst, vec![is_inst]);
+        } else {
+            self.salu("S_AND_SAVEEXEC_B32", save_inst, vec![is_inst]);
+            self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_after_inst });
+        }
         {
             let wf_save = self.vreg(Class::S, 1);
             self.salu("S_MOV_B32", O::R(wf_save, 0), vec![O::Exec]);
@@ -700,7 +917,7 @@ impl<'a> Isel<'a> {
 
             let inst_off = O::R(self.vreg(Class::V, 1), 0);
             let shifted = O::R(self.vreg(Class::V, 1), 0);
-            self.valu("V_AND_B32", shifted, vec![O::R(rq.node_ptr, 0), O::Imm(!0xfu32)], 0);
+            self.valu("V_AND_B32", shifted, vec![rq.node_ptr.o(), O::Imm(!0xfu32)], 0);
             self.valu("V_LSHLREV_B32", inst_off, vec![O::Imm(3), shifted], 0);
             let w38 = O::R(self.vreg(Class::V, 1), 0);
             self.mi.push(MI::Global {
@@ -716,7 +933,7 @@ impl<'a> Isel<'a> {
             let inst_mask = O::R(self.vreg(Class::V, 1), 0);
             let mask_and = O::R(self.vreg(Class::V, 1), 0);
             self.valu("V_LSHRREV_B32", inst_mask, vec![O::Imm(24), w38], 0);
-            self.valu("V_AND_B32", mask_and, vec![inst_mask, O::R(rq.cull_mask, 0)], 0);
+            self.valu("V_AND_B32", mask_and, vec![inst_mask, rq.cull_mask.o()], 0);
             let keep = O::R(self.vreg(Class::S, 1), 0);
             self.valu("V_CMP_NE_U32", keep, vec![mask_and, O::Imm(0)], 0);
 
@@ -761,7 +978,7 @@ impl<'a> Isel<'a> {
             });
             self.mi.push(MI::Global {
                 name: "GLOBAL_LOAD_B32",
-                vdst: Some(O::R(rq.node_ptr, 0)),
+                vdst: Some(rq.node_ptr.o()),
                 vaddr: inst_off,
                 saddr: O::R(tlas_va, 0),
                 data: None,
@@ -796,8 +1013,8 @@ impl<'a> Isel<'a> {
                     th: 0,
                     scope: 0,
                 });
-                let ox = O::R(rq.cur_orig[row], 0);
-                let dx = O::R(rq.cur_dir[row], 0);
+                let ox = rq.cur_orig[row].o();
+                let dx = rq.cur_dir[row].o();
                 self.valu("V_MOV_B32", ox, vec![O::R(r, 3)], 0);
                 self.valu("V_MOV_B32", dx, vec![O::Imm(0)], 0);
                 for k in 0..3 {
@@ -814,20 +1031,31 @@ impl<'a> Isel<'a> {
             self.mi.push(MI::LoopEnd);
             self.salu("S_MOV_B32", O::Exec, vec![O::R(wf_save, 0)]);
         }
-        self.mi.push(MI::Label(l_after_inst));
-        self.salu("S_MOV_B32", O::Exec, vec![save_inst]);
+        if fast_tr {
+            self.salu("S_MOV_B32", O::Exec, vec![save_inst]);
+            self.mi.push(MI::Label(l_after_inst));
+        } else {
+            self.mi.push(MI::Label(l_after_inst));
+            self.salu("S_MOV_B32", O::Exec, vec![save_inst]);
+        }
 
         // 4) Case Procedural AABB leaf (node_type == 7): emit candidate and break to caller.
         let is_proc = O::R(self.vreg(Class::S, 1), 0);
         self.valu("V_CMP_EQ_U32", is_proc, vec![node_type, O::Imm(7)], 0);
         let save_proc = O::R(self.vreg(Class::S, 1), 0);
         let l_after_proc = self.label();
-        self.salu("S_AND_SAVEEXEC_B32", save_proc, vec![is_proc]);
-        self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_after_proc });
+        if fast_tr {
+            self.sopc("S_CMP_EQ_U32", [is_proc, O::Imm(0)]);
+            self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: l_after_proc });
+            self.salu("S_AND_SAVEEXEC_B32", save_proc, vec![is_proc]);
+        } else {
+            self.salu("S_AND_SAVEEXEC_B32", save_proc, vec![is_proc]);
+            self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_after_proc });
+        }
         {
             self.copy_vr(rq.cand_type, O::Imm(2));
             let pid = O::R(rq.cand_prim_id, 0);
-            self.valu("V_LSHRREV_B32", pid, vec![O::Imm(4), O::R(rq.node_ptr, 0)], 0);
+            self.valu("V_LSHRREV_B32", pid, vec![O::Imm(4), rq.node_ptr.o()], 0);
             self.copy_vr(rq.cand_inst_id, O::R(rq.cur_inst_id, 0));
             self.copy_vr(rq.cand_inst_custom, O::R(rq.cur_inst_custom, 0));
             self.copy_vr(rq.cand_sbt_off, O::R(rq.cur_sbt_off, 0));
@@ -835,10 +1063,17 @@ impl<'a> Isel<'a> {
             self.pop_bvh_stack(&rq, rq.node_ptr);
             self.salu("S_OR_B32", O::R(proceed_mask, 0), vec![O::R(proceed_mask, 0), O::Exec]);
         }
-        self.mi.push(MI::Label(l_after_proc));
-        self.salu("S_MOV_B32", O::Exec, vec![save_proc]);
-        // Drop lanes that yielded a procedural candidate for this Proceed() call.
-        self.salu("S_AND_NOT1_B32", O::Exec, vec![O::Exec, O::R(proceed_mask, 0)]);
+        if fast_tr {
+            self.salu("S_MOV_B32", O::Exec, vec![save_proc]);
+            // Drop lanes that yielded a procedural candidate for this Proceed() call.
+            self.salu("S_AND_NOT1_B32", O::Exec, vec![O::Exec, O::R(proceed_mask, 0)]);
+            self.mi.push(MI::Label(l_after_proc));
+        } else {
+            self.mi.push(MI::Label(l_after_proc));
+            self.salu("S_MOV_B32", O::Exec, vec![save_proc]);
+            // Drop lanes that yielded a procedural candidate for this Proceed() call.
+            self.salu("S_AND_NOT1_B32", O::Exec, vec![O::Exec, O::R(proceed_mask, 0)]);
+        }
 
         // 5) Case BVH8 Box / Triangle (node_type <= 5): IMAGE_BVH8_INTERSECT_RAY!
         let is_bvh = O::R(self.vreg(Class::S, 1), 0);
@@ -848,21 +1083,27 @@ impl<'a> Isel<'a> {
         self.salu("S_AND_SAVEEXEC_B32", save_bvh, vec![is_bvh]);
         self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_after_bvh });
         {
-            // Pack 11 contiguous VGPRs for GFX12 VADDR0..4 ([0, 2, 4, 7, 10]):
-            // [cur_bvh_base[0..2], t_max, cull_mask & 0xff, cur_orig.xyz, cur_dir.xyz, node_ptr]
-            let vaddr = self.vreg(Class::V, 11);
-            self.valu("V_MOV_B32", O::R(vaddr, 0), vec![O::R(rq.cur_bvh_base, 0)], 0);
-            self.valu("V_MOV_B32", O::R(vaddr, 1), vec![O::R(rq.cur_bvh_base, 1)], 0);
-            self.valu("V_MOV_B32", O::R(vaddr, 2), vec![O::R(rq.t_max, 0)], 0);
-            self.valu("V_AND_B32", O::R(vaddr, 3), vec![O::R(rq.cull_mask, 0), O::Imm(0xff)], 0);
-            for k in 0..3 {
-                self.valu("V_MOV_B32", O::R(vaddr, 4 + k as u8), vec![O::R(rq.cur_orig[k], 0)], 0);
-                self.valu("V_MOV_B32", O::R(vaddr, 7 + k as u8), vec![O::R(rq.cur_dir[k], 0)], 0);
-            }
-            self.valu("V_MOV_B32", O::R(vaddr, 10), vec![O::R(rq.node_ptr, 0)], 0);
+            let vaddr = if let Some(bv) = rq.bvh_vaddr {
+                bv
+            } else {
+                // Pack 11 contiguous VGPRs for GFX12 VADDR0..4 ([0, 2, 4, 7, 10]).
+                let va = self.vreg(Class::V, 11);
+                self.valu("V_MOV_B32", O::R(va, 0), vec![rq.cur_bvh_base.at(0)], 0);
+                self.valu("V_MOV_B32", O::R(va, 1), vec![rq.cur_bvh_base.at(1)], 0);
+                self.valu("V_MOV_B32", O::R(va, 2), vec![rq.t_max.o()], 0);
+                self.valu("V_AND_B32", O::R(va, 3), vec![rq.cull_mask.o(), O::Imm(0xff)], 0);
+                for k in 0..3 {
+                    self.valu("V_MOV_B32", O::R(va, 4 + k as u8), vec![rq.cur_orig[k].o()], 0);
+                    self.valu("V_MOV_B32", O::R(va, 7 + k as u8), vec![rq.cur_dir[k].o()], 0);
+                }
+                self.valu("V_MOV_B32", O::R(va, 10), vec![rq.node_ptr.o()], 0);
+                va
+            };
             let bvh_out = self.vreg(Class::V, 10);
-            for c in 0..10u8 {
-                self.valu("V_MOV_B32", O::R(bvh_out, c), vec![O::Imm(0)], 0);
+            if !fast_tr {
+                for c in 0..10u8 {
+                    self.valu("V_MOV_B32", O::R(bvh_out, c), vec![O::Imm(0)], 0);
+                }
             }
 
             self.mi.push(MI::Image {
@@ -877,58 +1118,152 @@ impl<'a> Isel<'a> {
                 addr_count: 11,
             });
 
-            // Box node (node_type == 5): push bvh_out[7] down to bvh_out[1] (skipping INVALID_NODE);
-            // if bvh_out[0] != INVALID_NODE use it directly, else pop from LDS stack.
+            // Box node (node_type == 5): push bvh_out[7..=1], take bvh_out[0] or pop.
             let is_box = O::R(self.vreg(Class::S, 1), 0);
             self.valu("V_CMP_EQ_U32", is_box, vec![node_type, O::Imm(5)], 0);
             let save_box = O::R(self.vreg(Class::S, 1), 0);
             let l_after_box = self.label();
-            self.salu("S_AND_SAVEEXEC_B32", save_box, vec![is_box]);
-            self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_after_box });
-            {
-                for idx in (1..=7u8).rev() {
-                    self.push_bvh_stack(&rq, O::R(bvh_out, idx));
-                }
-                let has0 = O::R(self.vreg(Class::S, 1), 0);
-                self.valu("V_CMP_NE_U32", has0, vec![O::R(bvh_out, 0), O::Imm(INVALID_NODE)], 0);
-
-                let take0_save = O::R(self.vreg(Class::S, 1), 0);
-                let l_after_take0 = self.label();
-                self.salu("S_AND_SAVEEXEC_B32", take0_save, vec![has0]);
-                self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_after_take0 });
-                self.copy_vr(rq.node_ptr, O::R(bvh_out, 0));
-                self.mi.push(MI::Label(l_after_take0));
-                self.salu("S_MOV_B32", O::Exec, vec![take0_save]);
-
-                let pop_mask = O::R(self.vreg(Class::S, 1), 0);
-                let pop_save = O::R(self.vreg(Class::S, 1), 0);
-                let l_after_pop0 = self.label();
-                self.salu("S_AND_NOT1_B32", pop_mask, vec![O::Exec, has0]);
-                self.salu("S_AND_SAVEEXEC_B32", pop_save, vec![pop_mask]);
-                self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_after_pop0 });
-                self.pop_bvh_stack(&rq, rq.node_ptr);
-                self.mi.push(MI::Label(l_after_pop0));
-                self.salu("S_MOV_B32", O::Exec, vec![pop_save]);
+            if fast_tr {
+                self.sopc("S_CMP_EQ_U32", [is_box, O::Imm(0)]);
+                self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: l_after_box });
+                self.salu("S_AND_SAVEEXEC_B32", save_box, vec![is_box]);
+            } else {
+                self.salu("S_AND_SAVEEXEC_B32", save_box, vec![is_box]);
+                self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_after_box });
             }
-            self.mi.push(MI::Label(l_after_box));
-            self.salu("S_MOV_B32", O::Exec, vec![save_box]);
+            {
+                if fast_tr {
+                    // Any slot in `1..=7` is valid iff the bitwise AND of its lanes differs from INVALID_NODE (0xffff_ffff).
+                    let and_12 = O::R(self.vreg(Class::V, 1), 0);
+                    let and_lo = O::R(self.vreg(Class::V, 1), 0);
+                    let and_45 = O::R(self.vreg(Class::V, 1), 0);
+                    let and_67 = O::R(self.vreg(Class::V, 1), 0);
+                    let and_hi = O::R(self.vreg(Class::V, 1), 0);
+                    let and_all = O::R(self.vreg(Class::V, 1), 0);
+                    self.valu("V_AND_B32", and_12, vec![O::R(bvh_out, 1), O::R(bvh_out, 2)], 0);
+                    self.valu("V_AND_B32", and_lo, vec![and_12, O::R(bvh_out, 3)], 0);
+                    self.valu("V_AND_B32", and_45, vec![O::R(bvh_out, 4), O::R(bvh_out, 5)], 0);
+                    self.valu("V_AND_B32", and_67, vec![O::R(bvh_out, 6), O::R(bvh_out, 7)], 0);
+                    self.valu("V_AND_B32", and_hi, vec![and_45, and_67], 0);
+                    self.valu("V_AND_B32", and_all, vec![and_lo, and_hi], 0);
+
+                    let any_1_7 = O::R(self.vreg(Class::S, 1), 0);
+                    self.valu("V_CMP_NE_U32", any_1_7, vec![and_all, O::Imm(INVALID_NODE)], 0);
+                    let l_after_push = self.label();
+                    self.sopc("S_CMP_EQ_U32", [any_1_7, O::Imm(0)]);
+                    self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: l_after_push });
+                    {
+                        let save_p = O::R(self.vreg(Class::S, 1), 0);
+                        self.salu("S_AND_SAVEEXEC_B32", save_p, vec![any_1_7]);
+
+                        let any_hi = O::R(self.vreg(Class::S, 1), 0);
+                        self.valu("V_CMP_NE_U32", any_hi, vec![and_hi, O::Imm(INVALID_NODE)], 0);
+                        let l_skip_hi = self.label();
+                        self.sopc("S_CMP_EQ_U32", [any_hi, O::Imm(0)]);
+                        self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: l_skip_hi });
+                        {
+                            let save_hi = O::R(self.vreg(Class::S, 1), 0);
+                            self.salu("S_AND_SAVEEXEC_B32", save_hi, vec![any_hi]);
+                            for idx in [7u8, 6, 5, 4] {
+                                self.push_bvh_stack_ex(&rq, O::R(bvh_out, idx), true);
+                            }
+                            self.salu("S_MOV_B32", O::Exec, vec![save_hi]);
+                        }
+                        self.mi.push(MI::Label(l_skip_hi));
+
+                        let any_lo = O::R(self.vreg(Class::S, 1), 0);
+                        self.valu("V_CMP_NE_U32", any_lo, vec![and_lo, O::Imm(INVALID_NODE)], 0);
+                        let l_skip_lo = self.label();
+                        self.sopc("S_CMP_EQ_U32", [any_lo, O::Imm(0)]);
+                        self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: l_skip_lo });
+                        {
+                            let save_lo = O::R(self.vreg(Class::S, 1), 0);
+                            self.salu("S_AND_SAVEEXEC_B32", save_lo, vec![any_lo]);
+                            for idx in [3u8, 2, 1] {
+                                self.push_bvh_stack_ex(&rq, O::R(bvh_out, idx), true);
+                            }
+                            self.salu("S_MOV_B32", O::Exec, vec![save_lo]);
+                        }
+                        self.mi.push(MI::Label(l_skip_lo));
+
+                        self.salu("S_MOV_B32", O::Exec, vec![save_p]);
+                    }
+                    self.mi.push(MI::Label(l_after_push));
+
+                    let miss0 = O::R(self.vreg(Class::S, 1), 0);
+                    self.valu("V_CMP_EQ_U32", miss0, vec![O::R(bvh_out, 0), O::Imm(INVALID_NODE)], 0);
+                    self.copy_slot(rq.node_ptr, O::R(bvh_out, 0));
+                    let l_after_pop0 = self.label();
+                    self.sopc("S_CMP_EQ_U32", [miss0, O::Imm(0)]);
+                    self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: l_after_pop0 });
+                    {
+                        let pop_save = O::R(self.vreg(Class::S, 1), 0);
+                        self.salu("S_AND_SAVEEXEC_B32", pop_save, vec![miss0]);
+                        self.pop_bvh_stack(&rq, rq.node_ptr);
+                        self.salu("S_MOV_B32", O::Exec, vec![pop_save]);
+                    }
+                    self.mi.push(MI::Label(l_after_pop0));
+                } else {
+                    for idx in (1..=7u8).rev() {
+                        self.push_bvh_stack_ex(&rq, O::R(bvh_out, idx), true);
+                    }
+                    let has0 = O::R(self.vreg(Class::S, 1), 0);
+                    self.valu("V_CMP_NE_U32", has0, vec![O::R(bvh_out, 0), O::Imm(INVALID_NODE)], 0);
+
+                    let take0_save = O::R(self.vreg(Class::S, 1), 0);
+                    let l_after_take0 = self.label();
+                    self.salu("S_AND_SAVEEXEC_B32", take0_save, vec![has0]);
+                    self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_after_take0 });
+                    self.copy_slot(rq.node_ptr, O::R(bvh_out, 0));
+                    self.mi.push(MI::Label(l_after_take0));
+                    self.salu("S_MOV_B32", O::Exec, vec![take0_save]);
+
+                    let pop_mask = O::R(self.vreg(Class::S, 1), 0);
+                    let pop_save = O::R(self.vreg(Class::S, 1), 0);
+                    let l_after_pop0 = self.label();
+                    self.salu("S_AND_NOT1_B32", pop_mask, vec![O::Exec, has0]);
+                    self.salu("S_AND_SAVEEXEC_B32", pop_save, vec![pop_mask]);
+                    self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_after_pop0 });
+                    self.pop_bvh_stack(&rq, rq.node_ptr);
+                    self.mi.push(MI::Label(l_after_pop0));
+                    self.salu("S_MOV_B32", O::Exec, vec![pop_save]);
+                }
+            }
+            if fast_tr {
+                self.salu("S_MOV_B32", O::Exec, vec![save_box]);
+                self.mi.push(MI::Label(l_after_box));
+            } else {
+                self.mi.push(MI::Label(l_after_box));
+                self.salu("S_MOV_B32", O::Exec, vec![save_box]);
+            }
 
             // Triangle pair leaf (node_type <= 3): test BOTH Triangle 0 and Triangle 1.
             let is_tri = O::R(self.vreg(Class::S, 1), 0);
             self.valu("V_CMP_LE_U32", is_tri, vec![node_type, O::Imm(3)], 0);
             let save_tri = O::R(self.vreg(Class::S, 1), 0);
             let l_after_tri = self.label();
-            self.salu("S_AND_SAVEEXEC_B32", save_tri, vec![is_tri]);
-            self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_after_tri });
+            if fast_tr {
+                self.sopc("S_CMP_EQ_U32", [is_tri, O::Imm(0)]);
+                self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: l_after_tri });
+                self.salu("S_AND_SAVEEXEC_B32", save_tri, vec![is_tri]);
+            } else {
+                self.salu("S_AND_SAVEEXEC_B32", save_tri, vec![is_tri]);
+                self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_after_tri });
+            }
             {
-                let f_and1 = O::R(self.vreg(Class::V, 1), 0);
-                let f_and2 = O::R(self.vreg(Class::V, 1), 0);
-                let force_opq = O::R(self.vreg(Class::S, 1), 0);
-                let no_opq = O::R(self.vreg(Class::S, 1), 0);
-                self.valu("V_AND_B32", f_and1, vec![O::R(rq.flags, 0), O::Imm(RAY_FLAG_OPAQUE)], 0);
-                self.valu("V_AND_B32", f_and2, vec![O::R(rq.flags, 0), O::Imm(RAY_FLAG_NO_OPAQUE)], 0);
-                self.valu("V_CMP_NE_U32", force_opq, vec![f_and1, O::Imm(0)], 0);
-                self.valu("V_CMP_NE_U32", no_opq, vec![f_and2, O::Imm(0)], 0);
+                let (force_opq, no_opq, term_flag_opt) = if let Some((fo, no, tf)) = hoisted_flags {
+                    (fo, no, Some(tf))
+                } else {
+                    let f_and1 = O::R(self.vreg(Class::V, 1), 0);
+                    let f_and2 = O::R(self.vreg(Class::V, 1), 0);
+                    let fo = O::R(self.vreg(Class::S, 1), 0);
+                    let no = O::R(self.vreg(Class::S, 1), 0);
+                    self.valu("V_AND_B32", f_and1, vec![O::R(rq.flags, 0), O::Imm(RAY_FLAG_OPAQUE)], 0);
+                    self.valu("V_AND_B32", f_and2, vec![O::R(rq.flags, 0), O::Imm(RAY_FLAG_NO_OPAQUE)], 0);
+                    self.valu("V_CMP_NE_U32", fo, vec![f_and1, O::Imm(0)], 0);
+                    self.valu("V_CMP_NE_U32", no, vec![f_and2, O::Imm(0)], 0);
+                    (fo, no, None)
+                };
 
                 let any_commit = O::R(self.vreg(Class::S, 1), 0);
                 let any_cand = O::R(self.vreg(Class::S, 1), 0);
@@ -939,91 +1274,207 @@ impl<'a> Isel<'a> {
                     me.valu("V_CNDMASK_B32", O::R(dst, 0), vec![O::R(dst, 0), val, m], 0);
                 };
 
-                for &(t_i, d1_i, d2_i, d3_i, g_i) in &[(0u8, 1u8, 2u8, 3u8, 8u8), (4u8, 5u8, 6u8, 7u8, 9u8)] {
-                    let hit_t = O::R(bvh_out, t_i);
-                    let c_min = O::R(self.vreg(Class::S, 1), 0);
-                    let c_max = O::R(self.vreg(Class::S, 1), 0);
-                    let valid = O::R(self.vreg(Class::S, 1), 0);
-                    self.valu("V_CMP_GE_F32", c_min, vec![hit_t, O::R(rq.t_min, 0)], 0);
-                    self.valu("V_CMP_LT_F32", c_max, vec![hit_t, O::R(rq.t_max, 0)], 0);
-                    self.salu("S_AND_B32", valid, vec![c_min, c_max]);
+                if fast_tr {
+                    for &(t_i, d1_i, d2_i, d3_i, g_i) in &[(0u8, 1u8, 2u8, 3u8, 8u8), (4u8, 5u8, 6u8, 7u8, 9u8)] {
+                        let hit_t = O::R(bvh_out, t_i);
+                        let c_min = O::R(self.vreg(Class::S, 1), 0);
+                        let c_max = O::R(self.vreg(Class::S, 1), 0);
+                        let valid = O::R(self.vreg(Class::S, 1), 0);
+                        self.valu("V_CMP_GE_F32", c_min, vec![hit_t, O::R(rq.t_min, 0)], 0);
+                        self.valu("V_CMP_LT_F32", c_max, vec![hit_t, rq.t_max.o()], 0);
+                        self.salu("S_AND_B32", valid, vec![c_min, c_max]);
 
-                    let hit_u = O::R(self.vreg(Class::V, 1), 0);
-                    let hit_v = O::R(self.vreg(Class::V, 1), 0);
-                    self.valu("V_AND_B32", hit_u, vec![O::R(bvh_out, d1_i), O::Imm(0x7fff_ffff)], 0);
-                    self.valu("V_AND_B32", hit_v, vec![O::R(bvh_out, d2_i), O::Imm(0x7fff_ffff)], 0);
+                        let save_valid = O::R(self.vreg(Class::S, 1), 0);
+                        let l_next_tri = self.label();
+                        self.sopc("S_CMP_EQ_U32", [valid, O::Imm(0)]);
+                        self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: l_next_tri });
+                        self.salu("S_AND_SAVEEXEC_B32", save_valid, vec![valid]);
+                        {
+                            let hit_u = O::R(self.vreg(Class::V, 1), 0);
+                            let hit_v = O::R(self.vreg(Class::V, 1), 0);
+                            self.valu("V_AND_B32", hit_u, vec![O::R(bvh_out, d1_i), O::Imm(0x7fff_ffff)], 0);
+                            self.valu("V_AND_B32", hit_v, vec![O::R(bvh_out, d2_i), O::Imm(0x7fff_ffff)], 0);
 
-                    let opq_hi = O::R(self.vreg(Class::V, 1), 0);
-                    let geom_opq = O::R(self.vreg(Class::S, 1), 0);
-                    let is_opq = O::R(self.vreg(Class::S, 1), 0);
-                    self.valu("V_AND_B32", opq_hi, vec![O::R(bvh_out, d2_i), O::Imm(0x8000_0000)], 0);
-                    self.valu("V_CMP_EQ_U32", geom_opq, vec![opq_hi, O::Imm(0)], 0);
-                    self.salu("S_OR_B32", is_opq, vec![geom_opq, force_opq]);
-                    self.salu("S_AND_NOT1_B32", is_opq, vec![is_opq, no_opq]);
+                            let opq_hi = O::R(self.vreg(Class::V, 1), 0);
+                            let geom_opq = O::R(self.vreg(Class::S, 1), 0);
+                            let is_opq = O::R(self.vreg(Class::S, 1), 0);
+                            self.valu("V_AND_B32", opq_hi, vec![O::R(bvh_out, d2_i), O::Imm(0x8000_0000)], 0);
+                            self.valu("V_CMP_EQ_U32", geom_opq, vec![opq_hi, O::Imm(0)], 0);
+                            self.salu("S_OR_B32", is_opq, vec![geom_opq, force_opq]);
+                            self.salu("S_AND_NOT1_B32", is_opq, vec![is_opq, no_opq]);
 
-                    let d3_lo = O::R(self.vreg(Class::V, 1), 0);
-                    let ff_val = O::R(self.vreg(Class::V, 1), 0);
-                    let prim_id = O::R(self.vreg(Class::V, 1), 0);
-                    let geom_id = O::R(self.vreg(Class::V, 1), 0);
-                    self.valu("V_AND_B32", d3_lo, vec![O::R(bvh_out, d3_i), O::Imm(1)], 0);
-                    self.valu("V_XOR_B32", ff_val, vec![d3_lo, O::Imm(1)], 0);
-                    self.valu("V_LSHRREV_B32", prim_id, vec![O::Imm(1), O::R(bvh_out, d3_i)], 0);
-                    self.valu("V_LSHRREV_B32", geom_id, vec![O::Imm(2), O::R(bvh_out, g_i)], 0);
+                            let d3_lo = O::R(self.vreg(Class::V, 1), 0);
+                            let ff_val = O::R(self.vreg(Class::V, 1), 0);
+                            let prim_id = O::R(self.vreg(Class::V, 1), 0);
+                            let geom_id = O::R(self.vreg(Class::V, 1), 0);
+                            self.valu("V_AND_B32", d3_lo, vec![O::R(bvh_out, d3_i), O::Imm(1)], 0);
+                            self.valu("V_XOR_B32", ff_val, vec![d3_lo, O::Imm(1)], 0);
+                            self.valu("V_LSHRREV_B32", prim_id, vec![O::Imm(1), O::R(bvh_out, d3_i)], 0);
+                            self.valu("V_LSHRREV_B32", geom_id, vec![O::Imm(2), O::R(bvh_out, g_i)], 0);
 
-                    let commit_mask = O::R(self.vreg(Class::S, 1), 0);
-                    let cand_mask = O::R(self.vreg(Class::S, 1), 0);
-                    self.salu("S_AND_B32", commit_mask, vec![valid, is_opq]);
-                    self.salu("S_AND_NOT1_B32", cand_mask, vec![valid, is_opq]);
+                            let commit_mask = O::R(self.vreg(Class::S, 1), 0);
+                            let cand_mask = O::R(self.vreg(Class::S, 1), 0);
+                            self.salu("S_AND_B32", commit_mask, vec![O::Exec, is_opq]);
+                            self.salu("S_AND_NOT1_B32", cand_mask, vec![O::Exec, is_opq]);
 
-                    // Update committed state for opaque hits:
-                    update_v(self, rq.comm_type, O::Imm(1), commit_mask);
-                    update_v(self, rq.comm_t, hit_t, commit_mask);
-                    update_v(self, rq.comm_u, hit_u, commit_mask);
-                    update_v(self, rq.comm_v, hit_v, commit_mask);
-                    update_v(self, rq.comm_prim_id, prim_id, commit_mask);
-                    update_v(self, rq.comm_geom_id, geom_id, commit_mask);
-                    update_v(self, rq.comm_inst_id, O::R(rq.cur_inst_id, 0), commit_mask);
-                    update_v(self, rq.comm_inst_custom, O::R(rq.cur_inst_custom, 0), commit_mask);
-                    update_v(self, rq.comm_sbt_off, O::R(rq.cur_sbt_off, 0), commit_mask);
-                    update_v(self, rq.comm_front_face, ff_val, commit_mask);
-                    update_v(self, rq.t_max, hit_t, commit_mask);
+                            let save_comm = O::R(self.vreg(Class::S, 1), 0);
+                            let l_after_comm = self.label();
+                            self.sopc("S_CMP_EQ_U32", [commit_mask, O::Imm(0)]);
+                            self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: l_after_comm });
+                            self.salu("S_AND_SAVEEXEC_B32", save_comm, vec![commit_mask]);
+                            self.copy_vr(rq.comm_type, O::Imm(1));
+                            self.copy_vr(rq.comm_t, hit_t);
+                            self.copy_vr(rq.comm_u, hit_u);
+                            self.copy_vr(rq.comm_v, hit_v);
+                            self.copy_vr(rq.comm_prim_id, prim_id);
+                            self.copy_vr(rq.comm_geom_id, geom_id);
+                            self.copy_vr(rq.comm_inst_id, O::R(rq.cur_inst_id, 0));
+                            self.copy_vr(rq.comm_inst_custom, O::R(rq.cur_inst_custom, 0));
+                            self.copy_vr(rq.comm_sbt_off, O::R(rq.cur_sbt_off, 0));
+                            self.copy_vr(rq.comm_front_face, ff_val);
+                            self.copy_slot(rq.t_max, hit_t);
+                            self.salu("S_MOV_B32", O::Exec, vec![save_comm]);
+                            self.mi.push(MI::Label(l_after_comm));
 
-                    // Update candidate state for non-opaque hits:
-                    update_v(self, rq.cand_type, O::Imm(1), cand_mask);
-                    update_v(self, rq.cand_t, hit_t, cand_mask);
-                    update_v(self, rq.cand_u, hit_u, cand_mask);
-                    update_v(self, rq.cand_v, hit_v, cand_mask);
-                    update_v(self, rq.cand_prim_id, prim_id, cand_mask);
-                    update_v(self, rq.cand_geom_id, geom_id, cand_mask);
-                    update_v(self, rq.cand_inst_id, O::R(rq.cur_inst_id, 0), cand_mask);
-                    update_v(self, rq.cand_inst_custom, O::R(rq.cur_inst_custom, 0), cand_mask);
-                    update_v(self, rq.cand_sbt_off, O::R(rq.cur_sbt_off, 0), cand_mask);
-                    update_v(self, rq.cand_front_face, ff_val, cand_mask);
+                            let save_cand = O::R(self.vreg(Class::S, 1), 0);
+                            let l_after_cand = self.label();
+                            self.sopc("S_CMP_EQ_U32", [cand_mask, O::Imm(0)]);
+                            self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: l_after_cand });
+                            self.salu("S_AND_SAVEEXEC_B32", save_cand, vec![cand_mask]);
+                            self.copy_vr(rq.cand_type, O::Imm(1));
+                            self.copy_vr(rq.cand_t, hit_t);
+                            self.copy_vr(rq.cand_u, hit_u);
+                            self.copy_vr(rq.cand_v, hit_v);
+                            self.copy_vr(rq.cand_prim_id, prim_id);
+                            self.copy_vr(rq.cand_geom_id, geom_id);
+                            self.copy_vr(rq.cand_inst_id, O::R(rq.cur_inst_id, 0));
+                            self.copy_vr(rq.cand_inst_custom, O::R(rq.cur_inst_custom, 0));
+                            self.copy_vr(rq.cand_sbt_off, O::R(rq.cur_sbt_off, 0));
+                            self.copy_vr(rq.cand_front_face, ff_val);
+                            self.salu("S_MOV_B32", O::Exec, vec![save_cand]);
+                            self.mi.push(MI::Label(l_after_cand));
 
-                    self.salu("S_OR_B32", any_commit, vec![any_commit, commit_mask]);
-                    self.salu("S_OR_B32", any_cand, vec![any_cand, cand_mask]);
+                            self.salu("S_OR_B32", any_commit, vec![any_commit, commit_mask]);
+                            self.salu("S_OR_B32", any_cand, vec![any_cand, cand_mask]);
+                        }
+                        self.salu("S_MOV_B32", O::Exec, vec![save_valid]);
+                        self.mi.push(MI::Label(l_next_tri));
+                    }
+
+                    // Pop next node for surviving triangle lanes; terminate early if TerminateOnFirstHit.
+                    self.pop_bvh_stack(&rq, rq.node_ptr);
+                    let term_flag = term_flag_opt.expect("hoisted term_flag");
+                    let term_hit = O::R(self.vreg(Class::S, 1), 0);
+                    self.salu("S_AND_B32", term_hit, vec![any_commit, term_flag]);
+                    let l_skip_term = self.label();
+                    self.sopc("S_CMP_EQ_U32", [term_hit, O::Imm(0)]);
+                    self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: l_skip_term });
+                    let save_term = O::R(self.vreg(Class::S, 1), 0);
+                    self.salu("S_AND_SAVEEXEC_B32", save_term, vec![term_hit]);
+                    self.copy_slot(rq.node_ptr, O::Imm(INVALID_NODE));
+                    self.copy_vr(rq.in_blas, O::Imm(0));
+                    self.salu("S_MOV_B32", O::Exec, vec![save_term]);
+                    self.mi.push(MI::Label(l_skip_term));
+
+                    let l_skip_cand_check = self.label();
+                    self.sopc("S_CMP_EQ_U32", [any_cand, O::Imm(0)]);
+                    self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: l_skip_cand_check });
+                    let cand_closer = O::R(self.vreg(Class::S, 1), 0);
+                    self.valu("V_CMP_LT_F32", cand_closer, vec![O::R(rq.cand_t, 0), rq.t_max.o()], 0);
+                    self.salu("S_AND_B32", any_cand, vec![any_cand, cand_closer]);
+                    self.salu("S_AND_B32", any_cand, vec![any_cand, O::Exec]);
+                    self.salu("S_OR_B32", O::R(proceed_mask, 0), vec![O::R(proceed_mask, 0), any_cand]);
+                    self.mi.push(MI::Label(l_skip_cand_check));
+                } else {
+                    for &(t_i, d1_i, d2_i, d3_i, g_i) in &[(0u8, 1u8, 2u8, 3u8, 8u8), (4u8, 5u8, 6u8, 7u8, 9u8)] {
+                        let hit_t = O::R(bvh_out, t_i);
+                        let c_min = O::R(self.vreg(Class::S, 1), 0);
+                        let c_max = O::R(self.vreg(Class::S, 1), 0);
+                        let valid = O::R(self.vreg(Class::S, 1), 0);
+                        self.valu("V_CMP_GE_F32", c_min, vec![hit_t, O::R(rq.t_min, 0)], 0);
+                        self.valu("V_CMP_LT_F32", c_max, vec![hit_t, rq.t_max.o()], 0);
+                        self.salu("S_AND_B32", valid, vec![c_min, c_max]);
+
+                        let hit_u = O::R(self.vreg(Class::V, 1), 0);
+                        let hit_v = O::R(self.vreg(Class::V, 1), 0);
+                        self.valu("V_AND_B32", hit_u, vec![O::R(bvh_out, d1_i), O::Imm(0x7fff_ffff)], 0);
+                        self.valu("V_AND_B32", hit_v, vec![O::R(bvh_out, d2_i), O::Imm(0x7fff_ffff)], 0);
+
+                        let opq_hi = O::R(self.vreg(Class::V, 1), 0);
+                        let geom_opq = O::R(self.vreg(Class::S, 1), 0);
+                        let is_opq = O::R(self.vreg(Class::S, 1), 0);
+                        self.valu("V_AND_B32", opq_hi, vec![O::R(bvh_out, d2_i), O::Imm(0x8000_0000)], 0);
+                        self.valu("V_CMP_EQ_U32", geom_opq, vec![opq_hi, O::Imm(0)], 0);
+                        self.salu("S_OR_B32", is_opq, vec![geom_opq, force_opq]);
+                        self.salu("S_AND_NOT1_B32", is_opq, vec![is_opq, no_opq]);
+
+                        let d3_lo = O::R(self.vreg(Class::V, 1), 0);
+                        let ff_val = O::R(self.vreg(Class::V, 1), 0);
+                        let prim_id = O::R(self.vreg(Class::V, 1), 0);
+                        let geom_id = O::R(self.vreg(Class::V, 1), 0);
+                        self.valu("V_AND_B32", d3_lo, vec![O::R(bvh_out, d3_i), O::Imm(1)], 0);
+                        self.valu("V_XOR_B32", ff_val, vec![d3_lo, O::Imm(1)], 0);
+                        self.valu("V_LSHRREV_B32", prim_id, vec![O::Imm(1), O::R(bvh_out, d3_i)], 0);
+                        self.valu("V_LSHRREV_B32", geom_id, vec![O::Imm(2), O::R(bvh_out, g_i)], 0);
+
+                        let commit_mask = O::R(self.vreg(Class::S, 1), 0);
+                        let cand_mask = O::R(self.vreg(Class::S, 1), 0);
+                        self.salu("S_AND_B32", commit_mask, vec![valid, is_opq]);
+                        self.salu("S_AND_NOT1_B32", cand_mask, vec![valid, is_opq]);
+
+                        update_v(self, rq.comm_type, O::Imm(1), commit_mask);
+                        update_v(self, rq.comm_t, hit_t, commit_mask);
+                        update_v(self, rq.comm_u, hit_u, commit_mask);
+                        update_v(self, rq.comm_v, hit_v, commit_mask);
+                        update_v(self, rq.comm_prim_id, prim_id, commit_mask);
+                        update_v(self, rq.comm_geom_id, geom_id, commit_mask);
+                        update_v(self, rq.comm_inst_id, O::R(rq.cur_inst_id, 0), commit_mask);
+                        update_v(self, rq.comm_inst_custom, O::R(rq.cur_inst_custom, 0), commit_mask);
+                        update_v(self, rq.comm_sbt_off, O::R(rq.cur_sbt_off, 0), commit_mask);
+                        update_v(self, rq.comm_front_face, ff_val, commit_mask);
+                        self.valu("V_CNDMASK_B32", rq.t_max.o(), vec![rq.t_max.o(), hit_t, commit_mask], 0);
+
+                        update_v(self, rq.cand_type, O::Imm(1), cand_mask);
+                        update_v(self, rq.cand_t, hit_t, cand_mask);
+                        update_v(self, rq.cand_u, hit_u, cand_mask);
+                        update_v(self, rq.cand_v, hit_v, cand_mask);
+                        update_v(self, rq.cand_prim_id, prim_id, cand_mask);
+                        update_v(self, rq.cand_geom_id, geom_id, cand_mask);
+                        update_v(self, rq.cand_inst_id, O::R(rq.cur_inst_id, 0), cand_mask);
+                        update_v(self, rq.cand_inst_custom, O::R(rq.cur_inst_custom, 0), cand_mask);
+                        update_v(self, rq.cand_sbt_off, O::R(rq.cur_sbt_off, 0), cand_mask);
+                        update_v(self, rq.cand_front_face, ff_val, cand_mask);
+
+                        self.salu("S_OR_B32", any_commit, vec![any_commit, commit_mask]);
+                        self.salu("S_OR_B32", any_cand, vec![any_cand, cand_mask]);
+                    }
+
+                    // Pop next node for surviving triangle lanes; terminate early if TerminateOnFirstHit.
+                    self.pop_bvh_stack(&rq, rq.node_ptr);
+                    let term_f = O::R(self.vreg(Class::V, 1), 0);
+                    let term_flag = O::R(self.vreg(Class::S, 1), 0);
+                    let term_hit = O::R(self.vreg(Class::S, 1), 0);
+                    self.valu("V_AND_B32", term_f, vec![O::R(rq.flags, 0), O::Imm(RAY_FLAG_TERMINATE_ON_FIRST_HIT)], 0);
+                    self.valu("V_CMP_NE_U32", term_flag, vec![term_f, O::Imm(0)], 0);
+                    self.salu("S_AND_B32", term_hit, vec![any_commit, term_flag]);
+                    self.valu("V_CNDMASK_B32", rq.node_ptr.o(), vec![rq.node_ptr.o(), O::Imm(INVALID_NODE), term_hit], 0);
+                    update_v(self, rq.in_blas, O::Imm(0), term_hit);
+
+                    // Lanes that produced a surviving non-opaque candidate break out of Proceed() with true!
+                    let cand_closer = O::R(self.vreg(Class::S, 1), 0);
+                    self.valu("V_CMP_LT_F32", cand_closer, vec![O::R(rq.cand_t, 0), rq.t_max.o()], 0);
+                    self.salu("S_AND_B32", any_cand, vec![any_cand, cand_closer]);
+                    self.salu("S_AND_B32", any_cand, vec![any_cand, O::Exec]);
+                    self.salu("S_OR_B32", O::R(proceed_mask, 0), vec![O::R(proceed_mask, 0), any_cand]);
                 }
-
-                // Pop next node for surviving triangle lanes; terminate early if TerminateOnFirstHit.
-                self.pop_bvh_stack(&rq, rq.node_ptr);
-                let term_f = O::R(self.vreg(Class::V, 1), 0);
-                let term_flag = O::R(self.vreg(Class::S, 1), 0);
-                let term_hit = O::R(self.vreg(Class::S, 1), 0);
-                self.valu("V_AND_B32", term_f, vec![O::R(rq.flags, 0), O::Imm(RAY_FLAG_TERMINATE_ON_FIRST_HIT)], 0);
-                self.valu("V_CMP_NE_U32", term_flag, vec![term_f, O::Imm(0)], 0);
-                self.salu("S_AND_B32", term_hit, vec![any_commit, term_flag]);
-                update_v(self, rq.node_ptr, O::Imm(INVALID_NODE), term_hit);
-                update_v(self, rq.in_blas, O::Imm(0), term_hit);
-
-                // Lanes that produced a surviving non-opaque candidate break out of Proceed() with true!
-                let cand_closer = O::R(self.vreg(Class::S, 1), 0);
-                self.valu("V_CMP_LT_F32", cand_closer, vec![O::R(rq.cand_t, 0), O::R(rq.t_max, 0)], 0);
-                self.salu("S_AND_B32", any_cand, vec![any_cand, cand_closer]);
-                self.salu("S_AND_B32", any_cand, vec![any_cand, O::Exec]);
-                self.salu("S_OR_B32", O::R(proceed_mask, 0), vec![O::R(proceed_mask, 0), any_cand]);
             }
-            self.mi.push(MI::Label(l_after_tri));
-            self.salu("S_MOV_B32", O::Exec, vec![save_tri]);
+            if fast_tr {
+                self.salu("S_MOV_B32", O::Exec, vec![save_tri]);
+                self.mi.push(MI::Label(l_after_tri));
+            } else {
+                self.mi.push(MI::Label(l_after_tri));
+                self.salu("S_MOV_B32", O::Exec, vec![save_tri]);
+            }
         }
         self.mi.push(MI::Label(l_after_bvh));
         self.salu("S_MOV_B32", O::Exec, vec![save_bvh]);

@@ -46,6 +46,17 @@ use atrium_rdna4_rt::{
 };
 use atrium_spv_frontend::{translate_with_options, Options as SpvOptions};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
+
+/// Env toggle for low-VGPR, coalesced-push RDNA4 BVH8 ray-query traversal (`ATRIUM_RDNA4_RT_FAST_TRAVERSAL`, default `1`).
+pub(crate) fn rt_fast_traversal_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("ATRIUM_RDNA4_RT_FAST_TRAVERSAL")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
 
 pub(crate) const MAX_DESCRIPTOR_ARRAY_SLOTS: usize = 1024;
 pub(crate) const MAX_DESCRIPTOR_ARRAY_TOTAL_ENTRIES: usize = 4096;
@@ -1428,6 +1439,37 @@ pub(crate) fn build_ps_user_sgprs(
         ));
     }
     Ok(sgprs)
+}
+
+/// Starting VS user-SGPR index of the 64-bit push-constant pointer, if enabled.
+pub(crate) fn vs_push_sgpr_offset(abi: &Abi) -> Option<u32> {
+    if !abi.push {
+        return None;
+    }
+    let off = u32::from(abi.attr_ring_sgprs())
+        + 2
+        + u32::from(abi.draw_index)
+        + u32::from(abi.view_index)
+        + if abi.descriptor_table {
+            2
+        } else {
+            (abi.buffers.len() as u32) * 2
+        };
+    Some(off)
+}
+
+/// Starting PS user-SGPR index of the 64-bit push-constant pointer, if enabled.
+pub(crate) fn ps_push_sgpr_offset(abi: &Abi) -> Option<u32> {
+    if !abi.push {
+        return None;
+    }
+    let off = u32::from(abi.view_index)
+        + if abi.descriptor_table {
+            2
+        } else {
+            (abi.buffers.len() as u32) * 2
+        };
+    Some(off)
 }
 
 /// Convert [`Tier2PipelineStateBlob`] vertex input descriptions to compiler attributes.
@@ -3228,8 +3270,9 @@ fn extract_blas_geometries(
         let idx_count = prim_count
             .checked_mul(3)
             .ok_or("BLAS triangle index count overflow")?;
-        let mut indices = Vec::with_capacity(idx_count);
+        let mut tris = Vec::with_capacity(prim_count);
         if indexed {
+            let mut indices = Vec::with_capacity(idx_count);
             let elem_bytes = if geom.index_type == 0 { 2u64 } else { 4u64 };
             let idx_bytes_len = u64::try_from(idx_count)
                 .ok()
@@ -3269,88 +3312,129 @@ fn extract_blas_geometries(
                     indices.push(idx);
                 }
             }
-        } else {
-            let base_v = range.first_vertex;
-            for i in 0..idx_count {
-                let i_u32 = u32::try_from(i).map_err(|_| "BLAS vertex index overflow")?;
-                let idx = base_v
-                    .checked_add(i_u32)
-                    .ok_or("BLAS non-indexed vertex index overflow")?;
-                if idx > geom.max_vertex {
-                    return Err(format!(
-                        "BLAS vertex index {idx} exceeds max_vertex {}",
-                        geom.max_vertex
-                    ));
-                }
-                indices.push(idx);
-            }
-        }
 
-        let min_idx = indices.iter().copied().min().unwrap_or(0);
-        let max_idx = indices.iter().copied().max().unwrap_or(0);
-        let vtx_base = if indexed {
-            geom.data_address
+            let min_idx = indices.iter().copied().min().unwrap_or(0);
+            let max_idx = indices.iter().copied().max().unwrap_or(0);
+            let vtx_base = geom.data_address;
+            let span_count = u64::from(max_idx - min_idx);
+            let dense_span_bytes = span_count
+                .checked_mul(stride)
+                .and_then(|b| b.checked_add(12));
+            let dense_limit = (idx_count as u64).saturating_mul(4).max(64);
+            if let Some(span_bytes) =
+                dense_span_bytes.filter(|&b| span_count <= dense_limit && b <= MAX_CONTIGUOUS_VTX_BYTES)
+            {
+                let read_base = vtx_base
+                    .checked_add(
+                        u64::from(min_idx)
+                            .checked_mul(stride)
+                            .ok_or("BLAS vtx VA overflow")?,
+                    )
+                    .ok_or("BLAS vtx VA overflow")?;
+                let vb = read_va(read_base, span_bytes)?;
+                for p in 0..prim_count {
+                    let off0 = ((indices[p * 3] - min_idx) as usize) * (stride as usize);
+                    let off1 = ((indices[p * 3 + 1] - min_idx) as usize) * (stride as usize);
+                    let off2 = ((indices[p * 3 + 2] - min_idx) as usize) * (stride as usize);
+                    let mut v0 = read_f32x3_at(&vb, off0)?;
+                    let mut v1 = read_f32x3_at(&vb, off1)?;
+                    let mut v2 = read_f32x3_at(&vb, off2)?;
+                    if let Some(m) = &xform {
+                        v0 = transform_point(m, v0);
+                        v1 = transform_point(m, v1);
+                        v2 = transform_point(m, v2);
+                    }
+                    tris.push([v0, v1, v2]);
+                }
+            } else {
+                let mut vtx_cache: HashMap<u32, [f32; 3]> = HashMap::new();
+                for &idx in &indices {
+                    if let std::collections::hash_map::Entry::Vacant(e) = vtx_cache.entry(idx) {
+                        let va = vtx_base
+                            .checked_add(
+                                u64::from(idx)
+                                    .checked_mul(stride)
+                                    .ok_or("BLAS vtx VA overflow")?,
+                            )
+                            .ok_or("BLAS vtx VA overflow")?;
+                        let bytes = read_va(va, 12)?;
+                        e.insert(read_f32x3_at(&bytes, 0)?);
+                    }
+                }
+                for p in 0..prim_count {
+                    let mut v0 = vtx_cache[&indices[p * 3]];
+                    let mut v1 = vtx_cache[&indices[p * 3 + 1]];
+                    let mut v2 = vtx_cache[&indices[p * 3 + 2]];
+                    if let Some(m) = &xform {
+                        v0 = transform_point(m, v0);
+                        v1 = transform_point(m, v1);
+                        v2 = transform_point(m, v2);
+                    }
+                    tris.push([v0, v1, v2]);
+                }
+            }
         } else {
-            geom.data_address
+            let last_offset_u32 = u32::try_from(idx_count - 1)
+                .map_err(|_| "BLAS vertex index overflow")?;
+            let max_vtx = range
+                .first_vertex
+                .checked_add(last_offset_u32)
+                .ok_or("BLAS non-indexed vertex index overflow")?;
+            if max_vtx > geom.max_vertex {
+                return Err(format!(
+                    "BLAS vertex index {max_vtx} exceeds max_vertex {}",
+                    geom.max_vertex
+                ));
+            }
+            let vtx_base = geom
+                .data_address
                 .checked_add(u64::from(range.primitive_offset))
-                .ok_or("BLAS vertex VA overflow")?
-        };
-        let span_count = u64::from(max_idx - min_idx);
-        let dense_span_bytes = span_count
-            .checked_mul(stride)
-            .and_then(|b| b.checked_add(12));
-        let dense_limit = (idx_count as u64).saturating_mul(4).max(64);
-        let mut tris = Vec::with_capacity(prim_count);
-        if let Some(span_bytes) =
-            dense_span_bytes.filter(|&b| span_count <= dense_limit && b <= MAX_CONTIGUOUS_VTX_BYTES)
-        {
+                .ok_or("BLAS vertex VA overflow")?;
             let read_base = vtx_base
                 .checked_add(
-                    u64::from(min_idx)
+                    u64::from(range.first_vertex)
                         .checked_mul(stride)
                         .ok_or("BLAS vtx VA overflow")?,
                 )
                 .ok_or("BLAS vtx VA overflow")?;
-            let vb = read_va(read_base, span_bytes)?;
-            for p in 0..prim_count {
-                let off0 = ((indices[p * 3] - min_idx) as usize) * (stride as usize);
-                let off1 = ((indices[p * 3 + 1] - min_idx) as usize) * (stride as usize);
-                let off2 = ((indices[p * 3 + 2] - min_idx) as usize) * (stride as usize);
-                let mut v0 = read_f32x3_at(&vb, off0)?;
-                let mut v1 = read_f32x3_at(&vb, off1)?;
-                let mut v2 = read_f32x3_at(&vb, off2)?;
-                if let Some(m) = &xform {
-                    v0 = transform_point(m, v0);
-                    v1 = transform_point(m, v1);
-                    v2 = transform_point(m, v2);
+            let span_bytes = (idx_count as u64 - 1)
+                .checked_mul(stride)
+                .and_then(|b| b.checked_add(12))
+                .ok_or("BLAS vertex buffer span overflow")?;
+            if span_bytes <= MAX_CONTIGUOUS_VTX_BYTES {
+                let vb = read_va(read_base, span_bytes)?;
+                let stride_us = stride as usize;
+                for p in 0..prim_count {
+                    let off0 = (p * 3) * stride_us;
+                    let off1 = (p * 3 + 1) * stride_us;
+                    let off2 = (p * 3 + 2) * stride_us;
+                    let mut v0 = read_f32x3_at(&vb, off0)?;
+                    let mut v1 = read_f32x3_at(&vb, off1)?;
+                    let mut v2 = read_f32x3_at(&vb, off2)?;
+                    if let Some(m) = &xform {
+                        v0 = transform_point(m, v0);
+                        v1 = transform_point(m, v1);
+                        v2 = transform_point(m, v2);
+                    }
+                    tris.push([v0, v1, v2]);
                 }
-                tris.push([v0, v1, v2]);
-            }
-        } else {
-            let mut vtx_cache: HashMap<u32, [f32; 3]> = HashMap::new();
-            for &idx in &indices {
-                if let std::collections::hash_map::Entry::Vacant(e) = vtx_cache.entry(idx) {
-                    let va = vtx_base
-                        .checked_add(
-                            u64::from(idx)
-                                .checked_mul(stride)
-                                .ok_or("BLAS vtx VA overflow")?,
-                        )
-                        .ok_or("BLAS vtx VA overflow")?;
-                    let bytes = read_va(va, 12)?;
-                    e.insert(read_f32x3_at(&bytes, 0)?);
+            } else {
+                let mut cur_va = read_base;
+                for _ in 0..prim_count {
+                    let b0 = read_va(cur_va, 12)?;
+                    let b1 = read_va(cur_va + stride, 12)?;
+                    let b2 = read_va(cur_va + 2 * stride, 12)?;
+                    cur_va = cur_va.saturating_add(3 * stride);
+                    let mut v0 = read_f32x3_at(&b0, 0)?;
+                    let mut v1 = read_f32x3_at(&b1, 0)?;
+                    let mut v2 = read_f32x3_at(&b2, 0)?;
+                    if let Some(m) = &xform {
+                        v0 = transform_point(m, v0);
+                        v1 = transform_point(m, v1);
+                        v2 = transform_point(m, v2);
+                    }
+                    tris.push([v0, v1, v2]);
                 }
-            }
-            for p in 0..prim_count {
-                let mut v0 = vtx_cache[&indices[p * 3]];
-                let mut v1 = vtx_cache[&indices[p * 3 + 1]];
-                let mut v2 = vtx_cache[&indices[p * 3 + 2]];
-                if let Some(m) = &xform {
-                    v0 = transform_point(m, v0);
-                    v1 = transform_point(m, v1);
-                    v2 = transform_point(m, v2);
-                }
-                tris.push([v0, v1, v2]);
             }
         }
         geoms.push((geom_idx as u32, tris, opaque));
@@ -3421,7 +3505,8 @@ pub(crate) fn build_as_from_entry(
         build_tlas(&instances, opts).map_err(|e| format!("build_tlas failed: {e}"))?
     } else {
         let geoms = extract_blas_geometries(entry, &read_va)?;
-        let mut tris = Vec::new();
+        let total_tris: usize = geoms.iter().map(|(_, g, _)| g.len()).sum();
+        let mut tris = Vec::with_capacity(total_tris);
         for (geom_id, gtris, opaque) in geoms {
             for (p, [v0, v1, v2]) in gtris.into_iter().enumerate() {
                 tris.push(TriangleInput {
@@ -3650,7 +3735,8 @@ impl PreparedRtPipeline {
         sbt: RtSbtConfig,
         sbt_buffer_bytes: Option<u32>,
     ) -> Result<Binary, String> {
-        let mut var_bytes = Vec::with_capacity(44);
+        let want_fast_rt = rt_fast_traversal_enabled();
+        let mut var_bytes = Vec::with_capacity(45);
         var_bytes.extend_from_slice(&(raygen_idx as u32).to_le_bytes());
         var_bytes.extend_from_slice(&sbt_buffer_bytes.unwrap_or(u32::MAX).to_le_bytes());
         if let Some((s, b)) = sbt.sbt_buffer {
@@ -3666,8 +3752,9 @@ impl PreparedRtPipeline {
         var_bytes.extend_from_slice(&sbt.hit_stride.to_le_bytes());
         var_bytes.extend_from_slice(&sbt.callable_offset.to_le_bytes());
         var_bytes.extend_from_slice(&sbt.callable_stride.to_le_bytes());
+        var_bytes.push(u8::from(want_fast_rt));
         let key = super::isa_cache::compute_cache_key(
-            b"rt-uber-v1",
+            b"rt-uber-v2",
             &[&self.pipeline_digest, &var_bytes],
         );
         if let Some(hit) = super::isa_cache::lookup(&key) {
@@ -3697,7 +3784,10 @@ impl PreparedRtPipeline {
                 callables: &call_refs,
                 sbt,
             },
-            &CompilerOptions::default(),
+            &CompilerOptions {
+                rt_fast_traversal: want_fast_rt,
+                ..CompilerOptions::default()
+            },
             sbt_buffer_bytes,
         )
         .map_err(|e| format!("RDNA4 RT uber compiler error: {e:?}"))?;
