@@ -112,7 +112,7 @@ echo "=== update, rollback, remove"
 V "cd $B && ID=$ID ARCHN=$( [ "$ARCH" = amd64 ] && echo amd64 || echo aarch64 ) sh publish.sh 1.1"
 Q sync cat >/dev/null
 check "1.1 installs" "1" "$(Q get $ID | grep -c '1.1: done')"
-check "rollback to 1.0" "1" "$(V "opifex rollback $ID" | grep -c 'rolled back')"
+check "rollback to 1.0" "1" "$(Q rollback $ID | grep -c 'rolled back')"
 check "the 1.0 tree is back" "yes" "$(V "cmp -s $B/b1.0/bin/hello /var/lib/atrium/apps/$ID/bin/hello && echo yes")"
 check "remove" "1" "$(Q remove $ID | grep -c done)"
 check "gone" "none" "$(V "ls -d /var/lib/atrium/apps/$ID 2>/dev/null || echo none")"
