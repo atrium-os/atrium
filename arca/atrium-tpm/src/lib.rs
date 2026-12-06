@@ -3,6 +3,7 @@
 pub mod boot;
 pub mod client;
 pub mod crypto;
+pub mod efi_var;
 pub mod error;
 pub mod probe;
 pub mod secureboot;
@@ -16,6 +17,10 @@ pub use boot::{
 };
 
 pub use client::{session_type, Auth, PrimaryKeyPin, Session, TpmClient};
+pub use efi_var::{
+    enroll_auth_var_bundles, read_efi_var, read_secure_boot_status, write_efi_var,
+    EfiSecureBootStatus,
+};
 pub use error::{Result, TpmError};
 pub use probe::{
     check_firmware_advisory, probe_client, probe_system, FirmwareAdvisory, HardwareTier,

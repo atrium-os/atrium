@@ -1351,8 +1351,9 @@ fn probe_secure_boot() -> Result<curia::secure_boot::SecureBootStatus, String> {
 
 fn read_efi_setup_mode() -> curia::secure_boot::FirmwareMode {
     use curia::secure_boot::FirmwareMode;
-    let Ok(out) = std::process::Command::new("efivar")
-        .args(["-d", "8be4df61-93ca-11d2-aa0d-00e098032b8c-SetupMode"])
+    let bin = std::env::var("CURIA_ATRIUM_TPM_BIN").unwrap_or_else(|_| "atrium-tpm".into());
+    let Ok(out) = std::process::Command::new(&bin)
+        .arg("sb-status")
         .output()
     else {
         return FirmwareMode::Unknown;
@@ -1360,11 +1361,16 @@ fn read_efi_setup_mode() -> curia::secure_boot::FirmwareMode {
     if !out.status.success() {
         return FirmwareMode::Unknown;
     }
-    match String::from_utf8_lossy(&out.stdout).trim() {
-        "1" | "01" => FirmwareMode::SetupMode,
-        "0" | "00" => FirmwareMode::UserMode,
-        _ => FirmwareMode::Unknown,
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(val) = line.strip_prefix("setup_mode: ") {
+            return match val.trim() {
+                "true" => FirmwareMode::SetupMode,
+                "false" => FirmwareMode::UserMode,
+                _ => FirmwareMode::Unknown,
+            };
+        }
     }
+    FirmwareMode::Unknown
 }
 
 fn run_secure_boot_enrol(confirmation: &str) -> Result<String, String> {

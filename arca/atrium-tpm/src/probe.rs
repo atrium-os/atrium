@@ -116,12 +116,20 @@ pub struct ProbeReport {
     pub pcr_banks: Vec<String>,
     pub loader_measured: bool,
     pub secure_boot: SecureBootState,
+    pub setup_mode: Option<bool>,
     pub lockout: LockoutInfo,
     pub tier: HardwareTier,
 }
 
 impl ProbeReport {
     pub fn absent(secure_boot: SecureBootState) -> Self {
+        Self::absent_with_setup_mode(secure_boot, None)
+    }
+
+    pub fn absent_with_setup_mode(
+        secure_boot: SecureBootState,
+        setup_mode: Option<bool>,
+    ) -> Self {
         Self {
             present: false,
             interface: TpmInterface::None,
@@ -135,6 +143,7 @@ impl ProbeReport {
             pcr_banks: Vec::new(),
             loader_measured: false,
             secure_boot,
+            setup_mode,
             lockout: LockoutInfo::default(),
             tier: HardwareTier::N,
         }
@@ -177,6 +186,9 @@ impl ProbeReport {
             out.push_str(&format!("pcr_banks: {}\n", self.pcr_banks.join(", ")));
             out.push_str(&format!("loader_measured: {}\n", self.loader_measured));
             out.push_str(&format!("secure_boot: {}\n", self.secure_boot));
+            if let Some(sm) = self.setup_mode {
+                out.push_str(&format!("setup_mode: {sm}\n"));
+            }
             out.push_str(&format!(
                 "lockout: counter={} max_auth_fail={} interval_s={} recovery_s={}\n",
                 self.lockout.counter,
@@ -186,6 +198,9 @@ impl ProbeReport {
             ));
         } else {
             out.push_str(&format!("secure_boot: {}\n", self.secure_boot));
+            if let Some(sm) = self.setup_mode {
+                out.push_str(&format!("setup_mode: {sm}\n"));
+            }
         }
         out.push_str(&format!("tier: {}\n", self.tier));
         out
@@ -210,7 +225,10 @@ pub fn probe_system(swtpm_spec: Option<&str>) -> Result<ProbeReport> {
             let mut client = TpmClient::new(dev);
             probe_client(&mut client)
         }
-        Err(_) => Ok(ProbeReport::absent(detect_secure_boot())),
+        Err(_) => {
+            let (sb, sm) = detect_secure_boot_and_mode();
+            Ok(ProbeReport::absent_with_setup_mode(sb, sm))
+        }
     }
 }
 
@@ -247,10 +265,10 @@ pub fn probe_client<T: TpmTransport>(client: &mut TpmClient<T>) -> Result<ProbeR
     };
 
     let loader_measured = check_loader_measured(client).unwrap_or(false);
-    let secure_boot = if interface == TpmInterface::Swtpm {
-        SecureBootState::Off
+    let (secure_boot, setup_mode) = if interface == TpmInterface::Swtpm {
+        (SecureBootState::Off, None)
     } else {
-        detect_secure_boot()
+        detect_secure_boot_and_mode()
     };
 
     let firmware_advisory = check_firmware_advisory(manufacturer_id, firmware_v1, firmware_v2);
@@ -274,6 +292,7 @@ pub fn probe_client<T: TpmTransport>(client: &mut TpmClient<T>) -> Result<ProbeR
         pcr_banks,
         loader_measured,
         secure_boot,
+        setup_mode,
         lockout,
         tier,
     })
@@ -500,18 +519,64 @@ fn detect_freebsd_tpm_interface() -> TpmInterface {
 }
 
 #[cfg(target_os = "freebsd")]
-fn detect_secure_boot() -> SecureBootState {
-    if let Some(val) = sysctl_string("machdep.efi_secureboot") {
-        match val.trim() {
-            "1" | "true" | "enabled" => return SecureBootState::On,
-            "0" | "false" | "disabled" => return SecureBootState::Off,
-            _ => {}
+fn parse_bool_flag(raw: &str) -> Option<bool> {
+    match raw.trim() {
+        "1" | "true" | "enabled" | "on" => Some(true),
+        "0" | "false" | "disabled" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "freebsd")]
+fn detect_secure_boot_and_mode() -> (SecureBootState, Option<bool>) {
+    if let Ok(st) = crate::efi_var::read_secure_boot_status() {
+        let setup_mode = match st.setup_mode {
+            crate::secureboot::SetupMode::Setup => Some(true),
+            crate::secureboot::SetupMode::User => Some(false),
+            crate::secureboot::SetupMode::Unknown => None,
+        };
+        let sb = if st.secure_boot && st.setup_mode == crate::secureboot::SetupMode::User {
+            SecureBootState::On
+        } else {
+            SecureBootState::Off
+        };
+        return (sb, setup_mode);
+    }
+
+    let kenv_sm = crate::efi_var::read_kenv("atrium.efi.setup_mode")
+        .as_deref()
+        .and_then(parse_bool_flag);
+    if let Some(sb_on) = crate::efi_var::read_kenv("atrium.efi.secure_boot")
+        .as_deref()
+        .and_then(parse_bool_flag)
+    {
+        return (
+            if sb_on {
+                SecureBootState::On
+            } else {
+                SecureBootState::Off
+            },
+            kenv_sm,
+        );
+    }
+
+    for key in ["machdep.efi_secureboot", "machdep.efi.secure_boot"] {
+        if let Some(val) = sysctl_string(key).as_deref().and_then(parse_bool_flag) {
+            return (
+                if val {
+                    SecureBootState::On
+                } else {
+                    SecureBootState::Off
+                },
+                kenv_sm,
+            );
         }
     }
-    SecureBootState::Unknown
+
+    (SecureBootState::Unknown, kenv_sm)
 }
 
 #[cfg(not(target_os = "freebsd"))]
-fn detect_secure_boot() -> SecureBootState {
-    SecureBootState::Unknown
+fn detect_secure_boot_and_mode() -> (SecureBootState, Option<bool>) {
+    (SecureBootState::Unknown, None)
 }

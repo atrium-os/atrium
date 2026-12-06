@@ -12,12 +12,15 @@ use atrium_tpm::secureboot::{
     MicrosoftCaPolicy, SecureBootVarKind, MAX_AUTH_VAR_BYTES, MAX_ESL_BYTES, MAX_PE_IMAGE_BYTES,
     MAX_X509_DER_BYTES,
 };
+use atrium_tpm::efi_var::{enroll_auth_var_bundles, read_secure_boot_status};
 use atrium_tpm::{probe_system, Result, TpmError};
 
 fn usage() {
     eprintln!(
         "usage:\n  \
          atrium-tpm probe [--swtpm <UNIX_OR_TCP_SPEC>]\n  \
+         atrium-tpm sb-status\n  \
+         atrium-tpm sb-enroll --from-bundle-dir <DIR>\n  \
          atrium-tpm sb-inspect-esl <DB_ESL_FILE>\n  \
          atrium-tpm sb-inspect-auth <PK|KEK|db> <AUTH_FILE> [SIGNER_CERT_DER]\n  \
          atrium-tpm sb-pe-digest <EFI_IMAGE>\n  \
@@ -213,6 +216,49 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("atrium-tpm sb-pe-verify failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "sb-status" => match read_secure_boot_status() {
+            Ok(st) => {
+                print!("{}", st.format_text());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("atrium-tpm sb-status failed: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        "sb-enroll" => {
+            let Some("--from-bundle-dir") = args.get(2).map(String::as_str) else {
+                usage();
+                return ExitCode::from(2);
+            };
+            let Some(dir) = args.get(3) else {
+                usage();
+                return ExitCode::from(2);
+            };
+            let dir_path = Path::new(dir);
+            let read_var = |name: &str| read_capped(&dir_path.join(name), MAX_AUTH_VAR_BYTES);
+            let (db_auth, kek_auth, pk_auth) = match (
+                read_var("db.auth"),
+                read_var("KEK.auth"),
+                read_var("PK.auth"),
+            ) {
+                (Ok(d), Ok(k), Ok(p)) => (d, k, p),
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                    eprintln!("atrium-tpm sb-enroll failed reading bundle: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match enroll_auth_var_bundles(&db_auth, &kek_auth, &pk_auth) {
+                Ok(st) => {
+                    print!("{}", st.format_text());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("atrium-tpm sb-enroll failed: {e}");
                     ExitCode::FAILURE
                 }
             }
