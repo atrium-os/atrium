@@ -14,7 +14,11 @@ use atrium_liveupd::klp_driver::{KlpBackend, KlpError, KlpStatusSnapshot};
 use atrium_liveupd::sig::{derive_spki_key_id, parse_spki_pem_keys, sha256_bytes};
 use atrium_liveupd::status::{read_status_snapshot_bounded, LiveUpdateStatus};
 use opifex_catalog::boot::{BootFile, BootManifest};
+use opifex_catalog::cas::{
+    chunk_stream_to_store, encode_chunk, ChunkEncoding, FastCdcParams,
+};
 use opifex_catalog::Root;
+use sha2::{Digest, Sha256};
 use p256::ecdsa::{signature::hazmat::PrehashSigner, Signature, SigningKey, VerifyingKey};
 use p256::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
 
@@ -191,6 +195,9 @@ impl TestPaths {
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
             rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -247,6 +254,9 @@ fn happy_path_stage_nextboot_healthy_commit_and_permissions() {
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
             rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -408,6 +418,9 @@ fn happy_path_stage_nextboot_healthy_commit_and_permissions() {
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
             rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -458,6 +471,9 @@ fn stage_ab_supports_atrium_klp_sig_envelope_and_refuses_signature_and_hash_tamp
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
             rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -493,6 +509,9 @@ fn stage_ab_supports_atrium_klp_sig_envelope_and_refuses_signature_and_hash_tamp
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
             rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -525,6 +544,9 @@ fn stage_ab_supports_atrium_klp_sig_envelope_and_refuses_signature_and_hash_tamp
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
             rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -588,6 +610,9 @@ fn stage_ab_supports_atrium_klp_sig_envelope_and_refuses_signature_and_hash_tamp
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
             rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -634,6 +659,9 @@ fn stage_ab_refuses_symlinks_setuid_traversal_and_oversized_bundles() {
                 max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
             rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -678,6 +706,9 @@ fn stage_ab_refuses_symlinks_setuid_traversal_and_oversized_bundles() {
                 max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
             rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -715,6 +746,9 @@ fn stage_ab_refuses_symlinks_setuid_traversal_and_oversized_bundles() {
                     max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
             rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -747,6 +781,9 @@ fn stage_ab_refuses_symlinks_setuid_traversal_and_oversized_bundles() {
             max_bundle_bytes: 16,
             rootfs_image: None,
             rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -779,6 +816,9 @@ fn stage_ab_refuses_symlinks_setuid_traversal_and_oversized_bundles() {
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
             rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -819,6 +859,9 @@ fn failed_health_check_preserves_fallback_and_subsequent_fallback_boot_clears_pe
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
             rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -887,6 +930,9 @@ fn failed_health_check_preserves_fallback_and_subsequent_fallback_boot_clears_pe
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
             rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -945,6 +991,9 @@ fn failed_health_check_preserves_fallback_and_subsequent_fallback_boot_clears_pe
                 max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
             rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -996,6 +1045,9 @@ fn failed_health_check_preserves_fallback_and_subsequent_fallback_boot_clears_pe
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
             rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -1063,6 +1115,9 @@ fn explicit_rollback_requires_verified_fallback_kernel_and_switches_slot() {
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
             rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -1379,6 +1434,9 @@ fn lockstep_rootfs_stage_commit_refresh_base_and_rollback() {
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: Some(&v2_img),
             rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: Some(a_dev),
             slot_b_root: Some(b_dev),
             fsck_bin: None,
@@ -1439,6 +1497,9 @@ fn lockstep_rootfs_stage_commit_refresh_base_and_rollback() {
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: Some(&v2_img),
             rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: Some(a_dev),
             slot_b_root: Some(b_dev),
             fsck_bin: None,
@@ -1556,6 +1617,9 @@ fn lockstep_rootfs_fail_closed_negative_controls() {
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: Some(&v2_img),
             rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: Some(a_dev),
             slot_b_root: Some(b_dev),
             fsck_bin: None,
@@ -1589,6 +1653,9 @@ fn lockstep_rootfs_fail_closed_negative_controls() {
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: Some(&bad_img),
             rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: Some(a_dev),
             slot_b_root: Some(b_dev),
             fsck_bin: None,
@@ -1717,6 +1784,9 @@ fn lockstep_chunked_rootfs_stage_commit_and_rollback() {
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
             rootfs_chunks_dir: Some(&chunks_dir),
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: Some(a_dev),
             slot_b_root: Some(b_dev),
             fsck_bin: None,
@@ -1831,6 +1901,9 @@ fn lockstep_chunked_rootfs_negative_controls() {
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: Some(&dummy_img),
             rootfs_chunks_dir: Some(&chunks_dir),
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: Some(a_dev),
             slot_b_root: Some(b_dev),
             fsck_bin: None,
@@ -1864,6 +1937,9 @@ fn lockstep_chunked_rootfs_negative_controls() {
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
             rootfs_chunks_dir: Some(&chunks_dir),
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: Some(a_dev),
             slot_b_root: Some(b_dev),
             fsck_bin: None,
@@ -1900,6 +1976,9 @@ fn lockstep_chunked_rootfs_negative_controls() {
                 max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
                 rootfs_image: None,
                 rootfs_chunks_dir: Some(&chunks_dir),
+                rootfs_cas_index: None,
+                rootfs_cas_store: None,
+                rootfs_seed: None,
                 slot_a_root: Some(a_dev),
                 slot_b_root: Some(b_dev),
                 fsck_bin: None,
@@ -1933,6 +2012,9 @@ fn lockstep_chunked_rootfs_negative_controls() {
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
             rootfs_chunks_dir: Some(&chunks_dir),
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: Some(a_dev),
             slot_b_root: Some(b_dev),
             fsck_bin: None,
@@ -1971,6 +2053,9 @@ fn lockstep_chunked_rootfs_negative_controls() {
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
             rootfs_chunks_dir: Some(&bad_chunks_dir),
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
             slot_a_root: Some(a_dev),
             slot_b_root: Some(b_dev),
             fsck_bin: None,
@@ -1993,4 +2078,209 @@ fn lockstep_chunked_rootfs_negative_controls() {
     assert!(RootfsManifest::parse(
         format!("atrium-rootfs-manifest/1\nrelease 16.0\nfstype tessera\nsha256 {z}\nsize 1048577\nchunk_size 1048577\nchunk 0 1048577 {z}\n").as_bytes()
     ).is_err());
+}
+
+#[test]
+fn lockstep_cas_delta_rootfs_stage_seed_bitrot_and_negative_controls() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = TestPaths::new(dir.path());
+    let (_sk, sk_pem, pk_pem, _key_id, bk) = gen_keypair(0x63);
+    paths.seed_slot_a_active("16.0-v1", &sk_pem, &pk_pem, dir.path(), &bk);
+
+    let root_a_img = dir.path().join("root-a.raw");
+    let root_b_img = dir.path().join("root-b.raw");
+    // Build a deterministic 2.5 MiB v1 rootfs and a v2 rootfs where only 24 KiB near the middle changes.
+    let mut v1_bytes = vec![0u8; 2_560 * 1024];
+    let mut s = 0x55aa_1234_9876_fedcu64;
+    for b in &mut v1_bytes {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        *b = (s >> 16) as u8;
+    }
+    let mut v2_bytes = v1_bytes.clone();
+    for (idx, b) in v2_bytes[1_200 * 1024..1_224 * 1024].iter_mut().enumerate() {
+        *b ^= ((idx.wrapping_mul(17).wrapping_add(31)) & 0xff) as u8;
+    }
+
+    fs::write(&root_a_img, &v1_bytes).unwrap();
+    let orig_b = vec![0xEEu8; v2_bytes.len()];
+    fs::write(&root_b_img, &orig_b).unwrap();
+
+    let a_bootfile = paths.boot_dir.join("kernel.A/kernel");
+    let a_dev = root_a_img.to_str().unwrap();
+    let b_dev = root_b_img.to_str().unwrap();
+    let mf_a = format!("ufs:{a_dev}");
+
+    // Pack v2 into a CAS store + canonical .casidx.
+    let cas_store = dir.path().join("cas-store");
+    let (cas_idx, _) = chunk_stream_to_store(
+        std::io::Cursor::new(&v2_bytes),
+        &cas_store,
+        FastCdcParams::default(),
+        ChunkEncoding::Deflate,
+        16 * 1024 * 1024,
+    )
+    .unwrap();
+    let cas_idx_text = cas_idx.to_canonical_string();
+    let cas_idx_sha = hex::encode(Sha256::digest(cas_idx_text.as_bytes()));
+    let cas_idx_path = dir.path().join("v2.casidx");
+    fs::write(&cas_idx_path, cas_idx_text.as_bytes()).unwrap();
+
+    // Sign v2 boot.manifest with rootfs.manifest naming cas_index_sha256 + cas_index_size.
+    let fix_v2 = create_signed_bundle(dir.path(), "16.0-v2", &sk_pem, &pk_pem);
+    let kdir = fix_v2.bundle_dir.join("boot/kernel");
+    let v2_sha = hex::encode(Sha256::digest(&v2_bytes));
+    let rm_text = format!(
+        "atrium-rootfs-manifest/1\nrelease 16.0-v2\nfstype ufs\nsha256 {v2_sha}\nsize {}\nmount_options rw\ncas_index_sha256 {cas_idx_sha}\ncas_index_size {}\n",
+        v2_bytes.len(),
+        cas_idx_text.len()
+    );
+    fs::write(kdir.join("rootfs.manifest"), rm_text.as_bytes()).unwrap();
+    let bm = BootManifest::new(
+        "16.0-v2",
+        vec![
+            BootFile { path: "/boot/kernel/kernel".into(), sha256: sha256_bytes(&fs::read(kdir.join("kernel")).unwrap()) },
+            BootFile { path: "/boot/kernel/linker.hints".into(), sha256: sha256_bytes(&fs::read(kdir.join("linker.hints")).unwrap()) },
+            BootFile { path: "/boot/kernel/rootfs.manifest".into(), sha256: sha256_bytes(rm_text.as_bytes()) },
+            BootFile { path: "/boot/kernel/tessera_fs.ko".into(), sha256: sha256_bytes(&fs::read(kdir.join("tessera_fs.ko")).unwrap()) },
+        ],
+        vec!["kern.hz".into()],
+    )
+    .unwrap();
+    let signed = bm.sign(&sk_pem, &pk_pem).unwrap();
+    fs::write(&fix_v2.manifest_path, &signed.raw).unwrap();
+    fs::write(&fix_v2.sig_path, signed.sig_line()).unwrap();
+
+    // 1. Negative control: CAS index SHA mismatch against signed rootfs.manifest refused BEFORE touching Slot B.
+    let bad_idx_path = dir.path().join("bad.casidx");
+    fs::write(&bad_idx_path, cas_idx_text.as_bytes()).unwrap();
+    let mut wrong_idx_bytes = fs::read(&bad_idx_path).unwrap();
+    let last_i = wrong_idx_bytes.len() - 2;
+    wrong_idx_bytes[last_i] = if wrong_idx_bytes[last_i] == b'a' { b'b' } else { b'a' };
+    fs::write(&bad_idx_path, &wrong_idx_bytes).unwrap();
+    assert!(stage_ab(
+        &StageAbRequest {
+            bundle_dir: &fix_v2.bundle_dir,
+            manifest_path: &fix_v2.manifest_path,
+            sig_path: &fix_v2.sig_path,
+            boot_keys: std::slice::from_ref(&bk),
+            root: None,
+            boot_dir: &paths.boot_dir,
+            ab_state_path: &paths.ab_state_path,
+            state_path: &paths.state_path,
+            snapshot_path: &paths.snapshot_path,
+            bootfile_override: Some(a_bootfile.to_str().unwrap()),
+            reason: None,
+            tpm_tier: TpmTier::N,
+            max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            rootfs_chunks_dir: None,
+            rootfs_cas_index: Some(&bad_idx_path),
+            rootfs_cas_store: Some(&cas_store),
+            rootfs_seed: None,
+            slot_a_root: Some(a_dev),
+            slot_b_root: Some(b_dev),
+            fsck_bin: None,
+            mountfrom_override: Some(&mf_a),
+            allow_file_target: true,
+        },
+        &MockKlpBackend,
+    )
+    .is_err());
+    assert_eq!(fs::read(&root_b_img).unwrap(), orig_b);
+    assert!(!paths.boot_dir.join("nextboot.conf").exists());
+
+    // 2. Negative control: decompression bomb in missing CAS chunk refused BEFORE touching Slot B.
+    let v1_cuts = opifex_catalog::cas::fastcdc_split(&v1_bytes, FastCdcParams::default()).unwrap();
+    let v1_hashes: std::collections::HashSet<[u8; 32]> = v1_cuts
+        .iter()
+        .map(|&(a, b)| sha256_bytes(&v1_bytes[a..b]))
+        .collect();
+    let missing_chunk = cas_idx
+        .chunks
+        .iter()
+        .find(|c| !v1_hashes.contains(&c.sha256))
+        .cloned()
+        .expect("changed slice must yield a missing chunk");
+    let missing_rel = opifex_catalog::cas::CasIndex::chunk_rel_path(&missing_chunk.sha256, cas_idx.encoding);
+    let missing_path = cas_store.join(&missing_rel);
+    let orig_missing_wire = fs::read(&missing_path).unwrap();
+    let bomb_wire = encode_chunk(&vec![b'B'; missing_chunk.size as usize + 4096], ChunkEncoding::Deflate).unwrap();
+    fs::write(&missing_path, &bomb_wire).unwrap();
+    assert!(stage_ab(
+        &StageAbRequest {
+            bundle_dir: &fix_v2.bundle_dir,
+            manifest_path: &fix_v2.manifest_path,
+            sig_path: &fix_v2.sig_path,
+            boot_keys: std::slice::from_ref(&bk),
+            root: None,
+            boot_dir: &paths.boot_dir,
+            ab_state_path: &paths.ab_state_path,
+            state_path: &paths.state_path,
+            snapshot_path: &paths.snapshot_path,
+            bootfile_override: Some(a_bootfile.to_str().unwrap()),
+            reason: None,
+            tpm_tier: TpmTier::N,
+            max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            rootfs_chunks_dir: None,
+            rootfs_cas_index: Some(&cas_idx_path),
+            rootfs_cas_store: Some(&cas_store),
+            rootfs_seed: None,
+            slot_a_root: Some(a_dev),
+            slot_b_root: Some(b_dev),
+            fsck_bin: None,
+            mountfrom_override: Some(&mf_a),
+            allow_file_target: true,
+        },
+        &MockKlpBackend,
+    )
+    .is_err());
+    assert_eq!(fs::read(&root_b_img).unwrap(), orig_b);
+    fs::write(&missing_path, &orig_missing_wire).unwrap();
+
+    // 3. Corrupt 1 byte inside v1 seed BEFORE staging (simulated on-disk bitrot in one seed chunk):
+    //    Pass 1 misses that chunk in seed_index and pulls the clean copy from cas_store!
+    let mut corrupt_seed_bytes = v1_bytes.clone();
+    corrupt_seed_bytes[100] ^= 0xff;
+    let corrupt_seed_path = dir.path().join("corrupt-seed.raw");
+    fs::write(&corrupt_seed_path, &corrupt_seed_bytes).unwrap();
+
+    let out = stage_ab(
+        &StageAbRequest {
+            bundle_dir: &fix_v2.bundle_dir,
+            manifest_path: &fix_v2.manifest_path,
+            sig_path: &fix_v2.sig_path,
+            boot_keys: std::slice::from_ref(&bk),
+            root: None,
+            boot_dir: &paths.boot_dir,
+            ab_state_path: &paths.ab_state_path,
+            state_path: &paths.state_path,
+            snapshot_path: &paths.snapshot_path,
+            bootfile_override: Some(a_bootfile.to_str().unwrap()),
+            reason: Some("cas delta rootfs v2".into()),
+            tpm_tier: TpmTier::N,
+            max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            rootfs_chunks_dir: None,
+            rootfs_cas_index: Some(&cas_idx_path),
+            rootfs_cas_store: Some(&cas_store),
+            rootfs_seed: Some(&corrupt_seed_path),
+            slot_a_root: Some(a_dev),
+            slot_b_root: Some(b_dev),
+            fsck_bin: None,
+            mountfrom_override: Some(&mf_a),
+            allow_file_target: true,
+        },
+        &MockKlpBackend,
+    )
+    .unwrap();
+    let ds = out.delta_stats.expect("expected CAS delta stats");
+    assert!(
+        ds.reused_seed_bytes > (v2_bytes.len() as u64) * 70 / 100,
+        "ds={ds:?}"
+    );
+    assert!(ds.remote_wire_bytes < (v2_bytes.len() as u64) / 3, "ds={ds:?}");
+    assert_eq!(fs::read(&root_b_img).unwrap(), v2_bytes);
 }

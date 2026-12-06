@@ -26,6 +26,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub mod boot;
+pub mod cas;
 pub mod driver;
 pub mod font;
 pub mod runtime;
@@ -51,9 +52,25 @@ pub type Hash = [u8; 32];
 pub fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
 
 pub fn unhex32(s: &str) -> Option<Hash> {
-    if s.len() != 64 { return None; }
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     let mut o = [0u8; 32];
-    for i in 0..32 { o[i] = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?; }
+    for i in 0..32 {
+        o[i] = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(o)
+}
+
+/// Strict canonical lowercase 64-hex SHA-256 decoder for CAS indexes and chunk keys.
+pub fn unhex32_lower(s: &str) -> Option<Hash> {
+    if s.len() != 64 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut o = [0u8; 32];
+    for i in 0..32 {
+        o[i] = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
     Some(o)
 }
 
@@ -335,6 +352,19 @@ pub struct Release {
     /// The publisher record whose key signed (C7); empty for root.toml keys.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub publisher: String,
+    /// Optional SHA-256 hex of the canonical `atrium-cas-index/1` file for differential downloads.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cas_index_sha256: String,
+    /// Byte length of the canonical CAS index file.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cas_index_size: u64,
+    /// Static HTTPS mirror bases serving `indexes/<sha>.casidx` and `chunks/<aa>/<bb>/<sha>.<ext>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cas_urls: Vec<String>,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -524,6 +554,30 @@ pub fn check_release(r: &Release, s: &Scope) -> Result<(), String> {
     if r.urls.is_empty() || !r.urls.iter().all(|u| u.starts_with("https://")) {
         return Err(format!("{what}: urls must be https"));
     }
+    let has_any_cas =
+        !r.cas_index_sha256.is_empty() || r.cas_index_size != 0 || !r.cas_urls.is_empty();
+    if has_any_cas {
+        if unhex32_lower(&r.cas_index_sha256).is_none()
+            || r.cas_index_size == 0
+            || r.cas_index_size > cas::MAX_CAS_INDEX_BYTES as u64
+        {
+            return Err(format!("{what}: invalid cas_index_sha256 or cas_index_size"));
+        }
+        if r.cas_urls.is_empty()
+            || r.cas_urls.len() > 16
+            || !r.cas_urls.iter().all(|u| {
+                u.len() <= 2048
+                    && u.strip_prefix("https://").is_some_and(|rest| {
+                        let host = rest.split('/').next().unwrap_or("");
+                        !host.is_empty()
+                            && !host.contains('@')
+                            && rest.bytes().all(|b| b.is_ascii_graphic())
+                    })
+            })
+        {
+            return Err(format!("{what}: cas_urls must be plain https URLs"));
+        }
+    }
     Ok(())
 }
 
@@ -688,6 +742,9 @@ pub fn release_entry(pkg: &Path, arch: &str, archive_sha256: &str, archive_size:
             id: d.id, version: d.version, arch: arch.into(), kind: d.kind, signer: key_id(signer_pem)?,
             manifest, sig: sig.trim().into(), archive_sha256: archive_sha256.into(), archive_size, urls,
             publisher: String::new(),
+            cas_index_sha256: String::new(),
+            cas_index_size: 0,
+            cas_urls: Vec::new(),
         }),
         yank: None,
         locations: None,

@@ -83,6 +83,7 @@ fn main() -> ExitCode {
         "catalog"   => catalog::cmd(&args[2..]),
         "token"     => token::cmd(&args[2..]),
         "sign"      => cmd_sign(&args[2..]),
+        "cas-pack"  => cmd_cas_pack(&args[2..]),
         "component-users" | "components" | "app-updates" | "describe" | "search" | "installed" | "get" | "sync" | "remove" | "side-load"
         | "updates" | "update-care" | "tick" | "refresh-base" | "catalogs" | "follow" | "unfollow" | "klp-list" | "klp-apply" | "stage-os" => ask_daemon(&args[1..]),
         "help" | "-h" | "--help" => { usage(); Ok(()) }
@@ -101,6 +102,8 @@ fn usage() {
            pack <bundle-dir> [--components <build.tsv>] [--sign <key.pem>]\n      \
              Index every file, name the index in atrium.toml, sign it.\n  \
            archive <packed-dir> <out.insula>   Write the .insula archive (INSB v2).\n  \
+           cas-pack <input> --index-out <path> --store-dir <dir> [--encoding raw|deflate]\n      \
+             Chunk a file or .insula archive into a static CAS store and write its .casidx.\n  \
            unarchive <file.insula> <new-dir>   Unpack one (the publishing pipeline; not sandboxed).\n  \
            install <bundle-dir> [--allow-unsigned] [--root <dir>] [--sysroot <dir>]\n      \
              Install a pre-built signed bundle into the Portcullis app tree.\n  \
@@ -146,7 +149,7 @@ fn usage() {
            updates             what is waiting, and why\n  \
            klp-list            list verified boot-key-signed KLP live-patch catalog releases\n  \
            klp-apply [<id>]    download, verify, stage, and apply pending KLP patch(es) (root)\n  \
-           stage-os --bundle-dir <dir> --manifest <path> --sig <path> [--rootfs-image <path> | --rootfs-chunks-dir <dir>] [--slot-a-root <dev> --slot-b-root <dev>] [--reason <text>]   stage verified lockstep OS bundle into inactive A/B slot (root)\n  \
+           stage-os --bundle-dir <dir> --manifest <path> --sig <path> [--rootfs-image <path> | --rootfs-chunks-dir <dir> | --rootfs-cas-url <https://...> | (--rootfs-cas-index <path> --rootfs-cas-store <dir>)] [--rootfs-seed <path>] [--slot-a-root <dev> --slot-b-root <dev>] [--reason <text>]   stage verified lockstep OS bundle into inactive A/B slot (root)\n  \
            update-care <id> notify|auto   wait for me / the publisher's timing\n  \
            tick                the daily round now (root)\n  \
            refresh-base        give every app the base's current rtld and libraries (root; after a base update)\n  \
@@ -466,12 +469,48 @@ fn ask_daemon(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn cmd_cas_pack(args: &[String]) -> Result<(), String> {
+    use opifex_catalog::cas::{pack_file_to_store, ChunkEncoding, MAX_TARGET_SIZE};
+
+    let mut input: Option<String> = None;
+    let mut index_out: Option<String> = None;
+    let mut store_dir: Option<String> = None;
+    let mut encoding = ChunkEncoding::Deflate;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--index-out" if i + 1 < args.len() => { index_out = Some(args[i + 1].clone()); i += 1; }
+            "--store-dir" if i + 1 < args.len() => { store_dir = Some(args[i + 1].clone()); i += 1; }
+            "--encoding" if i + 1 < args.len() => { encoding = ChunkEncoding::parse(&args[i + 1])?; i += 1; }
+            s if !s.starts_with('-') && input.is_none() => { input = Some(s.to_string()); }
+            other => return Err(format!("cas-pack: unknown argument {other}")),
+        }
+        i += 1;
+    }
+    let input = input.ok_or("cas-pack <input> --index-out <path> --store-dir <dir>")?;
+    let index_out = index_out.ok_or("cas-pack requires --index-out <path>")?;
+    let store_dir = store_dir.ok_or("cas-pack requires --store-dir <dir>")?;
+    let summary = pack_file_to_store(
+        Path::new(&input),
+        Path::new(&index_out),
+        Path::new(&store_dir),
+        encoding,
+        MAX_TARGET_SIZE,
+    )?;
+    println!("{}", serde_json::to_string(&summary).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
 fn build_stage_os_request(args: &[String]) -> Result<opifex::proto::Request, String> {
     let mut bundle_dir: Option<String> = None;
     let mut manifest: Option<String> = None;
     let mut sig: Option<String> = None;
     let mut rootfs_image: Option<String> = None;
     let mut rootfs_chunks_dir: Option<String> = None;
+    let mut rootfs_cas_index: Option<String> = None;
+    let mut rootfs_cas_store: Option<String> = None;
+    let mut rootfs_cas_url: Option<String> = None;
+    let mut rootfs_seed: Option<String> = None;
     let mut slot_a_root: Option<String> = None;
     let mut slot_b_root: Option<String> = None;
     let mut reason: Option<String> = None;
@@ -489,6 +528,10 @@ fn build_stage_os_request(args: &[String]) -> Result<opifex::proto::Request, Str
             "--sig" => { sig = Some(next_val(i, "--sig")?); i += 1; }
             "--rootfs-image" => { rootfs_image = Some(next_val(i, "--rootfs-image")?); i += 1; }
             "--rootfs-chunks-dir" => { rootfs_chunks_dir = Some(next_val(i, "--rootfs-chunks-dir")?); i += 1; }
+            "--rootfs-cas-index" => { rootfs_cas_index = Some(next_val(i, "--rootfs-cas-index")?); i += 1; }
+            "--rootfs-cas-store" => { rootfs_cas_store = Some(next_val(i, "--rootfs-cas-store")?); i += 1; }
+            "--rootfs-cas-url" => { rootfs_cas_url = Some(next_val(i, "--rootfs-cas-url")?); i += 1; }
+            "--rootfs-seed" => { rootfs_seed = Some(next_val(i, "--rootfs-seed")?); i += 1; }
             "--slot-a-root" => { slot_a_root = Some(next_val(i, "--slot-a-root")?); i += 1; }
             "--slot-b-root" => { slot_b_root = Some(next_val(i, "--slot-b-root")?); i += 1; }
             "--reason" => { reason = Some(next_val(i, "--reason")?); i += 1; }
@@ -503,6 +546,10 @@ fn build_stage_os_request(args: &[String]) -> Result<opifex::proto::Request, Str
         sig: sig.ok_or("stage-os requires --sig <path>")?,
         rootfs_image,
         rootfs_chunks_dir,
+        rootfs_cas_index,
+        rootfs_cas_store,
+        rootfs_cas_url,
+        rootfs_seed,
         slot_a_root,
         slot_b_root,
         reason,

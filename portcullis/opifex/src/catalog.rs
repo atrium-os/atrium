@@ -144,7 +144,37 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
             };
             let mut e = oc::release_entry(Path::new(pkg), &one("arch")?, &sha, bytes.len() as u64,
                                           flags.get("url").cloned().unwrap_or_default(), &pem, now())?;
-            e.release.as_mut().expect("a release").publisher = publisher;
+            if let Some(rel) = e.release.as_mut() {
+                rel.publisher = publisher;
+                if let Some(idx_path) = flags.get("cas-index").and_then(|v| v.last()) {
+                    use std::io::Read;
+                    let idx_f = oc::cas::open_readonly_nofollow(Path::new(idx_path))?;
+                    let mut idx_bytes = Vec::new();
+                    idx_f
+                        .take(oc::cas::MAX_CAS_INDEX_BYTES as u64 + 1)
+                        .read_to_end(&mut idx_bytes)
+                        .map_err(|err| format!("{idx_path}: {err}"))?;
+                    if idx_bytes.len() > oc::cas::MAX_CAS_INDEX_BYTES {
+                        return Err(format!("{idx_path}: exceeds MAX_CAS_INDEX_BYTES"));
+                    }
+                    let idx_text = std::str::from_utf8(&idx_bytes)
+                        .map_err(|_| format!("{idx_path}: not valid UTF-8"))?;
+                    let parsed = oc::cas::CasIndex::parse(idx_text)?;
+                    let arc_sha_bytes = <[u8; 32]>::from(Sha256::digest(&bytes));
+                    if parsed.target_size != bytes.len() as u64 || parsed.target_sha256 != arc_sha_bytes {
+                        return Err(format!("{idx_path}: CAS index disagrees with {archive}"));
+                    }
+                    let cas_urls = flags.get("cas-url").cloned().unwrap_or_default();
+                    if cas_urls.is_empty() || !cas_urls.iter().all(|u| opifex::fetch::plain_https(u)) {
+                        return Err("catalog add: --cas-index requires valid https --cas-url".into());
+                    }
+                    rel.cas_index_sha256 = oc::hex(&Sha256::digest(&idx_bytes));
+                    rel.cas_index_size = idx_bytes.len() as u64;
+                    rel.cas_urls = cas_urls;
+                } else if flags.contains_key("cas-url") {
+                    return Err("catalog add: --cas-url requires --cas-index".into());
+                }
+            }
             let n = log.append(&[e])?;
             println!("opifex: added entry {} (archive sha256 {sha}); sign a new head to publish it", n - 1);
             Ok(())

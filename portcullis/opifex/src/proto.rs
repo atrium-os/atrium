@@ -84,6 +84,14 @@ pub enum Request {
         #[serde(default)]
         rootfs_chunks_dir: Option<String>,
         #[serde(default)]
+        rootfs_cas_index: Option<String>,
+        #[serde(default)]
+        rootfs_cas_store: Option<String>,
+        #[serde(default)]
+        rootfs_cas_url: Option<String>,
+        #[serde(default)]
+        rootfs_seed: Option<String>,
+        #[serde(default)]
         slot_a_root: Option<String>,
         #[serde(default)]
         slot_b_root: Option<String>,
@@ -164,7 +172,11 @@ pub fn ask(req: &Request) -> Result<Response, String> {
     use std::io::{BufRead, Read, Write};
     let sock = std::env::var("OPIFEX_SOCKET").unwrap_or_else(|_| SOCKET.into());
     let mut s = std::os::unix::net::UnixStream::connect(&sock).map_err(|e| format!("opifexd ({sock}): {e}"))?;
-    s.set_read_timeout(Some(std::time::Duration::from_secs(30))).map_err(|e| e.to_string())?;
+    let timeout_secs = match req {
+        Request::StageOs { .. } | Request::Install { .. } | Request::Tick => 600,
+        _ => 30,
+    };
+    s.set_read_timeout(Some(std::time::Duration::from_secs(timeout_secs))).map_err(|e| e.to_string())?;
     let mut line = serde_json::to_string(req).map_err(|e| e.to_string())?;
     line.push('\n');
     s.write_all(line.as_bytes()).map_err(|e| e.to_string())?;

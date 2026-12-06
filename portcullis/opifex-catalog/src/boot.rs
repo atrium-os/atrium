@@ -923,6 +923,269 @@ impl KlpCatalogEntry {
     }
 }
 
+pub const ROOTFS_MANIFEST_MAGIC: &str = "atrium-rootfs-manifest/1";
+pub const MAX_ROOTFS_MANIFEST_BYTES: usize = 128 * 1024;
+pub const MAX_ROOTFS_IMAGE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub const MIN_ROOTFS_CHUNK_BYTES: u64 = 1024 * 1024;
+pub const MAX_ROOTFS_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_ROOTFS_CHUNKS: usize = 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootfsChunk {
+    pub index: u32,
+    pub size: u64,
+    pub sha256: [u8; 32],
+}
+
+/// Shared strict parser for canonical `atrium-rootfs-manifest/1` (`atrium-liveupd` + `opifexd`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootfsManifest {
+    pub release: String,
+    pub fstype: String,
+    pub sha256: [u8; 32],
+    pub size: u64,
+    pub mount_options: String,
+    pub chunk_size: Option<u64>,
+    pub chunks: Vec<RootfsChunk>,
+    pub cas_index_sha256: Option<[u8; 32]>,
+    pub cas_index_size: Option<u64>,
+}
+
+pub fn validate_rootfs_fstype(fstype: &str) -> Result<(), String> {
+    match fstype {
+        "tessera" | "ufs" => Ok(()),
+        _ => Err(format!(
+            "unsupported rootfs fstype '{fstype}' (expected 'tessera' or 'ufs')"
+        )),
+    }
+}
+
+pub fn validate_rootfs_mount_options(opts: &str) -> Result<(), String> {
+    match opts {
+        "ro" | "rw" => Ok(()),
+        _ => Err(format!(
+            "unsupported rootfs mount_options '{opts}' (expected 'ro' or 'rw')"
+        )),
+    }
+}
+
+impl RootfsManifest {
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.is_empty() || bytes.len() > MAX_ROOTFS_MANIFEST_BYTES {
+            return Err(format!(
+                "rootfs.manifest length {} outside 1..={MAX_ROOTFS_MANIFEST_BYTES}",
+                bytes.len()
+            ));
+        }
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| "rootfs.manifest is not valid UTF-8".to_string())?;
+        if text.bytes().any(|b| b == 0 || b == b'\r' || (b < 0x20 && b != b'\n')) {
+            return Err("rootfs.manifest contains control or CR/NUL bytes".into());
+        }
+
+        let mut lines = text.lines().filter(|l| !l.is_empty());
+        let first = lines.next().ok_or("empty rootfs.manifest")?;
+        if first != ROOTFS_MANIFEST_MAGIC {
+            return Err(format!("expected '{ROOTFS_MANIFEST_MAGIC}' header"));
+        }
+
+        let mut release: Option<String> = None;
+        let mut fstype: Option<String> = None;
+        let mut sha256: Option<[u8; 32]> = None;
+        let mut size: Option<u64> = None;
+        let mut mount_options: Option<String> = None;
+        let mut chunk_size: Option<u64> = None;
+        let mut chunks: Vec<RootfsChunk> = Vec::new();
+        let mut cas_index_sha256: Option<[u8; 32]> = None;
+        let mut cas_index_size: Option<u64> = None;
+
+        for line in lines {
+            let Some((key, val)) = line.split_once(' ') else {
+                return Err(format!("malformed rootfs.manifest line '{line}'"));
+            };
+            if val.is_empty() || val.contains('\t') || (key != "chunk" && val.contains(' ')) {
+                return Err(format!("invalid value for '{key}' in rootfs.manifest"));
+            }
+            match key {
+                "release" => {
+                    if release.is_some() {
+                        return Err("duplicate 'release' in rootfs.manifest".into());
+                    }
+                    if val.len() > MAX_RELEASE_LEN
+                        || !val.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+')
+                        })
+                    {
+                        return Err("invalid 'release' token in rootfs.manifest".into());
+                    }
+                    release = Some(val.to_owned());
+                }
+                "fstype" => {
+                    if fstype.is_some() {
+                        return Err("duplicate 'fstype' in rootfs.manifest".into());
+                    }
+                    validate_rootfs_fstype(val)?;
+                    fstype = Some(val.to_owned());
+                }
+                "sha256" => {
+                    if sha256.is_some() {
+                        return Err("duplicate 'sha256' in rootfs.manifest".into());
+                    }
+                    sha256 = Some(lower_hex32(val, "sha256")?);
+                }
+                "size" => {
+                    if size.is_some() {
+                        return Err("duplicate 'size' in rootfs.manifest".into());
+                    }
+                    let parsed: u64 = val
+                        .parse()
+                        .map_err(|_| "invalid 'size' integer in rootfs.manifest")?;
+                    if parsed == 0 || parsed > MAX_ROOTFS_IMAGE_BYTES {
+                        return Err(format!(
+                            "rootfs size {parsed} out of bounds (1..={MAX_ROOTFS_IMAGE_BYTES})"
+                        ));
+                    }
+                    size = Some(parsed);
+                }
+                "mount_options" => {
+                    if mount_options.is_some() {
+                        return Err("duplicate 'mount_options' in rootfs.manifest".into());
+                    }
+                    validate_rootfs_mount_options(val)?;
+                    mount_options = Some(val.to_owned());
+                }
+                "chunk_size" => {
+                    if chunk_size.is_some() {
+                        return Err("duplicate 'chunk_size' in rootfs.manifest".into());
+                    }
+                    let parsed: u64 = val
+                        .parse()
+                        .map_err(|_| "invalid 'chunk_size' integer in rootfs.manifest")?;
+                    if !(MIN_ROOTFS_CHUNK_BYTES..=MAX_ROOTFS_CHUNK_BYTES).contains(&parsed)
+                        || (parsed % 4096) != 0
+                    {
+                        return Err(format!(
+                            "chunk_size {parsed} must be 4096-aligned in {MIN_ROOTFS_CHUNK_BYTES}..={MAX_ROOTFS_CHUNK_BYTES}"
+                        ));
+                    }
+                    chunk_size = Some(parsed);
+                }
+                "chunk" => {
+                    if chunks.len() >= MAX_ROOTFS_CHUNKS {
+                        return Err(format!("rootfs.manifest exceeds {MAX_ROOTFS_CHUNKS} chunks"));
+                    }
+                    let mut fields = val.split(' ');
+                    let (Some(idx_s), Some(sz_s), Some(hex_s), None) =
+                        (fields.next(), fields.next(), fields.next(), fields.next())
+                    else {
+                        return Err("chunk line must be 'chunk <idx> <size> <sha256>'".into());
+                    };
+                    let idx: u32 = idx_s
+                        .parse()
+                        .map_err(|_| "invalid chunk index in rootfs.manifest")?;
+                    let csz: u64 = sz_s
+                        .parse()
+                        .map_err(|_| "invalid chunk size in rootfs.manifest")?;
+                    if csz == 0 || csz > MAX_ROOTFS_CHUNK_BYTES {
+                        return Err(format!("chunk size {csz} out of bounds"));
+                    }
+                    let csha = lower_hex32(hex_s, "chunk sha256")?;
+                    chunks.push(RootfsChunk {
+                        index: idx,
+                        size: csz,
+                        sha256: csha,
+                    });
+                }
+                "cas_index_sha256" => {
+                    if cas_index_sha256.is_some() {
+                        return Err("duplicate 'cas_index_sha256' in rootfs.manifest".into());
+                    }
+                    cas_index_sha256 = Some(lower_hex32(val, "cas_index_sha256")?);
+                }
+                "cas_index_size" => {
+                    if cas_index_size.is_some() {
+                        return Err("duplicate 'cas_index_size' in rootfs.manifest".into());
+                    }
+                    let parsed: u64 = val
+                        .parse()
+                        .map_err(|_| "invalid 'cas_index_size' integer in rootfs.manifest")?;
+                    if parsed == 0 || parsed > crate::cas::MAX_CAS_INDEX_BYTES as u64 {
+                        return Err(format!(
+                            "cas_index_size {parsed} outside 1..={}",
+                            crate::cas::MAX_CAS_INDEX_BYTES
+                        ));
+                    }
+                    cas_index_size = Some(parsed);
+                }
+                other => return Err(format!("unknown rootfs.manifest key '{other}'")),
+            }
+        }
+
+        let total_size = size.ok_or("rootfs.manifest missing 'size'")?;
+        match (chunk_size, chunks.is_empty()) {
+            (Some(_), true) | (None, false) => {
+                return Err("rootfs.manifest 'chunk_size' and 'chunk' lines must appear together".into());
+            }
+            (Some(cs), false) => {
+                let mut sum: u64 = 0;
+                let last_idx = chunks.len() - 1;
+                for (pos, ch) in chunks.iter().enumerate() {
+                    if ch.index as usize != pos {
+                        return Err(format!(
+                            "rootfs.manifest chunk index {} out of order (expected {pos})",
+                            ch.index
+                        ));
+                    }
+                    if pos < last_idx && ch.size != cs {
+                        return Err(format!(
+                            "non-final chunk {} size {} != chunk_size {cs}",
+                            ch.index, ch.size
+                        ));
+                    }
+                    if pos == last_idx && (ch.size == 0 || ch.size > cs) {
+                        return Err(format!(
+                            "final chunk {} size {} outside 1..={cs}",
+                            ch.index, ch.size
+                        ));
+                    }
+                    sum = sum.checked_add(ch.size).ok_or("rootfs chunk size sum overflow")?;
+                }
+                if sum != total_size {
+                    return Err(format!(
+                        "rootfs chunk sum {sum} != declared size {total_size}"
+                    ));
+                }
+            }
+            (None, true) => {}
+        }
+
+        match (cas_index_sha256.is_some(), cas_index_size.is_some()) {
+            (true, false) | (false, true) => {
+                return Err(
+                    "rootfs.manifest 'cas_index_sha256' and 'cas_index_size' must appear together"
+                        .into(),
+                );
+            }
+            (true, true) if !chunks.is_empty() || chunk_size.is_some() => {
+                return Err("rootfs.manifest cannot combine CAS index with fixed chunks".into());
+            }
+            _ => {}
+        }
+
+        Ok(Self {
+            release: release.ok_or("rootfs.manifest missing 'release'")?,
+            fstype: fstype.ok_or("rootfs.manifest missing 'fstype'")?,
+            sha256: sha256.ok_or("rootfs.manifest missing 'sha256'")?,
+            size: total_size,
+            mount_options: mount_options.unwrap_or_else(|| "ro".to_owned()),
+            chunk_size,
+            chunks,
+            cas_index_sha256,
+            cas_index_size,
+        })
+    }
+}
+
 #[cfg(test)]
 mod klp_tests {
     use super::*;

@@ -8,7 +8,7 @@ use atrium_liveupd::ab_boot::{
     collect_ab_status, commit_ab, reboot_ab_with_kexec_options, rollback_ab, stage_ab,
     AbBootError, CommitAbOutcome, CommitAbRequest, RebootAbRequest, RollbackAbRequest,
     StageAbRequest, SysctlHealthChecker, TpmTier, DEFAULT_AB_STATE_PATH, DEFAULT_BOOT_DIR,
-    DEFAULT_TPM_DEV_PATH, MAX_BUNDLE_TOTAL_BYTES,
+    DEFAULT_TPM_DEV_PATH, MAX_BUNDLE_TOTAL_BYTES, MAX_ROOTFS_IMAGE_BYTES,
 };
 use atrium_liveupd::collect_live_update_status;
 use atrium_liveupd::gpu_drain::GpuHotswapDrainOps;
@@ -29,6 +29,7 @@ use atrium_liveupd::status::{
     OrchestratorState, DEFAULT_STATE_PATH, DEFAULT_STATUS_SNAPSHOT_PATH,
     DEFAULT_STATUS_SOCKET_PATH,
 };
+use opifex_catalog::cas::{pack_file_to_store, ChunkEncoding};
 use opifex_catalog::Root;
 
 const DEFAULT_BOOT_KEY_PEM_PATH: &str = "/etc/atrium/boot-keys.pem";
@@ -42,7 +43,8 @@ fn print_usage() {
          atrium-liveupd reload-service <name> [--timeout-ms N] [--socket <path>]\n  \
          atrium-liveupd apply-klp <patch.klp.ko> <patch.sig> [--boot-key <pem>] [--timeout-ms N]\n  \
          atrium-liveupd revert-klp <name> [--timeout-ms N]\n  \
-         atrium-liveupd stage-ab --bundle-dir <dir> --manifest <boot.manifest> --sig <boot.manifest.sig> [--boot-key <pem>] [--root-toml <toml>] [--rootfs-image <path> | --rootfs-chunks-dir <dir>] [--slot-a-root <dev> --slot-b-root <dev>] [--fsck-bin <path>] [--reason <str>] [--tpm-tier T|M|N]\n  \
+         atrium-liveupd stage-ab --bundle-dir <dir> --manifest <boot.manifest> --sig <boot.manifest.sig> [--boot-key <pem>] [--root-toml <toml>] [--rootfs-image <path> | --rootfs-chunks-dir <dir> | (--rootfs-cas-index <path> --rootfs-cas-store <dir> [--rootfs-seed <path>])] [--slot-a-root <dev> --slot-b-root <dev>] [--fsck-bin <path>] [--reason <str>] [--tpm-tier T|M|N] [--json]\n  \
+         atrium-liveupd cas-pack <input> --index-out <path> --store-dir <dir> [--encoding raw|deflate]\n  \
          atrium-liveupd commit-ab [--boot-dir <dir>] [--bootfile <path>] [--health-cmd <path>] [--opifex-bin <path>] [--skip-refresh-base]\n  \
          atrium-liveupd rollback-ab [--boot-dir <dir>] [--bootfile <path>]\n  \
          atrium-liveupd reboot-ab [--tier-aware] [--dry-run] [--kexec] [--stage-only] [--tpm-dev <path>] [--tpm-tier T|M|N] [--phys-segs-file <path>] [--boot-dir <dir>] [--json]\n  \
@@ -69,6 +71,7 @@ fn main() -> ExitCode {
         "apply-klp" => cmd_apply_klp(&args[1..]),
         "revert-klp" => cmd_revert_klp(&args[1..]),
         "stage-ab" => cmd_stage_ab(&args[1..]),
+        "cas-pack" => cmd_cas_pack(&args[1..]),
         "commit-ab" => cmd_commit_ab(&args[1..]),
         "rollback-ab" => cmd_rollback_ab(&args[1..]),
         "reboot-ab" => cmd_reboot_ab(&args[1..]),
@@ -529,9 +532,13 @@ fn cmd_stage_ab(args: &[String]) -> Result<(), String> {
     let mut bootfile: Option<String> = None;
     let mut rootfs_image: Option<PathBuf> = None;
     let mut rootfs_chunks_dir: Option<PathBuf> = None;
+    let mut rootfs_cas_index: Option<PathBuf> = None;
+    let mut rootfs_cas_store: Option<PathBuf> = None;
+    let mut rootfs_seed: Option<PathBuf> = None;
     let mut slot_a_root: Option<String> = None;
     let mut slot_b_root: Option<String> = None;
     let mut fsck_bin: Option<PathBuf> = None;
+    let mut json_out = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -592,6 +599,19 @@ fn cmd_stage_ab(args: &[String]) -> Result<(), String> {
                 rootfs_chunks_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 1;
             }
+            "--rootfs-cas-index" if i + 1 < args.len() => {
+                rootfs_cas_index = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--rootfs-cas-store" if i + 1 < args.len() => {
+                rootfs_cas_store = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--rootfs-seed" if i + 1 < args.len() => {
+                rootfs_seed = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--json" => json_out = true,
             "--slot-a-root" if i + 1 < args.len() => {
                 slot_a_root = Some(args[i + 1].clone());
                 i += 1;
@@ -638,6 +658,9 @@ fn cmd_stage_ab(args: &[String]) -> Result<(), String> {
         max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
         rootfs_image: rootfs_image.as_deref(),
         rootfs_chunks_dir: rootfs_chunks_dir.as_deref(),
+        rootfs_cas_index: rootfs_cas_index.as_deref(),
+        rootfs_cas_store: rootfs_cas_store.as_deref(),
+        rootfs_seed: rootfs_seed.as_deref(),
         slot_a_root: slot_a_root.as_deref(),
         slot_b_root: slot_b_root.as_deref(),
         fsck_bin: fsck_bin.as_deref(),
@@ -646,15 +669,78 @@ fn cmd_stage_ab(args: &[String]) -> Result<(), String> {
     };
 
     let out = stage_ab(&req, &DevKlpBackend).map_err(|e| e.to_string())?;
-    println!(
-        "staged A/B slot {} (release={}, files={}, bytes={}, pcr9={}, mode={})",
-        out.staged_slot,
-        out.release,
-        out.file_count,
-        out.total_bytes,
-        out.pcr9_digest,
-        out.reboot_mode.description()
-    );
+    if json_out {
+        let obj = serde_json::json!({
+            "staged_slot": out.staged_slot.as_str(),
+            "release": out.release,
+            "file_count": out.file_count,
+            "total_bytes": out.total_bytes,
+            "pcr9_digest": out.pcr9_digest,
+            "reboot_mode": out.reboot_mode.description(),
+            "delta_stats": out.delta_stats,
+        });
+        println!("{obj}");
+    } else if let Some(ds) = &out.delta_stats {
+        println!(
+            "staged A/B slot {} (release={}, files={}, bytes={}, pcr9={}, mode={}, cas_reused={}/{}, cas_remote_wire={})",
+            out.staged_slot,
+            out.release,
+            out.file_count,
+            out.total_bytes,
+            out.pcr9_digest,
+            out.reboot_mode.description(),
+            ds.reused_seed_bytes + ds.reused_cache_bytes,
+            ds.target_bytes,
+            ds.remote_wire_bytes
+        );
+    } else {
+        println!(
+            "staged A/B slot {} (release={}, files={}, bytes={}, pcr9={}, mode={})",
+            out.staged_slot,
+            out.release,
+            out.file_count,
+            out.total_bytes,
+            out.pcr9_digest,
+            out.reboot_mode.description()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_cas_pack(args: &[String]) -> Result<(), String> {
+    let mut input: Option<PathBuf> = None;
+    let mut index_out: Option<PathBuf> = None;
+    let mut store_dir: Option<PathBuf> = None;
+    let mut encoding = ChunkEncoding::Deflate;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--index-out" if i + 1 < args.len() => {
+                index_out = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--store-dir" if i + 1 < args.len() => {
+                store_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--encoding" if i + 1 < args.len() => {
+                encoding = ChunkEncoding::parse(&args[i + 1])?;
+                i += 1;
+            }
+            s if !s.starts_with('-') && input.is_none() => {
+                input = Some(PathBuf::from(s));
+            }
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let input = input.ok_or("cas-pack requires <input>")?;
+    let index_out = index_out.ok_or("cas-pack requires --index-out <path>")?;
+    let store_dir = store_dir.ok_or("cas-pack requires --store-dir <dir>")?;
+    let summary = pack_file_to_store(&input, &index_out, &store_dir, encoding, MAX_ROOTFS_IMAGE_BYTES)?;
+    println!("{}", serde_json::to_string(&summary).map_err(|e| e.to_string())?);
     Ok(())
 }
 

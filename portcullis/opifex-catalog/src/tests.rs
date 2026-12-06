@@ -50,7 +50,8 @@ fn release(_w: &World, id: &str, version: &str, signer: &Keys) -> Entry {
     Entry { kind: "release".into(), time: NOW, yank: None, locations: None, publisher: None, klp: None, release: Some(Release {
         id: id.into(), version: version.into(), arch: "aarch64".into(), kind: "app".into(),
         signer: key_id(&signer.pk).unwrap(), manifest, sig, archive_sha256: "cd".repeat(32), archive_size: 10,
-        urls: vec![format!("https://example.org/{id}-{version}.insula")], publisher: String::new() }) }
+        urls: vec![format!("https://example.org/{id}-{version}.insula")], publisher: String::new(),
+        cas_index_sha256: String::new(), cas_index_size: 0, cas_urls: Vec::new() }) }
 }
 
 fn fetcher(dir: PathBuf) -> impl Fn(&str) -> Result<Vec<u8>, String> {
@@ -795,4 +796,43 @@ fn klp_merkle_log_refuses_non_boot_keys_and_third_party() {
         &boot_k.pk,
     );
     assert!(bad_arch.unwrap_err().contains("aarch64 or amd64"));
+}
+
+#[test]
+fn check_release_validates_optional_cas_fields() {
+    let w = world("cas-release");
+    let root = Log::open(&w.dir.join("cat")).root().unwrap();
+    let scope = Scope {
+        root: &root,
+        publishers: &[],
+        third_party: false,
+    };
+
+    let valid_entry = {
+        let mut e = release(&w, "org.atrium.delta", "1.0.0", &w.plat);
+        let r = e.release.as_mut().unwrap();
+        r.cas_index_sha256 = "ab".repeat(32);
+        r.cas_index_size = 512;
+        r.cas_urls = vec!["https://cdn.example.org/cas".into()];
+        e
+    };
+    let r = valid_entry.release.as_ref().unwrap();
+    check_release(r, &scope).unwrap();
+
+    // Partial/invalid CAS fields must fail closed.
+    let mut bad_url = r.clone();
+    bad_url.cas_urls = vec!["http://insecure.example.org/cas".into()];
+    assert!(check_release(&bad_url, &scope).is_err());
+
+    let mut bad_size = r.clone();
+    bad_size.cas_index_size = 0;
+    assert!(check_release(&bad_size, &scope).is_err());
+
+    let mut oversized = r.clone();
+    oversized.cas_index_size = crate::cas::MAX_CAS_INDEX_BYTES as u64 + 1;
+    assert!(check_release(&oversized, &scope).is_err());
+
+    let mut bad_hex = r.clone();
+    bad_hex.cas_index_sha256 = "not-hex".into();
+    assert!(check_release(&bad_hex, &scope).is_err());
 }

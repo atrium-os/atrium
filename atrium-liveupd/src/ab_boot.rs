@@ -16,6 +16,7 @@
 //!   root-only `0700`/`0600`; `/boot/nextboot.conf` and
 //!   `/boot/loader.conf.d/atrium-ab.conf` are written atomically (`0644`).
 
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -29,6 +30,9 @@ use atrium_ksig::{
     verify_envelope, BootKey, SignedEnvelope, ENVELOPE_MAGIC, ENVELOPE_SIZE,
 };
 use opifex_catalog::boot::{BootManifest, SignedBootManifest, MAX_SIG_LINE_BYTES};
+use opifex_catalog::cas::{
+    self, CasDeltaStats, CasIndex, ChunkFetcher, FileSeedSource, LocalDirChunkStore, SeedIndex,
+};
 use opifex_catalog::Root;
 use p256::ecdsa::{signature::Verifier, Signature};
 use serde::{Deserialize, Serialize};
@@ -57,6 +61,11 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt,
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 
+pub use opifex_catalog::boot::{
+    RootfsChunk, RootfsManifest, MAX_ROOTFS_CHUNKS, MAX_ROOTFS_CHUNK_BYTES,
+    MAX_ROOTFS_IMAGE_BYTES, MAX_ROOTFS_MANIFEST_BYTES, MIN_ROOTFS_CHUNK_BYTES,
+    ROOTFS_MANIFEST_MAGIC,
+};
 pub const DEFAULT_BOOT_DIR: &str = "/boot";
 pub const DEFAULT_AB_STATE_PATH: &str = "/var/db/atrium/liveupd/private/ab-state.json";
 pub const DEFAULT_TPM_DEV_PATH: &str = "/dev/tpm0";
@@ -67,12 +76,6 @@ pub const MAX_BOOT_SIG_BYTES: usize = 4096;
 pub const MAX_BOOT_FILE_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_BUNDLE_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_HEALTH_CMD_TIMEOUT_MS: u64 = 30_000;
-pub const ROOTFS_MANIFEST_MAGIC: &str = "atrium-rootfs-manifest/1";
-pub const MAX_ROOTFS_MANIFEST_BYTES: usize = 128 * 1024;
-pub const MAX_ROOTFS_IMAGE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-pub const MIN_ROOTFS_CHUNK_BYTES: u64 = 1024 * 1024;
-pub const MAX_ROOTFS_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
-pub const MAX_ROOTFS_CHUNKS: usize = 1024;
 pub const MAX_ROOTFS_DEV_LEN: usize = 128;
 pub const MAX_ROOTFS_REFRESH_TIMEOUT_MS: u64 = 30_000;
 
@@ -490,6 +493,7 @@ pub struct StageAbOutcome {
     pub file_count: usize,
     pub total_bytes: u64,
     pub status: LiveUpdateStatus,
+    pub delta_stats: Option<CasDeltaStats>,
 }
 
 /// Outcome of `commit_ab`.
@@ -559,6 +563,9 @@ pub struct StageAbRequest<'a> {
     pub max_bundle_bytes: u64,
     pub rootfs_image: Option<&'a Path>,
     pub rootfs_chunks_dir: Option<&'a Path>,
+    pub rootfs_cas_index: Option<&'a Path>,
+    pub rootfs_cas_store: Option<&'a Path>,
+    pub rootfs_seed: Option<&'a Path>,
     pub slot_a_root: Option<&'a str>,
     pub slot_b_root: Option<&'a str>,
     pub fsck_bin: Option<&'a Path>,
@@ -681,42 +688,12 @@ pub struct VerifiedBootManifest {
     pub signer_key_id: String,
 }
 
-/// One ordered, SHA-256-verified chunk of a split lockstep rootfs image.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RootfsChunk {
-    pub index: u32,
-    pub size: u64,
-    pub sha256: [u8; 32],
-}
-
-/// Canonical `atrium-rootfs-manifest/1` describing a lockstep base userland image.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RootfsManifest {
-    pub release: String,
-    pub fstype: String,
-    pub sha256: [u8; 32],
-    pub size: u64,
-    pub mount_options: String,
-    pub chunk_size: Option<u64>,
-    pub chunks: Vec<RootfsChunk>,
-}
-
 pub fn validate_rootfs_fstype(fstype: &str) -> Result<(), AbBootError> {
-    match fstype {
-        "tessera" | "ufs" => Ok(()),
-        _ => Err(AbBootError::Manifest(format!(
-            "unsupported rootfs fstype '{fstype}' (expected 'tessera' or 'ufs')"
-        ))),
-    }
+    opifex_catalog::boot::validate_rootfs_fstype(fstype).map_err(AbBootError::Manifest)
 }
 
 pub fn validate_rootfs_mount_options(opts: &str) -> Result<(), AbBootError> {
-    match opts {
-        "ro" | "rw" => Ok(()),
-        _ => Err(AbBootError::Manifest(format!(
-            "unsupported rootfs mount_options '{opts}' (expected 'ro' or 'rw')"
-        ))),
-    }
+    opifex_catalog::boot::validate_rootfs_mount_options(opts).map_err(AbBootError::Manifest)
 }
 
 pub fn validate_rootfs_dev_token(dev: &str, allow_file_target: bool) -> Result<(), AbBootError> {
@@ -737,233 +714,6 @@ pub fn validate_rootfs_dev_token(dev: &str, allow_file_target: bool) -> Result<(
         )));
     }
     Ok(())
-}
-
-impl RootfsManifest {
-    pub fn parse(bytes: &[u8]) -> Result<Self, AbBootError> {
-        if bytes.is_empty() || bytes.len() > MAX_ROOTFS_MANIFEST_BYTES {
-            return Err(AbBootError::Manifest(format!(
-                "rootfs.manifest length {} outside 1..={MAX_ROOTFS_MANIFEST_BYTES}",
-                bytes.len()
-            )));
-        }
-        let text = std::str::from_utf8(bytes)
-            .map_err(|_| AbBootError::Manifest("rootfs.manifest is not valid UTF-8".into()))?;
-        if text.bytes().any(|b| b == 0 || b == b'\r' || (b < 0x20 && b != b'\n')) {
-            return Err(AbBootError::Manifest(
-                "rootfs.manifest contains control or CR/NUL bytes".into(),
-            ));
-        }
-
-        let mut lines = text.lines().filter(|l| !l.is_empty());
-        let first = lines
-            .next()
-            .ok_or_else(|| AbBootError::Manifest("empty rootfs.manifest".into()))?;
-        if first != ROOTFS_MANIFEST_MAGIC {
-            return Err(AbBootError::Manifest(format!(
-                "expected '{ROOTFS_MANIFEST_MAGIC}' header"
-            )));
-        }
-
-        let mut release: Option<String> = None;
-        let mut fstype: Option<String> = None;
-        let mut sha256: Option<[u8; 32]> = None;
-        let mut size: Option<u64> = None;
-        let mut mount_options: Option<String> = None;
-        let mut chunk_size: Option<u64> = None;
-        let mut chunks: Vec<RootfsChunk> = Vec::new();
-
-        for line in lines {
-            let Some((key, val)) = line.split_once(' ') else {
-                return Err(AbBootError::Manifest(format!(
-                    "malformed rootfs.manifest line '{line}'"
-                )));
-            };
-            if val.is_empty() || val.contains('\t') || (key != "chunk" && val.contains(' ')) {
-                return Err(AbBootError::Manifest(format!(
-                    "invalid value for '{key}' in rootfs.manifest"
-                )));
-            }
-            match key {
-                "release" => {
-                    if release.is_some() {
-                        return Err(AbBootError::Manifest(
-                            "duplicate 'release' in rootfs.manifest".into(),
-                        ));
-                    }
-                    if val.len() > opifex_catalog::boot::MAX_RELEASE_LEN
-                        || !val.bytes().all(|b| {
-                            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+')
-                        })
-                    {
-                        return Err(AbBootError::Manifest(
-                            "invalid 'release' token in rootfs.manifest".into(),
-                        ));
-                    }
-                    release = Some(val.to_owned());
-                }
-                "fstype" => {
-                    if fstype.is_some() {
-                        return Err(AbBootError::Manifest(
-                            "duplicate 'fstype' in rootfs.manifest".into(),
-                        ));
-                    }
-                    validate_rootfs_fstype(val)?;
-                    fstype = Some(val.to_owned());
-                }
-                "sha256" => {
-                    if sha256.is_some() {
-                        return Err(AbBootError::Manifest(
-                            "duplicate 'sha256' in rootfs.manifest".into(),
-                        ));
-                    }
-                    sha256 = Some(parse_sha256_hex(val, "sha256")?);
-                }
-                "size" => {
-                    if size.is_some() {
-                        return Err(AbBootError::Manifest(
-                            "duplicate 'size' in rootfs.manifest".into(),
-                        ));
-                    }
-                    let parsed: u64 = val.parse().map_err(|_| {
-                        AbBootError::Manifest("invalid 'size' integer in rootfs.manifest".into())
-                    })?;
-                    if parsed == 0 || parsed > MAX_ROOTFS_IMAGE_BYTES {
-                        return Err(AbBootError::Manifest(format!(
-                            "rootfs size {parsed} out of bounds (1..={MAX_ROOTFS_IMAGE_BYTES})"
-                        )));
-                    }
-                    size = Some(parsed);
-                }
-                "mount_options" => {
-                    if mount_options.is_some() {
-                        return Err(AbBootError::Manifest(
-                            "duplicate 'mount_options' in rootfs.manifest".into(),
-                        ));
-                    }
-                    validate_rootfs_mount_options(val)?;
-                    mount_options = Some(val.to_owned());
-                }
-                "chunk_size" => {
-                    if chunk_size.is_some() {
-                        return Err(AbBootError::Manifest(
-                            "duplicate 'chunk_size' in rootfs.manifest".into(),
-                        ));
-                    }
-                    let parsed: u64 = val.parse().map_err(|_| {
-                        AbBootError::Manifest(
-                            "invalid 'chunk_size' integer in rootfs.manifest".into(),
-                        )
-                    })?;
-                    if !(MIN_ROOTFS_CHUNK_BYTES..=MAX_ROOTFS_CHUNK_BYTES).contains(&parsed)
-                        || (parsed % 4096) != 0
-                    {
-                        return Err(AbBootError::Manifest(format!(
-                            "chunk_size {parsed} must be 4096-aligned in {MIN_ROOTFS_CHUNK_BYTES}..={MAX_ROOTFS_CHUNK_BYTES}"
-                        )));
-                    }
-                    chunk_size = Some(parsed);
-                }
-                "chunk" => {
-                    if chunks.len() >= MAX_ROOTFS_CHUNKS {
-                        return Err(AbBootError::Manifest(format!(
-                            "rootfs.manifest exceeds {MAX_ROOTFS_CHUNKS} chunks"
-                        )));
-                    }
-                    let mut fields = val.split(' ');
-                    let (Some(idx_s), Some(sz_s), Some(hex_s), None) =
-                        (fields.next(), fields.next(), fields.next(), fields.next())
-                    else {
-                        return Err(AbBootError::Manifest(
-                            "chunk line must be 'chunk <idx> <size> <sha256>'".into(),
-                        ));
-                    };
-                    let idx: u32 = idx_s.parse().map_err(|_| {
-                        AbBootError::Manifest("invalid chunk index in rootfs.manifest".into())
-                    })?;
-                    let csz: u64 = sz_s.parse().map_err(|_| {
-                        AbBootError::Manifest("invalid chunk size in rootfs.manifest".into())
-                    })?;
-                    if csz == 0 || csz > MAX_ROOTFS_CHUNK_BYTES {
-                        return Err(AbBootError::Manifest(format!(
-                            "chunk size {csz} out of bounds"
-                        )));
-                    }
-                    let csha = parse_sha256_hex(hex_s, "chunk sha256")?;
-                    chunks.push(RootfsChunk {
-                        index: idx,
-                        size: csz,
-                        sha256: csha,
-                    });
-                }
-                other => {
-                    return Err(AbBootError::Manifest(format!(
-                        "unknown rootfs.manifest key '{other}'"
-                    )));
-                }
-            }
-        }
-
-        let total_size = size.ok_or_else(|| {
-            AbBootError::Manifest("rootfs.manifest missing 'size'".into())
-        })?;
-        match (chunk_size, chunks.is_empty()) {
-            (Some(_), true) | (None, false) => {
-                return Err(AbBootError::Manifest(
-                    "rootfs.manifest 'chunk_size' and 'chunk' lines must appear together".into(),
-                ));
-            }
-            (Some(cs), false) => {
-                let mut sum: u64 = 0;
-                let last_idx = chunks.len() - 1;
-                for (pos, ch) in chunks.iter().enumerate() {
-                    if ch.index as usize != pos {
-                        return Err(AbBootError::Manifest(format!(
-                            "rootfs.manifest chunk index {} out of order (expected {pos})",
-                            ch.index
-                        )));
-                    }
-                    if pos < last_idx && ch.size != cs {
-                        return Err(AbBootError::Manifest(format!(
-                            "non-final chunk {} size {} != chunk_size {cs}",
-                            ch.index, ch.size
-                        )));
-                    }
-                    if pos == last_idx && (ch.size == 0 || ch.size > cs) {
-                        return Err(AbBootError::Manifest(format!(
-                            "final chunk {} size {} outside 1..={cs}",
-                            ch.index, ch.size
-                        )));
-                    }
-                    sum = sum.checked_add(ch.size).ok_or_else(|| {
-                        AbBootError::Manifest("rootfs chunk size sum overflow".into())
-                    })?;
-                }
-                if sum != total_size {
-                    return Err(AbBootError::Manifest(format!(
-                        "rootfs chunk sum {sum} != declared size {total_size}"
-                    )));
-                }
-            }
-            (None, true) => {}
-        }
-
-        Ok(Self {
-            release: release.ok_or_else(|| {
-                AbBootError::Manifest("rootfs.manifest missing 'release'".into())
-            })?,
-            fstype: fstype.ok_or_else(|| {
-                AbBootError::Manifest("rootfs.manifest missing 'fstype'".into())
-            })?,
-            sha256: sha256.ok_or_else(|| {
-                AbBootError::Manifest("rootfs.manifest missing 'sha256'".into())
-            })?,
-            size: total_size,
-            mount_options: mount_options.unwrap_or_else(|| "ro".to_owned()),
-            chunk_size,
-            chunks,
-        })
-    }
 }
 
 /// Fail-closed parser & verifier for `atrium-boot-manifest/1` + signature
@@ -1912,20 +1662,6 @@ fn assert_dev_not_mounted(_target_dev: &str) -> Result<(), AbBootError> {
     Ok(())
 }
 
-fn parse_sha256_hex(val: &str, label: &str) -> Result<[u8; 32], AbBootError> {
-    if !is_lower_hex_64(val) {
-        return Err(AbBootError::Manifest(format!(
-            "invalid '{label}' hex in rootfs.manifest"
-        )));
-    }
-    let decoded = hex::decode(val).map_err(|_| {
-        AbBootError::Manifest(format!("invalid '{label}' hex in rootfs.manifest"))
-    })?;
-    decoded.try_into().map_err(|_| {
-        AbBootError::Manifest(format!("invalid '{label}' length in rootfs.manifest"))
-    })
-}
-
 fn open_regular_file_nofollow(
     path: &Path,
     expected_size: u64,
@@ -2179,6 +1915,179 @@ fn validate_and_write_rootfs_chunks(
     res
 }
 
+fn validate_and_write_rootfs_cas(
+    cas_index_path: &Path,
+    cas_store_dir: &Path,
+    seed_path: Option<&Path>,
+    target_dev: &str,
+    rm: &RootfsManifest,
+    cache_parent: &Path,
+    allow_file_target: bool,
+    fsck_bin: Option<&Path>,
+) -> Result<CasDeltaStats, AbBootError> {
+    let (Some(exp_idx_sha), Some(exp_idx_size)) = (rm.cas_index_sha256, rm.cas_index_size) else {
+        return Err(AbBootError::Manifest(
+            "--rootfs-cas-index requires 'cas_index_sha256' and 'cas_index_size' in rootfs.manifest"
+                .into(),
+        ));
+    };
+    let store_meta = fs::symlink_metadata(cas_store_dir).map_err(|e| {
+        AbBootError::UnsafeBundle(format!(
+            "stat CAS store '{}': {e}",
+            cas_store_dir.display()
+        ))
+    })?;
+    if !store_meta.is_dir() {
+        return Err(AbBootError::UnsafeBundle(format!(
+            "rootfs CAS store '{}' is not a non-symlink directory",
+            cas_store_dir.display()
+        )));
+    }
+
+    let idx_file =
+        open_regular_file_nofollow(cas_index_path, exp_idx_size, "rootfs CAS index")?;
+    let mut idx_bytes = Vec::with_capacity(usize::try_from(exp_idx_size).unwrap_or(4096));
+    idx_file
+        .take(exp_idx_size + 1)
+        .read_to_end(&mut idx_bytes)?;
+    if idx_bytes.len() as u64 != exp_idx_size {
+        return Err(AbBootError::HashMismatch(format!(
+            "rootfs CAS index '{}' size mismatch",
+            cas_index_path.display()
+        )));
+    }
+    let idx_sha: [u8; 32] = Sha256::digest(&idx_bytes).into();
+    if idx_sha != exp_idx_sha {
+        return Err(AbBootError::HashMismatch(format!(
+            "rootfs CAS index '{}'",
+            cas_index_path.display()
+        )));
+    }
+    let idx_text = std::str::from_utf8(&idx_bytes)
+        .map_err(|_| AbBootError::Manifest("rootfs CAS index is not valid UTF-8".into()))?;
+    let cas_index = CasIndex::parse(idx_text).map_err(AbBootError::Manifest)?;
+    if cas_index.target_size != rm.size || cas_index.target_sha256 != rm.sha256 {
+        return Err(AbBootError::Manifest(
+            "rootfs CAS index target size/sha256 disagrees with signed rootfs.manifest".into(),
+        ));
+    }
+
+    let wanted = cas_index.unique_hashes();
+    let mut seed_index = SeedIndex::default();
+    let mut seed_paths = Vec::new();
+    if let Some(sp) = seed_path {
+        if let Ok(sf) = cas::open_readonly_nofollow(sp) {
+            let max_scan = MAX_ROOTFS_IMAGE_BYTES;
+            if seed_index
+                .index_reader(0, sf, cas_index.cdc, &wanted, max_scan)
+                .is_ok()
+            {
+                seed_paths.push(sp.to_path_buf());
+            } else {
+                seed_index = SeedIndex::default();
+            }
+        }
+    }
+
+    // Pass 1: verify all non-seed chunks from cas_store_dir BEFORE opening/touching target_dev.
+    let mut store = LocalDirChunkStore::new(cas_store_dir.to_path_buf());
+    let mut checked_remote: HashSet<[u8; 32]> = HashSet::new();
+    for ch in &cas_index.chunks {
+        if seed_index.contains(&ch.sha256) || !checked_remote.insert(ch.sha256) {
+            continue;
+        }
+        let wire = store
+            .fetch_chunk(&ch.sha256, ch.size, cas_index.encoding)
+            .map_err(|e| AbBootError::HashMismatch(format!("CAS store fetch: {e}")))?;
+        cas::decode_and_verify_chunk(&wire, ch.size, &ch.sha256, cas_index.encoding)
+            .map_err(|e| AbBootError::HashMismatch(format!("CAS store verify: {e}")))?;
+    }
+
+    let has_duplicates = wanted.len() < cas_index.chunks.len();
+    let cache_seq = AB_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_cache = cache_parent.join(format!("cas-tmp-{}-{cache_seq}", std::process::id()));
+    if has_duplicates {
+        ensure_root_only_dir(cache_parent)?;
+        ensure_root_only_dir(&tmp_cache)?;
+    }
+
+    /// Fixed-block writer ensuring every `write(2)` to raw FreeBSD GEOM char devices is 64 KiB aligned.
+    struct SectorAlignedWriter<'a, W: Write> {
+        inner: &'a mut W,
+        buf: Vec<u8>,
+    }
+
+    impl<'a, W: Write> SectorAlignedWriter<'a, W> {
+        const BLOCK: usize = 64 * 1024;
+
+        fn new(inner: &'a mut W) -> Self {
+            Self {
+                inner,
+                buf: Vec::with_capacity(Self::BLOCK),
+            }
+        }
+
+        fn finish(mut self) -> std::io::Result<()> {
+            if !self.buf.is_empty() {
+                self.inner.write_all(&self.buf)?;
+                self.buf.clear();
+            }
+            self.inner.flush()
+        }
+    }
+
+    impl<W: Write> Write for SectorAlignedWriter<'_, W> {
+        fn write(&mut self, mut src: &[u8]) -> std::io::Result<usize> {
+            let total = src.len();
+            while !src.is_empty() {
+                let space = Self::BLOCK - self.buf.len();
+                let take = src.len().min(space);
+                self.buf.extend_from_slice(&src[..take]);
+                src = &src[take..];
+                if self.buf.len() == Self::BLOCK {
+                    self.inner.write_all(&self.buf)?;
+                    self.buf.clear();
+                }
+            }
+            Ok(total)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let write_res = (|| -> Result<CasDeltaStats, AbBootError> {
+        let mut dst = open_rootfs_target(target_dev, allow_file_target)?;
+        let mut seed_src = FileSeedSource::new(seed_paths);
+        let stats = {
+            let mut aligned = SectorAlignedWriter::new(&mut dst);
+            let s = cas::reassemble_to_writer_opts(
+                &cas_index,
+                &seed_index,
+                &mut seed_src,
+                &mut store,
+                cas::CasReassembleOptions {
+                    cache_dir: has_duplicates.then_some(tmp_cache.as_path()),
+                    cache_max_bytes: 32 * 1024 * 1024,
+                    cache_duplicates_only: true,
+                },
+                &mut aligned,
+            )
+            .map_err(|e| AbBootError::HashMismatch(format!("CAS reassembly failed: {e}")))?;
+            aligned.finish()?;
+            s
+        };
+        verify_rootfs_target_readback(&mut dst, target_dev, rm, allow_file_target, fsck_bin)?;
+        Ok(stats)
+    })();
+
+    if has_duplicates {
+        let _ = fs::remove_dir_all(&tmp_cache);
+    }
+    write_res
+}
+
 fn maybe_record_baseline_slot(
     boot_dir: &Path,
     slot: Slot,
@@ -2247,12 +2156,36 @@ pub fn stage_ab<B: KlpBackend>(
     let (kernel_prefix, layout) =
         determine_kernel_prefix_and_layout(&verified.manifest, req.bundle_dir)?;
 
-    if req.rootfs_image.is_some() && req.rootfs_chunks_dir.is_some() {
+    let has_cas_rootfs = match (req.rootfs_cas_index, req.rootfs_cas_store) {
+        (Some(_), Some(_)) => true,
+        (None, None) => false,
+        _ => {
+            return Err(AbBootError::InvalidState(
+                "--rootfs-cas-index and --rootfs-cas-store must be passed together".into(),
+            ));
+        }
+    };
+    let rootfs_modes = usize::from(req.rootfs_image.is_some())
+        + usize::from(req.rootfs_chunks_dir.is_some())
+        + usize::from(has_cas_rootfs);
+    if rootfs_modes > 1 {
         return Err(AbBootError::InvalidState(
-            "cannot pass both --rootfs-image and --rootfs-chunks-dir".into(),
+            "cannot combine --rootfs-image, --rootfs-chunks-dir, and --rootfs-cas-index/--rootfs-cas-store"
+                .into(),
         ));
     }
-    let has_rootfs = req.rootfs_image.is_some() || req.rootfs_chunks_dir.is_some();
+    let has_rootfs = rootfs_modes == 1;
+    if let Some(seed_p) = req.rootfs_seed {
+        if !has_cas_rootfs {
+            return Err(AbBootError::InvalidState(
+                "--rootfs-seed requires --rootfs-cas-index and --rootfs-cas-store".into(),
+            ));
+        }
+        let seed_s = seed_p.to_str().ok_or_else(|| {
+            AbBootError::InvalidState("unsafe non-UTF-8 --rootfs-seed path".into())
+        })?;
+        validate_rootfs_dev_token(seed_s, true)?;
+    }
 
     let slot_roots = match (has_rootfs, req.slot_a_root, req.slot_b_root) {
         (true, Some(a), Some(b)) => {
@@ -2347,7 +2280,10 @@ pub fn stage_ab<B: KlpBackend>(
     #[cfg(not(unix))]
     fs::create_dir(&staging_dir)?;
 
-    let stage_result = (|| -> Result<(u64, String, Option<(RootfsManifest, String)>), AbBootError> {
+    let stage_result = (|| -> Result<
+        (u64, String, Option<(RootfsManifest, String)>, Option<CasDeltaStats>),
+        AbBootError,
+    > {
         ensure_owned_dir(&staging_dir, 0o755)?;
         let full_prefix = format!("/boot/{kernel_prefix}");
         let mut total_bytes = 0u64;
@@ -2398,10 +2334,10 @@ pub fn stage_ab<B: KlpBackend>(
             &verified.raw_sig_bytes,
         )?;
 
-        let staged_rootfs = if has_rootfs {
+        let (staged_rootfs, delta_stats) = if has_rootfs {
             if !has_rootfs_manifest {
                 return Err(AbBootError::Manifest(format!(
-                    "--rootfs-image/--rootfs-chunks-dir requires '/boot/{kernel_prefix}rootfs.manifest' in boot.manifest"
+                    "--rootfs-image/--rootfs-chunks-dir/--rootfs-cas-index requires '/boot/{kernel_prefix}rootfs.manifest' in boot.manifest"
                 )));
             }
             let rm_bytes = read_file_bounded(
@@ -2410,7 +2346,7 @@ pub fn stage_ab<B: KlpBackend>(
                 MAX_ROOTFS_MANIFEST_BYTES,
                 "rootfs.manifest",
             )?;
-            let rm = RootfsManifest::parse(&rm_bytes)?;
+            let rm = RootfsManifest::parse(&rm_bytes).map_err(AbBootError::Manifest)?;
             if rm.release != verified.manifest.release {
                 return Err(AbBootError::Manifest(format!(
                     "rootfs.manifest release '{}' != boot.manifest release '{}'",
@@ -2430,8 +2366,13 @@ pub fn stage_ab<B: KlpBackend>(
             if !req.allow_file_target {
                 assert_dev_not_mounted(target_root)?;
             }
-            match (req.rootfs_image, req.rootfs_chunks_dir) {
-                (Some(img_path), None) => {
+            let stats = match (
+                req.rootfs_image,
+                req.rootfs_chunks_dir,
+                req.rootfs_cas_index,
+                req.rootfs_cas_store,
+            ) {
+                (Some(img_path), None, None, None) => {
                     validate_and_write_rootfs_image(
                         img_path,
                         target_root,
@@ -2439,8 +2380,9 @@ pub fn stage_ab<B: KlpBackend>(
                         req.allow_file_target,
                         req.fsck_bin,
                     )?;
+                    None
                 }
-                (None, Some(chunks_dir)) => {
+                (None, Some(chunks_dir), None, None) => {
                     validate_and_write_rootfs_chunks(
                         chunks_dir,
                         target_root,
@@ -2448,18 +2390,43 @@ pub fn stage_ab<B: KlpBackend>(
                         req.allow_file_target,
                         req.fsck_bin,
                     )?;
+                    None
+                }
+                (None, None, Some(cas_idx), Some(cas_store)) => {
+                    let opposite_slot = match target_slot {
+                        Slot::A => Slot::B,
+                        Slot::B => Slot::A,
+                    };
+                    let fallback_seed = root_for(opposite_slot).map(Path::new);
+                    let chosen_seed = req.rootfs_seed.or(fallback_seed);
+                    let cache_parent = req
+                        .ab_state_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("/var/db/atrium/liveupd/private"));
+                    let st = validate_and_write_rootfs_cas(
+                        cas_idx,
+                        cas_store,
+                        chosen_seed,
+                        target_root,
+                        &rm,
+                        cache_parent,
+                        req.allow_file_target,
+                        req.fsck_bin,
+                    )?;
+                    Some(st)
                 }
                 _ => unreachable!("validated mutual exclusion"),
-            }
-            Some((rm, target_root.to_owned()))
+            };
+            (Some((rm, target_root.to_owned())), stats)
         } else {
-            None
+            (None, None)
         };
 
-        Ok((total_bytes, ksha, staged_rootfs))
+        Ok((total_bytes, ksha, staged_rootfs, delta_stats))
     })();
 
-    let (total_bytes, kernel_sha256, staged_rootfs) = match stage_result {
+    let (total_bytes, kernel_sha256, staged_rootfs, delta_stats) = match stage_result {
         Ok(res) => res,
         Err(e) => {
             let _ = fs::remove_dir_all(&staging_dir);
@@ -2542,6 +2509,7 @@ pub fn stage_ab<B: KlpBackend>(
         file_count: verified.manifest.files.len(),
         total_bytes,
         status,
+        delta_stats,
     })
 }
 

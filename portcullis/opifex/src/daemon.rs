@@ -187,6 +187,9 @@ pub struct OsStageArgs<'a> {
     pub root_toml: &'a Path,
     pub rootfs_image: Option<&'a Path>,
     pub rootfs_chunks_dir: Option<&'a Path>,
+    pub rootfs_cas_index: Option<&'a Path>,
+    pub rootfs_cas_store: Option<&'a Path>,
+    pub rootfs_seed: Option<&'a Path>,
     pub slot_a_root: Option<&'a str>,
     pub slot_b_root: Option<&'a str>,
     pub reason: Option<&'a str>,
@@ -227,6 +230,29 @@ fn validate_dev_arg(s: &str, label: &str) -> Result<String, String> {
     Ok(s.to_string())
 }
 
+fn validate_seed_arg(p: &Path, label: &str) -> Result<String, String> {
+    use std::os::unix::fs::FileTypeExt;
+    let meta = fs::symlink_metadata(p).map_err(|e| format!("{label} {}: {e}", p.display()))?;
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return Err(format!("{label} {} cannot be a symlink", p.display()));
+    }
+    let s = p.to_str().ok_or_else(|| format!("{label} path is not UTF-8"))?;
+    if s.starts_with("/dev/") {
+        if !(ft.is_char_device() || ft.is_block_device()) {
+            return Err(format!("{label} {} must be a block or character device", p.display()));
+        }
+        return validate_dev_arg(s, label);
+    }
+    if !ft.is_file() {
+        return Err(format!("{label} {} must be a /dev/ device or regular file", p.display()));
+    }
+    if s.is_empty() || s.starts_with('-') || s.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(format!("{label} path contains disallowed characters"));
+    }
+    Ok(s.to_string())
+}
+
 impl OsStager for SystemOsStager {
     fn stage_os(&self, args: &OsStageArgs<'_>) -> Result<String, String> {
         if !Path::new(DEFAULT_LIVEUPD_BIN).is_file() {
@@ -257,6 +283,18 @@ impl OsStager for SystemOsStager {
         if let Some(cdir) = args.rootfs_chunks_dir {
             cmd_args.push("--rootfs-chunks-dir".into());
             cmd_args.push(validate_staged_dir_arg(cdir, "os rootfs_chunks_dir")?);
+        }
+        if let Some(cas_idx) = args.rootfs_cas_index {
+            cmd_args.push("--rootfs-cas-index".into());
+            cmd_args.push(validate_staged_arg(cas_idx, "os rootfs_cas_index")?);
+        }
+        if let Some(cas_store) = args.rootfs_cas_store {
+            cmd_args.push("--rootfs-cas-store".into());
+            cmd_args.push(validate_staged_dir_arg(cas_store, "os rootfs_cas_store")?);
+        }
+        if let Some(seed) = args.rootfs_seed {
+            cmd_args.push("--rootfs-seed".into());
+            cmd_args.push(validate_seed_arg(seed, "os rootfs_seed")?);
         }
         if let (Some(a), Some(b)) = (args.slot_a_root, args.slot_b_root) {
             cmd_args.push("--slot-a-root".into());
@@ -485,6 +523,7 @@ impl Daemon {
     pub fn store(&self) -> Store { Store::new(&self.state.join("installed.toml")) }
     pub fn klp_store(&self) -> KlpStore { KlpStore::new(&self.state) }
     pub fn downloads(&self) -> PathBuf { self.state.join("dl") }
+    pub fn cas_cache(&self) -> PathBuf { self.state.join("cas") }
 
     /// [`Daemon::handle`], for a request that may have come with a file
     /// (fdpass): only `PreviewLocal` takes one, and only it needs one.
@@ -602,6 +641,10 @@ impl Daemon {
                 sig,
                 rootfs_image,
                 rootfs_chunks_dir,
+                rootfs_cas_index,
+                rootfs_cas_store,
+                rootfs_cas_url,
+                rootfs_seed,
                 slot_a_root,
                 slot_b_root,
                 reason,
@@ -612,6 +655,10 @@ impl Daemon {
                     Path::new(&sig),
                     rootfs_image.as_deref().map(Path::new),
                     rootfs_chunks_dir.as_deref().map(Path::new),
+                    rootfs_cas_index.as_deref().map(Path::new),
+                    rootfs_cas_store.as_deref().map(Path::new),
+                    rootfs_cas_url.as_deref(),
+                    rootfs_seed.as_deref().map(Path::new),
                     slot_a_root.as_deref(),
                     slot_b_root.as_deref(),
                     reason.as_deref(),
@@ -1445,7 +1492,8 @@ impl Daemon {
     }
 
     /// Verify a signed `boot.manifest` + optional lockstep rootfs paths against
-    /// `self.root_toml` (requiring a key with `roles == ["boot"]`) and invoke `OsStager`.
+    /// `self.root_toml` (requiring a key with `roles == ["boot"]`), fetch any missing
+    /// CAS chunks via `opifex-fetch` when `rootfs_cas_url` is set, and invoke `OsStager`.
     #[allow(clippy::too_many_arguments)]
     pub fn stage_os_with(
         &self,
@@ -1454,6 +1502,10 @@ impl Daemon {
         sig_path: &Path,
         rootfs_image: Option<&Path>,
         rootfs_chunks_dir: Option<&Path>,
+        rootfs_cas_index: Option<&Path>,
+        rootfs_cas_store: Option<&Path>,
+        rootfs_cas_url: Option<&str>,
+        rootfs_seed: Option<&Path>,
         slot_a_root: Option<&str>,
         slot_b_root: Option<&str>,
         reason: Option<&str>,
@@ -1464,8 +1516,16 @@ impl Daemon {
         validate_staged_arg(sig_path, "os boot.manifest.sig")?;
         validate_staged_arg(&self.root_toml, "os root.toml")?;
 
-        if rootfs_image.is_some() && rootfs_chunks_dir.is_some() {
-            return Err("stage-os: pass only one of rootfs_image or rootfs_chunks_dir".into());
+        let cas_requested = rootfs_cas_index.is_some()
+            || rootfs_cas_store.is_some()
+            || rootfs_cas_url.is_some();
+        let rootfs_modes = usize::from(rootfs_image.is_some())
+            + usize::from(rootfs_chunks_dir.is_some())
+            + usize::from(cas_requested);
+        if rootfs_modes > 1 {
+            return Err(
+                "stage-os: pass only one of rootfs_image, rootfs_chunks_dir, or CAS options".into(),
+            );
         }
         if let Some(img) = rootfs_image {
             validate_staged_arg(img, "os rootfs_image")?;
@@ -1473,7 +1533,34 @@ impl Daemon {
         if let Some(cdir) = rootfs_chunks_dir {
             validate_staged_dir_arg(cdir, "os rootfs_chunks_dir")?;
         }
-        if rootfs_image.is_some() || rootfs_chunks_dir.is_some() {
+        if cas_requested {
+            if let Some(url) = rootfs_cas_url {
+                if !fetch::plain_https(url) {
+                    return Err("stage-os: rootfs_cas_url must be a plain https URL".into());
+                }
+                if rootfs_cas_store.is_some() {
+                    return Err(
+                        "stage-os: cannot combine rootfs_cas_url with rootfs_cas_store".into(),
+                    );
+                }
+                if let Some(idx) = rootfs_cas_index {
+                    validate_staged_arg(idx, "os rootfs_cas_index")?;
+                }
+            } else {
+                let (Some(idx), Some(store)) = (rootfs_cas_index, rootfs_cas_store) else {
+                    return Err("stage-os: offline CAS requires both rootfs_cas_index and rootfs_cas_store".into());
+                };
+                validate_staged_arg(idx, "os rootfs_cas_index")?;
+                validate_staged_dir_arg(store, "os rootfs_cas_store")?;
+            }
+            if let Some(seed) = rootfs_seed {
+                validate_seed_arg(seed, "os rootfs_seed")?;
+            }
+        } else if rootfs_seed.is_some() {
+            return Err("stage-os: rootfs_seed requires CAS rootfs options".into());
+        }
+
+        if rootfs_modes == 1 {
             let (Some(a), Some(b)) = (slot_a_root, slot_b_root) else {
                 return Err("stage-os: rootfs updates require both slot_a_root and slot_b_root".into());
             };
@@ -1517,6 +1604,131 @@ impl Daemon {
             return Err("boot.manifest: signer key must carry exclusively the 'boot' role".into());
         }
 
+        struct CasStageGuard(Option<PathBuf>);
+        impl Drop for CasStageGuard {
+            fn drop(&mut self) {
+                if let Some(p) = &self.0 {
+                    let _ = fs::remove_dir_all(p);
+                }
+            }
+        }
+        let mut _cas_guard = CasStageGuard(None);
+        let mut eff_cas_index: Option<PathBuf> = rootfs_cas_index.map(Path::to_path_buf);
+        let mut eff_cas_store: Option<PathBuf> = rootfs_cas_store.map(Path::to_path_buf);
+        let mut fetched_note = String::new();
+
+        if let Some(cas_url) = rootfs_cas_url {
+            let (rm_bytes, rm_sha_expected) = find_signed_rootfs_manifest(bundle_dir, &signed.manifest)?;
+            let got_rm_sha: oc::Hash = Sha256::digest(&rm_bytes).into();
+            if got_rm_sha != rm_sha_expected {
+                return Err("stage-os: bundle rootfs.manifest differs from signed boot.manifest".into());
+            }
+            let rm = oc::boot::RootfsManifest::parse(&rm_bytes)?;
+            if rm.release != signed.manifest.release {
+                return Err("stage-os: rootfs.manifest release disagrees with boot.manifest".into());
+            }
+            let (Some(cas_idx_sha), Some(cas_idx_size)) = (rm.cas_index_sha256, rm.cas_index_size) else {
+                return Err("stage-os: rootfs.manifest missing cas_index_sha256/cas_index_size".into());
+            };
+            let cas_idx_sha_hex = oc::hex(&cas_idx_sha);
+            let rm_size = rm.size;
+            let rm_sha = rm.sha256;
+
+            use std::os::unix::fs::DirBuilderExt;
+            static OS_CAS_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if let Ok(sm) = fs::symlink_metadata(&self.state) {
+                if !sm.file_type().is_dir() {
+                    return Err("stage-os: state dir is not a non-symlink directory".into());
+                }
+            } else {
+                fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.state).map_err(|e| e.to_string())?;
+            }
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            let stage_root = {
+                let mut created = None;
+                for _ in 0..16 {
+                    let seq = OS_CAS_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let cand = self.state.join(format!("cas-stage-{}-{nanos}-{seq}", std::process::id()));
+                    match fs::DirBuilder::new().mode(0o700).create(&cand) {
+                        Ok(()) => { created = Some(cand); break; }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+                created.ok_or("stage-os: failed to create unique CAS staging directory")?
+            };
+            _cas_guard = CasStageGuard(Some(stage_root.clone()));
+
+            let mut net = fetch::Fetcher::new(self.fetch_cmd.clone());
+            let cas_idx_usize = usize::try_from(cas_idx_size).map_err(|_| "casidx size overflow")?;
+            let idx_bytes = if let Some(idx_p) = rootfs_cas_index {
+                read_bounded_file(idx_p, cas_idx_usize, cas_idx_usize, "casidx")?
+            } else {
+                let idx_rel = oc::cas::CasIndex::index_rel_path(&cas_idx_sha_hex)?;
+                let idx_url = fetch::join(cas_url, &idx_rel);
+                net.get(&idx_url, cas_idx_size)?
+            };
+            if idx_bytes.len() as u64 != cas_idx_size
+                || <[u8; 32]>::from(Sha256::digest(&idx_bytes)) != cas_idx_sha
+            {
+                return Err("stage-os: fetched CAS index does not match signed rootfs.manifest".into());
+            }
+            let idx_text = std::str::from_utf8(&idx_bytes)
+                .map_err(|_| "stage-os: CAS index is not valid UTF-8".to_string())?;
+            let cas_index = oc::cas::CasIndex::parse(idx_text)?;
+            if cas_index.target_size != rm_size || cas_index.target_sha256 != rm_sha {
+                return Err("stage-os: CAS index target differs from signed rootfs.manifest".into());
+            }
+
+            let staged_idx_path = stage_root.join("target.casidx");
+            oc::cas::write_blob_atomic(&staged_idx_path, &idx_bytes, 0o600)?;
+            let staged_store_dir = stage_root.join("store");
+            fs::DirBuilder::new().mode(0o700).create(&staged_store_dir).map_err(|e| e.to_string())?;
+
+            let wanted = cas_index.unique_hashes();
+            let mut seed_index = oc::cas::SeedIndex::default();
+            let detected_seed = match rootfs_seed {
+                Some(p) => Some(p.to_path_buf()),
+                None => slot_a_root
+                    .and_then(|a| slot_b_root.and_then(|b| detect_active_slot_dev(a, b)))
+                    .map(PathBuf::from),
+            };
+            if let Some(sp) = detected_seed.as_deref() {
+                if let Ok(sf) = oc::cas::open_readonly_nofollow(sp) {
+                    let _ = seed_index.index_reader(0, sf, cas_index.cdc, &wanted, rm_size);
+                }
+            }
+
+            let mut fetched_unique = 0u64;
+            let mut wire_bytes_fetched = 0u64;
+            let mut seen_fetch = std::collections::HashSet::new();
+            for ch in &cas_index.chunks {
+                if seed_index.contains(&ch.sha256) || !seen_fetch.insert(ch.sha256) {
+                    continue;
+                }
+                let rel = oc::cas::CasIndex::chunk_rel_path(&ch.sha256, cas_index.encoding);
+                let chunk_url = fetch::join(cas_url, &rel);
+                let max_wire = oc::cas::CasIndex::max_wire_bytes(ch.size, cas_index.encoding);
+                let wire = net.get(&chunk_url, max_wire)?;
+                oc::cas::decode_and_verify_chunk(&wire, ch.size, &ch.sha256, cas_index.encoding)?;
+                oc::cas::write_blob_atomic(&staged_store_dir.join(&rel), &wire, 0o600)?;
+                fetched_unique += 1;
+                wire_bytes_fetched = wire_bytes_fetched.saturating_add(wire.len() as u64);
+            }
+
+            eff_cas_index = Some(staged_idx_path);
+            eff_cas_store = Some(staged_store_dir);
+            fetched_note = format!(
+                " [cas fetched {}/{} unique chunks, {} wire B]",
+                fetched_unique,
+                wanted.len(),
+                wire_bytes_fetched
+            );
+        }
+
         let summary = stager.stage_os(&OsStageArgs {
             bundle_dir,
             manifest: manifest_path,
@@ -1524,10 +1736,14 @@ impl Daemon {
             root_toml: &self.root_toml,
             rootfs_image,
             rootfs_chunks_dir,
+            rootfs_cas_index: eff_cas_index.as_deref(),
+            rootfs_cas_store: eff_cas_store.as_deref(),
+            rootfs_seed,
             slot_a_root,
             slot_b_root,
             reason,
         })?;
+        let summary = format!("{summary}{fetched_note}");
         let (title, body) = updates::os_staged_notice(&signed.manifest.release);
         self.praeco_post(praeco::proto::urgency::NORMAL, &title, &body);
         Ok(Response::OsStaged {
@@ -1737,10 +1953,271 @@ impl Daemon {
         ))
     }
 
-    /// Fetch `r`'s archive from its URLs into `to`, checked by size and hash
-    /// before it is kept.
+    /// Fetch `r`'s archive from its URLs (or CAS delta mirrors when declared) into `to`,
+    /// checked by size and hash before it is kept.
     pub(crate) fn download_from(&self, r: &oc::Release, to: &Path, third_party: bool) -> Result<(), String> {
+        let old = self.store().get(&r.id).ok().flatten();
+        let seeds = self.collect_seed_paths(&r.id, old.as_ref());
+        self.download_from_with_seed(r, &seeds, to, third_party).map(|_| ())
+    }
+
+    pub fn collect_seed_paths(&self, id: &str, old: Option<&Record>) -> Vec<PathBuf> {
+        const MAX_SEED_FILES: usize = 4096;
+        const MAX_SEED_DIRS: usize = 1024;
+        const MAX_SEED_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+        let mut out = Vec::new();
+        let mut total_bytes = 0u64;
+
+        if let Some(rec) = old {
+            if !rec.archive_sha256.is_empty() && oc::unhex32(&rec.archive_sha256).is_some() {
+                let p = self.downloads().join(format!("{}.insula", rec.archive_sha256));
+                if let Ok(meta) = fs::symlink_metadata(&p) {
+                    if meta.file_type().is_file() && meta.len() > 0 && meta.len() <= MAX_SEED_TOTAL_BYTES {
+                        total_bytes = total_bytes.saturating_add(meta.len());
+                        out.push(p);
+                    }
+                }
+            }
+        }
+
+        let valid_id = !id.is_empty()
+            && id != "."
+            && id != ".."
+            && id.len() <= 128
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+        if !valid_id {
+            return out;
+        }
+        let mut dirs = Vec::new();
+        let mut dirs_visited = 0usize;
+        for base in [self.root.join("apps").join(id), self.root.join("runtimes").join(id)] {
+            if let Ok(meta) = fs::symlink_metadata(&base) {
+                if meta.file_type().is_dir() {
+                    dirs.push(base);
+                }
+            }
+        }
+        while let Some(dir) = dirs.pop() {
+            if out.len() >= MAX_SEED_FILES
+                || total_bytes >= MAX_SEED_TOTAL_BYTES
+                || dirs_visited >= MAX_SEED_DIRS
+            {
+                break;
+            }
+            dirs_visited += 1;
+            let Ok(rd) = fs::read_dir(&dir) else { continue };
+            let mut entries: Vec<PathBuf> = rd.flatten().take(MAX_SEED_FILES).map(|e| e.path()).collect();
+            entries.sort();
+            for p in entries {
+                if out.len() >= MAX_SEED_FILES || total_bytes >= MAX_SEED_TOTAL_BYTES {
+                    break;
+                }
+                let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+                if meta.file_type().is_dir() {
+                    if dirs.len() < MAX_SEED_DIRS {
+                        dirs.push(p);
+                    }
+                } else if meta.file_type().is_file() && meta.len() > u64::from(oc::cas::DEFAULT_MIN_CHUNK) {
+                    let next = total_bytes.saturating_add(meta.len());
+                    if next <= MAX_SEED_TOTAL_BYTES {
+                        total_bytes = next;
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn download_from_with_seed(
+        &self,
+        r: &oc::Release,
+        seed_paths: &[PathBuf],
+        to: &Path,
+        third_party: bool,
+    ) -> Result<Option<oc::cas::CasDeltaStats>, String> {
+        let mut cas_errs: Vec<String> = Vec::new();
+        if !r.cas_urls.is_empty() && !r.cas_index_sha256.is_empty() && r.cas_index_size > 0 {
+            if let Some(exp_idx_sha) = oc::unhex32_lower(&r.cas_index_sha256) {
+                if r.cas_index_size <= oc::cas::MAX_CAS_INDEX_BYTES as u64 {
+                    if let Some(exp_arc_sha) = oc::unhex32(&r.archive_sha256) {
+                        for cas_base in &r.cas_urls {
+                            if !fetch::plain_https(cas_base) {
+                                cas_errs.push(format!("{cas_base}: not a plain https CAS URL"));
+                                continue;
+                            }
+                            match self.try_download_cas_delta(
+                                cas_base,
+                                r.cas_index_size,
+                                &exp_idx_sha,
+                                &r.cas_index_sha256,
+                                r.archive_size,
+                                &exp_arc_sha,
+                                seed_paths,
+                                to,
+                                third_party,
+                            ) {
+                                Ok(stats) => return Ok(Some(stats)),
+                                Err(e) => cas_errs.push(format!("{cas_base}: {e}")),
+                            }
+                        }
+                    }
+                } else {
+                    cas_errs.push("cas_index_size exceeds bound".into());
+                }
+            } else {
+                cas_errs.push("invalid cas_index_sha256".into());
+            }
+        }
+
         self.download_checked_urls(&r.id, &r.urls, r.archive_size, &r.archive_sha256, to, third_party)
+            .map(|()| None)
+            .map_err(|full_err| {
+                if cas_errs.is_empty() {
+                    full_err
+                } else {
+                    format!("{full_err} (cas delta fallback: {})", cas_errs.join("; "))
+                }
+            })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_download_cas_delta(
+        &self,
+        cas_base: &str,
+        idx_size: u64,
+        idx_sha: &oc::Hash,
+        idx_sha_hex: &str,
+        archive_size: u64,
+        archive_sha: &oc::Hash,
+        seed_paths: &[PathBuf],
+        to: &Path,
+        third_party: bool,
+    ) -> Result<oc::cas::CasDeltaStats, String> {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+        struct NetFetcherChunkAdapter<'a> {
+            net: &'a mut fetch::Fetcher,
+            cas_base: &'a str,
+        }
+        impl oc::cas::ChunkFetcher for NetFetcherChunkAdapter<'_> {
+            fn fetch_chunk(
+                &mut self,
+                sha256: &oc::Hash,
+                expected_size: u32,
+                encoding: oc::cas::ChunkEncoding,
+            ) -> Result<Vec<u8>, String> {
+                let rel = oc::cas::CasIndex::chunk_rel_path(sha256, encoding);
+                let url = fetch::join(self.cas_base, &rel);
+                let max_wire = oc::cas::CasIndex::max_wire_bytes(expected_size, encoding);
+                self.net.get(&url, max_wire)
+            }
+        }
+
+        let mut net = fetch::Fetcher::new(if third_party {
+            self.fetch_any_cmd.clone()
+        } else {
+            self.fetch_cmd.clone()
+        });
+        let idx_rel = oc::cas::CasIndex::index_rel_path(idx_sha_hex)?;
+        let idx_url = fetch::join(cas_base, &idx_rel);
+        let idx_bytes = net.get(&idx_url, idx_size)?;
+        if idx_bytes.len() as u64 != idx_size
+            || <[u8; 32]>::from(Sha256::digest(&idx_bytes)) != *idx_sha
+        {
+            return Err("fetched CAS index size or sha256 mismatch".into());
+        }
+        let idx_text = std::str::from_utf8(&idx_bytes)
+            .map_err(|_| "fetched CAS index is not valid UTF-8".to_string())?;
+        let cas_index = oc::cas::CasIndex::parse(idx_text)?;
+        if cas_index.target_size != archive_size || cas_index.target_sha256 != *archive_sha {
+            return Err("CAS index target size/sha256 disagrees with catalog entry".into());
+        }
+
+        let wanted = cas_index.unique_hashes();
+        let mut seed_index = oc::cas::SeedIndex::default();
+        let mut usable_seeds = Vec::new();
+        let mut seed_budget = 512 * 1024 * 1024_u64;
+        for sp in seed_paths {
+            if seed_budget == 0 {
+                break;
+            }
+            if let Ok(f) = oc::cas::open_readonly_nofollow(sp) {
+                let s_idx = usable_seeds.len();
+                if let Ok((_, scanned)) =
+                    seed_index.index_reader_with_bytes(s_idx, f, cas_index.cdc, &wanted, seed_budget)
+                {
+                    seed_budget = seed_budget.saturating_sub(scanned);
+                    usable_seeds.push(sp.clone());
+                }
+            }
+        }
+
+        let dl_dir = self.downloads();
+        match fs::symlink_metadata(&dl_dir) {
+            Ok(m) if !m.file_type().is_dir() => return Err("dl path is not a directory".into()),
+            Ok(_) => {}
+            Err(_) => fs::DirBuilder::new().recursive(true).mode(0o700).create(&dl_dir).map_err(|e| e.to_string())?,
+        }
+        let cas_cache = self.cas_cache();
+        static CAS_DL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = CAS_DL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dl_dir.join(format!(".cas-part-{}-{seq}", std::process::id()));
+        struct TempFileGuard(Option<PathBuf>);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                if let Some(p) = &self.0 {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+        let mut tmp_guard = TempFileGuard(Some(tmp.clone()));
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .read(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+
+        let stats = {
+            let mut seed_src = oc::cas::FileSeedSource::new(usable_seeds);
+            let mut adapter = NetFetcherChunkAdapter { net: &mut net, cas_base };
+            let stats = oc::cas::reassemble_to_writer(
+                &cas_index,
+                &seed_index,
+                &mut seed_src,
+                &mut adapter,
+                Some(&cas_cache),
+                &mut f,
+            )?;
+            use std::io::Write;
+            f.flush().and_then(|_| f.sync_all()).map_err(|e| e.to_string())?;
+            stats
+        };
+        drop(f);
+
+        // Re-verify full assembled file from disk before atomically publishing to `to`.
+        let mut rf = oc::cas::open_readonly_nofollow(&tmp)?;
+        let mut hasher = Sha256::new();
+        let mut total_read = 0u64;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let k = rf.read(&mut buf).map_err(|e| e.to_string())?;
+            if k == 0 {
+                break;
+            }
+            hasher.update(&buf[..k]);
+            total_read = total_read.saturating_add(k as u64);
+        }
+        drop(rf);
+        if total_read != archive_size || <[u8; 32]>::from(hasher.finalize()) != *archive_sha {
+            return Err("reassembled CAS archive failed final readback check".into());
+        }
+        fs::rename(&tmp, to).map_err(|e| format!("{}: {e}", to.display()))?;
+        tmp_guard.0 = None;
+        Ok(stats)
     }
 
     fn install_catalog(&self, id: &str, approved: Option<&str>, uid: u32) -> Result<Response, String> {
@@ -2148,5 +2625,85 @@ impl Daemon {
         crate::revision::activate(&self.root, &self.state, &new, &rec, &manifest, &self.trust, true)?;
         Ok(Response::Done { id: id.into(), version: rec.version })
     }
+}
+
+fn find_signed_rootfs_manifest(
+    bundle_dir: &Path,
+    manifest: &oc::boot::BootManifest,
+) -> Result<(Vec<u8>, oc::Hash), String> {
+    let bf = manifest
+        .files
+        .iter()
+        .find(|f| {
+            f.path == "/boot/kernel/rootfs.manifest"
+                || f.path == "/rootfs.manifest"
+                || (f.path.starts_with("/boot/")
+                    && f.path.ends_with("/rootfs.manifest")
+                    && f.path.matches('/').count() == 3)
+        })
+        .ok_or("boot.manifest lacks rootfs.manifest entry required for --rootfs-cas-url")?;
+
+    let full_rel = bf.path.trim_start_matches('/');
+    let mut rels: Vec<&str> = vec![full_rel];
+    if let Some(after_boot) = bf.path.strip_prefix("/boot/") {
+        rels.push(after_boot);
+        if let Some((_, leaf)) = after_boot.split_once('/') {
+            rels.push(leaf);
+        }
+    }
+
+    for rel in rels {
+        if let Ok(file) = oc::cas::open_rel_regular_file_nofollow(bundle_dir, rel) {
+            let max = oc::boot::MAX_ROOTFS_MANIFEST_BYTES as u64;
+            let mut bytes = Vec::new();
+            file.take(max + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("rootfs.manifest: {e}"))?;
+            if !bytes.is_empty() && bytes.len() <= oc::boot::MAX_ROOTFS_MANIFEST_BYTES {
+                return Ok((bytes, bf.sha256));
+            }
+        }
+    }
+    Err("stage-os: rootfs.manifest missing from bundle_dir".into())
+}
+
+fn detect_active_slot_dev<'a>(slot_a: &'a str, slot_b: &'a str) -> Option<&'a str> {
+    #[cfg(target_os = "freebsd")]
+    {
+        if let Ok(out) = Command::new("/sbin/kenv")
+            .args(["-q", "vfs.root.mountfrom"])
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let dev_part = s
+                    .split_once(':')
+                    .map(|(_, rest)| rest.split(':').next().unwrap_or(rest))
+                    .unwrap_or("");
+                if dev_part == slot_b {
+                    return Some(slot_b);
+                }
+                if dev_part == slot_a {
+                    return Some(slot_a);
+                }
+            }
+        }
+        if let Ok(out) = Command::new("/sbin/sysctl")
+            .args(["-n", "kern.bootfile"])
+            .output()
+        {
+            if out.status.success() {
+                let bf = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if bf.contains("/kernel.B/") {
+                    return Some(slot_b);
+                }
+                if bf.contains("/kernel.A/") {
+                    return Some(slot_a);
+                }
+            }
+        }
+    }
+    let _ = (slot_a, slot_b);
+    None
 }
 
