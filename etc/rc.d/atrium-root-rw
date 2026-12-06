@@ -1,0 +1,90 @@
+#!/bin/sh
+#
+# PROVIDE: atrium_root_rw
+# REQUIRE: fsck
+# BEFORE: root mountcritlocal
+# KEYWORD: nojail
+#
+# Slot-agnostic A/B root remount helper: reads vfs.root.mountfrom and
+# vfs.root.mountfrom.options from kenv so neither Slot A nor Slot B needs
+# to hardcode its own GPT device path in /etc/fstab.
+
+. /etc/rc.subr
+
+name="atrium_root_rw"
+rcvar="atrium_root_rw_enable"
+
+load_rc_config "$name"
+: ${atrium_root_rw_enable:="NO"}
+
+start_cmd="atrium_root_rw_start"
+stop_cmd=":"
+
+atrium_root_rw_start()
+{
+	local mf opts fstype dev
+
+	mf=$(/bin/kenv -q vfs.root.mountfrom 2>/dev/null || true)
+	opts=$(/bin/kenv -q vfs.root.mountfrom.options 2>/dev/null || echo "rw")
+
+	case "$mf" in
+	*:*)
+		fstype=${mf%%:*}
+		dev=${mf#*:}
+		;;
+	*)
+		warn "atrium_root_rw: invalid vfs.root.mountfrom '$mf'"
+		return 1
+		;;
+	esac
+
+	case "$fstype" in
+	tessera|ufs)
+		;;
+	*)
+		warn "atrium_root_rw: unsupported root fstype '$fstype'"
+		return 1
+		;;
+	esac
+
+	case "$dev" in
+	/dev/*)
+		;;
+	*)
+		warn "atrium_root_rw: invalid root device '$dev'"
+		return 1
+		;;
+	esac
+
+	case "$dev" in
+	*..*|*//*|*/)
+		warn "atrium_root_rw: unsafe root device path '$dev'"
+		return 1
+		;;
+	*[!A-Za-z0-9._/-]*)
+		warn "atrium_root_rw: disallowed characters in root device '$dev'"
+		return 1
+		;;
+	esac
+
+	if [ ! -c "$dev" ] && [ ! -b "$dev" ]; then
+		warn "atrium_root_rw: root device '$dev' does not exist"
+		return 1
+	fi
+
+	case "$opts" in
+	ro)
+		return 0
+		;;
+	rw)
+		/sbin/mount -u -t "$fstype" -o rw "$dev" /
+		return $?
+		;;
+	*)
+		warn "atrium_root_rw: unsupported vfs.root.mountfrom.options '$opts'"
+		return 1
+		;;
+	esac
+}
+
+run_rc_command "$1"

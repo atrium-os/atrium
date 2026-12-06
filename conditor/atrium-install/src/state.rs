@@ -706,6 +706,7 @@ impl WizardState {
             enable_gpu_trial: self.enable_gpu_trial.get(),
             zram_geli_backing_bytes,
             payload_source: None,
+            enable_ab_roots: false,
         })
     }
 
@@ -1378,6 +1379,12 @@ impl WizardState {
                     PlannedPartitionRole::UfsBoot => ("UFS /boot".into(), PartitionKind::BiosBoot),
                     PlannedPartitionRole::TesseraRoot => {
                         ("Atrium Tessera".into(), PartitionKind::Tessera)
+                    }
+                    PlannedPartitionRole::TesseraRootB => {
+                        ("Atrium Tessera B".into(), PartitionKind::Tessera)
+                    }
+                    PlannedPartitionRole::TesseraData => {
+                        ("Atrium /var Data".into(), PartitionKind::Tessera)
                     }
                     PlannedPartitionRole::ZramBackingGeli => {
                         ("ZRAM GELI".into(), PartitionKind::BiosBoot)

@@ -24,15 +24,25 @@ load_rc_config "$name"
 : ${atrium_ab_commit_enable:="YES"}
 : ${atrium_ab_commit_bin:="/usr/local/bin/atrium-liveupd"}
 : ${atrium_ab_commit_health_cmd:=""}
+: ${atrium_ab_commit_opifex_bin:="/usr/local/bin/opifex"}
 
 start_cmd="atrium_ab_commit_start"
 stop_cmd=":"
 
 atrium_ab_commit_start()
 {
-	if [ ! -x "$atrium_ab_commit_bin" ]; then
+	if [ ! -x "$atrium_ab_commit_bin" ] || [ -L "$atrium_ab_commit_bin" ]; then
 		warn "atrium_ab_commit: missing executable $atrium_ab_commit_bin"
 		return 1
+	fi
+
+	set -- commit-ab
+	if [ -n "$atrium_ab_commit_opifex_bin" ] && [ -S "${OPIFEX_SOCKET:-/atrium/sockets/opifex/opifex.sock}" ]; then
+		if [ ! -x "$atrium_ab_commit_opifex_bin" ] || [ -L "$atrium_ab_commit_opifex_bin" ]; then
+			warn "atrium_ab_commit: invalid opifex binary $atrium_ab_commit_opifex_bin"
+			return 1
+		fi
+		set -- "$@" --opifex-bin "$atrium_ab_commit_opifex_bin"
 	fi
 
 	if [ -n "$atrium_ab_commit_health_cmd" ]; then
@@ -40,10 +50,10 @@ atrium_ab_commit_start()
 			warn "atrium_ab_commit: invalid health command $atrium_ab_commit_health_cmd"
 			return 1
 		fi
-		"$atrium_ab_commit_bin" commit-ab --health-cmd "$atrium_ab_commit_health_cmd"
-	else
-		"$atrium_ab_commit_bin" commit-ab
+		set -- "$@" --health-cmd "$atrium_ab_commit_health_cmd"
 	fi
+
+	"$atrium_ab_commit_bin" "$@"
 }
 
 run_rc_command "$1"

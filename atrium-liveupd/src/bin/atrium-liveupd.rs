@@ -42,8 +42,8 @@ fn print_usage() {
          atrium-liveupd reload-service <name> [--timeout-ms N] [--socket <path>]\n  \
          atrium-liveupd apply-klp <patch.klp.ko> <patch.sig> [--boot-key <pem>] [--timeout-ms N]\n  \
          atrium-liveupd revert-klp <name> [--timeout-ms N]\n  \
-         atrium-liveupd stage-ab --bundle-dir <dir> --manifest <boot.manifest> --sig <boot.manifest.sig> [--boot-key <pem>] [--root-toml <toml>] [--reason <str>] [--tpm-tier T|M|N]\n  \
-         atrium-liveupd commit-ab [--boot-dir <dir>] [--bootfile <path>] [--health-cmd <path>]\n  \
+         atrium-liveupd stage-ab --bundle-dir <dir> --manifest <boot.manifest> --sig <boot.manifest.sig> [--boot-key <pem>] [--root-toml <toml>] [--rootfs-image <path> | --rootfs-chunks-dir <dir>] [--slot-a-root <dev> --slot-b-root <dev>] [--fsck-bin <path>] [--reason <str>] [--tpm-tier T|M|N]\n  \
+         atrium-liveupd commit-ab [--boot-dir <dir>] [--bootfile <path>] [--health-cmd <path>] [--opifex-bin <path>] [--skip-refresh-base]\n  \
          atrium-liveupd rollback-ab [--boot-dir <dir>] [--bootfile <path>]\n  \
          atrium-liveupd reboot-ab [--tier-aware] [--dry-run] [--kexec] [--stage-only] [--tpm-dev <path>] [--tpm-tier T|M|N] [--phys-segs-file <path>] [--boot-dir <dir>] [--json]\n  \
          atrium-liveupd ab-status [--json] [--boot-dir <dir>] [--bootfile <path>]\n  \
@@ -528,6 +528,7 @@ fn cmd_stage_ab(args: &[String]) -> Result<(), String> {
     let mut snapshot_path = PathBuf::from(DEFAULT_STATUS_SNAPSHOT_PATH);
     let mut bootfile: Option<String> = None;
     let mut rootfs_image: Option<PathBuf> = None;
+    let mut rootfs_chunks_dir: Option<PathBuf> = None;
     let mut slot_a_root: Option<String> = None;
     let mut slot_b_root: Option<String> = None;
     let mut fsck_bin: Option<PathBuf> = None;
@@ -587,6 +588,10 @@ fn cmd_stage_ab(args: &[String]) -> Result<(), String> {
                 rootfs_image = Some(PathBuf::from(&args[i + 1]));
                 i += 1;
             }
+            "--rootfs-chunks-dir" if i + 1 < args.len() => {
+                rootfs_chunks_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
             "--slot-a-root" if i + 1 < args.len() => {
                 slot_a_root = Some(args[i + 1].clone());
                 i += 1;
@@ -632,6 +637,7 @@ fn cmd_stage_ab(args: &[String]) -> Result<(), String> {
         tpm_tier,
         max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
         rootfs_image: rootfs_image.as_deref(),
+        rootfs_chunks_dir: rootfs_chunks_dir.as_deref(),
         slot_a_root: slot_a_root.as_deref(),
         slot_b_root: slot_b_root.as_deref(),
         fsck_bin: fsck_bin.as_deref(),

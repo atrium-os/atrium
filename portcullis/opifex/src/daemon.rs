@@ -179,6 +179,129 @@ impl KlpApplier for SystemKlpApplier {
     }
 }
 
+/// Validated arguments handed to [`OsStager::stage_os`] after `boot.manifest` verification.
+pub struct OsStageArgs<'a> {
+    pub bundle_dir: &'a Path,
+    pub manifest: &'a Path,
+    pub sig: &'a Path,
+    pub root_toml: &'a Path,
+    pub rootfs_image: Option<&'a Path>,
+    pub rootfs_chunks_dir: Option<&'a Path>,
+    pub slot_a_root: Option<&'a str>,
+    pub slot_b_root: Option<&'a str>,
+    pub reason: Option<&'a str>,
+}
+
+/// Stages a verified OS/kernel bundle into the inactive A/B slot (`atrium-liveupd stage-ab`).
+pub trait OsStager {
+    fn stage_os(&self, args: &OsStageArgs<'_>) -> Result<String, String>;
+}
+
+pub struct SystemOsStager;
+
+fn validate_staged_dir_arg(p: &Path, label: &str) -> Result<String, String> {
+    let meta = fs::symlink_metadata(p).map_err(|e| format!("{label} {}: {e}", p.display()))?;
+    if !meta.file_type().is_dir() {
+        return Err(format!("{label} {} is not a non-symlink directory", p.display()));
+    }
+    let s = p.to_str().ok_or_else(|| format!("{label} path is not UTF-8"))?;
+    if s.is_empty() || s.starts_with('-') || s.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(format!("{label} path contains disallowed characters"));
+    }
+    Ok(s.to_string())
+}
+
+fn validate_dev_arg(s: &str, label: &str) -> Result<String, String> {
+    if !s.starts_with("/dev/")
+        || s.len() <= "/dev/".len()
+        || s.len() > 128
+        || s.ends_with('/')
+        || s.contains("//")
+        || s.split('/').any(|seg| seg == "." || seg == "..")
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+    {
+        return Err(format!("{label} '{s}' is not a valid /dev/ path"));
+    }
+    Ok(s.to_string())
+}
+
+impl OsStager for SystemOsStager {
+    fn stage_os(&self, args: &OsStageArgs<'_>) -> Result<String, String> {
+        if !Path::new(DEFAULT_LIVEUPD_BIN).is_file() {
+            return Err(format!("missing liveupd binary ({DEFAULT_LIVEUPD_BIN})"));
+        }
+        let bundle = validate_staged_dir_arg(args.bundle_dir, "os bundle_dir")?;
+        let manifest = validate_staged_arg(args.manifest, "os boot.manifest")?;
+        let sig = validate_staged_arg(args.sig, "os boot.manifest.sig")?;
+        let root_toml = validate_staged_arg(args.root_toml, "os root.toml")?;
+
+        let mut cmd_args: Vec<String> = vec![
+            "stage-ab".into(),
+            "--bundle-dir".into(),
+            bundle,
+            "--manifest".into(),
+            manifest,
+            "--sig".into(),
+            sig,
+            "--root-toml".into(),
+            root_toml,
+            "--tpm-tier".into(),
+            if Path::new("/dev/tpm0").exists() { "T" } else { "N" }.into(),
+        ];
+        if let Some(img) = args.rootfs_image {
+            cmd_args.push("--rootfs-image".into());
+            cmd_args.push(validate_staged_arg(img, "os rootfs_image")?);
+        }
+        if let Some(cdir) = args.rootfs_chunks_dir {
+            cmd_args.push("--rootfs-chunks-dir".into());
+            cmd_args.push(validate_staged_dir_arg(cdir, "os rootfs_chunks_dir")?);
+        }
+        if let (Some(a), Some(b)) = (args.slot_a_root, args.slot_b_root) {
+            cmd_args.push("--slot-a-root".into());
+            cmd_args.push(validate_dev_arg(a, "slot_a_root")?);
+            cmd_args.push("--slot-b-root".into());
+            cmd_args.push(validate_dev_arg(b, "slot_b_root")?);
+            if Path::new("/usr/local/bin/tessera-fsck").is_file() {
+                cmd_args.push("--fsck-bin".into());
+                cmd_args.push("/usr/local/bin/tessera-fsck".into());
+            }
+        }
+        if let Some(reason) = args.reason {
+            if !reason.is_empty() && !reason.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                cmd_args.push("--reason".into());
+                cmd_args.push(reason.to_string());
+            }
+        }
+
+        let out = Command::new(DEFAULT_LIVEUPD_BIN)
+            .args(&cmd_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env_clear()
+            .output()
+            .map_err(|e| format!("{DEFAULT_LIVEUPD_BIN}: {e}"))?;
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if !out.status.success() {
+            return Err(if !stderr.is_empty() {
+                format!("{DEFAULT_LIVEUPD_BIN} stage-ab: {stderr}")
+            } else if !stdout.is_empty() {
+                format!("{DEFAULT_LIVEUPD_BIN} stage-ab: {stdout}")
+            } else {
+                format!("{DEFAULT_LIVEUPD_BIN} stage-ab failed with {}", out.status)
+            });
+        }
+        Ok(if stdout.is_empty() {
+            "staged".into()
+        } else {
+            stdout
+        })
+    }
+}
+
 fn read_bounded_file(p: &Path, min: usize, max: usize, label: &str) -> Result<Vec<u8>, String> {
     let f = crate::content::open_nofollow(p)?;
     let meta = f.metadata().map_err(|e| format!("{label}: {e}"))?;
@@ -375,7 +498,7 @@ impl Daemon {
     }
 
     pub fn handle(&self, uid: u32, r: Request) -> Response {
-        self.handle_with_klp(uid, r, &SystemKlpApplier, &SystemKlpHost)
+        self.handle_with_all(uid, r, &SystemKlpApplier, &SystemKlpHost, &SystemOsStager)
     }
 
     /// Dispatch a daemon request with injectable KLP applier and host environment (for tests).
@@ -385,6 +508,18 @@ impl Daemon {
         r: Request,
         applier: &dyn KlpApplier,
         host: &dyn KlpHost,
+    ) -> Response {
+        self.handle_with_all(uid, r, applier, host, &SystemOsStager)
+    }
+
+    /// Dispatch a daemon request with injectable KLP and OS staging backends (for tests).
+    pub fn handle_with_all(
+        &self,
+        uid: u32,
+        r: Request,
+        applier: &dyn KlpApplier,
+        host: &dyn KlpHost,
+        stager: &dyn OsStager,
     ) -> Response {
         let admin = uid == 0;
         let res = match r {
@@ -461,6 +596,28 @@ impl Daemon {
             Request::Tick => self.tick_with_klp(true, applier, host),
             Request::RefreshBase => self.locked(|| self.refresh_base()),
             Request::KlpApply { id } => self.locked(|| self.apply_klp_with(id.as_deref(), applier, host)),
+            Request::StageOs {
+                bundle_dir,
+                manifest,
+                sig,
+                rootfs_image,
+                rootfs_chunks_dir,
+                slot_a_root,
+                slot_b_root,
+                reason,
+            } => self.locked(|| {
+                self.stage_os_with(
+                    Path::new(&bundle_dir),
+                    Path::new(&manifest),
+                    Path::new(&sig),
+                    rootfs_image.as_deref().map(Path::new),
+                    rootfs_chunks_dir.as_deref().map(Path::new),
+                    slot_a_root.as_deref(),
+                    slot_b_root.as_deref(),
+                    reason.as_deref(),
+                    stager,
+                )
+            }),
         };
         res.unwrap_or_else(|message| Response::Error { message })
     }
@@ -1284,6 +1441,98 @@ impl Daemon {
         Ok(Response::KlpApplied {
             applied,
             min_epoch: effective_min_epoch,
+        })
+    }
+
+    /// Verify a signed `boot.manifest` + optional lockstep rootfs paths against
+    /// `self.root_toml` (requiring a key with `roles == ["boot"]`) and invoke `OsStager`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_os_with(
+        &self,
+        bundle_dir: &Path,
+        manifest_path: &Path,
+        sig_path: &Path,
+        rootfs_image: Option<&Path>,
+        rootfs_chunks_dir: Option<&Path>,
+        slot_a_root: Option<&str>,
+        slot_b_root: Option<&str>,
+        reason: Option<&str>,
+        stager: &dyn OsStager,
+    ) -> Result<Response, String> {
+        validate_staged_dir_arg(bundle_dir, "os bundle_dir")?;
+        validate_staged_arg(manifest_path, "os boot.manifest")?;
+        validate_staged_arg(sig_path, "os boot.manifest.sig")?;
+        validate_staged_arg(&self.root_toml, "os root.toml")?;
+
+        if rootfs_image.is_some() && rootfs_chunks_dir.is_some() {
+            return Err("stage-os: pass only one of rootfs_image or rootfs_chunks_dir".into());
+        }
+        if let Some(img) = rootfs_image {
+            validate_staged_arg(img, "os rootfs_image")?;
+        }
+        if let Some(cdir) = rootfs_chunks_dir {
+            validate_staged_dir_arg(cdir, "os rootfs_chunks_dir")?;
+        }
+        if rootfs_image.is_some() || rootfs_chunks_dir.is_some() {
+            let (Some(a), Some(b)) = (slot_a_root, slot_b_root) else {
+                return Err("stage-os: rootfs updates require both slot_a_root and slot_b_root".into());
+            };
+            validate_dev_arg(a, "slot_a_root")?;
+            validate_dev_arg(b, "slot_b_root")?;
+            if a == b {
+                return Err("stage-os: slot_a_root and slot_b_root must be distinct".into());
+            }
+        }
+        if let Some(r) = reason {
+            if r.len() > 256 || r.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err("stage-os: invalid reason string".into());
+            }
+        }
+
+        let root_text = fs::read_to_string(&self.root_toml)
+            .map_err(|e| format!("{}: {e}", self.root_toml.display()))?;
+        let root = oc::Root::parse(&root_text)?;
+        let m_bytes = read_bounded_file(
+            manifest_path,
+            1,
+            oc::boot::MAX_BOOT_MANIFEST_BYTES,
+            "boot.manifest",
+        )?;
+        let m_text = std::str::from_utf8(&m_bytes)
+            .map_err(|_| "boot.manifest is not valid UTF-8".to_string())?;
+        let s_bytes = read_bounded_file(
+            sig_path,
+            1,
+            oc::boot::MAX_SIG_LINE_BYTES,
+            "boot.manifest.sig",
+        )?;
+        let s_text = std::str::from_utf8(&s_bytes)
+            .map_err(|_| "boot.manifest.sig is not valid UTF-8".to_string())?;
+
+        let signed = oc::boot::SignedBootManifest::parse_and_verify(m_text, s_text, &root)?;
+        let key = root
+            .key(&signed.signer)
+            .ok_or("boot.manifest: signer missing from root.toml")?;
+        if key.roles.as_slice() != ["boot"] {
+            return Err("boot.manifest: signer key must carry exclusively the 'boot' role".into());
+        }
+
+        let summary = stager.stage_os(&OsStageArgs {
+            bundle_dir,
+            manifest: manifest_path,
+            sig: sig_path,
+            root_toml: &self.root_toml,
+            rootfs_image,
+            rootfs_chunks_dir,
+            slot_a_root,
+            slot_b_root,
+            reason,
+        })?;
+        let (title, body) = updates::os_staged_notice(&signed.manifest.release);
+        self.praeco_post(praeco::proto::urgency::NORMAL, &title, &body);
+        Ok(Response::OsStaged {
+            release: signed.manifest.release,
+            summary,
         })
     }
 

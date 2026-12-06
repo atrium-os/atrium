@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
-use opifex::daemon::{extract_elf_build_id, Daemon, KlpApplier, KlpHost};
+use opifex::daemon::{extract_elf_build_id, Daemon, KlpApplier, KlpHost, OsStageArgs, OsStager};
 use opifex::proto::{Request, Response};
 use opifex_catalog as oc;
 use sha2::{Digest, Sha256};
@@ -1116,4 +1116,176 @@ fn tick_posts_klp_error_notice_once_when_apply_fails() {
     let t2 = w.daemon.handle_with_klp(0, Request::Tick, &applier, &host);
     assert!(matches!(t2, Response::Ticked { ref installed, waiting: 0 } if installed.is_empty()));
     assert_eq!(praeco.received().len(), 1);
+}
+
+#[derive(Default)]
+struct RecordingOsStager {
+    calls: RefCell<Vec<String>>,
+}
+
+impl OsStager for RecordingOsStager {
+    fn stage_os(&self, args: &OsStageArgs<'_>) -> Result<String, String> {
+        self.calls.borrow_mut().push(format!(
+            "{}|{}|{}",
+            args.bundle_dir.display(),
+            args.rootfs_chunks_dir
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            args.slot_b_root.unwrap_or("")
+        ));
+        Ok("staged A/B slot B".into())
+    }
+}
+
+#[test]
+fn stage_os_verifies_boot_key_and_dispatches_to_stager() {
+    let mut w = setup_world("stage-os");
+    let praeco = FakePraeco::start(w.d.join("praecod-os.sock"));
+    w.daemon.praeco = Some(praeco.sock.clone());
+
+    let bundle_dir = w.d.join("os-bundle");
+    fs::create_dir_all(bundle_dir.join("boot/kernel")).unwrap();
+    let kbytes = elf_payload(42);
+    fs::write(bundle_dir.join("boot/kernel/kernel"), &kbytes).unwrap();
+    let chunks_dir = w.d.join("chunks");
+    fs::create_dir_all(&chunks_dir).unwrap();
+    let fake_img = w.d.join("fake.img");
+    fs::write(&fake_img, b"img").unwrap();
+
+    let bm = oc::boot::BootManifest::new(
+        "16.0-atrium-v2",
+        vec![oc::boot::BootFile {
+            path: "/boot/kernel/kernel".into(),
+            sha256: Sha256::digest(&kbytes).into(),
+        }],
+        vec!["kern.hz".into()],
+    )
+    .unwrap();
+    let boot_signed = bm.sign(&w.boot_k.sk, &w.boot_k.pk).unwrap();
+    let plat_signed = bm.sign(&w.plat_k.sk, &w.plat_k.pk).unwrap();
+    let man_path = w.d.join("boot.manifest");
+    let sig_boot_path = w.d.join("boot.manifest.sig");
+    let sig_plat_path = w.d.join("boot-plat.manifest.sig");
+    fs::write(&man_path, &boot_signed.raw).unwrap();
+    fs::write(&sig_boot_path, boot_signed.sig_line()).unwrap();
+    fs::write(&sig_plat_path, plat_signed.sig_line()).unwrap();
+
+    let applier = RecordingApplier {
+        applied: RefCell::new(Vec::new()),
+        fail_with: None,
+    };
+    let host = MockHost {
+        arch: "aarch64".into(),
+        min_epoch: RefCell::new(0),
+        targets: BTreeMap::new(),
+    };
+    let stager = RecordingOsStager::default();
+
+    // 1. Non-root refused.
+    let unpriv = w.daemon.handle_with_all(
+        1001,
+        Request::StageOs {
+            bundle_dir: bundle_dir.display().to_string(),
+            manifest: man_path.display().to_string(),
+            sig: sig_boot_path.display().to_string(),
+            rootfs_image: None,
+            rootfs_chunks_dir: Some(chunks_dir.display().to_string()),
+            slot_a_root: Some("/dev/gpt/atrium-root-a".into()),
+            slot_b_root: Some("/dev/gpt/atrium-root-b".into()),
+            reason: None,
+        },
+        &applier,
+        &host,
+        &stager,
+    );
+    assert!(matches!(unpriv, Response::Error { .. }));
+    assert!(stager.calls.borrow().is_empty());
+
+    // 2. Non-boot key (platform key) refused before stager invocation.
+    let wrong_key = w.daemon.handle_with_all(
+        0,
+        Request::StageOs {
+            bundle_dir: bundle_dir.display().to_string(),
+            manifest: man_path.display().to_string(),
+            sig: sig_plat_path.display().to_string(),
+            rootfs_image: None,
+            rootfs_chunks_dir: Some(chunks_dir.display().to_string()),
+            slot_a_root: Some("/dev/gpt/atrium-root-a".into()),
+            slot_b_root: Some("/dev/gpt/atrium-root-b".into()),
+            reason: None,
+        },
+        &applier,
+        &host,
+        &stager,
+    );
+    assert!(matches!(wrong_key, Response::Error { .. }));
+    assert!(stager.calls.borrow().is_empty());
+
+    // 3. Reject both rootfs_image and rootfs_chunks_dir, and reject non-/dev root paths.
+    let both = w.daemon.handle_with_all(
+        0,
+        Request::StageOs {
+            bundle_dir: bundle_dir.display().to_string(),
+            manifest: man_path.display().to_string(),
+            sig: sig_boot_path.display().to_string(),
+            rootfs_image: Some(fake_img.display().to_string()),
+            rootfs_chunks_dir: Some(chunks_dir.display().to_string()),
+            slot_a_root: Some("/dev/gpt/atrium-root-a".into()),
+            slot_b_root: Some("/dev/gpt/atrium-root-b".into()),
+            reason: None,
+        },
+        &applier,
+        &host,
+        &stager,
+    );
+    assert!(matches!(both, Response::Error { .. }));
+    let bad_dev = w.daemon.handle_with_all(
+        0,
+        Request::StageOs {
+            bundle_dir: bundle_dir.display().to_string(),
+            manifest: man_path.display().to_string(),
+            sig: sig_boot_path.display().to_string(),
+            rootfs_image: None,
+            rootfs_chunks_dir: Some(chunks_dir.display().to_string()),
+            slot_a_root: Some("/tmp/not-a-dev".into()),
+            slot_b_root: Some("/dev/gpt/atrium-root-b".into()),
+            reason: None,
+        },
+        &applier,
+        &host,
+        &stager,
+    );
+    assert!(matches!(bad_dev, Response::Error { .. }));
+    assert!(stager.calls.borrow().is_empty());
+
+    // 4. Valid boot-key-signed manifest with chunks dispatches and notifies Praeco.
+    let ok = w.daemon.handle_with_all(
+        0,
+        Request::StageOs {
+            bundle_dir: bundle_dir.display().to_string(),
+            manifest: man_path.display().to_string(),
+            sig: sig_boot_path.display().to_string(),
+            rootfs_image: None,
+            rootfs_chunks_dir: Some(chunks_dir.display().to_string()),
+            slot_a_root: Some("/dev/gpt/atrium-root-a".into()),
+            slot_b_root: Some("/dev/gpt/atrium-root-b".into()),
+            reason: Some("lockstep v2 chunks".into()),
+        },
+        &applier,
+        &host,
+        &stager,
+    );
+    assert!(matches!(
+        ok,
+        Response::OsStaged { ref release, .. } if release == "16.0-atrium-v2"
+    ));
+    assert_eq!(stager.calls.borrow().len(), 1);
+    assert_eq!(
+        praeco.received(),
+        vec![(
+            praeco::proto::urgency::NORMAL,
+            "Updates".to_string(),
+            "OS update 16.0-atrium-v2 staged in inactive A/B slot — restart to try it.".to_string(),
+        )]
+    );
 }

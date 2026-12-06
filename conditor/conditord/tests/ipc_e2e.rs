@@ -149,6 +149,7 @@ fn arm_install_enforces_confirmation_wrong_token_expiry_and_single_use() {
         enable_gpu_trial: true,
         zram_geli_backing_bytes: None,
         payload_source: None,
+        enable_ab_roots: false,
     };
     send_request(&mut conn, &Request::ValidatePlan(plan)).unwrap();
     let Response::Plan(pv) = recv_response(&mut conn).unwrap() else {
@@ -259,6 +260,7 @@ fn ipc_fsck_failure_streams_error_and_leaves_esp_untouched() {
         enable_gpu_trial: false,
         zram_geli_backing_bytes: None,
         payload_source: None,
+        enable_ab_roots: false,
     };
     send_request(&mut conn, &Request::ValidatePlan(plan)).unwrap();
     let Response::Plan(pv) = recv_response(&mut conn).unwrap() else {
@@ -391,6 +393,7 @@ fn dual_boot_ipc_reuses_windows_esp_without_formatting_or_overwriting_fallback()
         enable_gpu_trial: true,
         zram_geli_backing_bytes: None,
         payload_source: None,
+        enable_ab_roots: false,
     };
 
     send_request(&mut conn, &Request::ValidatePlan(plan)).unwrap();

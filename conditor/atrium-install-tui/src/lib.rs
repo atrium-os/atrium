@@ -274,6 +274,7 @@ pub fn run_unattended<W: Write>(
         enable_gpu_trial: spec.enable_gpu_trial,
         zram_geli_backing_bytes: spec.zram_geli_backing_bytes,
         payload_source: spec.payload_source,
+        enable_ab_roots: false,
     };
 
     let validation = client.validate_plan(plan)?;
@@ -476,6 +477,7 @@ pub fn run_interactive<R: BufRead, W: Write>(
         enable_gpu_trial: true,
         zram_geli_backing_bytes: None,
         payload_source: None,
+        enable_ab_roots: false,
     };
 
     let validation = client.validate_plan(plan)?;

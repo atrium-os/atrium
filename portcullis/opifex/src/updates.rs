@@ -338,6 +338,14 @@ pub fn klp_error_notice(err: &str) -> (String, String) {
     )
 }
 
+/// Praeco notice when a lockstep A/B OS update is staged for reboot.
+pub fn os_staged_notice(release: &str) -> (String, String) {
+    (
+        "Updates".to_string(),
+        format!("OS update {release} staged in inactive A/B slot — restart to try it."),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

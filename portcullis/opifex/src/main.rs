@@ -86,7 +86,7 @@ fn main() -> ExitCode {
         "token"     => token::cmd(&args[2..]),
         "sign"      => cmd_sign(&args[2..]),
         "component-users" | "components" | "app-updates" | "describe" | "search" | "installed" | "get" | "sync" | "remove" | "side-load"
-        | "updates" | "update-care" | "tick" | "refresh-base" | "catalogs" | "follow" | "unfollow" | "klp-list" | "klp-apply" => ask_daemon(&args[1..]),
+        | "updates" | "update-care" | "tick" | "refresh-base" | "catalogs" | "follow" | "unfollow" | "klp-list" | "klp-apply" | "stage-os" => ask_daemon(&args[1..]),
         "help" | "-h" | "--help" => { usage(); Ok(()) }
         other => { eprintln!("opifex: unknown command: {other}"); usage(); return ExitCode::from(2); }
     };
@@ -148,6 +148,7 @@ fn usage() {
            updates             what is waiting, and why\n  \
            klp-list            list verified boot-key-signed KLP live-patch catalog releases\n  \
            klp-apply [<id>]    download, verify, stage, and apply pending KLP patch(es) (root)\n  \
+           stage-os --bundle-dir <dir> --manifest <path> --sig <path> [--rootfs-image <path> | --rootfs-chunks-dir <dir>] [--slot-a-root <dev> --slot-b-root <dev>] [--reason <text>]   stage verified lockstep OS bundle into inactive A/B slot (root)\n  \
            update-care <id> notify|auto   wait for me / the publisher's timing\n  \
            tick                the daily round now (root)\n  \
            refresh-base        give every app the base's current rtld and libraries (root; after a base update)\n  \
@@ -337,6 +338,7 @@ fn ask_daemon(args: &[String]) -> Result<(), String> {
         "updates" => Request::Updates,
         "klp-list" => Request::KlpList,
         "klp-apply" => Request::KlpApply { id: args.get(1).cloned() },
+        "stage-os" => build_stage_os_request(&args[1..])?,
         "update-care" => Request::SetUpdates { id: arg(1)?, care: arg(2)? },
         "tick" => Request::Tick,
         "refresh-base" => Request::RefreshBase,
@@ -436,6 +438,10 @@ fn ask_daemon(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        Response::OsStaged { release, summary } => {
+            println!("opifex: staged OS {release}: {summary}");
+            Ok(())
+        }
         Response::Refreshed { apps, failed } => {
             for a in &apps { println!("opifex: {a}: base files refreshed"); }
             for f in &failed { eprintln!("opifex: {f}"); }
@@ -450,6 +456,49 @@ fn ask_daemon(args: &[String]) -> Result<(), String> {
         Response::Ok => Ok(()),
         Response::LocalPreview { .. } => Err("opifexd: a preview, which only the sheet asks for".into()),
     }
+}
+
+fn build_stage_os_request(args: &[String]) -> Result<opifex::proto::Request, String> {
+    let mut bundle_dir: Option<String> = None;
+    let mut manifest: Option<String> = None;
+    let mut sig: Option<String> = None;
+    let mut rootfs_image: Option<String> = None;
+    let mut rootfs_chunks_dir: Option<String> = None;
+    let mut slot_a_root: Option<String> = None;
+    let mut slot_b_root: Option<String> = None;
+    let mut reason: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let next_val = |idx: usize, flag: &str| -> Result<String, String> {
+            args.get(idx + 1)
+                .cloned()
+                .ok_or_else(|| format!("stage-os: {flag} requires an argument"))
+        };
+        match args[i].as_str() {
+            "--bundle-dir" => { bundle_dir = Some(next_val(i, "--bundle-dir")?); i += 1; }
+            "--manifest" => { manifest = Some(next_val(i, "--manifest")?); i += 1; }
+            "--sig" => { sig = Some(next_val(i, "--sig")?); i += 1; }
+            "--rootfs-image" => { rootfs_image = Some(next_val(i, "--rootfs-image")?); i += 1; }
+            "--rootfs-chunks-dir" => { rootfs_chunks_dir = Some(next_val(i, "--rootfs-chunks-dir")?); i += 1; }
+            "--slot-a-root" => { slot_a_root = Some(next_val(i, "--slot-a-root")?); i += 1; }
+            "--slot-b-root" => { slot_b_root = Some(next_val(i, "--slot-b-root")?); i += 1; }
+            "--reason" => { reason = Some(next_val(i, "--reason")?); i += 1; }
+            other => return Err(format!("stage-os: unknown flag {other}")),
+        }
+        i += 1;
+    }
+
+    Ok(opifex::proto::Request::StageOs {
+        bundle_dir: bundle_dir.ok_or("stage-os requires --bundle-dir <dir>")?,
+        manifest: manifest.ok_or("stage-os requires --manifest <path>")?,
+        sig: sig.ok_or("stage-os requires --sig <path>")?,
+        rootfs_image,
+        rootfs_chunks_dir,
+        slot_a_root,
+        slot_b_root,
+        reason,
+    })
 }
 
 fn cmd_rollback(args: &[String]) -> Result<(), String> {

@@ -1059,6 +1059,7 @@ fn status_json_ab_fields_backward_compatible_and_updated_by_ab_lifecycle() {
             tpm_tier: TpmTier::T,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
+            rootfs_chunks_dir: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,

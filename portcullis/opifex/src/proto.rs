@@ -74,6 +74,22 @@ pub enum Request {
     KlpList,
     /// Download, verify, stage, and apply pending `kind = "klp"` patch(es) (root).
     KlpApply { #[serde(default)] id: Option<String> },
+    /// Verify and stage a signed lockstep A/B kernel (+ optional rootfs) bundle via `atrium-liveupd` (root).
+    StageOs {
+        bundle_dir: String,
+        manifest: String,
+        sig: String,
+        #[serde(default)]
+        rootfs_image: Option<String>,
+        #[serde(default)]
+        rootfs_chunks_dir: Option<String>,
+        #[serde(default)]
+        slot_a_root: Option<String>,
+        #[serde(default)]
+        slot_b_root: Option<String>,
+        #[serde(default)]
+        reason: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -136,6 +152,7 @@ pub enum Response {
     Updates { items: Vec<crate::updates::Pending>, last_sync: u64, last_error: String, #[serde(default, skip_serializing_if = "Vec::is_empty")] klp: Vec<crate::updates::KlpUpdate> },
     KlpListed { items: Vec<crate::updates::KlpUpdate>, min_epoch: u64 },
     KlpApplied { applied: Vec<crate::updates::KlpUpdate>, min_epoch: u64 },
+    OsStaged { release: String, summary: String },
     Ticked { installed: Vec<String>, waiting: usize },
     Refreshed { apps: Vec<String>, failed: Vec<String> },
     Ok,

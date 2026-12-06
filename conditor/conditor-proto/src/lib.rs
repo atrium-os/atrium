@@ -398,8 +398,12 @@ pub enum PlannedPartitionRole {
     BiosBoot,
     /// 512 MiB UFS `/boot` partition for Legacy BIOS (GPT or MBR).
     UfsBoot,
-    /// Atrium Tessera root filesystem partition.
+    /// Atrium Tessera root filesystem partition (or Slot A when A/B roots enabled).
     TesseraRoot,
+    /// Inactive/standby Atrium Tessera Slot B root filesystem partition.
+    TesseraRootB,
+    /// Persistent Atrium Tessera `/var` data partition shared across A/B roots.
+    TesseraData,
     /// Optional cold-page backing partition wired strictly as GELI one-time `.eli`.
     ZramBackingGeli,
     /// Existing partition kept untouched on disk.
@@ -462,6 +466,9 @@ pub struct InstallPlan {
     pub zram_geli_backing_bytes: Option<u64>,
     /// Optional validated payload source directory (defaults to `/atrium/install-payload`).
     pub payload_source: Option<String>,
+    /// Provision 5-partition A/B layout (`ESP`, `/boot`, `root-a`, `root-b`, `data` `/var`).
+    #[serde(default)]
+    pub enable_ab_roots: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -476,6 +483,10 @@ pub struct PlanValidation {
     pub boot_layout: BootLayout,
     pub root_gpt_label: String,
     pub boot_gpt_label: Option<String>,
+    #[serde(default)]
+    pub root_b_gpt_label: Option<String>,
+    #[serde(default)]
+    pub data_gpt_label: Option<String>,
     pub layout_preview: Vec<PlannedPartition>,
     pub destructive_targets: Vec<String>,
     pub warnings: Vec<PlanWarning>,

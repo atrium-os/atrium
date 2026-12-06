@@ -68,8 +68,11 @@ pub const MAX_BOOT_FILE_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_BUNDLE_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_HEALTH_CMD_TIMEOUT_MS: u64 = 30_000;
 pub const ROOTFS_MANIFEST_MAGIC: &str = "atrium-rootfs-manifest/1";
-pub const MAX_ROOTFS_MANIFEST_BYTES: usize = 4096;
+pub const MAX_ROOTFS_MANIFEST_BYTES: usize = 128 * 1024;
 pub const MAX_ROOTFS_IMAGE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub const MIN_ROOTFS_CHUNK_BYTES: u64 = 1024 * 1024;
+pub const MAX_ROOTFS_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_ROOTFS_CHUNKS: usize = 1024;
 pub const MAX_ROOTFS_DEV_LEN: usize = 128;
 pub const MAX_ROOTFS_REFRESH_TIMEOUT_MS: u64 = 30_000;
 
@@ -555,6 +558,7 @@ pub struct StageAbRequest<'a> {
     pub tpm_tier: TpmTier,
     pub max_bundle_bytes: u64,
     pub rootfs_image: Option<&'a Path>,
+    pub rootfs_chunks_dir: Option<&'a Path>,
     pub slot_a_root: Option<&'a str>,
     pub slot_b_root: Option<&'a str>,
     pub fsck_bin: Option<&'a Path>,
@@ -677,6 +681,14 @@ pub struct VerifiedBootManifest {
     pub signer_key_id: String,
 }
 
+/// One ordered, SHA-256-verified chunk of a split lockstep rootfs image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootfsChunk {
+    pub index: u32,
+    pub size: u64,
+    pub sha256: [u8; 32],
+}
+
 /// Canonical `atrium-rootfs-manifest/1` describing a lockstep base userland image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RootfsManifest {
@@ -685,6 +697,8 @@ pub struct RootfsManifest {
     pub sha256: [u8; 32],
     pub size: u64,
     pub mount_options: String,
+    pub chunk_size: Option<u64>,
+    pub chunks: Vec<RootfsChunk>,
 }
 
 pub fn validate_rootfs_fstype(fstype: &str) -> Result<(), AbBootError> {
@@ -756,6 +770,8 @@ impl RootfsManifest {
         let mut sha256: Option<[u8; 32]> = None;
         let mut size: Option<u64> = None;
         let mut mount_options: Option<String> = None;
+        let mut chunk_size: Option<u64> = None;
+        let mut chunks: Vec<RootfsChunk> = Vec::new();
 
         for line in lines {
             let Some((key, val)) = line.split_once(' ') else {
@@ -763,7 +779,7 @@ impl RootfsManifest {
                     "malformed rootfs.manifest line '{line}'"
                 )));
             };
-            if val.is_empty() || val.contains(' ') || val.contains('\t') {
+            if val.is_empty() || val.contains('\t') || (key != "chunk" && val.contains(' ')) {
                 return Err(AbBootError::Manifest(format!(
                     "invalid value for '{key}' in rootfs.manifest"
                 )));
@@ -801,18 +817,7 @@ impl RootfsManifest {
                             "duplicate 'sha256' in rootfs.manifest".into(),
                         ));
                     }
-                    if !is_lower_hex_64(val) {
-                        return Err(AbBootError::Manifest(
-                            "invalid 'sha256' hex in rootfs.manifest".into(),
-                        ));
-                    }
-                    let decoded = hex::decode(val).map_err(|_| {
-                        AbBootError::Manifest("invalid 'sha256' hex in rootfs.manifest".into())
-                    })?;
-                    let arr: [u8; 32] = decoded.try_into().map_err(|_| {
-                        AbBootError::Manifest("invalid 'sha256' length in rootfs.manifest".into())
-                    })?;
-                    sha256 = Some(arr);
+                    sha256 = Some(parse_sha256_hex(val, "sha256")?);
                 }
                 "size" => {
                     if size.is_some() {
@@ -839,12 +844,108 @@ impl RootfsManifest {
                     validate_rootfs_mount_options(val)?;
                     mount_options = Some(val.to_owned());
                 }
+                "chunk_size" => {
+                    if chunk_size.is_some() {
+                        return Err(AbBootError::Manifest(
+                            "duplicate 'chunk_size' in rootfs.manifest".into(),
+                        ));
+                    }
+                    let parsed: u64 = val.parse().map_err(|_| {
+                        AbBootError::Manifest(
+                            "invalid 'chunk_size' integer in rootfs.manifest".into(),
+                        )
+                    })?;
+                    if !(MIN_ROOTFS_CHUNK_BYTES..=MAX_ROOTFS_CHUNK_BYTES).contains(&parsed)
+                        || (parsed % 4096) != 0
+                    {
+                        return Err(AbBootError::Manifest(format!(
+                            "chunk_size {parsed} must be 4096-aligned in {MIN_ROOTFS_CHUNK_BYTES}..={MAX_ROOTFS_CHUNK_BYTES}"
+                        )));
+                    }
+                    chunk_size = Some(parsed);
+                }
+                "chunk" => {
+                    if chunks.len() >= MAX_ROOTFS_CHUNKS {
+                        return Err(AbBootError::Manifest(format!(
+                            "rootfs.manifest exceeds {MAX_ROOTFS_CHUNKS} chunks"
+                        )));
+                    }
+                    let mut fields = val.split(' ');
+                    let (Some(idx_s), Some(sz_s), Some(hex_s), None) =
+                        (fields.next(), fields.next(), fields.next(), fields.next())
+                    else {
+                        return Err(AbBootError::Manifest(
+                            "chunk line must be 'chunk <idx> <size> <sha256>'".into(),
+                        ));
+                    };
+                    let idx: u32 = idx_s.parse().map_err(|_| {
+                        AbBootError::Manifest("invalid chunk index in rootfs.manifest".into())
+                    })?;
+                    let csz: u64 = sz_s.parse().map_err(|_| {
+                        AbBootError::Manifest("invalid chunk size in rootfs.manifest".into())
+                    })?;
+                    if csz == 0 || csz > MAX_ROOTFS_CHUNK_BYTES {
+                        return Err(AbBootError::Manifest(format!(
+                            "chunk size {csz} out of bounds"
+                        )));
+                    }
+                    let csha = parse_sha256_hex(hex_s, "chunk sha256")?;
+                    chunks.push(RootfsChunk {
+                        index: idx,
+                        size: csz,
+                        sha256: csha,
+                    });
+                }
                 other => {
                     return Err(AbBootError::Manifest(format!(
                         "unknown rootfs.manifest key '{other}'"
                     )));
                 }
             }
+        }
+
+        let total_size = size.ok_or_else(|| {
+            AbBootError::Manifest("rootfs.manifest missing 'size'".into())
+        })?;
+        match (chunk_size, chunks.is_empty()) {
+            (Some(_), true) | (None, false) => {
+                return Err(AbBootError::Manifest(
+                    "rootfs.manifest 'chunk_size' and 'chunk' lines must appear together".into(),
+                ));
+            }
+            (Some(cs), false) => {
+                let mut sum: u64 = 0;
+                let last_idx = chunks.len() - 1;
+                for (pos, ch) in chunks.iter().enumerate() {
+                    if ch.index as usize != pos {
+                        return Err(AbBootError::Manifest(format!(
+                            "rootfs.manifest chunk index {} out of order (expected {pos})",
+                            ch.index
+                        )));
+                    }
+                    if pos < last_idx && ch.size != cs {
+                        return Err(AbBootError::Manifest(format!(
+                            "non-final chunk {} size {} != chunk_size {cs}",
+                            ch.index, ch.size
+                        )));
+                    }
+                    if pos == last_idx && (ch.size == 0 || ch.size > cs) {
+                        return Err(AbBootError::Manifest(format!(
+                            "final chunk {} size {} outside 1..={cs}",
+                            ch.index, ch.size
+                        )));
+                    }
+                    sum = sum.checked_add(ch.size).ok_or_else(|| {
+                        AbBootError::Manifest("rootfs chunk size sum overflow".into())
+                    })?;
+                }
+                if sum != total_size {
+                    return Err(AbBootError::Manifest(format!(
+                        "rootfs chunk sum {sum} != declared size {total_size}"
+                    )));
+                }
+            }
+            (None, true) => {}
         }
 
         Ok(Self {
@@ -857,10 +958,10 @@ impl RootfsManifest {
             sha256: sha256.ok_or_else(|| {
                 AbBootError::Manifest("rootfs.manifest missing 'sha256'".into())
             })?,
-            size: size.ok_or_else(|| {
-                AbBootError::Manifest("rootfs.manifest missing 'size'".into())
-            })?,
+            size: total_size,
             mount_options: mount_options.unwrap_or_else(|| "ro".to_owned()),
+            chunk_size,
+            chunks,
         })
     }
 }
@@ -1811,71 +1912,96 @@ fn assert_dev_not_mounted(_target_dev: &str) -> Result<(), AbBootError> {
     Ok(())
 }
 
-fn validate_and_write_rootfs_image(
-    img_path: &Path,
-    target_dev: &str,
-    rm: &RootfsManifest,
-    allow_file_target: bool,
-    fsck_bin: Option<&Path>,
-) -> Result<(), AbBootError> {
-    let mut src_opts = OpenOptions::new();
-    src_opts.read(true);
-    #[cfg(unix)]
-    src_opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    let mut src = src_opts.open(img_path).map_err(|e| {
-        AbBootError::UnsafeBundle(format!("open rootfs image '{}': {e}", img_path.display()))
+fn parse_sha256_hex(val: &str, label: &str) -> Result<[u8; 32], AbBootError> {
+    if !is_lower_hex_64(val) {
+        return Err(AbBootError::Manifest(format!(
+            "invalid '{label}' hex in rootfs.manifest"
+        )));
+    }
+    let decoded = hex::decode(val).map_err(|_| {
+        AbBootError::Manifest(format!("invalid '{label}' hex in rootfs.manifest"))
     })?;
-    let src_meta = src.metadata()?;
-    if !src_meta.is_file() {
+    decoded.try_into().map_err(|_| {
+        AbBootError::Manifest(format!("invalid '{label}' length in rootfs.manifest"))
+    })
+}
+
+fn open_regular_file_nofollow(
+    path: &Path,
+    expected_size: u64,
+    label: &str,
+) -> Result<fs::File, AbBootError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let f = opts.open(path).map_err(|e| {
+        AbBootError::UnsafeBundle(format!("open {label} '{}': {e}", path.display()))
+    })?;
+    let meta = f.metadata()?;
+    if !meta.is_file() {
         return Err(AbBootError::UnsafeBundle(format!(
-            "rootfs image '{}' is not a regular file",
-            img_path.display()
+            "{label} '{}' is not a regular file",
+            path.display()
         )));
     }
     #[cfg(unix)]
-    if (src_meta.mode() & 0o6000) != 0 {
+    if (meta.mode() & 0o6000) != 0 {
         return Err(AbBootError::UnsafeBundle(format!(
-            "rootfs image '{}' has setuid/setgid bits",
-            img_path.display()
+            "{label} '{}' has setuid/setgid bits",
+            path.display()
         )));
     }
-    if src_meta.len() != rm.size {
+    if meta.len() != expected_size {
         return Err(AbBootError::HashMismatch(format!(
-            "rootfs image size {} != manifest size {}",
-            src_meta.len(),
-            rm.size
+            "{label} size {} != manifest size {expected_size}",
+            meta.len()
         )));
     }
+    Ok(f)
+}
 
-    // Verify source image SHA-256 completely BEFORE opening or writing the target partition.
+fn stream_exact_checked(
+    src: &mut fs::File,
+    expected_size: u64,
+    expected_sha: &[u8; 32],
+    label: &str,
+    mut combined: Option<&mut Sha256>,
+    mut sink: Option<&mut fs::File>,
+) -> Result<(), AbBootError> {
     let mut buf = vec![0u8; 64 * 1024];
-    let mut prehasher = Sha256::new();
-    let mut pre_remaining = rm.size;
-    while pre_remaining > 0 {
-        let to_read = usize::try_from(pre_remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+    let mut hasher = Sha256::new();
+    let mut remaining = expected_size;
+    while remaining > 0 {
+        let to_read = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
         let n = src.read(&mut buf[..to_read])?;
         if n == 0 {
-            return Err(AbBootError::HashMismatch(
-                "rootfs image truncated before declared size".into(),
-            ));
+            return Err(AbBootError::HashMismatch(format!(
+                "{label} truncated before declared size"
+            )));
         }
-        prehasher.update(&buf[..n]);
-        pre_remaining -= n as u64;
+        hasher.update(&buf[..n]);
+        if let Some(ch) = combined.as_deref_mut() {
+            ch.update(&buf[..n]);
+        }
+        if let Some(dst) = sink.as_deref_mut() {
+            dst.write_all(&buf[..n])?;
+        }
+        remaining -= n as u64;
     }
     if src.read(&mut buf[..1])? != 0 {
-        return Err(AbBootError::HashMismatch(
-            "rootfs image exceeds declared size".into(),
-        ));
-    }
-    let pre_sha: [u8; 32] = prehasher.finalize().into();
-    if pre_sha != rm.sha256 {
         return Err(AbBootError::HashMismatch(format!(
-            "rootfs image '{}'",
-            img_path.display()
+            "{label} exceeds declared size"
         )));
     }
-    src.seek(SeekFrom::Start(0))?;
+    let got: [u8; 32] = hasher.finalize().into();
+    if &got != expected_sha {
+        return Err(AbBootError::HashMismatch(label.to_owned()));
+    }
+    Ok(())
+}
 
+fn open_rootfs_target(target_dev: &str, allow_file_target: bool) -> Result<fs::File, AbBootError> {
     let tgt_meta = fs::symlink_metadata(target_dev).map_err(|e| {
         AbBootError::InvalidState(format!("stat target rootfs '{target_dev}': {e}"))
     })?;
@@ -1905,38 +2031,19 @@ fn validate_and_write_rootfs_image(
         AbBootError::InvalidState(format!("open target rootfs '{target_dev}': {e}"))
     })?;
     dst.seek(SeekFrom::Start(0))?;
+    Ok(dst)
+}
 
-    let mut hasher = Sha256::new();
-    let mut remaining = rm.size;
-    while remaining > 0 {
-        let to_read = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
-        let n = src.read(&mut buf[..to_read])?;
-        if n == 0 {
-            return Err(AbBootError::HashMismatch(
-                "rootfs image truncated before declared size".into(),
-            ));
-        }
-        hasher.update(&buf[..n]);
-        dst.write_all(&buf[..n])?;
-        remaining -= n as u64;
-    }
-    // Confirm EOF on source image so no trailing unhashed bytes existed.
-    if src.read(&mut buf[..1])? != 0 {
-        return Err(AbBootError::HashMismatch(
-            "rootfs image grew past declared size while streaming".into(),
-        ));
-    }
-    let write_sha: [u8; 32] = hasher.finalize().into();
-    if write_sha != rm.sha256 {
-        return Err(AbBootError::HashMismatch(format!(
-            "rootfs image '{}'",
-            img_path.display()
-        )));
-    }
+fn verify_rootfs_target_readback(
+    dst: &mut fs::File,
+    target_dev: &str,
+    rm: &RootfsManifest,
+    allow_file_target: bool,
+    fsck_bin: Option<&Path>,
+) -> Result<(), AbBootError> {
     dst.sync_all()?;
-
-    // Read back exact `rm.size` bytes from target device/file and re-verify SHA-256.
     dst.seek(SeekFrom::Start(0))?;
+    let mut buf = vec![0u8; 64 * 1024];
     let mut rehasher = Sha256::new();
     let mut to_verify = rm.size;
     while to_verify > 0 {
@@ -1950,7 +2057,6 @@ fn validate_and_write_rootfs_image(
         rehasher.update(&buf[..n]);
         to_verify -= n as u64;
     }
-    drop(dst);
     let read_sha: [u8; 32] = rehasher.finalize().into();
     if read_sha != rm.sha256 {
         return Err(AbBootError::HashMismatch(format!(
@@ -1971,6 +2077,106 @@ fn validate_and_write_rootfs_image(
         }
     }
     Ok(())
+}
+
+fn validate_and_write_rootfs_image(
+    img_path: &Path,
+    target_dev: &str,
+    rm: &RootfsManifest,
+    allow_file_target: bool,
+    fsck_bin: Option<&Path>,
+) -> Result<(), AbBootError> {
+    let mut src = open_regular_file_nofollow(img_path, rm.size, "rootfs image")?;
+    let label = format!("rootfs image '{}'", img_path.display());
+
+    // Verify source image SHA-256 completely BEFORE opening or writing the target partition.
+    stream_exact_checked(&mut src, rm.size, &rm.sha256, &label, None, None)?;
+    src.seek(SeekFrom::Start(0))?;
+
+    let mut dst = open_rootfs_target(target_dev, allow_file_target)?;
+    stream_exact_checked(&mut src, rm.size, &rm.sha256, &label, None, Some(&mut dst))?;
+    let res = verify_rootfs_target_readback(&mut dst, target_dev, rm, allow_file_target, fsck_bin);
+    drop(dst);
+    res
+}
+
+fn validate_and_write_rootfs_chunks(
+    chunks_dir: &Path,
+    target_dev: &str,
+    rm: &RootfsManifest,
+    allow_file_target: bool,
+    fsck_bin: Option<&Path>,
+) -> Result<(), AbBootError> {
+    if rm.chunks.is_empty() {
+        return Err(AbBootError::Manifest(
+            "--rootfs-chunks-dir requires chunk entries in rootfs.manifest".into(),
+        ));
+    }
+    let dir_meta = fs::symlink_metadata(chunks_dir).map_err(|e| {
+        AbBootError::UnsafeBundle(format!("stat chunks dir '{}': {e}", chunks_dir.display()))
+    })?;
+    if !dir_meta.is_dir() {
+        return Err(AbBootError::UnsafeBundle(format!(
+            "rootfs chunks dir '{}' is not a non-symlink directory",
+            chunks_dir.display()
+        )));
+    }
+
+    // Pass 1: verify every chunk and the combined digest BEFORE touching target_dev.
+    let mut combined_pre = Sha256::new();
+    let mut total_pre = 0u64;
+    for ch in &rm.chunks {
+        let name = format!("chunk-{:04}.bin", ch.index);
+        let cpath = chunks_dir.join(&name);
+        let mut f = open_regular_file_nofollow(&cpath, ch.size, "rootfs chunk")?;
+        let label = format!("rootfs chunk '{name}'");
+        stream_exact_checked(
+            &mut f,
+            ch.size,
+            &ch.sha256,
+            &label,
+            Some(&mut combined_pre),
+            None,
+        )?;
+        total_pre = total_pre.checked_add(ch.size).ok_or_else(|| {
+            AbBootError::Manifest("rootfs chunk size overflow".into())
+        })?;
+    }
+    let pre_sha: [u8; 32] = combined_pre.finalize().into();
+    if total_pre != rm.size || pre_sha != rm.sha256 {
+        return Err(AbBootError::HashMismatch(format!(
+            "combined rootfs chunks '{}'",
+            chunks_dir.display()
+        )));
+    }
+
+    // Pass 2: stream verified chunks straight into target_dev + read-back verify.
+    let mut dst = open_rootfs_target(target_dev, allow_file_target)?;
+    let mut combined_write = Sha256::new();
+    for ch in &rm.chunks {
+        let name = format!("chunk-{:04}.bin", ch.index);
+        let cpath = chunks_dir.join(&name);
+        let mut f = open_regular_file_nofollow(&cpath, ch.size, "rootfs chunk")?;
+        let label = format!("rootfs chunk '{name}'");
+        stream_exact_checked(
+            &mut f,
+            ch.size,
+            &ch.sha256,
+            &label,
+            Some(&mut combined_write),
+            Some(&mut dst),
+        )?;
+    }
+    let write_sha: [u8; 32] = combined_write.finalize().into();
+    if write_sha != rm.sha256 {
+        return Err(AbBootError::HashMismatch(format!(
+            "combined rootfs chunks '{}'",
+            chunks_dir.display()
+        )));
+    }
+    let res = verify_rootfs_target_readback(&mut dst, target_dev, rm, allow_file_target, fsck_bin);
+    drop(dst);
+    res
 }
 
 fn maybe_record_baseline_slot(
@@ -2041,8 +2247,15 @@ pub fn stage_ab<B: KlpBackend>(
     let (kernel_prefix, layout) =
         determine_kernel_prefix_and_layout(&verified.manifest, req.bundle_dir)?;
 
-    let slot_roots = match (req.rootfs_image, req.slot_a_root, req.slot_b_root) {
-        (Some(_), Some(a), Some(b)) => {
+    if req.rootfs_image.is_some() && req.rootfs_chunks_dir.is_some() {
+        return Err(AbBootError::InvalidState(
+            "cannot pass both --rootfs-image and --rootfs-chunks-dir".into(),
+        ));
+    }
+    let has_rootfs = req.rootfs_image.is_some() || req.rootfs_chunks_dir.is_some();
+
+    let slot_roots = match (has_rootfs, req.slot_a_root, req.slot_b_root) {
+        (true, Some(a), Some(b)) => {
             validate_rootfs_dev_token(a, req.allow_file_target)?;
             validate_rootfs_dev_token(b, req.allow_file_target)?;
             if a == b {
@@ -2052,12 +2265,13 @@ pub fn stage_ab<B: KlpBackend>(
             }
             Some((a, b))
         }
-        (Some(_), _, _) => {
+        (true, _, _) => {
             return Err(AbBootError::InvalidState(
-                "--rootfs-image requires both --slot-a-root and --slot-b-root".into(),
+                "--rootfs-image/--rootfs-chunks-dir requires both --slot-a-root and --slot-b-root"
+                    .into(),
             ));
         }
-        (None, a_opt, b_opt) => {
+        (false, a_opt, b_opt) => {
             if let Some(a) = a_opt {
                 validate_rootfs_dev_token(a, req.allow_file_target)?;
             }
@@ -2084,7 +2298,7 @@ pub fn stage_ab<B: KlpBackend>(
             )));
         }
     }
-    let active_mountfrom = if req.rootfs_image.is_some() || slot_roots.is_some() {
+    let active_mountfrom = if has_rootfs || slot_roots.is_some() {
         resolve_mountfrom_with_opts(req.mountfrom_override)?
     } else {
         None
@@ -2184,10 +2398,10 @@ pub fn stage_ab<B: KlpBackend>(
             &verified.raw_sig_bytes,
         )?;
 
-        let staged_rootfs = if let Some(img_path) = req.rootfs_image {
+        let staged_rootfs = if has_rootfs {
             if !has_rootfs_manifest {
                 return Err(AbBootError::Manifest(format!(
-                    "--rootfs-image requires '/boot/{kernel_prefix}rootfs.manifest' in boot.manifest"
+                    "--rootfs-image/--rootfs-chunks-dir requires '/boot/{kernel_prefix}rootfs.manifest' in boot.manifest"
                 )));
             }
             let rm_bytes = read_file_bounded(
@@ -2216,13 +2430,27 @@ pub fn stage_ab<B: KlpBackend>(
             if !req.allow_file_target {
                 assert_dev_not_mounted(target_root)?;
             }
-            validate_and_write_rootfs_image(
-                img_path,
-                target_root,
-                &rm,
-                req.allow_file_target,
-                req.fsck_bin,
-            )?;
+            match (req.rootfs_image, req.rootfs_chunks_dir) {
+                (Some(img_path), None) => {
+                    validate_and_write_rootfs_image(
+                        img_path,
+                        target_root,
+                        &rm,
+                        req.allow_file_target,
+                        req.fsck_bin,
+                    )?;
+                }
+                (None, Some(chunks_dir)) => {
+                    validate_and_write_rootfs_chunks(
+                        chunks_dir,
+                        target_root,
+                        &rm,
+                        req.allow_file_target,
+                        req.fsck_bin,
+                    )?;
+                }
+                _ => unreachable!("validated mutual exclusion"),
+            }
             Some((rm, target_root.to_owned()))
         } else {
             None

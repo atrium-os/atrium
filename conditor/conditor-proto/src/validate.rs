@@ -372,6 +372,8 @@ pub fn validate_plan_invariants(
     let suffix = short_label_suffix(&plan_hash);
     let mut root_gpt_label = format!("atrium-{suffix}");
     let mut boot_gpt_label = None;
+    let mut root_b_gpt_label = None;
+    let mut data_gpt_label = None;
     let mut preserves_microsoft_efi = true;
 
     // 1. Validate disk identity & hard-block checks.
@@ -553,6 +555,82 @@ pub fn validate_plan_invariants(
                 ));
             } else {
                 match boot_layout {
+                    BootLayout::UefiGpt if plan.enable_ab_roots => {
+                        let esp_offset = ALIGNMENT_BYTES;
+                        let esp_size = MIN_ESP_NEW_BYTES;
+                        let ufs_boot_offset = esp_offset + esp_size;
+                        let ufs_boot_size = BIOS_UFS_BOOT_BYTES;
+                        let slots_start = ufs_boot_offset + ufs_boot_size;
+                        let avail = usable_end
+                            .saturating_sub(slots_start)
+                            .saturating_sub(backing_bytes);
+                        let cap = 16 * 1024 * 1024 * 1024_u64;
+                        let slot_size = align_down(avail / 4, ALIGNMENT_BYTES)
+                            .max(MIN_ROOT_BYTES)
+                            .min(cap);
+                        let data_size = avail.saturating_sub(slot_size.saturating_mul(2));
+                        if avail < MIN_ROOT_BYTES.saturating_mul(3) || data_size < MIN_ROOT_BYTES {
+                            errors.push(format!(
+                                "insufficient space for A/B Tessera roots + /var data ({} bytes available, {} required)",
+                                avail,
+                                MIN_ROOT_BYTES.saturating_mul(3)
+                            ));
+                        } else {
+                            let ra_lbl = format!("atrium-root-a-{suffix}");
+                            let rb_lbl = format!("atrium-root-b-{suffix}");
+                            let b_lbl = format!("atrium-boot-{suffix}");
+                            let d_lbl = format!("atrium-data-{suffix}");
+                            root_gpt_label = ra_lbl.clone();
+                            boot_gpt_label = Some(b_lbl.clone());
+                            root_b_gpt_label = Some(rb_lbl.clone());
+                            data_gpt_label = Some(d_lbl.clone());
+
+                            layout_preview.push(PlannedPartition {
+                                role: PlannedPartitionRole::EfiSystem { format: true },
+                                label: Some(format!("atrium-efi-{suffix}")),
+                                offset_bytes: esp_offset,
+                                size_bytes: esp_size,
+                                existing_dev: None,
+                            });
+                            layout_preview.push(PlannedPartition {
+                                role: PlannedPartitionRole::UfsBoot,
+                                label: Some(b_lbl),
+                                offset_bytes: ufs_boot_offset,
+                                size_bytes: ufs_boot_size,
+                                existing_dev: None,
+                            });
+                            layout_preview.push(PlannedPartition {
+                                role: PlannedPartitionRole::TesseraRoot,
+                                label: Some(ra_lbl),
+                                offset_bytes: slots_start,
+                                size_bytes: slot_size,
+                                existing_dev: None,
+                            });
+                            layout_preview.push(PlannedPartition {
+                                role: PlannedPartitionRole::TesseraRootB,
+                                label: Some(rb_lbl),
+                                offset_bytes: slots_start + slot_size,
+                                size_bytes: slot_size,
+                                existing_dev: None,
+                            });
+                            layout_preview.push(PlannedPartition {
+                                role: PlannedPartitionRole::TesseraData,
+                                label: Some(d_lbl),
+                                offset_bytes: slots_start + slot_size * 2,
+                                size_bytes: data_size,
+                                existing_dev: None,
+                            });
+                            if backing_bytes > 0 {
+                                layout_preview.push(PlannedPartition {
+                                    role: PlannedPartitionRole::ZramBackingGeli,
+                                    label: Some(format!("atrium-zram-{suffix}")),
+                                    offset_bytes: slots_start + slot_size * 2 + data_size,
+                                    size_bytes: backing_bytes,
+                                    existing_dev: None,
+                                });
+                            }
+                        }
+                    }
                     BootLayout::UefiGpt => {
                         let esp_offset = ALIGNMENT_BYTES;
                         let esp_size = MIN_ESP_NEW_BYTES;
@@ -957,6 +1035,32 @@ pub fn validate_plan_invariants(
                             }
                         }
                     }
+                    PlannedPartitionRole::TesseraRootB => {
+                        if p.size_bytes < MIN_ROOT_BYTES {
+                            errors.push(format!(
+                                "Tessera Slot B root partition must be >= 4 GiB (got {} MiB)",
+                                p.size_bytes / (1024 * 1024)
+                            ));
+                        }
+                        if let Some(lbl) = &p.label {
+                            if validate_gpt_label(lbl).is_ok() {
+                                root_b_gpt_label = Some(lbl.clone());
+                            }
+                        }
+                    }
+                    PlannedPartitionRole::TesseraData => {
+                        if p.size_bytes < MIN_ROOT_BYTES {
+                            errors.push(format!(
+                                "Tessera /var data partition must be >= 4 GiB (got {} MiB)",
+                                p.size_bytes / (1024 * 1024)
+                            ));
+                        }
+                        if let Some(lbl) = &p.label {
+                            if validate_gpt_label(lbl).is_ok() {
+                                data_gpt_label = Some(lbl.clone());
+                            }
+                        }
+                    }
                     PlannedPartitionRole::ZramBackingGeli => {
                         if p.size_bytes < 256 * 1024 * 1024 {
                             errors.push("zram GELI backing partition must be >= 256 MiB".into());
@@ -1029,6 +1133,8 @@ pub fn validate_plan_invariants(
         boot_layout,
         root_gpt_label,
         boot_gpt_label,
+        root_b_gpt_label,
+        data_gpt_label,
         layout_preview,
         destructive_targets,
         warnings,
@@ -1139,6 +1245,7 @@ mod tests {
             enable_gpu_trial: true,
             zram_geli_backing_bytes: None,
             payload_source: None,
+            enable_ab_roots: false,
         };
         let v = validate_plan_invariants(&plan, &disk, &uefi_fw());
         assert!(v.valid, "errors: {:?}", v.errors);
@@ -1177,6 +1284,7 @@ mod tests {
             enable_gpu_trial: false,
             zram_geli_backing_bytes: None,
             payload_source: None,
+            enable_ab_roots: false,
         };
         let v = validate_plan_invariants(&plan, &disk, &uefi_fw());
         assert!(!v.valid);
@@ -1242,6 +1350,7 @@ mod tests {
             enable_gpu_trial: true,
             zram_geli_backing_bytes: None,
             payload_source: None,
+            enable_ab_roots: false,
         };
         let v = validate_plan_invariants(&plan, &disk, &uefi_fw());
         assert!(v.valid, "errors: {:?}", v.errors);
@@ -1278,6 +1387,7 @@ mod tests {
             enable_gpu_trial: false,
             zram_geli_backing_bytes: None,
             payload_source: None,
+            enable_ab_roots: false,
         };
         let vh = validate_plan_invariants(&hostile_custom, &disk, &uefi_fw());
         assert!(!vh.valid);
@@ -1314,6 +1424,7 @@ mod tests {
             enable_gpu_trial: false,
             zram_geli_backing_bytes: None,
             payload_source: None,
+            enable_ab_roots: false,
         };
         let v_gpt = validate_plan_invariants(&gpt_plan, &disk, &bios_fw);
         assert!(v_gpt.valid, "errors: {:?}", v_gpt.errors);
@@ -1336,6 +1447,7 @@ mod tests {
             enable_gpu_trial: false,
             zram_geli_backing_bytes: None,
             payload_source: None,
+            enable_ab_roots: false,
         };
         let v_mbr = validate_plan_invariants(&mbr_plan, &disk, &bios_fw);
         assert!(v_mbr.valid, "errors: {:?}", v_mbr.errors);
@@ -1360,6 +1472,7 @@ mod tests {
             enable_gpu_trial: false,
             zram_geli_backing_bytes: None,
             payload_source: None,
+            enable_ab_roots: false,
         };
         let v_huge = validate_plan_invariants(&huge_mbr, &huge_disk, &bios_fw);
         assert!(!v_huge.valid);
@@ -1410,6 +1523,7 @@ mod tests {
                 enable_gpu_trial: false,
                 zram_geli_backing_bytes: None,
                 payload_source: None,
+                enable_ab_roots: false,
             };
             let v = validate_plan_invariants(&bad_plan, &disk, &uefi_fw());
             assert!(!v.valid, "label {bad_label:?} should fail validation");
@@ -1441,6 +1555,7 @@ mod tests {
             enable_gpu_trial: false,
             zram_geli_backing_bytes: None,
             payload_source: None,
+            enable_ab_roots: false,
         };
         let vd = validate_plan_invariants(&dup_plan, &disk, &uefi_fw());
         assert!(!vd.valid);
@@ -1472,6 +1587,7 @@ mod tests {
             enable_gpu_trial: false,
             zram_geli_backing_bytes: None,
             payload_source: None,
+            enable_ab_roots: false,
         };
         let vok = validate_plan_invariants(&ok_plan, &disk, &uefi_fw());
         assert!(vok.valid, "errors: {:?}", vok.errors);
@@ -1503,9 +1619,54 @@ mod tests {
             enable_gpu_trial: false,
             zram_geli_backing_bytes: None,
             payload_source: None,
+            enable_ab_roots: false,
         };
         let vm = validate_plan_invariants(&mbr_custom, &disk, &uefi_fw());
         assert!(!vm.valid);
         assert!(vm.errors.iter().any(|e| e.contains("GPT layouts")));
+    }
+
+    #[test]
+    fn guided_uefi_ab_roots_lays_out_five_partitions() {
+        let id = sample_identity("nda0", 64, 512);
+        let disk = DiskInfo {
+            identity: id.clone(),
+            table_kind: PartitionTableKind::Empty,
+            partitions: vec![],
+            free_regions: vec![FreeRegion {
+                offset_bytes: ALIGNMENT_BYTES,
+                size_bytes: id.size_bytes - 2 * ALIGNMENT_BYTES,
+            }],
+            blocked_reason: None,
+            is_removable: false,
+        };
+        let plan = InstallPlan {
+            target_disk: id,
+            strategy: PartitionStrategy::GuidedErase {
+                boot_layout: BootLayout::UefiGpt,
+            },
+            account: sample_account(),
+            enable_gpu_trial: true,
+            zram_geli_backing_bytes: None,
+            payload_source: None,
+            enable_ab_roots: true,
+        };
+        let v = validate_plan_invariants(&plan, &disk, &uefi_fw());
+        assert!(v.valid, "errors: {:?}", v.errors);
+        assert_eq!(v.layout_preview.len(), 5);
+        assert_eq!(
+            v.layout_preview.iter().map(|p| &p.role).collect::<Vec<_>>(),
+            vec![
+                &PlannedPartitionRole::EfiSystem { format: true },
+                &PlannedPartitionRole::UfsBoot,
+                &PlannedPartitionRole::TesseraRoot,
+                &PlannedPartitionRole::TesseraRootB,
+                &PlannedPartitionRole::TesseraData,
+            ]
+        );
+        assert!(v.root_gpt_label.starts_with("atrium-root-a-"));
+        assert!(v.root_b_gpt_label.as_deref().unwrap().starts_with("atrium-root-b-"));
+        assert!(v.boot_gpt_label.as_deref().unwrap().starts_with("atrium-boot-"));
+        assert!(v.data_gpt_label.as_deref().unwrap().starts_with("atrium-data-"));
     }
 }

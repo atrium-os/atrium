@@ -190,6 +190,7 @@ impl TestPaths {
             tpm_tier: TpmTier::T,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
+            rootfs_chunks_dir: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -245,6 +246,7 @@ fn happy_path_stage_nextboot_healthy_commit_and_permissions() {
             tpm_tier: TpmTier::T,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
+            rootfs_chunks_dir: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -405,6 +407,7 @@ fn happy_path_stage_nextboot_healthy_commit_and_permissions() {
             tpm_tier: TpmTier::N,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
+            rootfs_chunks_dir: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -454,6 +457,7 @@ fn stage_ab_supports_atrium_klp_sig_envelope_and_refuses_signature_and_hash_tamp
             tpm_tier: TpmTier::T,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
+            rootfs_chunks_dir: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -488,6 +492,7 @@ fn stage_ab_supports_atrium_klp_sig_envelope_and_refuses_signature_and_hash_tamp
             tpm_tier: TpmTier::T,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
+            rootfs_chunks_dir: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -519,6 +524,7 @@ fn stage_ab_supports_atrium_klp_sig_envelope_and_refuses_signature_and_hash_tamp
             tpm_tier: TpmTier::T,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
+            rootfs_chunks_dir: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -581,6 +587,7 @@ fn stage_ab_supports_atrium_klp_sig_envelope_and_refuses_signature_and_hash_tamp
             tpm_tier: TpmTier::M,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
+            rootfs_chunks_dir: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -626,6 +633,7 @@ fn stage_ab_refuses_symlinks_setuid_traversal_and_oversized_bundles() {
                 tpm_tier: TpmTier::T,
                 max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
+            rootfs_chunks_dir: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -669,6 +677,7 @@ fn stage_ab_refuses_symlinks_setuid_traversal_and_oversized_bundles() {
                 tpm_tier: TpmTier::T,
                 max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
+            rootfs_chunks_dir: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -705,6 +714,7 @@ fn stage_ab_refuses_symlinks_setuid_traversal_and_oversized_bundles() {
                     tpm_tier: TpmTier::T,
                     max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
+            rootfs_chunks_dir: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -736,6 +746,7 @@ fn stage_ab_refuses_symlinks_setuid_traversal_and_oversized_bundles() {
             tpm_tier: TpmTier::T,
             max_bundle_bytes: 16,
             rootfs_image: None,
+            rootfs_chunks_dir: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -767,6 +778,7 @@ fn stage_ab_refuses_symlinks_setuid_traversal_and_oversized_bundles() {
             tpm_tier: TpmTier::T,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
+            rootfs_chunks_dir: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -806,6 +818,7 @@ fn failed_health_check_preserves_fallback_and_subsequent_fallback_boot_clears_pe
             tpm_tier: TpmTier::T,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
+            rootfs_chunks_dir: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -873,6 +886,7 @@ fn failed_health_check_preserves_fallback_and_subsequent_fallback_boot_clears_pe
             tpm_tier: TpmTier::T,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
+            rootfs_chunks_dir: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -930,6 +944,7 @@ fn failed_health_check_preserves_fallback_and_subsequent_fallback_boot_clears_pe
                 tpm_tier: TpmTier::T,
                 max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
+            rootfs_chunks_dir: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -980,6 +995,7 @@ fn failed_health_check_preserves_fallback_and_subsequent_fallback_boot_clears_pe
             tpm_tier: TpmTier::T,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
+            rootfs_chunks_dir: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -1046,6 +1062,7 @@ fn explicit_rollback_requires_verified_fallback_kernel_and_switches_slot() {
             tpm_tier: TpmTier::T,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: None,
+            rootfs_chunks_dir: None,
             slot_a_root: None,
             slot_b_root: None,
             fsck_bin: None,
@@ -1361,6 +1378,7 @@ fn lockstep_rootfs_stage_commit_refresh_base_and_rollback() {
             tpm_tier: TpmTier::N,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: Some(&v2_img),
+            rootfs_chunks_dir: None,
             slot_a_root: Some(a_dev),
             slot_b_root: Some(b_dev),
             fsck_bin: None,
@@ -1420,6 +1438,7 @@ fn lockstep_rootfs_stage_commit_refresh_base_and_rollback() {
             tpm_tier: TpmTier::N,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: Some(&v2_img),
+            rootfs_chunks_dir: None,
             slot_a_root: Some(a_dev),
             slot_b_root: Some(b_dev),
             fsck_bin: None,
@@ -1536,6 +1555,7 @@ fn lockstep_rootfs_fail_closed_negative_controls() {
             tpm_tier: TpmTier::N,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: Some(&v2_img),
+            rootfs_chunks_dir: None,
             slot_a_root: Some(a_dev),
             slot_b_root: Some(b_dev),
             fsck_bin: None,
@@ -1568,6 +1588,7 @@ fn lockstep_rootfs_fail_closed_negative_controls() {
             tpm_tier: TpmTier::N,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
             rootfs_image: Some(&bad_img),
+            rootfs_chunks_dir: None,
             slot_a_root: Some(a_dev),
             slot_b_root: Some(b_dev),
             fsck_bin: None,
@@ -1586,5 +1607,390 @@ fn lockstep_rootfs_fail_closed_negative_controls() {
     ).is_err());
     assert!(RootfsManifest::parse(
         b"atrium-rootfs-manifest/1\nrelease 16.0\nfstype tessera\nsha256 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nsize 1024\nmount_options rw;rm\n"
+    ).is_err());
+}
+
+fn create_signed_chunked_bundle(
+    root_dir: &Path,
+    release: &str,
+    full_bytes: &[u8],
+    chunk_size: usize,
+    override_full_sha: Option<String>,
+    sk_pem: &str,
+    pk_pem: &str,
+) -> (BundleFixture, PathBuf, String) {
+    let fix = create_signed_bundle(root_dir, release, sk_pem, pk_pem);
+    let chunks_dir = root_dir.join(format!("chunks-{release}"));
+    fs::create_dir_all(&chunks_dir).unwrap();
+
+    let full_sha = override_full_sha.unwrap_or_else(|| hex::encode(sha256_bytes(full_bytes)));
+    let mut rfs_txt = format!(
+        "atrium-rootfs-manifest/1\nrelease {release}\nfstype tessera\nsha256 {full_sha}\nsize {}\nmount_options rw\nchunk_size {chunk_size}\n",
+        full_bytes.len()
+    );
+    for (idx, chunk) in full_bytes.chunks(chunk_size).enumerate() {
+        let cpath = chunks_dir.join(format!("chunk-{idx:04}.bin"));
+        fs::write(&cpath, chunk).unwrap();
+        let csha = hex::encode(sha256_bytes(chunk));
+        rfs_txt.push_str(&format!("chunk {idx} {} {csha}\n", chunk.len()));
+    }
+
+    let kdir = fix.bundle_dir.join("boot").join("kernel");
+    fs::write(kdir.join("rootfs.manifest"), rfs_txt.as_bytes()).unwrap();
+    let manifest = BootManifest::new(
+        release,
+        vec![
+            BootFile {
+                path: "/boot/kernel/kernel".into(),
+                sha256: sha256_bytes(&fs::read(kdir.join("kernel")).unwrap()),
+            },
+            BootFile {
+                path: "/boot/kernel/linker.hints".into(),
+                sha256: sha256_bytes(&fs::read(kdir.join("linker.hints")).unwrap()),
+            },
+            BootFile {
+                path: "/boot/kernel/rootfs.manifest".into(),
+                sha256: sha256_bytes(rfs_txt.as_bytes()),
+            },
+            BootFile {
+                path: "/boot/kernel/tessera_fs.ko".into(),
+                sha256: sha256_bytes(&fs::read(kdir.join("tessera_fs.ko")).unwrap()),
+            },
+        ],
+        vec!["kern.hz".into()],
+    )
+    .unwrap();
+    let signed = manifest.sign(sk_pem, pk_pem).unwrap();
+    fs::write(&fix.manifest_path, &signed.raw).unwrap();
+    fs::write(&fix.sig_path, signed.sig_line()).unwrap();
+    (fix, chunks_dir, full_sha)
+}
+
+#[test]
+fn lockstep_chunked_rootfs_stage_commit_and_rollback() {
+    use atrium_liveupd::ab_boot::collect_ab_status;
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = TestPaths::new(dir.path());
+    let (_sk, sk_pem, pk_pem, _key_id, bk) = gen_keypair(0x61);
+    paths.seed_slot_a_active("16.0-v1", &sk_pem, &pk_pem, dir.path(), &bk);
+
+    let root_a_img = dir.path().join("atrium-root-a.img");
+    let root_b_img = dir.path().join("atrium-root-b.img");
+    fs::write(&root_a_img, b"V1-SLOT-A-ROOTFS").unwrap();
+    fs::write(&root_b_img, vec![0u8; 4096]).unwrap();
+
+    // 2.5 MiB image split into 1 MiB + 1 MiB + 512 KiB chunks.
+    let chunk_size = 1024 * 1024;
+    let total_len = 2 * chunk_size + 512 * 1024;
+    let payload: Vec<u8> = (0..total_len).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+    let (fix_b, chunks_dir, v2_sha) = create_signed_chunked_bundle(
+        dir.path(),
+        "16.0-v2-chunked",
+        &payload,
+        chunk_size,
+        None,
+        &sk_pem,
+        &pk_pem,
+    );
+
+    let a_bootfile = paths.boot_dir.join("kernel.A/kernel");
+    let a_dev = root_a_img.to_str().unwrap();
+    let b_dev = root_b_img.to_str().unwrap();
+    let mf_a = format!("tessera:{a_dev}");
+    let mf_b = format!("tessera:{b_dev}");
+
+    let staged = stage_ab(
+        &StageAbRequest {
+            bundle_dir: &fix_b.bundle_dir,
+            manifest_path: &fix_b.manifest_path,
+            sig_path: &fix_b.sig_path,
+            boot_keys: std::slice::from_ref(&bk),
+            root: None,
+            boot_dir: &paths.boot_dir,
+            ab_state_path: &paths.ab_state_path,
+            state_path: &paths.state_path,
+            snapshot_path: &paths.snapshot_path,
+            bootfile_override: Some(a_bootfile.to_str().unwrap()),
+            reason: Some("chunked rootfs upgrade"),
+            tpm_tier: TpmTier::N,
+            max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            rootfs_chunks_dir: Some(&chunks_dir),
+            slot_a_root: Some(a_dev),
+            slot_b_root: Some(b_dev),
+            fsck_bin: None,
+            mountfrom_override: Some(&mf_a),
+            allow_file_target: true,
+        },
+        &MockKlpBackend,
+    )
+    .unwrap();
+    assert_eq!(staged.staged_slot, Slot::B);
+    assert_eq!(fs::read(&root_b_img).unwrap(), payload);
+
+    // Simulate booted Slot B commit and subsequent rollback.
+    let b_bootfile = paths.boot_dir.join("kernel.B/kernel");
+    let committed = commit_ab(
+        &CommitAbRequest {
+            boot_dir: &paths.boot_dir,
+            ab_state_path: &paths.ab_state_path,
+            state_path: &paths.state_path,
+            snapshot_path: &paths.snapshot_path,
+            bootfile_override: Some(b_bootfile.to_str().unwrap()),
+            health_cmd: None,
+            mountfrom_override: Some(&mf_b),
+            opifex_bin: None,
+            skip_refresh_base: true,
+        },
+        &MockKlpBackend,
+        &MockHealthChecker::healthy(),
+    )
+    .unwrap();
+    match committed {
+        CommitAbOutcome::Committed { slot, .. } => assert_eq!(slot, Slot::B),
+        other => panic!("expected Committed, got {other:?}"),
+    }
+
+    let st = collect_ab_status(
+        &paths.boot_dir,
+        &paths.ab_state_path,
+        Some(b_bootfile.to_str().unwrap()),
+    )
+    .unwrap();
+    assert_eq!(st.active_slot, Some(Slot::B));
+    assert_eq!(
+        st.slot_b.and_then(|m| m.rootfs_sha256),
+        Some(v2_sha)
+    );
+
+    rollback_ab(
+        &RollbackAbRequest {
+            boot_dir: &paths.boot_dir,
+            ab_state_path: &paths.ab_state_path,
+            state_path: &paths.state_path,
+            snapshot_path: &paths.snapshot_path,
+            bootfile_override: Some(b_bootfile.to_str().unwrap()),
+        },
+        &MockKlpBackend,
+    )
+    .unwrap();
+    let rb_conf = fs::read_to_string(paths.boot_dir.join("loader.conf.d/atrium-ab.conf")).unwrap();
+    assert!(rb_conf.contains("kernel=\"kernel.A\""));
+    assert!(rb_conf.contains(&format!("vfs.root.mountfrom=\"tessera:{a_dev}\"")));
+}
+
+#[test]
+fn lockstep_chunked_rootfs_negative_controls() {
+    use atrium_liveupd::ab_boot::RootfsManifest;
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = TestPaths::new(dir.path());
+    let (_sk, sk_pem, pk_pem, _key_id, bk) = gen_keypair(0x62);
+    paths.seed_slot_a_active("16.0-v1", &sk_pem, &pk_pem, dir.path(), &bk);
+
+    let root_a_img = dir.path().join("a.img");
+    let root_b_img = dir.path().join("b.img");
+    let orig_b = b"ORIGINAL-CHUNKED-B-UNTOUCHED";
+    fs::write(&root_a_img, b"A").unwrap();
+    fs::write(&root_b_img, orig_b).unwrap();
+
+    let chunk_size = 1024 * 1024;
+    let payload = vec![0x5a_u8; 2 * chunk_size + 4096];
+    let (fix_b, chunks_dir, _) = create_signed_chunked_bundle(
+        dir.path(),
+        "16.0-v2-bad",
+        &payload,
+        chunk_size,
+        None,
+        &sk_pem,
+        &pk_pem,
+    );
+    let a_bootfile = paths.boot_dir.join("kernel.A/kernel");
+    let a_dev = root_a_img.to_str().unwrap();
+    let b_dev = root_b_img.to_str().unwrap();
+    let mf_a = format!("tessera:{a_dev}");
+
+    // 1. Refuse passing both rootfs_image and rootfs_chunks_dir.
+    let dummy_img = dir.path().join("dummy.img");
+    fs::write(&dummy_img, b"x").unwrap();
+    assert!(stage_ab(
+        &StageAbRequest {
+            bundle_dir: &fix_b.bundle_dir,
+            manifest_path: &fix_b.manifest_path,
+            sig_path: &fix_b.sig_path,
+            boot_keys: std::slice::from_ref(&bk),
+            root: None,
+            boot_dir: &paths.boot_dir,
+            ab_state_path: &paths.ab_state_path,
+            state_path: &paths.state_path,
+            snapshot_path: &paths.snapshot_path,
+            bootfile_override: Some(a_bootfile.to_str().unwrap()),
+            reason: None,
+            tpm_tier: TpmTier::N,
+            max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: Some(&dummy_img),
+            rootfs_chunks_dir: Some(&chunks_dir),
+            slot_a_root: Some(a_dev),
+            slot_b_root: Some(b_dev),
+            fsck_bin: None,
+            mountfrom_override: Some(&mf_a),
+            allow_file_target: true,
+        },
+        &MockKlpBackend,
+    )
+    .is_err());
+
+    // 2. Tamper 1 byte in chunk-0001.bin -> refused before modifying root_b_img or kernel.B.
+    let c1_path = chunks_dir.join("chunk-0001.bin");
+    let orig_c1 = fs::read(&c1_path).unwrap();
+    let mut bad_c1 = orig_c1.clone();
+    bad_c1[17] ^= 0xff;
+    fs::write(&c1_path, &bad_c1).unwrap();
+    assert!(stage_ab(
+        &StageAbRequest {
+            bundle_dir: &fix_b.bundle_dir,
+            manifest_path: &fix_b.manifest_path,
+            sig_path: &fix_b.sig_path,
+            boot_keys: std::slice::from_ref(&bk),
+            root: None,
+            boot_dir: &paths.boot_dir,
+            ab_state_path: &paths.ab_state_path,
+            state_path: &paths.state_path,
+            snapshot_path: &paths.snapshot_path,
+            bootfile_override: Some(a_bootfile.to_str().unwrap()),
+            reason: None,
+            tpm_tier: TpmTier::N,
+            max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            rootfs_chunks_dir: Some(&chunks_dir),
+            slot_a_root: Some(a_dev),
+            slot_b_root: Some(b_dev),
+            fsck_bin: None,
+            mountfrom_override: Some(&mf_a),
+            allow_file_target: true,
+        },
+        &MockKlpBackend,
+    )
+    .is_err());
+    assert_eq!(fs::read(&root_b_img).unwrap(), orig_b);
+    assert!(!paths.boot_dir.join("kernel.B").exists());
+
+    // 3. Symlink chunk refused.
+    #[cfg(unix)]
+    {
+        fs::remove_file(&c1_path).unwrap();
+        let target_c1 = dir.path().join("real-c1.bin");
+        fs::write(&target_c1, &orig_c1).unwrap();
+        std::os::unix::fs::symlink(&target_c1, &c1_path).unwrap();
+        assert!(stage_ab(
+            &StageAbRequest {
+                bundle_dir: &fix_b.bundle_dir,
+                manifest_path: &fix_b.manifest_path,
+                sig_path: &fix_b.sig_path,
+                boot_keys: std::slice::from_ref(&bk),
+                root: None,
+                boot_dir: &paths.boot_dir,
+                ab_state_path: &paths.ab_state_path,
+                state_path: &paths.state_path,
+                snapshot_path: &paths.snapshot_path,
+                bootfile_override: Some(a_bootfile.to_str().unwrap()),
+                reason: None,
+                tpm_tier: TpmTier::N,
+                max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+                rootfs_image: None,
+                rootfs_chunks_dir: Some(&chunks_dir),
+                slot_a_root: Some(a_dev),
+                slot_b_root: Some(b_dev),
+                fsck_bin: None,
+                mountfrom_override: Some(&mf_a),
+                allow_file_target: true,
+            },
+            &MockKlpBackend,
+        )
+        .is_err());
+        fs::remove_file(&c1_path).unwrap();
+        fs::write(&c1_path, &orig_c1).unwrap();
+    }
+
+    // 4. Missing chunk refused.
+    let c2_path = chunks_dir.join("chunk-0002.bin");
+    fs::remove_file(&c2_path).unwrap();
+    assert!(stage_ab(
+        &StageAbRequest {
+            bundle_dir: &fix_b.bundle_dir,
+            manifest_path: &fix_b.manifest_path,
+            sig_path: &fix_b.sig_path,
+            boot_keys: std::slice::from_ref(&bk),
+            root: None,
+            boot_dir: &paths.boot_dir,
+            ab_state_path: &paths.ab_state_path,
+            state_path: &paths.state_path,
+            snapshot_path: &paths.snapshot_path,
+            bootfile_override: Some(a_bootfile.to_str().unwrap()),
+            reason: None,
+            tpm_tier: TpmTier::N,
+            max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            rootfs_chunks_dir: Some(&chunks_dir),
+            slot_a_root: Some(a_dev),
+            slot_b_root: Some(b_dev),
+            fsck_bin: None,
+            mountfrom_override: Some(&mf_a),
+            allow_file_target: true,
+        },
+        &MockKlpBackend,
+    )
+    .is_err());
+
+    // 5. Combined SHA-256 mismatch refused even when each chunk matches its own SHA.
+    let wrong_sha = "f".repeat(64);
+    let (fix_mismatch, bad_chunks_dir, _) = create_signed_chunked_bundle(
+        dir.path(),
+        "16.0-v2-sha-mismatch",
+        &payload,
+        chunk_size,
+        Some(wrong_sha),
+        &sk_pem,
+        &pk_pem,
+    );
+    assert!(stage_ab(
+        &StageAbRequest {
+            bundle_dir: &fix_mismatch.bundle_dir,
+            manifest_path: &fix_mismatch.manifest_path,
+            sig_path: &fix_mismatch.sig_path,
+            boot_keys: std::slice::from_ref(&bk),
+            root: None,
+            boot_dir: &paths.boot_dir,
+            ab_state_path: &paths.ab_state_path,
+            state_path: &paths.state_path,
+            snapshot_path: &paths.snapshot_path,
+            bootfile_override: Some(a_bootfile.to_str().unwrap()),
+            reason: None,
+            tpm_tier: TpmTier::N,
+            max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            rootfs_chunks_dir: Some(&bad_chunks_dir),
+            slot_a_root: Some(a_dev),
+            slot_b_root: Some(b_dev),
+            fsck_bin: None,
+            mountfrom_override: Some(&mf_a),
+            allow_file_target: true,
+        },
+        &MockKlpBackend,
+    )
+    .is_err());
+    assert_eq!(fs::read(&root_b_img).unwrap(), orig_b);
+
+    // 6. Manifest validation rejects non-contiguous chunks, missing chunk_size, unaligned chunk_size.
+    let z = "0".repeat(64);
+    assert!(RootfsManifest::parse(
+        format!("atrium-rootfs-manifest/1\nrelease 16.0\nfstype tessera\nsha256 {z}\nsize 1048576\nchunk_size 1048576\nchunk 1 1048576 {z}\n").as_bytes()
+    ).is_err());
+    assert!(RootfsManifest::parse(
+        format!("atrium-rootfs-manifest/1\nrelease 16.0\nfstype tessera\nsha256 {z}\nsize 1048576\nchunk 0 1048576 {z}\n").as_bytes()
+    ).is_err());
+    assert!(RootfsManifest::parse(
+        format!("atrium-rootfs-manifest/1\nrelease 16.0\nfstype tessera\nsha256 {z}\nsize 1048577\nchunk_size 1048577\nchunk 0 1048577 {z}\n").as_bytes()
     ).is_err());
 }
