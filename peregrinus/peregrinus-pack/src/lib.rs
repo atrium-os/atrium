@@ -216,9 +216,9 @@ pub fn render_app_atrium_toml(spec: &AppPackSpec) -> Result<String, PackError> {
 pub fn render_peregrinus_toml(spec: &AppPackSpec) -> Result<String, PackError> {
     validate_rel_path("entrypoint", &spec.entrypoint)
         .map_err(|e| PackError::Manifest(e.to_string()))?;
-    if !spec.entrypoint.starts_with("guest/") {
+    if spec.guest_image.is_none() && !spec.entrypoint.starts_with("guest/") {
         return Err(PackError::Manifest(
-            "entrypoint must live under guest/".into(),
+            "entrypoint must live under guest/ when guest_image is unset".into(),
         ));
     }
     if let Some(ref img) = spec.guest_image {
@@ -273,22 +273,60 @@ pub fn pack_app(spec: &AppPackSpec) -> Result<portcullis_toml::Manifest, PackErr
     fs::copy(&spec.launch_bin, &dst_launch)?;
     fs::set_permissions(&dst_launch, fs::Permissions::from_mode(0o755))?;
 
-    match &spec.guest_source {
-        Some(src) if src.is_dir() => copy_dir_no_symlinks(src, &spec.out_dir.join("guest"))?,
-        Some(src) if src.is_file() => {
+    match (&spec.guest_source, &spec.guest_image) {
+        (Some(src), _) if src.is_dir() => {
+            copy_dir_no_symlinks(src, &spec.out_dir.join("guest"))?;
+            if let Some(ref img) = spec.guest_image {
+                if !spec.out_dir.join(img).is_file() {
+                    return Err(PackError::Manifest(format!(
+                        "guest_image {img:?} missing after copying guest directory {}",
+                        src.display()
+                    )));
+                }
+            }
+        }
+        (Some(src), Some(img)) if src.is_file() => {
+            if fs::symlink_metadata(src)?.file_type().is_symlink() {
+                return Err(PackError::Manifest(format!(
+                    "symlinks are not permitted in guest payload: {}",
+                    src.display()
+                )));
+            }
+            let target = spec.out_dir.join(img);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(src, &target)?;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o644))?;
+        }
+        (Some(src), None) if src.is_file() => {
+            if fs::symlink_metadata(src)?.file_type().is_symlink() {
+                return Err(PackError::Manifest(format!(
+                    "symlinks are not permitted in guest payload: {}",
+                    src.display()
+                )));
+            }
             let target = spec.out_dir.join(&spec.entrypoint);
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
             fs::copy(src, target)?;
         }
-        Some(src) => {
+        (Some(src), _) => {
             return Err(PackError::Manifest(format!(
                 "guest source {} not found",
                 src.display()
             )));
         }
-        None => {
+        (None, Some(img)) => {
+            let target = spec.out_dir.join(img);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&target, b"PEREGRINUS-MOCK-GUEST-PAYLOAD\n")?;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o644))?;
+        }
+        (None, None) => {
             // Sample placeholder payload so the bundle passes content indexing cleanly.
             let target = spec.out_dir.join(&spec.entrypoint);
             if let Some(parent) = target.parent() {

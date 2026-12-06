@@ -13,13 +13,15 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = ["mock-guest"]
 mock-guest = []
-vaahana-engine = []
+vaahana-engine = ["dep:vaahana-x86-user"]
 
 [dependencies]
 fresco-client = { path = "../../fresco-client" }
 libc = "0.2"
 peregrinus-bridge = { path = "../peregrinus-bridge" }
 peregrinus-manifest = { path = "../peregrinus-manifest" }
+peregrinus-wire = { path = "../peregrinus-wire" }
+vaahana-x86-user = { path = "../../scratch/vaahana-pptk-wt/crates/vaahana-x86-user", default-features = false, optional = true }
 
 [dev-dependencies]
 tempfile = "3"

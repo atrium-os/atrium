@@ -1,6 +1,9 @@
 //! `peregrinus-runtime` — `libperegrinus.so.1` C-ABI runtime entry point for
 //! Peregrinus foreign application bundles.
 
+pub mod bridge_server;
+pub mod rootfs;
+
 use std::ffi::CStr;
 use std::fs::File;
 use std::io::{self, Read};
@@ -8,6 +11,8 @@ use std::path::Path;
 
 use libc::{c_char, c_int};
 use peregrinus_manifest::{Mode, PeregrinusManifest, MAX_MANIFEST_BYTES};
+#[cfg(feature = "vaahana-engine")]
+use peregrinus_manifest::Target;
 
 const MAX_FFI_PATH_BYTES: usize = 4096;
 const MAX_FFI_ARGC: usize = 4096;
@@ -32,13 +37,73 @@ fn read_bounded_manifest(path: &Path) -> Result<String, String> {
 #[cfg(feature = "vaahana-engine")]
 fn run_vaahana_engine(
     manifest: &PeregrinusManifest,
-    _bundle_root: &Path,
-    _extra_args: &[String],
+    bundle_root: &Path,
+    extra_args: &[String],
 ) -> Result<i32, String> {
-    Err(format!(
-        "vaahana-engine Track B backend hook reached for {:?} ({:?}), but Track B guest translator is not yet linked",
-        manifest.target, manifest.entrypoint
-    ))
+    if manifest.target != Target::LinuxX86_64 {
+        return Err(format!(
+            "vaahana-engine currently supports Target::LinuxX86_64 only, got {:?}",
+            manifest.target
+        ));
+    }
+    manifest
+        .validate()
+        .map_err(|e| format!("invalid peregrinus.toml: {e}"))?;
+
+    let overlay_base =
+        rootfs::resolve_overlay_base(None, Some(bundle_root)).map_err(|e| e.to_string())?;
+
+    let (_rootfs_guard, entry) = if let Some(ref img) = manifest.guest_image {
+        let tar_path = rootfs::resolve_entrypoint_in_rootfs(bundle_root, img)
+            .map_err(|e| format!("resolve guest_image {img:?}: {e}"))?;
+        let (guard, _report) = rootfs::extract_rootfs_to_private_dir(&tar_path, &overlay_base)
+            .map_err(|e| format!("extract guest_image {img:?}: {e}"))?;
+        let resolved = rootfs::resolve_entrypoint_in_rootfs(guard.path(), &manifest.entrypoint)
+            .map_err(|e| format!("resolve entrypoint {:?}: {e}", manifest.entrypoint))?;
+        (Some(guard), resolved)
+    } else {
+        let resolved = rootfs::resolve_entrypoint_in_rootfs(bundle_root, &manifest.entrypoint)
+            .map_err(|e| format!("resolve entrypoint {:?}: {e}", manifest.entrypoint))?;
+        (None, resolved)
+    };
+
+    let mut combined_args = manifest.args.clone();
+    for arg in extra_args {
+        if arg.contains('\0') {
+            return Err("NUL byte in guest argument".into());
+        }
+        combined_args.push(arg.clone());
+    }
+
+    match manifest.mode {
+        Mode::Cli => vaahana_x86_user::run_linux_elf(&entry, &combined_args, &[])
+            .map_err(|e| format!("vaahana run_linux_elf: {e}")),
+        Mode::Gui => {
+            let fresco = fresco_client::Connection::connect_default()
+                .map_err(|e| format!("connect frescod: {e}"))?;
+            let tabula =
+                peregrinus_bridge::TabulaClient::connect(&peregrinus_bridge::default_tabula_socket())
+                    .ok();
+            let config = peregrinus_bridge::FrescoBridgeConfig {
+                title: manifest.entrypoint.clone(),
+                client_decorations: manifest.display.client_decorations,
+                hidpi_aware: manifest.display.hidpi_aware,
+            };
+            let bridge =
+                bridge_server::FenestraBridgeServer::start(&overlay_base, fresco, tabula, config)?;
+            let env = vec![(
+                "VAAHANA_FENESTRA_SOCK".to_owned(),
+                bridge.sock_path().to_string_lossy().into_owned(),
+            )];
+            let run_res = vaahana_x86_user::run_linux_elf(&entry, &combined_args, &env);
+            let finish_res = bridge.finish();
+            match (run_res, finish_res) {
+                (Ok(code), Ok(_)) => Ok(code),
+                (Err(e), _) => Err(format!("vaahana run_linux_elf: {e}")),
+                (Ok(_), Err(e)) => Err(format!("FEN1 bridge error: {e}")),
+            }
+        }
+    }
 }
 
 /// Safe Rust entry point underlying [`peregrinus_run_bundle`].
@@ -53,7 +118,10 @@ pub fn run_bundle_path(toml_path: &Path, extra_args: &[String]) -> Result<i32, S
 
     #[cfg(feature = "vaahana-engine")]
     {
-        if std::env::var("PEREGRINUS_ENGINE").ok().as_deref() == Some("vaahana") {
+        let engine_env = std::env::var("PEREGRINUS_ENGINE").ok();
+        let force_mock = engine_env.as_deref() == Some("mock");
+        let force_vaahana = engine_env.as_deref() == Some("vaahana");
+        if !force_mock && (manifest.target == Target::LinuxX86_64 || force_vaahana) {
             return run_vaahana_engine(&manifest, bundle_root, extra_args);
         }
     }

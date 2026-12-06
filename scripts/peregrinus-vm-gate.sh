@@ -1,34 +1,46 @@
 #!/bin/sh
-# peregrinus-vm-gate.sh: Track A end-to-end Vaahana VM gate for Peregrinus
-# on FreeBSD 16 (aarch64 HVF).
+# peregrinus-vm-gate.sh: Track A + Track B end-to-end Vaahana VM gate for
+# Peregrinus on FreeBSD 16 (aarch64 HVF).
 #
 # Verifies:
-#   1. Host cross-builds & ELF contracts (`libperegrinus.so.1` < 32 MiB,
-#      DT_SONAME == libperegrinus.so.1, no PT_INTERP; `launch` DT_NEEDED ==
+#   1. Host cross-builds (with `--features vaahana-engine`) + x86_64 Linux static ELFs.
+#   2. Host ELF contract (`libperegrinus.so.1` < 32 MiB, DT_SONAME == libperegrinus.so.1,
+#      no PT_INTERP, zero Liberation/OFL/hidapi strings; `launch` DT_NEEDED ==
 #      libperegrinus.so.1).
-#   2. Guest FreeBSD 16 kernel `sysfil` availability (nextboot ATRIUM_KERNEL if
+#   3. Guest FreeBSD 16 kernel `sysfil` availability (nextboot ATRIUM_KERNEL if
 #      base.raw lacks `security.jail.param.sysfil.mode`).
-#   3. Guest `readelf -d` / `ldd` dynamic link resolution of `/usr/lib/libperegrinus.so.1`.
-#   4. Opifex `kind = "runtime"` packing, signing, archiving, and unpacking for
+#   4. Guest `readelf -d` / `ldd` dynamic link resolution of `/usr/lib/libperegrinus.so.1`.
+#   5. Opifex `kind = "runtime"` packing, signing, archiving, and unpacking for
 #      `org.atrium.runtime.peregrinus` + `.insula` app bundles via `peregrinus-pack`
 #      and `opifex`.
-#   5. `launch` CLI mode under `jail-sysfil mode=2` (`etc/jaild.policy.toml` `app`
+#   6. `launch` CLI mode under `jail-sysfil mode=2` (`etc/jaild.policy.toml` `app`
 #      profile): exact stdout, exit code, local write, `sysfil.denied == 0`,
 #      plus negative `sysfil` enforcement (`EPERM` + `sysfil.denied > 0`).
-#   6. Real `frescod` + `tabulad` startup inside VM (`FRESCOD_SPLIT=0`,
+#   7. Real `frescod` + `tabulad` startup inside VM (`FRESCOD_SPLIT=0`,
 #      `FRESCOD_RENDERER=compute`, `FRESCOD_INPUT_SOCK`, `FRESCOD_INJECT_ACTIVATION=1`).
-#   7. `launch` GUI mode against real `frescod`: Path A window creation, RGBA
+#   8. `launch` GUI mode against real `frescod`: Path A window creation, RGBA
 #      slot upload, dirty-rect damage present, 2 FEN1 ACKs, `sysfil mode=2`.
-#   8. `> 16 MiB` (`2560x2048` = 20 MiB) BGRA->RGBA horizontal-band tiled frame
+#   9. `> 16 MiB` (`2560x2048` = 20 MiB) BGRA->RGBA horizontal-band tiled frame
 #      upload against real `frescod` without exceeding `aqueduct::MAX_PAYLOAD`.
-#   9. HID key round-trip against real `frescod` (`KEY 0x04 1 0x02` -> Shift+'a'
+#  10. HID key round-trip against real `frescod` (`KEY 0x04 1 0x02` -> Shift+'a'
 #      -> `peregrinus-input` `VK=0x41`, `'A'`).
-#  10. Tabula clipboard gating against real `frescod` + `tabulad`: refusal
+#  11. Tabula clipboard gating against real `frescod` + `tabulad`: refusal
 #      without gesture token, success with active focused token, single-use
 #      consumption, and paste-back round-trip.
-#  11. Guest non-interference (`dmesg` panics/traps = 0, daemons healthy).
-#  12. Clean `PSCI SYSTEM_OFF` poweroff.
-#  13. Disposable `.raw` disk cleanup via `scripts/disposable-vm-cleanup.py`.
+#  12. Track B: Opifex `target = "linux-x86_64"` + `guest/rootfs.tar` `.insula`
+#      pack/verify/unarchive for CLI & GUI bundles (zero Opifex ELF relaxation).
+#  13. Track B: real Linux `x86_64` static CLI ELF (`linux-x64-cli.elf` inside
+#      `guest/rootfs.tar`) through `launch` -> `libperegrinus.so.1` -> Vaahana
+#      x86-64->arm64 JIT under `jail-sysfil mode=2`: ALU + SSE2 + `getpid`/
+#      `clock_gettime`/`getrandom`/`openat`, `sysfil.denied == 0`, exit `42`.
+#  14. Track B: real Linux `x86_64` static GUI ELF (`linux-x64-gui.elf` inside
+#      `guest/rootfs.tar`) through `launch` -> `libperegrinus.so.1` -> Vaahana JIT
+#      + `peregrinus-bridge` -> real `frescod` under `jail-sysfil mode=2`: live
+#      `FEN1` upload, `ACK` (`0x81`), live HID `INPUT` (`0x82`) key delivery,
+#      `sysfil.denied == 0`, clean exit `0`.
+#  15. Guest non-interference (`dmesg` panics/traps = 0, daemons healthy).
+#  16. Clean `PSCI SYSTEM_OFF` poweroff.
+#  17. Disposable `.raw` disk cleanup via `scripts/disposable-vm-cleanup.py`.
 #
 # Usage:
 #   sh scripts/peregrinus-vm-gate.sh [--skip-build]
@@ -84,6 +96,7 @@ EVIDENCE_DIR="${EVIDENCE_DIR:-$ROOT/scratch/peregrinus-vm-gate}"
 
 LLVM_READELF="${LLVM_READELF:-/opt/homebrew/opt/llvm/bin/llvm-readelf}"
 LLVM_STRIP="${LLVM_STRIP:-/opt/homebrew/opt/llvm/bin/llvm-strip}"
+LLVM_CLANG="${LLVM_CLANG:-/opt/homebrew/opt/llvm/bin/clang}"
 POL="$ROOT/etc/jaild.policy.toml"
 
 LIB_BIN="$ROOT/peregrinus/peregrinus-runtime/target/$RUST_TARGET/release/libperegrinus.so.1"
@@ -94,9 +107,9 @@ OPIFEX_BIN="$ROOT/portcullis/target/$RUST_TARGET/release/opifex"
 TABULAD_BIN="$ROOT/tabula/target/$RUST_TARGET/release/tabulad"
 FRESCOD_BIN="${FRESCOD_BIN:-$ROOT/frescod/target/$RUST_TARGET/release/frescod}"
 
-# 14 checks:
-#   1  prerequisites + cross-builds
-#   2  host ELF contract (libperegrinus.so.1 < 32 MiB, DT_SONAME, launch DT_NEEDED)
+# 17 checks (14 Track A + 3 Track B):
+#   1  prerequisites + cross-builds (--features vaahana-engine) + x86_64 Linux ELFs
+#   2  host ELF contract (libperegrinus.so.1 < 32 MiB, DT_SONAME, zero OFL/hidapi, launch DT_NEEDED)
 #   3  guest kernel sysfil availability
 #   4  guest readelf/ldd verification of /usr/lib/libperegrinus.so.1
 #   5  opifex runtime pack/verify/unarchive (org.atrium.runtime.peregrinus + .insula)
@@ -106,10 +119,13 @@ FRESCOD_BIN="${FRESCOD_BIN:-$ROOT/frescod/target/$RUST_TARGET/release/frescod}"
 #   9  > 16 MiB (20 MiB) tiled frame upload against real frescod
 #  10  HID key round-trip against real frescod
 #  11  Tabula clipboard refusal without token vs success with active token
-#  12  guest non-interference (dmesg panics/traps=0, daemons healthy)
-#  13  clean PSCI SYSTEM_OFF poweroff
-#  14  disposable .raw cleanup via disposable-vm-cleanup.py
-gate_begin peregrinus-vm-gate 14
+#  12  Track B: Opifex linux-x86_64 + guest/rootfs.tar .insula pack/verify/unarchive
+#  13  Track B: linux-x64-cli.elf (guest/rootfs.tar) Vaahana JIT + sysfil mode=2
+#  14  Track B: linux-x64-gui.elf (guest/rootfs.tar) Vaahana JIT + FEN1 + frescod HID
+#  15  guest non-interference (dmesg panics/traps=0, daemons healthy)
+#  16  clean PSCI SYSTEM_OFF poweroff
+#  17  disposable .raw cleanup via disposable-vm-cleanup.py
+gate_begin peregrinus-vm-gate 17
 
 [ -n "$VAAHANA_BIN" ] && [ -x "$VAAHANA_BIN" ] || gate_abort "VAAHANA_BIN missing: $VAAHANA_BIN"
 [ -f "$VAAHANA_UEFI" ] || gate_abort "VAAHANA_UEFI missing: $VAAHANA_UEFI"
@@ -118,7 +134,8 @@ gate_begin peregrinus-vm-gate 14
 [ -f "$ATRIUM_NULLFS_KO" ] || gate_abort "ATRIUM_NULLFS_KO missing: $ATRIUM_NULLFS_KO"
 [ -f "$SYSROOT/usr/lib/Scrt1.o" ] && [ -f "$SYSROOT/libexec/ld-elf.so.1" ] \
     || gate_abort "sysroot incomplete in $SYSROOT"
-[ -x "$LLVM_READELF" ] && [ -x "$LLVM_STRIP" ] || gate_abort "llvm-readelf/llvm-strip missing"
+[ -x "$LLVM_READELF" ] && [ -x "$LLVM_STRIP" ] && [ -x "$LLVM_CLANG" ] \
+    || gate_abort "llvm-readelf/llvm-strip/clang missing"
 [ -f "$POL" ] || gate_abort "jaild policy missing: $POL"
 [ -f "$ROOT/scripts/sysfil/resolve-profile.py" ] || gate_abort "resolve-profile.py missing"
 [ -f "$ROOT/scripts/disposable-vm-cleanup.py" ] || gate_abort "disposable-vm-cleanup.py missing"
@@ -542,6 +559,15 @@ fn cmd_tabula(inject_sock: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_inject(inject_sock: &str) -> Result<(), String> {
+    thread::sleep(Duration::from_millis(300));
+    send_inject(inject_sock, &["MOVE 640 360", "BTN 1 1", "BTN 1 0"])?;
+    thread::sleep(Duration::from_millis(200));
+    send_inject(inject_sock, &["KEY 0x04 1 0x02", "KEY 0x04 0 0x02"])?;
+    println!("inject ok");
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let res = match args.get(1).map(String::as_str) {
@@ -555,7 +581,11 @@ fn main() -> ExitCode {
             Some(s) => cmd_tabula(s),
             None => Err("usage: peregrinus-vm-probe tabula <inject.sock>".into()),
         },
-        _ => Err("usage: peregrinus-vm-probe <sysfil-deny|tiled|hid-key|tabula> [args]".into()),
+        Some("inject") => match args.get(2) {
+            Some(s) => cmd_inject(s),
+            None => Err("usage: peregrinus-vm-probe inject <inject.sock>".into()),
+        },
+        _ => Err("usage: peregrinus-vm-probe <sysfil-deny|tiled|hid-key|tabula|inject> [args]".into()),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
@@ -568,8 +598,8 @@ fn main() -> ExitCode {
 RS
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
-    (cd "$ROOT/peregrinus/peregrinus-runtime" && cargo build --offline --release --target "$RUST_TARGET") \
-        || gate_abort "cross-build peregrinus-runtime ($RUST_TARGET) failed"
+    (cd "$ROOT/peregrinus/peregrinus-runtime" && cargo build --offline --release --target "$RUST_TARGET" --features vaahana-engine) \
+        || gate_abort "cross-build peregrinus-runtime --features vaahana-engine ($RUST_TARGET) failed"
     (cd "$ROOT/peregrinus/peregrinus-launch" && cargo build --offline --release --target "$RUST_TARGET") \
         || gate_abort "cross-build peregrinus-launch ($RUST_TARGET) failed"
     (cd "$ROOT/peregrinus/peregrinus-pack" && cargo build --offline --release --target "$RUST_TARGET") \
@@ -582,14 +612,594 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
         || gate_abort "cross-build tabulad ($RUST_TARGET) failed"
 fi
 
+# Build real Linux x86_64 static ELF guests on macOS host (zero Linux sysroot needed)
+# and package each inside a clean USTAR guest/rootfs.tar.
+X64_DIR="$WORK_DIR/x64-guests"
+mkdir -p "$X64_DIR"
+
+cat > "$X64_DIR/linux-x64-cli.c" <<'C'
+#include <stdint.h>
+
+#define SYS_write 1
+#define SYS_close 3
+#define SYS_getpid 39
+#define SYS_clock_gettime 228
+#define SYS_exit_group 231
+#define SYS_openat 257
+#define SYS_getrandom 318
+
+#define AT_FDCWD (-100L)
+#define O_WRONLY 1
+#define O_CREAT 0100
+#define O_TRUNC 01000
+#define CLOCK_MONOTONIC 1
+
+struct ktimespec {
+    int64_t tv_sec;
+    int64_t tv_nsec;
+};
+
+static inline long sys1(long n, long a1) {
+    long ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a1) : "rcx", "r11", "memory");
+    return ret;
+}
+
+static inline long sys2(long n, long a1, long a2) {
+    long ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a1), "S"(a2) : "rcx", "r11", "memory");
+    return ret;
+}
+
+static inline long sys3(long n, long a1, long a2, long a3) {
+    long ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a1), "S"(a2), "d"(a3) : "rcx", "r11", "memory");
+    return ret;
+}
+
+static inline long sys4(long n, long a1, long a2, long a3, long a4) {
+    long ret;
+    register long r10 __asm__("r10") = a4;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a1), "S"(a2), "d"(a3), "r"(r10) : "rcx", "r11", "memory");
+    return ret;
+}
+
+static uint64_t c_strlen(const char *s) {
+    uint64_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static void write_all(int fd, const char *buf, uint64_t len) {
+    uint64_t off = 0;
+    while (off < len) {
+        long w = sys3(SYS_write, fd, (long)(buf + off), (long)(len - off));
+        if (w <= 0) break;
+        off += (uint64_t)w;
+    }
+}
+
+static uint64_t fmt_u64(char *dst, uint64_t v) {
+    char tmp[32];
+    uint64_t n = 0;
+    if (v == 0) {
+        dst[0] = '0';
+        return 1;
+    }
+    while (v > 0) {
+        tmp[n++] = (char)('0' + (v % 10));
+        v /= 10;
+    }
+    for (uint64_t i = 0; i < n; i++) {
+        dst[i] = tmp[n - 1 - i];
+    }
+    return n;
+}
+
+long cli_main(long argc, char **argv, char **envp) {
+    uint64_t alu = 0;
+    for (uint64_t i = 1; i <= 10; i++) {
+        alu += i * 3;
+    }
+
+    uint64_t vec_a[2] = {100, 200};
+    uint64_t vec_b[2] = {300, 400};
+    uint64_t vec_out[2] = {0, 0};
+    __asm__ volatile(
+        "movdqu (%1), %%xmm0\n\t"
+        "movdqu (%2), %%xmm1\n\t"
+        "paddq %%xmm1, %%xmm0\n\t"
+        "movdqu %%xmm0, (%0)\n\t"
+        :
+        : "r"(vec_out), "r"(vec_a), "r"(vec_b)
+        : "xmm0", "xmm1", "memory"
+    );
+    double d = 12.5;
+    double e = 4.0;
+    double prod = 0.0;
+    __asm__ volatile(
+        "movsd %1, %%xmm0\n\t"
+        "mulsd %2, %%xmm0\n\t"
+        "movsd %%xmm0, %0\n\t"
+        : "=m"(prod)
+        : "m"(d), "m"(e)
+        : "xmm0"
+    );
+    uint64_t sse_sum = alu + vec_out[0] + vec_out[1] + (uint64_t)(long)prod;
+
+    long pid = sys1(SYS_getpid, 0);
+    struct ktimespec ts = {0, 0};
+    long clk = sys2(SYS_clock_gettime, CLOCK_MONOTONIC, (long)&ts);
+    uint8_t rnd[16] = {0};
+    long rnd_rc = sys3(SYS_getrandom, (long)rnd, sizeof(rnd), 0);
+
+    uint64_t sum = sse_sum
+        + (pid > 0 ? 1ULL : 0ULL)
+        + (clk == 0 ? 2ULL : 0ULL)
+        + (rnd_rc == (long)sizeof(rnd) ? 4ULL : 0ULL);
+
+    char msg[128];
+    const char prefix[] = "LINUX_X64_CLI_OK ";
+    uint64_t pos = 0;
+    for (uint64_t i = 0; i < sizeof(prefix) - 1; i++) msg[pos++] = prefix[i];
+    pos += fmt_u64(msg + pos, sum);
+    msg[pos++] = '\n';
+
+    char path_buf[512];
+    const char *out_path = "overlay/linux-cli-probe.txt";
+    if (argc > 1 && argv[1] && argv[1][0] != '\0') {
+        out_path = argv[1];
+    } else if (envp) {
+        for (uint64_t i = 0; envp[i]; i++) {
+            const char *ev = envp[i];
+            if (ev[0]=='H' && ev[1]=='O' && ev[2]=='M' && ev[3]=='E' && ev[4]=='=') {
+                const char *home = ev + 5;
+                uint64_t hlen = c_strlen(home);
+                const char suffix[] = "/linux-cli-probe.txt";
+                if (hlen > 0 && hlen + sizeof(suffix) < sizeof(path_buf)) {
+                    for (uint64_t j = 0; j < hlen; j++) path_buf[j] = home[j];
+                    for (uint64_t j = 0; j < sizeof(suffix); j++) path_buf[hlen + j] = suffix[j];
+                    out_path = path_buf;
+                }
+                break;
+            }
+        }
+    }
+
+    long fd = sys4(SYS_openat, AT_FDCWD, (long)out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        write_all((int)fd, msg, pos);
+        sys1(SYS_close, fd);
+    }
+
+    write_all(1, msg, pos);
+    return (fd >= 0 && pid > 0 && clk == 0 && rnd_rc == (long)sizeof(rnd)) ? 42 : 1;
+}
+
+__attribute__((naked)) void _start(void) {
+    __asm__ volatile(
+        "xor %rbp, %rbp\n\t"
+        "mov (%rsp), %rdi\n\t"
+        "lea 8(%rsp), %rsi\n\t"
+        "lea 16(%rsp, %rdi, 8), %rdx\n\t"
+        "and $-16, %rsp\n\t"
+        "call cli_main\n\t"
+        "mov %rax, %rdi\n\t"
+        "mov $231, %rax\n\t"
+        "syscall\n\t"
+    );
+}
+C
+
+cat > "$X64_DIR/linux-x64-gui.c" <<'C'
+#include <stdint.h>
+
+#define SYS_read 0
+#define SYS_write 1
+#define SYS_close 3
+#define SYS_socket 41
+#define SYS_connect 42
+#define SYS_exit_group 231
+
+#define AF_UNIX 1
+#define SOCK_STREAM 1
+
+#define WIN_W 640U
+#define WIN_H 480U
+#define BLOB_BYTES (WIN_W * WIN_H * 4U)
+
+static uint8_t rgba_buf[BLOB_BYTES];
+
+struct k_sockaddr_un {
+    uint16_t sun_family;
+    char sun_path[108];
+};
+
+static inline long sys1(long n, long a1) {
+    long ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a1) : "rcx", "r11", "memory");
+    return ret;
+}
+
+static inline long sys3(long n, long a1, long a2, long a3) {
+    long ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a1), "S"(a2), "d"(a3) : "rcx", "r11", "memory");
+    return ret;
+}
+
+static uint64_t c_strlen(const char *s) {
+    uint64_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static int write_all(int fd, const void *buf, uint64_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    uint64_t off = 0;
+    while (off < len) {
+        long w = sys3(SYS_write, fd, (long)(p + off), (long)(len - off));
+        if (w <= 0) return -1;
+        off += (uint64_t)w;
+    }
+    return 0;
+}
+
+static int read_exact(int fd, void *buf, uint64_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    uint64_t off = 0;
+    while (off < len) {
+        long r = sys3(SYS_read, fd, (long)(p + off), (long)(len - off));
+        if (r <= 0) return -1;
+        off += (uint64_t)r;
+    }
+    return 0;
+}
+
+static void put_u16_le(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xffU);
+    p[1] = (uint8_t)((v >> 8) & 0xffU);
+}
+
+static void put_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xffU);
+    p[1] = (uint8_t)((v >> 8) & 0xffU);
+    p[2] = (uint8_t)((v >> 16) & 0xffU);
+    p[3] = (uint8_t)((v >> 24) & 0xffU);
+}
+
+static void put_u64_le(uint8_t *p, uint64_t v) {
+    for (int i = 0; i < 8; i++) p[i] = (uint8_t)((v >> (8 * i)) & 0xffU);
+}
+
+static uint16_t get_u16_le(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t get_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline uint32_t rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32U - n)); }
+
+static void sha256_block(uint32_t state[8], const uint8_t block[64]) {
+    static const uint32_t K[64] = {
+        0x428a2f98U,0x71374491U,0xb5c0fbcfU,0xe9b5dba5U,0x3956c25bU,0x59f111f1U,0x923f82a4U,0xab1c5ed5U,
+        0xd807aa98U,0x12835b01U,0x243185beU,0x550c7dc3U,0x72be5d74U,0x80deb1feU,0x9bdc06a7U,0xc19bf174U,
+        0xe49b69c1U,0xefbe4786U,0x0fc19dc6U,0x240ca1ccU,0x2de92c6fU,0x4a7484aaU,0x5cb0a9dcU,0x76f988daU,
+        0x983e5152U,0xa831c66dU,0xb00327c8U,0xbf597fc7U,0xc6e00bf3U,0xd5a79147U,0x06ca6351U,0x14292967U,
+        0x27b70a85U,0x2e1b2138U,0x4d2c6dfcU,0x53380d13U,0x650a7354U,0x766a0abbU,0x81c2c92eU,0x92722c85U,
+        0xa2bfe8a1U,0xa81a664bU,0xc24b8b70U,0xc76c51a3U,0xd192e819U,0xd6990624U,0xf40e3585U,0x106aa070U,
+        0x19a4c116U,0x1e376c08U,0x2748774cU,0x34b0bcb5U,0x391c0cb3U,0x4ed8aa4aU,0x5b9cca4fU,0x682e6ff3U,
+        0x748f82eeU,0x78a5636fU,0x84c87814U,0x8cc70208U,0x90befffaU,0xa4506cebU,0xbef9a3f7U,0xc67178f2U
+    };
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)block[i*4] << 24) | ((uint32_t)block[i*4+1] << 16) |
+               ((uint32_t)block[i*4+2] << 8) | (uint32_t)block[i*4+3];
+    }
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = rotr32(w[i-15], 7) ^ rotr32(w[i-15], 18) ^ (w[i-15] >> 3);
+        uint32_t s1 = rotr32(w[i-2], 17) ^ rotr32(w[i-2], 19) ^ (w[i-2] >> 10);
+        w[i] = w[i-16] + s0 + w[i-7] + s1;
+    }
+    uint32_t a=state[0], b=state[1], c=state[2], d=state[3];
+    uint32_t e=state[4], f=state[5], g=state[6], h=state[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t temp1 = h + S1 + ch + K[i] + w[i];
+        uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t temp2 = S0 + maj;
+        h = g; g = f; f = e; e = d + temp1;
+        d = c; c = b; b = a; a = temp1 + temp2;
+    }
+    state[0]+=a; state[1]+=b; state[2]+=c; state[3]+=d;
+    state[4]+=e; state[5]+=f; state[6]+=g; state[7]+=h;
+}
+
+static void sha256_hash(const uint8_t *data, uint64_t len, uint8_t out[32]) {
+    uint32_t state[8] = {
+        0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
+        0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U
+    };
+    uint64_t off = 0;
+    while (off + 64 <= len) {
+        sha256_block(state, data + off);
+        off += 64;
+    }
+    uint8_t tail[128];
+    for (int i = 0; i < 128; i++) tail[i] = 0;
+    uint64_t rem = len - off;
+    for (uint64_t i = 0; i < rem; i++) tail[i] = data[off + i];
+    tail[rem] = 0x80;
+    uint64_t pad_len = (rem < 56) ? 64 : 128;
+    uint64_t bits = len * 8ULL;
+    for (int i = 0; i < 8; i++) tail[pad_len - 1 - i] = (uint8_t)((bits >> (8 * i)) & 0xffU);
+    sha256_block(state, tail);
+    if (pad_len == 128) sha256_block(state, tail + 64);
+    for (int i = 0; i < 8; i++) {
+        out[i*4+0] = (uint8_t)(state[i] >> 24);
+        out[i*4+1] = (uint8_t)(state[i] >> 16);
+        out[i*4+2] = (uint8_t)(state[i] >> 8);
+        out[i*4+3] = (uint8_t)(state[i]);
+    }
+}
+
+static int send_record(int fd, uint8_t tag, const uint8_t *body, uint32_t body_len) {
+    uint8_t hdr[5];
+    put_u32_le(hdr, 1U + body_len);
+    hdr[4] = tag;
+    if (write_all(fd, hdr, 5) < 0) return -1;
+    if (body_len > 0 && write_all(fd, body, body_len) < 0) return -1;
+    return 0;
+}
+
+static const char *find_env(char **envp, const char *key) {
+    if (!envp) return 0;
+    uint64_t klen = c_strlen(key);
+    for (uint64_t i = 0; envp[i]; i++) {
+        const char *e = envp[i];
+        uint64_t j = 0;
+        while (j < klen && e[j] == key[j]) j++;
+        if (j == klen && e[klen] == '=') return e + klen + 1;
+    }
+    return 0;
+}
+
+static void fmt_hex_byte(char *dst, uint8_t b) {
+    const char hex[] = "0123456789abcdef";
+    dst[0] = hex[(b >> 4) & 0xf];
+    dst[1] = hex[b & 0xf];
+}
+
+long gui_main(long argc, char **argv, char **envp) {
+    (void)argc; (void)argv;
+    const char *sock_path = find_env(envp, "VAAHANA_FENESTRA_SOCK");
+    if (!sock_path || sock_path[0] == '\0') {
+        const char err[] = "missing VAAHANA_FENESTRA_SOCK\n";
+        write_all(2, err, sizeof(err) - 1);
+        return 1;
+    }
+    uint64_t plen = c_strlen(sock_path);
+    if (plen >= 107) {
+        const char err[] = "VAAHANA_FENESTRA_SOCK too long\n";
+        write_all(2, err, sizeof(err) - 1);
+        return 1;
+    }
+
+    int fd = (int)sys3(SYS_socket, AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        const char err[] = "socket(AF_UNIX) failed\n";
+        write_all(2, err, sizeof(err) - 1);
+        return 2;
+    }
+    struct k_sockaddr_un addr;
+    for (uint64_t i = 0; i < sizeof(addr); i++) ((uint8_t *)&addr)[i] = 0;
+    addr.sun_family = AF_UNIX;
+    for (uint64_t i = 0; i < plen; i++) addr.sun_path[i] = sock_path[i];
+    if (sys3(SYS_connect, fd, (long)&addr, (long)(2 + plen + 1)) < 0) {
+        const char err[] = "connect(VAAHANA_FENESTRA_SOCK) failed\n";
+        write_all(2, err, sizeof(err) - 1);
+        sys1(SYS_close, fd);
+        return 3;
+    }
+
+    for (uint32_t y = 0; y < WIN_H; y++) {
+        for (uint32_t x = 0; x < WIN_W; x++) {
+            uint32_t idx = (y * WIN_W + x) * 4U;
+            rgba_buf[idx + 0] = (uint8_t)(x & 0xffU);
+            rgba_buf[idx + 1] = (uint8_t)(y & 0xffU);
+            rgba_buf[idx + 2] = 0x80U;
+            rgba_buf[idx + 3] = 0xffU;
+        }
+    }
+    uint8_t sha[32];
+    sha256_hash(rgba_buf, BLOB_BYTES, sha);
+
+    uint8_t whdr[16];
+    put_u32_le(whdr + 0, 0x46454e31U);
+    put_u32_le(whdr + 4, 1U);
+    put_u64_le(whdr + 8, 1ULL);
+    if (write_all(fd, whdr, 16) < 0) return 4;
+
+    uint8_t begin_body[40];
+    put_u32_le(begin_body + 0, 1U);
+    put_u64_le(begin_body + 4, 1ULL);
+    put_u64_le(begin_body + 12, 0ULL);
+    put_u64_le(begin_body + 20, 1ULL);
+    put_u32_le(begin_body + 28, WIN_W);
+    put_u32_le(begin_body + 32, WIN_H);
+    put_u32_le(begin_body + 36, 0U);
+    if (send_record(fd, 1, begin_body, 40) < 0) return 5;
+
+    if (send_record(fd, 3, rgba_buf, BLOB_BYTES) < 0) return 6;
+
+    uint8_t slot_op[47];
+    put_u16_le(slot_op + 0, 0x0001U);
+    put_u32_le(slot_op + 2, 1U);
+    put_u32_le(slot_op + 6, WIN_W);
+    put_u32_le(slot_op + 10, WIN_H);
+    slot_op[14] = 2U;
+    for (int i = 0; i < 32; i++) slot_op[15 + i] = sha[i];
+    if (send_record(fd, 2, slot_op, 47) < 0) return 7;
+
+    uint8_t node_op[30];
+    put_u16_le(node_op + 0, 0x0011U);
+    put_u32_le(node_op + 2, 1U);
+    put_u32_le(node_op + 6, 0U);
+    put_u32_le(node_op + 10, 0U);
+    put_u32_le(node_op + 14, 0U);
+    put_u32_le(node_op + 18, WIN_W);
+    put_u32_le(node_op + 22, WIN_H);
+    put_u32_le(node_op + 26, 1U);
+    if (send_record(fd, 2, node_op, 30) < 0) return 8;
+
+    uint8_t end_body[8];
+    put_u64_le(end_body, 1ULL);
+    if (send_record(fd, 4, end_body, 8) < 0) return 9;
+
+    int got_ack = 0;
+    int got_key = 0;
+    uint16_t key_usage = 0;
+    uint8_t key_mods = 0;
+    uint8_t rbuf[512];
+
+    while (!(got_ack && got_key)) {
+        uint8_t rhdr[5];
+        if (read_exact(fd, rhdr, 5) < 0) {
+            const char err[] = "EOF waiting for FEN1 ACK/INPUT\n";
+            write_all(2, err, sizeof(err) - 1);
+            sys1(SYS_close, fd);
+            return 10;
+        }
+        uint32_t rlen = get_u32_le(rhdr);
+        uint8_t rtag = rhdr[4];
+        if (rlen == 0) { sys1(SYS_close, fd); return 11; }
+        uint32_t blen = rlen - 1U;
+        if (blen <= sizeof(rbuf)) {
+            if (blen > 0 && read_exact(fd, rbuf, blen) < 0) { sys1(SYS_close, fd); return 12; }
+        } else {
+            uint32_t rem = blen;
+            while (rem > 0) {
+                uint32_t chunk = rem > sizeof(rbuf) ? (uint32_t)sizeof(rbuf) : rem;
+                if (read_exact(fd, rbuf, chunk) < 0) { sys1(SYS_close, fd); return 12; }
+                rem -= chunk;
+            }
+            continue;
+        }
+
+        if (rtag == 0x81U && blen == 21U && rbuf[0] == 1U) {
+            if (!got_ack) {
+                got_ack = 1;
+                const char ack_msg[] = "FEN1_ACK_OK\n";
+                write_all(1, ack_msg, sizeof(ack_msg) - 1);
+            }
+        } else if (rtag == 0x82U && blen == 9U && rbuf[0] == 1U) {
+            uint16_t usage = get_u16_le(rbuf + 5);
+            uint8_t pressed = rbuf[7];
+            uint8_t mods = rbuf[8];
+            if (pressed == 1U) {
+                got_key = 1;
+                key_usage = usage;
+                key_mods = mods;
+            }
+        }
+    }
+
+    uint8_t close_body[4];
+    put_u32_le(close_body, 1U);
+    send_record(fd, 8, close_body, 4);
+    sys1(SYS_close, fd);
+
+    char out[128];
+    const char p1[] = "LINUX_X64_GUI_OK usage=0x";
+    const char p2[] = " mods=0x";
+    uint64_t pos = 0;
+    for (uint64_t i = 0; i < sizeof(p1) - 1; i++) out[pos++] = p1[i];
+    fmt_hex_byte(out + pos, (uint8_t)(key_usage >> 8)); pos += 2;
+    fmt_hex_byte(out + pos, (uint8_t)(key_usage & 0xffU)); pos += 2;
+    for (uint64_t i = 0; i < sizeof(p2) - 1; i++) out[pos++] = p2[i];
+    fmt_hex_byte(out + pos, key_mods); pos += 2;
+    out[pos++] = '\n';
+    write_all(1, out, pos);
+    return 0;
+}
+
+__attribute__((naked)) void _start(void) {
+    __asm__ volatile(
+        "xor %rbp, %rbp\n\t"
+        "mov (%rsp), %rdi\n\t"
+        "lea 8(%rsp), %rsi\n\t"
+        "lea 16(%rsp, %rdi, 8), %rdx\n\t"
+        "and $-16, %rsp\n\t"
+        "call gui_main\n\t"
+        "mov %rax, %rdi\n\t"
+        "mov $231, %rax\n\t"
+        "syscall\n\t"
+    );
+}
+C
+
+X64_CLI_ELF="$X64_DIR/linux-x64-cli.elf"
+X64_GUI_ELF="$X64_DIR/linux-x64-gui.elf"
+X64_CLI_TAR="$X64_DIR/linux-x64-cli-rootfs.tar"
+X64_GUI_TAR="$X64_DIR/linux-x64-gui-rootfs.tar"
+
+"$LLVM_CLANG" --target=x86_64-unknown-linux-gnu -nostdlib -ffreestanding -fno-builtin \
+    -static -fuse-ld=lld -Wl,-Ttext=0x400000 -O2 -Wall -Wextra \
+    "$X64_DIR/linux-x64-cli.c" -o "$X64_CLI_ELF" \
+    || gate_abort "compile linux-x64-cli.elf failed"
+"$LLVM_CLANG" --target=x86_64-unknown-linux-gnu -nostdlib -ffreestanding -fno-builtin \
+    -static -fuse-ld=lld -Wl,-Ttext=0x400000 -O2 -Wall -Wextra \
+    "$X64_DIR/linux-x64-gui.c" -o "$X64_GUI_ELF" \
+    || gate_abort "compile linux-x64-gui.elf failed"
+
+for elf in "$X64_CLI_ELF" "$X64_GUI_ELF"; do
+    "$LLVM_READELF" -h "$elf" | grep -q 'Advanced Micro Devices X86-64' \
+        || gate_abort "$elf is not x86_64 ELF"
+    if "$LLVM_READELF" -l "$elf" | grep -q 'INTERP'; then
+        gate_abort "$elf unexpectedly has PT_INTERP"
+    fi
+done
+
+python3 - "$X64_CLI_ELF" "$X64_CLI_TAR" "guest/bin/linux-x64-cli.elf" \
+           "$X64_GUI_ELF" "$X64_GUI_TAR" "guest/bin/linux-x64-gui.elf" <<'TARPY' \
+    || gate_abort "create USTAR rootfs.tar images failed"
+import sys, tarfile
+
+for src, tar_out, arc in (
+    (sys.argv[1], sys.argv[2], sys.argv[3]),
+    (sys.argv[4], sys.argv[5], sys.argv[6]),
+):
+    with tarfile.open(tar_out, "w", format=tarfile.USTAR_FORMAT) as tf:
+        for d in ("guest", "guest/bin"):
+            di = tarfile.TarInfo(d)
+            di.type = tarfile.DIRTYPE
+            di.mode = 0o755
+            di.uid = 0
+            di.gid = 0
+            di.uname = "root"
+            di.gname = "wheel"
+            tf.addfile(di)
+        ti = tf.gettarinfo(src, arcname=arc)
+        ti.mode = 0o755
+        ti.uid = 0
+        ti.gid = 0
+        ti.uname = "root"
+        ti.gname = "wheel"
+        with open(src, "rb") as f:
+            tf.addfile(ti, f)
+TARPY
+
 (cd "$PROBE_DIR" && cargo build --offline --release --target "$RUST_TARGET") \
     || gate_abort "cross-build peregrinus-vm-probe ($RUST_TARGET) failed"
 PROBE_BIN="$PROBE_DIR/target/$RUST_TARGET/release/peregrinus-vm-probe"
 
-for f in "$LIB_BIN" "$LAUNCH_BIN" "$PACK_BIN" "$MOCK_GUEST_BIN" "$OPIFEX_BIN" "$TABULAD_BIN" "$FRESCOD_BIN" "$PROBE_BIN"; do
+for f in "$LIB_BIN" "$LAUNCH_BIN" "$PACK_BIN" "$MOCK_GUEST_BIN" "$OPIFEX_BIN" "$TABULAD_BIN" "$FRESCOD_BIN" "$PROBE_BIN" "$X64_CLI_TAR" "$X64_GUI_TAR"; do
     [ -f "$f" ] || gate_abort "missing cross-built artifact: $f"
 done
-ok "prerequisites and cross-builds ($RUST_TARGET)"
+ok "prerequisites, cross-builds (--features vaahana-engine), and x86_64 static ELFs ($RUST_TARGET)"
 
 # Check 2: Host ELF contract
 LIB_SIZE=$(wc -c < "$LIB_BIN" | tr -d ' ')
@@ -599,9 +1209,12 @@ LIB_SIZE=$(wc -c < "$LIB_BIN" | tr -d ' ')
 if "$LLVM_READELF" -l "$LIB_BIN" | grep -q 'INTERP'; then
     gate_abort "libperegrinus.so.1 unexpectedly has PT_INTERP"
 fi
+if strings -n 4 "$LIB_BIN" | grep -qiE 'LiberationSans|LiberationMono|LiberationSerif|Open Font License|hidapi'; then
+    gate_abort "libperegrinus.so.1 contains disallowed OFL/Liberation/hidapi marker"
+fi
 "$LLVM_READELF" -d "$LAUNCH_BIN" | grep -q 'NEEDED.*\[libperegrinus\.so\.1\]' \
     || gate_abort "launch missing DT_NEEDED libperegrinus.so.1"
-ok "host ELF contract (libperegrinus.so.1=${LIB_SIZE}B < 32MiB, DT_SONAME=libperegrinus.so.1, launch DT_NEEDED)"
+ok "host ELF contract (libperegrinus.so.1=${LIB_SIZE}B < 32MiB, DT_SONAME=libperegrinus.so.1, zero OFL/hidapi, launch DT_NEEDED)"
 
 # Resolve jail-sysfil app profile parameters on host
 PARAMS_FILE="$WORK_DIR/resolved-params.sh"
@@ -626,7 +1239,8 @@ trap cleanup_disposable EXIT INT TERM
 py_rc=0
 python3 - "$ROOT" "$VAAHANA_BIN" "$VAAHANA_UEFI" "$BASE_RAW" "$ATRIUM_KERNEL" "$ATRIUM_NULLFS_KO" "$VAAHANA_LOCK" \
     "$LLVM_STRIP" "$EVIDENCE_DIR" "$RESULTS_FILE" "$VM_DIR" "$RUN_RAW_NAME" "$STAGE_TAR" \
-    "$LIB_BIN" "$LAUNCH_BIN" "$PACK_BIN" "$MOCK_GUEST_BIN" "$OPIFEX_BIN" "$TABULAD_BIN" "$FRESCOD_BIN" "$PROBE_BIN" "$PARAMS_FILE" <<'PY' || py_rc=$?
+    "$LIB_BIN" "$LAUNCH_BIN" "$PACK_BIN" "$MOCK_GUEST_BIN" "$OPIFEX_BIN" "$TABULAD_BIN" "$FRESCOD_BIN" "$PROBE_BIN" "$PARAMS_FILE" \
+    "$X64_CLI_TAR" "$X64_GUI_TAR" <<'PY' || py_rc=$?
 import fcntl
 import os
 import re
@@ -640,7 +1254,8 @@ import time
 
 (ROOT, VAAHANA, UEFI, BASE_RAW, ATRIUM_KERNEL, ATRIUM_NULLFS_KO, LOCK_PATH,
  LLVM_STRIP, EVIDENCE_DIR, RESULTS_FILE, VM_DIR, RUN_RAW_NAME, STAGE_TAR,
- LIB_BIN, LAUNCH_BIN, PACK_BIN, MOCK_GUEST_BIN, OPIFEX_BIN, TABULAD_BIN, FRESCOD_BIN, PROBE_BIN, PARAMS_FILE) = sys.argv[1:23]
+ LIB_BIN, LAUNCH_BIN, PACK_BIN, MOCK_GUEST_BIN, OPIFEX_BIN, TABULAD_BIN, FRESCOD_BIN, PROBE_BIN, PARAMS_FILE,
+ X64_CLI_TAR, X64_GUI_TAR) = sys.argv[1:25]
 
 RUN_RAW = os.path.join(VM_DIR, RUN_RAW_NAME)
 SERIAL_LOG = os.path.join(EVIDENCE_DIR, "vaahana-peregrinus-serial.log")
@@ -710,6 +1325,8 @@ with tempfile.TemporaryDirectory(prefix="pg-stage-") as td:
             ("frescod", FRESCOD_BIN, True),
             ("peregrinus-vm-probe", PROBE_BIN, True),
             ("resolved-params.sh", PARAMS_FILE, False),
+            ("linux-x64-cli-rootfs.tar", X64_CLI_TAR, False),
+            ("linux-x64-gui-rootfs.tar", X64_GUI_TAR, False),
             ("atrium-kernel/kernel", ATRIUM_KERNEL, False),
             ("atrium-kernel/nullfs.ko", ATRIUM_NULLFS_KO, False),
         ):
@@ -985,6 +1602,135 @@ try:
                 "gui_tabula_clipboard_token_gating",
             ):
                 rows.append((name, 1, "skipped because frescod/tabulad did not start"))
+
+        # Check 12 (Track B): Opifex target="linux-x86_64" + guest/rootfs.tar .insula pack/verify/unarchive.
+        tb_pack_out = send_cmd(
+            proc, reader,
+            "rm -rf /var/tmp/pg-pack-b && mkdir -p /var/tmp/pg-pack-b && cd /var/tmp/pg-pack-b && "
+            "cp /var/tmp/pg-pack/plat.pem plat.pem && "
+            "/var/tmp/pg-stage/peregrinus-pack app --id org.example.linuxcli --name \"Linux x64 CLI\" "
+            "--launch /var/tmp/pg-stage/launch --target linux-x86_64 --mode cli "
+            "--entrypoint guest/bin/linux-x64-cli.elf --guest-image guest/rootfs.tar "
+            "--guest /var/tmp/pg-stage/linux-x64-cli-rootfs.tar --out linux-cli-app "
+            "--archive linux-cli-app.insula --sign plat.pem && "
+            "/var/tmp/pg-stage/opifex unarchive linux-cli-app.insula linux-cli-unpacked && "
+            "grep -q 'target = \"linux-x86_64\"' linux-cli-unpacked/peregrinus.toml && "
+            "grep -q 'guest_image = \"guest/rootfs.tar\"' linux-cli-unpacked/peregrinus.toml && "
+            "grep -q 'id = \"org.atrium.runtime.peregrinus\"' linux-cli-unpacked/atrium.toml && "
+            "test -f linux-cli-unpacked/guest/rootfs.tar && "
+            "/var/tmp/pg-stage/peregrinus-pack app --id org.example.linuxgui --name \"Linux x64 GUI\" "
+            "--launch /var/tmp/pg-stage/launch --target linux-x86_64 --mode gui "
+            "--entrypoint guest/bin/linux-x64-gui.elf --guest-image guest/rootfs.tar "
+            "--guest /var/tmp/pg-stage/linux-x64-gui-rootfs.tar --out linux-gui-app "
+            "--archive linux-gui-app.insula --sign plat.pem && "
+            "/var/tmp/pg-stage/opifex unarchive linux-gui-app.insula linux-gui-unpacked && "
+            "grep -q 'target = \"linux-x86_64\"' linux-gui-unpacked/peregrinus.toml && "
+            "grep -q 'guest_image = \"guest/rootfs.tar\"' linux-gui-unpacked/peregrinus.toml && "
+            "grep -q 'graphics = \"fresco\"' linux-gui-unpacked/atrium.toml && "
+            "test -f linux-gui-unpacked/guest/rootfs.tar && "
+            "echo TRACK_B_PACK_OK",
+            "PACKB", 120,
+        )
+        with open(os.path.join(EVIDENCE_DIR, "guest-trackb-pack.log"), "w") as f:
+            f.write(tb_pack_out)
+        tb_packed = "TRACK_B_PACK_OK" in tb_pack_out
+        if tb_packed:
+            rows.append(("track_b_opifex_linux_rootfs_pack_and_verify", 0, "linux-x86_64 CLI + GUI .insula bundles (guest/rootfs.tar) packed & unarchived cleanly"))
+        else:
+            rows.append(("track_b_opifex_linux_rootfs_pack_and_verify", 1, tb_pack_out.strip().replace("\r", "").replace("\n", " | ")[-260:]))
+
+        # Check 13 (Track B): linux-x64-cli.elf (guest/rootfs.tar) through launch -> libperegrinus.so.1 -> Vaahana JIT under sysfil.mode=2.
+        if sysfil_ready and tb_packed:
+            tb_cli_cmd = (
+                "J=/var/tmp/pg-jail-linux-cli; "
+                "jail -r pg_linux_cli >/dev/null 2>&1 || true; "
+                "umount $J/libexec $J/lib $J/usr/lib >/dev/null 2>&1 || true; "
+                "rm -rf $J && mkdir -p $J/bin $J/libexec $J/lib $J/usr/lib $J/overlay && "
+                "mount_nullfs -o ro /libexec $J/libexec && "
+                "mount_nullfs -o ro /lib $J/lib && "
+                "mount_nullfs -o ro /usr/lib $J/usr/lib && "
+                "cp -R /var/tmp/pg-pack-b/linux-cli-unpacked/* $J/ && "
+                "chmod 755 $J/bin/launch && "
+                ". /var/tmp/pg-stage/resolved-params.sh && "
+                "jail -c name=pg_linux_cli path=$J persist $PARAMS_app >/dev/null && "
+                "SMODE=$(jls -j pg_linux_cli -h sysfil.mode | tail -1) && "
+                "OUT=$(HOME=/overlay jexec pg_linux_cli /bin/launch overlay/linux-cli-probe.txt 2>$J/overlay/cli.err); LRC=$?; "
+                "DEN=$(jls -j pg_linux_cli -h sysfil.denied | tail -1) && "
+                "WRITE=$(cat $J/overlay/linux-cli-probe.txt 2>&1 || true) && "
+                "ERR=$(cat $J/overlay/cli.err 2>&1 | tr '\\n' ' ' || true) && "
+                "jail -r pg_linux_cli >/dev/null 2>&1 || true; "
+                "umount $J/usr/lib $J/lib $J/libexec >/dev/null 2>&1 || true; "
+                "echo \"TB_CLI mode=$SMODE lrc=$LRC den=$DEN out=$OUT write=$WRITE err=$ERR\""
+            )
+            tb_cli_out = send_cmd(proc, reader, tb_cli_cmd, "TBCLI", 180)
+            with open(os.path.join(EVIDENCE_DIR, "guest-trackb-cli.log"), "w") as f:
+                f.write(tb_cli_out)
+            m_tb_cli = re.search(
+                r"TB_CLI mode=(\d+) lrc=(\d+) den=(\d+) out=([^\r\n]*) write=([^\r\n]*) err=([^\r\n]*)",
+                tb_cli_out,
+            )
+            if (m_tb_cli and m_tb_cli.group(1) == "2" and m_tb_cli.group(2) == "42"
+                    and m_tb_cli.group(3) == "0"
+                    and "LINUX_X64_CLI_OK 1222" in m_tb_cli.group(4)
+                    and "LINUX_X64_CLI_OK 1222" in m_tb_cli.group(5)):
+                rows.append(("track_b_linux_x64_cli_vaahana_jit", 0, "linux-x64-cli.elf (guest/rootfs.tar) Vaahana JIT exit=42, sysfil.denied=0, LINUX_X64_CLI_OK 1222 + overlay write"))
+            else:
+                rows.append(("track_b_linux_x64_cli_vaahana_jit", 1, tb_cli_out.strip().replace("\r", "").replace("\n", " | ")[-280:]))
+        else:
+            rows.append(("track_b_linux_x64_cli_vaahana_jit", 1, "skipped because sysfil kernel or Track B pack unavailable"))
+
+        # Check 14 (Track B): linux-x64-gui.elf (guest/rootfs.tar) through launch -> libperegrinus.so.1 -> Vaahana JIT + FEN1 + real frescod HID.
+        if sysfil_ready and daemons_up and tb_packed:
+            tb_gui_cmd = (
+                "J=/var/tmp/pg-jail-linux-gui; "
+                "jail -r pg_linux_gui >/dev/null 2>&1 || true; "
+                "umount $J/atrium/sockets/fresco $J/usr/lib $J/lib $J/libexec >/dev/null 2>&1 || true; "
+                "rm -rf $J && mkdir -p $J/bin $J/libexec $J/lib $J/usr/lib $J/atrium/sockets/fresco $J/overlay $J/out && "
+                "mount_nullfs -o ro /libexec $J/libexec && "
+                "mount_nullfs -o ro /lib $J/lib && "
+                "mount_nullfs -o ro /usr/lib $J/usr/lib && "
+                "mount_nullfs -o ro /atrium/sockets/fresco $J/atrium/sockets/fresco && "
+                "cp -R /var/tmp/pg-pack-b/linux-gui-unpacked/* $J/ && "
+                "chmod 755 $J/bin/launch && "
+                ". /var/tmp/pg-stage/resolved-params.sh && "
+                "jail -c name=pg_linux_gui path=$J persist $PARAMS_app >/dev/null && "
+                "SMODE=$(jls -j pg_linux_gui -h sysfil.mode | tail -1) && "
+                "HOME=/overlay jexec pg_linux_gui /bin/launch >$J/out/gui.stdout 2>$J/out/gui.stderr & "
+                "LPID=$!; "
+                "i=0; while [ $i -lt 150 ]; do "
+                "if grep -q 'FEN1_ACK_OK' $J/out/gui.stdout 2>/dev/null; then break; fi; "
+                "if ! kill -0 $LPID 2>/dev/null; then break; fi; "
+                "sleep 0.2; i=$((i+1)); "
+                "done; "
+                "if grep -q 'FEN1_ACK_OK' $J/out/gui.stdout 2>/dev/null; then "
+                "/var/tmp/pg-stage/peregrinus-vm-probe inject /var/tmp/pg-gui/inject.sock || true; "
+                "fi; "
+                "w=0; while [ $w -lt 100 ] && kill -0 $LPID 2>/dev/null; do sleep 0.2; w=$((w+1)); done; "
+                "if kill -0 $LPID 2>/dev/null; then kill -TERM $LPID 2>/dev/null || true; sleep 0.5; kill -KILL $LPID 2>/dev/null || true; fi; "
+                "wait $LPID; GRC=$?; "
+                "DEN=$(jls -j pg_linux_gui -h sysfil.denied | tail -1) && "
+                "jail -r pg_linux_gui >/dev/null 2>&1 || true; "
+                "umount $J/atrium/sockets/fresco $J/usr/lib $J/lib $J/libexec >/dev/null 2>&1 || true; "
+                "OUT=$(tr '\\n' ' ' < $J/out/gui.stdout 2>/dev/null || true); "
+                "ERR=$(tail -20 $J/out/gui.stderr 2>/dev/null | tr '\\n' ' ' || true); "
+                "echo \"TB_GUI mode=$SMODE grc=$GRC den=$DEN out=$OUT err=$ERR\""
+            )
+            tb_gui_out = send_cmd(proc, reader, tb_gui_cmd, "TBGUI", 180)
+            with open(os.path.join(EVIDENCE_DIR, "guest-trackb-gui.log"), "w") as f:
+                f.write(tb_gui_out)
+            m_tb_gui = re.search(
+                r"TB_GUI mode=(\d+) grc=(\d+) den=(\d+) out=([^\r\n]*) err=([^\r\n]*)",
+                tb_gui_out,
+            )
+            if (m_tb_gui and m_tb_gui.group(1) == "2" and m_tb_gui.group(2) == "0"
+                    and m_tb_gui.group(3) == "0"
+                    and "FEN1_ACK_OK" in m_tb_gui.group(4)
+                    and "LINUX_X64_GUI_OK usage=0x0004 mods=0x02" in m_tb_gui.group(4)):
+                rows.append(("track_b_linux_x64_gui_fresco_hid_roundtrip", 0, "linux-x64-gui.elf (guest/rootfs.tar) Vaahana JIT + FEN1 ACK + live frescod HID (usage=0x0004 mods=0x02), sysfil.denied=0, exit=0"))
+            else:
+                rows.append(("track_b_linux_x64_gui_fresco_hid_roundtrip", 1, tb_gui_out.strip().replace("\r", "").replace("\n", " | ")[-280:]))
+        else:
+            rows.append(("track_b_linux_x64_gui_fresco_hid_roundtrip", 1, "skipped because sysfil/daemons/pack unavailable"))
 
         # Capture daemon logs & check non-interference before shutdown.
         ni_out = send_cmd(

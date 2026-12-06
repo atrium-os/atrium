@@ -198,3 +198,125 @@ fn pack_app_creates_least_privilege_bundle_for_gui_and_cli() {
         assert!(res.is_err(), "must reject app_name {bad_name:?}");
     }
 }
+
+#[test]
+fn pack_linux_rootfs_tar_bundle_and_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake_launch = dir.path().join("launch-stub");
+    fs::write(&fake_launch, minimal_aarch64_cdylib("launch")).unwrap();
+
+    // Create a minimal guest/rootfs.tar file on disk (content is opaque tar bytes to Opifex).
+    let src_tar = dir.path().join("my-rootfs.tar");
+    let mut tar_bytes = vec![0u8; 1024];
+    tar_bytes[..8].copy_from_slice(b"ustar-ex");
+    fs::write(&src_tar, &tar_bytes).unwrap();
+
+    // 1. Library API: target = linux-x86_64, guest_image = guest/rootfs.tar, entrypoint = bin/app.elf
+    let out_lib = dir.path().join("linux-lib-bundle");
+    let archive = dir.path().join("linux-lib.insula");
+    let m = pack_app(&AppPackSpec {
+        app_id: "org.example.linux-cli".into(),
+        app_name: "Linux CLI".into(),
+        app_version: "0.1.0".into(),
+        target: Target::LinuxX86_64,
+        mode: Mode::Cli,
+        entrypoint: "bin/app.elf".into(),
+        launch_bin: fake_launch.clone(),
+        guest_source: Some(src_tar.clone()),
+        guest_image: Some("guest/rootfs.tar".into()),
+        runtime_abi: DEFAULT_RUNTIME_ABI.into(),
+        out_dir: out_lib.clone(),
+        archive_out: Some(archive.clone()),
+        signing_key_pem: None,
+    })
+    .unwrap();
+    assert!(m.capabilities.graphics.is_none());
+    assert!(out_lib.join("guest/rootfs.tar").is_file());
+    assert!(!out_lib.join("bin/app.elf").exists());
+    assert_eq!(fs::read(out_lib.join("guest/rootfs.tar")).unwrap(), tar_bytes);
+    assert!(archive.is_file());
+
+    let p_toml = fs::read_to_string(out_lib.join("peregrinus.toml")).unwrap();
+    let parsed_p = PeregrinusManifest::parse(&p_toml).unwrap();
+    assert_eq!(parsed_p.target, Target::LinuxX86_64);
+    assert_eq!(parsed_p.mode, Mode::Cli);
+    assert_eq!(parsed_p.entrypoint, "bin/app.elf");
+    assert_eq!(parsed_p.guest_image.as_deref(), Some("guest/rootfs.tar"));
+
+    // 2. CLI invocation for linux-x86_64 GUI bundle with guest/rootfs.tar.
+    let out_cli = dir.path().join("linux-gui-bundle");
+    let cli_archive = dir.path().join("linux-gui.insula");
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_peregrinus-pack"))
+        .args([
+            "app",
+            "--id",
+            "org.example.linux-gui",
+            "--name",
+            "Linux GUI",
+            "--target",
+            "linux-x86_64",
+            "--mode",
+            "gui",
+            "--entrypoint",
+            "usr/bin/gui.elf",
+            "--launch",
+            fake_launch.to_str().unwrap(),
+            "--guest",
+            src_tar.to_str().unwrap(),
+            "--guest-image",
+            "guest/rootfs.tar",
+            "--out",
+            out_cli.to_str().unwrap(),
+            "--archive",
+            cli_archive.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(out_cli.join("guest/rootfs.tar").is_file());
+    assert!(cli_archive.is_file());
+    let parsed_gui =
+        PeregrinusManifest::parse(&fs::read_to_string(out_cli.join("peregrinus.toml")).unwrap())
+            .unwrap();
+    assert_eq!(parsed_gui.target, Target::LinuxX86_64);
+    assert_eq!(parsed_gui.mode, Mode::Gui);
+    assert_eq!(parsed_gui.entrypoint, "usr/bin/gui.elf");
+    assert_eq!(parsed_gui.guest_image.as_deref(), Some("guest/rootfs.tar"));
+
+    // 3. Reject entrypoint outside guest/ when guest_image is None.
+    let bad_entry = pack_app(&AppPackSpec {
+        app_id: "org.example.bad-entry".into(),
+        app_name: "Bad Entry".into(),
+        app_version: "0.1.0".into(),
+        target: Target::LinuxX86_64,
+        mode: Mode::Cli,
+        entrypoint: "bin/app.elf".into(),
+        launch_bin: fake_launch.clone(),
+        guest_source: None,
+        guest_image: None,
+        runtime_abi: DEFAULT_RUNTIME_ABI.into(),
+        out_dir: dir.path().join("bad-entry"),
+        archive_out: None,
+        signing_key_pem: None,
+    });
+    assert!(bad_entry.is_err());
+
+    // 4. Reject guest_image outside guest/.
+    let bad_img = pack_app(&AppPackSpec {
+        app_id: "org.example.bad-img".into(),
+        app_name: "Bad Img".into(),
+        app_version: "0.1.0".into(),
+        target: Target::LinuxX86_64,
+        mode: Mode::Cli,
+        entrypoint: "bin/app.elf".into(),
+        launch_bin: fake_launch,
+        guest_source: Some(src_tar),
+        guest_image: Some("rootfs.tar".into()),
+        runtime_abi: DEFAULT_RUNTIME_ABI.into(),
+        out_dir: dir.path().join("bad-img"),
+        archive_out: None,
+        signing_key_pem: None,
+    });
+    assert!(bad_img.is_err());
+}
+
