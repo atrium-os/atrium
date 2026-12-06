@@ -355,6 +355,7 @@ if [ -z "$LOADER_PATH" ]; then
             "/boot/loader.efi"
     else
         set -- \
+            "/tmp/atrium-p5b-obj/Users/girivs/src/bsd/freebsd-src/usr/src/amd64.amd64/stand/efi/loader_lua/loader_lua.efi" \
             "$HOME/atrium-vm/klp-obj-amd64/Users/girivs/src/bsd/freebsd-src/usr/src/amd64.amd64/stand/efi/loader_lua/loader_lua.efi" \
             "$SYSROOT_DEFAULT/boot/loader_lua.efi" \
             "$SYSROOT_DEFAULT/boot/loader.efi" \
@@ -689,12 +690,17 @@ stage_kmod() {
     done
     return 0
 }
+if [ "$ARCH" = "arm64" ]; then
+    KLP_OBJ_DIR="$HOME/atrium-vm/klp-obj"
+else
+    KLP_OBJ_DIR="$HOME/atrium-vm/klp-obj-amd64"
+fi
 stage_kmod "tessera_fs.ko" \
-    "$HOME/atrium-vm/klp-obj/Users/girivs/src/bsd/freebsd-src/usr/src/${ARCH}.${RUST_TARGET%%-*}/sys/ATRIUM-NODEBUG/modules$ROOT/atrium-tessera/kmod/tessera_fs.ko" \
+    "$KLP_OBJ_DIR/Users/girivs/src/bsd/freebsd-src/usr/src/${ARCH}.${RUST_TARGET%%-*}/sys/ATRIUM-NODEBUG/modules$ROOT/atrium-tessera/kmod/tessera_fs.ko" \
     "$ROOT/atrium-tessera/kmod/out/${ARCH}-ATRIUM-NODEBUG/tessera_fs.ko" \
     "$ROOT/atrium-tessera/kmod/tessera_fs.ko"
 stage_kmod "atrium_ksig.ko" \
-    "$HOME/atrium-vm/klp-obj/Users/girivs/src/bsd/freebsd-src/usr/src/${ARCH}.${RUST_TARGET%%-*}/sys/ATRIUM-NODEBUG/modules$ROOT/atrium-ksig/kmod/atrium_ksig.ko" \
+    "$KLP_OBJ_DIR/Users/girivs/src/bsd/freebsd-src/usr/src/${ARCH}.${RUST_TARGET%%-*}/sys/ATRIUM-NODEBUG/modules$ROOT/atrium-ksig/kmod/atrium_ksig.ko" \
     "$ROOT/atrium-ksig/kmod/atrium_ksig.ko"
 
 # ── 7. Stage verifiable base OS payload + MANIFEST.sha256 ──
