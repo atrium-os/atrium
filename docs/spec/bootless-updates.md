@@ -480,7 +480,7 @@ Full upstream FreeBSD updates that change kernel/userland interfaces or DWARF-gu
    - **`rollback-ab`:** Restores both `kernel="kernel.<fallback>"` and that slot's recorded `vfs.root.mountfrom` so kernel and FreeBSD userland roll back together.
 
 4. **Installer Provisioning (`conditor` `InstallPlan::enable_ab_roots`):**
-   - `GuidedErase` + `UefiGpt` with `enable_ab_roots: true` partitions and formats the 5-partition A/B layout (`EfiSystem`, `UfsBoot`, `TesseraRoot`, `TesseraRootB`, `TesseraData`), provisions `/boot/root.toml`, `/boot/loader.conf.d/atrium-ab.conf`, `/efi/freebsd/loader.env`, slot-agnostic `/etc/fstab`, and enables `atrium_root_rw` + `atrium_ab_commit` in `/etc/rc.conf`.
+   - `GuidedErase` + `UefiGpt` defaults `enable_ab_roots` to `true` on disks `>= MIN_AB_ROOTS_DISK_BYTES` (`13 GiB + 2 MiB` + optional ZRAM backing) in `atrium-install` and `atrium-install-tui` while honoring explicit `enable_ab_roots` overrides in `InstallPlan` / `UnattendedPlanFile`. When enabled, `conditord` partitions and formats the 5-partition A/B layout (`EfiSystem`, `UfsBoot`, `TesseraRoot`, `TesseraRootB`, `TesseraData`), provisions `/boot/root.toml`, `/boot/loader.conf.d/atrium-ab.conf`, `/efi/freebsd/loader.env`, slot-agnostic `/etc/fstab`, and enables `atrium_root_rw` + `atrium_ab_commit` in `/etc/rc.conf`.
 
 
 

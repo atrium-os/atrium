@@ -60,7 +60,24 @@ pub const BIOS_UFS_BOOT_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 pub const MIN_ROOT_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 pub const MBR_MAX_DISK_BYTES: u64 = 2 * 1024 * 1024 * 1024 * 1024; // 2 TiB
 pub const GPT_USABLE_OVERHEAD_BYTES: u64 = 2 * 1024 * 1024; // 1 MiB start + 1 MiB backup GPT slack
+/// Minimum disk size for default 5-partition UEFI A/B layout (ESP + /boot + Root A + Root B + /var data + GPT slack).
+pub const MIN_AB_ROOTS_DISK_BYTES: u64 =
+    GPT_USABLE_OVERHEAD_BYTES + MIN_ESP_NEW_BYTES + BIOS_UFS_BOOT_BYTES + MIN_ROOT_BYTES * 3;
 pub const ARM_TTL_SECS: u64 = 60;
+
+/// Returns whether GuidedErase should default to 5-partition A/B roots for this layout and disk size.
+pub const fn default_enable_ab_roots_for_disk(
+    boot_layout: BootLayout,
+    disk_size_bytes: u64,
+    zram_geli_backing_bytes: Option<u64>,
+) -> bool {
+    let backing = match zram_geli_backing_bytes {
+        Some(b) => b,
+        None => 0,
+    };
+    matches!(boot_layout, BootLayout::UefiGpt)
+        && disk_size_bytes >= MIN_AB_ROOTS_DISK_BYTES.saturating_add(backing)
+}
 
 /// Aqueduct `CLASS_INSTALLER = 22` opcodes.
 pub mod op {
@@ -467,8 +484,12 @@ pub struct InstallPlan {
     /// Optional validated payload source directory (defaults to `/atrium/install-payload`).
     pub payload_source: Option<String>,
     /// Provision 5-partition A/B layout (`ESP`, `/boot`, `root-a`, `root-b`, `data` `/var`).
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub enable_ab_roots: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

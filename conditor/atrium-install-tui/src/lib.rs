@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use aqueduct::Connection;
 use conditor_proto::{
-    recv_event_or_response, recv_response, send_request, ArmGrant, BootLayout, CancelResult,
-    DaemonStatus, DiskList, Event, HardwareReport, IncomingFrame, InstallPlan, InstallProgress,
-    InstallState, PartitionStrategy, PlanValidation, Request, Response, UserAccountConfig,
-    WorkPersonaConfig,
+    default_enable_ab_roots_for_disk, recv_event_or_response, recv_response, send_request,
+    ArmGrant, BootLayout, CancelResult, DaemonStatus, DiskList, Event, HardwareReport,
+    IncomingFrame, InstallPlan, InstallProgress, InstallState, PartitionStrategy, PlanValidation,
+    Request, Response, UserAccountConfig, WorkPersonaConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -166,6 +166,9 @@ pub struct UnattendedPlanFile {
     pub confirmation_phrase: String,
     #[serde(default)]
     pub auto_reboot: bool,
+    /// Optional explicit A/B root override; defaults to `true` on UEFI GuidedErase disks >= MIN_AB_ROOTS_DISK_BYTES.
+    #[serde(default)]
+    pub enable_ab_roots: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -258,9 +261,19 @@ pub fn run_unattended<W: Write>(
         spec.full_name.clone()
     };
 
+    let strategy = spec.strategy.into_proto();
+    let enable_ab_roots = spec.enable_ab_roots.unwrap_or_else(|| match &strategy {
+        PartitionStrategy::GuidedErase { boot_layout } => default_enable_ab_roots_for_disk(
+            *boot_layout,
+            target.identity.size_bytes,
+            spec.zram_geli_backing_bytes,
+        ),
+        _ => false,
+    });
+
     let plan = InstallPlan {
         target_disk: target.identity.clone(),
-        strategy: spec.strategy.into_proto(),
+        strategy,
         account: UserAccountConfig {
             username: spec.username,
             full_name,
@@ -274,7 +287,7 @@ pub fn run_unattended<W: Write>(
         enable_gpu_trial: spec.enable_gpu_trial,
         zram_geli_backing_bytes: spec.zram_geli_backing_bytes,
         payload_source: spec.payload_source,
-        enable_ab_roots: false,
+        enable_ab_roots,
     };
 
     let validation = client.validate_plan(plan)?;
@@ -477,7 +490,11 @@ pub fn run_interactive<R: BufRead, W: Write>(
         enable_gpu_trial: true,
         zram_geli_backing_bytes: None,
         payload_source: None,
-        enable_ab_roots: false,
+        enable_ab_roots: default_enable_ab_roots_for_disk(
+            boot_layout,
+            target.identity.size_bytes,
+            None,
+        ),
     };
 
     let validation = client.validate_plan(plan)?;

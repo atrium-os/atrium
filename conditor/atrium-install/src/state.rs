@@ -10,13 +10,13 @@ use atrium_chrome::{
     format_bytes_binary, PartitionKind, PartitionSegment, StepItem, StepRailState, StepState,
 };
 use conditor_proto::{
-    validate_color_token, validate_hostname, validate_keymap, validate_persona_name,
-    validate_timezone, validate_username, BlockReason, BootFbSource, BootLayout, CancelResult,
-    DetectedOs, DiskInfo, DiskList, FirmwareKind, HardwareReport, InstallPlan, InstallProgress,
-    InstallStage, InstallState, MatchedGpuDriver, PartitionStrategy, PlanValidation,
-    PlannedPartition, PlannedPartitionRole, TpmTier, UserAccountConfig, WorkPersonaConfig,
-    ALIGNMENT_BYTES, BIOS_BOOT_PART_BYTES, BIOS_UFS_BOOT_BYTES, GPT_USABLE_OVERHEAD_BYTES,
-    MIN_ESP_NEW_BYTES, MIN_ROOT_BYTES,
+    default_enable_ab_roots_for_disk, validate_color_token, validate_hostname, validate_keymap,
+    validate_persona_name, validate_timezone, validate_username, BlockReason, BootFbSource,
+    BootLayout, CancelResult, DetectedOs, DiskInfo, DiskList, FirmwareKind, HardwareReport,
+    InstallPlan, InstallProgress, InstallStage, InstallState, MatchedGpuDriver, PartitionStrategy,
+    PlanValidation, PlannedPartition, PlannedPartitionRole, TpmTier, UserAccountConfig,
+    WorkPersonaConfig, ALIGNMENT_BYTES, BIOS_BOOT_PART_BYTES, BIOS_UFS_BOOT_BYTES,
+    GPT_USABLE_OVERHEAD_BYTES, MIN_ESP_NEW_BYTES, MIN_ROOT_BYTES,
 };
 use pergola::event::{Event, Key, KeyEventKind};
 use pergola::reactive::Mutable;
@@ -690,6 +690,15 @@ impl WizardState {
             None
         };
 
+        let enable_ab_roots = match &strategy {
+            PartitionStrategy::GuidedErase { boot_layout } => default_enable_ab_roots_for_disk(
+                *boot_layout,
+                disk.identity.size_bytes,
+                zram_geli_backing_bytes,
+            ),
+            _ => false,
+        };
+
         Some(InstallPlan {
             target_disk: disk.identity,
             strategy,
@@ -706,7 +715,7 @@ impl WizardState {
             enable_gpu_trial: self.enable_gpu_trial.get(),
             zram_geli_backing_bytes,
             payload_source: None,
-            enable_ab_roots: false,
+            enable_ab_roots,
         })
     }
 

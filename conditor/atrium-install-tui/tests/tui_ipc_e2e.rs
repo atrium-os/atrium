@@ -8,7 +8,7 @@ use std::time::Duration;
 use atrium_install_tui::{run_interactive, run_unattended, InstallerClient, UnattendedPlanFile};
 use conditor_proto::InstallState;
 use conditord::disks::MockDiskProbe;
-use conditord::install::MockSystemOps;
+use conditord::install::{MockSystemOps, RecordedOp};
 use conditord::probe::MockHardwareProbe;
 use conditord::server::{bind_listener, serve_forever, DaemonContext, ServerConfig};
 
@@ -115,6 +115,25 @@ fn tui_cli_binary_probes_lists_and_runs_unattended_against_live_conditord() {
     let inst_stdout = String::from_utf8(inst_out.stdout).unwrap();
     assert!(inst_stdout.contains("Atrium OS installation completed successfully"));
     assert!(ops.touched_esp_or_nvram());
+    let ab_conf = ops
+        .written_file("atrium-ab.conf")
+        .expect("default UEFI GuidedErase on 64GiB disk should write atrium-ab.conf");
+    assert!(ab_conf.contains("kernel=\"kernel.A\"\n"), "ab_conf={ab_conf}");
+    assert!(
+        ab_conf.contains("vfs.root.mountfrom=\"tessera:/dev/gpt/atrium-root-a-"),
+        "ab_conf={ab_conf}"
+    );
+    assert!(
+        ab_conf.contains("vfs.root.mountfrom.options=\"rw\"\n"),
+        "ab_conf={ab_conf}"
+    );
+    let rec = ops.recorded_ops();
+    assert!(rec.iter().any(
+        |op| matches!(op, RecordedOp::Cmd(p, a) if p.contains("tessera-fsck") && a == &vec!["/dev/nda0p3".to_string()])
+    ));
+    assert!(rec.iter().any(
+        |op| matches!(op, RecordedOp::Cmd(p, a) if p.contains("tessera-fsck") && a == &vec!["/dev/nda0p5".to_string()])
+    ));
 
     // 4. --status confirms Completed state
     let st_out = Command::new(bin)

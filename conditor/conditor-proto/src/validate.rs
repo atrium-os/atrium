@@ -1151,8 +1151,8 @@ pub fn validate_plan_invariants(
 mod tests {
     use super::*;
     use crate::{
-        BlockReason, DiskIdentity, FreeRegion, PartitionInfo, PartitionTableKind,
-        UserAccountConfig, WorkPersonaConfig,
+        default_enable_ab_roots_for_disk, BlockReason, DiskIdentity, FreeRegion, PartitionInfo,
+        PartitionTableKind, UserAccountConfig, WorkPersonaConfig, MIN_AB_ROOTS_DISK_BYTES,
     };
 
     fn sample_identity(dev: &str, size_gib: u64, logical_sector: u32) -> DiskIdentity {
@@ -1668,5 +1668,47 @@ mod tests {
         assert!(v.root_b_gpt_label.as_deref().unwrap().starts_with("atrium-root-b-"));
         assert!(v.boot_gpt_label.as_deref().unwrap().starts_with("atrium-boot-"));
         assert!(v.data_gpt_label.as_deref().unwrap().starts_with("atrium-data-"));
+    }
+
+    #[test]
+    fn default_enable_ab_roots_respects_layout_and_disk_size() {
+        let gib = 1024 * 1024 * 1024_u64;
+        assert!(default_enable_ab_roots_for_disk(
+            BootLayout::UefiGpt,
+            64 * gib,
+            None
+        ));
+        assert!(default_enable_ab_roots_for_disk(
+            BootLayout::UefiGpt,
+            MIN_AB_ROOTS_DISK_BYTES,
+            None
+        ));
+        assert!(!default_enable_ab_roots_for_disk(
+            BootLayout::UefiGpt,
+            MIN_AB_ROOTS_DISK_BYTES - 1,
+            None
+        ));
+        assert!(!default_enable_ab_roots_for_disk(
+            BootLayout::UefiGpt,
+            6 * gib,
+            None
+        ));
+        assert!(!default_enable_ab_roots_for_disk(
+            BootLayout::UefiGpt,
+            MIN_AB_ROOTS_DISK_BYTES,
+            Some(1024)
+        ));
+        assert!(!default_enable_ab_roots_for_disk(
+            BootLayout::BiosGpt {
+                set_active_pmbr: false
+            },
+            64 * gib,
+            None
+        ));
+        assert!(!default_enable_ab_roots_for_disk(
+            BootLayout::BiosMbr,
+            64 * gib,
+            None
+        ));
     }
 }
