@@ -607,16 +607,16 @@ The platform key never needs to be on the machine that builds. The signature cov
 or cloud builder packs unsigned and the key holder signs the manifests alone, without the
 archives:
 
-- on the builder: `opifex sign --list <dir>…` prints `id version content-hash` per package;
+- on the builder: `opifex sign --list <dir>…` prints `id version content-hash manifest-hash` per package;
 - a second, independent build (another machine or CI runner) prints its own list;
 - locally: `opifex sign <dir>… --key platform.key --expect list.txt` reads every manifest
-  first, refuses all of them if any id, version or content hash differs from the list, then
+  first, refuses all of them if any id, version, content hash or manifest hash differs from the list, then
   signs each `atrium.toml` (a token key file asks for the PIN once) and writes
   `atrium.toml.sig` next to it, checked against the key's public key;
 - the `.sig` files go back to the builder, which publishes.
 
 Only the few-KB manifests travel to the key, and the `--expect` list makes two builds agree
-before anything is signed (a reproducible-build check). The platform key sits on its own
+on both contents and manifests before anything is signed (a reproducible-build check). The platform key sits on its own
 token, separate from the three root tokens.
 
 ### 10.5 Rebuild from source (accepted 2026-11-18)

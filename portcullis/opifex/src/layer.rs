@@ -24,7 +24,10 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use crate::content::{hex, index_text, index_tree, own, place, read_index, CONTENT_INDEX, MANIFEST, SIG, TOP};
+use crate::content::{
+    hex, index_text, index_tree, own, place, read_index_bytes, read_optional_regular_nofollow,
+    read_regular_nofollow, write_top_verified, CONTENT_INDEX, MANIFEST, MAX_MANIFEST, MAX_SIG, SIG,
+};
 #[cfg(test)]
 use crate::content::{link_stays_inside, parse_index};
 use portcullis_toml::layer::{self as tl, LayerManifest};
@@ -62,9 +65,11 @@ pub struct InstallOpts<'a> {
 
 /// `opifex layer install`: check everything, then place it.
 pub fn install(src: &Path, o: &InstallOpts) -> Result<(LayerManifest, PathBuf), String> {
-    let text = fs::read_to_string(src.join(MANIFEST)).map_err(|e| format!("{MANIFEST}: {e}"))?;
+    let manifest_bytes = read_regular_nofollow(&src.join(MANIFEST), MAX_MANIFEST)?;
+    let text = String::from_utf8(manifest_bytes).map_err(|_| format!("{MANIFEST}: not UTF-8"))?;
     let m = LayerManifest::from_str(&text)?;
     let want = m.require_content()?;
+    let sig_bytes = read_optional_regular_nofollow(&src.join(SIG), MAX_SIG)?;
     // 1. The signature: platform keys only.
     if o.allow_unsigned {
         eprintln!("opifex: --allow-unsigned: {} not checked against the platform key", m.reference());
@@ -72,11 +77,9 @@ pub fn install(src: &Path, o: &InstallOpts) -> Result<(LayerManifest, PathBuf), 
         if o.keys.is_empty() {
             return Err(format!("no platform keys in {PLATFORM_KEYS}: a layer can't be checked"));
         }
-        let raw = fs::read(src.join(SIG)).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => format!("{} is not signed (no {SIG})", m.reference()),
-            _ => format!("{SIG}: {e}"),
-        })?;
-        let sig = std::str::from_utf8(&raw).ok().and_then(|s| portcullis_sig::sig_from_base64(s).ok())
+        let raw = sig_bytes.as_deref()
+            .ok_or_else(|| format!("{} is not signed (no {SIG})", m.reference()))?;
+        let sig = std::str::from_utf8(raw).ok().and_then(|s| portcullis_sig::sig_from_base64(s).ok())
             .ok_or_else(|| format!("{SIG}: not base64"))?;
         portcullis_sig::verify_trusted(text.as_bytes(), &sig, o.keys)
             .map_err(|e| format!("{} is not signed by a platform key ({e:?})", m.reference()))?;
@@ -85,7 +88,7 @@ pub fn install(src: &Path, o: &InstallOpts) -> Result<(LayerManifest, PathBuf), 
         return Err(format!("{} is for {}, this is {}", m.reference(), m.layer.arch, o.arch));
     }
     // 2. The index, as signed.
-    let entries = read_index(src, want)?;
+    let (idx_bytes, entries) = read_index_bytes(src, want)?;
     // 3. Copy into staging, checking each entry as it is copied.
     let layers = o.root.join(tl::INSTALLED);
     fs::create_dir_all(&layers).map_err(|e| format!("{}: {e}", layers.display()))?;
@@ -97,12 +100,7 @@ pub fn install(src: &Path, o: &InstallOpts) -> Result<(LayerManifest, PathBuf), 
     let _ = fs::remove_dir_all(&stage);
     fs::create_dir(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
     let res = place(src, &stage, &entries).and_then(|()| {
-        for f in TOP {
-            if src.join(f).is_file() {
-                fs::copy(src.join(f), stage.join(f)).map_err(|e| format!("{f}: {e}"))?;
-                let _ = fs::set_permissions(stage.join(f), fs::Permissions::from_mode(0o444));
-            }
-        }
+        write_top_verified(&stage, text.as_bytes(), sig_bytes.as_deref(), Some(&idx_bytes))?;
         own(&stage)?;
         fs::set_permissions(&stage, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
         fs::rename(&stage, &dest).map_err(|e| format!("{}: {e}", dest.display()))
@@ -300,5 +298,21 @@ mod tests {
         assert!(parse_index(&format!("f\t0755\t3\t{sha}\tatrium.toml\t\n")).is_err());
         assert!(parse_index("l\t0777\t0\t-\tx\t../y\n").is_err());
         assert!(parse_index(&format!("f\t0755\t3\t{sha}\tx\t\nf\t0755\t3\t{sha}\tx\t\n")).is_err());
+    }
+
+    #[test]
+    fn install_refuses_symlinked_top_files() {
+        let t = tree("topsym");
+        let (k, p) = keys();
+        pack(&t, TEMPLATE, Some(&k)).unwrap();
+        let d = tmp("topsym-store");
+        let sig_copy = d.join("layer.sig");
+        fs::write(&sig_copy, fs::read(t.join(SIG)).unwrap()).unwrap();
+        fs::remove_file(t.join(SIG)).unwrap();
+        std::os::unix::fs::symlink(&sig_copy, t.join(SIG)).unwrap();
+        let root = tmp("topsym-root");
+        assert!(install(&t, &InstallOpts { root: &root, keys: &[p], arch: "amd64", allow_unsigned: false }).is_err());
+        assert!(install(&t, &InstallOpts { root: &root, keys: &[], arch: "amd64", allow_unsigned: true }).is_err());
+        assert!(!root.join("layers/rust@1.100.0").exists());
     }
 }

@@ -23,7 +23,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-use crate::content::{self, Entry, Kind, TOP};
+use crate::content::{self, Entry, Kind};
 
 pub const MAGIC: &[u8; 4] = b"INSB";
 pub const VERSION: u8 = 2;
@@ -41,9 +41,11 @@ fn put(out: &mut Vec<u8>, kind: u8, path: &str, mode: u32, data: &[u8]) {
 /// Pack a packed bundle or layer folder: everything its content.index lists,
 /// then atrium.toml, its signature and the index itself.
 pub fn pack(tree: &Path) -> Result<Vec<u8>, String> {
-    let idx = fs::read_to_string(tree.join(content::CONTENT_INDEX))
-        .map_err(|e| format!("{}: {e} (run opifex pack first)", content::CONTENT_INDEX))?;
-    let entries = content::parse_index(&idx)?;
+    let idx_bytes = content::read_regular_nofollow(&tree.join(content::CONTENT_INDEX), content::MAX_INDEX)
+        .map_err(|e| format!("{e} (run opifex pack first)"))?;
+    let idx = std::str::from_utf8(&idx_bytes)
+        .map_err(|_| format!("{}: not UTF-8", content::CONTENT_INDEX))?;
+    let entries = content::parse_index(idx)?;
     let mut body = Vec::new();
     let mut n = 0u64;
     for e in &entries {
@@ -51,14 +53,30 @@ pub fn pack(tree: &Path) -> Result<Vec<u8>, String> {
             Kind::Dir => put(&mut body, 1, &e.path, e.mode, &[]),
             Kind::Link => put(&mut body, 2, &e.path, 0o777, e.target.as_bytes()),
             Kind::File => {
-                let data = fs::read(tree.join(&e.path)).map_err(|err| format!("{}: {err}", e.path))?;
+                let f = content::open_nofollow(&tree.join(&e.path))?;
+                let m = f.metadata().map_err(|err| format!("{}: {err}", e.path))?;
+                if !m.is_file() {
+                    return Err(format!("{}: not a regular file", e.path));
+                }
+                if m.len() != e.size {
+                    return Err(format!("{}: size differs from {}", e.path, content::CONTENT_INDEX));
+                }
+                let mut data = Vec::with_capacity((e.size as usize).min(64 * 1024));
+                f.take(e.size + 1).read_to_end(&mut data).map_err(|err| format!("{}: {err}", e.path))?;
+                if data.len() as u64 != e.size {
+                    return Err(format!("{}: size differs from {}", e.path, content::CONTENT_INDEX));
+                }
                 put(&mut body, 0, &e.path, e.mode, &data);
             }
         }
         n += 1;
     }
-    for f in TOP {
-        if let Ok(data) = fs::read(tree.join(f)) {
+    for (f, max) in [
+        (content::MANIFEST, content::MAX_MANIFEST),
+        (content::SIG, content::MAX_SIG),
+        (content::CONTENT_INDEX, content::MAX_INDEX),
+    ] {
+        if let Some(data) = content::read_optional_regular_nofollow(&tree.join(f), max)? {
             put(&mut body, 0, f, 0o444, &data);
             n += 1;
         }
@@ -264,5 +282,20 @@ mod tests {
         fs::create_dir(&out).unwrap();
         unpack(&bytes[..], bytes.len() as u64, &out).unwrap();
         assert_eq!(fs::metadata(out.join("s")).unwrap().permissions().mode() & 0o7777, 0o755);
+    }
+
+    #[test]
+    fn pack_refuses_symlinked_top_files() {
+        let d = tmp("pack-sym");
+        let b = d.join("b");
+        fs::create_dir_all(b.join("bin")).unwrap();
+        fs::write(b.join("bin/x"), b"\x7fELF x").unwrap();
+        fs::set_permissions(b.join("bin/x"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(b.join("atrium.toml"), "[app]\nid = \"org.example.x\"\nname = \"X\"\nversion = \"1\"\nentry = \"bin/x\"\n").unwrap();
+        crate::app::pack(&b, None).unwrap();
+        let canary = d.join("canary");
+        fs::write(&canary, b"host-secret").unwrap();
+        std::os::unix::fs::symlink(&canary, b.join(content::SIG)).unwrap();
+        assert!(pack(&b).is_err());
     }
 }

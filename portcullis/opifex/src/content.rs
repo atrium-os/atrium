@@ -8,7 +8,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 pub use portcullis_toml::layer::CONTENT_INDEX;
@@ -18,6 +18,9 @@ pub const MANIFEST: &str = "atrium.toml";
 pub const SIG: &str = "atrium.toml.sig";
 /// The files at a tree's top that the index doesn't list (it can't list itself).
 pub const TOP: [&str; 3] = [MANIFEST, SIG, CONTENT_INDEX];
+pub const MAX_MANIFEST: u64 = 256 * 1024;
+pub const MAX_SIG: u64 = 16 * 1024;
+pub const MAX_INDEX: u64 = 64 * 1024 * 1024;
 const MAX_ENTRIES: usize = 500_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,7 +127,10 @@ pub fn parse_index(text: &str) -> Result<Vec<Entry>, String> {
 }
 
 pub fn hash_file(p: &Path) -> Result<([u8; 32], u64), String> {
-    let mut f = fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let mut f = open_nofollow(p)?;
+    if !f.metadata().map_err(|e| format!("{}: {e}", p.display()))?.is_file() {
+        return Err(format!("{}: not a regular file", p.display()));
+    }
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 16];
     let mut n = 0u64;
@@ -273,20 +279,98 @@ pub fn place(src: &Path, stage: &Path, entries: &[Entry]) -> Result<(), String> 
 }
 
 pub fn open_nofollow(p: &Path) -> Result<fs::File, String> {
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(p).map_err(|e| format!("{}: {e}", p.display()))
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(p)
+        .map_err(|e| format!("{}: {e}", p.display()))
 }
 
+fn read_opened_regular(p: &Path, f: fs::File, max: u64) -> Result<Vec<u8>, String> {
+    let m = f.metadata().map_err(|e| format!("{}: {e}", p.display()))?;
+    if !m.is_file() {
+        return Err(format!("{}: not a regular file", p.display()));
+    }
+    if m.len() > max {
+        return Err(format!("{}: exceeds {max} byte limit", p.display()));
+    }
+    let mut buf = Vec::with_capacity((m.len() as usize).min(64 * 1024));
+    f.take(max + 1).read_to_end(&mut buf).map_err(|e| format!("{}: {e}", p.display()))?;
+    if buf.len() as u64 > max {
+        return Err(format!("{}: exceeds {max} byte limit", p.display()));
+    }
+    Ok(buf)
+}
+
+/// Read a regular file without following symlinks and within `max` bytes.
+pub fn read_regular_nofollow(p: &Path, max: u64) -> Result<Vec<u8>, String> {
+    let f = open_nofollow(p)?;
+    read_opened_regular(p, f, max)
+}
+
+/// Read an optional regular file without following symlinks. Missing returns
+/// `Ok(None)`; symlinks, FIFOs, directories, and oversized files fail closed.
+pub fn read_optional_regular_nofollow(p: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
+    let f = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(p)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", p.display())),
+    };
+    read_opened_regular(p, f, max).map(Some)
+}
+
+/// Write a new regular file in staging via `O_EXCL` and set permissions/ownership.
+pub fn write_staged_file(dst: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    let mut w = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(dst)
+        .map_err(|e| format!("{}: {e}", dst.display()))?;
+    w.write_all(bytes).map_err(|e| format!("{}: {e}", dst.display()))?;
+    drop(w);
+    fs::set_permissions(dst, fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("{}: {e}", dst.display()))?;
+    own(dst)
+}
+
+/// Write verified in-memory `TOP` bytes (`atrium.toml`, optional `.sig`, optional `content.index`).
+pub fn write_top_verified(
+    stage: &Path,
+    manifest: &[u8],
+    sig: Option<&[u8]>,
+    index: Option<&[u8]>,
+) -> Result<(), String> {
+    write_staged_file(&stage.join(MANIFEST), manifest, 0o444)?;
+    if let Some(s) = sig {
+        write_staged_file(&stage.join(SIG), s, 0o444)?;
+    }
+    if let Some(idx) = index {
+        write_staged_file(&stage.join(CONTENT_INDEX), idx, 0o444)?;
+    }
+    Ok(())
+}
 
 /// SHA-256 of an index's text, as `sha256:<hex>` (what a manifest names).
 pub fn digest_text(idx: &str) -> String { format!("sha256:{}", hex(&Sha256::digest(idx.as_bytes()))) }
 
-/// Read `<src>/content.index`, check it is the one `want` names, parse it.
-pub fn read_index(src: &Path, want: [u8; 32]) -> Result<Vec<Entry>, String> {
-    let idx = fs::read(src.join(CONTENT_INDEX)).map_err(|e| format!("{CONTENT_INDEX}: {e}"))?;
+/// Read `<src>/content.index` without following symlinks, check it matches `want`, parse it.
+pub fn read_index_bytes(src: &Path, want: [u8; 32]) -> Result<(Vec<u8>, Vec<Entry>), String> {
+    let idx = read_regular_nofollow(&src.join(CONTENT_INDEX), MAX_INDEX)?;
     let got: [u8; 32] = Sha256::digest(&idx).into();
     if got != want {
         return Err(format!("{CONTENT_INDEX} is not the one the manifest names"));
     }
-    parse_index(std::str::from_utf8(&idx).map_err(|_| format!("{CONTENT_INDEX}: not UTF-8"))?)
+    let text = std::str::from_utf8(&idx).map_err(|_| format!("{CONTENT_INDEX}: not UTF-8"))?;
+    let entries = parse_index(text)?;
+    Ok((idx, entries))
+}
+
+/// Read `<src>/content.index`, check it is the one `want` names, parse it.
+pub fn read_index(src: &Path, want: [u8; 32]) -> Result<Vec<Entry>, String> {
+    read_index_bytes(src, want).map(|(_, entries)| entries)
 }

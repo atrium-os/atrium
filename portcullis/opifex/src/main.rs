@@ -47,8 +47,6 @@ const DEFAULT_ROOT: &str = "/var/lib/atrium";
 /// cross-build host.
 const DEFAULT_SYSROOT: &str = "/";
 fn main() -> ExitCode {
-    // Key files may name a key on a hardware token (opifex token ref).
-    portcullis_token::install();
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         usage();
@@ -197,7 +195,13 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         }
     }
     let tree = tree.ok_or("pack: missing <bundle-dir>")?;
-    let key = match sign { Some(k) => Some(std::fs::read_to_string(&k).map_err(|e| format!("{k}: {e}"))?), None => None };
+    let key = match sign {
+        Some(k) => {
+            portcullis_token::install();
+            Some(std::fs::read_to_string(&k).map_err(|e| format!("{k}: {e}"))?)
+        }
+        None => None,
+    };
     let m = app::pack_with_components(Path::new(&tree), key.as_deref(), inputs)?;
     println!("opifex: packed {} ({}){}", m.app.id,
              m.bundle.as_ref().and_then(|b| b.content.clone()).unwrap_or_default(),
@@ -228,8 +232,12 @@ fn cmd_sign(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let k = key.ok_or("sign: --key <key file> (a PEM or a token key file)")?;
+    portcullis_token::install();
     let key = std::fs::read_to_string(&k).map_err(|e| format!("{k}: {e}"))?;
-    let want = match expect { Some(f) => Some(opifex::sign::expected(&std::fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))?)), None => None };
+    let want = match expect {
+        Some(f) => Some(opifex::sign::expected(&std::fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))?)?),
+        None => None,
+    };
     let refs: Vec<&Path> = dirs.iter().map(|d| d.as_path()).collect();
     for p in opifex::sign::sign(&refs, &key, want.as_deref())? {
         println!("opifex: signed {} {} ({})", p.id, p.version, p.content);
@@ -565,7 +573,13 @@ fn cmd_pack_kind(kind: &str, args: &[String]) -> Result<(), String> {
         return Err(format!("{kind} pack <tree> --manifest <atrium.toml> [--sign <key.pem>]"));
     };
     let t = std::fs::read_to_string(manifest.ok_or(format!("{kind} pack: --manifest <toml>"))?).map_err(|e| e.to_string())?;
-    let key = match sign { Some(k) => Some(std::fs::read_to_string(&k).map_err(|e| format!("{k}: {e}"))?), None => None };
+    let key = match sign {
+        Some(k) => {
+            portcullis_token::install();
+            Some(std::fs::read_to_string(&k).map_err(|e| format!("{k}: {e}"))?)
+        }
+        None => None,
+    };
     let tree = Path::new(tree);
     let (id, version, content) = match kind {
         "runtime" => { let m = opifex::shared_runtime::pack(tree, &t, key.as_deref())?; (m.id, m.version, m.content) }
@@ -615,7 +629,13 @@ fn cmd_layer(args: &[String]) -> Result<(), String> {
     match pos.as_slice() {
         ["pack", tree] => {
             let t = std::fs::read_to_string(manifest.ok_or("layer pack: --manifest <toml>")?).map_err(|e| e.to_string())?;
-            let key = match sign { Some(k) => Some(std::fs::read_to_string(&k).map_err(|e| format!("{k}: {e}"))?), None => None };
+            let key = match sign {
+                Some(k) => {
+                    portcullis_token::install();
+                    Some(std::fs::read_to_string(&k).map_err(|e| format!("{k}: {e}"))?)
+                }
+                None => None,
+            };
             let m = layer::pack(Path::new(tree), &t, key.as_deref())?;
             println!("opifex: packed {} ({}, content {}){}", m.reference(), m.layer.arch, m.layer.content,
                      if key.is_some() { ", signed" } else { ", NOT signed" });

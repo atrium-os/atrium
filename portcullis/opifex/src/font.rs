@@ -20,7 +20,11 @@ use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use crate::content::{index_text, index_tree, own, place, read_index, Kind, CONTENT_INDEX, MANIFEST, SIG, TOP};
+use crate::content::{
+    index_text, index_tree, own, place, read_index_bytes, read_optional_regular_nofollow,
+    read_regular_nofollow, write_top_verified, Kind, CONTENT_INDEX, MANIFEST, MAX_MANIFEST,
+    MAX_SIG, SIG,
+};
 use opifex_catalog::font::FontManifest;
 
 pub const SYSTEM_FONTS: &str = "/usr/share/fonts/atrium-extra";
@@ -97,16 +101,18 @@ fn blake3_file(p: &Path) -> Result<(String, u64), String> {
 /// release's signer), copied file by file against the signed index, swapped
 /// in, and its faces written into the pin list.
 pub fn install(src: &Path, fonts: &Path, keys: &[String]) -> Result<(FontManifest, PathBuf), String> {
-    let text = fs::read_to_string(src.join(MANIFEST)).map_err(|e| format!("{MANIFEST}: {e}"))?;
+    let manifest_bytes = read_regular_nofollow(&src.join(MANIFEST), MAX_MANIFEST)?;
+    let text = String::from_utf8(manifest_bytes).map_err(|_| format!("{MANIFEST}: not UTF-8"))?;
     let m = FontManifest::from_str(&text)?;
     let id = m.font.id.clone();
     let want = m.require_content()?;
-    let raw = fs::read(src.join(SIG)).map_err(|_| format!("{id} is not signed (no {SIG})"))?;
+    let raw = read_optional_regular_nofollow(&src.join(SIG), MAX_SIG)?
+        .ok_or_else(|| format!("{id} is not signed (no {SIG})"))?;
     let sig = std::str::from_utf8(&raw).ok().and_then(|s| portcullis_sig::sig_from_base64(s).ok())
         .ok_or_else(|| format!("{SIG}: not base64"))?;
     portcullis_sig::verify_trusted(text.as_bytes(), &sig, keys)
         .map_err(|e| format!("{id} is not signed by its publisher ({e:?})"))?;
-    let entries = read_index(src, want)?;
+    let (idx_bytes, entries) = read_index_bytes(src, want)?;
     flat(&m, &entries)?;
 
     fs::create_dir_all(fonts).map_err(|e| format!("{}: {e}", fonts.display()))?;
@@ -116,12 +122,7 @@ pub fn install(src: &Path, fonts: &Path, keys: &[String]) -> Result<(FontManifes
     fs::create_dir(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
     let lines = (|| {
         place(src, &stage, &entries)?;
-        for f in TOP {
-            if src.join(f).is_file() {
-                fs::copy(src.join(f), stage.join(f)).map_err(|e| format!("{f}: {e}"))?;
-                let _ = fs::set_permissions(stage.join(f), fs::Permissions::from_mode(0o444));
-            }
-        }
+        write_top_verified(&stage, text.as_bytes(), Some(&raw), Some(&idx_bytes))?;
         let mut lines = Vec::new();
         for f in &m.faces {
             let p = stage.join(&f.file);
@@ -301,7 +302,17 @@ pub(crate) mod tests {
         pack(&t, &template(id, "1.0"), Some(&sk)).unwrap();
         assert!(install(&t, &fonts, &[other_pk]).unwrap_err().contains("not signed by its publisher"));
         fs::write(t.join("TestJP-Bold.ttf"), [&[0u8, 1, 0, 0][..], &[7; 60]].concat()).unwrap();
-        assert!(install(&t, &fonts, &[pk]).unwrap_err().contains("not the file the index lists"));
+        assert!(install(&t, &fonts, &[pk.clone()]).unwrap_err().contains("not the file the index lists"));
         assert!(!fonts.join(id).exists() && !fonts.join(PINS).exists());
+
+        // Symlinked atrium.toml.sig refused.
+        let t = tree(&d.join("topsym"), 1);
+        pack(&t, &template(id, "1.0"), Some(&sk)).unwrap();
+        let sig_copy = d.join("font.sig");
+        fs::write(&sig_copy, fs::read(t.join(SIG)).unwrap()).unwrap();
+        fs::remove_file(t.join(SIG)).unwrap();
+        std::os::unix::fs::symlink(&sig_copy, t.join(SIG)).unwrap();
+        assert!(install(&t, &fonts, &[pk]).is_err());
+        assert!(!fonts.join(id).exists());
     }
 }

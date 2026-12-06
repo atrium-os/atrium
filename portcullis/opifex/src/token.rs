@@ -51,6 +51,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("pub") => {
+            portcullis_token::install();
             let f = args.get(1).ok_or("token pub <key file>")?;
             let t = std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?;
             print!("{}", portcullis_sig::public_pem(&t).map_err(|e| format!("{f}: {e:?}"))?);

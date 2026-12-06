@@ -27,7 +27,11 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use crate::content::{index_text, index_tree, own, place, read_index, Kind, CONTENT_INDEX, MANIFEST, SIG, TOP};
+use crate::content::{
+    index_text, index_tree, own, place, read_index_bytes, read_optional_regular_nofollow,
+    read_regular_nofollow, write_top_verified, Kind, CONTENT_INDEX, MANIFEST, MAX_MANIFEST,
+    MAX_SIG, SIG,
+};
 use opifex_catalog::driver::{DriverManifest, FirmwareManifest, Match, DEVICES_FILE, IDX_HEADER};
 
 pub const DRIVERS: &str = "usr/local/libexec/atrium/drivers";
@@ -129,7 +133,14 @@ pub fn check_devices(m: &DriverManifest, text: &str) -> Result<(), String> {
 
 /// Copy a checked tree from `src` into `dest` through a staging folder and
 /// swap it in; returns the folder that was there before (gone).
-fn swap_in(src: &Path, entries: &[crate::content::Entry], dest: &Path) -> Result<(), String> {
+fn swap_in(
+    src: &Path,
+    entries: &[crate::content::Entry],
+    dest: &Path,
+    manifest: &[u8],
+    sig: &[u8],
+    index: &[u8],
+) -> Result<(), String> {
     let parent = dest.parent().ok_or("no parent")?;
     fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     let name = dest.file_name().unwrap().to_string_lossy().to_string();
@@ -138,12 +149,7 @@ fn swap_in(src: &Path, entries: &[crate::content::Entry], dest: &Path) -> Result
     fs::create_dir(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
     let r = (|| {
         place(src, &stage, entries)?;
-        for f in TOP {
-            if src.join(f).is_file() {
-                fs::copy(src.join(f), stage.join(f)).map_err(|e| format!("{f}: {e}"))?;
-                let _ = fs::set_permissions(stage.join(f), fs::Permissions::from_mode(0o444));
-            }
-        }
+        write_top_verified(&stage, manifest, Some(sig), Some(index))?;
         own(&stage)?;
         fs::set_permissions(&stage, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())
     })();
@@ -169,22 +175,25 @@ fn swap_in(src: &Path, entries: &[crate::content::Entry], dest: &Path) -> Result
     Ok(())
 }
 
-fn signed(src: &Path, keys: &[String], what: &str) -> Result<String, String> {
-    let text = fs::read_to_string(src.join(MANIFEST)).map_err(|e| format!("{MANIFEST}: {e}"))?;
-    let raw = fs::read(src.join(SIG)).map_err(|_| format!("{what} is not signed (no {SIG})"))?;
+fn signed(src: &Path, keys: &[String], what: &str) -> Result<(String, Vec<u8>), String> {
+    let manifest_bytes = read_regular_nofollow(&src.join(MANIFEST), MAX_MANIFEST)?;
+    let text = String::from_utf8(manifest_bytes).map_err(|_| format!("{MANIFEST}: not UTF-8"))?;
+    let raw = read_optional_regular_nofollow(&src.join(SIG), MAX_SIG)?
+        .ok_or_else(|| format!("{what} is not signed (no {SIG})"))?;
     let sig = std::str::from_utf8(&raw).ok().and_then(|s| portcullis_sig::sig_from_base64(s).ok()).ok_or_else(|| format!("{SIG}: not base64"))?;
     portcullis_sig::verify_trusted(text.as_bytes(), &sig, keys).map_err(|e| format!("{what} is not signed by its publisher ({e:?})"))?;
-    Ok(text)
+    Ok((text, raw))
 }
 
 pub fn devices_file(system: &Path, id: &str) -> PathBuf { system.join(DEVICES_D).join(format!("60-{id}.toml")) }
 
 pub fn install_driver(src: &Path, system: &Path, keys: &[String]) -> Result<DriverManifest, String> {
-    let m = DriverManifest::from_str(&signed(src, keys, "driver")?)?;
+    let (text, sig_bytes) = signed(src, keys, "driver")?;
+    let m = DriverManifest::from_str(&text)?;
     let id = m.driver.id.clone();
-    let entries = read_index(src, m.require_content()?)?;
+    let (idx_bytes, entries) = read_index_bytes(src, m.require_content()?)?;
     let dest = system.join(DRIVERS).join(&id);
-    swap_in(src, &entries, &dest)?;
+    swap_in(src, &entries, &dest, text.as_bytes(), &sig_bytes, &idx_bytes)?;
     // The rules from the copy just checked against the index, not the source.
     let devices = fs::read_to_string(dest.join(DEVICES_FILE)).map_err(|e| format!("{DEVICES_FILE}: {e}"))?;
     if let Err(e) = check_devices(&m, &devices) {
@@ -245,8 +254,9 @@ pub fn firmware_dir(system: &Path, m: &FirmwareManifest) -> PathBuf {
 }
 
 pub fn install_firmware(src: &Path, system: &Path, keys: &[String]) -> Result<FirmwareManifest, String> {
-    let m = FirmwareManifest::from_str(&signed(src, keys, "firmware")?)?;
-    let entries = read_index(src, m.require_content()?)?;
+    let (text, sig_bytes) = signed(src, keys, "firmware")?;
+    let m = FirmwareManifest::from_str(&text)?;
+    let (idx_bytes, entries) = read_index_bytes(src, m.require_content()?)?;
     if entries.iter().any(|e| e.kind == Kind::Link) {
         return Err("firmware holds files and folders, no links".into());
     }
@@ -259,7 +269,7 @@ pub fn install_firmware(src: &Path, system: &Path, keys: &[String]) -> Result<Fi
     } else if fs::symlink_metadata(&dest).is_ok() {
         return Err(format!("{}: there already, not from a package", dest.display()));
     }
-    swap_in(src, &entries, &dest)?;
+    swap_in(src, &entries, &dest, text.as_bytes(), &sig_bytes, &idx_bytes)?;
     Ok(m)
 }
 
@@ -410,5 +420,23 @@ mod tests {
         assert_eq!(lookup(&idx, Some(((1, 2), [0xff, 1, 0])), &[]), vec!["org.a.generic"]);
         assert_eq!(lookup(&idx, None, &[0xff00]), vec!["org.a.hid"]);
         assert!(lookup("junk", None, &[0xff00]).is_empty());
+    }
+
+    #[test]
+    fn install_refuses_symlinked_top_files() {
+        let d = tmp("topsym");
+        let (sk, pk) = portcullis_sig::new_key([5; 32]).unwrap();
+        let sys = d.join("sys");
+        let t = d.join("drv");
+        fs::create_dir_all(&t).unwrap();
+        fs::write(t.join("rtl"), b"\x7fELF driver").unwrap();
+        fs::write(t.join(DEVICES_FILE), DEVICES_T).unwrap();
+        pack_driver(&t, MANIFEST_T, Some(&sk)).unwrap();
+        let sig_copy = d.join("drv.sig");
+        fs::write(&sig_copy, fs::read(t.join(SIG)).unwrap()).unwrap();
+        fs::remove_file(t.join(SIG)).unwrap();
+        std::os::unix::fs::symlink(&sig_copy, t.join(SIG)).unwrap();
+        assert!(install_driver(&t, &sys, &[pk]).is_err());
+        assert!(!sys.join(DRIVERS).join("org.atrium.driver.rtl").exists());
     }
 }

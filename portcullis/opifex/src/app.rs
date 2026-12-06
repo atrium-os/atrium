@@ -116,7 +116,8 @@ pub fn pack_with_components(tree: &Path, key_pem: Option<&str>, inputs: Option<&
 /// Check a bundle and stage it: returns (manifest, staged tree). The caller
 /// finishes it (closure) and calls [`commit`].
 pub fn stage(bundle: &Path, o: &Opts) -> Result<(Manifest, PathBuf), String> {
-    let text = fs::read_to_string(bundle.join(MANIFEST)).map_err(|e| format!("{MANIFEST}: {e}"))?;
+    let manifest_bytes = content::read_regular_nofollow(&bundle.join(MANIFEST), content::MAX_MANIFEST)?;
+    let text = String::from_utf8(manifest_bytes).map_err(|_| format!("{MANIFEST}: not UTF-8"))?;
     let m = Manifest::from_str(&text).map_err(|e| format!("parse {MANIFEST}: {e:?}"))?;
     let report = portcullis_toml::validate(&m);
     if !report.is_ok() {
@@ -129,11 +130,12 @@ pub fn stage(bundle: &Path, o: &Opts) -> Result<(Manifest, PathBuf), String> {
     if id.is_empty() || id.contains('/') || id.starts_with('.') {
         return Err(format!("{id:?}: not an app id"));
     }
-    // 1. The signature, through the launch gate.
+    let sig_bytes = content::read_optional_regular_nofollow(&bundle.join(SIG), content::MAX_SIG)?;
+    // 1. The signature, through the launch gate (using in-memory bytes).
     if let Some(pem) = o.catalog_key {
-        let raw = fs::read(bundle.join(SIG)).map_err(|e| format!("{SIG}: {e}"))?;
-        let der = std::str::from_utf8(&raw).ok().and_then(|t| portcullis_sig::sig_from_base64(t.trim()).ok())
-            .unwrap_or(raw);
+        let raw = sig_bytes.as_deref().ok_or_else(|| format!("{SIG}: missing"))?;
+        let der = std::str::from_utf8(raw).ok().and_then(|t| portcullis_sig::sig_from_base64(t.trim()).ok())
+            .unwrap_or_else(|| raw.to_vec());
         portcullis_sig::verify_one(text.as_bytes(), &der, pem)
             .map_err(|e| format!("{id}: not signed by the catalog's signer ({e:?})"))?;
         if m.bundle.as_ref().and_then(|b| b.content.as_deref()).is_none() {
@@ -142,7 +144,7 @@ pub fn stage(bundle: &Path, o: &Opts) -> Result<(Manifest, PathBuf), String> {
     } else if o.allow_unsigned {
         eprintln!("opifex: --allow-unsigned: skipping signature verification for {}", bundle.display());
     } else {
-        o.trust.verify(bundle, &text, portcullis_trust::Demand::PolicyDefault)?;
+        o.trust.verify_with_sig(bundle, &text, sig_bytes.as_deref(), portcullis_trust::Demand::PolicyDefault)?;
     }
     // 2. Stage, checking every file against the signed index when there is one.
     let staging = state(o.root).join("staging");
@@ -150,16 +152,19 @@ pub fn stage(bundle: &Path, o: &Opts) -> Result<(Manifest, PathBuf), String> {
     let stage = staging.join(format!("{id}.{}", std::process::id()));
     let _ = fs::remove_dir_all(&stage);
     fs::create_dir(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
+    let mut staged_idx: Option<Vec<u8>> = None;
     let res = match m.bundle.as_ref().and_then(|b| b.content.as_deref()) {
         Some(c) => {
             let want = portcullis_toml::layer::content_digest(c)
                 .ok_or_else(|| format!("[bundle] content {c:?}: sha256:<64 hex digits>"))?;
-            content::read_index(bundle, want)
-                .and_then(|entries| {
+            content::read_index_bytes(bundle, want)
+                .and_then(|(idx_bytes, entries)| {
                     content::place(bundle, &stage, &entries)?;
-                    crate::inventory::verified(&stage, &entries, m.entry()).map(|_| ())
+                    crate::inventory::verified(&stage, &entries, m.entry()).map(|_| ())?;
+                    content::write_top_verified(&stage, text.as_bytes(), sig_bytes.as_deref(), Some(&idx_bytes))?;
+                    staged_idx = Some(idx_bytes);
+                    Ok(())
                 })
-                .and_then(|()| copy_top(bundle, &stage))
         }
         None if o.require_content => Err(format!(
             "{id} has no content index ([bundle] content): its files aren't covered by its \
@@ -167,33 +172,38 @@ pub fn stage(bundle: &Path, o: &Opts) -> Result<(Manifest, PathBuf), String> {
         None => {
             eprintln!("opifex: WARNING {id} has no content index: only atrium.toml is signed, \
                        its files are not (run `opifex pack`)");
-            copy_tree(bundle, &stage)
+            copy_tree(bundle, &stage, true)
+                .and_then(|()| content::write_top_verified(&stage, text.as_bytes(), sig_bytes.as_deref(), None))
         }
     };
     if let Err(e) = res {
         let _ = fs::remove_dir_all(&stage);
         return Err(e);
     }
-    if fs::read(stage.join(MANIFEST)).map_err(|e| e.to_string())? != text.as_bytes() {
-        fs::remove_dir_all(&stage).map_err(|e| e.to_string())?;
-        return Err("staged manifest differs from the verified manifest".into());
-    }
-    if stage.join(crate::revision::MARKER).symlink_metadata().is_ok() {
+    let post = (|| -> Result<(), String> {
+        if content::read_regular_nofollow(&stage.join(MANIFEST), content::MAX_MANIFEST)? != text.as_bytes() {
+            return Err("staged manifest differs from the verified manifest".into());
+        }
+        if let Some(idx) = &staged_idx {
+            if content::read_regular_nofollow(&stage.join(CONTENT_INDEX), content::MAX_INDEX)? != *idx {
+                return Err("staged content index differs from the verified index".into());
+            }
+        }
+        if let Some(sig) = &sig_bytes {
+            if content::read_regular_nofollow(&stage.join(SIG), content::MAX_SIG)? != *sig {
+                return Err("staged signature differs from the verified signature".into());
+            }
+        }
+        if stage.join(crate::revision::MARKER).symlink_metadata().is_ok() {
+            return Err("the revision marker is reserved for opifexd".into());
+        }
+        Ok(())
+    })();
+    if let Err(e) = post {
         let _ = fs::remove_dir_all(&stage);
-        return Err("the revision marker is reserved for opifexd".into());
+        return Err(e);
     }
     Ok((m, stage))
-}
-
-fn copy_top(src: &Path, stage: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    for f in content::TOP {
-        if src.join(f).is_file() {
-            fs::copy(src.join(f), stage.join(f)).map_err(|e| format!("{f}: {e}"))?;
-            let _ = fs::set_permissions(stage.join(f), fs::Permissions::from_mode(0o444));
-        }
-    }
-    Ok(())
 }
 
 /// Swap the staged tree in: current → prev (dropping the older prev), staged →
@@ -254,17 +264,52 @@ pub fn rollback(root: &Path, id: &str) -> Result<PathBuf, String> {
     Ok(dest)
 }
 
-/// Unchecked recursive copy, for bring-up bundles without a content index.
-fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
-    for e in fs::read_dir(src).map_err(|e| format!("read {}: {e}", src.display()))?.flatten() {
+/// Unchecked recursive copy, for bring-up bundles without a content index
+/// (refuses symlinks and copies regular files with `O_NOFOLLOW` + `O_EXCL`).
+fn copy_tree(src: &Path, dst: &Path, at_root: bool) -> Result<(), String> {
+    use std::io::Read;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    for e in fs::read_dir(src).map_err(|e| format!("read {}: {e}", src.display()))? {
+        let e = e.map_err(|e| format!("read {}: {e}", src.display()))?;
+        let name = e.file_name();
+        if at_root && name.to_str().is_some_and(|n| content::TOP.contains(&n)) {
+            continue;
+        }
         let from = e.path();
-        let to = dst.join(e.file_name());
+        let to = dst.join(&name);
         let ft = e.file_type().map_err(|e| format!("stat {}: {e}", from.display()))?;
-        if ft.is_dir() {
-            fs::create_dir_all(&to).map_err(|e| format!("mkdir {}: {e}", to.display()))?;
-            copy_tree(&from, &to)?;
+        if ft.is_symlink() {
+            return Err(format!("{}: symlinks are not allowed in an unindexed bundle", from.display()));
+        } else if ft.is_dir() {
+            fs::create_dir(&to).map_err(|e| format!("mkdir {}: {e}", to.display()))?;
+            copy_tree(&from, &to, false)?;
         } else if ft.is_file() {
-            fs::copy(&from, &to).map_err(|e| format!("copy {}: {e}", from.display()))?;
+            let mut r = content::open_nofollow(&from)?;
+            let meta = r.metadata().map_err(|e| format!("stat {}: {e}", from.display()))?;
+            if !meta.is_file() {
+                return Err(format!("{}: not a regular file", from.display()));
+            }
+            let mode = meta.permissions().mode() & 0o755;
+            let mut w = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(&to)
+                .map_err(|e| format!("copy {} -> {}: {e}", from.display(), to.display()))?;
+            let mut buf = vec![0u8; 1 << 16];
+            loop {
+                let k = r.read(&mut buf).map_err(|e| format!("read {}: {e}", from.display()))?;
+                if k == 0 {
+                    break;
+                }
+                std::io::Write::write_all(&mut w, &buf[..k])
+                    .map_err(|e| format!("write {}: {e}", to.display()))?;
+            }
+            drop(w);
+            fs::set_permissions(&to, fs::Permissions::from_mode(mode))
+                .map_err(|e| format!("chmod {}: {e}", to.display()))?;
+        } else {
+            return Err(format!("{}: unsupported file type in unindexed bundle", from.display()));
         }
     }
     Ok(())
@@ -388,5 +433,56 @@ mod tests {
         assert!(require_content(&d.join("t.toml")));
         fs::write(d.join("bad.toml"), "require_content = = \n").unwrap();
         assert!(require_content(&d.join("bad.toml")));
+    }
+
+    #[test]
+    fn stage_refuses_symlinked_top_files() {
+        let d = tmp("topsym");
+        let (sk, pk) = portcullis_sig::new_key([11; 32]).unwrap();
+        let pubs = d.join("pubs");
+        fs::create_dir_all(&pubs).unwrap();
+        fs::write(pubs.join("k.pem"), &pk).unwrap();
+        let trust = portcullis_trust::Trust::new(&pubs, true);
+        let root = d.join("root");
+        let canary = d.join("canary");
+        fs::write(&canary, b"secret-host-bytes").unwrap();
+
+        // Symlinked atrium.toml.sig fails closed across publisher, catalog_key, and allow_unsigned.
+        let b = bundle("topsym-sig", MAN);
+        pack(&b, Some(&sk)).unwrap();
+        let real_sig = fs::read(b.join(SIG)).unwrap();
+        fs::remove_file(b.join(SIG)).unwrap();
+        let sig_copy = d.join("real.sig");
+        fs::write(&sig_copy, &real_sig).unwrap();
+        std::os::unix::fs::symlink(&sig_copy, b.join(SIG)).unwrap();
+        assert!(stage(&b, &opts(&root, &trust, true)).is_err());
+        assert!(stage(&b, &Opts { root: &root, trust: &trust, allow_unsigned: false, require_content: true, catalog_key: Some(&pk) }).is_err());
+        assert!(stage(&b, &Opts { root: &root, trust: &trust, allow_unsigned: true, require_content: true, catalog_key: None }).is_err());
+        assert!(!root.join("apps/org.example.hello").exists());
+
+        // Symlinked atrium.toml refused.
+        let b = bundle("topsym-man", MAN);
+        pack(&b, Some(&sk)).unwrap();
+        let real_man = d.join("real.toml");
+        fs::write(&real_man, fs::read(b.join(MANIFEST)).unwrap()).unwrap();
+        fs::remove_file(b.join(MANIFEST)).unwrap();
+        std::os::unix::fs::symlink(&real_man, b.join(MANIFEST)).unwrap();
+        assert!(stage(&b, &opts(&root, &trust, true)).is_err());
+
+        // Symlinked content.index refused.
+        let b = bundle("topsym-idx", MAN);
+        pack(&b, Some(&sk)).unwrap();
+        let real_idx = d.join("real.idx");
+        fs::write(&real_idx, fs::read(b.join(CONTENT_INDEX)).unwrap()).unwrap();
+        fs::remove_file(b.join(CONTENT_INDEX)).unwrap();
+        std::os::unix::fs::symlink(&real_idx, b.join(CONTENT_INDEX)).unwrap();
+        assert!(stage(&b, &opts(&root, &trust, true)).is_err());
+
+        // Symlinked TOP pointing at arbitrary host canary fails without copying canary.
+        let b = bundle("topsym-canary", MAN);
+        pack(&b, Some(&sk)).unwrap();
+        fs::remove_file(b.join(SIG)).unwrap();
+        std::os::unix::fs::symlink(&canary, b.join(SIG)).unwrap();
+        assert!(stage(&b, &Opts { root: &root, trust: &trust, allow_unsigned: true, require_content: false, catalog_key: None }).is_err());
     }
 }

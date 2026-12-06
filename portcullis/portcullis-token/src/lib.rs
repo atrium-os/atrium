@@ -90,8 +90,123 @@ fn to_hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
 
 fn ck(what: &str) -> impl Fn(CkError) -> String + '_ { move |e| format!("{what}: {e}") }
 
+fn ok_module_filename(path: &std::path::Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    !name.starts_with('.')
+        && (name.ends_with(".so") || name.ends_with(".dylib") || name.contains(".so."))
+}
+
+/// Validate a PKCS#11 shared library path before passing it to `dlopen`:
+/// must be an absolute path without `..` under an allowed system library
+/// prefix both before and after canonicalization, a `.so`/`.dylib` regular
+/// file, and neither the file nor any ancestor directory may be writable by
+/// untrusted users.
+pub fn validate_module_path(module: &str) -> Result<std::path::PathBuf, String> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Component, Path};
+
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "/usr/lib/",
+        "/usr/local/lib/",
+        "/lib/",
+        #[cfg(target_os = "macos")]
+        "/opt/homebrew/lib/",
+        #[cfg(target_os = "macos")]
+        "/opt/homebrew/Cellar/",
+        #[cfg(target_os = "macos")]
+        "/usr/local/Cellar/",
+        #[cfg(target_os = "macos")]
+        "/Library/OpenSC/lib/",
+    ];
+
+    if module.is_empty() || module.contains('\0') || !module.starts_with('/') {
+        return Err(format!(
+            "{module}: PKCS#11 module path must be an absolute path in an allowed system library directory"
+        ));
+    }
+    let input = Path::new(module);
+    if input.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!("{module}: PKCS#11 module path must not contain '..'"));
+    }
+    if !ALLOWED_PREFIXES
+        .iter()
+        .any(|p| {
+            let prefix = Path::new(p);
+            input.starts_with(prefix) && input != prefix
+        })
+    {
+        return Err(format!(
+            "{module}: PKCS#11 module path is not in an allowed system library directory"
+        ));
+    }
+    if !ok_module_filename(input) {
+        return Err(format!("{module}: PKCS#11 module must be a .so or .dylib library"));
+    }
+
+    let canon = std::fs::canonicalize(input).map_err(|e| format!("{module}: {e}"))?;
+    if !ALLOWED_PREFIXES
+        .iter()
+        .any(|p| {
+            let prefix = Path::new(p);
+            canon.starts_with(prefix) && canon != prefix
+        })
+    {
+        return Err(format!(
+            "{module}: PKCS#11 module path is not in an allowed system library directory"
+        ));
+    }
+    if !ok_module_filename(&canon) {
+        return Err(format!("{module}: PKCS#11 module must be a .so or .dylib library"));
+    }
+
+    let meta = std::fs::metadata(&canon).map_err(|e| format!("{module}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{module}: PKCS#11 module is not a regular file"));
+    }
+    if (meta.mode() & 0o002) != 0 {
+        return Err(format!("{module}: PKCS#11 module must not be world-writable"));
+    }
+    #[cfg(not(target_os = "macos"))]
+    if meta.uid() != 0 || (meta.mode() & 0o022) != 0 {
+        return Err(format!(
+            "{module}: PKCS#11 module must be root-owned and not group/world-writable"
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    let macos_root_only =
+        canon.starts_with("/usr/lib/") || canon.starts_with("/Library/OpenSC/lib/");
+    let mut cur = canon.parent();
+    while let Some(dir) = cur {
+        let dm = std::fs::metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        if !dm.is_dir() {
+            return Err(format!("{}: not a directory", dir.display()));
+        }
+        if (dm.mode() & 0o002) != 0 {
+            return Err(format!("{}: directory must not be world-writable", dir.display()));
+        }
+        #[cfg(not(target_os = "macos"))]
+        if dm.uid() != 0 || (dm.mode() & 0o022) != 0 {
+            return Err(format!(
+                "{}: directory must be root-owned and not group/world-writable",
+                dir.display()
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        if macos_root_only && dm.uid() != 0 {
+            return Err(format!("{}: directory must be root-owned", dir.display()));
+        }
+        cur = dir.parent();
+    }
+
+    Ok(canon)
+}
+
 fn open(module: &str) -> Result<Pkcs11, String> {
-    let p = Pkcs11::new(module).map_err(ck(module))?;
+    let canon = validate_module_path(module)?;
+    let p = Pkcs11::new(&canon).map_err(ck(module))?;
     p.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)).map_err(ck(module))?;
     Ok(p)
 }

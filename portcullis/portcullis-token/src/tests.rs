@@ -89,3 +89,69 @@ fn signs_on_a_software_token() {
     let (sk, pk) = portcullis_sig::new_key([3; 32]).unwrap();
     portcullis_sig::verify_one(b"y", &portcullis_sig::sign(b"y", &sk).unwrap(), &pk).unwrap();
 }
+
+fn find_system_lib() -> Option<std::path::PathBuf> {
+    for base in ["/usr/lib", "/usr/local/lib"] {
+        let Ok(rd) = std::fs::read_dir(base) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_file() {
+                let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if n.ends_with(".so") || n.ends_with(".dylib") || n.contains(".so.") {
+                    return Some(p);
+                }
+            } else if p.is_dir() {
+                if let Ok(sub) = std::fs::read_dir(&p) {
+                    for e2 in sub.flatten() {
+                        let p2 = e2.path();
+                        if p2.is_file() {
+                            let n = p2.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                            if n.ends_with(".so") || n.ends_with(".dylib") || n.contains(".so.") {
+                                return Some(p2);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn module_path_allowlist_refuses_untrusted_paths() {
+    let dir = std::env::temp_dir().join(format!("portcullis-token-allow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let evil = dir.join("evil.so");
+    std::fs::write(&evil, b"not-an-elf-dlopen-must-not-run").unwrap();
+    let evil_str = evil.to_str().unwrap();
+
+    for bad in [
+        evil_str,
+        "evil.so",
+        "/usr/lib/../tmp/evil.so",
+        "/usr/lib/not-a-lib.txt",
+        "/usr/lib2/evil.so",
+        "",
+    ] {
+        assert!(validate_module_path(bad).is_err(), "accepted {bad:?}");
+        let r = KeyRef { format: 1, module: bad.into(), serial: "123".into(), id: "01".into() };
+        let e_list = list(bad).unwrap_err();
+        let e_pub = public_pem(&r).unwrap_err();
+        let e_sign = sign_with_pin(&r, b"msg", "123456").unwrap_err();
+        assert!(!e_list.is_empty() && !e_pub.is_empty() && !e_sign.is_empty());
+    }
+
+    if let Some(sys_lib) = find_system_lib() {
+        let link = dir.join("sym.so");
+        std::os::unix::fs::symlink(&sys_lib, &link).unwrap();
+        let link_str = link.to_str().unwrap();
+        let err = validate_module_path(link_str).unwrap_err();
+        assert!(err.contains("allowed system library directory"), "{err}");
+        let r = KeyRef { format: 1, module: link_str.into(), serial: "123".into(), id: "01".into() };
+        assert!(public_pem(&r).unwrap_err().contains("allowed system library directory"));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

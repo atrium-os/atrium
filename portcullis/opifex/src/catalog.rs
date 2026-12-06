@@ -76,6 +76,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
     let p: Vec<&str> = pos.iter().map(String::as_str).collect();
     match p.as_slice() {
         ["sign-advisory", input, output] | ["sign-advisories", input, output] => {
+            portcullis_token::install();
             use opifex::advisory::{self, Notice, Snapshot};
             let text = read(input)?;
             let key = read(&one("key")?)?;
@@ -111,6 +112,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         ["root-sign", cat] => {
+            portcullis_token::install();
             let text = read(&format!("{cat}/{}", oc::ROOT))?;
             oc::Root::parse(&text)?;
             let key = one("key")?;
@@ -149,6 +151,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
         }
         ["klp-add", cat] => klp_add(Path::new(cat), &flags),
         ["yank", cat, id, version] => {
+            portcullis_token::install();
             let key = one("key")?;
             let e = oc::yank_entry(id, version, &one("reason")?, &read(&key)?, &pub_for(&flags, &key)?, now())?;
             oc::Log::for_dir(Path::new(cat))?.append(&[e])?;
@@ -156,6 +159,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         ["head", cat] | ["publish", cat] => {
+            portcullis_token::install();
             let days = flags.get("days").and_then(|v| v.last()).map(|d| d.parse::<u64>()).transpose()
                 .map_err(|_| "--days: a number")?.unwrap_or(14);
             let h = oc::Log::open(Path::new(cat)).sign_head(&read(&one("key")?)?, now(), days)?;
@@ -188,10 +192,14 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        ["root-new", cat] => root_new(Path::new(cat), &flags),
+        ["root-new", cat] => {
+            portcullis_token::install();
+            root_new(Path::new(cat), &flags)
+        }
         ["init", cat] => init(Path::new(cat), &one("name")?, Path::new(&one("keys")?),
                               num(&flags, "roots", 3)?, num(&flags, "threshold", 2)?, num(&flags, "years", 5)?),
         ["register", cat] => {
+            portcullis_token::install();
             let key = public_of(&one("key")?)?;
             let id = oc::publisher::publisher_id(&key)?;
             let p = publisher_entry(&flags, &id, "register", &key, None)?;
@@ -202,6 +210,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         ["publisher", cat, action] if ["rotate", "scope", "recover"].contains(action) => {
+            portcullis_token::install();
             let log = oc::Log::for_dir(Path::new(cat))?;
             let id = one("id")?;
             let cur = log.replay()?.publishers.into_iter().find(|p| p.id == id).ok_or_else(|| format!("{id}: not registered"))?;

@@ -152,6 +152,19 @@ impl Trust {
         self.verify_publisher(tree, manifest_text, demand).map(|_| ())
     }
 
+    /// Verify using already-read `atrium.toml.sig` bytes (when `sig_raw` is
+    /// `None`, no signature file was present), avoiding disk re-reads.
+    pub fn verify_with_sig(
+        &self,
+        tree: &Path,
+        manifest_text: &str,
+        sig_raw: Option<&[u8]>,
+        demand: Demand,
+    ) -> Result<(), String> {
+        self.verify_publisher_with_sig(tree, manifest_text, Some(sig_raw), demand)
+            .map(|_| ())
+    }
+
     /// As [`Trust::verify`], and name the publisher: `Some(id)` (SHA-256 of
     /// the signing key's SPKI DER) when a trusted publisher signed it, `None`
     /// when trust is unconfigured and an unsigned manifest was allowed. The
@@ -160,11 +173,28 @@ impl Trust {
     pub fn verify_publisher(&self, tree: &Path, manifest_text: &str, demand: Demand)
         -> Result<Option<[u8; 32]>, String>
     {
+        self.verify_publisher_with_sig(tree, manifest_text, None, demand)
+    }
+
+    fn verify_publisher_with_sig(
+        &self,
+        tree: &Path,
+        manifest_text: &str,
+        sig_raw: Option<Option<&[u8]>>,
+        demand: Demand,
+    ) -> Result<Option<[u8; 32]>, String> {
+        let sig_bytes = || -> Vec<u8> {
+            match sig_raw {
+                Some(Some(raw)) => decode_signature(raw),
+                Some(None) => Vec::new(),
+                None => manifest_signature(&tree.join("atrium.toml.sig")),
+            }
+        };
         // ★ A dev bundle: the machine's dev key alone, never unsigned.
         if tree.file_name().and_then(|n| n.to_str()).is_some_and(is_dev) {
             let key = std::fs::read_to_string(self.dev_dir.join("public.pem"))
                 .map_err(|_| "a dev build, and this machine has no dev publisher".to_string())?;
-            let sig = manifest_signature(&tree.join("atrium.toml.sig"));
+            let sig = sig_bytes();
             return portcullis_sig::verify_trusted_publisher(manifest_text.as_bytes(), &sig, &[key])
                 .map(Some)
                 .map_err(|e| format!("a dev build not signed by this machine's dev publisher ({e:?})"));
@@ -173,7 +203,7 @@ impl Trust {
         // catalog alone, never unsigned (opifex.md §6.5, C7).
         if let Some(app_id) = tree.file_name().and_then(|n| n.to_str()) {
             if let Some(keys) = self.catalog_publisher_keys(app_id)? {
-                let sig = manifest_signature(&tree.join("atrium.toml.sig"));
+                let sig = sig_bytes();
                 return portcullis_sig::verify_trusted_publisher(manifest_text.as_bytes(), &sig, &keys)
                     .map(Some)
                     .map_err(|e| format!("{app_id}: not signed by its catalog publisher's key ({e:?})"));
@@ -193,7 +223,7 @@ impl Trust {
                 self.publishers_dir.display(), tree.display());
             return Ok(None);
         }
-        let sig = manifest_signature(&tree.join("atrium.toml.sig"));
+        let sig = sig_bytes();
         portcullis_sig::verify_trusted_publisher(manifest_text.as_bytes(), &sig, &publishers)
             .map(|id| {
                 eprintln!("portcullis: {} manifest signature verified (trusted publisher)",
@@ -270,16 +300,22 @@ pub fn load_trusted_publishers(dir: &str) -> Vec<String> {
     keys
 }
 
-/// Read the manifest signature, accepting a DER signature (openssl/cosign) or
-/// base64 text (cosign's on-disk form), auto-detected.
-pub fn manifest_signature(sig_path: &Path) -> Vec<u8> {
-    let raw = std::fs::read(sig_path).unwrap_or_default();
-    if let Ok(s) = std::str::from_utf8(&raw) {
+/// Decode raw `atrium.toml.sig` bytes, accepting a DER signature
+/// (openssl/cosign) or base64 text (cosign's on-disk form), auto-detected.
+pub fn decode_signature(raw: &[u8]) -> Vec<u8> {
+    if let Ok(s) = std::str::from_utf8(raw) {
         if let Ok(der) = portcullis_sig::sig_from_base64(s) {
             return der;
         }
     }
-    raw
+    raw.to_vec()
+}
+
+/// Read the manifest signature, accepting a DER signature (openssl/cosign) or
+/// base64 text (cosign's on-disk form), auto-detected.
+pub fn manifest_signature(sig_path: &Path) -> Vec<u8> {
+    let raw = std::fs::read(sig_path).unwrap_or_default();
+    decode_signature(&raw)
 }
 
 /// The machine's configured gate, at the operator's policy level.
