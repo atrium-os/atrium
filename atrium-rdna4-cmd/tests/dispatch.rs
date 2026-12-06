@@ -49,6 +49,14 @@ fn acquire_all_matches_the_linux_mem_sync_packet() {
     // PACKET3(ACQUIRE_MEM, 6) with the compute shader-type bit.
     assert_eq!(b.dw[0], (3 << 30) | (6 << 16) | (0x58 << 8) | 2);
     assert_eq!(&b.dw[1..], &[0, 0xffff_ffff, 0x00ff_ffff, 0, 0, 0xa, 0xc3b1]);
+
+    let mut l1 = atrium_rdna4_cmd::Blob::compute();
+    l1.acquire_l1();
+    assert_eq!(l1.dw[7], (1 << 7) | (1 << 8) | (1 << 9));
+
+    let mut wb = atrium_rdna4_cmd::Blob::compute();
+    wb.wb_l2();
+    assert_eq!(wb.dw[7], (1 << 4) | (1 << 15));
 }
 
 #[test]

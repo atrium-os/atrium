@@ -680,6 +680,28 @@ impl GpuClient {
         self.send_mutation(OP_GPU_SUBMIT_FRAME, &req)
     }
 
+    /// Zero-copy variant of [`submit_frame`](Self::submit_frame) sending an
+    /// already-encoded frame command byte slice without cloning `FrameBuilder`.
+    pub fn submit_frame_bytes(
+        &mut self,
+        fence_id: ResourceId,
+        command_buf: &[u8],
+        timeline: u64,
+    ) -> GpuClientResult<()> {
+        #[derive(serde::Serialize)]
+        struct SubmitFrameRef<'a> {
+            fence_id: ResourceId,
+            timeline: u64,
+            command_buf: &'a [u8],
+        }
+        let req = SubmitFrameRef {
+            fence_id,
+            timeline,
+            command_buf,
+        };
+        self.send_mutation(OP_GPU_SUBMIT_FRAME, &req)
+    }
+
     /// Wait for a fence to signal. Returns `Ok(true)` if signalled,
     /// `Ok(false)` if the timeout expired. `timeout_ns == u64::MAX`
     /// blocks indefinitely.

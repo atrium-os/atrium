@@ -16249,11 +16249,10 @@ pub unsafe extern "C" fn vkQueueSubmit(
                         return VK_ERROR_DEVICE_LOST;
                     }
                     if cb.frame.is_empty() { continue; }
-                    let snapshot = cb.frame.clone();
 
                     let Ok(mut cli) = client_mu.lock() else { return VK_ERROR_DEVICE_LOST; };
                     let timeline = inst.timeline.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-                    if let Err(e) = cli.submit_frame(dev.fence, snapshot, timeline) {
+                    if let Err(e) = cli.submit_frame_bytes(dev.fence, cb.frame.as_bytes(), timeline) {
                         eprintln!("atrium-vk-icd: submit_frame failed: {e}");
                         if inst.checked_compute { return VK_ERROR_DEVICE_LOST; }
                     }
@@ -16421,14 +16420,14 @@ pub unsafe extern "C" fn vkQueueSubmit2(
                     if !validate_cmdbuf_resources_live(dev, cb) {
                         return VK_ERROR_DEVICE_LOST;
                     }
-                    let snapshot = if inst.checked_compute { cb.frame.clone() } else {
-                        std::mem::replace(&mut cb.frame,
-                            aqueduct_gpu::frame::FrameBuilder::new(ATRIUM_CMDBUF_INITIAL_CAPACITY))
-                    };
-                    if snapshot.is_empty() { continue; }
+                    if cb.frame.is_empty() { continue; }
                     let Ok(mut cli) = client_mu.lock() else { return VK_ERROR_DEVICE_LOST; };
                     let timeline = inst.timeline.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-                    if let Err(e) = cli.submit_frame(dev.fence, snapshot, timeline) {
+                    let res = cli.submit_frame_bytes(dev.fence, cb.frame.as_bytes(), timeline);
+                    if !inst.checked_compute {
+                        cb.frame = aqueduct_gpu::frame::FrameBuilder::new(ATRIUM_CMDBUF_INITIAL_CAPACITY);
+                    }
+                    if let Err(e) = res {
                         eprintln!("atrium-vk-icd: submit_frame failed: {e}");
                         if inst.checked_compute { return VK_ERROR_DEVICE_LOST; }
                     }

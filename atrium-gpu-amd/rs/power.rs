@@ -242,6 +242,20 @@ pub fn plan(posture: u32, grant_w: u32, l: &Limits) -> Levers {
     Levers { cap_w, gfx_soft_max_mhz: soft, idle, profile }
 }
 
+/// Clamp a requested active DPM soft-min floor strictly into `[min_mhz, max_mhz]`
+/// (`0` keeps firmware automatic floor; invalid bounds return `0`).
+pub const fn clamp_soft_min_mhz(want: u32, min_mhz: u32, max_mhz: u32) -> u32 {
+    if want == 0 || max_mhz == 0 || min_mhz > max_mhz {
+        0
+    } else if want < min_mhz {
+        min_mhz
+    } else if want > max_mhz {
+        max_mhz
+    } else {
+        want
+    }
+}
+
 /// The levers a backend restores on stop, detach or a thermal event: the
 /// controller's own defaults (rule 6).
 pub fn defaults(l: &Limits) -> Levers {

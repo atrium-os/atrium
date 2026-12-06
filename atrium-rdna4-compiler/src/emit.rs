@@ -213,6 +213,32 @@ impl<'a> E<'a> {
                     self.valu_read_s.insert(*s);
                 }
                 let vdst_field = if d >= 256 { d - 256 } else { d };
+                // Compact `V_FMA_F32 d, s0, s1, d` into 32-bit `V_FMAC_F32` (1 dword vs 2 dwords).
+                if *name == "V_FMA_F32" && sdst.is_none() && *neg == 0 && d >= 256 && codes.len() == 3 && codes[2] == d {
+                    let pair = if codes[1] >= 256 {
+                        Some((codes[0], codes[1] - 256))
+                    } else if codes[0] >= 256 {
+                        Some((codes[1], codes[0] - 256))
+                    } else {
+                        None
+                    };
+                    if let Some((c0, v1)) = pair {
+                        self.a.emit(
+                            "V_FMAC_F32",
+                            "ENC_VOP2",
+                            &[("VDST", vdst_field as u64), ("SRC0", c0 as u64), ("VSRC1", v1 as u64)],
+                        );
+                        if c0 == LITERAL {
+                            if let Some(l) = src[..2].iter().find_map(|s| match s {
+                                O::Imm(b) if inline_const(*b).is_none() => Some(*b),
+                                _ => None,
+                            }) {
+                                self.a.words.push(l);
+                            }
+                        }
+                        return;
+                    }
+                }
                 // Compact VOP1 / VOP2 (one dword) when the operands allow it.
                 if sdst.is_none() && *neg == 0 && d >= 256 {
                     if let Some((op, enc, c0, c1)) = compact(name, &codes) {
@@ -681,5 +707,45 @@ fn compact(name: &'static str, codes: &[u16]) -> Option<(&'static str, &'static 
             has(swapped, "ENC_VOP2").then_some((swapped, "ENC_VOP2", *c1, Some(*c0)))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mir::{Class, MI, O, VRegInfo};
+    use crate::regalloc::Assignment;
+
+    fn dummy_asg(vgprs: usize, sgprs: usize) -> (Vec<VRegInfo>, Assignment) {
+        let mut info = Vec::new();
+        let mut phys = Vec::new();
+        for i in 0..vgprs {
+            info.push(VRegInfo { class: Class::V, size: 1 });
+            phys.push(i as u8);
+        }
+        for i in 0..sgprs {
+            info.push(VRegInfo { class: Class::S, size: 1 });
+            phys.push(i as u8);
+        }
+        (info, Assignment { phys, vgprs: vgprs as u32, sgprs: sgprs as u32 })
+    }
+
+    #[test]
+    fn fma_accum_compacts_to_one_dword_v_fmac_f32() {
+        let (vregs, asg) = dummy_asg(4, 0);
+        let mi = vec![MI::Valu {
+            name: "V_FMA_F32",
+            dst: O::R(2, 0),
+            sdst: None,
+            src: vec![O::R(0, 0), O::R(1, 0), O::R(2, 0)],
+            neg: 0,
+        }];
+        let words = emit(&mi, &vregs, &asg);
+        assert_eq!(words.len(), 1, "expected 1-dword V_FMAC_F32 encoding, got {words:#x?}");
+        // ENC_VOP2 bit 31 == 0, V_FMAC_F32 opcode 43 -> bits[30:25] == 43 (0x5600_0000).
+        assert_eq!(words[0] >> 25, 43);
+        assert_eq!((words[0] >> 17) & 0xff, 2);
+        assert_eq!((words[0] >> 9) & 0xff, 1);
+        assert_eq!(words[0] & 0x1ff, 256);
     }
 }

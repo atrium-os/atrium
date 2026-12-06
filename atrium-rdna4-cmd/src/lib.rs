@@ -226,6 +226,25 @@ impl Blob {
         self.packet(op::ACQUIRE_MEM, &[0, 0xffff_ffff, 0x00ff_ffff, 0, 0, 0xa, gcr])
     }
 
+    /// Scoped GPU-to-GPU barrier: invalidate per-WGP L0/L1 caches (GLK/GLV/GL1)
+    /// without evicting the coherent shared L2/Infinity Cache or instruction cache.
+    pub fn acquire_l1(&mut self) -> &mut Self {
+        const GLK_INV: u32 = 1 << 7;
+        const GLV_INV: u32 = 1 << 8;
+        const GL1_INV: u32 = 1 << 9;
+        let gcr = GLK_INV | GLV_INV | GL1_INV;
+        self.packet(op::ACQUIRE_MEM, &[0, 0xffff_ffff, 0x00ff_ffff, 0, 0, 0xa, gcr])
+    }
+
+    /// Write back dirty L2/MALL lines to memory at IB end so host CPU reads
+    /// observe GPU writes without invalidating live shader L2/I$ state mid-IB.
+    pub fn wb_l2(&mut self) -> &mut Self {
+        const GLM_WB: u32 = 1 << 4;
+        const GL2_WB: u32 = 1 << 15;
+        let gcr = GLM_WB | GL2_WB;
+        self.packet(op::ACQUIRE_MEM, &[0, 0xffff_ffff, 0x00ff_ffff, 0, 0, 0xa, gcr])
+    }
+
     /// Copy `bytes` from `src_va` to `dst_va` through L2 using CP `DMA_DATA`.
     pub fn dma_copy(&mut self, dst_va: u64, src_va: u64, mut bytes: u64) -> &mut Self {
         const DMA_DATA_CP_SYNC: u32 = 1 << 31;

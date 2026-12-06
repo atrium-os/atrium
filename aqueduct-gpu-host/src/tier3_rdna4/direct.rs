@@ -1189,6 +1189,27 @@ mod hw {
             }
         }
 
+        fn write_cmd_bo_dwords(&mut self, dwords: &[u32]) -> Result<(), String> {
+            let needed = dwords
+                .len()
+                .checked_mul(4)
+                .and_then(|n| u64::try_from(n).ok())
+                .ok_or("cmd buffer too large")?;
+            self.ensure_cmd_bo(needed)?;
+            let (mapped, bo, _) = self.cmd_bo.as_mut().expect("cmd_bo initialized");
+            if let Some(m) = mapped.as_mut() {
+                let dst = &mut m.as_mut_slice()[..needed as usize];
+                for (chunk, &w) in dst.chunks_exact_mut(4).zip(dwords.iter()) {
+                    chunk.copy_from_slice(&w.to_le_bytes());
+                }
+                Ok(())
+            } else {
+                let bytes: Vec<u8> = dwords.iter().flat_map(|w| w.to_le_bytes()).collect();
+                bo.write(0, &bytes)
+                    .map_err(|e| format!("cmd_bo write failed: {e}"))
+            }
+        }
+
         fn ensure_push_bo(&mut self) -> Result<u64, String> {
             if self.push_bo.is_none() {
                 let bo = self
@@ -2624,8 +2645,7 @@ mod hw {
             if dwords.is_empty() {
                 return Ok(());
             }
-            let bytes: Vec<u8> = dwords.iter().flat_map(|w| w.to_le_bytes()).collect();
-            self.write_cmd_bo(&bytes)?;
+            self.write_cmd_bo_dwords(dwords)?;
             let fence_val = self
                 .next_fence
                 .checked_add(1)
@@ -3788,7 +3808,7 @@ mod hw {
             comp_blob.acquire_all();
             let mut comp_has_work = false;
             type ComputeStateKey = (u64, u32, Vec<u32>, [u32; 3], u32, Option<(u64, u32, u32)>);
-            let mut last_compute_state: Option<(usize, ComputeStateKey)> = None;
+            let mut last_compute_state: Option<ComputeStateKey> = None;
             let mut pending_compute_queries = PendingQueryWrites::default();
 
             let flush_compute = |st: &mut DirectState,
@@ -3797,6 +3817,8 @@ mod hw {
                                  pending: &mut PendingQueryWrites|
              -> Result<(), String> {
                 if *has_work {
+                    blob.cs_partial_flush();
+                    blob.wb_l2();
                     blob.pad(8);
                     st.submit_ib(&blob.dw, ENGINE_COMPUTE, false)?;
                     pending.commit(|pid, q| st.mark_query_written(pid, q));
@@ -3904,7 +3926,7 @@ mod hw {
                         }
                         if comp_has_work {
                             comp_blob.cs_partial_flush();
-                            comp_blob.acquire_all();
+                            comp_blob.acquire_l1();
                         }
                     }
                     FrameOp::BindPipeline => {
@@ -4948,9 +4970,7 @@ mod hw {
                                 scratch_key,
                             );
                             if comp_has_work
-                                && last_compute_state
-                                    .as_ref()
-                                    .is_some_and(|(len, prev)| *len == comp_blob.dw.len() && *prev == state_key)
+                                && last_compute_state.as_ref().is_some_and(|prev| *prev == state_key)
                             {
                                 emit_dispatch_direct_only(&mut comp_blob, groups, [0; 3], true);
                             } else {
@@ -4969,7 +4989,7 @@ mod hw {
                                     [0; 3],
                                 );
                             }
-                            last_compute_state = Some((comp_blob.dw.len(), state_key));
+                            last_compute_state = Some(state_key);
                             comp_has_work = true;
                         } else if op == FrameOp::DispatchBase {
                             let cmd =
@@ -5000,7 +5020,8 @@ mod hw {
                                     base,
                                 );
                                 comp_blob.cs_partial_flush();
-                                comp_blob.acquire_all();
+                                comp_blob.acquire_l1();
+                                last_compute_state = None;
                                 comp_has_work = true;
                             }
                         } else {
@@ -5042,6 +5063,7 @@ mod hw {
                                 },
                             )
                             .map_err(|e| format!("dispatch_indirect failed: {e}"))?;
+                            last_compute_state = None;
                             comp_has_work = true;
                         }
                     }
@@ -6055,11 +6077,12 @@ mod hw {
                                     },
                                     [0; 3],
                                 );
+                                last_compute_state = None;
                                 comp_has_work = true;
                             }
                             if comp_has_work {
                                 comp_blob.cs_partial_flush();
-                                comp_blob.acquire_all();
+                                comp_blob.acquire_l1();
                             }
                         }
                     }
@@ -6415,6 +6438,7 @@ mod hw {
                             },
                             [0; 3],
                         );
+                        last_compute_state = None;
                         comp_has_work = true;
                     }
                     FrameOp::ResetQueryPool => {
@@ -7330,25 +7354,29 @@ mod hw {
             if st.device_lost {
                 return Err("RDNA4 direct device lost after prior GPU timeout".into());
             }
-            if let Ok(plan) = plan_direct_graphics(
-                commands,
-                |id| {
-                    st.targets.get(&id).and_then(|t| {
-                        is_fast_graphics_target(t.kind, t.pitch_bytes, COLOR_PITCH, t.samples)
-                            .then_some((t.width, t.height))
-                    })
-                },
-                |id| {
-                    st.graphics_pipelines
-                        .get(&id)
-                        .and_then(|p| p.legacy_mode.map(|m| m.stride()))
-                },
-                |id| st.buffers.get(&id).map(|b| b.logical_size),
-            ) {
-                self.execute_graphics_fast(&mut st, &plan)?;
-            } else {
-                self.execute_wave_a_frame(&mut st, commands)?;
+            let maybe_fast_gfx = commands.len() >= 2
+                && u16::from_le_bytes([commands[0], commands[1]]) == FrameOp::BeginRenderPass.as_u16();
+            if maybe_fast_gfx {
+                if let Ok(plan) = plan_direct_graphics(
+                    commands,
+                    |id| {
+                        st.targets.get(&id).and_then(|t| {
+                            is_fast_graphics_target(t.kind, t.pitch_bytes, COLOR_PITCH, t.samples)
+                                .then_some((t.width, t.height))
+                        })
+                    },
+                    |id| {
+                        st.graphics_pipelines
+                            .get(&id)
+                            .and_then(|p| p.legacy_mode.map(|m| m.stride()))
+                    },
+                    |id| st.buffers.get(&id).map(|b| b.logical_size),
+                ) {
+                    self.execute_graphics_fast(&mut st, &plan)?;
+                    return Ok(true);
+                }
             }
+            self.execute_wave_a_frame(&mut st, commands)?;
             Ok(true)
         }
 
