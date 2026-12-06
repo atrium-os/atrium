@@ -387,8 +387,8 @@ else
 fi
 
 cat > "$ESP_STAGE/efi/freebsd/loader.env" <<'EOF'
-rootdev="gpt/atrium-live:"
-currdev="gpt/atrium-live:"
+# Live installer ESP leaves rootdev/currdev unset so loader_lua.efi walks the
+# boot device's GPT partitions automatically regardless of USB/NVMe/VirtIO bus.
 EOF
 chmod 0644 "$ESP_STAGE/efi/freebsd/loader.env"
 
@@ -399,6 +399,7 @@ cat > "$ROOT_STAGE/boot/loader.conf" <<EOF
 # Native GPU drivers (atrium_gpu_*) are intentionally excluded on live media.
 kernel="kernel"
 module_path="/boot/kernel"
+console="comconsole,efi"
 autoboot_delay="5"
 boot_multicons="YES"
 loader_brand="atrium"
@@ -516,15 +517,24 @@ chmod 0644 "$ROOT_STAGE/etc/atrium/live-session.env"
 
 cat > "$ROOT_STAGE/etc/fstab" <<EOF
 # Atrium OS Live Installer /etc/fstab (read-only live root + tmpfs overlays; no disk swap)
-/dev/gpt/atrium-live	/		${ROOT_FS}	ro		0	0
-tmpfs			/tmp		tmpfs	rw,mode=1777	0	0
-tmpfs			/var/run	tmpfs	rw		0	0
+/dev/gpt/atrium-live	/				${ROOT_FS}	ro		0	0
+tmpfs			/tmp				tmpfs		rw,mode=1777	0	0
+tmpfs			/var/run			tmpfs		rw		0	0
+tmpfs			/var/tmp			tmpfs		rw,mode=1777	0	0
+tmpfs			/var/log			tmpfs		rw		0	0
+tmpfs			/atrium/sockets/installer	tmpfs		rw,mode=0755	0	0
 EOF
 chmod 0644 "$ROOT_STAGE/etc/fstab"
 
 cat > "$ROOT_STAGE/etc/rc.conf" <<'EOF'
-# Atrium OS Live Installer /etc/rc.conf (100% offline-capable, Safe Graphics)
+# Atrium OS Live Installer /etc/rc.conf (100% offline-capable, read-only root, Safe Graphics)
 hostname="atrium-live"
+root_rw_mount="NO"
+varmfs="NO"
+var_run_autosave="NO"
+entropy_file="NO"
+entropy_boot_file="NO"
+background_fsck="NO"
 dumpdev="NO"
 atrium_zram_enable="YES"
 conditord_enable="YES"
@@ -550,8 +560,10 @@ cat > "$ROOT_STAGE/etc/rc.d/conditord-live" <<'EOF'
 
 name="conditord_live"
 rcvar="conditord_enable"
-command="/usr/local/bin/conditord"
-command_args="--socket /atrium/sockets/installer/conditord.sock --live-marker /etc/atrium/live-media.marker"
+pidfile="/var/run/conditord.pid"
+procname="/usr/local/bin/conditord"
+command="/usr/sbin/daemon"
+command_args="-f -p ${pidfile} /usr/local/bin/conditord --socket /atrium/sockets/installer/conditord.sock --live-marker /etc/atrium/live-media.marker"
 start_precmd="conditord_live_prestart"
 
 conditord_live_prestart()
@@ -676,6 +688,9 @@ stage_bin "mkfs-tessera"       "$ROOT/atrium-tessera/rs/target/$RUST_TARGET/rele
 stage_bin "tessera-fsck"       "$ROOT/atrium-tessera/rs/target/$RUST_TARGET/release/tessera-fsck" 0
 stage_bin "atrium-liveupd"     "$ROOT/atrium-liveupd/target/$RUST_TARGET/release/atrium-liveupd" 0
 stage_bin "klpctl"             "$ROOT/atrium-klp/target/$RUST_TARGET/release/klpctl"             0
+stage_bin "atrium-tpm"         "$ROOT/arca/atrium-tpm/target/$RUST_TARGET/release/atrium-tpm"    0
+stage_bin "arcad"              "$ROOT/arca/arcad/target/$RUST_TARGET/release/arcad"              0
+stage_bin "arca-probe"         "$ROOT/arca/arcad/target/$RUST_TARGET/release/arca-probe"         0
 
 # Stage tessera_fs.ko and atrium_ksig.ko into /boot/kernel when built on the host.
 stage_kmod() {
@@ -692,15 +707,17 @@ stage_kmod() {
 }
 if [ "$ARCH" = "arm64" ]; then
     KLP_OBJ_DIR="$HOME/atrium-vm/klp-obj"
+    KLP_MACH_ARCH="arm64.aarch64"
 else
     KLP_OBJ_DIR="$HOME/atrium-vm/klp-obj-amd64"
+    KLP_MACH_ARCH="amd64.amd64"
 fi
 stage_kmod "tessera_fs.ko" \
-    "$KLP_OBJ_DIR/Users/girivs/src/bsd/freebsd-src/usr/src/${ARCH}.${RUST_TARGET%%-*}/sys/ATRIUM-NODEBUG/modules$ROOT/atrium-tessera/kmod/tessera_fs.ko" \
+    "$KLP_OBJ_DIR/Users/girivs/src/bsd/freebsd-src/usr/src/${KLP_MACH_ARCH}/sys/ATRIUM-NODEBUG/modules$ROOT/atrium-tessera/kmod/tessera_fs.ko" \
     "$ROOT/atrium-tessera/kmod/out/${ARCH}-ATRIUM-NODEBUG/tessera_fs.ko" \
     "$ROOT/atrium-tessera/kmod/tessera_fs.ko"
 stage_kmod "atrium_ksig.ko" \
-    "$KLP_OBJ_DIR/Users/girivs/src/bsd/freebsd-src/usr/src/${ARCH}.${RUST_TARGET%%-*}/sys/ATRIUM-NODEBUG/modules$ROOT/atrium-ksig/kmod/atrium_ksig.ko" \
+    "$KLP_OBJ_DIR/Users/girivs/src/bsd/freebsd-src/usr/src/${KLP_MACH_ARCH}/sys/ATRIUM-NODEBUG/modules$ROOT/atrium-ksig/kmod/atrium_ksig.ko" \
     "$ROOT/atrium-ksig/kmod/atrium_ksig.ko"
 
 # ── 7. Stage verifiable base OS payload + MANIFEST.sha256 ──
@@ -722,6 +739,7 @@ else
         "$PAYLOAD_TREE/etc/atrium" \
         "$PAYLOAD_TREE/etc/rc.d" \
         "$PAYLOAD_TREE/usr/local/bin" \
+        "$PAYLOAD_TREE/usr/local/etc/atrium" \
         "$PAYLOAD_TREE/usr/local/share/atrium/bundles" \
         "$PAYLOAD_TREE/usr/share/fonts/atrium/phosphor" \
         "$PAYLOAD_TREE/usr/share/fonts/atrium/ibm-plex" \
@@ -733,6 +751,10 @@ else
 
     printf 'atrium-base-payload\narch=%s\n' "$ARCH" > "$PAYLOAD_TREE/etc/atrium/release"
     chmod 0644 "$PAYLOAD_TREE/etc/atrium/release"
+    if [ -f "$ROOT/etc/atrium.devfs.rules" ]; then
+        cp "$ROOT/etc/atrium.devfs.rules" "$PAYLOAD_TREE/usr/local/etc/atrium/devfs.rules"
+        chmod 0644 "$PAYLOAD_TREE/usr/local/etc/atrium/devfs.rules"
+    fi
     cp "$ROOT_STAGE/usr/share/fonts/atrium/phosphor/Phosphor.ttf" \
         "$PAYLOAD_TREE/usr/share/fonts/atrium/phosphor/Phosphor.ttf"
     for font_file in "$ROOT_STAGE/usr/share/fonts/atrium/ibm-plex"/*.ttf; do
@@ -767,14 +789,18 @@ else
             chmod 0555 "$PAYLOAD_TREE/boot/kernel/$target_kmod"
         fi
     done
-    for target_bin in atrium-oobe frescod tactusd atrium-liveupd klpctl; do
+    for target_bin in atrium-oobe frescod tactusd atrium-liveupd klpctl atrium-tpm arcad arca-probe; do
         if [ -f "$ROOT_STAGE/usr/local/bin/$target_bin" ]; then
             cp "$ROOT_STAGE/usr/local/bin/$target_bin" "$PAYLOAD_TREE/usr/local/bin/$target_bin"
             chmod 0755 "$PAYLOAD_TREE/usr/local/bin/$target_bin"
         fi
     done
 
-    tar -cf "$PAYLOAD_STAGE/$PAYLOAD_NAME" -C "$PAYLOAD_TREE" .
+    if [ "$(uname -s)" = "Darwin" ]; then
+        COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf "$PAYLOAD_STAGE/$PAYLOAD_NAME" -C "$PAYLOAD_TREE" .
+    else
+        tar -cf "$PAYLOAD_STAGE/$PAYLOAD_NAME" -C "$PAYLOAD_TREE" .
+    fi
     chmod 0644 "$PAYLOAD_STAGE/$PAYLOAD_NAME"
 fi
 

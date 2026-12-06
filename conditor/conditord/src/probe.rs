@@ -293,6 +293,43 @@ impl HardwareProbe for BsdHardwareProbe {
 }
 
 #[cfg(target_os = "freebsd")]
+fn parse_bool_kenv(val: &str) -> Option<bool> {
+    match val.trim() {
+        "1" | "true" | "yes" | "on" | "enabled" => Some(true),
+        "0" | "false" | "no" | "off" | "disabled" => Some(false),
+        _ => None,
+    }
+}
+
+/// Parse `atrium-tpm sb-status` output into `(secure_boot, setup_mode)`.
+pub fn parse_atrium_tpm_sb_status(text: &str) -> Option<(bool, bool)> {
+    if text.len() > 4096 {
+        return None;
+    }
+    let mut sb = None;
+    let mut sm = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("secure_boot:") {
+            sb = match v.trim() {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+        } else if let Some(v) = line.strip_prefix("setup_mode:") {
+            sm = match v.trim() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            };
+        }
+    }
+    match (sb, sm) {
+        (Some(s), Some(m)) => Some((s, m)),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "freebsd")]
 mod freebsd_impl {
     use super::*;
     use conditor_proto::{
@@ -431,6 +468,54 @@ mod freebsd_impl {
         } else {
             None
         }
+    }
+
+    fn kenv_string(name: &str) -> Option<String> {
+        let cname = CString::new(name).ok()?;
+        let mut buf = [0u8; 256];
+        // SAFETY: `cname` is NUL-terminated and `buf` has capacity 256 (`KENV_MVALLEN + 1`).
+        let rc = unsafe {
+            libc::kenv(
+                0,
+                cname.as_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len() as libc::c_int,
+            )
+        };
+        if rc < 0 {
+            return None;
+        }
+        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        std::str::from_utf8(&buf[..nul]).ok().map(str::to_string)
+    }
+
+    fn probe_efi_secure_boot() -> (bool, bool) {
+        for bin in ["/usr/local/bin/atrium-tpm", "atrium-tpm"] {
+            if let Ok(out) = std::process::Command::new(bin).arg("sb-status").output() {
+                if out.status.success() {
+                    if let Ok(txt) = std::str::from_utf8(&out.stdout) {
+                        if let Some((sb, sm)) = super::parse_atrium_tpm_sb_status(txt) {
+                            return (sb, sm);
+                        }
+                    }
+                }
+            }
+        }
+
+        let kenv_sb = kenv_string("atrium.efi.secure_boot")
+            .as_deref()
+            .and_then(super::parse_bool_kenv);
+        let kenv_sm = kenv_string("atrium.efi.setup_mode")
+            .as_deref()
+            .and_then(super::parse_bool_kenv);
+        if kenv_sb.is_some() || kenv_sm.is_some() {
+            return (kenv_sb.unwrap_or(false), kenv_sm.unwrap_or(false));
+        }
+
+        (
+            sysctl_i32("machdep.efi.secure_boot").unwrap_or(0) == 1,
+            sysctl_i32("machdep.efi.setup_mode").unwrap_or(0) == 1,
+        )
     }
 
     fn sysctl_u64(name: &str) -> Option<u64> {
@@ -691,8 +776,11 @@ mod freebsd_impl {
         let boot_method = sysctl_string("machdep.bootmethod")
             .map(|s| parse_bootmethod(&s))
             .unwrap_or(FirmwareKind::Uefi);
-        let secure_boot = sysctl_i32("machdep.efi.secure_boot").unwrap_or(0) == 1;
-        let setup_mode = sysctl_i32("machdep.efi.setup_mode").unwrap_or(0) == 1;
+        let (secure_boot, setup_mode) = if boot_method == FirmwareKind::Uefi {
+            probe_efi_secure_boot()
+        } else {
+            (false, false)
+        };
         let firmware = FirmwareInfo {
             boot_method,
             secure_boot,
@@ -824,5 +912,26 @@ mod tests {
             map_bootfb_source(atrium_bootfb::FramebufferSource::Unknown),
             BootFbSource::Unknown
         );
+    }
+
+    #[test]
+    fn parse_atrium_tpm_sb_status_covers_setup_user_and_invalid() {
+        assert_eq!(
+            parse_atrium_tpm_sb_status(
+                "secure_boot: off\nsetup_mode: true\npk_present: false\n"
+            ),
+            Some((false, true))
+        );
+        assert_eq!(
+            parse_atrium_tpm_sb_status(
+                "secure_boot: on\nsetup_mode: false\npk_present: true\n"
+            ),
+            Some((true, false))
+        );
+        assert_eq!(
+            parse_atrium_tpm_sb_status("secure_boot: off\nsetup_mode: unknown\n"),
+            None
+        );
+        assert_eq!(parse_atrium_tpm_sb_status("nonsense"), None);
     }
 }

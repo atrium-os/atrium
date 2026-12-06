@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -51,6 +51,7 @@ pub trait SystemOps: Send + Sync {
     fn unpack_verified_payload(&self, payload_dir: &Path, target_root: &Path) -> Result<(), String>;
     fn chmod_path(&self, path: &Path, mode: u32) -> Result<(), String>;
     fn write_file_atomic(&self, path: &Path, contents: &[u8], mode: u32) -> Result<(), String>;
+    fn read_file_optional(&self, path: &Path) -> Result<Option<String>, String>;
     fn copy_file_atomic(&self, src: &Path, dst: &Path, mode: u32) -> Result<(), String>;
     fn path_exists(&self, path: &Path) -> bool;
     fn remove_dir_all(&self, path: &Path) -> Result<(), String>;
@@ -219,6 +220,30 @@ impl SystemOps for RealFreeBsdOps {
         }
         Self::fsync_dir(parent)?;
         Ok(())
+    }
+
+    fn read_file_optional(&self, path: &Path) -> Result<Option<String>, String> {
+        let f = match File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("open '{}' failed: {e}", path.display())),
+        };
+        let meta = f
+            .metadata()
+            .map_err(|e| format!("stat '{}' failed: {e}", path.display()))?;
+        if meta.len() > 64 * 1024 {
+            return Err(format!("optional config '{}' exceeds 64 KiB cap", path.display()));
+        }
+        let mut buf = Vec::new();
+        f.take(64 * 1024 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("read '{}' failed: {e}", path.display()))?;
+        if buf.len() > 64 * 1024 {
+            return Err(format!("optional config '{}' exceeds 64 KiB cap", path.display()));
+        }
+        String::from_utf8(buf)
+            .map(Some)
+            .map_err(|e| format!("invalid UTF-8 in '{}': {e}", path.display()))
     }
 
     fn copy_file_atomic(&self, src: &Path, dst: &Path, mode: u32) -> Result<(), String> {
@@ -418,6 +443,15 @@ impl SystemOps for MockSystemOps {
             .insert(path.to_path_buf(), contents.to_vec());
         self.modes.lock().unwrap().insert(path.to_path_buf(), mode);
         Ok(())
+    }
+
+    fn read_file_optional(&self, path: &Path) -> Result<Option<String>, String> {
+        Ok(self
+            .files
+            .lock()
+            .unwrap()
+            .get(path)
+            .and_then(|b| std::str::from_utf8(b).ok().map(str::to_string)))
     }
 
     fn copy_file_atomic(&self, src: &Path, dst: &Path, mode: u32) -> Result<(), String> {
@@ -641,6 +675,87 @@ pub fn render_loader_conf(validation: &PlanValidation, dev: &str) -> String {
         }
     }
     out.push_str("vfs.root.mountfrom.options=\"rw\"\n");
+    out
+}
+
+fn loader_conf_key_allowed(key: &str) -> bool {
+    matches!(
+        key,
+        "kernel"
+            | "module_path"
+            | "console"
+            | "autoboot_delay"
+            | "boot_serial"
+            | "boot_multicons"
+            | "comconsole_port"
+            | "comconsole_speed"
+            | "comconsole_pcidev"
+            | "kern.sched.name"
+            | "kern.kld.require_sig"
+            | "kern.klp.boot_keys"
+    ) || key.starts_with("acpi.")
+        || key.starts_with("hint.")
+}
+
+/// Merge allowlisted base `/boot/loader.conf` entries from `existing` with the
+/// authoritative Tessera root + kernel signature lines from [`render_loader_conf`].
+pub fn merge_loader_conf(
+    existing: Option<&str>,
+    validation: &PlanValidation,
+    dev: &str,
+) -> String {
+    let mut kept = Vec::new();
+    let mut has_sched = false;
+
+    if let Some(text) = existing {
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty()
+                || line.starts_with('#')
+                || line.len() > 1024
+                || line.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                continue;
+            }
+            let Some((raw_key, raw_val)) = line.split_once('=') else {
+                continue;
+            };
+            let key = raw_key.trim();
+            if key.is_empty()
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_'))
+            {
+                continue;
+            }
+            if matches!(
+                key,
+                "tessera_fs_load"
+                    | "atrium_ksig_load"
+                    | "vfs.root.mountfrom"
+                    | "vfs.root.mountfrom.options"
+            ) {
+                continue;
+            }
+            if loader_conf_key_allowed(key) {
+                if key == "kern.sched.name" {
+                    has_sched = true;
+                }
+                kept.push(format!("{key}={}", raw_val.trim()));
+            }
+        }
+    }
+
+    if !has_sched {
+        kept.push("kern.sched.name=\"Laminar\"".to_string());
+    }
+
+    let mut out = String::new();
+    for line in kept {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out.push_str(&render_loader_conf(validation, dev));
     out
 }
 
@@ -920,13 +1035,21 @@ where
         ops.write_file_atomic(&stage_dir.join("etc/fstab"), fstab.as_bytes(), 0o644)?;
 
         // Write /etc/rc.conf (dumpdev="NO", atrium_zram_enable="YES", no conditord!)
-        let rc_conf = render_rc_conf(plan, validation, resolved.zram_backing_dev.as_deref())?;
+        let mut rc_conf = render_rc_conf(plan, validation, resolved.zram_backing_dev.as_deref())?;
+        if ops.path_exists(&stage_dir.join("usr/local/etc/atrium/devfs.rules")) {
+            rc_conf.push_str("devfs_load_rulesets=\"YES\"\n");
+            rc_conf.push_str(
+                "devfs_rulesets=\"/etc/defaults/devfs.rules /etc/devfs.rules /usr/local/etc/atrium/devfs.rules\"\n",
+            );
+        }
         ops.write_file_atomic(&stage_dir.join("etc/rc.conf"), rc_conf.as_bytes(), 0o644)?;
 
-        // Write /boot/loader.conf (atrium_ksig verifier + BIOS vfs.root.mountfrom when needed)
-        let loader_conf = render_loader_conf(validation, dev);
+        // Write /boot/loader.conf (preserve allowlisted base boot-trust/console tunables + Tessera root)
+        let loader_conf_path = stage_dir.join("boot/loader.conf");
+        let existing_loader_conf = ops.read_file_optional(&loader_conf_path)?;
+        let loader_conf = merge_loader_conf(existing_loader_conf.as_deref(), validation, dev);
         ops.write_file_atomic(
-            &stage_dir.join("boot/loader.conf"),
+            &loader_conf_path,
             loader_conf.as_bytes(),
             0o644,
         )?;
@@ -2089,5 +2212,70 @@ mod tests {
         let rc = ops.written_file("etc/rc.conf").unwrap();
         assert!(rc.contains("atrium_zram_backing=\"gpt/atrium-zram-"));
         assert!(!rc.contains(".eli"));
+    }
+
+    #[test]
+    fn merge_loader_conf_preserves_boot_trust_and_filters_unsafe_tunables() {
+        let hw = MockHardwareProbe::default_uefi().report;
+        let disks = MockDiskProbe::default_dual_disk().list_disks(1).unwrap();
+        let target = disks.disks.iter().find(|d| d.identity.dev_node == "nda0").unwrap();
+        let plan = make_plan(
+            &target.identity,
+            PartitionStrategy::GuidedErase {
+                boot_layout: BootLayout::UefiGpt,
+            },
+        );
+        let validation = validate_plan_invariants(&plan, target, &hw.firmware);
+        assert!(validation.valid);
+        let existing = "\
+            # comment\n\
+            kernel=\"kernel\"\n\
+            console=\"comconsole,efi\"\n\
+            kern.klp.boot_keys=\"deadbeef:04cafe\"\n\
+            kern.kld.require_sig=\"1\"\n\
+            boot_single=\"YES\"\n\
+            kern.securelevel=\"-1\"\n\
+            vfs.root.mountfrom=\"ufs:/dev/gpt/wrong\"\n";
+        let merged = merge_loader_conf(Some(existing), &validation, "nda0");
+        assert!(merged.contains("kernel=\"kernel\"\n"));
+        assert!(merged.contains("console=\"comconsole,efi\"\n"));
+        assert!(merged.contains("kern.klp.boot_keys=\"deadbeef:04cafe\"\n"));
+        assert!(merged.contains("kern.kld.require_sig=\"1\"\n"));
+        assert!(merged.contains("kern.sched.name=\"Laminar\"\n"));
+        assert!(merged.contains(&format!(
+            "vfs.root.mountfrom=\"tessera:/dev/gpt/{}\"\n",
+            validation.root_gpt_label
+        )));
+        assert!(!merged.contains("boot_single"));
+        assert!(!merged.contains("kern.securelevel"));
+        assert!(!merged.contains("ufs:/dev/gpt/wrong"));
+    }
+
+    #[test]
+    fn rc_conf_includes_atrium_devfs_rulesets_when_present() {
+        let hw = MockHardwareProbe::default_uefi().report;
+        let probe = MockDiskProbe::default_dual_disk();
+        let disks = probe.list_disks(1).unwrap();
+        let target = disks.disks.iter().find(|d| d.identity.dev_node == "nda0").unwrap();
+        let plan = make_plan(
+            &target.identity,
+            PartitionStrategy::GuidedErase {
+                boot_layout: BootLayout::UefiGpt,
+            },
+        );
+        let validation = validate_plan_invariants(&plan, target, &hw.firmware);
+        assert!(validation.valid);
+
+        let ops = MockSystemOps::new().with_existing_path("usr/local/etc/atrium/devfs.rules");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let tracker = Arc::new(Mutex::new(None));
+        execute_install_pipeline(&plan, &validation, &hw, &probe, &ops, &cancel, &tracker, |_| {})
+            .unwrap();
+
+        let rc = ops.written_file("etc/rc.conf").unwrap();
+        assert!(rc.contains("devfs_load_rulesets=\"YES\"\n"));
+        assert!(rc.contains(
+            "devfs_rulesets=\"/etc/defaults/devfs.rules /etc/devfs.rules /usr/local/etc/atrium/devfs.rules\"\n"
+        ));
     }
 }
