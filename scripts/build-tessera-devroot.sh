@@ -64,15 +64,23 @@ mkdir -p $T/dev $T/proc $T/tmp $T/mnt $T/media $T/var $T/mnt/host
 chmod 1777 $T/tmp
 mtree -deU -f $T/etc/mtree/BSD.var.dist -p $T/var >/dev/null 2>&1 || true
 
-echo "=== kernel + tessera_fs.ko + lua loader ==="
+echo "=== kernel + tessera_fs.ko + atrium_ksig.ko + lua loader ==="
 mkdir -p $T/boot/kernel
-cp /boot/laminar/kernel $T/boot/kernel/kernel
+KSRC=""
+if [ -f /boot/atrium/kernel ]; then
+    KSRC=/boot/atrium
+elif [ -f /boot/laminar/kernel ]; then
+    KSRC=/boot/laminar
+else
+    KSRC=/boot/kernel
+fi
+cp "$KSRC/kernel" $T/boot/kernel/kernel
 # Modules built alongside the Atrium kernel (zfs, pf, ...) come too.
-cp /boot/laminar/*.ko $T/boot/kernel/ 2>/dev/null || true
+cp "$KSRC"/*.ko $T/boot/kernel/ 2>/dev/null || true
 # loader.conf preloads p9fs; portcullis jails need nullfs + unionfs. All must be
 # built from the SAME tree as the kernel: a stock /boot/kernel copy fails
 # with "depends on kernel - version mismatch", and jails then die at
-# mount_nullfs. If /boot/laminar lacks them, build them from /usr/src (the
+# mount_nullfs. If $KSRC lacks them, build them from /usr/src (the
 # fork tree).
 for m in p9fs nullfs unionfs tmpfs fdescfs; do
     [ -e $T/boot/kernel/$m.ko ] && continue
@@ -81,6 +89,12 @@ for m in p9fs nullfs unionfs tmpfs fdescfs; do
     cp $o/$m.ko $T/boot/kernel/
 done
 cp "$KMOD" $T/boot/kernel/tessera_fs.ko
+for _ksig in /boot/modules/atrium_ksig.ko /boot/kernel/atrium_ksig.ko /mnt/host/atrium-ksig/kmod/atrium_ksig.ko; do
+    if [ -f "$_ksig" ]; then
+        cp "$_ksig" $T/boot/kernel/atrium_ksig.ko
+        break
+    fi
+done
 cp -a /boot/lua $T/boot/lua
 cp -a /boot/defaults $T/boot/defaults
 cp -a /boot/device.hints $T/boot/device.hints 2>/dev/null || true
@@ -90,9 +104,11 @@ cat > $T/boot/loader.conf <<'EOF'
 kernel="kernel"
 module_path="/boot/kernel"
 tessera_fs_load="YES"
+atrium_ksig_load="YES"
 p9fs_load="YES"
 nullfs_load="YES"
 vfs.root.mountfrom="tessera:/dev/vtbd0p2"
+vfs.root.mountfrom.options="rw"
 kern.sched.name="Laminar"
 autoboot_delay="2"
 EOF
@@ -118,10 +134,19 @@ EOF
 # empty, so every jail is refused. ZFS-only and identity lines are dropped;
 # the devroot lines below come last and win.
 grep -vE '^(zfs_enable|zfsd_enable|zpool_[a-z]*|growfs_enable|hostname|ifconfig_[A-Za-z0-9_]*|kld_list)=' /etc/rc.conf > $T/etc/rc.conf 2>/dev/null || true
+for _rc in atrium-ab-commit atrium-liveupd; do
+    if [ -f "/mnt/host/etc/rc.d/$_rc" ]; then
+        install -m 755 "/mnt/host/etc/rc.d/$_rc" "$T/etc/rc.d/$_rc"
+    elif [ -f "/etc/rc.d/$_rc" ]; then
+        install -m 755 "/etc/rc.d/$_rc" "$T/etc/rc.d/$_rc"
+    fi
+done
 cat >> $T/etc/rc.conf <<'EOF'
 hostname="atrium-devroot"
 ifconfig_vtnet0="DHCP"
 sshd_enable="YES"
+atrium_ab_commit_enable="YES"
+atrium_liveupd_enable="YES"
 sendmail_enable="NONE"
 sendmail_submit_enable="NO"
 sendmail_outbound_enable="NO"

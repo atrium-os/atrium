@@ -395,12 +395,13 @@ ph_kernel() {
         || die "kernel-toolchain failed" "See $LOGS/kernel-toolchain.log"
     ok "kernel toolchain"
 
-    head_ "cross-building the FreeBSD kernel (~2-3 min)"
-    fbsd_make -j"$JOBS" buildkernel KERNCONF=GENERIC \
+    KERNCONF="${KERNCONF:-ATRIUM-NODEBUG}"
+    head_ "cross-building the FreeBSD kernel ($KERNCONF)"
+    fbsd_make -j"$JOBS" buildkernel KERNCONF="$KERNCONF" \
         > "$LOGS/buildkernel.log" 2>&1 \
         || die "buildkernel failed" "See $LOGS/buildkernel.log"
 
-    k=$(find "$OBJDIR" -path '*arm64.aarch64/sys/GENERIC/kernel' -type f | head -1)
+    k=$(find "$OBJDIR" -path "*arm64.aarch64/sys/${KERNCONF}/kernel" -type f | head -1)
     [ -n "$k" ] || die "buildkernel exited 0 but produced no kernel" "See $LOGS/buildkernel.log"
     # Prove it is an aarch64 kernel AND that it is ours, not stock: the Laminar
     # scheduler only exists on the atrium-os branch.
@@ -411,16 +412,24 @@ ph_kernel() {
     [ "${n:-0}" -gt 0 ] || die "the kernel has no Laminar symbols" \
 "That means stock FreeBSD was built rather than the Atrium fork. Check
 freebsd-src is on the atrium-os branch."
-    ok "kernel built ($n Laminar symbols) -> $k"
+    "$nm_bin" "$k" 2>/dev/null | grep -q 'klp_register_verifier' \
+        || die "the kernel has no KLP symbols (klp_register_verifier missing)" \
+"Check KERNCONF=$KERNCONF builds options KLP on atrium-os."
+    ok "kernel built ($KERNCONF, $n Laminar symbols) -> $k"
     echo "$k" > "$STATE/kernel.path"
+    echo "$KERNCONF" > "$STATE/kernel.conf"
 }
 
 ph_kmod() {
     kd="$REPO/atrium-tessera/kmod"
     head_ "cross-building tessera_fs.ko"
     rm -f "$kd/tessera_fs.ko"
+    kmod_extra=""
+    if [ -z "${RUSTC:-}" ] || [ -z "${BINDGEN:-}" ] || [ -z "${RUSTFMT:-}" ]; then
+        kmod_extra="TESSERA_C_DECODE=1"
+    fi
     fbsd_make buildenv \
-        BUILDENV_SHELL="/bin/sh -c 'cd $kd && make -j$JOBS SYSDIR=$FBSD_SRC/sys'" \
+        BUILDENV_SHELL="/bin/sh -c 'cd $kd && make -j$JOBS SYSDIR=$FBSD_SRC/sys $kmod_extra'" \
         > "$LOGS/kmod.log" 2>&1 \
         || die "tessera_fs.ko build failed" "See $LOGS/kmod.log"
     [ -f "$kd/tessera_fs.ko" ] || die "kmod build exited 0 but produced no .ko" "See $LOGS/kmod.log"
@@ -575,7 +584,7 @@ ph_userspace() {
       "forum-wm||forum-wm" \
       "forum-bar||forum-bar" \
       "forum-dock||forum-dock" \
-      "atrium-tessera/rs|-p tessera-tools|tessera-fsck tessera-stat tessera-repack tessera-reindex" \
+      "atrium-tessera/rs|-p tessera-tools|mkfs-tessera tessera-fsck tessera-stat tessera-repack tessera-reindex" \
       "atrium-liveupd|--bin atrium-liveupd|atrium-liveupd" \
       "atrium-klp|--bin klpctl|klpctl"
     for spec in "$@"; do
@@ -737,10 +746,16 @@ ph_stage() {
     done
     k=$(cat "$STATE/kernel.path" 2>/dev/null)
     [ -n "$k" ] && [ -f "$k" ] && cp "$k" "$DIST/boot/kernel"
-    cp "$REPO/atrium-tessera/kmod/tessera_fs.ko" "$DIST/kmod/" 2>/dev/null || true
+    if [ -f "$REPO/atrium-tessera/kmod/tessera_fs.ko" ]; then
+        cp "$REPO/atrium-tessera/kmod/tessera_fs.ko" "$DIST/kmod/"
+    else
+        tko=$(find "$OBJDIR" -path '*atrium-tessera/kmod/tessera_fs.ko' -type f 2>/dev/null | head -1)
+        [ -n "$tko" ] && [ -f "$tko" ] && cp "$tko" "$DIST/kmod/tessera_fs.ko" || true
+    fi
     cp "$REPO/atrium-ksig/kmod/atrium_ksig.ko" "$DIST/kmod/" 2>/dev/null || true
     for spec in portcullis:portcullisd portcullis:portcullis portcullis:opifex \
                 frescod:frescod forum-wm:forum-wm forum-bar:forum-bar forum-dock:forum-dock \
+                atrium-tessera/rs:mkfs-tessera \
                 atrium-tessera/rs:tessera-fsck atrium-tessera/rs:tessera-stat \
                 atrium-tessera/rs:tessera-repack atrium-tessera/rs:tessera-reindex \
                 atrium-liveupd:atrium-liveupd atrium-klp:klpctl; do
@@ -805,11 +820,12 @@ fi
 echo "== tessera module =="
 if [ -f "$D/kmod/tessera_fs.ko" ]; then
     cp "$D/kmod/tessera_fs.ko" /boot/modules/ 2>/dev/null || cp "$D/kmod/tessera_fs.ko" /boot/kernel/
+    grep -q '^tessera_fs_load' /boot/loader.conf 2>/dev/null || echo 'tessera_fs_load="YES"' >> /boot/loader.conf
     # nullfs must be preloaded, not demand-loaded: an on-demand load races jail
     # mounts and panics getnewvnode intermittently.
     grep -q '^nullfs_load' /boot/loader.conf 2>/dev/null || echo 'nullfs_load="YES"' >> /boot/loader.conf
     grep -q '^tpm_load' /boot/loader.conf 2>/dev/null || echo 'tpm_load="YES"' >> /boot/loader.conf
-    echo "  installed tessera_fs.ko + ensured nullfs_load=YES, tpm_load=YES"
+    echo "  installed tessera_fs.ko + ensured tessera_fs_load=YES, nullfs_load=YES, tpm_load=YES"
 fi
 
 echo "== bootless updates (ksig + liveupd) =="

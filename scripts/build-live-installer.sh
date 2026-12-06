@@ -345,12 +345,23 @@ else
 
 # ── 1. Resolve & stage UEFI bootloader (\EFI\BOOT\BOOT{AA64,X64}.EFI + \EFI\atrium\loader.efi) ──
 if [ -z "$LOADER_PATH" ]; then
-    for cand in \
-        "$SYSROOT_DEFAULT/boot/loader_lua.efi" \
-        "$SYSROOT_DEFAULT/boot/loader.efi" \
-        "/boot/loader_lua.efi" \
-        "/boot/loader.efi"
-    do
+    if [ "$ARCH" = "arm64" ]; then
+        set -- \
+            "/tmp/atrium-p5b-obj/Users/girivs/src/bsd/freebsd-src/usr/src/arm64.aarch64/stand/efi/loader_lua/loader_lua.efi" \
+            "$HOME/atrium-vm/klp-obj/Users/girivs/src/bsd/freebsd-src/usr/src/arm64.aarch64/stand/efi/loader_lua/loader_lua.efi" \
+            "$SYSROOT_DEFAULT/boot/loader_lua.efi" \
+            "$SYSROOT_DEFAULT/boot/loader.efi" \
+            "/boot/loader_lua.efi" \
+            "/boot/loader.efi"
+    else
+        set -- \
+            "$HOME/atrium-vm/klp-obj-amd64/Users/girivs/src/bsd/freebsd-src/usr/src/amd64.amd64/stand/efi/loader_lua/loader_lua.efi" \
+            "$SYSROOT_DEFAULT/boot/loader_lua.efi" \
+            "$SYSROOT_DEFAULT/boot/loader.efi" \
+            "/boot/loader_lua.efi" \
+            "/boot/loader.efi"
+    fi
+    for cand in "$@"; do
         if [ -f "$cand" ]; then
             LOADER_PATH="$cand"
             break
@@ -665,6 +676,27 @@ stage_bin "tessera-fsck"       "$ROOT/atrium-tessera/rs/target/$RUST_TARGET/rele
 stage_bin "atrium-liveupd"     "$ROOT/atrium-liveupd/target/$RUST_TARGET/release/atrium-liveupd" 0
 stage_bin "klpctl"             "$ROOT/atrium-klp/target/$RUST_TARGET/release/klpctl"             0
 
+# Stage tessera_fs.ko and atrium_ksig.ko into /boot/kernel when built on the host.
+stage_kmod() {
+    _ko="$1"
+    shift
+    for _cand in "$@"; do
+        if [ -f "$_cand" ]; then
+            cp "$_cand" "$ROOT_STAGE/boot/kernel/$_ko"
+            chmod 0555 "$ROOT_STAGE/boot/kernel/$_ko"
+            return 0
+        fi
+    done
+    return 0
+}
+stage_kmod "tessera_fs.ko" \
+    "$HOME/atrium-vm/klp-obj/Users/girivs/src/bsd/freebsd-src/usr/src/${ARCH}.${RUST_TARGET%%-*}/sys/ATRIUM-NODEBUG/modules$ROOT/atrium-tessera/kmod/tessera_fs.ko" \
+    "$ROOT/atrium-tessera/kmod/out/${ARCH}-ATRIUM-NODEBUG/tessera_fs.ko" \
+    "$ROOT/atrium-tessera/kmod/tessera_fs.ko"
+stage_kmod "atrium_ksig.ko" \
+    "$HOME/atrium-vm/klp-obj/Users/girivs/src/bsd/freebsd-src/usr/src/${ARCH}.${RUST_TARGET%%-*}/sys/ATRIUM-NODEBUG/modules$ROOT/atrium-ksig/kmod/atrium_ksig.ko" \
+    "$ROOT/atrium-ksig/kmod/atrium_ksig.ko"
+
 # ── 7. Stage verifiable base OS payload + MANIFEST.sha256 ──
 # Target payload strictly excludes conditord and /etc/atrium/live-media* markers!
 if [ -n "$PAYLOAD_TAR" ]; then
@@ -723,6 +755,12 @@ else
         cp "$ROOT_STAGE/etc/rc.d/atrium-liveupd" "$PAYLOAD_TREE/etc/rc.d/atrium-liveupd"
         chmod 0755 "$PAYLOAD_TREE/etc/rc.d/atrium-liveupd"
     fi
+    for target_kmod in tessera_fs.ko atrium_ksig.ko; do
+        if [ -f "$ROOT_STAGE/boot/kernel/$target_kmod" ]; then
+            cp "$ROOT_STAGE/boot/kernel/$target_kmod" "$PAYLOAD_TREE/boot/kernel/$target_kmod"
+            chmod 0555 "$PAYLOAD_TREE/boot/kernel/$target_kmod"
+        fi
+    done
     for target_bin in atrium-oobe frescod tactusd atrium-liveupd klpctl; do
         if [ -f "$ROOT_STAGE/usr/local/bin/$target_bin" ]; then
             cp "$ROOT_STAGE/usr/local/bin/$target_bin" "$PAYLOAD_TREE/usr/local/bin/$target_bin"

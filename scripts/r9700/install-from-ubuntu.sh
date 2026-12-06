@@ -10,7 +10,7 @@
 #   sudo sh install-from-ubuntu.sh boot-once         # efibootmgr --bootnext Atrium, then reboot yourself
 #
 # <bundle> is atrium-r9700-<date>.tar from scripts/r9700/make-image.sh:
-# root.ufs.zst (UFS2, label atriumroot), loader.efi, SHA256.
+# root.tessera.zst (default Tessera root, or root.ufs.zst fallback), loader.efi, SHA256.
 set -eu
 LABEL=atrium            # GPT partition name
 UFSTYPE=a503            # sgdisk code for freebsd-ufs (loader.efi looks for this type)
@@ -62,11 +62,18 @@ install)
     T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
     tar -xf "$B" -C "$T"
     (cd "$T" && sha256sum -c SHA256) || die "bundle checksum"
-    sz=$(zstd -lv "$T/root.ufs.zst" 2>/dev/null | awk '/Decompressed Size/ {gsub(/[(),]/,""); print $(NF-1)}')
+    if [ -f "$T/root.tessera.zst" ]; then
+        IMG_FILE="$T/root.tessera.zst"
+    elif [ -f "$T/root.ufs.zst" ]; then
+        IMG_FILE="$T/root.ufs.zst"
+    else
+        die "bundle contains neither root.tessera.zst nor root.ufs.zst"
+    fi
+    sz=$(zstd -lv "$IMG_FILE" 2>/dev/null | awk '/Decompressed Size/ {gsub(/[(),]/,""); print $(NF-1)}')
     psz=$(blockdev --getsize64 "$DEV")
     [ -z "$sz" ] || [ "$sz" -le "$psz" ] || die "image $sz > partition $psz"
-    echo "writing root image to $DEV"
-    zstd -dc "$T/root.ufs.zst" | dd of="$DEV" bs=4M conv=fsync status=progress
+    echo "writing root image ($(basename "$IMG_FILE")) to $DEV"
+    zstd -dc "$IMG_FILE" | dd of="$DEV" bs=4M conv=fsync status=progress
     mkdir -p "$ESP_MNT/EFI/atrium"
     install -m 644 "$T/loader.efi" "$ESP_MNT/EFI/atrium/loader.efi"
     net_conf

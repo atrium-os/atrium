@@ -72,7 +72,11 @@ testboot)
     mcopy -i "$T/esp.img" "$T/net.conf" "$T/authorized_keys" ::/EFI/atrium/
     dd if="$T/esp.img" of="$T/disk.img" bs=512 seek=2048 conv=notrunc status=none
     s3=$(sgdisk -i 3 "$T/disk.img" | awk '/First sector/ {print $3}')
-    zstd -q -dc "$T/b/root.ufs.zst" | dd of="$T/disk.img" bs=512 seek="$s3" conv=notrunc,sparse status=none
+    if [ -f "$T/b/root.tessera.zst" ]; then
+        zstd -q -dc "$T/b/root.tessera.zst" | dd of="$T/disk.img" bs=512 seek="$s3" conv=notrunc,sparse status=none
+    else
+        zstd -q -dc "$T/b/root.ufs.zst" | dd of="$T/disk.img" bs=512 seek="$s3" conv=notrunc,sparse status=none
+    fi
     VBIN="${VAAHANA_BIN:-$(command -v vaahana || echo "$HOME/src/vaahana/target/release/vaahana")}"
     VUEFI="${VAAHANA_UEFI_X86:-$HOME/src/vaahana/guest/uefi/vaahana-uefi-x86.fd}"
     [ -x "$VBIN" ] || die "vaahana binary not found: $VBIN"

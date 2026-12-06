@@ -627,8 +627,10 @@ pub fn render_rc_conf(
 
 pub fn render_loader_conf(validation: &PlanValidation, dev: &str) -> String {
     let mut out = String::new();
+    out.push_str("tessera_fs_load=\"YES\"\n");
+    out.push_str("atrium_ksig_load=\"YES\"\n");
     match validation.boot_layout {
-        BootLayout::BiosGpt { .. } => {
+        BootLayout::UefiGpt | BootLayout::BiosGpt { .. } => {
             out.push_str(&format!(
                 "vfs.root.mountfrom=\"tessera:/dev/gpt/{}\"\n",
                 validation.root_gpt_label
@@ -637,9 +639,8 @@ pub fn render_loader_conf(validation: &PlanValidation, dev: &str) -> String {
         BootLayout::BiosMbr => {
             out.push_str(&format!("vfs.root.mountfrom=\"tessera:/dev/{dev}s1d\"\n"));
         }
-        BootLayout::UefiGpt => {}
     }
-    out.push_str("atrium_ksig_load=\"YES\"\n");
+    out.push_str("vfs.root.mountfrom.options=\"rw\"\n");
     out
 }
 
@@ -1784,8 +1785,13 @@ mod tests {
         assert!(!rc.contains("conditord"));
 
         let lc = ops.written_file("boot/loader.conf").unwrap();
+        assert!(lc.contains("tessera_fs_load=\"YES\""));
         assert!(lc.contains("atrium_ksig_load=\"YES\""));
-        assert!(!lc.contains("vfs.root.mountfrom"));
+        assert!(lc.contains(&format!(
+            "vfs.root.mountfrom=\"tessera:/dev/gpt/{}\"",
+            validation.root_gpt_label
+        )));
+        assert!(lc.contains("vfs.root.mountfrom.options=\"rw\""));
 
         // Verify hardware.toml & oobe-pending.toml & gpu-trial.state
         let hwt = ops.written_file("etc/atrium/hardware.toml").unwrap();
@@ -1905,8 +1911,10 @@ mod tests {
             "rc.conf must NOT emit double .eli suffix; atrium-zram appends .eli itself:\n{rc}"
         );
         let lc = ops.written_file("boot/loader.conf").unwrap();
+        assert!(lc.contains("tessera_fs_load=\"YES\""));
         assert!(lc.contains("vfs.root.mountfrom=\"tessera:/dev/gpt/"));
         assert!(lc.contains("atrium_ksig_load=\"YES\""));
+        assert!(lc.contains("vfs.root.mountfrom.options=\"rw\""));
         let recorded = ops.recorded_ops();
         assert!(recorded
             .iter()
@@ -1944,8 +1952,10 @@ mod tests {
         assert!(mbr_rc.contains("atrium_zram_backing=\"nda0s1b\""));
         assert!(!mbr_rc.contains(".eli"));
         let mbr_lc = mbr_ops.written_file("boot/loader.conf").unwrap();
+        assert!(mbr_lc.contains("tessera_fs_load=\"YES\""));
         assert!(mbr_lc.contains("vfs.root.mountfrom=\"tessera:/dev/nda0s1d\""));
         assert!(mbr_lc.contains("atrium_ksig_load=\"YES\""));
+        assert!(mbr_lc.contains("vfs.root.mountfrom.options=\"rw\""));
     }
 
     #[test]
