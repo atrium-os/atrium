@@ -66,15 +66,28 @@ env CC=/usr/bin/clang-19 CXX=/usr/bin/clang++-19 CPP=/usr/bin/clang-cpp-19 MAKEO
     || die "installkernel (see $W/installkernel.log)"
 # The GPU modules go OUTSIDE the module path, so neither devmatch nor a
 # stray kldload can attach the gpusim-shaped driver to silicon before stage 3.
-mkdir -p "$W/stage/boot/atrium-gpu-amd"
+mkdir -p "$W/stage/boot/atrium-gpu-amd" "$W/stage/boot/modules" "$W/stage/etc/rc.d" "$W/stage/usr/local/bin"
 for ko in "$ROOT"/atrium-gpu-amd/out/amd64-"$KERNCONF"/*.ko; do
     [ -f "$ko" ] && cp "$ko" "$W/stage/boot/atrium-gpu-amd/"
 done
 cp -R "$HERE/overlay/." "$W/stage/"
+install -m 755 "$ROOT/etc/rc.d/atrium-ab-commit" "$W/stage/etc/rc.d/atrium-ab-commit"
+install -m 755 "$ROOT/etc/rc.d/atrium-liveupd" "$W/stage/etc/rc.d/atrium-liveupd"
+if [ -f "$OBJ$SRC/amd64.amd64/sys/$KERNCONF/modules$ROOT/atrium-ksig/kmod/atrium_ksig.ko" ]; then
+    install -m 555 "$OBJ$SRC/amd64.amd64/sys/$KERNCONF/modules$ROOT/atrium-ksig/kmod/atrium_ksig.ko" "$W/stage/boot/modules/atrium_ksig.ko"
+elif [ -f "$ROOT/atrium-ksig/kmod/atrium_ksig.ko" ]; then
+    install -m 555 "$ROOT/atrium-ksig/kmod/atrium_ksig.ko" "$W/stage/boot/modules/atrium_ksig.ko"
+fi
 CROSS_RUSTFLAGS=$(set -- env; . "$ROOT/scripts/cloud-vm.sh"; echo "$CROSS_RUSTFLAGS")
 (cd "$ROOT/atrium-gpu-amd/probe" && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build -q --release --target x86_64-unknown-freebsd) \
     || die "probe cross-build"
-install -D -m 755 "$ROOT/atrium-gpu-amd/probe/target/x86_64-unknown-freebsd/release/atrium-gpu-probe" "$W/stage/usr/local/bin/atrium-gpu-probe"
+install -m 755 "$ROOT/atrium-gpu-amd/probe/target/x86_64-unknown-freebsd/release/atrium-gpu-probe" "$W/stage/usr/local/bin/atrium-gpu-probe"
+(cd "$ROOT/atrium-liveupd" && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build -q --release --target x86_64-unknown-freebsd --bin atrium-liveupd) \
+    || die "atrium-liveupd cross-build"
+install -m 755 "$ROOT/atrium-liveupd/target/x86_64-unknown-freebsd/release/atrium-liveupd" "$W/stage/usr/local/bin/atrium-liveupd"
+(cd "$ROOT/atrium-klp" && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build -q --release --target x86_64-unknown-freebsd --bin klpctl) \
+    || die "klpctl cross-build"
+install -m 755 "$ROOT/atrium-klp/target/x86_64-unknown-freebsd/release/klpctl" "$W/stage/usr/local/bin/klpctl"
 echo "atrium $(git -C "$ROOT" rev-parse --short HEAD) kernel $KERNCONF fork $(git -C "$SRC" rev-parse --short HEAD) base $(cat "$W/REVISION" 2>/dev/null) built $(date -u +%FT%TZ)" > "$W/stage/etc/atrium-image"
 tar -C "$W/stage" -cf "$W/overlay.tar" .
 
@@ -116,7 +129,11 @@ say "bundle"
 B="$OUT/atrium-r9700-$(date -u +%Y%m%d-%H%M)"
 rm -rf "$B" && mkdir -p "$B"
 zstd -q -T0 -10 "$W/root.ufs" -o "$B/root.ufs.zst" && rm -f "$W/root.ufs" "$W/overlay.tar" || die "compress image"
-cp "$W/loader-$SNAPDATE.efi" "$B/loader.efi"
+if [ -f "$OBJ$SRC/amd64.amd64/stand/efi/loader_lua/loader_lua.efi" ]; then
+    cp "$OBJ$SRC/amd64.amd64/stand/efi/loader_lua/loader_lua.efi" "$B/loader.efi"
+else
+    cp "$W/loader-$SNAPDATE.efi" "$B/loader.efi"
+fi
 (cd "$B" && sha256sum root.ufs.zst loader.efi > SHA256)
 tar -C "$B" -cf "$B.tar" root.ufs.zst loader.efi SHA256
 ls -la "$B.tar"; sha256sum "$B.tar"

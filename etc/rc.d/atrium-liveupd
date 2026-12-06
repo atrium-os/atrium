@@ -1,0 +1,37 @@
+#!/bin/sh
+#
+# PROVIDE: atrium_liveupd
+# REQUIRE: FILESYSTEMS atrium_ab_commit
+# BEFORE: LOGIN
+# KEYWORD: nojail
+#
+# Bootless live-update read-only status socket & snapshot daemon
+# (docs/spec/bootless-updates.md).
+
+. /etc/rc.subr
+
+name="atrium_liveupd"
+rcvar="atrium_liveupd_enable"
+
+load_rc_config "$name"
+: ${atrium_liveupd_enable:="YES"}
+: ${atrium_liveupd_bin:="/usr/local/bin/atrium-liveupd"}
+: ${atrium_liveupd_socket:="/atrium/sockets/liveupd/liveupd.sock"}
+: ${atrium_liveupd_snapshot:="/var/db/atrium/liveupd/status.json"}
+
+pidfile="/var/run/atrium-liveupd.pid"
+procname="${atrium_liveupd_bin}"
+command="/usr/sbin/daemon"
+command_args="-f -p ${pidfile} -T atrium-liveupd ${atrium_liveupd_bin} serve --socket ${atrium_liveupd_socket} --snapshot ${atrium_liveupd_snapshot}"
+start_precmd="atrium_liveupd_prestart"
+
+atrium_liveupd_prestart()
+{
+	if [ ! -f "$atrium_liveupd_bin" ] || [ ! -x "$atrium_liveupd_bin" ] || [ -L "$atrium_liveupd_bin" ]; then
+		warn "atrium_liveupd: invalid executable $atrium_liveupd_bin"
+		return 1
+	fi
+	install -d -m 0755 -o root -g wheel /atrium/sockets/liveupd /var/db/atrium/liveupd
+}
+
+run_rc_command "$1"

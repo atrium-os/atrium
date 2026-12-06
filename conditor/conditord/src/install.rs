@@ -619,8 +619,28 @@ pub fn render_rc_conf(
     }
     out.push_str("atrium_gpu_trial_enable=\"YES\"\n");
     out.push_str("oobe_pending=\"YES\"\n");
+    out.push_str("atrium_ab_commit_enable=\"YES\"\n");
+    out.push_str("atrium_liveupd_enable=\"YES\"\n");
     let _ = validation;
     Ok(out)
+}
+
+pub fn render_loader_conf(validation: &PlanValidation, dev: &str) -> String {
+    let mut out = String::new();
+    match validation.boot_layout {
+        BootLayout::BiosGpt { .. } => {
+            out.push_str(&format!(
+                "vfs.root.mountfrom=\"tessera:/dev/gpt/{}\"\n",
+                validation.root_gpt_label
+            ));
+        }
+        BootLayout::BiosMbr => {
+            out.push_str(&format!("vfs.root.mountfrom=\"tessera:/dev/{dev}s1d\"\n"));
+        }
+        BootLayout::UefiGpt => {}
+    }
+    out.push_str("atrium_ksig_load=\"YES\"\n");
+    out
 }
 
 fn is_safe_pci_loc(s: &str) -> bool {
@@ -902,26 +922,13 @@ where
         let rc_conf = render_rc_conf(plan, validation, resolved.zram_backing_dev.as_deref())?;
         ops.write_file_atomic(&stage_dir.join("etc/rc.conf"), rc_conf.as_bytes(), 0o644)?;
 
-        // BIOS requires vfs.root.mountfrom on UFS /boot so loader finds Tessera root
-        if matches!(
-            validation.boot_layout,
-            BootLayout::BiosGpt { .. } | BootLayout::BiosMbr
-        ) {
-            let mountfrom = match validation.boot_layout {
-                BootLayout::BiosGpt { .. } => {
-                    format!("vfs.root.mountfrom=\"tessera:/dev/gpt/{}\"\n", validation.root_gpt_label)
-                }
-                BootLayout::BiosMbr => {
-                    format!("vfs.root.mountfrom=\"tessera:/dev/{dev}s1d\"\n")
-                }
-                BootLayout::UefiGpt => String::new(),
-            };
-            ops.write_file_atomic(
-                &stage_dir.join("boot/loader.conf"),
-                mountfrom.as_bytes(),
-                0o644,
-            )?;
-        }
+        // Write /boot/loader.conf (atrium_ksig verifier + BIOS vfs.root.mountfrom when needed)
+        let loader_conf = render_loader_conf(validation, dev);
+        ops.write_file_atomic(
+            &stage_dir.join("boot/loader.conf"),
+            loader_conf.as_bytes(),
+            0o644,
+        )?;
 
         // Write /etc/atrium/hardware.toml
         let hw_toml = render_hardware_toml(hw, validation, plan.enable_gpu_trial)?;
@@ -1767,12 +1774,18 @@ mod tests {
         assert!(fstab.contains(&format!("/dev/gpt/{}", validation.root_gpt_label)));
         assert!(!fstab.contains("\tswap\t"));
 
-        // Verify /etc/rc.conf sets dumpdev="NO", atrium_zram_enable="YES", no conditord
+        // Verify /etc/rc.conf sets dumpdev="NO", atrium_zram_enable="YES", bootless update daemons, no conditord
         let rc = ops.written_file("etc/rc.conf").unwrap();
         assert!(rc.contains("dumpdev=\"NO\""));
         assert!(rc.contains("atrium_zram_enable=\"YES\""));
         assert!(rc.contains("atrium_gpu_trial_enable=\"YES\""));
+        assert!(rc.contains("atrium_ab_commit_enable=\"YES\""));
+        assert!(rc.contains("atrium_liveupd_enable=\"YES\""));
         assert!(!rc.contains("conditord"));
+
+        let lc = ops.written_file("boot/loader.conf").unwrap();
+        assert!(lc.contains("atrium_ksig_load=\"YES\""));
+        assert!(!lc.contains("vfs.root.mountfrom"));
 
         // Verify hardware.toml & oobe-pending.toml & gpu-trial.state
         let hwt = ops.written_file("etc/atrium/hardware.toml").unwrap();
@@ -1885,10 +1898,15 @@ mod tests {
             rc.contains("atrium_zram_backing=\"gpt/atrium-zram-"),
             "expected gpt/atrium-zram-... in rc.conf, got:\n{rc}"
         );
+        assert!(rc.contains("atrium_ab_commit_enable=\"YES\""));
+        assert!(rc.contains("atrium_liveupd_enable=\"YES\""));
         assert!(
             !rc.contains(".eli"),
             "rc.conf must NOT emit double .eli suffix; atrium-zram appends .eli itself:\n{rc}"
         );
+        let lc = ops.written_file("boot/loader.conf").unwrap();
+        assert!(lc.contains("vfs.root.mountfrom=\"tessera:/dev/gpt/"));
+        assert!(lc.contains("atrium_ksig_load=\"YES\""));
         let recorded = ops.recorded_ops();
         assert!(recorded
             .iter()
@@ -1925,6 +1943,9 @@ mod tests {
         let mbr_rc = mbr_ops.written_file("etc/rc.conf").unwrap();
         assert!(mbr_rc.contains("atrium_zram_backing=\"nda0s1b\""));
         assert!(!mbr_rc.contains(".eli"));
+        let mbr_lc = mbr_ops.written_file("boot/loader.conf").unwrap();
+        assert!(mbr_lc.contains("vfs.root.mountfrom=\"tessera:/dev/nda0s1d\""));
+        assert!(mbr_lc.contains("atrium_ksig_load=\"YES\""));
     }
 
     #[test]

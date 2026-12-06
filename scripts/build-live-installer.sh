@@ -580,6 +580,23 @@ elif [ "$DRY_RUN" -eq 0 ] && [ "$STAGE_ONLY" -eq 0 ]; then
     die "missing required rc.d script: $OOBE_RC_SRC"
 fi
 
+# Stage bootless-update rc.d scripts when present.
+AB_COMMIT_RC_SRC="$ROOT/etc/rc.d/atrium-ab-commit"
+AB_COMMIT_RC_STAGED=0
+if [ -f "$AB_COMMIT_RC_SRC" ]; then
+    cp "$AB_COMMIT_RC_SRC" "$ROOT_STAGE/etc/rc.d/atrium-ab-commit"
+    chmod 0755 "$ROOT_STAGE/etc/rc.d/atrium-ab-commit"
+    AB_COMMIT_RC_STAGED=1
+fi
+
+LIVEUPD_RC_SRC="$ROOT/etc/rc.d/atrium-liveupd"
+LIVEUPD_RC_STAGED=0
+if [ -f "$LIVEUPD_RC_SRC" ]; then
+    cp "$LIVEUPD_RC_SRC" "$ROOT_STAGE/etc/rc.d/atrium-liveupd"
+    chmod 0755 "$ROOT_STAGE/etc/rc.d/atrium-liveupd"
+    LIVEUPD_RC_STAGED=1
+fi
+
 # ── 5. Stage fonts (Phosphor icon font + IBM Plex Sans/Mono) ──
 PHOSPHOR_SRC="$ROOT/fonts/phosphor/Phosphor.ttf"
 [ -f "$PHOSPHOR_SRC" ] || die "missing required icon font: $PHOSPHOR_SRC"
@@ -645,6 +662,8 @@ stage_bin "frescod"            "$ROOT/frescod/target/$RUST_TARGET/release/fresco
 stage_bin "tactusd"            "$ROOT/tactus/target/$RUST_TARGET/release/tactusd"              1
 stage_bin "mkfs-tessera"       "$ROOT/atrium-tessera/rs/target/$RUST_TARGET/release/mkfs-tessera" 0
 stage_bin "tessera-fsck"       "$ROOT/atrium-tessera/rs/target/$RUST_TARGET/release/tessera-fsck" 0
+stage_bin "atrium-liveupd"     "$ROOT/atrium-liveupd/target/$RUST_TARGET/release/atrium-liveupd" 0
+stage_bin "klpctl"             "$ROOT/atrium-klp/target/$RUST_TARGET/release/klpctl"             0
 
 # ── 7. Stage verifiable base OS payload + MANIFEST.sha256 ──
 # Target payload strictly excludes conditord and /etc/atrium/live-media* markers!
@@ -696,7 +715,15 @@ else
         cp "$ROOT_STAGE/etc/rc.d/atrium-oobe" "$PAYLOAD_TREE/etc/rc.d/atrium-oobe"
         chmod 0755 "$PAYLOAD_TREE/etc/rc.d/atrium-oobe"
     fi
-    for target_bin in atrium-oobe frescod tactusd; do
+    if [ "$AB_COMMIT_RC_STAGED" -eq 1 ]; then
+        cp "$ROOT_STAGE/etc/rc.d/atrium-ab-commit" "$PAYLOAD_TREE/etc/rc.d/atrium-ab-commit"
+        chmod 0755 "$PAYLOAD_TREE/etc/rc.d/atrium-ab-commit"
+    fi
+    if [ "$LIVEUPD_RC_STAGED" -eq 1 ]; then
+        cp "$ROOT_STAGE/etc/rc.d/atrium-liveupd" "$PAYLOAD_TREE/etc/rc.d/atrium-liveupd"
+        chmod 0755 "$PAYLOAD_TREE/etc/rc.d/atrium-liveupd"
+    fi
+    for target_bin in atrium-oobe frescod tactusd atrium-liveupd klpctl; do
         if [ -f "$ROOT_STAGE/usr/local/bin/$target_bin" ]; then
             cp "$ROOT_STAGE/usr/local/bin/$target_bin" "$PAYLOAD_TREE/usr/local/bin/$target_bin"
             chmod 0755 "$PAYLOAD_TREE/usr/local/bin/$target_bin"

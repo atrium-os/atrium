@@ -447,6 +447,26 @@ Heap-allocate the object, or mark the callee __noinline, then re-run."
     fi
 
     ok "tessera_fs.ko built and symbol-checked"
+
+    # Build atrium_ksig.ko (no_std ECDSA P-256 verifier for signed KLP/kmod loads).
+    ksd="$REPO/atrium-ksig"
+    if [ -d "$ksd/kmod" ]; then
+        head_ "cross-building atrium_ksig.ko"
+        rm -f "$ksd/kmod/atrium_ksig.ko" "$ksd/kmod/atrium_ksig_rust.o"
+        ( cd "$ksd" && cargo build --release --target aarch64-unknown-none-softfloat --features kernel-panic -Z build-std=core ) \
+            >> "$LOGS/kmod.log" 2>&1 \
+            || die "atrium-ksig staticlib build failed" "See $LOGS/kmod.log"
+        fbsd_make buildenv \
+            BUILDENV_SHELL="/bin/sh -c 'cd $ksd/kmod && make -j$JOBS SYSDIR=$FBSD_SRC/sys'" \
+            >> "$LOGS/kmod.log" 2>&1 \
+            || die "atrium_ksig.ko build failed" "See $LOGS/kmod.log"
+        [ -f "$ksd/kmod/atrium_ksig.ko" ] || die "atrium_ksig build exited 0 but produced no .ko" "See $LOGS/kmod.log"
+        for sym in atrium_ksig_verify_klp atrium_ksig_verify_kld; do
+            "$nm_bin" "$ksd/kmod/atrium_ksig.ko" 2>/dev/null | grep -q "$sym" \
+                || die "atrium_ksig.ko is missing the symbol $sym" "See $LOGS/kmod.log"
+        done
+        ok "atrium_ksig.ko built and symbol-checked"
+    fi
 }
 
 # libtessera_core.a — the C core the Rust tessera-tools (fsck, repack, stat,
@@ -555,7 +575,9 @@ ph_userspace() {
       "forum-wm||forum-wm" \
       "forum-bar||forum-bar" \
       "forum-dock||forum-dock" \
-      "atrium-tessera/rs|-p tessera-tools|tessera-fsck tessera-stat tessera-repack tessera-reindex"
+      "atrium-tessera/rs|-p tessera-tools|tessera-fsck tessera-stat tessera-repack tessera-reindex" \
+      "atrium-liveupd|--bin atrium-liveupd|atrium-liveupd" \
+      "atrium-klp|--bin klpctl|klpctl"
     for spec in "$@"; do
         dir=$(echo "$spec" | cut -d'|' -f1)
         args=$(echo "$spec" | cut -d'|' -f2)
@@ -709,13 +731,19 @@ ph_stage() {
     # And the pf isolation rules every networked app depends on (network.md §0).
     cp "$REPO/etc/atrium.pf" "$DIST/etc/" \
         || die "cannot stage etc/atrium.pf" "Every networked Atrium app depends on it."
+    mkdir -p "$DIST/etc/rc.d"
+    for rc in atrium-ab-commit atrium-liveupd; do
+        [ -f "$REPO/etc/rc.d/$rc" ] && install -m 755 "$REPO/etc/rc.d/$rc" "$DIST/etc/rc.d/$rc"
+    done
     k=$(cat "$STATE/kernel.path" 2>/dev/null)
     [ -n "$k" ] && [ -f "$k" ] && cp "$k" "$DIST/boot/kernel"
-    cp "$REPO/atrium-tessera/kmod/tessera_fs.ko" "$DIST/kmod/" 2>/dev/null
+    cp "$REPO/atrium-tessera/kmod/tessera_fs.ko" "$DIST/kmod/" 2>/dev/null || true
+    cp "$REPO/atrium-ksig/kmod/atrium_ksig.ko" "$DIST/kmod/" 2>/dev/null || true
     for spec in portcullis:portcullisd portcullis:portcullis portcullis:opifex \
                 frescod:frescod forum-wm:forum-wm forum-bar:forum-bar forum-dock:forum-dock \
                 atrium-tessera/rs:tessera-fsck atrium-tessera/rs:tessera-stat \
-                atrium-tessera/rs:tessera-repack atrium-tessera/rs:tessera-reindex; do
+                atrium-tessera/rs:tessera-repack atrium-tessera/rs:tessera-reindex \
+                atrium-liveupd:atrium-liveupd atrium-klp:klpctl; do
         d=${spec%%:*}; b=${spec##*:}
         bp="$REPO/$d/target/$TARGET_TRIPLE/release/$b"
         [ -x "$bp" ] && cp "$bp" "$DIST/bin/$b"
@@ -783,6 +811,19 @@ if [ -f "$D/kmod/tessera_fs.ko" ]; then
     grep -q '^tpm_load' /boot/loader.conf 2>/dev/null || echo 'tpm_load="YES"' >> /boot/loader.conf
     echo "  installed tessera_fs.ko + ensured nullfs_load=YES, tpm_load=YES"
 fi
+
+echo "== bootless updates (ksig + liveupd) =="
+if [ -f "$D/kmod/atrium_ksig.ko" ]; then
+    cp "$D/kmod/atrium_ksig.ko" /boot/modules/ 2>/dev/null || cp "$D/kmod/atrium_ksig.ko" /boot/kernel/
+    grep -q '^atrium_ksig_load' /boot/loader.conf 2>/dev/null || echo 'atrium_ksig_load="YES"' >> /boot/loader.conf
+    echo "  installed atrium_ksig.ko + ensured atrium_ksig_load=YES"
+fi
+for rc in atrium-ab-commit atrium-liveupd; do
+    if [ -f "$D/etc/rc.d/$rc" ]; then
+        install -m 755 "$D/etc/rc.d/$rc" "/etc/rc.d/$rc"
+    fi
+done
+sysrc -q atrium_ab_commit_enable=YES atrium_liveupd_enable=YES >/dev/null || true
 
 echo "== devfs rulesets =="
 # jaild and portcullis refuse a jail whose ruleset has no rules. Atrium's
