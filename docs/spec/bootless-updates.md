@@ -456,6 +456,28 @@ digest = SHA256("atrium-klp-sig/1\0" || envelope[0..238])
 - **AArch64 trampoline page:** Emits a 4 KiB position-independent page at `tramp_pa` (`entry = tramp_pa`, segment 0) loading `x0 = modulep_va` and `x1 = kernel_entry_pa = kernel_pa + (e_entry - KERNBASE)` from an in-page literal pool (`0x20`/`0x28`), zeroing `x2/x3`, and executing `dsb sy; isb; br x1`.
 - **`--stage-only` (`atrium-liveupd reboot-ab --tier-aware --kexec --stage-only [--dry-run]`):** Strictly refuses `/dev/tpm0` presence or `SecurityTier != TierN` (`RefusedTpmRequiresColdReboot`). On FreeBSD Tier N, calls `SYS_kexec_load (599)` to verify `kern_kexec_load()` + `kexec_load_md()` acceptance, outputs JSON `"staged":true`, and cleanly unloads (`kexec_load(0, 0, NULL, 0)`) without rebooting.
 
+---
+
+## §7. Lockstep A/B Kernel + Base Userland (`rootfs`) Updates
+
+Full upstream FreeBSD updates that change kernel/userland interfaces or DWARF-guarded kernel structs upgrade **kernel + FreeBSD base userland in lockstep** via dual A/B root partitions (`atrium-root-a` / `atrium-root-b`) paired with `/boot/kernel.A` / `/boot/kernel.B` and persistent `/var` (`atrium-data`):
+
+1. **Slot-canonical `boot.manifest` verification (`stand/common/atrium_boot_manifest.c`):**
+   - `atrium_boot_manifest_check_file_hash()` checks exact `file <path> <sha256>` first, then maps only the two explicit slot prefixes `/boot/kernel.A/<rel>` and `/boot/kernel.B/<rel>` to canonical `/boot/kernel/<rel>` entries (refusing any other prefix with `EAUTH`).
+   - `stage_ab` (`atrium-liveupd/src/ab_boot.rs`) co-stages the verified `boot.manifest` (`0644`) and `boot.manifest.sig` (`0644`) inside the target `/boot/kernel.<slot>/` directory so `loader_lua.efi` verifies and sets `atrium.boot.manifest_verified=1` for both Slot A and Slot B.
+   - When `/boot` resides on its own dedicated partition separate from the A/B rootfs slots (`disk0p2:` -> `/boot`), the pinned boot trust anchor must be provisioned at `/boot/root.toml` on the `/boot` partition (since `/etc/atrium/opifex/root.toml` sits inside the unmounted rootfs slot when `loader_lua.efi` verifies `boot.manifest`).
+
+2. **Signed `atrium-rootfs-manifest/1` & Fail-Closed Staging (`atrium-liveupd stage-ab`):**
+   - Passing `--rootfs-image <path> --slot-a-root <dev> --slot-b-root <dev> [--fsck-bin <path>]` requires `/boot/<kernel_dir>/rootfs.manifest` (`<= 4096` bytes) to be listed in the signed `boot.manifest` with matching `release`:
+     - `atrium-rootfs-manifest/1`, `release <token>`, `fstype tessera|ufs`, `sha256 <64-hex>`, `size <1..=8GiB>`, optional `mount_options ro|rw`.
+   - Before writing a byte to the inactive root partition, `stage_ab` verifies the source image size + streaming `SHA-256`, confirms `<slot_a_root>` and `<slot_b_root>` are distinct non-symlink block/char `/dev/*` paths that are not the active `vfs.root.mountfrom` or mounted in `/sbin/mount -p`, streams the image, `sync_all()`s, reads back exact `size` bytes from the target device to re-verify `SHA-256`, and runs `tessera-fsck` when `fstype == "tessera"`.
+
+3. **Lockstep Trial, Commit (`opifex refresh-base`), & Rollback:**
+   - `stage_ab` renders `/boot/nextboot.conf` with both `kernel="kernel.<slot>"` and validated `vfs.root.mountfrom="<fstype>:<dev>"` + `vfs.root.mountfrom.options="<opts>"` (keeping line 1 at exact `nextboot_enable="YES"` for `loader_lua`'s one-shot rewrite).
+   - `commit_ab` verifies `vfs.root.mountfrom` matches the staged slot's `rootfs_fstype:rootfs_dev`, invokes `opifex refresh-base` (`--opifex-bin` or `/usr/local/bin/opifex` when `opifexd` is running, skippable with `--skip-refresh-base`) so app bundles refresh `/libexec/ld-elf.so.1`, `/lib`, and `/usr/lib`, and promotes both `kernel` and `vfs.root.mountfrom` in `/boot/loader.conf.d/atrium-ab.conf`.
+   - `rollback_ab` restores both `kernel="kernel.<fallback>"` and that slot's recorded `vfs.root.mountfrom` so kernel and FreeBSD userland roll back together.
+
+
 
 
 

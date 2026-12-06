@@ -18,7 +18,7 @@
 
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,6 +67,11 @@ pub const MAX_BOOT_SIG_BYTES: usize = 4096;
 pub const MAX_BOOT_FILE_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_BUNDLE_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_HEALTH_CMD_TIMEOUT_MS: u64 = 30_000;
+pub const ROOTFS_MANIFEST_MAGIC: &str = "atrium-rootfs-manifest/1";
+pub const MAX_ROOTFS_MANIFEST_BYTES: usize = 4096;
+pub const MAX_ROOTFS_IMAGE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub const MAX_ROOTFS_DEV_LEN: usize = 128;
+pub const MAX_ROOTFS_REFRESH_TIMEOUT_MS: u64 = 30_000;
 
 static AB_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -212,9 +217,39 @@ pub struct SlotMetadata {
     pub kernel_sha256: String,
     pub file_count: usize,
     pub staged_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_fstype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_dev: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_mount_options: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_size: Option<u64>,
 }
 
 impl SlotMetadata {
+    fn rootfs_spec(&self) -> Result<Option<(&str, &str, &str)>, AbBootError> {
+        match (
+            self.rootfs_fstype.as_deref(),
+            self.rootfs_dev.as_deref(),
+            self.rootfs_mount_options.as_deref(),
+        ) {
+            (None, None, None) => Ok(None),
+            (Some(ft), Some(dev), opts) => {
+                validate_rootfs_fstype(ft)?;
+                validate_rootfs_dev_token(dev, true)?;
+                let mo = opts.unwrap_or("ro");
+                validate_rootfs_mount_options(mo)?;
+                Ok(Some((ft, dev, mo)))
+            }
+            _ => Err(AbBootError::InvalidState(
+                "incomplete rootfs metadata (missing fstype or dev)".into(),
+            )),
+        }
+    }
+
     fn validate(&self) -> Result<(), AbBootError> {
         if self.release.is_empty()
             || self.release.len() > opifex_catalog::boot::MAX_RELEASE_LEN
@@ -233,6 +268,34 @@ impl SlotMetadata {
         }
         if self.file_count == 0 || self.file_count > opifex_catalog::boot::MAX_BOOT_FILES {
             return Err(AbBootError::InvalidState("invalid slot file_count".into()));
+        }
+        if let Some(ft) = &self.rootfs_fstype {
+            validate_rootfs_fstype(ft)?;
+        }
+        if let Some(dev) = &self.rootfs_dev {
+            validate_rootfs_dev_token(dev, true)?;
+        }
+        if let Some(opts) = &self.rootfs_mount_options {
+            validate_rootfs_mount_options(opts)?;
+        }
+        if let Some(h) = &self.rootfs_sha256 {
+            if !is_lower_hex_64(h) {
+                return Err(AbBootError::InvalidState(
+                    "invalid slot rootfs_sha256 hex".into(),
+                ));
+            }
+        }
+        if let Some(sz) = self.rootfs_size {
+            if sz == 0 || sz > MAX_ROOTFS_IMAGE_BYTES {
+                return Err(AbBootError::InvalidState(
+                    "invalid slot rootfs_size".into(),
+                ));
+            }
+        }
+        if self.rootfs_fstype.is_some() != self.rootfs_dev.is_some() {
+            return Err(AbBootError::InvalidState(
+                "slot rootfs_fstype and rootfs_dev must both be set or both omitted".into(),
+            ));
         }
         Ok(())
     }
@@ -432,6 +495,7 @@ pub enum CommitAbOutcome {
     Committed {
         slot: Slot,
         release: Option<String>,
+        base_refreshed: bool,
     },
     FallbackDetected {
         active_slot: Option<Slot>,
@@ -490,6 +554,12 @@ pub struct StageAbRequest<'a> {
     pub reason: Option<&'a str>,
     pub tpm_tier: TpmTier,
     pub max_bundle_bytes: u64,
+    pub rootfs_image: Option<&'a Path>,
+    pub slot_a_root: Option<&'a str>,
+    pub slot_b_root: Option<&'a str>,
+    pub fsck_bin: Option<&'a Path>,
+    pub mountfrom_override: Option<&'a str>,
+    pub allow_file_target: bool,
 }
 
 pub struct CommitAbRequest<'a> {
@@ -499,6 +569,9 @@ pub struct CommitAbRequest<'a> {
     pub snapshot_path: &'a Path,
     pub bootfile_override: Option<&'a str>,
     pub health_cmd: Option<&'a Path>,
+    pub mountfrom_override: Option<&'a str>,
+    pub opifex_bin: Option<&'a Path>,
+    pub skip_refresh_base: bool,
 }
 
 pub struct RollbackAbRequest<'a> {
@@ -598,9 +671,198 @@ fn decode_base64_bounded(input: &str, max_decoded: usize) -> Result<Vec<u8>, AbB
 pub struct VerifiedBootManifest {
     pub manifest: BootManifest,
     pub raw_bytes: Vec<u8>,
+    pub raw_sig_bytes: Vec<u8>,
     pub manifest_sha256: [u8; 32],
     pub pcr9_digest: [u8; 32],
     pub signer_key_id: String,
+}
+
+/// Canonical `atrium-rootfs-manifest/1` describing a lockstep base userland image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootfsManifest {
+    pub release: String,
+    pub fstype: String,
+    pub sha256: [u8; 32],
+    pub size: u64,
+    pub mount_options: String,
+}
+
+pub fn validate_rootfs_fstype(fstype: &str) -> Result<(), AbBootError> {
+    match fstype {
+        "tessera" | "ufs" => Ok(()),
+        _ => Err(AbBootError::Manifest(format!(
+            "unsupported rootfs fstype '{fstype}' (expected 'tessera' or 'ufs')"
+        ))),
+    }
+}
+
+pub fn validate_rootfs_mount_options(opts: &str) -> Result<(), AbBootError> {
+    match opts {
+        "ro" | "rw" => Ok(()),
+        _ => Err(AbBootError::Manifest(format!(
+            "unsupported rootfs mount_options '{opts}' (expected 'ro' or 'rw')"
+        ))),
+    }
+}
+
+pub fn validate_rootfs_dev_token(dev: &str, allow_file_target: bool) -> Result<(), AbBootError> {
+    let max_len = if allow_file_target { 512 } else { MAX_ROOTFS_DEV_LEN };
+    let required_prefix = if allow_file_target { "/" } else { "/dev/" };
+    if !dev.starts_with(required_prefix)
+        || dev.len() <= required_prefix.len()
+        || dev.len() > max_len
+        || dev.ends_with('/')
+        || dev.contains("//")
+        || dev.split('/').any(|seg| seg == ".." || seg == ".")
+        || !dev
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+    {
+        return Err(AbBootError::InvalidState(format!(
+            "unsafe rootfs device path '{dev}'"
+        )));
+    }
+    Ok(())
+}
+
+impl RootfsManifest {
+    pub fn parse(bytes: &[u8]) -> Result<Self, AbBootError> {
+        if bytes.is_empty() || bytes.len() > MAX_ROOTFS_MANIFEST_BYTES {
+            return Err(AbBootError::Manifest(format!(
+                "rootfs.manifest length {} outside 1..={MAX_ROOTFS_MANIFEST_BYTES}",
+                bytes.len()
+            )));
+        }
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| AbBootError::Manifest("rootfs.manifest is not valid UTF-8".into()))?;
+        if text.bytes().any(|b| b == 0 || b == b'\r' || (b < 0x20 && b != b'\n')) {
+            return Err(AbBootError::Manifest(
+                "rootfs.manifest contains control or CR/NUL bytes".into(),
+            ));
+        }
+
+        let mut lines = text.lines().filter(|l| !l.is_empty());
+        let first = lines
+            .next()
+            .ok_or_else(|| AbBootError::Manifest("empty rootfs.manifest".into()))?;
+        if first != ROOTFS_MANIFEST_MAGIC {
+            return Err(AbBootError::Manifest(format!(
+                "expected '{ROOTFS_MANIFEST_MAGIC}' header"
+            )));
+        }
+
+        let mut release: Option<String> = None;
+        let mut fstype: Option<String> = None;
+        let mut sha256: Option<[u8; 32]> = None;
+        let mut size: Option<u64> = None;
+        let mut mount_options: Option<String> = None;
+
+        for line in lines {
+            let Some((key, val)) = line.split_once(' ') else {
+                return Err(AbBootError::Manifest(format!(
+                    "malformed rootfs.manifest line '{line}'"
+                )));
+            };
+            if val.is_empty() || val.contains(' ') || val.contains('\t') {
+                return Err(AbBootError::Manifest(format!(
+                    "invalid value for '{key}' in rootfs.manifest"
+                )));
+            }
+            match key {
+                "release" => {
+                    if release.is_some() {
+                        return Err(AbBootError::Manifest(
+                            "duplicate 'release' in rootfs.manifest".into(),
+                        ));
+                    }
+                    if val.len() > opifex_catalog::boot::MAX_RELEASE_LEN
+                        || !val.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+')
+                        })
+                    {
+                        return Err(AbBootError::Manifest(
+                            "invalid 'release' token in rootfs.manifest".into(),
+                        ));
+                    }
+                    release = Some(val.to_owned());
+                }
+                "fstype" => {
+                    if fstype.is_some() {
+                        return Err(AbBootError::Manifest(
+                            "duplicate 'fstype' in rootfs.manifest".into(),
+                        ));
+                    }
+                    validate_rootfs_fstype(val)?;
+                    fstype = Some(val.to_owned());
+                }
+                "sha256" => {
+                    if sha256.is_some() {
+                        return Err(AbBootError::Manifest(
+                            "duplicate 'sha256' in rootfs.manifest".into(),
+                        ));
+                    }
+                    if !is_lower_hex_64(val) {
+                        return Err(AbBootError::Manifest(
+                            "invalid 'sha256' hex in rootfs.manifest".into(),
+                        ));
+                    }
+                    let decoded = hex::decode(val).map_err(|_| {
+                        AbBootError::Manifest("invalid 'sha256' hex in rootfs.manifest".into())
+                    })?;
+                    let arr: [u8; 32] = decoded.try_into().map_err(|_| {
+                        AbBootError::Manifest("invalid 'sha256' length in rootfs.manifest".into())
+                    })?;
+                    sha256 = Some(arr);
+                }
+                "size" => {
+                    if size.is_some() {
+                        return Err(AbBootError::Manifest(
+                            "duplicate 'size' in rootfs.manifest".into(),
+                        ));
+                    }
+                    let parsed: u64 = val.parse().map_err(|_| {
+                        AbBootError::Manifest("invalid 'size' integer in rootfs.manifest".into())
+                    })?;
+                    if parsed == 0 || parsed > MAX_ROOTFS_IMAGE_BYTES {
+                        return Err(AbBootError::Manifest(format!(
+                            "rootfs size {parsed} out of bounds (1..={MAX_ROOTFS_IMAGE_BYTES})"
+                        )));
+                    }
+                    size = Some(parsed);
+                }
+                "mount_options" => {
+                    if mount_options.is_some() {
+                        return Err(AbBootError::Manifest(
+                            "duplicate 'mount_options' in rootfs.manifest".into(),
+                        ));
+                    }
+                    validate_rootfs_mount_options(val)?;
+                    mount_options = Some(val.to_owned());
+                }
+                other => {
+                    return Err(AbBootError::Manifest(format!(
+                        "unknown rootfs.manifest key '{other}'"
+                    )));
+                }
+            }
+        }
+
+        Ok(Self {
+            release: release.ok_or_else(|| {
+                AbBootError::Manifest("rootfs.manifest missing 'release'".into())
+            })?,
+            fstype: fstype.ok_or_else(|| {
+                AbBootError::Manifest("rootfs.manifest missing 'fstype'".into())
+            })?,
+            sha256: sha256.ok_or_else(|| {
+                AbBootError::Manifest("rootfs.manifest missing 'sha256'".into())
+            })?,
+            size: size.ok_or_else(|| {
+                AbBootError::Manifest("rootfs.manifest missing 'size'".into())
+            })?,
+            mount_options: mount_options.unwrap_or_else(|| "ro".to_owned()),
+        })
+    }
 }
 
 /// Fail-closed parser & verifier for `atrium-boot-manifest/1` + signature
@@ -710,6 +972,7 @@ pub fn verify_boot_manifest_files(
         manifest,
         manifest_sha256: sha256_bytes(&manifest_bytes),
         raw_bytes: manifest_bytes,
+        raw_sig_bytes: sig_bytes,
         signer_key_id,
     })
 }
@@ -1272,15 +1535,53 @@ fn remove_boot_file_if_present(path: &Path) -> Result<(), AbBootError> {
     }
 }
 
-fn write_nextboot_conf(boot_dir: &Path, slot: Slot) -> Result<(), AbBootError> {
-    // Built strictly from validated `Slot` token (`A` or `B`).
-    let content = format!("nextboot_enable=\"YES\"\nkernel=\"{}\"\n", slot.kernel_dir_name());
+fn write_boot_artifact(path: &Path, mode: u32, bytes: &[u8]) -> Result<(), AbBootError> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(mode).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    #[cfg(unix)]
+    f.set_permissions(fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+fn render_rootfs_conf_lines(rootfs: Option<(&str, &str, &str)>) -> Result<String, AbBootError> {
+    let Some((fstype, dev, opts)) = rootfs else {
+        return Ok(String::new());
+    };
+    validate_rootfs_fstype(fstype)?;
+    validate_rootfs_dev_token(dev, true)?;
+    validate_rootfs_mount_options(opts)?;
+    Ok(format!(
+        "vfs.root.mountfrom=\"{fstype}:{dev}\"\nvfs.root.mountfrom.options=\"{opts}\"\n"
+    ))
+}
+
+fn write_nextboot_conf(
+    boot_dir: &Path,
+    slot: Slot,
+    rootfs: Option<(&str, &str, &str)>,
+) -> Result<(), AbBootError> {
+    // Built strictly from validated `Slot` token (`A` or `B`) and validated rootfs tokens.
+    let tail = render_rootfs_conf_lines(rootfs)?;
+    let content = format!(
+        "nextboot_enable=\"YES\"\nkernel=\"{}\"\n{tail}",
+        slot.kernel_dir_name()
+    );
     write_atomic_boot_file(&boot_dir.join("nextboot.conf"), 0o755, 0o644, &content)
 }
 
-fn write_loader_ab_conf(boot_dir: &Path, slot: Slot) -> Result<(), AbBootError> {
-    // Built strictly from validated `Slot` token (`A` or `B`).
-    let content = format!("kernel=\"{}\"\n", slot.kernel_dir_name());
+fn write_loader_ab_conf(
+    boot_dir: &Path,
+    slot: Slot,
+    rootfs: Option<(&str, &str, &str)>,
+) -> Result<(), AbBootError> {
+    // Built strictly from validated `Slot` token (`A` or `B`) and validated rootfs tokens.
+    let tail = render_rootfs_conf_lines(rootfs)?;
+    let content = format!("kernel=\"{}\"\n{tail}", slot.kernel_dir_name());
     let path = boot_dir.join("loader.conf.d").join("atrium-ab.conf");
     write_atomic_boot_file(&path, 0o755, 0o644, &content)
 }
@@ -1424,17 +1725,289 @@ fn choose_inactive_slot(
     }
 }
 
+fn resolve_mountfrom_with_opts(
+    mountfrom_override: Option<&str>,
+) -> Result<Option<(String, String, String)>, AbBootError> {
+    if let Some(raw) = mountfrom_override {
+        let trimmed = raw.trim();
+        let Some((ft, dev)) = trimmed.split_once(':') else {
+            return Err(AbBootError::InvalidState(format!(
+                "invalid mountfrom override '{trimmed}'"
+            )));
+        };
+        validate_rootfs_fstype(ft)?;
+        validate_rootfs_dev_token(dev, true)?;
+        return Ok(Some((ft.to_owned(), dev.to_owned(), "rw".to_owned())));
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        let out = Command::new("/bin/kenv")
+            .args(["-q", "vfs.root.mountfrom"])
+            .output()
+            .map_err(|e| AbBootError::InvalidState(format!("run /bin/kenv: {e}")))?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let raw = String::from_utf8(out.stdout)
+            .map_err(|_| AbBootError::InvalidState("non-UTF8 vfs.root.mountfrom".into()))?;
+        let trimmed = raw.trim();
+        let Some((ft, dev)) = trimmed.split_once(':') else {
+            return Ok(None);
+        };
+        if validate_rootfs_fstype(ft).is_err() || validate_rootfs_dev_token(dev, true).is_err() {
+            return Ok(None);
+        }
+        let mut opts = "rw".to_owned();
+        if let Ok(opt_out) = Command::new("/bin/kenv")
+            .args(["-q", "vfs.root.mountfrom.options"])
+            .output()
+        {
+            if opt_out.status.success() {
+                if let Ok(opt_s) = String::from_utf8(opt_out.stdout) {
+                    let ot = opt_s.trim();
+                    if ot == "ro" || ot == "rw" {
+                        opts = ot.to_owned();
+                    }
+                }
+            }
+        }
+        return Ok(Some((ft.to_owned(), dev.to_owned(), opts)));
+    }
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        Ok(None)
+    }
+}
+
+#[cfg(target_os = "freebsd")]
+fn assert_dev_not_mounted(target_dev: &str) -> Result<(), AbBootError> {
+    let out = Command::new("/sbin/mount")
+        .arg("-p")
+        .output()
+        .map_err(|e| AbBootError::InvalidState(format!("run /sbin/mount -p: {e}")))?;
+    if !out.status.success() {
+        return Err(AbBootError::InvalidState(format!(
+            "/sbin/mount -p exited with status {}",
+            out.status
+        )));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let target_short = target_dev.strip_prefix("/dev/").unwrap_or(target_dev);
+    for line in text.lines() {
+        let Some(dev_col) = line.split_whitespace().next() else {
+            continue;
+        };
+        if dev_col == target_dev || dev_col.strip_prefix("/dev/") == Some(target_short) {
+            return Err(AbBootError::InvalidState(format!(
+                "refusing to overwrite currently mounted rootfs device '{target_dev}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "freebsd"))]
+fn assert_dev_not_mounted(_target_dev: &str) -> Result<(), AbBootError> {
+    Ok(())
+}
+
+fn validate_and_write_rootfs_image(
+    img_path: &Path,
+    target_dev: &str,
+    rm: &RootfsManifest,
+    allow_file_target: bool,
+    fsck_bin: Option<&Path>,
+) -> Result<(), AbBootError> {
+    let mut src_opts = OpenOptions::new();
+    src_opts.read(true);
+    #[cfg(unix)]
+    src_opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let mut src = src_opts.open(img_path).map_err(|e| {
+        AbBootError::UnsafeBundle(format!("open rootfs image '{}': {e}", img_path.display()))
+    })?;
+    let src_meta = src.metadata()?;
+    if !src_meta.is_file() {
+        return Err(AbBootError::UnsafeBundle(format!(
+            "rootfs image '{}' is not a regular file",
+            img_path.display()
+        )));
+    }
+    #[cfg(unix)]
+    if (src_meta.mode() & 0o6000) != 0 {
+        return Err(AbBootError::UnsafeBundle(format!(
+            "rootfs image '{}' has setuid/setgid bits",
+            img_path.display()
+        )));
+    }
+    if src_meta.len() != rm.size {
+        return Err(AbBootError::HashMismatch(format!(
+            "rootfs image size {} != manifest size {}",
+            src_meta.len(),
+            rm.size
+        )));
+    }
+
+    // Verify source image SHA-256 completely BEFORE opening or writing the target partition.
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut prehasher = Sha256::new();
+    let mut pre_remaining = rm.size;
+    while pre_remaining > 0 {
+        let to_read = usize::try_from(pre_remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+        let n = src.read(&mut buf[..to_read])?;
+        if n == 0 {
+            return Err(AbBootError::HashMismatch(
+                "rootfs image truncated before declared size".into(),
+            ));
+        }
+        prehasher.update(&buf[..n]);
+        pre_remaining -= n as u64;
+    }
+    if src.read(&mut buf[..1])? != 0 {
+        return Err(AbBootError::HashMismatch(
+            "rootfs image exceeds declared size".into(),
+        ));
+    }
+    let pre_sha: [u8; 32] = prehasher.finalize().into();
+    if pre_sha != rm.sha256 {
+        return Err(AbBootError::HashMismatch(format!(
+            "rootfs image '{}'",
+            img_path.display()
+        )));
+    }
+    src.seek(SeekFrom::Start(0))?;
+
+    let tgt_meta = fs::symlink_metadata(target_dev).map_err(|e| {
+        AbBootError::InvalidState(format!("stat target rootfs '{target_dev}': {e}"))
+    })?;
+    if tgt_meta.file_type().is_symlink() {
+        return Err(AbBootError::InvalidState(format!(
+            "refusing symlink rootfs target '{target_dev}'"
+        )));
+    }
+    #[cfg(unix)]
+    {
+        let ft = tgt_meta.file_type();
+        let valid_kind = ft.is_char_device()
+            || ft.is_block_device()
+            || (allow_file_target && tgt_meta.is_file());
+        if !valid_kind {
+            return Err(AbBootError::InvalidState(format!(
+                "rootfs target '{target_dev}' is not a disk device"
+            )));
+        }
+    }
+
+    let mut dst_opts = OpenOptions::new();
+    dst_opts.read(true).write(true);
+    #[cfg(unix)]
+    dst_opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let mut dst = dst_opts.open(target_dev).map_err(|e| {
+        AbBootError::InvalidState(format!("open target rootfs '{target_dev}': {e}"))
+    })?;
+    dst.seek(SeekFrom::Start(0))?;
+
+    let mut hasher = Sha256::new();
+    let mut remaining = rm.size;
+    while remaining > 0 {
+        let to_read = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+        let n = src.read(&mut buf[..to_read])?;
+        if n == 0 {
+            return Err(AbBootError::HashMismatch(
+                "rootfs image truncated before declared size".into(),
+            ));
+        }
+        hasher.update(&buf[..n]);
+        dst.write_all(&buf[..n])?;
+        remaining -= n as u64;
+    }
+    // Confirm EOF on source image so no trailing unhashed bytes existed.
+    if src.read(&mut buf[..1])? != 0 {
+        return Err(AbBootError::HashMismatch(
+            "rootfs image grew past declared size while streaming".into(),
+        ));
+    }
+    let write_sha: [u8; 32] = hasher.finalize().into();
+    if write_sha != rm.sha256 {
+        return Err(AbBootError::HashMismatch(format!(
+            "rootfs image '{}'",
+            img_path.display()
+        )));
+    }
+    dst.sync_all()?;
+
+    // Read back exact `rm.size` bytes from target device/file and re-verify SHA-256.
+    dst.seek(SeekFrom::Start(0))?;
+    let mut rehasher = Sha256::new();
+    let mut to_verify = rm.size;
+    while to_verify > 0 {
+        let to_read = usize::try_from(to_verify.min(buf.len() as u64)).unwrap_or(buf.len());
+        let n = dst.read(&mut buf[..to_read])?;
+        if n == 0 {
+            return Err(AbBootError::InvalidState(format!(
+                "target rootfs '{target_dev}' too small ({to_verify} bytes short)"
+            )));
+        }
+        rehasher.update(&buf[..n]);
+        to_verify -= n as u64;
+    }
+    drop(dst);
+    let read_sha: [u8; 32] = rehasher.finalize().into();
+    if read_sha != rm.sha256 {
+        return Err(AbBootError::HashMismatch(format!(
+            "target rootfs read-back '{target_dev}'"
+        )));
+    }
+
+    if rm.fstype == "tessera" {
+        let default_fsck = Path::new("/usr/local/bin/tessera-fsck");
+        let chosen_fsck = match fsck_bin {
+            Some(p) => Some(p),
+            None if !allow_file_target && default_fsck.exists() => Some(default_fsck),
+            None => None,
+        };
+        if let Some(fsck_path) = chosen_fsck {
+            run_trusted_cmd(fsck_path, &[target_dev], MAX_HEALTH_CMD_TIMEOUT_MS, "tessera-fsck")
+                .map_err(AbBootError::InvalidState)?;
+        }
+    }
+    Ok(())
+}
+
 fn maybe_record_baseline_slot(
     boot_dir: &Path,
     slot: Slot,
+    slot_root_dev: Option<&str>,
+    active_mountfrom: Option<&(String, String, String)>,
     ab_state: &mut AbBootState,
 ) {
-    if ab_state.slot_meta(slot).is_some() {
+    let resolved_root = slot_root_dev.and_then(|dev| {
+        if let Some((ft, mdev, opts)) = active_mountfrom {
+            if mdev == dev {
+                return Some((ft.clone(), dev.to_owned(), opts.clone()));
+            }
+        }
+        Some(("tessera".to_owned(), dev.to_owned(), "rw".to_owned()))
+    });
+
+    if let Some(existing) = ab_state.slot_meta(slot).cloned() {
+        if existing.rootfs_dev.is_none() {
+            if let Some((ft, dev, opts)) = resolved_root {
+                let mut updated = existing;
+                updated.rootfs_fstype = Some(ft);
+                updated.rootfs_dev = Some(dev);
+                updated.rootfs_mount_options = Some(opts);
+                ab_state.set_slot_meta(slot, updated);
+            }
+        }
         return;
     }
     let kpath = boot_dir.join(slot.kernel_dir_name()).join("kernel");
     if let Ok(sha) = hash_file_streaming(&kpath) {
         let hex_sha = hex::encode(sha);
+        let (rfs_ft, rfs_dev, rfs_opts) = match resolved_root {
+            Some((ft, dev, opts)) => (Some(ft), Some(dev), Some(opts)),
+            None => (None, None, None),
+        };
         ab_state.set_slot_meta(
             slot,
             SlotMetadata {
@@ -1445,12 +2018,18 @@ fn maybe_record_baseline_slot(
                 kernel_sha256: hex_sha,
                 file_count: 1,
                 staged_at_unix: now_unix_secs(),
+                rootfs_fstype: rfs_ft,
+                rootfs_dev: rfs_dev,
+                rootfs_mount_options: rfs_opts,
+                rootfs_sha256: None,
+                rootfs_size: None,
             },
         );
     }
 }
 
 /// Stage a signed OS/kernel bundle into the inactive A/B slot (`kernel.A` or `kernel.B`),
+/// optionally stream and verify a lockstep base rootfs image into the inactive rootfs partition,
 /// write `/boot/nextboot.conf` atomically, update `ab-state.json` (`0700`/`0600`), and
 /// mark `reboot_required = true` in `status.json`.
 pub fn stage_ab<B: KlpBackend>(
@@ -1461,6 +2040,36 @@ pub fn stage_ab<B: KlpBackend>(
         verify_boot_manifest_files(req.manifest_path, req.sig_path, req.boot_keys, req.root)?;
     let (kernel_prefix, layout) =
         determine_kernel_prefix_and_layout(&verified.manifest, req.bundle_dir)?;
+
+    let slot_roots = match (req.rootfs_image, req.slot_a_root, req.slot_b_root) {
+        (Some(_), Some(a), Some(b)) => {
+            validate_rootfs_dev_token(a, req.allow_file_target)?;
+            validate_rootfs_dev_token(b, req.allow_file_target)?;
+            if a == b {
+                return Err(AbBootError::InvalidState(
+                    "--slot-a-root and --slot-b-root must be distinct".into(),
+                ));
+            }
+            Some((a, b))
+        }
+        (Some(_), _, _) => {
+            return Err(AbBootError::InvalidState(
+                "--rootfs-image requires both --slot-a-root and --slot-b-root".into(),
+            ));
+        }
+        (None, a_opt, b_opt) => {
+            if let Some(a) = a_opt {
+                validate_rootfs_dev_token(a, req.allow_file_target)?;
+            }
+            if let Some(b) = b_opt {
+                validate_rootfs_dev_token(b, req.allow_file_target)?;
+            }
+            match (a_opt, b_opt) {
+                (Some(a), Some(b)) => Some((a, b)),
+                _ => None,
+            }
+        }
+    };
 
     ensure_owned_dir(req.boot_dir, 0o755)?;
     let mut ab_state = AbBootState::load_bounded(req.ab_state_path)?;
@@ -1475,11 +2084,35 @@ pub fn stage_ab<B: KlpBackend>(
             )));
         }
     }
+    let active_mountfrom = if req.rootfs_image.is_some() || slot_roots.is_some() {
+        resolve_mountfrom_with_opts(req.mountfrom_override)?
+    } else {
+        None
+    };
+
+    let root_for = |s: Slot| -> Option<&str> {
+        slot_roots.map(|(a, b)| match s {
+            Slot::A => a,
+            Slot::B => b,
+        })
+    };
     if let Some(bs) = booted_slot {
-        maybe_record_baseline_slot(req.boot_dir, bs, &mut ab_state);
+        maybe_record_baseline_slot(
+            req.boot_dir,
+            bs,
+            root_for(bs),
+            active_mountfrom.as_ref(),
+            &mut ab_state,
+        );
     }
     if let Some(act) = ab_state.active_slot {
-        maybe_record_baseline_slot(req.boot_dir, act, &mut ab_state);
+        maybe_record_baseline_slot(
+            req.boot_dir,
+            act,
+            root_for(act),
+            active_mountfrom.as_ref(),
+            &mut ab_state,
+        );
     }
 
     let target_slot = choose_inactive_slot(req.boot_dir, booted_slot, &ab_state);
@@ -1500,11 +2133,12 @@ pub fn stage_ab<B: KlpBackend>(
     #[cfg(not(unix))]
     fs::create_dir(&staging_dir)?;
 
-    let stage_result = (|| -> Result<(u64, String), AbBootError> {
+    let stage_result = (|| -> Result<(u64, String, Option<(RootfsManifest, String)>), AbBootError> {
         ensure_owned_dir(&staging_dir, 0o755)?;
         let full_prefix = format!("/boot/{kernel_prefix}");
         let mut total_bytes = 0u64;
         let mut kernel_sha256_hex = None;
+        let mut has_rootfs_manifest = false;
 
         for bf in &verified.manifest.files {
             let under_boot = bf
@@ -1532,16 +2166,72 @@ pub fn stage_ab<B: KlpBackend>(
             total_bytes = total_bytes.saturating_add(copied);
             if slot_rel == "kernel" {
                 kernel_sha256_hex = Some(hex::encode(bf.sha256));
+            } else if slot_rel == "rootfs.manifest" {
+                has_rootfs_manifest = true;
             }
         }
 
         let ksha = kernel_sha256_hex.ok_or_else(|| {
             AbBootError::Manifest("boot manifest missing kernel file in slot".into())
         })?;
-        Ok((total_bytes, ksha))
+
+        // Co-stage verified boot.manifest and .sig inside the slot so loader_lua.efi
+        // always finds and verifies them cleanly for both Slot A and Slot B.
+        write_boot_artifact(&staging_dir.join("boot.manifest"), 0o644, &verified.raw_bytes)?;
+        write_boot_artifact(
+            &staging_dir.join("boot.manifest.sig"),
+            0o644,
+            &verified.raw_sig_bytes,
+        )?;
+
+        let staged_rootfs = if let Some(img_path) = req.rootfs_image {
+            if !has_rootfs_manifest {
+                return Err(AbBootError::Manifest(format!(
+                    "--rootfs-image requires '/boot/{kernel_prefix}rootfs.manifest' in boot.manifest"
+                )));
+            }
+            let rm_bytes = read_file_bounded(
+                &staging_dir.join("rootfs.manifest"),
+                1,
+                MAX_ROOTFS_MANIFEST_BYTES,
+                "rootfs.manifest",
+            )?;
+            let rm = RootfsManifest::parse(&rm_bytes)?;
+            if rm.release != verified.manifest.release {
+                return Err(AbBootError::Manifest(format!(
+                    "rootfs.manifest release '{}' != boot.manifest release '{}'",
+                    rm.release, verified.manifest.release
+                )));
+            }
+            let target_root = root_for(target_slot).ok_or_else(|| {
+                AbBootError::InvalidState("missing target slot rootfs device".into())
+            })?;
+            if let Some((_, active_dev, _)) = &active_mountfrom {
+                if active_dev == target_root {
+                    return Err(AbBootError::InvalidState(format!(
+                        "refusing to overwrite currently booted rootfs device '{target_root}'"
+                    )));
+                }
+            }
+            if !req.allow_file_target {
+                assert_dev_not_mounted(target_root)?;
+            }
+            validate_and_write_rootfs_image(
+                img_path,
+                target_root,
+                &rm,
+                req.allow_file_target,
+                req.fsck_bin,
+            )?;
+            Some((rm, target_root.to_owned()))
+        } else {
+            None
+        };
+
+        Ok((total_bytes, ksha, staged_rootfs))
     })();
 
-    let (total_bytes, kernel_sha256) = match stage_result {
+    let (total_bytes, kernel_sha256, staged_rootfs) = match stage_result {
         Ok(res) => res,
         Err(e) => {
             let _ = fs::remove_dir_all(&staging_dir);
@@ -1554,7 +2244,10 @@ pub fn stage_ab<B: KlpBackend>(
         return Err(e);
     }
 
-    write_nextboot_conf(req.boot_dir, target_slot)?;
+    let nextboot_rootfs = staged_rootfs
+        .as_ref()
+        .map(|(rm, dev)| (rm.fstype.as_str(), dev.as_str(), rm.mount_options.as_str()));
+    write_nextboot_conf(req.boot_dir, target_slot, nextboot_rootfs)?;
 
     let reboot_mode = req.tpm_tier.reboot_mode();
     let pcr9_hex = hex::encode(verified.pcr9_digest);
@@ -1562,6 +2255,16 @@ pub fn stage_ab<B: KlpBackend>(
     ab_state.pending_slot = Some(target_slot);
     ab_state.rollback_pending = false;
     ab_state.reboot_mode = reboot_mode;
+    let (rfs_ft, rfs_dev, rfs_opts, rfs_sha, rfs_sz) = match staged_rootfs {
+        Some((rm, dev)) => (
+            Some(rm.fstype),
+            Some(dev),
+            Some(rm.mount_options),
+            Some(hex::encode(rm.sha256)),
+            Some(rm.size),
+        ),
+        None => (None, None, None, None, None),
+    };
     ab_state.set_slot_meta(
         target_slot,
         SlotMetadata {
@@ -1572,6 +2275,11 @@ pub fn stage_ab<B: KlpBackend>(
             kernel_sha256,
             file_count: verified.manifest.files.len(),
             staged_at_unix: now_unix_secs(),
+            rootfs_fstype: rfs_ft,
+            rootfs_dev: rfs_dev,
+            rootfs_mount_options: rfs_opts,
+            rootfs_sha256: rfs_sha,
+            rootfs_size: rfs_sz,
         },
     );
     ab_state.save_root_only(req.ab_state_path)?;
@@ -1609,72 +2317,105 @@ pub fn stage_ab<B: KlpBackend>(
     })
 }
 
-fn run_health_cmd(cmd_path: &Path) -> Result<(), AbBootError> {
+fn run_trusted_cmd(
+    cmd_path: &Path,
+    args: &[&str],
+    timeout_ms: u64,
+    label: &str,
+) -> Result<(), String> {
     if !cmd_path.is_absolute() {
-        return Err(AbBootError::HealthCheckFailed(
-            "health-cmd must be an absolute path".into(),
-        ));
+        return Err(format!("{label} must be an absolute path"));
     }
-    let meta = fs::symlink_metadata(cmd_path).map_err(|e| {
-        AbBootError::HealthCheckFailed(format!("stat health-cmd '{}': {e}", cmd_path.display()))
-    })?;
+    let meta = fs::symlink_metadata(cmd_path)
+        .map_err(|e| format!("stat {label} '{}': {e}", cmd_path.display()))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(AbBootError::HealthCheckFailed(format!(
-            "health-cmd '{}' must be a regular non-symlink executable",
+        return Err(format!(
+            "{label} '{}' must be a regular non-symlink executable",
             cmd_path.display()
-        )));
+        ));
     }
     #[cfg(unix)]
     {
         // SAFETY: `geteuid()` has no preconditions and always succeeds.
         let euid = unsafe { libc::geteuid() };
         if meta.uid() != 0 && meta.uid() != euid {
-            return Err(AbBootError::HealthCheckFailed(format!(
-                "health-cmd '{}' must be owned by root or current euid",
+            return Err(format!(
+                "{label} '{}' must be owned by root or current euid",
                 cmd_path.display()
-            )));
+            ));
         }
         if (meta.mode() & 0o022) != 0 {
-            return Err(AbBootError::HealthCheckFailed(format!(
-                "health-cmd '{}' must not be group/world writable",
+            return Err(format!(
+                "{label} '{}' must not be group/world writable",
                 cmd_path.display()
-            )));
+            ));
         }
     }
     let mut child = Command::new(cmd_path)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| {
-            AbBootError::HealthCheckFailed(format!("spawn '{}': {e}", cmd_path.display()))
-        })?;
+        .map_err(|e| format!("spawn '{}': {e}", cmd_path.display()))?;
 
-    let deadline = Instant::now() + Duration::from_millis(MAX_HEALTH_CMD_TIMEOUT_MS);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     loop {
-        match child.try_wait()? {
+        match child.try_wait().map_err(|e| e.to_string())? {
             Some(status) => {
                 if status.success() {
                     return Ok(());
                 }
-                return Err(AbBootError::HealthCheckFailed(format!(
-                    "health-cmd '{}' exited with status {status}",
+                return Err(format!(
+                    "{label} '{}' exited with status {status}",
                     cmd_path.display()
-                )));
+                ));
             }
             None => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(AbBootError::HealthCheckFailed(format!(
-                        "health-cmd '{}' timed out after {MAX_HEALTH_CMD_TIMEOUT_MS}ms",
+                    return Err(format!(
+                        "{label} '{}' timed out after {timeout_ms}ms",
                         cmd_path.display()
-                    )));
+                    ));
                 }
                 thread::sleep(Duration::from_millis(25));
             }
         }
     }
+}
+
+fn run_health_cmd(cmd_path: &Path) -> Result<(), AbBootError> {
+    run_trusted_cmd(cmd_path, &[], MAX_HEALTH_CMD_TIMEOUT_MS, "health-cmd")
+        .map_err(AbBootError::HealthCheckFailed)
+}
+
+fn maybe_refresh_opifex_base(
+    req: &CommitAbRequest<'_>,
+    has_rootfs: bool,
+) -> Result<bool, AbBootError> {
+    if !has_rootfs || req.skip_refresh_base {
+        return Ok(false);
+    }
+    let default_bin = Path::new("/usr/local/bin/opifex");
+    let default_sock = Path::new("/atrium/sockets/opifex/opifex.sock");
+    if let Some(bin) = req.opifex_bin {
+        run_trusted_cmd(bin, &["refresh-base"], MAX_ROOTFS_REFRESH_TIMEOUT_MS, "opifex")
+            .map_err(AbBootError::InvalidState)?;
+        return Ok(true);
+    }
+    if default_bin.exists() && default_sock.exists() {
+        run_trusted_cmd(
+            default_bin,
+            &["refresh-base"],
+            MAX_ROOTFS_REFRESH_TIMEOUT_MS,
+            "opifex",
+        )
+        .map_err(AbBootError::InvalidState)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Verify and commit (or reject) a pending one-shot `nextboot` trial at boot.
@@ -1722,8 +2463,31 @@ pub fn commit_ab<B: KlpBackend, H: HealthChecker>(
     };
 
     if booted_slot == Some(pending) {
+        let pending_meta = ab_state.slot_meta(pending).cloned();
+        let pending_rootfs_spec: Option<(String, String, String)> = match pending_meta.as_ref() {
+            Some(m) => m
+                .rootfs_spec()?
+                .map(|(ft, dev, opts)| (ft.to_owned(), dev.to_owned(), opts.to_owned())),
+            None => None,
+        };
         let check_res = (|| -> Result<(), AbBootError> {
             health.check_klp_health()?;
+            if let Some((exp_ft, exp_dev, _)) = &pending_rootfs_spec {
+                let actual = resolve_mountfrom_with_opts(req.mountfrom_override)?;
+                match actual {
+                    Some((act_ft, act_dev, _)) if &act_ft == exp_ft && &act_dev == exp_dev => {}
+                    Some((act_ft, act_dev, _)) => {
+                        return Err(AbBootError::HealthCheckFailed(format!(
+                            "booted rootfs '{act_ft}:{act_dev}' does not match staged slot rootfs '{exp_ft}:{exp_dev}'"
+                        )));
+                    }
+                    None => {
+                        return Err(AbBootError::HealthCheckFailed(format!(
+                            "unable to confirm booted rootfs matches staged '{exp_ft}:{exp_dev}'"
+                        )));
+                    }
+                }
+            }
             if let Some(cmd) = req.health_cmd {
                 run_health_cmd(cmd)?;
             }
@@ -1732,9 +2496,13 @@ pub fn commit_ab<B: KlpBackend, H: HealthChecker>(
 
         match check_res {
             Ok(()) => {
-                write_loader_ab_conf(req.boot_dir, pending)?;
+                let base_refreshed = maybe_refresh_opifex_base(req, pending_rootfs_spec.is_some())?;
+                let spec_refs = pending_rootfs_spec
+                    .as_ref()
+                    .map(|(ft, dev, opts)| (ft.as_str(), dev.as_str(), opts.as_str()));
+                write_loader_ab_conf(req.boot_dir, pending, spec_refs)?;
                 remove_boot_file_if_present(&req.boot_dir.join("nextboot.conf"))?;
-                let release = ab_state.slot_meta(pending).map(|m| m.release.clone());
+                let release = pending_meta.as_ref().map(|m| m.release.clone());
                 ab_state.active_slot = Some(pending);
                 ab_state.pending_slot = None;
                 ab_state.rollback_pending = false;
@@ -1752,6 +2520,7 @@ pub fn commit_ab<B: KlpBackend, H: HealthChecker>(
                 Ok(CommitAbOutcome::Committed {
                     slot: pending,
                     release,
+                    base_refreshed,
                 })
             }
             Err(err) => {
@@ -1821,7 +2590,11 @@ pub fn rollback_ab<B: KlpBackend>(
             let target = ab_state.active_slot.unwrap_or_else(|| pending.other());
             if ab_state.active_slot.is_some() {
                 slot_has_verified_kernel(req.boot_dir, target, ab_state.slot_meta(target))?;
-                write_loader_ab_conf(req.boot_dir, target)?;
+                let target_rootfs = match ab_state.slot_meta(target) {
+                    Some(m) => m.rootfs_spec()?,
+                    None => None,
+                };
+                write_loader_ab_conf(req.boot_dir, target, target_rootfs)?;
             }
             ab_state.pending_slot = None;
             ab_state.last_fallback_from_slot = Some(pending);
@@ -1859,7 +2632,11 @@ pub fn rollback_ab<B: KlpBackend>(
     )?;
 
     remove_boot_file_if_present(&req.boot_dir.join("nextboot.conf"))?;
-    write_loader_ab_conf(req.boot_dir, fallback_slot)?;
+    let fallback_rootfs = match ab_state.slot_meta(fallback_slot) {
+        Some(m) => m.rootfs_spec()?,
+        None => None,
+    };
+    write_loader_ab_conf(req.boot_dir, fallback_slot, fallback_rootfs)?;
 
     if ab_state.pending_slot == Some(current_slot) {
         ab_state.last_failed_slot = Some(current_slot);

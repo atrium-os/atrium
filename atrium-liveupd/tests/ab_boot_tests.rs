@@ -189,6 +189,12 @@ impl TestPaths {
             reason: Some("initial slot A install"),
             tpm_tier: TpmTier::T,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            slot_a_root: None,
+            slot_b_root: None,
+            fsck_bin: None,
+            mountfrom_override: None,
+            allow_file_target: false,
         };
         let out = stage_ab(&req, &MockKlpBackend).unwrap();
         assert_eq!(out.staged_slot, Slot::A);
@@ -200,6 +206,9 @@ impl TestPaths {
             snapshot_path: &self.snapshot_path,
             bootfile_override: Some(a_bootfile.to_str().unwrap()),
             health_cmd: None,
+            mountfrom_override: None,
+            opifex_bin: None,
+            skip_refresh_base: true,
         };
         let cout = commit_ab(&commit_req, &MockKlpBackend, &MockHealthChecker::healthy()).unwrap();
         assert!(matches!(cout, CommitAbOutcome::Committed { slot: Slot::A, .. }));
@@ -235,6 +244,12 @@ fn happy_path_stage_nextboot_healthy_commit_and_permissions() {
             reason: Some("security kernel update"),
             tpm_tier: TpmTier::T,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            slot_a_root: None,
+            slot_b_root: None,
+            fsck_bin: None,
+            mountfrom_override: None,
+            allow_file_target: false,
         },
         &MockKlpBackend,
     )
@@ -342,6 +357,9 @@ fn happy_path_stage_nextboot_healthy_commit_and_permissions() {
             snapshot_path: &paths.snapshot_path,
             bootfile_override: Some(b_bootfile.to_str().unwrap()),
             health_cmd,
+            mountfrom_override: None,
+            opifex_bin: None,
+            skip_refresh_base: true,
         },
         &MockKlpBackend,
         &MockHealthChecker::healthy(),
@@ -351,7 +369,8 @@ fn happy_path_stage_nextboot_healthy_commit_and_permissions() {
         commit_out,
         CommitAbOutcome::Committed {
             slot: Slot::B,
-            release: Some("16.0-r2".into())
+            release: Some("16.0-r2".into()),
+            base_refreshed: false,
         }
     );
 
@@ -385,6 +404,12 @@ fn happy_path_stage_nextboot_healthy_commit_and_permissions() {
             reason: None,
             tpm_tier: TpmTier::N,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            slot_a_root: None,
+            slot_b_root: None,
+            fsck_bin: None,
+            mountfrom_override: None,
+            allow_file_target: false,
         },
         &MockKlpBackend,
     )
@@ -428,6 +453,12 @@ fn stage_ab_supports_atrium_klp_sig_envelope_and_refuses_signature_and_hash_tamp
             reason: None,
             tpm_tier: TpmTier::T,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            slot_a_root: None,
+            slot_b_root: None,
+            fsck_bin: None,
+            mountfrom_override: None,
+            allow_file_target: false,
         },
         &MockKlpBackend,
     )
@@ -456,6 +487,12 @@ fn stage_ab_supports_atrium_klp_sig_envelope_and_refuses_signature_and_hash_tamp
             reason: None,
             tpm_tier: TpmTier::T,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            slot_a_root: None,
+            slot_b_root: None,
+            fsck_bin: None,
+            mountfrom_override: None,
+            allow_file_target: false,
         },
         &MockKlpBackend,
     )
@@ -481,6 +518,12 @@ fn stage_ab_supports_atrium_klp_sig_envelope_and_refuses_signature_and_hash_tamp
             reason: None,
             tpm_tier: TpmTier::T,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            slot_a_root: None,
+            slot_b_root: None,
+            fsck_bin: None,
+            mountfrom_override: None,
+            allow_file_target: false,
         },
         &MockKlpBackend,
     )
@@ -537,6 +580,12 @@ fn stage_ab_supports_atrium_klp_sig_envelope_and_refuses_signature_and_hash_tamp
             reason: None,
             tpm_tier: TpmTier::M,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            slot_a_root: None,
+            slot_b_root: None,
+            fsck_bin: None,
+            mountfrom_override: None,
+            allow_file_target: false,
         },
         &MockKlpBackend,
     )
@@ -576,6 +625,12 @@ fn stage_ab_refuses_symlinks_setuid_traversal_and_oversized_bundles() {
                 reason: None,
                 tpm_tier: TpmTier::T,
                 max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            slot_a_root: None,
+            slot_b_root: None,
+            fsck_bin: None,
+            mountfrom_override: None,
+            allow_file_target: false,
             },
             &MockKlpBackend,
         )
@@ -613,6 +668,12 @@ fn stage_ab_refuses_symlinks_setuid_traversal_and_oversized_bundles() {
                 reason: None,
                 tpm_tier: TpmTier::T,
                 max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            slot_a_root: None,
+            slot_b_root: None,
+            fsck_bin: None,
+            mountfrom_override: None,
+            allow_file_target: false,
             },
             &MockKlpBackend,
         )
@@ -643,6 +704,12 @@ fn stage_ab_refuses_symlinks_setuid_traversal_and_oversized_bundles() {
                     reason: None,
                     tpm_tier: TpmTier::T,
                     max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            slot_a_root: None,
+            slot_b_root: None,
+            fsck_bin: None,
+            mountfrom_override: None,
+            allow_file_target: false,
                 },
                 &MockKlpBackend,
             )
@@ -668,6 +735,12 @@ fn stage_ab_refuses_symlinks_setuid_traversal_and_oversized_bundles() {
             reason: None,
             tpm_tier: TpmTier::T,
             max_bundle_bytes: 16,
+            rootfs_image: None,
+            slot_a_root: None,
+            slot_b_root: None,
+            fsck_bin: None,
+            mountfrom_override: None,
+            allow_file_target: false,
         },
         &MockKlpBackend,
     )
@@ -693,6 +766,12 @@ fn stage_ab_refuses_symlinks_setuid_traversal_and_oversized_bundles() {
             reason: None,
             tpm_tier: TpmTier::T,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            slot_a_root: None,
+            slot_b_root: None,
+            fsck_bin: None,
+            mountfrom_override: None,
+            allow_file_target: false,
         },
         &MockKlpBackend,
     )
@@ -726,6 +805,12 @@ fn failed_health_check_preserves_fallback_and_subsequent_fallback_boot_clears_pe
             reason: None,
             tpm_tier: TpmTier::T,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            slot_a_root: None,
+            slot_b_root: None,
+            fsck_bin: None,
+            mountfrom_override: None,
+            allow_file_target: false,
         },
         &MockKlpBackend,
     )
@@ -741,6 +826,9 @@ fn failed_health_check_preserves_fallback_and_subsequent_fallback_boot_clears_pe
             snapshot_path: &paths.snapshot_path,
             bootfile_override: Some(b_bootfile.to_str().unwrap()),
             health_cmd: None,
+            mountfrom_override: None,
+            opifex_bin: None,
+            skip_refresh_base: true,
         },
         &MockKlpBackend,
         &MockHealthChecker::failing("kern.klp.verifier_registered=0, expected 1"),
@@ -784,6 +872,12 @@ fn failed_health_check_preserves_fallback_and_subsequent_fallback_boot_clears_pe
             reason: None,
             tpm_tier: TpmTier::T,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            slot_a_root: None,
+            slot_b_root: None,
+            fsck_bin: None,
+            mountfrom_override: None,
+            allow_file_target: false,
         },
         &MockKlpBackend,
     )
@@ -803,6 +897,9 @@ fn failed_health_check_preserves_fallback_and_subsequent_fallback_boot_clears_pe
             snapshot_path: &paths.snapshot_path,
             bootfile_override: Some(a_bootfile.to_str().unwrap()),
             health_cmd: None,
+            mountfrom_override: None,
+            opifex_bin: None,
+            skip_refresh_base: true,
         },
         &MockKlpBackend,
         &MockHealthChecker::healthy(),
@@ -832,6 +929,12 @@ fn failed_health_check_preserves_fallback_and_subsequent_fallback_boot_clears_pe
                 reason: None,
                 tpm_tier: TpmTier::T,
                 max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            slot_a_root: None,
+            slot_b_root: None,
+            fsck_bin: None,
+            mountfrom_override: None,
+            allow_file_target: false,
             },
             &MockKlpBackend,
         )
@@ -844,6 +947,9 @@ fn failed_health_check_preserves_fallback_and_subsequent_fallback_boot_clears_pe
                 snapshot_path: &paths.snapshot_path,
                 bootfile_override: Some(b_bootfile.to_str().unwrap()),
                 health_cmd: Some(false_bin),
+            mountfrom_override: None,
+            opifex_bin: None,
+            skip_refresh_base: true,
             },
             &MockKlpBackend,
             &MockHealthChecker::healthy(),
@@ -873,6 +979,12 @@ fn failed_health_check_preserves_fallback_and_subsequent_fallback_boot_clears_pe
             reason: None,
             tpm_tier: TpmTier::T,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            slot_a_root: None,
+            slot_b_root: None,
+            fsck_bin: None,
+            mountfrom_override: None,
+            allow_file_target: false,
         },
         &MockKlpBackend,
     )
@@ -885,6 +997,9 @@ fn failed_health_check_preserves_fallback_and_subsequent_fallback_boot_clears_pe
             snapshot_path: &paths.snapshot_path,
             bootfile_override: Some(a_bootfile.to_str().unwrap()),
             health_cmd: None,
+            mountfrom_override: None,
+            opifex_bin: None,
+            skip_refresh_base: true,
         },
         &MockKlpBackend,
         &MockHealthChecker::healthy(),
@@ -930,6 +1045,12 @@ fn explicit_rollback_requires_verified_fallback_kernel_and_switches_slot() {
             reason: None,
             tpm_tier: TpmTier::T,
             max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            slot_a_root: None,
+            slot_b_root: None,
+            fsck_bin: None,
+            mountfrom_override: None,
+            allow_file_target: false,
         },
         &MockKlpBackend,
     )
@@ -942,6 +1063,9 @@ fn explicit_rollback_requires_verified_fallback_kernel_and_switches_slot() {
             snapshot_path: &paths.snapshot_path,
             bootfile_override: Some(b_bootfile.to_str().unwrap()),
             health_cmd: None,
+            mountfrom_override: None,
+            opifex_bin: None,
+            skip_refresh_base: true,
         },
         &MockKlpBackend,
         &MockHealthChecker::healthy(),
@@ -1007,6 +1131,9 @@ fn explicit_rollback_requires_verified_fallback_kernel_and_switches_slot() {
             snapshot_path: &paths.snapshot_path,
             bootfile_override: Some(a_bootfile.to_str().unwrap()),
             health_cmd: None,
+            mountfrom_override: None,
+            opifex_bin: None,
+            skip_refresh_base: true,
         },
         &MockKlpBackend,
         &MockHealthChecker::healthy(),
@@ -1119,4 +1246,345 @@ fn cli_stage_ab_rollback_ab_and_ab_status_json_roundtrip() {
     assert!(!read_status_snapshot_bounded(&paths.snapshot_path)
         .unwrap()
         .reboot_required);
+}
+
+fn create_signed_bundle_with_rootfs(
+    root_dir: &Path,
+    release: &str,
+    rootfs_bytes: &[u8],
+    fstype: &str,
+    mount_options: &str,
+    sk_pem: &str,
+    pk_pem: &str,
+) -> (BundleFixture, PathBuf, String) {
+    let fix = create_signed_bundle(root_dir, release, sk_pem, pk_pem);
+    let rfs_img = root_dir.join(format!("rootfs-{release}.img"));
+    fs::write(&rfs_img, rootfs_bytes).unwrap();
+    let rfs_sha = hex::encode(sha256_bytes(rootfs_bytes));
+    let rfs_manifest_text = format!(
+        "atrium-rootfs-manifest/1\nrelease {release}\nfstype {fstype}\nsha256 {rfs_sha}\nsize {}\nmount_options {mount_options}\n",
+        rootfs_bytes.len()
+    );
+    let kdir = fix.bundle_dir.join("boot").join("kernel");
+    fs::write(kdir.join("rootfs.manifest"), rfs_manifest_text.as_bytes()).unwrap();
+
+    let manifest = BootManifest::new(
+        release,
+        vec![
+            BootFile {
+                path: "/boot/kernel/kernel".into(),
+                sha256: sha256_bytes(&fs::read(kdir.join("kernel")).unwrap()),
+            },
+            BootFile {
+                path: "/boot/kernel/linker.hints".into(),
+                sha256: sha256_bytes(&fs::read(kdir.join("linker.hints")).unwrap()),
+            },
+            BootFile {
+                path: "/boot/kernel/rootfs.manifest".into(),
+                sha256: sha256_bytes(rfs_manifest_text.as_bytes()),
+            },
+            BootFile {
+                path: "/boot/kernel/tessera_fs.ko".into(),
+                sha256: sha256_bytes(&fs::read(kdir.join("tessera_fs.ko")).unwrap()),
+            },
+        ],
+        vec!["kern.hz".into()],
+    )
+    .unwrap();
+    let signed = manifest.sign(sk_pem, pk_pem).unwrap();
+    fs::write(&fix.manifest_path, &signed.raw).unwrap();
+    fs::write(&fix.sig_path, signed.sig_line()).unwrap();
+    (fix, rfs_img, rfs_sha)
+}
+
+#[test]
+fn lockstep_rootfs_stage_commit_refresh_base_and_rollback() {
+    use atrium_liveupd::ab_boot::collect_ab_status;
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = TestPaths::new(dir.path());
+    let (_sk, sk_pem, pk_pem, _key_id, bk) = gen_keypair(0x55);
+
+    let root_a_img = dir.path().join("atrium-root-a.img");
+    let root_b_img = dir.path().join("atrium-root-b.img");
+    let v1_bytes = b"atrium-tessera-v1-world-payload-0123456789";
+    let v2_bytes = b"atrium-tessera-v2-world-payload-9876543210-extra";
+    fs::write(&root_a_img, v1_bytes).unwrap();
+    fs::write(&root_b_img, vec![0u8; 4096]).unwrap();
+
+    // Seed slot A active.
+    paths.seed_slot_a_active("16.0-v1", &sk_pem, &pk_pem, dir.path(), &bk);
+
+    // Stage lockstep v2 kernel + rootfs into slot B (allow_file_target=true for unit test).
+    let (fix_b, v2_img, v2_sha) = create_signed_bundle_with_rootfs(
+        dir.path(),
+        "16.0-v2",
+        v2_bytes,
+        "tessera",
+        "rw",
+        &sk_pem,
+        &pk_pem,
+    );
+    let a_bootfile = paths.boot_dir.join("kernel.A/kernel");
+    let a_dev = root_a_img.to_str().unwrap();
+    let b_dev = root_b_img.to_str().unwrap();
+    let mf_a = format!("tessera:{a_dev}");
+    let mf_b = format!("tessera:{b_dev}");
+
+    // Mock opifex & fsck scripts recording invocations.
+    let marker = dir.path().join("opifex_refresh.called");
+    let opifex_sh = dir.path().join("mock-opifex.sh");
+    fs::write(
+        &opifex_sh,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$*\" > \"{}\"\n", marker.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&opifex_sh, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let out = stage_ab(
+        &StageAbRequest {
+            bundle_dir: &fix_b.bundle_dir,
+            manifest_path: &fix_b.manifest_path,
+            sig_path: &fix_b.sig_path,
+            boot_keys: std::slice::from_ref(&bk),
+            root: None,
+            boot_dir: &paths.boot_dir,
+            ab_state_path: &paths.ab_state_path,
+            state_path: &paths.state_path,
+            snapshot_path: &paths.snapshot_path,
+            bootfile_override: Some(a_bootfile.to_str().unwrap()),
+            reason: Some("lockstep v2"),
+            tpm_tier: TpmTier::N,
+            max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: Some(&v2_img),
+            slot_a_root: Some(a_dev),
+            slot_b_root: Some(b_dev),
+            fsck_bin: None,
+            mountfrom_override: Some(&mf_a),
+            allow_file_target: true,
+        },
+        &MockKlpBackend,
+    )
+    .unwrap();
+    assert_eq!(out.staged_slot, Slot::B);
+    assert_eq!(&fs::read(&root_b_img).unwrap()[..v2_bytes.len()], v2_bytes);
+    assert!(paths.boot_dir.join("kernel.B/boot.manifest").is_file());
+    assert!(paths.boot_dir.join("kernel.B/boot.manifest.sig").is_file());
+
+    let nb = fs::read_to_string(paths.boot_dir.join("nextboot.conf")).unwrap();
+    assert_eq!(
+        nb,
+        format!(
+            "nextboot_enable=\"YES\"\nkernel=\"kernel.B\"\nvfs.root.mountfrom=\"tessera:{b_dev}\"\nvfs.root.mountfrom.options=\"rw\"\n"
+        )
+    );
+
+    // Mismatched mountfrom on commit-ab MUST fail health check and preserve atrium-ab.conf=kernel.A.
+    let b_bootfile = paths.boot_dir.join("kernel.B/kernel");
+    let bad_commit = commit_ab(
+        &CommitAbRequest {
+            boot_dir: &paths.boot_dir,
+            ab_state_path: &paths.ab_state_path,
+            state_path: &paths.state_path,
+            snapshot_path: &paths.snapshot_path,
+            bootfile_override: Some(b_bootfile.to_str().unwrap()),
+            health_cmd: None,
+            mountfrom_override: Some(&mf_a),
+            opifex_bin: Some(&opifex_sh),
+            skip_refresh_base: false,
+        },
+        &MockKlpBackend,
+        &MockHealthChecker::healthy(),
+    );
+    assert!(bad_commit.is_err());
+    assert!(!marker.exists());
+
+    // Re-stage slot B after failed trial, then commit cleanly with matching mountfrom.
+    stage_ab(
+        &StageAbRequest {
+            bundle_dir: &fix_b.bundle_dir,
+            manifest_path: &fix_b.manifest_path,
+            sig_path: &fix_b.sig_path,
+            boot_keys: std::slice::from_ref(&bk),
+            root: None,
+            boot_dir: &paths.boot_dir,
+            ab_state_path: &paths.ab_state_path,
+            state_path: &paths.state_path,
+            snapshot_path: &paths.snapshot_path,
+            bootfile_override: Some(a_bootfile.to_str().unwrap()),
+            reason: Some("lockstep v2 retry"),
+            tpm_tier: TpmTier::N,
+            max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: Some(&v2_img),
+            slot_a_root: Some(a_dev),
+            slot_b_root: Some(b_dev),
+            fsck_bin: None,
+            mountfrom_override: Some(&mf_a),
+            allow_file_target: true,
+        },
+        &MockKlpBackend,
+    )
+    .unwrap();
+
+    let good_commit = commit_ab(
+        &CommitAbRequest {
+            boot_dir: &paths.boot_dir,
+            ab_state_path: &paths.ab_state_path,
+            state_path: &paths.state_path,
+            snapshot_path: &paths.snapshot_path,
+            bootfile_override: Some(b_bootfile.to_str().unwrap()),
+            health_cmd: None,
+            mountfrom_override: Some(&mf_b),
+            opifex_bin: Some(&opifex_sh),
+            skip_refresh_base: false,
+        },
+        &MockKlpBackend,
+        &MockHealthChecker::healthy(),
+    )
+    .unwrap();
+    assert_eq!(
+        good_commit,
+        CommitAbOutcome::Committed {
+            slot: Slot::B,
+            release: Some("16.0-v2".into()),
+            base_refreshed: true,
+        }
+    );
+    assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "refresh-base");
+    let ab_conf = fs::read_to_string(paths.boot_dir.join("loader.conf.d/atrium-ab.conf")).unwrap();
+    assert_eq!(
+        ab_conf,
+        format!(
+            "kernel=\"kernel.B\"\nvfs.root.mountfrom=\"tessera:{b_dev}\"\nvfs.root.mountfrom.options=\"rw\"\n"
+        )
+    );
+
+    let ab_rep = collect_ab_status(&paths.boot_dir, &paths.ab_state_path, Some(b_bootfile.to_str().unwrap())).unwrap();
+    assert_eq!(
+        ab_rep.slot_b.unwrap().rootfs_sha256.as_deref(),
+        Some(v2_sha.as_str())
+    );
+
+    // Explicit rollback restores BOTH kernel.A AND vfs.root.mountfrom for Slot A.
+    rollback_ab(
+        &RollbackAbRequest {
+            boot_dir: &paths.boot_dir,
+            ab_state_path: &paths.ab_state_path,
+            state_path: &paths.state_path,
+            snapshot_path: &paths.snapshot_path,
+            bootfile_override: Some(b_bootfile.to_str().unwrap()),
+        },
+        &MockKlpBackend,
+    )
+    .unwrap();
+    let rb_conf = fs::read_to_string(paths.boot_dir.join("loader.conf.d/atrium-ab.conf")).unwrap();
+    assert_eq!(
+        rb_conf,
+        format!(
+            "kernel=\"kernel.A\"\nvfs.root.mountfrom=\"tessera:{a_dev}\"\nvfs.root.mountfrom.options=\"rw\"\n"
+        )
+    );
+}
+
+#[test]
+fn lockstep_rootfs_fail_closed_negative_controls() {
+    use atrium_liveupd::ab_boot::RootfsManifest;
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = TestPaths::new(dir.path());
+    let (_sk, sk_pem, pk_pem, _key_id, bk) = gen_keypair(0x56);
+    paths.seed_slot_a_active("16.0-v1", &sk_pem, &pk_pem, dir.path(), &bk);
+
+    let root_a_img = dir.path().join("a.img");
+    let root_b_img = dir.path().join("b.img");
+    let orig_b = b"ORIGINAL-B-UNTOUCHED";
+    fs::write(&root_a_img, b"A").unwrap();
+    fs::write(&root_b_img, orig_b).unwrap();
+
+    let (fix_b, v2_img, _v2_sha) = create_signed_bundle_with_rootfs(
+        dir.path(),
+        "16.0-v2",
+        b"NEW-V2-PAYLOAD",
+        "tessera",
+        "rw",
+        &sk_pem,
+        &pk_pem,
+    );
+    let a_bootfile = paths.boot_dir.join("kernel.A/kernel");
+    let a_dev = root_a_img.to_str().unwrap();
+    let b_dev = root_b_img.to_str().unwrap();
+
+    // 1. Refuse overwriting currently booted device (`mountfrom_override` matches target slot B).
+    let mf_b = format!("tessera:{b_dev}");
+    let err_mounted = stage_ab(
+        &StageAbRequest {
+            bundle_dir: &fix_b.bundle_dir,
+            manifest_path: &fix_b.manifest_path,
+            sig_path: &fix_b.sig_path,
+            boot_keys: std::slice::from_ref(&bk),
+            root: None,
+            boot_dir: &paths.boot_dir,
+            ab_state_path: &paths.ab_state_path,
+            state_path: &paths.state_path,
+            snapshot_path: &paths.snapshot_path,
+            bootfile_override: Some(a_bootfile.to_str().unwrap()),
+            reason: None,
+            tpm_tier: TpmTier::N,
+            max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: Some(&v2_img),
+            slot_a_root: Some(a_dev),
+            slot_b_root: Some(b_dev),
+            fsck_bin: None,
+            mountfrom_override: Some(&mf_b),
+            allow_file_target: true,
+        },
+        &MockKlpBackend,
+    );
+    assert!(err_mounted.is_err());
+    assert_eq!(fs::read(&root_b_img).unwrap(), orig_b);
+    assert!(!paths.boot_dir.join("nextboot.conf").exists());
+
+    // 2. Refuse tampered rootfs image (hash mismatch) before writing target slot.
+    let bad_img = dir.path().join("tampered.img");
+    fs::write(&bad_img, b"TAMPER-PAYLOAD").unwrap();
+    let mf_a = format!("tessera:{a_dev}");
+    let err_tamper = stage_ab(
+        &StageAbRequest {
+            bundle_dir: &fix_b.bundle_dir,
+            manifest_path: &fix_b.manifest_path,
+            sig_path: &fix_b.sig_path,
+            boot_keys: std::slice::from_ref(&bk),
+            root: None,
+            boot_dir: &paths.boot_dir,
+            ab_state_path: &paths.ab_state_path,
+            state_path: &paths.state_path,
+            snapshot_path: &paths.snapshot_path,
+            bootfile_override: Some(a_bootfile.to_str().unwrap()),
+            reason: None,
+            tpm_tier: TpmTier::N,
+            max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: Some(&bad_img),
+            slot_a_root: Some(a_dev),
+            slot_b_root: Some(b_dev),
+            fsck_bin: None,
+            mountfrom_override: Some(&mf_a),
+            allow_file_target: true,
+        },
+        &MockKlpBackend,
+    );
+    assert!(err_tamper.is_err());
+    assert_eq!(fs::read(&root_b_img).unwrap(), orig_b);
+    assert!(!paths.boot_dir.join("kernel.B").exists());
+
+    // 3. RootfsManifest parser rejects bad fstype, quotes, or unknown keys.
+    assert!(RootfsManifest::parse(
+        b"atrium-rootfs-manifest/1\nrelease 16.0\nfstype ext4\nsha256 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nsize 1024\n"
+    ).is_err());
+    assert!(RootfsManifest::parse(
+        b"atrium-rootfs-manifest/1\nrelease 16.0\nfstype tessera\nsha256 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nsize 1024\nmount_options rw;rm\n"
+    ).is_err());
 }

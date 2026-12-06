@@ -527,6 +527,10 @@ fn cmd_stage_ab(args: &[String]) -> Result<(), String> {
     let mut state_path = PathBuf::from(DEFAULT_STATE_PATH);
     let mut snapshot_path = PathBuf::from(DEFAULT_STATUS_SNAPSHOT_PATH);
     let mut bootfile: Option<String> = None;
+    let mut rootfs_image: Option<PathBuf> = None;
+    let mut slot_a_root: Option<String> = None;
+    let mut slot_b_root: Option<String> = None;
+    let mut fsck_bin: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -579,6 +583,22 @@ fn cmd_stage_ab(args: &[String]) -> Result<(), String> {
                 bootfile = Some(args[i + 1].clone());
                 i += 1;
             }
+            "--rootfs-image" if i + 1 < args.len() => {
+                rootfs_image = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--slot-a-root" if i + 1 < args.len() => {
+                slot_a_root = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--slot-b-root" if i + 1 < args.len() => {
+                slot_b_root = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--fsck-bin" if i + 1 < args.len() => {
+                fsck_bin = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
             other => return Err(format!("unexpected argument '{other}'")),
         }
         i += 1;
@@ -611,6 +631,12 @@ fn cmd_stage_ab(args: &[String]) -> Result<(), String> {
         reason: reason.as_deref(),
         tpm_tier,
         max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+        rootfs_image: rootfs_image.as_deref(),
+        slot_a_root: slot_a_root.as_deref(),
+        slot_b_root: slot_b_root.as_deref(),
+        fsck_bin: fsck_bin.as_deref(),
+        mountfrom_override: None,
+        allow_file_target: false,
     };
 
     let out = stage_ab(&req, &DevKlpBackend).map_err(|e| e.to_string())?;
@@ -633,6 +659,9 @@ fn cmd_commit_ab(args: &[String]) -> Result<(), String> {
     let mut snapshot_path = PathBuf::from(DEFAULT_STATUS_SNAPSHOT_PATH);
     let mut bootfile: Option<String> = None;
     let mut health_cmd: Option<PathBuf> = None;
+    let mut mountfrom: Option<String> = None;
+    let mut opifex_bin: Option<PathBuf> = None;
+    let mut skip_refresh_base = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -661,6 +690,15 @@ fn cmd_commit_ab(args: &[String]) -> Result<(), String> {
                 health_cmd = Some(PathBuf::from(&args[i + 1]));
                 i += 1;
             }
+            "--mountfrom" if i + 1 < args.len() => {
+                mountfrom = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--opifex-bin" if i + 1 < args.len() => {
+                opifex_bin = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--skip-refresh-base" => skip_refresh_base = true,
             other => return Err(format!("unexpected argument '{other}'")),
         }
         i += 1;
@@ -673,13 +711,21 @@ fn cmd_commit_ab(args: &[String]) -> Result<(), String> {
         snapshot_path: &snapshot_path,
         bootfile_override: bootfile.as_deref(),
         health_cmd: health_cmd.as_deref(),
+        mountfrom_override: mountfrom.as_deref(),
+        opifex_bin: opifex_bin.as_deref(),
+        skip_refresh_base,
     };
     match commit_ab(&req, &DevKlpBackend, &SysctlHealthChecker).map_err(|e| e.to_string())? {
-        CommitAbOutcome::Committed { slot, release } => {
+        CommitAbOutcome::Committed {
+            slot,
+            release,
+            base_refreshed,
+        } => {
             println!(
-                "committed A/B slot {} (release={})",
+                "committed A/B slot {} (release={}, base_refreshed={})",
                 slot,
-                release.as_deref().unwrap_or("unknown")
+                release.as_deref().unwrap_or("unknown"),
+                base_refreshed
             );
         }
         CommitAbOutcome::FallbackDetected {
