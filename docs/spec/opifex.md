@@ -383,7 +383,8 @@ asker ──Limen install──▶ opifex-sheet ──▶ person presses Install
                               │
 opifexd ◀─────────────────────┘
   │ 1. look up (id, arch) in the local catalog
-  │ 2. opifex-fetch: archive (or CAS delta chunks seeded from local installed/cached bytes per [cas-delta-updates.md](cas-delta-updates.md)) → /var/db/atrium/opifex/dl/<sha256> (via Nuntius)
+  │ 2. opifex-fetch: archive (or pipelined Ask::GetBatch CAS delta chunks seeded from local installed/cached bytes per [cas-delta-updates.md](cas-delta-updates.md)) → /var/db/atrium/opifex/dl/<sha256> (via Nuntius)
+  │    (Boot-key-signed `kind = "os"` catalog releases follow `opifex os-list` / `os-apply` into `opifexd::stage_os_with` -> `atrium-liveupd stage-ab`.)
   │ 3. opifex-check (worker, no caps): sha256 of archive = catalog; unpack into
   │    staging; refuse anything content.index can't describe; tree matches content.index
   │ 4. opifexd: verify atrium.toml.sig itself (portcullis-trust gate + scopes);

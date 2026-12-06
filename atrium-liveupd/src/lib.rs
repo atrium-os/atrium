@@ -60,6 +60,10 @@ pub fn collect_live_update_status<B: KlpBackend>(
                 ab_active_slot: state.ab_active_slot.clone(),
                 ab_pending_slot: state.ab_pending_slot.clone(),
                 ab_last_failed_slot: state.ab_last_failed_slot.clone(),
+                ab_staged_release: state.ab_staged_release.clone(),
+                cas_delta_target_bytes: state.cas_delta_target_bytes,
+                cas_delta_reused_bytes: state.cas_delta_reused_bytes,
+                cas_delta_wire_bytes: state.cas_delta_wire_bytes,
             }
         }
         Err(KlpError::DeviceUnavailable(_)) | Err(_) => LiveUpdateStatus {
@@ -81,6 +85,10 @@ pub fn collect_live_update_status<B: KlpBackend>(
             ab_active_slot: state.ab_active_slot.clone(),
             ab_pending_slot: state.ab_pending_slot.clone(),
             ab_last_failed_slot: state.ab_last_failed_slot.clone(),
+            ab_staged_release: state.ab_staged_release.clone(),
+            cas_delta_target_bytes: state.cas_delta_target_bytes,
+            cas_delta_reused_bytes: state.cas_delta_reused_bytes,
+            cas_delta_wire_bytes: state.cas_delta_wire_bytes,
         },
     }
 }

@@ -63,10 +63,20 @@ fn make_logged_fetcher(dir: &Path, fetcher_bin: &str, web_dir: &Path, log_path: 
     vec![wrapper.display().to_string()]
 }
 
-fn sum_fetched_wire_bytes(log_path: &Path, web_dir: &Path) -> (usize, u64, Vec<String>) {
+fn sum_fetched_wire_bytes(log_path: &Path, web_dir: &Path) -> (usize, usize, u64, Vec<String>) {
     let text = fs::read_to_string(log_path).unwrap_or_default();
     let mut urls = Vec::new();
+    let mut batch_calls = 0usize;
     let mut bytes = 0u64;
+    let mut record_url = |u: &str| {
+        urls.push(u.to_string());
+        if let Some(rest) = u.strip_prefix("https://") {
+            let p = web_dir.join(rest);
+            if let Ok(m) = fs::metadata(&p) {
+                bytes = bytes.saturating_add(m.len());
+            }
+        }
+    };
     for line in text.lines().filter(|l| !l.is_empty()) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
             if let Some(u) = v
@@ -74,17 +84,22 @@ fn sum_fetched_wire_bytes(log_path: &Path, web_dir: &Path) -> (usize, u64, Vec<S
                 .and_then(|g| g.get("url"))
                 .and_then(|x| x.as_str())
             {
-                urls.push(u.to_string());
-                if let Some(rest) = u.strip_prefix("https://") {
-                    let p = web_dir.join(rest);
-                    if let Ok(m) = fs::metadata(&p) {
-                        bytes = bytes.saturating_add(m.len());
+                record_url(u);
+            } else if let Some(items) = v
+                .get("get_batch")
+                .and_then(|b| b.get("items"))
+                .and_then(|x| x.as_array())
+            {
+                batch_calls += 1;
+                for it in items {
+                    if let Some(u) = it.get("url").and_then(|x| x.as_str()) {
+                        record_url(u);
                     }
                 }
             }
         }
     }
-    (urls.len(), bytes, urls)
+    (urls.len(), batch_calls, bytes, urls)
 }
 
 struct World {
@@ -277,10 +292,10 @@ fn app_cas_delta_upgrade_from_dl_and_installed_tree_seeds() {
             version: "2.0.0".into(),
         }
     );
-    let (_, fetched2, urls2) = sum_fetched_wire_bytes(&w.fetch_log, &w.d.join("web"));
+    let (_, batches2, fetched2, urls2) = sum_fetched_wire_bytes(&w.fetch_log, &w.d.join("web"));
     assert!(
-        fetched2 > 0 && fetched2 < size2 / 5,
-        "2.0.0 fetched {fetched2} B vs full {size2} B, urls={urls2:?}"
+        batches2 >= 1 && fetched2 > 0 && fetched2 < size2 / 5,
+        "2.0.0 fetched {fetched2} B (batches={batches2}) vs full {size2} B, urls={urls2:?}"
     );
     assert_eq!(
         fs::read(w.daemon.root.join("apps").join(ID).join("bin/hello")).unwrap(),
@@ -309,10 +324,10 @@ fn app_cas_delta_upgrade_from_dl_and_installed_tree_seeds() {
             version: "3.0.0".into(),
         }
     );
-    let (_, fetched3, urls3) = sum_fetched_wire_bytes(&w.fetch_log, &w.d.join("web"));
+    let (_, batches3, fetched3, urls3) = sum_fetched_wire_bytes(&w.fetch_log, &w.d.join("web"));
     assert!(
-        fetched3 > 0 && fetched3 < size3 / 5,
-        "3.0.0 (installed-tree seed only) fetched {fetched3} B vs full {size3} B, urls={urls3:?}"
+        batches3 >= 1 && fetched3 > 0 && fetched3 < size3 / 5,
+        "3.0.0 (installed-tree seed only) fetched {fetched3} B (batches={batches3}) vs full {size3} B, urls={urls3:?}"
     );
     assert_eq!(
         fs::read(w.daemon.root.join("apps").join(ID).join("bin/hello")).unwrap(),
@@ -486,10 +501,10 @@ fn stage_os_with_cas_url_fetches_only_delta_chunks() {
         matches!(resp, Response::OsStaged { ref release, .. } if release == "16.0-cas-v2"),
         "resp={resp:?}"
     );
-    let (_, fetched_bytes, urls) = sum_fetched_wire_bytes(&w.fetch_log, &w.d.join("web"));
+    let (_, batches_os, fetched_bytes, urls) = sum_fetched_wire_bytes(&w.fetch_log, &w.d.join("web"));
     assert!(
-        fetched_bytes > 0 && fetched_bytes < (v2.len() as u64) / 4,
-        "OS CAS delta fetched {fetched_bytes} B vs {} B",
+        batches_os >= 1 && fetched_bytes > 0 && fetched_bytes < (v2.len() as u64) / 4,
+        "OS CAS delta fetched {fetched_bytes} B (batches={batches_os}) vs {} B",
         v2.len()
     );
     let unique_chunks_count: HashSet<[u8; 32]> = cas_idx.unique_hashes();
@@ -498,6 +513,367 @@ fn stage_os_with_cas_url_fetches_only_delta_chunks() {
     assert!(seen[0].1 > 0 && seen[0].1 < unique_chunks_count.len(), "urls={urls:?}");
     // RAII CasStageGuard cleaned up the temporary staging dir cleanly after stage_os returned.
     assert!(!seen[0].0.exists());
+
+    let _ = fs::remove_dir_all(&w.d);
+}
+
+#[test]
+fn stage_os_retries_automatically_on_live_slot_mutation() {
+    struct MutatingSlotStager {
+        attempts: std::cell::Cell<usize>,
+        missing_seed_hash: String,
+    }
+    impl OsStager for MutatingSlotStager {
+        fn stage_os(&self, args: &OsStageArgs<'_>) -> Result<String, String> {
+            let cur = self.attempts.get() + 1;
+            self.attempts.set(cur);
+            let store = args.rootfs_cas_store.unwrap();
+            let sha_bytes = oc::unhex32_lower(&self.missing_seed_hash).unwrap();
+            let rel = oc::cas::CasIndex::chunk_rel_path(&sha_bytes, oc::cas::ChunkEncoding::Deflate);
+            if cur == 1 {
+                assert!(!store.join(&rel).exists());
+                return Err(format!(
+                    "{}{} (seed corrupted mid-stage)",
+                    oc::cas::CAS_SEED_CHUNK_MISSING_PREFIX,
+                    self.missing_seed_hash
+                ));
+            }
+            assert!(store.join(&rel).is_file(), "retry should have fetched {}", rel);
+            Ok("staged after live seed retry".into())
+        }
+    }
+
+    let w = setup_world("stage-os-retry");
+    let v1 = pseudo_random(512 * 1024, 0x1234_5678_9abc_def0);
+    let mut v2 = v1.clone();
+    v2[400 * 1024..416 * 1024].copy_from_slice(&pseudo_random(16 * 1024, 0x0fed_cba9));
+    let seed_path = w.d.join("slot-a.img");
+    fs::write(&seed_path, &v1).unwrap();
+
+    let cas_root = w.d.join("web/cas.example.org/os");
+    let (cas_idx, _) = oc::cas::chunk_stream_to_store(
+        std::io::Cursor::new(&v2),
+        &cas_root,
+        oc::cas::FastCdcParams::default(),
+        oc::cas::ChunkEncoding::Deflate,
+        16 * 1024 * 1024,
+    )
+    .unwrap();
+    let cas_txt = cas_idx.to_canonical_string();
+    let cas_sha = oc::hex(&Sha256::digest(cas_txt.as_bytes()));
+    let idx_dst = cas_root.join(oc::cas::CasIndex::index_rel_path(&cas_sha).unwrap());
+    fs::create_dir_all(idx_dst.parent().unwrap()).unwrap();
+    fs::write(&idx_dst, cas_txt.as_bytes()).unwrap();
+
+    // Pick chunk[0], which is shared identically with `v1` seed!
+    let shared_chunk_hex = oc::hex(&cas_idx.chunks[0].sha256);
+
+    let bundle = w.d.join("os-bundle");
+    fs::create_dir_all(bundle.join("boot/kernel")).unwrap();
+    let kbytes = elf(10);
+    fs::write(bundle.join("boot/kernel/kernel"), &kbytes).unwrap();
+    let v2_sha = oc::hex(&Sha256::digest(&v2));
+    let rm_txt = format!(
+        "atrium-rootfs-manifest/1\nrelease 16.0-cas-retry\nfstype tessera\nsha256 {v2_sha}\nsize {}\nmount_options rw\ncas_index_sha256 {cas_sha}\ncas_index_size {}\n",
+        v2.len(),
+        cas_txt.len()
+    );
+    fs::write(bundle.join("boot/kernel/rootfs.manifest"), rm_txt.as_bytes()).unwrap();
+    let bm = oc::boot::BootManifest::new(
+        "16.0-cas-retry",
+        vec![
+            oc::boot::BootFile { path: "/boot/kernel/kernel".into(), sha256: Sha256::digest(&kbytes).into() },
+            oc::boot::BootFile { path: "/boot/kernel/rootfs.manifest".into(), sha256: Sha256::digest(rm_txt.as_bytes()).into() },
+        ],
+        vec!["kern.hz".into()],
+    )
+    .unwrap();
+    let signed = bm.sign(&w.boot.sk, &w.boot.pk).unwrap();
+    let man_p = w.d.join("boot.manifest");
+    let sig_p = w.d.join("boot.manifest.sig");
+    fs::write(&man_p, &signed.raw).unwrap();
+    fs::write(&sig_p, signed.sig_line()).unwrap();
+
+    let stager = MutatingSlotStager {
+        attempts: std::cell::Cell::new(0),
+        missing_seed_hash: shared_chunk_hex,
+    };
+    let resp = w.daemon.handle_with_all(
+        0,
+        Request::StageOs {
+            bundle_dir: bundle.display().to_string(),
+            manifest: man_p.display().to_string(),
+            sig: sig_p.display().to_string(),
+            rootfs_image: None,
+            rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_cas_url: Some("https://cas.example.org/os".into()),
+            rootfs_seed: Some(seed_path.display().to_string()),
+            slot_a_root: Some("/dev/gpt/atrium-root-a".into()),
+            slot_b_root: Some("/dev/gpt/atrium-root-b".into()),
+            reason: None,
+        },
+        &DummyKlp,
+        &DummyHost,
+        &stager,
+    );
+    assert_eq!(stager.attempts.get(), 2);
+    assert!(
+        matches!(resp, Response::OsStaged { ref summary, .. } if summary.contains("live_seed_retries=1")),
+        "resp={resp:?}"
+    );
+
+    // Negative control: unindexed missing seed hash in error is refused immediately (1 attempt only).
+    let bogus = MutatingSlotStager {
+        attempts: std::cell::Cell::new(0),
+        missing_seed_hash: "f".repeat(64),
+    };
+    let err_resp = w.daemon.handle_with_all(
+        0,
+        Request::StageOs {
+            bundle_dir: bundle.display().to_string(),
+            manifest: man_p.display().to_string(),
+            sig: sig_p.display().to_string(),
+            rootfs_image: None,
+            rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_cas_url: Some("https://cas.example.org/os".into()),
+            rootfs_seed: Some(seed_path.display().to_string()),
+            slot_a_root: Some("/dev/gpt/atrium-root-a".into()),
+            slot_b_root: Some("/dev/gpt/atrium-root-b".into()),
+            reason: None,
+        },
+        &DummyKlp,
+        &DummyHost,
+        &bogus,
+    );
+    assert_eq!(bogus.attempts.get(), 1);
+    assert!(matches!(err_resp, Response::Error { ref message } if message.contains("unindexed seed chunk retry refused")), "err_resp={err_resp:?}");
+
+    let _ = fs::remove_dir_all(&w.d);
+}
+
+#[test]
+fn os_catalog_list_tick_and_apply_with_cas_delta() {
+    struct RunningOsHost {
+        release: Option<String>,
+    }
+    impl KlpHost for RunningOsHost {
+        fn arch(&self) -> &str {
+            portcullis_toml::layer::host_arch()
+        }
+        fn min_epoch(&self) -> Result<u64, String> {
+            Ok(0)
+        }
+        fn target_build_id(&self, _: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
+        }
+        fn running_os_release(&self) -> Option<String> {
+            self.release.clone()
+        }
+    }
+
+    let w = setup_world("os-catalog-cas");
+
+    // Create a 2 MiB synthetic rootfs image where chunks are valid FastCDC blocks and
+    // compress cleanly so wire bytes via get_batch stay well under the image size.
+    let mut v2 = vec![0x41u8; 2 * 1024 * 1024];
+    v2[1024 * 1024..1024 * 1024 + 4096]
+        .copy_from_slice(&pseudo_random(4096, 0xface_b00c_1234_5678));
+    let cas_root = w.d.join("web/cas.example.org/os");
+    let (cas_idx, _) = oc::cas::chunk_stream_to_store(
+        std::io::Cursor::new(&v2),
+        &cas_root,
+        oc::cas::FastCdcParams::default(),
+        oc::cas::ChunkEncoding::Deflate,
+        16 * 1024 * 1024,
+    )
+    .unwrap();
+    let cas_txt = cas_idx.to_canonical_string();
+    let cas_sha = oc::hex(&Sha256::digest(cas_txt.as_bytes()));
+    let idx_dst = cas_root.join(oc::cas::CasIndex::index_rel_path(&cas_sha).unwrap());
+    fs::create_dir_all(idx_dst.parent().unwrap()).unwrap();
+    fs::write(&idx_dst, cas_txt.as_bytes()).unwrap();
+
+    // Build signed OS bundle (content.index + boot.manifest indexed files) and pack .os.insula.
+    let bundle = w.d.join("os-v2-bundle");
+    fs::create_dir_all(bundle.join("boot/kernel")).unwrap();
+    let kbytes = elf(11);
+    fs::write(bundle.join("boot/kernel/kernel"), &kbytes).unwrap();
+    let v2_sha = oc::hex(&Sha256::digest(&v2));
+    let rm_txt = format!(
+        "atrium-rootfs-manifest/1\nrelease 16.0-atrium-v2\nfstype tessera\nsha256 {v2_sha}\nsize {}\nmount_options rw\ncas_index_sha256 {cas_sha}\ncas_index_size {}\n",
+        v2.len(),
+        cas_txt.len()
+    );
+    fs::write(bundle.join("boot/kernel/rootfs.manifest"), rm_txt.as_bytes()).unwrap();
+    let idx_entries = opifex::content::index_tree(&bundle).unwrap();
+    fs::write(
+        bundle.join(opifex::content::CONTENT_INDEX),
+        opifex::content::index_text(&idx_entries),
+    )
+    .unwrap();
+    let archive_bytes = opifex::archive::pack(&bundle).unwrap();
+    let archive_sha = oc::hex(&Sha256::digest(&archive_bytes));
+    let arc_dst = w.d.join("web/example.org/os-16.0-atrium-v2.insula");
+    fs::create_dir_all(arc_dst.parent().unwrap()).unwrap();
+    fs::write(&arc_dst, &archive_bytes).unwrap();
+
+    let bm = oc::boot::BootManifest::new(
+        "16.0-atrium-v2",
+        vec![
+            oc::boot::BootFile {
+                path: "/boot/kernel/kernel".into(),
+                sha256: Sha256::digest(&kbytes).into(),
+            },
+            oc::boot::BootFile {
+                path: "/boot/kernel/rootfs.manifest".into(),
+                sha256: Sha256::digest(rm_txt.as_bytes()).into(),
+            },
+        ],
+        vec!["kern.hz".into()],
+    )
+    .unwrap();
+
+    // Negative control: OS catalog entry signed with platform key must be refused.
+    let root = oc::Root::parse(&fs::read_to_string(&w.daemon.root_toml).unwrap()).unwrap();
+    let plat_signed = bm.sign(&w.plat.sk, &w.plat.pk).unwrap();
+    let forged_os = oc::boot::OsCatalogEntry {
+        kind: oc::boot::OS_KIND.into(),
+        id: "atrium-os".into(),
+        release: "16.0-atrium-v2".into(),
+        arch: portcullis_toml::layer::host_arch().into(),
+        boot_manifest_sig: plat_signed.sig_line(),
+        boot_manifest: plat_signed.raw,
+        bundle_archive_sha256: archive_sha.clone(),
+        bundle_archive_size: archive_bytes.len() as u64,
+        bundle_urls: vec!["https://example.org/os-16.0-atrium-v2.insula".into()],
+        rootfs_cas_index_sha256: cas_sha.clone(),
+        rootfs_cas_index_size: cas_txt.len() as u64,
+        rootfs_cas_urls: vec!["https://cas.example.org/os".into()],
+        publisher: String::new(),
+    };
+    assert!(forged_os.verify_with_root(&root).is_err());
+
+    // Valid boot-key signed OS catalog entry.
+    let boot_signed = bm.sign(&w.boot.sk, &w.boot.pk).unwrap();
+    let os_cat = oc::boot::OsCatalogEntry {
+        kind: oc::boot::OS_KIND.into(),
+        id: "atrium-os".into(),
+        release: "16.0-atrium-v2".into(),
+        arch: portcullis_toml::layer::host_arch().into(),
+        boot_manifest_sig: boot_signed.sig_line(),
+        boot_manifest: boot_signed.raw,
+        bundle_archive_sha256: archive_sha,
+        bundle_archive_size: archive_bytes.len() as u64,
+        bundle_urls: vec!["https://example.org/os-16.0-atrium-v2.insula".into()],
+        rootfs_cas_index_sha256: cas_sha,
+        rootfs_cas_index_size: cas_txt.len() as u64,
+        rootfs_cas_urls: vec!["https://cas.example.org/os".into()],
+        publisher: String::new(),
+    };
+    os_cat.verify_with_root(&root).unwrap();
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let log = oc::Log::open(&w.d.join("cat"));
+    log.append(&[oc::os_entry(os_cat, ts).unwrap()]).unwrap();
+    log.sign_head(&w.cat.sk, ts, 14).unwrap();
+
+    assert!(matches!(
+        w.daemon.handle(
+            0,
+            Request::Sync {
+                from: w.d.join("cat").display().to_string(),
+            },
+        ),
+        Response::Synced { .. }
+    ));
+
+    let v1_host = RunningOsHost {
+        release: Some("16.0-atrium-v1".into()),
+    };
+    let (updates, running) = w.daemon.os_updates_with(&v1_host).unwrap();
+    assert_eq!(running, "16.0-atrium-v1");
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].release, "16.0-atrium-v2");
+    assert_eq!(updates[0].status, "available");
+    assert!(updates[0].has_cas_delta);
+
+    let v2_host = RunningOsHost {
+        release: Some("16.0-atrium-v2".into()),
+    };
+    let (same_updates, _) = w.daemon.os_updates_with(&v2_host).unwrap();
+    assert_eq!(same_updates.len(), 1);
+    assert_eq!(same_updates[0].status, "current");
+
+    // Negative control: unknown running release marks status "unknown" and refuses auto-stage.
+    let unknown_host = RunningOsHost { release: None };
+    let (unk_updates, unk_running) = w.daemon.os_updates_with(&unknown_host).unwrap();
+    assert_eq!(unk_running, "");
+    assert_eq!(unk_updates[0].status, "unknown");
+    let stager = RecordingOsStager::default();
+    let t_unk = w
+        .daemon
+        .tick_with_all(false, &DummyKlp, &unknown_host, &stager, true)
+        .unwrap();
+    assert!(matches!(t_unk, Response::Ticked { ref installed, .. } if installed.is_empty()));
+    assert_eq!(stager.seen_stores.borrow().len(), 0);
+
+    // 1. Tick without auto-stage discovers the release and records the notice without staging.
+    let t1 = w
+        .daemon
+        .tick_with_all(false, &DummyKlp, &v1_host, &stager, false)
+        .unwrap();
+    assert!(matches!(t1, Response::Ticked { ref installed, .. } if installed.is_empty()));
+    assert!(
+        w.daemon
+            .prefs()
+            .load()
+            .announced
+            .contains(&"os-avail 16.0-atrium-v2".to_string())
+    );
+    assert_eq!(stager.seen_stores.borrow().len(), 0);
+
+    // 2. Tick with auto_stage_os = true automatically stages via CAS delta using get_batch.
+    let t2 = w
+        .daemon
+        .tick_with_all(false, &DummyKlp, &v1_host, &stager, true)
+        .unwrap();
+    assert!(
+        matches!(t2, Response::Ticked { ref installed, .. } if installed.iter().any(|s| s == "os 16.0-atrium-v2")),
+        "t2={t2:?}"
+    );
+    assert!(
+        w.daemon
+            .prefs()
+            .load()
+            .announced
+            .contains(&"os-staged 16.0-atrium-v2".to_string())
+    );
+    assert_eq!(stager.seen_stores.borrow().len(), 1);
+    let (_, batches_tick, wire_tick, _) = sum_fetched_wire_bytes(&w.fetch_log, &w.d.join("web"));
+    assert!(
+        batches_tick >= 1 && wire_tick > 0 && wire_tick < (v2.len() as u64) / 2,
+        "tick auto-stage wire={wire_tick} B batches={batches_tick}"
+    );
+
+    // 3. Explicit Request::OsApply / apply_os_with stages on demand via get_batch.
+    let _ = fs::write(&w.fetch_log, b"");
+    let apply_resp = w
+        .daemon
+        .apply_os_with(Some("16.0-atrium-v2"), None, None, &v1_host, &stager)
+        .unwrap();
+    assert!(
+        matches!(apply_resp, Response::OsStaged { ref release, .. } if release == "16.0-atrium-v2"),
+        "apply_resp={apply_resp:?}"
+    );
+    let (_, batches_apply, wire_apply, _) = sum_fetched_wire_bytes(&w.fetch_log, &w.d.join("web"));
+    assert!(batches_apply >= 1 && wire_apply < (v2.len() as u64) / 2);
 
     let _ = fs::remove_dir_all(&w.d);
 }

@@ -74,6 +74,17 @@ pub enum Request {
     KlpList,
     /// Download, verify, stage, and apply pending `kind = "klp"` patch(es) (root).
     KlpApply { #[serde(default)] id: Option<String> },
+    /// List verified boot-key-signed `kind = "os"` releases in the Atrium catalog.
+    OsList,
+    /// Download, verify, and stage an OS release (`kind = "os"`) via CAS delta or bundle archive (root).
+    OsApply {
+        #[serde(default)]
+        release: Option<String>,
+        #[serde(default)]
+        slot_a_root: Option<String>,
+        #[serde(default)]
+        slot_b_root: Option<String>,
+    },
     /// Verify and stage a signed lockstep A/B kernel (+ optional rootfs) bundle via `atrium-liveupd` (root).
     StageOs {
         bundle_dir: String,
@@ -160,6 +171,7 @@ pub enum Response {
     Updates { items: Vec<crate::updates::Pending>, last_sync: u64, last_error: String, #[serde(default, skip_serializing_if = "Vec::is_empty")] klp: Vec<crate::updates::KlpUpdate> },
     KlpListed { items: Vec<crate::updates::KlpUpdate>, min_epoch: u64 },
     KlpApplied { applied: Vec<crate::updates::KlpUpdate>, min_epoch: u64 },
+    OsUpdates { updates: Vec<crate::updates::OsUpdate>, running_release: String },
     OsStaged { release: String, summary: String },
     Ticked { installed: Vec<String>, waiting: usize },
     Refreshed { apps: Vec<String>, failed: Vec<String> },
@@ -173,7 +185,7 @@ pub fn ask(req: &Request) -> Result<Response, String> {
     let sock = std::env::var("OPIFEX_SOCKET").unwrap_or_else(|_| SOCKET.into());
     let mut s = std::os::unix::net::UnixStream::connect(&sock).map_err(|e| format!("opifexd ({sock}): {e}"))?;
     let timeout_secs = match req {
-        Request::StageOs { .. } | Request::Install { .. } | Request::Tick => 600,
+        Request::StageOs { .. } | Request::OsApply { .. } | Request::Install { .. } | Request::Tick => 600,
         _ => 30,
     };
     s.set_read_timeout(Some(std::time::Duration::from_secs(timeout_secs))).map_err(|e| e.to_string())?;

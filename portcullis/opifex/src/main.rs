@@ -85,7 +85,8 @@ fn main() -> ExitCode {
         "sign"      => cmd_sign(&args[2..]),
         "cas-pack"  => cmd_cas_pack(&args[2..]),
         "component-users" | "components" | "app-updates" | "describe" | "search" | "installed" | "get" | "sync" | "remove" | "side-load"
-        | "updates" | "update-care" | "tick" | "refresh-base" | "catalogs" | "follow" | "unfollow" | "klp-list" | "klp-apply" | "stage-os" => ask_daemon(&args[1..]),
+        | "updates" | "update-care" | "tick" | "refresh-base" | "catalogs" | "follow" | "unfollow"
+        | "klp-list" | "klp-apply" | "stage-os" | "os-list" | "os-apply" => ask_daemon(&args[1..]),
         "help" | "-h" | "--help" => { usage(); Ok(()) }
         other => { eprintln!("opifex: unknown command: {other}"); usage(); return ExitCode::from(2); }
     };
@@ -120,6 +121,7 @@ fn usage() {
            catalog root-sign <cat> --key <key> [--pub <pem>]\n  \
            catalog add <cat> <pkg-dir> --arch <a> --archive <file> --url <https://...>\n  \
            catalog klp-add <cat> --id <id> --arch <a> (--ko <k.klp.ko> --sig <k.sig> [--archive <out.insula>] | --archive <file.insula>) --url <https://...>\n  \
+           catalog os-add <cat> --id <id> --arch <a> --bundle-dir <dir> --manifest <path> --sig <path> --bundle-archive <out.insula> --bundle-url <https://...> [--rootfs-cas-index <path> --rootfs-cas-url <https://...>]\n  \
            catalog yank <cat> <id> <version> --reason <text> --key <pem> [--pub <pem>]\n  \
            catalog head <cat> --key <catalog.pem> [--days 14]\n  \
            catalog sync <state> --from <cat> [--root <root.toml>]\n  \
@@ -150,6 +152,8 @@ fn usage() {
            klp-list            list verified boot-key-signed KLP live-patch catalog releases\n  \
            klp-apply [<id>]    download, verify, stage, and apply pending KLP patch(es) (root)\n  \
            stage-os --bundle-dir <dir> --manifest <path> --sig <path> [--rootfs-image <path> | --rootfs-chunks-dir <dir> | --rootfs-cas-url <https://...> | (--rootfs-cas-index <path> --rootfs-cas-store <dir>)] [--rootfs-seed <path>] [--slot-a-root <dev> --slot-b-root <dev>] [--reason <text>]   stage verified lockstep OS bundle into inactive A/B slot (root)\n  \
+           os-list             list verified boot-key-signed OS catalog releases\n  \
+           os-apply [<rel>] [--release <rel>] [--slot-a-root <dev> --slot-b-root <dev>]   stage OS release from Atrium catalog (root)\n  \
            update-care <id> notify|auto   wait for me / the publisher's timing\n  \
            tick                the daily round now (root)\n  \
            refresh-base        give every app the base's current rtld and libraries (root; after a base update)\n  \
@@ -350,6 +354,8 @@ fn ask_daemon(args: &[String]) -> Result<(), String> {
         "klp-list" => Request::KlpList,
         "klp-apply" => Request::KlpApply { id: args.get(1).cloned() },
         "stage-os" => build_stage_os_request(&args[1..])?,
+        "os-list" => Request::OsList,
+        "os-apply" => build_os_apply_request(&args[1..])?,
         "update-care" => Request::SetUpdates { id: arg(1)?, care: arg(2)? },
         "tick" => Request::Tick,
         "refresh-base" => Request::RefreshBase,
@@ -453,6 +459,17 @@ fn ask_daemon(args: &[String]) -> Result<(), String> {
             println!("opifex: staged OS {release}: {summary}");
             Ok(())
         }
+        Response::OsUpdates { updates, running_release } => {
+            println!("running release: {}", if running_release.is_empty() { "unknown" } else { &running_release });
+            if updates.is_empty() {
+                println!("  no OS updates for this architecture");
+            }
+            for u in updates {
+                let delta = if u.has_cas_delta { "cas-delta" } else { "bundle" };
+                println!("  {:<24} {:<18} {:<8} {:<10} {}", u.id, u.release, u.arch, delta, u.status);
+            }
+            Ok(())
+        }
         Response::Refreshed { apps, failed } => {
             for a in &apps { println!("opifex: {a}: base files refreshed"); }
             for f in &failed { eprintln!("opifex: {f}"); }
@@ -553,6 +570,33 @@ fn build_stage_os_request(args: &[String]) -> Result<opifex::proto::Request, Str
         slot_a_root,
         slot_b_root,
         reason,
+    })
+}
+
+fn build_os_apply_request(args: &[String]) -> Result<opifex::proto::Request, String> {
+    let mut release = None;
+    let mut slot_a_root = None;
+    let mut slot_b_root = None;
+    let mut i = 0;
+    while i < args.len() {
+        let next_val = |idx: usize, flag: &str| -> Result<String, String> {
+            args.get(idx + 1)
+                .cloned()
+                .ok_or_else(|| format!("os-apply: {flag} requires an argument"))
+        };
+        match args[i].as_str() {
+            "--release" => { release = Some(next_val(i, "--release")?); i += 1; }
+            "--slot-a-root" => { slot_a_root = Some(next_val(i, "--slot-a-root")?); i += 1; }
+            "--slot-b-root" => { slot_b_root = Some(next_val(i, "--slot-b-root")?); i += 1; }
+            other if !other.starts_with('-') && release.is_none() => release = Some(other.to_string()),
+            other => return Err(format!("os-apply: unknown flag {other}")),
+        }
+        i += 1;
+    }
+    Ok(opifex::proto::Request::OsApply {
+        release,
+        slot_a_root,
+        slot_b_root,
     })
 }
 

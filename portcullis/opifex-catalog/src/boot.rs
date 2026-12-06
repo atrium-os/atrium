@@ -692,7 +692,56 @@ impl KlpCatalogEntry {
         self.validate()?;
         Ok(self)
     }
+}
 
+pub fn validate_https_urls(
+    urls: &[String],
+    max_urls: usize,
+    max_len: usize,
+    what: &str,
+) -> Result<(), String> {
+    if urls.is_empty() || urls.len() > max_urls {
+        return Err(format!("{what}: urls empty or exceeds bound ({max_urls})"));
+    }
+    for url in urls {
+        let host = url
+            .strip_prefix("https://")
+            .map(|r| r.split('/').next().unwrap_or(""))
+            .unwrap_or("");
+        if url.len() > max_len
+            || host.is_empty()
+            || host.contains('@')
+            || !url.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(format!("{what}: invalid url (must be bounded https://)"));
+        }
+    }
+    Ok(())
+}
+
+/// Shared validator for optional CAS index + mirror URL tuples (`Release` and `OsCatalogEntry`).
+/// Returns `Ok(true)` when CAS metadata is present and valid, `Ok(false)` when completely absent.
+pub fn validate_optional_cas_refs(
+    cas_index_sha256: &str,
+    cas_index_size: u64,
+    cas_urls: &[String],
+    what: &str,
+) -> Result<bool, String> {
+    let has_any = !cas_index_sha256.is_empty() || cas_index_size != 0 || !cas_urls.is_empty();
+    if !has_any {
+        return Ok(false);
+    }
+    if crate::unhex32_lower(cas_index_sha256).is_none()
+        || cas_index_size == 0
+        || cas_index_size > crate::cas::MAX_CAS_INDEX_BYTES as u64
+    {
+        return Err(format!("{what}: invalid cas_index_sha256 or cas_index_size"));
+    }
+    validate_https_urls(cas_urls, MAX_KLP_URLS, 2048, what)?;
+    Ok(true)
+}
+
+impl KlpCatalogEntry {
     /// Require that `.insula` archive digest and size are present and bounded.
     pub fn require_archive(&self) -> Result<(), String> {
         if self.archive_sha256.is_empty() || self.archive_size == 0 {
@@ -765,22 +814,7 @@ impl KlpCatalogEntry {
                 .ok_or("klp catalog entry: content must start with sha256:")?;
             let _ = lower_hex32(hex_part, "content")?;
         }
-        if self.urls.is_empty() || self.urls.len() > MAX_KLP_URLS {
-            return Err("klp catalog entry: urls empty or exceeds bound".into());
-        }
-        for url in &self.urls {
-            let host = url
-                .strip_prefix("https://")
-                .map(|r| r.split('/').next().unwrap_or(""))
-                .unwrap_or("");
-            if url.len() > MAX_KLP_URL_LEN
-                || host.is_empty()
-                || host.contains('@')
-                || !url.bytes().all(|b| b.is_ascii_graphic())
-            {
-                return Err("klp catalog entry: invalid url (must be bounded https://)".into());
-            }
-        }
+        validate_https_urls(&self.urls, MAX_KLP_URLS, MAX_KLP_URL_LEN, "klp catalog entry")?;
         let _ = self.decode_and_check_envelope()?;
         Ok(())
     }
@@ -1381,5 +1415,214 @@ mod klp_tests {
         let toml_text = toml::to_string(&entry).unwrap();
         let parsed = KlpCatalogEntry::from_toml(&toml_text).unwrap();
         parsed.verify_with_root(&root, 0).unwrap();
+    }
+
+    #[test]
+    fn os_catalog_entry_enforces_boot_key_bounds_and_cas_refs() {
+        let (boot_sk, boot_pk) = mk_key(51);
+        let (plat_sk, plat_pk) = mk_key(52);
+        let root = root_with_keys(&boot_pk, &plat_pk);
+
+        let rm_sha = [0x44u8; 32];
+        let k_sha = [0x33u8; 32];
+        let bm = BootManifest::new(
+            "16.0-atrium-v2",
+            vec![
+                BootFile { path: "/boot/kernel/kernel".into(), sha256: k_sha },
+                BootFile { path: "/boot/kernel/rootfs.manifest".into(), sha256: rm_sha },
+            ],
+            vec!["kern.hz".into()],
+        )
+        .unwrap();
+        let signed = bm.sign(&boot_sk, &boot_pk).unwrap();
+        let entry = OsCatalogEntry {
+            kind: OS_KIND.into(),
+            id: "org.atrium.os".into(),
+            release: "16.0-atrium-v2".into(),
+            arch: "aarch64".into(),
+            boot_manifest: signed.raw.clone(),
+            boot_manifest_sig: signed.sig_line(),
+            bundle_archive_sha256: "aa".repeat(32),
+            bundle_archive_size: 4096,
+            bundle_urls: vec!["https://updates.atrium-os.example/os-v2-boot.insula".into()],
+            rootfs_cas_index_sha256: "bb".repeat(32),
+            rootfs_cas_index_size: 1024,
+            rootfs_cas_urls: vec!["https://updates.atrium-os.example/os-cas".into()],
+            publisher: String::new(),
+        };
+        let verified = entry.verify_with_root(&root).unwrap();
+        assert_eq!(verified.manifest.release, "16.0-atrium-v2");
+
+        // Platform key signature on boot.manifest is refused.
+        let plat_signed = bm.sign(&plat_sk, &plat_pk).unwrap();
+        let mut forged = entry.clone();
+        forged.boot_manifest_sig = plat_signed.sig_line();
+        assert!(forged.verify_with_root(&root).unwrap_err().contains("boot role"));
+
+        // Release mismatch vs signed boot.manifest is refused.
+        let mut mismatch = entry.clone();
+        mismatch.release = "16.0-atrium-v3".into();
+        assert!(mismatch.validate().is_err());
+
+        // Missing rootfs.manifest file in boot.manifest when CAS URLs are advertised is refused,
+        // and conversely rootfs.manifest in boot.manifest cannot have rootfs_cas_* stripped.
+        let bm_no_rfs = BootManifest::new(
+            "16.0-atrium-v2",
+            vec![BootFile { path: "/boot/kernel/kernel".into(), sha256: k_sha }],
+            vec![],
+        )
+        .unwrap();
+        let s_no_rfs = bm_no_rfs.sign(&boot_sk, &boot_pk).unwrap();
+        let mut bad_cas = entry.clone();
+        bad_cas.boot_manifest_sig = s_no_rfs.sig_line();
+        bad_cas.boot_manifest = s_no_rfs.raw;
+        assert!(bad_cas.validate().unwrap_err().contains("rootfs.manifest"));
+
+        let mut stripped_cas = entry.clone();
+        stripped_cas.rootfs_cas_index_sha256.clear();
+        stripped_cas.rootfs_cas_index_size = 0;
+        stripped_cas.rootfs_cas_urls.clear();
+        assert!(stripped_cas.validate().unwrap_err().contains("rootfs_cas_*"));
+
+        // Publisher / third-party scope is refused.
+        let mut with_pub = entry.clone();
+        with_pub.publisher = "someone".into();
+        assert!(with_pub.validate().is_err());
+    }
+}
+
+// ── kind = "os" boot-key-scoped OS release catalog metadata ─────────────────
+
+pub const OS_KIND: &str = "os";
+pub const MAX_OS_RELEASE_LEN: usize = 64;
+pub const MAX_OS_BUNDLE_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Catalog entry for a signed lockstep A/B kernel + optional CAS rootfs release (`kind = "os"`).
+/// Strictly scoped to `"boot"` keys in `root.toml`; platform and third-party publisher keys refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OsCatalogEntry {
+    pub kind: String,
+    pub id: String,
+    pub release: String,
+    pub arch: String,
+    pub boot_manifest: String,
+    pub boot_manifest_sig: String,
+    pub bundle_archive_sha256: String,
+    pub bundle_archive_size: u64,
+    #[serde(default)]
+    pub bundle_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rootfs_cas_index_sha256: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rootfs_cas_index_size: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rootfs_cas_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub publisher: String,
+}
+
+impl OsCatalogEntry {
+    pub fn validate(&self) -> Result<BootManifest, String> {
+        if self.kind != OS_KIND {
+            return Err(format!(
+                "os catalog entry: kind must be {:?}, got {:?}",
+                OS_KIND, self.kind
+            ));
+        }
+        if !self.publisher.is_empty() {
+            return Err("os catalog entry: third-party publishers cannot distribute os".into());
+        }
+        if !klp_ident_ok(&self.id, MAX_KLP_ID_LEN) || self.id.starts_with("dev.") {
+            return Err("os catalog entry: invalid id".into());
+        }
+        if self.release.is_empty()
+            || self.release.len() > MAX_OS_RELEASE_LEN
+            || self.release.contains("..")
+            || self.release.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+        {
+            return Err("os catalog entry: invalid release token".into());
+        }
+        if !KLP_ARCHES.contains(&self.arch.as_str()) {
+            return Err(format!(
+                "os catalog entry: arch must be aarch64 or amd64, got {:?}",
+                self.arch
+            ));
+        }
+        if self.boot_manifest.is_empty() || self.boot_manifest.len() > MAX_BOOT_MANIFEST_BYTES {
+            return Err("os catalog entry: boot_manifest empty or exceeds bound".into());
+        }
+        if self.boot_manifest_sig.is_empty() || self.boot_manifest_sig.len() > MAX_SIG_LINE_BYTES {
+            return Err("os catalog entry: boot_manifest_sig empty or exceeds bound".into());
+        }
+        let bm = BootManifest::parse(&self.boot_manifest)?;
+        if bm.canonical_text() != self.boot_manifest {
+            return Err("os catalog entry: boot_manifest not canonical".into());
+        }
+        if bm.release != self.release {
+            return Err(format!(
+                "os catalog entry: release {:?} disagrees with boot.manifest release {:?}",
+                self.release, bm.release
+            ));
+        }
+        let _ = lower_hex32(&self.bundle_archive_sha256, "bundle_archive_sha256")?;
+        if self.bundle_archive_size == 0 || self.bundle_archive_size > MAX_OS_BUNDLE_ARCHIVE_BYTES {
+            return Err("os catalog entry: bundle_archive_size out of bounds".into());
+        }
+        validate_https_urls(
+            &self.bundle_urls,
+            MAX_KLP_URLS,
+            MAX_KLP_URL_LEN,
+            "os catalog entry bundle_urls",
+        )?;
+        let has_cas = validate_optional_cas_refs(
+            &self.rootfs_cas_index_sha256,
+            self.rootfs_cas_index_size,
+            &self.rootfs_cas_urls,
+            "os catalog entry rootfs_cas",
+        )?;
+        let has_rfs = bm.files.iter().any(|f| f.path == "/boot/kernel/rootfs.manifest");
+        if has_cas && !has_rfs {
+            return Err(
+                "os catalog entry: rootfs_cas_* requires /boot/kernel/rootfs.manifest in boot.manifest"
+                    .into(),
+            );
+        }
+        if !has_cas && has_rfs {
+            return Err(
+                "os catalog entry: /boot/kernel/rootfs.manifest in boot.manifest requires rootfs_cas_*"
+                    .into(),
+            );
+        }
+        Ok(bm)
+    }
+
+    pub fn verify_with_root(&self, root: &Root) -> Result<SignedBootManifest, String> {
+        let _ = self.validate()?;
+        let signed = SignedBootManifest::parse_and_verify(
+            &self.boot_manifest,
+            &self.boot_manifest_sig,
+            root,
+        )?;
+        let key = root
+            .key(&signed.signer)
+            .ok_or("os catalog entry: signer missing from root.toml")?;
+        if key.roles.as_slice() != ["boot"] {
+            return Err(
+                "os catalog entry: signer key must carry exclusively the 'boot' role".into(),
+            );
+        }
+        Ok(signed)
+    }
+
+    pub fn verify_with_scope(&self, scope: &Scope) -> Result<SignedBootManifest, String> {
+        if scope.third_party {
+            return Err("os catalog entry: third-party catalogs cannot distribute os".into());
+        }
+        let signed = self.verify_with_root(scope.root)?;
+        if scope.publishers.iter().any(|p| p.key_id == signed.signer) {
+            return Err("os catalog entry: publisher keys cannot sign os releases".into());
+        }
+        Ok(signed)
     }
 }

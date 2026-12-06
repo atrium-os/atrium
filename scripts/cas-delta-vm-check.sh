@@ -84,7 +84,7 @@ V2_KERNEL="$V2_KOBJ/kernel"
 V2_KSIG_KO="${V2_KSIG_KO:-$V2_KOBJ/modules/Users/girivs/src/bsd/atrium-ksig/kmod/atrium_ksig.ko}"
 V2_TESSERA_KO="${V2_TESSERA_KO:-$V2_KOBJ/modules/Users/girivs/src/bsd/atrium-tessera/kmod/tessera_fs.ko}"
 
-gate_begin cas-delta-vm-check 12
+gate_begin cas-delta-vm-check 13
 
 [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ] \
     || gate_abort "requires Apple Silicon macOS arm64 HVF"
@@ -738,6 +738,8 @@ cp -a "$CAT" /mnt/dat/tmp/abos/cat_v1
 "$D/opifex" catalog publish "$CAT" --key "$D/cat_priv.pem" --days 14 >/dev/null
 mv "$CAT" /mnt/dat/tmp/abos/cat_v2
 cp -a /mnt/dat/tmp/abos/cat_v1 "$CAT"
+install -m 0600 "$D/cat_priv.pem" /mnt/dat/tmp/abos/cat_priv.pem
+install -m 0644 /mnt/stage/v2-rootfs.casidx /mnt/dat/tmp/abos/v2-rootfs.casidx
 
 sync
 umount /mnt/stage
@@ -849,11 +851,12 @@ D=/var/tmp/abos
 MIR=/var/tmp/cas_mirror/updates.atrium.test
 RES=/var/tmp/cas_results.tsv
 rm -f "$RES" /var/tmp/cas_fetch_reqs.log
-rec() { printf '%s|%s|%s\n' "$1" "$2" "$3" >> "$RES"; printf 'REC %s|%s|%s\n' "$1" "$2" "$3"; }
+rec() { MSG=$(printf '%s' "$3" | tr '\r\n' '  '); printf '%s|%s|%s\n' "$1" "$2" "$MSG" >> "$RES"; printf 'REC %s|%s|%s\n' "$1" "$2" "$MSG"; }
 
 sum_wire_bytes() {
     LOGF="$1"
-    URLS=$(sed -n 's/.*"url":"https:\/\/\([^"]*\)".*/\1/p' "$LOGF" 2>/dev/null || true)
+    URLS=$(grep -o '"url":"https://[^"]*"' "$LOGF" 2>/dev/null | sed 's/^"url":"https:\/\///;s/"$//' || true)
+    BATCHES=$(grep -c '"get_batch"' "$LOGF" 2>/dev/null || echo 0)
     TOTAL=0
     CNT=0
     for rel in $URLS; do
@@ -864,7 +867,7 @@ sum_wire_bytes() {
             CNT=$((CNT + 1))
         fi
     done
-    printf '%s %s\n' "$CNT" "$TOTAL"
+    printf '%s %s %s\n' "$CNT" "$TOTAL" "$BATCHES"
 }
 
 mkdir -p /var/tmp/abmeta /atrium/sockets/opifex /var/lib/atrium/apps /var/lib/atrium/opifex /var/db/atrium/opifex
@@ -921,11 +924,37 @@ RUN2=$(chroot /var/lib/atrium/apps/org.atrium.deltaprobe /bin/deltaprobe 2>&1 ||
 set -- $(sum_wire_bytes /var/tmp/cas_fetch_reqs.log)
 APP_FETCH_N=$1
 APP_WIRE_B=$2
+APP_BATCH_N=$3
 APP_MAX_B=$((APP2_SZ / 4))
-if [ $UP2_RC -eq 0 ] && [ "$RUN2" = "deltaprobe-v2" ] && [ "$APP_WIRE_B" -gt 0 ] && [ "$APP_WIRE_B" -lt "$APP_MAX_B" ]; then
-    rec "boot1_app_cas_delta_v2_upgrade" 0 "upgraded 1.0.0->2.0.0 (CAS-only, ran '$RUN2'); fetched $APP_FETCH_N reqs = $APP_WIRE_B B vs full $APP2_SZ B (<25%)"
+if [ $UP2_RC -eq 0 ] && [ "$RUN2" = "deltaprobe-v2" ] && [ "$APP_BATCH_N" -ge 1 ] && [ "$APP_WIRE_B" -gt 0 ] && [ "$APP_WIRE_B" -lt "$APP_MAX_B" ]; then
+    rec "boot1_app_cas_delta_v2_upgrade" 0 "upgraded 1.0.0->2.0.0 (CAS-only, ran '$RUN2'); fetched $APP_FETCH_N reqs ($APP_BATCH_N get_batch) = $APP_WIRE_B B vs full $APP2_SZ B (<25%)"
 else
-    rec "boot1_app_cas_delta_v2_upgrade" 1 "rc=$UP2_RC run2='$RUN2' wire=$APP_WIRE_B/$APP2_SZ (max=$APP_MAX_B) out='$UP2_OUT'"
+    rec "boot1_app_cas_delta_v2_upgrade" 1 "rc=$UP2_RC run2='$RUN2' batches=$APP_BATCH_N wire=$APP_WIRE_B/$APP2_SZ (max=$APP_MAX_B) out='$UP2_OUT'"
+fi
+
+# 3b. Publish boot-key-signed kind="os" catalog release (16.0-atrium-v2) and verify opifex os-list discovery
+mkdir -p "$MIR/os"
+/usr/local/bin/opifex catalog os-add "$D/cat_v2" \
+    --id atrium-os \
+    --arch aarch64 \
+    --bundle-dir "$D/slot_b_bundle" \
+    --manifest "$D/boot-b.manifest" \
+    --sig "$D/boot-b.manifest.sig" \
+    --bundle-archive "$MIR/os/os-16.0-atrium-v2.insula" \
+    --bundle-url https://updates.atrium.test/os/os-16.0-atrium-v2.insula \
+    --rootfs-cas-index "$D/v2-rootfs.casidx" \
+    --rootfs-cas-url https://updates.atrium.test/os >/dev/null
+/usr/local/bin/opifex catalog publish "$D/cat_v2" --key "$D/cat_priv.pem" --days 14 >/dev/null
+rm -rf "$MIR/cat" && cp -a "$D/cat_v2" "$MIR/cat"
+SY_OS_OUT=$(/usr/local/bin/opifex sync 2>&1); SY_OS_RC=$?
+OS_LIST_OUT=$(/usr/local/bin/opifex os-list 2>&1); OS_LIST_RC=$?
+if [ $SY_OS_RC -eq 0 ] && [ $OS_LIST_RC -eq 0 ] && \
+   echo "$OS_LIST_OUT" | grep -q '16.0-atrium-v2' && \
+   echo "$OS_LIST_OUT" | grep -q 'available' && \
+   echo "$OS_LIST_OUT" | grep -q 'cas-delta'; then
+    rec "boot1_os_catalog_list_and_os_add" 0 "published kind=os 16.0-atrium-v2 (boot key); opifex os-list shows available + cas_delta"
+else
+    rec "boot1_os_catalog_list_and_os_add" 1 "sy=$SY_OS_RC/$SY_OS_OUT os_list=$OS_LIST_RC/$OS_LIST_OUT"
 fi
 
 # 4. Negative control: corrupt one non-seed OS v2 chunk -> stage-os must fail closed pre-write
@@ -951,20 +980,17 @@ else
     rec "boot1_os_cas_tamper_refused" 1 "rc=$OS_TAMP_RC out='$OS_TAMP_OUT'"
 fi
 
-# 5. Positive control: OS A/B stage-os seeding from live /dev/gpt/atrium-root-a via CAS URL
+# 5. Positive control: OS A/B opifex os-apply via catalog (seeding live /dev/gpt/atrium-root-a via CAS URL + GetBatch)
 : > /var/tmp/cas_fetch_reqs.log
-STG_OUT=$(/usr/local/bin/opifex stage-os \
-    --bundle-dir "$D/slot_b_bundle" \
-    --manifest "$D/boot-b.manifest" \
-    --sig "$D/boot-b.manifest.sig" \
-    --rootfs-cas-url https://updates.atrium.test/os \
+STG_OUT=$(/usr/local/bin/opifex os-apply 16.0-atrium-v2 \
     --slot-a-root /dev/gpt/atrium-root-a \
-    --slot-b-root /dev/gpt/atrium-root-b \
-    --reason "cas delta v2" 2>&1); STG_RC=$?
+    --slot-b-root /dev/gpt/atrium-root-b 2>&1); STG_RC=$?
 NB_TXT=$(cat /boot/nextboot.conf 2>/dev/null | tr '\n' ' ')
+ST_JSON=$(cat /var/db/atrium/liveupd/status.json 2>/dev/null | tr '\n' ' ')
 set -- $(sum_wire_bytes /var/tmp/cas_fetch_reqs.log)
 OS_FETCH_N=$1
 OS_WIRE_B=$2
+OS_BATCH_N=$3
 OS_MAX_B=$((V2_RFS_SZ / 2))
 OPPID=$(cat /var/run/opifexd.pid 2>/dev/null || true)
 [ -n "$OPPID" ] && kill "$OPPID" 2>/dev/null || true
@@ -972,10 +998,14 @@ rm -f /var/run/opifexd.pid
 
 if [ $STG_RC -eq 0 ] && [ -f /boot/kernel.B/boot.manifest ] && [ -f /boot/kernel.B/boot.manifest.sig ] && \
    echo "$NB_TXT" | grep -q 'kernel="kernel.B"' && echo "$NB_TXT" | grep -q 'vfs.root.mountfrom="tessera:/dev/gpt/atrium-root-b"' && \
-   [ "$OS_WIRE_B" -gt 0 ] && [ "$OS_WIRE_B" -lt "$OS_MAX_B" ]; then
-    rec "boot1_os_cas_delta_stage_ab" 0 "staged v2 rootfs seeding live Slot A: fetched $OS_FETCH_N reqs = $OS_WIRE_B B vs full $V2_RFS_SZ B (<50%)"
+   echo "$ST_JSON" | grep -q '"ab_staged_release":"16.0-atrium-v2"' && \
+   echo "$ST_JSON" | grep -q '"cas_delta_target_bytes":' && \
+   echo "$ST_JSON" | grep -q '"cas_delta_reused_bytes":' && \
+   echo "$ST_JSON" | grep -q '"cas_delta_wire_bytes":' && \
+   [ "$OS_BATCH_N" -ge 1 ] && [ "$OS_WIRE_B" -gt 0 ] && [ "$OS_WIRE_B" -lt "$OS_MAX_B" ]; then
+    rec "boot1_os_cas_delta_stage_ab" 0 "opifex os-apply staged v2 rootfs seeding live Slot A: fetched $OS_FETCH_N reqs ($OS_BATCH_N get_batch) = $OS_WIRE_B B vs full $V2_RFS_SZ B (<50%), status.json CAS metrics OK"
 else
-    rec "boot1_os_cas_delta_stage_ab" 1 "rc=$STG_RC wire=$OS_WIRE_B/$V2_RFS_SZ (max=$OS_MAX_B) nb='$NB_TXT' out='$STG_OUT'"
+    rec "boot1_os_cas_delta_stage_ab" 1 "rc=$STG_RC batches=$OS_BATCH_N wire=$OS_WIRE_B/$V2_RFS_SZ (max=$OS_MAX_B) nb='$NB_TXT' st='$ST_JSON' out='$STG_OUT'"
 fi
 """
         b1_out = write_and_run_guest_script(proc, reader, "/var/tmp/b1.sh", b1_sh, "BOOT1", 600)
@@ -991,7 +1021,7 @@ fi
 set -u
 D=/var/tmp/abos
 RES=/var/tmp/cas_results.tsv
-rec() { printf '%s|%s|%s\n' "$1" "$2" "$3" >> "$RES"; printf 'REC %s|%s|%s\n' "$1" "$2" "$3"; }
+rec() { MSG=$(printf '%s' "$3" | tr '\r\n' '  '); printf '%s|%s|%s\n' "$1" "$2" "$MSG" >> "$RES"; printf 'REC %s|%s|%s\n' "$1" "$2" "$MSG"; }
 
 rm -f /atrium/sockets/opifex/opifex.sock /var/run/opifexd.pid
 OPIFEX_DAILY=0 PRAECO_SOCKET=none OPIFEX_SHEET_UID=none \

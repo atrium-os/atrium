@@ -45,6 +45,7 @@ const MAX_JSON_STRING_BYTES: usize = 512;
 const MAX_JSON_NODES: usize = 1024;
 
 static LIVE_UPDATE_CACHE: RwLock<Option<LiveUpdateState>> = RwLock::new(None);
+static OS_UPDATE_CACHE: RwLock<Option<opifex::updates::OsUpdate>> = RwLock::new(None);
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct ActivePatchInfo {
@@ -83,6 +84,10 @@ pub struct LiveUpdateStatus {
     pub ab_active_slot: Option<String>,
     pub ab_pending_slot: Option<String>,
     pub ab_last_failed_slot: Option<String>,
+    pub ab_staged_release: Option<String>,
+    pub cas_delta_target_bytes: Option<u64>,
+    pub cas_delta_reused_bytes: Option<u64>,
+    pub cas_delta_wire_bytes: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +132,7 @@ pub struct Page {
     pub live_update: Option<LiveUpdateState>,
     pub pending_klp_count: usize,
     pub live_action: Option<LiveUpdateAction>,
+    pub available_os_update: Option<opifex::updates::OsUpdate>,
 }
 
 impl Page {
@@ -137,6 +143,15 @@ impl Page {
             return Some(st.clone());
         }
         LIVE_UPDATE_CACHE.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Returns an explicitly populated available OS update or the latest cached
+    /// `"available"` entry from [`load()`] polling (`Request::OsList`).
+    pub fn effective_os_update(&self) -> Option<opifex::updates::OsUpdate> {
+        if let Some(ref osu) = self.available_os_update {
+            return Some(osu.clone());
+        }
+        OS_UPDATE_CACHE.read().ok().and_then(|g| g.clone())
     }
 
     /// Concise status bar summary for `Which::AppUpdates`.
@@ -202,6 +217,15 @@ pub fn load() -> Result<Vec<AppStatus>, String> {
     let live = probe_live_update_status();
     if let Ok(mut guard) = LIVE_UPDATE_CACHE.write() {
         *guard = Some(live);
+    }
+    let avail_os = match proto::ask(&Request::OsList) {
+        Ok(Response::OsUpdates {
+            updates: os_rows, ..
+        }) => os_rows.into_iter().find(|r| r.status == "available"),
+        _ => None,
+    };
+    if let Ok(mut guard) = OS_UPDATE_CACHE.write() {
+        *guard = avail_os;
     }
     let mut rows = Vec::new();
     let mut after = String::new();
@@ -807,6 +831,34 @@ fn expect_opt_slot(val: &JsonVal, key: &str) -> Result<Option<String>, String> {
     }
 }
 
+const MAX_STAGED_RELEASE_BYTES: usize = 128;
+
+fn expect_opt_str(val: &JsonVal, key: &str, max_bytes: usize) -> Result<Option<String>, String> {
+    match val {
+        JsonVal::Null => Ok(None),
+        JsonVal::Str(s) => {
+            if s.len() > max_bytes || s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(format!("JSON field {key:?} exceeds bound or contains control chars"));
+            }
+            let cleaned = sanitize_display_text(s, max_bytes);
+            if cleaned.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(cleaned))
+            }
+        }
+        _ => Err(format!("JSON field {key:?} must be a string or null")),
+    }
+}
+
+fn expect_opt_u64(val: &JsonVal, key: &str) -> Result<Option<u64>, String> {
+    match val {
+        JsonVal::Null => Ok(None),
+        JsonVal::Uint(n) => Ok(Some(*n)),
+        _ => Err(format!("JSON field {key:?} must be an unsigned integer or null")),
+    }
+}
+
 fn parse_active_patch_obj(val: &JsonVal) -> Result<ActivePatchInfo, String> {
     let JsonVal::Object(fields) = val else {
         return Err("active_patches entry must be an object".into());
@@ -887,6 +939,10 @@ pub fn parse_live_update_status_json(bytes: &[u8]) -> Result<LiveUpdateStatus, S
     let mut ab_active_slot: Option<String> = None;
     let mut ab_pending_slot: Option<String> = None;
     let mut ab_last_failed_slot: Option<String> = None;
+    let mut ab_staged_release: Option<String> = None;
+    let mut cas_delta_target_bytes: Option<u64> = None;
+    let mut cas_delta_reused_bytes: Option<u64> = None;
+    let mut cas_delta_wire_bytes: Option<u64> = None;
 
     for (k, v) in &fields {
         match k.as_str() {
@@ -936,6 +992,19 @@ pub fn parse_live_update_status_json(bytes: &[u8]) -> Result<LiveUpdateStatus, S
             "ab_last_failed_slot" => {
                 ab_last_failed_slot = expect_opt_slot(v, "ab_last_failed_slot")?
             }
+            "ab_staged_release" => {
+                ab_staged_release =
+                    expect_opt_str(v, "ab_staged_release", MAX_STAGED_RELEASE_BYTES)?
+            }
+            "cas_delta_target_bytes" => {
+                cas_delta_target_bytes = expect_opt_u64(v, "cas_delta_target_bytes")?
+            }
+            "cas_delta_reused_bytes" => {
+                cas_delta_reused_bytes = expect_opt_u64(v, "cas_delta_reused_bytes")?
+            }
+            "cas_delta_wire_bytes" => {
+                cas_delta_wire_bytes = expect_opt_u64(v, "cas_delta_wire_bytes")?
+            }
             _ => {}
         }
     }
@@ -965,6 +1034,10 @@ pub fn parse_live_update_status_json(bytes: &[u8]) -> Result<LiveUpdateStatus, S
         ab_active_slot,
         ab_pending_slot,
         ab_last_failed_slot,
+        ab_staged_release,
+        cas_delta_target_bytes,
+        cas_delta_reused_bytes,
+        cas_delta_wire_bytes,
     })
 }
 
@@ -1045,6 +1118,7 @@ pub fn parse_klpctl_status_json(bytes: &[u8]) -> Result<LiveUpdateStatus, String
         ab_active_slot,
         ab_pending_slot,
         ab_last_failed_slot,
+        ..Default::default()
     })
 }
 
@@ -1134,6 +1208,72 @@ fn build_ab_badges(ctx: &Ctx, st: &LiveUpdateStatus) -> Vec<BadgeSpec> {
         });
     }
     out
+}
+
+fn format_byte_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_cas_delta_detail(st: &LiveUpdateStatus) -> Option<String> {
+    let target = st.cas_delta_target_bytes.filter(|&v| v > 0)?;
+    let wire = st.cas_delta_wire_bytes?;
+    let reused = st
+        .cas_delta_reused_bytes
+        .unwrap_or_else(|| target.saturating_sub(wire));
+    let pct = (u128::from(reused.min(target)).saturating_mul(100) / u128::from(target)) as u64;
+    let rel = st
+        .ab_staged_release
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("system image");
+    Some(format!(
+        "Staged {rel} via CAS delta · downloaded {} of {} ({pct}% reused)",
+        format_byte_size(wire),
+        format_byte_size(target),
+    ))
+}
+
+fn append_available_os_update(
+    ctx: &Ctx,
+    state: &Page,
+    ab_badges: &mut Vec<BadgeSpec>,
+    details: &mut Vec<String>,
+) {
+    let Some(osu) = state.effective_os_update() else {
+        return;
+    };
+    if osu.status != "available" {
+        return;
+    }
+    let t = ctx.theme;
+    ab_badges.push(BadgeSpec {
+        glyph: ph::DOWNLOAD_SIMPLE,
+        label: "OS update available".into(),
+        fg: t.warning_fg(),
+        border: t.accent_mark(),
+        bg: t.accent_bg(),
+    });
+    let rel = sanitize_display_text(&osu.release, 64);
+    let transport = if osu.has_cas_delta {
+        "CAS delta"
+    } else {
+        "full bundle"
+    };
+    details.push(format!(
+        "System update {rel} available ({transport}) · run opifex os-apply"
+    ));
 }
 
 fn build_live_cta(state: &Page, st: &LiveUpdateStatus) -> Option<(&'static str, LiveUpdateAction)> {
@@ -1234,6 +1374,10 @@ fn build_live_card(ctx: &Ctx, state: &Page) -> LiveCardView {
                 "Epoch {} · {} active live {} · Restart your computer when ready",
                 st.min_epoch, st.active_count, patch_noun
             );
+            let mut details = vec![detail];
+            if let Some(cas_detail) = format_cas_delta_detail(&st) {
+                details.push(cas_detail);
+            }
             let secondary_badge = if is_boot_key_verified(&st) {
                 Some(BadgeSpec {
                     glyph: ph::SHIELD_CHECK,
@@ -1274,7 +1418,7 @@ fn build_live_card(ctx: &Ctx, state: &Page) -> LiveCardView {
                 headline: reason,
                 headline_color: t.text_primary(),
                 headline_weight: Weight::Medium,
-                details: vec![detail],
+                details,
                 cta,
             }
         }
@@ -1366,7 +1510,8 @@ fn build_live_card(ctx: &Ctx, state: &Page) -> LiveCardView {
                 ));
             }
 
-            let ab_badges = build_ab_badges(ctx, &st);
+            let mut ab_badges = build_ab_badges(ctx, &st);
+            append_available_os_update(ctx, state, &mut ab_badges, &mut details);
             let cta = build_live_cta(state, &st);
             LiveCardView {
                 header_glyph: if boot_verified {
@@ -1424,7 +1569,8 @@ fn build_live_card(ctx: &Ctx, state: &Page) -> LiveCardView {
                 border: t.border_strong(),
                 bg: t.bg_surface(),
             });
-            let ab_badges = build_ab_badges(ctx, &st);
+            let mut ab_badges = build_ab_badges(ctx, &st);
+            append_available_os_update(ctx, state, &mut ab_badges, &mut details);
             let cta = build_live_cta(state, &st);
             LiveCardView {
                 header_glyph: if st.verifier_registered {
@@ -1453,24 +1599,29 @@ fn build_live_card(ctx: &Ctx, state: &Page) -> LiveCardView {
                 cta,
             }
         }
-        Some(LiveUpdateState::Ready(st)) => LiveCardView {
-            header_glyph: ph::INFO,
-            header_color: t.text_secondary(),
-            primary_badge: BadgeSpec {
-                glyph: ph::INFO,
-                label: "Live patching disabled".into(),
-                fg: t.text_secondary(),
-                border: t.border_default(),
-                bg: t.bg_surface(),
-            },
-            secondary_badge: None,
-            ab_badges: build_ab_badges(ctx, &st),
-            headline: "Kernel live patching is disabled in the running kernel.".into(),
-            headline_color: t.text_secondary(),
-            headline_weight: Weight::Regular,
-            details: Vec::new(),
-            cta: None,
-        },
+        Some(LiveUpdateState::Ready(st)) => {
+            let mut ab_badges = build_ab_badges(ctx, &st);
+            let mut details = Vec::new();
+            append_available_os_update(ctx, state, &mut ab_badges, &mut details);
+            LiveCardView {
+                header_glyph: ph::INFO,
+                header_color: t.text_secondary(),
+                primary_badge: BadgeSpec {
+                    glyph: ph::INFO,
+                    label: "Live patching disabled".into(),
+                    fg: t.text_secondary(),
+                    border: t.border_default(),
+                    bg: t.bg_surface(),
+                },
+                secondary_badge: None,
+                ab_badges,
+                headline: "Kernel live patching is disabled in the running kernel.".into(),
+                headline_color: t.text_secondary(),
+                headline_weight: Weight::Regular,
+                details,
+                cta: None,
+            }
+        }
     }
 }
 
@@ -2106,5 +2257,47 @@ mod tests {
             key_role: String::new(),
         });
         assert!(!is_boot_key_verified(&mixed_patch));
+    }
+
+    #[test]
+    fn parses_cas_delta_metrics_and_formats_savings() {
+        let json = br#"{"schema_version":1,"klp_enabled":true,"verifier_registered":true,"require_sig":true,"klp_active":false,"active_count":0,"min_epoch":5,"reboot_required":true,"reboot_reason":"Staged 16.0-atrium-v2 in slot B","ab_active_slot":"A","ab_pending_slot":"B","ab_staged_release":"16.0-atrium-v2","cas_delta_target_bytes":10485760,"cas_delta_reused_bytes":9437184,"cas_delta_wire_bytes":1048576}"#;
+        let parsed = parse_live_update_status_json(json).expect("valid CAS metrics JSON");
+        assert_eq!(parsed.ab_staged_release.as_deref(), Some("16.0-atrium-v2"));
+        assert_eq!(parsed.cas_delta_target_bytes, Some(10_485_760));
+        assert_eq!(parsed.cas_delta_reused_bytes, Some(9_437_184));
+        assert_eq!(parsed.cas_delta_wire_bytes, Some(1_048_576));
+
+        let detail = format_cas_delta_detail(&parsed).expect("formatted CAS summary");
+        assert!(detail.contains("Staged 16.0-atrium-v2 via CAS delta"));
+        assert!(detail.contains("downloaded 1.0 MiB of 10.0 MiB (90% reused)"));
+
+        // Overlong staged release (> 128 bytes) must fail closed.
+        let long_rel = "x".repeat(MAX_STAGED_RELEASE_BYTES + 1);
+        let bad_rel = format!(
+            "{{\"schema_version\":1,\"klp_enabled\":true,\"verifier_registered\":true,\"require_sig\":true,\"active_count\":0,\"min_epoch\":5,\"reboot_required\":false,\"ab_staged_release\":\"{long_rel}\"}}"
+        );
+        assert!(parse_live_update_status_json(bad_rel.as_bytes()).is_err());
+
+        // Non-uint cas_delta_wire_bytes must fail closed.
+        let bad_num = br#"{"schema_version":1,"klp_enabled":true,"verifier_registered":true,"require_sig":true,"active_count":0,"min_epoch":5,"reboot_required":false,"cas_delta_wire_bytes":"100"}"#;
+        assert!(parse_live_update_status_json(bad_num).is_err());
+
+        let page = Page {
+            available_os_update: Some(opifex::updates::OsUpdate {
+                id: "16.0-atrium-v2".into(),
+                release: "16.0-atrium-v2".into(),
+                arch: "aarch64".into(),
+                running_release: "16.0-atrium-v1".into(),
+                has_cas_delta: true,
+                bundle_archive_size: 4096,
+                status: "available".into(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            page.effective_os_update().map(|u| u.release),
+            Some("16.0-atrium-v2".into())
+        );
     }
 }

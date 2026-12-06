@@ -238,6 +238,6 @@ pub fn proof_txt_name(domain: &str) -> String { format!("_atrium-publisher.{doma
 impl PublisherEntry {
     /// The log entry carrying this record.
     pub fn entry(self, now: u64) -> crate::Entry {
-        crate::Entry { kind: "publisher".into(), time: now, release: None, yank: None, locations: None, publisher: Some(self), klp: None }
+        crate::Entry { kind: "publisher".into(), time: now, release: None, yank: None, locations: None, publisher: Some(self), klp: None, os_release: None }
     }
 }

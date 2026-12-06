@@ -56,6 +56,18 @@ pub struct KlpUpdate {
     pub why: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OsUpdate {
+    pub id: String,
+    pub release: String,
+    pub arch: String,
+    pub running_release: String,
+    pub has_cas_delta: bool,
+    pub bundle_archive_size: u64,
+    /// `"available"` or `"current"`.
+    pub status: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct KlpInstalledRecord {
@@ -343,6 +355,14 @@ pub fn os_staged_notice(release: &str) -> (String, String) {
     (
         "Updates".to_string(),
         format!("OS update {release} staged in inactive A/B slot — restart to try it."),
+    )
+}
+
+/// Praeco notice when a verified OS release is available in the catalog.
+pub fn os_available_notice(release: &str) -> (String, String) {
+    (
+        "Updates".to_string(),
+        format!("System update {release} is available — open Settings, Updates or run `opifex os-apply`."),
     )
 }
 

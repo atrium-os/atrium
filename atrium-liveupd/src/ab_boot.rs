@@ -1998,7 +1998,13 @@ fn validate_and_write_rootfs_cas(
         }
         let wire = store
             .fetch_chunk(&ch.sha256, ch.size, cas_index.encoding)
-            .map_err(|e| AbBootError::HashMismatch(format!("CAS store fetch: {e}")))?;
+            .map_err(|e| {
+                AbBootError::HashMismatch(format!(
+                    "{}{} (CAS store fetch: {e})",
+                    opifex_catalog::cas::CAS_SEED_CHUNK_MISSING_PREFIX,
+                    opifex_catalog::hex(&ch.sha256)
+                ))
+            })?;
         cas::decode_and_verify_chunk(&wire, ch.size, &ch.sha256, cas_index.encoding)
             .map_err(|e| AbBootError::HashMismatch(format!("CAS store verify: {e}")))?;
     }
@@ -2420,6 +2426,11 @@ pub fn stage_ab<B: KlpBackend>(
             };
             (Some((rm, target_root.to_owned())), stats)
         } else {
+            if has_rootfs_manifest {
+                return Err(AbBootError::Manifest(format!(
+                    "boot.manifest requires lockstep rootfs update ('/boot/{kernel_prefix}rootfs.manifest' present); pass --rootfs-image, --rootfs-chunks-dir, or --rootfs-cas-index"
+                )));
+            }
             (None, None)
         };
 
@@ -2492,6 +2503,14 @@ pub fn stage_ab<B: KlpBackend>(
         ),
     };
     orch_state.mark_reboot_required(reason_text);
+    orch_state.set_staged_cas_metrics(
+        &verified.manifest.release,
+        delta_stats.as_ref().map(|d| d.target_bytes),
+        delta_stats
+            .as_ref()
+            .map(|d| d.reused_seed_bytes.saturating_add(d.reused_cache_bytes)),
+        delta_stats.as_ref().map(|d| d.remote_wire_bytes),
+    );
     let status = save_and_publish_ab_status(
         &ab_state,
         &mut orch_state,

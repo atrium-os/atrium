@@ -406,6 +406,8 @@ pub struct Entry {
     pub publisher: Option<PublisherEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub klp: Option<boot::KlpCatalogEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_release: Option<boot::OsCatalogEntry>,
 }
 
 impl Entry {
@@ -418,6 +420,7 @@ impl Entry {
             e.locations.is_some(),
             e.publisher.is_some(),
             e.klp.is_some(),
+            e.os_release.is_some(),
         ]
         .iter()
         .filter(|x| **x)
@@ -428,6 +431,7 @@ impl Entry {
             "locations" => e.locations.is_some(),
             "publisher" => e.publisher.is_some(),
             "klp" => e.klp.is_some(),
+            "os" => e.os_release.is_some(),
             _ => false,
         };
         if n != 1 || !want {
@@ -554,30 +558,7 @@ pub fn check_release(r: &Release, s: &Scope) -> Result<(), String> {
     if r.urls.is_empty() || !r.urls.iter().all(|u| u.starts_with("https://")) {
         return Err(format!("{what}: urls must be https"));
     }
-    let has_any_cas =
-        !r.cas_index_sha256.is_empty() || r.cas_index_size != 0 || !r.cas_urls.is_empty();
-    if has_any_cas {
-        if unhex32_lower(&r.cas_index_sha256).is_none()
-            || r.cas_index_size == 0
-            || r.cas_index_size > cas::MAX_CAS_INDEX_BYTES as u64
-        {
-            return Err(format!("{what}: invalid cas_index_sha256 or cas_index_size"));
-        }
-        if r.cas_urls.is_empty()
-            || r.cas_urls.len() > 16
-            || !r.cas_urls.iter().all(|u| {
-                u.len() <= 2048
-                    && u.strip_prefix("https://").is_some_and(|rest| {
-                        let host = rest.split('/').next().unwrap_or("");
-                        !host.is_empty()
-                            && !host.contains('@')
-                            && rest.bytes().all(|b| b.is_ascii_graphic())
-                    })
-            })
-        {
-            return Err(format!("{what}: cas_urls must be plain https URLs"));
-        }
-    }
+    boot::validate_optional_cas_refs(&r.cas_index_sha256, r.cas_index_size, &r.cas_urls, &what)?;
     Ok(())
 }
 
@@ -750,6 +731,7 @@ pub fn release_entry(pkg: &Path, arch: &str, archive_sha256: &str, archive_size:
         locations: None,
         publisher: None,
         klp: None,
+        os_release: None,
     })
 }
 
@@ -764,6 +746,22 @@ pub fn klp_entry(entry: boot::KlpCatalogEntry, now: u64) -> Result<Entry, String
         locations: None,
         publisher: None,
         klp: Some(entry),
+        os_release: None,
+    })
+}
+
+/// Build a `type = "os"` log entry from a validated `OsCatalogEntry`.
+pub fn os_entry(entry: boot::OsCatalogEntry, now: u64) -> Result<Entry, String> {
+    let _ = entry.validate()?;
+    Ok(Entry {
+        kind: boot::OS_KIND.into(),
+        time: now,
+        release: None,
+        yank: None,
+        locations: None,
+        publisher: None,
+        klp: None,
+        os_release: Some(entry),
     })
 }
 
@@ -777,6 +775,7 @@ pub fn yank_entry(id: &str, version: &str, reason: &str, key_pem: &str, pub_pem:
         locations: None,
         publisher: None,
         klp: None,
+        os_release: None,
     })
 }
 
@@ -811,6 +810,9 @@ pub struct Local {
     /// Verified boot-key-signed `kind = "klp"` live-patch entries.
     #[serde(default, rename = "klp")]
     pub klps: Vec<boot::KlpCatalogEntry>,
+    /// Verified boot-key-signed `kind = "os"` OS A/B releases.
+    #[serde(default, rename = "os")]
+    pub os_releases: Vec<boot::OsCatalogEntry>,
 }
 
 impl Local {
@@ -823,6 +825,14 @@ impl Local {
         self.releases.iter()
             .filter(|r| r.id == id && (r.arch == arch || r.arch == font::ARCH) && !self.yanked.iter().any(|(i, v)| i == id && *v == r.version))
             .max_by(|a, b| version_cmp(&a.version, &b.version))
+    }
+
+    /// The newest `kind = "os"` entry for `arch`.
+    pub fn latest_os(&self, arch: &str) -> Option<&boot::OsCatalogEntry> {
+        self.os_releases
+            .iter()
+            .filter(|o| o.arch == arch)
+            .max_by(|a, b| version_cmp(&a.release, &b.release))
     }
 
     /// The highest-epoch `kind = "klp"` entry for `id` and `arch`.
@@ -1054,6 +1064,14 @@ fn apply(e: &Entry, idx: u64, root: &Root, third_party: bool, local: &mut Local,
         }
         local.klps.push(k.clone());
     }
+    if let Some(o) = &e.os_release {
+        let scope = Scope { root, third_party, publishers: &local.publishers };
+        o.verify_with_scope(&scope)?;
+        if !seen.insert((o.kind.clone(), o.id.clone(), o.release.clone(), o.arch.clone())) {
+            return Err(format!("os: {} {} ({}) is published already", o.id, o.release, o.arch));
+        }
+        local.os_releases.push(o.clone());
+    }
     Ok(())
 }
 
@@ -1062,6 +1080,7 @@ fn seen_set(local: &Local) -> HashSet<(String, String, String, String)> {
         .map(|r| (r.kind.clone(), r.id.clone(), r.version.clone(), r.arch.clone()))
         .collect();
     seen.extend(local.klps.iter().map(|k| (k.kind.clone(), k.id.clone(), k.patch_epoch.to_string(), k.arch.clone())));
+    seen.extend(local.os_releases.iter().map(|o| (o.kind.clone(), o.id.clone(), o.release.clone(), o.arch.clone())));
     seen
 }
 

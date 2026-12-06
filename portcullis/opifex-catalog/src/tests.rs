@@ -47,7 +47,7 @@ fn app_manifest(id: &str, version: &str) -> String {
 fn release(_w: &World, id: &str, version: &str, signer: &Keys) -> Entry {
     let manifest = app_manifest(id, version);
     let sig = b64(&portcullis_sig::sign(manifest.as_bytes(), &signer.sk).unwrap());
-    Entry { kind: "release".into(), time: NOW, yank: None, locations: None, publisher: None, klp: None, release: Some(Release {
+    Entry { kind: "release".into(), time: NOW, yank: None, locations: None, publisher: None, klp: None, os_release: None, release: Some(Release {
         id: id.into(), version: version.into(), arch: "aarch64".into(), kind: "app".into(),
         signer: key_id(&signer.pk).unwrap(), manifest, sig, archive_sha256: "cd".repeat(32), archive_size: 10,
         urls: vec![format!("https://example.org/{id}-{version}.insula")], publisher: String::new(),
@@ -835,4 +835,65 @@ fn check_release_validates_optional_cas_fields() {
     let mut bad_hex = r.clone();
     bad_hex.cas_index_sha256 = "not-hex".into();
     assert!(check_release(&bad_hex, &scope).is_err());
+}
+
+#[test]
+fn os_catalog_merkle_log_append_sync_and_refusals() {
+    let w = world("os-cat");
+    let boot_k = key(61);
+    let cat_dir = w.dir.join("cat");
+    let orig_root = fs::read_to_string(cat_dir.join(ROOT)).unwrap();
+    let root_with_boot = format!(
+        "{orig_root}\n[[key]]\npem = \"\"\"{}\"\"\"\nroles = [\"boot\"]\n",
+        boot_k.pk
+    );
+    let root_sig = sign_root(&root_with_boot, &w.roots[0].sk, &w.roots[0].pk).unwrap()
+        + &sign_root(&root_with_boot, &w.roots[1].sk, &w.roots[1].pk).unwrap();
+    fs::write(cat_dir.join(ROOT), &root_with_boot).unwrap();
+    fs::write(cat_dir.join(ROOT_SIG), &root_sig).unwrap();
+
+    let bm = boot::BootManifest::new(
+        "16.0-atrium-v2",
+        vec![
+            boot::BootFile { path: "/boot/kernel/kernel".into(), sha256: [0x11u8; 32] },
+            boot::BootFile { path: "/boot/kernel/rootfs.manifest".into(), sha256: [0x22u8; 32] },
+        ],
+        vec!["kern.hz".into()],
+    )
+    .unwrap();
+    let signed = bm.sign(&boot_k.sk, &boot_k.pk).unwrap();
+    let entry = boot::OsCatalogEntry {
+        kind: boot::OS_KIND.into(),
+        id: "org.atrium.os".into(),
+        release: "16.0-atrium-v2".into(),
+        arch: "aarch64".into(),
+        boot_manifest: signed.raw.clone(),
+        boot_manifest_sig: signed.sig_line(),
+        bundle_archive_sha256: "ab".repeat(32),
+        bundle_archive_size: 8192,
+        bundle_urls: vec!["https://updates.atrium-os.example/os-v2.insula".into()],
+        rootfs_cas_index_sha256: "cd".repeat(32),
+        rootfs_cas_index_size: 2048,
+        rootfs_cas_urls: vec!["https://updates.atrium-os.example/os-cas".into()],
+        publisher: String::new(),
+    };
+
+    let log = Log::open(&cat_dir);
+    assert_eq!(log.append(&[os_entry(entry.clone(), NOW).unwrap()]).unwrap(), 1);
+    log.sign_head(&w.cat.sk, NOW, 14).unwrap();
+
+    let c = Client::init(&w.dir.join("state"), &root_with_boot).unwrap();
+    let local = c.update(&fetcher(cat_dir.clone()), NOW).unwrap();
+    assert_eq!(local.os_releases.len(), 1);
+    assert_eq!(local.latest_os("aarch64").unwrap().release, "16.0-atrium-v2");
+    assert!(local.latest_os("amd64").is_none());
+
+    // Third-party catalog strictly refuses type = "os".
+    let tw = third_world("os-third");
+    let tcat = tw.dir.join("cat");
+    let tlog = Log::third_party(&tcat);
+    assert!(tlog
+        .append(&[os_entry(entry, NOW).unwrap()])
+        .unwrap_err()
+        .contains("third-party"));
 }

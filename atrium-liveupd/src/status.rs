@@ -90,6 +90,14 @@ pub struct LiveUpdateStatus {
     pub ab_pending_slot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ab_last_failed_slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ab_staged_release: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cas_delta_target_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cas_delta_reused_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cas_delta_wire_bytes: Option<u64>,
 }
 
 impl Default for LiveUpdateStatus {
@@ -113,6 +121,10 @@ impl Default for LiveUpdateStatus {
             ab_active_slot: None,
             ab_pending_slot: None,
             ab_last_failed_slot: None,
+            ab_staged_release: None,
+            cas_delta_target_bytes: None,
+            cas_delta_reused_bytes: None,
+            cas_delta_wire_bytes: None,
         }
     }
 }
@@ -208,6 +220,13 @@ impl LiveUpdateStatus {
         validate_optional_slot("ab_active_slot", self.ab_active_slot.as_ref())?;
         validate_optional_slot("ab_pending_slot", self.ab_pending_slot.as_ref())?;
         validate_optional_slot("ab_last_failed_slot", self.ab_last_failed_slot.as_ref())?;
+        if let Some(ref rel) = self.ab_staged_release {
+            if rel.is_empty() || rel.len() > 128 || !no_control_chars(rel) {
+                return Err(StatusError::Invalid(
+                    "ab_staged_release exceeds bound or contains control chars".into(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -255,6 +274,14 @@ pub struct OrchestratorState {
     pub ab_pending_slot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ab_last_failed_slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ab_staged_release: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cas_delta_target_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cas_delta_reused_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cas_delta_wire_bytes: Option<u64>,
 }
 
 impl OrchestratorState {
@@ -359,6 +386,10 @@ impl OrchestratorState {
     pub fn clear_reboot_required(&mut self) {
         self.reboot_required = false;
         self.reboot_reason.clear();
+        self.ab_staged_release = None;
+        self.cas_delta_target_bytes = None;
+        self.cas_delta_reused_bytes = None;
+        self.cas_delta_wire_bytes = None;
     }
 
     pub fn sync_ab_slots(
@@ -370,6 +401,19 @@ impl OrchestratorState {
         self.ab_active_slot = active.map(str::to_owned);
         self.ab_pending_slot = pending.map(str::to_owned);
         self.ab_last_failed_slot = last_failed.map(str::to_owned);
+    }
+
+    pub fn set_staged_cas_metrics(
+        &mut self,
+        release: &str,
+        target_bytes: Option<u64>,
+        reused_bytes: Option<u64>,
+        wire_bytes: Option<u64>,
+    ) {
+        self.ab_staged_release = (!release.is_empty()).then(|| release.to_owned());
+        self.cas_delta_target_bytes = target_bytes;
+        self.cas_delta_reused_bytes = reused_bytes;
+        self.cas_delta_wire_bytes = wire_bytes;
     }
 }
 

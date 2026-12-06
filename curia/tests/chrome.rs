@@ -928,6 +928,7 @@ fn app_updates_live_patch_states_comply_with_chrome_and_light_dark() {
         ab_active_slot: Some("A".into()),
         ab_pending_slot: None,
         ab_last_failed_slot: None,
+        ..Default::default()
     };
 
     let restart_status = LiveUpdateStatus {
@@ -949,6 +950,7 @@ fn app_updates_live_patch_states_comply_with_chrome_and_light_dark() {
         ab_active_slot: Some("A".into()),
         ab_pending_slot: Some("B".into()),
         ab_last_failed_slot: None,
+        ..Default::default()
     };
 
     let ready_status = LiveUpdateStatus {
@@ -970,6 +972,7 @@ fn app_updates_live_patch_states_comply_with_chrome_and_light_dark() {
         ab_active_slot: Some("B".into()),
         ab_pending_slot: None,
         ab_last_failed_slot: None,
+        ..Default::default()
     };
 
     let fallback_status = LiveUpdateStatus {
@@ -991,6 +994,7 @@ fn app_updates_live_patch_states_comply_with_chrome_and_light_dark() {
         ab_active_slot: Some("A".into()),
         ab_pending_slot: None,
         ab_last_failed_slot: Some("B".into()),
+        ..Default::default()
     };
 
     let cases: &[(&str, LiveUpdateState, usize, &[&str], Option<&str>)] = &[

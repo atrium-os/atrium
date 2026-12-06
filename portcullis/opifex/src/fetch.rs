@@ -29,12 +29,29 @@ pub const CATALOG_URL: &str = "https://atrium-os.github.io/catalog/";
 /// The largest catalog file (a head, a bundle of 256 entries).
 pub const CATALOG_FILE_MAX: u64 = 16 << 20;
 pub const URL_MAX: usize = 2048;
+/// Maximum items in a single pipelined `Ask::GetBatch` request.
+pub const MAX_BATCH: usize = 16;
+/// Default concurrency batch size for CAS delta chunk fetches.
+pub const CAS_FETCH_BATCH: usize = 8;
+/// Cumulative byte limit across all items in one `Ask::GetBatch` request (16 MiB).
+pub const MAX_BATCH_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum byte limit for a single `Ask::Get` request (512 MiB).
+pub const MAX_SINGLE_GET_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_ASK_LINE: u64 = (MAX_BATCH as u64) * (URL_MAX as u64 + 64) + 512;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchGet {
+    pub url: String,
+    pub max: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Ask {
     /// GET `url` (https only), at most `max` bytes.
     Get { url: String, max: u64 },
+    /// Pipelined GET of up to [`MAX_BATCH`] plain-https URLs, answered sequentially in order.
+    GetBatch { items: Vec<BatchGet> },
     /// The TXT records of `name`, one per line (a publisher's domain proof,
     /// C7). No records: an empty body.
     Txt { name: String },
@@ -102,6 +119,67 @@ impl Fetcher {
         self.ask(&Ask::Get { url: url.into(), max }, url, max)
     }
 
+    /// Pipelined fetch of up to [`MAX_BATCH`] plain-https URLs in one round-trip.
+    pub fn get_batch(&mut self, items: &[(String, u64)]) -> Result<Vec<Result<Vec<u8>, String>>, String> {
+        if items.is_empty() || items.len() > MAX_BATCH {
+            return Err(format!("batch size {} outside 1..={MAX_BATCH}", items.len()));
+        }
+        let mut total_max = 0u64;
+        let mut reqs = Vec::with_capacity(items.len());
+        for (url, max) in items {
+            if !plain_https(url) {
+                return Err(format!("{url}: not a plain https URL"));
+            }
+            total_max = total_max
+                .checked_add(*max)
+                .filter(|&sum| sum <= MAX_BATCH_TOTAL_BYTES)
+                .ok_or_else(|| format!("batch byte budget exceeds {MAX_BATCH_TOTAL_BYTES}"))?;
+            reqs.push(BatchGet { url: url.clone(), max: *max });
+        }
+        self.start()?;
+        let res = (|| -> Result<Vec<Result<Vec<u8>, String>>, String> {
+            let (_, i, o) = self.run.as_mut().expect("started");
+            let mut line = serde_json::to_vec(&Ask::GetBatch { items: reqs }).map_err(|e| e.to_string())?;
+            line.push(b'\n');
+            i.write_all(&line).and_then(|_| i.flush()).map_err(|e| format!("fetcher: {e}"))?;
+            let mut out = Vec::with_capacity(items.len());
+            for (url, max) in items {
+                let mut back = String::new();
+                let n = o.by_ref().take(4096).read_line(&mut back).map_err(|e| format!("fetcher: {e}"))?;
+                if n == 0 {
+                    return Err("the fetcher ended (is org.atrium.opifex.fetch installed and granted?)".to_string());
+                }
+                if !back.ends_with('\n') {
+                    return Err("fetcher: response header line exceeded 4096 bytes".to_string());
+                }
+                match serde_json::from_str::<Got>(back.trim_end()).map_err(|e| format!("fetcher: {e}"))? {
+                    Got::Err { why } => out.push(Err(format!("{url}: {why}"))),
+                    Got::Ok { len } if len > *max => {
+                        return Err(format!("fetcher: {url} sent {len} bytes exceeding max {max}"));
+                    }
+                    Got::Ok { len } => {
+                        let mut body = Vec::with_capacity(len as usize);
+                        o.by_ref().take(len).read_to_end(&mut body).map_err(|e| format!("fetcher: {e}"))?;
+                        if body.len() as u64 != len {
+                            return Err(format!("fetcher: {url}: sent {} of {len} bytes", body.len()));
+                        }
+                        out.push(Ok(body));
+                    }
+                }
+            }
+            Ok(out)
+        })();
+        let any_timeout = res.as_ref().is_ok_and(|items| {
+            items
+                .iter()
+                .any(|r| r.as_ref().is_err_and(|e| e.ends_with(": timed out")))
+        });
+        if res.is_err() || any_timeout {
+            self.stop();
+        }
+        res
+    }
+
     /// The TXT records of `name`.
     pub fn txt(&mut self, name: &str) -> Result<Vec<String>, String> {
         if !txt_name_ok(name) {
@@ -120,9 +198,12 @@ impl Fetcher {
             line.push(b'\n');
             i.write_all(&line).and_then(|_| i.flush()).map_err(|e| format!("fetcher: {e}"))?;
             let mut back = String::new();
-            o.by_ref().take(4096).read_line(&mut back).map_err(|e| format!("fetcher: {e}"))?;
-            if back.is_empty() {
+            let n = o.by_ref().take(4096).read_line(&mut back).map_err(|e| format!("fetcher: {e}"))?;
+            if n == 0 {
                 return Err("the fetcher ended (is org.atrium.opifex.fetch installed and granted?)".to_string());
+            }
+            if !back.ends_with('\n') {
+                return Err("fetcher: response header line exceeded 4096 bytes".to_string());
             }
             match serde_json::from_str::<Got>(back.trim_end()).map_err(|e| format!("fetcher: {e}"))? {
                 Got::Err { why } => Err(format!("{url}: {why}")),
@@ -162,34 +243,20 @@ pub fn txt_name_ok(n: &str) -> bool {
         && n.split('.').all(|l| !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
 }
 
-/// The fetcher's end: answer each [`Ask`] on `input` with `get` (and TXT
-/// lookups with `txt`), until EOF.
-pub fn serve(input: impl Read, mut out: impl Write, mut get: impl FnMut(&str, u64) -> Result<Vec<u8>, String>,
-             mut txt: impl FnMut(&str) -> Result<Vec<String>, String>) -> io::Result<()> {
-    let mut input = BufReader::new(input);
-    loop {
-        let mut line = String::new();
-        if input.by_ref().take(URL_MAX as u64 + 256).read_line(&mut line)? == 0 {
-            return Ok(());
-        }
-        let got = match serde_json::from_str::<Ask>(line.trim_end()) {
-            Ok(Ask::Get { url, max }) if plain_https(&url) => get(&url, max).and_then(|b| {
-                if b.len() as u64 > max { Err(format!("bigger than {max} bytes")) } else { Ok(b) }
-            }),
-            Ok(Ask::Get { .. }) => Err("not a plain https URL".into()),
-            Ok(Ask::Txt { name }) if txt_name_ok(&name) => txt(&name).map(|v| {
-                let mut b = Vec::new();
-                for t in v.iter().filter(|t| !t.contains('\n')) {
-                    b.extend_from_slice(t.as_bytes());
-                    b.push(b'\n');
-                }
-                b.truncate(PROOF_MAX as usize);
-                b
-            }),
-            Ok(Ask::Txt { .. }) => Err("not a DNS name".into()),
-            Err(e) => Err(format!("bad ask: {e}")),
+/// The fetcher's end: answer each [`Ask`] on `input` with `get`, `get_batch`, and `txt` until EOF.
+pub fn serve_with_batch(
+    input: impl Read,
+    mut out: impl Write,
+    mut get: impl FnMut(&str, u64) -> Result<Vec<u8>, String>,
+    mut get_batch: impl FnMut(&[BatchGet]) -> Vec<Result<Vec<u8>, String>>,
+    mut txt: impl FnMut(&str) -> Result<Vec<String>, String>,
+) -> io::Result<()> {
+    fn send_one<W: Write>(out: &mut W, res: Result<Vec<u8>, String>, max: Option<u64>) -> io::Result<()> {
+        let checked = match (res, max) {
+            (Ok(b), Some(m)) if b.len() as u64 > m => Err(format!("bigger than {m} bytes")),
+            (r, _) => r,
         };
-        let (head, body) = match got {
+        let (head, body) = match checked {
             Ok(b) => (Got::Ok { len: b.len() as u64 }, b),
             Err(why) => (Got::Err { why }, Vec::new()),
         };
@@ -197,8 +264,121 @@ pub fn serve(input: impl Read, mut out: impl Write, mut get: impl FnMut(&str, u6
         l.push(b'\n');
         out.write_all(&l)?;
         out.write_all(&body)?;
-        out.flush()?;
+        Ok(())
     }
+    let mut input = BufReader::new(input);
+
+    loop {
+        let mut line = String::new();
+        let n = input.by_ref().take(MAX_ASK_LINE + 1).read_line(&mut line)?;
+        if n == 0 {
+            return Ok(());
+        }
+        if n as u64 > MAX_ASK_LINE || !line.ends_with('\n') {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "ask line too long"));
+        }
+        match serde_json::from_str::<Ask>(line.trim_end()) {
+            Ok(Ask::GetBatch { items }) => {
+                if items.is_empty() || items.len() > MAX_BATCH {
+                    send_one(&mut out, Err(format!("batch size {} outside 1..={MAX_BATCH}", items.len())), None)?;
+                    out.flush()?;
+                    continue;
+                }
+                let mut total_max = 0u64;
+                let mut budget_err: Option<String> = None;
+                for it in &items {
+                    match total_max.checked_add(it.max) {
+                        Some(sum) if sum <= MAX_BATCH_TOTAL_BYTES => total_max = sum,
+                        _ => {
+                            budget_err = Some(format!("batch byte budget exceeds {MAX_BATCH_TOTAL_BYTES}"));
+                            break;
+                        }
+                    }
+                }
+                if let Some(why) = budget_err {
+                    for _ in &items {
+                        send_one(&mut out, Err(why.clone()), None)?;
+                    }
+                    out.flush()?;
+                    continue;
+                }
+                let results = get_batch(&items);
+                for (idx, it) in items.iter().enumerate() {
+                    let r = if !plain_https(&it.url) {
+                        Err("not a plain https URL".into())
+                    } else {
+                        results
+                            .get(idx)
+                            .cloned()
+                            .unwrap_or_else(|| Err("missing batch result".into()))
+                    };
+                    send_one(&mut out, r, Some(it.max))?;
+                }
+                out.flush()?;
+            }
+            Ok(Ask::Get { url, max }) if plain_https(&url) => {
+                let r = if max > MAX_SINGLE_GET_BYTES {
+                    Err(format!("max {max} exceeds {MAX_SINGLE_GET_BYTES}"))
+                } else {
+                    get(&url, max)
+                };
+                send_one(&mut out, r, Some(max))?;
+                out.flush()?;
+            }
+            Ok(Ask::Get { .. }) => {
+                send_one(&mut out, Err("not a plain https URL".into()), None)?;
+                out.flush()?;
+            }
+            Ok(Ask::Txt { name }) if txt_name_ok(&name) => {
+                let r = txt(&name).map(|v| {
+                    let mut b = Vec::new();
+                    for t in v.iter().filter(|t| !t.contains('\n')) {
+                        b.extend_from_slice(t.as_bytes());
+                        b.push(b'\n');
+                    }
+                    b.truncate(PROOF_MAX as usize);
+                    b
+                });
+                send_one(&mut out, r, None)?;
+                out.flush()?;
+            }
+            Ok(Ask::Txt { .. }) => {
+                send_one(&mut out, Err("not a DNS name".into()), None)?;
+                out.flush()?;
+            }
+            Err(e) => {
+                send_one(&mut out, Err(format!("bad ask: {e}")), None)?;
+                out.flush()?;
+            }
+        }
+    }
+}
+
+/// The fetcher's end: answer each [`Ask`] on `input` with `get` (and TXT
+/// lookups with `txt`), until EOF.
+pub fn serve(input: impl Read, out: impl Write, mut get: impl FnMut(&str, u64) -> Result<Vec<u8>, String>,
+             txt: impl FnMut(&str) -> Result<Vec<String>, String>) -> io::Result<()> {
+    // SAFETY/INVARIANT: `get` is used sequentially when `serve` is called without custom concurrency.
+    let get_cell = std::cell::RefCell::new(&mut get);
+    serve_with_batch(
+        input,
+        out,
+        |url, max| (get_cell.borrow_mut())(url, max),
+        |items| {
+            let mut g = get_cell.borrow_mut();
+            items
+                .iter()
+                .map(|it| {
+                    if !plain_https(&it.url) {
+                        Err("not a plain https URL".into())
+                    } else {
+                        g(&it.url, it.max)
+                    }
+                })
+                .collect()
+        },
+        txt,
+    )
 }
 
 #[cfg(test)]
@@ -234,5 +414,54 @@ mod tests {
         serve(&input[..], &mut out, |_, _| Err("no".into()), |n| Ok(vec![format!("for {n}"), "two".into()])).unwrap();
         let s = String::from_utf8(out).unwrap();
         assert!(s.starts_with("{\"ok\":{\"len\":38}}\nfor _atrium-publisher.example.com\ntwo\n{\"err\""), "{s}");
+    }
+
+    #[test]
+    fn serve_batch_answers_in_order_and_enforces_bounds() {
+        let asks = [
+            Ask::GetBatch { items: vec![] },
+            Ask::GetBatch {
+                items: (0..=MAX_BATCH)
+                    .map(|i| BatchGet { url: format!("https://a/{i}"), max: 16 })
+                    .collect(),
+            },
+            Ask::GetBatch {
+                items: vec![
+                    BatchGet { url: "https://a/first".into(), max: 10 },
+                    BatchGet { url: "https://a/big".into(), max: 2 },
+                    BatchGet { url: "http://a/bad".into(), max: 10 },
+                    BatchGet { url: "https://a/last".into(), max: 10 },
+                ],
+            },
+        ];
+        let input: Vec<u8> = asks
+            .iter()
+            .flat_map(|a| {
+                let mut v = serde_json::to_vec(a).unwrap();
+                v.push(b'\n');
+                v
+            })
+            .collect();
+        let mut out = Vec::new();
+        serve_with_batch(
+            &input[..],
+            &mut out,
+            |_, _| Err("unused".into()),
+            |items| {
+                items
+                    .iter()
+                    .map(|it| Ok(it.url.as_bytes()[8..].to_vec()))
+                    .collect()
+            },
+            |_| Ok(Vec::new()),
+        )
+        .unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("batch size 0 outside"), "{s}");
+        assert!(s.contains(&format!("batch size {} outside", MAX_BATCH + 1)), "{s}");
+        assert!(
+            s.contains("{\"ok\":{\"len\":7}}\na/first{\"err\":{\"why\":\"bigger than 2 bytes\"}}\n{\"err\":{\"why\":\"not a plain https URL\"}}\n{\"ok\":{\"len\":6}}\na/last"),
+            "{s}"
+        );
     }
 }

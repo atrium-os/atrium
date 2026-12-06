@@ -652,7 +652,7 @@ pub fn write_blob_atomic(path: &Path, data: &[u8], mode: u32) -> Result<(), Stri
     write_blob_atomic_mode(path, data, mode, false)
 }
 
-fn write_blob_atomic_replace(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
+pub fn write_blob_atomic_replace(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
     write_blob_atomic_mode(path, data, mode, true)
 }
 
@@ -1061,6 +1061,14 @@ fn cache_chunk_rel(sha256: &Hash) -> String {
     format!("{}/{h}.raw", &h[0..2])
 }
 
+/// Fast non-symlink presence check for a cached plaintext chunk of the expected size.
+pub fn has_cached_chunk(cache_dir: &Path, sha256: &Hash, expected_size: u32) -> bool {
+    let rel = cache_chunk_rel(sha256);
+    open_rel_regular_file_nofollow(cache_dir, &rel)
+        .and_then(|f| f.metadata().map_err(|e| e.to_string()))
+        .is_ok_and(|m| m.len() == u64::from(expected_size))
+}
+
 fn try_read_cached_chunk(cache_dir: &Path, sha256: &Hash, expected_size: u32) -> Option<Vec<u8>> {
     let rel = cache_chunk_rel(sha256);
     let p = cache_dir.join(&rel);
@@ -1093,6 +1101,15 @@ fn try_read_cached_chunk(cache_dir: &Path, sha256: &Hash, expected_size: u32) ->
 
 pub const DEFAULT_CAS_CACHE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const CACHE_PRUNE_INTERVAL_BYTES: u64 = 16 * 1024 * 1024;
+pub const CAS_SEED_CHUNK_MISSING_PREFIX: &str = "CAS_SEED_CHUNK_MISSING ";
+
+/// Parse a canonical `CAS_SEED_CHUNK_MISSING <64-lowercase-hex>` marker from an error string.
+pub fn extract_missing_seed_chunk_hash(err: &str) -> Option<Hash> {
+    let idx = err.find(CAS_SEED_CHUNK_MISSING_PREFIX)?;
+    let rest = &err[idx + CAS_SEED_CHUNK_MISSING_PREFIX.len()..];
+    let hex_str = rest.get(..64)?;
+    unhex32_lower(hex_str)
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct CasReassembleOptions<'a> {
@@ -1236,6 +1253,7 @@ pub fn reassemble_to_writer_opts(
         let mut plaintext: Option<Vec<u8>> = None;
         let mut from_cache = false;
         let mut from_seed = false;
+        let mut seed_err: Option<String> = None;
 
         if let Some(cd) = opts.cache_dir {
             if let Some(cached) = try_read_cached_chunk(cd, &ch.sha256, ch.size) {
@@ -1263,10 +1281,17 @@ pub fn reassemble_to_writer_opts(
                             from_seed = true;
                         } else {
                             stats.seed_corrupt_fallbacks += 1;
+                            seed_err = Some(format!(
+                                "seed sha256/size mismatch at offset {} (len {} != {})",
+                                loc.offset,
+                                bytes.len(),
+                                ch.size
+                            ));
                         }
                     }
-                    Err(_) => {
+                    Err(e) => {
                         stats.seed_corrupt_fallbacks += 1;
+                        seed_err = Some(e);
                     }
                 }
             }
@@ -1282,7 +1307,18 @@ pub fn reassemble_to_writer_opts(
             }
             b
         } else {
-            let wire = fetcher.fetch_chunk(&ch.sha256, ch.size, index.encoding)?;
+            let wire = match fetcher.fetch_chunk(&ch.sha256, ch.size, index.encoding) {
+                Ok(w) => w,
+                Err(fe) => {
+                    if let Some(se) = seed_err {
+                        return Err(format!(
+                            "{CAS_SEED_CHUNK_MISSING_PREFIX}{} (seed: {se}; fallback: {fe})",
+                            hex(&ch.sha256)
+                        ));
+                    }
+                    return Err(fe);
+                }
+            };
             let wire_len = wire.len() as u64;
             let decoded =
                 decode_and_verify_chunk(&wire, ch.size, &ch.sha256, index.encoding)?;

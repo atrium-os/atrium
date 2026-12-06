@@ -482,8 +482,9 @@ Full upstream FreeBSD updates that change kernel/userland interfaces or DWARF-gu
 4. **Installer Provisioning (`conditor` `InstallPlan::enable_ab_roots`):**
    - `GuidedErase` + `UefiGpt` defaults `enable_ab_roots` to `true` on disks `>= MIN_AB_ROOTS_DISK_BYTES` (`13 GiB + 2 MiB` + optional ZRAM backing) in `atrium-install` and `atrium-install-tui` while honoring explicit `enable_ab_roots` overrides in `InstallPlan` / `UnattendedPlanFile`. When enabled, `conditord` partitions and formats the 5-partition A/B layout (`EfiSystem`, `UfsBoot`, `TesseraRoot`, `TesseraRootB`, `TesseraData`), provisions `/boot/root.toml`, `/boot/loader.conf.d/atrium-ab.conf`, `/efi/freebsd/loader.env`, slot-agnostic `/etc/fstab`, and enables `atrium_root_rw` + `atrium_ab_commit` in `/etc/rc.conf`.
 
-5. **CAS Differential Rootfs Staging ([cas-delta-updates.md](cas-delta-updates.md) §5.1):**
-   - `rootfs.manifest` may optionally pin `cas_index_sha256` + `cas_index_size` referencing a canonical `atrium-cas-index/1` FastCDC chunk index (`atrium-liveupd stage-ab --rootfs-cas-index ... --rootfs-cas-store ...`, `opifex stage-os --rootfs-cas-url ...`), reusing unchanged verified chunks from active Slot A with automatic remote fallback on local bitrot.
+5. **CAS Differential Rootfs Staging & OS Catalog Discovery ([cas-delta-updates.md](cas-delta-updates.md) §5.1, §5.3):**
+   - `rootfs.manifest` may optionally pin `cas_index_sha256` + `cas_index_size` referencing a canonical `atrium-cas-index/1` FastCDC chunk index (`atrium-liveupd stage-ab --rootfs-cas-index ... --rootfs-cas-store ...`, `opifex stage-os --rootfs-cas-url ...`), reusing unchanged verified chunks from active Slot A with `Ask::GetBatch` pipelined fetching, bounded `CAS_SEED_CHUNK_MISSING` live-mutation retries, and CAS delta byte savings recorded in `liveupd/status.json` (displayed in Curia).
+   - Boot-key-signed `kind = "os"` entries in Atrium's catalog (`opifex catalog os-add`, `opifex os-list`, `opifex os-apply`, periodic `Tick` notice / `OPIFEX_AUTO_STAGE_OS=1`) drive verified OS discovery and staging cleanly through the same `opifexd` + `atrium-liveupd` pipeline.
 
 
 

@@ -180,6 +180,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         ["klp-add", cat] => klp_add(Path::new(cat), &flags),
+        ["os-add", cat] => os_add(Path::new(cat), &flags),
         ["yank", cat, id, version] => {
             portcullis_token::install();
             let key = one("key")?;
@@ -219,6 +220,10 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
             }
             for k in &l.klps {
                 println!("  {:<32} {:<6} epoch {} ({}, {})", k.id, oc::boot::KLP_KIND, k.patch_epoch, k.arch, k.target_name);
+            }
+            for o in &l.os_releases {
+                let cas_tag = if o.rootfs_cas_urls.is_empty() { "bundle" } else { "cas-delta" };
+                println!("  {:<32} {:<6} {} ({}, {})", o.id, oc::boot::OS_KIND, o.release, o.arch, cas_tag);
             }
             Ok(())
         }
@@ -260,7 +265,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        _ => Err("catalog: root-new | root-sign | verify-root | add | klp-add | yank | head | publish | sync | list | init | register | publisher | publishers (see opifex help)".into()),
+        _ => Err("catalog: root-new | root-sign | verify-root | add | klp-add | os-add | yank | head | publish | sync | list | init | register | publisher | publishers (see opifex help)".into()),
     }
 }
 
@@ -374,6 +379,138 @@ fn klp_add(cat: &Path, flags: &Flags) -> Result<(), String> {
             "opifex: added klp entry {} ({} epoch {} arch {} archive sha256 {archive_sha}); sign a new head to publish it",
             n - 1, entry.id, entry.patch_epoch, entry.arch
         );
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    res
+}
+
+fn os_add(cat: &Path, flags: &Flags) -> Result<(), String> {
+    use std::io::Read;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::path::PathBuf;
+
+    let one = |f: &str| flags.get(f).and_then(|v| v.last()).cloned().ok_or_else(|| format!("--{f} is needed"));
+    let id = one("id")?;
+    let arch = one("arch")?;
+    let bundle_dir = PathBuf::from(one("bundle-dir")?);
+    let manifest_p = PathBuf::from(one("manifest")?);
+    let sig_p = PathBuf::from(one("sig")?);
+    let bundle_archive_p = PathBuf::from(one("bundle-archive")?);
+    let bundle_urls = flags.get("bundle-url").cloned().ok_or("--bundle-url <https://...> is needed")?;
+
+    let log = oc::Log::for_dir(cat)?;
+    if log.third_party {
+        return Err("os-add: third-party catalogs cannot distribute os".into());
+    }
+    let root = log.root()?;
+
+    let m_bytes = read_bounded_nofollow(&manifest_p, 1, oc::boot::MAX_BOOT_MANIFEST_BYTES as u64, "boot.manifest")?;
+    let m_text = std::str::from_utf8(&m_bytes).map_err(|_| "boot.manifest: not UTF-8".to_string())?;
+    let s_bytes = read_bounded_nofollow(&sig_p, 1, oc::boot::MAX_SIG_LINE_BYTES as u64, "boot.manifest.sig")?;
+    let s_text = std::str::from_utf8(&s_bytes).map_err(|_| "boot.manifest.sig: not UTF-8".to_string())?;
+    let signed = oc::boot::SignedBootManifest::parse_and_verify(m_text, s_text, &root)?;
+    let key = root.key(&signed.signer).ok_or("os-add: signer not in root.toml")?;
+    if key.roles.as_slice() != ["boot"] {
+        return Err("os-add: boot.manifest signer must carry exclusively the 'boot' role".into());
+    }
+
+    let tmp_dir = cat.join(format!(".os-add-{}", oc::hex(&random_seed()?[..16])));
+    std::fs::DirBuilder::new().mode(0o700).create(&tmp_dir)
+        .map_err(|e| format!("{}: {e}", tmp_dir.display()))?;
+
+    let res = (|| -> Result<(), String> {
+        let stage = tmp_dir.join("pkg");
+        std::fs::DirBuilder::new().mode(0o755).create(&stage).map_err(|e| e.to_string())?;
+
+        let mut rootfs_manifest_bytes: Option<Vec<u8>> = None;
+        for bf in &signed.manifest.files {
+            let rel = bf.path.trim_start_matches('/');
+            let src = bundle_dir.join(rel);
+            let f = opifex::content::open_nofollow(&src)?;
+            let meta = f.metadata().map_err(|e| format!("{}: {e}", bf.path))?;
+            if !meta.file_type().is_file() {
+                return Err(format!("{}: not a regular file", bf.path));
+            }
+            let bytes = read_bounded_nofollow(&src, 0, oc::boot::MAX_OS_BUNDLE_ARCHIVE_BYTES, &bf.path)?;
+            let got: oc::Hash = Sha256::digest(&bytes).into();
+            if got != bf.sha256 {
+                return Err(format!("{}: sha256 disagrees with boot.manifest", bf.path));
+            }
+            if bf.path == "/boot/kernel/rootfs.manifest" {
+                rootfs_manifest_bytes = Some(bytes.clone());
+            }
+            let dst = stage.join(rel);
+            if let Some(p) = dst.parent() {
+                std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&dst, &bytes).map_err(|e| e.to_string())?;
+            let mode = meta.permissions().mode() & 0o555;
+            std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(if (mode & 0o100) != 0 { 0o555 } else { 0o444 }))
+                .map_err(|e| e.to_string())?;
+        }
+        let entries = opifex::content::index_tree(&stage)?;
+        let idx_text = opifex::content::index_text(&entries);
+        std::fs::write(stage.join(opifex::content::CONTENT_INDEX), &idx_text).map_err(|e| e.to_string())?;
+        let archive_bytes = opifex::archive::pack(&stage)?;
+        if archive_bytes.len() as u64 > oc::boot::MAX_OS_BUNDLE_ARCHIVE_BYTES {
+            return Err("os-add: packed bundle exceeds MAX_OS_BUNDLE_ARCHIVE_BYTES".into());
+        }
+        if let Some(p) = bundle_archive_p.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
+        oc::cas::write_blob_atomic_replace(&bundle_archive_p, &archive_bytes, 0o644)?;
+        let arc_sha = oc::hex(&Sha256::digest(&archive_bytes));
+
+        let (cas_idx_sha, cas_idx_size, cas_urls) = match flags.get("rootfs-cas-index").and_then(|v| v.last()) {
+            Some(idx_path) => {
+                let rm_bytes = rootfs_manifest_bytes.as_deref()
+                    .ok_or("os-add: --rootfs-cas-index requires /boot/kernel/rootfs.manifest in boot.manifest")?;
+                let rm = oc::boot::RootfsManifest::parse(rm_bytes)?;
+                let f = oc::cas::open_readonly_nofollow(Path::new(idx_path))?;
+                let mut idx_bytes = Vec::new();
+                f.take(oc::cas::MAX_CAS_INDEX_BYTES as u64 + 1)
+                    .read_to_end(&mut idx_bytes)
+                    .map_err(|e| format!("{idx_path}: {e}"))?;
+                if idx_bytes.len() > oc::cas::MAX_CAS_INDEX_BYTES {
+                    return Err(format!("{idx_path}: exceeds MAX_CAS_INDEX_BYTES"));
+                }
+                let idx_txt = std::str::from_utf8(&idx_bytes).map_err(|_| format!("{idx_path}: not UTF-8"))?;
+                let parsed = oc::cas::CasIndex::parse(idx_txt)?;
+                if parsed.target_size != rm.size || parsed.target_sha256 != rm.sha256 {
+                    return Err(format!("{idx_path}: CAS index disagrees with rootfs.manifest"));
+                }
+                let idx_sha: oc::Hash = Sha256::digest(&idx_bytes).into();
+                if rm.cas_index_sha256 != Some(idx_sha) || rm.cas_index_size != Some(idx_bytes.len() as u64) {
+                    return Err(format!("{idx_path}: sha256/size disagrees with rootfs.manifest"));
+                }
+                let urls = flags.get("rootfs-cas-url").cloned().ok_or("os-add: --rootfs-cas-index requires --rootfs-cas-url")?;
+                (oc::hex(&idx_sha), idx_bytes.len() as u64, urls)
+            }
+            None if flags.contains_key("rootfs-cas-url") => {
+                return Err("os-add: --rootfs-cas-url requires --rootfs-cas-index".into());
+            }
+            None => (String::new(), 0, Vec::new()),
+        };
+
+        let entry = oc::boot::OsCatalogEntry {
+            kind: oc::boot::OS_KIND.into(),
+            id: id.clone(),
+            release: signed.manifest.release.clone(),
+            arch: arch.clone(),
+            boot_manifest_sig: signed.sig_line(),
+            boot_manifest: signed.raw,
+            bundle_archive_sha256: arc_sha,
+            bundle_archive_size: archive_bytes.len() as u64,
+            bundle_urls,
+            rootfs_cas_index_sha256: cas_idx_sha,
+            rootfs_cas_index_size: cas_idx_size,
+            rootfs_cas_urls: cas_urls,
+            publisher: String::new(),
+        };
+        entry.verify_with_root(&root)?;
+        let n = log.append(&[oc::os_entry(entry, now())?])?;
+        println!("opifex: added os entry {} ({}, {arch}); sign a new head to publish it", n - 1, signed.manifest.release);
         Ok(())
     })();
     let _ = std::fs::remove_dir_all(&tmp_dir);
