@@ -85,6 +85,7 @@ impl State {
                 }
             }
             Sheet::EnrolKey { .. } => rows.extend(devices.iter().map(|d| Row { choice: Choice::Device(d.id), label: format!("Add {}", d.name) })),
+            Sheet::RemoveKey { .. } => rows.push(Row { choice: Choice::Passcode, label: "Remove with passcode".into() }),
             // Read from each certificate by sigillumd; quoted, as a name is.
             Sheet::Certificates { sign, certs, .. } => rows.extend(certs.iter().map(|c| Row {
                 choice: Choice::Certificate(c.id),
@@ -158,6 +159,10 @@ impl State {
             Sheet::EnrolKey { requester, user, name } => (
                 "Add a security key".into(),
                 vec![format!("{requester} asks to add a security key for {user}"), format!("Name: \u{201c}{name}\u{201d}"), "Your passcode first, then the key\u{2019}s PIN and a touch.".into()],
+            ),
+            Sheet::RemoveKey { requester, user, name } => (
+                "Remove security key".into(),
+                vec![format!("{requester} asks to remove \u{201c}{name}\u{201d} for {user}"), "Confirm with your passcode.".into()],
             ),
             Sheet::Certificates { requester, purpose, sign, certs } => {
                 let mut lines = match purpose {
@@ -440,6 +445,15 @@ mod tests {
         s.spent(Choice::Device(9), true);
         s.from_broker(&ToUi::AskPasscode { key: 2, wrong: false });
         assert!(s.takes_secret(), "the passcode comes first");
+
+        let mut rm = State::new(3, Sheet::RemoveKey { requester: "org.atrium.curia".into(), user: "alice".into(), name: "Blue key".into() }, vec![]);
+        assert_eq!(rm.text().0, "Remove security key");
+        assert!(rm.notice.is_none());
+        assert_eq!(rm.rows.iter().map(|r| r.choice).collect::<Vec<_>>(), [Choice::Passcode, Choice::Cancel]);
+        assert_eq!(rm.click(0, T), vec![Do::Spend { choice: Choice::Passcode, token: T }]);
+        rm.spent(Choice::Passcode, true);
+        rm.from_broker(&ToUi::AskPasscode { key: 3, wrong: false });
+        assert!(rm.takes_secret(), "remove requires passcode confirmation");
     }
 
     #[test]

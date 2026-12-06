@@ -657,10 +657,14 @@ impl CuriaView {
             let pg = self.gpu_trial.clone();
             let sb_pg = self.secure_boot.clone();
             let sb_field = self.sb_confirm.clone();
+            let sk_pg = self.security_keys.clone();
+            let sk_field = self.sk_name.clone();
             button(ctx, x0 + pw - bw - em(16.0), *y + em(16.0), label, Look::Secondary, true, move || {
-                // Keep <= 1 accent_fill CTA per window by closing any open Secure Boot confirmation.
+                // Keep <= 1 accent_fill CTA per window by closing other confirmation forms.
                 sb_field.set(Default::default());
                 with_sb(&sb_pg, SecureBootSection::cancel);
+                sk_field.set(Default::default());
+                crate::security_keys::with_sk(&sk_pg, crate::security_keys::SecurityKeysSection::cancel);
                 with_gpu(&pg, GpuTrialSection::begin_confirm);
             });
         } else if matches!(gpu.phase, TrialArmPhase::Arming) {

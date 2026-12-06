@@ -313,7 +313,13 @@ impl CuriaView {
             let bw = width(label, type_size::SM, Weight::Medium) + em(24.0);
             let pg = self.secure_boot.clone();
             let field = self.sb_confirm.clone();
+            let gpu_pg = self.gpu_trial.clone();
+            let sk_pg = self.security_keys.clone();
+            let sk_field = self.sk_name.clone();
             button(ctx, x0 + pw - bw - em(16.0), *y + em(16.0), label, Look::Secondary, true, move || {
+                crate::gpu_trial::with_gpu(&gpu_pg, crate::gpu_trial::GpuTrialSection::cancel);
+                sk_field.set(Default::default());
+                crate::security_keys::with_sk(&sk_pg, crate::security_keys::SecurityKeysSection::cancel);
                 field.set(Default::default());
                 with_sb(&pg, SecureBootSection::begin_enrol);
             });

@@ -10,6 +10,7 @@ pub mod gpu_trial;
 pub mod network;
 pub mod printers;
 pub mod secure_boot;
+pub mod security_keys;
 pub mod sound;
 pub mod view;
 pub mod vpn;

@@ -34,6 +34,8 @@ pub enum Sheet {
     Verify { requester: String, user: String, purpose: Purpose, key: bool },
     /// "Add a security key" for `user`: the passcode, then the key (§12).
     EnrolKey { requester: String, user: String, name: String },
+    /// "Remove security key" for `user`: confirmed with the user's passcode.
+    RemoveKey { requester: String, user: String, name: String },
     /// Certificates on the attached tokens (§10.1). `sign`: this is the
     /// signature itself (one certificate, a PIN follows); otherwise the user
     /// picks which certificate the server gets.

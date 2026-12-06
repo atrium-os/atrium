@@ -29,7 +29,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sigillum_proto::client::{self, Request};
+use sigillum_proto::client::{self, KeySummary, Reply, Request};
 use sigillum_proto::driver::{self, DeviceClass, FromDriver};
 use sigillum_proto::ui::{self, DeviceView, FromUi, Sheet, ToUi};
 use sigillum_proto::{read_msg, write_msg};
@@ -405,8 +405,8 @@ impl Daemon {
     }
 
     fn devices_for(&self, sheet: &Sheet) -> Vec<DeviceView> {
-        // A certificate sheet lists certificates, not devices.
-        if matches!(sheet, Sheet::Certificates { .. }) {
+        // A certificate or remove-key sheet does not list hardware devices.
+        if matches!(sheet, Sheet::Certificates { .. } | Sheet::RemoveKey { .. }) {
             return Vec::new();
         }
         // A verify sheet lists keys only when the user has one enrolled.
@@ -483,6 +483,20 @@ impl Daemon {
                 Action::SaveLoginKey { key, user, login } => {
                     let ok = self.keys.add(&user, login);
                     self.broker.saved(key, ok)
+                }
+                Action::ReplyLoginKeys { conn, ceremony, user } => {
+                    let keys = self
+                        .keys
+                        .list(&user)
+                        .into_iter()
+                        .take(client::MAX_LOGIN_KEYS)
+                        .map(|k| KeySummary { cred_id: k.cred_id, name: k.name, sign_count: k.sign_count })
+                        .collect();
+                    vec![Action::Reply { conn, reply: Reply::Keys { ceremony, keys } }]
+                }
+                Action::RemoveLoginKey { key, user, cred_id } => {
+                    let ok = self.keys.remove(&user, &cred_id);
+                    self.broker.removed(key, ok)
                 }
                 Action::SetSignCount { user, cred_id, count } => {
                     if !self.keys.set_count(&user, &cred_id, count) {

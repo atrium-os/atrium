@@ -202,6 +202,7 @@ one goes away, hangs, or comes back (Shankar, 2026-11-15).
   available / Can't reach the network service; trying again" and recovers alone.
 - Devices: "dispensatord is not running", "not answering" or "went away", then the list
   comes back by itself.
+- Devices — Security Keys (`curia/src/security_keys.rs`): lists the signed-in account's enrolled lock-screen/verification keys via `sigillumd` `ListKeys`, adds new hardware keys via `EnrolKey` (`"Add a security key…"`, mutually exclusive with Secure Boot & Graphics Driver confirmations to keep `<= 1` `accent_fill` CTA per window), and removes keys via `RemoveKey` confirmed on `sigillum-ui`'s trusted passcode sheet. Verified in `curia` host tests (`76+6+1`) and `scripts/lock-screen-e2e-vm-check.sh` (**11/11**).
 - The passphrase field: if arca-ui or limend dies, Curia drops the field's state, disables
   Join and says "The passphrase field is not available right now; trying again…". limend
   is reconnected every 5 s and the field asked for again at most every 2 s.

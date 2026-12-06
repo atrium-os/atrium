@@ -30,6 +30,7 @@ portcullis-ipc = { path = "../portcullis/portcullis-ipc" }
 vinculum-control = { path = "../vinculum/vinculum-control" }
 prelum-proto = { path = "../prelum/prelum-proto" }
 crypta-ctl = { path = "../crypta/crypta-ctl" }
+sigillum-proto = { path = "../sigillum/sigillum-proto" }
 
 [dev-dependencies]
 fresco-scene-server = { path = "../fresco-scene-server" }

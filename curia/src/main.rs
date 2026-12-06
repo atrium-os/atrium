@@ -13,6 +13,8 @@
 //! `CURIA_HARDWARE_TOML_PATH` (/etc/atrium/hardware.toml),
 //! `CURIA_GPU_TRIAL_STATE_PATH` (/var/db/atrium/gpu-trial.state),
 //! `CURIA_GPU_TRIAL_ARM_BIN` (/usr/local/bin/atrium-oobe),
+//! `CURIA_SIGILLUM_SOCK` / `SIGILLUM_SOCKET` (/atrium/sockets/sigillum/sigillumd.sock),
+//! `CURIA_USER` / `USER` (account name for security keys),
 //! `CURIA_SIZE` (1280x720), `CURIA_SECS` (quit after, for checks).
 
 use std::path::PathBuf;
@@ -626,8 +628,11 @@ fn main() {
     let gpu_trial = Mutable::with_dirty(curia::gpu_trial::GpuTrialSection::new(), dirty.clone());
     let (gpu_tx, gpu_rx) = channel::<Result<Result<curia::gpu_trial::GpuTrialStatus, String>, Result<String, String>>>();
     let mut next_gpu = Instant::now();
+    let security_keys = Mutable::with_dirty(curia::security_keys::SecurityKeysSection::new(), dirty.clone());
+    let (sk_tx, sk_rx) = channel::<Result<Result<Vec<curia::security_keys::KeySummary>, String>, Result<String, String>>>();
+    let mut next_sk = Instant::now();
     let palette = CommandPaletteState::with_dirty(dirty.clone());
-    let view = CuriaView { updates: updates.clone(), updates_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), workspaces: workspaces.clone(), workspace_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), which: which.clone(), page: page.clone(), devs: devs.clone(), dev_scroll, secure_boot: secure_boot.clone(), sb_confirm: Mutable::with_dirty(Default::default(), dirty.clone()), gpu_trial: gpu_trial.clone(), disp: disp.clone(), disp_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), sound: sound.clone(), sound_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), apps: apps.clone(), apps_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt: bt.clone(), bt_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt_code: Mutable::with_dirty(Default::default(), dirty.clone()), persona_field: Mutable::with_dirty(Default::default(), dirty.clone()), persona_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), net_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), net_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), cred: cred.clone(), size: size.clone(), printers: printers.clone(), printers_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), printer_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn: vpn.clone(), vpn_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), vpn_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn_cred: vcred.clone(), palette };
+    let view = CuriaView { updates: updates.clone(), updates_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), workspaces: workspaces.clone(), workspace_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), which: which.clone(), page: page.clone(), devs: devs.clone(), dev_scroll, secure_boot: secure_boot.clone(), sb_confirm: Mutable::with_dirty(Default::default(), dirty.clone()), gpu_trial: gpu_trial.clone(), security_keys: security_keys.clone(), sk_name: Mutable::with_dirty(Default::default(), dirty.clone()), disp: disp.clone(), disp_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), sound: sound.clone(), sound_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), apps: apps.clone(), apps_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt: bt.clone(), bt_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt_code: Mutable::with_dirty(Default::default(), dirty.clone()), persona_field: Mutable::with_dirty(Default::default(), dirty.clone()), persona_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), net_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), net_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), cred: cred.clone(), size: size.clone(), printers: printers.clone(), printers_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), printer_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn: vpn.clone(), vpn_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), vpn_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn_cred: vcred.clone(), palette };
     let view_keys = view.clone();
     let (ptx, prx) = channel();
     let refreshing = Arc::new(AtomicBool::new(false));
@@ -762,6 +767,49 @@ fn main() {
                     curia::gpu_trial::Want::ArmTrial { driver } => {
                         std::thread::spawn(move || {
                             let _ = tx.send(Err(run_gpu_trial_arm(&driver)));
+                        });
+                    }
+                }
+            }
+        }
+        {
+            let mut sk = security_keys.get_cloned();
+            let mut sk_ch = false;
+            while let Ok(msg) = sk_rx.try_recv() {
+                match msg {
+                    Ok(list) => sk.apply_keys(list),
+                    Err(act) => sk.apply_action_result(act),
+                }
+                sk_ch = true;
+            }
+            if which.get() == curia::view::Which::Devices {
+                if Instant::now() >= next_sk {
+                    next_sk = Instant::now() + Duration::from_secs(10);
+                    sk.refresh();
+                }
+            } else {
+                next_sk = Instant::now();
+            }
+            let sk_wants = sk.take_wants();
+            if sk_ch || !sk_wants.is_empty() {
+                security_keys.set(sk);
+            }
+            for w in sk_wants {
+                let tx = sk_tx.clone();
+                match w {
+                    curia::security_keys::Want::Refresh => {
+                        std::thread::spawn(move || {
+                            let _ = tx.send(Ok(probe_security_keys()));
+                        });
+                    }
+                    curia::security_keys::Want::Enrol { name } => {
+                        std::thread::spawn(move || {
+                            let _ = tx.send(Err(run_enrol_security_key(&name)));
+                        });
+                    }
+                    curia::security_keys::Want::Remove { cred_id, name } => {
+                        std::thread::spawn(move || {
+                            let _ = tx.send(Err(run_remove_security_key(&cred_id, &name)));
                         });
                     }
                 }
@@ -1442,4 +1490,106 @@ fn run_gpu_trial_arm(driver: &str) -> Result<String, String> {
     Ok(format!(
         "Armed {driver} for trial on next boot. Restart to test accelerated graphics."
     ))
+}
+
+fn sigillum_socket() -> PathBuf {
+    std::env::var_os("CURIA_SIGILLUM_SOCK")
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var_os("SIGILLUM_SOCKET").filter(|s| !s.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(sigillum_proto::client::SOCKET))
+}
+
+fn current_user() -> Result<String, String> {
+    for var in ["CURIA_USER", "USER", "LOGNAME"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_string());
+            }
+        }
+    }
+    let out = std::process::Command::new("id")
+        .arg("-un")
+        .output()
+        .map_err(|e| format!("could not determine current user: {e}"))?;
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if name.is_empty() {
+        return Err("could not determine current user".into());
+    }
+    Ok(name)
+}
+
+fn ask_sigillum(req: sigillum_proto::client::Request, timeout: Duration) -> Result<sigillum_proto::client::Reply, String> {
+    use sigillum_proto::client::MAX_MESSAGE;
+    use sigillum_proto::{read_msg, write_msg};
+    let sock = sigillum_socket();
+    let mut stream = std::os::unix::net::UnixStream::connect(&sock)
+        .map_err(|e| format!("sigillumd unavailable ({e})"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    write_msg(&mut stream, &req, MAX_MESSAGE).map_err(|e| format!("sigillumd send: {e}"))?;
+    read_msg(&mut stream, MAX_MESSAGE)
+        .map_err(|e| format!("sigillumd read: {e}"))?
+        .ok_or_else(|| "sigillumd closed the connection".to_string())
+}
+
+fn refusal_message(reason: sigillum_proto::client::Refusal, action: &str) -> String {
+    use sigillum_proto::client::Refusal;
+    match reason {
+        Refusal::Denied => format!("sigillumd denied {action} for this account or app."),
+        Refusal::NotAllowed => "Cancelled or not verified.".into(),
+        Refusal::Excluded => "This security key is already enrolled.".into(),
+        Refusal::UnknownPeer => "Curia is not registered with Portcullis for security keys.".into(),
+        Refusal::Busy => "Another Sigillum ceremony is already in progress.".into(),
+        Refusal::Malformed => "Invalid security-key request.".into(),
+        Refusal::Locked => "Unlock your session before managing security keys.".into(),
+    }
+}
+
+fn probe_security_keys() -> Result<Vec<curia::security_keys::KeySummary>, String> {
+    use sigillum_proto::client::{ListKeys, Reply, Request};
+    let user = current_user()?;
+    match ask_sigillum(
+        Request::ListKeys(ListKeys { ceremony: 1, user }),
+        Duration::from_secs(10),
+    )? {
+        Reply::Keys { keys, .. } => Ok(keys),
+        Reply::Refused { reason, .. } => Err(refusal_message(reason, "listing security keys")),
+        other => Err(format!("unexpected sigillumd reply: {other:?}")),
+    }
+}
+
+fn run_enrol_security_key(name: &str) -> Result<String, String> {
+    use sigillum_proto::client::{EnrolKey, Reply, Request};
+    let user = current_user()?;
+    match ask_sigillum(
+        Request::EnrolKey(EnrolKey {
+            ceremony: 1,
+            user,
+            name: name.to_string(),
+        }),
+        Duration::from_secs(310),
+    )? {
+        Reply::KeyEnrolled { .. } => Ok(format!("Enrolled \"{name}\".")),
+        Reply::Refused { reason, .. } => Err(refusal_message(reason, "key enrolment")),
+        other => Err(format!("unexpected sigillumd reply: {other:?}")),
+    }
+}
+
+fn run_remove_security_key(cred_id: &[u8], name: &str) -> Result<String, String> {
+    use sigillum_proto::client::{RemoveKey, Reply, Request};
+    let user = current_user()?;
+    match ask_sigillum(
+        Request::RemoveKey(RemoveKey {
+            ceremony: 1,
+            user,
+            cred_id: cred_id.to_vec(),
+        }),
+        Duration::from_secs(310),
+    )? {
+        Reply::KeyRemoved { .. } => Ok(format!("Removed \"{name}\".")),
+        Reply::Refused { reason, .. } => Err(refusal_message(reason, "key removal")),
+        other => Err(format!("unexpected sigillumd reply: {other:?}")),
+    }
 }

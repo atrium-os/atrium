@@ -1035,17 +1035,14 @@ administrative calls (`C_InnaIT*`: zeroize, initialise, applet install and delet
   `veutest.json` 0600 `_sigillum` (64-byte credential id, sign count 3); then `VERIFY_USER
   veutest` (unlock, `key-uv`, PIN, touch) answered `Verified { SecurityKey, KeyUv }` and
   the count was stored as 5.
+- **Gate (real key, 2026-12-06, Vaahana USB passthrough, PASS):** Yubico YubiKey FIDO+CCID (`1050:0406`) forwarded via Vaahana `--pci --xhci --usb host:1050:0406` on FreeBSD 16 `arm64` HVF (`atrium-dispensatord` + jailed `atrium-sigillum-fido-0` `_sigillum-dev`, `GetInfo versions=["U2F_V2", "FIDO_2_0", "FIDO_2_1_PRE"]`): `sigillum-real-key-ceremony.sh` (register + assert) and `sigillum-real-key-unlock.sh` (`EnrolKey veutest` PAM passcode, PIN, touch -> `KeyEnrolled`, `veutest.json` `0600 _sigillum` `sign_count:3`; `VerifyUser veutest` PIN, touch -> `Verified { SecurityKey, KeyUv }`, `sign_count:6`) both PASSED.
+- **Settings key management & full lock-screen gate (2026-12-06):** Added `ListKeys`, `RemoveKey` (`Sheet::RemoveKey` passcode confirmation on `sigillum-ui`), and `org.atrium.curia` per-user key management authorization in `sigillumd` (`curia_manages_login_keys_with_passcode_confirmation_and_user_isolation`, `ceremonies` 33/33, `sigillum-ui` 19/19), wired to Curia's Devices page **Security Keys** card (`curia/src/security_keys.rs`). End-to-end headless gate `scripts/lock-screen-e2e-vm-check.sh` passed **11/11** (`portcullisd` `libpam`, `ostiarius`, `sigillumd`, `sigillum-ui`, `navigator-softkey`, `vestibulum --lock`, `curia`).
 - **ostiarius** (`portcullis/ostiarius/src/sigillum.rs`): two control ops beside `unlock`.
   `unlock_with_key` (the session must be locked) asks `VERIFY_USER` for the active user with
   `key-uv` and unlocks on `Verified`; Sigillum's sheet offers the enrolled key or the
   passcode. `enrol_key { name }` (the session must be unlocked) sends `EnrolKey` for the
   active user. A refusal leaves the lock as it was. `SIGILLUM_SOCKET` (default sigillumd's
   client socket, `none` off). Unit tests in `ostiarius/src/lib.rs` with a stand-in broker.
-- **Not yet:** the lock screen UI itself (nothing sends ostiarius `lock`/`unlock` yet:
-  docs/STATUS.md) with a "Use a security key" button, and a settings page with "Add a
-  security key" (the control socket admits only vestibulum, so settings will reach it
-  through vestibulum or a gate of its own); removing a key (a user deletes its file entry
-  through ostiarius, to be added with the settings page).
 
 ### 16.7 SSH signing approval
 

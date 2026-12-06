@@ -28,7 +28,7 @@ use std::time::Duration;
 use p256::ecdsa::{signature::Verifier, DerSignature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use sigillum_ctap::authdata::AuthData;
-use sigillum_proto::client::{self, Assert, Attestation, EnrolKey, Purpose, Register, Reply, Request, Strength, Uv, VerifyUser};
+use sigillum_proto::client::{self, Assert, Attestation, EnrolKey, ListKeys, Purpose, Register, RemoveKey, Reply, Request, Strength, Uv, VerifyUser};
 use sigillum_proto::driver::Pin;
 use sigillum_proto::ui::{self, Choice, FromUi, ToUi};
 use sigillum_proto::{read_msg, write_msg};
@@ -54,8 +54,8 @@ fn ui_loop(sock: &str) -> ExitCode {
     while let Ok(Some(m)) = read_msg::<ToUi>(&mut s, ui::MAX_MESSAGE) {
         println!("ui: {m:?}");
         match &m {
-            // A verify sheet (Arca's verify-each-use): "use your passcode".
-            ToUi::Show { key, sheet: ui::Sheet::Verify { .. }, .. } if scripted => {
+            // A verify or remove-key sheet: "use your passcode".
+            ToUi::Show { key, sheet: ui::Sheet::Verify { .. } | ui::Sheet::RemoveKey { .. }, .. } if scripted => {
                 let _ = write_msg(&mut w, &FromUi::Press { key: *key, choice: Choice::Passcode, activation_ok: true }, ui::MAX_MESSAGE);
             }
             ToUi::Show { key, devices, .. } => {
@@ -370,6 +370,32 @@ fn main() -> ExitCode {
             let r = ask(&sock(3, client::SOCKET), &Request::EnrolKey(EnrolKey { ceremony: 3, user: a[1].clone(), name: a[2].clone() }));
             println!("enrol: {r:?}");
             if matches!(r, Reply::KeyEnrolled { .. }) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Some("list-keys") if a.len() >= 2 => {
+            let r = ask(&sock(2, client::SOCKET), &Request::ListKeys(ListKeys { ceremony: 5, user: a[1].clone() }));
+            match &r {
+                Reply::Keys { keys, .. } => {
+                    for k in keys {
+                        println!("key cred={} name={} count={}", hex(&k.cred_id), k.name, k.sign_count);
+                    }
+                    println!("list-keys: count={}", keys.len());
+                    ExitCode::SUCCESS
+                }
+                other => {
+                    println!("list-keys: {other:?}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("remove-key") if a.len() >= 3 => {
+            let cred_id = unhex(&a[2]);
+            let r = ask(&sock(3, client::SOCKET), &Request::RemoveKey(RemoveKey { ceremony: 6, user: a[1].clone(), cred_id }));
+            println!("remove-key: {r:?}");
+            if matches!(r, Reply::KeyRemoved { .. }) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE

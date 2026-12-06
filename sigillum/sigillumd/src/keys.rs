@@ -38,6 +38,8 @@ pub trait KeyStore: Send {
     fn add(&mut self, user: &str, key: LoginKey) -> bool;
     /// Record a key's new sign count after a verification.
     fn set_count(&mut self, user: &str, cred_id: &[u8], count: u32) -> bool;
+    /// Remove an enrolled key matching `cred_id`; returns false if absent or invalid.
+    fn remove(&mut self, user: &str, cred_id: &[u8]) -> bool;
 }
 
 /// No store configured: no user has a key, and none can be enrolled.
@@ -51,6 +53,9 @@ impl KeyStore for NoKeys {
         false
     }
     fn set_count(&mut self, _: &str, _: &[u8], _: u32) -> bool {
+        false
+    }
+    fn remove(&mut self, _: &str, _: &[u8]) -> bool {
         false
     }
 }
@@ -113,6 +118,13 @@ impl KeyStore for FileKeys {
         k.sign_count = count;
         self.write(user, &keys)
     }
+
+    fn remove(&mut self, user: &str, cred_id: &[u8]) -> bool {
+        let mut keys = self.list(user);
+        let before = keys.len();
+        keys.retain(|k| k.cred_id != cred_id);
+        keys.len() < before && self.write(user, &keys)
+    }
 }
 
 #[cfg(test)]
@@ -144,6 +156,9 @@ mod tests {
             assert!(s.add("alice", key(i)));
         }
         assert!(!s.add("alice", key(99)), "at most MAX_LOGIN_KEYS");
+        assert!(s.remove("alice", &[2; 16]));
+        assert!(!s.remove("alice", &[2; 16]), "cannot remove missing key");
+        assert_eq!(s.list("alice").len(), MAX_LOGIN_KEYS - 1);
         std::fs::remove_dir_all(d).unwrap();
     }
 }

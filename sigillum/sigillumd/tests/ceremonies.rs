@@ -12,7 +12,7 @@ use sigillum_cbor::Value;
 use sigillum_ctap::authdata::{flags, AuthData};
 use sigillum_ctap::hid::{HidDevice, REPORT};
 use sigillum_fido::Driver;
-use sigillum_proto::client::{Assert, Attestation, Purpose, Refusal, Register, Reply, Request, Strength, Uv, VerifyUser};
+use sigillum_proto::client::{Assert, Attestation, ListKeys, Purpose, Refusal, Register, RemoveKey, Reply, Request, Strength, Uv, VerifyUser};
 use sigillum_proto::driver::{FromDriver, Pin};
 use sigillum_softkey::{Lie, SoftKey};
 use sigillumd::broker::{Action, Broker, Choice, Config, Key, Sheet};
@@ -157,10 +157,30 @@ impl Rig {
                     let l = if user == "shankar" { self.logins.clone() } else { vec![] };
                     queue.extend(self.broker.login_keys(key, l));
                 }
+                Action::ReplyLoginKeys { conn, ceremony, user } => {
+                    let keys = if user == "shankar" {
+                        self.logins.iter().map(|k| sigillum_proto::client::KeySummary {
+                            cred_id: k.cred_id.clone(),
+                            name: k.name.clone(),
+                            sign_count: k.sign_count,
+                        }).collect()
+                    } else {
+                        vec![]
+                    };
+                    self.replies.push(Reply::Keys { ceremony, keys });
+                    let _ = conn;
+                }
                 Action::SaveLoginKey { key, user, login } => {
                     assert_eq!(user, "shankar");
                     self.logins.push(login);
                     queue.extend(self.broker.saved(key, true));
+                }
+                Action::RemoveLoginKey { key, user, cred_id } => {
+                    let before = self.logins.len();
+                    if user == "shankar" {
+                        self.logins.retain(|k| k.cred_id != cred_id);
+                    }
+                    queue.extend(self.broker.removed(key, self.logins.len() < before));
                 }
                 Action::SetSignCount { cred_id, count, .. } => {
                     self.logins.iter_mut().find(|k| k.cred_id == cred_id).expect("enrolled").sign_count = count;
@@ -813,6 +833,14 @@ fn no_arca_for_apps_private_rp_ids_or_without_arca() {
 
 // §12: a security key enrolled with the passcode, then used to verify (lock screen unlock).
 
+fn curia_app(user: &str) -> Label {
+    Label::App {
+        user: user.into(),
+        app: AppId { publisher: [0x22; 32], app_id: "org.atrium.curia".into() },
+        rp_ids: vec![],
+    }
+}
+
 fn enrol() -> Request {
     Request::EnrolKey(sigillum_proto::client::EnrolKey { ceremony: 5, user: "shankar".into(), name: "Blue key".into() })
 }
@@ -943,4 +971,55 @@ fn arca_ssh_sign_requires_the_enrolled_security_key() {
     r.request(&Label::Arca, request());
     r.press_last(Choice::Device(DEV));
     assert_eq!(r.reply(), Reply::Refused { ceremony: 9, reason: Refusal::NotAllowed });
+}
+
+#[test]
+fn curia_manages_login_keys_with_passcode_confirmation_and_user_isolation() {
+    let mut r = Rig::new(SoftKey::new(Some(PIN)));
+    // Non-Curia app and cross-user Curia requests are denied.
+    r.request(&some_app(), Request::ListKeys(ListKeys { ceremony: 1, user: "shankar".into() }));
+    assert!(matches!(r.reply(), Reply::Refused { reason: Refusal::Denied, .. }));
+    r.request(&curia_app("bob"), enrol());
+    assert!(matches!(r.reply(), Reply::Refused { reason: Refusal::Denied, .. }));
+    r.request(&curia_app("bob"), Request::ListKeys(ListKeys { ceremony: 2, user: "shankar".into() }));
+    assert!(matches!(r.reply(), Reply::Refused { reason: Refusal::Denied, .. }));
+
+    // Empty initially, then Curia enrols for its own owner ("shankar").
+    r.request(&curia_app("shankar"), Request::ListKeys(ListKeys { ceremony: 3, user: "shankar".into() }));
+    assert!(matches!(r.reply(), Reply::Keys { ceremony: 3, keys } if keys.is_empty()));
+
+    r.request(&curia_app("shankar"), enrol());
+    r.press_last(Choice::Device(DEV));
+    assert!(matches!(r.reply(), Reply::KeyEnrolled { ceremony: 5 }));
+
+    r.request(&curia_app("shankar"), Request::ListKeys(ListKeys { ceremony: 4, user: "shankar".into() }));
+    let cred_id = match r.reply() {
+        Reply::Keys { keys, .. } => {
+            assert_eq!(keys.len(), 1);
+            assert_eq!(keys[0].name, "Blue key");
+            keys[0].cred_id.clone()
+        }
+        other => panic!("unexpected reply: {other:?}"),
+    };
+
+    // Missing cred_id refuses before showing sheet.
+    r.request(&curia_app("shankar"), Request::RemoveKey(RemoveKey { ceremony: 6, user: "shankar".into(), cred_id: vec![9; 16] }));
+    assert!(matches!(r.reply(), Reply::Refused { reason: Refusal::NotAllowed, .. }));
+
+    // Wrong passcode refuses removal and keeps the key.
+    r.passcode_ok = false;
+    r.request(&curia_app("shankar"), Request::RemoveKey(RemoveKey { ceremony: 7, user: "shankar".into(), cred_id: cred_id.clone() }));
+    assert!(matches!(&r.sheets.last().unwrap().1, Sheet::RemoveKey { user, name, .. } if user == "shankar" && name == "Blue key"));
+    r.press_last(Choice::Passcode);
+    assert!(matches!(r.reply(), Reply::Refused { reason: Refusal::NotAllowed, .. }));
+    assert_eq!(r.logins.len(), 1);
+
+    // Right passcode removes cleanly, and subsequent ListKeys is empty.
+    r.passcode_ok = true;
+    r.request(&curia_app("shankar"), Request::RemoveKey(RemoveKey { ceremony: 8, user: "shankar".into(), cred_id }));
+    r.press_last(Choice::Passcode);
+    assert!(matches!(r.reply(), Reply::KeyRemoved { ceremony: 8 }));
+    assert!(r.logins.is_empty());
+    r.request(&curia_app("shankar"), Request::ListKeys(ListKeys { ceremony: 9, user: "shankar".into() }));
+    assert!(matches!(r.reply(), Reply::Keys { keys, .. } if keys.is_empty()));
 }

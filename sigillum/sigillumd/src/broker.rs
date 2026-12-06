@@ -36,7 +36,10 @@ use sha2::{Digest, Sha256};
 use sigillum_proto::client::{
     AuthenticatorClass, CeremonyId, Method, Purpose, Refusal, Reply, Request, Strength, Uv, VerifyUser,
 };
-use sigillum_proto::client::{Assert, CertPurpose, ChooseCertificate, EnrolKey, Register, SignWithCertificate, MAX_LOGIN_KEYS, MAX_SCHEMES, VERIFY_RP};
+use sigillum_proto::client::{
+    Assert, CertPurpose, ChooseCertificate, EnrolKey, Register, RemoveKey,
+    SignWithCertificate, MAX_LOGIN_KEYS, MAX_SCHEMES, VERIFY_RP,
+};
 use sigillum_proto::driver::{cap, DeviceClass, DriverError, FidoCaps, FromDriver, Pin, SignScheme, ToDriver, TokenCert};
 
 use crate::cert;
@@ -113,6 +116,10 @@ pub enum Action {
     ListLoginKeys { key: Key, user: String },
     /// Store a newly enrolled key; answer with [`Broker::saved`].
     SaveLoginKey { key: Key, user: String, login: LoginKey },
+    /// List a user's enrolled keys and reply immediately on `conn`.
+    ReplyLoginKeys { conn: ConnId, ceremony: CeremonyId, user: String },
+    /// Remove an enrolled key; answer with [`Broker::removed`].
+    RemoveLoginKey { key: Key, user: String, cred_id: Vec<u8> },
     /// A verification used this key: its sign count is now `count`.
     SetSignCount { user: String, cred_id: Vec<u8>, count: u32 },
     /// One audit line (arca.md §10 style): no values, ever.
@@ -127,6 +134,7 @@ enum Kind {
     Choose(ChooseCertificate),
     Sign(SignWithCertificate),
     Enrol(EnrolKey),
+    Remove(RemoveKey),
 }
 
 impl Kind {
@@ -296,7 +304,7 @@ impl Broker {
         let uv_preferred = match &kind {
             Kind::Register(r) => r.uv == Uv::Preferred,
             Kind::Assert(a) => a.uv == Uv::Preferred,
-            Kind::Verify(_) | Kind::Choose(_) | Kind::Sign(_) | Kind::Enrol(_) => false,
+            Kind::Verify(_) | Kind::Choose(_) | Kind::Sign(_) | Kind::Enrol(_) | Kind::Remove(_) => false,
         };
         let c = Ceremony {
             conn,
@@ -325,6 +333,7 @@ impl Broker {
         let local = match &self.ceremonies[&key].kind {
             Kind::Verify(v) => Some(v.user.clone()),
             Kind::Enrol(e) => Some(e.user.clone()),
+            Kind::Remove(r) => Some(r.user.clone()),
             _ => None,
         };
         if let Some(user) = local {
@@ -520,14 +529,33 @@ impl Broker {
                 self.start(conn, id, Kind::Verify(v), VERIFY_RP, true, now, limit, who, None)
             }
             Request::EnrolKey(e) => {
-                if *label != Label::Ostiarius {
-                    return vec![refused(conn, id, Refusal::Denied)];
+                if let Err(err) = may_manage_login_keys(label, &e.user) {
+                    return vec![refused(conn, id, err)];
                 }
                 if !valid_user(&e.user) || e.name.is_empty() || e.name.len() > 64 {
                     return vec![refused(conn, id, Refusal::Malformed)];
                 }
                 let limit = self.cfg.ceremony_ms;
                 self.start(conn, id, Kind::Enrol(e), VERIFY_RP, true, now, limit, who, None)
+            }
+            Request::ListKeys(l) => {
+                if let Err(err) = may_manage_login_keys(label, &l.user) {
+                    return vec![refused(conn, id, err)];
+                }
+                if !valid_user(&l.user) {
+                    return vec![refused(conn, id, Refusal::Malformed)];
+                }
+                vec![Action::ReplyLoginKeys { conn, ceremony: id, user: l.user }]
+            }
+            Request::RemoveKey(r) => {
+                if let Err(err) = may_manage_login_keys(label, &r.user) {
+                    return vec![refused(conn, id, err)];
+                }
+                if !valid_user(&r.user) || r.cred_id.is_empty() || r.cred_id.len() > cap::CRED_ID {
+                    return vec![refused(conn, id, Refusal::Malformed)];
+                }
+                let limit = self.cfg.ceremony_ms;
+                self.start(conn, id, Kind::Remove(r), VERIFY_RP, true, now, limit, who, None)
             }
             Request::ChooseCertificate(r) => {
                 if let Err(e) = may_use_token(label, &self.cfg, &r.purpose) {
@@ -559,7 +587,7 @@ impl Broker {
     /// The daemon's answer to `ListLoginKeys`.
     pub fn login_keys(&mut self, key: Key, mut list: Vec<LoginKey>) -> Vec<Action> {
         let Some(c) = self.ceremonies.get_mut(&key) else { return Vec::new() };
-        if c.state != State::Listing || !matches!(c.kind, Kind::Verify(_) | Kind::Enrol(_)) {
+        if c.state != State::Listing || !matches!(c.kind, Kind::Verify(_) | Kind::Enrol(_) | Kind::Remove(_)) {
             return Vec::new();
         }
         list.truncate(MAX_LOGIN_KEYS);
@@ -567,9 +595,29 @@ impl Broker {
             let id = c.id;
             return self.end(key, Reply::Refused { ceremony: id, reason: Refusal::NotAllowed }, "enrol: the user has the most keys");
         }
+        if let Kind::Remove(rm) = &c.kind {
+            if !list.iter().any(|k| k.cred_id == rm.cred_id) {
+                let id = c.id;
+                return self.end(key, Reply::Refused { ceremony: id, reason: Refusal::NotAllowed }, "remove: key not found");
+            }
+        }
         c.login_keys = Some(list);
         c.state = State::AwaitingPress;
         vec![Action::Sheet { key, sheet: sheet_for(c) }]
+    }
+
+    /// The daemon removed (or failed to remove) an enrolled key.
+    pub fn removed(&mut self, key: Key, ok: bool) -> Vec<Action> {
+        let Some(c) = self.ceremonies.get(&key) else { return Vec::new() };
+        if c.state != State::Platform || !matches!(c.kind, Kind::Remove(_)) {
+            return Vec::new();
+        }
+        let id = c.id;
+        if ok {
+            self.end(key, Reply::KeyRemoved { ceremony: id }, "key removed")
+        } else {
+            self.end(key, Reply::Refused { ceremony: id, reason: Refusal::NotAllowed }, "remove: could not remove the key")
+        }
     }
 
     /// The daemon stored (or failed to store) an enrolled key.
@@ -739,7 +787,7 @@ impl Broker {
                 uv_required: true,
                 pin,
             },
-            Kind::Choose(_) => return None,
+            Kind::Choose(_) | Kind::Remove(_) => return None,
         })
     }
 
@@ -801,6 +849,11 @@ impl Broker {
                 self.ceremonies.get_mut(&key).unwrap().state = State::AwaitingPasscode;
                 vec![Action::CheckPasscode { key, user, retry: false }]
             }
+            (Choice::Passcode, Kind::Remove(r)) => {
+                let user = r.user.clone();
+                self.ceremonies.get_mut(&key).unwrap().state = State::AwaitingPasscode;
+                vec![Action::CheckPasscode { key, user, retry: false }]
+            }
             _ => Vec::new(),
         }
     }
@@ -834,6 +887,7 @@ impl Broker {
             let user = match &c.kind {
                 Kind::Verify(v) => v.user.clone(),
                 Kind::Enrol(e) => e.user.clone(),
+                Kind::Remove(r) => r.user.clone(),
                 _ => c.user.clone().unwrap_or_default(),
             };
             return vec![Action::Audit(format!("passcode wrong key={key}")), Action::CheckPasscode { key, user, retry: true }];
@@ -846,6 +900,12 @@ impl Broker {
             let c = &self.ceremonies[&key];
             let msg = self.driver_msg(key, c, None).expect("enrol");
             return vec![Action::ToDriver { device, msg }];
+        }
+        if let Kind::Remove(r) = &c.kind {
+            let user = r.user.clone();
+            let cred_id = r.cred_id.clone();
+            c.state = State::Platform;
+            return vec![Action::RemoveLoginKey { key, user, cred_id }];
         }
         let id = c.id;
         let Kind::Verify(v) = &c.kind else { return Vec::new() };
@@ -1129,6 +1189,16 @@ fn sheet_for(c: &Ceremony) -> Sheet {
         },
         Kind::Verify(v) => Sheet::Verify { requester: c.requester.clone(), user: v.user.clone(), purpose: v.purpose.clone(), key: key_offered(c) },
         Kind::Enrol(e) => Sheet::EnrolKey { requester: c.requester.clone(), user: e.user.clone(), name: e.name.clone() },
+        Kind::Remove(r) => {
+            let name = c
+                .login_keys
+                .iter()
+                .flatten()
+                .find(|k| k.cred_id == r.cred_id)
+                .map(|k| k.name.clone())
+                .unwrap_or_else(|| "Security key".into());
+            Sheet::RemoveKey { requester: c.requester.clone(), user: r.user.clone(), name }
+        }
         Kind::Choose(ChooseCertificate { purpose, .. }) | Kind::Sign(SignWithCertificate { purpose, .. }) => Sheet::Certificates {
             requester: c.requester.clone(),
             purpose: purpose.clone(),
@@ -1223,6 +1293,15 @@ fn check_platform(c: &Ceremony, r: &PlatformResult) -> Result<(), &'static str> 
             Ok(())
         }
         _ => Err("answer does not match the ceremony"),
+    }
+}
+
+fn may_manage_login_keys(label: &Label, user: &str) -> Result<(), Refusal> {
+    match label {
+        Label::Ostiarius => Ok(()),
+        Label::App { user: owner, app, .. } if app.app_id == "org.atrium.curia" && owner == user => Ok(()),
+        Label::Unknown => Err(Refusal::UnknownPeer),
+        _ => Err(Refusal::Denied),
     }
 }
 

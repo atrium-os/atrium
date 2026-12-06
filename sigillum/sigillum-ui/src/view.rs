@@ -74,7 +74,7 @@ impl Font {
 pub fn sheet_icon(sheet: &Sheet) -> char {
     match sheet {
         Sheet::Register { .. } | Sheet::Assert { .. } | Sheet::Verify { .. } => phosphor::FINGERPRINT,
-        Sheet::EnrolKey { .. } => phosphor::KEY,
+        Sheet::EnrolKey { .. } | Sheet::RemoveKey { .. } => phosphor::KEY,
         Sheet::Certificates { .. } => phosphor::CERTIFICATE,
     }
 }

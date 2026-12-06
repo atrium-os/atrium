@@ -61,8 +61,8 @@ ostiarius writes; it does not trust any client to tell it the screen is locked o
   locked no pixel of the app or the WM (red 0.000, green 0.000; blue 1.000 direct, 0.967
   split), a key reaches only the lock screen; another user's lock file locks nothing; on
   unlock the app is back on top and gets keys.
-- Not yet run: the full lock with the real vestibulum lock screen, ostiarius, sigillum-ui
-  and a YubiKey.
+- Real hardware FIDO2 check (2026-12-06, Vaahana `arm64` HVF USB passthrough `--pci --xhci --usb host:1050:0406` of Yubico YubiKey FIDO+CCID through jailed `atrium-dispensatord` + `atrium-sigillum-fido-0`): `sigillum-real-key-ceremony.sh` (register + assert) and `sigillum-real-key-unlock.sh` (`EnrolKey` PAM passcode + PIN + touch -> `KeyEnrolled`, `VerifyUser` PIN + touch -> `Verified { SecurityKey, KeyUv }`, `sign_count` `3 -> 6`) both PASSED.
+- Full end-to-end headless gate `scripts/lock-screen-e2e-vm-check.sh` (2026-12-06, FreeBSD 16 `arm64` HVF): **11/11** (`portcullisd` with `libpam`, `ostiarius`, `sigillumd`, `sigillum-ui`, `navigator-softkey` PIN `4711`, `EnrolKey` as `org.atrium.curia`, `0600 _sigillum` store & cross-user `ListKeys` refusal, `vestibulum --lock` -> `"Use a security key"` -> `sigillum-ui` Verify sheet -> unlock clearing `session-locked` with `sign_count` `1 -> 2`, Curia Devices page Security Keys screenshot, and passcode-confirmed `RemoveKey`).
 
 ## 5. Not in this step
 

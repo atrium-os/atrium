@@ -152,6 +152,30 @@ pub struct EnrolKey {
     pub name: String,
 }
 
+/// Summary of one enrolled login security key returned by [`ListKeys`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeySummary {
+    pub cred_id: Vec<u8>,
+    pub name: String,
+    pub sign_count: u32,
+}
+
+/// ostiarius or Curia Settings: list a user's enrolled login security keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListKeys {
+    pub ceremony: CeremonyId,
+    pub user: String,
+}
+
+/// ostiarius or Curia Settings: remove an enrolled login security key (confirmed
+/// with the user's passcode on Sigillum's trusted sheet).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveKey {
+    pub ceremony: CeremonyId,
+    pub user: String,
+    pub cred_id: Vec<u8>,
+}
+
 /// The RP ID local verification uses: not a domain, so no website's RP ID
 /// (`valid_domain`) or app's private one (`app:...`) can equal it.
 pub const VERIFY_RP: &str = "atrium:sigillum/verify";
@@ -170,6 +194,8 @@ pub enum Request {
     ChooseCertificate(ChooseCertificate),
     SignWithCertificate(SignWithCertificate),
     EnrolKey(EnrolKey),
+    ListKeys(ListKeys),
+    RemoveKey(RemoveKey),
     Cancel { ceremony: CeremonyId },
 }
 
@@ -182,6 +208,8 @@ impl Request {
             Request::ChooseCertificate(c) => c.ceremony,
             Request::SignWithCertificate(s) => s.ceremony,
             Request::EnrolKey(e) => e.ceremony,
+            Request::ListKeys(l) => l.ceremony,
+            Request::RemoveKey(r) => r.ceremony,
             Request::Cancel { ceremony } => *ceremony,
         }
     }
@@ -250,6 +278,15 @@ pub enum Reply {
     },
     /// The key is enrolled for the user.
     KeyEnrolled {
+        ceremony: CeremonyId,
+    },
+    /// The user's enrolled login security keys.
+    Keys {
+        ceremony: CeremonyId,
+        keys: Vec<KeySummary>,
+    },
+    /// The enrolled login security key was removed.
+    KeyRemoved {
         ceremony: CeremonyId,
     },
     Refused {
