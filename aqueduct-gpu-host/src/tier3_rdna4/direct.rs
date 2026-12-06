@@ -6040,6 +6040,19 @@ mod hw {
         }
 
         fn buffer_create_checked(&self, id: ResourceId, size: u64) -> Result<(), String> {
+            self.buffer_create_checked_with_usage(
+                id,
+                size,
+                aqueduct_gpu::payloads::MemoryUsage::BufferBacking as u8,
+            )
+        }
+
+        fn buffer_create_checked_with_usage(
+            &self,
+            id: ResourceId,
+            size: u64,
+            memory_usage: u8,
+        ) -> Result<(), String> {
             let mut st = self.state()?;
             if size == 0
                 || size > MAX_BUFFER_BYTES
@@ -6050,10 +6063,20 @@ mod hw {
             }
             let alloc_size =
                 align_up(size.max(PAGE_SIZE), PAGE_SIZE).ok_or("buffer size overflow")?;
-            let bo = st
-                .vm
-                .alloc(alloc_size, BO_VRAM | BO_CPU_ACCESS)
-                .map_err(|e| format!("buffer vm.alloc failed: {e}"))?;
+            let is_staging = memory_usage == aqueduct_gpu::payloads::MemoryUsage::Staging as u8;
+            let bo = if is_staging {
+                // System/GTT host-visible BO (`flags = 0`, cached `sys_pages` with CPU access).
+                st.vm
+                    .alloc(alloc_size, 0)
+                    .map_err(|e| format!("staging buffer vm.alloc failed: {e}"))?
+            } else {
+                // Dedicated VRAM BO (`BO_VRAM | BO_CPU_ACCESS`, falling back to `BO_VRAM`
+                // if the CPU-visible BAR0 window is saturated).
+                st.vm
+                    .alloc(alloc_size, BO_VRAM | BO_CPU_ACCESS)
+                    .or_else(|_| st.vm.alloc(alloc_size, BO_VRAM))
+                    .map_err(|e| format!("vram buffer vm.alloc failed: {e}"))?
+            };
             let mapped = bo.mmap(true).ok();
             // SAFETY: cleared in `DirectState::drop` before `vm`/`gpu`.
             let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };

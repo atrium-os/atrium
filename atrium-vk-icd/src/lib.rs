@@ -73,9 +73,13 @@ type PFN_vkVoidFunction = Option<unsafe extern "C" fn()>;
 const VK_MAX_EXTENSION_NAME_SIZE: usize = 256;
 const VK_MAX_DESCRIPTION_SIZE:    usize = 256;
 
-/// VK_ERROR_INITIALIZATION_FAILED — used when a caller hands us a
+/// `VK_ERROR_INITIALIZATION_FAILED` — used when a caller hands us a
 /// null out-pointer where the spec requires one.
 const VK_ERROR_INITIALIZATION_FAILED: VkResult = -3;
+/// `VK_ERROR_MEMORY_MAP_FAILED` (-5) — returned by `vkMapMemory` when a
+/// memory allocation is not `HOST_VISIBLE` (e.g. pure `DEVICE_LOCAL` VRAM).
+const VK_ERROR_MEMORY_MAP_FAILED: VkResult =
+    ash::vk::Result::ERROR_MEMORY_MAP_FAILED.as_raw();
 /// `VK_ERROR_INCOMPATIBLE_DRIVER` — returned from
 /// `vk_icdNegotiateLoaderICDInterfaceVersion` when the
 /// loader's version is incompatible with ours, so the
@@ -1439,14 +1443,20 @@ enum HostMapping {
 
 /// ICD-side state for a `VkDeviceMemory`.
 struct AtriumDeviceMemory {
-    /// Host-allocated storage. Stable address used by vkMapMemory;
-    /// also the source bytes for any daemon-side region (TODO:
-    /// future IMPORT_REGION mapping makes this redundant).
-    storage:   Box<[u8]>,
-    mapping:   HostMapping,
+    /// Host-allocated storage for `HOST_VISIBLE` allocations; empty when
+    /// `!host_visible` (`DEVICE_LOCAL`-only VRAM).
+    storage:           Box<[u8]>,
+    /// Logical byte size of this allocation (differs from `storage.len()` for
+    /// unmappable `DEVICE_LOCAL`-only allocations).
+    size:              u64,
+    /// Validated `VkMemoryAllocateInfo::memoryTypeIndex`.
+    memory_type_index: u32,
+    /// True when the chosen memory type includes `VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT`.
+    host_visible:      bool,
+    mapping:           HostMapping,
     /// Daemon-side region_id from OP_GPU_MEMORY_CREATE. None if
     /// the instance had no live client at allocation time.
-    region_id: Option<aqueduct_gpu::ids::ResourceId>,
+    region_id:         Option<aqueduct_gpu::ids::ResourceId>,
 }
 
 /// ICD-side state behind a `VkQueue`. Same dispatchable-handle
@@ -3988,36 +3998,75 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFeatures(
     *p_features = f;
 }
 
-/// `vkGetPhysicalDeviceMemoryProperties` — heap + memory-type
-/// layout. Skeleton: one heap (4 GiB advertised, host-visible),
-/// one memory type pointing at it with HOST_VISIBLE | HOST_COHERENT
-/// | DEVICE_LOCAL flags.
+/// `vkGetPhysicalDeviceMemoryProperties` — heap + memory-type layout.
 ///
-/// Real Atrium maps the BO refcount + IMPORT_REGION model onto a
-/// single heap; multi-heap (system-RAM vs VRAM split) arrives only
-/// when atrium-vk-icd targets a native HW backend with dedicated
-/// VRAM. The software backend is single-heap by construction.
+/// When connected to a `CAPS_FULL_GRAPHICS` discrete GPU (RDNA4), exposes:
+/// - Heap 0: 24 GiB dedicated VRAM (`VK_MEMORY_HEAP_DEVICE_LOCAL_BIT`)
+/// - Heap 1:  4 GiB System / GTT host RAM
+/// - Type 0: `HOST_VISIBLE | HOST_COHERENT` on Heap 1 (System/GTT staging)
+/// - Type 1: `DEVICE_LOCAL` on Heap 0 (pure VRAM, unmappable)
+/// - Type 2: `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` on Heap 0 (ReBAR VRAM)
+///
+/// Software / Tier-2 backends keep the single 4 GiB unified heap and Type 0.
 #[no_mangle]
 pub unsafe extern "C" fn vkGetPhysicalDeviceMemoryProperties(
-    _physical_device:    VkPhysicalDevice,
+    physical_device:     VkPhysicalDevice,
     p_memory_properties: *mut ash::vk::PhysicalDeviceMemoryProperties,
 ) {
     if p_memory_properties.is_null() { return; }
     let mut mp = ash::vk::PhysicalDeviceMemoryProperties::default();
-
-    mp.memory_heap_count = 1;
-    mp.memory_heaps[0]   = ash::vk::MemoryHeap {
-        size:  4 * 1024 * 1024 * 1024, // 4 GiB nominal
-        flags: ash::vk::MemoryHeapFlags::DEVICE_LOCAL,
+    // SAFETY: physical_device is null or a live AtriumPhysicalDevice whose instance outlives it.
+    let is_fg = unsafe {
+        (physical_device as *const AtriumPhysicalDevice)
+            .as_ref()
+            .and_then(|pd| pd.instance.as_ref())
+            .is_some_and(|i| i.full_graphics)
     };
 
-    mp.memory_type_count = 1;
-    mp.memory_types[0]   = ash::vk::MemoryType {
-        property_flags: ash::vk::MemoryPropertyFlags::DEVICE_LOCAL
-            | ash::vk::MemoryPropertyFlags::HOST_VISIBLE
-            | ash::vk::MemoryPropertyFlags::HOST_COHERENT,
-        heap_index:     0,
-    };
+    if is_fg {
+        mp.memory_heap_count = 2;
+        mp.memory_heaps[0] = ash::vk::MemoryHeap {
+            size:  24 * 1024 * 1024 * 1024, // 24 GiB dedicated VRAM
+            flags: ash::vk::MemoryHeapFlags::DEVICE_LOCAL,
+        };
+        mp.memory_heaps[1] = ash::vk::MemoryHeap {
+            size:  4 * 1024 * 1024 * 1024, // 4 GiB System/GTT
+            flags: ash::vk::MemoryHeapFlags::empty(),
+        };
+
+        // Strict Vulkan 1.3 property-flag subset ordering:
+        // Type 0 keeps HOST_VISIBLE | HOST_COHERENT so callers hardcoding index 0 stay valid.
+        mp.memory_type_count = 3;
+        mp.memory_types[0] = ash::vk::MemoryType {
+            property_flags: ash::vk::MemoryPropertyFlags::HOST_VISIBLE
+                | ash::vk::MemoryPropertyFlags::HOST_COHERENT,
+            heap_index: 1,
+        };
+        mp.memory_types[1] = ash::vk::MemoryType {
+            property_flags: ash::vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            heap_index: 0,
+        };
+        mp.memory_types[2] = ash::vk::MemoryType {
+            property_flags: ash::vk::MemoryPropertyFlags::DEVICE_LOCAL
+                | ash::vk::MemoryPropertyFlags::HOST_VISIBLE
+                | ash::vk::MemoryPropertyFlags::HOST_COHERENT,
+            heap_index: 0,
+        };
+    } else {
+        mp.memory_heap_count = 1;
+        mp.memory_heaps[0]   = ash::vk::MemoryHeap {
+            size:  4 * 1024 * 1024 * 1024, // 4 GiB nominal
+            flags: ash::vk::MemoryHeapFlags::DEVICE_LOCAL,
+        };
+
+        mp.memory_type_count = 1;
+        mp.memory_types[0]   = ash::vk::MemoryType {
+            property_flags: ash::vk::MemoryPropertyFlags::DEVICE_LOCAL
+                | ash::vk::MemoryPropertyFlags::HOST_VISIBLE
+                | ash::vk::MemoryPropertyFlags::HOST_COHERENT,
+            heap_index:     0,
+        };
+    }
 
     *p_memory_properties = mp;
 }
@@ -6165,18 +6214,12 @@ pub unsafe extern "C" fn vkDestroyPipeline(
 }
 
 /// `vkAllocateMemory` — allocate device-memory storage on the ICD
-/// side. Reads `allocationSize` (u64 at offset 16) from the
-/// VkMemoryAllocateInfo; ignores memoryTypeIndex (we only have
-/// one type, see `vkGetPhysicalDeviceMemoryProperties`).
+/// side, honouring `allocationSize` (+16) and `memoryTypeIndex` (+24).
 ///
-/// Returns a unique non-zero u64 the caller treats as
-/// VkDeviceMemory; the storage is a heap-allocated `Box<[u8]>`
-/// kept alive in the device's `memories` map until vkFreeMemory.
-///
-/// Today's storage is pure local — no daemon-side region binding.
-/// vkMapMemory just hands out the Box's pointer. Future Phase 1.3b+
-/// will wire OP_GPU_MEMORY_CREATE on alloc so submits + buffer
-/// uploads can reference these regions.
+/// On `CAPS_FULL_GRAPHICS`:
+/// - Type 0 (`HOST_VISIBLE | HOST_COHERENT`, Heap 1): GTT/staging (`MemoryUsage::Staging`)
+/// - Type 1 (`DEVICE_LOCAL`, Heap 0): unmappable VRAM (`MemoryUsage::BufferBacking`, no shadow allocation)
+/// - Type 2 (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`, Heap 0): ReBAR VRAM (`MemoryUsage::BufferBacking`)
 #[no_mangle]
 pub unsafe extern "C" fn vkAllocateMemory(
     device:          VkDevice,
@@ -6196,11 +6239,30 @@ pub unsafe extern "C" fn vkAllocateMemory(
     //   24  memoryTypeIndex : u32
     let bytes = p_allocate_info as *const u8;
     let size = std::ptr::read_unaligned(bytes.add(16) as *const u64);
+    let memory_type_index = std::ptr::read_unaligned(bytes.add(24) as *const u32);
     if size == 0 || size > (1u64 << 32) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
-    let storage: Box<[u8]> = vec![0u8; size as usize].into_boxed_slice();
+    let is_fg = full_graphics(dev.instance);
+    let (host_visible, mem_usage) = if is_fg {
+        match memory_type_index {
+            0 => (true, aqueduct_gpu::payloads::MemoryUsage::Staging),
+            1 => (false, aqueduct_gpu::payloads::MemoryUsage::BufferBacking),
+            2 => (true, aqueduct_gpu::payloads::MemoryUsage::BufferBacking),
+            _ => return VK_ERROR_INITIALIZATION_FAILED,
+        }
+    } else if memory_type_index == 0 {
+        (true, aqueduct_gpu::payloads::MemoryUsage::BufferBacking)
+    } else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+
+    let storage: Box<[u8]> = if host_visible {
+        vec![0u8; size as usize].into_boxed_slice()
+    } else {
+        Box::new([])
+    };
     let handle = dev
         .next_memory_id
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6212,7 +6274,7 @@ pub unsafe extern "C" fn vkAllocateMemory(
         let inst = &*(dev.instance as *const AtriumInstance);
         inst.client.as_ref().and_then(|m| {
             m.lock().ok().and_then(|mut c| {
-                c.allocate_memory(size, aqueduct_gpu::payloads::MemoryUsage::BufferBacking)
+                c.allocate_memory(size, mem_usage)
                     .ok()
                     .map(|resp| resp.region_id)
             })
@@ -6225,7 +6287,17 @@ pub unsafe extern "C" fn vkAllocateMemory(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     if let Ok(mut m) = dev.memories.lock() {
-        m.insert(handle, AtriumDeviceMemory { storage, region_id, mapping: HostMapping::Fresh });
+        m.insert(
+            handle,
+            AtriumDeviceMemory {
+                storage,
+                size,
+                memory_type_index,
+                host_visible,
+                region_id,
+                mapping: HostMapping::Fresh,
+            },
+        );
     } else {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -6296,7 +6368,10 @@ pub unsafe extern "C" fn vkMapMemory(
     let (end, retry) = {
         let Ok(mems) = dev.memories.lock() else { return VK_ERROR_INITIALIZATION_FAILED };
         let Some(mem) = mems.get(&memory) else { return VK_ERROR_INITIALIZATION_FAILED };
-        let len = mem.storage.len() as u64;
+        if !mem.host_visible {
+            return VK_ERROR_MEMORY_MAP_FAILED;
+        }
+        let len = mem.size;
         let end = if size == u64::MAX { Some(len) } else { offset.checked_add(size) };
         let Some(end) = end.filter(|&end| offset < end && end <= len) else {
             return VK_ERROR_INITIALIZATION_FAILED;
@@ -6396,6 +6471,7 @@ unsafe fn flush_host_buffers_to_daemon(dev: &AtriumDevice, only_memory: Option<u
             let (Some(id), Some(handle)) = (buf.buffer_id, buf.memory) else { continue };
             if only_memory.is_some_and(|id| id != handle) { continue; }
             let Some(mem) = mems.get(&handle) else { continue };
+            if !mem.host_visible { continue; }
             let (HostMapping::Mapped(range) | HostMapping::PendingUnmap(range)) = &mem.mapping
                 else { continue };
             let start = range.start.max(buf.memory_offset);
@@ -6546,7 +6622,7 @@ pub unsafe extern "C" fn vkGetBufferMemoryRequirements(
     *p_requirements = ash::vk::MemoryRequirements {
         size,
         alignment:        16,
-        memory_type_bits: 0b1,
+        memory_type_bits: if full_graphics(dev.instance) { 0b111 } else { 0b1 },
     };
 }
 
@@ -6584,10 +6660,11 @@ pub unsafe extern "C" fn vkBindBufferMemory(
     let (region_id, seed) = {
         let Ok(mems) = dev.memories.lock() else { return VK_ERROR_INITIALIZATION_FAILED };
         let Some(mem) = mems.get(&memory) else { return VK_ERROR_INITIALIZATION_FAILED };
-        let Some(end) = memory_offset.checked_add(size).filter(|&end| end <= mem.storage.len() as u64)
+        let Some(end) = memory_offset.checked_add(size).filter(|&end| end <= mem.size)
             else { return VK_ERROR_INITIALIZATION_FAILED };
+        let _ = mem.memory_type_index;
         // A late-bound mirror must see host data written before it existed.
-        let seed = (mem.region_id.is_some() && !matches!(mem.mapping, HostMapping::Fresh))
+        let seed = (mem.host_visible && mem.region_id.is_some() && !matches!(mem.mapping, HostMapping::Fresh))
             .then(|| mem.storage[memory_offset as usize..end as usize].to_vec());
         (mem.region_id, seed)
     };
@@ -7433,7 +7510,7 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements(
             ash::vk::MemoryRequirements {
                 size,
                 alignment,
-                memory_type_bits: 0b1,
+                memory_type_bits: if is_fg { 0b111 } else { 0b1 },
             },
         );
     }
@@ -12922,7 +12999,7 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements2(
 /// vkGetBufferMemoryRequirements2).
 #[no_mangle]
 pub unsafe extern "C" fn vkGetDeviceBufferMemoryRequirements(
-    _device:        VkDevice,
+    device:         VkDevice,
     p_info:         *const c_void,
     p_requirements: *mut c_void,
 ) {
@@ -12936,10 +13013,11 @@ pub unsafe extern "C" fn vkGetDeviceBufferMemoryRequirements(
         // vkCreateBuffer's parser).
         std::ptr::read_unaligned(p_create.add(24) as *const u64)
     };
+    let is_fg = !device.is_null() && full_graphics((&*(device as *const AtriumDevice)).instance);
     let tmp = ash::vk::MemoryRequirements {
         size,
         alignment: 16,
-        memory_type_bits: 0b1,
+        memory_type_bits: if is_fg { 0b111 } else { 0b1 },
     };
     let out = p_requirements as *mut u8;
     let out_p_next = std::ptr::read_unaligned(out.add(8) as *const *mut c_void);
@@ -12965,7 +13043,7 @@ pub unsafe extern "C" fn vkGetDeviceBufferMemoryRequirements(
 /// array_layers.
 #[no_mangle]
 pub unsafe extern "C" fn vkGetDeviceImageMemoryRequirements(
-    _device:        VkDevice,
+    device:         VkDevice,
     p_info:         *const c_void,
     p_requirements: *mut c_void,
 ) {
@@ -12996,10 +13074,11 @@ pub unsafe extern "C" fn vkGetDeviceImageMemoryRequirements(
             .map(|l| base >> (shift_per_level * l)).sum();
         mips * array_layers
     };
+    let is_fg = !device.is_null() && full_graphics((&*(device as *const AtriumDevice)).instance);
     let tmp = ash::vk::MemoryRequirements {
         size,
         alignment: 256,
-        memory_type_bits: 0b1,
+        memory_type_bits: if is_fg { 0b111 } else { 0b1 },
     };
     let out = p_requirements as *mut u8;
     let out_p_next = std::ptr::read_unaligned(out.add(8) as *const *mut c_void);
@@ -15559,6 +15638,7 @@ unsafe fn pull_mapped_ranges(
         if let Some(ranges) = explicit_ranges {
             for &(mem_handle, r_offset, r_size) in ranges {
                 let Some(mem) = mems.get(&mem_handle) else { continue };
+                if !mem.host_visible { continue; }
                 let mem_size = mem.storage.len() as u64;
                 // VK_WHOLE_SIZE handling.
                 let r_end = if r_size == !0u64 { mem_size } else {
@@ -15588,6 +15668,7 @@ unsafe fn pull_mapped_ranges(
                 let Some(mem_handle) = buf.memory else { continue };
                 let Some(daemon_id) = buf.buffer_id else { continue };
                 let Some(mem) = mems.get(&mem_handle) else { continue };
+                if !mem.host_visible { continue; }
                 let HostMapping::Mapped(map_range) = &mem.mapping else { continue };
                 let b_start = buf.memory_offset;
                 let b_end = b_start.saturating_add(buf.size);
@@ -26115,5 +26196,199 @@ devices: Vec::new(),
             vkDestroyFence(dev, f2, std::ptr::null());
             vkDestroyDevice(dev, std::ptr::null());
         }
+    }
+
+    #[test]
+    fn full_graphics_memory_heaps_types_and_vram_unmappable_behavior() {
+        use aqueduct::Connection;
+        use aqueduct_gpu::{backends::{BackendId, GpuVendor}, ids::ResourceId, payloads::*};
+        use aqueduct_gpu_client::GpuClient;
+        use aqueduct_gpu_host::{Backend, Session};
+        use ash::vk;
+        use std::os::unix::net::UnixStream;
+        use std::sync::{Arc, Mutex};
+
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: true,
+            checked_graphics: true,
+            vertex_color: true,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: true,
+            ray_query: true,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: true,
+            gpu_queries: true,
+            draw_indirect_count: false,
+            msaa_4x: true,
+            timeline_semaphore: true,
+            shader_i64_f16: true,
+            shader_i8_i16_dot: true,
+            extended_cmds: true,
+            bc_formats: true,
+            multiview_subpass: true,
+            timeline: std::sync::atomic::AtomicU64::new(0),
+            devices: Vec::new(),
+        };
+
+        // 1) Physical device memory properties without needing a live daemon first.
+        let mut pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: GpuVendor::Amd,
+            backend_generation: 0x1201,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let mut mp = vk::PhysicalDeviceMemoryProperties::default();
+        unsafe { vkGetPhysicalDeviceMemoryProperties(&mut pd as *mut _ as VkPhysicalDevice, &mut mp) };
+        assert_eq!(mp.memory_heap_count, 2);
+        assert!(mp.memory_heaps[0].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL));
+        assert!(mp.memory_heaps[0].size >= 24 * 1024 * 1024 * 1024);
+        assert!(!mp.memory_heaps[1].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL));
+        assert_eq!(mp.memory_type_count, 3);
+        assert_eq!(
+            mp.memory_types[0].property_flags,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
+        );
+        assert_eq!(mp.memory_types[0].heap_index, 1);
+        assert_eq!(mp.memory_types[1].property_flags, vk::MemoryPropertyFlags::DEVICE_LOCAL);
+        assert_eq!(mp.memory_types[1].heap_index, 0);
+        assert_eq!(
+            mp.memory_types[2].property_flags,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL
+                | vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+        );
+        assert_eq!(mp.memory_types[2].heap_index, 0);
+
+        // Non-full_graphics stays 1 heap / 1 type for SW / Tier-2 compatibility.
+        inst.full_graphics = false;
+        let mut mp_sw = vk::PhysicalDeviceMemoryProperties::default();
+        unsafe { vkGetPhysicalDeviceMemoryProperties(&mut pd as *mut _ as VkPhysicalDevice, &mut mp_sw) };
+        assert_eq!(mp_sw.memory_heap_count, 1);
+        assert_eq!(mp_sw.memory_type_count, 1);
+        inst.full_graphics = true;
+
+        // 2) Live Session verifies MemoryUsage forwarding for Type 0/1/2 and VK_ERROR_MEMORY_MAP_FAILED on Type 1.
+        struct HeapMockBackend {
+            allocs: Mutex<Vec<(u64, u8)>>,
+            buf_usages: Mutex<Vec<(u64, u8)>>,
+        }
+        impl Backend for HeapMockBackend {
+            fn identity(&self) -> BackendId {
+                BackendId::new(GpuVendor::Amd, 0x1201)
+            }
+            fn caps(&self) -> u64 {
+                HandshakeResponse::CAPS_CHECKED_COMPUTE
+                    | HandshakeResponse::CAPS_CHECKED_GRAPHICS
+                    | HandshakeResponse::CAPS_FULL_GRAPHICS
+                    | HandshakeResponse::CAPS_GPU_QUERIES
+            }
+            fn max_frame_bytes(&self) -> u32 {
+                4 * 1024 * 1024
+            }
+            fn max_fences_inflight(&self) -> u32 {
+                8
+            }
+            fn allocate_memory(&self, size: u64, usage: u8) -> [u8; 32] {
+                self.allocs.lock().unwrap().push((size, usage));
+                [0x55; 32]
+            }
+            fn buffer_create_checked_with_usage(&self, _id: ResourceId, size: u64, usage: u8) -> Result<(), String> {
+                self.buf_usages.lock().unwrap().push((size, usage));
+                Ok(())
+            }
+            fn buffer_write_bytes(&self, _: ResourceId, _: u64, _: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+            fn submit_frame(&self, _: ResourceId, _: u64, _: &[u8]) -> bool {
+                true
+            }
+        }
+
+        let (app_sock, srv_sock) = UnixStream::pair().unwrap();
+        let backend = Arc::new(HeapMockBackend {
+            allocs: Mutex::new(Vec::new()),
+            buf_usages: Mutex::new(Vec::new()),
+        });
+        let backend_view = Arc::clone(&backend);
+        let srv = std::thread::spawn(move || {
+            Session::new(Connection::wrap(srv_sock).unwrap(), backend).run()
+        });
+
+        let mut client = GpuClient::new(Connection::wrap(app_sock).unwrap());
+        let _ = client.handshake(ClientKind::VulkanIcd).unwrap();
+        inst.client = Some(Mutex::new(client));
+
+        let mut dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(unsafe { vkCreateDevice(&mut pd as *mut _ as VkPhysicalDevice, std::ptr::null(), std::ptr::null(), &mut dev) }, VK_SUCCESS);
+
+        // Buffer memory requirements report all 3 bits (0b111) on CAPS_FULL_GRAPHICS.
+        let mut buf: u64 = 0;
+        let bci = vk::BufferCreateInfo::default().size(4096).usage(vk::BufferUsageFlags::STORAGE_BUFFER);
+        assert_eq!(unsafe { vkCreateBuffer(dev, (&bci as *const vk::BufferCreateInfo).cast(), std::ptr::null(), &mut buf) }, VK_SUCCESS);
+        let mut buf0: u64 = 0;
+        let bci0 = vk::BufferCreateInfo::default().size(2048).usage(vk::BufferUsageFlags::TRANSFER_SRC);
+        assert_eq!(unsafe { vkCreateBuffer(dev, (&bci0 as *const vk::BufferCreateInfo).cast(), std::ptr::null(), &mut buf0) }, VK_SUCCESS);
+        let mut reqs = vk::MemoryRequirements::default();
+        unsafe { vkGetBufferMemoryRequirements(dev, buf, &mut reqs) };
+        assert_eq!(reqs.memory_type_bits, 0b111);
+
+        // Type 0 (HOST_VISIBLE System/GTT) -> MemoryUsage::Staging, mappable.
+        let mut m0: u64 = 0;
+        let ai0 = vk::MemoryAllocateInfo::default().allocation_size(4096).memory_type_index(0);
+        assert_eq!(unsafe { vkAllocateMemory(dev, (&ai0 as *const vk::MemoryAllocateInfo).cast(), std::ptr::null(), &mut m0) }, VK_SUCCESS);
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(unsafe { vkMapMemory(dev, m0, 0, 4096, 0, &mut ptr) }, VK_SUCCESS);
+        assert!(!ptr.is_null());
+        unsafe { vkUnmapMemory(dev, m0) };
+        assert_eq!(unsafe { vkBindBufferMemory(dev, buf0, m0, 0) }, VK_SUCCESS);
+
+        // Type 1 (pure DEVICE_LOCAL VRAM) -> MemoryUsage::BufferBacking, unmappable (VK_ERROR_MEMORY_MAP_FAILED), bind succeeds.
+        let mut m1: u64 = 0;
+        let ai1 = vk::MemoryAllocateInfo::default().allocation_size(4096).memory_type_index(1);
+        assert_eq!(unsafe { vkAllocateMemory(dev, (&ai1 as *const vk::MemoryAllocateInfo).cast(), std::ptr::null(), &mut m1) }, VK_SUCCESS);
+        assert_eq!(unsafe { vkMapMemory(dev, m1, 0, 4096, 0, &mut ptr) }, VK_ERROR_MEMORY_MAP_FAILED);
+        assert_eq!(unsafe { vkBindBufferMemory(dev, buf, m1, 0) }, VK_SUCCESS);
+
+        // Type 2 (ReBAR VRAM) -> MemoryUsage::BufferBacking, mappable.
+        let mut m2: u64 = 0;
+        let ai2 = vk::MemoryAllocateInfo::default().allocation_size(8192).memory_type_index(2);
+        assert_eq!(unsafe { vkAllocateMemory(dev, (&ai2 as *const vk::MemoryAllocateInfo).cast(), std::ptr::null(), &mut m2) }, VK_SUCCESS);
+        assert_eq!(unsafe { vkMapMemory(dev, m2, 0, 8192, 0, &mut ptr) }, VK_SUCCESS);
+        unsafe { vkUnmapMemory(dev, m2) };
+
+        // Out-of-range memoryTypeIndex fails cleanly.
+        let mut m_bad: u64 = 0;
+        let ai_bad = vk::MemoryAllocateInfo::default().allocation_size(4096).memory_type_index(3);
+        assert_ne!(unsafe { vkAllocateMemory(dev, (&ai_bad as *const vk::MemoryAllocateInfo).cast(), std::ptr::null(), &mut m_bad) }, VK_SUCCESS);
+
+        unsafe {
+            vkDestroyBuffer(dev, buf, std::ptr::null());
+            vkDestroyBuffer(dev, buf0, std::ptr::null());
+            vkFreeMemory(dev, m0, std::ptr::null());
+            vkFreeMemory(dev, m1, std::ptr::null());
+            vkFreeMemory(dev, m2, std::ptr::null());
+            vkDestroyDevice(dev, std::ptr::null());
+        }
+        inst.client.take();
+        srv.join().unwrap().unwrap();
+
+        assert_eq!(
+            *backend_view.allocs.lock().unwrap(),
+            vec![
+                (4096, MemoryUsage::Staging as u8),
+                (4096, MemoryUsage::BufferBacking as u8),
+                (8192, MemoryUsage::BufferBacking as u8),
+            ]
+        );
+        assert_eq!(
+            *backend_view.buf_usages.lock().unwrap(),
+            vec![
+                (2048, MemoryUsage::Staging as u8),
+                (4096, MemoryUsage::BufferBacking as u8),
+            ]
+        );
     }
 }

@@ -148,6 +148,18 @@ pub trait Backend: Send + Sync {
         Ok(())
     }
 
+    /// Allocate storage with the backing memory region's `MemoryUsage` hint
+    /// (`MemoryUsage::Staging` = host-visible System/GTT; `BufferBacking` /
+    /// `ImageBacking` / `Scanout` = device-local VRAM).
+    fn buffer_create_checked_with_usage(
+        &self,
+        id: ResourceId,
+        size: u64,
+        _memory_usage: u8,
+    ) -> Result<(), String> {
+        self.buffer_create_checked(id, size)
+    }
+
     /// Notify the backend a buffer was destroyed. Default no-op.
     fn buffer_destroyed(&self, _buffer_id: ResourceId) {}
 

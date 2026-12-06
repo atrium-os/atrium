@@ -48,3 +48,7 @@ path = "examples/headless_triangle.rs"
 [[example]]
 name = "loader_rdna4_vulkan13_rt_gate"
 path = "examples/loader_rdna4_vulkan13_rt_gate.rs"
+
+[[example]]
+name = "rdna4_perf_parity_bench"
+path = "examples/rdna4_perf_parity_bench.rs"

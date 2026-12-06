@@ -414,7 +414,9 @@ impl Session {
                     .context("buffer exceeds backing memory")?;
                 ensure!(!self.table.image_in_region(req.backing_region) && !self.table.buffer_overlaps(req.backing_region, req.region_offset, end),
                     "native worker cannot alias Vulkan memory");
-                self.backend.buffer_create_checked(req.buffer_id, req.size).map_err(anyhow::Error::msg)?;
+                self.backend
+                    .buffer_create_checked_with_usage(req.buffer_id, req.size, memory.usage)
+                    .map_err(anyhow::Error::msg)?;
                 self.table.insert_buffer(req.buffer_id, BufferRecord {
                     backing_region: req.backing_region, region_offset: req.region_offset, size: req.size,
                 });
@@ -1794,6 +1796,7 @@ mod tests {
     #[derive(Default)]
     struct FullGfxMockState {
         destroyed_views: std::sync::Mutex<Vec<ResourceId>>,
+        buffer_usages: std::sync::Mutex<Vec<(ResourceId, u64, u8)>>,
     }
 
     struct FullGfxMockBackend {
@@ -1826,6 +1829,15 @@ mod tests {
         }
         fn image_view_destroyed(&self, view_id: ResourceId) {
             self.state.destroyed_views.lock().unwrap().push(view_id);
+        }
+        fn buffer_create_checked_with_usage(
+            &self,
+            id: ResourceId,
+            size: u64,
+            memory_usage: u8,
+        ) -> Result<(), String> {
+            self.state.buffer_usages.lock().unwrap().push((id, size, memory_usage));
+            Ok(())
         }
         fn submit_frame(&self, _fence_id: ResourceId, _timeline: u64, _frame_buf: &[u8]) -> bool {
             true
@@ -2186,5 +2198,108 @@ mod tests {
             )
             .is_ok());
         }
+    }
+
+    #[test]
+    fn checked_buffer_create_forwards_backing_memory_usage_hint() {
+        let state = Arc::new(FullGfxMockState::default());
+        let backend = Arc::new(FullGfxMockBackend {
+            state: Arc::clone(&state),
+        });
+        let (app, worker) = UnixStream::pair().unwrap();
+        let s = Session::new(Connection::wrap(worker).unwrap(), backend);
+        let join = thread::spawn(move || s.run());
+
+        let mut conn = Connection::wrap(app).unwrap();
+        conn.send_message(
+            CLASS_GPU,
+            OP_GPU_HANDSHAKE,
+            flag::RESPONSE_EXPECTED,
+            &postcard::to_stdvec(&HandshakePayload {
+                protocol_version: 1,
+                client_kind: ClientKind::VulkanIcd,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let _ = conn.recv_message().unwrap();
+
+        let id = |n: u32| ResourceId::new(aqueduct_gpu::ids::IdNamespace::IcdRuntime, n);
+
+        // Staging memory region -> Staging buffer hint.
+        let mem_gtt = id(10);
+        let buf_gtt = id(11);
+        conn.send_message(
+            CLASS_GPU,
+            OP_GPU_MEMORY_CREATE,
+            flag::RESPONSE_EXPECTED,
+            &postcard::to_stdvec(&MemoryCreatePayload {
+                region_id: mem_gtt,
+                size: 4096,
+                usage: MemoryUsage::Staging,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let _ = conn.recv_message().unwrap();
+        conn.send_message(
+            CLASS_GPU,
+            OP_GPU_BUFFER_CREATE,
+            flag::RESPONSE_EXPECTED,
+            &postcard::to_stdvec(&BufferCreatePayload {
+                buffer_id: buf_gtt,
+                backing_region: mem_gtt,
+                region_offset: 0,
+                size: 1024,
+                usage: 1,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let _ = conn.recv_message().unwrap();
+
+        // BufferBacking memory region -> VRAM BufferBacking hint.
+        let mem_vram = id(12);
+        let buf_vram = id(13);
+        conn.send_message(
+            CLASS_GPU,
+            OP_GPU_MEMORY_CREATE,
+            flag::RESPONSE_EXPECTED,
+            &postcard::to_stdvec(&MemoryCreatePayload {
+                region_id: mem_vram,
+                size: 4096,
+                usage: MemoryUsage::BufferBacking,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let _ = conn.recv_message().unwrap();
+        conn.send_message(
+            CLASS_GPU,
+            OP_GPU_BUFFER_CREATE,
+            flag::RESPONSE_EXPECTED,
+            &postcard::to_stdvec(&BufferCreatePayload {
+                buffer_id: buf_vram,
+                backing_region: mem_vram,
+                region_offset: 0,
+                size: 2048,
+                usage: 0x80,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let _ = conn.recv_message().unwrap();
+
+        drop(conn);
+        join.join().unwrap().unwrap();
+
+        let seen = state.buffer_usages.lock().unwrap();
+        assert_eq!(
+            *seen,
+            vec![
+                (buf_gtt, 1024, MemoryUsage::Staging as u8),
+                (buf_vram, 2048, MemoryUsage::BufferBacking as u8),
+            ]
+        );
     }
 }
