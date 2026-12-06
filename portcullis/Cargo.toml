@@ -23,6 +23,7 @@ members = [
     "ostiarius",
     "opifex",
     "opifex-catalog",
+    "fabrica",
 ]
 
 [workspace.package]

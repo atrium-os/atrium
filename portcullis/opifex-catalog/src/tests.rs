@@ -51,7 +51,7 @@ fn release(_w: &World, id: &str, version: &str, signer: &Keys) -> Entry {
         id: id.into(), version: version.into(), arch: "aarch64".into(), kind: "app".into(),
         signer: key_id(&signer.pk).unwrap(), manifest, sig, archive_sha256: "cd".repeat(32), archive_size: 10,
         urls: vec![format!("https://example.org/{id}-{version}.insula")], publisher: String::new(),
-        cas_index_sha256: String::new(), cas_index_size: 0, cas_urls: Vec::new() }) }
+        cas_index_sha256: String::new(), cas_index_size: 0, cas_urls: Vec::new(), source: None }) }
 }
 
 fn fetcher(dir: PathBuf) -> impl Fn(&str) -> Result<Vec<u8>, String> {
@@ -896,4 +896,518 @@ fn os_catalog_merkle_log_append_sync_and_refusals() {
         .append(&[os_entry(entry, NOW).unwrap()])
         .unwrap_err()
         .contains("third-party"));
+}
+
+fn sample_source() -> SourceProvenance {
+    SourceProvenance {
+        url: "https://github.com/atrium-os/atrium.git".into(),
+        commit: "a1".repeat(20),
+        lock_sha256: "b2".repeat(32),
+        toolchains: vec!["rust@1.91.0".into(), "c-dev@2026.11".into()],
+        build_kind: "cargo".into(),
+        subdir: "portcullis/opifex".into(),
+        vendor_url: "https://releases.atrium-os.example/vendor/opifex-1.0.tar.gz".into(),
+        vendor_sha256: "c3".repeat(32),
+        source_date_epoch: NOW,
+    }
+}
+
+#[test]
+fn source_provenance_valid_canonical_digest_and_defaults() {
+    let full = sample_source();
+    full.validate().unwrap();
+
+    let canonical = full.canonical_toml().unwrap();
+    let reparsed = SourceProvenance::parse(&canonical).unwrap();
+    assert_eq!(reparsed, full);
+    assert_eq!(reparsed.canonical_toml().unwrap(), canonical);
+
+    let digest = full.digest_hex().unwrap();
+    assert_eq!(digest.len(), 64);
+    assert!(digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    assert_eq!(digest, hex(&Sha256::digest(canonical.as_bytes())));
+
+    // Any change alters the canonical digest.
+    let mut mutated = full.clone();
+    mutated.commit = "a2".repeat(20);
+    assert_ne!(mutated.digest_hex().unwrap(), digest);
+
+    // All allowlisted build kinds pass.
+    for kind in ["cargo", "cmake", "meson"] {
+        let mut s = full.clone();
+        s.build_kind = kind.into();
+        s.validate().unwrap();
+    }
+
+    // Minimal TOML omits optional fields and defaults build_kind = "cargo".
+    let minimal_toml = format!(
+        "url = \"https://github.com/atrium-os/atrium.git\"\n\
+         commit = \"{}\"\n\
+         lock_sha256 = \"{}\"\n\
+         toolchains = [\"rust@1.91.0\"]\n",
+        "12".repeat(20),
+        "34".repeat(32),
+    );
+    let parsed_min = SourceProvenance::parse(&minimal_toml).unwrap();
+    assert_eq!(parsed_min.build_kind, "cargo");
+    assert!(parsed_min.subdir.is_empty());
+    assert!(parsed_min.vendor_url.is_empty());
+    assert!(parsed_min.vendor_sha256.is_empty());
+    assert_eq!(parsed_min.source_date_epoch, 0);
+
+    // Explicit default values produce the exact same canonical TOML and digest.
+    let explicit_default_toml = format!(
+        "{minimal_toml}build_kind = \"cargo\"\nsubdir = \"\"\nvendor_url = \"\"\nvendor_sha256 = \"\"\nsource_date_epoch = 0\n"
+    );
+    let parsed_explicit = SourceProvenance::parse(&explicit_default_toml).unwrap();
+    assert_eq!(parsed_min, parsed_explicit);
+    assert_eq!(
+        parsed_min.canonical_toml().unwrap(),
+        parsed_explicit.canonical_toml().unwrap()
+    );
+    assert_eq!(
+        parsed_min.digest_hex().unwrap(),
+        parsed_explicit.digest_hex().unwrap()
+    );
+    let canon_min = parsed_min.canonical_toml().unwrap();
+    assert!(!canon_min.contains("subdir"));
+    assert!(!canon_min.contains("vendor_url"));
+    assert!(!canon_min.contains("vendor_sha256"));
+    assert!(!canon_min.contains("source_date_epoch"));
+
+    // Boundary-valid URLs, lengths, toolchains, and timestamp.
+    for ok_url in [
+        "https://github.com:443/atrium-os/atrium.git",
+        "https://127.0.0.1:8443/repo.git",
+        "https://[::1]:8443/repo.git",
+        "https://example.org/@team/app.git",
+        "https://example.org/releases/v1.0..v2.0.tar.gz",
+        "https://example.org/repo.git?ref=main",
+    ] {
+        let mut s = parsed_min.clone();
+        s.url = ok_url.into();
+        s.validate().unwrap();
+    }
+    let mut exact_bounds = parsed_min.clone();
+    let prefix = "https://example.org/";
+    exact_bounds.url = format!("{prefix}{}", "a".repeat(source::MAX_URL_LEN - prefix.len()));
+    assert_eq!(exact_bounds.url.len(), source::MAX_URL_LEN);
+    exact_bounds.subdir = "a".repeat(source::MAX_SUBDIR_LEN);
+    exact_bounds.toolchains = (0..source::MAX_TOOLCHAINS)
+        .map(|i| format!("tool{i}@1.{i}.0"))
+        .collect();
+    exact_bounds.source_date_epoch = source::MAX_SOURCE_DATE_EPOCH;
+    exact_bounds.validate().unwrap();
+    assert_eq!(
+        SourceProvenance::parse(&exact_bounds.canonical_toml().unwrap()).unwrap(),
+        exact_bounds
+    );
+}
+
+#[test]
+fn source_provenance_release_merkle_roundtrip_and_backward_compat() {
+    let w = world("source-sync");
+    let cat = w.dir.join("cat");
+    let log = Log::open(&cat);
+
+    // 1. Legacy release without `source` serializes without a [release.source] table and parses cleanly.
+    let legacy = release(&w, "org.atrium.legacy", "1.0.0", &w.plat);
+    let legacy_bytes = legacy.bytes();
+    let legacy_text = std::str::from_utf8(&legacy_bytes).unwrap();
+    assert!(!legacy_text.contains("[release.source]"));
+    let legacy_parsed = Entry::parse(&legacy_bytes).unwrap();
+    assert_eq!(legacy_parsed.release.as_ref().unwrap().source, None);
+
+    // 2. Build a signed package folder on disk and create an entry with release_entry_with_source().
+    let pkg = w.dir.join("pkg-src");
+    fs::create_dir_all(&pkg).unwrap();
+    let manifest = app_manifest("org.atrium.repro", "2.0.0");
+    let sig = b64(&portcullis_sig::sign(manifest.as_bytes(), &w.plat.sk).unwrap());
+    fs::write(pkg.join("atrium.toml"), &manifest).unwrap();
+    fs::write(pkg.join("atrium.toml.sig"), &sig).unwrap();
+
+    let src = sample_source();
+    let with_src = release_entry_with_source(
+        &pkg,
+        "aarch64",
+        &"cd".repeat(32),
+        1024,
+        vec!["https://example.org/org.atrium.repro-2.0.0.insula".into()],
+        &w.plat.pk,
+        NOW,
+        src.clone(),
+    )
+    .unwrap();
+    assert_eq!(with_src.release.as_ref().unwrap().source.as_ref(), Some(&src));
+
+    // Existing release_entry() signature still works with source == None.
+    let plain = release_entry(
+        &pkg,
+        "aarch64",
+        &"cd".repeat(32),
+        1024,
+        vec!["https://example.org/org.atrium.repro-2.0.0.insula".into()],
+        &w.plat.pk,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(plain.release.as_ref().unwrap().source, None);
+
+    // Entry::with_source and Release::with_source reject invalid provenance and non-release entries.
+    let mut bad_src = src.clone();
+    bad_src.url = "http://insecure.example.org/repo.git".into();
+    assert!(plain.clone().with_source(bad_src.clone()).unwrap_err().contains("https://"));
+    assert!(plain.release.clone().unwrap().with_source(bad_src.clone()).unwrap_err().contains("https://"));
+    assert!(release_entry_with_source(
+        &pkg,
+        "aarch64",
+        &"cd".repeat(32),
+        1024,
+        vec!["https://example.org/org.atrium.repro-2.0.0.insula".into()],
+        &w.plat.pk,
+        NOW,
+        bad_src,
+    )
+    .unwrap_err()
+    .contains("https://"));
+    let y = yank_entry("org.atrium.legacy", "1.0.0", "test", &w.plat.sk, &w.plat.pk, NOW).unwrap();
+    assert!(y.with_source(src.clone()).unwrap_err().contains("release entry"));
+
+    // 3. Append both legacy and provenance-bearing releases into the Merkle log and sync a Client.
+    log.append(&[legacy, with_src]).unwrap();
+    log.sign_head(&w.cat.sk, NOW, 14).unwrap();
+
+    let c = client(&w);
+    let synced = c.update(&fetcher(cat.clone()), NOW).unwrap();
+    assert_eq!(synced.size, 2);
+    assert_eq!(synced.latest("org.atrium.legacy", "aarch64").unwrap().source, None);
+    assert_eq!(
+        synced.latest("org.atrium.repro", "aarch64").unwrap().source.as_ref(),
+        Some(&src)
+    );
+
+    // Reloaded local catalog.toml and Log::replay() preserve exact provenance.
+    let reloaded = c.local().unwrap();
+    assert_eq!(reloaded, synced);
+    let replayed = log.replay().unwrap();
+    assert_eq!(
+        replayed.latest("org.atrium.repro", "aarch64").unwrap().source.as_ref(),
+        Some(&src)
+    );
+
+    // Local TOML serialization succeeds even when releases with [release.source], publishers, and revoked coexist.
+    let mut full_local = synced.clone();
+    full_local.revoked.push(("org.atrium.old".into(), "0.1".into(), "aarch64".into()));
+    let encoded_local = toml::to_string(&full_local).unwrap();
+    let decoded_local: Local = toml::from_str(&encoded_local).unwrap();
+    assert_eq!(decoded_local, full_local);
+}
+
+#[test]
+fn source_provenance_refuses_adversarial_urls() {
+    let base = sample_source();
+    let bad_urls: &[(&str, &str)] = &[
+        ("", "must not be empty"),
+        ("http://github.com/atrium-os/atrium.git", "https://"),
+        ("file:///etc/passwd", "https://"),
+        ("git://github.com/atrium-os/atrium.git", "https://"),
+        ("ssh://git@github.com/atrium-os/atrium.git", "https://"),
+        ("HTTPS://github.com/atrium-os/atrium.git", "https://"),
+        ("--upload-pack=sh", "https://"),
+        ("https://user:pass@github.com/atrium-os/atrium.git", "userinfo"),
+        ("https://user@github.com/atrium-os/atrium.git", "userinfo"),
+        ("https://github.com/atrium-os/my repo.git", "printable ASCII"),
+        ("https://github.com/atrium-os/repo\t.git", "printable ASCII"),
+        ("https://github.com/atrium-os/repo\n", "printable ASCII"),
+        ("https://github.com/atrium-os/repo\0", "printable ASCII"),
+        ("https://github.com/atrium-os/repo\x7f", "printable ASCII"),
+        ("https://github.com/atrium-os/répô.git", "printable ASCII"),
+        ("https://github.com/atrium-os\\repo.git", "backslash"),
+        ("https://github.com/atrium-os/repo.git#frag", "fragment"),
+        ("https://github.com/atrium-os/repo\"evil", "forbidden URI character"),
+        ("https://github.com/atrium-os/repo|cmd", "forbidden URI character"),
+        ("https://github.com/atrium-os/repo`id`", "forbidden URI character"),
+        ("https://github.com/atrium-os/repo<x>", "forbidden URI character"),
+        ("https://", "missing host"),
+        ("https:///atrium-os/repo.git", "missing host"),
+        ("https://?x=1", "missing host"),
+        ("https://:443/atrium-os/repo.git", "host"),
+        ("https://github.com:/repo.git", "port"),
+        ("https://github.com:0/repo.git", "port"),
+        ("https://github.com:70000/repo.git", "port"),
+        ("https://github.com:abc/repo.git", "port"),
+        ("https://-evil.example.org/repo.git", "host"),
+        ("https://evil..example.org/repo.git", "host"),
+        ("https://127.0.0.999/repo.git", "IPv4"),
+        ("https://0177.0.0.1/repo.git", "IPv4"),
+        ("https://[::1/repo.git", "IPv6"),
+        ("https://[:::]/repo.git", "IPv6"),
+        ("https://[::1]junk/repo.git", "IPv6"),
+        ("https://github.com/atrium-os/../evil.git", "'.' or '..'"),
+        ("https://github.com/..", "'.' or '..'"),
+        ("https://github.com/atrium-os/./repo.git", "'.' or '..'"),
+        ("https://github.com/atrium-os/%2e%2e/evil.git", "'.' or '..'"),
+        ("https://github.com/atrium-os/.%2E/evil.git", "'.' or '..'"),
+        ("https://github.com/atrium-os/%2e/repo.git", "'.' or '..'"),
+        ("https://github.com/atrium-os/a%2fb", "path separator"),
+        ("https://github.com/atrium-os/a%5cb", "path separator"),
+        ("https://github.com/atrium-os/a%00b", "control character"),
+        ("https://github.com/atrium-os/a%0ab", "control character"),
+        ("https://github.com/atrium-os/a%2", "percent-encoding"),
+        ("https://github.com/atrium-os/a%zz", "percent-encoding"),
+        ("https://github.com/atrium-os/repo.git?x=%0d%0a", "control character"),
+        ("https://github.com/atrium-os//repo.git", "'//'"),
+    ];
+
+    for (bad, expected) in bad_urls {
+        let mut s = base.clone();
+        s.url = (*bad).into();
+        let err = s.validate().unwrap_err();
+        assert!(err.contains(expected), "url {bad:?}: got {err:?}, expected {expected:?}");
+
+        // vendor_url must enforce identical URL rules.
+        let mut v = base.clone();
+        v.vendor_url = (*bad).into();
+        let verr = v.validate().unwrap_err();
+        if bad.is_empty() {
+            assert!(verr.contains("requires paired vendor_url"), "empty vendor_url: got {verr:?}");
+        } else {
+            assert!(verr.contains(expected), "vendor_url {bad:?}: got {verr:?}, expected {expected:?}");
+        }
+    }
+
+    // Over 512 bytes.
+    let mut long_url = base.clone();
+    let prefix = "https://example.org/";
+    long_url.url = format!("{prefix}{}", "a".repeat(source::MAX_URL_LEN - prefix.len() + 1));
+    assert!(long_url.validate().unwrap_err().contains("maximum length"));
+}
+
+#[test]
+fn source_provenance_refuses_adversarial_hashes_toolchains_subdir_and_fields() {
+    let base = sample_source();
+
+    // Commit hash checks: uppercase, 39 chars, 41 chars, non-hex.
+    for bad_commit in [
+        "A1".repeat(20),
+        "a".repeat(39),
+        "a".repeat(41),
+        format!("{}g", "a".repeat(39)),
+        String::new(),
+    ] {
+        let mut s = base.clone();
+        s.commit = bad_commit.clone();
+        let err = s.validate().unwrap_err();
+        assert!(err.contains("40 lowercase hex"), "commit {bad_commit:?}: {err}");
+    }
+
+    // lock_sha256 checks: uppercase, 63 chars, 65 chars, sha256: prefix.
+    for bad_lock in [
+        "B2".repeat(32),
+        "b".repeat(63),
+        "b".repeat(65),
+        format!("sha256:{}", "b".repeat(64)),
+        String::new(),
+    ] {
+        let mut s = base.clone();
+        s.lock_sha256 = bad_lock.clone();
+        let err = s.validate().unwrap_err();
+        assert!(err.contains("64 lowercase hex"), "lock {bad_lock:?}: {err}");
+    }
+
+    // Toolchains: empty, >8, exact duplicate, duplicate layer name, invalid token syntax.
+    let mut empty_tc = base.clone();
+    empty_tc.toolchains = vec![];
+    assert!(empty_tc.validate().unwrap_err().contains("at least one"));
+
+    let mut too_many_tc = base.clone();
+    too_many_tc.toolchains = (0..=source::MAX_TOOLCHAINS)
+        .map(|i| format!("tool{i}@1.0"))
+        .collect();
+    assert!(too_many_tc.validate().unwrap_err().contains("at most 8"));
+
+    let mut dup_tc = base.clone();
+    dup_tc.toolchains = vec!["rust@1.91.0".into(), "rust@1.91.0".into()];
+    assert!(dup_tc.validate().unwrap_err().contains("duplicate"));
+
+    let mut dup_name_tc = base.clone();
+    dup_name_tc.toolchains = vec!["rust@1.91.0".into(), "rust@1.92.0".into()];
+    assert!(dup_name_tc.validate().unwrap_err().contains("duplicate"));
+
+    for bad_tc in [
+        "rust",
+        "@1.0",
+        "rust@",
+        "Rust@1.0",
+        "-rust@1.0",
+        "rust@-1.0",
+        "../rust@1.0",
+        "rust@../1.0",
+        "rust@1/2",
+        "rust@1 0",
+        "rust@1.0@2.0",
+    ] {
+        let mut s = base.clone();
+        s.toolchains = vec![bad_tc.into()];
+        let err = s.validate().unwrap_err();
+        assert!(err.contains("invalid layer reference"), "tc {bad_tc:?}: {err}");
+    }
+
+    let mut huge_tc = base.clone();
+    huge_tc.toolchains = vec![format!("rust@{}", "1".repeat(source::MAX_TOOLCHAIN_LEN))];
+    assert!(huge_tc.validate().unwrap_err().contains("entry length"));
+
+    // build_kind allowlist.
+    for bad_kind in ["", "make", "CARGO", "sh", "bazel"] {
+        let mut s = base.clone();
+        s.build_kind = bad_kind.into();
+        assert!(s.validate().unwrap_err().contains("not allowed"), "kind {bad_kind:?}");
+    }
+
+    // subdir traversal & injection checks.
+    for (bad_sub, expected) in [
+        ("/abs/path", "relative"),
+        ("..", "'.', '..'"),
+        ("../escape", "'.', '..'"),
+        ("a/../b", "'.', '..'"),
+        ("a/..", "'.', '..'"),
+        (".", "'.', '..'"),
+        ("./a", "'.', '..'"),
+        ("a/./b", "'.', '..'"),
+        ("a//b", "'//'"),
+        ("a/b/", "end with '/'"),
+        ("a\\b", "backslash"),
+        ("a\0b", "control"),
+        ("a\nb", "control"),
+        ("a b", "safe ASCII"),
+        ("a;rm", "safe ASCII"),
+        ("C:foo", "safe ASCII"),
+        ("--flag", "start with '-'"),
+    ] {
+        let mut s = base.clone();
+        s.subdir = bad_sub.into();
+        let err = s.validate().unwrap_err();
+        assert!(err.contains(expected), "subdir {bad_sub:?}: got {err:?}, expected {expected:?}");
+    }
+    let mut long_sub = base.clone();
+    long_sub.subdir = "a".repeat(source::MAX_SUBDIR_LEN + 1);
+    assert!(long_sub.validate().unwrap_err().contains("maximum length"));
+
+    // vendor_url and vendor_sha256 must be paired.
+    let mut url_only = base.clone();
+    url_only.vendor_sha256.clear();
+    assert!(url_only.validate().unwrap_err().contains("requires paired vendor_sha256"));
+
+    let mut sha_only = base.clone();
+    sha_only.vendor_url.clear();
+    assert!(sha_only.validate().unwrap_err().contains("requires paired vendor_url"));
+
+    let mut bad_vendor_sha = base.clone();
+    bad_vendor_sha.vendor_sha256 = "C3".repeat(32);
+    assert!(bad_vendor_sha.validate().unwrap_err().contains("64 lowercase hex"));
+
+    // source_date_epoch upper bound & negative TOML value.
+    let mut future = base.clone();
+    future.source_date_epoch = source::MAX_SOURCE_DATE_EPOCH + 1;
+    assert!(future.validate().unwrap_err().contains("exceeds maximum allowed timestamp"));
+
+    let mut max_u64 = base.clone();
+    max_u64.source_date_epoch = u64::MAX;
+    assert!(max_u64.validate().unwrap_err().contains("exceeds maximum allowed timestamp"));
+    assert!(max_u64.canonical_toml().unwrap_err().contains("exceeds maximum allowed timestamp"));
+
+    let neg_epoch_toml = format!(
+        "url = \"https://github.com/atrium-os/atrium.git\"\n\
+         commit = \"{}\"\n\
+         lock_sha256 = \"{}\"\n\
+         toolchains = [\"rust@1.91.0\"]\n\
+         source_date_epoch = -1\n",
+        "12".repeat(20),
+        "34".repeat(32),
+    );
+    assert!(SourceProvenance::parse(&neg_epoch_toml).is_err());
+
+    // Unknown TOML field refused by #[serde(deny_unknown_fields)].
+    let unknown_field_toml = format!(
+        "url = \"https://github.com/atrium-os/atrium.git\"\n\
+         commit = \"{}\"\n\
+         lock_sha256 = \"{}\"\n\
+         toolchains = [\"rust@1.91.0\"]\n\
+         extra_injection = \"evil\"\n",
+        "12".repeat(20),
+        "34".repeat(32),
+    );
+    assert!(SourceProvenance::parse(&unknown_field_toml).unwrap_err().contains("unknown field"));
+
+    // Oversized standalone TOML rejected before parsing.
+    let oversized = " ".repeat(source::MAX_PROVENANCE_TOML_BYTES + 1);
+    assert!(SourceProvenance::parse(&oversized).unwrap_err().contains("exceeds maximum size"));
+}
+
+#[test]
+fn source_provenance_fails_closed_in_entry_parse_log_append_and_client_update() {
+    let w = world("source-failclosed");
+    let cat = w.dir.join("cat");
+    let log = Log::open(&cat);
+    let root = log.root().unwrap();
+    let scope = Scope {
+        root: &root,
+        publishers: &[],
+        third_party: false,
+    };
+
+    // 1. check_release and Log::append refuse an in-memory Release with malformed source.
+    let mut bad_entry = release(&w, "org.atrium.badsrc", "1.0.0", &w.plat);
+    let mut bad_src = sample_source();
+    bad_src.vendor_sha256.clear();
+    bad_entry.release.as_mut().unwrap().source = Some(bad_src);
+    assert!(
+        check_release(bad_entry.release.as_ref().unwrap(), &scope)
+            .unwrap_err()
+            .contains("requires paired vendor_sha256")
+    );
+    assert!(
+        log.append(&[bad_entry.clone()])
+            .unwrap_err()
+            .contains("requires paired vendor_sha256")
+    );
+    assert!(log.entries().unwrap().is_empty());
+
+    // 2. Entry::parse rejects raw TOML with malformed [release.source] or unknown fields.
+    let bad_bytes = bad_entry.bytes();
+    assert!(Entry::parse(&bad_bytes).unwrap_err().contains("requires paired vendor_sha256"));
+
+    let valid_entry = release(&w, "org.atrium.good", "1.0.0", &w.plat)
+        .with_source(sample_source())
+        .unwrap();
+    let valid_toml = String::from_utf8(valid_entry.bytes()).unwrap();
+    let with_unknown_field = format!("{valid_toml}sneaky = true\n");
+    assert!(Entry::parse(with_unknown_field.as_bytes()).unwrap_err().contains("unknown field"));
+
+    // 3. Client::update fails closed if a catalog bundle carries a malformed [release.source],
+    //    even when signed by the catalog key!
+    fs::create_dir_all(cat.join(ENTRIES)).unwrap();
+    fs::write(cat.join("entries/000000.p1"), encode_bundle(&[bad_bytes])).unwrap();
+    log.sign_head(&w.cat.sk, NOW, 14).unwrap();
+    let c = client(&w);
+    assert!(
+        c.update(&fetcher(cat.clone()), NOW)
+            .unwrap_err()
+            .contains("requires paired vendor_sha256")
+    );
+    assert_eq!(c.local().unwrap().size, 0);
+
+    // 4. Client::local fails closed if cached catalog.toml is tampered to contain invalid source.
+    fs::remove_file(cat.join("entries/000000.p1")).unwrap();
+    log.append(&[valid_entry]).unwrap();
+    log.sign_head(&w.cat.sk, NOW, 14).unwrap();
+    let synced = c.update(&fetcher(cat), NOW).unwrap();
+    assert_eq!(synced.size, 1);
+
+    let local_path = c.dir.join(LOCAL);
+    let local_text = fs::read_to_string(&local_path).unwrap();
+    let tampered_local = local_text.replace("https://github.com/", "http://github.com/");
+    assert_ne!(tampered_local, local_text);
+    fs::write(&local_path, tampered_local).unwrap();
+    assert!(c.local().unwrap_err().contains("https://"));
 }

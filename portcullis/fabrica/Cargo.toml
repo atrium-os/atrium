@@ -1,0 +1,31 @@
+[package]
+name         = "fabrica"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Fabrica — Atrium's hermetic, air-gapped, reproducible source-build and
+# catalog-rebuild engine (docs/spec/fabrica.md, docs/spec/opifex.md §10.5).
+# "Fabrica builds the bundle; Opifex verifies and installs it."
+
+[lib]
+name = "fabrica"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fabrica"
+path = "src/main.rs"
+
+[dependencies]
+opifex           = { path = "../opifex" }
+opifex-catalog   = { path = "../opifex-catalog" }
+portcullis-toml  = { path = "../portcullis-toml" }
+portcullis-sig   = { path = "../portcullis-sig" }
+portcullis-trust = { path = "../portcullis-trust" }
+serde            = { version = "1", features = ["derive"] }
+toml             = "0.8"
+sha2             = "0.10"
+libc             = "0.2"
+base64           = "0.22"
+flate2           = { version = "1", default-features = false, features = ["rust_backend"] }
+tempfile         = "3"

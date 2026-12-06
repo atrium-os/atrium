@@ -28,6 +28,7 @@ Canonical vocabulary for the Atrium platform. Every component in this table has 
 | **Clipboard** | **Tabula** | wax tablet | clipboard service; entries are CAS blobs, multi-format |
 | **Notifications** | **Praeco** | town crier / herald | toast notifications + history |
 | **Package manager** | **Opifex** | craftsman / maker | fetch + verify + install + rollback of jail trees |
+| **Source-build & recipe orchestrator** *(proposed 2026-12-06)* | **Fabrica** | Roman workshop / manufactory | unified Rust source-build and catalog-rebuild tool (`portcullis/fabrica`, CLI `fabrica`, no daemon): air-gapped 4-phase builds from declarative `recipe.toml` or signed `Release.source` provenance (`opifex source <id>`), always emitting unsigned `.insula` bundles for offline signing or verified local rebuilds. *Fabrica builds the bundle; Opifex verifies and installs it.* See `docs/spec/fabrica.md` |
 | **OS installer** | **Conditor** | founder / builder of a house or city | live-media-only OS installer: privileged host daemon `conditord` (never enabled on installed OS), jailed Pergola GUI `atrium-install`, and serial/console fallback `atrium-install-tui`, plus first-boot OOBE handoff (`atrium-oobe` / `ostiarius` + `arcad`). *Conditor founds the machine; Opifex tends its packages.* See `docs/spec/conditor.md` |
 | **Settings** | **Curia** | senate house | system + per-app settings store |
 | **File manager** | **Scrinium** | document chest | jailed file picker + browser |
@@ -108,6 +109,7 @@ These are tagged in the system-services table above; the Latin name signals thei
 | `_atrium` | core platform services (display server, Portcullis, Castellum, etc.) |
 | `_tessera` | tessera-fs daemon if FUSE-shaped |
 | `_installer` | jailed installer UI clients (`atrium-install`, `atrium-install-tui`) on live media |
+| `_fabrica` | unprivileged build UID inside disposable air-gapped Fabrica build jails |
 | jail UIDs | per-jail isolation; assigned by Portcullis from a configurable range |
 
 Root is needed only for initial hardware bring-up; services drop to `_atrium` at the earliest opportunity.

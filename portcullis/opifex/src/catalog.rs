@@ -6,7 +6,7 @@
 //! opifex catalog root-new <cat> --name <n> --root <key> --root <key> --root <key> [--threshold 2]
 //!                            --catalog <key> [--platform <key>] [--boot <key>] [--years 5] [--next yes [--retire-at <entry>]]
 //! opifex catalog root-sign <cat> --key <root key> [--pub <root.pub.pem>]
-//! opifex catalog add <cat> <pkg-dir> --arch <a> --archive <file> --url <https://…> [--url …]
+//! opifex catalog add <cat> <pkg-dir> --arch <a> --archive <file> --url <https://…> [--url …] [--source <provenance.toml>]
 //! opifex catalog klp-add <cat> --id <id> --arch <aarch64|amd64> (--ko <patch.klp.ko> --sig <patch.sig> [--archive <out.insula>] | --archive <file.insula>) --url <https://…> [--url …]
 //! opifex catalog yank <cat> <id> <version> --reason <text> --key <pem> [--pub <pem>]
 //! ```
@@ -142,8 +142,49 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
                 None => publishers.iter().find(|p| signs(&p.key)).map(|p| (p.key.clone(), p.id.clone()))
                     .ok_or("atrium.toml is not signed by a publishing key in root.toml or a publisher's current key")?,
             };
-            let mut e = oc::release_entry(Path::new(pkg), &one("arch")?, &sha, bytes.len() as u64,
-                                          flags.get("url").cloned().unwrap_or_default(), &pem, now())?;
+            let source = match flags.get("source") {
+                None => None,
+                Some(vals) if vals.len() > 1 => {
+                    return Err("catalog add: --source may be specified at most once".into());
+                }
+                Some(vals) => {
+                    let src_path = vals
+                        .first()
+                        .ok_or_else(|| "catalog add: --source needs a file".to_string())?;
+                    let raw = opifex::content::read_regular_nofollow(
+                        Path::new(src_path),
+                        oc::source::MAX_PROVENANCE_TOML_BYTES as u64,
+                    )?;
+                    let text = std::str::from_utf8(&raw)
+                        .map_err(|_| format!("{src_path}: not valid UTF-8"))?;
+                    let prov = oc::SourceProvenance::parse(text)
+                        .map_err(|err| format!("{src_path}: {err}"))?;
+                    Some(prov)
+                }
+            };
+            let arch = one("arch")?;
+            let urls = flags.get("url").cloned().unwrap_or_default();
+            let mut e = match source {
+                Some(prov) => oc::release_entry_with_source(
+                    Path::new(pkg),
+                    &arch,
+                    &sha,
+                    bytes.len() as u64,
+                    urls,
+                    &pem,
+                    now(),
+                    prov,
+                )?,
+                None => oc::release_entry(
+                    Path::new(pkg),
+                    &arch,
+                    &sha,
+                    bytes.len() as u64,
+                    urls,
+                    &pem,
+                    now(),
+                )?,
+            };
             if let Some(rel) = e.release.as_mut() {
                 rel.publisher = publisher;
                 if let Some(idx_path) = flags.get("cas-index").and_then(|v| v.last()) {

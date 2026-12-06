@@ -1,0 +1,1095 @@
+//! Phase 3: Hostile-output audit, permissive SPDX license audit, and unsigned pack.
+//!
+//! Treats every byte produced by Phase 2 as hostile:
+//! - Walks the staged bundle using `symlink_metadata` / `O_NOFOLLOW`, rejecting
+//!   symlinks (all symlinks by default; escaping symlinks always), setuid/setgid/
+//!   sticky bits, hardlinks, FIFOs/sockets/devices, reserved top-level files
+//!   (`atrium.toml.sig`, `content.index`, `components.index`, `revision.marker`),
+//!   and oversized files.
+//! - Validates `atrium.toml` via `portcullis_toml::Manifest::from_str` +
+//!   `portcullis_toml::validate`, checking package id/version consistency and
+//!   verifying every declared entry/worker binary exists.
+//! - Audits `Cargo.lock` + ALL vendored crate `Cargo.toml` manifests (indexed by
+//!   exact parsed `(package.name, package.version)`, never trusting folder names,
+//!   rejecting duplicate decoys) + ALL local workspace/path-dep `Cargo.toml`
+//!   manifests (for `source == None` entries) + `[package].license`, using a real
+//!   recursive-descent SPDX expression evaluator (`WITH` > `AND` > `OR`).
+//! - Calls `opifex::app::pack(&bundle_dir, None)` (NEVER signs during build) and
+//!   returns the 4-field `opifex::sign::Package`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+use serde::Deserialize;
+
+use crate::recipe::Recipe;
+
+/// Maximum SPDX expression length accepted.
+pub const MAX_SPDX_BYTES: usize = 256;
+/// Maximum parenthesis nesting depth in an SPDX expression.
+const MAX_SPDX_DEPTH: usize = 16;
+/// Maximum `Cargo.lock` size read during license audit (16 MiB).
+pub const MAX_LOCKFILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum crate `Cargo.toml` size read during license audit (256 KiB).
+pub const MAX_CARGO_TOML_BYTES: u64 = 256 * 1024;
+/// Maximum directory depth allowed in an output bundle tree or local crate walk.
+const MAX_AUDIT_DEPTH: usize = 32;
+/// Maximum entries allowed in an output bundle tree or local crate walk.
+const MAX_AUDIT_ENTRIES: usize = 50_000;
+/// Maximum direct subdirectories scanned under `vendor/`.
+const MAX_VENDOR_CRATES: usize = 10_000;
+
+/// Atrium permissive license allowlist (`docs/LICENSING-POLICY.md`,
+/// `scripts/licence-audit.py`, `docs/spec/fabrica.md` §4.3).
+/// MPL-2.0 is NOT auto-allowed; copyleft licenses (GPL, LGPL, AGPL, SSPL, BUSL,
+/// CDDL, EPL) are forbidden.
+pub const PERMISSIVE_ALLOWLIST: &[&str] = &[
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    "CC0-1.0",
+    "Unlicense",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "bzip2-1.0.6",
+    "IJG",
+];
+
+/// Options controlling Phase 3 hostile-output audit.
+#[derive(Debug, Clone, Copy)]
+pub struct AuditOpts {
+    /// Fail closed if any crate (recipe, root, local path/workspace dep, or
+    /// transitive vendored dep) has a non-permissive, malformed, or missing
+    /// SPDX license expression.
+    pub enforce_permissive_license: bool,
+    /// Maximum total bytes allowed across all regular files in the output bundle.
+    pub max_output_bytes: u64,
+    /// Whether strictly in-tree relative symlinks are permitted in non-top,
+    /// non-entry paths. Defaults to `false` (all symlinks refused in Rust app bundles).
+    pub allow_in_tree_symlinks: bool,
+}
+
+impl Default for AuditOpts {
+    fn default() -> Self {
+        Self {
+            enforce_permissive_license: true,
+            max_output_bytes: crate::recipe::DEFAULT_MAX_OUTPUT_BYTES,
+            allow_in_tree_symlinks: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrateLicense {
+    pub name: String,
+    pub version: String,
+    pub license: Option<String>,
+    pub permissive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LicenseViolation {
+    pub name: String,
+    pub version: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LicenseAuditReport {
+    pub checked: Vec<CrateLicense>,
+    pub violations: Vec<LicenseViolation>,
+}
+
+impl LicenseAuditReport {
+    pub fn is_ok(&self) -> bool {
+        self.violations.is_empty()
+    }
+}
+
+/// Output of Phase 3 (`audit_and_pack`).
+#[derive(Debug, Clone)]
+pub struct AuditResult {
+    pub package: opifex::sign::Package,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub licenses: LicenseAuditReport,
+}
+
+/// Strictly parse an SPDX license expression and return whether it can be
+/// satisfied using ONLY licenses in [`PERMISSIVE_ALLOWLIST`].
+///
+/// Returns `Err` if the expression is empty, exceeds [`MAX_SPDX_BYTES`],
+/// contains control/illegal characters, exceeds [`MAX_SPDX_DEPTH`], or is
+/// syntactically malformed. Returns `Ok(true)` if satisfiable by the permissive
+/// allowlist, or `Ok(false)` if syntactically valid but not permissively
+/// satisfiable (e.g. `GPL-3.0`, `MIT AND GPL-3.0`, `MPL-2.0`).
+///
+/// Grammar & precedence (per SPDX specification and `scripts/licence-audit.py`):
+/// - Legacy `/` is normalized to ` OR `.
+/// - `WITH` binds tightest (`A WITH X` must match an exact allowlisted entry).
+/// - `AND` binds tighter than `OR`: `A AND B` requires BOTH sides to pass.
+/// - `OR` requires AT LEAST ONE side to pass.
+pub fn validate_spdx_syntax(expr: &str) -> Result<bool, String> {
+    if expr.is_empty() || expr.len() > MAX_SPDX_BYTES {
+        return Err(format!("SPDX expression length must be 1..={MAX_SPDX_BYTES}"));
+    }
+    if expr.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("SPDX expression contains control characters".into());
+    }
+    let tokens = tokenize_spdx(expr)?;
+    if tokens.is_empty() {
+        return Err("empty SPDX expression".into());
+    }
+    let mut parser = SpdxParser {
+        tokens: &tokens,
+        pos: 0,
+        depth: 0,
+    };
+    let permissive = parser.parse_or()?;
+    if parser.pos != parser.tokens.len() {
+        return Err(format!(
+            "unexpected trailing SPDX token {:?}",
+            parser
+                .tokens
+                .get(parser.pos)
+                .map(String::as_str)
+                .unwrap_or("")
+        ));
+    }
+    Ok(permissive)
+}
+
+/// Validate that `expr` is both syntactically valid SPDX AND satisfiable using
+/// ONLY licenses in [`PERMISSIVE_ALLOWLIST`].
+pub fn validate_permissive_spdx(expr: &str) -> Result<(), String> {
+    if validate_spdx_syntax(expr)? {
+        Ok(())
+    } else {
+        Err(format!(
+            "SPDX expression {:?} cannot be satisfied by Atrium's permissive allowlist",
+            expr
+        ))
+    }
+}
+
+fn tokenize_spdx(expr: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in expr.chars() {
+        if ch.is_ascii_whitespace() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else if ch == '(' || ch == ')' {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            out.push(ch.to_string());
+        } else if ch == '/' {
+            // Legacy Cargo/SPDX separator meaning OR.
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            out.push("OR".into());
+        } else if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | '+' | '_') {
+            cur.push(ch);
+        } else {
+            return Err(format!("invalid character {:?} in SPDX expression", ch));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    Ok(out)
+}
+
+struct SpdxParser<'a> {
+    tokens: &'a [String],
+    pos: usize,
+    depth: usize,
+}
+
+impl<'a> SpdxParser<'a> {
+    fn peek(&self) -> Option<&'a str> {
+        self.tokens.get(self.pos).map(String::as_str)
+    }
+
+    fn parse_or(&mut self) -> Result<bool, String> {
+        let mut lhs = self.parse_and()?;
+        while self.peek() == Some("OR") {
+            self.pos += 1;
+            let rhs = self.parse_and()?;
+            lhs = lhs || rhs;
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and(&mut self) -> Result<bool, String> {
+        let mut lhs = self.parse_atom()?;
+        while self.peek() == Some("AND") {
+            self.pos += 1;
+            let rhs = self.parse_atom()?;
+            lhs = lhs && rhs;
+        }
+        Ok(lhs)
+    }
+
+    fn parse_atom(&mut self) -> Result<bool, String> {
+        match self.peek() {
+            Some("(") => {
+                self.depth += 1;
+                if self.depth > MAX_SPDX_DEPTH {
+                    return Err("SPDX expression exceeds maximum nesting depth".into());
+                }
+                self.pos += 1;
+                let v = self.parse_or()?;
+                if self.peek() != Some(")") {
+                    return Err("unclosed `(` in SPDX expression".into());
+                }
+                self.pos += 1;
+                self.depth -= 1;
+                Ok(v)
+            }
+            Some(tok) if matches!(tok, "AND" | "OR" | "WITH" | ")") => {
+                Err(format!("unexpected SPDX operator {:?}", tok))
+            }
+            Some(id) => {
+                self.pos += 1;
+                if self.peek() == Some("WITH") {
+                    self.pos += 1;
+                    let Some(exc) = self.peek() else {
+                        return Err("expected exception identifier after `WITH`".into());
+                    };
+                    if matches!(exc, "(" | ")" | "AND" | "OR" | "WITH") {
+                        return Err(format!("invalid SPDX exception {:?}", exc));
+                    }
+                    self.pos += 1;
+                    let combined = format!("{id} WITH {exc}");
+                    Ok(PERMISSIVE_ALLOWLIST.contains(&combined.as_str()))
+                } else {
+                    Ok(PERMISSIVE_ALLOWLIST.contains(&id))
+                }
+            }
+            None => Err("unexpected end of SPDX expression".into()),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CargoLock {
+    #[serde(default, rename = "package")]
+    packages: Vec<CargoLockPackage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CargoLockPackage {
+    name: String,
+    version: String,
+    #[serde(default)]
+    source: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CrateCargoToml {
+    #[serde(default)]
+    package: Option<CratePackageMeta>,
+    #[serde(default)]
+    workspace: Option<WorkspaceMeta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspaceMeta {
+    #[serde(default)]
+    package: Option<WorkspacePackageMeta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspacePackageMeta {
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    license: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CratePackageMeta {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    version: Option<toml::Value>,
+    #[serde(default)]
+    license: Option<toml::Value>,
+}
+
+/// Audit all local (root + workspace/path) and transitive (vendored) crate
+/// licenses from `Cargo.lock` + `crate_dir` + `vendor_dir`.
+///
+/// Anti-spoofing invariants:
+/// - Indexes ALL direct subdirectories under `vendor_dir` by the exact parsed
+///   `(package.name, package.version)` inside each vendored `Cargo.toml`, never
+///   trusting directory names, and rejecting duplicate `(name, version)` entries
+///   or symlinked vendor dirs/manifests.
+/// - Scans `crate_dir` recursively (`O_NOFOLLOW`, bounded) for local `Cargo.toml`
+///   manifests so every `source == None` lockfile entry (root crate, workspace
+///   members, local `path = "..."` deps) is matched by `(name, version)` and
+///   audited.
+/// Audit all local (root + workspace/path) and transitive (vendored) crate
+/// licenses from `Cargo.lock` + `crate_dir` + `vendor_dir`.
+pub fn audit_cargo_licenses(
+    crate_dir: &Path,
+    vendor_dir: Option<&Path>,
+    enforce_permissive_license: bool,
+) -> Result<LicenseAuditReport, String> {
+    audit_cargo_licenses_in_tree(crate_dir, crate_dir, vendor_dir, enforce_permissive_license)
+}
+
+/// Audit all local and transitive crate licenses, reading `Cargo.lock` from
+/// `crate_dir` while walking all of `src_dir` (`O_NOFOLLOW`, bounded) for local
+/// workspace/path-dependency `Cargo.toml` manifests (supporting monorepo
+/// `[source].subdir` crates referencing sibling `path = "../..."` crates).
+pub fn audit_cargo_licenses_in_tree(
+    src_dir: &Path,
+    crate_dir: &Path,
+    vendor_dir: Option<&Path>,
+    enforce_permissive_license: bool,
+) -> Result<LicenseAuditReport, String> {
+    let lock_bytes =
+        opifex::content::read_regular_nofollow(&crate_dir.join("Cargo.lock"), MAX_LOCKFILE_BYTES)?;
+    let lock_text = std::str::from_utf8(&lock_bytes)
+        .map_err(|_| "Cargo.lock is not valid UTF-8".to_string())?;
+    let lock: CargoLock =
+        toml::from_str(lock_text).map_err(|e| format!("Cargo.lock parse error: {e}"))?;
+
+    let mut report = LicenseAuditReport::default();
+
+    // 1. Index all local Cargo.toml manifests under src_dir (inheriting
+    //    [workspace.package] per directory for nested workspaces and sibling path deps).
+    let local_index = index_local_manifests(src_dir)?;
+
+    // 2. Index all vendored Cargo.toml manifests under vendor_dir by exact
+    //    parsed `(package.name, package.version)` (never trusting dir names).
+    let vendor_index = match vendor_dir {
+        Some(vdir) => Some(index_vendor_manifests(vdir)?),
+        None => None,
+    };
+
+    // 3. Audit every package in Cargo.lock.
+    for pkg in &lock.packages {
+        if !is_safe_crate_component(&pkg.name) || !is_safe_crate_component(&pkg.version) {
+            report.violations.push(LicenseViolation {
+                name: pkg.name.clone(),
+                version: pkg.version.clone(),
+                reason: "unsafe crate name or version in Cargo.lock".into(),
+            });
+            continue;
+        }
+        let key = (pkg.name.clone(), pkg.version.clone());
+
+        match pkg.source.as_deref() {
+            None => {
+                // Local root crate, workspace member, or sibling path dependency.
+                match local_index.get(&key) {
+                    Some(lic) => {
+                        check_crate_license_str(&mut report, &pkg.name, &pkg.version, lic.as_deref());
+                    }
+                    None => {
+                        report.violations.push(LicenseViolation {
+                            name: pkg.name.clone(),
+                            version: pkg.version.clone(),
+                            reason: format!(
+                                "local Cargo.lock package {} {} has no matching Cargo.toml under source tree",
+                                pkg.name, pkg.version
+                            ),
+                        });
+                    }
+                }
+            }
+            Some(src)
+                if src.starts_with("registry+")
+                    || src.starts_with("sparse+")
+                    || src.starts_with("git+") =>
+            {
+                let Some(vidx) = &vendor_index else {
+                    report.violations.push(LicenseViolation {
+                        name: pkg.name.clone(),
+                        version: pkg.version.clone(),
+                        reason:
+                            "third-party crate in Cargo.lock but no vendor directory was provided"
+                                .into(),
+                    });
+                    continue;
+                };
+                match vidx.get(&key) {
+                    Some(lic) => {
+                        check_crate_license_str(&mut report, &pkg.name, &pkg.version, lic.as_deref());
+                    }
+                    None => {
+                        report.violations.push(LicenseViolation {
+                            name: pkg.name.clone(),
+                            version: pkg.version.clone(),
+                            reason: format!(
+                                "missing vendored Cargo.toml declaring {} {}",
+                                pkg.name, pkg.version
+                            ),
+                        });
+                    }
+                }
+            }
+            Some(other) => {
+                report.violations.push(LicenseViolation {
+                    name: pkg.name.clone(),
+                    version: pkg.version.clone(),
+                    reason: format!("unsupported/unknown Cargo.lock source scheme {:?}", other),
+                });
+            }
+        }
+    }
+
+    if enforce_permissive_license && !report.violations.is_empty() {
+        let summary: Vec<String> = report
+            .violations
+            .iter()
+            .map(|v| format!("{} {}: {}", v.name, v.version, v.reason))
+            .collect();
+        return Err(format!(
+            "license audit failed ({} violation(s)):\n  {}",
+            report.violations.len(),
+            summary.join("\n  ")
+        ));
+    }
+
+    Ok(report)
+}
+
+fn is_safe_crate_component(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s != "."
+        && s != ".."
+        && !s.contains('/')
+        && !s.contains('\\')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
+}
+
+fn index_vendor_manifests(
+    vendor_dir: &Path,
+) -> Result<BTreeMap<(String, String), Option<String>>, String> {
+    let root_meta = fs::symlink_metadata(vendor_dir)
+        .map_err(|e| format!("{}: {e}", vendor_dir.display()))?;
+    if !root_meta.file_type().is_dir() {
+        return Err(format!(
+            "{}: vendor directory must be a real directory (not a symlink)",
+            vendor_dir.display()
+        ));
+    }
+
+    let mut names = Vec::new();
+    for entry in fs::read_dir(vendor_dir).map_err(|e| format!("{}: {e}", vendor_dir.display()))? {
+        let entry = entry.map_err(|e| format!("{}: {e}", vendor_dir.display()))?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|n| format!("{}: non-UTF-8 entry {:?}", vendor_dir.display(), n))?;
+        names.push(name);
+        if names.len() > MAX_VENDOR_CRATES {
+            return Err(format!(
+                "vendor directory exceeds maximum of {MAX_VENDOR_CRATES} entries"
+            ));
+        }
+    }
+    names.sort();
+
+    let mut index: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
+    for name in names {
+        let sub = vendor_dir.join(&name);
+        let meta = fs::symlink_metadata(&sub).map_err(|e| format!("{}: {e}", sub.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "{}: symlinked entry in vendor directory refused",
+                sub.display()
+            ));
+        }
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let manifest_path = sub.join("Cargo.toml");
+        let bytes = opifex::content::read_regular_nofollow(&manifest_path, MAX_CARGO_TOML_BYTES)
+            .map_err(|e| format!("vendored crate {name:?}: {e}"))?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| format!("{}: not valid UTF-8", manifest_path.display()))?;
+        let parsed: CrateCargoToml = toml::from_str(text)
+            .map_err(|e| format!("{}: parse error: {e}", manifest_path.display()))?;
+        let pkg = parsed.package.ok_or_else(|| {
+            format!(
+                "{}: vendored Cargo.toml missing [package] section",
+                manifest_path.display()
+            )
+        })?;
+        let pkg_name = pkg.name.ok_or_else(|| {
+            format!(
+                "{}: vendored Cargo.toml missing [package].name",
+                manifest_path.display()
+            )
+        })?;
+        let pkg_version = pkg
+            .version
+            .and_then(|v| v.as_str().map(str::to_string))
+            .ok_or_else(|| {
+                format!(
+                    "{}: vendored Cargo.toml missing string [package].version",
+                    manifest_path.display()
+                )
+            })?;
+        let lic = pkg.license.and_then(|v| v.as_str().map(str::to_string));
+        if index.insert((pkg_name.clone(), pkg_version.clone()), lic).is_some() {
+            return Err(format!(
+                "vendor directory contains duplicate crate declarations for {} {} (decoy/spoofing refused)",
+                pkg_name, pkg_version
+            ));
+        }
+    }
+    Ok(index)
+}
+
+fn index_local_manifests(
+    src_dir: &Path,
+) -> Result<BTreeMap<(String, String), Option<String>>, String> {
+    let src_meta = fs::symlink_metadata(src_dir)
+        .map_err(|e| format!("{}: {e}", src_dir.display()))?;
+    if !src_meta.file_type().is_dir() {
+        return Err(format!(
+            "{}: source tree root must be a real directory (not a symlink)",
+            src_dir.display()
+        ));
+    }
+
+    let mut index: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
+    let mut visited = 0usize;
+    walk_local_manifests(src_dir, src_dir, 0, None, None, &mut visited, &mut index)?;
+    Ok(index)
+}
+
+fn walk_local_manifests(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    ws_version: Option<&str>,
+    ws_license: Option<&str>,
+    visited: &mut usize,
+    index: &mut BTreeMap<(String, String), Option<String>>,
+) -> Result<(), String> {
+    if depth > MAX_AUDIT_DEPTH {
+        return Err(format!(
+            "source tree depth exceeds maximum of {MAX_AUDIT_DEPTH} during license audit"
+        ));
+    }
+
+    // Inherit [workspace.package] from this directory's Cargo.toml (if any)
+    // before visiting child directories so intermediate nested workspaces apply
+    // cleanly to their descendants.
+    let mut cur_ws_version: Option<String> = ws_version.map(str::to_string);
+    let mut cur_ws_license: Option<String> = ws_license.map(str::to_string);
+    let here_toml = dir.join("Cargo.toml");
+    if let Ok(meta) = fs::symlink_metadata(&here_toml) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "{}: symlink refused during source tree license audit",
+                here_toml.display()
+            ));
+        }
+        if meta.file_type().is_file() {
+            let bytes = opifex::content::read_regular_nofollow(&here_toml, MAX_CARGO_TOML_BYTES)?;
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|_| format!("{}: not valid UTF-8", here_toml.display()))?;
+            let parsed: CrateCargoToml = toml::from_str(text)
+                .map_err(|e| format!("{}: parse error: {e}", here_toml.display()))?;
+            if let Some(ws_pkg) = parsed.workspace.and_then(|w| w.package) {
+                if ws_pkg.version.is_some() {
+                    cur_ws_version = ws_pkg.version;
+                }
+                if ws_pkg.license.is_some() {
+                    cur_ws_license = ws_pkg.license;
+                }
+            }
+            if let Some(pkg) = parsed.package {
+                if let Some(pkg_name) = pkg.name {
+                    if let Some(pkg_version) =
+                        resolve_workspace_str(pkg.version.as_ref(), cur_ws_version.as_deref())
+                    {
+                        let pkg_license =
+                            resolve_workspace_str(pkg.license.as_ref(), cur_ws_license.as_deref());
+                        if index
+                            .insert((pkg_name.clone(), pkg_version.clone()), pkg_license)
+                            .is_some()
+                        {
+                            return Err(format!(
+                                "source tree contains duplicate local Cargo.toml declarations for {} {}",
+                                pkg_name, pkg_version
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|n| format!("{}: non-UTF-8 name {:?}", dir.display(), n))?;
+        names.push(name);
+    }
+    names.sort();
+
+    for name in names {
+        *visited = visited
+            .checked_add(1)
+            .ok_or_else(|| "source walk entry count overflow".to_string())?;
+        if *visited > MAX_AUDIT_ENTRIES {
+            return Err(format!(
+                "source tree exceeds {MAX_AUDIT_ENTRIES} entries during license audit"
+            ));
+        }
+        let path = dir.join(&name);
+        let meta = fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "{}: symlink refused during source tree license audit",
+                path.display()
+            ));
+        }
+        if meta.file_type().is_dir() {
+            if matches!(name.as_str(), "target" | ".cargo" | ".git")
+                || (dir == root && name == "vendor")
+            {
+                continue;
+            }
+            walk_local_manifests(
+                root,
+                &path,
+                depth + 1,
+                cur_ws_version.as_deref(),
+                cur_ws_license.as_deref(),
+                visited,
+                index,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_workspace_str(val: Option<&toml::Value>, ws_default: Option<&str>) -> Option<String> {
+    match val {
+        Some(toml::Value::String(s)) => Some(s.clone()),
+        Some(toml::Value::Table(t))
+            if t.get("workspace").and_then(toml::Value::as_bool) == Some(true) =>
+        {
+            ws_default.map(str::to_string)
+        }
+        _ => None,
+    }
+}
+
+fn check_crate_license_str(
+    report: &mut LicenseAuditReport,
+    name: &str,
+    version: &str,
+    lic: Option<&str>,
+) {
+    match lic {
+        Some(expr) => match validate_permissive_spdx(expr) {
+            Ok(()) => report.checked.push(CrateLicense {
+                name: name.into(),
+                version: version.into(),
+                license: Some(expr.into()),
+                permissive: true,
+            }),
+            Err(reason) => {
+                report.checked.push(CrateLicense {
+                    name: name.into(),
+                    version: version.into(),
+                    license: Some(expr.into()),
+                    permissive: false,
+                });
+                report.violations.push(LicenseViolation {
+                    name: name.into(),
+                    version: version.into(),
+                    reason,
+                });
+            }
+        },
+        None => {
+            report.checked.push(CrateLicense {
+                name: name.into(),
+                version: version.into(),
+                license: None,
+                permissive: false,
+            });
+            report.violations.push(LicenseViolation {
+                name: name.into(),
+                version: version.into(),
+                reason: "missing string SPDX `license` field in Cargo.toml".into(),
+            });
+        }
+    }
+}
+
+/// Walk a staged bundle directory via `symlink_metadata` + `O_NOFOLLOW` and
+/// refuse hostile artifacts before packing.
+pub fn audit_bundle_tree(
+    bundle_dir: &Path,
+    opts: AuditOpts,
+    required_entries: &BTreeSet<String>,
+) -> Result<(usize, u64), String> {
+    let root_meta = fs::symlink_metadata(bundle_dir)
+        .map_err(|e| format!("{}: {e}", bundle_dir.display()))?;
+    if !root_meta.file_type().is_dir() {
+        return Err(format!(
+            "{}: bundle root must be a real directory (not a symlink)",
+            bundle_dir.display()
+        ));
+    }
+
+    let mut file_count = 0usize;
+    let mut entry_count = 0usize;
+    let mut total_bytes = 0u64;
+    let mut seen_regular_files = BTreeSet::new();
+
+    walk_audit(
+        bundle_dir,
+        "",
+        0,
+        opts,
+        &mut entry_count,
+        &mut file_count,
+        &mut total_bytes,
+        &mut seen_regular_files,
+    )?;
+
+    for req in required_entries {
+        if !seen_regular_files.contains(req) {
+            return Err(format!(
+                "bundle output is missing declared executable entry {:?}",
+                req
+            ));
+        }
+    }
+
+    Ok((file_count, total_bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_audit(
+    root: &Path,
+    rel: &str,
+    depth: usize,
+    opts: AuditOpts,
+    entry_count: &mut usize,
+    file_count: &mut usize,
+    total_bytes: &mut u64,
+    seen_regular_files: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    if depth > MAX_AUDIT_DEPTH {
+        return Err(format!(
+            "bundle directory depth exceeds maximum of {MAX_AUDIT_DEPTH}"
+        ));
+    }
+    let dir = if rel.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    };
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|n| format!("{}: non-UTF-8 filename {:?}", dir.display(), n))?;
+        names.push(name);
+    }
+    names.sort();
+
+    for name in names {
+        *entry_count = entry_count
+            .checked_add(1)
+            .ok_or_else(|| "bundle entry count overflow".to_string())?;
+        if *entry_count > MAX_AUDIT_ENTRIES {
+            return Err(format!(
+                "bundle entry count exceeds maximum of {MAX_AUDIT_ENTRIES}"
+            ));
+        }
+
+        let rel_path = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}/{name}")
+        };
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            return Err(format!("bundle contains unsafe path {:?}", rel_path));
+        }
+        if rel.is_empty() && name == opifex::content::SIG {
+            return Err(
+                "bundle output contains pre-existing atrium.toml.sig (builds must never sign)"
+                    .into(),
+            );
+        }
+        if rel.is_empty()
+            && (name == opifex::content::CONTENT_INDEX || name == opifex::inventory::FILE)
+        {
+            return Err(format!(
+                "bundle output contains pre-existing {name} (generated only by Phase 3 pack)"
+            ));
+        }
+        if rel_path == opifex::revision::MARKER {
+            return Err(format!(
+                "bundle output contains reserved marker {:?}",
+                opifex::revision::MARKER
+            ));
+        }
+
+        let full = root.join(&rel_path);
+        let meta =
+            fs::symlink_metadata(&full).map_err(|e| format!("{}: {e}", full.display()))?;
+        let ft = meta.file_type();
+        let mode = meta.mode() & 0o7777;
+
+        if ft.is_symlink() {
+            let target = fs::read_link(&full)
+                .map_err(|e| format!("{rel_path}: readlink failed: {e}"))?;
+            let target_str = target
+                .to_str()
+                .ok_or_else(|| format!("{rel_path}: non-UTF-8 symlink target"))?;
+            if rel.is_empty() && opifex::content::TOP.contains(&name.as_str()) {
+                return Err(format!(
+                    "{rel_path}: symlinked top-level bundle file refused"
+                ));
+            }
+            if !opifex::content::link_stays_inside(&rel_path, target_str) {
+                return Err(format!(
+                    "{rel_path} -> {target_str}: symlink escapes bundle root"
+                ));
+            }
+            if !opts.allow_in_tree_symlinks {
+                return Err(format!(
+                    "{rel_path} -> {target_str}: symlinks are refused in audited bundle output"
+                ));
+            }
+            continue;
+        }
+
+        if mode & 0o7000 != 0 {
+            return Err(format!(
+                "{rel_path}: setuid/setgid/sticky mode bits ({mode:04o}) refused"
+            ));
+        }
+
+        if ft.is_dir() {
+            walk_audit(
+                root,
+                &rel_path,
+                depth + 1,
+                opts,
+                entry_count,
+                file_count,
+                total_bytes,
+                seen_regular_files,
+            )?;
+        } else if ft.is_file() {
+            if meta.nlink() > 1 {
+                return Err(format!(
+                    "{rel_path}: hardlink (nlink={}) refused in bundle output",
+                    meta.nlink()
+                ));
+            }
+            let opened = opifex::content::open_nofollow(&full)?;
+            let fmeta = opened
+                .metadata()
+                .map_err(|e| format!("{rel_path}: fstat failed: {e}"))?;
+            if !fmeta.is_file() {
+                return Err(format!("{rel_path}: not a regular file"));
+            }
+            let size = fmeta.len();
+            *total_bytes = total_bytes
+                .checked_add(size)
+                .ok_or_else(|| "bundle total size overflow".to_string())?;
+            if *total_bytes > opts.max_output_bytes {
+                return Err(format!(
+                    "bundle output exceeds max_output_bytes limit ({} > {})",
+                    *total_bytes, opts.max_output_bytes
+                ));
+            }
+            *file_count += 1;
+            seen_regular_files.insert(rel_path);
+        } else {
+            return Err(format!(
+                "{rel_path}: special file (FIFO, socket, or device) refused in bundle output"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Phase 3 entry point: audit staged output bundle, validate `atrium.toml`,
+/// audit recipe & Cargo dependency licenses, run unsigned `opifex::app::pack`,
+/// and return the 4-field `opifex::sign::Package`.
+pub fn audit_and_pack(
+    recipe: &Recipe,
+    bundle_dir: &Path,
+    crate_dir: &Path,
+    vendor_dir: Option<&Path>,
+    opts: AuditOpts,
+) -> Result<AuditResult, String> {
+    audit_and_pack_in_tree(recipe, bundle_dir, crate_dir, crate_dir, vendor_dir, opts, true)
+}
+
+/// Phase 3 entry point supporting monorepo `[source].subdir` trees (walks all
+/// of `src_dir` for local workspace/path-dep `Cargo.toml` manifests while
+/// reading `Cargo.lock` from `crate_dir`) and toggling `[package].license`
+/// checks (enabled for `recipe.toml` builds; disabled for `Release` rebuilds
+/// where crate licenses come strictly from `Cargo.lock` + source/vendor trees).
+pub fn audit_and_pack_in_tree(
+    recipe: &Recipe,
+    bundle_dir: &Path,
+    src_dir: &Path,
+    crate_dir: &Path,
+    vendor_dir: Option<&Path>,
+    opts: AuditOpts,
+    check_recipe_license: bool,
+) -> Result<AuditResult, String> {
+    // 1. Read and validate atrium.toml before walking / packing.
+    let manifest_path = bundle_dir.join(opifex::content::MANIFEST);
+    let manifest_bytes =
+        opifex::content::read_regular_nofollow(&manifest_path, opifex::content::MAX_MANIFEST)?;
+    let manifest_text = std::str::from_utf8(&manifest_bytes)
+        .map_err(|_| "bundle atrium.toml is not valid UTF-8".to_string())?;
+    let manifest = portcullis_toml::Manifest::from_str(manifest_text)
+        .map_err(|e| format!("bundle atrium.toml parse error: {e:?}"))?;
+    let report = portcullis_toml::validate(&manifest);
+    if !report.is_ok() {
+        return Err(format!(
+            "bundle atrium.toml validation failed: {}",
+            report.errors.join("; ")
+        ));
+    }
+    if portcullis_trust::is_dev(&manifest.app.id) {
+        return Err(format!(
+            "bundle atrium.toml has dev. id {:?}; release builds must not use dev. ids",
+            manifest.app.id
+        ));
+    }
+    if manifest.app.id != recipe.package.id {
+        return Err(format!(
+            "bundle atrium.toml [app].id {:?} does not match recipe [package].id {:?}",
+            manifest.app.id, recipe.package.id
+        ));
+    }
+    if manifest.app.version != recipe.package.version {
+        return Err(format!(
+            "bundle atrium.toml [app].version {:?} does not match recipe [package].version {:?}",
+            manifest.app.version, recipe.package.version
+        ));
+    }
+
+    // Collect every executable entry declared in atrium.toml.
+    let mut required_entries = BTreeSet::new();
+    required_entries.insert(manifest.entry().to_string());
+    for w in &manifest.workers {
+        required_entries.insert(w.entry.clone());
+    }
+    if let Some(pane) = manifest
+        .roles
+        .as_ref()
+        .and_then(|r| r.app_settings.as_ref())
+    {
+        required_entries.insert(pane.entry.clone());
+    }
+
+    // 2. Hostile output tree audit.
+    let (file_count, total_bytes) = audit_bundle_tree(bundle_dir, opts, &required_entries)?;
+
+    // 3. Enforce recipe.package.license (for recipe builds) + transitive Cargo.lock license audit.
+    if opts.enforce_permissive_license && check_recipe_license {
+        validate_permissive_spdx(&recipe.package.license)
+            .map_err(|e| format!("[package].license {:?}: {e}", recipe.package.license))?;
+    }
+    let licenses = audit_cargo_licenses_in_tree(
+        src_dir,
+        crate_dir,
+        vendor_dir,
+        opts.enforce_permissive_license,
+    )?;
+
+    // 4. Pack unsigned via Opifex (NEVER pass a signing key during build!).
+    opifex::app::pack(bundle_dir, None)?;
+
+    // Verify no signature file was produced.
+    if fs::symlink_metadata(bundle_dir.join(opifex::content::SIG)).is_ok() {
+        return Err("atrium.toml.sig unexpectedly present after unsigned pack".into());
+    }
+
+    // 5. Read back the verified 4-field Package record.
+    let package = opifex::sign::read(bundle_dir)?;
+
+    Ok(AuditResult {
+        package,
+        file_count,
+        total_bytes,
+        licenses,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spdx_evaluator_enforces_and_vs_or_and_with_semantics() {
+        assert!(validate_permissive_spdx("MIT").is_ok());
+        assert!(validate_permissive_spdx("MIT OR Apache-2.0").is_ok());
+        assert!(validate_permissive_spdx("MIT/Apache-2.0").is_ok());
+        assert!(validate_permissive_spdx("MIT OR GPL-3.0").is_ok());
+        assert!(validate_permissive_spdx("Apache-2.0 WITH LLVM-exception").is_ok());
+        assert!(validate_permissive_spdx("(MIT OR GPL-3.0) AND BSD-3-Clause").is_ok());
+        assert!(validate_permissive_spdx("bzip2-1.0.6").is_ok());
+        assert!(validate_permissive_spdx("IJG").is_ok());
+
+        // Syntax check accepts valid non-permissive SPDX with Ok(false).
+        assert_eq!(validate_spdx_syntax("GPL-3.0"), Ok(false));
+        assert_eq!(validate_spdx_syntax("MIT AND GPL-3.0"), Ok(false));
+
+        // Compound AND with copyleft MUST fail permissive allowlist!
+        assert!(validate_permissive_spdx("MIT AND GPL-3.0").is_err());
+        assert!(validate_permissive_spdx("(MIT OR Apache-2.0) AND GPL-3.0-only").is_err());
+        assert!(validate_permissive_spdx("GPL-3.0 OR LGPL-2.1").is_err());
+        assert!(validate_permissive_spdx("MPL-2.0").is_err());
+        assert!(validate_permissive_spdx("AGPL-3.0").is_err());
+        assert!(validate_permissive_spdx("SSPL-1.0").is_err());
+        assert!(validate_permissive_spdx("BUSL-1.1").is_err());
+        assert!(validate_permissive_spdx("CDDL-1.0").is_err());
+        assert!(validate_permissive_spdx("EPL-2.0").is_err());
+        assert!(validate_permissive_spdx("Apache-2.0 WITH Unknown-Exception").is_err());
+        // Malformed expressions fail closed on syntax too.
+        for bad in ["", "()", "MIT OR", "AND MIT", "MIT Apache-2.0", "(MIT", "MIT WITH"] {
+            assert!(validate_spdx_syntax(bad).is_err(), "{bad:?}");
+            assert!(validate_permissive_spdx(bad).is_err(), "{bad:?}");
+        }
+    }
+}

@@ -31,6 +31,9 @@ pub mod driver;
 pub mod font;
 pub mod runtime;
 pub mod publisher;
+pub mod source;
+
+pub use source::SourceProvenance;
 
 use publisher::{Publisher, PublisherEntry};
 
@@ -361,9 +364,21 @@ pub struct Release {
     /// Static HTTPS mirror bases serving `indexes/<sha>.casidx` and `chunks/<aa>/<bb>/<sha>.<ext>`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cas_urls: Vec<String>,
+    /// Optional signed source-build provenance (`docs/spec/opifex.md` §10.5, `docs/spec/fabrica.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<source::SourceProvenance>,
 }
 
-fn is_zero_u64(v: &u64) -> bool {
+impl Release {
+    /// Attach validated source-build provenance to this release.
+    pub fn with_source(mut self, source: source::SourceProvenance) -> Result<Self, String> {
+        source.validate()?;
+        self.source = Some(source);
+        Ok(self)
+    }
+}
+
+pub(crate) fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
@@ -412,6 +427,9 @@ pub struct Entry {
 
 impl Entry {
     pub fn parse(bytes: &[u8]) -> Result<Entry, String> {
+        if bytes.len() > MAX_ENTRY {
+            return Err("entry: exceeds maximum size".into());
+        }
         let t = std::str::from_utf8(bytes).map_err(|_| "entry: not UTF-8")?;
         let e: Entry = toml::from_str(t).map_err(|e| format!("entry: {e}"))?;
         let n = [
@@ -437,7 +455,22 @@ impl Entry {
         if n != 1 || !want {
             return Err(format!("entry: type {:?} with the wrong body", e.kind));
         }
+        if let Some(r) = &e.release {
+            if let Some(src) = &r.source {
+                src.validate().map_err(|err| format!("entry: {err}"))?;
+            }
+        }
         Ok(e)
+    }
+
+    /// Attach validated source-build provenance to a release entry.
+    pub fn with_source(mut self, source: source::SourceProvenance) -> Result<Self, String> {
+        source.validate()?;
+        let Some(r) = self.release.as_mut() else {
+            return Err("entry: with_source requires a release entry".into());
+        };
+        r.source = Some(source);
+        Ok(self)
     }
 
     pub fn bytes(&self) -> Vec<u8> { toml::to_string(self).expect("entry serialises").into_bytes() }
@@ -559,6 +592,9 @@ pub fn check_release(r: &Release, s: &Scope) -> Result<(), String> {
         return Err(format!("{what}: urls must be https"));
     }
     boot::validate_optional_cas_refs(&r.cas_index_sha256, r.cas_index_size, &r.cas_urls, &what)?;
+    if let Some(src) = &r.source {
+        src.validate().map_err(|e| format!("{what}: {e}"))?;
+    }
     Ok(())
 }
 
@@ -726,6 +762,7 @@ pub fn release_entry(pkg: &Path, arch: &str, archive_sha256: &str, archive_size:
             cas_index_sha256: String::new(),
             cas_index_size: 0,
             cas_urls: Vec::new(),
+            source: None,
         }),
         yank: None,
         locations: None,
@@ -733,6 +770,22 @@ pub fn release_entry(pkg: &Path, arch: &str, archive_sha256: &str, archive_size:
         klp: None,
         os_release: None,
     })
+}
+
+/// Build a release entry with validated source-build provenance (`docs/spec/opifex.md` §10.5).
+pub fn release_entry_with_source(
+    pkg: &Path,
+    arch: &str,
+    archive_sha256: &str,
+    archive_size: u64,
+    urls: Vec<String>,
+    signer_pem: &str,
+    now: u64,
+    source: source::SourceProvenance,
+) -> Result<Entry, String> {
+    source.validate()?;
+    let entry = release_entry(pkg, arch, archive_sha256, archive_size, urls, signer_pem, now)?;
+    entry.with_source(source)
 }
 
 /// Build a `type = "klp"` log entry from a validated `KlpCatalogEntry`.
@@ -901,8 +954,19 @@ impl Client {
 
     pub fn local(&self) -> Result<Local, String> {
         match fs::read_to_string(self.dir.join(LOCAL)) {
-            Ok(t) => toml::from_str(&t).map_err(|e| format!("{LOCAL}: {e}")),
-            Err(_) => Ok(Local::default()),
+            Ok(t) => {
+                let local: Local = toml::from_str(&t).map_err(|e| format!("{LOCAL}: {e}"))?;
+                for r in &local.releases {
+                    if let Some(src) = &r.source {
+                        src.validate().map_err(|e| {
+                            format!("{LOCAL}: {} {} {}: {e}", r.id, r.version, r.arch)
+                        })?;
+                    }
+                }
+                Ok(local)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Local::default()),
+            Err(e) => Err(format!("{LOCAL}: {e}")),
         }
     }
 

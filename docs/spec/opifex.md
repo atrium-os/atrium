@@ -620,61 +620,102 @@ Only the few-KB manifests travel to the key, and the `--expect` list makes two b
 on both contents and manifests before anything is signed (a reproducible-build check). The platform key sits on its own
 token, separate from the three root tokens.
 
-### 10.5 Rebuild from source (accepted 2026-11-18)
+### 10.5 Rebuild from source (accepted 2026-11-18; orchestrator in [fabrica.md](fabrica.md))
 
-For people who would rather run what they built themselves. Not a ports tree and not a
-build system of Atrium's own: the release says what it was built from, and a workspace
-builds it (decision 7 stands: source builds belong to workspaces).
+For people who would rather run what they built themselves, and as the single reproducible
+build pipeline behind Atrium's own releases. Ordinary installs remain binary-only (decision 7
+stands), and Atrium does not mutate host `/usr/local`: **Fabrica** (`portcullis/fabrica`,
+CLI `fabrica`; see [fabrica.md](fabrica.md)) builds standard unsigned `.insula` bundles in
+two unified modes — catalog rebuilds (`opifex source <id>`) from signed `Release.source`
+provenance and declarative `recipe.toml` builds (`fabrica build` / `fabrica repro-check`).
 
-**What a release names** (in its catalog entry, so the catalog's signature covers it):
+**What a release names** (`opifex_catalog::source::SourceProvenance`, stored as an optional
+`[release.source]` table on `Release` so the catalog's Merkle log signature covers it;
+optional for backward compatibility and third-party catalogs, required for Atrium catalog
+entries once enabled, and shown on the sheet as "source not published" when absent):
 
-- `source`: a git URL and a full commit id;
-- `lock`: the SHA-256 of the `Cargo.lock` at that commit (or the language's lock file);
-- `toolchain`: the toolchain layers and their versions (§8.3), e.g. `rust 1.91.0`,
-  `c-dev 2026.11`;
-- `vendor` (optional): the SHA-256 and URL of a `cargo vendor` tarball, for a rebuild that
-  must not depend on crates.io still serving every crate;
-- `packages` (rare): FreeBSD packages outside the layers, each with an exact version and
-  hash. Atrium's own tools need none: no crate of ours links a system C library; the few
-  that compile C (`ring`, `zstd-sys`, `spirv-tools-sys`) carry it inside the crate, pinned
-  by the lock file, and need only the layer's compiler.
+- `url`: plain `https://` git repository URL (`<= 512` bytes, ASCII graphic only, no
+  credentials/`@`, no whitespace or control characters, valid host, no `\`/`#`, no `.`/`..`
+  segments);
+- `commit`: exact 40 lowercase hex characters;
+- `lock_sha256`: exact 64 lowercase hex characters — SHA-256 of `Cargo.lock` (or the
+  backend's lockfile) at `commit`;
+- `toolchains`: `1..=8` `<name>@<version>` toolchain layer references with unique layer
+  names (§8.3, matching `portcullis_toml::layer::parse_ref`, `<= 128` bytes each), e.g.
+  `["rust@1.91.0", "c-dev@2026.11"]`;
+- `build_kind`: `"cargo"` | `"cmake"` | `"meson"` (default `"cargo"`; `"cmake"` and
+  `"meson"` enable in M3);
+- `subdir` (optional): safe relative path inside the repository (`<= 256` bytes, safe ASCII
+  path chars, no leading/trailing `/`, no leading `-`, no `\`, no `.`/`..`, no `//`, no
+  control characters);
+- `vendor_url` + `vendor_sha256` (optional pair: both set or both empty): plain `https://`
+  URL (same URL rules as `url`) and exact 64 lowercase hex SHA-256 of a `cargo vendor` (or
+  source dependency) tarball, so rebuilds do not depend on crates.io continuing to serve
+  every crate;
+- `source_date_epoch` (optional `u64`, `0` omitted): commit timestamp in Unix seconds
+  (`<= 4_102_444_800`).
 
-**What a rebuild does** (`opifex source <id>`, or *Rebuild from source* on the sheet):
+`SourceProvenance` uses `#[serde(deny_unknown_fields)]` and is validated fail-closed in
+`Entry::parse`, `check_release`, `Log::append`, and client sync.
 
-1. Makes a throwaway workspace with the named layers, network `registries` limited to
-   the source's git host, crates.io (or the vendor URL) and the SDK registry.
-2. Clones the commit, checks the lock file's hash, and builds with
-   `cargo atrium bundle --locked` (or the release's own build line), `SOURCE_DATE_EPOCH`
-   set from the commit and the workspace path fixed, so builds are reproducible.
-3. Compares the result's `content.index` hash with the release's:
-   - **the same**: the published `atrium.toml` and its signature are installed over the
-     bundle the person built. The app keeps its publisher's identity, its Arca items and
-     its updates, and the person has verified the published binary on the way;
-   - **different**, or the person changed the source: the bundle is installed as a dev
-     app (`dev.` id, signed by the machine's dev publisher, §7.4). It works, but Arca,
-     Sigillum and updates don't treat it as the publisher's app. The sheet says which
-     files differ.
-4. The workspace is deleted unless the person keeps it (to change the source, say).
+**What a rebuild does** (`opifex source <id>`, or *Rebuild from source* on the sheet; full
+4-phase air-gapped specification in [fabrica.md](fabrica.md) §4):
+
+1. **Phase 1 — Fetch & verify (zero code execution):** jailed `opifex-fetch` / Nuntius
+   fetches the pinned source and optional vendor tarball (`https://` only, no credentials).
+   Tarballs are SHA-256 verified before extraction with zip-slip, symlink/hardlink,
+   special-file, and decompression-bomb defenses; `Cargo.lock` is verified against
+   `lock_sha256` (`O_NOFOLLOW`) and an offline `.cargo/config.toml` pointing at `vendor/`
+   is written before any compiler starts.
+2. **Phase 2 — Hermetic air-gapped build:** Fabrica runs the build inside a disposable
+   FreeBSD jail launched via `jaild` (`vnet = new` with zero interfaces and no `ip4`/`ip6`,
+   `syscalls = "develop"`, `rctl` CPU/RAM/proc/wallclock bounds, unprivileged `_fabrica`
+   UID, zero Arca/SSH/key/host access). Verified source, vendor, and signed toolchain layers
+   are mounted read-only (`/build/src`, `/build/vendor`, `/atrium/toolchains/<name>`); only
+   a size-bounded `/build/work` is writable. Reproducible environment: fixed canonical paths,
+   `--offline --locked`, Fabrica-constructed `--remap-path-prefix`, `SOURCE_DATE_EPOCH`,
+   `CARGO_INCREMENTAL=0`, `TZ=UTC`, `LC_ALL=C`.
+3. **Phase 3 — Hostile-output audit & unsigned pack:** treats `/build/work/out` as hostile
+   (`O_NOFOLLOW`, bounded reads, rejecting escaping symlinks, hard links, setuid/setgid,
+   devices/FIFOs, and oversized output), runs the permissive SPDX license audit
+   ([LICENSING-POLICY.md](../LICENSING-POLICY.md)) when enforced, validates `atrium.toml`
+   via `portcullis_toml::validate`, packs unsigned via `opifex pack` (`opifex::app::pack(..., None)`),
+   and computes the 4-field `opifex sign --list` tuple (`id version content manifest`).
+4. **Phase 4 — Identity-safe install gate:** compares the locally built bundle against the
+   published catalog release on **both** `content.index` SHA-256 **and** `atrium.toml`
+   SHA-256:
+   - **both match bit-for-bit (`VerifiedMatch`)**: the published `atrium.toml.sig` is
+     attached to the locally built tree and installed under the published id. The app keeps
+     its publisher's identity, its Arca items, its Sigillum private RPs and its updates, and
+     the person has verified the published binary from source;
+   - **either differs (`Diverged`)**, or the person modified the source: the published
+     signature is refused, file-level diffs between the `content.index` files (and manifest
+     diff status) are reported, and the bundle is strictly downgraded to a local dev app
+     (`dev.local.<id>`, `.sig` stripped, re-packed unsigned for the machine's dev publisher
+     key only, §7.4). It runs as a dev app, never inheriting the publisher's Arca items,
+     Sigillum identity, or catalog updates.
+5. The disposable build jail and `/build/work` are removed unless `--keep-work` was asked
+   for (to inspect or modify the source).
 
 **Dependencies.** Atrium apps don't link one another (they use system services), so there
-is no build graph between packages to solve. A missing dependency is reported by name
-(a crate no longer served, a package version gone) rather than replaced by a newer one.
+is no build graph between packages to solve. No crate of ours links a system C library; the
+few that compile C (`ring`, `zstd-sys`, `spirv-tools-sys`) carry it inside the crate,
+pinned by the lock file and vendor tarball, needing only the named toolchain layers. A
+missing dependency is reported by name rather than replaced by a newer one.
 
-**Publishing side.** `opifex catalog add` fills `source`, `lock` and `toolchain` from the
-bundle's workspace when the build ran in one; the Atrium catalog's CI does the same, and
-§10.4's second build is the same check run by Atrium.
+**Publishing side.** `opifex catalog add` and the Atrium catalog CI populate
+`Release.source` directly from the Fabrica build inputs, and CI runs two independent builds
+(`fabrica repro-check` / §10.4 `--expect` checking both `content` and `manifest`) before
+offline hardware-token signing.
 
-**Release packaging.** Atrium's own app and service releases are built by this same path,
-not by a separate release script: a clean workspace from the named layers, `--locked`,
-`SOURCE_DATE_EPOCH`, the fixed path. The build only makes the bundle; signing is a
-separate step afterwards with the release keys (key ceremony, §10.4), on a machine that
-never runs the build. Because the shipped bundle and a person's rebuild come from one
-recipe, a rebuild that matches is a check anyone can run on Atrium's releases. The base
-system (kernel, world, base daemons) stays on `make.py` (decision 12) and is outside this.
-
-Not decided: whether a catalog must name its source for every release (recommend:
-required for the Atrium catalog, optional for third-party catalogs, shown on the sheet as
-"source not published" when absent).
+**Release packaging.** Atrium's own app and service releases are built by this same Fabrica
+pipeline, not by a separate release script: pinned inputs, signed layers, `--offline
+--locked`, `SOURCE_DATE_EPOCH`, and canonical remapped paths. The build only makes an
+unsigned packed bundle; signing is a separate offline step afterwards with the release keys
+(key ceremony, §10.4), on a machine that never runs the build. Because the shipped bundle
+and a person's rebuild come from one pipeline, a rebuild that matches is a check anyone can
+run on Atrium's releases. The base system (kernel, world, base daemons) stays on `make.py`
+(decision 12) and is outside this.
 
 ## 11. Updates
 

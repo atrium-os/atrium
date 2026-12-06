@@ -683,6 +683,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "fabrica"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "flate2",
+ "libc",
+ "opifex",
+ "opifex-catalog",
+ "portcullis-sig",
+ "portcullis-toml",
+ "portcullis-trust",
+ "serde",
+ "sha2",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

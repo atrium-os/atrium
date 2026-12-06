@@ -83,6 +83,7 @@ fn main() -> ExitCode {
         "catalog"   => catalog::cmd(&args[2..]),
         "token"     => token::cmd(&args[2..]),
         "sign"      => cmd_sign(&args[2..]),
+        "source"    => cmd_source(&args[2..]),
         "cas-pack"  => cmd_cas_pack(&args[2..]),
         "component-users" | "components" | "app-updates" | "describe" | "search" | "installed" | "get" | "sync" | "remove" | "side-load"
         | "updates" | "update-care" | "tick" | "refresh-base" | "catalogs" | "follow" | "unfollow"
@@ -119,7 +120,7 @@ fn usage() {
            catalog root-new <cat> --name <n> --root <key>… --catalog <key> [--platform <key>] [--threshold 2] [--next yes [--retire-at <entry>]]\n  \
            catalog verify-root <cat> --sha256 <approved-root-digest>\n  \
            catalog root-sign <cat> --key <key> [--pub <pem>]\n  \
-           catalog add <cat> <pkg-dir> --arch <a> --archive <file> --url <https://...>\n  \
+           catalog add <cat> <pkg-dir> --arch <a> --archive <file> --url <https://...> [--source <provenance.toml>]\n  \
            catalog klp-add <cat> --id <id> --arch <a> (--ko <k.klp.ko> --sig <k.sig> [--archive <out.insula>] | --archive <file.insula>) --url <https://...>\n  \
            catalog os-add <cat> --id <id> --arch <a> --bundle-dir <dir> --manifest <path> --sig <path> --bundle-archive <out.insula> --bundle-url <https://...> [--rootfs-cas-index <path> --rootfs-cas-url <https://...>]\n  \
            catalog yank <cat> <id> <version> --reason <text> --key <pem> [--pub <pem>]\n  \
@@ -134,6 +135,8 @@ fn usage() {
              A catalog of your own (§6.5): apps only, under domains its publishers prove.\n  \
            sign <dir>… --key <key> [--expect <list>] | sign --list <dir>…\n      \
              Sign packed manifests built elsewhere; --expect: only if a second build matches.\n  \
+           source <id> --source-dir <dir> --out <dir> [--state <dir>] [--arch <a>] [--version <ver>] [--vendor-dir <dir>] [--dev-tag <tag>] [--enforce-license] [--fabrica <path>]\n      \
+             Rebuild a catalog release from its signed source provenance via fabrica (opifex.md §10.5).\n  \
            catalog sign-advisory <body.json> <out> --key <issuer-key>\n  \
            catalog sign-advisories <snapshot.json> <out> --key <catalog-key>\n  \
            token list --module <pkcs11 lib> | token pub <key file>\n  \
@@ -823,4 +826,474 @@ fn load_publishers(dir: &str) -> Vec<String> {
     }
     keys
 }
+
+// ── source rebuild (opifex.md §10.5, fabrica.md §5) ───────────────────────────
+
+const MAX_CATALOG_TOML_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_RELEASE_TOML_BYTES: usize = 512 * 1024;
+const SYSTEM_FABRICA_BIN: &str = "/usr/local/bin/fabrica";
+
+struct TempReleaseFile {
+    dir: PathBuf,
+    file: PathBuf,
+}
+
+impl Drop for TempReleaseFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.file);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+fn cmd_source(args: &[String]) -> Result<(), String> {
+    let mut id: Option<String> = None;
+    let mut source_dir: Option<String> = None;
+    let mut out_dir: Option<String> = None;
+    let mut state_dir: Option<String> = None;
+    let mut arch: Option<String> = None;
+    let mut version: Option<String> = None;
+    let mut vendor_dir: Option<String> = None;
+    let mut dev_tag: Option<String> = None;
+    let mut enforce_license = false;
+    let mut fabrica: Option<String> = None;
+
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--source-dir" => take_unique_flag(&mut source_dir, it.next(), "--source-dir")?,
+            "--out" => take_unique_flag(&mut out_dir, it.next(), "--out")?,
+            "--state" => take_unique_flag(&mut state_dir, it.next(), "--state")?,
+            "--arch" => take_unique_flag(&mut arch, it.next(), "--arch")?,
+            "--version" => take_unique_flag(&mut version, it.next(), "--version")?,
+            "--vendor-dir" => take_unique_flag(&mut vendor_dir, it.next(), "--vendor-dir")?,
+            "--dev-tag" => take_unique_flag(&mut dev_tag, it.next(), "--dev-tag")?,
+            "--enforce-license" => enforce_license = true,
+            "--fabrica" => take_unique_flag(&mut fabrica, it.next(), "--fabrica")?,
+            other if other.starts_with('-') => {
+                return Err(format!("source: unknown flag {other:?}"));
+            }
+            positional => {
+                if id.is_some() {
+                    return Err(format!("source: unexpected extra argument {positional:?}"));
+                }
+                id = Some(positional.to_string());
+            }
+        }
+    }
+
+    let id = id.ok_or_else(|| {
+        "source: usage: opifex source <id> --source-dir <dir> --out <dir> [--state <dir>] [--arch <a>] [--version <ver>] [--vendor-dir <dir>] [--dev-tag <tag>] [--enforce-license] [--fabrica <path>]".to_string()
+    })?;
+    validate_source_pkg_id(&id)?;
+
+    let source_dir = source_dir.ok_or("source: --source-dir <dir> is required")?;
+    let out_dir = out_dir.ok_or("source: --out <dir> is required")?;
+
+    let arch = arch.unwrap_or_else(|| portcullis_toml::layer::host_arch().to_string());
+    if !matches!(arch.as_str(), "aarch64" | "amd64") {
+        return Err(format!("source: --arch {arch:?} must be aarch64 or amd64"));
+    }
+
+    if let Some(ver) = &version {
+        if ver.is_empty()
+            || ver.len() > 64
+            || ver.starts_with('-')
+            || !ver.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(format!("source: invalid --version {ver:?}"));
+        }
+    }
+
+    if let Some(tag) = &dev_tag {
+        validate_source_dev_tag(tag)?;
+    }
+
+    let state = match state_dir {
+        Some(s) => PathBuf::from(s),
+        None => match std::env::var_os("OPIFEX_STATE") {
+            Some(v) if !v.is_empty() => PathBuf::from(v),
+            _ => PathBuf::from(portcullis_trust::OPIFEX_STATE),
+        },
+    };
+
+    let cat_dir = resolve_catalog_dir(&state)?;
+    let local = opifex_catalog::Client::open(&cat_dir).local()?;
+    let release = select_source_release(&local, &id, &arch, version.as_deref())?;
+
+    let Some(prov) = &release.source else {
+        return Err(format!(
+            "source: {} {} ({}): source not published",
+            release.id, release.version, release.arch
+        ));
+    };
+    prov.validate()
+        .map_err(|e| format!("source: invalid catalog provenance: {e}"))?;
+
+    let fabrica_bin = resolve_fabrica_bin(fabrica.as_deref().map(Path::new))?;
+    let tmp = write_temp_release(release)?;
+
+    let mut cmd = std::process::Command::new(&fabrica_bin);
+    cmd.arg("rebuild-release")
+        .arg(&tmp.file)
+        .arg("--source-dir")
+        .arg(&source_dir);
+    if let Some(vendor) = &vendor_dir {
+        cmd.arg("--vendor-dir").arg(vendor);
+    }
+    cmd.arg("--out").arg(&out_dir);
+    if let Some(tag) = &dev_tag {
+        cmd.arg("--dev-tag").arg(tag);
+    }
+    if enforce_license {
+        cmd.arg("--enforce-license");
+    }
+
+    let status = cmd
+        .status()
+        .map_err(|e| format!("source: execute {}: {e}", fabrica_bin.display()))?;
+    drop(tmp);
+
+    if status.success() {
+        Ok(())
+    } else if let Some(code) = status.code() {
+        Err(format!("source: fabrica exited with status {code}"))
+    } else {
+        Err("source: fabrica terminated by signal".into())
+    }
+}
+
+fn take_unique_flag(
+    slot: &mut Option<String>,
+    val: Option<&String>,
+    flag: &str,
+) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("source: duplicate flag {flag}"));
+    }
+    let v = val.ok_or_else(|| format!("source: {flag} requires a value"))?;
+    if v.is_empty() || v.contains('\0') {
+        return Err(format!("source: {flag} value must be non-empty without NUL"));
+    }
+    *slot = Some(v.clone());
+    Ok(())
+}
+
+fn validate_source_pkg_id(id: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id.len() > 128
+        || id.starts_with('-')
+        || id.starts_with('.')
+        || id.contains("..")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return Err(format!("source: invalid package id {id:?}"));
+    }
+    if id.starts_with("dev.") {
+        return Err(format!("source: dev. id {id:?} is never in a catalog"));
+    }
+    Ok(())
+}
+
+fn validate_source_dev_tag(tag: &str) -> Result<(), String> {
+    let b = tag.as_bytes();
+    let Some(&first) = b.first() else {
+        return Err("source: --dev-tag must not be empty".into());
+    };
+    if b.len() > 32
+        || !(first.is_ascii_lowercase() || first.is_ascii_digit())
+        || tag.ends_with('-')
+        || tag.contains("--")
+        || !b
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+    {
+        return Err(format!("source: invalid --dev-tag {tag:?}"));
+    }
+    Ok(())
+}
+
+fn resolve_catalog_dir(state: &Path) -> Result<PathBuf, String> {
+    let direct = state.join(opifex_catalog::LOCAL);
+    match std::fs::symlink_metadata(&direct) {
+        Ok(m) => {
+            if !m.file_type().is_file() {
+                return Err(format!("source: {} is not a regular file", direct.display()));
+            }
+            if m.len() > MAX_CATALOG_TOML_BYTES {
+                return Err(format!(
+                    "source: {} exceeds {MAX_CATALOG_TOML_BYTES} byte limit",
+                    direct.display()
+                ));
+            }
+            return Ok(state.to_path_buf());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("source: {}: {e}", direct.display())),
+    }
+
+    let sub_dir = state.join("catalog");
+    match std::fs::symlink_metadata(&sub_dir) {
+        Ok(m) => {
+            if !m.file_type().is_dir() {
+                return Err(format!("source: {} is not a real directory", sub_dir.display()));
+            }
+            let nested = sub_dir.join(opifex_catalog::LOCAL);
+            match std::fs::symlink_metadata(&nested) {
+                Ok(nm) => {
+                    if !nm.file_type().is_file() {
+                        return Err(format!("source: {} is not a regular file", nested.display()));
+                    }
+                    if nm.len() > MAX_CATALOG_TOML_BYTES {
+                        return Err(format!(
+                            "source: {} exceeds {MAX_CATALOG_TOML_BYTES} byte limit",
+                            nested.display()
+                        ));
+                    }
+                    return Ok(sub_dir);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("source: {}: {e}", nested.display())),
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("source: {}: {e}", sub_dir.display())),
+    }
+
+    Err(format!(
+        "source: no synced catalog found under {} (sync first)",
+        state.display()
+    ))
+}
+
+fn select_source_release<'a>(
+    local: &'a opifex_catalog::Local,
+    id: &str,
+    arch: &str,
+    version: Option<&str>,
+) -> Result<&'a opifex_catalog::Release, String> {
+    let release = match version {
+        None => match local.latest(id, arch) {
+            Some(r) => r,
+            None => {
+                if local
+                    .releases
+                    .iter()
+                    .any(|r| r.id == id && (r.arch == arch || r.arch == opifex_catalog::font::ARCH))
+                {
+                    return Err(format!(
+                        "source: all releases of {id} ({arch}) have been yanked"
+                    ));
+                }
+                return Err(format!(
+                    "source: release {id} ({arch}) not found in synced catalog"
+                ));
+            }
+        },
+        Some(ver) => {
+            if local.is_revoked(id, ver) {
+                return Err(format!("source: release {id} {ver} has been revoked"));
+            }
+            if local.yanked.iter().any(|(i, v)| i == id && v == ver) {
+                return Err(format!("source: release {id} {ver} has been yanked"));
+            }
+            local
+                .releases
+                .iter()
+                .find(|r| r.id == id && r.version == ver && r.arch == arch)
+                .or_else(|| {
+                    local.releases.iter().find(|r| {
+                        r.id == id && r.version == ver && r.arch == opifex_catalog::font::ARCH
+                    })
+                })
+                .ok_or_else(|| {
+                    format!("source: release {id} {ver} ({arch}) not found in synced catalog")
+                })?
+        }
+    };
+    if local.is_revoked(&release.id, &release.version) {
+        return Err(format!(
+            "source: release {} {} has been revoked",
+            release.id, release.version
+        ));
+    }
+    Ok(release)
+}
+
+fn resolve_fabrica_bin(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        return validate_fabrica_bin(p);
+    }
+
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("fabrica"));
+        }
+    }
+    candidates.push(PathBuf::from(SYSTEM_FABRICA_BIN));
+
+    for cand in candidates {
+        match std::fs::symlink_metadata(&cand) {
+            Ok(_) => return validate_fabrica_bin(&cand),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("source: fabrica {}: {e}", cand.display())),
+        }
+    }
+
+    Err(format!(
+        "source: fabrica binary not found (checked sibling of opifex and {SYSTEM_FABRICA_BIN}; pass --fabrica <path>)"
+    ))
+}
+
+fn validate_fabrica_bin(p: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = std::fs::symlink_metadata(p)
+        .map_err(|e| format!("source: fabrica {}: {e}", p.display()))?;
+    check_fabrica_metadata(p, &meta)?;
+
+    let canon = std::fs::canonicalize(p)
+        .map_err(|e| format!("source: fabrica {}: {e}", p.display()))?;
+    if !canon.is_absolute() {
+        return Err(format!(
+            "source: fabrica {} did not resolve to an absolute path",
+            p.display()
+        ));
+    }
+    let canon_meta = std::fs::symlink_metadata(&canon)
+        .map_err(|e| format!("source: fabrica {}: {e}", canon.display()))?;
+    check_fabrica_metadata(&canon, &canon_meta)?;
+    if (canon_meta.dev(), canon_meta.ino()) != (meta.dev(), meta.ino()) {
+        return Err(format!(
+            "source: fabrica {} changed during verification",
+            p.display()
+        ));
+    }
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    for (depth, anc) in canon.ancestors().skip(1).enumerate() {
+        let pm = std::fs::symlink_metadata(anc)
+            .map_err(|e| format!("source: fabrica ancestor {}: {e}", anc.display()))?;
+        let pmode = pm.mode();
+        if pmode & 0o002 != 0 && (pmode & 0o1000 == 0 || (depth == 0 && euid == 0)) {
+            return Err(format!(
+                "source: fabrica {}: refusing binary in world-writable directory {} (mode {:04o})",
+                canon.display(),
+                anc.display(),
+                pmode & 0o7777
+            ));
+        }
+    }
+    Ok(canon)
+}
+
+fn check_fabrica_metadata(p: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "source: fabrica {}: symlinks are not allowed",
+            p.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "source: fabrica {}: not a regular file",
+            p.display()
+        ));
+    }
+    let mode = meta.mode();
+    if mode & 0o002 != 0 {
+        return Err(format!(
+            "source: fabrica {}: refusing world-writable binary (mode {:04o})",
+            p.display(),
+            mode & 0o7777
+        ));
+    }
+    if mode & 0o6000 != 0 {
+        return Err(format!(
+            "source: fabrica {}: refusing setuid/setgid binary (mode {:04o})",
+            p.display(),
+            mode & 0o7777
+        ));
+    }
+    if mode & 0o111 == 0 {
+        return Err(format!(
+            "source: fabrica {}: binary is not executable (mode {:04o})",
+            p.display(),
+            mode & 0o7777
+        ));
+    }
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if euid == 0 {
+        if meta.uid() != 0 {
+            return Err(format!(
+                "source: fabrica {}: must be root-owned when invoked as root",
+                p.display()
+            ));
+        }
+        if mode & 0o020 != 0 {
+            return Err(format!(
+                "source: fabrica {}: refusing group-writable binary when invoked as root",
+                p.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn write_temp_release(release: &opifex_catalog::Release) -> Result<TempReleaseFile, String> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+    let release_toml =
+        toml::to_string(release).map_err(|e| format!("source: serialize release: {e}"))?;
+    if release_toml.len() > MAX_RELEASE_TOML_BYTES {
+        return Err(format!(
+            "source: serialized release exceeds {MAX_RELEASE_TOML_BYTES} byte limit"
+        ));
+    }
+
+    let mut rand_bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut rand_bytes))
+        .map_err(|e| format!("source: /dev/urandom: {e}"))?;
+
+    let dir = std::env::temp_dir().join(format!(
+        "opifex-source-{}",
+        opifex_catalog::hex(&rand_bytes)
+    ));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("source: create private temp dir: {e}"))?;
+
+    let tmp = TempReleaseFile {
+        file: dir.join("release.toml"),
+        dir,
+    };
+    std::fs::set_permissions(&tmp.dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("source: chmod temp dir: {e}"))?;
+
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp.file)
+        .map_err(|e| format!("source: create release temp file: {e}"))?;
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("source: chmod release temp file: {e}"))?;
+    f.write_all(release_toml.as_bytes())
+        .map_err(|e| format!("source: write release temp file: {e}"))?;
+    f.sync_all()
+        .map_err(|e| format!("source: sync release temp file: {e}"))?;
+    drop(f);
+
+    Ok(tmp)
+}
+
 
