@@ -22,7 +22,7 @@ use crate::backend::{Dev, WatchFn};
 use crate::sys;
 use core::ffi::{c_int, c_long, c_void};
 use core::pin::Pin;
-use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use kpi::bindings::{self, file, knote, thread};
 use kpi::boxed::Box;
 use kpi::event::{FilterOps, Knote, SelInfo};
@@ -49,6 +49,8 @@ pub struct SyncObj {
     state: Mutex<State>,
     fast_value: AtomicU64,
     fast_error: AtomicI32,
+    pending_slot: AtomicI32,
+    pending_seq: AtomicU32,
     dev: Dev,
     _count: LiveCount,
 }
@@ -145,6 +147,11 @@ impl SyncObj {
         mtx_lock(&self.state).value
     }
 
+    pub fn hint_uq(&self, slot: c_int, seq: u32) {
+        self.pending_seq.store(seq, Ordering::Relaxed);
+        self.pending_slot.store(slot, Ordering::Release);
+    }
+
     /// Wait until the timeline reaches `value`, for at most `timeout_ms` (0: check once).
     /// Returns an errno: 0, the sticky error, EINTR/ERESTART on a signal, or EWOULDBLOCK.
     pub fn wait(&self, value: u64, timeout_ms: u32) -> c_int {
@@ -152,16 +159,36 @@ impl SyncObj {
             return 0;
         }
         if timeout_ms != 0 && self.fast_error.load(Ordering::Acquire) == 0 {
-            // Micro-dispatches complete within a few microseconds; bounded lockless
-            // polling avoids sleep/wakeup overhead while keeping the mutex free for the ISR.
-            let spin_end = sbinuptime().saturating_add(SBT_1MS / 25);
-            while sbinuptime() < spin_end {
-                core::hint::spin_loop();
-                if self.fast_value.load(Ordering::Acquire) >= value {
-                    return 0;
-                }
-                if self.fast_error.load(Ordering::Acquire) != 0 {
-                    break;
+            let spin_us = self.dev.syncobj_spin_us();
+            if spin_us > 0 {
+                // Micro-dispatches complete within tens of microseconds; poll the fast atomic
+                // state and hardware fence before falling back to mutex sleep/wakeup.
+                let spin_sbt = ((spin_us as i64).saturating_mul(SBT_1MS)) / 1000;
+                let spin_end = sbinuptime().saturating_add(spin_sbt);
+                let mut iters: u32 = 0;
+                while sbinuptime() < spin_end {
+                    if self.fast_value.load(Ordering::Acquire) >= value {
+                        return 0;
+                    }
+                    if self.fast_error.load(Ordering::Acquire) != 0 {
+                        break;
+                    }
+                    if Dev::should_yield() {
+                        break;
+                    }
+                    if (iters & 31) == 0 {
+                        let slot = self.pending_slot.load(Ordering::Acquire);
+                        if slot >= 0 {
+                            let seq = self.pending_seq.load(Ordering::Relaxed);
+                            if self.dev.uq_try_retire(slot, seq)
+                                && self.fast_value.load(Ordering::Acquire) >= value
+                            {
+                                return 0;
+                            }
+                        }
+                    }
+                    core::hint::spin_loop();
+                    iters = iters.wrapping_add(1);
                 }
             }
         }
@@ -229,6 +256,8 @@ pub fn create_fd(dev: Dev) -> Result<c_int> {
             }),
             fast_value: AtomicU64::new(0),
             fast_error: AtomicI32::new(0),
+            pending_slot: AtomicI32::new(-1),
+            pending_seq: AtomicU32::new(0),
             dev,
             _count: LiveCount::new(dev),
         },
@@ -314,6 +343,15 @@ pub unsafe extern "C" fn amd_syncobj_fget(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn amd_syncobj_signal(so: *mut sys::atrium_amd_syncobj, value: u64) {
     unsafe { SyncObj::from_c(so) }.signal(value);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn amd_syncobj_hint_uq(
+    so: *mut sys::atrium_amd_syncobj,
+    slot: c_int,
+    seq: u32,
+) {
+    unsafe { SyncObj::from_c(so) }.hint_uq(slot, seq);
 }
 
 #[unsafe(no_mangle)]

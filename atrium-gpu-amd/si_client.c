@@ -1386,6 +1386,8 @@ amd_si_uq_submit_multi(struct atrium_amd_softc *sc, int slot, uint64_t ib,
 					sos[i], values[i], seq
 				    };
 				u->n++;
+				if (sos[i] != NULL)
+					amd_syncobj_hint_uq(sos[i], slot, seq);
 			}
 			if (!callout_pending(&c->uq_poll))
 				callout_reset(&c->uq_poll, hz / 20,
@@ -1394,6 +1396,27 @@ amd_si_uq_submit_multi(struct atrium_amd_softc *sc, int slot, uint64_t ib,
 	}
 	mtx_unlock(&sc->lock);
 	return (err);
+}
+
+int
+amd_si_uq_try_retire(struct atrium_amd_softc *sc, int slot, uint32_t seq)
+{
+	struct amd_si_client *c = sc != NULL ? sc->si_client : NULL;
+	struct si_uq *u;
+	u_int n = 0;
+
+	if (c == NULL || slot < 0 || slot >= AMD_UQ_SLOTS)
+		return (0);
+	if (!mtx_trylock(&sc->lock))
+		return (0);
+	u = &c->uq[slot];
+	if (u->hw != NULL && !u->dead && u->n > 0 &&
+	    fence_passed(amd_mes12_uq_fence(u->hw), seq)) {
+		n = si_uq_retire(c, slot);
+		c->uq_retired_poll += n;
+	}
+	mtx_unlock(&sc->lock);
+	return ((int)n);
 }
 
 /*

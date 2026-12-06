@@ -448,6 +448,10 @@ fn power_plan_only_lowers() {
     assert_eq!(clamp_gfxoff_delay_ms(0), 0);
     assert_eq!(clamp_gfxoff_delay_ms(250), GFXOFF_DELAY_DEFAULT_MS);
     assert_eq!(clamp_gfxoff_delay_ms(5000), GFXOFF_DELAY_MAX_MS);
+    assert_eq!(clamp_syncobj_spin_us(-10), 0);
+    assert_eq!(clamp_syncobj_spin_us(0), 0);
+    assert_eq!(clamp_syncobj_spin_us(250), SYNCOBJ_SPIN_DEFAULT_US);
+    assert_eq!(clamp_syncobj_spin_us(5000), SYNCOBJ_SPIN_MAX_US);
     assert_eq!(clamp_soft_min_mhz(0, 400, 3100), 0);
     assert_eq!(clamp_soft_min_mhz(100, 400, 3100), 400);
     assert_eq!(clamp_soft_min_mhz(2500, 400, 3100), 2500);

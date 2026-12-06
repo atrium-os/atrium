@@ -18,7 +18,7 @@ fn dispatch_packets_are_well_formed() {
     let mut b = Blob::compute();
     emit_dispatch(&mut b, &Dispatch {
         shader_va: 0x1_0000_0000, vgprs: 3, user_sgprs: vec![0x1000, 0x1],
-        threads: [64, 1, 1], groups: [1, 1, 1], wave32: true, lds_bytes: 0, scratch: None,
+        threads: [64, 1, 1], groups: [1, 1, 1], wave32: true, wgp_mode: false, lds_bytes: 0, scratch: None,
     });
     b.pad(8);
     assert_eq!(b.dw.len() % 8, 0);
@@ -96,6 +96,7 @@ fn dispatch_indirect_emits_mec_and_gfx_forms_and_validates() {
         threads: [64, 1, 1],
         indirect_va: 0x2_0000_1000,
         wave32: true,
+        wgp_mode: false,
         lds_bytes: 1024,
         scratch: None,
     };
@@ -184,4 +185,15 @@ fn emit_dispatch_direct_only_emits_5_dword_packet_with_expected_initiator() {
         | (1 << regs::compute_dispatch_initiator::FORCE_START_AT_000_SHIFT)
         | (1 << regs::compute_dispatch_initiator::CS_W32_EN_SHIFT);
     assert_eq!(b.dw[4], expected_init);
+
+    let mut w64 = Blob::compute();
+    emit_dispatch(&mut w64, &Dispatch {
+        shader_va: 0x1_0000_0000, vgprs: 4, user_sgprs: vec![0x1000, 0x1],
+        threads: [64, 1, 1], groups: [2, 1, 1], wave32: false, wgp_mode: true, lds_bytes: 0, scratch: None,
+    });
+    let r1_pos = w64.dw.windows(2).position(|w| w[0] >> 8 & 0xff == 0x76 && w[1] == abs(regs::COMPUTE_PGM_RSRC1) - SH_REG_START).unwrap();
+    assert_ne!(w64.dw[r1_pos + 2] & regs::compute_pgm_rsrc1::WGP_MODE_MASK, 0);
+    assert_eq!(w64.dw[r1_pos + 2] & regs::compute_pgm_rsrc1::VGPRS_MASK, 0);
+    let init_w64 = w64.dw.last().copied().unwrap();
+    assert_eq!(init_w64 & (1 << regs::compute_dispatch_initiator::CS_W32_EN_SHIFT), 0);
 }

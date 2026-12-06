@@ -50,6 +50,7 @@ pub fn write_42_at(code_va: u64, data_va: u64) -> Case {
         threads: [64, 1, 1],
         groups: [1, 1, 1],
         wave32: true,
+        wgp_mode: false,
         lds_bytes: 0,
         scratch: None,
     });
@@ -214,7 +215,7 @@ pub fn desktop(name: &str, spv: &str, nodes: u32, record: u32) -> Option<Case> {
     }
     let mut ib = Blob::compute();
     ib.acquire_all();
-    emit_dispatch(&mut ib, &Dispatch { shader_va: CODE_VA, vgprs: bin.vgprs, user_sgprs: user, threads: bin.local_size, groups: [groups, 1, 1], wave32: true, lds_bytes: bin.lds_bytes, scratch: ring });
+    emit_dispatch(&mut ib, &Dispatch { shader_va: CODE_VA, vgprs: bin.vgprs, user_sgprs: user, threads: bin.local_size, groups: [groups, 1, 1], wave32: true, wgp_mode: false, lds_bytes: bin.lds_bytes, scratch: ring });
     ib.pad(8);
     let (code, ib_off, ib_dw) = code_buffer(&bin.code, &ib);
 
@@ -287,7 +288,7 @@ pub fn tierb(name: &str) -> Option<Case> {
     }
     let mut ib = Blob::compute();
     ib.acquire_all();
-    emit_dispatch(&mut ib, &Dispatch { shader_va: CODE_VA, vgprs: bin.vgprs, user_sgprs: user, threads: bin.local_size, groups: [1, 1, 1], wave32: true, lds_bytes: bin.lds_bytes, scratch: ring });
+    emit_dispatch(&mut ib, &Dispatch { shader_va: CODE_VA, vgprs: bin.vgprs, user_sgprs: user, threads: bin.local_size, groups: [1, 1, 1], wave32: true, wgp_mode: false, lds_bytes: bin.lds_bytes, scratch: ring });
     ib.pad(8);
     let (code, ib_off, ib_dw) = code_buffer(&bin.code, &ib);
     buffers.insert(0, code);
@@ -405,7 +406,7 @@ fn one_lane_case(name: String, sh: Vec<u32>, vgprs: u32, wave32: bool, rsrc2_ext
     let user = vec![DATA_VA as u32, (DATA_VA >> 32) as u32];
     let mut ib = Blob::compute();
     ib.acquire_all();
-    emit_dispatch(&mut ib, &Dispatch { shader_va: CODE_VA, vgprs, user_sgprs: user.clone(), threads: [1, 1, 1], groups: [1, 1, 1], wave32, lds_bytes: 0, scratch: None });
+    emit_dispatch(&mut ib, &Dispatch { shader_va: CODE_VA, vgprs, user_sgprs: user.clone(), threads: [1, 1, 1], groups: [1, 1, 1], wave32, wgp_mode: false, lds_bytes: 0, scratch: None });
     if rsrc2_extra != 0 {
         // Re-issue RSRC2 just before the DISPATCH_DIRECT (header + 4 dwords).
         let n = ib.dw.len();
@@ -560,7 +561,7 @@ fn scratch_probe_stores() -> Vec<u32> {
 fn scratch_case_at(name: String, code_va: u64, sh: Vec<u32>, vgprs: u32, groups: u32, ring: atrium_rdna4_cmd::Scratch, user: Vec<u32>, mut buffers: Vec<Buffer>) -> Case {
     let mut ib = Blob::compute();
     ib.acquire_all();
-    emit_dispatch(&mut ib, &Dispatch { shader_va: code_va, vgprs, user_sgprs: user, threads: [32, 1, 1], groups: [groups, 1, 1], wave32: true, lds_bytes: 0, scratch: Some(ring) });
+    emit_dispatch(&mut ib, &Dispatch { shader_va: code_va, vgprs, user_sgprs: user, threads: [32, 1, 1], groups: [groups, 1, 1], wave32: true, wgp_mode: false, lds_bytes: 0, scratch: Some(ring) });
     ib.pad(8);
     let mut code = words_to_bytes(&sh);
     assert!(code.len() <= IB_OFFSET as usize, "shader larger than the code slot");

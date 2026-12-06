@@ -652,7 +652,25 @@ mod hw {
     use std::collections::HashMap;
     use std::mem::ManuallyDrop;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+    fn wgp_mode_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("ATRIUM_RDNA4_WGP_MODE")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        })
+    }
+
+    fn wave64_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("ATRIUM_RDNA4_WAVE64")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        })
+    }
 
     const MAX_BUFFERS: usize = 4096;
     const MAX_PIPELINES: usize = 1024;
@@ -950,6 +968,8 @@ mod hw {
         local_size: [u32; 3],
         lds_bytes: u32,
         scratch_dwords: u32,
+        uses_barrier: bool,
+        wave64_safe: bool,
     }
 
     struct CompiledFsVariant {
@@ -2688,6 +2708,8 @@ mod hw {
                     local_size: bin.local_size,
                     lds_bytes: bin.lds_bytes,
                     scratch_dwords: bin.scratch_dwords,
+                    uses_barrier: bin.uses_barrier,
+                    wave64_safe: bin.wave64_safe,
                 });
             }
             let p = self
@@ -2721,6 +2743,8 @@ mod hw {
                 local_size: bin.local_size,
                 lds_bytes: bin.lds_bytes,
                 scratch_dwords: bin.scratch_dwords,
+                uses_barrier: bin.uses_barrier,
+                wave64_safe: bin.wave64_safe,
             })
         }
 
@@ -2899,6 +2923,7 @@ mod hw {
                     threads: local_size,
                     groups,
                     wave32: true,
+                    wgp_mode: false,
                     lds_bytes,
                     scratch,
                 },
@@ -3807,17 +3832,21 @@ mod hw {
             let mut comp_blob = Blob::compute();
             comp_blob.acquire_all();
             let mut comp_has_work = false;
-            type ComputeStateKey = (u64, u32, Vec<u32>, [u32; 3], u32, Option<(u64, u32, u32)>);
+            let mut comp_flushed = false;
+            type ComputeStateKey = (u64, u32, Vec<u32>, [u32; 3], u32, Option<(u64, u32, u32)>, bool, bool);
             let mut last_compute_state: Option<ComputeStateKey> = None;
             let mut pending_compute_queries = PendingQueryWrites::default();
 
             let flush_compute = |st: &mut DirectState,
                                  blob: &mut Blob,
                                  has_work: &mut bool,
+                                 flushed: &mut bool,
                                  pending: &mut PendingQueryWrites|
              -> Result<(), String> {
                 if *has_work {
-                    blob.cs_partial_flush();
+                    if !*flushed {
+                        blob.cs_partial_flush();
+                    }
                     blob.wb_l2();
                     blob.pad(8);
                     st.submit_ib(&blob.dw, ENGINE_COMPUTE, false)?;
@@ -3825,6 +3854,7 @@ mod hw {
                     *blob = Blob::compute();
                     blob.acquire_all();
                     *has_work = false;
+                    *flushed = false;
                 }
                 Ok(())
             };
@@ -3852,13 +3882,17 @@ mod hw {
 
             let drain_deferred_ts_to_compute = |comp_blob: &mut Blob,
                                                 comp_has_work: &mut bool,
+                                                comp_flushed: &mut bool,
                                                 pending_compute: &mut PendingQueryWrites,
                                                 deferred: &mut Vec<(u64, ResourceId, u32)>|
              -> Result<(), String> {
                 for (va, pid, q) in deferred.drain(..) {
-                    comp_blob.cs_partial_flush();
+                    if *comp_has_work && !*comp_flushed {
+                        comp_blob.cs_partial_flush();
+                        *comp_flushed = true;
+                    }
                     comp_blob
-                        .write_timestamp(va, true)
+                        .write_timestamp(va, false)
                         .map_err(|e| format!("compute write_timestamp failed: {e}"))?;
                     *comp_has_work = true;
                     pending_compute.push(pid, q);
@@ -3895,6 +3929,7 @@ mod hw {
                     drain_deferred_ts_to_compute(
                         &mut comp_blob,
                         &mut comp_has_work,
+                        &mut comp_flushed,
                         &mut pending_compute_queries,
                         &mut deferred_ts,
                     )?;
@@ -3929,6 +3964,7 @@ mod hw {
                         if comp_has_work {
                             comp_blob.cs_partial_flush();
                             comp_blob.acquire_l1();
+                            comp_flushed = true;
                         }
                     }
                     FrameOp::BindPipeline => {
@@ -3996,11 +4032,12 @@ mod hw {
                             drain_deferred_ts_to_compute(
                                 &mut comp_blob,
                                 &mut comp_has_work,
+                                &mut comp_flushed,
                                 &mut pending_compute_queries,
                                 &mut deferred_ts,
                             )?;
                         }
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                         let parsed = parse_begin_render_pass(body)?;
                         let (color_ids, sample_count, width, height) = if parsed.target_image_id != 0 {
                             let tid = ResourceId(parsed.target_image_id);
@@ -4385,7 +4422,7 @@ mod hw {
                         let rp = active_rp
                             .as_mut()
                             .ok_or("ClearAttachments outside render pass")?;
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                         Self::apply_rp_pre_clears(st, rp)?;
                         Self::flush_rp_builder(st, rp)?;
 
@@ -4821,7 +4858,7 @@ mod hw {
                             return Err("EndRenderPass non-empty body".into());
                         }
                         let mut rp = active_rp.take().ok_or("EndRenderPass without active pass")?;
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                         Self::apply_rp_pre_clears(st, &mut rp)?;
                         if let Some(built) = Self::finish_rp_builder(&mut rp)? {
                             trailing_gfx = Some(built);
@@ -4874,7 +4911,7 @@ mod hw {
                             return Err("SetEvent inside active render pass".into());
                         }
                         let _cmd = SetEventCmd::from_bytes(body).map_err(|e| e.to_string())?;
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                         comp_blob.acquire_all();
                     }
                     FrameOp::ResetEvent => {
@@ -4882,7 +4919,7 @@ mod hw {
                             return Err("ResetEvent inside active render pass".into());
                         }
                         let _cmd = ResetEventCmd::from_bytes(body).map_err(|e| e.to_string())?;
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                     }
                     FrameOp::WaitEvents => {
                         let cmd = WaitEventsCmd::from_bytes(body).map_err(|e| e.to_string())?;
@@ -4890,11 +4927,11 @@ mod hw {
                             return Err("WaitEvents event count out of bounds".into());
                         }
                         if let Some(ref mut rp) = active_rp {
-                            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                             Self::apply_rp_pre_clears(st, rp)?;
                             Self::flush_rp_builder(st, rp)?;
                         } else {
-                            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                             comp_blob.acquire_all();
                         }
                     }
@@ -4903,7 +4940,16 @@ mod hw {
                             return Err("compute dispatch inside active render pass".into());
                         }
                         let pid = bound_compute.ok_or("Dispatch without bound compute pipeline")?;
-                        let (code_va, abi, vgprs, local_size, lds_bytes, scratch_dwords) = {
+                        let (
+                            code_va,
+                            abi,
+                            vgprs,
+                            local_size,
+                            lds_bytes,
+                            scratch_dwords,
+                            uses_barrier,
+                            wave64_safe,
+                        ) = {
                             let p = st
                                 .compute_pipelines
                                 .get(&pid)
@@ -4915,12 +4961,16 @@ mod hw {
                                 p.local_size,
                                 p.lds_bytes,
                                 p.scratch_dwords,
+                                p.uses_barrier,
+                                p.wave64_safe,
                             )
                         };
+                        let use_wave32 = !(wave64_enabled() && wave64_safe);
+                        let use_wgp = wgp_mode_enabled() && !uses_barrier && lds_bytes == 0;
                         let push_va = if abi.push {
                             if push_dirty || last_push_va.is_none() {
                                 if push_slot >= PUSH_RING_SLOTS {
-                                    flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                                    flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                                     push_slot = 0;
                                 }
                                 let va = st.write_push_slot(push_slot, &push_data)?;
@@ -4942,7 +4992,7 @@ mod hw {
                                 Some(cached_va)
                             } else {
                                 if desc_slab_cursor + DESC_SLAB_RESERVE > DESC_SLAB_RING_BYTES as usize {
-                                    flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                                    flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                                     desc_slab_cursor = 0;
                                 }
                                 let table = st.pack_descriptor_table(
@@ -4951,7 +5001,7 @@ mod hw {
                                     &mut desc_slab_cursor,
                                 )?;
                                 if desc_slot >= DESC_RING_SLOTS {
-                                    flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                                    flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                                     desc_slot = 0;
                                 }
                                 let va = st.write_desc_slot(desc_slot, &table)?;
@@ -4983,11 +5033,13 @@ mod hw {
                                 local_size,
                                 lds_bytes,
                                 scratch_key,
+                                use_wave32,
+                                use_wgp,
                             );
                             if comp_has_work
                                 && last_compute_state.as_ref().is_some_and(|prev| *prev == state_key)
                             {
-                                emit_dispatch_direct_only(&mut comp_blob, groups, [0; 3], true);
+                                emit_dispatch_direct_only(&mut comp_blob, groups, [0; 3], use_wave32);
                             } else {
                                 emit_dispatch_at(
                                     &mut comp_blob,
@@ -4997,7 +5049,8 @@ mod hw {
                                         user_sgprs,
                                         threads: local_size,
                                         groups,
-                                        wave32: true,
+                                        wave32: use_wave32,
+                                        wgp_mode: use_wgp,
                                         lds_bytes,
                                         scratch,
                                     },
@@ -5006,6 +5059,7 @@ mod hw {
                             }
                             last_compute_state = Some(state_key);
                             comp_has_work = true;
+                            comp_flushed = false;
                         } else if op == FrameOp::DispatchBase {
                             let cmd =
                                 DispatchBaseCmd::from_bytes(body).map_err(|e| e.to_string())?;
@@ -5028,7 +5082,8 @@ mod hw {
                                         user_sgprs,
                                         threads: local_size,
                                         groups,
-                                        wave32: true,
+                                        wave32: use_wave32,
+                                        wgp_mode: use_wgp,
                                         lds_bytes,
                                         scratch,
                                     },
@@ -5038,6 +5093,7 @@ mod hw {
                                 comp_blob.acquire_l1();
                                 last_compute_state = None;
                                 comp_has_work = true;
+                                comp_flushed = false;
                             }
                         } else {
                             if body.len() != 16 {
@@ -5072,7 +5128,8 @@ mod hw {
                                     vgprs,
                                     user_sgprs,
                                     threads: local_size,
-                                    wave32: true,
+                                    wave32: use_wave32,
+                                    wgp_mode: use_wgp,
                                     lds_bytes,
                                     scratch,
                                 },
@@ -5080,6 +5137,7 @@ mod hw {
                             .map_err(|e| format!("dispatch_indirect failed: {e}"))?;
                             last_compute_state = None;
                             comp_has_work = true;
+                            comp_flushed = false;
                         }
                     }
                     FrameOp::FillBuffer => {
@@ -5127,6 +5185,7 @@ mod hw {
                             comp_blob.dma_fill(dst_va, bytes, word);
                             comp_blob.acquire_all();
                             comp_has_work = true;
+                            comp_flushed = false;
                         }
                     }
                     FrameOp::UpdateBuffer => {
@@ -5164,6 +5223,7 @@ mod hw {
                                 st,
                                 &mut comp_blob,
                                 &mut comp_has_work,
+                                &mut comp_flushed,
                                 &mut pending_compute_queries,
                             )?;
                             upload_cursor = 0;
@@ -5173,6 +5233,7 @@ mod hw {
                         comp_blob.dma_copy(dst_va, src_va, cmd.data.len() as u64);
                         comp_blob.acquire_all();
                         comp_has_work = true;
+                        comp_flushed = false;
                     }
                     FrameOp::ClearColorImage => {
                         if active_rp.is_some() {
@@ -5236,6 +5297,7 @@ mod hw {
                                     comp_blob.dma_fill(base_va, logical_bytes, word);
                                     comp_blob.acquire_all();
                                     comp_has_work = true;
+                                    comp_flushed = false;
                                 }
                             } else {
                                 for r in &resolved {
@@ -5260,12 +5322,14 @@ mod hw {
                                                         st,
                                                         &mut comp_blob,
                                                         &mut comp_has_work,
+                                                        &mut comp_flushed,
                                                         &mut pending_compute_queries,
                                                     )?;
                                                 }
                                                 comp_blob.dma_fill(sub_va, sub_bytes, word);
                                                 comp_blob.acquire_all();
                                                 comp_has_work = true;
+                                                comp_flushed = false;
                                             }
                                         }
                                     }
@@ -5276,6 +5340,7 @@ mod hw {
                                 st,
                                 &mut comp_blob,
                                 &mut comp_has_work,
+                                &mut comp_flushed,
                                 &mut pending_compute_queries,
                             )?;
                             if samples == 4 {
@@ -5386,12 +5451,14 @@ mod hw {
                                                 st,
                                                 &mut comp_blob,
                                                 &mut comp_has_work,
+                                                &mut comp_flushed,
                                                 &mut pending_compute_queries,
                                             )?;
                                         }
                                         comp_blob.dma_fill(z_va, one_layer_bytes, z_word);
                                         comp_blob.acquire_all();
                                         comp_has_work = true;
+                                        comp_flushed = false;
                                     }
                                 }
                             }
@@ -5413,12 +5480,14 @@ mod hw {
                                                     st,
                                                     &mut comp_blob,
                                                     &mut comp_has_work,
+                                                    &mut comp_flushed,
                                                     &mut pending_compute_queries,
                                                 )?;
                                             }
                                             comp_blob.dma_fill(layer_sva, s_layer_bytes, s_word);
                                             comp_blob.acquire_all();
                                             comp_has_work = true;
+                                            comp_flushed = false;
                                         }
                                     }
                                 }
@@ -5458,13 +5527,14 @@ mod hw {
                             comp_blob.dma_copy(dva, sva, r.size);
                             comp_blob.acquire_all();
                             comp_has_work = true;
+                            comp_flushed = false;
                         }
                     }
                     FrameOp::CopyBufToImg => {
                         if active_rp.is_some() {
                             return Err("CopyBufToImg inside active render pass".into());
                         }
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                         let (buf_id, img_id, regions) =
                             parse_buf_img_copy_regions(body, "CopyBufToImg")?;
                         let img = ResourceId(img_id);
@@ -5597,7 +5667,7 @@ mod hw {
                         if active_rp.is_some() {
                             return Err("CopyImgToBuf inside active render pass".into());
                         }
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                         let (img_id, buf_id, regions) =
                             parse_buf_img_copy_regions(body, "CopyImgToBuf")?;
                         let img = ResourceId(img_id);
@@ -5725,7 +5795,7 @@ mod hw {
                         if active_rp.is_some() {
                             return Err("CopyImage inside active render pass".into());
                         }
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                         let cmd = CopyImageCmd::from_bytes(body).map_err(|e| e.to_string())?;
                         let src_id = ResourceId(cmd.src_image_id);
                         let dst_id = ResourceId(cmd.dst_image_id);
@@ -5794,7 +5864,7 @@ mod hw {
                         if active_rp.is_some() {
                             return Err("Blit inside active render pass".into());
                         }
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                         let (src_id_raw, dst_id_raw, filter, regions) = parse_blit_regions(body)?;
                         let src_id = ResourceId(src_id_raw);
                         let dst_id = ResourceId(dst_id_raw);
@@ -5895,7 +5965,7 @@ mod hw {
                         if active_rp.is_some() {
                             return Err("ResolveImage inside active render pass".into());
                         }
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                         let cmd = ResolveImageCmd::from_bytes(body).map_err(|e| e.to_string())?;
 
                         let src_target_id = if let Some(v) = st.image_views.get(&ResourceId(cmd.src_image_id)) {
@@ -6038,7 +6108,7 @@ mod hw {
                                 |_| Err("unexpected ResolveImage slab lookup".into()),
                             )?;
                             if desc_slot >= DESC_RING_SLOTS {
-                                flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                                flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                                 desc_slot = 0;
                             }
                             let desc_table_va = st.write_desc_slot(desc_slot, &table)?;
@@ -6048,7 +6118,7 @@ mod hw {
 
                             for r in &cmd.regions {
                                 if push_slot >= PUSH_RING_SLOTS {
-                                    flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                                    flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                                     push_slot = 0;
                                 }
                                 let mut resolve_push = [0u8; MAX_PUSH_BYTES];
@@ -6087,6 +6157,7 @@ mod hw {
                                         threads: local_size,
                                         groups,
                                         wave32: true,
+                                        wgp_mode: false,
                                         lds_bytes,
                                         scratch,
                                     },
@@ -6094,10 +6165,12 @@ mod hw {
                                 );
                                 last_compute_state = None;
                                 comp_has_work = true;
+                                comp_flushed = false;
                             }
                             if comp_has_work {
                                 comp_blob.cs_partial_flush();
                                 comp_blob.acquire_l1();
+                                comp_flushed = true;
                             }
                         }
                     }
@@ -6105,7 +6178,7 @@ mod hw {
                         if active_rp.is_some() {
                             return Err("BuildAccelerationStructures inside render pass".into());
                         }
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                         let cmd = BuildAccelerationStructuresCmd::from_bytes(body)
                             .map_err(|e| e.to_string())?;
                         for entry in &cmd.entries {
@@ -6396,7 +6469,7 @@ mod hw {
                         let push_va = if abi.push {
                             if push_dirty || last_push_va.is_none() {
                                 if push_slot >= PUSH_RING_SLOTS {
-                                    flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                                    flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                                     push_slot = 0;
                                 }
                                 let va = st.write_push_slot(push_slot, &push_data)?;
@@ -6412,7 +6485,7 @@ mod hw {
                         };
                         let desc_table_va = if abi.descriptor_table {
                             if desc_slab_cursor + DESC_SLAB_RESERVE > DESC_SLAB_RING_BYTES as usize {
-                                flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                                flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                                 desc_slab_cursor = 0;
                             }
                             let table = st.pack_descriptor_table(
@@ -6421,7 +6494,7 @@ mod hw {
                                 &mut desc_slab_cursor,
                             )?;
                             if desc_slot >= DESC_RING_SLOTS {
-                                flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                                flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                                 desc_slot = 0;
                             }
                             let va = st.write_desc_slot(desc_slot, &table)?;
@@ -6448,6 +6521,7 @@ mod hw {
                                 threads: local_size,
                                 groups,
                                 wave32: true,
+                                wgp_mode: false,
                                 lds_bytes,
                                 scratch,
                             },
@@ -6455,12 +6529,13 @@ mod hw {
                         );
                         last_compute_state = None;
                         comp_has_work = true;
+                        comp_flushed = false;
                     }
                     FrameOp::ResetQueryPool => {
                         if active_rp.is_some() {
                             return Err("ResetQueryPool inside active render pass".into());
                         }
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                         let cmd = ResetQueryPoolCmd::from_bytes(body).map_err(|e| e.to_string())?;
                         pending_compute_queries.remove_range(
                             ResourceId(cmd.pool_id),
@@ -6516,9 +6591,12 @@ mod hw {
                                 deferred_ts.push((slot_va, pool_id, cmd.query));
                             }
                         } else {
-                            comp_blob.cs_partial_flush();
+                            if !comp_flushed {
+                                comp_blob.cs_partial_flush();
+                                comp_flushed = true;
+                            }
                             comp_blob
-                                .write_timestamp(slot_va, true)
+                                .write_timestamp(slot_va, false)
                                 .map_err(|e| format!("compute write_timestamp failed: {e}"))?;
                             comp_has_work = true;
                             pending_compute_queries.push(pool_id, cmd.query);
@@ -6588,7 +6666,7 @@ mod hw {
                         if active_rp.is_some() {
                             return Err("CopyQueryPoolResults inside active render pass".into());
                         }
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                         let cmd =
                             CopyQueryPoolResultsCmd::from_bytes(body).map_err(|e| e.to_string())?;
                         let (_ready, values, availability) = Self::read_query_pool_results_state(
@@ -6650,10 +6728,11 @@ mod hw {
             drain_deferred_ts_to_compute(
                 &mut comp_blob,
                 &mut comp_has_work,
+                &mut comp_flushed,
                 &mut pending_compute_queries,
                 &mut deferred_ts,
             )?;
-            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
             Ok(())
         }
     }
@@ -7129,6 +7208,8 @@ mod hw {
                     local_size: bin.local_size,
                     lds_bytes: bin.lds_bytes,
                     scratch_dwords: bin.scratch_dwords,
+                    uses_barrier: bin.uses_barrier,
+                    wave64_safe: bin.wave64_safe,
                 },
             );
             Ok(())
@@ -8417,6 +8498,8 @@ mod tests {
             local_size: [1, 1, 1],
             lds_bytes: 0,
             scratch_dwords: 0,
+            uses_barrier: false,
+            wave64_safe: false,
             vs_params: vec![],
             ps_inputs: vec![],
             ps_input_ena: 0,
@@ -9898,6 +9981,8 @@ mod tests {
             sgprs: 8,
             lds_bytes: 0,
             scratch_dwords: 0,
+            uses_barrier: false,
+            wave64_safe: true,
             local_size: [1, 1, 1],
             abi: Abi::for_function(&func),
             vs_params: vec![],
@@ -10549,7 +10634,10 @@ mod tests {
         let bin = atrium_rdna4_compiler::compile(&func).expect("compile_rdna4");
         let dis = atrium_rdna4_compiler::listing(&bin.code);
         assert!(dis.matches("V_FMAAK_F32").count() >= 8, "expected >= 8 V_FMAAK_F32 in:\n{dis}");
-        assert!(bin.vgprs <= 12, "expected <= 12 VGPRs, got {}:\n{dis}", bin.vgprs);
+        assert!(!bin.uses_barrier, "expected !bin.uses_barrier");
+        assert!(bin.vgprs <= 8, "expected <= 8 VGPRs, got {}:\n{dis}", bin.vgprs);
+        assert!(dis.contains("S_MOV_B32"), "expected hoisted SGPR constant S_MOV_B32 in:\n{dis}");
+        assert!(bin.wave64_safe, "expected bin.wave64_safe in (uses_barrier={} lds={} scratch={} local={:?}):\n{dis}", bin.uses_barrier, bin.lds_bytes, bin.scratch_dwords, bin.local_size);
         assert!(!dis.contains("V_MUL_F32"), "unexpected unfused V_MUL_F32 in:\n{dis}");
         assert!(dis.contains("S_CMP_LT_U32"), "expected scalar loop compare in:\n{dis}");
         assert!(dis.contains("S_CBRANCH_SCC1"), "expected scalar loop backedge in:\n{dis}");

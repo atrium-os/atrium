@@ -290,7 +290,14 @@ Throttler classes:
   `3600/1476/1258/2400 MHz` while `gfx_holds > 0`, dropping `active_soft_min_*` to
   `500/417/96/313 MHz` and `wmask=1` prior to `AllowGfxOff`; `IDLE_SAMPLE #2` at 2 s post-daemon:
   `gfx=0, gfx_target_mhz=0, gfx_preds_mhz=0, mem=193, power_w=12 W, busy=0%, bos=0, vms=0`,
-  `IDLE_CHECK PASS`). `SetPptLimit` and `SetSoftMaxByFreq` remain to add to the table.
+  `IDLE_CHECK PASS`). Wave 16 (`wave16-20261206`) added `power.cgcg_disabled` (RO),
+  `power.cgcg_active_disable` (`RW 0/1`, default `0`: opt-in RLC safe-mode CGCG/CGLS disable
+  while held, unconditionally re-enabled prior to `AllowGfxOff`, in `si_down`, `si_watch`, and
+  detach/reinit; left at `0` by default after A/B showed RLC safe-mode hold transitions add
+  `~20–33 us` host wall latency and `+1 us` `W2` GPU time), and `power.syncobj_spin_us` (`RW 0..500`,
+  default `250 us` hardware-fence-aware bounded wait spin; idle verified at `holds=0`,
+  `cgcg_disabled=0`, `gfx=0`, `12 W`, `busy=0%`, `bos=0`, `vms=0`). `SetPptLimit` and
+  `SetSoftMaxByFreq` remain to add to the table.
   **Box test:** a cap step-down shows in package power within 2 s.
 
 Every box run reads the telemetry before and after, and its log goes in

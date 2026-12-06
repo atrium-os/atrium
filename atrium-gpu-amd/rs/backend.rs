@@ -403,6 +403,22 @@ impl Dev {
         Ok(seqno)
     }
 
+    /// True if FreeBSD wants the current thread to yield the CPU.
+    pub fn should_yield() -> bool {
+        unsafe { sys::amd_rs_should_yield() != 0 }
+    }
+
+    /// Bounded adaptive syncobj wait spin window in microseconds (0..=500).
+    pub fn syncobj_spin_us(self) -> u32 {
+        let v = unsafe { sys::amd_rs_syncobj_spin_us(self.0) };
+        if v <= 0 { 0 } else { (v as u32).min(500) }
+    }
+
+    /// Non-blocking check/retire of `slot` up to hardware sequence `seq`.
+    pub fn uq_try_retire(self, slot: c_int, seq: u32) -> bool {
+        unsafe { sys::amd_si_uq_try_retire(self.0, slot, seq) > 0 }
+    }
+
     /// The free rule: preempt every user queue of the VMs in `mask` (`vm_bit`s) once.
     /// Returns the bits whose queues could not be (a BO of theirs waits for them to go).
     /// Sleeps (MES round trips).

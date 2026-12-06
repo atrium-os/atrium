@@ -82,6 +82,8 @@ uint64_t amd_si_uq_preempt(struct atrium_amd_softc *sc, uint64_t mask);
 
 /* C, for Rust (glue.c): the user-mode queue gate, and a queue fd's mmap. */
 int	amd_rs_priv_driver(void);
+int	amd_rs_should_yield(void);
+int	amd_rs_syncobj_spin_us(struct atrium_amd_softc *sc);
 int	amd_rs_is_si(struct atrium_amd_softc *sc);
 int	amd_rs_mmap_object(vm_map_t map, vm_offset_t *addr, vm_size_t size,
 	    vm_prot_t prot, vm_prot_t cap_maxprot, int flags, vm_object_t obj,
@@ -101,6 +103,8 @@ int	amd_si_uq_submit_multi(struct atrium_amd_softc *sc, int slot,
 	    uint64_t ib, uint32_t ib_dw,
 	    struct atrium_amd_syncobj *const *sos, const uint64_t *values,
 	    uint32_t n_out, uint64_t *seqno);
+int	amd_si_uq_try_retire(struct atrium_amd_softc *sc, int slot,
+	    uint32_t seq);
 void	amd_si_uq_scrub(struct atrium_amd_softc *sc,
 	    struct atrium_amd_syncobj *so);
 uint64_t amd_si_uq_vmids(struct atrium_amd_softc *sc);

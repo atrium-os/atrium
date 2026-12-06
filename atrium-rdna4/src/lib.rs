@@ -165,6 +165,7 @@ impl Kernel {
             threads: self.bin.local_size,
             groups,
             wave32: true,
+            wgp_mode: false,
             lds_bytes: self.bin.lds_bytes,
             scratch,
         })

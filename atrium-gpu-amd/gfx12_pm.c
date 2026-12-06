@@ -250,6 +250,43 @@ amd_gfx12_clock_gating(struct atrium_amd_softc *sc, bool enable)
 	return (0);
 }
 
+/*
+ * Toggle only GC 12.0.x coarse-grain clock gating / light sleep (CGCG/CGLS
+ * and 3D CGCG/CGLS) inside RLC safe mode, leaving MGCG/FGCG/SRM untouched.
+ * Used to disable CGCG/CGLS only while work is actively held (gfx_holds > 0)
+ * and restore it unconditionally before AllowGfxOff / detach / idle checks.
+ */
+int
+amd_gfx12_coarse_clock_gating(struct atrium_amd_softc *sc, bool enable)
+{
+	int err;
+
+	if (!gfx12_regs_ok(sc) || (rd(sc, 1, GC12_RLC_CNTL) & 1) == 0)
+		return (ENXIO);
+	err = safe_mode_enter(sc);
+	if (err != 0)
+		return (err);
+	if (enable) {
+		rmw(sc, 1, GC12_RLC_CGTT_MGCG_OVERRIDE,
+		    OVR_GFXIP_CGCG | OVR_GFXIP_CGLS | OVR_GFXIP_GFX3D_CG, 0);
+		rmw(sc, 1, GC12_RLC_CGCG_CGLS_CTRL,
+		    CGCG_IDLE_THR_MASK | CGLS_DELAY_MASK,
+		    (0x36u << CGCG_IDLE_THR_SHIFT) | CGCG_EN |
+		    (0xfu << CGLS_DELAY_SHIFT) | CGLS_EN);
+		rmw(sc, 1, GC12_RLC_CGCG_CGLS_CTRL_3D,
+		    CGCG_IDLE_THR_MASK | CGLS_DELAY_MASK,
+		    (0x36u << CGCG_IDLE_THR_SHIFT) | CGCG_EN |
+		    (0xfu << CGLS_DELAY_SHIFT) | CGLS_EN);
+	} else {
+		rmw(sc, 1, GC12_RLC_CGCG_CGLS_CTRL, CGCG_EN | CGLS_EN, 0);
+		rmw(sc, 1, GC12_RLC_CGCG_CGLS_CTRL_3D, CGCG_EN | CGLS_EN, 0);
+		rmw(sc, 1, GC12_RLC_CGTT_MGCG_OVERRIDE, 0,
+		    OVR_GFXIP_CGCG | OVR_GFXIP_CGLS | OVR_GFXIP_GFX3D_CG);
+	}
+	safe_mode_exit(sc);
+	return (0);
+}
+
 /* GC 12.0.x idle sequence (box-verified on 12.0.1, 2026-11-12). */
 static int
 gc12_idle(struct atrium_amd_softc *sc)

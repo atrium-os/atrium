@@ -104,6 +104,8 @@ pub(crate) struct Isel<'a> {
     fused_mul: HashMap<ValueId, (ValueId, ValueId)>,
     /// 32-bit uniform `Op::Load` already resident in an SGPR before its VGPR copy.
     smem_sgpr: HashMap<ValueId, O>,
+    /// Multi-component uniform `Op::Load` resident in contiguous SGPRs.
+    smem_vec_sgpr: HashMap<ValueId, VR>,
     /// Nesting depth of uniform-exit scalar loops.
     scalar_loop_depth: usize,
     /// Pre-loop hoisted non-inline F32 constants (`bits -> V_MOV_B32 dst`).
@@ -391,6 +393,7 @@ impl<'a> Isel<'a> {
             priv_slots: HashMap::new(),
             fused_mul: HashMap::new(),
             smem_sgpr: HashMap::new(),
+            smem_vec_sgpr: HashMap::new(),
             scalar_loop_depth: 0,
             hoisted_consts: HashMap::new(),
             skip_cmp_values: HashSet::new(),
@@ -483,6 +486,28 @@ impl<'a> Isel<'a> {
         }
     }
 
+    fn is_nonlit_sgpr(&self, o: &O) -> bool {
+        match o {
+            O::PS(_) => true,
+            O::R(vr, _) => self.vregs[*vr as usize].class == Class::S,
+            _ => false,
+        }
+    }
+
+    fn fma_literal_pair_legal(&self, name: &str, sdst: Option<O>, src: &[O], neg: u8) -> bool {
+        if name != "V_FMA_F32" || sdst.is_some() || neg != 0 || src.len() != 3 {
+            return false;
+        }
+        let is_lit = |o: &O| matches!(o, O::Imm(b) if !inline(*b));
+        let fmaak = is_lit(&src[2])
+            && ((self.is_vgpr_operand(&src[0]) && self.is_nonlit_sgpr(&src[1]))
+                || (self.is_vgpr_operand(&src[1]) && self.is_nonlit_sgpr(&src[0])));
+        let fmamk = self.is_vgpr_operand(&src[2])
+            && ((is_lit(&src[0]) && self.is_nonlit_sgpr(&src[1]))
+                || (is_lit(&src[1]) && self.is_nonlit_sgpr(&src[0])));
+        fmaak || fmamk
+    }
+
     fn is_scalar_operand(&self, v: ValueId) -> bool {
         if self.consts.contains_key(&v) || self.smem_sgpr.contains_key(&v) {
             return true;
@@ -497,6 +522,10 @@ impl<'a> Isel<'a> {
 
     /// VALU op with optional scalar destination (`VOP3_SDST_ENC`), materialising extra scalars/literals.
     pub(crate) fn valu_sdst(&mut self, name: &'static str, dst: O, sdst: Option<O>, src: Vec<O>, neg: u8) {
+        if self.fma_literal_pair_legal(name, sdst, &src, neg) {
+            self.mi.push(MI::Valu { name, dst, sdst, src, neg });
+            return;
+        }
         let reserve_last = matches!(
             name,
             "V_CNDMASK_B32" | "V_ADD_CO_CI_U32" | "V_SUB_CO_CI_U32"
@@ -1282,8 +1311,7 @@ impl<'a> Isel<'a> {
             }
             Op::Bin(o, a, b) => {
                 let r = res.unwrap();
-                if self.scalar_loop_depth > 0
-                    && rty == Some(Ty::I32)
+                if rty == Some(Ty::I32)
                     && self.ty(*a) == Ty::I32
                     && self.ty(*b) == Ty::I32
                     && self.u.is_uniform(r)
@@ -1362,6 +1390,30 @@ impl<'a> Isel<'a> {
                     self.valu(name, d, vec![x, y], 0);
                     return Ok(());
                 }
+                let r = res.unwrap();
+                if self.u.is_uniform(r)
+                    && self.ty(*a) == Ty::I32
+                    && self.ty(*b) == Ty::I32
+                    && self.is_scalar_operand(*a)
+                    && self.is_scalar_operand(*b)
+                {
+                    if let Some(sopc_name) = match o {
+                        CmpOp::IEq => Some("S_CMP_EQ_U32"),
+                        CmpOp::INe => Some("S_CMP_LG_U32"),
+                        CmpOp::ULt => Some("S_CMP_LT_U32"),
+                        CmpOp::ULe => Some("S_CMP_LE_U32"),
+                        CmpOp::SLt => Some("S_CMP_LT_I32"),
+                        CmpOp::SLe => Some("S_CMP_LE_I32"),
+                        _ => None,
+                    } {
+                        let sx = self.in_sgpr(*a)?;
+                        let sy = self.in_sgpr(*b)?;
+                        let d = O::R(self.def_s(r), 0);
+                        self.sopc(sopc_name, [sx, sy]);
+                        self.salu("S_CSELECT_B32", d, vec![O::Imm(u32::MAX), O::Imm(0)]);
+                        return Ok(());
+                    }
+                }
                 let (x, y) = (self.src(*a, 0)?, self.src(*b, 0)?);
                 let d = O::R(self.def_s(res.unwrap()), 0);
                 if self.ty(*a) == Ty::BOOL {
@@ -1422,6 +1474,20 @@ impl<'a> Isel<'a> {
                     self.salu("S_AND_B32", O::R(d, 0), vec![m, x]);
                     self.salu("S_AND_NOT1_B32", O::R(tmp, 0), vec![y, m]);
                     self.salu("S_OR_B32", O::R(d, 0), vec![O::R(d, 0), O::R(tmp, 0)]);
+                    return Ok(());
+                }
+                if self.ty(r) == Ty::I32
+                    && self.u.is_uniform(r)
+                    && self.u.is_uniform(*c)
+                    && !self.is_vgpr_operand(&m)
+                    && self.is_scalar_operand(*t)
+                    && self.is_scalar_operand(*e)
+                {
+                    let st = self.in_sgpr(*t)?;
+                    let se = self.in_sgpr(*e)?;
+                    let d = O::R(self.def_s(r), 0);
+                    self.sopc("S_CMP_LG_U32", [m, O::Imm(0)]);
+                    self.salu("S_CSELECT_B32", d, vec![st, se]);
                     return Ok(());
                 }
                 let n = Self::dwords(self.ty(r));
@@ -1539,6 +1605,11 @@ impl<'a> Isel<'a> {
                 let (r, o) = self.map[a];
                 self.alias(*a, res.unwrap());
                 self.map.insert(res.unwrap(), (r, o + k));
+                if let Some(&sd) = self.smem_vec_sgpr.get(a) {
+                    if rty == Some(Ty::I32) {
+                        self.smem_sgpr.insert(res.unwrap(), O::R(sd, *k));
+                    }
+                }
             }
             Op::Construct(parts) => {
                 let d = self.def_v(res.unwrap());
@@ -1810,6 +1881,7 @@ impl<'a> Isel<'a> {
                 };
                 let sd = self.vreg(Class::S, n);
                 self.mi.push(MI::Smem { name, sdst: O::R(sd, 0), sbase, soff, ioff });
+                self.smem_vec_sgpr.insert(r, sd);
                 if n == 1 && self.ty(r) == Ty::I32 {
                     self.smem_sgpr.insert(r, O::R(sd, 0));
                 }
@@ -4232,64 +4304,87 @@ impl<'a> Isel<'a> {
         None
     }
 
-    fn record_f32_lit(&self, v: ValueId, out: &mut Vec<u32>) {
+    fn record_f32_lit(&self, v: ValueId, as_sgpr: bool, out: &mut Vec<(u32, bool)>) {
         if out.len() >= 8 {
             return;
         }
         if let Some(&bits) = self.consts.get(&v) {
-            if self.ty(v) == Ty::F32 && !inline(bits) && bits != 0x8000_0000 && !out.contains(&bits) {
-                out.push(bits);
+            if self.ty(v) == Ty::F32 && !inline(bits) && bits != 0x8000_0000 {
+                if let Some(entry) = out.iter_mut().find(|(b, _)| *b == bits) {
+                    if !as_sgpr {
+                        entry.1 = false;
+                    }
+                } else {
+                    out.push((bits, as_sgpr));
+                }
             }
         }
     }
 
-    fn collect_loop_f32_literals(&self, r: &[Node], out: &mut Vec<u32>) {
+    fn collect_loop_f32_literals(&self, r: &[Node], out: &mut Vec<(u32, bool)>) {
         if out.len() >= 8 {
             return;
         }
         // Track single-use F32 FMuls in this region: their paired FAdd addend can be
-        // folded directly into `V_FMAAK_F32` without spending a VGPR to hoist it.
-        let mut local_fmul: HashSet<ValueId> = HashSet::new();
+        // folded directly into `V_FMAAK_F32` without spending a VGPR to hoist it, and
+        // pure FMA multiplicands paired with a VGPR can live in an SGPR (`SRC0`).
+        let mut local_fmul: HashMap<ValueId, (ValueId, ValueId)> = HashMap::new();
         for n in r {
             match n {
                 Node::Inst(i) => {
-                    if let (Some(res), Op::Bin(BinOp::FMul, _, _)) = (i.result, &i.op) {
+                    if let (Some(res), Op::Bin(BinOp::FMul, mx, my)) = (i.result, &i.op) {
                         if self.ty(res) == Ty::F32 && self.uses.get(&res).copied() == Some(1) {
-                            local_fmul.insert(res);
+                            local_fmul.insert(res, (*mx, *my));
                         }
                     }
                     match &i.op {
                         Op::Bin(BinOp::FAdd, x, y)
                             if i.result.is_some_and(|res| self.ty(res) == Ty::F32) =>
                         {
-                            if local_fmul.contains(x) && !local_fmul.contains(y) {
-                                self.record_f32_lit(*x, out);
-                            } else if local_fmul.contains(y) && !local_fmul.contains(x) {
-                                self.record_f32_lit(*y, out);
+                            if let Some(&(mx, my)) = local_fmul.get(x).filter(|_| !local_fmul.contains_key(y)) {
+                                let mx_const = self.consts.contains_key(&mx);
+                                let my_const = self.consts.contains_key(&my);
+                                self.record_f32_lit(mx, !my_const && !self.u.is_uniform(my), out);
+                                self.record_f32_lit(my, !mx_const && !self.u.is_uniform(mx), out);
+                            } else if let Some(&(mx, my)) = local_fmul.get(y).filter(|_| !local_fmul.contains_key(x)) {
+                                let mx_const = self.consts.contains_key(&mx);
+                                let my_const = self.consts.contains_key(&my);
+                                self.record_f32_lit(mx, !my_const && !self.u.is_uniform(my), out);
+                                self.record_f32_lit(my, !mx_const && !self.u.is_uniform(mx), out);
                             } else {
-                                self.record_f32_lit(*x, out);
-                                self.record_f32_lit(*y, out);
+                                self.record_f32_lit(*x, false, out);
+                                self.record_f32_lit(*y, false, out);
                             }
                         }
+                        Op::Bin(BinOp::FMul, mx, my)
+                            if i.result.is_some_and(|res| self.ty(res) == Ty::F32) =>
+                        {
+                            let mx_const = self.consts.contains_key(mx);
+                            let my_const = self.consts.contains_key(my);
+                            self.record_f32_lit(*mx, !my_const && !self.u.is_uniform(*my), out);
+                            self.record_f32_lit(*my, !mx_const && !self.u.is_uniform(*mx), out);
+                        }
                         Op::Fma(a, b, _) => {
-                            self.record_f32_lit(*a, out);
-                            self.record_f32_lit(*b, out);
+                            let a_const = self.consts.contains_key(a);
+                            let b_const = self.consts.contains_key(b);
+                            self.record_f32_lit(*a, !b_const && !self.u.is_uniform(*b), out);
+                            self.record_f32_lit(*b, !a_const && !self.u.is_uniform(*a), out);
                         }
                         _ => {
                             for v in i.op.operands() {
-                                self.record_f32_lit(v, out);
+                                self.record_f32_lit(v, false, out);
                             }
                         }
                     }
                 }
                 Node::If { cond, then, els, .. } => {
-                    self.record_f32_lit(*cond, out);
+                    self.record_f32_lit(*cond, false, out);
                     self.collect_loop_f32_literals(then, out);
                     self.collect_loop_f32_literals(els, out);
                 }
                 Node::Loop { inits, body, .. } => {
                     for v in inits {
-                        self.record_f32_lit(*v, out);
+                        self.record_f32_lit(*v, false, out);
                     }
                     self.collect_loop_f32_literals(body, out);
                 }
@@ -4362,10 +4457,16 @@ impl<'a> Isel<'a> {
         if self.scalar_loop_depth == 0 {
             let mut lits = vec![];
             self.collect_loop_f32_literals(body, &mut lits);
-            for bits in lits {
-                let vr = self.vreg(Class::V, 1);
-                self.valu("V_MOV_B32", O::R(vr, 0), vec![O::Imm(bits)], 0);
-                self.hoisted_consts.insert(bits, O::R(vr, 0));
+            for (bits, as_sgpr) in lits {
+                if as_sgpr {
+                    let sr = self.vreg(Class::S, 1);
+                    self.salu("S_MOV_B32", O::R(sr, 0), vec![O::Imm(bits)]);
+                    self.hoisted_consts.insert(bits, O::R(sr, 0));
+                } else {
+                    let vr = self.vreg(Class::V, 1);
+                    self.valu("V_MOV_B32", O::R(vr, 0), vec![O::Imm(bits)], 0);
+                    self.hoisted_consts.insert(bits, O::R(vr, 0));
+                }
             }
         }
 

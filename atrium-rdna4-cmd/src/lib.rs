@@ -324,6 +324,8 @@ pub struct Dispatch {
     pub groups: [u32; 3],
     /// Wave32 (true) or wave64.
     pub wave32: bool,
+    /// Workgroup Processor mode (`WGP_MODE = 1`); safe only without workgroup barriers/LDS.
+    pub wgp_mode: bool,
     /// Workgroup-shared memory (LDS) per workgroup, in bytes.
     pub lds_bytes: u32,
     /// Scratch (register spill) memory, if the shader needs any.
@@ -400,6 +402,8 @@ pub struct IndirectDispatch {
     pub indirect_va: u64,
     /// Wave32 (true) or wave64.
     pub wave32: bool,
+    /// Workgroup Processor mode (`WGP_MODE = 1`); safe only without workgroup barriers/LDS.
+    pub wgp_mode: bool,
     /// Workgroup-shared memory (LDS) per workgroup, in bytes.
     pub lds_bytes: u32,
     /// Scratch (register spill) memory, if the shader needs any.
@@ -414,6 +418,7 @@ fn emit_compute_state(
     threads: [u32; 3],
     start: [u32; 3],
     wave32: bool,
+    wgp_mode: bool,
     lds_bytes: u32,
     scratch: Option<Scratch>,
 ) {
@@ -428,6 +433,7 @@ fn emit_compute_state(
         // and f16/f64 (0xc0). GIR and its interpreter are IEEE with denormals,
         // and the exact f32 division sequence needs them on.
         | (0xf0 << compute_pgm_rsrc1::FLOAT_MODE_SHIFT)
+        | (u32::from(wgp_mode) << compute_pgm_rsrc1::WGP_MODE_SHIFT)
         | (1 << compute_pgm_rsrc1::MEM_ORDERED_SHIFT)
         | (1 << compute_pgm_rsrc1::FWD_PROGRESS_SHIFT);
     let rsrc2 = ((user_sgprs.len() as u32) << compute_pgm_rsrc2::USER_SGPR_SHIFT)
@@ -511,6 +517,7 @@ pub fn emit_dispatch_at(b: &mut Blob, d: &Dispatch, start: [u32; 3]) {
         d.threads,
         start,
         d.wave32,
+        d.wgp_mode,
         d.lds_bytes,
         d.scratch,
     );
@@ -567,6 +574,7 @@ pub fn dispatch_indirect(b: &mut Blob, d: &IndirectDispatch) -> Result<(), &'sta
         d.threads,
         [0; 3],
         d.wave32,
+        d.wgp_mode,
         d.lds_bytes,
         d.scratch,
     );

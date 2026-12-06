@@ -159,6 +159,27 @@ amd_rs_priv_driver(void)
 	return (priv_check(curthread, PRIV_DRIVER));
 }
 
+int
+amd_rs_should_yield(void)
+{
+	return (should_yield() ? 1 : 0);
+}
+
+int
+amd_rs_syncobj_spin_us(struct atrium_amd_softc *sc)
+{
+	int v;
+
+	if (sc == NULL)
+		return (250);
+	v = atomic_load_int(&sc->syncobj_spin_us);
+	if (v < 0)
+		return (0);
+	if (v > 500)
+		return (500);
+	return (v);
+}
+
 /* The silicon backend (MES user queues), not gpusim (rs/uqueue.rs). */
 int
 amd_rs_is_si(struct atrium_amd_softc *sc)

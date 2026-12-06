@@ -419,6 +419,11 @@ pub struct Binary {
     /// Scratch (spill) space per lane, in dwords; 0 = the dispatch needs
     /// no scratch.
     pub scratch_dwords: u32,
+    /// True when the shader contains a workgroup execution/memory barrier (`MI::Barrier`).
+    pub uses_barrier: bool,
+    /// True when a compute shader has a clean divergence-free Wave64-safe machine stream
+    /// (`local_size[0] >= 64`, `wg_threads % 64 == 0`, no barriers/LDS/scratch, no EXEC/VCC ops).
+    pub wave64_safe: bool,
     /// Fragment shaders: `SPI_PS_INPUT_ENA` (and `_ADDR`) for the input
     /// VGPRs the code reads; 0 otherwise.
     pub ps_input_ena: u32,
@@ -575,6 +580,56 @@ pub fn compile_with_abi_fp16(
     }
     let v_first = is.input_vgprs();
     let (asg, scratch_dwords) = spill::allocate(&mut is.mi, &mut is.vregs, v_first, abi.input_sgprs(), o.max_vgprs.min(256), o.max_sgprs.min(106))?;
+    fn operands_clean_for_wave64(ops: &[mir::O]) -> bool {
+        !ops.iter().any(|o| matches!(o, mir::O::Exec | mir::O::Vcc))
+    }
+
+    fn is_wave64_safe(f: &Function, mi: &[mir::MI], vregs: &[mir::VRegInfo], uses_barrier: bool, lds_bytes: u32, scratch_dwords: u32) -> bool {
+        if f.stage != Stage::Compute || uses_barrier || lds_bytes != 0 || scratch_dwords != 0 {
+            return false;
+        }
+        let wg_threads = f.local_size[0].saturating_mul(f.local_size[1].max(1)).saturating_mul(f.local_size[2].max(1));
+        if f.local_size[0] < 64 || wg_threads % 64 != 0 {
+            return false;
+        }
+        mi.iter().all(|inst| match inst {
+            mir::MI::Label(_) | mir::MI::LoopBegin | mir::MI::LoopEnd | mir::MI::Endpgm => true,
+            mir::MI::Smem { .. } | mir::MI::Global { .. } => true,
+            mir::MI::Salu { name, dst, src } => {
+                !matches!(dst, mir::O::Exec | mir::O::Vcc)
+                    && !name.contains("EXEC")
+                    && !name.contains("WQM")
+                    && operands_clean_for_wave64(src)
+            }
+            mir::MI::Sopc { src, .. } => operands_clean_for_wave64(src),
+            mir::MI::Branch { name, .. } => {
+                matches!(*name, "S_BRANCH" | "S_CBRANCH_SCC0" | "S_CBRANCH_SCC1")
+            }
+            mir::MI::Valu { name, dst, sdst, src, .. } => {
+                if sdst.is_some() || !operands_clean_for_wave64(src) {
+                    return false;
+                }
+                if *name == "V_READFIRSTLANE_B32" {
+                    return true;
+                }
+                if name.starts_with("V_CNDMASK")
+                    || name.starts_with("V_MBCNT")
+                    || name.contains("PERMLANE")
+                    || name.contains("READLANE")
+                    || name.contains("WRITELANE")
+                    || name.contains("SWIZZLE")
+                    || name.contains("_CO_")
+                {
+                    return false;
+                }
+                matches!(dst, mir::O::R(r, _) if vregs[*r as usize].class == mir::Class::V)
+            }
+            _ => false,
+        })
+    }
+
+    let uses_barrier = is.mi.iter().any(|m| matches!(m, mir::MI::Barrier));
+    let wave64_safe = is_wave64_safe(f, &is.mi, &is.vregs, uses_barrier, total_lds, scratch_dwords);
     let code = emit::emit(&is.mi, &is.vregs, &asg);
     let (ps_input_ena, ps_primitive_id, exports) = (is.ps_input_ena, is.ps_primitive_id, is.exports.clone());
     let gs_prim_export = f.stage == Stage::Vertex && abi.gs_prim_export;
@@ -592,6 +647,8 @@ pub fn compile_with_abi_fp16(
         local_size: f.local_size,
         lds_bytes: total_lds,
         scratch_dwords,
+        uses_barrier,
+        wave64_safe,
         ps_input_ena,
         exports,
         vs_params,

@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const CACHE_VERSION_TAG: &[u8] = b"atrium-rdna4-isa-w15-v1";
+const CACHE_VERSION_TAG: &[u8] = b"atrium-rdna4-isa-w16-v1";
 const MAX_MEM_ENTRIES: usize = 256;
 const MAX_DISK_ENTRIES: usize = 256;
 const MAX_ENTRY_BYTES: usize = 1024 * 1024;
@@ -249,6 +249,8 @@ struct SerBinary {
     local_size: [u32; 3],
     lds_bytes: u32,
     scratch_dwords: u32,
+    uses_barrier: bool,
+    wave64_safe: bool,
     ps_input_ena: u32,
     exports: Vec<(u8, u8)>,
     vs_params: Vec<u32>,
@@ -267,6 +269,8 @@ impl From<&Binary> for SerBinary {
             local_size: b.local_size,
             lds_bytes: b.lds_bytes,
             scratch_dwords: b.scratch_dwords,
+            uses_barrier: b.uses_barrier,
+            wave64_safe: b.wave64_safe,
             ps_input_ena: b.ps_input_ena,
             exports: b.exports.clone(),
             vs_params: b.vs_params.clone(),
@@ -287,6 +291,8 @@ impl From<SerBinary> for Binary {
             local_size: s.local_size,
             lds_bytes: s.lds_bytes,
             scratch_dwords: s.scratch_dwords,
+            uses_barrier: s.uses_barrier,
+            wave64_safe: s.wave64_safe,
             ps_input_ena: s.ps_input_ena,
             exports: s.exports,
             vs_params: s.vs_params,
@@ -713,6 +719,8 @@ mod tests {
             local_size: [64, 1, 1],
             lds_bytes: 0,
             scratch_dwords: 0,
+            uses_barrier: false,
+            wave64_safe: true,
             ps_input_ena: 0,
             exports: vec![],
             vs_params: vec![],

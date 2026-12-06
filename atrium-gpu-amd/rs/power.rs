@@ -210,6 +210,21 @@ pub const fn clamp_gfxoff_delay_ms(ms: u32) -> u32 {
     }
 }
 
+/// Default and upper bound for SyncObj hardware-fence adaptive wait spin (us).
+pub const SYNCOBJ_SPIN_DEFAULT_US: u32 = 250;
+pub const SYNCOBJ_SPIN_MAX_US: u32 = 500;
+
+/// Clamp SyncObj adaptive spin window strictly into `[0, 500]` microseconds.
+pub const fn clamp_syncobj_spin_us(us: i32) -> u32 {
+    if us <= 0 {
+        0
+    } else if (us as u32) > SYNCOBJ_SPIN_MAX_US {
+        SYNCOBJ_SPIN_MAX_US
+    } else {
+        us as u32
+    }
+}
+
 /// Map a neutral workload profile to SMU 14.0.x `SetWorkloadMask` bits
 /// (MIT `smu14_driver_if_v14_0.h`: DEFAULT=0, FULL_SCREEN_3D=1, POWER_SAVING=2, COMPUTE=5).
 /// SMU 14.0.3 boosts compute, graphics, and RT cleanly under `COMPUTE` (`0x20`);

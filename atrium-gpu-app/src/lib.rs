@@ -355,6 +355,7 @@ pub fn build(
                     threads: b.header.threads,
                     groups,
                     wave32: b.header.wave32,
+                    wgp_mode: false,
                     lds_bytes: b.header.lds_bytes,
                     scratch: b.scratch,
                 };
@@ -440,7 +441,7 @@ mod tests {
         want.acquire_all();
         emit_dispatch_at(&mut want, &Dispatch {
             shader_va: 0x1_0000_0000, vgprs: 16, user_sgprs: vec![0xdead, 0xbeef],
-            threads: [64, 1, 1], groups: [4, 2, 1], wave32: true, lds_bytes: 0,
+            threads: [64, 1, 1], groups: [4, 2, 1], wave32: true, wgp_mode: false, lds_bytes: 0,
             scratch: None,
         }, [0; 3]);
         want.cs_partial_flush();

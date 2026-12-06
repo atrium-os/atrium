@@ -836,6 +836,7 @@ int	amd_psp_wait_bootloader(struct atrium_amd_softc *sc, uint32_t *sos);
 int	amd_smu_mode1_reset(struct atrium_amd_softc *sc);	/* smu.c */
 int	amd_gfx12_srm_enable(struct atrium_amd_softc *sc);	/* gfx12_pm.c */
 int	amd_gfx12_clock_gating(struct atrium_amd_softc *sc, bool enable);
+int	amd_gfx12_coarse_clock_gating(struct atrium_amd_softc *sc, bool enable);
 int	amd_gfx12_sq_kill_vmid(struct atrium_amd_softc *sc, u_int vmid);
 extern volatile int amd_mes_live;
 void	amd_grbm_select_write(struct atrium_amd_softc *sc, bus_size_t off,
@@ -1178,6 +1179,7 @@ struct atrium_amd_softc {
 	int		 gfx_queues;	/* silicon gfx queue fds allowed (7a) */
 	int		 reset_lockout_s; /* no new queues for a uid whose queue
 					   * forced a GPU reset; 0 = off */
+	int		 syncobj_spin_us; /* bounded adaptive wait spin window */
 	int		 watchdog_armed; /* watchdog_task scheduled (sc->lock) */
 	struct atrium_amd_vram vram;	/* device VRAM allocator (base, vram.c) */
 	struct amd_clear_engine clear;	/* VRAM clear engine (gpu, clear.c) */
@@ -1394,6 +1396,8 @@ int	 amd_powergate(struct atrium_amd_softc *sc, struct atrium_gpu_powergate *p);
 int	 amd_syncobj_fget(struct thread *td, int fd, struct file **out_fp,
 	    struct atrium_amd_syncobj **out_so);
 void	 amd_syncobj_signal(struct atrium_amd_syncobj *so, uint64_t value);
+void	 amd_syncobj_hint_uq(struct atrium_amd_syncobj *so, int slot,
+	    uint32_t seq);
 void	 amd_syncobj_fail(struct atrium_amd_syncobj *so, int error);
 void	 amd_syncobj_watch(struct atrium_amd_syncobj *so, void (*fn)(void *),
 	    void *arg);

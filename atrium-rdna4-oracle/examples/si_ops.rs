@@ -71,6 +71,7 @@ fn ib(code: u64, src: u64, dst: u64, val: u32) -> Vec<u32> {
         threads: [64, 1, 1],
         groups: [1, 1, 1],
         wave32: true,
+        wgp_mode: false,
         lds_bytes: 0,
         scratch: None,
     });
