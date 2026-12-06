@@ -44,6 +44,22 @@ pub enum VertexFormat {
     /// expanded to 4 × f32 (16 bytes).  R/G/B normalise by
     /// 1023, A by 3.  Common for packed vertex normals.
     A2b10g10r10Unorm = 8,
+    /// `VK_FORMAT_R32_SINT` — 1 × i32, 4 bytes.
+    R32Sint         = 9,
+    /// `VK_FORMAT_R32_UINT` — 1 × u32, 4 bytes.
+    R32Uint         = 10,
+    /// `VK_FORMAT_R32G32_SINT` — 2 × i32, 8 bytes.
+    R32g32Sint      = 11,
+    /// `VK_FORMAT_R32G32_UINT` — 2 × u32, 8 bytes.
+    R32g32Uint      = 12,
+    /// `VK_FORMAT_R32G32B32_SINT` — 3 × i32, 12 bytes.
+    R32g32b32Sint   = 13,
+    /// `VK_FORMAT_R32G32B32_UINT` — 3 × u32, 12 bytes.
+    R32g32b32Uint   = 14,
+    /// `VK_FORMAT_R32G32B32A32_SINT` — 4 × i32, 16 bytes.
+    R32g32b32a32Sint = 15,
+    /// `VK_FORMAT_R32G32B32A32_UINT` — 4 × u32, 16 bytes.
+    R32g32b32a32Uint = 16,
 }
 
 impl VertexFormat {
@@ -62,6 +78,10 @@ impl VertexFormat {
             VertexFormat::R16g16Sfloat         => 4,
             VertexFormat::R16g16b16a16Sfloat   => 8,
             VertexFormat::A2b10g10r10Unorm     => 4,
+            VertexFormat::R32Sint | VertexFormat::R32Uint => 4,
+            VertexFormat::R32g32Sint | VertexFormat::R32g32Uint => 8,
+            VertexFormat::R32g32b32Sint | VertexFormat::R32g32b32Uint => 12,
+            VertexFormat::R32g32b32a32Sint | VertexFormat::R32g32b32a32Uint => 16,
         }
     }
 
@@ -85,6 +105,10 @@ impl VertexFormat {
             VertexFormat::R16g16Sfloat         => 2,
             VertexFormat::R16g16b16a16Sfloat   => 4,
             VertexFormat::A2b10g10r10Unorm     => 4,
+            VertexFormat::R32Sint | VertexFormat::R32Uint => 1,
+            VertexFormat::R32g32Sint | VertexFormat::R32g32Uint => 2,
+            VertexFormat::R32g32b32Sint | VertexFormat::R32g32b32Uint => 3,
+            VertexFormat::R32g32b32a32Sint | VertexFormat::R32g32b32a32Uint => 4,
         }
     }
 }
@@ -133,6 +157,17 @@ impl VertexInputState {
     /// in `bindings`, reads past the binding's stride, or declares
     /// duplicate binding or attribute location IDs.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_inner(true)
+    }
+
+    /// Vulkan-permissive structural validation for native RDNA4 pipelines.
+    /// Unlike Tier-2 `validate()`, this permits `attr.offset + source_byte_size > binding.stride`
+    /// (legal in Vulkan when separate buffer regions are bound with a non-zero offset).
+    pub fn validate_vulkan(&self) -> Result<(), String> {
+        self.validate_inner(false)
+    }
+
+    fn validate_inner(&self, check_stride_bounds: bool) -> Result<(), String> {
         let mut seen_bindings = std::collections::HashSet::with_capacity(self.bindings.len());
         for b in &self.bindings {
             if !seen_bindings.insert(b.binding) {
@@ -161,7 +196,15 @@ impl VertexInputState {
                 .ok_or_else(|| format!(
                     "attribute @location {} offset {} overflows",
                     attr.location, attr.offset))?;
-            if end > bind.stride as usize {
+            if u64::from(attr.offset)
+                .checked_add(attr.format.source_byte_size() as u64)
+                .is_none_or(|e| e > (1u64 << 31))
+            {
+                return Err(format!(
+                    "attribute @location {} offset {} + size exceeds 2 GiB range",
+                    attr.location, attr.offset));
+            }
+            if check_stride_bounds && end > bind.stride as usize {
                 return Err(format!(
                     "attribute @location {} (binding {}, offset {}, size {}) \
                      overruns binding stride {}",
@@ -859,6 +902,61 @@ mod tests {
         let back: Tier2PipelineStateBlob = postcard::from_bytes(&bytes).unwrap();
         assert_eq!(back.vertex_input, blob.vertex_input);
         assert_eq!(back.depth, blob.depth);
+    }
+
+    #[test]
+    fn validate_vulkan_allows_offset_exceeding_stride() {
+        let vi = VertexInputState {
+            bindings: vec![VertexBindingDesc {
+                binding: 1,
+                stride: 8,
+                per_instance: false,
+            }],
+            attributes: vec![VertexAttributeDesc {
+                location: 1,
+                binding: 1,
+                format: VertexFormat::R32g32Sfloat,
+                offset: 64,
+            }],
+        };
+        assert!(vi.validate().is_err());
+        assert!(vi.validate_vulkan().is_ok());
+
+        let bad_missing = VertexInputState {
+            bindings: vec![],
+            attributes: vi.attributes.clone(),
+        };
+        assert!(bad_missing.validate_vulkan().is_err());
+
+        let bad_dup_loc = VertexInputState {
+            bindings: vi.bindings.clone(),
+            attributes: vec![
+                VertexAttributeDesc {
+                    location: 0,
+                    binding: 1,
+                    format: VertexFormat::R32Sint,
+                    offset: 0,
+                },
+                VertexAttributeDesc {
+                    location: 0,
+                    binding: 1,
+                    format: VertexFormat::R32Uint,
+                    offset: 4,
+                },
+            ],
+        };
+        assert!(bad_dup_loc.validate_vulkan().is_err());
+
+        let bad_overflow = VertexInputState {
+            bindings: vi.bindings,
+            attributes: vec![VertexAttributeDesc {
+                location: 0,
+                binding: 1,
+                format: VertexFormat::R32Sint,
+                offset: (1u32 << 31) - 2,
+            }],
+        };
+        assert!(bad_overflow.validate_vulkan().is_err());
     }
 
     #[test]

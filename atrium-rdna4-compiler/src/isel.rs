@@ -1356,8 +1356,11 @@ impl<'a> Isel<'a> {
                     if self.abi.vertex_attributes().is_empty() {
                         return unsup("vertex input requires a checked fetch layout");
                     }
-                    if ty.scalar() != Scalar::F32 || o % 4 != 0 ||
-                        u64::from(o) + 4 * ty.comps() as u64 > 4 * input.ty.comps() as u64 {
+                    if !matches!(ty.scalar(), Scalar::F32 | Scalar::I32)
+                        || ty.scalar() != input.ty.scalar()
+                        || o % 4 != 0
+                        || u64::from(o) + 4 * ty.comps() as u64 > 4 * input.ty.comps() as u64
+                    {
                         return unsup("vertex input read outside its attribute");
                     }
                 } else if !matches!(ty.scalar(), Scalar::F32 | Scalar::I32)
@@ -4388,12 +4391,28 @@ impl<'a> Isel<'a> {
                         VertexFormat::R32Sfloat
                         | VertexFormat::R32G32Sfloat
                         | VertexFormat::R32G32B32Sfloat
-                        | VertexFormat::R32G32B32A32Sfloat => {
+                        | VertexFormat::R32G32B32A32Sfloat
+                        | VertexFormat::R32Sint
+                        | VertexFormat::R32Uint
+                        | VertexFormat::R32G32Sint
+                        | VertexFormat::R32G32Uint
+                        | VertexFormat::R32G32B32Sint
+                        | VertexFormat::R32G32B32Uint
+                        | VertexFormat::R32G32B32A32Sint
+                        | VertexFormat::R32G32B32A32Uint => {
                             let (name, load_w) = match fmt {
-                                VertexFormat::R32Sfloat => ("GLOBAL_LOAD_B32", 1),
-                                VertexFormat::R32G32Sfloat => ("GLOBAL_LOAD_B64", 2),
-                                VertexFormat::R32G32B32Sfloat => ("GLOBAL_LOAD_B96", 3),
-                                VertexFormat::R32G32B32A32Sfloat => ("GLOBAL_LOAD_B128", 4),
+                                VertexFormat::R32Sfloat
+                                | VertexFormat::R32Sint
+                                | VertexFormat::R32Uint => ("GLOBAL_LOAD_B32", 1),
+                                VertexFormat::R32G32Sfloat
+                                | VertexFormat::R32G32Sint
+                                | VertexFormat::R32G32Uint => ("GLOBAL_LOAD_B64", 2),
+                                VertexFormat::R32G32B32Sfloat
+                                | VertexFormat::R32G32B32Sint
+                                | VertexFormat::R32G32B32Uint => ("GLOBAL_LOAD_B96", 3),
+                                VertexFormat::R32G32B32A32Sfloat
+                                | VertexFormat::R32G32B32A32Sint
+                                | VertexFormat::R32G32B32A32Uint => ("GLOBAL_LOAD_B128", 4),
                                 _ => unreachable!(),
                             };
                             if out_comps == load_w {
@@ -4518,7 +4537,11 @@ impl<'a> Isel<'a> {
                         }
                     }
                     for c in fmt_comps..out_comps {
-                        let def_bits = if c == 3 { 1.0f32.to_bits() } else { 0 };
+                        let def_bits = if c == 3 {
+                            if fmt.is_integer() { 1 } else { 1.0f32.to_bits() }
+                        } else {
+                            0
+                        };
                         self.valu("V_MOV_B32", O::R(dest, c), vec![O::Imm(def_bits)], 0);
                     }
                     self.in_regs.push(dest);

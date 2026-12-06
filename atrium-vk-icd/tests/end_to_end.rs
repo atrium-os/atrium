@@ -703,9 +703,9 @@ fn dynamic_rendering_emits_begin_end_render_pass_frame_ops() {
             // resolution worked.
             let tid = u32::from_le_bytes(body[0..4].try_into().unwrap());
             assert_ne!(tid, 0, "image_id resolution must produce non-zero id");
-            // clear color quantized: 0.5 → 127, 0.25 → 63, 1.0 → 255.
-            assert_eq!(body[4], 127, "R quantized");
-            assert_eq!(body[5], 63,  "G quantized");
+            // clear color quantized (rounded to nearest UNORM8): 0.5 → 128, 0.25 → 64, 1.0 → 255.
+            assert_eq!(body[4], 128, "R quantized");
+            assert_eq!(body[5], 64,  "G quantized");
             assert_eq!(body[6], 255, "B quantized");
             assert_eq!(body[7], 255, "A quantized");
         }
@@ -2033,7 +2033,7 @@ fn fence_semaphore_sampler_lifecycle() {
     use atrium_vk_icd::{
         vkCreateDevice, vkCreateFence, vkCreateSampler, vkCreateSemaphore,
         vkDestroyDevice, vkDestroyFence, vkDestroySampler, vkDestroySemaphore,
-        vkGetFenceStatus, vkResetFences, vkWaitForFences,
+        vkGetDeviceQueue, vkGetFenceStatus, vkQueueSubmit, vkResetFences, vkWaitForFences,
     };
 
     let sock = tmp_socket("sync");
@@ -2064,11 +2064,23 @@ fn fence_semaphore_sampler_lifecycle() {
     // pinned to the old value.
     assert_eq!(unsafe { vkGetFenceStatus(device, fence) }, 1, "fresh fence is unsignaled (VK_NOT_READY)");
 
-    // vkWaitForFences signals the fence (synchronous-submit shortcut).
+    // Waiting on an unsignaled unsubmitted fence must time out (VK_TIMEOUT = 2)
+    // and leave the fence unsignaled (VK_NOT_READY = 1).
     let fences = [fence];
+    let r = unsafe { vkWaitForFences(device, 1, fences.as_ptr(), 1, 1_000_000) };
+    assert_eq!(r, 2, "unsubmitted fence must return VK_TIMEOUT");
+    assert_eq!(unsafe { vkGetFenceStatus(device, fence) }, 1, "timed-out fence stays VK_NOT_READY");
+
+    // Signaling via vkQueueSubmit (0 submits + fence) wakes/satisfies wait.
+    let mut queue: *mut std::ffi::c_void = std::ptr::null_mut();
+    unsafe { vkGetDeviceQueue(device, 0, 0, &mut queue); }
+    assert_eq!(
+        unsafe { vkQueueSubmit(queue, 0, std::ptr::null(), fence as *mut std::ffi::c_void) },
+        0,
+    );
     let r = unsafe { vkWaitForFences(device, 1, fences.as_ptr(), 1, u64::MAX) };
     assert_eq!(r, 0);
-    assert_eq!(unsafe { vkGetFenceStatus(device, fence) }, 0, "after wait, fence is signaled (VK_SUCCESS)");
+    assert_eq!(unsafe { vkGetFenceStatus(device, fence) }, 0, "after submit+wait, fence is signaled (VK_SUCCESS)");
 
     // vkResetFences puts it back to unsignaled.  VK_NOT_READY = 1.
     unsafe { vkResetFences(device, 1, fences.as_ptr()); }

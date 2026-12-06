@@ -1988,6 +1988,177 @@ mod hw {
             Ok(())
         }
 
+        fn read_stencil_layer_rect(
+            &self,
+            id: ResourceId,
+            array_layer: u32,
+            x: u32,
+            y: u32,
+            w: u32,
+            h: u32,
+        ) -> Result<Vec<u8>, String> {
+            let t = self
+                .targets
+                .get(&id)
+                .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
+            if t.samples != 1 {
+                return Err(format!(
+                    "stencil readback on {}-sample MSAA target {} is unsupported",
+                    t.samples,
+                    id.raw()
+                ));
+            }
+            if array_layer >= t.array_layers {
+                return Err(format!(
+                    "stencil read array_layer {array_layer} >= array_layers {}",
+                    t.array_layers
+                ));
+            }
+            if x.checked_add(w).is_none_or(|e| e > t.width)
+                || y.checked_add(h).is_none_or(|e| e > t.height)
+            {
+                return Err("stencil read subrect out of bounds".into());
+            }
+            let total = (w as usize)
+                .checked_mul(h as usize)
+                .ok_or("stencil read buffer overflow")?;
+            let mut out = vec![0u8; total];
+            if w == 0 || h == 0 {
+                return Ok(out);
+            }
+            let Some(ref sbo) = t.stencil_bo else {
+                return Err(format!("target {} has no stencil backing", id.raw()));
+            };
+            let (layer_off, _) = stencil_layer_offset(
+                t.stencil_one_layer_bytes,
+                t.stencil_bytes,
+                array_layer,
+                t.array_layers,
+            )?;
+            let layer_va_off = t
+                .stencil_va_offset
+                .checked_add(layer_off)
+                .ok_or("stencil va_offset overflow")?;
+            let stride = (t.width as usize).next_multiple_of(256);
+            let row_bytes = w as usize;
+            if let Some(m) = t.stencil_mapped.as_ref() {
+                let s_off = usize::try_from(layer_va_off)
+                    .map_err(|_| "stencil va_offset overflow")?;
+                let src = m.as_slice();
+                for row in 0..h as usize {
+                    let row_off = (y as usize + row)
+                        .checked_mul(stride)
+                        .and_then(|v| v.checked_add(x as usize))
+                        .ok_or("stencil read row offset overflow")?;
+                    let s0 = s_off
+                        .checked_add(row_off)
+                        .ok_or("stencil read offset overflow")?;
+                    let d0 = row * row_bytes;
+                    checked_mapped_read(src, s0, &mut out[d0..d0 + row_bytes], "stencil read")?;
+                }
+            } else {
+                for row in 0..h as usize {
+                    let s0 = layer_va_off
+                        .checked_add(((y as u64) + row as u64) * (stride as u64) + u64::from(x))
+                        .ok_or("stencil bo.read offset overflow")?;
+                    let d0 = row * row_bytes;
+                    sbo.read(s0, &mut out[d0..d0 + row_bytes])
+                        .map_err(|e| format!("stencil bo.read failed: {e}"))?;
+                }
+            }
+            Ok(out)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn write_stencil_layer_rect(
+            &mut self,
+            id: ResourceId,
+            array_layer: u32,
+            x: u32,
+            y: u32,
+            w: u32,
+            h: u32,
+            src_row_pitch: usize,
+            data: &[u8],
+        ) -> Result<(), String> {
+            let t = self
+                .targets
+                .get_mut(&id)
+                .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
+            if t.samples != 1 {
+                return Err(format!(
+                    "stencil upload on {}-sample MSAA target {} is unsupported",
+                    t.samples,
+                    id.raw()
+                ));
+            }
+            if array_layer >= t.array_layers {
+                return Err(format!(
+                    "stencil write array_layer {array_layer} >= array_layers {}",
+                    t.array_layers
+                ));
+            }
+            if x.checked_add(w).is_none_or(|e| e > t.width)
+                || y.checked_add(h).is_none_or(|e| e > t.height)
+            {
+                return Err("stencil write subrect out of bounds".into());
+            }
+            if w == 0 || h == 0 {
+                return Ok(());
+            }
+            let Some(ref mut sbo) = t.stencil_bo else {
+                return Err(format!("target {} has no stencil backing", id.raw()));
+            };
+            let (layer_off, _) = stencil_layer_offset(
+                t.stencil_one_layer_bytes,
+                t.stencil_bytes,
+                array_layer,
+                t.array_layers,
+            )?;
+            let layer_va_off = t
+                .stencil_va_offset
+                .checked_add(layer_off)
+                .ok_or("stencil va_offset overflow")?;
+            let stride = (t.width as usize).next_multiple_of(256);
+            let row_bytes = w as usize;
+            if src_row_pitch < row_bytes {
+                return Err("stencil write src_row_pitch < width".into());
+            }
+            let min_src = (h as usize - 1)
+                .checked_mul(src_row_pitch)
+                .and_then(|v| v.checked_add(row_bytes))
+                .ok_or("stencil write src span overflow")?;
+            if data.len() < min_src {
+                return Err("stencil write source shorter than declared region".into());
+            }
+            if let Some(m) = t.stencil_mapped.as_mut() {
+                let s_off = usize::try_from(layer_va_off)
+                    .map_err(|_| "stencil va_offset overflow")?;
+                let dst = m.as_mut_slice();
+                for row in 0..h as usize {
+                    let row_off = (y as usize + row)
+                        .checked_mul(stride)
+                        .and_then(|v| v.checked_add(x as usize))
+                        .ok_or("stencil write row offset overflow")?;
+                    let d0 = s_off
+                        .checked_add(row_off)
+                        .ok_or("stencil write offset overflow")?;
+                    let s0 = row * src_row_pitch;
+                    checked_mapped_write(dst, d0, &data[s0..s0 + row_bytes], "stencil write")?;
+                }
+            } else {
+                for row in 0..h as usize {
+                    let d0 = layer_va_off
+                        .checked_add(((y as u64) + row as u64) * (stride as u64) + u64::from(x))
+                        .ok_or("stencil bo.write offset overflow")?;
+                    let s0 = row * src_row_pitch;
+                    sbo.write(d0, &data[s0..s0 + row_bytes])
+                        .map_err(|e| format!("stencil bo.write failed: {e}"))?;
+                }
+            }
+            Ok(())
+        }
+
         fn fill_target_subresource_bytes(
             &mut self,
             id: ResourceId,
@@ -2317,11 +2488,21 @@ mod hw {
     }
 
     fn compile_spirv_to_gir(spirv: &[u8]) -> Result<atrium_gir::Function, String> {
-        let opts = SpvOptions {
+        compile_spirv_to_gir_with_spec(spirv, &[])
+    }
+
+    fn compile_spirv_to_gir_with_spec(
+        spirv: &[u8],
+        spec_overrides: &[(u32, u32)],
+    ) -> Result<atrium_gir::Function, String> {
+        let mut opts = SpvOptions {
             native_subgroups: true,
             builtin_blocks: true,
             ..SpvOptions::default()
         };
+        for &(k, v) in spec_overrides {
+            opts.spec_overrides.insert(k, v);
+        }
         let module = translate_with_options(spirv, &opts)
             .map_err(|e| format!("SPIR-V frontend error: {e:?}"))?;
         let mut func =
@@ -4654,7 +4835,7 @@ mod hw {
                         let (buf_id, img_id, regions) =
                             parse_buf_img_copy_regions(body, "CopyBufToImg")?;
                         let img = ResourceId(img_id);
-                        let (blk_w, blk_h, blk_bytes, mip_levels, array_layers, layout) = {
+                        let (blk_w, blk_h, blk_bytes, mip_levels, array_layers, has_stencil, layout) = {
                             let t = st
                                 .targets
                                 .get(&img)
@@ -4672,6 +4853,7 @@ mod hw {
                                 t.kind.block_bytes(),
                                 t.mip_levels,
                                 t.array_layers,
+                                t.stencil_bo.is_some(),
                                 t.layout.clone(),
                             )
                         };
@@ -4696,12 +4878,24 @@ mod hw {
                                     "CopyBufToImg buffer_image_height < extent_h".into(),
                                 );
                             }
-                            let _ = image_subresource_offset(
-                                &layout,
-                                r.mip_level,
-                                r.base_array_layer,
-                                array_layers,
-                            )?;
+                            let is_stencil = r.aspect_mask == 4;
+                            let (reg_blk_w, reg_blk_h, reg_blk_bytes) = if is_stencil {
+                                if !has_stencil {
+                                    return Err("CopyBufToImg STENCIL aspect on target without stencil".into());
+                                }
+                                if r.mip_level != 0 {
+                                    return Err("CopyBufToImg STENCIL mip_level must be 0".into());
+                                }
+                                (1u32, 1u32, 1u32)
+                            } else {
+                                let _ = image_subresource_offset(
+                                    &layout,
+                                    r.mip_level,
+                                    r.base_array_layer,
+                                    array_layers,
+                                )?;
+                                (blk_w, blk_h, blk_bytes)
+                            };
                             let row_pitch_px = if r.buffer_row_length == 0 {
                                 r.extent_w
                             } else {
@@ -4712,19 +4906,19 @@ mod hw {
                             } else {
                                 r.buffer_image_height
                             };
-                            let row_pitch_blocks = row_pitch_px.div_ceil(blk_w);
-                            let cols_blocks = r.extent_w.div_ceil(blk_w);
-                            let rows_blocks = r.extent_h.div_ceil(blk_h);
-                            let img_h_blocks = img_h_px.div_ceil(blk_h);
+                            let row_pitch_blocks = row_pitch_px.div_ceil(reg_blk_w);
+                            let cols_blocks = r.extent_w.div_ceil(reg_blk_w);
+                            let rows_blocks = r.extent_h.div_ceil(reg_blk_h);
+                            let img_h_blocks = img_h_px.div_ceil(reg_blk_h);
                             let row_pitch_bytes = row_pitch_blocks
-                                .checked_mul(blk_bytes)
+                                .checked_mul(reg_blk_bytes)
                                 .ok_or("CopyBufToImg row pitch overflow")?;
                             let span = (u64::from(rows_blocks - 1))
                                 .checked_mul(u64::from(row_pitch_bytes))
                                 .and_then(|n| {
                                     n.checked_add(
                                         u64::from(cols_blocks)
-                                            .checked_mul(u64::from(blk_bytes))
+                                            .checked_mul(u64::from(reg_blk_bytes))
                                             .unwrap_or(u64::MAX),
                                     )
                                 })
@@ -4739,17 +4933,30 @@ mod hw {
                                     .ok_or("CopyBufToImg buffer offset overflow")?;
                                 let data =
                                     st.read_buffer_range(ResourceId(buf_id), buf_off, span)?;
-                                st.write_target_subresource_rect(
-                                    img,
-                                    r.mip_level,
-                                    r.base_array_layer + layer_off,
-                                    r.img_x,
-                                    r.img_y,
-                                    r.extent_w,
-                                    r.extent_h,
-                                    row_pitch_bytes,
-                                    &data,
-                                )?;
+                                if is_stencil {
+                                    st.write_stencil_layer_rect(
+                                        img,
+                                        r.base_array_layer + layer_off,
+                                        r.img_x,
+                                        r.img_y,
+                                        r.extent_w,
+                                        r.extent_h,
+                                        row_pitch_bytes as usize,
+                                        &data,
+                                    )?;
+                                } else {
+                                    st.write_target_subresource_rect(
+                                        img,
+                                        r.mip_level,
+                                        r.base_array_layer + layer_off,
+                                        r.img_x,
+                                        r.img_y,
+                                        r.extent_w,
+                                        r.extent_h,
+                                        row_pitch_bytes,
+                                        &data,
+                                    )?;
+                                }
                             }
                         }
                     }
@@ -4761,7 +4968,7 @@ mod hw {
                         let (img_id, buf_id, regions) =
                             parse_buf_img_copy_regions(body, "CopyImgToBuf")?;
                         let img = ResourceId(img_id);
-                        let (blk_w, blk_h, blk_bytes, mip_levels, array_layers) = {
+                        let (blk_w, blk_h, blk_bytes, mip_levels, array_layers, has_stencil) = {
                             let t = st
                                 .targets
                                 .get(&img)
@@ -4773,7 +4980,14 @@ mod hw {
                                 ));
                             }
                             let (bw, bh) = t.kind.block_extent();
-                            (bw, bh, t.kind.block_bytes(), t.mip_levels, t.array_layers)
+                            (
+                                bw,
+                                bh,
+                                t.kind.block_bytes(),
+                                t.mip_levels,
+                                t.array_layers,
+                                t.stencil_bo.is_some(),
+                            )
                         };
                         for r in &regions {
                             if r.mip_level >= mip_levels
@@ -4796,6 +5010,18 @@ mod hw {
                                     "CopyImgToBuf buffer_image_height < extent_h".into(),
                                 );
                             }
+                            let is_stencil = r.aspect_mask == 4;
+                            let (reg_blk_w, reg_blk_h, reg_blk_bytes) = if is_stencil {
+                                if !has_stencil {
+                                    return Err("CopyImgToBuf STENCIL aspect on source without stencil".into());
+                                }
+                                if r.mip_level != 0 {
+                                    return Err("CopyImgToBuf STENCIL mip_level must be 0".into());
+                                }
+                                (1u32, 1u32, 1u32)
+                            } else {
+                                (blk_w, blk_h, blk_bytes)
+                            };
                             let row_pitch_px = if r.buffer_row_length == 0 {
                                 r.extent_w
                             } else {
@@ -4806,28 +5032,39 @@ mod hw {
                             } else {
                                 r.buffer_image_height
                             };
-                            let row_pitch_blocks = row_pitch_px.div_ceil(blk_w);
-                            let cols_blocks = r.extent_w.div_ceil(blk_w);
-                            let rows_blocks = r.extent_h.div_ceil(blk_h);
-                            let img_h_blocks = img_h_px.div_ceil(blk_h);
+                            let row_pitch_blocks = row_pitch_px.div_ceil(reg_blk_w);
+                            let cols_blocks = r.extent_w.div_ceil(reg_blk_w);
+                            let rows_blocks = r.extent_h.div_ceil(reg_blk_h);
+                            let img_h_blocks = img_h_px.div_ceil(reg_blk_h);
                             let layer_stride = u64::from(row_pitch_blocks)
                                 .checked_mul(u64::from(img_h_blocks))
-                                .and_then(|b| b.checked_mul(u64::from(blk_bytes)))
+                                .and_then(|b| b.checked_mul(u64::from(reg_blk_bytes)))
                                 .ok_or("CopyImgToBuf layer stride overflow")?;
                             for layer_off in 0..r.layer_count {
                                 let layer_buf_off = r
                                     .buffer_offset
                                     .checked_add(u64::from(layer_off).checked_mul(layer_stride).ok_or("CopyImgToBuf layer offset overflow")?)
                                     .ok_or("CopyImgToBuf buffer offset overflow")?;
-                                let (_, pixels) = st.read_target_subresource_rect(
-                                    img,
-                                    r.mip_level,
-                                    r.base_array_layer + layer_off,
-                                    r.img_x,
-                                    r.img_y,
-                                    r.extent_w,
-                                    r.extent_h,
-                                )?;
+                                let pixels = if is_stencil {
+                                    st.read_stencil_layer_rect(
+                                        img,
+                                        r.base_array_layer + layer_off,
+                                        r.img_x,
+                                        r.img_y,
+                                        r.extent_w,
+                                        r.extent_h,
+                                    )?
+                                } else {
+                                    st.read_target_subresource_rect(
+                                        img,
+                                        r.mip_level,
+                                        r.base_array_layer + layer_off,
+                                        r.img_x,
+                                        r.img_y,
+                                        r.extent_w,
+                                        r.extent_h,
+                                    )?.1
+                                };
                                 if r.buffer_row_length == 0 || row_pitch_blocks == cols_blocks {
                                     st.write_buffer_range(
                                         ResourceId(buf_id),
@@ -4835,8 +5072,8 @@ mod hw {
                                         &pixels,
                                     )?;
                                 } else {
-                                    let tight = (cols_blocks as usize) * (blk_bytes as usize);
-                                    let dst_stride = u64::from(row_pitch_blocks) * u64::from(blk_bytes);
+                                    let tight = (cols_blocks as usize) * (reg_blk_bytes as usize);
+                                    let dst_stride = u64::from(row_pitch_blocks) * u64::from(reg_blk_bytes);
                                     for row in 0..rows_blocks as usize {
                                         let off = layer_buf_off
                                             .checked_add((row as u64) * dst_stride)
@@ -6167,7 +6404,7 @@ mod hw {
             &self,
             id: ResourceId,
             spirv: &[u8],
-            _state: &Tier2ComputeStateBlob,
+            state: &Tier2ComputeStateBlob,
         ) -> Result<(), String> {
             let mut st = self.state()?;
             if st.compute_pipelines.len() >= MAX_PIPELINES
@@ -6175,7 +6412,7 @@ mod hw {
             {
                 return Err("compute pipeline id or quota".into());
             }
-            let func = compile_spirv_to_gir(spirv)?;
+            let func = compile_spirv_to_gir_with_spec(spirv, &state.spec_overrides)?;
             if func.stage != atrium_gir::Stage::Compute {
                 return Err(format!(
                     "compute pipeline shader has stage {:?}, expected Compute",
@@ -7334,6 +7571,19 @@ mod tests {
         blit[16..20].copy_from_slice(&0u32.to_le_bytes()); // valid filter, but layer_count == 0
         assert!(parse_blit_regions(&blit).is_err());
 
+        // CopyBufToImg / CopyImgToBuf preserves aspect_mask (e.g. STENCIL_BIT = 4).
+        let mut cpy = vec![0u8; 16 + 56];
+        cpy[0..4].copy_from_slice(&1u32.to_le_bytes());
+        cpy[4..8].copy_from_slice(&2u32.to_le_bytes());
+        cpy[12..16].copy_from_slice(&1u32.to_le_bytes());
+        cpy[16 + 16..16 + 20].copy_from_slice(&4u32.to_le_bytes()); // STENCIL
+        cpy[16 + 28..16 + 32].copy_from_slice(&1u32.to_le_bytes()); // layer_count = 1
+        cpy[16 + 44..16 + 48].copy_from_slice(&16u32.to_le_bytes()); // extent_w
+        cpy[16 + 48..16 + 52].copy_from_slice(&16u32.to_le_bytes()); // extent_h
+        cpy[16 + 52..16 + 56].copy_from_slice(&1u32.to_le_bytes()); // extent_d
+        let (_, _, parsed_cpy) = parse_buf_img_copy_regions(&cpy, "CopyImgToBuf").unwrap();
+        assert_eq!(parsed_cpy[0].aspect_mask, 4);
+
         // Missing SPIR-V entry point & mismatched RT stage rejected
         let spv_rg = {
             let mut b = Builder::new();
@@ -7371,6 +7621,35 @@ mod tests {
             state_blob: vec![],
         };
         assert!(PreparedRtPipeline::from_payload(&bad_stage_req, &[spv_rg]).is_err());
+
+        // Compute pipeline compilation applies spec_overrides to BuiltIn WorkgroupSize.
+        let spv_cs = {
+            let mut b = rspirv::dr::Builder::new();
+            b.capability(rspirv::spirv::Capability::Shader);
+            b.memory_model(rspirv::spirv::AddressingModel::Logical, rspirv::spirv::MemoryModel::GLSL450);
+            let void_ty = b.type_void();
+            let u32_ty = b.type_int(32, 0);
+            let v3_ty = b.type_vector(u32_ty, 3);
+            let sx = b.spec_constant_bit32(u32_ty, 1);
+            let sy = b.spec_constant_bit32(u32_ty, 1);
+            let sz = b.spec_constant_bit32(u32_ty, 1);
+            b.decorate(sx, rspirv::spirv::Decoration::SpecId, [rspirv::dr::Operand::LiteralBit32(0)]);
+            b.decorate(sy, rspirv::spirv::Decoration::SpecId, [rspirv::dr::Operand::LiteralBit32(1)]);
+            b.decorate(sz, rspirv::spirv::Decoration::SpecId, [rspirv::dr::Operand::LiteralBit32(2)]);
+            let wg = b.spec_constant_composite(v3_ty, [sx, sy, sz]);
+            b.decorate(wg, rspirv::spirv::Decoration::BuiltIn, [rspirv::dr::Operand::BuiltIn(rspirv::spirv::BuiltIn::WorkgroupSize)]);
+            let fn_ty = b.type_function(void_ty, vec![]);
+            let f = b.begin_function(void_ty, None, rspirv::spirv::FunctionControl::NONE, fn_ty).unwrap();
+            let _ = b.begin_block(None).unwrap();
+            b.ret().unwrap();
+            b.end_function().unwrap();
+            b.entry_point(rspirv::spirv::ExecutionModel::GLCompute, f, "main", &[] as &[Word]);
+            b.execution_mode(f, rspirv::spirv::ExecutionMode::LocalSize, [1, 1, 1]);
+            b.module().assemble().into_iter().flat_map(u32::to_le_bytes).collect::<Vec<u8>>()
+        };
+        let cs_func = compile_spirv_stage_to_gir(&spv_cs, "main", &[(0, 64), (1, 1), (2, 1)]).unwrap();
+        let cs_bin = atrium_rdna4_compiler::compile(&cs_func).unwrap();
+        assert_eq!(cs_bin.local_size, [64, 1, 1]);
 
         // > 4 blend attachments & TriangleFan rejected
         let dummy_vs = atrium_gir::Function {

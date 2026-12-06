@@ -448,7 +448,11 @@ impl Session {
                         } else {
                             postcard::from_bytes(&req.state_blob).context("invalid graphics state")?
                         };
-                        state.vertex_input.validate().map_err(anyhow::Error::msg)?;
+                        if self.backend.caps() & HandshakeResponse::CAPS_FULL_GRAPHICS != 0 {
+                            state.vertex_input.validate_vulkan().map_err(anyhow::Error::msg)?;
+                        } else {
+                            state.vertex_input.validate().map_err(anyhow::Error::msg)?;
+                        }
                         self.backend.register_graphics_pipeline(req.pipeline_id, &shader(*vs)?.spirv, &shader(*fs)?.spirv, &state)
                             .map_err(anyhow::Error::msg)?;
                     }

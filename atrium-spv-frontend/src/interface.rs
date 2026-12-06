@@ -529,6 +529,44 @@ impl InterfaceContext {
             }
         }
 
+        // Per SPIR-V §2.16.1, a composite constant decorated `BuiltIn WorkgroupSize`
+        // (emitted by glslang for `layout(local_size_*_id = N) in;` in SPIR-V 1.0–1.5)
+        // overrides `OpExecutionMode LocalSize` for compute entry points.
+        if let Some(constants) = constants {
+            for (obj_id, deco) in &decorations {
+                if deco.builtin != Some(atrium_spv_ir::BuiltinKind::WorkgroupSize) {
+                    continue;
+                }
+                let Some(sc) = constants.get(*obj_id) else { continue };
+                let crate::constants::ConstantKind::Composite(elems) = &sc.kind else {
+                    continue;
+                };
+                if elems.len() != 3 {
+                    continue;
+                }
+                let resolve_lane = |elem_id: Word| -> Option<u32> {
+                    let lane = constants.get(elem_id)?;
+                    if let crate::constants::ConstantKind::Scalar(
+                        atrium_spv_ir::Op::ConstInt { value, .. },
+                    ) = &lane.kind
+                    {
+                        Some(*value as u32)
+                    } else {
+                        None
+                    }
+                };
+                if let (Some(x), Some(y), Some(z)) =
+                    (resolve_lane(elems[0]), resolve_lane(elems[1]), resolve_lane(elems[2]))
+                {
+                    for (&fn_id, &ep_idx) in &ctx.entry_function_ids {
+                        if ctx.entry_points[ep_idx].stage == ShaderStage::Compute {
+                            ctx.local_sizes.insert(fn_id, (x, y, z));
+                        }
+                    }
+                }
+            }
+        }
+
         // Cross-reference variables with their decorations
         // to populate uniforms / vertex_inputs / varyings.
         // Phase 1 v1 is minimal here — full interface
@@ -713,6 +751,44 @@ impl InterfaceContext {
                     }
                 }
                 _ => {}
+            }
+        }
+
+        // Per SPIR-V §2.16.1, a composite constant decorated `BuiltIn WorkgroupSize`
+        // (emitted by glslang for `layout(local_size_*_id = N) in;` in SPIR-V 1.0–1.5)
+        // overrides `OpExecutionMode LocalSize` for compute entry points.
+        if let Some(constants) = constants {
+            for (obj_id, deco) in &decorations {
+                if deco.builtin != Some(atrium_spv_ir::BuiltinKind::WorkgroupSize) {
+                    continue;
+                }
+                let Some(sc) = constants.get(*obj_id) else { continue };
+                let crate::constants::ConstantKind::Composite(elems) = &sc.kind else {
+                    continue;
+                };
+                if elems.len() != 3 {
+                    continue;
+                }
+                let resolve_lane = |elem_id: Word| -> Option<u32> {
+                    let lane = constants.get(elem_id)?;
+                    if let crate::constants::ConstantKind::Scalar(
+                        atrium_spv_ir::Op::ConstInt { value, .. },
+                    ) = &lane.kind
+                    {
+                        Some(*value as u32)
+                    } else {
+                        None
+                    }
+                };
+                if let (Some(x), Some(y), Some(z)) =
+                    (resolve_lane(elems[0]), resolve_lane(elems[1]), resolve_lane(elems[2]))
+                {
+                    for (&fn_id, &ep_idx) in &ctx.entry_function_ids {
+                        if ctx.entry_points[ep_idx].stage == ShaderStage::Compute {
+                            ctx.local_sizes.insert(fn_id, (x, y, z));
+                        }
+                    }
+                }
             }
         }
 
@@ -1106,5 +1182,44 @@ fn translate_stage(m: ExecutionModel) -> Result<ShaderStage, FrontendError> {
         other => Err(FrontendError::Unsupported(format!(
             "execution model {other:?} not supported",
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rspirv::binary::Assemble;
+    use rspirv::dr::{Builder, Operand};
+    use rspirv::spirv::{BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel};
+
+    #[test]
+    fn builtin_workgroup_size_spec_constant_composite_sets_local_size() {
+        let mut b = Builder::new();
+        b.capability(Capability::Shader);
+        b.memory_model(rspirv::spirv::AddressingModel::Logical, rspirv::spirv::MemoryModel::GLSL450);
+        let void_ty = b.type_void();
+        let u32_ty = b.type_int(32, 0);
+        let v3_ty = b.type_vector(u32_ty, 3);
+        let sx = b.spec_constant_bit32(u32_ty, 1);
+        let sy = b.spec_constant_bit32(u32_ty, 1);
+        let sz = b.spec_constant_bit32(u32_ty, 1);
+        b.decorate(sx, Decoration::SpecId, [Operand::LiteralBit32(0)]);
+        b.decorate(sy, Decoration::SpecId, [Operand::LiteralBit32(1)]);
+        b.decorate(sz, Decoration::SpecId, [Operand::LiteralBit32(2)]);
+        let wg = b.spec_constant_composite(v3_ty, [sx, sy, sz]);
+        b.decorate(wg, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::WorkgroupSize)]);
+        let fn_ty = b.type_function(void_ty, vec![]);
+        let f = b.begin_function(void_ty, None, rspirv::spirv::FunctionControl::NONE, fn_ty).unwrap();
+        let _ = b.begin_block(None).unwrap();
+        b.ret().unwrap();
+        b.end_function().unwrap();
+        b.entry_point(ExecutionModel::GLCompute, f, "main", &[] as &[Word]);
+        b.execution_mode(f, ExecutionMode::LocalSize, [1, 1, 1]);
+
+        let spv: Vec<u8> = b.module().assemble().into_iter().flat_map(u32::to_le_bytes).collect();
+        let mut overrides = HashMap::new();
+        overrides.insert(0u32, 64u32);
+        let m = crate::translate_with_spec_overrides(&spv, &overrides).unwrap();
+        assert_eq!(m.functions[0].local_size, Some((64, 1, 1)));
     }
 }

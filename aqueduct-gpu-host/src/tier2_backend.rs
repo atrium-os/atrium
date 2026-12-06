@@ -2787,7 +2787,15 @@ impl Tier2Backend {
                     aqueduct_gpu::VertexFormat::R32Sfloat
                     | aqueduct_gpu::VertexFormat::R32g32Sfloat
                     | aqueduct_gpu::VertexFormat::R32g32b32Sfloat
-                    | aqueduct_gpu::VertexFormat::R32g32b32a32Sfloat => {
+                    | aqueduct_gpu::VertexFormat::R32g32b32a32Sfloat
+                    | aqueduct_gpu::VertexFormat::R32Sint
+                    | aqueduct_gpu::VertexFormat::R32Uint
+                    | aqueduct_gpu::VertexFormat::R32g32Sint
+                    | aqueduct_gpu::VertexFormat::R32g32Uint
+                    | aqueduct_gpu::VertexFormat::R32g32b32Sint
+                    | aqueduct_gpu::VertexFormat::R32g32b32Uint
+                    | aqueduct_gpu::VertexFormat::R32g32b32a32Sint
+                    | aqueduct_gpu::VertexFormat::R32g32b32a32Uint => {
                         dst_bytes.copy_from_slice(src_bytes);
                     }
                     aqueduct_gpu::VertexFormat::R8g8b8a8Unorm => {

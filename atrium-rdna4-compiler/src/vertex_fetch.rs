@@ -12,12 +12,28 @@ pub const FORMAT_A2B10G10R10_UNORM: u32 = 58;
 pub const FORMAT_R16G16_SFLOAT: u32 = 76;
 /// `VK_FORMAT_R16G16B16A16_SFLOAT`.
 pub const FORMAT_R16G16B16A16_SFLOAT: u32 = 97;
+/// `VK_FORMAT_R32_UINT`.
+pub const FORMAT_R32_UINT: u32 = 98;
+/// `VK_FORMAT_R32_SINT`.
+pub const FORMAT_R32_SINT: u32 = 99;
 /// `VK_FORMAT_R32_SFLOAT`.
 pub const FORMAT_R32_SFLOAT: u32 = 100;
+/// `VK_FORMAT_R32G32_UINT`.
+pub const FORMAT_R32G32_UINT: u32 = 101;
+/// `VK_FORMAT_R32G32_SINT`.
+pub const FORMAT_R32G32_SINT: u32 = 102;
 /// `VK_FORMAT_R32G32_SFLOAT`.
 pub const FORMAT_R32G32_SFLOAT: u32 = 103;
+/// `VK_FORMAT_R32G32B32_UINT`.
+pub const FORMAT_R32G32B32_UINT: u32 = 104;
+/// `VK_FORMAT_R32G32B32_SINT`.
+pub const FORMAT_R32G32B32_SINT: u32 = 105;
 /// `VK_FORMAT_R32G32B32_SFLOAT`.
 pub const FORMAT_R32G32B32_SFLOAT: u32 = 106;
+/// `VK_FORMAT_R32G32B32A32_UINT`.
+pub const FORMAT_R32G32B32A32_UINT: u32 = 107;
+/// `VK_FORMAT_R32G32B32A32_SINT`.
+pub const FORMAT_R32G32B32A32_SINT: u32 = 108;
 /// `VK_FORMAT_R32G32B32A32_SFLOAT`.
 pub const FORMAT_R32G32B32A32_SFLOAT: u32 = 109;
 
@@ -43,6 +59,22 @@ pub enum VertexFormat {
     R16G16Sfloat,
     /// `VK_FORMAT_R16G16B16A16_SFLOAT`.
     R16G16B16A16Sfloat,
+    /// `VK_FORMAT_R32_SINT`.
+    R32Sint,
+    /// `VK_FORMAT_R32_UINT`.
+    R32Uint,
+    /// `VK_FORMAT_R32G32_SINT`.
+    R32G32Sint,
+    /// `VK_FORMAT_R32G32_UINT`.
+    R32G32Uint,
+    /// `VK_FORMAT_R32G32B32_SINT`.
+    R32G32B32Sint,
+    /// `VK_FORMAT_R32G32B32_UINT`.
+    R32G32B32Uint,
+    /// `VK_FORMAT_R32G32B32A32_SINT`.
+    R32G32B32A32Sint,
+    /// `VK_FORMAT_R32G32B32A32_UINT`.
+    R32G32B32A32Uint,
 }
 
 impl VertexFormat {
@@ -53,6 +85,14 @@ impl VertexFormat {
             FORMAT_R32G32_SFLOAT => Some(Self::R32G32Sfloat),
             FORMAT_R32G32B32_SFLOAT => Some(Self::R32G32B32Sfloat),
             FORMAT_R32G32B32A32_SFLOAT => Some(Self::R32G32B32A32Sfloat),
+            FORMAT_R32_SINT => Some(Self::R32Sint),
+            FORMAT_R32_UINT => Some(Self::R32Uint),
+            FORMAT_R32G32_SINT => Some(Self::R32G32Sint),
+            FORMAT_R32G32_UINT => Some(Self::R32G32Uint),
+            FORMAT_R32G32B32_SINT => Some(Self::R32G32B32Sint),
+            FORMAT_R32G32B32_UINT => Some(Self::R32G32B32Uint),
+            FORMAT_R32G32B32A32_SINT => Some(Self::R32G32B32A32Sint),
+            FORMAT_R32G32B32A32_UINT => Some(Self::R32G32B32A32Uint),
             FORMAT_R8G8B8A8_UNORM => Some(Self::R8G8B8A8Unorm),
             FORMAT_A2B10G10R10_UNORM => Some(Self::A2b10g10r10Unorm),
             FORMAT_R16G16_SFLOAT => Some(Self::R16G16Sfloat),
@@ -61,23 +101,53 @@ impl VertexFormat {
         }
     }
 
+    /// True if this vertex format delivers unnormalized 32-bit integer components.
+    pub fn is_integer(self) -> bool {
+        matches!(
+            self,
+            Self::R32Sint
+                | Self::R32Uint
+                | Self::R32G32Sint
+                | Self::R32G32Uint
+                | Self::R32G32B32Sint
+                | Self::R32G32B32Uint
+                | Self::R32G32B32A32Sint
+                | Self::R32G32B32A32Uint
+        )
+    }
+
     /// Number of decoded scalar components (1..=4).
     pub fn components(self) -> u8 {
         match self {
-            Self::R32Sfloat => 1,
-            Self::R32G32Sfloat | Self::R16G16Sfloat => 2,
-            Self::R32G32B32Sfloat => 3,
-            Self::R32G32B32A32Sfloat | Self::R8G8B8A8Unorm | Self::A2b10g10r10Unorm | Self::R16G16B16A16Sfloat => 4,
+            Self::R32Sfloat | Self::R32Sint | Self::R32Uint => 1,
+            Self::R32G32Sfloat | Self::R32G32Sint | Self::R32G32Uint | Self::R16G16Sfloat => 2,
+            Self::R32G32B32Sfloat | Self::R32G32B32Sint | Self::R32G32B32Uint => 3,
+            Self::R32G32B32A32Sfloat
+            | Self::R32G32B32A32Sint
+            | Self::R32G32B32A32Uint
+            | Self::R8G8B8A8Unorm
+            | Self::A2b10g10r10Unorm
+            | Self::R16G16B16A16Sfloat => 4,
         }
     }
 
     /// Byte footprint of one attribute element.
     pub fn byte_size(self) -> u32 {
         match self {
-            Self::R32Sfloat | Self::R8G8B8A8Unorm | Self::A2b10g10r10Unorm | Self::R16G16Sfloat => 4,
-            Self::R32G32Sfloat | Self::R16G16B16A16Sfloat => 8,
-            Self::R32G32B32Sfloat => 12,
-            Self::R32G32B32A32Sfloat => 16,
+            Self::R32Sfloat
+            | Self::R32Sint
+            | Self::R32Uint
+            | Self::R8G8B8A8Unorm
+            | Self::A2b10g10r10Unorm
+            | Self::R16G16Sfloat => 4,
+            Self::R32G32Sfloat
+            | Self::R32G32Sint
+            | Self::R32G32Uint
+            | Self::R16G16B16A16Sfloat => 8,
+            Self::R32G32B32Sfloat | Self::R32G32B32Sint | Self::R32G32B32Uint => 12,
+            Self::R32G32B32A32Sfloat
+            | Self::R32G32B32A32Sint
+            | Self::R32G32B32A32Uint => 16,
         }
     }
 }
@@ -221,16 +291,25 @@ pub fn compile_with_prim_export(
         }
     }
     for input in &f.inputs {
-        if input.ty.scalar() != Scalar::F32 {
-            return Err(Error::Unsupported(
-                "non-f32 vertex shader input requires matching integer fetch".into(),
-            ));
-        }
-        if !attributes.iter().any(|a| a.location == input.location) {
+        let Some(attr) = attributes.iter().find(|a| a.location == input.location) else {
             return Err(Error::Unsupported(format!(
                 "vertex shader input location {} missing from fetch attributes",
                 input.location
             )));
+        };
+        let fmt = VertexFormat::from_vk_format(attr.format)
+            .ok_or_else(|| Error::Unsupported(format!("unsupported vertex VkFormat {}", attr.format)))?;
+        match (input.ty.scalar(), fmt.is_integer()) {
+            (Scalar::F32, false) | (Scalar::I32, true) => {}
+            (other, is_int) => {
+                return Err(Error::Unsupported(format!(
+                    "vertex shader input @location {} scalar {:?} incompatible with {} format {}",
+                    input.location,
+                    other,
+                    if is_int { "integer" } else { "float/norm" },
+                    attr.format
+                )));
+            }
         }
     }
     let mut abi = crate::Abi::for_function(f);
@@ -344,5 +423,96 @@ impl Layout {
             first_vertex,
             vertex_count,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atrium_gir::{Input, Interp, Output, OutputKind, Ty};
+
+    #[test]
+    fn compile_with_integer_attribute_and_offset_exceeding_stride() {
+        let mut f = Function {
+            name: "main".into(),
+            stage: Stage::Vertex,
+            inputs: vec![
+                Input { location: 0, ty: Ty::V(Scalar::F32, 4), interp: Interp::Smooth },
+                Input { location: 1, ty: Ty::V(Scalar::F32, 2), interp: Interp::Smooth },
+                Input { location: 2, ty: Ty::I32, interp: Interp::Flat },
+            ],
+            outputs: vec![
+                Output { kind: OutputKind::Position, ty: Ty::V(Scalar::F32, 4) },
+            ],
+            local_size: [1, 1, 1],
+            types: vec![],
+            privates: vec![],
+            workgroup_bytes: 0,
+            buffers: vec![],
+            push_bytes: 0,
+            descriptor_arrays: vec![],
+            body: vec![],
+        };
+        let zero = f.new_value(Ty::I32);
+        let pos = f.new_value(Ty::V(Scalar::F32, 4));
+        let ref_idx = f.new_value(Ty::I32);
+        let same = f.new_value(Ty::BOOL);
+        f.body.push(atrium_gir::Node::Inst(atrium_gir::Inst {
+            result: Some(zero),
+            op: atrium_gir::Op::Const(0),
+        }));
+        f.body.push(atrium_gir::Node::Inst(atrium_gir::Inst {
+            result: Some(pos),
+            op: atrium_gir::Op::Load(atrium_gir::Space::Input(0), zero),
+        }));
+        f.body.push(atrium_gir::Node::Inst(atrium_gir::Inst {
+            result: Some(ref_idx),
+            op: atrium_gir::Op::Load(atrium_gir::Space::Input(2), zero),
+        }));
+        f.body.push(atrium_gir::Node::Inst(atrium_gir::Inst {
+            result: Some(same),
+            op: atrium_gir::Op::Cmp(atrium_gir::CmpOp::IEq, ref_idx, zero),
+        }));
+        f.body.push(atrium_gir::Node::Inst(atrium_gir::Inst {
+            result: None,
+            op: atrium_gir::Op::Export(vec![pos]),
+        }));
+        f.body.push(atrium_gir::Node::Inst(atrium_gir::Inst {
+            result: None,
+            op: atrium_gir::Op::Return,
+        }));
+
+        let attrs = [
+            VertexAttribute {
+                location: 0,
+                binding: 0,
+                format: FORMAT_R32G32B32A32_SFLOAT,
+                offset: 0,
+                stride: 32,
+                per_instance: false,
+            },
+            VertexAttribute {
+                location: 1,
+                binding: 1,
+                format: FORMAT_R32G32_SFLOAT,
+                offset: 64,
+                stride: 8,
+                per_instance: false,
+            },
+            VertexAttribute {
+                location: 2,
+                binding: 0,
+                format: FORMAT_R32_SINT,
+                offset: 16,
+                stride: 32,
+                per_instance: false,
+            },
+        ];
+        assert!(compile_with_prim_export(&f, &attrs, false, &Options::default()).is_ok());
+
+        // Mismatched float format for integer input must fail clearly.
+        let mut bad_attrs = attrs;
+        bad_attrs[2].format = FORMAT_R32_SFLOAT;
+        assert!(compile_with_prim_export(&f, &bad_attrs, false, &Options::default()).is_err());
     }
 }

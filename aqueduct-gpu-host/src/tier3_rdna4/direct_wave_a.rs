@@ -1375,7 +1375,7 @@ pub(crate) fn build_ps_user_sgprs(
 pub(crate) fn convert_vertex_attributes(
     blob: &Tier2PipelineStateBlob,
 ) -> Result<Vec<vertex_fetch::VertexAttribute>, String> {
-    blob.vertex_input.validate()?;
+    blob.vertex_input.validate_vulkan()?;
     if blob.vertex_input.bindings.len() > vertex_fetch::MAX_VERTEX_BINDINGS as usize {
         return Err(format!(
             "vertex binding count {} exceeds max {}",
@@ -1396,6 +1396,14 @@ pub(crate) fn convert_vertex_attributes(
             WireVertexFormat::R32g32Sfloat => vertex_fetch::FORMAT_R32G32_SFLOAT,
             WireVertexFormat::R32g32b32Sfloat => vertex_fetch::FORMAT_R32G32B32_SFLOAT,
             WireVertexFormat::R32g32b32a32Sfloat => vertex_fetch::FORMAT_R32G32B32A32_SFLOAT,
+            WireVertexFormat::R32Sint => vertex_fetch::FORMAT_R32_SINT,
+            WireVertexFormat::R32Uint => vertex_fetch::FORMAT_R32_UINT,
+            WireVertexFormat::R32g32Sint => vertex_fetch::FORMAT_R32G32_SINT,
+            WireVertexFormat::R32g32Uint => vertex_fetch::FORMAT_R32G32_UINT,
+            WireVertexFormat::R32g32b32Sint => vertex_fetch::FORMAT_R32G32B32_SINT,
+            WireVertexFormat::R32g32b32Uint => vertex_fetch::FORMAT_R32G32B32_UINT,
+            WireVertexFormat::R32g32b32a32Sint => vertex_fetch::FORMAT_R32G32B32A32_SINT,
+            WireVertexFormat::R32g32b32a32Uint => vertex_fetch::FORMAT_R32G32B32A32_UINT,
             WireVertexFormat::R8g8b8a8Unorm => vertex_fetch::FORMAT_R8G8B8A8_UNORM,
             WireVertexFormat::R16g16Sfloat => vertex_fetch::FORMAT_R16G16_SFLOAT,
             WireVertexFormat::R16g16b16a16Sfloat => vertex_fetch::FORMAT_R16G16B16A16_SFLOAT,
@@ -1936,6 +1944,7 @@ pub(crate) struct BufferImageCopyRegion {
     pub buffer_offset: u64,
     pub buffer_row_length: u32,
     pub buffer_image_height: u32,
+    pub aspect_mask: u32,
     pub mip_level: u32,
     pub base_array_layer: u32,
     pub layer_count: u32,
@@ -1975,6 +1984,7 @@ pub(crate) fn parse_buf_img_copy_regions(
         ]);
         let buffer_row_length = u32::from_le_bytes([reg[8], reg[9], reg[10], reg[11]]);
         let buffer_image_height = u32::from_le_bytes([reg[12], reg[13], reg[14], reg[15]]);
+        let aspect_mask = u32::from_le_bytes([reg[16], reg[17], reg[18], reg[19]]);
         let mip_level = u32::from_le_bytes([reg[20], reg[21], reg[22], reg[23]]);
         let base_array_layer = u32::from_le_bytes([reg[24], reg[25], reg[26], reg[27]]);
         let layer_count = u32::from_le_bytes([reg[28], reg[29], reg[30], reg[31]]);
@@ -1999,6 +2009,7 @@ pub(crate) fn parse_buf_img_copy_regions(
             buffer_offset,
             buffer_row_length,
             buffer_image_height,
+            aspect_mask,
             mip_level,
             base_array_layer,
             layer_count,
