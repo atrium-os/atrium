@@ -428,7 +428,8 @@ fn emit_compute_state(
         // and f16/f64 (0xc0). GIR and its interpreter are IEEE with denormals,
         // and the exact f32 division sequence needs them on.
         | (0xf0 << compute_pgm_rsrc1::FLOAT_MODE_SHIFT)
-        | (1 << compute_pgm_rsrc1::MEM_ORDERED_SHIFT);
+        | (1 << compute_pgm_rsrc1::MEM_ORDERED_SHIFT)
+        | (1 << compute_pgm_rsrc1::FWD_PROGRESS_SHIFT);
     let rsrc2 = ((user_sgprs.len() as u32) << compute_pgm_rsrc2::USER_SGPR_SHIFT)
         // Local id packed in v0 (X 9:0, Y 19:10, Z 29:20). TIDIG_COMP_CNT = 2
         // makes the SPI write all three; at 0, Y and Z read as 0 (R9700,
@@ -443,7 +444,8 @@ fn emit_compute_state(
         | if scratch.is_some() { compute_pgm_rsrc2::SCRATCH_EN_MASK } else { 0 };
     b.set_sh(COMPUTE_PGM_LO, &[(shader_va >> 8) as u32, (shader_va >> 40) as u32]);
     b.set_sh(COMPUTE_PGM_RSRC1, &[rsrc1, rsrc2]);
-    b.set_sh(COMPUTE_PGM_RSRC3, &[0]);
+    b.set_sh(COMPUTE_PGM_RSRC3, &[16 << compute_pgm_rsrc3::INST_PREF_SIZE_SHIFT]);
+    b.set_sh(COMPUTE_DISPATCH_INTERLEAVE, &[64 << compute_dispatch_interleave::INTERLEAVE_1D_SHIFT]);
     b.set_sh(COMPUTE_RESOURCE_LIMITS, &[0]);
     match scratch {
         Some(s) => {

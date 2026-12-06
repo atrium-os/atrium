@@ -22,6 +22,7 @@ use crate::backend::{Dev, WatchFn};
 use crate::sys;
 use core::ffi::{c_int, c_long, c_void};
 use core::pin::Pin;
+use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use kpi::bindings::{self, file, knote, thread};
 use kpi::boxed::Box;
 use kpi::event::{FilterOps, Knote, SelInfo};
@@ -46,6 +47,8 @@ pub struct SyncObj {
     // the count last, after everything that could touch the softc.
     sel: SelInfo,
     state: Mutex<State>,
+    fast_value: AtomicU64,
+    fast_error: AtomicI32,
     dev: Dev,
     _count: LiveCount,
 }
@@ -123,6 +126,7 @@ impl SyncObj {
         let mut g = mtx_lock(&self.state);
         if value > g.value {
             g.value = value;
+            self.fast_value.store(value, Ordering::Release);
         }
         self.notify(&g);
     }
@@ -132,6 +136,7 @@ impl SyncObj {
         let mut g = mtx_lock(&self.state);
         if g.error == 0 {
             g.error = error;
+            self.fast_error.store(error, Ordering::Release);
         }
         self.notify(&g);
     }
@@ -143,6 +148,23 @@ impl SyncObj {
     /// Wait until the timeline reaches `value`, for at most `timeout_ms` (0: check once).
     /// Returns an errno: 0, the sticky error, EINTR/ERESTART on a signal, or EWOULDBLOCK.
     pub fn wait(&self, value: u64, timeout_ms: u32) -> c_int {
+        if self.fast_value.load(Ordering::Acquire) >= value {
+            return 0;
+        }
+        if timeout_ms != 0 && self.fast_error.load(Ordering::Acquire) == 0 {
+            // Micro-dispatches complete within a few microseconds; bounded lockless
+            // polling avoids sleep/wakeup overhead while keeping the mutex free for the ISR.
+            let spin_end = sbinuptime().saturating_add(SBT_1MS / 25);
+            while sbinuptime() < spin_end {
+                core::hint::spin_loop();
+                if self.fast_value.load(Ordering::Acquire) >= value {
+                    return 0;
+                }
+                if self.fast_error.load(Ordering::Acquire) != 0 {
+                    break;
+                }
+            }
+        }
         // An absolute deadline: no int-ticks overflow on long timeouts (review §A2.6).
         let end = sbinuptime().saturating_add(timeout_ms as i64 * SBT_1MS);
         let mut g = mtx_lock(&self.state);
@@ -205,6 +227,8 @@ pub fn create_fd(dev: Dev) -> Result<c_int> {
                 watch: None,
                 watch_arg: core::ptr::null_mut(),
             }),
+            fast_value: AtomicU64::new(0),
+            fast_error: AtomicI32::new(0),
             dev,
             _count: LiveCount::new(dev),
         },

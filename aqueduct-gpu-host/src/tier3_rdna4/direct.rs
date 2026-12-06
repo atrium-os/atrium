@@ -3833,6 +3833,8 @@ mod hw {
             let mut bound_graphics: Option<ResourceId> = None;
             let mut bound_rt: Option<ResourceId> = None;
             let mut bound_desc = BoundDescriptors::default();
+            let mut desc_dirty = true;
+            let mut last_compute_desc_table: Option<(ResourceId, u64)> = None;
             let mut push_data = [0u8; MAX_PUSH_BYTES];
             let mut push_dirty = true;
             let mut last_push_va: Option<u64> = None;
@@ -3965,6 +3967,8 @@ mod hw {
                                 st.resolve_buffer_va(bid, off).map(|(va, _)| va)
                             })?;
                         }
+                        desc_dirty = true;
+                        last_compute_desc_table = None;
                     }
                     FrameOp::BindDescriptorArray => {
                         let cmd = BindDescriptorArrayCmd::from_bytes(body)
@@ -3976,6 +3980,8 @@ mod hw {
                             &cmd.entries,
                             |bid, off| st.resolve_buffer_va(bid, off).map(|(va, _)| va),
                         )?;
+                        desc_dirty = true;
+                        last_compute_desc_table = None;
                     }
                     FrameOp::PushConstants => {
                         let (offset, payload) = parse_push_constants(body)?;
@@ -4929,22 +4935,31 @@ mod hw {
                             None
                         };
                         let desc_table_va = if abi.descriptor_table {
-                            if desc_slab_cursor + DESC_SLAB_RESERVE > DESC_SLAB_RING_BYTES as usize {
-                                flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
-                                desc_slab_cursor = 0;
+                            if let Some(cached_va) = last_compute_desc_table
+                                .filter(|&(cached_pid, _)| !desc_dirty && comp_has_work && cached_pid == pid)
+                                .map(|(_, va)| va)
+                            {
+                                Some(cached_va)
+                            } else {
+                                if desc_slab_cursor + DESC_SLAB_RESERVE > DESC_SLAB_RING_BYTES as usize {
+                                    flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                                    desc_slab_cursor = 0;
+                                }
+                                let table = st.pack_descriptor_table(
+                                    &abi,
+                                    &bound_desc,
+                                    &mut desc_slab_cursor,
+                                )?;
+                                if desc_slot >= DESC_RING_SLOTS {
+                                    flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                                    desc_slot = 0;
+                                }
+                                let va = st.write_desc_slot(desc_slot, &table)?;
+                                desc_slot += 1;
+                                desc_dirty = false;
+                                last_compute_desc_table = Some((pid, va));
+                                Some(va)
                             }
-                            let table = st.pack_descriptor_table(
-                                &abi,
-                                &bound_desc,
-                                &mut desc_slab_cursor,
-                            )?;
-                            if desc_slot >= DESC_RING_SLOTS {
-                                flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
-                                desc_slot = 0;
-                            }
-                            let va = st.write_desc_slot(desc_slot, &table)?;
-                            desc_slot += 1;
-                            Some(va)
                         } else {
                             None
                         };
@@ -10416,5 +10431,128 @@ mod tests {
         assert!(super::checked_mapped_read(&backing, 12, &mut out, "r").is_ok());
         assert_eq!(out, [1, 2, 3, 4]);
         assert!(super::checked_mapped_read(&backing, 13, &mut out, "r").is_err());
+    }
+
+    #[test]
+    fn wave15_spv_compute_fma_compiles_unrolled_fmaak_scalar_loop() {
+        use rspirv::binary::Assemble;
+        use rspirv::dr::{Builder, Operand};
+        use rspirv::spirv::{
+            AddressingModel, BuiltIn, Capability, Decoration, ExecutionModel, FunctionControl,
+            LoopControl, MemoryModel, StorageClass,
+        };
+        let mut b = Builder::new();
+        b.set_version(1, 3);
+        b.capability(Capability::Shader);
+        b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+        let void = b.type_void();
+        let bool_t = b.type_bool();
+        let u32_t = b.type_int(32, 0);
+        let f32_t = b.type_float(32, None);
+        let v3u = b.type_vector(u32_t, 3);
+        let v4u = b.type_vector(u32_t, 4);
+
+        let ubo_st = b.type_struct([v4u]);
+        b.decorate(ubo_st, Decoration::Block, []);
+        b.member_decorate(ubo_st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+        let p_ubo = b.type_pointer(None, StorageClass::Uniform, ubo_st);
+        let p_ubo_v4u = b.type_pointer(None, StorageClass::Uniform, v4u);
+        let v_ubo = b.variable(p_ubo, None, StorageClass::Uniform, None);
+        b.decorate(v_ubo, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+        b.decorate(v_ubo, Decoration::Binding, [Operand::LiteralBit32(0)]);
+
+        let rarr = b.type_runtime_array(f32_t);
+        b.decorate(rarr, Decoration::ArrayStride, [Operand::LiteralBit32(4)]);
+        let ssbo_st = b.type_struct([rarr]);
+        b.decorate(ssbo_st, Decoration::Block, []);
+        b.member_decorate(ssbo_st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+        let p_ssbo = b.type_pointer(None, StorageClass::StorageBuffer, ssbo_st);
+        let p_f32 = b.type_pointer(None, StorageClass::StorageBuffer, f32_t);
+
+        let v_src = b.variable(p_ssbo, None, StorageClass::StorageBuffer, None);
+        b.decorate(v_src, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+        b.decorate(v_src, Decoration::Binding, [Operand::LiteralBit32(1)]);
+
+        let v_dst = b.variable(p_ssbo, None, StorageClass::StorageBuffer, None);
+        b.decorate(v_dst, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+        b.decorate(v_dst, Decoration::Binding, [Operand::LiteralBit32(2)]);
+
+        let p_gid = b.type_pointer(None, StorageClass::Input, v3u);
+        let v_gid = b.variable(p_gid, None, StorageClass::Input, None);
+        b.decorate(v_gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+
+        let c0 = b.constant_bit32(u32_t, 0);
+        let c1 = b.constant_bit32(u32_t, 1);
+        let c_scale = b.constant_bit32(f32_t, 1.0001f32.to_bits());
+        let c_bias = b.constant_bit32(f32_t, 0.0002f32.to_bits());
+
+        let fn_t = b.type_function(void, []);
+        let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+        let entry_lbl = b.begin_block(None).unwrap();
+
+        let gid = b.load(v3u, None, v_gid, None, []).unwrap();
+        let gx = b.composite_extract(u32_t, None, gid, [0]).unwrap();
+        let pu = b.access_chain(p_ubo_v4u, None, v_ubo, [c0]).unwrap();
+        let uval = b.load(v4u, None, pu, None, []).unwrap();
+        let iters = b.composite_extract(u32_t, None, uval, [0]).unwrap();
+        let p_in = b.access_chain(p_f32, None, v_src, [c0, gx]).unwrap();
+        let x0 = b.load(f32_t, None, p_in, None, []).unwrap();
+
+        let hdr_lbl = b.id();
+        let body_lbl = b.id();
+        let cont_lbl = b.id();
+        let merge_lbl = b.id();
+
+        b.branch(hdr_lbl).unwrap();
+        b.begin_block(Some(hdr_lbl)).unwrap();
+        let i_phi_id = b.id();
+        let acc_phi_id = b.id();
+        let i_next_id = b.id();
+        let acc_next_id = b.id();
+        b.phi(u32_t, Some(i_phi_id), [(c0, entry_lbl), (i_next_id, cont_lbl)]).unwrap();
+        b.phi(f32_t, Some(acc_phi_id), [(x0, entry_lbl), (acc_next_id, cont_lbl)]).unwrap();
+        let cond = b.u_less_than(bool_t, None, i_phi_id, iters).unwrap();
+        b.loop_merge(merge_lbl, cont_lbl, LoopControl::NONE, []).unwrap();
+        b.branch_conditional(cond, body_lbl, merge_lbl, []).unwrap();
+
+        b.begin_block(Some(body_lbl)).unwrap();
+        let prod = b.f_mul(f32_t, None, acc_phi_id, c_scale).unwrap();
+        b.f_add(f32_t, Some(acc_next_id), prod, c_bias).unwrap();
+        b.branch(cont_lbl).unwrap();
+
+        b.begin_block(Some(cont_lbl)).unwrap();
+        b.i_add(u32_t, Some(i_next_id), i_phi_id, c1).unwrap();
+        b.branch(hdr_lbl).unwrap();
+
+        b.begin_block(Some(merge_lbl)).unwrap();
+        let p_out = b.access_chain(p_f32, None, v_dst, [c0, gx]).unwrap();
+        b.store(p_out, acc_phi_id, None, []).unwrap();
+        b.ret().unwrap();
+        b.end_function().unwrap();
+
+        b.entry_point(ExecutionModel::GLCompute, m, "main", [v_ubo, v_src, v_dst, v_gid]);
+        b.execution_mode(m, rspirv::spirv::ExecutionMode::LocalSize, [64, 1, 1]);
+        let spv: Vec<u8> = b.module().assemble().into_iter().flat_map(u32::to_le_bytes).collect();
+
+        let module = atrium_spv_frontend::translate_with_options(
+            &spv,
+            &atrium_spv_frontend::Options {
+                native_subgroups: true,
+                builtin_blocks: true,
+                ..atrium_spv_frontend::Options::default()
+            },
+        )
+        .expect("translate_with_options");
+        let mut func = atrium_gir::build::build(&module, 0).expect("gir_build");
+        atrium_gir::passes::optimize(&mut func);
+        let bin = atrium_rdna4_compiler::compile(&func).expect("compile_rdna4");
+        let dis = atrium_rdna4_compiler::listing(&bin.code);
+        assert!(dis.matches("V_FMAAK_F32").count() >= 8, "expected >= 8 V_FMAAK_F32 in:\n{dis}");
+        assert!(bin.vgprs <= 12, "expected <= 12 VGPRs, got {}:\n{dis}", bin.vgprs);
+        assert!(!dis.contains("V_MUL_F32"), "unexpected unfused V_MUL_F32 in:\n{dis}");
+        assert!(dis.contains("S_CMP_LT_U32"), "expected scalar loop compare in:\n{dis}");
+        assert!(dis.contains("S_CBRANCH_SCC1"), "expected scalar loop backedge in:\n{dis}");
+        assert!(!dis.contains("S_WAIT_LOADCNT") || dis.find("S_WAIT_LOADCNT").unwrap() < dis.find("V_FMAAK_F32").unwrap());
     }
 }

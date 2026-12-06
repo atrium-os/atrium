@@ -22,6 +22,8 @@ const THROTTLER_COUNT: usize = 21;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
     pub len: usize,
+    gfxclk_target: usize,
+    gfxclk_preds: usize,
     gfxclk_postds: usize,
     memclk_postds: usize,
     power_limit: usize,
@@ -53,6 +55,8 @@ const OT: u32 = power::throttle::OTHER;
 /// TDC, 14–17 PPT, 18 FIT, 19–20 GFX APCC+/DVO.
 const SMU14_0_2: Layout = Layout {
     len: 260,
+    gfxclk_target: 44,
+    gfxclk_preds: 46,
     gfxclk_postds: 48,
     memclk_postds: 56,
     power_limit: 68, // dGPU_W_MAX
@@ -135,6 +139,8 @@ pub fn parse(b: &[u8], if_version: u32) -> Result<Telemetry, MetricsError> {
         fan_rpm: le16(b, l.fan_rpm),
         fan_pct: b[l.fan_pwm],
         gfx_busy_pct: pct(le16(b, l.gfx_activity)),
+        gfx_target_mhz: le16(b, l.gfxclk_target),
+        gfx_preds_mhz: le16(b, l.gfxclk_preds),
         gfx_mhz: le16(b, l.gfxclk_postds),
         mem_mhz: le16(b, l.memclk_postds),
         sample: le32(b, l.counter),

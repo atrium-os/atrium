@@ -368,6 +368,8 @@ fn smu_metrics_parse_and_reject() {
     use crate::smu_metrics::*;
     let mut b = std::vec![0u8; 260];
     let p16 = |b: &mut Vec<u8>, o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+    p16(&mut b, 44, 2450); // gfxclk_target
+    p16(&mut b, 46, 2410); // gfxclk_preds
     p16(&mut b, 48, 2400); // gfxclk
     put32(&mut b, 104, 77); // counter
     p16(&mut b, 140, 31); // edge
@@ -379,7 +381,7 @@ fn smu_metrics_parse_and_reject() {
     b[168] = 25;
     let t = parse(&b, 0x2e).unwrap();
     assert_eq!((t.sample, t.edge_c, t.hotspot_c, t.mem_c, t.vr_c), (77, 31, 35, 40, power::UNKNOWN));
-    assert_eq!((t.fan_rpm, t.fan_pct, t.gfx_mhz, t.power_limit_w), (900, 25, 2400, 300));
+    assert_eq!((t.fan_rpm, t.fan_pct, t.gfx_target_mhz, t.gfx_preds_mhz, t.gfx_mhz, t.power_limit_w), (900, 25, 2450, 2410, 2400, 300));
     assert!(!power::idle_suspicious(&t));
     // An interface version without a known layout is refused outright.
     assert_eq!(parse(&b, 0x34), Err(MetricsError::Unsupported));
@@ -419,7 +421,7 @@ fn smu_metrics_r9700_if33_hot_idle() {
     assert_eq!((t.edge_c, t.hotspot_c, t.mem_c, t.vr_c), (56, 98, 59, 71));
     assert_eq!((t.power_w, t.board_power_w, t.power_limit_w), (299, 299, 300));
     assert_eq!((t.fan_rpm, t.fan_pct, t.gfx_busy_pct), (3470, 73, 100));
-    assert_eq!((t.gfx_mhz, t.mem_mhz), (3191, 192));
+    assert_eq!((t.gfx_target_mhz, t.gfx_preds_mhz, t.gfx_mhz, t.mem_mhz), (3207, 3191, 3191, 192));
     assert_eq!(t.throttle, throttle::THERMAL | throttle::POWER);
     // Exactly the state the idle check exists for.
     assert!(power::idle_suspicious(&t));

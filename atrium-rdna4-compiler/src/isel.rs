@@ -4247,11 +4247,39 @@ impl<'a> Isel<'a> {
         if out.len() >= 8 {
             return;
         }
+        // Track single-use F32 FMuls in this region: their paired FAdd addend can be
+        // folded directly into `V_FMAAK_F32` without spending a VGPR to hoist it.
+        let mut local_fmul: HashSet<ValueId> = HashSet::new();
         for n in r {
             match n {
                 Node::Inst(i) => {
-                    for v in i.op.operands() {
-                        self.record_f32_lit(v, out);
+                    if let (Some(res), Op::Bin(BinOp::FMul, _, _)) = (i.result, &i.op) {
+                        if self.ty(res) == Ty::F32 && self.uses.get(&res).copied() == Some(1) {
+                            local_fmul.insert(res);
+                        }
+                    }
+                    match &i.op {
+                        Op::Bin(BinOp::FAdd, x, y)
+                            if i.result.is_some_and(|res| self.ty(res) == Ty::F32) =>
+                        {
+                            if local_fmul.contains(x) && !local_fmul.contains(y) {
+                                self.record_f32_lit(*x, out);
+                            } else if local_fmul.contains(y) && !local_fmul.contains(x) {
+                                self.record_f32_lit(*y, out);
+                            } else {
+                                self.record_f32_lit(*x, out);
+                                self.record_f32_lit(*y, out);
+                            }
+                        }
+                        Op::Fma(a, b, _) => {
+                            self.record_f32_lit(*a, out);
+                            self.record_f32_lit(*b, out);
+                        }
+                        _ => {
+                            for v in i.op.operands() {
+                                self.record_f32_lit(v, out);
+                            }
+                        }
                     }
                 }
                 Node::If { cond, then, els, .. } => {
@@ -5843,7 +5871,8 @@ mod tests {
         atrium_gir::passes::optimize(&mut f);
         let bin = crate::compile(&f).expect("compile W2 loop");
         let dis = crate::listing(&bin.code);
-        assert!(dis.matches("V_FMA_F32").count() >= 8, "expected >= 8 fused V_FMA_F32 in:\n{dis}");
+        assert!(dis.matches("V_FMAAK_F32").count() >= 8, "expected >= 8 compacted V_FMAAK_F32 in:\n{dis}");
+        assert!(bin.vgprs <= 8, "expected <= 8 VGPRs (max occupancy), got {}:\n{dis}", bin.vgprs);
         assert!(!dis.contains("V_MUL_F32"), "unexpected unfused V_MUL_F32 in:\n{dis}");
         assert!(dis.contains("S_CMP_LT_U32"), "expected scalar loop compare in:\n{dis}");
         assert!(dis.contains("S_CBRANCH_SCC0"), "expected scalar guard branch in:\n{dis}");

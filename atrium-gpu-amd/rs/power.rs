@@ -51,7 +51,7 @@ pub struct Telemetry {
     pub fan_rpm: u16,
     pub fan_pct: u8,
     pub gfx_busy_pct: u8,
-    pub _pad0: u16,
+    pub gfx_target_mhz: u16,
     pub gfx_mhz: u16,
     pub mem_mhz: u16,
     /// `throttle::*` classes active in this sample.
@@ -61,6 +61,8 @@ pub struct Telemetry {
     /// The controller's sample counter, informational only (not every
     /// controller advances it per read).
     pub sample: u32,
+    pub gfx_preds_mhz: u16,
+    pub _pad1: u16,
 }
 
 impl Default for Telemetry {
@@ -76,12 +78,14 @@ impl Default for Telemetry {
             fan_rpm: UNKNOWN,
             fan_pct: 0xff,
             gfx_busy_pct: 0xff,
-            _pad0: 0,
+            gfx_target_mhz: UNKNOWN,
             gfx_mhz: UNKNOWN,
             mem_mhz: UNKNOWN,
             throttle: 0,
             vendor_throttle: 0,
             sample: 0,
+            gfx_preds_mhz: UNKNOWN,
+            _pad1: 0,
         }
     }
 }
@@ -140,7 +144,7 @@ pub fn check(t: &Telemetry) -> Result<(), Field> {
     if t.gfx_busy_pct != 0xff && t.gfx_busy_pct > 100 {
         return Err(Field::Busy);
     }
-    for c in [t.gfx_mhz, t.mem_mhz] {
+    for c in [t.gfx_target_mhz, t.gfx_preds_mhz, t.gfx_mhz, t.mem_mhz] {
         if known(c) && c > CLK_MAX_MHZ {
             return Err(Field::Clock);
         }

@@ -244,6 +244,29 @@ pub struct Decoded {
 /// and `OPY`) is not handled yet.
 pub fn decode(words: &[u32]) -> Result<Decoded, Error> {
     let first = *words.first().ok_or(Error::Truncated)?;
+    // VOP2 literal-in-encoding instructions (`V_FMAMK_F32` opcode 44, `V_FMAAK_F32` opcode 45).
+    if first & 0x8000_0000 == 0 {
+        let vop2_op = (first >> 25) & 0x3f;
+        if vop2_op == 44 || vop2_op == 45 {
+            if let Some(enc) = ENCODINGS.iter().find(|e| e.name == "VOP2_INST_LITERAL") {
+                if enc.ids.iter().any(|&id| (first as u128) & enc.id_mask == id) {
+                    let n = enc.words();
+                    if words.len() < n {
+                        return Err(Error::Truncated);
+                    }
+                    let w = from_words(&words[..n]);
+                    let inst = if vop2_op == 44 { "V_FMAMK_F32" } else { "V_FMAAK_F32" };
+                    let fields = enc
+                        .fields
+                        .iter()
+                        .filter(|f| f.name != "ENCODING" && f.name != "OP")
+                        .map(|f| (f.name, f.extract(w)))
+                        .collect();
+                    return Ok(Decoded { inst, encoding: enc.name, fields, words: n });
+                }
+            }
+        }
+    }
     let mut order: Vec<usize> = (0..ENCODINGS.len()).collect();
     order.sort_by_key(|&i| ENCODINGS[i].order);
     for ei in order {

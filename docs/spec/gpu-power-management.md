@@ -205,8 +205,8 @@ SetAllowedFeaturesMask with 0xFD.
 | Run | AllowGfxOff (0x28) / DisallowGfxOff (0x29) | idle policy, scoped guard with bounded release hysteresis (`gfxoff_delay_ms`, default 250 ms, range 0–1000 ms; cancelled on re-hold, flushed immediately on detach/reset/error so A3.6 & A3.9 hold unconditionally) |
 | Run | SetWorkloadMask (0x24) | active while client holds GC powered (MIT `smu14_driver_if_v14_0.h`: `DEFAULT=1<<0`, `FULL_SCREEN_3D=1<<1`, `POWER_SAVING=1<<2`, `COMPUTE=1<<5`; active default `0x20` = `COMPUTE`, selectable via `active_workload` `0..=4`), strictly inside firmware V/F & PPT limits (A3.2/A3.3); empirical R9700 SMU 14.0.3 A/B test showed ORing `FULL_SCREEN_3D (0x02)` keeps conservative 3D DPM heuristics active while `COMPUTE (0x20)` boosts compute, graphics, and RT cleanly; unconditionally restored to `DEFAULT (0x01)` before `AllowGfxOff`, on `si_down`, `amd_si_detach`, and `amd_si_reinit` (A3.6); `0xFD` marks unsupported without failing the SMU link |
 | Run | SetPptLimit (0x32) / GetPptLimit (0x33) | cap (P4; not in the table yet) |
-| Run | GetMin/MaxDpmFreq (0x1D/0x1E) | arg `(PPCLK_e << 16)` (`PPCLK_GFXCLK=0`, `PPCLK_UCLK=2`); read once at attach/reinit to learn firmware `[min, max]` MHz envelope |
-| Run | SetSoftMinByFreq (0x19) | arg `(PPCLK_e << 16) \| (mhz & 0xffff)`; clamped strictly into `[min_mhz, max_mhz]` (never above firmware default max per A3.3, never disables SMU protections per A3.2). Applied only while `gfx_holds > 0` to prevent deep-sleep collapse between micro-bursts; unconditionally restored to `min_mhz` before `AllowGfxOff`, in `si_down`, `amd_si_detach`, `amd_si_reinit`, and on `hotspot_c >= SI_HOT_C` (A3.6/A3.7). `0xFD` marks unsupported without poisoning the SMU link |
+| Run | GetMin/MaxDpmFreq (0x1D/0x1E) | arg `(PPCLK_e << 16)` (`PPCLK_GFXCLK=0`, `PPCLK_SOCCLK=1`, `PPCLK_UCLK=2`, `PPCLK_FCLK=3`); read once at attach/reinit to learn firmware `[min, max]` MHz envelope |
+| Run | SetSoftMinByFreq (0x19) | arg `(PPCLK_e << 16) \| (mhz & 0xffff)` across GFXCLK, SOCCLK, UCLK, and FCLK; clamped strictly into `[min_mhz, max_mhz]` (never above firmware default max per A3.3, never disables SMU protections per A3.2). Applied only while `gfx_holds > 0` to prevent deep-sleep collapse between micro-bursts; unconditionally restored to `min_mhz` before `AllowGfxOff`, in `si_down`, `amd_si_detach`, `amd_si_reinit`, and on `hotspot_c >= SI_HOT_C` (A3.6/A3.7). `0xFD` marks unsupported without poisoning the SMU link |
 | Run | SetSoftMaxByFreq (0x1A) | soft max (P4; not in the table yet) |
 | Stop | PrepareMp1ForUnload (0x2E) | last message when staying loaded is over (P2; not in the table yet) |
 | Detach | debug mailbox Mode1Reset (2), C2PMSG_53/75/54 | amdgpu's reset method for MP1 14.0.2/3; no response handshake, 1 s without MMIO, then PSP bootloader ready and CONFIG_MEMSIZE readable |
@@ -283,13 +283,15 @@ Throttler classes:
   5. Load again: the features mask and metrics are unchanged.
 - **P3 thermal interrupts** (after IH in stage 4).
 - **P4 posture and cap** (federation member `gpu0` on silicon). `SetWorkloadMask (0x24)` (Wave 13),
-  `GetMin/MaxDpmFreq (0x1D/0x1E)` and bounded `SetSoftMinByFreq (0x19)` (Wave 14) are active in
-  the table; box-verified 2026-12-06 on R9700 `wave14-r2-20261206` (`GFXCLK` `[500, 3600] MHz`,
-  `UCLK` `[96, 1258] MHz`, active floor `3600/1258 MHz` while `gfx_holds > 0`, dropping
-  `active_soft_min_*` to `500/96 MHz` and `wmask=1` prior to `AllowGfxOff`; `IDLE_SAMPLE #2` at
-  2 s post-daemon: `gfx=0 MHz, mem=193 MHz, power_w=12 W, busy=0%, bos=0, vms=0`). `SetPptLimit`
-  and `SetSoftMaxByFreq` remain to add to the table. **Box test:** a cap
-  step-down shows in package power within 2 s.
+  `GetMin/MaxDpmFreq (0x1D/0x1E)` and bounded `SetSoftMinByFreq (0x19)` (Wave 14 `GFXCLK`/`UCLK`;
+  Wave 15 adding `SOCCLK`/`FCLK` plus `gfx_target_mhz`/`gfx_preds_mhz` telemetry) are active in
+  the table; box-verified 2026-12-06 on R9700 (`wave15-20261206`: `GFXCLK` `[500, 3600] MHz`,
+  `SOCCLK` `[417, 1476] MHz`, `UCLK` `[96, 1258] MHz`, `FCLK` `[313, 2400] MHz`, active floor
+  `3600/1476/1258/2400 MHz` while `gfx_holds > 0`, dropping `active_soft_min_*` to
+  `500/417/96/313 MHz` and `wmask=1` prior to `AllowGfxOff`; `IDLE_SAMPLE #2` at 2 s post-daemon:
+  `gfx=0, gfx_target_mhz=0, gfx_preds_mhz=0, mem=193, power_w=12 W, busy=0%, bos=0, vms=0`,
+  `IDLE_CHECK PASS`). `SetPptLimit` and `SetSoftMaxByFreq` remain to add to the table.
+  **Box test:** a cap step-down shows in package power within 2 s.
 
 Every box run reads the telemetry before and after, and its log goes in
 [r9700-bare-metal.md](r9700-bare-metal.md) §5.

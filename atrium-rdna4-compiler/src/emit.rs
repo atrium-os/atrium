@@ -239,6 +239,58 @@ impl<'a> E<'a> {
                         return;
                     }
                 }
+                // Compact `V_FMA_F32 d, s0, v1, imm32` into 64-bit `V_FMAAK_F32` (saves VGPR + VOP2 issue).
+                if *name == "V_FMA_F32" && sdst.is_none() && *neg == 0 && d >= 256 && codes.len() == 3 {
+                    if let O::Imm(lit_k) = src[2] {
+                        if inline_const(lit_k).is_none() {
+                            let pair = if codes[1] >= 256 && codes[0] != LITERAL {
+                                Some((codes[0], codes[1] - 256))
+                            } else if codes[0] >= 256 && codes[1] != LITERAL {
+                                Some((codes[1], codes[0] - 256))
+                            } else {
+                                None
+                            };
+                            if let Some((c0, v1)) = pair {
+                                self.a.emit(
+                                    "V_FMAAK_F32",
+                                    "VOP2_INST_LITERAL",
+                                    &[
+                                        ("VDST", vdst_field as u64),
+                                        ("SRC0", c0 as u64),
+                                        ("VSRC1", v1 as u64),
+                                        ("LITERAL", lit_k as u64),
+                                    ],
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    // Compact `V_FMA_F32 d, s0, imm32, v1` into 64-bit `V_FMAMK_F32`.
+                    if codes[2] >= 256 {
+                        let mk = match (src[0], src[1]) {
+                            (O::Imm(lit_k), _) if inline_const(lit_k).is_none() && codes[1] != LITERAL => {
+                                Some((codes[1], lit_k))
+                            }
+                            (_, O::Imm(lit_k)) if inline_const(lit_k).is_none() && codes[0] != LITERAL => {
+                                Some((codes[0], lit_k))
+                            }
+                            _ => None,
+                        };
+                        if let Some((c0, lit_k)) = mk {
+                            self.a.emit(
+                                "V_FMAMK_F32",
+                                "VOP2_INST_LITERAL",
+                                &[
+                                    ("VDST", vdst_field as u64),
+                                    ("SRC0", c0 as u64),
+                                    ("LITERAL", lit_k as u64),
+                                    ("VSRC1", (codes[2] - 256) as u64),
+                                ],
+                            );
+                            return;
+                        }
+                    }
+                }
                 // Compact VOP1 / VOP2 (one dword) when the operands allow it.
                 if sdst.is_none() && *neg == 0 && d >= 256 {
                     if let Some((op, enc, c0, c1)) = compact(name, &codes) {
@@ -747,5 +799,39 @@ mod tests {
         assert_eq!((words[0] >> 17) & 0xff, 2);
         assert_eq!((words[0] >> 9) & 0xff, 1);
         assert_eq!(words[0] & 0x1ff, 256);
+    }
+
+    #[test]
+    fn fma_const_addend_and_mul_compact_to_v_fmaak_and_v_fmamk() {
+        let (vregs, asg) = dummy_asg(3, 0);
+        let k_add = 0.0002f32.to_bits();
+        let k_mul = 1.0001f32.to_bits();
+        let words = emit(
+            &[
+                MI::Valu {
+                    name: "V_FMA_F32",
+                    dst: O::R(0, 0),
+                    sdst: None,
+                    src: vec![O::R(0, 0), O::R(1, 0), O::Imm(k_add)],
+                    neg: 0,
+                },
+                MI::Valu {
+                    name: "V_FMA_F32",
+                    dst: O::R(2, 0),
+                    sdst: None,
+                    src: vec![O::R(0, 0), O::Imm(k_mul), O::R(1, 0)],
+                    neg: 0,
+                },
+            ],
+            &vregs,
+            &asg,
+        );
+        assert_eq!(words.len(), 4, "expected two 2-dword VOP2_INST_LITERAL encodings, got {words:#x?}");
+        let d0 = atrium_rdna4_isa::decode(&words[0..2]).unwrap();
+        assert_eq!(d0.inst, "V_FMAAK_F32");
+        assert!(d0.fields.contains(&("LITERAL", k_add as u64)));
+        let d1 = atrium_rdna4_isa::decode(&words[2..4]).unwrap();
+        assert_eq!(d1.inst, "V_FMAMK_F32");
+        assert!(d1.fields.contains(&("LITERAL", k_mul as u64)));
     }
 }

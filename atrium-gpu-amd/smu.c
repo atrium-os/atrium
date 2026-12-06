@@ -179,7 +179,7 @@ smu_gen_find(const struct atrium_amd_softc *sc)
 	return (NULL);
 }
 
-CTASSERT(sizeof(struct atrium_gpu_power_telemetry) == 36);
+CTASSERT(sizeof(struct atrium_gpu_power_telemetry) == 40);
 size_t	atrium_amd_smu_metrics_len(uint32_t ifver);		/* Rust */
 int	atrium_amd_smu_metrics(const uint8_t *b, size_t len, uint32_t ifver,
 	    struct atrium_gpu_power_telemetry *out);		/* Rust */
@@ -363,10 +363,11 @@ smu_metrics(struct smu_link *l, struct resource *vram, uint32_t ifver,
 	if (log)
 		device_printf(sc->dev, "smu: telemetry #%u: edge %u C, hotspot %u C, "
 		    "mem %u C, VR %u C; power %u W of %u W limit, board %u W; fan "
-		    "%u rpm (%u%%); gfx %u MHz, mem %u MHz, gfx busy %u%%; throttle "
+		    "%u rpm (%u%%); gfx %u MHz (tgt %u, pre %u), mem %u MHz, gfx busy %u%%; throttle "
 		    "%#x (ids %#x)\n", t->sample, t->edge_c, t->hotspot_c,
 		    t->mem_c, t->vr_c, t->power_w, t->power_limit_w,
 		    t->board_power_w, t->fan_rpm, t->fan_pct, t->gfx_mhz,
+		    t->gfx_target_mhz, t->gfx_preds_mhz,
 		    t->mem_mhz, t->gfx_busy_pct, t->throttle,
 		    t->vendor_throttle);
 	return (true);
@@ -773,7 +774,9 @@ amd_smu_mode1_reset(struct atrium_amd_softc *sc)
 
 /* MIT smu14_driver_if_v14_0.h PPCLK_e clock domains */
 #define SMU14_PPCLK_GFXCLK		0u
+#define SMU14_PPCLK_SOCCLK		1u
 #define SMU14_PPCLK_UCLK		2u
+#define SMU14_PPCLK_FCLK		3u
 #define SMU14_DPM_CLK_MAX_MHZ		10000u
 
 #define SI_GFXOFF_DELAY_DEFAULT_MS	250
@@ -804,9 +807,14 @@ struct amd_si {
 	int active_workload_mode;	/* 0..=4 (default 2: Compute 0x20) */
 	uint32_t workload_mask;		/* last accepted SetWorkloadMask */
 	uint32_t gfx_min_mhz, gfx_max_mhz;
+	uint32_t socclk_min_mhz, socclk_max_mhz;
 	uint32_t uclk_min_mhz, uclk_max_mhz;
-	uint32_t cfg_soft_min_gfx_mhz, cfg_soft_min_uclk_mhz;
-	uint32_t cur_soft_min_gfx_mhz, cur_soft_min_uclk_mhz;
+	uint32_t fclk_min_mhz, fclk_max_mhz;
+	uint32_t cfg_soft_min_gfx_mhz, cfg_soft_min_socclk_mhz;
+	uint32_t cfg_soft_min_uclk_mhz, cfg_soft_min_fclk_mhz;
+	uint32_t cur_soft_min_gfx_mhz, cur_soft_min_socclk_mhz;
+	uint32_t cur_soft_min_uclk_mhz, cur_soft_min_fclk_mhz;
+	uint8_t soft_min_logged_mask;
 	struct atrium_gpu_power_telemetry last_telemetry;
 	bool last_telemetry_valid;
 	sbintime_t last_telemetry_at;
@@ -899,9 +907,15 @@ si_query_dpm_bounds_locked(struct amd_si *si)
 	si_query_clk_bounds(si, SMU14_PPCLK_GFXCLK, "GFXCLK",
 	    &si->gfx_min_mhz, &si->gfx_max_mhz, &si->cfg_soft_min_gfx_mhz,
 	    &si->cur_soft_min_gfx_mhz);
+	si_query_clk_bounds(si, SMU14_PPCLK_SOCCLK, "SOCCLK",
+	    &si->socclk_min_mhz, &si->socclk_max_mhz,
+	    &si->cfg_soft_min_socclk_mhz, &si->cur_soft_min_socclk_mhz);
 	si_query_clk_bounds(si, SMU14_PPCLK_UCLK, "UCLK",
 	    &si->uclk_min_mhz, &si->uclk_max_mhz, &si->cfg_soft_min_uclk_mhz,
 	    &si->cur_soft_min_uclk_mhz);
+	si_query_clk_bounds(si, SMU14_PPCLK_FCLK, "FCLK",
+	    &si->fclk_min_mhz, &si->fclk_max_mhz, &si->cfg_soft_min_fclk_mhz,
+	    &si->cur_soft_min_fclk_mhz);
 }
 
 static uint32_t
@@ -921,6 +935,8 @@ si_set_one_soft_min(struct amd_si *si, uint32_t clk, bool active,
     uint32_t min_mhz, uint32_t max_mhz, uint32_t cfg_mhz, uint32_t *curp)
 {
 	uint32_t want, resp;
+	uint8_t bit = clk < 8 ? (uint8_t)(1u << clk) : 0;
+	bool log_this;
 
 	if (max_mhz == 0 || min_mhz == 0 || min_mhz > max_mhz)
 		return;
@@ -928,11 +944,14 @@ si_set_one_soft_min(struct amd_si *si, uint32_t clk, bool active,
 	    si_clamp_soft_min(cfg_mhz, min_mhz, max_mhz) : min_mhz;
 	if (*curp == want)
 		return;
+	log_this = active && bit != 0 && (si->soft_min_logged_mask & bit) == 0;
 	resp = smu_send_ex(&si->link, SMU_SET_SOFT_MIN_BY_FREQ,
-	    (clk << 16) | (want & 0xffffu), NULL, true, true);
-	if (resp == SMU_RESP_OK)
+	    (clk << 16) | (want & 0xffffu), NULL, true, !log_this);
+	if (resp == SMU_RESP_OK) {
 		*curp = want;
-	else if (resp == SMU_RESP_BAD_PREREQ) {
+		if (log_this)
+			si->soft_min_logged_mask |= bit;
+	} else if (resp == SMU_RESP_BAD_PREREQ) {
 		device_printf(si->sc->dev, "si: SetSoftMinByFreq(clk=%u, "
 		    "%u MHz) refused (0xfd); staying on firmware auto\n",
 		    clk, want);
@@ -954,9 +973,19 @@ si_set_soft_min_locked(struct amd_si *si, bool active)
 	    &si->cur_soft_min_gfx_mhz);
 	if (si->link.failed || si->soft_min_unsupported)
 		return;
+	si_set_one_soft_min(si, SMU14_PPCLK_SOCCLK, active,
+	    si->socclk_min_mhz, si->socclk_max_mhz,
+	    si->cfg_soft_min_socclk_mhz, &si->cur_soft_min_socclk_mhz);
+	if (si->link.failed || si->soft_min_unsupported)
+		return;
 	si_set_one_soft_min(si, SMU14_PPCLK_UCLK, active, si->uclk_min_mhz,
 	    si->uclk_max_mhz, si->cfg_soft_min_uclk_mhz,
 	    &si->cur_soft_min_uclk_mhz);
+	if (si->link.failed || si->soft_min_unsupported)
+		return;
+	si_set_one_soft_min(si, SMU14_PPCLK_FCLK, active, si->fclk_min_mhz,
+	    si->fclk_max_mhz, si->cfg_soft_min_fclk_mhz,
+	    &si->cur_soft_min_fclk_mhz);
 }
 
 static void
@@ -1250,6 +1279,8 @@ si_protected_regs_sysctl(SYSCTL_HANDLER_ARGS)
 
 enum si_power_field {
 	SI_PWR_GFX_MHZ = 0,
+	SI_PWR_GFX_TARGET_MHZ,
+	SI_PWR_GFX_PREDS_MHZ,
 	SI_PWR_MEM_MHZ,
 	SI_PWR_POWER_W,
 	SI_PWR_BOARD_POWER_W,
@@ -1266,10 +1297,16 @@ enum si_power_field {
 	SI_PWR_GFX_HOLDS,
 	SI_PWR_GFX_MIN_MHZ,
 	SI_PWR_GFX_MAX_MHZ,
+	SI_PWR_SOCCLK_MIN_MHZ,
+	SI_PWR_SOCCLK_MAX_MHZ,
 	SI_PWR_UCLK_MIN_MHZ,
 	SI_PWR_UCLK_MAX_MHZ,
+	SI_PWR_FCLK_MIN_MHZ,
+	SI_PWR_FCLK_MAX_MHZ,
 	SI_PWR_ACTIVE_SOFT_MIN_GFX_MHZ,
+	SI_PWR_ACTIVE_SOFT_MIN_SOCCLK_MHZ,
 	SI_PWR_ACTIVE_SOFT_MIN_UCLK_MHZ,
+	SI_PWR_ACTIVE_SOFT_MIN_FCLK_MHZ,
 };
 
 static int
@@ -1303,17 +1340,35 @@ si_power_telemetry_sysctl(SYSCTL_HANDLER_ARGS)
 	case SI_PWR_GFX_MAX_MHZ:
 		val = si->gfx_max_mhz;
 		break;
+	case SI_PWR_SOCCLK_MIN_MHZ:
+		val = si->socclk_min_mhz;
+		break;
+	case SI_PWR_SOCCLK_MAX_MHZ:
+		val = si->socclk_max_mhz;
+		break;
 	case SI_PWR_UCLK_MIN_MHZ:
 		val = si->uclk_min_mhz;
 		break;
 	case SI_PWR_UCLK_MAX_MHZ:
 		val = si->uclk_max_mhz;
 		break;
+	case SI_PWR_FCLK_MIN_MHZ:
+		val = si->fclk_min_mhz;
+		break;
+	case SI_PWR_FCLK_MAX_MHZ:
+		val = si->fclk_max_mhz;
+		break;
 	case SI_PWR_ACTIVE_SOFT_MIN_GFX_MHZ:
 		val = si->cur_soft_min_gfx_mhz;
 		break;
+	case SI_PWR_ACTIVE_SOFT_MIN_SOCCLK_MHZ:
+		val = si->cur_soft_min_socclk_mhz;
+		break;
 	case SI_PWR_ACTIVE_SOFT_MIN_UCLK_MHZ:
 		val = si->cur_soft_min_uclk_mhz;
+		break;
+	case SI_PWR_ACTIVE_SOFT_MIN_FCLK_MHZ:
+		val = si->cur_soft_min_fclk_mhz;
 		break;
 	default:
 		direct_state = false;
@@ -1342,6 +1397,12 @@ si_power_telemetry_sysctl(SYSCTL_HANDLER_ARGS)
 	switch (field) {
 	case SI_PWR_GFX_MHZ:
 		val = t.gfx_mhz;
+		break;
+	case SI_PWR_GFX_TARGET_MHZ:
+		val = t.gfx_target_mhz;
+		break;
+	case SI_PWR_GFX_PREDS_MHZ:
+		val = t.gfx_preds_mhz;
 		break;
 	case SI_PWR_MEM_MHZ:
 		val = t.mem_mhz;
@@ -1471,7 +1532,7 @@ static int
 si_power_soft_min_sysctl(SYSCTL_HANDLER_ARGS)
 {
 	struct atrium_amd_softc *sc = arg1;
-	bool is_uclk = arg2 != 0;
+	u_int clk = (u_int)arg2;
 	struct amd_si *si;
 	int val, max_mhz, err;
 
@@ -1482,9 +1543,27 @@ si_power_soft_min_sysctl(SYSCTL_HANDLER_ARGS)
 		sx_xunlock(&si->lock);
 		return (ENXIO);
 	}
-	val = (int)(is_uclk ? si->cfg_soft_min_uclk_mhz :
-	    si->cfg_soft_min_gfx_mhz);
-	max_mhz = (int)(is_uclk ? si->uclk_max_mhz : si->gfx_max_mhz);
+	switch (clk) {
+	case SMU14_PPCLK_GFXCLK:
+		val = (int)si->cfg_soft_min_gfx_mhz;
+		max_mhz = (int)si->gfx_max_mhz;
+		break;
+	case SMU14_PPCLK_SOCCLK:
+		val = (int)si->cfg_soft_min_socclk_mhz;
+		max_mhz = (int)si->socclk_max_mhz;
+		break;
+	case SMU14_PPCLK_UCLK:
+		val = (int)si->cfg_soft_min_uclk_mhz;
+		max_mhz = (int)si->uclk_max_mhz;
+		break;
+	case SMU14_PPCLK_FCLK:
+		val = (int)si->cfg_soft_min_fclk_mhz;
+		max_mhz = (int)si->fclk_max_mhz;
+		break;
+	default:
+		sx_xunlock(&si->lock);
+		return (EINVAL);
+	}
 	sx_xunlock(&si->lock);
 
 	err = sysctl_handle_int(oidp, &val, 0, req);
@@ -1501,10 +1580,22 @@ si_power_soft_min_sysctl(SYSCTL_HANDLER_ARGS)
 		sx_xunlock(&si->lock);
 		return (ENXIO);
 	}
-	if (is_uclk)
-		si->cfg_soft_min_uclk_mhz = (uint32_t)val;
-	else
+	switch (clk) {
+	case SMU14_PPCLK_GFXCLK:
 		si->cfg_soft_min_gfx_mhz = (uint32_t)val;
+		break;
+	case SMU14_PPCLK_SOCCLK:
+		si->cfg_soft_min_socclk_mhz = (uint32_t)val;
+		break;
+	case SMU14_PPCLK_UCLK:
+		si->cfg_soft_min_uclk_mhz = (uint32_t)val;
+		break;
+	case SMU14_PPCLK_FCLK:
+		si->cfg_soft_min_fclk_mhz = (uint32_t)val;
+		break;
+	}
+	if (clk < 8)
+		si->soft_min_logged_mask &= (uint8_t)~(1u << clk);
 	if (si->gfx_holds > 0 || si->gfxoff_pending)
 		si_set_soft_min_locked(si, true);
 	sx_xunlock(&si->lock);
@@ -1519,7 +1610,9 @@ si_power_sysctls_init(struct atrium_amd_softc *sc)
 		enum si_power_field	 field;
 		const char		*descr;
 	} ro[] = {
-		{ "gfx_mhz", SI_PWR_GFX_MHZ, "GFX clock (MHz)" },
+		{ "gfx_mhz", SI_PWR_GFX_MHZ, "GFX clock post-DS (MHz)" },
+		{ "gfx_target_mhz", SI_PWR_GFX_TARGET_MHZ, "GFX clock target (MHz)" },
+		{ "gfx_preds_mhz", SI_PWR_GFX_PREDS_MHZ, "GFX clock pre-DS (MHz)" },
 		{ "mem_mhz", SI_PWR_MEM_MHZ, "Memory clock (MHz)" },
 		{ "power_w", SI_PWR_POWER_W, "Package power (W)" },
 		{ "board_power_w", SI_PWR_BOARD_POWER_W, "Board power (W)" },
@@ -1536,10 +1629,16 @@ si_power_sysctls_init(struct atrium_amd_softc *sc)
 		{ "gfx_holds", SI_PWR_GFX_HOLDS, "Active GfxOff hold reference count" },
 		{ "gfx_min_mhz", SI_PWR_GFX_MIN_MHZ, "Firmware minimum GFXCLK DPM (MHz)" },
 		{ "gfx_max_mhz", SI_PWR_GFX_MAX_MHZ, "Firmware maximum GFXCLK DPM (MHz)" },
+		{ "socclk_min_mhz", SI_PWR_SOCCLK_MIN_MHZ, "Firmware minimum SOCCLK DPM (MHz)" },
+		{ "socclk_max_mhz", SI_PWR_SOCCLK_MAX_MHZ, "Firmware maximum SOCCLK DPM (MHz)" },
 		{ "uclk_min_mhz", SI_PWR_UCLK_MIN_MHZ, "Firmware minimum UCLK DPM (MHz)" },
 		{ "uclk_max_mhz", SI_PWR_UCLK_MAX_MHZ, "Firmware maximum UCLK DPM (MHz)" },
+		{ "fclk_min_mhz", SI_PWR_FCLK_MIN_MHZ, "Firmware minimum FCLK DPM (MHz)" },
+		{ "fclk_max_mhz", SI_PWR_FCLK_MAX_MHZ, "Firmware maximum FCLK DPM (MHz)" },
 		{ "active_soft_min_gfx_mhz", SI_PWR_ACTIVE_SOFT_MIN_GFX_MHZ, "Programmed GFXCLK soft-min (MHz)" },
+		{ "active_soft_min_socclk_mhz", SI_PWR_ACTIVE_SOFT_MIN_SOCCLK_MHZ, "Programmed SOCCLK soft-min (MHz)" },
 		{ "active_soft_min_uclk_mhz", SI_PWR_ACTIVE_SOFT_MIN_UCLK_MHZ, "Programmed UCLK soft-min (MHz)" },
+		{ "active_soft_min_fclk_mhz", SI_PWR_ACTIVE_SOFT_MIN_FCLK_MHZ, "Programmed FCLK soft-min (MHz)" },
 	};
 	struct sysctl_ctx_list *ctx = device_get_sysctl_ctx(sc->dev);
 	struct sysctl_oid *pwr;
@@ -1566,12 +1665,20 @@ si_power_sysctls_init(struct atrium_amd_softc *sc)
 	    "Active workload profile (0=default, 1=3D|compute, 2=compute, 3=3D, 4=all)");
 	SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(pwr), OID_AUTO,
 	    "soft_min_gfx_mhz", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc,
-	    0, si_power_soft_min_sysctl, "I",
+	    SMU14_PPCLK_GFXCLK, si_power_soft_min_sysctl, "I",
 	    "Active GFXCLK soft-min MHz while held (0=auto, clamped to [gfx_min, gfx_max])");
 	SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(pwr), OID_AUTO,
+	    "soft_min_socclk_mhz", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc,
+	    SMU14_PPCLK_SOCCLK, si_power_soft_min_sysctl, "I",
+	    "Active SOCCLK soft-min MHz while held (0=auto, clamped to [socclk_min, socclk_max])");
+	SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(pwr), OID_AUTO,
 	    "soft_min_uclk_mhz", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc,
-	    1, si_power_soft_min_sysctl, "I",
+	    SMU14_PPCLK_UCLK, si_power_soft_min_sysctl, "I",
 	    "Active UCLK soft-min MHz while held (0=auto, clamped to [uclk_min, uclk_max])");
+	SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(pwr), OID_AUTO,
+	    "soft_min_fclk_mhz", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc,
+	    SMU14_PPCLK_FCLK, si_power_soft_min_sysctl, "I",
+	    "Active FCLK soft-min MHz while held (0=auto, clamped to [fclk_min, fclk_max])");
 }
 
 int
@@ -1783,7 +1890,10 @@ amd_si_reinit(struct atrium_amd_softc *sc)
 	si->workload_mask = SMU14_WL_DEFAULT;
 	si->workload_unsupported = false;
 	si->cur_soft_min_gfx_mhz = 0;
+	si->cur_soft_min_socclk_mhz = 0;
 	si->cur_soft_min_uclk_mhz = 0;
+	si->cur_soft_min_fclk_mhz = 0;
+	si->soft_min_logged_mask = 0;
 	si->soft_min_unsupported = false;
 	if (si->reinits == 0 ||
 	    now - si->reinit_first > SI_REINIT_WINDOW * SBT_1S) {

@@ -40,6 +40,13 @@ fn dispatch_packets_are_well_formed() {
     // PGM_LO written with va >> 8.
     let pos = b.dw.windows(2).position(|w| w[0] >> 8 & 0xff == 0x76 && w[1] == abs(regs::COMPUTE_PGM_LO) - SH_REG_START).unwrap();
     assert_eq!(b.dw[pos + 2], 0x0100_0000);
+    // FWD_PROGRESS bit on RSRC1, INST_PREF_SIZE on RSRC3, and COMPUTE_DISPATCH_INTERLEAVE=64.
+    let r1_pos = b.dw.windows(2).position(|w| w[0] >> 8 & 0xff == 0x76 && w[1] == abs(regs::COMPUTE_PGM_RSRC1) - SH_REG_START).unwrap();
+    assert_ne!(b.dw[r1_pos + 2] & regs::compute_pgm_rsrc1::FWD_PROGRESS_MASK, 0);
+    let r3_pos = b.dw.windows(2).position(|w| w[0] >> 8 & 0xff == 0x76 && w[1] == abs(regs::COMPUTE_PGM_RSRC3) - SH_REG_START).unwrap();
+    assert_eq!(b.dw[r3_pos + 2], 16 << regs::compute_pgm_rsrc3::INST_PREF_SIZE_SHIFT);
+    let il_pos = b.dw.windows(2).position(|w| w[0] >> 8 & 0xff == 0x76 && w[1] == abs(regs::COMPUTE_DISPATCH_INTERLEAVE) - SH_REG_START).unwrap();
+    assert_eq!(b.dw[il_pos + 2], 64);
 }
 
 #[test]

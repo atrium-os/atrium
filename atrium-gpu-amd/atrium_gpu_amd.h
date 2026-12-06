@@ -1053,11 +1053,13 @@ struct atrium_gpu_power_telemetry {
 	uint16_t power_w, board_power_w, power_limit_w;
 	uint16_t fan_rpm;
 	uint8_t	 fan_pct, gfx_busy_pct;
-	uint16_t _pad0;
+	uint16_t gfx_target_mhz;
 	uint16_t gfx_mhz, mem_mhz;
 	uint32_t throttle;		/* GPU_THROTTLE_* */
 	uint32_t vendor_throttle;	/* backend's own ids, bit n = id n */
 	uint32_t sample;		/* controller counter, informational */
+	uint16_t gfx_preds_mhz;
+	uint16_t _pad1;
 };
 int	atrium_gpu_power_idle_suspicious(
 	    const struct atrium_gpu_power_telemetry *t);	/* Rust */

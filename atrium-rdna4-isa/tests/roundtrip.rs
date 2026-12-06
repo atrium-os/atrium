@@ -75,4 +75,33 @@ fn known_encodings() {
     assert_eq!(encode("S_MOV_B32", "ENC_SOP1", "default", &[("SDST", 0), ("SSRC0", 1)]).unwrap(), vec![0xbe80_0001]);
     let d = decode(&[0xbfb0_0000]).unwrap();
     assert_eq!(d.inst, "S_ENDPGM");
+
+    // V_FMAMK_F32 and V_FMAAK_F32 round-trip through VOP2_INST_LITERAL (64-bit, 2 dwords).
+    let fmamk = encode(
+        "V_FMAMK_F32",
+        "VOP2_INST_LITERAL",
+        "default",
+        &[("VDST", 1), ("SRC0", 256), ("LITERAL", 0x3f80_0100), ("VSRC1", 2)],
+    )
+    .unwrap();
+    assert_eq!(fmamk.len(), 2);
+    let d_mk = decode(&fmamk).unwrap();
+    assert_eq!(d_mk.inst, "V_FMAMK_F32");
+    assert_eq!(d_mk.encoding, "VOP2_INST_LITERAL");
+    assert_eq!(d_mk.words, 2);
+    assert!(d_mk.fields.contains(&("LITERAL", 0x3f80_0100)));
+
+    let fmaak = encode(
+        "V_FMAAK_F32",
+        "VOP2_INST_LITERAL",
+        "default",
+        &[("VDST", 3), ("SRC0", 257), ("VSRC1", 3), ("LITERAL", 0x3951_b717)],
+    )
+    .unwrap();
+    assert_eq!(fmaak.len(), 2);
+    let d_ak = decode(&fmaak).unwrap();
+    assert_eq!(d_ak.inst, "V_FMAAK_F32");
+    assert_eq!(d_ak.encoding, "VOP2_INST_LITERAL");
+    assert_eq!(d_ak.words, 2);
+    assert!(d_ak.fields.contains(&("LITERAL", 0x3951_b717)));
 }
