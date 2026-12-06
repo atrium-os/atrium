@@ -254,7 +254,8 @@ pub trait SandboxBackend {
     ) -> Result<BuildOutput, String>;
 }
 
-/// Host-isolated reproducible Cargo builder (works on Linux, macOS, and FreeBSD).
+/// Host-isolated reproducible builder supporting Cargo, CMake, and Meson
+/// (works on Linux, macOS, and FreeBSD).
 #[derive(Debug, Clone, Default)]
 pub struct HostIsolated;
 
@@ -270,119 +271,985 @@ impl SandboxBackend for HostIsolated {
         work_root: &Path,
         bundle_out: &Path,
     ) -> Result<BuildOutput, String> {
-        if recipe.build.kind != "cargo" {
-            return Err(format!(
-                "build.kind {:?} is not yet supported in Phase 1 (supported: \"cargo\")",
-                recipe.build.kind
-            ));
-        }
+        let (manifest_bytes, _manifest, bin_destinations) =
+            parse_and_check_bundle_manifest(recipe, staged)?;
 
-        // Parse and validate atrium.toml before building so misconfigured
-        // recipes fail fast.
-        let manifest_bytes = opifex::content::read_regular_nofollow(
-            &staged.manifest_path,
-            opifex::content::MAX_MANIFEST,
-        )?;
-        let manifest_text = std::str::from_utf8(&manifest_bytes)
-            .map_err(|_| "atrium.toml is not valid UTF-8".to_string())?;
-        let manifest = portcullis_toml::Manifest::from_str(manifest_text)
-            .map_err(|e| format!("atrium.toml parse error: {e:?}"))?;
-        let report = portcullis_toml::validate(&manifest);
-        if !report.is_ok() {
-            return Err(format!(
-                "atrium.toml validation failed: {}",
-                report.errors.join("; ")
-            ));
-        }
-        if manifest.app.id != recipe.package.id {
-            return Err(format!(
-                "atrium.toml [app].id {:?} does not match recipe [package].id {:?}",
-                manifest.app.id, recipe.package.id
-            ));
-        }
-        if manifest.app.version != recipe.package.version {
-            return Err(format!(
-                "atrium.toml [app].version {:?} does not match recipe [package].version {:?}",
-                manifest.app.version, recipe.package.version
-            ));
-        }
+        match recipe.build.kind.as_str() {
+            "cargo" => {
+                // Fail closed if any ancestor above staged.src_dir (e.g. /tmp/.cargo/config.toml)
+                // contains a Cargo config that Cargo's hierarchical config loader would merge.
+                check_no_ancestor_cargo_config(&staged.crate_dir, &staged.src_dir)?;
 
-        let bin_destinations = resolve_bin_destinations(&recipe.build.bins, &manifest)?;
+                let build_env = BuildEnv::for_host_isolated(recipe, staged, work_root)?;
+                let args = cargo_build_args(recipe)?;
 
-        // Fail closed if any ancestor above staged.src_dir (e.g. /tmp/.cargo/config.toml)
-        // contains a Cargo config that Cargo's hierarchical config loader would merge.
-        check_no_ancestor_cargo_config(&staged.crate_dir, &staged.src_dir)?;
+                let (stdout, stderr) = run_cargo_bounded(
+                    &build_env,
+                    &staged.crate_dir,
+                    &args,
+                    Duration::from_secs(recipe.limits.timeout_secs),
+                )?;
 
-        let build_env = BuildEnv::for_host_isolated(recipe, staged, work_root)?;
-        let args = cargo_build_args(recipe)?;
+                let profile_rel = match &recipe.build.target {
+                    Some(triple) => PathBuf::from("target").join(triple).join("release"),
+                    None => PathBuf::from("target").join("release"),
+                };
+                let built_bins = stage_bundle_outputs(
+                    recipe,
+                    staged,
+                    work_root,
+                    &[profile_rel],
+                    &bin_destinations,
+                    &manifest_bytes,
+                    bundle_out,
+                )?;
 
-        let (stdout, stderr) = run_cargo_bounded(
-            &build_env,
-            &staged.crate_dir,
-            &args,
-            Duration::from_secs(recipe.limits.timeout_secs),
-        )?;
-
-        // Stage bundle tree cleanly with deterministic permissions.
-        let out_meta = fs::symlink_metadata(bundle_out)
-            .map_err(|e| format!("{}: {e}", bundle_out.display()))?;
-        if !out_meta.file_type().is_dir() {
-            return Err(format!(
-                "{}: bundle output path must be an existing real directory",
-                bundle_out.display()
-            ));
-        }
-
-        let profile_dir = match &recipe.build.target {
-            Some(triple) => build_env.target_dir.join(triple).join("release"),
-            None => build_env.target_dir.join("release"),
-        };
-
-        let mut total_staged: u64 = 0;
-        let mut built_bins = Vec::with_capacity(bin_destinations.len());
-        for (bin_name, rel_dst) in &bin_destinations {
-            let compiled = profile_dir.join(bin_name);
-            // Cargo hardlinks target/release/deps/<bin>-<hash> -> target/release/<bin>;
-            // copying via O_NOFOLLOW into a fresh O_EXCL inode in bundle_out yields nlink=1.
-            let dst_path = stage_regular_file(
-                &compiled,
+                Ok(BuildOutput {
+                    bundle_dir: bundle_out.to_path_buf(),
+                    built_bins,
+                    stdout,
+                    stderr,
+                })
+            }
+            "cmake" => build_cmake_host_isolated(
+                recipe,
+                staged,
+                work_root,
                 bundle_out,
-                rel_dst,
+                &manifest_bytes,
+                &bin_destinations,
+            ),
+            "meson" => build_meson_host_isolated(
+                recipe,
+                staged,
+                work_root,
+                bundle_out,
+                &manifest_bytes,
+                &bin_destinations,
+            ),
+            other => Err(format!(
+                "unsupported build.kind {:?} (supported: \"cargo\", \"cmake\", \"meson\")",
+                other
+            )),
+        }
+    }
+}
+
+/// Parse & validate `staged.manifest_path` against `recipe` and resolve every
+/// `[build].bins` target to its manifest entry path.
+pub(crate) fn parse_and_check_bundle_manifest(
+    recipe: &Recipe,
+    staged: &StagedInputs,
+) -> Result<(Vec<u8>, portcullis_toml::Manifest, Vec<(String, String)>), String> {
+    let manifest_bytes = opifex::content::read_regular_nofollow(
+        &staged.manifest_path,
+        opifex::content::MAX_MANIFEST,
+    )?;
+    let manifest_text = std::str::from_utf8(&manifest_bytes)
+        .map_err(|_| "atrium.toml is not valid UTF-8".to_string())?;
+    let manifest = portcullis_toml::Manifest::from_str(manifest_text)
+        .map_err(|e| format!("atrium.toml parse error: {e:?}"))?;
+    let report = portcullis_toml::validate(&manifest);
+    if !report.is_ok() {
+        return Err(format!(
+            "atrium.toml validation failed: {}",
+            report.errors.join("; ")
+        ));
+    }
+    if manifest.app.id != recipe.package.id {
+        return Err(format!(
+            "atrium.toml [app].id {:?} does not match recipe [package].id {:?}",
+            manifest.app.id, recipe.package.id
+        ));
+    }
+    if manifest.app.version != recipe.package.version {
+        return Err(format!(
+            "atrium.toml [app].version {:?} does not match recipe [package].version {:?}",
+            manifest.app.version, recipe.package.version
+        ));
+    }
+    let bin_destinations = resolve_bin_destinations(&recipe.build.bins, &manifest)?;
+    Ok((manifest_bytes, manifest, bin_destinations))
+}
+
+/// Authoritative in-jail C/C++ reproducibility `CFLAGS`/`CXXFLAGS`, including
+/// Meson's in-jail relative path remap (`../../src[/<subdir>]=/src`).
+pub fn in_jail_c_flags(subdir: Option<&str>) -> String {
+    let mut flags = Vec::new();
+    if let Some(sub) = subdir {
+        let abs_sub = format!("/build/src/{sub}");
+        let rel_sub = format!("../../src/{sub}");
+        for from in [abs_sub, rel_sub] {
+            flags.push(format!("-ffile-prefix-map={from}=/src"));
+            flags.push(format!("-fdebug-prefix-map={from}=/src"));
+            flags.push(format!("-fmacro-prefix-map={from}=/src"));
+        }
+    }
+    for (from, to) in [
+        ("/build/src", "/src"),
+        ("../../src", "/src"),
+        ("/build/work", "/build"),
+    ] {
+        flags.push(format!("-ffile-prefix-map={from}={to}"));
+        flags.push(format!("-fdebug-prefix-map={from}={to}"));
+        flags.push(format!("-fmacro-prefix-map={from}={to}"));
+    }
+    flags.push("-O2".into());
+    flags.push("-g0".into());
+    flags.join(" ")
+}
+
+/// Authoritative C/C++ reproducibility `CFLAGS`/`CXXFLAGS` for `HostIsolated`.
+pub fn build_c_flags(staged: &StagedInputs, work_root: &Path) -> Result<String, String> {
+    let mut flags: Vec<String> = Vec::new();
+    let mut seen_prefixes: Vec<String> = Vec::new();
+    let mut add_remap = |path: &Path, to: &str, label: &str| -> Result<(), String> {
+        let mut variants = vec![safe_rustflag_path(path, label)?];
+        if let Ok(canon) = fs::canonicalize(path) {
+            let cs = safe_rustflag_path(&canon, label)?;
+            if !variants.contains(&cs) {
+                variants.push(cs);
+            }
+        }
+        for raw in variants {
+            let key = format!("{raw}={to}");
+            if seen_prefixes.contains(&key) {
+                continue;
+            }
+            seen_prefixes.push(key.clone());
+            flags.push(format!("-ffile-prefix-map={key}"));
+            flags.push(format!("-fdebug-prefix-map={key}"));
+            flags.push(format!("-fmacro-prefix-map={key}"));
+        }
+        Ok(())
+    };
+
+    add_remap(&staged.crate_dir, "/src", "crate_dir")?;
+    if staged.src_dir != staged.crate_dir {
+        add_remap(&staged.src_dir, "/src", "src_dir")?;
+    }
+    add_remap(&staged.vendor_dir, "/vendor", "vendor_dir")?;
+    add_remap(work_root, "/build", "work_root")?;
+
+    // Meson invokes the compiler from `<work_root>/meson_build` using relative
+    // paths to `<parent>/stage/src[/<subdir>]`; remap that relative prefix too
+    // so `__FILE__` resolves cleanly to `/src/...`.
+    if let Some(rel_src) = relative_path_between(&work_root.join("meson_build"), &staged.crate_dir) {
+        if !rel_src.is_empty()
+            && !rel_src.bytes().any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace() || b == b'=')
+        {
+            let key = format!("{rel_src}=/src");
+            if !seen_prefixes.contains(&key) {
+                seen_prefixes.push(key.clone());
+                flags.push(format!("-ffile-prefix-map={key}"));
+                flags.push(format!("-fdebug-prefix-map={key}"));
+                flags.push(format!("-fmacro-prefix-map={key}"));
+            }
+        }
+    }
+
+    flags.push("-O2".into());
+    flags.push("-g0".into());
+    Ok(flags.join(" "))
+}
+
+fn relative_path_between(from_dir: &Path, to_dir: &Path) -> Option<String> {
+    let from_comps: Vec<_> = from_dir.components().collect();
+    let to_comps: Vec<_> = to_dir.components().collect();
+    let mut common = 0usize;
+    while common < from_comps.len()
+        && common < to_comps.len()
+        && from_comps[common] == to_comps[common]
+    {
+        common += 1;
+    }
+    if common == 0 {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for _ in common..from_comps.len() {
+        parts.push("..".into());
+    }
+    for c in &to_comps[common..] {
+        parts.push(c.as_os_str().to_str()?.to_string());
+    }
+    Some(parts.join("/"))
+}
+
+/// Authoritative C/C++ deterministic `LDFLAGS`.
+pub fn c_ldflags(_recipe: &Recipe) -> String {
+    "-Wl,--build-id=none".to_string()
+}
+
+/// Construct strictly validated `cmake` configure arguments (NEVER via shell).
+#[allow(clippy::too_many_arguments)]
+pub fn cmake_configure_args(
+    recipe: &Recipe,
+    src_dir: &str,
+    build_dir: &str,
+    cc: Option<&str>,
+    cxx: Option<&str>,
+    cflags: &str,
+    cxxflags: &str,
+    ldflags: &str,
+) -> Result<Vec<String>, String> {
+    if recipe.build.kind != "cmake" {
+        return Err(format!(
+            "cmake_configure_args called for non-cmake build.kind {:?}",
+            recipe.build.kind
+        ));
+    }
+    for (k, v) in &recipe.build.configure {
+        crate::recipe::validate_configure_entry("cmake", k, v)?;
+    }
+
+    let mut args = vec![
+        "-G".into(),
+        "Ninja".into(),
+        "-S".into(),
+        src_dir.to_string(),
+        "-B".into(),
+        build_dir.to_string(),
+        "-DCMAKE_BUILD_TYPE=Release".into(),
+        "-DFETCHCONTENT_FULLY_DISCONNECTED=ON".into(),
+        "-DFETCHCONTENT_UPDATES_DISCONNECTED=ON".into(),
+        "-DCMAKE_EXPORT_COMPILE_COMMANDS=OFF".into(),
+        "-DCMAKE_INSTALL_PREFIX=/atrium".into(),
+        "-DCMAKE_SKIP_BUILD_RPATH=ON".into(),
+        "-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON".into(),
+    ];
+    if !recipe.output.libs.is_empty() {
+        args.push("-DCMAKE_INSTALL_RPATH=$ORIGIN/../lib".into());
+    } else {
+        args.push("-DCMAKE_SKIP_RPATH=ON".into());
+    }
+    if let Some(c) = cc {
+        args.push(format!("-DCMAKE_C_COMPILER={c}"));
+    }
+    if let Some(cx) = cxx {
+        args.push(format!("-DCMAKE_CXX_COMPILER={cx}"));
+    }
+    args.push(format!("-DCMAKE_C_FLAGS={cflags}"));
+    args.push(format!("-DCMAKE_CXX_FLAGS={cxxflags}"));
+    args.push(format!("-DCMAKE_EXE_LINKER_FLAGS={ldflags}"));
+    args.push(format!("-DCMAKE_SHARED_LINKER_FLAGS={ldflags}"));
+    args.push(format!("-DCMAKE_MODULE_LINKER_FLAGS={ldflags}"));
+
+    for (k, v) in &recipe.build.configure {
+        args.push(format!("-D{k}={v}"));
+    }
+    Ok(args)
+}
+
+/// Construct strictly validated `meson setup` arguments (NEVER via shell).
+pub fn meson_setup_args(
+    recipe: &Recipe,
+    src_dir: &str,
+    build_dir: &str,
+) -> Result<Vec<String>, String> {
+    if recipe.build.kind != "meson" {
+        return Err(format!(
+            "meson_setup_args called for non-meson build.kind {:?}",
+            recipe.build.kind
+        ));
+    }
+    for (k, v) in &recipe.build.configure {
+        crate::recipe::validate_configure_entry("meson", k, v)?;
+    }
+    let mut args = vec![
+        "setup".into(),
+        "--wrap-mode=nodownload".into(),
+        "--buildtype=release".into(),
+        "--prefix=/atrium".into(),
+        "--bindir=bin".into(),
+        "--libdir=lib".into(),
+    ];
+    for (k, v) in &recipe.build.configure {
+        args.push(format!("-D{k}={v}"));
+    }
+    args.push(build_dir.to_string());
+    args.push(src_dir.to_string());
+    Ok(args)
+}
+
+fn resolve_c_tool(candidates: &[&str]) -> Option<PathBuf> {
+    for name in candidates {
+        for dir in ["/usr/bin", "/usr/local/bin", "/bin"] {
+            let p = Path::new(dir).join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        if let Some(p) = find_in_path(name) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn build_c_host_env(
+    recipe: &Recipe,
+    staged: &StagedInputs,
+    work_root: &Path,
+) -> Result<(Vec<(String, String)>, PathBuf, Option<PathBuf>, String, String), String> {
+    let home_dir = work_root.join("home");
+    let tmp_dir = work_root.join("tmp");
+    create_dir_strict(&home_dir, 0o700)?;
+    create_dir_strict(&tmp_dir, 0o700)?;
+
+    let cc = resolve_c_tool(&["clang", "cc"])
+        .ok_or_else(|| "could not locate C compiler (`clang` or `cc`)".to_string())?;
+    let cxx = resolve_c_tool(&["clang++", "c++"]);
+    let ar = resolve_c_tool(&["llvm-ar", "ar"]);
+
+    let cc_str = safe_env_path(&cc, "CC")?;
+    let cflags = build_c_flags(staged, work_root)?;
+    let ldflags = c_ldflags(recipe);
+    let epoch = recipe.effective_source_date_epoch().to_string();
+
+    let mut vars = vec![
+        ("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into()),
+        ("HOME".into(), safe_env_path(&home_dir, "HOME")?),
+        ("TMPDIR".into(), safe_env_path(&tmp_dir, "TMPDIR")?),
+        ("SOURCE_DATE_EPOCH".into(), epoch),
+        ("TZ".into(), "UTC".into()),
+        ("LC_ALL".into(), "C".into()),
+        ("LANG".into(), "C".into()),
+        ("ZERO_AR_DATE".into(), "1".into()),
+        ("CC".into(), cc_str),
+        ("CFLAGS".into(), cflags.clone()),
+        ("CXXFLAGS".into(), cflags.clone()),
+        ("LDFLAGS".into(), ldflags.clone()),
+    ];
+    if let Some(ref cx) = cxx {
+        vars.push(("CXX".into(), safe_env_path(cx, "CXX")?));
+    }
+    if let Some(ref a) = ar {
+        vars.push(("AR".into(), safe_env_path(a, "AR")?));
+    }
+    Ok((vars, cc, cxx, cflags, ldflags))
+}
+
+fn run_command_bounded(
+    bin: &Path,
+    cwd: &Path,
+    args: &[String],
+    env_vars: &[(String, String)],
+    deadline: Instant,
+    label: &str,
+) -> Result<(String, String), String> {
+    let rem = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or_else(|| format!("{label} exceeded wall-clock timeout"))?;
+    let mut cmd = Command::new(bin);
+    cmd.env_clear();
+    for (k, v) in env_vars {
+        cmd.env(k, v);
+    }
+    cmd.current_dir(cwd);
+    cmd.args(args);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd.process_group(0);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn {} ({label}): {e}", bin.display()))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = thread::spawn(move || read_bounded_stream(stdout_pipe));
+    let stderr_thread = thread::spawn(move || read_bounded_stream(stderr_pipe));
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if started.elapsed() >= rem || Instant::now() >= deadline {
+                    kill_process_group(&mut child);
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    return Err(format!("{label} exceeded wall-clock timeout"));
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                kill_process_group(&mut child);
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(format!("wait on {label} failed: {e}"));
+            }
+        }
+    };
+
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    if !status.success() {
+        return Err(format!(
+            "{label} failed (exit {:?}):\n{}\n{}",
+            status.code(),
+            stdout.trim(),
+            stderr.trim()
+        ));
+    }
+    Ok((stdout, stderr))
+}
+
+fn build_cmake_host_isolated(
+    recipe: &Recipe,
+    staged: &StagedInputs,
+    work_root: &Path,
+    bundle_out: &Path,
+    manifest_bytes: &[u8],
+    bin_destinations: &[(String, String)],
+) -> Result<BuildOutput, String> {
+    let cmake_bin = resolve_c_tool(&["cmake"])
+        .ok_or_else(|| "could not locate `cmake` binary".to_string())?;
+    let _ninja_bin = resolve_c_tool(&["ninja"])
+        .ok_or_else(|| "could not locate `ninja` binary required for CMake Ninja builds".to_string())?;
+
+    let (env_vars, cc, cxx, cflags, ldflags) = build_c_host_env(recipe, staged, work_root)?;
+    let build_dir = work_root.join("cmake_build");
+    let destdir = work_root.join("destdir");
+    create_dir_strict(&build_dir, 0o755)?;
+    create_dir_strict(&destdir, 0o755)?;
+
+    let src_str = safe_env_path(&staged.crate_dir, "cmake src_dir")?;
+    let bld_str = safe_env_path(&build_dir, "cmake build_dir")?;
+    let cc_str = safe_env_path(&cc, "cmake CC")?;
+    let cxx_str = cxx.as_ref().map(|p| safe_env_path(p, "cmake CXX")).transpose()?;
+
+    let cfg_args = cmake_configure_args(
+        recipe,
+        &src_str,
+        &bld_str,
+        Some(&cc_str),
+        cxx_str.as_deref(),
+        &cflags,
+        &cflags,
+        &ldflags,
+    )?;
+
+    let deadline = Instant::now() + Duration::from_secs(recipe.limits.timeout_secs);
+    let (mut stdout, mut stderr) = run_command_bounded(
+        &cmake_bin,
+        work_root,
+        &cfg_args,
+        &env_vars,
+        deadline,
+        "cmake configure",
+    )?;
+
+    let bld_args = vec![
+        "--build".into(),
+        bld_str.clone(),
+        "--parallel".into(),
+        "1".into(),
+    ];
+    let (out2, err2) = run_command_bounded(
+        &cmake_bin,
+        work_root,
+        &bld_args,
+        &env_vars,
+        deadline,
+        "cmake build",
+    )?;
+    stdout.push_str(&out2);
+    stderr.push_str(&err2);
+
+    if verify_regular_file_under_root(work_root, Path::new("cmake_build/cmake_install.cmake"))?
+        .is_some()
+    {
+        let mut inst_env = env_vars.clone();
+        inst_env.push(("DESTDIR".into(), safe_env_path(&destdir, "DESTDIR")?));
+        let inst_args = vec!["--install".into(), bld_str, "--prefix".into(), "/atrium".into()];
+        let (out3, err3) = run_command_bounded(
+            &cmake_bin,
+            work_root,
+            &inst_args,
+            &inst_env,
+            deadline,
+            "cmake install",
+        )?;
+        stdout.push_str(&out3);
+        stderr.push_str(&err3);
+    }
+
+    let search_rel_dirs = vec![
+        PathBuf::from("destdir/atrium/bin"),
+        PathBuf::from("destdir/atrium/lib"),
+        PathBuf::from("destdir/atrium"),
+        PathBuf::from("cmake_build"),
+    ];
+    let built_bins = stage_bundle_outputs_with_strip(
+        recipe,
+        staged,
+        work_root,
+        &search_rel_dirs,
+        bin_destinations,
+        manifest_bytes,
+        bundle_out,
+        work_root,
+        &env_vars,
+        deadline,
+    )?;
+
+    Ok(BuildOutput {
+        bundle_dir: bundle_out.to_path_buf(),
+        built_bins,
+        stdout,
+        stderr,
+    })
+}
+
+fn build_meson_host_isolated(
+    recipe: &Recipe,
+    staged: &StagedInputs,
+    work_root: &Path,
+    bundle_out: &Path,
+    manifest_bytes: &[u8],
+    bin_destinations: &[(String, String)],
+) -> Result<BuildOutput, String> {
+    let meson_bin = resolve_c_tool(&["meson"])
+        .ok_or_else(|| "could not locate `meson` binary".to_string())?;
+    let _ninja_bin = resolve_c_tool(&["ninja"])
+        .ok_or_else(|| "could not locate `ninja` binary required for Meson builds".to_string())?;
+
+    let (env_vars, _cc, _cxx, _cflags, _ldflags) = build_c_host_env(recipe, staged, work_root)?;
+    let build_dir = work_root.join("meson_build");
+    let destdir = work_root.join("destdir");
+    create_dir_strict(&destdir, 0o755)?;
+
+    let src_str = safe_env_path(&staged.crate_dir, "meson src_dir")?;
+    let bld_str = safe_env_path(&build_dir, "meson build_dir")?;
+    let destdir_str = safe_env_path(&destdir, "meson destdir")?;
+
+    let setup_args = meson_setup_args(recipe, &src_str, &bld_str)?;
+    let deadline = Instant::now() + Duration::from_secs(recipe.limits.timeout_secs);
+    let (mut stdout, mut stderr) = run_command_bounded(
+        &meson_bin,
+        work_root,
+        &setup_args,
+        &env_vars,
+        deadline,
+        "meson setup",
+    )?;
+
+    let compile_args = vec![
+        "compile".into(),
+        "-C".into(),
+        bld_str.clone(),
+        "-j".into(),
+        "1".into(),
+    ];
+    let (out2, err2) = run_command_bounded(
+        &meson_bin,
+        work_root,
+        &compile_args,
+        &env_vars,
+        deadline,
+        "meson compile",
+    )?;
+    stdout.push_str(&out2);
+    stderr.push_str(&err2);
+
+    let install_args = vec![
+        "install".into(),
+        "-C".into(),
+        bld_str,
+        "--destdir".into(),
+        destdir_str,
+        "--no-rebuild".into(),
+        "--quiet".into(),
+    ];
+    let (out3, err3) = run_command_bounded(
+        &meson_bin,
+        work_root,
+        &install_args,
+        &env_vars,
+        deadline,
+        "meson install",
+    )?;
+    stdout.push_str(&out3);
+    stderr.push_str(&err3);
+
+    let search_rel_dirs = vec![
+        PathBuf::from("destdir/atrium/bin"),
+        PathBuf::from("destdir/atrium/lib"),
+        PathBuf::from("destdir/atrium"),
+        PathBuf::from("meson_build"),
+    ];
+    let built_bins = stage_bundle_outputs_with_strip(
+        recipe,
+        staged,
+        work_root,
+        &search_rel_dirs,
+        bin_destinations,
+        manifest_bytes,
+        bundle_out,
+        work_root,
+        &env_vars,
+        deadline,
+    )?;
+
+    Ok(BuildOutput {
+        bundle_dir: bundle_out.to_path_buf(),
+        built_bins,
+        stdout,
+        stderr,
+    })
+}
+
+/// Walk every path component from `trusted_root` through `rel_path` using
+/// `symlink_metadata`, refusing ANY intermediate symlink, leaf symlink,
+/// `..` traversal, or escape outside `trusted_root`.
+///
+/// Returns `Ok(None)` if an intermediate directory or leaf does not exist,
+/// `Ok(Some(path))` if every intermediate component is a real directory and
+/// the leaf is a real regular file strictly inside `trusted_root`, or `Err`
+/// immediately if ANY component is a symlink or invalid.
+pub(crate) fn verify_regular_file_under_root(
+    trusted_root: &Path,
+    rel_path: &Path,
+) -> Result<Option<PathBuf>, String> {
+    use std::path::Component;
+
+    let root_meta = fs::symlink_metadata(trusted_root)
+        .map_err(|e| format!("{}: {e}", trusted_root.display()))?;
+    if !root_meta.file_type().is_dir() {
+        return Err(format!(
+            "{}: build work root must be a real directory (not a symlink)",
+            trusted_root.display()
+        ));
+    }
+
+    let comps: Vec<_> = rel_path.components().collect();
+    if comps.is_empty() {
+        return Err("artifact relative path must not be empty".into());
+    }
+
+    let mut cur = trusted_root.to_path_buf();
+    for (idx, comp) in comps.iter().enumerate() {
+        let seg = match comp {
+            Component::Normal(s) => s,
+            Component::CurDir => continue,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "artifact path {:?} contains forbidden traversal or root component",
+                    rel_path
+                ));
+            }
+        };
+        cur.push(seg);
+        let is_last = idx + 1 == comps.len();
+        let meta = match fs::symlink_metadata(&cur) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("{}: {e}", cur.display())),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "{}: symlink component inside build work tree refused (host-escape protection)",
+                cur.display()
+            ));
+        }
+        if is_last {
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "{}: built artifact is not a regular file",
+                    cur.display()
+                ));
+            }
+        } else if !meta.file_type().is_dir() {
+            return Err(format!(
+                "{}: intermediate build output path is not a real directory",
+                cur.display()
+            ));
+        }
+    }
+
+    // Defense in depth: confirm canonicalized artifact stays strictly under canonical root.
+    let canon_root = fs::canonicalize(trusted_root)
+        .map_err(|e| format!("{}: canonicalize failed: {e}", trusted_root.display()))?;
+    let canon_cur = fs::canonicalize(&cur)
+        .map_err(|e| format!("{}: canonicalize failed: {e}", cur.display()))?;
+    if !canon_cur.starts_with(&canon_root) {
+        return Err(format!(
+            "{}: resolved artifact escapes trusted build root {}",
+            cur.display(),
+            canon_root.display()
+        ));
+    }
+    Ok(Some(cur))
+}
+
+/// Locate a single built artifact `name` inside `search_rel_dirs` (each relative
+/// to `trusted_root`), verifying EVERY intermediate directory and leaf component
+/// via `symlink_metadata` so a hostile build script cannot plant an intermediate
+/// symlink to exfiltrate host files.
+pub fn find_built_artifact(
+    trusted_root: &Path,
+    search_rel_dirs: &[PathBuf],
+    name: &str,
+) -> Result<PathBuf, String> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name == "."
+        || name == ".."
+    {
+        return Err(format!("invalid build artifact filename {:?}", name));
+    }
+    for rel_dir in search_rel_dirs {
+        let rel = rel_dir.join(name);
+        if let Some(found) = verify_regular_file_under_root(trusted_root, &rel)? {
+            return Ok(found);
+        }
+    }
+    Err(format!(
+        "declared build artifact {:?} not found in build output directories",
+        name
+    ))
+}
+
+fn verify_elf_magic_nofollow(path: &Path) -> Result<(), String> {
+    let mut f = opifex::content::open_nofollow(path)?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("{}: stat failed: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    if meta.mode() & 0o7000 != 0 {
+        return Err(format!(
+            "{}: setuid/setgid/sticky bits refused",
+            path.display()
+        ));
+    }
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic)
+        .map_err(|_| format!("{}: file too short to be an ELF object", path.display()))?;
+    if &magic != b"\x7fELF" {
+        return Err(format!(
+            "{}: missing ELF magic (refusing non-ELF shared library)",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Stage declared binaries, private shared libraries (`[output].libs`), static
+/// assets, and `atrium.toml` into `bundle_out` using `O_NOFOLLOW` + `O_EXCL`.
+pub(crate) fn stage_bundle_outputs(
+    recipe: &Recipe,
+    staged: &StagedInputs,
+    trusted_root: &Path,
+    search_rel_dirs: &[PathBuf],
+    bin_destinations: &[(String, String)],
+    manifest_bytes: &[u8],
+    bundle_out: &Path,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    stage_bundle_outputs_inner(
+        recipe,
+        staged,
+        trusted_root,
+        search_rel_dirs,
+        bin_destinations,
+        manifest_bytes,
+        bundle_out,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stage_bundle_outputs_with_strip(
+    recipe: &Recipe,
+    staged: &StagedInputs,
+    trusted_root: &Path,
+    search_rel_dirs: &[PathBuf],
+    bin_destinations: &[(String, String)],
+    manifest_bytes: &[u8],
+    bundle_out: &Path,
+    strip_work_root: &Path,
+    env_vars: &[(String, String)],
+    deadline: Instant,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    let strip_ctx = if recipe.output.strip {
+        resolve_c_tool(&["llvm-strip", "strip"]).map(|strip_bin| StripContext {
+            strip_bin,
+            work_root: strip_work_root,
+            env_vars,
+            deadline,
+        })
+    } else {
+        None
+    };
+    stage_bundle_outputs_inner(
+        recipe,
+        staged,
+        trusted_root,
+        search_rel_dirs,
+        bin_destinations,
+        manifest_bytes,
+        bundle_out,
+        strip_ctx,
+    )
+}
+
+struct StripContext<'a> {
+    strip_bin: PathBuf,
+    work_root: &'a Path,
+    env_vars: &'a [(String, String)],
+    deadline: Instant,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_bundle_outputs_inner(
+    recipe: &Recipe,
+    staged: &StagedInputs,
+    trusted_root: &Path,
+    search_rel_dirs: &[PathBuf],
+    bin_destinations: &[(String, String)],
+    manifest_bytes: &[u8],
+    bundle_out: &Path,
+    strip_ctx: Option<StripContext<'_>>,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    let out_meta = fs::symlink_metadata(bundle_out)
+        .map_err(|e| format!("{}: {e}", bundle_out.display()))?;
+    if !out_meta.file_type().is_dir() {
+        return Err(format!(
+            "{}: bundle output path must be an existing real directory",
+            bundle_out.display()
+        ));
+    }
+
+    let strip_scratch = if let Some(ref ctx) = strip_ctx {
+        let dir = ctx.work_root.join("strip_stage");
+        create_dir_strict(&dir, 0o700)?;
+        Some(dir)
+    } else {
+        None
+    };
+
+    let mut total_staged: u64 = 0;
+    let mut built_bins = Vec::with_capacity(bin_destinations.len());
+    for (idx, (bin_name, rel_dst)) in bin_destinations.iter().enumerate() {
+        let compiled = find_built_artifact(trusted_root, search_rel_dirs, bin_name)?;
+        let src_to_stage = if let (Some(ref ctx), Some(ref sdir)) = (&strip_ctx, &strip_scratch) {
+            let tmp_bin = sdir.join(format!("bin-{idx}-{bin_name}"));
+            let mut dummy_bytes = 0u64;
+            stage_regular_file(
+                &compiled,
+                sdir,
+                &format!("bin-{idx}-{bin_name}"),
                 0o755,
                 recipe.limits.max_output_bytes,
-                &mut total_staged,
+                &mut dummy_bytes,
                 true,
             )?;
-            built_bins.push((bin_name.clone(), dst_path));
-        }
-
-        for asset in &recipe.output.assets {
-            let src_asset = resolve_safe_rel_file(&staged.crate_dir, &asset.src)?;
-            stage_regular_file(
-                &src_asset,
-                bundle_out,
-                &asset.dst,
-                0o644,
-                recipe.limits.max_output_bytes,
-                &mut total_staged,
-                false,
+            let tmp_str = safe_env_path(&tmp_bin, "strip target")?;
+            let _ = run_command_bounded(
+                &ctx.strip_bin,
+                sdir,
+                &["--strip-all".into(), tmp_str],
+                ctx.env_vars,
+                ctx.deadline,
+                "strip binary",
             )?;
-        }
+            tmp_bin
+        } else {
+            compiled
+        };
 
-        // Write verified atrium.toml into bundle root via O_EXCL | O_NOFOLLOW.
-        write_file_excl_nofollow(
-            &bundle_out.join(opifex::content::MANIFEST),
-            &manifest_bytes,
-            0o644,
+        let dst_path = stage_regular_file(
+            &src_to_stage,
+            bundle_out,
+            rel_dst,
+            0o755,
+            recipe.limits.max_output_bytes,
+            &mut total_staged,
+            true,
         )?;
-
-        Ok(BuildOutput {
-            bundle_dir: bundle_out.to_path_buf(),
-            built_bins,
-            stdout,
-            stderr,
-        })
+        built_bins.push((bin_name.clone(), dst_path));
     }
+
+    // Stage optional private shared libraries under `lib/<name>`, verifying
+    // non-base-system-lib, O_NOFOLLOW, non-setuid, and ELF magic.
+    for (idx, lib_name) in recipe.output.libs.iter().enumerate() {
+        if !crate::recipe::is_safe_private_lib_name(lib_name) {
+            return Err(format!("[output].libs {:?}: invalid library name", lib_name));
+        }
+        if crate::recipe::is_forbidden_base_system_lib(lib_name) {
+            return Err(format!(
+                "[output].libs {:?}: base system library refused",
+                lib_name
+            ));
+        }
+        let compiled_lib = find_built_artifact(trusted_root, search_rel_dirs, lib_name)?;
+        verify_elf_magic_nofollow(&compiled_lib)?;
+        let src_to_stage = if let (Some(ref ctx), Some(ref sdir)) = (&strip_ctx, &strip_scratch) {
+            let tmp_name = format!("lib-{idx}-{lib_name}");
+            let tmp_lib = sdir.join(&tmp_name);
+            let mut dummy_bytes = 0u64;
+            stage_regular_file(
+                &compiled_lib,
+                sdir,
+                &tmp_name,
+                0o755,
+                recipe.limits.max_output_bytes,
+                &mut dummy_bytes,
+                true,
+            )?;
+            let tmp_str = safe_env_path(&tmp_lib, "strip lib target")?;
+            let _ = run_command_bounded(
+                &ctx.strip_bin,
+                sdir,
+                &["--strip-unneeded".into(), tmp_str],
+                ctx.env_vars,
+                ctx.deadline,
+                "strip shared library",
+            )?;
+            tmp_lib
+        } else {
+            compiled_lib
+        };
+        let rel_dst = format!("lib/{lib_name}");
+        let dst_path = stage_regular_file(
+            &src_to_stage,
+            bundle_out,
+            &rel_dst,
+            0o755,
+            recipe.limits.max_output_bytes,
+            &mut total_staged,
+            true,
+        )?;
+        built_bins.push((lib_name.clone(), dst_path));
+    }
+
+    for asset in &recipe.output.assets {
+        let src_asset = resolve_safe_rel_file(&staged.crate_dir, &asset.src)?;
+        stage_regular_file(
+            &src_asset,
+            bundle_out,
+            &asset.dst,
+            0o644,
+            recipe.limits.max_output_bytes,
+            &mut total_staged,
+            false,
+        )?;
+    }
+
+    // Write verified atrium.toml into bundle root via O_EXCL | O_NOFOLLOW.
+    write_file_excl_nofollow(
+        &bundle_out.join(opifex::content::MANIFEST),
+        manifest_bytes,
+        0o644,
+    )?;
+
+    Ok(built_bins)
 }
 
 /// Refuse any `.cargo/config.toml`, `.cargo/config`, or symlinked `.cargo`
@@ -1217,6 +2084,7 @@ pub struct FullBuildResult {
     pub audit: AuditResult,
     pub built_bins: Vec<(String, PathBuf)>,
     pub lock_sha256: String,
+    pub kept_work_dir: Option<PathBuf>,
 }
 
 /// Run the full 3-phase build pipeline (Phase 1 Fetch & Verify -> Phase 2
@@ -1228,11 +2096,38 @@ pub fn build_from_recipe(
     bundle_out: &Path,
     audit_opts: AuditOpts,
 ) -> Result<FullBuildResult, String> {
+    build_from_recipe_with_backend(recipe, stage_opts, &HostIsolated, bundle_out, audit_opts, false)
+}
+
+/// Run the full 3-phase build pipeline using an explicit [`SandboxBackend`]
+/// (`HostIsolated` or `FreeBsdJailRunner`), optionally preserving the build
+/// workspace directory (`keep_work`) for local debugging.
+pub fn build_from_recipe_with_backend(
+    recipe: &Recipe,
+    stage_opts: StageOpts<'_>,
+    backend: &dyn SandboxBackend,
+    bundle_out: &Path,
+    audit_opts: AuditOpts,
+    keep_work: bool,
+) -> Result<FullBuildResult, String> {
     let work_tmp = tempfile::Builder::new()
         .prefix("fabrica-work-")
         .tempdir()
         .map_err(|e| format!("failed to create isolated temp work dir: {e}"))?;
-    build_in_workdir(recipe, stage_opts, work_tmp.path(), bundle_out, audit_opts)
+    let mut res = build_in_workdir_inner(
+        recipe,
+        stage_opts,
+        backend,
+        work_tmp.path(),
+        bundle_out,
+        audit_opts,
+        true,
+    )?;
+    if keep_work {
+        let kept = work_tmp.keep();
+        res.kept_work_dir = Some(kept);
+    }
+    Ok(res)
 }
 
 /// Same as [`build_from_recipe`], using an explicit isolated workspace root
@@ -1244,26 +2139,43 @@ pub fn build_in_workdir(
     bundle_out: &Path,
     audit_opts: AuditOpts,
 ) -> Result<FullBuildResult, String> {
-    build_in_workdir_inner(recipe, stage_opts, work_root, bundle_out, audit_opts, true)
+    build_in_workdir_inner(
+        recipe,
+        stage_opts,
+        &HostIsolated,
+        work_root,
+        bundle_out,
+        audit_opts,
+        true,
+    )
 }
 
 /// Build a synthesized catalog `Release` recipe in an explicit isolated
-/// workspace root (audits all `Cargo.lock` + source/vendor crate licenses when
-/// `enforce_permissive_license` is enabled, without checking a placeholder
-/// `[package].license`).
-pub(crate) fn build_release_in_workdir(
+/// workspace root using the supplied [`SandboxBackend`].
+pub(crate) fn build_release_in_workdir_with_backend(
     recipe: &Recipe,
     stage_opts: StageOpts<'_>,
+    backend: &dyn SandboxBackend,
     work_root: &Path,
     bundle_out: &Path,
     audit_opts: AuditOpts,
 ) -> Result<FullBuildResult, String> {
-    build_in_workdir_inner(recipe, stage_opts, work_root, bundle_out, audit_opts, false)
+    build_in_workdir_inner(
+        recipe,
+        stage_opts,
+        backend,
+        work_root,
+        bundle_out,
+        audit_opts,
+        false,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_in_workdir_inner(
     recipe: &Recipe,
     stage_opts: StageOpts<'_>,
+    backend: &dyn SandboxBackend,
     work_root: &Path,
     bundle_out: &Path,
     audit_opts: AuditOpts,
@@ -1275,7 +2187,6 @@ fn build_in_workdir_inner(
     create_dir_strict(&build_root, 0o700)?;
 
     let staged = fetch::stage_inputs(recipe, &stage_root, stage_opts)?;
-    let backend = HostIsolated;
     let built = backend.build_bundle(recipe, &staged, &build_root, bundle_out)?;
 
     let effective_audit = AuditOpts {
@@ -1297,6 +2208,7 @@ fn build_in_workdir_inner(
         audit: audit_res,
         built_bins: built.built_bins,
         lock_sha256: staged.lock_sha256,
+        kept_work_dir: None,
     })
 }
 

@@ -768,6 +768,7 @@ impl Daemon {
             publisher_name: pubrec.map(|p| p.name.clone()).unwrap_or_default(),
             publisher_domains: pubrec.map(|p| p.domains.clone()).unwrap_or_default(),
             third_party: cat.third_party(), recovered, local: false,
+            source_summary: r.source.as_ref().and_then(crate::proto::format_source_provenance),
         })
     }
 

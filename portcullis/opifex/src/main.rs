@@ -135,7 +135,7 @@ fn usage() {
              A catalog of your own (§6.5): apps only, under domains its publishers prove.\n  \
            sign <dir>… --key <key> [--expect <list>] | sign --list <dir>…\n      \
              Sign packed manifests built elsewhere; --expect: only if a second build matches.\n  \
-           source <id> --source-dir <dir> --out <dir> [--state <dir>] [--arch <a>] [--version <ver>] [--vendor-dir <dir>] [--dev-tag <tag>] [--enforce-license] [--fabrica <path>]\n      \
+           source <id> (--source-dir <dir> | --fetch-cmd <bin> | --fetch-dir <dir>) --out <dir> [--state <dir>] [--arch <a>] [--version <ver>] [--vendor-dir <dir> | --vendor-archive <tar>] [--dev-tag <tag>] [--enforce-license] [--keep-work] [--jail [--jaild-socket <path>]] [--fabrica <path>] [--install [--root <dir>] [--sysroot <dir>] [--dev-key <pem>]]\n      \
              Rebuild a catalog release from its signed source provenance via fabrica (opifex.md §10.5).\n  \
            catalog sign-advisory <body.json> <out> --key <issuer-key>\n  \
            catalog sign-advisories <snapshot.json> <out> --key <catalog-key>\n  \
@@ -385,6 +385,12 @@ fn ask_daemon(args: &[String]) -> Result<(), String> {
             println!("{} ({}) {}", app.name, app.id, app.latest);
             println!("  {}", app.description);
             println!("  catalog {}, publisher {}", app.catalog, app.publisher);
+            let source_line = app
+                .source_summary
+                .as_deref()
+                .and_then(opifex::proto::sanitize_source_summary)
+                .unwrap_or_else(|| opifex::proto::SOURCE_NOT_PUBLISHED.into());
+            println!("  {source_line}");
             println!("  may use: {}", if app.capabilities.is_empty() { "nothing beyond its own window".into() } else { app.capabilities.join(", ") });
             println!("  download {} bytes; installed: {}", app.archive_size, app.installed.as_deref().unwrap_or("no"));
             Ok(())
@@ -827,10 +833,12 @@ fn load_publishers(dir: &str) -> Vec<String> {
     keys
 }
 
-// ── source rebuild (opifex.md §10.5, fabrica.md §5) ───────────────────────────
+// ── source rebuild (opifex.md §10.5, fabrica.md §5–§6) ────────────────────────
 
 const MAX_CATALOG_TOML_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_RELEASE_TOML_BYTES: usize = 512 * 1024;
+const MAX_DEV_KEY_BYTES: u64 = 16 * 1024;
+const MAX_JAILD_SOCKET_PATH_BYTES: usize = 104;
 const SYSTEM_FABRICA_BIN: &str = "/usr/local/bin/fabrica";
 
 struct TempReleaseFile {
@@ -853,9 +861,19 @@ fn cmd_source(args: &[String]) -> Result<(), String> {
     let mut arch: Option<String> = None;
     let mut version: Option<String> = None;
     let mut vendor_dir: Option<String> = None;
+    let mut vendor_archive: Option<String> = None;
     let mut dev_tag: Option<String> = None;
     let mut enforce_license = false;
     let mut fabrica: Option<String> = None;
+    let mut fetch_cmd: Option<String> = None;
+    let mut fetch_dir: Option<String> = None;
+    let mut keep_work = false;
+    let mut use_jail = false;
+    let mut jaild_socket: Option<String> = None;
+    let mut do_install = false;
+    let mut install_root: Option<String> = None;
+    let mut install_sysroot: Option<String> = None;
+    let mut dev_key: Option<String> = None;
 
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -866,9 +884,21 @@ fn cmd_source(args: &[String]) -> Result<(), String> {
             "--arch" => take_unique_flag(&mut arch, it.next(), "--arch")?,
             "--version" => take_unique_flag(&mut version, it.next(), "--version")?,
             "--vendor-dir" => take_unique_flag(&mut vendor_dir, it.next(), "--vendor-dir")?,
+            "--vendor-archive" => {
+                take_unique_flag(&mut vendor_archive, it.next(), "--vendor-archive")?
+            }
             "--dev-tag" => take_unique_flag(&mut dev_tag, it.next(), "--dev-tag")?,
             "--enforce-license" => enforce_license = true,
             "--fabrica" => take_unique_flag(&mut fabrica, it.next(), "--fabrica")?,
+            "--fetch-cmd" => take_unique_flag(&mut fetch_cmd, it.next(), "--fetch-cmd")?,
+            "--fetch-dir" => take_unique_flag(&mut fetch_dir, it.next(), "--fetch-dir")?,
+            "--keep-work" => keep_work = true,
+            "--jail" => use_jail = true,
+            "--jaild-socket" => take_unique_flag(&mut jaild_socket, it.next(), "--jaild-socket")?,
+            "--install" => do_install = true,
+            "--root" => take_unique_flag(&mut install_root, it.next(), "--root")?,
+            "--sysroot" => take_unique_flag(&mut install_sysroot, it.next(), "--sysroot")?,
+            "--dev-key" => take_unique_flag(&mut dev_key, it.next(), "--dev-key")?,
             other if other.starts_with('-') => {
                 return Err(format!("source: unknown flag {other:?}"));
             }
@@ -882,12 +912,32 @@ fn cmd_source(args: &[String]) -> Result<(), String> {
     }
 
     let id = id.ok_or_else(|| {
-        "source: usage: opifex source <id> --source-dir <dir> --out <dir> [--state <dir>] [--arch <a>] [--version <ver>] [--vendor-dir <dir>] [--dev-tag <tag>] [--enforce-license] [--fabrica <path>]".to_string()
+        "source: usage: opifex source <id> (--source-dir <dir> | --fetch-cmd <bin> | --fetch-dir <dir>) --out <dir> [--state <dir>] [--arch <a>] [--version <ver>] [--vendor-dir <dir> | --vendor-archive <tar>] [--dev-tag <tag>] [--enforce-license] [--keep-work] [--jail [--jaild-socket <path>]] [--fabrica <path>] [--install [--root <dir>] [--sysroot <dir>] [--dev-key <pem>]]".to_string()
     })?;
     validate_source_pkg_id(&id)?;
 
-    let source_dir = source_dir.ok_or("source: --source-dir <dir> is required")?;
+    if source_dir.is_none() && fetch_cmd.is_none() && fetch_dir.is_none() {
+        return Err(
+            "source: specify --source-dir <dir>, --fetch-cmd <bin>, or --fetch-dir <dir>".into(),
+        );
+    }
+    if vendor_dir.is_some() && vendor_archive.is_some() {
+        return Err("source: specify at most one of --vendor-dir or --vendor-archive".into());
+    }
     let out_dir = out_dir.ok_or("source: --out <dir> is required")?;
+    validate_path_arg("--out", &out_dir)?;
+    if let Some(s) = &source_dir {
+        validate_path_arg("--source-dir", s)?;
+    }
+    if let Some(v) = &vendor_dir {
+        validate_path_arg("--vendor-dir", v)?;
+    }
+    if let Some(v) = &vendor_archive {
+        validate_path_arg("--vendor-archive", v)?;
+    }
+    if let Some(s) = &state_dir {
+        validate_path_arg("--state", s)?;
+    }
 
     let arch = arch.unwrap_or_else(|| portcullis_toml::layer::host_arch().to_string());
     if !matches!(arch.as_str(), "aarch64" | "amd64") {
@@ -907,6 +957,48 @@ fn cmd_source(args: &[String]) -> Result<(), String> {
     if let Some(tag) = &dev_tag {
         validate_source_dev_tag(tag)?;
     }
+
+    if jaild_socket.is_some() && !use_jail {
+        return Err("source: --jaild-socket requires --jail".into());
+    }
+    let validated_jaild_socket = match &jaild_socket {
+        Some(sock) => Some(validate_jaild_socket_path(Path::new(sock))?),
+        None => None,
+    };
+
+    if !do_install {
+        if install_root.is_some() {
+            return Err("source: --root requires --install".into());
+        }
+        if install_sysroot.is_some() {
+            return Err("source: --sysroot requires --install".into());
+        }
+        if dev_key.is_some() {
+            return Err("source: --dev-key requires --install".into());
+        }
+    }
+
+    let resolved_root = match &install_root {
+        Some(r) => validate_install_root(Path::new(r))?,
+        None => PathBuf::from(DEFAULT_ROOT),
+    };
+    let resolved_sysroot = match &install_sysroot {
+        Some(s) => validate_existing_safe_dir("--sysroot", Path::new(s))?,
+        None => PathBuf::from(DEFAULT_SYSROOT),
+    };
+    let validated_dev_key = match &dev_key {
+        Some(k) => Some(validate_dev_key_path(Path::new(k))?),
+        None => None,
+    };
+
+    let validated_fetch_dir = match &fetch_dir {
+        Some(d) => Some(validate_existing_safe_dir("--fetch-dir", Path::new(d))?),
+        None => None,
+    };
+    let validated_fetch_cmd = match &fetch_cmd {
+        Some(bin) => Some(validate_exec_bin("fetch-cmd", Path::new(bin))?),
+        None => None,
+    };
 
     let state = match state_dir {
         Some(s) => PathBuf::from(s),
@@ -929,16 +1021,37 @@ fn cmd_source(args: &[String]) -> Result<(), String> {
     prov.validate()
         .map_err(|e| format!("source: invalid catalog provenance: {e}"))?;
 
+    let install_trust = if do_install {
+        if release.kind != "app" {
+            return Err(format!(
+                "source: --install only supports app bundles (got kind {:?})",
+                release.kind
+            ));
+        }
+        Some(resolve_release_trust_keys(&cat_dir, &local, release)?)
+    } else {
+        None
+    };
+
     let fabrica_bin = resolve_fabrica_bin(fabrica.as_deref().map(Path::new))?;
     let tmp = write_temp_release(release)?;
 
     let mut cmd = std::process::Command::new(&fabrica_bin);
-    cmd.arg("rebuild-release")
-        .arg(&tmp.file)
-        .arg("--source-dir")
-        .arg(&source_dir);
+    cmd.arg("rebuild-release").arg(&tmp.file);
+    if let Some(src) = &source_dir {
+        cmd.arg("--source-dir").arg(src);
+    }
     if let Some(vendor) = &vendor_dir {
         cmd.arg("--vendor-dir").arg(vendor);
+    }
+    if let Some(vendor_arc) = &vendor_archive {
+        cmd.arg("--vendor-archive").arg(vendor_arc);
+    }
+    if let Some(fc) = &validated_fetch_cmd {
+        cmd.arg("--fetch-cmd").arg(fc);
+    }
+    if let Some(fd) = &validated_fetch_dir {
+        cmd.arg("--fetch-dir").arg(fd);
     }
     cmd.arg("--out").arg(&out_dir);
     if let Some(tag) = &dev_tag {
@@ -947,19 +1060,47 @@ fn cmd_source(args: &[String]) -> Result<(), String> {
     if enforce_license {
         cmd.arg("--enforce-license");
     }
+    if keep_work {
+        cmd.arg("--keep-work");
+    }
+    if use_jail {
+        cmd.arg("--jail");
+    }
+    if let Some(sock) = &validated_jaild_socket {
+        cmd.arg("--jaild-socket").arg(sock);
+    }
 
     let status = cmd
         .status()
         .map_err(|e| format!("source: execute {}: {e}", fabrica_bin.display()))?;
     drop(tmp);
 
-    if status.success() {
-        Ok(())
-    } else if let Some(code) = status.code() {
-        Err(format!("source: fabrica exited with status {code}"))
-    } else {
-        Err("source: fabrica terminated by signal".into())
+    if !status.success() {
+        return if let Some(code) = status.code() {
+            Err(format!("source: fabrica exited with status {code}"))
+        } else {
+            Err("source: fabrica terminated by signal".into())
+        };
     }
+
+    if do_install {
+        let (pem, forbidden_dev_keys) = install_trust
+            .as_ref()
+            .ok_or_else(|| "source: internal error: missing resolved signer key".to_string())?;
+        let expected_dev_tag = dev_tag.as_deref().unwrap_or("local");
+        source_install_handoff(
+            Path::new(&out_dir),
+            release,
+            pem,
+            forbidden_dev_keys,
+            expected_dev_tag,
+            &resolved_root,
+            &resolved_sysroot,
+            validated_dev_key.as_deref(),
+        )?;
+    }
+
+    Ok(())
 }
 
 fn take_unique_flag(
@@ -975,6 +1116,16 @@ fn take_unique_flag(
         return Err(format!("source: {flag} value must be non-empty without NUL"));
     }
     *slot = Some(v.clone());
+    Ok(())
+}
+
+fn validate_path_arg(flag: &str, value: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(format!("source: invalid {flag} path {value:?}"));
+    }
     Ok(())
 }
 
@@ -1121,9 +1272,88 @@ fn select_source_release<'a>(
     Ok(release)
 }
 
+fn resolve_release_trust_keys(
+    cat_dir: &Path,
+    local: &opifex_catalog::Local,
+    release: &opifex_catalog::Release,
+) -> Result<(String, std::collections::HashSet<String>), String> {
+    let mut forbidden = std::collections::HashSet::new();
+    forbidden.insert(release.signer.clone());
+    for p in &local.publishers {
+        forbidden.insert(p.key_id.clone());
+        if let Ok(id) = opifex_catalog::key_id(&p.key) {
+            forbidden.insert(id);
+        }
+        for past_id in &p.past {
+            forbidden.insert(past_id.clone());
+        }
+        for past_pem in &p.past_keys {
+            if let Ok(id) = opifex_catalog::key_id(past_pem) {
+                forbidden.insert(id);
+            }
+        }
+    }
+
+    let root_bytes = opifex::content::read_regular_nofollow(
+        &cat_dir.join(opifex_catalog::ROOT),
+        MAX_CATALOG_TOML_BYTES,
+    )
+    .map_err(|e| format!("source: pinned {}: {e}", opifex_catalog::ROOT))?;
+    let root_text = std::str::from_utf8(&root_bytes)
+        .map_err(|_| format!("source: pinned {} is not UTF-8", opifex_catalog::ROOT))?;
+    let root = opifex_catalog::Root::parse(root_text)
+        .map_err(|e| format!("source: pinned {}: {e}", opifex_catalog::ROOT))?;
+    for k in &root.keys {
+        let kid = opifex_catalog::key_id(&k.pem)
+            .map_err(|e| format!("source: pinned {} key id: {e}", opifex_catalog::ROOT))?;
+        forbidden.insert(kid);
+    }
+
+    let signer_pem = if !release.publisher.is_empty() {
+        let publisher = local
+            .publishers
+            .iter()
+            .find(|p| p.id == release.publisher)
+            .ok_or_else(|| {
+                format!(
+                    "source: publisher {:?} for {} not found in synced catalog",
+                    release.publisher, release.id
+                )
+            })?;
+        if publisher.key_id == release.signer {
+            publisher.key.clone()
+        } else if let Some(idx) = publisher.past.iter().position(|k| k == &release.signer) {
+            publisher.past_keys.get(idx).cloned().ok_or_else(|| {
+                format!(
+                    "source: rotated publisher key {} missing PEM in synced catalog",
+                    release.signer
+                )
+            })?
+        } else {
+            return Err(format!(
+                "source: release signer {} does not match publisher {}",
+                release.signer, release.publisher
+            ));
+        }
+    } else {
+        root.key(&release.signer)
+            .map(|k| k.pem.clone())
+            .ok_or_else(|| {
+                format!(
+                    "source: signer {} for {} not found in pinned {}",
+                    release.signer,
+                    release.id,
+                    opifex_catalog::ROOT
+                )
+            })?
+    };
+
+    Ok((signer_pem, forbidden))
+}
+
 fn resolve_fabrica_bin(explicit: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(p) = explicit {
-        return validate_fabrica_bin(p);
+        return validate_exec_bin("fabrica", p);
     }
 
     let mut candidates = Vec::new();
@@ -1136,7 +1366,7 @@ fn resolve_fabrica_bin(explicit: Option<&Path>) -> Result<PathBuf, String> {
 
     for cand in candidates {
         match std::fs::symlink_metadata(&cand) {
-            Ok(_) => return validate_fabrica_bin(&cand),
+            Ok(_) => return validate_exec_bin("fabrica", &cand),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(format!("source: fabrica {}: {e}", cand.display())),
         }
@@ -1147,81 +1377,79 @@ fn resolve_fabrica_bin(explicit: Option<&Path>) -> Result<PathBuf, String> {
     ))
 }
 
-fn validate_fabrica_bin(p: &Path) -> Result<PathBuf, String> {
+fn validate_exec_bin(label: &str, p: &Path) -> Result<PathBuf, String> {
     use std::os::unix::fs::MetadataExt;
 
+    let raw = p
+        .to_str()
+        .ok_or_else(|| format!("source: {label}: path is not valid UTF-8"))?;
+    validate_path_arg(label, raw)?;
+    if !p.is_absolute() && !raw.contains('/') {
+        return Err(format!(
+            "source: {label} {raw:?}: must be an explicit path (no $PATH lookup)"
+        ));
+    }
+
     let meta = std::fs::symlink_metadata(p)
-        .map_err(|e| format!("source: fabrica {}: {e}", p.display()))?;
-    check_fabrica_metadata(p, &meta)?;
+        .map_err(|e| format!("source: {label} {}: {e}", p.display()))?;
+    check_exec_metadata(label, p, &meta)?;
 
     let canon = std::fs::canonicalize(p)
-        .map_err(|e| format!("source: fabrica {}: {e}", p.display()))?;
+        .map_err(|e| format!("source: {label} {}: {e}", p.display()))?;
     if !canon.is_absolute() {
         return Err(format!(
-            "source: fabrica {} did not resolve to an absolute path",
+            "source: {label} {} did not resolve to an absolute path",
             p.display()
         ));
     }
     let canon_meta = std::fs::symlink_metadata(&canon)
-        .map_err(|e| format!("source: fabrica {}: {e}", canon.display()))?;
-    check_fabrica_metadata(&canon, &canon_meta)?;
+        .map_err(|e| format!("source: {label} {}: {e}", canon.display()))?;
+    check_exec_metadata(label, &canon, &canon_meta)?;
     if (canon_meta.dev(), canon_meta.ino()) != (meta.dev(), meta.ino()) {
         return Err(format!(
-            "source: fabrica {} changed during verification",
+            "source: {label} {} changed during verification",
             p.display()
         ));
     }
-    // SAFETY: geteuid has no preconditions.
-    let euid = unsafe { libc::geteuid() };
-    for (depth, anc) in canon.ancestors().skip(1).enumerate() {
-        let pm = std::fs::symlink_metadata(anc)
-            .map_err(|e| format!("source: fabrica ancestor {}: {e}", anc.display()))?;
-        let pmode = pm.mode();
-        if pmode & 0o002 != 0 && (pmode & 0o1000 == 0 || (depth == 0 && euid == 0)) {
-            return Err(format!(
-                "source: fabrica {}: refusing binary in world-writable directory {} (mode {:04o})",
-                canon.display(),
-                anc.display(),
-                pmode & 0o7777
-            ));
-        }
-    }
+    // Forbid executables sitting directly in sticky world-writable dirs (e.g. `/tmp/bin`)
+    // for all users, and enforce root-owned/non-writable ancestors when invoked as root.
+    check_safe_ancestors(label, &canon, true)?;
     Ok(canon)
 }
 
-fn check_fabrica_metadata(p: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
+fn check_exec_metadata(label: &str, p: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
 
     if meta.file_type().is_symlink() {
         return Err(format!(
-            "source: fabrica {}: symlinks are not allowed",
+            "source: {label} {}: symlinks are not allowed",
             p.display()
         ));
     }
     if !meta.file_type().is_file() {
         return Err(format!(
-            "source: fabrica {}: not a regular file",
+            "source: {label} {}: not a regular file",
             p.display()
         ));
     }
     let mode = meta.mode();
     if mode & 0o002 != 0 {
         return Err(format!(
-            "source: fabrica {}: refusing world-writable binary (mode {:04o})",
+            "source: {label} {}: refusing world-writable binary (mode {:04o})",
             p.display(),
             mode & 0o7777
         ));
     }
     if mode & 0o6000 != 0 {
         return Err(format!(
-            "source: fabrica {}: refusing setuid/setgid binary (mode {:04o})",
+            "source: {label} {}: refusing setuid/setgid binary (mode {:04o})",
             p.display(),
             mode & 0o7777
         ));
     }
     if mode & 0o111 == 0 {
         return Err(format!(
-            "source: fabrica {}: binary is not executable (mode {:04o})",
+            "source: {label} {}: binary is not executable (mode {:04o})",
             p.display(),
             mode & 0o7777
         ));
@@ -1231,17 +1459,835 @@ fn check_fabrica_metadata(p: &Path, meta: &std::fs::Metadata) -> Result<(), Stri
     if euid == 0 {
         if meta.uid() != 0 {
             return Err(format!(
-                "source: fabrica {}: must be root-owned when invoked as root",
+                "source: {label} {}: must be root-owned when invoked as root",
                 p.display()
             ));
         }
         if mode & 0o020 != 0 {
             return Err(format!(
-                "source: fabrica {}: refusing group-writable binary when invoked as root",
+                "source: {label} {}: refusing group-writable binary when invoked as root",
                 p.display()
             ));
         }
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_ancestor_mode(
+    label: &str,
+    canon: &Path,
+    anc: &Path,
+    depth: usize,
+    uid: u32,
+    pmode: u32,
+    euid: u32,
+    forbid_sticky_immediate_parent: bool,
+) -> Result<(), String> {
+    let immediate_world_writable = depth == 0 && (forbid_sticky_immediate_parent || euid == 0);
+    if pmode & 0o002 != 0 && (pmode & 0o1000 == 0 || immediate_world_writable) {
+        return Err(format!(
+            "source: {label} {}: refusing path in world-writable directory {} (mode {:04o})",
+            canon.display(),
+            anc.display(),
+            pmode & 0o7777
+        ));
+    }
+    // When invoked as root, every ancestor must be root-owned so a non-root user
+    // cannot rename an upper directory out from under the validated target.
+    // Group-writable ancestors are also refused unless sticky at `depth > 0`
+    // (e.g. root-owned `1777` `/tmp` or `/var/tmp` above a root-owned `0700` dir,
+    // where POSIX sticky semantics forbid non-root rename/unlink of the root child).
+    if euid == 0 {
+        if uid != 0 {
+            return Err(format!(
+                "source: {label} {}: ancestor {} must be root-owned when invoked as root (uid {uid})",
+                canon.display(),
+                anc.display()
+            ));
+        }
+        if pmode & 0o020 != 0 && (pmode & 0o1000 == 0 || depth == 0) {
+            return Err(format!(
+                "source: {label} {}: ancestor {} must not be group-writable when invoked as root (mode {:04o})",
+                canon.display(),
+                anc.display(),
+                pmode & 0o7777
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_safe_ancestors(
+    label: &str,
+    canon: &Path,
+    forbid_sticky_immediate_parent: bool,
+) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    for (depth, anc) in canon.ancestors().skip(1).enumerate() {
+        let pm = std::fs::symlink_metadata(anc)
+            .map_err(|e| format!("source: {label} ancestor {}: {e}", anc.display()))?;
+        check_ancestor_mode(
+            label,
+            canon,
+            anc,
+            depth,
+            pm.uid(),
+            pm.mode(),
+            euid,
+            forbid_sticky_immediate_parent,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_existing_safe_dir(label: &str, p: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
+    let raw = p
+        .to_str()
+        .ok_or_else(|| format!("source: {label}: path is not valid UTF-8"))?;
+    validate_path_arg(label, raw)?;
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!("source: {label} {raw:?}: '..' is not allowed"));
+    }
+
+    let meta = std::fs::symlink_metadata(p)
+        .map_err(|e| format!("source: {label} {}: {e}", p.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "source: {label} {}: symlinks are not allowed",
+            p.display()
+        ));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(format!(
+            "source: {label} {}: not a directory",
+            p.display()
+        ));
+    }
+    let mode = meta.mode();
+    if mode & 0o002 != 0 {
+        return Err(format!(
+            "source: {label} {}: refusing world-writable directory (mode {:04o})",
+            p.display(),
+            mode & 0o7777
+        ));
+    }
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if euid == 0 && (meta.uid() != 0 || mode & 0o020 != 0) {
+        return Err(format!(
+            "source: {label} {}: must be root-owned and not group-writable when invoked as root",
+            p.display()
+        ));
+    }
+
+    let canon = std::fs::canonicalize(p)
+        .map_err(|e| format!("source: {label} {}: {e}", p.display()))?;
+    let canon_meta = std::fs::symlink_metadata(&canon)
+        .map_err(|e| format!("source: {label} {}: {e}", canon.display()))?;
+    if (canon_meta.dev(), canon_meta.ino()) != (meta.dev(), meta.ino()) {
+        return Err(format!(
+            "source: {label} {} changed during verification",
+            p.display()
+        ));
+    }
+    check_safe_ancestors(label, &canon, false)?;
+    Ok(canon)
+}
+
+fn validate_jaild_socket_path(p: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::path::Component;
+
+    let raw = p
+        .to_str()
+        .ok_or_else(|| "source: --jaild-socket path is not valid UTF-8".to_string())?;
+    validate_path_arg("--jaild-socket", raw)?;
+    if raw.len() > MAX_JAILD_SOCKET_PATH_BYTES {
+        return Err(format!(
+            "source: --jaild-socket path exceeds {MAX_JAILD_SOCKET_PATH_BYTES} byte limit"
+        ));
+    }
+    if !raw.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("source: --jaild-socket path must contain printable ASCII without whitespace".into());
+    }
+    if !p.is_absolute() {
+        return Err(format!(
+            "source: --jaild-socket {raw:?} must be an absolute path"
+        ));
+    }
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!("source: --jaild-socket {raw:?}: '..' is not allowed"));
+    }
+
+    let meta = std::fs::symlink_metadata(p)
+        .map_err(|e| format!("source: --jaild-socket {}: {e}", p.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "source: --jaild-socket {}: symlinks are not allowed",
+            p.display()
+        ));
+    }
+    if !meta.file_type().is_socket() {
+        return Err(format!(
+            "source: --jaild-socket {}: not a Unix domain socket",
+            p.display()
+        ));
+    }
+    let mode = meta.mode();
+    if mode & 0o002 != 0 {
+        return Err(format!(
+            "source: --jaild-socket {}: refusing world-writable socket (mode {:04o})",
+            p.display(),
+            mode & 0o7777
+        ));
+    }
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if euid == 0 && (meta.uid() != 0 || mode & 0o020 != 0) {
+        return Err(format!(
+            "source: --jaild-socket {}: must be root-owned and not group-writable when invoked as root",
+            p.display()
+        ));
+    }
+
+    let parent = p
+        .parent()
+        .ok_or_else(|| "source: --jaild-socket missing parent directory".to_string())?;
+    let file_name = p
+        .file_name()
+        .ok_or_else(|| "source: --jaild-socket missing socket name".to_string())?;
+    let canon_parent = std::fs::canonicalize(parent)
+        .map_err(|e| format!("source: --jaild-socket parent {}: {e}", parent.display()))?;
+    let canon = canon_parent.join(file_name);
+    let canon_str = canon
+        .to_str()
+        .ok_or_else(|| "source: --jaild-socket canonical path is not valid UTF-8".to_string())?;
+    if canon_str.len() > MAX_JAILD_SOCKET_PATH_BYTES {
+        return Err(format!(
+            "source: --jaild-socket canonical path exceeds {MAX_JAILD_SOCKET_PATH_BYTES} byte limit"
+        ));
+    }
+    let canon_meta = std::fs::symlink_metadata(&canon)
+        .map_err(|e| format!("source: --jaild-socket {}: {e}", canon.display()))?;
+    if !canon_meta.file_type().is_socket()
+        || (canon_meta.dev(), canon_meta.ino()) != (meta.dev(), meta.ino())
+    {
+        return Err(format!(
+            "source: --jaild-socket {} changed during verification",
+            p.display()
+        ));
+    }
+    check_safe_ancestors("jaild-socket", &canon, true)?;
+    Ok(canon)
+}
+
+fn validate_install_root(p: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
+    let raw = p
+        .to_str()
+        .ok_or_else(|| "source: --root path is not valid UTF-8".to_string())?;
+    validate_path_arg("--root", raw)?;
+    if !p.is_absolute() {
+        return Err(format!("source: --root {raw:?} must be an absolute path"));
+    }
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!("source: --root {raw:?}: '..' is not allowed"));
+    }
+
+    // Walk up from `p` to find the deepest existing path component (never following a symlink at it).
+    let mut deepest_existing: Option<&Path> = None;
+    for anc in p.ancestors() {
+        match std::fs::symlink_metadata(anc) {
+            Ok(_) => {
+                deepest_existing = Some(anc);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("source: --root {}: {e}", anc.display())),
+        }
+    }
+    let deepest = deepest_existing
+        .ok_or_else(|| format!("source: --root {}: no existing ancestor", p.display()))?;
+    let deepest_meta = std::fs::symlink_metadata(deepest)
+        .map_err(|e| format!("source: --root {}: {e}", deepest.display()))?;
+    if deepest_meta.file_type().is_symlink() {
+        return Err(format!(
+            "source: --root {}: symlinks are not allowed ({})",
+            p.display(),
+            deepest.display()
+        ));
+    }
+    if !deepest_meta.file_type().is_dir() {
+        return Err(format!(
+            "source: --root {}: {} is not a directory",
+            p.display(),
+            deepest.display()
+        ));
+    }
+    let dmode = deepest_meta.mode();
+    if dmode & 0o002 != 0 {
+        return Err(format!(
+            "source: --root {}: refusing world-writable directory {} (mode {:04o})",
+            p.display(),
+            deepest.display(),
+            dmode & 0o7777
+        ));
+    }
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if euid == 0 && (deepest_meta.uid() != 0 || dmode & 0o020 != 0) {
+        return Err(format!(
+            "source: --root {}: {} must be root-owned and not group-writable when invoked as root",
+            p.display(),
+            deepest.display()
+        ));
+    }
+    let canon_deepest = std::fs::canonicalize(deepest)
+        .map_err(|e| format!("source: --root {}: {e}", deepest.display()))?;
+    let canon_meta = std::fs::symlink_metadata(&canon_deepest)
+        .map_err(|e| format!("source: --root {}: {e}", canon_deepest.display()))?;
+    if (canon_meta.dev(), canon_meta.ino()) != (deepest_meta.dev(), deepest_meta.ino()) {
+        return Err(format!(
+            "source: --root {} changed during verification",
+            p.display()
+        ));
+    }
+    // When `p` already exists, forbid a world-writable immediate parent (e.g. `/tmp/root`).
+    check_safe_ancestors("root", &canon_deepest, deepest == p)?;
+
+    let tail = p
+        .strip_prefix(deepest)
+        .map_err(|_| format!("source: --root {}: invalid ancestor prefix", p.display()))?;
+    Ok(if tail.as_os_str().is_empty() {
+        canon_deepest
+    } else {
+        canon_deepest.join(tail)
+    })
+}
+
+fn validate_dev_key_path(p: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
+    let raw = p
+        .to_str()
+        .ok_or_else(|| "source: --dev-key path is not valid UTF-8".to_string())?;
+    validate_path_arg("--dev-key", raw)?;
+    if !p.is_absolute() && !raw.contains('/') {
+        return Err(format!(
+            "source: --dev-key {raw:?}: must be an explicit path"
+        ));
+    }
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!("source: --dev-key {raw:?}: '..' is not allowed"));
+    }
+
+    let meta = std::fs::symlink_metadata(p)
+        .map_err(|e| format!("source: --dev-key {}: {e}", p.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "source: --dev-key {}: symlinks are not allowed",
+            p.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "source: --dev-key {}: not a regular file",
+            p.display()
+        ));
+    }
+    if meta.len() == 0 || meta.len() > MAX_DEV_KEY_BYTES {
+        return Err(format!(
+            "source: --dev-key {}: size must be 1..={MAX_DEV_KEY_BYTES} bytes",
+            p.display()
+        ));
+    }
+    let mode = meta.mode();
+    if mode & 0o027 != 0 {
+        return Err(format!(
+            "source: --dev-key {}: private key permissions too broad (mode {:04o}; expected 0600 or 0400)",
+            p.display(),
+            mode & 0o7777
+        ));
+    }
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if euid == 0 && meta.uid() != 0 {
+        return Err(format!(
+            "source: --dev-key {}: must be root-owned when invoked as root",
+            p.display()
+        ));
+    }
+
+    let canon = std::fs::canonicalize(p)
+        .map_err(|e| format!("source: --dev-key {}: {e}", p.display()))?;
+    let canon_meta = std::fs::symlink_metadata(&canon)
+        .map_err(|e| format!("source: --dev-key {}: {e}", canon.display()))?;
+    if !canon_meta.file_type().is_file()
+        || (canon_meta.dev(), canon_meta.ino()) != (meta.dev(), meta.ino())
+    {
+        return Err(format!(
+            "source: --dev-key {} changed during verification",
+            p.display()
+        ));
+    }
+    check_safe_ancestors("dev-key", &canon, true)?;
+    Ok(canon)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn source_install_handoff(
+    out_dir: &Path,
+    release: &opifex_catalog::Release,
+    signer_pem: &str,
+    forbidden_dev_keys: &std::collections::HashSet<String>,
+    expected_dev_tag: &str,
+    root: &Path,
+    sysroot: &Path,
+    dev_key_path: Option<&Path>,
+) -> Result<(), String> {
+    let out_meta = std::fs::symlink_metadata(out_dir)
+        .map_err(|e| format!("source: --install {}: {e}", out_dir.display()))?;
+    if !out_meta.file_type().is_dir() {
+        return Err(format!(
+            "source: --install {}: output path is not a real directory",
+            out_dir.display()
+        ));
+    }
+
+    let manifest_bytes = opifex::content::read_regular_nofollow(
+        &out_dir.join(opifex::content::MANIFEST),
+        opifex::content::MAX_MANIFEST,
+    )
+    .map_err(|e| format!("source: --install: {e}"))?;
+    let manifest_text = std::str::from_utf8(&manifest_bytes)
+        .map_err(|_| "source: --install: atrium.toml is not UTF-8".to_string())?;
+    let manifest = portcullis_toml::Manifest::from_str(manifest_text)
+        .map_err(|e| format!("source: --install: parse atrium.toml: {e:?}"))?;
+    let report = portcullis_toml::validate(&manifest);
+    if !report.is_ok() {
+        return Err(format!(
+            "source: --install: invalid atrium.toml: {}",
+            report.errors.join("; ")
+        ));
+    }
+
+    let sig_bytes = opifex::content::read_optional_regular_nofollow(
+        &out_dir.join(opifex::content::SIG),
+        opifex::content::MAX_SIG,
+    )
+    .map_err(|e| format!("source: --install: {e}"))?;
+
+    if manifest.app.id == release.id {
+        install_verified_match(
+            out_dir,
+            release,
+            signer_pem,
+            &manifest,
+            &manifest_bytes,
+            sig_bytes.as_deref(),
+            root,
+            sysroot,
+        )
+    } else if portcullis_trust::is_dev(&manifest.app.id) {
+        install_diverged_dev(
+            out_dir,
+            release,
+            forbidden_dev_keys,
+            expected_dev_tag,
+            &manifest,
+            &manifest_bytes,
+            sig_bytes.as_deref(),
+            root,
+            sysroot,
+            dev_key_path,
+        )
+    } else {
+        Err(format!(
+            "source: --install refused: unexpected rebuilt id {:?} (expected {:?} or dev.{expected_dev_tag}.{})",
+            manifest.app.id, release.id, release.id
+        ))
+    }
+}
+
+fn verify_staged_entry_regular(stage: &Path, entry: &str) -> Result<PathBuf, String> {
+    let entry_path = stage.join(entry);
+    let meta = std::fs::symlink_metadata(&entry_path)
+        .map_err(|_| format!("manifest entry {entry:?} not found in bundle"))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "manifest entry {entry:?} must be a regular file (not a symlink or directory)"
+        ));
+    }
+    Ok(entry_path)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_verified_match(
+    out_dir: &Path,
+    release: &opifex_catalog::Release,
+    signer_pem: &str,
+    manifest: &portcullis_toml::Manifest,
+    manifest_bytes: &[u8],
+    sig_bytes: Option<&[u8]>,
+    root: &Path,
+    sysroot: &Path,
+) -> Result<(), String> {
+    if portcullis_trust::is_dev(&manifest.app.id) {
+        return Err("source: --install refused: VerifiedMatch cannot have a dev. id".into());
+    }
+    let Some(sig_raw) = sig_bytes else {
+        return Err(format!(
+            "source: --install refused: rebuilt {} is missing {} (refusing unsigned install)",
+            manifest.app.id,
+            opifex::content::SIG
+        ));
+    };
+    if manifest_bytes != release.manifest.as_bytes() || manifest.app.version != release.version {
+        return Err(format!(
+            "source: --install refused: rebuilt {} {} does not match verified catalog release manifest",
+            manifest.app.id, manifest.app.version
+        ));
+    }
+    let der = std::str::from_utf8(sig_raw)
+        .ok()
+        .and_then(|t| portcullis_sig::sig_from_base64(t.trim()).ok())
+        .unwrap_or_else(|| sig_raw.to_vec());
+    portcullis_sig::verify_one(manifest_bytes, &der, signer_pem).map_err(|e| {
+        format!(
+            "source: --install refused: {} signature does not verify against catalog signer ({e:?})",
+            manifest.app.id
+        )
+    })?;
+    if manifest
+        .bundle
+        .as_ref()
+        .and_then(|b| b.content.as_deref())
+        .is_none()
+    {
+        return Err(format!(
+            "source: --install refused: {} has no signed content index",
+            manifest.app.id
+        ));
+    }
+
+    if root == Path::new(DEFAULT_ROOT)
+        && (Path::new(opifex::proto::SOCKET).exists() || std::env::var_os("OPIFEX_SOCKET").is_some())
+    {
+        use std::os::unix::fs::MetadataExt;
+        let pre = std::fs::symlink_metadata(out_dir)
+            .map_err(|e| format!("source: --install {}: {e}", out_dir.display()))?;
+        if pre.file_type().is_symlink() || !pre.file_type().is_dir() {
+            return Err(format!(
+                "source: --install {}: output path is not a real directory",
+                out_dir.display()
+            ));
+        }
+        let path = out_dir.canonicalize().map_err(|e| e.to_string())?;
+        let post = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("source: --install {}: {e}", path.display()))?;
+        if (post.dev(), post.ino()) != (pre.dev(), pre.ino()) {
+            return Err(format!(
+                "source: --install {}: output directory changed during verification",
+                out_dir.display()
+            ));
+        }
+        return ask_daemon(&[
+            "side-load".into(),
+            path.to_str().ok_or("invalid bundle path")?.into(),
+        ]);
+    }
+
+    let _switch = legacy_lock(root)?;
+    let trust = portcullis_trust::Trust::load();
+    let opts = app::Opts {
+        root,
+        trust: &trust,
+        allow_unsigned: false,
+        require_content: true,
+        catalog_key: Some(signer_pem),
+    };
+    let (staged_manifest, stage) = app::stage(out_dir, &opts)?;
+    if !staged_manifest.shared_runtimes.is_empty() {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err("shared runtime installation requires opifexd".into());
+    }
+    let id = staged_manifest.app.id.clone();
+    if staged_manifest
+        .bundle
+        .as_ref()
+        .and_then(|b| b.renderer.as_ref())
+        .is_some()
+    {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err("renderer dependencies require the opifexd revision journal; use opifex side-load".into());
+    }
+    if root
+        .join("apps")
+        .join(&id)
+        .join(opifex::revision::MARKER)
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err("this app is managed by opifexd; use opifex side-load".into());
+    }
+    let entry = staged_manifest.entry();
+    let added = match verify_staged_entry_regular(&stage, entry)
+        .and_then(|entry_path| resolve_runtime(&entry_path, &stage, sysroot))
+    {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(e);
+        }
+    };
+    let dest = match app::commit(root, &id, &stage) {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(e);
+        }
+    };
+    println!(
+        "opifex: installed verified rebuild {id} {} -> {} (publisher identity preserved)",
+        staged_manifest.app.version,
+        dest.display()
+    );
+    println!("opifex:   entry {entry}, {added} runtime file(s) resolved into the app tree");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_diverged_dev(
+    out_dir: &Path,
+    release: &opifex_catalog::Release,
+    forbidden_dev_keys: &std::collections::HashSet<String>,
+    expected_dev_tag: &str,
+    manifest: &portcullis_toml::Manifest,
+    manifest_bytes: &[u8],
+    sig_bytes: Option<&[u8]>,
+    root: &Path,
+    sysroot: &Path,
+    dev_key_path: Option<&Path>,
+) -> Result<(), String> {
+    use base64::Engine;
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+    let dev_id = &manifest.app.id;
+    let expected_dev_id = format!("dev.{expected_dev_tag}.{}", release.id);
+    if dev_id != &expected_dev_id
+        || !portcullis_trust::is_dev(dev_id)
+        || dev_id.starts_with("org.atrium.")
+        || !portcullis_toml::validate::is_valid_app_id(dev_id)
+    {
+        return Err(format!(
+            "source: --install refused: diverged bundle id {dev_id:?} does not match expected {expected_dev_id:?}"
+        ));
+    }
+    if sig_bytes.is_some() {
+        return Err(format!(
+            "source: --install refused: diverged dev bundle {dev_id} unexpectedly carries {}",
+            opifex::content::SIG
+        ));
+    }
+
+    let Some(dev_key_path) = dev_key_path else {
+        println!(
+            "opifex: rebuild of {} {} diverged and was downgraded to {dev_id} (NOT installed under publisher identity).",
+            release.id, release.version
+        );
+        println!(
+            "opifex: unsigned dev bundle left at {}.",
+            out_dir.display()
+        );
+        println!(
+            "opifex: to sign with a local dev key and install as a dev. bundle, re-run with --install --dev-key <dev-key.pem> [--root <dir>]."
+        );
+        return Ok(());
+    };
+
+    // Dev builds may never hold system-only or restricted capabilities (homes.md §5.3, fabrica.md §4.4.2).
+    let mut forbidden_caps: Vec<&str> = manifest.capabilities.system_only();
+    forbidden_caps.extend(manifest.capabilities.restricted());
+    forbidden_caps.sort();
+    forbidden_caps.dedup();
+    if !forbidden_caps.is_empty() {
+        return Err(format!(
+            "source: --install refused: dev bundle {dev_id} requests restricted/system capabilities ({})",
+            forbidden_caps.join(", ")
+        ));
+    }
+    if !manifest.shared_runtimes.is_empty() {
+        return Err("source: --install refused: dev bundle cannot install shared runtimes".into());
+    }
+    if manifest
+        .bundle
+        .as_ref()
+        .and_then(|b| b.renderer.as_ref())
+        .is_some()
+    {
+        return Err("source: --install refused: dev bundle cannot install renderer dependencies".into());
+    }
+
+    let content_field = manifest
+        .bundle
+        .as_ref()
+        .and_then(|b| b.content.as_deref())
+        .ok_or_else(|| format!("source: --install refused: {dev_id} has no content index"))?;
+    let want_digest = portcullis_toml::layer::content_digest(content_field).ok_or_else(|| {
+        format!("source: --install refused: invalid [bundle].content {content_field:?}")
+    })?;
+    let (idx_bytes, entries) = opifex::content::read_index_bytes(out_dir, want_digest)?;
+
+    portcullis_token::install();
+    let key_bytes = opifex::content::read_regular_nofollow(dev_key_path, MAX_DEV_KEY_BYTES)
+        .map_err(|e| format!("source: --dev-key: {e}"))?;
+    let key_pem = std::str::from_utf8(&key_bytes)
+        .map_err(|_| "source: --dev-key is not valid UTF-8".to_string())?;
+    let dev_pub = portcullis_sig::public_pem(key_pem)
+        .map_err(|e| format!("source: --dev-key: invalid key: {e:?}"))?;
+    let dev_key_id = opifex_catalog::key_id(&dev_pub)
+        .map_err(|e| format!("source: --dev-key: key id: {e}"))?;
+    if forbidden_dev_keys.contains(&dev_key_id) {
+        return Err(
+            "source: --install refused: --dev-key must not be a catalog, root, platform, or publisher key".into(),
+        );
+    }
+
+    let sig_der = portcullis_sig::sign(manifest_bytes, key_pem)
+        .map_err(|e| format!("source: --dev-key sign failed: {e:?}"))?;
+    portcullis_sig::verify_one(manifest_bytes, &sig_der, &dev_pub)
+        .map_err(|e| format!("source: --dev-key signature self-check failed: {e:?}"))?;
+    let sig_b64 = base64::engine::general_purpose::STANDARD.encode(&sig_der) + "\n";
+
+    let _switch = legacy_lock(root)?;
+    if root
+        .join("apps")
+        .join(dev_id)
+        .join(opifex::revision::MARKER)
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        return Err(format!("{dev_id} is managed by opifexd"));
+    }
+
+    let staging = app::state(root).join("staging");
+    std::fs::create_dir_all(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
+    let mut rand_bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut rand_bytes))
+        .map_err(|e| format!("source: /dev/urandom: {e}"))?;
+    let stage = staging.join(format!("{dev_id}.{}", opifex_catalog::hex(&rand_bytes)));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&stage)
+        .map_err(|e| format!("{}: {e}", stage.display()))?;
+
+    let stage_res = (|| -> Result<usize, String> {
+        opifex::content::place(out_dir, &stage, &entries)?;
+        opifex::content::write_top_verified(
+            &stage,
+            manifest_bytes,
+            Some(sig_b64.as_bytes()),
+            Some(&idx_bytes),
+        )?;
+        if opifex::content::read_regular_nofollow(
+            &stage.join(opifex::content::MANIFEST),
+            opifex::content::MAX_MANIFEST,
+        )? != manifest_bytes
+        {
+            return Err("staged dev manifest differs from signed manifest".into());
+        }
+        if opifex::content::read_regular_nofollow(
+            &stage.join(opifex::content::CONTENT_INDEX),
+            opifex::content::MAX_INDEX,
+        )? != idx_bytes
+        {
+            return Err("staged dev content index differs from verified index".into());
+        }
+        if opifex::content::read_regular_nofollow(
+            &stage.join(opifex::content::SIG),
+            opifex::content::MAX_SIG,
+        )? != sig_b64.as_bytes()
+        {
+            return Err("staged dev signature differs from generated signature".into());
+        }
+        if stage.join(opifex::revision::MARKER).symlink_metadata().is_ok() {
+            return Err("the revision marker is reserved for opifexd".into());
+        }
+        let entry = manifest.entry();
+        let entry_path = verify_staged_entry_regular(&stage, entry)?;
+        let added = resolve_runtime(&entry_path, &stage, sysroot)?;
+        std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod {}: {e}", stage.display()))?;
+        Ok(added)
+    })();
+
+    let added = match stage_res {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(e);
+        }
+    };
+
+    let out_sig = out_dir.join(opifex::content::SIG);
+    match std::fs::symlink_metadata(&out_sig) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(format!(
+                "source: --install refused: {} already exists before commit",
+                out_sig.display()
+            ));
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(format!("source: stat {}: {e}", out_sig.display()));
+        }
+    }
+
+    // Commit staged dev bundle first (cleaning up stage on any error), then
+    // persist the dev signature alongside --out/atrium.toml via O_EXCL | O_NOFOLLOW.
+    let dest = match app::commit(root, dev_id, &stage) {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(e);
+        }
+    };
+
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o444)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&out_sig)
+        .and_then(|mut f| {
+            f.write_all(sig_b64.as_bytes())?;
+            f.sync_all()
+        })
+        .map_err(|e| format!("source: write {}: {e}", out_sig.display()))?;
+
+    println!(
+        "opifex: signed with dev key and installed diverged dev bundle {dev_id} -> {}",
+        dest.display()
+    );
+    println!(
+        "opifex:   entry {}, {added} runtime file(s) resolved into the dev app tree",
+        manifest.entry()
+    );
     Ok(())
 }
 
@@ -1294,6 +2340,49 @@ fn write_temp_release(release: &opifex_catalog::Release) -> Result<TempReleaseFi
     drop(f);
 
     Ok(tmp)
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    #[test]
+    fn check_ancestor_mode_enforces_root_ownership_and_sticky_rules_at_every_depth() {
+        let target = Path::new("/tmp/u/sub/fabrica");
+        let anc_u = Path::new("/tmp/u");
+        let anc_tmp = Path::new("/tmp");
+        let anc_bin = Path::new("/usr/local/bin");
+
+        // Attack 1 (root): non-root owner at depth 0 refused even when forbid_sticky == false.
+        let err = check_ancestor_mode("fabrica", target, anc_u, 0, 1001, 0o755, 0, false).unwrap_err();
+        assert!(err.contains("must be root-owned"), "got: {err}");
+
+        // Attack 2 (root): non-root owner at depth >= 1 refused even when forbid_sticky == true.
+        let err = check_ancestor_mode("jaild-socket", target, anc_u, 1, 1001, 0o755, 0, true).unwrap_err();
+        assert!(err.contains("must be root-owned"), "got: {err}");
+
+        // Attack 3 (root): group-writable non-sticky ancestor refused at depth 0 and depth >= 1.
+        let err = check_ancestor_mode("fabrica", target, anc_u, 1, 0, 0o775, 0, true).unwrap_err();
+        assert!(err.contains("group-writable"), "got: {err}");
+
+        // Attack 4: sticky world-writable `/tmp` at depth 0 refused for both root and non-root (forbid_sticky = true).
+        let err = check_ancestor_mode("fabrica", Path::new("/tmp/fabrica"), anc_tmp, 0, 0, 0o1777, 0, true).unwrap_err();
+        assert!(err.contains("world-writable"), "got: {err}");
+        let err = check_ancestor_mode("fetch-cmd", Path::new("/tmp/fetch"), anc_tmp, 0, 0, 0o1777, 1000, true).unwrap_err();
+        assert!(err.contains("world-writable"), "got: {err}");
+
+        // Non-sticky world-writable ancestor refused at any depth.
+        let err = check_ancestor_mode("fabrica", target, anc_u, 2, 0, 0o777, 1000, true).unwrap_err();
+        assert!(err.contains("world-writable"), "got: {err}");
+
+        // Legitimate root-owned `/usr/local/bin` (0755) passes for both root and non-root.
+        assert!(check_ancestor_mode("fabrica", Path::new("/usr/local/bin/fabrica"), anc_bin, 0, 0, 0o755, 0, true).is_ok());
+        assert!(check_ancestor_mode("fabrica", Path::new("/usr/local/bin/fabrica"), anc_bin, 0, 0, 0o755, 1000, true).is_ok());
+
+        // Legitimate sticky root-owned `/tmp` at depth >= 1 (above a root-owned 0700 dir) passes.
+        assert!(check_ancestor_mode("dev-key", target, anc_tmp, 1, 0, 0o1777, 0, true).is_ok());
+        assert!(check_ancestor_mode("dev-key", target, anc_tmp, 1, 0, 0o1777, 1000, true).is_ok());
+    }
 }
 
 

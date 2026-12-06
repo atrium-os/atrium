@@ -151,6 +151,126 @@ pub struct Described {
     /// From a file the person opened, not a catalog (side-load, §7.4).
     #[serde(default)]
     pub local: bool,
+    /// Bounded, printable-ASCII summary of signed `[release.source]` provenance
+    /// (`docs/spec/opifex.md` §10.5), e.g.
+    /// `"Source: github.com/atrium-os/atrium@a1b2c3d4e5f6 (cargo)"`.
+    /// `None` when the release did not publish source provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_summary: Option<String>,
+}
+
+/// Display label used when a catalog release has no signed `[release.source]` provenance.
+pub const SOURCE_NOT_PUBLISHED: &str = "Source: not published";
+/// Maximum byte/character length of a sanitized source provenance summary line.
+pub const MAX_SOURCE_SUMMARY_LEN: usize = 96;
+/// Maximum raw bytes scanned from an untrusted source summary string.
+const MAX_RAW_SOURCE_SUMMARY_BYTES: usize = 1024;
+const SOURCE_PREFIX: &str = "Source: ";
+
+/// Format a validated catalog [`opifex_catalog::source::SourceProvenance`] into a
+/// bounded, printable-ASCII summary line suitable for CLI output and `opifex-sheet`.
+/// Returns `None` (fail closed) if the provenance fails validation.
+pub fn format_source_provenance(prov: &opifex_catalog::source::SourceProvenance) -> Option<String> {
+    if prov.validate().is_err() {
+        return None;
+    }
+    let rest = prov.url.strip_prefix("https://")?;
+    let no_query = rest.split('?').next().unwrap_or(rest);
+    let trimmed = no_query.trim_end_matches('/');
+    let repo = trimmed
+        .strip_suffix(".git")
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    if repo.is_empty() {
+        return None;
+    }
+    let short_commit = prov.commit.get(..12)?;
+    let suffix = format!("@{short_commit} ({})", prov.build_kind);
+    let max_repo = MAX_SOURCE_SUMMARY_LEN.saturating_sub(SOURCE_PREFIX.len() + suffix.len());
+    if max_repo < 4 {
+        return None;
+    }
+    let repo_display = if repo.len() <= max_repo {
+        repo.to_string()
+    } else {
+        let keep = max_repo.saturating_sub(3);
+        let head = repo.get(..keep)?;
+        format!("{head}...")
+    };
+    sanitize_source_summary(&format!("{SOURCE_PREFIX}{repo_display}{suffix}"))
+}
+
+/// Sanitize and bound an untrusted source summary string to printable ASCII
+/// (`0x20..=0x7e`), stripping ANSI CSI/OSC escape sequences, control characters,
+/// and non-ASCII/bidirectional formatting characters.
+/// Returns `None` if no printable content remains after sanitization.
+pub fn sanitize_source_summary(raw: &str) -> Option<String> {
+    let mut cleaned = String::with_capacity(MAX_SOURCE_SUMMARY_LEN);
+    let mut bytes = raw.bytes().take(MAX_RAW_SOURCE_SUMMARY_BYTES).peekable();
+    while let Some(b) = bytes.next() {
+        match b {
+            0x1b => match bytes.peek().copied() {
+                // ANSI CSI: ESC [ <params 0x20..=0x3f>* <final 0x40..=0x7e>
+                Some(b'[') => {
+                    let _ = bytes.next();
+                    while let Some(next) = bytes.peek().copied() {
+                        if (0x20..=0x3f).contains(&next) {
+                            let _ = bytes.next();
+                        } else if (0x40..=0x7e).contains(&next) {
+                            let _ = bytes.next();
+                            break;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                // ANSI OSC: ESC ] ... (BEL | ESC \)
+                Some(b']') => {
+                    let _ = bytes.next();
+                    while let Some(next) = bytes.next() {
+                        if next == 0x07 {
+                            break;
+                        }
+                        if next == 0x1b && bytes.peek().copied() == Some(b'\\') {
+                            let _ = bytes.next();
+                            break;
+                        }
+                    }
+                }
+                // 2-byte Fe escape sequence
+                Some(next) if (0x40..=0x5f).contains(&next) => {
+                    let _ = bytes.next();
+                }
+                _ => {}
+            },
+            b'\n' | b'\r' | b'\t' | b' ' => {
+                if !cleaned.is_empty() && !cleaned.ends_with(' ') {
+                    cleaned.push(' ');
+                }
+            }
+            0x21..=0x7e => cleaned.push(b as char),
+            _ => {}
+        }
+    }
+    let trimmed = cleaned.trim();
+    let body = trimmed
+        .strip_prefix("Source:")
+        .or_else(|| trimmed.strip_prefix("source:"))
+        .unwrap_or(trimmed)
+        .trim();
+    if body.is_empty() {
+        return None;
+    }
+    let mut out = format!("{SOURCE_PREFIX}{body}");
+    if out.len() > MAX_SOURCE_SUMMARY_LEN {
+        // `out` is guaranteed strictly printable ASCII, so byte indices are char boundaries.
+        out.truncate(MAX_SOURCE_SUMMARY_LEN.saturating_sub(3));
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push_str("...");
+    }
+    Some(out)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -196,4 +316,67 @@ pub fn ask(req: &Request) -> Result<Response, String> {
     std::io::BufReader::new(s).take(16 * 1024 * 1024 + 1).read_line(&mut out).map_err(|e| e.to_string())?;
     if out.len() > 16 * 1024 * 1024 || !out.ends_with('\n') { return Err("incomplete or oversized Opifex reply".into()); }
     serde_json::from_str::<Response>(out.trim()).map_err(|e| format!("opifexd: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_prov(url: &str, build_kind: &str) -> opifex_catalog::source::SourceProvenance {
+        opifex_catalog::source::SourceProvenance {
+            url: url.into(),
+            commit: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678".into(),
+            lock_sha256: "ab".repeat(32),
+            toolchains: vec!["rust@1.91.0".into()],
+            build_kind: build_kind.into(),
+            subdir: String::new(),
+            vendor_url: String::new(),
+            vendor_sha256: String::new(),
+            source_date_epoch: 1_796_572_800,
+        }
+    }
+
+    #[test]
+    fn format_source_provenance_renders_compact_host_commit_and_kind() {
+        let prov = valid_prov("https://github.com/atrium-os/atrium.git", "cargo");
+        assert_eq!(
+            format_source_provenance(&prov).as_deref(),
+            Some("Source: github.com/atrium-os/atrium@a1b2c3d4e5f6 (cargo)")
+        );
+
+        // Oversized URL still stays bounded and preserves host + short commit + build kind.
+        let long_url = format!("https://code.example.org/{}repo.git", "nested-org/".repeat(20));
+        let long_prov = valid_prov(&long_url, "cmake");
+        let summary = format_source_provenance(&long_prov).expect("valid long provenance");
+        assert!(summary.len() <= MAX_SOURCE_SUMMARY_LEN, "summary too long: {}", summary.len());
+        assert!(summary.starts_with("Source: code.example.org/"));
+        assert!(summary.ends_with("@a1b2c3d4e5f6 (cmake)"));
+
+        // Invalid provenance fails closed to None.
+        let mut bad = valid_prov("http://insecure.example.org/repo.git", "cargo");
+        assert_eq!(format_source_provenance(&bad), None);
+        bad.url = "https://example.org/repo.git".into();
+        bad.commit = "short".into();
+        assert_eq!(format_source_provenance(&bad), None);
+    }
+
+    #[test]
+    fn sanitize_source_summary_strips_control_ansi_bidi_and_bounds_length() {
+        let hostile = "Source: \x1b[31m\x1b]0;pwn\x07evil.example/app\u{202E}gpj\r\n\t\0@1234567890ab (meson)";
+        let got = sanitize_source_summary(hostile).expect("sanitized");
+        assert_eq!(got, "Source: evil.example/appgpj @1234567890ab (meson)");
+        assert!(got.bytes().all(|b| (0x20..=0x7e).contains(&b)));
+        assert!(got.len() <= MAX_SOURCE_SUMMARY_LEN);
+
+        // Oversized string bounded cleanly.
+        let huge = format!("Source: example.org/{}", "x".repeat(5000));
+        let bounded = sanitize_source_summary(&huge).expect("bounded");
+        assert!(bounded.len() <= MAX_SOURCE_SUMMARY_LEN);
+        assert!(bounded.ends_with("..."));
+
+        // Empty / control-only strings collapse to None.
+        assert_eq!(sanitize_source_summary(""), None);
+        assert_eq!(sanitize_source_summary("   \r\n\t\x00\x1b[31m  "), None);
+        assert_eq!(sanitize_source_summary("Source: \x1b[0m   \u{202E}"), None);
+    }
 }

@@ -28,6 +28,8 @@ pub enum PolicyError {
     SchemaVersion { found: u32, known: u32 },
     #[error("missing required section: {0}")]
     MissingSection(&'static str),
+    #[error("invalid [build_jails] policy ({rule}): {detail}")]
+    InvalidBuildJails { rule: &'static str, detail: String },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -84,6 +86,9 @@ pub struct Policy {
     /// §19b). Absent = it runs unjailed.
     #[serde(default)]
     pub fenestra_daemon: Option<FenestraDaemonPolicy>,
+    /// Disposable air-gapped build jails (fabrica.md §4.2.1). Absent = disabled.
+    #[serde(default)]
+    pub build_jails: Option<BuildJailPolicy>,
     /// Per-jail system call filter profiles (jail-sysfil.md §5). Absent =
     /// no profiles, and a request that names one is refused.
     #[serde(default)]
@@ -354,6 +359,572 @@ pub struct FenestraDaemonPolicy {
     pub name:      String,
     pub exec_path: String,
     pub uid:       u32,
+}
+
+/// Minimum RAM cap (MiB) a build jail may request.
+pub const BUILD_JAIL_MIN_MEMORY_MB: u64 = 64;
+/// Hard platform ceiling for build-jail RAM cap (MiB).
+pub const BUILD_JAIL_MAX_MEMORY_MB: u64 = 65_536;
+/// Hard platform ceiling for build-jail CPU percentage (`100` = 1 core).
+pub const BUILD_JAIL_MAX_PCPU: u32 = 1_600;
+/// Hard platform ceiling for build-jail `maxproc` cap.
+pub const BUILD_JAIL_MAX_PROCS: u32 = 4_096;
+/// Hard platform ceiling for per-process `wallclock` hang cap (seconds).
+pub const BUILD_JAIL_MAX_WALLCLOCK_SECS: u64 = 7_200;
+
+/// `[build_jails]`: disposable air-gapped build jails (docs/spec/fabrica.md §4.2.1).
+///
+/// One jail per build, named `<name_prefix><build-id>`, rooted at
+/// `<root_dir>/<build-id>/root`, running as `uid:gid` (`_fabrica`) with an
+/// empty `vnet = new` stack (`allow.raw_sockets = false`), `devfs_ruleset`
+/// (22), `syscall_profile` (`"develop"`), mandatory `rctl` bounds
+/// (`memoryuse`, `pcpu`, `maxproc`, per-process `wallclock`), read-only
+/// staged source/vendor (`noexec`), signed toolchain layers under
+/// `ro_layer_root`, minimal base system libs, and a single writable `nosuid`
+/// mount at `<root_dir>/<build-id>/work`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildJailPolicy {
+    pub name_prefix:      String,
+    pub root_dir:         String,
+    pub uid:              u32,
+    pub gid:              u32,
+    pub devfs_ruleset:    u32,
+    pub syscall_profile:  String,
+    pub ro_layer_root:    String,
+    #[serde(default)]
+    pub ro_paths:         Vec<String>,
+    #[serde(default)]
+    pub exec_prefixes:    Vec<String>,
+    #[serde(default)]
+    pub allowed_env_keys: Vec<String>,
+    pub max_memoryuse_mb: u64,
+    pub max_pcpu:         u32,
+    pub max_procs:        u32,
+    pub wallclock_secs:   u64,
+}
+
+/// Mount kind mirror for pure policy-level build-jail validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildMountKind {
+    RoNullfs,
+    RwNullfs,
+    Tmpfs,
+}
+
+/// Borrowed view of a single mount in a build-jail create request.
+#[derive(Debug, Clone, Copy)]
+pub struct BuildMount<'a> {
+    pub source:    &'a str,
+    pub dest:      &'a str,
+    pub kind:      BuildMountKind,
+    pub noexec:    bool,
+    pub has_owner: bool,
+}
+
+/// Borrowed view of the exec spec in a build-jail create request.
+#[derive(Debug, Clone, Copy)]
+pub struct BuildExec<'a> {
+    pub path:       &'a str,
+    pub argv:       &'a [String],
+    pub env:        &'a [(&'a str, &'a str)],
+    pub uid:        u32,
+    pub gid:        u32,
+    pub groups:     &'a [u32],
+    pub cwd:        Option<&'a str>,
+    pub has_listen: bool,
+    pub ready:      bool,
+}
+
+/// Borrowed view of a `CreateJailRequest` checked against [`BuildJailPolicy`].
+#[derive(Debug, Clone, Copy)]
+pub struct BuildJailRequest<'a> {
+    pub name:               &'a str,
+    pub path:               &'a str,
+    pub has_class:          bool,
+    pub children_max:       u32,
+    pub devfs_ruleset:      u32,
+    pub network_isolated:   bool,
+    pub allow_mlock:        bool,
+    pub allow_tessera_keys: bool,
+    pub has_fuse:           bool,
+    pub has_devfs_grants:   bool,
+    pub has_devices:        bool,
+    pub syscall_profile:    Option<&'a str>,
+    pub rctl_memoryuse_mb:  Option<u64>,
+    pub rctl_pcpu:          Option<u32>,
+    pub mounts:             &'a [BuildMount<'a>],
+    pub exec:               Option<BuildExec<'a>>,
+}
+
+/// Structured fail-closed refusal from [`BuildJailPolicy::validate_request`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildJailViolation {
+    pub rule:   &'static str,
+    pub detail: String,
+}
+
+/// All four mandatory FreeBSD `rctl(8)` limits resolved for a build jail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildJailRctl {
+    pub memoryuse_mb:   u64,
+    pub pcpu:           u32,
+    pub max_procs:      u32,
+    pub wallclock_secs: u64,
+}
+
+impl BuildJailRctl {
+    /// Render the exact four `rctl(8)` rule strings for jail `name`.
+    pub fn rctl_rules(&self, jail_name: &str) -> Result<Vec<String>, String> {
+        if !is_safe_build_jail_name(jail_name) {
+            return Err(format!("jail name {jail_name:?} contains unsafe characters"));
+        }
+        Ok(vec![
+            format!("jail:{jail_name}:memoryuse:sigkill={}M", self.memoryuse_mb),
+            format!("jail:{jail_name}:pcpu:deny={}", self.pcpu),
+            format!("jail:{jail_name}:maxproc:deny={}", self.max_procs),
+            format!("jail:{jail_name}:wallclock:sigkill={}/process", self.wallclock_secs),
+        ])
+    }
+}
+
+fn build_deny(rule: &'static str, detail: impl Into<String>) -> BuildJailViolation {
+    BuildJailViolation { rule, detail: detail.into() }
+}
+
+fn is_safe_build_jail_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_clean_abs_path(p: &str) -> bool {
+    if !p.starts_with('/') || p.len() < 2 || p.len() > 512 || p.ends_with('/') {
+        return false;
+    }
+    if p.bytes().any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace()) {
+        return false;
+    }
+    p[1..].split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn normalize_rel_dest(dest: &str) -> Option<&str> {
+    if dest.is_empty() || dest.len() > 512 {
+        return None;
+    }
+    if dest.bytes().any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace()) {
+        return None;
+    }
+    let rel = dest.strip_prefix('/').unwrap_or(dest);
+    if rel.is_empty() || rel.ends_with('/') {
+        return None;
+    }
+    if !rel.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..") {
+        return None;
+    }
+    Some(rel)
+}
+
+fn is_forbidden_build_ro_path(p: &str) -> bool {
+    const FORBIDDEN: &[&str] = &[
+        "/atrium",
+        "/etc",
+        "/var/db",
+        "/var/run",
+        "/usr/home",
+        "/home",
+        "/root",
+        "/dev",
+        "/tmp",
+        "/usr/local/etc",
+    ];
+    FORBIDDEN.iter().any(|f| p == *f || p.strip_prefix(f).is_some_and(|r| r.starts_with('/')))
+}
+
+fn is_forbidden_build_env_key(k: &str) -> bool {
+    k.starts_with("ARCA_")
+        || k.starts_with("SIGILLUM_")
+        || k.starts_with("FRESCOD_")
+        || k.starts_with("AWS_")
+        || matches!(
+            k,
+            "SSH_AUTH_SOCK"
+                | "LD_PRELOAD"
+                | "LD_AUDIT"
+                | "DYLD_INSERT_LIBRARIES"
+                | "RUSTC_WRAPPER"
+                | "CARGO_BUILD_RUSTC_WRAPPER"
+                | "RUSTC_WORKSPACE_WRAPPER"
+                | "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "ALL_PROXY"
+                | "GITHUB_TOKEN"
+        )
+}
+
+/// Parse a signed toolchain layer directory name `<name>@<version>` matching
+/// `portcullis_toml::layer::parse_ref`.
+fn parse_layer_ref(seg: &str) -> Option<(&str, &str)> {
+    if seg.is_empty() || seg.len() > 128 || seg.contains('/') || seg.contains('\0') {
+        return None;
+    }
+    let (name, ver) = seg.split_once('@')?;
+    let nb = name.as_bytes();
+    let vb = ver.as_bytes();
+    let name_ok = !nb.is_empty()
+        && nb.len() <= 32
+        && nb[0].is_ascii_lowercase()
+        && nb.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
+    let ver_ok = !vb.is_empty()
+        && vb.len() <= 32
+        && vb[0].is_ascii_alphanumeric()
+        && vb.iter().all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'-' | b'+'))
+        && !ver.contains("..");
+    (name_ok && ver_ok).then_some((name, ver))
+}
+
+impl BuildJailPolicy {
+    /// Validate that the `[build_jails]` stanza itself obeys all Atrium
+    /// invariants before accepting any build jail request.
+    pub fn validate_policy(&self, policy: &Policy) -> Result<(), BuildJailViolation> {
+        let pfx = &self.name_prefix;
+        if pfx.len() < 2
+            || pfx.len() > 32
+            || !pfx.ends_with('-')
+            || !(pfx.starts_with("system-") || pfx.starts_with("atrium-"))
+            || !pfx.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(build_deny("build_jail.policy.name_prefix",
+                format!("name_prefix {pfx:?} must start with 'system-' or 'atrium-', end with '-', and use [a-z0-9-]")));
+        }
+        if !is_clean_abs_path(&self.root_dir) {
+            return Err(build_deny("build_jail.policy.root_dir",
+                format!("root_dir {:?} is not a clean absolute path", self.root_dir)));
+        }
+        if !is_clean_abs_path(&self.ro_layer_root) {
+            return Err(build_deny("build_jail.policy.ro_layer_root",
+                format!("ro_layer_root {:?} is not a clean absolute path", self.ro_layer_root)));
+        }
+        if self.uid == 0 || !policy.uid.allowed_system_uids.contains(&self.uid) {
+            return Err(build_deny("build_jail.policy.uid",
+                format!("uid {} must be non-zero and in [uid].allowed_system_uids", self.uid)));
+        }
+        if self.gid == 0 || !policy.gid.allowed_system_gids.contains(&self.gid) {
+            return Err(build_deny("build_jail.policy.gid",
+                format!("gid {} must be non-zero and in [gid].allowed_system_gids", self.gid)));
+        }
+        if self.devfs_ruleset == 0
+            || !policy.devfs_rulesets.allowed_ids.contains(&self.devfs_ruleset)
+            || policy.devfs_rulesets.pin(self.devfs_ruleset).is_some()
+        {
+            return Err(build_deny("build_jail.policy.devfs_ruleset",
+                format!("devfs_ruleset {} must be non-zero, in allowed_ids, and unpinned", self.devfs_ruleset)));
+        }
+        if self.syscall_profile.is_empty() || policy.sysfil.resolve(&self.syscall_profile).is_err() {
+            return Err(build_deny("build_jail.policy.syscall_profile",
+                format!("syscall_profile {:?} does not resolve in [sysfil]", self.syscall_profile)));
+        }
+        for p in &self.ro_paths {
+            if !is_clean_abs_path(p) || is_forbidden_build_ro_path(p) {
+                return Err(build_deny("build_jail.policy.ro_paths",
+                    format!("ro_paths entry {p:?} is invalid or forbidden for air-gapped build jails")));
+            }
+        }
+        if self.exec_prefixes.is_empty() {
+            return Err(build_deny("build_jail.policy.exec_prefixes", "exec_prefixes must not be empty"));
+        }
+        for ep in &self.exec_prefixes {
+            let trimmed = ep.strip_suffix('/').unwrap_or("");
+            if !ep.ends_with('/') || ep.len() > 256 || !is_clean_abs_path(trimmed) {
+                return Err(build_deny("build_jail.policy.exec_prefixes",
+                    format!("exec_prefixes entry {ep:?} must be a clean absolute directory prefix ending in '/'")));
+            }
+        }
+        for k in &self.allowed_env_keys {
+            if k.is_empty()
+                || k.len() > 64
+                || !k.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                || is_forbidden_build_env_key(k)
+            {
+                return Err(build_deny("build_jail.policy.allowed_env_keys",
+                    format!("allowed_env_keys entry {k:?} is invalid or forbidden")));
+            }
+        }
+        if !(BUILD_JAIL_MIN_MEMORY_MB..=BUILD_JAIL_MAX_MEMORY_MB).contains(&self.max_memoryuse_mb) {
+            return Err(build_deny("build_jail.policy.max_memoryuse_mb",
+                format!("max_memoryuse_mb {} outside {BUILD_JAIL_MIN_MEMORY_MB}..={BUILD_JAIL_MAX_MEMORY_MB}", self.max_memoryuse_mb)));
+        }
+        if !(1..=BUILD_JAIL_MAX_PCPU).contains(&self.max_pcpu) {
+            return Err(build_deny("build_jail.policy.max_pcpu",
+                format!("max_pcpu {} outside 1..={BUILD_JAIL_MAX_PCPU}", self.max_pcpu)));
+        }
+        if !(1..=BUILD_JAIL_MAX_PROCS).contains(&self.max_procs) {
+            return Err(build_deny("build_jail.policy.max_procs",
+                format!("max_procs {} outside 1..={BUILD_JAIL_MAX_PROCS}", self.max_procs)));
+        }
+        if !(1..=BUILD_JAIL_MAX_WALLCLOCK_SECS).contains(&self.wallclock_secs) {
+            return Err(build_deny("build_jail.policy.wallclock_secs",
+                format!("wallclock_secs {} outside 1..={BUILD_JAIL_MAX_WALLCLOCK_SECS}", self.wallclock_secs)));
+        }
+        Ok(())
+    }
+
+    /// Validate a build-jail create request fail-closed. Returns the four
+    /// mandatory `rctl` bounds when accepted.
+    pub fn validate_request(
+        &self,
+        req: &BuildJailRequest<'_>,
+        policy: &Policy,
+    ) -> Result<BuildJailRctl, BuildJailViolation> {
+        self.validate_policy(policy)?;
+
+        if req.has_class {
+            return Err(build_deny("build_jail.class", "build jails must not set a person jail class"));
+        }
+        if !is_safe_build_jail_name(req.name) {
+            return Err(build_deny("build_jail.name",
+                format!("jail name {:?} must be 1..=64 [a-z0-9-] chars", req.name)));
+        }
+        let Some(build_id) = req.name.strip_prefix(&self.name_prefix) else {
+            return Err(build_deny("build_jail.name",
+                format!("jail name {:?} must start with {:?}", req.name, self.name_prefix)));
+        };
+        let id_ok = !build_id.is_empty()
+            && build_id.as_bytes()[0].is_ascii_alphanumeric()
+            && build_id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !id_ok {
+            return Err(build_deny("build_jail.name",
+                format!("build id {build_id:?} must start with [a-z0-9] and use [a-z0-9-]")));
+        }
+
+        let build_base = format!("{}/{build_id}", self.root_dir);
+        let expected_root = format!("{build_base}/root");
+        if req.path != expected_root {
+            return Err(build_deny("build_jail.path",
+                format!("build jail root {:?} must be exactly {:?}", req.path, expected_root)));
+        }
+
+        if !req.network_isolated {
+            return Err(build_deny("build_jail.network",
+                "build jails must use NetworkConfig::Isolated (empty vnet=new, zero interfaces, no ip4/ip6)"));
+        }
+        if req.devfs_ruleset != self.devfs_ruleset {
+            return Err(build_deny("build_jail.devfs_ruleset",
+                format!("build jail devfs_ruleset {} must be {}", req.devfs_ruleset, self.devfs_ruleset)));
+        }
+        if req.has_devfs_grants || req.has_fuse || req.has_devices {
+            return Err(build_deny("build_jail.devices",
+                "build jails may not mount FUSE or receive device grants/classes"));
+        }
+        if req.children_max != 0 {
+            return Err(build_deny("build_jail.children_max",
+                format!("build jail children_max {} must be 0", req.children_max)));
+        }
+        if req.allow_mlock {
+            return Err(build_deny("build_jail.mlock", "build jails may not lock memory"));
+        }
+        if req.allow_tessera_keys {
+            return Err(build_deny("build_jail.tessera_keys", "build jails may not access the Tessera keyring"));
+        }
+        if req.syscall_profile != Some(self.syscall_profile.as_str()) {
+            return Err(build_deny("build_jail.syscall_profile",
+                format!("build jail syscall_profile {:?} must be {:?}", req.syscall_profile, self.syscall_profile)));
+        }
+
+        // Mandatory rctl limits: both memoryuse and pcpu must be supplied and
+        // within policy bounds; maxproc and per-process wallclock are enforced
+        // from policy unconditionally.
+        if req.rctl_memoryuse_mb.is_none() && req.rctl_pcpu.is_none() {
+            return Err(build_deny("build_jail.rctl.missing",
+                "build jails require explicit rctl bounds (memoryuse_mb and pcpu)"));
+        }
+        let Some(memoryuse_mb) = req.rctl_memoryuse_mb else {
+            return Err(build_deny("build_jail.rctl.memoryuse",
+                "build jails require rctl.memoryuse_mb"));
+        };
+        if !(BUILD_JAIL_MIN_MEMORY_MB..=self.max_memoryuse_mb).contains(&memoryuse_mb) {
+            return Err(build_deny("build_jail.rctl.memoryuse",
+                format!("memoryuse_mb {memoryuse_mb} outside {BUILD_JAIL_MIN_MEMORY_MB}..={}", self.max_memoryuse_mb)));
+        }
+        let Some(pcpu) = req.rctl_pcpu else {
+            return Err(build_deny("build_jail.rctl.pcpu", "build jails require rctl.pcpu"));
+        };
+        if !(1..=self.max_pcpu).contains(&pcpu) {
+            return Err(build_deny("build_jail.rctl.pcpu",
+                format!("pcpu {pcpu} outside 1..={}", self.max_pcpu)));
+        }
+
+        // Strict mount allowlist (never falls through to global [mount_sources]).
+        let expected_src = format!("{build_base}/src");
+        let expected_vendor = format!("{build_base}/vendor");
+        let expected_work = format!("{build_base}/work");
+        let mut seen_dests = std::collections::BTreeSet::new();
+
+        for m in req.mounts {
+            if m.has_owner {
+                return Err(build_deny("build_jail.mount.owner",
+                    format!("mount {:?}: owner is only for tmpfs, which build jails forbid", m.dest)));
+            }
+            if m.kind == BuildMountKind::Tmpfs {
+                return Err(build_deny("build_jail.mount.tmpfs",
+                    format!("mount {:?}: tmpfs is forbidden in build jails (bypasses rctl memoryuse)", m.dest)));
+            }
+            if !is_clean_abs_path(m.source) {
+                return Err(build_deny("build_jail.mount.source",
+                    format!("mount source {:?} is not a clean absolute path", m.source)));
+            }
+            let Some(dest_rel) = normalize_rel_dest(m.dest) else {
+                return Err(build_deny("build_jail.mount.dest",
+                    format!("mount dest {:?} is invalid or contains traversal", m.dest)));
+            };
+            if !seen_dests.insert(dest_rel) {
+                return Err(build_deny("build_jail.mount.duplicate_dest",
+                    format!("duplicate mount destination {:?}", m.dest)));
+            }
+
+            match m.kind {
+                BuildMountKind::RwNullfs => {
+                    if m.source != expected_work || dest_rel != "build/work" {
+                        return Err(build_deny("build_jail.mount.rw_not_allowed",
+                            format!("rw mount {:?} -> {:?} refused; only {:?} -> '/build/work' is writable",
+                                m.source, m.dest, expected_work)));
+                    }
+                }
+                BuildMountKind::RoNullfs => {
+                    if m.source == expected_src && dest_rel == "build/src" {
+                        if !m.noexec {
+                            return Err(build_deny("build_jail.mount.src_exec",
+                                "verified source mount '/build/src' must set noexec = true"));
+                        }
+                    } else if m.source == expected_vendor && dest_rel == "build/vendor" {
+                        if !m.noexec {
+                            return Err(build_deny("build_jail.mount.vendor_exec",
+                                "verified vendor mount '/build/vendor' must set noexec = true"));
+                        }
+                    } else if let Some(layer_seg) = m.source
+                        .strip_prefix(&self.ro_layer_root)
+                        .and_then(|r| r.strip_prefix('/'))
+                    {
+                        let Some((layer_name, _ver)) = parse_layer_ref(layer_seg) else {
+                            return Err(build_deny("build_jail.mount.layer",
+                                format!("ro layer mount {:?} must name one '<name>@<version>' layer directly under {:?}",
+                                    m.source, self.ro_layer_root)));
+                        };
+                        let want_dest = format!("atrium/toolchains/{layer_name}");
+                        if dest_rel != want_dest {
+                            return Err(build_deny("build_jail.mount.layer",
+                                format!("toolchain layer {:?} must mount at '/{want_dest}', not {:?}", m.source, m.dest)));
+                        }
+                    } else if self.ro_paths.iter().any(|p| p == m.source) {
+                        let want_dest = m.source.trim_start_matches('/');
+                        if dest_rel != want_dest {
+                            return Err(build_deny("build_jail.mount.ro_dest",
+                                format!("base ro mount {:?} must mount at {:?}, not {:?}", m.source, m.source, m.dest)));
+                        }
+                    } else {
+                        return Err(build_deny("build_jail.mount.ro_not_allowed",
+                            format!("ro mount {:?} -> {:?} is not on the build-jail allowlist", m.source, m.dest)));
+                    }
+                }
+                BuildMountKind::Tmpfs => unreachable!("handled above"),
+            }
+        }
+
+        // Exec validation: required, exact unprivileged _fabrica uid/gid, no
+        // supplementary groups, allowlisted toolchain/base exec path & env.
+        let Some(exec) = req.exec else {
+            return Err(build_deny("build_jail.exec.missing",
+                "build jails are disposable one-shot jails and require an exec spec"));
+        };
+        if exec.uid != self.uid {
+            return Err(build_deny("build_jail.exec.uid",
+                format!("build jail uid {} must be {} (_fabrica)", exec.uid, self.uid)));
+        }
+        if exec.gid != self.gid {
+            return Err(build_deny("build_jail.exec.gid",
+                format!("build jail gid {} must be {} (_fabrica)", exec.gid, self.gid)));
+        }
+        if !exec.groups.is_empty() {
+            return Err(build_deny("build_jail.exec.groups",
+                "build jails may not carry supplementary groups"));
+        }
+        if exec.has_listen || exec.ready {
+            return Err(build_deny("build_jail.exec.listen",
+                "build jails may not receive listening sockets or readiness pipes"));
+        }
+        if !is_clean_abs_path(exec.path)
+            || !self.exec_prefixes.iter().any(|pfx| exec.path.starts_with(pfx))
+        {
+            return Err(build_deny("build_jail.exec.path",
+                format!("exec path {:?} not in [build_jails].exec_prefixes", exec.path)));
+        }
+        let Some(argv0) = exec.argv.first() else {
+            return Err(build_deny("build_jail.exec.argv", "exec.argv must contain at least argv[0]"));
+        };
+        if exec.argv.iter().any(|a| a.contains('\0')) {
+            return Err(build_deny("build_jail.exec.argv", "exec.argv contains NUL byte"));
+        }
+        fn base_of(s: &str) -> &str {
+            s.rsplit('/').next().unwrap_or(s)
+        }
+        if base_of(argv0) != base_of(exec.path) {
+            return Err(build_deny("build_jail.exec.argv",
+                format!("argv[0] basename {:?} != exec.path basename {:?}", base_of(argv0), base_of(exec.path))));
+        }
+        if let Some(cwd) = exec.cwd {
+            let cwd_ok = is_clean_abs_path(cwd)
+                && (cwd == "/build/src"
+                    || cwd.starts_with("/build/src/")
+                    || cwd == "/build/work"
+                    || cwd.starts_with("/build/work/"));
+            if !cwd_ok {
+                return Err(build_deny("build_jail.exec.cwd",
+                    format!("build jail cwd {cwd:?} must be under '/build/src' or '/build/work'")));
+            }
+        }
+        for &(k, v) in exec.env {
+            if k.contains('\0') || v.contains('\0') {
+                return Err(build_deny("build_jail.exec.env",
+                    format!("env entry {k:?} contains NUL byte")));
+            }
+            if !self.allowed_env_keys.iter().any(|a| a == k) {
+                return Err(build_deny("build_jail.exec.env",
+                    format!("env key {k:?} is not in [build_jails].allowed_env_keys")));
+            }
+        }
+
+        Ok(BuildJailRctl {
+            memoryuse_mb,
+            pcpu,
+            max_procs: self.max_procs,
+            wallclock_secs: self.wallclock_secs,
+        })
+    }
+}
+
+impl Policy {
+    /// True if a request touches any build-jail namespace, root, mount tree, or
+    /// `_fabrica` UID/GID and therefore MUST be validated strictly under
+    /// `[build_jails]` (never falling back to generic service validation).
+    pub fn claims_build_jail(
+        &self,
+        name: &str,
+        path: &str,
+        exec_uid: Option<u32>,
+        exec_gid: Option<u32>,
+        mount_sources: &[&str],
+    ) -> bool {
+        let Some(bj) = self.build_jails.as_ref() else { return false };
+        let root = bj.root_dir.trim_end_matches('/');
+        let under_root = |p: &str| {
+            !root.is_empty() && (p == root || p.strip_prefix(root).is_some_and(|r| r.starts_with('/')))
+        };
+        name.starts_with(&bj.name_prefix)
+            || under_root(path)
+            || exec_uid == Some(bj.uid)
+            || exec_gid == Some(bj.gid)
+            || mount_sources.iter().any(|s| under_root(s))
+    }
 }
 
 /// `[print_workers]`: prelumd asks for one jail per worker (printing.md
@@ -807,6 +1378,12 @@ impl Policy {
                 known: SCHEMA_VERSION,
             });
         }
+        if let Some(bj) = &policy.build_jails {
+            bj.validate_policy(&policy).map_err(|v| PolicyError::InvalidBuildJails {
+                rule: v.rule,
+                detail: v.detail,
+            })?;
+        }
         Ok(policy)
     }
 }
@@ -1087,5 +1664,308 @@ max_simultaneous_per_user = 1
             Err(GpuGrantRefusal::StaleAttestation { .. })));
         assert!(matches!(d.grant_check("atrium-gpu-amd", "4c9f6"),
             Err(GpuGrantRefusal::StaleAttestation { .. })));
+    }
+
+    fn load_shipped() -> Policy {
+        let crate_dir = env!("CARGO_MANIFEST_DIR");
+        let sample = std::path::Path::new(crate_dir)
+            .parent().unwrap()
+            .parent().unwrap()
+            .join("etc/jaild.policy.toml");
+        Policy::load(&sample).unwrap_or_else(|e| panic!("load {}: {e}", sample.display()))
+    }
+
+    #[test]
+    fn shipped_policy_reserves_fabrica_uid_gid_and_build_jails_stanza() {
+        let p = load_shipped();
+        assert!(p.uid.allowed_system_uids.contains(&65058), "UID 65058 (_fabrica) must be reserved");
+        assert!(p.gid.allowed_system_gids.contains(&65058), "GID 65058 (_fabrica) must be reserved");
+        // No duplicate UIDs or GIDs in the reserved system tables.
+        let uid_set: std::collections::BTreeSet<u32> = p.uid.allowed_system_uids.iter().copied().collect();
+        assert_eq!(uid_set.len(), p.uid.allowed_system_uids.len(), "duplicate system uid");
+        let gid_set: std::collections::BTreeSet<u32> = p.gid.allowed_system_gids.iter().copied().collect();
+        assert_eq!(gid_set.len(), p.gid.allowed_system_gids.len(), "duplicate system gid");
+        // Verify /var/db/atrium/fabrica is NOT exposed via global [mount_sources].
+        assert!(!p.mount_sources.rw_paths.iter().any(|s| s.contains("fabrica")));
+        assert!(!p.mount_sources.rw_patterns.iter().any(|s| s.contains("fabrica")));
+        assert!(!p.mount_sources.rw_subtrees.iter().any(|s| s.contains("fabrica")));
+
+        let bj = p.build_jails.as_ref().expect("[build_jails] stanza missing");
+        assert_eq!(bj.name_prefix, "system-fabrica-");
+        assert_eq!(bj.root_dir, "/var/db/atrium/fabrica");
+        assert_eq!((bj.uid, bj.gid), (65058, 65058));
+        assert_eq!(bj.devfs_ruleset, 22);
+        assert_eq!(bj.syscall_profile, "develop");
+        assert_eq!(bj.ro_layer_root, "/var/lib/atrium/layers");
+        bj.validate_policy(&p).expect("shipped [build_jails] policy valid");
+    }
+
+    #[test]
+    fn valid_fabrica_build_jail_passes_and_emits_all_four_rctl_rules() {
+        let p = load_shipped();
+        let bj = p.build_jails.as_ref().unwrap();
+        let mounts = vec![
+            BuildMount { source: "/var/db/atrium/fabrica/edit-r1/src", dest: "/build/src", kind: BuildMountKind::RoNullfs, noexec: true, has_owner: false },
+            BuildMount { source: "/var/db/atrium/fabrica/edit-r1/vendor", dest: "/build/vendor", kind: BuildMountKind::RoNullfs, noexec: true, has_owner: false },
+            BuildMount { source: "/var/lib/atrium/layers/rust@1.91.0", dest: "/atrium/toolchains/rust", kind: BuildMountKind::RoNullfs, noexec: false, has_owner: false },
+            BuildMount { source: "/var/lib/atrium/layers/c-dev@2026.11", dest: "/atrium/toolchains/c-dev", kind: BuildMountKind::RoNullfs, noexec: false, has_owner: false },
+            BuildMount { source: "/lib", dest: "/lib", kind: BuildMountKind::RoNullfs, noexec: false, has_owner: false },
+            BuildMount { source: "/libexec", dest: "/libexec", kind: BuildMountKind::RoNullfs, noexec: false, has_owner: false },
+            BuildMount { source: "/usr/lib", dest: "/usr/lib", kind: BuildMountKind::RoNullfs, noexec: false, has_owner: false },
+            BuildMount { source: "/usr/bin", dest: "/usr/bin", kind: BuildMountKind::RoNullfs, noexec: false, has_owner: false },
+            BuildMount { source: "/bin", dest: "/bin", kind: BuildMountKind::RoNullfs, noexec: false, has_owner: false },
+            BuildMount { source: "/var/db/atrium/fabrica/edit-r1/work", dest: "/build/work", kind: BuildMountKind::RwNullfs, noexec: false, has_owner: false },
+        ];
+        let argv = vec!["cargo".into(), "build".into(), "--offline".into(), "--locked".into()];
+        let env = [
+            ("PATH", "/atrium/toolchains/rust/bin:/usr/bin:/bin"),
+            ("HOME", "/build/work/home"),
+            ("TMPDIR", "/build/work/tmp"),
+            ("CARGO_HOME", "/build/work/cargo_home"),
+            ("CARGO_TARGET_DIR", "/build/work/target"),
+            ("CARGO_INCREMENTAL", "0"),
+            ("CARGO_NET_OFFLINE", "true"),
+            ("SOURCE_DATE_EPOCH", "1796572800"),
+            ("TZ", "UTC"),
+            ("LC_ALL", "C"),
+            ("RUSTFLAGS", "--remap-path-prefix=/build/src=/src -C debuginfo=0"),
+        ];
+        let req = BuildJailRequest {
+            name: "system-fabrica-edit-r1",
+            path: "/var/db/atrium/fabrica/edit-r1/root",
+            has_class: false,
+            children_max: 0,
+            devfs_ruleset: 22,
+            network_isolated: true,
+            allow_mlock: false,
+            allow_tessera_keys: false,
+            has_fuse: false,
+            has_devfs_grants: false,
+            has_devices: false,
+            syscall_profile: Some("develop"),
+            rctl_memoryuse_mb: Some(4096),
+            rctl_pcpu: Some(400),
+            mounts: &mounts,
+            exec: Some(BuildExec {
+                path: "/atrium/toolchains/rust/bin/cargo",
+                argv: &argv,
+                env: &env,
+                uid: 65058,
+                gid: 65058,
+                groups: &[],
+                cwd: Some("/build/src"),
+                has_listen: false,
+                ready: false,
+            }),
+        };
+        let rctl = bj.validate_request(&req, &p).expect("valid build jail must pass");
+        assert_eq!(rctl, BuildJailRctl {
+            memoryuse_mb: 4096,
+            pcpu: 400,
+            max_procs: 256,
+            wallclock_secs: 1800,
+        });
+        let rules = rctl.rctl_rules(req.name).expect("rctl rules");
+        assert_eq!(rules, vec![
+            "jail:system-fabrica-edit-r1:memoryuse:sigkill=4096M",
+            "jail:system-fabrica-edit-r1:pcpu:deny=400",
+            "jail:system-fabrica-edit-r1:maxproc:deny=256",
+            "jail:system-fabrica-edit-r1:wallclock:sigkill=1800/process",
+        ]);
+    }
+
+    #[test]
+    fn fabrica_build_jail_fails_closed_on_network_mounts_uid_rctl_and_escalation() {
+        let p = load_shipped();
+        let bj = p.build_jails.as_ref().unwrap();
+        let base_mounts = vec![
+            BuildMount { source: "/var/db/atrium/fabrica/r1/src", dest: "/build/src", kind: BuildMountKind::RoNullfs, noexec: true, has_owner: false },
+            BuildMount { source: "/var/lib/atrium/layers/rust@1.91.0", dest: "/atrium/toolchains/rust", kind: BuildMountKind::RoNullfs, noexec: false, has_owner: false },
+            BuildMount { source: "/var/db/atrium/fabrica/r1/work", dest: "/build/work", kind: BuildMountKind::RwNullfs, noexec: false, has_owner: false },
+        ];
+        let argv = vec!["cargo".into(), "build".into()];
+        let env = [("PATH", "/atrium/toolchains/rust/bin:/usr/bin:/bin")];
+        fn make_req<'a>(
+            mounts: &'a [BuildMount<'a>],
+            argv: &'a [String],
+            env: &'a [(&'a str, &'a str)],
+        ) -> BuildJailRequest<'a> {
+            BuildJailRequest {
+                name: "system-fabrica-r1",
+                path: "/var/db/atrium/fabrica/r1/root",
+                has_class: false,
+                children_max: 0,
+                devfs_ruleset: 22,
+                network_isolated: true,
+                allow_mlock: false,
+                allow_tessera_keys: false,
+                has_fuse: false,
+                has_devfs_grants: false,
+                has_devices: false,
+                syscall_profile: Some("develop"),
+                rctl_memoryuse_mb: Some(4096),
+                rctl_pcpu: Some(400),
+                mounts,
+                exec: Some(BuildExec {
+                    path: "/atrium/toolchains/rust/bin/cargo",
+                    argv,
+                    env,
+                    uid: 65058,
+                    gid: 65058,
+                    groups: &[],
+                    cwd: Some("/build/src"),
+                    has_listen: false,
+                    ready: false,
+                }),
+            }
+        }
+        // Sanity: baseline valid.
+        bj.validate_request(&make_req(&base_mounts, &argv, &env), &p).unwrap();
+
+        // 1. Network egress (anything other than empty vnet=new Isolated) refused.
+        let mut r = make_req(&base_mounts, &argv, &env);
+        r.network_isolated = false;
+        assert_eq!(bj.validate_request(&r, &p).unwrap_err().rule, "build_jail.network");
+
+        // 2. Arca / service sockets, /etc/atrium, /var/db/arca, /usr/home, cross-build mounts refused.
+        for (bad_mount, why) in [
+            (BuildMount { source: "/atrium/sockets", dest: "/atrium/sockets", kind: BuildMountKind::RwNullfs, noexec: false, has_owner: false }, "sockets rw"),
+            (BuildMount { source: "/atrium/sockets/arca", dest: "/atrium/sockets/arca", kind: BuildMountKind::RoNullfs, noexec: false, has_owner: false }, "arca socket ro"),
+            (BuildMount { source: "/atrium/sockets/arca", dest: "/atrium/sockets/arca", kind: BuildMountKind::RwNullfs, noexec: false, has_owner: false }, "arca socket rw"),
+            (BuildMount { source: "/var/db/arca", dest: "/var/db/arca", kind: BuildMountKind::RwNullfs, noexec: false, has_owner: false }, "arca db"),
+            (BuildMount { source: "/etc/atrium", dest: "/etc/atrium", kind: BuildMountKind::RoNullfs, noexec: false, has_owner: false }, "host /etc/atrium"),
+            (BuildMount { source: "/etc/master.passwd", dest: "/etc/master.passwd", kind: BuildMountKind::RoNullfs, noexec: false, has_owner: false }, "master.passwd"),
+            (BuildMount { source: "/usr/home/alice", dest: "/home/alice", kind: BuildMountKind::RwNullfs, noexec: false, has_owner: false }, "user home"),
+            (BuildMount { source: "/var/db/atrium/fabrica/other/src", dest: "/build/src", kind: BuildMountKind::RoNullfs, noexec: true, has_owner: false }, "other build src"),
+            (BuildMount { source: "/var/db/atrium/fabrica/other/work", dest: "/build/work", kind: BuildMountKind::RwNullfs, noexec: false, has_owner: false }, "other build work"),
+            (BuildMount { source: "/var/db/atrium/fabrica/r1/src", dest: "/build/src", kind: BuildMountKind::RwNullfs, noexec: false, has_owner: false }, "src rw"),
+            (BuildMount { source: "/var/db/atrium/fabrica/r1/src", dest: "/build/src", kind: BuildMountKind::RoNullfs, noexec: false, has_owner: false }, "src without noexec"),
+            (BuildMount { source: "/var/db/atrium/fabrica/r1/vendor", dest: "/build/vendor", kind: BuildMountKind::RoNullfs, noexec: false, has_owner: false }, "vendor without noexec"),
+            (BuildMount { source: "/var/db/atrium/fabrica/r1/work", dest: "/etc", kind: BuildMountKind::RwNullfs, noexec: false, has_owner: false }, "work at wrong dest"),
+            (BuildMount { source: "tmpfs", dest: "/tmp", kind: BuildMountKind::Tmpfs, noexec: false, has_owner: false }, "tmpfs bypass"),
+            (BuildMount { source: "/var/lib/atrium/layers", dest: "/atrium/toolchains", kind: BuildMountKind::RoNullfs, noexec: false, has_owner: false }, "whole layers dir"),
+            (BuildMount { source: "/var/lib/atrium/layers/rust@1.91.0", dest: "/atrium/toolchains/other", kind: BuildMountKind::RoNullfs, noexec: false, has_owner: false }, "wrong layer dest"),
+            (BuildMount { source: "/var/lib/atrium/layers/rust@1.91.0/bin", dest: "/atrium/toolchains/rust", kind: BuildMountKind::RoNullfs, noexec: false, has_owner: false }, "nested layer path"),
+            (BuildMount { source: "/lib", dest: "/usr/lib", kind: BuildMountKind::RoNullfs, noexec: false, has_owner: false }, "relocated base ro mount"),
+            (BuildMount { source: "/var/db/atrium/fabrica/r1/work", dest: "../escape", kind: BuildMountKind::RwNullfs, noexec: false, has_owner: false }, "dest traversal"),
+        ] {
+            let m = vec![bad_mount];
+            let req = make_req(&m, &argv, &env);
+            assert!(bj.validate_request(&req, &p).is_err(), "must refuse: {why}");
+        }
+
+        // 3. Root UID/GID, wrong UID/GID, supplementary groups refused.
+        for (uid, gid, groups, want_rule) in [
+            (0, 65058, &[][..], "build_jail.exec.uid"),
+            (1001, 65058, &[][..], "build_jail.exec.uid"),
+            (65058, 0, &[][..], "build_jail.exec.gid"),
+            (65058, 1001, &[][..], "build_jail.exec.gid"),
+            (65058, 65058, &[0][..], "build_jail.exec.groups"),
+        ] {
+            let mut r = make_req(&base_mounts, &argv, &env);
+            let e = r.exec.as_mut().unwrap();
+            e.uid = uid;
+            e.gid = gid;
+            e.groups = groups;
+            assert_eq!(bj.validate_request(&r, &p).unwrap_err().rule, want_rule);
+        }
+
+        // 4. Missing or out-of-range rctl limits refused.
+        for (mem, cpu, want_rule) in [
+            (None, None, "build_jail.rctl.missing"),
+            (None, Some(400), "build_jail.rctl.memoryuse"),
+            (Some(4096), None, "build_jail.rctl.pcpu"),
+            (Some(32), Some(400), "build_jail.rctl.memoryuse"),
+            (Some(65537), Some(400), "build_jail.rctl.memoryuse"),
+            (Some(4096), Some(0), "build_jail.rctl.pcpu"),
+            (Some(4096), Some(1601), "build_jail.rctl.pcpu"),
+        ] {
+            let mut r = make_req(&base_mounts, &argv, &env);
+            r.rctl_memoryuse_mb = mem;
+            r.rctl_pcpu = cpu;
+            assert_eq!(bj.validate_request(&r, &p).unwrap_err().rule, want_rule);
+        }
+
+        // 5. Wrong devfs, syscall_profile, root path, children_max, mlock, tessera_keys, devices, class.
+        let mut r = make_req(&base_mounts, &argv, &env); r.devfs_ruleset = 0;
+        assert_eq!(bj.validate_request(&r, &p).unwrap_err().rule, "build_jail.devfs_ruleset");
+        let mut r = make_req(&base_mounts, &argv, &env); r.devfs_ruleset = 23;
+        assert_eq!(bj.validate_request(&r, &p).unwrap_err().rule, "build_jail.devfs_ruleset");
+        let mut r = make_req(&base_mounts, &argv, &env); r.syscall_profile = None;
+        assert_eq!(bj.validate_request(&r, &p).unwrap_err().rule, "build_jail.syscall_profile");
+        let mut r = make_req(&base_mounts, &argv, &env); r.syscall_profile = Some("app");
+        assert_eq!(bj.validate_request(&r, &p).unwrap_err().rule, "build_jail.syscall_profile");
+        let mut r = make_req(&base_mounts, &argv, &env); r.path = "/var/db/atrium/fabrica/r1";
+        assert_eq!(bj.validate_request(&r, &p).unwrap_err().rule, "build_jail.path");
+        let mut r = make_req(&base_mounts, &argv, &env); r.path = "/var/lib/atrium/jails/system-fabrica-r1";
+        assert_eq!(bj.validate_request(&r, &p).unwrap_err().rule, "build_jail.path");
+        let mut r = make_req(&base_mounts, &argv, &env); r.children_max = 1;
+        assert_eq!(bj.validate_request(&r, &p).unwrap_err().rule, "build_jail.children_max");
+        let mut r = make_req(&base_mounts, &argv, &env); r.allow_mlock = true;
+        assert_eq!(bj.validate_request(&r, &p).unwrap_err().rule, "build_jail.mlock");
+        let mut r = make_req(&base_mounts, &argv, &env); r.allow_tessera_keys = true;
+        assert_eq!(bj.validate_request(&r, &p).unwrap_err().rule, "build_jail.tessera_keys");
+        let mut r = make_req(&base_mounts, &argv, &env); r.has_fuse = true;
+        assert_eq!(bj.validate_request(&r, &p).unwrap_err().rule, "build_jail.devices");
+        let mut r = make_req(&base_mounts, &argv, &env); r.has_class = true;
+        assert_eq!(bj.validate_request(&r, &p).unwrap_err().rule, "build_jail.class");
+
+        // 6. Exec path, argv, cwd, and forbidden env keys refused.
+        let mut r = make_req(&base_mounts, &argv, &env); r.exec = None;
+        assert_eq!(bj.validate_request(&r, &p).unwrap_err().rule, "build_jail.exec.missing");
+        let mut r = make_req(&base_mounts, &argv, &env); r.exec.as_mut().unwrap().path = "/build/src/evil";
+        assert_eq!(bj.validate_request(&r, &p).unwrap_err().rule, "build_jail.exec.path");
+        let mut r = make_req(&base_mounts, &argv, &env); r.exec.as_mut().unwrap().path = "/atrium/toolchains/../bin/sh";
+        assert_eq!(bj.validate_request(&r, &p).unwrap_err().rule, "build_jail.exec.path");
+        let mut r = make_req(&base_mounts, &argv, &env); r.exec.as_mut().unwrap().cwd = Some("/etc/atrium");
+        assert_eq!(bj.validate_request(&r, &p).unwrap_err().rule, "build_jail.exec.cwd");
+        for bad_key in ["ARCA_TOKEN", "SSH_AUTH_SOCK", "LD_PRELOAD", "RUSTC_WRAPPER", "AWS_SECRET_ACCESS_KEY"] {
+            let bad_env = [(bad_key, "x")];
+            let mut r = make_req(&base_mounts, &argv, &env);
+            r.exec.as_mut().unwrap().env = &bad_env;
+            assert_eq!(bj.validate_request(&r, &p).unwrap_err().rule, "build_jail.exec.env", "{bad_key}");
+        }
+
+        // 7. claims_build_jail traps non-build-jail names touching _fabrica uid/gid or fabrica paths.
+        assert!(p.claims_build_jail("system-fabrica-r1", "/x", None, None, &[]));
+        assert!(p.claims_build_jail("atrium-evil", "/var/db/atrium/fabrica/r1/root", None, None, &[]));
+        assert!(p.claims_build_jail("atrium-evil", "/var/lib/atrium/jails/x", Some(65058), Some(1001), &[]));
+        assert!(p.claims_build_jail("atrium-evil", "/var/lib/atrium/jails/x", Some(1001), Some(65058), &[]));
+        assert!(p.claims_build_jail("atrium-evil", "/var/lib/atrium/jails/x", Some(1001), Some(1001), &["/var/db/atrium/fabrica/r1/work"]));
+        assert!(!p.claims_build_jail("atrium-frescod", "/var/lib/atrium/jails/atrium-frescod", Some(65010), Some(65010), &["/usr/local/lib"]));
+    }
+
+    #[test]
+    fn misconfigured_build_jails_policy_fails_closed() {
+        let mut p = load_shipped();
+        let base = p.build_jails.clone().unwrap();
+
+        let mut bad = base.clone(); bad.uid = 0;
+        assert_eq!(bad.validate_policy(&p).unwrap_err().rule, "build_jail.policy.uid");
+
+        let mut bad = base.clone(); bad.gid = 0;
+        assert_eq!(bad.validate_policy(&p).unwrap_err().rule, "build_jail.policy.gid");
+
+        let mut bad = base.clone(); bad.devfs_ruleset = 23; // pinned to frescod
+        assert_eq!(bad.validate_policy(&p).unwrap_err().rule, "build_jail.policy.devfs_ruleset");
+
+        let mut bad = base.clone(); bad.ro_paths.push("/etc/atrium".into());
+        assert_eq!(bad.validate_policy(&p).unwrap_err().rule, "build_jail.policy.ro_paths");
+
+        let mut bad = base.clone(); bad.ro_paths.push("/atrium/sockets".into());
+        assert_eq!(bad.validate_policy(&p).unwrap_err().rule, "build_jail.policy.ro_paths");
+
+        let mut bad = base.clone(); bad.allowed_env_keys.push("ARCA_TOKEN".into());
+        assert_eq!(bad.validate_policy(&p).unwrap_err().rule, "build_jail.policy.allowed_env_keys");
+
+        let mut bad = base.clone(); bad.max_procs = 0;
+        assert_eq!(bad.validate_policy(&p).unwrap_err().rule, "build_jail.policy.max_procs");
+
+        let mut bad = base.clone(); bad.wallclock_secs = 0;
+        assert_eq!(bad.validate_policy(&p).unwrap_err().rule, "build_jail.policy.wallclock_secs");
+
+        // Removing 65058 from allowed_system_uids also fails policy validation.
+        p.uid.allowed_system_uids.retain(|&u| u != 65058);
+        assert_eq!(base.validate_policy(&p).unwrap_err().rule, "build_jail.policy.uid");
     }
 }

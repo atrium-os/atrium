@@ -5,7 +5,7 @@
 //! time. Files are read through [`opifex::content::read_regular_nofollow`] with
 //! a strict [`MAX_RECIPE_BYTES`] cap.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
@@ -27,8 +27,18 @@ pub const MAX_LAYER_REF_BYTES: usize = 128;
 pub const MAX_BINS: usize = 16;
 /// Maximum number of Cargo feature flags in `[build].features`.
 pub const MAX_FEATURES: usize = 64;
+/// Maximum number of typed configure options in `[build].configure` (CMake/Meson).
+pub const MAX_CONFIGURE_OPTS: usize = 64;
+/// Maximum length of a `[build].configure` key in bytes.
+pub const MAX_CONFIGURE_KEY_BYTES: usize = 128;
+/// Maximum length of a `[build].configure` value in bytes.
+pub const MAX_CONFIGURE_VAL_BYTES: usize = 256;
 /// Maximum number of static asset copies in `[output].assets`.
 pub const MAX_ASSETS: usize = 64;
+/// Maximum number of private shared libraries in `[output].libs`.
+pub const MAX_LIBS: usize = 32;
+/// Maximum length of a single private shared library filename in `[output].libs`.
+pub const MAX_LIB_NAME_BYTES: usize = 128;
 
 /// Default deterministic `SOURCE_DATE_EPOCH` when a recipe omits it (2023-11-14T22:13:20Z).
 pub const DEFAULT_SOURCE_DATE_EPOCH: u64 = 1_700_000_000;
@@ -135,6 +145,8 @@ pub struct BuildSection {
     pub profile: String,
     #[serde(default)]
     pub target: Option<String>,
+    #[serde(default)]
+    pub configure: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -144,6 +156,8 @@ pub struct OutputSection {
     pub strip: bool,
     #[serde(default)]
     pub assets: Vec<AssetCopy>,
+    #[serde(default)]
+    pub libs: Vec<String>,
 }
 
 impl Default for OutputSection {
@@ -151,6 +165,7 @@ impl Default for OutputSection {
         Self {
             strip: true,
             assets: Vec::new(),
+            libs: Vec::new(),
         }
     }
 }
@@ -289,9 +304,9 @@ impl Recipe {
                 release.kind
             ));
         }
-        if prov.build_kind != "cargo" {
+        if !matches!(prov.build_kind.as_str(), "cargo" | "cmake" | "meson") {
             return Err(format!(
-                "unsupported source.build_kind {:?} (Phase 1/2 supports \"cargo\")",
+                "unsupported source.build_kind {:?} (supported: \"cargo\", \"cmake\", \"meson\")",
                 prov.build_kind
             ));
         }
@@ -397,6 +412,7 @@ impl Recipe {
                 no_default_features: false,
                 profile: "release".into(),
                 target: None,
+                configure: BTreeMap::new(),
             },
             output: OutputSection::default(),
             limits: LimitsSection::default(),
@@ -678,6 +694,22 @@ impl Recipe {
                 ));
             }
         }
+        if !b.configure.is_empty() {
+            if b.kind == "cargo" {
+                return Err(
+                    "[build].configure is only allowed for \"cmake\" and \"meson\" builds".into(),
+                );
+            }
+            if b.configure.len() > MAX_CONFIGURE_OPTS {
+                return Err(format!(
+                    "[build].configure: {} entries exceeds maximum of {MAX_CONFIGURE_OPTS}",
+                    b.configure.len()
+                ));
+            }
+            for (k, v) in &b.configure {
+                validate_configure_entry(&b.kind, k, v)?;
+            }
+        }
         Ok(())
     }
 
@@ -687,6 +719,30 @@ impl Recipe {
                 "[output].assets: {} entries exceeds maximum of {MAX_ASSETS}",
                 self.output.assets.len()
             ));
+        }
+        if self.output.libs.len() > MAX_LIBS {
+            return Err(format!(
+                "[output].libs: {} entries exceeds maximum of {MAX_LIBS}",
+                self.output.libs.len()
+            ));
+        }
+        let mut seen_libs = BTreeSet::new();
+        for lib in &self.output.libs {
+            if !is_safe_private_lib_name(lib) {
+                return Err(format!(
+                    "[output].libs {:?}: must be a safe private shared library filename (e.g. libfoo.so.1)",
+                    lib
+                ));
+            }
+            if is_forbidden_base_system_lib(lib) {
+                return Err(format!(
+                    "[output].libs {:?}: base system libraries must never be bundled",
+                    lib
+                ));
+            }
+            if !seen_libs.insert(lib.as_str()) {
+                return Err(format!("[output].libs: duplicate library {:?}", lib));
+            }
         }
         let mut seen_dst = BTreeSet::new();
         for (i, a) in self.output.assets.iter().enumerate() {
@@ -713,6 +769,16 @@ impl Recipe {
                     i + 1,
                     a.dst
                 ));
+            }
+            if let Some(lib_name) = a.dst.strip_prefix("lib/") {
+                if seen_libs.contains(lib_name) {
+                    return Err(format!(
+                        "[output].assets #{}: dst {:?} collides with [output].libs entry {:?}",
+                        i + 1,
+                        a.dst,
+                        lib_name
+                    ));
+                }
             }
             if !seen_dst.insert(a.dst.as_str()) {
                 return Err(format!(
@@ -844,6 +910,218 @@ pub fn is_safe_target_triple(s: &str) -> bool {
                 .bytes()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
     })
+}
+
+/// Authoritative pinned lockfile / build definition filename for each supported
+/// `[build].kind` (`Cargo.lock`, `CMakeLists.txt`, `meson.build`).
+pub fn backend_lockfile_name(build_kind: &str) -> Result<&'static str, String> {
+    match build_kind {
+        "cargo" => Ok("Cargo.lock"),
+        "cmake" => Ok("CMakeLists.txt"),
+        "meson" => Ok("meson.build"),
+        other => Err(format!("unsupported [build].kind {:?}", other)),
+    }
+}
+
+/// Strictly validate a single `[build].configure` key/value pair for `cmake` or `meson`.
+///
+/// Blocks shell metacharacters, whitespace, control bytes, flag smuggling (`-` prefix),
+/// path traversal (`..`), and compiler/linker/toolchain/hook/network overrides
+/// (case-insensitively and across `-`/`_` normalizations for Meson).
+pub fn validate_configure_entry(build_kind: &str, key: &str, val: &str) -> Result<(), String> {
+    let kb = key.as_bytes();
+    let Some(&kfirst) = kb.first() else {
+        return Err("[build].configure: empty key is refused".into());
+    };
+    if kb.len() > MAX_CONFIGURE_KEY_BYTES
+        || kfirst == b'-'
+        || !(kfirst.is_ascii_alphabetic() || kfirst == b'_')
+        || key.contains("..")
+        || !kb
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(format!(
+            "[build].configure key {:?}: must be 1..={MAX_CONFIGURE_KEY_BYTES} safe ASCII bytes starting with `[A-Za-z_]` (no `-` prefix, whitespace, `:`, `.`, or shell metachars)",
+            key
+        ));
+    }
+
+    let vb = val.as_bytes();
+    let Some(&vfirst) = vb.first() else {
+        return Err(format!(
+            "[build].configure[{key:?}]: empty value is refused"
+        ));
+    };
+    if vb.len() > MAX_CONFIGURE_VAL_BYTES
+        || vfirst == b'-'
+        || val.contains("..")
+        || !vb
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b','))
+    {
+        return Err(format!(
+            "[build].configure[{key:?}] value {:?}: must be 1..={MAX_CONFIGURE_VAL_BYTES} safe ASCII token bytes (no `-` prefix, `..`, whitespace, or shell metachars)",
+            val
+        ));
+    }
+
+    match build_kind {
+        "cmake" => {
+            if is_forbidden_cmake_var(key) {
+                return Err(format!(
+                    "[build].configure key {:?}: forbidden CMake compiler/toolchain/hook/network override",
+                    key
+                ));
+            }
+            Ok(())
+        }
+        "meson" => {
+            if is_forbidden_meson_opt(key) {
+                return Err(format!(
+                    "[build].configure key {:?}: forbidden Meson compiler/linker/wrap/file override",
+                    key
+                ));
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "[build].configure is not supported for build.kind {:?}",
+            other
+        )),
+    }
+}
+
+/// Case-insensitive fail-closed blocklist of CMake cache variables: blocks all
+/// CMake-reserved (`CMAKE_*`), FetchContent (`FETCHCONTENT_*`), CPack/CTest,
+/// and compiler override variables so recipes can only pass project-defined options.
+pub fn is_forbidden_cmake_var(key: &str) -> bool {
+    let u = key.to_ascii_uppercase();
+    u.starts_with("CMAKE_")
+        || u.starts_with("FETCHCONTENT_")
+        || u.starts_with("CPACK_")
+        || u.starts_with("CTEST_")
+        || u.starts_with("CPM_")
+        || u.starts_with("VCPKG_")
+        || u.starts_with("CONAN_")
+        || u.contains("COMPILER")
+        || u.contains("_TOOLCHAIN")
+}
+
+/// Case-insensitive (`-`/`_` normalized) fail-closed blocklist of Meson built-in
+/// options that override compiler/linker flags, wrap download mode, native/cross
+/// files, sanitizer/LTO base options, or install layout.
+pub fn is_forbidden_meson_opt(key: &str) -> bool {
+    let norm = key.to_ascii_lowercase().replace('-', "_");
+    if matches!(
+        norm.as_str(),
+        "native_file"
+            | "cross_file"
+            | "wrap_mode"
+            | "force_fallback_for"
+            | "layout"
+            | "prefix"
+            | "bindir"
+            | "sbindir"
+            | "libdir"
+            | "libexecdir"
+            | "datadir"
+            | "sysconfdir"
+            | "localstatedir"
+            | "sharedstatedir"
+            | "includedir"
+            | "infodir"
+            | "mandir"
+            | "licensedir"
+            | "buildtype"
+            | "debug"
+            | "optimization"
+            | "strip"
+            | "backend"
+            | "reconfigure"
+            | "wipe"
+            | "vsenv"
+            | "c_compiler"
+            | "cpp_compiler"
+            | "cc"
+            | "cxx"
+            | "ar"
+            | "ld"
+    ) {
+        return true;
+    }
+    norm.ends_with("_args")
+        || norm.ends_with("_link_args")
+        || norm.starts_with("b_")
+        || norm.starts_with("wrap_")
+        || norm.starts_with("native_file")
+        || norm.starts_with("cross_file")
+        || norm.starts_with("cmake_")
+        || norm.starts_with("pkg_config")
+}
+
+/// Safe private shared library filename: 1..=128 ASCII bytes, no slashes or `..`,
+/// starts with an ASCII letter, ends with `.so` or contains `.so.<ver>`.
+pub fn is_safe_private_lib_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    let Some(&first) = b.first() else {
+        return false;
+    };
+    if b.len() > MAX_LIB_NAME_BYTES
+        || !first.is_ascii_alphabetic()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.ends_with('.')
+        || !b
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b'+'))
+    {
+        return false;
+    }
+    name.ends_with(".so")
+        || name
+            .split_once(".so.")
+            .is_some_and(|(stem, ver)| !stem.is_empty() && !ver.is_empty())
+}
+
+/// Return true if `name` (basename or path) refers to a base system shared
+/// library or dynamic linker that bundles must NEVER ship (`opifex.md` §7.5).
+pub fn is_forbidden_base_system_lib(name: &str) -> bool {
+    let base = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
+    if base.starts_with("ld-elf")
+        || base.starts_with("ld-linux")
+        || base.starts_with("ld-musl")
+        || base.starts_with("libsystem")
+    {
+        return true;
+    }
+    const BASE_STEMS: &[&str] = &[
+        "libc",
+        "libm",
+        "libthr",
+        "libpthread",
+        "librt",
+        "libdl",
+        "libutil",
+        "libkvm",
+        "libgcc_s",
+        "libc++",
+        "libcxxrt",
+        "libstdc++",
+        "libresolv",
+        "libnsl",
+        "libanl",
+        "libcrypt",
+    ];
+    for stem in BASE_STEMS {
+        let exact = format!("{stem}.so");
+        let prefixed = format!("{stem}.so.");
+        if base == exact || base.starts_with(&prefixed) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Strict URL validator aligned with `opifex_catalog::source::SourceProvenance`:
@@ -1274,11 +1552,119 @@ profile = "release"
             .unwrap_err()
             .contains("source not published"));
 
-        // Unsupported build_kind fails closed.
+        // CMake and Meson build_kinds are supported in M3; unknown build_kind fails closed.
         let mut cmake_rel = rel.clone();
         cmake_rel.source.as_mut().unwrap().build_kind = "cmake".into();
-        assert!(Recipe::from_release(&cmake_rel)
-            .unwrap_err()
-            .contains("unsupported source.build_kind"));
+        let cmake_synth = Recipe::from_release(&cmake_rel).unwrap();
+        assert_eq!(cmake_synth.build.kind, "cmake");
+
+        let mut meson_rel = rel.clone();
+        meson_rel.source.as_mut().unwrap().build_kind = "meson".into();
+        let meson_synth = Recipe::from_release(&meson_rel).unwrap();
+        assert_eq!(meson_synth.build.kind, "meson");
+
+        let mut bad_kind_rel = rel.clone();
+        bad_kind_rel.source.as_mut().unwrap().build_kind = "bazel".into();
+        assert!(Recipe::from_release(&bad_kind_rel).is_err());
+    }
+
+    #[test]
+    fn configure_blocklist_and_private_libs_validation() {
+        let base_cmake = valid_recipe_toml()
+            .replace("kind = \"cargo\"", "kind = \"cmake\"")
+            .replace("features = [\"default-ui\"]", "configure = { ENABLE_FOO = \"ON\", MAX_ITEMS = \"42\" }");
+        let r = Recipe::from_str(&base_cmake, ValidateOpts::default()).unwrap();
+        assert_eq!(r.build.configure.get("ENABLE_FOO").map(String::as_str), Some("ON"));
+
+        for bad_key in [
+            "CMAKE_C_COMPILER",
+            "cmake_c_compiler",
+            "CMAKE_CXX_COMPILER",
+            "CMAKE_ASM_COMPILER",
+            "CMAKE_C_COMPILER_LAUNCHER",
+            "CMAKE_LINKER",
+            "CMAKE_AR",
+            "CMAKE_RANLIB",
+            "CMAKE_TOOLCHAIN_FILE",
+            "cmake_toolchain_file",
+            "CMAKE_PROJECT_INCLUDE",
+            "CMAKE_PROJECT_INCLUDE_BEFORE",
+            "CMAKE_PROJECT_FOO_INCLUDE",
+            "CMAKE_MAKE_PROGRAM",
+            "CMAKE_C_FLAGS",
+            "CMAKE_C_FLAGS_RELEASE",
+            "CMAKE_CXX_FLAGS",
+            "CMAKE_EXE_LINKER_FLAGS",
+            "CMAKE_SHARED_LINKER_FLAGS",
+            "CMAKE_MODULE_LINKER_FLAGS",
+            "FETCHCONTENT_FULLY_DISCONNECTED",
+            "fetchcontent_source_dir_foo",
+            "CMAKE_FIND_ROOT_PATH",
+            "CMAKE_FIND_ROOT_PATH_MODE_PROGRAM",
+            "CPM_SOURCE_CACHE",
+            "VCPKG_TARGET_TRIPLET",
+            "CONAN_USER_HOME",
+            "FOO_TOOLCHAIN_FILE",
+            "-DHIJACK",
+            "BAD;KEY",
+        ] {
+            assert!(
+                validate_configure_entry("cmake", bad_key, "ON").is_err(),
+                "expected cmake configure refusal for key {bad_key:?}"
+            );
+        }
+
+        for bad_meson in [
+            "c_args",
+            "C_ARGS",
+            "c-args",
+            "cpp_args",
+            "c_link_args",
+            "cpp_link_args",
+            "native-file",
+            "native_file",
+            "cross-file",
+            "cross_file",
+            "wrap_mode",
+            "wrap-mode",
+            "WRAP_MODE",
+            "layout",
+            "sbindir",
+            "infodir",
+            "mandir",
+            "licensedir",
+            "sharedstatedir",
+            "b_sanitize",
+            "build.c_args",
+            "sub:c_args",
+            "-Dwrap_mode",
+        ] {
+            assert!(
+                validate_configure_entry("meson", bad_meson, "default").is_err(),
+                "expected meson configure refusal for key {bad_meson:?}"
+            );
+        }
+        assert!(validate_configure_entry("meson", "enable_foo", "true").is_ok());
+        assert!(validate_configure_entry("meson", "enable_foo", "-O0").is_err());
+        assert!(validate_configure_entry("meson", "enable_foo", "a;id").is_err());
+
+        // Private libs vs forbidden base system libs
+        assert!(is_safe_private_lib_name("libdemo.so"));
+        assert!(is_safe_private_lib_name("libdemo.so.1.2"));
+        assert!(!is_safe_private_lib_name("../libdemo.so"));
+        assert!(!is_safe_private_lib_name("lib/libdemo.so"));
+        assert!(!is_safe_private_lib_name("notalib.txt"));
+        for sys in [
+            "libc.so.7",
+            "libc.so.6",
+            "libm.so.5",
+            "libthr.so.3",
+            "libpthread.so.0",
+            "ld-elf.so.1",
+            "ld-linux-x86-64.so.2",
+        ] {
+            assert!(is_forbidden_base_system_lib(sys), "expected base lib refusal for {sys:?}");
+        }
+        assert!(!is_forbidden_base_system_lib("libmyhelper.so.1"));
     }
 }

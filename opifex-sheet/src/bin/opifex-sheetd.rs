@@ -553,21 +553,32 @@ mod tests {
 
     #[test]
     fn the_person_decides_and_opifexd_installs_what_was_shown() {
+        let mut app_with_src = app(None);
+        app_with_src.source_summary = Some("Source: github.com/atrium-os/atrium@a1b2c3d4e5f6 (cargo)".into());
         let (p, h) = fake("yes", vec![
-            Response::Described { app: app(None) },
+            Response::Described { app: app_with_src },
             Response::Done { id: "org.atrium.hello".into(), version: "1.1".into() },
         ]);
         std::env::set_var("OPIFEX_SOCKET", &p);
         let mut shown = None;
-        assert_eq!(decide(1001, "org.atrium.hello", |a| { shown = Some(a.app.latest.clone()); Ok(Outcome::Install) }), Answer::Installed);
+        let mut shown_src = None;
+        assert_eq!(decide(1001, "org.atrium.hello", |a| {
+            shown = Some(a.app.latest.clone());
+            shown_src = a.source_line();
+            Ok(Outcome::Install)
+        }), Answer::Installed);
         assert_eq!(shown.as_deref(), Some("1.1"));
+        assert_eq!(shown_src.as_deref(), Some("Source: github.com/atrium-os/atrium@a1b2c3d4e5f6 (cargo)"));
         let got = h.join().unwrap();
         assert_eq!(got[1], Request::InstallApproved { id: "org.atrium.hello".into(), manifest_sha256: "ab".repeat(32), for_uid: 1001 });
 
-        // Not now: opifexd is asked nothing more.
+        // Not now: opifexd is asked nothing more; missing provenance shows "Source: not published".
         let (p, h) = fake("no", vec![Response::Described { app: app(None) }]);
         std::env::set_var("OPIFEX_SOCKET", &p);
-        assert_eq!(decide(1001, "org.atrium.hello", |_| Ok(Outcome::NotNow)), Answer::Declined);
+        assert_eq!(decide(1001, "org.atrium.hello", |s| {
+            assert_eq!(s.source_line().as_deref(), Some("Source: not published"));
+            Ok(Outcome::NotNow)
+        }), Answer::Declined);
         assert_eq!(h.join().unwrap().len(), 1);
 
         // Already at the newest: no sheet.

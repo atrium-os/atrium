@@ -530,6 +530,72 @@ exec_path = "/usr/local/bin/atrium-fenestrad"
 uid       = 65057
 
 # ---------------------------------------------------------------
+# Disposable air-gapped build jails (docs/spec/fabrica.md §4.2.1):
+# Fabrica runs Phase 2 compilation in one jail per build, named
+# `<name_prefix><build-id>` rooted at `<root_dir>/<build-id>/root`,
+# running as `uid:gid` (`_fabrica`), with an empty `vnet = new`
+# stack (zero interfaces, no ip4/ip6, `allow.raw_sockets = false`),
+# `devfs_ruleset = 22`, `syscall_profile = "develop"`, mandatory
+# `rctl` bounds (`memoryuse`, `pcpu`, `maxproc`, per-process
+# `wallclock`), read-only verified source/vendor (`noexec`), signed
+# toolchain layers under `ro_layer_root`, minimal base system dirs,
+# and a single `nosuid` writable mount at `<root_dir>/<build-id>/work`.
+# Never mounts `/atrium/sockets`, `/var/db/arca`, `/etc/atrium`,
+# `/usr/home`, or `tmpfs`.
+# ---------------------------------------------------------------
+[build_jails]
+name_prefix       = "system-fabrica-"
+root_dir          = "/var/db/atrium/fabrica"
+uid               = 65058
+gid               = 65058
+devfs_ruleset     = 22
+syscall_profile   = "develop"
+ro_layer_root     = "/var/lib/atrium/layers"
+ro_paths          = [
+    "/lib",
+    "/libexec",
+    "/usr/lib",
+    "/usr/bin",
+    "/bin",
+    "/usr/include",
+    "/usr/libdata",
+    "/usr/libexec",
+]
+exec_prefixes     = [
+    "/atrium/toolchains/",
+    "/usr/bin/",
+]
+allowed_env_keys  = [
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TZ",
+    "LC_ALL",
+    "LANG",
+    "SOURCE_DATE_EPOCH",
+    "CARGO_HOME",
+    "CARGO_TARGET_DIR",
+    "CARGO_INCREMENTAL",
+    "CARGO_NET_OFFLINE",
+    "CARGO_TERM_COLOR",
+    "RUSTFLAGS",
+    "RUSTC",
+    "CFLAGS",
+    "CXXFLAGS",
+    "LDFLAGS",
+    "ZERO_AR_DATE",
+    "CC",
+    "CXX",
+    "AR",
+    "RANLIB",
+    "PKG_CONFIG_PATH",
+]
+max_memoryuse_mb  = 65536
+max_pcpu          = 1600
+max_procs         = 256
+wallclock_secs    = 1800
+
+# ---------------------------------------------------------------
 # Environment variable allow-list for execve. Anything not
 # matching is dropped.
 # ---------------------------------------------------------------
@@ -605,6 +671,8 @@ allowed_system_uids = [
     65055,   # _fasti: Calendar store service
     65057,   # _fenestra: fenestrad's unprivileged side, in its own jail
              # ([fenestra_daemon])
+    65058,   # _fabrica: disposable air-gapped build jails ([build_jails];
+             # docs/spec/fabrica.md §4.2.1)
     65056,   # _imagedec: the system's image decoder, started per call by
              # portcullisd (SystemWorker) under the system worker rule
              # (image-decode-bundle.sh; app-composition.md C6)
@@ -676,6 +744,7 @@ allowed_system_gids = [
     65055,   # _fasti
     65056,   # _imagedec
     65057,   # _fenestra
+    65058,   # _fabrica
     # mirrors uid table
     65010,   # _frescod
     65011,   # _fresco-render

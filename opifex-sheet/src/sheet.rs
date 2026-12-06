@@ -53,6 +53,9 @@ pub struct Sheet {
     pub app: Described,
     /// Set when the sheet asks about adding a catalog, not an app.
     pub adding: Option<Adding>,
+    /// Sanitized, bounded summary of signed `[release.source]` provenance
+    /// (`docs/spec/opifex.md` §10.5), populated from `app.source_summary`.
+    pub source_summary: Option<String>,
     page: usize,
     pub focus: usize,
     pub notice: Option<&'static str>,
@@ -60,12 +63,40 @@ pub struct Sheet {
 
 impl Sheet {
     pub fn new(app: Described) -> Sheet {
+        let source_summary = app
+            .source_summary
+            .as_deref()
+            .and_then(opifex::proto::sanitize_source_summary);
         // Not now is the default: Enter alone never installs.
-        Sheet { app, adding: None, page: 0, focus: 1, notice: None }
+        Sheet { app, adding: None, source_summary, page: 0, focus: 1, notice: None }
     }
 
     pub fn catalog(a: Adding) -> Sheet {
-        Sheet { app: Described::default(), adding: Some(a), page: 0, focus: 1, notice: None }
+        Sheet { app: Described::default(), adding: Some(a), source_summary: None, page: 0, focus: 1, notice: None }
+    }
+
+    /// Override the displayed source provenance line, sanitizing and bounding it.
+    pub fn with_source_summary(mut self, summary: Option<&str>) -> Sheet {
+        self.source_summary = summary.and_then(opifex::proto::sanitize_source_summary);
+        self
+    }
+
+    /// The sanitized source provenance line shown for a release, if applicable.
+    pub fn source_line(&self) -> Option<String> {
+        if self.adding.is_some() || self.runtime_only() {
+            return None;
+        }
+        // Always re-sanitize on read so direct mutation of `source_summary`
+        // cannot inject control characters, ANSI escapes, or unbounded text.
+        let sanitized = self
+            .source_summary
+            .as_deref()
+            .and_then(opifex::proto::sanitize_source_summary);
+        if self.app.local {
+            sanitized
+        } else {
+            Some(sanitized.unwrap_or_else(|| opifex::proto::SOURCE_NOT_PUBLISHED.to_string()))
+        }
     }
 
     /// The window's title.
@@ -147,6 +178,9 @@ impl Sheet {
         } else {
             let key: String = a.publisher.chars().take(12).collect();
             v.push((format!("{} {} from the {} catalog, signed by key {key}", a.id, a.latest, a.catalog), Tone::Quiet));
+        }
+        if let Some(src) = self.source_line() {
+            v.push((src, Tone::Quiet));
         }
         if a.recovered {
             v.push(("Its publisher lost its key, and the catalog's owners replaced it. Check this update is one you expect.".into(), Tone::Marked));
@@ -360,5 +394,68 @@ mod tests {
         assert_eq!(c.focus, 1, "Not now has the focus");
         assert_eq!(f.title(), "Install Hello?");
         assert!(f.lines().iter().any(|(x, _)| x.starts_with("Fonts run nothing")));
+    }
+
+    #[test]
+    fn published_source_provenance_renders_sanitized_host_commit_and_kind() {
+        let summary = "Source: github.com/atrium-os/atrium@a1b2c3d4e5f6 (cargo)";
+        let app = Described {
+            source_summary: Some(summary.into()),
+            ..described(None)
+        };
+        let sheet = Sheet::new(app);
+        assert_eq!(sheet.source_line().as_deref(), Some(summary));
+        assert!(sheet.lines().contains(&(summary.into(), Tone::Quiet)));
+
+        // with_source_summary also updates and prefixes cleanly.
+        let updated = sheet.with_source_summary(Some("code.example.org/team/app@0123456789ab (meson)"));
+        let expected = "Source: code.example.org/team/app@0123456789ab (meson)";
+        assert_eq!(updated.source_line().as_deref(), Some(expected));
+        assert!(updated.lines().contains(&(expected.into(), Tone::Quiet)));
+    }
+
+    #[test]
+    fn missing_source_provenance_renders_not_published_for_catalog_releases() {
+        let sheet = Sheet::new(described(None));
+        assert_eq!(sheet.source_line().as_deref(), Some("Source: not published"));
+        assert!(sheet.lines().contains(&("Source: not published".into(), Tone::Quiet)));
+
+        // Add-catalog sheets and local side-loads do not emit "Source: not published".
+        let cat = Sheet::catalog(Adding {
+            name: "Example".into(),
+            url: "https://example.org/cat/".into(),
+            root_sha256: "ab".repeat(32),
+            warning: "warn".into(),
+        });
+        assert_eq!(cat.source_line(), None);
+        assert!(!cat.lines().iter().any(|(l, _)| l.starts_with("Source:")));
+
+        let local = Sheet::new(Described { local: true, ..described(None) });
+        assert_eq!(local.source_line(), None);
+        assert!(!local.lines().iter().any(|(l, _)| l.starts_with("Source:")));
+    }
+
+    #[test]
+    fn hostile_and_oversized_source_provenance_is_sanitized_and_bounded() {
+        let hostile = format!(
+            "Source: \x1b[31m\x1b]0;spoof\x07evil.example/repo\u{202E}exe\r\n\t\0/{}@1234567890ab (cmake)",
+            "a".repeat(300)
+        );
+        let mut sheet = Sheet::new(Described {
+            source_summary: Some(hostile.clone()),
+            ..described(None)
+        });
+        let line = sheet.source_line().expect("sanitized line");
+        assert!(line.starts_with("Source: evil.example/repoexe "));
+        assert!(line.len() <= opifex::proto::MAX_SOURCE_SUMMARY_LEN);
+        assert!(line.ends_with("..."));
+        assert!(line.bytes().all(|b| (0x20..=0x7e).contains(&b)));
+        assert!(!line.contains('\x1b') && !line.contains('\n') && !line.contains('\r') && !line.contains('\0'));
+        assert!(sheet.lines().contains(&(line.clone(), Tone::Quiet)));
+
+        // Direct field mutation with control-only bytes still fails closed to "Source: not published".
+        sheet.source_summary = Some("\x1b[31m\r\n\t\0\u{202E}   ".into());
+        assert_eq!(sheet.source_line().as_deref(), Some("Source: not published"));
+        assert!(sheet.lines().contains(&("Source: not published".into(), Tone::Quiet)));
     }
 }

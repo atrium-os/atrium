@@ -2,16 +2,18 @@
 //!
 //! Subcommands:
 //! - `fabrica check <recipe.toml> [--enforce-license] [--allow-file-url]`
-//! - `fabrica build <recipe.toml> (--source-dir <dir> | --source-archive <tar>)
-//!      [--vendor-dir <dir> | --vendor-archive <tar>] [--manifest-dir <dir>]
-//!      [--patch-dir <dir>] --out <dir> [--enforce-license] [--allow-file-url]`
-//! - `fabrica repro-check <recipe.toml> (--source-dir <dir> | --source-archive <tar>)
-//!      [--vendor-dir <dir> | --vendor-archive <tar>] [--manifest-dir <dir>]
-//!      [--patch-dir <dir>] [--enforce-license] [--allow-file-url]`
+//! - `fabrica build <recipe.toml> [--source-dir <dir> | --source-archive <tar>]
+//!      [--vendor-dir <dir> | --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>]
+//!      [--manifest-dir <dir>] [--patch-dir <dir>] --out <dir>
+//!      [--enforce-license] [--allow-file-url] [--keep-work] [--jail] [--jaild-socket <path>]`
+//! - `fabrica repro-check <recipe.toml> [--source-dir <dir> | --source-archive <tar>]
+//!      [--vendor-dir <dir> | --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>]
+//!      [--manifest-dir <dir>] [--patch-dir <dir>] [--enforce-license] [--allow-file-url]`
 //! - `fabrica provenance <recipe.toml> [--out <file>] [--enforce-license]`
-//! - `fabrica rebuild-release <release.toml> --source-dir <dir>
-//!      [--vendor-dir <dir> | --vendor-archive <tar>] [--expected-index <file>]
-//!      --out <dir> [--dev-tag <tag>] [--enforce-license]`
+//! - `fabrica rebuild-release <release.toml> [--source-dir <dir>]
+//!      [--vendor-dir <dir> | --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>]
+//!      [--expected-index <file>] --out <dir> [--dev-tag <tag>]
+//!      [--enforce-license] [--keep-work] [--jail] [--jaild-socket <path>]`
 //! - `fabrica jail-plan <recipe.toml> [--run-id <id>] [--root <path>] [--src <path>]
 //!      [--vendor <path>] [--work <path>] [--toolchains <path>] [--fstab <path>]
 //!      [--user <name>] [--allow-file-url]`
@@ -20,8 +22,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use fabrica::audit::AuditOpts;
-use fabrica::build::{self, FreeBsdJailOpts, FreeBsdJailPlan};
-use fabrica::fetch::{self, FetchLimits, SourceInput, StageOpts, VendorInput};
+use fabrica::build::{self, FreeBsdJailOpts, FreeBsdJailPlan, HostIsolated, SandboxBackend};
+use fabrica::fetch::{self, FetchLimits, OpifexFetchConfig, SourceInput, StageOpts, VendorInput};
+use fabrica::jail_runner::{self, FreeBsdJailRunner};
 use fabrica::rebuild::{self, RebuildReleaseOpts, RebuildReleaseOutcome};
 use fabrica::recipe::{Recipe, ValidateOpts};
 
@@ -39,10 +42,10 @@ fn main() -> ExitCode {
 fn usage() -> &'static str {
     "usage:\n\
      \tfabrica check <recipe.toml> [--enforce-license] [--allow-file-url]\n\
-     \tfabrica build <recipe.toml> (--source-dir <dir> | --source-archive <tar>) [--vendor-dir <dir> | --vendor-archive <tar>] [--manifest-dir <dir>] [--patch-dir <dir>] --out <dir> [--enforce-license] [--allow-file-url]\n\
-     \tfabrica repro-check <recipe.toml> (--source-dir <dir> | --source-archive <tar>) [--vendor-dir <dir> | --vendor-archive <tar>] [--manifest-dir <dir>] [--patch-dir <dir>] [--enforce-license] [--allow-file-url]\n\
+     \tfabrica build <recipe.toml> [--source-dir <dir> | --source-archive <tar>] [--vendor-dir <dir> | --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>] [--manifest-dir <dir>] [--patch-dir <dir>] --out <dir> [--enforce-license] [--allow-file-url] [--keep-work] [--jail] [--jaild-socket <path>]\n\
+     \tfabrica repro-check <recipe.toml> [--source-dir <dir> | --source-archive <tar>] [--vendor-dir <dir> | --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>] [--manifest-dir <dir>] [--patch-dir <dir>] [--enforce-license] [--allow-file-url]\n\
      \tfabrica provenance <recipe.toml> [--out <file>] [--enforce-license]\n\
-     \tfabrica rebuild-release <release.toml> --source-dir <dir> [--vendor-dir <dir> | --vendor-archive <tar>] [--expected-index <file>] --out <dir> [--dev-tag <tag>] [--enforce-license]\n\
+     \tfabrica rebuild-release <release.toml> [--source-dir <dir>] [--vendor-dir <dir> | --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>] [--expected-index <file>] --out <dir> [--dev-tag <tag>] [--enforce-license] [--keep-work] [--jail] [--jaild-socket <path>]\n\
      \tfabrica jail-plan <recipe.toml> [--run-id <id>] [--root <path>] [--src <path>] [--vendor <path>] [--work <path>] [--toolchains <path>] [--fstab <path>] [--user <name>] [--allow-file-url]"
 }
 
@@ -68,9 +71,22 @@ fn run(args: &[String]) -> Result<(), String> {
 
 fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
     *i += 1;
-    args.get(*i)
+    let val = args
+        .get(*i)
         .map(String::as_str)
-        .ok_or_else(|| format!("{flag} requires a value"))
+        .ok_or_else(|| format!("{flag} requires a value"))?;
+    if val.is_empty() || val.contains('\0') {
+        return Err(format!("{flag} value must be non-empty without NUL"));
+    }
+    Ok(val)
+}
+
+fn set_unique_path(slot: &mut Option<PathBuf>, val: &str, flag: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("duplicate flag {flag}"));
+    }
+    *slot = Some(PathBuf::from(val));
+    Ok(())
 }
 
 fn cmd_check(args: &[String]) -> Result<(), String> {
@@ -120,11 +136,16 @@ struct CommonBuildFlags {
     source_archive: Option<PathBuf>,
     vendor_dir: Option<PathBuf>,
     vendor_archive: Option<PathBuf>,
+    fetch_cmd: Option<PathBuf>,
+    fetch_dir: Option<PathBuf>,
     manifest_dir: Option<PathBuf>,
     patch_dir: Option<PathBuf>,
     out_dir: Option<PathBuf>,
     enforce_license: bool,
     allow_file_url: bool,
+    keep_work: bool,
+    use_jail: bool,
+    jaild_socket: Option<PathBuf>,
 }
 
 fn parse_build_flags(args: &[String], require_out: bool) -> Result<CommonBuildFlags, String> {
@@ -133,30 +154,64 @@ fn parse_build_flags(args: &[String], require_out: bool) -> Result<CommonBuildFl
     let mut source_archive: Option<PathBuf> = None;
     let mut vendor_dir: Option<PathBuf> = None;
     let mut vendor_archive: Option<PathBuf> = None;
+    let mut fetch_cmd: Option<PathBuf> = None;
+    let mut fetch_dir: Option<PathBuf> = None;
     let mut manifest_dir: Option<PathBuf> = None;
     let mut patch_dir: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut enforce_license = false;
     let mut allow_file_url = false;
+    let mut keep_work = false;
+    let mut use_jail = false;
+    let mut jaild_socket: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--source-dir" => source_dir = Some(PathBuf::from(next_val(args, &mut i, "--source-dir")?)),
-            "--source-archive" => {
-                source_archive = Some(PathBuf::from(next_val(args, &mut i, "--source-archive")?))
+            "--source-dir" => {
+                let v = next_val(args, &mut i, "--source-dir")?;
+                set_unique_path(&mut source_dir, v, "--source-dir")?;
             }
-            "--vendor-dir" => vendor_dir = Some(PathBuf::from(next_val(args, &mut i, "--vendor-dir")?)),
+            "--source-archive" => {
+                let v = next_val(args, &mut i, "--source-archive")?;
+                set_unique_path(&mut source_archive, v, "--source-archive")?;
+            }
+            "--vendor-dir" => {
+                let v = next_val(args, &mut i, "--vendor-dir")?;
+                set_unique_path(&mut vendor_dir, v, "--vendor-dir")?;
+            }
             "--vendor-archive" => {
-                vendor_archive = Some(PathBuf::from(next_val(args, &mut i, "--vendor-archive")?))
+                let v = next_val(args, &mut i, "--vendor-archive")?;
+                set_unique_path(&mut vendor_archive, v, "--vendor-archive")?;
+            }
+            "--fetch-cmd" => {
+                let v = next_val(args, &mut i, "--fetch-cmd")?;
+                set_unique_path(&mut fetch_cmd, v, "--fetch-cmd")?;
+            }
+            "--fetch-dir" => {
+                let v = next_val(args, &mut i, "--fetch-dir")?;
+                set_unique_path(&mut fetch_dir, v, "--fetch-dir")?;
             }
             "--manifest-dir" => {
-                manifest_dir = Some(PathBuf::from(next_val(args, &mut i, "--manifest-dir")?))
+                let v = next_val(args, &mut i, "--manifest-dir")?;
+                set_unique_path(&mut manifest_dir, v, "--manifest-dir")?;
             }
-            "--patch-dir" => patch_dir = Some(PathBuf::from(next_val(args, &mut i, "--patch-dir")?)),
-            "--out" => out_dir = Some(PathBuf::from(next_val(args, &mut i, "--out")?)),
+            "--patch-dir" => {
+                let v = next_val(args, &mut i, "--patch-dir")?;
+                set_unique_path(&mut patch_dir, v, "--patch-dir")?;
+            }
+            "--out" => {
+                let v = next_val(args, &mut i, "--out")?;
+                set_unique_path(&mut out_dir, v, "--out")?;
+            }
             "--enforce-license" => enforce_license = true,
             "--allow-file-url" => allow_file_url = true,
+            "--keep-work" => keep_work = true,
+            "--jail" => use_jail = true,
+            "--jaild-socket" => {
+                let v = next_val(args, &mut i, "--jaild-socket")?;
+                set_unique_path(&mut jaild_socket, v, "--jaild-socket")?;
+            }
             arg if arg.starts_with('-') => return Err(format!("unknown option {arg:?}")),
             path => {
                 if recipe_path.is_some() {
@@ -169,17 +224,34 @@ fn parse_build_flags(args: &[String], require_out: bool) -> Result<CommonBuildFl
     }
 
     let recipe_path = recipe_path.ok_or_else(|| "missing <recipe.toml>".to_string())?;
-    if source_dir.is_some() == source_archive.is_some() {
-        return Err("specify exactly one of --source-dir or --source-archive".into());
+    if source_dir.is_some() && source_archive.is_some() {
+        return Err("specify at most one of --source-dir or --source-archive".into());
+    }
+    let has_fetch = fetch_cmd.is_some() || fetch_dir.is_some();
+    if source_dir.is_none() && source_archive.is_none() && !has_fetch {
+        return Err(
+            "specify --source-dir <dir>, --source-archive <tar>, or --fetch-cmd/--fetch-dir".into(),
+        );
     }
     if vendor_dir.is_some() && vendor_archive.is_some() {
         return Err("specify at most one of --vendor-dir or --vendor-archive".into());
     }
+    if jaild_socket.is_some() && !use_jail {
+        return Err("--jaild-socket requires --jail".into());
+    }
     if require_out && out_dir.is_none() {
         return Err("build requires --out <dir>".into());
     }
-    if !require_out && out_dir.is_some() {
-        return Err("repro-check does not take --out".into());
+    if !require_out {
+        if out_dir.is_some() {
+            return Err("repro-check does not take --out".into());
+        }
+        if keep_work {
+            return Err("repro-check does not take --keep-work".into());
+        }
+        if use_jail {
+            return Err("repro-check does not take --jail".into());
+        }
     }
 
     Ok(CommonBuildFlags {
@@ -188,24 +260,56 @@ fn parse_build_flags(args: &[String], require_out: bool) -> Result<CommonBuildFl
         source_archive,
         vendor_dir,
         vendor_archive,
+        fetch_cmd,
+        fetch_dir,
         manifest_dir,
         patch_dir,
         out_dir,
         enforce_license,
         allow_file_url,
+        keep_work,
+        use_jail,
+        jaild_socket,
     })
 }
 
-fn make_stage_opts(flags: &CommonBuildFlags) -> Result<StageOpts<'_>, String> {
-    let source = match (&flags.source_dir, &flags.source_archive) {
-        (Some(d), None) => SourceInput::Dir(d.as_path()),
-        (None, Some(a)) => SourceInput::Archive(a.as_path()),
+fn build_fetch_config(
+    fetch_cmd: &Option<PathBuf>,
+    fetch_dir: &Option<PathBuf>,
+    allow_local_file_url: bool,
+) -> Result<Option<OpifexFetchConfig>, String> {
+    if fetch_cmd.is_none() && fetch_dir.is_none() {
+        return Ok(None);
+    }
+    if let Some(cmd) = fetch_cmd {
+        let _ = fetch::validate_exec_binary(cmd, "opifex-fetch")?;
+    }
+    if let Some(dir) = fetch_dir {
+        let _ = fetch::validate_fetch_dir(dir)?;
+    }
+    Ok(Some(OpifexFetchConfig {
+        fetch_cmd: fetch_cmd.clone(),
+        fetch_dir: fetch_dir.clone(),
+        allow_local_file_url,
+        ..OpifexFetchConfig::default()
+    }))
+}
+
+fn make_stage_opts<'a>(
+    flags: &'a CommonBuildFlags,
+    fetch_cfg: Option<&'a OpifexFetchConfig>,
+) -> Result<StageOpts<'a>, String> {
+    let source = match (&flags.source_dir, &flags.source_archive, fetch_cfg) {
+        (Some(d), None, _) => SourceInput::Dir(d.as_path()),
+        (None, Some(a), _) => SourceInput::Archive(a.as_path()),
+        (None, None, Some(cfg)) => SourceInput::Fetch(cfg),
         _ => return Err("invalid source input combination".into()),
     };
-    let vendor = match (&flags.vendor_dir, &flags.vendor_archive) {
-        (Some(d), None) => VendorInput::Dir(d.as_path()),
-        (None, Some(a)) => VendorInput::Archive(a.as_path()),
-        (None, None) => VendorInput::None,
+    let vendor = match (&flags.vendor_dir, &flags.vendor_archive, fetch_cfg) {
+        (Some(d), None, _) => VendorInput::Dir(d.as_path()),
+        (None, Some(a), _) => VendorInput::Archive(a.as_path()),
+        (None, None, Some(cfg)) => VendorInput::Fetch(cfg),
+        (None, None, None) => VendorInput::None,
         _ => return Err("invalid vendor input combination".into()),
     };
     Ok(StageOpts {
@@ -240,6 +344,25 @@ fn ensure_out_dir_empty(out: &Path) -> Result<(), String> {
     }
 }
 
+fn make_jail_runner(
+    use_jail: bool,
+    jaild_socket: Option<&Path>,
+    keep_work: bool,
+) -> Result<Option<FreeBsdJailRunner>, String> {
+    if !use_jail {
+        return Ok(None);
+    }
+    let sock = jaild_socket
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(jail_runner::DEFAULT_JAILD_SOCKET));
+    let validated = jail_runner::validate_jaild_socket_path(&sock)?;
+    Ok(Some(FreeBsdJailRunner {
+        socket_path: validated,
+        keep_work,
+        ..FreeBsdJailRunner::default()
+    }))
+}
+
 fn cmd_build(args: &[String]) -> Result<(), String> {
     let flags = parse_build_flags(args, true)?;
     let recipe = Recipe::from_file(
@@ -249,19 +372,40 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             enforce_permissive_license: flags.enforce_license,
         },
     )?;
+    let fetch_cfg = build_fetch_config(&flags.fetch_cmd, &flags.fetch_dir, flags.allow_file_url)?;
+    let jail_runner = make_jail_runner(
+        flags.use_jail,
+        flags.jaild_socket.as_deref(),
+        flags.keep_work,
+    )?;
     let out_dir = flags
         .out_dir
         .as_deref()
         .ok_or_else(|| "missing --out".to_string())?;
     ensure_out_dir_empty(out_dir)?;
 
-    let stage_opts = make_stage_opts(&flags)?;
+    let stage_opts = make_stage_opts(&flags, fetch_cfg.as_ref())?;
     let audit_opts = AuditOpts {
         enforce_permissive_license: flags.enforce_license,
         max_output_bytes: recipe.limits.max_output_bytes,
         allow_in_tree_symlinks: false,
     };
-    let result = build::build_from_recipe(&recipe, stage_opts, out_dir, audit_opts)?;
+    let host_backend = HostIsolated;
+    let backend: &dyn SandboxBackend = match &jail_runner {
+        Some(jr) => jr,
+        None => &host_backend,
+    };
+    let result = build::build_from_recipe_with_backend(
+        &recipe,
+        stage_opts,
+        backend,
+        out_dir,
+        audit_opts,
+        flags.keep_work,
+    )?;
+    if let Some(kept) = &result.kept_work_dir {
+        eprintln!("fabrica: kept build work directory at {}", kept.display());
+    }
     println!("{}", result.audit.package.line());
     Ok(())
 }
@@ -275,7 +419,8 @@ fn cmd_repro_check(args: &[String]) -> Result<(), String> {
             enforce_permissive_license: flags.enforce_license,
         },
     )?;
-    let stage_opts = make_stage_opts(&flags)?;
+    let fetch_cfg = build_fetch_config(&flags.fetch_cmd, &flags.fetch_dir, flags.allow_file_url)?;
+    let stage_opts = make_stage_opts(&flags, fetch_cfg.as_ref())?;
     let audit_opts = AuditOpts {
         enforce_permissive_license: flags.enforce_license,
         max_output_bytes: recipe.limits.max_output_bytes,
@@ -346,7 +491,10 @@ fn cmd_provenance(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--out" => out_path = Some(PathBuf::from(next_val(args, &mut i, "--out")?)),
+            "--out" => {
+                let v = next_val(args, &mut i, "--out")?;
+                set_unique_path(&mut out_path, v, "--out")?;
+            }
             "--enforce-license" => enforce_license = true,
             arg if arg.starts_with('-') => return Err(format!("unknown option {arg:?}")),
             path => {
@@ -385,29 +533,60 @@ fn cmd_rebuild_release(args: &[String]) -> Result<(), String> {
     let mut source_dir: Option<PathBuf> = None;
     let mut vendor_dir: Option<PathBuf> = None;
     let mut vendor_archive: Option<PathBuf> = None;
+    let mut fetch_cmd: Option<PathBuf> = None;
+    let mut fetch_dir: Option<PathBuf> = None;
     let mut expected_index: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
-    let mut dev_tag = String::from("local");
+    let mut dev_tag: Option<String> = None;
     let mut enforce_license = false;
+    let mut keep_work = false;
+    let mut use_jail = false;
+    let mut jaild_socket: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--source-dir" => {
-                source_dir = Some(PathBuf::from(next_val(args, &mut i, "--source-dir")?))
+                let v = next_val(args, &mut i, "--source-dir")?;
+                set_unique_path(&mut source_dir, v, "--source-dir")?;
             }
             "--vendor-dir" => {
-                vendor_dir = Some(PathBuf::from(next_val(args, &mut i, "--vendor-dir")?))
+                let v = next_val(args, &mut i, "--vendor-dir")?;
+                set_unique_path(&mut vendor_dir, v, "--vendor-dir")?;
             }
             "--vendor-archive" => {
-                vendor_archive = Some(PathBuf::from(next_val(args, &mut i, "--vendor-archive")?))
+                let v = next_val(args, &mut i, "--vendor-archive")?;
+                set_unique_path(&mut vendor_archive, v, "--vendor-archive")?;
+            }
+            "--fetch-cmd" => {
+                let v = next_val(args, &mut i, "--fetch-cmd")?;
+                set_unique_path(&mut fetch_cmd, v, "--fetch-cmd")?;
+            }
+            "--fetch-dir" => {
+                let v = next_val(args, &mut i, "--fetch-dir")?;
+                set_unique_path(&mut fetch_dir, v, "--fetch-dir")?;
             }
             "--expected-index" => {
-                expected_index = Some(PathBuf::from(next_val(args, &mut i, "--expected-index")?))
+                let v = next_val(args, &mut i, "--expected-index")?;
+                set_unique_path(&mut expected_index, v, "--expected-index")?;
             }
-            "--out" => out_dir = Some(PathBuf::from(next_val(args, &mut i, "--out")?)),
-            "--dev-tag" => dev_tag = next_val(args, &mut i, "--dev-tag")?.into(),
+            "--out" => {
+                let v = next_val(args, &mut i, "--out")?;
+                set_unique_path(&mut out_dir, v, "--out")?;
+            }
+            "--dev-tag" => {
+                if dev_tag.is_some() {
+                    return Err("duplicate flag --dev-tag".into());
+                }
+                dev_tag = Some(next_val(args, &mut i, "--dev-tag")?.into());
+            }
             "--enforce-license" => enforce_license = true,
+            "--keep-work" => keep_work = true,
+            "--jail" => use_jail = true,
+            "--jaild-socket" => {
+                let v = next_val(args, &mut i, "--jaild-socket")?;
+                set_unique_path(&mut jaild_socket, v, "--jaild-socket")?;
+            }
             arg if arg.starts_with('-') => return Err(format!("unknown option {arg:?}")),
             path => {
                 if release_path.is_some() {
@@ -421,32 +600,51 @@ fn cmd_rebuild_release(args: &[String]) -> Result<(), String> {
 
     let release_path =
         release_path.ok_or_else(|| "rebuild-release requires <release.toml>".to_string())?;
-    let source_dir =
-        source_dir.ok_or_else(|| "rebuild-release requires --source-dir <dir>".to_string())?;
+    let has_fetch = fetch_cmd.is_some() || fetch_dir.is_some();
+    if source_dir.is_none() && !has_fetch {
+        return Err(
+            "rebuild-release requires --source-dir <dir> or --fetch-cmd/--fetch-dir".into(),
+        );
+    }
     let out_dir = out_dir.ok_or_else(|| "rebuild-release requires --out <dir>".to_string())?;
     if vendor_dir.is_some() && vendor_archive.is_some() {
         return Err("specify at most one of --vendor-dir or --vendor-archive".into());
     }
+    if jaild_socket.is_some() && !use_jail {
+        return Err("--jaild-socket requires --jail".into());
+    }
 
-    // Validate release.toml, provenance, signature, and dev_tag BEFORE creating
-    // `--out`, so rejected inputs never leave an empty output directory behind.
+    let dev_tag = dev_tag.unwrap_or_else(|| "local".into());
+
+    // Validate release.toml, provenance, signature, dev_tag, fetch-cmd, and
+    // jaild-socket BEFORE creating `--out`, so rejected inputs leave zero state.
     let release = rebuild::load_release_file(&release_path)?;
     rebuild::preflight_release(&release, &dev_tag)?;
+    let fetch_cfg = build_fetch_config(&fetch_cmd, &fetch_dir, false)?;
+    let jail_runner = make_jail_runner(use_jail, jaild_socket.as_deref(), keep_work)?;
     ensure_out_dir_empty(&out_dir)?;
 
-    let vendor = match (&vendor_dir, &vendor_archive) {
-        (Some(d), None) => VendorInput::Dir(d.as_path()),
-        (None, Some(a)) => VendorInput::Archive(a.as_path()),
-        (None, None) => VendorInput::None,
+    let source = match (&source_dir, fetch_cfg.as_ref()) {
+        (Some(d), _) => SourceInput::Dir(d.as_path()),
+        (None, Some(cfg)) => SourceInput::Fetch(cfg),
+        (None, None) => return Err("missing source input".into()),
+    };
+    let vendor = match (&vendor_dir, &vendor_archive, fetch_cfg.as_ref()) {
+        (Some(d), None, _) => VendorInput::Dir(d.as_path()),
+        (None, Some(a), _) => VendorInput::Archive(a.as_path()),
+        (None, None, Some(cfg)) => VendorInput::Fetch(cfg),
+        (None, None, None) => VendorInput::None,
         _ => return Err("invalid vendor input combination".into()),
     };
 
     let opts = RebuildReleaseOpts {
-        source_dir: &source_dir,
+        source,
         vendor,
         expected_index_path: expected_index.as_deref(),
         dev_tag: &dev_tag,
         enforce_permissive_license: enforce_license,
+        backend: jail_runner.as_ref().map(|jr| jr as &dyn SandboxBackend),
+        keep_work,
     };
 
     match rebuild::rebuild_release(&release, opts, &out_dir)? {
@@ -492,4 +690,3 @@ fn cmd_rebuild_release(args: &[String]) -> Result<(), String> {
         }
     }
 }
-

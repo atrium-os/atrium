@@ -686,6 +686,7 @@ dependencies = [
 name = "fabrica"
 version = "0.1.0"
 dependencies = [
+ "atrium-fdpass",
  "base64",
  "flate2",
  "libc",
@@ -695,6 +696,7 @@ dependencies = [
  "portcullis-toml",
  "portcullis-trust",
  "serde",
+ "serde_json",
  "sha2",
  "tempfile",
  "toml",

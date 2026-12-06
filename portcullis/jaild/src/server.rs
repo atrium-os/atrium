@@ -59,41 +59,9 @@ pub fn serve(
            {} runtime mount(s)",
         state.jails.len(), state.runtime_mounts.len());
 
-    /* Reconcile runtime_mounts: any mount whose owning jail is no
-     * longer in state.jails is an orphan from a pre-crash session
-     * — unmount it from the host namespace and drop the record.
-     * Spec: docs/spec/storage.md §6.2 ("Cleanup ... jaild crashes
-     * → on restart, jaild reconciles ... unmounts orphans whose
-     * owning jail is gone"). */
-    if !dry_run {
-        let known_jails: std::collections::HashSet<String> =
-            state.jails.iter().map(|j| j.name.clone()).collect();
-        let orphans: Vec<crate::state::RuntimeMount> = state.runtime_mounts.iter()
-            .filter(|m| !known_jails.contains(&m.jail_name))
-            .cloned()
-            .collect();
-        for m in &orphans {
-            info!("jaild: reconcile orphan runtime mount jail={} dest={} (host {})",
-                m.jail_name, m.dest, m.host_dest);
-            // Best-effort unmount; EINVAL = already gone, fine.
-            if let Err(e) = ffi::unmount_at(&m.host_dest, 0) {
-                if e.raw_os_error() != Some(libc::EINVAL) {
-                    warn!("jaild: orphan unmount {}: {e}", m.host_dest);
-                }
-            }
-        }
-        if !orphans.is_empty() {
-            state.runtime_mounts.retain(|m| known_jails.contains(&m.jail_name));
-            if let Err(e) = state.save(state_path) {
-                warn!("jaild: state save after reconcile: {e}");
-            }
-            info!("jaild: reconcile dropped {} orphan runtime mount(s)", orphans.len());
-        }
-    }
-
-    /* Routed networks whose jail no longer exists (jaild restarted after the
-     * jail died, or the host rebooted): destroy the pair if it is still there
-     * and free the slot, so /30s do not leak across restarts. */
+    /* Startup crash recovery: drop vanished routed networks and vanished jail
+     * records FIRST, then unmount any orphan runtime/build mounts (in reverse
+     * mount order) whose owning jail is no longer live. */
     if !dry_run {
         let before = state.routed_nets.len();
         let gone: Vec<crate::state::RoutedNet> = state.routed_nets.iter()
@@ -109,20 +77,58 @@ pub fn serve(
             if let Err(e) = state.save(state_path) { warn!("jaild: state save after net reconcile: {e}"); }
         }
 
-        /* ★ And the JAIL records of jails that no longer exist. The net
-         * reconcile above freed the /30 of a vanished routed jail but left its
-         * record, so every jail a stopped caller never RemoveJail'd stayed in
-         * the state file forever (measured: three one-shot fetcher jails whose
-         * portcullisd was stopped mid-teardown). Matched by name AND jid — a
-         * name alone could be a new jail that reuses it. */
+        /* ★ And the JAIL records of jails that no longer exist. For persistent
+         * jails (jid > 0) match by name AND jid; for exec'd jails (sentinel
+         * jid 0) check whether a jail by that name is still running. */
         let before = state.jails.len();
         state.jails.retain(|j| {
-            let live = ffi::jail_id_by_name(&j.name).is_some_and(|jid| jid == j.jid);
-            if !live { info!("jaild: reconcile dropped record of vanished jail {} (jid {})", j.name, j.jid) }
+            let live = if j.jid > 0 {
+                ffi::jail_id_by_name(&j.name).is_some_and(|jid| jid == j.jid)
+            } else {
+                ffi::jail_id_by_name(&j.name).is_some()
+            };
+            if !live {
+                info!("jaild: reconcile dropped record of vanished jail {} (jid {})", j.name, j.jid);
+                let _ = ffi::remove_jail_rctl(&j.name);
+                if policy.build_jails.as_ref().is_some_and(|b| j.name.starts_with(&b.name_prefix))
+                    && !j.path.is_empty() && j.path != "/"
+                {
+                    let devdir = format!("{}/dev", j.path.trim_end_matches('/'));
+                    let _ = unmount_with_retry(&devdir, "orphan devfs");
+                }
+            }
             live
         });
         if state.jails.len() != before {
             if let Err(e) = state.save(state_path) { warn!("jaild: state save after jail reconcile: {e}"); }
+        }
+
+        /* Reconcile runtime_mounts: any mount whose owning jail is no longer
+         * in state.jails is an orphan from a pre-crash session — unmount it
+         * in reverse order and drop the record once unmounted.
+         * Spec: docs/spec/storage.md §6.2. */
+        let known_jails: std::collections::HashSet<String> =
+            state.jails.iter().map(|j| j.name.clone()).collect();
+        let orphans: Vec<crate::state::RuntimeMount> = state.runtime_mounts.iter()
+            .filter(|m| !known_jails.contains(&m.jail_name))
+            .cloned()
+            .collect();
+        let mut unmounted = std::collections::HashSet::new();
+        for m in orphans.iter().rev() {
+            info!("jaild: reconcile orphan runtime mount jail={} dest={} (host {})",
+                m.jail_name, m.dest, m.host_dest);
+            if unmount_with_retry(&m.host_dest, "orphan").is_ok() {
+                unmounted.insert((m.jail_name.clone(), m.host_dest.clone()));
+            }
+        }
+        if !unmounted.is_empty() {
+            let before = state.runtime_mounts.len();
+            state.runtime_mounts.retain(|m| !unmounted.contains(&(m.jail_name.clone(), m.host_dest.clone())));
+            let dropped = before - state.runtime_mounts.len();
+            if let Err(e) = state.save(state_path) {
+                warn!("jaild: state save after reconcile: {e}");
+            }
+            info!("jaild: reconcile dropped {dropped} orphan runtime mount(s)");
         }
     }
 
@@ -228,7 +234,7 @@ fn dispatch(
             }, Vec::new());
         };
         let Request::ExecInJail(r) = &req else { unreachable!("matched above") };
-        return exec_in_jail_response(handle_exec_in_jail(r, Some(std), dry_run, state));
+        return exec_in_jail_response(handle_exec_in_jail(r, Some(std), policy, dry_run, state));
     }
     /* ★ And a FUSE server's control socket (FuseServe::control, device-
      * assignment.md §4.8): exactly one descriptor, and it must be a socket,
@@ -293,13 +299,15 @@ fn dispatch(
     let stdio: Option<CallerFds> = if wants_stdio {
         /* ★ Past the three, a one-shot's caller may pass a few more (a
          * worker's codec or CDM sockets), placed at 3, 4, ... in the jail.
-         * Not with a FUSE server, whose own descriptors sit there. */
+         * Not with a FUSE server, whose own descriptors sit there, and never
+         * for an air-gapped build jail. */
         let has_fuse = matches!(&req, Request::CreateJail(r) if r.fuse.is_some());
-        if fds.len() < 3 || fds.len() > 3 + protocol::MAX_EXTRA_FDS || (has_fuse && fds.len() > 3) {
+        let is_build_claim = matches!(&req, Request::CreateJail(r) if validator::claims_build_jail(r, policy));
+        if fds.len() < 3 || fds.len() > 3 + protocol::MAX_EXTRA_FDS || ((has_fuse || is_build_claim) && fds.len() > 3) {
             return (Response::PolicyDenied {
                 rule:   "exec.stdio.fd_count".into(),
                 detail: format!("exec.stdio needs 3 descriptors (stdin, stdout, stderr), and up to {} \
-                                 more without fuse, on the request; got {}", protocol::MAX_EXTRA_FDS, fds.len()),
+                                 more without fuse or build_jails, on the request; got {}", protocol::MAX_EXTRA_FDS, fds.len()),
             }, Vec::new());
         }
         let extra = fds.split_off(3);
@@ -337,7 +345,7 @@ fn dispatch(
             }
         }
 
-        Request::ExecInJail(req) => exec_in_jail_response(handle_exec_in_jail(&req, None, dry_run, state)),
+        Request::ExecInJail(req) => exec_in_jail_response(handle_exec_in_jail(&req, None, policy, dry_run, state)),
 
         Request::JailInfo { name } => handle_jail_info(&name, state),
 
@@ -355,7 +363,7 @@ fn dispatch(
         }
 
         Request::DetachMount(req) => {
-            (handle_detach_mount(req, dry_run, state, state_path), Vec::new())
+            (handle_detach_mount(req, policy, dry_run, state, state_path), Vec::new())
         }
 
         Request::Reap(req) => (handle_reap(req, policy, dry_run, state), Vec::new()),
@@ -498,6 +506,12 @@ fn handle_set_rctl(
             detail: format!("no jail named {:?} in jaild state", req.jail_name),
         },
     };
+    if policy.build_jails.as_ref().is_some_and(|b| jail.name.starts_with(&b.name_prefix)) {
+        return Response::PolicyDenied {
+            rule:   "rctl.build_jail".into(),
+            detail: format!("jail {:?} is a disposable build jail; runtime SetRctl is forbidden", req.jail_name),
+        };
+    }
     if dry_run {
         info!("[dry-run] set rctl jail {} memoryuse={}M pcpu={:?}", jail.name, req.memoryuse_mb, req.pcpu);
         return Response::Ok;
@@ -549,6 +563,12 @@ fn handle_attach_mount(
             rule:   "attach.no_jail_path".into(),
             detail: format!("jail {:?} has no recorded path (V1 state file?); \
                              recreate the jail to enable AttachMount", req.jail_name),
+        };
+    }
+    if policy.build_jails.as_ref().is_some_and(|b| jail.name.starts_with(&b.name_prefix)) {
+        return Response::PolicyDenied {
+            rule:   "attach.build_jail".into(),
+            detail: format!("jail {:?} is a disposable build jail; runtime mounts are forbidden", req.jail_name),
         };
     }
 
@@ -660,10 +680,17 @@ fn handle_attach_mount(
 /// (or whose unmount returns EINVAL = not-mounted) folds to Ok.
 fn handle_detach_mount(
     req:        DetachMountRequest,
+    policy:     &Policy,
     dry_run:    bool,
     state:      &mut PersistentState,
     state_path: &Path,
 ) -> Response {
+    if policy.build_jails.as_ref().is_some_and(|b| req.jail_name.starts_with(&b.name_prefix)) {
+        return Response::PolicyDenied {
+            rule:   "detach.build_jail".into(),
+            detail: format!("jail {:?} is a disposable build jail; runtime DetachMount is forbidden", req.jail_name),
+        };
+    }
     let host_dest = match state.remove_runtime_mount(&req.jail_name, &req.dest) {
         Some(p) => p,
         None    => {
@@ -764,14 +791,16 @@ fn handle_remove(
     let fuse_mount = record_idx.and_then(|i| state.jails[i].fuse_mount.clone());
     let jail_path = record_idx.map(|i| state.jails[i].path.clone());
 
-    /* Resolve the jid for the actual jail_remove syscall. If we
-     * have a name but no jid, use the state record's jid (which
-     * is sentinel 0 for exec'd jails — those aren't in the
-     * kernel anymore, so jail_remove(0) returns ENOENT which is
-     * folded to Ok). */
+    /* Resolve the jid for the actual jail_remove syscall. Exec'd jails are
+     * recorded with sentinel jid 0 in state, so if one is still running
+     * (e.g. a timed-out build jail being torn down) look up its live jid by
+     * name so jail_remove kills it atomically; if it already exited,
+     * jail_id_by_name returns None and RemoveJail stays idempotent. */
     let kernel_jid = match (jid, record_idx) {
         (Some(j), _) => Some(j),
-        (None, Some(i)) => Some(state.jails[i].jid).filter(|&j| j > 0),
+        (None, Some(i)) => Some(state.jails[i].jid)
+            .filter(|&j| j > 0)
+            .or_else(|| ffi::jail_id_by_name(&state.jails[i].name)),
         _ => None,
     };
 
@@ -791,23 +820,7 @@ fn handle_remove(
     if let Some(p) = jail_path.as_deref() {
         if p != "/" && !p.is_empty() {
             let devdir = format!("{}/dev", p.trim_end_matches('/'));
-            // A jail that was just removed can hold its devfs for a moment
-            // while its last processes exit: a few short tries (jaild serves
-            // one request at a time, so never long), then say so.
-            let mut tries = 0;
-            loop {
-                match ffi::unmount_at(&devdir, 0) {
-                    Err(e) if e.raw_os_error() == Some(libc::EBUSY) && tries < 10 => {
-                        tries += 1;
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                    }
-                    Err(e) if e.raw_os_error() != Some(libc::EINVAL) => {
-                        warn!("jaild: RemoveJail devfs unmount {devdir} (after {tries} tries): {e}");
-                        break;
-                    }
-                    _ => break,
-                }
-            }
+            let _ = unmount_with_retry(&devdir, "RemoveJail devfs");
         }
     }
     info!("jaild: RemoveJail {} (jid {}): removed", name.as_deref().or(rule_name.as_deref()).unwrap_or("?"),
@@ -845,43 +858,57 @@ fn handle_remove(
         name.clone()
     };
 
-    /* Drop any runtime mounts that targeted this jail. Without
-     * this, AttachMount-applied mounts orphan in state +
-     * (after the next jaild restart) get caught by the
-     * orphan-reconcile path — but that's seconds-to-minutes of
-     * lag during which the host's mount table holds dead
-     * entries. Cleaning here closes the window for graceful
-     * shutdowns where RemoveJail runs before jaild dies. */
+    /* Drop any runtime or build-jail mounts that targeted this jail, in
+     * reverse mount order with brief EBUSY retries while the last processes
+     * drain. Any mount that still failed to unmount stays recorded so startup
+     * orphan reconciliation retries it cleanly. */
+    let mut dropped_mounts = 0usize;
     if let Some(jname) = &jail_name_for_runtime_cleanup {
         let to_drop: Vec<crate::state::RuntimeMount> = state.runtime_mounts.iter()
             .filter(|m| &m.jail_name == jname)
             .cloned()
             .collect();
-        for m in &to_drop {
-            // Best-effort unmount.
-            {
-                if let Err(e) = ffi::unmount_at(&m.host_dest, 0) {
-                    if e.raw_os_error() != Some(libc::EINVAL) {
-                        warn!("jaild: RemoveJail runtime-mount unmount {}: {e}",
-                            m.host_dest);
-                    }
-                }
+        let mut unmounted = std::collections::HashSet::new();
+        for m in to_drop.iter().rev() {
+            if unmount_with_retry(&m.host_dest, "RemoveJail runtime-mount").is_ok() {
+                unmounted.insert(m.host_dest.clone());
             }
         }
-        if !to_drop.is_empty() {
-            state.runtime_mounts.retain(|m| &m.jail_name != jname);
-            info!("jaild: RemoveJail dropped {} runtime mount(s) for {}",
-                to_drop.len(), jname);
+        if !unmounted.is_empty() {
+            let before = state.runtime_mounts.len();
+            state.runtime_mounts.retain(|m| !(&m.jail_name == jname && unmounted.contains(&m.host_dest)));
+            dropped_mounts = before - state.runtime_mounts.len();
+            info!("jaild: RemoveJail dropped {dropped_mounts} runtime mount(s) for {jname}");
         }
     }
 
-    if record_idx.is_some() || !state.runtime_mounts.is_empty() {
+    if record_idx.is_some() || dropped_mounts > 0 || !state.runtime_mounts.is_empty() {
         if let Err(e) = state.save(state_path) {
             warn!("jaild: state save after remove: {e}");
         }
     }
 
     (Response::Ok, None)
+}
+
+/// Unmount `path`, retrying briefly on `EBUSY` while a just-removed jail's
+/// last processes exit. `EINVAL` (not mounted) folds to `Ok(())`.
+fn unmount_with_retry(path: &str, label: &str) -> Result<(), std::io::Error> {
+    let mut tries = 0;
+    loop {
+        match ffi::unmount_at(path, 0) {
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) && tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => return Ok(()),
+            Err(e) => {
+                warn!("jaild: {label} unmount {path} (after {tries} tries): {e}");
+                return Err(e);
+            }
+            Ok(()) => return Ok(()),
+        }
+    }
 }
 
 /// What a one-shot's caller passed: its stdio, and up to
@@ -950,6 +977,18 @@ fn handle_create(
      * entry is capped from its first instruction. A limit jaild cannot apply
      * is a refusal — creating the jail uncapped would hand the caller a
      * worker it believes is bounded and is not. */
+    let build_rctl = if validator::claims_build_jail(req, policy) {
+        Some(validator::validate_build_jail(req, policy)?)
+    } else {
+        None
+    };
+    let is_build = build_rctl.is_some();
+    if is_build && (state.has_name(&req.name) || ffi::jail_id_by_name(&req.name).is_some()) {
+        return Err(JaildError::PolicyViolation {
+            rule:   "build_jail.duplicate",
+            detail: format!("build jail {:?} is already active; remove it before reusing this name", req.name),
+        });
+    }
     let limits = req.rctl.clone().filter(|l| !l.is_empty());
     if let Some(l) = &limits {
         check_rctl_limits(l, policy)?;
@@ -970,8 +1009,12 @@ fn handle_create(
     }
 
     if let Some(l) = &limits {
-        let rules = ffi::rctl_rules(&req.name, l).map_err(|e| JaildError::PolicyViolation {
-            rule: "rctl.name", detail: e.to_string() })?;
+        let rules = match &build_rctl {
+            Some(br) => br.rctl_rules(&req.name).map_err(|detail| JaildError::PolicyViolation {
+                rule: "rctl.name", detail })?,
+            None => ffi::rctl_rules(&req.name, l).map_err(|e| JaildError::PolicyViolation {
+                rule: "rctl.name", detail: e.to_string() })?,
+        };
         /* A run that died may have left rules under this name: they would
          * otherwise stack with ours or outlive them. */
         let _ = ffi::remove_jail_rctl(&req.name);
@@ -988,6 +1031,7 @@ fn handle_create(
     let lo0_alias = match &req.network {
         NetworkConfig::Lo0Alias { addr } => {
             ffi::ifconfig_lo0_alias_add(addr).map_err(|e| {
+                if limits.is_some() { let _ = ffi::remove_jail_rctl(&req.name); }
                 JaildError::Syscall {
                     name:  "ifconfig",
                     errno: e.raw_os_error().unwrap_or(-1),
@@ -1017,6 +1061,7 @@ fn handle_create(
      * jail_set on a missing path is ENOENT. path="/" is refused by the
      * validator, so every root here is a real per-jail directory. */
     if let Err(e) = std::fs::create_dir_all(&req.path) {
+        if limits.is_some() { let _ = ffi::remove_jail_rctl(&req.name); }
         if let Some(addr) = &lo0_alias {
             let _ = ffi::ifconfig_lo0_alias_del(addr);
         }
@@ -1038,6 +1083,7 @@ fn handle_create(
         match ffi::devfs_ruleset_has_rules(req.devfs_ruleset) {
             Ok(true) => {}
             Ok(false) => {
+                if limits.is_some() { let _ = ffi::remove_jail_rctl(&req.name); }
                 if let Some(addr) = &lo0_alias {
                     let _ = ffi::ifconfig_lo0_alias_del(addr);
                 }
@@ -1051,6 +1097,7 @@ fn handle_create(
                 });
             }
             Err(e) => {
+                if limits.is_some() { let _ = ffi::remove_jail_rctl(&req.name); }
                 if let Some(addr) = &lo0_alias {
                     let _ = ffi::ifconfig_lo0_alias_del(addr);
                 }
@@ -1064,6 +1111,7 @@ fn handle_create(
         let devdir = format!("{}/dev", req.path.trim_end_matches('/'));
         let _ = std::fs::create_dir_all(&devdir);
         if let Err(e) = ffi::devfs_mount(&devdir, req.devfs_ruleset) {
+            if limits.is_some() { let _ = ffi::remove_jail_rctl(&req.name); }
             if let Some(addr) = &lo0_alias {
                 let _ = ffi::ifconfig_lo0_alias_del(addr);
             }
@@ -1088,6 +1136,7 @@ fn handle_create(
         let owner = req.exec.as_ref().map(|e| e.uid).filter(|u| pin.is_some_and(|p| p.allows_uid(*u)));
         for (node, uid) in req.devfs_grant.iter().chain(&req.devfs_grants).filter_map(|n| Some((n, owner?))) {
             if let Err(e) = ffi::devfs_grant(&devdir, node, uid) {
+                if limits.is_some() { let _ = ffi::remove_jail_rctl(&req.name); }
                 if let Some(addr) = &lo0_alias {
                     let _ = ffi::ifconfig_lo0_alias_del(addr);
                 }
@@ -1105,6 +1154,7 @@ fn handle_create(
          * by a fixed pattern per class, never by text from the request. */
         for d in &req.devices {
             if let Err(e) = ffi::devfs_unhide(&devdir, *d) {
+                if limits.is_some() { let _ = ffi::remove_jail_rctl(&req.name); }
                 if let Some(addr) = &lo0_alias {
                     let _ = ffi::ifconfig_lo0_alias_del(addr);
                 }
@@ -1134,14 +1184,13 @@ fn handle_create(
         }
     }
 
-    /* A persistent classed jail (a workspace, a console) gets its mounts
-     * here, from jaild itself; an exec'd jail's child makes them. What is
-     * mounted under the root is unmounted by whoever tears the root down. */
-    if req.exec.is_none() {
-        if req.class.is_none() && !req.mounts.is_empty() {
-            warn!("jaild: {}: {} mount(s) on an unclassed jail with no exec are not made", req.name, req.mounts.len());
-        }
-        let mounts = if req.class.is_some() { resolve_mounts(req, policy.mount_sources.max_tmpfs_mb) } else { Vec::new() };
+    /* Build-jail nullfs mounts are applied synchronously in the parent before
+     * pdfork (rolling back on error) and recorded in state.runtime_mounts so
+     * RemoveJail and crash orphan-reconcile always unmount every mount in
+     * reverse order before the caller removes the jail root. */
+    let mut build_mounted: Vec<String> = Vec::new();
+    if is_build {
+        let mounts = resolve_mounts(req, policy.mount_sources.max_tmpfs_mb, true);
         for (i, m) in mounts.iter().enumerate() {
             if let Err(e) = mount_one(m, &req.path) {
                 for done in mounts[..i].iter().rev() {
@@ -1150,6 +1199,65 @@ fn handle_create(
                 if req.devfs_ruleset != 0 {
                     ffi::unmount_quiet(&format!("{}/dev", req.path.trim_end_matches('/')));
                 }
+                if limits.is_some() { let _ = ffi::remove_jail_rctl(&req.name); }
+                if let Some(addr) = &lo0_alias {
+                    let _ = ffi::ifconfig_lo0_alias_del(addr);
+                }
+                return Err(JaildError::Syscall {
+                    name:  "nmount",
+                    errno: e.raw_os_error().unwrap_or(-1),
+                    msg:   format!("mount {:?} {} -> {}: {e}", m.kind, m.source, m.dest),
+                });
+            }
+        }
+        for (m, spec) in mounts.iter().zip(&req.mounts) {
+            let kind_str = match m.kind {
+                MountKind::RoNullfs => "ro_nullfs",
+                MountKind::RwNullfs => "rw_nullfs",
+                MountKind::Tmpfs    => "tmpfs",
+            };
+            state.add_runtime_mount(&req.name, &m.source, &spec.dest, kind_str, &m.dest);
+            build_mounted.push(m.dest.clone());
+        }
+        if !build_mounted.is_empty() {
+            if let Err(e) = state.save(state_path) {
+                state.runtime_mounts.retain(|m| m.jail_name != req.name);
+                for host_dest in build_mounted.iter().rev() {
+                    ffi::unmount_quiet(host_dest);
+                }
+                if req.devfs_ruleset != 0 {
+                    ffi::unmount_quiet(&format!("{}/dev", req.path.trim_end_matches('/')));
+                }
+                if limits.is_some() { let _ = ffi::remove_jail_rctl(&req.name); }
+                if let Some(addr) = &lo0_alias {
+                    let _ = ffi::ifconfig_lo0_alias_del(addr);
+                }
+                return Err(JaildError::Syscall {
+                    name:  "state_save",
+                    errno: -1,
+                    msg:   format!("persist build-jail mounts: {e}; rolled back"),
+                });
+            }
+        }
+    }
+
+    /* A persistent classed jail (a workspace, a console) gets its mounts
+     * here, from jaild itself; an exec'd jail's child makes them. What is
+     * mounted under the root is unmounted by whoever tears the root down. */
+    if req.exec.is_none() {
+        if req.class.is_none() && !req.mounts.is_empty() {
+            warn!("jaild: {}: {} mount(s) on an unclassed jail with no exec are not made", req.name, req.mounts.len());
+        }
+        let mounts = if req.class.is_some() { resolve_mounts(req, policy.mount_sources.max_tmpfs_mb, is_build) } else { Vec::new() };
+        for (i, m) in mounts.iter().enumerate() {
+            if let Err(e) = mount_one(m, &req.path) {
+                for done in mounts[..i].iter().rev() {
+                    ffi::unmount_quiet(&done.dest);
+                }
+                if req.devfs_ruleset != 0 {
+                    ffi::unmount_quiet(&format!("{}/dev", req.path.trim_end_matches('/')));
+                }
+                if limits.is_some() { let _ = ffi::remove_jail_rctl(&req.name); }
                 if let Some(addr) = &lo0_alias {
                     let _ = ffi::ifconfig_lo0_alias_del(addr);
                 }
@@ -1176,16 +1284,32 @@ fn handle_create(
 
     if let Some(exec) = &req.exec {
         if engine { start_trace("jaild", "exec-begin", &req.name) }
+        let lo0_for_err = lo0_alias.clone();
         let r = handle_create_with_exec(
             req, exec, stdio, control, listen, lo0_alias, ip4_addr_no_cidr, ip4_inherit, state, state_path,
-            policy.mount_sources.max_tmpfs_mb, pre_created, sysfil,
+            policy.mount_sources.max_tmpfs_mb, pre_created, sysfil, is_build,
         );
         match &r {
             Ok(_) if limits.is_some() => {
                 state.set_memory_ceiling(&req.name, limits.as_ref().and_then(|l| l.memoryuse_mb));
                 if let Err(e) = state.save(state_path) { warn!("jaild: state save after rctl ceiling: {e}"); }
             }
-            Err(_) if limits.is_some() => { let _ = ffi::remove_jail_rctl(&req.name); }
+            Err(_) => {
+                if !build_mounted.is_empty() {
+                    for host_dest in build_mounted.iter().rev() {
+                        ffi::unmount_quiet(host_dest);
+                    }
+                    state.runtime_mounts.retain(|m| m.jail_name != req.name);
+                    if let Err(e) = state.save(state_path) { warn!("jaild: state save after build rollback: {e}"); }
+                }
+                if req.devfs_ruleset != 0 {
+                    ffi::unmount_quiet(&format!("{}/dev", req.path.trim_end_matches('/')));
+                }
+                if limits.is_some() { let _ = ffi::remove_jail_rctl(&req.name); }
+                if let Some(addr) = &lo0_for_err {
+                    let _ = ffi::ifconfig_lo0_alias_del(addr);
+                }
+            }
             _ => {}
         }
         return r;
@@ -1665,15 +1789,15 @@ struct ResolvedMount {
 /// leading '/' is the jail's, never the host's: a host path here was an
 /// escape), and tmpfs sizes resolved from the policy the request was
 /// validated against, so the child never decides a ceiling on its own.
-fn resolve_mounts(req: &CreateJailRequest, tmpfs_ceiling: u64) -> Vec<ResolvedMount> {
-    let app = matches!(req.class, Some(JailClass::App { .. }));
+fn resolve_mounts(req: &CreateJailRequest, tmpfs_ceiling: u64, is_build: bool) -> Vec<ResolvedMount> {
+    let nosuid = matches!(req.class, Some(JailClass::App { .. })) || is_build;
     req.mounts.iter().map(|m| ResolvedMount {
         source:  m.source.clone(),
         dest:    PathBuf::from(&req.path).join(m.dest.trim_start_matches('/')).to_string_lossy().into_owned(),
         kind:    m.kind,
         size_mb: m.size_mb.unwrap_or(tmpfs_ceiling),
         owner:   m.owner,
-        flags:   ffi::MountFlags { nosuid: app, noexec: m.noexec },
+        flags:   ffi::MountFlags { nosuid, noexec: m.noexec },
     }).collect()
 }
 
@@ -1757,14 +1881,15 @@ fn handle_create_with_exec(
     tmpfs_ceiling: u64,
     pre_created: Option<i32>,
     sysfil:      Option<&SysfilParams>,
+    is_build:    bool,
 ) -> Result<CreateOutcome, JaildError> {
-    /* Pre-resolve mount targets into absolute paths under the jail
-     * root so the child can apply them with a single nmount per
-     * mount. Validator already screened sources + traversal. */
-    // ★ The effective tmpfs size is resolved HERE, in the parent, from the
-    // policy the request was validated against — the child only has the
-    // request, and must not decide a resource ceiling on its own.
-    let resolved_mounts = resolve_mounts(req, tmpfs_ceiling);
+    /* Build-jail mounts are applied synchronously in the parent before pdfork
+     * (with rollback and state.runtime_mounts tracking), so the child skips them. */
+    let resolved_mounts = if is_build {
+        Vec::new()
+    } else {
+        resolve_mounts(req, tmpfs_ceiling, false)
+    };
 
     /* ★ FUSE serving (device-assignment.md §6.4): jaild, not the jail, opens
      * the partition and /dev/fuse and mounts fusefs on the host. The jailed
@@ -1881,14 +2006,14 @@ fn handle_create_with_exec(
             devfs_ruleset:  req.devfs_ruleset,
             ip4_addr:       ip4_addr.as_deref(),
             ip4_inherit,
-            isolated:       isolated_needs_vnet(&req.network),
+            isolated:       is_build || isolated_needs_vnet(&req.network),
             hostname:       req.hostname.as_deref().unwrap_or(&req.name),
             hostid:         req.hostid,
             hostuuid:       req.hostuuid.as_deref(),
             allow_mlock:    req.allow_mlock,
             allow_tessera_keys: req.allow_tessera_keys,
-            classed: req.class.is_some(),
-        allow_proc_debug: may_debug(req),
+            classed: req.class.is_some() || is_build,
+            allow_proc_debug: may_debug(req),
             sysfil,
         };
         if !cores_allowed(req.class.as_ref(), sysfil.is_some()) {
@@ -2122,6 +2247,7 @@ fn handle_listen_in_jail(
 fn handle_exec_in_jail(
     req:     &protocol::ExecInJailRequest,
     stdio:   Option<[OwnedFd; 3]>,
+    policy:  &Policy,
     dry_run: bool,
     state:   &PersistentState,
 ) -> Result<(Response, Vec<i32>), JaildError> {
@@ -2141,6 +2267,15 @@ fn handle_exec_in_jail(
             Vec::new(),
         ));
     };
+    if policy.build_jails.as_ref().is_some_and(|b| jail.name.starts_with(&b.name_prefix)) {
+        return Ok((
+            Response::PolicyDenied {
+                rule:   "exec_in_jail.build_jail".into(),
+                detail: format!("jail {:?} is a disposable build jail; ExecInJail is forbidden", req.name),
+            },
+            Vec::new(),
+        ));
+    }
     if req.stdio != stdio.is_some() {
         return Err(JaildError::PolicyViolation {
             rule:   "exec_in_jail.stdio",

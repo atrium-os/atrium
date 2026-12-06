@@ -129,3 +129,38 @@ opifex sign out/*/ --key platform.key --expect list.txt
 
 `--expect` refuses to sign anything if either build differs from the list.
 
+## Source provenance and reproducible CI checks (opifex.md §10.5, fabrica.md §6 M2)
+
+`publish.sh` enforces source provenance by default (`REQUIRE_SOURCE=1`) so every Atrium
+catalog release carries a signed `[release.source]` entry (`opifex_catalog::SourceProvenance`)
+for `opifex source <id>`:
+
+1. **Generate provenance** from a Fabrica recipe:
+
+   ```
+   fabrica provenance recipe.toml --out incoming/edit-0.4.0.source.toml
+   ```
+
+2. **Attach provenance to `incoming/<name>.toml`** in one of two mutually exclusive ways:
+   - **Checked-in sibling file:** commit `incoming/<name>.source.toml` next to
+     `incoming/<name>.toml`. `publish.sh` passes it via `opifex catalog add --source` and moves
+     both files to `done/` on publish.
+   - **Pinned remote URL:** add both `source = "https://..."` and `source_sha256 = "<64 lowercase hex>"`
+     inside `incoming/<name>.toml`. `publish.sh` validates the HTTPS URL and SHA-256, downloads
+     with `curl --proto '=https' --proto-redir '=https'`, verifies the byte ceiling (8 KiB) and
+     digest, and passes `--source` to `opifex catalog add`.
+
+3. **Non-source packages (`font`, `firmware`) or legacy rehearsal:** opt out explicitly with
+   `REQUIRE_SOURCE=0 sh publish.sh check`. Any value other than `0` or `1` fails closed.
+
+4. **Two-build reproducibility gate (`EXPECT_LIST`):** pass a file containing 4-field
+   `opifex sign --list` output (`id version sha256:<content> sha256:<manifest>`) from an
+   independent second build:
+
+   ```
+   EXPECT_LIST=second-build.list OPIFEX=… sh publish.sh check
+   ```
+
+   `publish.sh` validates every line of `EXPECT_LIST` (strict 4-field format, no duplicate
+   `id version` pairs) and refuses to add any unpacked release whose `opifex sign --list`
+   output does not match on all four fields (`id`, `version`, `content`, and `manifest`).

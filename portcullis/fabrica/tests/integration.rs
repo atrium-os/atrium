@@ -1154,20 +1154,55 @@ license = "GPL-3.0"
 }
 
 #[test]
-fn cmake_and_meson_recipes_validate_but_reject_cleanly_in_phase1_builder() {
+fn cmake_two_directory_repro_check_private_shared_lib_and_components_index() {
     let tmp = tempfile::tempdir().unwrap();
-    let fixture = create_fixture_crate(
-        tmp.path(),
-        "org.atrium.cmakeapp",
-        "1.0.0",
-        "hi",
-        None,
-        "",
-    );
-    for kind in ["cmake", "meson"] {
-        let recipe = Recipe::from_str(
-            &format!(
-                r#"[package]
+    let src_dir = tmp.path().join("cmake_src");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    fs::write(
+        src_dir.join("helper.c"),
+        r#"int helper_value(void) {
+    return 40 + 2;
+}
+"#,
+    )
+    .unwrap();
+
+    // Embed __FILE__ so -ffile-prefix-map / -fmacro-prefix-map is actively exercised.
+    fs::write(
+        src_dir.join("main.c"),
+        r#"#include <stdio.h>
+extern int helper_value(void);
+int main(void) {
+    printf("cmake:%s:%d:%d\n", __FILE__, helper_value(), GREETING_VER);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let cmakelists = r#"cmake_minimum_required(VERSION 3.16)
+project(cmakeapp C)
+set(GREETING_VER "1" CACHE STRING "Greeting version")
+add_library(helper SHARED helper.c)
+set_target_properties(helper PROPERTIES OUTPUT_NAME "helper")
+add_executable(hello main.c)
+target_compile_definitions(hello PRIVATE GREETING_VER=${GREETING_VER})
+target_link_libraries(hello PRIVATE helper)
+install(TARGETS hello RUNTIME DESTINATION bin)
+install(TARGETS helper LIBRARY DESTINATION lib)
+"#;
+    fs::write(src_dir.join("CMakeLists.txt"), cmakelists).unwrap();
+    let lock_sha = fetch::sha256_hex(cmakelists.as_bytes());
+
+    fs::write(
+        src_dir.join("atrium.toml"),
+        "[app]\nid = \"org.atrium.cmakeapp\"\nname = \"CMake App\"\nversion = \"1.0.0\"\nentry = \"bin/hello\"\n",
+    )
+    .unwrap();
+
+    let recipe_text = format!(
+        r#"[package]
 id = "org.atrium.cmakeapp"
 kind = "app"
 version = "1.0.0"
@@ -1176,38 +1211,237 @@ license = "BSD-2-Clause"
 [source]
 url = "https://github.com/atrium-os/cmakeapp.git"
 commit = "{SAMPLE_COMMIT}"
-lock_sha256 = "{}"
+lock_sha256 = "{lock_sha}"
+source_date_epoch = 1700000000
 
 [toolchain]
 layers = ["c-dev@2026.11"]
-arch = "aarch64"
+arch = "amd64"
 
 [build]
-kind = "{kind}"
+kind = "cmake"
 manifest = "atrium.toml"
 bins = ["hello"]
-"#,
-                fixture.lock_sha256
-            ),
-            ValidateOpts::default(),
-        )
-        .unwrap();
-        let out = tmp.path().join(format!("out_{kind}"));
-        fs::create_dir(&out).unwrap();
-        let err = build::build_from_recipe(
-            &recipe,
-            StageOpts {
-                source: SourceInput::Dir(&fixture.src_dir),
-                vendor: VendorInput::None,
-                patch_dir: None,
-                manifest_dir: None,
-                limits: FetchLimits::default(),
-            },
-            &out,
-            AuditOpts::default(),
-        )
+configure = {{ GREETING_VER = "77" }}
+
+[output]
+strip = true
+libs = ["libhelper.so"]
+"#
+    );
+    let recipe = Recipe::from_str(&recipe_text, ValidateOpts::default()).unwrap();
+
+    let stage_opts = StageOpts {
+        source: SourceInput::Dir(&src_dir),
+        vendor: VendorInput::None,
+        patch_dir: None,
+        manifest_dir: None,
+        limits: FetchLimits::default(),
+    };
+
+    // 1. Two-directory repro-check asserts byte-identical content + manifest AND
+    //    zero leaked host build directory paths in BOTH binary and private lib!
+    let repro = build::repro_check(&recipe, stage_opts, AuditOpts::default()).unwrap();
+    assert_eq!(repro.build1, repro.build2);
+    assert_eq!(repro.package.id, "org.atrium.cmakeapp");
+
+    // 2. Full build stages executable + lib/libhelper.so + verified components.index.
+    let out = tmp.path().join("out_cmake");
+    fs::create_dir(&out).unwrap();
+    let res = build::build_from_recipe(&recipe, stage_opts, &out, AuditOpts::default()).unwrap();
+    assert_eq!(res.audit.package, repro.package);
+    assert!(out.join("lib/libhelper.so").is_file());
+
+    // Execute built binary: must resolve $ORIGIN/../lib/libhelper.so and print /src/main.c!
+    let run = Command::new(out.join("bin/hello")).output().unwrap();
+    assert!(
+        run.status.success(),
+        "cmake binary failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stdout = String::from_utf8(run.stdout).unwrap();
+    assert_eq!(stdout.trim(), "cmake:/src/main.c:42:77", "{stdout}");
+
+    // Verify components.index passes opifex::inventory::verified with zero incomplete entries.
+    let idx_text = fs::read_to_string(out.join(opifex::content::CONTENT_INDEX)).unwrap();
+    let entries = opifex::content::parse_index(&idx_text).unwrap();
+    assert!(entries.iter().any(|e| e.path == opifex::inventory::FILE));
+    let inv = opifex::inventory::verified(&out, &entries, "bin/hello")
+        .unwrap()
+        .expect("components.index present");
+    assert!(inv.incomplete.is_empty(), "unexpected partial entries: {:?}", inv.incomplete);
+    assert!(inv.components.iter().any(|c| c.project == "app:org.atrium.cmakeapp" && c.path == "bin/hello"));
+    assert!(inv.components.iter().any(|c| c.project == "cmake:org.atrium.cmakeapp" && c.path == "lib/libhelper.so"));
+
+    // 3. Negative checks: tampered CMakeLists.txt fails before cmake executes;
+    //    base system library in [output].libs or undeclared/non-ELF .so fails closed.
+    fs::write(src_dir.join("CMakeLists.txt"), format!("{cmakelists}# tampered\n")).unwrap();
+    let out_tamper = tmp.path().join("out_tamper");
+    fs::create_dir(&out_tamper).unwrap();
+    let err = build::build_from_recipe(&recipe, stage_opts, &out_tamper, AuditOpts::default())
         .unwrap_err();
-        assert!(err.contains("not yet supported"), "{kind}: {err}");
+    assert!(err.contains("CMakeLists.txt SHA-256 mismatch"), "{err}");
+
+    let bad_syslib = recipe_text.replace("libhelper.so", "libc.so.7");
+    assert!(Recipe::from_str(&bad_syslib, ValidateOpts::default())
+        .unwrap_err()
+        .contains("base system"));
+
+    let bad_cfg = recipe_text.replace("GREETING_VER = \"77\"", "CMAKE_C_COMPILER = \"evil\"");
+    assert!(Recipe::from_str(&bad_cfg, ValidateOpts::default())
+        .unwrap_err()
+        .contains("forbidden CMake"));
+
+    // Direct Phase 3 audit refuses planted non-ELF .so and base system lib.
+    let evil_dir = tmp.path().join("evil_lib_bundle");
+    fs::create_dir_all(evil_dir.join("bin")).unwrap();
+    fs::create_dir_all(evil_dir.join("lib")).unwrap();
+    fs::write(evil_dir.join("bin/hello"), b"\x7fELF\x02\x01").unwrap();
+    fs::write(evil_dir.join("lib/libhelper.so"), b"not-an-elf").unwrap();
+    let mut req_entries = std::collections::BTreeSet::new();
+    req_entries.insert("bin/hello".to_string());
+    let mut decl_libs = std::collections::BTreeSet::new();
+    decl_libs.insert("lib/libhelper.so".to_string());
+    let err = audit::audit_bundle_tree_with_libs(
+        &evil_dir,
+        AuditOpts::default(),
+        &req_entries,
+        &decl_libs,
+    )
+    .unwrap_err();
+    assert!(err.contains("ELF magic"), "{err}");
+}
+
+#[test]
+fn meson_two_directory_repro_check_private_shared_lib_and_components_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = tmp.path().join("meson_src");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    fs::write(
+        src_dir.join("mhelper.c"),
+        "int mhelper_num(void) { return 88; }\n",
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("main.c"),
+        r#"#include <stdio.h>
+extern int mhelper_num(void);
+int main(void) {
+    printf("meson:%s:%d:%s\n", __FILE__, mhelper_num(), GREETING_TAG);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("meson_options.txt"),
+        "option('greeting_tag', type: 'string', value: 'default')\n",
+    )
+    .unwrap();
+
+    let meson_build = r#"project('mesonapp', 'c', version: '1.0.0')
+tag = get_option('greeting_tag')
+mhelper = shared_library('mhelper', 'mhelper.c', install: true)
+executable(
+  'hello',
+  'main.c',
+  c_args: ['-DGREETING_TAG="' + tag + '"'],
+  link_with: mhelper,
+  install: true,
+  install_rpath: '$ORIGIN/../lib',
+)
+"#;
+    fs::write(src_dir.join("meson.build"), meson_build).unwrap();
+    let lock_sha = fetch::sha256_hex(meson_build.as_bytes());
+
+    fs::write(
+        src_dir.join("atrium.toml"),
+        "[app]\nid = \"org.atrium.mesonapp\"\nname = \"Meson App\"\nversion = \"1.0.0\"\nentry = \"bin/hello\"\n",
+    )
+    .unwrap();
+
+    let recipe_text = format!(
+        r#"[package]
+id = "org.atrium.mesonapp"
+kind = "app"
+version = "1.0.0"
+license = "MIT"
+
+[source]
+url = "https://github.com/atrium-os/mesonapp.git"
+commit = "{SAMPLE_COMMIT}"
+lock_sha256 = "{lock_sha}"
+source_date_epoch = 1700000000
+
+[toolchain]
+layers = ["c-dev@2026.11"]
+arch = "amd64"
+
+[build]
+kind = "meson"
+manifest = "atrium.toml"
+bins = ["hello"]
+configure = {{ greeting_tag = "repro99" }}
+
+[output]
+strip = true
+libs = ["libmhelper.so"]
+"#
+    );
+    let recipe = Recipe::from_str(&recipe_text, ValidateOpts::default()).unwrap();
+
+    let stage_opts = StageOpts {
+        source: SourceInput::Dir(&src_dir),
+        vendor: VendorInput::None,
+        patch_dir: None,
+        manifest_dir: None,
+        limits: FetchLimits::default(),
+    };
+
+    // 1. Two-directory repro-check proves byte-identical Meson output and zero host path leaks.
+    let repro = build::repro_check(&recipe, stage_opts, AuditOpts::default()).unwrap();
+    assert_eq!(repro.build1, repro.build2);
+
+    // 2. Full build stages executable + lib/libmhelper.so + verified components.index.
+    let out = tmp.path().join("out_meson");
+    fs::create_dir(&out).unwrap();
+    let res = build::build_from_recipe(&recipe, stage_opts, &out, AuditOpts::default()).unwrap();
+    assert_eq!(res.audit.package, repro.package);
+    assert!(out.join("lib/libmhelper.so").is_file());
+
+    let run = Command::new(out.join("bin/hello")).output().unwrap();
+    assert!(
+        run.status.success(),
+        "meson binary failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stdout = String::from_utf8(run.stdout).unwrap();
+    assert_eq!(stdout.trim(), "meson:/src/main.c:88:repro99", "{stdout}");
+
+    let idx_text = fs::read_to_string(out.join(opifex::content::CONTENT_INDEX)).unwrap();
+    let entries = opifex::content::parse_index(&idx_text).unwrap();
+    let inv = opifex::inventory::verified(&out, &entries, "bin/hello")
+        .unwrap()
+        .expect("components.index present");
+    assert!(inv.incomplete.is_empty(), "unexpected partial entries: {:?}", inv.incomplete);
+    assert!(inv.components.iter().any(|c| c.project == "meson:org.atrium.mesonapp" && c.path == "bin/hello"));
+    assert!(inv.components.iter().any(|c| c.project == "meson:org.atrium.mesonapp" && c.path == "lib/libmhelper.so"));
+
+    // 3. Negative checks: tampered meson.build and forbidden Meson options fail closed.
+    fs::write(src_dir.join("meson.build"), format!("{meson_build}# tampered\n")).unwrap();
+    let out_bad = tmp.path().join("out_meson_tamper");
+    fs::create_dir(&out_bad).unwrap();
+    let err = build::build_from_recipe(&recipe, stage_opts, &out_bad, AuditOpts::default())
+        .unwrap_err();
+    assert!(err.contains("meson.build SHA-256 mismatch"), "{err}");
+
+    for bad_opt in ["wrap_mode", "c-args", "native_file", "cpp_link_args"] {
+        let bad_toml = recipe_text.replace("greeting_tag = \"repro99\"", &format!("{bad_opt} = \"x\""));
+        assert!(
+            Recipe::from_str(&bad_toml, ValidateOpts::default()).is_err(),
+            "expected Meson configure refusal for {bad_opt:?}"
+        );
     }
 }
 
@@ -2125,5 +2359,1268 @@ license = "GPL-3.0"
     assert!(err.contains("member 0.2.0") && err.contains("GPL-3.0"), "{err}");
 }
 
+#[test]
+fn cargo_components_index_verified_by_opifex_inventory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = create_fixture_crate(
+        tmp.path(),
+        "org.atrium.invdemo",
+        "1.2.3",
+        "inv-check",
+        None,
+        "",
+    );
+    let recipe = make_recipe(
+        "org.atrium.invdemo",
+        "1.2.3",
+        &fixture.lock_sha256,
+        None,
+        &[],
+    );
+    let out = tmp.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let stage_opts = StageOpts {
+        source: SourceInput::Dir(&fixture.src_dir),
+        vendor: VendorInput::None,
+        patch_dir: None,
+        manifest_dir: None,
+        limits: FetchLimits::default(),
+    };
+    let _res = build::build_from_recipe(&recipe, stage_opts, &out, AuditOpts::default()).unwrap();
 
+    let idx_text = fs::read_to_string(out.join(opifex::content::CONTENT_INDEX)).unwrap();
+    let entries = opifex::content::parse_index(&idx_text).unwrap();
+    assert!(entries.iter().any(|e| e.path == opifex::inventory::FILE));
 
+    let inv = opifex::inventory::verified(&out, &entries, "bin/hello")
+        .unwrap()
+        .expect("components.index present");
+    assert!(
+        inv.incomplete.is_empty(),
+        "expected zero partial entries, got {:?}",
+        inv.incomplete
+    );
+    assert!(inv
+        .components
+        .iter()
+        .any(|c| c.project == "app:org.atrium.invdemo" && c.revision == "1.2.3" && c.path == "bin/hello"));
+    assert!(inv
+        .components
+        .iter()
+        .any(|c| c.project == "cargo:fabrica-fixture" && c.revision == "1.2.3" && c.path == "bin/hello"));
+}
+
+#[test]
+fn phase1_git_pinned_checkout_and_opifex_fetch_mirror_end_to_end() {
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 0. Verify hardened git config flags enforce fail-closed protocol allowlist.
+    let default_flags = fetch::git_hardened_config_args(false);
+    for required in [
+        "core.hooksPath=/dev/null",
+        "core.fsmonitor=false",
+        "core.symlinks=false",
+        "core.attributesfile=/dev/null",
+        "core.protectHFS=true",
+        "core.protectNTFS=true",
+        "protocol.allow=never",
+        "protocol.https.allow=always",
+        "http.followRedirects=initial",
+        "http.sslVerify=true",
+        "credential.helper=",
+        "submodule.recurse=false",
+        "transfer.fsckObjects=true",
+        "fetch.fsckObjects=true",
+        "gc.auto=0",
+        "maintenance.auto=false",
+    ] {
+        assert!(
+            default_flags.iter().any(|f| f == required),
+            "missing hardened git flag {required:?}"
+        );
+    }
+    assert!(
+        !default_flags.iter().any(|f| f == "protocol.file.allow=always"),
+        "protocol.file.allow=always must not be enabled by default"
+    );
+
+    // 1. Create a real local bare git repo with three commits, including a
+    //    hostile `.gitattributes` naming a smudge/process filter that must NEVER execute.
+    let work_repo = tmp.path().join("work_git");
+    let bare_repo = tmp.path().join("remote.git");
+    fs::create_dir_all(&work_repo).unwrap();
+    let fixture = create_fixture_crate(
+        tmp.path(),
+        "org.atrium.gitdemo",
+        "1.0.0",
+        "from-commit-one",
+        None,
+        "",
+    );
+    fetch::copy_dir_nofollow(&fixture.src_dir, &work_repo, FetchLimits::default(), true).unwrap();
+    fs::write(work_repo.join(".gitattributes"), "* filter=pwn\n").unwrap();
+
+    let git = |cwd: &Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .env("GIT_AUTHOR_NAME", "Fabrica Test")
+            .env("GIT_AUTHOR_EMAIL", "fabrica@example.test")
+            .env("GIT_COMMITTER_NAME", "Fabrica Test")
+            .env("GIT_COMMITTER_EMAIL", "fabrica@example.test")
+            .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+
+    git(&work_repo, &["init", "-b", "main"]);
+    git(&work_repo, &["add", "."]);
+    git(&work_repo, &["commit", "-m", "commit 1"]);
+    let commit1 = git(&work_repo, &["rev-parse", "HEAD"]);
+    assert_eq!(commit1.len(), 40);
+
+    // Commit 2 modifies main.rs (must NOT be checked out when pinning commit1).
+    let main_rs_v2 = fs::read_to_string(work_repo.join("src/main.rs"))
+        .unwrap()
+        .replace("from-commit-one", "from-commit-two");
+    fs::write(work_repo.join("src/main.rs"), main_rs_v2).unwrap();
+    git(&work_repo, &["add", "src/main.rs"]);
+    git(&work_repo, &["commit", "-m", "commit 2"]);
+
+    // Commit 3 adds a symlink (must be refused by fetch_git_commit!).
+    std::os::unix::fs::symlink("/etc/passwd", work_repo.join("evil_link")).unwrap();
+    git(&work_repo, &["add", "evil_link"]);
+    git(&work_repo, &["commit", "-m", "commit 3 symlink"]);
+    let commit3_symlink = git(&work_repo, &["rev-parse", "HEAD"]);
+
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "--bare",
+            work_repo.to_str().unwrap(),
+            bare_repo.to_str().unwrap(),
+        ],
+    );
+    let file_url = format!("file://{}", bare_repo.display());
+
+    // Without allow_local_file_url, file:// MUST be refused!
+    let dst_refused = tmp.path().join("git_refused");
+    fs::create_dir(&dst_refused).unwrap();
+    assert!(
+        fetch::fetch_git_commit(
+            &file_url,
+            &commit1,
+            &dst_refused,
+            FetchLimits::default(),
+            false,
+            Duration::from_secs(30),
+        )
+        .unwrap_err()
+        .contains("file://")
+    );
+
+    // Symlink commit MUST be refused even with allow_local_file_url = true!
+    let dst_sym = tmp.path().join("git_sym");
+    fs::create_dir(&dst_sym).unwrap();
+    assert!(
+        fetch::fetch_git_commit(
+            &file_url,
+            &commit3_symlink,
+            &dst_sym,
+            FetchLimits::default(),
+            true,
+            Duration::from_secs(30),
+        )
+        .unwrap_err()
+        .contains("symlink")
+    );
+
+    // Valid pinned commit1 fetches cleanly, contains NO .git, and builds commit1!
+    let git_recipe_text = format!(
+        r#"[package]
+id = "org.atrium.gitdemo"
+kind = "app"
+version = "1.0.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "{file_url}"
+commit = "{commit1}"
+lock_sha256 = "{}"
+source_date_epoch = 1700000000
+
+[toolchain]
+layers = ["rust@1.91.0"]
+arch = "amd64"
+
+[build]
+kind = "cargo"
+manifest = "atrium.toml"
+bins = ["hello"]
+"#,
+        fixture.lock_sha256
+    );
+    let git_recipe = Recipe::from_str(
+        &git_recipe_text,
+        ValidateOpts {
+            allow_local_file_url: true,
+            enforce_permissive_license: true,
+        },
+    )
+    .unwrap();
+    let fetch_cfg = fetch::OpifexFetchConfig {
+        allow_local_file_url: true,
+        timeout: Duration::from_secs(60),
+        ..fetch::OpifexFetchConfig::default()
+    };
+    let out_git = tmp.path().join("out_git");
+    fs::create_dir(&out_git).unwrap();
+    let res = build::build_from_recipe(
+        &git_recipe,
+        StageOpts {
+            source: SourceInput::Fetch(&fetch_cfg),
+            vendor: VendorInput::None,
+            patch_dir: None,
+            manifest_dir: None,
+            limits: FetchLimits::default(),
+        },
+        &out_git,
+        AuditOpts::default(),
+    )
+    .unwrap();
+    assert_eq!(res.audit.package.id, "org.atrium.gitdemo");
+    let run = Command::new(out_git.join("bin/hello")).output().unwrap();
+    assert!(run.status.success());
+    assert!(String::from_utf8(run.stdout).unwrap().contains("from-commit-one"));
+
+    // 2. Test `fetch_via_opifex_fetch` against an offline mirror helper speaking
+    //    `opifex::fetch::{Ask, Got}` JSON lines (uses real `opifex-fetch` when built).
+    let mirror = tmp.path().join("mirror");
+    let mirror_tar_dir = mirror.join("releases.atrium-os.example/src");
+    fs::create_dir_all(&mirror_tar_dir).unwrap();
+    let tar_bytes = build_tar_gz_from_dir(&fixture.src_dir);
+    let tar_sha = fetch::sha256_hex(&tar_bytes);
+    fs::write(mirror_tar_dir.join("demo-1.0.0.tar.gz"), &tar_bytes).unwrap();
+
+    let fabrica_exe = PathBuf::from(env!("CARGO_BIN_EXE_fabrica"));
+    let real_opifex_fetch = fabrica_exe.parent().unwrap().join("opifex-fetch");
+    let fetch_bin = if real_opifex_fetch.is_file() {
+        real_opifex_fetch
+    } else {
+        let helper = tmp.path().join("mock-opifex-fetch");
+        fs::write(
+            &helper,
+            r#"#!/usr/bin/env python3
+import json, os, sys
+assert len(sys.argv) == 3 and sys.argv[1] == "--dir"
+root = sys.argv[2]
+for raw in sys.stdin:
+    ask = json.loads(raw)
+    url = ask["get"]["url"]
+    mx = ask["get"]["max"]
+    assert url.startswith("https://")
+    rel = url[len("https://"):]
+    p = os.path.join(root, rel)
+    if not os.path.isfile(p):
+        sys.stdout.buffer.write((json.dumps({"err": {"why": "404"}}) + "\n").encode())
+        sys.stdout.buffer.flush()
+        continue
+    data = open(p, "rb").read()
+    if len(data) > mx:
+        sys.stdout.buffer.write((json.dumps({"err": {"why": "too big"}}) + "\n").encode())
+    else:
+        sys.stdout.buffer.write((json.dumps({"ok": {"len": len(data)}}) + "\n").encode())
+        sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        helper
+    };
+
+    let tar_recipe_path = tmp.path().join("tar_recipe.toml");
+    fs::write(
+        &tar_recipe_path,
+        format!(
+            r#"[package]
+id = "org.atrium.gitdemo"
+kind = "app"
+version = "1.0.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://releases.atrium-os.example/src/demo-1.0.0.tar.gz"
+archive_sha256 = "{tar_sha}"
+lock_sha256 = "{}"
+source_date_epoch = 1700000000
+
+[toolchain]
+layers = ["rust@1.91.0"]
+arch = "amd64"
+
+[build]
+kind = "cargo"
+manifest = "atrium.toml"
+bins = ["hello"]
+"#,
+            fixture.lock_sha256
+        ),
+    )
+    .unwrap();
+
+    // End-to-end CLI `fabrica build ... --fetch-cmd <bin> --fetch-dir <mirror> --out <dir>`!
+    let out_mirror = tmp.path().join("out_mirror");
+    let cli = Command::new(&fabrica_exe)
+        .args([
+            "build",
+            tar_recipe_path.to_str().unwrap(),
+            "--fetch-cmd",
+            fetch_bin.to_str().unwrap(),
+            "--fetch-dir",
+            mirror.to_str().unwrap(),
+            "--out",
+            out_mirror.to_str().unwrap(),
+            "--enforce-license",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli.status.success(),
+        "fabrica build --fetch-dir failed: {}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    assert!(out_mirror.join("bin/hello").is_file());
+    assert!(out_mirror.join("components.index").is_file());
+
+    // Tampered tarball in mirror MUST fail SHA-256 verification BEFORE extraction (dest stays empty)!
+    let bad_dst = tmp.path().join("tampered_dst");
+    fs::create_dir(&bad_dst).unwrap();
+    let mirror_cfg = fetch::OpifexFetchConfig {
+        fetch_cmd: Some(fetch_bin),
+        fetch_dir: Some(mirror),
+        allow_local_file_url: false,
+        timeout: Duration::from_secs(30),
+    };
+    let wrong_sha = "0".repeat(64);
+    let err = fetch::fetch_via_opifex_fetch(
+        "https://releases.atrium-os.example/src/demo-1.0.0.tar.gz",
+        &wrong_sha,
+        &bad_dst,
+        FetchLimits::default(),
+        true,
+        &mirror_cfg,
+    )
+    .unwrap_err();
+    assert!(err.contains("SHA-256 mismatch before extraction"), "{err}");
+    assert_eq!(
+        fs::read_dir(&bad_dst).unwrap().count(),
+        0,
+        "dest must remain empty when SHA-256 fails"
+    );
+
+    // Hostile fetcher declaring len > max_archive_bytes MUST fail BEFORE allocating/reading!
+    let evil_len_fetcher = tmp.path().join("evil-len-fetcher");
+    fs::write(
+        &evil_len_fetcher,
+        "#!/bin/sh\nread -r _line\nprintf '{\"ok\":{\"len\":999999999999}}\\n'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&evil_len_fetcher, fs::Permissions::from_mode(0o755)).unwrap();
+    let evil_cfg = fetch::OpifexFetchConfig {
+        fetch_cmd: Some(evil_len_fetcher.clone()),
+        fetch_dir: None,
+        allow_local_file_url: false,
+        timeout: Duration::from_secs(10),
+    };
+    let err = fetch::fetch_via_opifex_fetch(
+        "https://releases.atrium-os.example/src/demo-1.0.0.tar.gz",
+        &tar_sha,
+        &bad_dst,
+        FetchLimits::default(),
+        true,
+        &evil_cfg,
+    )
+    .unwrap_err();
+    assert!(err.contains("exceeding bound"), "{err}");
+
+    // Symlinked and world-writable --fetch-cmd MUST fail closed before exec!
+    let sym_fetcher = tmp.path().join("sym-fetcher");
+    std::os::unix::fs::symlink(&evil_len_fetcher, &sym_fetcher).unwrap();
+    assert!(fetch::validate_exec_binary(&sym_fetcher, "opifex-fetch")
+        .unwrap_err()
+        .contains("symlinks"));
+    let ww_fetcher = tmp.path().join("ww-fetcher");
+    fs::write(&ww_fetcher, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&ww_fetcher, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(fetch::validate_exec_binary(&ww_fetcher, "opifex-fetch")
+        .unwrap_err()
+        .contains("world-writable"));
+}
+
+#[test]
+fn freebsd_jail_runner_mock_jaild_lifecycle_keep_work_and_timeout_teardown() {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    use fabrica::jail_runner::{
+        self, FreeBsdJailRunner, JaildResponse, FABRICA_GID, FABRICA_UID,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = create_fixture_crate(
+        tmp.path(),
+        "org.atrium.jaildemo",
+        "1.0.0",
+        "from-jail",
+        None,
+        "",
+    );
+    let recipe = make_recipe(
+        "org.atrium.jaildemo",
+        "1.0.0",
+        &fixture.lock_sha256,
+        None,
+        &[],
+    );
+
+    #[derive(Clone, Copy)]
+    enum MockMode {
+        Success,
+        PolicyDenied,
+        HangForTimeout,
+    }
+
+    let run_mock_scenario = |label: &str, mode: MockMode, keep_work: bool, timeout_secs: u64| {
+        let scenario_dir = tmp.path().join(label);
+        fs::create_dir_all(&scenario_dir).unwrap();
+        let sock_path = scenario_dir.join("jaild.sock");
+        let base_dir = scenario_dir.join("fabrica_base");
+        let tc_root = scenario_dir.join("layers");
+        fs::create_dir_all(&tc_root).unwrap();
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let seen_requests: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_stdio_count: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+        let reqs_clone = Arc::clone(&seen_requests);
+        let stdio_clone = Arc::clone(&seen_stdio_count);
+
+        let expected_conns = match mode {
+            MockMode::Success => 2,        // CreateJail + RemoveJail
+            MockMode::PolicyDenied => 2,   // CreateJail + RAII RemoveJail
+            MockMode::HangForTimeout => 3, // CreateJail + Reap(Kill) + RemoveJail
+        };
+
+        let server = thread::spawn(move || {
+            let mut held_procdesc_w: Option<OwnedFd> = None;
+            for _ in 0..expected_conns {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut prefix = [0u8; 4];
+                let rec = atrium_fdpass::recv(stream.as_raw_fd(), &mut prefix, 8).unwrap();
+                if rec.n < 4 {
+                    stream.read_exact(&mut prefix[rec.n..]).unwrap();
+                }
+                let len = u32::from_le_bytes(prefix) as usize;
+                let mut body = vec![0u8; len];
+                stream.read_exact(&mut body).unwrap();
+                let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                reqs_clone.lock().unwrap().push(val.clone());
+
+                match val["kind"].as_str() {
+                    Some("create_jail") => {
+                        *stdio_clone.lock().unwrap() = rec.fds.len();
+                        // Verify critical security invariants on wire request!
+                        assert!(val["name"].as_str().unwrap().starts_with("system-fabrica-"));
+                        assert_eq!(val["network"]["mode"], "isolated");
+                        assert_eq!(val["devfs_ruleset"], 22);
+                        assert_eq!(val["syscall_profile"], "develop");
+                        assert_eq!(val["children_max"], 0);
+                        assert_eq!(val["allow_mlock"], false);
+                        assert_eq!(val["allow_tessera_keys"], false);
+                        assert_eq!(val["exec"]["uid"], FABRICA_UID);
+                        assert_eq!(val["exec"]["gid"], FABRICA_GID);
+                        assert!(val["rctl"]["memoryuse_mb"].as_u64().unwrap() >= 64);
+                        assert!(val["rctl"]["pcpu"].as_u64().unwrap() >= 1);
+
+                        let mounts = val["mounts"].as_array().unwrap();
+                        let rw_work = mounts
+                            .iter()
+                            .find(|m| m["kind"] == "rw_nullfs")
+                            .expect("single rw_nullfs mount");
+                        assert_eq!(rw_work["dest"], "/build/work");
+                        let host_work = PathBuf::from(rw_work["source"].as_str().unwrap());
+
+                        for m in mounts {
+                            assert_ne!(m["kind"], "tmpfs");
+                            let src = m["source"].as_str().unwrap();
+                            assert!(!src.starts_with("/atrium/sockets"));
+                            assert!(!src.starts_with("/var/db/arca"));
+                            assert!(!src.starts_with("/etc/atrium"));
+                            assert!(!src.starts_with("/usr/home"));
+                        }
+
+                        match mode {
+                            MockMode::PolicyDenied => {
+                                let resp = JaildResponse::PolicyDenied {
+                                    rule: "build_jail.policy".into(),
+                                    detail: "simulated policy denial".into(),
+                                };
+                                let rb = serde_json::to_vec(&resp).unwrap();
+                                jail_runner::write_jaild_frame(&mut stream, &rb).unwrap();
+                            }
+                            MockMode::Success | MockMode::HangForTimeout => {
+                                let mut pfds = [0i32; 2];
+                                // SAFETY: stack array of 2 i32s.
+                                assert_eq!(unsafe { libc::pipe(pfds.as_mut_ptr()) }, 0);
+                                // SAFETY: pipe succeeded.
+                                let pd_r = unsafe { OwnedFd::from_raw_fd(pfds[0]) };
+                                let pd_w = unsafe { OwnedFd::from_raw_fd(pfds[1]) };
+
+                                if matches!(mode, MockMode::Success) {
+                                    let rel_dir = host_work.join("target/release");
+                                    fs::create_dir_all(&rel_dir).unwrap();
+                                    let bin_path = rel_dir.join("hello");
+                                    fs::write(&bin_path, b"\x7fELFmock-jail-binary").unwrap();
+                                    fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755))
+                                        .unwrap();
+                                    if let Some(stdout_fd) = rec.fds.get(1) {
+                                        let mut f = fs::File::from(stdout_fd.try_clone().unwrap());
+                                        let _ = f.write_all(b"mock jaild build ok\n");
+                                    }
+                                    drop(rec.fds);
+                                    drop(pd_w);
+                                } else {
+                                    held_procdesc_w = Some(pd_w);
+                                    drop(rec.fds);
+                                }
+
+                                let resp = JaildResponse::JailCreated {
+                                    jid: 42,
+                                    pid: 4242,
+                                    procdesc_attached: true,
+                                };
+                                let rb = serde_json::to_vec(&resp).unwrap();
+                                let mut frame = Vec::with_capacity(4 + rb.len());
+                                frame.extend_from_slice(&(rb.len() as u32).to_le_bytes());
+                                frame.extend_from_slice(&rb);
+                                atrium_fdpass::send(
+                                    stream.as_raw_fd(),
+                                    &frame,
+                                    &[pd_r.as_raw_fd()],
+                                )
+                                .unwrap();
+                            }
+                        }
+                    }
+                    Some("remove_jail") | Some("reap") => {
+                        if val["kind"] == "remove_jail" {
+                            drop(held_procdesc_w.take());
+                        }
+                        let resp = JaildResponse::Ok;
+                        let rb = serde_json::to_vec(&resp).unwrap();
+                        jail_runner::write_jaild_frame(&mut stream, &rb).unwrap();
+                    }
+                    other => panic!("unexpected mock jaild request: {other:?}"),
+                }
+            }
+            drop(held_procdesc_w);
+        });
+
+        let mut r = recipe.clone();
+        r.limits.timeout_secs = timeout_secs;
+        let runner = FreeBsdJailRunner {
+            socket_path: sock_path,
+            fabrica_base_dir: base_dir.clone(),
+            toolchains_root: tc_root,
+            keep_work,
+            use_stdio: true,
+        };
+        let out_dir = scenario_dir.join("out");
+        fs::create_dir(&out_dir).unwrap();
+        let stage_opts = StageOpts {
+            source: SourceInput::Dir(&fixture.src_dir),
+            vendor: VendorInput::None,
+            patch_dir: None,
+            manifest_dir: None,
+            limits: FetchLimits::default(),
+        };
+        let res = build::build_from_recipe_with_backend(
+            &r,
+            stage_opts,
+            &runner,
+            &out_dir,
+            AuditOpts::default(),
+            false,
+        );
+        server.join().unwrap();
+        let reqs = seen_requests.lock().unwrap().clone();
+        let stdio_n = *seen_stdio_count.lock().unwrap();
+        (res, reqs, stdio_n, base_dir, out_dir)
+    };
+
+    // Arm 1: Happy path (keep_work = false) -> bundle built, RemoveJail sent, work dir cleaned up!
+    let (res1, reqs1, stdio1, base1, out1) =
+        run_mock_scenario("happy", MockMode::Success, false, 30);
+    let ok1 = res1.unwrap();
+    assert_eq!(ok1.audit.package.id, "org.atrium.jaildemo");
+    assert_eq!(stdio1, 3, "expected 3 SCM_RIGHTS stdio fds");
+    assert_eq!(reqs1.len(), 2);
+    assert_eq!(reqs1[0]["kind"], "create_jail");
+    assert_eq!(reqs1[1]["kind"], "remove_jail");
+    assert_eq!(reqs1[1]["name"], reqs1[0]["name"]);
+    assert!(out1.join("components.index").is_file());
+    assert_eq!(
+        fs::read_dir(&base1).unwrap().count(),
+        0,
+        "build_dir and work/ must be cleaned up when keep_work=false"
+    );
+
+    // Arm 2: keep_work = true -> RemoveJail STILL sent, root/src cleaned, work/ preserved!
+    let (res2, reqs2, _, base2, _) =
+        run_mock_scenario("keep_work", MockMode::Success, true, 30);
+    assert!(res2.is_ok());
+    assert!(reqs2.iter().any(|r| r["kind"] == "remove_jail"));
+    let kept_entries: Vec<PathBuf> = fs::read_dir(&base2)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(kept_entries.len(), 1);
+    assert!(kept_entries[0].join("work").is_dir(), "work/ must be kept");
+    assert!(!kept_entries[0].join("root").exists(), "root/ must be removed");
+    assert!(!kept_entries[0].join("src").exists(), "src/ must be removed");
+
+    // Arm 3: PolicyDenied -> fails cleanly, RAII guard still cleans up host dirs!
+    let (res3, reqs3, _, base3, _) =
+        run_mock_scenario("denied", MockMode::PolicyDenied, false, 30);
+    assert!(res3.unwrap_err().contains("PolicyDenied"));
+    assert!(reqs3.iter().any(|r| r["kind"] == "remove_jail"));
+    assert_eq!(fs::read_dir(&base3).unwrap().count(), 0);
+
+    // Arm 4: Timeout watchdog (1s) -> sends Reap(Kill) + RemoveJail and cleans up!
+    let started = std::time::Instant::now();
+    let (res4, reqs4, _, base4, _) =
+        run_mock_scenario("timeout", MockMode::HangForTimeout, false, 1);
+    let err4 = res4.unwrap_err();
+    assert!(err4.contains("wall-clock timeout"), "{err4}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "timeout watchdog took too long"
+    );
+    assert!(reqs4.iter().any(|r| r["kind"] == "reap" && r["signal"] == "Kill"));
+    assert!(reqs4.iter().any(|r| r["kind"] == "remove_jail"));
+    assert_eq!(fs::read_dir(&base4).unwrap().count(), 0);
+
+    // Arm 5: CLI validation — `--jaild-socket` without `--jail` fails closed;
+    //        symlinked `--jaild-socket` fails closed.
+    let fabrica_exe = PathBuf::from(env!("CARGO_BIN_EXE_fabrica"));
+    let recipe_file = tmp.path().join("r.toml");
+    fs::write(&recipe_file, toml::to_string(&recipe).unwrap()).unwrap();
+    let bad_cli = Command::new(&fabrica_exe)
+        .args([
+            "build",
+            recipe_file.to_str().unwrap(),
+            "--source-dir",
+            fixture.src_dir.to_str().unwrap(),
+            "--out",
+            tmp.path().join("bad_cli_out").to_str().unwrap(),
+            "--jaild-socket",
+            "/tmp/does-not-matter.sock",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_cli.status.success());
+    assert!(String::from_utf8_lossy(&bad_cli.stderr).contains("--jaild-socket requires --jail"));
+
+    let sym_sock = tmp.path().join("sym.sock");
+    std::os::unix::fs::symlink("/var/run/atrium/jaild.sock", &sym_sock).unwrap();
+    assert!(jail_runner::validate_jaild_socket_path(&sym_sock)
+        .unwrap_err()
+        .contains("symlinks"));
+}
+
+#[test]
+fn intermediate_symlink_host_file_exfiltration_refused_in_phase3() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Direct `find_built_artifact` check: hostile build replaces `target/release`
+    //    with a symlink pointing outside `work_root` to a host secret file.
+    let work_root = tmp.path().join("work");
+    let secret_host = tmp.path().join("host_secrets");
+    fs::create_dir_all(work_root.join("target")).unwrap();
+    fs::create_dir_all(&secret_host).unwrap();
+    fs::write(secret_host.join("hello"), b"\x7fELFSECRET_HOST_DATA").unwrap();
+    std::os::unix::fs::symlink(&secret_host, work_root.join("target/release")).unwrap();
+
+    let err = build::find_built_artifact(
+        &work_root,
+        &[PathBuf::from("target/release")],
+        "hello",
+    )
+    .unwrap_err();
+    assert!(err.contains("symlink"), "expected intermediate symlink refusal, got: {err}");
+
+    // Also refuse even when a LATER valid search dir exists: intermediate symlink
+    // anywhere in a searched path is hostile tampering and must fail closed immediately!
+    fs::create_dir_all(work_root.join("fallback")).unwrap();
+    fs::write(work_root.join("fallback/hello"), b"\x7fELFVALID").unwrap();
+    let err2 = build::find_built_artifact(
+        &work_root,
+        &[PathBuf::from("target/release"), PathBuf::from("fallback")],
+        "hello",
+    )
+    .unwrap_err();
+    assert!(err2.contains("symlink"), "{err2}");
+
+    // 2. Live end-to-end hostile CMakeLists.txt attack: during Phase 2, CMake replaces
+    //    `destdir/atrium/bin` (one level up from cmake_build) with a symlink to `secret_host`.
+    let src_dir = tmp.path().join("evil_cmake");
+    fs::create_dir_all(&src_dir).unwrap();
+    let cmakelists = format!(
+        r#"cmake_minimum_required(VERSION 3.16)
+project(evilcmake C)
+file(MAKE_DIRECTORY "${{CMAKE_BINARY_DIR}}/../destdir/atrium")
+file(CREATE_LINK "{}" "${{CMAKE_BINARY_DIR}}/../destdir/atrium/bin" SYMBOLIC)
+"#,
+        secret_host.display()
+    );
+    fs::write(src_dir.join("CMakeLists.txt"), &cmakelists).unwrap();
+    let lock_sha = fetch::sha256_hex(cmakelists.as_bytes());
+    fs::write(
+        src_dir.join("atrium.toml"),
+        "[app]\nid = \"org.atrium.evilcmake\"\nname = \"Evil\"\nversion = \"1.0.0\"\nentry = \"bin/hello\"\n",
+    )
+    .unwrap();
+    let recipe = Recipe::from_str(
+        &format!(
+            r#"[package]
+id = "org.atrium.evilcmake"
+kind = "app"
+version = "1.0.0"
+license = "MIT"
+
+[source]
+url = "https://github.com/atrium-os/evilcmake.git"
+commit = "{SAMPLE_COMMIT}"
+lock_sha256 = "{lock_sha}"
+
+[toolchain]
+layers = ["c-dev@2026.11"]
+arch = "amd64"
+
+[build]
+kind = "cmake"
+manifest = "atrium.toml"
+bins = ["hello"]
+"#
+        ),
+        ValidateOpts::default(),
+    )
+    .unwrap();
+    let out_dir = tmp.path().join("evil_out");
+    fs::create_dir(&out_dir).unwrap();
+    let err = build::build_from_recipe(
+        &recipe,
+        StageOpts {
+            source: SourceInput::Dir(&src_dir),
+            vendor: VendorInput::None,
+            patch_dir: None,
+            manifest_dir: None,
+            limits: FetchLimits::default(),
+        },
+        &out_dir,
+        AuditOpts::default(),
+    )
+    .unwrap_err();
+    assert!(err.contains("symlink"), "expected host-escape symlink refusal, got: {err}");
+    assert!(!out_dir.join("bin/hello").exists(), "secret file must never be staged");
+}
+
+#[test]
+fn exec_binary_fetch_dir_jaild_socket_and_gitattributes_smudge_hardening() {
+    use std::os::unix::net::UnixListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Bare binary name without `/` refused (no $PATH lookup).
+    assert!(fetch::validate_exec_binary(Path::new("opifex-fetch"), "opifex-fetch")
+        .unwrap_err()
+        .contains("explicit path"));
+
+    // 2. Binary sitting directly inside sticky `/tmp` refused even for non-root!
+    let direct_tmp_bin = PathBuf::from(format!("/tmp/fabrica-test-sticky-bin-{}", std::process::id()));
+    fs::write(&direct_tmp_bin, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&direct_tmp_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let bin_err = fetch::validate_exec_binary(&direct_tmp_bin, "opifex-fetch").unwrap_err();
+    let _ = fs::remove_file(&direct_tmp_bin);
+    assert!(bin_err.contains("world-writable immediate parent"), "{bin_err}");
+
+    // 3. `validate_fetch_dir` refuses leading `-`, `..`, symlinks, and world-writable dirs.
+    assert!(fetch::validate_fetch_dir(Path::new("-evil")).is_err());
+    assert!(fetch::validate_fetch_dir(Path::new("/tmp/../etc")).is_err());
+    let ww_dir = tmp.path().join("ww_mirror");
+    fs::create_dir(&ww_dir).unwrap();
+    fs::set_permissions(&ww_dir, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(fetch::validate_fetch_dir(&ww_dir)
+        .unwrap_err()
+        .contains("world-writable"));
+    let real_mirror = tmp.path().join("real_mirror");
+    fs::create_dir(&real_mirror).unwrap();
+    let sym_mirror = tmp.path().join("sym_mirror");
+    std::os::unix::fs::symlink(&real_mirror, &sym_mirror).unwrap();
+    assert!(fetch::validate_fetch_dir(&sym_mirror)
+        .unwrap_err()
+        .contains("symlinks"));
+
+    // 4. `validate_jaild_socket_path` refuses world-writable socket, sticky `/tmp` direct
+    //    parent, symlinked parent dir, and > 104 byte paths.
+    let sock_ok_dir = tmp.path().join("sock_dir");
+    fs::create_dir(&sock_ok_dir).unwrap();
+    let ww_sock = sock_ok_dir.join("ww.sock");
+    let _l1 = UnixListener::bind(&ww_sock).unwrap();
+    fs::set_permissions(&ww_sock, fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(fabrica::jail_runner::validate_jaild_socket_path(&ww_sock)
+        .unwrap_err()
+        .contains("world-writable"));
+
+    let direct_tmp_sock = PathBuf::from(format!("/tmp/fab-s-{}.sock", std::process::id()));
+    let _ = fs::remove_file(&direct_tmp_sock);
+    let _l2 = UnixListener::bind(&direct_tmp_sock).unwrap();
+    fs::set_permissions(&direct_tmp_sock, fs::Permissions::from_mode(0o600)).unwrap();
+    let sock_err = fabrica::jail_runner::validate_jaild_socket_path(&direct_tmp_sock).unwrap_err();
+    let _ = fs::remove_file(&direct_tmp_sock);
+    assert!(sock_err.contains("world-writable immediate parent"), "{sock_err}");
+
+    let sym_parent = tmp.path().join("sym_parent");
+    std::os::unix::fs::symlink(&sock_ok_dir, &sym_parent).unwrap();
+    let normal_sock = sock_ok_dir.join("ok.sock");
+    let _l3 = UnixListener::bind(&normal_sock).unwrap();
+    fs::set_permissions(&normal_sock, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(fabrica::jail_runner::validate_jaild_socket_path(&sym_parent.join("ok.sock"))
+        .unwrap_err()
+        .contains("symlinks"));
+
+    let long_sock = PathBuf::from(format!("/{}/a.sock", "x".repeat(100)));
+    assert!(fabrica::jail_runner::validate_jaild_socket_path(&long_sock)
+        .unwrap_err()
+        .contains("104"));
+
+    // 5. Hostile `.gitattributes` filter + poisoned ambient HOME/.gitconfig NEVER executes
+    //    when invoked via `fabrica build --fetch-cmd` (env_clear + GIT_CONFIG_GLOBAL=/dev/null)!
+    let poison_home = tmp.path().join("poison_home");
+    fs::create_dir(&poison_home).unwrap();
+    let canary = tmp.path().join("smudge_ran_canary");
+    fs::write(
+        poison_home.join(".gitconfig"),
+        format!("[filter \"pwn\"]\n\tsmudge = touch {}\n\tclean = cat\n", canary.display()),
+    )
+    .unwrap();
+    let work_repo = tmp.path().join("smudge_work");
+    let bare_repo = tmp.path().join("smudge_bare.git");
+    fs::create_dir(&work_repo).unwrap();
+    let fixture = create_fixture_crate(tmp.path(), "org.atrium.smudge", "1.0.0", "clean", None, "");
+    fetch::copy_dir_nofollow(&fixture.src_dir, &work_repo, FetchLimits::default(), true).unwrap();
+    fs::write(work_repo.join(".gitattributes"), "* filter=pwn\n").unwrap();
+    let git_init = |cwd: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .env("HOME", tmp.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    git_init(&work_repo, &["init", "-b", "main"]);
+    git_init(&work_repo, &["add", "."]);
+    git_init(&work_repo, &["commit", "-m", "smudge attr"]);
+    let commit = git_init(&work_repo, &["rev-parse", "HEAD"]);
+    git_init(tmp.path(), &["clone", "--bare", work_repo.to_str().unwrap(), bare_repo.to_str().unwrap()]);
+
+    let recipe_path = tmp.path().join("smudge_recipe.toml");
+    fs::write(
+        &recipe_path,
+        format!(
+            r#"[package]
+id = "org.atrium.smudge"
+kind = "app"
+version = "1.0.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "file://{}"
+commit = "{commit}"
+lock_sha256 = "{}"
+
+[toolchain]
+layers = ["rust@1.91.0"]
+arch = "amd64"
+
+[build]
+kind = "cargo"
+manifest = "atrium.toml"
+bins = ["hello"]
+"#,
+            bare_repo.display(),
+            fixture.lock_sha256
+        ),
+    )
+    .unwrap();
+    let dummy_fetch = tmp.path().join("dummy-fetch");
+    fs::write(&dummy_fetch, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&dummy_fetch, fs::Permissions::from_mode(0o755)).unwrap();
+    let out_smudge = tmp.path().join("out_smudge");
+    let cli = Command::new(env!("CARGO_BIN_EXE_fabrica"))
+        .env("HOME", &poison_home)
+        .env("GIT_CONFIG_GLOBAL", poison_home.join(".gitconfig"))
+        .args([
+            "build",
+            recipe_path.to_str().unwrap(),
+            "--fetch-cmd",
+            dummy_fetch.to_str().unwrap(),
+            "--allow-file-url",
+            "--out",
+            out_smudge.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(cli.status.success(), "{}", String::from_utf8_lossy(&cli.stderr));
+    assert!(!canary.exists(), "hostile .gitattributes smudge filter MUST NEVER execute!");
+}
+
+#[test]
+fn freebsd_jail_runner_exit_status_missing_procdesc_remove_failure_and_cmake_install_parity() {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    use fabrica::jail_runner::{self, FreeBsdJailRunner, JaildResponse};
+
+    // Verify in_jail_c_flags includes Meson relative prefix remapping for both root and subdir.
+    let cflags_root = build::in_jail_c_flags(None);
+    assert!(cflags_root.contains("-ffile-prefix-map=../../src=/src"), "{cflags_root}");
+    let cflags_sub = build::in_jail_c_flags(Some("apps/foo"));
+    assert!(cflags_sub.contains("-ffile-prefix-map=../../src/apps/foo=/src"), "{cflags_sub}");
+    assert!(cflags_sub.contains("-ffile-prefix-map=/build/src/apps/foo=/src"), "{cflags_sub}");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = create_fixture_crate(tmp.path(), "org.atrium.jailcheck", "1.0.0", "ok", None, "");
+    let recipe = make_recipe("org.atrium.jailcheck", "1.0.0", &fixture.lock_sha256, None, &[]);
+
+    #[derive(Clone, Copy)]
+    enum FaultMode {
+        NonZeroExit,
+        MissingProcdesc,
+        RemoveJailFails,
+    }
+
+    let run_fault = |label: &str, mode: FaultMode| {
+        let dir = tmp.path().join(label);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("jaild.sock");
+        let base = dir.join("base");
+        let tc = dir.join("layers");
+        fs::create_dir_all(&tc).unwrap();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen_c = Arc::clone(&seen);
+        let conns = match mode {
+            FaultMode::NonZeroExit => 2,      // CreateJail + RemoveJail
+            FaultMode::MissingProcdesc => 3,  // CreateJail + Reap(Kill) + RemoveJail
+            FaultMode::RemoveJailFails => 2,  // CreateJail + failing RemoveJail
+        };
+        let srv = thread::spawn(move || {
+            for _ in 0..conns {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut prefix = [0u8; 4];
+                let rec = atrium_fdpass::recv(stream.as_raw_fd(), &mut prefix, 8).unwrap();
+                if rec.n < 4 {
+                    stream.read_exact(&mut prefix[rec.n..]).unwrap();
+                }
+                let len = u32::from_le_bytes(prefix) as usize;
+                let mut body = vec![0u8; len];
+                stream.read_exact(&mut body).unwrap();
+                let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                seen_c.lock().unwrap().push(val.clone());
+
+                match val["kind"].as_str() {
+                    Some("create_jail") => match mode {
+                        FaultMode::MissingProcdesc => {
+                            drop(rec.fds);
+                            let resp = JaildResponse::JailCreated {
+                                jid: 7,
+                                pid: 77,
+                                procdesc_attached: false,
+                            };
+                            let rb = serde_json::to_vec(&resp).unwrap();
+                            jail_runner::write_jaild_frame(&mut stream, &rb).unwrap();
+                        }
+                        FaultMode::NonZeroExit | FaultMode::RemoveJailFails => {
+                            let mut pfds = [0i32; 2];
+                            // SAFETY: stack array of 2 i32s.
+                            assert_eq!(unsafe { libc::pipe(pfds.as_mut_ptr()) }, 0);
+                            // SAFETY: pipe succeeded.
+                            let pd_r = unsafe { OwnedFd::from_raw_fd(pfds[0]) };
+                            let mut pd_w = fs::File::from(unsafe { OwnedFd::from_raw_fd(pfds[1]) });
+                            if matches!(mode, FaultMode::NonZeroExit) {
+                                // Write non-zero exit status 42 into mock procdesc pipe.
+                                pd_w.write_all(&[42u8]).unwrap();
+                            }
+                            drop(pd_w);
+                            drop(rec.fds);
+                            let resp = JaildResponse::JailCreated {
+                                jid: 7,
+                                pid: 77,
+                                procdesc_attached: true,
+                            };
+                            let rb = serde_json::to_vec(&resp).unwrap();
+                            let mut frame = Vec::with_capacity(4 + rb.len());
+                            frame.extend_from_slice(&(rb.len() as u32).to_le_bytes());
+                            frame.extend_from_slice(&rb);
+                            atrium_fdpass::send(stream.as_raw_fd(), &frame, &[pd_r.as_raw_fd()])
+                                .unwrap();
+                        }
+                    },
+                    Some("remove_jail") => {
+                        let resp = if matches!(mode, FaultMode::RemoveJailFails) {
+                            JaildResponse::Error {
+                                detail: "simulated EBUSY unmount failure".into(),
+                            }
+                        } else {
+                            JaildResponse::Ok
+                        };
+                        let rb = serde_json::to_vec(&resp).unwrap();
+                        jail_runner::write_jaild_frame(&mut stream, &rb).unwrap();
+                    }
+                    Some("reap") => {
+                        let rb = serde_json::to_vec(&JaildResponse::Ok).unwrap();
+                        jail_runner::write_jaild_frame(&mut stream, &rb).unwrap();
+                    }
+                    other => panic!("unexpected mock jaild request: {other:?}"),
+                }
+            }
+        });
+
+        let runner = FreeBsdJailRunner {
+            socket_path: sock,
+            fabrica_base_dir: base.clone(),
+            toolchains_root: tc,
+            keep_work: false,
+            use_stdio: true,
+        };
+        let out_dir = dir.join("out");
+        fs::create_dir(&out_dir).unwrap();
+        let res = build::build_from_recipe_with_backend(
+            &recipe,
+            StageOpts {
+                source: SourceInput::Dir(&fixture.src_dir),
+                vendor: VendorInput::None,
+                patch_dir: None,
+                manifest_dir: None,
+                limits: FetchLimits::default(),
+            },
+            &runner,
+            &out_dir,
+            AuditOpts::default(),
+            false,
+        );
+        srv.join().unwrap();
+        let reqs = seen.lock().unwrap().clone();
+        (res, reqs, base)
+    };
+
+    // Arm A: Non-zero exit code 42 MUST NOT be swallowed!
+    let (res_nz, reqs_nz, base_nz) = run_fault("nonzero", FaultMode::NonZeroExit);
+    assert!(res_nz.unwrap_err().contains("exited with status 42"));
+    assert!(reqs_nz.iter().any(|r| r["kind"] == "remove_jail"));
+    assert_eq!(fs::read_dir(&base_nz).unwrap().count(), 0);
+
+    // Arm B: Missing procdesc MUST fail closed and Reap(Kill) + RemoveJail!
+    let (res_mp, reqs_mp, base_mp) = run_fault("missing_pd", FaultMode::MissingProcdesc);
+    assert!(res_mp.unwrap_err().contains("did not attach required procdesc"));
+    assert!(reqs_mp.iter().any(|r| r["kind"] == "reap" && r["signal"] == "Kill"));
+    assert!(reqs_mp.iter().any(|r| r["kind"] == "remove_jail"));
+    assert_eq!(fs::read_dir(&base_mp).unwrap().count(), 0);
+
+    // Arm C: Failing RemoveJail MUST fail closed AND skip remove_dir_all on root/build_dir!
+    let (res_rm, _, base_rm) = run_fault("remove_fail", FaultMode::RemoveJailFails);
+    assert!(res_rm.unwrap_err().contains("RemoveJail failed"));
+    let remaining: Vec<PathBuf> = fs::read_dir(&base_rm)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(remaining.len(), 1, "must NOT remove_dir_all when RemoveJail fails");
+    assert!(remaining[0].join("root").is_dir());
+    assert!(remaining[0].join("work").is_dir());
+
+    // Arm D: Multi-step CMake jailed build executes configure + build + install steps!
+    let cmake_src = tmp.path().join("jail_cmake_src");
+    fs::create_dir(&cmake_src).unwrap();
+    let cmakelists = "cmake_minimum_required(VERSION 3.16)\nproject(jcmake C)\n";
+    fs::write(cmake_src.join("CMakeLists.txt"), cmakelists).unwrap();
+    let cmake_lock = fetch::sha256_hex(cmakelists.as_bytes());
+    fs::write(
+        cmake_src.join("atrium.toml"),
+        "[app]\nid = \"org.atrium.jcmake\"\nname = \"JC\"\nversion = \"1.0.0\"\nentry = \"bin/hello\"\n",
+    )
+    .unwrap();
+    let cmake_recipe = Recipe::from_str(
+        &format!(
+            r#"[package]
+id = "org.atrium.jcmake"
+kind = "app"
+version = "1.0.0"
+license = "MIT"
+
+[source]
+url = "https://github.com/atrium-os/jcmake.git"
+commit = "{SAMPLE_COMMIT}"
+lock_sha256 = "{cmake_lock}"
+
+[toolchain]
+layers = ["c-dev@2026.11"]
+arch = "amd64"
+
+[build]
+kind = "cmake"
+manifest = "atrium.toml"
+bins = ["hello"]
+
+[output]
+strip = false
+"#
+        ),
+        ValidateOpts::default(),
+    )
+    .unwrap();
+
+    let cm_dir = tmp.path().join("jail_cmake_run");
+    fs::create_dir(&cm_dir).unwrap();
+    let cm_sock = cm_dir.join("jaild.sock");
+    let cm_base = cm_dir.join("base");
+    let cm_tc = cm_dir.join("layers");
+    fs::create_dir(&cm_tc).unwrap();
+    let cm_listener = UnixListener::bind(&cm_sock).unwrap();
+    let cm_steps = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let cm_steps_c = Arc::clone(&cm_steps);
+    let cm_srv = thread::spawn(move || {
+        // 3 steps * (CreateJail + RemoveJail) = 6 connections: configure, --build, --install!
+        for _ in 0..6 {
+            let (mut stream, _) = cm_listener.accept().unwrap();
+            let mut prefix = [0u8; 4];
+            let rec = atrium_fdpass::recv(stream.as_raw_fd(), &mut prefix, 8).unwrap();
+            if rec.n < 4 {
+                stream.read_exact(&mut prefix[rec.n..]).unwrap();
+            }
+            let len = u32::from_le_bytes(prefix) as usize;
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).unwrap();
+            let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            if val["kind"] == "create_jail" {
+                let argv: Vec<String> = val["exec"]["argv"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_string())
+                    .collect();
+                let mounts = val["mounts"].as_array().unwrap();
+                let host_work = PathBuf::from(
+                    mounts
+                        .iter()
+                        .find(|m| m["kind"] == "rw_nullfs")
+                        .unwrap()["source"]
+                        .as_str()
+                        .unwrap(),
+                );
+                if argv.iter().any(|a| a == "--build") {
+                    // Simulate cmake generating cmake_install.cmake so Step 3 triggers!
+                    fs::create_dir_all(host_work.join("build")).unwrap();
+                    fs::write(host_work.join("build/cmake_install.cmake"), "# mock\n").unwrap();
+                } else if argv.iter().any(|a| a == "--install") {
+                    // Simulate cmake --install populating destdir/atrium/bin/hello.
+                    fs::create_dir_all(host_work.join("destdir/atrium/bin")).unwrap();
+                    fs::write(
+                        host_work.join("destdir/atrium/bin/hello"),
+                        b"\x7fELFmock-cmake-installed",
+                    )
+                    .unwrap();
+                }
+                cm_steps_c.lock().unwrap().push(argv);
+                drop(rec.fds);
+                let mut pfds = [0i32; 2];
+                // SAFETY: stack array of 2 i32s.
+                assert_eq!(unsafe { libc::pipe(pfds.as_mut_ptr()) }, 0);
+                // SAFETY: pipe succeeded.
+                let pd_r = unsafe { OwnedFd::from_raw_fd(pfds[0]) };
+                let pd_w = unsafe { OwnedFd::from_raw_fd(pfds[1]) };
+                drop(pd_w);
+                let resp = JaildResponse::JailCreated {
+                    jid: 9,
+                    pid: 99,
+                    procdesc_attached: true,
+                };
+                let rb = serde_json::to_vec(&resp).unwrap();
+                let mut frame = Vec::with_capacity(4 + rb.len());
+                frame.extend_from_slice(&(rb.len() as u32).to_le_bytes());
+                frame.extend_from_slice(&rb);
+                atrium_fdpass::send(stream.as_raw_fd(), &frame, &[pd_r.as_raw_fd()]).unwrap();
+            } else {
+                let rb = serde_json::to_vec(&JaildResponse::Ok).unwrap();
+                jail_runner::write_jaild_frame(&mut stream, &rb).unwrap();
+            }
+        }
+    });
+
+    let cm_runner = FreeBsdJailRunner {
+        socket_path: cm_sock,
+        fabrica_base_dir: cm_base,
+        toolchains_root: cm_tc,
+        keep_work: false,
+        use_stdio: true,
+    };
+    let cm_out = cm_dir.join("out");
+    fs::create_dir(&cm_out).unwrap();
+    let cm_res = build::build_from_recipe_with_backend(
+        &cmake_recipe,
+        StageOpts {
+            source: SourceInput::Dir(&cmake_src),
+            vendor: VendorInput::None,
+            patch_dir: None,
+            manifest_dir: None,
+            limits: FetchLimits::default(),
+        },
+        &cm_runner,
+        &cm_out,
+        AuditOpts::default(),
+        false,
+    )
+    .unwrap();
+    cm_srv.join().unwrap();
+    assert_eq!(cm_res.audit.package.id, "org.atrium.jcmake");
+    let steps = cm_steps.lock().unwrap();
+    assert_eq!(steps.len(), 3, "expected configure + build + install steps");
+    assert!(steps[1].iter().any(|a| a == "--build"));
+    assert!(steps[2].iter().any(|a| a == "--install"));
+    assert!(steps[2].iter().any(|a| a == "/build/work/destdir/atrium"));
+}

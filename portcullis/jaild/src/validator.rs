@@ -24,6 +24,12 @@ pub fn validate_create(
     req: &CreateJailRequest,
     policy: &Policy,
 ) -> Result<(), JaildError> {
+    if claims_build_jail(req, policy) {
+        validate_build_jail(req, policy)?;
+        validate_host_identity(req)?;
+        resolve_sysfil(req, policy)?;
+        return Ok(());
+    }
     match &req.class {
         None => {
             validate_name(&req.name)?;
@@ -84,8 +90,15 @@ pub fn resolve_sysfil(
         Some(name) if matches!(req.class, Some(crate::protocol::JailClass::App { debug: true, .. })) => {
             Ok(Some(resolve(name)?.union(&resolve("develop")?)))
         }
-        Some(name) if name == "develop" && !matches!(req.class, Some(crate::protocol::JailClass::Develop { .. })) => {
-            Err(JaildError::PolicyViolation { rule: "sysfil.develop", detail: "the develop class is for workspaces".into() })
+        Some(name)
+            if name == "develop"
+                && !matches!(req.class, Some(crate::protocol::JailClass::Develop { .. }))
+                && !is_build_jail(req, policy) =>
+        {
+            Err(JaildError::PolicyViolation {
+                rule: "sysfil.develop",
+                detail: "the develop class is for workspaces or build jails".into(),
+            })
         }
         Some(name) => resolve(name).map(Some),
         None if policy.sysfil.required && req.exec.is_some() => Err(JaildError::PolicyViolation {
@@ -370,6 +383,91 @@ pub fn is_fenestra_daemon(req: &CreateJailRequest, policy: &Policy) -> bool {
         && matches!(req.network, NetworkConfig::Isolated)
         && without_devices_or_children(req)
         && !req.allow_mlock
+}
+
+/// Whether `req` touches the build-jail namespace, root, mount tree, or
+/// `_fabrica` UID/GID and must therefore be held strictly to `[build_jails]`
+/// (never falling through to generic service validation).
+pub fn claims_build_jail(req: &CreateJailRequest, policy: &Policy) -> bool {
+    let sources: Vec<&str> = req.mounts.iter().map(|m| m.source.as_str()).collect();
+    policy.claims_build_jail(
+        &req.name,
+        &req.path,
+        req.exec.as_ref().map(|e| e.uid),
+        req.exec.as_ref().map(|e| e.gid),
+        &sources,
+    )
+}
+
+/// Validate a disposable air-gapped build jail (`[build_jails]`,
+/// docs/spec/fabrica.md §4.2.1) fail-closed and return its four mandatory
+/// `rctl` bounds (`memoryuse`, `pcpu`, `maxproc`, per-process `wallclock`).
+pub fn validate_build_jail(
+    req: &CreateJailRequest,
+    policy: &Policy,
+) -> Result<jaild_policy::BuildJailRctl, JaildError> {
+    let Some(bj) = policy.build_jails.as_ref() else {
+        return Err(JaildError::PolicyViolation {
+            rule:   "build_jail.disabled",
+            detail: "policy has no [build_jails] section".into(),
+        });
+    };
+    let mounts: Vec<jaild_policy::BuildMount<'_>> = req
+        .mounts
+        .iter()
+        .map(|m| jaild_policy::BuildMount {
+            source: m.source.as_str(),
+            dest: m.dest.as_str(),
+            kind: match m.kind {
+                MountKind::RoNullfs => jaild_policy::BuildMountKind::RoNullfs,
+                MountKind::RwNullfs => jaild_policy::BuildMountKind::RwNullfs,
+                MountKind::Tmpfs => jaild_policy::BuildMountKind::Tmpfs,
+            },
+            noexec: m.noexec,
+            has_owner: m.owner.is_some(),
+        })
+        .collect();
+    let env_pairs: Vec<(&str, &str)> = req
+        .exec
+        .as_ref()
+        .map(|e| e.env.iter().map(|kv| (kv.key.as_str(), kv.value.as_str())).collect())
+        .unwrap_or_default();
+    let exec = req.exec.as_ref().map(|e| jaild_policy::BuildExec {
+        path: e.path.as_str(),
+        argv: e.argv.as_slice(),
+        env: env_pairs.as_slice(),
+        uid: e.uid,
+        gid: e.gid,
+        groups: e.groups.as_slice(),
+        cwd: e.cwd.as_deref(),
+        has_listen: !e.listen.is_empty(),
+        ready: e.ready,
+    });
+    let view = jaild_policy::BuildJailRequest {
+        name: req.name.as_str(),
+        path: req.path.as_str(),
+        has_class: req.class.is_some(),
+        children_max: req.children_max,
+        devfs_ruleset: req.devfs_ruleset,
+        network_isolated: matches!(req.network, NetworkConfig::Isolated),
+        allow_mlock: req.allow_mlock,
+        allow_tessera_keys: req.allow_tessera_keys,
+        has_fuse: req.fuse.is_some(),
+        has_devfs_grants: req.devfs_grant.is_some() || !req.devfs_grants.is_empty(),
+        has_devices: !req.devices.is_empty(),
+        syscall_profile: req.syscall_profile.as_deref(),
+        rctl_memoryuse_mb: req.rctl.as_ref().and_then(|r| r.memoryuse_mb),
+        rctl_pcpu: req.rctl.as_ref().and_then(|r| r.pcpu),
+        mounts: mounts.as_slice(),
+        exec,
+    };
+    bj.validate_request(&view, policy)
+        .map_err(|v| JaildError::PolicyViolation { rule: v.rule, detail: v.detail })
+}
+
+/// Whether `req` is a validated disposable air-gapped build jail (`[build_jails]`).
+pub fn is_build_jail(req: &CreateJailRequest, policy: &Policy) -> bool {
+    claims_build_jail(req, policy) && validate_build_jail(req, policy).is_ok()
 }
 
 /// The pf tag the `CRYPTA_OUTER` rules key on (vpn.md §5.4).
@@ -3328,5 +3426,103 @@ mod tests {
         }
         r.exec.as_mut().unwrap().cwd = Some("/home/app2001".into());
         assert_eq!(rule_of(validate_create(&r, &p)), "ok");
+    }
+
+    #[test]
+    fn fabrica_build_jail_passes_and_fails_closed() {
+        use crate::protocol::RctlLimits;
+        let p = load_sample_policy();
+        let m = |src: &str, dest: &str, kind: MountKind, noexec: bool| MountSpec {
+            source: src.into(),
+            dest: dest.into(),
+            kind,
+            size_mb: None,
+            owner: None,
+            noexec,
+        };
+        let valid = || {
+            let mut r = instance_req(
+                "system-fabrica-edit-r1",
+                "/var/db/atrium/fabrica/edit-r1/root",
+                "/atrium/toolchains/rust/bin/cargo",
+                true,
+            );
+            r.network = NetworkConfig::Isolated;
+            r.devfs_ruleset = 22;
+            r.syscall_profile = Some("develop".into());
+            r.rctl = Some(RctlLimits { memoryuse_mb: Some(4096), pcpu: Some(400) });
+            r.mounts = vec![
+                m("/var/db/atrium/fabrica/edit-r1/src", "/build/src", MountKind::RoNullfs, true),
+                m("/var/db/atrium/fabrica/edit-r1/vendor", "/build/vendor", MountKind::RoNullfs, true),
+                m("/var/lib/atrium/layers/rust@1.91.0", "/atrium/toolchains/rust", MountKind::RoNullfs, false),
+                m("/lib", "/lib", MountKind::RoNullfs, false),
+                m("/libexec", "/libexec", MountKind::RoNullfs, false),
+                m("/usr/lib", "/usr/lib", MountKind::RoNullfs, false),
+                m("/usr/bin", "/usr/bin", MountKind::RoNullfs, false),
+                m("/bin", "/bin", MountKind::RoNullfs, false),
+                m("/var/db/atrium/fabrica/edit-r1/work", "/build/work", MountKind::RwNullfs, false),
+            ];
+            let e = r.exec.as_mut().unwrap();
+            e.uid = 65058;
+            e.gid = 65058;
+            e.cwd = Some("/build/src".into());
+            e.env = vec![
+                EnvPair { key: "PATH".into(), value: "/atrium/toolchains/rust/bin:/usr/bin:/bin".into() },
+                EnvPair { key: "CARGO_NET_OFFLINE".into(), value: "true".into() },
+                EnvPair { key: "SOURCE_DATE_EPOCH".into(), value: "1796572800".into() },
+            ];
+            r
+        };
+
+        let ok = valid();
+        assert!(is_build_jail(&ok, &p));
+        assert_eq!(rule_of(validate_create(&ok, &p)), "ok");
+        assert!(resolve_sysfil(&ok, &p).unwrap().is_some());
+
+        // Network egress refused.
+        let mut net = valid();
+        net.network = NetworkConfig::Routed { mac: "02:00:00:00:00:01".into(), grants: None, fib: None };
+        assert_eq!(rule_of(validate_create(&net, &p)), "build_jail.network");
+        let mut dis = valid();
+        dis.network = NetworkConfig::Disable;
+        assert_eq!(rule_of(validate_create(&dis, &p)), "build_jail.network");
+
+        // Arca/service sockets, /etc/atrium, /usr/home, tmpfs refused.
+        for bad in [
+            m("/atrium/sockets/arca", "/atrium/sockets/arca", MountKind::RwNullfs, false),
+            m("/atrium/sockets", "/atrium/sockets", MountKind::RoNullfs, false),
+            m("/etc/atrium", "/etc/atrium", MountKind::RoNullfs, false),
+            m("/var/db/arca", "/var/db/arca", MountKind::RwNullfs, false),
+            m("/usr/home/alice", "/home/alice", MountKind::RwNullfs, false),
+            m("tmpfs", "/tmp", MountKind::Tmpfs, false),
+        ] {
+            let mut r = valid();
+            r.mounts.push(bad);
+            assert_ne!(rule_of(validate_create(&r, &p)), "ok");
+        }
+
+        // Root UID / wrong UID / missing rctl refused.
+        let mut root_uid = valid();
+        root_uid.exec.as_mut().unwrap().uid = 0;
+        assert_eq!(rule_of(validate_create(&root_uid, &p)), "build_jail.exec.uid");
+        let mut no_rctl = valid();
+        no_rctl.rctl = None;
+        assert_eq!(rule_of(validate_create(&no_rctl, &p)), "build_jail.rctl.missing");
+
+        // Non-build-jail name trying to use _fabrica UID 65058 or fabrica paths fails closed.
+        let mut spoof = req_default();
+        spoof.exec = Some(ExecSpec {
+            cwd: None,
+            groups: vec![],
+            path: "/usr/local/bin/atrium-frescod".into(),
+            argv: vec!["atrium-frescod".into()],
+            env: vec![],
+            uid: 65058,
+            gid: 65058,
+            stdio: false,
+            listen: Vec::new(),
+            ready: false,
+        });
+        assert_eq!(rule_of(validate_create(&spoof, &p)), "build_jail.name");
     }
 }

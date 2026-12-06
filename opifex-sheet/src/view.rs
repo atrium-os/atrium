@@ -493,4 +493,47 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn source_provenance_renders_quiet_without_breaking_cta_or_guard_geometry() {
+        let published_line = "Source: github.com/atrium-os/atrium@a1b2c3d4e5f6 (cargo)";
+        let with_src = Sheet::new(Described {
+            source_summary: Some(published_line.into()),
+            ..described(None)
+        });
+        let without_src = Sheet::new(described(None));
+
+        for (sheet, expected) in [
+            (&with_src, published_line),
+            (&without_src, opifex::proto::SOURCE_NOT_PUBLISHED),
+        ] {
+            let lines = sheet.lines().len() + 1;
+            let (w, _h) = size(lines, 1.0);
+            let r = rows(lines, w, 1.0);
+            let g = guard(lines, w, 1.0);
+            assert_eq!(hit(lines, w, 1.0, r[0].x + 5.0, r[0].y + 5.0), Some(0));
+            assert_eq!(hit(lines, w, 1.0, r[1].x + 5.0, r[1].y + 5.0), Some(1));
+            assert!(g.contains(r[0].x + 1.0, r[0].y + 1.0));
+            assert!(g.contains(r[1].x + 1.0, r[1].y + r[1].h - 1.0));
+
+            for theme in [Semantic::LIGHT, Semantic::DARK] {
+                let (rects, texts) = capture_draw(Some(7), theme, sheet, lines, 1.0, 1.0);
+                // Published or absent source line renders in text_secondary (Tone::Quiet).
+                assert!(
+                    texts.iter().any(|tr| {
+                        tr.font_id == 1
+                            && tr.text == expected
+                            && same_rgba([tr.r, tr.g, tr.b, tr.a], theme.text_secondary())
+                    }),
+                    "expected quiet source provenance text {expected:?} to render"
+                );
+                // Strictly <= 1 solid accent_fill CTA per sheet.
+                let cta_count = rects
+                    .iter()
+                    .filter(|rp| same_rgba([rp.r, rp.g, rp.b, rp.a], theme.accent_fill()))
+                    .count();
+                assert_eq!(cta_count, 1);
+            }
+        }
+    }
 }

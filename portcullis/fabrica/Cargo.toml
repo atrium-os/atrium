@@ -22,7 +22,9 @@ opifex-catalog   = { path = "../opifex-catalog" }
 portcullis-toml  = { path = "../portcullis-toml" }
 portcullis-sig   = { path = "../portcullis-sig" }
 portcullis-trust = { path = "../portcullis-trust" }
+atrium-fdpass    = { path = "../../atrium-fdpass" }
 serde            = { version = "1", features = ["derive"] }
+serde_json       = "1"
 toml             = "0.8"
 sha2             = "0.10"
 libc             = "0.2"

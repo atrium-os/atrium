@@ -10,24 +10,38 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 
-use crate::recipe::{is_safe_rel_path, Recipe, MAX_REL_PATH_BYTES};
+use crate::recipe::{
+    backend_lockfile_name, is_lower_hex, is_safe_rel_path, validate_url, Recipe, MAX_REL_PATH_BYTES,
+};
 
 /// Default hard bounds against archive bombs and hostile trees.
 pub const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_MAX_UNPACKED_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_MAX_ENTRIES: usize = 100_000;
+/// Default wall-clock timeout for a Phase 1 network fetch (git or `opifex-fetch`).
+pub const DEFAULT_FETCH_TIMEOUT_SECS: u64 = 300;
 const MAX_PATH_DEPTH: usize = 64;
 const MAX_TAR_PATH_LEN: usize = 512;
 const MAX_PAX_BYTES: u64 = 64 * 1024;
 const MAX_LOCKFILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PATCH_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PATCH_TARGET_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_GOT_LINE_BYTES: usize = 4096;
+const MAX_FETCH_LOG_BYTES: usize = 256 * 1024;
+const MAX_LS_TREE_BYTES: usize = 16 * 1024 * 1024;
+const SYSTEM_OPIFEX_FETCH_BIN: &str = "/usr/local/bin/opifex-fetch";
+const SYSTEM_PORTCULLIS_BIN: &str = "/usr/local/bin/portcullis";
 
 #[derive(Debug, Clone, Copy)]
 pub struct FetchLimits {
@@ -48,10 +62,43 @@ impl Default for FetchLimits {
     }
 }
 
+/// Configuration for Phase 1 networked fetching via jailed `opifex-fetch`
+/// (or offline mirror `opifex-fetch --dir <mirror>`) and hardened `git`.
+#[derive(Debug, Clone)]
+pub struct OpifexFetchConfig {
+    /// Explicit path to `opifex-fetch` (or a launcher speaking the exact
+    /// `opifex::fetch` JSON-line stdin/stdout protocol). Validated strictly
+    /// (regular file, executable, no symlinks, not world-writable, no setuid)
+    /// before execution.
+    pub fetch_cmd: Option<PathBuf>,
+    /// Optional local mirror directory passed to `opifex-fetch --dir <mirror>`
+    /// for offline/CI tests.
+    pub fetch_dir: Option<PathBuf>,
+    /// Allow `file://` URLs for local `git` fixture tests ONLY (default `false`;
+    /// `opifex-fetch` always requires plain `https://`).
+    pub allow_local_file_url: bool,
+    /// Wall-clock timeout for a single Phase 1 fetch operation.
+    pub timeout: Duration,
+}
+
+impl Default for OpifexFetchConfig {
+    fn default() -> Self {
+        Self {
+            fetch_cmd: None,
+            fetch_dir: None,
+            allow_local_file_url: false,
+            timeout: Duration::from_secs(DEFAULT_FETCH_TIMEOUT_SECS),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum SourceInput<'a> {
     Dir(&'a Path),
     Archive(&'a Path),
+    /// Fetch pinned archive (`archive_sha256`) via `opifex-fetch` or pinned git
+    /// commit (`commit`) via hardened `git`.
+    Fetch(&'a OpifexFetchConfig),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -59,6 +106,8 @@ pub enum VendorInput<'a> {
     None,
     Dir(&'a Path),
     Archive(&'a Path),
+    /// Fetch pinned vendor tarball (`vendor_url` + `vendor_sha256`) via `opifex-fetch`.
+    Fetch(&'a OpifexFetchConfig),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -87,12 +136,12 @@ pub struct StagedInputs {
 }
 
 /// Execute Phase 1 inside an empty `stage_root`:
-/// 1. Stage source (verifying archive SHA-256 BEFORE unpacking if archive).
-/// 2. Stage vendor (verifying archive SHA-256 BEFORE unpacking if archive).
-/// 3. Verify `Cargo.lock` SHA-256 matches `recipe.source.lock_sha256`.
+/// 1. Stage source (local dir, local verified tar, hardened `git` commit, or `opifex-fetch` verified tar).
+/// 2. Stage vendor (optional local dir, local verified tar, or `opifex-fetch` verified tar).
+/// 3. Verify backend lockfile (`Cargo.lock` / `CMakeLists.txt` / `meson.build`) SHA-256 matches `recipe.source.lock_sha256`.
 /// 4. Verify and apply every `[[patch]]` in order (pure Rust unified diff).
 /// 5. Verify `atrium.toml` exists as a regular non-symlink file.
-/// 6. Write Fabrica's offline `.cargo/config.toml` pointing `crates-io` to `vendor/`.
+/// 6. For Cargo builds, write Fabrica's offline `.cargo/config.toml` pointing `crates-io` to `vendor/`.
 pub fn stage_inputs(
     recipe: &Recipe,
     stage_root: &Path,
@@ -117,7 +166,7 @@ pub fn stage_inputs(
     // 1. Stage source tree (forbidding upstream `.cargo/` config injection).
     match opts.source {
         SourceInput::Dir(dir) => {
-            copy_tree_safe(dir, &src_dir, opts.limits, true)?;
+            copy_dir_nofollow(dir, &src_dir, opts.limits, true)?;
         }
         SourceInput::Archive(archive_path) => {
             let expected = recipe.source.archive_sha256.as_deref().ok_or_else(|| {
@@ -125,6 +174,31 @@ pub fn stage_inputs(
                     .to_string()
             })?;
             extract_verified_tar(archive_path, expected, &src_dir, opts.limits, true)?;
+        }
+        SourceInput::Fetch(cfg) => {
+            if let Some(expected_sha) = recipe.source.archive_sha256.as_deref() {
+                fetch_via_opifex_fetch(
+                    &recipe.source.url,
+                    expected_sha,
+                    &src_dir,
+                    opts.limits,
+                    true,
+                    cfg,
+                )?;
+            } else if let Some(commit) = recipe.source.commit.as_deref() {
+                fetch_git_commit(
+                    &recipe.source.url,
+                    commit,
+                    &src_dir,
+                    opts.limits,
+                    cfg.allow_local_file_url,
+                    cfg.timeout,
+                )?;
+            } else {
+                return Err(
+                    "Phase 1 fetch requires [source].archive_sha256 or [source].commit".into(),
+                );
+            }
         }
     }
 
@@ -140,7 +214,7 @@ pub fn stage_inputs(
             false
         }
         VendorInput::Dir(dir) => {
-            copy_tree_safe(dir, &vendor_dir, opts.limits, false)?;
+            copy_dir_nofollow(dir, &vendor_dir, opts.limits, false)?;
             true
         }
         VendorInput::Archive(archive_path) => {
@@ -151,6 +225,18 @@ pub fn stage_inputs(
             extract_verified_tar(archive_path, expected, &vendor_dir, opts.limits, false)?;
             true
         }
+        VendorInput::Fetch(cfg) => match (&recipe.source.vendor_url, &recipe.source.vendor_sha256) {
+            (Some(url), Some(sha)) => {
+                fetch_via_opifex_fetch(url, sha, &vendor_dir, opts.limits, false, cfg)?;
+                true
+            }
+            (None, None) => false,
+            _ => {
+                return Err(
+                    "recipe [source].vendor_url and vendor_sha256 must be paired".into(),
+                );
+            }
+        },
     };
 
     // Resolve optional subdir strictly without following symlinks.
@@ -159,14 +245,16 @@ pub fn stage_inputs(
         None => src_dir.clone(),
     };
 
-    // 3. Verify Cargo.lock SHA-256 BEFORE applying patches or running cargo.
-    let lock_path = crate_dir.join("Cargo.lock");
+    // 3. Verify backend lockfile (`Cargo.lock`, `CMakeLists.txt`, or `meson.build`)
+    //    SHA-256 BEFORE applying patches or running any compiler.
+    let lockfile_name = backend_lockfile_name(&recipe.build.kind)?;
+    let lock_path = crate_dir.join(lockfile_name);
     let lock_bytes = opifex::content::read_regular_nofollow(&lock_path, MAX_LOCKFILE_BYTES)
-        .map_err(|e| format!("failed to read Cargo.lock: {e}"))?;
+        .map_err(|e| format!("failed to read {lockfile_name}: {e}"))?;
     let actual_lock_sha = sha256_hex(&lock_bytes);
     if actual_lock_sha != recipe.source.lock_sha256 {
         return Err(format!(
-            "Cargo.lock SHA-256 mismatch: expected {}, got {}",
+            "{lockfile_name} SHA-256 mismatch: expected {}, got {}",
             recipe.source.lock_sha256, actual_lock_sha
         ));
     }
@@ -192,10 +280,12 @@ pub fn stage_inputs(
             apply_unified_patch_safe(&crate_dir, patch_text)
                 .map_err(|e| format!("patch {:?}: {e}", patch.path))?;
         }
-        // Re-verify Cargo.lock was not altered by any patch.
-        let lock_after = opifex::content::read_regular_nofollow(&lock_path, MAX_LOCKFILE_BYTES)?;
-        if sha256_hex(&lock_after) != recipe.source.lock_sha256 {
-            return Err("Cargo.lock changed after applying patches (refused)".into());
+        // Re-verify Cargo.lock was not altered by any patch for Cargo builds.
+        if recipe.build.kind == "cargo" {
+            let lock_after = opifex::content::read_regular_nofollow(&lock_path, MAX_LOCKFILE_BYTES)?;
+            if sha256_hex(&lock_after) != recipe.source.lock_sha256 {
+                return Err("Cargo.lock changed after applying patches (refused)".into());
+            }
         }
     }
 
@@ -205,22 +295,24 @@ pub fn stage_inputs(
     let _ = opifex::content::read_regular_nofollow(&manifest_path, opifex::content::MAX_MANIFEST)
         .map_err(|e| format!("build.manifest {:?}: {e}", recipe.build.manifest))?;
 
-    // 6. Write authoritative offline Cargo configuration pointing crates-io
-    // strictly to the verified vendor directory (even if empty, preventing any
-    // network access).
-    let config_text = render_offline_cargo_config(&vendor_dir)?;
+    // 6. For Cargo builds, write authoritative offline Cargo configuration
+    //    pointing crates-io strictly to the verified vendor directory (even if
+    //    empty, preventing any network access).
     let cargo_config_path = cargo_home.join("config.toml");
-    write_file_excl_nofollow(&cargo_config_path, config_text.as_bytes(), 0o444)?;
+    if recipe.build.kind == "cargo" {
+        let config_text = render_offline_cargo_config(&vendor_dir)?;
+        write_file_excl_nofollow(&cargo_config_path, config_text.as_bytes(), 0o444)?;
 
-    // Also place Fabrica's offline config at `<src_dir>/.cargo/config.toml`
-    // (safe because Phase 1 rejected any pre-existing upstream `.cargo/`).
-    let src_dot_cargo = src_dir.join(".cargo");
-    create_dir_strict(&src_dot_cargo, 0o755)?;
-    write_file_excl_nofollow(
-        &src_dot_cargo.join("config.toml"),
-        config_text.as_bytes(),
-        0o444,
-    )?;
+        // Also place Fabrica's offline config at `<src_dir>/.cargo/config.toml`
+        // (safe because Phase 1 rejected any pre-existing upstream `.cargo/`).
+        let src_dot_cargo = src_dir.join(".cargo");
+        create_dir_strict(&src_dot_cargo, 0o755)?;
+        write_file_excl_nofollow(
+            &src_dot_cargo.join("config.toml"),
+            config_text.as_bytes(),
+            0o444,
+        )?;
+    }
 
     Ok(StagedInputs {
         src_dir,
@@ -335,8 +427,30 @@ pub fn extract_verified_tar(
     }
 
     // Rewind the same file descriptor (eliminates TOCTOU between verify and extract).
+    extract_tar_from_verified_fd(
+        file,
+        &archive_path.display().to_string(),
+        magic,
+        magic_len,
+        dest,
+        limits,
+        forbid_dot_cargo,
+    )
+}
+
+/// Extract a `.tar` or `.tar.gz` from an ALREADY SHA-256-verified, open regular
+/// file descriptor by rewinding that exact fd (zero TOCTOU).
+fn extract_tar_from_verified_fd(
+    mut file: fs::File,
+    label: &str,
+    magic: [u8; 2],
+    magic_len: usize,
+    dest: &Path,
+    limits: FetchLimits,
+    forbid_dot_cargo: bool,
+) -> Result<(usize, u64), String> {
     file.seek(SeekFrom::Start(0))
-        .map_err(|e| format!("{}: seek failed: {e}", archive_path.display()))?;
+        .map_err(|e| format!("{label}: seek failed: {e}"))?;
 
     let is_gzip = magic_len == 2 && magic == [0x1f, 0x8b];
     if is_gzip {
@@ -357,6 +471,966 @@ pub fn extract_verified_tar(
         let mut bounded_stream = file.take(limits.max_archive_bytes);
         extract_tar_stream(&mut bounded_stream, dest, limits, forbid_dot_cargo)
     }
+}
+
+/// Enforce safe ancestor directory invariants on a canonicalized path `canon`:
+/// - refuses symlink ancestors;
+/// - refuses ANY world-writable immediate parent (`depth == 0`, even sticky `/tmp`);
+/// - refuses world-writable non-sticky higher ancestors (`depth >= 1`);
+/// - when `euid == 0`, enforces root ownership (`uid == 0`) and non-group-writable
+///   (`mode & 0o020 == 0`) on EVERY ancestor (`depth >= 0`).
+pub(crate) fn check_safe_ancestors(canon: &Path, label: &str) -> Result<(), String> {
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    for (depth, anc) in canon.ancestors().skip(1).enumerate() {
+        let pm = fs::symlink_metadata(anc)
+            .map_err(|e| format!("{label} ancestor {}: {e}", anc.display()))?;
+        if pm.file_type().is_symlink() {
+            return Err(format!(
+                "{label} {}: refusing symlinked ancestor {}",
+                canon.display(),
+                anc.display()
+            ));
+        }
+        let pmode = pm.mode();
+        if depth == 0 && pmode & 0o002 != 0 {
+            return Err(format!(
+                "{label} {}: refusing world-writable immediate parent {} (mode {:04o})",
+                canon.display(),
+                anc.display(),
+                pmode & 0o7777
+            ));
+        }
+        if depth >= 1 && (pmode & 0o002 != 0) && (pmode & 0o1000 == 0) {
+            return Err(format!(
+                "{label} {}: refusing world-writable non-sticky ancestor {} (mode {:04o})",
+                canon.display(),
+                anc.display(),
+                pmode & 0o7777
+            ));
+        }
+        if euid == 0 {
+            if pm.uid() != 0 {
+                return Err(format!(
+                    "{label} {}: ancestor {} must be root-owned when invoked as root (uid={})",
+                    canon.display(),
+                    anc.display(),
+                    pm.uid()
+                ));
+            }
+            if (pmode & 0o020 != 0) && (pmode & 0o1000 == 0 || depth == 0) {
+                return Err(format!(
+                    "{label} {}: refusing group-writable ancestor {} when invoked as root (mode {:04o})",
+                    canon.display(),
+                    anc.display(),
+                    pmode & 0o7777
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Strictly validate an external helper binary path (`opifex-fetch`, `git`, `portcullis`)
+/// before executing it: refuses bare names without `/`, symlinks, non-regular files,
+/// world-writable files, setuid/setgid binaries, non-executable files, world-writable
+/// immediate parent (even sticky), world-writable non-sticky ancestors, and
+/// non-root-owned or group-writable binaries/ancestors when invoked as root.
+pub fn validate_exec_binary(p: &Path, label: &str) -> Result<PathBuf, String> {
+    let raw = p
+        .to_str()
+        .ok_or_else(|| format!("{label}: binary path is not valid UTF-8"))?;
+    if raw.is_empty() {
+        return Err(format!("{label}: binary path must not be empty"));
+    }
+    if !raw.contains('/') {
+        return Err(format!(
+            "{label} {raw:?}: explicit path containing `/` is required (refusing $PATH lookup)"
+        ));
+    }
+    if raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(format!("{label}: binary path contains control characters"));
+    }
+    let meta = fs::symlink_metadata(p)
+        .map_err(|e| format!("{label} {}: {e}", p.display()))?;
+    check_exec_binary_meta(p, &meta, label)?;
+
+    let canon = fs::canonicalize(p)
+        .map_err(|e| format!("{label} {}: {e}", p.display()))?;
+    if !canon.is_absolute() {
+        return Err(format!(
+            "{label} {} did not resolve to an absolute path",
+            p.display()
+        ));
+    }
+    let canon_meta = fs::symlink_metadata(&canon)
+        .map_err(|e| format!("{label} {}: {e}", canon.display()))?;
+    check_exec_binary_meta(&canon, &canon_meta, label)?;
+    if (canon_meta.dev(), canon_meta.ino()) != (meta.dev(), meta.ino()) {
+        return Err(format!(
+            "{label} {} changed during verification",
+            p.display()
+        ));
+    }
+    check_safe_ancestors(&canon, label)?;
+    Ok(canon)
+}
+
+fn check_exec_binary_meta(p: &Path, meta: &fs::Metadata, label: &str) -> Result<(), String> {
+    if meta.file_type().is_symlink() {
+        return Err(format!("{label} {}: symlinks are refused", p.display()));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!("{label} {}: not a regular file", p.display()));
+    }
+    let mode = meta.mode();
+    if mode & 0o002 != 0 {
+        return Err(format!(
+            "{label} {}: refusing world-writable binary (mode {:04o})",
+            p.display(),
+            mode & 0o7777
+        ));
+    }
+    if mode & 0o6000 != 0 {
+        return Err(format!(
+            "{label} {}: refusing setuid/setgid binary (mode {:04o})",
+            p.display(),
+            mode & 0o7777
+        ));
+    }
+    if mode & 0o111 == 0 {
+        return Err(format!(
+            "{label} {}: binary is not executable (mode {:04o})",
+            p.display(),
+            mode & 0o7777
+        ));
+    }
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if euid == 0 {
+        if meta.uid() != 0 {
+            return Err(format!(
+                "{label} {}: must be root-owned when invoked as root",
+                p.display()
+            ));
+        }
+        if mode & 0o020 != 0 {
+            return Err(format!(
+                "{label} {}: refusing group-writable binary when invoked as root",
+                p.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Hardened `-c key=val` config flags passed to EVERY Phase 1 `git` invocation
+/// using a fail-closed protocol allowlist (`protocol.allow=never` +
+/// `protocol.https.allow=always`, plus `protocol.file.allow=always` ONLY when
+/// explicit local-test opt-in `allow_local_file_url` is enabled).
+pub fn git_hardened_config_args(allow_local_file_url: bool) -> Vec<String> {
+    let mut pairs: Vec<&str> = vec![
+        "core.hooksPath=/dev/null",
+        "core.fsmonitor=false",
+        "core.symlinks=false",
+        "core.autocrlf=false",
+        "core.attributesfile=/dev/null",
+        "core.sshCommand=/usr/bin/false",
+        "core.protectHFS=true",
+        "core.protectNTFS=true",
+        "protocol.allow=never",
+        "protocol.https.allow=always",
+        "http.followRedirects=initial",
+        "http.sslVerify=true",
+        "credential.helper=",
+        "submodule.recurse=false",
+        "transfer.fsckObjects=true",
+        "fetch.fsckObjects=true",
+        "gc.auto=0",
+        "maintenance.auto=false",
+        "filter.lfs.smudge=",
+        "filter.lfs.clean=",
+        "filter.lfs.process=",
+        "filter.lfs.required=false",
+    ];
+    if allow_local_file_url {
+        pairs.push("protocol.file.allow=always");
+    }
+    let mut args = Vec::with_capacity(pairs.len() * 2);
+    for kv in pairs {
+        args.push("-c".into());
+        args.push(kv.into());
+    }
+    args
+}
+
+fn resolve_system_git() -> Result<PathBuf, String> {
+    for cand in ["/usr/bin/git", "/usr/local/bin/git", "/bin/git"] {
+        let p = Path::new(cand);
+        match fs::symlink_metadata(p) {
+            Ok(_) => return validate_exec_binary(p, "git"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("git {cand}: {e}")),
+        }
+    }
+    Err("git binary not found in /usr/bin, /usr/local/bin, or /bin".into())
+}
+
+fn kill_child_process_group(child: &mut std::process::Child) {
+    if let Ok(pgid) = i32::try_from(child.id()) {
+        if pgid > 0 {
+            // SAFETY: `process_group(0)` placed `child` in its own process group
+            // with PGID == child.id() (`pgid > 0`), and we have not yet waited
+            // on `child` so the PID/PGID cannot be recycled.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn drain_bounded_bytes<R: Read>(pipe: Option<R>, max_bytes: usize) -> (Vec<u8>, bool) {
+    let Some(mut r) = pipe else {
+        return (Vec::new(), false);
+    };
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = max_bytes.saturating_sub(out.len());
+                if room > 0 {
+                    let take = n.min(room);
+                    out.extend_from_slice(&buf[..take]);
+                }
+                if n > room {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (out, truncated)
+}
+
+fn run_git_bounded(
+    git_bin: &Path,
+    home_dir: &Path,
+    tmp_dir: &Path,
+    args: &[String],
+    deadline: Instant,
+    max_stdout: usize,
+) -> Result<(Vec<u8>, String), String> {
+    let rem = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or_else(|| "Phase 1 git fetch exceeded wall-clock timeout".to_string())?;
+    let mut cmd = Command::new(git_bin);
+    cmd.env_clear();
+    cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    cmd.env("HOME", home_dir);
+    cmd.env("TMPDIR", tmp_dir);
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GIT_LFS_SKIP_SMUDGE", "1");
+    cmd.env("GIT_ASKPASS", "/usr/bin/false");
+    cmd.env("LC_ALL", "C");
+    cmd.env("TZ", "UTC");
+    cmd.args(args);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd.process_group(0);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn {}: {e}", git_bin.display()))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_t = thread::spawn(move || drain_bounded_bytes(stdout_pipe, max_stdout));
+    let stderr_t = thread::spawn(move || drain_bounded_bytes(stderr_pipe, MAX_FETCH_LOG_BYTES));
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if started.elapsed() >= rem || Instant::now() >= deadline {
+                    kill_child_process_group(&mut child);
+                    let _ = stdout_t.join();
+                    let _ = stderr_t.join();
+                    return Err("Phase 1 git fetch exceeded wall-clock timeout".into());
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                kill_child_process_group(&mut child);
+                let _ = stdout_t.join();
+                let _ = stderr_t.join();
+                return Err(format!("wait on git failed: {e}"));
+            }
+        }
+    };
+
+    let (stdout_bytes, stdout_trunc) = stdout_t.join().unwrap_or_default();
+    let (stderr_bytes, _) = stderr_t.join().unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+    if !status.success() {
+        return Err(format!(
+            "git failed (exit {:?}): {}",
+            status.code(),
+            stderr.trim()
+        ));
+    }
+    if stdout_trunc {
+        return Err(format!("git stdout exceeded {max_stdout} byte bound"));
+    }
+    Ok((stdout_bytes, stderr))
+}
+
+/// Phase 1 hardened pinned-commit git fetch.
+///
+/// Invokes `git` via `Command::arg` (NEVER `sh -c`) with scrubbed env,
+/// `core.hooksPath=/dev/null`, `core.fsmonitor=false`, `core.symlinks=false`,
+/// `protocol.file.allow=never` (unless explicit local-test opt-in
+/// `allow_local_file_url`), `submodule.recurse=false`, disabled smudge/process
+/// filters, `--` terminators, and a separate `--git-dir` so `.git` never enters
+/// the staged tree. Verifies `HEAD` equals exact 40-hex `commit`, rejects git
+/// symlinks (`120000`) and submodules (`160000`), and copies into immutable
+/// `dest` via [`copy_dir_nofollow`].
+pub fn fetch_git_commit(
+    url: &str,
+    commit: &str,
+    dest: &Path,
+    limits: FetchLimits,
+    allow_local_file_url: bool,
+    timeout: Duration,
+) -> Result<(usize, u64), String> {
+    validate_url(url, allow_local_file_url).map_err(|e| format!("git source URL: {e}"))?;
+    if url.starts_with('-') {
+        return Err("git source URL must not start with `-`".into());
+    }
+    if !is_lower_hex(commit, 40) {
+        return Err(format!(
+            "git commit {:?}: must be exact 40 lowercase hex characters",
+            commit
+        ));
+    }
+    let dest_meta =
+        fs::symlink_metadata(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    if !dest_meta.file_type().is_dir() {
+        return Err(format!(
+            "{}: destination must be an existing real directory",
+            dest.display()
+        ));
+    }
+
+    let git_bin = resolve_system_git()?;
+    let tmp = tempfile::Builder::new()
+        .prefix("fabrica-git-")
+        .tempdir()
+        .map_err(|e| format!("create git temp dir: {e}"))?;
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod git temp dir: {e}"))?;
+
+    let home_dir = tmp.path().join("home");
+    let tmp_dir = tmp.path().join("tmp");
+    let git_dir = tmp.path().join("repo.git");
+    let work_tree = tmp.path().join("tree");
+    create_dir_strict(&home_dir, 0o700)?;
+    create_dir_strict(&tmp_dir, 0o700)?;
+    create_dir_strict(&git_dir, 0o700)?;
+    create_dir_strict(&work_tree, 0o755)?;
+
+    let git_dir_str = git_dir
+        .to_str()
+        .ok_or_else(|| "git temp dir is not UTF-8".to_string())?
+        .to_string();
+    let work_tree_str = work_tree
+        .to_str()
+        .ok_or_else(|| "git worktree dir is not UTF-8".to_string())?
+        .to_string();
+
+    let hardened = git_hardened_config_args(allow_local_file_url);
+    let deadline = Instant::now() + timeout;
+
+    // 1. Initialize an empty bare git-dir with empty template (zero hooks).
+    let mut init_args = hardened.clone();
+    init_args.extend([
+        "init".into(),
+        "--bare".into(),
+        "--template=".into(),
+        "--".into(),
+        git_dir_str.clone(),
+    ]);
+    let _ = run_git_bounded(
+        &git_bin,
+        &home_dir,
+        &tmp_dir,
+        &init_args,
+        deadline,
+        MAX_FETCH_LOG_BYTES,
+    )?;
+
+    // 2. Fetch pinned commit with `--` terminator (fall back to fetching refs
+    //    when a server/local bare repo does not allow unadvertised SHA wants).
+    let mut fetch_exact = hardened.clone();
+    fetch_exact.extend([
+        format!("--git-dir={git_dir_str}"),
+        "fetch".into(),
+        "--no-tags".into(),
+        "--no-recurse-submodules".into(),
+        "--depth=1".into(),
+        "--".into(),
+        url.to_string(),
+        commit.to_string(),
+    ]);
+    if run_git_bounded(
+        &git_bin,
+        &home_dir,
+        &tmp_dir,
+        &fetch_exact,
+        deadline,
+        MAX_FETCH_LOG_BYTES,
+    )
+    .is_err()
+    {
+        let mut fetch_refs = hardened.clone();
+        fetch_refs.extend([
+            format!("--git-dir={git_dir_str}"),
+            "fetch".into(),
+            "--no-tags".into(),
+            "--no-recurse-submodules".into(),
+            "--".into(),
+            url.to_string(),
+            "+refs/heads/*:refs/remotes/origin/*".into(),
+            "+refs/tags/*:refs/tags/*".into(),
+        ]);
+        let _ = run_git_bounded(
+            &git_bin,
+            &home_dir,
+            &tmp_dir,
+            &fetch_refs,
+            deadline,
+            MAX_FETCH_LOG_BYTES,
+        )
+        .map_err(|e| format!("git fetch {url} ({commit}) failed: {e}"))?;
+    }
+
+    // 3. Verify the requested commit object exists and resolves to the exact 40-hex SHA.
+    let mut verify_obj = hardened.clone();
+    verify_obj.extend([
+        format!("--git-dir={git_dir_str}"),
+        "rev-parse".into(),
+        "--verify".into(),
+        format!("{commit}^{{commit}}"),
+    ]);
+    let (obj_out, _) = run_git_bounded(
+        &git_bin,
+        &home_dir,
+        &tmp_dir,
+        &verify_obj,
+        deadline,
+        MAX_FETCH_LOG_BYTES,
+    )
+    .map_err(|e| format!("git commit {commit} not found in fetched repository: {e}"))?;
+    let resolved_obj = std::str::from_utf8(&obj_out)
+        .map_err(|_| "git rev-parse output is not valid UTF-8".to_string())?
+        .trim();
+    if resolved_obj != commit {
+        return Err(format!(
+            "git commit verification failed: expected {commit}, resolved {resolved_obj}"
+        ));
+    }
+
+    // 4. Inspect git tree before checkout: refuse committed symlinks (`120000`)
+    //    and submodules (`160000`) even with core.symlinks=false.
+    let mut ls_args = hardened.clone();
+    ls_args.extend([
+        format!("--git-dir={git_dir_str}"),
+        "ls-tree".into(),
+        "-r".into(),
+        "-z".into(),
+        commit.to_string(),
+        "--".into(),
+    ]);
+    let (tree_bytes, _) = run_git_bounded(
+        &git_bin,
+        &home_dir,
+        &tmp_dir,
+        &ls_args,
+        deadline,
+        MAX_LS_TREE_BYTES,
+    )?;
+    for rec in tree_bytes.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let rec_str = std::str::from_utf8(rec)
+            .map_err(|_| "git ls-tree contains non-UTF-8 path".to_string())?;
+        let Some((meta_part, path_part)) = rec_str.split_once('\t') else {
+            return Err(format!(
+                "git ls-tree returned malformed record without tab separator: {:?}",
+                rec_str.chars().take(128).collect::<String>()
+            ));
+        };
+        let mode = meta_part.split(' ').next().unwrap_or("");
+        match mode {
+            "100644" | "100755" => {}
+            "120000" => {
+                return Err(format!(
+                    "git commit {commit} contains symlink entry {path_part:?} (refused)"
+                ));
+            }
+            "160000" => {
+                return Err(format!(
+                    "git commit {commit} contains git submodule entry {path_part:?} (refused)"
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "git commit {commit} contains non-regular tree entry {path_part:?} with mode {other:?} (refused)"
+                ));
+            }
+        }
+    }
+
+    // 5. Checkout into the clean worktree (`--git-dir` stays outside `work_tree`).
+    let mut checkout_args = hardened.clone();
+    checkout_args.extend([
+        format!("--git-dir={git_dir_str}"),
+        format!("--work-tree={work_tree_str}"),
+        "checkout".into(),
+        "--detach".into(),
+        "--force".into(),
+        commit.to_string(),
+    ]);
+    let _ = run_git_bounded(
+        &git_bin,
+        &home_dir,
+        &tmp_dir,
+        &checkout_args,
+        deadline,
+        MAX_FETCH_LOG_BYTES,
+    )?;
+
+    // 6. Verify checked-out HEAD equals exact 40-hex commit.
+    let mut head_args = hardened;
+    head_args.extend([
+        format!("--git-dir={git_dir_str}"),
+        "rev-parse".into(),
+        "--verify".into(),
+        "HEAD^{commit}".into(),
+    ]);
+    let (head_out, _) = run_git_bounded(
+        &git_bin,
+        &home_dir,
+        &tmp_dir,
+        &head_args,
+        deadline,
+        MAX_FETCH_LOG_BYTES,
+    )?;
+    let head_sha = std::str::from_utf8(&head_out)
+        .map_err(|_| "git rev-parse HEAD is not UTF-8".to_string())?
+        .trim();
+    if head_sha != commit {
+        return Err(format!(
+            "git checked-out HEAD mismatch: expected {commit}, got {head_sha}"
+        ));
+    }
+
+    // 7. Copy clean worktree into immutable staging via symlink-refusing,
+    //    upstream-.cargo/-refusing copier.
+    copy_dir_nofollow(&work_tree, dest, limits, true)
+}
+
+/// Strictly validate a `--fetch-dir <mirror>` directory path: rejects leading `-`,
+/// `..` traversal, control characters, symlinks, non-directories, world-writable
+/// directories, and unsafe ancestors (including non-root-owned when `euid == 0`).
+pub fn validate_fetch_dir(dir: &Path) -> Result<PathBuf, String> {
+    let dir_str = dir
+        .to_str()
+        .ok_or_else(|| "fetch-dir path is not valid UTF-8".to_string())?;
+    if dir_str.is_empty()
+        || dir_str.starts_with('-')
+        || dir_str.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || dir_str.split('/').any(|c| c == "..")
+    {
+        return Err(format!(
+            "fetch-dir {dir_str:?}: must be a clean directory path without leading `-`, `..`, or control characters"
+        ));
+    }
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| format!("fetch-dir {}: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "fetch-dir {}: symlinks are refused",
+            dir.display()
+        ));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(format!(
+            "fetch-dir {}: must be a real directory",
+            dir.display()
+        ));
+    }
+    let mode = meta.mode();
+    if mode & 0o002 != 0 {
+        return Err(format!(
+            "fetch-dir {}: refusing world-writable directory (mode {:04o})",
+            dir.display(),
+            mode & 0o7777
+        ));
+    }
+    let canon = fs::canonicalize(dir)
+        .map_err(|e| format!("fetch-dir {}: {e}", dir.display()))?;
+    let canon_meta = fs::symlink_metadata(&canon)
+        .map_err(|e| format!("fetch-dir {}: {e}", canon.display()))?;
+    if !canon_meta.file_type().is_dir()
+        || (canon_meta.dev(), canon_meta.ino()) != (meta.dev(), meta.ino())
+    {
+        return Err(format!(
+            "fetch-dir {} changed during verification",
+            dir.display()
+        ));
+    }
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        if canon_meta.uid() != 0 {
+            return Err(format!(
+                "fetch-dir {}: must be root-owned when invoked as root",
+                canon.display()
+            ));
+        }
+        if canon_meta.mode() & 0o020 != 0 {
+            return Err(format!(
+                "fetch-dir {}: refusing group-writable directory when invoked as root",
+                canon.display()
+            ));
+        }
+    }
+    check_safe_ancestors(&canon, "fetch-dir")?;
+    Ok(canon)
+}
+
+fn resolve_opifex_fetch_command(cfg: &OpifexFetchConfig) -> Result<(PathBuf, Vec<String>), String> {
+    if let Some(dir) = &cfg.fetch_dir {
+        let canon_dir = validate_fetch_dir(dir)?;
+        let dir_str = canon_dir
+            .to_str()
+            .ok_or_else(|| "fetch-dir path is not valid UTF-8".to_string())?;
+        let bin = match &cfg.fetch_cmd {
+            Some(explicit) => validate_exec_binary(explicit, "opifex-fetch")?,
+            None => resolve_default_opifex_fetch_bin()?,
+        };
+        return Ok((bin, vec!["--dir".into(), dir_str.to_string()]));
+    }
+
+    if let Some(explicit) = &cfg.fetch_cmd {
+        let bin = validate_exec_binary(explicit, "opifex-fetch")?;
+        return Ok((bin, Vec::new()));
+    }
+
+    // Default live Atrium path: launch jailed `org.atrium.opifex.fetch-any` via `portcullis`.
+    let portcullis = validate_exec_binary(Path::new(SYSTEM_PORTCULLIS_BIN), "portcullis")?;
+    Ok((
+        portcullis,
+        vec![
+            "launch".into(),
+            "--no-prompt".into(),
+            opifex::fetch::FETCH_ANY_APP.into(),
+        ],
+    ))
+}
+
+fn resolve_default_opifex_fetch_bin() -> Result<PathBuf, String> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("opifex-fetch"));
+        }
+    }
+    candidates.push(PathBuf::from(SYSTEM_OPIFEX_FETCH_BIN));
+    for cand in candidates {
+        match fs::symlink_metadata(&cand) {
+            Ok(_) => return validate_exec_binary(&cand, "opifex-fetch"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("opifex-fetch {}: {e}", cand.display())),
+        }
+    }
+    Err(format!(
+        "opifex-fetch binary not found (checked sibling of fabrica and {SYSTEM_OPIFEX_FETCH_BIN}; pass --fetch-cmd <path>)"
+    ))
+}
+
+fn poll_fd_readable(fd: i32, deadline: Instant) -> Result<(), String> {
+    loop {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err("opifex-fetch timed out waiting for response".into());
+        };
+        let timeout_ms = i32::try_from(rem.as_millis().min(250)).unwrap_or(250);
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid stack-allocated `pollfd` referencing a live
+        // open pipe descriptor owned by the caller.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc > 0 {
+            return Ok(());
+        }
+        if rc == 0 {
+            continue;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(format!("poll on opifex-fetch stdout failed: {err}"));
+    }
+}
+
+fn read_header_line_bounded(
+    stdout: &mut std::process::ChildStdout,
+    deadline: Instant,
+) -> Result<String, String> {
+    let fd = stdout.as_raw_fd();
+    let mut line = Vec::with_capacity(64);
+    let mut byte = [0u8; 1];
+    loop {
+        poll_fd_readable(fd, deadline)?;
+        let n = stdout
+            .read(&mut byte)
+            .map_err(|e| format!("opifex-fetch read header: {e}"))?;
+        if n == 0 {
+            return Err("opifex-fetch closed stdout before sending response header".into());
+        }
+        line.push(byte[0]);
+        if byte[0] == b'\n' {
+            break;
+        }
+        if line.len() >= MAX_GOT_LINE_BYTES {
+            return Err(format!(
+                "opifex-fetch response header exceeded {MAX_GOT_LINE_BYTES} bytes"
+            ));
+        }
+    }
+    String::from_utf8(line)
+        .map_err(|_| "opifex-fetch response header is not valid UTF-8".to_string())
+}
+
+/// Phase 1 verified tarball fetch through `opifex-fetch` (speaking `opifex::fetch`'s
+/// exact JSON-line `Ask::Get` / `Got` protocol over stdin/stdout).
+///
+/// Works with BOTH live jailed `opifex-fetch`/Nuntius AND `opifex-fetch --dir <mirror>`
+/// offline mirrors. Bounds declared length BEFORE reading, streams into a private
+/// `0600` `O_EXCL | O_NOFOLLOW` temp file while computing SHA-256, verifies
+/// `expected_sha256` BEFORE unpacking, and extracts from the same open fd (zero TOCTOU).
+pub fn fetch_via_opifex_fetch(
+    url: &str,
+    expected_sha256: &str,
+    dest: &Path,
+    limits: FetchLimits,
+    forbid_dot_cargo: bool,
+    cfg: &OpifexFetchConfig,
+) -> Result<(usize, u64), String> {
+    validate_url(url, false).map_err(|e| format!("opifex-fetch URL: {e}"))?;
+    if !opifex::fetch::plain_https(url) {
+        return Err(format!("opifex-fetch refuses non-https URL {:?}", url));
+    }
+    if !is_lower_hex(expected_sha256, 64) {
+        return Err(format!(
+            "opifex-fetch expected_sha256 {:?}: must be 64 lowercase hex characters",
+            expected_sha256
+        ));
+    }
+    let dest_meta =
+        fs::symlink_metadata(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    if !dest_meta.file_type().is_dir() {
+        return Err(format!(
+            "{}: destination must be an existing real directory",
+            dest.display()
+        ));
+    }
+
+    let max_bytes = limits
+        .max_archive_bytes
+        .min(opifex::fetch::MAX_SINGLE_GET_BYTES);
+    if max_bytes == 0 {
+        return Err("opifex-fetch max_archive_bytes must be > 0".into());
+    }
+
+    let (bin, args) = resolve_opifex_fetch_command(cfg)?;
+    let dl_tmp = tempfile::Builder::new()
+        .prefix("fabrica-dl-")
+        .tempdir()
+        .map_err(|e| format!("create fetch temp dir: {e}"))?;
+    fs::set_permissions(dl_tmp.path(), fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod fetch temp dir: {e}"))?;
+
+    let mut cmd = Command::new(&bin);
+    cmd.env_clear();
+    cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    cmd.env("LC_ALL", "C");
+    cmd.env("TZ", "UTC");
+    cmd.args(&args);
+    cmd.stdin(Stdio::piped());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd.process_group(0);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn {}: {e}", bin.display()))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "opifex-fetch stdin missing".to_string())?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "opifex-fetch stdout missing".to_string())?;
+    let stderr_pipe = child.stderr.take();
+    let stderr_t = thread::spawn(move || drain_bounded_bytes(stderr_pipe, MAX_FETCH_LOG_BYTES));
+
+    let deadline = Instant::now() + cfg.timeout;
+
+    // Send one `opifex::fetch::Ask::Get` JSON line, then close stdin so fetcher exits cleanly.
+    let ask = opifex::fetch::Ask::Get {
+        url: url.to_string(),
+        max: max_bytes,
+    };
+    let mut req_line =
+        serde_json::to_vec(&ask).map_err(|e| format!("serialize opifex-fetch Ask: {e}"))?;
+    req_line.push(b'\n');
+    if let Err(e) = stdin.write_all(&req_line).and_then(|_| stdin.flush()) {
+        kill_child_process_group(&mut child);
+        let _ = stderr_t.join();
+        return Err(format!("write request to opifex-fetch failed: {e}"));
+    }
+    drop(stdin);
+
+    let stream_res = (|| -> Result<(fs::File, [u8; 2], usize, String), String> {
+        let header_line = read_header_line_bounded(&mut stdout, deadline)?;
+        let got: opifex::fetch::Got = serde_json::from_str(header_line.trim_end())
+            .map_err(|e| format!("opifex-fetch invalid response header: {e}"))?;
+        let declared_len = match got {
+            opifex::fetch::Got::Err { why } => {
+                let bounded_why: String = why.chars().take(256).collect();
+                return Err(format!("opifex-fetch refused {url}: {bounded_why}"));
+            }
+            opifex::fetch::Got::Ok { len } if len > max_bytes => {
+                return Err(format!(
+                    "opifex-fetch declared {len} bytes for {url}, exceeding bound {max_bytes}"
+                ));
+            }
+            opifex::fetch::Got::Ok { len } => len,
+        };
+
+        let archive_path = dl_tmp.path().join("archive.bin");
+        let mut out_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(&archive_path)
+            .map_err(|e| format!("create temp archive: {e}"))?;
+
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut magic = [0u8; 2];
+        let mut magic_len = 0usize;
+        let mut remaining = declared_len;
+        let fd = stdout.as_raw_fd();
+
+        while remaining > 0 {
+            poll_fd_readable(fd, deadline)?;
+            let want = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+            let n = stdout
+                .read(&mut buf[..want])
+                .map_err(|e| format!("opifex-fetch body read: {e}"))?;
+            if n == 0 {
+                return Err(format!(
+                    "opifex-fetch sent truncated body for {url} ({} bytes missing)",
+                    remaining
+                ));
+            }
+            if magic_len < 2 {
+                let take = (2 - magic_len).min(n);
+                magic[magic_len..magic_len + take].copy_from_slice(&buf[..take]);
+                magic_len += take;
+            }
+            hasher.update(&buf[..n]);
+            out_file
+                .write_all(&buf[..n])
+                .map_err(|e| format!("write fetched archive: {e}"))?;
+            remaining -= n as u64;
+        }
+        out_file
+            .flush()
+            .map_err(|e| format!("flush fetched archive: {e}"))?;
+        let got_sha = opifex::content::hex(&hasher.finalize());
+        Ok((out_file, magic, magic_len, got_sha))
+    })();
+
+    // Always clean up child process cleanly before returning or unpacking.
+    drop(stdout);
+    let wait_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+    let exit_status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= wait_deadline {
+                    kill_child_process_group(&mut child);
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                kill_child_process_group(&mut child);
+                break None;
+            }
+        }
+    };
+    let (stderr_bytes, _) = stderr_t.join().unwrap_or_default();
+
+    let (file, magic, magic_len, got_sha) = match stream_res {
+        Ok(v) => v,
+        Err(e) => {
+            let stderr_s = String::from_utf8_lossy(&stderr_bytes);
+            if stderr_s.trim().is_empty() {
+                return Err(e);
+            }
+            return Err(format!("{e} (stderr: {})", stderr_s.trim()));
+        }
+    };
+
+    match exit_status {
+        Some(st) if st.success() => {}
+        Some(st) => {
+            let stderr_s = String::from_utf8_lossy(&stderr_bytes);
+            return Err(format!(
+                "opifex-fetch exited with {:?}: {}",
+                st.code(),
+                stderr_s.trim()
+            ));
+        }
+        None => {
+            return Err("opifex-fetch did not exit cleanly after sending response".into());
+        }
+    }
+
+    // Verify SHA-256 BEFORE unpacking a single byte!
+    if got_sha != expected_sha256 {
+        return Err(format!(
+            "{url}: SHA-256 mismatch before extraction (expected {expected_sha256}, got {got_sha})"
+        ));
+    }
+
+    extract_tar_from_verified_fd(file, url, magic, magic_len, dest, limits, forbid_dot_cargo)
 }
 
 /// Hostile-safe USTAR/PAX tar stream extractor (pure Rust, zero external tar crate).
@@ -646,8 +1720,9 @@ pub fn extract_tar_stream<R: Read>(
     Ok((entries, total_bytes))
 }
 
-/// Safe recursive copy of a local directory into `dst` (hostile-input safe).
-pub fn copy_tree_safe(
+/// Symlink-refusing, hardlink-refusing, upstream-`.cargo/`-refusing recursive
+/// directory copier (`O_NOFOLLOW` + `O_EXCL`, bounded depth/entries/bytes).
+pub fn copy_dir_nofollow(
     src: &Path,
     dst: &Path,
     limits: FetchLimits,
@@ -676,6 +1751,16 @@ pub fn copy_tree_safe(
         &mut copy_buf,
     )?;
     Ok((entries, total_bytes))
+}
+
+/// Safe recursive copy of a local directory into `dst` (alias for [`copy_dir_nofollow`]).
+pub fn copy_tree_safe(
+    src: &Path,
+    dst: &Path,
+    limits: FetchLimits,
+    forbid_dot_cargo: bool,
+) -> Result<(usize, u64), String> {
+    copy_dir_nofollow(src, dst, limits, forbid_dot_cargo)
 }
 
 #[allow(clippy::too_many_arguments)]

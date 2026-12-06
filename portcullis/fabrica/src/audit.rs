@@ -19,7 +19,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use serde::Deserialize;
@@ -754,6 +755,20 @@ pub fn audit_bundle_tree(
     opts: AuditOpts,
     required_entries: &BTreeSet<String>,
 ) -> Result<(usize, u64), String> {
+    let no_libs = BTreeSet::new();
+    audit_bundle_tree_with_libs(bundle_dir, opts, required_entries, &no_libs)
+}
+
+/// Walk a staged bundle directory via `symlink_metadata` + `O_NOFOLLOW`,
+/// verify every declared executable entry and private shared library (`lib/<name>`),
+/// and refuse base system libraries, non-ELF `.so` files, undeclared `.so` files,
+/// symlinks, hardlinks, setuid/setgid/sticky bits, and special files.
+pub fn audit_bundle_tree_with_libs(
+    bundle_dir: &Path,
+    opts: AuditOpts,
+    required_entries: &BTreeSet<String>,
+    declared_libs: &BTreeSet<String>,
+) -> Result<(usize, u64), String> {
     let root_meta = fs::symlink_metadata(bundle_dir)
         .map_err(|e| format!("{}: {e}", bundle_dir.display()))?;
     if !root_meta.file_type().is_dir() {
@@ -784,6 +799,58 @@ pub fn audit_bundle_tree(
             return Err(format!(
                 "bundle output is missing declared executable entry {:?}",
                 req
+            ));
+        }
+    }
+
+    for lib_rel in declared_libs {
+        if !seen_regular_files.contains(lib_rel) {
+            return Err(format!(
+                "bundle output is missing declared private shared library {:?}",
+                lib_rel
+            ));
+        }
+    }
+
+    // Audit every shared library in the bundle (`lib/*`, `usr/lib/*`, or `*.so*`).
+    for rel in &seen_regular_files {
+        let is_lib_path = rel.starts_with("lib/")
+            || rel.starts_with("usr/lib/")
+            || rel.ends_with(".so")
+            || rel.contains(".so.");
+        if !is_lib_path {
+            continue;
+        }
+        if crate::recipe::is_forbidden_base_system_lib(rel) {
+            return Err(format!(
+                "{rel}: base system shared library is refused inside app bundle"
+            ));
+        }
+        if !declared_libs.contains(rel) {
+            return Err(format!(
+                "{rel}: undeclared shared library is refused (declare private libs in [output].libs)"
+            ));
+        }
+        let full = bundle_dir.join(rel);
+        let mut f = opifex::content::open_nofollow(&full)?;
+        let fmeta = f
+            .metadata()
+            .map_err(|e| format!("{rel}: fstat failed: {e}"))?;
+        if !fmeta.is_file() {
+            return Err(format!("{rel}: shared library is not a regular file"));
+        }
+        if fmeta.mode() & 0o7000 != 0 {
+            return Err(format!("{rel}: setuid/setgid/sticky shared library refused"));
+        }
+        if fmeta.nlink() > 1 {
+            return Err(format!("{rel}: hardlinked shared library refused"));
+        }
+        let mut magic = [0u8; 4];
+        f.read_exact(&mut magic)
+            .map_err(|_| format!("{rel}: shared library too short for ELF header"))?;
+        if &magic != b"\x7fELF" {
+            return Err(format!(
+                "{rel}: shared library missing ELF magic (\\x7fELF)"
             ));
         }
     }
@@ -1008,7 +1075,7 @@ pub fn audit_and_pack_in_tree(
         ));
     }
 
-    // Collect every executable entry declared in atrium.toml.
+    // Collect every executable entry declared in atrium.toml and every declared private lib.
     let mut required_entries = BTreeSet::new();
     required_entries.insert(manifest.entry().to_string());
     for w in &manifest.workers {
@@ -1021,28 +1088,87 @@ pub fn audit_and_pack_in_tree(
     {
         required_entries.insert(pane.entry.clone());
     }
+    let mut declared_libs = BTreeSet::new();
+    for lib in &recipe.output.libs {
+        declared_libs.insert(format!("lib/{lib}"));
+    }
 
-    // 2. Hostile output tree audit.
-    let (file_count, total_bytes) = audit_bundle_tree(bundle_dir, opts, &required_entries)?;
+    // 2. Hostile output tree audit (including private shared-library ELF + base-lib checks).
+    let (file_count, total_bytes) =
+        audit_bundle_tree_with_libs(bundle_dir, opts, &required_entries, &declared_libs)?;
 
-    // 3. Enforce recipe.package.license (for recipe builds) + transitive Cargo.lock license audit.
+    // 3. Enforce recipe.package.license (for recipe builds) + transitive license audit.
     if opts.enforce_permissive_license && check_recipe_license {
         validate_permissive_spdx(&recipe.package.license)
             .map_err(|e| format!("[package].license {:?}: {e}", recipe.package.license))?;
     }
-    let licenses = audit_cargo_licenses_in_tree(
-        src_dir,
-        crate_dir,
-        vendor_dir,
-        opts.enforce_permissive_license,
-    )?;
+    let licenses = if recipe.build.kind == "cargo" {
+        audit_cargo_licenses_in_tree(
+            src_dir,
+            crate_dir,
+            vendor_dir,
+            opts.enforce_permissive_license,
+        )?
+    } else {
+        let mut r = LicenseAuditReport::default();
+        if check_recipe_license {
+            check_crate_license_str(
+                &mut r,
+                &recipe.package.id,
+                &recipe.package.version,
+                Some(&recipe.package.license),
+            );
+            if opts.enforce_permissive_license && !r.violations.is_empty() {
+                return Err(format!(
+                    "license audit failed for {} {}: {}",
+                    recipe.package.id,
+                    recipe.package.version,
+                    r.violations[0].reason
+                ));
+            }
+        }
+        r
+    };
 
-    // 4. Pack unsigned via Opifex (NEVER pass a signing key during build!).
-    opifex::app::pack(bundle_dir, None)?;
+    // 4. Render deterministic `components.index` matching `opifex::inventory`
+    //    and pack unsigned via `opifex::app::pack_with_components` (NEVER signs!).
+    let inv_text = render_components_index(
+        recipe,
+        crate_dir,
+        manifest.entry(),
+        &required_entries,
+        &declared_libs,
+    )?;
+    let inv_tmp = tempfile::Builder::new()
+        .prefix("fabrica-inv-")
+        .tempdir()
+        .map_err(|e| format!("create temp inventory dir: {e}"))?;
+    fs::set_permissions(inv_tmp.path(), fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod temp inventory dir: {e}"))?;
+    let inv_file = inv_tmp.path().join(opifex::inventory::FILE);
+    crate::fetch::write_file_excl_nofollow(&inv_file, inv_text.as_bytes(), 0o600)?;
+
+    opifex::app::pack_with_components(bundle_dir, None, Some(&inv_file))?;
+    drop(inv_tmp);
 
     // Verify no signature file was produced.
     if fs::symlink_metadata(bundle_dir.join(opifex::content::SIG)).is_ok() {
         return Err("atrium.toml.sig unexpectedly present after unsigned pack".into());
+    }
+
+    // Verify `components.index` is bound inside `content.index` and passes
+    // `opifex::inventory::verified(...)`.
+    let idx_bytes = opifex::content::read_regular_nofollow(
+        &bundle_dir.join(opifex::content::CONTENT_INDEX),
+        opifex::content::MAX_INDEX,
+    )?;
+    let idx_str = std::str::from_utf8(&idx_bytes)
+        .map_err(|_| "packed content.index is not UTF-8".to_string())?;
+    let entries = opifex::content::parse_index(idx_str)?;
+    let verified_inv = opifex::inventory::verified(bundle_dir, &entries, manifest.entry())?
+        .ok_or_else(|| "components.index missing after pack_with_components".to_string())?;
+    if verified_inv.components.is_empty() {
+        return Err("components.index contains zero verified components".into());
     }
 
     // 5. Read back the verified 4-field Package record.
@@ -1054,6 +1180,139 @@ pub fn audit_and_pack_in_tree(
         total_bytes,
         licenses,
     })
+}
+
+/// Render a deterministic `atrium-components-v1` inventory matching
+/// `portcullis/opifex/src/inventory.rs` (`FILE = "components.index"`), staying
+/// strictly within `opifex::inventory` row (4096) and byte (256 KiB) bounds.
+pub fn render_components_index(
+    recipe: &Recipe,
+    crate_dir: &Path,
+    primary_entry: &str,
+    required_entries: &BTreeSet<String>,
+    declared_libs: &BTreeSet<String>,
+) -> Result<String, String> {
+    const MAX_INV_BYTES: usize = 256 * 1024;
+    const MAX_INV_ROWS: usize = 4096;
+
+    let patch_field = if recipe.patches.is_empty() {
+        "-".to_string()
+    } else {
+        let mut shas: Vec<&str> = recipe.patches.iter().map(|p| p.sha256.as_str()).collect();
+        shas.sort();
+        let joined = shas.join("\n");
+        let digest = crate::fetch::sha256_hex(joined.as_bytes());
+        let short = digest.get(..16).unwrap_or(&digest);
+        format!("sha256:{short}")
+    };
+
+    let mut target_paths: BTreeSet<&str> = BTreeSet::new();
+    for e in required_entries {
+        target_paths.insert(e.as_str());
+    }
+    for l in declared_libs {
+        target_paths.insert(l.as_str());
+    }
+
+    let mut base_rows: BTreeSet<String> = BTreeSet::new();
+    for path in &target_paths {
+        let project = format!("app:{}", recipe.package.id);
+        validate_inv_field(&project, "project")?;
+        validate_inv_field(&recipe.package.version, "revision")?;
+        base_rows.insert(format!(
+            "component\t{project}\t{}\t{patch_field}\t{path}",
+            recipe.package.version
+        ));
+    }
+
+    let mut extra_rows: BTreeSet<String> = BTreeSet::new();
+    if recipe.build.kind == "cargo" {
+        let lock_bytes = opifex::content::read_regular_nofollow(
+            &crate_dir.join("Cargo.lock"),
+            MAX_LOCKFILE_BYTES,
+        )?;
+        let lock_text = std::str::from_utf8(&lock_bytes)
+            .map_err(|_| "Cargo.lock is not valid UTF-8".to_string())?;
+        let lock: CargoLock =
+            toml::from_str(lock_text).map_err(|e| format!("Cargo.lock parse error: {e}"))?;
+        for pkg in &lock.packages {
+            if !is_safe_crate_component(&pkg.name) || !is_safe_crate_component(&pkg.version) {
+                return Err(format!(
+                    "unsafe crate name/version in Cargo.lock for components.index: {} {}",
+                    pkg.name, pkg.version
+                ));
+            }
+            let project = format!("cargo:{}", pkg.name);
+            validate_inv_field(&project, "cargo project")?;
+            validate_inv_field(&pkg.version, "cargo version")?;
+            extra_rows.insert(format!(
+                "component\t{project}\t{}\t{patch_field}\t{primary_entry}",
+                pkg.version
+            ));
+        }
+    } else {
+        let source_rev = if let Some(commit) = &recipe.source.commit {
+            let short = commit.get(..12).unwrap_or(commit);
+            format!("{}@{short}", recipe.package.version)
+        } else if let Some(arch) = &recipe.source.archive_sha256 {
+            let short = arch.get(..12).unwrap_or(arch);
+            format!("{}@{short}", recipe.package.version)
+        } else {
+            recipe.package.version.clone()
+        };
+        let project = format!("{}:{}", recipe.build.kind, recipe.package.id);
+        validate_inv_field(&project, "source project")?;
+        validate_inv_field(&source_rev, "source revision")?;
+        for path in &target_paths {
+            extra_rows.insert(format!(
+                "component\t{project}\t{source_rev}\t{patch_field}\t{path}"
+            ));
+        }
+    }
+
+    let mut out = String::from("atrium-components-v1\n");
+    let mut row_count = 0usize;
+    let partial_reserve = format!("partial\t{primary_entry}\n").len();
+
+    for row in &base_rows {
+        let line_len = row.len() + 1;
+        if row_count + 1 > MAX_INV_ROWS || out.len() + line_len > MAX_INV_BYTES {
+            return Err("components.index base rows exceed inventory limits".into());
+        }
+        out.push_str(row);
+        out.push('\n');
+        row_count += 1;
+    }
+
+    let mut truncated = false;
+    for row in &extra_rows {
+        if base_rows.contains(row) {
+            continue;
+        }
+        let line_len = row.len() + 1;
+        if row_count + 2 > MAX_INV_ROWS || out.len() + line_len + partial_reserve > MAX_INV_BYTES {
+            truncated = true;
+            break;
+        }
+        out.push_str(row);
+        out.push('\n');
+        row_count += 1;
+    }
+    if truncated {
+        out.push_str(&format!("partial\t{primary_entry}\n"));
+    }
+
+    Ok(out)
+}
+
+fn validate_inv_field(s: &str, what: &str) -> Result<(), String> {
+    if s.is_empty() || s.len() > 256 || !s.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!(
+            "components.index {what} {:?}: must be 1..=256 ASCII graphic bytes",
+            s
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

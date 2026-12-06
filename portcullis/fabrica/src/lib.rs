@@ -22,5 +22,6 @@
 pub mod audit;
 pub mod build;
 pub mod fetch;
+pub mod jail_runner;
 pub mod rebuild;
 pub mod recipe;

@@ -654,9 +654,9 @@ pub const MAX_RELEASE_BYTES: u64 = 512 * 1024;
 
 /// Options for rebuilding a published catalog `Release` from its signed
 /// `SourceProvenance` (`fabrica rebuild-release`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct RebuildReleaseOpts<'a> {
-    pub source_dir: &'a Path,
+    pub source: crate::fetch::SourceInput<'a>,
     pub vendor: crate::fetch::VendorInput<'a>,
     /// Optional published `content.index` path (verified against `[bundle].content`
     /// SHA-256 before diffing) to report exact per-file diffs on divergence.
@@ -664,6 +664,10 @@ pub struct RebuildReleaseOpts<'a> {
     /// Workspace tag for `dev.<tag>.<id>` downgrade on divergence (default `"local"`).
     pub dev_tag: &'a str,
     pub enforce_permissive_license: bool,
+    /// Optional Phase 2 sandbox backend (`None` uses [`crate::build::HostIsolated`]).
+    pub backend: Option<&'a dyn crate::build::SandboxBackend>,
+    /// Keep the temporary rebuild work directory after completion (`--keep-work`).
+    pub keep_work: bool,
 }
 
 /// Outcome of [`rebuild_release`].
@@ -837,7 +841,7 @@ pub fn rebuild_release(
     )?;
 
     let stage_opts = crate::fetch::StageOpts {
-        source: crate::fetch::SourceInput::Dir(opts.source_dir),
+        source: opts.source,
         vendor: opts.vendor,
         patch_dir: None,
         manifest_dir: Some(&signed_manifest_dir),
@@ -849,9 +853,13 @@ pub fn rebuild_release(
         allow_in_tree_symlinks: false,
     };
 
-    let _ = crate::build::build_release_in_workdir(
+    let default_backend = crate::build::HostIsolated;
+    let backend: &dyn crate::build::SandboxBackend = opts.backend.unwrap_or(&default_backend);
+
+    let _ = crate::build::build_release_in_workdir_with_backend(
         &recipe,
         stage_opts,
+        backend,
         &build_work,
         &rebuilt_dir,
         audit_opts,
@@ -868,7 +876,7 @@ pub fn rebuild_release(
     };
 
     let verdict = verify_rebuild(&rebuilt_dir, &expected)?;
-    match &verdict {
+    let outcome = match &verdict {
         RebuildVerdict::VerifiedMatch { package } => {
             let rebuilt_manifest = opifex::content::read_regular_nofollow(
                 &rebuilt_dir.join(opifex::content::MANIFEST),
@@ -901,10 +909,10 @@ pub fn rebuild_release(
             )?;
             attach_verified_signature(out_dir, &expected, &verdict, None)?;
 
-            Ok(RebuildReleaseOutcome::VerifiedMatch {
+            RebuildReleaseOutcome::VerifiedMatch {
                 package: package.clone(),
                 out_dir: out_dir.to_path_buf(),
-            })
+            }
         }
         RebuildVerdict::Diverged {
             rebuilt,
@@ -928,7 +936,7 @@ pub fn rebuild_release(
                 .collect();
 
             let dev_bundle = prepare_dev_bundle(&rebuilt_dir, out_dir, Some(opts.dev_tag))?;
-            Ok(RebuildReleaseOutcome::Diverged {
+            RebuildReleaseOutcome::Diverged {
                 dev_bundle,
                 expected_content: expected_content.clone(),
                 actual_content: rebuilt.content.clone(),
@@ -939,9 +947,15 @@ pub fn rebuild_release(
                 id_or_version_differs: *id_or_version_differs,
                 file_diffs: file_diffs.clone(),
                 rebuilt_files,
-            })
+            }
         }
+    };
+
+    if opts.keep_work {
+        let kept = work_tmp.keep();
+        eprintln!("fabrica: kept rebuild work directory at {}", kept.display());
     }
+    Ok(outcome)
 }
 
 #[cfg(test)]
