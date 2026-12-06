@@ -23,6 +23,12 @@ use crate::ids::IdAllocator;
 /// Bumped in lockstep with `docs/spec/aqueduct-gpu.md`.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Maximum payload bytes sent or requested in a single `OP_GPU_BUFFER_WRITE`
+/// or `OP_GPU_BUFFER_READ` wire frame. Larger transfers are transparently split
+/// into sequential chunks so buffers above `aqueduct::MAX_PAYLOAD` (16 MiB)
+/// never hit the wire frame limit.
+pub const MAX_INLINE_BUFFER_CHUNK: usize = 8 * 1024 * 1024;
+
 /// Async event surfaced via [`GpuClient::recv_event`]. These are
 /// server-initiated messages that arrive out of band of any specific
 /// request-response cycle.
@@ -249,10 +255,33 @@ impl GpuClient {
         offset: u64,
         bytes: Vec<u8>,
     ) -> GpuClientResult<()> {
-        let req = aqueduct_gpu::payloads::BufferWritePayload {
-            buffer_id, offset, bytes,
-        };
-        self.send_mutation(aqueduct_gpu::opcodes::OP_GPU_BUFFER_WRITE, &req)
+        if bytes.len() <= MAX_INLINE_BUFFER_CHUNK {
+            let req = aqueduct_gpu::payloads::BufferWritePayload {
+                buffer_id,
+                offset,
+                bytes,
+            };
+            return self.send_mutation(aqueduct_gpu::opcodes::OP_GPU_BUFFER_WRITE, &req);
+        }
+        let end = offset
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| GpuClientError::Validation {
+                opcode: OP_GPU_BUFFER_WRITE,
+                resource_id: Some(buffer_id),
+                diagnostic: "write_buffer offset + size overflows u64".into(),
+            })?;
+        let mut cur_off = offset;
+        for chunk in bytes.chunks(MAX_INLINE_BUFFER_CHUNK) {
+            let req = aqueduct_gpu::payloads::BufferWritePayload {
+                buffer_id,
+                offset: cur_off,
+                bytes: chunk.to_vec(),
+            };
+            self.send_mutation(aqueduct_gpu::opcodes::OP_GPU_BUFFER_WRITE, &req)?;
+            cur_off += chunk.len() as u64;
+        }
+        debug_assert_eq!(cur_off, end);
+        Ok(())
     }
 
     /// Inline buffer-content read.  Symmetric to [`write_buffer`].
@@ -271,24 +300,82 @@ impl GpuClient {
         offset: u64,
         size: u64,
     ) -> GpuClientResult<Vec<u8>> {
-        let req = aqueduct_gpu::payloads::BufferReadPayload {
-            buffer_id, offset, size,
-        };
-        self.send(
-            aqueduct_gpu::opcodes::OP_GPU_BUFFER_READ,
-            flag::RESPONSE_EXPECTED,
-            &req,
-        )?;
-        let resp: aqueduct_gpu::payloads::BufferReadResponse =
-            self.recv_response(aqueduct_gpu::opcodes::OP_GPU_BUFFER_READ)?;
-        if let Some(diag) = resp.diagnostic {
-            return Err(GpuClientError::Validation {
-                opcode: aqueduct_gpu::opcodes::OP_GPU_BUFFER_READ,
-                resource_id: Some(buffer_id),
-                diagnostic: diag,
-            });
+        if size <= MAX_INLINE_BUFFER_CHUNK as u64 {
+            let req = aqueduct_gpu::payloads::BufferReadPayload {
+                buffer_id,
+                offset,
+                size,
+            };
+            self.send(
+                aqueduct_gpu::opcodes::OP_GPU_BUFFER_READ,
+                flag::RESPONSE_EXPECTED,
+                &req,
+            )?;
+            let resp: aqueduct_gpu::payloads::BufferReadResponse =
+                self.recv_response(aqueduct_gpu::opcodes::OP_GPU_BUFFER_READ)?;
+            if let Some(diag) = resp.diagnostic {
+                return Err(GpuClientError::Validation {
+                    opcode: aqueduct_gpu::opcodes::OP_GPU_BUFFER_READ,
+                    resource_id: Some(buffer_id),
+                    diagnostic: diag,
+                });
+            }
+            return Ok(resp.bytes);
         }
-        Ok(resp.bytes)
+
+        let _total_usize =
+            usize::try_from(size).map_err(|_| GpuClientError::Validation {
+                opcode: OP_GPU_BUFFER_READ,
+                resource_id: Some(buffer_id),
+                diagnostic: format!("read_buffer size {size} exceeds platform usize"),
+            })?;
+        offset
+            .checked_add(size)
+            .ok_or_else(|| GpuClientError::Validation {
+                opcode: OP_GPU_BUFFER_READ,
+                resource_id: Some(buffer_id),
+                diagnostic: "read_buffer offset + size overflows u64".into(),
+            })?;
+
+        let mut out = Vec::new();
+        let mut remaining = size;
+        let mut cur_off = offset;
+        while remaining > 0 {
+            let chunk_len = remaining.min(MAX_INLINE_BUFFER_CHUNK as u64);
+            let req = aqueduct_gpu::payloads::BufferReadPayload {
+                buffer_id,
+                offset: cur_off,
+                size: chunk_len,
+            };
+            self.send(
+                aqueduct_gpu::opcodes::OP_GPU_BUFFER_READ,
+                flag::RESPONSE_EXPECTED,
+                &req,
+            )?;
+            let resp: aqueduct_gpu::payloads::BufferReadResponse =
+                self.recv_response(aqueduct_gpu::opcodes::OP_GPU_BUFFER_READ)?;
+            if let Some(diag) = resp.diagnostic {
+                return Err(GpuClientError::Validation {
+                    opcode: OP_GPU_BUFFER_READ,
+                    resource_id: Some(buffer_id),
+                    diagnostic: diag,
+                });
+            }
+            if resp.bytes.len() != chunk_len as usize {
+                return Err(GpuClientError::Validation {
+                    opcode: OP_GPU_BUFFER_READ,
+                    resource_id: Some(buffer_id),
+                    diagnostic: format!(
+                        "read_buffer chunk at offset {cur_off} returned {} bytes, expected {chunk_len}",
+                        resp.bytes.len()
+                    ),
+                });
+            }
+            out.extend_from_slice(&resp.bytes);
+            cur_off += chunk_len;
+            remaining -= chunk_len;
+        }
+        Ok(out)
     }
 
     /// Create a sampler. ID is pre-assigned. Returns it.

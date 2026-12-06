@@ -15,7 +15,7 @@ use aqueduct::envelope::flag;
 use aqueduct::Connection;
 use aqueduct_gpu::{backends::{BackendId, GpuVendor}, ids::{IdNamespace, ResourceId},
                     opcodes::*, payloads::*, CLASS_GPU};
-use aqueduct_gpu_client::{GpuClient, GpuEvent, PROTOCOL_VERSION};
+use aqueduct_gpu_client::{GpuClient, GpuEvent, MAX_INLINE_BUFFER_CHUNK, PROTOCOL_VERSION};
 
 /// Spin up a paired connection: client + a "host" Connection the
 /// test thread can drive directly.
@@ -801,6 +801,80 @@ fn wave9a_caps_formats_and_frame_ops_roundtrip() {
     fb.push_set_view_index(2).unwrap();
     fb.push_reset_event(ResetEventCmd { event_id: 11, stage_mask: 0x40 }).unwrap();
     client.submit_frame(fence, fb, 42).unwrap();
+
+    host_thread.join().unwrap();
+}
+
+#[test]
+fn write_and_read_buffer_chunk_across_inline_wire_limit() {
+    let (mut client, mut host) = paired();
+    let total_len = MAX_INLINE_BUFFER_CHUNK + 4096;
+    let buf_id = ResourceId::new(IdNamespace::IcdRuntime, 0x99);
+    let base_off = 512u64;
+
+    let mut payload = vec![0u8; total_len];
+    for (i, b) in payload.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(37)) ^ (i >> 8)) as u8;
+    }
+
+    let host_thread = thread::spawn(move || {
+        let _ = host.recv_message().unwrap();
+        host_reply(&mut host, OP_GPU_HANDSHAKE, &HandshakeResponse {
+            protocol_version: PROTOCOL_VERSION,
+            backend: BackendId::new(GpuVendor::AtriumGpu, 1),
+            caps: 0,
+            max_frame_bytes: 1 << 16,
+            max_fences_inflight: 16,
+        });
+
+        let mut store = vec![0u8; base_off as usize + total_len];
+        let mut write_chunks = Vec::new();
+        for _ in 0..2 {
+            let req = host.recv_message().unwrap();
+            assert_eq!(req.op, OP_GPU_BUFFER_WRITE);
+            let p: BufferWritePayload = postcard::from_bytes(&req.payload).unwrap();
+            assert_eq!(p.buffer_id, buf_id);
+            let start = p.offset as usize;
+            let end = start + p.bytes.len();
+            store[start..end].copy_from_slice(&p.bytes);
+            write_chunks.push((p.offset, p.bytes.len()));
+        }
+        assert_eq!(
+            write_chunks,
+            vec![
+                (base_off, MAX_INLINE_BUFFER_CHUNK),
+                (base_off + MAX_INLINE_BUFFER_CHUNK as u64, 4096),
+            ]
+        );
+
+        let mut read_chunks = Vec::new();
+        for _ in 0..2 {
+            let req = host.recv_message().unwrap();
+            assert_eq!(req.op, OP_GPU_BUFFER_READ);
+            let p: BufferReadPayload = postcard::from_bytes(&req.payload).unwrap();
+            assert_eq!(p.buffer_id, buf_id);
+            let start = p.offset as usize;
+            let end = start + p.size as usize;
+            read_chunks.push((p.offset, p.size as usize));
+            host_reply(&mut host, OP_GPU_BUFFER_READ, &BufferReadResponse {
+                bytes: store[start..end].to_vec(),
+                diagnostic: None,
+            });
+        }
+        assert_eq!(
+            read_chunks,
+            vec![
+                (base_off, MAX_INLINE_BUFFER_CHUNK),
+                (base_off + MAX_INLINE_BUFFER_CHUNK as u64, 4096),
+            ]
+        );
+        host
+    });
+
+    client.handshake(ClientKind::VulkanIcd).unwrap();
+    client.write_buffer(buf_id, base_off, payload.clone()).unwrap();
+    let got = client.read_buffer(buf_id, base_off, total_len as u64).unwrap();
+    assert_eq!(got, payload);
 
     host_thread.join().unwrap();
 }

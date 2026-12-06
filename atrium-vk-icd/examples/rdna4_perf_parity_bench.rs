@@ -32,16 +32,23 @@ use std::time::Instant;
 
 const COMPUTE_ELEMS: usize = 262_144; // 1 MiB f32
 const COMPUTE_WORKGROUP_SIZE: u32 = 64;
+const VRAM_BW_ELEMS: usize = 16_777_216; // 64 MiB f32 per buffer (192 MiB/dispatch)
 const GFX_WIDTH: u32 = 512;
 const GFX_HEIGHT: u32 = 512;
 const GFX_TRIS: usize = 1024;
+const W7_WIDTH: u32 = 1920;
+const W7_HEIGHT: u32 = 1080;
+const W7_DRAWS: usize = 64;
 const RT_DIM: u32 = 128; // 128 * 128 = 16,384 rays
+const RT_HEAVY_DIM: u32 = 512; // 512 * 512 = 262,144 rays
 
 struct Config {
     run_id: u32,
     soak_client: Option<u32>,
     soak_rounds: u32,
     skip_rt: bool,
+    broaden: bool,
+    broaden_only: bool,
 }
 
 fn parse_args() -> Result<Config, String> {
@@ -50,6 +57,8 @@ fn parse_args() -> Result<Config, String> {
         soak_client: None,
         soak_rounds: 20,
         skip_rt: false,
+        broaden: false,
+        broaden_only: false,
     };
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -81,6 +90,11 @@ fn parse_args() -> Result<Config, String> {
                     .map_err(|e| format!("invalid --rounds: {e}"))?;
             }
             "--skip-rt" => cfg.skip_rt = true,
+            "--broaden" => cfg.broaden = true,
+            "--broaden-only" => {
+                cfg.broaden = true;
+                cfg.broaden_only = true;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
@@ -1634,19 +1648,34 @@ fn run_rt_ray_query(
     salt_x: f32,
     timed_runs: usize,
 ) -> Result<(), String> {
+    run_rt_ray_query_sized(ctx, "W4_RT_RAY_QUERY", salt_x, RT_DIM, 4, 2, timed_runs, false)
+}
+
+fn run_rt_ray_query_sized(
+    ctx: &VkCtx,
+    label: &str,
+    salt_x: f32,
+    rt_dim: u32,
+    grid_rows: u32,
+    grid_cols: u32,
+    timed_runs: usize,
+    print_tri_count: bool,
+) -> Result<(), String> {
     if !ctx.has_rt {
-        println!("W4_RT_RAY_QUERY SKIPPED (--skip-rt or RT extensions unavailable)");
+        println!("{label} SKIPPED (--skip-rt or RT extensions unavailable)");
         return Ok(());
     }
 
-    // 16 triangles (8 quads in [-1, 1] x [-1, 1] shifted by salt_x, covering x <= 0.5 => 75% hit)
-    let mut tris: Vec<f32> = Vec::new();
-    for row in 0..4 {
-        for col in 0..2 {
-            let x0 = -1.0 + (col as f32) * 0.75 + salt_x;
-            let x1 = x0 + 0.75;
-            let y0 = -1.0 + (row as f32) * 0.5;
-            let y1 = y0 + 0.5;
+    let num_tris = (grid_rows * grid_cols * 2) as usize;
+    let dx = 1.5f32 / (grid_cols as f32);
+    let dy = 2.0f32 / (grid_rows as f32);
+    let mut tris: Vec<f32> = Vec::with_capacity(num_tris * 9);
+    for row in 0..grid_rows {
+        for col in 0..grid_cols {
+            let x0 = -1.0 + (col as f32) * dx + salt_x;
+            let x1 = x0 + dx;
+            let y0 = -1.0 + (row as f32) * dy;
+            let y1 = y0 + dy;
             let z = -2.0;
             tris.extend_from_slice(&[x0, y0, z, x1, y0, z, x1, y1, z]);
             tris.extend_from_slice(&[x0, y0, z, x1, y1, z, x0, y1, z]);
@@ -1673,7 +1702,7 @@ fn run_rt_ray_query(
                 .vertex_format(vk::Format::R32G32B32_SFLOAT)
                 .vertex_data(vk::DeviceOrHostAddressConstKHR { device_address: vva })
                 .vertex_stride(12)
-                .max_vertex((16 * 3 - 1) as u32)
+                .max_vertex((num_tris * 3 - 1) as u32)
                 .index_type(vk::IndexType::NONE_KHR),
         },
         ..Default::default()
@@ -1688,7 +1717,7 @@ fn run_rt_ray_query(
         ctx.accel_ext.get_acceleration_structure_build_sizes(
             vk::AccelerationStructureBuildTypeKHR::DEVICE,
             &blas_info,
-            &[16u32],
+            &[num_tris as u32],
             &mut blas_sizes,
         );
     }
@@ -1719,7 +1748,7 @@ fn run_rt_ray_query(
         device_address: scratch_va,
     };
     let blas_ranges = [vk::AccelerationStructureBuildRangeInfoKHR {
-        primitive_count: 16,
+        primitive_count: num_tris as u32,
         ..Default::default()
     }];
     ctx.submit_sync(|cb| unsafe {
@@ -1803,13 +1832,13 @@ fn run_rt_ray_query(
     })?;
     let as_build_us = as_build_t0.elapsed().as_secs_f64() * 1_000_000.0;
 
-    let n_rays = (RT_DIM * RT_DIM) as usize;
+    let n_rays = (rt_dim * rt_dim) as usize;
     let mut ray_bytes = Vec::with_capacity(n_rays * 16);
     let mut expected_hits = Vec::with_capacity(n_rays);
-    for gy in 0..RT_DIM {
-        for gx in 0..RT_DIM {
-            let rx = -0.95 + (gx as f32 + 0.5) * (1.90 / RT_DIM as f32) + salt_x;
-            let ry = -0.95 + (gy as f32 + 0.5) * (1.90 / RT_DIM as f32);
+    for gy in 0..rt_dim {
+        for gx in 0..rt_dim {
+            let rx = -0.95 + (gx as f32 + 0.5) * (1.90 / rt_dim as f32) + salt_x;
+            let ry = -0.95 + (gy as f32 + 0.5) * (1.90 / rt_dim as f32);
             let rz = 0.0f32;
             for f in [rx, ry, rz, 0.0f32] {
                 ray_bytes.extend_from_slice(&f.to_le_bytes());
@@ -2028,10 +2057,17 @@ fn run_rt_ray_query(
     let (gpu_med, gpu_p95) = median_and_p95(&mut gpu_samples);
     let (wall_med, wall_p95) = median_and_p95(&mut wall_samples);
     let mrays_per_s = (n_rays as f64) / gpu_med;
-    println!(
-        "W4_RT_RAY_QUERY cold_compile_us={:.1} warm_compile_us={:.1} as_build_us={:.1} gpu_med_us={:.2} gpu_p95_us={:.2} wall_med_us={:.1} wall_p95_us={:.1} hits={}/{} mrays_s={:.2} PASS",
-        cold_compile_us, warm_compile_us, as_build_us, gpu_med, gpu_p95, wall_med, wall_p95, got_hits, exp_hits, mrays_per_s
-    );
+    if print_tri_count {
+        println!(
+            "{} rays={} tris={} cold_compile_us={:.1} warm_compile_us={:.1} as_build_us={:.1} gpu_med_us={:.2} gpu_p95_us={:.2} wall_med_us={:.1} wall_p95_us={:.1} hits={}/{} mrays_s={:.2} PASS",
+            label, n_rays, num_tris, cold_compile_us, warm_compile_us, as_build_us, gpu_med, gpu_p95, wall_med, wall_p95, got_hits, exp_hits, mrays_per_s
+        );
+    } else {
+        println!(
+            "{} cold_compile_us={:.1} warm_compile_us={:.1} as_build_us={:.1} gpu_med_us={:.2} gpu_p95_us={:.2} wall_med_us={:.1} wall_p95_us={:.1} hits={}/{} mrays_s={:.2} PASS",
+            label, cold_compile_us, warm_compile_us, as_build_us, gpu_med, gpu_p95, wall_med, wall_p95, got_hits, exp_hits, mrays_per_s
+        );
+    }
 
     unsafe {
         ctx.device.destroy_query_pool(qp, None);
@@ -2056,6 +2092,1025 @@ fn run_rt_ray_query(
     ctx.free_buf(v_vram);
     ctx.free_buf(v_stage);
     Ok(())
+}
+
+// ── Wave 18 Broadened Workloads (W6..W8) ─────────────────────────────────────────
+
+fn spv_vram_triad_comp() -> Vec<u8> {
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let u32_t = b.type_int(32, 0);
+    let f32_t = b.type_float(32, None);
+    let v3u = b.type_vector(u32_t, 3);
+
+    let rarr = b.type_runtime_array(f32_t);
+    b.decorate(rarr, Decoration::ArrayStride, [Operand::LiteralBit32(4)]);
+    let ssbo_st = b.type_struct([rarr]);
+    b.decorate(ssbo_st, Decoration::Block, []);
+    b.member_decorate(ssbo_st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_ssbo = b.type_pointer(None, StorageClass::StorageBuffer, ssbo_st);
+    let p_f32 = b.type_pointer(None, StorageClass::StorageBuffer, f32_t);
+
+    let v_a = b.variable(p_ssbo, None, StorageClass::StorageBuffer, None);
+    b.decorate(v_a, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(v_a, Decoration::Binding, [Operand::LiteralBit32(0)]);
+
+    let v_b = b.variable(p_ssbo, None, StorageClass::StorageBuffer, None);
+    b.decorate(v_b, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(v_b, Decoration::Binding, [Operand::LiteralBit32(1)]);
+
+    let v_out = b.variable(p_ssbo, None, StorageClass::StorageBuffer, None);
+    b.decorate(v_out, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(v_out, Decoration::Binding, [Operand::LiteralBit32(2)]);
+
+    let p_gid = b.type_pointer(None, StorageClass::Input, v3u);
+    let v_gid = b.variable(p_gid, None, StorageClass::Input, None);
+    b.decorate(v_gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+
+    let c0 = b.constant_bit32(u32_t, 0);
+    let c_row_stride = b.constant_bit32(u32_t, 4096 * COMPUTE_WORKGROUP_SIZE);
+    let c_two = b.constant_bit32(f32_t, 2.0f32.to_bits());
+
+    let fn_t = b.type_function(void, []);
+    let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let gid = b.load(v3u, None, v_gid, None, []).unwrap();
+    let gx = b.composite_extract(u32_t, None, gid, [0]).unwrap();
+    let gy = b.composite_extract(u32_t, None, gid, [1]).unwrap();
+    let row_off = b.i_mul(u32_t, None, gy, c_row_stride).unwrap();
+    let idx = b.i_add(u32_t, None, row_off, gx).unwrap();
+
+    let pa = b.access_chain(p_f32, None, v_a, [c0, idx]).unwrap();
+    let pb = b.access_chain(p_f32, None, v_b, [c0, idx]).unwrap();
+    let a = b.load(f32_t, None, pa, None, []).unwrap();
+    let bv = b.load(f32_t, None, pb, None, []).unwrap();
+    let scaled = b.f_mul(f32_t, None, a, c_two).unwrap();
+    let sum = b.f_add(f32_t, None, scaled, bv).unwrap();
+    let po = b.access_chain(p_f32, None, v_out, [c0, idx]).unwrap();
+    b.store(po, sum, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+
+    b.entry_point(ExecutionModel::GLCompute, m, "main", [v_a, v_b, v_out, v_gid]);
+    b.execution_mode(
+        m,
+        rspirv::spirv::ExecutionMode::LocalSize,
+        [COMPUTE_WORKGROUP_SIZE, 1, 1],
+    );
+    assemble(b)
+}
+
+fn spv_w7_quad_vs() -> Vec<u8> {
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let u32_t = b.type_int(32, 0);
+    let f32_t = b.type_float(32, None);
+    let v2f = b.type_vector(f32_t, 2);
+    let v4f = b.type_vector(f32_t, 4);
+
+    let pc_st = b.type_struct([v4f]);
+    b.decorate(pc_st, Decoration::Block, []);
+    b.member_decorate(pc_st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_pc_st = b.type_pointer(None, StorageClass::PushConstant, pc_st);
+    let p_pc_v4f = b.type_pointer(None, StorageClass::PushConstant, v4f);
+    let v_pc = b.variable(p_pc_st, None, StorageClass::PushConstant, None);
+
+    let p_in2 = b.type_pointer(None, StorageClass::Input, v2f);
+    let p_out2 = b.type_pointer(None, StorageClass::Output, v2f);
+    let p_out4 = b.type_pointer(None, StorageClass::Output, v4f);
+    let in_pos = b.variable(p_in2, None, StorageClass::Input, None);
+    let in_uv = b.variable(p_in2, None, StorageClass::Input, None);
+    let out_pos = b.variable(p_out4, None, StorageClass::Output, None);
+    let out_uv = b.variable(p_out2, None, StorageClass::Output, None);
+    let out_col = b.variable(p_out4, None, StorageClass::Output, None);
+
+    b.decorate(in_pos, Decoration::Location, [Operand::LiteralBit32(0)]);
+    b.decorate(in_uv, Decoration::Location, [Operand::LiteralBit32(1)]);
+    b.decorate(out_pos, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::Position)]);
+    b.decorate(out_uv, Decoration::Location, [Operand::LiteralBit32(0)]);
+    b.decorate(out_col, Decoration::Location, [Operand::LiteralBit32(1)]);
+
+    let c0 = b.constant_bit32(u32_t, 0);
+    let cf_half = b.constant_bit32(f32_t, 0.5f32.to_bits());
+    let cf_075 = b.constant_bit32(f32_t, 0.75f32.to_bits());
+    let cf1 = b.constant_bit32(f32_t, 1.0f32.to_bits());
+
+    let fn_t = b.type_function(void, []);
+    let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let p2 = b.load(v2f, None, in_pos, None, []).unwrap();
+    let uv = b.load(v2f, None, in_uv, None, []).unwrap();
+    let pc_ptr = b.access_chain(p_pc_v4f, None, v_pc, [c0]).unwrap();
+    let pc = b.load(v4f, None, pc_ptr, None, []).unwrap();
+
+    let px = b.composite_extract(f32_t, None, p2, [0]).unwrap();
+    let py = b.composite_extract(f32_t, None, p2, [1]).unwrap();
+    let dx = b.composite_extract(f32_t, None, pc, [0]).unwrap();
+    let dy = b.composite_extract(f32_t, None, pc, [1]).unwrap();
+    let pz = b.composite_extract(f32_t, None, pc, [2]).unwrap();
+    let tint = b.composite_extract(f32_t, None, pc, [3]).unwrap();
+
+    let ox = b.f_add(f32_t, None, px, dx).unwrap();
+    let oy = b.f_add(f32_t, None, py, dy).unwrap();
+    let pos4 = b.composite_construct(v4f, None, [ox, oy, pz, cf1]).unwrap();
+    let tg = b.f_mul(f32_t, None, tint, cf_half).unwrap();
+    let col = b.composite_construct(v4f, None, [tint, tg, cf_075, cf1]).unwrap();
+
+    b.store(out_pos, pos4, None, []).unwrap();
+    b.store(out_uv, uv, None, []).unwrap();
+    b.store(out_col, col, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+
+    b.entry_point(
+        ExecutionModel::Vertex,
+        m,
+        "main",
+        [v_pc, in_pos, in_uv, out_pos, out_uv, out_col],
+    );
+    assemble(b)
+}
+
+fn spv_w7_tex_fs() -> Vec<u8> {
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let f32_t = b.type_float(32, None);
+    let v2f = b.type_vector(f32_t, 2);
+    let v4f = b.type_vector(f32_t, 4);
+
+    let img_t = b.type_image(
+        f32_t,
+        rspirv::spirv::Dim::Dim2D,
+        0,
+        0,
+        0,
+        1,
+        rspirv::spirv::ImageFormat::Unknown,
+        None,
+    );
+    let simg_t = b.type_sampled_image(img_t);
+    let p_simg = b.type_pointer(None, StorageClass::UniformConstant, simg_t);
+    let v_tex = b.variable(p_simg, None, StorageClass::UniformConstant, None);
+    b.decorate(v_tex, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(v_tex, Decoration::Binding, [Operand::LiteralBit32(0)]);
+
+    let p_in2 = b.type_pointer(None, StorageClass::Input, v2f);
+    let p_in4 = b.type_pointer(None, StorageClass::Input, v4f);
+    let p_out4 = b.type_pointer(None, StorageClass::Output, v4f);
+    let in_uv = b.variable(p_in2, None, StorageClass::Input, None);
+    let in_col = b.variable(p_in4, None, StorageClass::Input, None);
+    let out_col = b.variable(p_out4, None, StorageClass::Output, None);
+    b.decorate(in_uv, Decoration::Location, [Operand::LiteralBit32(0)]);
+    b.decorate(in_col, Decoration::Location, [Operand::LiteralBit32(1)]);
+    b.decorate(out_col, Decoration::Location, [Operand::LiteralBit32(0)]);
+
+    let cf0 = b.constant_bit32(f32_t, 0.0f32.to_bits());
+    let fn_t = b.type_function(void, []);
+    let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let uv = b.load(v2f, None, in_uv, None, []).unwrap();
+    let col = b.load(v4f, None, in_col, None, []).unwrap();
+    let simg = b.load(simg_t, None, v_tex, None, []).unwrap();
+    let texel = b
+        .image_sample_explicit_lod(
+            v4f,
+            None,
+            simg,
+            uv,
+            rspirv::spirv::ImageOperands::LOD,
+            [Operand::IdRef(cf0)],
+        )
+        .unwrap();
+    let out = b.f_mul(v4f, None, texel, col).unwrap();
+    b.store(out_col, out, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(
+        ExecutionModel::Fragment,
+        m,
+        "main",
+        [v_tex, in_uv, in_col, out_col],
+    );
+    b.execution_mode(
+        m,
+        rspirv::spirv::ExecutionMode::OriginUpperLeft,
+        [],
+    );
+    assemble(b)
+}
+
+fn run_vram_bw(ctx: &VkCtx, timed_runs: usize) -> Result<(), String> {
+    let byte_len = (VRAM_BW_ELEMS * 4) as u64;
+    let stage = ctx.alloc_host_buf(
+        byte_len,
+        vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+    )?;
+    let vram_a = ctx.alloc_vram_buf(
+        byte_len,
+        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+    )?;
+    let vram_b = ctx.alloc_vram_buf(
+        byte_len,
+        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+    )?;
+    let vram_out = ctx.alloc_vram_buf(
+        byte_len,
+        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+    )?;
+
+    let mut a_bytes = vec![0u8; byte_len as usize];
+    let mut b_bytes = vec![0u8; byte_len as usize];
+    for i in 0..VRAM_BW_ELEMS {
+        let va = 1.0f32 + ((i % 251) as f32) * 0.01;
+        let vb = 0.5f32 + ((i % 199) as f32) * 0.02;
+        a_bytes[i * 4..i * 4 + 4].copy_from_slice(&va.to_le_bytes());
+        b_bytes[i * 4..i * 4 + 4].copy_from_slice(&vb.to_le_bytes());
+    }
+    ctx.write_host(&stage, &a_bytes)?;
+    ctx.copy_buf_sync(&stage, &vram_a, byte_len)?;
+    drop(a_bytes);
+    ctx.write_host(&stage, &b_bytes)?;
+    ctx.copy_buf_sync(&stage, &vram_b, byte_len)?;
+    drop(b_bytes);
+
+    let cs = ctx.create_shader(&spv_vram_triad_comp())?;
+    let bindings = [0u32, 1, 2]
+        .iter()
+        .map(|&b| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(b)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        })
+        .collect::<Vec<_>>();
+    let dsl = unsafe {
+        ctx.device.create_descriptor_set_layout(
+            &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+            None,
+        )
+    }
+    .map_err(|e| format!("W6 create_dsl: {e:?}"))?;
+    let pl = unsafe {
+        ctx.device.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default().set_layouts(&[dsl]),
+            None,
+        )
+    }
+    .map_err(|e| format!("W6 create_pl: {e:?}"))?;
+    let cpi = vk::ComputePipelineCreateInfo::default()
+        .stage(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(cs)
+                .name(c"main"),
+        )
+        .layout(pl);
+    let pipe = unsafe {
+        ctx.device
+            .create_compute_pipelines(vk::PipelineCache::null(), &[cpi], None)
+    }
+    .map_err(|(_, e)| format!("W6 create_compute_pipelines: {e:?}"))?[0];
+
+    let pool_sizes = [vk::DescriptorPoolSize {
+        ty: vk::DescriptorType::STORAGE_BUFFER,
+        descriptor_count: 3,
+    }];
+    let dpool = unsafe {
+        ctx.device.create_descriptor_pool(
+            &vk::DescriptorPoolCreateInfo::default()
+                .max_sets(1)
+                .pool_sizes(&pool_sizes),
+            None,
+        )
+    }
+    .map_err(|e| format!("W6 create_dpool: {e:?}"))?;
+    let dset = unsafe {
+        ctx.device.allocate_descriptor_sets(
+            &vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(dpool)
+                .set_layouts(&[dsl]),
+        )
+    }
+    .map_err(|e| format!("W6 alloc_dset: {e:?}"))?[0];
+    let bi_a = [vk::DescriptorBufferInfo::default().buffer(vram_a.buf).range(byte_len)];
+    let bi_b = [vk::DescriptorBufferInfo::default().buffer(vram_b.buf).range(byte_len)];
+    let bi_out = [vk::DescriptorBufferInfo::default().buffer(vram_out.buf).range(byte_len)];
+    let writes = [
+        vk::WriteDescriptorSet::default()
+            .dst_set(dset)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&bi_a),
+        vk::WriteDescriptorSet::default()
+            .dst_set(dset)
+            .dst_binding(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&bi_b),
+        vk::WriteDescriptorSet::default()
+            .dst_set(dset)
+            .dst_binding(2)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&bi_out),
+    ];
+    unsafe { ctx.device.update_descriptor_sets(&writes, &[]) };
+
+    let qp = unsafe {
+        ctx.device.create_query_pool(
+            &vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(2),
+            None,
+        )
+    }
+    .map_err(|e| format!("W6 create_qp: {e:?}"))?;
+
+    let gx = 4096u32;
+    let gy = ((VRAM_BW_ELEMS as u32) / COMPUTE_WORKGROUP_SIZE) / gx;
+    let run_once = || -> Result<(f64, f64), String> {
+        ctx.submit_timed(qp, |cb| unsafe {
+            ctx.device
+                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+            ctx.device
+                .cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, pl, 0, &[dset], &[]);
+            ctx.device.cmd_dispatch(cb, gx, gy, 1);
+            let mb = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+            ctx.device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &mb,
+                &[],
+                &[],
+            );
+        })
+    };
+
+    for _ in 0..3.min(timed_runs) {
+        let _ = run_once()?;
+    }
+    let mut gpu_samples = Vec::with_capacity(timed_runs);
+    let mut wall_samples = Vec::with_capacity(timed_runs);
+    for _ in 0..timed_runs {
+        let (g, w) = run_once()?;
+        gpu_samples.push(g);
+        wall_samples.push(w);
+    }
+
+    ctx.copy_buf_sync(&vram_out, &stage, byte_len)?;
+    let got_bytes = ctx.read_host(&stage, byte_len as usize)?;
+    let mut max_err = 0.0f32;
+    for (i, chunk) in got_bytes.chunks_exact(4).enumerate() {
+        let got = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let va = 1.0f32 + ((i % 251) as f32) * 0.01;
+        let vb = 0.5f32 + ((i % 199) as f32) * 0.02;
+        let exp = va * 2.0f32 + vb;
+        let err = (got - exp).abs();
+        if err > max_err {
+            max_err = err;
+        }
+        if !got.is_finite() || err > 1e-4 {
+            return Err(format!("W6 mismatch at idx={i}: got={got} exp={exp} err={err}"));
+        }
+    }
+
+    let bytes_per_dispatch = byte_len * 3;
+    let (gpu_med, gpu_p95) = median_and_p95(&mut gpu_samples);
+    let (wall_med, wall_p95) = median_and_p95(&mut wall_samples);
+    let gb_s = (bytes_per_dispatch as f64) / (gpu_med * 1000.0);
+    println!(
+        "W6_VRAM_BW bytes_per_dispatch={} gpu_med_us={:.2} gpu_p95_us={:.2} wall_med_us={:.1} wall_p95_us={:.1} gb_s={:.2} max_err={:.6} PASS",
+        bytes_per_dispatch, gpu_med, gpu_p95, wall_med, wall_p95, gb_s, max_err
+    );
+
+    unsafe {
+        ctx.device.destroy_query_pool(qp, None);
+        ctx.device.destroy_descriptor_pool(dpool, None);
+        ctx.device.destroy_pipeline(pipe, None);
+        ctx.device.destroy_pipeline_layout(pl, None);
+        ctx.device.destroy_descriptor_set_layout(dsl, None);
+        ctx.device.destroy_shader_module(cs, None);
+    }
+    ctx.free_buf(vram_out);
+    ctx.free_buf(vram_b);
+    ctx.free_buf(vram_a);
+    ctx.free_buf(stage);
+    Ok(())
+}
+
+fn run_multi_draw_1080p(ctx: &VkCtx, timed_runs: usize) -> Result<(), String> {
+    let trace = std::env::var_os("W7_TRACE").is_some();
+    if trace {
+        eprintln!("W7_TRACE: alloc buffers/textures");
+    }
+    // Unit centered quad [-0.35, 0.35]^2 with UVs [0, 1]^2
+    let verts: [[f32; 4]; 4] = [
+        [-0.35, -0.35, 0.0, 0.0],
+        [0.35, -0.35, 1.0, 0.0],
+        [0.35, 0.35, 1.0, 1.0],
+        [-0.35, 0.35, 0.0, 1.0],
+    ];
+    let idxs: [u32; 6] = [0, 1, 2, 0, 2, 3];
+    let vbytes: Vec<u8> = verts.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
+    let ibytes: Vec<u8> = idxs.iter().flat_map(|i| i.to_le_bytes()).collect();
+
+    let stage_vb = ctx.alloc_host_buf(vbytes.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
+    let stage_ib = ctx.alloc_host_buf(ibytes.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
+    ctx.write_host(&stage_vb, &vbytes)?;
+    ctx.write_host(&stage_ib, &ibytes)?;
+    let vram_vb = ctx.alloc_vram_buf(
+        vbytes.len() as u64,
+        vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+    )?;
+    let vram_ib = ctx.alloc_vram_buf(
+        ibytes.len() as u64,
+        vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+    )?;
+    ctx.copy_buf_sync(&stage_vb, &vram_vb, vbytes.len() as u64)?;
+    ctx.copy_buf_sync(&stage_ib, &vram_ib, ibytes.len() as u64)?;
+
+    // 256x256 sampled texture with solid [200, 120, 60, 255] inside [64..192)^2
+    const TEX_DIM: u32 = 256;
+    let tex_bytes_len = (TEX_DIM * TEX_DIM * 4) as u64;
+    let mut tex_pixels = Vec::with_capacity(tex_bytes_len as usize);
+    for y in 0..TEX_DIM {
+        for x in 0..TEX_DIM {
+            if (64..192).contains(&x) && (64..192).contains(&y) {
+                tex_pixels.extend_from_slice(&[200, 120, 60, 255]);
+            } else {
+                let c = if ((x / 16) + (y / 16)) % 2 == 0 { 40 } else { 180 };
+                tex_pixels.extend_from_slice(&[c, 80, 140, 255]);
+            }
+        }
+    }
+    let stage_tex = ctx.alloc_host_buf(tex_bytes_len, vk::BufferUsageFlags::TRANSFER_SRC)?;
+    ctx.write_host(&stage_tex, &tex_pixels)?;
+
+    let alloc_vram_img = |format: vk::Format,
+                          width: u32,
+                          height: u32,
+                          usage: vk::ImageUsageFlags,
+                          aspect: vk::ImageAspectFlags|
+     -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), String> {
+        let ici = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D { width, height, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let im = unsafe { ctx.device.create_image(&ici, None) }
+            .map_err(|e| format!("W7 create_image: {e:?}"))?;
+        let req = unsafe { ctx.device.get_image_memory_requirements(im) };
+        let mem_idx = find_mem_type(
+            &ctx.mem_props,
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::HOST_VISIBLE,
+        )
+        .ok_or("W7 no DEVICE_LOCAL memory type for image")?;
+        let mem = unsafe {
+            ctx.device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(mem_idx),
+                None,
+            )
+        }
+        .map_err(|e| format!("W7 allocate_memory(img): {e:?}"))?;
+        unsafe { ctx.device.bind_image_memory(im, mem, 0) }
+            .map_err(|e| format!("W7 bind_image_memory: {e:?}"))?;
+        let iv = unsafe {
+            ctx.device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(im)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: aspect,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }),
+                None,
+            )
+        }
+        .map_err(|e| format!("W7 create_image_view: {e:?}"))?;
+        Ok((im, mem, iv))
+    };
+
+    let (tex_img, tex_mem, tex_iv) = alloc_vram_img(
+        vk::Format::R8G8B8A8_UNORM,
+        TEX_DIM,
+        TEX_DIM,
+        vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+        vk::ImageAspectFlags::COLOR,
+    )?;
+    ctx.submit_sync(|cb| unsafe {
+        let subr = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let to_dst = [vk::ImageMemoryBarrier::default()
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .src_access_mask(vk::AccessFlags::empty())
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(tex_img)
+            .subresource_range(subr)];
+        ctx.device.cmd_pipeline_barrier(
+            cb,
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_dst,
+        );
+        let reg = [vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .image_extent(vk::Extent3D {
+                width: TEX_DIM,
+                height: TEX_DIM,
+                depth: 1,
+            })];
+        ctx.device.cmd_copy_buffer_to_image(
+            cb,
+            stage_tex.buf,
+            tex_img,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &reg,
+        );
+        let to_ro = [vk::ImageMemoryBarrier::default()
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(tex_img)
+            .subresource_range(subr)];
+        ctx.device.cmd_pipeline_barrier(
+            cb,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_ro,
+        );
+    })?;
+
+    if trace {
+        eprintln!("W7_TRACE: upload tex done, creating rp/fb");
+    }
+    let sampler = unsafe {
+        ctx.device.create_sampler(
+            &vk::SamplerCreateInfo::default()
+                .mag_filter(vk::Filter::NEAREST)
+                .min_filter(vk::Filter::NEAREST)
+                .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .max_lod(0.0),
+            None,
+        )
+    }
+    .map_err(|e| format!("W7 create_sampler: {e:?}"))?;
+
+    let (col_img, col_mem, col_iv) = alloc_vram_img(
+        vk::Format::R8G8B8A8_UNORM,
+        W7_WIDTH,
+        W7_HEIGHT,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+        vk::ImageAspectFlags::COLOR,
+    )?;
+    let (dep_img, dep_mem, dep_iv) = alloc_vram_img(
+        vk::Format::D32_SFLOAT,
+        W7_WIDTH,
+        W7_HEIGHT,
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        vk::ImageAspectFlags::DEPTH,
+    )?;
+
+    let atts = [
+        vk::AttachmentDescription::default()
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
+        vk::AttachmentDescription::default()
+            .format(vk::Format::D32_SFLOAT)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+    ];
+    let col_ref = [vk::AttachmentReference::default()
+        .attachment(0)
+        .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+    let dep_ref = vk::AttachmentReference::default()
+        .attachment(1)
+        .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    let subpass = [vk::SubpassDescription::default()
+        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+        .color_attachments(&col_ref)
+        .depth_stencil_attachment(&dep_ref)];
+    let rp = unsafe {
+        ctx.device.create_render_pass(
+            &vk::RenderPassCreateInfo::default()
+                .attachments(&atts)
+                .subpasses(&subpass),
+            None,
+        )
+    }
+    .map_err(|e| format!("W7 create_render_pass: {e:?}"))?;
+    let fb = unsafe {
+        ctx.device.create_framebuffer(
+            &vk::FramebufferCreateInfo::default()
+                .render_pass(rp)
+                .attachments(&[col_iv, dep_iv])
+                .width(W7_WIDTH)
+                .height(W7_HEIGHT)
+                .layers(1),
+            None,
+        )
+    }
+    .map_err(|e| format!("W7 create_framebuffer: {e:?}"))?;
+
+    if trace {
+        eprintln!("W7_TRACE: shaders");
+    }
+    let vs = ctx.create_shader(&spv_w7_quad_vs())?;
+    let fs = ctx.create_shader(&spv_w7_tex_fs())?;
+    let dsl_bindings = [vk::DescriptorSetLayoutBinding::default()
+        .binding(0)
+        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+        .descriptor_count(1)
+        .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+    let dsl = unsafe {
+        ctx.device.create_descriptor_set_layout(
+            &vk::DescriptorSetLayoutCreateInfo::default().bindings(&dsl_bindings),
+            None,
+        )
+    }
+    .map_err(|e| format!("W7 create_dsl: {e:?}"))?;
+    let pc_range = [vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::VERTEX)
+        .offset(0)
+        .size(16)];
+    let pl = unsafe {
+        ctx.device.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default()
+                .set_layouts(&[dsl])
+                .push_constant_ranges(&pc_range),
+            None,
+        )
+    }
+    .map_err(|e| format!("W7 create_pl: {e:?}"))?;
+
+    let dpool_sizes = [vk::DescriptorPoolSize {
+        ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+        descriptor_count: 1,
+    }];
+    let dpool = unsafe {
+        ctx.device.create_descriptor_pool(
+            &vk::DescriptorPoolCreateInfo::default()
+                .max_sets(1)
+                .pool_sizes(&dpool_sizes),
+            None,
+        )
+    }
+    .map_err(|e| format!("W7 create_dpool: {e:?}"))?;
+    let dset = unsafe {
+        ctx.device.allocate_descriptor_sets(
+            &vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(dpool)
+                .set_layouts(&[dsl]),
+        )
+    }
+    .map_err(|e| format!("W7 alloc_dset: {e:?}"))?[0];
+    let img_info = [vk::DescriptorImageInfo::default()
+        .sampler(sampler)
+        .image_view(tex_iv)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let dw = [vk::WriteDescriptorSet::default()
+        .dst_set(dset)
+        .dst_binding(0)
+        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+        .image_info(&img_info)];
+    unsafe { ctx.device.update_descriptor_sets(&dw, &[]) };
+
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vs)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(fs)
+            .name(c"main"),
+    ];
+    let v_bind = [vk::VertexInputBindingDescription::default()
+        .binding(0)
+        .stride(16)
+        .input_rate(vk::VertexInputRate::VERTEX)];
+    let v_attr = [
+        vk::VertexInputAttributeDescription::default()
+            .location(0)
+            .binding(0)
+            .format(vk::Format::R32G32_SFLOAT)
+            .offset(0),
+        vk::VertexInputAttributeDescription::default()
+            .location(1)
+            .binding(0)
+            .format(vk::Format::R32G32_SFLOAT)
+            .offset(8),
+    ];
+    let vi = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&v_bind)
+        .vertex_attribute_descriptions(&v_attr);
+    let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let vp_st = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let rs = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let ms = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let ds = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(true)
+        .depth_compare_op(vk::CompareOp::LESS);
+    let cb_att = [vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let cb_st = vk::PipelineColorBlendStateCreateInfo::default().attachments(&cb_att);
+    let dyn_st = vk::PipelineDynamicStateCreateInfo::default()
+        .dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
+    let gpi = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vi)
+        .input_assembly_state(&ia)
+        .viewport_state(&vp_st)
+        .rasterization_state(&rs)
+        .multisample_state(&ms)
+        .depth_stencil_state(&ds)
+        .color_blend_state(&cb_st)
+        .dynamic_state(&dyn_st)
+        .layout(pl)
+        .render_pass(rp)
+        .subpass(0);
+    if trace {
+        eprintln!("W7_TRACE: pipeline");
+    }
+    let pipe = unsafe {
+        ctx.device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &[gpi], None)
+    }
+    .map_err(|(_, e)| format!("W7 create_graphics_pipelines: {e:?}"))?[0];
+
+    let qp = unsafe {
+        ctx.device.create_query_pool(
+            &vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(2),
+            None,
+        )
+    }
+    .map_err(|e| format!("W7 create_qp: {e:?}"))?;
+
+    let mut draw_pcs: Vec<[u8; 16]> = Vec::with_capacity(W7_DRAWS);
+    for d in 0..W7_DRAWS {
+        let (dx, dy, z, tint) = if d == 32 {
+            (0.0f32, 0.0f32, 0.15f32, 1.0f32)
+        } else if d < 32 {
+            let fx = (((d % 8) as f32) / 7.0 - 0.5) * 0.8;
+            let fy = (((d / 8) as f32) / 3.0 - 0.5) * 0.8;
+            (fx, fy, 0.85 - (d as f32) * 0.015, 0.5)
+        } else {
+            (0.0f32, 0.0f32, 0.25 + ((d - 33) as f32) * 0.015, 0.4)
+        };
+        let mut pc = [0u8; 16];
+        pc[0..4].copy_from_slice(&dx.to_le_bytes());
+        pc[4..8].copy_from_slice(&dy.to_le_bytes());
+        pc[8..12].copy_from_slice(&z.to_le_bytes());
+        pc[12..16].copy_from_slice(&tint.to_le_bytes());
+        draw_pcs.push(pc);
+    }
+
+    let clears = [
+        vk::ClearValue {
+            color: vk::ClearColorValue {
+                float32: [16.0 / 255.0, 24.0 / 255.0, 32.0 / 255.0, 1.0],
+            },
+        },
+        vk::ClearValue {
+            depth_stencil: vk::ClearDepthStencilValue {
+                depth: 1.0,
+                stencil: 0,
+            },
+        },
+    ];
+    let vp = [vk::Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: W7_WIDTH as f32,
+        height: W7_HEIGHT as f32,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    }];
+    let sc = [vk::Rect2D {
+        offset: vk::Offset2D { x: 0, y: 0 },
+        extent: vk::Extent2D {
+            width: W7_WIDTH,
+            height: W7_HEIGHT,
+        },
+    }];
+
+    let run_draw = || -> Result<(f64, f64), String> {
+        ctx.submit_timed(qp, |cb| unsafe {
+            let rpb = vk::RenderPassBeginInfo::default()
+                .render_pass(rp)
+                .framebuffer(fb)
+                .render_area(sc[0])
+                .clear_values(&clears);
+            ctx.device
+                .cmd_begin_render_pass(cb, &rpb, vk::SubpassContents::INLINE);
+            ctx.device
+                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipe);
+            ctx.device.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::GRAPHICS,
+                pl,
+                0,
+                &[dset],
+                &[],
+            );
+            ctx.device.cmd_set_viewport(cb, 0, &vp);
+            ctx.device.cmd_set_scissor(cb, 0, &sc);
+            ctx.device
+                .cmd_bind_vertex_buffers(cb, 0, &[vram_vb.buf], &[0]);
+            ctx.device
+                .cmd_bind_index_buffer(cb, vram_ib.buf, 0, vk::IndexType::UINT32);
+            for pc in &draw_pcs {
+                ctx.device
+                    .cmd_push_constants(cb, pl, vk::ShaderStageFlags::VERTEX, 0, pc);
+                ctx.device.cmd_draw_indexed(cb, 6, 1, 0, 0, 0);
+            }
+            ctx.device.cmd_end_render_pass(cb);
+        })
+    };
+
+    if trace {
+        eprintln!("W7_TRACE: draw");
+    }
+    for _ in 0..5.min(timed_runs) {
+        let _ = run_draw()?;
+    }
+    let mut gpu_samples = Vec::with_capacity(timed_runs);
+    let mut wall_samples = Vec::with_capacity(timed_runs);
+    for _ in 0..timed_runs {
+        let (g, w) = run_draw()?;
+        gpu_samples.push(g);
+        wall_samples.push(w);
+    }
+
+    if trace {
+        eprintln!("W7_TRACE: readback");
+    }
+
+    let read_bytes = (W7_WIDTH * W7_HEIGHT * 4) as u64;
+    let stage_rb = ctx.alloc_host_buf(read_bytes, vk::BufferUsageFlags::TRANSFER_DST)?;
+    ctx.submit_sync(|cb| unsafe {
+        let reg = [vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .image_extent(vk::Extent3D {
+                width: W7_WIDTH,
+                height: W7_HEIGHT,
+                depth: 1,
+            })];
+        ctx.device.cmd_copy_image_to_buffer(
+            cb,
+            col_img,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            stage_rb.buf,
+            &reg,
+        );
+    })?;
+    let pixels = ctx.read_host(&stage_rb, read_bytes as usize)?;
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let off = ((y * W7_WIDTH + x) * 4) as usize;
+        [pixels[off], pixels[off + 1], pixels[off + 2], pixels[off + 3]]
+    };
+    let corner = px(4, 4);
+    let center = px(W7_WIDTH / 2, W7_HEIGHT / 2);
+    let near_eq = |a: [u8; 4], b: [u8; 4]| {
+        a.iter()
+            .zip(b.iter())
+            .all(|(&x, &y)| x.abs_diff(y) <= 2)
+    };
+    if !near_eq(corner, [16, 24, 32, 255]) {
+        return Err(format!("W7 corner pixel mismatch: got={corner:?}"));
+    }
+    // Draw 32: texel [200, 120, 60, 255] * [1.0, 0.5, 0.75, 1.0] = [200, 60, 45, 255]
+    let exp_center = [200, 60, 45, 255];
+    if !near_eq(center, exp_center) {
+        return Err(format!(
+            "W7 center pixel mismatch (depth/texture/push-const check): got={center:?} exp={exp_center:?}"
+        ));
+    }
+
+    let (gpu_med, gpu_p95) = median_and_p95(&mut gpu_samples);
+    let (wall_med, wall_p95) = median_and_p95(&mut wall_samples);
+    let fps_gpu = 1_000_000.0 / gpu_med;
+    println!(
+        "W7_MULTI_DRAW_1080P res={}x{} draws={} gpu_med_us={:.2} gpu_p95_us={:.2} wall_med_us={:.1} wall_p95_us={:.1} fps_gpu={:.1} corner={:?} center={:?} PASS",
+        W7_WIDTH, W7_HEIGHT, W7_DRAWS, gpu_med, gpu_p95, wall_med, wall_p95, fps_gpu, corner, center
+    );
+
+    ctx.free_buf(stage_rb);
+    unsafe {
+        ctx.device.destroy_query_pool(qp, None);
+        ctx.device.destroy_pipeline(pipe, None);
+        ctx.device.destroy_descriptor_pool(dpool, None);
+        ctx.device.destroy_pipeline_layout(pl, None);
+        ctx.device.destroy_descriptor_set_layout(dsl, None);
+        ctx.device.destroy_shader_module(fs, None);
+        ctx.device.destroy_shader_module(vs, None);
+        ctx.device.destroy_framebuffer(fb, None);
+        ctx.device.destroy_render_pass(rp, None);
+        ctx.device.destroy_image_view(dep_iv, None);
+        ctx.device.destroy_image(dep_img, None);
+        ctx.device.free_memory(dep_mem, None);
+        ctx.device.destroy_image_view(col_iv, None);
+        ctx.device.destroy_image(col_img, None);
+        ctx.device.free_memory(col_mem, None);
+        ctx.device.destroy_sampler(sampler, None);
+        ctx.device.destroy_image_view(tex_iv, None);
+        ctx.device.destroy_image(tex_img, None);
+        ctx.device.free_memory(tex_mem, None);
+    }
+    ctx.free_buf(stage_tex);
+    ctx.free_buf(vram_ib);
+    ctx.free_buf(vram_vb);
+    ctx.free_buf(stage_ib);
+    ctx.free_buf(stage_vb);
+    Ok(())
+}
+
+fn run_rt_heavy(ctx: &VkCtx, timed_runs: usize) -> Result<(), String> {
+    run_rt_ray_query_sized(
+        ctx,
+        "W8_RT_HEAVY",
+        0.0,
+        RT_HEAVY_DIM,
+        16,
+        16,
+        timed_runs,
+        true,
+    )
 }
 
 fn main() {
@@ -2106,17 +3161,33 @@ fn main() {
     }
 
     println!("RUN_ID {}", cfg.run_id);
-    if let Err(e) = run_compute_and_calibration(&ctx, 1.25 + (cfg.run_id as f32) * 0.1, 50, true) {
-        eprintln!("W1/W2 failed: {e}");
-        std::process::exit(1);
+    if !cfg.broaden_only {
+        if let Err(e) = run_compute_and_calibration(&ctx, 1.25 + (cfg.run_id as f32) * 0.1, 50, true) {
+            eprintln!("W1/W2 failed: {e}");
+            std::process::exit(1);
+        }
+        if let Err(e) = run_graphics(&ctx, cfg.run_id as u8, 50) {
+            eprintln!("W3 failed: {e}");
+            std::process::exit(1);
+        }
+        if let Err(e) = run_rt_ray_query(&ctx, 0.0, 30) {
+            eprintln!("W4 failed: {e}");
+            std::process::exit(1);
+        }
     }
-    if let Err(e) = run_graphics(&ctx, cfg.run_id as u8, 50) {
-        eprintln!("W3 failed: {e}");
-        std::process::exit(1);
-    }
-    if let Err(e) = run_rt_ray_query(&ctx, 0.0, 30) {
-        eprintln!("W4 failed: {e}");
-        std::process::exit(1);
+    if cfg.broaden {
+        if let Err(e) = run_vram_bw(&ctx, 20) {
+            eprintln!("W6_VRAM_BW failed: {e}");
+            std::process::exit(1);
+        }
+        if let Err(e) = run_multi_draw_1080p(&ctx, 30) {
+            eprintln!("W7_MULTI_DRAW_1080P failed: {e}");
+            std::process::exit(1);
+        }
+        if let Err(e) = run_rt_heavy(&ctx, 30) {
+            eprintln!("W8_RT_HEAVY failed: {e}");
+            std::process::exit(1);
+        }
     }
     println!("BENCH_COMPLETE run_id={} ALL_PASS", cfg.run_id);
 }

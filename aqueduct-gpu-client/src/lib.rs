@@ -52,7 +52,7 @@ mod client;
 mod error;
 mod ids;
 
-pub use client::{GpuClient, GpuEvent, PROTOCOL_VERSION};
+pub use client::{GpuClient, GpuEvent, MAX_INLINE_BUFFER_CHUNK, PROTOCOL_VERSION};
 pub use error::{GpuClientError, GpuClientResult};
 pub use ids::IdAllocator;
 
