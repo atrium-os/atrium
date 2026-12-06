@@ -162,3 +162,195 @@ fn uniformity_on_op_rectangle() {
     walk(&g.body, &g, &u, &mut seen);
     assert_eq!(seen, (true, true, true));
 }
+
+#[test]
+fn unroll_4x_counted_loop_matches_interpreter_for_all_trip_counts() {
+    use atrium_gir::passes::unroll::unroll;
+    use atrium_gir::{BinOp, Builtin, CmpOp, Inst, Ty};
+
+    for trips in [0u32, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 63, 64, 65, 67] {
+        let mut f = Function {
+            name: format!("fma_loop_{trips}"),
+            stage: atrium_gir::Stage::Compute,
+            local_size: [64, 1, 1],
+            inputs: vec![],
+            outputs: vec![],
+            types: vec![],
+            privates: vec![],
+            workgroup_bytes: 0,
+            push_bytes: 0,
+            buffers: vec![(0, 0), (0, 1)],
+            descriptor_arrays: vec![],
+            body: vec![],
+        };
+        let c0 = f.new_value(Ty::I32);
+        let c1 = f.new_value(Ty::I32);
+        let c4 = f.new_value(Ty::I32);
+        let c_trips = f.new_value(Ty::I32);
+        let c_scale = f.new_value(Ty::F32);
+        let c_bias = f.new_value(Ty::F32);
+        let gid = f.new_value(Ty::V(atrium_gir::Scalar::I32, 3));
+        let gx = f.new_value(Ty::I32);
+        let off = f.new_value(Ty::I32);
+        let x0 = f.new_value(Ty::F32);
+        let p_i = f.new_value(Ty::I32);
+        let p_acc = f.new_value(Ty::F32);
+        let cond = f.new_value(Ty::BOOL);
+        let mul = f.new_value(Ty::F32);
+        let acc_next = f.new_value(Ty::F32);
+        let i_next = f.new_value(Ty::I32);
+        let res_acc = f.new_value(Ty::F32);
+
+        f.body = vec![
+            Node::Inst(Inst { result: Some(c0), op: Op::Const(0) }),
+            Node::Inst(Inst { result: Some(c1), op: Op::Const(1) }),
+            Node::Inst(Inst { result: Some(c4), op: Op::Const(4) }),
+            Node::Inst(Inst { result: Some(c_trips), op: Op::Load(Space::Buffer { set: 0, binding: 0 }, c0) }),
+            const_node(c_scale, 1.0001f32.to_bits()),
+            const_node(c_bias, 0.0002f32.to_bits()),
+            Node::Inst(Inst { result: Some(gid), op: Op::Builtin(Builtin::GlobalId) }),
+            Node::Inst(Inst { result: Some(gx), op: Op::Extract(gid, 0) }),
+            Node::Inst(Inst { result: Some(off), op: Op::Bin(BinOp::IMul, gx, c4) }),
+            Node::Inst(Inst { result: Some(x0), op: Op::Load(Space::Buffer { set: 0, binding: 1 }, off) }),
+            Node::Loop {
+                inits: vec![c0, x0],
+                params: vec![p_i, p_acc],
+                body: vec![
+                    Node::Inst(Inst { result: Some(cond), op: Op::Cmp(CmpOp::ULt, p_i, c_trips) }),
+                    Node::If {
+                        cond,
+                        then: vec![
+                            Node::Inst(Inst { result: Some(mul), op: Op::Bin(BinOp::FMul, p_acc, c_scale) }),
+                            Node::Inst(Inst { result: Some(acc_next), op: Op::Bin(BinOp::FAdd, mul, c_bias) }),
+                            Node::Inst(Inst { result: Some(i_next), op: Op::Bin(BinOp::IAdd, p_i, c1) }),
+                            Node::Inst(Inst { result: None, op: Op::Continue(vec![i_next, acc_next]) }),
+                        ],
+                        els: vec![
+                            Node::Inst(Inst { result: None, op: Op::Break(vec![p_acc]) }),
+                        ],
+                        results: vec![],
+                    },
+                ],
+                results: vec![res_acc],
+            },
+            Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 1 }, off, res_acc) }),
+        ];
+
+        verify(&f).unwrap();
+        let mut bufs = Buffers::new();
+        bufs.insert((0, 0), trips.to_le_bytes().to_vec());
+        let init_vals: Vec<u8> = (0..64u32).flat_map(|i| (1.0f32 + i as f32 * 0.01).to_le_bytes()).collect();
+        bufs.insert((0, 1), init_vals);
+
+        let want = run(&f, &bufs, 1);
+
+        let mut g_unrolled = f.clone();
+        assert!(unroll(&mut g_unrolled), "expected 4x unroll on {trips}");
+        verify(&g_unrolled).unwrap();
+        let got_u = run(&g_unrolled, &bufs, 1);
+        assert_eq!(got_u, want, "unroll mismatch for trips={trips}");
+
+        let mut g_opt = f;
+        atrium_gir::passes::optimize(&mut g_opt);
+        verify(&g_opt).unwrap();
+        let got_o = run(&g_opt, &bufs, 1);
+        assert_eq!(got_o, want, "optimize mismatch for trips={trips}");
+    }
+
+    // Exercise the 4x fallback path (> 6 pure instructions in loop body).
+    for trips in [0u32, 1, 3, 4, 5, 7, 9, 12] {
+        let mut f = Function {
+            name: format!("wide_loop_{trips}"),
+            stage: atrium_gir::Stage::Compute,
+            local_size: [64, 1, 1],
+            inputs: vec![],
+            outputs: vec![],
+            types: vec![],
+            privates: vec![],
+            workgroup_bytes: 0,
+            push_bytes: 0,
+            buffers: vec![(0, 0), (0, 1)],
+            descriptor_arrays: vec![],
+            body: vec![],
+        };
+        let c0 = f.new_value(Ty::I32);
+        let c1 = f.new_value(Ty::I32);
+        let c4 = f.new_value(Ty::I32);
+        let c_trips = f.new_value(Ty::I32);
+        let c_scale = f.new_value(Ty::F32);
+        let c_bias = f.new_value(Ty::F32);
+        let gid = f.new_value(Ty::V(atrium_gir::Scalar::I32, 3));
+        let gx = f.new_value(Ty::I32);
+        let off = f.new_value(Ty::I32);
+        let x0 = f.new_value(Ty::F32);
+        let p_i = f.new_value(Ty::I32);
+        let p_acc = f.new_value(Ty::F32);
+        let cond = f.new_value(Ty::BOOL);
+        let m0 = f.new_value(Ty::F32);
+        let a0 = f.new_value(Ty::F32);
+        let m1 = f.new_value(Ty::F32);
+        let a1 = f.new_value(Ty::F32);
+        let m2 = f.new_value(Ty::F32);
+        let a2 = f.new_value(Ty::F32);
+        let i_next = f.new_value(Ty::I32);
+        let res_acc = f.new_value(Ty::F32);
+
+        f.body = vec![
+            Node::Inst(Inst { result: Some(c0), op: Op::Const(0) }),
+            Node::Inst(Inst { result: Some(c1), op: Op::Const(1) }),
+            Node::Inst(Inst { result: Some(c4), op: Op::Const(4) }),
+            Node::Inst(Inst { result: Some(c_trips), op: Op::Load(Space::Buffer { set: 0, binding: 0 }, c0) }),
+            const_node(c_scale, 1.0001f32.to_bits()),
+            const_node(c_bias, 0.0002f32.to_bits()),
+            Node::Inst(Inst { result: Some(gid), op: Op::Builtin(Builtin::GlobalId) }),
+            Node::Inst(Inst { result: Some(gx), op: Op::Extract(gid, 0) }),
+            Node::Inst(Inst { result: Some(off), op: Op::Bin(BinOp::IMul, gx, c4) }),
+            Node::Inst(Inst { result: Some(x0), op: Op::Load(Space::Buffer { set: 0, binding: 1 }, off) }),
+            Node::Loop {
+                inits: vec![c0, x0],
+                params: vec![p_i, p_acc],
+                body: vec![
+                    Node::Inst(Inst { result: Some(cond), op: Op::Cmp(CmpOp::ULt, p_i, c_trips) }),
+                    Node::If {
+                        cond,
+                        then: vec![
+                            Node::Inst(Inst { result: Some(m0), op: Op::Bin(BinOp::FMul, p_acc, c_scale) }),
+                            Node::Inst(Inst { result: Some(a0), op: Op::Bin(BinOp::FAdd, m0, c_bias) }),
+                            Node::Inst(Inst { result: Some(m1), op: Op::Bin(BinOp::FMul, a0, c_scale) }),
+                            Node::Inst(Inst { result: Some(a1), op: Op::Bin(BinOp::FAdd, m1, c_bias) }),
+                            Node::Inst(Inst { result: Some(m2), op: Op::Bin(BinOp::FMul, a1, c_scale) }),
+                            Node::Inst(Inst { result: Some(a2), op: Op::Bin(BinOp::FAdd, m2, c_bias) }),
+                            Node::Inst(Inst { result: Some(i_next), op: Op::Bin(BinOp::IAdd, p_i, c1) }),
+                            Node::Inst(Inst { result: None, op: Op::Continue(vec![i_next, a2]) }),
+                        ],
+                        els: vec![
+                            Node::Inst(Inst { result: None, op: Op::Break(vec![p_acc]) }),
+                        ],
+                        results: vec![],
+                    },
+                ],
+                results: vec![res_acc],
+            },
+            Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 1 }, off, res_acc) }),
+        ];
+
+        let mut bufs = Buffers::new();
+        bufs.insert((0, 0), trips.to_le_bytes().to_vec());
+        let init_vals: Vec<u8> = (0..64u32).flat_map(|i| (1.0f32 + i as f32 * 0.01).to_le_bytes()).collect();
+        bufs.insert((0, 1), init_vals);
+        let want = run(&f, &bufs, 1);
+
+        let mut g_unrolled = f;
+        assert!(unroll(&mut g_unrolled), "expected 4x unroll on {trips}");
+        verify(&g_unrolled).unwrap();
+        let got_u = run(&g_unrolled, &bufs, 1);
+        assert_eq!(got_u, want, "4x fallback unroll mismatch for trips={trips}");
+    }
+}
+
+fn const_node(v: atrium_gir::ValueId, bits: u32) -> Node {
+    Node::Inst(atrium_gir::Inst {
+        result: Some(v),
+        op: Op::Const(bits),
+    })
+}

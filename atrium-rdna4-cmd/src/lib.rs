@@ -457,6 +457,21 @@ pub fn emit_dispatch(b: &mut Blob, d: &Dispatch) {
     emit_dispatch_at(b, d, [0; 3]);
 }
 
+/// Append only a `DISPATCH_DIRECT` launch packet when the preceding dispatch
+/// in `b` already programmed identical compute shader/resource SH state.
+pub fn emit_dispatch_direct_only(b: &mut Blob, groups: [u32; 3], start: [u32; 3], wave32: bool) {
+    use regs::compute_dispatch_initiator;
+    let end: [u32; 3] = std::array::from_fn(|i| {
+        start[i]
+            .checked_add(groups[i])
+            .expect("dispatch workgroup end id overflow")
+    });
+    let initiator = (1 << compute_dispatch_initiator::COMPUTE_SHADER_EN_SHIFT)
+        | if start == [0; 3] { 1 << compute_dispatch_initiator::FORCE_START_AT_000_SHIFT } else { 0 }
+        | if wave32 { 1 << compute_dispatch_initiator::CS_W32_EN_SHIFT } else { 0 };
+    b.packet(op::DISPATCH_DIRECT, &[end[0], end[1], end[2], initiator]);
+}
+
 /// Like [`emit_dispatch`], with the workgroup ids starting at `start`
 /// (COMPUTE_START_X/Y/Z, FORCE_START_AT_000 clear): `d.groups` workgroups
 /// with ids `start .. start + groups`. Lets a kernel run on a sub-rectangle
@@ -467,12 +482,6 @@ pub fn emit_dispatch(b: &mut Blob, d: &Dispatch) {
 /// dispatch sent as dim 6 and got only groups 2..5. So the packet carries
 /// `start + groups`.
 pub fn emit_dispatch_at(b: &mut Blob, d: &Dispatch, start: [u32; 3]) {
-    use regs::compute_dispatch_initiator;
-    let end: [u32; 3] = std::array::from_fn(|i| {
-        start[i]
-            .checked_add(d.groups[i])
-            .expect("dispatch workgroup end id overflow")
-    });
     emit_compute_state(
         b,
         d.shader_va,
@@ -484,10 +493,7 @@ pub fn emit_dispatch_at(b: &mut Blob, d: &Dispatch, start: [u32; 3]) {
         d.lds_bytes,
         d.scratch,
     );
-    let initiator = (1 << compute_dispatch_initiator::COMPUTE_SHADER_EN_SHIFT)
-        | if start == [0; 3] { 1 << compute_dispatch_initiator::FORCE_START_AT_000_SHIFT } else { 0 }
-        | if d.wave32 { 1 << compute_dispatch_initiator::CS_W32_EN_SHIFT } else { 0 };
-    b.packet(op::DISPATCH_DIRECT, &[end[0], end[1], end[2], initiator]);
+    emit_dispatch_direct_only(b, d.groups, start, d.wave32);
 }
 
 /// Append state and an indirect compute dispatch (`DISPATCH_INDIRECT`) to `b`.

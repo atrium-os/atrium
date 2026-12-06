@@ -575,10 +575,11 @@ mod hw {
         PendingQueryWrites,
     };
     use super::super::direct_wave_a::{
-        build_as_from_entry, build_graphics_pipeline_state, build_msaa4x_resolve_compute_spv,
-        build_ps_user_sgprs, build_sampler_desc_from_payload, build_vs_user_sgprs,
-        clip_clear_rect, compute_image_footprint, convert_vertex_attributes,
-        estimate_as_build_sizes, execute_blit_region_pixels_filtered, image_subresource_offset,
+        build_as_from_entry, build_detile_64kb_2d_spv, build_graphics_pipeline_state_with_kill,
+        build_msaa4x_resolve_compute_spv, build_ps_user_sgprs, build_retile_64kb_2d_spv,
+        build_sampler_desc_from_payload, build_vs_user_sgprs, clip_clear_rect,
+        compute_image_footprint, convert_vertex_attributes, estimate_as_build_sizes,
+        execute_blit_region_pixels_filtered, gir_uses_kill_in_func, image_subresource_offset,
         is_fast_graphics_target, map_vk_compare_op, map_vk_stencil_op, map_wire_index_type,
         pack_full_descriptor_table_with_arrays, pack_query_result_entry, pack_rt_handles,
         parse_begin_render_pass, parse_bind_color_attachments, parse_blit_regions,
@@ -590,6 +591,7 @@ mod hw {
         BoundDescriptors, DirectImageKind, DynamicGraphicsOverrides, ImageDescSource,
         ImageLayoutInfo, PreparedRtPipeline, MAX_IMAGE_BYTES, MAX_RT_VARIANTS,
     };
+    use super::super::isa_cache;
     use super::super::BACKEND_ID;
     use super::{
         align_up, build_compute_user_sgprs, parse_bind_descriptors, parse_push_constants,
@@ -627,10 +629,13 @@ mod hw {
         ENGINE_GFX,
     };
     use atrium_rdna4_cmd::{
-        descriptors::{ImageUsage, ImageViewType, SW_MODE_64KB_2D, SW_MODE_LINEAR},
-        dispatch_indirect, emit_dispatch_at,
+        descriptors::{
+            ImageFormat as CmdImageFormat, ImageUsage, ImageViewType, SW_MODE_64KB_2D,
+            SW_MODE_LINEAR,
+        },
+        dispatch_indirect, emit_dispatch_at, emit_dispatch_direct_only,
         graphics::{
-            draw, ColorAttachment, CullMode, DepthBiasState, DepthStencilAttachment,
+            draw, ColorAttachment, ColorFormat, CullMode, DepthBiasState, DepthStencilAttachment,
             DepthStencilFormat, Draw, FrontFace, GraphicsPipelineState, IndexType,
             PrimitiveTopology, RenderPassBuilder, RenderPassDesc, Scissor, Viewport, COLOR_PITCH,
             DB_ALIGN_BYTES, OCCLUSION_SLOT_BYTES, RING_ALIGN, RING_BYTES,
@@ -902,6 +907,7 @@ mod hw {
         array_layers: u32,
         kind: DirectImageKind,
         pitch_bytes: u32,
+        tiled_64kb: bool,
         logical_bytes: u64,
         layout: ImageLayoutInfo,
         stencil_mapped: Option<MappedBo>,
@@ -947,7 +953,8 @@ mod hw {
         _vs_bo: Bo<'static>,
         vs_abi: Abi,
         ps_abi: Abi,
-        fs_func: atrium_gir::Function,
+        fs_spirv: Vec<u8>,
+        fs_func: Option<atrium_gir::Function>,
         fs_f32_output_mask: u8,
         fs_variants: HashMap<u8, CompiledFsVariant>,
         base_state: GraphicsPipelineState,
@@ -1003,6 +1010,9 @@ mod hw {
         rt_pipelines: HashMap<ResourceId, DirectRtPipeline>,
         query_pools: HashMap<ResourceId, DirectQueryPool>,
         resolve_kernel: Option<DirectComputePipeline>,
+        detile_kernel: Option<DirectComputePipeline>,
+        retile_kernel: Option<DirectComputePipeline>,
+        tile_scratch_bo: Option<(Option<MappedBo>, Bo<'static>, u64)>,
         rings_bo: Option<(Bo<'static>, u64)>,
         scratch_bo: Option<(Bo<'static>, u32)>,
         push_bo: Option<(Option<MappedBo>, Bo<'static>)>,
@@ -1030,6 +1040,9 @@ mod hw {
             self.rt_pipelines.clear();
             self.query_pools.clear();
             self.resolve_kernel = None;
+            self.detile_kernel = None;
+            self.retile_kernel = None;
+            self.tile_scratch_bo = None;
             self.rings_bo = None;
             self.scratch_bo = None;
             self.push_bo = None;
@@ -1515,17 +1528,67 @@ mod hw {
             src_row_pitch: u32,
             pixels: &[u8],
         ) -> Result<(), String> {
+            let (is_tiled_4bpp, t_va, t_w, t_h) = {
+                let t = self
+                    .targets
+                    .get(&id)
+                    .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
+                if t.samples != 1 {
+                    return Err(format!(
+                        "linear host upload on {}-sample MSAA target {} is unsupported",
+                        t.samples,
+                        id.raw()
+                    ));
+                }
+                (
+                    t.tiled_64kb && t.kind.block_bytes() == 4 && t.kind.color_format().is_some(),
+                    t.gpu_va(),
+                    t.width,
+                    t.height,
+                )
+            };
+            if is_tiled_4bpp {
+                if dst_x.checked_add(w).is_none_or(|e| e > t_w)
+                    || dst_y.checked_add(h).is_none_or(|e| e > t_h)
+                {
+                    return Err("target write subrect out of bounds".into());
+                }
+                if w == 0 || h == 0 {
+                    return Ok(());
+                }
+                let row_bytes = (w as usize)
+                    .checked_mul(4)
+                    .ok_or("tiled target write row bytes overflow")?;
+                let src_stride = if src_row_pitch == 0 {
+                    row_bytes
+                } else {
+                    let s = src_row_pitch as usize;
+                    if s < row_bytes {
+                        return Err("source row pitch smaller than row bytes".into());
+                    }
+                    s
+                };
+                let need = (h as usize - 1)
+                    .checked_mul(src_stride)
+                    .and_then(|n| n.checked_add(row_bytes))
+                    .ok_or("source pixel size overflow")?;
+                if pixels.len() < need {
+                    return Err(format!(
+                        "target pixel upload too short ({} < {need})",
+                        pixels.len()
+                    ));
+                }
+                let mut tight = Vec::with_capacity(row_bytes * h as usize);
+                for row in 0..h as usize {
+                    let s0 = row * src_stride;
+                    tight.extend_from_slice(&pixels[s0..s0 + row_bytes]);
+                }
+                return self.gpu_retile_write_4bpp(t_va, t_w, t_h, dst_x, dst_y, w, h, &tight);
+            }
             let t = self
                 .targets
                 .get_mut(&id)
                 .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
-            if t.samples != 1 {
-                return Err(format!(
-                    "linear host upload on {}-sample MSAA target {} is unsupported",
-                    t.samples,
-                    id.raw()
-                ));
-            }
             let (sub_off, dst_pitch_u32, mip_w, mip_h) =
                 image_subresource_offset(&t.layout, mip_level, array_layer, t.array_layers)?;
             let base_off = t
@@ -1601,7 +1664,7 @@ mod hw {
         }
 
         fn read_target_subrect(
-            &self,
+            &mut self,
             id: ResourceId,
             src_x: u32,
             src_y: u32,
@@ -1612,7 +1675,7 @@ mod hw {
         }
 
         fn read_target_subresource_rect(
-            &self,
+            &mut self,
             id: ResourceId,
             mip_level: u32,
             array_layer: u32,
@@ -1621,17 +1684,41 @@ mod hw {
             w: u32,
             h: u32,
         ) -> Result<(u32, Vec<u8>), String> {
+            let (is_tiled_4bpp, t_va, t_w, t_h) = {
+                let t = self
+                    .targets
+                    .get(&id)
+                    .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
+                if t.samples != 1 {
+                    return Err(format!(
+                        "linear host readback on {}-sample MSAA target {} is unsupported",
+                        t.samples,
+                        id.raw()
+                    ));
+                }
+                (
+                    t.tiled_64kb && t.kind.block_bytes() == 4 && t.kind.color_format().is_some(),
+                    t.gpu_va(),
+                    t.width,
+                    t.height,
+                )
+            };
+            if is_tiled_4bpp {
+                if src_x.checked_add(w).is_none_or(|e| e > t_w)
+                    || src_y.checked_add(h).is_none_or(|e| e > t_h)
+                {
+                    return Err("target read subrect out of bounds".into());
+                }
+                if w == 0 || h == 0 {
+                    return Ok((4, Vec::new()));
+                }
+                let out = self.gpu_detile_read_4bpp(t_va, t_w, t_h, src_x, src_y, w, h)?;
+                return Ok((4, out));
+            }
             let t = self
                 .targets
                 .get(&id)
                 .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
-            if t.samples != 1 {
-                return Err(format!(
-                    "linear host readback on {}-sample MSAA target {} is unsupported",
-                    t.samples,
-                    id.raw()
-                ));
-            }
             let (sub_off, src_pitch_u32, mip_w, mip_h) =
                 image_subresource_offset(&t.layout, mip_level, array_layer, t.array_layers)?;
             let base_off = t
@@ -1706,17 +1793,54 @@ mod hw {
             if w == 0 || h == 0 {
                 return Ok(());
             }
+            let (is_tiled_4bpp, t_va, t_w, t_h, t_bytes) = {
+                let t = self
+                    .targets
+                    .get(&id)
+                    .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
+                if t.samples != 1 {
+                    return Err(format!(
+                        "partial subresource clear on {}-sample MSAA target {} is unsupported",
+                        t.samples,
+                        id.raw()
+                    ));
+                }
+                (
+                    t.tiled_64kb && t.kind.block_bytes() == 4 && t.kind.color_format().is_some(),
+                    t.gpu_va(),
+                    t.width,
+                    t.height,
+                    t.logical_bytes,
+                )
+            };
+            if is_tiled_4bpp {
+                if pixel.len() != 4 {
+                    return Err("clear pixel byte size mismatch".into());
+                }
+                if x == 0 && y == 0 && w == t_w && h == t_h && mip_level == 0 && array_layer == 0 {
+                    let word = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+                    let mut blob = Blob::compute();
+                    blob.acquire_all();
+                    blob.dma_fill(t_va, t_bytes, word);
+                    blob.acquire_all();
+                    blob.pad(8);
+                    return self.submit_ib(&blob.dw, ENGINE_COMPUTE, false);
+                }
+                let count = (w as usize)
+                    .checked_mul(h as usize)
+                    .ok_or("tiled clear pixel count overflow")?;
+                let mut rect = Vec::with_capacity(count * 4);
+                for _ in 0..count {
+                    rect.extend_from_slice(pixel);
+                }
+                return self.write_target_subresource_rect(
+                    id, mip_level, array_layer, x, y, w, h, 0, &rect,
+                );
+            }
             let t = self
                 .targets
                 .get_mut(&id)
                 .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
-            if t.samples != 1 {
-                return Err(format!(
-                    "partial subresource clear on {}-sample MSAA target {} is unsupported",
-                    t.samples,
-                    id.raw()
-                ));
-            }
             let (sub_off, pitch_u32, mw, mh) =
                 image_subresource_offset(&t.layout, mip_level, array_layer, t.array_layers)?;
             if x.checked_add(w).is_none_or(|e| e > mw)
@@ -1804,6 +1928,22 @@ mod hw {
             let bpp = t.kind.bytes_per_pixel() as usize;
             if pixel.len() != bpp {
                 return Err("clear pixel byte size mismatch".into());
+            }
+            if t.tiled_64kb
+                && t.samples == 1
+                && t.kind.block_bytes() == 4
+                && t.kind.color_format().is_some()
+            {
+                return self.fill_target_subresource_rect_bytes(
+                    id,
+                    0,
+                    array_layer,
+                    x,
+                    y,
+                    w,
+                    h,
+                    pixel,
+                );
             }
             let mut row_buf = Vec::with_capacity((w as usize) * bpp);
             for _ in 0..w {
@@ -2300,7 +2440,7 @@ mod hw {
                         view.base_array_layer,
                         view.layer_count,
                     )?;
-                let sw_mode = if matches!(kind, DirectImageKind::DepthStencil { .. }) {
+                let sw_mode = if t.tiled_64kb {
                     SW_MODE_64KB_2D
                 } else {
                     SW_MODE_LINEAR
@@ -2309,7 +2449,7 @@ mod hw {
                     va,
                     width: t.width,
                     height: t.height,
-                    pitch_bytes: t.pitch_bytes,
+                    pitch_bytes: if t.tiled_64kb { 0 } else { t.pitch_bytes },
                     format,
                     view_type,
                     base_level: view.base_mip_level,
@@ -2358,7 +2498,7 @@ mod hw {
             } else {
                 ImageViewType::Tex2D
             };
-            let sw_mode = if matches!(t.kind, DirectImageKind::DepthStencil { .. }) {
+            let sw_mode = if t.tiled_64kb {
                 SW_MODE_64KB_2D
             } else {
                 SW_MODE_LINEAR
@@ -2367,7 +2507,7 @@ mod hw {
                 va: t.gpu_va(),
                 width: t.width,
                 height: t.height,
-                pitch_bytes: t.pitch_bytes,
+                pitch_bytes: if t.tiled_64kb { 0 } else { t.pitch_bytes },
                 format,
                 view_type,
                 base_level: 0,
@@ -2485,6 +2625,249 @@ mod hw {
                 p.scratch_dwords,
             ))
         }
+
+        fn compile_internal_compute_spv(
+            &self,
+            spv: &[u8],
+            label: &str,
+        ) -> Result<DirectComputePipeline, String> {
+            let func = compile_spirv_to_gir(spv)?;
+            let bin = compile_rdna4(&func)
+                .map_err(|e| format!("RDNA4 {label} compute compiler error: {e:?}"))?;
+            let (code_bo, code_va) = self.alloc_exec_code(&bin.code)?;
+            Ok(DirectComputePipeline {
+                _code_bo: code_bo,
+                code_va,
+                abi: bin.abi,
+                vgprs: bin.vgprs.max(1),
+                local_size: bin.local_size,
+                lds_bytes: bin.lds_bytes,
+                scratch_dwords: bin.scratch_dwords,
+            })
+        }
+
+        fn ensure_tile_scratch_bo(&mut self, pixel_bytes: u64) -> Result<u64, String> {
+            const HEADER_BYTES: u64 = 4096;
+            let need = align_up(
+                HEADER_BYTES
+                    .checked_add(pixel_bytes.max(4))
+                    .ok_or("tile_scratch_bo size overflow")?,
+                PAGE_SIZE,
+            )
+            .ok_or("tile_scratch_bo align overflow")?;
+            let realloc = match &self.tile_scratch_bo {
+                Some((_, _, cap)) => *cap < need,
+                None => true,
+            };
+            if realloc {
+                self.tile_scratch_bo = None;
+                let bo = self
+                    .vm
+                    .alloc(need, BO_VRAM | BO_CPU_ACCESS)
+                    .map_err(|e| format!("tile_scratch_bo alloc failed: {e}"))?;
+                let mapped = bo.mmap(true).ok();
+                // SAFETY: cleared in `DirectState::drop` before `vm`/`gpu`.
+                let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
+                self.tile_scratch_bo = Some((mapped, bo_static, need));
+            }
+            Ok(self
+                .tile_scratch_bo
+                .as_ref()
+                .expect("tile_scratch_bo initialized")
+                .1
+                .gpu_va())
+        }
+
+        fn write_tile_scratch(&mut self, offset: usize, data: &[u8]) -> Result<(), String> {
+            let (mapped, bo, _) = self
+                .tile_scratch_bo
+                .as_mut()
+                .ok_or("tile_scratch_bo not initialized")?;
+            if let Some(m) = mapped.as_mut() {
+                checked_mapped_write(m.as_mut_slice(), offset, data, "tile_scratch write")?;
+            } else {
+                bo.write(offset as u64, data)
+                    .map_err(|e| format!("tile_scratch bo.write failed: {e}"))?;
+            }
+            Ok(())
+        }
+
+        fn read_tile_scratch(&self, offset: usize, out: &mut [u8]) -> Result<(), String> {
+            let (mapped, bo, _) = self
+                .tile_scratch_bo
+                .as_ref()
+                .ok_or("tile_scratch_bo not initialized")?;
+            if let Some(m) = mapped.as_ref() {
+                checked_mapped_read(m.as_slice(), offset, out, "tile_scratch read")?;
+            } else {
+                bo.read(offset as u64, out)
+                    .map_err(|e| format!("tile_scratch bo.read failed: {e}"))?;
+            }
+            Ok(())
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn dispatch_tile_kernel(
+            &mut self,
+            detile: bool,
+            img_va: u64,
+            img_w: u32,
+            img_h: u32,
+            x: u32,
+            y: u32,
+            w: u32,
+            h: u32,
+        ) -> Result<(u64, usize), String> {
+            const PUSH_OFF: usize = 0;
+            const DESC_OFF: usize = 256;
+            const PIX_OFF: usize = 4096;
+            let pixel_bytes = u64::from(w)
+                .checked_mul(u64::from(h))
+                .and_then(|n| n.checked_mul(4))
+                .ok_or("tiled rect byte size overflow")?;
+            let base_va = self.ensure_tile_scratch_bo(pixel_bytes)?;
+            let push_va = base_va + PUSH_OFF as u64;
+            let desc_va = base_va + DESC_OFF as u64;
+            let ssbo_va = base_va + PIX_OFF as u64;
+
+            if detile {
+                if self.detile_kernel.is_none() {
+                    let spv = build_detile_64kb_2d_spv();
+                    self.detile_kernel = Some(self.compile_internal_compute_spv(&spv, "detile")?);
+                }
+            } else if self.retile_kernel.is_none() {
+                let spv = build_retile_64kb_2d_spv();
+                self.retile_kernel = Some(self.compile_internal_compute_spv(&spv, "retile")?);
+            }
+
+            let (code_va, abi, vgprs, local_size, lds_bytes, scratch_dwords) = {
+                let p = if detile {
+                    self.detile_kernel.as_ref().expect("detile_kernel")
+                } else {
+                    self.retile_kernel.as_ref().expect("retile_kernel")
+                };
+                (p.code_va, p.abi.clone(), p.vgprs, p.local_size, p.lds_bytes, p.scratch_dwords)
+            };
+
+            let mut push = [0u8; 64];
+            for (idx, v) in [x, y, w, h].iter().enumerate() {
+                push[idx * 4..(idx + 1) * 4].copy_from_slice(&v.to_le_bytes());
+            }
+            self.write_tile_scratch(PUSH_OFF, &push)?;
+
+            let mut bound = BoundDescriptors::default();
+            let ssbo_binding = if detile {
+                bound.images.insert((0, 0), (1, ImageUsage::Sampled));
+                (0, 1)
+            } else {
+                bound.images.insert((0, 1), (1, ImageUsage::Storage));
+                (0, 0)
+            };
+            bound.buffers.insert(ssbo_binding, ssbo_va);
+            let img_desc = ImageDescSource {
+                va: img_va,
+                width: img_w,
+                height: img_h,
+                pitch_bytes: 0,
+                format: CmdImageFormat::R32Uint,
+                view_type: ImageViewType::Tex2D,
+                base_level: 0,
+                last_level: 0,
+                mip_levels: 1,
+                array_layers: 1,
+                base_array_layer: 0,
+                byte_size: Some(
+                    ColorFormat::Rgba8Unorm
+                        .sw_64kb_2d_msaa_bytes(img_w, img_h, 1)
+                        .ok_or("tiled image byte size overflow")?,
+                ),
+                allow_storage: !detile,
+                sw_mode: SW_MODE_64KB_2D,
+                samples: 1,
+            };
+            let table = pack_full_descriptor_table_with_arrays(
+                &abi,
+                &bound,
+                |k| match k {
+                    1 => Ok(img_desc.clone()),
+                    _ => Err("unexpected tile kernel image key".into()),
+                },
+                |_| Err("unexpected tile kernel sampler lookup".into()),
+                |_| Err("unexpected tile kernel AS lookup".into()),
+                |_| Err("unexpected tile kernel slab lookup".into()),
+            )?;
+            self.write_tile_scratch(DESC_OFF, &table)?;
+
+            let mut bufs = HashMap::new();
+            bufs.insert(ssbo_binding, ssbo_va);
+            let groups = [w.div_ceil(8), h.div_ceil(8), 1];
+            validate_dispatch_groups(groups, "tile_kernel")?;
+            let user_sgprs = build_compute_user_sgprs(
+                &abi,
+                &bufs,
+                Some(desc_va),
+                Some(push_va),
+                groups,
+            )?;
+            let scratch = self.ensure_scratch(scratch_dwords)?;
+            let mut blob = Blob::compute();
+            blob.acquire_all();
+            emit_dispatch_at(
+                &mut blob,
+                &Dispatch {
+                    shader_va: code_va,
+                    vgprs,
+                    user_sgprs,
+                    threads: local_size,
+                    groups,
+                    wave32: true,
+                    lds_bytes,
+                    scratch,
+                },
+                [0; 3],
+            );
+            blob.cs_partial_flush();
+            blob.acquire_all();
+            blob.pad(8);
+            self.submit_ib(&blob.dw, ENGINE_COMPUTE, false)?;
+            Ok((pixel_bytes, PIX_OFF))
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn gpu_detile_read_4bpp(
+            &mut self,
+            img_va: u64,
+            img_w: u32,
+            img_h: u32,
+            src_x: u32,
+            src_y: u32,
+            w: u32,
+            h: u32,
+        ) -> Result<Vec<u8>, String> {
+            let (pixel_bytes, pix_off) =
+                self.dispatch_tile_kernel(true, img_va, img_w, img_h, src_x, src_y, w, h)?;
+            let mut out = vec![0u8; pixel_bytes as usize];
+            self.read_tile_scratch(pix_off, &mut out)?;
+            Ok(out)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn gpu_retile_write_4bpp(
+            &mut self,
+            img_va: u64,
+            img_w: u32,
+            img_h: u32,
+            dst_x: u32,
+            dst_y: u32,
+            w: u32,
+            h: u32,
+            pixels: &[u8],
+        ) -> Result<(), String> {
+            self.ensure_tile_scratch_bo(pixels.len() as u64)?;
+            self.write_tile_scratch(4096, pixels)?;
+            self.dispatch_tile_kernel(false, img_va, img_w, img_h, dst_x, dst_y, w, h)?;
+            Ok(())
+        }
     }
 
     fn compile_spirv_to_gir(spirv: &[u8]) -> Result<atrium_gir::Function, String> {
@@ -2538,6 +2921,8 @@ mod hw {
         dyn_state: DynamicGraphicsOverrides,
         dirty_pipeline: bool,
         pending_queries: PendingQueryWrites,
+        leading_timestamps: Vec<(u64, ResourceId, u32)>,
+        pass_began: bool,
     }
 
     impl Rdna4DirectBackend {
@@ -2574,6 +2959,7 @@ mod hw {
                 .create_syncobj()
                 .map_err(|e| format!("create_syncobj failed: {e}"))?;
 
+            isa_cache::init_dirfd();
             if std::env::var("ATRIUM_GPU_CAPSICUM").ok().as_deref() == Some("1") {
                 enter_capsicum(gpu_box.as_raw_fd())
                     .map_err(|e| format!("enter_capsicum failed: {e}"))?;
@@ -2597,6 +2983,9 @@ mod hw {
                     rt_pipelines: HashMap::new(),
                     query_pools: HashMap::new(),
                     resolve_kernel: None,
+                    detile_kernel: None,
+                    retile_kernel: None,
+                    tile_scratch_bo: None,
                     rings_bo: None,
                     scratch_bo: None,
                     push_bo: None,
@@ -2634,7 +3023,7 @@ mod hw {
 
         /// Read back tightly-packed row-major pixels from layer 0, mip 0 of a linear target.
         pub fn read_image_pixels(&self, image_id: ResourceId) -> Option<Vec<u8>> {
-            let st = self.state().ok()?;
+            let mut st = self.state().ok()?;
             let (w, h, samples, is_bc) = {
                 let t = st.targets.get(&image_id)?;
                 (t.width, t.height, t.samples, t.kind.is_bc())
@@ -2747,13 +3136,22 @@ mod hw {
         fn apply_rp_pre_clears(
             st: &mut DirectState,
             rp: &mut ActiveRenderPass,
-            comp_blob: &mut Blob,
-            comp_has_work: &mut bool,
         ) -> Result<(), String> {
             if rp.pre_clears_applied {
                 return Ok(());
             }
             rp.pre_clears_applied = true;
+            if rp.rp_builder.is_none() && (!rp.preserve || !rp.leading_timestamps.is_empty()) {
+                rp.rp_builder = Some(RenderPassBuilder::new());
+            }
+            if let Some(ref mut builder) = rp.rp_builder {
+                for (va, pool_id, query) in rp.leading_timestamps.drain(..) {
+                    builder
+                        .write_timestamp(va)
+                        .map_err(|e| format!("rp.write_timestamp(leading) failed: {e}"))?;
+                    rp.pending_queries.push(pool_id, query);
+                }
+            }
             if rp.preserve {
                 return Ok(());
             }
@@ -2788,9 +3186,11 @@ mod hw {
                 let pix = encode_color_pixel(kind, rp.clear_f32);
                 if pix.len() == 4 && logical_bytes >= 4 && (logical_bytes % 4 == 0) {
                     let word = u32::from_le_bytes([pix[0], pix[1], pix[2], pix[3]]);
-                    comp_blob.dma_fill(bo_va, logical_bytes, word);
-                    comp_blob.acquire_all();
-                    *comp_has_work = true;
+                    rp.rp_builder
+                        .as_mut()
+                        .expect("rp_builder initialized")
+                        .dma_fill(bo_va, logical_bytes, word)
+                        .map_err(|e| format!("rp.dma_fill(color) failed: {e}"))?;
                 } else if is_layered {
                     st.fill_target_subresource_bytes(cid, 0, clear_layer, &pix)?;
                 } else {
@@ -2862,15 +3262,19 @@ mod hw {
                     }
                 };
                 if z_bytes >= 4 {
-                    comp_blob.dma_fill(z_va, z_bytes, z_word);
-                    comp_blob.acquire_all();
-                    *comp_has_work = true;
+                    rp.rp_builder
+                        .as_mut()
+                        .expect("rp_builder initialized")
+                        .dma_fill(z_va, z_bytes, z_word)
+                        .map_err(|e| format!("rp.dma_fill(depth) failed: {e}"))?;
                 }
                 if let Some((sva, sbytes)) = s_va_bytes {
                     if sbytes >= 4 {
-                        comp_blob.dma_fill(sva, sbytes, 0);
-                        comp_blob.acquire_all();
-                        *comp_has_work = true;
+                        rp.rp_builder
+                            .as_mut()
+                            .expect("rp_builder initialized")
+                            .dma_fill(sva, sbytes, 0)
+                            .map_err(|e| format!("rp.dma_fill(stencil) failed: {e}"))?;
                     }
                 }
             }
@@ -2884,7 +3288,6 @@ mod hw {
             comp_has_work: &mut bool,
             pending_compute: &mut PendingQueryWrites,
         ) -> Result<&'a mut RenderPassBuilder, String> {
-            Self::apply_rp_pre_clears(st, rp, comp_blob, comp_has_work)?;
             if *comp_has_work {
                 comp_blob.pad(8);
                 st.submit_ib(&comp_blob.dw, ENGINE_COMPUTE, false)?;
@@ -2893,7 +3296,8 @@ mod hw {
                 comp_blob.acquire_all();
                 *comp_has_work = false;
             }
-            if rp.rp_builder.is_none() {
+            Self::apply_rp_pre_clears(st, rp)?;
+            if !rp.pass_began {
                 let rings_va = st.ensure_rings_bo()?;
                 let pass_samples = if rp.sample_count == 0 {
                     1
@@ -2936,9 +3340,10 @@ mod hw {
                         va: att_va,
                         width: t.width,
                         height: t.height,
-                        pitch_bytes: t.pitch_bytes,
+                        pitch_bytes: if t.tiled_64kb { 0 } else { t.pitch_bytes },
                         format: fmt,
                         sample_count: t.samples,
+                        tiled_64kb: t.tiled_64kb,
                     });
                 }
                 let depth_att = if let Some(did) = rp.depth_id {
@@ -3000,7 +3405,13 @@ mod hw {
                     None
                 };
 
-                let mut builder = RenderPassBuilder::new();
+                let builder = rp.rp_builder.get_or_insert_with(RenderPassBuilder::new);
+                for (va, pool_id, query) in rp.leading_timestamps.drain(..) {
+                    builder
+                        .write_timestamp(va)
+                        .map_err(|e| format!("rp.write_timestamp(leading) failed: {e}"))?;
+                    rp.pending_queries.push(pool_id, query);
+                }
                 builder
                     .begin_render_pass(&RenderPassDesc {
                         rings_va,
@@ -3014,17 +3425,33 @@ mod hw {
                 builder
                     .set_viewport_scissor(rp.viewport, rp.scissor)
                     .map_err(|e| format!("set_viewport_scissor failed: {e}"))?;
-                rp.rp_builder = Some(builder);
+                rp.pass_began = true;
                 rp.dirty_pipeline = true;
             }
             Ok(rp.rp_builder.as_mut().expect("rp_builder initialized"))
         }
 
-        fn flush_rp_builder(st: &mut DirectState, rp: &mut ActiveRenderPass) -> Result<(), String> {
+        fn finish_rp_builder(
+            rp: &mut ActiveRenderPass,
+        ) -> Result<Option<(RenderPassBuilder, PendingQueryWrites)>, String> {
             if let Some(mut builder) = rp.rp_builder.take() {
-                builder
-                    .end_render_pass()
-                    .map_err(|e| format!("end_render_pass failed: {e}"))?;
+                if rp.pass_began {
+                    builder
+                        .end_render_pass()
+                        .map_err(|e| format!("end_render_pass failed: {e}"))?;
+                }
+                rp.pass_began = false;
+                rp.dirty_pipeline = true;
+                rp.preserve = true;
+                let pq = std::mem::take(&mut rp.pending_queries);
+                Ok(Some((builder, pq)))
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn flush_rp_builder(st: &mut DirectState, rp: &mut ActiveRenderPass) -> Result<(), String> {
+            if let Some((builder, mut pq)) = Self::finish_rp_builder(rp)? {
                 let dw = builder
                     .into_dwords()
                     .map_err(|e| format!("render pass finish failed: {e}"))?;
@@ -3032,9 +3459,7 @@ mod hw {
                 gfx_blob.dw = dw;
                 gfx_blob.pad(8);
                 st.submit_ib(&gfx_blob.dw, ENGINE_GFX, true)?;
-                rp.pending_queries.commit(|pid, q| st.mark_query_written(pid, q));
-                rp.dirty_pipeline = true;
-                rp.preserve = true;
+                pq.commit(|pid, q| st.mark_query_written(pid, q));
             }
             Ok(())
         }
@@ -3097,18 +3522,38 @@ mod hw {
             let (ps_va, ps_vgprs, ps_lds_bytes, ps_scratch) = match cached_variant {
                 Some(v) => v,
                 None => {
-                    let fs_func = st
-                        .graphics_pipelines
-                        .get(&gid)
-                        .ok_or("bound graphics pipeline disappeared")?
-                        .fs_func
-                        .clone();
-                    let fs_bin = compile_rdna4_with_fp16(
-                        &fs_func,
-                        &CompilerOptions::default(),
-                        fp16_mask,
-                    )
-                    .map_err(|e| format!("RDNA4 fragment FP16 variant compiler error: {e:?}"))?;
+                    let (cached_fs_func, fs_spirv) = {
+                        let p = st
+                            .graphics_pipelines
+                            .get(&gid)
+                            .ok_or("bound graphics pipeline disappeared")?;
+                        (p.fs_func.clone(), p.fs_spirv.clone())
+                    };
+                    let fs_key = isa_cache::compute_cache_key(
+                        b"graphics-fs-v1",
+                        &[&fs_spirv, &[fp16_mask]],
+                    );
+                    let fs_bin = if let Some(hit) = isa_cache::lookup(&fs_key) {
+                        hit.binary
+                    } else {
+                        let fs_func = match cached_fs_func {
+                            Some(f) => f,
+                            None => compile_spirv_to_gir(&fs_spirv)?,
+                        };
+                        let bin = compile_rdna4_with_fp16(
+                            &fs_func,
+                            &CompilerOptions::default(),
+                            fp16_mask,
+                        )
+                        .map_err(|e| format!("RDNA4 fragment FP16 variant compiler error: {e:?}"))?;
+                        if let Some(p) = st.graphics_pipelines.get_mut(&gid) {
+                            if p.fs_func.is_none() {
+                                p.fs_func = Some(fs_func);
+                            }
+                        }
+                        isa_cache::store(fs_key, &bin, 0, 0, false);
+                        bin
+                    };
                     let (fs_bo, ps_va) = st.alloc_exec_code(&fs_bin.code)?;
                     let ps_vgprs = fs_bin.vgprs.max(1);
                     let ps_lds_bytes = fs_bin.lds_bytes;
@@ -3280,6 +3725,8 @@ mod hw {
             let mut comp_blob = Blob::compute();
             comp_blob.acquire_all();
             let mut comp_has_work = false;
+            type ComputeStateKey = (u64, u32, Vec<u32>, [u32; 3], u32, Option<(u64, u32, u32)>);
+            let mut last_compute_state: Option<(usize, ComputeStateKey)> = None;
             let mut pending_compute_queries = PendingQueryWrites::default();
 
             let flush_compute = |st: &mut DirectState,
@@ -3314,8 +3761,65 @@ mod hw {
             let mut bound_vbs: HashMap<u32, (u64, u64)> = HashMap::new();
             let mut bound_ib: Option<(u64, u64, IndexType)> = None;
             let mut active_rp: Option<ActiveRenderPass> = None;
+            let mut deferred_ts: Vec<(u64, ResourceId, u32)> = Vec::new();
+            let mut trailing_gfx: Option<(RenderPassBuilder, PendingQueryWrites)> = None;
+
+            let drain_deferred_ts_to_compute = |comp_blob: &mut Blob,
+                                                comp_has_work: &mut bool,
+                                                pending_compute: &mut PendingQueryWrites,
+                                                deferred: &mut Vec<(u64, ResourceId, u32)>|
+             -> Result<(), String> {
+                for (va, pid, q) in deferred.drain(..) {
+                    comp_blob.cs_partial_flush();
+                    comp_blob
+                        .write_timestamp(va, true)
+                        .map_err(|e| format!("compute write_timestamp failed: {e}"))?;
+                    *comp_has_work = true;
+                    pending_compute.push(pid, q);
+                }
+                Ok(())
+            };
+
+            let flush_trailing_gfx =
+                |st: &mut DirectState,
+                 trailing: &mut Option<(RenderPassBuilder, PendingQueryWrites)>|
+                 -> Result<(), String> {
+                    if let Some((builder, mut pq)) = trailing.take() {
+                        let dw = builder
+                            .into_dwords()
+                            .map_err(|e| format!("trailing gfx render pass finish failed: {e}"))?;
+                        let mut gfx_blob = Blob::default();
+                        gfx_blob.dw = dw;
+                        gfx_blob.pad(8);
+                        st.submit_ib(&gfx_blob.dw, ENGINE_GFX, true)?;
+                        pq.commit(|pid, q| st.mark_query_written(pid, q));
+                    }
+                    Ok(())
+                };
 
             while let Some((op, body)) = decoder.next().map_err(|e| e.to_string())? {
+                if !matches!(
+                    op,
+                    FrameOp::HostSplit
+                        | FrameOp::PipelineBarrier
+                        | FrameOp::WriteTimestamp
+                        | FrameOp::BeginRenderPass
+                ) && !deferred_ts.is_empty()
+                {
+                    drain_deferred_ts_to_compute(
+                        &mut comp_blob,
+                        &mut comp_has_work,
+                        &mut pending_compute_queries,
+                        &mut deferred_ts,
+                    )?;
+                }
+                if !matches!(
+                    op,
+                    FrameOp::HostSplit | FrameOp::PipelineBarrier | FrameOp::WriteTimestamp
+                ) && trailing_gfx.is_some()
+                {
+                    flush_trailing_gfx(st, &mut trailing_gfx)?;
+                }
                 match op {
                     FrameOp::HostSplit => {
                         if !body.is_empty() && body.len() != 4 {
@@ -3398,6 +3902,14 @@ mod hw {
                         if active_rp.is_some() {
                             return Err("nested BeginRenderPass not supported".into());
                         }
+                        if comp_has_work && !deferred_ts.is_empty() {
+                            drain_deferred_ts_to_compute(
+                                &mut comp_blob,
+                                &mut comp_has_work,
+                                &mut pending_compute_queries,
+                                &mut deferred_ts,
+                            )?;
+                        }
                         flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
                         let parsed = parse_begin_render_pass(body)?;
                         let (color_ids, sample_count, width, height) = if parsed.target_image_id != 0 {
@@ -3451,6 +3963,8 @@ mod hw {
                             },
                             dirty_pipeline: true,
                             pending_queries: PendingQueryWrites::default(),
+                            leading_timestamps: std::mem::take(&mut deferred_ts),
+                            pass_began: false,
                         });
                     }
                     FrameOp::BindColorAttachments => {
@@ -3781,8 +4295,8 @@ mod hw {
                         let rp = active_rp
                             .as_mut()
                             .ok_or("ClearAttachments outside render pass")?;
-                        Self::apply_rp_pre_clears(st, rp, &mut comp_blob, &mut comp_has_work)?;
                         flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                        Self::apply_rp_pre_clears(st, rp)?;
                         Self::flush_rp_builder(st, rp)?;
 
                         for att in &cmd.attachments {
@@ -4217,9 +4731,11 @@ mod hw {
                             return Err("EndRenderPass non-empty body".into());
                         }
                         let mut rp = active_rp.take().ok_or("EndRenderPass without active pass")?;
-                        Self::apply_rp_pre_clears(st, &mut rp, &mut comp_blob, &mut comp_has_work)?;
                         flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
-                        Self::flush_rp_builder(st, &mut rp)?;
+                        Self::apply_rp_pre_clears(st, &mut rp)?;
+                        if let Some(built) = Self::finish_rp_builder(&mut rp)? {
+                            trailing_gfx = Some(built);
+                        }
                     }
                     FrameOp::SetViewIndex => {
                         let cmd = SetViewIndexCmd::from_bytes(body).map_err(|e| e.to_string())?;
@@ -4284,8 +4800,8 @@ mod hw {
                             return Err("WaitEvents event count out of bounds".into());
                         }
                         if let Some(ref mut rp) = active_rp {
-                            Self::apply_rp_pre_clears(st, rp, &mut comp_blob, &mut comp_has_work)?;
                             flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
+                            Self::apply_rp_pre_clears(st, rp)?;
                             Self::flush_rp_builder(st, rp)?;
                         } else {
                             flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
@@ -4360,20 +4876,38 @@ mod hw {
                                 push_va,
                                 groups,
                             )?;
-                            emit_dispatch_at(
-                                &mut comp_blob,
-                                &Dispatch {
-                                    shader_va: code_va,
-                                    vgprs,
-                                    user_sgprs,
-                                    threads: local_size,
-                                    groups,
-                                    wave32: true,
-                                    lds_bytes,
-                                    scratch,
-                                },
-                                [0; 3],
+                            let scratch_key = scratch.map(|s| (s.va, s.wave_bytes, s.waves));
+                            let state_key: ComputeStateKey = (
+                                code_va,
+                                vgprs,
+                                user_sgprs.clone(),
+                                local_size,
+                                lds_bytes,
+                                scratch_key,
                             );
+                            if comp_has_work
+                                && last_compute_state
+                                    .as_ref()
+                                    .is_some_and(|(len, prev)| *len == comp_blob.dw.len() && *prev == state_key)
+                            {
+                                emit_dispatch_direct_only(&mut comp_blob, groups, [0; 3], true);
+                            } else {
+                                emit_dispatch_at(
+                                    &mut comp_blob,
+                                    &Dispatch {
+                                        shader_va: code_va,
+                                        vgprs,
+                                        user_sgprs,
+                                        threads: local_size,
+                                        groups,
+                                        wave32: true,
+                                        lds_bytes,
+                                        scratch,
+                                    },
+                                    [0; 3],
+                                );
+                            }
+                            last_compute_state = Some((comp_blob.dw.len(), state_key));
                             comp_has_work = true;
                         } else if op == FrameOp::DispatchBase {
                             let cmd =
@@ -5338,9 +5872,13 @@ mod hw {
                                 dst_layer,
                                 t.array_layers,
                             )?;
-                            let byte_size = u64::from(sub_pitch)
-                                .checked_mul(u64::from(mip_h))
-                                .ok_or("ResolveImage dst byte size overflow")?;
+                            let byte_size = if t.tiled_64kb {
+                                t.logical_bytes
+                            } else {
+                                u64::from(sub_pitch)
+                                    .checked_mul(u64::from(mip_h))
+                                    .ok_or("ResolveImage dst byte size overflow")?
+                            };
                             (
                                 dst_kind,
                                 t.samples,
@@ -5350,7 +5888,7 @@ mod hw {
                                     va: t.gpu_va() + sub_off,
                                     width: mip_w,
                                     height: mip_h,
-                                    pitch_bytes: sub_pitch,
+                                    pitch_bytes: if t.tiled_64kb { 0 } else { sub_pitch },
                                     format: fmt,
                                     view_type: ImageViewType::Tex2D,
                                     base_level: 0,
@@ -5363,7 +5901,7 @@ mod hw {
                                         dst_kind,
                                         DirectImageKind::Color { .. } | DirectImageKind::StorageOnly { .. }
                                     ),
-                                    sw_mode: SW_MODE_LINEAR,
+                                    sw_mode: if t.tiled_64kb { SW_MODE_64KB_2D } else { SW_MODE_LINEAR },
                                     samples: t.samples,
                                 },
                             )
@@ -5852,17 +6390,30 @@ mod hw {
                             qp.gpu_va + u64::from(cmd.query) * 8
                         };
                         if let Some(rp) = active_rp.as_mut() {
-                            let builder = Self::ensure_rp_builder_ready(
-                                st,
-                                rp,
-                                &mut comp_blob,
-                                &mut comp_has_work,
-                                &mut pending_compute_queries,
-                            )?;
-                            builder
-                                .write_timestamp(slot_va)
-                                .map_err(|e| format!("rp.write_timestamp failed: {e}"))?;
-                            rp.pending_queries.push(pool_id, cmd.query);
+                            if !rp.pass_began && rp.rp_builder.is_none() {
+                                rp.leading_timestamps.push((slot_va, pool_id, cmd.query));
+                            } else {
+                                let builder = Self::ensure_rp_builder_ready(
+                                    st,
+                                    rp,
+                                    &mut comp_blob,
+                                    &mut comp_has_work,
+                                    &mut pending_compute_queries,
+                                )?;
+                                builder
+                                    .write_timestamp(slot_va)
+                                    .map_err(|e| format!("rp.write_timestamp failed: {e}"))?;
+                                rp.pending_queries.push(pool_id, cmd.query);
+                            }
+                        } else if !comp_has_work {
+                            if let Some((ref mut builder, ref mut pq)) = trailing_gfx {
+                                builder
+                                    .write_timestamp(slot_va)
+                                    .map_err(|e| format!("trailing_gfx.write_timestamp failed: {e}"))?;
+                                pq.push(pool_id, cmd.query);
+                            } else {
+                                deferred_ts.push((slot_va, pool_id, cmd.query));
+                            }
                         } else {
                             comp_blob.cs_partial_flush();
                             comp_blob
@@ -5994,6 +6545,13 @@ mod hw {
             if active_rp.is_some() {
                 return Err("frame ended without closing active render pass".into());
             }
+            flush_trailing_gfx(st, &mut trailing_gfx)?;
+            drain_deferred_ts_to_compute(
+                &mut comp_blob,
+                &mut comp_has_work,
+                &mut pending_compute_queries,
+                &mut deferred_ts,
+            )?;
             flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut pending_compute_queries)?;
             Ok(())
         }
@@ -6145,10 +6703,12 @@ mod hw {
             let kind = footprint.kind;
             let samples = footprint.samples;
             let pitch_bytes = footprint.pitch_bytes;
+            let tiled_64kb = footprint.tiled_64kb;
             let layout = footprint.layout;
             let logical_bytes = layout.total_bytes;
             let alloc_sz = footprint.alloc_bytes;
-            let needs_64kb_align = matches!(kind, DirectImageKind::DepthStencil { .. }) || samples == 4;
+            let needs_64kb_align =
+                tiled_64kb || matches!(kind, DirectImageKind::DepthStencil { .. }) || samples == 4;
             let bo_alloc_sz = if needs_64kb_align {
                 alloc_sz
                     .checked_add(DB_ALIGN_BYTES)
@@ -6221,6 +6781,7 @@ mod hw {
                     array_layers: req.array_layers,
                     kind,
                     pitch_bytes,
+                    tiled_64kb,
                     logical_bytes,
                     layout,
                     stencil_mapped,
@@ -6435,15 +6996,27 @@ mod hw {
             {
                 return Err("compute pipeline id or quota".into());
             }
-            let func = compile_spirv_to_gir_with_spec(spirv, &state.spec_overrides)?;
-            if func.stage != atrium_gir::Stage::Compute {
-                return Err(format!(
-                    "compute pipeline shader has stage {:?}, expected Compute",
-                    func.stage
-                ));
+            let mut spec_key = Vec::with_capacity(state.spec_overrides.len() * 8);
+            for &(k, v) in &state.spec_overrides {
+                spec_key.extend_from_slice(&k.to_le_bytes());
+                spec_key.extend_from_slice(&v.to_le_bytes());
             }
-            let bin: Binary = compile_rdna4(&func)
-                .map_err(|e| format!("RDNA4 compute compiler error: {e:?}"))?;
+            let key = isa_cache::compute_cache_key(b"compute-v1", &[spirv, &spec_key]);
+            let bin: Binary = if let Some(hit) = isa_cache::lookup(&key) {
+                hit.binary
+            } else {
+                let func = compile_spirv_to_gir_with_spec(spirv, &state.spec_overrides)?;
+                if func.stage != atrium_gir::Stage::Compute {
+                    return Err(format!(
+                        "compute pipeline shader has stage {:?}, expected Compute",
+                        func.stage
+                    ));
+                }
+                let bin = compile_rdna4(&func)
+                    .map_err(|e| format!("RDNA4 compute compiler error: {e:?}"))?;
+                isa_cache::store(key, &bin, 0, 0, false);
+                bin
+            };
             let (code_bo, code_va) = st.alloc_exec_code(&bin.code)?;
             st.compute_pipelines.insert(
                 id,
@@ -6473,43 +7046,79 @@ mod hw {
             {
                 return Err("graphics pipeline id or quota".into());
             }
-            let vs_func = compile_spirv_to_gir(vs)?;
-            if vs_func.stage != atrium_gir::Stage::Vertex {
-                return Err(format!(
-                    "graphics pipeline VS shader has stage {:?}, expected Vertex",
-                    vs_func.stage
-                ));
-            }
-            let fs_func = compile_spirv_to_gir(fs)?;
-            if fs_func.stage != atrium_gir::Stage::Fragment {
-                return Err(format!(
-                    "graphics pipeline FS shader has stage {:?}, expected Fragment",
-                    fs_func.stage
-                ));
-            }
-            let legacy_mode = validate_graphics_state(state, vs_func.inputs.len()).ok();
             let attrs = convert_vertex_attributes(state)?;
-            let fs_bin = compile_rdna4(&fs_func)
-                .map_err(|e| format!("RDNA4 fragment compiler error: {e:?}"))?;
-            let vs_bin = vertex_fetch::compile_with_prim_export(
-                &vs_func,
-                &attrs,
-                fs_bin.ps_primitive_id,
-                &CompilerOptions::default(),
-            )
-            .map_err(|e| format!("RDNA4 vertex compiler error: {e:?}"))?;
+            let mut attr_key = Vec::with_capacity(attrs.len() * 21);
+            for a in &attrs {
+                attr_key.extend_from_slice(&a.location.to_le_bytes());
+                attr_key.extend_from_slice(&a.binding.to_le_bytes());
+                attr_key.extend_from_slice(&a.format.to_le_bytes());
+                attr_key.extend_from_slice(&a.offset.to_le_bytes());
+                attr_key.extend_from_slice(&a.stride.to_le_bytes());
+                attr_key.push(u8::from(a.per_instance));
+            }
+            let fs_key = isa_cache::compute_cache_key(b"graphics-fs-v1", &[fs, &[0u8]]);
+            let (fs_bin, mut fs_func, fs_f32_output_mask, ps_uses_kill) =
+                if let Some(hit) = isa_cache::lookup(&fs_key) {
+                    (hit.binary, None, hit.extra_u8, hit.extra_bool)
+                } else {
+                    let fs_func = compile_spirv_to_gir(fs)?;
+                    if fs_func.stage != atrium_gir::Stage::Fragment {
+                        return Err(format!(
+                            "graphics pipeline FS shader has stage {:?}, expected Fragment",
+                            fs_func.stage
+                        ));
+                    }
+                    let fs_bin = compile_rdna4(&fs_func)
+                        .map_err(|e| format!("RDNA4 fragment compiler error: {e:?}"))?;
+                    let mut mask = 0xffu8;
+                    for out in &fs_func.outputs {
+                        if let atrium_gir::OutputKind::Location(loc) = out.kind {
+                            if loc < 8 && out.ty.scalar() != atrium_gir::Scalar::F32 {
+                                mask &= !(1u8 << (loc as u8));
+                            }
+                        }
+                    }
+                    let uses_kill = gir_uses_kill_in_func(&fs_func);
+                    isa_cache::store(fs_key, &fs_bin, 0, mask, uses_kill);
+                    (fs_bin, Some(fs_func), mask, uses_kill)
+                };
+            let _ = &mut fs_func;
+            let vs_key = isa_cache::compute_cache_key(
+                b"graphics-vs-v1",
+                &[vs, &attr_key, &[u8::from(fs_bin.ps_primitive_id)]],
+            );
+            let (vs_bin, vs_input_len) = if let Some(hit) = isa_cache::lookup(&vs_key) {
+                (hit.binary, hit.extra_u32 as usize)
+            } else {
+                let vs_func = compile_spirv_to_gir(vs)?;
+                if vs_func.stage != atrium_gir::Stage::Vertex {
+                    return Err(format!(
+                        "graphics pipeline VS shader has stage {:?}, expected Vertex",
+                        vs_func.stage
+                    ));
+                }
+                let vs_input_len = vs_func.inputs.len();
+                let vs_bin = vertex_fetch::compile_with_prim_export(
+                    &vs_func,
+                    &attrs,
+                    fs_bin.ps_primitive_id,
+                    &CompilerOptions::default(),
+                )
+                .map_err(|e| format!("RDNA4 vertex compiler error: {e:?}"))?;
+                isa_cache::store(vs_key, &vs_bin, vs_input_len as u32, 0, false);
+                (vs_bin, vs_input_len)
+            };
+            let legacy_mode = validate_graphics_state(state, vs_input_len).ok();
             let (vs_bo, vs_va) = st.alloc_exec_code(&vs_bin.code)?;
             let (fs_bo, ps_va) = st.alloc_exec_code(&fs_bin.code)?;
-            let base_state =
-                build_graphics_pipeline_state(vs_va, ps_va, &vs_bin, &fs_bin, &fs_func, state)?;
-            let mut fs_f32_output_mask = 0xffu8;
-            for out in &fs_func.outputs {
-                if let atrium_gir::OutputKind::Location(loc) = out.kind {
-                    if loc < 8 && out.ty.scalar() != atrium_gir::Scalar::F32 {
-                        fs_f32_output_mask &= !(1u8 << (loc as u8));
-                    }
-                }
-            }
+            let base_state = build_graphics_pipeline_state_with_kill(
+                vs_va,
+                ps_va,
+                &vs_bin,
+                &fs_bin,
+                ps_uses_kill,
+                state,
+            )?;
             let mut fs_variants = HashMap::new();
             fs_variants.insert(
                 0,
@@ -6527,6 +7136,7 @@ mod hw {
                     _vs_bo: vs_bo,
                     vs_abi: vs_bin.abi,
                     ps_abi: fs_bin.abi,
+                    fs_spirv: fs.to_vec(),
                     fs_func,
                     fs_f32_output_mask,
                     fs_variants,
@@ -8902,6 +9512,118 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(dst_rgba, vec![150, 150, 60, 255]);
+    }
+
+    #[test]
+    fn wave12_tiled_1x_color_footprint_and_detile_retile_kernels_compile() {
+        use super::super::direct_wave_a::{
+            build_detile_64kb_2d_spv, build_retile_64kb_2d_spv, compute_image_footprint,
+            pack_full_descriptor_table_with_arrays, BoundDescriptors, ImageDescSource,
+        };
+        use aqueduct_gpu::payloads::ImageCreatePayload;
+        use aqueduct_gpu::ResourceId;
+        use atrium_gir::build::build as gir_build;
+        use atrium_gir::passes::optimize as gir_optimize;
+        use atrium_rdna4_cmd::descriptors::{
+            ImageFormat, ImageUsage, ImageViewType, SW_MODE_64KB_2D,
+        };
+        use atrium_rdna4_compiler::compile as compile_rdna4;
+        use atrium_spv_frontend::{translate_with_options, Options as SpvOptions};
+
+        // 512x512 1x RGBA8 -> SW_MODE_64KB_2D (128x128 tiles * 64 KiB = 1 MiB)
+        let fp512 = compute_image_footprint(&ImageCreatePayload {
+            image_id: ResourceId(1),
+            backing_region: ResourceId(1),
+            region_offset: 0,
+            format: 37,
+            width: 512,
+            height: 512,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            samples: 1,
+            usage: 0x11,
+        })
+        .unwrap();
+        assert!(fp512.tiled_64kb);
+        assert_eq!(fp512.pitch_bytes, 0);
+        assert_eq!(fp512.alloc_bytes, 1_048_576);
+
+        // 64x64 1x RGBA8 stays linear (preserves 16 KiB min_alloc test contract)
+        let fp64 = compute_image_footprint(&ImageCreatePayload {
+            image_id: ResourceId(2),
+            backing_region: ResourceId(2),
+            region_offset: 0,
+            format: 37,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            samples: 1,
+            usage: 0x11,
+        })
+        .unwrap();
+        assert!(!fp64.tiled_64kb);
+        assert_eq!(fp64.alloc_bytes, 16_384);
+
+        for (label, spv, is_detile) in [
+            ("detile", build_detile_64kb_2d_spv(), true),
+            ("retile", build_retile_64kb_2d_spv(), false),
+        ] {
+            let module = translate_with_options(
+                &spv,
+                &SpvOptions {
+                    native_subgroups: true,
+                    builtin_blocks: true,
+                    ..SpvOptions::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label} translate failed: {e:?}"));
+            let mut func = gir_build(&module, 0).unwrap();
+            gir_optimize(&mut func);
+            let bin = compile_rdna4(&func).unwrap_or_else(|e| panic!("{label} compile: {e:?}"));
+            assert!(!bin.code.is_empty());
+            assert!(bin.abi.push);
+            assert!(bin.abi.descriptor_table);
+
+            let mut bound = BoundDescriptors::default();
+            if is_detile {
+                bound.images.insert((0, 0), (1, ImageUsage::Sampled));
+                bound.buffers.insert((0, 1), 0x3_0000_0000);
+            } else {
+                bound.images.insert((0, 1), (1, ImageUsage::Storage));
+                bound.buffers.insert((0, 0), 0x3_0000_0000);
+            }
+            let table = pack_full_descriptor_table_with_arrays(
+                &bin.abi,
+                &bound,
+                |_| {
+                    Ok(ImageDescSource {
+                        va: 0x2_0000_0000,
+                        width: 512,
+                        height: 512,
+                        pitch_bytes: 0,
+                        format: ImageFormat::R32Uint,
+                        view_type: ImageViewType::Tex2D,
+                        base_level: 0,
+                        last_level: 0,
+                        mip_levels: 1,
+                        array_layers: 1,
+                        base_array_layer: 0,
+                        byte_size: Some(1_048_576),
+                        allow_storage: !is_detile,
+                        sw_mode: SW_MODE_64KB_2D,
+                        samples: 1,
+                    })
+                },
+                |_| unreachable!(),
+                |_| unreachable!(),
+                |_| unreachable!(),
+            )
+            .unwrap();
+            assert!(!table.is_empty());
+        }
     }
 
     #[test]

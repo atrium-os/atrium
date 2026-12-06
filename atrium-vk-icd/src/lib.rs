@@ -483,6 +483,8 @@ struct AtriumDevice {
     /// `region_id == None` means the instance had no live client
     /// at allocation time — the memory is local-only.
     memories: std::sync::Mutex<std::collections::HashMap<u64, AtriumDeviceMemory>>,
+    /// Number of host-visible allocations currently in `Mapped` or `PendingUnmap` state.
+    active_host_maps: std::sync::atomic::AtomicUsize,
     /// Monotonic counter for VkDeviceMemory u64 handles.
     /// Non-dispatchable handles don't carry ICD_LOADER_MAGIC;
     /// they're opaque u64. We use a per-device counter so
@@ -5290,6 +5292,7 @@ pub unsafe extern "C" fn vkCreateDevice(
         render_passes: std::sync::Mutex::new(std::collections::HashMap::new()),
         next_swapchain_id:   std::sync::atomic::AtomicU64::new(1),
         next_present_frame_id: std::sync::atomic::AtomicU64::new(0),
+        active_host_maps: std::sync::atomic::AtomicUsize::new(0),
     });
     let dev_ptr: *mut AtriumDevice = &mut *dev;
     let q = Box::new(AtriumQueue {
@@ -6314,7 +6317,15 @@ pub unsafe extern "C" fn vkFreeMemory(
 ) {
     if device.is_null() || memory == 0 { return; }
     let dev = &*(device as *const AtriumDevice);
-    let region = dev.memories.lock().ok().and_then(|mut m| m.remove(&memory)).and_then(|m| m.region_id);
+    let freed = dev.memories.lock().ok().and_then(|mut m| m.remove(&memory));
+    if freed
+        .as_ref()
+        .is_some_and(|m| !matches!(m.mapping, HostMapping::Fresh | HostMapping::Unmapped))
+    {
+        dev.active_host_maps
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+    let region = freed.and_then(|m| m.region_id);
     if let Ok(mut bufs) = dev.buffers.lock() {
         for buf in bufs.values_mut() {
             if buf.memory == Some(memory) {
@@ -6400,7 +6411,12 @@ pub unsafe extern "C" fn vkMapMemory(
     if checked_compute(dev.instance) && result != VK_SUCCESS { return result; }
     let Ok(mut mems) = dev.memories.lock() else { return VK_ERROR_INITIALIZATION_FAILED };
     let Some(mem) = mems.get_mut(&memory) else { return VK_ERROR_INITIALIZATION_FAILED };
+    let was_unmapped = matches!(mem.mapping, HostMapping::Fresh | HostMapping::Unmapped);
     mem.mapping = HostMapping::Mapped(offset..end);
+    if was_unmapped {
+        dev.active_host_maps
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
     // SAFETY: the validated subrange lies in a live, fixed-address allocation.
     *pp_data = unsafe { mem.storage.as_mut_ptr().add(offset as usize) }.cast();
     VK_SUCCESS
@@ -6439,6 +6455,14 @@ pub unsafe extern "C" fn vkUnmapMemory(
 /// daemon-resident buffer bytes across consecutive submits without re-uploading.
 unsafe fn flush_host_buffers_to_daemon(dev: &AtriumDevice, only_memory: Option<u64>) -> bool {
     use sha2::Digest;
+    if only_memory.is_none()
+        && dev
+            .active_host_maps
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
+    {
+        return true;
+    }
 
     struct PendingCopy {
         buf_handle: u64,
@@ -6531,7 +6555,13 @@ unsafe fn flush_host_buffers_to_daemon(dev: &AtriumDevice, only_memory: Option<u
     if !closing.is_empty() {
         let Ok(mut mems) = dev.memories.lock() else { return false };
         for handle in closing {
-            if let Some(mem) = mems.get_mut(&handle) { mem.mapping = HostMapping::Unmapped; }
+            if let Some(mem) = mems.get_mut(&handle) {
+                if matches!(mem.mapping, HostMapping::PendingUnmap(_)) {
+                    mem.mapping = HostMapping::Unmapped;
+                    dev.active_host_maps
+                        .fetch_sub(1, std::sync::atomic::Ordering::Release);
+                }
+            }
         }
     }
     true
@@ -7483,17 +7513,29 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements(
                                 | ash::vk::Format::B10G11R11_UFLOAT_PACK32
                         )
                     });
-                    let min_alloc = if img.width <= 64
-                        && img.height <= 64
+                    if img.width >= 64
+                        && img.height >= 64
+                        && (img.width > 64 || img.height > 64)
                         && img.mip_levels == 1
                         && img.array_layers == 1
                         && is_color_4bpp
                     {
-                        (256u64 * 64).max(logical)
+                        let bx = (img.width as u64).div_ceil(128);
+                        let by = (img.height as u64).div_ceil(128);
+                        (bx.saturating_mul(by).saturating_mul(65_536), 65_536u64)
                     } else {
-                        logical
-                    };
-                    (min_alloc.next_multiple_of(4096), 256u64)
+                        let min_alloc = if img.width <= 64
+                            && img.height <= 64
+                            && img.mip_levels == 1
+                            && img.array_layers == 1
+                            && is_color_4bpp
+                        {
+                            (256u64 * 64).max(logical)
+                        } else {
+                            logical
+                        };
+                        (min_alloc.next_multiple_of(4096), 256u64)
+                    }
                 }
             } else {
                 let shift_per_level = (img.image_type + 1) as u32;
@@ -15742,6 +15784,13 @@ unsafe fn pull_mapped_ranges(
 /// Pull any device-dirty buffers whose memory is persistently mapped (`HOST_COHERENT`)
 /// back into the client's shadow mapping after synchronization completes.
 unsafe fn pull_dirty_mapped_buffers(dev: &AtriumDevice) -> VkResult {
+    if dev
+        .active_host_maps
+        .load(std::sync::atomic::Ordering::Acquire)
+        == 0
+    {
+        return VK_SUCCESS;
+    }
     pull_mapped_ranges(dev, None)
 }
 

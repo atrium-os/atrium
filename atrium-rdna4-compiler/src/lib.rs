@@ -153,6 +153,46 @@ impl Abi {
     pub fn vertex_attributes(&self) -> &[vertex_fetch::VertexAttribute] {
         &self.vertex_attributes
     }
+    /// Attach vertex attributes when reconstructing a cached ABI.
+    pub fn with_vertex_attributes(mut self, attrs: Vec<vertex_fetch::VertexAttribute>) -> Self {
+        self.vertex_attributes = attrs;
+        self
+    }
+    /// Construct an [`Abi`] from all fields (used by deserializing pipeline caches).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        stage: Stage,
+        buffers: Vec<(u32, u32)>,
+        images: Vec<(u32, u32)>,
+        samplers: Vec<(u32, u32)>,
+        accel_structs: Vec<(u32, u32)>,
+        descriptor_arrays: Vec<atrium_gir::DescriptorArrayDecl>,
+        push: bool,
+        num_workgroups: bool,
+        draw_index: bool,
+        view_index: bool,
+        descriptor_table: bool,
+        vs_params: u8,
+        gs_prim_export: bool,
+        vertex_attributes: Vec<vertex_fetch::VertexAttribute>,
+    ) -> Self {
+        Self {
+            stage,
+            buffers,
+            images,
+            samplers,
+            accel_structs,
+            descriptor_arrays,
+            push,
+            num_workgroups,
+            draw_index,
+            view_index,
+            descriptor_table,
+            vs_params,
+            gs_prim_export,
+            vertex_attributes,
+        }
+    }
     /// Sorted unique vertex buffer binding indices (0..=3) referenced by `vertex_attributes`.
     pub fn vertex_bindings(&self) -> Vec<u32> {
         let mut b: Vec<u32> = self.vertex_attributes.iter().map(|a| a.binding).collect();

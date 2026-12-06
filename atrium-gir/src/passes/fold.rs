@@ -108,6 +108,17 @@ impl<'a> F<'a> {
                 match o {
                     BinOp::IAdd if kb == Some(0) => Rewrite::Alias(*a),
                     BinOp::IAdd if ka == Some(0) => Rewrite::Alias(*b),
+                    BinOp::IAdd => {
+                        if let Some(c2) = kb {
+                            if let Some(Op::Bin(BinOp::IAdd, inner, inner_c)) = self.def(*a) {
+                                if let Some(c1) = kv(&inner_c) {
+                                    let sum = self.i32_const(c1.wrapping_add(c2));
+                                    return Rewrite::Op(Op::Bin(BinOp::IAdd, inner, sum));
+                                }
+                            }
+                        }
+                        Rewrite::Keep
+                    }
                     BinOp::ISub if kb == Some(0) => Rewrite::Alias(*a),
                     BinOp::IMul if kb == Some(1) => Rewrite::Alias(*a),
                     BinOp::IMul if ka == Some(1) => Rewrite::Alias(*b),

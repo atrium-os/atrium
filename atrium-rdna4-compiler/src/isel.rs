@@ -100,6 +100,16 @@ pub(crate) struct Isel<'a> {
     pub(crate) rq_stack_base: HashMap<u32, u32>,
     /// Per-lane VGPR slots backing `Private`, `RayPayload`, `HitAttribute`, `CallableData`.
     priv_slots: HashMap<(u8, u32), Vec<VR>>,
+    /// Single-use region-local `FMul` deferred to fuse into a following `FAdd`/`FSub`.
+    fused_mul: HashMap<ValueId, (ValueId, ValueId)>,
+    /// 32-bit uniform `Op::Load` already resident in an SGPR before its VGPR copy.
+    smem_sgpr: HashMap<ValueId, O>,
+    /// Nesting depth of uniform-exit scalar loops.
+    scalar_loop_depth: usize,
+    /// Pre-loop hoisted non-inline F32 constants (`bits -> V_MOV_B32 dst`).
+    hoisted_consts: HashMap<u32, O>,
+    /// `Op::Cmp` condition fused directly into `MI::Sopc` + `S_CBRANCH_SCC*`.
+    skip_cmp_values: HashSet<ValueId>,
 }
 
 /// `s_sendmsg` id of GS_ALLOC_REQ (GFX11+).
@@ -185,7 +195,7 @@ fn collect_defs<'r>(r: &'r Region, out: &mut Vec<&'r Inst>) {
 
 /// True if `r` contains a `return`, or a `break`/`continue` of the loop it
 /// sits in (not of a nested loop).
-fn leaves(r: &Region) -> bool {
+fn leaves(r: &[Node]) -> bool {
     r.iter().any(|n| match n {
         Node::Inst(i) => matches!(i.op, Op::Return | Op::Break(_) | Op::Continue(_)),
         Node::If { then, els, .. } => leaves(then) || leaves(els),
@@ -193,7 +203,7 @@ fn leaves(r: &Region) -> bool {
     })
 }
 
-fn contains_return(r: &Region) -> bool {
+fn contains_return(r: &[Node]) -> bool {
     r.iter().any(|n| match n {
         Node::Inst(i) => matches!(i.op, Op::Return),
         Node::If { then, els, .. } => contains_return(then) || contains_return(els),
@@ -201,7 +211,7 @@ fn contains_return(r: &Region) -> bool {
     })
 }
 
-fn region_any(r: &Region, f: &dyn Fn(&Op) -> bool) -> bool {
+fn region_any(r: &[Node], f: &dyn Fn(&Op) -> bool) -> bool {
     r.iter().any(|n| match n {
         Node::Inst(i) => f(&i.op),
         Node::If { then, els, .. } => region_any(then, f) || region_any(els, f),
@@ -379,6 +389,11 @@ impl<'a> Isel<'a> {
             ray_queries: HashMap::new(),
             rq_stack_base: HashMap::new(),
             priv_slots: HashMap::new(),
+            fused_mul: HashMap::new(),
+            smem_sgpr: HashMap::new(),
+            scalar_loop_depth: 0,
+            hoisted_consts: HashMap::new(),
+            skip_cmp_values: HashSet::new(),
             addr_only,
             builtin_comps,
             f,
@@ -414,18 +429,9 @@ impl<'a> Isel<'a> {
     }
 
     pub(crate) fn salu(&mut self, name: &'static str, dst: O, src: Vec<O>) {
-        self.mi.push(MI::Salu { name, dst, src });
-    }
-
-    /// VALU op; materialises extra distinct literals (VOP3 takes one).
-    pub(crate) fn valu(&mut self, name: &'static str, dst: O, src: Vec<O>, neg: u8) {
-        self.valu_sdst(name, dst, None, src, neg);
-    }
-
-    /// VALU op with optional scalar destination (`VOP3_SDST_ENC`), materialising extra literals.
-    pub(crate) fn valu_sdst(&mut self, name: &'static str, dst: O, sdst: Option<O>, src: Vec<O>, neg: u8) {
+        // ENC_SOP1/SOP2 accepts at most one distinct 32-bit literal word.
         let mut lit: Option<u32> = None;
-        let mut src2 = vec![];
+        let mut src2 = Vec::with_capacity(src.len());
         for s in src {
             match s {
                 O::Imm(b) if !inline(b) => match lit {
@@ -435,12 +441,89 @@ impl<'a> Isel<'a> {
                     }
                     Some(l) if l == b => src2.push(s),
                     Some(_) => {
-                        let t = self.vreg(Class::V, 1);
-                        self.mi.push(MI::Valu { name: "V_MOV_B32", dst: O::R(t, 0), sdst: None, src: vec![s], neg: 0 });
+                        let t = self.vreg(Class::S, 1);
+                        self.mi.push(MI::Salu { name: "S_MOV_B32", dst: O::R(t, 0), src: vec![s] });
                         src2.push(O::R(t, 0));
                     }
                 },
                 _ => src2.push(s),
+            }
+        }
+        self.mi.push(MI::Salu { name, dst, src: src2 });
+    }
+
+    pub(crate) fn sopc(&mut self, name: &'static str, src: [O; 2]) {
+        let mut s0 = src[0];
+        let mut s1 = src[1];
+        if let (O::Imm(b0), O::Imm(b1)) = (s0, s1) {
+            if !inline(b0) && !inline(b1) && b0 != b1 {
+                let t = self.vreg(Class::S, 1);
+                self.mi.push(MI::Salu { name: "S_MOV_B32", dst: O::R(t, 0), src: vec![s1] });
+                s1 = O::R(t, 0);
+            }
+        }
+        let _ = &mut s0;
+        self.mi.push(MI::Sopc { name, src: [s0, s1] });
+    }
+
+    fn is_scalar_bus_op(&self, o: &O) -> bool {
+        match o {
+            O::Imm(b) => !inline(*b),
+            O::PS(_) | O::Exec | O::Vcc => true,
+            O::R(vr, _) => self.vregs[*vr as usize].class == Class::S,
+            O::PV(_) => false,
+        }
+    }
+
+    fn is_vgpr_operand(&self, o: &O) -> bool {
+        match o {
+            O::PV(_) => true,
+            O::R(vr, _) => self.vregs[*vr as usize].class == Class::V,
+            _ => false,
+        }
+    }
+
+    fn is_scalar_operand(&self, v: ValueId) -> bool {
+        if self.consts.contains_key(&v) || self.smem_sgpr.contains_key(&v) {
+            return true;
+        }
+        matches!(self.map.get(&v), Some((vr, _)) if self.vregs[*vr as usize].class == Class::S)
+    }
+
+    /// VALU op; materialises extra distinct literals (VOP3 takes one scalar constant bus entry).
+    pub(crate) fn valu(&mut self, name: &'static str, dst: O, src: Vec<O>, neg: u8) {
+        self.valu_sdst(name, dst, None, src, neg);
+    }
+
+    /// VALU op with optional scalar destination (`VOP3_SDST_ENC`), materialising extra scalars/literals.
+    pub(crate) fn valu_sdst(&mut self, name: &'static str, dst: O, sdst: Option<O>, src: Vec<O>, neg: u8) {
+        let reserve_last = matches!(
+            name,
+            "V_CNDMASK_B32" | "V_ADD_CO_CI_U32" | "V_SUB_CO_CI_U32"
+        ) && src.len() >= 3 && self.is_scalar_bus_op(&src[src.len() - 1]);
+        let mut bus_used: Option<O> = if reserve_last { Some(src[src.len() - 1]) } else { None };
+        let mut src2 = Vec::with_capacity(src.len());
+        let last_idx = src.len().saturating_sub(1);
+        for (idx, s) in src.into_iter().enumerate() {
+            if reserve_last && idx == last_idx {
+                src2.push(s);
+                continue;
+            }
+            if self.is_scalar_bus_op(&s) {
+                match bus_used {
+                    None => {
+                        bus_used = Some(s);
+                        src2.push(s);
+                    }
+                    Some(prev) if prev == s => src2.push(s),
+                    Some(_) => {
+                        let t = self.vreg(Class::V, 1);
+                        self.mi.push(MI::Valu { name: "V_MOV_B32", dst: O::R(t, 0), sdst: None, src: vec![s], neg: 0 });
+                        src2.push(O::R(t, 0));
+                    }
+                }
+            } else {
+                src2.push(s);
             }
         }
         self.mi.push(MI::Valu { name, dst, sdst, src: src2, neg });
@@ -468,6 +551,11 @@ impl<'a> Isel<'a> {
             return Ok(O::Imm(if c == 0 { *b as u32 } else { (*b >> 32) as u32 }));
         }
         if let Some(b) = self.consts.get(&v) {
+            if c == 0 && self.scalar_loop_depth > 0 && self.ty(v) == Ty::F32 {
+                if let Some(&hoisted) = self.hoisted_consts.get(b) {
+                    return Ok(hoisted);
+                }
+            }
             return Ok(O::Imm(if self.ty(v) == Ty::BOOL { if *b != 0 { u32::MAX } else { 0 } } else { *b }));
         }
         match self.map.get(&v) {
@@ -482,7 +570,9 @@ impl<'a> Isel<'a> {
             return unsup("bool vector data");
         }
         if let (Some((r, o)), None, None) = (self.map.get(&v).copied(), self.consts.get(&v), self.consts64.get(&v)) {
-            return Ok(O::R(r, o));
+            if self.vregs[r as usize].class == Class::V {
+                return Ok(O::R(r, o));
+            }
         }
         let n = Self::dwords(self.ty(v));
         let g = self.vreg(Class::V, n);
@@ -580,16 +670,28 @@ impl<'a> Isel<'a> {
             });
             if clobbered && self.ty(*src) != Ty::BOOL {
                 let n = Self::dwords(self.ty(*src));
-                let t = self.vreg(Class::V, n);
-                for c in 0..n {
-                    let s = self.src(*src, c)?;
-                    self.valu("V_MOV_B32", O::R(t, c), vec![s], 0);
+                let dst_vr = self.map[&pairs[k].0].0;
+                let dst_class = self.vregs[dst_vr as usize].class;
+                if dst_class == Class::S && n == 1 {
+                    let t = self.vreg(Class::S, 1);
+                    let s = self.in_sgpr(*src)?;
+                    self.salu("S_MOV_B32", O::R(t, 0), vec![s]);
+                    let tv = ValueId(u32::MAX - k as u32);
+                    self.map.insert(tv, (t, 0));
+                    self.tmp_ty.insert(tv, self.ty(*src));
+                    srcs[k] = tv;
+                } else {
+                    let t = self.vreg(Class::V, n);
+                    for c in 0..n {
+                        let s = self.src(*src, c)?;
+                        self.valu("V_MOV_B32", O::R(t, c), vec![s], 0);
+                    }
+                    // A fresh value standing for the saved copy.
+                    let tv = ValueId(u32::MAX - k as u32);
+                    self.map.insert(tv, (t, 0));
+                    self.tmp_ty.insert(tv, self.ty(*src));
+                    srcs[k] = tv;
                 }
-                // A fresh value standing for the saved copy.
-                let tv = ValueId(u32::MAX - k as u32);
-                self.map.insert(tv, (t, 0));
-                self.tmp_ty.insert(tv, self.ty(*src));
-                srcs[k] = tv;
             }
         }
         for ((dst, _), src) in pairs.iter().zip(srcs) {
@@ -616,6 +718,13 @@ impl<'a> Isel<'a> {
             }
             return Ok(());
         }
+        if self.vregs[d as usize].class == Class::S {
+            let s = self.in_sgpr(src)?;
+            if s != O::R(d, 0) {
+                self.salu("S_MOV_B32", O::R(d, 0), vec![s]);
+            }
+            return Ok(());
+        }
         for c in 0..Self::dwords(self.ty(dst)) {
             let s = self.src(src, c)?;
             if s != O::R(d, o + c) {
@@ -638,12 +747,12 @@ impl<'a> Isel<'a> {
             for (x, y) in [(a, b), (b, a)] {
                 if let (Some(k), false) = (self.consts.get(&y).copied(), self.consts.contains_key(&x)) {
                     if (k as i32).abs() < (1 << 23) {
-                        return Ok((self.src(x, 0)?, k as i32));
+                        return Ok((self.in_vgpr(x)?, k as i32));
                     }
                 }
             }
         }
-        Ok((self.src(off, 0)?, 0))
+        Ok((self.in_vgpr(off)?, 0))
     }
 
     /// LDS address: (address VGPR, 16-bit immediate offset).
@@ -919,7 +1028,7 @@ impl<'a> Isel<'a> {
 
     fn inst(&mut self, i: &Inst) -> Result<(), Error> {
         let res = i.result;
-        if res.map_or(false, |r| self.addr_only.contains(&r)) {
+        if res.map_or(false, |r| self.addr_only.contains(&r) || self.skip_cmp_values.remove(&r)) {
             return Ok(());
         }
         let rty = res.map(|r| self.ty(r));
@@ -1106,9 +1215,102 @@ impl<'a> Isel<'a> {
                     _ => return unsup(format!("sub-32-bit binary {o:?}")),
                 }
             }
-            Op::Bin(o, a, b) => {
+            Op::Bin(BinOp::FMul, a, b) if rty == Some(Ty::F32) => {
+                let r = res.unwrap();
+                let mut fuse = false;
+                if self.uses.get(&r).copied() == Some(1) {
+                    if let Some(Ctx::Rest(rest)) = self.ctx.last() {
+                        for n in *rest {
+                            let Node::Inst(next) = n else { break };
+                            match &next.op {
+                                Op::Bin(BinOp::FAdd | BinOp::FSub, x, y) if (*x == r || *y == r) => {
+                                    let other = if *x == r { *y } else { *x };
+                                    if !self.fused_mul.contains_key(&other) && next.result.map_or(false, |nr| self.ty(nr) == Ty::F32) {
+                                        fuse = true;
+                                    }
+                                    break;
+                                }
+                                _ if next.op.operands().contains(&r) => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if fuse {
+                    self.fused_mul.insert(r, (*a, *b));
+                    return Ok(());
+                }
                 let (x, y) = (self.src(*a, 0)?, self.src(*b, 0)?);
-                let d = O::R(self.def_v(res.unwrap()), 0);
+                let d = O::R(self.def_v(r), 0);
+                self.valu("V_MUL_F32", d, vec![x, y], 0);
+            }
+            Op::Bin(BinOp::FAdd, x, y) if rty == Some(Ty::F32) => {
+                let r = res.unwrap();
+                if let Some((m0, m1)) = self.fused_mul.remove(x) {
+                    let s = vec![self.src(m0, 0)?, self.src(m1, 0)?, self.src(*y, 0)?];
+                    let d = O::R(self.def_v(r), 0);
+                    self.valu("V_FMA_F32", d, s, 0);
+                    return Ok(());
+                }
+                if let Some((m0, m1)) = self.fused_mul.remove(y) {
+                    let s = vec![self.src(m0, 0)?, self.src(m1, 0)?, self.src(*x, 0)?];
+                    let d = O::R(self.def_v(r), 0);
+                    self.valu("V_FMA_F32", d, s, 0);
+                    return Ok(());
+                }
+                let (sx, sy) = (self.src(*x, 0)?, self.src(*y, 0)?);
+                let d = O::R(self.def_v(r), 0);
+                self.valu("V_ADD_F32", d, vec![sx, sy], 0);
+            }
+            Op::Bin(BinOp::FSub, x, y) if rty == Some(Ty::F32) => {
+                let r = res.unwrap();
+                if let Some((m0, m1)) = self.fused_mul.remove(x) {
+                    let s = vec![self.src(m0, 0)?, self.src(m1, 0)?, self.src(*y, 0)?];
+                    let d = O::R(self.def_v(r), 0);
+                    self.valu("V_FMA_F32", d, s, 0b100);
+                    return Ok(());
+                }
+                if let Some((m0, m1)) = self.fused_mul.remove(y) {
+                    let s = vec![self.src(m0, 0)?, self.src(m1, 0)?, self.src(*x, 0)?];
+                    let d = O::R(self.def_v(r), 0);
+                    self.valu("V_FMA_F32", d, s, 0b001);
+                    return Ok(());
+                }
+                let (sx, sy) = (self.src(*x, 0)?, self.src(*y, 0)?);
+                let d = O::R(self.def_v(r), 0);
+                self.valu("V_SUB_F32", d, vec![sx, sy], 0);
+            }
+            Op::Bin(o, a, b) => {
+                let r = res.unwrap();
+                if self.scalar_loop_depth > 0
+                    && rty == Some(Ty::I32)
+                    && self.ty(*a) == Ty::I32
+                    && self.ty(*b) == Ty::I32
+                    && self.u.is_uniform(r)
+                    && self.is_scalar_operand(*a)
+                    && self.is_scalar_operand(*b)
+                {
+                    if let Some(sname) = match o {
+                        BinOp::IAdd => Some("S_ADD_CO_U32"),
+                        BinOp::ISub => Some("S_SUB_CO_U32"),
+                        BinOp::IMul => Some("S_MUL_I32"),
+                        BinOp::And => Some("S_AND_B32"),
+                        BinOp::Or => Some("S_OR_B32"),
+                        BinOp::Xor => Some("S_XOR_B32"),
+                        BinOp::Shl => Some("S_LSHL_B32"),
+                        BinOp::LShr => Some("S_LSHR_B32"),
+                        BinOp::AShr => Some("S_ASHR_I32"),
+                        _ => None,
+                    } {
+                        let sx = self.in_sgpr(*a)?;
+                        let sy = self.in_sgpr(*b)?;
+                        let d = O::R(self.def_s(r), 0);
+                        self.salu(sname, d, vec![sx, sy]);
+                        return Ok(());
+                    }
+                }
+                let (x, y) = (self.src(*a, 0)?, self.src(*b, 0)?);
+                let d = O::R(self.def_v(r), 0);
                 let (name, swap) = match o {
                     BinOp::IAdd => ("V_ADD_NC_U32", false),
                     BinOp::ISub => ("V_SUB_NC_U32", false),
@@ -1608,6 +1810,9 @@ impl<'a> Isel<'a> {
                 };
                 let sd = self.vreg(Class::S, n);
                 self.mi.push(MI::Smem { name, sdst: O::R(sd, 0), sbase, soff, ioff });
+                if n == 1 && self.ty(r) == Ty::I32 {
+                    self.smem_sgpr.insert(r, O::R(sd, 0));
+                }
                 let d = self.def_v(r);
                 for k in 0..n {
                     self.valu("V_MOV_B32", O::R(d, k), vec![O::R(sd, k)], 0);
@@ -3403,23 +3608,27 @@ impl<'a> Isel<'a> {
         Ok(())
     }
 
-    /// `v` in a VGPR (a constant is moved into one).
+    /// `v` in a VGPR (a constant or SGPR is moved into one).
     fn in_vgpr(&mut self, v: ValueId) -> Result<O, Error> {
         match self.src(v, 0)? {
-            O::Imm(b) => {
+            x if self.is_vgpr_operand(&x) => Ok(x),
+            x => {
                 let t = O::R(self.vreg(Class::V, 1), 0);
-                self.valu("V_MOV_B32", t, vec![O::Imm(b)], 0);
+                self.valu("V_MOV_B32", t, vec![x], 0);
                 Ok(t)
             }
-            x => Ok(x),
         }
     }
 
-    /// `v` as a scalar: constants stay immediates, a VGPR is read from the
-    /// first active lane (`v` must be uniform over the active lanes).
+    /// `v` as a scalar: constants and existing SGPRs stay scalar, a VGPR is
+    /// read from the first active lane (`v` must be uniform over active lanes).
     fn in_sgpr(&mut self, v: ValueId) -> Result<O, Error> {
+        if let Some(&s) = self.smem_sgpr.get(&v) {
+            return Ok(s);
+        }
         match self.src(v, 0)? {
             O::Imm(b) => Ok(O::Imm(b)),
+            x if !self.is_vgpr_operand(&x) => Ok(x),
             x => {
                 let t = O::R(self.vreg(Class::S, 1), 0);
                 self.valu("V_READFIRSTLANE_B32", t, vec![x], 0);
@@ -3904,6 +4113,23 @@ impl<'a> Isel<'a> {
                     }
                 }
                 Node::Loop { inits, params, body, results } => {
+                    if let Some((pre_nodes, cond, cont_body, cont_vals, brk_vals, then_continues)) =
+                        self.match_uniform_scalar_loop(body)
+                    {
+                        self.emit_uniform_scalar_loop(
+                            inits,
+                            params,
+                            body,
+                            pre_nodes,
+                            cond,
+                            cont_body,
+                            cont_vals,
+                            brk_vals,
+                            then_continues,
+                            results,
+                        )?;
+                        return Ok(());
+                    }
                     let mut taken = HashSet::new();
                     for (p, i) in params.iter().zip(inits) {
                         // A parameter takes over an init that nothing reads
@@ -3969,6 +4195,262 @@ impl<'a> Isel<'a> {
                     self.salu("S_MOV_B32", O::Exec, vec![O::R(brk, 0)]);
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn has_side_exits(r: &[Node]) -> bool {
+        leaves(r) || region_any(r, &|op| matches!(op, Op::Discard | Op::Demote))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn match_uniform_scalar_loop<'r>(
+        &self,
+        body: &'r Region,
+    ) -> Option<(&'r [Node], ValueId, &'r [Node], &'r [ValueId], &'r [ValueId], bool)> {
+        let (if_node, pre_nodes) = body.split_last()?;
+        let Node::If { cond, then, els, results: if_results } = if_node else {
+            return None;
+        };
+        if !if_results.is_empty() || !self.u.is_uniform(*cond) || Self::has_side_exits(pre_nodes) {
+            return None;
+        }
+        if let Some((Node::Inst(Inst { op: Op::Continue(cont_vals), .. }), then_prefix)) = then.split_last() {
+            if let [Node::Inst(Inst { op: Op::Break(brk_vals), .. })] = els.as_slice() {
+                if !Self::has_side_exits(then_prefix) {
+                    return Some((pre_nodes, *cond, then_prefix, cont_vals, brk_vals, true));
+                }
+            }
+        }
+        if let Some((Node::Inst(Inst { op: Op::Continue(cont_vals), .. }), els_prefix)) = els.split_last() {
+            if let [Node::Inst(Inst { op: Op::Break(brk_vals), .. })] = then.as_slice() {
+                if !Self::has_side_exits(els_prefix) {
+                    return Some((pre_nodes, *cond, els_prefix, cont_vals, brk_vals, false));
+                }
+            }
+        }
+        None
+    }
+
+    fn record_f32_lit(&self, v: ValueId, out: &mut Vec<u32>) {
+        if out.len() >= 8 {
+            return;
+        }
+        if let Some(&bits) = self.consts.get(&v) {
+            if self.ty(v) == Ty::F32 && !inline(bits) && bits != 0x8000_0000 && !out.contains(&bits) {
+                out.push(bits);
+            }
+        }
+    }
+
+    fn collect_loop_f32_literals(&self, r: &[Node], out: &mut Vec<u32>) {
+        if out.len() >= 8 {
+            return;
+        }
+        for n in r {
+            match n {
+                Node::Inst(i) => {
+                    for v in i.op.operands() {
+                        self.record_f32_lit(v, out);
+                    }
+                }
+                Node::If { cond, then, els, .. } => {
+                    self.record_f32_lit(*cond, out);
+                    self.collect_loop_f32_literals(then, out);
+                    self.collect_loop_f32_literals(els, out);
+                }
+                Node::Loop { inits, body, .. } => {
+                    for v in inits {
+                        self.record_f32_lit(*v, out);
+                    }
+                    self.collect_loop_f32_literals(body, out);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_uniform_scalar_loop(
+        &mut self,
+        inits: &[ValueId],
+        params: &[ValueId],
+        body: &'a Region,
+        pre_nodes: &'a [Node],
+        cond: ValueId,
+        cont_body: &'a [Node],
+        cont_vals: &'a [ValueId],
+        brk_vals: &'a [ValueId],
+        then_continues: bool,
+        results: &[ValueId],
+    ) -> Result<(), Error> {
+        let l_skip = if !self.exec_live {
+            let l = self.label();
+            self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l });
+            Some(l)
+        } else {
+            None
+        };
+
+        let mut taken = HashSet::new();
+        for (p, i) in params.iter().zip(inits) {
+            if self.u.is_uniform(*p) && self.ty(*p) == Ty::I32 {
+                self.def_s(*p);
+            } else if self.ty(*p) == self.ty(*i)
+                && inits.iter().filter(|x| *x == i).count() == 1
+                && taken.insert(*i)
+                && self.shareable(*i)
+                && !self.live_after(*i, Some(body))
+            {
+                let m = self.map[i];
+                self.map.insert(*p, m);
+            } else {
+                self.def_slot(*p);
+            }
+        }
+
+        let mut used_params = HashSet::new();
+        for (k, v) in results.iter().enumerate() {
+            let same = brk_vals.get(k).copied().filter(|q| {
+                params.contains(q)
+                    && self.ty(*q) == self.ty(*v)
+                    && self.ty(*q) != Ty::BOOL
+                    && self.map.get(q).map_or(false, |(vr, _)| self.vregs[*vr as usize].class == Class::V)
+                    && !used_params.contains(q)
+            });
+            match same {
+                Some(q) => {
+                    used_params.insert(q);
+                    let m = self.map[&q];
+                    self.map.insert(*v, m);
+                }
+                None => self.def_slot(*v),
+            }
+        }
+
+        let init_pairs: Vec<(ValueId, ValueId)> = params.iter().copied().zip(inits.iter().copied()).collect();
+        self.parallel_copy(&init_pairs)?;
+
+        let old_hoisted = self.hoisted_consts.clone();
+        if self.scalar_loop_depth == 0 {
+            let mut lits = vec![];
+            self.collect_loop_f32_literals(body, &mut lits);
+            for bits in lits {
+                let vr = self.vreg(Class::V, 1);
+                self.valu("V_MOV_B32", O::R(vr, 0), vec![O::Imm(bits)], 0);
+                self.hoisted_consts.insert(bits, O::R(vr, 0));
+            }
+        }
+
+        let fused_cmp = if self.uses.get(&cond).copied() == Some(1) {
+            pre_nodes.iter().find_map(|n| match n {
+                Node::Inst(Inst {
+                    result: Some(r),
+                    op: Op::Cmp(op @ (CmpOp::IEq | CmpOp::INe | CmpOp::ULt | CmpOp::ULe | CmpOp::SLt | CmpOp::SLe), a, b),
+                }) if *r == cond && self.ty(*a) == Ty::I32 => Some((*op, *a, *b)),
+                _ => None,
+            })
+        } else {
+            None
+        };
+
+        let top = self.label();
+        let l_break = self.label();
+        let rotated = match fused_cmp {
+            Some((cmp_op, a, b)) if pre_nodes.len() == 1 => {
+                let sopc_name = match cmp_op {
+                    CmpOp::IEq => "S_CMP_EQ_U32",
+                    CmpOp::INe => "S_CMP_LG_U32",
+                    CmpOp::ULt => "S_CMP_LT_U32",
+                    CmpOp::ULe => "S_CMP_LE_U32",
+                    CmpOp::SLt => "S_CMP_LT_I32",
+                    CmpOp::SLe => "S_CMP_LE_I32",
+                    _ => unreachable!(),
+                };
+                let (sx0, sy0) = (self.in_sgpr(a)?, self.in_sgpr(b)?);
+                self.sopc(sopc_name, [sx0, sy0]);
+                let guard_br = if then_continues { "S_CBRANCH_SCC0" } else { "S_CBRANCH_SCC1" };
+                self.mi.push(MI::Branch { name: guard_br, target: l_break });
+                Some((sopc_name, a, b, sx0, sy0))
+            }
+            _ => None,
+        };
+
+        self.mi.push(MI::LoopBegin);
+        self.mi.push(MI::Label(top));
+
+        let mut defined: HashSet<ValueId> = params.iter().copied().collect();
+        defs_in(body, &mut defined);
+        self.ctx.push(Ctx::Loop { body, defined });
+        self.scalar_loop_depth += 1;
+
+        let exit_res = if let Some((sopc_name, a, b, sx0, sy0)) = rotated {
+            (|| -> Result<(), Error> {
+                self.region(cont_body)?;
+                let cont_pairs: Vec<(ValueId, ValueId)> = params.iter().copied().zip(cont_vals.iter().copied()).collect();
+                self.parallel_copy(&cont_pairs)?;
+                let sx = if params.contains(&a) { self.in_sgpr(a)? } else { sx0 };
+                let sy = if params.contains(&b) { self.in_sgpr(b)? } else { sy0 };
+                self.sopc(sopc_name, [sx, sy]);
+                let back_br = if then_continues { "S_CBRANCH_SCC1" } else { "S_CBRANCH_SCC0" };
+                self.mi.push(MI::Branch { name: back_br, target: top });
+                Ok(())
+            })()
+        } else {
+            if fused_cmp.is_some() {
+                self.skip_cmp_values.insert(cond);
+            }
+            let pre_res = self.region(pre_nodes);
+            self.skip_cmp_values.remove(&cond);
+            if let Err(e) = pre_res {
+                self.scalar_loop_depth -= 1;
+                self.hoisted_consts = old_hoisted;
+                self.ctx.pop();
+                return Err(e);
+            }
+
+            (|| -> Result<(), Error> {
+                match fused_cmp {
+                    Some((cmp_op, a, b)) => {
+                        let (sx, sy) = (self.in_sgpr(a)?, self.in_sgpr(b)?);
+                        let sopc_name = match cmp_op {
+                            CmpOp::IEq => "S_CMP_EQ_U32",
+                            CmpOp::INe => "S_CMP_LG_U32",
+                            CmpOp::ULt => "S_CMP_LT_U32",
+                            CmpOp::ULe => "S_CMP_LE_U32",
+                            CmpOp::SLt => "S_CMP_LT_I32",
+                            CmpOp::SLe => "S_CMP_LE_I32",
+                            _ => unreachable!(),
+                        };
+                        self.sopc(sopc_name, [sx, sy]);
+                        let br_name = if then_continues { "S_CBRANCH_SCC0" } else { "S_CBRANCH_SCC1" };
+                        self.mi.push(MI::Branch { name: br_name, target: l_break });
+                    }
+                    None => {
+                        let cs = self.in_sgpr(cond)?;
+                        self.sopc("S_CMP_EQ_U32", [cs, O::Imm(0)]);
+                        let br_name = if then_continues { "S_CBRANCH_SCC1" } else { "S_CBRANCH_SCC0" };
+                        self.mi.push(MI::Branch { name: br_name, target: l_break });
+                    }
+                }
+                self.region(cont_body)?;
+                let cont_pairs: Vec<(ValueId, ValueId)> = params.iter().copied().zip(cont_vals.iter().copied()).collect();
+                self.parallel_copy(&cont_pairs)?;
+                self.mi.push(MI::Branch { name: "S_BRANCH", target: top });
+                Ok(())
+            })()
+        };
+
+        self.scalar_loop_depth -= 1;
+        self.hoisted_consts = old_hoisted;
+        self.ctx.pop();
+        exit_res?;
+
+        self.mi.push(MI::LoopEnd);
+        self.mi.push(MI::Label(l_break));
+        let brk_pairs: Vec<(ValueId, ValueId)> = results.iter().copied().zip(brk_vals.iter().copied()).collect();
+        self.parallel_copy(&brk_pairs)?;
+        if let Some(l) = l_skip {
+            self.mi.push(MI::Label(l));
         }
         Ok(())
     }
@@ -4169,7 +4651,11 @@ impl<'a> Isel<'a> {
         } else {
             None
         };
-        self.mi.push(MI::Sopp { name: "S_WAIT_EXPCNT", imm: 0 });
+        enum PsInterpItem {
+            Smooth { d: O, p: O, b: u8, t: O },
+            Flat { d: O, p: O },
+        }
+        let mut items = vec![];
         for (i, inp) in f.inputs.iter().enumerate() {
             let r = self.in_regs[i];
             let bary = match inp.interp {
@@ -4182,11 +4668,45 @@ impl<'a> Isel<'a> {
                 match bary {
                     Some(b) => {
                         let t = O::R(self.vreg(Class::V, 1), 0);
-                        self.mi.push(MI::Interp { name: "V_INTERP_P10_F32", vdst: t, src: [p, O::PV(b), p] });
-                        self.mi.push(MI::Interp { name: "V_INTERP_P2_F32", vdst: d, src: [p, O::PV(b + 1), t] });
+                        items.push(PsInterpItem::Smooth { d, p, b, t });
                     }
-                    // Lane 0 of each quad holds P0: the provoking vertex.
-                    None => self.mi.push(MI::MovDpp { vdst: d, src: p, ctrl: 0 }),
+                    None => items.push(PsInterpItem::Flat { d, p }),
+                }
+            }
+        }
+        let all_smooth = !self.ps_primitive_id
+            && items.iter().all(|it| matches!(it, PsInterpItem::Smooth { .. }));
+        let pipeline_wait_exp = all_smooth && !items.is_empty() && items.len() <= 7;
+        if !pipeline_wait_exp {
+            self.mi.push(MI::Sopp { name: "S_WAIT_EXPCNT", imm: 0 });
+        }
+        // Issue all P10 instructions first to hide P10->P2 latency and group
+        // P2 writes together for copy-coalescing.
+        let p10_total = items.len();
+        for (k, item) in items.iter().enumerate() {
+            if let PsInterpItem::Smooth { p, b, t, .. } = item {
+                let wait_exp = if pipeline_wait_exp { (p10_total - 1 - k) as u8 } else { 7 };
+                self.mi.push(MI::Interp {
+                    name: "V_INTERP_P10_F32",
+                    vdst: *t,
+                    src: [*p, O::PV(*b), *p],
+                    wait_exp,
+                });
+            }
+        }
+        for item in items {
+            match item {
+                PsInterpItem::Smooth { d, p, b, t } => {
+                    self.mi.push(MI::Interp {
+                        name: "V_INTERP_P2_F32",
+                        vdst: d,
+                        src: [p, O::PV(b + 1), t],
+                        wait_exp: 7,
+                    });
+                }
+                // Lane 0 of each quad holds P0: the provoking vertex.
+                PsInterpItem::Flat { d, p } => {
+                    self.mi.push(MI::MovDpp { vdst: d, src: p, ctrl: 0 });
                 }
             }
         }
@@ -5249,5 +5769,123 @@ mod tests {
         let mut isel = Isel::new(&f, &u, &abi, 0);
         let err = isel.emit_lds_zero_init().expect_err("wg_threads * 4 overflow must fail");
         assert!(matches!(err, Error::Unsupported(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn scalar_loop_uses_sgpr_cmp_and_fuses_fma() {
+        let mut f = Function {
+            name: "w2_fma_loop".into(),
+            stage: Stage::Compute,
+            inputs: vec![],
+            outputs: vec![],
+            local_size: [64, 1, 1],
+            types: vec![],
+            privates: vec![],
+            workgroup_bytes: 0,
+            buffers: vec![(0, 0), (0, 1)],
+            push_bytes: 0,
+            descriptor_arrays: vec![],
+            body: vec![],
+        };
+        let lid = f.new_value(Ty::I32);
+        let c4 = f.new_value(Ty::I32);
+        let off = f.new_value(Ty::I32);
+        let x0 = f.new_value(Ty::F32);
+        let zero = f.new_value(Ty::I32);
+        let one = f.new_value(Ty::I32);
+        let limit = f.new_value(Ty::I32);
+        let alpha = f.new_value(Ty::F32);
+        let beta = f.new_value(Ty::F32);
+        let p_i = f.new_value(Ty::I32);
+        let p_acc = f.new_value(Ty::F32);
+        let res_i = f.new_value(Ty::I32);
+        let res_acc = f.new_value(Ty::F32);
+        let cond = f.new_value(Ty::BOOL);
+        let prod = f.new_value(Ty::F32);
+        let next_acc = f.new_value(Ty::F32);
+        let next_i = f.new_value(Ty::I32);
+
+        f.body = vec![
+            Node::Inst(Inst { result: Some(lid), op: Op::Builtin(Builtin::LocalIndex) }),
+            Node::Inst(Inst { result: Some(c4), op: Op::Const(4) }),
+            Node::Inst(Inst { result: Some(off), op: Op::Bin(BinOp::IMul, lid, c4) }),
+            Node::Inst(Inst { result: Some(x0), op: Op::Load(Space::Buffer { set: 0, binding: 0 }, off) }),
+            Node::Inst(Inst { result: Some(zero), op: Op::Const(0) }),
+            Node::Inst(Inst { result: Some(one), op: Op::Const(1) }),
+            Node::Inst(Inst { result: Some(limit), op: Op::Const(64) }),
+            Node::Inst(Inst { result: Some(alpha), op: Op::Const(1.0001f32.to_bits()) }),
+            Node::Inst(Inst { result: Some(beta), op: Op::Const(0.25f32.to_bits()) }),
+            Node::Loop {
+                inits: vec![zero, x0],
+                params: vec![p_i, p_acc],
+                body: vec![
+                    Node::Inst(Inst { result: Some(cond), op: Op::Cmp(CmpOp::ULt, p_i, limit) }),
+                    Node::If {
+                        cond,
+                        then: vec![
+                            Node::Inst(Inst { result: Some(prod), op: Op::Bin(BinOp::FMul, p_acc, alpha) }),
+                            Node::Inst(Inst { result: Some(next_acc), op: Op::Bin(BinOp::FAdd, prod, beta) }),
+                            Node::Inst(Inst { result: Some(next_i), op: Op::Bin(BinOp::IAdd, p_i, one) }),
+                            Node::Inst(Inst { result: None, op: Op::Continue(vec![next_i, next_acc]) }),
+                        ],
+                        els: vec![
+                            Node::Inst(Inst { result: None, op: Op::Break(vec![p_i, p_acc]) }),
+                        ],
+                        results: vec![],
+                    },
+                ],
+                results: vec![res_i, res_acc],
+            },
+            Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 1 }, off, res_acc) }),
+            Node::Inst(Inst { result: None, op: Op::Return }),
+        ];
+
+        atrium_gir::passes::optimize(&mut f);
+        let bin = crate::compile(&f).expect("compile W2 loop");
+        let dis = crate::listing(&bin.code);
+        assert!(dis.matches("V_FMA_F32").count() >= 8, "expected >= 8 fused V_FMA_F32 in:\n{dis}");
+        assert!(!dis.contains("V_MUL_F32"), "unexpected unfused V_MUL_F32 in:\n{dis}");
+        assert!(dis.contains("S_CMP_LT_U32"), "expected scalar loop compare in:\n{dis}");
+        assert!(dis.contains("S_CBRANCH_SCC0"), "expected scalar guard branch in:\n{dis}");
+        assert!(dis.contains("S_CBRANCH_SCC1"), "expected bottom-tested scalar loop backedge in:\n{dis}");
+        assert!(dis.contains("S_ADD_CO_U32"), "expected scalar loop counter add in:\n{dis}");
+        assert!(!dis.contains("V_CMP_"), "unexpected VALU loop compare in:\n{dis}");
+    }
+
+    #[test]
+    fn fragment_interpolations_pipeline_p10_before_p2_with_no_wait_exp() {
+        let mut f = Function {
+            name: "ps_interp_pipeline".into(),
+            stage: Stage::Fragment,
+            inputs: vec![
+                Input { location: 0, ty: Ty::V(Scalar::F32, 4), interp: Interp::Smooth },
+            ],
+            outputs: vec![
+                Output { kind: OutputKind::Location(0), ty: Ty::V(Scalar::F32, 4) },
+            ],
+            local_size: [1, 1, 1],
+            types: vec![],
+            privates: vec![],
+            workgroup_bytes: 0,
+            buffers: vec![],
+            push_bytes: 0,
+            descriptor_arrays: vec![],
+            body: vec![],
+        };
+        let z = f.new_value(Ty::I32);
+        let col = f.new_value(Ty::V(Scalar::F32, 4));
+        f.body = vec![
+            Node::Inst(Inst { result: Some(z), op: Op::Const(0) }),
+            Node::Inst(Inst { result: Some(col), op: Op::Load(Space::Input(0), z) }),
+            Node::Inst(Inst { result: None, op: Op::Export(vec![col]) }),
+            Node::Inst(Inst { result: None, op: Op::Return }),
+        ];
+
+        let bin = crate::compile(&f).expect("compile FS");
+        let dis = crate::listing(&bin.code);
+        let first_p2 = dis.find("V_INTERP_P2_F32").expect("P2 present");
+        let last_p10 = dis.rfind("V_INTERP_P10_F32").expect("P10 present");
+        assert!(last_p10 < first_p2, "expected all P10 before P2 in:\n{dis}");
+        assert!(!dis.contains("S_WAIT_EXPCNT"), "expected pipelined WAIT_EXP with no S_WAIT_EXPCNT in:\n{dis}");
     }
 }

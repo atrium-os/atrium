@@ -170,6 +170,8 @@ pub enum MI {
         vdst: O,
         /// Sources.
         src: [O; 3],
+        /// `WAIT_EXP` field (`0..=7`, `7` waits for nothing).
+        wait_exp: u8,
     },
     /// `v_mov_b32` with a DPP16 quad permutation.
     MovDpp {

@@ -778,19 +778,21 @@ impl ColorFormat {
 /// Color attachment bound to `CB_COLOR{0..3}` (`1x` linear or `4x` `SW_64KB_2D`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColorAttachment {
-    /// GPU VA of the color surface (256B-aligned for `1x` linear, 64 KiB-aligned for `4x` `SW_64KB_2D`).
+    /// GPU VA of the color surface (256B-aligned for `1x` linear, 64 KiB-aligned for `SW_MODE_64KB_2D`).
     pub va: u64,
     /// Logical width in pixels (`1..=4096`).
     pub width: u32,
     /// Logical height in pixels (`1..=4096`).
     pub height: u32,
-    /// Linear row stride in bytes (`0` = auto-align `width * bpp` to 256 bytes for `1x`,
-    /// or must be `0` for `4x` `SW_64KB_2D`; otherwise must be `>= width * bpp` and 256-byte aligned).
+    /// Linear row stride in bytes (`0` = auto-align `width * bpp` to 256 bytes for `1x` linear,
+    /// or must be `0` for `SW_MODE_64KB_2D`; otherwise must be `>= width * bpp` and 256-byte aligned).
     pub pitch_bytes: u32,
     /// Surface pixel format.
     pub format: ColorFormat,
     /// MSAA sample count (`1` or `4`).
     pub sample_count: u8,
+    /// Enable `SW_MODE_64KB_2D` tiling on 1x color targets (`pitch_bytes` must be `0` and VA 64 KiB-aligned).
+    pub tiled_64kb: bool,
 }
 
 impl Default for ColorAttachment {
@@ -802,6 +804,7 @@ impl Default for ColorAttachment {
             pitch_bytes: 0,
             format: ColorFormat::Rgba8Unorm,
             sample_count: 1,
+            tiled_64kb: false,
         }
     }
 }
@@ -1641,6 +1644,17 @@ impl RenderPassBuilder {
                 if !valid_va(att.va, DB_ALIGN_BYTES, total_bytes) {
                     return Err("invalid 4x MSAA color attachment GPU address or range");
                 }
+            } else if att.tiled_64kb {
+                if att.pitch_bytes != 0 {
+                    return Err("1x tiled color attachment requires SW_64KB_2D tiling (pitch_bytes == 0)");
+                }
+                let total_bytes = att
+                    .format
+                    .sw_64kb_2d_msaa_bytes(att.width, att.height, 1)
+                    .ok_or("1x color attachment SW_64KB_2D size overflow")?;
+                if !valid_va(att.va, DB_ALIGN_BYTES, total_bytes) {
+                    return Err("invalid 1x SW_64KB_2D color attachment GPU address or range");
+                }
             } else {
                 let bpp = att.format.bytes_per_pixel();
                 let min_pitch = att
@@ -1723,7 +1737,8 @@ impl RenderPassBuilder {
         self.g.reg(PA_SU_LINE_CNTL, 8);
         self.g.reg(
             PA_SC_BINNER_CNTL_0,
-            3 | 2 << 4 | 2 << 7 | 1 << 18 | 63 << 19 | 1 << 27 | 1 << 28,
+            // Enable Primitive Batch Binning (`BINNING_MODE = 0` = BINNING_ALLOWED).
+            0 | 2 << 4 | 2 << 7 | 1 << 18 | 63 << 19 | 1 << 27 | 1 << 28,
         );
         self.g.reg(
             SX_PS_DOWNCONVERT,
@@ -1839,6 +1854,8 @@ impl RenderPassBuilder {
                 CB_BASE_REGS[i];
             let (num_fragments, mip0_width, color_sw_mode) = if att.sample_count == 4 {
                 (2u32, att.width - 1, DB_SW_MODE_64KB_2D)
+            } else if att.tiled_64kb {
+                (0u32, att.width - 1, DB_SW_MODE_64KB_2D)
             } else {
                 let bpp = att.format.bytes_per_pixel();
                 let pitch_bytes = if att.pitch_bytes == 0 {
@@ -2891,6 +2908,22 @@ impl RenderPassBuilder {
         Ok(self)
     }
 
+    /// Fill `bytes` at `dst_va` with repeated `value` using CP `DMA_DATA`
+    /// and flush L2/CB/DB caches (`acquire_all`) on the graphics queue.
+    ///
+    /// Must be called outside an active render pass (e.g. pre-clear before `begin_render_pass`).
+    pub fn dma_fill(&mut self, dst_va: u64, bytes: u64, value: u32) -> Result<&mut Self, &'static str> {
+        if self.in_render_pass || self.pass_ended {
+            return Err("dma_fill must be called before begin_render_pass");
+        }
+        if bytes < 4 || bytes % 4 != 0 || !valid_va(dst_va, 4, bytes) {
+            return Err("invalid dma_fill VA or byte size");
+        }
+        self.g.0.dma_fill(dst_va, bytes, value);
+        self.g.0.acquire_all();
+        Ok(self)
+    }
+
     /// Emit a 64-bit GPU clock counter timestamp write (`RELEASE_MEM`,
     /// `BOTTOM_OF_PIPE_TS`, `DATA_SEL = 3`, `INT_SEL = 0`) to `va`.
     ///
@@ -3221,6 +3254,7 @@ mod tests {
                 pitch_bytes: 0,
                 format: ColorFormat::Rgba8Unorm,
                 sample_count: 1,
+                tiled_64kb: false,
             }],
             depth_stencil: None,
             sample_count: 1,
@@ -3252,6 +3286,7 @@ mod tests {
                     pitch_bytes: 0,
                     format: ColorFormat::Rgba8Unorm,
                     sample_count: 1,
+                    tiled_64kb: false,
                 },
                 ColorAttachment {
                     va: 0x2_0000_0000,
@@ -3260,6 +3295,7 @@ mod tests {
                     pitch_bytes: 0,
                     format: ColorFormat::Bgra8Unorm,
                     sample_count: 1,
+                    tiled_64kb: false,
                 },
                 ColorAttachment {
                     va: 0x3_0000_0000,
@@ -3268,6 +3304,7 @@ mod tests {
                     pitch_bytes: 0,
                     format: ColorFormat::Rgba8Srgb,
                     sample_count: 1,
+                    tiled_64kb: false,
                 },
                 ColorAttachment {
                     va: 0x4_0000_0000,
@@ -3276,6 +3313,7 @@ mod tests {
                     pitch_bytes: 0,
                     format: ColorFormat::Rgba16F,
                     sample_count: 1,
+                    tiled_64kb: false,
                 },
             ],
             depth_stencil: None,
@@ -3507,6 +3545,7 @@ mod tests {
                         pitch_bytes: 0,
                         format: ColorFormat::Rgba8Unorm,
                         sample_count: 1,
+                        tiled_64kb: false,
                     };
                     5
                 ],
@@ -3724,6 +3763,7 @@ mod tests {
                 pitch_bytes: 0,
                 format: ColorFormat::R8Unorm,
                 sample_count: 1,
+                tiled_64kb: false,
             },
             ColorAttachment {
                 va: 0x2000_0000,
@@ -3732,6 +3772,7 @@ mod tests {
                 pitch_bytes: 0,
                 format: ColorFormat::Rg8Unorm,
                 sample_count: 1,
+                tiled_64kb: false,
             },
             ColorAttachment {
                 va: 0x3000_0000,
@@ -3740,6 +3781,7 @@ mod tests {
                 pitch_bytes: 0,
                 format: ColorFormat::Bgra8Srgb,
                 sample_count: 1,
+                tiled_64kb: false,
             },
             ColorAttachment {
                 va: 0x4000_0000,
@@ -3748,6 +3790,7 @@ mod tests {
                 pitch_bytes: 0,
                 format: ColorFormat::Rgb10A2Unorm,
                 sample_count: 1,
+                tiled_64kb: false,
             },
         ];
         desc.depth_stencil = Some(DepthStencilAttachment {
@@ -4051,6 +4094,7 @@ mod tests {
                 pitch_bytes: 256,
                 format: ColorFormat::Rgba8Unorm,
                 sample_count: 1,
+                tiled_64kb: false,
             }],
             depth_stencil: Some(DepthStencilAttachment {
                 z_read_va: 0x3000_0000,
@@ -4479,6 +4523,7 @@ mod tests {
                 pitch_bytes: 0,
                 format: ColorFormat::Rgba8Unorm,
                 sample_count: 4,
+                tiled_64kb: false,
             }],
             depth_stencil: Some(DepthStencilAttachment {
                 z_read_va: 0x3000_0000,
@@ -5001,6 +5046,7 @@ mod tests {
                 pitch_bytes: 0,
                 format: ColorFormat::Rgba8Uint,
                 sample_count: 1,
+                tiled_64kb: false,
             },
             ColorAttachment {
                 va: 0x2100_0000,
@@ -5009,6 +5055,7 @@ mod tests {
                 pitch_bytes: 0,
                 format: ColorFormat::Rgba8Unorm,
                 sample_count: 1,
+                tiled_64kb: false,
             },
         ];
         let mut pipe = base_pipeline();
@@ -5091,6 +5138,7 @@ mod tests {
             pitch_bytes: 0,
             format: ColorFormat::Rgba32F,
             sample_count: 1,
+            tiled_64kb: false,
         });
         let mut rp_mrt = RenderPassBuilder::new();
         rp_mrt
@@ -5137,5 +5185,44 @@ mod tests {
             })
             .unwrap();
         assert!(rp_depth.set_pipeline(&pipe).is_err());
+    }
+
+    #[test]
+    fn tiled_1x_color_and_gfx_dma_fill_pre_clear_emit_64kb_2d() {
+        let mut rp = RenderPassBuilder::new();
+        rp.write_timestamp(0x1900_0000).unwrap();
+        rp.dma_fill(0x2000_0000, 512 * 512 * 4, 0xff20_1810).unwrap();
+        rp.begin_render_pass(&RenderPassDesc {
+            rings_va: 0x1800_0000,
+            width: 512,
+            height: 512,
+            color_attachments: vec![ColorAttachment {
+                va: 0x2000_0000,
+                width: 512,
+                height: 512,
+                pitch_bytes: 0,
+                format: ColorFormat::Rgba8Unorm,
+                sample_count: 1,
+                tiled_64kb: true,
+            }],
+            depth_stencil: None,
+            sample_count: 1,
+        })
+        .unwrap()
+        .set_pipeline(&base_pipeline())
+        .unwrap()
+        .draw(3, 1, 0, 0)
+        .unwrap()
+        .end_render_pass()
+        .unwrap()
+        .write_timestamp(0x1900_0008)
+        .unwrap();
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        assert!(pkts.iter().any(|(opcode, _)| *opcode == op::DMA_DATA));
+        assert!(pkts.contains(&(
+            op::SET_CONTEXT_REG,
+            &[(CB_COLOR0_ATTRIB3 - CTX_BASE) / 4, (DB_SW_MODE_64KB_2D << 15) | (1 << 24)][..]
+        )));
     }
 }

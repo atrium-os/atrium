@@ -1030,6 +1030,12 @@ fn run_compute_and_calibration(
     let pipe = unsafe { ctx.device.create_compute_pipelines(vk::PipelineCache::null(), &[cpi], None) }
         .map_err(|(_, e)| format!("create_compute_pipelines: {e:?}"))?[0];
     let cold_compile_us = cold_t0.elapsed().as_secs_f64() * 1_000_000.0;
+    let warm_t0 = Instant::now();
+    let pipe_warm =
+        unsafe { ctx.device.create_compute_pipelines(vk::PipelineCache::null(), &[cpi], None) }
+            .map_err(|(_, e)| format!("create_compute_pipelines(warm): {e:?}"))?[0];
+    let warm_compile_us = warm_t0.elapsed().as_secs_f64() * 1_000_000.0;
+    unsafe { ctx.device.destroy_pipeline(pipe_warm, None) };
 
     let pool_sizes = [
         vk::DescriptorPoolSize {
@@ -1182,9 +1188,54 @@ fn run_compute_and_calibration(
     // 2 FLOPs (mul + add) per iters per element
     let gflops = (COMPUTE_ELEMS as f64 * (iters as f64) * 2.0) / (gpu_med * 1e3);
     println!(
-        "W2_COMPUTE cold_compile_us={:.1} gpu_med_us={:.2} gpu_p95_us={:.2} wall_med_us={:.1} wall_p95_us={:.1} gflops={:.2} max_err={:.6} PASS",
-        cold_compile_us, gpu_med, gpu_p95, wall_med, wall_p95, gflops, max_err
+        "W2_COMPUTE cold_compile_us={:.1} warm_compile_us={:.1} gpu_med_us={:.2} gpu_p95_us={:.2} wall_med_us={:.1} wall_p95_us={:.1} gflops={:.2} max_err={:.6} PASS",
+        cold_compile_us, warm_compile_us, gpu_med, gpu_p95, wall_med, wall_p95, gflops, max_err
     );
+
+    if do_calibration {
+        const SUSTAINED_DISPATCHES: usize = 16;
+        let run_sustained = || -> Result<(f64, f64), String> {
+            ctx.submit_timed(qp, |cb| unsafe {
+                ctx.device
+                    .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+                ctx.device
+                    .cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, pl, 0, &[dset], &[]);
+                for _ in 0..SUSTAINED_DISPATCHES {
+                    ctx.device.cmd_dispatch(cb, groups, 1, 1);
+                }
+                let mb = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+                ctx.device.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &mb,
+                    &[],
+                    &[],
+                );
+            })
+        };
+        for _ in 0..3 {
+            let _ = run_sustained()?;
+        }
+        let mut s_gpu = Vec::with_capacity(20);
+        let mut s_wall = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let (g, w) = run_sustained()?;
+            s_gpu.push(g);
+            s_wall.push(w);
+        }
+        let (sg_med, sg_p95) = median_and_p95(&mut s_gpu);
+        let (sw_med, _) = median_and_p95(&mut s_wall);
+        let sgflops = (COMPUTE_ELEMS as f64 * (iters as f64) * 2.0 * (SUSTAINED_DISPATCHES as f64))
+            / (sg_med * 1e3);
+        println!(
+            "W5_SUSTAINED_COMPUTE dispatches={} gpu_med_us={:.2} gpu_p95_us={:.2} wall_med_us={:.1} gflops={:.2} PASS",
+            SUSTAINED_DISPATCHES, sg_med, sg_p95, sw_med, sgflops
+        );
+    }
 
     unsafe {
         ctx.device.destroy_query_pool(qp, None);
@@ -1421,6 +1472,14 @@ fn run_graphics(
     }
     .map_err(|(_, e)| format!("create_graphics_pipelines: {e:?}"))?[0];
     let cold_compile_us = cold_t0.elapsed().as_secs_f64() * 1_000_000.0;
+    let warm_t0 = Instant::now();
+    let pipe_warm = unsafe {
+        ctx.device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &[gpi], None)
+    }
+    .map_err(|(_, e)| format!("create_graphics_pipelines(warm): {e:?}"))?[0];
+    let warm_compile_us = warm_t0.elapsed().as_secs_f64() * 1_000_000.0;
+    unsafe { ctx.device.destroy_pipeline(pipe_warm, None) };
 
     let qp = unsafe {
         ctx.device.create_query_pool(
@@ -1534,8 +1593,8 @@ fn run_graphics(
     let (gpu_med, gpu_p95) = median_and_p95(&mut gpu_samples);
     let (wall_med, wall_p95) = median_and_p95(&mut wall_samples);
     println!(
-        "W3_GRAPHICS cold_compile_us={:.1} gpu_med_us={:.2} gpu_p95_us={:.2} wall_med_us={:.1} wall_p95_us={:.1} corner={:?} center={:?} PASS",
-        cold_compile_us, gpu_med, gpu_p95, wall_med, wall_p95, corner, center
+        "W3_GRAPHICS cold_compile_us={:.1} warm_compile_us={:.1} gpu_med_us={:.2} gpu_p95_us={:.2} wall_med_us={:.1} wall_p95_us={:.1} corner={:?} center={:?} PASS",
+        cold_compile_us, warm_compile_us, gpu_med, gpu_p95, wall_med, wall_p95, corner, center
     );
 
     ctx.free_buf(stage_rb);
@@ -1826,6 +1885,24 @@ fn run_rt_ray_query(
     }
     .map_err(|(_, e)| format!("create_pipe(rt): {e:?}"))?[0];
     let cold_compile_us = cold_t0.elapsed().as_secs_f64() * 1_000_000.0;
+    let warm_t0 = Instant::now();
+    let pipe_warm = unsafe {
+        ctx.device.create_compute_pipelines(
+            vk::PipelineCache::null(),
+            &[vk::ComputePipelineCreateInfo::default()
+                .stage(
+                    vk::PipelineShaderStageCreateInfo::default()
+                        .stage(vk::ShaderStageFlags::COMPUTE)
+                        .module(cs)
+                        .name(c"main"),
+                )
+                .layout(pl)],
+            None,
+        )
+    }
+    .map_err(|(_, e)| format!("create_pipe(rt warm): {e:?}"))?[0];
+    let warm_compile_us = warm_t0.elapsed().as_secs_f64() * 1_000_000.0;
+    unsafe { ctx.device.destroy_pipeline(pipe_warm, None) };
 
     let dpool = unsafe {
         ctx.device.create_descriptor_pool(
@@ -1952,8 +2029,8 @@ fn run_rt_ray_query(
     let (wall_med, wall_p95) = median_and_p95(&mut wall_samples);
     let mrays_per_s = (n_rays as f64) / gpu_med;
     println!(
-        "W4_RT_RAY_QUERY cold_compile_us={:.1} as_build_us={:.1} gpu_med_us={:.2} gpu_p95_us={:.2} wall_med_us={:.1} wall_p95_us={:.1} hits={}/{} mrays_s={:.2} PASS",
-        cold_compile_us, as_build_us, gpu_med, gpu_p95, wall_med, wall_p95, got_hits, exp_hits, mrays_per_s
+        "W4_RT_RAY_QUERY cold_compile_us={:.1} warm_compile_us={:.1} as_build_us={:.1} gpu_med_us={:.2} gpu_p95_us={:.2} wall_med_us={:.1} wall_p95_us={:.1} hits={}/{} mrays_s={:.2} PASS",
+        cold_compile_us, warm_compile_us, as_build_us, gpu_med, gpu_p95, wall_med, wall_p95, got_hits, exp_hits, mrays_per_s
     );
 
     unsafe {

@@ -1,5 +1,6 @@
 use atrium_rdna4_cmd::{
-    abs, dispatch_indirect, emit_dispatch, op, regs, Blob, Dispatch, IndirectDispatch, SH_REG_START,
+    abs, dispatch_indirect, emit_dispatch, emit_dispatch_direct_only, op, regs, Blob, Dispatch,
+    IndirectDispatch, SH_REG_START,
 };
 
 #[test]
@@ -155,4 +156,17 @@ fn write_timestamp_emits_verified_7_dword_gfx12_release_mem_and_validates() {
     assert!(bf.write_timestamp(0x1004, false).is_err());
     assert!(bf.write_timestamp(1 << 48, false).is_err());
     assert!(bf.write_timestamp((1 << 48) - 4, false).is_err());
+}
+
+#[test]
+fn emit_dispatch_direct_only_emits_5_dword_packet_with_expected_initiator() {
+    let mut b = Blob::compute();
+    emit_dispatch_direct_only(&mut b, [64, 2, 1], [0, 0, 0], true);
+    assert_eq!(b.dw.len(), 5);
+    assert_eq!(b.dw[0], b.header(op::DISPATCH_DIRECT, 4));
+    assert_eq!(&b.dw[1..4], &[64, 2, 1]);
+    let expected_init = (1 << regs::compute_dispatch_initiator::COMPUTE_SHADER_EN_SHIFT)
+        | (1 << regs::compute_dispatch_initiator::FORCE_START_AT_000_SHIFT)
+        | (1 << regs::compute_dispatch_initiator::CS_W32_EN_SHIFT);
+    assert_eq!(b.dw[4], expected_init);
 }

@@ -390,6 +390,24 @@ pub(crate) struct ComputedImageFootprint {
     pub layout: ImageLayoutInfo,
     pub alloc_bytes: u64,
     pub samples: u8,
+    pub tiled_64kb: bool,
+}
+
+pub(crate) const fn is_tiled_64kb_1x_color(
+    width: u32,
+    height: u32,
+    mip_levels: u32,
+    array_layers: u32,
+    samples: u8,
+    is_color_4bpp: bool,
+) -> bool {
+    samples == 1
+        && mip_levels == 1
+        && array_layers == 1
+        && width >= 64
+        && height >= 64
+        && (width > 64 || height > 64)
+        && is_color_4bpp
 }
 
 /// Compute the 256B-aligned mip/layer layout (or 64 KiB tiled MSAA layout) and page-aligned minimum VRAM allocation.
@@ -462,7 +480,47 @@ pub(crate) fn compute_image_footprint(
             layout,
             alloc_bytes,
             samples: 4,
+            tiled_64kb: true,
         });
+    }
+
+    if let DirectImageKind::Color { cb_format, bpp, .. } = kind {
+        if is_tiled_64kb_1x_color(
+            req.width,
+            req.height,
+            req.mip_levels,
+            req.array_layers,
+            1,
+            bpp == 4,
+        ) {
+            let total_bytes = cb_format
+                .sw_64kb_2d_msaa_bytes(req.width, req.height, 1)
+                .ok_or("1x color SW_64KB_2D byte footprint overflow")?;
+            if total_bytes > MAX_IMAGE_BYTES {
+                return Err(format!(
+                    "image footprint {total_bytes} exceeds max {MAX_IMAGE_BYTES}"
+                ));
+            }
+            let layout = ImageLayoutInfo {
+                one_layer_bytes: total_bytes,
+                total_bytes,
+                mip_offsets: vec![0],
+                mip_pitches: vec![0],
+                mip_extents: vec![(req.width, req.height)],
+            };
+            let alloc_bytes = total_bytes
+                .max(IMAGE_PAGE_SIZE)
+                .checked_next_multiple_of(IMAGE_PAGE_SIZE)
+                .ok_or("image alloc overflow")?;
+            return Ok(ComputedImageFootprint {
+                kind,
+                pitch_bytes: 0,
+                layout,
+                alloc_bytes,
+                samples: 1,
+                tiled_64kb: true,
+            });
+        }
     }
 
     let row = req
@@ -530,6 +588,7 @@ pub(crate) fn compute_image_footprint(
         layout,
         alloc_bytes,
         samples: 1,
+        tiled_64kb: matches!(kind, DirectImageKind::DepthStencil { .. }),
     })
 }
 
@@ -1572,6 +1631,28 @@ pub(crate) fn build_graphics_pipeline_state(
     fs_func: &Function,
     state: &Tier2PipelineStateBlob,
 ) -> Result<GraphicsPipelineState, String> {
+    build_graphics_pipeline_state_with_kill(
+        vs_va,
+        ps_va,
+        vs_bin,
+        fs_bin,
+        gir_uses_kill(fs_func),
+        state,
+    )
+}
+
+pub(crate) fn gir_uses_kill_in_func(f: &Function) -> bool {
+    gir_uses_kill(f)
+}
+
+pub(crate) fn build_graphics_pipeline_state_with_kill(
+    vs_va: u64,
+    ps_va: u64,
+    vs_bin: &Binary,
+    fs_bin: &Binary,
+    ps_uses_kill: bool,
+    state: &Tier2PipelineStateBlob,
+) -> Result<GraphicsPipelineState, String> {
     let mut varyings = Vec::with_capacity(fs_bin.ps_inputs.len());
     for &(loc, interp) in &fs_bin.ps_inputs {
         let param_idx = vs_bin
@@ -1681,7 +1762,6 @@ pub(crate) fn build_graphics_pipeline_state(
     }
 
     let ps_writes_depth = state.fs_writes_depth || fs_bin.exports.iter().any(|&(t, _)| t == 8);
-    let ps_uses_kill = gir_uses_kill(fs_func);
     let sample_count = match state.sample_count {
         0 | 1 => 1u8,
         4 => 4u8,
@@ -3410,6 +3490,7 @@ pub(crate) struct PreparedRtPipeline {
     pub hit_groups_stages: Vec<(Function, Option<Function>, Option<Function>)>,
     pub callables: Vec<Function>,
     pub group_handles: Vec<RtGroupHandleKind>,
+    pub pipeline_digest: [u8; 32],
 }
 
 impl PreparedRtPipeline {
@@ -3526,12 +3607,36 @@ impl PreparedRtPipeline {
             return Err("RT pipeline requires at least one RayGeneration group".into());
         }
 
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(&req.max_ray_recursion_depth.to_le_bytes());
+        for (desc, spv) in req.stages.iter().zip(stage_spirvs) {
+            h.update(&desc.stage.to_le_bytes());
+            h.update(&(desc.entry_point.len() as u32).to_le_bytes());
+            h.update(desc.entry_point.as_bytes());
+            for &(k, v) in &desc.spec_overrides {
+                h.update(&k.to_le_bytes());
+                h.update(&v.to_le_bytes());
+            }
+            h.update(&(spv.len() as u64).to_le_bytes());
+            h.update(spv);
+        }
+        for g in &req.groups {
+            h.update(&g.group_type.to_le_bytes());
+            h.update(&g.general_shader.to_le_bytes());
+            h.update(&g.closest_hit_shader.to_le_bytes());
+            h.update(&g.any_hit_shader.to_le_bytes());
+            h.update(&g.intersection_shader.to_le_bytes());
+        }
+        let pipeline_digest: [u8; 32] = h.finalize().into();
+
         Ok(Self {
             raygens,
             misses,
             hit_groups_stages,
             callables,
             group_handles,
+            pipeline_digest,
         })
     }
 
@@ -3543,6 +3648,30 @@ impl PreparedRtPipeline {
         sbt: RtSbtConfig,
         sbt_buffer_bytes: Option<u32>,
     ) -> Result<Binary, String> {
+        let mut var_bytes = Vec::with_capacity(44);
+        var_bytes.extend_from_slice(&(raygen_idx as u32).to_le_bytes());
+        var_bytes.extend_from_slice(&sbt_buffer_bytes.unwrap_or(u32::MAX).to_le_bytes());
+        if let Some((s, b)) = sbt.sbt_buffer {
+            var_bytes.push(1);
+            var_bytes.extend_from_slice(&s.to_le_bytes());
+            var_bytes.extend_from_slice(&b.to_le_bytes());
+        } else {
+            var_bytes.push(0);
+        }
+        var_bytes.extend_from_slice(&sbt.miss_offset.to_le_bytes());
+        var_bytes.extend_from_slice(&sbt.miss_stride.to_le_bytes());
+        var_bytes.extend_from_slice(&sbt.hit_offset.to_le_bytes());
+        var_bytes.extend_from_slice(&sbt.hit_stride.to_le_bytes());
+        var_bytes.extend_from_slice(&sbt.callable_offset.to_le_bytes());
+        var_bytes.extend_from_slice(&sbt.callable_stride.to_le_bytes());
+        let key = super::isa_cache::compute_cache_key(
+            b"rt-uber-v1",
+            &[&self.pipeline_digest, &var_bytes],
+        );
+        if let Some(hit) = super::isa_cache::lookup(&key) {
+            return Ok(hit.binary);
+        }
+
         let rg = self
             .raygens
             .get(raygen_idx)
@@ -3558,7 +3687,7 @@ impl PreparedRtPipeline {
             })
             .collect();
         let call_refs: Vec<&Function> = self.callables.iter().collect();
-        compile_rt_uber_kernel_with_bounds(
+        let bin = compile_rt_uber_kernel_with_bounds(
             &RtPipelineDesc {
                 raygen: rg,
                 miss: &miss_refs,
@@ -3569,7 +3698,9 @@ impl PreparedRtPipeline {
             &CompilerOptions::default(),
             sbt_buffer_bytes,
         )
-        .map_err(|e| format!("RDNA4 RT uber compiler error: {e:?}"))
+        .map_err(|e| format!("RDNA4 RT uber compiler error: {e:?}"))?;
+        super::isa_cache::store(key, &bin, 0, 0, false);
+        Ok(bin)
     }
 
     /// Compile an uber-kernel for `raygen_idx` and `sbt` configuration.
@@ -3899,6 +4030,258 @@ pub(crate) fn build_msaa4x_resolve_compute_spv() -> Vec<u8> {
     );
     b.execution_mode(main, ExecutionMode::LocalSize, [8u32, 8, 1]);
 
+    b.module()
+        .assemble()
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()
+}
+
+/// Build compute SPIR-V that detiles `[src_x, src_y, width, height]` from a 4 bpp
+/// `SW_MODE_64KB_2D` `R32_UINT` sampled image `(0, 0)` into a linear u32 SSBO `(0, 1)`.
+pub(crate) fn build_detile_64kb_2d_spv() -> Vec<u8> {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::{Builder, Operand};
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, Dim, ExecutionMode, ExecutionModel,
+        FunctionControl, ImageFormat as SpvImageFormat, ImageOperands, MemoryModel,
+        SelectionControl, StorageClass,
+    };
+
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let bool_ty = b.type_bool();
+    let u32_ty = b.type_int(32, 0);
+    let i32_ty = b.type_int(32, 1);
+    let ivec2 = b.type_vector(i32_ty, 2);
+    let uvec3 = b.type_vector(u32_ty, 3);
+    let uvec4 = b.type_vector(u32_ty, 4);
+    let fn_void = b.type_function(void, vec![]);
+
+    let src_img_ty = b.type_image(u32_ty, Dim::Dim2D, 0, 0, 0, 1, SpvImageFormat::Unknown, None);
+    let ptr_src = b.type_pointer(None, StorageClass::UniformConstant, src_img_ty);
+    let src_var = b.variable(ptr_src, None, StorageClass::UniformConstant, None);
+    b.decorate(src_var, Decoration::DescriptorSet, vec![Operand::LiteralBit32(0)]);
+    b.decorate(src_var, Decoration::Binding, vec![Operand::LiteralBit32(0)]);
+
+    let rarr = b.type_runtime_array(u32_ty);
+    b.decorate(rarr, Decoration::ArrayStride, vec![Operand::LiteralBit32(4)]);
+    let ssbo_st = b.type_struct(vec![rarr]);
+    b.decorate(ssbo_st, Decoration::Block, vec![]);
+    b.member_decorate(ssbo_st, 0, Decoration::Offset, vec![Operand::LiteralBit32(0)]);
+    let ptr_ssbo = b.type_pointer(None, StorageClass::StorageBuffer, ssbo_st);
+    let ptr_ssbo_u32 = b.type_pointer(None, StorageClass::StorageBuffer, u32_ty);
+    let dst_var = b.variable(ptr_ssbo, None, StorageClass::StorageBuffer, None);
+    b.decorate(dst_var, Decoration::DescriptorSet, vec![Operand::LiteralBit32(0)]);
+    b.decorate(dst_var, Decoration::Binding, vec![Operand::LiteralBit32(1)]);
+
+    let push_st = b.type_struct(vec![i32_ty, i32_ty, i32_ty, i32_ty]);
+    b.decorate(push_st, Decoration::Block, vec![]);
+    for m in 0..4u32 {
+        b.member_decorate(push_st, m, Decoration::Offset, vec![Operand::LiteralBit32(m * 4)]);
+    }
+    let ptr_push_st = b.type_pointer(None, StorageClass::PushConstant, push_st);
+    let ptr_push_i32 = b.type_pointer(None, StorageClass::PushConstant, i32_ty);
+    let push_var = b.variable(ptr_push_st, None, StorageClass::PushConstant, None);
+
+    let ptr_in_uvec3 = b.type_pointer(None, StorageClass::Input, uvec3);
+    let gid_var = b.variable(ptr_in_uvec3, None, StorageClass::Input, None);
+    b.decorate(gid_var, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+
+    let c_u: Vec<_> = (0..4u32).map(|i| b.constant_bit32(u32_ty, i)).collect();
+    let c_i0 = b.constant_bit32(i32_ty, 0);
+
+    let main = b.begin_function(void, None, FunctionControl::NONE, fn_void).unwrap();
+    b.begin_block(None).unwrap();
+
+    let gid = b.load(uvec3, None, gid_var, None, vec![]).unwrap();
+    let gx_u = b.composite_extract(u32_ty, None, gid, vec![0]).unwrap();
+    let gy_u = b.composite_extract(u32_ty, None, gid, vec![1]).unwrap();
+    let gx = b.bitcast(i32_ty, None, gx_u).unwrap();
+    let gy = b.bitcast(i32_ty, None, gy_u).unwrap();
+
+    let px0_ptr = b.access_chain(ptr_push_i32, None, push_var, vec![c_u[0]]).unwrap();
+    let py0_ptr = b.access_chain(ptr_push_i32, None, push_var, vec![c_u[1]]).unwrap();
+    let pw_ptr = b.access_chain(ptr_push_i32, None, push_var, vec![c_u[2]]).unwrap();
+    let ph_ptr = b.access_chain(ptr_push_i32, None, push_var, vec![c_u[3]]).unwrap();
+    let w_i = b.load(i32_ty, None, pw_ptr, None, vec![]).unwrap();
+    let h_i = b.load(i32_ty, None, ph_ptr, None, vec![]).unwrap();
+    let w_u = b.bitcast(u32_ty, None, w_i).unwrap();
+    let h_u = b.bitcast(u32_ty, None, h_i).unwrap();
+
+    let in_x = b.u_less_than(bool_ty, None, gx_u, w_u).unwrap();
+    let in_y = b.u_less_than(bool_ty, None, gy_u, h_u).unwrap();
+    let in_bounds = b.logical_and(bool_ty, None, in_x, in_y).unwrap();
+
+    let then_blk = b.id();
+    let merge_blk = b.id();
+    b.selection_merge(merge_blk, SelectionControl::NONE).unwrap();
+    b.branch_conditional(in_bounds, then_blk, merge_blk, vec![]).unwrap();
+
+    b.begin_block(Some(then_blk)).unwrap();
+    let x0 = b.load(i32_ty, None, px0_ptr, None, vec![]).unwrap();
+    let y0 = b.load(i32_ty, None, py0_ptr, None, vec![]).unwrap();
+    let sx = b.i_add(i32_ty, None, x0, gx).unwrap();
+    let sy = b.i_add(i32_ty, None, y0, gy).unwrap();
+    let coord = b.composite_construct(ivec2, None, vec![sx, sy]).unwrap();
+    let src_img = b.load(src_img_ty, None, src_var, None, vec![]).unwrap();
+    let texel = b
+        .image_fetch(
+            uvec4,
+            None,
+            src_img,
+            coord,
+            Some(ImageOperands::LOD),
+            vec![Operand::IdRef(c_i0)],
+        )
+        .unwrap();
+    let px_bits = b.composite_extract(u32_ty, None, texel, vec![0]).unwrap();
+    let row_off = b.i_mul(i32_ty, None, gy, w_i).unwrap();
+    let elem_idx = b.i_add(i32_ty, None, row_off, gx).unwrap();
+    let elem_u = b.bitcast(u32_ty, None, elem_idx).unwrap();
+    let dst_ptr = b
+        .access_chain(ptr_ssbo_u32, None, dst_var, vec![c_u[0], elem_u])
+        .unwrap();
+    b.store(dst_ptr, px_bits, None, vec![]).unwrap();
+    b.branch(merge_blk).unwrap();
+
+    b.begin_block(Some(merge_blk)).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+
+    b.entry_point(
+        ExecutionModel::GLCompute,
+        main,
+        "main",
+        vec![src_var, dst_var, push_var, gid_var],
+    );
+    b.execution_mode(main, ExecutionMode::LocalSize, [8u32, 8, 1]);
+    b.module()
+        .assemble()
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()
+}
+
+/// Build compute SPIR-V that retiles `[dst_x, dst_y, width, height]` from a linear u32
+/// SSBO `(0, 0)` into a 4 bpp `SW_MODE_64KB_2D` `R32_UINT` storage image `(0, 1)`.
+pub(crate) fn build_retile_64kb_2d_spv() -> Vec<u8> {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::{Builder, Operand};
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, Dim, ExecutionMode, ExecutionModel,
+        FunctionControl, ImageFormat as SpvImageFormat, MemoryModel, SelectionControl,
+        StorageClass,
+    };
+
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let bool_ty = b.type_bool();
+    let u32_ty = b.type_int(32, 0);
+    let i32_ty = b.type_int(32, 1);
+    let ivec2 = b.type_vector(i32_ty, 2);
+    let uvec3 = b.type_vector(u32_ty, 3);
+    let uvec4 = b.type_vector(u32_ty, 4);
+    let fn_void = b.type_function(void, vec![]);
+
+    let rarr = b.type_runtime_array(u32_ty);
+    b.decorate(rarr, Decoration::ArrayStride, vec![Operand::LiteralBit32(4)]);
+    let ssbo_st = b.type_struct(vec![rarr]);
+    b.decorate(ssbo_st, Decoration::Block, vec![]);
+    b.member_decorate(ssbo_st, 0, Decoration::Offset, vec![Operand::LiteralBit32(0)]);
+    let ptr_ssbo = b.type_pointer(None, StorageClass::StorageBuffer, ssbo_st);
+    let ptr_ssbo_u32 = b.type_pointer(None, StorageClass::StorageBuffer, u32_ty);
+    let src_var = b.variable(ptr_ssbo, None, StorageClass::StorageBuffer, None);
+    b.decorate(src_var, Decoration::DescriptorSet, vec![Operand::LiteralBit32(0)]);
+    b.decorate(src_var, Decoration::Binding, vec![Operand::LiteralBit32(0)]);
+
+    let dst_img_ty = b.type_image(u32_ty, Dim::Dim2D, 0, 0, 0, 2, SpvImageFormat::R32ui, None);
+    let ptr_dst = b.type_pointer(None, StorageClass::UniformConstant, dst_img_ty);
+    let dst_var = b.variable(ptr_dst, None, StorageClass::UniformConstant, None);
+    b.decorate(dst_var, Decoration::DescriptorSet, vec![Operand::LiteralBit32(0)]);
+    b.decorate(dst_var, Decoration::Binding, vec![Operand::LiteralBit32(1)]);
+
+    let push_st = b.type_struct(vec![i32_ty, i32_ty, i32_ty, i32_ty]);
+    b.decorate(push_st, Decoration::Block, vec![]);
+    for m in 0..4u32 {
+        b.member_decorate(push_st, m, Decoration::Offset, vec![Operand::LiteralBit32(m * 4)]);
+    }
+    let ptr_push_st = b.type_pointer(None, StorageClass::PushConstant, push_st);
+    let ptr_push_i32 = b.type_pointer(None, StorageClass::PushConstant, i32_ty);
+    let push_var = b.variable(ptr_push_st, None, StorageClass::PushConstant, None);
+
+    let ptr_in_uvec3 = b.type_pointer(None, StorageClass::Input, uvec3);
+    let gid_var = b.variable(ptr_in_uvec3, None, StorageClass::Input, None);
+    b.decorate(gid_var, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+
+    let c_u: Vec<_> = (0..4u32).map(|i| b.constant_bit32(u32_ty, i)).collect();
+
+    let main = b.begin_function(void, None, FunctionControl::NONE, fn_void).unwrap();
+    b.begin_block(None).unwrap();
+
+    let gid = b.load(uvec3, None, gid_var, None, vec![]).unwrap();
+    let gx_u = b.composite_extract(u32_ty, None, gid, vec![0]).unwrap();
+    let gy_u = b.composite_extract(u32_ty, None, gid, vec![1]).unwrap();
+    let gx = b.bitcast(i32_ty, None, gx_u).unwrap();
+    let gy = b.bitcast(i32_ty, None, gy_u).unwrap();
+
+    let px0_ptr = b.access_chain(ptr_push_i32, None, push_var, vec![c_u[0]]).unwrap();
+    let py0_ptr = b.access_chain(ptr_push_i32, None, push_var, vec![c_u[1]]).unwrap();
+    let pw_ptr = b.access_chain(ptr_push_i32, None, push_var, vec![c_u[2]]).unwrap();
+    let ph_ptr = b.access_chain(ptr_push_i32, None, push_var, vec![c_u[3]]).unwrap();
+    let w_i = b.load(i32_ty, None, pw_ptr, None, vec![]).unwrap();
+    let h_i = b.load(i32_ty, None, ph_ptr, None, vec![]).unwrap();
+    let w_u = b.bitcast(u32_ty, None, w_i).unwrap();
+    let h_u = b.bitcast(u32_ty, None, h_i).unwrap();
+
+    let in_x = b.u_less_than(bool_ty, None, gx_u, w_u).unwrap();
+    let in_y = b.u_less_than(bool_ty, None, gy_u, h_u).unwrap();
+    let in_bounds = b.logical_and(bool_ty, None, in_x, in_y).unwrap();
+
+    let then_blk = b.id();
+    let merge_blk = b.id();
+    b.selection_merge(merge_blk, SelectionControl::NONE).unwrap();
+    b.branch_conditional(in_bounds, then_blk, merge_blk, vec![]).unwrap();
+
+    b.begin_block(Some(then_blk)).unwrap();
+    let x0 = b.load(i32_ty, None, px0_ptr, None, vec![]).unwrap();
+    let y0 = b.load(i32_ty, None, py0_ptr, None, vec![]).unwrap();
+    let dx = b.i_add(i32_ty, None, x0, gx).unwrap();
+    let dy = b.i_add(i32_ty, None, y0, gy).unwrap();
+    let coord = b.composite_construct(ivec2, None, vec![dx, dy]).unwrap();
+    let row_off = b.i_mul(i32_ty, None, gy, w_i).unwrap();
+    let elem_idx = b.i_add(i32_ty, None, row_off, gx).unwrap();
+    let elem_u = b.bitcast(u32_ty, None, elem_idx).unwrap();
+    let src_ptr = b
+        .access_chain(ptr_ssbo_u32, None, src_var, vec![c_u[0], elem_u])
+        .unwrap();
+    let px_bits = b.load(u32_ty, None, src_ptr, None, vec![]).unwrap();
+    let texel = b
+        .composite_construct(uvec4, None, vec![px_bits, c_u[0], c_u[0], c_u[0]])
+        .unwrap();
+    let dst_img = b.load(dst_img_ty, None, dst_var, None, vec![]).unwrap();
+    b.image_write(dst_img, coord, texel, None, vec![]).unwrap();
+    b.branch(merge_blk).unwrap();
+
+    b.begin_block(Some(merge_blk)).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+
+    b.entry_point(
+        ExecutionModel::GLCompute,
+        main,
+        "main",
+        vec![src_var, dst_var, push_var, gid_var],
+    );
+    b.execution_mode(main, ExecutionMode::LocalSize, [8u32, 8, 1]);
     b.module()
         .assemble()
         .into_iter()

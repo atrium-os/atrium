@@ -168,6 +168,7 @@ mod tests {
                 name: "V_INTERP_P2_F32",
                 vdst: O::R(0, component),
                 src: [O::PV(0), O::PV(1), O::PV(2)],
+                wait_exp: 7,
             });
         }
         for component in 0..4 {

@@ -491,11 +491,11 @@ impl<'a> E<'a> {
                     ("VDST", (self.code(*vdst) - 256) as u64),
                     ("ATTR", *attr as u64),
                     ("ATTR_CHAN", *chan as u64),
-                    ("WAIT_VA_VDST", 0),
+                    ("WAIT_VA_VDST", 15),
                     ("WAIT_VM_VSRC", 1),
                 ]);
             }
-            MI::Interp { name, vdst, src } => {
+            MI::Interp { name, vdst, src, wait_exp } => {
                 let regs: Vec<u16> = src.iter().flat_map(|x| self.regs(*x, 1)).collect();
                 self.wait_for(&regs);
                 self.flush_alu();
@@ -504,7 +504,7 @@ impl<'a> E<'a> {
                     ("SRC0", self.code(src[0]) as u64),
                     ("SRC1", self.code(src[1]) as u64),
                     ("SRC2", self.code(src[2]) as u64),
-                    ("WAIT_EXP", 0),
+                    ("WAIT_EXP", (*wait_exp).min(7) as u64),
                 ]);
             }
             MI::MovDpp { vdst, src, ctrl } => {
