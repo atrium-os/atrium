@@ -21,7 +21,7 @@ libc = "0.2"
 peregrinus-bridge = { path = "../peregrinus-bridge" }
 peregrinus-manifest = { path = "../peregrinus-manifest" }
 peregrinus-wire = { path = "../peregrinus-wire" }
-vaahana-x86-user = { path = "../../scratch/vaahana-pptk-wt/crates/vaahana-x86-user", default-features = false, optional = true }
+vaahana-x86-user = { git = "https://github.com/girivs82/vaahana.git", rev = "4eff604fb78a9a50453ff3ddc5f957687f2d563c", default-features = false, optional = true }
 
 [dev-dependencies]
 tempfile = "3"

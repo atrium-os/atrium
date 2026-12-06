@@ -891,6 +891,7 @@ checksum = "aa04c955db05429d464c74d495c1ee677e1866e783a4c3747f9c0cef7756cabf"
 [[package]]
 name = "vaahana-codegen-arm64"
 version = "0.1.0"
+source = "git+https://github.com/girivs82/vaahana.git?rev=4eff604fb78a9a50453ff3ddc5f957687f2d563c#4eff604fb78a9a50453ff3ddc5f957687f2d563c"
 dependencies = [
  "anyhow",
  "iced-x86",
@@ -901,6 +902,7 @@ dependencies = [
 [[package]]
 name = "vaahana-core"
 version = "0.1.0"
+source = "git+https://github.com/girivs82/vaahana.git?rev=4eff604fb78a9a50453ff3ddc5f957687f2d563c#4eff604fb78a9a50453ff3ddc5f957687f2d563c"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -908,10 +910,12 @@ dependencies = [
 [[package]]
 name = "vaahana-hvf"
 version = "0.1.0"
+source = "git+https://github.com/girivs82/vaahana.git?rev=4eff604fb78a9a50453ff3ddc5f957687f2d563c#4eff604fb78a9a50453ff3ddc5f957687f2d563c"
 
 [[package]]
 name = "vaahana-x86"
 version = "0.1.0"
+source = "git+https://github.com/girivs82/vaahana.git?rev=4eff604fb78a9a50453ff3ddc5f957687f2d563c#4eff604fb78a9a50453ff3ddc5f957687f2d563c"
 dependencies = [
  "anyhow",
  "tracing",
@@ -922,6 +926,7 @@ dependencies = [
 [[package]]
 name = "vaahana-x86-user"
 version = "0.1.0"
+source = "git+https://github.com/girivs82/vaahana.git?rev=4eff604fb78a9a50453ff3ddc5f957687f2d563c#4eff604fb78a9a50453ff3ddc5f957687f2d563c"
 dependencies = [
  "anyhow",
  "cc",
