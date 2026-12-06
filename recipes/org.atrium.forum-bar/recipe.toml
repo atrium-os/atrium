@@ -1,0 +1,44 @@
+# First-party Atrium Cargo recipe for Forum Bar (forum-bar/).
+#
+# Manifest:  forum-bar/atrium.toml (`org.atrium.forum-bar` 0.1.0)
+# Lockfile:  forum-bar/Cargo.lock at pinned commit
+# Toolchain: signed Atrium `rust` layer (scripts/layers/build-rust-layer.sh)
+#
+# When publishing to `atrium-os/catalog`, attach the pinned crate vendor
+# archive (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` /
+# `--vendor-archive` during local/CI builds.
+
+[package]
+id = "org.atrium.forum-bar"
+kind = "app"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "be9636138c03f344b94783eaf666ad8a8aee83dd"
+lock_sha256 = "ab67c0e81fbbf7b2489ecd6b84c2acabd4606e81f87e9c796813f7035cd3c9bb"
+subdir = "forum-bar"
+source_date_epoch = 1796589394
+
+[toolchain]
+layers = ["rust@1.100.0"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+manifest = "atrium.toml"
+bins = ["forum-bar"]
+profile = "release"
+target = "aarch64-unknown-freebsd"
+
+[output]
+strip = true
+
+[limits]
+timeout_secs = 1800
+max_output_bytes = 268435456
+max_ram_mb = 4096
+max_procs = 256
+pcpu = 400
+work_disk_mb = 4096

@@ -1,0 +1,44 @@
+# First-party Atrium Cargo recipe for Curia Settings (curia/).
+#
+# Manifest:  curia/atrium.toml (`org.atrium.curia` 0.1.0)
+# Lockfile:  curia/Cargo.lock at pinned commit
+# Toolchain: signed Atrium `rust` + `c-dev` layers (transitive `blake3` -> `cc`)
+#
+# When publishing to `atrium-os/catalog`, attach the pinned crate vendor
+# archive (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` /
+# `--vendor-archive` during local/CI builds.
+
+[package]
+id = "org.atrium.curia"
+kind = "app"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "be9636138c03f344b94783eaf666ad8a8aee83dd"
+lock_sha256 = "c9298a47a13e21393471c4ecb66c4ed4b0f55ec0fbaf9a5fa44bd8e26cfcc52c"
+subdir = "curia"
+source_date_epoch = 1796589394
+
+[toolchain]
+layers = ["rust@1.100.0", "c-dev@2026.11"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+manifest = "atrium.toml"
+bins = ["curia"]
+profile = "release"
+target = "aarch64-unknown-freebsd"
+
+[output]
+strip = true
+
+[limits]
+timeout_secs = 1800
+max_output_bytes = 268435456
+max_ram_mb = 4096
+max_procs = 256
+pcpu = 400
+work_disk_mb = 4096

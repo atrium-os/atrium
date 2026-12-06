@@ -1,0 +1,44 @@
+# First-party Atrium Cargo recipe for Vestibulum login screen (vestibulum/).
+#
+# Manifest:  vestibulum/atrium.toml (`org.atrium.vestibulum` 0.1.0)
+# Lockfile:  vestibulum/Cargo.lock at pinned commit
+# Toolchain: signed Atrium `rust` layer (scripts/layers/build-rust-layer.sh)
+#
+# When publishing to `atrium-os/catalog`, attach the pinned crate vendor
+# archive (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` /
+# `--vendor-archive` during local/CI builds.
+
+[package]
+id = "org.atrium.vestibulum"
+kind = "app"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "be9636138c03f344b94783eaf666ad8a8aee83dd"
+lock_sha256 = "65f94dbef8d27990cf94d96452d70eaad5124413b2a8a7a221b44541435a1fdb"
+subdir = "vestibulum"
+source_date_epoch = 1796589394
+
+[toolchain]
+layers = ["rust@1.100.0"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+manifest = "atrium.toml"
+bins = ["vestibulum"]
+profile = "release"
+target = "aarch64-unknown-freebsd"
+
+[output]
+strip = true
+
+[limits]
+timeout_secs = 1800
+max_output_bytes = 268435456
+max_ram_mb = 4096
+max_procs = 256
+pcpu = 400
+work_disk_mb = 4096

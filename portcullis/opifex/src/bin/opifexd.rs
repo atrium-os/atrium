@@ -17,17 +17,35 @@
 //! drivers and firmware go), `PRAECO_SOCKET` (/var/run/atrium/praecod.sock, for the notice about
 //! waiting updates; `none` turns it off), `OPIFEX_DAILY` (`0` turns off the
 //! daily round of §8: sync, background updates, one notice).
+//!
+//! Source-rebuild settings (`RebuildSourceApproved`, §10.5): `OPIFEX_FABRICA`
+//! (explicit `fabrica` binary path), `OPIFEX_FABRICA_JAILD_SOCKET` (explicit
+//! `jaild` Unix socket path), `OPIFEX_FABRICA_FETCH_CMD` (explicit fetcher
+//! binary), `OPIFEX_FABRICA_FETCH_DIR` (explicit fetcher fixture directory),
+//! `OPIFEX_FABRICA_TIMEOUT` (wall-clock seconds in `1..=7200`, default `1800`).
+//! Jail isolation (`--jail` via `sandbox = true`), `--enforce-license`, and
+//! provenance fetching (no local source/vendor overrides) cannot be disabled.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use opifex::daemon::Daemon;
+use opifex::daemon::{Daemon, SourceRebuildConfig};
 use opifex::proto::{Request, Response, MAX_LINE, SOCKET};
+
+const MAX_FABRICA_TIMEOUT_SECS: u64 = 7200;
+const MAX_JAILD_SOCKET_PATH_BYTES: usize = 104;
+const REBUILD_ENV_VARS: &[&str] = &[
+    "OPIFEX_FABRICA",
+    "OPIFEX_FABRICA_JAILD_SOCKET",
+    "OPIFEX_FABRICA_FETCH_CMD",
+    "OPIFEX_FABRICA_FETCH_DIR",
+    "OPIFEX_FABRICA_TIMEOUT",
+];
 
 #[cfg(not(target_os = "linux"))]
 fn peer_uid(s: &UnixStream) -> Option<u32> {
@@ -46,7 +64,113 @@ fn peer_uid(s: &UnixStream) -> Option<u32> {
 
 fn env(k: &str, d: &str) -> PathBuf { std::env::var_os(k).map(PathBuf::from).unwrap_or_else(|| d.into()) }
 
-fn serve(d: &Daemon, mut s: UnixStream) {
+fn parse_abs_path(key: &str, value: Option<String>) -> Result<Option<PathBuf>, String> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Err(format!("{key} must not be empty"));
+    }
+    if raw.starts_with('-') || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!("{key} contains disallowed characters"));
+    }
+    let path = PathBuf::from(&raw);
+    if !path.is_absolute() {
+        return Err(format!("{key} must be an absolute path"));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!("{key} must not contain '..'"));
+    }
+    Ok(Some(path))
+}
+
+fn parse_jaild_socket(key: &str, value: Option<String>) -> Result<Option<PathBuf>, String> {
+    let Some(path) = parse_abs_path(key, value)? else {
+        return Ok(None);
+    };
+    let raw = path.to_str().unwrap_or("");
+    if raw.len() > MAX_JAILD_SOCKET_PATH_BYTES {
+        return Err(format!(
+            "{key} exceeds {MAX_JAILD_SOCKET_PATH_BYTES}-byte Unix socket path limit"
+        ));
+    }
+    if !raw.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!(
+            "{key} must contain printable ASCII without whitespace"
+        ));
+    }
+    Ok(Some(path))
+}
+
+/// Parse production `SourceRebuildConfig` from environment variables.
+/// Fails closed on empty, malformed, or out-of-range values and pins
+/// security-critical fields (`use_jail`, `enforce_license`, local overrides).
+fn parse_rebuild_config(get: impl Fn(&str) -> Option<String>) -> Result<SourceRebuildConfig, String> {
+    let fabrica_bin = parse_abs_path("OPIFEX_FABRICA", get("OPIFEX_FABRICA"))?;
+    let jaild_socket = parse_jaild_socket(
+        "OPIFEX_FABRICA_JAILD_SOCKET",
+        get("OPIFEX_FABRICA_JAILD_SOCKET"),
+    )?;
+    let fetch_cmd = parse_abs_path("OPIFEX_FABRICA_FETCH_CMD", get("OPIFEX_FABRICA_FETCH_CMD"))?;
+    let fetch_dir = parse_abs_path("OPIFEX_FABRICA_FETCH_DIR", get("OPIFEX_FABRICA_FETCH_DIR"))?;
+    let timeout = match get("OPIFEX_FABRICA_TIMEOUT") {
+        None => SourceRebuildConfig::default().timeout,
+        Some(raw) => {
+            if raw.is_empty() {
+                return Err("OPIFEX_FABRICA_TIMEOUT must not be empty".into());
+            }
+            if !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!(
+                    "OPIFEX_FABRICA_TIMEOUT must be an integer in 1..={MAX_FABRICA_TIMEOUT_SECS} (got {raw:?})"
+                ));
+            }
+            let secs: u64 = raw.parse().map_err(|_| {
+                format!(
+                    "OPIFEX_FABRICA_TIMEOUT must be an integer in 1..={MAX_FABRICA_TIMEOUT_SECS} (got {raw:?})"
+                )
+            })?;
+            if !(1..=MAX_FABRICA_TIMEOUT_SECS).contains(&secs) {
+                return Err(format!(
+                    "OPIFEX_FABRICA_TIMEOUT must be within 1..={MAX_FABRICA_TIMEOUT_SECS}s (got {secs})"
+                ));
+            }
+            Duration::from_secs(secs)
+        }
+    };
+    // Hard invariants for root opifexd: always inherit Daemon::sandbox (true),
+    // always enforce permissive licensing, and never bypass provenance fetching
+    // via local source/vendor overrides.
+    Ok(SourceRebuildConfig {
+        fabrica_bin,
+        source_dir: None,
+        vendor_dir: None,
+        vendor_archive: None,
+        fetch_cmd,
+        fetch_dir,
+        use_jail: None,
+        jaild_socket,
+        enforce_license: true,
+        timeout,
+    })
+}
+
+fn dispatch(
+    d: &Daemon,
+    uid: u32,
+    req: Request,
+    file: Option<std::os::fd::OwnedFd>,
+    rebuild: &SourceRebuildConfig,
+) -> Response {
+    match (req, file) {
+        (req @ Request::PreviewLocal { .. }, Some(f)) => d.handle_with(uid, req, Some(f)),
+        (req, unused_file) => {
+            drop(unused_file);
+            d.handle_with_rebuild(uid, req, rebuild)
+        }
+    }
+}
+
+fn serve(d: &Daemon, rebuild: &SourceRebuildConfig, mut s: UnixStream) {
     let Some(uid) = peer_uid(&s) else { return };
     s.set_read_timeout(Some(Duration::from_secs(30))).ok();
     // A side-load preview carries the file itself (fdpass).
@@ -57,7 +181,7 @@ fn serve(d: &Daemon, mut s: UnixStream) {
     let answer = match serde_json::from_str::<Request>(line.trim()) {
         Ok(req) => {
             let what = format!("{req:?}");
-            let a = d.handle_with(uid, req, file);
+            let a = dispatch(d, uid, req, file, rebuild);
             eprintln!("opifexd: uid {uid}: {} -> {}", what.split([' ', '{']).next().unwrap_or(""),
                       match &a { Response::Error { message } => format!("error: {message}"), _ => "ok".into() });
             a
@@ -68,8 +192,6 @@ fn serve(d: &Daemon, mut s: UnixStream) {
     out.push('\n');
     let _ = s.write_all(out.as_bytes());
 }
-
-use std::io::Read;
 
 /// The daily round, at a time of day picked at random when opifexd starts so
 /// that machines don't all ask the catalog host at once; the first one comes
@@ -91,6 +213,16 @@ fn daily(d: &Daemon) {
 }
 
 fn main() {
+    for k in REBUILD_ENV_VARS {
+        if matches!(std::env::var(k), Err(std::env::VarError::NotUnicode(_))) {
+            eprintln!("opifexd: invalid UTF-8 in {k}");
+            std::process::exit(1);
+        }
+    }
+    let rebuild = Arc::new(parse_rebuild_config(|k| std::env::var(k).ok()).unwrap_or_else(|e| {
+        eprintln!("opifexd: {e}");
+        std::process::exit(1);
+    }));
     let sock = env("OPIFEX_SOCKET", SOCKET);
     let d = Arc::new(Daemon {
         root: env("OPIFEX_ROOT", "/var/lib/atrium"),
@@ -153,6 +285,205 @@ fn main() {
     eprintln!("opifexd: listening on {}", sock.display());
     for s in l.incoming().flatten() {
         let d = Arc::clone(&d);
-        std::thread::spawn(move || serve(&d, s));
+        let rebuild = Arc::clone(&rebuild);
+        std::thread::spawn(move || serve(&d, &rebuild, s));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader};
+
+    fn from_pairs(pairs: &[(&str, &str)]) -> Result<SourceRebuildConfig, String> {
+        let map: HashMap<&str, String> = pairs.iter().map(|(k, v)| (*k, (*v).to_string())).collect();
+        parse_rebuild_config(|k| map.get(k).cloned())
+    }
+
+    #[test]
+    fn parse_rebuild_config_defaults() {
+        let cfg = parse_rebuild_config(|_| None).unwrap();
+        assert_eq!(cfg.fabrica_bin, None);
+        assert_eq!(cfg.jaild_socket, None);
+        assert_eq!(cfg.fetch_cmd, None);
+        assert_eq!(cfg.fetch_dir, None);
+        assert_eq!(cfg.use_jail, None);
+        assert!(cfg.enforce_license);
+        assert_eq!(cfg.source_dir, None);
+        assert_eq!(cfg.vendor_dir, None);
+        assert_eq!(cfg.vendor_archive, None);
+        assert_eq!(cfg.timeout, Duration::from_secs(1800));
+    }
+
+    #[test]
+    fn parse_rebuild_config_valid_explicit_paths_and_timeout() {
+        let cfg = from_pairs(&[
+            ("OPIFEX_FABRICA", "/usr/local/bin/fabrica"),
+            ("OPIFEX_FABRICA_JAILD_SOCKET", "/atrium/sockets/jaild/jaild.sock"),
+            ("OPIFEX_FABRICA_FETCH_CMD", "/usr/local/bin/opifex-fetch"),
+            ("OPIFEX_FABRICA_FETCH_DIR", "/var/db/atrium/fetch-fixtures"),
+            ("OPIFEX_FABRICA_TIMEOUT", "600"),
+        ])
+        .unwrap();
+        assert_eq!(cfg.fabrica_bin, Some(PathBuf::from("/usr/local/bin/fabrica")));
+        assert_eq!(
+            cfg.jaild_socket,
+            Some(PathBuf::from("/atrium/sockets/jaild/jaild.sock"))
+        );
+        assert_eq!(cfg.fetch_cmd, Some(PathBuf::from("/usr/local/bin/opifex-fetch")));
+        assert_eq!(
+            cfg.fetch_dir,
+            Some(PathBuf::from("/var/db/atrium/fetch-fixtures"))
+        );
+        assert_eq!(cfg.timeout, Duration::from_secs(600));
+        // Security invariants remain locked regardless of env vars.
+        assert_eq!(cfg.use_jail, None);
+        assert!(cfg.enforce_license);
+        assert_eq!(cfg.source_dir, None);
+        assert_eq!(cfg.vendor_dir, None);
+        assert_eq!(cfg.vendor_archive, None);
+
+        // Inclusive timeout bounds: 1 and 7200 both succeed.
+        assert_eq!(
+            from_pairs(&[("OPIFEX_FABRICA_TIMEOUT", "1")]).unwrap().timeout,
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            from_pairs(&[("OPIFEX_FABRICA_TIMEOUT", "7200")]).unwrap().timeout,
+            Duration::from_secs(7200)
+        );
+    }
+
+    #[test]
+    fn parse_rebuild_config_rejects_invalid_timeouts() {
+        for bad in [
+            "",
+            "   ",
+            " 60 ",
+            "60\n",
+            "\t60",
+            "60\r\n",
+            "0",
+            "7201",
+            "999999999999999999999999",
+            "-1",
+            "+60",
+            "60s",
+            "abc",
+        ] {
+            let err = from_pairs(&[("OPIFEX_FABRICA_TIMEOUT", bad)]).unwrap_err();
+            assert!(
+                err.contains("OPIFEX_FABRICA_TIMEOUT"),
+                "expected OPIFEX_FABRICA_TIMEOUT error for {bad:?}, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_rebuild_config_rejects_empty_and_unsafe_paths() {
+        for key in [
+            "OPIFEX_FABRICA",
+            "OPIFEX_FABRICA_JAILD_SOCKET",
+            "OPIFEX_FABRICA_FETCH_CMD",
+            "OPIFEX_FABRICA_FETCH_DIR",
+        ] {
+            for bad in ["", "   ", "fabrica", "./fabrica", "/usr/local/../bin/x", "-x", "/tmp/a\nb"] {
+                let err = from_pairs(&[(key, bad)]).unwrap_err();
+                assert!(err.contains(key), "expected {key} error for {bad:?}, got {err}");
+            }
+        }
+        // Socket-specific length and ASCII graphic constraints.
+        let too_long = format!("/{}", "a".repeat(MAX_JAILD_SOCKET_PATH_BYTES));
+        assert!(from_pairs(&[("OPIFEX_FABRICA_JAILD_SOCKET", &too_long)]).is_err());
+        assert!(from_pairs(&[("OPIFEX_FABRICA_JAILD_SOCKET", "/tmp/bad socket.sock")]).is_err());
+        let max_ok = format!("/{}", "a".repeat(MAX_JAILD_SOCKET_PATH_BYTES - 1));
+        assert!(from_pairs(&[("OPIFEX_FABRICA_JAILD_SOCKET", &max_ok)]).is_ok());
+    }
+
+    #[test]
+    fn serve_dispatches_rebuild_config_and_preview_local() {
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        let base = std::env::temp_dir().join(format!("opifexd-wire-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let make_daemon = |sheet_uid: Option<u32>| Daemon {
+            root: base.join("root"),
+            state: base.join("state"),
+            root_toml: base.join("root.toml"),
+            check_bin: base.join("no-check"),
+            sandbox: true,
+            worker_uid: 65041,
+            sheet_uid,
+            trust: portcullis_trust::Trust::new(base.join("pubs"), true),
+            require_content: true,
+            fetch_cmd: vec![],
+            fetch_any_cmd: vec![],
+            catalog_url: "https://example.org/".into(),
+            fonts: base.join("fonts"),
+            system: base.join("sys"),
+            sysroot: base.join("sysroot"),
+            app_registry: base.join("app-registry"),
+            praeco: None,
+            lock: Mutex::new(()),
+        };
+
+        // 1. Verify serve() forwards custom SourceRebuildConfig into handle_with_rebuild:
+        // a deliberately invalid zero timeout hits Daemon's timeout guard before catalog lookup.
+        let d = make_daemon(Some(me));
+        let cfg = SourceRebuildConfig {
+            timeout: Duration::ZERO,
+            ..SourceRebuildConfig::default()
+        };
+        let (client, server) = UnixStream::pair().unwrap();
+        let req = Request::RebuildSourceApproved {
+            id: "org.atrium.hello".into(),
+            manifest_sha256: "ab".repeat(32),
+            for_uid: me,
+        };
+        let h = std::thread::spawn(move || serve(&d, &cfg, server));
+        let mut wire = serde_json::to_vec(&req).unwrap();
+        wire.push(b'\n');
+        (&client).write_all(&wire).unwrap();
+        let mut resp_line = String::new();
+        BufReader::new(client).read_line(&mut resp_line).unwrap();
+        h.join().unwrap();
+        let resp: Response = serde_json::from_str(resp_line.trim()).unwrap();
+        assert!(
+            matches!(resp, Response::Error { ref message } if message.contains("timeout must be within 1..=7200s")),
+            "expected rebuild timeout validation via custom SourceRebuildConfig, got {resp:?}"
+        );
+
+        // 2. Verify PreviewLocal with an fdpass descriptor still routes through handle_with.
+        let d2 = make_daemon(None);
+        let cfg2 = SourceRebuildConfig::default();
+        let (client2, server2) = UnixStream::pair().unwrap();
+        let h2 = std::thread::spawn(move || serve(&d2, &cfg2, server2));
+        let dummy = base.join("dummy.insula");
+        std::fs::write(&dummy, b"not-an-archive").unwrap();
+        let f = std::fs::File::open(&dummy).unwrap();
+        let mut line2 = serde_json::to_vec(&Request::PreviewLocal { for_uid: me }).unwrap();
+        line2.push(b'\n');
+        opifex::fdpass::write_line(&client2, &line2, Some(f.as_raw_fd())).unwrap();
+        let mut resp_line2 = String::new();
+        BufReader::new(client2).read_line(&mut resp_line2).unwrap();
+        h2.join().unwrap();
+        let resp2: Response = serde_json::from_str(resp_line2.trim()).unwrap();
+        match resp2 {
+            Response::Error { message } => {
+                assert_ne!(
+                    message, "a preview comes with the file itself",
+                    "PreviewLocal fd was dropped instead of routed to handle_with"
+                );
+                if me != 0 {
+                    assert_eq!(message, "only the install sheet previews a file");
+                }
+            }
+            other => panic!("expected error for dummy PreviewLocal, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1,0 +1,45 @@
+# First-party Atrium Cargo recipe for Atrium Player (atrium-player/).
+#
+# Manifest:  atrium-player/atrium.toml (`org.atrium.player` 0.1.0; supervisor
+#            `bin/atrium-player` + Capsicum decode worker `bin/atrium-player-decode`)
+# Lockfile:  atrium-player/Cargo.lock at pinned commit
+# Toolchain: signed Atrium `rust` + `c-dev` layers (`decode/build.rs` compiles C shims)
+#
+# When publishing to `atrium-os/catalog`, attach the pinned crate vendor
+# archive (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` /
+# `--vendor-archive` during local/CI builds.
+
+[package]
+id = "org.atrium.player"
+kind = "app"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "be9636138c03f344b94783eaf666ad8a8aee83dd"
+lock_sha256 = "0f8206db1926d6cb0499016751f985db00842e32d97acd09d92663b0fb2f7d40"
+subdir = "atrium-player"
+source_date_epoch = 1796589394
+
+[toolchain]
+layers = ["rust@1.100.0", "c-dev@2026.11"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+manifest = "atrium.toml"
+bins = ["atrium-player", "atrium-player-decode"]
+profile = "release"
+target = "aarch64-unknown-freebsd"
+
+[output]
+strip = true
+
+[limits]
+timeout_secs = 1800
+max_output_bytes = 268435456
+max_ram_mb = 4096
+max_procs = 256
+pcpu = 400
+work_disk_mb = 4096

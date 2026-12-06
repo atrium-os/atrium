@@ -102,7 +102,9 @@ fn decide(asker: u32, id: &str, show: impl FnOnce(Sheet) -> Result<Outcome, Stri
         }
         Ok(Outcome::RebuildFromSource) => {
             let r = Request::RebuildSourceApproved { id: id.into(), manifest_sha256, for_uid: asker };
-            match opifexd(&r, Duration::from_secs(1800)) {
+            // Strictly layered: client install() 2000s > Describe (10s) + SHEET_FOR (110s) +
+            // opifex-sheetd 1860s (1980s), and 1860s > opifexd 1800s default so diagnostics surface.
+            match opifexd(&r, REBUILD_OP_TIMEOUT) {
                 Ok(Response::Done { .. }) => Answer::Installed,
                 Ok(Response::Error { message }) => Answer::Failed { why: message },
                 Ok(other) => Answer::Failed { why: format!("opifexd: {other:?}") },
@@ -178,6 +180,9 @@ const ACTIVATION: &str = "/atrium/sockets/fresco-activation/fresco-activation.so
 const SHEET_FOR: Duration = Duration::from_secs(110);
 /// After a Not now, the same asker waits this long before asking again.
 const QUIET_AFTER_DECLINE: Duration = Duration::from_secs(30);
+/// Read timeout waiting on `opifexd` for `Request::RebuildSourceApproved`
+/// (exceeds `opifexd`'s 1800s default ceiling while `Describe` 10s + `SHEET_FOR` 110s + 1860s = 1980s < `INSTALL_TIMEOUT` 2000s).
+const REBUILD_OP_TIMEOUT: Duration = Duration::from_secs(1860);
 
 /// Spend `token`, a press on Install, as `PROMPT`: frescod counts it only
 /// if the guard (the rows) was seen whole, uncovered and still before it.
@@ -740,5 +745,22 @@ mod tests {
         for id in ["", "../etc", "a b.c", "noddot"] {
             assert_eq!(decide(1001, id, |_| panic!("no sheet")), Answer::Failed { why: "not an app id".into() });
         }
+    }
+
+    #[test]
+    fn rebuild_timeout_is_strictly_layered() {
+        let daemon_default = opifex::daemon::SourceRebuildConfig::default().timeout;
+        assert_eq!(REBUILD_OP_TIMEOUT, Duration::from_secs(1860));
+        assert_eq!(opifex_sheet::INSTALL_TIMEOUT, Duration::from_secs(2000));
+        assert!(
+            REBUILD_OP_TIMEOUT > daemon_default,
+            "sheetd timeout ({REBUILD_OP_TIMEOUT:?}) must exceed opifexd default ({daemon_default:?})"
+        );
+        let worst_case_sheet_wait = Duration::from_secs(10) + SHEET_FOR + REBUILD_OP_TIMEOUT;
+        assert!(
+            worst_case_sheet_wait < opifex_sheet::INSTALL_TIMEOUT,
+            "Describe + SHEET_FOR + REBUILD_OP_TIMEOUT ({worst_case_sheet_wait:?}) must fit below INSTALL_TIMEOUT ({:?})",
+            opifex_sheet::INSTALL_TIMEOUT
+        );
     }
 }

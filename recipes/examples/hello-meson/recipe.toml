@@ -1,0 +1,57 @@
+# Reference C/Meson Fabrica recipe demonstrating:
+#   - [build] kind = "meson" (Ninja backend, `--wrap-mode=nodownload`,
+#     prefix-mapped reproducible compilation via `c-dev` toolchain layer)
+#   - [build.configure] strictly typed project-defined options (all built-in
+#     compiler/linker/wrap/native-file/install-layout overrides are rejected
+#     fail-closed)
+#   - [output] libs private shared library audit (`lib/libhellomeson.so`,
+#     resolved via `$ORIGIN/../lib`; base system libraries are forbidden)
+#   - Out-of-tree manifest overlay (`atrium.toml`, passed via `--manifest-dir`)
+#   - Permissive SPDX licensing (`MIT`)
+#
+# `url` and `commit` are RFC 2606 reference placeholders for standalone recipe
+# authoring; `lock_sha256` pins the exact SHA-256 of the bundled
+# `src/meson.build` so this recipe can be built and repro-checked locally:
+#
+#   fabrica repro-check recipes/examples/hello-meson/recipe.toml \
+#     --source-dir recipes/examples/hello-meson/src \
+#     --manifest-dir recipes/examples/hello-meson \
+#     --enforce-license
+
+[package]
+id = "org.example.hello-meson"
+kind = "app"
+version = "0.1.0"
+license = "MIT"
+
+[source]
+url = "https://example.org/hello-meson.git"
+commit = "be9636138c03f344b94783eaf666ad8a8aee83dd"
+lock_sha256 = "20b213c0b384df1f51e535f5cf51a91b7ed65796c5ba5396c7026020dcfce456"
+source_date_epoch = 1796589394
+
+[toolchain]
+layers = ["c-dev@2026.11"]
+arch = "aarch64"
+
+[build]
+kind = "meson"
+manifest = "atrium.toml"
+bins = ["hello-meson"]
+profile = "release"
+
+[build.configure]
+enable_banner = "true"
+greeting_tag = "atrium"
+
+[output]
+strip = true
+libs = ["libhellomeson.so"]
+
+[limits]
+timeout_secs = 600
+max_output_bytes = 67108864
+max_ram_mb = 1024
+max_procs = 128
+pcpu = 400
+work_disk_mb = 1024

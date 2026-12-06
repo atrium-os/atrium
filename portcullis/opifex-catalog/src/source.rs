@@ -40,10 +40,14 @@ fn default_build_kind() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SourceProvenance {
-    /// `https://` Git repository URL.
+    /// `https://` Git repository URL (or source tarball URL when `archive_sha256` is set).
     pub url: String,
     /// Full 40-character lowercase hex Git commit hash.
     pub commit: String,
+    /// Optional 64-character lowercase hex SHA-256 of the source tarball at `url`
+    /// (enables Phase 1 source fetch via jailed `opifex-fetch` without host `git`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub archive_sha256: String,
     /// 64-character lowercase hex SHA-256 of the lockfile at `commit`.
     pub lock_sha256: String,
     /// Ordered list (`1..=8`) of `<name>@<version>` toolchain layer references.
@@ -83,6 +87,9 @@ impl SourceProvenance {
         validate_https_url("url", &self.url)?;
         if !is_lower_hex(&self.commit, 40) {
             return Err("source.commit: must be exact 40 lowercase hex characters".into());
+        }
+        if !self.archive_sha256.is_empty() && !is_lower_hex(&self.archive_sha256, 64) {
+            return Err("source.archive_sha256: must be exact 64 lowercase hex characters".into());
         }
         if !is_lower_hex(&self.lock_sha256, 64) {
             return Err("source.lock_sha256: must be exact 64 lowercase hex characters".into());

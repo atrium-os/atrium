@@ -1094,6 +1094,7 @@ fn sample_provenance(commit_hex_pair: &str) -> oc::source::SourceProvenance {
     oc::source::SourceProvenance {
         url: "https://github.com/atrium-os/atrium.git".into(),
         commit: commit_hex_pair.repeat(20),
+        archive_sha256: String::new(),
         lock_sha256: "ab".repeat(32),
         toolchains: vec!["rust@1.91.0".into()],
         build_kind: "cargo".into(),

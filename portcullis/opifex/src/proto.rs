@@ -334,6 +334,7 @@ mod tests {
         opifex_catalog::source::SourceProvenance {
             url: url.into(),
             commit: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678".into(),
+            archive_sha256: String::new(),
             lock_sha256: "ab".repeat(32),
             toolchains: vec!["rust@1.91.0".into()],
             build_kind: build_kind.into(),

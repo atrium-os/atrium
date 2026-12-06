@@ -1,0 +1,44 @@
+# First-party Atrium Cargo recipe for Folium PDF sanitizer (atrium-pdf/).
+#
+# Manifest:  atrium-pdf/atrium.toml (`org.atrium.folium.sanitizer` 1)
+# Lockfile:  atrium-pdf/Cargo.lock at pinned commit
+# Toolchain: signed Atrium `rust` layer (scripts/layers/build-rust-layer.sh)
+#
+# When publishing to `atrium-os/catalog`, attach the pinned crate vendor
+# archive (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` /
+# `--vendor-archive` during local/CI builds.
+
+[package]
+id = "org.atrium.folium.sanitizer"
+kind = "app"
+version = "1"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "be9636138c03f344b94783eaf666ad8a8aee83dd"
+lock_sha256 = "b6d5442882ae4f779db438237ce79df4c16fd0b33be77c2c0f24e75b06b6b012"
+subdir = "atrium-pdf"
+source_date_epoch = 1796589394
+
+[toolchain]
+layers = ["rust@1.100.0"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+manifest = "atrium.toml"
+bins = ["atrium-pdf"]
+profile = "release"
+target = "aarch64-unknown-freebsd"
+
+[output]
+strip = true
+
+[limits]
+timeout_secs = 1800
+max_output_bytes = 134217728
+max_ram_mb = 2048
+max_procs = 256
+pcpu = 400
+work_disk_mb = 2048

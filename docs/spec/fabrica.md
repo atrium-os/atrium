@@ -4,11 +4,14 @@
 > verifies and installs it."*
 
 **Status:** M1 + M2 + M3 built & verified 2026-12-06 (§8), including interactive
-`opifex-sheet` + `opifexd` *Rebuild from source*, live non-dry-run FreeBSD `jaild` M2 gate
-(`scripts/vm-fabrica-m2-check.sh` 36/36), and first-party starter `recipes/` catalog. Full
-Atrium-kernel `jail-sysfil` + signed production `rust` toolchain-layer rehearsal on an
-Atrium devroot and splitting community third-party recipes into `atrium-os/fabrica-recipes`
-remain.
+`opifex-sheetd` -> `opifexd` (`Request::RebuildSourceApproved`) -> `opifex-fetch` ->
+`fabrica rebuild-release --jail` -> `atrium-jaild serve` E2E gate
+(`scripts/vm-fabrica-sheet-check.sh` 28/28), live non-dry-run FreeBSD `jaild` M2 gate
+(`scripts/vm-fabrica-m2-check.sh` 36/36), and 14-recipe `recipes/` catalog + host CI gate
+(`scripts/fabrica-recipes-check.sh` 85/85). Full Atrium-kernel `jail-sysfil` + signed
+production `rust` toolchain-layer rehearsal on an Atrium devroot, re-running the sheet
+gate against real `frescod` once upstream `atrium-gpu-app` compiles again, and splitting
+community third-party recipes into `atrium-os/fabrica-recipes` remain.
 **Scope:** Atrium's unified Rust source-build and catalog-rebuild orchestrator
 (`portcullis/fabrica`, CLI binary `fabrica`), the signed `Release.source` provenance schema
 (`opifex_catalog::source::SourceProvenance`), the declarative `recipe.toml` format, the
@@ -116,8 +119,9 @@ Every field of `opifex_catalog::source::SourceProvenance` is validated by
 
 | Field | Rust type | Presence / Default | Invariants (fail-closed) |
 |---|---|---|---|
-| `url` | `String` | Required | Plain `https://` git repository URL; `<= 512` bytes (`MAX_URL_LEN`); ASCII graphic characters only (`0x21..=0x7e`, no whitespace or control characters); valid non-empty host (and optional non-zero port); no `@` (no userinfo/credentials in authority); no `\` or `#` fragment; no empty `//` segments; no `.` or `..` path segments (raw or percent-encoded); no malformed percent-encoding or percent-encoded control chars/slashes. |
+| `url` | `String` | Required | Plain `https://` git repository or pinned source-tarball URL; `<= 512` bytes (`MAX_URL_LEN`); ASCII graphic characters only (`0x21..=0x7e`, no whitespace or control characters); valid non-empty host (and optional non-zero port); no `@` (no userinfo/credentials in authority); no `\` or `#` fragment; no empty `//` segments; no `.` or `..` path segments (raw or percent-encoded); no malformed percent-encoding or percent-encoded control chars/slashes. |
 | `commit` | `String` | Required | Exact 40 lowercase hexadecimal characters (`[0-9a-f]{40}`). |
+| `archive_sha256` | `String` | Optional (`""` omitted) | Exact 64 lowercase hexadecimal characters (`[0-9a-f]{64}`). When non-empty, pins the source tarball served at `url` so Phase 1 (`fabrica rebuild-release`) fetches and verifies the source archive through jailed `opifex-fetch` / Nuntius without requiring host `git`; omitted from `canonical_toml()` when empty so existing provenance digests remain byte-identical. |
 | `lock_sha256` | `String` | Required | Exact 64 lowercase hexadecimal characters (`[0-9a-f]{64}`): SHA-256 of `Cargo.lock` (or the backend's lockfile) at `commit`. |
 | `toolchains` | `Vec<String>` | Required | `1..=8` entries (`MAX_TOOLCHAINS`), no duplicate references and no duplicate layer `<name>` (each layer mounts uniquely at `/atrium/toolchains/<name>`). Each entry is `<name>@<version>`, `<= 128` bytes total (`MAX_TOOLCHAIN_LEN`), matching `portcullis_toml::layer::parse_ref` (`name`: 1..=32 lowercase ASCII letters, digits, dashes starting with `[a-z]`; `version`: 1..=32 ASCII alphanumerics, `.`, `-`, `+` starting with `[A-Za-z0-9]`). |
 | `build_kind` | `String` | Optional, default `"cargo"` | Allowlisted `"cargo"` \| `"cmake"` \| `"meson"`. |
@@ -568,8 +572,8 @@ capabilities, worker entries, or metadata) to inherit a publisher signature.
 |---|---|
 | `opifex catalog add <cat> <pkg-dir> --arch <a> --archive <file> --url <https://...> [--source <provenance.toml>]` | Append a signed release to `<cat>`. When `--source` is supplied (at most once), reads it via `read_regular_nofollow` (`<= 8 KiB`), validates via `SourceProvenance::parse`, and records `Release.source` via `release_entry_with_source` (preserving `release_entry` when omitted). |
 | `opifex source <id> (--source-dir <dir> \| --fetch-cmd <bin> \| --fetch-dir <dir>) --out <dir> [--state <dir>] [--arch <a>] [--version <ver>] [--vendor-dir <dir> \| --vendor-archive <tar>] [--dev-tag <tag>] [--enforce-license] [--keep-work] [--jail [--jaild-socket <path>]] [--fabrica <path>] [--install [--root <dir>] [--sysroot <dir>] [--dev-key <pem>]]` | Look up `<id>` in the local synced catalog (`<state>/catalog.toml` or `<state>/catalog/catalog.toml`; `--state` defaults to `OPIFEX_STATE` or `/var/db/atrium/opifex`; `--arch` defaults to host arch). Refuses symlinked/oversized (`> 32 MiB`) `catalog.toml`, yanked/revoked releases, `dev.` ids, releases lacking `source` (`"source not published"`), missing source input, `--vendor-dir` + `--vendor-archive`, and `--jaild-socket` without `--jail`. Validates `--fabrica`, `--fetch-cmd`, `--fetch-dir`, `--jaild-socket` (`<= 104` bytes, real Unix socket), `--root`, `--sysroot`, and `--dev-key` (`mode & 0o027 == 0`) strictly without `$PATH` lookup (rejecting symlinks, world-writable/setuid binaries, sticky immediate parents, and non-root/group-writable ancestors when `euid == 0`). Serializes `Release` (`<= 512 KiB`) into a `/dev/urandom`-named `0700` temp dir (`0600` `O_EXCL \| O_NOFOLLOW`, RAII-cleaned) and delegates via `Command::arg` to `fabrica rebuild-release`. With `--install`: inspects `--out/atrium.toml` (`read_regular_nofollow`) and optional `.sig`; `VerifiedMatch` installs through publisher-verified staging (`catalog_key: Some`, `allow_unsigned: false`, `require_content: true`) preserving publisher identity; `Diverged` (`dev.<tag>.<id>`) refuses any pre-existing `.sig`, never installs under publisher identity, leaves the unsigned `dev.` bundle in `--out` unless `--dev-key` is supplied, and with `--dev-key` blocks reuse of any catalog/root/platform/publisher key and restricted/system capabilities before dev-signing and committing solely under `<root>/apps/dev.<tag>.<id>`. |
-| `opifex describe <id>` / `opifex-sheet` | `opifex::proto::Described.source_summary` is populated by `opifexd`'s `Daemon::describe` from validated `Release.source` (`"Source: <host>/<path>@<short-12> (<build_kind>)"`, bounded `<= 96` printable ASCII bytes) or `None`. Both `opifex describe` and `opifex-sheet` sanitize on read (stripping ANSI CSI/OSC, control, and non-ASCII/bidi chars) and render the quiet provenance line (`Tone::Quiet` / `text_secondary`) or `"Source: not published"` when absent. When `adding.is_none() && !app.local && !runtime_only() && app.kind == "app" && sanitized source_summary.is_some()`, `opifex-sheet` renders the 3-row layout (`ROWS_WITH_REBUILD`: `[Install, RebuildFromSource, NotNow]`; exact 2-row `[Install, NotNow]` preserved otherwise, including for `kind = "font"`): strictly `<= 1` `accent_fill` CTA (`Install` only), secondary `Rebuild from source` row with `phosphor::HAMMER`, default focus on `NotNow`, requiring a counted Fresco `PROMPT` press token (`Do::Spend { token }`) over the full 3-row `window_guard` and respecting multi-page runtime consent. `opifex-sheetd` forwards `Outcome::RebuildFromSource` to `opifexd` as `Request::RebuildSourceApproved` (never executing `fabrica` in `_opifexsheet`), fails closed on catalog/local sheets, and `opifex-sheet::install()` uses a 1920 s read timeout to accommodate 1800 s source rebuilds. |
-| `opifexd` `Request::RebuildSourceApproved { id, manifest_sha256, for_uid }` | Wire op `"rebuild_source_approved"` (1800 s client timeout in `proto::ask`). Accepted strictly from `uid == 0` or `Some(uid) == self.sheet_uid`. Runs in three lock-safe phases so concurrent read-only `opifexd` queries never stall during long builds: (1) under `self.lock`, runs `preflight_source_rebuild` (validating non-`dev.` app id, 64-lowercase-hex `manifest_sha256` bound to `shared_runtime::app_approval(&r.manifest, &plan, old.as_ref())`, non-revoked `"app"` release with validated `r.source`, `same_publisher`, and catalog manifest + signature) and serializes `release.toml` (`<= 512 KiB`); (2) unlocked, validates `fabrica` and `opifex-fetch` without `$PATH` lookup (rejecting symlinks, non-regular/non-exec, world-writable, setuid/setgid, sticky immediate parents, and non-root/group-writable binaries or ancestors when `euid == 0`; defaulting `opifex-fetch` to `/usr/local/bin/opifex-fetch`), verifies private `0700` `state/rebuild/` (`ensure_private_rebuild_base`), writes `release.toml` via `0600 O_EXCL \| O_NOFOLLOW` in a `/dev/urandom`-named `0700` dir + fresh `0700` `out/` with RAII cleanup, and spawns `fabrica rebuild-release` via `Command::arg` + `env_clear()` + `setpgid(0, 0)` with non-blocking `poll(2)` bounded 64 KiB stdout/stderr drain and hard timeout (`1s..=7200s`, default `1800s`, killing `-pgid` and dropping pipes so detached grandchildren cannot stall exit); (3) re-acquires `self.lock`, re-runs `preflight_source_rebuild` against the initial release (failing closed on concurrent catalog change), and commits through shared `commit_verified_catalog_app` ONLY on exact `VerifiedMatch` (matching `[app].id`, exact manifest bytes, valid catalog-key signature, and `content.index` matching `[bundle].content`), refusing `Diverged` (`dev.*`) or tampered outputs without touching installed apps. |
+| `opifex describe <id>` / `opifex-sheet` | `opifex::proto::Described.source_summary` is populated by `opifexd`'s `Daemon::describe` from validated `Release.source` (`"Source: <host>/<path>@<short-12> (<build_kind>)"`, bounded `<= 96` printable ASCII bytes) or `None`. Both `opifex describe` and `opifex-sheet` sanitize on read (stripping ANSI CSI/OSC, control, and non-ASCII/bidi chars) and render the quiet provenance line (`Tone::Quiet` / `text_secondary`) or `"Source: not published"` when absent. When `adding.is_none() && !app.local && !runtime_only() && app.kind == "app" && sanitized source_summary.is_some()`, `opifex-sheet` renders the 3-row layout (`ROWS_WITH_REBUILD`: `[Install, RebuildFromSource, NotNow]`; exact 2-row `[Install, NotNow]` preserved otherwise, including for `kind = "font"`): strictly `<= 1` `accent_fill` CTA (`Install` only), secondary `Rebuild from source` row with `phosphor::HAMMER`, default focus on `NotNow`, requiring a counted Fresco `PROMPT` press token (`Do::Spend { token }`) over the full 3-row `window_guard` and respecting multi-page runtime consent. `opifex-sheetd` forwards `Outcome::RebuildFromSource` to `opifexd` as `Request::RebuildSourceApproved` (never executing `fabrica` in `_opifexsheet`), fails closed on catalog/local sheets, and layers read timeouts strictly (`opifex-sheet::INSTALL_TIMEOUT = 2000 s` > `Describe 10 s + SHEET_FOR 110 s + opifex-sheetd REBUILD_OP_TIMEOUT 1860 s = 1980 s` > `opifexd` default `1800 s`) so `opifexd` timeout diagnostics propagate cleanly. |
+| `opifexd` `Request::RebuildSourceApproved { id, manifest_sha256, for_uid }` | Wire op `"rebuild_source_approved"` (1800 s client timeout in `proto::ask`). Accepted strictly from `uid == 0` or `Some(uid) == self.sheet_uid`. Production `opifexd` parses `SourceRebuildConfig` fail-closed at startup from `OPIFEX_FABRICA` (explicit absolute `fabrica` path), `OPIFEX_FABRICA_JAILD_SOCKET` (explicit absolute `<= 104`-byte printable-ASCII socket path), `OPIFEX_FABRICA_FETCH_CMD` (explicit absolute `opifex-fetch` path), `OPIFEX_FABRICA_FETCH_DIR` (explicit absolute offline mirror dir), and `OPIFEX_FABRICA_TIMEOUT` (`1..=7200` s, default `1800` s), while hard-pinning `use_jail: None` (always inheriting `Daemon::sandbox = true`), `enforce_license: true`, and `source_dir = vendor_dir = vendor_archive = None` (disallowing local source/vendor overrides or unjailed/unlicensed builds). Runs in three lock-safe phases so concurrent read-only `opifexd` queries never stall during long builds: (1) under `self.lock`, runs `preflight_source_rebuild` (validating non-`dev.` app id, 64-lowercase-hex `manifest_sha256` bound to `shared_runtime::app_approval(&r.manifest, &plan, old.as_ref())`, non-revoked `"app"` release with validated `r.source`, `same_publisher`, and catalog manifest + signature) and serializes `release.toml` (`<= 512 KiB`); (2) unlocked, validates `fabrica` and `opifex-fetch` without `$PATH` lookup (rejecting symlinks, non-regular/non-exec, world-writable, setuid/setgid, sticky immediate parents, and non-root/group-writable binaries or ancestors when `euid == 0`; defaulting `opifex-fetch` to `/usr/local/bin/opifex-fetch`), verifies private `0700` `state/rebuild/` (`ensure_private_rebuild_base`), writes `release.toml` via `0600 O_EXCL \| O_NOFOLLOW` in a `/dev/urandom`-named `0700` dir + fresh `0700` `out/` with RAII cleanup, and spawns `fabrica rebuild-release` via `Command::arg` + `env_clear()` + `setpgid(0, 0)` with non-blocking `poll(2)` bounded 64 KiB stdout/stderr drain and hard timeout (`1s..=7200s`, default `1800s`, killing `-pgid` and dropping pipes so detached grandchildren cannot stall exit); (3) re-acquires `self.lock`, re-runs `preflight_source_rebuild` against the initial release (failing closed on concurrent catalog change), and commits through shared `commit_verified_catalog_app` ONLY on exact `VerifiedMatch` (matching `[app].id`, exact manifest bytes, valid catalog-key signature, and `content.index` matching `[bundle].content`), refusing `Diverged` (`dev.*`) or tampered outputs without touching installed apps. |
 
 ---
 
@@ -774,7 +778,7 @@ proc-macros, build servers, and third-party catalog entries may all be malicious
     `view::{size_for,rows_for,guard_for,hit_for}` (preserving the 2-row contract otherwise),
     secondary button styling with `phosphor::HAMMER` (keeping strictly `<= 1` `accent_fill`
     CTA on `Install`), default focus on `NotNow`, mandatory Fresco `PROMPT` press token
-    (`Do::Spend { token }` over full 3-row `window_guard`), 1920 s `opifex-sheet::install()`
+    (`Do::Spend { token }` over full 3-row `window_guard`), 2000 s `opifex-sheet::INSTALL_TIMEOUT`
     read timeout, and `opifex-sheetd` forwarding to `opifexd`'s
     `Request::RebuildSourceApproved { id, manifest_sha256, for_uid }`
     (`SourceRebuildConfig`, `Daemon::handle_with_rebuild` / `handle_with_backends` /
@@ -784,8 +788,18 @@ proc-macros, build servers, and third-party catalog entries may all be malicious
     `0700` `state/rebuild` checks, hardened no-`$PATH` `fabrica`/`opifex-fetch` resolution
     with `0600 O_EXCL | O_NOFOLLOW` temp `release.toml` + RAII cleanup + `O_NONBLOCK`
     `poll(2)` 64 KiB bounded stdio drain + pgroup timeout, and `VerifiedMatch`-only commit
-    refusing `Diverged` outputs). Zero changes to `opifex-sheet/Cargo.toml` or
-    `opifex-sheet/Cargo.lock`.
+    refusing `Diverged` outputs). `portcullis/opifex/src/bin/opifexd.rs` wires
+    `OPIFEX_FABRICA`, `OPIFEX_FABRICA_JAILD_SOCKET`, `OPIFEX_FABRICA_FETCH_CMD`,
+    `OPIFEX_FABRICA_FETCH_DIR`, and `OPIFEX_FABRICA_TIMEOUT` (`1..=7200`, default `1800`)
+    fail-closed while locking `use_jail: None` (`sandbox = true`), `enforce_license: true`,
+    and `source_dir = vendor_dir = vendor_archive = None`; `opifex-sheetd` layers
+    `REBUILD_OP_TIMEOUT = 1860 s` strictly between `opifexd` (`1800 s`) and
+    `opifex-sheet::INSTALL_TIMEOUT` (`2000 s` > `10 s + 110 s + 1860 s`). Optional `archive_sha256` (64 lowercase hex when
+    set, omitted from `canonical_toml()` when empty) on
+    `opifex_catalog::source::SourceProvenance` and `Recipe::{to_source_provenance,from_release}`
+    lets `opifexd` -> `fabrica rebuild-release` fetch verified source tarballs via jailed
+    `opifex-fetch` / Nuntius without requiring host `git`. Zero changes to
+    `opifex-sheet/Cargo.toml` or `opifex-sheet/Cargo.lock`.
 - **M2D — Live non-dry-run FreeBSD `jaild` M2 verification gate (`scripts/vm-fabrica-m2-check.sh`):**
   - Passed **`fabrica-m2: 36 ok, 0 failed`** on live FreeBSD 15.2-STABLE (`amd64`, Vaahana)
     with zero modifications to `etc/jaild.policy.toml`, `etc/atrium.devfs.rules`, `jaild`,
@@ -828,8 +842,49 @@ proc-macros, build servers, and third-party catalog entries may all be malicious
       `SIGKILL` (status `137` collected via `pdwait(2)`), 2 s wall-clock timeout triggering
       `jaild` `Reap(Kill)`, `0:0:0:0` final `jls -dN` / `mount` / `rctl` /
       `/var/db/atrium/fabrica` teardown, and clean Vaahana VM shutdown.
-- **M3 — Typed CMake & Meson backends, private `lib/`, `components.index`, and starter
-  `recipes/` catalog (`portcullis/fabrica/`, `recipes/`):**
+- **M2E — Live FreeBSD interactive sheet -> `opifexd` -> `fabrica --jail` -> `jaild` E2E gate
+  (`scripts/vm-fabrica-sheet-check.sh`, `opifex-sheet/examples/fresco_sheet_harness.rs`):**
+  - Passed **`fabrica-sheet: 28 ok, 0 failed`** on live FreeBSD 15.2-STABLE (`amd64`, Vaahana)
+    driving the real production `opifex-sheetd` (`_opifexsheet` `65042`), `opifexd` (root,
+    wired with `OPIFEX_FABRICA_*`), `opifex-fetch --dir`, `fabrica rebuild-release --jail`,
+    and live non-dry-run `atrium-jaild serve` (`_fabrica` `65058`, `devfs_ruleset = 22`,
+    `rctl`, signed `c-dev@1` layer):
+    - *Display/activation wire note:* `frescod` currently does not compile on `main` due to
+      an unrelated upstream Vulkan change in `atrium-gpu-app` (`missing field
+      'descriptor_arrays'`); the gate therefore drives `opifex-sheetd` over the exact
+      `fresco-protocol` (`CLASS_DISPLAY`) and `fresco-protocol::activation` (`op::CONSUME` /
+      `purpose::PROMPT`, kernel peer UID + `presenter_uid == 65042`, single-use tokens minted
+      strictly inside active `window_guard`) wire protocol using the test-only
+      `opifex-sheet/examples/fresco_sheet_harness.rs` (zero edits to `opifex-sheet/Cargo.toml`
+      or `opifex-sheet/Cargo.lock`).
+    - *Direct `opifexd` negative controls (3 checks):* unprivileged `alice` (`1011`) denied
+      (`"install sheet"`), stale `manifest_sha256` denied (`"catalog changed"`), and
+      `org.atrium.fabricanosrc` without provenance denied (`"source not published"`).
+    - *Interactive 3-row `VerifiedMatch` (`org.atrium.fabricasheet`, `alice` `1011`, 8 checks):*
+      3 rows logged (`install`, `rebuild`, `notnow`), `"Rebuild from source"` and `"Source:"`
+      rendered, `window_guard` covers all 3 rows, uncounted click (`CLICK RX RY 0`) rejected
+      by `opifex-sheetd` (`"didn't count"` redraw, zero `opifexd` call, not installed),
+      counted click (`CLICK RX RY 1`) spends real `PROMPT` token (`presenter_uid=65042`),
+      `opifexd` logs `uid 65042: RebuildSourceApproved -> ok` after live `atrium-jaild` build
+      (`rctl`, `ruleset 22`, `pdfork`, `RemoveJail`), `opifex-sheetd` replies `Installed`,
+      installed `/var/lib/atrium/apps/org.atrium.fabricasheet/bin/fabricasheet` executes
+      `fabricasheet-verified file=/src/main.c`, `installed.toml` records `installed_by = 1011`,
+      and `atrium.toml.sig` matches publisher sig byte-for-byte.
+    - *Interactive 3-row Trojaned `Diverged` (`org.atrium.fabricadiv`, `bob` `1012`, 4 checks):*
+      published binary compiled from `"trojan-binary"` against honest pinned mirror tarball
+      `"honest-source"`; counted click triggers live jailed rebuild -> `Diverged` -> `opifexd`
+      logs `uid 65042: RebuildSourceApproved -> error: ... source rebuild diverged` and fails
+      closed; `opifex-sheetd` replies `Failed` (`diverged`); neither `org.atrium.fabricadiv`
+      nor `dev.local.org.atrium.fabricadiv` exists under `/var/lib/atrium/apps`.
+    - *Interactive 2-row no-provenance sheet (`org.atrium.fabricanosrc`, `alice`, 2 checks):*
+      strictly 2 rows logged (no `rebuild=`), `"Rebuild from source"` absent (`"Source: not
+      published"` rendered), counted `Not now` returns `Declined`, nothing installed.
+    - *Zero-leak teardown (1 check + clean VM exit):* `0:0:0:0:0` (`0` `system-fabrica-*`
+      jails, `0` `nullfs` mounts, `0` `rctl` rules, `0` `/var/db/atrium/fabrica/*` dirs, `0`
+      `/var/db/atrium/opifex/rebuild/job-*` dirs) and clean Vaahana shutdown (`pgrep -a
+      vaahana` empty).
+- **M3 — Typed CMake & Meson backends, private `lib/`, `components.index`, and 14-recipe
+  `recipes/` catalog (`portcullis/fabrica/`, `recipes/`, `scripts/fabrica-recipes-check.sh`):**
   - Implemented `"cmake"` (`-G Ninja`, `-DFETCHCONTENT_FULLY_DISCONNECTED=ON`,
     `-DFETCHCONTENT_UPDATES_DISCONNECTED=ON`, `-DCMAKE_SKIP_BUILD_RPATH=ON`, `$ORIGIN/../lib`
     for private libs, `cmake --install`) and `"meson"` (`--wrap-mode=nodownload`,
@@ -843,37 +898,49 @@ proc-macros, build servers, and third-party catalog entries may all be malicious
     prevent Phase 2->3 intermediate-symlink host-file exfiltration, and deterministic
     `components.index` (`atrium-components-v1`) packed via `opifex::app::pack_with_components`
     and verified by `opifex::inventory::verified(...)` for Cargo, CMake, and Meson.
-  - Seeded the first-party starter catalog under `recipes/` ready for v1 `recipe.toml` schema
-    freeze: `recipes/README.md`, real first-party Atrium Cargo recipes
-    `recipes/org.atrium.workspaces/recipe.toml` and
-    `recipes/org.atrium.prelum-status/recipe.toml` (referencing `atrium-workspaces/` and
-    `prelum-status/` with verified `Cargo.lock` SHA-256 digests and `atrium.toml` manifests),
-    and self-contained C/CMake reference recipe
-    `recipes/examples/hello-cmake/{recipe.toml,atrium.toml,src/{CMakeLists.txt,helper.c,main.c}}`
-    demonstrating `[build] kind = "cmake"`, `[build.configure]`, `[output] libs =
-    ["libhellohelper.so"]`, and live two-directory `fabrica repro-check` + `fabrica build`
-    (`hello-cmake[atrium]:/src/main.c:42`). Every checked-in recipe passes
-    `fabrica check --enforce-license`, `fabrica jail-plan`, and `fabrica provenance
-    --enforce-license`.
+  - Expanded `recipes/` to **14 recipes** ready for v1 `recipe.toml` schema freeze
+    (`recipes/README.md`): **12 first-party `org.atrium.*` Cargo recipes** (`curia`,
+    `folium.sanitizer`, `forum-bar`, `forum-dock`, `forum-overview`, `forum-shelf`,
+    `forum-wm`, `player`, `prelum-status`, `scrinium`, `vestibulum`, `workspaces` — each
+    pinned to its checked-in `<subdir>/Cargo.lock` SHA-256 and `<subdir>/atrium.toml`) plus
+    **2 self-contained runnable reference examples**: `recipes/examples/hello-cmake`
+    (`libhellohelper.so`, `hello-cmake[atrium]:/src/main.c:42`) and
+    `recipes/examples/hello-meson` (`libhellomeson.so`, `hello-meson[atrium]:/src/main.c:42`).
+  - Host CI gate `scripts/fabrica-recipes-check.sh` passed **`fabrica-recipes: 85 ok, 0
+    failed`**: validates all 14 recipes (`fabrica check --enforce-license`, `fabrica
+    jail-plan` verifying `vnet = new` and `devfs_ruleset = 22`), verifies all 12 first-party
+    recipes against `Cargo.lock` SHA-256 + `atrium.toml` + `Cargo.toml` license + `fabrica
+    provenance`, runs live two-directory `repro-check` + `build` + execution on both
+    `hello-cmake` and `hello-meson`, and exercises the full two-build `fabrica` -> `opifex
+    sign --expect` -> `opifex archive` -> `publish.sh` pipeline over ephemeral HTTPS
+    (including tampered `EXPECT_LIST` and missing `.source.toml` negative controls + catalog
+    sync verification).
 - **Verification:**
-  - Host suites: **226 passed, 0 failed, 2 pre-existing ignored** (Vulkan host fixture)
+  - Host suites: **233 passed, 0 failed, 2 pre-existing ignored** (Vulkan host fixture)
     across `fabrica` (16 unit + 23 integration, incl. two-directory CMake & Meson
-    `repro-check`, real `opifex-fetch --dir`, hardened `git`, and mock-`jaild` lifecycle),
-    `jaild-policy` (14 unit + 4 `deploy_merge`), `opifex-catalog` (34 unit), `opifex` (49
-    lib + 1 bin + 10 `source_rebuild` + 35 `daemon` + 16 other integration), and
-    `opifex-sheet` (20 lib + 4 `opifex-sheetd`); 0 warnings under `RUSTFLAGS="-D warnings"`;
+    `repro-check`, real `opifex-fetch --dir`, hardened `git`, `archive_sha256` round-trip,
+    and mock-`jaild` lifecycle), `jaild-policy` (14 unit + 4 `deploy_merge`), `opifex-catalog`
+    (35 unit, incl. optional `archive_sha256`), `opifex` (49 lib + 1 `opifex` bin + 5
+    `opifexd` bin + 10 `source_rebuild` + 35 `daemon` + 16 other integration), and
+    `opifex-sheet` (20 lib + 5 `opifex-sheetd`); 0 warnings under `RUSTFLAGS="-D warnings"`;
     `python3 scripts/licence-audit.py portcullis` and `opifex-sheet` clean (0 failing, 0 new
-    external crates); `publish.sh` POSIX syntax + E2E HTTPS/provenance/`EXPECT_LIST` fixture
-    green; FreeBSD guest gates `scripts/vm-fabrica-check.sh` and live non-dry-run `jaild`
-    gate `scripts/vm-fabrica-m2-check.sh` (**36 ok, 0 failed**).
+    external crates); host CI recipe + publish pipeline gate `scripts/fabrica-recipes-check.sh`
+    (**85 ok, 0 failed**); FreeBSD guest gates `scripts/vm-fabrica-check.sh`, live
+    non-dry-run `jaild` gate `scripts/vm-fabrica-m2-check.sh` (**36 ok, 0 failed**), and live
+    interactive sheet E2E gate `scripts/vm-fabrica-sheet-check.sh` (**28 ok, 0 failed**).
 
 ### 8.2 Remaining work
 
 - Rehearse full Atrium-kernel `jail-sysfil` (`security.jail.param.sysfil.mode` enforcing the
   `develop` class) + signed production `rust` toolchain-layer E2E rebuild on a full Atrium
-  devroot guest (the live FreeBSD 15.2-STABLE M2 gate exercised a real signed `c-dev@1`
-  layer and `jaild`'s graceful `sysfil_on_this_kernel` fallback without weakening
+  devroot guest (the live FreeBSD 15.2-STABLE gates exercised a real signed `c-dev@1` layer
+  and `jaild`'s graceful `sysfil_on_this_kernel` fallback without weakening
   `etc/jaild.policy.toml`).
+- Re-run the interactive `opifex-sheetd` E2E flow against real `frescod` once the unrelated
+  upstream Vulkan breakage in `atrium-gpu-app` (`missing field 'descriptor_arrays'`) is
+  resolved (until then, `scripts/vm-fabrica-sheet-check.sh` exercises the exact real
+  `fresco-protocol` + `activation::op::CONSUME` wire protocol via
+  `opifex-sheet/examples/fresco_sheet_harness.rs`).
 - Freeze the v1 `recipe.toml` schema and split third-party community recipes into
   `atrium-os/fabrica-recipes` once third-party submissions begin (keeping
   `portcullis/fabrica` and first-party `recipes/org.atrium.*` recipes in `atrium-os/atrium`).

@@ -272,6 +272,7 @@ impl Recipe {
         let prov = opifex_catalog::SourceProvenance {
             url: self.source.url.clone(),
             commit: commit.clone(),
+            archive_sha256: self.source.archive_sha256.clone().unwrap_or_default(),
             lock_sha256: self.source.lock_sha256.clone(),
             toolchains: self.toolchain.layers.clone(),
             build_kind: self.build.kind.clone(),
@@ -392,7 +393,7 @@ impl Recipe {
             source: SourceSection {
                 url: prov.url.clone(),
                 commit: Some(prov.commit.clone()),
-                archive_sha256: None,
+                archive_sha256: (!prov.archive_sha256.is_empty()).then(|| prov.archive_sha256.clone()),
                 lock_sha256: prov.lock_sha256.clone(),
                 subdir: (!prov.subdir.is_empty()).then(|| prov.subdir.clone()),
                 vendor_url: (!prov.vendor_url.is_empty()).then(|| prov.vendor_url.clone()),
@@ -1544,6 +1545,29 @@ profile = "release"
         let synth = Recipe::from_release(&rel).unwrap();
         assert_eq!(synth.build.bins, vec!["hello", "hello-parse"]);
         assert_eq!(synth.source.lock_sha256, prov.lock_sha256);
+        assert_eq!(synth.source.archive_sha256, None);
+
+        // Optional archive_sha256 round-trips through Recipe -> SourceProvenance -> Release -> Recipe.
+        let mut with_arch = r.clone();
+        let arch_hex = "f".repeat(64);
+        with_arch.source.archive_sha256 = Some(arch_hex.clone());
+        let prov_arch = with_arch.to_source_provenance().unwrap();
+        assert_eq!(prov_arch.archive_sha256, arch_hex);
+        let parsed_arch =
+            opifex_catalog::SourceProvenance::parse(&prov_arch.canonical_toml().unwrap()).unwrap();
+        assert_eq!(parsed_arch.archive_sha256, arch_hex);
+        let mut arch_rel = rel.clone();
+        arch_rel.source = Some(prov_arch);
+        let synth_arch = Recipe::from_release(&arch_rel).unwrap();
+        assert_eq!(synth_arch.source.archive_sha256.as_deref(), Some(arch_hex.as_str()));
+        assert_eq!(synth_arch.source.commit.as_deref(), Some(prov.commit.as_str()));
+
+        // Malformed archive_sha256 on Release fails closed in Recipe::from_release.
+        let mut bad_arch_rel = arch_rel.clone();
+        bad_arch_rel.source.as_mut().unwrap().archive_sha256 = "NOTHEX".into();
+        assert!(Recipe::from_release(&bad_arch_rel)
+            .unwrap_err()
+            .contains("archive_sha256"));
 
         // Missing source fails closed with "source not published".
         let mut no_src = rel.clone();

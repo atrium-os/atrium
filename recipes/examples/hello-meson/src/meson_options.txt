@@ -1,0 +1,2 @@
+option('greeting_tag', type: 'string', value: 'atrium', description: 'Greeting tag compiled into hello-meson')
+option('enable_banner', type: 'boolean', value: true, description: 'Emit greeting banner')

@@ -902,6 +902,7 @@ fn sample_source() -> SourceProvenance {
     SourceProvenance {
         url: "https://github.com/atrium-os/atrium.git".into(),
         commit: "a1".repeat(20),
+        archive_sha256: String::new(),
         lock_sha256: "b2".repeat(32),
         toolchains: vec!["rust@1.91.0".into(), "c-dev@2026.11".into()],
         build_kind: "cargo".into(),
@@ -950,6 +951,7 @@ fn source_provenance_valid_canonical_digest_and_defaults() {
     );
     let parsed_min = SourceProvenance::parse(&minimal_toml).unwrap();
     assert_eq!(parsed_min.build_kind, "cargo");
+    assert!(parsed_min.archive_sha256.is_empty());
     assert!(parsed_min.subdir.is_empty());
     assert!(parsed_min.vendor_url.is_empty());
     assert!(parsed_min.vendor_sha256.is_empty());
@@ -957,7 +959,7 @@ fn source_provenance_valid_canonical_digest_and_defaults() {
 
     // Explicit default values produce the exact same canonical TOML and digest.
     let explicit_default_toml = format!(
-        "{minimal_toml}build_kind = \"cargo\"\nsubdir = \"\"\nvendor_url = \"\"\nvendor_sha256 = \"\"\nsource_date_epoch = 0\n"
+        "{minimal_toml}archive_sha256 = \"\"\nbuild_kind = \"cargo\"\nsubdir = \"\"\nvendor_url = \"\"\nvendor_sha256 = \"\"\nsource_date_epoch = 0\n"
     );
     let parsed_explicit = SourceProvenance::parse(&explicit_default_toml).unwrap();
     assert_eq!(parsed_min, parsed_explicit);
@@ -970,6 +972,7 @@ fn source_provenance_valid_canonical_digest_and_defaults() {
         parsed_explicit.digest_hex().unwrap()
     );
     let canon_min = parsed_min.canonical_toml().unwrap();
+    assert!(!canon_min.contains("archive_sha256"));
     assert!(!canon_min.contains("subdir"));
     assert!(!canon_min.contains("vendor_url"));
     assert!(!canon_min.contains("vendor_sha256"));
@@ -1410,4 +1413,53 @@ fn source_provenance_fails_closed_in_entry_parse_log_append_and_client_update() 
     assert_ne!(tampered_local, local_text);
     fs::write(&local_path, tampered_local).unwrap();
     assert!(c.local().unwrap_err().contains("https://"));
+}
+
+#[test]
+fn source_provenance_optional_archive_sha256_roundtrip_and_refusals() {
+    let mut base = sample_source();
+    assert!(base.archive_sha256.is_empty());
+    let canon_without = base.canonical_toml().unwrap();
+    assert!(!canon_without.contains("archive_sha256"));
+
+    // Valid 64 lowercase hex round-trips cleanly and alters canonical TOML + digest.
+    let mut with_arch = base.clone();
+    with_arch.archive_sha256 = "d4".repeat(32);
+    with_arch.validate().unwrap();
+    let canon_with = with_arch.canonical_toml().unwrap();
+    assert!(canon_with.contains(&format!("archive_sha256 = \"{}\"", "d4".repeat(32))));
+    assert_eq!(SourceProvenance::parse(&canon_with).unwrap(), with_arch);
+    assert_ne!(with_arch.digest_hex().unwrap(), base.digest_hex().unwrap());
+
+    // Malformed, uppercase, short, long, and non-hex archive_sha256 values fail closed.
+    for bad in [
+        "D4".repeat(32),
+        "d4".repeat(31),
+        format!("{}a", "d4".repeat(32)),
+        format!("{}g", "d".repeat(63)),
+        "not-hex".to_string(),
+        format!("sha256:{}", "d4".repeat(32)),
+    ] {
+        base.archive_sha256 = bad.clone();
+        let err = base.validate().unwrap_err();
+        assert!(
+            err.contains("source.archive_sha256"),
+            "expected archive_sha256 error for {bad:?}, got {err}"
+        );
+        let raw_toml = format!(
+            "url = \"https://github.com/atrium-os/atrium.git\"\n\
+             commit = \"{}\"\n\
+             archive_sha256 = \"{bad}\"\n\
+             lock_sha256 = \"{}\"\n\
+             toolchains = [\"rust@1.91.0\"]\n",
+            "12".repeat(20),
+            "34".repeat(32),
+        );
+        assert!(
+            SourceProvenance::parse(&raw_toml)
+                .unwrap_err()
+                .contains("source.archive_sha256"),
+            "expected parse refusal for archive_sha256={bad:?}"
+        );
+    }
 }

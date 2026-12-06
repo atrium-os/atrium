@@ -14,16 +14,47 @@ layers, bounded resource limits, and permissive SPDX license expression
 | Path | Ownership & purpose |
 |---|---|
 | `recipes/org.atrium.<name>/` | **First-party Atrium recipes** (`org.atrium.*` apps and session components). These stay in `atrium-os/atrium` alongside `portcullis/fabrica`. |
-| `recipes/examples/<name>/` | **Reference templates** demonstrating v1 schema features (e.g. C/CMake `[build.configure]`, private `[output].libs`, out-of-tree `atrium.toml` manifest overlay). |
+| `recipes/examples/<name>/` | **Reference templates** demonstrating v1 schema features (C/CMake and C/Meson `[build.configure]`, private `[output].libs`, out-of-tree `atrium.toml` manifest overlay). |
 | `atrium-os/fabrica-recipes` *(future)* | **Community third-party recipes** will split into a dedicated repository once the v1 `recipe.toml` schema freezes and third-party submissions begin, while `portcullis/fabrica` and `recipes/org.atrium.*` remain here. |
 
-## Starter catalog
+## Catalog (14 recipes: 12 first-party + 2 runnable examples)
 
 | Recipe | Package ID | Kind | Backend | Toolchain layers | Notes |
 |---|---|---|---|---|---|
-| [`org.atrium.workspaces/recipe.toml`](org.atrium.workspaces/recipe.toml) | `org.atrium.workspaces` | `app` | `cargo` | `rust@1.100.0` | Real Atrium Workspaces app (`atrium-workspaces/`, pinned `Cargo.lock` SHA-256 and `atrium-workspaces/atrium.toml`). |
-| [`org.atrium.prelum-status/recipe.toml`](org.atrium.prelum-status/recipe.toml) | `org.atrium.prelum-status` | `app` | `cargo` | `rust@1.100.0` | Real Atrium Printing status component (`prelum-status/`, pinned `Cargo.lock` SHA-256 and `prelum-status/atrium.toml`). |
+| [`org.atrium.curia/recipe.toml`](org.atrium.curia/recipe.toml) | `org.atrium.curia` | `app` | `cargo` | `rust@1.100.0`, `c-dev@2026.11` | Curia Settings app (`curia/`, pinned `Cargo.lock` SHA-256 and `curia/atrium.toml`). |
+| [`org.atrium.folium.sanitizer/recipe.toml`](org.atrium.folium.sanitizer/recipe.toml) | `org.atrium.folium.sanitizer` | `app` | `cargo` | `rust@1.100.0` | Folium PDF sanitizer role (`atrium-pdf/`, version `1`, `bin/atrium-pdf`). |
+| [`org.atrium.forum-bar/recipe.toml`](org.atrium.forum-bar/recipe.toml) | `org.atrium.forum-bar` | `app` | `cargo` | `rust@1.100.0` | Forum top status bar (`forum-bar/`). |
+| [`org.atrium.forum-dock/recipe.toml`](org.atrium.forum-dock/recipe.toml) | `org.atrium.forum-dock` | `app` | `cargo` | `rust@1.100.0` | Forum dock launcher (`forum-dock/`). |
+| [`org.atrium.forum-overview/recipe.toml`](org.atrium.forum-overview/recipe.toml) | `org.atrium.forum-overview` | `app` | `cargo` | `rust@1.100.0` | Forum window overview switcher (`forum-overview/`). |
+| [`org.atrium.forum-shelf/recipe.toml`](org.atrium.forum-shelf/recipe.toml) | `org.atrium.forum-shelf` | `app` | `cargo` | `rust@1.100.0` | Forum notification toast shelf (`forum-shelf/`). |
+| [`org.atrium.forum-wm/recipe.toml`](org.atrium.forum-wm/recipe.toml) | `org.atrium.forum-wm` | `app` | `cargo` | `rust@1.100.0` | Forum session window manager (`forum-wm/`). |
+| [`org.atrium.player/recipe.toml`](org.atrium.player/recipe.toml) | `org.atrium.player` | `app` | `cargo` | `rust@1.100.0`, `c-dev@2026.11` | Atrium Player (`atrium-player/`, supervisor `bin/atrium-player` + Capsicum worker `bin/atrium-player-decode`). |
+| [`org.atrium.prelum-status/recipe.toml`](org.atrium.prelum-status/recipe.toml) | `org.atrium.prelum-status` | `app` | `cargo` | `rust@1.100.0` | Atrium Printing status component (`prelum-status/`). |
+| [`org.atrium.scrinium/recipe.toml`](org.atrium.scrinium/recipe.toml) | `org.atrium.scrinium` | `app` | `cargo` | `rust@1.100.0`, `c-dev@2026.11` | Scrinium file manager (`scrinium/`). |
+| [`org.atrium.vestibulum/recipe.toml`](org.atrium.vestibulum/recipe.toml) | `org.atrium.vestibulum` | `app` | `cargo` | `rust@1.100.0` | Vestibulum login screen (`vestibulum/`). |
+| [`org.atrium.workspaces/recipe.toml`](org.atrium.workspaces/recipe.toml) | `org.atrium.workspaces` | `app` | `cargo` | `rust@1.100.0` | Atrium Workspaces app (`atrium-workspaces/`). |
 | [`examples/hello-cmake/recipe.toml`](examples/hello-cmake/recipe.toml) | `org.example.hello-cmake` | `app` | `cmake` | `c-dev@2026.11` | Self-contained C/CMake reference with `[build.configure]`, private `[output].libs = ["libhellohelper.so"]`, `atrium.toml` overlay, and runnable `src/` fixture. |
+| [`examples/hello-meson/recipe.toml`](examples/hello-meson/recipe.toml) | `org.example.hello-meson` | `app` | `meson` | `c-dev@2026.11` | Self-contained C/Meson reference with `[build.configure]`, private `[output].libs = ["libhellomeson.so"]` (`$ORIGIN/../lib`), `atrium.toml` overlay, and runnable `src/` fixture. |
+
+## Host CI / pipeline validator
+
+Run the full recipe catalog and release-pipeline gate on any host with Cargo,
+CMake, Meson, Ninja, OpenSSL, curl, and Python 3.12+:
+
+```sh
+sh scripts/fabrica-recipes-check.sh
+```
+
+`scripts/fabrica-recipes-check.sh` validates every `recipes/**/recipe.toml`
+(`fabrica check --enforce-license`, `fabrica jail-plan`), verifies all 12
+first-party recipes against their checked-in `<subdir>/Cargo.lock` SHA-256 and
+`<subdir>/atrium.toml` (`id`, `version`, `[app].entry` + `[[workers]].entry`)
+plus `fabrica provenance`, runs live two-directory `fabrica repro-check` +
+`fabrica build` execution checks on both `hello-cmake` and `hello-meson`, and
+exercises the end-to-end two-build `fabrica` -> `opifex sign --expect` ->
+`opifex archive` -> `portcullis/opifex/catalog-repo/publish.sh` (`check` +
+tamper/missing-source negative controls + `publish` + catalog verification)
+pipeline against an ephemeral local HTTPS server.
 
 ## Commands
 
@@ -34,8 +65,9 @@ with `cargo run --manifest-path portcullis/Cargo.toml -p fabrica -- <subcommand>
 
 ```sh
 fabrica check recipes/org.atrium.workspaces/recipe.toml --enforce-license
-fabrica check recipes/org.atrium.prelum-status/recipe.toml --enforce-license
+fabrica check recipes/org.atrium.player/recipe.toml --enforce-license
 fabrica check recipes/examples/hello-cmake/recipe.toml --enforce-license
+fabrica check recipes/examples/hello-meson/recipe.toml --enforce-license
 ```
 
 ### 2. Inspect the FreeBSD `jaild` build-jail plan
@@ -47,17 +79,24 @@ renders the air-gapped `jail.conf` (`vnet = new`, `devfs_ruleset = 22`,
 ```sh
 fabrica jail-plan recipes/org.atrium.workspaces/recipe.toml
 fabrica jail-plan recipes/examples/hello-cmake/recipe.toml
+fabrica jail-plan recipes/examples/hello-meson/recipe.toml
 ```
 
 ### 3. Build an unsigned `.insula` bundle tree (`fabrica build`)
 
-Build the self-contained C/CMake reference example locally (`HostIsolated`):
+Build the self-contained C/CMake or C/Meson reference examples locally (`HostIsolated`):
 
 ```sh
 fabrica build recipes/examples/hello-cmake/recipe.toml \
   --source-dir recipes/examples/hello-cmake/src \
   --manifest-dir recipes/examples/hello-cmake \
   --out /tmp/hello-cmake-bundle \
+  --enforce-license
+
+fabrica build recipes/examples/hello-meson/recipe.toml \
+  --source-dir recipes/examples/hello-meson/src \
+  --manifest-dir recipes/examples/hello-meson \
+  --out /tmp/hello-meson-bundle \
   --enforce-license
 ```
 
@@ -93,6 +132,11 @@ digests:
 fabrica repro-check recipes/examples/hello-cmake/recipe.toml \
   --source-dir recipes/examples/hello-cmake/src \
   --manifest-dir recipes/examples/hello-cmake \
+  --enforce-license
+
+fabrica repro-check recipes/examples/hello-meson/recipe.toml \
+  --source-dir recipes/examples/hello-meson/src \
+  --manifest-dir recipes/examples/hello-meson \
   --enforce-license
 ```
 
@@ -150,3 +194,4 @@ Before adding or updating any recipe under `recipes/`:
    - `fabrica check <recipe.toml> --enforce-license`
    - `fabrica jail-plan <recipe.toml>`
    - `fabrica provenance <recipe.toml> --enforce-license` (for git-pinned catalog recipes)
+   - `sh scripts/fabrica-recipes-check.sh` (full catalog + live repro/build + `publish.sh` pipeline gate)
