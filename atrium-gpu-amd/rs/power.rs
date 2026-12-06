@@ -190,6 +190,32 @@ pub enum Idle {
 pub enum Profile {
     PowerSaving = 0,
     Default = 1,
+    Active3dCompute = 2,
+}
+
+/// Default and upper bound for bounded GfxOff release hysteresis (ms).
+pub const GFXOFF_DELAY_DEFAULT_MS: u32 = 250;
+pub const GFXOFF_DELAY_MAX_MS: u32 = 1000;
+
+/// Clamp user/policy GfxOff release hysteresis into the safe envelope.
+pub const fn clamp_gfxoff_delay_ms(ms: u32) -> u32 {
+    if ms > GFXOFF_DELAY_MAX_MS {
+        GFXOFF_DELAY_MAX_MS
+    } else {
+        ms
+    }
+}
+
+/// Map a neutral workload profile to SMU 14.0.x `SetWorkloadMask` bits
+/// (MIT `smu14_driver_if_v14_0.h`: DEFAULT=0, FULL_SCREEN_3D=1, POWER_SAVING=2, COMPUTE=5).
+/// SMU 14.0.3 boosts compute, graphics, and RT cleanly under `COMPUTE` (`0x20`);
+/// ORing `FULL_SCREEN_3D` keeps conservative 3D DPM heuristics active.
+pub const fn workload_mask_smu14(profile: Profile) -> u32 {
+    match profile {
+        Profile::PowerSaving => 1 << 2,
+        Profile::Default => 1 << 0,
+        Profile::Active3dCompute => 1 << 5,
+    }
 }
 
 /// The requests a backend carries out. Every value is inside `Limits`, and
@@ -211,7 +237,7 @@ pub fn plan(posture: u32, grant_w: u32, l: &Limits) -> Levers {
     let (soft, idle, profile) = match posture {
         0..=2 => (l.gfx_max_mhz * 7 / 10, Idle::Allowed, Profile::PowerSaving),
         3..=7 => (l.gfx_max_mhz, Idle::Allowed, Profile::Default),
-        _ => (l.gfx_max_mhz, Idle::HeldWhileQueued, Profile::Default),
+        _ => (l.gfx_max_mhz, Idle::HeldWhileQueued, Profile::Active3dCompute),
     };
     Levers { cap_w, gfx_soft_max_mhz: soft, idle, profile }
 }

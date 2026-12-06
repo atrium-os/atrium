@@ -107,8 +107,13 @@ Missing sensors read `0xffff`. Every sample passes `power::check` before anyone 
 
 A failing sample is dropped and reported as "telemetry unavailable".
 
-Exposed as sysctls `dev.atrium_gpu.N.power.*`. The federation member `gpuN` publishes power and
-residency read-only. Polled every 1 s while busy and every 5 s idle, from a taskqueue.
+Exposed as sysctls `dev.atrium_gpu_amd_pci.N.power.*` (when silicon SI is attached; vendor-neutral
+names). Telemetry nodes are read-only (`gfx_mhz`, `mem_mhz`, `power_w`, `board_power_w`,
+`power_limit_w`, `edge_c`, `hotspot_c`, `mem_c`, `vr_c`, `fan_rpm`, `fan_pct`, `gfx_busy_pct`,
+`throttle`, `workload_mask`, `gfx_holds`), refreshed cleanly without `dmesg` spam when older than
+250 ms. Policy nodes (`gfxoff_delay_ms`, `active_workload`) require `PRIV_DRIVER`. The federation
+member `gpuN` publishes power and residency read-only. Polled every 1 s while busy and every 5 s
+idle, from a taskqueue.
 
 ### A5. Policy
 
@@ -194,10 +199,10 @@ SetAllowedFeaturesMask with 0xFD.
 | Start | EnableAllSmuFeatures (0x06) | powers GC up: rule 7 |
 | Start | GetRunningSmuFeaturesLow/High (0x0C/0x0D) | checked against the required set |
 | Run | TransferTableSmu2Dram (0x12), arg TABLE_SMU_METRICS (5) | telemetry |
-| Run | AllowGfxOff (0x28) / DisallowGfxOff (0x29) | idle policy, scoped guard |
+| Run | AllowGfxOff (0x28) / DisallowGfxOff (0x29) | idle policy, scoped guard with bounded release hysteresis (`gfxoff_delay_ms`, default 250 ms, range 0–1000 ms; cancelled on re-hold, flushed immediately on detach/reset/error so A3.6 & A3.9 hold unconditionally) |
+| Run | SetWorkloadMask (0x24) | active while client holds GC powered (MIT `smu14_driver_if_v14_0.h`: `DEFAULT=1<<0`, `FULL_SCREEN_3D=1<<1`, `POWER_SAVING=1<<2`, `COMPUTE=1<<5`; active default `0x20` = `COMPUTE`, selectable via `active_workload` `0..=4`), strictly inside firmware V/F & PPT limits (A3.2/A3.3); empirical R9700 SMU 14.0.3 A/B test showed ORing `FULL_SCREEN_3D (0x02)` keeps conservative 3D DPM heuristics active while `COMPUTE (0x20)` boosts compute, graphics, and RT cleanly; unconditionally restored to `DEFAULT (0x01)` before `AllowGfxOff`, on `si_down`, `amd_si_detach`, and `amd_si_reinit` (A3.6); `0xFD` marks unsupported without failing the SMU link |
 | Run | SetPptLimit (0x32) / GetPptLimit (0x33) | cap (P4; not in the table yet) |
 | Run | SetSoftMaxByFreq (0x1A), GetMin/MaxDpmFreq (0x1D/0x1E) | soft max (P4; not in the table yet) |
-| Run | SetWorkloadMask (0x24) | profile (P4; not in the table yet) |
 | Stop | PrepareMp1ForUnload (0x2E) | last message when staying loaded is over (P2; not in the table yet) |
 | Detach | debug mailbox Mode1Reset (2), C2PMSG_53/75/54 | amdgpu's reset method for MP1 14.0.2/3; no response handshake, 1 s without MMIO, then PSP bootloader ready and CONFIG_MEMSIZE readable |
 
@@ -237,14 +242,15 @@ Throttler classes:
 
 ## Phases
 
-- **P1 telemetry.** Done 2026-11-12 (55cb52b2, then this revision):
+- **P1 telemetry.** Done 2026-11-12 (55cb52b2, then this revision); sysctls
+  (`dev.atrium_gpu_amd_pci.N.power.*`) added in Wave 13:
   - the allowlisted sender with failed-link state;
   - the required-features check;
-  - the metrics read with the neutral record, plausibility checks and idle check.
+  - the metrics read with the neutral record, plausibility checks and idle check;
+  - `dev.atrium_gpu_amd_pci.N.power.*` telemetry and `PRIV_DRIVER` policy sysctls.
 
   Still to do:
-  - the THM cross-check;
-  - sysctls.
+  - the THM cross-check.
 - **P2 lifecycle (gates stage 4).** Step 1 (built): on detach after any hook that went past
   read-only, a mode 1 reset puts the card back to its post-POST state (PSP bootloader, no
   sOS, GC off), which is where it idled before the driver touched it. `hw.atrium_gpu.keep_state=1`
@@ -253,9 +259,13 @@ Throttler classes:
   stage 3 with `gc_up_ok=1`, then the reset; GC off afterwards, and the board stays at its
   idle temperature for 5 minutes. Step 2 (box-verified 2026-11-12, efa15aa7): once GC is
   up, gfx_v12_0's SRM + clock gating, then AllowGfxOff (`gfx12_pm.c`): ~280 W to 9 W, then 7 W
-  at gfx 0 MHz. Then, for staying attached:
-  - gfx init enough for GC to idle (clock and power gating, as gfx_v12_0);
-  - GfxOff allowed after bring-up, with the scoped guard;
+  at gfx 0 MHz. Step 3 (Wave 13): bounded `AllowGfxOff` release hysteresis
+  (`gfxoff_delay_ms`, default 250 ms, max 1000 ms, flushed on detach/reset) plus `SetWorkloadMask`
+  (`0x24`) promoted into the active run-phase allowlist (default `0x20` = `COMPUTE`
+  while held, `0x01` = `DEFAULT` restored before `AllowGfxOff` and on detach; box-verified
+  2026-12-06 on R9700 `wave13-r2-20261206`: active `wmask=32`, `gfx 2411 MHz / mem 2490 MHz / 89 W`;
+  1 s post-client `gfx_holds=0, wmask=1, gfx 0 MHz, 12 W, busy 0%`; `si: card proven idle at detach`
+  and `PSP bootloader ready, card cold`). Still to do:
   - detach / unload / reset sequence (A3.6) with PrepareMp1ForUnload;
   - the backend ops on `atrium_gpu_backend_ops`.
 
@@ -267,9 +277,9 @@ Throttler classes:
      PPT throttling) and stays there for 5 minutes.
   5. Load again: the features mask and metrics are unchanged.
 - **P3 thermal interrupts** (after IH in stage 4).
-- **P4 posture and cap** (federation member `gpu0` on silicon). Adds SetPptLimit, soft max and
-  SetWorkloadMask to the table. **Box test:** a cap step-down shows in package power within
-  2 s.
+- **P4 posture and cap** (federation member `gpu0` on silicon). `SetWorkloadMask (0x24)` is
+  promoted to active run-phase in Wave 13; `SetPptLimit` and soft max remain to add to the
+  table. **Box test:** a cap step-down shows in package power within 2 s.
 
 Every box run reads the telemetry before and after, and its log goes in
 [r9700-bare-metal.md](r9700-bare-metal.md) §5.

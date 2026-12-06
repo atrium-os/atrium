@@ -437,7 +437,15 @@ fn power_plan_only_lowers() {
     assert_eq!(plan(5, 220, &l).cap_w, 220);
     let p = plan(0, 0, &l);
     assert_eq!((p.gfx_soft_max_mhz, p.profile), (2240, Profile::PowerSaving));
-    assert_eq!(plan(10, 0, &l).idle, Idle::HeldWhileQueued);
+    let perf = plan(10, 0, &l);
+    assert_eq!((perf.idle, perf.profile), (Idle::HeldWhileQueued, Profile::Active3dCompute));
+    assert_eq!(defaults(&l).profile, Profile::Default);
+    assert_eq!(workload_mask_smu14(Profile::Default), 0x01);
+    assert_eq!(workload_mask_smu14(Profile::PowerSaving), 0x04);
+    assert_eq!(workload_mask_smu14(Profile::Active3dCompute), 0x20);
+    assert_eq!(clamp_gfxoff_delay_ms(0), 0);
+    assert_eq!(clamp_gfxoff_delay_ms(250), GFXOFF_DELAY_DEFAULT_MS);
+    assert_eq!(clamp_gfxoff_delay_ms(5000), GFXOFF_DELAY_MAX_MS);
     for posture in 0..=10 {
         for grant in [0, 1, 150, 299, 300, 301, 5000] {
             let v = plan(posture, grant, &l);

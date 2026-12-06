@@ -931,8 +931,19 @@ mod hw {
         }
     }
 
+    const EXEC_SLAB_BYTES: u64 = 256 * 1024;
+    const EXEC_ALIGN_BYTES: u64 = 256;
+
+    struct ExecSlab {
+        mapped: MappedBo,
+        _bo: Bo<'static>,
+        base_va: u64,
+        size: u64,
+        cursor: u64,
+    }
+
     struct DirectComputePipeline {
-        _code_bo: Bo<'static>,
+        _code_bo: Option<Bo<'static>>,
         code_va: u64,
         abi: Abi,
         vgprs: u32,
@@ -942,7 +953,7 @@ mod hw {
     }
 
     struct CompiledFsVariant {
-        _code_bo: Bo<'static>,
+        _code_bo: Option<Bo<'static>>,
         ps_va: u64,
         ps_vgprs: u32,
         ps_lds_bytes: u32,
@@ -950,7 +961,7 @@ mod hw {
     }
 
     struct DirectGraphicsPipeline {
-        _vs_bo: Bo<'static>,
+        _vs_bo: Option<Bo<'static>>,
         vs_abi: Abi,
         ps_abi: Abi,
         fs_spirv: Vec<u8>,
@@ -975,7 +986,7 @@ mod hw {
     type RtVariantKey = (u32, Option<u32>, u32, u32, u32, u32, u32, u32);
 
     struct CompiledRtVariant {
-        _code_bo: Bo<'static>,
+        _code_bo: Option<Bo<'static>>,
         code_va: u64,
         abi: Abi,
         vgprs: u32,
@@ -1021,6 +1032,7 @@ mod hw {
         vb_table_bo: Option<(Option<MappedBo>, Bo<'static>)>,
         upload_bo: Option<(Option<MappedBo>, Bo<'static>)>,
         cmd_bo: Option<(Option<MappedBo>, Bo<'static>, u64)>,
+        exec_slab: Option<ExecSlab>,
         next_fence: u64,
         device_lost: bool,
         sync: ManuallyDrop<Syncobj<'static>>,
@@ -1051,6 +1063,7 @@ mod hw {
             self.vb_table_bo = None;
             self.upload_bo = None;
             self.cmd_bo = None;
+            self.exec_slab = None;
             // SAFETY: all child `Bo<'static>` handles and their mappings have been
             // dropped above; `sync` and `vm` outlived every child BO and now drop
             // before the boxed `Gpu` handle.
@@ -1070,10 +1083,55 @@ mod hw {
             }
         }
 
-        fn alloc_exec_code(&self, code: &[u32]) -> Result<(Bo<'static>, u64), String> {
+        fn ensure_exec_slab(&mut self) -> Result<(), String> {
+            if self.exec_slab.is_some() {
+                return Ok(());
+            }
+            let bo = self
+                .vm
+                .alloc_exec(EXEC_SLAB_BYTES, BO_VRAM | BO_CPU_ACCESS)
+                .map_err(|e| format!("exec slab alloc_exec failed: {e}"))?;
+            let base_va = bo.gpu_va();
+            if base_va & 0xff != 0 {
+                return Err("exec slab VA not 256-byte aligned".into());
+            }
+            let mapped = bo
+                .mmap(true)
+                .map_err(|e| format!("exec slab mmap failed: {e}"))?;
+            // SAFETY: `DirectState::drop` clears pipelines and `exec_slab` (`mapped` before `_bo`)
+            // prior to dropping `self.vm`/`self.gpu`.
+            let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
+            self.exec_slab = Some(ExecSlab {
+                mapped,
+                _bo: bo_static,
+                base_va,
+                size: EXEC_SLAB_BYTES,
+                cursor: 0,
+            });
+            Ok(())
+        }
+
+        fn alloc_exec_code(&mut self, code: &[u32]) -> Result<(Option<Bo<'static>>, u64), String> {
             let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
             if bytes.is_empty() {
                 return Err("compiled shader binary is empty".into());
+            }
+            let aligned_len = align_up(bytes.len() as u64, EXEC_ALIGN_BYTES)
+                .ok_or("shader code size overflow")?;
+            if aligned_len <= EXEC_SLAB_BYTES {
+                self.ensure_exec_slab()?;
+                if let Some(slab) = self.exec_slab.as_mut() {
+                    if let Some(end) = slab.cursor.checked_add(aligned_len) {
+                        if end <= slab.size {
+                            let start = slab.cursor as usize;
+                            slab.mapped.as_mut_slice()[start..start + bytes.len()]
+                                .copy_from_slice(&bytes);
+                            let va = slab.base_va + slab.cursor;
+                            slab.cursor = end;
+                            return Ok((None, va));
+                        }
+                    }
+                }
             }
             let size = align_up(bytes.len() as u64, PAGE_SIZE)
                 .ok_or("shader code size overflow")?;
@@ -1093,7 +1151,7 @@ mod hw {
             }
             // SAFETY: `DirectState::drop` clears all pipelines before dropping `self.vm`/`self.gpu`.
             let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
-            Ok((bo_static, va))
+            Ok((Some(bo_static), va))
         }
 
         fn ensure_cmd_bo(&mut self, needed_bytes: u64) -> Result<(u64, u64), String> {
@@ -2627,7 +2685,7 @@ mod hw {
         }
 
         fn compile_internal_compute_spv(
-            &self,
+            &mut self,
             spv: &[u8],
             label: &str,
         ) -> Result<DirectComputePipeline, String> {
@@ -2971,35 +3029,39 @@ mod hw {
             // SAFETY: see above; `sync` is dropped before `gpu_box`.
             let sync_static: Syncobj<'static> = unsafe { std::mem::transmute(sync) };
 
+            let mut state = DirectState {
+                buffers: HashMap::new(),
+                targets: HashMap::new(),
+                image_views: HashMap::new(),
+                samplers: HashMap::new(),
+                compute_pipelines: HashMap::new(),
+                graphics_pipelines: HashMap::new(),
+                accel_structs: HashMap::new(),
+                rt_pipelines: HashMap::new(),
+                query_pools: HashMap::new(),
+                resolve_kernel: None,
+                detile_kernel: None,
+                retile_kernel: None,
+                tile_scratch_bo: None,
+                rings_bo: None,
+                scratch_bo: None,
+                push_bo: None,
+                desc_bo: None,
+                desc_slab_bo: None,
+                vb_table_bo: None,
+                upload_bo: None,
+                cmd_bo: None,
+                exec_slab: None,
+                next_fence: 0,
+                device_lost: false,
+                sync: ManuallyDrop::new(sync_static),
+                vm: ManuallyDrop::new(vm_static),
+                _gpu: gpu_box,
+            };
+            state.ensure_exec_slab()?;
+
             Ok(Self {
-                state: Mutex::new(DirectState {
-                    buffers: HashMap::new(),
-                    targets: HashMap::new(),
-                    image_views: HashMap::new(),
-                    samplers: HashMap::new(),
-                    compute_pipelines: HashMap::new(),
-                    graphics_pipelines: HashMap::new(),
-                    accel_structs: HashMap::new(),
-                    rt_pipelines: HashMap::new(),
-                    query_pools: HashMap::new(),
-                    resolve_kernel: None,
-                    detile_kernel: None,
-                    retile_kernel: None,
-                    tile_scratch_bo: None,
-                    rings_bo: None,
-                    scratch_bo: None,
-                    push_bo: None,
-                    desc_bo: None,
-                    desc_slab_bo: None,
-                    vb_table_bo: None,
-                    upload_bo: None,
-                    cmd_bo: None,
-                    next_fence: 0,
-                    device_lost: false,
-                    sync: ManuallyDrop::new(sync_static),
-                    vm: ManuallyDrop::new(vm_static),
-                    _gpu: gpu_box,
-                }),
+                state: Mutex::new(state),
                 present_hook: Mutex::new(None),
             })
         }

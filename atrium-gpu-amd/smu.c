@@ -71,6 +71,7 @@ enum amd_smu_msg {
 	SMU_TABLE_SMU2DRAM,
 	SMU_ALLOW_GFXOFF,
 	SMU_DISALLOW_GFXOFF,
+	SMU_SET_WORKLOAD_MASK,
 	SMU_NMSG
 };
 static const char *const smu_msg_names[SMU_NMSG] = {
@@ -88,6 +89,7 @@ static const char *const smu_msg_names[SMU_NMSG] = {
 	[SMU_TABLE_SMU2DRAM] = "TransferTableSmu2Dram",
 	[SMU_ALLOW_GFXOFF] = "AllowGfxOff",
 	[SMU_DISALLOW_GFXOFF] = "DisallowGfxOff",
+	[SMU_SET_WORKLOAD_MASK] = "SetWorkloadMask",
 };
 
 /*
@@ -141,6 +143,7 @@ static const struct smu_gen smu_gens[] = {
 			[SMU_TABLE_SMU2DRAM] = 0x12,
 			[SMU_ALLOW_GFXOFF] = 0x28,
 			[SMU_DISALLOW_GFXOFF] = 0x29,
+			[SMU_SET_WORKLOAD_MASK] = 0x24,
 		},
 		.required = (1ull << 17) | (1ull << 23) | (1ull << 27) |
 		    (1ull << 28) | (1ull << 29) | (1ull << 46),
@@ -223,11 +226,12 @@ smu_poll(struct smu_link *l)
  * and return 0, and the PMFW is left in its own control.
  */
 static uint32_t
-smu_send(struct smu_link *l, enum amd_smu_msg m, uint32_t arg, uint32_t *out,
-    bool bad_prereq_ok)
+smu_send_ex(struct smu_link *l, enum amd_smu_msg m, uint32_t arg,
+    uint32_t *out, bool bad_prereq_ok, bool quiet)
 {
 	struct atrium_amd_softc *sc = l->sc;
 	uint32_t resp;
+	bool expected_ok;
 
 	if (l->failed || m >= SMU_NMSG)
 		return (0);
@@ -249,18 +253,29 @@ smu_send(struct smu_link *l, enum amd_smu_msg m, uint32_t arg, uint32_t *out,
 	resp = smu_poll(l);
 	if (resp == SMU_RESP_OK && out != NULL)
 		*out = amd_mmio_read32(sc, smu_reg(sc, l->gen->reg_arg));
-	device_printf(sc->dev, "smu: %-26s arg %#010x: resp %#x%s",
-	    smu_msg_names[m], arg, resp, resp == 0 ? " (timeout)" : "");
-	if (resp == SMU_RESP_OK && out != NULL)
-		printf(", out %#x", *out);
-	printf("\n");
-	if (resp != SMU_RESP_OK &&
-	    !(resp == SMU_RESP_BAD_PREREQ && bad_prereq_ok)) {
+	expected_ok = resp == SMU_RESP_OK ||
+	    (resp == SMU_RESP_BAD_PREREQ && bad_prereq_ok);
+	if (!quiet || !expected_ok) {
+		device_printf(sc->dev, "smu: %-26s arg %#010x: resp %#x%s",
+		    smu_msg_names[m], arg, resp,
+		    resp == 0 ? " (timeout)" : "");
+		if (resp == SMU_RESP_OK && out != NULL)
+			printf(", out %#x", *out);
+		printf("\n");
+	}
+	if (!expected_ok) {
 		device_printf(sc->dev, "smu: link failed; no further messages, "
 		    "PMFW left in its own control\n");
 		l->failed = true;
 	}
 	return (resp);
+}
+
+static uint32_t
+smu_send(struct smu_link *l, enum amd_smu_msg m, uint32_t arg, uint32_t *out,
+    bool bad_prereq_ok)
+{
+	return (smu_send_ex(l, m, arg, out, bad_prereq_ok, false));
 }
 
 static bool
@@ -306,7 +321,7 @@ smu_features(struct smu_link *l)
  */
 static bool
 smu_metrics(struct smu_link *l, struct resource *vram, uint32_t ifver,
-    bool dump, struct atrium_gpu_power_telemetry *t)
+    bool dump, bool log, struct atrium_gpu_power_telemetry *t)
 {
 	struct atrium_amd_softc *sc = l->sc;
 	uint8_t b[SMU_METRICS_MAX];
@@ -318,8 +333,8 @@ smu_metrics(struct smu_link *l, struct resource *vram, uint32_t ifver,
 		    "layout for driver interface %#x\n", ifver);
 		return (false);
 	}
-	if (smu_send(l, SMU_TABLE_SMU2DRAM, l->gen->table_metrics, NULL,
-	    false) != SMU_RESP_OK)
+	if (smu_send_ex(l, SMU_TABLE_SMU2DRAM, l->gen->table_metrics, NULL,
+	    false, !log) != SMU_RESP_OK)
 		return (false);
 	bus_read_region_1(vram, SMU_TABLE_VRAM_OFF, b, len);
 	if (dump) {
@@ -336,13 +351,15 @@ smu_metrics(struct smu_link *l, struct resource *vram, uint32_t ifver,
 		    -r, ifver);
 		return (false);
 	}
-	device_printf(sc->dev, "smu: telemetry #%u: edge %u C, hotspot %u C, "
-	    "mem %u C, VR %u C; power %u W of %u W limit, board %u W; fan "
-	    "%u rpm (%u%%); gfx %u MHz, mem %u MHz, gfx busy %u%%; throttle "
-	    "%#x (ids %#x)\n", t->sample, t->edge_c, t->hotspot_c, t->mem_c,
-	    t->vr_c, t->power_w, t->power_limit_w, t->board_power_w,
-	    t->fan_rpm, t->fan_pct, t->gfx_mhz, t->mem_mhz, t->gfx_busy_pct,
-	    t->throttle, t->vendor_throttle);
+	if (log)
+		device_printf(sc->dev, "smu: telemetry #%u: edge %u C, hotspot %u C, "
+		    "mem %u C, VR %u C; power %u W of %u W limit, board %u W; fan "
+		    "%u rpm (%u%%); gfx %u MHz, mem %u MHz, gfx busy %u%%; throttle "
+		    "%#x (ids %#x)\n", t->sample, t->edge_c, t->hotspot_c,
+		    t->mem_c, t->vr_c, t->power_w, t->power_limit_w,
+		    t->board_power_w, t->fan_rpm, t->fan_pct, t->gfx_mhz,
+		    t->mem_mhz, t->gfx_busy_pct, t->throttle,
+		    t->vendor_throttle);
 	return (true);
 }
 
@@ -362,7 +379,7 @@ smu_sample(struct smu_link *l, struct resource *vram, uint32_t ifver, int n,
 			pause("smumet", hz);
 		device_printf(l->sc->dev, "smu: sample [%s] %d/%d\n", label,
 		    i + 1, n);
-		if (!smu_metrics(l, vram, ifver, false, &t))
+		if (!smu_metrics(l, vram, ifver, false, true, &t))
 			continue;
 		if (!atrium_gpu_power_idle_suspicious(&t))
 			return (true);
@@ -533,7 +550,7 @@ smu_start(struct smu_link *lp, struct resource *vram, uint64_t mc,
 	 * Telemetry, read only (spec §4). Nothing is queued here, so a busy
 	 * or limit-bound card is reported (§A5 idle check).
 	 */
-	(void)smu_metrics(lp, vram, ifver, true, &t);
+	(void)smu_metrics(lp, vram, ifver, true, true, &t);
 	pause("smumet", hz);
 	(void)smu_sample(lp, vram, ifver, 1, "GC up, no idle setup");
 
@@ -737,6 +754,19 @@ amd_smu_mode1_reset(struct atrium_amd_softc *sc)
 #define SI_HOT_C		95
 #define SI_BUSY_STRIKES		3
 
+/* MIT smu14_driver_if_v14_0.h WORKLOAD_PPLIB_*_BIT */
+#define SMU14_WL_DEFAULT		(1u << 0)
+#define SMU14_WL_FULL_SCREEN_3D		(1u << 1)
+#define SMU14_WL_POWER_SAVING		(1u << 2)
+#define SMU14_WL_COMPUTE		(1u << 5)
+#define SMU14_WL_ACTIVE_3D_COMPUTE	(SMU14_WL_FULL_SCREEN_3D | SMU14_WL_COMPUTE)
+#define SMU14_WL_ACTIVE_ALL		(SMU14_WL_DEFAULT | SMU14_WL_ACTIVE_3D_COMPUTE)
+
+#define SI_GFXOFF_DELAY_DEFAULT_MS	250
+#define SI_GFXOFF_DELAY_MAX_MS		1000
+#define SI_WORKLOAD_MODE_MAX		4
+#define SI_TELEMETRY_STALE_MS		250
+
 struct amd_si {
 	struct atrium_amd_softc *sc;
 	struct smu_link link;
@@ -750,8 +780,17 @@ struct amd_si {
 	struct mes *mes;
 	struct sx lock;			/* one SMU sender (A3.5) */
 	struct timeout_task watch;
+	struct timeout_task gfxoff_task; /* bounded release hysteresis */
 	bool stopping, lost;
 	bool dma_off;		/* lost: bus mastering off for good */
+	bool gfxoff_pending;		/* AllowGfxOff deferred by hysteresis */
+	bool workload_unsupported;	/* PMFW refused SetWorkloadMask (0xfd) */
+	int gfxoff_delay_ms;		/* 0..=1000 (default 250) */
+	int active_workload_mode;	/* 0..=4 (default 2: Compute 0x20) */
+	uint32_t workload_mask;		/* last accepted SetWorkloadMask */
+	struct atrium_gpu_power_telemetry last_telemetry;
+	bool last_telemetry_valid;
+	sbintime_t last_telemetry_at;
 	u_int nsample, strikes;
 	u_int gfx_holds;		/* GfxOff disallowed while > 0 (5c-2) */
 	bool client;			/* the client node is attached (5c-2) */
@@ -759,6 +798,66 @@ struct amd_si {
 	u_int reinit_total;		/* amd_si_reinit runs since attach */
 	sbintime_t reinit_first;	/* when that window began */
 };
+
+static uint32_t
+si_active_workload_mask(int mode)
+{
+	switch (mode) {
+	case 0:
+		return (SMU14_WL_DEFAULT);
+	case 1:
+		return (SMU14_WL_ACTIVE_3D_COMPUTE);
+	case 2:
+		return (SMU14_WL_COMPUTE);
+	case 3:
+		return (SMU14_WL_FULL_SCREEN_3D);
+	case 4:
+		return (SMU14_WL_ACTIVE_ALL);
+	default:
+		return (SMU14_WL_DEFAULT);
+	}
+}
+
+/*
+ * Program SMU workload mask under si->lock. Never exceeds firmware V/F or PPT
+ * envelopes (A3.2/A3.3); 0xFD disables further workload updates without failing
+ * the SMU link.
+ */
+static void
+si_set_workload_locked(struct amd_si *si, uint32_t mask)
+{
+	uint32_t resp;
+
+	if (si->lost || si->link.failed || si->workload_unsupported ||
+	    si->workload_mask == mask)
+		return;
+	resp = smu_send_ex(&si->link, SMU_SET_WORKLOAD_MASK, mask, NULL, true,
+	    true);
+	if (resp == SMU_RESP_OK)
+		si->workload_mask = mask;
+	else if (resp == SMU_RESP_BAD_PREREQ) {
+		device_printf(si->sc->dev, "si: SetWorkloadMask(%#x) refused "
+		    "(0xfd); staying on firmware default\n", mask);
+		si->workload_unsupported = true;
+	}
+}
+
+static void
+si_gfxoff_cb(void *arg, int pending __unused)
+{
+	struct amd_si *si = arg;
+
+	sx_xlock(&si->lock);
+	if (!si->gfxoff_pending || si->gfx_holds > 0 || si->stopping ||
+	    si->lost || si->link.failed) {
+		sx_xunlock(&si->lock);
+		return;
+	}
+	si->gfxoff_pending = false;
+	si_set_workload_locked(si, SMU14_WL_DEFAULT);
+	(void)smu_send_ex(&si->link, SMU_ALLOW_GFXOFF, 0, NULL, false, true);
+	sx_xunlock(&si->lock);
+}
 
 /* At most this many re-inits in SI_REINIT_WINDOW s; then the GPU stays lost
  * (a client that wedges the CP on purpose does not get a reset loop). */
@@ -796,6 +895,8 @@ si_down(struct amd_si *si, bool selftest)
 		amd_gmc12_gart_disable(&si->gt);
 		si->gart_up = false;
 	}
+	si->gfxoff_pending = false;
+	si_set_workload_locked(si, SMU14_WL_DEFAULT);
 	(void)smu_send(&si->link, SMU_ALLOW_GFXOFF, 0, NULL, false);
 }
 
@@ -833,8 +934,11 @@ si_watch(void *arg, int pending __unused)
 	}
 	si->nsample++;
 	log = si->nsample % SI_LOG_EVERY == 0;
-	ok = smu_metrics(&si->link, si->vram, si->ifver, false, &t);
+	ok = smu_metrics(&si->link, si->vram, si->ifver, false, true, &t);
 	if (ok) {
+		si->last_telemetry = t;
+		si->last_telemetry_valid = true;
+		si->last_telemetry_at = sbinuptime();
 		hot = t.hotspot_c != 0xffff && t.hotspot_c >= SI_HOT_C;
 		/* Clients' VMs exist (gfx_holds): work may be running. */
 		busy = si->gfx_holds == 0 &&
@@ -1016,6 +1120,241 @@ si_protected_regs_sysctl(SYSCTL_HANDLER_ARGS)
 	return (err);
 }
 
+enum si_power_field {
+	SI_PWR_GFX_MHZ = 0,
+	SI_PWR_MEM_MHZ,
+	SI_PWR_POWER_W,
+	SI_PWR_BOARD_POWER_W,
+	SI_PWR_POWER_LIMIT_W,
+	SI_PWR_EDGE_C,
+	SI_PWR_HOTSPOT_C,
+	SI_PWR_MEM_C,
+	SI_PWR_VR_C,
+	SI_PWR_FAN_RPM,
+	SI_PWR_FAN_PCT,
+	SI_PWR_GFX_BUSY_PCT,
+	SI_PWR_THROTTLE,
+	SI_PWR_WORKLOAD_MASK,
+	SI_PWR_GFX_HOLDS,
+};
+
+static int
+si_power_telemetry_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct atrium_amd_softc *sc = arg1;
+	enum si_power_field field = (enum si_power_field)arg2;
+	struct amd_si *si;
+	struct atrium_gpu_power_telemetry t;
+	sbintime_t now;
+	uint32_t val = 0, wmask, holds;
+	bool valid;
+
+	if ((si = sc->si) == NULL)
+		return (ENXIO);
+	sx_xlock(&si->lock);
+	if (si->stopping) {
+		sx_xunlock(&si->lock);
+		return (ENXIO);
+	}
+	wmask = si->workload_mask;
+	holds = si->gfx_holds;
+	if (field == SI_PWR_WORKLOAD_MASK || field == SI_PWR_GFX_HOLDS) {
+		sx_xunlock(&si->lock);
+		val = field == SI_PWR_WORKLOAD_MASK ? wmask : holds;
+		return (sysctl_handle_32(oidp, &val, 0, req));
+	}
+	now = sbinuptime();
+	if ((!si->last_telemetry_valid ||
+	    now - si->last_telemetry_at >= SI_TELEMETRY_STALE_MS * SBT_1MS) &&
+	    !si->lost && !si->link.failed) {
+		if (smu_metrics(&si->link, si->vram, si->ifver, false, false,
+		    &t)) {
+			si->last_telemetry = t;
+			si->last_telemetry_valid = true;
+			si->last_telemetry_at = now;
+		}
+	}
+	valid = si->last_telemetry_valid;
+	t = si->last_telemetry;
+	sx_xunlock(&si->lock);
+	if (!valid)
+		return (EIO);
+	switch (field) {
+	case SI_PWR_GFX_MHZ:
+		val = t.gfx_mhz;
+		break;
+	case SI_PWR_MEM_MHZ:
+		val = t.mem_mhz;
+		break;
+	case SI_PWR_POWER_W:
+		val = t.power_w;
+		break;
+	case SI_PWR_BOARD_POWER_W:
+		val = t.board_power_w;
+		break;
+	case SI_PWR_POWER_LIMIT_W:
+		val = t.power_limit_w;
+		break;
+	case SI_PWR_EDGE_C:
+		val = t.edge_c;
+		break;
+	case SI_PWR_HOTSPOT_C:
+		val = t.hotspot_c;
+		break;
+	case SI_PWR_MEM_C:
+		val = t.mem_c;
+		break;
+	case SI_PWR_VR_C:
+		val = t.vr_c;
+		break;
+	case SI_PWR_FAN_RPM:
+		val = t.fan_rpm;
+		break;
+	case SI_PWR_FAN_PCT:
+		val = t.fan_pct;
+		break;
+	case SI_PWR_GFX_BUSY_PCT:
+		val = t.gfx_busy_pct;
+		break;
+	case SI_PWR_THROTTLE:
+		val = t.throttle;
+		break;
+	default:
+		return (EINVAL);
+	}
+	return (sysctl_handle_32(oidp, &val, 0, req));
+}
+
+static int
+si_power_gfxoff_delay_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct atrium_amd_softc *sc = arg1;
+	struct amd_si *si;
+	int val, err;
+
+	if ((si = sc->si) == NULL)
+		return (ENXIO);
+	sx_xlock(&si->lock);
+	if (si->stopping) {
+		sx_xunlock(&si->lock);
+		return (ENXIO);
+	}
+	val = si->gfxoff_delay_ms;
+	sx_xunlock(&si->lock);
+
+	err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err != 0 || req->newptr == NULL)
+		return (err);
+	if ((err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+	if (val < 0 || val > SI_GFXOFF_DELAY_MAX_MS)
+		return (EINVAL);
+
+	sx_xlock(&si->lock);
+	if (sc->si != si || si->stopping) {
+		sx_xunlock(&si->lock);
+		return (ENXIO);
+	}
+	si->gfxoff_delay_ms = val;
+	if (val == 0 && si->gfxoff_pending && si->gfx_holds == 0 &&
+	    !si->lost && !si->link.failed) {
+		(void)taskqueue_cancel_timeout(taskqueue_thread,
+		    &si->gfxoff_task, NULL);
+		si->gfxoff_pending = false;
+		si_set_workload_locked(si, SMU14_WL_DEFAULT);
+		(void)smu_send_ex(&si->link, SMU_ALLOW_GFXOFF, 0, NULL, false,
+		    true);
+	}
+	sx_xunlock(&si->lock);
+	return (0);
+}
+
+static int
+si_power_workload_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct atrium_amd_softc *sc = arg1;
+	struct amd_si *si;
+	int val, err;
+
+	if ((si = sc->si) == NULL)
+		return (ENXIO);
+	sx_xlock(&si->lock);
+	if (si->stopping) {
+		sx_xunlock(&si->lock);
+		return (ENXIO);
+	}
+	val = si->active_workload_mode;
+	sx_xunlock(&si->lock);
+
+	err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err != 0 || req->newptr == NULL)
+		return (err);
+	if ((err = priv_check(req->td, PRIV_DRIVER)) != 0)
+		return (err);
+	if (val < 0 || val > SI_WORKLOAD_MODE_MAX)
+		return (EINVAL);
+
+	sx_xlock(&si->lock);
+	if (sc->si != si || si->stopping) {
+		sx_xunlock(&si->lock);
+		return (ENXIO);
+	}
+	si->active_workload_mode = val;
+	if (si->gfx_holds > 0 || si->gfxoff_pending)
+		si_set_workload_locked(si, si_active_workload_mask(val));
+	sx_xunlock(&si->lock);
+	return (0);
+}
+
+static void
+si_power_sysctls_init(struct atrium_amd_softc *sc)
+{
+	static const struct {
+		const char		*name;
+		enum si_power_field	 field;
+		const char		*descr;
+	} ro[] = {
+		{ "gfx_mhz", SI_PWR_GFX_MHZ, "GFX clock (MHz)" },
+		{ "mem_mhz", SI_PWR_MEM_MHZ, "Memory clock (MHz)" },
+		{ "power_w", SI_PWR_POWER_W, "Package power (W)" },
+		{ "board_power_w", SI_PWR_BOARD_POWER_W, "Board power (W)" },
+		{ "power_limit_w", SI_PWR_POWER_LIMIT_W, "Enforced power limit (W)" },
+		{ "edge_c", SI_PWR_EDGE_C, "Edge temperature (C)" },
+		{ "hotspot_c", SI_PWR_HOTSPOT_C, "Hotspot temperature (C)" },
+		{ "mem_c", SI_PWR_MEM_C, "Memory temperature (C)" },
+		{ "vr_c", SI_PWR_VR_C, "VR temperature (C)" },
+		{ "fan_rpm", SI_PWR_FAN_RPM, "Fan speed (RPM)" },
+		{ "fan_pct", SI_PWR_FAN_PCT, "Fan PWM (%)" },
+		{ "gfx_busy_pct", SI_PWR_GFX_BUSY_PCT, "GFX busy (%)" },
+		{ "throttle", SI_PWR_THROTTLE, "Active throttle class bitmask" },
+		{ "workload_mask", SI_PWR_WORKLOAD_MASK, "Active SMU SetWorkloadMask bitmask" },
+		{ "gfx_holds", SI_PWR_GFX_HOLDS, "Active GfxOff hold reference count" },
+	};
+	struct sysctl_ctx_list *ctx = device_get_sysctl_ctx(sc->dev);
+	struct sysctl_oid *pwr;
+	size_t i;
+
+	pwr = SYSCTL_ADD_NODE(ctx,
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(sc->dev)), OID_AUTO,
+	    "power", CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
+	    "SMU power telemetry and bounded policy");
+	if (pwr == NULL)
+		return;
+	for (i = 0; i < nitems(ro); i++)
+		SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(pwr), OID_AUTO,
+		    ro[i].name, CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE,
+		    sc, (intptr_t)ro[i].field, si_power_telemetry_sysctl,
+		    "IU", ro[i].descr);
+	SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(pwr), OID_AUTO,
+	    "gfxoff_delay_ms", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc,
+	    0, si_power_gfxoff_delay_sysctl, "I",
+	    "Bounded AllowGfxOff release hysteresis in ms (0..1000)");
+	SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(pwr), OID_AUTO,
+	    "active_workload", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc,
+	    0, si_power_workload_sysctl, "I",
+	    "Active workload profile (0=default, 1=3D|compute, 2=compute, 3=3D, 4=all)");
+}
+
 int
 amd_si_attach(struct atrium_amd_softc *sc)
 {
@@ -1025,8 +1364,13 @@ amd_si_attach(struct atrium_amd_softc *sc)
 
 	si = malloc(sizeof(*si), M_DEVBUF, M_WAITOK | M_ZERO);
 	si->sc = sc;
+	si->gfxoff_delay_ms = SI_GFXOFF_DELAY_DEFAULT_MS;
+	si->active_workload_mode = 2;
+	si->workload_mask = SMU14_WL_DEFAULT;
 	sx_init(&si->lock, "atrium-gpu-si");
 	TIMEOUT_TASK_INIT(taskqueue_thread, &si->watch, 0, si_watch, si);
+	TIMEOUT_TASK_INIT(taskqueue_thread, &si->gfxoff_task, 0, si_gfxoff_cb,
+	    si);
 
 	err = smu_open(sc, &si->link, &si->vram, &si->vram_rid,
 	    &si->table_mc);
@@ -1045,6 +1389,7 @@ amd_si_attach(struct atrium_amd_softc *sc)
 	    "si_protected_regs", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_SKIP |
 	    CTLFLAG_MPSAFE, sc, 0, si_protected_regs_sysctl, "A",
 	    "registers the hostile-PM4 test aims at (root only)");
+	si_power_sysctls_init(sc);
 	taskqueue_enqueue_timeout(taskqueue_thread, &si->watch,
 	    SI_WATCH_SECS * hz);
 	device_printf(sc->dev, "si: stage 5a: attached and idle (MES up, "
@@ -1213,6 +1558,11 @@ amd_si_reinit(struct atrium_amd_softc *sc)
 		sx_xunlock(&si->lock);
 		return (EIO);
 	}
+	(void)taskqueue_cancel_timeout(taskqueue_thread, &si->gfxoff_task,
+	    NULL);
+	si->gfxoff_pending = false;
+	si->workload_mask = SMU14_WL_DEFAULT;
+	si->workload_unsupported = false;
 	if (si->reinits == 0 ||
 	    now - si->reinit_first > SI_REINIT_WINDOW * SBT_1S) {
 		si->reinits = 0;
@@ -1281,6 +1631,8 @@ amd_si_reinit(struct atrium_amd_softc *sc)
 		for (us = 0; us < GC_WAIT_US &&
 		    gc_rd(sc, 0, GC12_GB_ADDR_CONFIG) == 0; us += 100)
 			DELAY(100);
+		si_set_workload_locked(si,
+		    si_active_workload_mask(si->active_workload_mode));
 	}
 	si->lost = false;
 	si->strikes = 0;
@@ -1316,17 +1668,29 @@ amd_si_gfx_hold(struct atrium_amd_softc *sc)
 		return (EIO);
 	}
 	if (si->gfx_holds++ == 0) {
-		err = smu_send(&si->link, SMU_DISALLOW_GFXOFF, 0, NULL,
-		    false) == SMU_RESP_OK ? 0 : EIO;
-		for (us = 0; err == 0 && us < GC_WAIT_US &&
-		    gc_rd(sc, 0, GC12_GB_ADDR_CONFIG) == 0; us += 100)
-			DELAY(100);
-		if (err == 0 && us >= GC_WAIT_US)
-			err = ETIMEDOUT;
-		if (err != 0) {
-			device_printf(sc->dev, "si: DisallowGfxOff failed "
-			    "(%d)\n", err);
-			si->gfx_holds--;
+		if (si->gfxoff_pending) {
+			(void)taskqueue_cancel_timeout(taskqueue_thread,
+			    &si->gfxoff_task, NULL);
+			si->gfxoff_pending = false;
+			si_set_workload_locked(si,
+			    si_active_workload_mask(si->active_workload_mode));
+		} else {
+			err = smu_send_ex(&si->link, SMU_DISALLOW_GFXOFF, 0,
+			    NULL, false, true) == SMU_RESP_OK ? 0 : EIO;
+			for (us = 0; err == 0 && us < GC_WAIT_US &&
+			    gc_rd(sc, 0, GC12_GB_ADDR_CONFIG) == 0; us += 100)
+				DELAY(100);
+			if (err == 0 && us >= GC_WAIT_US)
+				err = ETIMEDOUT;
+			if (err == 0)
+				si_set_workload_locked(si,
+				    si_active_workload_mask(
+				    si->active_workload_mode));
+			else {
+				device_printf(sc->dev, "si: DisallowGfxOff "
+				    "failed (%d)\n", err);
+				si->gfx_holds--;
+			}
 		}
 	}
 	sx_xunlock(&si->lock);
@@ -1337,13 +1701,27 @@ void
 amd_si_gfx_release(struct atrium_amd_softc *sc)
 {
 	struct amd_si *si = sc->si;
+	int ticks;
 
 	if (si == NULL)
 		return;
 	sx_xlock(&si->lock);
 	KASSERT(si->gfx_holds > 0, ("si: GfxOff hold underflow"));
-	if (--si->gfx_holds == 0 && !si->lost && !si->link.failed)
-		(void)smu_send(&si->link, SMU_ALLOW_GFXOFF, 0, NULL, false);
+	if (--si->gfx_holds == 0 && !si->lost && !si->link.failed) {
+		if (!si->stopping && si->gfxoff_delay_ms > 0) {
+			si->gfxoff_pending = true;
+			ticks = MAX(1, (si->gfxoff_delay_ms * hz + 999) / 1000);
+			taskqueue_enqueue_timeout(taskqueue_thread,
+			    &si->gfxoff_task, ticks);
+		} else {
+			(void)taskqueue_cancel_timeout(taskqueue_thread,
+			    &si->gfxoff_task, NULL);
+			si->gfxoff_pending = false;
+			si_set_workload_locked(si, SMU14_WL_DEFAULT);
+			(void)smu_send_ex(&si->link, SMU_ALLOW_GFXOFF, 0, NULL,
+			    false, true);
+		}
+	}
 	sx_xunlock(&si->lock);
 }
 
@@ -1361,6 +1739,9 @@ amd_si_detach(struct atrium_amd_softc *sc)
 	while (taskqueue_cancel_timeout(taskqueue_thread, &si->watch,
 	    NULL) != 0)
 		taskqueue_drain_timeout(taskqueue_thread, &si->watch);
+	while (taskqueue_cancel_timeout(taskqueue_thread, &si->gfxoff_task,
+	    NULL) != 0)
+		taskqueue_drain_timeout(taskqueue_thread, &si->gfxoff_task);
 	if (!si->lost && !si->link.failed) {
 		si_down(si, true);
 		if (smu_sample(&si->link, si->vram, si->ifver, 5,
