@@ -396,7 +396,7 @@ fn incoming_and_outgoing_payload_slots_separated_in_closest_hit() {
     let desc = RtPipelineDesc {
         raygen: &rg,
         miss: &[&miss],
-        hit_groups: &[RtHitGroup { closest_hit: &ch, any_hit: None, intersection: None }],
+        hit_groups: &[RtHitGroup { closest_hit: Some(&ch), any_hit: None, intersection: None }],
         callables: &[],
         sbt: RtSbtConfig::default(),
     };
@@ -628,8 +628,8 @@ fn ray_query_reinit_with_distinct_as_and_multi_hit_group_anyhit_intersection() {
         raygen: &rg,
         miss: &[&miss],
         hit_groups: &[
-            RtHitGroup { closest_hit: &ch0, any_hit: None, intersection: None },
-            RtHitGroup { closest_hit: &ch1, any_hit: Some(&ah1), intersection: None },
+            RtHitGroup { closest_hit: Some(&ch0), any_hit: None, intersection: None },
+            RtHitGroup { closest_hit: Some(&ch1), any_hit: Some(&ah1), intersection: None },
         ],
         callables: &[],
         sbt: RtSbtConfig::default(),
@@ -673,8 +673,8 @@ fn ray_query_reinit_with_distinct_as_and_multi_hit_group_anyhit_intersection() {
         raygen: &rg,
         miss: &[&miss],
         hit_groups: &[
-            RtHitGroup { closest_hit: &ch0, any_hit: None, intersection: None },
-            RtHitGroup { closest_hit: &ch1, any_hit: None, intersection: Some(&isect) },
+            RtHitGroup { closest_hit: Some(&ch0), any_hit: None, intersection: None },
+            RtHitGroup { closest_hit: Some(&ch1), any_hit: None, intersection: Some(&isect) },
         ],
         callables: &[],
         sbt: RtSbtConfig::default(),

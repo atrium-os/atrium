@@ -574,7 +574,7 @@ fn compile_rt_uber_kernel_links_and_executes_hit_miss_and_sbt() {
     let desc = RtPipelineDesc {
         raygen: &rg,
         miss: &[&miss],
-        hit_groups: &[RtHitGroup { closest_hit: &ch, any_hit: None, intersection: None }],
+        hit_groups: &[RtHitGroup { closest_hit: Some(&ch), any_hit: None, intersection: None }],
         callables: &[],
         sbt: RtSbtConfig {
             sbt_buffer: Some((0, 2)),
@@ -794,7 +794,7 @@ fn spv_ray_tracing_stages_end_to_end() {
             raygen: &rg_gir,
             miss: &[&ms_gir],
             hit_groups: &[RtHitGroup {
-                closest_hit: &ch_gir,
+                closest_hit: Some(&ch_gir),
                 any_hit: Some(&ah_gir),
                 intersection: None,
             }],
@@ -1117,7 +1117,7 @@ fn rt_multi_bounce_reflection_and_depth_limit_error() {
     let desc_ok = RtPipelineDesc {
         raygen: &rg,
         miss: &[&miss_shadow],
-        hit_groups: &[RtHitGroup { closest_hit: &ch0, any_hit: None, intersection: None }],
+        hit_groups: &[RtHitGroup { closest_hit: Some(&ch0), any_hit: None, intersection: None }],
         callables: &[],
         sbt: RtSbtConfig::default(),
     };
@@ -1158,10 +1158,171 @@ fn rt_multi_bounce_reflection_and_depth_limit_error() {
     let err = link_rt_uber_gir(&RtPipelineDesc {
         raygen: &rg,
         miss: &[&miss],
-        hit_groups: &[RtHitGroup { closest_hit: &ch_unbounded, any_hit: None, intersection: None }],
+        hit_groups: &[RtHitGroup { closest_hit: Some(&ch_unbounded), any_hit: None, intersection: None }],
         callables: &[],
         sbt: RtSbtConfig::default(),
     })
     .unwrap_err();
     assert!(matches!(err, atrium_rdna4_compiler::Error::Unsupported(_)), "expected Unsupported, got {err:?}");
+}
+
+#[test]
+fn procedural_hit_attribute_16_bytes_and_optional_closest_hit_with_nested_ray_query() {
+    use atrium_gir::{passes, Node, Op, Space, Stage, Ty};
+    let mk_fn = |name: &str, stage: Stage| Function {
+        name: name.into(),
+        stage,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        body: vec![],
+    };
+    let mut rg = mk_fn("rg", Stage::RayGeneration);
+    rg.local_size = [1, 1, 1];
+    rg.buffers = vec![(0, 0), (0, 1)];
+    rg.privates = vec![16];
+    let c0 = rg.new_value(Ty::I32);
+    let c1 = rg.new_value(Ty::I32);
+    let c_ff = rg.new_value(Ty::I32);
+    let c_tmax = rg.new_value(Ty::F32);
+    let c_origin = rg.new_value(Ty::V(atrium_gir::Scalar::F32, 3));
+    let c_f0 = rg.new_value(Ty::F32);
+    let c_fn1 = rg.new_value(Ty::F32);
+    let c_dir = rg.new_value(Ty::V(atrium_gir::Scalar::F32, 3));
+    rg.body.extend([
+        Node::Inst(atrium_gir::Inst { result: Some(c0), op: Op::Const(0) }),
+        Node::Inst(atrium_gir::Inst { result: Some(c1), op: Op::Const(1) }),
+        Node::Inst(atrium_gir::Inst { result: Some(c_ff), op: Op::Const(0xff) }),
+        Node::Inst(atrium_gir::Inst { result: Some(c_f0), op: Op::Const(0.0f32.to_bits()) }),
+        Node::Inst(atrium_gir::Inst { result: Some(c_fn1), op: Op::Const((-1.0f32).to_bits()) }),
+        Node::Inst(atrium_gir::Inst { result: Some(c_tmax), op: Op::Const(1.0f32.to_bits()) }),
+        Node::Inst(atrium_gir::Inst { result: Some(c_origin), op: Op::Construct(vec![c_f0, c_f0, c_f0]) }),
+        Node::Inst(atrium_gir::Inst { result: Some(c_dir), op: Op::Construct(vec![c_f0, c_f0, c_fn1]) }),
+        Node::Inst(atrium_gir::Inst {
+            result: None,
+            op: Op::TraceRay {
+                accel: (0, 0),
+                ray_flags: c0,
+                cull_mask: c_ff,
+                sbt_offset: c0,
+                sbt_stride: c1,
+                miss_index: c0,
+                origin: c_origin,
+                t_min: c_f0,
+                direction: c_dir,
+                t_max: c_tmax,
+                payload: 0,
+            },
+        }),
+    ]);
+    let pv = rg.new_value(Ty::V(atrium_gir::Scalar::I32, 4));
+    let px = rg.new_value(Ty::I32);
+    rg.body.push(Node::Inst(atrium_gir::Inst { result: Some(pv), op: Op::Load(Space::RayPayload(0), c0) }));
+    rg.body.push(Node::Inst(atrium_gir::Inst { result: Some(px), op: Op::Extract(pv, 3) }));
+    rg.body.push(Node::Inst(atrium_gir::Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 1 }, c0, px) }));
+    rg.body.push(Node::Inst(atrium_gir::Inst { result: None, op: Op::Return }));
+
+    let mut ms = mk_fn("ms", Stage::Miss);
+    ms.privates = vec![16];
+    ms.body.push(Node::Inst(atrium_gir::Inst { result: None, op: Op::Return }));
+
+    let mut isect = mk_fn("isect", Stage::Intersection);
+    isect.privates = vec![16];
+    let iz = isect.new_value(Ty::I32);
+    let i42 = isect.new_value(Ty::I32);
+    let ivec = isect.new_value(Ty::V(atrium_gir::Scalar::I32, 4));
+    let it = isect.new_value(Ty::F32);
+    let irep = isect.new_value(Ty::BOOL);
+    isect.body.extend([
+        Node::Inst(atrium_gir::Inst { result: Some(iz), op: Op::Const(0) }),
+        Node::Inst(atrium_gir::Inst { result: Some(i42), op: Op::Const(42) }),
+        Node::Inst(atrium_gir::Inst { result: Some(ivec), op: Op::Construct(vec![i42, i42, i42, i42]) }),
+        Node::Inst(atrium_gir::Inst { result: None, op: Op::Store(Space::HitAttribute(0), iz, ivec) }),
+        Node::Inst(atrium_gir::Inst { result: Some(it), op: Op::Const(0.5f32.to_bits()) }),
+        Node::Inst(atrium_gir::Inst { result: Some(irep), op: Op::ReportIntersection { hit_t: it, hit_kind: iz } }),
+        Node::Inst(atrium_gir::Inst { result: None, op: Op::Return }),
+    ]);
+
+    let mut ch = mk_fn("ch", Stage::ClosestHit);
+    ch.buffers = vec![(0, 2)];
+    ch.privates = vec![16, 16];
+    let cz = ch.new_value(Ty::I32);
+    let c_ff2 = ch.new_value(Ty::I32);
+    let cf0 = ch.new_value(Ty::F32);
+    let cf1 = ch.new_value(Ty::F32);
+    let c_vec0 = ch.new_value(Ty::V(atrium_gir::Scalar::F32, 3));
+    let ha = ch.new_value(Ty::V(atrium_gir::Scalar::I32, 4));
+    let proceeded = ch.new_value(Ty::BOOL);
+    ch.body.extend([
+        Node::Inst(atrium_gir::Inst { result: Some(cz), op: Op::Const(0) }),
+        Node::Inst(atrium_gir::Inst { result: Some(c_ff2), op: Op::Const(0xff) }),
+        Node::Inst(atrium_gir::Inst { result: Some(cf0), op: Op::Const(0.0f32.to_bits()) }),
+        Node::Inst(atrium_gir::Inst { result: Some(cf1), op: Op::Const(1.0f32.to_bits()) }),
+        Node::Inst(atrium_gir::Inst { result: Some(c_vec0), op: Op::Construct(vec![cf0, cf0, cf0]) }),
+        Node::Inst(atrium_gir::Inst {
+            result: None,
+            op: Op::RayQueryInitialize {
+                rq: 0,
+                accel: (0, 2),
+                ray_flags: cz,
+                cull_mask: c_ff2,
+                origin: c_vec0,
+                t_min: cf0,
+                direction: c_vec0,
+                t_max: cf1,
+            },
+        }),
+        Node::Inst(atrium_gir::Inst { result: Some(proceeded), op: Op::RayQueryProceed(0) }),
+        Node::Inst(atrium_gir::Inst { result: Some(ha), op: Op::Load(Space::HitAttribute(0), cz) }),
+        Node::Inst(atrium_gir::Inst { result: None, op: Op::Store(Space::RayPayload(0), cz, ha) }),
+        Node::Inst(atrium_gir::Inst { result: None, op: Op::Return }),
+    ]);
+
+    let linked = link_rt_uber_gir(&RtPipelineDesc {
+        raygen: &rg,
+        miss: &[&ms],
+        hit_groups: &[
+            RtHitGroup { closest_hit: Some(&ch), any_hit: None, intersection: Some(&isect) },
+            RtHitGroup { closest_hit: None, any_hit: None, intersection: None },
+        ],
+        callables: &[],
+        sbt: RtSbtConfig::default(),
+    })
+    .unwrap();
+    // Verify RayQueryGet(Barycentrics) store is guarded inside an If node checking comm_type == 1.
+    fn bary_store_guarded(nodes: &[Node], under_comm_if: bool) -> bool {
+        nodes.iter().any(|n| match n {
+            Node::Inst(i) => under_comm_if && matches!(i.op, Op::RayQueryGet { field: atrium_gir::RayQueryField::Barycentrics, committed: Some(_), .. }),
+            Node::If { cond, then, els, .. } => {
+                let _ = cond;
+                bary_store_guarded(then, true) || bary_store_guarded(els, true)
+            }
+            Node::Loop { body, .. } => bary_store_guarded(body, under_comm_if),
+        })
+    }
+    assert!(bary_store_guarded(&linked.body, false), "Barycentrics store must be guarded by triangle IntersectionType check");
+    let mut gir = linked;
+    passes::optimize(&mut gir);
+    let bin = compile_rt_uber_kernel(
+        &RtPipelineDesc {
+            raygen: &rg,
+            miss: &[&ms],
+            hit_groups: &[
+                RtHitGroup { closest_hit: Some(&ch), any_hit: None, intersection: Some(&isect) },
+                RtHitGroup { closest_hit: None, any_hit: None, intersection: None },
+            ],
+            callables: &[],
+            sbt: RtSbtConfig::default(),
+        },
+        &Options::default(),
+    )
+    .unwrap();
+    let text = listing(&bin.code);
+    assert!(!text.contains('<'), "decode error:\n{text}");
 }

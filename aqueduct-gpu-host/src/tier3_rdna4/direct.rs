@@ -8829,6 +8829,7 @@ mod tests {
         let rg = build_rt_noop(ExecutionModel::RayGenerationKHR);
         let miss = build_rt_noop(ExecutionModel::MissKHR);
         let ch = build_rt_noop(ExecutionModel::ClosestHitKHR);
+        let isect = build_rt_noop(ExecutionModel::IntersectionKHR);
 
         let rt_req = RtPipelineCreatePayload {
             pipeline_id: ResourceId(55),
@@ -8837,21 +8838,23 @@ mod tests {
                 RtShaderStageDesc { stage: 0, shader_id: ResourceId(1), entry_point: "main".into(), spec_overrides: vec![] },
                 RtShaderStageDesc { stage: 3, shader_id: ResourceId(2), entry_point: "main".into(), spec_overrides: vec![] },
                 RtShaderStageDesc { stage: 2, shader_id: ResourceId(3), entry_point: "main".into(), spec_overrides: vec![] },
+                RtShaderStageDesc { stage: 4, shader_id: ResourceId(4), entry_point: "main".into(), spec_overrides: vec![] },
             ],
             groups: vec![
                 RtShaderGroupDesc { group_type: 0, general_shader: 0, closest_hit_shader: u32::MAX, any_hit_shader: u32::MAX, intersection_shader: u32::MAX },
                 RtShaderGroupDesc { group_type: 0, general_shader: 1, closest_hit_shader: u32::MAX, any_hit_shader: u32::MAX, intersection_shader: u32::MAX },
                 RtShaderGroupDesc { group_type: 1, general_shader: u32::MAX, closest_hit_shader: 2, any_hit_shader: u32::MAX, intersection_shader: u32::MAX },
+                RtShaderGroupDesc { group_type: 2, general_shader: u32::MAX, closest_hit_shader: u32::MAX, any_hit_shader: u32::MAX, intersection_shader: 3 },
             ],
             max_ray_recursion_depth: 1,
             state_blob: vec![],
         };
-        let prep = PreparedRtPipeline::from_payload(&rt_req, &[rg, miss, ch]).unwrap();
+        let prep = PreparedRtPipeline::from_payload(&rt_req, &[rg, miss, ch, isect]).unwrap();
         let bin = prep.compile_variant(0, atrium_rdna4_compiler::RtSbtConfig::default()).unwrap();
         assert!(!bin.code.is_empty());
-        let (handles, stride) = pack_rt_handles(55, &prep.group_handles, 0, 3).unwrap();
+        let (handles, stride) = pack_rt_handles(55, &prep.group_handles, 0, 4).unwrap();
         assert_eq!(stride, 32);
-        assert_eq!(handles.len(), 96);
+        assert_eq!(handles.len(), 128);
     }
 
     #[test]

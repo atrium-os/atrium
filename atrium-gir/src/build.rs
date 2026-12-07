@@ -146,6 +146,7 @@ fn successors(b: &spv::Block) -> Vec<B> {
 fn map_ty(t: &spv::Type) -> Result<Ty, BuildError> {
     use spv::{Type as T, VecElement as E};
     let e = |e: &E| match e {
+        E::F16 => Ok(Scalar::F16),
         E::F32 => Ok(Scalar::F32),
         E::I8 | E::U8 => Ok(Scalar::I8),
         E::I16 | E::U16 => Ok(Scalar::I16),
@@ -971,10 +972,29 @@ impl<'a> Builder<'a> {
                 let dst_ty = rt()?;
                 if src_ty == dst_ty {
                     Val::V(x)
-                } else if src_ty == Ty::F16 && dst_ty == Ty::F32 {
-                    Val::V(self.emit(r, Ty::F32, Op::Conv(ConvOp::F16ToF32, x)))
-                } else if src_ty == Ty::F32 && dst_ty == Ty::F16 {
-                    Val::V(self.emit(r, Ty::F16, Op::Conv(ConvOp::F32ToF16, x)))
+                } else if src_ty.comps() == dst_ty.comps()
+                    && matches!(
+                        (src_ty.scalar(), dst_ty.scalar()),
+                        (Scalar::F16, Scalar::F32) | (Scalar::F32, Scalar::F16)
+                    )
+                {
+                    let conv = if src_ty.scalar() == Scalar::F16 {
+                        ConvOp::F16ToF32
+                    } else {
+                        ConvOp::F32ToF16
+                    };
+                    if src_ty.comps() == 1 {
+                        Val::V(self.emit(r, dst_ty, Op::Conv(conv, x)))
+                    } else {
+                        let dst_scalar = Ty::S(dst_ty.scalar());
+                        let parts: Vec<ValueId> = (0..src_ty.comps())
+                            .map(|i| {
+                                let c = self.comp(r, x, i);
+                                self.emit(r, dst_scalar, Op::Conv(conv, c))
+                            })
+                            .collect();
+                        Val::V(self.emit(r, dst_ty, Op::Construct(parts)))
+                    }
                 } else {
                     return unsup(format!("float conversion {src_ty} -> {dst_ty} ({k:?})"));
                 }

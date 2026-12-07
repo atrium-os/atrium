@@ -712,7 +712,7 @@ impl InterfaceContext {
                     // matrices and structs.  Offsets are
                     // assigned in declaration order, each var
                     // aligned to min(size,16).max(4).next_power_of_two().
-                    let size = aggregate_type_size_checked(module, types, *pointee_id)?;
+                    let size = aggregate_type_size_checked(module, types, constants, *pointee_id)?;
                     let align = size.min(16).max(4).next_power_of_two();
                     let aligned = ctx
                         .workgroup_size
@@ -882,7 +882,7 @@ pub(crate) fn elem_byte_size(e: atrium_spv_ir::VecElement) -> u32 {
     use atrium_spv_ir::VecElement as E;
     match e {
         E::I8 | E::U8 => 1,
-        E::I16 | E::U16 => 2,
+        E::I16 | E::U16 | E::F16 => 2,
         E::F32 | E::I32 | E::U32 => 4,
         E::F64 => 8,
     }
@@ -933,15 +933,17 @@ const MAX_AGGREGATE_TYPE_DEPTH: u32 = 32;
 pub(crate) fn aggregate_type_size_checked(
     module: &Module,
     types: &TypeContext,
+    constants: Option<&crate::constants::ConstantContext>,
     type_id: Word,
 ) -> Result<u32, FrontendError> {
     let mut visiting = Vec::new();
-    aggregate_type_size_inner(module, types, type_id, &mut visiting, 0)
+    aggregate_type_size_inner(module, types, constants, type_id, &mut visiting, 0)
 }
 
 fn aggregate_type_size_inner(
     module: &Module,
     types: &TypeContext,
+    constants: Option<&crate::constants::ConstantContext>,
     type_id: Word,
     visiting: &mut Vec<Word>,
     depth: u32,
@@ -969,8 +971,25 @@ fn aggregate_type_size_inner(
                     Some(Operand::IdRef(id)) => *id,
                     _ => return Ok(0),
                 };
-                let count = constant_u32_value(module, len_id).unwrap_or(0);
-                let elem_sz = aggregate_type_size_inner(module, types, elem, visiting, depth + 1)?;
+                let count = constants
+                    .and_then(|c| c.get(len_id))
+                    .and_then(|c| match &c.kind {
+                        crate::constants::ConstantKind::Scalar(atrium_spv_ir::Op::ConstInt {
+                            value,
+                            ..
+                        }) => u32::try_from(*value).ok(),
+                        _ => None,
+                    })
+                    .or_else(|| constant_u32_value(module, len_id))
+                    .unwrap_or(0);
+                let elem_sz = aggregate_type_size_inner(
+                    module,
+                    types,
+                    constants,
+                    elem,
+                    visiting,
+                    depth + 1,
+                )?;
                 let stride = types.array_stride(type_id).unwrap_or(elem_sz).max(elem_sz);
                 stride.checked_mul(count).ok_or_else(|| {
                     FrontendError::Unsupported("aggregate array size overflow".into())
@@ -986,7 +1005,14 @@ fn aggregate_type_size_inner(
                     Some(Operand::LiteralBit32(c)) => *c,
                     _ => return Ok(0),
                 };
-                let col_sz = aggregate_type_size_inner(module, types, col, visiting, depth + 1)?;
+                let col_sz = aggregate_type_size_inner(
+                    module,
+                    types,
+                    constants,
+                    col,
+                    visiting,
+                    depth + 1,
+                )?;
                 col_sz.checked_mul(count).ok_or_else(|| {
                     FrontendError::Unsupported("aggregate matrix size overflow".into())
                 })
@@ -995,7 +1021,14 @@ fn aggregate_type_size_inner(
                 let mut total = 0u32;
                 for op in &raw.operands {
                     if let Operand::IdRef(member_ty) = op {
-                        let msz = aggregate_type_size_inner(module, types, *member_ty, visiting, depth + 1)?;
+                        let msz = aggregate_type_size_inner(
+                            module,
+                            types,
+                            constants,
+                            *member_ty,
+                            visiting,
+                            depth + 1,
+                        )?;
                         let align = msz.clamp(1, 16).next_power_of_two();
                         total = total
                             .checked_next_multiple_of(align)
@@ -1023,7 +1056,7 @@ pub(crate) fn aggregate_type_size(
     types: &TypeContext,
     type_id: Word,
 ) -> u32 {
-    aggregate_type_size_checked(module, types, type_id).unwrap_or(0)
+    aggregate_type_size_checked(module, types, None, type_id).unwrap_or(0)
 }
 
 /// Canonical byte offsets of the stage built-ins inside an output

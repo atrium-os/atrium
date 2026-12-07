@@ -1083,9 +1083,18 @@ fn translate_inst(
             let op = match spv_inst.class.opcode {
                 SpvOp::FConvert => {
                     let kind = match &result_ty {
-                        Type::F16 => atrium_spv_ir::FloatKind::F16,
-                        Type::F32 => atrium_spv_ir::FloatKind::F32,
-                        Type::F64 => atrium_spv_ir::FloatKind::F64,
+                        Type::F16
+                        | Type::Vec2(VecElement::F16)
+                        | Type::Vec3(VecElement::F16)
+                        | Type::Vec4(VecElement::F16) => atrium_spv_ir::FloatKind::F16,
+                        Type::F32
+                        | Type::Vec2(VecElement::F32)
+                        | Type::Vec3(VecElement::F32)
+                        | Type::Vec4(VecElement::F32) => atrium_spv_ir::FloatKind::F32,
+                        Type::F64
+                        | Type::Vec2(VecElement::F64)
+                        | Type::Vec3(VecElement::F64)
+                        | Type::Vec4(VecElement::F64) => atrium_spv_ir::FloatKind::F64,
                         other => return Err(FrontendError::Unsupported(format!(
                             "FConvert {:?} -> {:?}", src.ty, other))),
                     };
@@ -1385,12 +1394,11 @@ fn translate_inst(
             Ok(())
         }
         SpvOp::BitCount => {
-            // SWAR popcount on u32:
+            // SWAR popcount on 32-bit int scalar or vec2/vec3/vec4:
             //   x = x - ((x >> 1) & 0x55555555)
             //   x = (x & 0x33333333) + ((x >> 2) & 0x33333333)
             //   x = (x + (x >> 4)) & 0x0F0F0F0F
             //   x = (x * 0x01010101) >> 24
-            // All ops already lowered on both backends.
             let result_id = spv_inst.result_id.ok_or_else(||
                 FrontendError::Malformed("BitCount without result id".into()))?;
             let result_ty_id = spv_inst.result_type.ok_or_else(||
@@ -1399,52 +1407,104 @@ fn translate_inst(
             let x_id = expect_id(&spv_inst.operands, 0)?;
             let x = resolve_value(x_id, types, constants, id_map,
                 next_value_id, insts, source_spirv_offset)?;
-            // s1 = x >> 1
-            let c1 = push_ci32(1, source_spirv_offset, insts, next_value_id);
-            let s1 = push_i32(Op::LShr(x.clone(), c1),
-                source_spirv_offset, insts, next_value_id);
-            let m_5 = push_ci32(0x5555_5555, source_spirv_offset, insts, next_value_id);
-            let s1_m = push_i32(Op::BitAnd(s1, m_5),
-                source_spirv_offset, insts, next_value_id);
-            let x1 = push_i32(Op::ISub(x, s1_m),
-                source_spirv_offset, insts, next_value_id);
-            // m_3 = 0x33333333
-            let c2 = push_ci32(2, source_spirv_offset, insts, next_value_id);
-            let m_3a = push_ci32(0x3333_3333, source_spirv_offset, insts, next_value_id);
-            let m_3b = push_ci32(0x3333_3333, source_spirv_offset, insts, next_value_id);
-            let s2 = push_i32(Op::LShr(x1.clone(), c2),
-                source_spirv_offset, insts, next_value_id);
-            let s2_m = push_i32(Op::BitAnd(s2, m_3a),
-                source_spirv_offset, insts, next_value_id);
-            let x1_m = push_i32(Op::BitAnd(x1, m_3b),
-                source_spirv_offset, insts, next_value_id);
-            let x2 = push_i32(Op::IAdd(x1_m, s2_m),
-                source_spirv_offset, insts, next_value_id);
-            // x = (x + (x >> 4)) & 0x0F0F0F0F
-            let c4 = push_ci32(4, source_spirv_offset, insts, next_value_id);
-            let s4 = push_i32(Op::LShr(x2.clone(), c4),
-                source_spirv_offset, insts, next_value_id);
-            let xs4 = push_i32(Op::IAdd(x2, s4),
-                source_spirv_offset, insts, next_value_id);
-            let m_f = push_ci32(0x0F0F_0F0F, source_spirv_offset, insts, next_value_id);
-            let x3 = push_i32(Op::BitAnd(xs4, m_f),
-                source_spirv_offset, insts, next_value_id);
-            // x = (x * 0x01010101) >> 24
-            let m_1 = push_ci32(0x0101_0101, source_spirv_offset, insts, next_value_id);
-            let xm = push_i32(Op::IMul(x3, m_1),
-                source_spirv_offset, insts, next_value_id);
-            let c24 = push_ci32(24, source_spirv_offset, insts, next_value_id);
-            let result = Value {
-                id: ValueId(*next_value_id),
-                ty: result_ty,
+            let emit_scalar = |elem: Value,
+                               elem_ty: &Type,
+                               kind: atrium_spv_ir::IntKind,
+                               insts: &mut Vec<Inst>,
+                               next_value_id: &mut u32|
+             -> Value {
+                let push_el = |op: Op, insts: &mut Vec<Inst>, next_value_id: &mut u32| -> Value {
+                    let id = ValueId(*next_value_id);
+                    *next_value_id += 1;
+                    let v = Value { id, ty: elem_ty.clone() };
+                    insts.push(Inst { op, result: Some(v.clone()), source_spirv_offset });
+                    v
+                };
+                let elem = if &elem.ty == elem_ty {
+                    elem
+                } else {
+                    push_el(Op::Bitcast(elem, elem_ty.clone()), insts, next_value_id)
+                };
+                let c1 = push_ci(1, kind, source_spirv_offset, insts, next_value_id);
+                let s1 = push_el(Op::LShr(elem.clone(), c1), insts, next_value_id);
+                let m_5 = push_ci(0x5555_5555, kind, source_spirv_offset, insts, next_value_id);
+                let s1_m = push_el(Op::BitAnd(s1, m_5), insts, next_value_id);
+                let x1 = push_el(Op::ISub(elem, s1_m), insts, next_value_id);
+                let c2 = push_ci(2, kind, source_spirv_offset, insts, next_value_id);
+                let m_3 = push_ci(0x3333_3333, kind, source_spirv_offset, insts, next_value_id);
+                let s2 = push_el(Op::LShr(x1.clone(), c2), insts, next_value_id);
+                let s2_m = push_el(Op::BitAnd(s2, m_3.clone()), insts, next_value_id);
+                let x1_m = push_el(Op::BitAnd(x1, m_3), insts, next_value_id);
+                let x2 = push_el(Op::IAdd(x1_m, s2_m), insts, next_value_id);
+                let c4 = push_ci(4, kind, source_spirv_offset, insts, next_value_id);
+                let s4 = push_el(Op::LShr(x2.clone(), c4), insts, next_value_id);
+                let xs4 = push_el(Op::IAdd(x2, s4), insts, next_value_id);
+                let m_f = push_ci(0x0F0F_0F0F, kind, source_spirv_offset, insts, next_value_id);
+                let x3 = push_el(Op::BitAnd(xs4, m_f), insts, next_value_id);
+                let m_1 = push_ci(0x0101_0101, kind, source_spirv_offset, insts, next_value_id);
+                let xm = push_el(Op::IMul(x3, m_1), insts, next_value_id);
+                let c24 = push_ci(24, kind, source_spirv_offset, insts, next_value_id);
+                push_el(Op::LShr(xm, c24), insts, next_value_id)
             };
-            *next_value_id += 1;
-            id_map.insert(result_id, result.clone());
-            insts.push(Inst {
-                op: Op::LShr(xm, c24),
-                result: Some(result),
-                source_spirv_offset,
-            });
+            let op = match &result_ty {
+                Type::I32 | Type::U32 => {
+                    let kind = if result_ty == Type::U32 {
+                        atrium_spv_ir::IntKind::U32
+                    } else {
+                        atrium_spv_ir::IntKind::I32
+                    };
+                    let val = emit_scalar(x, &result_ty, kind, insts, next_value_id);
+                    id_map.insert(result_id, val);
+                    return Ok(());
+                }
+                Type::Vec2(e) | Type::Vec3(e) | Type::Vec4(e)
+                    if matches!(e, VecElement::I32 | VecElement::U32) =>
+                {
+                    let n = match &result_ty {
+                        Type::Vec2(_) => 2,
+                        Type::Vec3(_) => 3,
+                        Type::Vec4(_) => 4,
+                        _ => unreachable!(),
+                    };
+                    let (dst_elem_ty, kind) = if *e == VecElement::U32 {
+                        (Type::U32, atrium_spv_ir::IntKind::U32)
+                    } else {
+                        (Type::I32, atrium_spv_ir::IntKind::I32)
+                    };
+                    let src_elem_ty = match &x.ty {
+                        Type::Vec2(se) | Type::Vec3(se) | Type::Vec4(se)
+                            if matches!(se, VecElement::I32 | VecElement::U32) =>
+                        {
+                            if *se == VecElement::U32 { Type::U32 } else { Type::I32 }
+                        }
+                        other => {
+                            return Err(FrontendError::Unsupported(format!(
+                                "BitCount vector base expected 32-bit int vector, got {other:?}"
+                            )));
+                        }
+                    };
+                    let mut lanes = Vec::with_capacity(n);
+                    for i in 0..n {
+                        let lid = ValueId(*next_value_id);
+                        *next_value_id += 1;
+                        let lv = Value { id: lid, ty: src_elem_ty.clone() };
+                        insts.push(Inst {
+                            op: Op::VectorExtract { vector: x.clone(), index: i as u32 },
+                            result: Some(lv.clone()),
+                            source_spirv_offset,
+                        });
+                        lanes.push(emit_scalar(lv, &dst_elem_ty, kind, insts, next_value_id));
+                    }
+                    Op::ConstVec(lanes)
+                }
+                other => {
+                    return Err(FrontendError::Unsupported(format!(
+                        "BitCount requires 32-bit int scalar or vector, got {other:?}"
+                    )));
+                }
+            };
+            let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+            insts.push(Inst { op, result: Some(result), source_spirv_offset });
             Ok(())
         }
         // Int↔float conversions.
@@ -3873,6 +3933,45 @@ fn translate_inst(
                 source_spirv_offset,
             });
             Ok(())
+        }
+        SpvOp::GroupNonUniformBallotBitExtract => {
+            let result_id = spv_inst.result_id.ok_or_else(||
+                FrontendError::Malformed(
+                    "GroupNonUniformBallotBitExtract without result id".into()))?;
+            let result_type_id = spv_inst.result_type.ok_or_else(||
+                FrontendError::Malformed(
+                    "GroupNonUniformBallotBitExtract without result type".into()))?;
+            let result_ty = types.get(result_type_id)?.clone();
+            let val_id = expect_id(&spv_inst.operands, 1)?;
+            let idx_id = expect_id(&spv_inst.operands, 2)?;
+            let val = resolve_value(val_id, types, constants, id_map,
+                next_value_id, insts, source_spirv_offset)?;
+            let idx = resolve_value(idx_id, types, constants, id_map,
+                next_value_id, insts, source_spirv_offset)?;
+            emit_ballot_bit_extract(
+                "GroupNonUniformBallotBitExtract",
+                val, idx, result_ty, result_id, id_map, next_value_id, insts,
+                source_spirv_offset,
+            )
+        }
+        SpvOp::GroupNonUniformInverseBallot => {
+            let result_id = spv_inst.result_id.ok_or_else(||
+                FrontendError::Malformed(
+                    "GroupNonUniformInverseBallot without result id".into()))?;
+            let result_type_id = spv_inst.result_type.ok_or_else(||
+                FrontendError::Malformed(
+                    "GroupNonUniformInverseBallot without result type".into()))?;
+            let result_ty = types.get(result_type_id)?.clone();
+            let val_id = expect_id(&spv_inst.operands, 1)?;
+            let val = resolve_value(val_id, types, constants, id_map,
+                next_value_id, insts, source_spirv_offset)?;
+            let idx = push_ci(0, atrium_spv_ir::IntKind::U32,
+                source_spirv_offset, insts, next_value_id);
+            emit_ballot_bit_extract(
+                "GroupNonUniformInverseBallot",
+                val, idx, result_ty, result_id, id_map, next_value_id, insts,
+                source_spirv_offset,
+            )
         }
         SpvOp::GroupNonUniformIAdd
         | SpvOp::GroupNonUniformFAdd
@@ -7292,6 +7391,103 @@ fn is_group_non_uniform(op: SpvOp) -> bool {
     format!("{op:?}").starts_with("GroupNonUniform")
 }
 
+/// Extract bit `idx` (modulo 128; indices >= 128 yield false) from a
+/// `uvec4`/`ivec4` subgroup ballot mask into a `bool`.
+#[allow(clippy::too_many_arguments)]
+fn emit_ballot_bit_extract(
+    name: &str,
+    val: Value,
+    idx: Value,
+    result_ty: Type,
+    result_id: Word,
+    id_map: &mut HashMap<Word, Value>,
+    next_value_id: &mut u32,
+    insts: &mut Vec<Inst>,
+    source_spirv_offset: u32,
+) -> Result<(), FrontendError> {
+    if result_ty != Type::Bool {
+        return Err(FrontendError::Unsupported(format!(
+            "{name} expects bool result type, got {result_ty:?}"
+        )));
+    }
+    let elem_ty = match &val.ty {
+        Type::Vec4(VecElement::U32) => Type::U32,
+        Type::Vec4(VecElement::I32) => Type::I32,
+        other => {
+            return Err(FrontendError::Unsupported(format!(
+                "{name} expects uvec4/ivec4 ballot value, got {other:?}"
+            )));
+        }
+    };
+    if !matches!(idx.ty, Type::U32 | Type::I32) {
+        return Err(FrontendError::Unsupported(format!(
+            "{name} expects 32-bit integer bit index, got {:?}",
+            idx.ty
+        )));
+    }
+    let as_u32 = |v: Value, insts: &mut Vec<Inst>, next_value_id: &mut u32| -> Value {
+        if v.ty == Type::U32 {
+            v
+        } else {
+            push_u32(Op::Bitcast(v, Type::U32), source_spirv_offset, insts, next_value_id)
+        }
+    };
+    let idx_u = as_u32(idx, insts, next_value_id);
+    let mut words = Vec::with_capacity(4);
+    for lane in 0..4u32 {
+        let w_id = ValueId(*next_value_id);
+        *next_value_id += 1;
+        let w = Value { id: w_id, ty: elem_ty.clone() };
+        insts.push(Inst {
+            op: Op::VectorExtract { vector: val.clone(), index: lane },
+            result: Some(w.clone()),
+            source_spirv_offset,
+        });
+        words.push(as_u32(w, insts, next_value_id));
+    }
+    let c0 = push_ci(0, atrium_spv_ir::IntKind::U32, source_spirv_offset, insts, next_value_id);
+    let c1 = push_ci(1, atrium_spv_ir::IntKind::U32, source_spirv_offset, insts, next_value_id);
+    let c2 = push_ci(2, atrium_spv_ir::IntKind::U32, source_spirv_offset, insts, next_value_id);
+    let c3 = push_ci(3, atrium_spv_ir::IntKind::U32, source_spirv_offset, insts, next_value_id);
+    let c5 = push_ci(5, atrium_spv_ir::IntKind::U32, source_spirv_offset, insts, next_value_id);
+    let c31 = push_ci(31, atrium_spv_ir::IntKind::U32, source_spirv_offset, insts, next_value_id);
+    let word_idx = push_u32(Op::LShr(idx_u.clone(), c5), source_spirv_offset, insts, next_value_id);
+    let bit_idx = push_u32(Op::BitAnd(idx_u, c31), source_spirv_offset, insts, next_value_id);
+    let eq3 = push_bool(Op::IEq(word_idx.clone(), c3), source_spirv_offset, insts, next_value_id);
+    let s3 = push_u32(
+        Op::Select { cond: eq3, t_val: words.pop().unwrap(), f_val: c0.clone() },
+        source_spirv_offset,
+        insts,
+        next_value_id,
+    );
+    let eq2 = push_bool(Op::IEq(word_idx.clone(), c2), source_spirv_offset, insts, next_value_id);
+    let s2 = push_u32(
+        Op::Select { cond: eq2, t_val: words.pop().unwrap(), f_val: s3 },
+        source_spirv_offset,
+        insts,
+        next_value_id,
+    );
+    let eq1 = push_bool(Op::IEq(word_idx.clone(), c1.clone()), source_spirv_offset, insts, next_value_id);
+    let s1 = push_u32(
+        Op::Select { cond: eq1, t_val: words.pop().unwrap(), f_val: s2 },
+        source_spirv_offset,
+        insts,
+        next_value_id,
+    );
+    let eq0 = push_bool(Op::IEq(word_idx, c0.clone()), source_spirv_offset, insts, next_value_id);
+    let word = push_u32(
+        Op::Select { cond: eq0, t_val: words.pop().unwrap(), f_val: s1 },
+        source_spirv_offset,
+        insts,
+        next_value_id,
+    );
+    let shifted = push_u32(Op::LShr(word, bit_idx), source_spirv_offset, insts, next_value_id);
+    let bit = push_u32(Op::BitAnd(shifted, c1), source_spirv_offset, insts, next_value_id);
+    let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+    insts.push(Inst { op: Op::INe(bit, c0), result: Some(result), source_spirv_offset });
+    Ok(())
+}
+
 /// `OpGroupNonUniform*` with real multi-lane semantics: one
 /// `Op::Subgroup` carrying the operands after the scope (and
 /// the group operation). The execution scope must be Subgroup.
@@ -7312,6 +7508,44 @@ fn translate_native_subgroup(
     let result_type_id = spv_inst.result_type.ok_or_else(||
         FrontendError::Malformed(format!("{name} without result type")))?;
     let result_ty = types.get(result_type_id)?.clone();
+    // Execution scope: must be Subgroup (3).
+    let scope_id = match spv_inst.operands.first() {
+        Some(Operand::IdScope(id)) | Some(Operand::IdRef(id)) => *id,
+        other => return Err(FrontendError::Malformed(format!("{name} scope operand {other:?}"))),
+    };
+    if let Some(v) = constants.get(scope_id).and_then(|c| match &c.kind {
+        crate::constants::ConstantKind::Scalar(Op::ConstInt { value, .. }) => Some(*value),
+        _ => None,
+    }) {
+        if v != 3 {
+            return Err(FrontendError::Unsupported(format!("{name} with execution scope {v} (only Subgroup)")));
+        }
+    }
+    match spv_inst.class.opcode {
+        SpvOp::GroupNonUniformBallotBitExtract => {
+            let val_id = expect_id(&spv_inst.operands, 1)?;
+            let idx_id = expect_id(&spv_inst.operands, 2)?;
+            let val = resolve_value(val_id, types, constants, id_map, next_value_id, insts, source_spirv_offset)?;
+            let idx = resolve_value(idx_id, types, constants, id_map, next_value_id, insts, source_spirv_offset)?;
+            return emit_ballot_bit_extract(
+                &name, val, idx, result_ty, result_id, id_map, next_value_id, insts, source_spirv_offset,
+            );
+        }
+        SpvOp::GroupNonUniformInverseBallot => {
+            let val_id = expect_id(&spv_inst.operands, 1)?;
+            let val = resolve_value(val_id, types, constants, id_map, next_value_id, insts, source_spirv_offset)?;
+            let idx = push_u32(
+                Op::LoadBuiltin(atrium_spv_ir::BuiltinKind::SubgroupLocalInvocationId),
+                source_spirv_offset,
+                insts,
+                next_value_id,
+            );
+            return emit_ballot_bit_extract(
+                &name, val, idx, result_ty, result_id, id_map, next_value_id, insts, source_spirv_offset,
+            );
+        }
+        _ => {}
+    }
     let arith = |o: SpvOp| -> Option<A> {
         Some(match o {
             SpvOp::GroupNonUniformIAdd => A::IAdd,
@@ -7362,19 +7596,6 @@ fn translate_native_subgroup(
             None => return Err(FrontendError::Unsupported(format!("{name} with native subgroups"))),
         },
     };
-    // Execution scope: must be Subgroup (3).
-    let scope_id = match spv_inst.operands.first() {
-        Some(Operand::IdScope(id)) | Some(Operand::IdRef(id)) => *id,
-        other => return Err(FrontendError::Malformed(format!("{name} scope operand {other:?}"))),
-    };
-    if let Some(v) = constants.get(scope_id).and_then(|c| match &c.kind {
-        crate::constants::ConstantKind::Scalar(Op::ConstInt { value, .. }) => Some(*value),
-        _ => None,
-    }) {
-        if v != 3 {
-            return Err(FrontendError::Unsupported(format!("{name} with execution scope {v} (only Subgroup)")));
-        }
-    }
     let mut args = vec![];
     for k in 0..nargs {
         let id = expect_id(&spv_inst.operands, first + k)?;

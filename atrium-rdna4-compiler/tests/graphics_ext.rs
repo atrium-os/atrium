@@ -649,3 +649,184 @@ fn bvec2_bvec3_bvec4_construct_select_and_store_compile() {
     let text = listing(&bin.code);
     assert!(!text.contains('<'), "decode error:\n{text}");
 }
+
+#[test]
+fn f16vec2_f16vec3_f16vec4_ssbo_convert_and_load_store_compile() {
+    use rspirv::binary::Assemble;
+    use rspirv::spirv::{
+        AddressingModel, Capability, Decoration, ExecutionModel, FunctionControl, MemoryModel,
+        StorageClass,
+    };
+
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::Float16);
+    b.capability(Capability::StorageBuffer16BitAccess);
+    b.extension("SPV_KHR_16bit_storage");
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let u32_t = b.type_int(32, 0);
+    let f16_t = b.type_float(16, None);
+    let f32_t = b.type_float(32, None);
+    let f16v2 = b.type_vector(f16_t, 2);
+    let f16v3 = b.type_vector(f16_t, 3);
+    let f16v4 = b.type_vector(f16_t, 4);
+    let f32v2 = b.type_vector(f32_t, 2);
+    let f32v3 = b.type_vector(f32_t, 3);
+    let f32v4 = b.type_vector(f32_t, 4);
+
+    let buf_struct = b.type_struct([f16v2, f16v3, f16v4]);
+    b.decorate(buf_struct, Decoration::Block, []);
+    b.member_decorate(buf_struct, 0, Decoration::Offset, [rspirv::dr::Operand::LiteralBit32(0)]);
+    b.member_decorate(buf_struct, 1, Decoration::Offset, [rspirv::dr::Operand::LiteralBit32(8)]);
+    b.member_decorate(buf_struct, 2, Decoration::Offset, [rspirv::dr::Operand::LiteralBit32(16)]);
+    let p_buf = b.type_pointer(None, StorageClass::StorageBuffer, buf_struct);
+    let p_v2 = b.type_pointer(None, StorageClass::StorageBuffer, f16v2);
+    let p_v3 = b.type_pointer(None, StorageClass::StorageBuffer, f16v3);
+    let p_v4 = b.type_pointer(None, StorageClass::StorageBuffer, f16v4);
+    let ssbo = b.variable(p_buf, None, StorageClass::StorageBuffer, None);
+    b.decorate(ssbo, Decoration::DescriptorSet, [rspirv::dr::Operand::LiteralBit32(0)]);
+    b.decorate(ssbo, Decoration::Binding, [rspirv::dr::Operand::LiteralBit32(0)]);
+
+    let c0 = b.constant_bit32(u32_t, 0);
+    let c1 = b.constant_bit32(u32_t, 1);
+    let c2 = b.constant_bit32(u32_t, 2);
+    let fn_t = b.type_function(void, []);
+    let main = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+
+    let ptr2 = b.access_chain(p_v2, None, ssbo, [c0]).unwrap();
+    let v2 = b.load(f16v2, None, ptr2, None, []).unwrap();
+    let f2 = b.f_convert(f32v2, None, v2).unwrap();
+    let f2_add = b.f_add(f32v2, None, f2, f2).unwrap();
+    let h2_out = b.f_convert(f16v2, None, f2_add).unwrap();
+    b.store(ptr2, h2_out, None, []).unwrap();
+
+    let ptr3 = b.access_chain(p_v3, None, ssbo, [c1]).unwrap();
+    let v3 = b.load(f16v3, None, ptr3, None, []).unwrap();
+    let f3 = b.f_convert(f32v3, None, v3).unwrap();
+    let f3_add = b.f_add(f32v3, None, f3, f3).unwrap();
+    let h3_out = b.f_convert(f16v3, None, f3_add).unwrap();
+    b.store(ptr3, h3_out, None, []).unwrap();
+
+    let ptr4 = b.access_chain(p_v4, None, ssbo, [c2]).unwrap();
+    let v4 = b.load(f16v4, None, ptr4, None, []).unwrap();
+    let f4 = b.f_convert(f32v4, None, v4).unwrap();
+    let f4_add = b.f_add(f32v4, None, f4, f4).unwrap();
+    let h4_out = b.f_convert(f16v4, None, f4_add).unwrap();
+    b.store(ptr4, h4_out, None, []).unwrap();
+
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute, main, "main", []);
+    b.execution_mode(main, rspirv::spirv::ExecutionMode::LocalSize, [1, 1, 1]);
+
+    let bytes: Vec<u8> = b.module().assemble().iter().flat_map(|w| w.to_le_bytes()).collect();
+    let ir = atrium_spv_frontend::translate(&bytes).unwrap();
+    let mut gir = atrium_gir::build::build(&ir, 0).unwrap();
+    atrium_gir::verify::verify(&gir).expect("GIR verification must accept f16vec2/3/4 FConvert");
+    passes::optimize(&mut gir);
+    let bin = compile(&gir).unwrap();
+    let text = listing(&bin.code);
+    assert!(!text.contains('<'), "decode error:\n{text}");
+    assert!(text.contains("GLOBAL_LOAD_U16"), "\n{text}");
+    assert!(text.contains("V_CVT_F32_F16"), "\n{text}");
+    assert!(text.contains("V_CVT_F16_F32"), "\n{text}");
+    assert!(text.contains("GLOBAL_STORE_B16"), "\n{text}");
+}
+
+#[test]
+fn subgroup_ballot_bit_extract_vector_bitcount_and_spec_lds_compile() {
+    use rspirv::binary::Assemble;
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, ExecutionModel, FunctionControl,
+        MemoryModel, Scope, StorageClass,
+    };
+
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::GroupNonUniform);
+    b.capability(Capability::GroupNonUniformBallot);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let bool_t = b.type_bool();
+    let u32_t = b.type_int(32, 0);
+    let uvec3 = b.type_vector(u32_t, 3);
+    let uvec4 = b.type_vector(u32_t, 4);
+
+    let sc_x = b.spec_constant_bit32(u32_t, 1);
+    let sc_y = b.spec_constant_bit32(u32_t, 1);
+    let sc_z = b.spec_constant_bit32(u32_t, 1);
+    b.decorate(sc_x, Decoration::SpecId, [rspirv::dr::Operand::LiteralBit32(0)]);
+    b.decorate(sc_y, Decoration::SpecId, [rspirv::dr::Operand::LiteralBit32(1)]);
+    b.decorate(sc_z, Decoration::SpecId, [rspirv::dr::Operand::LiteralBit32(2)]);
+    let wg_size = b.spec_constant_composite(uvec3, [sc_x, sc_y, sc_z]);
+    b.decorate(wg_size, Decoration::BuiltIn, [rspirv::dr::Operand::BuiltIn(BuiltIn::WorkgroupSize)]);
+    let push_spec_op = |b: &mut rspirv::dr::Builder,
+                        sub_op: rspirv::spirv::Op,
+                        extra: Vec<rspirv::dr::Operand>|
+     -> u32 {
+        let id = b.spec_constant_op(u32_t, sub_op);
+        let inst = b.module_mut().types_global_values.last_mut().unwrap();
+        inst.operands.extend(extra);
+        id
+    };
+    let wg_x = push_spec_op(&mut b, rspirv::spirv::Op::CompositeExtract, vec![rspirv::dr::Operand::IdRef(wg_size), rspirv::dr::Operand::LiteralBit32(0)]);
+    let wg_y = push_spec_op(&mut b, rspirv::spirv::Op::CompositeExtract, vec![rspirv::dr::Operand::IdRef(wg_size), rspirv::dr::Operand::LiteralBit32(1)]);
+    let wg_xy = push_spec_op(&mut b, rspirv::spirv::Op::IMul, vec![rspirv::dr::Operand::IdRef(wg_x), rspirv::dr::Operand::IdRef(wg_y)]);
+    let wg_arr = b.type_array(u32_t, wg_xy);
+    let p_wg = b.type_pointer(None, StorageClass::Workgroup, wg_arr);
+    let p_wg_u32 = b.type_pointer(None, StorageClass::Workgroup, u32_t);
+    let wg_var = b.variable(p_wg, None, StorageClass::Workgroup, None);
+
+    let rt_arr = b.type_runtime_array(u32_t);
+    b.decorate(rt_arr, Decoration::ArrayStride, [rspirv::dr::Operand::LiteralBit32(4)]);
+    let buf_struct = b.type_struct([rt_arr]);
+    b.decorate(buf_struct, Decoration::BufferBlock, []);
+    b.member_decorate(buf_struct, 0, Decoration::Offset, [rspirv::dr::Operand::LiteralBit32(0)]);
+    let p_buf = b.type_pointer(None, StorageClass::Uniform, buf_struct);
+    let p_u32 = b.type_pointer(None, StorageClass::Uniform, u32_t);
+    let ssbo = b.variable(p_buf, None, StorageClass::Uniform, None);
+    b.decorate(ssbo, Decoration::DescriptorSet, [rspirv::dr::Operand::LiteralBit32(0)]);
+    b.decorate(ssbo, Decoration::Binding, [rspirv::dr::Operand::LiteralBit32(0)]);
+
+    let c0 = b.constant_bit32(u32_t, 0);
+    let c1 = b.constant_bit32(u32_t, 1);
+    let c_sub = b.constant_bit32(u32_t, Scope::Subgroup as u32);
+    let c_true = b.constant_true(bool_t);
+    let fn_t = b.type_function(void, []);
+    let main = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+
+    let ballot = b.group_non_uniform_ballot(uvec4, None, c_sub, c_true).unwrap();
+    let bit_ok = b.group_non_uniform_ballot_bit_extract(bool_t, None, c_sub, ballot, c0).unwrap();
+    let bits = b.bit_count(uvec4, None, ballot).unwrap();
+    let bx = b.composite_extract(u32_t, None, bits, [0]).unwrap();
+    let flag = b.select(u32_t, None, bit_ok, c1, c0).unwrap();
+    let sum = b.i_add(u32_t, None, bx, flag).unwrap();
+    let pw = b.access_chain(p_wg_u32, None, wg_var, [c0]).unwrap();
+    b.store(pw, sum, None, []).unwrap();
+    let p0 = b.access_chain(p_u32, None, ssbo, [c0, c0]).unwrap();
+    b.store(p0, sum, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute, main, "main", []);
+
+    let bytes: Vec<u8> = b.module().assemble().iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut opts = atrium_spv_frontend::Options { native_subgroups: true, ..Default::default() };
+    opts.spec_overrides.insert(0, 4);
+    opts.spec_overrides.insert(1, 2);
+    opts.spec_overrides.insert(2, 1);
+    let ir = atrium_spv_frontend::translate_with_options(&bytes, &opts).unwrap();
+    let mut gir = atrium_gir::build::build(&ir, 0).unwrap();
+    atrium_gir::verify::verify(&gir).expect("GIR verification must accept native ballot extract + bitCount");
+    passes::optimize(&mut gir);
+    let bin = compile(&gir).unwrap();
+    assert!(bin.lds_bytes >= 32, "expected spec-sized LDS >= 32, got {}", bin.lds_bytes);
+    let text = listing(&bin.code);
+    assert!(!text.contains('<'), "decode error:\n{text}");
+}

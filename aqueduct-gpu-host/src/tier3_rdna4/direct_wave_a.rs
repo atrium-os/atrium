@@ -3574,7 +3574,7 @@ pub(crate) fn compile_spirv_stage_to_gir(
 pub(crate) struct PreparedRtPipeline {
     pub raygens: Vec<Function>,
     pub misses: Vec<Function>,
-    pub hit_groups_stages: Vec<(Function, Option<Function>, Option<Function>)>,
+    pub hit_groups_stages: Vec<(Option<Function>, Option<Function>, Option<Function>)>,
     pub callables: Vec<Function>,
     pub group_handles: Vec<RtGroupHandleKind>,
     pub pipeline_digest: [u8; 32],
@@ -3668,10 +3668,11 @@ impl PreparedRtPipeline {
                 }
                 1 | 2 => {
                     // TRIANGLES_HIT_GROUP_KHR (1) / PROCEDURAL_HIT_GROUP_KHR (2)
-                    if g.closest_hit_shader == u32::MAX {
-                        return Err("RT hit group requires closest_hit_shader".into());
-                    }
-                    let ch = get_stage(g.closest_hit_shader, Stage::ClosestHit)?;
+                    let ch = if g.closest_hit_shader != u32::MAX {
+                        Some(get_stage(g.closest_hit_shader, Stage::ClosestHit)?)
+                    } else {
+                        None
+                    };
                     let ah = if g.any_hit_shader != u32::MAX {
                         Some(get_stage(g.any_hit_shader, Stage::AnyHit)?)
                     } else {
@@ -3770,7 +3771,7 @@ impl PreparedRtPipeline {
             .hit_groups_stages
             .iter()
             .map(|(ch, ah, isect)| RtHitGroup {
-                closest_hit: ch,
+                closest_hit: ch.as_ref(),
                 any_hit: ah.as_ref(),
                 intersection: isect.as_ref(),
             })

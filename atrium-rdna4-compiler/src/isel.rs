@@ -1778,7 +1778,7 @@ impl<'a> Isel<'a> {
                 }
                 let (addr, o) = self.ds_address(*off)?;
                 let d = self.def_v(r);
-                if matches!(ty.scalar(), Scalar::I8 | Scalar::I16) && ty.comps() > 1 {
+                if matches!(ty.scalar(), Scalar::I8 | Scalar::I16 | Scalar::F16) && ty.comps() > 1 {
                     let elem = ty.scalar().bytes() as usize;
                     let name = if elem == 1 { "DS_LOAD_U8" } else { "DS_LOAD_U16" };
                     for k in 0..ty.comps() {
@@ -1812,7 +1812,7 @@ impl<'a> Isel<'a> {
                     return unsup("bool store");
                 }
                 let (addr, o) = self.ds_address(*off)?;
-                if matches!(ty.scalar(), Scalar::I8 | Scalar::I16) && ty.comps() > 1 {
+                if matches!(ty.scalar(), Scalar::I8 | Scalar::I16 | Scalar::F16) && ty.comps() > 1 {
                     let elem = ty.scalar().bytes() as usize;
                     let name = if elem == 1 { "DS_STORE_B8" } else { "DS_STORE_B16" };
                     for k in 0..ty.comps() {
@@ -2023,7 +2023,7 @@ impl<'a> Isel<'a> {
                     return unsup("bool load");
                 }
                 let d = self.def_v(r);
-                if matches!(ty.scalar(), Scalar::I8 | Scalar::I16) && ty.comps() > 1 {
+                if matches!(ty.scalar(), Scalar::I8 | Scalar::I16 | Scalar::F16) && ty.comps() > 1 {
                     let elem = ty.scalar().bytes() as usize;
                     let name = if elem == 1 { "GLOBAL_LOAD_U8" } else { "GLOBAL_LOAD_U16" };
                     for k in 0..ty.comps() {
@@ -2065,7 +2065,7 @@ impl<'a> Isel<'a> {
                 if ty == Ty::BOOL {
                     return unsup("bool store");
                 }
-                if matches!(ty.scalar(), Scalar::I8 | Scalar::I16) && ty.comps() > 1 {
+                if matches!(ty.scalar(), Scalar::I8 | Scalar::I16 | Scalar::F16) && ty.comps() > 1 {
                     let elem = ty.scalar().bytes() as usize;
                     let name = if elem == 1 { "GLOBAL_STORE_B8" } else { "GLOBAL_STORE_B16" };
                     for k in 0..ty.comps() {
@@ -2711,7 +2711,7 @@ impl<'a> Isel<'a> {
         let comps = Self::dwords(ty);
         let (vaddr, ioff) = self.emit_buffer_vgpr_addr(offset)?;
         let d = self.def_v(res);
-        if matches!(ty.scalar(), Scalar::I8 | Scalar::I16) && ty.comps() > 1 {
+        if matches!(ty.scalar(), Scalar::I8 | Scalar::I16 | Scalar::F16) && ty.comps() > 1 {
             let elem = ty.scalar().bytes() as usize;
             let name = if elem == 1 { "GLOBAL_LOAD_U8" } else { "GLOBAL_LOAD_U16" };
             let addrs: Vec<(O, i32)> = (0..ty.comps())
@@ -2808,7 +2808,7 @@ impl<'a> Isel<'a> {
         }
         let (vaddr, ioff) = self.emit_buffer_vgpr_addr(offset)?;
         let data = self.vgroup(val)?;
-        if matches!(ty.scalar(), Scalar::I8 | Scalar::I16) && ty.comps() > 1 {
+        if matches!(ty.scalar(), Scalar::I8 | Scalar::I16 | Scalar::F16) && ty.comps() > 1 {
             let elem = ty.scalar().bytes() as usize;
             let name = if elem == 1 { "GLOBAL_STORE_B8" } else { "GLOBAL_STORE_B16" };
             let O::R(vr, base_c) = data else { unreachable!() };

@@ -2168,6 +2168,7 @@ fn emit_function(
                                     | atrium_spv_ir::VecElement::U8
                                     | atrium_spv_ir::VecElement::I16
                                     | atrium_spv_ir::VecElement::U16
+                                    | atrium_spv_ir::VecElement::F16
                                     | atrium_spv_ir::VecElement::F64
                             )
                     )

@@ -308,3 +308,103 @@ fn frontend_vertex_allows_ssbo_store_and_atomic() {
     let m = translate(&assemble_bytes(b)).expect("translate VS with SSBO atomic + store");
     assert_eq!(m.entry_points[0].stage, ShaderStage::Vertex);
 }
+
+#[test]
+fn frontend_subgroup_ballot_extract_vector_bitcount_and_spec_workgroup_array() {
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::GroupNonUniform);
+    b.capability(Capability::GroupNonUniformBallot);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let bool_ty = b.type_bool();
+    let u32_ty = b.type_int(32, 0);
+    let uvec3 = b.type_vector(u32_ty, 3);
+    let uvec4 = b.type_vector(u32_ty, 4);
+    let void_fn = b.type_function(void, vec![]);
+
+    // SpecConstant WorkgroupSize (4, 2, 1) -> SpecConstantOp IMul 4 * 2 * 1 = 8 u32s = 32 bytes.
+    let sc_x = b.spec_constant_bit32(u32_ty, 1);
+    let sc_y = b.spec_constant_bit32(u32_ty, 1);
+    let sc_z = b.spec_constant_bit32(u32_ty, 1);
+    b.decorate(sc_x, Decoration::SpecId, vec![Operand::LiteralBit32(0)]);
+    b.decorate(sc_y, Decoration::SpecId, vec![Operand::LiteralBit32(1)]);
+    b.decorate(sc_z, Decoration::SpecId, vec![Operand::LiteralBit32(2)]);
+    let wg_size = b.spec_constant_composite(uvec3, vec![sc_x, sc_y, sc_z]);
+    b.decorate(wg_size, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::WorkgroupSize)]);
+    let push_spec_op = |b: &mut rspirv::dr::Builder,
+                        sub_op: rspirv::spirv::Op,
+                        extra: Vec<Operand>|
+     -> u32 {
+        let id = b.spec_constant_op(u32_ty, sub_op);
+        let inst = b.module_mut().types_global_values.last_mut().unwrap();
+        inst.operands.extend(extra);
+        id
+    };
+    let wg_x = push_spec_op(&mut b, rspirv::spirv::Op::CompositeExtract, vec![Operand::IdRef(wg_size), Operand::LiteralBit32(0)]);
+    let wg_y = push_spec_op(&mut b, rspirv::spirv::Op::CompositeExtract, vec![Operand::IdRef(wg_size), Operand::LiteralBit32(1)]);
+    let wg_xy = push_spec_op(&mut b, rspirv::spirv::Op::IMul, vec![Operand::IdRef(wg_x), Operand::IdRef(wg_y)]);
+    let wg_z = push_spec_op(&mut b, rspirv::spirv::Op::CompositeExtract, vec![Operand::IdRef(wg_size), Operand::LiteralBit32(2)]);
+    let wg_total = push_spec_op(&mut b, rspirv::spirv::Op::IMul, vec![Operand::IdRef(wg_xy), Operand::IdRef(wg_z)]);
+
+    let wg_arr = b.type_array(u32_ty, wg_total);
+    let ptr_wg = b.type_pointer(None, StorageClass::Workgroup, wg_arr);
+    let ptr_wg_u32 = b.type_pointer(None, StorageClass::Workgroup, u32_ty);
+    let wg_var = b.variable(ptr_wg, None, StorageClass::Workgroup, None);
+
+    let rarr_u32 = b.type_runtime_array(u32_ty);
+    b.decorate(rarr_u32, Decoration::ArrayStride, vec![Operand::LiteralBit32(4)]);
+    let ssbo_struct = b.type_struct(vec![rarr_u32]);
+    b.decorate(ssbo_struct, Decoration::Block, vec![]);
+    b.member_decorate(ssbo_struct, 0, Decoration::Offset, vec![Operand::LiteralBit32(0)]);
+    let ptr_ssbo = b.type_pointer(None, StorageClass::StorageBuffer, ssbo_struct);
+    let ptr_ssbo_u32 = b.type_pointer(None, StorageClass::StorageBuffer, u32_ty);
+    let ssbo = b.variable(ptr_ssbo, None, StorageClass::StorageBuffer, None);
+    b.decorate(ssbo, Decoration::DescriptorSet, vec![Operand::LiteralBit32(0)]);
+    b.decorate(ssbo, Decoration::Binding, vec![Operand::LiteralBit32(0)]);
+
+    let c0 = b.constant_bit32(u32_ty, 0);
+    let c1 = b.constant_bit32(u32_ty, 1);
+    let c_sub = b.constant_bit32(u32_ty, Scope::Subgroup as u32);
+    let c_true = b.constant_true(bool_ty);
+
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    let ballot = b.group_non_uniform_ballot(uvec4, None, c_sub, c_true).unwrap();
+    let bit_ok = b.group_non_uniform_ballot_bit_extract(bool_ty, None, c_sub, ballot, c0).unwrap();
+    let inv_ok = b.group_non_uniform_inverse_ballot(bool_ty, None, c_sub, ballot).unwrap();
+    let bits = b.bit_count(uvec4, None, ballot).unwrap();
+    let bx = b.composite_extract(u32_ty, None, bits, vec![0]).unwrap();
+    let both = b.logical_and(bool_ty, None, bit_ok, inv_ok).unwrap();
+    let flag = b.select(u32_ty, None, both, c1, c0).unwrap();
+    let sum = b.i_add(u32_ty, None, bx, flag).unwrap();
+    let p_wg = b.access_chain(ptr_wg_u32, None, wg_var, vec![c0]).unwrap();
+    b.store(p_wg, sum, None, vec![]).unwrap();
+    let p0 = b.access_chain(ptr_ssbo_u32, None, ssbo, vec![c0, c0]).unwrap();
+    b.store(p0, sum, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+
+    b.entry_point(ExecutionModel::GLCompute, main, "main", vec![]);
+
+    let mut opts = Options { native_subgroups: true, ..Options::default() };
+    opts.spec_overrides.insert(0, 4);
+    opts.spec_overrides.insert(1, 2);
+    opts.spec_overrides.insert(2, 1);
+    let spv = assemble_bytes(b);
+    let m_native = translate_with_options(&spv, &opts).expect("native subgroup translate");
+    assert_eq!(m_native.functions[0].workgroup_size, 32);
+    assert_eq!(m_native.functions[0].local_size, Some((4, 2, 1)));
+    assert!(m_native.functions[0].blocks.values().any(|blk| {
+        blk.insts.iter().any(|i| matches!(i.op, Op::LoadBuiltin(atrium_spv_ir::BuiltinKind::SubgroupLocalInvocationId)))
+    }));
+
+    let mut opts_s1 = Options::default();
+    opts_s1.spec_overrides.insert(0, 4);
+    opts_s1.spec_overrides.insert(1, 2);
+    opts_s1.spec_overrides.insert(2, 1);
+    let m_s1 = translate_with_options(&spv, &opts_s1).expect("subgroupSize=1 translate");
+    assert_eq!(m_s1.functions[0].workgroup_size, 32);
+}

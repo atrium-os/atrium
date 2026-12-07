@@ -683,7 +683,7 @@ fn elem_class(e: &VecElement) -> Result<Class, BackendError> {
     match e {
         VecElement::F32 => Ok(Class::X),
         VecElement::I32 | VecElement::U32 => Ok(Class::G),
-        VecElement::I8 | VecElement::U8 | VecElement::I16 | VecElement::U16 => {
+        VecElement::I8 | VecElement::U8 | VecElement::I16 | VecElement::U16 | VecElement::F16 => {
             unsupported("8/16-bit vectors")
         }
         VecElement::F64 => unsupported("f64 vectors"),

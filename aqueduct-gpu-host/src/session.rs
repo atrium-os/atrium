@@ -1476,11 +1476,14 @@ impl Session {
                 ok: true,
                 diagnostic: None,
             },
-            Err(diag) => RtPipelineCreateResponse {
-                pipeline_id: req.pipeline_id,
-                ok: false,
-                diagnostic: Some(diag),
-            },
+            Err(diag) => {
+                log::warn!("rt_pipeline_create failed for {:?}: {}", req.pipeline_id, diag);
+                RtPipelineCreateResponse {
+                    pipeline_id: req.pipeline_id,
+                    ok: false,
+                    diagnostic: Some(diag),
+                }
+            }
         };
         self.send_response(OP_GPU_RT_PIPELINE_CREATE, &resp)
     }
@@ -1721,6 +1724,12 @@ impl Session {
         resource_id: Option<aqueduct_gpu::ids::ResourceId>,
         diagnostic: &str,
     ) -> Result<()> {
+        log::warn!(
+            "session validation error opcode={:#x} resource_id={:?}: {}",
+            opcode,
+            resource_id,
+            diagnostic
+        );
         self.send_event(OP_GPU_VALIDATION_ERR, &ValidationErrEvent {
             opcode,
             resource_id,

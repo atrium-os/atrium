@@ -157,6 +157,8 @@ pub enum Type {
 /// Scalar element type for vectors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VecElement {
+    /// 16-bit float lane.
+    F16,
     /// 32-bit float lane.
     F32,
     /// 64-bit float lane (rare; backends may reject).

@@ -2069,7 +2069,7 @@ mod tests {
             &RtPipelineDesc {
                 raygen: &rg,
                 miss: &[&ms],
-                hit_groups: &[RtHitGroup { closest_hit: &ch, any_hit: None, intersection: None }],
+                hit_groups: &[RtHitGroup { closest_hit: Some(&ch), any_hit: None, intersection: None }],
                 callables: &[],
                 sbt: RtSbtConfig { sbt_buffer: Some((0xFFFF, 0)), miss_offset: 64, miss_stride: 32, hit_offset: 128, hit_stride: 32, callable_offset: 0, callable_stride: 0 },
             },

@@ -149,6 +149,7 @@ impl TypeContext {
                         "TypeVector references unknown element type {elem_id}",
                     )))?;
                 let elem_kind = match elem {
+                    Type::F16 => VecElement::F16,
                     Type::F32 => VecElement::F32,
                     Type::F64 => VecElement::F64,
                     Type::I8  => VecElement::I8,

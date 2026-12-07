@@ -23,12 +23,11 @@
 //!
 //! ## Idempotency
 //!
-//! Loops that already carry any literal-bearing bit (`MinIterations`,
-//! `MaxIterations`, `IterationMultiple`, `PeelCount`, `PartialCount`,
-//! `DependencyLength`) are left untouched. This means:
-//! - Re-running annotate is safe.
-//! - When a future slangc release fixes `[MaxIters]` emission, the
-//!   annotate step gracefully becomes a no-op for those loops.
+//! Loops that already declare `MaxIterations` (`0x020`) are left
+//! untouched. Loops carrying other literal bits (`DependencyLength`,
+//! `MinIterations`, `IterationMultiple`, `PeelCount`, `PartialCount`)
+//! without `MaxIterations` have `MaxIterations` inserted at the
+//! SPIR-V §3.23 bit-order offset while preserving existing literals.
 
 #![warn(missing_docs)]
 
@@ -40,11 +39,9 @@ const SPIRV_MAGIC: u32 = 0x07230203;
 const OP_LOOP_MERGE: u16 = 246;
 /// `LoopControl.MaxIterations` bit value (SPIR-V spec §3.23).
 const MAX_ITERATIONS_BIT: u32 = 0x020;
-/// All `LoopControl` bits that carry a literal operand. Matches
-/// `shader_validator`'s strict-mode bounded-bits set.
-/// Per SPIR-V spec §3.23: DependencyLength, MinIterations,
-/// MaxIterations, IterationMultiple, PeelCount, PartialCount.
-const LITERAL_BITS: u32 = 0x008 | 0x010 | 0x020 | 0x040 | 0x080 | 0x100;
+/// Literal-bearing `LoopControl` bits ordered before `MaxIterations`
+/// in SPIR-V spec §3.23 (`DependencyLength = 0x008`, `MinIterations = 0x010`).
+const LOWER_LITERAL_BITS: u32 = 0x008 | 0x010;
 
 /// Annotate errors. The annotate path is structural-only; deep
 /// validation is the validator's job.
@@ -170,25 +167,29 @@ pub fn annotate_loop_merges(
                 return Err(AnnotateError::Truncated { word_offset: i });
             }
             let mask = words[i + 3];
-            if mask & LITERAL_BITS != 0 {
+            if mask & MAX_ITERATIONS_BIT != 0 {
                 // Producer (or a prior annotate pass) already
-                // declared a bound. Idempotent: leave alone.
+                // declared MaxIterations. Idempotent: leave alone.
                 out.extend_from_slice(&words[i..i + wc]);
                 already_bounded += 1;
             } else {
-                // Set MaxIterations bit, append literal.
+                // Insert MaxIterations literal in SPIR-V §3.23 bit order
+                // (after DependencyLength/MinIterations, before higher bits).
+                let lower_lits = (mask & LOWER_LITERAL_BITS).count_ones() as usize;
+                if wc < 4 + lower_lits {
+                    return Err(AnnotateError::Truncated { word_offset: i });
+                }
                 let new_mask = mask | MAX_ITERATIONS_BIT;
                 let new_wc = wc + 1;
                 let new_header = ((new_wc as u32) << 16) | (opcode as u32);
 
                 out.push(new_header);
-                out.push(words[i + 1]);             // merge_block
-                out.push(words[i + 2]);             // continue_target
-                out.push(new_mask);                 // patched mask
-                for j in 4..wc {
-                    out.push(words[i + j]);         // any trailing operands
-                }
-                out.push(max_iters);                // appended literal
+                out.push(words[i + 1]); // merge_block
+                out.push(words[i + 2]); // continue_target
+                out.push(new_mask);     // patched mask
+                out.extend_from_slice(&words[i + 4..i + 4 + lower_lits]);
+                out.push(max_iters);    // inserted MaxIterations literal
+                out.extend_from_slice(&words[i + 4 + lower_lits..i + wc]);
                 patched += 1;
             }
         } else {
@@ -289,5 +290,53 @@ mod tests {
         m.push(0);
         assert!(matches!(annotate_loop_merges(&m, 1),
                          Err(AnnotateError::NotWordAligned { .. })));
+    }
+
+    #[test]
+    fn patches_dependency_length_and_preserves_literal_order() {
+        // DependencyLength (0x008) with literal 4 -> MaxIterations inserted after 4.
+        let mut words = vec![SPIRV_MAGIC, 0x0001_0000, 0, 1, 0];
+        words.push((5u32 << 16) | (OP_LOOP_MERGE as u32));
+        words.push(10);
+        words.push(11);
+        words.push(0x008); // DependencyLength
+        words.push(4);     // dependency length literal
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+        let report = annotate_loop_merges(&bytes, 1024).unwrap();
+        assert_eq!(report.patched, 1);
+        shader_validator::validate_spirv(&report.bytes)
+            .expect("DependencyLength + MaxIterations should validate");
+        let out_words: Vec<u32> = report
+            .bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(out_words[5..], [((6u32 << 16) | (OP_LOOP_MERGE as u32)), 10, 11, 0x028, 4, 1024]);
+
+        // DependencyLength (0x008) | MinIterations (0x010) | IterationMultiple (0x040)
+        // with literals [4, 2, 8] -> inserts 1024 between 2 and 8.
+        let mut words2 = vec![SPIRV_MAGIC, 0x0001_0000, 0, 1, 0];
+        words2.push((7u32 << 16) | (OP_LOOP_MERGE as u32));
+        words2.push(10);
+        words2.push(11);
+        words2.push(0x008 | 0x010 | 0x040);
+        words2.push(4);
+        words2.push(2);
+        words2.push(8);
+        let bytes2: Vec<u8> = words2.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let report2 = annotate_loop_merges(&bytes2, 1024).unwrap();
+        assert_eq!(report2.patched, 1);
+        shader_validator::validate_spirv(&report2.bytes)
+            .expect("ordered DependencyLength|MinIterations|MaxIterations|IterationMultiple should validate");
+        let out_words2: Vec<u32> = report2
+            .bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(
+            out_words2[5..],
+            [((8u32 << 16) | (OP_LOOP_MERGE as u32)), 10, 11, 0x008 | 0x010 | 0x020 | 0x040, 4, 2, 1024, 8]
+        );
     }
 }

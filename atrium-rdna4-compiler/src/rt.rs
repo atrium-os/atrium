@@ -1493,8 +1493,8 @@ impl<'a> Isel<'a> {
 /// Closest-hit / Any-hit / Intersection shader triple forming one SBT hit group.
 #[derive(Debug, Clone)]
 pub struct RtHitGroup<'a> {
-    /// Closest-hit stage function (`Stage::ClosestHit`).
-    pub closest_hit: &'a Function,
+    /// Optional closest-hit stage function (`Stage::ClosestHit`).
+    pub closest_hit: Option<&'a Function>,
     /// Optional any-hit stage function (`Stage::AnyHit`).
     pub any_hit: Option<&'a Function>,
     /// Optional procedural intersection stage function (`Stage::Intersection`).
@@ -2268,7 +2268,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
         payload_priv: u32,
     ) -> Result<(), Error> {
         let rq = self.alloc_rq();
-        let hit_attr_priv = self.alloc_private(8);
+        let hit_attr_priv = self.alloc_private(32);
         self.emit_void(
             out,
             Op::RayQueryInitialize {
@@ -2454,8 +2454,12 @@ impl<'p, 'r> LinkState<'p, 'r> {
             .get(&ray_flags)
             .is_some_and(|f| (f & RAY_FLAG_SKIP_CLOSEST_HIT_SHADER) != 0);
         if !static_skip_closest_hit && !self.pipeline.hit_groups.is_empty() {
-            let bary = self.emit(&mut hit_els, Ty::V(Scalar::F32, 2), Op::RayQueryGet { rq, field: RayQueryField::Barycentrics, committed: Some(c_true) });
-            self.emit_void(&mut hit_els, Op::Store(Space::Private(hit_attr_priv), zero, bary));
+            let one = self.emit(&mut hit_els, Ty::I32, Op::Const(1));
+            let is_tri_hit = self.emit(&mut hit_els, Ty::BOOL, Op::Cmp(CmpOp::IEq, comm_type, one));
+            let mut bary_then = vec![];
+            let bary = self.emit(&mut bary_then, Ty::V(Scalar::F32, 2), Op::RayQueryGet { rq, field: RayQueryField::Barycentrics, committed: Some(c_true) });
+            self.emit_void(&mut bary_then, Op::Store(Space::Private(hit_attr_priv), zero, bary));
+            hit_els.push(Node::If { cond: is_tri_hit, then: bary_then, els: vec![], results: vec![] });
             let (hit_id, hit_rec_off, hit_valid) =
                 self.compute_hit_record(&mut hit_els, rq, true, sbt_offset, sbt_stride);
             let mut hit_dispatch = vec![];
@@ -2553,7 +2557,9 @@ impl<'p, 'r> LinkState<'p, 'r> {
             report_flag: None,
         };
         let run_ch = |me: &mut Self, idx: usize, branch: &mut Region| -> Result<(), Error> {
-            let ch = me.pipeline.hit_groups[idx].closest_hit;
+            let Some(ch) = me.pipeline.hit_groups[idx].closest_hit else {
+                return Ok(());
+            };
             let hpriv: HashMap<u32, u32> = (0..ch.privates.len() as u32)
                 .map(|p| (p, me.alloc_private(ch.privates[p as usize])))
                 .collect();
@@ -2673,8 +2679,10 @@ pub fn link_rt_uber_gir_with_bounds(
         }
     }
     for hg in desc.hit_groups {
-        if hg.closest_hit.stage != Stage::ClosestHit {
-            return Err(Error::Unsupported(format!("expected ClosestHit shader, got {:?}", hg.closest_hit.stage)));
+        if let Some(ch) = hg.closest_hit {
+            if ch.stage != Stage::ClosestHit {
+                return Err(Error::Unsupported(format!("expected ClosestHit shader, got {:?}", ch.stage)));
+            }
         }
         if let Some(ah) = hg.any_hit {
             if ah.stage != Stage::AnyHit {
