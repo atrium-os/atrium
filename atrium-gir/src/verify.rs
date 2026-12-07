@@ -159,6 +159,7 @@ impl<'a> V<'a> {
             Op::Store(..)
                 | Op::StoreIndexed { .. }
                 | Op::Barrier
+                | Op::MemoryBarrier
                 | Op::Yield(_)
                 | Op::Continue(_)
                 | Op::Break(_)
@@ -300,6 +301,7 @@ impl<'a> V<'a> {
                 space_ok(sp) && ty(*o) == Ty::I32 && (et == Ty::I32 || et == Ty::I64) && ty(*d) == et && res == Some(et)
             }
             Op::Barrier
+            | Op::MemoryBarrier
             | Op::Yield(_)
             | Op::Continue(_)
             | Op::Break(_)
@@ -518,7 +520,7 @@ impl<'a> V<'a> {
             }
             Op::Export(v) => v.len() == self.f.outputs.len() && v.iter().zip(&self.f.outputs).all(|(x, o)| ty(*x) == o.ty),
             Op::Subgroup(o, v) => {
-                let data = |t: Ty| t == Ty::I32 || t == Ty::F32;
+                let data = |t: Ty| matches!(t, Ty::I32 | Ty::F32 | Ty::I64);
                 match (o, v.as_slice()) {
                     (SubgroupOp::Elect, []) => res == Some(Ty::BOOL),
                     (SubgroupOp::All | SubgroupOp::Any, [p]) => ty(*p) == Ty::BOOL && res == Some(Ty::BOOL),
@@ -529,7 +531,9 @@ impl<'a> V<'a> {
                         data(ty(*x)) && ty(*i) == Ty::I32 && res == Some(ty(*x))
                     }
                     (SubgroupOp::Reduce(a) | SubgroupOp::InclusiveScan(a) | SubgroupOp::ExclusiveScan(a), [x]) => {
-                        ty(*x) == if a.is_float() { Ty::F32 } else { Ty::I32 } && res == Some(ty(*x))
+                        let tx = ty(*x);
+                        let ty_ok = if a.is_float() { tx == Ty::F32 } else { matches!(tx, Ty::I32 | Ty::I64) };
+                        ty_ok && res == Some(tx)
                     }
                     _ => false,
                 }

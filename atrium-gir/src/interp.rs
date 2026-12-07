@@ -810,6 +810,10 @@ impl<'a> Wg<'a> {
 
     /// A subgroup op: all active invocations of each subgroup at once.
     fn subgroup(&mut self, o: SubgroupOp, args: &[ValueId], r: ValueId, mask: &[bool]) {
+        if args.first().is_some_and(|a0| self.f.ty(*a0) == Ty::I64) {
+            self.subgroup_i64(o, args, r, mask);
+            return;
+        }
         let sz = SUBGROUP_SIZE as usize;
         for base in (0..self.n).step_by(sz) {
             let end = (base + sz).min(self.n);
@@ -874,6 +878,96 @@ impl<'a> Wg<'a> {
             }
             for (l, v) in out {
                 self.set(r, l, [v, 0, 0, 0]);
+            }
+        }
+    }
+
+    fn subgroup_i64(&mut self, o: SubgroupOp, args: &[ValueId], r: ValueId, mask: &[bool]) {
+        let sz = SUBGROUP_SIZE as usize;
+        let get64 = |w: &Self, id: ValueId, l: usize| -> u64 {
+            let lane = w.get(id, l);
+            (lane[0] as u64) | ((lane[1] as u64) << 32)
+        };
+        let identity64 = |g: GroupArith| -> u64 {
+            match g {
+                GroupArith::IAdd | GroupArith::UMax | GroupArith::Or | GroupArith::Xor => 0,
+                GroupArith::IMul => 1,
+                GroupArith::SMin => i64::MAX as u64,
+                GroupArith::UMin | GroupArith::And => u64::MAX,
+                GroupArith::SMax => i64::MIN as u64,
+                _ => 0,
+            }
+        };
+        let apply64 = |g: GroupArith, a: u64, b: u64| -> u64 {
+            match g {
+                GroupArith::IAdd => a.wrapping_add(b),
+                GroupArith::IMul => a.wrapping_mul(b),
+                GroupArith::SMin => (a as i64).min(b as i64) as u64,
+                GroupArith::UMin => a.min(b),
+                GroupArith::SMax => (a as i64).max(b as i64) as u64,
+                GroupArith::UMax => a.max(b),
+                GroupArith::And => a & b,
+                GroupArith::Or => a | b,
+                GroupArith::Xor => a ^ b,
+                _ => a,
+            }
+        };
+        for base in (0..self.n).step_by(sz) {
+            let end = (base + sz).min(self.n);
+            let act: Vec<usize> = (base..end).filter(|&l| mask[l]).collect();
+            let Some(&first) = act.first() else { continue };
+            let at = |w: &Self, src: i64| -> u64 {
+                if src < 0 || src >= sz as i64 {
+                    return 0;
+                }
+                let l = base + src as usize;
+                if l < end && mask[l] { get64(w, args[0], l) } else { 0 }
+            };
+            if o == SubgroupOp::AllEqual {
+                let first_v = get64(self, args[0], first);
+                let eq = act.iter().all(|&l| get64(self, args[0], l) == first_v) as u32;
+                for &l in &act {
+                    self.set(r, l, [eq, 0, 0, 0]);
+                }
+                continue;
+            }
+            let mut out: Vec<(usize, u64)> = vec![];
+            match o {
+                SubgroupOp::BroadcastFirst => {
+                    let v = get64(self, args[0], first);
+                    out.extend(act.iter().map(|&l| (l, v)));
+                }
+                SubgroupOp::Broadcast | SubgroupOp::Shuffle | SubgroupOp::ShuffleXor | SubgroupOp::ShuffleUp | SubgroupOp::ShuffleDown => {
+                    for &l in &act {
+                        let me = (l - base) as i64;
+                        let k = self.s(args[1], l) as i64;
+                        let src = match o {
+                            SubgroupOp::Broadcast | SubgroupOp::Shuffle => k,
+                            SubgroupOp::ShuffleXor => me ^ k,
+                            SubgroupOp::ShuffleUp => me - k,
+                            _ => me + k,
+                        };
+                        out.push((l, at(self, src)));
+                    }
+                }
+                SubgroupOp::Reduce(g) | SubgroupOp::InclusiveScan(g) | SubgroupOp::ExclusiveScan(g) => {
+                    let mut acc = identity64(g);
+                    let mut pre = vec![];
+                    for &l in &act {
+                        let before = acc;
+                        acc = apply64(g, acc, get64(self, args[0], l));
+                        pre.push((l, if matches!(o, SubgroupOp::ExclusiveScan(_)) { before } else { acc }));
+                    }
+                    if matches!(o, SubgroupOp::Reduce(_)) {
+                        out.extend(act.iter().map(|&l| (l, acc)));
+                    } else {
+                        out = pre;
+                    }
+                }
+                _ => {}
+            }
+            for (l, v) in out {
+                self.set(r, l, [v as u32, (v >> 32) as u32, 0, 0]);
             }
         }
     }
@@ -1067,7 +1161,7 @@ impl<'a> Wg<'a> {
                         Some([old, 0, 0, 0])
                     }
                 }
-                Op::Barrier | Op::Deriv(..) => None,
+                Op::Barrier | Op::MemoryBarrier | Op::Deriv(..) => None,
                 Op::Subgroup(..) => unreachable!("handled above"),
                 Op::Yield(v) => {
                     let targets = *self.yields.last().unwrap();

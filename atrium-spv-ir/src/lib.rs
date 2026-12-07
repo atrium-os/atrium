@@ -1108,7 +1108,12 @@ pub enum Op {
     /// covers.  Add a separate Op::MemoryBarrier in the
     /// future if we add device-shared memory paths that need
     /// cache fences without a barrier.
+    /// Workgroup-only execution + memory barrier (`OpControlBarrier`).
     Barrier,
+    /// Memory-only barrier (`OpMemoryBarrier` or `OpLoad`/`OpStore`
+    /// Vulkan memory-model availability/visibility semantics) without
+    /// execution synchronization.
+    MemoryBarrier,
 
     // ── Subgroup ───────────────────────────────────────────────
 
@@ -1395,7 +1400,7 @@ impl Op {
             ConstInt { .. } | ConstFloat { .. } | ConstNull
             | LoadBuiltin(_) | ImageHandle { .. } | AccelStructHandle { .. }
             | LocalAlloc { .. } | Branch(_) | Return | Discard | Demote
-            | IgnoreIntersection | TerminateRay | Barrier => {}
+            | IgnoreIntersection | TerminateRay | Barrier | MemoryBarrier => {}
 
             Subgroup { args, .. } => out.extend(args.iter().map(|a| a.id)),
 

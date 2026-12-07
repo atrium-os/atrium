@@ -664,7 +664,14 @@ fn translate_inst(
         SpvOp::Store => {
             let ptr_id = expect_id(&spv_inst.operands, 0)?;
             let value_id = expect_id(&spv_inst.operands, 1)?;
-            if let Some(fields) = struct_ssa.get(&value_id).cloned() {
+            let mem_access = memory_access_flags(&spv_inst.operands, 2);
+            let need_release_fence = mem_access.intersects(
+                rspirv::spirv::MemoryAccess::MAKE_POINTER_AVAILABLE
+                    | rspirv::spirv::MemoryAccess::NON_PRIVATE_POINTER
+                    | rspirv::spirv::MemoryAccess::VOLATILE,
+            );
+            (|| -> Result<(), FrontendError> {
+                if let Some(fields) = struct_ssa.get(&value_id).cloned() {
                 let pointee_id = iface
                     .variables
                     .get(&ptr_id)
@@ -825,6 +832,15 @@ fn translate_inst(
                 result: None,
                 source_spirv_offset,
             });
+            Ok(())
+            })()?;
+            if need_release_fence {
+                insts.push(Inst {
+                    op: Op::MemoryBarrier,
+                    result: None,
+                    source_spirv_offset,
+                });
+            }
             Ok(())
         }
 
@@ -3209,6 +3225,12 @@ fn translate_inst(
                 FrontendError::Malformed(
                     "Load without result type".to_string()))?;
             let ptr_id = expect_id(&spv_inst.operands, 0)?;
+            let mem_access = memory_access_flags(&spv_inst.operands, 1);
+            let need_acquire_fence = mem_access.intersects(
+                rspirv::spirv::MemoryAccess::MAKE_POINTER_VISIBLE
+                    | rspirv::spirv::MemoryAccess::NON_PRIVATE_POINTER
+                    | rspirv::spirv::MemoryAccess::VOLATILE,
+            );
 
             // Whole-struct Load: scalarize into SSA member values stored in `struct_ssa`.
             let result_ty = match types.get(result_type_id) {
@@ -3222,6 +3244,13 @@ fn translate_inst(
                             return Err(FrontendError::Unsupported(
                                 "whole-struct Load on builtin block variable unsupported".into(),
                             ));
+                        }
+                        if need_acquire_fence {
+                            insts.push(Inst {
+                                op: Op::MemoryBarrier,
+                                result: None,
+                                source_spirv_offset,
+                            });
                         }
                         if let Some(buf) = idx_state.indexed_buf_ptrs.get(&ptr_id).cloned() {
                             let fields = load_indexed_struct_ssa(
@@ -3407,6 +3436,13 @@ fn translate_inst(
                         "Load pointer id {ptr_id} not a variable or AccessChain result",
                     )))?,
             };
+            if need_acquire_fence {
+                insts.push(Inst {
+                    op: Op::MemoryBarrier,
+                    result: None,
+                    source_spirv_offset,
+                });
+            }
             let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
             insts.push(Inst {
                 op: Op::Load(ptr_value),
@@ -4924,13 +4960,13 @@ fn translate_inst(
                 ))),
             }
         }
-        // OpMemoryBarrier: just a memory fence with no
-        // execution-scope sync.  Tier-2's dispatcher
-        // parallelises only across workgroups (within a
-        // workgroup invocations either run serially or
-        // share a real Barrier::wait), and atomics carry
-        // their own ordering.  No code generation needed.
+        // OpMemoryBarrier: device/workgroup memory fence without execution sync.
         SpvOp::MemoryBarrier => {
+            insts.push(Inst {
+                op: Op::MemoryBarrier,
+                result: None,
+                source_spirv_offset,
+            });
             Ok(())
         }
 
@@ -8571,6 +8607,14 @@ fn synth_cos_poly(
     let p6 = push_f32(Op::FAdd(p5, c_neg_half),         source_spirv_offset, insts, next_value_id);
     let p7 = push_f32(Op::FMul(p6, x2),                 source_spirv_offset, insts, next_value_id);
     push_f32(Op::FAdd(p7, c_one), source_spirv_offset, insts, next_value_id)
+}
+
+/// Extract SPIR-V `MemoryAccess` bits from `operands[idx]` if present.
+fn memory_access_flags(operands: &[Operand], idx: usize) -> rspirv::spirv::MemoryAccess {
+    match operands.get(idx) {
+        Some(Operand::MemoryAccess(bits)) => *bits,
+        _ => rspirv::spirv::MemoryAccess::NONE,
+    }
 }
 
 fn expect_id(operands: &[Operand], i: usize) -> Result<Word, FrontendError> {

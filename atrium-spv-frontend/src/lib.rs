@@ -121,6 +121,50 @@ pub struct Options {
     pub builtin_blocks: bool,
 }
 
+struct ExecModeIdLoader {
+    inner: dr::Loader,
+    extra_exec_modes: Vec<dr::Instruction>,
+}
+
+impl ExecModeIdLoader {
+    fn new() -> Self {
+        Self {
+            inner: dr::Loader::new(),
+            extra_exec_modes: Vec::new(),
+        }
+    }
+
+    fn into_module(self) -> dr::Module {
+        let mut m = self.inner.module();
+        m.execution_modes.extend(self.extra_exec_modes);
+        m
+    }
+}
+
+impl rspirv::binary::Consumer for ExecModeIdLoader {
+    fn initialize(&mut self) -> rspirv::binary::ParseAction {
+        self.inner.initialize()
+    }
+
+    fn finalize(&mut self) -> rspirv::binary::ParseAction {
+        self.inner.finalize()
+    }
+
+    fn consume_header(&mut self, header: dr::ModuleHeader) -> rspirv::binary::ParseAction {
+        self.inner.consume_header(header)
+    }
+
+    fn consume_instruction(&mut self, inst: dr::Instruction) -> rspirv::binary::ParseAction {
+        // rspirv 0.13's dr::Loader omits Op::ExecutionModeId (SPIR-V 1.6 LocalSizeId);
+        // collect it here so interface extraction resolves LocalSizeId cleanly.
+        if inst.class.opcode == rspirv::spirv::Op::ExecutionModeId {
+            self.extra_exec_modes.push(inst);
+            return rspirv::binary::ParseAction::Continue;
+        }
+        self.inner.consume_instruction(inst)
+    }
+}
+
 /// Translate SPIR-V to the IR with `opts`.
 pub fn translate_with_options(
     spirv: &[u8],
@@ -132,10 +176,10 @@ pub fn translate_with_options(
     let offsets = OffsetTable::build(spirv)?;
 
     // ── 1. Parse via rspirv. ────────────────────────────────
-    let mut loader = dr::Loader::new();
+    let mut loader = ExecModeIdLoader::new();
     rspirv::binary::parse_bytes(spirv, &mut loader)
         .map_err(|e| FrontendError::ParseFailed(format!("{e:?}")))?;
-    let mut rspirv_module = loader.module();
+    let mut rspirv_module = loader.into_module();
     // Calls are inlined at the SPIR-V level, then the module is assembled
     // and translated again so source offsets match the binary translated.
     if inline::inline_calls(&mut rspirv_module)? {
@@ -225,7 +269,10 @@ pub fn translate_with_options(
                 | C::DotProduct
                 | C::DotProductInputAll
                 | C::DotProductInput4x8Bit
-                | C::DotProductInput4x8BitPacked);
+                | C::DotProductInput4x8BitPacked
+                // Vulkan Memory Model (SPV_KHR_vulkan_memory_model / SPIR-V 1.5).
+                | C::VulkanMemoryModel
+                | C::VulkanMemoryModelDeviceScope);
             if !accepted {
                 return Err(FrontendError::Unsupported(format!(
                     "capability {cap:?} not supported in phase-1 v1",

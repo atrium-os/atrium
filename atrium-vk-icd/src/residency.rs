@@ -135,12 +135,25 @@ impl DeviceShaderCache {
     }
 }
 
+/// Maximum concurrent `VkPrivateDataSlot` handles per device.
+pub(crate) const MAX_PRIVATE_DATA_SLOTS: usize = 512;
+
+/// Maximum total `(slot, object_type, object_handle)` private-data entries per device.
+pub(crate) const MAX_PRIVATE_DATA_ENTRIES: usize = 65_536;
+
+/// Maximum byte size of a single inline uniform block binding.
+pub(crate) const MAX_INLINE_UNIFORM_BLOCK_SIZE: usize = 256;
+
+/// Maximum distinct inline uniform block bindings tracked per descriptor set.
+pub(crate) const MAX_INLINE_UNIFORM_BLOCKS_PER_SET: usize = 4;
+
 /// Pipeline kind tag stored in serialized `VkPipelineCache` entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum CachedPipelineKind {
     Graphics = 0,
     Compute = 1,
+    RayTracing = 2,
 }
 
 impl CachedPipelineKind {
@@ -148,9 +161,36 @@ impl CachedPipelineKind {
         match v {
             0 => Some(Self::Graphics),
             1 => Some(Self::Compute),
+            2 => Some(Self::RayTracing),
             _ => None,
         }
     }
+}
+
+/// Compute canonical SHA-256 pipeline key hash for a ray-tracing pipeline.
+pub(crate) fn rt_pipeline_key_hash(
+    stage_entries: &[([u8; 32], u32, &[u8], &[(u32, u32)])],
+    group_bytes: &[u8],
+    max_recursion: u32,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"atrium-pipe-rt-v1");
+    h.update((stage_entries.len() as u64).to_le_bytes());
+    for (shader_hash, stage_flags, entry_name, spec_overrides) in stage_entries {
+        h.update(shader_hash);
+        h.update(stage_flags.to_le_bytes());
+        h.update((entry_name.len() as u64).to_le_bytes());
+        h.update(entry_name);
+        h.update((spec_overrides.len() as u64).to_le_bytes());
+        for &(id, val) in *spec_overrides {
+            h.update(id.to_le_bytes());
+            h.update(val.to_le_bytes());
+        }
+    }
+    h.update((group_bytes.len() as u64).to_le_bytes());
+    h.update(group_bytes);
+    h.update(max_recursion.to_le_bytes());
+    h.finalize().into()
 }
 
 /// Compute canonical SHA-256 pipeline key hash for a compute pipeline.

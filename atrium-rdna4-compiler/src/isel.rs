@@ -151,6 +151,7 @@ pub(crate) fn fragment_is_straight_line_pure(f: &Function) -> bool {
                 | Op::Discard
                 | Op::Demote
                 | Op::Barrier
+                | Op::MemoryBarrier
                 | Op::Cmp(..)
                 | Op::Select(..)
                 | Op::Atomic(..)
@@ -1979,40 +1980,91 @@ impl<'a> Isel<'a> {
                     Error::Internal(format!("private slot {space:?} not preallocated"))
                 })?;
                 if let Some(byte_off) = self.consts.get(off).copied() {
-                    if byte_off % 4 != 0 {
-                        return unsup("unaligned private load");
-                    }
-                    if ty.scalar().bytes() < 4 && ty.comps() > 1 {
-                        return unsup("sub-32-bit vector private load");
-                    }
-                    let d = self.def_v(r);
-                    let base = (byte_off / 4) as usize;
-                    for c in 0..n as usize {
-                        let s = slots.get(base + c).copied().ok_or_else(|| {
-                            Error::Unsupported(format!(
-                                "constant offset {byte_off} out of range for {space:?} slot ({} dwords)",
-                                slots.len()
-                            ))
-                        })?;
-                        self.valu("V_MOV_B32", O::R(d, c as u8), vec![O::R(s, 0)], 0);
+                    let elem_bytes = ty.scalar().bytes();
+                    if elem_bytes < 4 {
+                        if byte_off % elem_bytes != 0 {
+                            return unsup("unaligned private load");
+                        }
+                        let mask = (1u32 << (elem_bytes * 8)) - 1;
+                        let d = self.def_v(r);
+                        for c in 0..ty.comps() {
+                            let elem_off = byte_off + (c as u32) * elem_bytes;
+                            let word = (elem_off / 4) as usize;
+                            let shift = (elem_off % 4) * 8;
+                            let s = slots.get(word).copied().ok_or_else(|| {
+                                Error::Unsupported(format!(
+                                    "constant offset {elem_off} out of range for {space:?} slot ({} dwords)",
+                                    slots.len()
+                                ))
+                            })?;
+                            if shift > 0 {
+                                let shifted = O::R(self.vreg(Class::V, 1), 0);
+                                self.valu("V_LSHRREV_B32", shifted, vec![O::Imm(shift), O::R(s, 0)], 0);
+                                self.valu("V_AND_B32", O::R(d, c as u8), vec![O::Imm(mask), shifted], 0);
+                            } else {
+                                self.valu("V_AND_B32", O::R(d, c as u8), vec![O::Imm(mask), O::R(s, 0)], 0);
+                            }
+                        }
+                    } else {
+                        if byte_off % 4 != 0 {
+                            return unsup("unaligned private load");
+                        }
+                        let d = self.def_v(r);
+                        let base = (byte_off / 4) as usize;
+                        for c in 0..n as usize {
+                            let s = slots.get(base + c).copied().ok_or_else(|| {
+                                Error::Unsupported(format!(
+                                    "constant offset {byte_off} out of range for {space:?} slot ({} dwords)",
+                                    slots.len()
+                                ))
+                            })?;
+                            self.valu("V_MOV_B32", O::R(d, c as u8), vec![O::R(s, 0)], 0);
+                        }
                     }
                 } else {
-                    if ty.scalar().bytes() < 4 {
-                        return unsup("dynamic sub-32-bit private load");
-                    }
+                    let elem_bytes = ty.scalar().bytes();
                     let d = self.def_v(r);
-                    let word_idx = O::R(self.vreg(Class::V, 1), 0);
                     let off_v = self.src(*off, 0)?;
-                    self.valu("V_LSHRREV_B32", word_idx, vec![O::Imm(2), off_v], 0);
-                    for c in 0..n as usize {
-                        self.valu("V_MOV_B32", O::R(d, c as u8), vec![O::Imm(0)], 0);
-                        for (k, &vr) in slots.iter().enumerate() {
-                            if k < c {
-                                continue;
+                    if elem_bytes < 4 {
+                        let mask = (1u32 << (elem_bytes * 8)) - 1;
+                        for c in 0..ty.comps() {
+                            let elem_off = if c == 0 {
+                                off_v
+                            } else {
+                                let eo = O::R(self.vreg(Class::V, 1), 0);
+                                self.valu("V_ADD_NC_U32", eo, vec![O::Imm((c as u32) * elem_bytes), off_v], 0);
+                                eo
+                            };
+                            let word_idx = O::R(self.vreg(Class::V, 1), 0);
+                            self.valu("V_LSHRREV_B32", word_idx, vec![O::Imm(2), elem_off], 0);
+                            let byte_lane = O::R(self.vreg(Class::V, 1), 0);
+                            self.valu("V_AND_B32", byte_lane, vec![O::Imm(3), elem_off], 0);
+                            let bit_shift = O::R(self.vreg(Class::V, 1), 0);
+                            self.valu("V_LSHLREV_B32", bit_shift, vec![O::Imm(3), byte_lane], 0);
+                            let w = O::R(self.vreg(Class::V, 1), 0);
+                            self.valu("V_MOV_B32", w, vec![O::Imm(0)], 0);
+                            for (k, &vr) in slots.iter().enumerate() {
+                                let eq = O::R(self.vreg(Class::S, 1), 0);
+                                self.valu("V_CMP_EQ_U32", eq, vec![word_idx, O::Imm(k as u32)], 0);
+                                self.valu("V_CNDMASK_B32", w, vec![w, O::R(vr, 0), eq], 0);
                             }
-                            let eq = O::R(self.vreg(Class::S, 1), 0);
-                            self.valu("V_CMP_EQ_U32", eq, vec![word_idx, O::Imm((k - c) as u32)], 0);
-                            self.valu("V_CNDMASK_B32", O::R(d, c as u8), vec![O::R(d, c as u8), O::R(vr, 0), eq], 0);
+                            let shifted = O::R(self.vreg(Class::V, 1), 0);
+                            self.valu("V_LSHRREV_B32", shifted, vec![bit_shift, w], 0);
+                            self.valu("V_AND_B32", O::R(d, c as u8), vec![O::Imm(mask), shifted], 0);
+                        }
+                    } else {
+                        let word_idx = O::R(self.vreg(Class::V, 1), 0);
+                        self.valu("V_LSHRREV_B32", word_idx, vec![O::Imm(2), off_v], 0);
+                        for c in 0..n as usize {
+                            self.valu("V_MOV_B32", O::R(d, c as u8), vec![O::Imm(0)], 0);
+                            for (k, &vr) in slots.iter().enumerate() {
+                                if k < c {
+                                    continue;
+                                }
+                                let eq = O::R(self.vreg(Class::S, 1), 0);
+                                self.valu("V_CMP_EQ_U32", eq, vec![word_idx, O::Imm((k - c) as u32)], 0);
+                                self.valu("V_CNDMASK_B32", O::R(d, c as u8), vec![O::R(d, c as u8), O::R(vr, 0), eq], 0);
+                            }
                         }
                     }
                 }
@@ -2025,39 +2077,107 @@ impl<'a> Isel<'a> {
                     Error::Internal(format!("private slot {space:?} not preallocated"))
                 })?;
                 if let Some(byte_off) = self.consts.get(off).copied() {
-                    if byte_off % 4 != 0 {
-                        return unsup("unaligned private store");
-                    }
-                    if ty.scalar().bytes() < 4 && ty.comps() > 1 {
-                        return unsup("sub-32-bit vector private store");
-                    }
-                    let base = (byte_off / 4) as usize;
-                    for c in 0..n as usize {
-                        let s = self.src(*v, c as u8)?;
-                        let dst = *slots.get(base + c).ok_or_else(|| {
-                            Error::Unsupported(format!(
-                                "constant offset {byte_off} out of range for {space:?} slot ({} dwords)",
-                                slots.len()
-                            ))
-                        })?;
-                        self.valu("V_MOV_B32", O::R(dst, 0), vec![s], 0);
+                    let elem_bytes = ty.scalar().bytes();
+                    if elem_bytes < 4 {
+                        if byte_off % elem_bytes != 0 {
+                            return unsup("unaligned private store");
+                        }
+                        let mask = (1u32 << (elem_bytes * 8)) - 1;
+                        for c in 0..ty.comps() {
+                            let elem_off = byte_off + (c as u32) * elem_bytes;
+                            let word = (elem_off / 4) as usize;
+                            let shift = (elem_off % 4) * 8;
+                            let dst = *slots.get(word).ok_or_else(|| {
+                                Error::Unsupported(format!(
+                                    "constant offset {elem_off} out of range for {space:?} slot ({} dwords)",
+                                    slots.len()
+                                ))
+                            })?;
+                            let src = self.src(*v, c as u8)?;
+                            let masked = O::R(self.vreg(Class::V, 1), 0);
+                            self.valu("V_AND_B32", masked, vec![O::Imm(mask), src], 0);
+                            let shifted = if shift > 0 {
+                                let sh = O::R(self.vreg(Class::V, 1), 0);
+                                self.valu("V_LSHLREV_B32", sh, vec![O::Imm(shift), masked], 0);
+                                sh
+                            } else {
+                                masked
+                            };
+                            let cleared = O::R(self.vreg(Class::V, 1), 0);
+                            self.valu("V_AND_B32", cleared, vec![O::Imm(!(mask << shift)), O::R(dst, 0)], 0);
+                            self.valu("V_OR_B32", O::R(dst, 0), vec![cleared, shifted], 0);
+                        }
+                    } else {
+                        if byte_off % 4 != 0 {
+                            return unsup("unaligned private store");
+                        }
+                        let base = (byte_off / 4) as usize;
+                        for c in 0..n as usize {
+                            let s = self.src(*v, c as u8)?;
+                            let dst = *slots.get(base + c).ok_or_else(|| {
+                                Error::Unsupported(format!(
+                                    "constant offset {byte_off} out of range for {space:?} slot ({} dwords)",
+                                    slots.len()
+                                ))
+                            })?;
+                            self.valu("V_MOV_B32", O::R(dst, 0), vec![s], 0);
+                        }
                     }
                 } else {
-                    if ty.scalar().bytes() < 4 {
-                        return unsup("dynamic sub-32-bit private store");
-                    }
-                    let word_idx = O::R(self.vreg(Class::V, 1), 0);
+                    let elem_bytes = ty.scalar().bytes();
                     let off_v = self.src(*off, 0)?;
-                    self.valu("V_LSHRREV_B32", word_idx, vec![O::Imm(2), off_v], 0);
-                    for c in 0..n as usize {
-                        let s = self.src(*v, c as u8)?;
-                        for (k, &dst) in slots.iter().enumerate() {
-                            if k < c {
-                                continue;
+                    if elem_bytes < 4 {
+                        let mask = (1u32 << (elem_bytes * 8)) - 1;
+                        let mask_v = O::R(self.vreg(Class::V, 1), 0);
+                        self.valu("V_MOV_B32", mask_v, vec![O::Imm(mask)], 0);
+                        for c in 0..ty.comps() {
+                            let elem_off = if c == 0 {
+                                off_v
+                            } else {
+                                let eo = O::R(self.vreg(Class::V, 1), 0);
+                                self.valu("V_ADD_NC_U32", eo, vec![O::Imm((c as u32) * elem_bytes), off_v], 0);
+                                eo
+                            };
+                            let word_idx = O::R(self.vreg(Class::V, 1), 0);
+                            self.valu("V_LSHRREV_B32", word_idx, vec![O::Imm(2), elem_off], 0);
+                            let byte_lane = O::R(self.vreg(Class::V, 1), 0);
+                            self.valu("V_AND_B32", byte_lane, vec![O::Imm(3), elem_off], 0);
+                            let bit_shift = O::R(self.vreg(Class::V, 1), 0);
+                            self.valu("V_LSHLREV_B32", bit_shift, vec![O::Imm(3), byte_lane], 0);
+
+                            let src = self.src(*v, c as u8)?;
+                            let masked = O::R(self.vreg(Class::V, 1), 0);
+                            self.valu("V_AND_B32", masked, vec![mask_v, src], 0);
+                            let shifted = O::R(self.vreg(Class::V, 1), 0);
+                            self.valu("V_LSHLREV_B32", shifted, vec![bit_shift, masked], 0);
+                            let field_mask = O::R(self.vreg(Class::V, 1), 0);
+                            self.valu("V_LSHLREV_B32", field_mask, vec![bit_shift, mask_v], 0);
+                            let clear_mask = O::R(self.vreg(Class::V, 1), 0);
+                            self.valu("V_NOT_B32", clear_mask, vec![field_mask], 0);
+
+                            for (k, &dst) in slots.iter().enumerate() {
+                                let eq = O::R(self.vreg(Class::S, 1), 0);
+                                self.valu("V_CMP_EQ_U32", eq, vec![word_idx, O::Imm(k as u32)], 0);
+                                let cleared = O::R(self.vreg(Class::V, 1), 0);
+                                self.valu("V_AND_B32", cleared, vec![clear_mask, O::R(dst, 0)], 0);
+                                let updated = O::R(self.vreg(Class::V, 1), 0);
+                                self.valu("V_OR_B32", updated, vec![cleared, shifted], 0);
+                                self.valu("V_CNDMASK_B32", O::R(dst, 0), vec![O::R(dst, 0), updated, eq], 0);
                             }
-                            let eq = O::R(self.vreg(Class::S, 1), 0);
-                            self.valu("V_CMP_EQ_U32", eq, vec![word_idx, O::Imm((k - c) as u32)], 0);
-                            self.valu("V_CNDMASK_B32", O::R(dst, 0), vec![O::R(dst, 0), s, eq], 0);
+                        }
+                    } else {
+                        let word_idx = O::R(self.vreg(Class::V, 1), 0);
+                        self.valu("V_LSHRREV_B32", word_idx, vec![O::Imm(2), off_v], 0);
+                        for c in 0..n as usize {
+                            let s = self.src(*v, c as u8)?;
+                            for (k, &dst) in slots.iter().enumerate() {
+                                if k < c {
+                                    continue;
+                                }
+                                let eq = O::R(self.vreg(Class::S, 1), 0);
+                                self.valu("V_CMP_EQ_U32", eq, vec![word_idx, O::Imm((k - c) as u32)], 0);
+                                self.valu("V_CNDMASK_B32", O::R(dst, 0), vec![O::R(dst, 0), s, eq], 0);
+                            }
                         }
                     }
                 }
@@ -2267,6 +2387,7 @@ impl<'a> Isel<'a> {
                 self.mask_fragment_side_effect_end(save);
             }
             Op::Barrier => self.mi.push(MI::Barrier),
+            Op::MemoryBarrier => self.mi.push(MI::MemoryBarrier),
             Op::Subgroup(o, args) => self.subgroup(*o, args, res.unwrap())?,
             Op::Yield(vals) => {
                 let targets = self.yields.last().cloned().unwrap_or_default();
@@ -4081,6 +4202,7 @@ impl<'a> Isel<'a> {
     /// and ballots mask with EXEC first.
     fn subgroup(&mut self, o: SubgroupOp, args: &[ValueId], r: ValueId) -> Result<(), Error> {
         let s = |me: &mut Self| O::R(me.vreg(Class::S, 1), 0);
+        let is_64 = args.first().is_some_and(|a0| self.ty(*a0) == Ty::I64);
         match o {
             SubgroupOp::Elect => {
                 let lane = s(self);
@@ -4089,7 +4211,21 @@ impl<'a> Isel<'a> {
                 self.salu("S_LSHL_B32", d, vec![O::Imm(1), lane]);
             }
             SubgroupOp::All | SubgroupOp::Any | SubgroupOp::AllEqual => {
-                let p = if o == SubgroupOp::AllEqual {
+                let p = if o == SubgroupOp::AllEqual && is_64 {
+                    if self.consts64.contains_key(&args[0]) {
+                        O::Imm(u32::MAX)
+                    } else {
+                        let (vg0, vg1) = self.vgroup_pair(args[0])?;
+                        let (f0, f1) = (s(self), s(self));
+                        self.valu("V_READFIRSTLANE_B32", f0, vec![vg0], 0);
+                        self.valu("V_READFIRSTLANE_B32", f1, vec![vg1], 0);
+                        let (m0, m1, m) = (s(self), s(self), s(self));
+                        self.valu("V_CMP_EQ_U32", m0, vec![vg0, f0], 0);
+                        self.valu("V_CMP_EQ_U32", m1, vec![vg1, f1], 0);
+                        self.salu("S_AND_B32", m, vec![m0, m1]);
+                        m
+                    }
+                } else if o == SubgroupOp::AllEqual {
                     let x = self.src(args[0], 0)?;
                     if let O::Imm(_) = x {
                         O::Imm(u32::MAX)
@@ -4121,45 +4257,239 @@ impl<'a> Isel<'a> {
                 let d = O::R(self.def_v(r), 0);
                 self.valu("V_MOV_B32", d, vec![t], 0);
             }
-            SubgroupOp::BroadcastFirst | SubgroupOp::Broadcast => {
-                let x = self.src(args[0], 0)?;
-                let v = match x {
-                    O::Imm(_) => x,
-                    _ if o == SubgroupOp::BroadcastFirst => self.in_sgpr(args[0])?,
-                    _ => {
-                        let lane = self.in_sgpr(args[1])?;
-                        let t = s(self);
-                        self.mi.push(MI::Valu { name: "V_READLANE_B32", dst: t, sdst: None, src: vec![x, lane], neg: 0 });
-                        t
-                    }
-                };
-                let d = O::R(self.def_v(r), 0);
-                self.valu("V_MOV_B32", d, vec![v], 0);
-            }
-            SubgroupOp::Shuffle | SubgroupOp::ShuffleXor | SubgroupOp::ShuffleUp | SubgroupOp::ShuffleDown => {
-                let x = self.in_vgpr(args[0])?;
-                let k = self.src(args[1], 0)?;
-                let addr = O::R(self.vreg(Class::V, 1), 0);
-                match (o, k) {
-                    (SubgroupOp::Shuffle, O::Imm(b)) => self.valu("V_MOV_B32", addr, vec![O::Imm(b.wrapping_mul(4))], 0),
-                    (SubgroupOp::Shuffle, _) => self.valu("V_LSHLREV_B32", addr, vec![O::Imm(2), k], 0),
-                    _ => {
-                        let lane = self.lane_id();
-                        let name = match o {
-                            SubgroupOp::ShuffleXor => "V_XOR_B32",
-                            SubgroupOp::ShuffleUp => "V_SUB_NC_U32",
-                            _ => "V_ADD_NC_U32",
+            SubgroupOp::BroadcastFirst => {
+                if is_64 {
+                    let lo = self.src(args[0], 0)?;
+                    let hi = self.src(args[0], 1)?;
+                    let d = self.def_v(r);
+                    for (c, sc) in [(0u8, lo), (1u8, hi)] {
+                        let sv = if self.is_vgpr_operand(&sc) {
+                            let t = s(self);
+                            self.valu("V_READFIRSTLANE_B32", t, vec![sc], 0);
+                            t
+                        } else {
+                            sc
                         };
-                        self.valu(name, lane, vec![lane, k], 0);
-                        self.valu("V_LSHLREV_B32", addr, vec![O::Imm(2), lane], 0);
+                        self.valu("V_MOV_B32", O::R(d, c), vec![sv], 0);
+                    }
+                } else {
+                    let x = self.src(args[0], 0)?;
+                    let v = match x {
+                        O::Imm(_) => x,
+                        _ => self.in_sgpr(args[0])?,
+                    };
+                    let d = O::R(self.def_v(r), 0);
+                    self.valu("V_MOV_B32", d, vec![v], 0);
+                }
+            }
+            SubgroupOp::Broadcast | SubgroupOp::Shuffle | SubgroupOp::ShuffleXor | SubgroupOp::ShuffleUp | SubgroupOp::ShuffleDown => {
+                let lane_op = self.src(args[1], 0)?;
+                if o == SubgroupOp::Broadcast && !self.is_vgpr_operand(&lane_op) {
+                    if is_64 {
+                        let (vg0, vg1) = self.vgroup_pair(args[0])?;
+                        let d = self.def_v(r);
+                        for (c, vg_c) in [(0u8, vg0), (1u8, vg1)] {
+                            let t = s(self);
+                            self.mi.push(MI::Valu {
+                                name: "V_READLANE_B32",
+                                dst: t,
+                                sdst: None,
+                                src: vec![vg_c, lane_op],
+                                neg: 0,
+                            });
+                            self.valu("V_MOV_B32", O::R(d, c), vec![t], 0);
+                        }
+                    } else {
+                        let x = self.src(args[0], 0)?;
+                        let v = if !self.is_vgpr_operand(&x) {
+                            x
+                        } else {
+                            let t = s(self);
+                            self.mi.push(MI::Valu {
+                                name: "V_READLANE_B32",
+                                dst: t,
+                                sdst: None,
+                                src: vec![x, lane_op],
+                                neg: 0,
+                            });
+                            t
+                        };
+                        let d = O::R(self.def_v(r), 0);
+                        self.valu("V_MOV_B32", d, vec![v], 0);
+                    }
+                } else {
+                    let addr = O::R(self.vreg(Class::V, 1), 0);
+                    match (o, lane_op) {
+                        (SubgroupOp::Broadcast | SubgroupOp::Shuffle, O::Imm(b)) => {
+                            self.valu("V_MOV_B32", addr, vec![O::Imm(b.wrapping_mul(4))], 0);
+                        }
+                        (SubgroupOp::Broadcast | SubgroupOp::Shuffle, _) => {
+                            self.valu("V_LSHLREV_B32", addr, vec![O::Imm(2), lane_op], 0);
+                        }
+                        _ => {
+                            let lane = self.lane_id();
+                            let name = match o {
+                                SubgroupOp::ShuffleXor => "V_XOR_B32",
+                                SubgroupOp::ShuffleUp => "V_SUB_NC_U32",
+                                _ => "V_ADD_NC_U32",
+                            };
+                            self.valu(name, lane, vec![lane, lane_op], 0);
+                            self.valu("V_LSHLREV_B32", addr, vec![O::Imm(2), lane], 0);
+                        }
+                    }
+                    if is_64 {
+                        let (vg0, vg1) = self.vgroup_pair(args[0])?;
+                        let d = self.def_v(r);
+                        for (c, vg_c) in [(0u8, vg0), (1u8, vg1)] {
+                            self.mi.push(MI::Ds {
+                                name: "DS_BPERMUTE_B32",
+                                vdst: Some(O::R(d, c)),
+                                addr,
+                                data: Some(vg_c),
+                                data1: None,
+                                off: 0,
+                            });
+                        }
+                    } else {
+                        let x = self.in_vgpr(args[0])?;
+                        let d = O::R(self.def_v(r), 0);
+                        self.mi.push(MI::Ds {
+                            name: "DS_BPERMUTE_B32",
+                            vdst: Some(d),
+                            addr,
+                            data: Some(x),
+                            data1: None,
+                            off: 0,
+                        });
                     }
                 }
-                let d = O::R(self.def_v(r), 0);
-                self.mi.push(MI::Ds { name: "DS_BPERMUTE_B32", vdst: Some(d), addr, data: Some(x), data1: None, off: 0 });
             }
             SubgroupOp::Reduce(g) | SubgroupOp::InclusiveScan(g) | SubgroupOp::ExclusiveScan(g) => {
-                self.wave_scan(o, g, args[0], r)?;
+                if is_64 {
+                    self.wave_scan_i64(o, g, args[0], r)?;
+                } else {
+                    self.wave_scan(o, g, args[0], r)?;
+                }
             }
+        }
+        Ok(())
+    }
+
+    /// Return the low and high 32-bit VGPR operands of a contiguous 64-bit group.
+    fn vgroup_pair(&mut self, v: ValueId) -> Result<(O, O), Error> {
+        match self.vgroup(v)? {
+            O::R(r, o) => Ok((O::R(r, o), O::R(r, o + 1))),
+            other => Err(Error::Internal(format!("expected O::R from vgroup, got {other:?}"))),
+        }
+    }
+
+    /// 64-bit integer reduction or scan over active lanes via scalar loop + `(acc_lo, acc_hi)`.
+    fn wave_scan_i64(&mut self, o: SubgroupOp, g: GroupArith, v: ValueId, r: ValueId) -> Result<(), Error> {
+        let s = |me: &mut Self| O::R(me.vreg(Class::S, 1), 0);
+        let id64: u64 = match g {
+            GroupArith::IAdd | GroupArith::UMax | GroupArith::Or | GroupArith::Xor => 0,
+            GroupArith::IMul => 1,
+            GroupArith::SMin => i64::MAX as u64,
+            GroupArith::UMin | GroupArith::And => u64::MAX,
+            GroupArith::SMax => i64::MIN as u64,
+            _ => return Err(Error::Internal(format!("float GroupArith {g:?} on i64"))),
+        };
+        let scan = !matches!(o, SubgroupOp::Reduce(_));
+        let inclusive = matches!(o, SubgroupOp::InclusiveScan(_));
+        let (val_lo, val_hi) = self.vgroup_pair(v)?;
+        let (rem, acc_lo, acc_hi, lane, x_lo, x_hi, bit) =
+            (s(self), s(self), s(self), s(self), s(self), s(self), s(self));
+        let pre = if scan {
+            let p = self.def_v(r);
+            self.valu("V_MOV_B32", O::R(p, 0), vec![O::Imm(0)], 0);
+            self.valu("V_MOV_B32", O::R(p, 1), vec![O::Imm(0)], 0);
+            Some(p)
+        } else {
+            None
+        };
+        let (top, end) = (self.label(), self.label());
+        self.salu("S_MOV_B32", rem, vec![O::Exec]);
+        self.salu("S_MOV_B32", acc_lo, vec![O::Imm(id64 as u32)]);
+        self.salu("S_MOV_B32", acc_hi, vec![O::Imm((id64 >> 32) as u32)]);
+        self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: end });
+        self.mi.push(MI::LoopBegin);
+        self.mi.push(MI::Label(top));
+        self.salu("S_CTZ_I32_B32", lane, vec![rem]);
+        self.mi.push(MI::Valu { name: "V_READLANE_B32", dst: x_lo, sdst: None, src: vec![val_lo, lane], neg: 0 });
+        self.mi.push(MI::Valu { name: "V_READLANE_B32", dst: x_hi, sdst: None, src: vec![val_hi, lane], neg: 0 });
+        let write = |me: &mut Self| {
+            if let Some(p) = pre {
+                me.mi.push(MI::Valu { name: "V_WRITELANE_B32", dst: O::R(p, 0), sdst: None, src: vec![acc_lo, lane], neg: 0 });
+                me.mi.push(MI::Valu { name: "V_WRITELANE_B32", dst: O::R(p, 1), sdst: None, src: vec![acc_hi, lane], neg: 0 });
+            }
+        };
+        if !inclusive {
+            write(self);
+        }
+        match g {
+            GroupArith::IAdd => {
+                self.salu("S_ADD_CO_U32", acc_lo, vec![acc_lo, x_lo]);
+                self.salu("S_ADD_CO_CI_U32", acc_hi, vec![acc_hi, x_hi]);
+            }
+            GroupArith::IMul => {
+                let (p_hi, c1, c2, h1) = (s(self), s(self), s(self), s(self));
+                self.salu("S_MUL_HI_U32", p_hi, vec![acc_lo, x_lo]);
+                self.salu("S_MUL_I32", c1, vec![acc_lo, x_hi]);
+                self.salu("S_MUL_I32", c2, vec![acc_hi, x_lo]);
+                self.salu("S_MUL_I32", acc_lo, vec![acc_lo, x_lo]);
+                self.salu("S_ADD_CO_U32", h1, vec![p_hi, c1]);
+                self.salu("S_ADD_CO_U32", acc_hi, vec![h1, c2]);
+            }
+            GroupArith::And => {
+                self.salu("S_AND_B32", acc_lo, vec![acc_lo, x_lo]);
+                self.salu("S_AND_B32", acc_hi, vec![acc_hi, x_hi]);
+            }
+            GroupArith::Or => {
+                self.salu("S_OR_B32", acc_lo, vec![acc_lo, x_lo]);
+                self.salu("S_OR_B32", acc_hi, vec![acc_hi, x_hi]);
+            }
+            GroupArith::Xor => {
+                self.salu("S_XOR_B32", acc_lo, vec![acc_lo, x_lo]);
+                self.salu("S_XOR_B32", acc_hi, vec![acc_hi, x_hi]);
+            }
+            GroupArith::SMin | GroupArith::UMin | GroupArith::SMax | GroupArith::UMax => {
+                let signed = matches!(g, GroupArith::SMin | GroupArith::SMax);
+                let is_min = matches!(g, GroupArith::SMin | GroupArith::UMin);
+                let (win_hi, eq_hi, win_lo, eq_win_lo, take_x) =
+                    (s(self), s(self), s(self), s(self), s(self));
+                let cmp_hi = if signed { "S_CMP_LT_I32" } else { "S_CMP_LT_U32" };
+                let (hi_l, hi_r, lo_l, lo_r) = if is_min {
+                    (x_hi, acc_hi, x_lo, acc_lo)
+                } else {
+                    (acc_hi, x_hi, acc_lo, x_lo)
+                };
+                self.sopc(cmp_hi, [hi_l, hi_r]);
+                self.salu("S_CSELECT_B32", win_hi, vec![O::Imm(1), O::Imm(0)]);
+                self.sopc("S_CMP_EQ_U32", [x_hi, acc_hi]);
+                self.salu("S_CSELECT_B32", eq_hi, vec![O::Imm(1), O::Imm(0)]);
+                self.sopc("S_CMP_LT_U32", [lo_l, lo_r]);
+                self.salu("S_CSELECT_B32", win_lo, vec![O::Imm(1), O::Imm(0)]);
+                self.salu("S_AND_B32", eq_win_lo, vec![eq_hi, win_lo]);
+                self.salu("S_OR_B32", take_x, vec![win_hi, eq_win_lo]);
+                self.sopc("S_CMP_LG_U32", [take_x, O::Imm(0)]);
+                self.salu("S_CSELECT_B32", acc_lo, vec![x_lo, acc_lo]);
+                self.sopc("S_CMP_LG_U32", [take_x, O::Imm(0)]);
+                self.salu("S_CSELECT_B32", acc_hi, vec![x_hi, acc_hi]);
+            }
+            _ => {}
+        }
+        if inclusive {
+            write(self);
+        }
+        self.salu("S_LSHL_B32", bit, vec![O::Imm(1), lane]);
+        self.salu("S_AND_NOT1_B32", rem, vec![rem, bit]);
+        self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: top });
+        self.mi.push(MI::LoopEnd);
+        self.mi.push(MI::Label(end));
+        if !scan {
+            let d = self.def_v(r);
+            self.valu("V_MOV_B32", O::R(d, 0), vec![acc_lo], 0);
+            self.valu("V_MOV_B32", O::R(d, 1), vec![acc_hi], 0);
         }
         Ok(())
     }

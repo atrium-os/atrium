@@ -5599,6 +5599,8 @@ fn emit_function(
                     vectors.insert(result.id, lane_vals);
                 }
             }
+            // Memory-only fence: Tier-2 AArch64 CPU execution requires no barrier call.
+            Op::MemoryBarrier => {}
             Op::Barrier => {
                 // Workgroup-scope control barrier.  Call
                 // through the image-table barrier slot:

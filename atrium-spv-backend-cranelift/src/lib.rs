@@ -1958,6 +1958,9 @@ impl FnTranslator {
             // param at block entry; the Inst itself is a
             // no-op at this point.
             Op::Phi(_) => Ok(()),
+            // Memory-only fence: CPU dispatcher runs invocations serially or per-workgroup
+            // with atomic coherence, so no runtime call is needed.
+            Op::MemoryBarrier => Ok(()),
             Op::Barrier => {
                 // Workgroup-scope control barrier.  Same v2-ABI
                 // call-through-descriptor-table approach as the

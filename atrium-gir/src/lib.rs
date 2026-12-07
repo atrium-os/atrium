@@ -751,6 +751,8 @@ pub enum Op {
     AtomicCompareExchange(Space, ValueId, ValueId, ValueId),
     /// Workgroup execution and memory barrier.
     Barrier,
+    /// Memory-only fence (device/workgroup scope without execution barrier).
+    MemoryBarrier,
     /// Subgroup operation. Depends on which invocations are active, so it
     /// is never merged or moved across control flow; unused ones are
     /// removed.
@@ -1143,6 +1145,7 @@ impl Op {
             | Op::ConstI64(_)
             | Op::Builtin(_)
             | Op::Barrier
+            | Op::MemoryBarrier
             | Op::Return
             | Op::Discard
             | Op::Demote
@@ -1252,6 +1255,7 @@ impl Op {
             | Op::ConstI64(_)
             | Op::Builtin(_)
             | Op::Barrier
+            | Op::MemoryBarrier
             | Op::Return
             | Op::Discard
             | Op::Demote
@@ -1605,6 +1609,7 @@ impl Function {
                         Op::Atomic(a, s, o, v) => format!("atomic.{a:?} {s:?} + {o}, {v}"),
                         Op::AtomicCompareExchange(s, o, e, d) => format!("atomic.cmpxchg {s:?} + {o}, {e}, {d}"),
                         Op::Barrier => "barrier".into(),
+                        Op::MemoryBarrier => "mem_barrier".into(),
                         Op::Subgroup(o, v) => format!("subgroup.{o:?} {}", list(v)),
                         Op::Export(v) => format!("export {}", list(v)),
                         Op::Yield(v) => format!("yield {}", list(v)),

@@ -857,8 +857,15 @@ fn buffer_count_128_promotes_descriptor_table_without_u8_wrap() {
 }
 
 #[test]
-fn dynamic_private_sub_dword_load_and_store_rejected() {
-    for (ty, is_load) in [(Ty::I8, true), (Ty::I8, false), (Ty::I16, true), (Ty::I16, false)] {
+fn dynamic_private_sub_dword_load_and_store_compile_safely() {
+    for (ty, is_load) in [
+        (Ty::I8, true),
+        (Ty::I8, false),
+        (Ty::I16, true),
+        (Ty::I16, false),
+        (Ty::F16, true),
+        (Ty::F16, false),
+    ] {
         let mut f = empty_fn("dyn_priv_sub32", Stage::Compute);
         f.privates = vec![16];
         f.buffers = vec![(0, 0)];
@@ -872,14 +879,47 @@ fn dynamic_private_sub_dword_load_and_store_rejected() {
         if is_load {
             let v = f.new_value(ty);
             f.body.push(Node::Inst(Inst { result: Some(v), op: Op::Load(Space::Private(0), off) }));
+            f.body.push(Node::Inst(Inst {
+                result: None,
+                op: Op::Store(Space::Buffer { set: 0, binding: 0 }, z, v),
+            }));
         } else {
             let val = f.new_value(ty);
-            f.body.push(Node::Inst(Inst { result: Some(val), op: Op::Const(0x2a) }));
+            f.body.push(Node::Inst(Inst { result: Some(val), op: Op::Const(0x3c00) }));
             f.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::Private(0), off, val) }));
         }
         f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
 
-        let err = compile(&f).expect_err("dynamic sub-32-bit private access must be rejected");
+        let bin = compile(&f).expect("dynamic sub-32-bit private access must compile");
+        let text = listing(&bin.code);
+        assert!(!text.contains('<'), "decode error in listing:\n{text}");
+        assert!(text.contains("V_CNDMASK_B32"), "expected mux in:\n{text}");
+    }
+
+    // Unaligned and slot-exceeding constant sub-dword private accesses remain rejected.
+    for (byte_off, is_load) in [(1u32, true), (1, false), (4096, true), (4096, false)] {
+        let mut f = empty_fn("bad_const_priv_sub32", Stage::Compute);
+        f.privates = vec![16];
+        f.buffers = vec![(0, 0)];
+        let z = f.new_value(Ty::I32);
+        let off = f.new_value(Ty::I32);
+        f.body.push(Node::Inst(Inst { result: Some(z), op: Op::Const(0) }));
+        f.body.push(Node::Inst(Inst { result: Some(off), op: Op::Const(byte_off) }));
+        if is_load {
+            let v = f.new_value(Ty::F16);
+            f.body.push(Node::Inst(Inst { result: Some(v), op: Op::Load(Space::Private(0), off) }));
+            f.body.push(Node::Inst(Inst {
+                result: None,
+                op: Op::Store(Space::Buffer { set: 0, binding: 0 }, z, v),
+            }));
+        } else {
+            let val = f.new_value(Ty::F16);
+            f.body.push(Node::Inst(Inst { result: Some(val), op: Op::Const(0x3c00) }));
+            f.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::Private(0), off, val) }));
+        }
+        f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+        let err = compile(&f).expect_err("bad constant sub-32-bit private access must be rejected");
         assert!(matches!(err, Error::Unsupported(_)), "got {err:?}");
     }
 }

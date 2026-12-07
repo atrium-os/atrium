@@ -124,16 +124,18 @@ fn frontend_lowers_workgroup_control_barrier() {
     // Since Arc 150 the Tier-2 dispatcher runs each workgroup
     // invocation on its own thread, so a Workgroup-scope
     // OpControlBarrier is a real synchronisation point and
-    // lowers to exactly one Op::Barrier.  OpMemoryBarrier still
-    // lowers to nothing (atomics carry their own ordering), so
-    // the function contains: AccessChain + AtomicLoad +
-    // (one) Barrier + Return.
+    // lowers to exactly one Op::Barrier, while OpMemoryBarrier
+    // lowers to Op::MemoryBarrier.
     let func = &module.functions[0];
     let entry = func.blocks.get(&func.entry_block).expect("entry");
     let barrier_count = entry.insts.iter()
-        .filter(|inst| format!("{:?}", inst.op).contains("Barrier"))
+        .filter(|inst| matches!(inst.op, Op::Barrier))
+        .count();
+    let mem_barrier_count = entry.insts.iter()
+        .filter(|inst| matches!(inst.op, Op::MemoryBarrier))
         .count();
     assert_eq!(barrier_count, 1,
-        "Workgroup OpControlBarrier should lower to exactly one \
-         Op::Barrier; OpMemoryBarrier should lower to nothing");
+        "Workgroup OpControlBarrier should lower to exactly one Op::Barrier");
+    assert_eq!(mem_barrier_count, 1,
+        "OpMemoryBarrier should lower to exactly one Op::MemoryBarrier");
 }

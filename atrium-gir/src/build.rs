@@ -618,6 +618,26 @@ impl<'a> Builder<'a> {
         self.emit(r, res, Op::Construct(parts))
     }
 
+    /// Apply a float `mk` per component, widening `F16` lanes to `F32` and narrowing back.
+    fn map_float_n(&mut self, r: &mut Region, res: Ty, args: &[ValueId], mk: &dyn Fn(&[ValueId]) -> Op) -> ValueId {
+        if res.scalar() != Scalar::F16 {
+            return self.map_n(r, res, args, mk);
+        }
+        let mut parts = Vec::with_capacity(res.comps());
+        for i in 0..res.comps() {
+            let widened: Vec<ValueId> = args
+                .iter()
+                .map(|x| {
+                    let c = self.comp(r, *x, i);
+                    self.emit(r, Ty::F32, Op::Conv(ConvOp::F16ToF32, c))
+                })
+                .collect();
+            let y32 = self.emit(r, Ty::F32, mk(&widened));
+            parts.push(self.emit(r, Ty::F16, Op::Conv(ConvOp::F32ToF16, y32)));
+        }
+        if parts.len() == 1 { parts[0] } else { self.emit(r, res, Op::Construct(parts)) }
+    }
+
     // ── Instructions ────────────────────────────────────────────
 
     fn inst(&mut self, r: &mut Region, inst: &spv::Inst) -> Result<(), BuildError> {
@@ -722,6 +742,8 @@ impl<'a> Builder<'a> {
                     // combine the masks, then widen.
                     let m = self.emit(r, Ty::BOOL, Op::Bin(o, a, b));
                     Val::V(self.as_data(r, m))
+                } else if matches!(o, BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv | BinOp::FMin | BinOp::FMax) {
+                    Val::V(self.map_float_n(r, rt()?, &[a, b], &bin(o)))
                 } else {
                     Val::V(self.map_n(r, rt()?, &[a, b], &bin(o)))
                 }
@@ -731,11 +753,20 @@ impl<'a> Builder<'a> {
                 let t = rt()?;
                 let mut parts = vec![];
                 for i in 0..t.comps() {
-                    let (x, y) = (self.comp(r, a, i), self.comp(r, b, i));
+                    let (mut x, mut y) = (self.comp(r, a, i), self.comp(r, b, i));
+                    if t.scalar() == Scalar::F16 {
+                        x = self.emit(r, Ty::F32, Op::Conv(ConvOp::F16ToF32, x));
+                        y = self.emit(r, Ty::F32, Op::Conv(ConvOp::F16ToF32, y));
+                    }
                     let q = self.emit(r, Ty::F32, Op::Bin(BinOp::FDiv, x, y));
                     let tr = self.emit(r, Ty::F32, Op::Un(UnOp::FTrunc, q));
                     let p = self.emit(r, Ty::F32, Op::Bin(BinOp::FMul, tr, y));
-                    parts.push(self.emit(r, Ty::F32, Op::Bin(BinOp::FSub, x, p)));
+                    let rem32 = self.emit(r, Ty::F32, Op::Bin(BinOp::FSub, x, p));
+                    parts.push(if t.scalar() == Scalar::F16 {
+                        self.emit(r, Ty::F16, Op::Conv(ConvOp::F32ToF16, rem32))
+                    } else {
+                        rem32
+                    });
                 }
                 Val::V(if parts.len() == 1 { parts[0] } else { self.emit(r, t, Op::Construct(parts)) })
             }
@@ -810,11 +841,15 @@ impl<'a> Builder<'a> {
                     _ => UnOp::BitReverse,
                 };
                 let a = self.val(a)?;
-                Val::V(self.map_n(r, rt()?, &[a], &un(o)))
+                if matches!(o, UnOp::FNeg | UnOp::FAbs | UnOp::FSqrt | UnOp::FFloor | UnOp::FCeil | UnOp::FTrunc) {
+                    Val::V(self.map_float_n(r, rt()?, &[a], &un(o)))
+                } else {
+                    Val::V(self.map_n(r, rt()?, &[a], &un(o)))
+                }
             }
             S::Fma(a, b, c) => {
                 let (a, b, c) = (self.val(a)?, self.val(b)?, self.val(c)?);
-                Val::V(self.map_n(r, rt()?, &[a, b, c], &|x| Op::Fma(x[0], x[1], x[2])))
+                Val::V(self.map_float_n(r, rt()?, &[a, b, c], &|x| Op::Fma(x[0], x[1], x[2])))
             }
             S::IEq(a, b) | S::INe(a, b) | S::ULt(a, b) | S::ULe(a, b) | S::UGt(a, b) | S::UGe(a, b)
             | S::SLt(a, b) | S::SLe(a, b) | S::SGt(a, b) | S::SGe(a, b)
@@ -848,21 +883,34 @@ impl<'a> Builder<'a> {
                 // The frontend lowers LogicalNot(b) to IEqual(b, 0): compare
                 // a bool operand as its 0/1 integer.
                 let (a, b) = (self.as_data(r, a), self.as_data(r, b));
+                let is_f16 = self.out.ty(a).scalar() == Scalar::F16;
                 let t = rt()?;
-                if t.scalar() == Scalar::Bool {
-                    Val::V(self.map_n(r, t, &[a, b], &cmp(o, swap)))
-                } else {
-                    // The frontend's own expansions (sign, step, …) type
-                    // some comparisons as 0/1 integers.
-                    let mut parts = vec![];
-                    for i in 0..t.comps() {
-                        let (ai, bi) = (self.comp(r, a, i), self.comp(r, b, i));
-                        let ci = self.emit(r, Ty::BOOL, cmp(o, swap)(&[ai, bi]));
-                        let x = self.emit(r, Ty::I32, Op::Conv(ConvOp::BoolToI, ci));
-                        parts.push(if t.scalar() == Scalar::F32 { self.emit(r, Ty::F32, Op::Conv(ConvOp::UToF, x)) } else { x });
+                let mut parts = vec![];
+                for i in 0..t.comps() {
+                    let (mut ai, mut bi) = (self.comp(r, a, i), self.comp(r, b, i));
+                    if is_f16 {
+                        ai = self.emit(r, Ty::F32, Op::Conv(ConvOp::F16ToF32, ai));
+                        bi = self.emit(r, Ty::F32, Op::Conv(ConvOp::F16ToF32, bi));
                     }
-                    Val::V(if parts.len() == 1 { parts[0] } else { self.emit(r, t, Op::Construct(parts)) })
+                    let ci = self.emit(r, Ty::BOOL, cmp(o, swap)(&[ai, bi]));
+                    let out_i = if t.scalar() == Scalar::Bool {
+                        ci
+                    } else {
+                        // The frontend's own expansions (sign, step, …) type
+                        // some comparisons as 0/1 integers.
+                        let x = self.emit(r, Ty::I32, Op::Conv(ConvOp::BoolToI, ci));
+                        match t.scalar() {
+                            Scalar::F32 => self.emit(r, Ty::F32, Op::Conv(ConvOp::UToF, x)),
+                            Scalar::F16 => {
+                                let f = self.emit(r, Ty::F32, Op::Conv(ConvOp::UToF, x));
+                                self.emit(r, Ty::F16, Op::Conv(ConvOp::F32ToF16, f))
+                            }
+                            _ => x,
+                        }
+                    };
+                    parts.push(out_i);
                 }
+                Val::V(if parts.len() == 1 { parts[0] } else { self.emit(r, t, Op::Construct(parts)) })
             }
             S::Select { cond, t_val, f_val } => {
                 let (c, t, f) = (self.val(cond)?, self.val(t_val)?, self.val(f_val)?);
@@ -1396,6 +1444,10 @@ impl<'a> Builder<'a> {
                 Self::emit_void(r, Op::Barrier);
                 return Ok(());
             }
+            S::MemoryBarrier => {
+                Self::emit_void(r, Op::MemoryBarrier);
+                return Ok(());
+            }
             S::Subgroup { op, args } => Val::V(self.subgroup(r, *op, args, rt()?)?),
             S::Demote => {
                 Self::emit_void(r, Op::Demote);
@@ -1828,7 +1880,15 @@ impl<'a> Builder<'a> {
                 for i in 0..t.comps() {
                     let x = self.comp(r, a[0], i);
                     let x = self.as_data(r, x);
-                    let e = self.emit(r, Ty::BOOL, Op::Subgroup(SubgroupOp::AllEqual, vec![x]));
+                    let wide = match self.out.ty(x) {
+                        Ty::I8 | Ty::I16 => self.emit(r, Ty::I32, Op::Conv(ConvOp::ZExt, x)),
+                        Ty::F16 => {
+                            let b = self.emit(r, Ty::I16, Op::Bitcast(x));
+                            self.emit(r, Ty::I32, Op::Conv(ConvOp::ZExt, b))
+                        }
+                        _ => x,
+                    };
+                    let e = self.emit(r, Ty::BOOL, Op::Subgroup(SubgroupOp::AllEqual, vec![wide]));
                     acc = Some(match acc {
                         None => e,
                         Some(p) => self.emit(r, Ty::BOOL, Op::Bin(BinOp::And, p, e)),
@@ -1838,21 +1898,77 @@ impl<'a> Builder<'a> {
             }
             _ => {
                 // Data ops: (x [, i32 operand]) -> x, per component.
-                let is_bool = res.scalar() == Scalar::Bool;
-                let o = sop(is_bool, res.scalar() == Scalar::F32)?;
+                let sc = res.scalar();
+                let is_bool = sc == Scalar::Bool;
+                let is_float = matches!(sc, Scalar::F16 | Scalar::F32);
+                let o = sop(is_bool, is_float)?;
                 let extra = a.get(1).copied();
+                let is_bitwise_or_lane = matches!(
+                    o,
+                    SubgroupOp::Broadcast
+                        | SubgroupOp::BroadcastFirst
+                        | SubgroupOp::Shuffle
+                        | SubgroupOp::ShuffleXor
+                        | SubgroupOp::ShuffleUp
+                        | SubgroupOp::ShuffleDown
+                );
+                let sext = matches!(
+                    o,
+                    SubgroupOp::Reduce(GroupArith::SMin | GroupArith::SMax)
+                        | SubgroupOp::InclusiveScan(GroupArith::SMin | GroupArith::SMax)
+                        | SubgroupOp::ExclusiveScan(GroupArith::SMin | GroupArith::SMax)
+                );
                 let mut parts = vec![];
                 for i in 0..res.comps() {
                     let x = self.comp(r, a[0], i);
                     let x = self.as_data(r, x);
-                    let mut ops = vec![x];
+                    let x_ty = self.out.ty(x);
+                    let (wide_x, wide_ty) = match x_ty {
+                        Ty::I8 | Ty::I16 => {
+                            let c = if sext { ConvOp::SExt } else { ConvOp::ZExt };
+                            (self.emit(r, Ty::I32, Op::Conv(c, x)), Ty::I32)
+                        }
+                        Ty::F16 if is_bitwise_or_lane => {
+                            let b = self.emit(r, Ty::I16, Op::Bitcast(x));
+                            (self.emit(r, Ty::I32, Op::Conv(ConvOp::ZExt, b)), Ty::I32)
+                        }
+                        Ty::F16 => (self.emit(r, Ty::F32, Op::Conv(ConvOp::F16ToF32, x)), Ty::F32),
+                        _ => (x, x_ty),
+                    };
+                    let mut ops = vec![wide_x];
                     ops.extend(extra);
-                    let y = self.emit(r, self.out.ty(x), Op::Subgroup(o, ops));
+                    let y = self.emit(r, wide_ty, Op::Subgroup(o, ops));
+                    let narrowed = match x_ty {
+                        Ty::I8 | Ty::I16 => {
+                            let n = self.emit(r, x_ty, Op::Conv(ConvOp::Trunc, y));
+                            // Preserve exact 8/16-bit signed identity on the first active lane
+                            // for ExclusiveScan(SMin | SMax), where i32::MAX/MIN truncates to -1/0.
+                            if let SubgroupOp::ExclusiveScan(arith @ (GroupArith::SMin | GroupArith::SMax)) = o {
+                                let bits: u32 = match (x_ty, arith) {
+                                    (Ty::I8, GroupArith::SMin) => i8::MAX as u8 as u32,
+                                    (Ty::I8, _) => i8::MIN as u8 as u32,
+                                    (Ty::I16, GroupArith::SMin) => i16::MAX as u16 as u32,
+                                    _ => i16::MIN as u16 as u32,
+                                };
+                                let id_k = self.konst(bits, x_ty);
+                                let first = self.emit(r, Ty::BOOL, Op::Subgroup(SubgroupOp::Elect, vec![]));
+                                self.emit(r, x_ty, Op::Select(first, id_k, n))
+                            } else {
+                                n
+                            }
+                        }
+                        Ty::F16 if is_bitwise_or_lane => {
+                            let b = self.emit(r, Ty::I16, Op::Conv(ConvOp::Trunc, y));
+                            self.emit(r, Ty::F16, Op::Bitcast(b))
+                        }
+                        Ty::F16 => self.emit(r, Ty::F16, Op::Conv(ConvOp::F32ToF16, y)),
+                        _ => y,
+                    };
                     parts.push(if is_bool {
                         let z = self.konst(0, Ty::I32);
-                        self.emit(r, Ty::BOOL, Op::Cmp(CmpOp::INe, y, z))
+                        self.emit(r, Ty::BOOL, Op::Cmp(CmpOp::INe, narrowed, z))
                     } else {
-                        y
+                        narrowed
                     });
                 }
                 Ok(if parts.len() == 1 { parts[0] } else { self.emit(r, res, Op::Construct(parts)) })

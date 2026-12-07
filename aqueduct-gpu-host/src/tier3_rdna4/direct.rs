@@ -1202,7 +1202,8 @@ mod hw {
         }
     }
 
-    const EXEC_SLAB_BYTES: u64 = 256 * 1024;
+    const EXEC_SLAB_BYTES: u64 = 1024 * 1024;
+    const EXEC_PREFETCH_GUARD_BYTES: u64 = PAGE_SIZE;
     const EXEC_ALIGN_BYTES: u64 = 256;
 
     struct ExecSlab {
@@ -1327,6 +1328,7 @@ mod hw {
         upload_bo: Option<(Option<MappedBo>, Bo<'static>)>,
         cmd_bo: Option<(Option<MappedBo>, Bo<'static>, u64)>,
         exec_slab: Option<ExecSlab>,
+        retired_exec_slabs: Vec<ExecSlab>,
         next_fence: u64,
         device_lost: bool,
         sync: ManuallyDrop<Syncobj<'static>>,
@@ -1361,6 +1363,7 @@ mod hw {
             self.upload_bo = None;
             self.cmd_bo = None;
             self.exec_slab = None;
+            self.retired_exec_slabs.clear();
             // SAFETY: all child `Bo<'static>` handles and their mappings have been
             // dropped above; `sync` and `vm` outlived every child BO and now drop
             // before the boxed `Gpu` handle.
@@ -1405,9 +1408,10 @@ mod hw {
             if base_va & 0xff != 0 {
                 return Err("exec slab VA not 256-byte aligned".into());
             }
-            let mapped = bo
+            let mut mapped = bo
                 .mmap(true)
                 .map_err(|e| format!("exec slab mmap failed: {e}"))?;
+            mapped.as_mut_slice().fill(0);
             // SAFETY: `DirectState::drop` clears pipelines and `exec_slab` (`mapped` before `_bo`)
             // prior to dropping `self.vm`/`self.gpu`.
             let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
@@ -1428,11 +1432,25 @@ mod hw {
             }
             let aligned_len = align_up(bytes.len() as u64, EXEC_ALIGN_BYTES)
                 .ok_or("shader code size overflow")?;
-            if aligned_len <= EXEC_SLAB_BYTES {
-                self.ensure_exec_slab()?;
+            let max_slab_alloc = EXEC_SLAB_BYTES.saturating_sub(EXEC_PREFETCH_GUARD_BYTES);
+            if aligned_len <= max_slab_alloc {
+                let need_new_slab = match self.exec_slab.as_ref() {
+                    Some(slab) => {
+                        let usable = slab.size.saturating_sub(EXEC_PREFETCH_GUARD_BYTES);
+                        slab.cursor.checked_add(aligned_len).is_none_or(|end| end > usable)
+                    }
+                    None => true,
+                };
+                if need_new_slab {
+                    if let Some(old) = self.exec_slab.take() {
+                        self.retired_exec_slabs.push(old);
+                    }
+                    self.ensure_exec_slab()?;
+                }
                 if let Some(slab) = self.exec_slab.as_mut() {
+                    let usable = slab.size.saturating_sub(EXEC_PREFETCH_GUARD_BYTES);
                     if let Some(end) = slab.cursor.checked_add(aligned_len) {
-                        if end <= slab.size {
+                        if end <= usable {
                             let start = slab.cursor as usize;
                             slab.mapped.as_mut_slice()[start..start + bytes.len()]
                                 .copy_from_slice(&bytes);
@@ -1443,7 +1461,10 @@ mod hw {
                     }
                 }
             }
-            let size = align_up(bytes.len() as u64, PAGE_SIZE)
+            let padded_len = (bytes.len() as u64)
+                .checked_add(EXEC_PREFETCH_GUARD_BYTES)
+                .ok_or("shader code size overflow")?;
+            let size = align_up(padded_len, PAGE_SIZE)
                 .ok_or("shader code size overflow")?;
             let bo = self
                 .vm
@@ -1453,7 +1474,9 @@ mod hw {
                 let mut m = bo
                     .mmap(true)
                     .map_err(|e| format!("shader mmap failed: {e}"))?;
-                m.as_mut_slice()[..bytes.len()].copy_from_slice(&bytes);
+                let slice = m.as_mut_slice();
+                slice[..bytes.len()].copy_from_slice(&bytes);
+                slice[bytes.len()..].fill(0);
             }
             let va = bo.gpu_va();
             if va & 0xff != 0 {
@@ -3722,6 +3745,7 @@ mod hw {
                 upload_bo: None,
                 cmd_bo: None,
                 exec_slab: None,
+                retired_exec_slabs: Vec::new(),
                 next_fence: 0,
                 device_lost: false,
                 sync: ManuallyDrop::new(sync_static),

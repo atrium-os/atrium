@@ -563,6 +563,8 @@ fn is_allowed_capability(cap: u32, opts: &ValidatorOptions) -> bool {
         || cap == C::GroupNonUniformShuffleRelative as u32
         || cap == C::GroupNonUniformClustered as u32
         || cap == C::GroupNonUniformQuad as u32
+        || cap == C::VulkanMemoryModel as u32
+        || cap == C::VulkanMemoryModelDeviceScope as u32
     {
         return true;
     }
@@ -1547,6 +1549,25 @@ mod tests {
             let m = header_with_capability(cap);
             validate_spirv(&m).unwrap_or_else(|e| panic!("capability {cap} should pass: {e:?}"));
         }
+
+        // Wave 20A VulkanMemoryModel + VulkanMemoryModelDeviceScope pass with Logical/Vulkan memory model.
+        let mut vmm = minimal_header(0x0001_0500);
+        push_inst(&mut vmm, op::OP_CAPABILITY, &[rspirv::spirv::Capability::Shader as u32]);
+        push_inst(&mut vmm, op::OP_CAPABILITY, &[rspirv::spirv::Capability::VulkanMemoryModel as u32]);
+        push_inst(
+            &mut vmm,
+            op::OP_CAPABILITY,
+            &[rspirv::spirv::Capability::VulkanMemoryModelDeviceScope as u32],
+        );
+        push_inst(
+            &mut vmm,
+            op::OP_MEMORY_MODEL,
+            &[
+                rspirv::spirv::AddressingModel::Logical as u32,
+                rspirv::spirv::MemoryModel::Vulkan as u32,
+            ],
+        );
+        validate_spirv(&vmm).expect("VulkanMemoryModel + VulkanMemoryModelDeviceScope should pass");
     }
 
     #[test]

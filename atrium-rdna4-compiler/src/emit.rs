@@ -533,6 +533,26 @@ impl<'a> E<'a> {
                 self.a.emit("S_BARRIER_SIGNAL", "ENC_SOP1", &[("SSRC0", 193), ("SDST", 0)]); // -1: the workgroup barrier
                 self.a.sopp("S_BARRIER_WAIT", 0xffff);
             }
+            MI::MemoryBarrier => {
+                // Flush LDS and pending VMEM stores/loads, write back and invalidate GL0/GL1/GL2
+                // caches at device scope (`SCOPE = 2`), then wait for completion.
+                self.drain_ds();
+                if self.has_store {
+                    self.a.sopp("S_WAIT_STORECNT", 0);
+                    self.has_store = false;
+                }
+                if !self.loads.is_empty() {
+                    self.a.sopp("S_WAIT_LOADCNT", 0);
+                    self.loads.clear();
+                }
+                self.a.emit(
+                    "GLOBAL_WBINV",
+                    "ENC_VGLOBAL",
+                    &[("SADDR", crate::asm::NULL as u64), ("SCOPE", 2)],
+                );
+                self.a.sopp("S_WAIT_STORECNT", 0);
+                self.a.sopp("S_WAIT_LOADCNT", 0);
+            }
             MI::Label(l) => {
                 self.drain();
                 self.labels.insert(*l, self.a.pos());

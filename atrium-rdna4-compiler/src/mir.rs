@@ -130,6 +130,8 @@ pub enum MI {
     },
     /// Workgroup execution and LDS memory barrier.
     Barrier,
+    /// Memory-only device/workgroup cache writeback & invalidation fence (`GLOBAL_WBINV`).
+    MemoryBarrier,
     /// Export to a graphics target (position, primitive, colour, depth):
     /// one VGPR per enabled component.
     Export {

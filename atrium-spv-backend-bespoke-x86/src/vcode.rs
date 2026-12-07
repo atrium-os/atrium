@@ -1727,6 +1727,8 @@ impl<'f> Lower<'f> {
             }
 
             // ── compute: atomics and barriers ─────────────────────────
+            // Memory-only fence: Tier-2 x86 CPU execution requires no barrier call.
+            Op::MemoryBarrier => {}
             Op::Barrier => {
                 if self.func.stage != ShaderStage::Compute {
                     return unsupported("Barrier outside compute");
