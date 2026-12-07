@@ -317,7 +317,7 @@ if [ "$mode" = "build" ]; then
     src_file=$(sed -n 's/^FABRICA_SRC=//p' "$src_dir/CMakeLists.txt")
     probe_src=$(sed -n 's/^FABRICA_PROBE=//p' "$src_dir/CMakeLists.txt")
     if [ -n "$probe_src" ]; then
-        /usr/bin/cc -O2 -Wall -Wextra -o "$build_dir/probe" "$src_dir/$probe_src"
+        /usr/bin/cc -O0 -Wall -Wextra -o "$build_dir/probe" "$src_dir/$probe_src"
         "$build_dir/probe" "$build_dir"
     fi
     if [ -n "$bin_name" ] && [ -n "$src_file" ]; then
@@ -417,7 +417,7 @@ strip = true
 
 [limits]
 timeout_secs = 120
-max_ram_mb = 256
+max_ram_mb = 512
 max_procs = 64
 pcpu = 400
 REC
@@ -869,7 +869,7 @@ bins = ["isolation-probe"]
 
 [limits]
 timeout_secs = 60
-max_ram_mb = 256
+max_ram_mb = 512
 max_procs = 64
 pcpu = 400
 REC
@@ -1065,7 +1065,7 @@ bins = ["sleep-app"]
 
 [limits]
 timeout_secs = 2
-max_ram_mb = 256
+max_ram_mb = 512
 max_procs = 64
 pcpu = 400
 REC
