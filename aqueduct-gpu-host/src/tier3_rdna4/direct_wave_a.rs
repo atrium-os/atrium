@@ -711,53 +711,104 @@ pub(crate) fn validate_copy_image_regions(
     src_bpp: u32,
     src_mips: u32,
     src_layers: u32,
+    src_depth: u32,
     src_layout: &ImageLayoutInfo,
     dst_bpp: u32,
     dst_mips: u32,
     dst_layers: u32,
+    dst_depth: u32,
     dst_layout: &ImageLayoutInfo,
 ) -> Result<(), String> {
     if src_bpp != dst_bpp {
         return Err("CopyImage incompatible image bpp".into());
     }
+    let src_effective = src_depth.max(src_layers);
+    let dst_effective = dst_depth.max(dst_layers);
     for r in &cmd.regions {
         if r.src_offset[0] < 0
             || r.src_offset[1] < 0
+            || r.src_offset[2] < 0
             || r.dst_offset[0] < 0
             || r.dst_offset[1] < 0
+            || r.dst_offset[2] < 0
         {
             return Err("CopyImage negative offset".into());
-        }
-        if r.src_subresource.layer_count == 0
-            || r.src_subresource.layer_count != r.dst_subresource.layer_count
-        {
-            return Err("CopyImage src/dst layer_count mismatch or zero".into());
         }
         if r.src_subresource.mip_level >= src_mips || r.dst_subresource.mip_level >= dst_mips {
             return Err("CopyImage mip_level out of bounds".into());
         }
-        if r.src_subresource
+        if src_depth > 1 {
+            if r.src_subresource.base_array_layer != 0
+                || r.src_subresource.layer_count != 1
+                || (r.src_offset[2] as u32)
+                    .checked_add(r.extent[2])
+                    .is_none_or(|e| e > src_depth)
+            {
+                return Err("CopyImage 3D src slice out of bounds".into());
+            }
+        } else if r
+            .src_subresource
             .base_array_layer
             .checked_add(r.src_subresource.layer_count)
             .is_none_or(|e| e > src_layers)
-            || r.dst_subresource
-                .base_array_layer
-                .checked_add(r.dst_subresource.layer_count)
-                .is_none_or(|e| e > dst_layers)
+            || r.src_offset[2] != 0
+            || r.extent[2] > 1
         {
-            return Err("CopyImage array layer out of bounds".into());
+            return Err("CopyImage src array layer out of bounds".into());
         }
+        if dst_depth > 1 {
+            if r.dst_subresource.base_array_layer != 0
+                || r.dst_subresource.layer_count != 1
+                || (r.dst_offset[2] as u32)
+                    .checked_add(r.extent[2])
+                    .is_none_or(|e| e > dst_depth)
+            {
+                return Err("CopyImage 3D dst slice out of bounds".into());
+            }
+        } else if r
+            .dst_subresource
+            .base_array_layer
+            .checked_add(r.dst_subresource.layer_count)
+            .is_none_or(|e| e > dst_layers)
+            || r.dst_offset[2] != 0
+            || r.extent[2] > 1
+        {
+            return Err("CopyImage dst array layer out of bounds".into());
+        }
+        let src_slices = if src_depth > 1 {
+            r.extent[2]
+        } else {
+            r.src_subresource.layer_count
+        };
+        let dst_slices = if dst_depth > 1 {
+            r.extent[2]
+        } else {
+            r.dst_subresource.layer_count
+        };
+        if src_slices == 0 || src_slices != dst_slices {
+            return Err("CopyImage src/dst layer_count mismatch or zero".into());
+        }
+        let src_base_slice = if src_depth > 1 {
+            r.src_offset[2] as u32
+        } else {
+            r.src_subresource.base_array_layer
+        };
+        let dst_base_slice = if dst_depth > 1 {
+            r.dst_offset[2] as u32
+        } else {
+            r.dst_subresource.base_array_layer
+        };
         let (_, _, src_w, src_h) = image_subresource_offset(
             src_layout,
             r.src_subresource.mip_level,
-            r.src_subresource.base_array_layer,
-            src_layers,
+            src_base_slice,
+            src_effective,
         )?;
         let (_, _, dst_w, dst_h) = image_subresource_offset(
             dst_layout,
             r.dst_subresource.mip_level,
-            r.dst_subresource.base_array_layer,
-            dst_layers,
+            dst_base_slice,
+            dst_effective,
         )?;
         let sx = r.src_offset[0] as u32;
         let sy = r.src_offset[1] as u32;
@@ -2429,6 +2480,8 @@ pub(crate) struct ImageBlitRegion {
     pub dst_layer_count: u32,
     pub src_bounds: [i32; 4], // [x0, y0, x1, y1]
     pub dst_bounds: [i32; 4], // [x0, y0, x1, y1]
+    pub src_z_bounds: [i32; 2], // [z0, z1]
+    pub dst_z_bounds: [i32; 2], // [z0, z1]
 }
 
 pub(crate) fn parse_blit_regions(
@@ -2469,8 +2522,8 @@ pub(crate) fn parse_blit_regions(
         if src_layer_count == 0 || src_layer_count != dst_layer_count {
             return Err("Blit src/dst layer_count mismatch or zero".into());
         }
-        if src_z0 < 0 || src_z1 > 1 || src_z0 > src_z1 || dst_z0 < 0 || dst_z1 > 1 || dst_z0 > dst_z1 {
-            return Err("Blit 3D Z slice unsupported".into());
+        if src_z0 < 0 || src_z1 < 0 || dst_z0 < 0 || dst_z1 < 0 {
+            return Err("Blit negative Z bound".into());
         }
         regions.push(ImageBlitRegion {
             src_mip,
@@ -2481,9 +2534,74 @@ pub(crate) fn parse_blit_regions(
             dst_layer_count,
             src_bounds: [rd_i32(r, 16), rd_i32(r, 20), rd_i32(r, 28), rd_i32(r, 32)],
             dst_bounds: [rd_i32(r, 56), rd_i32(r, 60), rd_i32(r, 68), rd_i32(r, 72)],
+            src_z_bounds: [src_z0, src_z1],
+            dst_z_bounds: [dst_z0, dst_z1],
         });
     }
     Ok((src_id, dst_id, filter, regions))
+}
+
+/// Map a destination 3D slice index `dst_z` into `(z0, z1, tz)` source slice indices and blend factor.
+pub(crate) fn compute_blit_z_sample(
+    dst_z: u32,
+    src_z_bounds: [i32; 2],
+    dst_z_bounds: [i32; 2],
+    src_depth: u32,
+    filter: u32,
+) -> (u32, u32, f32) {
+    let max_z = src_depth.saturating_sub(1);
+    let dz_span = f64::from(dst_z_bounds[1] - dst_z_bounds[0]);
+    if dz_span.abs() < f64::EPSILON {
+        let z = (src_z_bounds[0].min(src_z_bounds[1]).max(0) as u32).min(max_z);
+        return (z, z, 0.0);
+    }
+    let t = (f64::from(dst_z) + 0.5 - f64::from(dst_z_bounds[0])) / dz_span;
+    let sz_coord = f64::from(src_z_bounds[0]) + t * f64::from(src_z_bounds[1] - src_z_bounds[0]);
+    if filter == 1 {
+        let fz = (sz_coord - 0.5).clamp(0.0, f64::from(max_z));
+        let z0 = fz.floor() as u32;
+        let z1 = (z0 + 1).min(max_z);
+        (z0, z1, (fz - f64::from(z0)) as f32)
+    } else {
+        let z = sz_coord.floor().clamp(0.0, f64::from(max_z)) as u32;
+        (z, z, 0.0)
+    }
+}
+
+/// Blend two 2D slices filtered by `execute_blit_region_pixels_filtered` along Z for `VK_FILTER_LINEAR`.
+pub(crate) fn blend_blit_z_slices(
+    slice0: &[u8],
+    slice1: &[u8],
+    tz: f32,
+    bpp: usize,
+    dst_kind: DirectImageKind,
+) -> Result<Vec<u8>, String> {
+    if slice0.len() != slice1.len() {
+        return Err("Blit 3D Z slice length mismatch".into());
+    }
+    if tz == 0.0 || bpp == 0 || !supports_rgba_texel(dst_kind) {
+        return Ok(slice0.to_vec());
+    }
+    if slice0.len() % bpp != 0 {
+        return Err("Blit 3D Z slice size not aligned to bpp".into());
+    }
+    let mut out = vec![0u8; slice0.len()];
+    for off in (0..slice0.len()).step_by(bpp) {
+        let Some(p0) = decode_rgba_texel(slice0, off, dst_kind) else {
+            out[off..off + bpp].copy_from_slice(&slice0[off..off + bpp]);
+            continue;
+        };
+        let Some(p1) = decode_rgba_texel(slice1, off, dst_kind) else {
+            out[off..off + bpp].copy_from_slice(&slice0[off..off + bpp]);
+            continue;
+        };
+        let mut blended = [0.0f32; 4];
+        for c in 0..4 {
+            blended[c] = p0[c] + (p1[c] - p0[c]) * tz;
+        }
+        encode_rgba_texel(&mut out, off, dst_kind, blended);
+    }
+    Ok(out)
 }
 
 /// Perform nearest-neighbor or bilinear pixel blit for one [`ImageBlitRegion`], clamping bounds
@@ -3293,9 +3411,7 @@ pub(crate) fn estimate_as_build_sizes(
     let as_size = (256u64 + (leaf_nodes + box_nodes) * (NODE_ALIGN_BYTES as u64))
         .next_multiple_of(256)
         .max(4096);
-    let scratch = 4096u64
-        .saturating_add(total_prims.saturating_mul(64))
-        .next_multiple_of(256);
+    let scratch = 4096u64;
     Ok(AsBuildSizesResponse {
         acceleration_structure_size: as_size,
         update_scratch_size: scratch,
@@ -3405,7 +3521,7 @@ fn validate_as_entry_kind(
 
 fn extract_tlas_instances(
     entry: &BuildAsEntry,
-    read_va: &impl Fn(u64, u64) -> Result<Vec<u8>, String>,
+    read_va: &mut impl FnMut(u64, u64) -> Result<Vec<u8>, String>,
     lookup_blas: &impl Fn(u64) -> Option<BlasLookupInfo>,
 ) -> Result<(Vec<InstanceInput>, Vec<AccelStructHeader>), String> {
     let mut instances = Vec::new();
@@ -3487,7 +3603,7 @@ fn extract_tlas_instances(
 
 fn extract_blas_geometries(
     entry: &BuildAsEntry,
-    read_va: &impl Fn(u64, u64) -> Result<Vec<u8>, String>,
+    read_va: &mut impl FnMut(u64, u64) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<(u32, Vec<[[f32; 3]; 3]>, bool)>, String> {
     const VK_INDEX_TYPE_NONE_KHR: u32 = 1_000_165_000;
     const MAX_CONTIGUOUS_VTX_BYTES: u64 = 16 * 1024 * 1024;
@@ -3725,7 +3841,7 @@ fn extract_blas_geometries(
 
 fn extract_blas_aabbs(
     entry: &BuildAsEntry,
-    read_va: &impl Fn(u64, u64) -> Result<Vec<u8>, String>,
+    read_va: &mut impl FnMut(u64, u64) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<AabbInput>, String> {
     const MAX_CONTIGUOUS_AABB_BYTES: u64 = 16 * 1024 * 1024;
     let mut total_prims = 0usize;
@@ -3804,7 +3920,7 @@ pub(crate) fn refit_as_from_entry(
     entry: &BuildAsEntry,
     expected_kind: AccelerationStructureKind,
     bvh_bytes: &mut [u8],
-    read_va: impl Fn(u64, u64) -> Result<Vec<u8>, String>,
+    mut read_va: impl FnMut(u64, u64) -> Result<Vec<u8>, String>,
     lookup_blas: impl Fn(u64) -> Option<BlasLookupInfo>,
 ) -> Result<AccelStructHeader, String> {
     if entry.mode != 1 {
@@ -3815,11 +3931,11 @@ pub(crate) fn refit_as_from_entry(
     }
     let is_tlas = validate_as_entry_kind(entry, expected_kind)?;
     if is_tlas {
-        let (instances, blas_headers) = extract_tlas_instances(entry, &read_va, &lookup_blas)?;
+        let (instances, blas_headers) = extract_tlas_instances(entry, &mut read_va, &lookup_blas)?;
         refit_tlas(bvh_bytes, &instances, &blas_headers)
             .map_err(|e| format!("refit_tlas failed: {e}"))?;
     } else {
-        let geoms = extract_blas_geometries(entry, &read_va)?;
+        let geoms = extract_blas_geometries(entry, &mut read_va)?;
         let inputs: Vec<BlasGeometryInput<'_>> = geoms
             .iter()
             .map(|(geom_id, tris, _)| BlasGeometryInput {
@@ -3839,7 +3955,7 @@ pub(crate) fn build_as_from_entry(
     expected_kind: AccelerationStructureKind,
     dst_va: u64,
     dst_size: u64,
-    read_va: impl Fn(u64, u64) -> Result<Vec<u8>, String>,
+    mut read_va: impl FnMut(u64, u64) -> Result<Vec<u8>, String>,
     lookup_blas: impl Fn(u64) -> Option<BlasLookupInfo>,
 ) -> Result<BuiltBvh, String> {
     if dst_va == 0 || (dst_va & 0xff) != 0 || dst_size < ACCEL_HEADER_BYTES as u64 {
@@ -3858,7 +3974,7 @@ pub(crate) fn build_as_from_entry(
         base_va: dst_va,
     };
     let built = if is_tlas {
-        let (instances, _) = extract_tlas_instances(entry, &read_va, &lookup_blas)?;
+        let (instances, _) = extract_tlas_instances(entry, &mut read_va, &lookup_blas)?;
         build_tlas(&instances, opts).map_err(|e| format!("build_tlas failed: {e}"))?
     } else {
         let has_tri = entry.geometries.iter().any(|g| g.geometry_type == 0);
@@ -3867,10 +3983,10 @@ pub(crate) fn build_as_from_entry(
             return Err("mixed Triangle and AABB geometries in one BLAS are unsupported".into());
         }
         if has_aabb {
-            let aabbs = extract_blas_aabbs(entry, &read_va)?;
+            let aabbs = extract_blas_aabbs(entry, &mut read_va)?;
             build_blas_aabbs(&aabbs, opts).map_err(|e| format!("build_blas_aabbs failed: {e}"))?
         } else {
-            let geoms = extract_blas_geometries(entry, &read_va)?;
+            let geoms = extract_blas_geometries(entry, &mut read_va)?;
             let total_tris: usize = geoms.iter().map(|(_, g, _)| g.len()).sum();
             let mut tris = Vec::with_capacity(total_tris);
             for (geom_id, gtris, opaque) in geoms {

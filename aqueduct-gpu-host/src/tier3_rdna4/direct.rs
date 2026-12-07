@@ -947,8 +947,9 @@ mod hw {
     use super::super::direct_wave_a::{
         build_as_from_entry, build_detile_64kb_2d_spv, build_graphics_pipeline_state_with_kill,
         build_msaa4x_resolve_compute_spv, build_ps_user_sgprs, build_retile_64kb_2d_spv,
-        build_sampler_desc_from_payload, build_vs_user_sgprs, clip_clear_rect,
-        compute_image_footprint, convert_vertex_attributes, estimate_as_build_sizes,
+        build_sampler_desc_from_payload, build_vs_user_sgprs, blend_blit_z_slices, clip_clear_rect,
+        compute_blit_z_sample, compute_image_footprint, convert_vertex_attributes,
+        estimate_as_build_sizes,
         execute_blit_region_pixels_filtered, gir_uses_kill_in_func, image_subresource_offset,
         is_fast_graphics_target, map_vk_compare_op, map_vk_stencil_op, map_wire_index_type,
         pack_full_descriptor_table_with_arrays, pack_query_result_entry, pack_rt_handles,
@@ -1135,6 +1136,15 @@ mod hw {
         })
     }
 
+    fn vram_dma_xfer_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("ATRIUM_RDNA4_VRAM_DMA_XFER")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        })
+    }
+
     const FAST_CLEAR_PUSH_SLOTS: usize = 256;
     const FAST_CLEAR_PUSH_SLOT_BYTES: usize = 32;
     const FAST_CLEAR_PUSH_BYTES: u64 = (FAST_CLEAR_PUSH_SLOTS * FAST_CLEAR_PUSH_SLOT_BYTES) as u64;
@@ -1158,6 +1168,7 @@ mod hw {
     const VB_TABLE_RING_SLOTS: usize = 256;
     const VB_TABLE_RING_BYTES: u64 = (VB_TABLE_RING_SLOTS * VB_TABLE_SLOT_BYTES) as u64;
     const UPDATE_UPLOAD_RING_BYTES: u64 = 1024 * 1024;
+    const XFER_BO_BYTES: u64 = 256 * 1024;
     const DEFAULT_CMD_BO_BYTES: u64 = 128 * 1024;
     const SUBMIT_DEADLINE_NS: u32 = 0;
     const WAIT_TIMEOUT_MS: u32 = 5_000;
@@ -1167,6 +1178,7 @@ mod hw {
         mapped: Option<MappedBo>,
         bo: Bo<'static>,
         logical_size: u64,
+        is_vram: bool,
     }
 
     struct DirectTarget {
@@ -1329,6 +1341,7 @@ mod hw {
         vb_table_bo: Option<(Option<MappedBo>, Bo<'static>)>,
         sbt_coalesce_bo: Option<(Option<MappedBo>, Bo<'static>, u64)>,
         upload_bo: Option<(Option<MappedBo>, Bo<'static>)>,
+        xfer_bo: Option<(Option<MappedBo>, Bo<'static>)>,
         cmd_bo: Option<(Option<MappedBo>, Bo<'static>, u64)>,
         exec_slab: Option<ExecSlab>,
         retired_exec_slabs: Vec<ExecSlab>,
@@ -1364,6 +1377,7 @@ mod hw {
             self.vb_table_bo = None;
             self.sbt_coalesce_bo = None;
             self.upload_bo = None;
+            self.xfer_bo = None;
             self.cmd_bo = None;
             self.exec_slab = None;
             self.retired_exec_slabs.clear();
@@ -1706,9 +1720,14 @@ mod hw {
 
         fn ensure_upload_bo(&mut self) -> Result<u64, String> {
             if self.upload_bo.is_none() {
+                let flags = if vram_dma_xfer_enabled() {
+                    0
+                } else {
+                    BO_VRAM | BO_CPU_ACCESS
+                };
                 let bo = self
                     .vm
-                    .alloc_readonly(UPDATE_UPLOAD_RING_BYTES, BO_VRAM | BO_CPU_ACCESS)
+                    .alloc_readonly(UPDATE_UPLOAD_RING_BYTES, flags)
                     .map_err(|e| format!("upload_bo alloc failed: {e}"))?;
                 let mapped = bo.mmap(true).ok();
                 // SAFETY: cleared in `DirectState::drop` before `vm`/`gpu`.
@@ -1716,6 +1735,20 @@ mod hw {
                 self.upload_bo = Some((mapped, bo_static));
             }
             Ok(self.upload_bo.as_ref().expect("upload_bo initialized").1.gpu_va())
+        }
+
+        fn ensure_xfer_bo(&mut self) -> Result<u64, String> {
+            if self.xfer_bo.is_none() {
+                let bo = self
+                    .vm
+                    .alloc(XFER_BO_BYTES, 0)
+                    .map_err(|e| format!("xfer_bo alloc failed: {e}"))?;
+                let mapped = bo.mmap(true).ok();
+                // SAFETY: cleared in `DirectState::drop` before `vm`/`gpu`.
+                let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
+                self.xfer_bo = Some((mapped, bo_static));
+            }
+            Ok(self.xfer_bo.as_ref().expect("xfer_bo initialized").1.gpu_va())
         }
 
         fn stage_upload_bytes(&mut self, offset: usize, data: &[u8]) -> Result<u64, String> {
@@ -2021,7 +2054,7 @@ mod hw {
             Ok((id, off, base))
         }
 
-        fn read_va_range(&self, va: u64, size: u64) -> Result<Vec<u8>, String> {
+        fn read_va_range(&mut self, va: u64, size: u64) -> Result<Vec<u8>, String> {
             let (id, off, _) = self.find_buffer_covering_va(va, size)?;
             self.read_buffer_range(id, off, size)
         }
@@ -2032,48 +2065,111 @@ mod hw {
             offset: u64,
             data: &[u8],
         ) -> Result<(), String> {
-            let buf = self
-                .buffers
-                .get_mut(&id)
-                .ok_or_else(|| format!("unknown native buffer {}", id.raw()))?;
-            let start = usize::try_from(offset).map_err(|_| "buffer offset overflow")?;
-            let _end = offset
-                .checked_add(data.len() as u64)
-                .filter(|&e| e <= buf.logical_size)
-                .ok_or("native buffer write out of range")?;
-            if let Some(m) = buf.mapped.as_mut() {
-                m.as_mut_slice()[start..start + data.len()].copy_from_slice(data);
-                Ok(())
-            } else {
-                buf.bo
-                    .write(offset, data)
-                    .map_err(|e| format!("bo.write failed: {e}"))
+            if data.is_empty() {
+                return Ok(());
             }
+            let (is_vram, dst_base) = {
+                let buf = self
+                    .buffers
+                    .get_mut(&id)
+                    .ok_or_else(|| format!("unknown native buffer {}", id.raw()))?;
+                let start = usize::try_from(offset).map_err(|_| "buffer offset overflow")?;
+                let _end = offset
+                    .checked_add(data.len() as u64)
+                    .filter(|&e| e <= buf.logical_size)
+                    .ok_or("native buffer write out of range")?;
+                if let Some(m) = buf.mapped.as_mut() {
+                    m.as_mut_slice()[start..start + data.len()].copy_from_slice(data);
+                    return Ok(());
+                }
+                if !buf.is_vram {
+                    return buf
+                        .bo
+                        .write(offset, data)
+                        .map_err(|e| format!("bo.write failed: {e}"));
+                }
+                (true, buf.bo.gpu_va())
+            };
+            let _ = is_vram;
+            let dst_va = dst_base
+                .checked_add(offset)
+                .ok_or("vram buffer write VA overflow")?;
+            let xfer_va = self.ensure_xfer_bo()?;
+            let max_chunk = XFER_BO_BYTES as usize;
+            let mut done = 0usize;
+            while done < data.len() {
+                let chunk = (data.len() - done).min(max_chunk);
+                let (mapped, bo) = self.xfer_bo.as_mut().expect("xfer_bo initialized");
+                if let Some(m) = mapped.as_mut() {
+                    m.as_mut_slice()[..chunk].copy_from_slice(&data[done..done + chunk]);
+                } else {
+                    bo.write(0, &data[done..done + chunk])
+                        .map_err(|e| format!("xfer_bo write failed: {e}"))?;
+                }
+                let mut copy_blob = Blob::compute();
+                copy_blob.acquire_all();
+                copy_blob.dma_copy(dst_va + done as u64, xfer_va, chunk as u64);
+                copy_blob.wb_l2();
+                copy_blob.pad(8);
+                self.submit_ib(&copy_blob.dw, ENGINE_COMPUTE, false)?;
+                done += chunk;
+            }
+            Ok(())
         }
 
-        fn read_buffer_range(&self, id: ResourceId, offset: u64, size: u64) -> Result<Vec<u8>, String> {
-            let buf = self
-                .buffers
-                .get(&id)
-                .ok_or_else(|| format!("unknown native buffer {}", id.raw()))?;
+        fn read_buffer_range(&mut self, id: ResourceId, offset: u64, size: u64) -> Result<Vec<u8>, String> {
             let len = usize::try_from(size).map_err(|_| "buffer read length overflow")?;
             let start = usize::try_from(offset).map_err(|_| "buffer offset overflow")?;
-            let _end = offset
-                .checked_add(size)
-                .filter(|&e| e <= buf.logical_size)
-                .ok_or("native buffer read out of range")?;
-            if len == 0 {
-                return Ok(Vec::new());
+            let (is_vram, src_base) = {
+                let buf = self
+                    .buffers
+                    .get(&id)
+                    .ok_or_else(|| format!("unknown native buffer {}", id.raw()))?;
+                let _end = offset
+                    .checked_add(size)
+                    .filter(|&e| e <= buf.logical_size)
+                    .ok_or("native buffer read out of range")?;
+                if len == 0 {
+                    return Ok(Vec::new());
+                }
+                if let Some(m) = buf.mapped.as_ref() {
+                    return Ok(m.as_slice()[start..start + len].to_vec());
+                }
+                if !buf.is_vram {
+                    let mut out = vec![0u8; len];
+                    buf.bo
+                        .read(offset, &mut out)
+                        .map_err(|e| format!("bo.read failed: {e}"))?;
+                    return Ok(out);
+                }
+                (true, buf.bo.gpu_va())
+            };
+            let _ = is_vram;
+            let src_va = src_base
+                .checked_add(offset)
+                .ok_or("vram buffer read VA overflow")?;
+            let xfer_va = self.ensure_xfer_bo()?;
+            let max_chunk = XFER_BO_BYTES as usize;
+            let mut out = vec![0u8; len];
+            let mut done = 0usize;
+            while done < len {
+                let chunk = (len - done).min(max_chunk);
+                let mut copy_blob = Blob::compute();
+                copy_blob.acquire_all();
+                copy_blob.dma_copy(xfer_va, src_va + done as u64, chunk as u64);
+                copy_blob.wb_l2();
+                copy_blob.pad(8);
+                self.submit_ib(&copy_blob.dw, ENGINE_COMPUTE, false)?;
+                let (mapped, bo) = self.xfer_bo.as_ref().expect("xfer_bo initialized");
+                if let Some(m) = mapped.as_ref() {
+                    out[done..done + chunk].copy_from_slice(&m.as_slice()[..chunk]);
+                } else {
+                    bo.read(0, &mut out[done..done + chunk])
+                        .map_err(|e| format!("xfer_bo read failed: {e}"))?;
+                }
+                done += chunk;
             }
-            if let Some(m) = buf.mapped.as_ref() {
-                Ok(m.as_slice()[start..start + len].to_vec())
-            } else {
-                let mut out = vec![0u8; len];
-                buf.bo
-                    .read(offset, &mut out)
-                    .map_err(|e| format!("bo.read failed: {e}"))?;
-                Ok(out)
-            }
+            Ok(out)
         }
 
         fn write_target_subrect(
@@ -3190,27 +3286,33 @@ mod hw {
             })
         }
 
-        fn blas_lookup_by_va(&self, va: u64, exclude_as_id: ResourceId) -> Option<BlasLookupInfo> {
-            self.accel_structs.iter().find_map(|(&id, a)| {
-                if id != exclude_as_id
-                    && matches!(
-                        a.kind,
-                        AccelerationStructureKind::BottomLevel | AccelerationStructureKind::Generic
-                    )
-                    && !a.last_built_is_tlas
-                    && a.va == va
-                {
-                    let (root_node_ptr, aabb_min, aabb_max) = a.last_built?;
-                    Some(BlasLookupInfo {
-                        va: a.va,
-                        root_node_ptr,
-                        aabb_min,
-                        aabb_max,
-                    })
-                } else {
-                    None
-                }
-            })
+        fn collect_blas_lookup(&self, exclude_as_id: ResourceId) -> Vec<(u64, BlasLookupInfo)> {
+            self.accel_structs
+                .iter()
+                .filter_map(|(&id, a)| {
+                    if id != exclude_as_id
+                        && matches!(
+                            a.kind,
+                            AccelerationStructureKind::BottomLevel
+                                | AccelerationStructureKind::Generic
+                        )
+                        && !a.last_built_is_tlas
+                    {
+                        let (root_node_ptr, aabb_min, aabb_max) = a.last_built?;
+                        Some((
+                            a.va,
+                            BlasLookupInfo {
+                                va: a.va,
+                                root_node_ptr,
+                                aabb_min,
+                                aabb_max,
+                            },
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
         }
 
         fn submit_ib(&mut self, dwords: &[u32], engine: u32, require_gfx: bool) -> Result<(), String> {
@@ -3746,6 +3848,7 @@ mod hw {
                 vb_table_bo: None,
                 sbt_coalesce_bo: None,
                 upload_bo: None,
+                xfer_bo: None,
                 cmd_bo: None,
                 exec_slab: None,
                 retired_exec_slabs: Vec::new(),
@@ -3756,6 +3859,10 @@ mod hw {
                 _gpu: gpu_box,
             };
             state.ensure_exec_slab()?;
+            if vram_dma_xfer_enabled() {
+                state.ensure_xfer_bo()?;
+                state.ensure_upload_bo()?;
+            }
 
             Ok(Self {
                 state: Mutex::new(state),
@@ -6852,7 +6959,7 @@ mod hw {
                         let cmd = CopyImageCmd::from_bytes(body).map_err(|e| e.to_string())?;
                         let src_id = ResourceId(cmd.src_image_id);
                         let dst_id = ResourceId(cmd.dst_image_id);
-                        let (src_kind, src_bpp, src_mips, src_layers, src_layout) = {
+                        let (src_kind, src_bpp, src_mips, src_layers, src_depth, src_layout) = {
                             let t = st.targets.get(&src_id).ok_or("CopyImage unknown src image")?;
                             if t.samples != 1 {
                                 return Err(format!(
@@ -6860,9 +6967,9 @@ mod hw {
                                     cmd.src_image_id, t.samples
                                 ));
                             }
-                            (t.kind, t.kind.block_bytes(), t.mip_levels, t.array_layers, t.layout.clone())
+                            (t.kind, t.kind.block_bytes(), t.mip_levels, t.array_layers, t.depth, t.layout.clone())
                         };
-                        let (dst_kind, dst_bpp, dst_mips, dst_layers, dst_layout) = {
+                        let (dst_kind, dst_bpp, dst_mips, dst_layers, dst_depth, dst_layout) = {
                             let t = st.targets.get(&dst_id).ok_or("CopyImage unknown dst image")?;
                             if t.samples != 1 {
                                 return Err(format!(
@@ -6870,7 +6977,7 @@ mod hw {
                                     cmd.dst_image_id, t.samples
                                 ));
                             }
-                            (t.kind, t.kind.block_bytes(), t.mip_levels, t.array_layers, t.layout.clone())
+                            (t.kind, t.kind.block_bytes(), t.mip_levels, t.array_layers, t.depth, t.layout.clone())
                         };
                         if src_kind.block_extent() != dst_kind.block_extent() {
                             return Err("CopyImage incompatible image block extent".into());
@@ -6880,20 +6987,37 @@ mod hw {
                             src_bpp,
                             src_mips,
                             src_layers,
+                            src_depth,
                             &src_layout,
                             dst_bpp,
                             dst_mips,
                             dst_layers,
+                            dst_depth,
                             &dst_layout,
                         )?;
                         for r in &cmd.regions {
                             let w = r.extent[0];
                             let h = r.extent[1];
-                            for layer_off in 0..r.src_subresource.layer_count {
+                            let slice_count = if src_depth > 1 {
+                                r.extent[2]
+                            } else {
+                                r.src_subresource.layer_count
+                            };
+                            let src_base = if src_depth > 1 {
+                                r.src_offset[2] as u32
+                            } else {
+                                r.src_subresource.base_array_layer
+                            };
+                            let dst_base = if dst_depth > 1 {
+                                r.dst_offset[2] as u32
+                            } else {
+                                r.dst_subresource.base_array_layer
+                            };
+                            for slice_off in 0..slice_count {
                                 let (_, pixels) = st.read_target_subresource_rect(
                                     src_id,
                                     r.src_subresource.mip_level,
-                                    r.src_subresource.base_array_layer + layer_off,
+                                    src_base + slice_off,
                                     r.src_offset[0] as u32,
                                     r.src_offset[1] as u32,
                                     w,
@@ -6902,7 +7026,7 @@ mod hw {
                                 st.write_target_subresource_rect(
                                     dst_id,
                                     r.dst_subresource.mip_level,
-                                    r.dst_subresource.base_array_layer + layer_off,
+                                    dst_base + slice_off,
                                     r.dst_offset[0] as u32,
                                     r.dst_offset[1] as u32,
                                     w,
@@ -6921,7 +7045,7 @@ mod hw {
                         let (src_id_raw, dst_id_raw, filter, regions) = parse_blit_regions(body)?;
                         let src_id = ResourceId(src_id_raw);
                         let dst_id = ResourceId(dst_id_raw);
-                        let (src_kind, sbpp, src_mips, src_layers, src_layout) = {
+                        let (src_kind, sbpp, src_mips, src_layers, src_depth, src_layout) = {
                             let t = st.targets.get(&src_id).ok_or("Blit unknown src")?;
                             if t.samples != 1 {
                                 return Err(format!(
@@ -6934,10 +7058,11 @@ mod hw {
                                 t.kind.bytes_per_pixel() as usize,
                                 t.mip_levels,
                                 t.array_layers,
+                                t.depth,
                                 t.layout.clone(),
                             )
                         };
-                        let (dst_kind, dbpp, dst_mips, dst_layers, dst_layout) = {
+                        let (dst_kind, dbpp, dst_mips, dst_layers, dst_depth, dst_layout) = {
                             let t = st.targets.get(&dst_id).ok_or("Blit unknown dst")?;
                             if t.samples != 1 {
                                 return Err(format!(
@@ -6950,6 +7075,7 @@ mod hw {
                                 t.kind.bytes_per_pixel() as usize,
                                 t.mip_levels,
                                 t.array_layers,
+                                t.depth,
                                 t.layout.clone(),
                             )
                         };
@@ -6959,6 +7085,8 @@ mod hw {
                         if sbpp != dbpp {
                             return Err("Blit incompatible pixel bpp".into());
                         }
+                        let src_effective = src_depth.max(src_layers);
+                        let dst_effective = dst_depth.max(dst_layers);
                         for reg in &regions {
                             if reg.src_mip >= src_mips || reg.dst_mip >= dst_mips {
                                 return Err("Blit mip_level out of bounds".into());
@@ -6974,43 +7102,161 @@ mod hw {
                             {
                                 return Err("Blit array layer out of bounds".into());
                             }
+                            let [sz0, sz1] = reg.src_z_bounds;
+                            let [dz0, dz1] = reg.dst_z_bounds;
+                            if sz0.max(sz1) > src_depth as i32 || dz0.max(dz1) > dst_depth as i32 {
+                                return Err("Blit Z bound out of range".into());
+                            }
+                            if src_depth > 1 && (reg.src_base_layer != 0 || reg.src_layer_count != 1) {
+                                return Err("Blit 3D src must use layer 0 count 1".into());
+                            }
+                            if dst_depth > 1 && (reg.dst_base_layer != 0 || reg.dst_layer_count != 1) {
+                                return Err("Blit 3D dst must use layer 0 count 1".into());
+                            }
+                            let src_base_slice = if src_depth > 1 { 0 } else { reg.src_base_layer };
+                            let dst_base_slice = if dst_depth > 1 { 0 } else { reg.dst_base_layer };
                             let (_, _, sw, sh) = image_subresource_offset(
                                 &src_layout,
                                 reg.src_mip,
-                                reg.src_base_layer,
-                                src_layers,
+                                src_base_slice,
+                                src_effective,
                             )?;
                             let (_, _, dw_img, dh_img) = image_subresource_offset(
                                 &dst_layout,
                                 reg.dst_mip,
-                                reg.dst_base_layer,
-                                dst_layers,
+                                dst_base_slice,
+                                dst_effective,
                             )?;
-                            for layer_off in 0..reg.src_layer_count {
-                                let src_layer = reg.src_base_layer + layer_off;
-                                let dst_layer = reg.dst_base_layer + layer_off;
-                                let (_, full_src) = st.read_target_subresource_rect(
-                                    src_id, reg.src_mip, src_layer, 0, 0, sw, sh,
-                                )?;
-                                let Some((dx0, dy0, dw, dh, dst_buf)) =
-                                    execute_blit_region_pixels_filtered(
-                                        &full_src,
-                                        sw,
-                                        sh,
-                                        dw_img,
-                                        dh_img,
-                                        dbpp,
-                                        reg,
-                                        Some(src_kind),
-                                        Some(dst_kind),
-                                        filter,
-                                    )?
-                                else {
+                            if src_depth > 1 || dst_depth > 1 {
+                                let dz_min = dz0.min(dz1) as u32;
+                                let dz_max = dz0.max(dz1) as u32;
+                                if dz_min == dz_max || sz0 == sz1 {
                                     continue;
+                                }
+                                let cached_2d_src = if src_depth == 1 {
+                                    Some(
+                                        st.read_target_subresource_rect(
+                                            src_id,
+                                            reg.src_mip,
+                                            reg.src_base_layer,
+                                            0,
+                                            0,
+                                            sw,
+                                            sh,
+                                        )?
+                                        .1,
+                                    )
+                                } else {
+                                    None
                                 };
-                                st.write_target_subresource_rect(
-                                    dst_id, reg.dst_mip, dst_layer, dx0, dy0, dw, dh, 0, &dst_buf,
-                                )?;
+                                for dst_z in dz_min..dz_max {
+                                    let out = if let Some(full_src) = cached_2d_src.as_ref() {
+                                        execute_blit_region_pixels_filtered(
+                                            full_src,
+                                            sw,
+                                            sh,
+                                            dw_img,
+                                            dh_img,
+                                            dbpp,
+                                            reg,
+                                            Some(src_kind),
+                                            Some(dst_kind),
+                                            filter,
+                                        )?
+                                    } else {
+                                        let (z0, z1, tz) = compute_blit_z_sample(
+                                            dst_z,
+                                            reg.src_z_bounds,
+                                            reg.dst_z_bounds,
+                                            src_depth,
+                                            filter,
+                                        );
+                                        let (_, slice0_src) = st.read_target_subresource_rect(
+                                            src_id, reg.src_mip, z0, 0, 0, sw, sh,
+                                        )?;
+                                        let Some((dx0, dy0, dw, dh, buf0)) =
+                                            execute_blit_region_pixels_filtered(
+                                                &slice0_src,
+                                                sw,
+                                                sh,
+                                                dw_img,
+                                                dh_img,
+                                                dbpp,
+                                                reg,
+                                                Some(src_kind),
+                                                Some(dst_kind),
+                                                filter,
+                                            )?
+                                        else {
+                                            continue;
+                                        };
+                                        if z1 != z0 && tz > 0.0 {
+                                            let (_, slice1_src) = st.read_target_subresource_rect(
+                                                src_id, reg.src_mip, z1, 0, 0, sw, sh,
+                                            )?;
+                                            if let Some((_, _, _, _, buf1)) =
+                                                execute_blit_region_pixels_filtered(
+                                                    &slice1_src,
+                                                    sw,
+                                                    sh,
+                                                    dw_img,
+                                                    dh_img,
+                                                    dbpp,
+                                                    reg,
+                                                    Some(src_kind),
+                                                    Some(dst_kind),
+                                                    filter,
+                                                )?
+                                            {
+                                                let blended = blend_blit_z_slices(
+                                                    &buf0, &buf1, tz, dbpp, dst_kind,
+                                                )?;
+                                                Some((dx0, dy0, dw, dh, blended))
+                                            } else {
+                                                Some((dx0, dy0, dw, dh, buf0))
+                                            }
+                                        } else {
+                                            Some((dx0, dy0, dw, dh, buf0))
+                                        }
+                                    };
+                                    let Some((dx0, dy0, dw, dh, dst_buf)) = out else {
+                                        continue;
+                                    };
+                                    let dst_slice = if dst_depth > 1 { dst_z } else { reg.dst_base_layer };
+                                    st.write_target_subresource_rect(
+                                        dst_id, reg.dst_mip, dst_slice, dx0, dy0, dw, dh, 0, &dst_buf,
+                                    )?;
+                                }
+                            } else {
+                                if sz0 > sz1 || dz0 > dz1 || sz1 > 1 || dz1 > 1 {
+                                    return Err("Blit 3D Z slice out of range for 2D image".into());
+                                }
+                                for layer_off in 0..reg.src_layer_count {
+                                    let src_layer = reg.src_base_layer + layer_off;
+                                    let dst_layer = reg.dst_base_layer + layer_off;
+                                    let (_, full_src) = st.read_target_subresource_rect(
+                                        src_id, reg.src_mip, src_layer, 0, 0, sw, sh,
+                                    )?;
+                                    let Some((dx0, dy0, dw, dh, dst_buf)) =
+                                        execute_blit_region_pixels_filtered(
+                                            &full_src,
+                                            sw,
+                                            sh,
+                                            dw_img,
+                                            dh_img,
+                                            dbpp,
+                                            reg,
+                                            Some(src_kind),
+                                            Some(dst_kind),
+                                            filter,
+                                        )?
+                                    else {
+                                        continue;
+                                    };
+                                    st.write_target_subresource_rect(
+                                        dst_id, reg.dst_mip, dst_layer, dx0, dy0, dw, dh, 0, &dst_buf,
+                                    )?;
+                                }
                             }
                         }
                     }
@@ -7231,10 +7477,10 @@ mod hw {
                         if active_rp.is_some() {
                             return Err("BuildAccelerationStructures inside render pass".into());
                         }
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                         let cmd = BuildAccelerationStructuresCmd::from_bytes(body)
                             .map_err(|e| e.to_string())?;
                         for entry in &cmd.entries {
+                            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                             let as_id = ResourceId(entry.dst_as_id);
                             let (expected_kind, dst_va, dst_size, dst_buf_id, dst_off, last_size) = {
                                 let rec = st
@@ -7252,6 +7498,15 @@ mod hw {
                                     rec.last_size_bytes,
                                 )
                             };
+                            let blas_lookup =
+                                if entry.as_kind == AccelerationStructureKind::TopLevel as u32 {
+                                    st.collect_blas_lookup(as_id)
+                                } else {
+                                    Vec::new()
+                                };
+                            let lookup_fn = |va: u64| -> Option<BlasLookupInfo> {
+                                blas_lookup.iter().find(|(bva, _)| *bva == va).map(|(_, info)| *info)
+                            };
                             match entry.mode {
                                 0 => {
                                     let built = build_as_from_entry(
@@ -7260,9 +7515,35 @@ mod hw {
                                         dst_va,
                                         dst_size,
                                         |va, sz| st.read_va_range(va, sz),
-                                        |va| st.blas_lookup_by_va(va, as_id),
+                                        lookup_fn,
                                     )?;
-                                    st.write_buffer_range(dst_buf_id, dst_off, &built.bytes)?;
+                                    let can_batch_vram_dma = !built.bytes.is_empty()
+                                        && (built.bytes.len() as u64) <= UPDATE_UPLOAD_RING_BYTES
+                                        && st
+                                            .buffers
+                                            .get(&dst_buf_id)
+                                            .is_some_and(|b| b.is_vram && b.mapped.is_none());
+                                    if can_batch_vram_dma {
+                                        let aligned_len = built.bytes.len().next_multiple_of(256);
+                                        if upload_cursor + aligned_len > UPDATE_UPLOAD_RING_BYTES as usize {
+                                            flush_compute(
+                                                st,
+                                                &mut comp_blob,
+                                                &mut comp_has_work,
+                                                &mut comp_flushed,
+                                                &mut pending_compute_queries,
+                                            )?;
+                                            upload_cursor = 0;
+                                        }
+                                        let src_va = st.stage_upload_bytes(upload_cursor, &built.bytes)?;
+                                        upload_cursor += aligned_len;
+                                        comp_blob.dma_copy(dst_va, src_va, built.bytes.len() as u64);
+                                        comp_blob.acquire_all();
+                                        comp_has_work = true;
+                                        comp_flushed = false;
+                                    } else {
+                                        st.write_buffer_range(dst_buf_id, dst_off, &built.bytes)?;
+                                    }
                                     if let Some(rec) = st.accel_structs.get_mut(&as_id) {
                                         rec.last_built = Some((
                                             built.root_node_ptr,
@@ -7290,7 +7571,7 @@ mod hw {
                                         expected_kind,
                                         &mut bvh_bytes,
                                         |va, sz| st.read_va_range(va, sz),
-                                        |va| st.blas_lookup_by_va(va, as_id),
+                                        lookup_fn,
                                     )?;
                                     st.write_buffer_range(dst_buf_id, dst_off, &bvh_bytes)?;
                                     if let Some(rec) = st.accel_structs.get_mut(&as_id) {
@@ -7328,6 +7609,13 @@ mod hw {
                                     .into(),
                             );
                         }
+                        flush_compute(
+                            st,
+                            &mut comp_blob,
+                            &mut comp_has_work,
+                            &mut comp_flushed,
+                            &mut pending_compute_queries,
+                        )?;
                         let b4 = st.read_va_range(cmd.raygen.device_address, 4)?;
                         let raygen_idx = u32::from_le_bytes([b4[0], b4[1], b4[2], b4[3]]);
 
@@ -7906,20 +8194,32 @@ mod hw {
             let alloc_size =
                 align_up(size.max(PAGE_SIZE), PAGE_SIZE).ok_or("buffer size overflow")?;
             let is_staging = memory_usage == aqueduct_gpu::payloads::MemoryUsage::Staging as u8;
-            let bo = if is_staging {
+            let (bo, is_vram, mapped) = if is_staging {
                 // System/GTT host-visible BO (`flags = 0`, cached `sys_pages` with CPU access).
-                st.vm
+                let bo = st
+                    .vm
                     .alloc(alloc_size, 0)
-                    .map_err(|e| format!("staging buffer vm.alloc failed: {e}"))?
+                    .map_err(|e| format!("staging buffer vm.alloc failed: {e}"))?;
+                let mapped = bo.mmap(true).ok();
+                (bo, false, mapped)
+            } else if vram_dma_xfer_enabled() {
+                // Pure device-local VRAM BO (`BO_VRAM` without `BO_CPU_ACCESS`),
+                // skipping BAR0 fictitious registration and cdev pager mmap.
+                let bo = st
+                    .vm
+                    .alloc(alloc_size, BO_VRAM)
+                    .map_err(|e| format!("vram buffer vm.alloc failed: {e}"))?;
+                (bo, true, None)
             } else {
-                // Dedicated VRAM BO (`BO_VRAM | BO_CPU_ACCESS`, falling back to `BO_VRAM`
-                // if the CPU-visible BAR0 window is saturated).
-                st.vm
+                // Legacy path: CPU-visible BAR0 VRAM BO with mmap.
+                let bo = st
+                    .vm
                     .alloc(alloc_size, BO_VRAM | BO_CPU_ACCESS)
                     .or_else(|_| st.vm.alloc(alloc_size, BO_VRAM))
-                    .map_err(|e| format!("vram buffer vm.alloc failed: {e}"))?
+                    .map_err(|e| format!("vram buffer vm.alloc failed: {e}"))?;
+                let mapped = bo.mmap(true).ok();
+                (bo, true, mapped)
             };
-            let mapped = bo.mmap(true).ok();
             // SAFETY: cleared in `DirectState::drop` before `vm`/`gpu`.
             let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
             st.buffers.insert(
@@ -7928,6 +8228,7 @@ mod hw {
                     mapped,
                     bo: bo_static,
                     logical_size: size,
+                    is_vram,
                 },
             );
             Ok(())
@@ -7954,7 +8255,7 @@ mod hw {
             if size > u64::from(aqueduct::MAX_PAYLOAD - 6) {
                 return Err("native read exceeds wire response limit".into());
             }
-            let st = self.state()?;
+            let mut st = self.state()?;
             st.read_buffer_range(id, offset, size)
         }
 
@@ -10263,10 +10564,12 @@ mod tests {
             4,
             1,
             2,
+            1,
             &img_layout,
             4,
             1,
             2,
+            1,
             &img_layout,
         )
         .unwrap_err();
@@ -10488,6 +10791,8 @@ mod tests {
             dst_base_layer: 0,
             dst_layer_count: 1,
             dst_bounds: [0, 0, 1, 1],
+            src_z_bounds: [0, 1],
+            dst_z_bounds: [0, 1],
         };
         let kind = DirectImageKind::Color {
             cb_format: ColorFormat::Rgba8Unorm,
@@ -10915,6 +11220,8 @@ mod tests {
             dst_base_layer: 0,
             dst_layer_count: 1,
             dst_bounds: [0, 0, 1, 1],
+            src_z_bounds: [0, 1],
+            dst_z_bounds: [0, 1],
         };
         let rgba8 = DirectImageKind::Color {
             cb_format: ColorFormat::Rgba8Unorm,
@@ -10967,6 +11274,105 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(dst_rgba, vec![150, 150, 60, 255]);
+    }
+
+    #[test]
+    fn wave21_blit_3d_z_slices_and_copy_image_3d_validation() {
+        use super::super::direct_wave_a::{
+            blend_blit_z_slices, compute_blit_z_sample, compute_image_layout, parse_blit_regions,
+            validate_copy_image_regions, DirectImageKind,
+        };
+        use aqueduct_gpu::frame::{CopyImageCmd, ImageCopyRegion, ImageSubresourceLayers};
+        use atrium_rdna4_cmd::descriptors::ImageFormat;
+        use atrium_rdna4_cmd::graphics::ColorFormat;
+
+        // 1. parse_blit_regions accepts 3D Z bounds 0..8 and rejects negative Z bounds.
+        let mut body = Vec::with_capacity(24 + 80);
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&2u32.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&1u32.to_le_bytes());
+        // VkImageBlit (80 bytes)
+        let mut reg = [0u8; 80];
+        reg[0..4].copy_from_slice(&1u32.to_le_bytes()); // src aspect
+        reg[12..16].copy_from_slice(&1u32.to_le_bytes()); // src layer_count
+        reg[24..28].copy_from_slice(&0i32.to_le_bytes()); // src z0
+        reg[28..32].copy_from_slice(&64i32.to_le_bytes()); // src x1
+        reg[32..36].copy_from_slice(&64i32.to_le_bytes()); // src y1
+        reg[36..40].copy_from_slice(&8i32.to_le_bytes()); // src z1
+        reg[40..44].copy_from_slice(&1u32.to_le_bytes()); // dst aspect
+        reg[52..56].copy_from_slice(&1u32.to_le_bytes()); // dst layer_count
+        reg[64..68].copy_from_slice(&0i32.to_le_bytes()); // dst z0
+        reg[68..72].copy_from_slice(&64i32.to_le_bytes()); // dst x1
+        reg[72..76].copy_from_slice(&64i32.to_le_bytes()); // dst y1
+        reg[76..80].copy_from_slice(&8i32.to_le_bytes()); // dst z1
+        body.extend_from_slice(&reg);
+        let (_, _, _, parsed) = parse_blit_regions(&body).unwrap();
+        assert_eq!(parsed[0].src_z_bounds, [0, 8]);
+        assert_eq!(parsed[0].dst_z_bounds, [0, 8]);
+
+        let mut bad_body = body.clone();
+        bad_body[24 + 24..24 + 28].copy_from_slice(&(-1i32).to_le_bytes());
+        assert!(parse_blit_regions(&bad_body).is_err());
+
+        // 2. compute_blit_z_sample + blend_blit_z_slices on R32Float (nearest + linear midpoint).
+        assert_eq!(compute_blit_z_sample(5, [0, 8], [0, 8], 8, 0), (5, 5, 0.0));
+        let (z0, z1, tz) = compute_blit_z_sample(2, [0, 4], [0, 8], 4, 1);
+        assert_eq!((z0, z1), (0, 1));
+        assert!((tz - 0.75).abs() < 1e-5);
+        let r32f = DirectImageKind::Color {
+            cb_format: ColorFormat::R32Sfloat,
+            desc_format: ImageFormat::R32Float,
+            bpp: 4,
+            is_srgb: false,
+        };
+        let mut s0 = Vec::new();
+        s0.extend_from_slice(&2.0f32.to_le_bytes());
+        let mut s1 = Vec::new();
+        s1.extend_from_slice(&6.0f32.to_le_bytes());
+        let blended = blend_blit_z_slices(&s0, &s1, 0.75, 4, r32f).unwrap();
+        let val = f32::from_le_bytes(blended[0..4].try_into().unwrap());
+        assert!((val - 5.0).abs() < 1e-5);
+
+        // 3. validate_copy_image_regions accepts 64x64x8 3D copy and rejects out-of-range Z extent.
+        let layout_3d = compute_image_layout(64, 64, 4, 1, 8, 64).unwrap();
+        let good_cmd = CopyImageCmd {
+            src_image_id: 1,
+            dst_image_id: 2,
+            src_layout: 0,
+            dst_layout: 0,
+            regions: vec![ImageCopyRegion {
+                src_subresource: ImageSubresourceLayers {
+                    aspect_mask: 1,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                src_offset: [0, 0, 0],
+                dst_subresource: ImageSubresourceLayers {
+                    aspect_mask: 1,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                dst_offset: [0, 0, 0],
+                extent: [64, 64, 8],
+            }],
+        };
+        assert!(validate_copy_image_regions(
+            &good_cmd, 4, 1, 1, 8, &layout_3d, 4, 1, 1, 8, &layout_3d,
+        )
+        .is_ok());
+
+        let mut bad_cmd = good_cmd;
+        bad_cmd.regions[0].dst_offset[2] = 1;
+        let err = validate_copy_image_regions(
+            &bad_cmd, 4, 1, 1, 8, &layout_3d, 4, 1, 1, 8, &layout_3d,
+        )
+        .unwrap_err();
+        assert!(err.contains("3D dst slice"));
     }
 
     #[test]
