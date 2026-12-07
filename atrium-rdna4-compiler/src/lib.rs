@@ -626,7 +626,7 @@ pub fn compile_with_abi_fp16(
     let u = atrium_gir::passes::uniformity::analyse(f);
     let ps_wave64 = f.stage == Stage::Fragment && o.ps_wave64 && isel::fragment_is_straight_line_pure(f);
     let mut is = isel::Isel::new_with_options(f, &u, &abi, fp16_export_mask, ps_wave64, o.ps_fma_mix);
-    is.rt_fast_traversal = o.rt_fast_traversal;
+    is.rt_fast_traversal = o.rt_fast_traversal && f.ray_query_arrays.is_empty();
     is.run()?;
     let total_lds = is.lds_bytes.max(f.workgroup_bytes);
     if total_lds > 64 * 1024 {
@@ -651,7 +651,8 @@ pub fn compile_with_abi_fp16(
         }
     }
     let v_first = is.input_vgprs();
-    let (asg, scratch_dwords) = spill::allocate(&mut is.mi, &mut is.vregs, v_first, abi.input_sgprs(), o.max_vgprs.min(256), o.max_sgprs.min(106))?;
+    let base_scratch = is.extra_scratch_dwords;
+    let (asg, scratch_dwords) = spill::allocate(&mut is.mi, &mut is.vregs, v_first, abi.input_sgprs(), o.max_vgprs.min(256), o.max_sgprs.min(106), base_scratch)?;
     fn operands_clean_for_wave64(ops: &[mir::O]) -> bool {
         !ops.iter().any(|o| matches!(o, mir::O::Exec | mir::O::Vcc))
     }

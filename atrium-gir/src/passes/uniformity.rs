@@ -145,7 +145,9 @@ impl<'a> U<'a> {
                         | Op::ImageSampleIndexed { .. }
                         | Op::ImageLoad { .. }
                         | Op::ImageLoadIndexed { .. }
-                        | Op::RayQueryProceed(_)
+                        | Op::ImageAtomic { .. }
+                        | Op::ImageAtomicCompareExchange { .. }
+                        | Op::RayQueryProceed { .. }
                         | Op::RayQueryGet { .. }
                         | Op::ReportIntersection { .. } => true,
                         Op::ImageQuerySizeIndexed { non_uniform, .. } => *non_uniform,

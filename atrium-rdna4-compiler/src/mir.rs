@@ -113,17 +113,19 @@ pub enum MI {
         /// Immediate byte offset (0..=65535).
         off: u16,
     },
-    /// Scratch (per-lane private memory) access in ST mode: address =
-    /// the wave's SCRATCH_BASE + swizzle(`ioff`, lane) (RDNA4 ISA guide
-    /// §11.2). Register spills and reloads.
+    /// Scratch (per-lane private memory) access: `vaddr == None` uses ST
+    /// mode (spills/reloads at `ioff`); `vaddr == Some(v)` uses SVE = 1
+    /// (`v + ioff` per lane).
     Scratch {
         /// Instruction name.
         name: &'static str,
         /// Loaded data.
         vdst: Option<O>,
+        /// Optional per-lane VGPR byte address (`Some` -> `SVE = 1`).
+        vaddr: Option<O>,
         /// Stored data.
         data: Option<O>,
-        /// Byte offset into the lane's scratch space.
+        /// Immediate byte offset added to `vaddr` (or `0` in ST mode).
         ioff: i32,
     },
     /// Workgroup execution and LDS memory barrier.
@@ -198,7 +200,7 @@ pub enum MI {
         /// `DPP_CTRL` (e.g. `0xAA` = `quad_perm:[2,2,2,2]`).
         ctrl: u16,
     },
-    /// `ENC_VIMAGE` instruction (`IMAGE_LOAD`, `IMAGE_STORE`, `IMAGE_GET_RESINFO`, `IMAGE_BVH8_INTERSECT_RAY`).
+    /// `ENC_VIMAGE` instruction (`IMAGE_LOAD`, `IMAGE_STORE`, `IMAGE_ATOMIC_*`, `IMAGE_GET_RESINFO`, `IMAGE_BVH8_INTERSECT_RAY`).
     Image {
         /// Instruction name.
         name: &'static str,
@@ -208,12 +210,16 @@ pub enum MI {
         vaddr: O,
         /// Resource descriptor SGPR group (`RSRC`, 4-aligned: 4 or 8 SGPRs).
         rsrc: O,
-        /// Stored data (`VDATA` input for `IMAGE_STORE`), if any.
+        /// Stored/input data (`VDATA` input for `IMAGE_STORE` / `IMAGE_ATOMIC_*`), if any.
         data: Option<O>,
         /// Image dimensionality (`DIM` field).
         dim: u8,
         /// Component enable mask (`DMASK` field).
         dmask: u8,
+        /// Temporal hint (`TH` field: atomics `1` = return old value).
+        th: u8,
+        /// Memory coherence scope (`SCOPE` field: `0` = CU, `2` = device/GL2).
+        scope: u8,
         /// True for 128-bit `RSRC` (4 SGPRs, e.g. BVH8), false for 256-bit (8 SGPRs).
         r128: bool,
         /// Number of consecutive `VADDR` VGPRs.
@@ -381,9 +387,12 @@ impl MI {
                     r(x, false);
                 }
             }
-            MI::Scratch { vdst, data, .. } => {
+            MI::Scratch { vdst, vaddr, data, .. } => {
                 if let Some(x) = vdst {
                     r(x, true);
+                }
+                if let Some(x) = vaddr {
+                    r(x, false);
                 }
                 if let Some(x) = data {
                     r(x, false);
@@ -523,10 +532,13 @@ impl MI {
                     }
                 }
             }
-            MI::Scratch { name, vdst, data, .. } => {
+            MI::Scratch { name, vdst, vaddr, data, .. } => {
                 let w = scratch_width(name);
                 if let Some(x) = vdst {
                     v.push((x, true, w));
+                }
+                if let Some(x) = vaddr {
+                    v.push((x, false, 1));
                 }
                 if let Some(x) = data {
                     v.push((x, false, w));

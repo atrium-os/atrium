@@ -233,6 +233,7 @@ fn four_bindings_mixed_rates_and_formats() {
         buffers: vec![],
         push_bytes: 0,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
     let z = f.new_value(Ty::I32);
@@ -338,6 +339,7 @@ fn a2b10g10r10_unorm_unpack() {
         buffers: vec![],
         push_bytes: 0,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
     let z = f.new_value(Ty::I32);

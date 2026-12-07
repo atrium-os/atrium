@@ -708,6 +708,7 @@ mod tests {
             buffers: vec![],
             push_bytes: 0,
             descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
             body: vec![atrium_gir::Node::Inst(atrium_gir::Inst {
                 result: None,
                 op: Op::Return,

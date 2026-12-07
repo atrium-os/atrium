@@ -36,14 +36,15 @@ pub fn allocate(
     s_first: u8,
     v_limit: u32,
     s_limit: u32,
+    base_scratch_dwords: u32,
 ) -> Result<(Assignment, u32), Error> {
     let (mi0, vregs0) = (mi.clone(), vregs.clone());
-    match allocate_with(mi, vregs, v_first, s_first, v_limit, s_limit, true) {
+    match allocate_with(mi, vregs, v_first, s_first, v_limit, s_limit, base_scratch_dwords, true) {
         Ok(r) => Ok(r),
         Err(_) => {
             *mi = mi0;
             *vregs = vregs0;
-            allocate_with(mi, vregs, v_first, s_first, v_limit, s_limit, false)
+            allocate_with(mi, vregs, v_first, s_first, v_limit, s_limit, base_scratch_dwords, false)
         }
     }
 }
@@ -55,10 +56,11 @@ fn allocate_with(
     s_first: u8,
     v_limit: u32,
     s_limit: u32,
+    base_scratch_dwords: u32,
     reuse: bool,
 ) -> Result<(Assignment, u32), Error> {
     let mut temps: HashSet<usize> = HashSet::new();
-    let mut slots = 0u32;
+    let mut slots = base_scratch_dwords;
     // SGPR spill VGPRs and how many of their lanes are taken.
     let mut lanes: Vec<(VR, u32)> = vec![];
     loop {
@@ -368,7 +370,7 @@ fn rewrite(mi: &mut Vec<MI>, vregs: &mut Vec<VRegInfo>, temps: &mut HashSet<usiz
                 s
             });
             for (k, w) in accesses(base, ulo, uhi) {
-                mi.push(MI::Scratch { name: name(true, w), vdst: Some(O::R(t, (k - lo) as u8)), data: None, ioff: ((base + k) * 4) as i32 });
+                mi.push(MI::Scratch { name: name(true, w), vdst: Some(O::R(t, (k - lo) as u8)), vaddr: None, data: None, ioff: ((base + k) * 4) as i32 });
             }
             if let Some(s) = saved {
                 mi.push(MI::Salu { name: "S_MOV_B32", dst: O::Exec, src: vec![O::R(s, 0)] });
@@ -379,7 +381,7 @@ fn rewrite(mi: &mut Vec<MI>, vregs: &mut Vec<VRegInfo>, temps: &mut HashSet<usiz
         if dlo != u32::MAX {
             mask |= range(dlo, dhi);
             for (k, w) in accesses(base, dlo, dhi) {
-                mi.push(MI::Scratch { name: name(false, w), vdst: None, data: Some(O::R(t, (k - tlo) as u8)), ioff: ((base + k) * 4) as i32 });
+                mi.push(MI::Scratch { name: name(false, w), vdst: None, vaddr: None, data: Some(O::R(t, (k - tlo) as u8)), ioff: ((base + k) * 4) as i32 });
             }
         }
         // A reload for a cross-lane read ran with all lanes; its register

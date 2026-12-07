@@ -82,6 +82,7 @@ fn image_sample_dref_bias_2d_array_cube_gir_and_interp() {
         buffers: vec![],
         push_bytes: 0,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
     let c_half = f.new_value(Ty::F32);

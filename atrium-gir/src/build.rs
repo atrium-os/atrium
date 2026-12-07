@@ -70,6 +70,12 @@ enum Val {
     SampledImageDyn(DescriptorSource, Option<DescriptorSource>),
     /// Acceleration structure binding `(set, binding)`.
     Accel(u32, u32),
+    /// Texel pointer into a storage image `(image, coord, dim)`.
+    ImageTexelPtr {
+        image: (u32, u32),
+        coord: ValueId,
+        dim: ImageDim,
+    },
     /// Ray query slot index.
     RayQuery(u32),
 }
@@ -111,6 +117,7 @@ struct Builder<'a> {
     hit_attrs: HashMap<spv::ValueId, u32>,
     callable_data: HashMap<spv::ValueId, u32>,
     ray_queries: u32,
+    rq_array_slots: HashMap<u32, u32>,
 }
 
 fn terminator(b: &spv::Block) -> Option<&spv::Op> {
@@ -380,6 +387,7 @@ impl<'a> Builder<'a> {
                 | Val::SamplerIndexed { .. }
                 | Val::SampledImageDyn(..)
                 | Val::Accel(..)
+                | Val::ImageTexelPtr { .. }
                 | Val::RayQuery(_),
             ) => {
                 unsup(format!("non-scalar value {:?} used as data", v.id))
@@ -503,17 +511,46 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn ray_query_slot(&mut self, v: &spv::Value) -> Result<u32, BuildError> {
-        if let Some(Val::RayQuery(q)) = self.vals.get(&v.id) {
-            return Ok(*q);
+    fn ray_query_ref(&mut self, r: &mut Region, v: &spv::Value) -> Result<(u32, Option<ValueId>), BuildError> {
+        const MAX_RAY_QUERY_ARRAY_ELEMS: u32 = 256;
+        match self.vals.get(&v.id).copied() {
+            Some(Val::RayQuery(q)) => Ok((q, None)),
+            Some(Val::Ptr(Space::Private(priv_idx), byte_off))
+                if matches!(&v.ty, spv::Type::Pointer(_, inner) if matches!(**inner, spv::Type::RayQuery)) =>
+            {
+                let q = if let Some(&existing) = self.rq_array_slots.get(&priv_idx) {
+                    existing
+                } else {
+                    let bytes = self.out.privates.get(priv_idx as usize).copied().unwrap_or(0);
+                    if bytes == 0 || bytes % 16 != 0 {
+                        return malformed(format!("rayQuery array private slot {priv_idx} has invalid size {bytes}"));
+                    }
+                    let count = bytes / 16;
+                    if !(1..=MAX_RAY_QUERY_ARRAY_ELEMS).contains(&count) {
+                        return unsup(format!("rayQuery array length {count} exceeds {MAX_RAY_QUERY_ARRAY_ELEMS}"));
+                    }
+                    self.out.privates[priv_idx as usize] = 0;
+                    let q = self.ray_queries;
+                    self.ray_queries += 1;
+                    self.rq_array_slots.insert(priv_idx, q);
+                    self.out.ray_query_arrays.push((q, count));
+                    q
+                };
+                let shift = self.konst(4, Ty::I32);
+                let idx = self.emit(r, Ty::I32, Op::Bin(BinOp::LShr, byte_off, shift));
+                Ok((q, Some(idx)))
+            }
+            _ => {
+                if matches!(&v.ty, spv::Type::Pointer(_, inner) if matches!(**inner, spv::Type::RayQuery)) {
+                    let q = self.ray_queries;
+                    self.ray_queries += 1;
+                    self.vals.insert(v.id, Val::RayQuery(q));
+                    Ok((q, None))
+                } else {
+                    malformed(format!("value {:?} is not a ray query", v.id))
+                }
+            }
         }
-        if matches!(&v.ty, spv::Type::Pointer(_, inner) if matches!(**inner, spv::Type::RayQuery)) {
-            let q = self.ray_queries;
-            self.ray_queries += 1;
-            self.vals.insert(v.id, Val::RayQuery(q));
-            return Ok(q);
-        }
-        malformed(format!("value {:?} is not a ray query", v.id))
     }
 
     /// An output variable with neither a location nor another role, in a
@@ -1177,24 +1214,48 @@ impl<'a> Builder<'a> {
                 }
             }
             S::Load(p) | S::AtomicLoad(p) => {
-                let (s, o) = self.ptr(p)?;
-                if let Some(spv::Value { ty: spv::Type::Mat4(spv::VecElement::F32), .. }) = &inst.result {
-                    let mut cols = [ValueId(0); 4];
-                    for i in 0..4u32 {
-                        let off = if i == 0 {
-                            o
-                        } else {
-                            let k = self.konst(i * 16, Ty::I32);
-                            self.emit(r, Ty::I32, Op::Bin(BinOp::IAdd, o, k))
-                        };
-                        cols[i as usize] = self.emit(r, Ty::V(Scalar::F32, 4), Op::Load(s, off));
+                let image_texel = if matches!(&inst.op, S::AtomicLoad(_)) {
+                    match self.vals.get(&p.id).copied() {
+                        Some(Val::ImageTexelPtr { image, coord, dim }) => Some((image, coord, dim)),
+                        _ => None,
                     }
-                    Val::Mat4(cols)
                 } else {
-                    Val::V(self.emit(r, rt()?, Op::Load(s, o)))
+                    None
+                };
+                if let Some((image, coord, dim)) = image_texel {
+                    let t = rt()?;
+                    let vec_ty = Ty::V(t.scalar(), 4);
+                    let tex = self.emit(r, vec_ty, Op::ImageLoad { image, coord, lod: None, sample: None, dim });
+                    Val::V(self.emit(r, t, Op::Extract(tex, 0)))
+                } else {
+                    let (s, o) = self.ptr(p)?;
+                    if let Some(spv::Value { ty: spv::Type::Mat4(spv::VecElement::F32), .. }) = &inst.result {
+                        let mut cols = [ValueId(0); 4];
+                        for i in 0..4u32 {
+                            let off = if i == 0 {
+                                o
+                            } else {
+                                let k = self.konst(i * 16, Ty::I32);
+                                self.emit(r, Ty::I32, Op::Bin(BinOp::IAdd, o, k))
+                            };
+                            cols[i as usize] = self.emit(r, Ty::V(Scalar::F32, 4), Op::Load(s, off));
+                        }
+                        Val::Mat4(cols)
+                    } else {
+                        Val::V(self.emit(r, rt()?, Op::Load(s, o)))
+                    }
                 }
             }
             S::Store { ptr, value } | S::AtomicStore { ptr, value } => {
+                if matches!(&inst.op, S::AtomicStore { .. }) {
+                    if let Some(Val::ImageTexelPtr { image, coord, .. }) = self.vals.get(&ptr.id).copied() {
+                        let v = self.val(value)?;
+                        let z = self.konst(0, self.out.ty(v));
+                        let texel = self.emit(r, Ty::V(self.out.ty(v).scalar(), 4), Op::Construct(vec![v, z, z, z]));
+                        Self::emit_void(r, Op::ImageStore { image, coord, texel });
+                        return Ok(());
+                    }
+                }
                 let (s, o) = self.ptr(ptr)?;
                 if s == Space::Push {
                     return malformed("store to push constants");
@@ -1217,17 +1278,31 @@ impl<'a> Builder<'a> {
                     S::AtomicUMax { .. } => AtomicOp::UMax,
                     _ => AtomicOp::Exchange,
                 };
-                let (s, off) = self.ptr(ptr)?;
                 let v = self.val(value)?;
                 let t = rt()?;
-                Val::V(self.emit(r, t, Op::Atomic(o, s, off, v)))
+                if let Some(Val::ImageTexelPtr { image, coord, dim }) = self.vals.get(&ptr.id).copied() {
+                    Val::V(self.emit(r, t, Op::ImageAtomic { op: o, image, coord, val: v, dim }))
+                } else {
+                    let (s, off) = self.ptr(ptr)?;
+                    Val::V(self.emit(r, t, Op::Atomic(o, s, off, v)))
+                }
             }
             S::AtomicCompareExchange { ptr, expected, desired } => {
-                let (s, off) = self.ptr(ptr)?;
                 let exp = self.val(expected)?;
                 let des = self.val(desired)?;
                 let t = rt()?;
-                Val::V(self.emit(r, t, Op::AtomicCompareExchange(s, off, exp, des)))
+                if let Some(Val::ImageTexelPtr { image, coord, dim }) = self.vals.get(&ptr.id).copied() {
+                    Val::V(self.emit(r, t, Op::ImageAtomicCompareExchange {
+                        image,
+                        coord,
+                        expected: exp,
+                        desired: des,
+                        dim,
+                    }))
+                } else {
+                    let (s, off) = self.ptr(ptr)?;
+                    Val::V(self.emit(r, t, Op::AtomicCompareExchange(s, off, exp, des)))
+                }
             }
             S::LoadIndexed { set, binding, array_index, non_uniform, offset } => {
                 let idx = self.val(array_index)?;
@@ -1547,6 +1622,17 @@ impl<'a> Builder<'a> {
                 }
                 return Ok(());
             }
+            S::ImageTexelPointer { image, coord } => {
+                let dim = Self::image_load_dim(&image.ty)?;
+                if dim.is_subpass() {
+                    return unsup("ImageTexelPointer is not supported on SubpassData");
+                }
+                let DescriptorSource::Scalar(s, b) = self.image_source(image)? else {
+                    return unsup("ImageTexelPointer on descriptor array is not supported");
+                };
+                let c = self.val(coord)?;
+                Val::ImageTexelPtr { image: (s, b), coord: c, dim }
+            }
             S::ImageQuerySize(image) => {
                 Self::reject_subpass_image_ty(&image.ty, "ImageQuerySize")?;
                 match self.image_source(image)? {
@@ -1568,7 +1654,7 @@ impl<'a> Builder<'a> {
             }
             S::AccelStructHandle { set, binding } => Val::Accel(*set, *binding),
             S::RayQueryInitialize { ray_query, accel_struct, ray_flags, cull_mask, origin, t_min, direction, t_max } => {
-                let rq = self.ray_query_slot(ray_query)?;
+                let (rq, rq_index) = self.ray_query_ref(r, ray_query)?;
                 let accel = self.accel_handle(accel_struct)?;
                 let ray_flags = self.val(ray_flags)?;
                 let cull_mask = self.val(cull_mask)?;
@@ -1576,32 +1662,32 @@ impl<'a> Builder<'a> {
                 let t_min = self.val(t_min)?;
                 let direction = self.val(direction)?;
                 let t_max = self.val(t_max)?;
-                Self::emit_void(r, Op::RayQueryInitialize { rq, accel, ray_flags, cull_mask, origin, t_min, direction, t_max });
+                Self::emit_void(r, Op::RayQueryInitialize { rq, rq_index, accel, ray_flags, cull_mask, origin, t_min, direction, t_max });
                 return Ok(());
             }
             S::RayQueryProceed(ray_query) => {
-                let rq = self.ray_query_slot(ray_query)?;
-                Val::V(self.emit(r, Ty::BOOL, Op::RayQueryProceed(rq)))
+                let (rq, rq_index) = self.ray_query_ref(r, ray_query)?;
+                Val::V(self.emit(r, Ty::BOOL, Op::RayQueryProceed { rq, rq_index }))
             }
             S::RayQueryTerminate(ray_query) => {
-                let rq = self.ray_query_slot(ray_query)?;
-                Self::emit_void(r, Op::RayQueryTerminate(rq));
+                let (rq, rq_index) = self.ray_query_ref(r, ray_query)?;
+                Self::emit_void(r, Op::RayQueryTerminate { rq, rq_index });
                 return Ok(());
             }
             S::RayQueryGenerateIntersection { ray_query, hit_t } => {
-                let rq = self.ray_query_slot(ray_query)?;
+                let (rq, rq_index) = self.ray_query_ref(r, ray_query)?;
                 let hit_t = self.val(hit_t)?;
-                Self::emit_void(r, Op::RayQueryGenerateIntersection { rq, hit_t });
+                Self::emit_void(r, Op::RayQueryGenerateIntersection { rq, rq_index, hit_t });
                 return Ok(());
             }
             S::RayQueryConfirmIntersection(ray_query) => {
-                let rq = self.ray_query_slot(ray_query)?;
-                Self::emit_void(r, Op::RayQueryConfirmIntersection(rq));
+                let (rq, rq_index) = self.ray_query_ref(r, ray_query)?;
+                Self::emit_void(r, Op::RayQueryConfirmIntersection { rq, rq_index });
                 return Ok(());
             }
             S::RayQueryGet { ray_query, query, committed } => {
                 use spv::RayQueryKind as SK;
-                let rq = self.ray_query_slot(ray_query)?;
+                let (rq, rq_index) = self.ray_query_ref(r, ray_query)?;
                 let field = match query {
                     SK::IntersectionType => RayQueryField::IntersectionType,
                     SK::T => RayQueryField::T,
@@ -1632,7 +1718,7 @@ impl<'a> Builder<'a> {
                         }
                     })
                     .transpose()?;
-                Val::V(self.emit(r, rt()?, Op::RayQueryGet { rq, field, committed }))
+                Val::V(self.emit(r, rt()?, Op::RayQueryGet { rq, rq_index, field, committed }))
             }
             S::TraceRay { accel_struct, ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max, payload } => {
                 let accel = self.accel_handle(accel_struct)?;
@@ -2019,6 +2105,7 @@ pub fn build(m: &spv::Module, entry: usize) -> Result<Function, BuildError> {
             buffers: vec![],
             push_bytes: m.push_constants_size,
             descriptor_arrays,
+            ray_query_arrays: vec![],
             body: vec![],
         },
         succ: HashMap::new(),
@@ -2039,6 +2126,7 @@ pub fn build(m: &spv::Module, entry: usize) -> Result<Function, BuildError> {
         hit_attrs: HashMap::new(),
         callable_data: HashMap::new(),
         ray_queries: 0,
+        rq_array_slots: HashMap::new(),
     };
     b.analyse()?;
     if matches!(stage, Stage::Vertex | Stage::Fragment) {

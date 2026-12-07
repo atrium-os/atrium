@@ -4222,11 +4222,14 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties(
             props.buffer_features         = F::VERTEX_BUFFER;
         }
         f if pd_inst.is_some_and(|i| i.full_graphics) && is_wave9b_uncompressed_format(f) => {
-            let tf = if is_integer_vk_format(f) {
+            let mut tf = if is_integer_vk_format(f) {
                 color_int_features
             } else {
                 color_features | F::STORAGE_IMAGE
             };
+            if matches!(f, Fmt::R32_UINT | Fmt::R32_SINT) {
+                tf |= F::STORAGE_IMAGE_ATOMIC;
+            }
             props.optimal_tiling_features = tf;
             props.linear_tiling_features  = tf;
             props.buffer_features         = F::VERTEX_BUFFER

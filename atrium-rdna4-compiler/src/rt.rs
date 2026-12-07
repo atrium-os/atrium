@@ -120,6 +120,66 @@ pub(crate) struct RayQueryRegs {
     comm_front_face: VR,
 }
 
+/// Per-element state dwords stored in lane scratch for indexed `rayQueryEXT[]` arrays.
+const RQ_STATE_DWORDS: usize = 48;
+/// Total scratch dwords per `rayQueryEXT[]` element (48 state dwords + 32 LDS stack dwords).
+const RQ_ARRAY_ELEM_DWORDS: u32 = RQ_STATE_DWORDS as u32 + BVH_STACK_DEPTH;
+/// Total scratch bytes per `rayQueryEXT[]` element (320 bytes).
+const RQ_ARRAY_ELEM_BYTES: u32 = RQ_ARRAY_ELEM_DWORDS * 4;
+
+fn rq_state_operands(rq: &RayQueryRegs) -> [O; RQ_STATE_DWORDS] {
+    [
+        O::R(rq.tlas_va, 0),
+        O::R(rq.tlas_va, 1),
+        rq.cur_bvh_base.at(0),
+        rq.cur_bvh_base.at(1),
+        rq.node_ptr.o(),
+        O::R(rq.stack_sp, 0),
+        O::R(rq.tlas_sp, 0),
+        O::R(rq.in_blas, 0),
+        O::R(rq.flags, 0),
+        rq.cull_mask.o(),
+        O::R(rq.t_min, 0),
+        rq.t_max.o(),
+        O::R(rq.world_orig[0], 0),
+        O::R(rq.world_orig[1], 0),
+        O::R(rq.world_orig[2], 0),
+        O::R(rq.world_dir[0], 0),
+        O::R(rq.world_dir[1], 0),
+        O::R(rq.world_dir[2], 0),
+        rq.cur_orig[0].o(),
+        rq.cur_orig[1].o(),
+        rq.cur_orig[2].o(),
+        rq.cur_dir[0].o(),
+        rq.cur_dir[1].o(),
+        rq.cur_dir[2].o(),
+        O::R(rq.cur_inst_id, 0),
+        O::R(rq.cur_inst_custom, 0),
+        O::R(rq.cur_sbt_off, 0),
+        O::R(rq.cand_type, 0),
+        O::R(rq.cand_t, 0),
+        O::R(rq.cand_u, 0),
+        O::R(rq.cand_v, 0),
+        O::R(rq.cand_prim_id, 0),
+        O::R(rq.cand_geom_id, 0),
+        O::R(rq.cand_inst_id, 0),
+        O::R(rq.cand_inst_custom, 0),
+        O::R(rq.cand_sbt_off, 0),
+        O::R(rq.cand_front_face, 0),
+        O::R(rq.cand_opaque, 0),
+        O::R(rq.comm_type, 0),
+        O::R(rq.comm_t, 0),
+        O::R(rq.comm_u, 0),
+        O::R(rq.comm_v, 0),
+        O::R(rq.comm_prim_id, 0),
+        O::R(rq.comm_geom_id, 0),
+        O::R(rq.comm_inst_id, 0),
+        O::R(rq.comm_inst_custom, 0),
+        O::R(rq.comm_sbt_off, 0),
+        O::R(rq.comm_front_face, 0),
+    ]
+}
+
 impl<'a> Isel<'a> {
     fn alloc_rq_regs(&mut self) -> RayQueryRegs {
         let tlas_va = self.vreg(Class::V, 2);
@@ -418,6 +478,20 @@ impl<'a> Isel<'a> {
 
     /// Reserve LDS stack space for `num_rqs` ray queries and allocate their VGPR state at entry.
     pub(crate) fn preallocate_ray_queries(&mut self, rq_accels: &[(u32, (u32, u32))]) -> Result<(), Error> {
+        for &(rq_id, count) in &self.f.ray_query_arrays {
+            let base_bytes = self
+                .extra_scratch_dwords
+                .checked_mul(4)
+                .ok_or_else(|| Error::Unsupported("rayQuery array scratch offset overflow".into()))?;
+            let need_dw = count
+                .checked_mul(RQ_ARRAY_ELEM_DWORDS)
+                .ok_or_else(|| Error::Unsupported("rayQuery array scratch size overflow".into()))?;
+            self.extra_scratch_dwords = self
+                .extra_scratch_dwords
+                .checked_add(need_dw)
+                .ok_or_else(|| Error::Unsupported("total rayQuery scratch dwords overflow".into()))?;
+            self.rq_array_scratch.insert(rq_id, (base_bytes, count));
+        }
         if rq_accels.is_empty() {
             return Ok(());
         }
@@ -450,6 +524,144 @@ impl<'a> Isel<'a> {
             self.ray_queries.insert(rq_id, regs);
         }
         self.lds_bytes = lds;
+        Ok(())
+    }
+
+    /// Compute clamped per-lane scratch byte address `v_base` for `rayQueries[idx]`.
+    pub(crate) fn rq_array_elem_addr(&mut self, rq_id: u32, idx: ValueId) -> Result<O, Error> {
+        let &(base_bytes, count) = self.rq_array_scratch.get(&rq_id).ok_or_else(|| {
+            Error::Internal(format!("ray query {rq_id} has no backing scratch array"))
+        })?;
+        let idx_v = self.src(idx, 0)?;
+        let clamped = O::R(self.vreg(Class::V, 1), 0);
+        self.valu("V_MIN_U32", clamped, vec![idx_v, O::Imm(count.saturating_sub(1))], 0);
+        let byte_off = O::R(self.vreg(Class::V, 1), 0);
+        self.valu("V_MUL_LO_U32", byte_off, vec![clamped, O::Imm(RQ_ARRAY_ELEM_BYTES)], 0);
+        if base_bytes != 0 {
+            self.valu("V_ADD_NC_U32", byte_off, vec![byte_off, O::Imm(base_bytes)], 0);
+        }
+        Ok(byte_off)
+    }
+
+    /// Load a scratch-backed `RayQueryRegs` state (and optionally its active LDS stack) from `v_base`.
+    pub(crate) fn scratch_load_rq_state(&mut self, rq_id: u32, v_base: O, load_stack: bool) -> Result<(), Error> {
+        let rq = self.ray_queries.get(&rq_id).cloned().ok_or_else(|| {
+            Error::Internal(format!("ray query {rq_id} was not preallocated"))
+        })?;
+        for (i, reg) in rq_state_operands(&rq).into_iter().enumerate() {
+            self.mi.push(MI::Scratch {
+                name: "SCRATCH_LOAD_B32",
+                vdst: Some(reg),
+                vaddr: Some(v_base),
+                data: None,
+                ioff: (i * 4) as i32,
+            });
+        }
+        if !load_stack {
+            return Ok(());
+        }
+        let depth_v = O::R(self.vreg(Class::V, 1), 0);
+        self.valu("V_MIN_U32", depth_v, vec![O::R(rq.stack_sp, 0), O::Imm(BVH_STACK_DEPTH)], 0);
+        let k = O::R(self.vreg(Class::V, 1), 0);
+        self.valu("V_MOV_B32", k, vec![O::Imm(0)], 0);
+        let save_exec = O::R(self.vreg(Class::S, 1), 0);
+        self.salu("S_MOV_B32", save_exec, vec![O::Exec]);
+        let l_loop = self.label();
+        let l_done = self.label();
+        self.mi.push(MI::LoopBegin);
+        self.mi.push(MI::Label(l_loop));
+        let cond = O::R(self.vreg(Class::S, 1), 0);
+        self.valu("V_CMP_LT_U32", cond, vec![k, depth_v], 0);
+        self.salu("S_AND_B32", O::Exec, vec![O::Exec, cond]);
+        self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_done });
+        let off_v = O::R(self.vreg(Class::V, 1), 0);
+        let s_addr = O::R(self.vreg(Class::V, 1), 0);
+        let lds_addr = O::R(self.vreg(Class::V, 1), 0);
+        let tmp = O::R(self.vreg(Class::V, 1), 0);
+        self.valu("V_LSHLREV_B32", off_v, vec![O::Imm(2), k], 0);
+        self.valu("V_ADD_NC_U32", s_addr, vec![v_base, off_v], 0);
+        self.valu("V_ADD_NC_U32", lds_addr, vec![O::R(rq.stack_base_v, 0), off_v], 0);
+        self.mi.push(MI::Scratch {
+            name: "SCRATCH_LOAD_B32",
+            vdst: Some(tmp),
+            vaddr: Some(s_addr),
+            data: None,
+            ioff: (RQ_STATE_DWORDS * 4) as i32,
+        });
+        self.mi.push(MI::Ds {
+            name: "DS_STORE_B32",
+            vdst: None,
+            addr: lds_addr,
+            data: Some(tmp),
+            data1: None,
+            off: 0,
+        });
+        self.valu("V_ADD_NC_U32", k, vec![k, O::Imm(1)], 0);
+        self.mi.push(MI::Branch { name: "S_BRANCH", target: l_loop });
+        self.mi.push(MI::LoopEnd);
+        self.mi.push(MI::Label(l_done));
+        self.salu("S_MOV_B32", O::Exec, vec![save_exec]);
+        Ok(())
+    }
+
+    /// Store a working `RayQueryRegs` state (and optionally its active LDS stack) to scratch at `v_base`.
+    pub(crate) fn scratch_store_rq_state(&mut self, rq_id: u32, v_base: O, store_stack: bool) -> Result<(), Error> {
+        let rq = self.ray_queries.get(&rq_id).cloned().ok_or_else(|| {
+            Error::Internal(format!("ray query {rq_id} was not preallocated"))
+        })?;
+        for (i, reg) in rq_state_operands(&rq).into_iter().enumerate() {
+            self.mi.push(MI::Scratch {
+                name: "SCRATCH_STORE_B32",
+                vdst: None,
+                vaddr: Some(v_base),
+                data: Some(reg),
+                ioff: (i * 4) as i32,
+            });
+        }
+        if !store_stack {
+            return Ok(());
+        }
+        let depth_v = O::R(self.vreg(Class::V, 1), 0);
+        self.valu("V_MIN_U32", depth_v, vec![O::R(rq.stack_sp, 0), O::Imm(BVH_STACK_DEPTH)], 0);
+        let k = O::R(self.vreg(Class::V, 1), 0);
+        self.valu("V_MOV_B32", k, vec![O::Imm(0)], 0);
+        let save_exec = O::R(self.vreg(Class::S, 1), 0);
+        self.salu("S_MOV_B32", save_exec, vec![O::Exec]);
+        let l_loop = self.label();
+        let l_done = self.label();
+        self.mi.push(MI::LoopBegin);
+        self.mi.push(MI::Label(l_loop));
+        let cond = O::R(self.vreg(Class::S, 1), 0);
+        self.valu("V_CMP_LT_U32", cond, vec![k, depth_v], 0);
+        self.salu("S_AND_B32", O::Exec, vec![O::Exec, cond]);
+        self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_done });
+        let off_v = O::R(self.vreg(Class::V, 1), 0);
+        let s_addr = O::R(self.vreg(Class::V, 1), 0);
+        let lds_addr = O::R(self.vreg(Class::V, 1), 0);
+        let tmp = O::R(self.vreg(Class::V, 1), 0);
+        self.valu("V_LSHLREV_B32", off_v, vec![O::Imm(2), k], 0);
+        self.valu("V_ADD_NC_U32", s_addr, vec![v_base, off_v], 0);
+        self.valu("V_ADD_NC_U32", lds_addr, vec![O::R(rq.stack_base_v, 0), off_v], 0);
+        self.mi.push(MI::Ds {
+            name: "DS_LOAD_B32",
+            vdst: Some(tmp),
+            addr: lds_addr,
+            data: None,
+            data1: None,
+            off: 0,
+        });
+        self.mi.push(MI::Scratch {
+            name: "SCRATCH_STORE_B32",
+            vdst: None,
+            vaddr: Some(s_addr),
+            data: Some(tmp),
+            ioff: (RQ_STATE_DWORDS * 4) as i32,
+        });
+        self.valu("V_ADD_NC_U32", k, vec![k, O::Imm(1)], 0);
+        self.mi.push(MI::Branch { name: "S_BRANCH", target: l_loop });
+        self.mi.push(MI::LoopEnd);
+        self.mi.push(MI::Label(l_done));
+        self.salu("S_MOV_B32", O::Exec, vec![save_exec]);
         Ok(())
     }
 
@@ -1238,6 +1450,8 @@ impl<'a> Isel<'a> {
                 data: None,
                 dim: 0,
                 dmask: 0xf,
+                th: 0,
+                scope: 0,
                 r128: true,
                 addr_count: 11,
             });
@@ -1969,12 +2183,12 @@ impl<'p, 'r> LinkState<'p, 'r> {
                             let comm_type = self.emit(
                                 out,
                                 Ty::I32,
-                                Op::RayQueryGet { rq, field: RayQueryField::IntersectionType, committed: Some(c_true) },
+                                Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::IntersectionType, committed: Some(c_true) },
                             );
                             let comm_t = self.emit(
                                 out,
                                 Ty::F32,
-                                Op::RayQueryGet { rq, field: RayQueryField::T, committed: Some(c_true) },
+                                Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::T, committed: Some(c_true) },
                             );
                             let z_i = self.emit(out, Ty::I32, Op::Const(0));
                             let no_commit = self.emit(out, Ty::BOOL, Op::Cmp(CmpOp::IEq, comm_type, z_i));
@@ -1983,7 +2197,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
                             let le_max = self.emit(out, Ty::BOOL, Op::Cmp(CmpOp::FOLe, ht, eff_tmax));
                             let accepted = self.emit(out, Ty::BOOL, Op::Bin(BinOp::And, ge_min, le_max));
                             let mut rep_then = vec![];
-                            self.emit_void(&mut rep_then, Op::RayQueryGenerateIntersection { rq, hit_t: ht });
+                            self.emit_void(&mut rep_then, Op::RayQueryGenerateIntersection { rq, rq_index: None, hit_t: ht });
                             if let Some(rf_p) = e.report_flag {
                                 let rz = self.emit(&mut rep_then, Ty::I32, Op::Const(0));
                                 let rone = self.emit(&mut rep_then, Ty::I32, Op::Const(1));
@@ -2097,10 +2311,10 @@ impl<'p, 'r> LinkState<'p, 'r> {
                             *sp = remap_space(*sp)?;
                         }
                         Op::RayQueryInitialize { rq, .. }
-                        | Op::RayQueryProceed(rq)
-                        | Op::RayQueryTerminate(rq)
+                        | Op::RayQueryProceed { rq, .. }
+                        | Op::RayQueryTerminate { rq, .. }
                         | Op::RayQueryGenerateIntersection { rq, .. }
-                        | Op::RayQueryConfirmIntersection(rq)
+                        | Op::RayQueryConfirmIntersection { rq, .. }
                         | Op::RayQueryGet { rq, .. } => {
                             let mapped = *rq_map.entry(*rq).or_insert_with(|| self.alloc_rq());
                             *rq = mapped;
@@ -2183,7 +2397,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
             Builtin::WorldRayOrigin => {
                 if let Some(e) = env {
                     if let Some(rq) = e.rq {
-                        return Ok(self.emit(out, ty, Op::RayQueryGet { rq, field: RayQueryField::WorldRayOrigin, committed: None }));
+                        return Ok(self.emit(out, ty, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::WorldRayOrigin, committed: None }));
                     }
                     return Ok(e.origin);
                 }
@@ -2192,7 +2406,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
             Builtin::WorldRayDirection => {
                 if let Some(e) = env {
                     if let Some(rq) = e.rq {
-                        return Ok(self.emit(out, ty, Op::RayQueryGet { rq, field: RayQueryField::WorldRayDirection, committed: None }));
+                        return Ok(self.emit(out, ty, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::WorldRayDirection, committed: None }));
                     }
                     return Ok(e.direction);
                 }
@@ -2201,7 +2415,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
             Builtin::ObjectRayOrigin => {
                 if let Some(e) = env {
                     if let Some(rq) = e.rq {
-                        return Ok(self.emit(out, ty, Op::RayQueryGet { rq, field: RayQueryField::ObjectRayOrigin, committed: None }));
+                        return Ok(self.emit(out, ty, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::ObjectRayOrigin, committed: None }));
                     }
                     return Ok(e.origin);
                 }
@@ -2210,7 +2424,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
             Builtin::ObjectRayDirection => {
                 if let Some(e) = env {
                     if let Some(rq) = e.rq {
-                        return Ok(self.emit(out, ty, Op::RayQueryGet { rq, field: RayQueryField::ObjectRayDirection, committed: None }));
+                        return Ok(self.emit(out, ty, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::ObjectRayDirection, committed: None }));
                     }
                     return Ok(e.direction);
                 }
@@ -2226,7 +2440,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
                 if let Some(e) = env {
                     if let Some(rq) = e.rq {
                         let t_bool = self.emit(out, Ty::BOOL, Op::Const(1));
-                        return Ok(self.emit(out, ty, Op::RayQueryGet { rq, field: RayQueryField::T, committed: Some(t_bool) }));
+                        return Ok(self.emit(out, ty, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::T, committed: Some(t_bool) }));
                     }
                     return Ok(e.t_max);
                 }
@@ -2235,28 +2449,28 @@ impl<'p, 'r> LinkState<'p, 'r> {
             Builtin::InstanceCustomIndex => {
                 if let Some(rq) = env.and_then(|e| e.rq) {
                     let c = self.emit(out, Ty::BOOL, Op::Const(1));
-                    return Ok(self.emit(out, ty, Op::RayQueryGet { rq, field: RayQueryField::InstanceCustomIndex, committed: Some(c) }));
+                    return Ok(self.emit(out, ty, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::InstanceCustomIndex, committed: Some(c) }));
                 }
                 Ok(self.emit(out, ty, Op::Const(0)))
             }
             Builtin::InstanceId => {
                 if let Some(rq) = env.and_then(|e| e.rq) {
                     let c = self.emit(out, Ty::BOOL, Op::Const(1));
-                    return Ok(self.emit(out, ty, Op::RayQueryGet { rq, field: RayQueryField::InstanceId, committed: Some(c) }));
+                    return Ok(self.emit(out, ty, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::InstanceId, committed: Some(c) }));
                 }
                 Ok(self.emit(out, ty, Op::Const(0)))
             }
             Builtin::RayGeometryIndex => {
                 if let Some(rq) = env.and_then(|e| e.rq) {
                     let c = self.emit(out, Ty::BOOL, Op::Const(1));
-                    return Ok(self.emit(out, ty, Op::RayQueryGet { rq, field: RayQueryField::GeometryIndex, committed: Some(c) }));
+                    return Ok(self.emit(out, ty, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::GeometryIndex, committed: Some(c) }));
                 }
                 Ok(self.emit(out, ty, Op::Const(0)))
             }
             Builtin::HitKind => {
                 if let Some(rq) = env.and_then(|e| e.rq) {
                     let c = self.emit(out, Ty::BOOL, Op::Const(1));
-                    let ff = self.emit(out, Ty::BOOL, Op::RayQueryGet { rq, field: RayQueryField::FrontFace, committed: Some(c) });
+                    let ff = self.emit(out, Ty::BOOL, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::FrontFace, committed: Some(c) });
                     let k_front = self.emit(out, Ty::I32, Op::Const(0xfe));
                     let k_back = self.emit(out, Ty::I32, Op::Const(0xff));
                     return Ok(self.emit(out, Ty::I32, Op::Select(ff, k_front, k_back)));
@@ -2288,6 +2502,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
             Ty::I32,
             Op::RayQueryGet {
                 rq,
+                rq_index: None,
                 field: RayQueryField::InstanceSbtOffset,
                 committed: Some(c_flag),
             },
@@ -2297,6 +2512,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
             Ty::I32,
             Op::RayQueryGet {
                 rq,
+                rq_index: None,
                 field: RayQueryField::GeometryIndex,
                 committed: Some(c_flag),
             },
@@ -2365,11 +2581,11 @@ impl<'p, 'r> LinkState<'p, 'r> {
         let ig_v = self.emit(out, Ty::I32, Op::Load(Space::Private(ig), z));
         let keep = self.emit(out, Ty::BOOL, Op::Cmp(CmpOp::IEq, ig_v, z));
         let mut c_then = vec![];
-        self.emit_void(&mut c_then, Op::RayQueryConfirmIntersection(rq));
+        self.emit_void(&mut c_then, Op::RayQueryConfirmIntersection { rq, rq_index: None });
         let tm_v = self.emit(&mut c_then, Ty::I32, Op::Load(Space::Private(tm), z));
         let do_term = self.emit(&mut c_then, Ty::BOOL, Op::Cmp(CmpOp::INe, tm_v, z));
         let mut t_then = vec![];
-        self.emit_void(&mut t_then, Op::RayQueryTerminate(rq));
+        self.emit_void(&mut t_then, Op::RayQueryTerminate { rq, rq_index: None });
         c_then.push(Node::If { cond: do_term, then: t_then, els: vec![], results: vec![] });
         out.push(Node::If { cond: keep, then: c_then, els: vec![], results: vec![] });
         Ok(())
@@ -2397,6 +2613,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
             out,
             Op::RayQueryInitialize {
                 rq,
+                rq_index: None,
                 accel,
                 ray_flags,
                 cull_mask,
@@ -2413,11 +2630,11 @@ impl<'p, 'r> LinkState<'p, 'r> {
             .iter()
             .any(|g| g.any_hit.is_some() || g.intersection.is_some());
         let mut loop_body = vec![];
-        let cont = self.emit(&mut loop_body, Ty::BOOL, Op::RayQueryProceed(rq));
+        let cont = self.emit(&mut loop_body, Ty::BOOL, Op::RayQueryProceed { rq, rq_index: None });
         let mut if_then = vec![];
         if has_any_or_int && !self.pipeline.hit_groups.is_empty() {
             let f_false = self.emit(&mut if_then, Ty::BOOL, Op::Const(0));
-            let ctype = self.emit(&mut if_then, Ty::I32, Op::RayQueryGet { rq, field: RayQueryField::IntersectionType, committed: Some(f_false) });
+            let ctype = self.emit(&mut if_then, Ty::I32, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::IntersectionType, committed: Some(f_false) });
             let zero = self.emit(&mut if_then, Ty::I32, Op::Const(0));
             let is_tri = self.emit(&mut if_then, Ty::BOOL, Op::Cmp(CmpOp::IEq, ctype, zero));
             let (cand_hit_id, cand_rec_off, cand_valid) =
@@ -2425,7 +2642,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
 
             // Triangle candidate: write barycentrics and dispatch AnyHit for the candidate's hit group.
             let mut tri_then = vec![];
-            let bary = self.emit(&mut tri_then, Ty::V(Scalar::F32, 2), Op::RayQueryGet { rq, field: RayQueryField::Barycentrics, committed: Some(f_false) });
+            let bary = self.emit(&mut tri_then, Ty::V(Scalar::F32, 2), Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::Barycentrics, committed: Some(f_false) });
             let z = self.emit(&mut tri_then, Ty::I32, Op::Const(0));
             self.emit_void(&mut tri_then, Op::Store(Space::Private(hit_attr_priv), z, bary));
             let mut tri_dispatch = vec![];
@@ -2448,7 +2665,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
                         cand_rec_off,
                     )?;
                 } else {
-                    self.emit_void(&mut tri_dispatch, Op::RayQueryConfirmIntersection(rq));
+                    self.emit_void(&mut tri_dispatch, Op::RayQueryConfirmIntersection { rq, rq_index: None });
                 }
             } else {
                 self.emit_switch(&mut tri_dispatch, cand_hit_id, hg_len, |me, idx, branch| {
@@ -2469,7 +2686,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
                             cand_rec_off,
                         )
                     } else {
-                        me.emit_void(branch, Op::RayQueryConfirmIntersection(rq));
+                        me.emit_void(branch, Op::RayQueryConfirmIntersection { rq, rq_index: None });
                         Ok(())
                     }
                 })?;
@@ -2531,7 +2748,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
                         cand_rec_off,
                     )?;
                 } else {
-                    me.emit_void(&mut rep_then, Op::RayQueryConfirmIntersection(rq));
+                    me.emit_void(&mut rep_then, Op::RayQueryConfirmIntersection { rq, rq_index: None });
                 }
                 branch.push(Node::If { cond: did_report, then: rep_then, els: vec![], results: vec![] });
                 Ok(())
@@ -2544,7 +2761,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
             aabb_els.push(Node::If { cond: cand_valid, then: aabb_dispatch, els: vec![], results: vec![] });
             if_then.push(Node::If { cond: is_tri, then: tri_then, els: aabb_els, results: vec![] });
         } else {
-            self.emit_void(&mut if_then, Op::RayQueryConfirmIntersection(rq));
+            self.emit_void(&mut if_then, Op::RayQueryConfirmIntersection { rq, rq_index: None });
         }
         let mut if_els = vec![];
         if_els.push(Node::Inst(Inst { result: None, op: Op::Break(vec![]) }));
@@ -2554,7 +2771,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
 
         // Committed hit vs Miss dispatch using SBT buffer lookup when configured.
         let c_true = self.emit(out, Ty::BOOL, Op::Const(1));
-        let comm_type = self.emit(out, Ty::I32, Op::RayQueryGet { rq, field: RayQueryField::IntersectionType, committed: Some(c_true) });
+        let comm_type = self.emit(out, Ty::I32, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::IntersectionType, committed: Some(c_true) });
         let zero = self.emit(out, Ty::I32, Op::Const(0));
         let is_miss = self.emit(out, Ty::BOOL, Op::Cmp(CmpOp::IEq, comm_type, zero));
 
@@ -2581,7 +2798,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
             let one = self.emit(&mut hit_els, Ty::I32, Op::Const(1));
             let is_tri_hit = self.emit(&mut hit_els, Ty::BOOL, Op::Cmp(CmpOp::IEq, comm_type, one));
             let mut bary_then = vec![];
-            let bary = self.emit(&mut bary_then, Ty::V(Scalar::F32, 2), Op::RayQueryGet { rq, field: RayQueryField::Barycentrics, committed: Some(c_true) });
+            let bary = self.emit(&mut bary_then, Ty::V(Scalar::F32, 2), Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::Barycentrics, committed: Some(c_true) });
             self.emit_void(&mut bary_then, Op::Store(Space::Private(hit_attr_priv), zero, bary));
             hit_els.push(Node::If { cond: is_tri_hit, then: bary_then, els: vec![], results: vec![] });
             let (hit_id, hit_rec_off, hit_valid) =
@@ -2841,6 +3058,7 @@ pub fn link_rt_uber_gir_with_bounds(
         buffers: desc.raygen.buffers.clone(),
         push_bytes: desc.raygen.push_bytes,
         descriptor_arrays: desc.raygen.descriptor_arrays.clone(),
+        ray_query_arrays: vec![],
         body: vec![],
     };
     if let Some(sbt_b) = desc.sbt.sbt_buffer {

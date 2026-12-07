@@ -232,6 +232,58 @@ fn translate_one(
         }
     }
 
+    // Materialize referenced module-scope StorageClass::Private OpVariables in
+    // the entry prelude so OpAccessChain/OpLoad/OpStore see a backing LocalAlloc.
+    {
+        let mut referenced_ids: std::collections::HashSet<Word> =
+            std::collections::HashSet::new();
+        for spv_block in &spv.blocks {
+            for inst in &spv_block.instructions {
+                for op in &inst.operands {
+                    if let Operand::IdRef(id) = op {
+                        referenced_ids.insert(*id);
+                    }
+                }
+            }
+        }
+        let mut private_vars: Vec<(Word, Word)> = iface
+            .variables
+            .iter()
+            .filter_map(|(&var_id, &(storage, pointee_id))| {
+                (storage == rspirv::spirv::StorageClass::Private
+                    && referenced_ids.contains(&var_id))
+                .then_some((var_id, pointee_id))
+            })
+            .collect();
+        private_vars.sort_unstable_by_key(|&(var_id, _)| var_id);
+        for (var_id, pointee_id) in private_vars {
+            // Keep scalar rayQueryEXT on the register-backed Val::RayQuery path.
+            if matches!(types.get(pointee_id), Ok(Type::RayQuery)) {
+                continue;
+            }
+            let pointee = types.get(pointee_id).cloned().unwrap_or(Type::Void);
+            let ptr_ty = Type::Pointer(
+                atrium_spv_ir::StorageClass::Private,
+                Box::new(pointee),
+            );
+            alloc_local_variable(
+                var_id,
+                ptr_ty,
+                rspirv::spirv::StorageClass::Private,
+                pointee_id,
+                iface.var_initializers.get(&var_id).copied(),
+                &mut scratch_bytes,
+                types,
+                constants,
+                &mut id_map,
+                &mut ptr_pointee,
+                &mut next_value_id,
+                &mut entry_prelude,
+                0,
+            )?;
+        }
+    }
+
     for (i, spv_block) in spv.blocks.iter().enumerate() {
         let label_id = spv_block.label.as_ref().and_then(|l| l.result_id)
             .ok_or_else(|| FrontendError::Malformed(
@@ -591,71 +643,22 @@ fn translate_inst(
                 _ => return Err(FrontendError::Malformed(
                     "OpVariable result type is not a pointer".to_string())),
             };
-            let bytes = local_type_size(types, constants, pointee_id)
-                .ok_or_else(|| FrontendError::Unsupported(format!(
-                    "OpVariable pointee type {pointee_id} is not sizeable                      for Function scratch",
-                )))?;
-            let offset = *scratch_bytes;
-            let next_scratch = scratch_bytes
-                .checked_add(bytes)
-                .and_then(|s| s.checked_add(15))
-                .map(|s| s & !15)
-                .ok_or_else(|| FrontendError::Unsupported(
-                    "function scratch size overflow".to_string(),
-                ))?;
-            if next_scratch > 4096 {
-                return Err(FrontendError::Unsupported(format!(
-                    "function scratch exceeds 4096 bytes ({next_scratch} requested)",
-                )));
-            }
-            *scratch_bytes = next_scratch;
-            let ty = types.get(ptr_ty_id)?.clone();
-            let value = id_map.get(&result_id).cloned().unwrap_or_else(|| {
-                let id = ValueId(*next_value_id);
-                *next_value_id += 1;
-                Value { id, ty: ty.clone() }
-            });
-            let value = Value { id: value.id, ty };
-            id_map.insert(result_id, value.clone());
-            ptr_pointee.insert(result_id, pointee_id);
-            insts.push(Inst {
-                op: Op::LocalAlloc { offset, bytes },
-                result: Some(value.clone()),
+            let ptr_ty = types.get(ptr_ty_id)?.clone();
+            alloc_local_variable(
+                result_id,
+                ptr_ty,
+                storage,
+                pointee_id,
+                init_id,
+                scratch_bytes,
+                types,
+                constants,
+                id_map,
+                ptr_pointee,
+                next_value_id,
+                insts,
                 source_spirv_offset,
-            });
-            if let Some(init_id) = init_id {
-                if let Some(stored) = constants.get(init_id) {
-                    if types.get(stored.type_id).is_err() {
-                        let mut leaf_stores = 0usize;
-                        store_aggregate_constant(
-                            &value,
-                            crate::types::translate_storage(storage)?,
-                            pointee_id,
-                            Some(init_id),
-                            0,
-                            0,
-                            &mut leaf_stores,
-                            types,
-                            constants,
-                            id_map,
-                            next_value_id,
-                            insts,
-                            source_spirv_offset,
-                        )?;
-                        return Ok(());
-                    }
-                }
-                let init_val = resolve_value(
-                    init_id, types, constants, id_map, next_value_id, insts,
-                    source_spirv_offset,
-                )?;
-                insts.push(Inst {
-                    op: Op::Store { ptr: value, value: init_val },
-                    result: None,
-                    source_spirv_offset,
-                });
-            }
-            Ok(())
+            )
         }
 
         SpvOp::Store => {
@@ -2308,13 +2311,13 @@ fn translate_inst(
             });
             Ok(())
         }
-        SpvOp::CopyObject => {
-            // OpCopyObject(src): produce a new SSA Result Id
-            // with the same value.  We alias at the SPIR-V id
-            // level unless an indexed image/sampler handle needs
+        SpvOp::CopyObject | SpvOp::CopyLogical => {
+            // OpCopyObject / OpCopyLogical(src): produce a new SSA Result Id
+            // with the same value (including struct_ssa / indexed pointer tracking).
+            // We alias at the SPIR-V id level unless an indexed image/sampler handle needs
             // NonUniform promotion.
             let result_id = spv_inst.result_id.ok_or_else(||
-                FrontendError::Malformed("CopyObject without result id".into()))?;
+                FrontendError::Malformed("CopyObject/CopyLogical without result id".into()))?;
             let src_id = expect_id(&spv_inst.operands, 0)?;
             let nu = iface.non_uniform_ids.contains(&result_id)
                 || iface.non_uniform_ids.contains(&src_id);
@@ -2427,31 +2430,37 @@ fn translate_inst(
                 })
                 .collect();
             if let Some(fields) = struct_ssa.get(&composite_id).cloned() {
-                let member_idx = *indices.first().ok_or_else(|| FrontendError::Malformed(
-                    "CompositeExtract on struct missing member index".into()
-                ))? as usize;
-                let member_val = fields.get(member_idx).cloned().ok_or_else(|| FrontendError::Malformed(format!(
-                    "CompositeExtract struct index {member_idx} out of range ({} fields)",
-                    fields.len(),
-                )))?;
-                match indices.len() {
-                    1 => {
+                let mut cur_fields = fields;
+                let mut idx_pos = 0usize;
+                while idx_pos < indices.len() {
+                    let member_idx = indices[idx_pos] as usize;
+                    let member_val = cur_fields.get(member_idx).cloned().ok_or_else(|| FrontendError::Malformed(format!(
+                        "CompositeExtract struct index {member_idx} out of range ({} fields)",
+                        cur_fields.len(),
+                    )))?;
+                    idx_pos += 1;
+                    if idx_pos == indices.len() {
                         id_map.insert(result_id, member_val);
                         return Ok(());
                     }
-                    2 => {
+                    if let Some(sub) = struct_ssa.get(&member_val.id.0).cloned() {
+                        cur_fields = sub;
+                        continue;
+                    }
+                    if idx_pos + 1 == indices.len() {
                         let ty = types.get(result_type_id)?.clone();
                         let result = alloc_or_get_result(result_id, ty, id_map, next_value_id);
                         insts.push(Inst {
-                            op: Op::VectorExtract { vector: member_val, index: indices[1] },
+                            op: Op::VectorExtract { vector: member_val, index: indices[idx_pos] },
                             result: Some(result),
                             source_spirv_offset,
                         });
                         return Ok(());
                     }
-                    n => return Err(FrontendError::Unsupported(format!(
-                        "CompositeExtract on struct with {n} indices unsupported"
-                    ))),
+                    return Err(FrontendError::Unsupported(format!(
+                        "CompositeExtract on struct with {} indices unsupported",
+                        indices.len(),
+                    )));
                 }
             }
             let ty = types.get(result_type_id)?.clone();
@@ -3199,8 +3208,66 @@ fn translate_inst(
             let result_type_id = spv_inst.result_type.ok_or_else(||
                 FrontendError::Malformed(
                     "Load without result type".to_string()))?;
-            let result_ty = types.get(result_type_id)?.clone();
             let ptr_id = expect_id(&spv_inst.operands, 0)?;
+
+            // Whole-struct Load: scalarize into SSA member values stored in `struct_ssa`.
+            let result_ty = match types.get(result_type_id) {
+                Ok(ty) => ty.clone(),
+                Err(orig_err) => {
+                    if types
+                        .get_raw(result_type_id)
+                        .is_ok_and(|raw| raw.class.opcode == SpvOp::TypeStruct)
+                    {
+                        if iface.builtin_vars.contains_key(&ptr_id) {
+                            return Err(FrontendError::Unsupported(
+                                "whole-struct Load on builtin block variable unsupported".into(),
+                            ));
+                        }
+                        if let Some(buf) = idx_state.indexed_buf_ptrs.get(&ptr_id).cloned() {
+                            let fields = load_indexed_struct_ssa(
+                                result_type_id,
+                                &buf,
+                                0,
+                                0,
+                                types,
+                                constants,
+                                iface,
+                                insts,
+                                struct_ssa,
+                                next_value_id,
+                                source_spirv_offset,
+                            )?;
+                            struct_ssa.insert(result_id, fields);
+                            return Ok(());
+                        }
+                        let ptr_value = match resolve_variable(
+                            ptr_id, types, iface, id_map, next_value_id,
+                        )? {
+                            Some(v) => v,
+                            None => id_map.get(&ptr_id).cloned().ok_or_else(|| {
+                                FrontendError::Malformed(format!(
+                                    "Load pointer id {ptr_id} not a variable or AccessChain result",
+                                ))
+                            })?,
+                        };
+                        let fields = load_struct_ssa(
+                            result_type_id,
+                            &ptr_value,
+                            0,
+                            types,
+                            constants,
+                            iface,
+                            insts,
+                            struct_ssa,
+                            next_value_id,
+                            source_spirv_offset,
+                        )?;
+                        struct_ssa.insert(result_id, fields);
+                        return Ok(());
+                    }
+                    return Err(orig_err);
+                }
+            };
 
             // Image / sampler / sampled-image / acceleration-structure load → handle.
             if matches!(&result_ty,
@@ -7428,6 +7495,88 @@ fn resolve_variable(
     Ok(Some(v))
 }
 
+/// Allocate 16-byte aligned local scratch (`Op::LocalAlloc`) and emit an optional initializer.
+#[allow(clippy::too_many_arguments)]
+fn alloc_local_variable(
+    var_id: Word,
+    ptr_ty: Type,
+    storage: rspirv::spirv::StorageClass,
+    pointee_id: Word,
+    init_id: Option<Word>,
+    scratch_bytes: &mut u32,
+    types: &TypeContext,
+    constants: &ConstantContext,
+    id_map: &mut HashMap<Word, Value>,
+    ptr_pointee: &mut HashMap<Word, Word>,
+    next_value_id: &mut u32,
+    insts: &mut Vec<Inst>,
+    source_spirv_offset: u32,
+) -> Result<(), FrontendError> {
+    let bytes = local_type_size(types, constants, pointee_id)
+        .ok_or_else(|| FrontendError::Unsupported(format!(
+            "OpVariable pointee type {pointee_id} is not sizeable for {storage:?} scratch",
+        )))?;
+    let offset = *scratch_bytes;
+    let next_scratch = scratch_bytes
+        .checked_add(bytes)
+        .and_then(|s| s.checked_add(15))
+        .map(|s| s & !15)
+        .ok_or_else(|| FrontendError::Unsupported(
+            "function scratch size overflow".to_string(),
+        ))?;
+    if next_scratch > 4096 {
+        return Err(FrontendError::Unsupported(format!(
+            "function scratch exceeds 4096 bytes ({next_scratch} requested)",
+        )));
+    }
+    *scratch_bytes = next_scratch;
+    let value = id_map.get(&var_id).cloned().unwrap_or_else(|| {
+        let id = ValueId(*next_value_id);
+        *next_value_id += 1;
+        Value { id, ty: ptr_ty.clone() }
+    });
+    let value = Value { id: value.id, ty: ptr_ty };
+    id_map.insert(var_id, value.clone());
+    ptr_pointee.insert(var_id, pointee_id);
+    insts.push(Inst {
+        op: Op::LocalAlloc { offset, bytes },
+        result: Some(value.clone()),
+        source_spirv_offset,
+    });
+    if let Some(init_id) = init_id {
+        if let Some(stored) = constants.get(init_id) {
+            if types.get(stored.type_id).is_err() {
+                let mut leaf_stores = 0usize;
+                return store_aggregate_constant(
+                    &value,
+                    crate::types::translate_storage(storage)?,
+                    pointee_id,
+                    Some(init_id),
+                    0,
+                    0,
+                    &mut leaf_stores,
+                    types,
+                    constants,
+                    id_map,
+                    next_value_id,
+                    insts,
+                    source_spirv_offset,
+                );
+            }
+        }
+        let init_val = resolve_value(
+            init_id, types, constants, id_map, next_value_id, insts,
+            source_spirv_offset,
+        )?;
+        insts.push(Inst {
+            op: Op::Store { ptr: value, value: init_val },
+            result: None,
+            source_spirv_offset,
+        });
+    }
+    Ok(())
+}
+
 /// Get the pre-allocated [`Value`] for `result_id` if one
 /// exists (set by the pre-pass), else allocate a fresh one
 /// and cache it. Used by every translator arm that emits
@@ -9098,7 +9247,7 @@ fn local_type_size_inner(
             Type::Vec2(e) => return Some(2 * crate::interface::elem_byte_size(*e)),
             Type::Vec3(e) => return Some(3 * crate::interface::elem_byte_size(*e)),
             Type::Vec4(e) => return Some(4 * crate::interface::elem_byte_size(*e)),
-            Type::RayQuery => return Some(128),
+            Type::RayQuery => return Some(16),
             _ => {}
         }
     }
@@ -9505,6 +9654,207 @@ fn compute_struct_member_layouts(
         })?;
     }
     Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_struct_ssa(
+    struct_type_id: Word,
+    ptr_value: &Value,
+    depth: u32,
+    types: &TypeContext,
+    constants: &ConstantContext,
+    iface: &InterfaceContext,
+    insts: &mut Vec<Inst>,
+    struct_ssa: &mut HashMap<Word, Vec<Value>>,
+    next_value_id: &mut u32,
+    source_spirv_offset: u32,
+) -> Result<Vec<Value>, FrontendError> {
+    if depth >= MAX_LOCAL_TYPE_DEPTH {
+        return Err(FrontendError::Unsupported(
+            "struct Load nesting depth exceeded".into(),
+        ));
+    }
+    let ptr_sc = match &ptr_value.ty {
+        Type::Pointer(sc, _) => *sc,
+        other => {
+            return Err(FrontendError::Malformed(format!(
+                "struct Load target is not a pointer: {other:?}"
+            )));
+        }
+    };
+    let member_offs = compute_struct_member_layouts(struct_type_id, types, constants, iface)?;
+    let mut fields = Vec::with_capacity(member_offs.len());
+    for (mid, member_off) in member_offs {
+        if let Ok(mty) = types.get(mid).cloned() {
+            if matches!(
+                mty,
+                Type::Pointer(..)
+                    | Type::Void
+                    | Type::Image(..)
+                    | Type::Sampler
+                    | Type::SampledImage(..)
+                    | Type::AccelerationStructure
+                    | Type::RayQuery
+            ) {
+                return Err(FrontendError::Unsupported(format!(
+                    "struct Load of member type {mty:?} unsupported"
+                )));
+            }
+            let field_ptr = if member_off == 0 {
+                ptr_value.clone()
+            } else {
+                let pid = ValueId(*next_value_id);
+                *next_value_id += 1;
+                let pv = Value {
+                    id: pid,
+                    ty: Type::Pointer(ptr_sc, Box::new(mty.clone())),
+                };
+                insts.push(Inst {
+                    op: Op::AccessChain {
+                        base: ptr_value.clone(),
+                        byte_offset: member_off,
+                    },
+                    result: Some(pv.clone()),
+                    source_spirv_offset,
+                });
+                pv
+            };
+            let vid = ValueId(*next_value_id);
+            *next_value_id += 1;
+            let val = Value { id: vid, ty: mty };
+            insts.push(Inst {
+                op: Op::Load(field_ptr),
+                result: Some(val.clone()),
+                source_spirv_offset,
+            });
+            fields.push(val);
+        } else if types
+            .get_raw(mid)
+            .is_ok_and(|raw| raw.class.opcode == SpvOp::TypeStruct)
+        {
+            let sub_ptr = if member_off == 0 {
+                ptr_value.clone()
+            } else {
+                let pid = ValueId(*next_value_id);
+                *next_value_id += 1;
+                let pv = Value {
+                    id: pid,
+                    ty: Type::Pointer(ptr_sc, Box::new(Type::Void)),
+                };
+                insts.push(Inst {
+                    op: Op::AccessChain {
+                        base: ptr_value.clone(),
+                        byte_offset: member_off,
+                    },
+                    result: Some(pv.clone()),
+                    source_spirv_offset,
+                });
+                pv
+            };
+            let sub_fields = load_struct_ssa(
+                mid,
+                &sub_ptr,
+                depth + 1,
+                types,
+                constants,
+                iface,
+                insts,
+                struct_ssa,
+                next_value_id,
+                source_spirv_offset,
+            )?;
+            let synth_id = *next_value_id;
+            *next_value_id += 1;
+            struct_ssa.insert(synth_id, sub_fields);
+            fields.push(Value { id: ValueId(synth_id), ty: Type::Void });
+        } else {
+            return Err(FrontendError::Unsupported(format!(
+                "struct Load of aggregate member type {mid} unsupported"
+            )));
+        }
+    }
+    Ok(fields)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_indexed_struct_ssa(
+    struct_type_id: Word,
+    buf: &IndexedBufPtr,
+    extra_off: u32,
+    depth: u32,
+    types: &TypeContext,
+    constants: &ConstantContext,
+    iface: &InterfaceContext,
+    insts: &mut Vec<Inst>,
+    struct_ssa: &mut HashMap<Word, Vec<Value>>,
+    next_value_id: &mut u32,
+    source_spirv_offset: u32,
+) -> Result<Vec<Value>, FrontendError> {
+    if depth >= MAX_LOCAL_TYPE_DEPTH {
+        return Err(FrontendError::Unsupported(
+            "indexed struct Load nesting depth exceeded".into(),
+        ));
+    }
+    let member_offs = compute_struct_member_layouts(struct_type_id, types, constants, iface)?;
+    let mut fields = Vec::with_capacity(member_offs.len());
+    for (mid, member_off) in member_offs {
+        let total_off = extra_off.checked_add(member_off).ok_or_else(|| {
+            FrontendError::Malformed("indexed struct Load offset overflow".into())
+        })?;
+        if let Ok(mty) = types.get(mid).cloned() {
+            let base_off = buf.const_offset.checked_add(total_off).ok_or_else(|| {
+                FrontendError::Malformed("indexed struct Load offset overflow".into())
+            })?;
+            let offset = materialize_indexed_offset(
+                base_off,
+                buf.dyn_byte_offset.as_ref(),
+                source_spirv_offset,
+                insts,
+                next_value_id,
+            );
+            let vid = ValueId(*next_value_id);
+            *next_value_id += 1;
+            let val = Value { id: vid, ty: mty };
+            insts.push(Inst {
+                op: Op::LoadIndexed {
+                    set: buf.set,
+                    binding: buf.binding,
+                    array_index: buf.array_index.clone(),
+                    non_uniform: buf.non_uniform,
+                    offset,
+                },
+                result: Some(val.clone()),
+                source_spirv_offset,
+            });
+            fields.push(val);
+        } else if types
+            .get_raw(mid)
+            .is_ok_and(|raw| raw.class.opcode == SpvOp::TypeStruct)
+        {
+            let sub_fields = load_indexed_struct_ssa(
+                mid,
+                buf,
+                total_off,
+                depth + 1,
+                types,
+                constants,
+                iface,
+                insts,
+                struct_ssa,
+                next_value_id,
+                source_spirv_offset,
+            )?;
+            let synth_id = *next_value_id;
+            *next_value_id += 1;
+            struct_ssa.insert(synth_id, sub_fields);
+            fields.push(Value { id: ValueId(synth_id), ty: Type::Void });
+        } else {
+            return Err(FrontendError::Unsupported(format!(
+                "indexed struct Load of aggregate member type {mid} unsupported"
+            )));
+        }
+    }
+    Ok(fields)
 }
 
 #[allow(clippy::too_many_arguments)]

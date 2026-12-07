@@ -132,6 +132,7 @@ fn fragment_fp16_export_pads_narrow_f32_and_rejects_int() {
             buffers: vec![],
             push_bytes: 0,
             descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
             body: vec![],
         };
         let half = f.new_value(Ty::F32);
@@ -180,6 +181,7 @@ fn fragment_fp16_export_pads_narrow_f32_and_rejects_int() {
         buffers: vec![],
         push_bytes: 0,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
     let one = fi.new_value(Ty::I32);
@@ -230,6 +232,7 @@ fn fragment_smooth_wave64_clean_prologue_epilogue() {
         buffers: vec![],
         push_bytes: 0,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
     let z = f.new_value(Ty::I32);
@@ -289,6 +292,7 @@ fn fragment_smooth_wave64_fma_mix_dpp_matches_radv_16_ops() {
         buffers: vec![],
         push_bytes: 0,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
     let z = f.new_value(Ty::I32);

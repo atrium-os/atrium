@@ -27,6 +27,7 @@ fn num_workgroups_reserves_three_user_sgprs_after_buffers_and_push() {
         buffers: vec![(0, 0), (0, 1)],
         push_bytes: 16,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
     let z = f.new_value(Ty::I32);
@@ -72,6 +73,7 @@ fn atomic_compare_exchange_global_and_lds_encode_and_decode() {
         buffers: vec![(0, 0)],
         push_bytes: 0,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
     let z = f.new_value(Ty::I32);
@@ -120,6 +122,7 @@ fn descriptor_table_abi_supports_ten_buffers() {
         buffers,
         push_bytes: 0,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
     let z = f.new_value(Ty::I32);

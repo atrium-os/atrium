@@ -189,6 +189,7 @@ fn rdna4_lds_zero_init_prelude_alignment_zero_trip_and_v0_preservation() {
             buffers: vec![(0, 0)],
             push_bytes: 0,
             descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
             body: vec![],
         };
         let mut r = vec![];
@@ -575,6 +576,7 @@ fn rdna4_int_dot_matches_gir_interp_bit_exact() {
             buffers: vec![(0, 0)],
             push_bytes: 0,
             descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
             body: vec![],
         };
         let mut r = vec![];

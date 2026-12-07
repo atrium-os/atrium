@@ -846,6 +846,32 @@ pub enum Op {
         /// Texel value (`vec4`).
         texel: ValueId,
     },
+    /// Atomic read-modify-write on a storage image texel (`R32_UINT` / `R32_SINT`).
+    ImageAtomic {
+        /// Atomic op.
+        op: AtomicOp,
+        /// Storage image `(set, binding)`.
+        image: (u32, u32),
+        /// Integer texel coordinate (`i32` / `ivec2` / `ivec3`).
+        coord: ValueId,
+        /// Operand value (`i32`).
+        val: ValueId,
+        /// Image dimensionality (`1D`, `2D`, `3D`, `2DArray`, `Cube`).
+        dim: ImageDim,
+    },
+    /// Atomic compare-exchange on a storage image texel (`R32_UINT` / `R32_SINT`).
+    ImageAtomicCompareExchange {
+        /// Storage image `(set, binding)`.
+        image: (u32, u32),
+        /// Integer texel coordinate (`i32` / `ivec2` / `ivec3`).
+        coord: ValueId,
+        /// Expected value (`i32`).
+        expected: ValueId,
+        /// Desired replacement value (`i32`).
+        desired: ValueId,
+        /// Image dimensionality (`1D`, `2D`, `3D`, `2DArray`, `Cube`).
+        dim: ImageDim,
+    },
     /// Query image dimensions (`(image, lod) -> vec2<i32>/vec3<i32>`).
     ImageQuerySize {
         /// Image binding `(set, binding)`.
@@ -853,10 +879,12 @@ pub enum Op {
         /// Optional mip level (`i32`).
         lod: Option<ValueId>,
     },
-    /// Initialize a ray query object (`rq` is the `Private` variable index).
+    /// Initialize a ray query object (`rq` is the `Private` variable / slot id).
     RayQueryInitialize {
         /// Ray query slot id.
         rq: u32,
+        /// Dynamic element index when addressing a `rayQueryEXT[]` array.
+        rq_index: Option<ValueId>,
         /// Acceleration structure binding `(set, binding)`.
         accel: (u32, u32),
         /// Ray flags (`i32`).
@@ -873,22 +901,41 @@ pub enum Op {
         t_max: ValueId,
     },
     /// Advance ray query traversal (`bool`).
-    RayQueryProceed(u32),
+    RayQueryProceed {
+        /// Ray query slot id.
+        rq: u32,
+        /// Dynamic element index when addressing a `rayQueryEXT[]` array.
+        rq_index: Option<ValueId>,
+    },
     /// Terminate ray query traversal.
-    RayQueryTerminate(u32),
+    RayQueryTerminate {
+        /// Ray query slot id.
+        rq: u32,
+        /// Dynamic element index when addressing a `rayQueryEXT[]` array.
+        rq_index: Option<ValueId>,
+    },
     /// Generate a procedural intersection candidate.
     RayQueryGenerateIntersection {
         /// Ray query slot id.
         rq: u32,
+        /// Dynamic element index when addressing a `rayQueryEXT[]` array.
+        rq_index: Option<ValueId>,
         /// Candidate hit distance (`f32`).
         hit_t: ValueId,
     },
     /// Confirm a candidate intersection as committed.
-    RayQueryConfirmIntersection(u32),
+    RayQueryConfirmIntersection {
+        /// Ray query slot id.
+        rq: u32,
+        /// Dynamic element index when addressing a `rayQueryEXT[]` array.
+        rq_index: Option<ValueId>,
+    },
     /// Read a field from a ray query object.
     RayQueryGet {
         /// Ray query slot id.
         rq: u32,
+        /// Dynamic element index when addressing a `rayQueryEXT[]` array.
+        rq_index: Option<ValueId>,
         /// Field to query.
         field: RayQueryField,
         /// Whether to query committed (`Some(true)`) or candidate (`Some(false)`), or `None`.
@@ -1099,14 +1146,19 @@ impl Op {
             | Op::Return
             | Op::Discard
             | Op::Demote
-            | Op::RayQueryProceed(_)
-            | Op::RayQueryTerminate(_)
-            | Op::RayQueryConfirmIntersection(_)
             | Op::IgnoreIntersection
             | Op::TerminateRay
             | Op::ArrayLength { .. } => vec![],
+            Op::RayQueryProceed { rq_index, .. }
+            | Op::RayQueryTerminate { rq_index, .. }
+            | Op::RayQueryConfirmIntersection { rq_index, .. } => rq_index.iter().copied().collect(),
             Op::ImageQuerySize { lod, .. } => lod.iter().copied().collect(),
-            Op::RayQueryGet { committed, .. } => committed.iter().copied().collect(),
+            Op::RayQueryGet { rq_index, committed, .. } => {
+                let mut v = Vec::new();
+                v.extend(rq_index);
+                v.extend(committed);
+                v
+            }
             Op::Un(_, a)
             | Op::Conv(_, a)
             | Op::Bitcast(a)
@@ -1114,8 +1166,12 @@ impl Op {
             | Op::Load(_, a)
             | Op::Deriv(_, a)
             | Op::ImageSample { coord: a, .. }
-            | Op::RayQueryGenerateIntersection { hit_t: a, .. }
             | Op::ExecuteCallable { sbt_index: a, .. } => vec![*a],
+            Op::RayQueryGenerateIntersection { rq_index, hit_t, .. } => {
+                let mut v = vec![*hit_t];
+                v.extend(rq_index);
+                v
+            }
             Op::ImageLoad { coord: a, lod, sample, .. } => {
                 let mut v = vec![*a];
                 v.extend(lod);
@@ -1129,7 +1185,9 @@ impl Op {
             | Op::ImageSampleBias { coord: a, bias: b, .. }
             | Op::ImageSampleLod { coord: a, lod: b, .. }
             | Op::ImageStore { coord: a, texel: b, .. }
+            | Op::ImageAtomic { coord: a, val: b, .. }
             | Op::ReportIntersection { hit_t: a, hit_kind: b } => vec![*a, *b],
+            Op::ImageAtomicCompareExchange { coord, expected, desired, .. } => vec![*coord, *expected, *desired],
             Op::ImageSampleDref { coord, dref, lod, .. } => {
                 let mut v = vec![*coord, *dref];
                 v.extend(lod);
@@ -1141,8 +1199,10 @@ impl Op {
                 v.extend(acc);
                 v
             }
-            Op::RayQueryInitialize { ray_flags, cull_mask, origin, t_min, direction, t_max, .. } => {
-                vec![*ray_flags, *cull_mask, *origin, *t_min, *direction, *t_max]
+            Op::RayQueryInitialize { rq_index, ray_flags, cull_mask, origin, t_min, direction, t_max, .. } => {
+                let mut v = vec![*ray_flags, *cull_mask, *origin, *t_min, *direction, *t_max];
+                v.extend(rq_index);
+                v
             }
             Op::TraceRay { ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max, .. } => {
                 vec![*ray_flags, *cull_mask, *sbt_offset, *sbt_stride, *miss_index, *origin, *t_min, *direction, *t_max]
@@ -1195,14 +1255,19 @@ impl Op {
             | Op::Return
             | Op::Discard
             | Op::Demote
-            | Op::RayQueryProceed(_)
-            | Op::RayQueryTerminate(_)
-            | Op::RayQueryConfirmIntersection(_)
             | Op::IgnoreIntersection
             | Op::TerminateRay
             | Op::ArrayLength { .. } => vec![],
+            Op::RayQueryProceed { rq_index, .. }
+            | Op::RayQueryTerminate { rq_index, .. }
+            | Op::RayQueryConfirmIntersection { rq_index, .. } => rq_index.iter_mut().collect(),
             Op::ImageQuerySize { lod, .. } => lod.iter_mut().collect(),
-            Op::RayQueryGet { committed, .. } => committed.iter_mut().collect(),
+            Op::RayQueryGet { rq_index, committed, .. } => {
+                let mut v = Vec::new();
+                v.extend(rq_index.iter_mut());
+                v.extend(committed.iter_mut());
+                v
+            }
             Op::Un(_, a)
             | Op::Conv(_, a)
             | Op::Bitcast(a)
@@ -1210,8 +1275,12 @@ impl Op {
             | Op::Load(_, a)
             | Op::Deriv(_, a)
             | Op::ImageSample { coord: a, .. }
-            | Op::RayQueryGenerateIntersection { hit_t: a, .. }
             | Op::ExecuteCallable { sbt_index: a, .. } => vec![a],
+            Op::RayQueryGenerateIntersection { rq_index, hit_t, .. } => {
+                let mut v = vec![hit_t];
+                v.extend(rq_index.iter_mut());
+                v
+            }
             Op::ImageLoad { coord: a, lod, sample, .. } => {
                 let mut v = vec![a];
                 v.extend(lod.iter_mut());
@@ -1225,7 +1294,9 @@ impl Op {
             | Op::ImageSampleBias { coord: a, bias: b, .. }
             | Op::ImageSampleLod { coord: a, lod: b, .. }
             | Op::ImageStore { coord: a, texel: b, .. }
+            | Op::ImageAtomic { coord: a, val: b, .. }
             | Op::ReportIntersection { hit_t: a, hit_kind: b } => vec![a, b],
+            Op::ImageAtomicCompareExchange { coord, expected, desired, .. } => vec![coord, expected, desired],
             Op::ImageSampleDref { coord, dref, lod, .. } => {
                 let mut v = vec![coord, dref];
                 v.extend(lod.iter_mut());
@@ -1237,8 +1308,10 @@ impl Op {
                 v.extend(acc.iter_mut());
                 v
             }
-            Op::RayQueryInitialize { ray_flags, cull_mask, origin, t_min, direction, t_max, .. } => {
-                vec![ray_flags, cull_mask, origin, t_min, direction, t_max]
+            Op::RayQueryInitialize { rq_index, ray_flags, cull_mask, origin, t_min, direction, t_max, .. } => {
+                let mut v = vec![ray_flags, cull_mask, origin, t_min, direction, t_max];
+                v.extend(rq_index.iter_mut());
+                v
             }
             Op::TraceRay { ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max, .. } => {
                 vec![ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max]
@@ -1376,6 +1449,8 @@ pub struct Function {
     pub push_bytes: u32,
     /// Descriptor array bindings declared by this function.
     pub descriptor_arrays: Vec<DescriptorArrayDecl>,
+    /// Dynamically-indexed ray query arrays `(rq_slot, element_count)`.
+    pub ray_query_arrays: Vec<(u32, u32)>,
     /// The body.
     pub body: Region,
 }
@@ -1438,6 +1513,8 @@ fn collect_region_bindings(
                 }
                 Op::ImageLoad { image, .. }
                 | Op::ImageStore { image, .. }
+                | Op::ImageAtomic { image, .. }
+                | Op::ImageAtomicCompareExchange { image, .. }
                 | Op::ImageQuerySize { image, .. } => {
                     images.push(*image);
                 }
@@ -1543,15 +1620,17 @@ impl Function {
                         Op::ImageSampleDref { image, sampler, coord, dref, lod, dim } => format!("image_sample_dref.{dim:?} {image:?} {sampler:?} {coord}, dref={dref} lod={lod:?}"),
                         Op::ImageLoad { image, coord, lod, sample, dim } => format!("image_load.{dim:?} {image:?} {coord} lod={lod:?} sample={sample:?}"),
                         Op::ImageStore { image, coord, texel } => format!("image_store {image:?} {coord}, {texel}"),
+                        Op::ImageAtomic { op, image, coord, val, dim } => format!("image_atomic.{op:?}.{dim:?} {image:?} {coord}, {val}"),
+                        Op::ImageAtomicCompareExchange { image, coord, expected, desired, dim } => format!("image_atomic.cmpxchg.{dim:?} {image:?} {coord}, {expected}, {desired}"),
                         Op::ImageQuerySize { image, lod } => format!("image_query_size {image:?} lod={lod:?}"),
-                        Op::RayQueryInitialize { rq, accel, origin, t_min, direction, t_max, .. } => {
-                            format!("rq_init rq{rq} {accel:?} {origin}..{t_min} {direction}..{t_max}")
+                        Op::RayQueryInitialize { rq, rq_index, accel, origin, t_min, direction, t_max, .. } => {
+                            format!("rq_init rq{rq}{rq_index:?} {accel:?} {origin}..{t_min} {direction}..{t_max}")
                         }
-                        Op::RayQueryProceed(rq) => format!("rq_proceed rq{rq}"),
-                        Op::RayQueryTerminate(rq) => format!("rq_terminate rq{rq}"),
-                        Op::RayQueryGenerateIntersection { rq, hit_t } => format!("rq_gen_isect rq{rq} {hit_t}"),
-                        Op::RayQueryConfirmIntersection(rq) => format!("rq_confirm rq{rq}"),
-                        Op::RayQueryGet { rq, field, committed } => format!("rq_get rq{rq} {field:?} {committed:?}"),
+                        Op::RayQueryProceed { rq, rq_index } => format!("rq_proceed rq{rq}{rq_index:?}"),
+                        Op::RayQueryTerminate { rq, rq_index } => format!("rq_terminate rq{rq}{rq_index:?}"),
+                        Op::RayQueryGenerateIntersection { rq, rq_index, hit_t } => format!("rq_gen_isect rq{rq}{rq_index:?} {hit_t}"),
+                        Op::RayQueryConfirmIntersection { rq, rq_index } => format!("rq_confirm rq{rq}{rq_index:?}"),
+                        Op::RayQueryGet { rq, rq_index, field, committed } => format!("rq_get rq{rq}{rq_index:?} {field:?} {committed:?}"),
                         Op::TraceRay { accel, origin, direction, payload, .. } => {
                             format!("trace_ray {accel:?} {origin} {direction} payload={payload}")
                         }

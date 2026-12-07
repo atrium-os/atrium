@@ -478,20 +478,32 @@ impl<'a> E<'a> {
                 self.a.emit(name, "ENC_VDS", &f);
                 self.ds.push_back(dregs);
             }
-            MI::Scratch { name, vdst, data, ioff } => {
+            MI::Scratch { name, vdst, vaddr, data, ioff } => {
                 let w: u16 = if name.ends_with("B128") { 4 } else if name.ends_with("B96") { 3 } else if name.ends_with("B64") { 2 } else { 1 };
                 let mut touch = vec![];
+                if let Some(x) = vaddr {
+                    touch.extend(self.regs(*x, 1));
+                }
                 if let Some(x) = data {
                     touch.extend(self.regs(*x, w));
                 }
                 let dregs = vdst.map(|x| self.regs(x, w)).unwrap_or_default();
                 touch.extend(dregs.iter().copied());
                 self.wait_for(&touch);
-                // ST mode (RDNA4 ISA guide §11.2): SVE = 0, SADDR = NULL.
+                // Dynamic scratch loads may alias earlier dynamic stores on the same
+                // lane at a distinct runtime address, so wait for pending stores first.
+                if vaddr.is_some() && vdst.is_some() && self.has_store {
+                    self.a.sopp("S_WAIT_STORECNT", 0);
+                    self.has_store = false;
+                }
+                let (sve, va) = match vaddr {
+                    Some(v) => (1u64, (self.code(*v) - 256) as u64),
+                    None => (0u64, 0u64),
+                };
                 let mut f: Vec<(&str, u64)> = vec![
                     ("SADDR", crate::asm::NULL as u64),
-                    ("SVE", 0),
-                    ("VADDR", 0),
+                    ("SVE", sve),
+                    ("VADDR", va),
                     ("IOFFSET", (*ioff as u32 & 0xff_ffff) as u64),
                 ];
                 if let Some(x) = vdst {
@@ -503,14 +515,20 @@ impl<'a> E<'a> {
                 self.a.emit(name, "ENC_VSCRATCH", &f);
                 if !dregs.is_empty() {
                     self.loads.push_back(dregs);
+                } else if vdst.is_none() {
+                    self.has_store = true;
                 }
             }
             MI::Barrier => {
-                // LDS and global/memory writes before the barrier are visible after it.
+                // LDS and global/image/memory writes before the barrier are visible after it.
                 self.drain_ds();
                 if self.has_store {
                     self.a.sopp("S_WAIT_STORECNT", 0);
                     self.has_store = false;
+                }
+                if !self.loads.is_empty() {
+                    self.a.sopp("S_WAIT_LOADCNT", 0);
+                    self.loads.clear();
                 }
                 self.a.emit("S_BARRIER_SIGNAL", "ENC_SOP1", &[("SSRC0", 193), ("SDST", 0)]); // -1: the workgroup barrier
                 self.a.sopp("S_BARRIER_WAIT", 0xffff);
@@ -622,7 +640,7 @@ impl<'a> E<'a> {
                     ("BANK_MASK", 0xf),
                 ]);
             }
-            MI::Image { name, vdst, vaddr, rsrc, data, dim, dmask, r128, addr_count } => {
+            MI::Image { name, vdst, vaddr, rsrc, data, dim, dmask, th, scope, r128, addr_count } => {
                 let dw = if *name == "IMAGE_BVH8_INTERSECT_RAY" {
                     10u16
                 } else {
@@ -648,6 +666,8 @@ impl<'a> E<'a> {
                     ("RSRC", rs as u64),
                     ("DIM", *dim as u64),
                     ("DMASK", *dmask as u64),
+                    ("TH", *th as u64),
+                    ("SCOPE", *scope as u64),
                     ("R128", u64::from(*r128)),
                 ];
                 let vaddr_names = ["VADDR0", "VADDR1", "VADDR2", "VADDR3", "VADDR4"];

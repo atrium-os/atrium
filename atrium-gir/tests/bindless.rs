@@ -272,6 +272,7 @@ fn verify_rejects_bad_indexed_descriptor_types_and_missing_decl() {
         buffers: vec![],
         push_bytes: 0,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
     let z = f.new_value(Ty::I32);

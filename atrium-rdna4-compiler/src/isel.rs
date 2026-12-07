@@ -100,6 +100,10 @@ pub(crate) struct Isel<'a> {
     pub lds_bytes: u32,
     pub(crate) ray_queries: HashMap<u32, crate::rt::RayQueryRegs>,
     pub(crate) rq_stack_base: HashMap<u32, u32>,
+    /// Per-lane VGPR scratch bytes reserved for `rayQueryEXT[]` arrays: `rq_slot -> (base_bytes, count)`.
+    pub(crate) rq_array_scratch: HashMap<u32, (u32, u32)>,
+    /// Extra per-lane scratch dwords reserved before regalloc spill slots.
+    pub(crate) extra_scratch_dwords: u32,
     /// Per-lane VGPR slots backing `Private`, `RayPayload`, `HitAttribute`, `CallableData`.
     priv_slots: HashMap<(u8, u32), Vec<VR>>,
     /// Single-use region-local `FMul` deferred to fuse into a following `FAdd`/`FSub`.
@@ -151,7 +155,9 @@ pub(crate) fn fragment_is_straight_line_pure(f: &Function) -> bool {
                 | Op::Select(..)
                 | Op::Atomic(..)
                 | Op::AtomicCompareExchange(..)
-                | Op::ImageStore { .. } => return false,
+                | Op::ImageStore { .. }
+                | Op::ImageAtomic { .. }
+                | Op::ImageAtomicCompareExchange { .. } => return false,
                 Op::Store(sp, ..) if !matches!(sp, Space::Private(_)) => return false,
                 _ => {}
             },
@@ -509,6 +515,8 @@ impl<'a> Isel<'a> {
             lds_bytes: f.workgroup_bytes,
             ray_queries: HashMap::new(),
             rq_stack_base: HashMap::new(),
+            rq_array_scratch: HashMap::new(),
+            extra_scratch_dwords: 0,
             priv_slots: HashMap::new(),
             fused_mul: HashMap::new(),
             smem_sgpr: HashMap::new(),
@@ -2473,6 +2481,8 @@ impl<'a> Isel<'a> {
                         data: None,
                         dim: hw_dim,
                         dmask: 0xf,
+                        th: 0,
+                        scope: 0,
                         r128: false,
                         addr_count,
                     });
@@ -2516,6 +2526,8 @@ impl<'a> Isel<'a> {
                         data: None,
                         dim: hw_dim,
                         dmask: 0xf,
+                        th: 0,
+                        scope: 0,
                         r128: false,
                         addr_count,
                     });
@@ -2536,9 +2548,109 @@ impl<'a> Isel<'a> {
                     data: Some(data),
                     dim,
                     dmask: 0xf,
+                    th: 0,
+                    scope: 2,
                     r128: false,
                     addr_count: n,
                 });
+                self.mask_fragment_side_effect_end(save);
+            }
+            Op::ImageAtomic { op, image, coord, val, dim } => {
+                let save = self.mask_fragment_side_effect_start();
+                let (needed_comps, hw_dim) = match dim {
+                    ImageDim::Dim1D => (1u8, 0u8),
+                    ImageDim::Dim2D => (2, 1),
+                    ImageDim::Dim3D => (3, 2),
+                    ImageDim::Dim2DArray | ImageDim::Cube => (3, 5),
+                    ImageDim::SubpassData | ImageDim::SubpassDataMs => {
+                        return unsup("SubpassData image atomics are not supported");
+                    }
+                };
+                let rsrc = self.image_rsrc(*image)?;
+                let mut coords = Vec::with_capacity(needed_comps as usize);
+                for c in 0..needed_comps {
+                    coords.push(self.src(*coord, c)?);
+                }
+                let vaddr = self.pack_vaddr(&coords);
+                let name = match op {
+                    AtomicOp::Add => "IMAGE_ATOMIC_ADD_UINT",
+                    AtomicOp::And => "IMAGE_ATOMIC_AND",
+                    AtomicOp::Or => "IMAGE_ATOMIC_OR",
+                    AtomicOp::Xor => "IMAGE_ATOMIC_XOR",
+                    AtomicOp::SMin => "IMAGE_ATOMIC_MIN_INT",
+                    AtomicOp::SMax => "IMAGE_ATOMIC_MAX_INT",
+                    AtomicOp::UMin => "IMAGE_ATOMIC_MIN_UINT",
+                    AtomicOp::UMax => "IMAGE_ATOMIC_MAX_UINT",
+                    AtomicOp::Exchange => "IMAGE_ATOMIC_SWAP",
+                };
+                let r = res.unwrap();
+                let used = self.uses.get(&r).copied().unwrap_or(0) > 0;
+                let val_op = self.src(*val, 0)?;
+                let (vdst, data_reg) = if used {
+                    let d = self.def_v(r);
+                    self.valu("V_MOV_B32", O::R(d, 0), vec![val_op], 0);
+                    (Some(O::R(d, 0)), O::R(d, 0))
+                } else {
+                    let t = O::R(self.vreg(Class::V, 1), 0);
+                    self.valu("V_MOV_B32", t, vec![val_op], 0);
+                    (None, t)
+                };
+                self.mi.push(MI::Image {
+                    name,
+                    vdst,
+                    vaddr,
+                    rsrc,
+                    data: Some(data_reg),
+                    dim: hw_dim,
+                    dmask: 0x1,
+                    th: used as u8,
+                    scope: 2,
+                    r128: false,
+                    addr_count: needed_comps,
+                });
+                self.mask_fragment_side_effect_end(save);
+            }
+            Op::ImageAtomicCompareExchange { image, coord, expected, desired, dim } => {
+                let save = self.mask_fragment_side_effect_start();
+                let (needed_comps, hw_dim) = match dim {
+                    ImageDim::Dim1D => (1u8, 0u8),
+                    ImageDim::Dim2D => (2, 1),
+                    ImageDim::Dim3D => (3, 2),
+                    ImageDim::Dim2DArray | ImageDim::Cube => (3, 5),
+                    ImageDim::SubpassData | ImageDim::SubpassDataMs => {
+                        return unsup("SubpassData image cmpxchg is not supported");
+                    }
+                };
+                let rsrc = self.image_rsrc(*image)?;
+                let mut coords = Vec::with_capacity(needed_comps as usize);
+                for c in 0..needed_comps {
+                    coords.push(self.src(*coord, c)?);
+                }
+                let vaddr = self.pack_vaddr(&coords);
+                let r = res.unwrap();
+                let used = self.uses.get(&r).copied().unwrap_or(0) > 0;
+                let pair = self.vreg(Class::V, 2);
+                let des_op = self.src(*desired, 0)?;
+                self.valu("V_MOV_B32", O::R(pair, 0), vec![des_op], 0);
+                let exp_op = self.src(*expected, 0)?;
+                self.valu("V_MOV_B32", O::R(pair, 1), vec![exp_op], 0);
+                self.mi.push(MI::Image {
+                    name: "IMAGE_ATOMIC_CMPSWAP",
+                    vdst: if used { Some(O::R(pair, 0)) } else { None },
+                    vaddr,
+                    rsrc,
+                    data: Some(O::R(pair, 0)),
+                    dim: hw_dim,
+                    dmask: 0x3,
+                    th: used as u8,
+                    scope: 2,
+                    r128: false,
+                    addr_count: needed_comps,
+                });
+                if used {
+                    let dst = O::R(self.def_v(r), 0);
+                    self.valu("V_MOV_B32", dst, vec![O::R(pair, 0)], 0);
+                }
                 self.mask_fragment_side_effect_end(save);
             }
             Op::ImageQuerySize { image, lod } => {
@@ -2552,6 +2664,7 @@ impl<'a> Isel<'a> {
             }
             Op::RayQueryInitialize {
                 rq,
+                rq_index,
                 accel,
                 ray_flags,
                 cull_mask,
@@ -2559,13 +2672,59 @@ impl<'a> Isel<'a> {
                 t_min,
                 direction,
                 t_max,
-            } => self.ray_query_init(*rq, *accel, *ray_flags, *cull_mask, *origin, *t_min, *direction, *t_max)?,
-            Op::RayQueryProceed(rq) => self.ray_query_proceed(*rq, res.unwrap())?,
-            Op::RayQueryTerminate(rq) => self.ray_query_terminate(*rq)?,
-            Op::RayQueryGenerateIntersection { rq, hit_t } => self.ray_query_generate_intersection(*rq, *hit_t)?,
-            Op::RayQueryConfirmIntersection(rq) => self.ray_query_confirm_intersection(*rq)?,
-            Op::RayQueryGet { rq, field, committed } => {
-                self.ray_query_get(*rq, *field, *committed, res.unwrap())?
+            } => {
+                let v_base = rq_index.map(|idx| self.rq_array_elem_addr(*rq, idx)).transpose()?;
+                self.ray_query_init(*rq, *accel, *ray_flags, *cull_mask, *origin, *t_min, *direction, *t_max)?;
+                if let Some(vb) = v_base {
+                    self.scratch_store_rq_state(*rq, vb, false)?;
+                }
+            }
+            Op::RayQueryProceed { rq, rq_index } => {
+                let v_base = rq_index.map(|idx| self.rq_array_elem_addr(*rq, idx)).transpose()?;
+                if let Some(vb) = v_base {
+                    self.scratch_load_rq_state(*rq, vb, true)?;
+                }
+                self.ray_query_proceed(*rq, res.unwrap())?;
+                if let Some(vb) = v_base {
+                    self.scratch_store_rq_state(*rq, vb, true)?;
+                }
+            }
+            Op::RayQueryTerminate { rq, rq_index } => {
+                let v_base = rq_index.map(|idx| self.rq_array_elem_addr(*rq, idx)).transpose()?;
+                if let Some(vb) = v_base {
+                    self.scratch_load_rq_state(*rq, vb, true)?;
+                }
+                self.ray_query_terminate(*rq)?;
+                if let Some(vb) = v_base {
+                    self.scratch_store_rq_state(*rq, vb, true)?;
+                }
+            }
+            Op::RayQueryGenerateIntersection { rq, rq_index, hit_t } => {
+                let v_base = rq_index.map(|idx| self.rq_array_elem_addr(*rq, idx)).transpose()?;
+                if let Some(vb) = v_base {
+                    self.scratch_load_rq_state(*rq, vb, true)?;
+                }
+                self.ray_query_generate_intersection(*rq, *hit_t)?;
+                if let Some(vb) = v_base {
+                    self.scratch_store_rq_state(*rq, vb, true)?;
+                }
+            }
+            Op::RayQueryConfirmIntersection { rq, rq_index } => {
+                let v_base = rq_index.map(|idx| self.rq_array_elem_addr(*rq, idx)).transpose()?;
+                if let Some(vb) = v_base {
+                    self.scratch_load_rq_state(*rq, vb, true)?;
+                }
+                self.ray_query_confirm_intersection(*rq)?;
+                if let Some(vb) = v_base {
+                    self.scratch_store_rq_state(*rq, vb, true)?;
+                }
+            }
+            Op::RayQueryGet { rq, rq_index, field, committed } => {
+                let v_base = rq_index.map(|idx| self.rq_array_elem_addr(*rq, idx)).transpose()?;
+                if let Some(vb) = v_base {
+                    self.scratch_load_rq_state(*rq, vb, false)?;
+                }
+                self.ray_query_get(*rq, *field, *committed, res.unwrap())?;
             }
             Op::TraceRay { .. } | Op::ExecuteCallable { .. } => {
                 return unsup("TraceRay/ExecuteCallable require compile_rt_uber_kernel")
@@ -3463,6 +3622,8 @@ impl<'a> Isel<'a> {
                     data: None,
                     dim,
                     dmask: 0xf,
+                    th: 0,
+                    scope: 0,
                     r128: false,
                     addr_count,
                 });
@@ -3509,6 +3670,8 @@ impl<'a> Isel<'a> {
                     data: Some(data),
                     dim,
                     dmask: 0xf,
+                    th: 0,
+                    scope: 2,
                     r128: false,
                     addr_count: n,
                 });
@@ -6066,6 +6229,7 @@ mod tests {
             buffers: vec![],
             push_bytes: 0,
             descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
             body: vec![],
         };
         let c = f.new_value(Ty::F32);
@@ -6099,6 +6263,7 @@ mod tests {
                 buffers: vec![(0, 0)],
                 push_bytes: 0,
                 descriptor_arrays: vec![],
+                ray_query_arrays: vec![],
                 body: vec![],
             };
             let z = f.new_value(Ty::I32);
@@ -6137,6 +6302,7 @@ mod tests {
             buffers: vec![],
             push_bytes: 0,
             descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
             body: vec![Node::Inst(Inst { result: None, op: Op::Return })],
         };
         let u = atrium_gir::passes::uniformity::analyse(&f);
@@ -6160,6 +6326,7 @@ mod tests {
             buffers: vec![(0, 0), (0, 1)],
             push_bytes: 0,
             descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
             body: vec![],
         };
         let lid = f.new_value(Ty::I32);
@@ -6246,6 +6413,7 @@ mod tests {
             buffers: vec![],
             push_bytes: 0,
             descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
             body: vec![],
         };
         let z = f.new_value(Ty::I32);

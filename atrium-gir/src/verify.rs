@@ -169,9 +169,9 @@ impl<'a> V<'a> {
                 | Op::ImageStore { .. }
                 | Op::ImageStoreIndexed { .. }
                 | Op::RayQueryInitialize { .. }
-                | Op::RayQueryTerminate(_)
+                | Op::RayQueryTerminate { .. }
                 | Op::RayQueryGenerateIntersection { .. }
-                | Op::RayQueryConfirmIntersection(_)
+                | Op::RayQueryConfirmIntersection { .. }
                 | Op::TraceRay { .. }
                 | Op::IgnoreIntersection
                 | Op::TerminateRay
@@ -338,19 +338,58 @@ impl<'a> V<'a> {
                     && matches!(res, Some(Ty::V(_, 4)))
             }
             Op::ImageStore { coord, texel, .. } => ty(*coord).scalar() == Scalar::I32 && matches!(ty(*texel), Ty::V(_, 4)),
+            Op::ImageAtomic { coord, val, dim, .. } => {
+                !dim.is_subpass()
+                    && ty(*coord).scalar() == Scalar::I32
+                    && ty(*val) == Ty::I32
+                    && res == Some(Ty::I32)
+            }
+            Op::ImageAtomicCompareExchange { coord, expected, desired, dim, .. } => {
+                !dim.is_subpass()
+                    && ty(*coord).scalar() == Scalar::I32
+                    && ty(*expected) == Ty::I32
+                    && ty(*desired) == Ty::I32
+                    && res == Some(Ty::I32)
+            }
             Op::ImageQuerySize { lod, .. } => lod.map_or(true, |l| ty(l) == Ty::I32) && matches!(res, Some(Ty::V(Scalar::I32, _)) | Some(Ty::I32)),
-            Op::RayQueryInitialize { ray_flags, cull_mask, origin, t_min, direction, t_max, .. } => {
-                ty(*ray_flags) == Ty::I32
+            Op::RayQueryInitialize { rq, rq_index, ray_flags, cull_mask, origin, t_min, direction, t_max, .. } => {
+                let idx_ok = match rq_index {
+                    Some(idx) => ty(*idx) == Ty::I32 && self.f.ray_query_arrays.iter().any(|(q, _)| q == rq),
+                    None => true,
+                };
+                idx_ok
+                    && ty(*ray_flags) == Ty::I32
                     && ty(*cull_mask) == Ty::I32
                     && ty(*origin) == Ty::V(Scalar::F32, 3)
                     && ty(*t_min) == Ty::F32
                     && ty(*direction) == Ty::V(Scalar::F32, 3)
                     && ty(*t_max) == Ty::F32
             }
-            Op::RayQueryProceed(_) => res == Some(Ty::BOOL),
-            Op::RayQueryTerminate(_) | Op::RayQueryConfirmIntersection(_) => true,
-            Op::RayQueryGenerateIntersection { hit_t, .. } => ty(*hit_t) == Ty::F32,
-            Op::RayQueryGet { field, committed, .. } => {
+            Op::RayQueryProceed { rq, rq_index } => {
+                let idx_ok = match rq_index {
+                    Some(idx) => ty(*idx) == Ty::I32 && self.f.ray_query_arrays.iter().any(|(q, _)| q == rq),
+                    None => true,
+                };
+                idx_ok && res == Some(Ty::BOOL)
+            }
+            Op::RayQueryTerminate { rq, rq_index } | Op::RayQueryConfirmIntersection { rq, rq_index } => {
+                match rq_index {
+                    Some(idx) => ty(*idx) == Ty::I32 && self.f.ray_query_arrays.iter().any(|(q, _)| q == rq),
+                    None => true,
+                }
+            }
+            Op::RayQueryGenerateIntersection { rq, rq_index, hit_t } => {
+                let idx_ok = match rq_index {
+                    Some(idx) => ty(*idx) == Ty::I32 && self.f.ray_query_arrays.iter().any(|(q, _)| q == rq),
+                    None => true,
+                };
+                idx_ok && ty(*hit_t) == Ty::F32
+            }
+            Op::RayQueryGet { rq, rq_index, field, committed } => {
+                let idx_ok = match rq_index {
+                    Some(idx) => ty(*idx) == Ty::I32 && self.f.ray_query_arrays.iter().any(|(q, _)| q == rq),
+                    None => true,
+                };
                 let c_ok = committed.map_or(true, |c| ty(c) == Ty::BOOL);
                 let r_ok = match field {
                     RayQueryField::IntersectionType
@@ -368,7 +407,7 @@ impl<'a> V<'a> {
                     | RayQueryField::ObjectRayOrigin
                     | RayQueryField::ObjectRayDirection => res == Some(Ty::V(Scalar::F32, 3)),
                 };
-                c_ok && r_ok
+                idx_ok && c_ok && r_ok
             }
             Op::TraceRay { ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max, .. } => {
                 ty(*ray_flags) == Ty::I32
@@ -510,6 +549,15 @@ fn ends_with_terminator(r: &Region) -> bool {
 /// Check `f`: single definition, uses only where defined (structured
 /// dominance), terminators in place, and op types.
 pub fn verify(f: &Function) -> Result<(), VerifyError> {
+    let mut seen_rq = HashSet::new();
+    for &(rq, count) in &f.ray_query_arrays {
+        if count == 0 || count > 256 {
+            return err(format!("ray_query_arrays slot {rq} count {count} out of 1..=256"));
+        }
+        if !seen_rq.insert(rq) {
+            return err(format!("duplicate ray_query_arrays slot {rq}"));
+        }
+    }
     let mut v = V { f, defined: HashSet::new(), scopes: vec![], loops: vec![] };
     v.region(&f.body, Ctx::Plain)
 }

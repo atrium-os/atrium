@@ -591,6 +591,7 @@ pub(crate) fn build_fast_clear_gir() -> (atrium_gir::Function, atrium_gir::Funct
         buffers: vec![],
         push_bytes: 0,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
     let vid = vs.new_value(Ty::I32);
@@ -642,6 +643,7 @@ pub(crate) fn build_fast_clear_gir() -> (atrium_gir::Function, atrium_gir::Funct
         buffers: vec![],
         push_bytes: 16,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
     let z = ps.new_value(Ty::I32);
@@ -8804,6 +8806,7 @@ mod tests {
             push_bytes: 16,
             workgroup_bytes: 0,
             descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
             body: atrium_gir::Region::default(),
         };
         let mut abi = Abi::for_function(&f);
@@ -8960,6 +8963,7 @@ mod tests {
             push_bytes: 16,
             workgroup_bytes: 0,
             descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
             body: atrium_gir::Region::default(),
         };
         let mut abi = Abi::for_function(&f);
@@ -9587,6 +9591,7 @@ mod tests {
             push_bytes: 0,
             workgroup_bytes: 0,
             descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
             body: atrium_gir::Region::default(),
         };
         let dummy_fs = atrium_gir::Function {
@@ -9797,6 +9802,7 @@ mod tests {
             push_bytes: 0,
             workgroup_bytes: 0,
             descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
             body: atrium_gir::Region::default(),
         };
         let mut abi = Abi::for_function(&fs_func);
@@ -10348,6 +10354,7 @@ mod tests {
                     max_count: None,
                 },
             ],
+            ray_query_arrays: vec![],
             body: atrium_gir::Region::default(),
         };
         let abi = Abi::for_function(&f);
@@ -10413,6 +10420,7 @@ mod tests {
             push_bytes: 0,
             workgroup_bytes: 0,
             descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
             body: atrium_gir::Region::default(),
         };
         let mut vs_abi = Abi::for_function(&vs_func);
@@ -10575,6 +10583,7 @@ mod tests {
                 kind: DescriptorArrayKind::Buffer,
                 max_count: Some(4),
             }],
+            ray_query_arrays: vec![],
             body: atrium_gir::Region::default(),
         };
         let abi = Abi::for_function(&f);
@@ -11117,6 +11126,7 @@ mod tests {
             push_bytes: 0,
             workgroup_bytes: 0,
             descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
             body: atrium_gir::Region::default(),
         };
         let mut s4 = Tier2PipelineStateBlob::default();
@@ -11523,6 +11533,7 @@ mod tests {
             push_bytes: 0,
             workgroup_bytes: 0,
             descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
             body: atrium_gir::Region::default(),
         };
         let mut vs_abi = Abi::for_function(&vs_func);

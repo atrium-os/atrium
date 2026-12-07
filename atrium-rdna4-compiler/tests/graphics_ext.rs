@@ -38,6 +38,7 @@ fn sixteen_varyings_flat_smooth_noperspective() {
         buffers: vec![],
         push_bytes: 0,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
     let z = vs.new_value(Ty::I32);
@@ -103,6 +104,7 @@ fn sixteen_varyings_flat_smooth_noperspective() {
         buffers: vec![],
         push_bytes: 0,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
     let pz = ps.new_value(Ty::I32);
@@ -162,6 +164,7 @@ fn mrt0_to_mrt3_fragdepth_fragcoord_frontfacing() {
         buffers: vec![],
         push_bytes: 0,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
     let fc = ps.new_value(Ty::V(Scalar::F32, 4));
@@ -222,6 +225,7 @@ fn quad_derivatives_kill_demote_and_descriptor_table_in_vs_ps() {
         buffers: buffers.clone(),
         push_bytes: 16,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
     let z = ps.new_value(Ty::I32);
@@ -291,6 +295,7 @@ fn quad_derivatives_kill_demote_and_descriptor_table_in_vs_ps() {
         buffers,
         push_bytes: 16,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
     let vz = vs.new_value(Ty::I32);

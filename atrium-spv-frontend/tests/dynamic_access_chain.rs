@@ -173,3 +173,124 @@ fn frontend_supports_constant_composite_array_stored_to_function_var_and_indexed
         "expected dynamic indexing into vec2[6] with stride 8"
     );
 }
+
+#[test]
+fn frontend_loads_whole_struct_and_dynamically_indexes_ray_query_array() {
+    use rspirv::binary::Assemble;
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel,
+        FunctionControl, MemoryModel, StorageClass,
+    };
+
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 5);
+    b.extension("SPV_KHR_ray_query");
+    b.capability(Capability::Shader);
+    b.capability(Capability::RayQueryKHR);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let u32_t = b.type_int(32, 0);
+    let i32_t = b.type_int(32, 1);
+    let f32_t = b.type_float(32, None);
+    let bool_t = b.type_bool();
+    let uvec3 = b.type_vector(u32_t, 3);
+    let fvec3 = b.type_vector(f32_t, 3);
+    let rq_t = b.type_ray_query_khr();
+    let as_t = b.type_acceleration_structure_khr();
+    let fn_t = b.type_function(void, []);
+
+    // struct InputData { uint goodQueryIndex; uint proceedQueryIndex; };
+    let input_data_t = b.type_struct(vec![u32_t, u32_t]);
+    b.member_decorate(input_data_t, 0, Decoration::Offset, [rspirv::dr::Operand::LiteralBit32(0)]);
+    b.member_decorate(input_data_t, 1, Decoration::Offset, [rspirv::dr::Operand::LiteralBit32(4)]);
+    let rt_input_arr = b.type_runtime_array(input_data_t);
+    b.decorate(rt_input_arr, Decoration::ArrayStride, [rspirv::dr::Operand::LiteralBit32(8)]);
+    let in_block_t = b.type_struct(vec![rt_input_arr]);
+    b.decorate(in_block_t, Decoration::Block, []);
+    b.member_decorate(in_block_t, 0, Decoration::Offset, [rspirv::dr::Operand::LiteralBit32(0)]);
+
+    let rt_out_arr = b.type_runtime_array(u32_t);
+    b.decorate(rt_out_arr, Decoration::ArrayStride, [rspirv::dr::Operand::LiteralBit32(4)]);
+    let out_block_t = b.type_struct(vec![rt_out_arr]);
+    b.decorate(out_block_t, Decoration::Block, []);
+    b.member_decorate(out_block_t, 0, Decoration::Offset, [rspirv::dr::Operand::LiteralBit32(0)]);
+
+    let ptr_ssbo_in_block = b.type_pointer(None, StorageClass::StorageBuffer, in_block_t);
+    let ptr_ssbo_input_data = b.type_pointer(None, StorageClass::StorageBuffer, input_data_t);
+    let input_data_logical_t = b.type_struct(vec![u32_t, u32_t]);
+    let ptr_fn_input_data = b.type_pointer(None, StorageClass::Function, input_data_logical_t);
+    let ptr_fn_u32 = b.type_pointer(None, StorageClass::Function, u32_t);
+    let ptr_ssbo_out_block = b.type_pointer(None, StorageClass::StorageBuffer, out_block_t);
+    let ptr_ssbo_u32 = b.type_pointer(None, StorageClass::StorageBuffer, u32_t);
+    let ptr_as = b.type_pointer(None, StorageClass::UniformConstant, as_t);
+    let ptr_in_uvec3 = b.type_pointer(None, StorageClass::Input, uvec3);
+
+    let c48 = b.constant_bit32(u32_t, 48);
+    let rq_arr_t = b.type_array(rq_t, c48);
+    let ptr_fn_rq_arr = b.type_pointer(None, StorageClass::Function, rq_arr_t);
+    let ptr_fn_rq = b.type_pointer(None, StorageClass::Function, rq_t);
+
+    let as_var = b.variable(ptr_as, None, StorageClass::UniformConstant, None);
+    b.decorate(as_var, Decoration::DescriptorSet, [rspirv::dr::Operand::LiteralBit32(0)]);
+    b.decorate(as_var, Decoration::Binding, [rspirv::dr::Operand::LiteralBit32(0)]);
+    let in_var = b.variable(ptr_ssbo_in_block, None, StorageClass::StorageBuffer, None);
+    b.decorate(in_var, Decoration::DescriptorSet, [rspirv::dr::Operand::LiteralBit32(0)]);
+    b.decorate(in_var, Decoration::Binding, [rspirv::dr::Operand::LiteralBit32(1)]);
+    let out_var = b.variable(ptr_ssbo_out_block, None, StorageClass::StorageBuffer, None);
+    b.decorate(out_var, Decoration::DescriptorSet, [rspirv::dr::Operand::LiteralBit32(0)]);
+    b.decorate(out_var, Decoration::Binding, [rspirv::dr::Operand::LiteralBit32(2)]);
+    let lid_var = b.variable(ptr_in_uvec3, None, StorageClass::Input, None);
+    b.decorate(lid_var, Decoration::BuiltIn, [rspirv::dr::Operand::BuiltIn(BuiltIn::LocalInvocationId)]);
+
+    let c0_u = b.constant_bit32(u32_t, 0);
+    let c0_i = b.constant_bit32(i32_t, 0);
+    let c255 = b.constant_bit32(u32_t, 255);
+    let cf0 = b.constant_bit32(f32_t, 0.0f32.to_bits());
+    let cf10 = b.constant_bit32(f32_t, 10.0f32.to_bits());
+    let cfn1 = b.constant_bit32(f32_t, (-1.0f32).to_bits());
+    let orig = b.constant_composite(fvec3, [cf0, cf0, cf0]);
+    let dir = b.constant_composite(fvec3, [cf0, cf0, cfn1]);
+
+    let main = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let rq_arr = b.variable(ptr_fn_rq_arr, None, StorageClass::Function, None);
+    let input_local = b.variable(ptr_fn_input_data, None, StorageClass::Function, None);
+    let lid = b.load(uvec3, None, lid_var, None, []).unwrap();
+    let lx = b.composite_extract(u32_t, None, lid, [0]).unwrap();
+    let in_elem_ptr = b.access_chain(ptr_ssbo_input_data, None, in_var, [c0_i, lx]).unwrap();
+    let in_val = b.load(input_data_t, None, in_elem_ptr, None, []).unwrap();
+    let in_logical = b.copy_logical(input_data_logical_t, None, in_val).unwrap();
+    b.store(input_local, in_logical, None, []).unwrap();
+    let p_good = b.access_chain(ptr_fn_u32, None, input_local, [c0_i]).unwrap();
+    let good_idx = b.load(u32_t, None, p_good, None, []).unwrap();
+    let c1_i = b.constant_bit32(i32_t, 1);
+    let p_proc = b.access_chain(ptr_fn_u32, None, input_local, [c1_i]).unwrap();
+    let proc_idx = b.load(u32_t, None, p_proc, None, []).unwrap();
+    let as_val = b.load(as_t, None, as_var, None, []).unwrap();
+    let rq_good_ptr = b.access_chain(ptr_fn_rq, None, rq_arr, [good_idx]).unwrap();
+    b.ray_query_initialize_khr(rq_good_ptr, as_val, c0_u, c255, orig, cf0, dir, cf10).unwrap();
+    let rq_proc_ptr = b.access_chain(ptr_fn_rq, None, rq_arr, [proc_idx]).unwrap();
+    let proceeded = b.ray_query_proceed_khr(bool_t, None, rq_proc_ptr).unwrap();
+    let out_ptr = b.access_chain(ptr_ssbo_u32, None, out_var, [c0_i, lx]).unwrap();
+    let proceeded_u = b.select(u32_t, None, proceeded, c255, c0_u).unwrap();
+    b.store(out_ptr, proceeded_u, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute, main, "main", [as_var, in_var, out_var, lid_var]);
+    b.execution_mode(main, ExecutionMode::LocalSize, [48, 1, 1]);
+
+    let words: Vec<u32> = b.module().assemble();
+    let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let module = translate(&bytes).expect("whole-struct OpLoad + rayQueryEXT[48] must translate");
+    let func = &module.functions[0];
+    let entry = func.blocks.get(&func.entry_block).expect("entry block");
+    assert!(
+        entry.insts.iter().any(|i| matches!(i.op, Op::LocalAlloc { bytes: 768, .. })),
+        "expected rayQueryEXT[48] LocalAlloc of 48 * 16 = 768 bytes"
+    );
+    assert!(
+        entry.insts.iter().any(|i| matches!(i.op, Op::PtrOffsetDynamic { stride: 16, .. })),
+        "expected dynamic AccessChain into rayQueryEXT[48] with stride 16"
+    );
+}

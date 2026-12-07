@@ -153,6 +153,8 @@ pub struct InterfaceContext {
     pub non_uniform_ids: HashSet<Word>,
     /// SPIR-V descriptor-array `OpVariable` IDs -> descriptor array metadata.
     pub descriptor_array_vars: HashMap<Word, DescriptorArrayInfo>,
+    /// SPIR-V `OpVariable` IDs with an optional initializer constant ID.
+    pub var_initializers: HashMap<Word, Word>,
 }
 
 /// Metadata for a descriptor-array `OpVariable` discovered during interface scanning.
@@ -340,6 +342,9 @@ impl InterfaceContext {
                 ))),
             };
             ctx.variables.insert(var_id, (storage, pointee_id));
+            if let Some(Operand::IdRef(init_id)) = inst.operands.get(1) {
+                ctx.var_initializers.insert(var_id, *init_id);
+            }
         }
 
         // Member decorations: collect `Offset` literals

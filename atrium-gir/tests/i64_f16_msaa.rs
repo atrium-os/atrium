@@ -16,6 +16,7 @@ fn empty_cs(name: &str) -> Function {
         buffers: vec![(0, 0)],
         push_bytes: 0,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     }
 }

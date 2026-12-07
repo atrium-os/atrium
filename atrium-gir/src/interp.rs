@@ -251,7 +251,7 @@ struct Wg<'a> {
     image_arrays: &'a mut HashMap<(u32, u32), Vec<ImageData>>,
     sampler_arrays: &'a HashMap<(u32, u32), Vec<SamplerData>>,
     combined_image_arrays: &'a HashMap<(u32, u32), Vec<(ImageData, SamplerData)>>,
-    ray_queries: Vec<HashMap<u32, RqState>>,
+    ray_queries: Vec<HashMap<(u32, u32), RqState>>,
     /// Staged continue values for the innermost loop, per lane.
     cont: Vec<Vec<Option<Vec<Lane>>>>,
     /// Targets of `yield`, innermost last.
@@ -1161,6 +1161,58 @@ impl<'a> Wg<'a> {
                     }
                     None
                 }
+                Op::ImageAtomic { op, image, coord, val, dim } => {
+                    if self.demoted[l] {
+                        Some([0; 4])
+                    } else {
+                        let c = self.get(*coord, l);
+                        let (x, y) = (c[0] as i32, if matches!(dim, ImageDim::Dim1D) { 0 } else { c[1] as i32 });
+                        let v = s1(self, *val);
+                        let img = self.images.get_mut(image).ok_or_else(|| InterpError(format!("image {image:?} not bound")))?;
+                        if x >= 0 && y >= 0 && (x as u32) < img.width && (y as u32) < img.height {
+                            let mut tex = img.fetch(x, y);
+                            let old = tex[0].to_bits();
+                            let new = match op {
+                                AtomicOp::Add => old.wrapping_add(v),
+                                AtomicOp::And => old & v,
+                                AtomicOp::Or => old | v,
+                                AtomicOp::Xor => old ^ v,
+                                AtomicOp::SMin => (old as i32).min(v as i32) as u32,
+                                AtomicOp::SMax => (old as i32).max(v as i32) as u32,
+                                AtomicOp::UMin => old.min(v),
+                                AtomicOp::UMax => old.max(v),
+                                AtomicOp::Exchange => v,
+                            };
+                            tex[0] = f32::from_bits(new);
+                            img.store(x, y, tex);
+                            Some([old, 0, 0, 0])
+                        } else {
+                            Some([0; 4])
+                        }
+                    }
+                }
+                Op::ImageAtomicCompareExchange { image, coord, expected, desired, dim } => {
+                    if self.demoted[l] {
+                        Some([0; 4])
+                    } else {
+                        let c = self.get(*coord, l);
+                        let (x, y) = (c[0] as i32, if matches!(dim, ImageDim::Dim1D) { 0 } else { c[1] as i32 });
+                        let exp = s1(self, *expected);
+                        let des = s1(self, *desired);
+                        let img = self.images.get_mut(image).ok_or_else(|| InterpError(format!("image {image:?} not bound")))?;
+                        if x >= 0 && y >= 0 && (x as u32) < img.width && (y as u32) < img.height {
+                            let mut tex = img.fetch(x, y);
+                            let old = tex[0].to_bits();
+                            if old == exp {
+                                tex[0] = f32::from_bits(des);
+                                img.store(x, y, tex);
+                            }
+                            Some([old, 0, 0, 0])
+                        } else {
+                            Some([0; 4])
+                        }
+                    }
+                }
                 Op::ImageQuerySize { image, .. } => {
                     let img = self.images.get(image).ok_or_else(|| InterpError(format!("image {image:?} not bound")))?;
                     Some([img.width, img.height, img.depth, 0])
@@ -1394,7 +1446,14 @@ impl<'a> Wg<'a> {
                         Some([0; 4])
                     }
                 }
-                Op::RayQueryInitialize { rq, accel, ray_flags, cull_mask, origin, t_min, direction, t_max } => {
+                Op::RayQueryInitialize { rq, rq_index, accel, ray_flags, cull_mask, origin, t_min, direction, t_max } => {
+                    let key = (*rq, match rq_index {
+                        Some(idx) => {
+                            let cnt = fty.ray_query_arrays.iter().find(|(q, _)| q == rq).map(|(_, c)| *c).unwrap_or(1);
+                            s1(self, *idx).min(cnt.saturating_sub(1))
+                        }
+                        None => 0,
+                    });
                     let o = self.get(*origin, l);
                     let d = self.get(*direction, l);
                     let st = RqState {
@@ -1410,11 +1469,18 @@ impl<'a> Wg<'a> {
                         committed: RqHit::default(),
                         candidate: RqHit::default(),
                     };
-                    self.ray_queries[l].insert(*rq, st);
+                    self.ray_queries[l].insert(key, st);
                     None
                 }
-                Op::RayQueryProceed(rq) => {
-                    let st = self.ray_queries[l].get_mut(rq).ok_or_else(|| InterpError("uninitialized ray query".into()))?;
+                Op::RayQueryProceed { rq, rq_index } => {
+                    let key = (*rq, match rq_index {
+                        Some(idx) => {
+                            let cnt = fty.ray_query_arrays.iter().find(|(q, _)| q == rq).map(|(_, c)| *c).unwrap_or(1);
+                            s1(self, *idx).min(cnt.saturating_sub(1))
+                        }
+                        None => 0,
+                    });
+                    let st = self.ray_queries[l].get_mut(&key).ok_or_else(|| InterpError("uninitialized ray query".into()))?;
                     let accel = self.accels.get(&st.accel).ok_or_else(|| InterpError(format!("accel {:?} not bound", st.accel)))?;
                     let mut hit_found = false;
                     while st.next_tri < accel.tris.len() {
@@ -1454,17 +1520,31 @@ impl<'a> Wg<'a> {
                     st.proceeded = true;
                     Some([hit_found as u32, 0, 0, 0])
                 }
-                Op::RayQueryTerminate(rq) => {
-                    if let Some(st) = self.ray_queries[l].get_mut(rq) {
+                Op::RayQueryTerminate { rq, rq_index } => {
+                    let key = (*rq, match rq_index {
+                        Some(idx) => {
+                            let cnt = fty.ray_query_arrays.iter().find(|(q, _)| q == rq).map(|(_, c)| *c).unwrap_or(1);
+                            s1(self, *idx).min(cnt.saturating_sub(1))
+                        }
+                        None => 0,
+                    });
+                    if let Some(st) = self.ray_queries[l].get_mut(&key) {
                         if let Some(accel) = self.accels.get(&st.accel) {
                             st.next_tri = accel.tris.len();
                         }
                     }
                     None
                 }
-                Op::RayQueryGenerateIntersection { rq, hit_t } => {
+                Op::RayQueryGenerateIntersection { rq, rq_index, hit_t } => {
+                    let key = (*rq, match rq_index {
+                        Some(idx) => {
+                            let cnt = fty.ray_query_arrays.iter().find(|(q, _)| q == rq).map(|(_, c)| *c).unwrap_or(1);
+                            s1(self, *idx).min(cnt.saturating_sub(1))
+                        }
+                        None => 0,
+                    });
                     let t = f(s1(self, *hit_t));
-                    if let Some(st) = self.ray_queries[l].get_mut(rq) {
+                    if let Some(st) = self.ray_queries[l].get_mut(&key) {
                         if t >= st.t_min && t <= st.t_max {
                             st.candidate.hit_type = 1;
                             st.candidate.t = t;
@@ -1472,8 +1552,15 @@ impl<'a> Wg<'a> {
                     }
                     None
                 }
-                Op::RayQueryConfirmIntersection(rq) => {
-                    if let Some(st) = self.ray_queries[l].get_mut(rq) {
+                Op::RayQueryConfirmIntersection { rq, rq_index } => {
+                    let key = (*rq, match rq_index {
+                        Some(idx) => {
+                            let cnt = fty.ray_query_arrays.iter().find(|(q, _)| q == rq).map(|(_, c)| *c).unwrap_or(1);
+                            s1(self, *idx).min(cnt.saturating_sub(1))
+                        }
+                        None => 0,
+                    });
+                    if let Some(st) = self.ray_queries[l].get_mut(&key) {
                         if st.candidate.hit_type != 0 {
                             st.t_max = st.candidate.t;
                             st.committed = st.candidate.clone();
@@ -1481,8 +1568,15 @@ impl<'a> Wg<'a> {
                     }
                     None
                 }
-                Op::RayQueryGet { rq, field, committed } => {
-                    let st = self.ray_queries[l].get(rq).ok_or_else(|| InterpError("uninitialized ray query".into()))?;
+                Op::RayQueryGet { rq, rq_index, field, committed } => {
+                    let key = (*rq, match rq_index {
+                        Some(idx) => {
+                            let cnt = fty.ray_query_arrays.iter().find(|(q, _)| q == rq).map(|(_, c)| *c).unwrap_or(1);
+                            s1(self, *idx).min(cnt.saturating_sub(1))
+                        }
+                        None => 0,
+                    });
+                    let st = self.ray_queries[l].get(&key).ok_or_else(|| InterpError("uninitialized ray query".into()))?;
                     let use_committed = committed.map_or(true, |c| s1(self, c) != 0);
                     let hit = if use_committed { &st.committed } else { &st.candidate };
                     Some(match field {

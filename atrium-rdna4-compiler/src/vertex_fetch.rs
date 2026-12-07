@@ -451,6 +451,7 @@ mod tests {
             buffers: vec![],
             push_bytes: 0,
             descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
             body: vec![],
         };
         let zero = f.new_value(Ty::I32);

@@ -65,6 +65,7 @@ fn verify_rejects_oob_private_index() {
         buffers: vec![],
         push_bytes: 0,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
     let z = f.new_value(Ty::I32);
@@ -127,6 +128,7 @@ fn sample_coord_component_count_must_match_image_dim() {
             buffers: vec![],
             push_bytes: 0,
             descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
             body: vec![],
         };
         let c0 = f.new_value(Ty::F32);
@@ -216,6 +218,7 @@ fn interp_and_fold_mixed32_shifts_with_i64_rhs() {
             buffers: vec![(0, 0)],
             push_bytes: 0,
             descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
             body: vec![],
         };
         let z = f.new_value(Ty::I32);
@@ -256,6 +259,7 @@ fn interp_and_fold_mixed32_shifts_with_i64_rhs() {
             buffers: vec![(0, 0)],
             push_bytes: 0,
             descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
             body: vec![],
         };
         let z2 = ff.new_value(Ty::I32);
@@ -302,6 +306,7 @@ fn verify_rejects_bitcast_with_bool() {
             buffers: vec![],
             push_bytes: 0,
             descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
             body: vec![],
         };
         let z = f.new_value(Ty::I32);

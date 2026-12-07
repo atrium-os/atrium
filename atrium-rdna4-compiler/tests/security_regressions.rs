@@ -18,6 +18,7 @@ fn empty_fn(name: &str, stage: Stage) -> Function {
         buffers: vec![],
         push_bytes: 0,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     }
 }
@@ -276,6 +277,7 @@ fn ray_query_with_preceding_dynamic_private_compiles() {
         result: None,
         op: Op::RayQueryInitialize {
             rq: 0,
+            rq_index: None,
             accel: (0, 0),
             ray_flags: z,
             cull_mask: mask,
@@ -285,7 +287,7 @@ fn ray_query_with_preceding_dynamic_private_compiles() {
             t_max: f1,
         },
     }));
-    f.body.push(Node::Inst(Inst { result: Some(cont), op: Op::RayQueryProceed(0) }));
+    f.body.push(Node::Inst(Inst { result: Some(cont), op: Op::RayQueryProceed { rq: 0, rq_index: None } }));
     f.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 1 }, z, val) }));
     f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
 
@@ -520,6 +522,7 @@ fn ray_query_reinit_with_distinct_as_and_multi_hit_group_anyhit_intersection() {
         result: None,
         op: Op::RayQueryInitialize {
             rq: 0,
+            rq_index: None,
             accel: (0, 0),
             ray_flags: z,
             cull_mask: mask,
@@ -529,11 +532,12 @@ fn ray_query_reinit_with_distinct_as_and_multi_hit_group_anyhit_intersection() {
             t_max: f1,
         },
     }));
-    f.body.push(Node::Inst(Inst { result: Some(p1), op: Op::RayQueryProceed(0) }));
+    f.body.push(Node::Inst(Inst { result: Some(p1), op: Op::RayQueryProceed { rq: 0, rq_index: None } }));
     f.body.push(Node::Inst(Inst {
         result: None,
         op: Op::RayQueryInitialize {
             rq: 0,
+            rq_index: None,
             accel: (0, 1),
             ray_flags: z,
             cull_mask: mask,
@@ -543,7 +547,7 @@ fn ray_query_reinit_with_distinct_as_and_multi_hit_group_anyhit_intersection() {
             t_max: f1,
         },
     }));
-    f.body.push(Node::Inst(Inst { result: Some(p2), op: Op::RayQueryProceed(0) }));
+    f.body.push(Node::Inst(Inst { result: Some(p2), op: Op::RayQueryProceed { rq: 0, rq_index: None } }));
     f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
 
     let bin = compile(&f).unwrap();
@@ -682,7 +686,7 @@ fn ray_query_reinit_with_distinct_as_and_multi_hit_group_anyhit_intersection() {
     let linked_is = link_rt_uber_gir_with_bounds(&desc_is, None).unwrap();
     fn has_gated_confirm(r: &[Node], inside_if: bool) -> bool {
         r.iter().any(|n| match n {
-            Node::Inst(i) => inside_if && matches!(i.op, Op::RayQueryConfirmIntersection(_)),
+            Node::Inst(i) => inside_if && matches!(i.op, Op::RayQueryConfirmIntersection { .. }),
             Node::If { then, els, .. } => has_gated_confirm(then, true) || has_gated_confirm(els, true),
             Node::Loop { body, .. } => has_gated_confirm(body, inside_if),
         })

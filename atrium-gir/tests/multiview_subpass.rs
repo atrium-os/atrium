@@ -116,6 +116,7 @@ fn gir_view_index_vs_and_fs_build_verify_uniformity_and_interp() {
         buffers: vec![],
         push_bytes: 0,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
     let v = f_cs.new_value(Ty::I32);
@@ -197,6 +198,7 @@ fn gir_subpass_data_fragment_interp_and_non_fragment_rejected() {
         buffers: vec![],
         push_bytes: 0,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
     let z = f_vs.new_value(Ty::I32);
@@ -311,6 +313,7 @@ fn gir_subpass_data_ms_and_disallowed_ops_rejected() {
             buffers: vec![],
             push_bytes: 0,
             descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
             body: vec![],
         };
         let z = f_fs.new_value(Ty::I32);

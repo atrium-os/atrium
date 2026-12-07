@@ -10,7 +10,7 @@ struct K {
 
 impl K {
     fn new() -> Self {
-        K { f: Function { name: "t".into(), stage: Stage::Compute, inputs: vec![], outputs: vec![], local_size: [8, 1, 1], types: vec![], privates: vec![], workgroup_bytes: 0, buffers: vec![(0, 0)], push_bytes: 0, descriptor_arrays: vec![], body: vec![] } }
+        K { f: Function { name: "t".into(), stage: Stage::Compute, inputs: vec![], outputs: vec![], local_size: [8, 1, 1], types: vec![], privates: vec![], workgroup_bytes: 0, buffers: vec![(0, 0)], push_bytes: 0, descriptor_arrays: vec![], ray_query_arrays: vec![], body: vec![] } }
     }
     fn v(&mut self, ty: Ty) -> ValueId {
         self.f.new_value(ty)
@@ -363,6 +363,7 @@ fn image_sample_and_storage_interp() {
         buffers: vec![(0, 0)],
         push_bytes: 0,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
     let z = f.new_value(Ty::I32);
@@ -458,6 +459,7 @@ fn ray_query_triangle_hit_and_miss_interp() {
         buffers: vec![(0, 1)],
         push_bytes: 0,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
     let lid = f.new_value(Ty::V(Scalar::I32, 3));
@@ -501,18 +503,18 @@ fn ray_query_triangle_hit_and_miss_interp() {
 
     f.body.push(Node::Inst(Inst {
         result: None,
-        op: Op::RayQueryInitialize { rq: 0, accel: (0, 0), ray_flags: flags, cull_mask: mask, origin: orig, t_min: tmin, direction: dir, t_max: tmax },
+        op: Op::RayQueryInitialize { rq: 0, rq_index: None, accel: (0, 0), ray_flags: flags, cull_mask: mask, origin: orig, t_min: tmin, direction: dir, t_max: tmax },
     }));
     // Loop proceed() and confirm non-opaque candidates too:
     let proc = f.new_value(Ty::BOOL);
     let brk = Node::Inst(Inst { result: None, op: Op::Break(vec![]) });
     let mut then = vec![];
-    then.push(Node::Inst(Inst { result: None, op: Op::RayQueryConfirmIntersection(0) }));
+    then.push(Node::Inst(Inst { result: None, op: Op::RayQueryConfirmIntersection { rq: 0, rq_index: None } }));
     f.body.push(Node::Loop {
         inits: vec![],
         params: vec![],
         body: vec![
-            Node::Inst(Inst { result: Some(proc), op: Op::RayQueryProceed(0) }),
+            Node::Inst(Inst { result: Some(proc), op: Op::RayQueryProceed { rq: 0, rq_index: None } }),
             Node::If { cond: proc, then, els: vec![brk], results: vec![] },
             Node::Inst(Inst { result: None, op: Op::Continue(vec![]) }),
         ],
@@ -523,11 +525,11 @@ fn ray_query_triangle_hit_and_miss_interp() {
     let bary = f.new_value(Ty::V(Scalar::F32, 2));
     let prim_id = f.new_value(Ty::I32);
     let inst_custom = f.new_value(Ty::I32);
-    f.body.push(Node::Inst(Inst { result: Some(hit_ty), op: Op::RayQueryGet { rq: 0, field: RayQueryField::IntersectionType, committed: Some(c_true) } }));
-    f.body.push(Node::Inst(Inst { result: Some(hit_t), op: Op::RayQueryGet { rq: 0, field: RayQueryField::T, committed: Some(c_true) } }));
-    f.body.push(Node::Inst(Inst { result: Some(bary), op: Op::RayQueryGet { rq: 0, field: RayQueryField::Barycentrics, committed: Some(c_true) } }));
-    f.body.push(Node::Inst(Inst { result: Some(prim_id), op: Op::RayQueryGet { rq: 0, field: RayQueryField::PrimitiveIndex, committed: Some(c_true) } }));
-    f.body.push(Node::Inst(Inst { result: Some(inst_custom), op: Op::RayQueryGet { rq: 0, field: RayQueryField::InstanceCustomIndex, committed: Some(c_true) } }));
+    f.body.push(Node::Inst(Inst { result: Some(hit_ty), op: Op::RayQueryGet { rq: 0, rq_index: None, field: RayQueryField::IntersectionType, committed: Some(c_true) } }));
+    f.body.push(Node::Inst(Inst { result: Some(hit_t), op: Op::RayQueryGet { rq: 0, rq_index: None, field: RayQueryField::T, committed: Some(c_true) } }));
+    f.body.push(Node::Inst(Inst { result: Some(bary), op: Op::RayQueryGet { rq: 0, rq_index: None, field: RayQueryField::Barycentrics, committed: Some(c_true) } }));
+    f.body.push(Node::Inst(Inst { result: Some(prim_id), op: Op::RayQueryGet { rq: 0, rq_index: None, field: RayQueryField::PrimitiveIndex, committed: Some(c_true) } }));
+    f.body.push(Node::Inst(Inst { result: Some(inst_custom), op: Op::RayQueryGet { rq: 0, rq_index: None, field: RayQueryField::InstanceCustomIndex, committed: Some(c_true) } }));
 
     let stride = f.new_value(Ty::I32);
     let base = f.new_value(Ty::I32);
@@ -593,6 +595,7 @@ fn fragment_quad_derivatives_and_demote_interp() {
         buffers: vec![],
         push_bytes: 0,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
     let z = f.new_value(Ty::I32);
@@ -648,6 +651,7 @@ fn array_length_verify_and_interp() {
         buffers: vec![(0, 0), (0, 1)],
         push_bytes: 0,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
     let z = f.new_value(Ty::I32);
@@ -676,4 +680,163 @@ fn array_length_verify_and_interp() {
     let out = &res.buffers[&(0, 0)];
     assert_eq!(u32::from_le_bytes(out[0..4].try_into().unwrap()), 8);
     assert_eq!(u32::from_le_bytes(out[4..8].try_into().unwrap()), 3);
+}
+
+#[test]
+fn storage_image_atomic_and_cmpxchg_interp() {
+    let mut f = Function {
+        name: "img_atomic".into(),
+        stage: Stage::Compute,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [4, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![(0, 0)],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        body: vec![],
+    };
+    let lid = f.new_value(Ty::I32);
+    let c0 = f.new_value(Ty::I32);
+    let c1 = f.new_value(Ty::I32);
+    let c4 = f.new_value(Ty::I32);
+    let c10 = f.new_value(Ty::I32);
+    let c99 = f.new_value(Ty::I32);
+    let coord = f.new_value(Ty::V(Scalar::I32, 2));
+    let old_add = f.new_value(Ty::I32);
+    let old_cas = f.new_value(Ty::I32);
+    let off = f.new_value(Ty::I32);
+    f.body.push(Node::Inst(Inst { result: Some(lid), op: Op::Builtin(Builtin::LocalIndex) }));
+    f.body.push(Node::Inst(Inst { result: Some(c0), op: Op::Const(0) }));
+    f.body.push(Node::Inst(Inst { result: Some(c1), op: Op::Const(1) }));
+    f.body.push(Node::Inst(Inst { result: Some(c4), op: Op::Const(4) }));
+    f.body.push(Node::Inst(Inst { result: Some(c10), op: Op::Const(10) }));
+    f.body.push(Node::Inst(Inst { result: Some(c99), op: Op::Const(99) }));
+    f.body.push(Node::Inst(Inst { result: Some(coord), op: Op::Construct(vec![c1, c1]) }));
+    f.body.push(Node::Inst(Inst {
+        result: Some(old_add),
+        op: Op::ImageAtomic { op: AtomicOp::Add, image: (0, 1), coord, val: c10, dim: ImageDim::Dim2D },
+    }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Barrier }));
+    let c40 = f.new_value(Ty::I32);
+    let old_cas2 = f.new_value(Ty::I32);
+    f.body.push(Node::Inst(Inst { result: Some(c40), op: Op::Const(40) }));
+    f.body.push(Node::Inst(Inst {
+        result: Some(old_cas),
+        op: Op::ImageAtomicCompareExchange { image: (0, 1), coord, expected: old_add, desired: c99, dim: ImageDim::Dim2D },
+    }));
+    f.body.push(Node::Inst(Inst {
+        result: Some(old_cas2),
+        op: Op::ImageAtomicCompareExchange { image: (0, 1), coord, expected: c40, desired: c99, dim: ImageDim::Dim2D },
+    }));
+    f.body.push(Node::Inst(Inst { result: Some(off), op: Op::Bin(BinOp::IMul, lid, c4) }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 0 }, off, old_cas2) }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    verify::verify(&f).unwrap();
+    let mut res = interp::Resources::default();
+    res.buffers.insert((0, 0), vec![0u8; 16]);
+    res.images.insert((0, 1), interp::ImageData::new_2d(4, 4, vec![[0.0; 4]; 16]));
+    interp::run_with_resources(&f, [1, 1, 1], &mut res).unwrap();
+    assert_eq!(res.images[&(0, 1)].texels[5][0].to_bits(), 99);
+    // Lane 0 saw old_cas2 == 40 and swapped to 99; lanes 1..3 saw old_cas2 == 99.
+    assert_eq!(u32::from_le_bytes(res.buffers[&(0, 0)][0..4].try_into().unwrap()), 40);
+    assert_eq!(u32::from_le_bytes(res.buffers[&(0, 0)][4..8].try_into().unwrap()), 99);
+}
+
+#[test]
+fn ray_query_array_dynamic_indexing_interp() {
+    let mut f = Function {
+        name: "rq_arr".into(),
+        stage: Stage::Compute,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [2, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![(0, 1)],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![(0, 4)],
+        body: vec![],
+    };
+    let lid = f.new_value(Ty::I32);
+    let c0 = f.new_value(Ty::I32);
+    let c2 = f.new_value(Ty::I32);
+    let c4 = f.new_value(Ty::I32);
+    let c255 = f.new_value(Ty::I32);
+    let idx = f.new_value(Ty::I32);
+    let f025 = f.new_value(Ty::F32);
+    let f2 = f.new_value(Ty::F32);
+    let f0 = f.new_value(Ty::F32);
+    let fn1 = f.new_value(Ty::F32);
+    let f100 = f.new_value(Ty::F32);
+    let orig = f.new_value(Ty::V(Scalar::F32, 3));
+    let dir = f.new_value(Ty::V(Scalar::F32, 3));
+    let p = f.new_value(Ty::BOOL);
+    let c_true = f.new_value(Ty::BOOL);
+    let hit_ty = f.new_value(Ty::I32);
+    let off = f.new_value(Ty::I32);
+
+    f.body = vec![
+        Node::Inst(Inst { result: Some(lid), op: Op::Builtin(Builtin::LocalIndex) }),
+        Node::Inst(Inst { result: Some(c0), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(c2), op: Op::Const(2) }),
+        Node::Inst(Inst { result: Some(c4), op: Op::Const(4) }),
+        Node::Inst(Inst { result: Some(c255), op: Op::Const(255) }),
+        Node::Inst(Inst { result: Some(c_true), op: Op::Const(1) }),
+        Node::Inst(Inst { result: Some(idx), op: Op::Bin(BinOp::IAdd, lid, c2) }),
+        Node::Inst(Inst { result: Some(f025), op: Op::Const(0.25f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(f2), op: Op::Const(2.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(f0), op: Op::Const(0.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(fn1), op: Op::Const((-1.0f32).to_bits()) }),
+        Node::Inst(Inst { result: Some(f100), op: Op::Const(100.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(orig), op: Op::Construct(vec![f025, f025, f2]) }),
+        Node::Inst(Inst { result: Some(dir), op: Op::Construct(vec![f0, f0, fn1]) }),
+        Node::Inst(Inst {
+            result: None,
+            op: Op::RayQueryInitialize {
+                rq: 0,
+                rq_index: Some(idx),
+                accel: (0, 0),
+                ray_flags: c0,
+                cull_mask: c255,
+                origin: orig,
+                t_min: f0,
+                direction: dir,
+                t_max: f100,
+            },
+        }),
+        Node::Inst(Inst { result: Some(p), op: Op::RayQueryProceed { rq: 0, rq_index: Some(idx) } }),
+        Node::Inst(Inst { result: Some(hit_ty), op: Op::RayQueryGet { rq: 0, rq_index: Some(idx), field: RayQueryField::IntersectionType, committed: Some(c_true) } }),
+        Node::Inst(Inst { result: Some(off), op: Op::Bin(BinOp::IMul, lid, c4) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 1 }, off, hit_ty) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+
+    verify::verify(&f).unwrap();
+    let mut res = interp::Resources::default();
+    res.buffers.insert((0, 1), vec![0u8; 8]);
+    res.accels.insert((0, 0), interp::AccelData {
+        tris: vec![interp::AccelTri {
+            v0: [0.0, 0.0, 0.0],
+            v1: [1.0, 0.0, 0.0],
+            v2: [0.0, 1.0, 0.0],
+            geom_idx: 0,
+            prim_idx: 0,
+            inst_custom_idx: 0,
+            inst_id: 0,
+            sbt_off: 0,
+            mask: 0xff,
+            opaque: true,
+        }],
+    });
+    interp::run_with_resources(&f, [1, 1, 1], &mut res).unwrap();
+    let out = &res.buffers[&(0, 1)];
+    assert_eq!(u32::from_le_bytes(out[0..4].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(out[4..8].try_into().unwrap()), 1);
 }

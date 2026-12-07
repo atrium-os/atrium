@@ -372,6 +372,7 @@ fn rdna4_i64_two_vgpr_spilling_under_low_vgpr_limit() {
         buffers: vec![(0, 0)],
         push_bytes: 0,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
 

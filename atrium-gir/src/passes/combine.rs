@@ -112,11 +112,13 @@ fn region(r: &mut Region, defs: &HashMap<ValueId, Op>, types: &[Ty]) -> bool {
                     | Op::Barrier
                     | Op::ImageStore { .. }
                     | Op::ImageStoreIndexed { .. }
+                    | Op::ImageAtomic { .. }
+                    | Op::ImageAtomicCompareExchange { .. }
                     | Op::RayQueryInitialize { .. }
-                    | Op::RayQueryProceed(_)
-                    | Op::RayQueryTerminate(_)
+                    | Op::RayQueryProceed { .. }
+                    | Op::RayQueryTerminate { .. }
                     | Op::RayQueryGenerateIntersection { .. }
-                    | Op::RayQueryConfirmIntersection(_)
+                    | Op::RayQueryConfirmIntersection { .. }
                     | Op::TraceRay { .. }
                     | Op::Discard
                     | Op::Demote

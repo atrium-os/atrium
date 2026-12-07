@@ -35,6 +35,7 @@ fn empty_fn(name: &str, stage: Stage) -> Function {
         buffers: vec![],
         push_bytes: 0,
         descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     }
 }
