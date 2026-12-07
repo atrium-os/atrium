@@ -654,12 +654,283 @@ pub(crate) fn build_fast_clear_gir() -> (atrium_gir::Function, atrium_gir::Funct
     (vs, ps)
 }
 
+fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x7f_ffff;
+    if exp == 0xff {
+        if frac != 0 {
+            return sign | 0x7e00;
+        }
+        return sign | 0x7c00;
+    }
+    let exp16 = exp - 127 + 15;
+    if exp16 >= 31 {
+        return sign | 0x7c00;
+    }
+    if exp16 <= 0 {
+        if exp16 < -10 {
+            return sign;
+        }
+        let mant = (frac | 0x80_0000) >> (14 - exp16);
+        return sign | (mant as u16);
+    }
+    sign | ((exp16 as u16) << 10) | ((frac >> 13) as u16)
+}
+
+fn f32_to_uf11(v: f32) -> u32 {
+    if !v.is_finite() {
+        return if v.is_sign_negative() { 0 } else if v.is_nan() { 0x7ff } else { 0x7c0 };
+    }
+    if v <= 0.0 {
+        return 0;
+    }
+    let bits = v.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = bits & 0x007f_ffff;
+    if exp <= 0 {
+        if exp < -5 {
+            return 0;
+        }
+        let m = mant | 0x0080_0000;
+        return (m >> (18 - exp)) & 0x3f;
+    }
+    if exp >= 31 {
+        return 0x7bf;
+    }
+    ((exp as u32) << 6) | (mant >> 17)
+}
+
+fn f32_to_uf10(v: f32) -> u32 {
+    if !v.is_finite() {
+        return if v.is_sign_negative() { 0 } else if v.is_nan() { 0x3ff } else { 0x3e0 };
+    }
+    if v <= 0.0 {
+        return 0;
+    }
+    let bits = v.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = bits & 0x007f_ffff;
+    if exp <= 0 {
+        if exp < -4 {
+            return 0;
+        }
+        let m = mant | 0x0080_0000;
+        return (m >> (19 - exp)) & 0x1f;
+    }
+    if exp >= 31 {
+        return 0x3df;
+    }
+    ((exp as u32) << 5) | (mant >> 18)
+}
+
+fn encode_color_pixel(kind: super::direct_wave_a::DirectImageKind, rgba: [f32; 4]) -> Vec<u8> {
+    use super::direct_wave_a::DirectImageKind;
+    use atrium_rdna4_cmd::graphics::ColorFormat;
+    let clamp_u8 = |f: f32| (f.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    let clamp_i8 = |f: f32| (f.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8;
+    let clamp_u8_int = |f: f32| f.round().clamp(0.0, 255.0) as u8;
+    let clamp_i8_int = |f: f32| f.round().clamp(-128.0, 127.0) as i8 as u8;
+    let clamp_u16 = |f: f32| (f.clamp(0.0, 1.0) * 65_535.0 + 0.5) as u16;
+    let clamp_i16 = |f: f32| (f.clamp(-1.0, 1.0) * 32_767.0).round() as i16 as u16;
+    let clamp_u16_int = |f: f32| f.round().clamp(0.0, 65_535.0) as u16;
+    let clamp_i16_int = |f: f32| f.round().clamp(-32_768.0, 32_767.0) as i16 as u16;
+    let clamp_u32_int = |f: f32| f.round().clamp(0.0, u32::MAX as f32) as u32;
+    let clamp_i32_int = |f: f32| f.round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+    match kind {
+        DirectImageKind::Color { cb_format, .. } => match cb_format {
+            ColorFormat::R5G6B5Unorm => {
+                let r5 = (rgba[0].clamp(0.0, 1.0) * 31.0 + 0.5) as u16 & 0x1f;
+                let g6 = (rgba[1].clamp(0.0, 1.0) * 63.0 + 0.5) as u16 & 0x3f;
+                let b5 = (rgba[2].clamp(0.0, 1.0) * 31.0 + 0.5) as u16 & 0x1f;
+                ((r5 << 11) | (g6 << 5) | b5).to_le_bytes().to_vec()
+            }
+            ColorFormat::R8Unorm => vec![clamp_u8(rgba[0])],
+            ColorFormat::R8Snorm => vec![clamp_i8(rgba[0])],
+            ColorFormat::R8Uint => vec![clamp_u8_int(rgba[0])],
+            ColorFormat::R8Sint => vec![clamp_i8_int(rgba[0])],
+            ColorFormat::Rg8Unorm => vec![clamp_u8(rgba[0]), clamp_u8(rgba[1])],
+            ColorFormat::Rg8Snorm => vec![clamp_i8(rgba[0]), clamp_i8(rgba[1])],
+            ColorFormat::Rg8Uint => vec![clamp_u8_int(rgba[0]), clamp_u8_int(rgba[1])],
+            ColorFormat::Rg8Sint => vec![clamp_i8_int(rgba[0]), clamp_i8_int(rgba[1])],
+            ColorFormat::Rgba8Unorm | ColorFormat::Rgba8Srgb => rgba.map(clamp_u8).to_vec(),
+            ColorFormat::Rgba8Snorm => rgba.map(clamp_i8).to_vec(),
+            ColorFormat::Rgba8Uint => rgba.map(clamp_u8_int).to_vec(),
+            ColorFormat::Rgba8Sint => rgba.map(clamp_i8_int).to_vec(),
+            ColorFormat::Bgra8Unorm | ColorFormat::Bgra8Srgb => vec![
+                clamp_u8(rgba[2]),
+                clamp_u8(rgba[1]),
+                clamp_u8(rgba[0]),
+                clamp_u8(rgba[3]),
+            ],
+            ColorFormat::Rgb10A2Unorm => {
+                let q10 = |c: f32| (c.clamp(0.0, 1.0) * 1023.0 + 0.5) as u32 & 0x3ff;
+                let a2 = (rgba[3].clamp(0.0, 1.0) * 3.0 + 0.5) as u32 & 0x3;
+                let packed =
+                    q10(rgba[0]) | (q10(rgba[1]) << 10) | (q10(rgba[2]) << 20) | (a2 << 30);
+                packed.to_le_bytes().to_vec()
+            }
+            ColorFormat::B10G11R11Ufloat => {
+                let packed = f32_to_uf11(rgba[0])
+                    | (f32_to_uf11(rgba[1]) << 11)
+                    | (f32_to_uf10(rgba[2]) << 22);
+                packed.to_le_bytes().to_vec()
+            }
+            ColorFormat::R16Unorm => clamp_u16(rgba[0]).to_le_bytes().to_vec(),
+            ColorFormat::R16Snorm => clamp_i16(rgba[0]).to_le_bytes().to_vec(),
+            ColorFormat::R16Uint => clamp_u16_int(rgba[0]).to_le_bytes().to_vec(),
+            ColorFormat::R16Sint => clamp_i16_int(rgba[0]).to_le_bytes().to_vec(),
+            ColorFormat::R16Sfloat => f32_to_f16(rgba[0]).to_le_bytes().to_vec(),
+            ColorFormat::Rg16Unorm => [clamp_u16(rgba[0]), clamp_u16(rgba[1])]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+            ColorFormat::Rg16Snorm => [clamp_i16(rgba[0]), clamp_i16(rgba[1])]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+            ColorFormat::Rg16Uint => [clamp_u16_int(rgba[0]), clamp_u16_int(rgba[1])]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+            ColorFormat::Rg16Sint => [clamp_i16_int(rgba[0]), clamp_i16_int(rgba[1])]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+            ColorFormat::Rg16Sfloat => [f32_to_f16(rgba[0]), f32_to_f16(rgba[1])]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+            ColorFormat::Rgba16Unorm => rgba
+                .into_iter()
+                .flat_map(|c| clamp_u16(c).to_le_bytes())
+                .collect(),
+            ColorFormat::Rgba16Snorm => rgba
+                .into_iter()
+                .flat_map(|c| clamp_i16(c).to_le_bytes())
+                .collect(),
+            ColorFormat::Rgba16Uint => rgba
+                .into_iter()
+                .flat_map(|c| clamp_u16_int(c).to_le_bytes())
+                .collect(),
+            ColorFormat::Rgba16Sint => rgba
+                .into_iter()
+                .flat_map(|c| clamp_i16_int(c).to_le_bytes())
+                .collect(),
+            ColorFormat::Rgba16F => rgba
+                .iter()
+                .flat_map(|&c| f32_to_f16(c).to_le_bytes())
+                .collect(),
+            ColorFormat::R32Sint => clamp_i32_int(rgba[0]).to_le_bytes().to_vec(),
+            ColorFormat::Rg32Uint => [clamp_u32_int(rgba[0]), clamp_u32_int(rgba[1])]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect(),
+            ColorFormat::Rg32Sint => [clamp_i32_int(rgba[0]), clamp_i32_int(rgba[1])]
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect(),
+            ColorFormat::Rg32Sfloat => [rgba[0], rgba[1]]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+            ColorFormat::Rgba32Uint => rgba
+                .into_iter()
+                .flat_map(|c| clamp_u32_int(c).to_le_bytes())
+                .collect(),
+            ColorFormat::Rgba32Sint => rgba
+                .into_iter()
+                .flat_map(|c| clamp_i32_int(c).to_le_bytes())
+                .collect(),
+            ColorFormat::Rgba32F => rgba
+                .iter()
+                .flat_map(|&c| c.to_le_bytes())
+                .collect(),
+        },
+        DirectImageKind::StorageOnly { desc_format, .. } => match desc_format {
+            atrium_rdna4_cmd::descriptors::ImageFormat::R32Uint => {
+                let v = rgba[0].round().clamp(0.0, u32::MAX as f32) as u32;
+                v.to_le_bytes().to_vec()
+            }
+            _ => rgba[0].to_le_bytes().to_vec(),
+        },
+        DirectImageKind::DepthStencil {
+            db_format: atrium_rdna4_cmd::graphics::DepthStencilFormat::D16Unorm,
+            ..
+        } => {
+            let d16 = (rgba[0].clamp(0.0, 1.0) * 65_535.0 + 0.5) as u16;
+            d16.to_le_bytes().to_vec()
+        }
+        DirectImageKind::DepthStencil { .. } => rgba[0].to_le_bytes().to_vec(),
+        DirectImageKind::BlockCompressed { .. } => Vec::new(),
+    }
+}
+
+fn encode_clear_color_pixel(kind: super::direct_wave_a::DirectImageKind, clear_words: [u32; 4]) -> Vec<u8> {
+    use super::direct_wave_a::DirectImageKind;
+    use atrium_rdna4_cmd::{descriptors::ImageFormat, graphics::ColorFormat};
+    let u32_words = clear_words;
+    let i32_words = clear_words.map(|w| w as i32);
+    match kind {
+        DirectImageKind::Color { cb_format, .. } => match cb_format {
+            ColorFormat::R8Uint => vec![u32_words[0] as u8],
+            ColorFormat::R8Sint => vec![i32_words[0] as i8 as u8],
+            ColorFormat::Rg8Uint => vec![u32_words[0] as u8, u32_words[1] as u8],
+            ColorFormat::Rg8Sint => vec![i32_words[0] as i8 as u8, i32_words[1] as i8 as u8],
+            ColorFormat::Rgba8Uint => u32_words.map(|v| v as u8).to_vec(),
+            ColorFormat::Rgba8Sint => i32_words.map(|v| v as i8 as u8).to_vec(),
+            ColorFormat::R16Uint => (u32_words[0] as u16).to_le_bytes().to_vec(),
+            ColorFormat::R16Sint => (i32_words[0] as i16).to_le_bytes().to_vec(),
+            ColorFormat::Rg16Uint => [u32_words[0] as u16, u32_words[1] as u16]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+            ColorFormat::Rg16Sint => [i32_words[0] as i16, i32_words[1] as i16]
+                .into_iter()
+                .flat_map(i16::to_le_bytes)
+                .collect(),
+            ColorFormat::Rgba16Uint => u32_words
+                .into_iter()
+                .flat_map(|v| (v as u16).to_le_bytes())
+                .collect(),
+            ColorFormat::Rgba16Sint => i32_words
+                .into_iter()
+                .flat_map(|v| (v as i16).to_le_bytes())
+                .collect(),
+            ColorFormat::R32Sint => i32_words[0].to_le_bytes().to_vec(),
+            ColorFormat::Rg32Uint => [u32_words[0], u32_words[1]]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect(),
+            ColorFormat::Rg32Sint => [i32_words[0], i32_words[1]]
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect(),
+            ColorFormat::Rgba32Uint => u32_words
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect(),
+            ColorFormat::Rgba32Sint => i32_words
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect(),
+            _ => encode_color_pixel(kind, clear_words.map(f32::from_bits)),
+        },
+        DirectImageKind::StorageOnly {
+            desc_format: ImageFormat::R32Uint,
+            ..
+        } => u32_words[0].to_le_bytes().to_vec(),
+        _ => encode_color_pixel(kind, clear_words.map(f32::from_bits)),
+    }
+}
+
 #[cfg(target_os = "freebsd")]
 mod hw {
     use super::{
         checked_mapped_read, checked_mapped_write, compute_layered_stencil_layout,
         compute_multiview_preclear_span, stencil_layer_offset, validate_view_index_against_layers,
-        build_fast_clear_gir, PendingQueryWrites,
+        build_fast_clear_gir, encode_clear_color_pixel, encode_color_pixel, PendingQueryWrites,
     };
     use super::super::direct_wave_a::{
         build_as_from_entry, build_detile_64kb_2d_spv, build_graphics_pipeline_state_with_kill,
@@ -878,218 +1149,6 @@ mod hw {
     const DEFAULT_CMD_BO_BYTES: u64 = 128 * 1024;
     const SUBMIT_DEADLINE_NS: u32 = 0;
     const WAIT_TIMEOUT_MS: u32 = 5_000;
-
-    fn f32_to_f16(v: f32) -> u16 {
-        let bits = v.to_bits();
-        let sign = ((bits >> 16) & 0x8000) as u16;
-        let exp = ((bits >> 23) & 0xff) as i32;
-        let frac = bits & 0x7f_ffff;
-        if exp == 0xff {
-            if frac != 0 {
-                return sign | 0x7e00;
-            }
-            return sign | 0x7c00;
-        }
-        let exp16 = exp - 127 + 15;
-        if exp16 >= 31 {
-            return sign | 0x7c00;
-        }
-        if exp16 <= 0 {
-            if exp16 < -10 {
-                return sign;
-            }
-            let mant = (frac | 0x80_0000) >> (14 - exp16);
-            return sign | (mant as u16);
-        }
-        sign | ((exp16 as u16) << 10) | ((frac >> 13) as u16)
-    }
-
-    fn f32_to_uf11(v: f32) -> u32 {
-        if !v.is_finite() {
-            return if v.is_sign_negative() { 0 } else if v.is_nan() { 0x7ff } else { 0x7c0 };
-        }
-        if v <= 0.0 {
-            return 0;
-        }
-        let bits = v.to_bits();
-        let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-        let mant = bits & 0x007f_ffff;
-        if exp <= 0 {
-            if exp < -5 {
-                return 0;
-            }
-            let m = mant | 0x0080_0000;
-            return (m >> (18 - exp)) & 0x3f;
-        }
-        if exp >= 31 {
-            return 0x7bf;
-        }
-        ((exp as u32) << 6) | (mant >> 17)
-    }
-
-    fn f32_to_uf10(v: f32) -> u32 {
-        if !v.is_finite() {
-            return if v.is_sign_negative() { 0 } else if v.is_nan() { 0x3ff } else { 0x3e0 };
-        }
-        if v <= 0.0 {
-            return 0;
-        }
-        let bits = v.to_bits();
-        let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-        let mant = bits & 0x007f_ffff;
-        if exp <= 0 {
-            if exp < -4 {
-                return 0;
-            }
-            let m = mant | 0x0080_0000;
-            return (m >> (19 - exp)) & 0x1f;
-        }
-        if exp >= 31 {
-            return 0x3df;
-        }
-        ((exp as u32) << 5) | (mant >> 18)
-    }
-
-    fn encode_color_pixel(kind: DirectImageKind, rgba: [f32; 4]) -> Vec<u8> {
-        use atrium_rdna4_cmd::graphics::ColorFormat;
-        let clamp_u8 = |f: f32| (f.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        let clamp_i8 = |f: f32| (f.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8;
-        let clamp_u8_int = |f: f32| f.round().clamp(0.0, 255.0) as u8;
-        let clamp_i8_int = |f: f32| f.round().clamp(-128.0, 127.0) as i8 as u8;
-        let clamp_u16 = |f: f32| (f.clamp(0.0, 1.0) * 65_535.0 + 0.5) as u16;
-        let clamp_i16 = |f: f32| (f.clamp(-1.0, 1.0) * 32_767.0).round() as i16 as u16;
-        let clamp_u16_int = |f: f32| f.round().clamp(0.0, 65_535.0) as u16;
-        let clamp_i16_int = |f: f32| f.round().clamp(-32_768.0, 32_767.0) as i16 as u16;
-        let clamp_u32_int = |f: f32| f.round().clamp(0.0, u32::MAX as f32) as u32;
-        let clamp_i32_int = |f: f32| f.round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
-        match kind {
-            DirectImageKind::Color { cb_format, .. } => match cb_format {
-                ColorFormat::R5G6B5Unorm => {
-                    let r5 = (rgba[0].clamp(0.0, 1.0) * 31.0 + 0.5) as u16 & 0x1f;
-                    let g6 = (rgba[1].clamp(0.0, 1.0) * 63.0 + 0.5) as u16 & 0x3f;
-                    let b5 = (rgba[2].clamp(0.0, 1.0) * 31.0 + 0.5) as u16 & 0x1f;
-                    ((r5 << 11) | (g6 << 5) | b5).to_le_bytes().to_vec()
-                }
-                ColorFormat::R8Unorm => vec![clamp_u8(rgba[0])],
-                ColorFormat::R8Snorm => vec![clamp_i8(rgba[0])],
-                ColorFormat::R8Uint => vec![clamp_u8_int(rgba[0])],
-                ColorFormat::R8Sint => vec![clamp_i8_int(rgba[0])],
-                ColorFormat::Rg8Unorm => vec![clamp_u8(rgba[0]), clamp_u8(rgba[1])],
-                ColorFormat::Rg8Snorm => vec![clamp_i8(rgba[0]), clamp_i8(rgba[1])],
-                ColorFormat::Rg8Uint => vec![clamp_u8_int(rgba[0]), clamp_u8_int(rgba[1])],
-                ColorFormat::Rg8Sint => vec![clamp_i8_int(rgba[0]), clamp_i8_int(rgba[1])],
-                ColorFormat::Rgba8Unorm | ColorFormat::Rgba8Srgb => rgba.map(clamp_u8).to_vec(),
-                ColorFormat::Rgba8Snorm => rgba.map(clamp_i8).to_vec(),
-                ColorFormat::Rgba8Uint => rgba.map(clamp_u8_int).to_vec(),
-                ColorFormat::Rgba8Sint => rgba.map(clamp_i8_int).to_vec(),
-                ColorFormat::Bgra8Unorm | ColorFormat::Bgra8Srgb => vec![
-                    clamp_u8(rgba[2]),
-                    clamp_u8(rgba[1]),
-                    clamp_u8(rgba[0]),
-                    clamp_u8(rgba[3]),
-                ],
-                ColorFormat::Rgb10A2Unorm => {
-                    let q10 = |c: f32| (c.clamp(0.0, 1.0) * 1023.0 + 0.5) as u32 & 0x3ff;
-                    let a2 = (rgba[3].clamp(0.0, 1.0) * 3.0 + 0.5) as u32 & 0x3;
-                    let packed =
-                        q10(rgba[0]) | (q10(rgba[1]) << 10) | (q10(rgba[2]) << 20) | (a2 << 30);
-                    packed.to_le_bytes().to_vec()
-                }
-                ColorFormat::B10G11R11Ufloat => {
-                    let packed = f32_to_uf11(rgba[0])
-                        | (f32_to_uf11(rgba[1]) << 11)
-                        | (f32_to_uf10(rgba[2]) << 22);
-                    packed.to_le_bytes().to_vec()
-                }
-                ColorFormat::R16Unorm => clamp_u16(rgba[0]).to_le_bytes().to_vec(),
-                ColorFormat::R16Snorm => clamp_i16(rgba[0]).to_le_bytes().to_vec(),
-                ColorFormat::R16Uint => clamp_u16_int(rgba[0]).to_le_bytes().to_vec(),
-                ColorFormat::R16Sint => clamp_i16_int(rgba[0]).to_le_bytes().to_vec(),
-                ColorFormat::R16Sfloat => f32_to_f16(rgba[0]).to_le_bytes().to_vec(),
-                ColorFormat::Rg16Unorm => [clamp_u16(rgba[0]), clamp_u16(rgba[1])]
-                    .into_iter()
-                    .flat_map(u16::to_le_bytes)
-                    .collect(),
-                ColorFormat::Rg16Snorm => [clamp_i16(rgba[0]), clamp_i16(rgba[1])]
-                    .into_iter()
-                    .flat_map(u16::to_le_bytes)
-                    .collect(),
-                ColorFormat::Rg16Uint => [clamp_u16_int(rgba[0]), clamp_u16_int(rgba[1])]
-                    .into_iter()
-                    .flat_map(u16::to_le_bytes)
-                    .collect(),
-                ColorFormat::Rg16Sint => [clamp_i16_int(rgba[0]), clamp_i16_int(rgba[1])]
-                    .into_iter()
-                    .flat_map(u16::to_le_bytes)
-                    .collect(),
-                ColorFormat::Rg16Sfloat => [f32_to_f16(rgba[0]), f32_to_f16(rgba[1])]
-                    .into_iter()
-                    .flat_map(u16::to_le_bytes)
-                    .collect(),
-                ColorFormat::Rgba16Unorm => rgba
-                    .into_iter()
-                    .flat_map(|c| clamp_u16(c).to_le_bytes())
-                    .collect(),
-                ColorFormat::Rgba16Snorm => rgba
-                    .into_iter()
-                    .flat_map(|c| clamp_i16(c).to_le_bytes())
-                    .collect(),
-                ColorFormat::Rgba16Uint => rgba
-                    .into_iter()
-                    .flat_map(|c| clamp_u16_int(c).to_le_bytes())
-                    .collect(),
-                ColorFormat::Rgba16Sint => rgba
-                    .into_iter()
-                    .flat_map(|c| clamp_i16_int(c).to_le_bytes())
-                    .collect(),
-                ColorFormat::Rgba16F => rgba
-                    .iter()
-                    .flat_map(|&c| f32_to_f16(c).to_le_bytes())
-                    .collect(),
-                ColorFormat::R32Sint => clamp_i32_int(rgba[0]).to_le_bytes().to_vec(),
-                ColorFormat::Rg32Uint => [clamp_u32_int(rgba[0]), clamp_u32_int(rgba[1])]
-                    .into_iter()
-                    .flat_map(u32::to_le_bytes)
-                    .collect(),
-                ColorFormat::Rg32Sint => [clamp_i32_int(rgba[0]), clamp_i32_int(rgba[1])]
-                    .into_iter()
-                    .flat_map(i32::to_le_bytes)
-                    .collect(),
-                ColorFormat::Rg32Sfloat => [rgba[0], rgba[1]]
-                    .into_iter()
-                    .flat_map(f32::to_le_bytes)
-                    .collect(),
-                ColorFormat::Rgba32Uint => rgba
-                    .into_iter()
-                    .flat_map(|c| clamp_u32_int(c).to_le_bytes())
-                    .collect(),
-                ColorFormat::Rgba32Sint => rgba
-                    .into_iter()
-                    .flat_map(|c| clamp_i32_int(c).to_le_bytes())
-                    .collect(),
-                ColorFormat::Rgba32F => rgba
-                    .iter()
-                    .flat_map(|&c| c.to_le_bytes())
-                    .collect(),
-            },
-            DirectImageKind::StorageOnly { desc_format, .. } => match desc_format {
-                atrium_rdna4_cmd::descriptors::ImageFormat::R32Uint => {
-                    let v = rgba[0].round().clamp(0.0, u32::MAX as f32) as u32;
-                    v.to_le_bytes().to_vec()
-                }
-                _ => rgba[0].to_le_bytes().to_vec(),
-            },
-            DirectImageKind::DepthStencil {
-                db_format: atrium_rdna4_cmd::graphics::DepthStencilFormat::D16Unorm,
-                ..
-            } => {
-                let d16 = (rgba[0].clamp(0.0, 1.0) * 65_535.0 + 0.5) as u16;
-                d16.to_le_bytes().to_vec()
-            }
-            DirectImageKind::DepthStencil { .. } => rgba[0].to_le_bytes().to_vec(),
-            DirectImageKind::BlockCompressed { .. } => Vec::new(),
-        }
-    }
 
     struct DirectBuffer {
         // Drop mapped view BEFORE destroying the underlying BO.
@@ -5863,7 +5922,7 @@ mod hw {
                         let cmd =
                             ClearColorImageCmd::from_bytes(body).map_err(|e| e.to_string())?;
                         let iid = ResourceId(cmd.image_id);
-                        let (kind, samples, width, height, mip_levels, array_layers, base_va, logical_bytes, layout) = {
+                        let (kind, samples, tiled_64kb, width, height, mip_levels, array_layers, base_va, logical_bytes, layout) = {
                             let t = st
                                 .targets
                                 .get(&iid)
@@ -5877,6 +5936,7 @@ mod hw {
                             (
                                 t.kind,
                                 t.samples,
+                                t.tiled_64kb,
                                 t.width,
                                 t.height,
                                 t.mip_levels,
@@ -5894,8 +5954,7 @@ mod hw {
                             1,
                             "ClearColorImage",
                         )?;
-                        let rgba = cmd.clear_words.map(f32::from_bits);
-                        let pix = encode_color_pixel(kind, rgba);
+                        let pix = encode_clear_color_pixel(kind, cmd.clear_words);
                         let dma_word = match pix.len() {
                             1 => Some(u32::from_le_bytes([pix[0]; 4])),
                             2 => Some(u32::from_le_bytes([pix[0], pix[1], pix[0], pix[1]])),
@@ -5913,8 +5972,9 @@ mod hw {
                             _ => None,
                         };
                         if let Some(word) = dma_word {
-                            if samples == 4 {
+                            if samples == 4 || tiled_64kb {
                                 if logical_bytes >= 4 && logical_bytes % 4 == 0 {
+                                    comp_blob.acquire_all();
                                     comp_blob.dma_fill(base_va, logical_bytes, word);
                                     comp_blob.acquire_all();
                                     comp_has_work = true;
@@ -5947,6 +6007,7 @@ mod hw {
                                                         &mut pending_compute_queries,
                                                     )?;
                                                 }
+                                                comp_blob.acquire_all();
                                                 comp_blob.dma_fill(sub_va, sub_bytes, word);
                                                 comp_blob.acquire_all();
                                                 comp_has_work = true;
@@ -5964,7 +6025,7 @@ mod hw {
                                 &mut comp_flushed,
                                 &mut pending_compute_queries,
                             )?;
-                            if samples == 4 {
+                            if samples == 4 || tiled_64kb {
                                 st.fill_target_rect_bytes(iid, 0, 0, width, height, &pix)?;
                             } else {
                                 for r in &resolved {
@@ -11408,5 +11469,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn clear_color_image_handles_integer_words_and_128x128_tiled_footprint() {
+        use crate::tier3_rdna4::direct_wave_a::{compute_image_footprint, vk_format_to_image_kind};
+        use aqueduct_gpu::ids::ResourceId;
+        let rgba8_unorm = vk_format_to_image_kind(37).unwrap();
+        assert_eq!(
+            encode_clear_color_pixel(
+                rgba8_unorm,
+                [1.0f32.to_bits(), 0.0f32.to_bits(), 0.5f32.to_bits(), 1.0f32.to_bits()],
+            ),
+            vec![255, 0, 128, 255]
+        );
+
+        let r32_sint = vk_format_to_image_kind(99).unwrap();
+        assert_eq!(
+            encode_clear_color_pixel(r32_sint, [(-42i32) as u32, 0, 0, 0]),
+            (-42i32).to_le_bytes().to_vec()
+        );
+
+        let rgba8_uint = vk_format_to_image_kind(41).unwrap();
+        assert_eq!(
+            encode_clear_color_pixel(rgba8_uint, [7, 255, 19, 250]),
+            vec![7, 255, 19, 250]
+        );
+
+        let rgba32_uint = vk_format_to_image_kind(107).unwrap();
+        assert_eq!(
+            encode_clear_color_pixel(rgba32_uint, [1, 2, 3, 4]),
+            [1u32, 2, 3, 4].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<u8>>()
+        );
+
+        let fp128 = compute_image_footprint(&aqueduct_gpu::payloads::ImageCreatePayload {
+            image_id: ResourceId(1),
+            backing_region: ResourceId(0),
+            region_offset: 0,
+            format: 37, // VK_FORMAT_R8G8B8A8_UNORM
+            width: 128,
+            height: 128,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            samples: 1,
+            usage: 0x1f,
+        })
+        .unwrap();
+        assert!(fp128.tiled_64kb);
+        assert_eq!(fp128.layout.mip_pitches, vec![0]);
+        assert_eq!(fp128.layout.total_bytes, 65_536);
     }
 }

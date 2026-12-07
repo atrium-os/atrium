@@ -570,3 +570,82 @@ fn fragment_primitive_id_and_ngg_gs_prim_export() {
     assert!(vs_text.contains("BUFFER_STORE_B128"), "expected NGG prim export to attribute ring:\n{vs_text}");
     assert!(vs_text.contains("EXPORT"), "\n{vs_text}");
 }
+
+#[test]
+fn bvec2_bvec3_bvec4_construct_select_and_store_compile() {
+    use rspirv::binary::Assemble;
+    use rspirv::spirv::{
+        AddressingModel, Capability, Decoration, ExecutionModel, FunctionControl, MemoryModel,
+        StorageClass,
+    };
+
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let bool_t = b.type_bool();
+    let u32_t = b.type_int(32, 0);
+    let bvec2_t = b.type_vector(bool_t, 2);
+    let bvec3_t = b.type_vector(bool_t, 3);
+    let bvec4_t = b.type_vector(bool_t, 4);
+    let uvec4_t = b.type_vector(u32_t, 4);
+    let rt_arr = b.type_runtime_array(uvec4_t);
+    b.decorate(rt_arr, Decoration::ArrayStride, [rspirv::dr::Operand::LiteralBit32(16)]);
+    let buf_struct = b.type_struct([rt_arr]);
+    b.decorate(buf_struct, Decoration::BufferBlock, []);
+    b.member_decorate(buf_struct, 0, Decoration::Offset, [rspirv::dr::Operand::LiteralBit32(0)]);
+    let p_buf = b.type_pointer(None, StorageClass::Uniform, buf_struct);
+    let p_uvec4 = b.type_pointer(None, StorageClass::Uniform, uvec4_t);
+    let ssbo = b.variable(p_buf, None, StorageClass::Uniform, None);
+    b.decorate(ssbo, Decoration::DescriptorSet, [rspirv::dr::Operand::LiteralBit32(0)]);
+    b.decorate(ssbo, Decoration::Binding, [rspirv::dr::Operand::LiteralBit32(0)]);
+
+    let c0 = b.constant_bit32(u32_t, 0);
+    let c1 = b.constant_bit32(u32_t, 1);
+    let c_true = b.constant_true(bool_t);
+    let c_false = b.constant_false(bool_t);
+    let fn_t = b.type_function(void, []);
+    let main = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+
+    let p0 = b.access_chain(p_uvec4, None, ssbo, [c0, c0]).unwrap();
+    let loaded = b.load(uvec4_t, None, p0, None, []).unwrap();
+    let lx = b.composite_extract(u32_t, None, loaded, [0]).unwrap();
+    let cmp0 = b.i_equal(bool_t, None, lx, c0).unwrap();
+    let cmp1 = b.i_equal(bool_t, None, lx, c1).unwrap();
+
+    let bv2_a = b.composite_construct(bvec2_t, None, [cmp0, cmp1]).unwrap();
+    let bv2_b = b.composite_construct(bvec2_t, None, [c_true, c_false]).unwrap();
+    let bv2_sel = b.select(bvec2_t, None, bv2_a, bv2_a, bv2_b).unwrap();
+    let s0 = b.composite_extract(bool_t, None, bv2_sel, [0]).unwrap();
+    let s1 = b.composite_extract(bool_t, None, bv2_sel, [1]).unwrap();
+    let bv3 = b.composite_construct(bvec3_t, None, [s0, s1, c_true]).unwrap();
+    let s2 = b.composite_extract(bool_t, None, bv3, [2]).unwrap();
+    let bv4 = b.composite_construct(bvec4_t, None, [s0, s1, s2, c_false]).unwrap();
+    let b0 = b.composite_extract(bool_t, None, bv4, [0]).unwrap();
+    let b1 = b.composite_extract(bool_t, None, bv4, [1]).unwrap();
+    let b2 = b.composite_extract(bool_t, None, bv4, [2]).unwrap();
+    let b3 = b.composite_extract(bool_t, None, bv4, [3]).unwrap();
+    let w0 = b.select(u32_t, None, b0, c1, c0).unwrap();
+    let w1 = b.select(u32_t, None, b1, c1, c0).unwrap();
+    let w2 = b.select(u32_t, None, b2, c1, c0).unwrap();
+    let w3 = b.select(u32_t, None, b3, c1, c0).unwrap();
+    let out_v = b.composite_construct(uvec4_t, None, [w0, w1, w2, w3]).unwrap();
+    let p1 = b.access_chain(p_uvec4, None, ssbo, [c0, c1]).unwrap();
+    b.store(p1, out_v, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute, main, "main", []);
+    b.execution_mode(main, rspirv::spirv::ExecutionMode::LocalSize, [1, 1, 1]);
+
+    let bytes: Vec<u8> = b.module().assemble().iter().flat_map(|w| w.to_le_bytes()).collect();
+    let ir = atrium_spv_frontend::translate(&bytes).unwrap();
+    let mut gir = atrium_gir::build::build(&ir, 0).unwrap();
+    atrium_gir::verify::verify(&gir).expect("GIR verification must accept bvec2/3/4 construct and select");
+    passes::optimize(&mut gir);
+    let bin = compile(&gir).unwrap();
+    let text = listing(&bin.code);
+    assert!(!text.contains('<'), "decode error:\n{text}");
+}

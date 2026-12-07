@@ -4223,20 +4223,34 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties(
                 | F::STORAGE_TEXEL_BUFFER;
         }
         Fmt::R32G32B32A32_SFLOAT if pd_inst.is_some_and(|i| i.full_graphics) => {
+            let as_vb = if pd_inst.is_some_and(|i| i.ray_query || i.ray_tracing_pipeline) {
+                F::ACCELERATION_STRUCTURE_VERTEX_BUFFER_KHR
+            } else {
+                F::empty()
+            };
             props.optimal_tiling_features = color_features | F::STORAGE_IMAGE;
             props.linear_tiling_features  = color_features | F::STORAGE_IMAGE;
             props.buffer_features = F::VERTEX_BUFFER
                 | F::UNIFORM_TEXEL_BUFFER
-                | F::STORAGE_TEXEL_BUFFER;
+                | F::STORAGE_TEXEL_BUFFER
+                | as_vb;
         }
         Fmt::R32_UINT       | Fmt::R32_SINT       | Fmt::R32_SFLOAT
         | Fmt::R32G32_UINT  | Fmt::R32G32_SINT  | Fmt::R32G32_SFLOAT
         | Fmt::R32G32B32_UINT | Fmt::R32G32B32_SINT | Fmt::R32G32B32_SFLOAT
         | Fmt::R32G32B32A32_UINT | Fmt::R32G32B32A32_SINT
         | Fmt::R32G32B32A32_SFLOAT => {
+            let as_vb = if pd_inst.is_some_and(|i| i.ray_query || i.ray_tracing_pipeline)
+                && matches!(format, Fmt::R32G32B32_SFLOAT | Fmt::R32G32B32A32_SFLOAT)
+            {
+                F::ACCELERATION_STRUCTURE_VERTEX_BUFFER_KHR
+            } else {
+                F::empty()
+            };
             props.buffer_features = F::VERTEX_BUFFER
                 | F::UNIFORM_TEXEL_BUFFER
-                | F::STORAGE_TEXEL_BUFFER;
+                | F::STORAGE_TEXEL_BUFFER
+                | as_vb;
         }
         _ => {}
     }
@@ -5129,7 +5143,23 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties2(
     let p_next = std::ptr::read_unaligned(base.add(8) as *const *mut c_void);
     let inner = base.add(16) as *mut ash::vk::FormatProperties;
     vkGetPhysicalDeviceFormatProperties(physical_device, format, inner);
-    let _ = walk_p_next_chain(p_next);
+    let fp = std::ptr::read_unaligned(inner);
+    let linear = ash::vk::FormatFeatureFlags2::from_raw(u64::from(fp.linear_tiling_features.as_raw()));
+    let optimal = ash::vk::FormatFeatureFlags2::from_raw(u64::from(fp.optimal_tiling_features.as_raw()));
+    let buffer = ash::vk::FormatFeatureFlags2::from_raw(u64::from(fp.buffer_features.as_raw()));
+    for_each_pnext_mut(p_next, |s_type, node| {
+        if s_type == ash::vk::StructureType::FORMAT_PROPERTIES_3 {
+            // SAFETY: sType identifies a writable VkFormatProperties3 node.
+            write_pnext_node(node, |next| ash::vk::FormatProperties3 {
+                s_type: ash::vk::StructureType::FORMAT_PROPERTIES_3,
+                p_next: next,
+                linear_tiling_features: linear,
+                optimal_tiling_features: optimal,
+                buffer_features: buffer,
+                ..Default::default()
+            });
+        }
+    });
 }
 
 #[no_mangle]
@@ -19719,6 +19749,54 @@ devices: Vec::new(),
             },
             VK_ERROR_FORMAT_NOT_SUPPORTED,
         );
+
+        // When RT / accel_struct is absent, ACCELERATION_STRUCTURE_VERTEX_BUFFER_KHR is not advertised.
+        unsafe { vkGetPhysicalDeviceFormatProperties(compute_phys, vk::Format::R32G32B32_SFLOAT, &mut fp); }
+        assert!(!fp.buffer_features.contains(vk::FormatFeatureFlags::ACCELERATION_STRUCTURE_VERTEX_BUFFER_KHR));
+
+        // When RT (ray_query / ray_tracing_pipeline) + full_graphics is active, both float3/float4
+        // advertise ACCELERATION_STRUCTURE_VERTEX_BUFFER_KHR in FormatProperties and FormatProperties3.
+        let mut rt_inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: true,
+            ray_query: true,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
+            shader_i8_i16_dot: false,
+            extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
+            timeline: std::sync::atomic::AtomicU64::new(0),
+            devices: Vec::new(),
+        };
+        let rt_pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu::backends::GpuVendor::Amd,
+            backend_generation: 0x1201,
+            instance: &mut rt_inst as *mut AtriumInstance,
+        };
+        let rt_phys: VkPhysicalDevice = &rt_pd as *const _ as *mut _;
+        for fmt in [vk::Format::R32G32B32_SFLOAT, vk::Format::R32G32B32A32_SFLOAT] {
+            let mut fp3 = vk::FormatProperties3::default();
+            let mut fp2 = vk::FormatProperties2::default()
+                .push_next(&mut fp3);
+            unsafe {
+                vkGetPhysicalDeviceFormatProperties2(rt_phys, fmt, (&mut fp2 as *mut vk::FormatProperties2).cast());
+            }
+            assert!(fp2.format_properties.buffer_features.contains(vk::FormatFeatureFlags::ACCELERATION_STRUCTURE_VERTEX_BUFFER_KHR));
+            assert!(fp3.buffer_features.contains(vk::FormatFeatureFlags2::ACCELERATION_STRUCTURE_VERTEX_BUFFER_KHR));
+        }
     }
 
     #[test]

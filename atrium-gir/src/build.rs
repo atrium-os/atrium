@@ -555,6 +555,18 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn coerce_vec_elem(&mut self, r: &mut Region, v: ValueId, dst_scalar: Scalar) -> ValueId {
+        let vt = self.out.ty(v);
+        if dst_scalar == Scalar::I32 && vt == Ty::BOOL {
+            self.as_data(r, v)
+        } else if dst_scalar == Scalar::Bool && vt == Ty::I32 {
+            let z = self.konst(0, Ty::I32);
+            self.emit(r, Ty::BOOL, Op::Cmp(CmpOp::INe, v, z))
+        } else {
+            v
+        }
+    }
+
     /// Apply `mk` per component when `res` is a vector.
     fn map_n(&mut self, r: &mut Region, res: Ty, args: &[ValueId], mk: &dyn Fn(&[ValueId]) -> Op) -> ValueId {
         if res.comps() == 1 {
@@ -632,7 +644,8 @@ impl<'a> Builder<'a> {
                 for e in elems {
                     let x = self.val(e)?;
                     for i in 0..self.out.ty(x).comps() {
-                        parts.push(self.comp(r, x, i));
+                        let c = self.comp(r, x, i);
+                        parts.push(self.coerce_vec_elem(r, c, t.scalar()));
                     }
                 }
                 if parts.len() != t.comps() {
@@ -816,15 +829,32 @@ impl<'a> Builder<'a> {
             S::Select { cond, t_val, f_val } => {
                 let (c, t, f) = (self.val(cond)?, self.val(t_val)?, self.val(f_val)?);
                 let res = rt()?;
-                if res.comps() > 1 && self.out.ty(c).comps() == 1 {
+                let cond_as_bool = |me: &mut Self, r: &mut Region, cv: ValueId| -> ValueId {
+                    if me.out.ty(cv) == Ty::BOOL {
+                        cv
+                    } else {
+                        let z = me.konst(0, Ty::I32);
+                        me.emit(r, Ty::BOOL, Op::Cmp(CmpOp::INe, cv, z))
+                    }
+                };
+                if res.comps() == 1 {
+                    let cb = cond_as_bool(self, r, c);
+                    let ts = self.coerce_vec_elem(r, t, res.scalar());
+                    let fs = self.coerce_vec_elem(r, f, res.scalar());
+                    Val::V(self.emit(r, res, Op::Select(cb, ts, fs)))
+                } else {
                     let mut parts = vec![];
+                    let scalar_cond = self.out.ty(c).comps() == 1;
                     for i in 0..res.comps() {
-                        let (ti, fi) = (self.comp(r, t, i), self.comp(r, f, i));
-                        parts.push(self.emit(r, Ty::S(res.scalar()), Op::Select(c, ti, fi)));
+                        let ci = if scalar_cond { c } else { self.comp(r, c, i) };
+                        let cb = cond_as_bool(self, r, ci);
+                        let ti_raw = self.comp(r, t, i);
+                        let fi_raw = self.comp(r, f, i);
+                        let ti = self.coerce_vec_elem(r, ti_raw, res.scalar());
+                        let fi = self.coerce_vec_elem(r, fi_raw, res.scalar());
+                        parts.push(self.emit(r, Ty::S(res.scalar()), Op::Select(cb, ti, fi)));
                     }
                     Val::V(self.emit(r, res, Op::Construct(parts)))
-                } else {
-                    Val::V(self.map_n(r, res, &[c, t, f], &|x| Op::Select(x[0], x[1], x[2])))
                 }
             }
             S::ConvertSToF(a) | S::ConvertUToF(a) | S::ConvertFToS(a) | S::ConvertFToU(a) => {
@@ -967,18 +997,24 @@ impl<'a> Builder<'a> {
             S::VectorInsert { vector, scalar, index } => {
                 let (v, s) = (self.val(vector)?, self.val(scalar)?);
                 let t = rt()?;
-                let parts: Vec<ValueId> = (0..t.comps()).map(|i| if i == *index as usize { s } else { self.comp(r, v, i) }).collect();
+                let parts: Vec<ValueId> = (0..t.comps())
+                    .map(|i| {
+                        let elem = if i == *index as usize { s } else { self.comp(r, v, i) };
+                        self.coerce_vec_elem(r, elem, t.scalar())
+                    })
+                    .collect();
                 Val::V(self.emit(r, t, Op::Construct(parts)))
             }
             S::VectorShuffle { src1, src2, components } => {
                 let (a, b) = (self.val(src1)?, self.val(src2)?);
                 let na = self.out.ty(a).comps();
+                let t = rt()?;
                 let mut parts = vec![];
                 for &c in components {
                     let c = c as usize;
-                    parts.push(if c < na { self.comp(r, a, c) } else { self.comp(r, b, c - na) });
+                    let elem = if c < na { self.comp(r, a, c) } else { self.comp(r, b, c - na) };
+                    parts.push(self.coerce_vec_elem(r, elem, t.scalar()));
                 }
-                let t = rt()?;
                 Val::V(if parts.len() == 1 { parts[0] } else { self.emit(r, t, Op::Construct(parts)) })
             }
             S::Dot(a, b) => {

@@ -443,6 +443,7 @@ fn translate_spec_constant_op(
                 167 => SpvOp::LogicalAnd,
                 168 => SpvOp::LogicalNot,
                 169 => SpvOp::Select,
+                81 => SpvOp::CompositeExtract,
                 _ => return Err(FrontendError::Unsupported(format!(
                     "SpecConstantOp sub-opcode literal {v} not recognised"))),
             }
@@ -654,6 +655,70 @@ fn translate_spec_constant_op(
                 FrontendError::Malformed(format!(
                     "SpecConstantOp Select operand {pick} not resolved")))?;
             StoredConstant { type_id, kind: sc.kind.clone() }
+        }
+        SpvOp::CompositeExtract => {
+            let comp_id = match inst.operands.get(1) {
+                Some(Operand::IdRef(id)) => *id,
+                other => {
+                    return Err(FrontendError::Malformed(format!(
+                        "SpecConstantOp CompositeExtract expected composite IdRef, got {other:?}"
+                    )));
+                }
+            };
+            let indices: Vec<u32> = inst
+                .operands
+                .iter()
+                .skip(2)
+                .map(|op| match op {
+                    Operand::LiteralBit32(idx) => Ok(*idx),
+                    other => Err(FrontendError::Malformed(format!(
+                        "SpecConstantOp CompositeExtract expected literal index, got {other:?}"
+                    ))),
+                })
+                .collect::<Result<_, _>>()?;
+            if indices.is_empty() || indices.len() > 8 {
+                return Err(FrontendError::Malformed(format!(
+                    "SpecConstantOp CompositeExtract index count {} not in 1..=8",
+                    indices.len()
+                )));
+            }
+            let mut cur = ctx.constants.get(&comp_id).ok_or_else(|| {
+                FrontendError::Malformed(format!(
+                    "SpecConstantOp CompositeExtract operand {comp_id} not a resolved constant"
+                ))
+            })?;
+            for idx in indices {
+                match &cur.kind {
+                    ConstantKind::Composite(elems) => {
+                        let elem_id = elems.get(idx as usize).copied().ok_or_else(|| {
+                            FrontendError::Malformed(format!(
+                                "SpecConstantOp CompositeExtract index {idx} out of bounds (len {})",
+                                elems.len()
+                            ))
+                        })?;
+                        cur = ctx.constants.get(&elem_id).ok_or_else(|| {
+                            FrontendError::Malformed(format!(
+                                "SpecConstantOp CompositeExtract element {elem_id} not resolved"
+                            ))
+                        })?;
+                    }
+                    ConstantKind::Null => {
+                        return Ok(StoredConstant {
+                            type_id,
+                            kind: ConstantKind::Null,
+                        });
+                    }
+                    ConstantKind::Scalar(op) => {
+                        return Err(FrontendError::Malformed(format!(
+                            "SpecConstantOp CompositeExtract indexed into scalar {op:?}"
+                        )));
+                    }
+                }
+            }
+            StoredConstant {
+                type_id,
+                kind: cur.kind.clone(),
+            }
         }
         other => return Err(FrontendError::Unsupported(format!(
             "SpecConstantOp sub-opcode {other:?} not supported"))),
@@ -963,5 +1028,67 @@ mod tests {
         assert_eq!(get_val(i8_udiv), 120); // 240 / 2 = 120
         assert_eq!(get_val(u8_sdiv), 228); // (-56 / 2 = -28) as u8 = 228
         assert_eq!(get_val(i8_umod), 40); // 240 % 100 = 40
+    }
+
+    #[test]
+    fn spec_constant_op_composite_extract_workgroup_size() {
+        let mut b = Builder::new();
+        b.set_version(1, 3);
+        b.capability(rspirv::spirv::Capability::Shader);
+        b.memory_model(
+            rspirv::spirv::AddressingModel::Logical,
+            rspirv::spirv::MemoryModel::GLSL450,
+        );
+        let u32_ty = b.type_int(32, 0);
+        let uvec3_ty = b.type_vector(u32_ty, 3);
+        let sx = b.spec_constant_bit32(u32_ty, 32);
+        let sy = b.spec_constant_bit32(u32_ty, 4);
+        let sz = b.spec_constant_bit32(u32_ty, 1);
+        let wg = b.spec_constant_composite(uvec3_ty, [sx, sy, sz]);
+
+        let extract_lane = |b: &mut Builder, idx: u32| -> Word {
+            let id = b.spec_constant_op(u32_ty, SpvOp::CompositeExtract);
+            let inst = b.module_mut().types_global_values.last_mut().unwrap();
+            inst.operands.push(Operand::IdRef(wg));
+            inst.operands.push(Operand::LiteralBit32(idx));
+            id
+        };
+        let lx = extract_lane(&mut b, 0);
+        let ly = extract_lane(&mut b, 1);
+        let lz = extract_lane(&mut b, 2);
+
+        let module = b.module();
+        let types = TypeContext::build(&module).expect("types");
+        let ctx = ConstantContext::build(&module, &types).expect("constants");
+        let get_val = |id| match &ctx.get(id).unwrap().kind {
+            ConstantKind::Scalar(Op::ConstInt { value, .. }) => *value,
+            other => panic!("expected ConstInt, got {other:?}"),
+        };
+        assert_eq!(get_val(lx), 32);
+        assert_eq!(get_val(ly), 4);
+        assert_eq!(get_val(lz), 1);
+
+        // Out-of-bounds index must fail cleanly with Malformed error.
+        let mut b_oob = Builder::new();
+        b_oob.set_version(1, 3);
+        b_oob.capability(rspirv::spirv::Capability::Shader);
+        b_oob.memory_model(
+            rspirv::spirv::AddressingModel::Logical,
+            rspirv::spirv::MemoryModel::GLSL450,
+        );
+        let u32_ty2 = b_oob.type_int(32, 0);
+        let uvec3_ty2 = b_oob.type_vector(u32_ty2, 3);
+        let c1 = b_oob.spec_constant_bit32(u32_ty2, 1);
+        let wg2 = b_oob.spec_constant_composite(uvec3_ty2, [c1, c1, c1]);
+        let _oob = b_oob.spec_constant_op(u32_ty2, SpvOp::CompositeExtract);
+        let inst2 = b_oob.module_mut().types_global_values.last_mut().unwrap();
+        inst2.operands.push(Operand::IdRef(wg2));
+        inst2.operands.push(Operand::LiteralBit32(3));
+        let mod_oob = b_oob.module();
+        let types2 = TypeContext::build(&mod_oob).expect("types2");
+        assert!(matches!(
+            ConstantContext::build(&mod_oob, &types2),
+            Err(FrontendError::Malformed(_))
+        ));
     }
 }
