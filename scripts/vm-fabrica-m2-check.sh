@@ -136,6 +136,7 @@ ok "staged binaries + etc/atrium.devfs.rules + etc/jaild.policy.toml (sha256 ver
 echo "=== 1. guest kernel prerequisites, real live atrium-jaild serve, and signed c-dev@1 layer"
 V "env B='$B' SOCKDIR='$SOCKDIR' SOCK='$SOCK' STATE='$STATE' PIDFILE='$PIDFILE' sh -s" <<'GUEST_SETUP' || gate_abort "guest prerequisite setup failed"
 set -e
+install -d -m 0755 -o root -g wheel /usr/local/bin /usr/local/sbin /usr/local/libexec
 install -m 0755 -o root -g wheel "$B/atrium-jaild" /usr/local/bin/atrium-jaild
 install -m 0755 -o root -g wheel "$B/fabrica" /usr/local/bin/fabrica
 install -m 0755 -o root -g wheel "$B/opifex" /usr/local/bin/opifex
