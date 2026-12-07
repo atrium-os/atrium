@@ -925,17 +925,23 @@ proc-macros, build servers, and third-party catalog entries may all be malicious
     `opifex-sheet` (20 lib + 5 `opifex-sheetd`); 0 warnings under `RUSTFLAGS="-D warnings"`;
     `python3 scripts/licence-audit.py portcullis` and `opifex-sheet` clean (0 failing, 0 new
     external crates); host CI recipe + publish pipeline gate `scripts/fabrica-recipes-check.sh`
-    (**85 ok, 0 failed**); FreeBSD guest gates `scripts/vm-fabrica-check.sh`, live
+    (`85 ok, 0 failed`); FreeBSD guest gates `scripts/vm-fabrica-check.sh`, live
     non-dry-run `jaild` gate `scripts/vm-fabrica-m2-check.sh` (**36 ok, 0 failed**), and live
     interactive sheet E2E gate `scripts/vm-fabrica-sheet-check.sh` (**28 ok, 0 failed**).
+  - **Hostkey `amd64` KVM (`ATRIUM-NODEBUG #0 atrium-os-456c30b0356c`, FreeBSD `16.0-CURRENT`):**
+    with `kern.racct.enable=1` and live `security.jail.param.sysfil.mode` enforcing
+    `[sysfil_class_modes] develop = 2`, all three Fabrica gates passed **149/149**
+    (`scripts/fabrica-recipes-check.sh` **85 ok, 0 failed** at `b907eb8`;
+    `scripts/vm-fabrica-m2-check.sh` **36 ok, 0 failed** at `405cda3`;
+    `scripts/vm-fabrica-sheet-check.sh` **28 ok, 0 failed** at `405cda3`, evidence
+    `hostkey:/root/evidence/fabrica-20261207T043329Z`).
 
 ### 8.2 Remaining work
 
-- Rehearse full Atrium-kernel `jail-sysfil` (`security.jail.param.sysfil.mode` enforcing the
-  `develop` class) + signed production `rust` toolchain-layer E2E rebuild on a full Atrium
-  devroot guest (the live FreeBSD 15.2-STABLE gates exercised a real signed `c-dev@1` layer
-  and `jaild`'s graceful `sysfil_on_this_kernel` fallback without weakening
-  `etc/jaild.policy.toml`).
+- Rehearse a signed production `rust` toolchain-layer Cargo app rebuild on a devroot guest
+  (live `jail-sysfil` `[sysfil_class_modes] develop = 2` enforcement across CMake/cc build
+  jails + `VerifiedMatch`/`Diverged` installs is now verified on Hostkey Atrium
+  `16.0-CURRENT` `ATRIUM-NODEBUG`).
 - Re-run the interactive `opifex-sheetd` E2E flow against real `frescod` once the unrelated
   upstream Vulkan breakage in `atrium-gpu-app` (`missing field 'descriptor_arrays'`) is
   resolved (until then, `scripts/vm-fabrica-sheet-check.sh` exercises the exact real
