@@ -569,11 +569,20 @@ fn translate_inst(
                     "function-body OpVariable with storage {storage:?}                      (only Function supported)",
                 )));
             }
-            if spv_inst.operands.len() > 1 {
-                return Err(FrontendError::Unsupported(
-                    "OpVariable initializer not supported (store                      explicitly)".to_string(),
+            if spv_inst.operands.len() > 2 {
+                return Err(FrontendError::Malformed(
+                    "OpVariable has too many operands".to_string(),
                 ));
             }
+            let init_id = match spv_inst.operands.get(1) {
+                Some(Operand::IdRef(id)) => Some(*id),
+                Some(other) => {
+                    return Err(FrontendError::Malformed(format!(
+                        "OpVariable expected IdRef initializer, got {other:?}",
+                    )))
+                }
+                None => None,
+            };
             // Pointee type + size.
             let ptr_raw = types.get_raw(ptr_ty_id)?;
             let pointee_id = match (ptr_raw.class.opcode,
@@ -611,9 +620,41 @@ fn translate_inst(
             ptr_pointee.insert(result_id, pointee_id);
             insts.push(Inst {
                 op: Op::LocalAlloc { offset, bytes },
-                result: Some(value),
+                result: Some(value.clone()),
                 source_spirv_offset,
             });
+            if let Some(init_id) = init_id {
+                if let Some(stored) = constants.get(init_id) {
+                    if types.get(stored.type_id).is_err() {
+                        let mut leaf_stores = 0usize;
+                        store_aggregate_constant(
+                            &value,
+                            crate::types::translate_storage(storage)?,
+                            pointee_id,
+                            Some(init_id),
+                            0,
+                            0,
+                            &mut leaf_stores,
+                            types,
+                            constants,
+                            id_map,
+                            next_value_id,
+                            insts,
+                            source_spirv_offset,
+                        )?;
+                        return Ok(());
+                    }
+                }
+                let init_val = resolve_value(
+                    init_id, types, constants, id_map, next_value_id, insts,
+                    source_spirv_offset,
+                )?;
+                insts.push(Inst {
+                    op: Op::Store { ptr: value, value: init_val },
+                    result: None,
+                    source_spirv_offset,
+                });
+            }
             Ok(())
         }
 
@@ -744,6 +785,34 @@ fn translate_inst(
                     source_spirv_offset,
                 )?,
             };
+            if let Some(stored) = constants.get(value_id) {
+                if types.get(stored.type_id).is_err() {
+                    let ptr_sc = match &ptr_value.ty {
+                        Type::Pointer(sc, _) => *sc,
+                        other => {
+                            return Err(FrontendError::Malformed(format!(
+                                "aggregate Store target is not a pointer: {other:?}"
+                            )))
+                        }
+                    };
+                    let mut leaf_stores = 0usize;
+                    return store_aggregate_constant(
+                        &ptr_value,
+                        ptr_sc,
+                        stored.type_id,
+                        Some(value_id),
+                        0,
+                        0,
+                        &mut leaf_stores,
+                        types,
+                        constants,
+                        id_map,
+                        next_value_id,
+                        insts,
+                        source_spirv_offset,
+                    );
+                }
+            }
             let value_value = resolve_value(
                 value_id, types, constants, id_map, next_value_id, insts,
                 source_spirv_offset,
@@ -8696,6 +8765,306 @@ fn resolve_ray_query(
 }
 
 const MAX_LOCAL_TYPE_DEPTH: u32 = 32;
+const MAX_AGGREGATE_CONST_DEPTH: u32 = 8;
+const MAX_AGGREGATE_LEAF_STORES: usize = 1024;
+
+#[allow(clippy::too_many_arguments)]
+fn store_aggregate_constant(
+    ptr_value: &Value,
+    ptr_sc: atrium_spv_ir::StorageClass,
+    type_id: Word,
+    const_id: Option<Word>,
+    base_byte_offset: u32,
+    depth: u32,
+    leaf_stores: &mut usize,
+    types: &TypeContext,
+    constants: &ConstantContext,
+    id_map: &mut HashMap<Word, Value>,
+    next_value_id: &mut u32,
+    insts: &mut Vec<Inst>,
+    source_spirv_offset: u32,
+) -> Result<(), FrontendError> {
+    if depth > MAX_AGGREGATE_CONST_DEPTH {
+        return Err(FrontendError::Unsupported(format!(
+            "aggregate constant store nesting depth {depth} exceeds {MAX_AGGREGATE_CONST_DEPTH}"
+        )));
+    }
+    if let Ok(leaf_ty) = types.get(type_id).cloned() {
+        *leaf_stores += 1;
+        if *leaf_stores > MAX_AGGREGATE_LEAF_STORES {
+            return Err(FrontendError::Unsupported(format!(
+                "aggregate constant store leaf count exceeds {MAX_AGGREGATE_LEAF_STORES}"
+            )));
+        }
+        let val = match const_id {
+            Some(cid) => resolve_value(
+                cid,
+                types,
+                constants,
+                id_map,
+                next_value_id,
+                insts,
+                source_spirv_offset,
+            )?,
+            None => {
+                let v = fresh_value(leaf_ty.clone(), next_value_id);
+                insts.push(Inst {
+                    op: Op::ConstNull,
+                    result: Some(v.clone()),
+                    source_spirv_offset,
+                });
+                v
+            }
+        };
+        let dst_ptr = if base_byte_offset == 0
+            && matches!(&ptr_value.ty, Type::Pointer(_, inner) if **inner == leaf_ty)
+        {
+            ptr_value.clone()
+        } else {
+            let pid = ValueId(*next_value_id);
+            *next_value_id += 1;
+            let pv = Value {
+                id: pid,
+                ty: Type::Pointer(ptr_sc, Box::new(leaf_ty)),
+            };
+            insts.push(Inst {
+                op: Op::AccessChain {
+                    base: ptr_value.clone(),
+                    byte_offset: base_byte_offset,
+                },
+                result: Some(pv.clone()),
+                source_spirv_offset,
+            });
+            pv
+        };
+        insts.push(Inst {
+            op: Op::Store {
+                ptr: dst_ptr,
+                value: val,
+            },
+            result: None,
+            source_spirv_offset,
+        });
+        return Ok(());
+    }
+
+    let const_kind = match const_id {
+        Some(cid) => {
+            let stored = constants.get(cid).ok_or_else(|| {
+                FrontendError::Malformed(format!(
+                    "aggregate constant store references unknown constant {cid}"
+                ))
+            })?;
+            stored.kind.clone()
+        }
+        None => ConstantKind::Null,
+    };
+
+    let raw = types.get_raw(type_id)?;
+    match raw.class.opcode {
+        SpvOp::TypeArray => {
+            let elem_type_id = match raw.operands.first() {
+                Some(Operand::IdRef(id)) => *id,
+                other => {
+                    return Err(FrontendError::Malformed(format!(
+                        "OpTypeArray missing element type id: {other:?}"
+                    )))
+                }
+            };
+            let len_id = match raw.operands.get(1) {
+                Some(Operand::IdRef(id)) => *id,
+                other => {
+                    return Err(FrontendError::Malformed(format!(
+                        "OpTypeArray missing length id: {other:?}"
+                    )))
+                }
+            };
+            let len = match constants.get(len_id).map(|c| &c.kind) {
+                Some(ConstantKind::Scalar(Op::ConstInt { value, .. })) => u32::try_from(*value)
+                    .map_err(|_| {
+                        FrontendError::Malformed(format!(
+                            "OpTypeArray has negative/overflow length {value}"
+                        ))
+                    })?,
+                other => {
+                    return Err(FrontendError::Unsupported(format!(
+                        "OpTypeArray non-integer constant length {other:?}"
+                    )))
+                }
+            };
+            if (len as usize) > MAX_AGGREGATE_LEAF_STORES {
+                return Err(FrontendError::Unsupported(format!(
+                    "aggregate constant array length {len} exceeds {MAX_AGGREGATE_LEAF_STORES}"
+                )));
+            }
+            let elem_stride = types.array_stride(type_id).unwrap_or_else(|| {
+                local_type_size(types, constants, elem_type_id).unwrap_or(0)
+            });
+            if elem_stride == 0 && len > 0 {
+                return Err(FrontendError::Unsupported(format!(
+                    "aggregate array element type {elem_type_id} has zero/unknown stride"
+                )));
+            }
+            match const_kind {
+                ConstantKind::Composite(elem_ids) => {
+                    if elem_ids.len() != len as usize {
+                        return Err(FrontendError::Malformed(format!(
+                            "OpConstantComposite array length mismatch ({} vs {len})",
+                            elem_ids.len()
+                        )));
+                    }
+                    for (idx, &eid) in elem_ids.iter().enumerate() {
+                        let off = base_byte_offset
+                            .checked_add((idx as u32).checked_mul(elem_stride).ok_or_else(|| {
+                                FrontendError::Malformed("aggregate array store offset overflow".into())
+                            })?)
+                            .ok_or_else(|| {
+                                FrontendError::Malformed("aggregate array store offset overflow".into())
+                            })?;
+                        store_aggregate_constant(
+                            ptr_value,
+                            ptr_sc,
+                            elem_type_id,
+                            Some(eid),
+                            off,
+                            depth + 1,
+                            leaf_stores,
+                            types,
+                            constants,
+                            id_map,
+                            next_value_id,
+                            insts,
+                            source_spirv_offset,
+                        )?;
+                    }
+                }
+                ConstantKind::Null => {
+                    for idx in 0..len {
+                        let off = base_byte_offset
+                            .checked_add(idx.checked_mul(elem_stride).ok_or_else(|| {
+                                FrontendError::Malformed("aggregate array null store offset overflow".into())
+                            })?)
+                            .ok_or_else(|| {
+                                FrontendError::Malformed("aggregate array null store offset overflow".into())
+                            })?;
+                        store_aggregate_constant(
+                            ptr_value,
+                            ptr_sc,
+                            elem_type_id,
+                            None,
+                            off,
+                            depth + 1,
+                            leaf_stores,
+                            types,
+                            constants,
+                            id_map,
+                            next_value_id,
+                            insts,
+                            source_spirv_offset,
+                        )?;
+                    }
+                }
+                other => {
+                    return Err(FrontendError::Malformed(format!(
+                        "expected composite/null constant for OpTypeArray, got {other:?}"
+                    )))
+                }
+            }
+            Ok(())
+        }
+        SpvOp::TypeStruct => {
+            let member_ids: Vec<Word> = raw
+                .operands
+                .iter()
+                .map(|op| match op {
+                    Operand::IdRef(id) => Ok(*id),
+                    other => Err(FrontendError::Malformed(format!(
+                        "OpTypeStruct expected member type IdRef, got {other:?}"
+                    ))),
+                })
+                .collect::<Result<_, _>>()?;
+            let mut offs = Vec::with_capacity(member_ids.len());
+            let mut cur = 0u32;
+            for &mid in &member_ids {
+                let msz = local_type_size(types, constants, mid).ok_or_else(|| {
+                    FrontendError::Unsupported(format!(
+                        "aggregate struct member type {mid} is not sizeable"
+                    ))
+                })?;
+                let align = msz.clamp(1, 16).next_power_of_two();
+                cur = cur.checked_next_multiple_of(align).ok_or_else(|| {
+                    FrontendError::Malformed("aggregate struct member offset overflow".into())
+                })?;
+                offs.push(cur);
+                cur = cur.checked_add(msz).ok_or_else(|| {
+                    FrontendError::Malformed("aggregate struct size overflow".into())
+                })?;
+            }
+            match const_kind {
+                ConstantKind::Composite(elem_ids) => {
+                    if elem_ids.len() != member_ids.len() {
+                        return Err(FrontendError::Malformed(format!(
+                            "OpConstantComposite struct field count mismatch ({} vs {})",
+                            elem_ids.len(),
+                            member_ids.len()
+                        )));
+                    }
+                    for ((&mid, moff), &eid) in member_ids.iter().zip(offs).zip(&elem_ids) {
+                        let off = base_byte_offset.checked_add(moff).ok_or_else(|| {
+                            FrontendError::Malformed("aggregate struct store offset overflow".into())
+                        })?;
+                        store_aggregate_constant(
+                            ptr_value,
+                            ptr_sc,
+                            mid,
+                            Some(eid),
+                            off,
+                            depth + 1,
+                            leaf_stores,
+                            types,
+                            constants,
+                            id_map,
+                            next_value_id,
+                            insts,
+                            source_spirv_offset,
+                        )?;
+                    }
+                }
+                ConstantKind::Null => {
+                    for (&mid, moff) in member_ids.iter().zip(offs) {
+                        let off = base_byte_offset.checked_add(moff).ok_or_else(|| {
+                            FrontendError::Malformed("aggregate struct null store offset overflow".into())
+                        })?;
+                        store_aggregate_constant(
+                            ptr_value,
+                            ptr_sc,
+                            mid,
+                            None,
+                            off,
+                            depth + 1,
+                            leaf_stores,
+                            types,
+                            constants,
+                            id_map,
+                            next_value_id,
+                            insts,
+                            source_spirv_offset,
+                        )?;
+                    }
+                }
+                other => {
+                    return Err(FrontendError::Malformed(format!(
+                        "expected composite/null constant for OpTypeStruct, got {other:?}"
+                    )))
+                }
+            }
+            Ok(())
+        }
+        other => Err(FrontendError::Unsupported(format!(
+            "aggregate constant store of type opcode {other:?} unsupported"
+        ))),
+    }
+}
 
 /// Byte size of a type for Function-scratch layout: scalars,
 /// vectors, sized arrays, nested structs. None for unsized /

@@ -1989,15 +1989,15 @@ fn render_pass_framebuffer_and_begin_end_recording() {
     unsafe { vkEndCommandBuffer(cb); }
 
     // Decode the recorded stream:
-    //   BeginRenderPass (opcode 0x0010, body 12 B) = 20 B
+    //   BeginRenderPass (opcode 0x0010, body 44 B) = 52 B
     //   Draw            (opcode 0x0040, body 16 B) = 24 B
     //   EndRenderPass   (opcode 0x0011, body 0)    = 8 B
-    //   total 52 B.
+    //   total 84 B.
     let bytes = cmdbuf_recorded_bytes(cb);
-    assert_eq!(bytes.len(), 52, "expected 52 bytes, got {}", bytes.len());
+    assert_eq!(bytes.len(), 84, "expected 84 bytes, got {}", bytes.len());
     let op0 = u16::from_le_bytes([bytes[0], bytes[1]]);
-    let op1 = u16::from_le_bytes([bytes[20], bytes[21]]);
-    let op2 = u16::from_le_bytes([bytes[44], bytes[45]]);
+    let op1 = u16::from_le_bytes([bytes[52], bytes[53]]);
+    let op2 = u16::from_le_bytes([bytes[76], bytes[77]]);
     assert_eq!(op0, 0x0010, "BeginRenderPass");
     assert_eq!(op1, 0x0040, "Draw");
     assert_eq!(op2, 0x0011, "EndRenderPass");

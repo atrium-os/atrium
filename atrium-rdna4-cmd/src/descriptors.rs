@@ -14,8 +14,10 @@ pub const MAX_IMAGE_DIM: u32 = 16384;
 pub const MAX_MIP_LEVELS: u32 = 14;
 /// Maximum array layer count supported by [`ImageDescParams`].
 pub const MAX_ARRAY_LAYERS: u32 = 256;
-/// Required base VA and linear row-pitch alignment in bytes for GFX12 images.
+/// Required base VA and linear slice alignment in bytes for GFX12 images.
 pub const IMAGE_ALIGN_BYTES: u64 = 256;
+/// GFX12 `ADDR3_LINEAR` row pitch alignment in bytes for mipmapped, 3D, and BCn images.
+pub const GFX12_LINEAR_ROW_ALIGN_BYTES: u64 = 128;
 /// GFX12 linear image swizzle mode (`ADDR3_LINEAR = 0`).
 pub const SW_MODE_LINEAR: u32 = 0;
 /// GFX12 64 KiB 2D tiled swizzle mode (`ADDR3_64KB_2D = 3`).
@@ -622,19 +624,30 @@ pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static 
         let min_pitch = width_blocks
             .checked_mul(blk_bytes)
             .ok_or("image row byte size overflow")?;
+        let is_128b_linear =
+            p.mip_levels > 1 || p.view_type == ImageViewType::Tex3D || p.format.is_bc();
+        let linear_row_align: u32 = if is_128b_linear {
+            GFX12_LINEAR_ROW_ALIGN_BYTES as u32
+        } else {
+            IMAGE_ALIGN_BYTES as u32
+        };
         let aligned_min_pitch = min_pitch
-            .checked_next_multiple_of(IMAGE_ALIGN_BYTES as u32)
+            .checked_next_multiple_of(linear_row_align)
             .ok_or("image aligned row byte size overflow")?;
+        let aligned_256_pitch = min_pitch
+            .checked_next_multiple_of(IMAGE_ALIGN_BYTES as u32)
+            .ok_or("image 256B aligned row byte size overflow")?;
         let pitch_bytes = if p.pitch_bytes == 0 {
             aligned_min_pitch
         } else {
-            if p.pitch_bytes < min_pitch || p.pitch_bytes % (IMAGE_ALIGN_BYTES as u32) != 0 {
-                return Err("image pitch_bytes must be >= min_row and 256-byte aligned");
+            if p.pitch_bytes < min_pitch || p.pitch_bytes % linear_row_align != 0 {
+                return Err("image pitch_bytes must be >= min_row and aligned");
             }
             if matches!(p.view_type, ImageViewType::Tex2DArray | ImageViewType::Cube | ImageViewType::Tex3D)
                 && p.pitch_bytes != aligned_min_pitch
+                && !(p.view_type != ImageViewType::Tex3D && p.pitch_bytes == aligned_256_pitch)
             {
-                return Err("Tex2DArray, Cube, and Tex3D views require implicit 256B-aligned linear pitch");
+                return Err("Tex2DArray, Cube, and Tex3D views require implicit GFX12 linear pitch");
             }
             p.pitch_bytes
         };
@@ -645,19 +658,24 @@ pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static 
 
         let mut one_layer_bytes: u64 = 0;
         for level in 0..p.mip_levels {
-            let lw = (p.width >> level).max(1);
-            let lh = (p.height >> level).max(1);
-            let lw_blocks = lw.div_ceil(blk_w);
-            let lh_blocks = lh.div_ceil(blk_h);
+            // GFX12 ADDR3_LINEAR allocates each mip level using ceiling-shift dimensions:
+            // ShiftCeil(dim, level) = ((dim - 1) >> level) + 1 (identical to dim >> level for POT).
+            let hw_lw = ((p.width - 1) >> level) + 1;
+            let hw_lh = ((p.height - 1) >> level) + 1;
+            let lw_blocks = hw_lw.div_ceil(blk_w);
+            let lh_blocks = hw_lh.div_ceil(blk_h);
             let lp = if level == 0 {
                 u64::from(pitch_bytes)
             } else {
                 u64::from(lw_blocks)
                     .checked_mul(u64::from(blk_bytes))
-                    .and_then(|b| b.checked_next_multiple_of(IMAGE_ALIGN_BYTES))
+                    .and_then(|b| b.checked_next_multiple_of(u64::from(linear_row_align)))
                     .ok_or("image mip row byte size overflow")?
             };
-            let level_bytes = lp
+            let slice_pitch = lp
+                .checked_next_multiple_of(IMAGE_ALIGN_BYTES)
+                .ok_or("image mip slice pitch overflow")?;
+            let level_bytes = slice_pitch
                 .checked_mul(u64::from(lh_blocks))
                 .ok_or("image mip byte footprint overflow")?;
             one_layer_bytes = one_layer_bytes
@@ -1924,9 +1942,8 @@ mod tests {
             assert_eq!(fmt.block_extent(), (4, 4));
             assert_eq!(fmt.block_bytes(), blk_bytes);
 
-            // 64x64 -> 16x16 blocks -> min_row = 16 * blk_bytes (128 or 256) -> aligned to 256B.
-            // pitch_blocks = 256 / blk_bytes (32 for 8B, 16 for 16B).
-            // footprint = 256 * 16 = 4096 bytes.
+            // 64x64 -> 16x16 blocks -> min_row = 16 * blk_bytes (128 for 8B, 256 for 16B) -> 128B row / 256B slice.
+            // pitch_blocks = aligned_row / blk_bytes (16 for 8B & 16B), slice_pitch = 256 -> footprint = 4096 bytes.
             let d = build_image_descriptor(&ImageDescParams {
                 va: 0x10_0000,
                 width: 64,
@@ -1943,7 +1960,8 @@ mod tests {
             assert_eq!(d[2] & 0x3fff, 63 >> 2);
             assert_eq!((d[2] >> 14) & 0xffff, 63);
             assert_eq!(d[3] & 0xfff, sw[0] | (sw[1] << 3) | (sw[2] << 6) | (sw[3] << 9));
-            let expected_pitch_blocks = 256 / blk_bytes;
+            let expected_row_bytes = (16 * blk_bytes).next_multiple_of(128);
+            let expected_pitch_blocks = expected_row_bytes / blk_bytes;
             assert_eq!(d[4] & 0x3fff, expected_pitch_blocks - 1);
 
             // Reject undersized byte_size (4095 < 4096).
@@ -2103,5 +2121,116 @@ mod tests {
             assert_eq!((d[1] >> 17) & 0xff, hw);
             assert_eq!(d[3] & 0xfff, sw[0] | (sw[1] << 3) | (sw[2] << 6) | (sw[3] << 9));
         }
+
+        // GFX12 ADDR3_LINEAR: 128B row align + 256B slice align + WORD4 = pitch_elems - 1 for Tex2D.
+        // 51x65 BC1: ceil(51/4)=13 blocks * 8 = 104 -> 128B row (16 blocks -> WORD4 = 15), 256B slice * 17 = 4352B.
+        let bc1_npot_1 = build_image_descriptor(&ImageDescParams {
+            va: 0x10_0000,
+            width: 51,
+            height: 65,
+            format: ImageFormat::Bc1RgbUnorm,
+            usage: ImageUsage::Sampled,
+            byte_size: Some(4352),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(bc1_npot_1[4] & 0xffff, 15);
+        assert!(build_image_descriptor(&ImageDescParams {
+            va: 0x10_0000,
+            width: 51,
+            height: 65,
+            format: ImageFormat::Bc1RgbUnorm,
+            usage: ImageUsage::Sampled,
+            byte_size: Some(4351),
+            ..Default::default()
+        })
+        .is_err());
+
+        // 51x65 BC1 2-mip with ShiftCeil: mip0 = 256*17 = 4352B, mip1 (ShiftCeil=26x33 -> 7x9 blocks) = 256*9 = 2304B -> 6656B, WORD4 = 15.
+        let bc1_npot_2 = build_image_descriptor(&ImageDescParams {
+            va: 0x10_0000,
+            width: 51,
+            height: 65,
+            format: ImageFormat::Bc1RgbUnorm,
+            mip_levels: 2,
+            last_level: 1,
+            usage: ImageUsage::Sampled,
+            byte_size: Some(6656),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(bc1_npot_2[4] & 0xffff, 15);
+        assert!(build_image_descriptor(&ImageDescParams {
+            va: 0x10_0000,
+            width: 51,
+            height: 65,
+            format: ImageFormat::Bc1RgbUnorm,
+            mip_levels: 2,
+            last_level: 1,
+            usage: ImageUsage::Sampled,
+            byte_size: Some(6655),
+            ..Default::default()
+        })
+        .is_err());
+
+        // 51x65 BC1 7-mip with ShiftCeil: block-rows [17, 9, 5, 3, 2, 1, 1] -> sum=38 * 256 = 9728B, WORD4 = 15.
+        let bc1_npot_7 = build_image_descriptor(&ImageDescParams {
+            va: 0x10_0000,
+            width: 51,
+            height: 65,
+            format: ImageFormat::Bc1RgbUnorm,
+            mip_levels: 7,
+            last_level: 6,
+            usage: ImageUsage::Sampled,
+            byte_size: Some(9728),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(bc1_npot_7[4] & 0xffff, 15);
+        assert!(build_image_descriptor(&ImageDescParams {
+            va: 0x10_0000,
+            width: 51,
+            height: 65,
+            format: ImageFormat::Bc1RgbUnorm,
+            mip_levels: 7,
+            last_level: 6,
+            usage: ImageUsage::Sampled,
+            byte_size: Some(9727),
+            ..Default::default()
+        })
+        .is_err());
+
+        // 64x64 RGBA8 7-mip: mip0=256*64..mip6=256*1 -> 256*(64+32+16+8+4+2+1)=32512B, WORD4 = 63.
+        let mip_64 = build_image_descriptor(&ImageDescParams {
+            va: 0x10_0000,
+            width: 64,
+            height: 64,
+            format: ImageFormat::Rgba8Unorm,
+            mip_levels: 7,
+            last_level: 6,
+            usage: ImageUsage::Sampled,
+            byte_size: Some(32_512),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(mip_64[4] & 0xffff, 63);
+
+        // 16x16 RGBA8 4-mip 2-layer Tex2DArray: implicit 128B row / 256B slice -> 7680B/layer, WORD4 = 1.
+        let arr_16 = build_image_descriptor(&ImageDescParams {
+            va: 0x10_0000,
+            width: 16,
+            height: 16,
+            format: ImageFormat::Rgba8Unorm,
+            view_type: ImageViewType::Tex2DArray,
+            mip_levels: 4,
+            last_level: 3,
+            array_layers: 2,
+            pitch_bytes: 128,
+            usage: ImageUsage::Sampled,
+            byte_size: Some(7680 * 2),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(arr_16[4], 1);
     }
 }

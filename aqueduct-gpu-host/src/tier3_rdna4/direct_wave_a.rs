@@ -309,7 +309,11 @@ pub(crate) fn compute_image_layout_blocks(
         mip_levels,
         array_layers,
         base_pitch,
-        IMAGE_ALIGN_BYTES as u32,
+        if mip_levels > 1 || block_w > 1 || block_h > 1 {
+            GFX12_LINEAR_ROW_ALIGN_BYTES
+        } else {
+            IMAGE_ALIGN_BYTES as u32
+        },
     )
 }
 
@@ -344,7 +348,10 @@ pub(crate) fn compute_image_layout_blocks_with_row_align(
         let lw = width;
         let lh = height;
         let lh_blocks = lh.div_ceil(block_h);
-        let level_bytes = u64::from(base_pitch)
+        let slice_pitch = u64::from(base_pitch)
+            .checked_next_multiple_of(IMAGE_ALIGN_BYTES)
+            .ok_or("image mip slice pitch overflow")?;
+        let level_bytes = slice_pitch
             .checked_mul(u64::from(lh_blocks))
             .ok_or("image mip byte footprint overflow")?;
         mip_pitches.push(base_pitch);
@@ -355,11 +362,20 @@ pub(crate) fn compute_image_layout_blocks_with_row_align(
         for level in 0..mip_levels {
             let lw = (width >> level).max(1);
             let lh = (height >> level).max(1);
-            let lw_blocks = lw.div_ceil(block_w);
-            let lh_blocks = lh.div_ceil(block_h);
+            // GFX12 ADDR3_LINEAR allocates each mip level using ceiling-shift dimensions:
+            // ShiftCeil(dim, level) = ((dim - 1) >> level) + 1 (identical to dim >> level for POT).
+            let hw_lw = ((width - 1) >> level) + 1;
+            let hw_lh = ((height - 1) >> level) + 1;
+            let lw_blocks = hw_lw.div_ceil(block_w);
+            let lh_blocks = hw_lh.div_ceil(block_h);
+            let lvl_align = if level == 0 {
+                row_align
+            } else {
+                GFX12_LINEAR_ROW_ALIGN_BYTES
+            };
             let row_pitch = lw_blocks
                 .checked_mul(block_bytes)
-                .and_then(|b| b.checked_next_multiple_of(row_align))
+                .and_then(|b| b.checked_next_multiple_of(lvl_align))
                 .ok_or("image mip row pitch overflow")?;
             let slice_pitch = u64::from(row_pitch)
                 .checked_next_multiple_of(IMAGE_ALIGN_BYTES)
@@ -577,8 +593,17 @@ pub(crate) fn compute_image_footprint(
         .div_ceil(blk_w)
         .checked_mul(blk_bytes)
         .ok_or("image stride overflow")?;
+    let is_color_att = (req.usage & 0x10) != 0;
+    let linear_row_align = if req.depth > 1
+        || kind.is_bc()
+        || (req.mip_levels > 1 && !is_color_att)
+    {
+        GFX12_LINEAR_ROW_ALIGN_BYTES
+    } else {
+        IMAGE_ALIGN_BYTES as u32
+    };
     let aligned = u64::from(row)
-        .checked_next_multiple_of(IMAGE_ALIGN_BYTES)
+        .checked_next_multiple_of(u64::from(linear_row_align))
         .ok_or("image pitch align overflow")?;
     let pitch_bytes = u32::try_from(aligned).map_err(|_| "image pitch exceeds u32")?;
     let effective_slices = req.depth.max(req.array_layers);
@@ -614,11 +639,7 @@ pub(crate) fn compute_image_footprint(
             req.mip_levels,
             effective_slices,
             pitch_bytes,
-            if req.depth > 1 {
-                GFX12_LINEAR_ROW_ALIGN_BYTES
-            } else {
-                IMAGE_ALIGN_BYTES as u32
-            },
+            linear_row_align,
         )?
     };
     let logical_bytes = layout.total_bytes;
@@ -2056,7 +2077,11 @@ pub(crate) struct ParsedBeginRenderPass {
     pub target_image_id: u32,
     pub clear_rgba8: [u8; 4],
     pub clear_f32: [f32; 4],
+    pub clear_words: Option<[u32; 4]>,
     pub preserve: bool,
+    pub preserve_depth: bool,
+    pub preserve_stencil: bool,
+    pub stencil_clear: u8,
     pub area: Option<(u32, u32, u32, u32)>,
 }
 
@@ -2071,11 +2096,16 @@ pub(crate) fn parse_begin_render_pass(body: &[u8]) -> Result<ParsedBeginRenderPa
                 0
             };
             let clear_f32 = rgba8.map(|c| f32::from(c) / 255.0);
+            let preserve = flags & 1 != 0;
             Ok(ParsedBeginRenderPass {
                 target_image_id: tid,
                 clear_rgba8: rgba8,
                 clear_f32,
-                preserve: flags & 1 != 0,
+                clear_words: None,
+                preserve,
+                preserve_depth: preserve,
+                preserve_stencil: preserve,
+                stencil_clear: 0,
                 area: None,
             })
         }
@@ -2085,6 +2115,25 @@ pub(crate) fn parse_begin_render_pass(body: &[u8]) -> Result<ParsedBeginRenderPa
                 let o = i * 4;
                 *dst = u32::from_le_bytes([body[o], body[o + 1], body[o + 2], body[o + 3]]);
             }
+            let flags = w[2];
+            let preserve = flags & 0x01 != 0;
+            let explicit_aspects = flags & 0x0400 != 0;
+            let preserve_depth = if explicit_aspects {
+                flags & 0x02 != 0
+            } else {
+                preserve
+            };
+            let preserve_stencil = if explicit_aspects {
+                flags & 0x04 != 0
+            } else {
+                preserve
+            };
+            let clear_words = (flags & 0x0100 != 0).then_some([w[3], w[4], w[5], w[6]]);
+            let stencil_clear = if flags & 0x0200 != 0 {
+                ((flags >> 16) & 0xff) as u8
+            } else {
+                0
+            };
             let clear_f32 = [
                 f32::from_bits(w[3]),
                 f32::from_bits(w[4]),
@@ -2092,12 +2141,21 @@ pub(crate) fn parse_begin_render_pass(body: &[u8]) -> Result<ParsedBeginRenderPa
                 f32::from_bits(w[6]),
             ];
             let clear_rgba8 = clear_f32.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+            let area = if w[9] > 0 || w[10] > 0 || w[0] == 0 {
+                Some((w[7], w[8], w[9], w[10]))
+            } else {
+                None
+            };
             Ok(ParsedBeginRenderPass {
                 target_image_id: w[0],
                 clear_rgba8,
                 clear_f32,
-                preserve: w[2] & 1 != 0,
-                area: Some((w[7], w[8], w[9], w[10])),
+                clear_words,
+                preserve,
+                preserve_depth,
+                preserve_stencil,
+                stencil_clear,
+                area,
             })
         }
         n => Err(format!("BeginRenderPass unexpected body length {n}")),

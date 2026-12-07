@@ -1489,7 +1489,9 @@ fn rdna4_wave5b_icd_to_session_wire_roundtrip() {
     let depth_only_rp = rec
         .frame_ops
         .iter()
-        .find(|(op, body)| *op == FrameOp::BeginRenderPass && body.len() == 44)
+        .find(|(op, body)| {
+            *op == FrameOp::BeginRenderPass && body.len() == 44 && body[0..4] == [0, 0, 0, 0]
+        })
         .map(|(_, body)| body.as_slice())
         .expect("depth-only BeginRenderPass 44B emitted");
     assert_eq!(&depth_only_rp[0..4], &0u32.to_le_bytes());

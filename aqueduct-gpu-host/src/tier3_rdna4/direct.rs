@@ -862,6 +862,13 @@ fn encode_color_pixel(kind: super::direct_wave_a::DirectImageKind, rgba: [f32; 4
             let d16 = (rgba[0].clamp(0.0, 1.0) * 65_535.0 + 0.5) as u16;
             d16.to_le_bytes().to_vec()
         }
+        DirectImageKind::DepthStencil {
+            db_format: atrium_rdna4_cmd::graphics::DepthStencilFormat::D24UnormS8Uint,
+            ..
+        } => {
+            let d24 = ((rgba[0].clamp(0.0, 1.0) * 16_777_215.0 + 0.5) as u32) & 0x00ff_ffff;
+            d24.to_le_bytes().to_vec()
+        }
         DirectImageKind::DepthStencil { .. } => rgba[0].to_le_bytes().to_vec(),
         DirectImageKind::BlockCompressed { .. } => Vec::new(),
     }
@@ -1359,6 +1366,19 @@ mod hw {
                 ManuallyDrop::drop(&mut self.sync);
                 ManuallyDrop::drop(&mut self.vm);
             }
+        }
+    }
+
+    fn tiled_plane_desc_format(kind: DirectImageKind) -> Option<(CmdImageFormat, u32)> {
+        match kind {
+            DirectImageKind::Color { bpp: 4, .. } => Some((CmdImageFormat::R32Uint, 4)),
+            DirectImageKind::DepthStencil { db_format, .. } => match db_format {
+                DepthStencilFormat::D16Unorm => Some((CmdImageFormat::R16Uint, 2)),
+                DepthStencilFormat::D32Sfloat
+                | DepthStencilFormat::D32SfloatS8Uint
+                | DepthStencilFormat::D24UnormS8Uint => Some((CmdImageFormat::R32Uint, 4)),
+            },
+            _ => None,
         }
     }
 
@@ -2054,7 +2074,7 @@ mod hw {
             src_row_pitch: u32,
             pixels: &[u8],
         ) -> Result<(), String> {
-            let (is_tiled_4bpp, t_va, t_w, t_h) = {
+            let tiled_plane = {
                 let t = self
                     .targets
                     .get(&id)
@@ -2066,14 +2086,36 @@ mod hw {
                         id.raw()
                     ));
                 }
-                (
-                    t.tiled_64kb && t.kind.block_bytes() == 4 && t.kind.color_format().is_some(),
-                    t.gpu_va(),
-                    t.width,
-                    t.height,
-                )
+                if t.tiled_64kb {
+                    let Some((fmt, bpp)) = tiled_plane_desc_format(t.kind) else {
+                        return Err(format!(
+                            "tiled host upload on target {} format {:?} is unsupported",
+                            id.raw(),
+                            t.kind
+                        ));
+                    };
+                    if mip_level >= t.mip_levels {
+                        return Err(format!("mip_level {mip_level} >= mip_levels {}", t.mip_levels));
+                    }
+                    if array_layer >= t.array_layers {
+                        return Err(format!(
+                            "array_layer {array_layer} >= array_layers {}",
+                            t.array_layers
+                        ));
+                    }
+                    let layer_off = u64::from(array_layer)
+                        .checked_mul(t.layout.one_layer_bytes)
+                        .ok_or("tiled target write layer offset overflow")?;
+                    let layer_va = t
+                        .gpu_va()
+                        .checked_add(layer_off)
+                        .ok_or("tiled target write layer VA overflow")?;
+                    Some((layer_va, t.width, t.height, fmt, bpp, t.layout.one_layer_bytes))
+                } else {
+                    None
+                }
             };
-            if is_tiled_4bpp {
+            if let Some((layer_va, t_w, t_h, fmt, bpp, surface_bytes)) = tiled_plane {
                 if dst_x.checked_add(w).is_none_or(|e| e > t_w)
                     || dst_y.checked_add(h).is_none_or(|e| e > t_h)
                 {
@@ -2083,7 +2125,7 @@ mod hw {
                     return Ok(());
                 }
                 let row_bytes = (w as usize)
-                    .checked_mul(4)
+                    .checked_mul(bpp as usize)
                     .ok_or("tiled target write row bytes overflow")?;
                 let src_stride = if src_row_pitch == 0 {
                     row_bytes
@@ -2109,7 +2151,19 @@ mod hw {
                     let s0 = row * src_stride;
                     tight.extend_from_slice(&pixels[s0..s0 + row_bytes]);
                 }
-                return self.gpu_retile_write_4bpp(t_va, t_w, t_h, dst_x, dst_y, w, h, &tight);
+                return self.gpu_retile_write_tiled(
+                    layer_va,
+                    t_w,
+                    t_h,
+                    fmt,
+                    bpp,
+                    surface_bytes,
+                    dst_x,
+                    dst_y,
+                    w,
+                    h,
+                    &tight,
+                );
             }
             let t = self
                 .targets
@@ -2214,7 +2268,7 @@ mod hw {
             w: u32,
             h: u32,
         ) -> Result<(u32, Vec<u8>), String> {
-            let (is_tiled_4bpp, t_va, t_w, t_h) = {
+            let tiled_plane = {
                 let t = self
                     .targets
                     .get(&id)
@@ -2226,24 +2280,57 @@ mod hw {
                         id.raw()
                     ));
                 }
-                (
-                    t.tiled_64kb && t.kind.block_bytes() == 4 && t.kind.color_format().is_some(),
-                    t.gpu_va(),
-                    t.width,
-                    t.height,
-                )
+                if t.tiled_64kb {
+                    let Some((fmt, bpp)) = tiled_plane_desc_format(t.kind) else {
+                        return Err(format!(
+                            "tiled host readback on target {} format {:?} is unsupported",
+                            id.raw(),
+                            t.kind
+                        ));
+                    };
+                    if mip_level >= t.mip_levels {
+                        return Err(format!("mip_level {mip_level} >= mip_levels {}", t.mip_levels));
+                    }
+                    if array_layer >= t.array_layers {
+                        return Err(format!(
+                            "array_layer {array_layer} >= array_layers {}",
+                            t.array_layers
+                        ));
+                    }
+                    let layer_off = u64::from(array_layer)
+                        .checked_mul(t.layout.one_layer_bytes)
+                        .ok_or("tiled target read layer offset overflow")?;
+                    let layer_va = t
+                        .gpu_va()
+                        .checked_add(layer_off)
+                        .ok_or("tiled target read layer VA overflow")?;
+                    Some((layer_va, t.width, t.height, fmt, bpp, t.layout.one_layer_bytes))
+                } else {
+                    None
+                }
             };
-            if is_tiled_4bpp {
+            if let Some((layer_va, t_w, t_h, fmt, bpp, surface_bytes)) = tiled_plane {
                 if src_x.checked_add(w).is_none_or(|e| e > t_w)
                     || src_y.checked_add(h).is_none_or(|e| e > t_h)
                 {
                     return Err("target read subrect out of bounds".into());
                 }
                 if w == 0 || h == 0 {
-                    return Ok((4, Vec::new()));
+                    return Ok((bpp, Vec::new()));
                 }
-                let out = self.gpu_detile_read_4bpp(t_va, t_w, t_h, src_x, src_y, w, h)?;
-                return Ok((4, out));
+                let out = self.gpu_detile_read_tiled(
+                    layer_va,
+                    t_w,
+                    t_h,
+                    fmt,
+                    bpp,
+                    surface_bytes,
+                    src_x,
+                    src_y,
+                    w,
+                    h,
+                )?;
+                return Ok((bpp, out));
             }
             let t = self
                 .targets
@@ -2327,7 +2414,7 @@ mod hw {
             if w == 0 || h == 0 {
                 return Ok(());
             }
-            let (is_tiled_4bpp, t_va, t_w, t_h, t_bytes) = {
+            let tiled_plane = {
                 let t = self
                     .targets
                     .get(&id)
@@ -2339,23 +2426,54 @@ mod hw {
                         id.raw()
                     ));
                 }
-                (
-                    t.tiled_64kb && t.kind.block_bytes() == 4 && t.kind.color_format().is_some(),
-                    t.gpu_va(),
-                    t.width,
-                    t.height,
-                    t.logical_bytes,
-                )
+                if t.tiled_64kb {
+                    let Some((_, bpp)) = tiled_plane_desc_format(t.kind) else {
+                        return Err(format!(
+                            "tiled subresource clear on target {} format {:?} is unsupported",
+                            id.raw(),
+                            t.kind
+                        ));
+                    };
+                    if mip_level >= t.mip_levels {
+                        return Err(format!("mip_level {mip_level} >= mip_levels {}", t.mip_levels));
+                    }
+                    if array_layer >= t.array_layers {
+                        return Err(format!(
+                            "array_layer {array_layer} >= array_layers {}",
+                            t.array_layers
+                        ));
+                    }
+                    let layer_off = u64::from(array_layer)
+                        .checked_mul(t.layout.one_layer_bytes)
+                        .ok_or("tiled target clear layer offset overflow")?;
+                    let layer_va = t
+                        .gpu_va()
+                        .checked_add(layer_off)
+                        .ok_or("tiled target clear layer VA overflow")?;
+                    Some((layer_va, t.width, t.height, bpp, t.layout.one_layer_bytes))
+                } else {
+                    None
+                }
             };
-            if is_tiled_4bpp {
-                if pixel.len() != 4 {
+            if let Some((layer_va, t_w, t_h, bpp, layer_bytes)) = tiled_plane {
+                if pixel.len() != bpp as usize {
                     return Err("clear pixel byte size mismatch".into());
                 }
-                if x == 0 && y == 0 && w == t_w && h == t_h && mip_level == 0 && array_layer == 0 {
-                    let word = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+                if x.checked_add(w).is_none_or(|e| e > t_w)
+                    || y.checked_add(h).is_none_or(|e| e > t_h)
+                {
+                    return Err("clear rect out of bounds".into());
+                }
+                if x == 0 && y == 0 && w == t_w && h == t_h && mip_level == 0 {
+                    let word = match bpp {
+                        4 => u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]),
+                        2 => u32::from_le_bytes([pixel[0], pixel[1], pixel[0], pixel[1]]),
+                        1 => u32::from_le_bytes([pixel[0]; 4]),
+                        _ => return Err("unsupported tiled clear bpp".into()),
+                    };
                     let mut blob = Blob::compute();
                     blob.acquire_all();
-                    blob.dma_fill(t_va, t_bytes, word);
+                    blob.dma_fill(layer_va, layer_bytes, word);
                     blob.acquire_all();
                     blob.pad(8);
                     return self.submit_ib(&blob.dw, ENGINE_COMPUTE, false);
@@ -2363,7 +2481,7 @@ mod hw {
                 let count = (w as usize)
                     .checked_mul(h as usize)
                     .ok_or("tiled clear pixel count overflow")?;
-                let mut rect = Vec::with_capacity(count * 4);
+                let mut rect = Vec::with_capacity(count * pixel.len());
                 for _ in 0..count {
                     rect.extend_from_slice(pixel);
                 }
@@ -2445,33 +2563,32 @@ mod hw {
             h: u32,
             pixel: &[u8],
         ) -> Result<(), String> {
-            let t = self
-                .targets
-                .get_mut(&id)
-                .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
-            if array_layer >= t.array_layers {
-                return Err(format!(
-                    "clear array_layer {array_layer} >= array_layers {}",
-                    t.array_layers
-                ));
-            }
-            if x.checked_add(w).is_none_or(|e| e > t.width)
-                || y.checked_add(h).is_none_or(|e| e > t.height)
-            {
-                return Err("clear rect out of bounds".into());
-            }
-            if w == 0 || h == 0 {
-                return Ok(());
-            }
-            let bpp = t.kind.bytes_per_pixel() as usize;
-            if pixel.len() != bpp {
-                return Err("clear pixel byte size mismatch".into());
-            }
-            if t.tiled_64kb
-                && t.samples == 1
-                && t.kind.block_bytes() == 4
-                && t.kind.color_format().is_some()
-            {
+            let route_tiled = {
+                let t = self
+                    .targets
+                    .get(&id)
+                    .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
+                if array_layer >= t.array_layers {
+                    return Err(format!(
+                        "clear array_layer {array_layer} >= array_layers {}",
+                        t.array_layers
+                    ));
+                }
+                if x.checked_add(w).is_none_or(|e| e > t.width)
+                    || y.checked_add(h).is_none_or(|e| e > t.height)
+                {
+                    return Err("clear rect out of bounds".into());
+                }
+                if w == 0 || h == 0 {
+                    return Ok(());
+                }
+                let bpp = t.kind.bytes_per_pixel() as usize;
+                if pixel.len() != bpp {
+                    return Err("clear pixel byte size mismatch".into());
+                }
+                t.tiled_64kb && t.samples == 1 && tiled_plane_desc_format(t.kind).is_some()
+            };
+            if route_tiled {
                 return self.fill_target_subresource_rect_bytes(
                     id,
                     0,
@@ -2483,6 +2600,11 @@ mod hw {
                     pixel,
                 );
             }
+            let t = self
+                .targets
+                .get_mut(&id)
+                .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
+            let bpp = t.kind.bytes_per_pixel() as usize;
             let mut row_buf = Vec::with_capacity((w as usize) * bpp);
             for _ in 0..w {
                 row_buf.extend_from_slice(pixel);
@@ -2578,96 +2700,73 @@ mod hw {
             h: u32,
             stencil: u8,
         ) -> Result<(), String> {
-            let t = self
-                .targets
-                .get_mut(&id)
-                .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
-            if array_layer >= t.array_layers {
-                return Err(format!(
-                    "stencil clear array_layer {array_layer} >= array_layers {}",
-                    t.array_layers
-                ));
-            }
-            if x.checked_add(w).is_none_or(|e| e > t.width)
-                || y.checked_add(h).is_none_or(|e| e > t.height)
-            {
-                return Err("stencil clear rect out of bounds".into());
-            }
-            let Some(ref mut sbo) = t.stencil_bo else {
-                return Ok(());
-            };
-            if w == 0 || h == 0 {
-                return Ok(());
-            }
-            let (layer_off, layer_bytes) = stencil_layer_offset(
-                t.stencil_one_layer_bytes,
-                t.stencil_bytes,
-                array_layer,
-                t.array_layers,
-            )?;
-            let layer_va_off = t
-                .stencil_va_offset
-                .checked_add(layer_off)
-                .ok_or("stencil va_offset overflow")?;
-            if x == 0 && y == 0 && w == t.width && h == t.height {
-                let s_total = usize::try_from(layer_bytes)
-                    .map_err(|_| "stencil clear size overflow")?;
-                let s_off = usize::try_from(layer_va_off)
-                    .map_err(|_| "stencil va_offset overflow")?;
-                let s_end = s_off
-                    .checked_add(s_total)
-                    .ok_or("stencil clear end offset overflow")?;
-                if let Some(m) = t.stencil_mapped.as_mut() {
-                    let dst = m
-                        .as_mut_slice()
-                        .get_mut(s_off..s_end)
-                        .ok_or("stencil clear exceeds mapped backing")?;
-                    dst.fill(stencil);
-                } else {
-                    let chunk = vec![stencil; 4096];
-                    let mut written = 0u64;
-                    while written < layer_bytes {
-                        let n = ((layer_bytes - written) as usize).min(chunk.len());
-                        sbo.write(layer_va_off + written, &chunk[..n])
-                            .map_err(|e| format!("stencil clear write failed: {e}"))?;
-                        written += n as u64;
-                    }
+            let info = {
+                let t = self
+                    .targets
+                    .get(&id)
+                    .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
+                if array_layer >= t.array_layers {
+                    return Err(format!(
+                        "stencil clear array_layer {array_layer} >= array_layers {}",
+                        t.array_layers
+                    ));
                 }
-                return Ok(());
+                if x.checked_add(w).is_none_or(|e| e > t.width)
+                    || y.checked_add(h).is_none_or(|e| e > t.height)
+                {
+                    return Err("stencil clear rect out of bounds".into());
+                }
+                let Some(base_sva) = t.stencil_gpu_va() else {
+                    return Ok(());
+                };
+                if w == 0 || h == 0 {
+                    return Ok(());
+                }
+                let (layer_off, layer_bytes) = stencil_layer_offset(
+                    t.stencil_one_layer_bytes,
+                    t.stencil_bytes,
+                    array_layer,
+                    t.array_layers,
+                )?;
+                let layer_sva = base_sva
+                    .checked_add(layer_off)
+                    .ok_or("stencil layer VA overflow")?;
+                (layer_sva, layer_bytes, t.width, t.height, t.samples)
+            };
+            let (layer_sva, layer_bytes, t_w, t_h, samples) = info;
+            if x == 0 && y == 0 && w == t_w && h == t_h && layer_bytes >= 4 && layer_bytes % 4 == 0 {
+                let word = u32::from_le_bytes([stencil; 4]);
+                let mut blob = Blob::compute();
+                blob.acquire_all();
+                blob.dma_fill(layer_sva, layer_bytes, word);
+                blob.acquire_all();
+                blob.pad(8);
+                return self.submit_ib(&blob.dw, ENGINE_COMPUTE, false);
             }
-            if t.samples == 4 {
+            if samples == 4 {
                 return Err("partial stencil clear on 4x MSAA SW_64KB_2D target is unsupported".into());
             }
-            let row_buf = vec![stencil; w as usize];
-            let stride = (t.width as usize).next_multiple_of(256);
-            if let Some(m) = t.stencil_mapped.as_mut() {
-                let s_off = usize::try_from(layer_va_off)
-                    .map_err(|_| "stencil va_offset overflow")?;
-                let dst = m.as_mut_slice();
-                for row in 0..h as usize {
-                    let row_off = (y as usize + row)
-                        .checked_mul(stride)
-                        .and_then(|v| v.checked_add(x as usize))
-                        .ok_or("stencil clear row offset overflow")?;
-                    let d0 = s_off
-                        .checked_add(row_off)
-                        .ok_or("stencil clear offset overflow")?;
-                    checked_mapped_write(dst, d0, &row_buf, "stencil clear rect")?;
-                }
-            } else {
-                for row in 0..h as usize {
-                    let d0 = layer_va_off
-                        + ((y as u64) + row as u64) * (stride as u64)
-                        + u64::from(x);
-                    sbo.write(d0, &row_buf)
-                        .map_err(|e| format!("stencil clear write failed: {e}"))?;
-                }
-            }
-            Ok(())
+            let count = (w as usize)
+                .checked_mul(h as usize)
+                .ok_or("stencil partial clear size overflow")?;
+            let tight = vec![stencil; count];
+            self.gpu_retile_write_tiled(
+                layer_sva,
+                t_w,
+                t_h,
+                CmdImageFormat::R8Uint,
+                1,
+                layer_bytes,
+                x,
+                y,
+                w,
+                h,
+                &tight,
+            )
         }
 
         fn read_stencil_layer_rect(
-            &self,
+            &mut self,
             id: ResourceId,
             array_layer: u32,
             x: u32,
@@ -2675,76 +2774,58 @@ mod hw {
             w: u32,
             h: u32,
         ) -> Result<Vec<u8>, String> {
-            let t = self
-                .targets
-                .get(&id)
-                .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
-            if t.samples != 1 {
-                return Err(format!(
-                    "stencil readback on {}-sample MSAA target {} is unsupported",
-                    t.samples,
-                    id.raw()
-                ));
-            }
-            if array_layer >= t.array_layers {
-                return Err(format!(
-                    "stencil read array_layer {array_layer} >= array_layers {}",
-                    t.array_layers
-                ));
-            }
-            if x.checked_add(w).is_none_or(|e| e > t.width)
-                || y.checked_add(h).is_none_or(|e| e > t.height)
-            {
-                return Err("stencil read subrect out of bounds".into());
-            }
-            let total = (w as usize)
-                .checked_mul(h as usize)
-                .ok_or("stencil read buffer overflow")?;
-            let mut out = vec![0u8; total];
-            if w == 0 || h == 0 {
-                return Ok(out);
-            }
-            let Some(ref sbo) = t.stencil_bo else {
-                return Err(format!("target {} has no stencil backing", id.raw()));
+            let (layer_sva, layer_bytes, t_w, t_h) = {
+                let t = self
+                    .targets
+                    .get(&id)
+                    .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
+                if t.samples != 1 {
+                    return Err(format!(
+                        "stencil readback on {}-sample MSAA target {} is unsupported",
+                        t.samples,
+                        id.raw()
+                    ));
+                }
+                if array_layer >= t.array_layers {
+                    return Err(format!(
+                        "stencil read array_layer {array_layer} >= array_layers {}",
+                        t.array_layers
+                    ));
+                }
+                if x.checked_add(w).is_none_or(|e| e > t.width)
+                    || y.checked_add(h).is_none_or(|e| e > t.height)
+                {
+                    return Err("stencil read subrect out of bounds".into());
+                }
+                if w == 0 || h == 0 {
+                    return Ok(Vec::new());
+                }
+                let Some(base_sva) = t.stencil_gpu_va() else {
+                    return Err(format!("target {} has no stencil backing", id.raw()));
+                };
+                let (layer_off, layer_bytes) = stencil_layer_offset(
+                    t.stencil_one_layer_bytes,
+                    t.stencil_bytes,
+                    array_layer,
+                    t.array_layers,
+                )?;
+                let layer_sva = base_sva
+                    .checked_add(layer_off)
+                    .ok_or("stencil layer VA overflow")?;
+                (layer_sva, layer_bytes, t.width, t.height)
             };
-            let (layer_off, _) = stencil_layer_offset(
-                t.stencil_one_layer_bytes,
-                t.stencil_bytes,
-                array_layer,
-                t.array_layers,
-            )?;
-            let layer_va_off = t
-                .stencil_va_offset
-                .checked_add(layer_off)
-                .ok_or("stencil va_offset overflow")?;
-            let stride = (t.width as usize).next_multiple_of(256);
-            let row_bytes = w as usize;
-            if let Some(m) = t.stencil_mapped.as_ref() {
-                let s_off = usize::try_from(layer_va_off)
-                    .map_err(|_| "stencil va_offset overflow")?;
-                let src = m.as_slice();
-                for row in 0..h as usize {
-                    let row_off = (y as usize + row)
-                        .checked_mul(stride)
-                        .and_then(|v| v.checked_add(x as usize))
-                        .ok_or("stencil read row offset overflow")?;
-                    let s0 = s_off
-                        .checked_add(row_off)
-                        .ok_or("stencil read offset overflow")?;
-                    let d0 = row * row_bytes;
-                    checked_mapped_read(src, s0, &mut out[d0..d0 + row_bytes], "stencil read")?;
-                }
-            } else {
-                for row in 0..h as usize {
-                    let s0 = layer_va_off
-                        .checked_add(((y as u64) + row as u64) * (stride as u64) + u64::from(x))
-                        .ok_or("stencil bo.read offset overflow")?;
-                    let d0 = row * row_bytes;
-                    sbo.read(s0, &mut out[d0..d0 + row_bytes])
-                        .map_err(|e| format!("stencil bo.read failed: {e}"))?;
-                }
-            }
-            Ok(out)
+            self.gpu_detile_read_tiled(
+                layer_sva,
+                t_w,
+                t_h,
+                CmdImageFormat::R8Uint,
+                1,
+                layer_bytes,
+                x,
+                y,
+                w,
+                h,
+            )
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -2759,45 +2840,46 @@ mod hw {
             src_row_pitch: usize,
             data: &[u8],
         ) -> Result<(), String> {
-            let t = self
-                .targets
-                .get_mut(&id)
-                .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
-            if t.samples != 1 {
-                return Err(format!(
-                    "stencil upload on {}-sample MSAA target {} is unsupported",
-                    t.samples,
-                    id.raw()
-                ));
-            }
-            if array_layer >= t.array_layers {
-                return Err(format!(
-                    "stencil write array_layer {array_layer} >= array_layers {}",
-                    t.array_layers
-                ));
-            }
-            if x.checked_add(w).is_none_or(|e| e > t.width)
-                || y.checked_add(h).is_none_or(|e| e > t.height)
-            {
-                return Err("stencil write subrect out of bounds".into());
-            }
-            if w == 0 || h == 0 {
-                return Ok(());
-            }
-            let Some(ref mut sbo) = t.stencil_bo else {
-                return Err(format!("target {} has no stencil backing", id.raw()));
+            let (layer_sva, layer_bytes, t_w, t_h) = {
+                let t = self
+                    .targets
+                    .get(&id)
+                    .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
+                if t.samples != 1 {
+                    return Err(format!(
+                        "stencil upload on {}-sample MSAA target {} is unsupported",
+                        t.samples,
+                        id.raw()
+                    ));
+                }
+                if array_layer >= t.array_layers {
+                    return Err(format!(
+                        "stencil write array_layer {array_layer} >= array_layers {}",
+                        t.array_layers
+                    ));
+                }
+                if x.checked_add(w).is_none_or(|e| e > t.width)
+                    || y.checked_add(h).is_none_or(|e| e > t.height)
+                {
+                    return Err("stencil write subrect out of bounds".into());
+                }
+                if w == 0 || h == 0 {
+                    return Ok(());
+                }
+                let Some(base_sva) = t.stencil_gpu_va() else {
+                    return Err(format!("target {} has no stencil backing", id.raw()));
+                };
+                let (layer_off, layer_bytes) = stencil_layer_offset(
+                    t.stencil_one_layer_bytes,
+                    t.stencil_bytes,
+                    array_layer,
+                    t.array_layers,
+                )?;
+                let layer_sva = base_sva
+                    .checked_add(layer_off)
+                    .ok_or("stencil layer VA overflow")?;
+                (layer_sva, layer_bytes, t.width, t.height)
             };
-            let (layer_off, _) = stencil_layer_offset(
-                t.stencil_one_layer_bytes,
-                t.stencil_bytes,
-                array_layer,
-                t.array_layers,
-            )?;
-            let layer_va_off = t
-                .stencil_va_offset
-                .checked_add(layer_off)
-                .ok_or("stencil va_offset overflow")?;
-            let stride = (t.width as usize).next_multiple_of(256);
             let row_bytes = w as usize;
             if src_row_pitch < row_bytes {
                 return Err("stencil write src_row_pitch < width".into());
@@ -2809,32 +2891,24 @@ mod hw {
             if data.len() < min_src {
                 return Err("stencil write source shorter than declared region".into());
             }
-            if let Some(m) = t.stencil_mapped.as_mut() {
-                let s_off = usize::try_from(layer_va_off)
-                    .map_err(|_| "stencil va_offset overflow")?;
-                let dst = m.as_mut_slice();
-                for row in 0..h as usize {
-                    let row_off = (y as usize + row)
-                        .checked_mul(stride)
-                        .and_then(|v| v.checked_add(x as usize))
-                        .ok_or("stencil write row offset overflow")?;
-                    let d0 = s_off
-                        .checked_add(row_off)
-                        .ok_or("stencil write offset overflow")?;
-                    let s0 = row * src_row_pitch;
-                    checked_mapped_write(dst, d0, &data[s0..s0 + row_bytes], "stencil write")?;
-                }
-            } else {
-                for row in 0..h as usize {
-                    let d0 = layer_va_off
-                        .checked_add(((y as u64) + row as u64) * (stride as u64) + u64::from(x))
-                        .ok_or("stencil bo.write offset overflow")?;
-                    let s0 = row * src_row_pitch;
-                    sbo.write(d0, &data[s0..s0 + row_bytes])
-                        .map_err(|e| format!("stencil bo.write failed: {e}"))?;
-                }
+            let mut tight = Vec::with_capacity(row_bytes * h as usize);
+            for row in 0..h as usize {
+                let s0 = row * src_row_pitch;
+                tight.extend_from_slice(&data[s0..s0 + row_bytes]);
             }
-            Ok(())
+            self.gpu_retile_write_tiled(
+                layer_sva,
+                t_w,
+                t_h,
+                CmdImageFormat::R8Uint,
+                1,
+                layer_bytes,
+                x,
+                y,
+                w,
+                h,
+                &tight,
+            )
         }
 
         fn fill_target_subresource_bytes(
@@ -3262,12 +3336,14 @@ mod hw {
         }
 
         #[allow(clippy::too_many_arguments)]
-        fn dispatch_tile_kernel(
+        fn dispatch_tile_kernel_fmt(
             &mut self,
             detile: bool,
             img_va: u64,
             img_w: u32,
             img_h: u32,
+            fmt: CmdImageFormat,
+            surface_bytes: u64,
             x: u32,
             y: u32,
             w: u32,
@@ -3324,18 +3400,14 @@ mod hw {
                 width: img_w,
                 height: img_h,
                 pitch_bytes: 0,
-                format: CmdImageFormat::R32Uint,
+                format: fmt,
                 view_type: ImageViewType::Tex2D,
                 base_level: 0,
                 last_level: 0,
                 mip_levels: 1,
                 array_layers: 1,
                 base_array_layer: 0,
-                byte_size: Some(
-                    ColorFormat::Rgba8Unorm
-                        .sw_64kb_2d_msaa_bytes(img_w, img_h, 1)
-                        .ok_or("tiled image byte size overflow")?,
-                ),
+                byte_size: Some(surface_bytes),
                 allow_storage: !detile,
                 sw_mode: SW_MODE_64KB_2D,
                 samples: 1,
@@ -3390,38 +3462,114 @@ mod hw {
         }
 
         #[allow(clippy::too_many_arguments)]
-        fn gpu_detile_read_4bpp(
+        fn gpu_detile_read_tiled(
             &mut self,
             img_va: u64,
             img_w: u32,
             img_h: u32,
+            fmt: CmdImageFormat,
+            bpp: u32,
+            surface_bytes: u64,
             src_x: u32,
             src_y: u32,
             w: u32,
             h: u32,
         ) -> Result<Vec<u8>, String> {
-            let (pixel_bytes, pix_off) =
-                self.dispatch_tile_kernel(true, img_va, img_w, img_h, src_x, src_y, w, h)?;
-            let mut out = vec![0u8; pixel_bytes as usize];
-            self.read_tile_scratch(pix_off, &mut out)?;
-            Ok(out)
+            let (pixel_bytes, pix_off) = self.dispatch_tile_kernel_fmt(
+                true,
+                img_va,
+                img_w,
+                img_h,
+                fmt,
+                surface_bytes,
+                src_x,
+                src_y,
+                w,
+                h,
+            )?;
+            let mut raw = vec![0u8; pixel_bytes as usize];
+            self.read_tile_scratch(pix_off, &mut raw)?;
+            match bpp {
+                4 => Ok(raw),
+                2 => {
+                    let mut out = Vec::with_capacity((w as usize) * (h as usize) * 2);
+                    for c in raw.chunks_exact(4) {
+                        out.extend_from_slice(&c[..2]);
+                    }
+                    Ok(out)
+                }
+                1 => {
+                    let mut out = Vec::with_capacity((w as usize) * (h as usize));
+                    for c in raw.chunks_exact(4) {
+                        out.push(c[0]);
+                    }
+                    Ok(out)
+                }
+                _ => Err(format!("unsupported tiled detile bpp {bpp}")),
+            }
         }
 
         #[allow(clippy::too_many_arguments)]
-        fn gpu_retile_write_4bpp(
+        fn gpu_retile_write_tiled(
             &mut self,
             img_va: u64,
             img_w: u32,
             img_h: u32,
+            fmt: CmdImageFormat,
+            bpp: u32,
+            surface_bytes: u64,
             dst_x: u32,
             dst_y: u32,
             w: u32,
             h: u32,
-            pixels: &[u8],
+            tight_pixels: &[u8],
         ) -> Result<(), String> {
-            self.ensure_tile_scratch_bo(pixels.len() as u64)?;
-            self.write_tile_scratch(4096, pixels)?;
-            self.dispatch_tile_kernel(false, img_va, img_w, img_h, dst_x, dst_y, w, h)?;
+            let count = (w as usize)
+                .checked_mul(h as usize)
+                .ok_or("tiled retile pixel count overflow")?;
+            let need = count
+                .checked_mul(bpp as usize)
+                .ok_or("tiled retile byte size overflow")?;
+            if tight_pixels.len() != need {
+                return Err(format!(
+                    "tiled retile pixel length mismatch ({} != {need})",
+                    tight_pixels.len()
+                ));
+            }
+            let expanded_len = count
+                .checked_mul(4)
+                .ok_or("tiled retile expanded byte size overflow")?;
+            self.ensure_tile_scratch_bo(expanded_len as u64)?;
+            match bpp {
+                4 => self.write_tile_scratch(4096, tight_pixels)?,
+                2 => {
+                    let mut expanded = Vec::with_capacity(expanded_len);
+                    for c in tight_pixels.chunks_exact(2) {
+                        expanded.extend_from_slice(&[c[0], c[1], 0, 0]);
+                    }
+                    self.write_tile_scratch(4096, &expanded)?;
+                }
+                1 => {
+                    let mut expanded = Vec::with_capacity(expanded_len);
+                    for &b in tight_pixels {
+                        expanded.extend_from_slice(&[b, 0, 0, 0]);
+                    }
+                    self.write_tile_scratch(4096, &expanded)?;
+                }
+                _ => return Err(format!("unsupported tiled retile bpp {bpp}")),
+            }
+            self.dispatch_tile_kernel_fmt(
+                false,
+                img_va,
+                img_w,
+                img_h,
+                fmt,
+                surface_bytes,
+                dst_x,
+                dst_y,
+                w,
+                h,
+            )?;
             Ok(())
         }
     }
@@ -3473,8 +3621,13 @@ mod hw {
         depth_id: Option<ResourceId>,
         sample_count: u8,
         clear_f32: [f32; 4],
+        clear_words: Option<[u32; 4]>,
         depth_clear: f32,
+        stencil_clear: u8,
         preserve: bool,
+        preserve_depth: bool,
+        preserve_stencil: bool,
+        render_area: Option<(u32, u32, u32, u32)>,
         width: u32,
         height: u32,
         view_index: u32,
@@ -3721,6 +3874,11 @@ mod hw {
             {
                 return false;
             }
+            if let Some((ax, ay, aw, ah)) = rp.render_area {
+                if ax != 0 || ay != 0 || aw != rp.width || ah != rp.height {
+                    return false;
+                }
+            }
             let Some(t) = st.targets.get(&rp.color_ids[0]) else {
                 return false;
             };
@@ -3741,7 +3899,8 @@ mod hw {
                 return false;
             }
             if let Some(did) = rp.depth_id {
-                if !gfx_fast_depth_clear_enabled()
+                if rp.preserve_depth
+                    || !gfx_fast_depth_clear_enabled()
                     || !rp.depth_clear.is_finite()
                     || !(0.0..=1.0).contains(&rp.depth_clear)
                 {
@@ -3776,9 +3935,18 @@ mod hw {
                 return Ok(());
             }
             rp.pre_clears_applied = true;
+            let need_color_clear = !rp.preserve && !rp.color_ids.is_empty();
+            let need_depth_clear = !rp.preserve_depth && rp.depth_id.is_some();
+            let need_stencil_clear = !rp.preserve_stencil
+                && rp.depth_id.is_some_and(|did| {
+                    st.targets
+                        .get(&did)
+                        .is_some_and(|t| t.stencil_gpu_va().is_some())
+                });
+            let need_any_clear = need_color_clear || need_depth_clear || need_stencil_clear;
             let fast_clear = allow_fast_clear && Self::can_use_fast_rb_clear(st, rp);
             if rp.rp_builder.is_none()
-                && ((!rp.preserve && !fast_clear) || !rp.leading_timestamps.is_empty())
+                && ((need_any_clear && !fast_clear) || !rp.leading_timestamps.is_empty())
             {
                 let mut builder = RenderPassBuilder::new();
                 builder
@@ -3802,57 +3970,85 @@ mod hw {
                     rp.pending_queries.push(pool_id, query);
                 }
             }
-            if rp.preserve {
+            if !need_any_clear {
                 return Ok(());
             }
             if fast_clear {
                 rp.pending_fast_clear = true;
                 return Ok(());
             }
-            for &cid in &rp.color_ids.clone() {
-                let (kind, bo_va, logical_bytes, clear_layer, is_layered) = {
-                    let t = st
-                        .targets
-                        .get(&cid)
-                        .ok_or_else(|| format!("missing color attachment {}", cid.raw()))?;
-                    if rp.multiview && t.array_layers > 1 {
-                        let bo_avail = t
-                            .bo
-                            .size()
-                            .checked_sub(t.va_offset)
-                            .ok_or("color target va_offset exceeds bo")?;
-                        let (sub_off, mip0_bytes) = compute_multiview_preclear_span(
-                            &t.layout,
-                            rp.view_index,
-                            t.array_layers,
-                            bo_avail,
-                            false,
+            let Some((cx, cy, cw, ch)) = (match rp.render_area {
+                Some((ax, ay, aw, ah)) => {
+                    clip_clear_rect(ax as i32, ay as i32, aw, ah, rp.width, rp.height)
+                }
+                None => Some((0, 0, rp.width, rp.height)),
+            }) else {
+                return Ok(());
+            };
+            let is_full_rect = cx == 0 && cy == 0 && cw == rp.width && ch == rp.height;
+            if need_color_clear {
+                for &cid in &rp.color_ids.clone() {
+                    let (kind, bo_va, logical_bytes, clear_layer, is_layered) = {
+                        let t = st
+                            .targets
+                            .get(&cid)
+                            .ok_or_else(|| format!("missing color attachment {}", cid.raw()))?;
+                        if rp.multiview && t.array_layers > 1 {
+                            let bo_avail = t
+                                .bo
+                                .size()
+                                .checked_sub(t.va_offset)
+                                .ok_or("color target va_offset exceeds bo")?;
+                            let (sub_off, mip0_bytes) = compute_multiview_preclear_span(
+                                &t.layout,
+                                rp.view_index,
+                                t.array_layers,
+                                bo_avail,
+                                false,
+                            )?;
+                            let va = t
+                                .gpu_va()
+                                .checked_add(sub_off)
+                                .ok_or("multiview color clear VA overflow")?;
+                            (t.kind, va, mip0_bytes, rp.view_index, true)
+                        } else {
+                            (t.kind, t.gpu_va(), t.logical_bytes, 0, false)
+                        }
+                    };
+                    let pix = match rp.clear_words {
+                        Some(words) => encode_clear_color_pixel(kind, words),
+                        None => encode_color_pixel(kind, rp.clear_f32),
+                    };
+                    if is_full_rect
+                        && pix.len() == 4
+                        && logical_bytes >= 4
+                        && (logical_bytes % 4 == 0)
+                    {
+                        let word = u32::from_le_bytes([pix[0], pix[1], pix[2], pix[3]]);
+                        rp.rp_builder
+                            .as_mut()
+                            .expect("rp_builder initialized")
+                            .dma_fill(bo_va, logical_bytes, word)
+                            .map_err(|e| format!("rp.dma_fill(color) failed: {e}"))?;
+                    } else if is_layered {
+                        st.fill_target_subresource_rect_bytes(
+                            cid,
+                            0,
+                            clear_layer,
+                            cx,
+                            cy,
+                            cw,
+                            ch,
+                            &pix,
                         )?;
-                        let va = t
-                            .gpu_va()
-                            .checked_add(sub_off)
-                            .ok_or("multiview color clear VA overflow")?;
-                        (t.kind, va, mip0_bytes, rp.view_index, true)
                     } else {
-                        (t.kind, t.gpu_va(), t.logical_bytes, 0, false)
+                        st.fill_target_rect_bytes(cid, cx, cy, cw, ch, &pix)?;
                     }
-                };
-                let pix = encode_color_pixel(kind, rp.clear_f32);
-                if pix.len() == 4 && logical_bytes >= 4 && (logical_bytes % 4 == 0) {
-                    let word = u32::from_le_bytes([pix[0], pix[1], pix[2], pix[3]]);
-                    rp.rp_builder
-                        .as_mut()
-                        .expect("rp_builder initialized")
-                        .dma_fill(bo_va, logical_bytes, word)
-                        .map_err(|e| format!("rp.dma_fill(color) failed: {e}"))?;
-                } else if is_layered {
-                    st.fill_target_subresource_bytes(cid, 0, clear_layer, &pix)?;
-                } else {
-                    st.fill_target_rect_bytes(cid, 0, 0, rp.width, rp.height, &pix)?;
                 }
             }
-            if let Some(did) = rp.depth_id {
-                let (db_fmt, z_va, z_bytes, s_va_bytes) = {
+            if (need_depth_clear || need_stencil_clear) && rp.depth_id.is_some() {
+                let did = rp.depth_id.expect("checked depth_id");
+                let (db_fmt, z_va, z_bytes, d_layer, s_va_bytes) = {
                     let t = st
                         .targets
                         .get(&did)
@@ -3861,7 +4057,7 @@ mod hw {
                         .kind
                         .depth_format()
                         .ok_or("bound depth attachment does not have a depth format")?;
-                    let (z_va, z_bytes) = if rp.multiview && t.array_layers > 1 {
+                    let (z_va, z_bytes, d_layer) = if rp.multiview && t.array_layers > 1 {
                         let bo_avail = t
                             .bo
                             .size()
@@ -3878,9 +4074,9 @@ mod hw {
                             .gpu_va()
                             .checked_add(sub_off)
                             .ok_or("multiview depth clear VA overflow")?;
-                        (va, z_layer_bytes)
+                        (va, z_layer_bytes, rp.view_index)
                     } else {
-                        (t.gpu_va(), t.logical_bytes)
+                        (t.gpu_va(), t.logical_bytes, 0)
                     };
                     let s_info = if let Some(sva) = t.stencil_gpu_va() {
                         if rp.multiview && t.array_layers > 1 {
@@ -3900,35 +4096,58 @@ mod hw {
                     } else {
                         None
                     };
-                    (fmt, z_va, z_bytes, s_info)
+                    (fmt, z_va, z_bytes, d_layer, s_info)
                 };
-                let z_word = match db_fmt {
-                    atrium_rdna4_cmd::graphics::DepthStencilFormat::D32Sfloat
-                    | atrium_rdna4_cmd::graphics::DepthStencilFormat::D32SfloatS8Uint => {
-                        rp.depth_clear.to_bits()
-                    }
-                    atrium_rdna4_cmd::graphics::DepthStencilFormat::D24UnormS8Uint => {
-                        ((rp.depth_clear.clamp(0.0, 1.0) * 16_777_215.0 + 0.5) as u32) & 0x00ff_ffff
-                    }
-                    atrium_rdna4_cmd::graphics::DepthStencilFormat::D16Unorm => {
-                        let v = (rp.depth_clear.clamp(0.0, 1.0) * 65_535.0 + 0.5) as u32 & 0xffff;
-                        v | (v << 16)
-                    }
-                };
-                if z_bytes >= 4 {
-                    rp.rp_builder
-                        .as_mut()
-                        .expect("rp_builder initialized")
-                        .dma_fill(z_va, z_bytes, z_word)
-                        .map_err(|e| format!("rp.dma_fill(depth) failed: {e}"))?;
-                }
-                if let Some((sva, sbytes)) = s_va_bytes {
-                    if sbytes >= 4 {
+                if need_depth_clear {
+                    let z_word = match db_fmt {
+                        atrium_rdna4_cmd::graphics::DepthStencilFormat::D32Sfloat
+                        | atrium_rdna4_cmd::graphics::DepthStencilFormat::D32SfloatS8Uint => {
+                            rp.depth_clear.to_bits()
+                        }
+                        atrium_rdna4_cmd::graphics::DepthStencilFormat::D24UnormS8Uint => {
+                            ((rp.depth_clear.clamp(0.0, 1.0) * 16_777_215.0 + 0.5) as u32) & 0x00ff_ffff
+                        }
+                        atrium_rdna4_cmd::graphics::DepthStencilFormat::D16Unorm => {
+                            let v = (rp.depth_clear.clamp(0.0, 1.0) * 65_535.0 + 0.5) as u32 & 0xffff;
+                            v | (v << 16)
+                        }
+                    };
+                    if is_full_rect && z_bytes >= 4 {
                         rp.rp_builder
                             .as_mut()
                             .expect("rp_builder initialized")
-                            .dma_fill(sva, sbytes, 0)
-                            .map_err(|e| format!("rp.dma_fill(stencil) failed: {e}"))?;
+                            .dma_fill(z_va, z_bytes, z_word)
+                            .map_err(|e| format!("rp.dma_fill(depth) failed: {e}"))?;
+                    } else {
+                        let z_px: Vec<u8> = match db_fmt {
+                            atrium_rdna4_cmd::graphics::DepthStencilFormat::D16Unorm => {
+                                (z_word as u16).to_le_bytes().to_vec()
+                            }
+                            _ => z_word.to_le_bytes().to_vec(),
+                        };
+                        st.fill_target_layer_rect_bytes(did, d_layer, cx, cy, cw, ch, &z_px)?;
+                    }
+                }
+                if need_stencil_clear {
+                    if let Some((sva, sbytes)) = s_va_bytes {
+                        if is_full_rect && sbytes >= 4 {
+                            let s_word = u32::from_le_bytes([rp.stencil_clear; 4]);
+                            rp.rp_builder
+                                .as_mut()
+                                .expect("rp_builder initialized")
+                                .dma_fill(sva, sbytes, s_word)
+                                .map_err(|e| format!("rp.dma_fill(stencil) failed: {e}"))?;
+                        } else {
+                            st.fill_stencil_layer_rect(
+                                did,
+                                d_layer,
+                                cx,
+                                cy,
+                                cw,
+                                ch,
+                                rp.stencil_clear,
+                            )?;
+                        }
                     }
                 }
             }
@@ -4614,6 +4833,8 @@ mod hw {
             let mut vb_table_slot: usize = 0;
             let mut upload_cursor: usize = 0;
             let mut last_blend_constants: Option<[f32; 4]> = None;
+            let mut last_viewport: Option<Viewport> = None;
+            let mut last_scissor: Option<Scissor> = None;
             let mut bound_vbs: HashMap<u32, (u64, u64)> = HashMap::new();
             let mut bound_ib: Option<(u64, u64, IndexType)> = None;
             let mut active_rp: Option<ActiveRenderPass> = None;
@@ -4821,8 +5042,13 @@ mod hw {
                             depth_id: None,
                             sample_count,
                             clear_f32: parsed.clear_f32,
+                            clear_words: parsed.clear_words,
                             depth_clear: 1.0,
+                            stencil_clear: parsed.stencil_clear,
                             preserve: parsed.preserve,
+                            preserve_depth: parsed.preserve_depth,
+                            preserve_stencil: parsed.preserve_stencil,
+                            render_area: parsed.area,
                             width,
                             height,
                             view_index: 0,
@@ -4830,8 +5056,8 @@ mod hw {
                             rp_builder: None,
                             pre_clears_applied: false,
                             pending_fast_clear: false,
-                            viewport: Viewport::full(width, height),
-                            scissor: Scissor::full(width, height),
+                            viewport: last_viewport.unwrap_or_else(|| Viewport::full(width, height)),
+                            scissor: last_scissor.unwrap_or_else(|| Scissor::full(width, height)),
                             dyn_state: DynamicGraphicsOverrides {
                                 blend_constants: last_blend_constants,
                                 ..DynamicGraphicsOverrides::default()
@@ -4945,6 +5171,7 @@ mod hw {
                             min_depth: vp_cmd.min_depth,
                             max_depth: vp_cmd.max_depth,
                         };
+                        last_viewport = Some(vp);
                         if let Some(ref mut rp) = active_rp {
                             rp.viewport = vp;
                             if let Some(ref mut b) = rp.rp_builder {
@@ -4961,6 +5188,7 @@ mod hw {
                             width: sw,
                             height: sh,
                         };
+                        last_scissor = Some(sc);
                         if let Some(ref mut rp) = active_rp {
                             rp.scissor = sc;
                             if let Some(ref mut b) = rp.rp_builder {
@@ -5181,14 +5409,15 @@ mod hw {
                         Self::flush_rp_builder(st, rp)?;
 
                         for att in &cmd.attachments {
-                            let rf = |o: usize| {
-                                f32::from_le_bytes([
+                            let rw = |o: usize| {
+                                u32::from_le_bytes([
                                     att.clear_value[o],
                                     att.clear_value[o + 1],
                                     att.clear_value[o + 2],
                                     att.clear_value[o + 3],
                                 ])
                             };
+                            let rf = |o: usize| f32::from_bits(rw(o));
                             for r in &cmd.rects {
                                 let Some((x0, y0, w, h)) =
                                     clip_clear_rect(r.x, r.y, r.width, r.height, rp.width, rp.height)
@@ -5205,9 +5434,9 @@ mod hw {
                                                 .ok_or("ClearAttachments missing color target")?;
                                             (t.kind, t.array_layers)
                                         };
-                                        let pix = encode_color_pixel(
+                                        let pix = encode_clear_color_pixel(
                                             kind,
-                                            [rf(0), rf(4), rf(8), rf(12)],
+                                            [rw(0), rw(4), rw(8), rw(12)],
                                         );
                                         if rp.multiview && array_layers > 1 {
                                             st.fill_target_subresource_rect_bytes(
@@ -9544,11 +9773,11 @@ mod tests {
         assert_eq!(d32s8_fp.alloc_bytes, 65_536);
         assert_eq!(DepthStencilFormat::sw_64kb_2d_stencil_bytes(32, 32), Some(65_536));
 
-        // 2. Multi-mip + Cube layout matches GFX12 reverse linear mip order
-        let layout = compute_image_layout(16, 16, 4, 4, 6, 256).unwrap();
+        // 2. Multi-mip + Cube layout matches GFX12 128B-row / 256B-slice reverse linear mip order
+        let layout = compute_image_layout(16, 16, 4, 4, 6, 128).unwrap();
         assert_eq!(layout.mip_offsets, vec![3584, 1536, 512, 0]);
         let (off_l1_m1, pitch_m1, mw, mh) = image_subresource_offset(&layout, 1, 1, 6).unwrap();
-        assert_eq!((mw, mh, pitch_m1), (8, 8, 256));
+        assert_eq!((mw, mh, pitch_m1), (8, 8, 128));
         assert_eq!(off_l1_m1, layout.one_layer_bytes + 1536);
         assert!(compute_image_layout(4096, 4096, 16, 1, 2, 4096 * 16).is_err());
 
@@ -9581,7 +9810,7 @@ mod tests {
                     va: 0x1_0000_0000,
                     width: 16,
                     height: 16,
-                    pitch_bytes: 256,
+                    pitch_bytes: layout.mip_pitches[0],
                     format: ImageFormat::Rgba8Unorm,
                     view_type: ImageViewType::Cube,
                     base_level: 0,
@@ -9911,7 +10140,7 @@ mod tests {
             width: 16,
             height: 16,
             format: ImageFormat::Rgba8Unorm,
-            pitch_bytes: 256,
+            pitch_bytes: layout.mip_pitches[0],
             usage: ImageUsage::Sampled,
             view_type: arr_ty,
             base_level: 0,
@@ -9949,7 +10178,7 @@ mod tests {
             width: 16,
             height: 16,
             format: ImageFormat::Rgba8Unorm,
-            pitch_bytes: 256,
+            pitch_bytes: layout.mip_pitches[0],
             usage: ImageUsage::Sampled,
             view_type: cube_ty,
             base_level: 0,
@@ -10258,9 +10487,10 @@ mod tests {
         assert_eq!(u64::from_le_bytes(packed[0..8].try_into().unwrap()), 0x1234_5678_9abc_def0);
         assert_eq!(u64::from_le_bytes(packed[8..16].try_into().unwrap()), 1);
 
-        // Verify 4x4 2-mip linear image layout uses 256-byte IMAGE_ALIGN_BYTES row pitch per mip.
-        let mip_layout = super::super::direct_wave_a::compute_image_layout(4, 4, 4, 2, 1, 256).unwrap();
-        assert_eq!(mip_layout.mip_pitches, vec![256, 256]);
+        // Verify 4x4 2-mip linear image layout uses 128-byte GFX12 row pitch and 256-byte slice pitch per mip.
+        let mip_layout = super::super::direct_wave_a::compute_image_layout(4, 4, 4, 2, 1, 128).unwrap();
+        assert_eq!(mip_layout.mip_pitches, vec![128, 128]);
+        assert_eq!(mip_layout.mip_offsets, vec![512, 0]);
 
         let mut occ_raw = vec![0u8; OCCLUSION_SLOT_BYTES as usize];
         occ_raw[0..8].copy_from_slice(&(10u64 | (1u64 << 63)).to_le_bytes());
@@ -11245,8 +11475,8 @@ mod tests {
             .unwrap_or_else(|e| panic!("footprint failed for {fmt:?}: {e}"));
             if fmt.is_bc() {
                 assert!(fp.kind.is_bc());
-                assert_eq!(fp.pitch_bytes, 256); // ceil(13/4)=4 blocks * (8 or 16) <= 64 -> 256
-                assert_eq!(fp.layout.total_bytes, 256 * 3); // ceil(9/4)=3 block rows
+                assert_eq!(fp.pitch_bytes, 128); // ceil(13/4)=4 blocks * (8 or 16) <= 64 -> 128B row pitch
+                assert_eq!(fp.layout.total_bytes, 256 * 3); // 256B slice pitch * ceil(9/4)=3 block rows
                 for bad_usage in [0x08u32, 0x10, 0x20] {
                     assert!(compute_image_footprint(&ImageCreatePayload {
                         image_id: ResourceId(2),
@@ -11852,5 +12082,149 @@ mod tests {
             image_subresource_offset(&fp.layout, 0, 1, 2).unwrap(),
             (2048, 128, 8, 8)
         );
+    }
+
+    #[test]
+    fn wave19a_dummy_fs_per_aspect_rp_raw_clears_and_d24_encode() {
+        use super::super::direct_wave_a::parse_begin_render_pass;
+        use atrium_rdna4_cmd::graphics::DepthStencilFormat;
+
+        // 1. Dummy empty fragment shader SPIR-V compiles cleanly to GFX12 PS ISA.
+        let dummy_fs_words: [u32; 32] = [
+            0x0723_0203, 0x0001_0000, 0x0000_0000, 5, 0,
+            0x0002_0011, 1,
+            0x0003_000e, 0, 1,
+            0x0005_000f, 4, 1, 0x6e69_616d, 0,
+            0x0003_0010, 1, 7,
+            0x0002_0013, 2,
+            0x0003_0021, 3, 2,
+            0x0005_0036, 2, 1, 0, 3,
+            0x0002_00f8, 4,
+            0x0001_00fd,
+            0x0001_0038,
+        ];
+        let dummy_fs_bytes: Vec<u8> = dummy_fs_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let gir = super::super::direct_wave_a::compile_spirv_stage_to_gir(
+            &dummy_fs_bytes,
+            "main",
+            &[],
+        )
+        .unwrap();
+        let bin = atrium_rdna4_compiler::compile(&gir).unwrap();
+        assert!(!bin.code.is_empty());
+
+        // 2. 44-byte BeginRenderPass decodes per-aspect flags, stencil clear, raw clear_words, and area.
+        let mut ext = [0u8; 44];
+        ext[0..4].copy_from_slice(&3u32.to_le_bytes());
+        let flags: u32 = 0x02 | 0x0100 | 0x0200 | 0x0400 | (9u32 << 16);
+        ext[8..12].copy_from_slice(&flags.to_le_bytes());
+        ext[12..16].copy_from_slice(&(-7i32).to_le_bytes());
+        ext[28..32].copy_from_slice(&2u32.to_le_bytes());
+        ext[32..36].copy_from_slice(&3u32.to_le_bytes());
+        ext[36..40].copy_from_slice(&10u32.to_le_bytes());
+        ext[40..44].copy_from_slice(&12u32.to_le_bytes());
+        let parsed = parse_begin_render_pass(&ext).unwrap();
+        assert!(!parsed.preserve);
+        assert!(parsed.preserve_depth);
+        assert!(!parsed.preserve_stencil);
+        assert_eq!(parsed.stencil_clear, 9);
+        assert_eq!(parsed.clear_words.unwrap()[0] as i32, -7);
+        assert_eq!(parsed.area, Some((2, 3, 10, 12)));
+
+        // 3. D24UnormS8Uint clear pixel encodes 24-bit unorm depth.
+        let d24_kind = super::super::direct_wave_a::vk_format_to_image_kind(129).unwrap();
+        let d24_half = super::encode_color_pixel(d24_kind, [0.5, 0.0, 0.0, 0.0]);
+        assert_eq!(d24_half.len(), 4);
+        assert_eq!(
+            u32::from_le_bytes(d24_half.try_into().unwrap()),
+            8_388_608
+        );
+        assert_eq!(d24_kind.depth_format(), Some(DepthStencilFormat::D24UnormS8Uint));
+
+        // 4. R8Sint and R32G32B32A32Uint raw clear_words encoding.
+        let r8s_kind = super::super::direct_wave_a::vk_format_to_image_kind(14).unwrap();
+        assert_eq!(
+            super::encode_clear_color_pixel(r8s_kind, [(-5i32) as u32, 0, 0, 0]),
+            vec![(-5i8) as u8]
+        );
+        let rgba32u_kind = super::super::direct_wave_a::vk_format_to_image_kind(107).unwrap();
+        let raw_u = super::encode_clear_color_pixel(rgba32u_kind, [1, 2, 3, 4]);
+        assert_eq!(raw_u.len(), 16);
+        assert_eq!(u32::from_le_bytes(raw_u[12..16].try_into().unwrap()), 4);
+
+        // 5. GFX12 ADDR3_LINEAR 128B-row / 256B-slice layouts for 64x64 7-mip RGBA8 and 51x65 BC1.
+        use super::super::direct_wave_a::compute_image_footprint;
+        use aqueduct_gpu::{ids::ResourceId, payloads::ImageCreatePayload};
+        let fp_mip = compute_image_footprint(&ImageCreatePayload {
+            image_id: ResourceId(10),
+            backing_region: ResourceId(1),
+            region_offset: 0,
+            format: 37, // VK_FORMAT_R8G8B8A8_UNORM
+            width: 64,
+            height: 64,
+            depth: 1,
+            mip_levels: 7,
+            array_layers: 1,
+            samples: 1,
+            usage: 0x01 | 0x02,
+        })
+        .unwrap();
+        assert_eq!(
+            fp_mip.layout.mip_pitches,
+            vec![256, 128, 128, 128, 128, 128, 128]
+        );
+        assert_eq!(
+            fp_mip.layout.mip_offsets,
+            vec![16128, 7936, 3840, 1792, 768, 256, 0]
+        );
+
+        let fp_bc1_1 = compute_image_footprint(&ImageCreatePayload {
+            image_id: ResourceId(11),
+            backing_region: ResourceId(1),
+            region_offset: 0,
+            format: 131, // VK_FORMAT_BC1_RGB_UNORM_BLOCK
+            width: 51,
+            height: 65,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            samples: 1,
+            usage: 0x01 | 0x02,
+        })
+        .unwrap();
+        assert_eq!(fp_bc1_1.pitch_bytes, 128);
+        assert_eq!(fp_bc1_1.layout.mip_pitches, vec![128]);
+        assert_eq!(fp_bc1_1.layout.total_bytes, 4352);
+
+        let fp_bc1_2 = compute_image_footprint(&ImageCreatePayload {
+            image_id: ResourceId(12),
+            backing_region: ResourceId(1),
+            region_offset: 0,
+            format: 131,
+            width: 51,
+            height: 65,
+            depth: 1,
+            mip_levels: 2,
+            array_layers: 1,
+            samples: 1,
+            usage: 0x01 | 0x02,
+        })
+        .unwrap();
+        assert_eq!(fp_bc1_2.pitch_bytes, 128);
+        assert_eq!(fp_bc1_2.layout.mip_pitches, vec![128, 128]);
+        assert_eq!(fp_bc1_2.layout.mip_offsets, vec![2304, 0]);
+        assert_eq!(fp_bc1_2.layout.total_bytes, 6656);
+
+        let fp_bc1_7 = super::super::direct_wave_a::compute_image_layout_blocks(
+            51, 65, 4, 4, 8, 7, 1, 128,
+        )
+        .unwrap();
+        assert_eq!(fp_bc1_7.mip_offsets[0], 5376);
+        assert_eq!(fp_bc1_7.mip_offsets[1], 3072);
+        assert_eq!(fp_bc1_7.mip_pitches[0], 128);
+        assert_eq!(fp_bc1_7.mip_pitches[1], 128);
+        assert_eq!(fp_bc1_7.mip_extents[0], (51, 65));
+        assert_eq!(fp_bc1_7.mip_extents[1], (25, 32));
+        assert_eq!(fp_bc1_7.one_layer_bytes, 9728);
     }
 }

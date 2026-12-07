@@ -88,3 +88,88 @@ fn frontend_emits_ptr_offset_dynamic_for_runtime_array_index() {
     assert!(saw_ptr_offset_dynamic, "expected Op::PtrOffsetDynamic for ssbo.data[gid_x]");
     assert_eq!(stride, 4, "u32 element stride should be 4");
 }
+
+#[test]
+fn frontend_supports_constant_composite_array_stored_to_function_var_and_indexed_by_instance() {
+    use rspirv::binary::Assemble;
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, ExecutionModel, FunctionControl,
+        MemoryModel, StorageClass,
+    };
+
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 0);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let f32_ty = b.type_float(32, None);
+    let i32_ty = b.type_int(32, 1);
+    let u32_ty = b.type_int(32, 0);
+    let vec2_ty = b.type_vector(f32_ty, 2);
+    let vec4_ty = b.type_vector(f32_ty, 4);
+    let c6 = b.constant_bit32(u32_ty, 6);
+    let arr_ty = b.type_array(vec2_ty, c6);
+    let ptr_fn_arr = b.type_pointer(None, StorageClass::Function, arr_ty);
+    let ptr_fn_vec2 = b.type_pointer(None, StorageClass::Function, vec2_ty);
+    let ptr_in_i32 = b.type_pointer(None, StorageClass::Input, i32_ty);
+    let ptr_out_vec4 = b.type_pointer(None, StorageClass::Output, vec4_ty);
+    let void_fn = b.type_function(void, vec![]);
+
+    let inst_idx_var = b.variable(ptr_in_i32, None, StorageClass::Input, None);
+    b.decorate(
+        inst_idx_var,
+        Decoration::BuiltIn,
+        vec![rspirv::dr::Operand::BuiltIn(BuiltIn::InstanceIndex)],
+    );
+    let pos_out = b.variable(ptr_out_vec4, None, StorageClass::Output, None);
+    b.decorate(
+        pos_out,
+        Decoration::BuiltIn,
+        vec![rspirv::dr::Operand::BuiltIn(BuiltIn::Position)],
+    );
+
+    let c0 = b.constant_bit32(f32_ty, 0.0f32.to_bits());
+    let c1 = b.constant_bit32(f32_ty, 1.0f32.to_bits());
+    let mut pairs = Vec::with_capacity(6);
+    for k in 0..6 {
+        let fx = b.constant_bit32(f32_ty, (0.1f32 * k as f32).to_bits());
+        let fy = b.constant_bit32(f32_ty, (-0.1f32 * k as f32).to_bits());
+        pairs.push(b.constant_composite(vec2_ty, [fx, fy]));
+    }
+    let arr_const = b.constant_composite(arr_ty, pairs);
+
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    let arr_var = b.variable(ptr_fn_arr, None, StorageClass::Function, None);
+    b.store(arr_var, arr_const, None, vec![]).unwrap();
+    let idx = b.load(i32_ty, None, inst_idx_var, None, vec![]).unwrap();
+    let elem_ptr = b.access_chain(ptr_fn_vec2, None, arr_var, vec![idx]).unwrap();
+    let elem = b.load(vec2_ty, None, elem_ptr, None, vec![]).unwrap();
+    let ex = b.composite_extract(f32_ty, None, elem, vec![0]).unwrap();
+    let ey = b.composite_extract(f32_ty, None, elem, vec![1]).unwrap();
+    let pos = b.composite_construct(vec4_ty, None, vec![ex, ey, c0, c1]).unwrap();
+    b.store(pos_out, pos, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::Vertex, main, "main", vec![inst_idx_var, pos_out]);
+
+    let words: Vec<u32> = b.module().assemble();
+    let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let module = translate(&bytes).expect("frontend should lower OpConstantComposite of OpTypeArray");
+    let func = &module.functions[0];
+    let entry = func.blocks.get(&func.entry_block).expect("entry block");
+    let store_count = entry
+        .insts
+        .iter()
+        .filter(|i| matches!(i.op, Op::Store { .. }))
+        .count();
+    assert!(store_count >= 7, "expected 6 element stores + 1 output store, got {store_count}");
+    assert!(
+        entry
+            .insts
+            .iter()
+            .any(|i| matches!(i.op, Op::PtrOffsetDynamic { stride: 8, .. })),
+        "expected dynamic indexing into vec2[6] with stride 8"
+    );
+}
