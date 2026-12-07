@@ -648,6 +648,10 @@ pub const DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: u32 = 1;
 pub const DESCRIPTOR_TYPE_SAMPLED_IMAGE: u32 = 2;
 /// `VkDescriptorType::STORAGE_IMAGE` (3).
 pub const DESCRIPTOR_TYPE_STORAGE_IMAGE: u32 = 3;
+/// `VkDescriptorType::UNIFORM_TEXEL_BUFFER` (4).
+pub const DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: u32 = 4;
+/// `VkDescriptorType::STORAGE_TEXEL_BUFFER` (5).
+pub const DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: u32 = 5;
 /// `VkDescriptorType::UNIFORM_BUFFER` (6).
 pub const DESCRIPTOR_TYPE_UNIFORM_BUFFER: u32 = 6;
 /// `VkDescriptorType::STORAGE_BUFFER` (7).
@@ -670,11 +674,11 @@ pub const DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: u32 = 1_000_150_000;
 pub struct DescriptorWrite {
     /// Binding slot index within the descriptor set.
     pub binding: u32,
-    /// `VkDescriptorType` numeric value (0/1/2/3/6/7/8/9/1000150000).
+    /// `VkDescriptorType` numeric value (0..=9 or 1000150000).
     pub descriptor_type: u32,
     /// Buffer `ResourceId::raw()` (or AS `ResourceId::raw()` for `ACCELERATION_STRUCTURE_KHR`).
     pub buffer_id: u32,
-    /// Image `ResourceId::raw()` (for image/combined-sampler descriptors).
+    /// Image `ResourceId::raw()` (for image/combined-sampler descriptors) or `VkFormat` (for texel buffers).
     pub image_id: u32,
     /// Sampler `ResourceId::raw()` (for sampler/combined-sampler descriptors).
     pub sampler_id: u32,
@@ -737,6 +741,44 @@ impl DescriptorWrite {
             sampler_id: 0,
             offset: 0,
             range: 0,
+        }
+    }
+
+    /// Construct a uniform texel buffer descriptor write (`UNIFORM_TEXEL_BUFFER`, type 4).
+    pub const fn uniform_texel_buffer(
+        binding: u32,
+        buffer_id: u32,
+        vk_format: u32,
+        offset: u64,
+        range: u64,
+    ) -> Self {
+        Self {
+            binding,
+            descriptor_type: DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+            buffer_id,
+            image_id: vk_format,
+            sampler_id: 0,
+            offset,
+            range,
+        }
+    }
+
+    /// Construct a storage texel buffer descriptor write (`STORAGE_TEXEL_BUFFER`, type 5).
+    pub const fn storage_texel_buffer(
+        binding: u32,
+        buffer_id: u32,
+        vk_format: u32,
+        offset: u64,
+        range: u64,
+    ) -> Self {
+        Self {
+            binding,
+            descriptor_type: DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+            buffer_id,
+            image_id: vk_format,
+            sampler_id: 0,
+            offset,
+            range,
         }
     }
 

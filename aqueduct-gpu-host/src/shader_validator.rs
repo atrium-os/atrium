@@ -548,6 +548,8 @@ fn is_allowed_capability(cap: u32, opts: &ValidatorOptions) -> bool {
         || cap == C::ImageQuery as u32
         || cap == C::Sampled1D as u32
         || cap == C::Image1D as u32
+        || cap == C::SampledBuffer as u32
+        || cap == C::ImageBuffer as u32
         || cap == C::SampledCubeArray as u32
         || cap == C::ImageCubeArray as u32
         || cap == C::StorageImageReadWithoutFormat as u32
@@ -588,10 +590,14 @@ fn is_allowed_capability(cap: u32, opts: &ValidatorOptions) -> bool {
             || cap == C::SampledImageArrayNonUniformIndexing as u32
             || cap == C::StorageBufferArrayNonUniformIndexing as u32
             || cap == C::StorageImageArrayNonUniformIndexing as u32
+            || cap == C::UniformTexelBufferArrayNonUniformIndexing as u32
+            || cap == C::StorageTexelBufferArrayNonUniformIndexing as u32
             || cap == C::UniformBufferArrayDynamicIndexing as u32
             || cap == C::SampledImageArrayDynamicIndexing as u32
             || cap == C::StorageBufferArrayDynamicIndexing as u32
-            || cap == C::StorageImageArrayDynamicIndexing as u32)
+            || cap == C::StorageImageArrayDynamicIndexing as u32
+            || cap == C::UniformTexelBufferArrayDynamicIndexing as u32
+            || cap == C::StorageTexelBufferArrayDynamicIndexing as u32)
     {
         return true;
     }
@@ -2198,6 +2204,33 @@ mod tests {
             &ValidatorOptions { allow_multiview_subpass: true, ..Default::default() },
         )
         .expect("SubpassData OpTypeImage allowed with allow_multiview_subpass");
+
+        for cap in [
+            rspirv::spirv::Capability::SampledBuffer as u32,
+            rspirv::spirv::Capability::ImageBuffer as u32,
+        ] {
+            let mut m_tb = minimal_header(0x0001_0300);
+            push_inst(&mut m_tb, op::OP_CAPABILITY, &[cap]);
+            validate_spirv(&m_tb).expect("SampledBuffer / ImageBuffer must be allowed");
+        }
+        for cap in [
+            rspirv::spirv::Capability::UniformTexelBufferArrayDynamicIndexing as u32,
+            rspirv::spirv::Capability::StorageTexelBufferArrayDynamicIndexing as u32,
+            rspirv::spirv::Capability::UniformTexelBufferArrayNonUniformIndexing as u32,
+            rspirv::spirv::Capability::StorageTexelBufferArrayNonUniformIndexing as u32,
+        ] {
+            let mut m_tb_idx = minimal_header(0x0001_0500);
+            push_inst(&mut m_tb_idx, op::OP_CAPABILITY, &[cap]);
+            assert!(matches!(
+                validate_spirv(&m_tb_idx),
+                Err(ValidatorError::ForbiddenCapability { .. })
+            ));
+            validate_spirv_with_options(
+                &m_tb_idx,
+                &ValidatorOptions { allow_descriptor_indexing: true, ..Default::default() },
+            )
+            .expect("texel buffer indexing capabilities allowed when allow_descriptor_indexing=true");
+        }
     }
 
     #[cfg(feature = "spirv-tools-cross-check")]

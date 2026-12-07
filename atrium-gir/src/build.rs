@@ -444,7 +444,7 @@ impl<'a> Builder<'a> {
             other => return malformed(format!("expected Image/SampledImage type, got {other:?}")),
         };
         match d {
-            spv::ImageDimensionality::Dim1D => Ok(ImageDim::Dim1D),
+            spv::ImageDimensionality::Dim1D | spv::ImageDimensionality::Buffer => Ok(ImageDim::Dim1D),
             spv::ImageDimensionality::Dim2D => Ok(ImageDim::Dim2D),
             spv::ImageDimensionality::Dim2DArray => Ok(ImageDim::Dim2DArray),
             spv::ImageDimensionality::Dim3D => Ok(ImageDim::Dim3D),
@@ -459,7 +459,7 @@ impl<'a> Builder<'a> {
             other => return malformed(format!("expected Image/SampledImage type, got {other:?}")),
         };
         match d {
-            spv::ImageDimensionality::Dim1D => Ok(ImageDim::Dim1D),
+            spv::ImageDimensionality::Dim1D | spv::ImageDimensionality::Buffer => Ok(ImageDim::Dim1D),
             spv::ImageDimensionality::Dim2D | spv::ImageDimensionality::Dim2DMS => Ok(ImageDim::Dim2D),
             spv::ImageDimensionality::Dim2DArray => Ok(ImageDim::Dim2DArray),
             spv::ImageDimensionality::Dim3D => Ok(ImageDim::Dim3D),
@@ -1464,7 +1464,8 @@ impl<'a> Builder<'a> {
             }
             S::ImageHandle { set, binding } => {
                 match inst.result.as_ref().map(|v| &v.ty) {
-                    Some(spv::Type::Image(_)) => Val::Image(*set, *binding),
+                    Some(spv::Type::Image(_))
+                    | Some(spv::Type::SampledImage(spv::ImageDimensionality::Buffer)) => Val::Image(*set, *binding),
                     Some(spv::Type::Sampler) => Val::Sampler(*set, *binding),
                     Some(spv::Type::SampledImage(_)) => Val::SampledImage((*set, *binding), (*set, *binding)),
                     other => return malformed(format!("ImageHandle with non-image type {other:?}")),
@@ -1473,7 +1474,8 @@ impl<'a> Builder<'a> {
             S::ImageHandleIndexed { set, binding, array_index, non_uniform } => {
                 let idx = self.val(array_index)?;
                 match inst.result.as_ref().map(|v| &v.ty) {
-                    Some(spv::Type::Image(_)) => Val::ImageIndexed {
+                    Some(spv::Type::Image(_))
+                    | Some(spv::Type::SampledImage(spv::ImageDimensionality::Buffer)) => Val::ImageIndexed {
                         set: *set,
                         binding: *binding,
                         index: idx,

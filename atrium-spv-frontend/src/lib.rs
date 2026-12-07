@@ -243,12 +243,19 @@ pub fn translate_with_options(
                 | C::SampledImageArrayDynamicIndexing
                 | C::StorageBufferArrayDynamicIndexing
                 | C::StorageImageArrayDynamicIndexing
+                | C::UniformTexelBufferArrayDynamicIndexing
+                | C::StorageTexelBufferArrayDynamicIndexing
                 | C::ShaderNonUniform
                 | C::RuntimeDescriptorArray
                 | C::UniformBufferArrayNonUniformIndexing
                 | C::SampledImageArrayNonUniformIndexing
                 | C::StorageBufferArrayNonUniformIndexing
                 | C::StorageImageArrayNonUniformIndexing
+                | C::UniformTexelBufferArrayNonUniformIndexing
+                | C::StorageTexelBufferArrayNonUniformIndexing
+                // Texel buffers (samplerBuffer / imageBuffer).
+                | C::SampledBuffer
+                | C::ImageBuffer
                 // Hardware ray tracing & ray queries (SPV_KHR_ray_query / SPV_KHR_ray_tracing).
                 | C::RayQueryKHR
                 | C::RayTracingKHR

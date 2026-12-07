@@ -1172,7 +1172,18 @@ fn classify_descriptor_array(
             }
         }
         SpvStorageClass::UniformConstant => match elem_raw.class.opcode {
-            SpvOp::TypeSampledImage => DescriptorArrayKind::CombinedImageSampler,
+            SpvOp::TypeSampledImage => {
+                if matches!(
+                    types.get(elem_type_id),
+                    Ok(atrium_spv_ir::Type::SampledImage(
+                        atrium_spv_ir::ImageDimensionality::Buffer
+                    ))
+                ) {
+                    DescriptorArrayKind::SampledImage
+                } else {
+                    DescriptorArrayKind::CombinedImageSampler
+                }
+            }
             SpvOp::TypeSampler => DescriptorArrayKind::Sampler,
             SpvOp::TypeImage => {
                 let sampled = match elem_raw.operands.get(5) {

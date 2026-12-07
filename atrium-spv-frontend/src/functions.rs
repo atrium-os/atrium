@@ -4703,8 +4703,35 @@ fn translate_inst(
             let si_id = expect_id(&spv_inst.operands, 0)?;
             let si = id_map.get(&si_id).cloned().ok_or_else(||
                 FrontendError::Malformed(format!("OpImage operand {si_id} not defined")))?;
-            if let Some(entry) = idx_state.indexed_image_handles.get(&si_id).cloned() {
-                idx_state.indexed_image_handles.insert(result_id, entry);
+            if let Some((set, binding, idx, prev_nu)) =
+                idx_state.indexed_image_handles.get(&si_id).cloned()
+            {
+                let nu = prev_nu
+                    || iface.non_uniform_ids.contains(&result_id)
+                    || iface.non_uniform_ids.contains(&si_id)
+                    || idx_state.non_uniform_vals.contains(&si.id);
+                idx_state
+                    .indexed_image_handles
+                    .insert(result_id, (set, binding, idx.clone(), nu));
+                let result_ty = match spv_inst.result_type {
+                    Some(tid) => types.get(tid)?.clone(),
+                    None => si.ty.clone(),
+                };
+                let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+                if nu {
+                    idx_state.non_uniform_vals.insert(result.id);
+                }
+                insts.push(Inst {
+                    op: Op::ImageHandleIndexed {
+                        set,
+                        binding,
+                        array_index: idx,
+                        non_uniform: nu,
+                    },
+                    result: Some(result),
+                    source_spirv_offset,
+                });
+                return Ok(());
             }
             id_map.insert(result_id, si);
             Ok(())

@@ -66,6 +66,8 @@ pub const MAX_RT_GROUPS: u32 = 4096;
 pub const MAX_RT_HANDLES_BYTES: usize = 256 * 1024;
 /// Ray-tracing shader group handle size in bytes.
 pub const RT_SHADER_GROUP_HANDLE_SIZE: u32 = 32;
+/// Maximum live `VkBufferView` handles per `AtriumDevice`.
+pub const MAX_BUFFER_VIEWS: usize = 65_536;
 
 const PCACHE_MAGIC: &[u8; 8] = b"ATRPC001";
 const PCACHE_HEADER_SIZE: u32 = 32;

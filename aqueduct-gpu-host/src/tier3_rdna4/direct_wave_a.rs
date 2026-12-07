@@ -27,6 +27,7 @@ use atrium_rdna4_cmd::descriptors::{
     DescriptorTableBuilder, DescriptorTableLayout, ImageDescParams, ImageFormat as CmdImageFormat,
     ImageUsage, ImageViewType, SamplerAddressMode, SamplerDescParams, SamplerFilter,
     SamplerMipmapMode, IMAGE_ALIGN_BYTES, MAX_ARRAY_LAYERS, MAX_MIP_LEVELS,
+    MAX_TEXEL_BUFFER_ELEMENTS, SW_MODE_LINEAR,
 };
 use atrium_rdna4_cmd::graphics::{
     sum_occlusion_slot, BlendAttachmentState, BlendFactor, BlendOp, ColorFormat, CompareOp,
@@ -192,15 +193,9 @@ pub(crate) fn vk_format_to_image_kind(vk_format: u32) -> Result<DirectImageKind,
         95 => color(ColorFormat::Rgba16Uint, CmdImageFormat::Rgba16Uint, 8, false),
         96 => color(ColorFormat::Rgba16Sint, CmdImageFormat::Rgba16Sint, 8, false),
         97 => color(ColorFormat::Rgba16F, CmdImageFormat::Rgba16F, 8, false),
-        98 => Ok(DirectImageKind::StorageOnly {
-            desc_format: CmdImageFormat::R32Uint,
-            bpp: 4,
-        }),
+        98 => color(ColorFormat::R32Uint, CmdImageFormat::R32Uint, 4, false),
         99 => color(ColorFormat::R32Sint, CmdImageFormat::R32Sint, 4, false),
-        100 => Ok(DirectImageKind::StorageOnly {
-            desc_format: CmdImageFormat::R32Float,
-            bpp: 4,
-        }),
+        100 => color(ColorFormat::R32Sfloat, CmdImageFormat::R32Float, 4, false),
         101 => color(ColorFormat::Rg32Uint, CmdImageFormat::Rg32Uint, 8, false),
         102 => color(ColorFormat::Rg32Sint, CmdImageFormat::Rg32Sint, 8, false),
         103 => color(ColorFormat::Rg32Sfloat, CmdImageFormat::Rg32Sfloat, 8, false),
@@ -883,7 +878,7 @@ pub(crate) fn build_sampler_desc_from_payload(
 }
 
 /// Metadata required to build an 8-dword `SQ_IMG_RSRC` for a resident image.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ImageDescSource {
     pub va: u64,
     pub width: u32,
@@ -914,6 +909,7 @@ pub(crate) struct AccelDescSource {
 pub(crate) enum BoundDescEntry {
     Buffer(u64),
     Image(u32, ImageUsage),
+    TexelBuffer(ImageDescSource),
     Sampler(u32),
     Combined {
         image_id: u32,
@@ -932,12 +928,69 @@ pub(crate) fn descriptor_array_stride(kind: DescriptorArrayKind) -> usize {
     }
 }
 
+fn resolve_texel_buffer_desc_source(
+    w: &DescriptorWrite,
+    resolve_buf_va: &impl Fn(u32, u64) -> Result<(u64, u64), String>,
+) -> Result<ImageDescSource, String> {
+    if w.buffer_id == 0 {
+        return Err("texel buffer descriptor write missing buffer_id".into());
+    }
+    let (va, avail) = resolve_buf_va(w.buffer_id, w.offset)?;
+    if va == 0 || (va & (IMAGE_ALIGN_BYTES - 1)) != 0 {
+        return Err(format!("texel buffer VA 0x{va:x} is not 256-byte aligned"));
+    }
+    let kind = vk_format_to_image_kind(w.image_id)?;
+    if matches!(
+        kind,
+        DirectImageKind::BlockCompressed { .. } | DirectImageKind::DepthStencil { .. }
+    ) {
+        return Err(format!(
+            "texel buffer format {} cannot be compressed or depth/stencil",
+            w.image_id
+        ));
+    }
+    let format = kind
+        .desc_format()
+        .ok_or_else(|| format!("texel buffer format {} unsupported", w.image_id))?;
+    let bpp = u64::from(format.bytes_per_pixel());
+    let eff_range = if w.range == u64::MAX || w.range == 0 {
+        avail
+    } else {
+        w.range.min(avail)
+    };
+    let elements = u32::try_from(eff_range / bpp)
+        .unwrap_or(u32::MAX)
+        .min(MAX_TEXEL_BUFFER_ELEMENTS);
+    if elements == 0 {
+        return Err("texel buffer view has zero elements".into());
+    }
+    Ok(ImageDescSource {
+        va,
+        width: elements,
+        height: 1,
+        pitch_bytes: 0,
+        format,
+        view_type: ImageViewType::Tex1D,
+        base_level: 0,
+        last_level: 0,
+        mip_levels: 1,
+        array_layers: 1,
+        base_array_layer: 0,
+        byte_size: Some(u64::from(elements) * bpp),
+        allow_storage: w.descriptor_type
+            == aqueduct_gpu::frame::DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+        sw_mode: SW_MODE_LINEAR,
+        samples: 1,
+    })
+}
+
 /// Bound descriptors per `(set, binding)` inside a frame stream.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct BoundDescriptors {
     pub buffers: HashMap<(u32, u32), u64>,
     pub buffer_sizes: HashMap<(u32, u32), u32>,
     pub images: HashMap<(u32, u32), (u32, ImageUsage)>,
+    pub texel_buffers: HashMap<(u32, u32), ImageDescSource>,
     pub samplers: HashMap<(u32, u32), u32>,
     pub accels: HashMap<(u32, u32), u32>,
     pub descriptor_arrays: BTreeMap<(u32, u32), Vec<Option<BoundDescEntry>>>,
@@ -956,7 +1009,8 @@ impl BoundDescriptors {
             DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             DESCRIPTOR_TYPE_SAMPLED_IMAGE, DESCRIPTOR_TYPE_SAMPLER, DESCRIPTOR_TYPE_STORAGE_BUFFER,
             DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, DESCRIPTOR_TYPE_STORAGE_IMAGE,
-            DESCRIPTOR_TYPE_UNIFORM_BUFFER, DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+            DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
         };
         let key = (set, w.binding);
         match w.descriptor_type {
@@ -974,6 +1028,7 @@ impl BoundDescriptors {
                     );
                 }
                 self.images.insert(key, (w.image_id, ImageUsage::Sampled));
+                self.texel_buffers.remove(&key);
                 self.samplers.insert(key, w.sampler_id);
             }
             DESCRIPTOR_TYPE_SAMPLED_IMAGE | 10 => {
@@ -981,12 +1036,19 @@ impl BoundDescriptors {
                     return Err("SAMPLED_IMAGE / INPUT_ATTACHMENT descriptor write missing image_id".into());
                 }
                 self.images.insert(key, (w.image_id, ImageUsage::Sampled));
+                self.texel_buffers.remove(&key);
             }
             DESCRIPTOR_TYPE_STORAGE_IMAGE => {
                 if w.image_id == 0 {
                     return Err("STORAGE_IMAGE descriptor write missing image_id".into());
                 }
                 self.images.insert(key, (w.image_id, ImageUsage::Storage));
+                self.texel_buffers.remove(&key);
+            }
+            DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER | DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => {
+                let desc_src = resolve_texel_buffer_desc_source(w, &resolve_buf_va)?;
+                self.texel_buffers.insert(key, desc_src);
+                self.images.remove(&key);
             }
             DESCRIPTOR_TYPE_UNIFORM_BUFFER
             | DESCRIPTOR_TYPE_STORAGE_BUFFER
@@ -1028,13 +1090,14 @@ impl BoundDescriptors {
         binding: u32,
         first_array_element: u32,
         entries: &[DescriptorWrite],
-        resolve_buf_va: impl Fn(u32, u64) -> Result<u64, String>,
+        resolve_buf_va: impl Fn(u32, u64) -> Result<(u64, u64), String>,
     ) -> Result<(), String> {
         use aqueduct_gpu::frame::{
             DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, DESCRIPTOR_TYPE_SAMPLED_IMAGE,
             DESCRIPTOR_TYPE_SAMPLER, DESCRIPTOR_TYPE_STORAGE_BUFFER,
             DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, DESCRIPTOR_TYPE_STORAGE_IMAGE,
-            DESCRIPTOR_TYPE_UNIFORM_BUFFER, DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+            DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
         };
         if entries.len() > MAX_DESCRIPTOR_ARRAY_SLOTS {
             return Err(format!(
@@ -1086,6 +1149,9 @@ impl BoundDescriptors {
                     }
                     BoundDescEntry::Image(w.image_id, ImageUsage::Storage)
                 }
+                DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER | DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => {
+                    BoundDescEntry::TexelBuffer(resolve_texel_buffer_desc_source(w, &resolve_buf_va)?)
+                }
                 DESCRIPTOR_TYPE_UNIFORM_BUFFER
                 | DESCRIPTOR_TYPE_STORAGE_BUFFER
                 | DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
@@ -1093,7 +1159,8 @@ impl BoundDescriptors {
                     if w.buffer_id == 0 {
                         return Err("descriptor array buffer missing buffer_id".into());
                     }
-                    BoundDescEntry::Buffer(resolve_buf_va(w.buffer_id, w.offset)?)
+                    let (va, _) = resolve_buf_va(w.buffer_id, w.offset)?;
+                    BoundDescEntry::Buffer(va)
                 }
                 other => {
                     return Err(format!("unsupported descriptor array element type {other}"));
@@ -1178,17 +1245,27 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
     }
 
     for (idx, &(set, binding)) in abi.images.iter().enumerate() {
-        let &(img_id, usage) = bound
-            .images
-            .get(&(set, binding))
-            .ok_or_else(|| format!("missing image binding ({set}, {binding})"))?;
-        let info = lookup_image(img_id)?;
-        if matches!(usage, ImageUsage::Storage | ImageUsage::SampledAndStorage) && !info.allow_storage {
-            return Err(format!(
-                "image {} cannot be bound as storage image",
-                img_id
-            ));
-        }
+        let (info, usage) = if let Some(&tb_info) = bound.texel_buffers.get(&(set, binding)) {
+            let usage = if tb_info.allow_storage {
+                ImageUsage::Storage
+            } else {
+                ImageUsage::Sampled
+            };
+            (tb_info, usage)
+        } else {
+            let &(img_id, usage) = bound
+                .images
+                .get(&(set, binding))
+                .ok_or_else(|| format!("missing image binding ({set}, {binding})"))?;
+            let info = lookup_image(img_id)?;
+            if matches!(usage, ImageUsage::Storage | ImageUsage::SampledAndStorage) && !info.allow_storage {
+                return Err(format!(
+                    "image {} cannot be bound as storage image",
+                    img_id
+                ));
+            }
+            (info, usage)
+        };
         let desc = build_image_descriptor(&ImageDescParams {
             va: info.va,
             width: info.width,
@@ -1243,14 +1320,26 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
             let scalar_fallback = |key: (u32, u32)| -> Option<BoundDescEntry> {
                 match decl.kind {
                     DescriptorArrayKind::Buffer => bound.buffers.get(&key).map(|&va| BoundDescEntry::Buffer(va)),
-                    DescriptorArrayKind::StorageImage => bound
-                        .images
-                        .get(&key)
-                        .map(|&(id, _)| BoundDescEntry::Image(id, ImageUsage::Storage)),
-                    DescriptorArrayKind::SampledImage => bound
-                        .images
-                        .get(&key)
-                        .map(|&(id, _)| BoundDescEntry::Image(id, ImageUsage::Sampled)),
+                    DescriptorArrayKind::StorageImage => {
+                        if let Some(&tb) = bound.texel_buffers.get(&key) {
+                            Some(BoundDescEntry::TexelBuffer(tb))
+                        } else {
+                            bound
+                                .images
+                                .get(&key)
+                                .map(|&(id, _)| BoundDescEntry::Image(id, ImageUsage::Storage))
+                        }
+                    }
+                    DescriptorArrayKind::SampledImage => {
+                        if let Some(&tb) = bound.texel_buffers.get(&key) {
+                            Some(BoundDescEntry::TexelBuffer(tb))
+                        } else {
+                            bound
+                                .images
+                                .get(&key)
+                                .map(|&(id, _)| BoundDescEntry::Image(id, ImageUsage::Sampled))
+                        }
+                    }
                     DescriptorArrayKind::Sampler => bound.samplers.get(&key).map(|&id| BoundDescEntry::Sampler(id)),
                     DescriptorArrayKind::CombinedImageSampler => {
                         match (bound.images.get(&key), bound.samplers.get(&key)) {
@@ -1321,8 +1410,62 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                     .copy_from_slice(&dw.to_le_bytes());
                             }
                         }
+                        (DescriptorArrayKind::StorageImage, BoundDescEntry::TexelBuffer(info)) => {
+                            if !info.allow_storage {
+                                return Err(
+                                    "descriptor array uniform texel buffer cannot be bound as storage texel buffer"
+                                        .into(),
+                                );
+                            }
+                            let desc = build_image_descriptor(&ImageDescParams {
+                                va: info.va,
+                                width: info.width,
+                                height: info.height,
+                                format: info.format,
+                                pitch_bytes: info.pitch_bytes,
+                                usage: ImageUsage::Storage,
+                                view_type: info.view_type,
+                                base_level: info.base_level,
+                                last_level: info.last_level,
+                                mip_levels: info.mip_levels,
+                                array_layers: info.array_layers,
+                                base_array_layer: info.base_array_layer,
+                                byte_size: info.byte_size,
+                                sw_mode: info.sw_mode,
+                                samples: info.samples,
+                            })
+                            .map_err(|e| e.to_string())?;
+                            for (dw_i, dw) in desc.iter().enumerate() {
+                                slab[off + dw_i * 4..off + dw_i * 4 + 4]
+                                    .copy_from_slice(&dw.to_le_bytes());
+                            }
+                        }
                         (DescriptorArrayKind::SampledImage, BoundDescEntry::Image(img_id, _)) => {
                             let info = lookup_image(img_id)?;
+                            let desc = build_image_descriptor(&ImageDescParams {
+                                va: info.va,
+                                width: info.width,
+                                height: info.height,
+                                format: info.format,
+                                pitch_bytes: info.pitch_bytes,
+                                usage: ImageUsage::Sampled,
+                                view_type: info.view_type,
+                                base_level: info.base_level,
+                                last_level: info.last_level,
+                                mip_levels: info.mip_levels,
+                                array_layers: info.array_layers,
+                                base_array_layer: info.base_array_layer,
+                                byte_size: info.byte_size,
+                                sw_mode: info.sw_mode,
+                                samples: info.samples,
+                            })
+                            .map_err(|e| e.to_string())?;
+                            for (dw_i, dw) in desc.iter().enumerate() {
+                                slab[off + dw_i * 4..off + dw_i * 4 + 4]
+                                    .copy_from_slice(&dw.to_le_bytes());
+                            }
+                        }
+                        (DescriptorArrayKind::SampledImage, BoundDescEntry::TexelBuffer(info)) => {
                             let desc = build_image_descriptor(&ImageDescParams {
                                 va: info.va,
                                 width: info.width,
@@ -2503,6 +2646,10 @@ fn decode_rgba_texel(src: &[u8], off: usize, kind: DirectImageKind) -> Option<[f
                 f32::from_le_bytes(src[off + 8..off + 12].try_into().ok()?),
                 f32::from_le_bytes(src[off + 12..off + 16].try_into().ok()?),
             ]),
+            CmdImageFormat::R32Float => {
+                let v = f32::from_le_bytes(src[off..off + 4].try_into().ok()?);
+                Some([v, 0.0, 0.0, 1.0])
+            }
             _ => None,
         },
         DirectImageKind::StorageOnly {
@@ -2574,6 +2721,9 @@ fn encode_rgba_texel(dst: &mut [u8], off: usize, kind: DirectImageKind, rgba: [f
                     dst[off + c * 4..off + c * 4 + 4].copy_from_slice(&rgba[c].to_le_bytes());
                 }
             }
+            CmdImageFormat::R32Float => {
+                dst[off..off + 4].copy_from_slice(&rgba[0].to_le_bytes());
+            }
             _ => {}
         },
         DirectImageKind::StorageOnly {
@@ -2598,7 +2748,8 @@ fn supports_rgba_texel(kind: DirectImageKind) -> bool {
                 | CmdImageFormat::Bgra8Srgb
                 | CmdImageFormat::Rgb10A2Unorm
                 | CmdImageFormat::Rgba16F
-                | CmdImageFormat::Rgba32F,
+                | CmdImageFormat::Rgba32F
+                | CmdImageFormat::R32Float,
             ..
         } | DirectImageKind::StorageOnly {
             desc_format: CmdImageFormat::R32Float,

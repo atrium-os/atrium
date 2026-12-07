@@ -824,7 +824,9 @@ fn encode_color_pixel(kind: super::direct_wave_a::DirectImageKind, rgba: [f32; 4
                 .iter()
                 .flat_map(|&c| f32_to_f16(c).to_le_bytes())
                 .collect(),
+            ColorFormat::R32Uint => clamp_u32_int(rgba[0]).to_le_bytes().to_vec(),
             ColorFormat::R32Sint => clamp_i32_int(rgba[0]).to_le_bytes().to_vec(),
+            ColorFormat::R32Sfloat => rgba[0].to_le_bytes().to_vec(),
             ColorFormat::Rg32Uint => [clamp_u32_int(rgba[0]), clamp_u32_int(rgba[1])]
                 .into_iter()
                 .flat_map(u32::to_le_bytes)
@@ -907,6 +909,7 @@ fn encode_clear_color_pixel(kind: super::direct_wave_a::DirectImageKind, clear_w
                 .into_iter()
                 .flat_map(|v| (v as i16).to_le_bytes())
                 .collect(),
+            ColorFormat::R32Uint => u32_words[0].to_le_bytes().to_vec(),
             ColorFormat::R32Sint => i32_words[0].to_le_bytes().to_vec(),
             ColorFormat::Rg32Uint => [u32_words[0], u32_words[1]]
                 .into_iter()
@@ -5005,7 +5008,7 @@ mod hw {
                             cmd.binding,
                             cmd.first_array_element,
                             &cmd.entries,
-                            |bid, off| st.resolve_buffer_va(bid, off).map(|(va, _)| va),
+                            |bid, off| st.resolve_buffer_va(bid, off),
                         )?;
                         desc_dirty = true;
                         last_compute_desc_table = None;
@@ -10306,7 +10309,9 @@ mod tests {
             range: 128,
         }];
         bound
-            .apply_array_write(0, 1, 2, &writes, |bid, off| Ok(0x1_0000_0000 * u64::from(bid) + off))
+            .apply_array_write(0, 1, 2, &writes, |bid, off| {
+                Ok((0x1_0000_0000 * u64::from(bid) + off, 4096))
+            })
             .unwrap();
         assert_eq!(bound.total_array_entries, 3);
         let oob = bound.apply_array_write(
@@ -10314,7 +10319,7 @@ mod tests {
             1,
             MAX_DESCRIPTOR_ARRAY_SLOTS as u32,
             &writes,
-            |_, _| Ok(0),
+            |_, _| Ok((0, 0)),
         );
         assert!(oob.is_err());
         let bad_type = bound.apply_array_write(
@@ -10330,7 +10335,7 @@ mod tests {
                 offset: 0,
                 range: 0,
             }],
-            |_, _| Ok(0),
+            |_, _| Ok((0, 0)),
         );
         assert!(bad_type.is_err());
 
@@ -10349,7 +10354,7 @@ mod tests {
                     offset: 0,
                     range: 0,
                 }],
-                |_, _| Ok(0),
+                |_, _| Ok((0, 0)),
             )
             .unwrap();
 
@@ -10566,7 +10571,7 @@ mod tests {
         ];
         bound
             .apply_array_write(0, 1, 0, &arr_writes, |bid, off| {
-                Ok(0x1_0000_0000 * u64::from(bid) + off)
+                Ok((0x1_0000_0000 * u64::from(bid) + off, 4096))
             })
             .unwrap();
         assert_eq!(bound.descriptor_arrays.get(&(0, 1)).map(Vec::len), Some(2));
@@ -10632,6 +10637,122 @@ mod tests {
         );
         let hdr = abi.desc_array_offset(0) as usize;
         assert_eq!(u32::from_le_bytes(table[hdr + 8..hdr + 12].try_into().unwrap()), 1);
+    }
+
+    #[test]
+    fn texel_buffer_scalar_and_array_pack_tex1d_rsrc() {
+        use super::super::direct_wave_a::{
+            pack_full_descriptor_table_with_arrays, BoundDescriptors,
+        };
+        use aqueduct_gpu::frame::{
+            DescriptorWrite, DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+            DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+        };
+        use atrium_gir::{DescriptorArrayDecl, DescriptorArrayKind, Stage};
+        use atrium_rdna4_cmd::descriptors::SQ_RSRC_IMG_TYPE_1D;
+        use atrium_rdna4_compiler::Abi;
+
+        let mut bound = BoundDescriptors::default();
+        let resolve = |bid: u32, off: u64| Ok((0x2_0000_0000 * u64::from(bid) + off, 4096 - off));
+
+        // Scalar uniform texel buffer at (0, 0), VK_FORMAT_R32G32B32A32_SFLOAT = 109.
+        bound
+            .apply_write(
+                0,
+                &DescriptorWrite::uniform_texel_buffer(0, 1, 109, 256, 256),
+                resolve,
+            )
+            .unwrap();
+        // Array storage texel buffer at (0, 1)[0], VK_FORMAT_R8G8B8A8_UNORM = 37.
+        bound
+            .apply_array_write(
+                0,
+                1,
+                0,
+                &[DescriptorWrite::storage_texel_buffer(1, 2, 37, 0, 64)],
+                resolve,
+            )
+            .unwrap();
+
+        let f = atrium_gir::Function {
+            name: "tb".into(),
+            stage: Stage::Compute,
+            local_size: [64, 1, 1],
+            inputs: vec![],
+            outputs: vec![],
+            types: vec![],
+            privates: vec![],
+            buffers: vec![],
+            push_bytes: 0,
+            workgroup_bytes: 0,
+            descriptor_arrays: vec![DescriptorArrayDecl {
+                set: 0,
+                binding: 1,
+                kind: DescriptorArrayKind::StorageImage,
+                max_count: Some(2),
+            }],
+            ray_query_arrays: vec![],
+            body: atrium_gir::Region::default(),
+        };
+        let mut abi = Abi::for_function(&f);
+        abi.images = vec![(0, 0)];
+        let mut slabs = Vec::new();
+        let table = pack_full_descriptor_table_with_arrays(
+            &abi,
+            &bound,
+            |_| unreachable!("scalar texel buffer must not consult targets"),
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |slab| {
+                slabs.push(slab.to_vec());
+                Ok(0x9_0000_0000)
+            },
+        )
+        .unwrap();
+        assert_eq!(slabs.len(), 1);
+        assert_eq!(slabs[0].len(), 32);
+
+        let img_off = abi.desc_image_offset(0) as usize;
+        let w3_scalar = u32::from_le_bytes(table[img_off + 12..img_off + 16].try_into().unwrap());
+        let w4_scalar = u32::from_le_bytes(table[img_off + 16..img_off + 20].try_into().unwrap());
+        assert_eq!(w3_scalar >> 28, SQ_RSRC_IMG_TYPE_1D);
+        assert_eq!(w4_scalar, 0);
+
+        let w3_arr = u32::from_le_bytes(slabs[0][12..16].try_into().unwrap());
+        let w4_arr = u32::from_le_bytes(slabs[0][16..20].try_into().unwrap());
+        assert_eq!(w3_arr >> 28, SQ_RSRC_IMG_TYPE_1D);
+        assert_eq!(w4_arr, 0);
+
+        // Uniform texel buffer must be rejected if bound into a StorageImage array slot.
+        let mut bad = BoundDescriptors::default();
+        bad.apply_array_write(
+            0,
+            1,
+            0,
+            &[DescriptorWrite {
+                binding: 1,
+                descriptor_type: DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+                buffer_id: 1,
+                image_id: 109,
+                sampler_id: 0,
+                offset: 0,
+                range: 64,
+            }],
+            resolve,
+        )
+        .unwrap();
+        assert!(
+            pack_full_descriptor_table_with_arrays(
+                &abi,
+                &bad,
+                |_| unreachable!(),
+                |_| unreachable!(),
+                |_| unreachable!(),
+                |_| Ok(0x9_0000_0000),
+            )
+            .is_err()
+        );
+        let _ = DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
     }
 
     #[test]

@@ -519,8 +519,12 @@ pub enum ColorFormat {
     Rgba16Sint,
     /// 16-bit half-float RGBA (`COLOR_16_16_16_16`, `NUMBER_FLOAT`, `SWAP_STD`).
     Rgba16F,
+    /// 32-bit single-channel R UINT (`COLOR_32`, `NUMBER_UINT`, `SWAP_STD`).
+    R32Uint,
     /// 32-bit single-channel R SINT (`COLOR_32`, `NUMBER_SINT`, `SWAP_STD`).
     R32Sint,
+    /// 32-bit single-channel R float (`COLOR_32`, `NUMBER_FLOAT`, `SWAP_STD`).
+    R32Sfloat,
     /// 32-bit two-channel RG UINT (`COLOR_32_32`, `NUMBER_UINT`, `SWAP_STD`).
     Rg32Uint,
     /// 32-bit two-channel RG SINT (`COLOR_32_32`, `NUMBER_SINT`, `SWAP_STD`).
@@ -559,6 +563,7 @@ impl ColorFormat {
                 | Self::Rg16Sint
                 | Self::Rgba16Uint
                 | Self::Rgba16Sint
+                | Self::R32Uint
                 | Self::R32Sint
                 | Self::Rg32Uint
                 | Self::Rg32Sint
@@ -593,7 +598,9 @@ impl ColorFormat {
             | Self::Rg16Uint
             | Self::Rg16Sint
             | Self::Rg16Sfloat
+            | Self::R32Uint
             | Self::R32Sint
+            | Self::R32Sfloat
             | Self::Rgb10A2Unorm
             | Self::B10G11R11Ufloat => 4,
             Self::Rgba16Unorm
@@ -668,7 +675,9 @@ impl ColorFormat {
             Self::Rgba16Uint => (12, 4, 0, 0),
             Self::Rgba16Sint => (12, 5, 0, 0),
             Self::Rgba16F => (12, 7, 0, 0),
+            Self::R32Uint => (4, 4, 0, 0),
             Self::R32Sint => (4, 5, 0, 0),
+            Self::R32Sfloat => (4, 7, 0, 0),
             Self::Rg32Uint => (11, 4, 0, 0),
             Self::Rg32Sint => (11, 5, 0, 0),
             Self::Rg32Sfloat => (11, 7, 0, 0),
@@ -4995,7 +5004,9 @@ mod tests {
             (ColorFormat::Rgba16Snorm, 8, 12 | (1 << 8) | (1 << 15) | (1 << 17), 9),
             (ColorFormat::Rgba16Uint, 8, 12 | (4 << 8) | (1 << 16) | (1 << 17), 9),
             (ColorFormat::Rgba16Sint, 8, 12 | (5 << 8) | (1 << 16) | (1 << 17), 9),
+            (ColorFormat::R32Uint, 4, 4 | (4 << 8) | (1 << 16) | (1 << 17), 9),
             (ColorFormat::R32Sint, 4, 4 | (5 << 8) | (1 << 16) | (1 << 17), 9),
+            (ColorFormat::R32Sfloat, 4, 4 | (7 << 8) | (1 << 17), 9),
             (ColorFormat::Rg32Uint, 8, 11 | (4 << 8) | (1 << 16) | (1 << 17), 9),
             (ColorFormat::Rg32Sint, 8, 11 | (5 << 8) | (1 << 16) | (1 << 17), 9),
             (ColorFormat::Rg32Sfloat, 8, 11 | (7 << 8) | (1 << 17), 9),
@@ -5124,6 +5135,7 @@ mod tests {
             ColorFormat::Rg16Sint,
             ColorFormat::Rgba16Uint,
             ColorFormat::Rgba16Sint,
+            ColorFormat::R32Uint,
             ColorFormat::R32Sint,
             ColorFormat::Rg32Uint,
             ColorFormat::Rg32Sint,
@@ -5137,6 +5149,7 @@ mod tests {
         for non_int in [
             ColorFormat::Rgba8Unorm,
             ColorFormat::Rgba16F,
+            ColorFormat::R32Sfloat,
             ColorFormat::Rg32Sfloat,
             ColorFormat::Rgba32F,
             ColorFormat::B10G11R11Ufloat,

@@ -553,6 +553,8 @@ struct AtriumDevice {
     /// `view_id` created via `OP_GPU_IMAGE_VIEW_CREATE`.
     image_views: std::sync::Mutex<std::collections::HashMap<u64, AtriumImageView>>,
     next_image_view_id: std::sync::atomic::AtomicU64,
+    /// Per-VkBufferView state for `UNIFORM_TEXEL_BUFFER` / `STORAGE_TEXEL_BUFFER`.
+    buffer_views: std::sync::Mutex<std::collections::HashMap<u64, AtriumBufferView>>,
     /// Per-VkRenderPass state. Today: opaque non-zero u64 with
     /// no fields tracked (the host endpoint's renderer abstracts
     /// over render-pass details; we only need a valid handle).
@@ -1317,6 +1319,14 @@ struct AtriumImageView {
     view_id: Option<aqueduct_gpu::ids::ResourceId>,
     base_array_layer: u32,
     layer_count: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AtriumBufferView {
+    buffer_handle: u64,
+    format: u32,
+    offset: u64,
+    range: u64,
 }
 
 #[derive(Clone)]
@@ -2086,16 +2096,22 @@ fn any_vulkan12_feature_enabled(
     let di_unsupported = !caps.descriptor_indexing
         && [
             f.descriptor_indexing,
+            f.shader_uniform_texel_buffer_array_dynamic_indexing,
+            f.shader_storage_texel_buffer_array_dynamic_indexing,
             f.shader_sampled_image_array_non_uniform_indexing,
             f.shader_storage_buffer_array_non_uniform_indexing,
             f.shader_storage_image_array_non_uniform_indexing,
             f.shader_uniform_buffer_array_non_uniform_indexing,
+            f.shader_uniform_texel_buffer_array_non_uniform_indexing,
+            f.shader_storage_texel_buffer_array_non_uniform_indexing,
             f.descriptor_binding_partially_bound,
             f.descriptor_binding_variable_descriptor_count,
             f.descriptor_binding_uniform_buffer_update_after_bind,
             f.descriptor_binding_sampled_image_update_after_bind,
             f.descriptor_binding_storage_image_update_after_bind,
             f.descriptor_binding_storage_buffer_update_after_bind,
+            f.descriptor_binding_uniform_texel_buffer_update_after_bind,
+            f.descriptor_binding_storage_texel_buffer_update_after_bind,
             f.runtime_descriptor_array,
             f.scalar_block_layout,
             f.uniform_buffer_standard_layout,
@@ -2123,13 +2139,7 @@ fn any_vulkan12_feature_enabled(
             f.storage_push_constant8,
             f.shader_shared_int64_atomics,
             f.shader_input_attachment_array_dynamic_indexing,
-            f.shader_uniform_texel_buffer_array_dynamic_indexing,
-            f.shader_storage_texel_buffer_array_dynamic_indexing,
             f.shader_input_attachment_array_non_uniform_indexing,
-            f.shader_uniform_texel_buffer_array_non_uniform_indexing,
-            f.shader_storage_texel_buffer_array_non_uniform_indexing,
-            f.descriptor_binding_uniform_texel_buffer_update_after_bind,
-            f.descriptor_binding_storage_texel_buffer_update_after_bind,
             f.sampler_filter_minmax,
             f.buffer_device_address_capture_replay,
             f.buffer_device_address_multi_device,
@@ -2291,28 +2301,28 @@ unsafe fn validate_requested_device_features(
                     // SAFETY: sType identifies a caller-owned VkPhysicalDeviceDescriptorIndexingFeatures.
                     let dif = std::ptr::read_unaligned(node as *const ash::vk::PhysicalDeviceDescriptorIndexingFeatures);
                     let supported = [
+                        dif.shader_uniform_texel_buffer_array_dynamic_indexing,
+                        dif.shader_storage_texel_buffer_array_dynamic_indexing,
                         dif.shader_uniform_buffer_array_non_uniform_indexing,
                         dif.shader_sampled_image_array_non_uniform_indexing,
                         dif.shader_storage_buffer_array_non_uniform_indexing,
                         dif.shader_storage_image_array_non_uniform_indexing,
+                        dif.shader_uniform_texel_buffer_array_non_uniform_indexing,
+                        dif.shader_storage_texel_buffer_array_non_uniform_indexing,
                         dif.descriptor_binding_partially_bound,
                         dif.descriptor_binding_variable_descriptor_count,
                         dif.descriptor_binding_uniform_buffer_update_after_bind,
                         dif.descriptor_binding_sampled_image_update_after_bind,
                         dif.descriptor_binding_storage_image_update_after_bind,
                         dif.descriptor_binding_storage_buffer_update_after_bind,
+                        dif.descriptor_binding_uniform_texel_buffer_update_after_bind,
+                        dif.descriptor_binding_storage_texel_buffer_update_after_bind,
                         dif.descriptor_binding_update_unused_while_pending,
                         dif.runtime_descriptor_array,
                     ];
                     let unsupported = [
                         dif.shader_input_attachment_array_dynamic_indexing,
-                        dif.shader_uniform_texel_buffer_array_dynamic_indexing,
-                        dif.shader_storage_texel_buffer_array_dynamic_indexing,
                         dif.shader_input_attachment_array_non_uniform_indexing,
-                        dif.shader_uniform_texel_buffer_array_non_uniform_indexing,
-                        dif.shader_storage_texel_buffer_array_non_uniform_indexing,
-                        dif.descriptor_binding_uniform_texel_buffer_update_after_bind,
-                        dif.descriptor_binding_storage_texel_buffer_update_after_bind,
                     ];
                     if (!caps.descriptor_indexing && supported.iter().any(|&v| v != 0))
                         || unsupported.iter().any(|&v| v != 0)
@@ -4324,10 +4334,19 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties(
         return;
     }
 
+    let fg_texel = if pd_inst.is_some_and(|i| i.full_graphics) {
+        F::UNIFORM_TEXEL_BUFFER | F::STORAGE_TEXEL_BUFFER
+    } else {
+        F::empty()
+    };
+
     match format {
-        Fmt::R8_UNORM | Fmt::R8G8_UNORM
-        | Fmt::R8G8B8A8_SRGB
-        | Fmt::B8G8R8A8_UNORM | Fmt::B8G8R8A8_SRGB => {
+        Fmt::R8_UNORM | Fmt::R8G8_UNORM | Fmt::B8G8R8A8_UNORM => {
+            props.optimal_tiling_features = color_features;
+            props.linear_tiling_features  = color_features;
+            props.buffer_features         = F::VERTEX_BUFFER | fg_texel;
+        }
+        Fmt::R8G8B8A8_SRGB | Fmt::B8G8R8A8_SRGB => {
             props.optimal_tiling_features = color_features;
             props.linear_tiling_features  = color_features;
             props.buffer_features         = F::VERTEX_BUFFER;
@@ -4340,12 +4359,14 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties(
             };
             props.optimal_tiling_features = color_features | fg_storage;
             props.linear_tiling_features  = color_features | fg_storage;
-            props.buffer_features         = F::VERTEX_BUFFER;
+            props.buffer_features         = F::VERTEX_BUFFER | fg_texel;
         }
         Fmt::R16G16B16A16_SFLOAT if pd_inst.is_some_and(|i| i.full_graphics) => {
             props.optimal_tiling_features = color_features | F::STORAGE_IMAGE;
             props.linear_tiling_features  = color_features | F::STORAGE_IMAGE;
-            props.buffer_features         = F::VERTEX_BUFFER;
+            props.buffer_features         = F::VERTEX_BUFFER
+                | F::UNIFORM_TEXEL_BUFFER
+                | F::STORAGE_TEXEL_BUFFER;
         }
         f if pd_inst.is_some_and(|i| i.full_graphics) && is_wave9b_uncompressed_format(f) => {
             let mut tf = if is_integer_vk_format(f) {
@@ -4359,15 +4380,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties(
             props.optimal_tiling_features = tf;
             props.linear_tiling_features  = tf;
             props.buffer_features         = F::VERTEX_BUFFER
-                | if matches!(
-                    f,
-                    Fmt::R32_SINT
-                        | Fmt::R32G32_UINT
-                        | Fmt::R32G32_SINT
-                        | Fmt::R32G32_SFLOAT
-                        | Fmt::R32G32B32A32_UINT
-                        | Fmt::R32G32B32A32_SINT
-                ) {
+                | if f != Fmt::R5G6B5_UNORM_PACK16 {
                     F::UNIFORM_TEXEL_BUFFER | F::STORAGE_TEXEL_BUFFER
                 } else {
                     F::empty()
@@ -4389,10 +4402,18 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties(
         }
         // Common numeric vertex / storage-image / texel-buffer formats.
         Fmt::R16G16_SFLOAT | Fmt::R16G16B16A16_SFLOAT => {
-            props.buffer_features = F::VERTEX_BUFFER;
+            props.buffer_features = F::VERTEX_BUFFER | fg_texel;
         }
-        Fmt::R32_UINT | Fmt::R32_SFLOAT if pd_inst.is_some_and(|i| i.full_graphics) => {
-            let img_f = F::SAMPLED_IMAGE | F::STORAGE_IMAGE | F::TRANSFER_SRC | F::TRANSFER_DST;
+        Fmt::R32_UINT if pd_inst.is_some_and(|i| i.full_graphics) => {
+            let tf = color_int_features | F::STORAGE_IMAGE_ATOMIC;
+            props.optimal_tiling_features = tf;
+            props.linear_tiling_features  = tf;
+            props.buffer_features = F::VERTEX_BUFFER
+                | F::UNIFORM_TEXEL_BUFFER
+                | F::STORAGE_TEXEL_BUFFER;
+        }
+        Fmt::R32_SFLOAT if pd_inst.is_some_and(|i| i.full_graphics) => {
+            let img_f = color_features | F::STORAGE_IMAGE;
             props.optimal_tiling_features = img_f;
             props.linear_tiling_features  = img_f;
             props.buffer_features = F::VERTEX_BUFFER
@@ -4424,10 +4445,16 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties(
             } else {
                 F::empty()
             };
-            props.buffer_features = F::VERTEX_BUFFER
-                | F::UNIFORM_TEXEL_BUFFER
-                | F::STORAGE_TEXEL_BUFFER
-                | as_vb;
+            let is_rgb32 = matches!(
+                format,
+                Fmt::R32G32B32_UINT | Fmt::R32G32B32_SINT | Fmt::R32G32B32_SFLOAT
+            );
+            let texel = if pd_inst.is_some_and(|i| i.full_graphics) && is_rgb32 {
+                F::empty()
+            } else {
+                F::UNIFORM_TEXEL_BUFFER | F::STORAGE_TEXEL_BUFFER
+            };
+            props.buffer_features = F::VERTEX_BUFFER | texel | as_vb;
         }
         _ => {}
     }
@@ -4501,8 +4528,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceImageFormatProperties(
         && flags.is_empty()
         && tiling == ash::vk::ImageTiling::OPTIMAL
         && !is_bc_fmt
-        && !usage.contains(ash::vk::ImageUsageFlags::STORAGE)
-        && !matches!(format, Fmt::R32_UINT | Fmt::R32_SFLOAT);
+        && !usage.contains(ash::vk::ImageUsageFlags::STORAGE);
     let supported = if is_fg {
         if is_bc_fmt {
             let forbidden = ash::vk::ImageUsageFlags::STORAGE
@@ -5107,14 +5133,20 @@ unsafe fn populate_features2_pnext(pd: &AtriumPhysicalDevice, p_next: *mut c_voi
                     shader_float16: vk_bool(caps.shader_i64_f16),
                     shader_int8: vk_bool(caps.shader_i8_i16_dot),
                     descriptor_indexing: vk_bool(caps.descriptor_indexing),
+                    shader_uniform_texel_buffer_array_dynamic_indexing: vk_bool(caps.descriptor_indexing),
+                    shader_storage_texel_buffer_array_dynamic_indexing: vk_bool(caps.descriptor_indexing),
                     shader_uniform_buffer_array_non_uniform_indexing: vk_bool(caps.descriptor_indexing),
                     shader_sampled_image_array_non_uniform_indexing: vk_bool(caps.descriptor_indexing),
                     shader_storage_buffer_array_non_uniform_indexing: vk_bool(caps.descriptor_indexing),
                     shader_storage_image_array_non_uniform_indexing: vk_bool(caps.descriptor_indexing),
+                    shader_uniform_texel_buffer_array_non_uniform_indexing: vk_bool(caps.descriptor_indexing),
+                    shader_storage_texel_buffer_array_non_uniform_indexing: vk_bool(caps.descriptor_indexing),
                     descriptor_binding_uniform_buffer_update_after_bind: vk_bool(caps.descriptor_indexing),
                     descriptor_binding_sampled_image_update_after_bind: vk_bool(caps.descriptor_indexing),
                     descriptor_binding_storage_image_update_after_bind: vk_bool(caps.descriptor_indexing),
                     descriptor_binding_storage_buffer_update_after_bind: vk_bool(caps.descriptor_indexing),
+                    descriptor_binding_uniform_texel_buffer_update_after_bind: vk_bool(caps.descriptor_indexing),
+                    descriptor_binding_storage_texel_buffer_update_after_bind: vk_bool(caps.descriptor_indexing),
                     descriptor_binding_update_unused_while_pending: vk_bool(caps.descriptor_indexing),
                     descriptor_binding_partially_bound: vk_bool(caps.descriptor_indexing),
                     descriptor_binding_variable_descriptor_count: vk_bool(caps.descriptor_indexing),
@@ -5225,14 +5257,20 @@ unsafe fn populate_features2_pnext(pd: &AtriumPhysicalDevice, p_next: *mut c_voi
                 write_pnext_node(node, |next| PhysicalDeviceDescriptorIndexingFeatures {
                     s_type: ST::PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES,
                     p_next: next,
+                    shader_uniform_texel_buffer_array_dynamic_indexing: vk_bool(caps.descriptor_indexing),
+                    shader_storage_texel_buffer_array_dynamic_indexing: vk_bool(caps.descriptor_indexing),
                     shader_uniform_buffer_array_non_uniform_indexing: vk_bool(caps.descriptor_indexing),
                     shader_sampled_image_array_non_uniform_indexing: vk_bool(caps.descriptor_indexing),
                     shader_storage_buffer_array_non_uniform_indexing: vk_bool(caps.descriptor_indexing),
                     shader_storage_image_array_non_uniform_indexing: vk_bool(caps.descriptor_indexing),
+                    shader_uniform_texel_buffer_array_non_uniform_indexing: vk_bool(caps.descriptor_indexing),
+                    shader_storage_texel_buffer_array_non_uniform_indexing: vk_bool(caps.descriptor_indexing),
                     descriptor_binding_uniform_buffer_update_after_bind: vk_bool(caps.descriptor_indexing),
                     descriptor_binding_sampled_image_update_after_bind: vk_bool(caps.descriptor_indexing),
                     descriptor_binding_storage_image_update_after_bind: vk_bool(caps.descriptor_indexing),
                     descriptor_binding_storage_buffer_update_after_bind: vk_bool(caps.descriptor_indexing),
+                    descriptor_binding_uniform_texel_buffer_update_after_bind: vk_bool(caps.descriptor_indexing),
+                    descriptor_binding_storage_texel_buffer_update_after_bind: vk_bool(caps.descriptor_indexing),
                     descriptor_binding_update_unused_while_pending: vk_bool(caps.descriptor_indexing),
                     descriptor_binding_partially_bound: vk_bool(caps.descriptor_indexing),
                     descriptor_binding_variable_descriptor_count: vk_bool(caps.descriptor_indexing),
@@ -5668,6 +5706,7 @@ pub unsafe extern "C" fn vkCreateDevice(
         next_shader_id: std::sync::atomic::AtomicU64::new(1),
         image_views:        std::sync::Mutex::new(std::collections::HashMap::new()),
         next_image_view_id: std::sync::atomic::AtomicU64::new(1),
+        buffer_views:       std::sync::Mutex::new(std::collections::HashMap::new()),
         next_render_pass_id: std::sync::atomic::AtomicU64::new(1),
         framebuffers:        std::sync::Mutex::new(std::collections::HashMap::new()),
         next_framebuffer_id: std::sync::atomic::AtomicU64::new(1),
@@ -5756,6 +5795,9 @@ pub unsafe extern "C" fn vkDestroyDevice(
             out
         })
         .unwrap_or_default();
+    if let Ok(mut bvs) = dev.buffer_views.lock() {
+        bvs.clear();
+    }
     if let Ok(mut slots) = dev.private_data_slots.lock() {
         slots.clear();
     }
@@ -8402,7 +8444,9 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements(
                                 | ash::vk::Format::R16G16_UINT
                                 | ash::vk::Format::R16G16_SINT
                                 | ash::vk::Format::R16G16_SFLOAT
+                                | ash::vk::Format::R32_UINT
                                 | ash::vk::Format::R32_SINT
+                                | ash::vk::Format::R32_SFLOAT
                                 | ash::vk::Format::B10G11R11_UFLOAT_PACK32
                         )
                     });
@@ -10900,15 +10944,18 @@ pub unsafe extern "C" fn vkCreateDescriptorSetLayout(
                             if (raw & !0x0fu32) != 0 {
                                 return VK_ERROR_FEATURE_NOT_PRESENT;
                             }
-                            if (raw & 0x01u32) != 0
-                                && i < info.binding_count as usize
-                                && !info.p_bindings.is_null()
-                            {
+                            if (raw & 0x01u32) != 0 && !info.p_bindings.is_null() {
                                 let b = std::ptr::read_unaligned(info.p_bindings.add(i));
-                                if matches!(
+                                if !matches!(
                                     b.descriptor_type,
-                                    ash::vk::DescriptorType::UNIFORM_TEXEL_BUFFER
+                                    ash::vk::DescriptorType::SAMPLER
+                                        | ash::vk::DescriptorType::COMBINED_IMAGE_SAMPLER
+                                        | ash::vk::DescriptorType::SAMPLED_IMAGE
+                                        | ash::vk::DescriptorType::STORAGE_IMAGE
+                                        | ash::vk::DescriptorType::UNIFORM_TEXEL_BUFFER
                                         | ash::vk::DescriptorType::STORAGE_TEXEL_BUFFER
+                                        | ash::vk::DescriptorType::UNIFORM_BUFFER
+                                        | ash::vk::DescriptorType::STORAGE_BUFFER
                                 ) {
                                     return VK_ERROR_FEATURE_NOT_PRESENT;
                                 }
@@ -11280,6 +11327,7 @@ unsafe fn resolve_descriptor_writes_with_inline(
     let writes_base = p_descriptor_writes as *const u8;
 
     let buffers = dev.buffers.lock().ok();
+    let buffer_views = dev.buffer_views.lock().ok();
     let images = dev.images.lock().ok();
     let image_views = dev.image_views.lock().ok();
     let samplers = dev.samplers.lock().ok();
@@ -11366,6 +11414,8 @@ unsafe fn resolve_descriptor_writes_with_inline(
         let p_image_info = unsafe { std::ptr::read_unaligned(w.add(40) as *const *const u8) };
         // SAFETY: offset 48 is `pBufferInfo`.
         let p_buffer_info = unsafe { std::ptr::read_unaligned(w.add(48) as *const *const u8) };
+        // SAFETY: offset 56 is `pTexelBufferView` (verified in layout tests).
+        let p_texel_buffer_view = unsafe { std::ptr::read_unaligned(w.add(56) as *const *const u64) };
 
         let mut p_as_handles: *const u64 = std::ptr::null();
         let mut as_count: u32 = 0;
@@ -11395,6 +11445,9 @@ unsafe fn resolve_descriptor_writes_with_inline(
         if raw_count > 0 && matches!(ty, 0..=3 | 10) && p_image_info.is_null() {
             return Err(());
         }
+        if raw_count > 0 && matches!(ty, 4 | 5) && p_texel_buffer_view.is_null() {
+            return Err(());
+        }
         if raw_count > 0
             && ty == aqueduct_gpu::DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
             && (p_as_handles.is_null() || raw_count > as_count)
@@ -11410,6 +11463,7 @@ unsafe fn resolve_descriptor_writes_with_inline(
             let elem_ptr = match ty {
                 6..=9 => unsafe { p_buffer_info.add(24 * j as usize) },
                 0..=3 | 10 => unsafe { p_image_info.add(24 * j as usize) },
+                4 | 5 => unsafe { (p_texel_buffer_view.add(j as usize)) as *const u8 },
                 t if t == aqueduct_gpu::DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
                     unsafe { (p_as_handles.add(j as usize)) as *const u8 }
                 }
@@ -11422,6 +11476,7 @@ unsafe fn resolve_descriptor_writes_with_inline(
                     ty,
                     elem_ptr,
                     buffers.as_deref(),
+                    buffer_views.as_deref(),
                     images.as_deref(),
                     image_views.as_deref(),
                     samplers.as_deref(),
@@ -11454,6 +11509,7 @@ unsafe fn resolve_single_descriptor_element(
     ty: u32,
     elem_ptr: *const u8,
     buffers: Option<&std::collections::HashMap<u64, AtriumBuffer>>,
+    buffer_views: Option<&std::collections::HashMap<u64, AtriumBufferView>>,
     images: Option<&std::collections::HashMap<u64, AtriumImage>>,
     image_views: Option<&std::collections::HashMap<u64, AtriumImageView>>,
     samplers: Option<&std::collections::HashMap<u64, Option<aqueduct_gpu::ids::ResourceId>>>,
@@ -11513,6 +11569,22 @@ unsafe fn resolve_single_descriptor_element(
             write.image_id = iid;
             write.image_handle = img;
         }
+        // 4 = UNIFORM_TEXEL_BUFFER, 5 = STORAGE_TEXEL_BUFFER.
+        4 | 5 => {
+            // SAFETY: caller supplies a readable VkBufferView (u64) at `elem_ptr`.
+            let bv_handle = unsafe { std::ptr::read_unaligned(elem_ptr as *const u64) };
+            if let Some(bv) = buffer_views.and_then(|m| m.get(&bv_handle).copied()) {
+                let bid = buffers
+                    .and_then(|b| b.get(&bv.buffer_handle).and_then(|x| x.buffer_id))
+                    .map(|r| r.raw())
+                    .unwrap_or(0);
+                write.buffer_id = bid;
+                write.buffer_handle = bv.buffer_handle;
+                write.image_id = bv.format;
+                write.offset = bv.offset;
+                write.range = bv.range;
+            }
+        }
         // 1000150000 = ACCELERATION_STRUCTURE_KHR.
         t if t == aqueduct_gpu::DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
             let as_handle = unsafe { std::ptr::read_unaligned(elem_ptr as *const u64) };
@@ -11536,6 +11608,7 @@ unsafe fn resolve_template_updates(
         return Err(());
     }
     let buffers = dev.buffers.lock().ok();
+    let buffer_views = dev.buffer_views.lock().ok();
     let images = dev.images.lock().ok();
     let image_views = dev.image_views.lock().ok();
     let samplers = dev.samplers.lock().ok();
@@ -11575,6 +11648,7 @@ unsafe fn resolve_template_updates(
         }
         let elem_bytes = match e.descriptor_type {
             6..=9 | 0..=3 | 10 => 24usize,
+            4 | 5 => 8usize,
             t if t == aqueduct_gpu::DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => 8usize,
             _ => 0usize,
         };
@@ -11598,6 +11672,7 @@ unsafe fn resolve_template_updates(
                     e.descriptor_type,
                     ptr,
                     buffers.as_deref(),
+                    buffer_views.as_deref(),
                     images.as_deref(),
                     image_views.as_deref(),
                     samplers.as_deref(),
@@ -11648,7 +11723,7 @@ fn descriptor_writes_to_wire(
             if w.image_handle != 0 {
                 residency::push_unique_bounded(&mut cmdbuf.referenced_images, w.image_handle);
             }
-            if matches!(w.descriptor_type, 7 | 9) && w.buffer_id != 0 {
+            if matches!(w.descriptor_type, 5 | 7 | 9) && w.buffer_id != 0 {
                 residency::push_unique_bounded(&mut cmdbuf.written_buffer_ids, w.buffer_id);
             }
         }
@@ -14408,26 +14483,86 @@ pub unsafe extern "C" fn vkCmdWriteTimestamp2(
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCreateBufferView(
-    device:          VkDevice,
-    _p_create_info:  *const c_void,
-    _p_allocator:    *const c_void,
-    p_view:          *mut u64,
+    device:        VkDevice,
+    p_create_info: *const c_void,
+    _p_allocator:  *const c_void,
+    p_view:        *mut u64,
 ) -> VkResult {
-    if device.is_null() || p_view.is_null() {
+    if device.is_null() || p_create_info.is_null() || p_view.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let dev = &*(device as *const AtriumDevice);
-    let h = dev
-        .next_buffer_view_id
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    *p_view = h;
+    // SAFETY: `device` and `p_create_info` were checked non-null; `device` borrows a live AtriumDevice.
+    let dev = unsafe { &*(device as *const AtriumDevice) };
+    // SAFETY: `dev.instance` is null or borrows the live owning AtriumInstance.
+    let full_graphics = unsafe { device_extended_caps(device) }.full_graphics;
+    // SAFETY: caller supplied a readable VkBufferViewCreateInfo struct.
+    let ci = unsafe { std::ptr::read_unaligned(p_create_info as *const ash::vk::BufferViewCreateInfo) };
+    let buffer_handle = ash::vk::Handle::as_raw(ci.buffer);
+    let buf_size = {
+        let Ok(bufs) = dev.buffers.lock() else {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        };
+        let Some(buf) = bufs.get(&buffer_handle) else {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        };
+        buf.size
+    };
+    let offset = ci.offset;
+    let range = ci.range;
+    if full_graphics && offset % 256 != 0 {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if offset >= buf_size {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let eff_range = if range == u64::MAX {
+        buf_size - offset
+    } else {
+        range
+    };
+    if eff_range == 0 || offset.checked_add(eff_range).is_none_or(|end| end > buf_size) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    let h = {
+        let Ok(mut views) = dev.buffer_views.lock() else {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        };
+        if views.len() >= residency::MAX_BUFFER_VIEWS {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let h = dev
+            .next_buffer_view_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        views.insert(
+            h,
+            AtriumBufferView {
+                buffer_handle,
+                format: ci.format.as_raw() as u32,
+                offset,
+                range,
+            },
+        );
+        h
+    };
+    // SAFETY: `p_view` was checked non-null and caller guarantees it is writable.
+    unsafe { *p_view = h };
     VK_SUCCESS
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vkDestroyBufferView(
-    _device: VkDevice, _view: u64, _p_allocator: *const c_void,
-) {}
+    device: VkDevice, view: u64, _p_allocator: *const c_void,
+) {
+    if device.is_null() || view == 0 {
+        return;
+    }
+    // SAFETY: `device` is non-null and borrows a live AtriumDevice.
+    let dev = unsafe { &*(device as *const AtriumDevice) };
+    if let Ok(mut views) = dev.buffer_views.lock() {
+        views.remove(&view);
+    }
+}
 
 // ───── Secondary cmdbuf execution ───────────────────────────────
 
@@ -15434,6 +15569,9 @@ pub unsafe extern "C" fn vkDestroyPrivateDataSlot(
         return;
     }
     let dev = &*(device as *const AtriumDevice);
+    if let Ok(mut bvs) = dev.buffer_views.lock() {
+        bvs.clear();
+    }
     if let Ok(mut slots) = dev.private_data_slots.lock() {
         slots.remove(&slot);
     }
@@ -18145,7 +18283,7 @@ fn mark_cmdbuf_written_buffers_dirty(dev: &AtriumDevice, cb: &AtriumCommandBuffe
                 .buffer_id
                 .is_some_and(|id| cb.written_buffer_ids.contains(&id.raw()));
             let storage_or_bda_usage =
-                (cb.has_compute_dispatch || cb.has_device_write_work) && (buf.usage & (0x20 | 0x20000) != 0);
+                (cb.has_compute_dispatch || cb.has_device_write_work) && (buf.usage & (0x08 | 0x20 | 0x20000) != 0);
             if written_by_id || storage_or_bda_usage {
                 buf.device_dirty = true;
             }
@@ -25934,7 +26072,8 @@ devices: Vec::new(),
             VK_ERROR_FEATURE_NOT_PRESENT
         );
 
-        // Reject UPDATE_AFTER_BIND on texel buffers (deferred to Wave 20B).
+        // Accept UPDATE_AFTER_BIND on texel buffers on Wave 20B+, and still reject
+        // UPDATE_AFTER_BIND on unsupported descriptor types (e.g. INPUT_ATTACHMENT).
         let texel_b = [vk::DescriptorSetLayoutBinding {
             binding: 0,
             descriptor_type: vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
@@ -25949,12 +26088,36 @@ devices: Vec::new(),
         texel_bf.p_binding_flags = uab_flags_ptr.cast();
         let mut texel_dsl_ci = vk::DescriptorSetLayoutCreateInfo::default().bindings(&texel_b);
         texel_dsl_ci.p_next = (&texel_bf as *const vk::DescriptorSetLayoutBindingFlagsCreateInfo).cast();
+        let mut texel_dsl: u64 = 0;
         // SAFETY: valid device and texel UAB create info.
         assert_eq!(
             unsafe {
                 vkCreateDescriptorSetLayout(
                     dev,
                     (&texel_dsl_ci as *const vk::DescriptorSetLayoutCreateInfo).cast(),
+                    std::ptr::null(),
+                    &mut texel_dsl,
+                )
+            },
+            VK_SUCCESS
+        );
+        assert_ne!(texel_dsl, 0);
+
+        let ia_b = [vk::DescriptorSetLayoutBinding {
+            binding: 0,
+            descriptor_type: vk::DescriptorType::INPUT_ATTACHMENT,
+            descriptor_count: 1,
+            stage_flags: vk::ShaderStageFlags::FRAGMENT,
+            ..Default::default()
+        }];
+        let mut ia_dsl_ci = vk::DescriptorSetLayoutCreateInfo::default().bindings(&ia_b);
+        ia_dsl_ci.p_next = (&texel_bf as *const vk::DescriptorSetLayoutBindingFlagsCreateInfo).cast();
+        // SAFETY: valid device and input-attachment UAB create info.
+        assert_eq!(
+            unsafe {
+                vkCreateDescriptorSetLayout(
+                    dev,
+                    (&ia_dsl_ci as *const vk::DescriptorSetLayoutCreateInfo).cast(),
                     std::ptr::null(),
                     &mut bad_dsl,
                 )
@@ -30085,8 +30248,13 @@ devices: Vec::new(),
         assert_eq!(f12.vulkan_memory_model_availability_visibility_chains, vk::FALSE);
         assert_eq!(f12.subgroup_broadcast_dynamic_id, vk::TRUE);
         assert_eq!(f12.descriptor_binding_update_unused_while_pending, vk::TRUE);
-        assert_eq!(f12.shader_uniform_texel_buffer_array_dynamic_indexing, vk::FALSE);
-        assert_eq!(f12.descriptor_binding_storage_texel_buffer_update_after_bind, vk::FALSE);
+        assert_eq!(f12.shader_uniform_texel_buffer_array_dynamic_indexing, vk::TRUE);
+        assert_eq!(f12.shader_storage_texel_buffer_array_dynamic_indexing, vk::TRUE);
+        assert_eq!(f12.shader_uniform_texel_buffer_array_non_uniform_indexing, vk::TRUE);
+        assert_eq!(f12.shader_storage_texel_buffer_array_non_uniform_indexing, vk::TRUE);
+        assert_eq!(f12.descriptor_binding_uniform_texel_buffer_update_after_bind, vk::TRUE);
+        assert_eq!(f12.descriptor_binding_storage_texel_buffer_update_after_bind, vk::TRUE);
+        assert_eq!(f12.shader_input_attachment_array_dynamic_indexing, vk::FALSE);
         assert_eq!(f13.inline_uniform_block, vk::TRUE);
         assert_eq!(f13.descriptor_binding_inline_uniform_block_update_after_bind, vk::TRUE);
         assert_eq!(f13.pipeline_creation_cache_control, vk::TRUE);
@@ -30135,7 +30303,7 @@ devices: Vec::new(),
         assert_eq!(p_iubo.max_inline_uniform_block_size, 256);
         assert_eq!(p_as.max_descriptor_set_update_after_bind_acceleration_structures, 16);
 
-        // 2. Device creation accepts all Wave 20A features and rejects Wave 20B texel-buffer bits.
+        // 2. Device creation accepts all Wave 20A/20B features and rejects input-attachment array indexing.
         let mut dci_ok = vk::DeviceCreateInfo::default();
         dci_ok.p_next = (&f12 as *const vk::PhysicalDeviceVulkan12Features).cast();
         let mut dev: VkDevice = std::ptr::null_mut();
@@ -30144,10 +30312,10 @@ devices: Vec::new(),
             VK_SUCCESS
         );
 
-        let mut bad_texel = f12;
-        bad_texel.descriptor_binding_storage_texel_buffer_update_after_bind = vk::TRUE;
+        let mut bad_feat = f12;
+        bad_feat.shader_input_attachment_array_dynamic_indexing = vk::TRUE;
         let mut dci_bad = vk::DeviceCreateInfo::default();
-        dci_bad.p_next = (&bad_texel as *const vk::PhysicalDeviceVulkan12Features).cast();
+        dci_bad.p_next = (&bad_feat as *const vk::PhysicalDeviceVulkan12Features).cast();
         let mut dev_bad: VkDevice = std::ptr::null_mut();
         assert_eq!(
             unsafe { vkCreateDevice(phys, (&dci_bad as *const vk::DeviceCreateInfo).cast(), std::ptr::null(), &mut dev_bad) },
@@ -30779,6 +30947,200 @@ devices: Vec::new(),
             vkDestroyRenderPass(dev, rp2, std::ptr::null());
             vkDestroyImageView(dev, iv_c, std::ptr::null());
             vkDestroyImage(dev, img_c, std::ptr::null());
+            vkDestroyDevice(dev, std::ptr::null());
+        }
+    }
+
+    #[test]
+    fn wave20b_texel_buffer_views_and_uab_unit() {
+        use ash::vk::{self, Handle};
+
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: false,
+            ray_query: false,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: true,
+            gpu_queries: false,
+            draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
+            shader_i8_i16_dot: false,
+            extended_cmds: true,
+            bc_formats: false,
+            multiview_subpass: false,
+            timeline: std::sync::atomic::AtomicU64::new(0),
+            devices: Vec::new(),
+        };
+        let pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu::backends::GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let phys: VkPhysicalDevice = (&pd as *const AtriumPhysicalDevice).cast_mut().cast();
+
+        // Format properties: uncompressed texel formats enabled, RGB32 not enabled under full_graphics.
+        let mut p_rgba8 = vk::FormatProperties::default();
+        unsafe { vkGetPhysicalDeviceFormatProperties(phys, vk::Format::R8G8B8A8_UNORM, &mut p_rgba8) };
+        assert!(p_rgba8.buffer_features.contains(
+            vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER | vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER
+        ));
+        let mut p_rgb32 = vk::FormatProperties::default();
+        unsafe { vkGetPhysicalDeviceFormatProperties(phys, vk::Format::R32G32B32_SFLOAT, &mut p_rgb32) };
+        assert!(!p_rgb32.buffer_features.intersects(
+            vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER | vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER
+        ));
+
+        let mut dev: VkDevice = std::ptr::null_mut();
+        let dci = vk::DeviceCreateInfo::default();
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, (&dci as *const vk::DeviceCreateInfo).cast(), std::ptr::null(), &mut dev) },
+            VK_SUCCESS
+        );
+        let dev_ref = unsafe { &*(dev as *const AtriumDevice) };
+
+        // Create backing buffer (size 1024, fake ResourceId(55)).
+        let mut buf = 0u64;
+        let bci = vk::BufferCreateInfo::default()
+            .size(1024)
+            .usage(vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER);
+        assert_eq!(
+            unsafe { vkCreateBuffer(dev, (&bci as *const vk::BufferCreateInfo).cast(), std::ptr::null(), &mut buf) },
+            VK_SUCCESS
+        );
+        if let Ok(mut bufs) = dev_ref.buffers.lock() {
+            if let Some(b) = bufs.get_mut(&buf) {
+                b.buffer_id = Some(aqueduct_gpu::ids::ResourceId(55));
+                b.memory = Some(1);
+            }
+        }
+
+        // Reject unaligned offset and out-of-range VkBufferView.
+        let mut bad_bv = 0u64;
+        let bad_off = vk::BufferViewCreateInfo::default()
+            .buffer(vk::Buffer::from_raw(buf))
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .offset(128)
+            .range(256);
+        assert_ne!(
+            unsafe { vkCreateBufferView(dev, (&bad_off as *const vk::BufferViewCreateInfo).cast(), std::ptr::null(), &mut bad_bv) },
+            VK_SUCCESS
+        );
+        let bad_rng = vk::BufferViewCreateInfo::default()
+            .buffer(vk::Buffer::from_raw(buf))
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .offset(256)
+            .range(1024);
+        assert_ne!(
+            unsafe { vkCreateBufferView(dev, (&bad_rng as *const vk::BufferViewCreateInfo).cast(), std::ptr::null(), &mut bad_bv) },
+            VK_SUCCESS
+        );
+
+        let mut bv = 0u64;
+        let bvci = vk::BufferViewCreateInfo::default()
+            .buffer(vk::Buffer::from_raw(buf))
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(256)
+            .range(512);
+        assert_eq!(
+            unsafe { vkCreateBufferView(dev, (&bvci as *const vk::BufferViewCreateInfo).cast(), std::ptr::null(), &mut bv) },
+            VK_SUCCESS
+        );
+
+        // UPDATE_AFTER_BIND on UNIFORM_TEXEL_BUFFER | STORAGE_TEXEL_BUFFER layout succeeds.
+        let bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
+                .descriptor_count(2)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
+                .descriptor_count(2)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        ];
+        let bflags = [
+            vk::DescriptorBindingFlags::UPDATE_AFTER_BIND,
+            vk::DescriptorBindingFlags::UPDATE_AFTER_BIND,
+        ];
+        let mut bf_ci = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&bflags);
+        let dsl_ci = vk::DescriptorSetLayoutCreateInfo::default()
+            .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
+            .bindings(&bindings)
+            .push_next(&mut bf_ci);
+        let mut dsl = 0u64;
+        assert_eq!(
+            unsafe { vkCreateDescriptorSetLayout(dev, (&dsl_ci as *const vk::DescriptorSetLayoutCreateInfo).cast(), std::ptr::null(), &mut dsl) },
+            VK_SUCCESS
+        );
+
+        let mut dpool = 0u64;
+        assert_eq!(unsafe { vkCreateDescriptorPool(dev, std::ptr::null(), std::ptr::null(), &mut dpool) }, VK_SUCCESS);
+        let dsl_raw = [vk::DescriptorSetLayout::from_raw(dsl)];
+        let ds_ai = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(vk::DescriptorPool::from_raw(dpool))
+            .set_layouts(&dsl_raw);
+        let mut dset = 0u64;
+        assert_eq!(unsafe { vkAllocateDescriptorSets(dev, (&ds_ai as *const vk::DescriptorSetAllocateInfo).cast(), &mut dset) }, VK_SUCCESS);
+
+        let bv_raw = [vk::BufferView::from_raw(bv)];
+        let w = [vk::WriteDescriptorSet::default()
+            .dst_set(vk::DescriptorSet::from_raw(dset))
+            .dst_binding(1)
+            .dst_array_element(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
+            .texel_buffer_view(&bv_raw)];
+        unsafe { vkUpdateDescriptorSets(dev, 1, w.as_ptr().cast(), 0, std::ptr::null()); }
+
+        let mut cp = 0u64;
+        assert_eq!(unsafe { vkCreateCommandPool(dev, (&vk::CommandPoolCreateInfo::default() as *const vk::CommandPoolCreateInfo).cast(), std::ptr::null(), &mut cp) }, VK_SUCCESS);
+        let mut cb: VkCommandBuffer = std::ptr::null_mut();
+        let cbai = vk::CommandBufferAllocateInfo::default()
+            .command_pool(vk::CommandPool::from_raw(cp))
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        assert_eq!(unsafe { vkAllocateCommandBuffers(dev, (&cbai as *const vk::CommandBufferAllocateInfo).cast(), &mut cb) }, VK_SUCCESS);
+        assert_eq!(unsafe { vkBeginCommandBuffer(cb, (&vk::CommandBufferBeginInfo::default() as *const vk::CommandBufferBeginInfo).cast()) }, VK_SUCCESS);
+        unsafe { vkCmdBindDescriptorSets(cb, vk::PipelineBindPoint::COMPUTE.as_raw() as u32, 0, 0, 1, &dset, 0, std::ptr::null()); }
+        assert_eq!(unsafe { vkEndCommandBuffer(cb) }, VK_SUCCESS);
+
+        let cb_ref = unsafe { &*(cb as *const AtriumCommandBuffer) };
+        let mut dec = aqueduct_gpu::frame::FrameDecoder::new(cb_ref.frame.as_bytes());
+        let mut saw_texel_write = false;
+        while let Some((op, body)) = dec.next().unwrap() {
+            if op == aqueduct_gpu::opcodes::FrameOp::BindDescriptors {
+                let bdc = aqueduct_gpu::frame::BindDescriptorsCmd::from_bytes(body).unwrap();
+                for dw in &bdc.writes {
+                    if dw.descriptor_type == aqueduct_gpu::DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
+                        && dw.buffer_id == 55
+                        && dw.image_id == vk::Format::R32G32B32A32_SFLOAT.as_raw() as u32
+                        && dw.offset == 256
+                        && dw.range == 512
+                    {
+                        saw_texel_write = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_texel_write, "expected STORAGE_TEXEL_BUFFER DescriptorWrite with resolved buffer_id/format/offset/range");
+        assert!(cb_ref.written_buffer_ids.contains(&55));
+        assert!(cb_ref.referenced_buffers.contains(&buf));
+
+        unsafe {
+            vkDestroyCommandPool(dev, cp, std::ptr::null());
+            vkDestroyDescriptorPool(dev, dpool, std::ptr::null());
+            vkDestroyDescriptorSetLayout(dev, dsl, std::ptr::null());
+            vkDestroyBufferView(dev, bv, std::ptr::null());
+            vkDestroyBuffer(dev, buf, std::ptr::null());
             vkDestroyDevice(dev, std::ptr::null());
         }
     }
