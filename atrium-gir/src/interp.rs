@@ -1505,6 +1505,17 @@ impl<'a> Wg<'a> {
                 Op::TraceRay { .. } | Op::ReportIntersection { .. } | Op::IgnoreIntersection | Op::TerminateRay | Op::ExecuteCallable { .. } => {
                     return err("ray tracing pipeline dispatch requires multi-stage runner".into());
                 }
+                Op::ArrayLength { set, binding, member_offset, array_stride } => {
+                    if *array_stride == 0 {
+                        return err("ArrayLength with zero stride".into());
+                    }
+                    let buf = self.buffers.get(&(*set, *binding)).ok_or_else(|| {
+                        InterpError(format!("buffer ({set}, {binding}) not bound"))
+                    })?;
+                    let len = buf.len().saturating_sub(*member_offset as usize) / (*array_stride as usize);
+                    let len_u32 = u32::try_from(len).unwrap_or(u32::MAX);
+                    Some([len_u32, 0, 0, 0])
+                }
             };
             if let (Some(r), Some(x)) = (inst.result, x) {
                 self.set(r, l, x);

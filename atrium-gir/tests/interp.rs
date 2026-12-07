@@ -633,3 +633,47 @@ fn fragment_quad_derivatives_and_demote_interp() {
     let gf = |lane: usize, comp: usize| f32::from_bits(exports[lane][comp]);
     assert_eq!((gf(1, 0), gf(1, 1), gf(1, 2)), (2.0, 4.0, 6.0));
 }
+
+#[test]
+fn array_length_verify_and_interp() {
+    let mut f = Function {
+        name: "arr_len".into(),
+        stage: Stage::Compute,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![(0, 0), (0, 1)],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        body: vec![],
+    };
+    let z = f.new_value(Ty::I32);
+    let len0 = f.new_value(Ty::I32);
+    let len1 = f.new_value(Ty::I32);
+    let c4 = f.new_value(Ty::I32);
+    f.body.push(Node::Inst(Inst { result: Some(z), op: Op::Const(0) }));
+    f.body.push(Node::Inst(Inst { result: Some(c4), op: Op::Const(4) }));
+    f.body.push(Node::Inst(Inst {
+        result: Some(len0),
+        op: Op::ArrayLength { set: 0, binding: 0, member_offset: 8, array_stride: 4 },
+    }));
+    f.body.push(Node::Inst(Inst {
+        result: Some(len1),
+        op: Op::ArrayLength { set: 0, binding: 1, member_offset: 0, array_stride: 12 },
+    }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 0 }, z, len0) }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 0 }, c4, len1) }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    verify::verify(&f).unwrap();
+    let mut res = interp::Resources::default();
+    res.buffers.insert((0, 0), vec![0u8; 40]); // (40 - 8) / 4 = 8
+    res.buffers.insert((0, 1), vec![0u8; 40]); // (40 - 0) / 12 = 3
+    interp::run_with_resources(&f, [1, 1, 1], &mut res).unwrap();
+    let out = &res.buffers[&(0, 0)];
+    assert_eq!(u32::from_le_bytes(out[0..4].try_into().unwrap()), 8);
+    assert_eq!(u32::from_le_bytes(out[4..8].try_into().unwrap()), 3);
+}

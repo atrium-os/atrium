@@ -39,10 +39,10 @@ use atrium_rdna4_compiler::{
     vertex_fetch, Abi, Binary, Options as CompilerOptions,
 };
 use atrium_rdna4_rt::{
-    build_blas, build_tlas, refit_blas_geometries, refit_tlas, AccelStructHeader,
-    AccelStructKind as RtAccelKind, BlasGeometryInput, BuildOptions, BuildQuality, BuiltBvh,
-    InstanceInput, TriangleInput, ACCEL_HEADER_BYTES, INVALID_NODE, MAX_INSTANCES,
-    MAX_PRIMITIVES, NODE_ALIGN_BYTES,
+    build_blas, build_blas_aabbs, build_tlas, refit_blas_geometries, refit_tlas, AabbInput,
+    AccelStructHeader, AccelStructKind as RtAccelKind, BlasGeometryInput, BuildOptions,
+    BuildQuality, BuiltBvh, InstanceInput, TriangleInput, ACCEL_HEADER_BYTES, INVALID_NODE,
+    MAX_INSTANCES, MAX_PRIMITIVES, NODE_ALIGN_BYTES,
 };
 use atrium_spv_frontend::{translate_with_options, Options as SpvOptions};
 use std::collections::{BTreeMap, HashMap};
@@ -284,6 +284,10 @@ pub(crate) fn compute_image_layout(
     )
 }
 
+/// GFX12 linear 3D / implicit-pitch surfaces align rendering row pitch to 128B
+/// while aligning slice pitch to 256B (`IMAGE_ALIGN_BYTES`).
+pub(crate) const GFX12_LINEAR_ROW_ALIGN_BYTES: u32 = 128;
+
 /// Compute checked layer-major linear mip/array offsets for texel or block-compressed surfaces.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_image_layout_blocks(
@@ -296,13 +300,39 @@ pub(crate) fn compute_image_layout_blocks(
     array_layers: u32,
     base_pitch: u32,
 ) -> Result<ImageLayoutInfo, String> {
+    compute_image_layout_blocks_with_row_align(
+        width,
+        height,
+        block_w,
+        block_h,
+        block_bytes,
+        mip_levels,
+        array_layers,
+        base_pitch,
+        IMAGE_ALIGN_BYTES as u32,
+    )
+}
+
+/// Compute checked layer-major linear mip/array offsets with an explicit per-mip row alignment.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_image_layout_blocks_with_row_align(
+    width: u32,
+    height: u32,
+    block_w: u32,
+    block_h: u32,
+    block_bytes: u32,
+    mip_levels: u32,
+    array_layers: u32,
+    base_pitch: u32,
+    row_align: u32,
+) -> Result<ImageLayoutInfo, String> {
     if !(1..=MAX_MIP_LEVELS).contains(&mip_levels) {
         return Err(format!("image mip_levels {mip_levels} not in 1..={MAX_MIP_LEVELS}"));
     }
     if !(1..=MAX_ARRAY_LAYERS).contains(&array_layers) {
         return Err(format!("image array_layers {array_layers} not in 1..={MAX_ARRAY_LAYERS}"));
     }
-    if block_w == 0 || block_h == 0 || block_bytes == 0 {
+    if block_w == 0 || block_h == 0 || block_bytes == 0 || row_align == 0 {
         return Err("invalid image block dimensions".into());
     }
     let mut one_layer_bytes = 0u64;
@@ -329,7 +359,7 @@ pub(crate) fn compute_image_layout_blocks(
             let lh_blocks = lh.div_ceil(block_h);
             let row_pitch = lw_blocks
                 .checked_mul(block_bytes)
-                .and_then(|b| b.checked_next_multiple_of(IMAGE_ALIGN_BYTES as u32))
+                .and_then(|b| b.checked_next_multiple_of(row_align))
                 .ok_or("image mip row pitch overflow")?;
             let slice_pitch = u64::from(row_pitch)
                 .checked_next_multiple_of(IMAGE_ALIGN_BYTES)
@@ -425,13 +455,16 @@ pub(crate) const fn is_tiled_64kb_1x_color(
 pub(crate) fn compute_image_footprint(
     req: &ImageCreatePayload,
 ) -> Result<ComputedImageFootprint, String> {
-    if req.depth != 1
+    if !(1..=MAX_ARRAY_LAYERS).contains(&req.depth)
         || !(1..=MAX_MIP_LEVELS).contains(&req.mip_levels)
         || !(1..=MAX_ARRAY_LAYERS).contains(&req.array_layers)
         || !(1..=4096).contains(&req.width)
         || !(1..=4096).contains(&req.height)
     {
         return Err("invalid native image dimensions or mip/layer count".into());
+    }
+    if req.depth > 1 && (req.array_layers != 1 || req.mip_levels != 1) {
+        return Err("3D native images require array_layers == 1 and mip_levels == 1".into());
     }
     let samples = match req.samples {
         0 | 1 => 1u8,
@@ -446,6 +479,9 @@ pub(crate) fn compute_image_footprint(
         return Err("4x MSAA images require mip_levels == 1 and array_layers == 1".into());
     }
     let kind = vk_format_to_image_kind(req.format)?;
+    if req.depth > 1 && (kind.is_bc() || kind.depth_format().is_some() || samples != 1) {
+        return Err("3D native images only support single-sampled non-BC color/storage formats".into());
+    }
     if kind.is_bc() && (req.usage & (0x08 | 0x10 | 0x20) != 0) {
         return Err(
             "block-compressed BCn images cannot use STORAGE, COLOR_ATTACHMENT, or DEPTH_STENCIL_ATTACHMENT"
@@ -496,14 +532,16 @@ pub(crate) fn compute_image_footprint(
     }
 
     if let DirectImageKind::Color { cb_format, bpp, .. } = kind {
-        if is_tiled_64kb_1x_color(
-            req.width,
-            req.height,
-            req.mip_levels,
-            req.array_layers,
-            1,
-            bpp == 4,
-        ) {
+        if req.depth == 1
+            && is_tiled_64kb_1x_color(
+                req.width,
+                req.height,
+                req.mip_levels,
+                req.array_layers,
+                1,
+                bpp == 4,
+            )
+        {
             let total_bytes = cb_format
                 .sw_64kb_2d_msaa_bytes(req.width, req.height, 1)
                 .ok_or("1x color SW_64KB_2D byte footprint overflow")?;
@@ -543,6 +581,7 @@ pub(crate) fn compute_image_footprint(
         .checked_next_multiple_of(IMAGE_ALIGN_BYTES)
         .ok_or("image pitch align overflow")?;
     let pitch_bytes = u32::try_from(aligned).map_err(|_| "image pitch exceeds u32")?;
+    let effective_slices = req.depth.max(req.array_layers);
     let layout = if let DirectImageKind::DepthStencil { db_format, .. } = kind {
         if req.mip_levels != 1 {
             return Err("depth/stencil images only support single-mip (mip_levels == 1)".into());
@@ -566,19 +605,25 @@ pub(crate) fn compute_image_footprint(
             mip_extents: vec![(req.width, req.height)],
         }
     } else {
-        compute_image_layout_blocks(
+        compute_image_layout_blocks_with_row_align(
             req.width,
             req.height,
             blk_w,
             blk_h,
             blk_bytes,
             req.mip_levels,
-            req.array_layers,
+            effective_slices,
             pitch_bytes,
+            if req.depth > 1 {
+                GFX12_LINEAR_ROW_ALIGN_BYTES
+            } else {
+                IMAGE_ALIGN_BYTES as u32
+            },
         )?
     };
     let logical_bytes = layout.total_bytes;
-    let min_alloc = if req.width <= 64
+    let min_alloc = if req.depth == 1
+        && req.width <= 64
         && req.height <= 64
         && req.mip_levels == 1
         && req.array_layers == 1
@@ -611,6 +656,7 @@ pub(crate) fn resolve_view_array_slice(
     view_type: WireImageViewType,
     base_array_layer: u32,
     layer_count: u32,
+    depth: u32,
 ) -> Result<(u64, ImageViewType, u32, u32, u64), String> {
     let layer_off = u64::from(base_array_layer)
         .checked_mul(one_layer_bytes)
@@ -631,6 +677,13 @@ pub(crate) fn resolve_view_array_slice(
                 .checked_mul(one_layer_bytes)
                 .ok_or("image view slice byte size overflow")?;
             Ok((va, ImageViewType::Cube, layer_count, 0, slice_bytes))
+        }
+        WireImageViewType::Tex3D => {
+            let depth_slices = depth.max(1);
+            let slice_bytes = u64::from(depth_slices)
+                .checked_mul(one_layer_bytes)
+                .ok_or("3D image view slice byte size overflow")?;
+            Ok((va, ImageViewType::Tex3D, depth_slices, 0, slice_bytes))
         }
     }
 }
@@ -716,6 +769,7 @@ pub(crate) fn wire_view_type_to_cmd(vt: WireImageViewType) -> ImageViewType {
         WireImageViewType::Tex2D => ImageViewType::Tex2D,
         WireImageViewType::Tex2DArray => ImageViewType::Tex2DArray,
         WireImageViewType::Cube => ImageViewType::Cube,
+        WireImageViewType::Tex3D => ImageViewType::Tex3D,
     }
 }
 
@@ -861,6 +915,7 @@ pub(crate) fn descriptor_array_stride(kind: DescriptorArrayKind) -> usize {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct BoundDescriptors {
     pub buffers: HashMap<(u32, u32), u64>,
+    pub buffer_sizes: HashMap<(u32, u32), u32>,
     pub images: HashMap<(u32, u32), (u32, ImageUsage)>,
     pub samplers: HashMap<(u32, u32), u32>,
     pub accels: HashMap<(u32, u32), u32>,
@@ -874,7 +929,7 @@ impl BoundDescriptors {
         &mut self,
         set: u32,
         w: &DescriptorWrite,
-        resolve_buf_va: impl Fn(u32, u64) -> Result<u64, String>,
+        resolve_buf_va: impl Fn(u32, u64) -> Result<(u64, u64), String>,
     ) -> Result<(), String> {
         use aqueduct_gpu::frame::{
             DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -919,8 +974,15 @@ impl BoundDescriptors {
                 if w.buffer_id == 0 {
                     return Err("buffer descriptor write missing buffer_id".into());
                 }
-                let va = resolve_buf_va(w.buffer_id, w.offset)?;
+                let (va, avail) = resolve_buf_va(w.buffer_id, w.offset)?;
+                let bound_bytes = if w.range == u64::MAX || w.range == 0 {
+                    avail
+                } else {
+                    w.range.min(avail)
+                };
                 self.buffers.insert(key, va);
+                self.buffer_sizes
+                    .insert(key, u32::try_from(bound_bytes).unwrap_or(u32::MAX));
             }
             DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
                 if w.buffer_id == 0 {
@@ -1080,7 +1142,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
         abi.accel_structs.len(),
     )
     .map_err(|e| e.to_string())?;
-    if abi.descriptor_arrays.is_empty() {
+    if abi.descriptor_arrays.is_empty() && !abi.buffer_sizes {
         debug_assert_eq!(layout.try_total_bytes().ok(), Some(abi.desc_table_bytes() as usize));
     }
     let mut tb = DescriptorTableBuilder::try_new(layout).map_err(|e| e.to_string())?;
@@ -1148,11 +1210,13 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
     }
 
     let mut table = tb.into_bytes();
-    if !abi.descriptor_arrays.is_empty() {
+    if !abi.descriptor_arrays.is_empty() || abi.buffer_sizes {
         let total_len = abi.desc_table_bytes() as usize;
         if table.len() < total_len {
             table.resize(total_len, 0);
         }
+    }
+    if !abi.descriptor_arrays.is_empty() {
         for (idx, decl) in abi.descriptor_arrays.iter().enumerate() {
             let stride = descriptor_array_stride(decl.kind);
             let scalar_fallback = |key: (u32, u32)| -> Option<BoundDescEntry> {
@@ -1322,6 +1386,13 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
             table[hdr_off + 8..hdr_off + 12]
                 .copy_from_slice(&(capped_count as u32).to_le_bytes());
             table[hdr_off + 12..hdr_off + 16].copy_from_slice(&(stride as u32).to_le_bytes());
+        }
+    }
+    if abi.buffer_sizes {
+        for (idx, &(set, binding)) in abi.buffers.iter().enumerate() {
+            let sz = bound.buffer_sizes.get(&(set, binding)).copied().unwrap_or(0);
+            let off = abi.desc_buffer_size_offset(idx) as usize;
+            table[off..off + 4].copy_from_slice(&sz.to_le_bytes());
         }
     }
 
@@ -2074,8 +2145,10 @@ pub(crate) struct BufferImageCopyRegion {
     pub layer_count: u32,
     pub img_x: u32,
     pub img_y: u32,
+    pub img_z: u32,
     pub extent_w: u32,
     pub extent_h: u32,
+    pub extent_d: u32,
 }
 
 pub(crate) fn parse_buf_img_copy_regions(
@@ -2115,17 +2188,14 @@ pub(crate) fn parse_buf_img_copy_regions(
         let raw_x = i32::from_le_bytes([reg[32], reg[33], reg[34], reg[35]]);
         let raw_y = i32::from_le_bytes([reg[36], reg[37], reg[38], reg[39]]);
         let raw_z = i32::from_le_bytes([reg[40], reg[41], reg[42], reg[43]]);
-        if raw_x < 0 || raw_y < 0 || raw_z != 0 {
+        if raw_x < 0 || raw_y < 0 || raw_z < 0 {
             return Err(format!(
-                "{op_name} unsupported image offset ({raw_x}, {raw_y}, {raw_z})"
+                "{op_name} unsupported negative image offset ({raw_x}, {raw_y}, {raw_z})"
             ));
         }
         let extent_w = u32::from_le_bytes([reg[44], reg[45], reg[46], reg[47]]);
         let extent_h = u32::from_le_bytes([reg[48], reg[49], reg[50], reg[51]]);
         let extent_d = u32::from_le_bytes([reg[52], reg[53], reg[54], reg[55]]);
-        if extent_d > 1 {
-            return Err(format!("{op_name} 3D depth extent {extent_d} unsupported"));
-        }
         if layer_count == 0 {
             return Err(format!("{op_name} layer_count must be >= 1"));
         }
@@ -2139,8 +2209,10 @@ pub(crate) fn parse_buf_img_copy_regions(
             layer_count,
             img_x: raw_x as u32,
             img_y: raw_y as u32,
+            img_z: raw_z as u32,
             extent_w,
             extent_h,
+            extent_d,
         });
     }
     Ok((id0, id1, regions))
@@ -3442,6 +3514,82 @@ fn extract_blas_geometries(
     Ok(geoms)
 }
 
+fn extract_blas_aabbs(
+    entry: &BuildAsEntry,
+    read_va: &impl Fn(u64, u64) -> Result<Vec<u8>, String>,
+) -> Result<Vec<AabbInput>, String> {
+    const MAX_CONTIGUOUS_AABB_BYTES: u64 = 16 * 1024 * 1024;
+    let mut total_prims = 0usize;
+    let mut aabbs = Vec::new();
+    for (geom_idx, (geom, range)) in entry.geometries.iter().zip(&entry.ranges).enumerate() {
+        if geom.geometry_type != 1 {
+            return Err(format!(
+                "BLAS geometry_type {} != 1 (AABBs)",
+                geom.geometry_type
+            ));
+        }
+        let prim_count = range.primitive_count as usize;
+        let opaque = (geom.flags & 1) != 0;
+        if prim_count == 0 {
+            continue;
+        }
+        total_prims = total_prims
+            .checked_add(prim_count)
+            .filter(|&n| n <= MAX_PRIMITIVES)
+            .ok_or_else(|| "BLAS AABB count exceeds MAX_PRIMITIVES".to_string())?;
+        if geom.data_address == 0 {
+            return Err("BLAS AABB geometry missing data_address".into());
+        }
+        let stride = if geom.stride_or_array_of_pointers == 0 {
+            24
+        } else {
+            geom.stride_or_array_of_pointers
+        };
+        if stride < 24 || stride > 4096 || stride % 8 != 0 {
+            return Err(format!("invalid BLAS AABB stride {stride}"));
+        }
+        let base_va = geom
+            .data_address
+            .checked_add(u64::from(range.primitive_offset))
+            .ok_or("BLAS AABB VA overflow")?;
+        let span_bytes = if prim_count == 1 {
+            24
+        } else {
+            (prim_count as u64 - 1)
+                .checked_mul(stride)
+                .and_then(|b| b.checked_add(24))
+                .ok_or("BLAS AABB buffer span overflow")?
+        };
+        if span_bytes > MAX_CONTIGUOUS_AABB_BYTES {
+            return Err("BLAS AABB buffer span exceeds 16 MiB".into());
+        }
+        let buf = read_va(base_va, span_bytes)?;
+        let stride_us = stride as usize;
+        for p in 0..prim_count {
+            let off = p * stride_us;
+            let min = read_f32x3_at(&buf, off)?;
+            let max = read_f32x3_at(&buf, off + 12)?;
+            if !min[0].is_finite() {
+                // Vulkan spec: inactive AABB when minX is NaN (non-finite).
+                continue;
+            }
+            for axis in 0..3 {
+                if !min[axis].is_finite() || !max[axis].is_finite() || min[axis] > max[axis] {
+                    return Err(format!("invalid BLAS AABB[{geom_idx}:{p}] bounds"));
+                }
+            }
+            aabbs.push(AabbInput {
+                min,
+                max,
+                geom_id: geom_idx as u32,
+                prim_id: p as u32,
+                opaque,
+            });
+        }
+    }
+    Ok(aabbs)
+}
+
 /// Refit an existing GFX12 BVH8 BLAS or TLAS in place (`VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR`).
 pub(crate) fn refit_as_from_entry(
     entry: &BuildAsEntry,
@@ -3504,23 +3652,33 @@ pub(crate) fn build_as_from_entry(
         let (instances, _) = extract_tlas_instances(entry, &read_va, &lookup_blas)?;
         build_tlas(&instances, opts).map_err(|e| format!("build_tlas failed: {e}"))?
     } else {
-        let geoms = extract_blas_geometries(entry, &read_va)?;
-        let total_tris: usize = geoms.iter().map(|(_, g, _)| g.len()).sum();
-        let mut tris = Vec::with_capacity(total_tris);
-        for (geom_id, gtris, opaque) in geoms {
-            for (p, [v0, v1, v2]) in gtris.into_iter().enumerate() {
-                tris.push(TriangleInput {
-                    v0,
-                    v1,
-                    v2,
-                    geom_id,
-                    prim_id: p as u32,
-                    opaque,
-                    double_sided: false,
-                });
-            }
+        let has_tri = entry.geometries.iter().any(|g| g.geometry_type == 0);
+        let has_aabb = entry.geometries.iter().any(|g| g.geometry_type == 1);
+        if has_tri && has_aabb {
+            return Err("mixed Triangle and AABB geometries in one BLAS are unsupported".into());
         }
-        build_blas(&tris, opts).map_err(|e| format!("build_blas failed: {e}"))?
+        if has_aabb {
+            let aabbs = extract_blas_aabbs(entry, &read_va)?;
+            build_blas_aabbs(&aabbs, opts).map_err(|e| format!("build_blas_aabbs failed: {e}"))?
+        } else {
+            let geoms = extract_blas_geometries(entry, &read_va)?;
+            let total_tris: usize = geoms.iter().map(|(_, g, _)| g.len()).sum();
+            let mut tris = Vec::with_capacity(total_tris);
+            for (geom_id, gtris, opaque) in geoms {
+                for (p, [v0, v1, v2]) in gtris.into_iter().enumerate() {
+                    tris.push(TriangleInput {
+                        v0,
+                        v1,
+                        v2,
+                        geom_id,
+                        prim_id: p as u32,
+                        opaque,
+                        double_sided: false,
+                    });
+                }
+            }
+            build_blas(&tris, opts).map_err(|e| format!("build_blas failed: {e}"))?
+        }
     };
 
     if built.bytes.len() as u64 > dst_size {

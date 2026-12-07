@@ -650,11 +650,46 @@ impl<'a> Isel<'a> {
             }
         };
         match field {
-            RayQueryField::IntersectionType => {
-                let v = select_rq_vr(self, rq.cand_type, rq.comm_type);
-                let d = O::R(self.def_v(res), 0);
-                self.valu("V_MOV_B32", d, vec![v], 0);
-            }
+            RayQueryField::IntersectionType => match &pick {
+                Pick::Static(true) => {
+                    let d = O::R(self.def_v(res), 0);
+                    self.valu("V_MOV_B32", d, vec![O::R(rq.comm_type, 0)], 0);
+                }
+                Pick::Static(false) => {
+                    let is_aabb = O::R(self.vreg(Class::S, 1), 0);
+                    self.valu(
+                        "V_CMP_EQ_U32",
+                        is_aabb,
+                        vec![O::R(rq.cand_type, 0), O::Imm(2)],
+                        0,
+                    );
+                    let d = O::R(self.def_v(res), 0);
+                    self.valu("V_CNDMASK_B32", d, vec![O::Imm(0), O::Imm(1), is_aabb], 0);
+                }
+                Pick::Dynamic(mask) => {
+                    let is_aabb = O::R(self.vreg(Class::S, 1), 0);
+                    self.valu(
+                        "V_CMP_EQ_U32",
+                        is_aabb,
+                        vec![O::R(rq.cand_type, 0), O::Imm(2)],
+                        0,
+                    );
+                    let cand_spv = O::R(self.vreg(Class::V, 1), 0);
+                    self.valu(
+                        "V_CNDMASK_B32",
+                        cand_spv,
+                        vec![O::Imm(0), O::Imm(1), is_aabb],
+                        0,
+                    );
+                    let d = O::R(self.def_v(res), 0);
+                    self.valu(
+                        "V_CNDMASK_B32",
+                        d,
+                        vec![cand_spv, O::R(rq.comm_type, 0), *mask],
+                        0,
+                    );
+                }
+            },
             RayQueryField::T => {
                 let v = select_rq_vr(self, rq.cand_t, rq.comm_t);
                 let d = O::R(self.def_v(res), 0);
@@ -1054,12 +1089,101 @@ impl<'a> Isel<'a> {
         }
         {
             self.copy_vr(rq.cand_type, O::Imm(2));
-            let pid = O::R(rq.cand_prim_id, 0);
-            self.valu("V_LSHRREV_B32", pid, vec![O::Imm(4), rq.node_ptr.o()], 0);
+            // Reconstruct active BVH base VA (`cur_bvh_base << 3`) and leaf byte offset
+            // (`(node_ptr & !0xf) << 3`), then load `[prim_id, geom_id, opaque]` via waterfall.
+            let bvh_lo_hi = self.vreg(Class::V, 2);
+            let top3 = O::R(self.vreg(Class::V, 1), 0);
+            let hi_sh = O::R(self.vreg(Class::V, 1), 0);
+            self.valu(
+                "V_LSHLREV_B32",
+                O::R(bvh_lo_hi, 0),
+                vec![O::Imm(3), rq.cur_bvh_base.at(0)],
+                0,
+            );
+            self.valu("V_LSHRREV_B32", top3, vec![O::Imm(29), rq.cur_bvh_base.at(0)], 0);
+            self.valu("V_LSHLREV_B32", hi_sh, vec![O::Imm(3), rq.cur_bvh_base.at(1)], 0);
+            self.valu("V_OR_B32", O::R(bvh_lo_hi, 1), vec![hi_sh, top3], 0);
+            let shifted = O::R(self.vreg(Class::V, 1), 0);
+            let leaf_off = O::R(self.vreg(Class::V, 1), 0);
+            self.valu("V_AND_B32", shifted, vec![rq.node_ptr.o(), O::Imm(!0xfu32)], 0);
+            self.valu("V_LSHLREV_B32", leaf_off, vec![O::Imm(3), shifted], 0);
+
+            let wf_save = self.vreg(Class::S, 1);
+            self.salu("S_MOV_B32", O::R(wf_save, 0), vec![O::Exec]);
+            let l_wf = self.label();
+            self.mi.push(MI::LoopBegin);
+            self.mi.push(MI::Label(l_wf));
+            let bvh_s = self.vreg(Class::S, 2);
+            self.mi.push(MI::Valu {
+                name: "V_READFIRSTLANE_B32",
+                dst: O::R(bvh_s, 0),
+                sdst: None,
+                src: vec![O::R(bvh_lo_hi, 0)],
+                neg: 0,
+            });
+            self.mi.push(MI::Valu {
+                name: "V_READFIRSTLANE_B32",
+                dst: O::R(bvh_s, 1),
+                sdst: None,
+                src: vec![O::R(bvh_lo_hi, 1)],
+                neg: 0,
+            });
+            let eq_lo = O::R(self.vreg(Class::S, 1), 0);
+            let eq_hi = O::R(self.vreg(Class::S, 1), 0);
+            let eq_va = O::R(self.vreg(Class::S, 1), 0);
+            self.valu(
+                "V_CMP_EQ_U32",
+                eq_lo,
+                vec![O::R(bvh_lo_hi, 0), O::R(bvh_s, 0)],
+                0,
+            );
+            self.valu(
+                "V_CMP_EQ_U32",
+                eq_hi,
+                vec![O::R(bvh_lo_hi, 1), O::R(bvh_s, 1)],
+                0,
+            );
+            self.salu("S_AND_B32", eq_va, vec![eq_lo, eq_hi]);
+            let iter_save = O::R(self.vreg(Class::S, 1), 0);
+            self.salu("S_AND_SAVEEXEC_B32", iter_save, vec![eq_va]);
+            self.mi.push(MI::Global {
+                name: "GLOBAL_LOAD_B32",
+                vdst: Some(O::R(rq.cand_prim_id, 0)),
+                vaddr: leaf_off,
+                saddr: O::R(bvh_s, 0),
+                data: None,
+                ioff: 0,
+                th: 0,
+                scope: 0,
+            });
+            self.mi.push(MI::Global {
+                name: "GLOBAL_LOAD_B32",
+                vdst: Some(O::R(rq.cand_geom_id, 0)),
+                vaddr: leaf_off,
+                saddr: O::R(bvh_s, 0),
+                data: None,
+                ioff: 4,
+                th: 0,
+                scope: 0,
+            });
+            self.mi.push(MI::Global {
+                name: "GLOBAL_LOAD_B32",
+                vdst: Some(O::R(rq.cand_opaque, 0)),
+                vaddr: leaf_off,
+                saddr: O::R(bvh_s, 0),
+                data: None,
+                ioff: 8,
+                th: 0,
+                scope: 0,
+            });
+            self.salu("S_AND_NOT1_B32", O::Exec, vec![iter_save, eq_va]);
+            self.mi.push(MI::Branch { name: "S_CBRANCH_EXECNZ", target: l_wf });
+            self.mi.push(MI::LoopEnd);
+            self.salu("S_MOV_B32", O::Exec, vec![O::R(wf_save, 0)]);
+
             self.copy_vr(rq.cand_inst_id, O::R(rq.cur_inst_id, 0));
             self.copy_vr(rq.cand_inst_custom, O::R(rq.cur_inst_custom, 0));
             self.copy_vr(rq.cand_sbt_off, O::R(rq.cur_sbt_off, 0));
-            self.copy_vr(rq.cand_opaque, O::Imm(0));
             self.pop_bvh_stack(&rq, rq.node_ptr);
             self.salu("S_OR_B32", O::R(proceed_mask, 0), vec![O::R(proceed_mask, 0), O::Exec]);
         }
@@ -2294,8 +2418,8 @@ impl<'p, 'r> LinkState<'p, 'r> {
         if has_any_or_int && !self.pipeline.hit_groups.is_empty() {
             let f_false = self.emit(&mut if_then, Ty::BOOL, Op::Const(0));
             let ctype = self.emit(&mut if_then, Ty::I32, Op::RayQueryGet { rq, field: RayQueryField::IntersectionType, committed: Some(f_false) });
-            let one = self.emit(&mut if_then, Ty::I32, Op::Const(1));
-            let is_tri = self.emit(&mut if_then, Ty::BOOL, Op::Cmp(CmpOp::IEq, ctype, one));
+            let zero = self.emit(&mut if_then, Ty::I32, Op::Const(0));
+            let is_tri = self.emit(&mut if_then, Ty::BOOL, Op::Cmp(CmpOp::IEq, ctype, zero));
             let (cand_hit_id, cand_rec_off, cand_valid) =
                 self.compute_hit_record(&mut if_then, rq, false, sbt_offset, sbt_stride);
 

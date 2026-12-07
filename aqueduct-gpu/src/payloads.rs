@@ -804,6 +804,8 @@ pub enum WireImageViewType {
     Tex2DArray = 1,
     /// Cube map texture view (`VK_IMAGE_VIEW_TYPE_CUBE`, 6 layers).
     Cube = 2,
+    /// 3D texture view (`VK_IMAGE_VIEW_TYPE_3D`).
+    Tex3D = 3,
 }
 
 /// Client → server: create an image view over an existing image (`OP_GPU_IMAGE_VIEW_CREATE`).
@@ -813,7 +815,7 @@ pub struct ImageViewCreatePayload {
     pub view_id: ResourceId,
     /// Backing image created via `OP_GPU_IMAGE_CREATE`.
     pub image_id: ResourceId,
-    /// View dimensionality (`Tex2D`, `Tex2DArray`, or `Cube`).
+    /// View dimensionality (`Tex2D`, `Tex2DArray`, `Cube`, or `Tex3D`).
     pub view_type: WireImageViewType,
     /// Vulkan `VkFormat` numeric value for this view (`0` inherits image format).
     pub format: u32,

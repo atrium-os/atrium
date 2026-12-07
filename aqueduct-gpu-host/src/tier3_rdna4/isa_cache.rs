@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const CACHE_VERSION_TAG: &[u8] = b"atrium-rdna4-isa-w17-v2";
+const CACHE_VERSION_TAG: &[u8] = b"atrium-rdna4-isa-w18e-v1";
 const MAX_MEM_ENTRIES: usize = 256;
 const MAX_DISK_ENTRIES: usize = 256;
 const MAX_ENTRY_BYTES: usize = 1024 * 1024;
@@ -139,6 +139,7 @@ struct SerAbi {
     draw_index: bool,
     view_index: bool,
     descriptor_table: bool,
+    buffer_sizes: bool,
     vs_params: u8,
     gs_prim_export: bool,
     vertex_attributes: Vec<SerVertexAttr>,
@@ -173,6 +174,7 @@ impl From<&Abi> for SerAbi {
             draw_index: a.draw_index,
             view_index: a.view_index,
             descriptor_table: a.descriptor_table,
+            buffer_sizes: a.buffer_sizes,
             vs_params: a.vs_params,
             gs_prim_export: a.gs_prim_export,
             vertex_attributes: a
@@ -237,6 +239,7 @@ impl From<SerAbi> for Abi {
             s.gs_prim_export,
             attrs,
         )
+        .with_buffer_sizes(s.buffer_sizes)
     }
 }
 
@@ -795,6 +798,18 @@ mod tests {
         )
         .unwrap();
         assert!(lookup_dirfd(dirfd, &big_key).is_none());
+
+        // Retry with buffer_sizes enabled in Abi and verify round-trip.
+        let mut bs_bin = sample_binary();
+        bs_bin.abi = bs_bin.abi.with_buffer_sizes(true);
+        let bs_key = compute_cache_key(b"test-dirfd-buf-sizes", &[b"spirv-bs"]);
+        store_dirfd(dirfd, bs_key, &bs_bin, 99, 0b01, false);
+        if let Ok(mut g) = mem_cache().lock() {
+            g.remove(&bs_key);
+        }
+        let bs_hit = lookup_dirfd(dirfd, &bs_key).expect("dirfd buf_sizes hit");
+        assert!(bs_hit.binary.abi.buffer_sizes);
+        assert!(bs_hit.binary.abi.descriptor_table);
 
         // SAFETY: `dirfd` was opened above and is no longer used after this line.
         unsafe { libc::close(dirfd) };

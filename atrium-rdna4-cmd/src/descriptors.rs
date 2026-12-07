@@ -30,6 +30,8 @@ pub const BVH_MIN_SIZE_BYTES: u64 = 128;
 pub const SQ_RSRC_IMG_TYPE_BVH: u32 = 15;
 /// Hardware 2D image resource type tag (`SQ_RSRC_IMG_2D`) in `SQ_IMG_RSRC_WORD3[31:28]`.
 pub const SQ_RSRC_IMG_TYPE_2D: u32 = 9;
+/// Hardware 3D image resource type tag (`SQ_RSRC_IMG_3D`) in `SQ_IMG_RSRC_WORD3[31:28]`.
+pub const SQ_RSRC_IMG_TYPE_3D: u32 = 10;
 /// Hardware cubemap image resource type tag (`SQ_RSRC_IMG_CUBE`) in `SQ_IMG_RSRC_WORD3[31:28]`.
 pub const SQ_RSRC_IMG_TYPE_CUBE: u32 = 11;
 /// Hardware 2D array image resource type tag (`SQ_RSRC_IMG_2D_ARRAY`) in `SQ_IMG_RSRC_WORD3[31:28]`.
@@ -439,6 +441,8 @@ pub enum ImageViewType {
     Cube = SQ_RSRC_IMG_TYPE_CUBE,
     /// 2D multisampled image (`SQ_RSRC_IMG_2D_MSAA = 14`, single-mip, single-layer, `SW_MODE_64KB_2D`).
     Tex2DMsaa = SQ_RSRC_IMG_TYPE_2D_MSAA,
+    /// 3D image (`SQ_RSRC_IMG_3D = 10`, linear single-mip, `array_layers` carries depth slices).
+    Tex3D = SQ_RSRC_IMG_TYPE_3D,
 }
 
 /// Parameters for building an 8-dword GFX12 `SQ_IMG_RSRC` linear image descriptor.
@@ -576,6 +580,13 @@ pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static 
                 );
             }
         }
+        ImageViewType::Tex3D => {
+            if p.sw_mode != SW_MODE_LINEAR || p.mip_levels != 1 || p.base_array_layer != 0 {
+                return Err(
+                    "Tex3D views require SW_MODE_LINEAR, mip_levels == 1, and base_array_layer == 0",
+                );
+            }
+        }
     }
     if p.format.is_bc() {
         if p.usage != ImageUsage::Sampled {
@@ -620,10 +631,10 @@ pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static 
             if p.pitch_bytes < min_pitch || p.pitch_bytes % (IMAGE_ALIGN_BYTES as u32) != 0 {
                 return Err("image pitch_bytes must be >= min_row and 256-byte aligned");
             }
-            if matches!(p.view_type, ImageViewType::Tex2DArray | ImageViewType::Cube)
+            if matches!(p.view_type, ImageViewType::Tex2DArray | ImageViewType::Cube | ImageViewType::Tex3D)
                 && p.pitch_bytes != aligned_min_pitch
             {
-                return Err("Tex2DArray and Cube views require implicit 256B-aligned linear pitch");
+                return Err("Tex2DArray, Cube, and Tex3D views require implicit 256B-aligned linear pitch");
             }
             p.pitch_bytes
         };
@@ -716,7 +727,7 @@ pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static 
             }
         }
         ImageViewType::Tex2DMsaa => 0,
-        ImageViewType::Tex2DArray | ImageViewType::Cube => {
+        ImageViewType::Tex2DArray | ImageViewType::Cube | ImageViewType::Tex3D => {
             ((p.array_layers - 1) & 0x3fff) | ((p.base_array_layer & 0x3fff) << 16)
         }
     };
@@ -1590,6 +1601,29 @@ mod tests {
         assert_eq!(cube[3] >> 28, SQ_RSRC_IMG_TYPE_CUBE);
         assert_eq!(cube[4] & 0x3fff, 11);
         assert_eq!((cube[4] >> 16) & 0x3fff, 6);
+
+        // 3D linear storage view (TYPE = 10, depth slices passed via array_layers)
+        let d3 = build_image_descriptor(&ImageDescParams {
+            va: 0x40_0000,
+            width: 32,
+            height: 16,
+            format: ImageFormat::R32Uint,
+            pitch_bytes: 0,
+            usage: ImageUsage::Storage,
+            view_type: ImageViewType::Tex3D,
+            base_level: 0,
+            last_level: 0,
+            mip_levels: 1,
+            array_layers: 2,
+            base_array_layer: 0,
+            byte_size: None,
+            sw_mode: SW_MODE_LINEAR,
+            samples: 1,
+        })
+        .unwrap();
+        assert_eq!(d3[3] >> 28, SQ_RSRC_IMG_TYPE_3D);
+        assert_eq!(d3[4] & 0x3fff, 1); // DEPTH - 1 = 1
+        assert_eq!((d3[4] >> 16) & 0x3fff, 0);
 
         // Negative bounds checks
         let base_2d = ImageDescParams {

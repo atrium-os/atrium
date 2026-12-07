@@ -1326,3 +1326,175 @@ fn procedural_hit_attribute_16_bytes_and_optional_closest_hit_with_nested_ray_qu
     let text = listing(&bin.code);
     assert!(!text.contains('<'), "decode error:\n{text}");
 }
+
+#[test]
+fn ray_query_get_integer_committed_coercion_links_rt_uber_kernel() {
+    use rspirv::binary::Assemble;
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, ExecutionModel, FunctionControl,
+        MemoryModel, SelectionControl, StorageClass,
+    };
+
+    // Exact glslang pattern from CTS ray_query.acceleration_structures.*:
+    // OpRayQueryGetIntersectionTypeKHR passes an integer constant %int 0 (false) as committed.
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 4);
+    b.extension("SPV_KHR_ray_query");
+    b.extension("SPV_KHR_ray_tracing");
+    b.capability(Capability::RayQueryKHR);
+    b.capability(Capability::RayTracingKHR);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let f32_t = b.type_float(32, None);
+    let fvec3 = b.type_vector(f32_t, 3);
+    let u32_t = b.type_int(32, 0);
+    let i32_t = b.type_int(32, 1);
+    let bool_t = b.type_bool();
+    let uvec4 = b.type_vector(u32_t, 4);
+    let rq_t = b.type_ray_query_khr();
+    let as_t = b.type_acceleration_structure_khr();
+    let fn_t = b.type_function(void, []);
+
+    let ptr_rq = b.type_pointer(None, StorageClass::Private, rq_t);
+    let rq_var = b.variable(ptr_rq, None, StorageClass::Private, None);
+    let ptr_as = b.type_pointer(None, StorageClass::UniformConstant, as_t);
+    let as_var = b.variable(ptr_as, None, StorageClass::UniformConstant, None);
+    b.decorate(as_var, Decoration::DescriptorSet, [rspirv::dr::Operand::LiteralBit32(0)]);
+    b.decorate(as_var, Decoration::Binding, [rspirv::dr::Operand::LiteralBit32(2)]);
+
+    let ptr_in_fvec3 = b.type_pointer(None, StorageClass::Input, fvec3);
+    let w_origin = b.variable(ptr_in_fvec3, None, StorageClass::Input, None);
+    b.decorate(w_origin, Decoration::BuiltIn, [rspirv::dr::Operand::BuiltIn(BuiltIn::WorldRayOriginKHR)]);
+
+    let ptr_payload = b.type_pointer(None, StorageClass::IncomingRayPayloadKHR, uvec4);
+    let ptr_payload_u32 = b.type_pointer(None, StorageClass::IncomingRayPayloadKHR, u32_t);
+    let payload = b.variable(ptr_payload, None, StorageClass::IncomingRayPayloadKHR, None);
+
+    let c0_u = b.constant_bit32(u32_t, 0);
+    let c1_u = b.constant_bit32(u32_t, 1);
+    let cff_u = b.constant_bit32(u32_t, 255);
+    let c0_i = b.constant_bit32(i32_t, 0);
+    let cf0 = b.constant_bit32(f32_t, 0.0f32.to_bits());
+    let cf1 = b.constant_bit32(f32_t, 1.0f32.to_bits());
+    let cfn1 = b.constant_bit32(f32_t, (-1.0f32).to_bits());
+    let dir = b.constant_composite(fvec3, [cf0, cf0, cfn1]);
+
+    let ah = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let as_val = b.load(as_t, None, as_var, None, []).unwrap();
+    let orig = b.load(fvec3, None, w_origin, None, []).unwrap();
+    b.ray_query_initialize_khr(rq_var, as_val, c0_u, cff_u, orig, cf0, dir, cf1).unwrap();
+    let proceeded = b.ray_query_proceed_khr(bool_t, None, rq_var).unwrap();
+    let then_b = b.id();
+    let merge_b = b.id();
+    b.selection_merge(merge_b, SelectionControl::NONE).unwrap();
+    b.branch_conditional(proceeded, then_b, merge_b, []).unwrap();
+    b.begin_block(Some(then_b)).unwrap();
+    let itype = b.ray_query_get_intersection_type_khr(u32_t, None, rq_var, c0_i).unwrap();
+    let is_aabb = b.i_equal(bool_t, None, itype, c1_u).unwrap();
+    let hit_b = b.id();
+    let inner_m = b.id();
+    b.selection_merge(inner_m, SelectionControl::NONE).unwrap();
+    b.branch_conditional(is_aabb, hit_b, inner_m, []).unwrap();
+    b.begin_block(Some(hit_b)).unwrap();
+    let px = b.access_chain(ptr_payload_u32, None, payload, [c0_u]).unwrap();
+    b.store(px, c1_u, None, []).unwrap();
+    b.branch(inner_m).unwrap();
+    b.begin_block(Some(inner_m)).unwrap();
+    b.branch(merge_b).unwrap();
+    b.begin_block(Some(merge_b)).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::AnyHitKHR, ah, "main", [w_origin, rq_var, as_var, payload]);
+
+    let ah_spv: Vec<u8> = b.module().assemble().iter().flat_map(|w| w.to_le_bytes()).collect();
+    let opts = atrium_spv_frontend::Options { native_subgroups: true, ..Default::default() };
+    let ah_ir = atrium_spv_frontend::translate_with_options(&ah_spv, &opts).unwrap();
+    let mut ah_gir = atrium_gir::build::build(&ah_ir, 0).unwrap();
+    atrium_gir::verify::verify(&ah_gir).expect("AnyHit GIR with integer committed must verify");
+    passes::optimize(&mut ah_gir);
+
+    let mk_simple = |name: &str, stage: Stage| -> Function {
+        let mut f = Function {
+            name: name.into(),
+            stage,
+            inputs: vec![],
+            outputs: vec![],
+            local_size: [1, 1, 1],
+            types: vec![],
+            privates: vec![],
+            workgroup_bytes: 0,
+            buffers: vec![],
+            push_bytes: 0,
+            descriptor_arrays: vec![],
+            body: vec![Node::Inst(atrium_gir::Inst { result: None, op: Op::Return })],
+        };
+        if stage == Stage::RayGeneration {
+            f.buffers = vec![(0, 1)];
+            f.privates = vec![16];
+        }
+        f
+    };
+    let mut rg = mk_simple("rg", Stage::RayGeneration);
+    rg.buffers = vec![(0, 0), (0, 1)];
+    rg.privates = vec![16];
+    let c0 = rg.new_value(Ty::I32);
+    let c1 = rg.new_value(Ty::I32);
+    let c_ff = rg.new_value(Ty::I32);
+    let c_f0 = rg.new_value(Ty::F32);
+    let c_fn1 = rg.new_value(Ty::F32);
+    let c_tmax = rg.new_value(Ty::F32);
+    let c_orig = rg.new_value(Ty::V(atrium_gir::Scalar::F32, 3));
+    let c_dir = rg.new_value(Ty::V(atrium_gir::Scalar::F32, 3));
+    let pv = rg.new_value(Ty::V(atrium_gir::Scalar::I32, 4));
+    let px = rg.new_value(Ty::I32);
+    rg.body = vec![
+        Node::Inst(atrium_gir::Inst { result: Some(c0), op: Op::Const(0) }),
+        Node::Inst(atrium_gir::Inst { result: Some(c1), op: Op::Const(1) }),
+        Node::Inst(atrium_gir::Inst { result: Some(c_ff), op: Op::Const(0xff) }),
+        Node::Inst(atrium_gir::Inst { result: Some(c_f0), op: Op::Const(0.0f32.to_bits()) }),
+        Node::Inst(atrium_gir::Inst { result: Some(c_fn1), op: Op::Const((-1.0f32).to_bits()) }),
+        Node::Inst(atrium_gir::Inst { result: Some(c_tmax), op: Op::Const(1.0f32.to_bits()) }),
+        Node::Inst(atrium_gir::Inst { result: Some(c_orig), op: Op::Construct(vec![c_f0, c_f0, c_f0]) }),
+        Node::Inst(atrium_gir::Inst { result: Some(c_dir), op: Op::Construct(vec![c_f0, c_f0, c_fn1]) }),
+        Node::Inst(atrium_gir::Inst {
+            result: None,
+            op: Op::TraceRay {
+                accel: (0, 0),
+                ray_flags: c0,
+                cull_mask: c_ff,
+                sbt_offset: c0,
+                sbt_stride: c1,
+                miss_index: c0,
+                origin: c_orig,
+                t_min: c_f0,
+                direction: c_dir,
+                t_max: c_tmax,
+                payload: 0,
+            },
+        }),
+        Node::Inst(atrium_gir::Inst { result: Some(pv), op: Op::Load(Space::RayPayload(0), c0) }),
+        Node::Inst(atrium_gir::Inst { result: Some(px), op: Op::Extract(pv, 0) }),
+        Node::Inst(atrium_gir::Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 1 }, c0, px) }),
+        Node::Inst(atrium_gir::Inst { result: None, op: Op::Return }),
+    ];
+    let ms = mk_simple("ms", Stage::Miss);
+    let bin = compile_rt_uber_kernel(
+        &RtPipelineDesc {
+            raygen: &rg,
+            miss: &[&ms],
+            hit_groups: &[RtHitGroup { closest_hit: None, any_hit: Some(&ah_gir), intersection: None }],
+            callables: &[],
+            sbt: RtSbtConfig::default(),
+        },
+        &Options::default(),
+    )
+    .expect("nested ray query with integer committed in AnyHit must link and compile");
+    let text = listing(&bin.code);
+    assert!(!text.contains('<'), "decode error:\n{text}");
+    assert!(
+        text.contains("V_CMP_EQ_U32") && text.contains("V_CNDMASK_B32") && text.contains("GLOBAL_LOAD_B32"),
+        "expected candidate IntersectionType equality check, CNDMASK mapping, and procedural leaf load:\n{text}"
+    );
+}

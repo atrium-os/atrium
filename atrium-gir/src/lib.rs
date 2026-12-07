@@ -1061,6 +1061,17 @@ pub enum Op {
         /// Optional mip level (`i32`).
         lod: Option<ValueId>,
     },
+    /// Element count of a trailing runtime-sized array in a storage buffer (`OpArrayLength`).
+    ArrayLength {
+        /// Descriptor set.
+        set: u32,
+        /// Binding index.
+        binding: u32,
+        /// Byte offset of the runtime-array member from the start of the bound buffer range.
+        member_offset: u32,
+        /// Stride of each array element in bytes (`> 0`).
+        array_stride: u32,
+    },
 }
 
 impl Op {
@@ -1092,7 +1103,8 @@ impl Op {
             | Op::RayQueryTerminate(_)
             | Op::RayQueryConfirmIntersection(_)
             | Op::IgnoreIntersection
-            | Op::TerminateRay => vec![],
+            | Op::TerminateRay
+            | Op::ArrayLength { .. } => vec![],
             Op::ImageQuerySize { lod, .. } => lod.iter().copied().collect(),
             Op::RayQueryGet { committed, .. } => committed.iter().copied().collect(),
             Op::Un(_, a)
@@ -1187,7 +1199,8 @@ impl Op {
             | Op::RayQueryTerminate(_)
             | Op::RayQueryConfirmIntersection(_)
             | Op::IgnoreIntersection
-            | Op::TerminateRay => vec![],
+            | Op::TerminateRay
+            | Op::ArrayLength { .. } => vec![],
             Op::ImageQuerySize { lod, .. } => lod.iter_mut().collect(),
             Op::RayQueryGet { committed, .. } => committed.iter_mut().collect(),
             Op::Un(_, a)
@@ -1271,7 +1284,8 @@ impl Op {
     pub fn is_pure(&self) -> bool {
         matches!(self, Op::Const(_) | Op::ConstI64(_) | Op::Un(..) | Op::Bin(..) | Op::IntDot { .. }
             | Op::Fma(..) | Op::Cmp(..) | Op::Select(..)
-            | Op::Conv(..) | Op::Bitcast(_) | Op::Construct(_) | Op::Extract(..) | Op::Builtin(_) | Op::ImageQuerySize { .. })
+            | Op::Conv(..) | Op::Bitcast(_) | Op::Construct(_) | Op::Extract(..) | Op::Builtin(_) | Op::ImageQuerySize { .. }
+            | Op::ArrayLength { .. })
     }
 }
 
@@ -1568,6 +1582,9 @@ impl Function {
                         }
                         Op::ImageQuerySizeIndexed { set, binding, array_index, non_uniform, lod } => {
                             format!("image_query_size_idx ({set}, {binding})[{array_index} nu={non_uniform}] lod={lod:?}")
+                        }
+                        Op::ArrayLength { set, binding, member_offset, array_stride } => {
+                            format!("array_length ({set}, {binding}) + {member_offset} / {array_stride}")
                         }
                     };
                     out.push_str(&body);

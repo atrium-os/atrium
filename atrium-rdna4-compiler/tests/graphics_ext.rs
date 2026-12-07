@@ -830,3 +830,160 @@ fn subgroup_ballot_bit_extract_vector_bitcount_and_spec_lds_compile() {
     let text = listing(&bin.code);
     assert!(!text.contains('<'), "decode error:\n{text}");
 }
+
+#[test]
+fn modf_frexp_interp_oracle_and_array_length_compile() {
+    use rspirv::binary::Assemble;
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, ExecutionModel, FunctionControl,
+        MemoryModel, StorageClass,
+    };
+
+    // 1. ModfStruct (#36) & FrexpStruct (#52) numerical oracle + RDNA4 compile
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 3);
+    let glsl = b.ext_inst_import("GLSL.std.450");
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let f32_t = b.type_float(32, None);
+    let i32_t = b.type_int(32, 1);
+    let u32_t = b.type_int(32, 0);
+    let uvec3 = b.type_vector(u32_t, 3);
+    let modf_s_ty = b.type_struct([f32_t, f32_t]);
+    let frexp_s_ty = b.type_struct([f32_t, i32_t]);
+
+    let rt_u32 = b.type_runtime_array(u32_t);
+    b.decorate(rt_u32, Decoration::ArrayStride, [rspirv::dr::Operand::LiteralBit32(4)]);
+    let buf_struct = b.type_struct([rt_u32]);
+    b.decorate(buf_struct, Decoration::BufferBlock, []);
+    b.member_decorate(buf_struct, 0, Decoration::Offset, [rspirv::dr::Operand::LiteralBit32(0)]);
+    let p_buf = b.type_pointer(None, StorageClass::Uniform, buf_struct);
+    let p_u32 = b.type_pointer(None, StorageClass::Uniform, u32_t);
+    let p_f32 = b.type_pointer(None, StorageClass::Uniform, f32_t);
+    let ssbo_in = b.variable(p_buf, None, StorageClass::Uniform, None);
+    b.decorate(ssbo_in, Decoration::DescriptorSet, [rspirv::dr::Operand::LiteralBit32(0)]);
+    b.decorate(ssbo_in, Decoration::Binding, [rspirv::dr::Operand::LiteralBit32(0)]);
+    let ssbo_out = b.variable(p_buf, None, StorageClass::Uniform, None);
+    b.decorate(ssbo_out, Decoration::DescriptorSet, [rspirv::dr::Operand::LiteralBit32(0)]);
+    b.decorate(ssbo_out, Decoration::Binding, [rspirv::dr::Operand::LiteralBit32(1)]);
+
+    let p_in_uvec3 = b.type_pointer(None, StorageClass::Input, uvec3);
+    let gid = b.variable(p_in_uvec3, None, StorageClass::Input, None);
+    b.decorate(gid, Decoration::BuiltIn, [rspirv::dr::Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+
+    let c0 = b.constant_bit32(i32_t, 0);
+    let c4_u = b.constant_bit32(u32_t, 4);
+    let c1_u = b.constant_bit32(u32_t, 1);
+    let c2_u = b.constant_bit32(u32_t, 2);
+    let c3_u = b.constant_bit32(u32_t, 3);
+    let c0_u = b.constant_bit32(u32_t, 0);
+    let c40_u = b.constant_bit32(u32_t, 40);
+    let fn_t = b.type_function(void, []);
+    let main = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let gid_v = b.load(uvec3, None, gid, None, []).unwrap();
+    let idx = b.composite_extract(u32_t, None, gid_v, [0]).unwrap();
+    let px = b.access_chain(p_f32, None, ssbo_in, [c0, idx]).unwrap();
+    let x = b.load(f32_t, None, px, None, []).unwrap();
+    let ms = b.ext_inst(modf_s_ty, None, glsl, 36, [rspirv::dr::Operand::IdRef(x)]).unwrap();
+    let mf = b.composite_extract(f32_t, None, ms, [0]).unwrap();
+    let mw = b.composite_extract(f32_t, None, ms, [1]).unwrap();
+    let fs = b.ext_inst(frexp_s_ty, None, glsl, 52, [rspirv::dr::Operand::IdRef(x)]).unwrap();
+    let f_sig = b.composite_extract(f32_t, None, fs, [0]).unwrap();
+    let f_exp = b.composite_extract(i32_t, None, fs, [1]).unwrap();
+    let arr_len = b.array_length(u32_t, None, ssbo_in, 0).unwrap();
+
+    let base = b.i_mul(u32_t, None, idx, c4_u).unwrap();
+    let i0 = b.i_add(u32_t, None, base, c0_u).unwrap();
+    let i1 = b.i_add(u32_t, None, base, c1_u).unwrap();
+    let i2 = b.i_add(u32_t, None, base, c2_u).unwrap();
+    let i3 = b.i_add(u32_t, None, base, c3_u).unwrap();
+    let p0 = b.access_chain(p_f32, None, ssbo_out, [c0, i0]).unwrap();
+    let p1 = b.access_chain(p_f32, None, ssbo_out, [c0, i1]).unwrap();
+    let p2 = b.access_chain(p_f32, None, ssbo_out, [c0, i2]).unwrap();
+    b.store(p0, mf, None, []).unwrap();
+    b.store(p1, mw, None, []).unwrap();
+    b.store(p2, f_sig, None, []).unwrap();
+    let uexp = b.bitcast(u32_t, None, f_exp).unwrap();
+    let p3 = b.access_chain(p_u32, None, ssbo_out, [c0, i3]).unwrap();
+    b.store(p3, uexp, None, []).unwrap();
+    let p_len = b.access_chain(p_u32, None, ssbo_out, [c0, c40_u]).unwrap();
+    b.store(p_len, arr_len, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute, main, "main", [gid]);
+
+    let bytes: Vec<u8> = b.module().assemble().iter().flat_map(|w| w.to_le_bytes()).collect();
+    let opts = atrium_spv_frontend::Options { native_subgroups: true, ..Default::default() };
+    let ir = atrium_spv_frontend::translate_with_options(&bytes, &opts).unwrap();
+    let mut gir = atrium_gir::build::build(&ir, 0).unwrap();
+    atrium_gir::verify::verify(&gir).expect("GIR verification must accept Modf/Frexp/ArrayLength");
+    passes::optimize(&mut gir);
+    let bin = compile(&gir).unwrap();
+    assert!(bin.abi.buffer_sizes);
+    assert!(bin.abi.descriptor_table);
+    let text = listing(&bin.code);
+    assert!(!text.contains('<'), "decode error:\n{text}");
+    assert!(text.contains("S_LOAD_B32") && text.contains("S_LSHR_B32"), "expected arrayLength S_LOAD_B32 + shift:\n{text}");
+
+    // Test exact IEEE bit patterns on GIR interpreter across normals, subnormals, +/-0, +/-Inf, NaN
+    let inputs: [u32; 10] = [
+        (-3.75f32).to_bits(),
+        3.5f32.to_bits(),
+        0.0f32.to_bits(),
+        (-0.0f32).to_bits(),
+        (-5.0f32).to_bits(),
+        1u32,               // +2^-149 subnormal
+        0x8040_0000u32,     // -2^-127 subnormal
+        f32::INFINITY.to_bits(),
+        f32::NEG_INFINITY.to_bits(),
+        0x7fc0_1234u32,     // quiet NaN
+    ];
+    let mut in_buf = Vec::new();
+    for u in &inputs {
+        in_buf.extend_from_slice(&u.to_le_bytes());
+    }
+    let mut res = atrium_gir::interp::Resources::default();
+    res.buffers.insert((0, 0), in_buf);
+    res.buffers.insert((0, 1), vec![0u8; 41 * 4]);
+    gir.local_size = [inputs.len() as u32, 1, 1];
+    atrium_gir::interp::run_with_resources(&gir, [1, 1, 1], &mut res).unwrap();
+
+    let out = &res.buffers[&(0, 1)];
+    let rd = |idx: usize| u32::from_le_bytes(out[idx * 4..(idx + 1) * 4].try_into().unwrap());
+    let rdi = |idx: usize| i32::from_le_bytes(out[idx * 4..(idx + 1) * 4].try_into().unwrap());
+    assert_eq!(rd(40), inputs.len() as u32);
+    // -3.75 -> modf (-0.75, -3.0), frexp (-0.9375, 2)
+    assert_eq!(rd(0), (-0.75f32).to_bits());
+    assert_eq!(rd(1), (-3.0f32).to_bits());
+    assert_eq!(rd(2), (-0.9375f32).to_bits());
+    assert_eq!(rdi(3), 2);
+    // -0.0 -> modf (-0.0, -0.0), frexp (-0.0, 0)
+    assert_eq!(rd(3 * 4), (-0.0f32).to_bits());
+    assert_eq!(rd(3 * 4 + 1), (-0.0f32).to_bits());
+    assert_eq!(rd(3 * 4 + 2), (-0.0f32).to_bits());
+    assert_eq!(rdi(3 * 4 + 3), 0);
+    // -5.0 -> modf (-0.0, -5.0)
+    assert_eq!(rd(4 * 4), (-0.0f32).to_bits());
+    assert_eq!(rd(4 * 4 + 1), (-5.0f32).to_bits());
+    // +2^-149 -> modf (2^-149, +0.0), frexp (+0.5, -148)
+    assert_eq!(rd(5 * 4), 1u32);
+    assert_eq!(rd(5 * 4 + 1), 0.0f32.to_bits());
+    assert_eq!(rd(5 * 4 + 2), 0.5f32.to_bits());
+    assert_eq!(rdi(5 * 4 + 3), -148);
+    // -2^-127 -> modf (-2^-127, -0.0), frexp (-0.5, -126)
+    assert_eq!(rd(6 * 4), 0x8040_0000u32);
+    assert_eq!(rd(6 * 4 + 1), (-0.0f32).to_bits());
+    assert_eq!(rd(6 * 4 + 2), (-0.5f32).to_bits());
+    assert_eq!(rdi(6 * 4 + 3), -126);
+    // -Inf -> modf (-0.0, -Inf), frexp (-Inf, 0)
+    assert_eq!(rd(8 * 4), (-0.0f32).to_bits());
+    assert_eq!(rd(8 * 4 + 1), f32::NEG_INFINITY.to_bits());
+    assert_eq!(rd(8 * 4 + 2), f32::NEG_INFINITY.to_bits());
+    // NaN -> NaN
+    assert!(f32::from_bits(rd(9 * 4)).is_nan());
+    assert!(f32::from_bits(rd(9 * 4 + 1)).is_nan());
+    assert!(f32::from_bits(rd(9 * 4 + 2)).is_nan());
+}

@@ -989,8 +989,8 @@ mod hw {
     };
     use atrium_rdna4_cmd::{
         descriptors::{
-            ImageFormat as CmdImageFormat, ImageUsage, ImageViewType, SW_MODE_64KB_2D,
-            SW_MODE_LINEAR,
+            ImageFormat as CmdImageFormat, ImageUsage, ImageViewType, MAX_ARRAY_LAYERS,
+            SW_MODE_64KB_2D, SW_MODE_LINEAR,
         },
         dispatch_indirect, emit_dispatch_at, emit_dispatch_direct_only,
         graphics::{
@@ -1163,6 +1163,7 @@ mod hw {
         va_offset: u64,
         width: u32,
         height: u32,
+        depth: u32,
         samples: u8,
         mip_levels: u32,
         array_layers: u32,
@@ -1260,6 +1261,7 @@ mod hw {
         va: u64,
         last_built: Option<(u32, [f32; 3], [f32; 3])>,
         last_size_bytes: Option<u64>,
+        last_built_is_tlas: bool,
     }
 
     type RtVariantKey = (u32, Option<u32>, u32, u32, u32, u32, u32, u32);
@@ -1312,6 +1314,7 @@ mod hw {
         desc_bo: Option<(Option<MappedBo>, Bo<'static>)>,
         desc_slab_bo: Option<(Option<MappedBo>, Bo<'static>)>,
         vb_table_bo: Option<(Option<MappedBo>, Bo<'static>)>,
+        sbt_coalesce_bo: Option<(Option<MappedBo>, Bo<'static>, u64)>,
         upload_bo: Option<(Option<MappedBo>, Bo<'static>)>,
         cmd_bo: Option<(Option<MappedBo>, Bo<'static>, u64)>,
         exec_slab: Option<ExecSlab>,
@@ -1345,6 +1348,7 @@ mod hw {
             self.desc_bo = None;
             self.desc_slab_bo = None;
             self.vb_table_bo = None;
+            self.sbt_coalesce_bo = None;
             self.upload_bo = None;
             self.cmd_bo = None;
             self.exec_slab = None;
@@ -1836,6 +1840,41 @@ mod hw {
             Ok(base_va + off as u64)
         }
 
+        fn write_coalesced_sbt(&mut self, bytes: &[u8]) -> Result<u64, String> {
+            const MAX_COALESCED_SBT_BYTES: usize = 1024 * 1024;
+            if bytes.is_empty() || bytes.len() > MAX_COALESCED_SBT_BYTES {
+                return Err("coalesced SBT buffer size out of bounds".into());
+            }
+            let need = align_up(bytes.len() as u64, PAGE_SIZE)
+                .ok_or("coalesced SBT align overflow")?;
+            let need_realloc = self
+                .sbt_coalesce_bo
+                .as_ref()
+                .is_none_or(|(_, _, cap)| *cap < need);
+            if need_realloc {
+                self.sbt_coalesce_bo = None;
+                let bo = self
+                    .vm
+                    .alloc_readonly(need, BO_VRAM | BO_CPU_ACCESS)
+                    .map_err(|e| format!("sbt_coalesce_bo alloc failed: {e}"))?;
+                let mapped = bo.mmap(true).ok();
+                // SAFETY: cleared in `DirectState::drop` before `vm`/`gpu`.
+                let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
+                self.sbt_coalesce_bo = Some((mapped, bo_static, need));
+            }
+            let (mapped, bo, _) = self
+                .sbt_coalesce_bo
+                .as_mut()
+                .expect("sbt_coalesce_bo initialized");
+            if let Some(m) = mapped.as_mut() {
+                checked_mapped_write(m.as_mut_slice(), 0, bytes, "sbt_coalesce_bo")?;
+            } else {
+                bo.write(0, bytes)
+                    .map_err(|e| format!("sbt_coalesce_bo write failed: {e}"))?;
+            }
+            Ok(bo.gpu_va())
+        }
+
         fn ensure_rings_bo(&mut self) -> Result<u64, String> {
             if let Some((_, va)) = self.rings_bo {
                 return Ok(va);
@@ -2076,8 +2115,12 @@ mod hw {
                 .targets
                 .get_mut(&id)
                 .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
-            let (sub_off, dst_pitch_u32, mip_w, mip_h) =
-                image_subresource_offset(&t.layout, mip_level, array_layer, t.array_layers)?;
+            let (sub_off, dst_pitch_u32, mip_w, mip_h) = image_subresource_offset(
+                &t.layout,
+                mip_level,
+                array_layer,
+                t.depth.max(t.array_layers),
+            )?;
             let base_off = t
                 .va_offset
                 .checked_add(sub_off)
@@ -2206,8 +2249,12 @@ mod hw {
                 .targets
                 .get(&id)
                 .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
-            let (sub_off, src_pitch_u32, mip_w, mip_h) =
-                image_subresource_offset(&t.layout, mip_level, array_layer, t.array_layers)?;
+            let (sub_off, src_pitch_u32, mip_w, mip_h) = image_subresource_offset(
+                &t.layout,
+                mip_level,
+                array_layer,
+                t.depth.max(t.array_layers),
+            )?;
             let base_off = t
                 .va_offset
                 .checked_add(sub_off)
@@ -2328,8 +2375,12 @@ mod hw {
                 .targets
                 .get_mut(&id)
                 .ok_or_else(|| format!("unknown native target {}", id.raw()))?;
-            let (sub_off, pitch_u32, mw, mh) =
-                image_subresource_offset(&t.layout, mip_level, array_layer, t.array_layers)?;
+            let (sub_off, pitch_u32, mw, mh) = image_subresource_offset(
+                &t.layout,
+                mip_level,
+                array_layer,
+                t.depth.max(t.array_layers),
+            )?;
             if x.checked_add(w).is_none_or(|e| e > mw)
                 || y.checked_add(h).is_none_or(|e| e > mh)
             {
@@ -2804,8 +2855,12 @@ mod hw {
                     id.raw()
                 ));
             }
-            let (sub_off, dst_pitch_u32, mip_w, mip_h) =
-                image_subresource_offset(&t.layout, mip_level, array_layer, t.array_layers)?;
+            let (sub_off, dst_pitch_u32, mip_w, mip_h) = image_subresource_offset(
+                &t.layout,
+                mip_level,
+                array_layer,
+                t.depth.max(t.array_layers),
+            )?;
             let bpp = t.kind.bytes_per_pixel() as usize;
             if pixel.len() != bpp {
                 return Err("clear pixel byte size mismatch".into());
@@ -2915,6 +2970,9 @@ mod hw {
                         samples: 4,
                     });
                 }
+                if t.depth > 1 && view.view_type != WireImageViewType::Tex3D {
+                    return Err(format!("3D image view {id} must use Tex3D"));
+                }
                 let allow_storage = matches!(
                     kind,
                     DirectImageKind::Color { .. } | DirectImageKind::StorageOnly { .. }
@@ -2926,6 +2984,7 @@ mod hw {
                         view.view_type,
                         view.base_array_layer,
                         view.layer_count,
+                        t.depth,
                     )?;
                 let sw_mode = if t.tiled_64kb {
                     SW_MODE_64KB_2D
@@ -2980,10 +3039,12 @@ mod hw {
                 t.kind,
                 DirectImageKind::Color { .. } | DirectImageKind::StorageOnly { .. }
             );
-            let view_type = if t.array_layers > 1 {
-                ImageViewType::Tex2DArray
+            let (view_type, effective_layers) = if t.depth > 1 {
+                (ImageViewType::Tex3D, t.depth)
+            } else if t.array_layers > 1 {
+                (ImageViewType::Tex2DArray, t.array_layers)
             } else {
-                ImageViewType::Tex2D
+                (ImageViewType::Tex2D, t.array_layers)
             };
             let sw_mode = if t.tiled_64kb {
                 SW_MODE_64KB_2D
@@ -3000,7 +3061,7 @@ mod hw {
                 base_level: 0,
                 last_level: t.mip_levels.saturating_sub(1),
                 mip_levels: t.mip_levels,
-                array_layers: t.array_layers,
+                array_layers: effective_layers,
                 base_array_layer: 0,
                 byte_size: Some(t.logical_bytes),
                 allow_storage,
@@ -3030,7 +3091,11 @@ mod hw {
         fn blas_lookup_by_va(&self, va: u64, exclude_as_id: ResourceId) -> Option<BlasLookupInfo> {
             self.accel_structs.iter().find_map(|(&id, a)| {
                 if id != exclude_as_id
-                    && a.kind == AccelerationStructureKind::BottomLevel
+                    && matches!(
+                        a.kind,
+                        AccelerationStructureKind::BottomLevel | AccelerationStructureKind::Generic
+                    )
+                    && !a.last_built_is_tlas
                     && a.va == va
                 {
                     let (root_node_ptr, aabb_min, aabb_max) = a.last_built?;
@@ -3498,6 +3563,7 @@ mod hw {
                 desc_bo: None,
                 desc_slab_bo: None,
                 vb_table_bo: None,
+                sbt_coalesce_bo: None,
                 upload_bo: None,
                 cmd_bo: None,
                 exec_slab: None,
@@ -4675,7 +4741,7 @@ mod hw {
                                 range: dw.range,
                             };
                             bound_desc.apply_write(dw.set, &wire, |bid, off| {
-                                st.resolve_buffer_va(bid, off).map(|(va, _)| va)
+                                st.resolve_buffer_va(bid, off)
                             })?;
                         }
                         desc_dirty = true;
@@ -5922,12 +5988,19 @@ mod hw {
                         let cmd =
                             ClearColorImageCmd::from_bytes(body).map_err(|e| e.to_string())?;
                         let iid = ResourceId(cmd.image_id);
-                        let (kind, samples, tiled_64kb, width, height, mip_levels, array_layers, base_va, logical_bytes, layout) = {
+                        let (kind, samples, tiled_64kb, width, height, mip_levels, depth, array_layers, base_va, logical_bytes, layout) = {
                             let t = st
                                 .targets
                                 .get(&iid)
                                 .ok_or_else(|| format!("ClearColorImage: unknown image {}", cmd.image_id))?;
-                            if !matches!(t.kind, DirectImageKind::Color { .. }) {
+                            if !matches!(
+                                t.kind,
+                                DirectImageKind::Color { .. }
+                                    | DirectImageKind::StorageOnly {
+                                        desc_format: CmdImageFormat::R32Uint,
+                                        ..
+                                    }
+                            ) {
                                 return Err(format!(
                                     "ClearColorImage: image {} does not have a color format",
                                     cmd.image_id
@@ -5940,16 +6013,18 @@ mod hw {
                                 t.width,
                                 t.height,
                                 t.mip_levels,
-                                t.array_layers,
+                                t.depth,
+                                t.depth.max(t.array_layers),
                                 t.gpu_va(),
                                 t.logical_bytes,
                                 t.layout.clone(),
                             )
                         };
+                        let is_3d = depth > 1;
                         let resolved = resolve_subresource_ranges(
                             &cmd.ranges,
                             mip_levels,
-                            array_layers,
+                            if is_3d { 1 } else { array_layers },
                             1,
                             1,
                             "ClearColorImage",
@@ -5982,8 +6057,13 @@ mod hw {
                                 }
                             } else {
                                 for r in &resolved {
+                                    let (layer_start, layer_end) = if is_3d {
+                                        (0, depth)
+                                    } else {
+                                        (r.base_layer, r.layer_end)
+                                    };
                                     for mip in r.base_mip..r.mip_end {
-                                        for layer in r.base_layer..r.layer_end {
+                                        for layer in layer_start..layer_end {
                                             let (sub_off, mip_pitch, _, mip_h) =
                                                 image_subresource_offset(
                                                     &layout,
@@ -6029,8 +6109,13 @@ mod hw {
                                 st.fill_target_rect_bytes(iid, 0, 0, width, height, &pix)?;
                             } else {
                                 for r in &resolved {
+                                    let (layer_start, layer_end) = if is_3d {
+                                        (0, depth)
+                                    } else {
+                                        (r.base_layer, r.layer_end)
+                                    };
                                     for mip in r.base_mip..r.mip_end {
-                                        for layer in r.base_layer..r.layer_end {
+                                        for layer in layer_start..layer_end {
                                             st.fill_target_subresource_bytes(iid, mip, layer, &pix)?;
                                         }
                                     }
@@ -6083,7 +6168,7 @@ mod hw {
                                 db_format,
                                 has_stencil,
                                 t.mip_levels,
-                                t.array_layers,
+                                t.depth.max(t.array_layers),
                                 t.gpu_va(),
                                 t.layout.one_layer_bytes,
                                 t.stencil_gpu_va(),
@@ -6220,7 +6305,7 @@ mod hw {
                         let (buf_id, img_id, regions) =
                             parse_buf_img_copy_regions(body, "CopyBufToImg")?;
                         let img = ResourceId(img_id);
-                        let (blk_w, blk_h, blk_bytes, mip_levels, array_layers, has_stencil, layout) = {
+                        let (blk_w, blk_h, blk_bytes, mip_levels, array_layers, depth, has_stencil, layout) = {
                             let t = st
                                 .targets
                                 .get(&img)
@@ -6238,19 +6323,31 @@ mod hw {
                                 t.kind.block_bytes(),
                                 t.mip_levels,
                                 t.array_layers,
+                                t.depth,
                                 t.stencil_bo.is_some(),
                                 t.layout.clone(),
                             )
                         };
+                        let effective_slices = depth.max(array_layers);
                         for r in &regions {
-                            if r.mip_level >= mip_levels
+                            if depth > 1 {
+                                if r.mip_level >= mip_levels
+                                    || r.base_array_layer != 0
+                                    || r.layer_count != 1
+                                    || r.img_z.checked_add(r.extent_d).is_none_or(|e| e > depth)
+                                {
+                                    return Err("CopyBufToImg 3D subresource out of bounds".into());
+                                }
+                            } else if r.mip_level >= mip_levels
                                 || r.base_array_layer
                                     .checked_add(r.layer_count)
                                     .is_none_or(|e| e > array_layers)
+                                || r.img_z != 0
+                                || r.extent_d > 1
                             {
                                 return Err("CopyBufToImg subresource out of bounds".into());
                             }
-                            if r.extent_w == 0 || r.extent_h == 0 {
+                            if r.extent_w == 0 || r.extent_h == 0 || r.extent_d == 0 {
                                 continue;
                             }
                             if r.buffer_row_length != 0 && r.buffer_row_length < r.extent_w {
@@ -6273,11 +6370,12 @@ mod hw {
                                 }
                                 (1u32, 1u32, 1u32)
                             } else {
+                                let base_slice = if depth > 1 { r.img_z } else { r.base_array_layer };
                                 let _ = image_subresource_offset(
                                     &layout,
                                     r.mip_level,
-                                    r.base_array_layer,
-                                    array_layers,
+                                    base_slice,
+                                    effective_slices,
                                 )?;
                                 (blk_w, blk_h, blk_bytes)
                             };
@@ -6311,17 +6409,19 @@ mod hw {
                             let layer_stride = u64::from(row_pitch_bytes)
                                 .checked_mul(u64::from(img_h_blocks))
                                 .ok_or("CopyBufToImg layer stride overflow")?;
-                            for layer_off in 0..r.layer_count {
+                            let slice_count = if depth > 1 { r.extent_d } else { r.layer_count };
+                            let base_slice = if depth > 1 { r.img_z } else { r.base_array_layer };
+                            for slice_off in 0..slice_count {
                                 let buf_off = r
                                     .buffer_offset
-                                    .checked_add(u64::from(layer_off).checked_mul(layer_stride).ok_or("CopyBufToImg layer offset overflow")?)
+                                    .checked_add(u64::from(slice_off).checked_mul(layer_stride).ok_or("CopyBufToImg layer offset overflow")?)
                                     .ok_or("CopyBufToImg buffer offset overflow")?;
                                 let data =
                                     st.read_buffer_range(ResourceId(buf_id), buf_off, span)?;
                                 if is_stencil {
                                     st.write_stencil_layer_rect(
                                         img,
-                                        r.base_array_layer + layer_off,
+                                        base_slice + slice_off,
                                         r.img_x,
                                         r.img_y,
                                         r.extent_w,
@@ -6333,7 +6433,7 @@ mod hw {
                                     st.write_target_subresource_rect(
                                         img,
                                         r.mip_level,
-                                        r.base_array_layer + layer_off,
+                                        base_slice + slice_off,
                                         r.img_x,
                                         r.img_y,
                                         r.extent_w,
@@ -6353,7 +6453,7 @@ mod hw {
                         let (img_id, buf_id, regions) =
                             parse_buf_img_copy_regions(body, "CopyImgToBuf")?;
                         let img = ResourceId(img_id);
-                        let (blk_w, blk_h, blk_bytes, mip_levels, array_layers, has_stencil) = {
+                        let (blk_w, blk_h, blk_bytes, mip_levels, array_layers, depth, has_stencil) = {
                             let t = st
                                 .targets
                                 .get(&img)
@@ -6371,18 +6471,29 @@ mod hw {
                                 t.kind.block_bytes(),
                                 t.mip_levels,
                                 t.array_layers,
+                                t.depth,
                                 t.stencil_bo.is_some(),
                             )
                         };
                         for r in &regions {
-                            if r.mip_level >= mip_levels
+                            if depth > 1 {
+                                if r.mip_level >= mip_levels
+                                    || r.base_array_layer != 0
+                                    || r.layer_count != 1
+                                    || r.img_z.checked_add(r.extent_d).is_none_or(|e| e > depth)
+                                {
+                                    return Err("CopyImgToBuf 3D subresource out of bounds".into());
+                                }
+                            } else if r.mip_level >= mip_levels
                                 || r.base_array_layer
                                     .checked_add(r.layer_count)
                                     .is_none_or(|e| e > array_layers)
+                                || r.img_z != 0
+                                || r.extent_d > 1
                             {
                                 return Err("CopyImgToBuf subresource out of bounds".into());
                             }
-                            if r.extent_w == 0 || r.extent_h == 0 {
+                            if r.extent_w == 0 || r.extent_h == 0 || r.extent_d == 0 {
                                 continue;
                             }
                             if r.buffer_row_length != 0 && r.buffer_row_length < r.extent_w {
@@ -6425,15 +6536,17 @@ mod hw {
                                 .checked_mul(u64::from(img_h_blocks))
                                 .and_then(|b| b.checked_mul(u64::from(reg_blk_bytes)))
                                 .ok_or("CopyImgToBuf layer stride overflow")?;
-                            for layer_off in 0..r.layer_count {
+                            let slice_count = if depth > 1 { r.extent_d } else { r.layer_count };
+                            let base_slice = if depth > 1 { r.img_z } else { r.base_array_layer };
+                            for slice_off in 0..slice_count {
                                 let layer_buf_off = r
                                     .buffer_offset
-                                    .checked_add(u64::from(layer_off).checked_mul(layer_stride).ok_or("CopyImgToBuf layer offset overflow")?)
+                                    .checked_add(u64::from(slice_off).checked_mul(layer_stride).ok_or("CopyImgToBuf layer offset overflow")?)
                                     .ok_or("CopyImgToBuf buffer offset overflow")?;
                                 let pixels = if is_stencil {
                                     st.read_stencil_layer_rect(
                                         img,
-                                        r.base_array_layer + layer_off,
+                                        base_slice + slice_off,
                                         r.img_x,
                                         r.img_y,
                                         r.extent_w,
@@ -6443,7 +6556,7 @@ mod hw {
                                     st.read_target_subresource_rect(
                                         img,
                                         r.mip_level,
-                                        r.base_array_layer + layer_off,
+                                        base_slice + slice_off,
                                         r.img_x,
                                         r.img_y,
                                         r.extent_w,
@@ -6899,6 +7012,7 @@ mod hw {
                                             built.header.aabb_max,
                                         ));
                                         rec.last_size_bytes = Some(built.header.size_bytes);
+                                        rec.last_built_is_tlas = entry.as_kind == AccelerationStructureKind::TopLevel as u32;
                                     }
                                 }
                                 1 => {
@@ -6928,6 +7042,7 @@ mod hw {
                                             hdr.aabb_max,
                                         ));
                                         rec.last_size_bytes = Some(hdr.size_bytes);
+                                        rec.last_built_is_tlas = entry.as_kind == AccelerationStructureKind::TopLevel as u32;
                                     }
                                 }
                                 other => {
@@ -6995,8 +7110,34 @@ mod hw {
                                         first.device_address,
                                         first.size,
                                     )?;
-                                let buf_bytes_u32 = u32::try_from(buf_size)
-                                    .map_err(|_| "SBT buffer exceeds 4 GiB")?;
+                                let miss_base = if has_miss {
+                                    Some(st.find_buffer_covering_va_with_size(
+                                        cmd.miss.device_address,
+                                        cmd.miss.size,
+                                    )?)
+                                } else {
+                                    None
+                                };
+                                let hit_base = if has_hit {
+                                    Some(st.find_buffer_covering_va_with_size(
+                                        cmd.hit.device_address,
+                                        cmd.hit.size,
+                                    )?)
+                                } else {
+                                    None
+                                };
+                                let call_base = if has_callable {
+                                    Some(st.find_buffer_covering_va_with_size(
+                                        cmd.callable.device_address,
+                                        cmd.callable.size,
+                                    )?)
+                                } else {
+                                    None
+                                };
+                                let all_same_bo = miss_base.is_none_or(|b| b.2 == base_va)
+                                    && hit_base.is_none_or(|b| b.2 == base_va)
+                                    && call_base.is_none_or(|b| b.2 == base_va);
+
                                 let mut cfg = RtSbtConfig {
                                     sbt_buffer: Some((0xFFFF, 0)),
                                     miss_offset: 0,
@@ -7006,53 +7147,76 @@ mod hw {
                                     callable_offset: 0,
                                     callable_stride: 0,
                                 };
-                                if has_miss {
-                                    let (_, _, mb, _) = st.find_buffer_covering_va_with_size(
-                                        cmd.miss.device_address,
-                                        cmd.miss.size,
-                                    )?;
-                                    if mb != base_va {
-                                        return Err(
-                                            "SBT miss region resides in different BO".into()
-                                        );
+                                if all_same_bo {
+                                    let buf_bytes_u32 = u32::try_from(buf_size)
+                                        .map_err(|_| "SBT buffer exceeds 4 GiB")?;
+                                    if has_miss {
+                                        cfg.miss_offset =
+                                            u32::try_from(cmd.miss.device_address - base_va)
+                                                .map_err(|_| "SBT miss offset overflow")?;
+                                        cfg.miss_stride = u32::try_from(cmd.miss.stride)
+                                            .map_err(|_| "SBT miss stride overflow")?;
                                     }
-                                    cfg.miss_offset =
-                                        u32::try_from(cmd.miss.device_address - base_va)
-                                            .map_err(|_| "SBT miss offset overflow")?;
-                                    cfg.miss_stride = u32::try_from(cmd.miss.stride)
-                                        .map_err(|_| "SBT miss stride overflow")?;
-                                }
-                                if has_hit {
-                                    let (_, _, hb, _) = st.find_buffer_covering_va_with_size(
-                                        cmd.hit.device_address,
-                                        cmd.hit.size,
-                                    )?;
-                                    if hb != base_va {
-                                        return Err("SBT hit region resides in different BO".into());
+                                    if has_hit {
+                                        cfg.hit_offset =
+                                            u32::try_from(cmd.hit.device_address - base_va)
+                                                .map_err(|_| "SBT hit offset overflow")?;
+                                        cfg.hit_stride = u32::try_from(cmd.hit.stride)
+                                            .map_err(|_| "SBT hit stride overflow")?;
                                     }
-                                    cfg.hit_offset =
-                                        u32::try_from(cmd.hit.device_address - base_va)
-                                            .map_err(|_| "SBT hit offset overflow")?;
-                                    cfg.hit_stride = u32::try_from(cmd.hit.stride)
-                                        .map_err(|_| "SBT hit stride overflow")?;
-                                }
-                                if has_callable {
-                                    let (_, _, cb, _) = st.find_buffer_covering_va_with_size(
-                                        cmd.callable.device_address,
-                                        cmd.callable.size,
-                                    )?;
-                                    if cb != base_va {
-                                        return Err(
-                                            "SBT callable region resides in different BO".into(),
-                                        );
+                                    if has_callable {
+                                        cfg.callable_offset =
+                                            u32::try_from(cmd.callable.device_address - base_va)
+                                                .map_err(|_| "SBT callable offset overflow")?;
+                                        cfg.callable_stride = u32::try_from(cmd.callable.stride)
+                                            .map_err(|_| "SBT callable stride overflow")?;
                                     }
-                                    cfg.callable_offset =
-                                        u32::try_from(cmd.callable.device_address - base_va)
-                                            .map_err(|_| "SBT callable offset overflow")?;
-                                    cfg.callable_stride = u32::try_from(cmd.callable.stride)
-                                        .map_err(|_| "SBT callable stride overflow")?;
+                                    (Some(base_va), Some(buf_bytes_u32), cfg)
+                                } else {
+                                    flush_compute(
+                                        st,
+                                        &mut comp_blob,
+                                        &mut comp_has_work,
+                                        &mut comp_flushed,
+                                        &mut pending_compute_queries,
+                                    )?;
+                                    const MAX_COALESCED_SBT_BYTES: usize = 1024 * 1024;
+                                    let mut packed: Vec<u8> = Vec::new();
+                                    let mut append_region = |device_address: u64, size: u64| -> Result<u32, String> {
+                                        let pad = packed.len().next_multiple_of(64);
+                                        if pad > MAX_COALESCED_SBT_BYTES {
+                                            return Err("coalesced SBT exceeds 1 MiB".into());
+                                        }
+                                        packed.resize(pad, 0);
+                                        let off = u32::try_from(packed.len())
+                                            .map_err(|_| "coalesced SBT offset overflow")?;
+                                        let data = st.read_va_range(device_address, size)?;
+                                        if packed.len().saturating_add(data.len()) > MAX_COALESCED_SBT_BYTES {
+                                            return Err("coalesced SBT exceeds 1 MiB".into());
+                                        }
+                                        packed.extend_from_slice(&data);
+                                        Ok(off)
+                                    };
+                                    if has_miss {
+                                        cfg.miss_offset = append_region(cmd.miss.device_address, cmd.miss.size)?;
+                                        cfg.miss_stride = u32::try_from(cmd.miss.stride)
+                                            .map_err(|_| "SBT miss stride overflow")?;
+                                    }
+                                    if has_hit {
+                                        cfg.hit_offset = append_region(cmd.hit.device_address, cmd.hit.size)?;
+                                        cfg.hit_stride = u32::try_from(cmd.hit.stride)
+                                            .map_err(|_| "SBT hit stride overflow")?;
+                                    }
+                                    if has_callable {
+                                        cfg.callable_offset = append_region(cmd.callable.device_address, cmd.callable.size)?;
+                                        cfg.callable_stride = u32::try_from(cmd.callable.stride)
+                                            .map_err(|_| "SBT callable stride overflow")?;
+                                    }
+                                    let packed_u32 = u32::try_from(packed.len())
+                                        .map_err(|_| "coalesced SBT length overflow")?;
+                                    let coalesced_va = st.write_coalesced_sbt(&packed)?;
+                                    (Some(coalesced_va), Some(packed_u32), cfg)
                                 }
-                                (Some(base_va), Some(buf_bytes_u32), cfg)
                             } else {
                                 (None, None, RtSbtConfig::default())
                             };
@@ -7551,11 +7715,12 @@ mod hw {
             req: &ImageCreatePayload,
         ) -> Result<(), String> {
             let mut st = self.state()?;
-            if req.depth != 1
+            if !(1..=MAX_ARRAY_LAYERS).contains(&req.depth)
                 || !(1..=14).contains(&req.mip_levels)
                 || !(1..=256).contains(&req.array_layers)
                 || !(1..=4096).contains(&req.width)
                 || !(1..=4096).contains(&req.height)
+                || (req.depth > 1 && (req.array_layers != 1 || req.mip_levels != 1 || req.samples > 1))
                 || st.targets.len() >= MAX_TARGETS
                 || st.targets.contains_key(&id)
             {
@@ -7638,6 +7803,7 @@ mod hw {
                     va_offset,
                     width: req.width,
                     height: req.height,
+                    depth: req.depth,
                     samples,
                     mip_levels: req.mip_levels,
                     array_layers: req.array_layers,
@@ -7835,6 +8001,7 @@ mod hw {
                     va,
                     last_built: None,
                     last_size_bytes: None,
+                    last_built_is_tlas: false,
                 },
             );
             Ok(va)
@@ -9732,7 +9899,7 @@ mod tests {
         let layout = compute_image_layout(16, 16, 4, 2, 10, 256).unwrap();
         let base_va = 0x1_0000_0000u64;
         let (arr_va, arr_ty, arr_layers, arr_base, arr_sz) =
-            resolve_view_array_slice(base_va, layout.one_layer_bytes, WireImageViewType::Tex2DArray, 2, 3)
+            resolve_view_array_slice(base_va, layout.one_layer_bytes, WireImageViewType::Tex2DArray, 2, 3, 1)
                 .unwrap();
         assert_eq!(arr_ty, ImageViewType::Tex2DArray);
         assert_eq!(arr_va, base_va + 2 * layout.one_layer_bytes);
@@ -9763,8 +9930,16 @@ mod tests {
 
         // Cube view starting at base_array_layer = 1 on a 10-layer backing image works and clamps to 6 layers.
         let (cube_va, cube_ty, cube_layers, cube_base, cube_sz) =
-            resolve_view_array_slice(base_va, layout.one_layer_bytes, WireImageViewType::Cube, 1, 6)
+            resolve_view_array_slice(base_va, layout.one_layer_bytes, WireImageViewType::Cube, 1, 6, 1)
                 .unwrap();
+        let (d3_va, d3_ty, d3_layers, d3_base, d3_sz) =
+            resolve_view_array_slice(base_va, layout.one_layer_bytes, WireImageViewType::Tex3D, 0, 1, 4)
+                .unwrap();
+        assert_eq!(d3_ty, ImageViewType::Tex3D);
+        assert_eq!(d3_va, base_va);
+        assert_eq!(d3_layers, 4);
+        assert_eq!(d3_base, 0);
+        assert_eq!(d3_sz, 4 * layout.one_layer_bytes);
         assert_eq!(cube_ty, ImageViewType::Cube);
         assert_eq!(cube_va, base_va + layout.one_layer_bytes);
         assert_eq!(cube_layers, 6);
@@ -10147,7 +10322,7 @@ mod tests {
         };
         bound
             .apply_write(0, &scalar, |bid, off| {
-                Ok(0x1_0000_0000 * u64::from(bid) + off)
+                Ok((0x1_0000_0000 * u64::from(bid) + off, 1024))
             })
             .unwrap();
         assert!(!bound.descriptor_arrays.contains_key(&(0, 1)));
@@ -11522,5 +11697,160 @@ mod tests {
         assert!(fp128.tiled_64kb);
         assert_eq!(fp128.layout.mip_pitches, vec![0]);
         assert_eq!(fp128.layout.total_bytes, 65_536);
+    }
+
+    #[test]
+    fn wave18e_aabb_blas_and_tlas_build_from_entry() {
+        use crate::tier3_rdna4::direct_wave_a::{build_as_from_entry, BlasLookupInfo};
+        use aqueduct_gpu::frame::{BuildAsEntry, BuildAsGeometry, BuildAsRangeInfo};
+        use aqueduct_gpu::payloads::AccelerationStructureKind;
+        use atrium_rdna4_rt::{AccelStructHeader, AccelStructKind, NodeType, QuantizedBvh8BoxNode, ACCEL_HEADER_BYTES, NODE_ALIGN_BYTES};
+
+        // Two active AABBs and one inactive AABB (NaN minX) at VA 0x5000_0000 with stride 32.
+        let mut aabb_buf = Vec::new();
+        let push_aabb = |out: &mut Vec<u8>, min: [f32; 3], max: [f32; 3]| {
+            for f in min.into_iter().chain(max) {
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+            out.extend_from_slice(&[0u8; 8]); // pad to stride=32
+        };
+        push_aabb(&mut aabb_buf, [0.0, 0.0, -1.0], [1.0, 1.0, 0.0]);
+        push_aabb(&mut aabb_buf, [f32::NAN, 0.0, 0.0], [1.0, 1.0, 1.0]);
+        push_aabb(&mut aabb_buf, [2.0, 0.0, -1.0], [3.0, 1.0, 0.0]);
+
+        let blas_entry = BuildAsEntry {
+            as_kind: AccelerationStructureKind::BottomLevel as u32,
+            flags: 0,
+            mode: 0,
+            src_as_id: 0,
+            dst_as_id: 1,
+            scratch_address: 0x6000_0000,
+            geometries: vec![BuildAsGeometry {
+                geometry_type: 1, // AABBS
+                flags: 0,         // non-opaque procedural
+                vertex_format: 0,
+                index_type: 0,
+                data_address: 0x5000_0000,
+                stride_or_array_of_pointers: 32,
+                index_address: 0,
+                transform_address: 0,
+                max_vertex: 0,
+            }],
+            ranges: vec![BuildAsRangeInfo {
+                primitive_count: 3,
+                primitive_offset: 0,
+                first_vertex: 0,
+                transform_offset: 0,
+            }],
+        };
+
+        let blas_va = 0x5100_0000u64;
+        let built_blas = build_as_from_entry(
+            &blas_entry,
+            AccelerationStructureKind::Generic,
+            blas_va,
+            65536,
+            |va, sz| {
+                let off = (va - 0x5000_0000) as usize;
+                Ok(aabb_buf[off..off + sz as usize].to_vec())
+            },
+            |_| None,
+        )
+        .unwrap();
+        let bhdr = AccelStructHeader::from_bytes(&built_blas.bytes).unwrap();
+        assert_eq!(bhdr.kind, AccelStructKind::BottomLevel);
+        assert_eq!(bhdr.primitive_count, 2);
+        assert_eq!(bhdr.aabb_min, [0.0, 0.0, -1.0]);
+        assert_eq!(bhdr.aabb_max, [3.0, 1.0, 0.0]);
+        let broot = QuantizedBvh8BoxNode::from_bytes(&built_blas.bytes[ACCEL_HEADER_BYTES..ACCEL_HEADER_BYTES + NODE_ALIGN_BYTES]).unwrap();
+        assert_eq!(broot.child_count, 2);
+        assert_eq!(broot.child_node_ptr(0).unwrap() & 0xf, NodeType::Procedural as u32);
+        assert_eq!(broot.child_node_ptr(1).unwrap() & 0xf, NodeType::Procedural as u32);
+
+        // Build a TLAS pointing at the procedural BLAS.
+        let mut inst_bytes = [0u8; 64];
+        let xf = [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        for (i, f) in xf.into_iter().enumerate() {
+            inst_bytes[i * 4..(i + 1) * 4].copy_from_slice(&f.to_le_bytes());
+        }
+        inst_bytes[48..52].copy_from_slice(&((0xffu32 << 24) | 0u32).to_le_bytes());
+        inst_bytes[52..56].copy_from_slice(&0u32.to_le_bytes());
+        inst_bytes[56..64].copy_from_slice(&blas_va.to_le_bytes());
+
+        let tlas_entry = BuildAsEntry {
+            as_kind: AccelerationStructureKind::TopLevel as u32,
+            flags: 0,
+            mode: 0,
+            src_as_id: 0,
+            dst_as_id: 2,
+            scratch_address: 0x6000_0000,
+            geometries: vec![BuildAsGeometry {
+                geometry_type: 2, // INSTANCES
+                flags: 0,
+                vertex_format: 0,
+                index_type: 0,
+                data_address: 0x5200_0000,
+                stride_or_array_of_pointers: 0,
+                index_address: 0,
+                transform_address: 0,
+                max_vertex: 0,
+            }],
+            ranges: vec![BuildAsRangeInfo {
+                primitive_count: 1,
+                primitive_offset: 0,
+                first_vertex: 0,
+                transform_offset: 0,
+            }],
+        };
+        let built_tlas = build_as_from_entry(
+            &tlas_entry,
+            AccelerationStructureKind::TopLevel,
+            0x5300_0000,
+            65536,
+            |va, sz| {
+                let off = (va - 0x5200_0000) as usize;
+                Ok(inst_bytes[off..off + sz as usize].to_vec())
+            },
+            |va| {
+                (va == blas_va).then_some(BlasLookupInfo {
+                    va: blas_va,
+                    root_node_ptr: built_blas.root_node_ptr,
+                    aabb_min: bhdr.aabb_min,
+                    aabb_max: bhdr.aabb_max,
+                })
+            },
+        )
+        .unwrap();
+        let thdr = AccelStructHeader::from_bytes(&built_tlas.bytes).unwrap();
+        assert_eq!(thdr.kind, AccelStructKind::TopLevel);
+        assert_eq!(thdr.primitive_count, 1);
+    }
+
+    #[test]
+    fn wave18e_3d_linear_image_uses_gfx12_128b_row_pitch_and_256b_slice_pitch() {
+        use super::super::direct_wave_a::{compute_image_footprint, image_subresource_offset};
+        use aqueduct_gpu::{ids::ResourceId, payloads::ImageCreatePayload};
+
+        let fp = compute_image_footprint(&ImageCreatePayload {
+            image_id: ResourceId(1),
+            backing_region: ResourceId(1),
+            region_offset: 0,
+            format: 98, // VK_FORMAT_R32_UINT
+            width: 8,
+            height: 8,
+            depth: 2,
+            mip_levels: 1,
+            array_layers: 1,
+            samples: 1,
+            usage: 0x08 | 0x01 | 0x02,
+        })
+        .unwrap();
+        assert_eq!(fp.layout.mip_pitches, vec![128]);
+        assert_eq!(fp.layout.one_layer_bytes, 2048);
+        assert_eq!(fp.layout.total_bytes, 4096);
+        assert_eq!(
+            image_subresource_offset(&fp.layout, 0, 1, 2).unwrap(),
+            (2048, 128, 8, 8)
+        );
     }
 }

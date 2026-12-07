@@ -408,3 +408,188 @@ fn frontend_subgroup_ballot_extract_vector_bitcount_and_spec_workgroup_array() {
     let m_s1 = translate_with_options(&spv, &opts_s1).expect("subgroupSize=1 translate");
     assert_eq!(m_s1.functions[0].workgroup_size, 32);
 }
+
+#[test]
+fn frontend_dynamic_access_chain_with_trailing_vector_component_and_atomic_or() {
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::GroupNonUniform);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let bool_ty = b.type_bool();
+    let u32_ty = b.type_int(32, 0);
+    let uvec3 = b.type_vector(u32_ty, 3);
+    let uvec4 = b.type_vector(u32_ty, 4);
+    let void_fn = b.type_function(void, vec![]);
+
+    let sc_x = b.spec_constant_bit32(u32_ty, 1);
+    let sc_y = b.spec_constant_bit32(u32_ty, 1);
+    let sc_z = b.spec_constant_bit32(u32_ty, 1);
+    b.decorate(sc_x, Decoration::SpecId, vec![Operand::LiteralBit32(0)]);
+    b.decorate(sc_y, Decoration::SpecId, vec![Operand::LiteralBit32(1)]);
+    b.decorate(sc_z, Decoration::SpecId, vec![Operand::LiteralBit32(2)]);
+    let wg_size = b.spec_constant_composite(uvec3, vec![sc_x, sc_y, sc_z]);
+    b.decorate(wg_size, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::WorkgroupSize)]);
+    let push_spec_op = |b: &mut rspirv::dr::Builder,
+                        sub_op: rspirv::spirv::Op,
+                        extra: Vec<Operand>|
+     -> u32 {
+        let id = b.spec_constant_op(u32_ty, sub_op);
+        let inst = b.module_mut().types_global_values.last_mut().unwrap();
+        inst.operands.extend(extra);
+        id
+    };
+    let wg_x = push_spec_op(&mut b, rspirv::spirv::Op::CompositeExtract, vec![Operand::IdRef(wg_size), Operand::LiteralBit32(0)]);
+    let wg_arr = b.type_array(uvec4, wg_x);
+    let ptr_wg = b.type_pointer(None, StorageClass::Workgroup, wg_arr);
+    let ptr_wg_u32 = b.type_pointer(None, StorageClass::Workgroup, u32_ty);
+    let wg_var = b.variable(ptr_wg, None, StorageClass::Workgroup, None);
+
+    let ptr_in_u32 = b.type_pointer(None, StorageClass::Input, u32_ty);
+    let sg_id = b.variable(ptr_in_u32, None, StorageClass::Input, None);
+    b.decorate(sg_id, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::SubgroupId)]);
+
+    let rarr_u32 = b.type_runtime_array(u32_ty);
+    b.decorate(rarr_u32, Decoration::ArrayStride, vec![Operand::LiteralBit32(4)]);
+    let ssbo_struct = b.type_struct(vec![rarr_u32]);
+    b.decorate(ssbo_struct, Decoration::Block, vec![]);
+    b.member_decorate(ssbo_struct, 0, Decoration::Offset, vec![Operand::LiteralBit32(0)]);
+    let ptr_ssbo = b.type_pointer(None, StorageClass::StorageBuffer, ssbo_struct);
+    let ptr_ssbo_u32 = b.type_pointer(None, StorageClass::StorageBuffer, u32_ty);
+    let ssbo = b.variable(ptr_ssbo, None, StorageClass::StorageBuffer, None);
+    b.decorate(ssbo, Decoration::DescriptorSet, vec![Operand::LiteralBit32(0)]);
+    b.decorate(ssbo, Decoration::Binding, vec![Operand::LiteralBit32(0)]);
+
+    let c0 = b.constant_bit32(u32_ty, 0);
+    let c2 = b.constant_bit32(u32_ty, 2);
+    let c_sub = b.constant_bit32(u32_ty, Scope::Subgroup as u32);
+    let c_dev = b.constant_bit32(u32_ty, Scope::Device as u32);
+    let c_sem = b.constant_bit32(u32_ty, MemorySemantics::empty().bits());
+    let c_mask = b.constant_bit32(u32_ty, 0x4);
+
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    let elected = b.group_non_uniform_elect(bool_ty, None, c_sub).unwrap();
+    let dyn_idx = b.load(u32_ty, None, sg_id, None, vec![]).unwrap();
+    // Dynamic array index followed by constant vector component 2 (+8 bytes).
+    let p_wg = b.access_chain(ptr_wg_u32, None, wg_var, vec![dyn_idx, c2]).unwrap();
+    let old = b.atomic_or(u32_ty, None, p_wg, c_dev, c_sem, c_mask).unwrap();
+    let add = b.select(u32_ty, None, elected, old, c0).unwrap();
+    let p0 = b.access_chain(ptr_ssbo_u32, None, ssbo, vec![c0, c0]).unwrap();
+    b.store(p0, add, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+
+    b.entry_point(ExecutionModel::GLCompute, main, "main", vec![sg_id]);
+    b.execution_mode(main, ExecutionMode::LocalSize, vec![1, 1, 1]);
+
+    let mut opts = Options { native_subgroups: true, ..Options::default() };
+    opts.spec_overrides.insert(0, 4);
+    let spv = assemble_bytes(b);
+    let m = translate_with_options(&spv, &opts).expect("dynamic array + component translate");
+    let insts = &m.functions[0].blocks[&atrium_spv_ir::BlockId(0)].insts;
+    assert!(insts.iter().any(|i| matches!(i.op, Op::AccessChain { byte_offset: 8, .. })));
+    assert!(insts.iter().any(|i| matches!(i.op, Op::PtrOffsetDynamic { stride: 16, .. })));
+    assert!(insts.iter().any(|i| matches!(i.op, Op::AtomicOr { .. })));
+}
+
+#[test]
+fn frontend_modf_modfstruct_frexp_frexpstruct_scalar_and_vector() {
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 3);
+    let glsl = b.ext_inst_import("GLSL.std.450");
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let f32_ty = b.type_float(32, None);
+    let i32_ty = b.type_int(32, 1);
+    let u32_ty = b.type_int(32, 0);
+    let fvec3 = b.type_vector(f32_ty, 3);
+    let ivec3 = b.type_vector(i32_ty, 3);
+    let void_fn = b.type_function(void, vec![]);
+
+    let modf_s_ty = b.type_struct(vec![f32_ty, f32_ty]);
+    let modf_v3_ty = b.type_struct(vec![fvec3, fvec3]);
+    let frexp_v3_ty = b.type_struct(vec![fvec3, ivec3]);
+    let ptr_fn_modf_v3 = b.type_pointer(None, StorageClass::Function, modf_v3_ty);
+    let ptr_fn_frexp_v3 = b.type_pointer(None, StorageClass::Function, frexp_v3_ty);
+    let ptr_fn_f32 = b.type_pointer(None, StorageClass::Function, f32_ty);
+    let ptr_fn_fvec3 = b.type_pointer(None, StorageClass::Function, fvec3);
+    let ptr_fn_i32 = b.type_pointer(None, StorageClass::Function, i32_ty);
+    let ptr_fn_ivec3 = b.type_pointer(None, StorageClass::Function, ivec3);
+
+    let rarr_f32 = b.type_runtime_array(f32_ty);
+    b.decorate(rarr_f32, Decoration::ArrayStride, vec![Operand::LiteralBit32(4)]);
+    let ssbo_struct = b.type_struct(vec![rarr_f32]);
+    b.decorate(ssbo_struct, Decoration::Block, vec![]);
+    b.member_decorate(ssbo_struct, 0, Decoration::Offset, vec![Operand::LiteralBit32(0)]);
+    let ptr_ssbo = b.type_pointer(None, StorageClass::StorageBuffer, ssbo_struct);
+    let ptr_ssbo_f32 = b.type_pointer(None, StorageClass::StorageBuffer, f32_ty);
+    let ssbo = b.variable(ptr_ssbo, None, StorageClass::StorageBuffer, None);
+    b.decorate(ssbo, Decoration::DescriptorSet, vec![Operand::LiteralBit32(0)]);
+    b.decorate(ssbo, Decoration::Binding, vec![Operand::LiteralBit32(0)]);
+
+    let c0_i = b.constant_bit32(i32_ty, 0);
+    let c1_i = b.constant_bit32(i32_ty, 1);
+    let c0_u = b.constant_bit32(u32_ty, 0);
+    let c_x = b.constant_bit32(f32_ty, (-3.75f32).to_bits());
+    let c_v = b.constant_composite(fvec3, vec![c_x, c_x, c_x]);
+
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    let var_whole_s = b.variable(ptr_fn_f32, None, StorageClass::Function, None);
+    let var_exp_s = b.variable(ptr_fn_i32, None, StorageClass::Function, None);
+    let var_modf_v3 = b.variable(ptr_fn_modf_v3, None, StorageClass::Function, None);
+    let var_frexp_v3 = b.variable(ptr_fn_frexp_v3, None, StorageClass::Function, None);
+
+    // Modf (#35 pointer out-param) + Frexp (#51 pointer out-param)
+    let mf = b.ext_inst(f32_ty, None, glsl, 35, vec![Operand::IdRef(c_x), Operand::IdRef(var_whole_s)]).unwrap();
+    let fx = b.ext_inst(f32_ty, None, glsl, 51, vec![Operand::IdRef(c_x), Operand::IdRef(var_exp_s)]).unwrap();
+    let whole_s = b.load(f32_ty, None, var_whole_s, None, vec![]).unwrap();
+    let exp_s = b.load(i32_ty, None, var_exp_s, None, vec![]).unwrap();
+
+    // ModfStruct (#36) scalar + CompositeExtract directly
+    let ms = b.ext_inst(modf_s_ty, None, glsl, 36, vec![Operand::IdRef(c_x)]).unwrap();
+    let ms0 = b.composite_extract(f32_ty, None, ms, vec![0]).unwrap();
+
+    // ModfStruct (#36) vec3 -> OpStore into struct var + AccessChain load
+    let mv = b.ext_inst(modf_v3_ty, None, glsl, 36, vec![Operand::IdRef(c_v)]).unwrap();
+    b.store(var_modf_v3, mv, None, vec![]).unwrap();
+    let mv_p1 = b.access_chain(ptr_fn_fvec3, None, var_modf_v3, vec![c1_i]).unwrap();
+    let mv_w = b.load(fvec3, None, mv_p1, None, vec![]).unwrap();
+    let mv_w0 = b.composite_extract(f32_ty, None, mv_w, vec![0]).unwrap();
+
+    // FrexpStruct (#52) vec3 -> OpStore into struct var + AccessChain load
+    let fv = b.ext_inst(frexp_v3_ty, None, glsl, 52, vec![Operand::IdRef(c_v)]).unwrap();
+    b.store(var_frexp_v3, fv, None, vec![]).unwrap();
+    let fv_p1 = b.access_chain(ptr_fn_ivec3, None, var_frexp_v3, vec![c1_i]).unwrap();
+    let fv_e = b.load(ivec3, None, fv_p1, None, vec![]).unwrap();
+    let fv_e1 = b.composite_extract(i32_ty, None, fv_e, vec![1]).unwrap();
+
+    let exp_sum = b.i_add(i32_ty, None, exp_s, fv_e1).unwrap();
+    let exp_f = b.bitcast(f32_ty, None, exp_sum).unwrap();
+    let t0 = b.f_add(f32_ty, None, mf, fx).unwrap();
+    let t1 = b.f_add(f32_ty, None, whole_s, ms0).unwrap();
+    let t2 = b.f_add(f32_ty, None, mv_w0, exp_f).unwrap();
+    let t3 = b.f_add(f32_ty, None, t0, t1).unwrap();
+    let sum = b.f_add(f32_ty, None, t2, t3).unwrap();
+    let p_out = b.access_chain(ptr_ssbo_f32, None, ssbo, vec![c0_i, c0_u]).unwrap();
+    b.store(p_out, sum, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+
+    b.entry_point(ExecutionModel::GLCompute, main, "main", vec![]);
+    b.execution_mode(main, ExecutionMode::LocalSize, vec![1, 1, 1]);
+
+    let opts = Options { native_subgroups: true, ..Options::default() };
+    let spv = assemble_bytes(b);
+    let m = translate_with_options(&spv, &opts).expect("modf/frexp translate");
+    let insts = &m.functions[0].blocks[&atrium_spv_ir::BlockId(0)].insts;
+    assert!(insts.iter().any(|i| matches!(i.op, Op::FTrunc(_))));
+    assert!(insts.iter().any(|i| matches!(i.op, Op::Clz(_))));
+    // Confirm vec3 struct member 1 (at 12 -> aligned 16) receives offset 16 store.
+    assert!(insts.iter().any(|i| matches!(i.op, Op::AccessChain { byte_offset: 16, .. })));
+}

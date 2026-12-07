@@ -81,6 +81,8 @@ pub(crate) struct Isel<'a> {
     in_regs: Vec<VR>,
     /// Buffer VA SGPR pairs loaded from descriptor table at entry when `abi.descriptor_table` is true.
     buf_va_regs: HashMap<usize, VR>,
+    /// Buffer `u32` byte sizes loaded from descriptor table at entry when `abi.buffer_sizes` is true.
+    buf_size_regs: HashMap<usize, VR>,
     /// Image 8-SGPR descriptors loaded from descriptor table at entry.
     img_rsrc_regs: HashMap<usize, VR>,
     /// Sampler 4-SGPR descriptors loaded from descriptor table at entry.
@@ -495,6 +497,7 @@ impl<'a> Isel<'a> {
             exp_regs: vec![],
             in_regs: vec![],
             buf_va_regs: HashMap::new(),
+            buf_size_regs: HashMap::new(),
             img_rsrc_regs: HashMap::new(),
             samp_rsrc_regs: HashMap::new(),
             accel_rsrc_regs: HashMap::new(),
@@ -1047,6 +1050,19 @@ impl<'a> Isel<'a> {
             });
             self.accel_rsrc_regs.insert(i, vr);
         }
+        if self.abi.buffer_sizes {
+            for i in 0..self.abi.buffers.len() {
+                let vr = self.vreg(Class::S, 1);
+                self.mi.push(MI::Smem {
+                    name: "S_LOAD_B32",
+                    sdst: O::R(vr, 0),
+                    sbase: desc_base,
+                    soff: None,
+                    ioff: self.abi.desc_buffer_size_offset(i) as i32,
+                });
+                self.buf_size_regs.insert(i, vr);
+            }
+        }
     }
 
     fn image_rsrc(&self, image: (u32, u32)) -> Result<O, Error> {
@@ -1073,6 +1089,55 @@ impl<'a> Isel<'a> {
             .get(&idx)
             .map(|&vr| O::R(vr, 0))
             .ok_or_else(|| Error::Internal(format!("sampler {sampler:?} descriptor not preloaded")))
+    }
+
+    fn emit_array_length(
+        &mut self,
+        set: u32,
+        binding: u32,
+        member_offset: u32,
+        array_stride: u32,
+        res: ValueId,
+    ) -> Result<(), Error> {
+        if array_stride == 0 {
+            return Err(Error::Internal("ArrayLength stride must be non-zero".into()));
+        }
+        let idx = self
+            .abi
+            .buffers
+            .iter()
+            .position(|b| *b == (set, binding))
+            .ok_or_else(|| Error::Internal(format!("buffer ({set}, {binding}) not in ABI")))?;
+        let size_vr = self
+            .buf_size_regs
+            .get(&idx)
+            .copied()
+            .ok_or_else(|| Error::Internal(format!("buffer ({set}, {binding}) size not preloaded")))?;
+        let size_s = O::R(size_vr, 0);
+        let rem_s = if member_offset == 0 {
+            size_s
+        } else {
+            let clamped = O::R(self.vreg(Class::S, 1), 0);
+            self.salu("S_MAX_U32", clamped, vec![size_s, O::Imm(member_offset)]);
+            let rem = O::R(self.vreg(Class::S, 1), 0);
+            self.salu("S_SUB_CO_U32", rem, vec![clamped, O::Imm(member_offset)]);
+            rem
+        };
+        if array_stride == 1 {
+            let d = O::R(self.def_s(res), 0);
+            self.salu("S_MOV_B32", d, vec![rem_s]);
+        } else if array_stride.is_power_of_two() {
+            let d = O::R(self.def_s(res), 0);
+            self.salu("S_LSHR_B32", d, vec![rem_s, O::Imm(array_stride.trailing_zeros())]);
+        } else {
+            let d = O::R(self.def_v(res), 0);
+            let rem_v = O::R(self.vreg(Class::V, 1), 0);
+            let stride_v = O::R(self.vreg(Class::V, 1), 0);
+            self.valu("V_MOV_B32", rem_v, vec![rem_s], 0);
+            self.valu("V_MOV_B32", stride_v, vec![O::Imm(array_stride)], 0);
+            self.idiv(BinOp::UDiv, d, rem_v, stride_v);
+        }
+        Ok(())
     }
 
     fn pack_vaddr(&mut self, args: &[O]) -> O {
@@ -2531,6 +2596,9 @@ impl<'a> Isel<'a> {
             }
             Op::ImageQuerySizeIndexed { set, binding, array_index, non_uniform, lod } => {
                 self.emit_image_query_size_indexed(*set, *binding, *array_index, *non_uniform, *lod, res.unwrap())?;
+            }
+            Op::ArrayLength { set, binding, member_offset, array_stride } => {
+                self.emit_array_length(*set, *binding, *member_offset, *array_stride, res.unwrap())?;
             }
         }
         Ok(())

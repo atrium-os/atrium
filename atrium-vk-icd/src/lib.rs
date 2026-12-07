@@ -590,7 +590,9 @@ struct AtriumAccelerationStructure {
     offset: u64,
     size: u64,
     kind: aqueduct_gpu::payloads::AccelerationStructureKind,
+    create_flags: u32,
     device_address: u64,
+    daemon_created: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4276,7 +4278,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceImageFormatProperties(
     }
     *p_image_format_properties = ash::vk::ImageFormatProperties::default();
     let allowed_flags = ash::vk::ImageCreateFlags::CUBE_COMPATIBLE;
-    if image_type != ash::vk::ImageType::TYPE_2D || !(flags & !allowed_flags).is_empty() {
+    if !(flags & !allowed_flags).is_empty() {
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
 
@@ -4287,6 +4289,12 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceImageFormatProperties(
             .as_ref()
             .and_then(|pd| pd.instance.as_ref())
     };
+    let is_3d = image_type == ash::vk::ImageType::TYPE_3D;
+    if image_type != ash::vk::ImageType::TYPE_2D
+        && !(is_3d && pd_inst.is_some_and(|i| i.full_graphics) && flags.is_empty())
+    {
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
     if let Some(inst) = pd_inst.filter(|i| i.checked_compute && !i.full_graphics) {
         let allowed_usage = ash::vk::ImageUsageFlags::COLOR_ATTACHMENT
             | ash::vk::ImageUsageFlags::TRANSFER_SRC;
@@ -4313,6 +4321,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceImageFormatProperties(
     let is_bc_fmt = is_bc_vk_format(format.as_raw());
     let has_bc_caps = pd_inst.is_some_and(|i| i.bc_formats);
     let can_msaa_4x = is_fg
+        && !is_3d
         && pd_inst.is_some_and(|i| i.msaa_4x)
         && flags.is_empty()
         && tiling == ash::vk::ImageTiling::OPTIMAL
@@ -4325,7 +4334,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceImageFormatProperties(
                 | ash::vk::ImageUsageFlags::COLOR_ATTACHMENT
                 | ash::vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
                 | ash::vk::ImageUsageFlags::INPUT_ATTACHMENT;
-            has_bc_caps && (usage & forbidden).is_empty()
+            !is_3d && has_bc_caps && (usage & forbidden).is_empty()
         } else {
             let base_ok = matches!(format,
                 Fmt::R8_UNORM | Fmt::R8G8_UNORM
@@ -4337,7 +4346,12 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceImageFormatProperties(
                 | Fmt::D16_UNORM | Fmt::D32_SFLOAT
                 | Fmt::D24_UNORM_S8_UINT | Fmt::D32_SFLOAT_S8_UINT)
                 || is_wave9b_uncompressed_format(format);
+            let is_ds_fmt = matches!(
+                format,
+                Fmt::D16_UNORM | Fmt::D32_SFLOAT | Fmt::D24_UNORM_S8_UINT | Fmt::D32_SFLOAT_S8_UINT
+            );
             base_ok
+                && !(is_3d && is_ds_fmt)
                 && !(matches!(format, Fmt::D24_UNORM_S8_UINT | Fmt::D32_SFLOAT_S8_UINT)
                     && usage.contains(ash::vk::ImageUsageFlags::SAMPLED))
         }
@@ -4357,9 +4371,13 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceImageFormatProperties(
 
     let max_dim = if is_fg { 4096 } else { 16384 };
     let mut props = ash::vk::ImageFormatProperties::default();
-    props.max_extent = ash::vk::Extent3D { width: max_dim, height: max_dim, depth: 1 };
-    props.max_mip_levels   = 14;
-    props.max_array_layers = 256;
+    props.max_extent = ash::vk::Extent3D {
+        width: max_dim,
+        height: max_dim,
+        depth: if is_3d { 256 } else { 1 },
+    };
+    props.max_mip_levels   = if is_3d { 1 } else { 14 };
+    props.max_array_layers = if is_3d { 1 } else { 256 };
     props.sample_counts    = if can_msaa_4x {
         ash::vk::SampleCountFlags::TYPE_1 | ash::vk::SampleCountFlags::TYPE_4
     } else {
@@ -6792,6 +6810,51 @@ pub unsafe extern "C" fn vkBindBufferMemory(
             stats.buffer_uploads_sent += 1;
         }
     }
+    if let Some(bid) = buffer_id {
+        if !dev.instance.is_null() {
+            let inst = &*(dev.instance as *const AtriumInstance);
+            if let Some(client_mu) = inst.client.as_ref() {
+                let pending: Vec<(u64, aqueduct_gpu::payloads::AsCreatePayload)> = dev
+                    .acceleration_structures
+                    .lock()
+                    .map(|map| {
+                        map.iter()
+                            .filter(|(_, e)| e.buffer_handle == buffer && !e.daemon_created)
+                            .map(|(&h, e)| {
+                                (
+                                    h,
+                                    aqueduct_gpu::payloads::AsCreatePayload {
+                                        as_id: e.as_id,
+                                        buffer_id: bid,
+                                        offset: e.offset,
+                                        size: e.size,
+                                        kind: e.kind,
+                                        create_flags: e.create_flags,
+                                    },
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for (handle, payload) in pending {
+                    let Ok(mut client) = client_mu.lock() else {
+                        return VK_ERROR_DEVICE_LOST;
+                    };
+                    let resp = match client.create_acceleration_structure_with_id(payload) {
+                        Ok(r) => r,
+                        Err(_) => return VK_ERROR_INITIALIZATION_FAILED,
+                    };
+                    let Ok(mut map) = dev.acceleration_structures.lock() else {
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    };
+                    if let Some(entry) = map.get_mut(&handle) {
+                        entry.device_address = resp.device_address;
+                        entry.daemon_created = true;
+                    }
+                }
+            }
+        }
+    }
     VK_SUCCESS
 }
 
@@ -7394,13 +7457,24 @@ pub unsafe extern "C" fn vkCreateImage(
     }
     let caps = unsafe { device_extended_caps(device) };
     if caps.full_graphics {
-        if image_type != 1
-            || depth != 1
-            || !(1..=4096).contains(&width)
-            || !(1..=4096).contains(&height)
-            || !(1..=14).contains(&mip_levels)
-            || !(1..=256).contains(&array_layers)
-        {
+        let is_depth_fmt = (124..=130).contains(&format);
+        let ok_2d = image_type == 1
+            && depth == 1
+            && (1..=4096).contains(&width)
+            && (1..=4096).contains(&height)
+            && (1..=14).contains(&mip_levels)
+            && (1..=256).contains(&array_layers);
+        let ok_3d = image_type == 2
+            && (1..=256).contains(&depth)
+            && array_layers == 1
+            && mip_levels == 1
+            && samples == 1
+            && !is_bc_vk_format(format as i32)
+            && !is_depth_fmt
+            && (1..=4096).contains(&width)
+            && (1..=4096).contains(&height)
+            && flags.is_empty();
+        if !ok_2d && !ok_3d {
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
         match samples {
@@ -7486,7 +7560,7 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements(
         .map(|img| {
             let bpp = bpp_for_vk_format(img.format) as u64;
             let samples = u32::from(img.samples.max(1));
-            if is_fg && img.image_type == 1 {
+            if is_fg && (img.image_type == 1 || img.image_type == 2) {
                 if let Some(blk_bytes) = bc_block_bytes(img.format as i32) {
                     let mut one_layer = 0u64;
                     for l in 0..img.mip_levels {
@@ -7522,7 +7596,8 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements(
                         let pitch = (lw.saturating_mul(bpp)).next_multiple_of(256);
                         one_layer = one_layer.saturating_add(pitch.saturating_mul(lh));
                     }
-                    let logical = one_layer.saturating_mul(img.array_layers as u64);
+                    let slices = u64::from(img.depth.max(img.array_layers).max(1));
+                    let logical = one_layer.saturating_mul(slices);
                     let is_color_4bpp = i32::try_from(img.format).is_ok_and(|raw| {
                         matches!(
                             ash::vk::Format::from_raw(raw),
@@ -7543,7 +7618,9 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements(
                                 | ash::vk::Format::B10G11R11_UFLOAT_PACK32
                         )
                     });
-                    if img.width >= 64
+                    if img.image_type == 1
+                        && img.depth == 1
+                        && img.width >= 64
                         && img.height >= 64
                         && (img.width > 64 || img.height > 64)
                         && img.mip_levels == 1
@@ -7554,7 +7631,9 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements(
                         let by = (img.height as u64).div_ceil(128);
                         (bx.saturating_mul(by).saturating_mul(65_536), 65_536u64)
                     } else {
-                        let min_alloc = if img.width <= 64
+                        let min_alloc = if img.image_type == 1
+                            && img.depth == 1
+                            && img.width <= 64
                             && img.height <= 64
                             && img.mip_levels == 1
                             && img.array_layers == 1
@@ -7564,7 +7643,7 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements(
                         } else {
                             logical
                         };
-                        (min_alloc.next_multiple_of(4096), 256u64)
+                        (min_alloc.max(4096).next_multiple_of(4096), 256u64)
                     }
                 }
             } else {
@@ -7883,8 +7962,14 @@ pub unsafe extern "C" fn vkCreateImageView(
             ash::vk::ImageViewType::TYPE_2D => aqueduct_gpu::payloads::WireImageViewType::Tex2D,
             ash::vk::ImageViewType::TYPE_2D_ARRAY => aqueduct_gpu::payloads::WireImageViewType::Tex2DArray,
             ash::vk::ImageViewType::CUBE => aqueduct_gpu::payloads::WireImageViewType::Cube,
+            ash::vk::ImageViewType::TYPE_3D => aqueduct_gpu::payloads::WireImageViewType::Tex3D,
             _ => return VK_ERROR_FORMAT_NOT_SUPPORTED,
         };
+        if view_type == aqueduct_gpu::payloads::WireImageViewType::Tex3D
+            && (img_snap.image_type != 2 || base_array_layer != 0 || layer_count != 1)
+        {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         let level_count = if sr.level_count == ash::vk::REMAINING_MIP_LEVELS {
             img_snap.mip_levels.saturating_sub(sr.base_mip_level)
         } else {
@@ -14804,20 +14889,25 @@ pub unsafe extern "C" fn vkCreateAccelerationStructureKHR(
     };
 
     // SAFETY: `dev.instance` is null or borrows the live owning AtriumInstance.
-    let device_address = if let Some(client_mu) = unsafe { dev.instance.as_ref() }.and_then(|i| i.client.as_ref()) {
-        let Some(bid) = buffer_id else { return VK_ERROR_INITIALIZATION_FAILED; };
-        let payload = aqueduct_gpu::payloads::AsCreatePayload {
-            as_id,
-            buffer_id: bid,
-            offset: info.offset,
-            size: info.size,
-            kind,
-            create_flags: info.create_flags.as_raw(),
-        };
-        let Ok(mut client) = client_mu.lock() else { return VK_ERROR_DEVICE_LOST; };
-        match client.create_acceleration_structure_with_id(payload) {
-            Ok(resp) => resp.device_address,
-            Err(_) => return VK_ERROR_INITIALIZATION_FAILED,
+    let (device_address, daemon_created) = if let Some(client_mu) = unsafe { dev.instance.as_ref() }.and_then(|i| i.client.as_ref()) {
+        if let Some(bid) = buffer_id {
+            let payload = aqueduct_gpu::payloads::AsCreatePayload {
+                as_id,
+                buffer_id: bid,
+                offset: info.offset,
+                size: info.size,
+                kind,
+                create_flags: info.create_flags.as_raw(),
+            };
+            let Ok(mut client) = client_mu.lock() else { return VK_ERROR_DEVICE_LOST; };
+            match client.create_acceleration_structure_with_id(payload) {
+                Ok(resp) => (resp.device_address, true),
+                Err(_) => return VK_ERROR_INITIALIZATION_FAILED,
+            }
+        } else {
+            // Vulkan allows creating the acceleration structure before vkBindBufferMemory;
+            // defer OP_GPU_AS_CREATE until vkBindBufferMemory attaches the daemon buffer.
+            (0, false)
         }
     } else {
         let base = buf_bda
@@ -14825,7 +14915,7 @@ pub unsafe extern "C" fn vkCreateAccelerationStructureKHR(
         let Some(va) = base.checked_add(info.offset).filter(|&v| v < (1u64 << 48)) else {
             return VK_ERROR_INITIALIZATION_FAILED;
         };
-        va
+        (va, true)
     };
 
     let handle = u64::from(as_id.raw());
@@ -14838,7 +14928,9 @@ pub unsafe extern "C" fn vkCreateAccelerationStructureKHR(
                 offset: info.offset,
                 size: info.size,
                 kind,
+                create_flags: info.create_flags.as_raw(),
                 device_address,
+                daemon_created,
             },
         );
     } else {
@@ -14875,10 +14967,12 @@ pub unsafe extern "C" fn vkDestroyAccelerationStructureKHR(
         .ok()
         .and_then(|mut m| m.remove(&acceleration_structure));
     if let Some(entry) = removed {
-        // SAFETY: `dev.instance` is null or borrows the live owning AtriumInstance.
-        if let Some(client_mu) = unsafe { dev.instance.as_ref() }.and_then(|i| i.client.as_ref()) {
-            if let Ok(mut client) = client_mu.lock() {
-                let _ = client.destroy_acceleration_structure(entry.as_id);
+        if entry.daemon_created {
+            // SAFETY: `dev.instance` is null or borrows the live owning AtriumInstance.
+            if let Some(client_mu) = unsafe { dev.instance.as_ref() }.and_then(|i| i.client.as_ref()) {
+                if let Ok(mut client) = client_mu.lock() {
+                    let _ = client.destroy_acceleration_structure(entry.as_id);
+                }
             }
         }
     }
@@ -14912,7 +15006,7 @@ pub unsafe extern "C" fn vkGetAccelerationStructureDeviceAddressKHR(
     dev.acceleration_structures
         .lock()
         .ok()
-        .and_then(|m| m.get(&handle).map(|e| e.device_address))
+        .and_then(|m| m.get(&handle).filter(|e| e.daemon_created).map(|e| e.device_address))
         .unwrap_or(0)
 }
 
@@ -14976,7 +15070,10 @@ pub unsafe extern "C" fn vkCmdBuildAccelerationStructuresKHR(
         }
 
         let dst_handle = info.dst_acceleration_structure.as_raw();
-        let Some(dst_entry) = (dst_handle != 0).then(|| as_map.get(&dst_handle)).flatten() else {
+        let Some(dst_entry) = (dst_handle != 0)
+            .then(|| as_map.get(&dst_handle).filter(|e| e.daemon_created))
+            .flatten()
+        else {
             return;
         };
         let dst_as_id = dst_entry.as_id.raw();
@@ -14985,7 +15082,7 @@ pub unsafe extern "C" fn vkCmdBuildAccelerationStructuresKHR(
         }
         let src_handle = info.src_acceleration_structure.as_raw();
         let src_as_id = if src_handle != 0 {
-            let Some(src_entry) = as_map.get(&src_handle) else {
+            let Some(src_entry) = as_map.get(&src_handle).filter(|e| e.daemon_created) else {
                 return;
             };
             src_entry.as_id.raw()
@@ -26516,5 +26613,209 @@ devices: Vec::new(),
                 (4096, MemoryUsage::BufferBacking as u8),
             ]
         );
+    }
+
+    #[test]
+    fn full_graphics_3d_image_memory_requirements_match_linear_slice_footprint() {
+        use aqueduct_gpu::backends::GpuVendor;
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: false,
+            ray_query: false,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
+            shader_i8_i16_dot: false,
+            extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
+            timeline: std::sync::atomic::AtomicU64::new(0),
+            devices: Vec::new(),
+        };
+        let mut pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: GpuVendor::Amd,
+            backend_generation: 0x1201,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let dci = ash::vk::DeviceCreateInfo::default();
+        let mut dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkCreateDevice(&mut pd as *mut _ as VkPhysicalDevice, (&dci as *const ash::vk::DeviceCreateInfo).cast(), std::ptr::null(), &mut dev) },
+            VK_SUCCESS
+        );
+
+        let mut img_small: u64 = 0;
+        let ci_small = ash::vk::ImageCreateInfo::default()
+            .image_type(ash::vk::ImageType::TYPE_3D)
+            .format(ash::vk::Format::R32_UINT)
+            .extent(ash::vk::Extent3D { width: 8, height: 8, depth: 2 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(ash::vk::SampleCountFlags::TYPE_1)
+            .tiling(ash::vk::ImageTiling::OPTIMAL)
+            .usage(ash::vk::ImageUsageFlags::STORAGE | ash::vk::ImageUsageFlags::TRANSFER_SRC | ash::vk::ImageUsageFlags::TRANSFER_DST);
+        assert_eq!(
+            unsafe { vkCreateImage(dev, (&ci_small as *const ash::vk::ImageCreateInfo).cast(), std::ptr::null(), &mut img_small) },
+            VK_SUCCESS
+        );
+        let mut req_small = ash::vk::MemoryRequirements::default();
+        unsafe { vkGetImageMemoryRequirements(dev, img_small, &mut req_small) };
+        assert_eq!(req_small.size, 4096);
+        assert_eq!(req_small.alignment, 256);
+
+        let mut img_slices: u64 = 0;
+        let ci_slices = ci_small.extent(ash::vk::Extent3D { width: 16, height: 16, depth: 4 });
+        assert_eq!(
+            unsafe { vkCreateImage(dev, (&ci_slices as *const ash::vk::ImageCreateInfo).cast(), std::ptr::null(), &mut img_slices) },
+            VK_SUCCESS
+        );
+        let mut req_slices = ash::vk::MemoryRequirements::default();
+        unsafe { vkGetImageMemoryRequirements(dev, img_slices, &mut req_slices) };
+        assert_eq!(req_slices.size, 16_384);
+        assert_eq!(req_slices.alignment, 256);
+
+        unsafe {
+            vkDestroyImage(dev, img_small, std::ptr::null());
+            vkDestroyImage(dev, img_slices, std::ptr::null());
+            vkDestroyDevice(dev, std::ptr::null());
+        }
+    }
+
+    #[test]
+    fn deferred_as_create_resolves_after_vk_bind_buffer_memory() {
+        use aqueduct::Connection;
+        use aqueduct_gpu::{backends::{BackendId, GpuVendor}, ids::ResourceId, payloads::*};
+        use aqueduct_gpu_client::GpuClient;
+        use aqueduct_gpu_host::{Backend, Session};
+        use ash::vk::{self, Handle};
+        use std::os::unix::net::UnixStream;
+        use std::sync::{Arc, Mutex};
+
+        struct DeferredAsBackend {
+            as_creates: Mutex<Vec<AsCreatePayload>>,
+        }
+        impl Backend for DeferredAsBackend {
+            fn identity(&self) -> BackendId { BackendId::new(GpuVendor::Amd, 0x1201) }
+            fn caps(&self) -> u64 {
+                HandshakeResponse::CAPS_CHECKED_COMPUTE
+                    | HandshakeResponse::CAPS_CHECKED_GRAPHICS
+                    | HandshakeResponse::CAPS_FULL_GRAPHICS
+                    | HandshakeResponse::CAPS_BUFFER_DEVICE_ADDRESS
+                    | HandshakeResponse::CAPS_RAY_QUERY
+            }
+            fn max_frame_bytes(&self) -> u32 { 4 * 1024 * 1024 }
+            fn max_fences_inflight(&self) -> u32 { 8 }
+            fn allocate_memory(&self, _: u64, _: u8) -> [u8; 32] { [0x33; 32] }
+            fn buffer_create_checked_with_usage(&self, _: ResourceId, _: u64, _: u8) -> Result<(), String> { Ok(()) }
+            fn buffer_write_bytes(&self, _: ResourceId, _: u64, _: &[u8]) -> Result<(), String> { Ok(()) }
+            fn submit_frame(&self, _: ResourceId, _: u64, _: &[u8]) -> bool { true }
+            fn as_create(&self, req: &AsCreatePayload) -> Result<u64, String> {
+                self.as_creates.lock().unwrap().push(req.clone());
+                Ok(0x4000_0000 + req.offset)
+            }
+        }
+
+        let (app_sock, srv_sock) = UnixStream::pair().unwrap();
+        let backend = Arc::new(DeferredAsBackend { as_creates: Mutex::new(Vec::new()) });
+        let backend_view = Arc::clone(&backend);
+        let srv = std::thread::spawn(move || {
+            Session::new(Connection::wrap(srv_sock).unwrap(), backend).run()
+        });
+        let mut client = GpuClient::new(Connection::wrap(app_sock).unwrap());
+        let _ = client.handshake(ClientKind::VulkanIcd).unwrap();
+
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: Some(Mutex::new(client)),
+            checked_compute: true,
+            checked_graphics: true,
+            vertex_color: true,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: true,
+            ray_query: true,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: true,
+            gpu_queries: true,
+            draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
+            shader_i8_i16_dot: false,
+            extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
+            timeline: std::sync::atomic::AtomicU64::new(0),
+            devices: Vec::new(),
+        };
+        let mut pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: GpuVendor::Amd,
+            backend_generation: 0x1201,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let dci = vk::DeviceCreateInfo::default();
+        let mut dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkCreateDevice(&mut pd as *mut _ as VkPhysicalDevice, (&dci as *const vk::DeviceCreateInfo).cast(), std::ptr::null(), &mut dev) },
+            VK_SUCCESS
+        );
+
+        let mut buf: u64 = 0;
+        let bci = vk::BufferCreateInfo::default()
+            .size(8192)
+            .usage(vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS);
+        assert_eq!(unsafe { vkCreateBuffer(dev, (&bci as *const vk::BufferCreateInfo).cast(), std::ptr::null(), &mut buf) }, VK_SUCCESS);
+
+        // Create AS before vkBindBufferMemory!
+        let mut as_h: u64 = 0;
+        let asci = vk::AccelerationStructureCreateInfoKHR::default()
+            .buffer(vk::Buffer::from_raw(buf))
+            .offset(256)
+            .size(4096)
+            .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL);
+        assert_eq!(
+            unsafe { vkCreateAccelerationStructureKHR(dev, (&asci as *const vk::AccelerationStructureCreateInfoKHR).cast(), std::ptr::null(), &mut as_h) },
+            VK_SUCCESS
+        );
+        assert_ne!(as_h, 0);
+        // Deferred: not yet sent to daemon before memory bind.
+        assert!(backend_view.as_creates.lock().unwrap().is_empty());
+
+        let mut mem: u64 = 0;
+        let ai = vk::MemoryAllocateInfo::default().allocation_size(8192).memory_type_index(0);
+        assert_eq!(unsafe { vkAllocateMemory(dev, (&ai as *const vk::MemoryAllocateInfo).cast(), std::ptr::null(), &mut mem) }, VK_SUCCESS);
+        assert_eq!(unsafe { vkBindBufferMemory(dev, buf, mem, 0) }, VK_SUCCESS);
+
+        let creates = backend_view.as_creates.lock().unwrap();
+        assert_eq!(creates.len(), 1);
+        assert_eq!(creates[0].offset, 256);
+        assert_eq!(creates[0].size, 4096);
+        drop(creates);
+
+        let info = vk::AccelerationStructureDeviceAddressInfoKHR::default()
+            .acceleration_structure(vk::Handle::from_raw(as_h));
+        let va = unsafe { vkGetAccelerationStructureDeviceAddressKHR(dev, (&info as *const vk::AccelerationStructureDeviceAddressInfoKHR).cast()) };
+        assert_eq!(va, 0x4000_0100);
+
+        unsafe {
+            vkDestroyAccelerationStructureKHR(dev, as_h, std::ptr::null());
+            vkDestroyBuffer(dev, buf, std::ptr::null());
+            vkFreeMemory(dev, mem, std::ptr::null());
+            vkDestroyDevice(dev, std::ptr::null());
+        }
+        inst.client.take();
+        srv.join().unwrap().unwrap();
     }
 }

@@ -553,6 +553,16 @@ pub enum Op {
         /// Byte offset from `base` to the leaf pointee.
         byte_offset: u32,
     },
+    /// SPIR-V's `OpArrayLength`: element count of the trailing
+    /// `OpTypeRuntimeArray` member of a storage-buffer struct.
+    ArrayLength {
+        /// Pointer to the enclosing storage-buffer block struct.
+        base: Value,
+        /// Byte offset of the runtime-array member within the struct.
+        member_offset: u32,
+        /// Array element stride in bytes (`ArrayStride` or element size).
+        array_stride: u32,
+    },
     /// Dynamic pointer offset.  Produces `base + index *
     /// stride`, used by the frontend when an SPIR-V
     /// OpAccessChain index isn't a compile-time constant
@@ -1420,7 +1430,8 @@ impl Op {
             | FConvert(a, _) | Bitcast(a, _) | AtomicLoad(a) | ImageQuerySize(a)
             | DPdx(a) | DPdy(a) | Fwidth(a) | ReturnValue(a)
             | BranchCond { cond: a, .. } | Switch { selector: a, .. }
-            | AccessChain { base: a, .. } | VectorExtract { vector: a, .. }
+            | AccessChain { base: a, .. } | ArrayLength { base: a, .. }
+            | VectorExtract { vector: a, .. }
             | Derivative { value: a, .. } => out.push(a.id),
 
             IAdd(a, b) | ISub(a, b) | IMul(a, b) | UDiv(a, b) | SDiv(a, b)

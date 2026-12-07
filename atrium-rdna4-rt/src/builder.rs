@@ -476,6 +476,219 @@ pub fn build_blas(tris: &[TriangleInput], opts: BuildOptions) -> Result<BuiltBvh
     )
 }
 
+/// Procedural axis-aligned bounding box input for [`build_blas_aabbs`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AabbInput {
+    /// Minimum `[x, y, z]` corner in BLAS object space.
+    pub min: [f32; 3],
+    /// Maximum `[x, y, z]` corner in BLAS object space.
+    pub max: [f32; 3],
+    /// 30-bit geometry index.
+    pub geom_id: u32,
+    /// 29-bit primitive index within `geom_id`.
+    pub prim_id: u32,
+    /// Whether `VK_GEOMETRY_OPAQUE_BIT_KHR` is set on the geometry.
+    pub opaque: bool,
+}
+
+/// Build a GFX12 BVH8 bottom-level acceleration structure from procedural AABBs.
+pub fn build_blas_aabbs(aabbs: &[AabbInput], opts: BuildOptions) -> Result<BuiltBvh, RtError> {
+    if (opts.base_va & 0xff) != 0 {
+        return Err(RtError::UnalignedAddress {
+            what: "BuildOptions.base_va",
+            va: opts.base_va,
+            required_align: 256,
+        });
+    }
+    if aabbs.len() > MAX_PRIMITIVES {
+        return Err(RtError::OutOfBounds {
+            what: "AABB count",
+            value: aabbs.len() as u64,
+            max: MAX_PRIMITIVES as u64,
+        });
+    }
+    if aabbs.is_empty() {
+        return Ok(empty_bvh(AccelStructKind::BottomLevel, opts.base_va));
+    }
+
+    let mut items: Vec<BuildItem> = Vec::with_capacity(aabbs.len());
+    let mut scene_min = [f32::INFINITY; 3];
+    let mut scene_max = [f32::NEG_INFINITY; 3];
+    for aabb in aabbs {
+        for axis in 0..3 {
+            if !aabb.min[axis].is_finite() || !aabb.max[axis].is_finite() || aabb.min[axis] > aabb.max[axis] {
+                return Err(RtError::InvalidEncoding {
+                    what: "invalid AABB bounds",
+                    raw: aabb.min[axis].to_bits(),
+                });
+            }
+            scene_min[axis] = scene_min[axis].min(aabb.min[axis]);
+            scene_max[axis] = scene_max[axis].max(aabb.max[axis]);
+        }
+        items.push(BuildItem {
+            min: aabb.min,
+            max: aabb.max,
+            centroid: [
+                0.5 * (aabb.min[0] + aabb.max[0]),
+                0.5 * (aabb.min[1] + aabb.max[1]),
+                0.5 * (aabb.min[2] + aabb.max[2]),
+            ],
+        });
+    }
+
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    let mut bin_nodes = Vec::with_capacity(items.len() * 2);
+    let root_bin = match opts.quality {
+        BuildQuality::HighQualitySah => {
+            build_sah_recursive(&items, &mut order, 0, items.len(), 1, &mut bin_nodes)
+        }
+        BuildQuality::FastLbvh => build_lbvh(&items, &mut order, 1, &mut bin_nodes),
+    };
+
+    let mut node_dwords: Vec<[u32; 32]> = Vec::with_capacity(aabbs.len() * 2);
+    let mut internal_count = 0u32;
+    let mut leaf_count = 0u32;
+
+    node_dwords.push([0u32; 32]);
+    internal_count += 1;
+
+    struct PendingBox {
+        slot: usize,
+        children: Vec<usize>,
+        parent_ptr: u32,
+        child_index: u8,
+    }
+
+    let root_children = match &bin_nodes[root_bin] {
+        BinNode::Leaf { .. } => vec![root_bin],
+        BinNode::Internal { .. } => collect_8_children(&bin_nodes, root_bin),
+    };
+
+    let mut queue = VecDeque::with_capacity(aabbs.len() + 1);
+    queue.push_back(PendingBox {
+        slot: 0,
+        children: root_children,
+        parent_ptr: INVALID_NODE,
+        child_index: 0,
+    });
+
+    while let Some(pending) = queue.pop_front() {
+        let mut child_inputs = Vec::with_capacity(pending.children.len());
+        let mut internal_children = Vec::new();
+        let mut leaf_children = Vec::new();
+
+        for (c_idx, &bin_idx) in pending.children.iter().enumerate() {
+            match &bin_nodes[bin_idx] {
+                BinNode::Internal { min, max, .. } => {
+                    internal_children.push((c_idx as u8, bin_idx, *min, *max));
+                }
+                BinNode::Leaf { start, end, min, max } => {
+                    if end - start != 1 {
+                        return Err(RtError::OutOfBounds {
+                            what: "procedural BLAS leaf count",
+                            value: (end - start) as u64,
+                            max: 1,
+                        });
+                    }
+                    let aabb_idx = order[*start];
+                    leaf_children.push((aabb_idx, *min, *max));
+                }
+            }
+        }
+
+        let parent_self_ptr = pack_node_ptr(
+            (ACCEL_HEADER_BYTES + pending.slot * NODE_ALIGN_BYTES) as u64,
+            NodeType::BoxQuantizedBvh8,
+        )?;
+
+        let internal_base_slot = node_dwords.len();
+        let internal_base_ptr = if internal_children.is_empty() {
+            INVALID_NODE
+        } else {
+            let off = (ACCEL_HEADER_BYTES + internal_base_slot * NODE_ALIGN_BYTES) as u64;
+            pack_node_ptr(off, NodeType::BoxQuantizedBvh8)?
+        };
+
+        for (c_idx, bin_idx, _, _) in &internal_children {
+            let child_slot = node_dwords.len();
+            node_dwords.push([0u32; 32]);
+            internal_count += 1;
+            let grand_children = collect_8_children(&bin_nodes, *bin_idx);
+            queue.push_back(PendingBox {
+                slot: child_slot,
+                children: grand_children,
+                parent_ptr: parent_self_ptr,
+                child_index: *c_idx,
+            });
+        }
+
+        let leaf_base_slot = node_dwords.len();
+        let leaf_base_ptr = if leaf_children.is_empty() {
+            INVALID_NODE
+        } else {
+            let off = (ACCEL_HEADER_BYTES + leaf_base_slot * NODE_ALIGN_BYTES) as u64;
+            pack_node_ptr(off, NodeType::Procedural)?
+        };
+
+        for (aabb_idx, _, _) in &leaf_children {
+            let aabb = aabbs[*aabb_idx];
+            let mut dw = [0u32; NODE_DWORDS];
+            dw[0] = aabb.prim_id;
+            dw[1] = aabb.geom_id;
+            dw[2] = u32::from(aabb.opaque);
+            node_dwords.push(dw);
+            leaf_count += 1;
+        }
+
+        for &bin_idx in &pending.children {
+            match &bin_nodes[bin_idx] {
+                BinNode::Internal { min, max, .. } => {
+                    child_inputs.push(BoxChildInput {
+                        min: *min,
+                        max: *max,
+                        node_type: NodeType::BoxQuantizedBvh8,
+                        node_range: 1,
+                        instance_mask: 0xff,
+                        culling_flags: 0,
+                    });
+                }
+                BinNode::Leaf { min, max, .. } => {
+                    child_inputs.push(BoxChildInput {
+                        min: *min,
+                        max: *max,
+                        node_type: NodeType::Procedural,
+                        node_range: 1,
+                        instance_mask: 0xff,
+                        culling_flags: 0,
+                    });
+                }
+            }
+        }
+
+        let box_node = QuantizedBvh8BoxNode::from_children(
+            internal_base_ptr,
+            leaf_base_ptr,
+            pending.parent_ptr,
+            pending.child_index,
+            &child_inputs,
+        )?;
+        node_dwords[pending.slot] = box_node.pack();
+    }
+
+    finalize_built_bvh(
+        AccelStructKind::BottomLevel,
+        ROOT_NODE_PTR,
+        opts.base_va,
+        scene_min,
+        scene_max,
+        internal_count,
+        leaf_count,
+        aabbs.len() as u32,
+        &node_dwords,
+        Vec::new(),
+    )
+}
+
 /// Build a GFX12 BVH8 TLAS from [`InstanceInput`] entries.
 pub fn build_tlas(instances: &[InstanceInput], opts: BuildOptions) -> Result<BuiltBvh, RtError> {
     if (opts.base_va & 0xff) != 0 {

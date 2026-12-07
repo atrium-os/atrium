@@ -1133,6 +1133,34 @@ impl<'a> Builder<'a> {
                 let m = self.emit(r, Ty::I32, Op::Bin(BinOp::IMul, i, k));
                 Val::Ptr(s, self.emit(r, Ty::I32, Op::Bin(BinOp::IAdd, o, m)))
             }
+            S::ArrayLength { base, member_offset, array_stride } => {
+                if *array_stride == 0 {
+                    return malformed("ArrayLength stride must be non-zero");
+                }
+                let (Space::Buffer { set, binding }, o) = self.ptr(base)? else {
+                    return malformed("ArrayLength base must be a StorageBuffer pointer");
+                };
+                let ptr_off = self
+                    .consts
+                    .iter()
+                    .find_map(|(&(bits, ty), &vid)| (vid == o && ty == Ty::I32).then_some(bits))
+                    .ok_or_else(|| {
+                        BuildError::Unsupported("ArrayLength with dynamic base offset".into())
+                    })?;
+                let total_member_offset = member_offset
+                    .checked_add(ptr_off)
+                    .ok_or_else(|| BuildError::Malformed("ArrayLength offset overflow".into()))?;
+                Val::V(self.emit(
+                    r,
+                    Ty::I32,
+                    Op::ArrayLength {
+                        set,
+                        binding,
+                        member_offset: total_member_offset,
+                        array_stride: *array_stride,
+                    },
+                ))
+            }
             S::LocalAlloc { bytes, .. } => {
                 if matches!(
                     inst.result.as_ref().map(|v| &v.ty),
@@ -1592,7 +1620,18 @@ impl<'a> Builder<'a> {
                     SK::ObjectRayOrigin => RayQueryField::ObjectRayOrigin,
                     SK::ObjectRayDirection => RayQueryField::ObjectRayDirection,
                 };
-                let committed = committed.as_ref().map(|c| self.val(c)).transpose()?;
+                let committed = committed
+                    .as_ref()
+                    .map(|c| {
+                        let v = self.val(c)?;
+                        if self.out.ty(v) == Ty::BOOL {
+                            Ok(v)
+                        } else {
+                            let zero = self.konst(0, Ty::I32);
+                            Ok(self.emit(r, Ty::BOOL, Op::Cmp(CmpOp::INe, v, zero)))
+                        }
+                    })
+                    .transpose()?;
                 Val::V(self.emit(r, rt()?, Op::RayQueryGet { rq, field, committed }))
             }
             S::TraceRay { accel_struct, ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max, payload } => {

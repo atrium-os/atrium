@@ -160,6 +160,7 @@ fn translate_one(
     // the SpvOp::Variable arm. Capped at 4 KiB (sandbox).
     let mut scratch_bytes: u32 = 0;
     let mut idx_state = IndexedState::default();
+    let mut struct_ssa: HashMap<Word, Vec<Value>> = HashMap::new();
 
     let mut label_to_block_id: HashMap<Word, BlockId> = HashMap::new();
     for (i, spv_block) in spv.blocks.iter().enumerate() {
@@ -272,6 +273,7 @@ fn translate_one(
                 &mut ptr_pointee,
                 &mut scratch_bytes,
                 &mut idx_state,
+                &mut struct_ssa,
                 source_offset,
             )?;
             spv_inst_index += 1;
@@ -417,6 +419,7 @@ fn translate_inst_with_cfg(
     ptr_pointee: &mut HashMap<Word, Word>,
     scratch_bytes: &mut u32,
     idx_state: &mut IndexedState,
+    struct_ssa: &mut HashMap<Word, Vec<Value>>,
     source_spirv_offset: u32,
 ) -> Result<(), FrontendError> {
     match spv_inst.class.opcode {
@@ -509,7 +512,7 @@ fn translate_inst_with_cfg(
         _ => translate_inst(
             spv_inst, types, constants, iface, label_to_block_id,
             id_map, next_value_id, insts, ptr_pointee, scratch_bytes,
-            idx_state, source_spirv_offset,
+            idx_state, struct_ssa, source_spirv_offset,
         ),
     }
 }
@@ -534,6 +537,7 @@ fn translate_inst(
     ptr_pointee: &mut HashMap<Word, Word>,
     scratch_bytes: &mut u32,
     idx_state: &mut IndexedState,
+    struct_ssa: &mut HashMap<Word, Vec<Value>>,
     source_spirv_offset: u32,
 ) -> Result<(), FrontendError> {
 
@@ -616,6 +620,93 @@ fn translate_inst(
         SpvOp::Store => {
             let ptr_id = expect_id(&spv_inst.operands, 0)?;
             let value_id = expect_id(&spv_inst.operands, 1)?;
+            if let Some(fields) = struct_ssa.get(&value_id).cloned() {
+                let pointee_id = iface
+                    .variables
+                    .get(&ptr_id)
+                    .map(|&(_, p)| p)
+                    .or_else(|| ptr_pointee.get(&ptr_id).copied())
+                    .ok_or_else(|| FrontendError::Unsupported(format!(
+                        "struct Store into untracked pointer id {ptr_id}"
+                    )))?;
+                let member_offs = compute_struct_member_layouts(pointee_id, types, constants, iface)?;
+                if member_offs.len() != fields.len() {
+                    return Err(FrontendError::Malformed(format!(
+                        "struct Store field count mismatch ({} vs {})",
+                        fields.len(),
+                        member_offs.len(),
+                    )));
+                }
+                if let Some(buf) = idx_state.indexed_buf_ptrs.get(&ptr_id).cloned() {
+                    for (field_val, (_, member_off)) in fields.into_iter().zip(member_offs) {
+                        let base_off = buf.const_offset.checked_add(member_off).ok_or_else(|| {
+                            FrontendError::Malformed("indexed struct Store offset overflow".into())
+                        })?;
+                        let offset = materialize_indexed_offset(
+                            base_off,
+                            buf.dyn_byte_offset.as_ref(),
+                            source_spirv_offset,
+                            insts,
+                            next_value_id,
+                        );
+                        insts.push(Inst {
+                            op: Op::StoreIndexed {
+                                set: buf.set,
+                                binding: buf.binding,
+                                array_index: buf.array_index.clone(),
+                                non_uniform: buf.non_uniform,
+                                offset,
+                                value: field_val,
+                            },
+                            result: None,
+                            source_spirv_offset,
+                        });
+                    }
+                    return Ok(());
+                }
+                let ptr_value = match resolve_variable(
+                    ptr_id, types, iface, id_map, next_value_id,
+                )? {
+                    Some(v) => v,
+                    None => resolve_value(
+                        ptr_id, types, constants, id_map, next_value_id, insts,
+                        source_spirv_offset,
+                    )?,
+                };
+                let ptr_sc = match &ptr_value.ty {
+                    Type::Pointer(sc, _) => *sc,
+                    other => return Err(FrontendError::Malformed(format!(
+                        "struct Store target is not a pointer: {other:?}"
+                    ))),
+                };
+                for (field_val, (_, member_off)) in fields.into_iter().zip(member_offs) {
+                    let field_ptr = if member_off == 0 {
+                        ptr_value.clone()
+                    } else {
+                        let pid = ValueId(*next_value_id);
+                        *next_value_id += 1;
+                        let pv = Value {
+                            id: pid,
+                            ty: Type::Pointer(ptr_sc, Box::new(field_val.ty.clone())),
+                        };
+                        insts.push(Inst {
+                            op: Op::AccessChain {
+                                base: ptr_value.clone(),
+                                byte_offset: member_off,
+                            },
+                            result: Some(pv.clone()),
+                            source_spirv_offset,
+                        });
+                        pv
+                    };
+                    insts.push(Inst {
+                        op: Op::Store { ptr: field_ptr, value: field_val },
+                        result: None,
+                        source_spirv_offset,
+                    });
+                }
+                return Ok(());
+            }
             if let Some(buf) = idx_state.indexed_buf_ptrs.get(&ptr_id).cloned() {
                 let offset = materialize_indexed_offset(
                     buf.const_offset,
@@ -2169,6 +2260,10 @@ fn translate_inst(
             if let Some(&pt) = ptr_pointee.get(&src_id) {
                 ptr_pointee.insert(result_id, pt);
             }
+            if let Some(fields) = struct_ssa.get(&src_id).cloned() {
+                struct_ssa.insert(result_id, fields);
+                return Ok(());
+            }
             let src = resolve_value(src_id, types, constants, id_map,
                 next_value_id, insts, source_spirv_offset)?;
             if let Some((set, binding, idx, prev_nu)) = idx_state.indexed_image_handles.get(&src_id).cloned() {
@@ -2255,15 +2350,42 @@ fn translate_inst(
             let result_type_id = spv_inst.result_type.ok_or_else(||
                 FrontendError::Malformed(
                     "CompositeExtract without result type".to_string()))?;
-            let ty = types.get(result_type_id)?.clone();
             let composite_id = expect_id(&spv_inst.operands, 0)?;
-            // Exactly one literal index for the vector case.
             let indices: Vec<u32> = spv_inst.operands[1..].iter()
                 .filter_map(|o| match o {
                     Operand::LiteralBit32(v) => Some(*v),
                     _ => None,
                 })
                 .collect();
+            if let Some(fields) = struct_ssa.get(&composite_id).cloned() {
+                let member_idx = *indices.first().ok_or_else(|| FrontendError::Malformed(
+                    "CompositeExtract on struct missing member index".into()
+                ))? as usize;
+                let member_val = fields.get(member_idx).cloned().ok_or_else(|| FrontendError::Malformed(format!(
+                    "CompositeExtract struct index {member_idx} out of range ({} fields)",
+                    fields.len(),
+                )))?;
+                match indices.len() {
+                    1 => {
+                        id_map.insert(result_id, member_val);
+                        return Ok(());
+                    }
+                    2 => {
+                        let ty = types.get(result_type_id)?.clone();
+                        let result = alloc_or_get_result(result_id, ty, id_map, next_value_id);
+                        insts.push(Inst {
+                            op: Op::VectorExtract { vector: member_val, index: indices[1] },
+                            result: Some(result),
+                            source_spirv_offset,
+                        });
+                        return Ok(());
+                    }
+                    n => return Err(FrontendError::Unsupported(format!(
+                        "CompositeExtract on struct with {n} indices unsupported"
+                    ))),
+                }
+            }
+            let ty = types.get(result_type_id)?.clone();
             if indices.len() != 1 {
                 return Err(FrontendError::Unsupported(format!(
                     "CompositeExtract with {} indices; only single-level \
@@ -2282,13 +2404,8 @@ fn translate_inst(
             Ok(())
         }
 
-        // OpCompositeConstruct: build a vector (or
-        // matrix; matrices not supported yet) from N
-        // element Values. Per the IR's ConstVec doc:
-        // "elements may be runtime-computed Values, not
-        // just constants" — the name has a Const prefix
-        // for historical reasons but the semantics match
-        // SPIR-V's OpCompositeConstruct exactly.
+        // OpCompositeConstruct: build a vector (or struct SSA tuple)
+        // from N element Values.
         SpvOp::CompositeConstruct => {
             let result_id = spv_inst.result_id.ok_or_else(||
                 FrontendError::Malformed(
@@ -2296,7 +2413,9 @@ fn translate_inst(
             let result_type_id = spv_inst.result_type.ok_or_else(||
                 FrontendError::Malformed(
                     "CompositeConstruct without result type".to_string()))?;
-            let ty = types.get(result_type_id)?.clone();
+            let is_struct = types
+                .get_raw(result_type_id)
+                .is_ok_and(|raw| raw.class.opcode == SpvOp::TypeStruct);
             let mut elements = Vec::with_capacity(spv_inst.operands.len());
             for op in &spv_inst.operands {
                 let elem_id = match op {
@@ -2311,6 +2430,11 @@ fn translate_inst(
                 )?;
                 elements.push(v);
             }
+            if is_struct {
+                struct_ssa.insert(result_id, elements);
+                return Ok(());
+            }
+            let ty = types.get(result_type_id)?.clone();
             let result = alloc_or_get_result(result_id, ty, id_map, next_value_id);
             insts.push(Inst {
                 op: Op::ConstVec(elements),
@@ -2570,17 +2694,14 @@ fn translate_inst(
                 (base_value, pointee)
             };
 
-            // Captured dynamic step (if any).  Today we
-            // support exactly ONE non-constant index, and it
-            // must be the LAST index, stepping into a
-            // RuntimeArray member.  This matches the
-            // canonical `ssbo.data[i]` shape; richer dynamic
-            // chains land as needed.
+            // Captured dynamic steps (if any). Supports any mix of constant
+            // and non-constant array/vector indices, accumulating all
+            // constant member/element/component offsets into `byte_offset`
+            // and applying each `PtrOffsetDynamic` step on top.
             let mut byte_offset: u32 = 0;
-            let mut dynamic_step: Option<(Word, u32, Option<u32>)> = None;
+            let mut dynamic_steps: Vec<(Word, u32, Option<u32>)> = Vec::new();
             let operands: Vec<&Operand> = spv_inst.operands.iter().skip(1).collect();
-            for (step_i, op) in operands.iter().enumerate() {
-                let is_last = step_i == operands.len() - 1;
+            for op in &operands {
                 let idx_id = match op {
                     Operand::IdRef(id) => *id,
                     other => return Err(FrontendError::Malformed(format!(
@@ -2588,73 +2709,86 @@ fn translate_inst(
                     ))),
                 };
                 let idx_const_opt = constants.get(idx_id);
-                if idx_const_opt.is_none() && is_last {
-                    // Dynamic last-index path.  Step through
-                    // a RuntimeArray (or sized Array) pointee:
-                    // record (element_type, stride) so the
-                    // dynamic op can pick the right address
-                    // arithmetic.
+                if idx_const_opt.is_none() {
                     let raw = types.get_raw(current_pointee_id)
                         .map_err(|_| FrontendError::Unsupported(format!(
                             "dynamic AccessChain index but pointee \
-                             type {current_pointee_id} is not an array \
+                             type {current_pointee_id} is not an array/vector \
                              (no raw type info)",
                         )))?;
-                    let elem_type_id = match raw.class.opcode {
+                    let (elem_type_id, stride, arr_len) = match raw.class.opcode {
                         rspirv::spirv::Op::TypeRuntimeArray
-                        | rspirv::spirv::Op::TypeArray => match raw.operands.first() {
-                            Some(Operand::IdRef(id)) => *id,
-                            other => return Err(FrontendError::Malformed(format!(
-                                "Array type missing element id: {other:?}",
-                            ))),
-                        },
+                        | rspirv::spirv::Op::TypeArray => {
+                            let elem_type_id = match raw.operands.first() {
+                                Some(Operand::IdRef(id)) => *id,
+                                other => return Err(FrontendError::Malformed(format!(
+                                    "Array type missing element id: {other:?}",
+                                ))),
+                            };
+                            let stride = types.array_stride(current_pointee_id).unwrap_or_else(|| {
+                                let sz = crate::interface::ir_type_size_bytes_for(
+                                    &types.types, elem_type_id);
+                                if sz != 0 {
+                                    sz
+                                } else {
+                                    local_type_size(types, constants, elem_type_id).unwrap_or(0)
+                                }
+                            });
+                            if stride == 0 {
+                                return Err(FrontendError::Unsupported(format!(
+                                    "dynamic AccessChain element type {elem_type_id} \
+                                     has no IR size and no ArrayStride decoration",
+                                )));
+                            }
+                            let arr_len: Option<u32> =
+                                if raw.class.opcode == rspirv::spirv::Op::TypeArray {
+                                    raw.operands.get(1).and_then(|op| match op {
+                                        Operand::IdRef(id) => constants.get(*id)
+                                            .and_then(|c| match &c.kind {
+                                                ConstantKind::Scalar(
+                                                    Op::ConstInt { value, .. }) =>
+                                                    u32::try_from(*value).ok(),
+                                                _ => None,
+                                            }),
+                                        _ => None,
+                                    })
+                                } else {
+                                    None
+                                };
+                            (elem_type_id, stride, arr_len)
+                        }
+                        rspirv::spirv::Op::TypeVector => {
+                            let elem_type_id = match raw.operands.first() {
+                                Some(Operand::IdRef(id)) => *id,
+                                other => return Err(FrontendError::Malformed(format!(
+                                    "Vector type missing component id: {other:?}",
+                                ))),
+                            };
+                            let stride = crate::interface::ir_type_size_bytes_for(
+                                &types.types, elem_type_id);
+                            if stride == 0 {
+                                return Err(FrontendError::Unsupported(format!(
+                                    "dynamic AccessChain into vector of unsized component {elem_type_id}",
+                                )));
+                            }
+                            let arr_len = raw.operands.get(1).and_then(|op| match op {
+                                Operand::LiteralBit32(n) => Some(*n),
+                                _ => None,
+                            });
+                            (elem_type_id, stride, arr_len)
+                        }
                         other => return Err(FrontendError::Unsupported(format!(
                             "dynamic AccessChain through non-array pointee \
                              (opcode {other:?}) not supported",
                         ))),
                     };
-                    // Prefer the array's ArrayStride decoration
-                    // (authoritative std430 step, includes
-                    // trailing padding and covers aggregate
-                    // elements); fall back to the element's
-                    // packed leaf size for un-decorated arrays.
-                    let stride = types.array_stride(current_pointee_id)
-                        .unwrap_or_else(|| crate::interface::ir_type_size_bytes_for(
-                            &types.types, elem_type_id));
-                    if stride == 0 {
-                        return Err(FrontendError::Unsupported(format!(
-                            "dynamic AccessChain element type {elem_type_id} \
-                             has no IR size and no ArrayStride decoration",
-                        )));
-                    }
-                    // Sized array: capture the length for the
-                    // Function-scratch bounds clamp.
-                    let arr_len: Option<u32> =
-                        if raw.class.opcode == rspirv::spirv::Op::TypeArray {
-                            raw.operands.get(1).and_then(|op| match op {
-                                Operand::IdRef(id) => constants.get(*id)
-                                    .and_then(|c| match &c.kind {
-                                        ConstantKind::Scalar(
-                                            Op::ConstInt { value, .. }) =>
-                                            u32::try_from(*value).ok(),
-                                        _ => None,
-                                    }),
-                                _ => None,
-                            })
-                        } else {
-                            None
-                        };
-                    dynamic_step = Some((idx_id, stride, arr_len));
-                    // The chain now points at the array element;
-                    // record it so a chained AccessChain into a
-                    // struct element can keep walking members.
+                    dynamic_steps.push((idx_id, stride, arr_len));
                     current_pointee_id = elem_type_id;
-                    break;
+                    continue;
                 }
                 let idx_const = idx_const_opt.ok_or_else(||
                     FrontendError::Unsupported(format!(
-                        "AccessChain non-constant index id {idx_id} not in \
-                         last position or not stepping into a RuntimeArray",
+                        "AccessChain non-constant index id {idx_id}",
                     )))?;
                 let idx_val: u32 = match &idx_const.kind {
                     ConstantKind::Scalar(Op::ConstInt { value, .. }) =>
@@ -2691,8 +2825,15 @@ fn translate_inst(
                                 ))),
                             };
                             let stride = types.array_stride(current_pointee_id)
-                                .unwrap_or_else(|| crate::interface::ir_type_size_bytes_for(
-                                    &types.types, elem_type_id));
+                                .unwrap_or_else(|| {
+                                    let sz = crate::interface::ir_type_size_bytes_for(
+                                        &types.types, elem_type_id);
+                                    if sz != 0 {
+                                        sz
+                                    } else {
+                                        local_type_size(types, constants, elem_type_id).unwrap_or(0)
+                                    }
+                                });
                             if stride == 0 {
                                 return Err(FrontendError::Unsupported(format!(
                                     "constant AccessChain into Array of \
@@ -2781,80 +2922,90 @@ fn translate_inst(
 
             let result = alloc_or_get_result(result_id, result_ty.clone(),
                 id_map, next_value_id);
-            if let Some((dyn_idx_id, stride, arr_len)) = dynamic_step {
-                // Two-step emission: constant prefix
-                // AccessChain produces an intermediate
-                // pointer Value with the same result type;
-                // PtrOffsetDynamic adds index*stride to it.
-                let prefix_value = Value {
+            if !dynamic_steps.is_empty() {
+                let mut cur_ptr = Value {
                     id: ValueId(*next_value_id),
                     ty: result_ty.clone(),
                 };
                 *next_value_id += 1;
                 insts.push(Inst {
                     op: Op::AccessChain { base, byte_offset },
-                    result: Some(prefix_value.clone()),
+                    result: Some(cur_ptr.clone()),
                     source_spirv_offset,
                 });
-                let dyn_idx_val = resolve_value(
-                    dyn_idx_id, types, constants, id_map,
-                    next_value_id, insts, source_spirv_offset,
-                )?;
-                // Bounds safety: a dynamic index into an array of
-                // known length (Function, Workgroup, Uniform,
-                // PushConstant, or a sized SSBO array) is CLAMPED to
-                // the array (GLSL robustness semantics). Runtime-
-                // sized SSBO arrays have no length here; the backends
-                // check every SSBO access against the binding's size
-                // instead (docs/spec/tier2-robust-access.md).
-                let dyn_idx_val = if let Some(len) = arr_len {
-                    let push_v = |op: Op, ty: Type,
-                                  insts: &mut Vec<Inst>,
-                                  next_value_id: &mut u32| -> Value {
-                        let id = ValueId(*next_value_id);
+                let last_idx = dynamic_steps.len() - 1;
+                for (step_idx, (dyn_idx_id, stride, arr_len)) in dynamic_steps.into_iter().enumerate() {
+                    let dyn_idx_val = resolve_value(
+                        dyn_idx_id, types, constants, id_map,
+                        next_value_id, insts, source_spirv_offset,
+                    )?;
+                    // Bounds safety: a dynamic index into an array of
+                    // known length (Function, Workgroup, Uniform,
+                    // PushConstant, or a sized SSBO array) is CLAMPED to
+                    // the array (GLSL robustness semantics). Runtime-
+                    // sized SSBO arrays have no length here; the backends
+                    // check every SSBO access against the binding's size
+                    // instead (docs/spec/tier2-robust-access.md).
+                    let dyn_idx_val = if let Some(len) = arr_len {
+                        let push_v = |op: Op, ty: Type,
+                                      insts: &mut Vec<Inst>,
+                                      next_value_id: &mut u32| -> Value {
+                            let id = ValueId(*next_value_id);
+                            *next_value_id += 1;
+                            let v = Value { id, ty };
+                            insts.push(Inst {
+                                op,
+                                result: Some(v.clone()),
+                                source_spirv_offset,
+                            });
+                            v
+                        };
+                        let len_c = push_v(
+                            Op::ConstInt {
+                                value: len as i64,
+                                kind: atrium_spv_ir::IntKind::U32,
+                            },
+                            Type::U32, insts, next_value_id);
+                        let max_c = push_v(
+                            Op::ConstInt {
+                                value: (len.saturating_sub(1)) as i64,
+                                kind: atrium_spv_ir::IntKind::U32,
+                            },
+                            Type::U32, insts, next_value_id);
+                        let in_range = push_v(
+                            Op::ULt(dyn_idx_val.clone(), len_c),
+                            Type::Bool, insts, next_value_id);
+                        push_v(
+                            Op::Select {
+                                cond: in_range,
+                                t_val: dyn_idx_val,
+                                f_val: max_c,
+                            },
+                            Type::U32, insts, next_value_id)
+                    } else {
+                        dyn_idx_val
+                    };
+                    let step_res = if step_idx == last_idx {
+                        result.clone()
+                    } else {
+                        let v = Value {
+                            id: ValueId(*next_value_id),
+                            ty: result_ty.clone(),
+                        };
                         *next_value_id += 1;
-                        let v = Value { id, ty };
-                        insts.push(Inst {
-                            op,
-                            result: Some(v.clone()),
-                            source_spirv_offset,
-                        });
                         v
                     };
-                    let len_c = push_v(
-                        Op::ConstInt {
-                            value: len as i64,
-                            kind: atrium_spv_ir::IntKind::U32,
+                    insts.push(Inst {
+                        op: Op::PtrOffsetDynamic {
+                            base: cur_ptr,
+                            index: dyn_idx_val,
+                            stride,
                         },
-                        Type::U32, insts, next_value_id);
-                    let max_c = push_v(
-                        Op::ConstInt {
-                            value: (len.saturating_sub(1)) as i64,
-                            kind: atrium_spv_ir::IntKind::U32,
-                        },
-                        Type::U32, insts, next_value_id);
-                    let in_range = push_v(
-                        Op::ULt(dyn_idx_val.clone(), len_c),
-                        Type::Bool, insts, next_value_id);
-                    push_v(
-                        Op::Select {
-                            cond: in_range,
-                            t_val: dyn_idx_val,
-                            f_val: max_c,
-                        },
-                        Type::U32, insts, next_value_id)
-                } else {
-                    dyn_idx_val
-                };
-                insts.push(Inst {
-                    op: Op::PtrOffsetDynamic {
-                        base: prefix_value,
-                        index: dyn_idx_val,
-                        stride,
-                    },
-                    result: Some(result),
-                    source_spirv_offset,
-                });
+                        result: Some(step_res.clone()),
+                        source_spirv_offset,
+                    });
+                    cur_ptr = step_res;
+                }
             } else {
                 insts.push(Inst {
                     op: Op::AccessChain { base, byte_offset },
@@ -2865,6 +3016,99 @@ fn translate_inst(
             // Record where this pointer lands so a chained
             // AccessChain (`base = result_id`) can keep walking.
             ptr_pointee.insert(result_id, current_pointee_id);
+            Ok(())
+        }
+
+        // OpArrayLength: <result_type> <result_id> <struct_ptr> <array_member_idx>
+        SpvOp::ArrayLength => {
+            let result_id = spv_inst.result_id.ok_or_else(||
+                FrontendError::Malformed("ArrayLength without result id".into()))?;
+            let result_type_id = spv_inst.result_type.ok_or_else(||
+                FrontendError::Malformed("ArrayLength without result type".into()))?;
+            let result_ty = types.get(result_type_id)?.clone();
+            if !matches!(result_ty, Type::U32 | Type::I32) {
+                return Err(FrontendError::Malformed(format!(
+                    "ArrayLength requires 32-bit integer result type, got {result_ty:?}"
+                )));
+            }
+            let ptr_id = expect_id(&spv_inst.operands, 0)?;
+            let member_idx = match spv_inst.operands.get(1) {
+                Some(Operand::LiteralBit32(m)) => *m,
+                other => return Err(FrontendError::Malformed(format!(
+                    "ArrayLength expected LiteralBit32 member index, got {other:?}"
+                ))),
+            };
+            if idx_state.indexed_buf_ptrs.contains_key(&ptr_id) {
+                return Err(FrontendError::Unsupported(
+                    "ArrayLength on indexed buffer descriptor array not supported".into()
+                ));
+            }
+            let (base, pointee_id) = if let Some((_storage, pointee)) =
+                iface.variables.get(&ptr_id).copied()
+            {
+                let var_value = resolve_variable(
+                    ptr_id, types, iface, id_map, next_value_id,
+                )?.ok_or_else(|| FrontendError::Malformed(format!(
+                    "ArrayLength base var {ptr_id} not resolvable"
+                )))?;
+                (var_value, pointee)
+            } else {
+                let pointee = ptr_pointee.get(&ptr_id).copied()
+                    .ok_or_else(|| FrontendError::Unsupported(format!(
+                        "ArrayLength base id {ptr_id} is neither a Variable nor a tracked pointer"
+                    )))?;
+                let base_value = resolve_value(
+                    ptr_id, types, constants, id_map, next_value_id, insts, source_spirv_offset,
+                )?;
+                (base_value, pointee)
+            };
+            let layout = iface.struct_layouts.get(&pointee_id).ok_or_else(|| {
+                FrontendError::Unsupported(format!(
+                    "ArrayLength target {pointee_id} has no recorded struct layout"
+                ))
+            })?;
+            let member = layout.get(member_idx as usize).ok_or_else(|| {
+                FrontendError::Malformed(format!(
+                    "ArrayLength member index {member_idx} out of range for struct with {} members",
+                    layout.len(),
+                ))
+            })?;
+            let raw = types.get_raw(member.type_id)?;
+            if raw.class.opcode != SpvOp::TypeRuntimeArray {
+                return Err(FrontendError::Malformed(format!(
+                    "ArrayLength member {member_idx} is {:?}, expected TypeRuntimeArray",
+                    raw.class.opcode,
+                )));
+            }
+            let elem_type_id = match raw.operands.first() {
+                Some(Operand::IdRef(id)) => *id,
+                other => return Err(FrontendError::Malformed(format!(
+                    "TypeRuntimeArray missing element type id: {other:?}"
+                ))),
+            };
+            let array_stride = types.array_stride(member.type_id).unwrap_or_else(|| {
+                let sz = crate::interface::ir_type_size_bytes_for(&types.types, elem_type_id);
+                if sz != 0 {
+                    sz
+                } else {
+                    local_type_size(types, constants, elem_type_id).unwrap_or(0)
+                }
+            });
+            if array_stride == 0 {
+                return Err(FrontendError::Unsupported(format!(
+                    "ArrayLength element type {elem_type_id} has unknown stride"
+                )));
+            }
+            let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+            insts.push(Inst {
+                op: Op::ArrayLength {
+                    base,
+                    member_offset: member.byte_offset,
+                    array_stride,
+                },
+                result: Some(result),
+                source_spirv_offset,
+            });
             Ok(())
         }
 
@@ -5020,7 +5264,6 @@ fn translate_inst(
             let result_type_id = spv_inst.result_type.ok_or_else(||
                 FrontendError::Malformed(
                     "ExtInst without result type".to_string()))?;
-            let result_ty = types.get(result_type_id)?.clone();
             let set_id = expect_id(&spv_inst.operands, 0)?;
             if !iface.glsl_std_450_imports.contains(&set_id) {
                 return Err(FrontendError::Unsupported(format!(
@@ -5033,6 +5276,95 @@ fn translate_inst(
                     "ExtInst missing inst_enum (got {other:?})",
                 ))),
             };
+            match inst_enum {
+                36 | 52 => {
+                    // GLSL.std.450 ModfStruct (#36) and FrexpStruct (#52)
+                    // return a 2-member OpTypeStruct { member0, member1 }.
+                    let raw = types.get_raw(result_type_id)?;
+                    if raw.class.opcode != SpvOp::TypeStruct || raw.operands.len() != 2 {
+                        return Err(FrontendError::Malformed(format!(
+                            "ExtInst {inst_enum} expects 2-member struct result type"
+                        )));
+                    }
+                    let Operand::IdRef(m1_id) = raw.operands[1] else {
+                        return Err(FrontendError::Malformed(
+                            "ExtInst struct member 1 missing type id".into(),
+                        ));
+                    };
+                    let x_id = expect_id(&spv_inst.operands, 2)?;
+                    let x = resolve_value(x_id, types, constants, id_map,
+                        next_value_id, insts, source_spirv_offset)?;
+                    if inst_enum == 36 {
+                        let (frac, whole) = emit_modf(
+                            x, source_spirv_offset, insts, next_value_id,
+                        )?;
+                        struct_ssa.insert(result_id, vec![frac, whole]);
+                    } else {
+                        let (sig, exp) = emit_frexp(
+                            x, source_spirv_offset, insts, next_value_id,
+                        )?;
+                        let m1_ty = types.get(m1_id)?.clone();
+                        let exp = coerce_int_value_signedness(
+                            exp, &m1_ty, source_spirv_offset, insts, next_value_id,
+                        )?;
+                        struct_ssa.insert(result_id, vec![sig, exp]);
+                    }
+                    return Ok(());
+                }
+                35 => {
+                    // Genuine Modf(x, out i) passes a pointer as operand 3;
+                    // keep the 2-value FMod synthesis below for legacy value callers.
+                    let x_id = expect_id(&spv_inst.operands, 2)?;
+                    let y_id = expect_id(&spv_inst.operands, 3)?;
+                    if is_pointer_operand(y_id, iface, ptr_pointee, idx_state, id_map) {
+                        let x = resolve_value(x_id, types, constants, id_map,
+                            next_value_id, insts, source_spirv_offset)?;
+                        let (frac, whole) = emit_modf(
+                            x, source_spirv_offset, insts, next_value_id,
+                        )?;
+                        emit_store_to_ptr_id(
+                            y_id, whole, types, constants, iface, id_map,
+                            next_value_id, insts, idx_state, source_spirv_offset,
+                        )?;
+                        id_map.insert(result_id, frac);
+                        return Ok(());
+                    }
+                }
+                51 => {
+                    // GLSL.std.450 Frexp(x, out exp).
+                    let x_id = expect_id(&spv_inst.operands, 2)?;
+                    let exp_ptr_id = expect_id(&spv_inst.operands, 3)?;
+                    let x = resolve_value(x_id, types, constants, id_map,
+                        next_value_id, insts, source_spirv_offset)?;
+                    let (sig, exp) = emit_frexp(
+                        x, source_spirv_offset, insts, next_value_id,
+                    )?;
+                    let exp = if let Some(pt_id) = iface
+                        .variables
+                        .get(&exp_ptr_id)
+                        .map(|&(_, p)| p)
+                        .or_else(|| ptr_pointee.get(&exp_ptr_id).copied())
+                    {
+                        if let Ok(pt_ty) = types.get(pt_id) {
+                            coerce_int_value_signedness(
+                                exp, pt_ty, source_spirv_offset, insts, next_value_id,
+                            )?
+                        } else {
+                            exp
+                        }
+                    } else {
+                        exp
+                    };
+                    emit_store_to_ptr_id(
+                        exp_ptr_id, exp, types, constants, iface, id_map,
+                        next_value_id, insts, idx_state, source_spirv_offset,
+                    )?;
+                    id_map.insert(result_id, sig);
+                    return Ok(());
+                }
+                _ => {}
+            }
+            let result_ty = types.get(result_type_id)?.clone();
             // GLSL.std.450 enums we handle:
             //   4 = FAbs    arg: x
             //   8 = Floor   arg: x
@@ -8752,4 +9084,349 @@ fn materialize_indexed_offset(
             )
         }
     }
+}
+
+fn is_pointer_operand(
+    id: Word,
+    iface: &InterfaceContext,
+    ptr_pointee: &HashMap<Word, Word>,
+    idx_state: &IndexedState,
+    id_map: &HashMap<Word, Value>,
+) -> bool {
+    idx_state.indexed_buf_ptrs.contains_key(&id)
+        || iface.variables.contains_key(&id)
+        || ptr_pointee.contains_key(&id)
+        || id_map.get(&id).is_some_and(|v| matches!(v.ty, Type::Pointer(..)))
+}
+
+fn compute_struct_member_layouts(
+    struct_id: Word,
+    types: &TypeContext,
+    constants: &ConstantContext,
+    iface: &InterfaceContext,
+) -> Result<Vec<(Word, u32)>, FrontendError> {
+    if let Some(layout) = iface.struct_layouts.get(&struct_id) {
+        return Ok(layout.iter().map(|m| (m.type_id, m.byte_offset)).collect());
+    }
+    let raw = types.get_raw(struct_id)?;
+    if raw.class.opcode != SpvOp::TypeStruct {
+        return Err(FrontendError::Malformed(format!(
+            "expected OpTypeStruct for {struct_id}, got {:?}",
+            raw.class.opcode,
+        )));
+    }
+    let mut off = 0u32;
+    let mut out = Vec::with_capacity(raw.operands.len());
+    for op in &raw.operands {
+        let Operand::IdRef(mid) = op else { continue };
+        let msz = local_type_size(types, constants, *mid)
+            .unwrap_or_else(|| crate::interface::ir_type_size_bytes_for(&types.types, *mid));
+        if msz == 0 {
+            return Err(FrontendError::Unsupported(format!(
+                "struct member type {mid} has unknown size"
+            )));
+        }
+        let align = msz.clamp(1, 16).next_power_of_two();
+        off = off.checked_next_multiple_of(align).ok_or_else(|| {
+            FrontendError::Malformed("struct member offset overflow".into())
+        })?;
+        out.push((*mid, off));
+        off = off.checked_add(msz).ok_or_else(|| {
+            FrontendError::Malformed("struct size overflow".into())
+        })?;
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_store_to_ptr_id(
+    ptr_id: Word,
+    value: Value,
+    types: &TypeContext,
+    constants: &ConstantContext,
+    iface: &InterfaceContext,
+    id_map: &mut HashMap<Word, Value>,
+    next_value_id: &mut u32,
+    insts: &mut Vec<Inst>,
+    idx_state: &IndexedState,
+    source_spirv_offset: u32,
+) -> Result<(), FrontendError> {
+    if let Some(buf) = idx_state.indexed_buf_ptrs.get(&ptr_id).cloned() {
+        let offset = materialize_indexed_offset(
+            buf.const_offset,
+            buf.dyn_byte_offset.as_ref(),
+            source_spirv_offset,
+            insts,
+            next_value_id,
+        );
+        insts.push(Inst {
+            op: Op::StoreIndexed {
+                set: buf.set,
+                binding: buf.binding,
+                array_index: buf.array_index,
+                non_uniform: buf.non_uniform,
+                offset,
+                value,
+            },
+            result: None,
+            source_spirv_offset,
+        });
+        return Ok(());
+    }
+    let ptr = match resolve_variable(ptr_id, types, iface, id_map, next_value_id)? {
+        Some(v) => v,
+        None => resolve_value(
+            ptr_id, types, constants, id_map, next_value_id, insts, source_spirv_offset,
+        )?,
+    };
+    insts.push(Inst {
+        op: Op::Store { ptr, value },
+        result: None,
+        source_spirv_offset,
+    });
+    Ok(())
+}
+
+fn coerce_int_value_signedness(
+    val: Value,
+    target_ty: &Type,
+    source_spirv_offset: u32,
+    insts: &mut Vec<Inst>,
+    next_value_id: &mut u32,
+) -> Result<Value, FrontendError> {
+    if &val.ty == target_ty {
+        return Ok(val);
+    }
+    let compat = matches!(
+        (&val.ty, target_ty),
+        (Type::I32, Type::U32)
+            | (Type::Vec2(VecElement::I32), Type::Vec2(VecElement::U32))
+            | (Type::Vec3(VecElement::I32), Type::Vec3(VecElement::U32))
+            | (Type::Vec4(VecElement::I32), Type::Vec4(VecElement::U32))
+    );
+    if !compat {
+        return Err(FrontendError::Malformed(format!(
+            "incompatible exponent type {target_ty:?} for frexp result {:?}",
+            val.ty,
+        )));
+    }
+    Ok(push_typed(
+        Op::Bitcast(val, target_ty.clone()),
+        target_ty.clone(),
+        source_spirv_offset,
+        insts,
+        next_value_id,
+    ))
+}
+
+fn vec_f32_lanes(ty: &Type) -> Option<usize> {
+    match ty {
+        Type::F32 => Some(1),
+        Type::Vec2(VecElement::F32) => Some(2),
+        Type::Vec3(VecElement::F32) => Some(3),
+        Type::Vec4(VecElement::F32) => Some(4),
+        _ => None,
+    }
+}
+
+fn wrap_vec_type(elem: VecElement, lanes: usize) -> Type {
+    match lanes {
+        2 => Type::Vec2(elem),
+        3 => Type::Vec3(elem),
+        4 => Type::Vec4(elem),
+        _ => unreachable!(),
+    }
+}
+
+fn emit_modf(
+    x: Value,
+    source_spirv_offset: u32,
+    insts: &mut Vec<Inst>,
+    next_value_id: &mut u32,
+) -> Result<(Value, Value), FrontendError> {
+    let lanes = vec_f32_lanes(&x.ty).ok_or_else(|| FrontendError::Unsupported(format!(
+        "Modf/ModfStruct supports f32 and f32 vectors, got {:?}",
+        x.ty,
+    )))?;
+    if lanes == 1 {
+        return Ok(emit_modf_scalar(x, source_spirv_offset, insts, next_value_id));
+    }
+    let mut fracs = Vec::with_capacity(lanes);
+    let mut wholes = Vec::with_capacity(lanes);
+    for k in 0..lanes as u32 {
+        let lane = push_extract_lane(x.clone(), k, source_spirv_offset, insts, next_value_id)?;
+        let (f, w) = emit_modf_scalar(lane, source_spirv_offset, insts, next_value_id);
+        fracs.push(f);
+        wholes.push(w);
+    }
+    let vty = wrap_vec_type(VecElement::F32, lanes);
+    let frac = push_typed(Op::ConstVec(fracs), vty.clone(), source_spirv_offset, insts, next_value_id);
+    let whole = push_typed(Op::ConstVec(wholes), vty, source_spirv_offset, insts, next_value_id);
+    Ok((frac, whole))
+}
+
+fn emit_modf_scalar(
+    x: Value,
+    source_spirv_offset: u32,
+    insts: &mut Vec<Inst>,
+    next_value_id: &mut u32,
+) -> (Value, Value) {
+    let bits = push_u32(Op::Bitcast(x.clone(), Type::U32), source_spirv_offset, insts, next_value_id);
+    let c_sign_mask = push_ci(0x8000_0000u32 as i64, IntKind::U32, source_spirv_offset, insts, next_value_id);
+    let c_abs_mask = push_ci(0x7fff_ffffu32 as i64, IntKind::U32, source_spirv_offset, insts, next_value_id);
+    let c_inf_bits = push_ci(0x7f80_0000u32 as i64, IntKind::U32, source_spirv_offset, insts, next_value_id);
+    let c_one_bits = push_ci(0x3f80_0000u32 as i64, IntKind::U32, source_spirv_offset, insts, next_value_id);
+
+    let sign = push_u32(Op::BitAnd(bits.clone(), c_sign_mask), source_spirv_offset, insts, next_value_id);
+    let abs_bits = push_u32(Op::BitAnd(bits, c_abs_mask.clone()), source_spirv_offset, insts, next_value_id);
+    let is_small = push_bool(Op::ULt(abs_bits.clone(), c_one_bits), source_spirv_offset, insts, next_value_id);
+    let is_inf = push_bool(Op::IEq(abs_bits.clone(), c_inf_bits.clone()), source_spirv_offset, insts, next_value_id);
+    let is_nan = push_bool(Op::UGt(abs_bits, c_inf_bits), source_spirv_offset, insts, next_value_id);
+    let signed_zero = push_f32(Op::Bitcast(sign.clone(), Type::F32), source_spirv_offset, insts, next_value_id);
+
+    let trunc_x = push_f32(Op::FTrunc(x.clone()), source_spirv_offset, insts, next_value_id);
+    let whole = push_f32(
+        Op::Select { cond: is_small.clone(), t_val: signed_zero.clone(), f_val: trunc_x },
+        source_spirv_offset,
+        insts,
+        next_value_id,
+    );
+    let diff = push_f32(Op::FSub(x.clone(), whole.clone()), source_spirv_offset, insts, next_value_id);
+    let diff_bits = push_u32(Op::Bitcast(diff.clone(), Type::U32), source_spirv_offset, insts, next_value_id);
+    let diff_abs = push_u32(Op::BitAnd(diff_bits, c_abs_mask), source_spirv_offset, insts, next_value_id);
+    let signed_diff_bits = push_u32(Op::BitOr(diff_abs, sign), source_spirv_offset, insts, next_value_id);
+    let signed_diff = push_f32(Op::Bitcast(signed_diff_bits, Type::F32), source_spirv_offset, insts, next_value_id);
+    let frac_inf = push_f32(
+        Op::Select { cond: is_inf, t_val: signed_zero, f_val: signed_diff },
+        source_spirv_offset,
+        insts,
+        next_value_id,
+    );
+    let frac_non_small = push_f32(
+        Op::Select { cond: is_nan, t_val: diff, f_val: frac_inf },
+        source_spirv_offset,
+        insts,
+        next_value_id,
+    );
+    let frac = push_f32(
+        Op::Select { cond: is_small, t_val: x, f_val: frac_non_small },
+        source_spirv_offset,
+        insts,
+        next_value_id,
+    );
+    (frac, whole)
+}
+
+fn emit_frexp(
+    x: Value,
+    source_spirv_offset: u32,
+    insts: &mut Vec<Inst>,
+    next_value_id: &mut u32,
+) -> Result<(Value, Value), FrontendError> {
+    let lanes = vec_f32_lanes(&x.ty).ok_or_else(|| FrontendError::Unsupported(format!(
+        "Frexp/FrexpStruct supports f32 and f32 vectors, got {:?}",
+        x.ty,
+    )))?;
+    if lanes == 1 {
+        return Ok(emit_frexp_scalar(x, source_spirv_offset, insts, next_value_id));
+    }
+    let mut sigs = Vec::with_capacity(lanes);
+    let mut exps = Vec::with_capacity(lanes);
+    for k in 0..lanes as u32 {
+        let lane = push_extract_lane(x.clone(), k, source_spirv_offset, insts, next_value_id)?;
+        let (s, e) = emit_frexp_scalar(lane, source_spirv_offset, insts, next_value_id);
+        sigs.push(s);
+        exps.push(e);
+    }
+    let sig_ty = wrap_vec_type(VecElement::F32, lanes);
+    let exp_ty = wrap_vec_type(VecElement::I32, lanes);
+    let sig = push_typed(Op::ConstVec(sigs), sig_ty, source_spirv_offset, insts, next_value_id);
+    let exp = push_typed(Op::ConstVec(exps), exp_ty, source_spirv_offset, insts, next_value_id);
+    Ok((sig, exp))
+}
+
+fn emit_frexp_scalar(
+    x: Value,
+    source_spirv_offset: u32,
+    insts: &mut Vec<Inst>,
+    next_value_id: &mut u32,
+) -> (Value, Value) {
+    let bits = push_u32(Op::Bitcast(x.clone(), Type::U32), source_spirv_offset, insts, next_value_id);
+    let c_sign_mask = push_ci(0x8000_0000u32 as i64, IntKind::U32, source_spirv_offset, insts, next_value_id);
+    let c_abs_mask = push_ci(0x7fff_ffffu32 as i64, IntKind::U32, source_spirv_offset, insts, next_value_id);
+    let c_inf_bits = push_ci(0x7f80_0000u32 as i64, IntKind::U32, source_spirv_offset, insts, next_value_id);
+    let c_subnorm_bound = push_ci(0x0080_0000u32 as i64, IntKind::U32, source_spirv_offset, insts, next_value_id);
+    let c_mant_mask = push_ci(0x007f_ffffu32 as i64, IntKind::U32, source_spirv_offset, insts, next_value_id);
+    let c_exp_half = push_ci(0x3f00_0000u32 as i64, IntKind::U32, source_spirv_offset, insts, next_value_id);
+    let c_u0 = push_ci(0, IntKind::U32, source_spirv_offset, insts, next_value_id);
+    let c_u1 = push_ci(1, IntKind::U32, source_spirv_offset, insts, next_value_id);
+    let c_u23 = push_ci(23, IntKind::U32, source_spirv_offset, insts, next_value_id);
+    let c_i0 = push_ci32(0, source_spirv_offset, insts, next_value_id);
+    let c_i8 = push_ci32(8, source_spirv_offset, insts, next_value_id);
+    let c_i126 = push_ci32(126, source_spirv_offset, insts, next_value_id);
+    let c_i_neg117 = push_ci32(-117, source_spirv_offset, insts, next_value_id);
+
+    let sign = push_u32(Op::BitAnd(bits.clone(), c_sign_mask), source_spirv_offset, insts, next_value_id);
+    let abs_bits = push_u32(Op::BitAnd(bits, c_abs_mask), source_spirv_offset, insts, next_value_id);
+    let is_zero = push_bool(Op::IEq(abs_bits.clone(), c_u0.clone()), source_spirv_offset, insts, next_value_id);
+    let is_nz = push_bool(Op::INe(abs_bits.clone(), c_u0.clone()), source_spirv_offset, insts, next_value_id);
+    let is_inf_nan = push_bool(Op::UGe(abs_bits.clone(), c_inf_bits), source_spirv_offset, insts, next_value_id);
+    let is_lt_norm = push_bool(Op::ULt(abs_bits.clone(), c_subnorm_bound), source_spirv_offset, insts, next_value_id);
+
+    let special_bits = push_u32(Op::BitOr(is_zero, is_inf_nan), source_spirv_offset, insts, next_value_id);
+    let special = push_bool(Op::INe(special_bits, c_u0.clone()), source_spirv_offset, insts, next_value_id);
+    let sub_bits = push_u32(Op::BitAnd(is_nz, is_lt_norm), source_spirv_offset, insts, next_value_id);
+    let is_subnorm = push_bool(Op::INe(sub_bits, c_u0), source_spirv_offset, insts, next_value_id);
+
+    // Normal: significand = (sign | 0x3f00_0000 | (abs & 0x007f_ffff)), exp = (abs >> 23) - 126
+    let norm_base = push_u32(Op::BitOr(sign.clone(), c_exp_half.clone()), source_spirv_offset, insts, next_value_id);
+    let norm_mant = push_u32(Op::BitAnd(abs_bits.clone(), c_mant_mask.clone()), source_spirv_offset, insts, next_value_id);
+    let norm_sig_bits = push_u32(Op::BitOr(norm_base, norm_mant), source_spirv_offset, insts, next_value_id);
+    let norm_sig = push_f32(Op::Bitcast(norm_sig_bits, Type::F32), source_spirv_offset, insts, next_value_id);
+    let biased_exp_u = push_u32(Op::LShr(abs_bits.clone(), c_u23), source_spirv_offset, insts, next_value_id);
+    let biased_exp_i = push_i32(Op::Bitcast(biased_exp_u, Type::I32), source_spirv_offset, insts, next_value_id);
+    let norm_exp = push_i32(Op::ISub(biased_exp_i, c_i126), source_spirv_offset, insts, next_value_id);
+
+    // Subnormal: normalize leading 1 bit to bit 23 via Clz(safe_abs).
+    let safe_abs = push_u32(
+        Op::Select { cond: is_subnorm.clone(), t_val: abs_bits, f_val: c_u1 },
+        source_spirv_offset,
+        insts,
+        next_value_id,
+    );
+    let lz_i = push_i32(Op::Clz(safe_abs.clone()), source_spirv_offset, insts, next_value_id);
+    let shift = push_i32(Op::ISub(lz_i.clone(), c_i8), source_spirv_offset, insts, next_value_id);
+    let shift_u = push_u32(Op::Bitcast(shift, Type::U32), source_spirv_offset, insts, next_value_id);
+    let shifted = push_u32(Op::Shl(safe_abs, shift_u), source_spirv_offset, insts, next_value_id);
+    let sub_mant = push_u32(Op::BitAnd(shifted, c_mant_mask), source_spirv_offset, insts, next_value_id);
+    let sub_base = push_u32(Op::BitOr(sign, c_exp_half), source_spirv_offset, insts, next_value_id);
+    let sub_sig_bits = push_u32(Op::BitOr(sub_base, sub_mant), source_spirv_offset, insts, next_value_id);
+    let sub_sig = push_f32(Op::Bitcast(sub_sig_bits, Type::F32), source_spirv_offset, insts, next_value_id);
+    let sub_exp = push_i32(Op::ISub(c_i_neg117, lz_i), source_spirv_offset, insts, next_value_id);
+
+    let finite_sig = push_f32(
+        Op::Select { cond: is_subnorm.clone(), t_val: sub_sig, f_val: norm_sig },
+        source_spirv_offset,
+        insts,
+        next_value_id,
+    );
+    let sig = push_f32(
+        Op::Select { cond: special.clone(), t_val: x, f_val: finite_sig },
+        source_spirv_offset,
+        insts,
+        next_value_id,
+    );
+    let finite_exp = push_i32(
+        Op::Select { cond: is_subnorm, t_val: sub_exp, f_val: norm_exp },
+        source_spirv_offset,
+        insts,
+        next_value_id,
+    );
+    let exp = push_i32(
+        Op::Select { cond: special, t_val: c_i0, f_val: finite_exp },
+        source_spirv_offset,
+        insts,
+        next_value_id,
+    );
+    (sig, exp)
 }

@@ -84,6 +84,9 @@ pub struct Abi {
     /// uses images, samplers, acceleration structures, or descriptor arrays:
     /// resources are loaded from the 64-bit descriptor table pointer (`desc_table_sgpr`).
     pub descriptor_table: bool,
+    /// True when the shader queries SSBO sizes via `OpArrayLength`, appending one `u32` byte
+    /// size per buffer after the descriptor-array headers in the descriptor table.
+    pub buffer_sizes: bool,
     /// Vertex shader: number of varyings written to the attribute ring.
     pub vs_params: u8,
     /// Vertex shader: export `gs_prim_id` (`v1`) as a per-primitive attribute
@@ -117,9 +120,13 @@ impl Abi {
         let mut descriptor_arrays = f.descriptor_arrays.clone();
         descriptor_arrays.sort();
         descriptor_arrays.dedup();
+        let mut buffers = f.buffers.clone();
+        let buffer_sizes = collect_array_length_buffers(&f.body, &mut buffers);
+        buffers.sort();
+        buffers.dedup();
         let mut abi = Abi {
             stage: f.stage,
-            buffers: f.buffers.clone(),
+            buffers,
             images: f.images(),
             samplers: f.samplers(),
             accel_structs: f.accel_structs(),
@@ -129,6 +136,7 @@ impl Abi {
             draw_index,
             view_index,
             descriptor_table: false,
+            buffer_sizes,
             vs_params,
             gs_prim_export: false,
             vertex_attributes: vec![],
@@ -137,17 +145,24 @@ impl Abi {
         abi
     }
     /// Switch to descriptor-table mode whenever inline buffer VAs wouldn't fit in 16 user SGPRs
-    /// or the shader uses images, samplers, or acceleration structures.
+    /// or the shader uses images, samplers, acceleration structures, descriptor arrays, or `OpArrayLength`.
     pub fn promote_descriptor_table_if_needed(&mut self) {
         if !self.images.is_empty()
             || !self.samplers.is_empty()
             || !self.accel_structs.is_empty()
             || !self.descriptor_arrays.is_empty()
+            || self.buffer_sizes
         {
             self.descriptor_table = true;
         } else if !self.buffers.is_empty() && self.user_sgprs_usize() > 16 {
             self.descriptor_table = true;
         }
+    }
+    /// Enable descriptor-table `u32` buffer byte sizes when reconstructing a cached ABI.
+    pub fn with_buffer_sizes(mut self, enabled: bool) -> Self {
+        self.buffer_sizes = enabled;
+        self.promote_descriptor_table_if_needed();
+        self
     }
     /// Configured vertex attributes.
     pub fn vertex_attributes(&self) -> &[vertex_fetch::VertexAttribute] {
@@ -188,6 +203,7 @@ impl Abi {
             draw_index,
             view_index,
             descriptor_table,
+            buffer_sizes: false,
             vs_params,
             gs_prim_export,
             vertex_attributes,
@@ -252,9 +268,22 @@ impl Abi {
     pub fn desc_array_offset(&self, index: usize) -> u32 {
         self.desc_arrays_base() + (index * 16) as u32
     }
+    /// Byte offset of the first `u32` buffer byte size (when `buffer_sizes` is true).
+    pub fn desc_buffer_sizes_base(&self) -> u32 {
+        (self.desc_arrays_base() + (self.descriptor_arrays.len() * 16) as u32).next_multiple_of(4)
+    }
+    /// Byte offset of `buffers[index]`'s `u32` bound byte size inside the descriptor table.
+    pub fn desc_buffer_size_offset(&self, index: usize) -> u32 {
+        self.desc_buffer_sizes_base() + (index * 4) as u32
+    }
     /// Total byte size of the descriptor table.
     pub fn desc_table_bytes(&self) -> u32 {
-        self.desc_arrays_base() + (self.descriptor_arrays.len() * 16) as u32
+        let base = self.desc_buffer_sizes_base();
+        if self.buffer_sizes {
+            base + (self.buffers.len() * 4) as u32
+        } else {
+            base
+        }
     }
     /// First user SGPR.
     pub fn user_base(&self) -> u8 {
@@ -456,6 +485,30 @@ fn region_uses_builtin(r: &atrium_gir::Region, builtin: atrium_gir::Builtin) -> 
         atrium_gir::Node::If { then, els, .. } => region_uses_builtin(then, builtin) || region_uses_builtin(els, builtin),
         atrium_gir::Node::Loop { body, .. } => region_uses_builtin(body, builtin),
     })
+}
+
+fn collect_array_length_buffers(r: &atrium_gir::Region, buffers: &mut Vec<(u32, u32)>) -> bool {
+    let mut found = false;
+    for node in r {
+        match node {
+            atrium_gir::Node::Inst(i) => {
+                if let atrium_gir::Op::ArrayLength { set, binding, .. } = i.op {
+                    found = true;
+                    if !buffers.contains(&(set, binding)) {
+                        buffers.push((set, binding));
+                    }
+                }
+            }
+            atrium_gir::Node::If { then, els, .. } => {
+                found |= collect_array_length_buffers(then, buffers);
+                found |= collect_array_length_buffers(els, buffers);
+            }
+            atrium_gir::Node::Loop { body, .. } => {
+                found |= collect_array_length_buffers(body, buffers);
+            }
+        }
+    }
+    found
 }
 
 /// Compile options.

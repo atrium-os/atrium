@@ -581,7 +581,11 @@ impl Session {
             self.backend.depth_image_created(req.image_id, req.width, req.height);
         } else {
             self.backend.image_created_layered(
-                req.image_id, req.width, req.height, req.array_layers.max(1));
+                req.image_id,
+                req.width,
+                req.height,
+                req.depth.max(req.array_layers).max(1),
+            );
             // Record the colour format so sampling interprets the
             // texels correctly (BGRA channel order, sRGB EOTF).
             self.backend.set_image_format(req.image_id, req.format);
@@ -619,6 +623,11 @@ impl Session {
             && (req.layer_count < 6 || req.layer_count % 6 != 0)
         {
             return Err("Cube image view requires multiple-of-6 layers".into());
+        }
+        if req.view_type == WireImageViewType::Tex3D
+            && (req.base_array_layer != 0 || req.layer_count != 1)
+        {
+            return Err("3D image view requires base_array_layer == 0 and layer_count == 1".into());
         }
         self.backend.image_view_create(req)?;
         self.table.insert_image_view(

@@ -2287,3 +2287,42 @@ fn refit_hostile_inputs_reject_without_panic_or_mutation() {
         Err(RtError::OutOfBounds { what: "geometry count", .. })
     ));
 }
+
+#[test]
+fn procedural_aabb_blas_builds_valid_bvh8_tree() {
+    use atrium_rdna4_rt::{build_blas_aabbs, AabbInput, AccelStructHeader, AccelStructKind, ACCEL_HEADER_BYTES, NODE_ALIGN_BYTES};
+    let aabbs = [
+        AabbInput { min: [0.0, 0.0, -1.0], max: [1.0, 1.0, 0.0], geom_id: 0, prim_id: 0, opaque: true },
+        AabbInput { min: [2.0, 0.0, -1.0], max: [3.0, 1.0, 0.0], geom_id: 0, prim_id: 1, opaque: false },
+        AabbInput { min: [0.0, 2.0, -1.0], max: [1.0, 3.0, 0.0], geom_id: 1, prim_id: 0, opaque: true },
+        AabbInput { min: [2.0, 2.0, -1.0], max: [3.0, 3.0, 0.0], geom_id: 1, prim_id: 1, opaque: false },
+    ];
+    let bvh = build_blas_aabbs(
+        &aabbs,
+        BuildOptions {
+            quality: BuildQuality::HighQualitySah,
+            compress_leaves: false,
+            base_va: 0x40_0000,
+        },
+    )
+    .unwrap();
+    let hdr = AccelStructHeader::from_bytes(&bvh.bytes).unwrap();
+    assert_eq!(hdr.kind, AccelStructKind::BottomLevel);
+    assert_eq!(hdr.primitive_count, 4);
+    assert_eq!(hdr.aabb_min, [0.0, 0.0, -1.0]);
+    assert_eq!(hdr.aabb_max, [3.0, 3.0, 0.0]);
+    let root = QuantizedBvh8BoxNode::from_bytes(&bvh.bytes[ACCEL_HEADER_BYTES..ACCEL_HEADER_BYTES + NODE_ALIGN_BYTES]).unwrap();
+    assert_eq!(root.child_count, 4);
+    let mut seen = Vec::new();
+    for i in 0..4usize {
+        let ptr = root.child_node_ptr(i).unwrap();
+        assert_eq!(ptr & 0xf, NodeType::Procedural as u32);
+        let byte_off = ((ptr & !0xf) as usize) << 3;
+        let prim_id = u32::from_le_bytes(bvh.bytes[byte_off..byte_off + 4].try_into().unwrap());
+        let geom_id = u32::from_le_bytes(bvh.bytes[byte_off + 4..byte_off + 8].try_into().unwrap());
+        let opaque = u32::from_le_bytes(bvh.bytes[byte_off + 8..byte_off + 12].try_into().unwrap());
+        seen.push((geom_id, prim_id, opaque));
+    }
+    seen.sort();
+    assert_eq!(seen, vec![(0, 0, 1), (0, 1, 0), (1, 0, 1), (1, 1, 0)]);
+}

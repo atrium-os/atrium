@@ -472,6 +472,11 @@ impl<'a> V<'a> {
                     && lod.map_or(true, |l| ty(l) == Ty::I32)
                     && matches!(res, Some(Ty::V(Scalar::I32, _)) | Some(Ty::I32))
             }
+            Op::ArrayLength { set, binding, array_stride, .. } => {
+                self.f.buffers.contains(&(*set, *binding))
+                    && *array_stride > 0
+                    && res == Some(Ty::I32)
+            }
             Op::Export(v) => v.len() == self.f.outputs.len() && v.iter().zip(&self.f.outputs).all(|(x, o)| ty(*x) == o.ty),
             Op::Subgroup(o, v) => {
                 let data = |t: Ty| t == Ty::I32 || t == Ty::F32;
