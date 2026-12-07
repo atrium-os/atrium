@@ -46,6 +46,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "atrium-message"
+version = "0.1.0"
+dependencies = [
+ "atrium-message-derive",
+]
+
+[[package]]
+name = "atrium-message-derive"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "atrium-worker"
+version = "0.1.0"
+dependencies = [
+ "atrium-message",
+ "libc",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -493,12 +520,15 @@ name = "peregrinus-runtime"
 version = "0.1.0"
 dependencies = [
  "aqueduct",
+ "atrium-worker",
  "fresco-client",
  "fresco-protocol",
  "libc",
  "peregrinus-bridge",
  "peregrinus-manifest",
  "peregrinus-wire",
+ "serde",
+ "serde_json",
  "sha2",
  "tempfile",
  "vaahana-x86-user",

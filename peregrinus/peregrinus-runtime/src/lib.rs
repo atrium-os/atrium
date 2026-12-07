@@ -3,22 +3,25 @@
 
 pub mod bridge_server;
 pub mod rootfs;
+pub mod worker;
 
 use std::ffi::CStr;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
+#[cfg(feature = "vaahana-engine")]
+use std::path::PathBuf;
 
 use libc::{c_char, c_int};
-use peregrinus_manifest::{Mode, PeregrinusManifest, MAX_MANIFEST_BYTES};
 #[cfg(feature = "vaahana-engine")]
 use peregrinus_manifest::Target;
+use peregrinus_manifest::{IsolationMode, Mode, PeregrinusManifest, MAX_MANIFEST_BYTES};
 
 const MAX_FFI_PATH_BYTES: usize = 4096;
 const MAX_FFI_ARGC: usize = 4096;
 const MAX_FFI_ARG_BYTES: usize = 32 * 1024;
 
-fn read_bounded_manifest(path: &Path) -> Result<String, String> {
+pub(crate) fn read_bounded_manifest(path: &Path) -> Result<String, String> {
     let f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     let limit = (MAX_MANIFEST_BYTES as u64) + 1;
@@ -43,21 +46,26 @@ pub fn validate_theme_name(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// Build environment overrides passed to `vaahana_x86_user::run_windows_pe`.
-pub fn build_windows_env(sock_path: Option<&Path>) -> Vec<(String, String)> {
-    let mut env = vec![(
-        "VAAHANA_FONT_DIR".to_owned(),
-        "/usr/share/fonts".to_owned(),
-    )];
-    let theme = std::env::var("PEREGRINUS_THEME")
+pub(crate) fn theme_from_env() -> Option<&'static str> {
+    std::env::var("PEREGRINUS_THEME")
         .ok()
         .and_then(|v| validate_theme_name(&v))
         .or_else(|| {
             std::env::var("ATRIUM_THEME")
                 .ok()
                 .and_then(|v| validate_theme_name(&v))
-        });
-    if let Some(t) = theme {
+        })
+}
+
+pub(crate) fn build_windows_env_with_theme(
+    sock_path: Option<&Path>,
+    theme: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut env = vec![(
+        "VAAHANA_FONT_DIR".to_owned(),
+        "/usr/share/fonts".to_owned(),
+    )];
+    if let Some(t) = theme.and_then(validate_theme_name) {
         env.push(("VAAHANA_THEME".to_owned(), t.to_owned()));
     }
     if let Some(sock) = sock_path {
@@ -69,10 +77,19 @@ pub fn build_windows_env(sock_path: Option<&Path>) -> Vec<(String, String)> {
     env
 }
 
+/// Build environment overrides passed to `vaahana_x86_user::run_windows_pe`.
+pub fn build_windows_env(sock_path: Option<&Path>) -> Vec<(String, String)> {
+    build_windows_env_with_theme(sock_path, theme_from_env())
+}
+
 #[cfg(feature = "vaahana-engine")]
-fn build_vaahana_env(target: Target, sock_path: Option<&Path>) -> Vec<(String, String)> {
+pub(crate) fn build_vaahana_env_with_theme(
+    target: Target,
+    sock_path: Option<&Path>,
+    theme: Option<&str>,
+) -> Vec<(String, String)> {
     match target {
-        Target::WindowsX86_64 => build_windows_env(sock_path),
+        Target::WindowsX86_64 => build_windows_env_with_theme(sock_path, theme),
         Target::LinuxX86_64 => match sock_path {
             Some(sock) => vec![(
                 "VAAHANA_FENESTRA_SOCK".to_owned(),
@@ -84,7 +101,7 @@ fn build_vaahana_env(target: Target, sock_path: Option<&Path>) -> Vec<(String, S
 }
 
 #[cfg(feature = "vaahana-engine")]
-fn run_vaahana_target(
+pub(crate) fn run_vaahana_target(
     target: Target,
     entry: &Path,
     args: &[String],
@@ -99,22 +116,20 @@ fn run_vaahana_target(
 }
 
 #[cfg(feature = "vaahana-engine")]
-fn run_vaahana_engine(
+pub(crate) fn prepare_vaahana_execution(
     manifest: &PeregrinusManifest,
     bundle_root: &Path,
+    overlay_base: &Path,
     extra_args: &[String],
-) -> Result<i32, String> {
+) -> Result<(Option<rootfs::PrivateDirGuard>, PathBuf, Vec<String>), String> {
     manifest
         .validate()
         .map_err(|e| format!("invalid peregrinus.toml: {e}"))?;
 
-    let overlay_base =
-        rootfs::resolve_overlay_base(None, Some(bundle_root)).map_err(|e| e.to_string())?;
-
-    let (_rootfs_guard, entry) = if let Some(ref img) = manifest.guest_image {
+    let (rootfs_guard, entry) = if let Some(ref img) = manifest.guest_image {
         let tar_path = rootfs::resolve_entrypoint_in_rootfs(bundle_root, img)
             .map_err(|e| format!("resolve guest_image {img:?}: {e}"))?;
-        let (guard, _report) = rootfs::extract_rootfs_to_private_dir(&tar_path, &overlay_base)
+        let (guard, _report) = rootfs::extract_rootfs_to_private_dir(&tar_path, overlay_base)
             .map_err(|e| format!("extract guest_image {img:?}: {e}"))?;
         let resolved = rootfs::resolve_entrypoint_in_rootfs(guard.path(), &manifest.entrypoint)
             .map_err(|e| format!("resolve entrypoint {:?}: {e}", manifest.entrypoint))?;
@@ -133,17 +148,44 @@ fn run_vaahana_engine(
         combined_args.push(arg.clone());
     }
 
+    Ok((rootfs_guard, entry, combined_args))
+}
+
+#[cfg(feature = "vaahana-engine")]
+pub(crate) fn run_vaahana_engine_cli(
+    manifest: &PeregrinusManifest,
+    bundle_root: &Path,
+    extra_args: &[String],
+    theme: Option<&str>,
+) -> Result<i32, String> {
+    let overlay_base =
+        rootfs::resolve_overlay_base(None, Some(bundle_root)).map_err(|e| e.to_string())?;
+    let (_rootfs_guard, entry, combined_args) =
+        prepare_vaahana_execution(manifest, bundle_root, &overlay_base, extra_args)?;
+    let env = build_vaahana_env_with_theme(manifest.target, None, theme);
+    run_vaahana_target(manifest.target, &entry, &combined_args, &env)
+}
+
+#[cfg(feature = "vaahana-engine")]
+fn run_vaahana_engine(
+    manifest: &PeregrinusManifest,
+    bundle_root: &Path,
+    extra_args: &[String],
+) -> Result<i32, String> {
+    let theme = theme_from_env();
     match manifest.mode {
-        Mode::Cli => {
-            let env = build_vaahana_env(manifest.target, None);
-            run_vaahana_target(manifest.target, &entry, &combined_args, &env)
-        }
+        Mode::Cli => run_vaahana_engine_cli(manifest, bundle_root, extra_args, theme),
         Mode::Gui => {
+            let overlay_base =
+                rootfs::resolve_overlay_base(None, Some(bundle_root)).map_err(|e| e.to_string())?;
+            let (_rootfs_guard, entry, combined_args) =
+                prepare_vaahana_execution(manifest, bundle_root, &overlay_base, extra_args)?;
             let fresco = fresco_client::Connection::connect_default()
                 .map_err(|e| format!("connect frescod: {e}"))?;
-            let tabula =
-                peregrinus_bridge::TabulaClient::connect(&peregrinus_bridge::default_tabula_socket())
-                    .ok();
+            let tabula = peregrinus_bridge::TabulaClient::connect(
+                &peregrinus_bridge::default_tabula_socket(),
+            )
+            .ok();
             let config = peregrinus_bridge::FrescoBridgeConfig {
                 title: manifest.entrypoint.clone(),
                 client_decorations: manifest.display.client_decorations,
@@ -152,7 +194,7 @@ fn run_vaahana_engine(
             };
             let bridge =
                 bridge_server::FenestraBridgeServer::start(&overlay_base, fresco, tabula, config)?;
-            let env = build_vaahana_env(manifest.target, Some(bridge.sock_path()));
+            let env = build_vaahana_env_with_theme(manifest.target, Some(bridge.sock_path()), theme);
             let run_res = run_vaahana_target(manifest.target, &entry, &combined_args, &env);
             let finish_res = bridge.finish();
             match (run_res, finish_res) {
@@ -173,6 +215,12 @@ pub fn run_bundle_path(toml_path: &Path, extra_args: &[String]) -> Result<i32, S
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("/"));
+
+    if manifest.isolation == IsolationMode::Worker
+        && std::env::var_os("PEREGRINUS_WORKER_IN_CHILD").is_none()
+    {
+        return worker::run_worker_bridge_parent(&manifest, bundle_root, extra_args);
+    }
 
     #[cfg(feature = "vaahana-engine")]
     {
@@ -240,21 +288,15 @@ fn cstr_to_bounded_string(
         .map_err(|_| format!("{label}: invalid UTF-8"))
 }
 
-/// C-ABI entry point exported by `libperegrinus.so.1` and called by `bin/launch`.
-///
-/// # Safety
-///
-/// - `toml_path` must be non-null and point to a valid NUL-terminated UTF-8 C string.
-/// - `argc` must be `>= 0` and `<= 4096`.
-/// - When `argc > 0`, `argv` must be non-null, properly aligned for `*const c_char`,
-///   and point to `argc` valid pointers to NUL-terminated UTF-8 C strings.
-/// - All pointers must remain valid and unmutated for the duration of the call.
-#[no_mangle]
-pub extern "C" fn peregrinus_run_bundle(
+fn run_c_entry<F>(
     toml_path: *const c_char,
     argc: c_int,
     argv: *const *const c_char,
-) -> c_int {
+    f: F,
+) -> c_int
+where
+    F: FnOnce(&Path, &[String]) -> Result<i32, String> + std::panic::UnwindSafe,
+{
     let result = std::panic::catch_unwind(|| -> Result<i32, String> {
         let path_str = cstr_to_bounded_string(toml_path, MAX_FFI_PATH_BYTES, "toml_path")?;
         if path_str.is_empty() {
@@ -289,7 +331,7 @@ pub extern "C" fn peregrinus_run_bundle(
             }
         }
 
-        run_bundle_path(Path::new(&path_str), &extra_args)
+        f(Path::new(&path_str), &extra_args)
     });
 
     match result {
@@ -303,4 +345,38 @@ pub extern "C" fn peregrinus_run_bundle(
             1
         }
     }
+}
+
+/// C-ABI entry point exported by `libperegrinus.so.1` and called by `bin/launch`.
+///
+/// # Safety
+///
+/// - `toml_path` must be non-null and point to a valid NUL-terminated UTF-8 C string.
+/// - `argc` must be `>= 0` and `<= 4096`.
+/// - When `argc > 0`, `argv` must be non-null, properly aligned for `*const c_char`,
+///   and point to `argc` valid pointers to NUL-terminated UTF-8 C strings.
+/// - All pointers must remain valid and unmutated for the duration of the call.
+#[no_mangle]
+pub extern "C" fn peregrinus_run_bundle(
+    toml_path: *const c_char,
+    argc: c_int,
+    argv: *const *const c_char,
+) -> c_int {
+    run_c_entry(toml_path, argc, argv, run_bundle_path)
+}
+
+/// C-ABI entry point exported by `libperegrinus.so.1` and called by `bin/vaahana-worker`.
+///
+/// # Safety
+///
+/// Same pointer, `argc`, and lifetime invariants as [`peregrinus_run_bundle`].
+#[no_mangle]
+pub extern "C" fn peregrinus_run_worker(
+    toml_path: *const c_char,
+    argc: c_int,
+    argv: *const *const c_char,
+) -> c_int {
+    run_c_entry(toml_path, argc, argv, |path, _args| {
+        worker::run_worker_entry(path)
+    })
 }

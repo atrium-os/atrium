@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use peregrinus_manifest::{Mode, Target};
+use peregrinus_manifest::{IsolationMode, Mode, Target};
 use peregrinus_pack::{
     pack_app, pack_runtime, AppPackSpec, RuntimePackSpec, DEFAULT_RUNTIME_ABI,
     DEFAULT_RUNTIME_VERSION,
@@ -14,7 +14,7 @@ fn usage() {
     eprintln!(
         "Usage:\n  \
          peregrinus-pack runtime --lib <libperegrinus.so.1> --out <dir> [--arch aarch64|amd64] [--version 0.1.0] [--abi peregrinus-1] [--archive <out.insula>] [--sign <key.pem>]\n  \
-         peregrinus-pack app --id <app.id> --name <Name> --launch <bin/launch> --out <dir> [--version 0.1.0] [--target windows-x86_64|linux-x86_64] [--mode gui|cli] [--entrypoint guest/app.exe] [--guest <file-or-dir>] [--guest-image <guest/rootfs.tar>] [--abi peregrinus-1] [--archive <out.insula>] [--sign <key.pem>]"
+         peregrinus-pack app --id <app.id> --name <Name> --launch <bin/launch> --out <dir> [--version 0.1.0] [--target windows-x86_64|linux-x86_64] [--mode gui|cli] [--isolation in-process|worker] [--worker <bin/vaahana-worker>] [--entrypoint guest/app.exe] [--guest <file-or-dir>] [--guest-image <guest/rootfs.tar>] [--abi peregrinus-1] [--archive <out.insula>] [--sign <key.pem>]"
     );
 }
 
@@ -85,8 +85,10 @@ fn cmd_app(args: &[String]) -> Result<(), String> {
     let mut app_version = "0.1.0".to_owned();
     let mut target = Target::WindowsX86_64;
     let mut mode = Mode::Gui;
+    let mut isolation = IsolationMode::InProcess;
     let mut entrypoint = "guest/sample.exe".to_owned();
     let mut launch_bin = None;
+    let mut worker_bin = None;
     let mut guest_source = None;
     let mut guest_image = None;
     let mut runtime_abi = DEFAULT_RUNTIME_ABI.to_owned();
@@ -114,8 +116,16 @@ fn cmd_app(args: &[String]) -> Result<(), String> {
                     other => return Err(format!("invalid --mode {other:?}")),
                 };
             }
+            "--isolation" => {
+                isolation = match it.next().ok_or("--isolation requires value")?.as_str() {
+                    "in-process" => IsolationMode::InProcess,
+                    "worker" => IsolationMode::Worker,
+                    other => return Err(format!("invalid --isolation {other:?}")),
+                };
+            }
             "--entrypoint" => entrypoint = it.next().ok_or("--entrypoint requires value")?.clone(),
             "--launch" => launch_bin = it.next().map(PathBuf::from),
+            "--worker" => worker_bin = it.next().map(PathBuf::from),
             "--guest" => guest_source = it.next().map(PathBuf::from),
             "--guest-image" => guest_image = it.next().cloned(),
             "--abi" => runtime_abi = it.next().ok_or("--abi requires value")?.clone(),
@@ -132,8 +142,10 @@ fn cmd_app(args: &[String]) -> Result<(), String> {
         app_version,
         target,
         mode,
+        isolation,
         entrypoint,
         launch_bin: launch_bin.ok_or("--launch <bin/launch> is required")?,
+        worker_bin,
         guest_source,
         guest_image,
         runtime_abi,

@@ -16,11 +16,14 @@ mock-guest = []
 vaahana-engine = ["dep:vaahana-x86-user"]
 
 [dependencies]
+atrium-worker = { path = "../../sdk/atrium-worker" }
 fresco-client = { path = "../../fresco-client" }
 libc = "0.2"
 peregrinus-bridge = { path = "../peregrinus-bridge" }
 peregrinus-manifest = { path = "../peregrinus-manifest" }
 peregrinus-wire = { path = "../peregrinus-wire" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 vaahana-x86-user = { git = "https://github.com/girivs82/vaahana.git", rev = "31d6c3bc9d35cd40c407be88a6f2a36d1385f62d", default-features = false, features = ["win-rt"], optional = true }
 
 [dev-dependencies]

@@ -1,12 +1,16 @@
 //! Packager for `org.atrium.runtime.peregrinus` Opifex shared runtimes and
 //! Peregrinus `.insula` application bundles.
 
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::ffi::{CStr, CString};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use opifex_catalog::runtime::{Package as RuntimePackage, Runtime as RuntimeInfo};
-use peregrinus_manifest::{validate_rel_path, Mode, PeregrinusManifest, Target};
+use peregrinus_manifest::{validate_rel_path, IsolationMode, Mode, PeregrinusManifest, Target};
 use portcullis_toml::validate::is_valid_app_id;
 use serde::Serialize;
 use thiserror::Error;
@@ -52,8 +56,10 @@ pub struct AppPackSpec {
     pub app_version: String,
     pub target: Target,
     pub mode: Mode,
+    pub isolation: IsolationMode,
     pub entrypoint: String,
     pub launch_bin: PathBuf,
+    pub worker_bin: Option<PathBuf>,
     pub guest_source: Option<PathBuf>,
     pub guest_image: Option<String>,
     pub runtime_abi: String,
@@ -177,6 +183,19 @@ pub fn render_app_atrium_toml(spec: &AppPackSpec) -> Result<String, PackError> {
         Mode::Gui => "graphics = \"fresco\"\n",
         Mode::Cli => "",
     };
+    let worker_section = match spec.isolation {
+        IsolationMode::InProcess => "",
+        IsolationMode::Worker => {
+            "\n\
+             [[workers]]\n\
+             name = \"vaahana-worker\"\n\
+             entry = \"bin/vaahana-worker\"\n\
+             input = \"message\"\n\
+             lifetime = \"session\"\n\
+             memory = \"512M\"\n\
+             isolation = \"jail\"\n"
+        }
+    };
     let toml_text = format!(
         "[app]\n\
          id = \"{id}\"\n\
@@ -192,7 +211,8 @@ pub fn render_app_atrium_toml(spec: &AppPackSpec) -> Result<String, PackError> {
          id = \"{rt_id}\"\n\
          catalog = \"atrium\"\n\
          publisher = \"platform\"\n\
-         abi = \"{abi}\"\n",
+         abi = \"{abi}\"\n\
+         {worker_section}",
         id = spec.app_id,
         name = spec.app_name,
         ver = spec.app_version,
@@ -234,6 +254,7 @@ pub fn render_peregrinus_toml(spec: &AppPackSpec) -> Result<String, PackError> {
         schema: peregrinus_manifest::SCHEMA_VERSION,
         target: spec.target,
         mode: spec.mode,
+        isolation: spec.isolation,
         entrypoint: spec.entrypoint.clone(),
         guest_image: spec.guest_image.clone(),
         args: Vec::new(),
@@ -260,6 +281,19 @@ pub fn pack_app(spec: &AppPackSpec) -> Result<portcullis_toml::Manifest, PackErr
             spec.launch_bin.display()
         )));
     }
+    if spec.isolation == IsolationMode::Worker {
+        let Some(ref worker_bin) = spec.worker_bin else {
+            return Err(PackError::Manifest(
+                "worker_bin is required when isolation = \"worker\"".into(),
+            ));
+        };
+        if !worker_bin.is_file() {
+            return Err(PackError::Manifest(format!(
+                "worker binary {} does not exist or is not a regular file",
+                worker_bin.display()
+            )));
+        }
+    }
     let atrium_toml = render_app_atrium_toml(spec)?;
     let peregrinus_toml = render_peregrinus_toml(spec)?;
 
@@ -273,8 +307,39 @@ pub fn pack_app(spec: &AppPackSpec) -> Result<portcullis_toml::Manifest, PackErr
     fs::copy(&spec.launch_bin, &dst_launch)?;
     fs::set_permissions(&dst_launch, fs::Permissions::from_mode(0o755))?;
 
-    match (&spec.guest_source, &spec.guest_image) {
-        (Some(src), _) if src.is_dir() => {
+    if spec.isolation == IsolationMode::Worker {
+        if let Some(ref worker_bin) = spec.worker_bin {
+            let dst_worker = spec.out_dir.join("bin/vaahana-worker");
+            fs::copy(worker_bin, &dst_worker)?;
+            fs::set_permissions(&dst_worker, fs::Permissions::from_mode(0o755))?;
+        }
+    }
+
+    let src_meta = spec
+        .guest_source
+        .as_ref()
+        .map(fs::symlink_metadata)
+        .transpose()
+        .map_err(|e| {
+            PackError::Manifest(format!(
+                "guest source {}: {e}",
+                spec.guest_source
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            ))
+        })?;
+    if let (Some(src), Some(meta)) = (&spec.guest_source, &src_meta) {
+        if meta.file_type().is_symlink() {
+            return Err(PackError::Manifest(format!(
+                "symlinks are not permitted in guest payload: {}",
+                src.display()
+            )));
+        }
+    }
+
+    match (&spec.guest_source, &src_meta, &spec.guest_image) {
+        (Some(src), Some(meta), _) if meta.file_type().is_dir() => {
             copy_dir_no_symlinks(src, &spec.out_dir.join("guest"))?;
             if let Some(ref img) = spec.guest_image {
                 if !spec.out_dir.join(img).is_file() {
@@ -285,40 +350,32 @@ pub fn pack_app(spec: &AppPackSpec) -> Result<portcullis_toml::Manifest, PackErr
                 }
             }
         }
-        (Some(src), Some(img)) if src.is_file() => {
-            if fs::symlink_metadata(src)?.file_type().is_symlink() {
-                return Err(PackError::Manifest(format!(
-                    "symlinks are not permitted in guest payload: {}",
-                    src.display()
-                )));
-            }
+        (Some(src), Some(meta), Some(img)) if meta.file_type().is_file() => {
+            let src_cstr = path_to_cstr(src.as_os_str())?;
+            let mut src_file = open_regular_nofollow(None, &src_cstr)?;
             let target = spec.out_dir.join(img);
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::copy(src, &target)?;
-            fs::set_permissions(&target, fs::Permissions::from_mode(0o644))?;
+            copy_regular_file(&mut src_file, 0o644, &target)?;
         }
-        (Some(src), None) if src.is_file() => {
-            if fs::symlink_metadata(src)?.file_type().is_symlink() {
-                return Err(PackError::Manifest(format!(
-                    "symlinks are not permitted in guest payload: {}",
-                    src.display()
-                )));
-            }
+        (Some(src), Some(meta), None) if meta.file_type().is_file() => {
+            let src_cstr = path_to_cstr(src.as_os_str())?;
+            let mut src_file = open_regular_nofollow(None, &src_cstr)?;
+            let mode = src_file.metadata()?.mode();
             let target = spec.out_dir.join(&spec.entrypoint);
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::copy(src, target)?;
+            copy_regular_file(&mut src_file, mode, &target)?;
         }
-        (Some(src), _) => {
+        (Some(src), _, _) => {
             return Err(PackError::Manifest(format!(
-                "guest source {} not found",
+                "guest source {} is not a regular file or directory",
                 src.display()
             )));
         }
-        (None, Some(img)) => {
+        (None, _, Some(img)) => {
             let target = spec.out_dir.join(img);
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
@@ -326,7 +383,7 @@ pub fn pack_app(spec: &AppPackSpec) -> Result<portcullis_toml::Manifest, PackErr
             fs::write(&target, b"PEREGRINUS-MOCK-GUEST-PAYLOAD\n")?;
             fs::set_permissions(&target, fs::Permissions::from_mode(0o644))?;
         }
-        (None, None) => {
+        (None, _, None) => {
             // Sample placeholder payload so the bundle passes content indexing cleanly.
             let target = spec.out_dir.join(&spec.entrypoint);
             if let Some(parent) = target.parent() {
@@ -354,9 +411,84 @@ pub fn pack_app(spec: &AppPackSpec) -> Result<portcullis_toml::Manifest, PackErr
     Ok(packed)
 }
 
+fn path_to_cstr(os: &std::ffi::OsStr) -> Result<CString, PackError> {
+    CString::new(os.as_bytes())
+        .map_err(|_| PackError::Manifest("NUL byte in guest payload path".into()))
+}
+
+fn open_dir_nofollow(dirfd: Option<RawFd>, name: &CStr) -> Result<OwnedFd, PackError> {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `name` is a valid NUL-terminated C string; `dirfd` (when `Some`) is an open
+    // directory descriptor owned by the caller.
+    let fd = unsafe {
+        match dirfd {
+            Some(dfd) => libc::openat(dfd, name.as_ptr(), flags),
+            None => libc::open(name.as_ptr(), flags),
+        }
+    };
+    if fd < 0 {
+        return Err(PackError::Io(io::Error::last_os_error()));
+    }
+    // SAFETY: `fd` was just returned open and non-negative from `open`/`openat`.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn open_regular_nofollow(dirfd: Option<RawFd>, name: &CStr) -> Result<File, PackError> {
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: `name` is a valid NUL-terminated C string; `dirfd` (when `Some`) is an open
+    // directory descriptor owned by the caller.
+    let fd = unsafe {
+        match dirfd {
+            Some(dfd) => libc::openat(dfd, name.as_ptr(), flags),
+            None => libc::open(name.as_ptr(), flags),
+        }
+    };
+    if fd < 0 {
+        return Err(PackError::Io(io::Error::last_os_error()));
+    }
+    // SAFETY: `fd` was just returned open and non-negative from `open`/`openat`.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(PackError::Manifest(
+            "non-regular entry is not permitted in guest payload".into(),
+        ));
+    }
+    if meta.nlink() != 1 {
+        return Err(PackError::Manifest(
+            "hardlinked files are not permitted in guest payload".into(),
+        ));
+    }
+    Ok(file)
+}
+
+fn copy_regular_file(src_file: &mut File, src_mode: u32, dst: &Path) -> Result<(), PackError> {
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(dst)?;
+    io::copy(src_file, &mut out)?;
+    out.flush()?;
+    drop(out);
+    fs::set_permissions(dst, fs::Permissions::from_mode(src_mode & 0o755))?;
+    Ok(())
+}
+
 fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> Result<(), PackError> {
+    let src_cstr = path_to_cstr(src.as_os_str())?;
+    let src_fd = open_dir_nofollow(None, &src_cstr)?;
+    copy_dir_fd_no_symlinks(&src_fd, src, dst)
+}
+
+fn copy_dir_fd_no_symlinks(
+    src_fd: &OwnedFd,
+    src_path: &Path,
+    dst: &Path,
+) -> Result<(), PackError> {
     fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
+    for entry in fs::read_dir(src_path)? {
         let entry = entry?;
         let ft = entry.file_type()?;
         if ft.is_symlink() {
@@ -365,11 +497,21 @@ fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> Result<(), PackError> {
                 entry.path().display()
             )));
         }
-        let target = dst.join(entry.file_name());
+        let name = entry.file_name();
+        let name_cstr = path_to_cstr(&name)?;
+        let target = dst.join(&name);
         if ft.is_dir() {
-            copy_dir_no_symlinks(&entry.path(), &target)?;
+            let sub_fd = open_dir_nofollow(Some(src_fd.as_raw_fd()), &name_cstr)?;
+            copy_dir_fd_no_symlinks(&sub_fd, &entry.path(), &target)?;
         } else if ft.is_file() {
-            fs::copy(entry.path(), &target)?;
+            let mut src_file = open_regular_nofollow(Some(src_fd.as_raw_fd()), &name_cstr)?;
+            let mode = src_file.metadata()?.mode();
+            copy_regular_file(&mut src_file, mode, &target)?;
+        } else {
+            return Err(PackError::Manifest(format!(
+                "non-regular entry is not permitted in guest payload: {}",
+                entry.path().display()
+            )));
         }
     }
     Ok(())

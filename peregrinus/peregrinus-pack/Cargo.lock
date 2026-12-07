@@ -955,6 +955,7 @@ dependencies = [
 name = "peregrinus-pack"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "opifex",
  "opifex-catalog",
  "peregrinus-manifest",

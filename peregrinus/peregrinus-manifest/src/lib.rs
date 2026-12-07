@@ -58,6 +58,15 @@ pub enum Mode {
     Cli,
 }
 
+/// Process isolation mode for Peregrinus execution (§7.5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IsolationMode {
+    #[default]
+    InProcess,
+    Worker,
+}
+
 /// Resource ceilings under `[limits]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -212,6 +221,8 @@ pub struct PeregrinusManifest {
     pub schema: u32,
     pub target: Target,
     pub mode: Mode,
+    #[serde(default)]
+    pub isolation: IsolationMode,
     pub entrypoint: String,
     #[serde(default)]
     pub guest_image: Option<String>,

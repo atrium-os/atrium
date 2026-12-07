@@ -14,3 +14,18 @@ fn launch_binary_runs_and_fails_closed_without_root_manifest() {
         "unexpected stderr: {stderr}"
     );
 }
+
+#[test]
+fn worker_binary_runs_and_fails_closed_without_root_manifest() {
+    let bin = env!("CARGO_BIN_EXE_vaahana-worker");
+    let out = Command::new(bin).output().expect("spawn vaahana-worker binary");
+    assert!(
+        !out.status.success(),
+        "vaahana-worker must fail closed when /peregrinus.toml is missing"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("peregrinus-runtime") || stderr.contains("peregrinus.toml"),
+        "unexpected stderr: {stderr}"
+    );
+}

@@ -1,7 +1,8 @@
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 
 use opifex_catalog::runtime::Package;
-use peregrinus_manifest::{Mode, PeregrinusManifest, Target};
+use peregrinus_manifest::{IsolationMode, Mode, PeregrinusManifest, Target};
 use peregrinus_pack::{
     pack_app, pack_runtime, render_app_atrium_toml, AppPackSpec, RuntimePackSpec,
     DEFAULT_RUNTIME_ABI, RUNTIME_ID, RUNTIME_SONAME,
@@ -104,8 +105,10 @@ fn pack_app_creates_least_privilege_bundle_for_gui_and_cli() {
         app_version: "0.1.0".into(),
         target: Target::WindowsX86_64,
         mode: Mode::Gui,
+        isolation: IsolationMode::InProcess,
         entrypoint: "guest/demo.exe".into(),
         launch_bin: fake_launch.clone(),
+        worker_bin: None,
         guest_source: None,
         guest_image: None,
         runtime_abi: DEFAULT_RUNTIME_ABI.into(),
@@ -138,8 +141,10 @@ fn pack_app_creates_least_privilege_bundle_for_gui_and_cli() {
         app_version: "0.1.0".into(),
         target: Target::LinuxX86_64,
         mode: Mode::Cli,
+        isolation: IsolationMode::InProcess,
         entrypoint: "guest/tool".into(),
         launch_bin: fake_launch,
+        worker_bin: None,
         guest_source: None,
         guest_image: Some("guest/rootfs.tar".into()),
         runtime_abi: DEFAULT_RUNTIME_ABI.into(),
@@ -158,8 +163,10 @@ fn pack_app_creates_least_privilege_bundle_for_gui_and_cli() {
         app_version: "1".into(),
         target: Target::WindowsX86_64,
         mode: Mode::Cli,
+        isolation: IsolationMode::InProcess,
         entrypoint: "guest/ok".into(),
         launch_bin: dir.path().join("x"),
+        worker_bin: None,
         guest_source: None,
         guest_image: None,
         runtime_abi: DEFAULT_RUNTIME_ABI.into(),
@@ -186,8 +193,10 @@ fn pack_app_creates_least_privilege_bundle_for_gui_and_cli() {
             app_version: "0.1.0".into(),
             target: Target::WindowsX86_64,
             mode: Mode::Cli,
+            isolation: IsolationMode::InProcess,
             entrypoint: "guest/ok".into(),
             launch_bin: dir.path().join("x"),
+            worker_bin: None,
             guest_source: None,
             guest_image: None,
             runtime_abi: DEFAULT_RUNTIME_ABI.into(),
@@ -220,8 +229,10 @@ fn pack_linux_rootfs_tar_bundle_and_cli() {
         app_version: "0.1.0".into(),
         target: Target::LinuxX86_64,
         mode: Mode::Cli,
+        isolation: IsolationMode::InProcess,
         entrypoint: "bin/app.elf".into(),
         launch_bin: fake_launch.clone(),
+        worker_bin: None,
         guest_source: Some(src_tar.clone()),
         guest_image: Some("guest/rootfs.tar".into()),
         runtime_abi: DEFAULT_RUNTIME_ABI.into(),
@@ -290,8 +301,10 @@ fn pack_linux_rootfs_tar_bundle_and_cli() {
         app_version: "0.1.0".into(),
         target: Target::LinuxX86_64,
         mode: Mode::Cli,
+        isolation: IsolationMode::InProcess,
         entrypoint: "bin/app.elf".into(),
         launch_bin: fake_launch.clone(),
+        worker_bin: None,
         guest_source: None,
         guest_image: None,
         runtime_abi: DEFAULT_RUNTIME_ABI.into(),
@@ -308,8 +321,10 @@ fn pack_linux_rootfs_tar_bundle_and_cli() {
         app_version: "0.1.0".into(),
         target: Target::LinuxX86_64,
         mode: Mode::Cli,
+        isolation: IsolationMode::InProcess,
         entrypoint: "bin/app.elf".into(),
         launch_bin: fake_launch,
+        worker_bin: None,
         guest_source: Some(src_tar),
         guest_image: Some("rootfs.tar".into()),
         runtime_abi: DEFAULT_RUNTIME_ABI.into(),
@@ -318,5 +333,186 @@ fn pack_linux_rootfs_tar_bundle_and_cli() {
         signing_key_pem: None,
     });
     assert!(bad_img.is_err());
+}
+
+#[test]
+fn pack_app_worker_isolation_stages_worker_and_rejects_missing_worker_bin() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake_launch = dir.path().join("launch-stub");
+    let fake_worker = dir.path().join("vaahana-worker-stub");
+    fs::write(&fake_launch, minimal_aarch64_cdylib("launch")).unwrap();
+    fs::write(&fake_worker, minimal_aarch64_cdylib("vaahana-worker")).unwrap();
+
+    // 1. Refuses missing worker_bin (None) when isolation = Worker.
+    let err_none = pack_app(&AppPackSpec {
+        app_id: "org.example.worker-missing".into(),
+        app_name: "Worker Missing".into(),
+        app_version: "0.1.0".into(),
+        target: Target::WindowsX86_64,
+        mode: Mode::Gui,
+        isolation: IsolationMode::Worker,
+        entrypoint: "guest/app.exe".into(),
+        launch_bin: fake_launch.clone(),
+        worker_bin: None,
+        guest_source: None,
+        guest_image: None,
+        runtime_abi: DEFAULT_RUNTIME_ABI.into(),
+        out_dir: dir.path().join("worker-none"),
+        archive_out: None,
+        signing_key_pem: None,
+    });
+    assert!(err_none.is_err());
+
+    // 2. Refuses nonexistent worker_bin path when isolation = Worker.
+    let err_nonexistent = pack_app(&AppPackSpec {
+        app_id: "org.example.worker-nofile".into(),
+        app_name: "Worker Nofile".into(),
+        app_version: "0.1.0".into(),
+        target: Target::WindowsX86_64,
+        mode: Mode::Gui,
+        isolation: IsolationMode::Worker,
+        entrypoint: "guest/app.exe".into(),
+        launch_bin: fake_launch.clone(),
+        worker_bin: Some(dir.path().join("does-not-exist")),
+        guest_source: None,
+        guest_image: None,
+        runtime_abi: DEFAULT_RUNTIME_ABI.into(),
+        out_dir: dir.path().join("worker-nofile"),
+        archive_out: None,
+        signing_key_pem: None,
+    });
+    assert!(err_nonexistent.is_err());
+
+    // 3. Valid worker bundle via CLI (--isolation worker --worker <path>).
+    let out_worker = dir.path().join("worker-bundle");
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_peregrinus-pack"))
+        .args([
+            "app",
+            "--id",
+            "org.example.worker-gui",
+            "--name",
+            "Worker GUI",
+            "--target",
+            "windows-x86_64",
+            "--mode",
+            "gui",
+            "--isolation",
+            "worker",
+            "--launch",
+            fake_launch.to_str().unwrap(),
+            "--worker",
+            fake_worker.to_str().unwrap(),
+            "--out",
+            out_worker.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let worker_dst = out_worker.join("bin/vaahana-worker");
+    assert!(worker_dst.is_file());
+    let mode = fs::metadata(&worker_dst).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755);
+
+    let atrium_toml = fs::read_to_string(out_worker.join("atrium.toml")).unwrap();
+    let parsed_atrium = portcullis_toml::Manifest::from_str(&atrium_toml).unwrap();
+    assert!(portcullis_toml::validate(&parsed_atrium).is_ok());
+    let w = parsed_atrium.worker("vaahana-worker").unwrap();
+    assert_eq!(w.entry, "bin/vaahana-worker");
+    assert_eq!(w.input, portcullis_toml::WorkerInput::Message);
+    assert_eq!(w.lifetime, portcullis_toml::WorkerLifetime::Session);
+    assert_eq!(w.memory.as_deref(), Some("512M"));
+    assert_eq!(w.isolation, portcullis_toml::WorkerIsolation::Jail);
+
+    let p_toml = fs::read_to_string(out_worker.join("peregrinus.toml")).unwrap();
+    let parsed_p = PeregrinusManifest::parse(&p_toml).unwrap();
+    assert_eq!(parsed_p.isolation, IsolationMode::Worker);
+}
+
+#[test]
+fn pack_app_hardens_guest_dir_copy_against_symlinks_hardlinks_and_special_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake_launch = dir.path().join("launch-stub");
+    fs::write(&fake_launch, minimal_aarch64_cdylib("launch")).unwrap();
+
+    // 1. Permission clamping: 0o4777 source file in guest dir becomes <= 0o755.
+    let guest_ok = dir.path().join("guest-ok");
+    fs::create_dir_all(&guest_ok).unwrap();
+    let exe = guest_ok.join("app.exe");
+    fs::write(&exe, b"MZ").unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o4777)).unwrap();
+    let out_ok = dir.path().join("out-ok");
+    pack_app(&AppPackSpec {
+        app_id: "org.example.perm-clamp".into(),
+        app_name: "Perm Clamp".into(),
+        app_version: "0.1.0".into(),
+        target: Target::WindowsX86_64,
+        mode: Mode::Cli,
+        isolation: IsolationMode::InProcess,
+        entrypoint: "guest/app.exe".into(),
+        launch_bin: fake_launch.clone(),
+        worker_bin: None,
+        guest_source: Some(guest_ok),
+        guest_image: None,
+        runtime_abi: DEFAULT_RUNTIME_ABI.into(),
+        out_dir: out_ok.clone(),
+        archive_out: None,
+        signing_key_pem: None,
+    })
+    .unwrap();
+    let staged_mode = fs::metadata(out_ok.join("guest/app.exe"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(staged_mode, 0o755);
+
+    // 2. Reject symlink inside guest_source dir.
+    let guest_sym = dir.path().join("guest-sym");
+    fs::create_dir_all(&guest_sym).unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", guest_sym.join("app.exe")).unwrap();
+    assert!(pack_app(&AppPackSpec {
+        app_id: "org.example.sym-reject".into(),
+        app_name: "Sym Reject".into(),
+        app_version: "0.1.0".into(),
+        target: Target::WindowsX86_64,
+        mode: Mode::Cli,
+        isolation: IsolationMode::InProcess,
+        entrypoint: "guest/app.exe".into(),
+        launch_bin: fake_launch.clone(),
+        worker_bin: None,
+        guest_source: Some(guest_sym),
+        guest_image: None,
+        runtime_abi: DEFAULT_RUNTIME_ABI.into(),
+        out_dir: dir.path().join("out-sym"),
+        archive_out: None,
+        signing_key_pem: None,
+    })
+    .is_err());
+
+    // 3. Reject hardlink (nlink > 1) inside guest_source dir.
+    let guest_hl = dir.path().join("guest-hl");
+    fs::create_dir_all(&guest_hl).unwrap();
+    let orig = dir.path().join("orig.exe");
+    fs::write(&orig, b"MZ").unwrap();
+    fs::hard_link(&orig, guest_hl.join("app.exe")).unwrap();
+    assert!(pack_app(&AppPackSpec {
+        app_id: "org.example.hl-reject".into(),
+        app_name: "HL Reject".into(),
+        app_version: "0.1.0".into(),
+        target: Target::WindowsX86_64,
+        mode: Mode::Cli,
+        isolation: IsolationMode::InProcess,
+        entrypoint: "guest/app.exe".into(),
+        launch_bin: fake_launch,
+        worker_bin: None,
+        guest_source: Some(guest_hl),
+        guest_image: None,
+        runtime_abi: DEFAULT_RUNTIME_ABI.into(),
+        out_dir: dir.path().join("out-hl"),
+        archive_out: None,
+        signing_key_pem: None,
+    })
+    .is_err());
 }
 

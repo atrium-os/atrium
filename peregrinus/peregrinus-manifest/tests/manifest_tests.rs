@@ -1,7 +1,7 @@
 use peregrinus_manifest::{
-    Display, Limits, ManifestError, Mode, PeregrinusManifest, Target, MAX_ARGS, MAX_ARG_BYTES,
-    MAX_GUEST_MEM_MIB, MAX_JIT_CACHE_MIB, MAX_LOGICAL_DIM, MAX_MANIFEST_BYTES, MAX_PATH_BYTES,
-    MAX_PROCESSES, MAX_THREADS,
+    Display, IsolationMode, Limits, ManifestError, Mode, PeregrinusManifest, Target, MAX_ARGS,
+    MAX_ARG_BYTES, MAX_GUEST_MEM_MIB, MAX_JIT_CACHE_MIB, MAX_LOGICAL_DIM, MAX_MANIFEST_BYTES,
+    MAX_PATH_BYTES, MAX_PROCESSES, MAX_THREADS,
 };
 
 #[test]
@@ -16,6 +16,7 @@ entrypoint = "guest/app.exe"
     assert_eq!(m.schema, 1);
     assert_eq!(m.target, Target::WindowsX86_64);
     assert_eq!(m.mode, Mode::Cli);
+    assert_eq!(m.isolation, IsolationMode::InProcess);
     assert_eq!(m.entrypoint, "guest/app.exe");
     assert_eq!(m.guest_image, None);
     assert!(m.args.is_empty());
@@ -311,4 +312,48 @@ entrypoint = "guest/app"
     ));
 
     let _ = MAX_JIT_CACHE_MIB;
+}
+
+#[test]
+fn isolation_mode_parses_default_worker_and_rejects_invalid() {
+    let default_toml = r#"
+schema = 1
+target = "windows-x86_64"
+mode = "gui"
+entrypoint = "guest/app.exe"
+"#;
+    let m_default = PeregrinusManifest::parse(default_toml).unwrap();
+    assert_eq!(m_default.isolation, IsolationMode::InProcess);
+
+    let in_proc_toml = r#"
+schema = 1
+target = "windows-x86_64"
+mode = "gui"
+isolation = "in-process"
+entrypoint = "guest/app.exe"
+"#;
+    let m_in_proc = PeregrinusManifest::parse(in_proc_toml).unwrap();
+    assert_eq!(m_in_proc.isolation, IsolationMode::InProcess);
+
+    let worker_toml = r#"
+schema = 1
+target = "linux-x86_64"
+mode = "cli"
+isolation = "worker"
+entrypoint = "guest/tool"
+"#;
+    let m_worker = PeregrinusManifest::parse(worker_toml).unwrap();
+    assert_eq!(m_worker.isolation, IsolationMode::Worker);
+
+    let bad_toml = r#"
+schema = 1
+target = "windows-x86_64"
+mode = "gui"
+isolation = "sandbox"
+entrypoint = "guest/app.exe"
+"#;
+    assert!(matches!(
+        PeregrinusManifest::parse(bad_toml),
+        Err(ManifestError::Toml(_))
+    ));
 }

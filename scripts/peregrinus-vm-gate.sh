@@ -1,5 +1,5 @@
 #!/bin/sh
-# peregrinus-vm-gate.sh: Track A + Track B + Track C end-to-end Vaahana VM gate for
+# peregrinus-vm-gate.sh: Track A + Track B + Track C + Track D end-to-end Vaahana VM gate for
 # Peregrinus on FreeBSD 16 (aarch64 HVF).
 #
 # Verifies:
@@ -50,9 +50,24 @@
 #      real `frescod` under `jail-sysfil mode=2`: `WM_PAINT` + `BeginPaint`/
 #      `FillRect`/`EndPaint`, live HID `KEY 0x04 1 0x02` -> `WM_KEYDOWN` `vk=0x41`,
 #      `sysfil.denied == 0`, clean exit `0`.
-#  18. Guest non-interference (`dmesg` panics/traps = 0, daemons healthy).
-#  19. Clean `PSCI SYSTEM_OFF` poweroff.
-#  20. Disposable `.raw` disk cleanup via `scripts/disposable-vm-cleanup.py`.
+#  18. Track D (Check 21): `peregrinus-wrap` (Capsicum-confined `peregrinus-wrap-inspect`)
+#      on standalone PE32+ (`win-x64-cli.exe`) + Deflate `.zip` (`win-x64-gui.zip`),
+#      refusing hostile traversal `.zip` (`../escape.exe`), and verifying local
+#      `local-wrap.pub.pem` vs `plat.pub.pem` key separation.
+#  19. Track D (Check 22): `peregrinus-pack --isolation worker` + `opifex unarchive`:
+#      `isolation = "worker"`, `[[workers]]`, executable `bin/vaahana-worker` with
+#      `DT_NEEDED == libperegrinus.so.1`.
+#  20. Track D (Check 23): two-process worker isolation (`pg_d_parent` + zero-socket
+#      `pg_d_worker` via `worker-broker`) running `win-x64-gui.exe` against real
+#      `frescod`: `WM_PAINT` + live HID `KEY` -> `WM_KEYDOWN vk=0x41`, both jails
+#      `sysfil.mode=2, sysfil.denied=0`.
+#  21. Track D (Check 24): two-process Capsicum worker confinement
+#      (`PEREGRINUS_ENGINE=mock`, `pg_d_cap_parent` + zero-socket `pg_d_cap_worker`
+#      entering `cap_enter()`): clean `FEN1` round-trip, both jails `sysfil.mode=2,
+#      sysfil.denied=0`.
+#  22. Guest non-interference (`dmesg` panics/traps = 0, daemons healthy).
+#  23. Clean `PSCI SYSTEM_OFF` poweroff.
+#  24. Disposable `.raw` disk cleanup via `scripts/disposable-vm-cleanup.py`.
 #
 # Usage:
 #   sh scripts/peregrinus-vm-gate.sh [--skip-build]
@@ -115,15 +130,18 @@ POL="$ROOT/etc/jaild.policy.toml"
 
 LIB_BIN="$ROOT/peregrinus/peregrinus-runtime/target/$RUST_TARGET/release/libperegrinus.so.1"
 LAUNCH_BIN="$ROOT/peregrinus/peregrinus-launch/target/$RUST_TARGET/release/launch"
+VA_WORKER_BIN="$ROOT/peregrinus/peregrinus-launch/target/$RUST_TARGET/release/vaahana-worker"
+WRAP_BIN="$ROOT/peregrinus/peregrinus-wrap/target/$RUST_TARGET/release/peregrinus-wrap"
+WRAP_INSPECT_BIN="$ROOT/peregrinus/peregrinus-wrap/target/$RUST_TARGET/release/peregrinus-wrap-inspect"
 PACK_BIN="$ROOT/peregrinus/peregrinus-pack/target/$RUST_TARGET/release/peregrinus-pack"
 MOCK_GUEST_BIN="$ROOT/peregrinus/peregrinus-bridge/target/$RUST_TARGET/release/peregrinus-mock-guest"
 OPIFEX_BIN="$ROOT/portcullis/target/$RUST_TARGET/release/opifex"
 TABULAD_BIN="$ROOT/tabula/target/$RUST_TARGET/release/tabulad"
 FRESCOD_BIN="${FRESCOD_BIN:-$ROOT/frescod/target/$RUST_TARGET/release/frescod}"
 
-# 20 checks (14 Track A + 3 Track B + 3 Track C):
+# 24 checks (11 Track A + 3 Track B + 3 Track C + 4 Track D + 3 teardown):
 #   1  prerequisites + cross-builds (--features vaahana-engine) + x86_64 Linux ELFs + Windows PE32+ binaries
-#   2  host ELF contract (libperegrinus.so.1 < 32 MiB, DT_SONAME, zero OFL/Selawik/hidapi on stripped lib, launch DT_NEEDED)
+#   2  host ELF contract (libperegrinus.so.1 < 32 MiB, DT_SONAME, zero OFL/Selawik/hidapi on stripped lib, launch + vaahana-worker DT_NEEDED)
 #   3  guest kernel sysfil availability
 #   4  guest readelf/ldd verification of /usr/lib/libperegrinus.so.1
 #   5  opifex runtime pack/verify/unarchive (org.atrium.runtime.peregrinus + .insula)
@@ -139,10 +157,14 @@ FRESCOD_BIN="${FRESCOD_BIN:-$ROOT/frescod/target/$RUST_TARGET/release/frescod}"
 #  15  Track C: Opifex windows-x86_64 + guest/app.exe .insula pack/verify/unarchive
 #  16  Track C: win-x64-cli.exe Vaahana JIT + Atrium Dark theme + sysfil mode=2
 #  17  Track C: win-x64-gui.exe Vaahana JIT + FEN1 + frescod HID + sysfil mode=2
-#  18  guest non-interference (dmesg panics/traps=0, daemons healthy)
-#  19  clean PSCI SYSTEM_OFF poweroff
-#  20  disposable .raw cleanup via disposable-vm-cleanup.py
-gate_begin peregrinus-vm-gate 20
+#  18  Track D (Check 21): peregrinus-wrap PE32+ + Deflate .zip + traversal refusal + local-wrap key separation
+#  19  Track D (Check 22): peregrinus-pack --isolation worker + [[workers]] + vaahana-worker DT_NEEDED
+#  20  Track D (Check 23): two-process worker win-x64-gui.exe + frescod + HID + sysfil mode=2
+#  21  Track D (Check 24): two-process Capsicum worker confinement (mock GUI + cap_enter + sysfil mode=2)
+#  22  guest non-interference (dmesg panics/traps=0, daemons healthy)
+#  23  clean PSCI SYSTEM_OFF poweroff
+#  24  disposable .raw cleanup via disposable-vm-cleanup.py
+gate_begin peregrinus-vm-gate 24
 
 [ -n "$VAAHANA_BIN" ] && [ -x "$VAAHANA_BIN" ] || gate_abort "VAAHANA_BIN missing: $VAAHANA_BIN"
 [ -f "$VAAHANA_UEFI" ] || gate_abort "VAAHANA_UEFI missing: $VAAHANA_UEFI"
@@ -179,12 +201,19 @@ peregrinus-bridge = { path = "$ROOT/peregrinus/peregrinus-bridge" }
 peregrinus-input = { path = "$ROOT/peregrinus/peregrinus-input" }
 peregrinus-manifest = { path = "$ROOT/peregrinus/peregrinus-manifest" }
 peregrinus-wire = { path = "$ROOT/peregrinus/peregrinus-wire" }
+portcullis-ipc = { path = "$ROOT/portcullis/portcullis-ipc" }
+portcullis-sig = { path = "$ROOT/portcullis/portcullis-sig" }
+serde_json = "1"
 EOF
 
 cat > "$PROBE_DIR/src/main.rs" <<'RS'
-use std::io::{self, Write};
-use std::os::unix::net::UnixStream;
-use std::process::ExitCode;
+use std::fs::{self, File, Permissions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -589,6 +618,147 @@ fn cmd_inject(inject_sock: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn read_json_line(stream: &mut UnixStream) -> Result<serde_json::Value, String> {
+    const MAX_LINE_BYTES: usize = 64 * 1024;
+    let mut line = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        match stream.read(&mut b) {
+            Ok(0) => return Err("unexpected EOF reading JSON line".into()),
+            Ok(_) => {
+                if b[0] == b'\n' {
+                    break;
+                }
+                line.push(b[0]);
+                if line.len() > MAX_LINE_BYTES {
+                    return Err(format!("JSON line exceeds {MAX_LINE_BYTES} bytes"));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read JSON line: {e}")),
+        }
+    }
+    serde_json::from_slice(&line).map_err(|e| format!("parse JSON line: {e}"))
+}
+
+fn cmd_worker_broker(
+    sock_path: &str,
+    worker_jail: &str,
+    stdout_log: &str,
+    stderr_log: &str,
+    cmd_path: &str,
+) -> Result<(), String> {
+    let sock = Path::new(sock_path);
+    if let Some(parent) = sock.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+    }
+    let _ = fs::remove_file(sock);
+    let listener = UnixListener::bind(sock).map_err(|e| format!("bind {sock_path}: {e}"))?;
+    fs::set_permissions(sock, Permissions::from_mode(0o666))
+        .map_err(|e| format!("chmod 0666 {sock_path}: {e}"))?;
+
+    let (mut stream, _) = listener
+        .accept()
+        .map_err(|e| format!("accept {sock_path}: {e}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .map_err(|e| format!("set_read_timeout: {e}"))?;
+
+    let hello = read_json_line(&mut stream)?;
+    if hello.get("op").and_then(|v| v.as_str()) != Some("hello") {
+        return Err(format!("expected hello op, got {hello}"));
+    }
+    stream
+        .write_all(b"{\"kind\":\"hello\",\"version\":1}\n")
+        .map_err(|e| format!("write hello: {e}"))?;
+    stream.flush().map_err(|e| format!("flush hello: {e}"))?;
+
+    let call = read_json_line(&mut stream)?;
+    if call.get("op").and_then(|v| v.as_str()) != Some("worker_call") {
+        return Err(format!("expected worker_call op, got {call}"));
+    }
+    let worker_name = call.get("worker").and_then(|v| v.as_str()).unwrap_or("");
+    if worker_name.is_empty() {
+        return Err(format!("worker_call missing worker name: {call}"));
+    }
+    stream
+        .write_all(b"{\"kind\":\"ready_for_fds\"}\n")
+        .map_err(|e| format!("write ready_for_fds: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("flush ready_for_fds: {e}"))?;
+
+    let fds = portcullis_ipc::recv_fds(&stream, 3).map_err(|e| format!("recv_fds: {e}"))?;
+    let mut fd_iter = fds.into_iter();
+    let worker_sock = fd_iter
+        .next()
+        .ok_or_else(|| "missing worker_sock fd 0".to_string())?;
+    let _err_out = fd_iter
+        .next()
+        .ok_or_else(|| "missing err_out fd 1".to_string())?;
+    let _err_err = fd_iter
+        .next()
+        .ok_or_else(|| "missing err_err fd 2".to_string())?;
+    drop(fd_iter);
+    drop(_err_out);
+    drop(_err_err);
+    stream
+        .set_read_timeout(None)
+        .map_err(|e| format!("clear read timeout: {e}"))?;
+
+    let out_file =
+        File::create(stdout_log).map_err(|e| format!("create {stdout_log}: {e}"))?;
+    let err_file =
+        File::create(stderr_log).map_err(|e| format!("create {stderr_log}: {e}"))?;
+
+    // Drop Command + owned fds immediately after spawn so parent sees EOF when child exits.
+    let mut child = {
+        let mut cmd = Command::new("jexec");
+        cmd.arg(worker_jail)
+            .arg(cmd_path)
+            .env("HOME", "/overlay")
+            .stdin(Stdio::from(worker_sock))
+            .stdout(Stdio::from(out_file))
+            .stderr(Stdio::from(err_file));
+        cmd.spawn()
+            .map_err(|e| format!("spawn jexec {worker_jail} {cmd_path}: {e}"))?
+    };
+
+    let status = child.wait().map_err(|e| format!("wait jexec: {e}"))?;
+    let code = status
+        .code()
+        .unwrap_or_else(|| status.signal().map_or(1, |s| 128 + s));
+    let exit_msg = format!("{{\"kind\":\"launch_exit\",\"code\":{code}}}\n");
+    stream
+        .write_all(exit_msg.as_bytes())
+        .map_err(|e| format!("write launch_exit: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("flush launch_exit: {e}"))?;
+
+    println!("worker-broker ok: jail={worker_jail} cmd={cmd_path} code={code}");
+    Ok(())
+}
+
+fn cmd_verify_sig(bundle_dir: &str, pub_pem_path: &str) -> Result<(), String> {
+    let base = Path::new(bundle_dir);
+    let manifest_bytes = fs::read(base.join("atrium.toml"))
+        .map_err(|e| format!("read {bundle_dir}/atrium.toml: {e}"))?;
+    let sig_b64 = fs::read_to_string(base.join("atrium.toml.sig"))
+        .map_err(|e| format!("read {bundle_dir}/atrium.toml.sig: {e}"))?;
+    let pub_pem = fs::read_to_string(pub_pem_path)
+        .map_err(|e| format!("read {pub_pem_path}: {e}"))?;
+    let der = portcullis_sig::sig_from_base64(&sig_b64)
+        .map_err(|e| format!("sig_from_base64: {e:?}"))?;
+    portcullis_sig::verify_one(&manifest_bytes, &der, &pub_pem)
+        .map_err(|e| format!("verify_one: {e:?}"))?;
+    println!("verify-sig ok: bundle={bundle_dir} key={pub_pem_path}");
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let res = match args.get(1).map(String::as_str) {
@@ -606,7 +776,19 @@ fn main() -> ExitCode {
             Some(s) => cmd_inject(s),
             None => Err("usage: peregrinus-vm-probe inject <inject.sock>".into()),
         },
-        _ => Err("usage: peregrinus-vm-probe <sysfil-deny|tiled|hid-key|tabula|inject> [args]".into()),
+        Some("worker-broker") => {
+            if args.len() < 6 {
+                Err("usage: peregrinus-vm-probe worker-broker <workers.sock> <worker-jail> <stdout.log> <stderr.log> [cmd_path]".into())
+            } else {
+                let cmd_path = args.get(6).map(String::as_str).unwrap_or("/bin/vaahana-worker");
+                cmd_worker_broker(&args[2], &args[3], &args[4], &args[5], cmd_path)
+            }
+        }
+        Some("verify-sig") => match (args.get(2), args.get(3)) {
+            (Some(bundle), Some(pub_pem)) => cmd_verify_sig(bundle, pub_pem),
+            _ => Err("usage: peregrinus-vm-probe verify-sig <bundle_dir> <pub.pem>".into()),
+        },
+        _ => Err("usage: peregrinus-vm-probe <sysfil-deny|tiled|hid-key|tabula|inject|worker-broker|verify-sig> [args]".into()),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
@@ -621,8 +803,12 @@ RS
 if [ "$SKIP_BUILD" -eq 0 ]; then
     (cd "$ROOT/peregrinus/peregrinus-runtime" && cargo build --offline --release --target "$RUST_TARGET" --features vaahana-engine) \
         || gate_abort "cross-build peregrinus-runtime --features vaahana-engine ($RUST_TARGET) failed"
+    "$LLVM_STRIP" --strip-debug -o "$LIB_BIN" "$ROOT/peregrinus/peregrinus-runtime/target/$RUST_TARGET/release/libperegrinus.so" \
+        || gate_abort "strip libperegrinus.so -> libperegrinus.so.1 failed"
     (cd "$ROOT/peregrinus/peregrinus-launch" && cargo build --offline --release --target "$RUST_TARGET") \
         || gate_abort "cross-build peregrinus-launch ($RUST_TARGET) failed"
+    (cd "$ROOT/peregrinus/peregrinus-wrap" && cargo build --offline --release --target "$RUST_TARGET") \
+        || gate_abort "cross-build peregrinus-wrap ($RUST_TARGET) failed"
     (cd "$ROOT/peregrinus/peregrinus-pack" && cargo build --offline --release --target "$RUST_TARGET") \
         || gate_abort "cross-build peregrinus-pack ($RUST_TARGET) failed"
     (cd "$ROOT/peregrinus/peregrinus-bridge" && cargo build --offline --release --target "$RUST_TARGET" --bin peregrinus-mock-guest) \
@@ -1555,7 +1741,21 @@ for path in sys.argv[1:]:
         raise SystemExit(f"{path}: expected PE32+ magic 0x20B, got {magic:#x}")
 PEPY
 
-for f in "$LIB_BIN" "$LAUNCH_BIN" "$PACK_BIN" "$MOCK_GUEST_BIN" "$OPIFEX_BIN" "$TABULAD_BIN" "$FRESCOD_BIN" "$PROBE_BIN" "$X64_CLI_TAR" "$X64_GUI_TAR" "$WIN_CLI_EXE" "$WIN_GUI_EXE"; do
+WIN_GUI_ZIP="$WIN64_DIR/win-x64-gui.zip"
+BAD_TRAV_ZIP="$WIN64_DIR/bad-traversal.zip"
+python3 - "$WIN_GUI_EXE" "$WIN_GUI_ZIP" "$BAD_TRAV_ZIP" <<'ZIPPY' || gate_abort "create Track D ZIP fixtures failed"
+import sys, zipfile
+
+win_gui_exe, win_gui_zip, bad_trav_zip = sys.argv[1:4]
+with zipfile.ZipFile(win_gui_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    zf.write(win_gui_exe, arcname="app/win-x64-gui.exe")
+with zipfile.ZipFile(bad_trav_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    zf.writestr("../escape.exe", b"MZ\x00\x00bad")
+with zipfile.ZipFile(bad_trav_zip, "r") as zf:
+    assert "../escape.exe" in zf.namelist(), f"traversal name altered: {zf.namelist()}"
+ZIPPY
+
+for f in "$LIB_BIN" "$LAUNCH_BIN" "$VA_WORKER_BIN" "$WRAP_BIN" "$WRAP_INSPECT_BIN" "$PACK_BIN" "$MOCK_GUEST_BIN" "$OPIFEX_BIN" "$TABULAD_BIN" "$FRESCOD_BIN" "$PROBE_BIN" "$X64_CLI_TAR" "$X64_GUI_TAR" "$WIN_CLI_EXE" "$WIN_GUI_EXE" "$WIN_GUI_ZIP" "$BAD_TRAV_ZIP"; do
     [ -f "$f" ] || gate_abort "missing cross-built artifact: $f"
 done
 ok "prerequisites, cross-builds (--features vaahana-engine), x86_64 ELFs, and Windows PE32+ binaries ($RUST_TARGET)"
@@ -1576,7 +1776,9 @@ if strings -n 4 "$LIB_STRIPPED" | grep -qiE 'LiberationSans|LiberationMono|Liber
 fi
 "$LLVM_READELF" -d "$LAUNCH_BIN" | grep -q 'NEEDED.*\[libperegrinus\.so\.1\]' \
     || gate_abort "launch missing DT_NEEDED libperegrinus.so.1"
-ok "host ELF contract (libperegrinus.so.1=${LIB_SIZE}B < 32MiB, DT_SONAME=libperegrinus.so.1, zero OFL/Selawik/hidapi, launch DT_NEEDED)"
+"$LLVM_READELF" -d "$VA_WORKER_BIN" | grep -q 'NEEDED.*\[libperegrinus\.so\.1\]' \
+    || gate_abort "vaahana-worker missing DT_NEEDED libperegrinus.so.1"
+ok "host ELF contract (libperegrinus.so.1=${LIB_SIZE}B < 32MiB, DT_SONAME=libperegrinus.so.1, zero OFL/Selawik/hidapi, launch + vaahana-worker DT_NEEDED)"
 
 # Resolve jail-sysfil app profile parameters on host
 PARAMS_FILE="$WORK_DIR/resolved-params.sh"
@@ -1601,8 +1803,9 @@ trap cleanup_disposable EXIT INT TERM
 py_rc=0
 python3 - "$ROOT" "$VAAHANA_BIN" "$VAAHANA_UEFI" "$BASE_RAW" "$ATRIUM_KERNEL" "$ATRIUM_NULLFS_KO" "$VAAHANA_LOCK" \
     "$LLVM_STRIP" "$EVIDENCE_DIR" "$RESULTS_FILE" "$VM_DIR" "$RUN_RAW_NAME" "$STAGE_TAR" \
-    "$LIB_BIN" "$LAUNCH_BIN" "$PACK_BIN" "$MOCK_GUEST_BIN" "$OPIFEX_BIN" "$TABULAD_BIN" "$FRESCOD_BIN" "$PROBE_BIN" "$PARAMS_FILE" \
-    "$X64_CLI_TAR" "$X64_GUI_TAR" "$WIN_CLI_EXE" "$WIN_GUI_EXE" <<'PY' || py_rc=$?
+    "$LIB_BIN" "$LAUNCH_BIN" "$VA_WORKER_BIN" "$WRAP_BIN" "$WRAP_INSPECT_BIN" \
+    "$PACK_BIN" "$MOCK_GUEST_BIN" "$OPIFEX_BIN" "$TABULAD_BIN" "$FRESCOD_BIN" "$PROBE_BIN" "$PARAMS_FILE" \
+    "$X64_CLI_TAR" "$X64_GUI_TAR" "$WIN_CLI_EXE" "$WIN_GUI_EXE" "$WIN_GUI_ZIP" "$BAD_TRAV_ZIP" <<'PY' || py_rc=$?
 import fcntl
 import os
 import re
@@ -1616,8 +1819,9 @@ import time
 
 (ROOT, VAAHANA, UEFI, BASE_RAW, ATRIUM_KERNEL, ATRIUM_NULLFS_KO, LOCK_PATH,
  LLVM_STRIP, EVIDENCE_DIR, RESULTS_FILE, VM_DIR, RUN_RAW_NAME, STAGE_TAR,
- LIB_BIN, LAUNCH_BIN, PACK_BIN, MOCK_GUEST_BIN, OPIFEX_BIN, TABULAD_BIN, FRESCOD_BIN, PROBE_BIN, PARAMS_FILE,
- X64_CLI_TAR, X64_GUI_TAR, WIN_CLI_EXE, WIN_GUI_EXE) = sys.argv[1:27]
+ LIB_BIN, LAUNCH_BIN, VA_WORKER_BIN, WRAP_BIN, WRAP_INSPECT_BIN,
+ PACK_BIN, MOCK_GUEST_BIN, OPIFEX_BIN, TABULAD_BIN, FRESCOD_BIN, PROBE_BIN, PARAMS_FILE,
+ X64_CLI_TAR, X64_GUI_TAR, WIN_CLI_EXE, WIN_GUI_EXE, WIN_GUI_ZIP, BAD_TRAV_ZIP) = sys.argv[1:32]
 
 RUN_RAW = os.path.join(VM_DIR, RUN_RAW_NAME)
 SERIAL_LOG = os.path.join(EVIDENCE_DIR, "vaahana-peregrinus-serial.log")
@@ -1680,6 +1884,9 @@ with tempfile.TemporaryDirectory(prefix="pg-stage-") as td:
         for arc, src, do_strip in (
             ("libperegrinus.so.1", LIB_BIN, False),
             ("launch", LAUNCH_BIN, True),
+            ("vaahana-worker", VA_WORKER_BIN, True),
+            ("peregrinus-wrap", WRAP_BIN, True),
+            ("peregrinus-wrap-inspect", WRAP_INSPECT_BIN, True),
             ("peregrinus-pack", PACK_BIN, True),
             ("peregrinus-mock-guest", MOCK_GUEST_BIN, True),
             ("opifex", OPIFEX_BIN, True),
@@ -1691,6 +1898,8 @@ with tempfile.TemporaryDirectory(prefix="pg-stage-") as td:
             ("linux-x64-gui-rootfs.tar", X64_GUI_TAR, False),
             ("win-x64-cli.exe", WIN_CLI_EXE, False),
             ("win-x64-gui.exe", WIN_GUI_EXE, False),
+            ("win-x64-gui.zip", WIN_GUI_ZIP, False),
+            ("bad-traversal.zip", BAD_TRAV_ZIP, False),
             ("atrium-kernel/kernel", ATRIUM_KERNEL, False),
             ("atrium-kernel/nullfs.ko", ATRIUM_NULLFS_KO, False),
         ):
@@ -1731,9 +1940,12 @@ try:
         prep = send_cmd(
             proc, reader,
             "mkdir -p /var/tmp/pg-stage && tar xf /dev/vtbd1 -C /var/tmp/pg-stage && "
-            "chmod 755 /var/tmp/pg-stage/launch /var/tmp/pg-stage/peregrinus-pack /var/tmp/pg-stage/peregrinus-mock-guest "
+            "chmod 755 /var/tmp/pg-stage/launch /var/tmp/pg-stage/vaahana-worker "
+            "/var/tmp/pg-stage/peregrinus-wrap /var/tmp/pg-stage/peregrinus-wrap-inspect "
+            "/var/tmp/pg-stage/peregrinus-pack /var/tmp/pg-stage/peregrinus-mock-guest "
             "/var/tmp/pg-stage/opifex /var/tmp/pg-stage/tabulad /var/tmp/pg-stage/frescod /var/tmp/pg-stage/peregrinus-vm-probe && "
-            "chmod 644 /var/tmp/pg-stage/libperegrinus.so.1 /var/tmp/pg-stage/win-x64-cli.exe /var/tmp/pg-stage/win-x64-gui.exe && "
+            "chmod 644 /var/tmp/pg-stage/libperegrinus.so.1 /var/tmp/pg-stage/win-x64-cli.exe /var/tmp/pg-stage/win-x64-gui.exe "
+            "/var/tmp/pg-stage/win-x64-gui.zip /var/tmp/pg-stage/bad-traversal.zip && "
             "SYSFIL_M=$(sysctl -n security.jail.param.sysfil.mode 2>&1); "
             "echo \"SYSFIL_M=$SYSFIL_M\"",
             "PREP", 180,
@@ -2223,6 +2435,259 @@ try:
                 rows.append(("track_c_win_x64_gui_fresco_hid_roundtrip", 1, tc_gui_out.strip().replace("\r", "").replace("\n", " | ")[-280:]))
         else:
             rows.append(("track_c_win_x64_gui_fresco_hid_roundtrip", 1, "skipped because sysfil/daemons/pack unavailable"))
+
+        # Track D Check 21: peregrinus-wrap PE32+ + Deflate .zip + traversal refusal + local-wrap key separation.
+        td_wrap_cmd = (
+            "rm -rf /var/tmp/pg-wrap && mkdir -p /var/tmp/pg-wrap && "
+            "test -f /var/tmp/pg-pack/plat.pem && "
+            "openssl pkey -in /var/tmp/pg-pack/plat.pem -pubout -out /var/tmp/pg-pack/plat.pub.pem && "
+            "CLI_W=$(/var/tmp/pg-stage/peregrinus-wrap /var/tmp/pg-stage/win-x64-cli.exe "
+            "--inspector /var/tmp/pg-stage/peregrinus-wrap-inspect "
+            "--launch /var/tmp/pg-stage/launch "
+            "--key-dir /var/tmp/pg-wrap/keys "
+            "--out /var/tmp/pg-wrap/cli-bundle "
+            "--archive /var/tmp/pg-wrap/cli.insula) && "
+            "echo \"$CLI_W\" | grep -q 'cap_entered=true' && "
+            "GUI_W=$(/var/tmp/pg-stage/peregrinus-wrap /var/tmp/pg-stage/win-x64-gui.zip "
+            "--inspector /var/tmp/pg-stage/peregrinus-wrap-inspect "
+            "--launch /var/tmp/pg-stage/launch "
+            "--key-dir /var/tmp/pg-wrap/keys "
+            "--out /var/tmp/pg-wrap/gui-bundle "
+            "--archive /var/tmp/pg-wrap/gui.insula) && "
+            "echo \"$GUI_W\" | grep -q 'cap_entered=true' && "
+            "/var/tmp/pg-stage/opifex unarchive /var/tmp/pg-wrap/cli.insula /var/tmp/pg-wrap/cli-unpacked && "
+            "/var/tmp/pg-stage/opifex unarchive /var/tmp/pg-wrap/gui.insula /var/tmp/pg-wrap/gui-unpacked && "
+            "grep -q 'syscalls = \"app\"' /var/tmp/pg-wrap/cli-unpacked/atrium.toml && "
+            "! grep -qE '^(network|audio|files|graphics)[[:space:]]*=' /var/tmp/pg-wrap/cli-unpacked/atrium.toml && "
+            "grep -q 'syscalls = \"app\"' /var/tmp/pg-wrap/gui-unpacked/atrium.toml && "
+            "grep -q 'graphics = \"fresco\"' /var/tmp/pg-wrap/gui-unpacked/atrium.toml && "
+            "! grep -qE '^(network|audio|files)[[:space:]]*=' /var/tmp/pg-wrap/gui-unpacked/atrium.toml && "
+            "grep -q 'entrypoint = \"guest/win-x64-cli.exe\"' /var/tmp/pg-wrap/cli-unpacked/peregrinus.toml && "
+            "grep -q 'entrypoint = \"guest/app/win-x64-gui.exe\"' /var/tmp/pg-wrap/gui-unpacked/peregrinus.toml && "
+            "test -f /var/tmp/pg-wrap/cli-unpacked/guest/win-x64-cli.exe && "
+            "test -f /var/tmp/pg-wrap/gui-unpacked/guest/app/win-x64-gui.exe && "
+            "/var/tmp/pg-stage/peregrinus-vm-probe verify-sig /var/tmp/pg-wrap/cli-unpacked /var/tmp/pg-wrap/keys/local-wrap.pub.pem && "
+            "/var/tmp/pg-stage/peregrinus-vm-probe verify-sig /var/tmp/pg-wrap/gui-unpacked /var/tmp/pg-wrap/keys/local-wrap.pub.pem && "
+            "! /var/tmp/pg-stage/peregrinus-vm-probe verify-sig /var/tmp/pg-wrap/cli-unpacked /var/tmp/pg-pack/plat.pub.pem 2>/dev/null && "
+            "! /var/tmp/pg-stage/peregrinus-vm-probe verify-sig /var/tmp/pg-wrap/gui-unpacked /var/tmp/pg-pack/plat.pub.pem 2>/dev/null && "
+            "! /var/tmp/pg-stage/peregrinus-wrap /var/tmp/pg-stage/bad-traversal.zip "
+            "--inspector /var/tmp/pg-stage/peregrinus-wrap-inspect "
+            "--launch /var/tmp/pg-stage/launch "
+            "--key-dir /var/tmp/pg-wrap/keys "
+            "--out /var/tmp/pg-wrap/bad-bundle 2>/var/tmp/pg-wrap/bad-zip.err && "
+            "! /var/tmp/pg-stage/peregrinus-wrap /var/tmp/pg-stage/win-x64-cli.exe "
+            "--inspector /var/tmp/pg-stage/peregrinus-wrap-inspect "
+            "--launch /var/tmp/pg-stage/launch "
+            "--key-dir /etc/atrium/publishers "
+            "--out /var/tmp/pg-wrap/bad-key-bundle 2>/var/tmp/pg-wrap/bad-key.err && "
+            "echo TRACK_D_WRAP_OK"
+        )
+        td_wrap_out = send_cmd(proc, reader, td_wrap_cmd, "TDWRAP", 120)
+        with open(os.path.join(EVIDENCE_DIR, "guest-trackd-wrap.log"), "w") as f:
+            f.write(td_wrap_out)
+        if "TRACK_D_WRAP_OK" in td_wrap_out:
+            rows.append(("track_d_peregrinus_wrap_pe_zip_and_local_key_sep", 0, "Capsicum wrap PE32+ + Deflate .zip + traversal/.etc refusal + local-wrap.pub.pem key separation"))
+        else:
+            rows.append(("track_d_peregrinus_wrap_pe_zip_and_local_key_sep", 1, td_wrap_out.strip().replace("\r", "").replace("\n", " | ")[-280:]))
+
+        # Track D Check 22: worker split pack + manifest validate + vaahana-worker DT_NEEDED.
+        td_pack_cmd = (
+            "rm -rf /var/tmp/pg-pack-d && mkdir -p /var/tmp/pg-pack-d && "
+            "test -f /var/tmp/pg-pack/plat.pem && test -f /var/tmp/pg-pack/plat.pub.pem && "
+            "/var/tmp/pg-stage/peregrinus-pack app --id org.example.winguiw --name \"Win x64 GUI Worker\" "
+            "--launch /var/tmp/pg-stage/launch --worker /var/tmp/pg-stage/vaahana-worker --isolation worker "
+            "--target windows-x86_64 --mode gui --entrypoint guest/app.exe --guest /var/tmp/pg-stage/win-x64-gui.exe "
+            "--out /var/tmp/pg-pack-d/win-gui-w --archive /var/tmp/pg-pack-d/win-gui-w.insula --sign /var/tmp/pg-pack/plat.pem && "
+            "/var/tmp/pg-stage/opifex unarchive /var/tmp/pg-pack-d/win-gui-w.insula /var/tmp/pg-pack-d/win-gui-w-unpacked && "
+            "grep -q 'isolation = \"worker\"' /var/tmp/pg-pack-d/win-gui-w-unpacked/peregrinus.toml && "
+            "grep -q '\\[\\[workers\\]\\]' /var/tmp/pg-pack-d/win-gui-w-unpacked/atrium.toml && "
+            "test -x /var/tmp/pg-pack-d/win-gui-w-unpacked/bin/vaahana-worker && "
+            "readelf -d /var/tmp/pg-pack-d/win-gui-w-unpacked/bin/vaahana-worker | grep -q 'NEEDED.*\\[libperegrinus\\.so\\.1\\]' && "
+            "/var/tmp/pg-stage/peregrinus-vm-probe verify-sig /var/tmp/pg-pack-d/win-gui-w-unpacked /var/tmp/pg-pack/plat.pub.pem && "
+            "echo TRACK_D_PACK_OK"
+        )
+        td_pack_out = send_cmd(proc, reader, td_pack_cmd, "TDPACK", 120)
+        with open(os.path.join(EVIDENCE_DIR, "guest-trackd-pack.log"), "w") as f:
+            f.write(td_pack_out)
+        td_packed = "TRACK_D_PACK_OK" in td_pack_out
+        if td_packed:
+            rows.append(("track_d_worker_split_pack_and_manifest_validate", 0, "worker-isolated win-gui-w.insula unpacked: isolation=worker, [[workers]], executable vaahana-worker DT_NEEDED"))
+        else:
+            rows.append(("track_d_worker_split_pack_and_manifest_validate", 1, td_pack_out.strip().replace("\r", "").replace("\n", " | ")[-280:]))
+
+        # Track D Check 23: Two-process worker Win64 GUI + real frescod + live HID.
+        if sysfil_ready and daemons_up and td_packed:
+            td_gui_cmd = (
+                "J_P=/var/tmp/pg-jail-d-parent; "
+                "J_W=/var/tmp/pg-jail-d-worker; "
+                "jail -r pg_d_parent >/dev/null 2>&1 || true; "
+                "jail -r pg_d_worker >/dev/null 2>&1 || true; "
+                "umount $J_P/atrium/sockets/workers $J_P/atrium/sockets/fresco $J_P/usr/lib $J_P/lib $J_P/libexec >/dev/null 2>&1 || true; "
+                "umount $J_W/dev $J_W/usr/lib $J_W/lib $J_W/libexec >/dev/null 2>&1 || true; "
+                "rm -rf $J_P $J_W /var/tmp/pg-d-workers /var/tmp/pg-d-worker.stdout /var/tmp/pg-d-worker.stderr /var/tmp/pg-d-broker.log && "
+                "mkdir -p $J_P/bin $J_P/libexec $J_P/lib $J_P/usr/lib $J_P/atrium/sockets/fresco $J_P/atrium/sockets/workers $J_P/overlay $J_P/out /var/tmp/pg-d-workers && "
+                "mkdir -p $J_W/bin $J_W/libexec $J_W/lib $J_W/usr/lib $J_W/dev $J_W/guest $J_W/overlay && "
+                "chmod 755 /var/tmp/pg-d-workers && "
+                "cp -R /var/tmp/pg-pack-d/win-gui-w-unpacked/* $J_P/ && "
+                "install -m 755 /var/tmp/pg-pack-d/win-gui-w-unpacked/bin/vaahana-worker $J_W/bin/vaahana-worker && "
+                "install -m 644 /var/tmp/pg-pack-d/win-gui-w-unpacked/guest/app.exe $J_W/guest/app.exe && "
+                "install -m 644 /var/tmp/pg-pack-d/win-gui-w-unpacked/peregrinus.toml $J_W/peregrinus.toml && "
+                "chmod 755 $J_P/bin/launch && "
+                "mount_nullfs -o ro /libexec $J_P/libexec && "
+                "mount_nullfs -o ro /lib $J_P/lib && "
+                "mount_nullfs -o ro /usr/lib $J_P/usr/lib && "
+                "mount_nullfs -o ro /atrium/sockets/fresco $J_P/atrium/sockets/fresco && "
+                "mount_nullfs -o ro /var/tmp/pg-d-workers $J_P/atrium/sockets/workers && "
+                "mount_nullfs -o ro /libexec $J_W/libexec && "
+                "mount_nullfs -o ro /lib $J_W/lib && "
+                "mount_nullfs -o ro /usr/lib $J_W/usr/lib && "
+                "mount -t devfs devfs $J_W/dev && "
+                "devfs -m $J_W/dev rule apply hide && "
+                "devfs -m $J_W/dev rule apply path null unhide && "
+                "devfs -m $J_W/dev rule apply path zero unhide && "
+                "devfs -m $J_W/dev rule apply path urandom unhide && "
+                "! test -e $J_W/atrium/sockets && "
+                ". /var/tmp/pg-stage/resolved-params.sh && "
+                "jail -c name=pg_d_parent path=$J_P persist $PARAMS_app >/dev/null && "
+                "jail -c name=pg_d_worker path=$J_W persist $PARAMS_app >/dev/null && "
+                "SMODE_P=$(jls -j pg_d_parent -h sysfil.mode | tail -1) && "
+                "SMODE_W=$(jls -j pg_d_worker -h sysfil.mode | tail -1); "
+                "/var/tmp/pg-stage/peregrinus-vm-probe worker-broker /var/tmp/pg-d-workers/workers.sock pg_d_worker /var/tmp/pg-d-worker.stdout /var/tmp/pg-d-worker.stderr >/var/tmp/pg-d-broker.log 2>&1 & "
+                "BPID=$!; "
+                "s=0; while [ $s -lt 50 ] && ! test -S /var/tmp/pg-d-workers/workers.sock; do "
+                "if ! kill -0 $BPID 2>/dev/null; then break; fi; "
+                "sleep 0.2; s=$((s+1)); "
+                "done; "
+                "HOME=/overlay PEREGRINUS_THEME=atrium-dark jexec pg_d_parent /bin/launch >$J_P/out/p.stdout 2>$J_P/out/p.stderr & "
+                "LPID=$!; "
+                "i=0; while [ $i -lt 150 ]; do "
+                "if grep -q 'WIN_X64_GUI_PAINT_OK' /var/tmp/pg-d-worker.stdout 2>/dev/null; then break; fi; "
+                "if ! kill -0 $LPID 2>/dev/null; then break; fi; "
+                "sleep 0.2; i=$((i+1)); "
+                "done; "
+                "if grep -q 'WIN_X64_GUI_PAINT_OK' /var/tmp/pg-d-worker.stdout 2>/dev/null; then "
+                "sleep 0.5; "
+                "/var/tmp/pg-stage/peregrinus-vm-probe inject /var/tmp/pg-gui/inject.sock || true; "
+                "fi; "
+                "w=0; while [ $w -lt 100 ] && kill -0 $LPID 2>/dev/null; do sleep 0.2; w=$((w+1)); done; "
+                "if kill -0 $LPID 2>/dev/null; then kill -TERM $LPID 2>/dev/null || true; sleep 0.5; kill -KILL $LPID 2>/dev/null || true; fi; "
+                "wait $LPID; PRC=$?; "
+                "wb=0; while [ $wb -lt 50 ] && kill -0 $BPID 2>/dev/null; do sleep 0.2; wb=$((wb+1)); done; "
+                "if kill -0 $BPID 2>/dev/null; then kill -TERM $BPID 2>/dev/null || true; sleep 0.2; kill -KILL $BPID 2>/dev/null || true; fi; "
+                "wait $BPID; BRC=$?; "
+                "DEN_P=$(jls -j pg_d_parent -h sysfil.denied | tail -1) && "
+                "DEN_W=$(jls -j pg_d_worker -h sysfil.denied | tail -1) && "
+                "jail -r pg_d_parent >/dev/null 2>&1 || true; "
+                "jail -r pg_d_worker >/dev/null 2>&1 || true; "
+                "umount $J_P/atrium/sockets/workers $J_P/atrium/sockets/fresco $J_P/usr/lib $J_P/lib $J_P/libexec >/dev/null 2>&1 || true; "
+                "umount $J_W/dev $J_W/usr/lib $J_W/lib $J_W/libexec >/dev/null 2>&1 || true; "
+                "WOUT=$(tr '\\n' ' ' < /var/tmp/pg-d-worker.stdout 2>/dev/null || true); "
+                "WERR=$(tail -20 /var/tmp/pg-d-worker.stderr 2>/dev/null | tr '\\n' ' ' || true); "
+                "PERR=$(tail -20 $J_P/out/p.stderr 2>/dev/null | tr '\\n' ' ' || true); "
+                "BERR=$(tail -20 /var/tmp/pg-d-broker.log 2>/dev/null | tr '\\n' ' ' || true); "
+                "echo \"TD_GUI mode_p=$SMODE_P mode_w=$SMODE_W prc=$PRC brc=$BRC den_p=$DEN_P den_w=$DEN_W wout=$WOUT werr=$WERR perr=$PERR berr=$BERR\""
+            )
+            td_gui_out = send_cmd(proc, reader, td_gui_cmd, "TDGUI", 180)
+            with open(os.path.join(EVIDENCE_DIR, "guest-trackd-gui.log"), "w") as f:
+                f.write(td_gui_out)
+            m_td_gui = re.search(
+                r"TD_GUI mode_p=(\d+) mode_w=(\d+) prc=(\d+) brc=(\d+) den_p=(\d+) den_w=(\d+) wout=([^\r\n]*) werr=([^\r\n]*) perr=([^\r\n]*) berr=([^\r\n]*)",
+                td_gui_out,
+            )
+            if (m_td_gui and m_td_gui.group(1) == "2" and m_td_gui.group(2) == "2"
+                    and m_td_gui.group(3) == "0" and m_td_gui.group(4) == "0"
+                    and m_td_gui.group(5) == "0" and m_td_gui.group(6) == "0"
+                    and "WIN_X64_GUI_PAINT_OK" in m_td_gui.group(7)
+                    and "WIN_X64_GUI_KEY_OK vk=0x41" in m_td_gui.group(7)):
+                rows.append(("track_d_two_process_worker_win_gui_fresco_hid", 0, "two-process pg_d_parent + zero-socket pg_d_worker Win64 GUI + live HID vk=0x41, both sysfil.mode=2 denied=0, exit=0"))
+            else:
+                rows.append(("track_d_two_process_worker_win_gui_fresco_hid", 1, td_gui_out.strip().replace("\r", "").replace("\n", " | ")[-320:]))
+        else:
+            rows.append(("track_d_two_process_worker_win_gui_fresco_hid", 1, "skipped because sysfil/daemons/Track D pack unavailable"))
+
+        # Track D Check 24: Two-process Capsicum worker confinement (mock GUI guest after cap_enter()).
+        if sysfil_ready and daemons_up:
+            td_cap_cmd = (
+                "mkdir -p /var/tmp/pg-pack-d && "
+                "/var/tmp/pg-stage/peregrinus-pack app --id org.example.capmockw --name \"Capsicum Mock Worker\" "
+                "--launch /var/tmp/pg-stage/launch --worker /var/tmp/pg-stage/vaahana-worker --isolation worker "
+                "--target windows-x86_64 --mode gui --entrypoint guest/app.exe "
+                "--out /var/tmp/pg-pack-d/cap-mock-w --sign /var/tmp/pg-pack/plat.pem && "
+                "J_CP=/var/tmp/pg-jail-d-cap-parent; "
+                "J_CW=/var/tmp/pg-jail-d-cap-worker; "
+                "jail -r pg_d_cap_parent >/dev/null 2>&1 || true; "
+                "jail -r pg_d_cap_worker >/dev/null 2>&1 || true; "
+                "umount $J_CP/atrium/sockets/workers $J_CP/atrium/sockets/fresco $J_CP/usr/lib $J_CP/lib $J_CP/libexec >/dev/null 2>&1 || true; "
+                "umount $J_CW/dev $J_CW/usr/lib $J_CW/lib $J_CW/libexec >/dev/null 2>&1 || true; "
+                "rm -rf $J_CP $J_CW /var/tmp/pg-d-cap /var/tmp/pg-d-cap-worker.stdout /var/tmp/pg-d-cap-worker.stderr /var/tmp/pg-d-cap-broker.log && "
+                "mkdir -p $J_CP/bin $J_CP/libexec $J_CP/lib $J_CP/usr/lib $J_CP/atrium/sockets/fresco $J_CP/atrium/sockets/workers $J_CP/overlay $J_CP/out /var/tmp/pg-d-cap && "
+                "mkdir -p $J_CW/bin $J_CW/libexec $J_CW/lib $J_CW/usr/lib $J_CW/dev $J_CW/guest $J_CW/overlay && "
+                "chmod 755 /var/tmp/pg-d-cap && "
+                "cp -R /var/tmp/pg-pack-d/cap-mock-w/* $J_CP/ && "
+                "install -m 755 /var/tmp/pg-pack-d/cap-mock-w/bin/vaahana-worker $J_CW/bin/vaahana-worker && "
+                "install -m 644 /var/tmp/pg-pack-d/cap-mock-w/guest/app.exe $J_CW/guest/app.exe && "
+                "install -m 644 /var/tmp/pg-pack-d/cap-mock-w/peregrinus.toml $J_CW/peregrinus.toml && "
+                "chmod 755 $J_CP/bin/launch && "
+                "mount_nullfs -o ro /libexec $J_CP/libexec && "
+                "mount_nullfs -o ro /lib $J_CP/lib && "
+                "mount_nullfs -o ro /usr/lib $J_CP/usr/lib && "
+                "mount_nullfs -o ro /atrium/sockets/fresco $J_CP/atrium/sockets/fresco && "
+                "mount_nullfs -o ro /var/tmp/pg-d-cap $J_CP/atrium/sockets/workers && "
+                "mount_nullfs -o ro /libexec $J_CW/libexec && "
+                "mount_nullfs -o ro /lib $J_CW/lib && "
+                "mount_nullfs -o ro /usr/lib $J_CW/usr/lib && "
+                "mount -t devfs devfs $J_CW/dev && "
+                "devfs -m $J_CW/dev rule apply hide && "
+                "devfs -m $J_CW/dev rule apply path null unhide && "
+                "devfs -m $J_CW/dev rule apply path zero unhide && "
+                "devfs -m $J_CW/dev rule apply path urandom unhide && "
+                "! test -e $J_CW/atrium/sockets && "
+                ". /var/tmp/pg-stage/resolved-params.sh && "
+                "jail -c name=pg_d_cap_parent path=$J_CP persist $PARAMS_app >/dev/null && "
+                "jail -c name=pg_d_cap_worker path=$J_CW persist $PARAMS_app >/dev/null && "
+                "SMODE_P=$(jls -j pg_d_cap_parent -h sysfil.mode | tail -1) && "
+                "SMODE_W=$(jls -j pg_d_cap_worker -h sysfil.mode | tail -1); "
+                "/var/tmp/pg-stage/peregrinus-vm-probe worker-broker /var/tmp/pg-d-cap/workers.sock pg_d_cap_worker /var/tmp/pg-d-cap-worker.stdout /var/tmp/pg-d-cap-worker.stderr >/var/tmp/pg-d-cap-broker.log 2>&1 & "
+                "CBPID=$!; "
+                "s=0; while [ $s -lt 50 ] && ! test -S /var/tmp/pg-d-cap/workers.sock; do "
+                "if ! kill -0 $CBPID 2>/dev/null; then break; fi; "
+                "sleep 0.2; s=$((s+1)); "
+                "done; "
+                "HOME=/overlay PEREGRINUS_ENGINE=mock jexec pg_d_cap_parent /bin/launch >$J_CP/out/p.stdout 2>$J_CP/out/p.stderr & "
+                "CLPID=$!; "
+                "w=0; while [ $w -lt 150 ] && kill -0 $CLPID 2>/dev/null; do sleep 0.2; w=$((w+1)); done; "
+                "if kill -0 $CLPID 2>/dev/null; then kill -TERM $CLPID 2>/dev/null || true; sleep 0.5; kill -KILL $CLPID 2>/dev/null || true; fi; "
+                "wait $CLPID; PRC=$?; "
+                "wb=0; while [ $wb -lt 50 ] && kill -0 $CBPID 2>/dev/null; do sleep 0.2; wb=$((wb+1)); done; "
+                "if kill -0 $CBPID 2>/dev/null; then kill -TERM $CBPID 2>/dev/null || true; sleep 0.2; kill -KILL $CBPID 2>/dev/null || true; fi; "
+                "wait $CBPID; BRC=$?; "
+                "DEN_P=$(jls -j pg_d_cap_parent -h sysfil.denied | tail -1) && "
+                "DEN_W=$(jls -j pg_d_cap_worker -h sysfil.denied | tail -1) && "
+                "jail -r pg_d_cap_parent >/dev/null 2>&1 || true; "
+                "jail -r pg_d_cap_worker >/dev/null 2>&1 || true; "
+                "umount $J_CP/atrium/sockets/workers $J_CP/atrium/sockets/fresco $J_CP/usr/lib $J_CP/lib $J_CP/libexec >/dev/null 2>&1 || true; "
+                "umount $J_CW/dev $J_CW/usr/lib $J_CW/lib $J_CW/libexec >/dev/null 2>&1 || true; "
+                "WERR=$(tail -20 /var/tmp/pg-d-cap-worker.stderr 2>/dev/null | tr '\\n' ' ' || true); "
+                "PERR=$(tail -20 $J_CP/out/p.stderr 2>/dev/null | tr '\\n' ' ' || true); "
+                "BERR=$(tail -20 /var/tmp/pg-d-cap-broker.log 2>/dev/null | tr '\\n' ' ' || true); "
+                "echo \"TD_CAP mode_p=$SMODE_P mode_w=$SMODE_W prc=$PRC brc=$BRC den_p=$DEN_P den_w=$DEN_W werr=$WERR perr=$PERR berr=$BERR\""
+            )
+            td_cap_out = send_cmd(proc, reader, td_cap_cmd, "TDCAP", 180)
+            with open(os.path.join(EVIDENCE_DIR, "guest-trackd-capsicum.log"), "w") as f:
+                f.write(td_cap_out)
+            m_td_cap = re.search(
+                r"TD_CAP mode_p=(\d+) mode_w=(\d+) prc=(\d+) brc=(\d+) den_p=(\d+) den_w=(\d+) werr=([^\r\n]*) perr=([^\r\n]*) berr=([^\r\n]*)",
+                td_cap_out,
+            )
+            if (m_td_cap and m_td_cap.group(1) == "2" and m_td_cap.group(2) == "2"
+                    and m_td_cap.group(3) == "0" and m_td_cap.group(4) == "0"
+                    and m_td_cap.group(5) == "0" and m_td_cap.group(6) == "0"
+                    and "worker-broker ok:" in m_td_cap.group(9)):
+                rows.append(("track_d_two_process_capsicum_worker_confinement", 0, "two-process Capsicum cap_enter() mock worker + zero sockets -> FEN1 round-trip, both sysfil.mode=2 denied=0, exit=0"))
+            else:
+                rows.append(("track_d_two_process_capsicum_worker_confinement", 1, td_cap_out.strip().replace("\r", "").replace("\n", " | ")[-320:]))
+        else:
+            rows.append(("track_d_two_process_capsicum_worker_confinement", 1, "skipped because sysfil or daemons unavailable"))
 
         # Capture daemon logs & check non-interference before shutdown.
         ni_out = send_cmd(

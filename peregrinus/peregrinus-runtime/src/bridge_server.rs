@@ -98,13 +98,13 @@ impl Drop for FenestraBridgeServer {
     }
 }
 
-enum PollState {
+pub(crate) enum PollState {
     Readable,
     Idle,
     Stopped,
 }
 
-fn poll_readable(fd: libc::c_int, stop_flag: &AtomicBool) -> Result<PollState, String> {
+pub(crate) fn poll_readable(fd: libc::c_int, stop_flag: &AtomicBool) -> Result<PollState, String> {
     let mut pfd = libc::pollfd {
         fd,
         events: libc::POLLIN,
@@ -135,7 +135,7 @@ fn poll_readable(fd: libc::c_int, stop_flag: &AtomicBool) -> Result<PollState, S
     }
 }
 
-fn accept_until_stop(
+pub(crate) fn accept_until_stop(
     listener: &UnixListener,
     stop_flag: &AtomicBool,
 ) -> Result<Option<UnixStream>, String> {
@@ -225,12 +225,17 @@ pub fn serve_stream(
     stream
         .set_nonblocking(false)
         .map_err(|e| format!("set blocking on FEN1 stream: {e}"))?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(|e| format!("set read timeout on FEN1 stream: {e}"))?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .map_err(|e| format!("set write timeout on FEN1 stream: {e}"))?;
+    if let Err(e) = stream.set_read_timeout(Some(Duration::from_secs(5))) {
+        // macOS XNU returns EINVAL if the peer already closed the UnixStream before setsockopt.
+        if !(cfg!(target_os = "macos") && e.kind() == io::ErrorKind::InvalidInput) {
+            return Err(format!("set read timeout on FEN1 stream: {e}"));
+        }
+    }
+    if let Err(e) = stream.set_write_timeout(Some(Duration::from_secs(5))) {
+        if !(cfg!(target_os = "macos") && e.kind() == io::ErrorKind::InvalidInput) {
+            return Err(format!("set write timeout on FEN1 stream: {e}"));
+        }
+    }
 
     loop {
         match poll_readable(stream.as_raw_fd(), stop_flag)? {
