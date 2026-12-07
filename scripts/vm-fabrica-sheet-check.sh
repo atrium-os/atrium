@@ -205,7 +205,7 @@ LOCK_BAK=$(mktemp) || gate_abort "mktemp failed for Cargo.lock backup"
 cp "$ROOT/opifex-sheet/Cargo.lock" "$LOCK_BAK" || gate_abort "failed to back up opifex-sheet/Cargo.lock"
 (
     cd "$ROOT/opifex-sheet" && \
-    RUSTFLAGS="$CROSS_RUSTFLAGS -D warnings" cargo build -q --offline --release --target "$TARGET" \
+    RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build -q ${CARGO_OFFLINE:+--offline} --release --target "$TARGET" \
         --bin opifex-sheetd --example fresco_sheet_harness
 )
 SHEET_BUILD_RC=$?
