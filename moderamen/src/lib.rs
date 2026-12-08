@@ -12,3 +12,4 @@ pub mod proto;
 pub mod seat;
 pub mod server;
 pub mod status;
+pub mod user_config;

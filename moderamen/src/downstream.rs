@@ -58,6 +58,9 @@ const TIER_U2_WRITE_IOPS: u64 = 100;
 /// Conservative non-zero Tier U2 soft bulk network cap (10 Mbps) via `dummynet(4)`.
 const TIER_U2_BULK_KBPS: u32 = 10_000;
 
+/// Best-effort initial background VRAM eviction target on lease acquisition (256 MiB).
+pub const DEFAULT_VRAM_EVICT_TARGET_BYTES: u64 = 256 * 1024 * 1024;
+
 /// `memfed` water-fill weight overrides per tier.
 const TIER_U0_MEM_WEIGHT: f64 = 10.0;
 const TIER_U0_MEM_FLOOR_MB: u64 = 512;
@@ -222,30 +225,81 @@ enum PortcullisResp {
     Other,
 }
 
-// ── 1. frescod (`KEEP_SCREEN_ON` lease) ──────────────────────────────────────
+// ── 1. frescod (`KEEP_SCREEN_ON` + GPU priority + VRAM eviction) ────────────
 
-/// Wire requests sent to `frescod` on `fresco-gamemode.sock`.
+/// Wire requests sent to `frescod` on `fresco-gamemode.sock` (aligned with
+/// `frescod/src/game_mode.rs:132-145`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum FrescodRequest {
-    KeepScreenOn { lease_id: u64, ttl_ms: u64 },
-    ReleaseKeepScreenOn { lease_id: u64 },
+    KeepScreenOn {
+        lease_id: u64,
+        ttl_ms: u64,
+    },
+    ReleaseKeepScreenOn {
+        lease_id: u64,
+    },
     QueryActivity,
+    SetGpuPriority {
+        lease_id: u64,
+        u0_uid: u32,
+        u1_uids: Vec<u32>,
+        worker_uids: Vec<u32>,
+        ttl_ms: u64,
+    },
+    ClearGpuPriority {
+        lease_id: u64,
+    },
+    EvictBackgroundVram {
+        max_priority: u32,
+        target_bytes: u64,
+    },
 }
 
-/// Wire replies from `frescod` on `fresco-gamemode.sock`.
+/// Read-only per-window activity entry in `FrescodReply::Activity`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrescodWindowActivity {
+    pub uid: u32,
+    pub window_id: u32,
+    pub f6_active: bool,
+    pub slot_fps: u32,
+    pub high_cadence: bool,
+}
+
+/// Wire replies from `frescod` on `fresco-gamemode.sock` (aligned with
+/// `frescod/src/game_mode.rs:160-167`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FrescodReply {
-    LeaseOk { lease_id: u64, expires_in_ms: u64 },
-    Released { lease_id: u64 },
-    Denied { reason: String },
+    LeaseOk {
+        lease_id: u64,
+        expires_in_ms: u64,
+    },
+    Released {
+        lease_id: u64,
+    },
+    Activity {
+        entries: Vec<FrescodWindowActivity>,
+    },
+    GpuPriorityOk {
+        lease_id: u64,
+        expires_in_ms: u64,
+        updated_queues: u32,
+    },
+    VramEvicted {
+        freed_bytes: u64,
+        evicted_bos: u32,
+        suspended_queues: u32,
+    },
+    Denied {
+        reason: String,
+    },
 }
 
-/// Persistent client for `frescod`'s `KEEP_SCREEN_ON` lease (`fresco-gamemode.sock`).
+/// Persistent client for `frescod`'s Game Mode control socket (`fresco-gamemode.sock`).
 ///
 /// Closing the connection (`EOF`) or letting `ttl_ms` expire immediately reverts
-/// idle-blanking inhibition inside `frescod`.
+/// idle-blanking inhibition and GPU priority overrides inside `frescod`.
 pub struct FrescodClient {
     sock_path: PathBuf,
     conn: Option<UnixStream>,
@@ -297,8 +351,64 @@ impl FrescodClient {
         res
     }
 
+    fn send_gpu_priority(&mut self, lease: &FocusLease) -> io::Result<()> {
+        let req = FrescodRequest::SetGpuPriority {
+            lease_id: lease.lease_id,
+            u0_uid: lease.focused_uid,
+            u1_uids: lease.companion_uids.clone(),
+            worker_uids: lease.worker_uids.clone(),
+            ttl_ms: lease.ttl_ms,
+        };
+        let res = (|| -> io::Result<()> {
+            let stream = self.ensure_conn()?;
+            write_frame(stream, &req)?;
+            match read_frame::<FrescodReply, _>(stream)? {
+                Some(FrescodReply::GpuPriorityOk { .. }) => Ok(()),
+                Some(FrescodReply::Denied { reason }) => {
+                    Err(io::Error::other(format!("frescod gpu priority denied: {reason}")))
+                }
+                Some(other) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected frescod gpu priority reply: {other:?}"),
+                )),
+                None => Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "frescod closed connection",
+                )),
+            }
+        })();
+        if res.is_err() {
+            self.conn = None;
+        }
+        res
+    }
+
+    fn send_evict_background_vram(&mut self, target_bytes: u64) {
+        let req = FrescodRequest::EvictBackgroundVram {
+            max_priority: 0, // GPU_PRIO_LOW only (Tier U2)
+            target_bytes,
+        };
+        let res = (|| -> io::Result<()> {
+            let stream = self.ensure_conn()?;
+            write_frame(stream, &req)?;
+            match read_frame::<FrescodReply, _>(stream)? {
+                Some(FrescodReply::VramEvicted { .. }) | Some(FrescodReply::Denied { .. }) => Ok(()),
+                Some(_) => Ok(()),
+                None => Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "frescod closed connection",
+                )),
+            }
+        })();
+        if res.is_err() {
+            self.conn = None;
+        }
+    }
+
     fn send_release(&mut self, lease_id: u64) {
         if let Some(mut stream) = self.conn.take() {
+            let _ = write_frame(&mut stream, &FrescodRequest::ClearGpuPriority { lease_id });
+            let _ = read_frame::<FrescodReply, _>(&mut stream);
             let _ = write_frame(&mut stream, &FrescodRequest::ReleaseKeepScreenOn { lease_id });
             let _ = read_frame::<FrescodReply, _>(&mut stream);
         }
@@ -309,16 +419,32 @@ impl DownstreamSink for FrescodClient {
     fn apply(&mut self, lease: &FocusLease) {
         if let Err(e) = self.send_keep_screen_on(lease.lease_id, lease.ttl_ms) {
             eprintln!(
-                "moderamend: frescod apply lease {} skipped: {e}",
+                "moderamend: frescod apply keep_screen_on lease {} skipped: {e}",
                 lease.lease_id
             );
+            return;
+        }
+        if let Err(e) = self.send_gpu_priority(lease) {
+            eprintln!(
+                "moderamend: frescod apply gpu_priority lease {} skipped: {e}",
+                lease.lease_id
+            );
+        } else {
+            self.send_evict_background_vram(DEFAULT_VRAM_EVICT_TARGET_BYTES);
         }
     }
 
     fn refresh(&mut self, lease: &FocusLease) {
         if let Err(e) = self.send_keep_screen_on(lease.lease_id, lease.ttl_ms) {
             eprintln!(
-                "moderamend: frescod refresh lease {} skipped: {e}",
+                "moderamend: frescod refresh keep_screen_on lease {} skipped: {e}",
+                lease.lease_id
+            );
+            return;
+        }
+        if let Err(e) = self.send_gpu_priority(lease) {
+            eprintln!(
+                "moderamend: frescod refresh gpu_priority lease {} skipped: {e}",
                 lease.lease_id
             );
         }
@@ -387,45 +513,52 @@ impl PortcullisLeaseClient {
         let mut next_net = Vec::new();
         let mut next_rctl = Vec::new();
 
-        // Tier U0: game jail + its workers get priority dummynet queueing.
-        for j in std::iter::once(&lease.game_jail).chain(lease.worker_jails.iter()) {
-            let req = PortcullisReq::GovernGameModeNetQos {
-                jail_name: j.0.clone(),
-                jail_gen: j.1,
-                tier: NetQosTier::Priority,
-                bw_kbps: None,
-                ttl_ms: net_ttl,
-            };
-            if self.send_req(&req).is_ok() {
-                next_net.push(j.clone());
+        // Tier U0: game jail + its workers get priority dummynet queueing when net shaping enabled.
+        if lease.background_net_shaping {
+            for j in std::iter::once(&lease.game_jail).chain(lease.worker_jails.iter()) {
+                let req = PortcullisReq::GovernGameModeNetQos {
+                    jail_name: j.0.clone(),
+                    jail_gen: j.1,
+                    tier: NetQosTier::Priority,
+                    bw_kbps: None,
+                    ttl_ms: net_ttl,
+                };
+                if self.send_req(&req).is_ok() {
+                    next_net.push(j.clone());
+                }
             }
         }
 
-        // Tier U2: unfocused user jails & batch workers get bounded I/O + soft bulk net cap.
+        // Tier U2: unfocused user jails & batch workers get bounded I/O + soft bulk net cap
+        // subject to Curia user toggles (`background_io_shaping`, `background_net_shaping`).
         for j in &lease.background_jails {
-            let rctl_req = PortcullisReq::GovernGameModeRctl {
-                jail_name: j.0.clone(),
-                jail_gen: j.1,
-                ttl_ms: rctl_ttl,
-                memoryuse_mb: None,
-                pcpu: None,
-                readbps: Some(TIER_U2_READ_BPS),
-                writebps: Some(TIER_U2_WRITE_BPS),
-                readiops: Some(TIER_U2_READ_IOPS),
-                writeiops: Some(TIER_U2_WRITE_IOPS),
-            };
-            if self.send_req(&rctl_req).is_ok() {
-                next_rctl.push(j.clone());
+            if lease.background_io_shaping {
+                let rctl_req = PortcullisReq::GovernGameModeRctl {
+                    jail_name: j.0.clone(),
+                    jail_gen: j.1,
+                    ttl_ms: rctl_ttl,
+                    memoryuse_mb: None,
+                    pcpu: None,
+                    readbps: Some(TIER_U2_READ_BPS),
+                    writebps: Some(TIER_U2_WRITE_BPS),
+                    readiops: Some(TIER_U2_READ_IOPS),
+                    writeiops: Some(TIER_U2_WRITE_IOPS),
+                };
+                if self.send_req(&rctl_req).is_ok() {
+                    next_rctl.push(j.clone());
+                }
             }
-            let qos_req = PortcullisReq::GovernGameModeNetQos {
-                jail_name: j.0.clone(),
-                jail_gen: j.1,
-                tier: NetQosTier::BulkCap,
-                bw_kbps: Some(TIER_U2_BULK_KBPS),
-                ttl_ms: net_ttl,
-            };
-            if self.send_req(&qos_req).is_ok() {
-                next_net.push(j.clone());
+            if lease.background_net_shaping {
+                let qos_req = PortcullisReq::GovernGameModeNetQos {
+                    jail_name: j.0.clone(),
+                    jail_gen: j.1,
+                    tier: NetQosTier::BulkCap,
+                    bw_kbps: Some(TIER_U2_BULK_KBPS),
+                    ttl_ms: net_ttl,
+                };
+                if self.send_req(&qos_req).is_ok() {
+                    next_net.push(j.clone());
+                }
             }
         }
 
@@ -714,11 +847,19 @@ impl PraecodClient {
     }
 
     fn send_lease(&mut self, lease: &FocusLease) -> io::Result<()> {
+        let tier2_allow = lease
+            .tier2_allow
+            .iter()
+            .map(|entry| PraecoTier2Entry {
+                app_id: entry.app_id.clone(),
+                chime_only: entry.chime_only,
+            })
+            .collect();
         let req = PraecoGameModeLeaseReq {
             lease_id: lease.lease_id,
             owner: lease.owner.clone(),
             ttl_ms: lease.ttl_ms.clamp(5_000, 10_000),
-            tier2_allow: Vec::new(),
+            tier2_allow,
         };
         let payload = postcard::to_stdvec(&req)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
@@ -1040,6 +1181,7 @@ impl IdentityProvider for SocketIdentityProvider {
                     out.push(JailInstanceInfo {
                         uid: entry.uid,
                         owner: entry.owner,
+                        app_id: entry.app_id,
                         persona: entry.persona,
                         jail_name: entry.jail_name,
                         jail_gen: entry.jail_gen,
@@ -1055,6 +1197,7 @@ impl IdentityProvider for SocketIdentityProvider {
                     out.push(JailInstanceInfo {
                         uid: 65058,
                         owner: "_fabrica".into(),
+                        app_id: String::new(),
                         persona: None,
                         jail_name: b.jail_name,
                         jail_gen: b.jail_gen,

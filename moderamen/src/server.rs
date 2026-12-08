@@ -21,11 +21,14 @@ use portcullis_peer::AppRegistry;
 
 use crate::auth::{authenticate_wm_connection, WmPeer};
 use crate::downstream::DownstreamSink;
-use crate::identity::IdentityProvider;
+use crate::identity::{
+    apply_user_config_to_lease, resolve_keep_responsive_uids, IdentityProvider,
+};
 use crate::lease::{LeaseConfig, LeaseCoordinator};
 use crate::proto::{bound_reason, write_frame, WmFrame, WmReply, MAX_FRAME_BYTES};
 use crate::seat;
 use crate::status::StatusHub;
+use crate::user_config;
 
 /// Maximum simultaneous authenticated `forum-wm` connections.
 pub const MAX_WM_CONNECTIONS: usize = 16;
@@ -173,8 +176,15 @@ pub fn run_server(
     downstream: &mut dyn DownstreamSink,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
-    let (wm_listener, _) = atrium_listen::listener(&cfg.wm_socket)?;
-    let (status_listener, _) = atrium_listen::listener(&cfg.status_socket)?;
+    use std::os::unix::fs::PermissionsExt;
+    let (wm_listener, wm_origin) = atrium_listen::listener(&cfg.wm_socket)?;
+    if wm_origin == atrium_listen::Origin::Bound {
+        std::fs::set_permissions(&cfg.wm_socket, std::fs::Permissions::from_mode(0o666))?;
+    }
+    let (status_listener, status_origin) = atrium_listen::listener(&cfg.status_socket)?;
+    if status_origin == atrium_listen::Origin::Bound {
+        std::fs::set_permissions(&cfg.status_socket, std::fs::Permissions::from_mode(0o666))?;
+    }
     run_server_on_listeners(cfg, wm_listener, status_listener, identity, downstream, stop)
 }
 
@@ -392,6 +402,15 @@ fn handle_wm_frame(
                 }
             };
             let choragus_uids = identity.active_audio_uids(&peer.owner).unwrap_or_default();
+            let user_cfg = user_config::load_for_owner(&peer.owner);
+            let keep_apps = user_cfg.keep_responsive_app_ids();
+            let curia_companions = resolve_keep_responsive_uids(
+                &peer.owner,
+                &keep_apps,
+                &snapshot,
+                &registry,
+                req.focused_uid,
+            );
 
             match coordinator.acquire(
                 now,
@@ -400,11 +419,17 @@ fn handle_wm_frame(
                 &req,
                 &snapshot,
                 &choragus_uids,
-                &[],
+                &curia_companions,
                 &registry,
                 seat_state,
             ) {
-                Ok(outcome) => {
+                Ok(mut outcome) => {
+                    apply_user_config_to_lease(&mut outcome.lease, &user_cfg);
+                    coordinator.set_active_user_config(
+                        outcome.lease.tier2_allow.clone(),
+                        outcome.lease.background_io_shaping,
+                        outcome.lease.background_net_shaping,
+                    );
                     if let Some(old) = outcome.superseded {
                         downstream.revoke(&old);
                     }

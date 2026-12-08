@@ -29,6 +29,15 @@ pub const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(2_000);
 /// Transient focus-loss debounce window before revoking (2.5 s, within 2–3 s spec).
 pub const FOCUS_DEBOUNCE: Duration = Duration::from_millis(2_500);
 
+/// Brief HUD pill auto-dismissal duration (`docs/spec/game-mode.md` §10: ~2 s).
+pub const HUD_PILL_DURATION: Duration = Duration::from_millis(2_000);
+
+/// Text shown on Game Mode activation pill (`docs/spec/game-mode.md` §10).
+pub const HUD_PILL_ACTIVE_TEXT: &str = "Game Mode active \u{00b7} Super+G";
+
+/// Text shown on Game Mode deactivation/toggle-off pill.
+pub const HUD_PILL_OFF_TEXT: &str = "Game Mode off";
+
 /// Default socket I/O timeout so `forum-wm`'s 60 Hz poller never stalls on a hung peer.
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_millis(200);
 
@@ -323,12 +332,45 @@ pub struct GameModeStatus {
     pub output_id: u32,
 }
 
+/// Brief non-focusable HUD pill snapshot (`WmRole::Hud` on `output_id`, ~2 s).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HudPillState {
+    pub visible: bool,
+    pub active: bool,
+    pub text: &'static str,
+    pub output_id: u32,
+    pub non_focusable: bool,
+    pub remaining_ms: u64,
+}
+
+impl HudPillState {
+    pub const fn hidden() -> Self {
+        Self {
+            visible: false,
+            active: false,
+            text: "",
+            output_id: 0,
+            non_focusable: true,
+            remaining_ms: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveHudPill {
+    active: bool,
+    text: &'static str,
+    output_id: u32,
+    expires_at: Instant,
+}
+
 /// Pure state machine driving `WmLeaseRequest`, heartbeat, focus-loss debounce,
-/// and immediate revocation.
+/// brief HUD pill lifecycle, and immediate revocation.
 pub struct GameModeController {
     next_lease_id: u64,
     active: Option<ActiveLease>,
     suppressed_surface: Option<u32>,
+    hud_pill: Option<ActiveHudPill>,
     sink: Box<dyn ModeramenSink>,
 }
 
@@ -337,6 +379,7 @@ impl std::fmt::Debug for GameModeController {
         f.debug_struct("GameModeController")
             .field("active", &self.active)
             .field("suppressed_surface", &self.suppressed_surface)
+            .field("hud_pill", &self.hud_pill)
             .finish()
     }
 }
@@ -347,6 +390,7 @@ impl GameModeController {
             next_lease_id: 1,
             active: None,
             suppressed_surface: None,
+            hud_pill: None,
             sink,
         }
     }
@@ -373,6 +417,53 @@ impl GameModeController {
         self.active.as_ref().map(|a| a.output_id)
     }
 
+    /// Non-focusable HUD pill state at `now` (`visible == false` once 2 s expires).
+    pub fn hud_pill(&self, now: Instant) -> HudPillState {
+        let Some(p) = self.hud_pill else {
+            return HudPillState::hidden();
+        };
+        if now >= p.expires_at {
+            return HudPillState::hidden();
+        }
+        HudPillState {
+            visible: true,
+            active: p.active,
+            text: p.text,
+            output_id: p.output_id,
+            non_focusable: true,
+            remaining_ms: p
+                .expires_at
+                .saturating_duration_since(now)
+                .as_millis()
+                .min(u64::MAX as u128) as u64,
+        }
+    }
+
+    /// Output id targeted by a visible HUD pill (`"Game Mode active · Super+G"` or `"Game Mode off"`).
+    pub fn hud_pill_output(&self, now: Instant) -> Option<u32> {
+        let pill = self.hud_pill(now);
+        pill.visible.then_some(pill.output_id)
+    }
+
+    fn prune_hud_pill(&mut self, now: Instant) {
+        if self.hud_pill.is_some_and(|p| now >= p.expires_at) {
+            self.hud_pill = None;
+        }
+    }
+
+    fn emit_hud_pill(&mut self, active: bool, output_id: u32, now: Instant) {
+        self.hud_pill = Some(ActiveHudPill {
+            active,
+            text: if active {
+                HUD_PILL_ACTIVE_TEXT
+            } else {
+                HUD_PILL_OFF_TEXT
+            },
+            output_id,
+            expires_at: now + HUD_PILL_DURATION,
+        });
+    }
+
     fn alloc_lease_id(&mut self) -> u64 {
         let id = self.next_lease_id.max(1);
         self.next_lease_id = id.wrapping_add(1).max(1);
@@ -390,6 +481,7 @@ impl GameModeController {
         if !ctx.seat_unlocked || ctx.focused_surface_id == 0 {
             return;
         }
+        let was_active = self.active.is_some();
         let lease_id = self.alloc_lease_id();
         let req = WmLeaseRequest {
             lease_id,
@@ -415,6 +507,13 @@ impl GameModeController {
             last_heartbeat: now,
             focus_lost_since: None,
         });
+        if !was_active {
+            self.emit_hud_pill(true, ctx.focused_output_id, now);
+        } else if let Some(ref mut pill) = self.hud_pill {
+            if now < pill.expires_at {
+                pill.output_id = ctx.focused_output_id;
+            }
+        }
     }
 
     /// Immediately revoke any active lease (Space switch, lock, exit, manual off).
@@ -427,21 +526,34 @@ impl GameModeController {
     }
 
     /// Immediate revocation on Space switch (`Super+1..N` / swipe / activate).
-    pub fn on_space_switch(&mut self) {
+    pub fn on_space_switch_at(&mut self, now: Instant) {
         self.suppressed_surface = None;
-        self.revoke_immediate();
+        if let Some(active) = self.active.take() {
+            let _ = self.send_frame(&WmFrame::Revoke { lease_id: active.lease_id });
+            self.emit_hud_pill(false, active.output_id, now);
+        }
+    }
+
+    /// Immediate revocation on Space switch (`Super+1..N` / swipe / activate).
+    pub fn on_space_switch(&mut self) {
+        self.on_space_switch_at(Instant::now());
     }
 
     /// Immediate revocation on seat lock (`vestibulum --lock` / `ACTIVE_SESSION` locked).
     pub fn on_seat_locked(&mut self) {
+        self.hud_pill = None;
         self.revoke_immediate();
     }
 
     /// Handle manual toggle (`Super+G` or `forum-ctl game-mode`).
     pub fn toggle_manual(&mut self, ctx: &FocusContext, now: Instant) -> GameModeStatus {
+        self.prune_hud_pill(now);
         if let Some(active) = self.active.take() {
             let _ = self.send_frame(&WmFrame::Revoke { lease_id: active.lease_id });
             self.suppressed_surface = Some(active.surface_id);
+            if ctx.seat_unlocked {
+                self.emit_hud_pill(false, active.output_id, now);
+            }
         } else if ctx.seat_unlocked && ctx.focused_surface_id != 0 {
             self.suppressed_surface = None;
             self.acquire(ctx, ActivationSource::Manual, now);
@@ -451,6 +563,7 @@ impl GameModeController {
 
     /// Handle explicit manual on/off (`forum-ctl game-mode on|off`).
     pub fn set_manual(&mut self, on: bool, ctx: &FocusContext, now: Instant) -> GameModeStatus {
+        self.prune_hud_pill(now);
         if on {
             self.suppressed_surface = None;
             match &self.active {
@@ -466,14 +579,18 @@ impl GameModeController {
         } else if let Some(active) = self.active.take() {
             let _ = self.send_frame(&WmFrame::Revoke { lease_id: active.lease_id });
             self.suppressed_surface = Some(active.surface_id);
+            if ctx.seat_unlocked {
+                self.emit_hud_pill(false, active.output_id, now);
+            }
         }
         self.status()
     }
 
-    /// Periodic / event-driven reconciliation of focus, heartbeats, and debounce.
+    /// Periodic / event-driven reconciliation of focus, heartbeats, debounce, and HUD pill timer.
     pub fn tick(&mut self, ctx: &FocusContext, now: Instant) -> GameModeStatus {
+        self.prune_hud_pill(now);
         if !ctx.seat_unlocked {
-            self.revoke_immediate();
+            self.on_seat_locked();
             return self.status();
         }
 
@@ -483,6 +600,7 @@ impl GameModeController {
                 if self.suppressed_surface == Some(active.surface_id) {
                     self.suppressed_surface = None;
                 }
+                self.emit_hud_pill(false, active.output_id, now);
                 return self.status();
             }
 
@@ -491,6 +609,7 @@ impl GameModeController {
                 let lost_at = *active.focus_lost_since.get_or_insert(now);
                 if now.saturating_duration_since(lost_at) >= FOCUS_DEBOUNCE {
                     let _ = self.send_frame(&WmFrame::Revoke { lease_id: active.lease_id });
+                    self.emit_hud_pill(false, active.output_id, now);
                     return self.status();
                 }
                 if first_loss {
@@ -499,6 +618,7 @@ impl GameModeController {
                 if now.saturating_duration_since(active.last_heartbeat) >= HEARTBEAT_INTERVAL {
                     let reply = self.send_frame(&WmFrame::Heartbeat { lease_id: active.lease_id });
                     if matches!(reply, Some(WmReply::Denied { .. } | WmReply::Revoked { .. })) {
+                        self.emit_hud_pill(false, active.output_id, now);
                         return self.status();
                     }
                     active.last_heartbeat = now;
@@ -511,6 +631,7 @@ impl GameModeController {
             if active.focus_lost_since.take().is_some() {
                 let reply = self.send_frame(&WmFrame::FocusRegained { lease_id: active.lease_id });
                 if matches!(reply, Some(WmReply::Denied { .. } | WmReply::Revoked { .. })) {
+                    self.emit_hud_pill(false, active.output_id, now);
                     return self.status();
                 }
                 active.last_heartbeat = now;
@@ -522,6 +643,7 @@ impl GameModeController {
                     || (!ctx.true_fullscreen && ctx.app_policy != AppGameModePolicy::Always))
             {
                 let _ = self.send_frame(&WmFrame::Revoke { lease_id: active.lease_id });
+                self.emit_hud_pill(false, active.output_id, now);
                 return self.status();
             }
 
@@ -531,6 +653,7 @@ impl GameModeController {
                 || active.focused_uid != ctx.focused_uid
             {
                 let by = active.activated_by;
+                self.active = Some(active);
                 self.acquire(ctx, by, now);
                 return self.status();
             }
@@ -538,6 +661,7 @@ impl GameModeController {
             if now.saturating_duration_since(active.last_heartbeat) >= HEARTBEAT_INTERVAL {
                 let reply = self.send_frame(&WmFrame::Heartbeat { lease_id: active.lease_id });
                 if matches!(reply, Some(WmReply::Denied { .. } | WmReply::Revoked { .. })) {
+                    self.emit_hud_pill(false, active.output_id, now);
                     return self.status();
                 }
                 active.last_heartbeat = now;
@@ -785,7 +909,57 @@ mod tests {
             let manual = gm.toggle_manual(&ctx, t0);
             assert!(!manual.active, "manual Acquire must also require Granted reply");
             assert_eq!(gm.active_output_id(), None);
+            assert!(!gm.hud_pill(t0).visible, "denied Acquire must not emit HUD pill");
         }
+    }
+
+    #[test]
+    fn hud_pill_emits_on_activate_and_release_targets_output_never_steals_focus_and_auto_dismisses() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let sink = MockSink { sent: Arc::clone(&sent), deny_next: false };
+        let mut gm = GameModeController::new(Box::new(sink));
+        let t0 = Instant::now();
+        let mut ctx = base_ctx(7);
+        ctx.focused_output_id = 2;
+
+        // 1. Activate on output 2 -> shows active pill for 2 s, non-focusable.
+        assert!(gm.tick(&ctx, t0).active);
+        let p = gm.hud_pill(t0);
+        assert!(p.visible && p.active && p.non_focusable);
+        assert_eq!(p.text, HUD_PILL_ACTIVE_TEXT);
+        assert_eq!(p.output_id, 2);
+        assert_eq!(gm.hud_pill_output(t0), Some(2));
+
+        // Still visible just before 2 s; auto-dismissed at exactly t0 + 2 s.
+        assert!(gm.hud_pill(t0 + Duration::from_millis(1999)).visible);
+        assert!(gm.tick(&ctx, t0 + HUD_PILL_DURATION).active, "game mode stays active");
+        assert!(!gm.hud_pill(t0 + HUD_PILL_DURATION).visible);
+        assert_eq!(gm.hud_pill_output(t0 + HUD_PILL_DURATION), None);
+
+        // 2. Toggle off (`Super+G` / `forum-ctl`) -> emits "Game Mode off" pill on output 2, auto-dismisses at +2 s.
+        let t_off = t0 + Duration::from_secs(3);
+        assert!(!gm.toggle_manual(&ctx, t_off).active);
+        let off = gm.hud_pill(t_off);
+        assert!(off.visible && !off.active && off.non_focusable);
+        assert_eq!(off.text, HUD_PILL_OFF_TEXT);
+        assert_eq!(off.output_id, 2);
+        assert_eq!(gm.hud_pill_output(t_off), Some(2));
+
+        let t_done = t_off + HUD_PILL_DURATION;
+        gm.tick(&ctx, t_done);
+        assert!(!gm.hud_pill(t_done).visible);
+        assert_eq!(gm.hud_pill_output(t_done), None);
+
+        // 3. Re-activate and lock seat -> pill clears immediately (no overlay over lock screen).
+        ctx.focused_surface_id = 8;
+        ctx.active_surfaces = vec![8];
+        let t_re = t_done + Duration::from_millis(100);
+        assert!(gm.toggle_manual(&ctx, t_re).active);
+        assert!(gm.hud_pill(t_re).visible);
+        let mut locked = ctx.clone();
+        locked.seat_unlocked = false;
+        assert!(!gm.tick(&locked, t_re + Duration::from_millis(50)).active);
+        assert!(!gm.hud_pill(t_re + Duration::from_millis(50)).visible);
     }
 }
 

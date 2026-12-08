@@ -62,6 +62,7 @@ const KEY_A: u16 = 0x04;
 struct ClientConn {
     conn: Connection,
     activity_cache: Option<(std::time::Instant, Vec<fresco_protocol::WmWindowActivity>)>,
+    hud_window: Option<(Connection, u32)>,
 }
 
 impl ClientConn {
@@ -69,6 +70,13 @@ impl ClientConn {
         Self {
             conn,
             activity_cache: None,
+            hud_window: None,
+        }
+    }
+
+    fn clear_hud_window(&mut self) {
+        if let Some((mut hconn, wid)) = self.hud_window.take() {
+            let _ = hconn.window_destroy(wid);
         }
     }
 }
@@ -139,6 +147,70 @@ impl FrescoConn for ClientConn {
         let entries = self.conn.wm_game_activity()?;
         self.activity_cache = Some((now, entries.clone()));
         Ok(entries)
+    }
+    fn sync_hud_pill(&mut self, pill: &forum_wm::game_mode::HudPillState) -> io::Result<()> {
+        if !pill.visible || !pill.non_focusable {
+            self.clear_hud_window();
+            return Ok(());
+        }
+        let need_create = self.hud_window.is_none();
+        if need_create {
+            let sock = fresco_client::default_socket_path();
+            let Ok(mut hconn) = Connection::connect(&sock) else {
+                return Ok(());
+            };
+            let _ = hconn.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+            let hints = fresco_protocol::WindowHints {
+                role: Some(fresco_protocol::WmRole::Hud),
+                server_decorations: Some(false),
+                min_size: Some((280, 36)),
+                max_size: Some((400, 48)),
+                ..Default::default()
+            };
+            match hconn.window_create(280, 36, pill.text, hints) {
+                Ok(wid) => self.hud_window = Some((hconn, wid)),
+                Err(_) => return Ok(()),
+            }
+        }
+        let failed = if let Some((hconn, wid)) = self.hud_window.as_mut() {
+            let mut ok = hconn.window_set_title(*wid, pill.text).is_ok();
+            if ok && hconn.scene_frame_begin().is_ok() {
+                let bg = fresco_protocol::RectParams {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 280.0,
+                    h: 36.0,
+                    r: 0.08,
+                    g: 0.09,
+                    b: 0.12,
+                    a: 0.92,
+                    radius: 18.0,
+                };
+                let _ = hconn.scene_node_rect(1, bg);
+                if let Ok(font) = hconn.font_open("system-sans") {
+                    if font.font_id != 0 {
+                        let _ = hconn.text_run_install(
+                            2,
+                            font.font_id,
+                            13.0,
+                            16.0,
+                            23.0,
+                            [0.95, 0.96, 0.98, 1.0],
+                            pill.text,
+                            600,
+                        );
+                    }
+                }
+                ok = hconn.scene_frame_end().is_ok() && hconn.window_present(*wid).is_ok();
+            }
+            !ok
+        } else {
+            false
+        };
+        if failed {
+            self.clear_hud_window();
+        }
+        Ok(())
     }
 }
 
@@ -226,16 +298,20 @@ fn main() -> io::Result<()> {
     let mut io_conn = ClientConn::new(conn);
 
     // Per-user space config (count / names / app rules); defaults if absent.
-    let cfg = config::ForumConfig::load();
+    let cfg_watcher = Arc::new(Mutex::new(config::ForumConfigWatcher::load_default()));
+    let cfg = cfg_watcher.lock().unwrap().current().clone();
     let mut wm = Wm::new_with_moderamen(
         screen(&mut io_conn.conn),
         Box::new(forum_wm::game_mode::ModeramenSocketSink::new(
             forum_wm::game_mode::default_moderamen_socket_path(),
         )),
     );
-    wm.game_mode_auto_detect = cfg.game_mode_auto_detect;
-    wm.game_mode_policy = cfg.game_mode_apps;
-    wm.game_mode_consented_hints = cfg.game_mode_consented_hints.into_iter().collect();
+    wm.apply_game_mode_config(
+        cfg.game_mode_auto_detect,
+        cfg.game_mode_hud,
+        cfg.game_mode_apps,
+        cfg.game_mode_consented_hints.into_iter().collect(),
+    );
     wm.seat_path = std::env::var("FORUM_WM_SEAT").ok().filter(|s| !s.is_empty());
     wm.spaces = cfg.spaces;
     // The monitors (display 3.0); the first reconcile lays out on them.
@@ -305,7 +381,7 @@ fn main() -> io::Result<()> {
     // /atrium/sockets/forum-ctl/ mount.
     let core: Core = Arc::new(Mutex::new((wm, io_conn)));
 
-    spawn_input_poller(Arc::clone(&core));
+    spawn_input_poller(Arc::clone(&core), Arc::clone(&cfg_watcher));
 
     spawn_status_server();
 
@@ -314,7 +390,7 @@ fn main() -> io::Result<()> {
     let ctl = forum_ctl::default_socket_path();
     let ctl = ctl.to_string_lossy();
     eprintln!("forum-wm: serving forum-ctl at {ctl}");
-    let r = serve_forum_ctl(&ctl, &core);
+    let r = serve_forum_ctl(&ctl, &core, &cfg_watcher);
     remove_ctl_socket(); // also covers serve_forum_ctl failing after the bind
     r
 }
@@ -346,7 +422,34 @@ fn is_compositor_gone(e: &io::Error) -> bool {
     )
 }
 
-fn spawn_input_poller(core: Core) {
+fn maybe_apply_reloaded_config(
+    core: &Core,
+    watcher: &Mutex<config::ForumConfigWatcher>,
+    force: bool,
+) {
+    let updated = {
+        let mut w = watcher.lock().unwrap_or_else(|p| p.into_inner());
+        if force {
+            w.force_reload().cloned()
+        } else {
+            w.reload_if_changed().cloned()
+        }
+    };
+    if let Some(cfg) = updated {
+        let mut g = core.lock().unwrap_or_else(|p| p.into_inner());
+        let wm = &mut g.0;
+        wm.spaces = cfg.spaces;
+        wm.names = cfg.names;
+        wm.apply_game_mode_config(
+            cfg.game_mode_auto_detect,
+            cfg.game_mode_hud,
+            cfg.game_mode_apps,
+            cfg.game_mode_consented_hints.into_iter().collect(),
+        );
+    }
+}
+
+fn spawn_input_poller(core: Core, cfg_watcher: Arc<Mutex<config::ForumConfigWatcher>>) {
     std::thread::Builder::new()
         .name("forum-wm-input".into())
         .spawn(move || {
@@ -694,12 +797,17 @@ fn spawn_input_poller(core: Core) {
                     || next_monitor
                     || cycle
                     || activate.is_some();
+                let do_gm_sync =
+                    wm_changed || now.saturating_duration_since(last_gm_sync) >= Duration::from_millis(250);
+                if do_gm_sync {
+                    maybe_apply_reloaded_config(&core, &cfg_watcher, false);
+                }
                 let mut g = core.lock().unwrap();
                 let (wm, conn) = { let c = &mut *g; (&mut c.0, &mut c.1) };
                 if let Err(e) = wm.tick_dock_preview(conn) {
                     eprintln!("forum-wm: dock preview tick error: {e}");
                 }
-                if wm_changed || now.saturating_duration_since(last_gm_sync) >= Duration::from_millis(250) {
+                if do_gm_sync {
                     last_gm_sync = now;
                     if let Err(e) = wm.sync_game_mode(conn, now) {
                         eprintln!("forum-wm: game-mode sync error: {e}");
@@ -795,7 +903,11 @@ extern "C" fn on_terminate(sig: libc::c_int) {
     unsafe { libc::_exit(128 + sig) };
 }
 
-fn serve_forum_ctl(path: &str, core: &Core) -> io::Result<()> {
+fn serve_forum_ctl(
+    path: &str,
+    core: &Core,
+    cfg_watcher: &Mutex<config::ForumConfigWatcher>,
+) -> io::Result<()> {
     use std::os::unix::net::UnixListener;
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path)?;
@@ -849,6 +961,8 @@ fn serve_forum_ctl(path: &str, core: &Core) -> io::Result<()> {
         // Carry out the intent under the core lock — serialized against the
         // input poller's focus-follows-click so the two never drive the one
         // connection at once.
+        let force_reload = matches!(intent, forum_ctl::Intent::GameMode { .. });
+        maybe_apply_reloaded_config(core, cfg_watcher, force_reload);
         let reply = {
             let mut g = core.lock().unwrap();
             let (wm, conn) = { let c = &mut *g; (&mut c.0, &mut c.1) };

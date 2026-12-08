@@ -884,10 +884,10 @@ fn bracket_delta_outside_quotes(s: &str, depth: &mut usize) {
     }
 }
 
-/// Update `game_mode_auto_detect`, `game_mode_consented_hints`, and
-/// `[game_mode_apps]` inside `forum.toml` (`ForumConfig` uses
-/// `deny_unknown_fields`), preserving any existing `spaces`, `names`, and
-/// `[assign]` keys.
+/// Update `game_mode_auto_detect`, `game_mode_hud`,
+/// `game_mode_consented_hints`, and `[game_mode_apps]` inside `forum.toml`
+/// (`ForumConfig` uses `deny_unknown_fields`), preserving any existing
+/// `spaces`, `names`, and `[assign]` keys.
 pub fn sync_forum_config_at(page: &GameModePage, forum_path: &Path) -> Result<(), String> {
     let existing = match fs::symlink_metadata(forum_path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -919,7 +919,10 @@ pub fn sync_forum_config_at(page: &GameModePage, forum_path: &Path) -> Result<()
             let key = k.trim();
             if matches!(
                 key,
-                "game_mode_auto_detect" | "game_mode_consented_hints" | "game_mode_apps"
+                "game_mode_auto_detect"
+                    | "game_mode_hud"
+                    | "game_mode_consented_hints"
+                    | "game_mode_apps"
             ) {
                 bracket_delta_outside_quotes(rhs, &mut skip_bracket_depth);
                 continue;
@@ -934,6 +937,7 @@ pub fn sync_forum_config_at(page: &GameModePage, forum_path: &Path) -> Result<()
 
     let mut top = String::new();
     top.push_str(&format!("game_mode_auto_detect = {}\n", page.auto_activate));
+    top.push_str(&format!("game_mode_hud = {}\n", page.performance_hud));
 
     let mut consented = Vec::new();
     for a in page.apps.values() {
@@ -1343,6 +1347,8 @@ mod tests {
         // Re-request Always and confirm: promotes to Always and queues Save.
         p.set_app_policy("org.example.racer", "Racer", AppGameModePolicy::Always);
         p.confirm_hint_consent("org.example.racer", "Racer");
+        p.toggle_performance_hud();
+        assert!(p.performance_hud);
         assert_eq!(p.confirm_hint, None);
         assert_eq!(
             p.apps.get("org.example.racer").unwrap().policy,
@@ -1354,7 +1360,7 @@ mod tests {
         let forum_file = dir.join("forum.toml");
         fs::write(
             &forum_file,
-            "spaces = 6\ngame_mode_consented_hints = [\n  \"org.old.game\",\n]\n[assign]\n\"org.atrium.mail\" = 2\n",
+            "spaces = 6\ngame_mode_hud = false\ngame_mode_consented_hints = [\n  \"org.old.game\",\n]\n[assign]\n\"org.atrium.mail\" = 2\n",
         )
         .unwrap();
 
@@ -1363,7 +1369,9 @@ mod tests {
         assert!(forum_text.contains("spaces = 6"));
         assert!(forum_text.contains("[assign]"));
         assert!(!forum_text.contains("org.old.game"));
+        assert!(!forum_text.contains("game_mode_hud = false"));
         assert!(forum_text.contains("game_mode_auto_detect = true"));
+        assert!(forum_text.contains("game_mode_hud = true"));
         assert!(forum_text.contains("game_mode_consented_hints = [\"org.example.racer\"]"));
         assert!(forum_text.contains("\"org.example.racer\" = \"always\""));
 

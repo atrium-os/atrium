@@ -46,6 +46,9 @@ pub const MAX_COMPANIONS_PER_LEASE: usize = 64;
 /// Maximum background Tier U2 jails carried on a single `FocusLease`.
 pub const MAX_BACKGROUND_JAILS: usize = 256;
 
+/// Maximum `[[notifications]]` / `[[apps]]` entries accepted from `game-mode.toml`.
+pub const MAX_CONFIG_ENTRIES: usize = 256;
+
 /// Recommended `forum-wm -> moderamend` heartbeat cadence (2 s).
 pub const DEFAULT_WM_HEARTBEAT_INTERVAL_MS: u64 = 2_000;
 
@@ -140,6 +143,17 @@ pub enum WmReply {
     },
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Per-app Tier 2 notification breakthrough entry from Curia `game-mode.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tier2NotificationAllow {
+    pub app_id: String,
+    pub chime_only: bool,
+}
+
 /// Authoritatively resolved Focus Lease distributed downstream by `moderamend`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FocusLease {
@@ -152,11 +166,19 @@ pub struct FocusLease {
     #[serde(default)]
     pub worker_jails: Vec<JailRef>,
     #[serde(default)]
+    pub worker_uids: Vec<u32>,
+    #[serde(default)]
     pub companion_uids: Vec<u32>,
     #[serde(default)]
-    pub companion_jails: Vec<JailRef>,
+    pub companion_jails: Vec<(String, u64)>,
     #[serde(default)]
-    pub background_jails: Vec<JailRef>,
+    pub background_jails: Vec<(String, u64)>,
+    #[serde(default)]
+    pub tier2_allow: Vec<Tier2NotificationAllow>,
+    #[serde(default = "default_true")]
+    pub background_io_shaping: bool,
+    #[serde(default = "default_true")]
+    pub background_net_shaping: bool,
     pub surface_id: u32,
     pub output_id: u32,
     pub profile: LeaseProfile,
@@ -327,7 +349,9 @@ pub fn write_frame<T: Serialize, W: Write>(writer: &mut W, msg: &T) -> io::Resul
             format!("outbound frame length {len} outside 1..={MAX_FRAME_BYTES}"),
         ));
     }
-    writer.write_all(&len.to_le_bytes())?;
-    writer.write_all(&body)?;
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&len.to_le_bytes());
+    frame.extend_from_slice(&body);
+    writer.write_all(&frame)?;
     writer.flush()
 }

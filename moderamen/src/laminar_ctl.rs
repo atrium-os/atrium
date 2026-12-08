@@ -148,6 +148,7 @@ fn is_protected_jail_name(name: &str) -> bool {
     let probe = JailInstanceInfo {
         uid: 0,
         owner: String::new(),
+        app_id: String::new(),
         persona: None,
         jail_name: name.to_string(),
         jail_gen: 1,

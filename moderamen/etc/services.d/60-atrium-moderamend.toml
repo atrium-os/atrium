@@ -47,6 +47,10 @@ source = "/var/run/atrium/app-registry"
 dest   = "var/run/atrium/app-registry"
 kind   = "ro_nullfs"
 [[mounts]]
+source = "/var/db/atrium"
+dest   = "var/db/atrium"
+kind   = "ro_nullfs"
+[[mounts]]
 source = "/atrium/sockets/ostiarius"
 dest   = "atrium/sockets/ostiarius"
 kind   = "ro_nullfs"

@@ -13,8 +13,9 @@ use portcullis_peer::AppRegistry;
 use crate::auth::WmPeer;
 use crate::identity::{resolve_focus_lease, ResolveError, SystemSnapshot};
 use crate::proto::{
-    validate_wm_request, FocusLease, StatusSnapshot, WmLeaseRequest, DEFAULT_DOWNSTREAM_REFRESH_MS,
-    DEFAULT_DOWNSTREAM_TTL_MS, DEFAULT_FOCUS_DEBOUNCE_MS, DEFAULT_WM_HEARTBEAT_TIMEOUT_MS,
+    validate_wm_request, FocusLease, StatusSnapshot, Tier2NotificationAllow, WmLeaseRequest,
+    DEFAULT_DOWNSTREAM_REFRESH_MS, DEFAULT_DOWNSTREAM_TTL_MS, DEFAULT_FOCUS_DEBOUNCE_MS,
+    DEFAULT_WM_HEARTBEAT_TIMEOUT_MS,
 };
 use crate::seat::SeatState;
 
@@ -94,6 +95,21 @@ impl LeaseCoordinator {
     /// Borrow the active lease, if any.
     pub fn active(&self) -> Option<&ActiveLease> {
         self.active.as_ref()
+    }
+
+    /// Update the active lease's Curia notification & shaping settings so
+    /// periodic `tick()` refreshes carry the same policy.
+    pub fn set_active_user_config(
+        &mut self,
+        tier2_allow: Vec<Tier2NotificationAllow>,
+        background_io_shaping: bool,
+        background_net_shaping: bool,
+    ) {
+        if let Some(active) = self.active.as_mut() {
+            active.lease.tier2_allow = tier2_allow;
+            active.lease.background_io_shaping = background_io_shaping;
+            active.lease.background_net_shaping = background_net_shaping;
+        }
     }
 
     /// Current read-only `StatusSnapshot`.

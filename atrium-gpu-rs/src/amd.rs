@@ -1293,6 +1293,18 @@ impl<'a> Vm<'a> {
         self.submit_on(q, ring, n_dwords, Some(signal), 0)
     }
 
+    /// Submit on an explicit queue fd created via [`Vm::create_queue_fd`].
+    pub fn submit_on_fd(
+        &self,
+        queue_fd: RawFd,
+        ring: &Bo<'_>,
+        n_dwords: u32,
+        signal: Option<(&Syncobj<'_>, u64)>,
+        deadline_ns: u32,
+    ) -> io::Result<()> {
+        self.submit_on(queue_fd, ring, n_dwords, signal, deadline_ns)
+    }
+
     fn submit_on(
         &self,
         q: RawFd,

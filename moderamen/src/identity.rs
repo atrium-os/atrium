@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use crate::auth::WmPeer;
 use crate::proto::{
     valid_jail_name, valid_jail_ref, valid_owner, ActivationSource, FocusLease, JailRef,
-    WmLeaseRequest, DEFAULT_DOWNSTREAM_TTL_MS, MAX_BACKGROUND_JAILS, MAX_COMPANIONS_PER_LEASE,
-    MAX_PERSONA_LEN, MAX_WORKERS_PER_LEASE,
+    Tier2NotificationAllow, WmLeaseRequest, DEFAULT_DOWNSTREAM_TTL_MS, MAX_BACKGROUND_JAILS,
+    MAX_COMPANIONS_PER_LEASE, MAX_PERSONA_LEN, MAX_WORKERS_PER_LEASE,
 };
 
 /// Tier S1 system control-plane jail names that MUST NEVER be lowered to Tier U2.
@@ -57,6 +57,8 @@ const PROTECTED_S1_JAILS: &[&str] = &[
 pub struct JailInstanceInfo {
     pub uid: u32,
     pub owner: String,
+    #[serde(default)]
+    pub app_id: String,
     #[serde(default)]
     pub persona: Option<String>,
     pub jail_name: String,
@@ -150,6 +152,60 @@ fn valid_optional_persona(persona: &Option<String>) -> bool {
         None => true,
         Some(p) => !p.is_empty() && p.len() <= MAX_PERSONA_LEN && portcullis_peer::valid_persona(p),
     }
+}
+
+/// Resolve user-pinned `keep_responsive = true` `app_id`s from Curia's
+/// `game-mode.toml` into active same-`owner` UIDs via `snapshot` and `registry`.
+pub fn resolve_keep_responsive_uids(
+    owner: &str,
+    keep_app_ids: &[String],
+    snapshot: &SystemSnapshot,
+    registry: &AppRegistry,
+    exclude_uid: u32,
+) -> Vec<u32> {
+    if keep_app_ids.is_empty() {
+        return Vec::new();
+    }
+    let want: BTreeSet<&str> = keep_app_ids.iter().map(String::as_str).collect();
+    let mut uids = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for inst in &snapshot.instances {
+        if uids.len() >= MAX_COMPANIONS_PER_LEASE {
+            break;
+        }
+        if inst.uid == 0
+            || inst.uid == exclude_uid
+            || inst.owner != owner
+            || is_protected_s1(inst)
+            || registry.is_session(inst.uid)
+        {
+            continue;
+        }
+        let matches_app = (!inst.app_id.is_empty() && want.contains(inst.app_id.as_str()))
+            || registry
+                .resolve(inst.uid)
+                .is_some_and(|(u, a)| u == owner && want.contains(a));
+        if matches_app && seen.insert(inst.uid) {
+            uids.push(inst.uid);
+        }
+    }
+
+    for uid in registry.user_uids(owner) {
+        if uids.len() >= MAX_COMPANIONS_PER_LEASE {
+            break;
+        }
+        if uid == 0 || uid == exclude_uid || registry.is_session(uid) {
+            continue;
+        }
+        if let Some((reg_owner, app_id)) = registry.resolve(uid) {
+            if reg_owner == owner && want.contains(app_id) && seen.insert(uid) {
+                uids.push(uid);
+            }
+        }
+    }
+
+    uids
 }
 
 /// Resolve a validated `WmLeaseRequest` against the authoritative `SystemSnapshot`,
@@ -282,6 +338,21 @@ pub fn resolve_focus_lease(
         req.target_period_us
     };
 
+    let mut worker_uids = Vec::new();
+    let mut seen_worker_uids = BTreeSet::new();
+    for inst in &snapshot.instances {
+        if worker_uids.len() >= MAX_WORKERS_PER_LEASE {
+            break;
+        }
+        if inst.owner != peer.owner || is_protected_instance(inst, peer, registry) {
+            continue;
+        }
+        let jref = (inst.jail_name.clone(), inst.jail_gen);
+        if worker_jails.contains(&jref) && inst.uid != 0 && seen_worker_uids.insert(inst.uid) {
+            worker_uids.push(inst.uid);
+        }
+    }
+
     Ok(FocusLease {
         lease_id: req.lease_id,
         owner: peer.owner.clone(),
@@ -289,9 +360,13 @@ pub fn resolve_focus_lease(
         focused_uid: req.focused_uid,
         game_jail,
         worker_jails,
+        worker_uids,
         companion_uids,
         companion_jails,
         background_jails,
+        tier2_allow: Vec::new(),
+        background_io_shaping: true,
+        background_net_shaping: true,
         surface_id: req.surface_id,
         output_id: req.output_id,
         profile: req.profile,
@@ -299,6 +374,21 @@ pub fn resolve_focus_lease(
         activated_by: req.activated_by,
         ttl_ms: DEFAULT_DOWNSTREAM_TTL_MS,
     })
+}
+
+/// Populate Tier 2 notification allowlist and shaping toggles on a resolved
+/// `FocusLease` from the owner's Curia `game-mode.toml`.
+pub fn apply_user_config_to_lease(
+    lease: &mut FocusLease,
+    user_cfg: &crate::user_config::UserGameModeConfig,
+) {
+    lease.tier2_allow = user_cfg
+        .allowed_notifications()
+        .into_iter()
+        .map(|(app_id, chime_only)| Tier2NotificationAllow { app_id, chime_only })
+        .collect();
+    lease.background_io_shaping = user_cfg.background_io_shaping;
+    lease.background_net_shaping = user_cfg.background_net_shaping;
 }
 
 /// Helper for checking whether an activation source is allowed to elevate posture

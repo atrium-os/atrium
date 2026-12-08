@@ -603,6 +603,524 @@ pub fn parse_frescod_snapshot_json(json: &str) -> Result<FrameStatsSample, Strin
     Ok(f)
 }
 
+/// Default read-only status socket exposed by `moderamend`.
+pub const DEFAULT_MODERAMEN_STATUS_SOCK: &str =
+    "/var/run/atrium/moderamen-status/moderamend-status.sock";
+
+/// Bounded live Game Mode status snapshot read from `moderamend-status.sock`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusSummary {
+    pub reachable: bool,
+    pub active: bool,
+    pub owner: Option<String>,
+    pub game_jail: Option<String>,
+    pub game_jail_gen: Option<u64>,
+}
+
+fn valid_token(s: &str, max_len: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+}
+
+struct JsonCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonCursor<'a> {
+    fn new(s: &'a str) -> Self {
+        Self {
+            bytes: s.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b.is_ascii_whitespace() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn take(&mut self, expected: u8) -> bool {
+        self.skip_ws();
+        if self.bytes.get(self.pos).copied() == Some(expected) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_string(&mut self, max_len: usize) -> Option<String> {
+        self.skip_ws();
+        if self.bytes.get(self.pos).copied() != Some(b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let mut raw = Vec::new();
+        while let Some(&b) = self.bytes.get(self.pos) {
+            self.pos += 1;
+            if b == b'"' {
+                let s = String::from_utf8(raw).ok()?;
+                if s.bytes().any(|c| c < 0x20 || c == 0x7f) {
+                    return None;
+                }
+                return Some(s);
+            }
+            if b == b'\\' {
+                let esc = *self.bytes.get(self.pos)?;
+                self.pos += 1;
+                let out = match esc {
+                    b'"' => b'"',
+                    b'\\' => b'\\',
+                    b'/' => b'/',
+                    b'b' | b'f' | b'n' | b'r' | b't' => b' ',
+                    b'u' => {
+                        if self.pos + 4 > self.bytes.len() {
+                            return None;
+                        }
+                        self.pos += 4;
+                        b'?'
+                    }
+                    _ => return None,
+                };
+                if raw.len() >= max_len {
+                    return None;
+                }
+                raw.push(out);
+            } else {
+                if b < 0x20 || raw.len() >= max_len {
+                    return None;
+                }
+                raw.push(b);
+            }
+        }
+        None
+    }
+
+    fn parse_bool(&mut self) -> Option<bool> {
+        self.skip_ws();
+        let rest = &self.bytes[self.pos..];
+        if rest.starts_with(b"true") {
+            self.pos += 4;
+            Some(true)
+        } else if rest.starts_with(b"false") {
+            self.pos += 5;
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn parse_u64(&mut self) -> Option<u64> {
+        self.skip_ws();
+        let start = self.pos;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b.is_ascii_digit() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return None;
+        }
+        std::str::from_utf8(&self.bytes[start..self.pos])
+            .ok()?
+            .parse::<u64>()
+            .ok()
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Option<()> {
+        if depth > 8 {
+            return None;
+        }
+        match self.peek()? {
+            b'"' => {
+                let _ = self.parse_string(MAX_TELEMETRY_BYTES)?;
+                Some(())
+            }
+            b'{' => {
+                self.pos += 1;
+                if self.take(b'}') {
+                    return Some(());
+                }
+                for _ in 0..MAX_TELEMETRY_LINES {
+                    let _ = self.parse_string(256)?;
+                    if !self.take(b':') {
+                        return None;
+                    }
+                    self.skip_value(depth + 1)?;
+                    if self.take(b',') {
+                        continue;
+                    }
+                    return self.take(b'}').then_some(());
+                }
+                None
+            }
+            b'[' => {
+                self.pos += 1;
+                if self.take(b']') {
+                    return Some(());
+                }
+                for _ in 0..MAX_TELEMETRY_LINES {
+                    self.skip_value(depth + 1)?;
+                    if self.take(b',') {
+                        continue;
+                    }
+                    return self.take(b']').then_some(());
+                }
+                None
+            }
+            _ => {
+                while let Some(&b) = self.bytes.get(self.pos) {
+                    if b == b',' || b == b'}' || b == b']' || b.is_ascii_whitespace() {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                Some(())
+            }
+        }
+    }
+}
+
+/// Parse bounded `moderamend-status.sock` JSON snapshot cleanly.
+pub fn parse_moderamen_status_json(text: &str) -> Result<StatusSummary, String> {
+    if text.len() > MAX_TELEMETRY_BYTES {
+        return Err(format!("status snapshot exceeds {MAX_TELEMETRY_BYTES} bytes"));
+    }
+    let mut cur = JsonCursor::new(text);
+    if !cur.take(b'{') {
+        return Err("status snapshot must be a JSON object".into());
+    }
+    if cur.take(b'}') {
+        return Err("status snapshot missing active field".into());
+    }
+    let mut active = false;
+    let mut saw_active = false;
+    let mut owner: Option<String> = None;
+    let mut game_jail: Option<String> = None;
+    let mut game_jail_gen: Option<u64> = None;
+
+    for _ in 0..MAX_TELEMETRY_LINES {
+        let key = cur
+            .parse_string(128)
+            .ok_or_else(|| "invalid status JSON key".to_string())?;
+        if !cur.take(b':') {
+            return Err("missing colon in status JSON".into());
+        }
+        match key.as_str() {
+            "active" => {
+                active = cur
+                    .parse_bool()
+                    .ok_or_else(|| "invalid active boolean".to_string())?;
+                saw_active = true;
+            }
+            "owner" => match cur.peek() {
+                Some(b'"') => {
+                    let s = cur
+                        .parse_string(128)
+                        .ok_or_else(|| "invalid owner string".to_string())?;
+                    if valid_token(&s, 128) {
+                        owner = Some(s);
+                    }
+                }
+                Some(_) => {
+                    cur.skip_value(0)
+                        .ok_or_else(|| "invalid owner value".to_string())?;
+                }
+                None => return Err("truncated owner field".into()),
+            },
+            "game_jail" => match cur.peek() {
+                Some(b'[') => {
+                    cur.pos += 1;
+                    if !cur.take(b']') {
+                        if cur.peek() == Some(b'"') {
+                            let jail = cur
+                                .parse_string(128)
+                                .ok_or_else(|| "invalid game_jail string".to_string())?;
+                            if valid_token(&jail, 128) {
+                                game_jail = Some(jail);
+                            }
+                        } else {
+                            cur.skip_value(1)
+                                .ok_or_else(|| "invalid game_jail entry".to_string())?;
+                        }
+                        if cur.take(b',') {
+                            if let Some(gen) = cur.parse_u64() {
+                                if game_jail.is_some() {
+                                    game_jail_gen = Some(gen);
+                                }
+                            } else {
+                                cur.skip_value(1)
+                                    .ok_or_else(|| "invalid game_jail gen".to_string())?;
+                            }
+                            while cur.take(b',') {
+                                cur.skip_value(1)
+                                    .ok_or_else(|| "invalid game_jail trailing".to_string())?;
+                            }
+                        }
+                        if !cur.take(b']') {
+                            return Err("unclosed game_jail array".into());
+                        }
+                    }
+                }
+                Some(_) => {
+                    cur.skip_value(0)
+                        .ok_or_else(|| "invalid game_jail value".to_string())?;
+                }
+                None => return Err("truncated game_jail field".into()),
+            },
+            _ => {
+                cur.skip_value(0)
+                    .ok_or_else(|| "invalid status field value".to_string())?;
+            }
+        }
+        if cur.take(b',') {
+            continue;
+        }
+        if !cur.take(b'}') {
+            return Err("unclosed status JSON object".into());
+        }
+        break;
+    }
+
+    if !saw_active {
+        return Err("status snapshot missing active field".into());
+    }
+    if !active {
+        return Ok(StatusSummary {
+            reachable: true,
+            active: false,
+            owner: None,
+            game_jail: None,
+            game_jail_gen: None,
+        });
+    }
+    Ok(StatusSummary {
+        reachable: true,
+        active: true,
+        owner,
+        game_jail,
+        game_jail_gen,
+    })
+}
+
+/// Fail-open query against `moderamend-status.sock` (`EOF`/`ECONNREFUSED` -> unreachable/inactive).
+pub fn query_moderamen_status_fail_open(
+    sock: &std::path::Path,
+    timeout: std::time::Duration,
+) -> StatusSummary {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = match UnixStream::connect(sock) {
+        Ok(s) => s,
+        Err(_) => return StatusSummary::default(),
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let mut hdr = [0u8; 4];
+    if stream.read_exact(&mut hdr).is_err() {
+        return StatusSummary::default();
+    }
+    let len = u32::from_le_bytes(hdr) as usize;
+    if len == 0 || len > MAX_TELEMETRY_BYTES {
+        return StatusSummary::default();
+    }
+    let mut body = vec![0u8; len];
+    if stream.read_exact(&mut body).is_err() {
+        return StatusSummary::default();
+    }
+    let Ok(text) = std::str::from_utf8(&body) else {
+        return StatusSummary::default();
+    };
+    parse_moderamen_status_json(text).unwrap_or_default()
+}
+
+/// Read a bounded regular file strictly (`symlink_metadata` + `O_NOFOLLOW` + size cap).
+pub fn read_bounded_regular_file(path: &std::path::Path) -> Result<String, String> {
+    use std::fs::{self, OpenOptions};
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "{}: must be a regular non-symlink file",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_TELEMETRY_BYTES as u64 {
+        return Err(format!(
+            "{}: exceeds {MAX_TELEMETRY_BYTES} byte cap",
+            path.display()
+        ));
+    }
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut buf = Vec::new();
+    let cap = (MAX_TELEMETRY_BYTES + 1) as u64;
+    f.take(cap)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if buf.len() > MAX_TELEMETRY_BYTES {
+        return Err(format!(
+            "{}: exceeds {MAX_TELEMETRY_BYTES} byte cap",
+            path.display()
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| format!("{}: invalid UTF-8", path.display()))
+}
+
+fn push_json_escaped(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn opt_json_str(out: &mut String, val: Option<&str>) {
+    match val {
+        Some(s) => push_json_escaped(out, s),
+        None => out.push_str("null"),
+    }
+}
+
+/// Format a structured JSON report for `atrium-stutter --json` (zero extra deps).
+pub fn format_json_report(
+    s: &StutterSample,
+    attr: &StutterAttribution,
+    status: Option<&StatusSummary>,
+) -> String {
+    let class_tok = match attr.class {
+        AttributionClass::Smooth => "smooth",
+        AttributionClass::PreventableContention => "preventable_contention",
+        AttributionClass::GpuWorkloadBound => "gpu_workload_bound",
+        AttributionClass::ApplicationOrDisplayStutter => "application_or_display_stutter",
+    };
+    let mut out = String::with_capacity(512);
+    out.push_str("{\"class\":");
+    push_json_escaped(&mut out, class_tok);
+    out.push_str(",\"class_label\":");
+    push_json_escaped(&mut out, attr.class.label());
+    out.push_str(",\"pacing_degraded\":");
+    out.push_str(if attr.pacing_degraded { "true" } else { "false" });
+    out.push_str(&format!(
+        ",\"missed_vblank_pct\":{:.3},\"headline\":",
+        attr.missed_vblank_pct
+    ));
+    push_json_escaped(&mut out, &attr.headline);
+    out.push_str(",\"findings\":[");
+    for (idx, f) in attr.findings.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let cause_tok = match f.cause {
+            ContentionCause::CpuRunqueueWait => "cpu_runqueue_wait",
+            ContentionCause::LaminarDeadlineMissOrOverrun => "laminar_deadline_miss_or_overrun",
+            ContentionCause::GpuPreemptionWait => "gpu_preemption_wait",
+            ContentionCause::MemoryReclaimStall => "memory_reclaim_stall",
+            ContentionCause::IoThrottleWait => "io_throttle_wait",
+            ContentionCause::ThermalOrPowerThrottle => "thermal_or_power_throttle",
+        };
+        out.push_str("{\"cause\":");
+        push_json_escaped(&mut out, cause_tok);
+        out.push_str(",\"label\":");
+        push_json_escaped(&mut out, f.cause.label());
+        out.push_str(&format!(",\"score_bp\":{},\"detail\":", f.score_bp));
+        push_json_escaped(&mut out, &f.detail);
+        out.push('}');
+    }
+    out.push_str("],\"frame_stats\":{");
+    out.push_str(&format!(
+        "\"frames_per_sec\":{:.3},\"frame_p50_ms\":{:.3},\"frame_p95_ms\":{:.3},\"frame_p99_9_ms\":{:.3},\"max_gap_ms\":{:.3},\"target_period_us\":{},\"missed_vblanks\":{},\"total_vblanks\":{}",
+        s.frame.frames_per_sec,
+        s.frame.frame_p50_ms,
+        s.frame.frame_p95_ms,
+        s.frame.frame_p99_9_ms,
+        s.frame.max_gap_ms,
+        s.frame.target_period_us,
+        s.frame.missed_vblanks,
+        s.frame.total_vblanks,
+    ));
+    out.push_str("},\"laminar\":{");
+    out.push_str(&format!(
+        "\"deadline_misses\":{},\"cbs_overruns\":{},\"runqueue_wait_us\":{},\"effective_power_policy\":{}",
+        s.laminar.deadline_misses,
+        s.laminar.cbs_overruns,
+        s.laminar.runqueue_wait_us,
+        s.laminar.effective_power_policy,
+    ));
+    out.push_str("},\"memory\":{");
+    out.push_str(&format!(
+        "\"some_avg10_bp\":{},\"full_avg10_bp\":{},\"full_delta_ns\":{},\"nstalled\":{}",
+        s.memory.some_avg10_bp,
+        s.memory.full_avg10_bp,
+        s.memory.full_delta_ns,
+        s.memory.nstalled,
+    ));
+    out.push_str("},\"gpu\":{");
+    out.push_str(&format!(
+        "\"gfx_busy_pct\":{},\"gfx_mhz\":{},\"throttle\":",
+        s.gpu.gfx_busy_pct, s.gpu.gfx_mhz,
+    ));
+    push_json_escaped(&mut out, s.gpu.throttle.label());
+    out.push_str(&format!(",\"preemption_wait_us\":{}", s.gpu.preemption_wait_us));
+    out.push_str("},\"rctl_io\":{");
+    out.push_str(&format!(
+        "\"readbps_throttle_ns\":{},\"writebps_throttle_ns\":{},\"iops_throttle_ns\":{},\"io_wait_us\":{}",
+        s.rctl_io.readbps_throttle_ns,
+        s.rctl_io.writebps_throttle_ns,
+        s.rctl_io.iops_throttle_ns,
+        s.rctl_io.io_wait_us,
+    ));
+    out.push('}');
+    if let Some(st) = status {
+        out.push_str(",\"game_mode_status\":{");
+        out.push_str(&format!(
+            "\"reachable\":{},\"active\":{},\"owner\":",
+            st.reachable, st.active
+        ));
+        opt_json_str(&mut out, st.owner.as_deref());
+        out.push_str(",\"game_jail\":");
+        opt_json_str(&mut out, st.game_jail.as_deref());
+        out.push_str(",\"game_jail_gen\":");
+        match st.game_jail_gen {
+            Some(g) => out.push_str(&g.to_string()),
+            None => out.push_str("null"),
+        }
+        out.push('}');
+    }
+    out.push('}');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

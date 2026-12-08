@@ -125,6 +125,7 @@ fn sample_snapshot() -> SystemSnapshot {
             JailInstanceInfo {
                 uid: 50_010,
                 owner: "alice".into(),
+                app_id: "org.atrium.game".into(),
                 persona: None,
                 jail_name: "app-org-atrium-game".into(),
                 jail_gen: 101,
@@ -135,6 +136,7 @@ fn sample_snapshot() -> SystemSnapshot {
             JailInstanceInfo {
                 uid: 50_011,
                 owner: "alice".into(),
+                app_id: "org.atrium.voice".into(),
                 persona: None,
                 jail_name: "app-org-atrium-voice".into(),
                 jail_gen: 103,
@@ -145,6 +147,7 @@ fn sample_snapshot() -> SystemSnapshot {
             JailInstanceInfo {
                 uid: 50_012,
                 owner: "alice".into(),
+                app_id: "org.atrium.navigator".into(),
                 persona: Some("work".into()),
                 jail_name: "app-org-atrium-navigator".into(),
                 jail_gen: 104,
@@ -155,6 +158,7 @@ fn sample_snapshot() -> SystemSnapshot {
             JailInstanceInfo {
                 uid: 50_020,
                 owner: "bob".into(),
+                app_id: "org.atrium.bobchat".into(),
                 persona: None,
                 jail_name: "app-org-atrium-bobchat".into(),
                 jail_gen: 201,
@@ -165,6 +169,7 @@ fn sample_snapshot() -> SystemSnapshot {
             JailInstanceInfo {
                 uid: 65_010,
                 owner: "root".into(),
+                app_id: "org.atrium.frescod".into(),
                 persona: None,
                 jail_name: "atrium-frescod".into(),
                 jail_gen: 1,
@@ -175,6 +180,7 @@ fn sample_snapshot() -> SystemSnapshot {
             JailInstanceInfo {
                 uid: 65_041,
                 owner: "_opifex".into(),
+                app_id: "org.atrium.opifex".into(),
                 persona: None,
                 jail_name: "opifex-sync-worker".into(),
                 jail_gen: 301,
@@ -332,6 +338,7 @@ fn identity_resolution_isolates_cross_user_and_protects_s1() {
     s1_snap.instances.push(JailInstanceInfo {
         uid: 50_099,
         owner: "alice".into(),
+        app_id: "org.atrium.portcullisd".into(),
         persona: None,
         jail_name: "atrium-portcullisd".into(),
         jail_gen: 9,
@@ -357,6 +364,7 @@ fn identity_resolution_isolates_cross_user_and_protects_s1() {
     session_snap.instances.push(JailInstanceInfo {
         uid: 50_001,
         owner: "alice".into(),
+        app_id: "org.atrium.forum-wm".into(),
         persona: None,
         jail_name: "app-org-atrium-forum-wm-alice".into(),
         jail_gen: 11,
@@ -367,6 +375,7 @@ fn identity_resolution_isolates_cross_user_and_protects_s1() {
     session_snap.instances.push(JailInstanceInfo {
         uid: 50_005,
         owner: "alice".into(),
+        app_id: "org.atrium.vestibulum".into(),
         persona: None,
         jail_name: "app-org-atrium-vestibulum-alice".into(),
         jail_gen: 12,
@@ -784,6 +793,17 @@ fn downstream_clients_reset_connection_on_eof_or_denied() {
             },
         )
         .unwrap();
+        let r_gpu: FrescodRequest = read_frame(&mut s3).unwrap().unwrap();
+        assert!(matches!(r_gpu, FrescodRequest::SetGpuPriority { lease_id: 42, .. }));
+        write_frame(
+            &mut s3,
+            &FrescodReply::GpuPriorityOk {
+                lease_id: 42,
+                expires_in_ms: 8000,
+                updated_queues: 1,
+            },
+        )
+        .unwrap();
     });
 
     // 2. memfed: first returns Denied, second succeeds.
@@ -981,7 +1001,42 @@ fn downstream_clients_and_identity_provider_speak_peer_wire_protocols() {
         )
         .unwrap();
         let r2: FrescodRequest = read_frame(&mut s).unwrap().unwrap();
-        assert_eq!(r2, FrescodRequest::ReleaseKeepScreenOn { lease_id: 42 });
+        assert!(matches!(
+            r2,
+            FrescodRequest::SetGpuPriority {
+                lease_id: 42,
+                u0_uid: 50_010,
+                ..
+            }
+        ));
+        write_frame(
+            &mut s,
+            &FrescodReply::GpuPriorityOk {
+                lease_id: 42,
+                expires_in_ms: 8000,
+                updated_queues: 1,
+            },
+        )
+        .unwrap();
+        let r3: FrescodRequest = read_frame(&mut s).unwrap().unwrap();
+        assert!(matches!(
+            r3,
+            FrescodRequest::EvictBackgroundVram { max_priority: 0, .. }
+        ));
+        write_frame(
+            &mut s,
+            &FrescodReply::VramEvicted {
+                freed_bytes: 0,
+                evicted_bos: 0,
+                suspended_queues: 0,
+            },
+        )
+        .unwrap();
+        let r4: FrescodRequest = read_frame(&mut s).unwrap().unwrap();
+        assert_eq!(r4, FrescodRequest::ClearGpuPriority { lease_id: 42 });
+        write_frame(&mut s, &FrescodReply::Released { lease_id: 42 }).unwrap();
+        let r5: FrescodRequest = read_frame(&mut s).unwrap().unwrap();
+        assert_eq!(r5, FrescodRequest::ReleaseKeepScreenOn { lease_id: 42 });
         write_frame(&mut s, &FrescodReply::Released { lease_id: 42 }).unwrap();
     });
 

@@ -66,7 +66,9 @@ TARGET="aarch64-unknown-freebsd"
 gate_begin game-mode-p1-vm-check 20
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
-    for crate in moderamen praeco choragus memfed; do
+    (cd "$ROOT/moderamen" && cargo build --offline --release --target "$TARGET" --bin moderamend --example gm_p1_probe) \
+        || gate_abort "cross-build failed for moderamen ($TARGET)"
+    for crate in praeco choragus memfed; do
         (cd "$ROOT/$crate" && cargo build --offline --release --target "$TARGET") \
             || gate_abort "cross-build failed for $crate ($TARGET)"
     done
@@ -75,6 +77,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
 fi
 
 MODERAMEND_BIN="$ROOT/moderamen/target/$TARGET/release/moderamend"
+GM_PROBE_BIN="$ROOT/moderamen/target/$TARGET/release/examples/gm_p1_probe"
 JAILD_BIN="$ROOT/portcullis/target/$TARGET/release/atrium-jaild"
 PORTCULLISD_BIN="$ROOT/portcullis/target/$TARGET/release/portcullisd"
 PRAECOD_BIN="$ROOT/praeco/target/$TARGET/release/praecod"
@@ -83,7 +86,7 @@ MEMFED_BIN="$ROOT/memfed/target/$TARGET/release/memfed"
 
 for f in \
     "$VAAHANA_BIN" "$VAAHANA_UEFI" "$BASE_RAW" "$LLVM_STRIP" "$CLEANUP_PY" \
-    "$MODERAMEND_BIN" "$JAILD_BIN" "$PORTCULLISD_BIN" "$PRAECOD_BIN" \
+    "$MODERAMEND_BIN" "$GM_PROBE_BIN" "$JAILD_BIN" "$PORTCULLISD_BIN" "$PRAECOD_BIN" \
     "$CHORAGUSD_BIN" "$MEMFED_BIN" \
     "$ROOT/etc/jaild.policy.toml" "$ROOT/etc/atrium.devfs.rules" \
     "$ROOT/moderamen/etc/services.d/60-atrium-moderamend.toml"
@@ -125,6 +128,7 @@ TARGET = "aarch64-unknown-freebsd"
 
 STAGE_BINS = [
     ("atrium-moderamend", os.path.join(ROOT, f"moderamen/target/{TARGET}/release/moderamend")),
+    ("gm-p1-probe", os.path.join(ROOT, f"moderamen/target/{TARGET}/release/examples/gm_p1_probe")),
     ("atrium-jaild", os.path.join(ROOT, f"portcullis/target/{TARGET}/release/atrium-jaild")),
     ("portcullisd", os.path.join(ROOT, f"portcullis/target/{TARGET}/release/portcullisd")),
     ("praecod", os.path.join(ROOT, f"praeco/target/{TARGET}/release/praecod")),
@@ -145,7 +149,8 @@ GUEST_DRIVER = r'''#!/bin/sh
 set -u
 W=/opt/gm-p1
 LOGS=$W/logs
-mkdir -p "$LOGS" /etc/atrium/services.d /etc/atrium/session.d /var/run/atrium \
+mkdir -p "$LOGS" /usr/local/bin /usr/local/etc/atrium \
+    /etc/atrium/services.d /etc/atrium/session.d /var/run/atrium \
     /var/run/atrium/moderamen-wm /var/run/atrium/moderamen-status \
     /var/run/atrium/memfed /var/run/atrium/fresco-gamemode \
     /atrium/sockets/ostiarius /atrium/sockets/portcullis \
@@ -159,6 +164,7 @@ ok_step() { printf 'CHECK\t%s\t0\t%s\n' "$1" "$2" >> "$W/results.tsv"; }
 fail_step() { printf 'CHECK\t%s\t1\t%s\n' "$1" "$2" >> "$W/results.tsv"; }
 
 install -m 0755 "$W/atrium-moderamend" /usr/local/bin/atrium-moderamend
+install -m 0755 "$W/gm-p1-probe" /usr/local/bin/gm-p1-probe
 install -m 0755 "$W/atrium-jaild" /usr/local/bin/atrium-jaild
 install -m 0755 "$W/portcullisd" /usr/local/bin/portcullisd
 install -m 0755 "$W/praecod" /usr/local/bin/praecod
@@ -254,11 +260,18 @@ writebps = 50000000
 EOF
 
 # Start real daemons
+/usr/local/bin/gm-p1-probe --child-lyra-stub "$W/lyra-stub.sock" >"$LOGS/lyra-stub.log" 2>&1 &
+LYRA_PID=$!
+i=0
+while [ $i -lt 40 ] && [ ! -S "$W/lyra-stub.sock" ]; do
+    sleep 0.05
+    i=$((i + 1))
+done
 /usr/local/bin/atrium-jaild serve --policy /etc/atrium/jaild.policy.toml --socket "$JAILD_SOCK" --state "$JAILD_STATE" --dry-run >"$LOGS/jaild.log" 2>&1 &
 JAILD_PID=$!
 /usr/local/bin/portcullisd --socket "$PORT_SOCK" >"$LOGS/portcullisd.log" 2>&1 &
 PORT_PID=$!
-/usr/local/bin/memfed --ctl-sock "$MEM_SOCK" --interval 1 --budget-pct 70 >"$LOGS/memfed.log" 2>&1 &
+/usr/local/bin/memfed --ctl-sock "$MEM_SOCK" --interval 1 --budget-pct 70 app-org-atrium-game:5:512 app-org-atrium-navigator:3:256 >"$LOGS/memfed.log" 2>&1 &
 MEM_PID=$!
 /usr/local/bin/choragusd --daemon "$W/chor-app.sock" "$W/lyra-stub.sock" --gamemode "$CHO_SOCK" --moderamen-uid 65059 --app-registry "$REG" >"$LOGS/choragusd.log" 2>&1 &
 CHO_PID=$!
@@ -277,405 +290,7 @@ done
 chmod 0666 "$PORT_SOCK" "$MEM_SOCK" "$CHO_SOCK" "$PRAE_SOCK" 2>/dev/null || true
 
 # 4. Run full multi-daemon adversarial probe with moderamend running as _moderamen (65059)
-python3 - "$W" <<'PROBE' >"$LOGS/probe.log" 2>&1
-import json, os, pwd, signal, socket, struct, subprocess, sys, time
-
-W = sys.argv[1]
-REG = "/var/run/atrium/app-registry"
-SEAT = "/atrium/sockets/ostiarius/active-session"
-LOCK = "/atrium/sockets/ostiarius/session-locked"
-WM_SOCK = "/var/run/atrium/moderamen-wm/moderamend-wm.sock"
-ST_SOCK = "/var/run/atrium/moderamen-status/moderamend-status.sock"
-PORT_SOCK = "/atrium/sockets/portcullis/portcullis.sock"
-MEM_SOCK = "/var/run/atrium/memfed/memfed-ctl.sock"
-CHO_SOCK = "/atrium/sockets/audio-gamemode/audio-gamemode.sock"
-PRAE_SOCK = "/var/run/atrium/praecod.sock"
-
-def rec(name, ok, msg):
-    with open(f"{W}/results.tsv", "a") as f:
-        f.write(f"CHECK\t{name}\t{0 if ok else 1}\t{msg}\n")
-
-def send_f(s, obj):
-    b = json.dumps(obj).encode()
-    s.sendall(struct.pack("<I", len(b)) + b)
-
-def recv_f(s, timeout=3.0):
-    s.settimeout(timeout)
-    hdr = b""
-    while len(hdr) < 4:
-        c = s.recv(4 - len(hdr))
-        if not c:
-            return None
-        hdr += c
-    (n,) = struct.unpack("<I", hdr)
-    if n == 0 or n > 16384:
-        raise ValueError(f"bad frame len {n}")
-    buf = b""
-    while len(buf) < n:
-        c = s.recv(n - len(buf))
-        if not c:
-            raise EOFError("truncated frame")
-        buf += c
-    return json.loads(buf)
-
-def aq_send(s, op, payload, flags=2):
-    hdr = struct.pack("<BBHHI", 1, 3, op, flags, len(payload))
-    s.sendall(hdr + payload)
-
-def aq_recv(s, timeout=2.0):
-    s.settimeout(timeout)
-    hdr = b""
-    while len(hdr) < 10:
-        c = s.recv(10 - len(hdr))
-        if not c:
-            return None
-        hdr += c
-    ver, cls, op, flags, length = struct.unpack("<BBHHI", hdr)
-    body = b""
-    while len(body) < length:
-        c = s.recv(length - len(body))
-        if not c:
-            raise EOFError("truncated aq payload")
-        body += c
-    return (cls, op, flags, body)
-
-def praeco_post_v0(uid, urgency, title, body):
-    r_fd, w_fd = os.pipe()
-    pid = os.fork()
-    if pid == 0:
-        os.close(r_fd)
-        try:
-            os.setgid(uid)
-            os.setuid(uid)
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.connect(PRAE_SOCK)
-            tb = title.encode()
-            bb = body.encode()
-            payload = struct.pack("<BH", urgency, len(tb)) + tb + struct.pack("<H", len(bb)) + bb
-            aq_send(s, 0x00, payload)
-            rep = aq_recv(s, timeout=2.0)
-            s.close()
-            st_byte = rep[3][0] if rep and len(rep[3]) >= 1 else 255
-            os.write(w_fd, str(st_byte).encode())
-        except Exception as e:
-            os.write(w_fd, f"ERR:{e}".encode())
-        os._exit(0)
-    os.close(w_fd)
-    out = os.read(r_fd, 256).decode(errors="replace")
-    os.close(r_fd)
-    os.waitpid(pid, 0)
-    return out
-
-def as_uid_wm_connect_probe(uid):
-    r_fd, w_fd = os.pipe()
-    pid = os.fork()
-    if pid == 0:
-        os.close(r_fd)
-        try:
-            os.setgid(uid)
-            os.setuid(uid)
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.connect(WM_SOCK)
-            rep = recv_f(s, timeout=2.0)
-            s.close()
-            os.write(w_fd, json.dumps(rep).encode())
-        except Exception as e:
-            os.write(w_fd, json.dumps({"err": str(e)}).encode())
-        os._exit(0)
-    os.close(w_fd)
-    out = os.read(r_fd, 4096).decode(errors="replace")
-    os.close(r_fd)
-    os.waitpid(pid, 0)
-    return json.loads(out)
-
-def spawn_moderamend():
-    pw = pwd.getpwnam("_moderamen")
-    env = os.environ.copy()
-    env["MODERAMEN_WM_SOCKET"] = WM_SOCK
-    env["MODERAMEN_STATUS_SOCKET"] = ST_SOCK
-    env["MODERAMEN_APP_REGISTRY"] = REG
-    env["MODERAMEN_SEAT"] = SEAT
-    env["MODERAMEN_PORTCULLIS_SOCK"] = PORT_SOCK
-    env["MODERAMEN_MEMFED_SOCK"] = MEM_SOCK
-    env["MODERAMEN_CHORAGUS_SOCK"] = CHO_SOCK
-    env["MODERAMEN_PRAECO_SOCK"] = PRAE_SOCK
-    for sp in (WM_SOCK, ST_SOCK):
-        if os.path.exists(sp):
-            os.remove(sp)
-    logf = open(f"{W}/logs/moderamend.log", "ab")
-    def drop_privs():
-        os.setgid(pw.pw_gid)
-        os.setuid(pw.pw_uid)
-    p = subprocess.Popen(
-        ["/usr/local/bin/atrium-moderamend"],
-        env=env,
-        stdout=logf,
-        stderr=subprocess.STDOUT,
-        preexec_fn=drop_privs,
-    )
-    for _ in range(60):
-        if os.path.exists(WM_SOCK) and os.path.exists(ST_SOCK):
-            break
-        time.sleep(0.05)
-    return p, logf
-
-def spawn_wm_session_client(uid):
-    c2p_r, c2p_w = os.pipe()
-    p2c_r, p2c_w = os.pipe()
-    pid = os.fork()
-    if pid == 0:
-        os.close(c2p_r)
-        os.close(p2c_w)
-        os.setgid(uid)
-        os.setuid(uid)
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.connect(WM_SOCK)
-        send_f(s, {
-            "op": "acquire",
-            "lease_id": 101,
-            "focused_uid": 50010,
-            "surface_id": 1,
-            "output_id": 1,
-            "profile": "interactive_realtime",
-            "target_period_us": 8333,
-            "activated_by": "auto",
-        })
-        rep = recv_f(s, timeout=3.0)
-        os.write(c2p_w, (json.dumps(rep) + "\n").encode())
-        # Wait for parent command: "hb", "quit", or sleep (for SIGKILL/SIGSTOP)
-        while True:
-            cmd = os.read(p2c_r, 64)
-            if not cmd or b"quit" in cmd:
-                break
-            if b"hb" in cmd:
-                send_f(s, {"op": "heartbeat", "lease_id": 101})
-                _ = recv_f(s, timeout=2.0)
-        s.close()
-        os._exit(0)
-    os.close(c2p_w)
-    os.close(p2c_r)
-    line = b""
-    while not line.endswith(b"\n"):
-        c = os.read(c2p_r, 1)
-        if not c:
-            break
-        line += c
-    os.close(c2p_r)
-    return pid, p2c_w, json.loads(line.decode())
-
-def connect_praeco_subscriber(uid):
-    r_fd, w_fd = os.pipe()
-    pid = os.fork()
-    if pid == 0:
-        os.close(r_fd)
-        os.setgid(uid)
-        os.setuid(uid)
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.connect(PRAE_SOCK)
-        aq_send(s, 0x10, b"", flags=0)  # op::SUBSCRIBE
-        os.write(w_fd, b"READY\n")
-        while True:
-            ev = aq_recv(s, timeout=15.0)
-            if ev is None:
-                break
-            if ev[1] == 0x80:
-                os.write(w_fd, f"EV:{ev[3].decode(errors='ignore')}\n".encode())
-        os._exit(0)
-    os.close(w_fd)
-    return pid, r_fd
-
-md, md_log = spawn_moderamend()
-sub_pid = None
-wm_pid = None
-try:
-    # Check 3: moderamend runs as _moderamen (65059)
-    ps_uid = subprocess.check_output(["ps", "-o", "uid=", "-p", str(md.pid)], text=True).strip()
-    rec("moderamend_uid_65059", ps_uid == "65059", f"moderamend running as uid={ps_uid}")
-
-    # Check 4: unregistered UID (50019) refused via getpeereid
-    rep_unreg = as_uid_wm_connect_probe(50019)
-    rec("auth_unregistered_uid", rep_unreg.get("kind") == "denied", f"unregistered 50019={rep_unreg}")
-
-    # Check 5: non-session app UID (50012) refused via getpeereid
-    rep_nonsess = as_uid_wm_connect_probe(50012)
-    rec("auth_non_session", rep_nonsess.get("kind") == "denied", f"non-session 50012={rep_nonsess}")
-
-    # Check 6: locked seat refused for session 50001
-    with open(LOCK, "w") as f:
-        f.write("alice\n")
-    rep_locked = as_uid_wm_connect_probe(50001)
-    rec("auth_locked_seat", rep_locked.get("kind") == "denied", f"locked 50001={rep_locked}")
-    os.remove(LOCK)
-
-    # Check 7: background Person B refused for alice's session 50001
-    with open(SEAT, "w") as f:
-        f.write("bob\n")
-    rep_person_b = as_uid_wm_connect_probe(50001)
-    rec("auth_person_b", rep_person_b.get("kind") == "denied", f"person_b 50001={rep_person_b}")
-    with open(SEAT, "w") as f:
-        f.write("alice\n")
-
-    # Check 8: initial status.sock inactive
-    st = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    st.connect(ST_SOCK)
-    init_snap = recv_f(st)
-    rec("status_init_inactive", init_snap and init_snap.get("active") is False, f"init={init_snap}")
-
-    # Subscribe to real praecod as 50002 (forum-shelf)
-    sub_pid, sub_r = connect_praeco_subscriber(50002)
-    os.set_blocking(sub_r, False)
-    time.sleep(0.3)
-
-    # Check 9: Acquire lease via session 50001 -> propagates to real portcullisd/jaild, memfed, choragusd, praecod
-    wm_pid, wm_ctl, g_rep = spawn_wm_session_client(50001)
-    act_snap = recv_f(st, timeout=3.0)
-    time.sleep(0.4)
-    # Probe memfed ctl socket (root uid=0 allowed) to confirm memfed is live and serving
-    m_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    m_sock.connect(MEM_SOCK)
-    send_f(m_sock, {"op": "ping"})
-    m_pong = recv_f(m_sock, timeout=2.0)
-    m_sock.close()
-    jaild_log = open(f"{W}/logs/jaild.log").read() if os.path.exists(f"{W}/logs/jaild.log") else ""
-    mem_log = open(f"{W}/logs/memfed.log").read() if os.path.exists(f"{W}/logs/memfed.log") else ""
-    cho_log = open(f"{W}/logs/choragusd.log").read() if os.path.exists(f"{W}/logs/choragusd.log") else ""
-    rec(
-        "lease_acquire_real_daemons",
-        g_rep and g_rep.get("kind") == "granted"
-        and act_snap and act_snap.get("active") is True
-        and act_snap.get("game_jail") == ["app-org-atrium-game", 101]
-        and m_pong and m_pong.get("kind") == "pong"
-        and ("denied" not in mem_log.lower())
-        and ("denied" not in cho_log.lower()),
-        f"granted={g_rep} snap={act_snap} pong={m_pong} jaild_lines={len(jaild_log.splitlines())}",
-    )
-
-    # Check 10: Praeco SYSTEM_USER HIGH breaks through; untrusted app HIGH stays deferred
-    st_sys = praeco_post_v0(50003, 2, "Thermal Alert", "Hotspot")
-    st_app = praeco_post_v0(50012, 2, "Chat Ping", "Should defer")
-    time.sleep(0.4)
-    ev_buf = b""
-    while True:
-        try:
-            c = os.read(sub_r, 4096)
-            if not c:
-                break
-            ev_buf += c
-        except BlockingIOError:
-            break
-    ev_txt = ev_buf.decode(errors="ignore")
-    rec(
-        "praeco_tier1_breakthrough_tier3_defer",
-        st_sys == "0" and st_app == "0" and ("Thermal Alert" in ev_txt) and ("Chat Ping" not in ev_txt),
-        f"sys={st_sys} app={st_app} ev={ev_txt!r}",
-    )
-
-    # Check 11: kill -9 on moderamend -> status EOF + praeco deferred summary flushed
-    md.send_signal(signal.SIGKILL)
-    md.wait(timeout=5)
-    st_eof = recv_f(st, timeout=2.0)
-    time.sleep(0.4)
-    ev_after_kill = b""
-    while True:
-        try:
-            c = os.read(sub_r, 4096)
-            if not c:
-                break
-            ev_after_kill += c
-        except BlockingIOError:
-            break
-    ev_after_txt = ev_after_kill.decode(errors="ignore")
-    rec(
-        "moderamend_sigkill_eof_revert",
-        st_eof is None and ("deferred" in ev_after_txt.lower() or "Chat Ping" in ev_after_txt),
-        f"st_eof={st_eof} praeco_flush={ev_after_txt!r}",
-    )
-    st.close()
-    os.close(wm_ctl)
-    os.kill(wm_pid, signal.SIGKILL)
-    os.waitpid(wm_pid, 0)
-    wm_pid = None
-
-    # Check 12: Restart moderamend + acquire + SIGSTOP on moderamend -> <= 10 s TTL expiry
-    md_log.close()
-    md, md_log = spawn_moderamend()
-    st2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    st2.connect(ST_SOCK)
-    _ = recv_f(st2)
-    wm_pid, wm_ctl, _ = spawn_wm_session_client(50001)
-    _ = recv_f(st2, timeout=3.0)
-    _ = praeco_post_v0(50012, 2, "Paused Ping", "Defer until TTL")
-    md.send_signal(signal.SIGSTOP)
-    # Wait up to 9.5 s for real praecod 8 s lease TTL to expire while moderamend is stopped!
-    ttl_flushed = False
-    deadline = time.monotonic() + 10.0
-    ttl_buf = b""
-    while time.monotonic() < deadline:
-        try:
-            c = os.read(sub_r, 4096)
-            if c:
-                ttl_buf += c
-                t = ttl_buf.decode(errors="ignore")
-                if "deferred" in t.lower() or "Paused Ping" in t:
-                    ttl_flushed = True
-                    break
-        except BlockingIOError:
-            pass
-        time.sleep(0.2)
-    rec("moderamend_sigstop_ttl_expire", ttl_flushed, f"ttl_buf={ttl_buf.decode(errors='ignore')!r}")
-    md.send_signal(signal.SIGKILL)
-    md.wait(timeout=5)
-    st2.close()
-    os.close(wm_ctl)
-    os.kill(wm_pid, signal.SIGKILL)
-    os.waitpid(wm_pid, 0)
-    wm_pid = None
-
-    # Check 13: SIGSTOP on forum-wm (50001) -> <= 3 s heartbeat timeout revokes lease
-    md_log.close()
-    md, md_log = spawn_moderamend()
-    st3 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    st3.connect(ST_SOCK)
-    _ = recv_f(st3)
-    wm_pid, wm_ctl, _ = spawn_wm_session_client(50001)
-    _ = recv_f(st3, timeout=3.0)
-    os.kill(wm_pid, signal.SIGSTOP)
-    exp_snap = recv_f(st3, timeout=4.5)
-    rec("wm_sigstop_heartbeat_revoke", exp_snap and exp_snap.get("active") is False, f"exp={exp_snap}")
-    os.kill(wm_pid, signal.SIGKILL)
-    os.waitpid(wm_pid, 0)
-    wm_pid = None
-
-    # Check 14: SIGKILL on forum-wm (50001) -> immediate EOF revoke
-    wm_pid, wm_ctl, _ = spawn_wm_session_client(50001)
-    _ = recv_f(st3, timeout=3.0)
-    os.kill(wm_pid, signal.SIGKILL)
-    os.waitpid(wm_pid, 0)
-    wm_pid = None
-    os.close(wm_ctl)
-    eof_snap = recv_f(st3, timeout=2.0)
-    rec("wm_sigkill_eof_revoke", eof_snap and eof_snap.get("active") is False, f"eof_snap={eof_snap}")
-    st3.close()
-    md.send_signal(signal.SIGKILL)
-    md.wait(timeout=5)
-finally:
-    if wm_pid is not None:
-        try:
-            os.kill(wm_pid, signal.SIGKILL)
-            os.waitpid(wm_pid, 0)
-        except Exception:
-            pass
-    if sub_pid is not None:
-        try:
-            os.kill(sub_pid, signal.SIGKILL)
-            os.waitpid(sub_pid, 0)
-        except Exception:
-            pass
-    if md.poll() is None:
-        md.kill()
-        md.wait()
-    md_log.close()
-PROBE
+/usr/local/bin/gm-p1-probe "$W" >"$LOGS/probe.log" 2>&1
 if [ $? -eq 0 ]; then
     ok_step guest_probe "guest multi-daemon adversarial probe completed"
 else
@@ -689,7 +304,7 @@ else
     fail_step zero_daemon_panics "panic detected in daemon logs"
 fi
 
-kill "$JAILD_PID" "$PORT_PID" "$MEM_PID" "$CHO_PID" "$PRAE_PID" 2>/dev/null || true
+kill "$JAILD_PID" "$PORT_PID" "$MEM_PID" "$CHO_PID" "$PRAE_PID" "$LYRA_PID" 2>/dev/null || true
 wait 2>/dev/null || true
 '''
 
@@ -739,10 +354,10 @@ class SerialReader:
 def send_cmd(proc, reader, cmd, marker, timeout_s=300):
     p0 = reader.pos()
     full = f"{cmd}; printf '\\n__%s__\\n' {marker}\r".encode()
-    for i in range(0, len(full), 16):
-        proc.stdin.write(full[i:i+16])
+    for i in range(0, len(full), 8):
+        proc.stdin.write(full[i:i+8])
         proc.stdin.flush()
-        time.sleep(0.01)
+        time.sleep(0.02)
     out, _ = reader.wait_for(rb"\n__" + marker.encode() + rb"__\r?\n", timeout_s, start_pos=p0)
     return out.decode(errors="replace")
 

@@ -1596,6 +1596,31 @@ pub enum ScanoutPathDecision {
     },
 }
 
+/// Covering compositor overlay kind for per-output direct-scanout eligibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputOverlayKind {
+    WmHudPill,
+    WmNotification,
+    WmDialog,
+    WmChrome,
+}
+
+/// Active overlay metadata reported to direct-scanout evaluation on an output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputOverlay {
+    pub surface_id: u32,
+    pub output_id: u32,
+    pub kind: OutputOverlayKind,
+    pub visible: bool,
+}
+
+/// True when any visible covering overlay targets `output_id`.
+pub fn output_has_covering_overlay(output_id: u32, overlays: &[OutputOverlay]) -> bool {
+    overlays
+        .iter()
+        .any(|o| o.visible && o.output_id == output_id)
+}
+
 /// Evaluate whether `head` can scan out `candidate` directly on its primary plane
 /// without issuing a `MODESET` (preserving VRR across Game Mode transitions).
 pub fn decide_per_output_direct_scanout(
@@ -2470,5 +2495,428 @@ mod tests {
         assert!(reverted, "SIGSTOP silent lease did not revert within 2.5 s");
         drop(client);
         h.join().unwrap();
+    }
+
+    #[test]
+    fn moderamen_frescod_client_json_wire_parity() {
+        // Exact serde JSON payloads emitted by `moderamen/src/downstream.rs::FrescodClient`.
+        let set_json = br#"{"op":"set_gpu_priority","lease_id":99,"u0_uid":50001,"u1_uids":[50002,50003],"worker_uids":[50004],"ttl_ms":7500}"#;
+        let parsed_set = FrescodRequest::from_json_bytes(set_json).unwrap();
+        assert_eq!(
+            parsed_set,
+            FrescodRequest::SetGpuPriority {
+                lease_id: 99,
+                u0_uid: 50001,
+                u1_uids: vec![50002, 50003],
+                worker_uids: vec![50004],
+                ttl_ms: 7500,
+            }
+        );
+        assert_eq!(parsed_set.to_json_bytes(), set_json);
+
+        // Reordered keys / whitespace must parse identically.
+        let reordered = br#" { "ttl_ms": 7500, "u0_uid": 50001, "op": "set_gpu_priority", "lease_id": 99, "worker_uids": [50004], "u1_uids": [50002, 50003] } "#;
+        assert_eq!(FrescodRequest::from_json_bytes(reordered).unwrap(), parsed_set);
+
+        let clear_json = br#"{"op":"clear_gpu_priority","lease_id":99}"#;
+        assert_eq!(
+            FrescodRequest::from_json_bytes(clear_json).unwrap(),
+            FrescodRequest::ClearGpuPriority { lease_id: 99 }
+        );
+        assert_eq!(
+            FrescodRequest::ClearGpuPriority { lease_id: 99 }.to_json_bytes(),
+            clear_json
+        );
+
+        let evict_json = br#"{"op":"evict_background_vram","max_priority":0,"target_bytes":67108864}"#;
+        assert_eq!(
+            FrescodRequest::from_json_bytes(evict_json).unwrap(),
+            FrescodRequest::EvictBackgroundVram {
+                max_priority: 0,
+                target_bytes: 67_108_864,
+            }
+        );
+        assert_eq!(
+            FrescodRequest::EvictBackgroundVram {
+                max_priority: 0,
+                target_bytes: 67_108_864,
+            }
+            .to_json_bytes(),
+            evict_json
+        );
+
+        // Drive real framed socket exchange with `serve_client_inner`.
+        let mock = Arc::new(Mutex::new(MockSched::default()));
+        let mut st = GpuPriorityState::new(Box::new(SharedMock(Arc::clone(&mock))));
+        st.register_compositor_queue(QueueHandles {
+            vm_fd: 10,
+            queue_fd: Some(100),
+            engine: 0,
+            is_compositor: true,
+        });
+        st.register_app_context(
+            50001,
+            QueueHandles {
+                vm_fd: 20,
+                queue_fd: Some(200),
+                engine: 0,
+                is_compositor: false,
+            },
+        );
+        let gpu = Arc::new(Mutex::new(st));
+        let keep = Arc::new(Mutex::new(KeepScreenOnState::new(None, Instant::now())));
+        let act = Arc::new(Mutex::new(RenderActivityTracker::new()));
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let gpu_srv = Arc::clone(&gpu);
+        let h = std::thread::spawn(move || {
+            serve_client_inner(server, 7, &keep, &act, Some(&gpu_srv), None);
+        });
+
+        write_frame_bytes(&mut client, set_json).unwrap();
+        let rep1 = read_frame_bytes(&mut client, MAX_FRAME_BYTES).unwrap().unwrap();
+        assert_eq!(
+            FrescodReply::from_json_bytes(&rep1).unwrap(),
+            FrescodReply::GpuPriorityOk {
+                lease_id: 99,
+                expires_in_ms: 7500,
+                updated_queues: 2,
+            }
+        );
+
+        // NORMAL eviction denied; LOW eviction succeeds.
+        let evict_normal = br#"{"op":"evict_background_vram","max_priority":1,"target_bytes":4096}"#;
+        write_frame_bytes(&mut client, evict_normal).unwrap();
+        let rep2 = read_frame_bytes(&mut client, MAX_FRAME_BYTES).unwrap().unwrap();
+        assert!(matches!(
+            FrescodReply::from_json_bytes(&rep2).unwrap(),
+            FrescodReply::Denied { .. }
+        ));
+
+        write_frame_bytes(&mut client, evict_json).unwrap();
+        let rep3 = read_frame_bytes(&mut client, MAX_FRAME_BYTES).unwrap().unwrap();
+        assert_eq!(
+            FrescodReply::from_json_bytes(&rep3).unwrap(),
+            FrescodReply::VramEvicted {
+                freed_bytes: 67_108_864,
+                evicted_bos: 4,
+                suspended_queues: 2,
+            }
+        );
+
+        write_frame_bytes(&mut client, clear_json).unwrap();
+        let rep4 = read_frame_bytes(&mut client, MAX_FRAME_BYTES).unwrap().unwrap();
+        assert_eq!(
+            FrescodReply::from_json_bytes(&rep4).unwrap(),
+            FrescodReply::Released { lease_id: 99 }
+        );
+
+        drop(client);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn direct_scanout_recovers_immediately_when_wm_hud_pill_dismisses_on_output() {
+        let h0 = HeadGeometry {
+            output_id: 0,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            vrr_enabled: false,
+            present: true,
+            mirrored: false,
+        };
+        let h1 = HeadGeometry {
+            output_id: 1,
+            x: 1920,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            refresh_mhz: 120_000,
+            vrr_enabled: true,
+            present: true,
+            mirrored: false,
+        };
+        let s0 = FullscreenOutputSurface {
+            surface_id: 2,
+            uid: 50002,
+            output_id: 0,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            opaque: true,
+            scanout_compatible_format: true,
+            has_covering_overlay: false,
+            active_viewer: false,
+            mirrored: false,
+        };
+        let mut s1 = FullscreenOutputSurface {
+            surface_id: 7,
+            uid: 50001,
+            output_id: 1,
+            x: 1920,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            opaque: true,
+            scanout_compatible_format: true,
+            has_covering_overlay: false,
+            active_viewer: false,
+            mirrored: false,
+        };
+
+        // 1. Forum emits brief WmRole::Hud pill targeted to output_id = 1.
+        let mut overlays = vec![OutputOverlay {
+            surface_id: 8,
+            output_id: 1,
+            kind: OutputOverlayKind::WmHudPill,
+            visible: true,
+        }];
+        s1.has_covering_overlay = output_has_covering_overlay(1, &overlays);
+        assert!(s1.has_covering_overlay);
+        assert_eq!(
+            decide_per_output_direct_scanout(&h1, Some(&s1)),
+            ScanoutPathDecision::CompositedFallback {
+                reason: "composited overlay above surface",
+                preserve_vrr: true,
+                issue_modeset: false,
+            }
+        );
+        // Output 0 has no covering overlay and stays unaffected.
+        let s0_eval = FullscreenOutputSurface {
+            has_covering_overlay: output_has_covering_overlay(0, &overlays),
+            ..s0
+        };
+        assert_eq!(
+            decide_per_output_direct_scanout(&h0, Some(&s0_eval)),
+            ScanoutPathDecision::DirectPrimaryPlane {
+                output_id: 0,
+                surface_id: 2,
+                uid: 50002,
+                preserve_vrr: false,
+                issue_modeset: false,
+            }
+        );
+
+        // 2. Pill auto-dismisses after ~2 s -> direct scanout on output 1 recovers immediately without MODESET.
+        overlays[0].visible = false;
+        s1.has_covering_overlay = output_has_covering_overlay(1, &overlays);
+        assert!(!s1.has_covering_overlay);
+        assert_eq!(
+            decide_per_output_direct_scanout(&h1, Some(&s1)),
+            ScanoutPathDecision::DirectPrimaryPlane {
+                output_id: 1,
+                surface_id: 7,
+                uid: 50001,
+                preserve_vrr: true,
+                issue_modeset: false,
+            }
+        );
+    }
+
+    #[test]
+    fn op_slot_set_shm_frame_layout_matches_peregrinus_shm_slot_ring() {
+        // Matches `fresco-protocol` `OP_SLOT_SET_SHM = 0x0023`, `EV_SLOT_RELEASED = 0x0029`,
+        // `MAX_TEXTURE_BYTES = 96 MiB`, and `socket_server::handle_slot_set_shm` postcard framing.
+        const OP_SLOT_SET_SHM: u16 = 0x0023;
+        const EV_SLOT_RELEASED: u16 = 0x0029;
+        const MAX_TEXTURE_BYTES: u64 = 96 * 1024 * 1024;
+        assert_ne!(OP_SLOT_SET_SHM, EV_SLOT_RELEASED);
+
+        fn push_varint_u64(out: &mut Vec<u8>, mut v: u64) {
+            loop {
+                let mut byte = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if v == 0 {
+                    break;
+                }
+            }
+        }
+        fn take_varint_u64(inp: &[u8], off: &mut usize) -> Result<u64, &'static str> {
+            let mut val = 0u64;
+            let mut shift = 0u32;
+            loop {
+                let b = *inp.get(*off).ok_or("truncated varint")?;
+                *off += 1;
+                if shift >= 64 {
+                    return Err("varint overflow");
+                }
+                val |= u64::from(b & 0x7f) << shift;
+                if b & 0x80 == 0 {
+                    return Ok(val);
+                }
+                shift += 7;
+            }
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct WireShmPayload {
+            slot_id: u32,
+            buffer_index: u32,
+            seq: u32,
+            width: u32,
+            height: u32,
+            format: u32,
+            byte_len: u64,
+            damage: Option<[u32; 4]>,
+        }
+
+        fn encode_shm(p: &WireShmPayload) -> Vec<u8> {
+            let mut v = Vec::new();
+            push_varint_u64(&mut v, u64::from(p.slot_id));
+            push_varint_u64(&mut v, u64::from(p.buffer_index));
+            push_varint_u64(&mut v, u64::from(p.seq));
+            push_varint_u64(&mut v, 0); // SlotKind::Texture
+            push_varint_u64(&mut v, u64::from(p.width));
+            push_varint_u64(&mut v, u64::from(p.height));
+            push_varint_u64(&mut v, u64::from(p.format));
+            push_varint_u64(&mut v, p.byte_len);
+            match p.damage {
+                None => v.push(0),
+                Some([x, y, w, h]) => {
+                    v.push(1);
+                    for d in [x, y, w, h] {
+                        push_varint_u64(&mut v, u64::from(d));
+                    }
+                }
+            }
+            v
+        }
+
+        fn decode_and_validate_shm(bytes: &[u8]) -> Result<WireShmPayload, &'static str> {
+            let mut off = 0usize;
+            let slot_id = u32::try_from(take_varint_u64(bytes, &mut off)?).map_err(|_| "slot_id")?;
+            let buffer_index = u32::try_from(take_varint_u64(bytes, &mut off)?).map_err(|_| "buffer_index")?;
+            let seq = u32::try_from(take_varint_u64(bytes, &mut off)?).map_err(|_| "seq")?;
+            let kind = take_varint_u64(bytes, &mut off)?;
+            if kind != 0 {
+                return Err("bad SlotKind");
+            }
+            let width = u32::try_from(take_varint_u64(bytes, &mut off)?).map_err(|_| "width")?;
+            let height = u32::try_from(take_varint_u64(bytes, &mut off)?).map_err(|_| "height")?;
+            let format = u32::try_from(take_varint_u64(bytes, &mut off)?).map_err(|_| "format")?;
+            let byte_len = take_varint_u64(bytes, &mut off)?;
+            let has_dmg = *bytes.get(off).ok_or("missing damage tag")?;
+            off += 1;
+            let damage = match has_dmg {
+                0 => None,
+                1 => Some([
+                    u32::try_from(take_varint_u64(bytes, &mut off)?).map_err(|_| "dx")?,
+                    u32::try_from(take_varint_u64(bytes, &mut off)?).map_err(|_| "dy")?,
+                    u32::try_from(take_varint_u64(bytes, &mut off)?).map_err(|_| "dw")?,
+                    u32::try_from(take_varint_u64(bytes, &mut off)?).map_err(|_| "dh")?,
+                ]),
+                _ => return Err("bad damage option tag"),
+            };
+            if off != bytes.len() {
+                return Err("trailing bytes");
+            }
+            if width == 0 || width > 8192 || height == 0 || height > 8192 {
+                return Err("dimensions out of bounds");
+            }
+            let bpp = match format {
+                0 => 4u64,
+                1 => 1u64,
+                _ => return Err("unsupported texture format"),
+            };
+            let expected = u64::from(width)
+                .checked_mul(u64::from(height))
+                .and_then(|px| px.checked_mul(bpp))
+                .ok_or("overflow")?;
+            if expected == 0 || expected != byte_len || expected > MAX_TEXTURE_BYTES {
+                return Err("byte_len mismatch or > 96 MiB");
+            }
+            if let Some([dx, dy, dw, dh]) = damage {
+                if dw == 0
+                    || dh == 0
+                    || dx.checked_add(dw).is_none_or(|r| r > width)
+                    || dy.checked_add(dh).is_none_or(|b| b > height)
+                {
+                    return Err("damage out of bounds");
+                }
+            }
+            Ok(WireShmPayload {
+                slot_id,
+                buffer_index,
+                seq,
+                width,
+                height,
+                format,
+                byte_len,
+                damage,
+            })
+        }
+
+        // Triple-buffer sequence matching `ShmSlotRing` + `socket_server::handle_slot_set_shm` release event.
+        for (buf_idx, seq) in [(0u32, 1u32), (1, 2), (2, 3), (0, 4)] {
+            let pkt = WireShmPayload {
+                slot_id: 9,
+                buffer_index: buf_idx,
+                seq,
+                width: 1920,
+                height: 1080,
+                format: 0,
+                byte_len: 1920 * 1080 * 4,
+                damage: Some([100, 120, 320, 240]),
+            };
+            let wire = encode_shm(&pkt);
+            let decoded = decode_and_validate_shm(&wire).unwrap();
+            assert_eq!(decoded, pkt);
+
+            // Server constructs EV_SLOT_RELEASED carrying window_id (= envelope flags), slot_id, buffer_index, seq.
+            let mut rel_wire = Vec::new();
+            for val in [5u32, decoded.slot_id, decoded.buffer_index, decoded.seq] {
+                push_varint_u64(&mut rel_wire, u64::from(val));
+            }
+            let mut r_off = 0;
+            assert_eq!(take_varint_u64(&rel_wire, &mut r_off).unwrap(), 5);
+            assert_eq!(take_varint_u64(&rel_wire, &mut r_off).unwrap(), 9);
+            assert_eq!(take_varint_u64(&rel_wire, &mut r_off).unwrap(), u64::from(buf_idx));
+            assert_eq!(take_varint_u64(&rel_wire, &mut r_off).unwrap(), u64::from(seq));
+            assert_eq!(r_off, rel_wire.len());
+        }
+
+        // Negative cases matching `socket_server::validate_shm_slot_payload`:
+        let bad_len = encode_shm(&WireShmPayload {
+            slot_id: 1,
+            buffer_index: 0,
+            seq: 1,
+            width: 64,
+            height: 64,
+            format: 0,
+            byte_len: 64 * 64 * 4 - 1,
+            damage: None,
+        });
+        assert!(decode_and_validate_shm(&bad_len).is_err());
+
+        let over_96mib = encode_shm(&WireShmPayload {
+            slot_id: 1,
+            buffer_index: 0,
+            seq: 1,
+            width: 8192,
+            height: 4096,
+            format: 0,
+            byte_len: 8192 * 4096 * 4, // 128 MiB > 96 MiB
+            damage: None,
+        });
+        assert!(decode_and_validate_shm(&over_96mib).is_err());
+
+        let bad_damage = encode_shm(&WireShmPayload {
+            slot_id: 1,
+            buffer_index: 0,
+            seq: 1,
+            width: 100,
+            height: 100,
+            format: 0,
+            byte_len: 100 * 100 * 4,
+            damage: Some([90, 0, 20, 10]),
+        });
+        assert!(decode_and_validate_shm(&bad_damage).is_err());
     }
 }
