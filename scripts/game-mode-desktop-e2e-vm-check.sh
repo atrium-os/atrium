@@ -67,7 +67,7 @@ EVIDENCE_DIR="${EVIDENCE_DIR:-$ROOT/scratch/game-mode-desktop-e2e-gate}"
 CLEANUP_PY="$ROOT/scripts/disposable-vm-cleanup.py"
 TARGET="aarch64-unknown-freebsd"
 
-gate_begin game-mode-desktop-e2e-vm-check 13
+gate_begin game-mode-desktop-e2e-vm-check 15
 
 FRESCOD_BIN="$ROOT/frescod/target/$TARGET/release/frescod"
 FORUM_WM_BIN="$ROOT/forum-wm/target/$TARGET/release/forum-wm"
@@ -721,6 +721,50 @@ wait_sock() {
     [ -S "$sp" ]
 }
 
+write_forum_toml() {
+    tmp="/var/db/atrium/alice/forum.toml.tmp"
+    cat > "$tmp"
+    chown alice:alice "$tmp"
+    chmod 0644 "$tmp"
+    mv -f "$tmp" /var/db/atrium/alice/forum.toml
+}
+
+count_log_matches() {
+    c="$(grep -F -c "$1" "$2" 2>/dev/null || true)"
+    printf '%s\n' "${c:-0}"
+}
+
+wait_log_matches_gt() {
+    pat="$1"
+    prev_cnt="$2"
+    logf="$3"
+    max_iters="${4:-30}"
+    j=0
+    while [ $j -lt "$max_iters" ]; do
+        cur_cnt="$(count_log_matches "$pat" "$logf")"
+        if [ "$cur_cnt" -gt "$prev_cnt" ]; then
+            return 0
+        fi
+        sleep 0.05
+        j=$((j + 1))
+    done
+    return 1
+}
+
+wait_single_surface_focus() {
+    j=0
+    while [ $j -lt 80 ]; do
+        SURF_NOW="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl surfaces 2>/dev/null || true)"
+        SURF_CNT="$(printf '%s\n' "$SURF_NOW" | sed '/^$/d' | wc -l | tr -d ' ')"
+        if [ "$SURF_CNT" = "1" ] && printf '%s\n' "$SURF_NOW" | grep -q '^\* *1 '; then
+            return 0
+        fi
+        sleep 0.1
+        j=$((j + 1))
+    done
+    return 1
+}
+
 start_moderamend() {
     logf="$1"
     rm -f "$WM_SOCK" "$ST_SOCK" "$LOGS/moderamend.pid"
@@ -1012,6 +1056,206 @@ if [ "$BAR_RC" -eq 0 ] && [ -f "$LOGS/bar.passed" ]; then
     ok_step forum_bar_game_controller_chip_live "real forum-bar::game_mode tracked GAME_CONTROLLER chip across Super+G toggle: $(cat "$LOGS/bar.passed")"
 else
     fail_step forum_bar_game_controller_chip_live "bar_rc=$BAR_RC log=$(cat "$LOGS/bar-chip.log" 2>/dev/null)"
+fi
+
+# Step 5d: Auto-trigger via Super+F true fullscreen + immediate unzoom revoke
+log_step "testing forum.toml auto-detect, Super+F fullscreen auto-trigger, and Super+F unzoom revoke"
+wait_single_surface_focus || true
+RELOAD_BASE="$(count_log_matches 'forum-wm: reloaded config' "$LOGS/forum-wm-1.log")"
+write_forum_toml <<'EOF'
+game_mode_hud = false
+game_mode_auto_detect = true
+game_mode_consented_hints = ["org.atrium.gm-u0"]
+EOF
+AUTO_RELOAD_OK=0
+if wait_log_matches_gt 'forum-wm: reloaded config' "$RELOAD_BASE" "$LOGS/forum-wm-1.log" 30; then
+    AUTO_RELOAD_OK=1
+fi
+
+sleep 0.6
+AUTO_STACK_CTL="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+/usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-auto-stack.log" 2>&1 || true
+AUTO_STACK_OK=0
+if [ "$AUTO_STACK_CTL" = "game-mode inactive" ] \
+   && grep -q '"reachable":true' "$LOGS/stutter-auto-stack.log" \
+   && grep -q '"active":false' "$LOGS/stutter-auto-stack.log"; then
+    AUTO_STACK_OK=1
+fi
+
+wait_single_surface_focus || true
+ZOOM_ON_BASE="$(count_log_matches 'forum-wm: zoom ON (fullscreen)' "$LOGS/forum-wm-1.log")"
+/usr/local/bin/gm-desktop-probe --inject-keys "$FRE_INJ_SOCK" "KEY 0x09 1 0x08" "KEY 0x09 0 0x08" >"$LOGS/inject-sf-on.log" 2>&1 || true
+
+AUTO_ZOOM_ON_OK=0
+if wait_log_matches_gt 'forum-wm: zoom ON (fullscreen)' "$ZOOM_ON_BASE" "$LOGS/forum-wm-1.log" 40; then
+    AUTO_ZOOM_ON_OK=1
+fi
+
+AUTO_ON_OK=0
+AUTO_ON_CTL=""
+i=0
+while [ $i -lt 60 ]; do
+    AUTO_ON_CTL="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+    /usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-sf-on.log" 2>&1 || true
+    if printf '%s' "$AUTO_ON_CTL" | grep -q '^game-mode active (auto) ' \
+       && grep -q '"reachable":true' "$LOGS/stutter-sf-on.log" \
+       && grep -q '"active":true' "$LOGS/stutter-sf-on.log"; then
+        AUTO_ON_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+wait_single_surface_focus || true
+AUTO_STILL_ON=0
+AUTO_MID_CTL="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+if printf '%s' "$AUTO_MID_CTL" | grep -q '^game-mode active (auto) '; then
+    AUTO_STILL_ON=1
+fi
+
+ZOOM_OFF_BASE="$(count_log_matches 'forum-wm: zoom OFF' "$LOGS/forum-wm-1.log")"
+/usr/local/bin/gm-desktop-probe --inject-keys "$FRE_INJ_SOCK" "KEY 0x09 1 0x08" "KEY 0x09 0 0x08" >"$LOGS/inject-sf-off.log" 2>&1 || true
+
+AUTO_ZOOM_OFF_OK=0
+if wait_log_matches_gt 'forum-wm: zoom OFF' "$ZOOM_OFF_BASE" "$LOGS/forum-wm-1.log" 40; then
+    AUTO_ZOOM_OFF_OK=1
+fi
+
+AUTO_OFF_OK=0
+AUTO_OFF_CTL=""
+i=0
+while [ $i -lt 40 ]; do
+    AUTO_OFF_CTL="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+    /usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-sf-off.log" 2>&1 || true
+    if [ "$AUTO_OFF_CTL" = "game-mode inactive" ] \
+       && grep -q '"reachable":true' "$LOGS/stutter-sf-off.log" \
+       && grep -q '"active":false' "$LOGS/stutter-sf-off.log"; then
+        AUTO_OFF_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+if [ "$AUTO_RELOAD_OK" -eq 1 ] && [ "$AUTO_STACK_OK" -eq 1 ] \
+   && [ "$AUTO_ZOOM_ON_OK" -eq 1 ] && [ "$AUTO_ON_OK" -eq 1 ] \
+   && [ "$AUTO_STILL_ON" -eq 1 ] && [ "$AUTO_ZOOM_OFF_OK" -eq 1 ] \
+   && [ "$AUTO_OFF_OK" -eq 1 ]; then
+    ok_step auto_trigger_super_f_fullscreen_and_unzoom_revoke "stacked='$AUTO_STACK_CTL' -> Super+F='$AUTO_ON_CTL' (stutter active=true) -> unzoom='$AUTO_OFF_CTL' (active=false)"
+else
+    fail_step auto_trigger_super_f_fullscreen_and_unzoom_revoke "reload=$AUTO_RELOAD_OK stack=$AUTO_STACK_OK('$AUTO_STACK_CTL') z_on=$AUTO_ZOOM_ON_OK on=$AUTO_ON_OK('$AUTO_ON_CTL') mid=$AUTO_STILL_ON('$AUTO_MID_CTL') z_off=$AUTO_ZOOM_OFF_OK off=$AUTO_OFF_OK('$AUTO_OFF_CTL')"
+fi
+
+# Step 5e: Hot-reload forum.toml [game_mode_apps] "never" and "always" policies
+log_step "testing forum.toml hot-reload [game_mode_apps] never and always policies"
+wait_single_surface_focus || true
+
+RELOAD_NEVER_BASE="$(count_log_matches 'forum-wm: reloaded config' "$LOGS/forum-wm-1.log")"
+write_forum_toml <<'EOF'
+# policy never
+game_mode_hud = false
+game_mode_auto_detect = true
+game_mode_consented_hints = ["org.atrium.gm-u0"]
+
+[game_mode_apps]
+"org.atrium.gm-u0" = "never"
+EOF
+NEVER_RELOAD_OK=0
+if wait_log_matches_gt 'forum-wm: reloaded config' "$RELOAD_NEVER_BASE" "$LOGS/forum-wm-1.log" 30; then
+    NEVER_RELOAD_OK=1
+fi
+
+wait_single_surface_focus || true
+NEVER_ZOOM_ON_BASE="$(count_log_matches 'forum-wm: zoom ON (fullscreen)' "$LOGS/forum-wm-1.log")"
+/usr/local/bin/gm-desktop-probe --inject-keys "$FRE_INJ_SOCK" "KEY 0x09 1 0x08" "KEY 0x09 0 0x08" >"$LOGS/inject-never-sf-on.log" 2>&1 || true
+NEVER_ZOOM_ON_OK=0
+if wait_log_matches_gt 'forum-wm: zoom ON (fullscreen)' "$NEVER_ZOOM_ON_BASE" "$LOGS/forum-wm-1.log" 40; then
+    NEVER_ZOOM_ON_OK=1
+fi
+
+sleep 0.7
+NEVER_CTL="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+/usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-never.log" 2>&1 || true
+NEVER_BLOCKED_OK=0
+if [ "$NEVER_CTL" = "game-mode inactive" ] \
+   && grep -q '"reachable":true' "$LOGS/stutter-never.log" \
+   && grep -q '"active":false' "$LOGS/stutter-never.log"; then
+    NEVER_BLOCKED_OK=1
+fi
+
+NEVER_ZOOM_OFF_BASE="$(count_log_matches 'forum-wm: zoom OFF' "$LOGS/forum-wm-1.log")"
+/usr/local/bin/gm-desktop-probe --inject-keys "$FRE_INJ_SOCK" "KEY 0x09 1 0x08" "KEY 0x09 0 0x08" >"$LOGS/inject-never-sf-off.log" 2>&1 || true
+NEVER_ZOOM_OFF_OK=0
+if wait_log_matches_gt 'forum-wm: zoom OFF' "$NEVER_ZOOM_OFF_BASE" "$LOGS/forum-wm-1.log" 40; then
+    NEVER_ZOOM_OFF_OK=1
+fi
+wait_single_surface_focus || true
+
+RELOAD_ALWAYS_BASE="$(count_log_matches 'forum-wm: reloaded config' "$LOGS/forum-wm-1.log")"
+write_forum_toml <<'EOF'
+# policy always (distinct size)
+game_mode_hud = false
+game_mode_auto_detect = true
+game_mode_consented_hints = ["org.atrium.gm-u0"]
+
+[game_mode_apps]
+"org.atrium.gm-u0" = "always"
+EOF
+ALWAYS_RELOAD_OK=0
+if wait_log_matches_gt 'forum-wm: reloaded config' "$RELOAD_ALWAYS_BASE" "$LOGS/forum-wm-1.log" 30; then
+    ALWAYS_RELOAD_OK=1
+fi
+
+ALWAYS_ON_OK=0
+ALWAYS_ON_CTL=""
+i=0
+while [ $i -lt 40 ]; do
+    ALWAYS_ON_CTL="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+    /usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-always-on.log" 2>&1 || true
+    if printf '%s' "$ALWAYS_ON_CTL" | grep -q '^game-mode active (auto) ' \
+       && grep -q '"reachable":true' "$LOGS/stutter-always-on.log" \
+       && grep -q '"active":true' "$LOGS/stutter-always-on.log"; then
+        ALWAYS_ON_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+wait_single_surface_focus || true
+/usr/local/bin/gm-desktop-probe --inject-keys "$FRE_INJ_SOCK" "KEY 0x0a 1 0x08" "KEY 0x0a 0 0x08" >"$LOGS/inject-always-sg-off.log" 2>&1 || true
+
+ALWAYS_SUPPRESS_OK=0
+ALWAYS_SUPPRESS_CTL=""
+i=0
+while [ $i -lt 40 ]; do
+    ALWAYS_SUPPRESS_CTL="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+    /usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-always-off.log" 2>&1 || true
+    if [ "$ALWAYS_SUPPRESS_CTL" = "game-mode inactive" ] \
+       && grep -q '"reachable":true' "$LOGS/stutter-always-off.log" \
+       && grep -q '"active":false' "$LOGS/stutter-always-off.log"; then
+        ALWAYS_SUPPRESS_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+wait_single_surface_focus || true
+RELOAD_RESTORE_BASE="$(count_log_matches 'forum-wm: reloaded config' "$LOGS/forum-wm-1.log")"
+write_forum_toml <<'EOF'
+game_mode_hud = true
+EOF
+wait_log_matches_gt 'forum-wm: reloaded config' "$RELOAD_RESTORE_BASE" "$LOGS/forum-wm-1.log" 30 || true
+
+if [ "$NEVER_RELOAD_OK" -eq 1 ] && [ "$NEVER_ZOOM_ON_OK" -eq 1 ] \
+   && [ "$NEVER_BLOCKED_OK" -eq 1 ] && [ "$NEVER_ZOOM_OFF_OK" -eq 1 ] \
+   && [ "$ALWAYS_RELOAD_OK" -eq 1 ] && [ "$ALWAYS_ON_OK" -eq 1 ] \
+   && [ "$ALWAYS_SUPPRESS_OK" -eq 1 ]; then
+    ok_step forum_toml_hot_reload_never_and_always_policies "never blocked Super+F fullscreen ('$NEVER_CTL'); always activated stacked ('$ALWAYS_ON_CTL'); Super+G suppressed ('$ALWAYS_SUPPRESS_CTL')"
+else
+    fail_step forum_toml_hot_reload_never_and_always_policies "never_reload=$NEVER_RELOAD_OK nz_on=$NEVER_ZOOM_ON_OK never_blocked=$NEVER_BLOCKED_OK('$NEVER_CTL') nz_off=$NEVER_ZOOM_OFF_OK always_reload=$ALWAYS_RELOAD_OK always_on=$ALWAYS_ON_OK('$ALWAYS_ON_CTL') suppress=$ALWAYS_SUPPRESS_OK('$ALWAYS_SUPPRESS_CTL')"
 fi
 
 # Step 6: Re-enable via `forum-ctl game-mode on`, `kill -9` real forum-wm ->

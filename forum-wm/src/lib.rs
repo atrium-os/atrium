@@ -2697,16 +2697,16 @@ pub mod daemon {
         fn apply_hud_output_after_game_mode(
             &mut self,
             conn: &mut impl FrescoConn,
-            surfaces: &[WmSurfaceInfo],
             now: std::time::Instant,
         ) -> io::Result<()> {
             let pill = self.game_mode.hud_pill(now);
             if self.sync_hud_outputs(conn, pill, true)? {
-                if surfaces
+                let fresh = conn.enumerate()?;
+                if fresh
                     .iter()
                     .any(|s| matches!(s.role, WmRole::Hud | WmRole::Notification))
                 {
-                    self.declare(conn, surfaces)?;
+                    self.declare(conn, &fresh)?;
                 }
             }
             Ok(())
@@ -2736,7 +2736,7 @@ pub mod daemon {
             let surfaces = conn.enumerate()?;
             let ctx = self.build_focus_context(conn, &surfaces, seat_unlocked);
             let status = self.game_mode.tick(&ctx, now);
-            self.apply_hud_output_after_game_mode(conn, &surfaces, now)?;
+            self.apply_hud_output_after_game_mode(conn, now)?;
             Ok(status)
         }
 
@@ -2750,7 +2750,7 @@ pub mod daemon {
             let surfaces = conn.enumerate()?;
             let ctx = self.build_focus_context(conn, &surfaces, seat_unlocked);
             let status = self.game_mode.toggle_manual(&ctx, now);
-            self.apply_hud_output_after_game_mode(conn, &surfaces, now)?;
+            self.apply_hud_output_after_game_mode(conn, now)?;
             Ok(status)
         }
 
@@ -2765,7 +2765,7 @@ pub mod daemon {
             let surfaces = conn.enumerate()?;
             let ctx = self.build_focus_context(conn, &surfaces, seat_unlocked);
             let status = self.game_mode.set_manual(on, &ctx, now);
-            self.apply_hud_output_after_game_mode(conn, &surfaces, now)?;
+            self.apply_hud_output_after_game_mode(conn, now)?;
             Ok(status)
         }
 
@@ -3404,10 +3404,18 @@ mod tests {
         activities: Vec<fresco_protocol::WmWindowActivity>,
         hud_pills: Vec<crate::game_mode::HudPillState>,
         perf_huds: Vec<crate::game_mode::PerfHudState>,
+        spawn_hud_on_sync: Option<WmSurfaceInfo>,
     }
     impl FrescoConn for MockConn {
         fn sync_hud_pill(&mut self, pill: &crate::game_mode::HudPillState) -> io::Result<()> {
             self.hud_pills.push(*pill);
+            if pill.visible {
+                if let Some(hud_surf) = self.spawn_hud_on_sync.take() {
+                    if !self.surfaces.iter().any(|s| s.surface_id == hud_surf.surface_id) {
+                        self.surfaces.push(hud_surf);
+                    }
+                }
+            }
             Ok(())
         }
         fn sync_perf_hud(&mut self, hud: &crate::game_mode::PerfHudState) -> io::Result<()> {
@@ -4886,6 +4894,83 @@ mod pip_tests {
         assert!(!wm.toggle_game_mode(&mut conn, t_past_pill + Duration::from_millis(150)).unwrap().active);
         assert!(!wm.perf_hud.visible);
         assert!(!conn.perf_huds.last().unwrap().visible);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_activation_declares_newly_created_hud_surface_after_sync() {
+        use std::time::Instant;
+
+        struct GrantSink;
+        impl crate::game_mode::ModeramenSink for GrantSink {
+            fn send(&mut self, frame: &crate::game_mode::WmFrame) -> io::Result<Option<crate::game_mode::WmReply>> {
+                Ok(Some(match frame {
+                    crate::game_mode::WmFrame::Acquire(r) => crate::game_mode::WmReply::Granted {
+                        lease_id: r.lease_id,
+                        owner: "alice".into(),
+                        jail_name: "app-game".into(),
+                        jail_gen: 1,
+                    },
+                    crate::game_mode::WmFrame::Heartbeat { lease_id }
+                    | crate::game_mode::WmFrame::FocusRegained { lease_id } => {
+                        crate::game_mode::WmReply::HeartbeatOk { lease_id: *lease_id }
+                    }
+                    crate::game_mode::WmFrame::FocusLost { lease_id } => {
+                        crate::game_mode::WmReply::FocusDebounce { lease_id: *lease_id }
+                    }
+                    crate::game_mode::WmFrame::Revoke { lease_id } => {
+                        crate::game_mode::WmReply::Revoked { lease_id: *lease_id }
+                    }
+                }))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("forum-wm-first-hud-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seat_file = dir.join("active-session");
+        let seat_s = seat_file.to_string_lossy().to_string();
+        portcullis_peer::seat::set_active_at(&seat_s, "alice").unwrap();
+
+        let mut conn = MockConn {
+            surfaces: vec![WmSurfaceInfo {
+                owner_uid: 50010,
+                owner_app: "org.atrium.game".into(),
+                ..surf(1, WmRole::Document)
+            }],
+            spawn_hud_on_sync: Some(WmSurfaceInfo {
+                min_size: (280, 36),
+                ..surf(77, WmRole::Hud)
+            }),
+            ..Default::default()
+        };
+
+        let mut wm = Wm::new_with_moderamen(
+            Screen { rect: WmRect { x: 0, y: 0, w: 1920, h: 1080 }, bar_h: 38, dock_h: 0, scale_milli: 1000 },
+            Box::new(GrantSink),
+        );
+        wm.seat_path = Some(seat_s);
+        let m0 = mon(0, 10, 0, 1920, 1080);
+        wm.set_outputs(&mut conn, vec![m0]).unwrap();
+        wm.reconcile(&mut conn).unwrap();
+        // Reset declared layout prior to Game Mode activation; no WmRole::Hud exists yet.
+        conn.declared = None;
+        assert!(!conn.surfaces.iter().any(|s| s.role == WmRole::Hud));
+
+        let t0 = Instant::now();
+        let st = wm.set_game_mode(&mut conn, true, t0).unwrap();
+        assert!(st.active && st.manual);
+
+        let declared = conn
+            .declared
+            .as_ref()
+            .expect("first activation must call declare_layout with newly spawned WmRole::Hud");
+        assert_eq!(declared.focus, 1, "new HUD pill must not steal focus");
+        assert!(
+            slot(declared, 77).is_some(),
+            "newly spawned WmRole::Hud surface 77 must be placed on first activation"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
