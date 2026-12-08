@@ -2651,6 +2651,9 @@ pub struct RtSbtConfig {
     pub callable_offset: u32,
     /// Byte stride between callable records in `sbt_buffer`.
     pub callable_stride: u32,
+    /// Byte size of the leading opaque shader group handle inside each SBT
+    /// record (`0` in synthetic unit tests; `32` for Vulkan SBT buffers).
+    pub handle_size: u32,
 }
 
 /// Complete ray-tracing pipeline inputs for [`compile_rt_uber_kernel`].
@@ -2682,6 +2685,11 @@ struct RtEnv {
     ignore_flag: Option<u32>,
     term_flag: Option<u32>,
     report_flag: Option<u32>,
+    is_candidate: bool,
+    override_ray_tmax: Option<ValueId>,
+    override_hit_kind: Option<ValueId>,
+    hit_group_any_hit: Option<usize>,
+    payload_priv: Option<u32>,
 }
 
 struct LinkState<'p, 'r> {
@@ -2967,13 +2975,40 @@ impl<'p, 'r> LinkState<'p, 'r> {
                             }
                             continue;
                         }
-                        Op::ReportIntersection { hit_t, hit_kind: _ } => {
+                        Op::ReportIntersection { hit_t, hit_kind } => {
                             let e = env.ok_or_else(|| {
                                 Error::Internal("ReportIntersection outside Intersection shader".into())
                             })?;
                             let rq = e.rq.ok_or_else(|| {
                                 Error::Internal("ReportIntersection outside Intersection shader".into())
                             })?;
+                            let (
+                                e_ray_flags,
+                                e_sbt_offset,
+                                e_sbt_stride,
+                                e_origin,
+                                e_t_min,
+                                e_direction,
+                                e_t_max,
+                                e_ha,
+                                e_sro,
+                                e_rep,
+                                e_ah,
+                                e_pp,
+                            ) = (
+                                e.ray_flags,
+                                e.sbt_offset,
+                                e.sbt_stride,
+                                e.origin,
+                                e.t_min,
+                                e.direction,
+                                e.t_max,
+                                e.hit_attr_private,
+                                e.sbt_record_offset,
+                                e.report_flag,
+                                e.hit_group_any_hit,
+                                e.payload_priv,
+                            );
                             let ht = map_val(val_map, *hit_t);
                             let c_true = self.emit(out, Ty::BOOL, Op::Const(1));
                             let comm_type = self.emit(
@@ -2988,20 +3023,105 @@ impl<'p, 'r> LinkState<'p, 'r> {
                             );
                             let z_i = self.emit(out, Ty::I32, Op::Const(0));
                             let no_commit = self.emit(out, Ty::BOOL, Op::Cmp(CmpOp::IEq, comm_type, z_i));
-                            let eff_tmax = self.emit(out, Ty::F32, Op::Select(no_commit, e.t_max, comm_t));
-                            let ge_min = self.emit(out, Ty::BOOL, Op::Cmp(CmpOp::FOLe, e.t_min, ht));
+                            let eff_tmax = self.emit(out, Ty::F32, Op::Select(no_commit, e_t_max, comm_t));
+                            let ge_min = self.emit(out, Ty::BOOL, Op::Cmp(CmpOp::FOLe, e_t_min, ht));
                             let le_max = self.emit(out, Ty::BOOL, Op::Cmp(CmpOp::FOLe, ht, eff_tmax));
                             let accepted = self.emit(out, Ty::BOOL, Op::Bin(BinOp::And, ge_min, le_max));
                             let mut rep_then = vec![];
-                            self.emit_void(&mut rep_then, Op::RayQueryGenerateIntersection { rq, rq_index: None, hit_t: ht });
-                            if let Some(rf_p) = e.report_flag {
-                                let rz = self.emit(&mut rep_then, Ty::I32, Op::Const(0));
-                                let rone = self.emit(&mut rep_then, Ty::I32, Op::Const(1));
-                                self.emit_void(&mut rep_then, Op::Store(Space::Private(rf_p), rz, rone));
-                            }
-                            out.push(Node::If { cond: accepted, then: rep_then, els: vec![], results: vec![] });
-                            if let Some(res) = inst.result {
-                                val_map.insert(res, accepted);
+                            if let (Some(ah_idx), Some(payload_priv)) = (e_ah, e_pp) {
+                                let ig = self.alloc_private(4);
+                                let tm = self.alloc_private(4);
+                                self.emit_void(&mut rep_then, Op::Store(Space::Private(ig), z_i, z_i));
+                                self.emit_void(&mut rep_then, Op::Store(Space::Private(tm), z_i, z_i));
+                                let cand_op = self.emit(
+                                    &mut rep_then,
+                                    Ty::BOOL,
+                                    Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::CandidateAabbOpaque, committed: None },
+                                );
+                                let f1 = self.emit(&mut rep_then, Ty::I32, Op::Const(1));
+                                let f2 = self.emit(&mut rep_then, Ty::I32, Op::Const(2));
+                                let rf1 = self.emit(&mut rep_then, Ty::I32, Op::Bin(BinOp::And, e_ray_flags, f1));
+                                let force_op = self.emit(&mut rep_then, Ty::BOOL, Op::Cmp(CmpOp::INe, rf1, z_i));
+                                let rf2 = self.emit(&mut rep_then, Ty::I32, Op::Bin(BinOp::And, e_ray_flags, f2));
+                                let no_op = self.emit(&mut rep_then, Ty::BOOL, Op::Cmp(CmpOp::INe, rf2, z_i));
+                                let not_no_op = self.emit(&mut rep_then, Ty::BOOL, Op::Un(UnOp::Not, no_op));
+                                let cand_no_override = self.emit(&mut rep_then, Ty::BOOL, Op::Bin(BinOp::And, cand_op, not_no_op));
+                                let eff_op = self.emit(&mut rep_then, Ty::BOOL, Op::Bin(BinOp::Or, force_op, cand_no_override));
+                                let run_ah = self.emit(&mut rep_then, Ty::BOOL, Op::Un(UnOp::Not, eff_op));
+
+                                let mut ah_then = vec![];
+                                let ah = self.pipeline.hit_groups[ah_idx]
+                                    .any_hit
+                                    .ok_or_else(|| Error::Internal("hit group AnyHit missing during ReportIntersection".into()))?;
+                                let hk = map_val(val_map, *hit_kind);
+                                let ah_env = RtEnv {
+                                    ray_flags: e_ray_flags,
+                                    sbt_offset: e_sbt_offset,
+                                    sbt_stride: e_sbt_stride,
+                                    origin: e_origin,
+                                    t_min: e_t_min,
+                                    direction: e_direction,
+                                    t_max: e_t_max,
+                                    rq: Some(rq),
+                                    hit_attr_private: e_ha,
+                                    sbt_record_offset: e_sro,
+                                    ignore_flag: Some(ig),
+                                    term_flag: Some(tm),
+                                    report_flag: None,
+                                    is_candidate: true,
+                                    override_ray_tmax: Some(ht),
+                                    override_hit_kind: Some(hk),
+                                    hit_group_any_hit: None,
+                                    payload_priv: None,
+                                };
+                                let ah_privs: HashMap<u32, u32> = (0..ah.privates.len() as u32)
+                                    .map(|p| (p, self.alloc_private(ah.privates[p as usize])))
+                                    .collect();
+                                let (pmap, cmap) = self.build_stage_rt_maps(ah, Some(payload_priv), None)?;
+                                self.depth += 1;
+                                let ah_res = self.link_function(ah, &mut ah_then, Some(&ah_env), &ah_privs, &pmap, &cmap);
+                                self.depth -= 1;
+                                ah_res?;
+                                rep_then.push(Node::If { cond: run_ah, then: ah_then, els: vec![], results: vec![] });
+
+                                let ig_v = self.emit(&mut rep_then, Ty::I32, Op::Load(Space::Private(ig), z_i));
+                                let keep = self.emit(&mut rep_then, Ty::BOOL, Op::Cmp(CmpOp::IEq, ig_v, z_i));
+                                let mut keep_then = vec![];
+                                self.emit_void(&mut keep_then, Op::RayQueryGenerateIntersection { rq, rq_index: None, hit_t: ht });
+                                let tm_v = self.emit(&mut keep_then, Ty::I32, Op::Load(Space::Private(tm), z_i));
+                                let do_term = self.emit(&mut keep_then, Ty::BOOL, Op::Cmp(CmpOp::INe, tm_v, z_i));
+                                let mut t_then = vec![];
+                                self.emit_void(&mut t_then, Op::RayQueryTerminate { rq, rq_index: None });
+                                keep_then.push(Node::If { cond: do_term, then: t_then, els: vec![], results: vec![] });
+                                rep_then.push(Node::If { cond: keep, then: keep_then, els: vec![], results: vec![] });
+                                if let Some(rf_p) = e_rep {
+                                    let mut rf_then = vec![];
+                                    let rone = self.emit(&mut rf_then, Ty::I32, Op::Const(1));
+                                    self.emit_void(&mut rf_then, Op::Store(Space::Private(rf_p), z_i, rone));
+                                    rep_then.push(Node::If { cond: keep, then: rf_then, els: vec![], results: vec![] });
+                                }
+                                self.emit_void(&mut rep_then, Op::Yield(vec![keep]));
+
+                                let mut rep_els = vec![];
+                                let c_false = self.emit(&mut rep_els, Ty::BOOL, Op::Const(0));
+                                self.emit_void(&mut rep_els, Op::Yield(vec![c_false]));
+
+                                let final_acc = self.out.new_value(Ty::BOOL);
+                                out.push(Node::If { cond: accepted, then: rep_then, els: rep_els, results: vec![final_acc] });
+                                if let Some(res) = inst.result {
+                                    val_map.insert(res, final_acc);
+                                }
+                            } else {
+                                self.emit_void(&mut rep_then, Op::RayQueryGenerateIntersection { rq, rq_index: None, hit_t: ht });
+                                if let Some(rf_p) = e_rep {
+                                    let rz = self.emit(&mut rep_then, Ty::I32, Op::Const(0));
+                                    let rone = self.emit(&mut rep_then, Ty::I32, Op::Const(1));
+                                    self.emit_void(&mut rep_then, Op::Store(Space::Private(rf_p), rz, rone));
+                                }
+                                out.push(Node::If { cond: accepted, then: rep_then, els: vec![], results: vec![] });
+                                if let Some(res) = inst.result {
+                                    val_map.insert(res, accepted);
+                                }
                             }
                             continue;
                         }
@@ -3011,7 +3131,8 @@ impl<'p, 'r> LinkState<'p, 'r> {
                             if let (Some(sbt_buf), Some(rec_off)) = (self.sbt_buf, env.and_then(|e| e.sbt_record_offset)) {
                                 let limit = self.sbt_buffer_bytes.unwrap_or(i32::MAX as u32).min(i32::MAX as u32);
                                 let need_bytes = ty.bytes();
-                                if let Some(max_start) = limit.checked_sub(need_bytes) {
+                                let handle_sz = self.pipeline.sbt.handle_size;
+                                if let Some(max_start) = limit.checked_sub(need_bytes).and_then(|v| v.checked_sub(handle_sz)) {
                                     let max_c = self.emit(out, Ty::I32, Op::Const(max_start));
                                     let rec_ok = self.emit(out, Ty::BOOL, Op::Cmp(CmpOp::ULe, rec_off, max_c));
                                     let z = self.emit(out, Ty::I32, Op::Const(0));
@@ -3021,7 +3142,13 @@ impl<'p, 'r> LinkState<'p, 'r> {
                                     let in_bounds = self.emit(out, Ty::BOOL, Op::Bin(BinOp::And, rec_ok, off_ok));
 
                                     let mut then = vec![];
-                                    let ea = self.emit(&mut then, Ty::I32, Op::Bin(BinOp::IAdd, rec_off, off_v));
+                                    let rec_data = if handle_sz != 0 {
+                                        let h_c = self.emit(&mut then, Ty::I32, Op::Const(handle_sz));
+                                        self.emit(&mut then, Ty::I32, Op::Bin(BinOp::IAdd, rec_off, h_c))
+                                    } else {
+                                        rec_off
+                                    };
+                                    let ea = self.emit(&mut then, Ty::I32, Op::Bin(BinOp::IAdd, rec_data, off_v));
                                     let loaded = self.emit(&mut then, ty, Op::Load(Space::Buffer { set: sbt_buf.0, binding: sbt_buf.1 }, ea));
                                     self.emit_void(&mut then, Op::Yield(vec![loaded]));
 
@@ -3234,8 +3361,19 @@ impl<'p, 'r> LinkState<'p, 'r> {
             }
             Builtin::RayTmax => {
                 if let Some(e) = env {
+                    if let Some(t) = e.override_ray_tmax {
+                        return Ok(t);
+                    }
                     if let Some(rq) = e.rq {
-                        let t_bool = self.emit(out, Ty::BOOL, Op::Const(1));
+                        if e.report_flag.is_some() || e.hit_group_any_hit.is_some() {
+                            let t_bool = self.emit(out, Ty::BOOL, Op::Const(1));
+                            let comm_type = self.emit(out, Ty::I32, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::IntersectionType, committed: Some(t_bool) });
+                            let comm_t = self.emit(out, ty, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::T, committed: Some(t_bool) });
+                            let z = self.emit(out, Ty::I32, Op::Const(0));
+                            let no_commit = self.emit(out, Ty::BOOL, Op::Cmp(CmpOp::IEq, comm_type, z));
+                            return Ok(self.emit(out, ty, Op::Select(no_commit, e.t_max, comm_t)));
+                        }
+                        let t_bool = self.emit(out, Ty::BOOL, Op::Const(u32::from(!e.is_candidate)));
                         return Ok(self.emit(out, ty, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::T, committed: Some(t_bool) }));
                     }
                     return Ok(e.t_max);
@@ -3243,33 +3381,44 @@ impl<'p, 'r> LinkState<'p, 'r> {
                 Ok(self.emit(out, ty, Op::Builtin(b)))
             }
             Builtin::InstanceCustomIndex => {
-                if let Some(rq) = env.and_then(|e| e.rq) {
-                    let c = self.emit(out, Ty::BOOL, Op::Const(1));
-                    return Ok(self.emit(out, ty, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::InstanceCustomIndex, committed: Some(c) }));
+                if let Some(e) = env {
+                    if let Some(rq) = e.rq {
+                        let c = self.emit(out, Ty::BOOL, Op::Const(u32::from(!e.is_candidate)));
+                        return Ok(self.emit(out, ty, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::InstanceCustomIndex, committed: Some(c) }));
+                    }
                 }
                 Ok(self.emit(out, ty, Op::Const(0)))
             }
             Builtin::InstanceId => {
-                if let Some(rq) = env.and_then(|e| e.rq) {
-                    let c = self.emit(out, Ty::BOOL, Op::Const(1));
-                    return Ok(self.emit(out, ty, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::InstanceId, committed: Some(c) }));
+                if let Some(e) = env {
+                    if let Some(rq) = e.rq {
+                        let c = self.emit(out, Ty::BOOL, Op::Const(u32::from(!e.is_candidate)));
+                        return Ok(self.emit(out, ty, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::InstanceId, committed: Some(c) }));
+                    }
                 }
                 Ok(self.emit(out, ty, Op::Const(0)))
             }
             Builtin::RayGeometryIndex => {
-                if let Some(rq) = env.and_then(|e| e.rq) {
-                    let c = self.emit(out, Ty::BOOL, Op::Const(1));
-                    return Ok(self.emit(out, ty, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::GeometryIndex, committed: Some(c) }));
+                if let Some(e) = env {
+                    if let Some(rq) = e.rq {
+                        let c = self.emit(out, Ty::BOOL, Op::Const(u32::from(!e.is_candidate)));
+                        return Ok(self.emit(out, ty, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::GeometryIndex, committed: Some(c) }));
+                    }
                 }
                 Ok(self.emit(out, ty, Op::Const(0)))
             }
             Builtin::HitKind => {
-                if let Some(rq) = env.and_then(|e| e.rq) {
-                    let c = self.emit(out, Ty::BOOL, Op::Const(1));
-                    let ff = self.emit(out, Ty::BOOL, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::FrontFace, committed: Some(c) });
-                    let k_front = self.emit(out, Ty::I32, Op::Const(0xfe));
-                    let k_back = self.emit(out, Ty::I32, Op::Const(0xff));
-                    return Ok(self.emit(out, Ty::I32, Op::Select(ff, k_front, k_back)));
+                if let Some(e) = env {
+                    if let Some(hk) = e.override_hit_kind {
+                        return Ok(hk);
+                    }
+                    if let Some(rq) = e.rq {
+                        let c = self.emit(out, Ty::BOOL, Op::Const(u32::from(!e.is_candidate)));
+                        let ff = self.emit(out, Ty::BOOL, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::FrontFace, committed: Some(c) });
+                        let k_front = self.emit(out, Ty::I32, Op::Const(0xfe));
+                        let k_back = self.emit(out, Ty::I32, Op::Const(0xff));
+                        return Ok(self.emit(out, Ty::I32, Op::Select(ff, k_front, k_back)));
+                    }
                 }
                 Ok(self.emit(out, ty, Op::Const(0xfe)))
             }
@@ -3365,6 +3514,11 @@ impl<'p, 'r> LinkState<'p, 'r> {
             ignore_flag: Some(ig),
             term_flag: Some(tm),
             report_flag: None,
+            is_candidate: true,
+            override_ray_tmax: None,
+            override_hit_kind: None,
+            hit_group_any_hit: None,
+            payload_priv: None,
         };
         let ah_privs: HashMap<u32, u32> = (0..ah.privates.len() as u32)
             .map(|p| (p, self.alloc_private(ah.privates[p as usize])))
@@ -3403,6 +3557,11 @@ impl<'p, 'r> LinkState<'p, 'r> {
         t_max: ValueId,
         payload_priv: u32,
     ) -> Result<(), Error> {
+        let m4 = self.emit(out, Ty::I32, Op::Const(0xF));
+        let sbt_offset = self.emit(out, Ty::I32, Op::Bin(BinOp::And, sbt_offset, m4));
+        let sbt_stride = self.emit(out, Ty::I32, Op::Bin(BinOp::And, sbt_stride, m4));
+        let m16 = self.emit(out, Ty::I32, Op::Const(0xFFFF));
+        let miss_index = self.emit(out, Ty::I32, Op::Bin(BinOp::And, miss_index, m16));
         let rq = self.alloc_rq();
         let uses_hit_attr = self.pipeline.hit_groups.iter().any(|g| {
             g.closest_hit.is_some_and(|f| region_uses_hit_attr(&f.body))
@@ -3523,6 +3682,11 @@ impl<'p, 'r> LinkState<'p, 'r> {
                     ignore_flag: None,
                     term_flag: None,
                     report_flag: Some(rep),
+                    is_candidate: true,
+                    override_ray_tmax: None,
+                    override_hit_kind: None,
+                    hit_group_any_hit: g.any_hit.map(|_| idx),
+                    payload_priv: Some(payload_priv),
                 };
                 let is_privs: HashMap<u32, u32> = (0..isect.privates.len() as u32)
                     .map(|p| (p, me.alloc_private(isect.privates[p as usize])))
@@ -3532,29 +3696,13 @@ impl<'p, 'r> LinkState<'p, 'r> {
                 let res = me.link_function(isect, branch, Some(&is_env), &is_privs, &pmap, &cmap);
                 me.depth -= 1;
                 res?;
-                let rep_v = me.emit(branch, Ty::I32, Op::Load(Space::Private(rep), gz));
-                let did_report = me.emit(branch, Ty::BOOL, Op::Cmp(CmpOp::INe, rep_v, gz));
-                let mut rep_then = vec![];
-                if let Some(ah) = g.any_hit {
-                    me.run_any_hit_and_confirm(
-                        &mut rep_then,
-                        ah,
-                        rq,
-                        ray_flags,
-                        sbt_offset,
-                        sbt_stride,
-                        origin,
-                        t_min,
-                        direction,
-                        t_max,
-                        payload_priv,
-                        hit_attr_priv,
-                        cand_rec_off,
-                    )?;
-                } else {
+                if g.any_hit.is_none() {
+                    let rep_v = me.emit(branch, Ty::I32, Op::Load(Space::Private(rep), gz));
+                    let did_report = me.emit(branch, Ty::BOOL, Op::Cmp(CmpOp::INe, rep_v, gz));
+                    let mut rep_then = vec![];
                     me.emit_void(&mut rep_then, Op::RayQueryConfirmIntersection { rq, rq_index: None });
+                    branch.push(Node::If { cond: did_report, then: rep_then, els: vec![], results: vec![] });
                 }
-                branch.push(Node::If { cond: did_report, then: rep_then, els: vec![], results: vec![] });
                 Ok(())
             };
             if hg_len == 1 {
@@ -3654,6 +3802,11 @@ impl<'p, 'r> LinkState<'p, 'r> {
             ignore_flag: None,
             term_flag: None,
             report_flag: None,
+            is_candidate: false,
+            override_ray_tmax: None,
+            override_hit_kind: None,
+            hit_group_any_hit: None,
+            payload_priv: None,
         };
         let run_miss = |me: &mut Self, idx: usize, branch: &mut Region| -> Result<(), Error> {
             let m = me.pipeline.miss[idx];
@@ -3704,6 +3857,11 @@ impl<'p, 'r> LinkState<'p, 'r> {
             ignore_flag: None,
             term_flag: None,
             report_flag: None,
+            is_candidate: false,
+            override_ray_tmax: None,
+            override_hit_kind: None,
+            hit_group_any_hit: None,
+            payload_priv: None,
         };
         let run_ch = |me: &mut Self, idx: usize, branch: &mut Region| -> Result<(), Error> {
             let Some(ch) = me.pipeline.hit_groups[idx].closest_hit else {
@@ -3764,6 +3922,11 @@ impl<'p, 'r> LinkState<'p, 'r> {
             ignore_flag: None,
             term_flag: None,
             report_flag: None,
+            is_candidate: false,
+            override_ray_tmax: None,
+            override_hit_kind: None,
+            hit_group_any_hit: None,
+            payload_priv: None,
         };
         let mut call_dispatch = vec![];
         self.emit_switch(&mut call_dispatch, call_id, n, |me, idx, branch| {

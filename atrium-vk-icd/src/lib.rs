@@ -1838,6 +1838,8 @@ unsafe fn device_extensions_for(
         exts.push((b"VK_KHR_vulkan_memory_model\0".as_slice(), 3));
         exts.push((b"VK_EXT_extended_dynamic_state\0".as_slice(), 1));
         exts.push((b"VK_EXT_extended_dynamic_state2\0".as_slice(), 1));
+        exts.push((b"VK_KHR_shader_float_controls\0".as_slice(), 4));
+        exts.push((b"VK_KHR_spirv_1_4\0".as_slice(), 1));
     }
     if caps.buffer_device_address {
         exts.push((b"VK_KHR_buffer_device_address\0".as_slice(), 1));
@@ -4801,6 +4803,16 @@ unsafe fn populate_properties2_pnext(
                     write_c_str_field(&mut filled.driver_name, "Atrium Vulkan ICD");
                     write_c_str_field(&mut filled.driver_info, &driver_info_str);
                     filled
+                });
+            }
+            ST::PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceFloatControlsProperties node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceFloatControlsProperties {
+                    s_type: ST::PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES,
+                    p_next: next,
+                    denorm_behavior_independence: ShaderFloatControlsIndependence::NONE,
+                    rounding_mode_independence: ShaderFloatControlsIndependence::NONE,
+                    ..Default::default()
                 });
             }
             ST::PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES => {
@@ -32026,5 +32038,94 @@ devices: Vec::new(),
             vkDestroyImage(dev, img_tiled, std::ptr::null());
             vkDestroyDevice(dev, std::ptr::null());
         }
+    }
+
+    #[test]
+    fn wave28_spirv_1_4_and_float_controls_advertised_and_accepted() {
+        use aqueduct_gpu::GpuVendor;
+        use ash::vk;
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: false,
+            ray_query: false,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: true,
+            gpu_queries: false,
+            draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
+            shader_i8_i16_dot: false,
+            extended_cmds: true,
+            bc_formats: false,
+            multiview_subpass: false,
+            timeline: std::sync::atomic::AtomicU64::new(0),
+            devices: Vec::new(),
+        };
+        let pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let phys: VkPhysicalDevice = (&pd as *const AtriumPhysicalDevice).cast_mut().cast();
+
+        let mut ext_cnt = 0u32;
+        assert_eq!(
+            unsafe { vkEnumerateDeviceExtensionProperties(phys, std::ptr::null(), &mut ext_cnt, std::ptr::null_mut()) },
+            VK_SUCCESS
+        );
+        let mut exts = vec![
+            VkExtensionProperties { extensionName: [0; 256], specVersion: 0 };
+            ext_cnt as usize
+        ];
+        assert_eq!(
+            unsafe { vkEnumerateDeviceExtensionProperties(phys, std::ptr::null(), &mut ext_cnt, exts.as_mut_ptr()) },
+            VK_SUCCESS
+        );
+        assert!(exts.iter().any(|e| {
+            unsafe { CStr::from_ptr(e.extensionName.as_ptr()) }.to_bytes() == b"VK_KHR_spirv_1_4"
+                && e.specVersion == 1
+        }));
+        assert!(exts.iter().any(|e| {
+            unsafe { CStr::from_ptr(e.extensionName.as_ptr()) }.to_bytes()
+                == b"VK_KHR_shader_float_controls"
+                && e.specVersion == 4
+        }));
+
+        let mut fc_props = vk::PhysicalDeviceFloatControlsProperties {
+            denorm_behavior_independence: vk::ShaderFloatControlsIndependence::ALL,
+            rounding_mode_independence: vk::ShaderFloatControlsIndependence::ALL,
+            ..Default::default()
+        };
+        let fc_next = (&mut fc_props as *mut vk::PhysicalDeviceFloatControlsProperties).cast::<c_void>();
+        let mut p2 = vk::PhysicalDeviceProperties2 {
+            s_type: vk::StructureType::PHYSICAL_DEVICE_PROPERTIES_2,
+            p_next: fc_next,
+            ..Default::default()
+        };
+        unsafe { vkGetPhysicalDeviceProperties2(phys, (&mut p2 as *mut vk::PhysicalDeviceProperties2).cast()) };
+        assert_eq!(p2.p_next, fc_next);
+        assert_eq!(fc_props.denorm_behavior_independence, vk::ShaderFloatControlsIndependence::NONE);
+        assert_eq!(fc_props.rounding_mode_independence, vk::ShaderFloatControlsIndependence::NONE);
+
+        let prio = [1.0f32];
+        let qci = vk::DeviceQueueCreateInfo::default().queue_priorities(&prio);
+        let req_exts = [c"VK_KHR_spirv_1_4".as_ptr(), c"VK_KHR_shader_float_controls".as_ptr()];
+        let dci = vk::DeviceCreateInfo::default()
+            .queue_create_infos(std::slice::from_ref(&qci))
+            .enabled_extension_names(&req_exts);
+        let mut dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, (&dci as *const vk::DeviceCreateInfo).cast(), std::ptr::null(), &mut dev) },
+            VK_SUCCESS
+        );
+        unsafe { vkDestroyDevice(dev, std::ptr::null()) };
     }
 }

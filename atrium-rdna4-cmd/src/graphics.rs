@@ -1377,6 +1377,8 @@ pub struct GraphicsPipelineState {
     pub vs_scratch: bool,
     /// True if PS spills to scratch.
     pub ps_scratch: bool,
+    /// Graphics scratch ring configuration when either VS or PS uses scratch memory.
+    pub scratch: Option<crate::Scratch>,
     /// VS user SGPRs (`SPI_SHADER_USER_DATA_GS_0..15`, max 16 dwords).
     pub vs_user_sgprs: Vec<u32>,
     /// PS user SGPRs (`SPI_SHADER_USER_DATA_PS_0..15`, max 16 dwords).
@@ -1458,6 +1460,7 @@ impl Default for GraphicsPipelineState {
             ps_lds_bytes: 0,
             vs_scratch: false,
             ps_scratch: false,
+            scratch: None,
             vs_user_sgprs: Vec::new(),
             ps_user_sgprs: Vec::new(),
             vs_export_count: 0,
@@ -2442,12 +2445,39 @@ impl RenderPassBuilder {
         self.g.reg(PA_SC_HISZ_CONTROL, 2);
         self.g
             .reg(SPI_SHADER_Z_FORMAT, u32::from(s.ps_writes_depth));
+        // Set EXEC_ON_NOOP (bit 10) when the pass has no color or depth/stencil
+        // attachments so DB executes fragment shaders with memory side effects
+        // instead of culling attachment-less draws as no-ops.
+        let exec_on_noop = self.num_color_attachments == 0 && self.depth_format.is_none();
         self.g.reg(
             DB_SHADER_CONTROL,
             (u32::from(s.ps_writes_depth))
                 | (1 << 4) // EARLY_Z_THEN_LATE_Z
-                | (u32::from(s.ps_uses_kill) << 6),
+                | (u32::from(s.ps_uses_kill) << 6)
+                | (u32::from(exec_on_noop) << 10),
         );
+        if (s.vs_scratch || s.ps_scratch) && s.scratch.is_none() {
+            return Err("graphics shader requires scratch ring");
+        }
+        match s.scratch {
+            Some(sc) => {
+                if (sc.va & 0xff) != 0
+                    || sc.wave_bytes == 0
+                    || (sc.wave_bytes % crate::SCRATCH_WAVE_UNIT) != 0
+                    || !(1..=crate::MAX_SCRATCH_WAVES_PER_SE).contains(&sc.waves)
+                {
+                    return Err("invalid graphics scratch ring parameters");
+                }
+                let size = sc.waves | ((sc.wave_bytes / crate::SCRATCH_WAVE_UNIT) << 12);
+                self.g.regs(
+                    SPI_TMPRING_SIZE,
+                    &[size, (sc.va >> 8) as u32, ((sc.va >> 40) as u32) & 0xff],
+                );
+            }
+            None => {
+                self.g.reg(SPI_TMPRING_SIZE, 0);
+            }
+        }
 
         self.has_pipeline = true;
         self.vs_base_vertex_sgpr_offset = s.vs_base_vertex_sgpr_offset;
@@ -5513,5 +5543,93 @@ mod tests {
             op::SET_CONTEXT_REG,
             &[(DB_RENDER_OVERRIDE - CTX_BASE) / 4, 0][..]
         )));
+    }
+
+    #[test]
+    fn graphics_pipeline_emits_spi_tmpring_and_scratch_base() {
+        let mut bad = base_pipeline();
+        bad.vs_scratch = true;
+        bad.scratch = None;
+        let mut rp_bad = RenderPassBuilder::new();
+        rp_bad.begin_render_pass(&base_render_pass(64, 64)).unwrap();
+        assert!(rp_bad.set_pipeline(&bad).is_err());
+
+        let mut pipe = base_pipeline();
+        pipe.vs_scratch = true;
+        pipe.scratch = Some(crate::Scratch {
+            va: 0x1_2345_6700,
+            wave_bytes: 1024,
+            waves: 64,
+        });
+        let mut rp = RenderPassBuilder::new();
+        rp.begin_render_pass(&base_render_pass(64, 64))
+            .unwrap()
+            .set_pipeline(&pipe)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        assert!(pkts.contains(&(
+            op::SET_CONTEXT_REG,
+            &[
+                (SPI_TMPRING_SIZE - CTX_BASE) / 4,
+                64 | (4 << 12),
+                0x0123_4567,
+                0,
+            ][..],
+        )));
+
+        let mut rp_none = RenderPassBuilder::new();
+        rp_none
+            .begin_render_pass(&base_render_pass(64, 64))
+            .unwrap()
+            .set_pipeline(&base_pipeline())
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw_none = rp_none.into_dwords().unwrap();
+        assert!(packets(&dw_none).contains(&(
+            op::SET_CONTEXT_REG,
+            &[(SPI_TMPRING_SIZE - CTX_BASE) / 4, 0][..],
+        )));
+    }
+
+    #[test]
+    fn attachmentless_render_pass_sets_db_shader_control_exec_on_noop() {
+        let mut attachmentless = base_render_pass(64, 64);
+        attachmentless.color_attachments.clear();
+        attachmentless.depth_stencil = None;
+
+        let mut rp_empty = RenderPassBuilder::new();
+        rp_empty
+            .begin_render_pass(&attachmentless)
+            .unwrap()
+            .set_pipeline(&base_pipeline())
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw_empty = rp_empty.into_dwords().unwrap();
+        let db_reg = (DB_SHADER_CONTROL - CTX_BASE) / 4;
+        let last_empty_db = packets(&dw_empty)
+            .into_iter()
+            .filter_map(|(op, body)| (op == op::SET_CONTEXT_REG && body.len() == 2 && body[0] == db_reg).then(|| body[1]))
+            .last();
+        assert_eq!(last_empty_db, Some((1 << 4) | (1 << 10)));
+
+        let mut rp_color = RenderPassBuilder::new();
+        rp_color
+            .begin_render_pass(&base_render_pass(64, 64))
+            .unwrap()
+            .set_pipeline(&base_pipeline())
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw_color = rp_color.into_dwords().unwrap();
+        let last_color_db = packets(&dw_color)
+            .into_iter()
+            .filter_map(|(op, body)| (op == op::SET_CONTEXT_REG && body.len() == 2 && body[0] == db_reg).then(|| body[1]))
+            .last();
+        assert_eq!(last_color_db, Some(1 << 4));
     }
 }

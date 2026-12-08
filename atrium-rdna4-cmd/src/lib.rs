@@ -337,7 +337,7 @@ pub struct Dispatch {
 /// §3.4.8) and holds back waves while all slots are taken, so `waves` bounds
 /// concurrency, not the dispatch size. On a 4-SE GFX12 card (Navi48 / R9700),
 /// backing memory MUST be at least `num_se * s.bytes()` (`4 * s.bytes()`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Scratch {
     /// GPU VA of the ring; 256-byte aligned.
     pub va: u64,

@@ -588,6 +588,7 @@ fn compile_rt_uber_kernel_links_and_executes_hit_miss_and_sbt() {
             hit_stride: 16,
             callable_offset: 0,
             callable_stride: 0,
+            handle_size: 0,
         },
     };
 
@@ -2678,4 +2679,540 @@ fn wave27_ray_query_generate_intersection_and_rgen_array_linking() {
         "expected CommittedIntersectionGeneratedKHR = 2 move:\n{text}"
     );
     let _ = decode_all(&bin_cs.code);
+}
+
+#[test]
+fn rt_trace_ray_masks_extra_sbt_offset_stride_miss_bits() {
+    use atrium_rdna4_compiler::link_rt_uber_gir_with_bounds;
+
+    let mk_fn = |name: &str, stage: Stage| Function {
+        name: name.into(),
+        stage,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        body: vec![],
+    };
+
+    let mut rg = mk_fn("rgen_extra_bits", Stage::RayGeneration);
+    rg.buffers = vec![(0, 1)];
+    let gid = rg.new_value(Ty::V(Scalar::I32, 3));
+    let lx = rg.new_value(Ty::I32);
+    let cz = rg.new_value(Ty::I32);
+    let c0f = rg.new_value(Ty::F32);
+    let c1f = rg.new_value(Ty::F32);
+    let cm1f = rg.new_value(Ty::F32);
+    let c5f = rg.new_value(Ty::F32);
+    let c10f = rg.new_value(Ty::F32);
+    let lx_f = rg.new_value(Ty::F32);
+    let ox = rg.new_value(Ty::F32);
+    let orig = rg.new_value(Ty::V(Scalar::F32, 3));
+    let dir = rg.new_value(Ty::V(Scalar::F32, 3));
+    let c_mask = rg.new_value(Ty::I32);
+    let sbt_off = rg.new_value(Ty::I32);
+    let sbt_stride = rg.new_value(Ty::I32);
+    let miss_idx = rg.new_value(Ty::I32);
+    let out_off = rg.new_value(Ty::I32);
+    let c4 = rg.new_value(Ty::I32);
+    let p_val = rg.new_value(Ty::I32);
+    rg.body = vec![
+        Node::Inst(Inst { result: Some(gid), op: Op::Builtin(Builtin::LaunchId) }),
+        Node::Inst(Inst { result: Some(lx), op: Op::Extract(gid, 0) }),
+        Node::Inst(Inst { result: Some(cz), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(c4), op: Op::Const(4) }),
+        Node::Inst(Inst { result: Some(c0f), op: Op::Const(0.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(c1f), op: Op::Const(1.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(cm1f), op: Op::Const((-1.0f32).to_bits()) }),
+        Node::Inst(Inst { result: Some(c5f), op: Op::Const(5.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(c10f), op: Op::Const(10.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(lx_f), op: Op::Conv(ConvOp::UToF, lx) }),
+        Node::Inst(Inst { result: Some(ox), op: Op::Bin(BinOp::FMul, lx_f, c5f) }),
+        Node::Inst(Inst { result: Some(orig), op: Op::Construct(vec![ox, c0f, c1f]) }),
+        Node::Inst(Inst { result: Some(dir), op: Op::Construct(vec![c0f, c0f, cm1f]) }),
+        Node::Inst(Inst { result: Some(c_mask), op: Op::Const(0xff) }),
+        // High bits above 4-bit SBT offset/stride and 16-bit miss index must be masked per spec.
+        Node::Inst(Inst { result: Some(sbt_off), op: Op::Const(0xFFFF_FFF0) }),
+        Node::Inst(Inst { result: Some(sbt_stride), op: Op::Const(0xFFFF_FFF1) }),
+        Node::Inst(Inst { result: Some(miss_idx), op: Op::Const(0x1234_0000) }),
+        Node::Inst(Inst {
+            result: None,
+            op: Op::TraceRay {
+                accel: (0, 0),
+                ray_flags: cz,
+                cull_mask: c_mask,
+                sbt_offset: sbt_off,
+                sbt_stride,
+                miss_index: miss_idx,
+                origin: orig,
+                t_min: c0f,
+                direction: dir,
+                t_max: c10f,
+                payload: 0,
+            },
+        }),
+        Node::Inst(Inst { result: Some(p_val), op: Op::Load(Space::RayPayload(0), cz) }),
+        Node::Inst(Inst { result: Some(out_off), op: Op::Bin(BinOp::IMul, lx, c4) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 1 }, out_off, p_val) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+
+    let mut miss = mk_fn("miss0", Stage::Miss);
+    let mz = miss.new_value(Ty::I32);
+    let mval = miss.new_value(Ty::I32);
+    miss.body = vec![
+        Node::Inst(Inst { result: Some(mz), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(mval), op: Op::Const(77) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::RayPayload(0), mz, mval) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+
+    let mut ch0 = mk_fn("ch0", Stage::ClosestHit);
+    let z0 = ch0.new_value(Ty::I32);
+    let v0 = ch0.new_value(Ty::I32);
+    ch0.body = vec![
+        Node::Inst(Inst { result: Some(z0), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(v0), op: Op::Const(11) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::RayPayload(0), z0, v0) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+
+    let mut ch1 = mk_fn("ch1", Stage::ClosestHit);
+    let z1 = ch1.new_value(Ty::I32);
+    let v1 = ch1.new_value(Ty::I32);
+    ch1.body = vec![
+        Node::Inst(Inst { result: Some(z1), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(v1), op: Op::Const(22) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::RayPayload(0), z1, v1) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+
+    let desc = RtPipelineDesc {
+        raygen: &rg,
+        miss: &[&miss],
+        hit_groups: &[
+            RtHitGroup { closest_hit: Some(&ch0), any_hit: None, intersection: None },
+            RtHitGroup { closest_hit: Some(&ch1), any_hit: None, intersection: None },
+        ],
+        callables: &[],
+        sbt: RtSbtConfig::default(),
+    };
+    let linked = link_rt_uber_gir_with_bounds(&desc, None).unwrap();
+    let mut res = atrium_gir::interp::Resources::default();
+    res.buffers.insert((0, 1), vec![0u8; 8]);
+    res.accels.insert(
+        (0, 0),
+        atrium_gir::interp::AccelData {
+            tris: vec![atrium_gir::interp::AccelTri {
+                v0: [-0.5, -0.5, 0.0],
+                v1: [1.0, -0.5, 0.0],
+                v2: [-0.5, 1.0, 0.0],
+                geom_idx: 1,
+                prim_idx: 0,
+                inst_custom_idx: 0,
+                inst_id: 0,
+                sbt_off: 0,
+                mask: 0xff,
+                opaque: true,
+            }],
+        },
+    );
+    atrium_gir::interp::run_with_resources(&linked, [2, 1, 1], &mut res).unwrap();
+    let lane0 = u32::from_le_bytes(res.buffers[&(0, 1)][0..4].try_into().unwrap());
+    let lane1 = u32::from_le_bytes(res.buffers[&(0, 1)][4..8].try_into().unwrap());
+    assert_eq!(lane0, 22, "lane 0 must mask sbt_offset/stride extra bits and select ch1");
+    assert_eq!(lane1, 77, "lane 1 must mask miss_index extra bits and select miss0");
+    let bin = compile_rt_uber_kernel(&desc, &Options::default()).unwrap();
+    let _ = decode_all(&bin.code);
+}
+
+#[test]
+fn rt_shader_record_buffer_adds_handle_size_offset() {
+    use atrium_rdna4_compiler::link_rt_uber_gir_with_bounds;
+
+    let mut rg = Function {
+        name: "rgen_srb_handle".into(),
+        stage: Stage::RayGeneration,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![(0, 1)],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        body: vec![],
+    };
+    let cz = rg.new_value(Ty::I32);
+    let c0f = rg.new_value(Ty::F32);
+    let c1f = rg.new_value(Ty::F32);
+    let cm1f = rg.new_value(Ty::F32);
+    let c10f = rg.new_value(Ty::F32);
+    let orig = rg.new_value(Ty::V(Scalar::F32, 3));
+    let dir = rg.new_value(Ty::V(Scalar::F32, 3));
+    let cm = rg.new_value(Ty::I32);
+    let pv = rg.new_value(Ty::I32);
+    rg.body = vec![
+        Node::Inst(Inst { result: Some(cz), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(c0f), op: Op::Const(0.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(c1f), op: Op::Const(1.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(cm1f), op: Op::Const((-1.0f32).to_bits()) }),
+        Node::Inst(Inst { result: Some(c10f), op: Op::Const(10.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(orig), op: Op::Construct(vec![c0f, c0f, c1f]) }),
+        Node::Inst(Inst { result: Some(dir), op: Op::Construct(vec![c0f, c0f, cm1f]) }),
+        Node::Inst(Inst { result: Some(cm), op: Op::Const(0xff) }),
+        Node::Inst(Inst {
+            result: None,
+            op: Op::TraceRay {
+                accel: (0, 0),
+                ray_flags: cz,
+                cull_mask: cm,
+                sbt_offset: cz,
+                sbt_stride: cz,
+                miss_index: cz,
+                origin: orig,
+                t_min: c0f,
+                direction: dir,
+                t_max: c10f,
+                payload: 0,
+            },
+        }),
+        Node::Inst(Inst { result: Some(pv), op: Op::Load(Space::RayPayload(0), cz) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 1 }, cz, pv) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+
+    let mut ch = Function {
+        name: "ch_srb".into(),
+        stage: Stage::ClosestHit,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        body: vec![],
+    };
+    let cz2 = ch.new_value(Ty::I32);
+    let srb0 = ch.new_value(Ty::I32);
+    ch.body = vec![
+        Node::Inst(Inst { result: Some(cz2), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(srb0), op: Op::Load(Space::ShaderRecordBuffer, cz2) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::RayPayload(0), cz2, srb0) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+
+    let desc = RtPipelineDesc {
+        raygen: &rg,
+        miss: &[],
+        hit_groups: &[RtHitGroup { closest_hit: Some(&ch), any_hit: None, intersection: None }],
+        callables: &[],
+        sbt: RtSbtConfig {
+            sbt_buffer: Some((0, 2)),
+            miss_offset: 0,
+            miss_stride: 32,
+            hit_offset: 32,
+            hit_stride: 64,
+            callable_offset: 0,
+            callable_stride: 0,
+            handle_size: 32,
+        },
+    };
+    let linked = link_rt_uber_gir_with_bounds(&desc, Some(96)).unwrap();
+    let mut res = atrium_gir::interp::Resources::default();
+    res.buffers.insert((0, 1), vec![0u8; 4]);
+    let mut sbt = vec![0u8; 96];
+    // Hit record at [32..96]: handle=[0, 0xDEAD_BEEF, ...], inline srb data at byte 64 = 0xCAFE_BABE.
+    sbt[36..40].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+    sbt[64..68].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+    res.buffers.insert((0, 2), sbt);
+    res.accels.insert(
+        (0, 0),
+        atrium_gir::interp::AccelData {
+            tris: vec![atrium_gir::interp::AccelTri {
+                v0: [-1.0, -1.0, 0.0],
+                v1: [2.0, -1.0, 0.0],
+                v2: [-1.0, 2.0, 0.0],
+                geom_idx: 0,
+                prim_idx: 0,
+                inst_custom_idx: 0,
+                inst_id: 0,
+                sbt_off: 0,
+                mask: 0xff,
+                opaque: true,
+            }],
+        },
+    );
+    atrium_gir::interp::run_with_resources(&linked, [1, 1, 1], &mut res).unwrap();
+    let got = u32::from_le_bytes(res.buffers[&(0, 1)][0..4].try_into().unwrap());
+    assert_eq!(got, 0xCAFE_BABE, "ShaderRecordBuffer(0) must skip 32-byte handle");
+    let bin = compile_rt_uber_kernel(&desc, &Options::default()).unwrap();
+    let _ = decode_all(&bin.code);
+}
+
+#[test]
+fn rt_procedural_aabb_anyhit_ignore_intersection_does_not_commit() {
+    let mk_fn = |name: &str, stage: Stage| Function {
+        name: name.into(),
+        stage,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        body: vec![],
+    };
+
+    let mut rg = mk_fn("rgen_aabb_ig", Stage::RayGeneration);
+    rg.buffers = vec![(0, 1)];
+    let z = rg.new_value(Ty::I32);
+    let cm = rg.new_value(Ty::I32);
+    let c0f = rg.new_value(Ty::F32);
+    let c1f = rg.new_value(Ty::F32);
+    let cm1f = rg.new_value(Ty::F32);
+    let c10f = rg.new_value(Ty::F32);
+    let orig = rg.new_value(Ty::V(Scalar::F32, 3));
+    let dir = rg.new_value(Ty::V(Scalar::F32, 3));
+    let out = rg.new_value(Ty::F32);
+    rg.body = vec![
+        Node::Inst(Inst { result: Some(z), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(cm), op: Op::Const(0xff) }),
+        Node::Inst(Inst { result: Some(c0f), op: Op::Const(0.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(c1f), op: Op::Const(1.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(cm1f), op: Op::Const((-1.0f32).to_bits()) }),
+        Node::Inst(Inst { result: Some(c10f), op: Op::Const(10.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(orig), op: Op::Construct(vec![c0f, c0f, c1f]) }),
+        Node::Inst(Inst { result: Some(dir), op: Op::Construct(vec![c0f, c0f, cm1f]) }),
+        Node::Inst(Inst {
+            result: None,
+            op: Op::TraceRay {
+                accel: (0, 0),
+                ray_flags: z,
+                cull_mask: cm,
+                sbt_offset: z,
+                sbt_stride: z,
+                miss_index: z,
+                origin: orig,
+                t_min: c0f,
+                direction: dir,
+                t_max: c10f,
+                payload: 0,
+            },
+        }),
+        Node::Inst(Inst { result: Some(out), op: Op::Load(Space::RayPayload(0), z) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 1 }, z, out) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+
+    let mut isect = mk_fn("isect_aabb", Stage::Intersection);
+    isect.privates = vec![4];
+    let iz = isect.new_value(Ty::I32);
+    let ht = isect.new_value(Ty::F32);
+    let hk = isect.new_value(Ty::I32);
+    let rep = isect.new_value(Ty::BOOL);
+    let rep_i = isect.new_value(Ty::I32);
+    isect.body = vec![
+        Node::Inst(Inst { result: Some(iz), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(ht), op: Op::Const(2.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(hk), op: Op::Const(5) }),
+        Node::Inst(Inst { result: Some(rep), op: Op::ReportIntersection { hit_t: ht, hit_kind: hk } }),
+        Node::Inst(Inst { result: Some(rep_i), op: Op::Conv(ConvOp::BoolToI, rep) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Private(0), iz, rep_i) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+
+    let mut ah = mk_fn("ah_ignore", Stage::AnyHit);
+    let az = ah.new_value(Ty::I32);
+    let ahk = ah.new_value(Ty::I32);
+    let at = ah.new_value(Ty::F32);
+    let _p = (ah.new_value(Ty::I32), az, ahk, at);
+    ah.body = vec![
+        Node::Inst(Inst { result: Some(az), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(ahk), op: Op::Builtin(Builtin::HitKind) }),
+        Node::Inst(Inst { result: Some(at), op: Op::Builtin(Builtin::RayTmax) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::RayPayload(0), az, at) }),
+        Node::Inst(Inst { result: None, op: Op::IgnoreIntersection }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+
+    let mut ch = mk_fn("ch_aabb", Stage::ClosestHit);
+    let cz = ch.new_value(Ty::I32);
+    let cv = ch.new_value(Ty::F32);
+    ch.body = vec![
+        Node::Inst(Inst { result: Some(cz), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(cv), op: Op::Const(1.0f32.to_bits()) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::RayPayload(0), cz, cv) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+
+    let desc = RtPipelineDesc {
+        raygen: &rg,
+        miss: &[],
+        hit_groups: &[RtHitGroup { closest_hit: Some(&ch), any_hit: Some(&ah), intersection: Some(&isect) }],
+        callables: &[],
+        sbt: RtSbtConfig::default(),
+    };
+    let linked = link_rt_uber_gir(&desc).unwrap();
+    // RayQueryGenerateIntersection must be guarded inside an `If` after AnyHit's IgnoreIntersection check,
+    // not unconditionally emitted inside ReportIntersection before AnyHit runs.
+    fn has_guarded_gen(r: &[Node], if_depth: usize) -> bool {
+        r.iter().any(|n| match n {
+            Node::Inst(i) => if_depth >= 2 && matches!(i.op, Op::RayQueryGenerateIntersection { .. }),
+            Node::If { then, els, .. } => {
+                has_guarded_gen(then, if_depth + 1) || has_guarded_gen(els, if_depth + 1)
+            }
+            Node::Loop { body, .. } => has_guarded_gen(body, if_depth),
+        })
+    }
+    assert!(has_guarded_gen(&linked.body, 0), "AnyHit IgnoreIntersection must gate RayQueryGenerateIntersection");
+    let bin = compile_rt_uber_kernel(&desc, &Options::default()).unwrap();
+    let _ = decode_all(&bin.code);
+}
+
+#[test]
+fn private_struct_array_dynamic_offset_and_bool_array_with_ray_query_array_compiles() {
+    let mut f = Function {
+        name: "multi_rq_private_struct_bool".into(),
+        stage: Stage::Compute,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        // Private(0): 3 * 32-byte Ray structs; Private(1): 3 * 4-byte bool array.
+        privates: vec![96, 12],
+        workgroup_bytes: 0,
+        buffers: vec![(0, 1), (0, 2)],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![(0, 3)],
+        body: vec![],
+    };
+
+    let c0 = f.new_value(Ty::I32);
+    let c4 = f.new_value(Ty::I32);
+    let c8 = f.new_value(Ty::I32);
+    let c12 = f.new_value(Ty::I32);
+    let c32 = f.new_value(Ty::I32);
+    let c3 = f.new_value(Ty::I32);
+    let c1 = f.new_value(Ty::I32);
+    let cm = f.new_value(Ty::I32);
+    let cf0 = f.new_value(Ty::F32);
+    let cf1 = f.new_value(Ty::F32);
+    let ctrue = f.new_value(Ty::BOOL);
+    let v0 = f.new_value(Ty::V(Scalar::F32, 3));
+    let dyn_idx = f.new_value(Ty::I32);
+    let p_i = f.new_value(Ty::I32);
+    let cond = f.new_value(Ty::BOOL);
+    let next_i = f.new_value(Ty::I32);
+    let byte_str = f.new_value(Ty::I32);
+    let f12 = f.new_value(Ty::I32);
+    let loaded_tmax = f.new_value(Ty::F32);
+    let proceeded = f.new_value(Ty::BOOL);
+    let b_off = f.new_value(Ty::I32);
+    let b_prev = f.new_value(Ty::BOOL);
+    let b_and = f.new_value(Ty::BOOL);
+    let comm_t = f.new_value(Ty::F32);
+    let res_f = f.new_value(Ty::F32);
+    let p_sum = f.new_value(Ty::F32);
+    let next_sum = f.new_value(Ty::F32);
+    let out_sum = f.new_value(Ty::F32);
+
+    f.body = vec![
+        Node::Inst(Inst { result: Some(c0), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(c4), op: Op::Const(4) }),
+        Node::Inst(Inst { result: Some(c8), op: Op::Const(8) }),
+        Node::Inst(Inst { result: Some(c12), op: Op::Const(12) }),
+        Node::Inst(Inst { result: Some(c32), op: Op::Const(32) }),
+        Node::Inst(Inst { result: Some(c3), op: Op::Const(3) }),
+        Node::Inst(Inst { result: Some(c1), op: Op::Const(1) }),
+        Node::Inst(Inst { result: Some(cm), op: Op::Const(0xff) }),
+        Node::Inst(Inst { result: Some(cf0), op: Op::Const(0.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(cf1), op: Op::Const(10.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(ctrue), op: Op::Const(1) }),
+        Node::Inst(Inst { result: Some(v0), op: Op::Construct(vec![cf0, cf0, cf1]) }),
+        Node::Inst(Inst { result: Some(dyn_idx), op: Op::Load(Space::Buffer { set: 0, binding: 1 }, c0) }),
+        // Seed bool array elements via both constant and dynamic stores.
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Private(1), c0, ctrue) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Private(1), c4, ctrue) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Private(1), c8, ctrue) }),
+        // Write ray[dyn_idx].tmax at struct offset +12 (IAdd used only by Private Load/Store).
+        Node::Inst(Inst { result: Some(byte_str), op: Op::Bin(BinOp::IMul, dyn_idx, c32) }),
+        Node::Inst(Inst { result: Some(f12), op: Op::Bin(BinOp::IAdd, byte_str, c12) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Private(0), f12, cf1) }),
+        Node::Loop {
+            inits: vec![c0, cf0],
+            params: vec![p_i, p_sum],
+            body: vec![
+                Node::Inst(Inst { result: Some(cond), op: Op::Cmp(CmpOp::SLt, p_i, c3) }),
+                Node::If {
+                    cond,
+                    then: vec![
+                        Node::Inst(Inst { result: Some(loaded_tmax), op: Op::Load(Space::Private(0), f12) }),
+                        Node::Inst(Inst {
+                            result: None,
+                            op: Op::RayQueryInitialize {
+                                rq: 0,
+                                rq_index: Some(p_i),
+                                accel: (0, 0),
+                                ray_flags: c0,
+                                cull_mask: cm,
+                                origin: v0,
+                                t_min: cf0,
+                                direction: v0,
+                                t_max: loaded_tmax,
+                            },
+                        }),
+                        Node::Inst(Inst { result: Some(proceeded), op: Op::RayQueryProceed { rq: 0, rq_index: Some(p_i) } }),
+                        Node::Inst(Inst { result: Some(b_off), op: Op::Bin(BinOp::IMul, p_i, c4) }),
+                        Node::Inst(Inst { result: Some(b_prev), op: Op::Load(Space::Private(1), b_off) }),
+                        Node::Inst(Inst { result: Some(b_and), op: Op::Bin(BinOp::And, b_prev, proceeded) }),
+                        Node::Inst(Inst { result: None, op: Op::Store(Space::Private(1), b_off, b_and) }),
+                        Node::If {
+                            cond: b_and,
+                            then: vec![
+                                Node::Inst(Inst {
+                                    result: Some(comm_t),
+                                    op: Op::RayQueryGet { rq: 0, rq_index: Some(p_i), field: RayQueryField::T, committed: Some(ctrue) },
+                                }),
+                                Node::Inst(Inst { result: None, op: Op::Yield(vec![comm_t]) }),
+                            ],
+                            els: vec![Node::Inst(Inst { result: None, op: Op::Yield(vec![cf0]) })],
+                            results: vec![res_f],
+                        },
+                        Node::Inst(Inst { result: None, op: Op::RayQueryTerminate { rq: 0, rq_index: Some(p_i) } }),
+                        Node::Inst(Inst { result: Some(next_sum), op: Op::Bin(BinOp::FAdd, p_sum, res_f) }),
+                        Node::Inst(Inst { result: Some(next_i), op: Op::Bin(BinOp::IAdd, p_i, c1) }),
+                        Node::Inst(Inst { result: None, op: Op::Continue(vec![next_i, next_sum]) }),
+                    ],
+                    els: vec![Node::Inst(Inst { result: None, op: Op::Break(vec![p_sum]) })],
+                    results: vec![],
+                },
+            ],
+            results: vec![out_sum],
+        },
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 2 }, c0, out_sum) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+
+    atrium_gir::passes::optimize(&mut f);
+    atrium_gir::verify::verify(&f).unwrap();
+    let bin = compile(&f).expect("dynamic Private struct + bool array + rayQuery[] must compile");
+    let _ = decode_all(&bin.code);
 }

@@ -124,6 +124,70 @@ pub(crate) fn rt_wave27_multibounce_opt_enabled() -> bool {
         .unwrap_or(true)
 }
 
+pub(crate) const VRAM_SLAB_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const VRAM_SLAB_MAX_ALLOC: u64 = 256 * 1024;
+pub(crate) const STAGING_SLAB_BYTES: u64 = 1024 * 1024;
+pub(crate) const STAGING_SLAB_MAX_ALLOC: u64 = 64 * 1024;
+pub(crate) const LARGE_VRAM_SLAB_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const LARGE_VRAM_SLAB_MAX_ALLOC: u64 = 4 * 1024 * 1024;
+pub(crate) const LARGE_STAGING_SLAB_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const LARGE_STAGING_SLAB_MAX_ALLOC: u64 = 4 * 1024 * 1024;
+
+/// Env toggle for Wave 28 lazy large VRAM & staging sub-allocation slabs
+/// (`ATRIUM_RDNA4_WAVE28_SLAB_OPT`, default `1`).
+pub(crate) fn wave28_large_slab_opt_enabled() -> bool {
+    std::env::var("ATRIUM_RDNA4_WAVE28_SLAB_OPT")
+        .ok()
+        .map(|v| {
+            let s = v.trim();
+            !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off"))
+        })
+        .unwrap_or(true)
+}
+
+/// Slab allocation tier selected for a newly created native buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BufferSlabTier {
+    Small,
+    Large,
+    Dedicated,
+}
+
+/// Choose whether a buffer uses the small slab, the Wave 28 large slab, or a
+/// dedicated BO based on staging/VRAM usage, requested size, and opt flags.
+pub(crate) fn choose_buffer_slab_tier(
+    is_staging: bool,
+    size: u64,
+    use_slabs: bool,
+    large_slab_opt: bool,
+) -> BufferSlabTier {
+    if !use_slabs {
+        return BufferSlabTier::Dedicated;
+    }
+    let (small_max, large_max) = if is_staging {
+        (STAGING_SLAB_MAX_ALLOC, LARGE_STAGING_SLAB_MAX_ALLOC)
+    } else {
+        (VRAM_SLAB_MAX_ALLOC, LARGE_VRAM_SLAB_MAX_ALLOC)
+    };
+    if size <= small_max {
+        BufferSlabTier::Small
+    } else if large_slab_opt && size <= large_max {
+        BufferSlabTier::Large
+    } else {
+        BufferSlabTier::Dedicated
+    }
+}
+
+/// Return true when a GPU query pool should be sub-allocated out of the shared
+/// 1 MiB GTT staging slab instead of allocating a dedicated kernel BO.
+pub(crate) fn should_use_query_pool_staging_slab(
+    use_slabs: bool,
+    alloc_size: u64,
+    large_slab_opt: bool,
+) -> bool {
+    use_slabs && large_slab_opt && alloc_size <= STAGING_SLAB_MAX_ALLOC
+}
+
 /// Choose a tile workgroup `local_size` for `VK_KHR_ray_tracing_pipeline`
 /// `TraceRays` dispatches when Wave 26 RT pipeline optimization is enabled.
 /// Requires exact divisibility so `NumWorkgroups * local_size == LaunchSize`
@@ -2242,6 +2306,7 @@ pub(crate) fn build_graphics_pipeline_state_with_kill(
         ps_lds_bytes: fs_bin.lds_bytes,
         vs_scratch: vs_bin.scratch_dwords > 0,
         ps_scratch: fs_bin.scratch_dwords > 0,
+        scratch: None,
         vs_user_sgprs: Vec::new(),
         ps_user_sgprs: Vec::new(),
         vs_export_count: vs_bin.abi.vs_params,
@@ -3400,19 +3465,22 @@ pub(crate) fn is_fast_graphics_target(
     samples == 1 && kind.color_format() == Some(ColorFormat::Rgba8Unorm) && pitch_bytes == color_pitch
 }
 
-/// Validate one non-empty SBT region (`Miss`, `HitGroup`, or `Callable`) in `TraceRays`.
+/// Validate one SBT region (`Miss`, `HitGroup`, or `Callable`) in `TraceRays`.
+/// Per Vulkan `VkStridedDeviceAddressRegionKHR`, `size == 0` marks an empty
+/// region (ignoring `device_address` and `stride`), and `stride == 0` with
+/// `size >= 4` is valid for single-record regions (all indices alias record 0).
 pub(crate) fn validate_sbt_region(
     name: &str,
     device_address: u64,
     stride: u64,
     size: u64,
 ) -> Result<bool, String> {
-    if size == 0 && stride == 0 && device_address == 0 {
+    if size == 0 {
         return Ok(false);
     }
-    if device_address == 0 || size == 0 || stride < 4 || size < stride {
+    if device_address == 0 || size < 4 || (stride != 0 && (stride < 4 || size < stride)) {
         return Err(format!(
-            "SBT {name} region must have non-zero VA, stride >= 4, and size >= stride"
+            "SBT {name} region must have non-zero VA, size >= 4, and stride == 0 or (stride >= 4 and size >= stride)"
         ));
     }
     if (device_address & 3) != 0 || (stride & 3) != 0 {
@@ -5457,5 +5525,69 @@ mod tests {
         })
         .expect("3D depth=1 Tex3D descriptor accepts 128B linear pitch");
         assert_eq!(desc[4] & 0x3fff, 0);
+    }
+
+    #[test]
+    fn wave28_large_slab_tier_covers_rt_ray_and_hit_buffers() {
+        let mib4 = 4 * 1024 * 1024;
+        let mib1 = 1024 * 1024;
+        // 4 MiB ray buffers and 1 MiB hit buffers use the large slab when enabled.
+        for &sz in &[mib4, mib1] {
+            assert_eq!(choose_buffer_slab_tier(false, sz, true, true), BufferSlabTier::Large);
+            assert_eq!(choose_buffer_slab_tier(true, sz, true, true), BufferSlabTier::Large);
+            assert_eq!(
+                choose_buffer_slab_tier(false, sz, true, false),
+                BufferSlabTier::Dedicated
+            );
+            assert_eq!(
+                choose_buffer_slab_tier(true, sz, true, false),
+                BufferSlabTier::Dedicated
+            );
+        }
+        // Small thresholds remain on the small slab.
+        assert_eq!(
+            choose_buffer_slab_tier(false, VRAM_SLAB_MAX_ALLOC, true, true),
+            BufferSlabTier::Small
+        );
+        assert_eq!(
+            choose_buffer_slab_tier(true, STAGING_SLAB_MAX_ALLOC, true, true),
+            BufferSlabTier::Small
+        );
+        // Oversized allocations and disabled slabs still use dedicated BOs.
+        assert_eq!(
+            choose_buffer_slab_tier(false, mib4 + 4096, true, true),
+            BufferSlabTier::Dedicated
+        );
+        assert_eq!(
+            choose_buffer_slab_tier(true, mib4 + 4096, true, true),
+            BufferSlabTier::Dedicated
+        );
+        assert_eq!(choose_buffer_slab_tier(false, mib4, false, true), BufferSlabTier::Dedicated);
+
+        // 16 MiB SlabFreeList sub-allocates and coalesces repeated 4 MiB + 1 MiB cycles.
+        let mut free = SlabFreeList::new(LARGE_VRAM_SLAB_BYTES);
+        for _ in 0..8 {
+            let a = free.alloc(mib4, 4096).expect("alloc 4 MiB");
+            let b = free.alloc(mib1, 4096).expect("alloc 1 MiB");
+            assert_eq!(a % 4096, 0);
+            assert_eq!(b % 4096, 0);
+            assert!(a + mib4 <= b || b + mib1 <= a);
+            free.free(a, mib4);
+            free.free(b, mib1);
+        }
+        // Full 16 MiB must be coalesced back into a single contiguous allocation.
+        let full = free
+            .alloc(LARGE_VRAM_SLAB_BYTES, 4096)
+            .expect("coalesced 16 MiB free range");
+        assert_eq!(full, 0);
+    }
+
+    #[test]
+    fn wave28_query_pool_staging_slab_policy() {
+        assert!(should_use_query_pool_staging_slab(true, 4096, true));
+        assert!(should_use_query_pool_staging_slab(true, STAGING_SLAB_MAX_ALLOC, true));
+        assert!(!should_use_query_pool_staging_slab(true, STAGING_SLAB_MAX_ALLOC + 4096, true));
+        assert!(!should_use_query_pool_staging_slab(true, 4096, false));
+        assert!(!should_use_query_pool_staging_slab(false, 4096, true));
     }
 }

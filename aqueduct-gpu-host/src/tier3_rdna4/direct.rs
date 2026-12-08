@@ -948,7 +948,7 @@ mod hw {
         build_as_from_entry, build_detile_64kb_2d_spv, build_graphics_pipeline_state_with_kill,
         build_msaa4x_resolve_compute_spv, build_ps_user_sgprs, build_retile_64kb_2d_spv,
         build_sampler_desc_from_payload, build_vs_user_sgprs, blend_blit_z_slices,
-        choose_rt_trace_rays_local_size, clip_clear_rect,
+        choose_buffer_slab_tier, choose_rt_trace_rays_local_size, clip_clear_rect,
         compute_blit_z_sample, compute_image_footprint, convert_vertex_attributes,
         estimate_as_build_sizes,
         execute_blit_region_pixels_filtered, extract_static_depth_bias, gir_uses_kill_in_func,
@@ -959,13 +959,16 @@ mod hw {
         ps_push_sgpr_offset, refit_as_from_entry, resolve_query_results,
         resolve_subresource_ranges, resolve_view_array_slice, rt_fast_traversal_enabled,
         rt_wave23_opt_enabled, rt_wave24_opt_enabled, rt_wave26_pipe_opt_enabled,
-        rt_wave27_multibounce_opt_enabled, stream_nt_opt_enabled, validate_copy_buffer,
+        rt_wave27_multibounce_opt_enabled, should_use_query_pool_staging_slab,
+        stream_nt_opt_enabled, validate_copy_buffer,
         validate_copy_image_regions,
         validate_dispatch_base, validate_dispatch_groups, validate_draw_vertex_bounds,
         validate_indirect_draw_params, validate_resolve_image_cmd, validate_sbt_region,
-        vk_format_to_image_kind, vs_push_sgpr_offset, AccelDescSource, BlasLookupInfo,
-        BoundDescriptors, DirectImageKind, DynamicGraphicsOverrides, ImageDescSource,
-        ImageLayoutInfo, PreparedRtPipeline, SlabFreeList, MAX_IMAGE_BYTES, MAX_RT_VARIANTS,
+        vk_format_to_image_kind, vs_push_sgpr_offset, wave28_large_slab_opt_enabled,
+        AccelDescSource, BlasLookupInfo, BoundDescriptors, BufferSlabTier, DirectImageKind,
+        DynamicGraphicsOverrides, ImageDescSource, ImageLayoutInfo, PreparedRtPipeline,
+        SlabFreeList, LARGE_STAGING_SLAB_BYTES, LARGE_VRAM_SLAB_BYTES, MAX_IMAGE_BYTES,
+        MAX_RT_VARIANTS, RT_HANDLE_SIZE, STAGING_SLAB_BYTES, VRAM_SLAB_BYTES,
     };
     use super::super::isa_cache;
     use super::super::BACKEND_ID;
@@ -1182,10 +1185,6 @@ mod hw {
     const VB_TABLE_RING_BYTES: u64 = (VB_TABLE_RING_SLOTS * VB_TABLE_SLOT_BYTES) as u64;
     const UPDATE_UPLOAD_RING_BYTES: u64 = 1024 * 1024;
     const XFER_BO_BYTES: u64 = 256 * 1024;
-    const VRAM_SLAB_BYTES: u64 = 4 * 1024 * 1024;
-    const VRAM_SLAB_MAX_ALLOC: u64 = 256 * 1024;
-    const STAGING_SLAB_BYTES: u64 = 1024 * 1024;
-    const STAGING_SLAB_MAX_ALLOC: u64 = 64 * 1024;
     const BUFFER_SHADOW_MAX_BYTES: u64 = 256 * 1024;
     const DEFAULT_CMD_BO_BYTES: u64 = 128 * 1024;
     const SUBMIT_DEADLINE_NS: u32 = 0;
@@ -1209,7 +1208,15 @@ mod hw {
             offset: u64,
             size: u64,
         },
+        LargeVramSlab {
+            offset: u64,
+            size: u64,
+        },
         StagingSlab {
+            offset: u64,
+            size: u64,
+        },
+        LargeStagingSlab {
             offset: u64,
             size: u64,
         },
@@ -1298,6 +1305,7 @@ mod hw {
         ps_vgprs: u32,
         ps_lds_bytes: u32,
         ps_scratch: bool,
+        ps_scratch_dwords: u32,
         ps_wave64_safe: bool,
     }
 
@@ -1320,6 +1328,7 @@ mod hw {
         _vs_bo: Option<Bo<'static>>,
         vs_abi: Abi,
         ps_abi: Abi,
+        vs_scratch_dwords: u32,
         fs_spirv: Vec<u8>,
         fs_func: Option<atrium_gir::Function>,
         fs_f32_output_mask: u8,
@@ -1359,11 +1368,21 @@ mod hw {
         variants: HashMap<RtVariantKey, CompiledRtVariant>,
     }
 
+    enum QueryPoolBacking {
+        Dedicated {
+            mapped: Option<MappedBo>,
+            bo: Bo<'static>,
+        },
+        StagingSlab {
+            offset: u64,
+            alloc_size: u64,
+        },
+    }
+
     struct DirectQueryPool {
         query_type: QueryType,
         query_count: u32,
-        mapped: Option<MappedBo>,
-        bo: Bo<'static>,
+        backing: QueryPoolBacking,
         gpu_va: u64,
         byte_len: usize,
         written: Vec<bool>,
@@ -1397,7 +1416,9 @@ mod hw {
         xfer_bo: Option<(Option<MappedBo>, Bo<'static>)>,
         dirty_gpu_shadow_bufs: Vec<ResourceId>,
         vram_slab: Option<BufferSlab>,
+        large_vram_slab: Option<BufferSlab>,
         staging_slab: Option<BufferSlab>,
+        large_staging_slab: Option<BufferSlab>,
         cmd_bo: Option<(Option<MappedBo>, Bo<'static>, u64)>,
         exec_slab: Option<ExecSlab>,
         retired_exec_slabs: Vec<ExecSlab>,
@@ -1435,7 +1456,9 @@ mod hw {
             self.upload_bo = None;
             self.xfer_bo = None;
             self.vram_slab = None;
+            self.large_vram_slab = None;
             self.staging_slab = None;
+            self.large_staging_slab = None;
             self.cmd_bo = None;
             self.exec_slab = None;
             self.retired_exec_slabs.clear();
@@ -1696,6 +1719,7 @@ mod hw {
                 ps_lds_bytes: ps_bin.lds_bytes,
                 vs_scratch: vs_bin.scratch_dwords > 0,
                 ps_scratch: ps_bin.scratch_dwords > 0,
+                scratch: None,
                 vs_user_sgprs: Vec::new(),
                 ps_user_sgprs: Vec::new(),
                 vs_export_count: 0,
@@ -1848,6 +1872,61 @@ mod hw {
             Ok(())
         }
 
+        fn ensure_large_vram_slab(&mut self) -> Result<(), String> {
+            if self.large_vram_slab.is_none() {
+                let bo = self
+                    .vm
+                    .alloc(LARGE_VRAM_SLAB_BYTES, BO_VRAM)
+                    .map_err(|e| format!("large_vram_slab alloc failed: {e}"))?;
+                let base_va = bo.gpu_va();
+                // SAFETY: `DirectState::drop` clears `buffers` and `large_vram_slab` before `vm`/`gpu`.
+                let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
+                self.large_vram_slab = Some(BufferSlab {
+                    mapped: None,
+                    bo: bo_static,
+                    base_va,
+                    free: SlabFreeList::new(LARGE_VRAM_SLAB_BYTES),
+                });
+            }
+            Ok(())
+        }
+
+        fn ensure_large_staging_slab(&mut self) -> Result<(), String> {
+            if self.large_staging_slab.is_none() {
+                let bo = self
+                    .vm
+                    .alloc(LARGE_STAGING_SLAB_BYTES, 0)
+                    .map_err(|e| format!("large_staging_slab alloc failed: {e}"))?;
+                let base_va = bo.gpu_va();
+                let mapped = bo.mmap(true).ok();
+                // SAFETY: `DirectState::drop` clears `buffers` and `large_staging_slab` before `vm`/`gpu`.
+                let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
+                self.large_staging_slab = Some(BufferSlab {
+                    mapped,
+                    bo: bo_static,
+                    base_va,
+                    free: SlabFreeList::new(LARGE_STAGING_SLAB_BYTES),
+                });
+            }
+            Ok(())
+        }
+
+        fn staging_slab_ref(&self, is_large: bool) -> Option<&BufferSlab> {
+            if is_large {
+                self.large_staging_slab.as_ref()
+            } else {
+                self.staging_slab.as_ref()
+            }
+        }
+
+        fn staging_slab_mut(&mut self, is_large: bool) -> Option<&mut BufferSlab> {
+            if is_large {
+                self.large_staging_slab.as_mut()
+            } else {
+                self.staging_slab.as_mut()
+            }
+        }
+
         fn mark_gpu_shader_ran(&mut self) {
             for buf in self.buffers.values_mut() {
                 buf.gpu_touched = true;
@@ -1925,8 +2004,10 @@ mod hw {
                         None
                     }
                 }
-                BufferBacking::StagingSlab { offset: slab_off, .. } => {
-                    let slab = self.staging_slab.as_ref()?;
+                BufferBacking::StagingSlab { offset: slab_off, .. }
+                | BufferBacking::LargeStagingSlab { offset: slab_off, .. } => {
+                    let is_large = matches!(buf.backing, BufferBacking::LargeStagingSlab { .. });
+                    let slab = self.staging_slab_ref(is_large)?;
                     let s_off = slab_off.checked_add(offset)?;
                     if let Some(m) = slab.mapped.as_ref() {
                         let m_start = usize::try_from(s_off).ok()?;
@@ -1938,7 +2019,7 @@ mod hw {
                         Some(out)
                     }
                 }
-                BufferBacking::VramSlab { .. } => buf
+                BufferBacking::VramSlab { .. } | BufferBacking::LargeVramSlab { .. } => buf
                     .shadow
                     .as_ref()
                     .filter(|s| end <= s.valid_end)
@@ -2365,17 +2446,23 @@ mod hw {
                         }
                         (None, buf.base_va)
                     }
-                    BufferBacking::StagingSlab { offset: slab_off, .. } => (Some(*slab_off), buf.base_va),
-                    BufferBacking::VramSlab { .. } => (None, buf.base_va),
+                    BufferBacking::StagingSlab { offset: slab_off, .. } => {
+                        (Some((false, *slab_off)), buf.base_va)
+                    }
+                    BufferBacking::LargeStagingSlab { offset: slab_off, .. } => {
+                        (Some((true, *slab_off)), buf.base_va)
+                    }
+                    BufferBacking::VramSlab { .. } | BufferBacking::LargeVramSlab { .. } => {
+                        (None, buf.base_va)
+                    }
                 }
             };
-            if let Some(slab_base) = slab_off {
+            if let Some((is_large, slab_base)) = slab_off {
                 let s_off = slab_base
                     .checked_add(offset)
                     .ok_or("staging slab write offset overflow")?;
                 let slab = self
-                    .staging_slab
-                    .as_mut()
+                    .staging_slab_mut(is_large)
                     .ok_or("staging_slab missing for StagingSlab buffer")?;
                 if let Some(m) = slab.mapped.as_mut() {
                     let s_idx = usize::try_from(s_off).map_err(|_| "staging slab offset overflow")?;
@@ -2440,17 +2527,23 @@ mod hw {
                         }
                         (None, buf.base_va)
                     }
-                    BufferBacking::StagingSlab { offset: slab_off, .. } => (Some(*slab_off), buf.base_va),
-                    BufferBacking::VramSlab { .. } => (None, buf.base_va),
+                    BufferBacking::StagingSlab { offset: slab_off, .. } => {
+                        (Some((false, *slab_off)), buf.base_va)
+                    }
+                    BufferBacking::LargeStagingSlab { offset: slab_off, .. } => {
+                        (Some((true, *slab_off)), buf.base_va)
+                    }
+                    BufferBacking::VramSlab { .. } | BufferBacking::LargeVramSlab { .. } => {
+                        (None, buf.base_va)
+                    }
                 }
             };
-            if let Some(slab_base) = slab_off {
+            if let Some((is_large, slab_base)) = slab_off {
                 let s_off = slab_base
                     .checked_add(offset)
                     .ok_or("staging slab read offset overflow")?;
                 let slab = self
-                    .staging_slab
-                    .as_ref()
+                    .staging_slab_ref(is_large)
                     .ok_or("staging_slab missing for StagingSlab buffer")?;
                 let mut out = vec![0u8; len];
                 if let Some(m) = slab.mapped.as_ref() {
@@ -4173,7 +4266,9 @@ mod hw {
                 xfer_bo: None,
                 dirty_gpu_shadow_bufs: Vec::new(),
                 vram_slab: None,
+                large_vram_slab: None,
                 staging_slab: None,
+                large_staging_slab: None,
                 cmd_bo: None,
                 exec_slab: None,
                 retired_exec_slabs: Vec::new(),
@@ -4993,7 +5088,7 @@ mod hw {
                     }
                 }
             }
-            let (vs_abi, ps_abi, fs_f32_output_mask, mut gfx_state, static_depth_bias, vertex_attrs) = {
+            let (vs_abi, ps_abi, vs_scratch_dwords, fs_f32_output_mask, mut gfx_state, static_depth_bias, vertex_attrs) = {
                 let p = st
                     .graphics_pipelines
                     .get(&gid)
@@ -5001,6 +5096,7 @@ mod hw {
                 (
                     p.vs_abi.clone(),
                     p.ps_abi.clone(),
+                    p.vs_scratch_dwords,
                     p.fs_f32_output_mask,
                     p.base_state.clone(),
                     p.static_depth_bias,
@@ -5027,9 +5123,9 @@ mod hw {
                     .ok_or("bound graphics pipeline disappeared")?;
                 p.fs_variants
                     .get(&(fp16_mask, want_ps_wave64, want_ps_fma_mix))
-                    .map(|v| (v.ps_va, v.ps_vgprs, v.ps_lds_bytes, v.ps_scratch, v.ps_wave64_safe))
+                    .map(|v| (v.ps_va, v.ps_vgprs, v.ps_lds_bytes, v.ps_scratch, v.ps_scratch_dwords, v.ps_wave64_safe))
             };
-            let (ps_va, ps_vgprs, ps_lds_bytes, ps_scratch, ps_wave64_safe) = match cached_variant {
+            let (ps_va, ps_vgprs, ps_lds_bytes, ps_scratch, ps_scratch_dwords, ps_wave64_safe) = match cached_variant {
                 Some(v) => v,
                 None => {
                     let (cached_fs_func, fs_spirv) = {
@@ -5075,6 +5171,7 @@ mod hw {
                     let ps_vgprs = fs_bin.vgprs.max(1);
                     let ps_lds_bytes = fs_bin.lds_bytes;
                     let ps_scratch = fs_bin.scratch_dwords > 0;
+                    let ps_scratch_dwords = fs_bin.scratch_dwords;
                     let ps_wave64_safe = fs_bin.wave64_safe;
                     if let Some(p) = st.graphics_pipelines.get_mut(&gid) {
                         p.fs_variants.insert(
@@ -5085,11 +5182,12 @@ mod hw {
                                 ps_vgprs,
                                 ps_lds_bytes,
                                 ps_scratch,
+                                ps_scratch_dwords,
                                 ps_wave64_safe,
                             },
                         );
                     }
-                    (ps_va, ps_vgprs, ps_lds_bytes, ps_scratch, ps_wave64_safe)
+                    (ps_va, ps_vgprs, ps_lds_bytes, ps_scratch, ps_scratch_dwords, ps_wave64_safe)
                 }
             };
             gfx_state.ps_va = ps_va;
@@ -5099,6 +5197,27 @@ mod hw {
             gfx_state.ps_fp16_export_mask = fp16_mask;
             gfx_state.ps_wave32 = !(want_ps_wave64 && ps_wave64_safe);
             gfx_state.ps_sched_tune = ps_sched_tune_enabled();
+            let max_scratch_dwords = vs_scratch_dwords.max(ps_scratch_dwords);
+            if max_scratch_dwords > 0 {
+                // Flush pending compute/graphics IBs before potentially reallocating `scratch_bo`.
+                let _ = Self::ensure_rp_builder_ready(
+                    st,
+                    rp,
+                    comp_blob,
+                    comp_has_work,
+                    pending_compute,
+                )?;
+                let wave_bytes = Scratch::wave_bytes(max_scratch_dwords, 32);
+                let waves = MAX_SCRATCH_WAVES_PER_SE.min(64);
+                let need_cap = u32::try_from(u64::from(wave_bytes) * u64::from(waves) * 4)
+                    .map_err(|_| "scratch > 4 GiB")?;
+                if st.scratch_bo.as_ref().is_some_and(|(_, cap)| *cap < need_cap) {
+                    Self::flush_rp_builder(st, rp)?;
+                }
+                gfx_state.scratch = st.ensure_scratch(max_scratch_dwords)?;
+            } else {
+                gfx_state.scratch = None;
+            }
             let rings_va = st.ensure_rings_bo()?;
 
             let need_push = vs_abi.push || ps_abi.push;
@@ -8318,6 +8437,7 @@ mod hw {
                                     hit_stride: 0,
                                     callable_offset: 0,
                                     callable_stride: 0,
+                                    handle_size: RT_HANDLE_SIZE,
                                 };
                                 if all_same_bo {
                                     let buf_bytes_u32 = u32::try_from(buf_size)
@@ -8856,32 +8976,66 @@ mod hw {
             }
             let is_staging = memory_usage == aqueduct_gpu::payloads::MemoryUsage::Staging as u8;
             let use_slabs = vram_dma_xfer_enabled() && fast_as_build_enabled();
+            let slab_tier = choose_buffer_slab_tier(
+                is_staging,
+                size,
+                use_slabs,
+                wave28_large_slab_opt_enabled(),
+            );
             if is_staging {
-                if use_slabs && size <= STAGING_SLAB_MAX_ALLOC {
-                    st.ensure_staging_slab()?;
-                    let slab_alloc = size.next_multiple_of(256);
-                    let sub = st
-                        .staging_slab
-                        .as_mut()
-                        .and_then(|s| s.free.alloc(slab_alloc, 256).map(|off| (off, s.base_va + off)));
-                    if let Some((offset, base_va)) = sub {
-                        st.buffers.insert(
-                            id,
-                            DirectBuffer {
-                                backing: BufferBacking::StagingSlab {
-                                    offset,
-                                    size: slab_alloc,
+                match slab_tier {
+                    BufferSlabTier::Small => {
+                        st.ensure_staging_slab()?;
+                        let slab_alloc = size.next_multiple_of(256);
+                        let sub = st.staging_slab.as_mut().and_then(|s| {
+                            s.free.alloc(slab_alloc, 256).map(|off| (off, s.base_va + off))
+                        });
+                        if let Some((offset, base_va)) = sub {
+                            st.buffers.insert(
+                                id,
+                                DirectBuffer {
+                                    backing: BufferBacking::StagingSlab {
+                                        offset,
+                                        size: slab_alloc,
+                                    },
+                                    base_va,
+                                    logical_size: size,
+                                    is_vram: false,
+                                    gpu_touched: false,
+                                    shadow: None,
+                                    shadow_dirty_for_gpu: false,
                                 },
-                                base_va,
-                                logical_size: size,
-                                is_vram: false,
-                                gpu_touched: false,
-                                shadow: None,
-                                shadow_dirty_for_gpu: false,
-                            },
-                        );
-                        return Ok(());
+                            );
+                            return Ok(());
+                        }
                     }
+                    BufferSlabTier::Large => {
+                        if st.ensure_large_staging_slab().is_ok() {
+                            let slab_alloc = size.next_multiple_of(4096);
+                            let sub = st.large_staging_slab.as_mut().and_then(|s| {
+                                s.free.alloc(slab_alloc, 4096).map(|off| (off, s.base_va + off))
+                            });
+                            if let Some((offset, base_va)) = sub {
+                                st.buffers.insert(
+                                    id,
+                                    DirectBuffer {
+                                        backing: BufferBacking::LargeStagingSlab {
+                                            offset,
+                                            size: slab_alloc,
+                                        },
+                                        base_va,
+                                        logical_size: size,
+                                        is_vram: false,
+                                        gpu_touched: false,
+                                        shadow: None,
+                                        shadow_dirty_for_gpu: false,
+                                    },
+                                );
+                                return Ok(());
+                            }
+                        }
+                    }
+                    BufferSlabTier::Dedicated => {}
                 }
                 let alloc_size =
                     align_up(size.max(PAGE_SIZE), PAGE_SIZE).ok_or("buffer size overflow")?;
@@ -8908,31 +9062,59 @@ mod hw {
                 return Ok(());
             }
 
-            if use_slabs && size <= VRAM_SLAB_MAX_ALLOC {
-                st.ensure_vram_slab()?;
-                let slab_alloc = size.next_multiple_of(256);
-                let sub = st
-                    .vram_slab
-                    .as_mut()
-                    .and_then(|s| s.free.alloc(slab_alloc, 256).map(|off| (off, s.base_va + off)));
-                if let Some((offset, base_va)) = sub {
-                    st.buffers.insert(
-                        id,
-                        DirectBuffer {
-                            backing: BufferBacking::VramSlab {
-                                offset,
-                                size: slab_alloc,
+            match slab_tier {
+                BufferSlabTier::Small => {
+                    st.ensure_vram_slab()?;
+                    let slab_alloc = size.next_multiple_of(256);
+                    let sub = st.vram_slab.as_mut().and_then(|s| {
+                        s.free.alloc(slab_alloc, 256).map(|off| (off, s.base_va + off))
+                    });
+                    if let Some((offset, base_va)) = sub {
+                        st.buffers.insert(
+                            id,
+                            DirectBuffer {
+                                backing: BufferBacking::VramSlab {
+                                    offset,
+                                    size: slab_alloc,
+                                },
+                                base_va,
+                                logical_size: size,
+                                is_vram: true,
+                                gpu_touched: false,
+                                shadow: None,
+                                shadow_dirty_for_gpu: false,
                             },
-                            base_va,
-                            logical_size: size,
-                            is_vram: true,
-                            gpu_touched: false,
-                            shadow: None,
-                            shadow_dirty_for_gpu: false,
-                        },
-                    );
-                    return Ok(());
+                        );
+                        return Ok(());
+                    }
                 }
+                BufferSlabTier::Large => {
+                    if st.ensure_large_vram_slab().is_ok() {
+                        let slab_alloc = size.next_multiple_of(4096);
+                        let sub = st.large_vram_slab.as_mut().and_then(|s| {
+                            s.free.alloc(slab_alloc, 4096).map(|off| (off, s.base_va + off))
+                        });
+                        if let Some((offset, base_va)) = sub {
+                            st.buffers.insert(
+                                id,
+                                DirectBuffer {
+                                    backing: BufferBacking::LargeVramSlab {
+                                        offset,
+                                        size: slab_alloc,
+                                    },
+                                    base_va,
+                                    logical_size: size,
+                                    is_vram: true,
+                                    gpu_touched: false,
+                                    shadow: None,
+                                    shadow_dirty_for_gpu: false,
+                                },
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
+                BufferSlabTier::Dedicated => {}
             }
 
             let alloc_size =
@@ -8985,8 +9167,18 @@ mod hw {
                                 slab.free.free(offset, size);
                             }
                         }
+                        BufferBacking::LargeVramSlab { offset, size } => {
+                            if let Some(slab) = st.large_vram_slab.as_mut() {
+                                slab.free.free(offset, size);
+                            }
+                        }
                         BufferBacking::StagingSlab { offset, size } => {
                             if let Some(slab) = st.staging_slab.as_mut() {
+                                slab.free.free(offset, size);
+                            }
+                        }
+                        BufferBacking::LargeStagingSlab { offset, size } => {
+                            if let Some(slab) = st.large_staging_slab.as_mut() {
                                 slab.free.free(offset, size);
                             }
                         }
@@ -9513,6 +9705,7 @@ mod hw {
                     ps_vgprs: base_state.ps_vgprs,
                     ps_lds_bytes: base_state.ps_lds_bytes,
                     ps_scratch: base_state.ps_scratch,
+                    ps_scratch_dwords: fs_bin.scratch_dwords,
                     ps_wave64_safe: fs_bin.wave64_safe,
                 },
             );
@@ -9522,6 +9715,7 @@ mod hw {
                     _vs_bo: vs_bo,
                     vs_abi: vs_bin.abi,
                     ps_abi: fs_bin.abi,
+                    vs_scratch_dwords: vs_bin.scratch_dwords,
                     fs_spirv: fs.to_vec(),
                     fs_func,
                     fs_f32_output_mask,
@@ -9721,6 +9915,49 @@ mod hw {
             }
             // Query pools MUST be in system/GTT memory (`flags = 0`, NOT `BO_VRAM`)
             // so `bo.read()` / CPU mmap works cleanly on FreeBSD `atrium_gpu_amd`.
+            let use_slabs = vram_dma_xfer_enabled() && fast_as_build_enabled();
+            if should_use_query_pool_staging_slab(
+                use_slabs,
+                alloc_size,
+                wave28_large_slab_opt_enabled(),
+            ) && st.ensure_staging_slab().is_ok()
+            {
+                let sub = st.staging_slab.as_mut().and_then(|s| {
+                    s.free
+                        .alloc(alloc_size, PAGE_SIZE)
+                        .map(|off| (off, s.base_va + off))
+                });
+                if let Some((offset, gpu_va)) = sub {
+                    if byte_len > 0 {
+                        let s = st.staging_slab.as_mut().unwrap();
+                        if let Some(m) = s.mapped.as_mut() {
+                            let start = usize::try_from(offset)
+                                .map_err(|_| "query pool slab offset overflow")?;
+                            let end = start
+                                .checked_add(byte_len)
+                                .filter(|&e| e <= m.as_slice().len())
+                                .ok_or("query pool slab init out of range")?;
+                            m.as_mut_slice()[start..end].fill(0);
+                        } else {
+                            let zeros = vec![0u8; byte_len];
+                            s.bo.write(offset, &zeros)
+                                .map_err(|e| format!("query pool slab zero init failed: {e}"))?;
+                        }
+                    }
+                    st.query_pools.insert(
+                        id,
+                        DirectQueryPool {
+                            query_type,
+                            query_count,
+                            backing: QueryPoolBacking::StagingSlab { offset, alloc_size },
+                            gpu_va,
+                            byte_len,
+                            written: vec![false; query_count as usize],
+                        },
+                    );
+                    return Ok(());
+                }
+            }
             let bo = st
                 .vm
                 .alloc(alloc_size, 0)
@@ -9741,8 +9978,7 @@ mod hw {
                 DirectQueryPool {
                     query_type,
                     query_count,
-                    bo: bo_static,
-                    mapped,
+                    backing: QueryPoolBacking::Dedicated { mapped, bo: bo_static },
                     gpu_va,
                     byte_len,
                     written: vec![false; query_count as usize],
@@ -9753,7 +9989,13 @@ mod hw {
 
         fn destroy_query_pool(&self, id: ResourceId) {
             if let Ok(mut st) = self.state() {
-                st.query_pools.remove(&id);
+                if let Some(qp) = st.query_pools.remove(&id) {
+                    if let QueryPoolBacking::StagingSlab { offset, alloc_size } = qp.backing {
+                        if let Some(s) = st.staging_slab.as_mut() {
+                            s.free.free(offset, alloc_size);
+                        }
+                    }
+                }
             }
         }
 
@@ -9792,8 +10034,12 @@ mod hw {
             first_query: u32,
             query_count: u32,
         ) -> Result<(), String> {
-            let qp = st
-                .query_pools
+            let DirectState {
+                query_pools,
+                staging_slab,
+                ..
+            } = st;
+            let qp = query_pools
                 .get_mut(&id)
                 .ok_or_else(|| format!("unknown query pool {}", id.raw()))?;
             let end = first_query
@@ -9807,13 +10053,37 @@ mod hw {
             let byte_off = (first_query as usize) * slot_bytes;
             let byte_len = (query_count as usize) * slot_bytes;
             if byte_len > 0 {
-                if let Some(m) = qp.mapped.as_mut() {
-                    m.as_mut_slice()[byte_off..byte_off + byte_len].fill(0);
-                } else {
-                    let zeros = vec![0u8; byte_len];
-                    qp.bo
-                        .write(byte_off as u64, &zeros)
-                        .map_err(|e| format!("query pool zero reset failed: {e}"))?;
+                match &mut qp.backing {
+                    QueryPoolBacking::Dedicated { mapped, bo } => {
+                        if let Some(m) = mapped.as_mut() {
+                            m.as_mut_slice()[byte_off..byte_off + byte_len].fill(0);
+                        } else {
+                            let zeros = vec![0u8; byte_len];
+                            bo.write(byte_off as u64, &zeros)
+                                .map_err(|e| format!("query pool zero reset failed: {e}"))?;
+                        }
+                    }
+                    QueryPoolBacking::StagingSlab { offset, .. } => {
+                        let s = staging_slab
+                            .as_mut()
+                            .ok_or("staging_slab missing for query pool")?;
+                        let s_off = offset
+                            .checked_add(byte_off as u64)
+                            .ok_or("query pool slab reset offset overflow")?;
+                        if let Some(m) = s.mapped.as_mut() {
+                            let start = usize::try_from(s_off)
+                                .map_err(|_| "query pool slab offset overflow")?;
+                            let e = start
+                                .checked_add(byte_len)
+                                .filter(|&e| e <= m.as_slice().len())
+                                .ok_or("query pool slab reset out of range")?;
+                            m.as_mut_slice()[start..e].fill(0);
+                        } else {
+                            let zeros = vec![0u8; byte_len];
+                            s.bo.write(s_off, &zeros)
+                                .map_err(|e| format!("query pool slab zero reset failed: {e}"))?;
+                        }
+                    }
                 }
             }
             qp.written[first_query as usize..end as usize].fill(false);
@@ -9836,12 +10106,33 @@ mod hw {
                 .ok_or("query results range out of bounds")?;
             let mut raw = vec![0u8; qp.byte_len];
             if qp.byte_len > 0 {
-                if let Some(m) = qp.mapped.as_ref() {
-                    raw.copy_from_slice(&m.as_slice()[..qp.byte_len]);
-                } else {
-                    qp.bo
-                        .read(0, &mut raw)
-                        .map_err(|e| format!("query pool read failed: {e}"))?;
+                match &qp.backing {
+                    QueryPoolBacking::Dedicated { mapped, bo } => {
+                        if let Some(m) = mapped.as_ref() {
+                            raw.copy_from_slice(&m.as_slice()[..qp.byte_len]);
+                        } else {
+                            bo.read(0, &mut raw)
+                                .map_err(|e| format!("query pool read failed: {e}"))?;
+                        }
+                    }
+                    QueryPoolBacking::StagingSlab { offset, .. } => {
+                        let s = st
+                            .staging_slab
+                            .as_ref()
+                            .ok_or("staging_slab missing for query pool")?;
+                        if let Some(m) = s.mapped.as_ref() {
+                            let start = usize::try_from(*offset)
+                                .map_err(|_| "query pool slab offset overflow")?;
+                            let end = start
+                                .checked_add(qp.byte_len)
+                                .filter(|&e| e <= m.as_slice().len())
+                                .ok_or("query pool slab read out of range")?;
+                            raw.copy_from_slice(&m.as_slice()[start..end]);
+                        } else {
+                            s.bo.read(*offset, &mut raw)
+                                .map_err(|e| format!("query pool slab read failed: {e}"))?;
+                        }
+                    }
                 }
             }
             resolve_query_results(qp.query_type, &raw, &qp.written, first_query, query_count)
@@ -10568,9 +10859,13 @@ mod tests {
 
         // SBT validation
         assert!(validate_sbt_region("Miss", 0, 32, 32).is_err());
-        assert!(validate_sbt_region("Miss", 0x1000, 0, 32).is_err());
+        assert_eq!(validate_sbt_region("Miss", 0x1000, 0, 32), Ok(true));
+        assert!(validate_sbt_region("Miss", 0x1000, 2, 32).is_err());
+        assert!(validate_sbt_region("Miss", 0x1000, 64, 32).is_err());
+        assert!(validate_sbt_region("Miss", 0x1000, 0, 2).is_err());
         assert!(validate_sbt_region("Miss", 0x1002, 32, 32).is_err());
-        assert!(validate_sbt_region("Miss", 0, 0, 0).is_ok());
+        assert_eq!(validate_sbt_region("Miss", 0x1000, 32, 0), Ok(false));
+        assert_eq!(validate_sbt_region("Miss", 0, 0, 0), Ok(false));
 
         // Sampler rejects unknown filter, address, mip, anisotropy > 1, compare_enable != 0
         let base_samp = SamplerCreatePayload {

@@ -282,10 +282,10 @@ fn scan_special(r: &Region, off_uses: &mut HashMap<ValueId, usize>, extracts: &m
     for n in r {
         match n {
             Node::Inst(i) => match &i.op {
-                Op::Load(_, o)
-                | Op::Store(_, o, _)
-                | Op::Atomic(_, _, o, _)
-                | Op::AtomicCompareExchange(_, o, _, _)
+                Op::Load(Space::Buffer { .. } | Space::Push | Space::Workgroup, o)
+                | Op::Store(Space::Buffer { .. } | Space::Workgroup, o, _)
+                | Op::Atomic(_, Space::Buffer { .. } | Space::Workgroup, o, _)
+                | Op::AtomicCompareExchange(Space::Buffer { .. } | Space::Workgroup, o, _, _)
                 | Op::LoadIndexed { offset: o, .. }
                 | Op::StoreIndexed { offset: o, .. }
                 | Op::AtomicIndexed { offset: o, .. }
@@ -2139,6 +2139,19 @@ impl<'a> Isel<'a> {
                                 self.valu("V_AND_B32", O::R(d, c as u8), vec![O::Imm(mask), O::R(s, 0)], 0);
                             }
                         }
+                    } else if ty == Ty::BOOL {
+                        if byte_off % 4 != 0 {
+                            return unsup("unaligned private bool load");
+                        }
+                        let base = (byte_off / 4) as usize;
+                        let s = slots.get(base).copied().ok_or_else(|| {
+                            Error::Unsupported(format!(
+                                "constant offset {byte_off} out of range for {space:?} slot ({} dwords)",
+                                slots.len()
+                            ))
+                        })?;
+                        let d = self.def_s(r);
+                        self.valu("V_CMP_NE_U32", O::R(d, 0), vec![O::R(s, 0), O::Imm(0)], 0);
                     } else {
                         if byte_off % 4 != 0 {
                             return unsup("unaligned private load");
@@ -2157,9 +2170,9 @@ impl<'a> Isel<'a> {
                     }
                 } else {
                     let elem_bytes = ty.scalar().bytes();
-                    let d = self.def_v(r);
                     let off_v = self.src(*off, 0)?;
                     if elem_bytes < 4 {
+                        let d = self.def_v(r);
                         let mask = (1u32 << (elem_bytes * 8)) - 1;
                         for c in 0..ty.comps() {
                             let elem_off = if c == 0 {
@@ -2186,7 +2199,20 @@ impl<'a> Isel<'a> {
                             self.valu("V_LSHRREV_B32", shifted, vec![bit_shift, w], 0);
                             self.valu("V_AND_B32", O::R(d, c as u8), vec![O::Imm(mask), shifted], 0);
                         }
+                    } else if ty == Ty::BOOL {
+                        let word_idx = O::R(self.vreg(Class::V, 1), 0);
+                        self.valu("V_LSHRREV_B32", word_idx, vec![O::Imm(2), off_v], 0);
+                        let raw_v = O::R(self.vreg(Class::V, 1), 0);
+                        self.valu("V_MOV_B32", raw_v, vec![O::Imm(0)], 0);
+                        for (k, &vr) in slots.iter().enumerate() {
+                            let eq = O::R(self.vreg(Class::S, 1), 0);
+                            self.valu("V_CMP_EQ_U32", eq, vec![word_idx, O::Imm(k as u32)], 0);
+                            self.valu("V_CNDMASK_B32", raw_v, vec![raw_v, O::R(vr, 0), eq], 0);
+                        }
+                        let d = self.def_s(r);
+                        self.valu("V_CMP_NE_U32", O::R(d, 0), vec![raw_v, O::Imm(0)], 0);
                     } else {
+                        let d = self.def_v(r);
                         let word_idx = O::R(self.vreg(Class::V, 1), 0);
                         self.valu("V_LSHRREV_B32", word_idx, vec![O::Imm(2), off_v], 0);
                         for c in 0..n as usize {
@@ -2247,7 +2273,18 @@ impl<'a> Isel<'a> {
                         }
                         let base = (byte_off / 4) as usize;
                         for c in 0..n as usize {
-                            let s = self.src(*v, c as u8)?;
+                            let s = if ty == Ty::BOOL {
+                                match self.src(*v, 0)? {
+                                    O::Imm(b) => O::Imm(u32::from(b != 0)),
+                                    m => {
+                                        let vg = O::R(self.vreg(Class::V, 1), 0);
+                                        self.valu("V_CNDMASK_B32", vg, vec![O::Imm(0), O::Imm(1), m], 0);
+                                        vg
+                                    }
+                                }
+                            } else {
+                                self.src(*v, c as u8)?
+                            };
                             let dst = *slots.get(base + c).ok_or_else(|| {
                                 Error::Unsupported(format!(
                                     "constant offset {byte_off} out of range for {space:?} slot ({} dwords)",
@@ -2303,7 +2340,18 @@ impl<'a> Isel<'a> {
                         let word_idx = O::R(self.vreg(Class::V, 1), 0);
                         self.valu("V_LSHRREV_B32", word_idx, vec![O::Imm(2), off_v], 0);
                         for c in 0..n as usize {
-                            let s = self.src(*v, c as u8)?;
+                            let s = if ty == Ty::BOOL {
+                                match self.src(*v, 0)? {
+                                    O::Imm(b) => O::Imm(u32::from(b != 0)),
+                                    m => {
+                                        let vg = O::R(self.vreg(Class::V, 1), 0);
+                                        self.valu("V_CNDMASK_B32", vg, vec![O::Imm(0), O::Imm(1), m], 0);
+                                        vg
+                                    }
+                                }
+                            } else {
+                                self.src(*v, c as u8)?
+                            };
                             for (k, &dst) in slots.iter().enumerate() {
                                 if k < c {
                                     continue;
