@@ -1122,6 +1122,200 @@ fn spv_w9_closest_hit() -> Vec<u8> {
     assemble(b)
 }
 
+fn spv_w10_raygen() -> Vec<u8> {
+    let mut b = Builder::new();
+    b.set_version(1, 5);
+    b.extension("SPV_KHR_ray_tracing");
+    b.capability(Capability::Shader);
+    b.capability(Capability::RayTracingKHR);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let u32_t = b.type_int(32, 0);
+    let f32_t = b.type_float(32, None);
+    let v3u = b.type_vector(u32_t, 3);
+    let v3f = b.type_vector(f32_t, 3);
+    let v4f = b.type_vector(f32_t, 4);
+    let as_t = b.type_acceleration_structure_khr();
+
+    let p_as = b.type_pointer(None, StorageClass::UniformConstant, as_t);
+    let v_as = b.variable(p_as, None, StorageClass::UniformConstant, None);
+    b.decorate(v_as, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(v_as, Decoration::Binding, [Operand::LiteralBit32(0)]);
+
+    let arr_in = b.type_runtime_array(v4f);
+    b.decorate(arr_in, Decoration::ArrayStride, [Operand::LiteralBit32(16)]);
+    let st_in = b.type_struct([arr_in]);
+    b.decorate(st_in, Decoration::Block, []);
+    b.member_decorate(st_in, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_st_in = b.type_pointer(None, StorageClass::StorageBuffer, st_in);
+    let p_v4f = b.type_pointer(None, StorageClass::StorageBuffer, v4f);
+    let ssbo_rays = b.variable(p_st_in, None, StorageClass::StorageBuffer, None);
+    b.decorate(ssbo_rays, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(ssbo_rays, Decoration::Binding, [Operand::LiteralBit32(1)]);
+
+    let arr_out = b.type_runtime_array(u32_t);
+    b.decorate(arr_out, Decoration::ArrayStride, [Operand::LiteralBit32(4)]);
+    let st_out = b.type_struct([arr_out]);
+    b.decorate(st_out, Decoration::Block, []);
+    b.member_decorate(st_out, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_st_out = b.type_pointer(None, StorageClass::StorageBuffer, st_out);
+    let p_u32 = b.type_pointer(None, StorageClass::StorageBuffer, u32_t);
+    let ssbo_out = b.variable(p_st_out, None, StorageClass::StorageBuffer, None);
+    b.decorate(ssbo_out, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(ssbo_out, Decoration::Binding, [Operand::LiteralBit32(2)]);
+
+    let p_pay = b.type_pointer(None, StorageClass::RayPayloadKHR, u32_t);
+    let v_pay = b.variable(p_pay, None, StorageClass::RayPayloadKHR, None);
+    b.decorate(v_pay, Decoration::Location, [Operand::LiteralBit32(0)]);
+
+    let p_in3u = b.type_pointer(None, StorageClass::Input, v3u);
+    let v_lid = b.variable(p_in3u, None, StorageClass::Input, None);
+    let v_lsz = b.variable(p_in3u, None, StorageClass::Input, None);
+    b.decorate(v_lid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::LaunchIdKHR)]);
+    b.decorate(v_lsz, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::LaunchSizeKHR)]);
+
+    let c0 = b.constant_bit32(u32_t, 0);
+    let c1 = b.constant_bit32(u32_t, 1);
+    let cmask_prim = b.constant_bit32(u32_t, 0x01);
+    let cf0 = b.constant_bit32(f32_t, 0.0f32.to_bits());
+    let cfn1 = b.constant_bit32(f32_t, (-1.0f32).to_bits());
+    let ctmin = b.constant_bit32(f32_t, 0.001f32.to_bits());
+    let ctmax = b.constant_bit32(f32_t, 20.0f32.to_bits());
+    let dir = b.constant_composite(v3f, [cf0, cf0, cfn1]);
+
+    let fn_t = b.type_function(void, []);
+    let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let accel = b.load(as_t, None, v_as, None, []).unwrap();
+    let lid = b.load(v3u, None, v_lid, None, []).unwrap();
+    let lsz = b.load(v3u, None, v_lsz, None, []).unwrap();
+    let lx = b.composite_extract(u32_t, None, lid, [0]).unwrap();
+    let ly = b.composite_extract(u32_t, None, lid, [1]).unwrap();
+    let lw = b.composite_extract(u32_t, None, lsz, [0]).unwrap();
+    let row_off = b.i_mul(u32_t, None, ly, lw).unwrap();
+    let idx = b.i_add(u32_t, None, row_off, lx).unwrap();
+    let pr = b.access_chain(p_v4f, None, ssbo_rays, [c0, idx]).unwrap();
+    let r4 = b.load(v4f, None, pr, None, []).unwrap();
+    let rx = b.composite_extract(f32_t, None, r4, [0]).unwrap();
+    let ry = b.composite_extract(f32_t, None, r4, [1]).unwrap();
+    let rz = b.composite_extract(f32_t, None, r4, [2]).unwrap();
+    let orig = b.composite_construct(v3f, None, [rx, ry, rz]).unwrap();
+    b.store(v_pay, c0, None, []).unwrap();
+    b.trace_ray_khr(accel, c1, cmask_prim, c0, c0, c0, orig, ctmin, dir, ctmax, v_pay)
+        .unwrap();
+    let res = b.load(u32_t, None, v_pay, None, []).unwrap();
+    let po = b.access_chain(p_u32, None, ssbo_out, [c0, idx]).unwrap();
+    b.store(po, res, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(
+        ExecutionModel::RayGenerationKHR,
+        m,
+        "main",
+        [v_as, ssbo_rays, ssbo_out, v_pay, v_lid, v_lsz],
+    );
+    assemble(b)
+}
+
+fn spv_w10_miss(val: u32) -> Vec<u8> {
+    let mut b = Builder::new();
+    b.set_version(1, 5);
+    b.extension("SPV_KHR_ray_tracing");
+    b.capability(Capability::Shader);
+    b.capability(Capability::RayTracingKHR);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let u32_t = b.type_int(32, 0);
+    let p_pay = b.type_pointer(None, StorageClass::IncomingRayPayloadKHR, u32_t);
+    let v_pay = b.variable(p_pay, None, StorageClass::IncomingRayPayloadKHR, None);
+    b.decorate(v_pay, Decoration::Location, [Operand::LiteralBit32(0)]);
+    let c_val = b.constant_bit32(u32_t, val);
+    let fn_t = b.type_function(void, []);
+    let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    b.store(v_pay, c_val, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::MissKHR, m, "main", [v_pay]);
+    assemble(b)
+}
+
+fn spv_w10_closest_hit() -> Vec<u8> {
+    let mut b = Builder::new();
+    b.set_version(1, 5);
+    b.extension("SPV_KHR_ray_tracing");
+    b.capability(Capability::Shader);
+    b.capability(Capability::RayTracingKHR);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let u32_t = b.type_int(32, 0);
+    let f32_t = b.type_float(32, None);
+    let v3f = b.type_vector(f32_t, 3);
+    let as_t = b.type_acceleration_structure_khr();
+
+    let p_as = b.type_pointer(None, StorageClass::UniformConstant, as_t);
+    let v_as = b.variable(p_as, None, StorageClass::UniformConstant, None);
+    b.decorate(v_as, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(v_as, Decoration::Binding, [Operand::LiteralBit32(0)]);
+
+    let p_pay_in = b.type_pointer(None, StorageClass::IncomingRayPayloadKHR, u32_t);
+    let v_pay_in = b.variable(p_pay_in, None, StorageClass::IncomingRayPayloadKHR, None);
+    b.decorate(v_pay_in, Decoration::Location, [Operand::LiteralBit32(0)]);
+
+    let p_pay_sh = b.type_pointer(None, StorageClass::RayPayloadKHR, u32_t);
+    let v_pay_sh = b.variable(p_pay_sh, None, StorageClass::RayPayloadKHR, None);
+    b.decorate(v_pay_sh, Decoration::Location, [Operand::LiteralBit32(1)]);
+
+    let p_in_v3f = b.type_pointer(None, StorageClass::Input, v3f);
+    let v_orig = b.variable(p_in_v3f, None, StorageClass::Input, None);
+    b.decorate(v_orig, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::WorldRayOriginKHR)]);
+    let v_dir = b.variable(p_in_v3f, None, StorageClass::Input, None);
+    b.decorate(v_dir, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::WorldRayDirectionKHR)]);
+
+    let p_in_f32 = b.type_pointer(None, StorageClass::Input, f32_t);
+    let v_tmax = b.variable(p_in_f32, None, StorageClass::Input, None);
+    b.decorate(v_tmax, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::RayTmaxKHR)]);
+
+    let c0 = b.constant_bit32(u32_t, 0);
+    let c1 = b.constant_bit32(u32_t, 1);
+    let c_shadowed = b.constant_bit32(u32_t, 2);
+    // TerminateOnFirstHitKHR (0x4) | SkipClosestHitShaderKHR (0x8) = 0x0c
+    let c_flags = b.constant_bit32(u32_t, 0x0c);
+    let cmask_occ = b.constant_bit32(u32_t, 0x02);
+    let cf0 = b.constant_bit32(f32_t, 0.0f32.to_bits());
+    let cf1 = b.constant_bit32(f32_t, 1.0f32.to_bits());
+    let ctmin = b.constant_bit32(f32_t, 0.01f32.to_bits());
+    let ctmax = b.constant_bit32(f32_t, 20.0f32.to_bits());
+    let sdir = b.constant_composite(v3f, [cf0, cf0, cf1]);
+
+    let fn_t = b.type_function(void, []);
+    let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let accel = b.load(as_t, None, v_as, None, []).unwrap();
+    let orig = b.load(v3f, None, v_orig, None, []).unwrap();
+    let dir = b.load(v3f, None, v_dir, None, []).unwrap();
+    let t = b.load(f32_t, None, v_tmax, None, []).unwrap();
+    let delta = b.vector_times_scalar(v3f, None, dir, t).unwrap();
+    let hit_pos = b.f_add(v3f, None, orig, delta).unwrap();
+    b.store(v_pay_sh, c_shadowed, None, []).unwrap();
+    b.trace_ray_khr(accel, c_flags, cmask_occ, c0, c0, c1, hit_pos, ctmin, sdir, ctmax, v_pay_sh)
+        .unwrap();
+    let sh_res = b.load(u32_t, None, v_pay_sh, None, []).unwrap();
+    b.store(v_pay_in, sh_res, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(
+        ExecutionModel::ClosestHitKHR,
+        m,
+        "main",
+        [v_as, v_pay_in, v_pay_sh, v_orig, v_dir, v_tmax],
+    );
+    assemble(b)
+}
+
 // ── Workload Runners ────────────────────────────────────────────────────────────
 
 fn cpu_fma(mut x: f32, iters: u32) -> f32 {
@@ -1817,16 +2011,22 @@ fn run_graphics(
     Ok(())
 }
 
-fn encode_vk_instance(blas_va: u64) -> [u8; 64] {
+fn encode_vk_instance_masked(blas_va: u64, sbt_off: u32, mask: u8) -> [u8; 64] {
     let mut out = [0u8; 64];
     // 3x4 identity matrix
     out[0..4].copy_from_slice(&1.0f32.to_le_bytes());
     out[20..24].copy_from_slice(&1.0f32.to_le_bytes());
     out[40..44].copy_from_slice(&1.0f32.to_le_bytes());
-    let custom_mask = 0xffu32 << 24;
+    let custom_mask = (mask as u32) << 24;
+    let sbt_flags = sbt_off & 0x00ff_ffff;
     out[48..52].copy_from_slice(&custom_mask.to_le_bytes());
+    out[52..56].copy_from_slice(&sbt_flags.to_le_bytes());
     out[56..64].copy_from_slice(&blas_va.to_le_bytes());
     out
+}
+
+fn encode_vk_instance(blas_va: u64) -> [u8; 64] {
+    encode_vk_instance_masked(blas_va, 0, 0xff)
 }
 
 fn run_rt_ray_query(
@@ -3655,6 +3855,558 @@ fn run_rt_pipeline(ctx: &VkCtx, timed_runs: usize) -> Result<(), String> {
     Ok(())
 }
 
+fn run_rt_multibounce(ctx: &VkCtx, timed_runs: usize) -> Result<(), String> {
+    let Some(rt_ext) = ctx.rt_pipe_ext.as_ref() else {
+        println!("W10_RT_MULTIBOUNCE SKIPPED (--skip-rt or VK_KHR_ray_tracing_pipeline unavailable)");
+        return Ok(());
+    };
+
+    let build_blas = |tris: &[f32]| -> Result<(BufAlloc, BufAlloc, BufAlloc, BufAlloc, vk::AccelerationStructureKHR, u64), String> {
+        let num_tris = tris.len() / 9;
+        let tri_bytes: Vec<u8> = tris.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let v_stage = ctx.alloc_host_buf(tri_bytes.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        ctx.write_host(&v_stage, &tri_bytes)?;
+        let v_vram = ctx.alloc_vram_buf(
+            tri_bytes.len() as u64,
+            vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+                | vk::BufferUsageFlags::TRANSFER_DST,
+        )?;
+        ctx.copy_buf_sync(&v_stage, &v_vram, tri_bytes.len() as u64)?;
+        let vva = ctx.buffer_va(v_vram.buf);
+        let blas_geom = [vk::AccelerationStructureGeometryKHR {
+            geometry_type: vk::GeometryTypeKHR::TRIANGLES,
+            flags: vk::GeometryFlagsKHR::OPAQUE,
+            geometry: vk::AccelerationStructureGeometryDataKHR {
+                triangles: vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+                    .vertex_format(vk::Format::R32G32B32_SFLOAT)
+                    .vertex_data(vk::DeviceOrHostAddressConstKHR { device_address: vva })
+                    .vertex_stride(12)
+                    .max_vertex((num_tris * 3 - 1) as u32)
+                    .index_type(vk::IndexType::NONE_KHR),
+            },
+            ..Default::default()
+        }];
+        let blas_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+            .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+            .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+            .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+            .geometries(&blas_geom);
+        let mut blas_sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+        unsafe {
+            ctx.accel_ext.get_acceleration_structure_build_sizes(
+                vk::AccelerationStructureBuildTypeKHR::DEVICE,
+                &blas_info,
+                &[num_tris as u32],
+                &mut blas_sizes,
+            );
+        }
+        let blas_buf = ctx.alloc_vram_buf(
+            blas_sizes.acceleration_structure_size,
+            vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR
+                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        )?;
+        let scratch_sz = blas_sizes.build_scratch_size.max(4096) + ctx.scratch_align;
+        let scratch_buf = ctx.alloc_vram_buf(
+            scratch_sz,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        )?;
+        let scratch_va = (ctx.buffer_va(scratch_buf.buf) + ctx.scratch_align - 1) & !(ctx.scratch_align - 1);
+        let blas = unsafe {
+            ctx.accel_ext.create_acceleration_structure(
+                &vk::AccelerationStructureCreateInfoKHR::default()
+                    .buffer(blas_buf.buf)
+                    .size(blas_sizes.acceleration_structure_size)
+                    .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL),
+                None,
+            )
+        }
+        .map_err(|e| format!("W10 create_as(BLAS): {e:?}"))?;
+        let mut blas_cmd = blas_info;
+        blas_cmd.dst_acceleration_structure = blas;
+        blas_cmd.scratch_data = vk::DeviceOrHostAddressKHR {
+            device_address: scratch_va,
+        };
+        let blas_ranges = [vk::AccelerationStructureBuildRangeInfoKHR {
+            primitive_count: num_tris as u32,
+            ..Default::default()
+        }];
+        ctx.submit_sync(|cb| unsafe {
+            ctx.accel_ext
+                .cmd_build_acceleration_structures(cb, &[blas_cmd], &[&blas_ranges[..]]);
+        })?;
+        let blas_va = unsafe {
+            ctx.accel_ext.get_acceleration_structure_device_address(
+                &vk::AccelerationStructureDeviceAddressInfoKHR::default()
+                    .acceleration_structure(blas),
+            )
+        };
+        Ok((v_stage, v_vram, blas_buf, scratch_buf, blas, blas_va))
+    };
+
+    let as_build_t0 = Instant::now();
+    // Receiver plane (2 tris, [-0.8, 0.8]^2 at z = -2.0).
+    let recv_tris: Vec<f32> = vec![
+        -0.8, -0.8, -2.0, 0.8, -0.8, -2.0, 0.8, 0.8, -2.0,
+        -0.8, -0.8, -2.0, 0.8, 0.8, -2.0, -0.8, 0.8, -2.0,
+    ];
+    let (v0_s, v0_v, b0_buf, b0_scr, blas0, blas0_va) = build_blas(&recv_tris)?;
+
+    // Occluder mesh (16x16 quads = 512 tris across [-0.5, 0.5]^2 at z ~ -1.0).
+    let mut occ_tris = Vec::with_capacity(512 * 9);
+    let dx = 1.0f32 / 16.0;
+    let dy = 1.0f32 / 16.0;
+    for row in 0..16u32 {
+        for col in 0..16u32 {
+            let x0 = -0.5 + (col as f32) * dx;
+            let x1 = x0 + dx;
+            let y0 = -0.5 + (row as f32) * dy;
+            let y1 = y0 + dy;
+            let z = -1.0 - 0.1 * ((row & 1) as f32);
+            occ_tris.extend_from_slice(&[x0, y0, z, x1, y0, z, x1, y1, z]);
+            occ_tris.extend_from_slice(&[x0, y0, z, x1, y1, z, x0, y1, z]);
+        }
+    }
+    let (v1_s, v1_v, b1_buf, b1_scr, blas1, blas1_va) = build_blas(&occ_tris)?;
+    let num_tris = recv_tris.len() / 9 + occ_tris.len() / 9;
+
+    let mut inst_bytes = Vec::with_capacity(128);
+    inst_bytes.extend_from_slice(&encode_vk_instance_masked(blas0_va, 0, 0x01));
+    inst_bytes.extend_from_slice(&encode_vk_instance_masked(blas1_va, 0, 0x02));
+    let inst_stage = ctx.alloc_host_buf(256, vk::BufferUsageFlags::TRANSFER_SRC)?;
+    ctx.write_host(&inst_stage, &inst_bytes)?;
+    let inst_vram = ctx.alloc_vram_buf(
+        256,
+        vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+            | vk::BufferUsageFlags::TRANSFER_DST,
+    )?;
+    ctx.copy_buf_sync(&inst_stage, &inst_vram, 128)?;
+    let iva = ctx.buffer_va(inst_vram.buf);
+    let tlas_geom = [vk::AccelerationStructureGeometryKHR {
+        geometry_type: vk::GeometryTypeKHR::INSTANCES,
+        geometry: vk::AccelerationStructureGeometryDataKHR {
+            instances: vk::AccelerationStructureGeometryInstancesDataKHR::default()
+                .array_of_pointers(false)
+                .data(vk::DeviceOrHostAddressConstKHR { device_address: iva }),
+        },
+        ..Default::default()
+    }];
+    let tlas_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+        .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
+        .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+        .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+        .geometries(&tlas_geom);
+    let mut tlas_sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+    unsafe {
+        ctx.accel_ext.get_acceleration_structure_build_sizes(
+            vk::AccelerationStructureBuildTypeKHR::DEVICE,
+            &tlas_info,
+            &[2u32],
+            &mut tlas_sizes,
+        );
+    }
+    let tlas_buf = ctx.alloc_vram_buf(
+        tlas_sizes.acceleration_structure_size,
+        vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+    )?;
+    let tlas_scratch = ctx.alloc_vram_buf(
+        tlas_sizes.build_scratch_size.max(4096) + ctx.scratch_align,
+        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+    )?;
+    let tlas_scratch_va =
+        (ctx.buffer_va(tlas_scratch.buf) + ctx.scratch_align - 1) & !(ctx.scratch_align - 1);
+    let tlas = unsafe {
+        ctx.accel_ext.create_acceleration_structure(
+            &vk::AccelerationStructureCreateInfoKHR::default()
+                .buffer(tlas_buf.buf)
+                .size(tlas_sizes.acceleration_structure_size)
+                .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL),
+            None,
+        )
+    }
+    .map_err(|e| format!("W10 create_as(TLAS): {e:?}"))?;
+    let mut tlas_cmd = tlas_info;
+    tlas_cmd.dst_acceleration_structure = tlas;
+    tlas_cmd.scratch_data = vk::DeviceOrHostAddressKHR {
+        device_address: tlas_scratch_va,
+    };
+    let tlas_ranges = [vk::AccelerationStructureBuildRangeInfoKHR {
+        primitive_count: 2,
+        ..Default::default()
+    }];
+    ctx.submit_sync(|cb| unsafe {
+        ctx.accel_ext
+            .cmd_build_acceleration_structures(cb, &[tlas_cmd], &[&tlas_ranges[..]]);
+    })?;
+    let as_build_us = as_build_t0.elapsed().as_secs_f64() * 1_000_000.0;
+
+    let dim = RT_HEAVY_DIM;
+    let n_rays = (dim * dim) as usize;
+    let mut ray_bytes = Vec::with_capacity(n_rays * 16);
+    let mut coords = Vec::with_capacity(n_rays);
+    for gy in 0..dim {
+        for gx in 0..dim {
+            let rx = -0.95 + (gx as f32 + 0.5) * (1.90 / dim as f32);
+            let ry = -0.95 + (gy as f32 + 0.5) * (1.90 / dim as f32);
+            coords.push((rx, ry));
+            for f in [rx, ry, 0.0f32, 0.0f32] {
+                ray_bytes.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+    }
+    let ray_stage = ctx.alloc_host_buf((n_rays * 16) as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
+    ctx.write_host(&ray_stage, &ray_bytes)?;
+    let ray_vram = ctx.alloc_vram_buf(
+        (n_rays * 16) as u64,
+        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+    )?;
+    ctx.copy_buf_sync(&ray_stage, &ray_vram, (n_rays * 16) as u64)?;
+    let out_vram = ctx.alloc_vram_buf(
+        (n_rays * 4) as u64,
+        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+    )?;
+    let out_stage = ctx.alloc_host_buf((n_rays * 4) as u64, vk::BufferUsageFlags::TRANSFER_DST)?;
+
+    let cold_t0 = Instant::now();
+    let rg_mod = ctx.create_shader(&spv_w10_raygen())?;
+    let ms0_mod = ctx.create_shader(&spv_w10_miss(1))?;
+    let ms1_mod = ctx.create_shader(&spv_w10_miss(3))?;
+    let ch_mod = ctx.create_shader(&spv_w10_closest_hit())?;
+
+    let bindings = [
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::RAYGEN_KHR | vk::ShaderStageFlags::CLOSEST_HIT_KHR),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::RAYGEN_KHR),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(2)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::RAYGEN_KHR),
+    ];
+    let dsl = unsafe {
+        ctx.device.create_descriptor_set_layout(
+            &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+            None,
+        )
+    }
+    .map_err(|e| format!("W10 create_dsl: {e:?}"))?;
+    let pl = unsafe {
+        ctx.device.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default().set_layouts(&[dsl]),
+            None,
+        )
+    }
+    .map_err(|e| format!("W10 create_pl: {e:?}"))?;
+
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::RAYGEN_KHR)
+            .module(rg_mod)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::MISS_KHR)
+            .module(ms0_mod)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::MISS_KHR)
+            .module(ms1_mod)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::CLOSEST_HIT_KHR)
+            .module(ch_mod)
+            .name(c"main"),
+    ];
+    let groups = [
+        vk::RayTracingShaderGroupCreateInfoKHR::default()
+            .ty(vk::RayTracingShaderGroupTypeKHR::GENERAL)
+            .general_shader(0)
+            .closest_hit_shader(vk::SHADER_UNUSED_KHR)
+            .any_hit_shader(vk::SHADER_UNUSED_KHR)
+            .intersection_shader(vk::SHADER_UNUSED_KHR),
+        vk::RayTracingShaderGroupCreateInfoKHR::default()
+            .ty(vk::RayTracingShaderGroupTypeKHR::GENERAL)
+            .general_shader(1)
+            .closest_hit_shader(vk::SHADER_UNUSED_KHR)
+            .any_hit_shader(vk::SHADER_UNUSED_KHR)
+            .intersection_shader(vk::SHADER_UNUSED_KHR),
+        vk::RayTracingShaderGroupCreateInfoKHR::default()
+            .ty(vk::RayTracingShaderGroupTypeKHR::GENERAL)
+            .general_shader(2)
+            .closest_hit_shader(vk::SHADER_UNUSED_KHR)
+            .any_hit_shader(vk::SHADER_UNUSED_KHR)
+            .intersection_shader(vk::SHADER_UNUSED_KHR),
+        vk::RayTracingShaderGroupCreateInfoKHR::default()
+            .ty(vk::RayTracingShaderGroupTypeKHR::TRIANGLES_HIT_GROUP)
+            .general_shader(vk::SHADER_UNUSED_KHR)
+            .closest_hit_shader(3)
+            .any_hit_shader(vk::SHADER_UNUSED_KHR)
+            .intersection_shader(vk::SHADER_UNUSED_KHR),
+    ];
+    let rt_ci = vk::RayTracingPipelineCreateInfoKHR::default()
+        .stages(&stages)
+        .groups(&groups)
+        .max_pipeline_ray_recursion_depth(2)
+        .layout(pl);
+    let pipe = unsafe {
+        rt_ext.create_ray_tracing_pipelines(
+            vk::DeferredOperationKHR::null(),
+            vk::PipelineCache::null(),
+            &[rt_ci],
+            None,
+        )
+    }
+    .map_err(|(_, e)| format!("W10 create_rt_pipelines: {e:?}"))?[0];
+    let cold_compile_us = cold_t0.elapsed().as_secs_f64() * 1_000_000.0;
+    let warm_t0 = Instant::now();
+    let pipe_warm = unsafe {
+        rt_ext.create_ray_tracing_pipelines(
+            vk::DeferredOperationKHR::null(),
+            vk::PipelineCache::null(),
+            &[rt_ci],
+            None,
+        )
+    }
+    .map_err(|(_, e)| format!("W10 create_rt_pipelines(warm): {e:?}"))?[0];
+    let warm_compile_us = warm_t0.elapsed().as_secs_f64() * 1_000_000.0;
+    unsafe { ctx.device.destroy_pipeline(pipe_warm, None) };
+
+    let handle_size = ctx.sbt_handle_size as usize;
+    let handle_align = (ctx.sbt_handle_align as usize).max(1);
+    let base_align = (ctx.sbt_base_align as usize).max(handle_align).max(64);
+    let stride = (handle_size + handle_align - 1) & !(handle_align - 1);
+    let miss_span = (2 * stride + base_align - 1) & !(base_align - 1);
+    let sbt_len = base_align + miss_span + base_align;
+    let handles = unsafe { rt_ext.get_ray_tracing_shader_group_handles(pipe, 0, 4, 4 * handle_size) }
+        .map_err(|e| format!("W10 get_rt_handles: {e:?}"))?;
+    let mut sbt_bytes = vec![0u8; sbt_len];
+    sbt_bytes[0..handle_size].copy_from_slice(&handles[0..handle_size]);
+    sbt_bytes[base_align..base_align + handle_size]
+        .copy_from_slice(&handles[handle_size..2 * handle_size]);
+    sbt_bytes[base_align + stride..base_align + stride + handle_size]
+        .copy_from_slice(&handles[2 * handle_size..3 * handle_size]);
+    sbt_bytes[base_align + miss_span..base_align + miss_span + handle_size]
+        .copy_from_slice(&handles[3 * handle_size..4 * handle_size]);
+
+    let sbt_buf = ctx.alloc_host_buf(
+        sbt_len as u64,
+        vk::BufferUsageFlags::SHADER_BINDING_TABLE_KHR
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+    )?;
+    ctx.write_host(&sbt_buf, &sbt_bytes)?;
+    let sbt_va = ctx.buffer_va(sbt_buf.buf);
+    let rg_reg = vk::StridedDeviceAddressRegionKHR {
+        device_address: sbt_va,
+        stride: stride as u64,
+        size: stride as u64,
+    };
+    let ms_reg = vk::StridedDeviceAddressRegionKHR {
+        device_address: sbt_va + base_align as u64,
+        stride: stride as u64,
+        size: (stride * 2) as u64,
+    };
+    let ht_reg = vk::StridedDeviceAddressRegionKHR {
+        device_address: sbt_va + (base_align + miss_span) as u64,
+        stride: stride as u64,
+        size: stride as u64,
+    };
+    let call_reg = vk::StridedDeviceAddressRegionKHR::default();
+
+    let dpool = unsafe {
+        ctx.device.create_descriptor_pool(
+            &vk::DescriptorPoolCreateInfo::default()
+                .max_sets(1)
+                .pool_sizes(&[
+                    vk::DescriptorPoolSize {
+                        ty: vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
+                        descriptor_count: 1,
+                    },
+                    vk::DescriptorPoolSize {
+                        ty: vk::DescriptorType::STORAGE_BUFFER,
+                        descriptor_count: 2,
+                    },
+                ]),
+            None,
+        )
+    }
+    .map_err(|e| format!("W10 create_dpool: {e:?}"))?;
+    let dset = unsafe {
+        ctx.device.allocate_descriptor_sets(
+            &vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(dpool)
+                .set_layouts(&[dsl]),
+        )
+    }
+    .map_err(|e| format!("W10 alloc_dset: {e:?}"))?[0];
+
+    let tlas_arr = [tlas];
+    let mut as_write = vk::WriteDescriptorSetAccelerationStructureKHR::default()
+        .acceleration_structures(&tlas_arr);
+    let mut w_as = vk::WriteDescriptorSet::default()
+        .dst_set(dset)
+        .dst_binding(0)
+        .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+        .push_next(&mut as_write);
+    w_as.descriptor_count = 1;
+    let ray_bi = [vk::DescriptorBufferInfo::default()
+        .buffer(ray_vram.buf)
+        .range((n_rays * 16) as u64)];
+    let out_bi = [vk::DescriptorBufferInfo::default()
+        .buffer(out_vram.buf)
+        .range((n_rays * 4) as u64)];
+    let writes = [
+        w_as,
+        vk::WriteDescriptorSet::default()
+            .dst_set(dset)
+            .dst_binding(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&ray_bi),
+        vk::WriteDescriptorSet::default()
+            .dst_set(dset)
+            .dst_binding(2)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&out_bi),
+    ];
+    unsafe { ctx.device.update_descriptor_sets(&writes, &[]) };
+
+    let qp = unsafe {
+        ctx.device.create_query_pool(
+            &vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(2),
+            None,
+        )
+    }
+    .map_err(|e| format!("W10 create_qp: {e:?}"))?;
+
+    let run_mb = || -> Result<(f64, f64), String> {
+        ctx.submit_timed(qp, |cb| unsafe {
+            ctx.device
+                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::RAY_TRACING_KHR, pipe);
+            ctx.device.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::RAY_TRACING_KHR,
+                pl,
+                0,
+                &[dset],
+                &[],
+            );
+            rt_ext.cmd_trace_rays(cb, &rg_reg, &ms_reg, &ht_reg, &call_reg, dim, dim, 1);
+            let mb = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+            ctx.device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &mb,
+                &[],
+                &[],
+            );
+        })
+    };
+
+    for _ in 0..5.min(timed_runs) {
+        let _ = run_mb()?;
+    }
+    let mut gpu_samples = Vec::with_capacity(timed_runs);
+    let mut wall_samples = Vec::with_capacity(timed_runs);
+    for _ in 0..timed_runs {
+        let (g, w) = run_mb()?;
+        gpu_samples.push(g);
+        wall_samples.push(w);
+    }
+
+    ctx.copy_buf_sync(&out_vram, &out_stage, (n_rays * 4) as u64)?;
+    let raw = ctx.read_host(&out_stage, n_rays * 4)?;
+    let mut sky = 0usize;
+    let mut shadowed = 0usize;
+    let mut lit = 0usize;
+    for i in 0..n_rays {
+        let v = u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+        let (rx, ry) = coords[i];
+        let ax = rx.abs();
+        let ay = ry.abs();
+        match v {
+            1 => {
+                sky += 1;
+                if ax < 0.8 - 1e-4 && ay < 0.8 - 1e-4 {
+                    return Err(format!("W10 ray {i} ({rx},{ry}) got sky(1) inside receiver"));
+                }
+            }
+            2 => {
+                shadowed += 1;
+                if ax > 0.5 + 1e-4 || ay > 0.5 + 1e-4 {
+                    return Err(format!("W10 ray {i} ({rx},{ry}) got shadowed(2) outside occluder"));
+                }
+            }
+            3 => {
+                lit += 1;
+                if (ax > 0.8 + 1e-4 || ay > 0.8 + 1e-4) || (ax < 0.5 - 1e-4 && ay < 0.5 - 1e-4) {
+                    return Err(format!("W10 ray {i} ({rx},{ry}) got lit(3) in invalid region"));
+                }
+            }
+            other => return Err(format!("W10 ray {i} ({rx},{ry}) unexpected payload {other}")),
+        }
+    }
+    if sky == 0 || shadowed == 0 || lit == 0 || sky + shadowed + lit != n_rays {
+        return Err(format!(
+            "W10 invalid counts: sky={sky} shadowed={shadowed} lit={lit} total={n_rays}"
+        ));
+    }
+
+    let total_rays = n_rays + shadowed + lit;
+    let (gpu_med, gpu_p95) = median_and_p95(&mut gpu_samples);
+    let (wall_med, wall_p95) = median_and_p95(&mut wall_samples);
+    let mrays_per_s = (total_rays as f64) / gpu_med;
+    println!(
+        "W10_RT_MULTIBOUNCE prim_rays={} total_rays={} tris={} sky={} shadowed={} lit={} cold_compile_us={:.1} warm_compile_us={:.1} as_build_us={:.1} gpu_med_us={:.2} gpu_p95_us={:.2} wall_med_us={:.1} wall_p95_us={:.1} mrays_s={:.2} PASS",
+        n_rays, total_rays, num_tris, sky, shadowed, lit, cold_compile_us, warm_compile_us, as_build_us, gpu_med, gpu_p95, wall_med, wall_p95, mrays_per_s
+    );
+
+    unsafe {
+        ctx.device.destroy_query_pool(qp, None);
+        ctx.device.destroy_descriptor_pool(dpool, None);
+        ctx.device.destroy_pipeline(pipe, None);
+        ctx.device.destroy_pipeline_layout(pl, None);
+        ctx.device.destroy_descriptor_set_layout(dsl, None);
+        ctx.device.destroy_shader_module(ch_mod, None);
+        ctx.device.destroy_shader_module(ms1_mod, None);
+        ctx.device.destroy_shader_module(ms0_mod, None);
+        ctx.device.destroy_shader_module(rg_mod, None);
+        ctx.accel_ext.destroy_acceleration_structure(tlas, None);
+        ctx.accel_ext.destroy_acceleration_structure(blas1, None);
+        ctx.accel_ext.destroy_acceleration_structure(blas0, None);
+    }
+    ctx.free_buf(out_stage);
+    ctx.free_buf(out_vram);
+    ctx.free_buf(ray_vram);
+    ctx.free_buf(ray_stage);
+    ctx.free_buf(tlas_scratch);
+    ctx.free_buf(tlas_buf);
+    ctx.free_buf(inst_vram);
+    ctx.free_buf(inst_stage);
+    ctx.free_buf(b1_scr);
+    ctx.free_buf(b1_buf);
+    ctx.free_buf(v1_v);
+    ctx.free_buf(v1_s);
+    ctx.free_buf(b0_scr);
+    ctx.free_buf(b0_buf);
+    ctx.free_buf(v0_v);
+    ctx.free_buf(v0_s);
+    ctx.free_buf(sbt_buf);
+    Ok(())
+}
+
 fn main() {
     let cfg = match parse_args() {
         Ok(c) => c,
@@ -3732,6 +4484,10 @@ fn main() {
         }
         if let Err(e) = run_rt_pipeline(&ctx, 30) {
             eprintln!("W9_RT_PIPELINE failed: {e}");
+            std::process::exit(1);
+        }
+        if let Err(e) = run_rt_multibounce(&ctx, 30) {
+            eprintln!("W10_RT_MULTIBOUNCE failed: {e}");
             std::process::exit(1);
         }
     }

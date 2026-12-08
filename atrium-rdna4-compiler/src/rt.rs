@@ -103,6 +103,7 @@ pub(crate) struct RayQueryRegs {
     cur_inst_id: Option<VR>,
     cur_inst_custom: Option<VR>,
     cur_sbt_off: Option<VR>,
+    cur_inst_off: Option<VR>,
     /// Candidate intersection state (`cand_t` always allocated for `ray_query_proceed`).
     cand_type: Option<VR>,
     cand_t: VR,
@@ -113,6 +114,9 @@ pub(crate) struct RayQueryRegs {
     cand_inst_id: Option<VR>,
     cand_inst_custom: Option<VR>,
     cand_sbt_off: Option<VR>,
+    cand_inst_off: Option<VR>,
+    cand_obj_orig: Option<[VR; 3]>,
+    cand_obj_dir: Option<[VR; 3]>,
     cand_front_face: Option<VR>,
     cand_opaque: Option<VR>,
     /// Committed intersection state (`None` when pruned).
@@ -125,6 +129,9 @@ pub(crate) struct RayQueryRegs {
     comm_inst_id: Option<VR>,
     comm_inst_custom: Option<VR>,
     comm_sbt_off: Option<VR>,
+    comm_inst_off: Option<VR>,
+    comm_obj_orig: Option<[VR; 3]>,
+    comm_obj_dir: Option<[VR; 3]>,
     comm_front_face: Option<VR>,
 }
 
@@ -133,6 +140,7 @@ struct RqUsedFields {
     cur_inst_id: bool,
     cur_inst_custom: bool,
     cur_sbt_off: bool,
+    cur_inst_off: bool,
     cand_type: bool,
     cand_uv: bool,
     cand_prim_id: bool,
@@ -140,6 +148,9 @@ struct RqUsedFields {
     cand_inst_id: bool,
     cand_inst_custom: bool,
     cand_sbt_off: bool,
+    cand_inst_off: bool,
+    cand_obj_orig: bool,
+    cand_obj_dir: bool,
     cand_front_face: bool,
     cand_opaque: bool,
     comm_type: bool,
@@ -150,6 +161,9 @@ struct RqUsedFields {
     comm_inst_id: bool,
     comm_inst_custom: bool,
     comm_sbt_off: bool,
+    comm_inst_off: bool,
+    comm_obj_orig: bool,
+    comm_obj_dir: bool,
     comm_front_face: bool,
     has_confirm: bool,
 }
@@ -160,6 +174,7 @@ impl RqUsedFields {
             cur_inst_id: true,
             cur_inst_custom: true,
             cur_sbt_off: true,
+            cur_inst_off: true,
             cand_type: true,
             cand_uv: true,
             cand_prim_id: true,
@@ -167,6 +182,9 @@ impl RqUsedFields {
             cand_inst_id: true,
             cand_inst_custom: true,
             cand_sbt_off: true,
+            cand_inst_off: true,
+            cand_obj_orig: true,
+            cand_obj_dir: true,
             cand_front_face: true,
             cand_opaque: true,
             comm_type: true,
@@ -177,6 +195,9 @@ impl RqUsedFields {
             comm_inst_id: true,
             comm_inst_custom: true,
             comm_sbt_off: true,
+            comm_inst_off: true,
+            comm_obj_orig: true,
+            comm_obj_dir: true,
             comm_front_face: true,
             has_confirm: true,
         }
@@ -254,16 +275,27 @@ fn scan_rq_uses(r: &[Node], rq_id: u32, const_bools: &HashMap<ValueId, bool>, us
                         RayQueryField::CandidateAabbOpaque => {
                             used.cand_opaque = true;
                         }
+                        RayQueryField::ObjectToWorldCol(_) | RayQueryField::WorldToObjectCol(_) => {
+                            if want_comm { used.comm_inst_off = true; }
+                            if want_cand { used.cand_inst_off = true; }
+                        }
+                        RayQueryField::ObjectRayOrigin => {
+                            if want_comm { used.comm_obj_orig = true; }
+                            if want_cand { used.cand_obj_orig = true; }
+                        }
+                        RayQueryField::ObjectRayDirection => {
+                            if want_comm { used.comm_obj_dir = true; }
+                            if want_cand { used.cand_obj_dir = true; }
+                        }
                         RayQueryField::WorldRayOrigin
                         | RayQueryField::WorldRayDirection
                         | RayQueryField::RayTMin
-                        | RayQueryField::RayFlags
-                        | RayQueryField::ObjectRayOrigin
-                        | RayQueryField::ObjectRayDirection => {}
+                        | RayQueryField::RayFlags => {}
                     }
                 }
                 Op::RayQueryGenerateIntersection { rq, .. } if *rq == rq_id => {
                     used.cand_type = true;
+                    used.has_confirm = true;
                 }
                 Op::RayQueryConfirmIntersection { rq, .. } if *rq == rq_id => {
                     used.has_confirm = true;
@@ -291,28 +323,37 @@ fn compute_rq_used_fields(f: &Function, rq_id: u32, rt_wave23_opt: bool) -> RqUs
     scan_rq_uses(&f.body, rq_id, &const_bools, &mut used);
     if used.has_confirm {
         used.comm_type = true;
+        if used.comm_type { used.cand_type = true; }
         if used.comm_uv { used.cand_uv = true; }
         if used.comm_prim_id { used.cand_prim_id = true; }
         if used.comm_geom_id { used.cand_geom_id = true; }
         if used.comm_inst_id { used.cand_inst_id = true; }
         if used.comm_inst_custom { used.cand_inst_custom = true; }
         if used.comm_sbt_off { used.cand_sbt_off = true; }
+        if used.comm_inst_off { used.cand_inst_off = true; }
+        if used.comm_obj_orig { used.cand_obj_orig = true; }
+        if used.comm_obj_dir { used.cand_obj_dir = true; }
         if used.comm_front_face { used.cand_front_face = true; }
     }
     used.cur_inst_id = used.comm_inst_id || used.cand_inst_id;
     used.cur_inst_custom = used.comm_inst_custom || used.cand_inst_custom;
     used.cur_sbt_off = used.comm_sbt_off || used.cand_sbt_off;
+    used.cur_inst_off = used.comm_inst_off || used.cand_inst_off;
     used
 }
 
 /// Per-element state dwords stored in lane scratch for indexed `rayQueryEXT[]` arrays.
-const RQ_STATE_DWORDS: usize = 48;
-/// Total scratch dwords per `rayQueryEXT[]` element (48 state dwords + 32 LDS stack dwords).
+const RQ_STATE_DWORDS: usize = 63;
+/// Total scratch dwords per `rayQueryEXT[]` element (63 state dwords + 32 LDS stack dwords).
 const RQ_ARRAY_ELEM_DWORDS: u32 = RQ_STATE_DWORDS as u32 + BVH_STACK_DEPTH;
-/// Total scratch bytes per `rayQueryEXT[]` element (320 bytes).
+/// Total scratch bytes per `rayQueryEXT[]` element (380 bytes).
 const RQ_ARRAY_ELEM_BYTES: u32 = RQ_ARRAY_ELEM_DWORDS * 4;
 
 fn rq_state_operands(rq: &RayQueryRegs) -> [O; RQ_STATE_DWORDS] {
+    let cand_oo = rq.cand_obj_orig.expect("all fields live for rayQueryEXT[]");
+    let cand_od = rq.cand_obj_dir.expect("all fields live for rayQueryEXT[]");
+    let comm_oo = rq.comm_obj_orig.expect("all fields live for rayQueryEXT[]");
+    let comm_od = rq.comm_obj_dir.expect("all fields live for rayQueryEXT[]");
     [
         O::R(rq.tlas_va, 0),
         O::R(rq.tlas_va, 1),
@@ -341,6 +382,7 @@ fn rq_state_operands(rq: &RayQueryRegs) -> [O; RQ_STATE_DWORDS] {
         O::R(rq.cur_inst_id.expect("all fields live for rayQueryEXT[]"), 0),
         O::R(rq.cur_inst_custom.expect("all fields live for rayQueryEXT[]"), 0),
         O::R(rq.cur_sbt_off.expect("all fields live for rayQueryEXT[]"), 0),
+        O::R(rq.cur_inst_off.expect("all fields live for rayQueryEXT[]"), 0),
         O::R(rq.cand_type.expect("all fields live for rayQueryEXT[]"), 0),
         O::R(rq.cand_t, 0),
         O::R(rq.cand_u.expect("all fields live for rayQueryEXT[]"), 0),
@@ -350,6 +392,13 @@ fn rq_state_operands(rq: &RayQueryRegs) -> [O; RQ_STATE_DWORDS] {
         O::R(rq.cand_inst_id.expect("all fields live for rayQueryEXT[]"), 0),
         O::R(rq.cand_inst_custom.expect("all fields live for rayQueryEXT[]"), 0),
         O::R(rq.cand_sbt_off.expect("all fields live for rayQueryEXT[]"), 0),
+        O::R(rq.cand_inst_off.expect("all fields live for rayQueryEXT[]"), 0),
+        O::R(cand_oo[0], 0),
+        O::R(cand_oo[1], 0),
+        O::R(cand_oo[2], 0),
+        O::R(cand_od[0], 0),
+        O::R(cand_od[1], 0),
+        O::R(cand_od[2], 0),
         O::R(rq.cand_front_face.expect("all fields live for rayQueryEXT[]"), 0),
         O::R(rq.cand_opaque.expect("all fields live for rayQueryEXT[]"), 0),
         O::R(rq.comm_type.expect("all fields live for rayQueryEXT[]"), 0),
@@ -361,8 +410,129 @@ fn rq_state_operands(rq: &RayQueryRegs) -> [O; RQ_STATE_DWORDS] {
         O::R(rq.comm_inst_id.expect("all fields live for rayQueryEXT[]"), 0),
         O::R(rq.comm_inst_custom.expect("all fields live for rayQueryEXT[]"), 0),
         O::R(rq.comm_sbt_off.expect("all fields live for rayQueryEXT[]"), 0),
+        O::R(rq.comm_inst_off.expect("all fields live for rayQueryEXT[]"), 0),
+        O::R(comm_oo[0], 0),
+        O::R(comm_oo[1], 0),
+        O::R(comm_oo[2], 0),
+        O::R(comm_od[0], 0),
+        O::R(comm_od[1], 0),
+        O::R(comm_od[2], 0),
         O::R(rq.comm_front_face.expect("all fields live for rayQueryEXT[]"), 0),
     ]
+}
+
+fn record_rq_interval(
+    rq_id: u32,
+    p: usize,
+    first_pos: &mut HashMap<u32, usize>,
+    last_pos: &mut HashMap<u32, usize>,
+    touched: &mut Vec<u32>,
+) {
+    first_pos
+        .entry(rq_id)
+        .and_modify(|e| *e = (*e).min(p))
+        .or_insert(p);
+    last_pos
+        .entry(rq_id)
+        .and_modify(|e| *e = (*e).max(p))
+        .or_insert(p);
+    if !touched.contains(&rq_id) {
+        touched.push(rq_id);
+    }
+}
+
+fn scan_rq_stack_intervals(
+    r: &[Node],
+    pos: &mut usize,
+    first_pos: &mut HashMap<u32, usize>,
+    last_pos: &mut HashMap<u32, usize>,
+) -> Vec<u32> {
+    let mut touched = Vec::new();
+    for n in r {
+        match n {
+            Node::Inst(inst) => {
+                let p = *pos;
+                *pos += 1;
+                match &inst.op {
+                    Op::RayQueryInitialize { rq, .. }
+                    | Op::RayQueryProceed { rq, .. }
+                    | Op::RayQueryTerminate { rq, .. } => {
+                        record_rq_interval(*rq, p, first_pos, last_pos, &mut touched);
+                    }
+                    _ => {}
+                }
+            }
+            Node::If { then, els, .. } => {
+                for rq in scan_rq_stack_intervals(then, pos, first_pos, last_pos) {
+                    if !touched.contains(&rq) {
+                        touched.push(rq);
+                    }
+                }
+                for rq in scan_rq_stack_intervals(els, pos, first_pos, last_pos) {
+                    if !touched.contains(&rq) {
+                        touched.push(rq);
+                    }
+                }
+            }
+            Node::Loop { body, .. } => {
+                let loop_start = *pos;
+                *pos += 1;
+                let inner = scan_rq_stack_intervals(body, pos, first_pos, last_pos);
+                let loop_end = *pos;
+                *pos += 1;
+                for rq in inner {
+                    record_rq_interval(rq, loop_start, first_pos, last_pos, &mut touched);
+                    record_rq_interval(rq, loop_end, first_pos, last_pos, &mut touched);
+                }
+            }
+        }
+    }
+    touched
+}
+
+/// Assigns LDS stack slot indices to each `rq_id` via greedy interval coloring.
+/// Any `rq_id` touched inside a loop has its stack-live interval extended across
+/// `[loop_start, loop_end]`.
+fn assign_rq_lds_slots(f: &Function, rq_ids: &[u32]) -> HashMap<u32, u32> {
+    let mut pos = 0usize;
+    let mut first_pos = HashMap::new();
+    let mut last_pos = HashMap::new();
+    let _ = scan_rq_stack_intervals(&f.body, &mut pos, &mut first_pos, &mut last_pos);
+
+    let mut intervals: Vec<(usize, usize, u32)> = rq_ids
+        .iter()
+        .filter_map(|&rq_id| {
+            let s = first_pos.get(&rq_id).copied()?;
+            let e = last_pos.get(&rq_id).copied()?;
+            Some((s, e, rq_id))
+        })
+        .collect();
+    intervals.sort_by_key(|&(s, e, rq_id)| (s, e, rq_id));
+
+    let mut slot_end: Vec<usize> = Vec::new();
+    let mut slots = HashMap::new();
+    for (s, e, rq_id) in intervals {
+        if let Some((slot_idx, end_pos)) = slot_end
+            .iter_mut()
+            .enumerate()
+            .find(|(_, end_p)| **end_p < s)
+        {
+            *end_pos = e;
+            slots.insert(rq_id, slot_idx as u32);
+        } else {
+            let slot_idx = slot_end.len() as u32;
+            slot_end.push(e);
+            slots.insert(rq_id, slot_idx);
+        }
+    }
+    for &rq_id in rq_ids {
+        slots.entry(rq_id).or_insert_with(|| {
+            let slot_idx = slot_end.len() as u32;
+            slot_end.push(usize::MAX);
+            slot_idx
+        });
+    }
+    slots
 }
 
 impl<'a> Isel<'a> {
@@ -424,6 +594,18 @@ impl<'a> Isel<'a> {
             self.vreg(Class::V, 1),
         ];
         let cand_t = self.vreg(Class::V, 1);
+        let cand_obj_orig = used.cand_obj_orig.then(|| {
+            [self.vreg(Class::V, 1), self.vreg(Class::V, 1), self.vreg(Class::V, 1)]
+        });
+        let cand_obj_dir = used.cand_obj_dir.then(|| {
+            [self.vreg(Class::V, 1), self.vreg(Class::V, 1), self.vreg(Class::V, 1)]
+        });
+        let comm_obj_orig = used.comm_obj_orig.then(|| {
+            [self.vreg(Class::V, 1), self.vreg(Class::V, 1), self.vreg(Class::V, 1)]
+        });
+        let comm_obj_dir = used.comm_obj_dir.then(|| {
+            [self.vreg(Class::V, 1), self.vreg(Class::V, 1), self.vreg(Class::V, 1)]
+        });
         let mut opt_reg1 = |need: bool| -> Option<VR> {
             if need { Some(self.vreg(Class::V, 1)) } else { None }
         };
@@ -451,6 +633,7 @@ impl<'a> Isel<'a> {
             cur_inst_id: opt_reg1(used.cur_inst_id),
             cur_inst_custom: opt_reg1(used.cur_inst_custom),
             cur_sbt_off: opt_reg1(used.cur_sbt_off),
+            cur_inst_off: opt_reg1(used.cur_inst_off),
             cand_type: opt_reg1(used.cand_type),
             cand_t,
             cand_u: opt_reg1(used.cand_uv),
@@ -460,6 +643,9 @@ impl<'a> Isel<'a> {
             cand_inst_id: opt_reg1(used.cand_inst_id),
             cand_inst_custom: opt_reg1(used.cand_inst_custom),
             cand_sbt_off: opt_reg1(used.cand_sbt_off),
+            cand_inst_off: opt_reg1(used.cand_inst_off),
+            cand_obj_orig,
+            cand_obj_dir,
             cand_front_face: opt_reg1(used.cand_front_face),
             cand_opaque: opt_reg1(used.cand_opaque),
             comm_type: opt_reg1(used.comm_type),
@@ -471,6 +657,9 @@ impl<'a> Isel<'a> {
             comm_inst_id: opt_reg1(used.comm_inst_id),
             comm_inst_custom: opt_reg1(used.comm_inst_custom),
             comm_sbt_off: opt_reg1(used.comm_sbt_off),
+            comm_inst_off: opt_reg1(used.comm_inst_off),
+            comm_obj_orig,
+            comm_obj_dir,
             comm_front_face: opt_reg1(used.comm_front_face),
         }
     }
@@ -498,6 +687,7 @@ impl<'a> Isel<'a> {
             rq.cur_inst_id,
             rq.cur_inst_custom,
             rq.cur_sbt_off,
+            rq.cur_inst_off,
             rq.cand_type,
             rq.cand_u,
             rq.cand_v,
@@ -506,6 +696,7 @@ impl<'a> Isel<'a> {
             rq.cand_inst_id,
             rq.cand_inst_custom,
             rq.cand_sbt_off,
+            rq.cand_inst_off,
             rq.cand_front_face,
             rq.cand_opaque,
             rq.comm_type,
@@ -517,12 +708,21 @@ impl<'a> Isel<'a> {
             rq.comm_inst_id,
             rq.comm_inst_custom,
             rq.comm_sbt_off,
+            rq.comm_inst_off,
             rq.comm_front_face,
         ]
         .into_iter()
         .flatten()
         {
             self.copy_vr(v, O::Imm(0));
+        }
+        for arr in [rq.cand_obj_orig, rq.cand_obj_dir, rq.comm_obj_orig, rq.comm_obj_dir]
+            .into_iter()
+            .flatten()
+        {
+            for v in arr {
+                self.copy_vr(v, O::Imm(0));
+            }
         }
         self.copy_vr(rq.cand_t, O::Imm(0));
         if let Some(lim) = rq.stack_limit_v {
@@ -769,11 +969,30 @@ impl<'a> Isel<'a> {
         } else {
             4
         };
+        let single_stack_bytes = wg_threads.saturating_mul(stack_depth * 4);
+        let mut unique_rq_ids = Vec::new();
+        for &(rq_id, _) in rq_accels {
+            if !self.ray_queries.contains_key(&rq_id) && !unique_rq_ids.contains(&rq_id) {
+                unique_rq_ids.push(rq_id);
+            }
+        }
+        let alias_slots = if self.rt_wave27_opt
+            && self.rq_array_scratch.is_empty()
+            && unique_rq_ids.len() > 1
+        {
+            Some(assign_rq_lds_slots(self.f, &unique_rq_ids))
+        } else {
+            None
+        };
         for &(rq_id, accel) in rq_accels {
             if self.ray_queries.contains_key(&rq_id) {
                 continue;
             }
             let _ = self.accel_rsrc(accel)?;
+            let slot_lds = match alias_slots.as_ref().and_then(|m| m.get(&rq_id).copied()) {
+                Some(slot) => lds.saturating_add(slot.saturating_mul(single_stack_bytes)),
+                None => lds,
+            };
             let used = compute_rq_used_fields(self.f, rq_id, self.rt_wave23_opt);
             let regs = self.alloc_rq_regs(used, stack_step_bytes, stack_depth, stack_soa);
             self.zero_rq_regs(&regs);
@@ -783,16 +1002,22 @@ impl<'a> Isel<'a> {
             } else {
                 self.valu("V_MUL_LO_U32", stack_off, vec![tid, O::Imm(BVH_STACK_STRIDE_BYTES)], 0);
             }
-            self.valu("V_ADD_NC_U32", O::R(regs.stack_base_v, 0), vec![stack_off, O::Imm(lds)], 0);
+            self.valu("V_ADD_NC_U32", O::R(regs.stack_base_v, 0), vec![stack_off, O::Imm(slot_lds)], 0);
             if let Some(lim) = regs.stack_limit_v {
                 self.copy_vr(regs.stack_sp, O::R(regs.stack_base_v, 0));
                 self.copy_vr(regs.tlas_sp, O::R(regs.stack_base_v, 0));
                 let total_bytes = stack_depth.saturating_mul(stack_step_bytes);
                 self.valu("V_ADD_NC_U32", O::R(lim, 0), vec![O::R(regs.stack_base_v, 0), O::Imm(total_bytes)], 0);
             }
-            self.rq_stack_base.insert(rq_id, lds);
-            lds = lds.saturating_add(wg_threads.saturating_mul(stack_depth * 4));
+            self.rq_stack_base.insert(rq_id, slot_lds);
+            if alias_slots.is_none() {
+                lds = lds.saturating_add(single_stack_bytes);
+            }
             self.ray_queries.insert(rq_id, regs);
+        }
+        if let Some(m) = alias_slots {
+            let num_slots = m.values().copied().max().map_or(0, |x| x + 1);
+            lds = lds.saturating_add(num_slots.saturating_mul(single_stack_bytes));
         }
         self.lds_bytes = lds;
         Ok(())
@@ -1009,8 +1234,12 @@ impl<'a> Isel<'a> {
             let d = self.src(direction, k as u8)?;
             self.copy_vr(rq.world_orig[k], o);
             self.copy_slot(rq.cur_orig[k], o);
+            if let Some(co) = rq.cand_obj_orig { self.copy_vr(co[k], o); }
+            if let Some(co) = rq.comm_obj_orig { self.copy_vr(co[k], o); }
             self.copy_vr(rq.world_dir[k], d);
             self.copy_slot(rq.cur_dir[k], d);
+            if let Some(cd) = rq.cand_obj_dir { self.copy_vr(cd[k], d); }
+            if let Some(cd) = rq.comm_obj_dir { self.copy_vr(cd[k], d); }
         }
 
         // Load root_node_ptr from AccelStructHeader dword 2 (offset 8): 0x15 or INVALID_NODE,
@@ -1040,6 +1269,9 @@ impl<'a> Isel<'a> {
         );
 
         self.copy_vr(rq.in_blas, O::Imm(0));
+        if let Some(v) = rq.cur_inst_off { self.copy_vr(v, O::Imm(0)); }
+        if let Some(v) = rq.cand_inst_off { self.copy_vr(v, O::Imm(0)); }
+        if let Some(v) = rq.comm_inst_off { self.copy_vr(v, O::Imm(0)); }
         if let Some(v) = rq.cand_type { self.copy_vr(v, O::Imm(0)); }
         if let Some(v) = rq.comm_type { self.copy_vr(v, O::Imm(0)); }
         self.copy_vr(rq.cand_t, O::Imm(0));
@@ -1071,24 +1303,41 @@ impl<'a> Isel<'a> {
         self.valu("V_CMP_LE_F32", c_le, vec![ht, rq.t_max.o()], 0);
         self.salu("S_AND_B32", ok, vec![c_aabb, c_ge]);
         self.salu("S_AND_B32", ok, vec![ok, c_le]);
-        self.valu(
-            "V_CNDMASK_B32",
-            O::R(rq.cand_t, 0),
-            vec![O::R(rq.cand_t, 0), ht, ok],
-            0,
-        );
-        self.valu(
-            "V_CNDMASK_B32",
-            O::R(cand_type_v, 0),
-            vec![O::R(cand_type_v, 0), O::Imm(1), ok],
-            0,
-        );
-        if let Some(cu) = rq.cand_u {
-            self.valu("V_CNDMASK_B32", O::R(cu, 0), vec![O::R(cu, 0), O::Imm(0), ok], 0);
+
+        let save_ok = O::R(self.vreg(Class::S, 1), 0);
+        let l_skip_gen = self.label();
+        self.sopc("S_CMP_EQ_U32", [ok, O::Imm(0)]);
+        self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: l_skip_gen });
+        self.salu("S_AND_SAVEEXEC_B32", save_ok, vec![ok]);
+        self.copy_vr(rq.cand_t, ht);
+        self.copy_slot(rq.t_max, ht);
+        if let Some(cu) = rq.cand_u { self.copy_vr(cu, O::Imm(0)); }
+        if let Some(cv) = rq.cand_v { self.copy_vr(cv, O::Imm(0)); }
+        if let Some(v) = rq.comm_type { self.copy_vr(v, O::Imm(2)); }
+        if let Some(v) = rq.comm_t { self.copy_vr(v, ht); }
+        if let Some(v) = rq.comm_u { self.copy_vr(v, O::Imm(0)); }
+        if let Some(v) = rq.comm_v { self.copy_vr(v, O::Imm(0)); }
+        if let Some(v) = rq.comm_front_face { self.copy_vr(v, O::Imm(0)); }
+        if let (Some(dst), Some(src)) = (rq.comm_prim_id, rq.cand_prim_id) { self.copy_vr(dst, O::R(src, 0)); }
+        if let (Some(dst), Some(src)) = (rq.comm_geom_id, rq.cand_geom_id) { self.copy_vr(dst, O::R(src, 0)); }
+        if let (Some(dst), Some(src)) = (rq.comm_inst_id, rq.cand_inst_id) { self.copy_vr(dst, O::R(src, 0)); }
+        if let (Some(dst), Some(src)) = (rq.comm_inst_custom, rq.cand_inst_custom) { self.copy_vr(dst, O::R(src, 0)); }
+        if let (Some(dst), Some(src)) = (rq.comm_sbt_off, rq.cand_sbt_off) { self.copy_vr(dst, O::R(src, 0)); }
+        if let (Some(dst), Some(src)) = (rq.comm_inst_off, rq.cand_inst_off) { self.copy_vr(dst, O::R(src, 0)); }
+        if let (Some(dst), Some(src)) = (rq.comm_obj_orig, rq.cand_obj_orig) {
+            for k in 0..3 { self.copy_vr(dst[k], O::R(src[k], 0)); }
         }
-        if let Some(cv) = rq.cand_v {
-            self.valu("V_CNDMASK_B32", O::R(cv, 0), vec![O::R(cv, 0), O::Imm(0), ok], 0);
+        if let (Some(dst), Some(src)) = (rq.comm_obj_dir, rq.cand_obj_dir) {
+            for k in 0..3 { self.copy_vr(dst[k], O::R(src[k], 0)); }
         }
+        let term_f = O::R(self.vreg(Class::V, 1), 0);
+        let term_s = O::R(self.vreg(Class::S, 1), 0);
+        self.valu("V_AND_B32", term_f, vec![O::R(rq.flags, 0), O::Imm(RAY_FLAG_TERMINATE_ON_FIRST_HIT)], 0);
+        self.valu("V_CMP_NE_U32", term_s, vec![term_f, O::Imm(0)], 0);
+        self.valu("V_CNDMASK_B32", rq.node_ptr.o(), vec![rq.node_ptr.o(), O::Imm(INVALID_NODE), term_s], 0);
+        self.valu("V_CNDMASK_B32", O::R(rq.in_blas, 0), vec![O::R(rq.in_blas, 0), O::Imm(0), term_s], 0);
+        self.salu("S_MOV_B32", O::Exec, vec![save_ok]);
+        self.mi.push(MI::Label(l_skip_gen));
         Ok(())
     }
 
@@ -1096,7 +1345,15 @@ impl<'a> Isel<'a> {
         let rq = self.ray_queries.get(&rq_id).cloned().ok_or_else(|| {
             Error::Internal(format!("ray query {rq_id} was not preallocated"))
         })?;
-        if let Some(v) = rq.comm_type { self.copy_vr(v, O::Imm(1)); }
+        if let Some(v) = rq.comm_type {
+            if let Some(ct) = rq.cand_type {
+                let is_aabb = O::R(self.vreg(Class::S, 1), 0);
+                self.valu("V_CMP_EQ_U32", is_aabb, vec![O::R(ct, 0), O::Imm(2)], 0);
+                self.valu("V_CNDMASK_B32", O::R(v, 0), vec![O::Imm(1), O::Imm(2), is_aabb], 0);
+            } else {
+                self.copy_vr(v, O::Imm(1));
+            }
+        }
         if let Some(v) = rq.comm_t { self.copy_vr(v, O::R(rq.cand_t, 0)); }
         if let (Some(dst), Some(src)) = (rq.comm_u, rq.cand_u) { self.copy_vr(dst, O::R(src, 0)); }
         if let (Some(dst), Some(src)) = (rq.comm_v, rq.cand_v) { self.copy_vr(dst, O::R(src, 0)); }
@@ -1105,6 +1362,13 @@ impl<'a> Isel<'a> {
         if let (Some(dst), Some(src)) = (rq.comm_inst_id, rq.cand_inst_id) { self.copy_vr(dst, O::R(src, 0)); }
         if let (Some(dst), Some(src)) = (rq.comm_inst_custom, rq.cand_inst_custom) { self.copy_vr(dst, O::R(src, 0)); }
         if let (Some(dst), Some(src)) = (rq.comm_sbt_off, rq.cand_sbt_off) { self.copy_vr(dst, O::R(src, 0)); }
+        if let (Some(dst), Some(src)) = (rq.comm_inst_off, rq.cand_inst_off) { self.copy_vr(dst, O::R(src, 0)); }
+        if let (Some(dst), Some(src)) = (rq.comm_obj_orig, rq.cand_obj_orig) {
+            for k in 0..3 { self.copy_vr(dst[k], O::R(src[k], 0)); }
+        }
+        if let (Some(dst), Some(src)) = (rq.comm_obj_dir, rq.cand_obj_dir) {
+            for k in 0..3 { self.copy_vr(dst[k], O::R(src[k], 0)); }
+        }
         if let (Some(dst), Some(src)) = (rq.comm_front_face, rq.cand_front_face) { self.copy_vr(dst, O::R(src, 0)); }
         self.copy_slot(rq.t_max, O::R(rq.cand_t, 0));
         Ok(())
@@ -1259,14 +1523,106 @@ impl<'a> Isel<'a> {
             RayQueryField::ObjectRayOrigin => {
                 let d = self.def_v(res);
                 for k in 0..3 {
-                    self.valu("V_MOV_B32", O::R(d, k as u8), vec![rq.cur_orig[k].o()], 0);
+                    let v = match &pick {
+                        Pick::Static(true) => rq.comm_obj_orig.map_or(rq.cur_orig[k].o(), |a| O::R(a[k], 0)),
+                        Pick::Static(false) => rq.cand_obj_orig.map_or(rq.cur_orig[k].o(), |a| O::R(a[k], 0)),
+                        Pick::Dynamic(mask) => {
+                            let co = rq.cand_obj_orig.map_or(rq.cur_orig[k].o(), |a| O::R(a[k], 0));
+                            let cm = rq.comm_obj_orig.map_or(rq.cur_orig[k].o(), |a| O::R(a[k], 0));
+                            let t = O::R(self.vreg(Class::V, 1), 0);
+                            self.valu("V_CNDMASK_B32", t, vec![co, cm, *mask], 0);
+                            t
+                        }
+                    };
+                    self.valu("V_MOV_B32", O::R(d, k as u8), vec![v], 0);
                 }
             }
             RayQueryField::ObjectRayDirection => {
                 let d = self.def_v(res);
                 for k in 0..3 {
-                    self.valu("V_MOV_B32", O::R(d, k as u8), vec![rq.cur_dir[k].o()], 0);
+                    let v = match &pick {
+                        Pick::Static(true) => rq.comm_obj_dir.map_or(rq.cur_dir[k].o(), |a| O::R(a[k], 0)),
+                        Pick::Static(false) => rq.cand_obj_dir.map_or(rq.cur_dir[k].o(), |a| O::R(a[k], 0)),
+                        Pick::Dynamic(mask) => {
+                            let co = rq.cand_obj_dir.map_or(rq.cur_dir[k].o(), |a| O::R(a[k], 0));
+                            let cm = rq.comm_obj_dir.map_or(rq.cur_dir[k].o(), |a| O::R(a[k], 0));
+                            let t = O::R(self.vreg(Class::V, 1), 0);
+                            self.valu("V_CNDMASK_B32", t, vec![co, cm, *mask], 0);
+                            t
+                        }
+                    };
+                    self.valu("V_MOV_B32", O::R(d, k as u8), vec![v], 0);
                 }
+            }
+            RayQueryField::ObjectToWorldCol(col) | RayQueryField::WorldToObjectCol(col) => {
+                let base_off = if matches!(field, RayQueryField::ObjectToWorldCol(_)) {
+                    0x40i32
+                } else {
+                    0x00i32
+                };
+                let inst_off = select_rq_vr(self, rq.cand_inst_off, rq.comm_inst_off);
+                let inst_v = O::R(self.vreg(Class::V, 1), 0);
+                self.valu("V_MOV_B32", inst_v, vec![inst_off], 0);
+                let d = self.def_v(res);
+                for row in 0..3u8 {
+                    let id_bits = if row == col { 0x3f80_0000u32 } else { 0u32 };
+                    self.valu("V_MOV_B32", O::R(d, row), vec![O::Imm(id_bits)], 0);
+                }
+                let has_inst = O::R(self.vreg(Class::S, 1), 0);
+                self.valu("V_CMP_NE_U32", has_inst, vec![inst_v, O::Imm(0)], 0);
+                let save_inst = O::R(self.vreg(Class::S, 1), 0);
+                let l_done_mat = self.label();
+                self.sopc("S_CMP_EQ_U32", [has_inst, O::Imm(0)]);
+                self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: l_done_mat });
+                self.salu("S_AND_SAVEEXEC_B32", save_inst, vec![has_inst]);
+
+                let wf_save = self.vreg(Class::S, 1);
+                self.salu("S_MOV_B32", O::R(wf_save, 0), vec![O::Exec]);
+                let l_wf = self.label();
+                self.mi.push(MI::LoopBegin);
+                self.mi.push(MI::Label(l_wf));
+                let tlas_va = self.vreg(Class::S, 2);
+                self.mi.push(MI::Valu {
+                    name: "V_READFIRSTLANE_B32",
+                    dst: O::R(tlas_va, 0),
+                    sdst: None,
+                    src: vec![O::R(rq.tlas_va, 0)],
+                    neg: 0,
+                });
+                self.mi.push(MI::Valu {
+                    name: "V_READFIRSTLANE_B32",
+                    dst: O::R(tlas_va, 1),
+                    sdst: None,
+                    src: vec![O::R(rq.tlas_va, 1)],
+                    neg: 0,
+                });
+                let eq_lo = O::R(self.vreg(Class::S, 1), 0);
+                let eq_hi = O::R(self.vreg(Class::S, 1), 0);
+                let eq_va = O::R(self.vreg(Class::S, 1), 0);
+                self.valu("V_CMP_EQ_U32", eq_lo, vec![O::R(rq.tlas_va, 0), O::R(tlas_va, 0)], 0);
+                self.valu("V_CMP_EQ_U32", eq_hi, vec![O::R(rq.tlas_va, 1), O::R(tlas_va, 1)], 0);
+                self.salu("S_AND_B32", eq_va, vec![eq_lo, eq_hi]);
+                let iter_save = O::R(self.vreg(Class::S, 1), 0);
+                self.salu("S_AND_SAVEEXEC_B32", iter_save, vec![eq_va]);
+                for row in 0..3u8 {
+                    self.mi.push(MI::Global {
+                        name: "GLOBAL_LOAD_B32",
+                        vdst: Some(O::R(d, row)),
+                        vaddr: inst_v,
+                        saddr: O::R(tlas_va, 0),
+                        data: None,
+                        ioff: base_off + (row as i32) * 16 + (col as i32) * 4,
+                        th: 0,
+                        scope: 0,
+                    });
+                }
+                self.salu("S_AND_NOT1_B32", O::Exec, vec![iter_save, eq_va]);
+                self.mi.push(MI::Branch { name: "S_CBRANCH_EXECNZ", target: l_wf });
+                self.mi.push(MI::LoopEnd);
+                self.salu("S_MOV_B32", O::Exec, vec![O::R(wf_save, 0)]);
+
+                self.salu("S_MOV_B32", O::Exec, vec![save_inst]);
+                self.mi.push(MI::Label(l_done_mat));
             }
         }
         Ok(())
@@ -1362,6 +1718,7 @@ impl<'a> Isel<'a> {
                 self.salu("S_AND_SAVEEXEC_B32", save_blas, vec![blas_ret]);
                 self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_skip_blas_ret });
                 self.copy_vr(rq.in_blas, O::Imm(0));
+                if let Some(cio) = rq.cur_inst_off { self.copy_vr(cio, O::Imm(0)); }
                 for k in 0..3 {
                     self.copy_slot(rq.cur_orig[k], O::R(rq.world_orig[k], 0));
                     self.copy_slot(rq.cur_dir[k], O::R(rq.world_dir[k], 0));
@@ -1389,6 +1746,7 @@ impl<'a> Isel<'a> {
             self.salu("S_AND_SAVEEXEC_B32", save_blas, vec![blas_ret]);
             self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_skip_blas_ret });
             self.copy_vr(rq.in_blas, O::Imm(0));
+            if let Some(cio) = rq.cur_inst_off { self.copy_vr(cio, O::Imm(0)); }
             for k in 0..3 {
                 self.copy_slot(rq.cur_orig[k], O::R(rq.world_orig[k], 0));
                 self.copy_slot(rq.cur_dir[k], O::R(rq.world_dir[k], 0));
@@ -1515,6 +1873,9 @@ impl<'a> Isel<'a> {
                     scope: 0,
                 });
                 self.valu("V_AND_B32", O::R(cso, 0), vec![w3c, O::Imm(0x00ff_ffff)], 0);
+            }
+            if let Some(cio) = rq.cur_inst_off {
+                self.copy_vr(cio, inst_off);
             }
             if let Some(cii) = rq.cur_inst_id {
                 self.mi.push(MI::Global {
@@ -1716,6 +2077,15 @@ impl<'a> Isel<'a> {
             }
             if let (Some(d), Some(s)) = (rq.cand_sbt_off, rq.cur_sbt_off) {
                 self.copy_vr(d, O::R(s, 0));
+            }
+            if let (Some(d), Some(s)) = (rq.cand_inst_off, rq.cur_inst_off) {
+                self.copy_vr(d, O::R(s, 0));
+            }
+            if let Some(d) = rq.cand_obj_orig {
+                for k in 0..3 { self.copy_vr(d[k], rq.cur_orig[k].o()); }
+            }
+            if let Some(d) = rq.cand_obj_dir {
+                for k in 0..3 { self.copy_vr(d[k], rq.cur_dir[k].o()); }
             }
             self.pop_bvh_stack(&rq, rq.node_ptr);
             self.salu("S_OR_B32", O::R(proceed_mask, 0), vec![O::R(proceed_mask, 0), O::Exec]);
@@ -1977,6 +2347,9 @@ impl<'a> Isel<'a> {
                     || rq.cand_inst_id.is_some()
                     || rq.cand_inst_custom.is_some()
                     || rq.cand_sbt_off.is_some()
+                    || rq.cand_inst_off.is_some()
+                    || rq.cand_obj_orig.is_some()
+                    || rq.cand_obj_dir.is_some()
                     || rq.cand_front_face.is_some();
 
                 let update_v = |me: &mut Self, dst: VR, val: O, m: O| {
@@ -2060,6 +2433,13 @@ impl<'a> Isel<'a> {
                             if let (Some(v), Some(s)) = (rq.comm_inst_id, rq.cur_inst_id) { self.copy_vr(v, O::R(s, 0)); }
                             if let (Some(v), Some(s)) = (rq.comm_inst_custom, rq.cur_inst_custom) { self.copy_vr(v, O::R(s, 0)); }
                             if let (Some(v), Some(s)) = (rq.comm_sbt_off, rq.cur_sbt_off) { self.copy_vr(v, O::R(s, 0)); }
+                            if let (Some(v), Some(s)) = (rq.comm_inst_off, rq.cur_inst_off) { self.copy_vr(v, O::R(s, 0)); }
+                            if let Some(v) = rq.comm_obj_orig {
+                                for k in 0..3 { self.copy_vr(v[k], rq.cur_orig[k].o()); }
+                            }
+                            if let Some(v) = rq.comm_obj_dir {
+                                for k in 0..3 { self.copy_vr(v[k], rq.cur_dir[k].o()); }
+                            }
                             if let (Some(v), Some(ff)) = (rq.comm_front_face, ff_val) { self.copy_vr(v, ff); }
                             self.copy_slot(rq.t_max, hit_t);
                             self.salu("S_MOV_B32", O::Exec, vec![save_comm]);
@@ -2080,6 +2460,13 @@ impl<'a> Isel<'a> {
                                 if let (Some(v), Some(s)) = (rq.cand_inst_id, rq.cur_inst_id) { self.copy_vr(v, O::R(s, 0)); }
                                 if let (Some(v), Some(s)) = (rq.cand_inst_custom, rq.cur_inst_custom) { self.copy_vr(v, O::R(s, 0)); }
                                 if let (Some(v), Some(s)) = (rq.cand_sbt_off, rq.cur_sbt_off) { self.copy_vr(v, O::R(s, 0)); }
+                                if let (Some(v), Some(s)) = (rq.cand_inst_off, rq.cur_inst_off) { self.copy_vr(v, O::R(s, 0)); }
+                                if let Some(v) = rq.cand_obj_orig {
+                                    for k in 0..3 { self.copy_vr(v[k], rq.cur_orig[k].o()); }
+                                }
+                                if let Some(v) = rq.cand_obj_dir {
+                                    for k in 0..3 { self.copy_vr(v[k], rq.cur_dir[k].o()); }
+                                }
                                 if let (Some(v), Some(ff)) = (rq.cand_front_face, ff_val) { self.copy_vr(v, ff); }
                                 self.salu("S_MOV_B32", O::Exec, vec![save_cand]);
                                 self.mi.push(MI::Label(l_after_cand));
@@ -2164,6 +2551,11 @@ impl<'a> Isel<'a> {
                         update_v(self, rq.comm_inst_id.expect("all fields"), O::R(rq.cur_inst_id.expect("all fields"), 0), commit_mask);
                         update_v(self, rq.comm_inst_custom.expect("all fields"), O::R(rq.cur_inst_custom.expect("all fields"), 0), commit_mask);
                         update_v(self, rq.comm_sbt_off.expect("all fields"), O::R(rq.cur_sbt_off.expect("all fields"), 0), commit_mask);
+                        update_v(self, rq.comm_inst_off.expect("all fields"), O::R(rq.cur_inst_off.expect("all fields"), 0), commit_mask);
+                        for k in 0..3 {
+                            update_v(self, rq.comm_obj_orig.expect("all fields")[k], rq.cur_orig[k].o(), commit_mask);
+                            update_v(self, rq.comm_obj_dir.expect("all fields")[k], rq.cur_dir[k].o(), commit_mask);
+                        }
                         update_v(self, rq.comm_front_face.expect("all fields"), ff_val, commit_mask);
                         self.valu("V_CNDMASK_B32", rq.t_max.o(), vec![rq.t_max.o(), hit_t, commit_mask], 0);
 
@@ -2176,6 +2568,11 @@ impl<'a> Isel<'a> {
                         update_v(self, rq.cand_inst_id.expect("all fields"), O::R(rq.cur_inst_id.expect("all fields"), 0), cand_mask);
                         update_v(self, rq.cand_inst_custom.expect("all fields"), O::R(rq.cur_inst_custom.expect("all fields"), 0), cand_mask);
                         update_v(self, rq.cand_sbt_off.expect("all fields"), O::R(rq.cur_sbt_off.expect("all fields"), 0), cand_mask);
+                        update_v(self, rq.cand_inst_off.expect("all fields"), O::R(rq.cur_inst_off.expect("all fields"), 0), cand_mask);
+                        for k in 0..3 {
+                            update_v(self, rq.cand_obj_orig.expect("all fields")[k], rq.cur_orig[k].o(), cand_mask);
+                            update_v(self, rq.cand_obj_dir.expect("all fields")[k], rq.cur_dir[k].o(), cand_mask);
+                        }
                         update_v(self, rq.cand_front_face.expect("all fields"), ff_val, cand_mask);
 
                         self.salu("S_OR_B32", any_commit, vec![any_commit, commit_mask]);
@@ -2494,6 +2891,10 @@ impl<'p, 'r> LinkState<'p, 'r> {
         self.out.push_bytes = self.out.push_bytes.max(src.push_bytes);
         let mut val_map: HashMap<ValueId, ValueId> = HashMap::new();
         let mut rq_map: HashMap<u32, u32> = HashMap::new();
+        for &(old_rq, count) in &src.ray_query_arrays {
+            let new_rq = *rq_map.entry(old_rq).or_insert_with(|| self.alloc_rq());
+            self.out.ray_query_arrays.push((new_rq, count));
+        }
         self.lower_region(
             &src.body,
             src,

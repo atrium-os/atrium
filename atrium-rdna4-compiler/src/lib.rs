@@ -540,6 +540,10 @@ pub struct Options {
     /// When `true`, emit GFX12 non-temporal cache hints (`TH_NT = 1`) for straight-line
     /// disjoint streaming compute SSBO loads/stores (`ATRIUM_RDNA4_WAVE25_STREAM_OPT`).
     pub stream_nt_opt: bool,
+    /// When `true` alongside `rt_wave24_opt`, alias non-overlapping nested/sequential
+    /// `RayQuery` / `TraceRayKHR` LDS traversal stacks to halve multi-bounce LDS usage
+    /// (`ATRIUM_RDNA4_WAVE27_RT_MULTIBOUNCE_OPT`).
+    pub rt_wave27_opt: bool,
 }
 
 impl Default for Options {
@@ -553,6 +557,7 @@ impl Default for Options {
             rt_wave23_opt: true,
             rt_wave24_opt: true,
             stream_nt_opt: true,
+            rt_wave27_opt: true,
         }
     }
 }
@@ -642,6 +647,7 @@ pub fn compile_with_abi_fp16(
     is.rt_fast_traversal = o.rt_fast_traversal && f.ray_query_arrays.is_empty();
     is.rt_wave23_opt = o.rt_wave23_opt && is.rt_fast_traversal;
     is.rt_wave24_opt = o.rt_wave24_opt && is.rt_wave23_opt;
+    is.rt_wave27_opt = o.rt_wave27_opt && is.rt_wave24_opt;
     if o.stream_nt_opt {
         is.enable_stream_nt_buffers();
     }

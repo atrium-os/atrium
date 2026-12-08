@@ -654,6 +654,17 @@ pub struct ImageCreatePayload {
 }
 
 impl ImageCreatePayload {
+    /// Internal `usage` bit set by Vulkan ICD when `imageType == VK_IMAGE_TYPE_3D`
+    /// so `depth == 1` 3D images use GFX12's implicit 128B linear row pitch rather than
+    /// 2D tiled / 256B-aligned layouts.
+    pub const USAGE_TYPE_3D_BIT: u32 = 1 << 31;
+
+    /// Returns true if this image is a 3D volume (`depth > 1` or [`Self::USAGE_TYPE_3D_BIT`]).
+    #[must_use]
+    pub const fn is_3d(&self) -> bool {
+        self.depth > 1 || (self.usage & Self::USAGE_TYPE_3D_BIT) != 0
+    }
+
     /// Validate image format, dimensions, mip/layer bounds, sample count,
     /// block-compressed constraints, and checked byte-size overflow.
     pub fn validate(&self) -> Result<(), String> {

@@ -43,6 +43,8 @@ enum Val {
     Ptr(Space, ValueId),
     /// Loaded column-major 4x4 float matrix (four `vec4<f32>` columns).
     Mat4([ValueId; 4]),
+    /// Loaded column-major 4x3 float matrix (four `vec3<f32>` columns).
+    Mat4x3([ValueId; 4]),
     /// A vertex shader's built-in output block (`gl_PerVertex`, laid out
     /// at the frontend's canonical offsets) or a lone `gl_Position`.
     Block,
@@ -146,6 +148,23 @@ fn successors(b: &spv::Block) -> Vec<B> {
             v
         }
         _ => vec![],
+    }
+}
+
+/// Byte size of an SPV data/matrix type stored in private/function memory.
+fn spv_data_bytes(t: &spv::Type) -> Result<u32, BuildError> {
+    match t {
+        spv::Type::Mat4(e) => match e {
+            spv::VecElement::F16 => Ok(32),
+            spv::VecElement::F32 => Ok(64),
+            _ => unsup("non-f16/f32 matrix"),
+        },
+        spv::Type::Mat4x3(e) => match e {
+            spv::VecElement::F16 => Ok(24),
+            spv::VecElement::F32 => Ok(48),
+            _ => unsup("non-f16/f32 matrix"),
+        },
+        other => Ok(map_ty(other)?.bytes()),
     }
 }
 
@@ -369,6 +388,51 @@ impl<'a> Builder<'a> {
         v
     }
 
+    fn store_val_at(&mut self, r: &mut Region, s: Space, base_off: ValueId, val: Val) -> Result<(), BuildError> {
+        let mut store_cols = |cols: [ValueId; 4], col_bytes: u32| {
+            for (i, c) in cols.into_iter().enumerate() {
+                let off = if i == 0 {
+                    base_off
+                } else {
+                    let k = self.konst(i as u32 * col_bytes, Ty::I32);
+                    self.emit(r, Ty::I32, Op::Bin(BinOp::IAdd, base_off, k))
+                };
+                Self::emit_void(r, Op::Store(s, off, c));
+            }
+        };
+        match val {
+            Val::V(x) => {
+                Self::emit_void(r, Op::Store(s, base_off, x));
+                Ok(())
+            }
+            Val::Mat4(cols) => {
+                store_cols(cols, 16);
+                Ok(())
+            }
+            Val::Mat4x3(cols) => {
+                store_cols(cols, 12);
+                Ok(())
+            }
+            _ => unsup("store of non-data value"),
+        }
+    }
+
+    fn load_matrix_cols(&mut self, r: &mut Region, s: Space, base_off: ValueId, rows: u8) -> [ValueId; 4] {
+        let col_ty = Ty::V(Scalar::F32, rows);
+        let col_bytes = u32::from(rows) * 4;
+        let mut cols = [ValueId(0); 4];
+        for i in 0..4u32 {
+            let off = if i == 0 {
+                base_off
+            } else {
+                let k = self.konst(i * col_bytes, Ty::I32);
+                self.emit(r, Ty::I32, Op::Bin(BinOp::IAdd, base_off, k))
+            };
+            cols[i as usize] = self.emit(r, col_ty, Op::Load(s, off));
+        }
+        cols
+    }
+
     fn emit_void(r: &mut Region, op: Op) {
         r.push(Node::Inst(Inst { result: None, op }));
     }
@@ -380,6 +444,7 @@ impl<'a> Builder<'a> {
                 Val::Ptr(..)
                 | Val::Block
                 | Val::Mat4(_)
+                | Val::Mat4x3(_)
                 | Val::Image(..)
                 | Val::Sampler(..)
                 | Val::SampledImage(..)
@@ -649,6 +714,7 @@ impl<'a> Builder<'a> {
                     spv::Type::Pointer(..)
                         | spv::Type::Void
                         | spv::Type::Mat4(..)
+                        | spv::Type::Mat4x3(..)
                         | spv::Type::Image(..)
                         | spv::Type::Sampler
                         | spv::Type::SampledImage(..)
@@ -688,28 +754,58 @@ impl<'a> Builder<'a> {
                 spv::FloatKind::F64 => return unsup("f64 constant"),
             },
             S::ConstNull => {
-                let t = rt()?;
-                if t == Ty::I64 {
-                    Val::V(self.konst64(0))
+                if let Some(spv::Value { ty: spv::Type::Mat4(spv::VecElement::F32), .. }) = &inst.result {
+                    let z = self.konst(0, Ty::F32);
+                    let z4 = self.emit(r, Ty::V(Scalar::F32, 4), Op::Construct(vec![z; 4]));
+                    Val::Mat4([z4; 4])
+                } else if let Some(spv::Value { ty: spv::Type::Mat4x3(spv::VecElement::F32), .. }) = &inst.result {
+                    let z = self.konst(0, Ty::F32);
+                    let z3 = self.emit(r, Ty::V(Scalar::F32, 3), Op::Construct(vec![z; 3]));
+                    Val::Mat4x3([z3; 4])
                 } else {
-                    let z = self.konst(0, Ty::S(t.scalar()));
-                    if t.comps() == 1 { Val::V(z) } else { Val::V(self.emit(r, t, Op::Construct(vec![z; t.comps()]))) }
+                    let t = rt()?;
+                    if t == Ty::I64 {
+                        Val::V(self.konst64(0))
+                    } else {
+                        let z = self.konst(0, Ty::S(t.scalar()));
+                        if t.comps() == 1 { Val::V(z) } else { Val::V(self.emit(r, t, Op::Construct(vec![z; t.comps()]))) }
+                    }
                 }
             }
             S::ConstVec(elems) => {
-                let t = rt()?;
-                let mut parts = vec![];
-                for e in elems {
-                    let x = self.val(e)?;
-                    for i in 0..self.out.ty(x).comps() {
-                        let c = self.comp(r, x, i);
-                        parts.push(self.coerce_vec_elem(r, c, t.scalar()));
+                if let Some(spv::Value { ty: spv::Type::Mat4(spv::VecElement::F32), .. }) = &inst.result {
+                    if elems.len() != 4 {
+                        return malformed("Mat4 construct size mismatch");
                     }
+                    let mut cols = [ValueId(0); 4];
+                    for (i, e) in elems.iter().enumerate() {
+                        cols[i] = self.val(e)?;
+                    }
+                    Val::Mat4(cols)
+                } else if let Some(spv::Value { ty: spv::Type::Mat4x3(spv::VecElement::F32), .. }) = &inst.result {
+                    if elems.len() != 4 {
+                        return malformed("Mat4x3 construct size mismatch");
+                    }
+                    let mut cols = [ValueId(0); 4];
+                    for (i, e) in elems.iter().enumerate() {
+                        cols[i] = self.val(e)?;
+                    }
+                    Val::Mat4x3(cols)
+                } else {
+                    let t = rt()?;
+                    let mut parts = vec![];
+                    for e in elems {
+                        let x = self.val(e)?;
+                        for i in 0..self.out.ty(x).comps() {
+                            let c = self.comp(r, x, i);
+                            parts.push(self.coerce_vec_elem(r, c, t.scalar()));
+                        }
+                    }
+                    if parts.len() != t.comps() {
+                        return malformed("vector construct size mismatch");
+                    }
+                    Val::V(self.emit(r, t, Op::Construct(parts)))
                 }
-                if parts.len() != t.comps() {
-                    return malformed("vector construct size mismatch");
-                }
-                Val::V(self.emit(r, t, Op::Construct(parts)))
             }
             S::IAdd(a, b) | S::ISub(a, b) | S::IMul(a, b) | S::UDiv(a, b) | S::SDiv(a, b) | S::UMod(a, b)
             | S::FAdd(a, b) | S::FSub(a, b) | S::FMul(a, b) | S::FDiv(a, b) | S::FMin(a, b) | S::FMax(a, b)
@@ -734,6 +830,47 @@ impl<'a> Builder<'a> {
                     S::LShr(..) => BinOp::LShr,
                     _ => BinOp::AShr,
                 };
+                if matches!(o, BinOp::FAdd | BinOp::FSub | BinOp::FMul) {
+                    let va = self.vals.get(&a.id).copied();
+                    let vb = self.vals.get(&b.id).copied();
+                    match (va, vb) {
+                        (Some(Val::Mat4(ac)), Some(Val::Mat4(bc))) => {
+                            let col_ty = Ty::V(Scalar::F32, 4);
+                            let mut cols = [ValueId(0); 4];
+                            for i in 0..4 {
+                                cols[i] = self.map_float_n(r, col_ty, &[ac[i], bc[i]], &bin(o));
+                            }
+                            return self.finish_inst(r, inst, Val::Mat4(cols));
+                        }
+                        (Some(Val::Mat4x3(ac)), Some(Val::Mat4x3(bc))) => {
+                            let col_ty = Ty::V(Scalar::F32, 3);
+                            let mut cols = [ValueId(0); 4];
+                            for i in 0..4 {
+                                cols[i] = self.map_float_n(r, col_ty, &[ac[i], bc[i]], &bin(o));
+                            }
+                            return self.finish_inst(r, inst, Val::Mat4x3(cols));
+                        }
+                        (Some(Val::Mat4(cols)), _) | (_, Some(Val::Mat4(cols))) => {
+                            let s = if matches!(va, Some(Val::Mat4(_))) { self.val(b)? } else { self.val(a)? };
+                            let col_ty = Ty::V(Scalar::F32, 4);
+                            let mut out_cols = [ValueId(0); 4];
+                            for i in 0..4 {
+                                out_cols[i] = self.map_float_n(r, col_ty, &[cols[i], s], &bin(o));
+                            }
+                            return self.finish_inst(r, inst, Val::Mat4(out_cols));
+                        }
+                        (Some(Val::Mat4x3(cols)), _) | (_, Some(Val::Mat4x3(cols))) => {
+                            let s = if matches!(va, Some(Val::Mat4x3(_))) { self.val(b)? } else { self.val(a)? };
+                            let col_ty = Ty::V(Scalar::F32, 3);
+                            let mut out_cols = [ValueId(0); 4];
+                            for i in 0..4 {
+                                out_cols[i] = self.map_float_n(r, col_ty, &[cols[i], s], &bin(o));
+                            }
+                            return self.finish_inst(r, inst, Val::Mat4x3(out_cols));
+                        }
+                        _ => {}
+                    }
+                }
                 let (a, b) = (self.val(a)?, self.val(b)?);
                 if matches!(o, BinOp::And | BinOp::Or | BinOp::Xor)
                     && self.out.ty(a) == Ty::BOOL && self.out.ty(b) == Ty::BOOL
@@ -771,39 +908,37 @@ impl<'a> Builder<'a> {
                 Val::V(if parts.len() == 1 { parts[0] } else { self.emit(r, t, Op::Construct(parts)) })
             }
             S::MatrixTimesVector { matrix, vector } => {
+                let is_mat4x3 = matches!(
+                    matrix.ty,
+                    spv::Type::Mat4x3(_)
+                ) || matches!(
+                    &matrix.ty,
+                    spv::Type::Pointer(_, inner) if matches!(**inner, spv::Type::Mat4x3(_))
+                ) || matches!(self.vals.get(&matrix.id), Some(Val::Mat4x3(_)));
+                let rows: usize = if is_mat4x3 { 3 } else { 4 };
                 let cols = match self.vals.get(&matrix.id).copied() {
-                    Some(Val::Mat4(c)) => c,
+                    Some(Val::Mat4(c)) | Some(Val::Mat4x3(c)) => c,
                     _ => {
                         let (s, o) = self.ptr(matrix)?;
-                        let mut c = [ValueId(0); 4];
-                        for i in 0..4u32 {
-                            let off = if i == 0 {
-                                o
-                            } else {
-                                let k = self.konst(i * 16, Ty::I32);
-                                self.emit(r, Ty::I32, Op::Bin(BinOp::IAdd, o, k))
-                            };
-                            c[i as usize] = self.emit(r, Ty::V(Scalar::F32, 4), Op::Load(s, off));
-                        }
-                        c
+                        self.load_matrix_cols(r, s, o, rows as u8)
                     }
                 };
                 let v = self.val(vector)?;
-                let mut acc = Vec::with_capacity(4);
+                let mut acc = Vec::with_capacity(rows);
                 let c0 = cols[0];
                 let v0 = self.comp(r, v, 0);
-                for row in 0..4 {
+                for row in 0..rows {
                     let m0r = self.comp(r, c0, row);
                     acc.push(self.emit(r, Ty::F32, Op::Bin(BinOp::FMul, m0r, v0)));
                 }
                 for (col_idx, &col_val) in cols.iter().enumerate().skip(1) {
                     let vc = self.comp(r, v, col_idx);
-                    for row in 0..4 {
+                    for row in 0..rows {
                         let mcr = self.comp(r, col_val, row);
                         acc[row] = self.emit(r, Ty::F32, Op::Fma(mcr, vc, acc[row]));
                     }
                 }
-                Val::V(self.emit(r, Ty::V(Scalar::F32, 4), Op::Construct(acc)))
+                Val::V(self.emit(r, Ty::V(Scalar::F32, rows as u8), Op::Construct(acc)))
             }
             S::SMod(a, b) => {
                 // Floored remainder (sign of the divisor): the truncated
@@ -1090,13 +1225,16 @@ impl<'a> Builder<'a> {
                 if self.out.ty(a) == t { Val::V(a) } else { Val::V(self.emit(r, t, Op::Bitcast(a))) }
             }
             S::VectorExtract { vector, index } => {
-                if let Some(Val::Mat4(cols)) = self.vals.get(&vector.id).copied() {
-                    let col = cols.get(*index as usize).copied()
-                        .ok_or_else(|| BuildError::Malformed("Mat4 column index out of range".into()))?;
-                    Val::V(col)
-                } else {
-                    let v = self.val(vector)?;
-                    Val::V(self.comp(r, v, *index as usize))
+                match self.vals.get(&vector.id).copied() {
+                    Some(Val::Mat4(cols)) | Some(Val::Mat4x3(cols)) => {
+                        let col = cols.get(*index as usize).copied()
+                            .ok_or_else(|| BuildError::Malformed("Matrix column index out of range".into()))?;
+                        Val::V(col)
+                    }
+                    _ => {
+                        let v = self.val(vector)?;
+                        Val::V(self.comp(r, v, *index as usize))
+                    }
                 }
             }
             S::VectorInsert { vector, scalar, index } => {
@@ -1278,17 +1416,9 @@ impl<'a> Builder<'a> {
                 } else {
                     let (s, o) = self.ptr(p)?;
                     if let Some(spv::Value { ty: spv::Type::Mat4(spv::VecElement::F32), .. }) = &inst.result {
-                        let mut cols = [ValueId(0); 4];
-                        for i in 0..4u32 {
-                            let off = if i == 0 {
-                                o
-                            } else {
-                                let k = self.konst(i * 16, Ty::I32);
-                                self.emit(r, Ty::I32, Op::Bin(BinOp::IAdd, o, k))
-                            };
-                            cols[i as usize] = self.emit(r, Ty::V(Scalar::F32, 4), Op::Load(s, off));
-                        }
-                        Val::Mat4(cols)
+                        Val::Mat4(self.load_matrix_cols(r, s, o, 4))
+                    } else if let Some(spv::Value { ty: spv::Type::Mat4x3(spv::VecElement::F32), .. }) = &inst.result {
+                        Val::Mat4x3(self.load_matrix_cols(r, s, o, 3))
                     } else {
                         Val::V(self.emit(r, rt()?, Op::Load(s, o)))
                     }
@@ -1308,8 +1438,9 @@ impl<'a> Builder<'a> {
                 if s == Space::Push {
                     return malformed("store to push constants");
                 }
-                let v = self.val(value)?;
-                Self::emit_void(r, Op::Store(s, o, v));
+                let val = self.vals.get(&value.id).copied()
+                    .ok_or_else(|| BuildError::Malformed(format!("value {:?} used before definition", value.id)))?;
+                self.store_val_at(r, s, o, val)?;
                 return Ok(());
             }
             S::AtomicIAdd { ptr, value } | S::AtomicAnd { ptr, value } | S::AtomicOr { ptr, value }
@@ -1373,6 +1504,24 @@ impl<'a> Builder<'a> {
                         });
                     }
                     Val::Mat4(cols)
+                } else if let Some(spv::Value { ty: spv::Type::Mat4x3(spv::VecElement::F32), .. }) = &inst.result {
+                    let mut cols = [ValueId(0); 4];
+                    for i in 0..4u32 {
+                        let c_off = if i == 0 {
+                            off
+                        } else {
+                            let k = self.konst(i * 12, Ty::I32);
+                            self.emit(r, Ty::I32, Op::Bin(BinOp::IAdd, off, k))
+                        };
+                        cols[i as usize] = self.emit(r, Ty::V(Scalar::F32, 3), Op::LoadIndexed {
+                            set: *set,
+                            binding: *binding,
+                            array_index: idx,
+                            non_uniform: *non_uniform,
+                            offset: c_off,
+                        });
+                    }
+                    Val::Mat4x3(cols)
                 } else {
                     Val::V(self.emit(r, rt()?, Op::LoadIndexed {
                         set: *set,
@@ -1742,24 +1891,6 @@ impl<'a> Builder<'a> {
             S::RayQueryGet { ray_query, query, committed } => {
                 use spv::RayQueryKind as SK;
                 let (rq, rq_index) = self.ray_query_ref(r, ray_query)?;
-                let field = match query {
-                    SK::IntersectionType => RayQueryField::IntersectionType,
-                    SK::T => RayQueryField::T,
-                    SK::InstanceCustomIndex => RayQueryField::InstanceCustomIndex,
-                    SK::InstanceId => RayQueryField::InstanceId,
-                    SK::InstanceSbtOffset => RayQueryField::InstanceSbtOffset,
-                    SK::GeometryIndex => RayQueryField::GeometryIndex,
-                    SK::PrimitiveIndex => RayQueryField::PrimitiveIndex,
-                    SK::Barycentrics => RayQueryField::Barycentrics,
-                    SK::FrontFace => RayQueryField::FrontFace,
-                    SK::CandidateAabbOpaque => RayQueryField::CandidateAabbOpaque,
-                    SK::WorldRayOrigin => RayQueryField::WorldRayOrigin,
-                    SK::WorldRayDirection => RayQueryField::WorldRayDirection,
-                    SK::RayTMin => RayQueryField::RayTMin,
-                    SK::RayFlags => RayQueryField::RayFlags,
-                    SK::ObjectRayOrigin => RayQueryField::ObjectRayOrigin,
-                    SK::ObjectRayDirection => RayQueryField::ObjectRayDirection,
-                };
                 let committed = committed
                     .as_ref()
                     .map(|c| {
@@ -1772,7 +1903,44 @@ impl<'a> Builder<'a> {
                         }
                     })
                     .transpose()?;
-                Val::V(self.emit(r, rt()?, Op::RayQueryGet { rq, rq_index, field, committed }))
+                match query {
+                    SK::ObjectToWorld | SK::WorldToObject => {
+                        let is_obj_to_world = matches!(query, SK::ObjectToWorld);
+                        let mut cols = [ValueId(0); 4];
+                        let col_ty = Ty::V(Scalar::F32, 3);
+                        for (c, dst) in cols.iter_mut().enumerate() {
+                            let field = if is_obj_to_world {
+                                RayQueryField::ObjectToWorldCol(c as u8)
+                            } else {
+                                RayQueryField::WorldToObjectCol(c as u8)
+                            };
+                            *dst = self.emit(r, col_ty, Op::RayQueryGet { rq, rq_index, field, committed });
+                        }
+                        Val::Mat4x3(cols)
+                    }
+                    _ => {
+                        let field = match query {
+                            SK::IntersectionType => RayQueryField::IntersectionType,
+                            SK::T => RayQueryField::T,
+                            SK::InstanceCustomIndex => RayQueryField::InstanceCustomIndex,
+                            SK::InstanceId => RayQueryField::InstanceId,
+                            SK::InstanceSbtOffset => RayQueryField::InstanceSbtOffset,
+                            SK::GeometryIndex => RayQueryField::GeometryIndex,
+                            SK::PrimitiveIndex => RayQueryField::PrimitiveIndex,
+                            SK::Barycentrics => RayQueryField::Barycentrics,
+                            SK::FrontFace => RayQueryField::FrontFace,
+                            SK::CandidateAabbOpaque => RayQueryField::CandidateAabbOpaque,
+                            SK::WorldRayOrigin => RayQueryField::WorldRayOrigin,
+                            SK::WorldRayDirection => RayQueryField::WorldRayDirection,
+                            SK::RayTMin => RayQueryField::RayTMin,
+                            SK::RayFlags => RayQueryField::RayFlags,
+                            SK::ObjectRayOrigin => RayQueryField::ObjectRayOrigin,
+                            SK::ObjectRayDirection => RayQueryField::ObjectRayDirection,
+                            SK::ObjectToWorld | SK::WorldToObject => unreachable!(),
+                        };
+                        Val::V(self.emit(r, rt()?, Op::RayQueryGet { rq, rq_index, field, committed }))
+                    }
+                }
             }
             S::TraceRay { accel_struct, ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max, payload } => {
                 let accel = self.accel_handle(accel_struct)?;
@@ -1808,15 +1976,23 @@ impl<'a> Builder<'a> {
                 let res = inst.result.as_ref().unwrap();
                 let var = self.phi_var[&res.id];
                 let z = self.konst(0, Ty::I32);
-                Val::V(self.emit(r, rt()?, Op::Load(Space::Private(var), z)))
+                match res.ty {
+                    spv::Type::Mat4(spv::VecElement::F32) => Val::Mat4(self.load_matrix_cols(r, Space::Private(var), z, 4)),
+                    spv::Type::Mat4x3(spv::VecElement::F32) => Val::Mat4x3(self.load_matrix_cols(r, Space::Private(var), z, 3)),
+                    _ => Val::V(self.emit(r, rt()?, Op::Load(Space::Private(var), z))),
+                }
             }
             other => return unsup(format!("op {other:?}")),
         };
+        self.finish_inst(r, inst, out)
+    }
+
+    fn finish_inst(&mut self, r: &mut Region, inst: &spv::Inst, out: Val) -> Result<(), BuildError> {
         match &inst.result {
             Some(v) => {
-                if let (Some((var, _)), Val::V(x)) = (self.escape.get(&v.id).copied(), out) {
+                if let Some((var, _)) = self.escape.get(&v.id).copied() {
                     let z = self.konst(0, Ty::I32);
-                    Self::emit_void(r, Op::Store(Space::Private(var), z, x));
+                    let _ = self.store_val_at(r, Space::Private(var), z, out);
                 }
                 self.vals.insert(v.id, out);
             }
@@ -1999,9 +2175,10 @@ impl<'a> Builder<'a> {
             self.inst(r, inst)?;
         }
         for (var, v) in self.pred_stores.get(&b).cloned().unwrap_or_default() {
-            let value = self.val(&spv::Value { id: v, ty: spv::Type::Void })?;
+            let val = self.vals.get(&v).copied()
+                .ok_or_else(|| BuildError::Malformed(format!("phi predecessor value {v:?} missing")))?;
             let z = self.konst(0, Ty::I32);
-            Self::emit_void(r, Op::Store(Space::Private(var), z, value));
+            self.store_val_at(r, Space::Private(var), z, val)?;
         }
         Ok(())
     }
@@ -2041,11 +2218,24 @@ impl<'a> Builder<'a> {
                         .collect();
                     leaving.sort_by_key(|(v, _)| v.0);
                     for (v, var) in leaving {
-                        if let Some(Val::V(x)) = self.vals.get(&v).copied() {
-                            let z = self.konst(0, Ty::I32);
-                            let t = self.out.ty(x);
-                            let y = self.emit(&mut r, t, Op::Load(Space::Private(var), z));
-                            self.vals.insert(v, Val::V(y));
+                        match self.vals.get(&v).copied() {
+                            Some(Val::V(x)) => {
+                                let z = self.konst(0, Ty::I32);
+                                let t = self.out.ty(x);
+                                let y = self.emit(&mut r, t, Op::Load(Space::Private(var), z));
+                                self.vals.insert(v, Val::V(y));
+                            }
+                            Some(Val::Mat4(_)) => {
+                                let z = self.konst(0, Ty::I32);
+                                let cols = self.load_matrix_cols(&mut r, Space::Private(var), z, 4);
+                                self.vals.insert(v, Val::Mat4(cols));
+                            }
+                            Some(Val::Mat4x3(_)) => {
+                                let z = self.konst(0, Ty::I32);
+                                let cols = self.load_matrix_cols(&mut r, Space::Private(var), z, 3);
+                                self.vals.insert(v, Val::Mat4x3(cols));
+                            }
+                            _ => {}
                         }
                     }
                     match inner.exit {
@@ -2269,8 +2459,8 @@ pub fn build(m: &spv::Module, entry: usize) -> Result<Function, BuildError> {
     for id in ids {
         for inst in &f.blocks[id].insts {
             if let (spv::Op::Phi(arms), Some(res)) = (&inst.op, &inst.result) {
-                let ty = map_ty(&res.ty)?;
-                b.out.privates.push(ty.bytes());
+                let bytes = spv_data_bytes(&res.ty)?;
+                b.out.privates.push(bytes);
                 let var = b.out.privates.len() as u32 - 1;
                 b.phi_var.insert(res.id, var);
                 for arm in arms {
@@ -2319,8 +2509,8 @@ pub fn build(m: &spv::Module, entry: usize) -> Result<Function, BuildError> {
             continue;
         }
         if loops.iter().any(|l| l.body.contains(&db) && !l.body.contains(&ub)) {
-            let t = map_ty(&ty)?;
-            b.out.privates.push(t.bytes());
+            let bytes = spv_data_bytes(&ty)?;
+            b.out.privates.push(bytes);
             b.escape.insert(v, (b.out.privates.len() as u32 - 1, db));
         }
     }

@@ -1640,8 +1640,10 @@ impl<'a> Wg<'a> {
                     let t = f(s1(self, *hit_t));
                     if let Some(st) = self.ray_queries[l].get_mut(&key) {
                         if t >= st.t_min && t <= st.t_max {
-                            st.candidate.hit_type = 1;
                             st.candidate.t = t;
+                            st.t_max = t;
+                            st.committed = st.candidate.clone();
+                            st.committed.hit_type = 2;
                         }
                     }
                     None
@@ -1688,6 +1690,15 @@ impl<'a> Wg<'a> {
                         RayQueryField::WorldRayDirection | RayQueryField::ObjectRayDirection => [b(st.dir[0]), b(st.dir[1]), b(st.dir[2]), 0],
                         RayQueryField::RayTMin => [b(st.t_min), 0, 0, 0],
                         RayQueryField::RayFlags => [st.ray_flags, 0, 0, 0],
+                        RayQueryField::ObjectToWorldCol(c) | RayQueryField::WorldToObjectCol(c) => {
+                            let one = 1.0f32.to_bits();
+                            match c {
+                                0 => [one, 0, 0, 0],
+                                1 => [0, one, 0, 0],
+                                2 => [0, 0, one, 0],
+                                _ => [0, 0, 0, 0],
+                            }
+                        }
                     })
                 }
                 Op::TraceRay { .. } | Op::ReportIntersection { .. } | Op::IgnoreIntersection | Op::TerminateRay | Op::ExecuteCallable { .. } => {

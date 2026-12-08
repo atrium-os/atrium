@@ -112,6 +112,18 @@ pub(crate) fn rt_wave26_pipe_opt_enabled() -> bool {
         .unwrap_or(true)
 }
 
+/// Env toggle for Wave 27 RDNA4 multi-bounce RT LDS stack aliasing
+/// (`ATRIUM_RDNA4_WAVE27_RT_MULTIBOUNCE_OPT`, default `1`).
+pub(crate) fn rt_wave27_multibounce_opt_enabled() -> bool {
+    std::env::var("ATRIUM_RDNA4_WAVE27_RT_MULTIBOUNCE_OPT")
+        .ok()
+        .map(|v| {
+            let s = v.trim();
+            !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off"))
+        })
+        .unwrap_or(true)
+}
+
 /// Choose a tile workgroup `local_size` for `VK_KHR_ray_tracing_pipeline`
 /// `TraceRays` dispatches when Wave 26 RT pipeline optimization is enabled.
 /// Requires exact divisibility so `NumWorkgroups * local_size == LaunchSize`
@@ -591,7 +603,8 @@ pub(crate) fn compute_image_footprint(
     {
         return Err("invalid native image dimensions or mip/layer count".into());
     }
-    if req.depth > 1 && (req.array_layers != 1 || req.mip_levels != 1) {
+    let is_3d = req.is_3d();
+    if is_3d && (req.array_layers != 1 || req.mip_levels != 1) {
         return Err("3D native images require array_layers == 1 and mip_levels == 1".into());
     }
     let samples = match req.samples {
@@ -607,7 +620,7 @@ pub(crate) fn compute_image_footprint(
         return Err("4x MSAA images require mip_levels == 1 and array_layers == 1".into());
     }
     let kind = vk_format_to_image_kind(req.format)?;
-    if req.depth > 1 && (kind.is_bc() || kind.depth_format().is_some() || samples != 1) {
+    if is_3d && (kind.is_bc() || kind.depth_format().is_some() || samples != 1) {
         return Err("3D native images only support single-sampled non-BC color/storage formats".into());
     }
     if kind.is_bc() && (req.usage & (0x08 | 0x10 | 0x20) != 0) {
@@ -660,7 +673,7 @@ pub(crate) fn compute_image_footprint(
     }
 
     if let DirectImageKind::Color { cb_format, bpp, .. } = kind {
-        if req.depth == 1
+        if !is_3d
             && is_tiled_64kb_1x_color(
                 req.width,
                 req.height,
@@ -706,7 +719,7 @@ pub(crate) fn compute_image_footprint(
         .checked_mul(blk_bytes)
         .ok_or("image stride overflow")?;
     let is_color_att = (req.usage & 0x10) != 0;
-    let linear_row_align = if req.depth > 1
+    let linear_row_align = if is_3d
         || kind.is_bc()
         || (req.mip_levels > 1 && !is_color_att)
     {
@@ -755,7 +768,7 @@ pub(crate) fn compute_image_footprint(
         )?
     };
     let logical_bytes = layout.total_bytes;
-    let min_alloc = if req.depth == 1
+    let min_alloc = if !is_3d
         && req.width <= 64
         && req.height <= 64
         && req.mip_levels == 1
@@ -4364,8 +4377,9 @@ impl PreparedRtPipeline {
         let want_fast_rt = rt_fast_traversal_enabled();
         let want_w23 = rt_wave23_opt_enabled();
         let want_w24 = rt_wave24_opt_enabled();
+        let want_w27 = rt_wave27_multibounce_opt_enabled();
         let ls = [local_size[0].max(1), local_size[1].max(1), local_size[2].max(1)];
-        let mut var_bytes = Vec::with_capacity(59);
+        let mut var_bytes = Vec::with_capacity(60);
         var_bytes.extend_from_slice(&(raygen_idx as u32).to_le_bytes());
         var_bytes.extend_from_slice(&sbt_buffer_bytes.unwrap_or(u32::MAX).to_le_bytes());
         if let Some((s, b)) = sbt.sbt_buffer {
@@ -4387,8 +4401,9 @@ impl PreparedRtPipeline {
         var_bytes.push(u8::from(want_fast_rt));
         var_bytes.push(u8::from(want_w23));
         var_bytes.push(u8::from(want_w24));
+        var_bytes.push(u8::from(want_w27));
         let key = super::isa_cache::compute_cache_key(
-            b"rt-uber-v3",
+            b"rt-uber-v4",
             &[&self.pipeline_digest, &var_bytes],
         );
         if let Some(hit) = super::isa_cache::lookup(&key) {
@@ -4422,6 +4437,7 @@ impl PreparedRtPipeline {
                 rt_fast_traversal: want_fast_rt,
                 rt_wave23_opt: want_w23,
                 rt_wave24_opt: want_w24,
+                rt_wave27_opt: want_w27,
                 ..CompilerOptions::default()
             },
             sbt_buffer_bytes,
@@ -5257,5 +5273,189 @@ mod tests {
         assert_eq!(bin_8x8.local_size, [8, 8, 1]);
         assert_eq!(bin_8x8.lds_bytes, 4096);
         assert!(!bin_8x8.uses_barrier);
+    }
+
+    #[test]
+    fn wave27_multibounce_rt_opt_halves_nested_lds() {
+        let mut rg = Function {
+            name: "rg".into(),
+            stage: Stage::RayGeneration,
+            inputs: vec![],
+            outputs: vec![],
+            local_size: [1, 1, 1],
+            types: vec![],
+            privates: vec![],
+            workgroup_bytes: 0,
+            buffers: vec![(0, 0), (0, 1)],
+            push_bytes: 0,
+            descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
+            body: vec![],
+        };
+        let c0 = rg.new_value(Ty::I32);
+        let c1 = rg.new_value(Ty::I32);
+        let c_ff = rg.new_value(Ty::I32);
+        let c_f0 = rg.new_value(Ty::F32);
+        let c_fn1 = rg.new_value(Ty::F32);
+        let c_tmax = rg.new_value(Ty::F32);
+        let orig = rg.new_value(Ty::V(Scalar::F32, 3));
+        let dir = rg.new_value(Ty::V(Scalar::F32, 3));
+        let pay = rg.new_value(Ty::I32);
+        rg.body = vec![
+            Node::Inst(Inst { result: Some(c0), op: Op::Const(0) }),
+            Node::Inst(Inst { result: Some(c1), op: Op::Const(1) }),
+            Node::Inst(Inst { result: Some(c_ff), op: Op::Const(0xff) }),
+            Node::Inst(Inst { result: Some(c_f0), op: Op::Const(0.0f32.to_bits()) }),
+            Node::Inst(Inst { result: Some(c_fn1), op: Op::Const((-1.0f32).to_bits()) }),
+            Node::Inst(Inst { result: Some(c_tmax), op: Op::Const(100.0f32.to_bits()) }),
+            Node::Inst(Inst { result: Some(orig), op: Op::Construct(vec![c_f0, c_f0, c_f0]) }),
+            Node::Inst(Inst { result: Some(dir), op: Op::Construct(vec![c_f0, c_f0, c_fn1]) }),
+            Node::Inst(Inst {
+                result: None,
+                op: Op::TraceRay {
+                    accel: (0, 0),
+                    ray_flags: c1,
+                    cull_mask: c_ff,
+                    sbt_offset: c0,
+                    sbt_stride: c0,
+                    miss_index: c0,
+                    origin: orig,
+                    t_min: c_f0,
+                    direction: dir,
+                    t_max: c_tmax,
+                    payload: 0,
+                },
+            }),
+            Node::Inst(Inst { result: Some(pay), op: Op::Load(Space::RayPayload(0), c0) }),
+            Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 1 }, c0, pay) }),
+            Node::Inst(Inst { result: None, op: Op::Return }),
+        ];
+
+        let mut ms = Function {
+            name: "ms".into(),
+            stage: Stage::Miss,
+            inputs: vec![],
+            outputs: vec![],
+            local_size: [1, 1, 1],
+            types: vec![],
+            privates: vec![],
+            workgroup_bytes: 0,
+            buffers: vec![],
+            push_bytes: 0,
+            descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
+            body: vec![],
+        };
+        let m0 = ms.new_value(Ty::I32);
+        ms.body = vec![
+            Node::Inst(Inst { result: Some(m0), op: Op::Const(0) }),
+            Node::Inst(Inst { result: None, op: Op::Store(Space::RayPayload(0), m0, m0) }),
+            Node::Inst(Inst { result: None, op: Op::Return }),
+        ];
+
+        let mut ch = Function {
+            name: "ch".into(),
+            stage: Stage::ClosestHit,
+            inputs: vec![],
+            outputs: vec![],
+            local_size: [1, 1, 1],
+            types: vec![],
+            privates: vec![],
+            workgroup_bytes: 0,
+            buffers: vec![(0, 0)],
+            push_bytes: 0,
+            descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
+            body: vec![],
+        };
+        let h0 = ch.new_value(Ty::I32);
+        let h_flags = ch.new_value(Ty::I32);
+        let h_ff = ch.new_value(Ty::I32);
+        let h_f0 = ch.new_value(Ty::F32);
+        let h_f1 = ch.new_value(Ty::F32);
+        let h_tmax = ch.new_value(Ty::F32);
+        let h_orig = ch.new_value(Ty::V(Scalar::F32, 3));
+        let h_dir = ch.new_value(Ty::V(Scalar::F32, 3));
+        ch.body = vec![
+            Node::Inst(Inst { result: Some(h0), op: Op::Const(0) }),
+            Node::Inst(Inst { result: Some(h_flags), op: Op::Const(0x0c) }),
+            Node::Inst(Inst { result: Some(h_ff), op: Op::Const(0xff) }),
+            Node::Inst(Inst { result: Some(h_f0), op: Op::Const(0.0f32.to_bits()) }),
+            Node::Inst(Inst { result: Some(h_f1), op: Op::Const(1.0f32.to_bits()) }),
+            Node::Inst(Inst { result: Some(h_tmax), op: Op::Const(50.0f32.to_bits()) }),
+            Node::Inst(Inst { result: Some(h_orig), op: Op::Construct(vec![h_f0, h_f0, h_f0]) }),
+            Node::Inst(Inst { result: Some(h_dir), op: Op::Construct(vec![h_f0, h_f0, h_f1]) }),
+            Node::Inst(Inst {
+                result: None,
+                op: Op::TraceRay {
+                    accel: (0, 0),
+                    ray_flags: h_flags,
+                    cull_mask: h_ff,
+                    sbt_offset: h0,
+                    sbt_stride: h0,
+                    miss_index: h0,
+                    origin: h_orig,
+                    t_min: h_f0,
+                    direction: h_dir,
+                    t_max: h_tmax,
+                    payload: 0,
+                },
+            }),
+            Node::Inst(Inst { result: None, op: Op::Return }),
+        ];
+
+        let prep = PreparedRtPipeline {
+            raygens: vec![rg],
+            misses: vec![ms],
+            hit_groups_stages: vec![(Some(ch), None, None)],
+            callables: vec![],
+            group_handles: vec![],
+            pipeline_digest: [9u8; 32],
+        };
+        let bin_8x8 = prep
+            .compile_variant_with_local_size(0, RtSbtConfig::default(), None, [8, 8, 1])
+            .expect("2-bounce 8x8 variant compiles");
+        assert_eq!(bin_8x8.lds_bytes, 4096);
+        assert!(!bin_8x8.uses_barrier);
+    }
+
+    #[test]
+    fn wave27_3d_depth1_footprint_and_descriptor_use_128b_linear_pitch() {
+        let req = ImageCreatePayload {
+            image_id: aqueduct_gpu::ids::ResourceId(1),
+            backing_region: aqueduct_gpu::ids::ResourceId(2),
+            region_offset: 0,
+            format: 99, // VK_FORMAT_R32_SINT
+            width: 8,
+            height: 8,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            usage: 0x08 | ImageCreatePayload::USAGE_TYPE_3D_BIT,
+            samples: 1,
+        };
+        let fp = compute_image_footprint(&req).expect("3D depth=1 footprint succeeds");
+        assert_eq!(fp.pitch_bytes, 128);
+        assert_eq!(fp.alloc_bytes, 4096);
+        assert!(!fp.tiled_64kb);
+        let desc = build_image_descriptor(&ImageDescParams {
+            va: 0x10_0000,
+            width: 8,
+            height: 8,
+            pitch_bytes: fp.pitch_bytes,
+            format: CmdImageFormat::R32Sint,
+            view_type: ImageViewType::Tex3D,
+            mip_levels: 1,
+            last_level: 0,
+            array_layers: 1,
+            base_level: 0,
+            base_array_layer: 0,
+            byte_size: Some(fp.layout.one_layer_bytes),
+            usage: ImageUsage::Storage,
+            sw_mode: SW_MODE_LINEAR,
+            samples: 1,
+        })
+        .expect("3D depth=1 Tex3D descriptor accepts 128B linear pitch");
+        assert_eq!(desc[4] & 0x3fff, 0);
     }
 }

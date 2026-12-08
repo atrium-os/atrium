@@ -408,6 +408,9 @@ impl<'a> V<'a> {
                     | RayQueryField::WorldRayDirection
                     | RayQueryField::ObjectRayOrigin
                     | RayQueryField::ObjectRayDirection => res == Some(Ty::V(Scalar::F32, 3)),
+                    RayQueryField::ObjectToWorldCol(c) | RayQueryField::WorldToObjectCol(c) => {
+                        *c < 4 && res == Some(Ty::V(Scalar::F32, 3))
+                    }
                 };
                 idx_ok && c_ok && r_ok
             }

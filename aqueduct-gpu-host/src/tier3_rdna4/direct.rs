@@ -959,7 +959,7 @@ mod hw {
         ps_push_sgpr_offset, refit_as_from_entry, resolve_query_results,
         resolve_subresource_ranges, resolve_view_array_slice, rt_fast_traversal_enabled,
         rt_wave23_opt_enabled, rt_wave24_opt_enabled, rt_wave26_pipe_opt_enabled,
-        stream_nt_opt_enabled, validate_copy_buffer,
+        rt_wave27_multibounce_opt_enabled, stream_nt_opt_enabled, validate_copy_buffer,
         validate_copy_image_regions,
         validate_dispatch_base, validate_dispatch_groups, validate_draw_vertex_bounds,
         validate_indirect_draw_params, validate_resolve_image_cmd, validate_sbt_region,
@@ -9033,7 +9033,7 @@ mod hw {
                 || !(1..=256).contains(&req.array_layers)
                 || !(1..=4096).contains(&req.width)
                 || !(1..=4096).contains(&req.height)
-                || (req.depth > 1 && (req.array_layers != 1 || req.mip_levels != 1 || req.samples > 1))
+                || (req.is_3d() && (req.array_layers != 1 || req.mip_levels != 1 || req.samples > 1))
                 || st.targets.len() >= MAX_TARGETS
                 || st.targets.contains_key(&id)
             {
@@ -9346,9 +9346,10 @@ mod hw {
             let want_fast_rt = rt_fast_traversal_enabled();
             let want_w23 = rt_wave23_opt_enabled();
             let want_w24 = rt_wave24_opt_enabled();
+            let want_w27 = rt_wave27_multibounce_opt_enabled();
             let want_stream_nt = stream_nt_opt_enabled();
             let key = isa_cache::compute_cache_key(
-                b"compute-v2",
+                b"compute-v3",
                 &[
                     spirv,
                     &spec_key,
@@ -9356,6 +9357,7 @@ mod hw {
                         u8::from(want_fast_rt),
                         u8::from(want_w23),
                         u8::from(want_w24),
+                        u8::from(want_w27),
                         u8::from(want_stream_nt),
                     ],
                 ],
@@ -9376,6 +9378,7 @@ mod hw {
                         rt_fast_traversal: want_fast_rt,
                         rt_wave23_opt: want_w23,
                         rt_wave24_opt: want_w24,
+                        rt_wave27_opt: want_w27,
                         stream_nt_opt: want_stream_nt,
                         ..CompilerOptions::default()
                     },

@@ -2480,15 +2480,41 @@ fn translate_inst(
                 }
             }
             let ty = types.get(result_type_id)?.clone();
+            let vector = resolve_value(
+                composite_id, types, constants, id_map, next_value_id,
+                insts, source_spirv_offset,
+            )?;
+            if indices.len() == 2 {
+                let col_ty = match vector.ty {
+                    Type::Mat4(e) => Type::Vec4(e),
+                    Type::Mat4x3(e) => Type::Vec3(e),
+                    _ => {
+                        return Err(FrontendError::Unsupported(format!(
+                            "CompositeExtract with {} indices on {:?}; only single-level vector or 2-level matrix extract supported",
+                            indices.len(),
+                            vector.ty
+                        )))
+                    }
+                };
+                let col = fresh_value(col_ty, next_value_id);
+                insts.push(Inst {
+                    op: Op::VectorExtract { vector, index: indices[0] },
+                    result: Some(col.clone()),
+                    source_spirv_offset,
+                });
+                let result = alloc_or_get_result(result_id, ty, id_map, next_value_id);
+                insts.push(Inst {
+                    op: Op::VectorExtract { vector: col, index: indices[1] },
+                    result: Some(result),
+                    source_spirv_offset,
+                });
+                return Ok(());
+            }
             if indices.len() != 1 {
                 return Err(FrontendError::Unsupported(format!(
                     "CompositeExtract with {} indices; only single-level \
                      vector extract supported", indices.len())));
             }
-            let vector = resolve_value(
-                composite_id, types, constants, id_map, next_value_id,
-                insts, source_spirv_offset,
-            )?;
             let result = alloc_or_get_result(result_id, ty, id_map, next_value_id);
             insts.push(Inst {
                 op: Op::VectorExtract { vector, index: indices[0] },
@@ -2871,6 +2897,26 @@ fn translate_inst(
                             });
                             (elem_type_id, stride, arr_len)
                         }
+                        rspirv::spirv::Op::TypeMatrix => {
+                            let elem_type_id = match raw.operands.first() {
+                                Some(Operand::IdRef(id)) => *id,
+                                other => return Err(FrontendError::Malformed(format!(
+                                    "Matrix type missing column id: {other:?}",
+                                ))),
+                            };
+                            let stride = crate::interface::ir_type_size_bytes_for(
+                                &types.types, elem_type_id);
+                            if stride == 0 {
+                                return Err(FrontendError::Unsupported(format!(
+                                    "dynamic AccessChain into matrix of unsized column {elem_type_id}",
+                                )));
+                            }
+                            let arr_len = raw.operands.get(1).and_then(|op| match op {
+                                Operand::LiteralBit32(n) => Some(*n),
+                                _ => None,
+                            });
+                            (elem_type_id, stride, arr_len)
+                        }
                         other => return Err(FrontendError::Unsupported(format!(
                             "dynamic AccessChain through non-array pointee \
                              (opcode {other:?}) not supported",
@@ -2969,6 +3015,23 @@ fn translate_inst(
                             if size == 0 {
                                 return Err(FrontendError::Unsupported(format!(
                                     "AccessChain into vector of unsized component {elem_type_id}",
+                                )));
+                            }
+                            byte_offset = byte_offset.saturating_add(idx_val.saturating_mul(size));
+                            current_pointee_id = elem_type_id;
+                        }
+                        rspirv::spirv::Op::TypeMatrix => {
+                            let elem_type_id = match raw.operands.first() {
+                                Some(Operand::IdRef(id)) => *id,
+                                other => return Err(FrontendError::Malformed(format!(
+                                    "Matrix type missing column id: {other:?}",
+                                ))),
+                            };
+                            let size = crate::interface::ir_type_size_bytes_for(
+                                &types.types, elem_type_id);
+                            if size == 0 {
+                                return Err(FrontendError::Unsupported(format!(
+                                    "AccessChain into matrix of unsized column {elem_type_id}",
                                 )));
                             }
                             byte_offset = byte_offset.saturating_add(idx_val.saturating_mul(size));
@@ -4806,7 +4869,9 @@ fn translate_inst(
         | SpvOp::RayQueryGetRayTMinKHR
         | SpvOp::RayQueryGetRayFlagsKHR
         | SpvOp::RayQueryGetIntersectionObjectRayOriginKHR
-        | SpvOp::RayQueryGetIntersectionObjectRayDirectionKHR => {
+        | SpvOp::RayQueryGetIntersectionObjectRayDirectionKHR
+        | SpvOp::RayQueryGetIntersectionObjectToWorldKHR
+        | SpvOp::RayQueryGetIntersectionWorldToObjectKHR => {
             use atrium_spv_ir::RayQueryKind as RQ;
             let result_id = spv_inst.result_id.ok_or_else(|| FrontendError::Malformed("RayQueryGet without result id".into()))?;
             let result_ty = types.get(spv_inst.result_type.ok_or_else(|| FrontendError::Malformed("RayQueryGet without result type".into()))?)?.clone();
@@ -4828,7 +4893,9 @@ fn translate_inst(
                 SpvOp::RayQueryGetRayTMinKHR => (RQ::RayTMin, false),
                 SpvOp::RayQueryGetRayFlagsKHR => (RQ::RayFlags, false),
                 SpvOp::RayQueryGetIntersectionObjectRayOriginKHR => (RQ::ObjectRayOrigin, true),
-                _ => (RQ::ObjectRayDirection, true),
+                SpvOp::RayQueryGetIntersectionObjectRayDirectionKHR => (RQ::ObjectRayDirection, true),
+                SpvOp::RayQueryGetIntersectionObjectToWorldKHR => (RQ::ObjectToWorld, true),
+                _ => (RQ::WorldToObject, true),
             };
             let committed = if has_committed {
                 let cid = expect_id(&spv_inst.operands, 1)?;
@@ -9318,6 +9385,8 @@ fn local_type_size_inner(
             Type::Vec2(e) => return Some(2 * crate::interface::elem_byte_size(*e)),
             Type::Vec3(e) => return Some(3 * crate::interface::elem_byte_size(*e)),
             Type::Vec4(e) => return Some(4 * crate::interface::elem_byte_size(*e)),
+            Type::Mat4(e) => return Some(16 * crate::interface::elem_byte_size(*e)),
+            Type::Mat4x3(e) => return Some(12 * crate::interface::elem_byte_size(*e)),
             Type::RayQuery => return Some(16),
             _ => {}
         }

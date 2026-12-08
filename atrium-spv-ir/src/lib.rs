@@ -133,10 +133,14 @@ pub enum Type {
     /// Four-lane vector.
     Vec4(VecElement),
     /// 4×4 matrix, column-major (SPIR-V's
-    /// `OpTypeMatrix 4 (OpTypeVector elem 4)`). Backends
+    /// `OpTypeMatrix (OpTypeVector elem 4) 4`). Backends
     /// lower a `Mat4` value into four column vec4s; the
     /// matrix never has its own register file.
     Mat4(VecElement),
+    /// 4×3 matrix (4 columns × 3 rows), column-major (SPIR-V's
+    /// `OpTypeMatrix (OpTypeVector elem 3) 4`), used by Vulkan ray tracing
+    /// `ObjectToWorld` / `WorldToObject` transforms.
+    Mat4x3(VecElement),
     /// Typed offset into a flat storage block. Box keeps Type
     /// finite-sized.
     Pointer(StorageClass, Box<Type>),
@@ -1321,6 +1325,10 @@ pub enum RayQueryKind {
     ObjectRayOrigin,
     /// `OpRayQueryGetIntersectionObjectRayDirectionKHR`.
     ObjectRayDirection,
+    /// `OpRayQueryGetIntersectionObjectToWorldKHR` (`mat4x3`).
+    ObjectToWorld,
+    /// `OpRayQueryGetIntersectionWorldToObjectKHR` (`mat4x3`).
+    WorldToObject,
 }
 
 /// Arithmetic of a subgroup reduction or scan.

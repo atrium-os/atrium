@@ -698,6 +698,10 @@ pub enum RayQueryField {
     ObjectRayOrigin,
     /// Object-space ray direction (`vec3<f32>`).
     ObjectRayDirection,
+    /// Column `0..4` of `ObjectToWorld` (`mat4x3` column -> `vec3<f32>`).
+    ObjectToWorldCol(u8),
+    /// Column `0..4` of `WorldToObject` (`mat4x3` column -> `vec3<f32>`).
+    WorldToObjectCol(u8),
 }
 
 /// An instruction.

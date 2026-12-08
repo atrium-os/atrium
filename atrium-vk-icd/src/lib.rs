@@ -8946,7 +8946,11 @@ pub unsafe extern "C" fn vkBindImageMemory(
                         mip_levels:     img.mip_levels,
                         array_layers:   img.array_layers,
                         samples:        u32::from(img.samples),
-                        usage:          img.usage,
+                        usage:          if img.image_type == 2 {
+                            img.usage | aqueduct_gpu::payloads::ImageCreatePayload::USAGE_TYPE_3D_BIT
+                        } else {
+                            img.usage
+                        },
                     }).ok()
                 })
             })
@@ -31931,6 +31935,95 @@ devices: Vec::new(),
 
         unsafe {
             vkDestroyCommandPool(dev, cp, std::ptr::null());
+            vkDestroyDevice(dev, std::ptr::null());
+        }
+    }
+
+    #[test]
+    fn wave27_3d_depth1_image_memory_requirements_match_footprint() {
+        use aqueduct_gpu::GpuVendor;
+        use ash::vk;
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: false,
+            ray_query: false,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: true,
+            gpu_queries: false,
+            draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
+            shader_i8_i16_dot: false,
+            extended_cmds: true,
+            bc_formats: false,
+            multiview_subpass: false,
+            timeline: std::sync::atomic::AtomicU64::new(0),
+            devices: Vec::new(),
+        };
+        let pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let phys: VkPhysicalDevice = (&pd as *const AtriumPhysicalDevice).cast_mut().cast();
+        let prio = [1.0f32];
+        let qci = vk::DeviceQueueCreateInfo::default().queue_priorities(&prio);
+        let dci = vk::DeviceCreateInfo::default().queue_create_infos(std::slice::from_ref(&qci));
+        let mut dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, (&dci as *const vk::DeviceCreateInfo).cast(), std::ptr::null(), &mut dev) },
+            VK_SUCCESS
+        );
+
+        let ici_small = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_3D)
+            .format(vk::Format::R32_SINT)
+            .extent(vk::Extent3D { width: 8, height: 8, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC);
+        let mut img_small = 0u64;
+        assert_eq!(
+            unsafe { vkCreateImage(dev, (&ici_small as *const vk::ImageCreateInfo).cast(), std::ptr::null(), &mut img_small) },
+            VK_SUCCESS
+        );
+        let mut req_small = vk::MemoryRequirements::default();
+        unsafe { vkGetImageMemoryRequirements(dev, img_small, &mut req_small as *mut vk::MemoryRequirements) };
+        assert_eq!(req_small.size, 4096, "3D 8x8x1 R32_SINT must stay linear (4096 bytes)");
+        assert_eq!(req_small.alignment, 256);
+
+        let ici_tiled = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_3D)
+            .format(vk::Format::R32_SINT)
+            .extent(vk::Extent3D { width: 128, height: 128, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC);
+        let mut img_tiled = 0u64;
+        assert_eq!(
+            unsafe { vkCreateImage(dev, (&ici_tiled as *const vk::ImageCreateInfo).cast(), std::ptr::null(), &mut img_tiled) },
+            VK_SUCCESS
+        );
+        let mut req_tiled = vk::MemoryRequirements::default();
+        unsafe { vkGetImageMemoryRequirements(dev, img_tiled, &mut req_tiled as *mut vk::MemoryRequirements) };
+        assert_eq!(req_tiled.size, 65_536);
+        assert_eq!(req_tiled.alignment, 256);
+
+        unsafe {
+            vkDestroyImage(dev, img_small, std::ptr::null());
+            vkDestroyImage(dev, img_tiled, std::ptr::null());
             vkDestroyDevice(dev, std::ptr::null());
         }
     }

@@ -911,6 +911,8 @@ pub(crate) fn ir_type_size_bytes_for(
         Some(Type::Vec2(e)) => 2 * elem_byte_size(*e),
         Some(Type::Vec3(e)) => 3 * elem_byte_size(*e),
         Some(Type::Vec4(e)) => 4 * elem_byte_size(*e),
+        Some(Type::Mat4(e)) => 16 * elem_byte_size(*e),
+        Some(Type::Mat4x3(e)) => 12 * elem_byte_size(*e),
         _ => 0,
     }
 }
