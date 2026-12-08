@@ -141,6 +141,10 @@ pub enum Type {
     /// `OpTypeMatrix (OpTypeVector elem 3) 4`), used by Vulkan ray tracing
     /// `ObjectToWorld` / `WorldToObject` transforms.
     Mat4x3(VecElement),
+    /// 3×4 matrix (3 columns × 4 rows), column-major (SPIR-V's
+    /// `OpTypeMatrix (OpTypeVector elem 4) 3`), used by Vulkan ray tracing
+    /// `ObjectToWorld3x4EXT` / `WorldToObject3x4EXT` transforms.
+    Mat3x4(VecElement),
     /// Typed offset into a flat storage block. Box keeps Type
     /// finite-sized.
     Pointer(StorageClass, Box<Type>),
@@ -396,6 +400,8 @@ pub enum Op {
         /// Vec4-typed Value.
         vector: Value,
     },
+    /// `result = transpose(matrix)` — SPIR-V `OpTranspose`.
+    Transpose(Value),
 
     // ── Bitwise / shift ────────────────────────────────────────
 
@@ -1449,6 +1455,7 @@ impl Op {
             | BranchCond { cond: a, .. } | Switch { selector: a, .. }
             | AccessChain { base: a, .. } | ArrayLength { base: a, .. }
             | VectorExtract { vector: a, .. }
+            | Transpose(a)
             | Derivative { value: a, .. } => out.push(a.id),
 
             IAdd(a, b) | ISub(a, b) | IMul(a, b) | UDiv(a, b) | SDiv(a, b)
@@ -1971,6 +1978,10 @@ pub enum BuiltinKind {
     CullMask,
     /// `gl_RayGeometryIndexEXT` (`RayGeometryIndexKHR`), u32.
     RayGeometryIndex,
+    /// `gl_ObjectToWorldEXT` / `gl_ObjectToWorld3x4EXT` (`ObjectToWorldKHR`).
+    ObjectToWorld,
+    /// `gl_WorldToObjectEXT` / `gl_WorldToObject3x4EXT` (`WorldToObjectKHR`).
+    WorldToObject,
 }
 
 // ── Module ──────────────────────────────────────────────────────

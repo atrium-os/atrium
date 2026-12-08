@@ -190,6 +190,9 @@ impl<'a> V<'a> {
         let ok = match &inst.op {
             Op::Builtin(Builtin::DrawIndex) => self.f.stage == Stage::Vertex && res == Some(Ty::I32),
             Op::Builtin(Builtin::ViewIndex) => matches!(self.f.stage, Stage::Vertex | Stage::Fragment) && res == Some(Ty::I32),
+            Op::Builtin(Builtin::ObjectToWorldCol(c)) | Op::Builtin(Builtin::WorldToObjectCol(c)) => {
+                *c < 4 && res == Some(Ty::V(Scalar::F32, 3))
+            }
             Op::Const(_) => matches!(res, Some(Ty::S(s)) if s != Scalar::I64),
             Op::ConstI64(_) => res == Some(Ty::I64),
             Op::Builtin(_) => matches!(res, Some(Ty::S(_))) || matches!(inst.op, Op::Builtin(_)),

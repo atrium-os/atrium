@@ -1869,6 +1869,40 @@ fn translate_inst(
             |m, v| Op::MatrixTimesVector { matrix: m, vector: v },
         ),
 
+        SpvOp::Transpose => {
+            let result_id = spv_inst.result_id.ok_or_else(|| {
+                FrontendError::Malformed("OpTranspose missing result id".into())
+            })?;
+            let result_type_id = spv_inst.result_type.ok_or_else(|| {
+                FrontendError::Malformed("OpTranspose missing result type".into())
+            })?;
+            let result_ty = types.get(result_type_id)?.clone();
+            let mat_id = expect_id(&spv_inst.operands, 0)?;
+            let mat = resolve_value(
+                mat_id, types, constants, id_map, next_value_id,
+                insts, source_spirv_offset,
+            )?;
+            let valid_shape = matches!(
+                (&mat.ty, &result_ty),
+                (Type::Mat4(_), Type::Mat4(_))
+                    | (Type::Mat4x3(_), Type::Mat3x4(_))
+                    | (Type::Mat3x4(_), Type::Mat4x3(_))
+            );
+            if !valid_shape {
+                return Err(FrontendError::Unsupported(format!(
+                    "OpTranspose from {:?} to {:?} not supported",
+                    mat.ty, result_ty
+                )));
+            }
+            let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+            insts.push(Inst {
+                op: Op::Transpose(mat),
+                result: Some(result),
+                source_spirv_offset,
+            });
+            Ok(())
+        }
+
         // Float comparisons → Bool (i32 0/1). All 12
         // variants map 1:1 to Op::FOrd* / FUnord*.
         SpvOp::FOrdEqual => emit_binop_float(
@@ -2487,7 +2521,7 @@ fn translate_inst(
             )?;
             if indices.len() == 2 {
                 let col_ty = match vector.ty {
-                    Type::Mat4(e) => Type::Vec4(e),
+                    Type::Mat4(e) | Type::Mat3x4(e) => Type::Vec4(e),
                     Type::Mat4x3(e) => Type::Vec3(e),
                     _ => {
                         return Err(FrontendError::Unsupported(format!(
@@ -2752,27 +2786,64 @@ fn translate_inst(
                 ptr_pointee.insert(result_id, current_pointee_id);
                 return Ok(());
             }
-            // A component of a vector builtin (`gl_WorkGroupID.x`): load
-            // the builtin, extract the lane, and let the pointer stand for
-            // that value (the Load below passes it through).
-            if let (Some(kind), 2) = (iface.builtin_vars.get(&base_id).copied(), spv_inst.operands.len()) {
-                let idx_id = expect_id(&spv_inst.operands, 1)?;
-                let lane = match constants.get(idx_id).map(|c| &c.kind) {
-                    Some(crate::constants::ConstantKind::Scalar(Op::ConstInt { value, .. })) => *value as u32,
-                    Some(crate::constants::ConstantKind::Null) => 0,
-                    _ => return Err(FrontendError::Unsupported(
-                        "dynamic index into a builtin vector".into())),
-                };
-                let mut load_ty = Type::Vec3(atrium_spv_ir::VecElement::U32);
-                if let Some((_, pointee)) = iface.variables.get(&base_id).copied() {
-                    load_ty = types.get(pointee)?.clone();
+            // Indexing into a composite builtin (`gl_WorkGroupID.x` or
+            // `gl_ObjectToWorldEXT[col][row]`): load the builtin once,
+            // walk 1 or more index operands, and store the resulting value in
+            // `id_map` so `OpLoad` passes it through.
+            if let Some(kind) = iface.builtin_vars.get(&base_id).copied() {
+                if spv_inst.operands.len() >= 2 {
+                    let mut cur_ty = Type::Vec3(atrium_spv_ir::VecElement::U32);
+                    if let Some((_, pointee)) = iface.variables.get(&base_id).copied() {
+                        cur_ty = types.get(pointee)?.clone();
+                    }
+                    let mut cur = fresh_value(cur_ty, next_value_id);
+                    insts.push(Inst {
+                        op: Op::LoadBuiltin(kind),
+                        result: Some(cur.clone()),
+                        source_spirv_offset,
+                    });
+                    for op_idx in 1..spv_inst.operands.len() {
+                        let idx_id = expect_id(&spv_inst.operands, op_idx)?;
+                        cur = extract_builtin_step(
+                            cur,
+                            idx_id,
+                            types,
+                            constants,
+                            id_map,
+                            next_value_id,
+                            insts,
+                            source_spirv_offset,
+                        )?;
+                    }
+                    id_map.insert(result_id, cur);
+                    let _ = result_ty;
+                    return Ok(());
                 }
-                let vec = fresh_value(load_ty, next_value_id);
-                insts.push(Inst { op: Op::LoadBuiltin(kind), result: Some(vec.clone()), source_spirv_offset });
-                let x = push_extract_lane_i32(vec, lane, source_spirv_offset, insts, next_value_id)?;
-                id_map.insert(result_id, x);
-                let _ = result_ty;
-                return Ok(());
+            }
+            if let Some(prev) = id_map
+                .get(&base_id)
+                .cloned()
+                .filter(|v| !matches!(v.ty, Type::Pointer(..)))
+            {
+                if spv_inst.operands.len() >= 2 {
+                    let mut cur = prev;
+                    for op_idx in 1..spv_inst.operands.len() {
+                        let idx_id = expect_id(&spv_inst.operands, op_idx)?;
+                        cur = extract_builtin_step(
+                            cur,
+                            idx_id,
+                            types,
+                            constants,
+                            id_map,
+                            next_value_id,
+                            insts,
+                            source_spirv_offset,
+                        )?;
+                    }
+                    id_map.insert(result_id, cur);
+                    let _ = result_ty;
+                    return Ok(());
+                }
             }
             // Two base shapes:
             //   (1) a Variable — pointee comes from
@@ -3485,8 +3556,12 @@ fn translate_inst(
             // A builtin component the AccessChain already loaded.
             if let Some(x) = id_map.get(&ptr_id).cloned().filter(|v| !matches!(v.ty, Type::Pointer(..))) {
                 let rt = types.get(spv_inst.result_type.ok_or_else(|| FrontendError::Malformed("Load without result type".into()))?)?.clone();
-                let result = alloc_or_get_result(result_id, rt.clone(), id_map, next_value_id);
-                insts.push(Inst { op: Op::Bitcast(x, rt), result: Some(result), source_spirv_offset });
+                if x.ty == rt {
+                    id_map.insert(result_id, x);
+                } else {
+                    let result = alloc_or_get_result(result_id, rt.clone(), id_map, next_value_id);
+                    insts.push(Inst { op: Op::Bitcast(x, rt), result: Some(result), source_spirv_offset });
+                }
                 return Ok(());
             }
             // Try variable first; fall back to id_map (set
@@ -7998,6 +8073,116 @@ fn lane_add_int_vec(
     Ok(new_coord)
 }
 
+/// Map a [`VecElement`] to its scalar [`Type`].
+fn scalar_elem_type(e: atrium_spv_ir::VecElement) -> Type {
+    match e {
+        atrium_spv_ir::VecElement::F16 => Type::F16,
+        atrium_spv_ir::VecElement::F32 => Type::F32,
+        atrium_spv_ir::VecElement::F64 => Type::F64,
+        atrium_spv_ir::VecElement::I8 => Type::I8,
+        atrium_spv_ir::VecElement::U8 => Type::U8,
+        atrium_spv_ir::VecElement::I16 => Type::I16,
+        atrium_spv_ir::VecElement::U16 => Type::U16,
+        atrium_spv_ir::VecElement::I32 => Type::I32,
+        atrium_spv_ir::VecElement::U32 => Type::U32,
+    }
+}
+
+/// Extract one constant or dynamic column/element step from a composite builtin value.
+#[allow(clippy::too_many_arguments)]
+fn extract_builtin_step(
+    cur: Value,
+    idx_id: Word,
+    types: &TypeContext,
+    constants: &ConstantContext,
+    id_map: &mut HashMap<Word, Value>,
+    next_value_id: &mut u32,
+    insts: &mut Vec<Inst>,
+    source_spirv_offset: u32,
+) -> Result<Value, FrontendError> {
+    let (count, elem_ty) = match cur.ty {
+        Type::Vec2(e) => (2u32, scalar_elem_type(e)),
+        Type::Vec3(e) => (3u32, scalar_elem_type(e)),
+        Type::Vec4(e) => (4u32, scalar_elem_type(e)),
+        Type::Mat4(e) => (4u32, Type::Vec4(e)),
+        Type::Mat4x3(e) => (4u32, Type::Vec3(e)),
+        Type::Mat3x4(e) => (3u32, Type::Vec4(e)),
+        ref other => {
+            return Err(FrontendError::Unsupported(format!(
+                "indexing into builtin type {other:?}",
+            )));
+        }
+    };
+    let const_lane = match constants.get(idx_id).map(|c| &c.kind) {
+        Some(crate::constants::ConstantKind::Scalar(Op::ConstInt { value, .. })) => {
+            Some((*value as u32).min(count - 1))
+        }
+        Some(crate::constants::ConstantKind::Null) => Some(0),
+        _ => None,
+    };
+    if let Some(index) = const_lane {
+        let out = fresh_value(elem_ty, next_value_id);
+        insts.push(Inst {
+            op: Op::VectorExtract { vector: cur, index },
+            result: Some(out.clone()),
+            source_spirv_offset,
+        });
+        return Ok(out);
+    }
+    let idx_val = resolve_value(
+        idx_id,
+        types,
+        constants,
+        id_map,
+        next_value_id,
+        insts,
+        source_spirv_offset,
+    )?;
+    let cmp_kind = match idx_val.ty {
+        Type::U32 => atrium_spv_ir::IntKind::U32,
+        Type::I32 => atrium_spv_ir::IntKind::I32,
+        ref other => {
+            return Err(FrontendError::Unsupported(format!(
+                "dynamic builtin index type {other:?}",
+            )));
+        }
+    };
+    let mut parts = Vec::with_capacity(count as usize);
+    for lane in 0..count {
+        let v = fresh_value(elem_ty.clone(), next_value_id);
+        insts.push(Inst {
+            op: Op::VectorExtract { vector: cur.clone(), index: lane },
+            result: Some(v.clone()),
+            source_spirv_offset,
+        });
+        parts.push(v);
+    }
+    let mut acc = parts[0].clone();
+    for (k, item) in parts.into_iter().enumerate().skip(1) {
+        let k_val = push_ci(
+            k as i64,
+            cmp_kind,
+            source_spirv_offset,
+            insts,
+            next_value_id,
+        );
+        let cond = push_bool(
+            Op::IEq(idx_val.clone(), k_val),
+            source_spirv_offset,
+            insts,
+            next_value_id,
+        );
+        let next = fresh_value(elem_ty.clone(), next_value_id);
+        insts.push(Inst {
+            op: Op::Select { cond, t_val: item, f_val: acc },
+            result: Some(next.clone()),
+            source_spirv_offset,
+        });
+        acc = next;
+    }
+    Ok(acc)
+}
+
 /// Same as [`push_extract_lane`] but the returned Value is
 /// typed `Type::U32`.  Used by `OpAny` / `OpAll` lowerings
 /// where the vec lanes are bool/i32-backed.
@@ -9415,7 +9600,7 @@ fn local_type_size_inner(
             Type::Vec3(e) => return Some(3 * crate::interface::elem_byte_size(*e)),
             Type::Vec4(e) => return Some(4 * crate::interface::elem_byte_size(*e)),
             Type::Mat4(e) => return Some(16 * crate::interface::elem_byte_size(*e)),
-            Type::Mat4x3(e) => return Some(12 * crate::interface::elem_byte_size(*e)),
+            Type::Mat4x3(e) | Type::Mat3x4(e) => return Some(12 * crate::interface::elem_byte_size(*e)),
             Type::RayQuery => return Some(16),
             _ => {}
         }

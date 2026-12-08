@@ -138,6 +138,8 @@ pub(crate) struct Isel<'a> {
     pub(crate) rt_wave24_opt: bool,
     /// Enable Wave 27 multi-bounce RT LDS stack aliasing for non-overlapping `RayQuery` lifetimes.
     pub(crate) rt_wave27_opt: bool,
+    /// Enable Wave 31 hybrid LDS + per-lane scratch BVH stack overflow for deep BVHs.
+    pub(crate) rt_wave31_bvh_spill: bool,
     /// Disjoint streaming compute SSBOs `(set, binding)` eligible for `TH_NT = 1`.
     pub(crate) stream_nt_buffers: HashSet<(u32, u32)>,
 }
@@ -622,6 +624,7 @@ impl<'a> Isel<'a> {
             rt_wave23_opt: true,
             rt_wave24_opt: true,
             rt_wave27_opt: true,
+            rt_wave31_bvh_spill: true,
             stream_nt_buffers: HashSet::new(),
             addr_only,
             builtin_comps,
@@ -5175,7 +5178,9 @@ impl<'a> Isel<'a> {
             | Builtin::HitKind
             | Builtin::IncomingRayFlags
             | Builtin::CullMask
-            | Builtin::RayGeometryIndex => {
+            | Builtin::RayGeometryIndex
+            | Builtin::ObjectToWorldCol(_)
+            | Builtin::WorldToObjectCol(_) => {
                 let n = self.ty(r).comps() as u8;
                 let d = self.def_v(r);
                 for k in 0..n {

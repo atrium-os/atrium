@@ -468,6 +468,10 @@ pub enum Builtin {
     CullMask,
     /// `gl_RayGeometryIndexEXT` (`i32`, ray tracing).
     RayGeometryIndex,
+    /// Column `0..4` of `gl_ObjectToWorldEXT` (`vec3<f32>`, ray tracing).
+    ObjectToWorldCol(u8),
+    /// Column `0..4` of `gl_WorldToObjectEXT` (`vec3<f32>`, ray tracing).
+    WorldToObjectCol(u8),
 }
 
 /// Shader stage of a [`Function`].

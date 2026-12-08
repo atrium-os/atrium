@@ -124,6 +124,18 @@ pub(crate) fn rt_wave27_multibounce_opt_enabled() -> bool {
         .unwrap_or(true)
 }
 
+/// Env toggle for Wave 31 RDNA4 hybrid LDS + per-lane scratch BVH stack spill
+/// (`ATRIUM_RDNA4_WAVE31_BVH_SPILL`, default `1`).
+pub(crate) fn rt_wave31_bvh_spill_enabled() -> bool {
+    std::env::var("ATRIUM_RDNA4_WAVE31_BVH_SPILL")
+        .ok()
+        .map(|v| {
+            let s = v.trim();
+            !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off"))
+        })
+        .unwrap_or(true)
+}
+
 pub(crate) const VRAM_SLAB_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const VRAM_SLAB_MAX_ALLOC: u64 = 256 * 1024;
 pub(crate) const STAGING_SLAB_BYTES: u64 = 16 * 1024 * 1024;
@@ -4791,6 +4803,7 @@ impl PreparedRtPipeline {
         let want_w23 = rt_wave23_opt_enabled();
         let want_w24 = rt_wave24_opt_enabled();
         let want_w27 = rt_wave27_multibounce_opt_enabled();
+        let want_w31_spill = rt_wave31_bvh_spill_enabled();
         let ls = [local_size[0].max(1), local_size[1].max(1), local_size[2].max(1)];
         let mut var_bytes = Vec::with_capacity(60);
         var_bytes.extend_from_slice(&(raygen_idx as u32).to_le_bytes());
@@ -4815,8 +4828,9 @@ impl PreparedRtPipeline {
         var_bytes.push(u8::from(want_w23));
         var_bytes.push(u8::from(want_w24));
         var_bytes.push(u8::from(want_w27));
+        var_bytes.push(u8::from(want_w31_spill));
         let key = super::isa_cache::compute_cache_key(
-            b"rt-uber-v4",
+            b"rt-uber-v6",
             &[&self.pipeline_digest, &var_bytes],
         );
         if let Some(hit) = super::isa_cache::lookup(&key) {
@@ -4851,6 +4865,7 @@ impl PreparedRtPipeline {
                 rt_wave23_opt: want_w23,
                 rt_wave24_opt: want_w24,
                 rt_wave27_opt: want_w27,
+                rt_wave31_bvh_spill: want_w31_spill,
                 ..CompilerOptions::default()
             },
             sbt_buffer_bytes,

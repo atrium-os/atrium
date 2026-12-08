@@ -518,6 +518,10 @@ impl InterfaceContext {
                                 Some(atrium_spv_ir::BuiltinKind::CullMask),
                             SpvBuiltIn::RayGeometryIndexKHR =>
                                 Some(atrium_spv_ir::BuiltinKind::RayGeometryIndex),
+                            SpvBuiltIn::ObjectToWorldKHR =>
+                                Some(atrium_spv_ir::BuiltinKind::ObjectToWorld),
+                            SpvBuiltIn::WorldToObjectKHR =>
+                                Some(atrium_spv_ir::BuiltinKind::WorldToObject),
                             // Remaining builtins (e.g. Position, the VS
                             // output) flow through the varying / output
                             // paths; skip.
@@ -914,7 +918,7 @@ pub(crate) fn ir_type_size_bytes_for(
         Some(Type::Vec3(e)) => 3 * elem_byte_size(*e),
         Some(Type::Vec4(e)) => 4 * elem_byte_size(*e),
         Some(Type::Mat4(e)) => 16 * elem_byte_size(*e),
-        Some(Type::Mat4x3(e)) => 12 * elem_byte_size(*e),
+        Some(Type::Mat4x3(e)) | Some(Type::Mat3x4(e)) => 12 * elem_byte_size(*e),
         _ => 0,
     }
 }

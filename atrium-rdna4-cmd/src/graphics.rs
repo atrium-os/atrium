@@ -2435,10 +2435,11 @@ impl RenderPassBuilder {
         self.g.reg(PA_CL_VS_OUT_CNTL, 0);
         self.g.reg(VGT_GS_INSTANCE_CNT, 1 << 2);
         self.g.regs(SPI_SHADER_IDX_FORMAT, &[1, 4]);
-        self.g.reg(GE_MAX_OUTPUT_PER_SUBGROUP, 128);
+        let ngg_subgrp = if s.vs_lds_bytes > 0 { 32 } else { 128 };
+        self.g.reg(GE_MAX_OUTPUT_PER_SUBGROUP, ngg_subgrp);
         self.g.reg(GE_NGG_SUBGRP_CNTL, 1);
         self.g
-            .reg(GE_CNTL, 128 | (128 << 9) | (256 << 21) | (1 << 31));
+            .reg(GE_CNTL, ngg_subgrp | (ngg_subgrp << 9) | (256 << 21) | (1 << 31));
         self.g.reg(VGT_PRIMITIVEID_EN, 0);
         self.g.reg(VGT_SHADER_STAGES_EN, 1 << 22); // GS_W32_EN
 
@@ -5826,6 +5827,47 @@ mod tests {
         assert!(packets(&dw_none).contains(&(
             op::SET_CONTEXT_REG,
             &[(SPI_TMPRING_SIZE - CTX_BASE) / 4, 0][..],
+        )));
+    }
+
+    #[test]
+    fn ngg_subgroup_clamps_to_wave32_when_vs_uses_lds() {
+        let mut no_lds = base_pipeline();
+        no_lds.vs_lds_bytes = 0;
+        let mut rp0 = RenderPassBuilder::new();
+        rp0.begin_render_pass(&base_render_pass(64, 64))
+            .unwrap()
+            .set_pipeline(&no_lds)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw0 = rp0.into_dwords().unwrap();
+        assert!(packets(&dw0).contains(&(
+            op::SET_CONTEXT_REG,
+            &[(GE_MAX_OUTPUT_PER_SUBGROUP - CTX_BASE) / 4, 128][..],
+        )));
+        assert!(packets(&dw0).contains(&(
+            op::SET_UCONFIG_REG,
+            &[(GE_CNTL - UC_BASE) / 4, 128 | (128 << 9) | (256 << 21) | (1 << 31)][..],
+        )));
+
+        let mut with_lds = base_pipeline();
+        with_lds.vs_lds_bytes = 4096;
+        let mut rp1 = RenderPassBuilder::new();
+        rp1.begin_render_pass(&base_render_pass(64, 64))
+            .unwrap()
+            .set_pipeline(&with_lds)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw1 = rp1.into_dwords().unwrap();
+        assert!(packets(&dw1).contains(&(
+            op::SET_CONTEXT_REG,
+            &[(GE_MAX_OUTPUT_PER_SUBGROUP - CTX_BASE) / 4, 32][..],
+        )));
+        assert!(packets(&dw1).contains(&(
+            op::SET_UCONFIG_REG,
+            &[(GE_CNTL - UC_BASE) / 4, 32 | (32 << 9) | (256 << 21) | (1 << 31)][..],
         )));
     }
 

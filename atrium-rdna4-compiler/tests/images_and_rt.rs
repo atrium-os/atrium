@@ -3800,3 +3800,490 @@ fn intersection_report_hit_kind_persists_to_closest_hit() {
         "expected custom hit_kind 42 (0x2a) in ISA:\n{text}"
     );
 }
+
+#[test]
+fn object_to_world_and_world_to_object_4x3_and_3x4_compile_clean() {
+    let mut b_rg = rspirv::dr::Builder::new();
+    b_rg.set_version(1, 5);
+    b_rg.extension("SPV_KHR_ray_tracing");
+    b_rg.capability(Capability::Shader);
+    b_rg.capability(Capability::RayTracingKHR);
+    b_rg.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b_rg.type_void();
+    let f32_ty = b_rg.type_float(32, None);
+    let vec3_ty = b_rg.type_vector(f32_ty, 3);
+    let u32_ty = b_rg.type_int(32, 0);
+    let as_ty = b_rg.type_acceleration_structure_khr();
+    let p_as = b_rg.type_pointer(None, StorageClass::UniformConstant, as_ty);
+    let p_pay = b_rg.type_pointer(None, StorageClass::RayPayloadKHR, f32_ty);
+        let v_as = b_rg.variable(p_as, None, StorageClass::UniformConstant, None);
+        b_rg.decorate(v_as, Decoration::DescriptorSet, [rspirv::dr::Operand::LiteralBit32(0)]);
+        b_rg.decorate(v_as, Decoration::Binding, [rspirv::dr::Operand::LiteralBit32(0)]);
+    let v_pay = b_rg.variable(p_pay, None, StorageClass::RayPayloadKHR, None);
+    let c0 = b_rg.constant_bit32(u32_ty, 0);
+    let cff = b_rg.constant_bit32(u32_ty, 0xff);
+    let f0 = b_rg.constant_bit32(f32_ty, 0.0f32.to_bits());
+    let f1 = b_rg.constant_bit32(f32_ty, 1.0f32.to_bits());
+    let f10 = b_rg.constant_bit32(f32_ty, 10.0f32.to_bits());
+    let orig = b_rg.constant_composite(vec3_ty, [f0, f0, f0]);
+    let dir = b_rg.constant_composite(vec3_ty, [f0, f0, f1]);
+    let fn_void = b_rg.type_function(void, vec![]);
+    let m_rg = b_rg.begin_function(void, None, FunctionControl::NONE, fn_void).unwrap();
+    b_rg.begin_block(None).unwrap();
+    let acc = b_rg.load(as_ty, None, v_as, None, vec![]).unwrap();
+    b_rg.trace_ray_khr(acc, c0, cff, c0, c0, c0, orig, f0, dir, f10, v_pay).unwrap();
+    b_rg.ret().unwrap();
+    b_rg.end_function().unwrap();
+    b_rg.entry_point(ExecutionModel::RayGenerationKHR, m_rg, "main", vec![v_as, v_pay]);
+
+    let build_xform_stage = |exec_model: ExecutionModel, use_3x4: bool| -> Function {
+        let mut b = rspirv::dr::Builder::new();
+        b.set_version(1, 5);
+        b.extension("SPV_KHR_ray_tracing");
+        b.capability(Capability::Shader);
+        b.capability(Capability::RayTracingKHR);
+        b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+        let void = b.type_void();
+        let f32_ty = b.type_float(32, None);
+        let vec3_ty = b.type_vector(f32_ty, 3);
+        let vec4_ty = b.type_vector(f32_ty, 4);
+        let mat4x3_ty = b.type_matrix(vec3_ty, 4);
+        let mat3x4_ty = b.type_matrix(vec4_ty, 3);
+        let mat_ty = if use_3x4 { mat3x4_ty } else { mat4x3_ty };
+        let col_ty = if use_3x4 { vec4_ty } else { vec3_ty };
+        let u32_ty = b.type_int(32, 0);
+        let p_pay = b.type_pointer(None, StorageClass::IncomingRayPayloadKHR, f32_ty);
+        let p_mat = b.type_pointer(None, StorageClass::Input, mat_ty);
+        let p_vec3 = b.type_pointer(None, StorageClass::Input, vec3_ty);
+        let v_pay = b.variable(p_pay, None, StorageClass::IncomingRayPayloadKHR, None);
+        let v_o2w = b.variable(p_mat, None, StorageClass::Input, None);
+        b.decorate(v_o2w, Decoration::BuiltIn, [rspirv::dr::Operand::BuiltIn(rspirv::spirv::BuiltIn::ObjectToWorldKHR)]);
+        let v_w2o = b.variable(p_mat, None, StorageClass::Input, None);
+        b.decorate(v_w2o, Decoration::BuiltIn, [rspirv::dr::Operand::BuiltIn(rspirv::spirv::BuiltIn::WorldToObjectKHR)]);
+        let v_oro = b.variable(p_vec3, None, StorageClass::Input, None);
+        b.decorate(v_oro, Decoration::BuiltIn, [rspirv::dr::Operand::BuiltIn(rspirv::spirv::BuiltIn::ObjectRayOriginKHR)]);
+        let v_ord = b.variable(p_vec3, None, StorageClass::Input, None);
+        b.decorate(v_ord, Decoration::BuiltIn, [rspirv::dr::Operand::BuiltIn(rspirv::spirv::BuiltIn::ObjectRayDirectionKHR)]);
+        let p_f32 = b.type_pointer(None, StorageClass::Input, f32_ty);
+        let c0 = b.constant_bit32(u32_ty, 0);
+        let c2 = b.constant_bit32(u32_ty, 2);
+        let fn_void = b.type_function(void, vec![]);
+        let mf = b.begin_function(void, None, FunctionControl::NONE, fn_void).unwrap();
+        b.begin_block(None).unwrap();
+        let o2w = b.load(mat_ty, None, v_o2w, None, vec![]).unwrap();
+        let o2w_c0 = b.composite_extract(col_ty, None, o2w, [0]).unwrap();
+        let x0 = b.composite_extract(f32_ty, None, o2w_c0, [0]).unwrap();
+        let p_elem = b.access_chain(p_f32, None, v_w2o, [c2, c0]).unwrap();
+        let x1 = b.load(f32_ty, None, p_elem, None, vec![]).unwrap();
+        let oro = b.load(vec3_ty, None, v_oro, None, vec![]).unwrap();
+        let oro_x = b.composite_extract(f32_ty, None, oro, [0]).unwrap();
+        let ord = b.load(vec3_ty, None, v_ord, None, vec![]).unwrap();
+        let ord_x = b.composite_extract(f32_ty, None, ord, [0]).unwrap();
+        let s0 = b.f_add(f32_ty, None, x0, x1).unwrap();
+        let s1 = b.f_add(f32_ty, None, oro_x, ord_x).unwrap();
+        let sum = b.f_add(f32_ty, None, s0, s1).unwrap();
+        b.store(v_pay, sum, None, vec![]).unwrap();
+        b.ret().unwrap();
+        b.end_function().unwrap();
+        b.entry_point(exec_model, mf, "main", vec![v_pay, v_o2w, v_w2o, v_oro, v_ord]);
+        let ir = atrium_spv_frontend::translate(&assemble_le(&b.module().assemble())).unwrap();
+        atrium_gir::build::build(&ir, 0).unwrap()
+    };
+
+    let rg_ir = atrium_spv_frontend::translate(&assemble_le(&b_rg.module().assemble())).unwrap();
+    let rg_gir = atrium_gir::build::build(&rg_ir, 0).unwrap();
+    let ch_4x3 = build_xform_stage(ExecutionModel::ClosestHitKHR, false);
+    let ah_3x4 = build_xform_stage(ExecutionModel::AnyHitKHR, true);
+
+    let bin = compile_rt_uber_kernel(
+        &RtPipelineDesc {
+            raygen: &rg_gir,
+            miss: &[],
+            hit_groups: &[RtHitGroup {
+                closest_hit: Some(&ch_4x3),
+                any_hit: Some(&ah_3x4),
+                intersection: None,
+            }],
+            callables: &[],
+            sbt: RtSbtConfig::default(),
+        },
+        &Options::default(),
+    )
+    .expect("ObjectToWorldKHR/WorldToObjectKHR 4x3 + 3x4 RT pipeline must compile cleanly");
+    let text = listing(&bin.code);
+    assert!(!text.contains('<'), "decode error:\n{text}");
+    assert!(
+        text.contains("GLOBAL_LOAD_B32"),
+        "expected GLOBAL_LOAD_B32 instance matrix reads in ISA:\n{text}"
+    );
+}
+
+#[test]
+fn deep_bvh_hybrid_lds_scratch_spill_preserves_compact_lds() {
+    let mut f = Function {
+        name: "rq_spill".into(),
+        stage: Stage::Compute,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [8, 8, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![(0, 1)],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        body: vec![],
+    };
+    let c0 = f.new_value(Ty::I32);
+    let cff = f.new_value(Ty::I32);
+    let f0 = f.new_value(Ty::F32);
+    let fn1 = f.new_value(Ty::F32);
+    let ftmax = f.new_value(Ty::F32);
+    let orig = f.new_value(Ty::V(Scalar::F32, 3));
+    let dir = f.new_value(Ty::V(Scalar::F32, 3));
+    let cont = f.new_value(Ty::BOOL);
+    let ct = f.new_value(Ty::I32);
+    f.body = vec![
+        Node::Inst(Inst { result: Some(c0), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(cff), op: Op::Const(0xff) }),
+        Node::Inst(Inst { result: Some(f0), op: Op::Const(0.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(fn1), op: Op::Const((-1.0f32).to_bits()) }),
+        Node::Inst(Inst { result: Some(ftmax), op: Op::Const(100.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(orig), op: Op::Construct(vec![f0, f0, f0]) }),
+        Node::Inst(Inst { result: Some(dir), op: Op::Construct(vec![f0, f0, fn1]) }),
+        Node::Inst(Inst {
+            result: None,
+            op: Op::RayQueryInitialize {
+                rq: 0,
+                rq_index: None,
+                accel: (0, 0),
+                ray_flags: c0,
+                cull_mask: cff,
+                origin: orig,
+                t_min: f0,
+                direction: dir,
+                t_max: ftmax,
+            },
+        }),
+        Node::Loop {
+            inits: vec![],
+            params: vec![],
+            body: vec![
+                Node::Inst(Inst {
+                    result: Some(cont),
+                    op: Op::RayQueryProceed { rq: 0, rq_index: None },
+                }),
+                Node::If {
+                    cond: cont,
+                    then: vec![Node::Inst(Inst {
+                        result: None,
+                        op: Op::RayQueryConfirmIntersection { rq: 0, rq_index: None },
+                    })],
+                    els: vec![Node::Inst(Inst { result: None, op: Op::Break(vec![]) })],
+                    results: vec![],
+                },
+                Node::Inst(Inst { result: None, op: Op::Continue(vec![]) }),
+            ],
+            results: vec![],
+        },
+        Node::Inst(Inst {
+            result: Some(ct),
+            op: Op::RayQueryGet {
+                rq: 0,
+                rq_index: None,
+                field: RayQueryField::IntersectionType,
+                committed: None,
+            },
+        }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 1 }, c0, ct) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+
+    let bin_no_spill = compile_with(
+        &f,
+        &Options {
+            rt_wave31_bvh_spill: false,
+            ..Options::default()
+        },
+    )
+    .expect("ray_query without spill compiles");
+    let bin_spill = compile_with(
+        &f,
+        &Options {
+            rt_wave31_bvh_spill: true,
+            ..Options::default()
+        },
+    )
+    .expect("ray_query with hybrid spill compiles");
+
+    assert_eq!(bin_no_spill.lds_bytes, 4096);
+    assert_eq!(bin_spill.lds_bytes, 4096, "compact 16-dword Wave24 LDS size must stay unchanged");
+    assert!(bin_spill.scratch_dwords >= 64, "expected >= 64 dwords/lane spill reserve, got {}", bin_spill.scratch_dwords);
+    let text = listing(&bin_spill.code);
+    assert!(!text.contains('<'), "decode error:\n{text}");
+    assert!(text.contains("SCRATCH_STORE_B32"), "missing cold spill SCRATCH_STORE_B32:\n{text}");
+    assert!(text.contains("SCRATCH_LOAD_B32"), "missing cold spill SCRATCH_LOAD_B32:\n{text}");
+}
+
+#[test]
+fn nested_ray_query_in_any_hit_and_callable_compiles_with_distinct_slots() {
+    let mk_fn = |name: &str, stage: Stage| Function {
+        name: name.into(),
+        stage,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [8, 8, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        body: vec![],
+    };
+
+    let mut rg = mk_fn("rg_nested_rq", Stage::RayGeneration);
+    rg.buffers = vec![(0, 0)];
+    rg.privates = vec![4, 4];
+    let c0 = rg.new_value(Ty::I32);
+    let cff = rg.new_value(Ty::I32);
+    let f0 = rg.new_value(Ty::F32);
+    let f1 = rg.new_value(Ty::F32);
+    let orig = rg.new_value(Ty::V(Scalar::F32, 3));
+    let dir = rg.new_value(Ty::V(Scalar::F32, 3));
+    let pval = rg.new_value(Ty::I32);
+    let cval = rg.new_value(Ty::I32);
+    let sum = rg.new_value(Ty::I32);
+    rg.body = vec![
+        Node::Inst(Inst { result: Some(c0), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(cff), op: Op::Const(0xff) }),
+        Node::Inst(Inst { result: Some(f0), op: Op::Const(0.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(f1), op: Op::Const(1.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(orig), op: Op::Construct(vec![f0, f0, f0]) }),
+        Node::Inst(Inst { result: Some(dir), op: Op::Construct(vec![f0, f0, f1]) }),
+        Node::Inst(Inst {
+            result: None,
+            op: Op::TraceRay {
+                accel: (0, 1),
+                ray_flags: c0,
+                cull_mask: cff,
+                sbt_offset: c0,
+                sbt_stride: c0,
+                miss_index: c0,
+                origin: orig,
+                t_min: f0,
+                direction: dir,
+                t_max: f1,
+                payload: 0,
+            },
+        }),
+        Node::Inst(Inst { result: None, op: Op::ExecuteCallable { sbt_index: c0, callable_data: 1 } }),
+        Node::Inst(Inst { result: Some(pval), op: Op::Load(Space::RayPayload(0), c0) }),
+        Node::Inst(Inst { result: Some(cval), op: Op::Load(Space::CallableData(1), c0) }),
+        Node::Inst(Inst { result: Some(sum), op: Op::Bin(BinOp::IAdd, pval, cval) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 0 }, c0, sum) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+
+    let build_nested_rq_stage = |name: &str, stage: Stage, out_space: Space| -> Function {
+        let mut s = mk_fn(name, stage);
+        let z = s.new_value(Ty::I32);
+        let ff = s.new_value(Ty::I32);
+        let f0 = s.new_value(Ty::F32);
+        let f1 = s.new_value(Ty::F32);
+        let o = s.new_value(Ty::V(Scalar::F32, 3));
+        let d = s.new_value(Ty::V(Scalar::F32, 3));
+        let p = s.new_value(Ty::BOOL);
+        let ht = s.new_value(Ty::I32);
+        s.body = vec![
+            Node::Inst(Inst { result: Some(z), op: Op::Const(0) }),
+            Node::Inst(Inst { result: Some(ff), op: Op::Const(0xff) }),
+            Node::Inst(Inst { result: Some(f0), op: Op::Const(0.0f32.to_bits()) }),
+            Node::Inst(Inst { result: Some(f1), op: Op::Const(1.0f32.to_bits()) }),
+            Node::Inst(Inst { result: Some(o), op: Op::Construct(vec![f0, f0, f0]) }),
+            Node::Inst(Inst { result: Some(d), op: Op::Construct(vec![f0, f0, f1]) }),
+            Node::Inst(Inst {
+                result: None,
+                op: Op::RayQueryInitialize {
+                    rq: 0,
+                    rq_index: None,
+                    accel: (0, 2),
+                    ray_flags: z,
+                    cull_mask: ff,
+                    origin: o,
+                    t_min: f0,
+                    direction: d,
+                    t_max: f1,
+                },
+            }),
+            Node::Inst(Inst { result: Some(p), op: Op::RayQueryProceed { rq: 0, rq_index: None } }),
+            Node::If {
+                cond: p,
+                then: vec![Node::Inst(Inst {
+                    result: None,
+                    op: Op::RayQueryConfirmIntersection { rq: 0, rq_index: None },
+                })],
+                els: vec![],
+                results: vec![],
+            },
+            Node::Inst(Inst {
+                result: Some(ht),
+                op: Op::RayQueryGet { rq: 0, rq_index: None, field: RayQueryField::IntersectionType, committed: None },
+            }),
+            Node::Inst(Inst { result: None, op: Op::Store(out_space, z, ht) }),
+            Node::Inst(Inst { result: None, op: Op::Return }),
+        ];
+        s
+    };
+
+    let ah = build_nested_rq_stage("ah_nested_rq", Stage::AnyHit, Space::RayPayload(0));
+    let call = build_nested_rq_stage("call_nested_rq", Stage::Callable, Space::CallableData(1));
+
+    let bin = compile_rt_uber_kernel_with_local_size(
+        &RtPipelineDesc {
+            raygen: &rg,
+            miss: &[],
+            hit_groups: &[RtHitGroup { closest_hit: None, any_hit: Some(&ah), intersection: None }],
+            callables: &[&call],
+            sbt: RtSbtConfig::default(),
+        },
+        &Options::default(),
+        None,
+        Some([8, 8, 1]),
+    )
+    .expect("nested RayQuery in AnyHit and Callable must compile cleanly");
+
+    assert!(
+        bin.lds_bytes >= 8192,
+        "live TraceRay (slot 0) + nested AnyHit RayQuery (slot 1) require >= 2 slots (8192 B), got {}",
+        bin.lds_bytes
+    );
+    assert!(
+        bin.lds_bytes <= 8192,
+        "non-overlapping Callable RayQuery should alias slot 1 cleanly (expected 8192 B, got {})",
+        bin.lds_bytes
+    );
+    let _ = decode_all(&bin.code);
+}
+
+#[test]
+fn spv_transpose_object_to_world_3x4_and_ray_flags_cull_compile_clean() {
+    use atrium_gir::build::build;
+    use atrium_spv_frontend::translate;
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Builder;
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, ExecutionModel, FunctionControl,
+        MemoryModel, StorageClass,
+    };
+
+    // 1. Build real SPIR-V for `gl_ObjectToWorld3x4EXT[2][3]` (Mat4x3 LoadBuiltin -> OpTranspose -> Mat3x4 -> CompositeExtract).
+    let mut b = Builder::new();
+    b.set_version(1, 5);
+    b.extension("SPV_KHR_ray_tracing");
+    b.capability(Capability::Shader);
+    b.capability(Capability::RayTracingKHR);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let f32_t = b.type_float(32, None);
+    let v3f = b.type_vector(f32_t, 3);
+    let v4f = b.type_vector(f32_t, 4);
+    let mat4x3_t = b.type_matrix(v3f, 4);
+    let mat3x4_t = b.type_matrix(v4f, 3);
+
+    let p_pay = b.type_pointer(None, StorageClass::IncomingRayPayloadKHR, f32_t);
+    let v_pay = b.variable(p_pay, None, StorageClass::IncomingRayPayloadKHR, None);
+    b.decorate(v_pay, Decoration::Location, [rspirv::dr::Operand::LiteralBit32(0)]);
+
+    let p_in = b.type_pointer(None, StorageClass::Input, mat4x3_t);
+    let v_o2w = b.variable(p_in, None, StorageClass::Input, None);
+    b.decorate(v_o2w, Decoration::BuiltIn, [rspirv::dr::Operand::BuiltIn(BuiltIn::ObjectToWorldKHR)]);
+
+    let fn_t = b.type_function(void, []);
+    let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let m43 = b.load(mat4x3_t, None, v_o2w, None, []).unwrap();
+    let m34 = b.transpose(mat3x4_t, None, m43).unwrap();
+    let elem = b.composite_extract(f32_t, None, m34, [2, 3]).unwrap();
+    b.store(v_pay, elem, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::ClosestHitKHR, m, "main", [v_pay, v_o2w]);
+
+    let spv_bytes: Vec<u8> = b.module().assemble().iter().flat_map(|w| w.to_le_bytes()).collect();
+    let spv_ir = translate(&spv_bytes).expect("OpTranspose on ObjectToWorldKHR should translate");
+    let ch_gir = build(&spv_ir, 0).expect("OpTranspose Mat4x3->Mat3x4 should lower to GIR");
+
+    // 2. Embed `ch_gir` in a minimal RT pipeline using CULL_OPAQUE | CULL_FRONT_FACING.
+    let mut rg = Function {
+        name: "rg".into(),
+        stage: Stage::RayGeneration,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [8, 8, 1],
+        types: vec![],
+        privates: vec![4],
+        workgroup_bytes: 0,
+        buffers: vec![(0, 1)],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        body: vec![],
+    };
+    let z = rg.new_value(Ty::I32);
+    let cull = rg.new_value(Ty::I32);
+    let ff = rg.new_value(Ty::I32);
+    let f0 = rg.new_value(Ty::F32);
+    let f1 = rg.new_value(Ty::F32);
+    let o = rg.new_value(Ty::V(Scalar::F32, 3));
+    let d = rg.new_value(Ty::V(Scalar::F32, 3));
+    let p_val = rg.new_value(Ty::F32);
+    rg.body = vec![
+        Node::Inst(Inst { result: Some(z), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(cull), op: Op::Const(0x20 | 0x40) }),
+        Node::Inst(Inst { result: Some(ff), op: Op::Const(0xff) }),
+        Node::Inst(Inst { result: Some(f0), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(f1), op: Op::Const(1.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(o), op: Op::Construct(vec![f0, f0, f0]) }),
+        Node::Inst(Inst { result: Some(d), op: Op::Construct(vec![f0, f0, f1]) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::RayPayload(0), z, f0) }),
+        Node::Inst(Inst {
+            result: None,
+            op: Op::TraceRay {
+                accel: (0, 0),
+                ray_flags: cull,
+                cull_mask: ff,
+                sbt_offset: z,
+                sbt_stride: z,
+                miss_index: z,
+                origin: o,
+                t_min: f0,
+                direction: d,
+                t_max: f1,
+                payload: 0,
+            },
+        }),
+        Node::Inst(Inst { result: Some(p_val), op: Op::Load(Space::RayPayload(0), z) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 1 }, z, p_val) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+
+    let bin = compile_rt_uber_kernel_with_local_size(
+        &RtPipelineDesc {
+            raygen: &rg,
+            miss: &[],
+            hit_groups: &[RtHitGroup { closest_hit: Some(&ch_gir), any_hit: None, intersection: None }],
+            callables: &[],
+            sbt: RtSbtConfig::default(),
+        },
+        &Options::default(),
+        None,
+        Some([8, 8, 1]),
+    )
+    .expect("RT uber pipeline with OpTranspose 3x4 + ray_flags cull must compile cleanly");
+    let text = listing(&bin.code);
+    assert!(!text.contains('<'), "decode error:\n{text}");
+}

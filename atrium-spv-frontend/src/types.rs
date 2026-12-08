@@ -185,17 +185,14 @@ impl TypeContext {
                 let col_ty = self.types.get(&column_type_id).ok_or_else(||
                     FrontendError::Malformed(format!(
                         "TypeMatrix column type {column_type_id} unknown")))?;
-                if column_count != 4 {
-                    return Err(FrontendError::Unsupported(format!(
-                        "TypeMatrix with {column_count} columns not supported \
-                         (4-column only)")));
-                }
-                match col_ty {
-                    Type::Vec4(VecElement::F32) => Ok(Type::Mat4(VecElement::F32)),
-                    Type::Vec3(VecElement::F32) => Ok(Type::Mat4x3(VecElement::F32)),
-                    other => Err(FrontendError::Unsupported(format!(
-                        "TypeMatrix column type {other:?} not supported \
-                         (vec3<f32>/vec4<f32> only)"))),
+                match (column_count, col_ty) {
+                    (4, Type::Vec4(VecElement::F32)) => Ok(Type::Mat4(VecElement::F32)),
+                    (4, Type::Vec3(VecElement::F32)) => Ok(Type::Mat4x3(VecElement::F32)),
+                    (3, Type::Vec4(VecElement::F32)) => Ok(Type::Mat3x4(VecElement::F32)),
+                    (count, other) => Err(FrontendError::Unsupported(format!(
+                        "TypeMatrix ({count} cols of {other:?}) not supported \
+                         (4x4, 4x3, 3x4 f32 only)",
+                    ))),
                 }
             }
             Op::TypePointer => {

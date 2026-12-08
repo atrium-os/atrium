@@ -962,7 +962,8 @@ mod hw {
         resolve_subresource_ranges, resolve_view_array_slice, retarget_bvh_header_va,
         rt_fast_traversal_enabled,
         rt_wave23_opt_enabled, rt_wave24_opt_enabled, rt_wave26_pipe_opt_enabled,
-        rt_wave27_multibounce_opt_enabled, serialize_as_bytes, serialized_as_byte_size,
+        rt_wave27_multibounce_opt_enabled, rt_wave31_bvh_spill_enabled, serialize_as_bytes,
+        serialized_as_byte_size,
         should_use_query_pool_staging_slab, spirv_has_early_fragment_tests,
         stream_nt_opt_enabled, validate_copy_buffer,
         validate_copy_image_regions,
@@ -2316,7 +2317,9 @@ mod hw {
                 return Ok(None);
             }
             let wave_bytes = Scratch::wave_bytes(scratch_dwords, 32);
-            let waves = MAX_SCRATCH_WAVES_PER_SE.min(64);
+            let max_waves_by_mem =
+                (128u64 * 1024 * 1024 / (4 * u64::from(wave_bytes))).clamp(1, u64::from(MAX_SCRATCH_WAVES_PER_SE)) as u32;
+            let waves = MAX_SCRATCH_WAVES_PER_SE.min(max_waves_by_mem);
             let per_se = u64::from(wave_bytes) * u64::from(waves);
             let total_bytes = per_se.checked_mul(4).ok_or("scratch size overflow")?;
             let total_u32 = u32::try_from(total_bytes).map_err(|_| "scratch > 4 GiB")?;
@@ -5259,11 +5262,17 @@ mod hw {
                             .ok_or("bound graphics pipeline disappeared")?;
                         (p.fs_func.clone(), p.fs_spirv.clone())
                     };
+                    let want_w31_spill = rt_wave31_bvh_spill_enabled();
                     let fs_key = isa_cache::compute_cache_key(
-                        b"graphics-fs-v3",
+                        b"graphics-fs-v5",
                         &[
                             &fs_spirv,
-                            &[fp16_mask, u8::from(want_ps_wave64), u8::from(want_ps_fma_mix)],
+                            &[
+                                fp16_mask,
+                                u8::from(want_ps_wave64),
+                                u8::from(want_ps_fma_mix),
+                                u8::from(want_w31_spill),
+                            ],
                         ],
                     );
                     let fs_bin = if let Some(hit) = isa_cache::lookup(&fs_key) {
@@ -5278,6 +5287,7 @@ mod hw {
                             &CompilerOptions {
                                 ps_wave64: want_ps_wave64,
                                 ps_fma_mix: want_ps_fma_mix,
+                                rt_wave31_bvh_spill: want_w31_spill,
                                 ..CompilerOptions::default()
                             },
                             fp16_mask,
@@ -10109,9 +10119,10 @@ mod hw {
             let want_w23 = rt_wave23_opt_enabled();
             let want_w24 = rt_wave24_opt_enabled();
             let want_w27 = rt_wave27_multibounce_opt_enabled();
+            let want_w31_spill = rt_wave31_bvh_spill_enabled();
             let want_stream_nt = stream_nt_opt_enabled();
             let key = isa_cache::compute_cache_key(
-                b"compute-v3",
+                b"compute-v5",
                 &[
                     spirv,
                     &spec_key,
@@ -10121,6 +10132,7 @@ mod hw {
                         u8::from(want_w24),
                         u8::from(want_w27),
                         u8::from(want_stream_nt),
+                        u8::from(want_w31_spill),
                     ],
                 ],
             );
@@ -10142,6 +10154,7 @@ mod hw {
                         rt_wave24_opt: want_w24,
                         rt_wave27_opt: want_w27,
                         stream_nt_opt: want_stream_nt,
+                        rt_wave31_bvh_spill: want_w31_spill,
                         ..CompilerOptions::default()
                     },
                 )
@@ -10191,9 +10204,10 @@ mod hw {
                 attr_key.push(u8::from(a.per_instance));
             }
             let want_ps_wave64 = ps_wave64_enabled();
+            let want_w31_spill = rt_wave31_bvh_spill_enabled();
             let fs_key = isa_cache::compute_cache_key(
-                b"graphics-fs-v3",
-                &[fs, &[0u8, u8::from(want_ps_wave64), 0u8]],
+                b"graphics-fs-v5",
+                &[fs, &[0u8, u8::from(want_ps_wave64), 0u8, u8::from(want_w31_spill)]],
             );
             let (fs_bin, mut fs_func, fs_f32_output_mask, ps_uses_kill) =
                 if let Some(hit) = isa_cache::lookup(&fs_key) {
@@ -10211,6 +10225,7 @@ mod hw {
                         &CompilerOptions {
                             ps_wave64: want_ps_wave64,
                             ps_fma_mix: false,
+                            rt_wave31_bvh_spill: want_w31_spill,
                             ..CompilerOptions::default()
                         },
                         0,
@@ -10230,8 +10245,8 @@ mod hw {
                 };
             let _ = &mut fs_func;
             let vs_key = isa_cache::compute_cache_key(
-                b"graphics-vs-v1",
-                &[vs, &attr_key, &[u8::from(fs_bin.ps_primitive_id)]],
+                b"graphics-vs-v3",
+                &[vs, &attr_key, &[u8::from(fs_bin.ps_primitive_id), u8::from(want_w31_spill)]],
             );
             let (vs_bin, vs_input_len) = if let Some(hit) = isa_cache::lookup(&vs_key) {
                 (hit.binary, hit.extra_u32 as usize)
@@ -10248,7 +10263,10 @@ mod hw {
                     &vs_func,
                     &attrs,
                     fs_bin.ps_primitive_id,
-                    &CompilerOptions::default(),
+                    &CompilerOptions {
+                        rt_wave31_bvh_spill: want_w31_spill,
+                        ..CompilerOptions::default()
+                    },
                 )
                 .map_err(|e| format!("RDNA4 vertex compiler error: {e:?}"))?;
                 isa_cache::store(vs_key, &vs_bin, vs_input_len as u32, 0, false);

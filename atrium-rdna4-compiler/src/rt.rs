@@ -24,10 +24,12 @@ const INVALID_NODE: u32 = 0xffff_ffff;
 const BVH_STACK_DEPTH: u32 = 32;
 /// Compact per-lane LDS stack depth for Wave 24 (`wg_threads >= 64`), halving LDS for 2x occupancy.
 const BVH_STACK_DEPTH_W24: u32 = 16;
+/// Maximum overflow node pointers stored per lane in scratch (`256 B` per aliased slot).
+const BVH_SPILL_DEPTH: u32 = 64;
 /// Per-invocation LDS traversal stack stride in bytes (32 dwords per lane).
 pub const BVH_STACK_STRIDE_BYTES: u32 = BVH_STACK_DEPTH * 4;
 /// Maximum BVH traversal loop iterations per `ray_query_proceed` call (GPU hang guard).
-const BVH_STEP_BUDGET: u32 = 4096;
+const BVH_STEP_BUDGET: u32 = 16384;
 
 /// Constant GFX12 global 42-bit BVH8 `SQ_IMG_RSRC` (matching Mesa `create_bvh_descriptor`):
 /// `sort_triangles_first | box_sort_enable`, `bvh_size = 1<<42`,
@@ -39,8 +41,18 @@ const RAY_FLAG_OPAQUE: u32 = 1;
 const RAY_FLAG_NO_OPAQUE: u32 = 2;
 const RAY_FLAG_TERMINATE_ON_FIRST_HIT: u32 = 4;
 const RAY_FLAG_SKIP_CLOSEST_HIT_SHADER: u32 = 8;
+const RAY_FLAG_CULL_BACK_FACING: u32 = 0x10;
+const RAY_FLAG_CULL_FRONT_FACING: u32 = 0x20;
+const RAY_FLAG_CULL_OPAQUE: u32 = 0x40;
+const RAY_FLAG_CULL_NO_OPAQUE: u32 = 0x80;
 const RAY_FLAG_SKIP_TRIANGLES: u32 = 0x100;
 const RAY_FLAG_SKIP_AABBS: u32 = 0x200;
+
+/// Hardware TLAS instance flags (`VkGeometryInstanceFlagsKHR`, bits `[31:24]` of dword `0x3c`).
+const INST_FLAG_CULL_DISABLE: u32 = 0x01;
+const INST_FLAG_FLIP_FACING: u32 = 0x02;
+const INST_FLAG_FORCE_OPAQUE: u32 = 0x04;
+const INST_FLAG_FORCE_NO_OPAQUE: u32 = 0x08;
 
 /// Maximum inline recursion depth when `ClosestHit` issues nested `TraceRay` (e.g., shadow rays).
 const MAX_RT_INLINE_DEPTH: usize = 2;
@@ -90,8 +102,16 @@ pub(crate) struct RayQueryRegs {
     stack_sp: VR,
     /// Saved TLAS stack depth / byte pointer when descending into a BLAS instance.
     tlas_sp: VR,
+    /// Optional per-lane scratch spill base byte offset for deep BVHs.
+    spill_base_bytes: Option<u32>,
+    /// Per-lane count of node pointers spilled beyond LDS depth (`0..=BVH_SPILL_DEPTH`).
+    spill_sp: Option<VR>,
+    /// Saved `spill_sp` on TLAS->BLAS descent.
+    tlas_spill_sp: Option<VR>,
     /// Non-zero while traversing inside a BLAS instance.
     in_blas: VR,
+    /// Active instance flags (`0..15` while inside a BLAS, `0` otherwise).
+    cur_inst_flags: VR,
     /// `ray_flags` (`u32`) and `cull_mask` (`u32`).
     flags: VR,
     cull_mask: VSlot,
@@ -345,10 +365,10 @@ fn compute_rq_used_fields(f: &Function, rq_id: u32, rt_wave23_opt: bool) -> RqUs
 }
 
 /// Per-element state dwords stored in lane scratch for indexed `rayQueryEXT[]` arrays.
-const RQ_STATE_DWORDS: usize = 63;
-/// Total scratch dwords per `rayQueryEXT[]` element (63 state dwords + 32 LDS stack dwords).
+const RQ_STATE_DWORDS: usize = 64;
+/// Total scratch dwords per `rayQueryEXT[]` element (64 state dwords + 32 LDS stack dwords).
 const RQ_ARRAY_ELEM_DWORDS: u32 = RQ_STATE_DWORDS as u32 + BVH_STACK_DEPTH;
-/// Total scratch bytes per `rayQueryEXT[]` element (380 bytes).
+/// Total scratch bytes per `rayQueryEXT[]` element (384 bytes).
 const RQ_ARRAY_ELEM_BYTES: u32 = RQ_ARRAY_ELEM_DWORDS * 4;
 
 fn rq_state_operands(rq: &RayQueryRegs) -> [O; RQ_STATE_DWORDS] {
@@ -365,6 +385,7 @@ fn rq_state_operands(rq: &RayQueryRegs) -> [O; RQ_STATE_DWORDS] {
         O::R(rq.stack_sp, 0),
         O::R(rq.tlas_sp, 0),
         O::R(rq.in_blas, 0),
+        O::R(rq.cur_inst_flags, 0),
         O::R(rq.flags, 0),
         rq.cull_mask.o(),
         O::R(rq.t_min, 0),
@@ -544,6 +565,7 @@ impl<'a> Isel<'a> {
         stack_step_bytes: u32,
         stack_depth: u32,
         stack_soa: bool,
+        spill_base_bytes: Option<u32>,
     ) -> RayQueryRegs {
         let tlas_va = self.vreg(Class::V, 2);
         let (bvh_vaddr, cur_bvh_base, t_max, cull_mask, cur_orig, cur_dir, node_ptr, stack_limit_v) =
@@ -582,7 +604,10 @@ impl<'a> Isel<'a> {
         let stack_base_v = self.vreg(Class::V, 1);
         let stack_sp = self.vreg(Class::V, 1);
         let tlas_sp = self.vreg(Class::V, 1);
+        let spill_sp = spill_base_bytes.map(|_| self.vreg(Class::V, 1));
+        let tlas_spill_sp = spill_base_bytes.map(|_| self.vreg(Class::V, 1));
         let in_blas = self.vreg(Class::V, 1);
+        let cur_inst_flags = self.vreg(Class::V, 1);
         let flags = self.vreg(Class::V, 1);
         let t_min = self.vreg(Class::V, 1);
         let world_orig = [
@@ -623,7 +648,11 @@ impl<'a> Isel<'a> {
             stack_limit_v,
             stack_sp,
             tlas_sp,
+            spill_base_bytes,
+            spill_sp,
+            tlas_spill_sp,
             in_blas,
+            cur_inst_flags,
             flags,
             cull_mask,
             t_min,
@@ -680,9 +709,13 @@ impl<'a> Isel<'a> {
             rq.stack_sp,
             rq.tlas_sp,
             rq.in_blas,
+            rq.cur_inst_flags,
             rq.flags,
             rq.t_min,
         ] {
+            self.copy_vr(v, O::Imm(0));
+        }
+        for v in [rq.spill_sp, rq.tlas_spill_sp].into_iter().flatten() {
             self.copy_vr(v, O::Imm(0));
         }
         for v in [
@@ -785,7 +818,43 @@ impl<'a> Isel<'a> {
         self.valu("V_LSHRREV_B32", dst.at(1), vec![O::Imm(3), O::R(va_v, 1)], 0);
     }
 
-    /// Push one BVH node pointer onto the bounded per-lane LDS stack.
+    /// Cold scratch overflow push helper shared by `push_bvh_stack_ex` and `push_bvh_stack_masked`.
+    fn push_bvh_spill_cold(&mut self, rq: &RayQueryRegs, node_v: O, overflow_mask: O) {
+        let (Some(spill_base), Some(spill_sp)) = (rq.spill_base_bytes, rq.spill_sp) else {
+            return;
+        };
+        let l_skip = self.label();
+        let l_restore = self.label();
+        self.sopc("S_CMP_EQ_U32", [overflow_mask, O::Imm(0)]);
+        self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: l_skip });
+        let save = O::R(self.vreg(Class::S, 1), 0);
+        self.salu("S_AND_SAVEEXEC_B32", save, vec![overflow_mask]);
+        let has_spill_room = O::R(self.vreg(Class::S, 1), 0);
+        self.valu("V_CMP_LT_U32", has_spill_room, vec![O::R(spill_sp, 0), O::Imm(BVH_SPILL_DEPTH)], 0);
+        self.salu("S_AND_B32", O::Exec, vec![O::Exec, has_spill_room]);
+        self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_restore });
+        let off = O::R(self.vreg(Class::V, 1), 0);
+        self.valu("V_LSHLREV_B32", off, vec![O::Imm(2), O::R(spill_sp, 0)], 0);
+        let ioff = if spill_base <= 0x7f_ffff {
+            spill_base as i32
+        } else {
+            self.valu("V_ADD_NC_U32", off, vec![off, O::Imm(spill_base)], 0);
+            0
+        };
+        self.mi.push(MI::Scratch {
+            name: "SCRATCH_STORE_B32",
+            vdst: None,
+            vaddr: Some(off),
+            data: Some(node_v),
+            ioff,
+        });
+        self.valu("V_ADD_NC_U32", O::R(spill_sp, 0), vec![O::R(spill_sp, 0), O::Imm(1)], 0);
+        self.mi.push(MI::Label(l_restore));
+        self.salu("S_MOV_B32", O::Exec, vec![save]);
+        self.mi.push(MI::Label(l_skip));
+    }
+
+    /// Push one BVH node pointer onto the bounded per-lane LDS stack, spilling deeper entries to scratch.
     fn push_bvh_stack_ex(&mut self, rq: &RayQueryRegs, node_v: O, check_not_inv: bool) {
         if let Some(limit_v) = rq.stack_limit_v {
             let has_room = O::R(self.vreg(Class::S, 1), 0);
@@ -795,20 +864,27 @@ impl<'a> Isel<'a> {
                 vec![O::R(rq.stack_sp, 0), O::R(limit_v, 0)],
                 0,
             );
-            let do_push = if check_not_inv {
+            let push_mask = if check_not_inv {
                 let not_inv = O::R(self.vreg(Class::S, 1), 0);
-                let combined = O::R(self.vreg(Class::S, 1), 0);
                 self.valu("V_CMP_NE_U32", not_inv, vec![node_v, O::Imm(INVALID_NODE)], 0);
-                self.salu("S_AND_B32", combined, vec![not_inv, has_room]);
-                combined
+                not_inv
             } else {
-                has_room
+                O::Exec
+            };
+            let do_lds = O::R(self.vreg(Class::S, 1), 0);
+            self.salu("S_AND_B32", do_lds, vec![push_mask, has_room]);
+            let spill_push = if rq.spill_base_bytes.is_some() {
+                let sp_mask = O::R(self.vreg(Class::S, 1), 0);
+                self.salu("S_AND_NOT1_B32", sp_mask, vec![push_mask, has_room]);
+                Some(sp_mask)
+            } else {
+                None
             };
             let save = O::R(self.vreg(Class::S, 1), 0);
             let l_skip = self.label();
-            self.sopc("S_CMP_EQ_U32", [do_push, O::Imm(0)]);
+            self.sopc("S_CMP_EQ_U32", [do_lds, O::Imm(0)]);
             self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: l_skip });
-            self.salu("S_AND_SAVEEXEC_B32", save, vec![do_push]);
+            self.salu("S_AND_SAVEEXEC_B32", save, vec![do_lds]);
             self.mi.push(MI::Ds {
                 name: "DS_STORE_B32",
                 vdst: None,
@@ -820,6 +896,9 @@ impl<'a> Isel<'a> {
             self.valu("V_ADD_NC_U32", O::R(rq.stack_sp, 0), vec![O::R(rq.stack_sp, 0), O::Imm(rq.stack_step_bytes)], 0);
             self.salu("S_MOV_B32", O::Exec, vec![save]);
             self.mi.push(MI::Label(l_skip));
+            if let Some(sp_mask) = spill_push {
+                self.push_bvh_spill_cold(rq, node_v, sp_mask);
+            }
             return;
         }
         let not_inv = O::R(self.vreg(Class::S, 1), 0);
@@ -828,6 +907,13 @@ impl<'a> Isel<'a> {
         self.valu("V_CMP_NE_U32", not_inv, vec![node_v, O::Imm(INVALID_NODE)], 0);
         self.valu("V_CMP_LT_U32", has_room, vec![O::R(rq.stack_sp, 0), O::Imm(BVH_STACK_DEPTH)], 0);
         self.salu("S_AND_B32", do_push, vec![not_inv, has_room]);
+        let spill_push = if rq.spill_base_bytes.is_some() {
+            let sp_mask = O::R(self.vreg(Class::S, 1), 0);
+            self.salu("S_AND_NOT1_B32", sp_mask, vec![not_inv, has_room]);
+            Some(sp_mask)
+        } else {
+            None
+        };
         let save = O::R(self.vreg(Class::S, 1), 0);
         let l_skip = self.label();
         self.salu("S_AND_SAVEEXEC_B32", save, vec![do_push]);
@@ -847,6 +933,9 @@ impl<'a> Isel<'a> {
         self.valu("V_ADD_NC_U32", O::R(rq.stack_sp, 0), vec![O::R(rq.stack_sp, 0), O::Imm(1)], 0);
         self.mi.push(MI::Label(l_skip));
         self.salu("S_MOV_B32", O::Exec, vec![save]);
+        if let Some(sp_mask) = spill_push {
+            self.push_bvh_spill_cold(rq, node_v, sp_mask);
+        }
     }
 
     /// Push one BVH node pointer using a precomputed `node_v != INVALID_NODE` lane mask.
@@ -863,6 +952,13 @@ impl<'a> Isel<'a> {
         self.salu("S_AND_SAVEEXEC_B32", save, vec![not_inv_mask]);
         let has_room = O::R(self.vreg(Class::S, 1), 0);
         self.valu("V_CMP_LT_U32", has_room, vec![O::R(rq.stack_sp, 0), O::R(limit_v, 0)], 0);
+        let spill_push = if rq.spill_base_bytes.is_some() {
+            let sp_mask = O::R(self.vreg(Class::S, 1), 0);
+            self.salu("S_AND_NOT1_B32", sp_mask, vec![O::Exec, has_room]);
+            Some(sp_mask)
+        } else {
+            None
+        };
         self.salu("S_AND_B32", O::Exec, vec![O::Exec, has_room]);
         self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_restore });
         self.mi.push(MI::Ds {
@@ -881,11 +977,14 @@ impl<'a> Isel<'a> {
         );
         self.mi.push(MI::Label(l_restore));
         self.salu("S_MOV_B32", O::Exec, vec![save]);
+        if let Some(sp_mask) = spill_push {
+            self.push_bvh_spill_cold(rq, node_v, sp_mask);
+        }
         self.mi.push(MI::Label(l_skip));
     }
 
-    /// Pop one BVH node pointer from the bounded per-lane LDS stack, returning `INVALID_NODE`
-    /// when `stack_sp <= (in_blas != 0 ? tlas_sp : floor)`.
+    /// Pop one BVH node pointer from scratch overflow (if any) or the bounded per-lane LDS stack,
+    /// returning `INVALID_NODE` when both are at their floor.
     fn pop_bvh_stack(&mut self, rq: &RayQueryRegs, dst_node_ptr: VSlot) {
         let in_b = O::R(self.vreg(Class::S, 1), 0);
         let min_sp = O::R(self.vreg(Class::V, 1), 0);
@@ -899,6 +998,41 @@ impl<'a> Isel<'a> {
         let can_pop = O::R(self.vreg(Class::S, 1), 0);
         self.valu("V_CMP_GT_U32", can_pop, vec![O::R(rq.stack_sp, 0), min_sp], 0);
         self.copy_slot(dst_node_ptr, O::Imm(INVALID_NODE));
+
+        if let (Some(spill_base), Some(spill_sp), Some(tlas_spill_sp)) =
+            (rq.spill_base_bytes, rq.spill_sp, rq.tlas_spill_sp)
+        {
+            let min_spill = O::R(self.vreg(Class::V, 1), 0);
+            let can_pop_spill = O::R(self.vreg(Class::S, 1), 0);
+            self.valu("V_CNDMASK_B32", min_spill, vec![O::Imm(0), O::R(tlas_spill_sp, 0), in_b], 0);
+            self.valu("V_CMP_GT_U32", can_pop_spill, vec![O::R(spill_sp, 0), min_spill], 0);
+            self.salu("S_AND_NOT1_B32", can_pop, vec![can_pop, can_pop_spill]);
+
+            let l_pop_lds = self.label();
+            self.sopc("S_CMP_EQ_U32", [can_pop_spill, O::Imm(0)]);
+            self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: l_pop_lds });
+            let save_spill = O::R(self.vreg(Class::S, 1), 0);
+            self.salu("S_AND_SAVEEXEC_B32", save_spill, vec![can_pop_spill]);
+            self.valu("V_SUB_NC_U32", O::R(spill_sp, 0), vec![O::R(spill_sp, 0), O::Imm(1)], 0);
+            let off = O::R(self.vreg(Class::V, 1), 0);
+            self.valu("V_LSHLREV_B32", off, vec![O::Imm(2), O::R(spill_sp, 0)], 0);
+            let ioff = if spill_base <= 0x7f_ffff {
+                spill_base as i32
+            } else {
+                self.valu("V_ADD_NC_U32", off, vec![off, O::Imm(spill_base)], 0);
+                0
+            };
+            self.mi.push(MI::Scratch {
+                name: "SCRATCH_LOAD_B32",
+                vdst: Some(dst_node_ptr.o()),
+                vaddr: Some(off),
+                data: None,
+                ioff,
+            });
+            self.salu("S_MOV_B32", O::Exec, vec![save_spill]);
+            self.mi.push(MI::Label(l_pop_lds));
+        }
+
         let save = O::R(self.vreg(Class::S, 1), 0);
         let l_skip = self.label();
         self.salu("S_AND_SAVEEXEC_B32", save, vec![can_pop]);
@@ -986,17 +1120,41 @@ impl<'a> Isel<'a> {
         } else {
             None
         };
+        let spill_base_all = if self.rt_wave31_bvh_spill && self.rq_array_scratch.is_empty() {
+            Some(
+                self.extra_scratch_dwords
+                    .checked_mul(4)
+                    .ok_or_else(|| Error::Unsupported("BVH spill scratch offset overflow".into()))?,
+            )
+        } else {
+            None
+        };
+        let mut next_spill_slot = 0u32;
+        let mut max_spill_slots = 0u32;
         for &(rq_id, accel) in rq_accels {
             if self.ray_queries.contains_key(&rq_id) {
                 continue;
             }
             let _ = self.accel_rsrc(accel)?;
-            let slot_lds = match alias_slots.as_ref().and_then(|m| m.get(&rq_id).copied()) {
-                Some(slot) => lds.saturating_add(slot.saturating_mul(single_stack_bytes)),
-                None => lds,
+            let slot_idx = match alias_slots.as_ref().and_then(|m| m.get(&rq_id).copied()) {
+                Some(slot) => slot,
+                None => {
+                    let s = next_spill_slot;
+                    next_spill_slot += 1;
+                    s
+                }
             };
+            max_spill_slots = max_spill_slots.max(slot_idx + 1);
+            let slot_lds = if alias_slots.is_some() {
+                lds.saturating_add(slot_idx.saturating_mul(single_stack_bytes))
+            } else {
+                lds
+            };
+            let spill_base_bytes = spill_base_all.map(|base| {
+                base.saturating_add(slot_idx.saturating_mul(BVH_SPILL_DEPTH * 4))
+            });
             let used = compute_rq_used_fields(self.f, rq_id, self.rt_wave23_opt);
-            let regs = self.alloc_rq_regs(used, stack_step_bytes, stack_depth, stack_soa);
+            let regs = self.alloc_rq_regs(used, stack_step_bytes, stack_depth, stack_soa, spill_base_bytes);
             self.zero_rq_regs(&regs);
             let stack_off = O::R(self.vreg(Class::V, 1), 0);
             if stack_soa {
@@ -1016,6 +1174,15 @@ impl<'a> Isel<'a> {
                 lds = lds.saturating_add(single_stack_bytes);
             }
             self.ray_queries.insert(rq_id, regs);
+        }
+        if spill_base_all.is_some() && max_spill_slots > 0 {
+            let spill_dw = max_spill_slots
+                .checked_mul(BVH_SPILL_DEPTH)
+                .ok_or_else(|| Error::Unsupported("BVH spill scratch size overflow".into()))?;
+            self.extra_scratch_dwords = self
+                .extra_scratch_dwords
+                .checked_add(spill_dw)
+                .ok_or_else(|| Error::Unsupported("total BVH spill scratch overflow".into()))?;
         }
         if let Some(m) = alias_slots {
             let num_slots = m.values().copied().max().map_or(0, |x| x + 1);
@@ -1218,6 +1385,9 @@ impl<'a> Isel<'a> {
             self.copy_vr(rq.stack_sp, O::Imm(0));
             self.copy_vr(rq.tlas_sp, O::Imm(0));
         }
+        for v in [rq.spill_sp, rq.tlas_spill_sp].into_iter().flatten() {
+            self.copy_vr(v, O::Imm(0));
+        }
 
         let rf = self.src(ray_flags, 0)?;
         let cm = self.src(cull_mask, 0)?;
@@ -1271,6 +1441,7 @@ impl<'a> Isel<'a> {
         );
 
         self.copy_vr(rq.in_blas, O::Imm(0));
+        self.copy_vr(rq.cur_inst_flags, O::Imm(0));
         if let Some(v) = rq.cur_inst_off { self.copy_vr(v, O::Imm(0)); }
         if let Some(v) = rq.cand_inst_off { self.copy_vr(v, O::Imm(0)); }
         if let Some(v) = rq.comm_inst_off { self.copy_vr(v, O::Imm(0)); }
@@ -1658,29 +1829,21 @@ impl<'a> Isel<'a> {
             v
         };
 
-        // Precompute loop-invariant ray-flag masks over active lanes when fast_tr is enabled.
-        let hoisted_flags = if fast_tr {
-            let f_and1 = O::R(self.vreg(Class::V, 1), 0);
-            let f_and2 = O::R(self.vreg(Class::V, 1), 0);
-            let f_and3 = O::R(self.vreg(Class::V, 1), 0);
-            let force_opq = O::R(self.vreg(Class::S, 1), 0);
-            let no_opq = O::R(self.vreg(Class::S, 1), 0);
-            let term_flag = O::R(self.vreg(Class::S, 1), 0);
-            self.valu("V_AND_B32", f_and1, vec![O::R(rq.flags, 0), O::Imm(RAY_FLAG_OPAQUE)], 0);
-            self.valu("V_AND_B32", f_and2, vec![O::R(rq.flags, 0), O::Imm(RAY_FLAG_NO_OPAQUE)], 0);
-            self.valu(
-                "V_AND_B32",
-                f_and3,
-                vec![O::R(rq.flags, 0), O::Imm(RAY_FLAG_TERMINATE_ON_FIRST_HIT)],
-                0,
-            );
-            self.valu("V_CMP_NE_U32", force_opq, vec![f_and1, O::Imm(0)], 0);
-            self.valu("V_CMP_NE_U32", no_opq, vec![f_and2, O::Imm(0)], 0);
-            self.valu("V_CMP_NE_U32", term_flag, vec![f_and3, O::Imm(0)], 0);
-            Some((force_opq, no_opq, term_flag))
-        } else {
-            None
+        // Precompute loop-invariant ray-flag masks over active lanes once before the traversal loop.
+        let f_tmp = O::R(self.vreg(Class::V, 1), 0);
+        let mut hoist_flag = |bit: u32, tmp: O| -> O {
+            let s = O::R(self.vreg(Class::S, 1), 0);
+            self.valu("V_AND_B32", tmp, vec![O::R(rq.flags, 0), O::Imm(bit)], 0);
+            self.valu("V_CMP_NE_U32", s, vec![tmp, O::Imm(0)], 0);
+            s
         };
+        let force_opq = hoist_flag(RAY_FLAG_OPAQUE, f_tmp);
+        let no_opq = hoist_flag(RAY_FLAG_NO_OPAQUE, f_tmp);
+        let term_flag = hoist_flag(RAY_FLAG_TERMINATE_ON_FIRST_HIT, f_tmp);
+        let cull_back = hoist_flag(RAY_FLAG_CULL_BACK_FACING, f_tmp);
+        let cull_front = hoist_flag(RAY_FLAG_CULL_FRONT_FACING, f_tmp);
+        let cull_opq = hoist_flag(RAY_FLAG_CULL_OPAQUE, f_tmp);
+        let cull_no_opq = hoist_flag(RAY_FLAG_CULL_NO_OPAQUE, f_tmp);
 
         let l_top = self.label();
         self.mi.push(MI::LoopBegin);
@@ -1862,7 +2025,7 @@ impl<'a> Isel<'a> {
             if let Some(cic) = rq.cur_inst_custom {
                 self.valu("V_AND_B32", O::R(cic, 0), vec![w38, O::Imm(0x00ff_ffff)], 0);
             }
-            if let Some(cso) = rq.cur_sbt_off {
+            {
                 let w3c = O::R(self.vreg(Class::V, 1), 0);
                 self.mi.push(MI::Global {
                     name: "GLOBAL_LOAD_B32",
@@ -1874,7 +2037,10 @@ impl<'a> Isel<'a> {
                     th: 0,
                     scope: 0,
                 });
-                self.valu("V_AND_B32", O::R(cso, 0), vec![w3c, O::Imm(0x00ff_ffff)], 0);
+                self.valu("V_LSHRREV_B32", O::R(rq.cur_inst_flags, 0), vec![O::Imm(24), w3c], 0);
+                if let Some(cso) = rq.cur_sbt_off {
+                    self.valu("V_AND_B32", O::R(cso, 0), vec![w3c, O::Imm(0x00ff_ffff)], 0);
+                }
             }
             if let Some(cio) = rq.cur_inst_off {
                 self.copy_vr(cio, inst_off);
@@ -1913,6 +2079,9 @@ impl<'a> Isel<'a> {
                 scope: 0,
             });
             self.copy_vr(rq.tlas_sp, O::R(rq.stack_sp, 0));
+            if let (Some(tsp), Some(sp)) = (rq.tlas_spill_sp, rq.spill_sp) {
+                self.copy_vr(tsp, O::R(sp, 0));
+            }
             self.set_bvh_base_from_vgpr(rq.cur_bvh_base, blas_va);
 
             // Transform world ray to object ray via world_to_object (3x4 rows at 0x00, 0x10, 0x20).
@@ -1977,12 +2146,9 @@ impl<'a> Isel<'a> {
             self.salu("S_AND_SAVEEXEC_B32", save_keep_aabb, vec![keep_aabb]);
             self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_skip_aabb_cand });
             {
-                if let Some(ct) = rq.cand_type {
-                    self.copy_vr(ct, O::Imm(2));
-                }
-            if rq.cand_prim_id.is_some() || rq.cand_geom_id.is_some() || rq.cand_opaque.is_some() {
+                let aabb_raw_opq = rq.cand_opaque.unwrap_or_else(|| self.vreg(Class::V, 1));
                 // Reconstruct active BVH base VA (`cur_bvh_base << 3`) and leaf byte offset
-                // (`(node_ptr & !0xf) << 3`), then load needed `[prim_id, geom_id, opaque]` via waterfall.
+                // (`(node_ptr & !0xf) << 3`), then load `[prim_id, geom_id, opaque]` via waterfall.
                 let bvh_lo_hi = self.vreg(Class::V, 2);
                 let top3 = O::R(self.vreg(Class::V, 1), 0);
                 let hi_sh = O::R(self.vreg(Class::V, 1), 0);
@@ -2062,43 +2228,76 @@ impl<'a> Isel<'a> {
                         scope: 0,
                     });
                 }
-                if let Some(co) = rq.cand_opaque {
-                    self.mi.push(MI::Global {
-                        name: "GLOBAL_LOAD_B32",
-                        vdst: Some(O::R(co, 0)),
-                        vaddr: leaf_off,
-                        saddr: O::R(bvh_s, 0),
-                        data: None,
-                        ioff: 8,
-                        th: 0,
-                        scope: 0,
-                    });
-                }
+                self.mi.push(MI::Global {
+                    name: "GLOBAL_LOAD_B32",
+                    vdst: Some(O::R(aabb_raw_opq, 0)),
+                    vaddr: leaf_off,
+                    saddr: O::R(bvh_s, 0),
+                    data: None,
+                    ioff: 8,
+                    th: 0,
+                    scope: 0,
+                });
                 self.salu("S_AND_NOT1_B32", O::Exec, vec![iter_save, eq_va]);
                 self.mi.push(MI::Branch { name: "S_CBRANCH_EXECNZ", target: l_wf });
                 self.mi.push(MI::LoopEnd);
                 self.salu("S_MOV_B32", O::Exec, vec![O::R(wf_save, 0)]);
-            }
 
-            if let (Some(d), Some(s)) = (rq.cand_inst_id, rq.cur_inst_id) {
-                self.copy_vr(d, O::R(s, 0));
-            }
-            if let (Some(d), Some(s)) = (rq.cand_inst_custom, rq.cur_inst_custom) {
-                self.copy_vr(d, O::R(s, 0));
-            }
-            if let (Some(d), Some(s)) = (rq.cand_sbt_off, rq.cur_sbt_off) {
-                self.copy_vr(d, O::R(s, 0));
-            }
-            if let (Some(d), Some(s)) = (rq.cand_inst_off, rq.cur_inst_off) {
-                self.copy_vr(d, O::R(s, 0));
-            }
-            if let Some(d) = rq.cand_obj_orig {
-                for k in 0..3 { self.copy_vr(d[k], rq.cur_orig[k].o()); }
-            }
+                let raw_opq_s = O::R(self.vreg(Class::S, 1), 0);
+                let tmp_f = O::R(self.vreg(Class::V, 1), 0);
+                let inst_fo = O::R(self.vreg(Class::S, 1), 0);
+                let inst_fno = O::R(self.vreg(Class::S, 1), 0);
+                let eff_opq = O::R(self.vreg(Class::S, 1), 0);
+                self.valu("V_CMP_NE_U32", raw_opq_s, vec![O::R(aabb_raw_opq, 0), O::Imm(0)], 0);
+                self.valu("V_AND_B32", tmp_f, vec![O::R(rq.cur_inst_flags, 0), O::Imm(INST_FLAG_FORCE_OPAQUE)], 0);
+                self.valu("V_CMP_NE_U32", inst_fo, vec![tmp_f, O::Imm(0)], 0);
+                self.valu("V_AND_B32", tmp_f, vec![O::R(rq.cur_inst_flags, 0), O::Imm(INST_FLAG_FORCE_NO_OPAQUE)], 0);
+                self.valu("V_CMP_NE_U32", inst_fno, vec![tmp_f, O::Imm(0)], 0);
+                self.salu("S_OR_B32", eff_opq, vec![raw_opq_s, inst_fo]);
+                self.salu("S_AND_NOT1_B32", eff_opq, vec![eff_opq, inst_fno]);
+                self.salu("S_OR_B32", eff_opq, vec![eff_opq, force_opq]);
+                self.salu("S_AND_NOT1_B32", eff_opq, vec![eff_opq, no_opq]);
+                if let Some(co) = rq.cand_opaque {
+                    self.valu("V_CNDMASK_B32", O::R(co, 0), vec![O::Imm(0), O::Imm(1), eff_opq], 0);
+                }
+
+                let c_o = O::R(self.vreg(Class::S, 1), 0);
+                let c_no = O::R(self.vreg(Class::S, 1), 0);
+                let culled_aabb = O::R(self.vreg(Class::S, 1), 0);
+                let keep_aabb_hit = O::R(self.vreg(Class::S, 1), 0);
+                self.salu("S_AND_B32", c_o, vec![cull_opq, eff_opq]);
+                self.salu("S_AND_NOT1_B32", c_no, vec![cull_no_opq, eff_opq]);
+                self.salu("S_OR_B32", culled_aabb, vec![c_o, c_no]);
+                self.salu("S_AND_NOT1_B32", keep_aabb_hit, vec![O::Exec, culled_aabb]);
+                let save_cull_aabb = O::R(self.vreg(Class::S, 1), 0);
+                let l_skip_culled_aabb = self.label();
+                self.salu("S_AND_SAVEEXEC_B32", save_cull_aabb, vec![keep_aabb_hit]);
+                self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_skip_culled_aabb });
+                if let Some(ct) = rq.cand_type {
+                    self.copy_vr(ct, O::Imm(2));
+                }
+
+                if let (Some(d), Some(s)) = (rq.cand_inst_id, rq.cur_inst_id) {
+                    self.copy_vr(d, O::R(s, 0));
+                }
+                if let (Some(d), Some(s)) = (rq.cand_inst_custom, rq.cur_inst_custom) {
+                    self.copy_vr(d, O::R(s, 0));
+                }
+                if let (Some(d), Some(s)) = (rq.cand_sbt_off, rq.cur_sbt_off) {
+                    self.copy_vr(d, O::R(s, 0));
+                }
+                if let (Some(d), Some(s)) = (rq.cand_inst_off, rq.cur_inst_off) {
+                    self.copy_vr(d, O::R(s, 0));
+                }
+                if let Some(d) = rq.cand_obj_orig {
+                    for k in 0..3 { self.copy_vr(d[k], rq.cur_orig[k].o()); }
+                }
                 if let Some(d) = rq.cand_obj_dir {
                     for k in 0..3 { self.copy_vr(d[k], rq.cur_dir[k].o()); }
                 }
                 self.salu("S_OR_B32", O::R(proceed_mask, 0), vec![O::R(proceed_mask, 0), O::Exec]);
+                self.mi.push(MI::Label(l_skip_culled_aabb));
+                self.salu("S_MOV_B32", O::Exec, vec![save_cull_aabb]);
             }
             self.mi.push(MI::Label(l_skip_aabb_cand));
             self.salu("S_MOV_B32", O::Exec, vec![save_keep_aabb]);
@@ -2328,18 +2527,70 @@ impl<'a> Isel<'a> {
                 self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_after_tri });
             }
             {
-                let (force_opq, no_opq, term_flag_opt) = if let Some((fo, no, tf)) = hoisted_flags {
-                    (fo, no, Some(tf))
-                } else {
-                    let f_and1 = O::R(self.vreg(Class::V, 1), 0);
-                    let f_and2 = O::R(self.vreg(Class::V, 1), 0);
-                    let fo = O::R(self.vreg(Class::S, 1), 0);
-                    let no = O::R(self.vreg(Class::S, 1), 0);
-                    self.valu("V_AND_B32", f_and1, vec![O::R(rq.flags, 0), O::Imm(RAY_FLAG_OPAQUE)], 0);
-                    self.valu("V_AND_B32", f_and2, vec![O::R(rq.flags, 0), O::Imm(RAY_FLAG_NO_OPAQUE)], 0);
-                    self.valu("V_CMP_NE_U32", fo, vec![f_and1, O::Imm(0)], 0);
-                    self.valu("V_CMP_NE_U32", no, vec![f_and2, O::Imm(0)], 0);
-                    (fo, no, None)
+                let f_tmp_if = O::R(self.vreg(Class::V, 1), 0);
+                let mut hoist_inst_flag = |bit: u32| -> O {
+                    let s = O::R(self.vreg(Class::S, 1), 0);
+                    self.valu("V_AND_B32", f_tmp_if, vec![O::R(rq.cur_inst_flags, 0), O::Imm(bit)], 0);
+                    self.valu("V_CMP_NE_U32", s, vec![f_tmp_if, O::Imm(0)], 0);
+                    s
+                };
+                let inst_force_opq = hoist_inst_flag(INST_FLAG_FORCE_OPAQUE);
+                let inst_force_no_opq = hoist_inst_flag(INST_FLAG_FORCE_NO_OPAQUE);
+                let inst_cull_dis = hoist_inst_flag(INST_FLAG_CULL_DISABLE);
+                let inst_flip_bit = O::R(self.vreg(Class::V, 1), 0);
+                let inst_flip_tmp = O::R(self.vreg(Class::V, 1), 0);
+                self.valu(
+                    "V_LSHRREV_B32",
+                    inst_flip_tmp,
+                    vec![O::Imm(INST_FLAG_FLIP_FACING.trailing_zeros()), O::R(rq.cur_inst_flags, 0)],
+                    0,
+                );
+                self.valu("V_AND_B32", inst_flip_bit, vec![inst_flip_tmp, O::Imm(1)], 0);
+
+                // Shared triangle opacity + face + cull evaluation helper for fast_tr and fallback.
+                let compute_tri_ff_and_masks = |me: &mut Self, d2_i: u8, d3_i: u8, base_mask: O| -> (O, O, O) {
+                    let opq_hi = O::R(me.vreg(Class::V, 1), 0);
+                    let geom_opq = O::R(me.vreg(Class::S, 1), 0);
+                    let is_opq = O::R(me.vreg(Class::S, 1), 0);
+                    me.valu("V_AND_B32", opq_hi, vec![O::R(bvh_out, d2_i), O::Imm(0x8000_0000)], 0);
+                    me.valu("V_CMP_EQ_U32", geom_opq, vec![opq_hi, O::Imm(0)], 0);
+                    me.salu("S_OR_B32", is_opq, vec![geom_opq, inst_force_opq]);
+                    me.salu("S_AND_NOT1_B32", is_opq, vec![is_opq, inst_force_no_opq]);
+                    me.salu("S_OR_B32", is_opq, vec![is_opq, force_opq]);
+                    me.salu("S_AND_NOT1_B32", is_opq, vec![is_opq, no_opq]);
+
+                    let d3_lo = O::R(me.vreg(Class::V, 1), 0);
+                    let raw_ff = O::R(me.vreg(Class::V, 1), 0);
+                    let ff_val = O::R(me.vreg(Class::V, 1), 0);
+                    me.valu("V_AND_B32", d3_lo, vec![O::R(bvh_out, d3_i), O::Imm(1)], 0);
+                    me.valu("V_XOR_B32", raw_ff, vec![d3_lo, O::Imm(1)], 0);
+                    me.valu("V_XOR_B32", ff_val, vec![raw_ff, inst_flip_bit], 0);
+
+                    let is_front = O::R(me.vreg(Class::S, 1), 0);
+                    me.valu("V_CMP_NE_U32", is_front, vec![ff_val, O::Imm(0)], 0);
+                    let cf = O::R(me.vreg(Class::S, 1), 0);
+                    let cb = O::R(me.vreg(Class::S, 1), 0);
+                    let cull_face = O::R(me.vreg(Class::S, 1), 0);
+                    me.salu("S_AND_B32", cf, vec![cull_front, is_front]);
+                    me.salu("S_AND_NOT1_B32", cb, vec![cull_back, is_front]);
+                    me.salu("S_OR_B32", cull_face, vec![cf, cb]);
+                    me.salu("S_AND_NOT1_B32", cull_face, vec![cull_face, inst_cull_dis]);
+
+                    let co = O::R(me.vreg(Class::S, 1), 0);
+                    let cno = O::R(me.vreg(Class::S, 1), 0);
+                    let culled = O::R(me.vreg(Class::S, 1), 0);
+                    me.salu("S_AND_B32", co, vec![cull_opq, is_opq]);
+                    me.salu("S_AND_NOT1_B32", cno, vec![cull_no_opq, is_opq]);
+                    me.salu("S_OR_B32", culled, vec![co, cno]);
+                    me.salu("S_OR_B32", culled, vec![culled, cull_face]);
+
+                    let keep_hit = O::R(me.vreg(Class::S, 1), 0);
+                    let commit_mask = O::R(me.vreg(Class::S, 1), 0);
+                    let cand_mask = O::R(me.vreg(Class::S, 1), 0);
+                    me.salu("S_AND_NOT1_B32", keep_hit, vec![base_mask, culled]);
+                    me.salu("S_AND_B32", commit_mask, vec![keep_hit, is_opq]);
+                    me.salu("S_AND_NOT1_B32", cand_mask, vec![keep_hit, is_opq]);
+                    (ff_val, commit_mask, cand_mask)
                 };
 
                 let skip_tri_v = O::R(self.vreg(Class::V, 1), 0);
@@ -2403,23 +2654,9 @@ impl<'a> Isel<'a> {
                                 (None, None)
                             };
 
-                            let opq_hi = O::R(self.vreg(Class::V, 1), 0);
-                            let geom_opq = O::R(self.vreg(Class::S, 1), 0);
-                            let is_opq = O::R(self.vreg(Class::S, 1), 0);
-                            self.valu("V_AND_B32", opq_hi, vec![O::R(bvh_out, d2_i), O::Imm(0x8000_0000)], 0);
-                            self.valu("V_CMP_EQ_U32", geom_opq, vec![opq_hi, O::Imm(0)], 0);
-                            self.salu("S_OR_B32", is_opq, vec![geom_opq, force_opq]);
-                            self.salu("S_AND_NOT1_B32", is_opq, vec![is_opq, no_opq]);
-
-                            let ff_val = if need_ff {
-                                let d3_lo = O::R(self.vreg(Class::V, 1), 0);
-                                let ff = O::R(self.vreg(Class::V, 1), 0);
-                                self.valu("V_AND_B32", d3_lo, vec![O::R(bvh_out, d3_i), O::Imm(1)], 0);
-                                self.valu("V_XOR_B32", ff, vec![d3_lo, O::Imm(1)], 0);
-                                Some(ff)
-                            } else {
-                                None
-                            };
+                            let (ff_raw, commit_mask, cand_mask) =
+                                compute_tri_ff_and_masks(self, d2_i, d3_i, O::Exec);
+                            let ff_val = need_ff.then_some(ff_raw);
                             let prim_id = if need_prim {
                                 let p = O::R(self.vreg(Class::V, 1), 0);
                                 self.valu("V_LSHRREV_B32", p, vec![O::Imm(1), O::R(bvh_out, d3_i)], 0);
@@ -2434,11 +2671,6 @@ impl<'a> Isel<'a> {
                             } else {
                                 None
                             };
-
-                            let commit_mask = O::R(self.vreg(Class::S, 1), 0);
-                            let cand_mask = O::R(self.vreg(Class::S, 1), 0);
-                            self.salu("S_AND_B32", commit_mask, vec![O::Exec, is_opq]);
-                            self.salu("S_AND_NOT1_B32", cand_mask, vec![O::Exec, is_opq]);
 
                             let save_comm = O::R(self.vreg(Class::S, 1), 0);
                             let l_after_comm = self.label();
@@ -2504,7 +2736,6 @@ impl<'a> Isel<'a> {
 
                     // Pop next node for surviving triangle lanes; terminate early if TerminateOnFirstHit.
                     self.pop_bvh_stack(&rq, rq.node_ptr);
-                    let term_flag = term_flag_opt.expect("hoisted term_flag");
                     let term_hit = O::R(self.vreg(Class::S, 1), 0);
                     self.salu("S_AND_B32", term_hit, vec![any_commit, term_flag]);
                     let l_skip_term = self.label();
@@ -2542,27 +2773,13 @@ impl<'a> Isel<'a> {
                         self.valu("V_AND_B32", hit_u, vec![O::R(bvh_out, d1_i), O::Imm(0x7fff_ffff)], 0);
                         self.valu("V_AND_B32", hit_v, vec![O::R(bvh_out, d2_i), O::Imm(0x7fff_ffff)], 0);
 
-                        let opq_hi = O::R(self.vreg(Class::V, 1), 0);
-                        let geom_opq = O::R(self.vreg(Class::S, 1), 0);
-                        let is_opq = O::R(self.vreg(Class::S, 1), 0);
-                        self.valu("V_AND_B32", opq_hi, vec![O::R(bvh_out, d2_i), O::Imm(0x8000_0000)], 0);
-                        self.valu("V_CMP_EQ_U32", geom_opq, vec![opq_hi, O::Imm(0)], 0);
-                        self.salu("S_OR_B32", is_opq, vec![geom_opq, force_opq]);
-                        self.salu("S_AND_NOT1_B32", is_opq, vec![is_opq, no_opq]);
+                        let (ff_val, commit_mask, cand_mask) =
+                            compute_tri_ff_and_masks(self, d2_i, d3_i, valid);
 
-                        let d3_lo = O::R(self.vreg(Class::V, 1), 0);
-                        let ff_val = O::R(self.vreg(Class::V, 1), 0);
                         let prim_id = O::R(self.vreg(Class::V, 1), 0);
                         let geom_id = O::R(self.vreg(Class::V, 1), 0);
-                        self.valu("V_AND_B32", d3_lo, vec![O::R(bvh_out, d3_i), O::Imm(1)], 0);
-                        self.valu("V_XOR_B32", ff_val, vec![d3_lo, O::Imm(1)], 0);
                         self.valu("V_LSHRREV_B32", prim_id, vec![O::Imm(1), O::R(bvh_out, d3_i)], 0);
                         self.valu("V_LSHRREV_B32", geom_id, vec![O::Imm(2), O::R(bvh_out, g_i)], 0);
-
-                        let commit_mask = O::R(self.vreg(Class::S, 1), 0);
-                        let cand_mask = O::R(self.vreg(Class::S, 1), 0);
-                        self.salu("S_AND_B32", commit_mask, vec![valid, is_opq]);
-                        self.salu("S_AND_NOT1_B32", cand_mask, vec![valid, is_opq]);
 
                         update_v(self, rq.comm_type.expect("all fields"), O::Imm(1), commit_mask);
                         update_v(self, rq.comm_t.expect("all fields"), hit_t, commit_mask);
@@ -2603,11 +2820,7 @@ impl<'a> Isel<'a> {
 
                     // Pop next node for surviving triangle lanes; terminate early if TerminateOnFirstHit.
                     self.pop_bvh_stack(&rq, rq.node_ptr);
-                    let term_f = O::R(self.vreg(Class::V, 1), 0);
-                    let term_flag = O::R(self.vreg(Class::S, 1), 0);
                     let term_hit = O::R(self.vreg(Class::S, 1), 0);
-                    self.valu("V_AND_B32", term_f, vec![O::R(rq.flags, 0), O::Imm(RAY_FLAG_TERMINATE_ON_FIRST_HIT)], 0);
-                    self.valu("V_CMP_NE_U32", term_flag, vec![term_f, O::Imm(0)], 0);
                     self.salu("S_AND_B32", term_hit, vec![any_commit, term_flag]);
                     self.valu("V_CNDMASK_B32", rq.node_ptr.o(), vec![rq.node_ptr.o(), O::Imm(INVALID_NODE), term_hit], 0);
                     update_v(self, rq.in_blas, O::Imm(0), term_hit);
@@ -2930,6 +3143,11 @@ impl<'p, 'r> LinkState<'p, 'r> {
     ) -> Result<(), Error> {
         for b in &src.buffers {
             self.ensure_buffer(*b);
+        }
+        for da in &src.descriptor_arrays {
+            if !self.out.descriptor_arrays.contains(da) {
+                self.out.descriptor_arrays.push(da.clone());
+            }
         }
         self.out.workgroup_bytes = self.out.workgroup_bytes.max(src.workgroup_bytes);
         self.out.push_bytes = self.out.push_bytes.max(src.push_bytes);
@@ -3407,7 +3625,8 @@ impl<'p, 'r> LinkState<'p, 'r> {
             Builtin::ObjectRayOrigin => {
                 if let Some(e) = env {
                     if let Some(rq) = e.rq {
-                        return Ok(self.emit(out, ty, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::ObjectRayOrigin, committed: None }));
+                        let c = self.emit(out, Ty::BOOL, Op::Const(u32::from(!e.is_candidate)));
+                        return Ok(self.emit(out, ty, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::ObjectRayOrigin, committed: Some(c) }));
                     }
                     return Ok(e.origin);
                 }
@@ -3416,11 +3635,30 @@ impl<'p, 'r> LinkState<'p, 'r> {
             Builtin::ObjectRayDirection => {
                 if let Some(e) = env {
                     if let Some(rq) = e.rq {
-                        return Ok(self.emit(out, ty, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::ObjectRayDirection, committed: None }));
+                        let c = self.emit(out, Ty::BOOL, Op::Const(u32::from(!e.is_candidate)));
+                        return Ok(self.emit(out, ty, Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::ObjectRayDirection, committed: Some(c) }));
                     }
                     return Ok(e.direction);
                 }
                 Ok(self.emit(out, ty, Op::Builtin(b)))
+            }
+            Builtin::ObjectToWorldCol(col) | Builtin::WorldToObjectCol(col) => {
+                let is_obj_to_world = matches!(b, Builtin::ObjectToWorldCol(_));
+                if let Some(e) = env {
+                    if let Some(rq) = e.rq {
+                        let c = self.emit(out, Ty::BOOL, Op::Const(u32::from(!e.is_candidate)));
+                        let field = if is_obj_to_world {
+                            RayQueryField::ObjectToWorldCol(col)
+                        } else {
+                            RayQueryField::WorldToObjectCol(col)
+                        };
+                        return Ok(self.emit(out, ty, Op::RayQueryGet { rq, rq_index: None, field, committed: Some(c) }));
+                    }
+                }
+                let c0 = self.emit(out, Ty::F32, Op::Const(0.0f32.to_bits()));
+                let c1 = self.emit(out, Ty::F32, Op::Const(1.0f32.to_bits()));
+                let comps = (0..3u8).map(|r| if r == col { c1 } else { c0 }).collect();
+                Ok(self.emit(out, ty, Op::Construct(comps)))
             }
             Builtin::RayTmin => {
                 if let Some(e) = env {

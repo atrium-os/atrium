@@ -9917,6 +9917,7 @@ fn replay_multiview_capture(
         return;
     }
     let rollback = cb.frame.clone();
+    let mut view_ordinal = 0u32;
     for v in 0..MAX_MULTIVIEW_VIEW_COUNT {
         if (cap.view_mask & (1u32 << v)) == 0 {
             continue;
@@ -9946,7 +9947,32 @@ fn replay_multiview_capture(
         loop {
             match decoder.next() {
                 Ok(Some((op, body))) => {
-                    if cb.frame.push(op, body).is_err() {
+                    let adjusted_buf;
+                    let push_body: &[u8] = if view_ordinal > 0
+                        && matches!(
+                            op,
+                            aqueduct_gpu::opcodes::FrameOp::BeginQuery
+                                | aqueduct_gpu::opcodes::FrameOp::EndQuery
+                                | aqueduct_gpu::opcodes::FrameOp::WriteTimestamp
+                        )
+                        && body.len() >= 8
+                        && body.len() <= 12
+                    {
+                        let orig_q = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+                        let Some(new_q) = orig_q.checked_add(view_ordinal) else {
+                            cb.frame = rollback;
+                            cb.recording_error = true;
+                            return;
+                        };
+                        let mut tmp = [0u8; 12];
+                        tmp[..body.len()].copy_from_slice(body);
+                        tmp[4..8].copy_from_slice(&new_q.to_le_bytes());
+                        adjusted_buf = tmp;
+                        &adjusted_buf[..body.len()]
+                    } else {
+                        body
+                    };
+                    if cb.frame.push(op, push_body).is_err() {
                         cb.frame = rollback;
                         cb.recording_error = true;
                         return;
@@ -9969,6 +9995,7 @@ fn replay_multiview_capture(
             cb.recording_error = true;
             return;
         }
+        view_ordinal += 1;
     }
 }
 
@@ -24911,7 +24938,7 @@ devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
-            backend_vendor: GpuVendor::Amd,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
             backend_generation: 0x1201,
             instance: &mut inst as *mut AtriumInstance,
         };
@@ -25749,7 +25776,7 @@ devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
-            backend_vendor: GpuVendor::Amd,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
             backend_generation: 0x4609,
             instance: &mut inst as *mut AtriumInstance,
         };
@@ -26192,7 +26219,7 @@ devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
-            backend_vendor: GpuVendor::Amd,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
             backend_generation: 0x4609,
             instance: &mut inst as *mut AtriumInstance,
         };
@@ -26634,7 +26661,7 @@ devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
-            backend_vendor: GpuVendor::Amd,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
             backend_generation: 0x4609,
             instance: &mut inst as *mut AtriumInstance,
         };
@@ -26965,7 +26992,7 @@ devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
-            backend_vendor: GpuVendor::Amd,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
             backend_generation: 0x4609,
             instance: &mut inst as *mut AtriumInstance,
         };
@@ -27448,7 +27475,7 @@ devices: Vec::new(),
         };
         let base_pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
-            backend_vendor: GpuVendor::Amd,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
             backend_generation: 0x4609,
             instance: &mut base_inst as *mut AtriumInstance,
         };
@@ -27520,7 +27547,7 @@ devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
-            backend_vendor: GpuVendor::Amd,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
             backend_generation: 0x4609,
             instance: &mut inst as *mut AtriumInstance,
         };
@@ -27826,7 +27853,7 @@ devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
-            backend_vendor: GpuVendor::Amd,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
             backend_generation: 0x4609,
             instance: &mut inst as *mut AtriumInstance,
         };
@@ -28244,7 +28271,7 @@ devices: Vec::new(),
         };
         let mut cap_pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
-            backend_vendor: GpuVendor::Amd,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
             backend_generation: 4,
             instance: &mut cap_inst as *mut AtriumInstance,
         };
@@ -28717,7 +28744,7 @@ devices: Vec::new(),
             assert!(!nogate_inst.extended_cmds);
             let mut nogate_pd = AtriumPhysicalDevice {
                 loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
-                backend_vendor: GpuVendor::Amd,
+                backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
                 backend_generation: 0x4609,
                 instance: &mut nogate_inst as *mut AtriumInstance,
             };
@@ -29519,7 +29546,7 @@ devices: Vec::new(),
         };
         let mut pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
-            backend_vendor: GpuVendor::Amd,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
             backend_generation: 0x4609,
             instance: &mut inst as *mut AtriumInstance,
         };
@@ -29791,7 +29818,7 @@ devices: Vec::new(),
         };
         let mut pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
-            backend_vendor: GpuVendor::Amd,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
             backend_generation: 0x4609,
             instance: &mut inst as *mut AtriumInstance,
         };
@@ -29945,7 +29972,7 @@ devices: Vec::new(),
         // 1) Physical device memory properties without needing a live daemon first.
         let mut pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
-            backend_vendor: GpuVendor::Amd,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
             backend_generation: 0x1201,
             instance: &mut inst as *mut AtriumInstance,
         };
@@ -30130,7 +30157,7 @@ devices: Vec::new(),
         };
         let mut pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
-            backend_vendor: GpuVendor::Amd,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
             backend_generation: 0x1201,
             instance: &mut inst as *mut AtriumInstance,
         };
@@ -30247,7 +30274,7 @@ devices: Vec::new(),
         };
         let mut pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
-            backend_vendor: GpuVendor::Amd,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
             backend_generation: 0x1201,
             instance: &mut inst as *mut AtriumInstance,
         };
@@ -30407,7 +30434,7 @@ devices: Vec::new(),
         };
         let mut pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
-            backend_vendor: GpuVendor::Amd,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
             backend_generation: 0x1201,
             instance: &mut inst as *mut AtriumInstance,
         };
@@ -32231,7 +32258,7 @@ devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
-            backend_vendor: GpuVendor::Amd,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
             backend_generation: 0x4609,
             instance: &mut inst as *mut AtriumInstance,
         };
@@ -32401,7 +32428,7 @@ devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
-            backend_vendor: GpuVendor::Amd,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
             backend_generation: 0x4609,
             instance: &mut inst as *mut AtriumInstance,
         };
@@ -32592,7 +32619,7 @@ devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
-            backend_vendor: GpuVendor::Amd,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
             backend_generation: 0x4609,
             instance: &mut inst as *mut AtriumInstance,
         };
@@ -32681,7 +32708,7 @@ devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
-            backend_vendor: GpuVendor::Amd,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
             backend_generation: 0x4609,
             instance: &mut inst as *mut AtriumInstance,
         };
@@ -32770,7 +32797,7 @@ devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
-            backend_vendor: GpuVendor::Amd,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
             backend_generation: 0x4609,
             instance: &mut inst as *mut AtriumInstance,
         };
@@ -32996,7 +33023,7 @@ devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
-            backend_vendor: GpuVendor::Amd,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
             backend_generation: 0x4609,
             instance: &mut inst as *mut AtriumInstance,
         };
@@ -33205,7 +33232,7 @@ devices: Vec::new(),
         };
         let mut pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
-            backend_vendor: GpuVendor::Amd,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
             backend_generation: 0x4609,
             instance: &mut inst as *mut AtriumInstance,
         };
@@ -33354,7 +33381,7 @@ devices: Vec::new(),
         };
         let mut pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
-            backend_vendor: GpuVendor::Amd,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
             backend_generation: 0x4609,
             instance: &mut inst as *mut AtriumInstance,
         };
@@ -33410,5 +33437,132 @@ devices: Vec::new(),
         let as_pos = ev.iter().position(|(k, _)| *k == "as_destroy").expect("as_destroy sent");
         let buf_pos = ev.iter().position(|(k, _)| *k == "buf_destroy").expect("buf_destroy sent");
         assert!(as_pos < buf_pos, "expected as_destroy before buf_destroy: {ev:?}");
+    }
+
+    #[test]
+    fn wave31_multiview_replay_offsets_query_indices() {
+        use ash::vk::{self, Handle};
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: true,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: false,
+            ray_query: false,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: true,
+            draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
+            shader_i8_i16_dot: false,
+            extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: true,
+            timeline: std::sync::atomic::AtomicU64::new(0),
+            devices: Vec::new(),
+        };
+        let mut pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let qp = 1.0f32;
+        let qci = vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(0)
+            .queue_priorities(std::slice::from_ref(&qp));
+        let dci = vk::DeviceCreateInfo::default().queue_create_infos(std::slice::from_ref(&qci));
+        let mut dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkCreateDevice(&mut pd as *mut _ as VkPhysicalDevice, (&dci as *const vk::DeviceCreateInfo).cast(), std::ptr::null(), &mut dev) },
+            VK_SUCCESS
+        );
+        let dev_ref = unsafe { &*(dev as *const AtriumDevice) };
+        let mut img: u64 = 0;
+        let ici = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D { width: 16, height: 16, depth: 1 })
+            .mip_levels(1)
+            .array_layers(4)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT);
+        assert_eq!(unsafe { vkCreateImage(dev, (&ici as *const vk::ImageCreateInfo).cast(), std::ptr::null(), &mut img) }, VK_SUCCESS);
+        dev_ref.images.lock().unwrap().get_mut(&img).unwrap().image_id = Some(aqueduct_gpu::ids::ResourceId(10));
+        let mut view: u64 = 0;
+        let vci = vk::ImageViewCreateInfo::default()
+            .image(vk::Image::from_raw(img))
+            .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 4,
+            });
+        assert_eq!(unsafe { vkCreateImageView(dev, (&vci as *const vk::ImageViewCreateInfo).cast(), std::ptr::null(), &mut view) }, VK_SUCCESS);
+        let qpool: u64 = 99;
+        dev_ref.query_pools.lock().unwrap().insert(
+            qpool,
+            AtriumQueryPool {
+                id: Some(aqueduct_gpu::ids::ResourceId(50)),
+                query_type: aqueduct_gpu::payloads::QueryType::Occlusion,
+                query_count: 16,
+            },
+        );
+        let mut pool: u64 = 0;
+        assert_eq!(unsafe { vkCreateCommandPool(dev, std::ptr::null(), std::ptr::null(), &mut pool) }, VK_SUCCESS);
+        let ai = vk::CommandBufferAllocateInfo::default()
+            .command_pool(vk::CommandPool::from_raw(pool))
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let mut cb: VkCommandBuffer = std::ptr::null_mut();
+        assert_eq!(unsafe { vkAllocateCommandBuffers(dev, (&ai as *const vk::CommandBufferAllocateInfo).cast(), &mut cb) }, VK_SUCCESS);
+        assert_eq!(unsafe { vkBeginCommandBuffer(cb, std::ptr::null()) }, VK_SUCCESS);
+        let att = [vk::RenderingAttachmentInfo::default()
+            .image_view(vk::ImageView::from_raw(view))
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let ri = vk::RenderingInfo::default()
+            .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: 16, height: 16 } })
+            .layer_count(1)
+            .view_mask(0b1011)
+            .color_attachments(&att);
+        unsafe {
+            vkCmdBeginRendering(cb, (&ri as *const vk::RenderingInfo).cast());
+            vkCmdBeginQuery(cb, qpool, 5, 0);
+            vkCmdEndQuery(cb, qpool, 5);
+            vkCmdEndRendering(cb);
+        }
+        assert_eq!(unsafe { vkEndCommandBuffer(cb) }, VK_SUCCESS);
+        let bytes = cmdbuf_recorded_bytes(cb);
+        let mut dec = aqueduct_gpu::frame::FrameDecoder::new(&bytes);
+        let mut begins = Vec::new();
+        let mut ends = Vec::new();
+        while let Ok(Some((op, body))) = dec.next() {
+            match op {
+                aqueduct_gpu::opcodes::FrameOp::BeginQuery => {
+                    begins.push(aqueduct_gpu::BeginQueryCmd::from_bytes(body).unwrap().query);
+                }
+                aqueduct_gpu::opcodes::FrameOp::EndQuery => {
+                    ends.push(aqueduct_gpu::EndQueryCmd::from_bytes(body).unwrap().query);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(begins, vec![5, 6, 7]);
+        assert_eq!(ends, vec![5, 6, 7]);
+        unsafe {
+            vkDestroyCommandPool(dev, pool, std::ptr::null());
+            vkDestroyImageView(dev, view, std::ptr::null());
+            vkDestroyImage(dev, img, std::ptr::null());
+            vkDestroyDevice(dev, std::ptr::null());
+        }
     }
 }

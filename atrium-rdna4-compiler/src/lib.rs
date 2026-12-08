@@ -544,6 +544,9 @@ pub struct Options {
     /// `RayQuery` / `TraceRayKHR` LDS traversal stacks to halve multi-bounce LDS usage
     /// (`ATRIUM_RDNA4_WAVE27_RT_MULTIBOUNCE_OPT`).
     pub rt_wave27_opt: bool,
+    /// When `true` alongside `rt_fast_traversal`, overflow deep BVH node pushes past the
+    /// compact LDS stack into per-lane scratch (`ATRIUM_RDNA4_WAVE31_BVH_SPILL`).
+    pub rt_wave31_bvh_spill: bool,
 }
 
 impl Default for Options {
@@ -558,6 +561,7 @@ impl Default for Options {
             rt_wave24_opt: true,
             stream_nt_opt: true,
             rt_wave27_opt: true,
+            rt_wave31_bvh_spill: true,
         }
     }
 }
@@ -648,6 +652,7 @@ pub fn compile_with_abi_fp16(
     is.rt_wave23_opt = o.rt_wave23_opt && is.rt_fast_traversal;
     is.rt_wave24_opt = o.rt_wave24_opt && is.rt_wave23_opt;
     is.rt_wave27_opt = o.rt_wave27_opt && is.rt_wave24_opt;
+    is.rt_wave31_bvh_spill = o.rt_wave31_bvh_spill && is.rt_fast_traversal;
     if o.stream_nt_opt {
         is.enable_stream_nt_buffers();
     }
