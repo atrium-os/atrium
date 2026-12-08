@@ -4,7 +4,8 @@
 use atrium_gir::*;
 use atrium_rdna4_compiler::asm::Asm;
 use atrium_rdna4_compiler::{
-    compile, compile_rt_uber_kernel, compile_with, link_rt_uber_gir, listing, Options, RtHitGroup,
+    compile, compile_rt_uber_kernel, compile_rt_uber_kernel_with_local_size, compile_with,
+    link_rt_uber_gir, link_rt_uber_gir_with_local_size, listing, Options, RtHitGroup,
     RtPipelineDesc, RtSbtConfig,
 };
 use atrium_rdna4_isa::decode;
@@ -2017,4 +2018,200 @@ fn wave24_rt_lds_occupancy_fast_bvh_dispatch_and_pipelined_ds_stores() {
     )
     .expect("all-field Wave 24 RayQuery shader must compile cleanly");
     let _ = decode_all(&bin_full.code);
+}
+
+fn region_has_barycentrics_query(r: &Region) -> bool {
+    for n in r {
+        match n {
+            Node::Inst(i) => {
+                if matches!(
+                    i.op,
+                    Op::RayQueryGet {
+                        field: RayQueryField::Barycentrics,
+                        ..
+                    }
+                ) {
+                    return true;
+                }
+            }
+            Node::If { then, els, .. } => {
+                if region_has_barycentrics_query(then) || region_has_barycentrics_query(els) {
+                    return true;
+                }
+            }
+            Node::Loop { body, .. } => {
+                if region_has_barycentrics_query(body) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn wave26_rt_uber_local_size_override_and_hit_attribute_pruning() {
+    let mut rg = Function {
+        name: "rg".into(),
+        stage: Stage::RayGeneration,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![(0, 0), (0, 1)],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        body: vec![],
+    };
+    let c0 = rg.new_value(Ty::I32);
+    let c1 = rg.new_value(Ty::I32);
+    let c_ff = rg.new_value(Ty::I32);
+    let c_f0 = rg.new_value(Ty::F32);
+    let c_fn1 = rg.new_value(Ty::F32);
+    let c_tmax = rg.new_value(Ty::F32);
+    let orig = rg.new_value(Ty::V(Scalar::F32, 3));
+    let dir = rg.new_value(Ty::V(Scalar::F32, 3));
+    let pay = rg.new_value(Ty::I32);
+    rg.body = vec![
+        Node::Inst(Inst { result: Some(c0), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(c1), op: Op::Const(1) }),
+        Node::Inst(Inst { result: Some(c_ff), op: Op::Const(0xff) }),
+        Node::Inst(Inst { result: Some(c_f0), op: Op::Const(0.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(c_fn1), op: Op::Const((-1.0f32).to_bits()) }),
+        Node::Inst(Inst { result: Some(c_tmax), op: Op::Const(100.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(orig), op: Op::Construct(vec![c_f0, c_f0, c_f0]) }),
+        Node::Inst(Inst { result: Some(dir), op: Op::Construct(vec![c_f0, c_f0, c_fn1]) }),
+        Node::Inst(Inst {
+            result: None,
+            op: Op::TraceRay {
+                accel: (0, 0),
+                ray_flags: c1,
+                cull_mask: c_ff,
+                sbt_offset: c0,
+                sbt_stride: c0,
+                miss_index: c0,
+                origin: orig,
+                t_min: c_f0,
+                direction: dir,
+                t_max: c_tmax,
+                payload: 0,
+            },
+        }),
+        Node::Inst(Inst { result: Some(pay), op: Op::Load(Space::RayPayload(0), c0) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 1 }, c0, pay) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+
+    let mut ms = Function {
+        name: "ms".into(),
+        stage: Stage::Miss,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        body: vec![],
+    };
+    let m0 = ms.new_value(Ty::I32);
+    ms.body = vec![
+        Node::Inst(Inst { result: Some(m0), op: Op::Const(0) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::RayPayload(0), m0, m0) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+
+    let mut ch_const = Function {
+        name: "ch_const".into(),
+        stage: Stage::ClosestHit,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        body: vec![],
+    };
+    let h0 = ch_const.new_value(Ty::I32);
+    let h1 = ch_const.new_value(Ty::I32);
+    ch_const.body = vec![
+        Node::Inst(Inst { result: Some(h0), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(h1), op: Op::Const(1) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::RayPayload(0), h0, h1) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+
+    let desc_const = RtPipelineDesc {
+        raygen: &rg,
+        miss: &[&ms],
+        hit_groups: &[RtHitGroup { closest_hit: Some(&ch_const), any_hit: None, intersection: None }],
+        callables: &[],
+        sbt: RtSbtConfig::default(),
+    };
+    let linked_const = link_rt_uber_gir_with_local_size(&desc_const, None, Some([8, 8, 1])).unwrap();
+    assert_eq!(linked_const.local_size, [8, 8, 1]);
+    assert!(
+        !region_has_barycentrics_query(&linked_const.body),
+        "unused HitAttribute should prune Barycentrics query"
+    );
+    assert!(
+        !linked_const.privates.contains(&32),
+        "unused HitAttribute should skip 32-byte private slot: {:?}",
+        linked_const.privates
+    );
+
+    let bin_w26 = compile_rt_uber_kernel_with_local_size(
+        &desc_const,
+        &Options {
+            rt_fast_traversal: true,
+            rt_wave23_opt: true,
+            rt_wave24_opt: true,
+            ..Options::default()
+        },
+        None,
+        Some([8, 8, 1]),
+    )
+    .expect("8x8 tiled RT uber-kernel must compile");
+    assert_eq!(bin_w26.local_size, [8, 8, 1]);
+    assert_eq!(bin_w26.lds_bytes, 4096);
+    assert!(!bin_w26.uses_barrier);
+    let _ = decode_all(&bin_w26.code);
+
+    // When ClosestHit actually reads HitAttribute, keep HitAttribute storage & Barycentrics query.
+    let mut ch_bary = ch_const.clone();
+    ch_bary.name = "ch_bary".into();
+    let ha = ch_bary.new_value(Ty::V(Scalar::F32, 2));
+    let hx = ch_bary.new_value(Ty::F32);
+    let hb = ch_bary.new_value(Ty::I32);
+    ch_bary.body = vec![
+        Node::Inst(Inst { result: Some(h0), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(ha), op: Op::Load(Space::HitAttribute(0), h0) }),
+        Node::Inst(Inst { result: Some(hx), op: Op::Extract(ha, 0) }),
+        Node::Inst(Inst { result: Some(hb), op: Op::Bitcast(hx) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::RayPayload(0), h0, hb) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+    let desc_bary = RtPipelineDesc {
+        raygen: &rg,
+        miss: &[&ms],
+        hit_groups: &[RtHitGroup { closest_hit: Some(&ch_bary), any_hit: None, intersection: None }],
+        callables: &[],
+        sbt: RtSbtConfig::default(),
+    };
+    let linked_bary = link_rt_uber_gir_with_local_size(&desc_bary, None, Some([8, 8, 1])).unwrap();
+    assert!(
+        region_has_barycentrics_query(&linked_bary.body),
+        "HitAttribute consumer must retain Barycentrics query"
+    );
+    assert!(linked_bary.privates.contains(&32));
 }

@@ -2942,7 +2942,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
         direction: ValueId,
         t_max: ValueId,
         payload_priv: u32,
-        hit_attr_priv: u32,
+        hit_attr_priv: Option<u32>,
         sbt_record_offset: Option<ValueId>,
     ) -> Result<(), Error> {
         let z = self.emit(out, Ty::I32, Op::Const(0));
@@ -2959,7 +2959,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
             direction,
             t_max,
             rq: Some(rq),
-            hit_attr_private: Some(hit_attr_priv),
+            hit_attr_private: hit_attr_priv,
             sbt_record_offset,
             ignore_flag: Some(ig),
             term_flag: Some(tm),
@@ -3003,7 +3003,13 @@ impl<'p, 'r> LinkState<'p, 'r> {
         payload_priv: u32,
     ) -> Result<(), Error> {
         let rq = self.alloc_rq();
-        let hit_attr_priv = self.alloc_private(32);
+        let uses_hit_attr = self.pipeline.hit_groups.iter().any(|g| {
+            g.closest_hit.is_some_and(|f| region_uses_hit_attr(&f.body))
+                || g.any_hit.is_some_and(|f| region_uses_hit_attr(&f.body))
+                || g.intersection
+                    .is_some_and(|f| region_uses_hit_attr(&f.body))
+        });
+        let hit_attr_priv = uses_hit_attr.then(|| self.alloc_private(32));
         self.emit_void(
             out,
             Op::RayQueryInitialize {
@@ -3035,11 +3041,13 @@ impl<'p, 'r> LinkState<'p, 'r> {
             let (cand_hit_id, cand_rec_off, cand_valid) =
                 self.compute_hit_record(&mut if_then, rq, false, sbt_offset, sbt_stride);
 
-            // Triangle candidate: write barycentrics and dispatch AnyHit for the candidate's hit group.
+            // Triangle candidate: write barycentrics (if used) and dispatch AnyHit for the candidate's hit group.
             let mut tri_then = vec![];
-            let bary = self.emit(&mut tri_then, Ty::V(Scalar::F32, 2), Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::Barycentrics, committed: Some(f_false) });
-            let z = self.emit(&mut tri_then, Ty::I32, Op::Const(0));
-            self.emit_void(&mut tri_then, Op::Store(Space::Private(hit_attr_priv), z, bary));
+            if let Some(ha_priv) = hit_attr_priv {
+                let bary = self.emit(&mut tri_then, Ty::V(Scalar::F32, 2), Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::Barycentrics, committed: Some(f_false) });
+                let z = self.emit(&mut tri_then, Ty::I32, Op::Const(0));
+                self.emit_void(&mut tri_then, Op::Store(Space::Private(ha_priv), z, bary));
+            }
             let mut tri_dispatch = vec![];
             let hg_len = self.pipeline.hit_groups.len();
             if hg_len == 1 {
@@ -3109,7 +3117,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
                     direction,
                     t_max,
                     rq: Some(rq),
-                    hit_attr_private: Some(hit_attr_priv),
+                    hit_attr_private: hit_attr_priv,
                     sbt_record_offset: cand_rec_off,
                     ignore_flag: None,
                     term_flag: None,
@@ -3191,11 +3199,15 @@ impl<'p, 'r> LinkState<'p, 'r> {
             .is_some_and(|f| (f & RAY_FLAG_SKIP_CLOSEST_HIT_SHADER) != 0);
         if !static_skip_closest_hit && !self.pipeline.hit_groups.is_empty() {
             let one = self.emit(&mut hit_els, Ty::I32, Op::Const(1));
-            let is_tri_hit = self.emit(&mut hit_els, Ty::BOOL, Op::Cmp(CmpOp::IEq, comm_type, one));
-            let mut bary_then = vec![];
-            let bary = self.emit(&mut bary_then, Ty::V(Scalar::F32, 2), Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::Barycentrics, committed: Some(c_true) });
-            self.emit_void(&mut bary_then, Op::Store(Space::Private(hit_attr_priv), zero, bary));
-            hit_els.push(Node::If { cond: is_tri_hit, then: bary_then, els: vec![], results: vec![] });
+            if let Some(ha_priv) = hit_attr_priv {
+                let is_tri_hit = self.emit(&mut hit_els, Ty::BOOL, Op::Cmp(CmpOp::IEq, comm_type, one));
+                let mut bary_then = vec![];
+                let bary = self.emit(&mut bary_then, Ty::V(Scalar::F32, 2), Op::RayQueryGet { rq, rq_index: None, field: RayQueryField::Barycentrics, committed: Some(c_true) });
+                self.emit_void(&mut bary_then, Op::Store(Space::Private(ha_priv), zero, bary));
+                hit_els.push(Node::If { cond: is_tri_hit, then: bary_then, els: vec![], results: vec![] });
+            } else {
+                let _ = one;
+            }
             let (hit_id, hit_rec_off, hit_valid) =
                 self.compute_hit_record(&mut hit_els, rq, true, sbt_offset, sbt_stride);
             let mut hit_dispatch = vec![];
@@ -3275,7 +3287,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
         direction: ValueId,
         t_max: ValueId,
         payload_priv: u32,
-        hit_attr_priv: u32,
+        hit_attr_priv: Option<u32>,
     ) -> Result<(), Error> {
         let env = RtEnv {
             ray_flags,
@@ -3286,7 +3298,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
             direction,
             t_max,
             rq: Some(rq),
-            hit_attr_private: Some(hit_attr_priv),
+            hit_attr_private: hit_attr_priv,
             sbt_record_offset,
             ignore_flag: None,
             term_flag: None,
@@ -3391,10 +3403,40 @@ impl<'p, 'r> LinkState<'p, 'r> {
     }
 }
 
+/// Return true when a region loads, stores, or atomically accesses `Space::HitAttribute`.
+fn region_uses_hit_attr(r: &Region) -> bool {
+    for n in r {
+        match n {
+            Node::Inst(i) => {
+                if matches!(
+                    i.op,
+                    Op::Load(Space::HitAttribute(_), _)
+                        | Op::Store(Space::HitAttribute(_), _, _)
+                        | Op::Atomic(_, Space::HitAttribute(_), _, _)
+                        | Op::AtomicCompareExchange(Space::HitAttribute(_), _, _, _)
+                ) {
+                    return true;
+                }
+            }
+            Node::If { then, els, .. } => {
+                if region_uses_hit_attr(then) || region_uses_hit_attr(els) {
+                    return true;
+                }
+            }
+            Node::Loop { body, .. } => {
+                if region_uses_hit_attr(body) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Link RayGen + Miss + ClosestHit (+ optional AnyHit/Intersection/Callable) GIR functions
 /// into a single `Stage::Compute` GIR function using hardware ray-query BVH8 traversal and SBT lookup.
 pub fn link_rt_uber_gir(desc: &RtPipelineDesc<'_>) -> Result<Function, Error> {
-    link_rt_uber_gir_with_bounds(desc, None)
+    link_rt_uber_gir_with_local_size(desc, None, None)
 }
 
 /// [`link_rt_uber_gir`] with an optional validated `sbt_buffer` byte size
@@ -3402,6 +3444,16 @@ pub fn link_rt_uber_gir(desc: &RtPipelineDesc<'_>) -> Result<Function, Error> {
 pub fn link_rt_uber_gir_with_bounds(
     desc: &RtPipelineDesc<'_>,
     sbt_buffer_bytes: Option<u32>,
+) -> Result<Function, Error> {
+    link_rt_uber_gir_with_local_size(desc, sbt_buffer_bytes, None)
+}
+
+/// [`link_rt_uber_gir_with_bounds`] with an optional dispatch workgroup
+/// `local_size` override (e.g. `[8, 8, 1]` instead of `[1, 1, 1]`).
+pub fn link_rt_uber_gir_with_local_size(
+    desc: &RtPipelineDesc<'_>,
+    sbt_buffer_bytes: Option<u32>,
+    local_size: Option<[u32; 3]>,
 ) -> Result<Function, Error> {
     if desc.raygen.stage != Stage::RayGeneration {
         return Err(Error::Unsupported(format!(
@@ -3437,16 +3489,13 @@ pub fn link_rt_uber_gir_with_bounds(
         }
     }
 
+    let ls = local_size.unwrap_or(desc.raygen.local_size);
     let mut out = Function {
         name: format!("{}_rt_uber", desc.raygen.name),
         stage: Stage::Compute,
         inputs: vec![],
         outputs: vec![],
-        local_size: [
-            desc.raygen.local_size[0].max(1),
-            desc.raygen.local_size[1].max(1),
-            desc.raygen.local_size[2].max(1),
-        ],
+        local_size: [ls[0].max(1), ls[1].max(1), ls[2].max(1)],
         types: vec![],
         privates: vec![],
         workgroup_bytes: desc.raygen.workgroup_bytes,
@@ -3539,7 +3588,7 @@ fn collect_rt_slots_detailed(
 /// + optional `AnyHit`/`Intersection`/`Callable`) into a single RDNA4 hardware compute [`Binary`]
 /// using `IMAGE_BVH8_INTERSECT_RAY` and SBT dispatch.
 pub fn compile_rt_uber_kernel(desc: &RtPipelineDesc<'_>, options: &Options) -> Result<Binary, Error> {
-    compile_rt_uber_kernel_with_bounds(desc, options, None)
+    compile_rt_uber_kernel_with_local_size(desc, options, None, None)
 }
 
 /// [`compile_rt_uber_kernel`] with an optional validated `sbt_buffer` byte size
@@ -3549,7 +3598,18 @@ pub fn compile_rt_uber_kernel_with_bounds(
     options: &Options,
     sbt_buffer_bytes: Option<u32>,
 ) -> Result<Binary, Error> {
-    let mut linked = link_rt_uber_gir_with_bounds(desc, sbt_buffer_bytes)?;
+    compile_rt_uber_kernel_with_local_size(desc, options, sbt_buffer_bytes, None)
+}
+
+/// [`compile_rt_uber_kernel_with_bounds`] with an optional dispatch workgroup
+/// `local_size` override (e.g. `[8, 8, 1]`).
+pub fn compile_rt_uber_kernel_with_local_size(
+    desc: &RtPipelineDesc<'_>,
+    options: &Options,
+    sbt_buffer_bytes: Option<u32>,
+    local_size: Option<[u32; 3]>,
+) -> Result<Binary, Error> {
+    let mut linked = link_rt_uber_gir_with_local_size(desc, sbt_buffer_bytes, local_size)?;
     atrium_gir::passes::optimize(&mut linked);
     compile_with(&linked, options)
 }

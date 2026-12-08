@@ -947,7 +947,8 @@ mod hw {
     use super::super::direct_wave_a::{
         build_as_from_entry, build_detile_64kb_2d_spv, build_graphics_pipeline_state_with_kill,
         build_msaa4x_resolve_compute_spv, build_ps_user_sgprs, build_retile_64kb_2d_spv,
-        build_sampler_desc_from_payload, build_vs_user_sgprs, blend_blit_z_slices, clip_clear_rect,
+        build_sampler_desc_from_payload, build_vs_user_sgprs, blend_blit_z_slices,
+        choose_rt_trace_rays_local_size, clip_clear_rect,
         compute_blit_z_sample, compute_image_footprint, convert_vertex_attributes,
         estimate_as_build_sizes,
         execute_blit_region_pixels_filtered, extract_static_depth_bias, gir_uses_kill_in_func,
@@ -957,7 +958,8 @@ mod hw {
         parse_blit_regions, parse_buf_img_copy_regions, pipeline_barrier_needs_l1_acquire,
         ps_push_sgpr_offset, refit_as_from_entry, resolve_query_results,
         resolve_subresource_ranges, resolve_view_array_slice, rt_fast_traversal_enabled,
-        rt_wave23_opt_enabled, rt_wave24_opt_enabled, stream_nt_opt_enabled, validate_copy_buffer,
+        rt_wave23_opt_enabled, rt_wave24_opt_enabled, rt_wave26_pipe_opt_enabled,
+        stream_nt_opt_enabled, validate_copy_buffer,
         validate_copy_image_regions,
         validate_dispatch_base, validate_dispatch_groups, validate_draw_vertex_bounds,
         validate_indirect_draw_params, validate_resolve_image_cmd, validate_sbt_region,
@@ -1339,7 +1341,7 @@ mod hw {
         last_built_is_tlas: bool,
     }
 
-    type RtVariantKey = (u32, Option<u32>, u32, u32, u32, u32, u32, u32);
+    type RtVariantKey = (u32, Option<u32>, u32, u32, u32, u32, u32, u32, [u32; 3]);
 
     struct CompiledRtVariant {
         _code_bo: Option<Bo<'static>>,
@@ -1349,6 +1351,7 @@ mod hw {
         local_size: [u32; 3],
         lds_bytes: u32,
         scratch_dwords: u32,
+        uses_barrier: bool,
     }
 
     struct DirectRtPipeline {
@@ -5405,6 +5408,11 @@ mod hw {
                         | FrameOp::PipelineBarrier
                         | FrameOp::WriteTimestamp
                         | FrameOp::BeginRenderPass
+                        | FrameOp::BindPipeline
+                        | FrameOp::BindDescriptors
+                        | FrameOp::BindDescriptorArray
+                        | FrameOp::PushConstants
+                        | FrameOp::TraceRays
                 ) && !deferred_ts.is_empty()
                 {
                     drain_deferred_ts_to_compute(
@@ -8386,6 +8394,13 @@ mod hw {
                             };
 
                         if cmd.width == 0 || cmd.height == 0 || cmd.depth == 0 {
+                            drain_deferred_ts_to_compute(
+                                &mut comp_blob,
+                                &mut comp_has_work,
+                                &mut comp_flushed,
+                                &mut pending_compute_queries,
+                                &mut deferred_ts,
+                            )?;
                             continue;
                         }
                         if u64::from(cmd.width)
@@ -8396,6 +8411,12 @@ mod hw {
                             return Err("TraceRays dispatch dimensions exceed maximum".into());
                         }
 
+                        let want_w26 = rt_wave26_pipe_opt_enabled();
+                        let target_ls = choose_rt_trace_rays_local_size(
+                            cmd.width,
+                            cmd.height,
+                            want_w26,
+                        );
                         let key: RtVariantKey = (
                             raygen_idx,
                             sbt_buf_size,
@@ -8405,6 +8426,7 @@ mod hw {
                             sbt_cfg.hit_stride,
                             sbt_cfg.callable_offset,
                             sbt_cfg.callable_stride,
+                            target_ls,
                         );
 
                         let (need_compile, variant_count) = {
@@ -8425,10 +8447,11 @@ mod hw {
                                 .get(&pid)
                                 .ok_or("bound RT pipeline missing")?
                                 .prepared
-                                .compile_variant_with_bounds(
+                                .compile_variant_with_local_size(
                                     raygen_idx as usize,
                                     sbt_cfg,
                                     sbt_buf_size,
+                                    target_ls,
                                 )?;
                             let (code_bo, code_va) = st.alloc_exec_code(&bin.code)?;
                             let variant = CompiledRtVariant {
@@ -8439,6 +8462,7 @@ mod hw {
                                 local_size: bin.local_size,
                                 lds_bytes: bin.lds_bytes,
                                 scratch_dwords: bin.scratch_dwords,
+                                uses_barrier: bin.uses_barrier,
                             };
                             st.rt_pipelines
                                 .get_mut(&pid)
@@ -8447,7 +8471,7 @@ mod hw {
                                 .insert(key, variant);
                         }
 
-                        let (code_va, abi, vgprs, local_size, lds_bytes, scratch_dwords) = {
+                        let (code_va, abi, vgprs, local_size, lds_bytes, scratch_dwords, uses_barrier) = {
                             let v = st
                                 .rt_pipelines
                                 .get(&pid)
@@ -8460,6 +8484,7 @@ mod hw {
                                 v.local_size,
                                 v.lds_bytes,
                                 v.scratch_dwords,
+                                v.uses_barrier,
                             )
                         };
 
@@ -8522,6 +8547,17 @@ mod hw {
                             groups,
                         )?;
                         let scratch = st.ensure_scratch(scratch_dwords)?;
+                        drain_deferred_ts_to_compute(
+                            &mut comp_blob,
+                            &mut comp_has_work,
+                            &mut comp_flushed,
+                            &mut pending_compute_queries,
+                            &mut deferred_ts,
+                        )?;
+                        let use_wgp = want_w26
+                            && wgp_mode_enabled()
+                            && !uses_barrier
+                            && (lds_bytes == 0 || (rt_wave24_opt_enabled() && lds_bytes <= 65_536));
                         emit_dispatch_at(
                             &mut comp_blob,
                             &Dispatch {
@@ -8531,7 +8567,7 @@ mod hw {
                                 threads: local_size,
                                 groups,
                                 wave32: true,
-                                wgp_mode: false,
+                                wgp_mode: use_wgp,
                                 lds_bytes,
                                 scratch,
                             },
@@ -9513,7 +9549,7 @@ mod hw {
             let (code_bo, code_va) = st.alloc_exec_code(&default_bin.code)?;
             let mut variants = HashMap::new();
             variants.insert(
-                (0, None, 0, 0, 0, 0, 0, 0),
+                (0, None, 0, 0, 0, 0, 0, 0, [1, 1, 1]),
                 CompiledRtVariant {
                     _code_bo: code_bo,
                     code_va,
@@ -9522,6 +9558,7 @@ mod hw {
                     local_size: default_bin.local_size,
                     lds_bytes: default_bin.lds_bytes,
                     scratch_dwords: default_bin.scratch_dwords,
+                    uses_barrier: default_bin.uses_barrier,
                 },
             );
             st.rt_pipelines.insert(

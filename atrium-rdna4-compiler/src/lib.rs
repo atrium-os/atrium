@@ -22,8 +22,9 @@ pub mod spill;
 pub mod vertex_fetch;
 
 pub use rt::{
-    compile_rt_uber_kernel, compile_rt_uber_kernel_with_bounds, link_rt_uber_gir,
-    link_rt_uber_gir_with_bounds, RtHitGroup, RtPipelineDesc, RtSbtConfig,
+    compile_rt_uber_kernel, compile_rt_uber_kernel_with_bounds,
+    compile_rt_uber_kernel_with_local_size, link_rt_uber_gir, link_rt_uber_gir_with_bounds,
+    link_rt_uber_gir_with_local_size, RtHitGroup, RtPipelineDesc, RtSbtConfig,
 };
 
 use atrium_gir::Function;

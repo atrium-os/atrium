@@ -36,7 +36,7 @@ use atrium_rdna4_cmd::graphics::{
     StencilFaceState, StencilOp, VaryingDesc, VaryingInterp, COLOR_PITCH, OCCLUSION_SLOT_BYTES,
 };
 use atrium_rdna4_compiler::{
-    compile_rt_uber_kernel_with_bounds, rt::RtHitGroup, rt::RtPipelineDesc, rt::RtSbtConfig,
+    compile_rt_uber_kernel_with_local_size, rt::RtHitGroup, rt::RtPipelineDesc, rt::RtSbtConfig,
     vertex_fetch, Abi, Binary, Options as CompilerOptions,
 };
 use atrium_rdna4_rt::{
@@ -97,6 +97,42 @@ pub(crate) fn stream_nt_opt_enabled() -> bool {
             !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off"))
         })
         .unwrap_or(true)
+}
+
+/// Env toggle for Wave 26 RDNA4 RT pipeline optimizations (8x8 workgroup
+/// tiling, `WGP_MODE = 1`, dead HitAttribute pruning)
+/// (`ATRIUM_RDNA4_WAVE26_RT_PIPE_OPT`, default `1`).
+pub(crate) fn rt_wave26_pipe_opt_enabled() -> bool {
+    std::env::var("ATRIUM_RDNA4_WAVE26_RT_PIPE_OPT")
+        .ok()
+        .map(|v| {
+            let s = v.trim();
+            !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off"))
+        })
+        .unwrap_or(true)
+}
+
+/// Choose a tile workgroup `local_size` for `VK_KHR_ray_tracing_pipeline`
+/// `TraceRays` dispatches when Wave 26 RT pipeline optimization is enabled.
+/// Requires exact divisibility so `NumWorkgroups * local_size == LaunchSize`
+/// with zero OOB helper invocations.
+pub(crate) fn choose_rt_trace_rays_local_size(
+    width: u32,
+    height: u32,
+    enabled: bool,
+) -> [u32; 3] {
+    if !enabled {
+        return [1, 1, 1];
+    }
+    if width >= 8 && height >= 8 && width % 8 == 0 && height % 8 == 0 {
+        [8, 8, 1]
+    } else if width >= 64 && width % 64 == 0 {
+        [64, 1, 1]
+    } else if width >= 32 && width % 32 == 0 {
+        [32, 1, 1]
+    } else {
+        [1, 1, 1]
+    }
 }
 
 /// Return true when a `PipelineBarrier` destination stage mask needs an L1
@@ -4313,10 +4349,23 @@ impl PreparedRtPipeline {
         sbt: RtSbtConfig,
         sbt_buffer_bytes: Option<u32>,
     ) -> Result<Binary, String> {
+        self.compile_variant_with_local_size(raygen_idx, sbt, sbt_buffer_bytes, [1, 1, 1])
+    }
+
+    /// Compile an uber-kernel for `raygen_idx`, `sbt`, `sbt_buffer` bounds, and
+    /// explicit compute workgroup `local_size`.
+    pub fn compile_variant_with_local_size(
+        &self,
+        raygen_idx: usize,
+        sbt: RtSbtConfig,
+        sbt_buffer_bytes: Option<u32>,
+        local_size: [u32; 3],
+    ) -> Result<Binary, String> {
         let want_fast_rt = rt_fast_traversal_enabled();
         let want_w23 = rt_wave23_opt_enabled();
         let want_w24 = rt_wave24_opt_enabled();
-        let mut var_bytes = Vec::with_capacity(47);
+        let ls = [local_size[0].max(1), local_size[1].max(1), local_size[2].max(1)];
+        let mut var_bytes = Vec::with_capacity(59);
         var_bytes.extend_from_slice(&(raygen_idx as u32).to_le_bytes());
         var_bytes.extend_from_slice(&sbt_buffer_bytes.unwrap_or(u32::MAX).to_le_bytes());
         if let Some((s, b)) = sbt.sbt_buffer {
@@ -4332,11 +4381,14 @@ impl PreparedRtPipeline {
         var_bytes.extend_from_slice(&sbt.hit_stride.to_le_bytes());
         var_bytes.extend_from_slice(&sbt.callable_offset.to_le_bytes());
         var_bytes.extend_from_slice(&sbt.callable_stride.to_le_bytes());
+        var_bytes.extend_from_slice(&ls[0].to_le_bytes());
+        var_bytes.extend_from_slice(&ls[1].to_le_bytes());
+        var_bytes.extend_from_slice(&ls[2].to_le_bytes());
         var_bytes.push(u8::from(want_fast_rt));
         var_bytes.push(u8::from(want_w23));
         var_bytes.push(u8::from(want_w24));
         let key = super::isa_cache::compute_cache_key(
-            b"rt-uber-v2",
+            b"rt-uber-v3",
             &[&self.pipeline_digest, &var_bytes],
         );
         if let Some(hit) = super::isa_cache::lookup(&key) {
@@ -4358,7 +4410,7 @@ impl PreparedRtPipeline {
             })
             .collect();
         let call_refs: Vec<&Function> = self.callables.iter().collect();
-        let bin = compile_rt_uber_kernel_with_bounds(
+        let bin = compile_rt_uber_kernel_with_local_size(
             &RtPipelineDesc {
                 raygen: rg,
                 miss: &miss_refs,
@@ -4373,6 +4425,7 @@ impl PreparedRtPipeline {
                 ..CompilerOptions::default()
             },
             sbt_buffer_bytes,
+            Some(ls),
         )
         .map_err(|e| format!("RDNA4 RT uber compiler error: {e:?}"))?;
         super::isa_cache::store(key, &bin, 0, 0, false);
@@ -5065,5 +5118,144 @@ impl SlabFreeList {
             }
         }
         self.free_ranges.insert(insert_idx, (new_start, new_end - new_start));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atrium_gir::{Inst, Scalar, Space, Ty};
+
+    #[test]
+    fn choose_rt_trace_rays_local_size_tiles_cleanly() {
+        assert_eq!(choose_rt_trace_rays_local_size(512, 512, true), [8, 8, 1]);
+        assert_eq!(choose_rt_trace_rays_local_size(64, 64, true), [8, 8, 1]);
+        assert_eq!(choose_rt_trace_rays_local_size(1920, 1080, true), [8, 8, 1]);
+        assert_eq!(choose_rt_trace_rays_local_size(128, 1, true), [64, 1, 1]);
+        assert_eq!(choose_rt_trace_rays_local_size(32, 1, true), [32, 1, 1]);
+        assert_eq!(choose_rt_trace_rays_local_size(13, 7, true), [1, 1, 1]);
+        assert_eq!(choose_rt_trace_rays_local_size(512, 512, false), [1, 1, 1]);
+    }
+
+    #[test]
+    fn prepared_rt_pipeline_compiles_1x1_and_8x8_variants() {
+        let mut rg = Function {
+            name: "rg".into(),
+            stage: Stage::RayGeneration,
+            inputs: vec![],
+            outputs: vec![],
+            local_size: [1, 1, 1],
+            types: vec![],
+            privates: vec![],
+            workgroup_bytes: 0,
+            buffers: vec![(0, 0), (0, 1)],
+            push_bytes: 0,
+            descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
+            body: vec![],
+        };
+        let c0 = rg.new_value(Ty::I32);
+        let c1 = rg.new_value(Ty::I32);
+        let c_ff = rg.new_value(Ty::I32);
+        let c_f0 = rg.new_value(Ty::F32);
+        let c_fn1 = rg.new_value(Ty::F32);
+        let c_tmax = rg.new_value(Ty::F32);
+        let orig = rg.new_value(Ty::V(Scalar::F32, 3));
+        let dir = rg.new_value(Ty::V(Scalar::F32, 3));
+        let pay = rg.new_value(Ty::I32);
+        rg.body = vec![
+            Node::Inst(Inst { result: Some(c0), op: Op::Const(0) }),
+            Node::Inst(Inst { result: Some(c1), op: Op::Const(1) }),
+            Node::Inst(Inst { result: Some(c_ff), op: Op::Const(0xff) }),
+            Node::Inst(Inst { result: Some(c_f0), op: Op::Const(0.0f32.to_bits()) }),
+            Node::Inst(Inst { result: Some(c_fn1), op: Op::Const((-1.0f32).to_bits()) }),
+            Node::Inst(Inst { result: Some(c_tmax), op: Op::Const(100.0f32.to_bits()) }),
+            Node::Inst(Inst { result: Some(orig), op: Op::Construct(vec![c_f0, c_f0, c_f0]) }),
+            Node::Inst(Inst { result: Some(dir), op: Op::Construct(vec![c_f0, c_f0, c_fn1]) }),
+            Node::Inst(Inst {
+                result: None,
+                op: Op::TraceRay {
+                    accel: (0, 0),
+                    ray_flags: c1,
+                    cull_mask: c_ff,
+                    sbt_offset: c0,
+                    sbt_stride: c0,
+                    miss_index: c0,
+                    origin: orig,
+                    t_min: c_f0,
+                    direction: dir,
+                    t_max: c_tmax,
+                    payload: 0,
+                },
+            }),
+            Node::Inst(Inst { result: Some(pay), op: Op::Load(Space::RayPayload(0), c0) }),
+            Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 1 }, c0, pay) }),
+            Node::Inst(Inst { result: None, op: Op::Return }),
+        ];
+
+        let mut ms = Function {
+            name: "ms".into(),
+            stage: Stage::Miss,
+            inputs: vec![],
+            outputs: vec![],
+            local_size: [1, 1, 1],
+            types: vec![],
+            privates: vec![],
+            workgroup_bytes: 0,
+            buffers: vec![],
+            push_bytes: 0,
+            descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
+            body: vec![],
+        };
+        let m0 = ms.new_value(Ty::I32);
+        ms.body = vec![
+            Node::Inst(Inst { result: Some(m0), op: Op::Const(0) }),
+            Node::Inst(Inst { result: None, op: Op::Store(Space::RayPayload(0), m0, m0) }),
+            Node::Inst(Inst { result: None, op: Op::Return }),
+        ];
+
+        let mut ch = Function {
+            name: "ch".into(),
+            stage: Stage::ClosestHit,
+            inputs: vec![],
+            outputs: vec![],
+            local_size: [1, 1, 1],
+            types: vec![],
+            privates: vec![],
+            workgroup_bytes: 0,
+            buffers: vec![],
+            push_bytes: 0,
+            descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
+            body: vec![],
+        };
+        let h0 = ch.new_value(Ty::I32);
+        let h1 = ch.new_value(Ty::I32);
+        ch.body = vec![
+            Node::Inst(Inst { result: Some(h0), op: Op::Const(0) }),
+            Node::Inst(Inst { result: Some(h1), op: Op::Const(1) }),
+            Node::Inst(Inst { result: None, op: Op::Store(Space::RayPayload(0), h0, h1) }),
+            Node::Inst(Inst { result: None, op: Op::Return }),
+        ];
+
+        let prep = PreparedRtPipeline {
+            raygens: vec![rg],
+            misses: vec![ms],
+            hit_groups_stages: vec![(Some(ch), None, None)],
+            callables: vec![],
+            group_handles: vec![],
+            pipeline_digest: [7u8; 32],
+        };
+        let bin_1x1 = prep
+            .compile_variant_with_local_size(0, RtSbtConfig::default(), None, [1, 1, 1])
+            .expect("1x1 variant compiles");
+        let bin_8x8 = prep
+            .compile_variant_with_local_size(0, RtSbtConfig::default(), None, [8, 8, 1])
+            .expect("8x8 variant compiles");
+        assert_eq!(bin_1x1.local_size, [1, 1, 1]);
+        assert_eq!(bin_8x8.local_size, [8, 8, 1]);
+        assert_eq!(bin_8x8.lds_bytes, 4096);
+        assert!(!bin_8x8.uses_barrier);
     }
 }
