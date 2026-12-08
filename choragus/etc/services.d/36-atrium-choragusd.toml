@@ -109,9 +109,14 @@ path  = "/atrium/sockets/audio-attribution/audio-attribution.sock"
 owner = 65017   # _choragus
 group = 65017
 mode  = "0666"
+[[sockets]]
+path  = "/atrium/sockets/audio-gamemode/audio-gamemode.sock"
+owner = 65017   # _choragus
+group = 65017
+mode  = "0666"
 
 [exec]
 path = "/usr/local/bin/atrium-choragusd"
-argv = ["atrium-choragusd", "--serve", "--limen-uid", "65022", "--device-driver-uid", "65026"]   # _limen (limen.md §2)
+argv = ["atrium-choragusd", "--serve", "--limen-uid", "65022", "--device-driver-uid", "65026", "--moderamen-uid", "65059"]   # _limen (limen.md §2), _moderamen (game-mode.md §11)
 uid  = 65017   # _choragus
 gid  = 65017

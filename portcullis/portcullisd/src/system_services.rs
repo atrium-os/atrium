@@ -1294,11 +1294,85 @@ mod tests {
         assert_eq!(lyrad.to_create_request().unwrap().exec.unwrap().listen,
                    vec!["/atrium/sockets/lyrad/lyrad.sock".to_string()]);
         let chor = ServiceManifest::load(&root.join("choragus/etc/services.d/36-atrium-choragusd.toml")).unwrap();
-        assert_eq!(chor.sockets.len(), 7);
-        assert!(chor.sockets.iter().all(|k| k.owner == 65017 && k.mode_bits() == Some(0o666)));
+        assert_eq!(chor.sockets.len(), 8);
+        assert!(chor.sockets.iter().all(|k| k.owner == 65017 && k.group == 65017 && k.mode_bits() == Some(0o666)));
+        assert!(chor.sockets.iter().any(|k| k.path == "/atrium/sockets/audio-gamemode/audio-gamemode.sock"),
+            "choragusd manifest missing audio-gamemode.sock");
+        assert!(chor.exec.as_ref().unwrap().argv.windows(2).any(|w| w == ["--moderamen-uid", "65059"]),
+            "choragusd argv missing --moderamen-uid 65059");
         // A manifest without [[sockets]] hands nothing over.
         let plain: ServiceManifest = toml::from_str("name = \"atrium-x\"\npath = \"/\"\n[exec]\npath = \"/x\"\nargv = [\"x\"]\nuid = 1\ngid = 1\n").unwrap();
         assert!(plain.to_create_request().unwrap().exec.unwrap().listen.is_empty());
+    }
+
+    #[test]
+    fn shipped_gamemode_manifests_pass_the_shipped_policy() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let policy: jaild_policy::Policy =
+            toml::from_str(&fs::read_to_string(root.join("etc/jaild.policy.toml")).unwrap()).unwrap();
+
+        let chor = ServiceManifest::load(&root.join("choragus/etc/services.d/36-atrium-choragusd.toml")).unwrap();
+        jaild::validator::validate_create(&chor.to_create_request().unwrap(), &policy).unwrap();
+
+        let mut frescod = ServiceManifest::load(&root.join("frescod/etc/services.d/40-atrium-frescod.toml")).unwrap();
+        let frescod_exec = frescod.exec.as_mut().unwrap();
+        const ACCOUNTS: &[&str] = &[
+            "root", "_limen", "_forum", "_tabula", "_share", "_praeco",
+            "_arca-ui", "_sigillum-ui", "_fenestra", "_moderamen",
+        ];
+        let frescod_env = resolve_env(&frescod_exec.env, |name| {
+            Ok(ACCOUNTS.iter().position(|n| *n == name).map(|i| i as u32))
+        }).unwrap();
+        frescod_exec.env.clear();
+        let mut frescod_req = frescod.to_create_request().unwrap();
+        frescod_req.exec.as_mut().unwrap().env = frescod_env;
+        jaild::validator::validate_create(&frescod_req, &policy).unwrap();
+        for src in ["/var/run/atrium/fresco-gamemode", "/var/run/atrium/fresco-stats"] {
+            assert!(
+                frescod_req.mounts.iter().any(|mnt| mnt.source == src
+                    && matches!(mnt.kind, jaild::protocol::MountKind::RwNullfs)),
+                "atrium-frescod must rw-mount {src}"
+            );
+        }
+        assert!(
+            frescod.sockets.iter().any(|s| s.path == "/var/run/atrium/fresco-gamemode/fresco-gamemode.sock"
+                && s.owner == 65010
+                && s.group == 65010
+                && s.mode_bits() == Some(0o666)),
+            "atrium-frescod missing fresco-gamemode.sock pre-bind"
+        );
+
+        let session_out = load_dir(&root.join("portcullis/ostiarius/etc/session.d")).unwrap();
+        assert!(session_out.errors.is_empty(), "session.d errors: {:?}", session_out.errors);
+        let wm = session_out.manifests.iter().find(|m| m.app_id.as_deref() == Some("org.atrium.forum-wm"))
+            .expect("org.atrium.forum-wm manifest");
+        let wm_req = wm.to_create_request().unwrap();
+        jaild::validator::validate_create(&wm_req, &policy).unwrap();
+        for src in ["/var/run/atrium/moderamen-wm", "/var/run/atrium/fresco-stats", "/var/db/atrium"] {
+            assert!(
+                wm_req.mounts.iter().any(|mnt| mnt.source == src
+                    && matches!(mnt.kind, jaild::protocol::MountKind::RoNullfs)),
+                "org.atrium.forum-wm must ro-mount {src}"
+            );
+        }
+        for other in session_out.manifests.iter().filter(|m| m.app_id.as_deref() != Some("org.atrium.forum-wm")) {
+            assert!(
+                !other.mounts.iter().any(|mnt| mnt.source.contains("moderamen-wm")),
+                "{:?} ({}) must never mount /var/run/atrium/moderamen-wm",
+                other.app_id,
+                other.name
+            );
+        }
+
+        let bar = session_out.manifests.iter().find(|m| m.app_id.as_deref() == Some("org.atrium.forum-bar"))
+            .expect("org.atrium.forum-bar manifest");
+        let bar_req = bar.to_create_request().unwrap();
+        jaild::validator::validate_create(&bar_req, &policy).unwrap();
+        assert!(
+            bar_req.mounts.iter().any(|mnt| mnt.source == "/var/run/atrium/moderamen-status"
+                && matches!(mnt.kind, jaild::protocol::MountKind::RoNullfs)),
+            "org.atrium.forum-bar must ro-mount /var/run/atrium/moderamen-status"
+        );
     }
 
     #[test]

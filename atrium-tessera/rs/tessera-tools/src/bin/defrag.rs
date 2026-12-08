@@ -17,7 +17,7 @@
 
 use std::process::ExitCode;
 use tessera_sys::*;
-use tessera_tools::{fd_of, make_io, open_file_ro, DiskCtx};
+use tessera_tools::{fd_of, game_mode::defer_if_background, make_io, open_file_ro, DiskCtx};
 
 const FLAG_MULTI_EXTENT: u32 = 1 << 2;
 const SECTOR: u64 = 4096;
@@ -201,21 +201,69 @@ fn run(path: &str) -> Result<i32, String> {
     Ok(0)
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DefragCli {
+    path: Option<String>,
+    background: bool,
+}
+
+fn parse_cli<I: IntoIterator<Item = String>>(args: I) -> DefragCli {
+    let mut cli = DefragCli::default();
+    for a in args.into_iter().skip(1) {
+        match a.as_str() {
+            "--background" | "--defer-game-mode" => cli.background = true,
+            s if !s.starts_with('-') && cli.path.is_none() => cli.path = Some(s.to_string()),
+            _ => {}
+        }
+    }
+    cli
+}
+
 fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args().collect();
-    let path = args.iter().skip(1).find(|a| !a.starts_with('-'));
-    let path = match path {
-        Some(p) => p.clone(),
+    let cli = parse_cli(std::env::args());
+    let path = match cli.path {
+        Some(p) => p,
         None => {
-            eprintln!("usage: tessera-defrag PATH");
+            eprintln!("usage: tessera-defrag [--background|--defer-game-mode] PATH");
             eprintln!("  offline data-zone fragmentation report (volume must be UNMOUNTED)");
             eprintln!("  report-only: recovery (de-ganging) runs online in the kmod repack");
             eprintln!("  engine — mount a fragmented volume to reconsolidate it.");
+            eprintln!("  --background, --defer-game-mode:");
+            eprintln!("           defer cleanly before touching any volume while Game Mode is active");
             return ExitCode::from(2);
         }
     };
+    if defer_if_background("tessera-defrag", cli.background) {
+        return ExitCode::SUCCESS;
+    }
     match run(&path) {
         Ok(code) => ExitCode::from(code as u8),
         Err(e) => { eprintln!("tessera-defrag: {e}"); ExitCode::from(1) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_cli;
+
+    #[test]
+    fn cli_parses_background_and_alias_without_affecting_default() {
+        let def = parse_cli(["tessera-defrag", "/dev/md0"].into_iter().map(String::from));
+        assert!(!def.background);
+        assert_eq!(def.path.as_deref(), Some("/dev/md0"));
+
+        let bg = parse_cli(
+            ["tessera-defrag", "--background", "/dev/md0"]
+                .into_iter()
+                .map(String::from),
+        );
+        assert!(bg.background);
+
+        let alias = parse_cli(
+            ["tessera-defrag", "--defer-game-mode", "/dev/md0"]
+                .into_iter()
+                .map(String::from),
+        );
+        assert!(alias.background);
     }
 }

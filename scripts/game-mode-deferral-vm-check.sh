@@ -1,13 +1,14 @@
 #!/bin/sh
-# game-mode-deferral-vm-check.sh: Wave 6 Track 4 cooperative Game Mode
-# deferral VM gate on a disposable FreeBSD 16.0-CURRENT arm64 HVF clone under
-# Vaahana (docs/spec/game-mode.md §§3.3, 8.3, 12.1).
+# game-mode-deferral-vm-check.sh: Cooperative Game Mode deferral VM gate on a
+# disposable FreeBSD 16.0-CURRENT arm64 HVF clone under Vaahana
+# (docs/spec/game-mode.md §§3.3, 8.3, 12.1).
 #
 # Runs real cross-built FreeBSD 16 binaries inside the guest:
 #   - atrium-jaild (--dry-run) + portcullisd + uid=65059 atrium-moderamend
 #   - gm-deferral-probe (opifex::moderamen + Daemon::tick + bad-status server)
 #   - atrium-mail (--check-gamemode-sync)
 #   - atrium-liveupd (stage-ab --unattended --json)
+#   - mkfs-tessera + tessera-repack + tessera-defrag + tessera-fsck (--background / --defer-game-mode)
 #
 # Usage:
 #   sh scripts/game-mode-deferral-vm-check.sh [--skip-build]
@@ -42,9 +43,10 @@ EVIDENCE_DIR="${EVIDENCE_DIR:-$ROOT/scratch/game-mode-deferral-gate}"
 CLEANUP_PY="$ROOT/scripts/disposable-vm-cleanup.py"
 TARGET="aarch64-unknown-freebsd"
 SYSROOT_DIR="${SYSROOT:-$ROOT/sysroot}"
+TESSERA_CORE_LIB="${TESSERA_CORE_LIB:-$ROOT/atrium-tessera/core/build-cross-rs}"
 
-# 16 checks: guest_session + 13 guest checks + poweroff + cleanup
-gate_begin game-mode-deferral-vm-check 16
+# 17 checks: guest_session + 14 guest checks + poweroff + cleanup
+gate_begin game-mode-deferral-vm-check 17
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
     (cd "$ROOT/portcullis" && cargo build --offline --release --target "$TARGET" \
@@ -61,6 +63,11 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
         CFLAGS_aarch64_unknown_freebsd="--target=$TARGET --sysroot=$SYSROOT_DIR" \
         cargo build --offline --release --target "$TARGET" --bin atrium-mail) \
         || gate_abort "cross-build failed for atrium-mail ($TARGET)"
+    [ -f "$TESSERA_CORE_LIB/libtessera_core.a" ] \
+        || gate_abort "TESSERA_CORE_LIB/libtessera_core.a missing: $TESSERA_CORE_LIB"
+    (cd "$ROOT/atrium-tessera/rs" && TESSERA_CORE_LIB="$TESSERA_CORE_LIB" cargo build --offline --release --target "$TARGET" \
+        -p tessera-tools --bin mkfs-tessera --bin tessera-repack --bin tessera-defrag --bin tessera-fsck) \
+        || gate_abort "cross-build failed for tessera-tools ($TARGET)"
 fi
 
 JAILD_BIN="$ROOT/portcullis/target/$TARGET/release/atrium-jaild"
@@ -69,10 +76,15 @@ PROBE_BIN="$ROOT/portcullis/target/$TARGET/release/examples/gm_deferral_probe"
 MODERAMEND_BIN="$ROOT/moderamen/target/$TARGET/release/moderamend"
 LIVEUPD_BIN="$ROOT/atrium-liveupd/target/$TARGET/release/atrium-liveupd"
 MAIL_BIN="$ROOT/mail/atrium-mail/target/$TARGET/release/atrium-mail"
+TESSERA_MKFS_BIN="$ROOT/atrium-tessera/rs/target/$TARGET/release/mkfs-tessera"
+TESSERA_REPACK_BIN="$ROOT/atrium-tessera/rs/target/$TARGET/release/tessera-repack"
+TESSERA_DEFRAG_BIN="$ROOT/atrium-tessera/rs/target/$TARGET/release/tessera-defrag"
+TESSERA_FSCK_BIN="$ROOT/atrium-tessera/rs/target/$TARGET/release/tessera-fsck"
 
 for f in \
     "$VAAHANA_BIN" "$VAAHANA_UEFI" "$BASE_RAW" "$LLVM_STRIP" "$CLEANUP_PY" \
     "$JAILD_BIN" "$PORTCULLISD_BIN" "$PROBE_BIN" "$MODERAMEND_BIN" "$LIVEUPD_BIN" "$MAIL_BIN" \
+    "$TESSERA_MKFS_BIN" "$TESSERA_REPACK_BIN" "$TESSERA_DEFRAG_BIN" "$TESSERA_FSCK_BIN" \
     "$ROOT/etc/jaild.policy.toml" "$ROOT/moderamen/etc/services.d/60-atrium-moderamend.toml"
 do
     [ -f "$f" ] || gate_abort "missing prerequisite: $f"
@@ -84,6 +96,7 @@ rm -f "$RESULTS_FILE"
 
 export ROOT VAAHANA_BIN VAAHANA_UEFI BASE_RAW VAAHANA_LOCK LLVM_STRIP EVIDENCE_DIR CLEANUP_PY
 export JAILD_BIN PORTCULLISD_BIN PROBE_BIN MODERAMEND_BIN LIVEUPD_BIN MAIL_BIN RESULTS_FILE
+export TESSERA_MKFS_BIN TESSERA_REPACK_BIN TESSERA_DEFRAG_BIN TESSERA_FSCK_BIN
 
 python3 - <<'PY'
 import fcntl
@@ -122,6 +135,10 @@ STAGE_BINS = [
     ("atrium-moderamend", os.environ["MODERAMEND_BIN"]),
     ("atrium-liveupd", os.environ["LIVEUPD_BIN"]),
     ("atrium-mail", os.environ["MAIL_BIN"]),
+    ("mkfs-tessera", os.environ["TESSERA_MKFS_BIN"]),
+    ("tessera-repack", os.environ["TESSERA_REPACK_BIN"]),
+    ("tessera-defrag", os.environ["TESSERA_DEFRAG_BIN"]),
+    ("tessera-fsck", os.environ["TESSERA_FSCK_BIN"]),
 ]
 STAGE_FILES = [
     ("jaild.policy.toml", os.path.join(ROOT, "etc/jaild.policy.toml")),
@@ -145,9 +162,13 @@ cd "$W"
 ok_step() { printf 'CHECK\t%s\t0\t%s\n' "$1" "$2" >> "$W/results.tsv"; }
 fail_step() { printf 'CHECK\t%s\t1\t%s\n' "$1" "$2" >> "$W/results.tsv"; }
 
-for b in atrium-jaild portcullisd gm-deferral-probe atrium-moderamend atrium-liveupd atrium-mail; do
+for b in atrium-jaild portcullisd gm-deferral-probe atrium-moderamend atrium-liveupd atrium-mail mkfs-tessera tessera-repack tessera-defrag tessera-fsck; do
     install -m 0755 "$W/$b" "/usr/local/bin/$b"
 done
+
+TESS_IMG="$LOGS/test-tessera.img"
+rm -f "$TESS_IMG"
+/usr/local/bin/mkfs-tessera --create -s 16 "$TESS_IMG" >"$LOGS/mkfs-tessera.log" 2>&1 || true
 install -m 0644 "$W/jaild.policy.toml" /etc/atrium/jaild.policy.toml
 install -m 0644 "$W/60-atrium-moderamend.toml" /etc/atrium/services.d/60-atrium-moderamend.toml
 
@@ -280,14 +301,34 @@ check_liveupd_proceeds() {
     return 0
 }
 
-# 3. Inactive baseline across all 3 consumers
+check_tessera_proceeds() {
+    tag="$1"
+    sock="$2"
+    r_out="$(MODERAMEN_STATUS_SOCK="$sock" /usr/local/bin/tessera-repack --background "$TESS_IMG" 2>&1)"
+    r_rc=$?
+    d_out="$(MODERAMEN_STATUS_SOCK="$sock" /usr/local/bin/tessera-defrag --defer-game-mode "$TESS_IMG" 2>&1)"
+    d_rc=$?
+    f_out="$(MODERAMEN_STATUS_SOCK="$sock" /usr/local/bin/tessera-fsck --background "$TESS_IMG" 2>&1)"
+    f_rc=$?
+    printf 'repack_rc=%s\n%s\ndefrag_rc=%s\n%s\nfsck_rc=%s\n%s\n' \
+        "$r_rc" "$r_out" "$d_rc" "$d_out" "$f_rc" "$f_out" > "$LOGS/tessera-$tag.log"
+    [ "$r_rc" -eq 0 ] && [ "$d_rc" -eq 0 ] && [ "$f_rc" -eq 0 ] || return 1
+    if printf '%s\n%s\n%s\n' "$r_out" "$d_out" "$f_out" | grep -q 'deferred while Game Mode is active'; then
+        return 1
+    fi
+    printf '%s\n' "$d_out" | grep -q 'tessera-defrag:' || return 1
+    return 0
+}
+
+# 3. Inactive baseline across all 6 consumers
 rm -f "$LIVEUPD_STATE"
 if check_opifex_inactive inactive "$ST_SOCK" \
    && check_mail_allows_all inactive "$ST_SOCK" \
-   && check_liveupd_proceeds inactive "$ST_SOCK"; then
-    ok_step inactive_baseline_proceed "all 3 consumers proceed normally when Game Mode is inactive"
+   && check_liveupd_proceeds inactive "$ST_SOCK" \
+   && check_tessera_proceeds inactive "$ST_SOCK"; then
+    ok_step inactive_baseline_proceed "all 6 consumers (opifex, mail, liveupd, tessera repack/defrag/fsck) proceed normally when inactive"
 else
-    fail_step inactive_baseline_proceed "inactive baseline failed (see logs/opifex-inactive.log, mail-inactive.log, liveupd-inactive.log)"
+    fail_step inactive_baseline_proceed "inactive baseline failed (see logs/opifex-inactive.log, mail-inactive.log, liveupd-inactive.log, tessera-inactive.log)"
 fi
 
 # 4. Acquire FocusLease #1 via real moderamend-wm.sock (uid 50001 -> focused_uid 50010)
@@ -371,19 +412,55 @@ else
     fail_step liveupd_24h_cap_enforced "liveupd 24h/interactive failed: cap=[$LU_CAP] int=[$LU_INTERACTIVE]"
 fi
 
-# 9. Clean revoke fails open across all 3 consumers
+# 9. Active Game Mode: tessera repack/defrag/fsck defer --background without touching image; interactive never defers
+TESS_SHA_BEFORE="$(sha256 -q "$TESS_IMG" 2>/dev/null || echo ERR1)"
+TR_BG="$(MODERAMEN_STATUS_SOCK="$ST_SOCK" /usr/local/bin/tessera-repack -y --background "$TESS_IMG" 2>&1)"
+TR_BG_RC=$?
+TD_BG="$(MODERAMEN_STATUS_SOCK="$ST_SOCK" /usr/local/bin/tessera-defrag --defer-game-mode "$TESS_IMG" 2>&1)"
+TD_BG_RC=$?
+TF_BG="$(MODERAMEN_STATUS_SOCK="$ST_SOCK" /usr/local/bin/tessera-fsck --background "$TESS_IMG" 2>&1)"
+TF_BG_RC=$?
+TESS_SHA_AFTER="$(sha256 -q "$TESS_IMG" 2>/dev/null || echo ERR2)"
+
+TR_INT="$(MODERAMEN_STATUS_SOCK="$ST_SOCK" /usr/local/bin/tessera-repack "$TESS_IMG" 2>&1)"
+TR_INT_RC=$?
+TD_INT="$(MODERAMEN_STATUS_SOCK="$ST_SOCK" /usr/local/bin/tessera-defrag "$TESS_IMG" 2>&1)"
+TD_INT_RC=$?
+TF_INT="$(MODERAMEN_STATUS_SOCK="$ST_SOCK" /usr/local/bin/tessera-fsck "$TESS_IMG" 2>&1)"
+TF_INT_RC=$?
+printf 'sha=%s->%s\ntr_bg(%s)=%s\ntd_bg(%s)=%s\ntf_bg(%s)=%s\ntr_int(%s)=%s\ntd_int(%s)=%s\ntf_int(%s)=%s\n' \
+    "$TESS_SHA_BEFORE" "$TESS_SHA_AFTER" \
+    "$TR_BG_RC" "$TR_BG" "$TD_BG_RC" "$TD_BG" "$TF_BG_RC" "$TF_BG" \
+    "$TR_INT_RC" "$TR_INT" "$TD_INT_RC" "$TD_INT" "$TF_INT_RC" "$TF_INT" \
+    > "$LOGS/tessera-active.log"
+
+if [ "$TR_BG_RC" -eq 0 ] && [ "$TD_BG_RC" -eq 0 ] && [ "$TF_BG_RC" -eq 0 ] \
+   && [ "$TESS_SHA_BEFORE" = "$TESS_SHA_AFTER" ] && [ "$TESS_SHA_BEFORE" != "ERR1" ] \
+   && printf '%s\n' "$TR_BG" | grep -q 'tessera-repack: deferred while Game Mode is active' \
+   && printf '%s\n' "$TD_BG" | grep -q 'tessera-defrag: deferred while Game Mode is active' \
+   && printf '%s\n' "$TF_BG" | grep -q 'tessera-fsck: deferred while Game Mode is active' \
+   && [ "$TR_INT_RC" -eq 0 ] && [ "$TD_INT_RC" -eq 0 ] && [ "$TF_INT_RC" -eq 0 ] \
+   && ! printf '%s\n%s\n%s\n' "$TR_INT" "$TD_INT" "$TF_INT" | grep -q 'deferred while Game Mode is active' \
+   && printf '%s\n' "$TD_INT" | grep -q 'tessera-defrag:'; then
+    ok_step tessera_active_defers_background_never_interactive "tessera repack/defrag/fsck deferred --background without touching image while interactive ran cleanly"
+else
+    fail_step tessera_active_defers_background_never_interactive "tessera active/interactive check failed (see logs/tessera-active.log)"
+fi
+
+# 10. Clean revoke fails open across all 6 consumers
 kill -TERM "$LEASE_PID" 2>/dev/null || true
 wait "$LEASE_PID" 2>/dev/null || true
 sleep 0.4
 if check_opifex_inactive revoke "$ST_SOCK" \
    && check_mail_allows_all revoke "$ST_SOCK" \
-   && check_liveupd_proceeds revoke "$ST_SOCK"; then
-    ok_step revoke_fails_open "all 3 consumers resumed immediately on lease revoke"
+   && check_liveupd_proceeds revoke "$ST_SOCK" \
+   && check_tessera_proceeds revoke "$ST_SOCK"; then
+    ok_step revoke_fails_open "all 6 consumers resumed immediately on lease revoke"
 else
     fail_step revoke_fails_open "consumers stayed deferred after revoke"
 fi
 
-# 10. Acquire Lease #2 then SIGKILL moderamend (uid=65059) -> fail-open across all 3
+# 11. Acquire Lease #2 then SIGKILL moderamend (uid=65059) -> fail-open across all 6
 if acquire_lease 2; then
     OP_BEFORE="$(/usr/local/bin/gm-deferral-probe --check-opifex "$ST_SOCK" "$W/opifex-l2" 2>/dev/null || true)"
     stop_moderamend_sigkill
@@ -392,8 +469,9 @@ if acquire_lease 2; then
     if printf '%s\n' "$OP_BEFORE" | grep -q 'active=true' \
        && check_opifex_inactive sigkill "$ST_SOCK" \
        && check_mail_allows_all sigkill "$ST_SOCK" \
-       && check_liveupd_proceeds sigkill "$ST_SOCK"; then
-        ok_step sigkill_moderamend_fails_open "all 3 consumers failed open immediately after moderamend SIGKILL"
+       && check_liveupd_proceeds sigkill "$ST_SOCK" \
+       && check_tessera_proceeds sigkill "$ST_SOCK"; then
+        ok_step sigkill_moderamend_fails_open "all 6 consumers failed open immediately after moderamend SIGKILL"
     else
         fail_step sigkill_moderamend_fails_open "fail-open after SIGKILL failed (before=[$OP_BEFORE])"
     fi
@@ -401,7 +479,7 @@ else
     fail_step sigkill_moderamend_fails_open "Lease #2 acquire failed"
 fi
 
-# 11 & 12. Adversarial >16 KiB oversized frame & malformed JSON fail open across all 3
+# 12 & 13. Adversarial >16 KiB oversized frame & malformed JSON fail open across all 6
 OV_SOCK="$LOGS/oversize.sock"
 BAD_SOCK="$LOGS/malformed.sock"
 BAD_READY="$LOGS/bad-srv.ready"
@@ -417,8 +495,9 @@ done
 if [ -f "$BAD_READY" ] \
    && check_opifex_inactive oversize "$OV_SOCK" \
    && check_mail_allows_all oversize "$OV_SOCK" \
-   && check_liveupd_proceeds oversize "$OV_SOCK"; then
-    ok_step adversarial_oversize_fails_open "oversized (>16 KiB) status frame failed open across opifex, mail, and liveupd"
+   && check_liveupd_proceeds oversize "$OV_SOCK" \
+   && check_tessera_proceeds oversize "$OV_SOCK"; then
+    ok_step adversarial_oversize_fails_open "oversized (>16 KiB) status frame failed open across opifex, mail, liveupd, and tessera tools"
 else
     fail_step adversarial_oversize_fails_open "oversized frame test failed"
 fi
@@ -426,23 +505,24 @@ fi
 if [ -f "$BAD_READY" ] \
    && check_opifex_inactive malformed "$BAD_SOCK" \
    && check_mail_allows_all malformed "$BAD_SOCK" \
-   && check_liveupd_proceeds malformed "$BAD_SOCK"; then
-    ok_step adversarial_malformed_fails_open "malformed status JSON failed open across opifex, mail, and liveupd"
+   && check_liveupd_proceeds malformed "$BAD_SOCK" \
+   && check_tessera_proceeds malformed "$BAD_SOCK"; then
+    ok_step adversarial_malformed_fails_open "malformed status JSON failed open across opifex, mail, liveupd, and tessera tools"
 else
     fail_step adversarial_malformed_fails_open "malformed JSON test failed"
 fi
 
-# 13. Zero daemon/probe panics
+# 14. Zero daemon/probe panics
 if ! grep -qi 'panic' "$LOGS"/*.log "$LOGS"/*.err 2>/dev/null; then
-    ok_step zero_daemon_panics "no panics across jaild, portcullisd, moderamend, opifex, mail, liveupd, and probe"
+    ok_step zero_daemon_panics "no panics across jaild, portcullisd, moderamend, opifex, mail, liveupd, tessera-tools, and probe"
 else
     fail_step zero_daemon_panics "panic detected in logs"
 fi
 
-# 14. Guest teardown
+# 15. Guest teardown
 kill "$BAD_PID" "$PORT_PID" "$JAILD_PID" 2>/dev/null || true
 wait "$BAD_PID" "$PORT_PID" "$JAILD_PID" 2>/dev/null || true
-rm -f "$WM_SOCK" "$ST_SOCK" "$PORT_SOCK" "$JAILD_SOCK" "$LIVEUPD_STATE"
+rm -f "$WM_SOCK" "$ST_SOCK" "$PORT_SOCK" "$JAILD_SOCK" "$LIVEUPD_STATE" "$TESS_IMG"
 ok_step guest_teardown_clean "all test daemons and sockets cleaned up"
 '''
 

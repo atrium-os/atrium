@@ -46,7 +46,9 @@ use std::os::unix::io::FromRawFd;
 use std::process::ExitCode;
 
 use tessera_sys::*;
-use tessera_tools::{fd_of, make_io, open_file_ro, open_file_rw, DiskCtx, SECTOR_SIZE};
+use tessera_tools::{
+    fd_of, game_mode::defer_if_background, make_io, open_file_ro, open_file_rw, DiskCtx, SECTOR_SIZE,
+};
 
 type Hash = [u8; 32];
 
@@ -2710,99 +2712,164 @@ fn publish_dir(io: &tessera_block_io_t, f: &std::fs::File, entries: &[(String, u
     }
 }
 
-fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args().collect();
-    let mut path = None;
-    let mut verbose = false;
-    let mut repair = false;
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FsckCli {
+    path: Option<String>,
+    verbose: bool,
+    repair: bool,
+    background: bool,
+    key_file: Option<String>,
+    key_fd_arg: Option<String>,
+}
+
+fn parse_cli<I: IntoIterator<Item = String>>(args: I) -> Result<FsckCli, &'static str> {
+    let mut cli = FsckCli::default();
     let mut key_next = false;
     let mut key_fd_next = false;
-    for a in &args[1..] {
+    for a in args.into_iter().skip(1) {
+        if key_next {
+            key_next = false;
+            cli.key_file = Some(a);
+            continue;
+        }
+        if key_fd_next {
+            key_fd_next = false;
+            cli.key_fd_arg = Some(a);
+            continue;
+        }
         match a.as_str() {
-            "-v" | "--verbose" => verbose = true,
+            "-v" | "--verbose" => cli.verbose = true,
             // --repair / -y: apply safe repairs in place, then re-verify.
             // Opens the device O_SYNC read-write. -n forces detect-only.
-            "-y" | "--repair" => repair = true,
-            "-n" | "--dry-run" => repair = false,
+            "-y" | "--repair" => cli.repair = true,
+            "-n" | "--dry-run" => cli.repair = false,
+            "--background" | "--defer-game-mode" => cli.background = true,
             "--key-file" => key_next = true,
             "--key-fd" => key_fd_next = true,
-            s if key_next => {
-                key_next = false;
-                match std::fs::read(s) {
-                    Ok(mut b) if b.len() == 32 => {
-                        let mut k = [0u8; 32];
-                        k.copy_from_slice(&b);
-                        for byte in b.iter_mut() {
-                            unsafe { std::ptr::write_volatile(byte, 0); }
-                        }
-                        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-                        let _ = VOLUME_KEY.set(k);
-                    }
-                    Ok(_) => { eprintln!("tessera-fsck: {s}: must be exactly 32 bytes");
-                               return ExitCode::from(2); }
-                    Err(e) => { eprintln!("tessera-fsck: {s}: {e}");
-                                return ExitCode::from(2); }
-                }
-            }
-            s if key_fd_next => {
-                key_fd_next = false;
-                let fd: i32 = match s.parse() {
-                    Ok(v) if v >= 0 => v,
-                    _ => {
-                        eprintln!("tessera-fsck: --key-fd requires a non-negative integer fd");
-                        return ExitCode::from(2);
-                    }
-                };
-                // SAFETY: caller explicitly passed an open file descriptor via --key-fd.
-                let mut kf = unsafe { std::fs::File::from_raw_fd(fd) };
-                let mut buf = Vec::with_capacity(33);
-                if let Err(e) = kf.by_ref().take(33).read_to_end(&mut buf) {
-                    eprintln!("tessera-fsck: reading --key-fd {fd}: {e}");
-                    return ExitCode::from(2);
-                }
-                if buf.len() != 32 {
-                    for byte in buf.iter_mut() {
-                        unsafe { std::ptr::write_volatile(byte, 0); }
-                    }
-                    eprintln!("tessera-fsck: --key-fd {fd}: must provide exactly 32 bytes (got {})", buf.len());
-                    return ExitCode::from(2);
-                }
-                let mut k = [0u8; 32];
-                k.copy_from_slice(&buf);
-                for byte in buf.iter_mut() {
-                    unsafe { std::ptr::write_volatile(byte, 0); }
-                }
-                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-                let _ = VOLUME_KEY.set(k);
-            }
-            s if !s.starts_with('-') => path = Some(s.to_string()),
+            s if !s.starts_with('-') => cli.path = Some(s.to_string()),
             _ => {}
         }
     }
     if key_next || key_fd_next {
-        eprintln!("tessera-fsck: missing argument for --key-file / --key-fd");
-        return ExitCode::from(2);
+        return Err("tessera-fsck: missing argument for --key-file / --key-fd");
     }
-    let path = match path {
+    Ok(cli)
+}
+
+fn main() -> ExitCode {
+    let cli = match parse_cli(std::env::args()) {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(2);
+        }
+    };
+    let path = match cli.path {
         Some(p) => p,
         None => {
-            eprintln!("usage: tessera-fsck [-v] [-y|--repair | -n] [--key-file K | --key-fd FD] PATH");
+            eprintln!("usage: tessera-fsck [-v] [-y|--repair | -n] [--background|--defer-game-mode] [--key-file K | --key-fd FD] PATH");
             eprintln!("  --key-file K: check a sealed volume with its 32-byte key \
                        (developer builds; no repair)");
             eprintln!("  --key-fd FD:  read 32-byte key from open file descriptor");
+            eprintln!("  --background, --defer-game-mode:");
+            eprintln!("                defer cleanly before touching any volume while Game Mode is active");
             eprintln!("  default: read-only check (exit 1 if problems found)");
             eprintln!("  -y, --repair: apply repairs in place, then re-verify");
             return ExitCode::from(2);
         }
     };
-    let result = if repair {
-        run_to_fixpoint(&path, verbose)
+    if defer_if_background("tessera-fsck", cli.background) {
+        return ExitCode::SUCCESS;
+    }
+    if let Some(ref s) = cli.key_file {
+        match std::fs::read(s) {
+            Ok(mut b) if b.len() == 32 => {
+                let mut k = [0u8; 32];
+                k.copy_from_slice(&b);
+                for byte in b.iter_mut() {
+                    unsafe { std::ptr::write_volatile(byte, 0); }
+                }
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+                let _ = VOLUME_KEY.set(k);
+            }
+            Ok(_) => {
+                eprintln!("tessera-fsck: {s}: must be exactly 32 bytes");
+                return ExitCode::from(2);
+            }
+            Err(e) => {
+                eprintln!("tessera-fsck: {s}: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    if let Some(ref s) = cli.key_fd_arg {
+        let fd: i32 = match s.parse() {
+            Ok(v) if v >= 0 => v,
+            _ => {
+                eprintln!("tessera-fsck: --key-fd requires a non-negative integer fd");
+                return ExitCode::from(2);
+            }
+        };
+        // SAFETY: caller explicitly passed an open file descriptor via --key-fd.
+        let mut kf = unsafe { std::fs::File::from_raw_fd(fd) };
+        let mut buf = Vec::with_capacity(33);
+        if let Err(e) = kf.by_ref().take(33).read_to_end(&mut buf) {
+            eprintln!("tessera-fsck: reading --key-fd {fd}: {e}");
+            return ExitCode::from(2);
+        }
+        if buf.len() != 32 {
+            for byte in buf.iter_mut() {
+                unsafe { std::ptr::write_volatile(byte, 0); }
+            }
+            eprintln!("tessera-fsck: --key-fd {fd}: must provide exactly 32 bytes (got {})", buf.len());
+            return ExitCode::from(2);
+        }
+        let mut k = [0u8; 32];
+        k.copy_from_slice(&buf);
+        for byte in buf.iter_mut() {
+            unsafe { std::ptr::write_volatile(byte, 0); }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        let _ = VOLUME_KEY.set(k);
+    }
+    let result = if cli.repair {
+        run_to_fixpoint(&path, cli.verbose)
     } else {
-        run(&path, verbose, false, u32::MAX).map(|(exit, _, _)| exit)
+        run(&path, cli.verbose, false, u32::MAX).map(|(exit, _, _)| exit)
     };
     match result {
         Ok(0) => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,
         Err(e) => { eprintln!("tessera-fsck: {e}"); ExitCode::from(2) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_cli;
+
+    #[test]
+    fn cli_parses_background_and_alias_without_affecting_default() {
+        let def = parse_cli(["tessera-fsck", "/dev/md0"].into_iter().map(String::from)).unwrap();
+        assert!(!def.background);
+        assert_eq!(def.path.as_deref(), Some("/dev/md0"));
+
+        let bg = parse_cli(
+            ["tessera-fsck", "--background", "-n", "/dev/md0"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert!(bg.background);
+        assert!(!bg.repair);
+
+        let alias = parse_cli(
+            ["tessera-fsck", "--defer-game-mode", "-y", "/dev/md0"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert!(alias.background);
+        assert!(alias.repair);
     }
 }

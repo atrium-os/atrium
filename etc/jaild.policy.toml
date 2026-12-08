@@ -101,7 +101,8 @@ ro_paths = [
     "/etc/pwd.db",                   # Arca SSH agent: public account names for socket peers
     "/atrium/sockets/ostiarius",     # moderamend reads seat ACTIVE_SESSION state
     "/var/run/atrium/moderamen-wm",  # forum-wm exclusively connects to moderamend-wm.sock
-    "/var/run/atrium/moderamen-status", # memoryd / opifexd read-only Game Mode status subscriber
+    "/var/run/atrium/moderamen-status", # memoryd / opifexd / forum-bar read-only Game Mode status subscriber
+    "/var/run/atrium/fresco-stats",     # forum-wm / atrium-stutter read-only frame stutter telemetry
 ]
 rw_paths = [
     # Aqueduct service-socket directory (all jails that talk to
@@ -154,6 +155,7 @@ rw_paths = [
     "/atrium/sockets/audio-gamemode", # choragusd / moderamend audio lease socket
     "/atrium/sockets/notify",         # praecod / moderamend DND deferral socket
     "/var/run/atrium/fresco-gamemode", # frescod / moderamend keep-screen-on & activity socket
+    "/var/run/atrium/fresco-stats",    # frescod atomic stutter.json export directory
     "/var/run/atrium/memfed",         # memfed / moderamend tier-weight lease socket
     "/var/run/atrium/moderamen-wm",   # moderamend binds moderamend-wm.sock
     "/var/run/atrium/moderamen-status", # moderamend binds moderamend-status.sock

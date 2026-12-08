@@ -43,6 +43,10 @@ kind   = "ro_nullfs"
 source = "/atrium/sockets"
 dest   = "atrium/sockets"
 kind   = "ro_nullfs"
+[[mounts]]
+source = "/var/run/atrium/moderamen-status"
+dest   = "var/run/atrium/moderamen-status"
+kind   = "ro_nullfs"
 
 [exec]
 path = "/usr/local/share/atrium/apps/org.atrium.forum-bar/bin/forum-bar"

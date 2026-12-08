@@ -18,10 +18,11 @@ trap cleanup EXIT INT TERM
 # Expected checks:
 #   1  minimum VM script count guard (>= 10 scripts)
 #   N  sh -n per discovered scripts/game-mode-*-vm-check.sh (>= 10)
-#   18 host cargo test --offline runs
+#   20 host cargo test --offline runs (including jaild-policy, portcullisd --lib, tessera-tools)
 #   2  standalone rustc --edition 2021 --test runs (frescod game_mode + frame_stats)
-#   1  licence-audit.py --offline across all 19 Game Mode crate lockfiles
+#   1  licence-audit.py --offline across all 20 Game Mode crate lockfiles
 #   1  static AGENTS.md SAFETY: / wire unwrap audit across Game Mode Rust files
+#   1  static manifest & exclusive moderamen-wm mount audit across all 7 Game Mode manifests
 VM_SCRIPTS=""
 VM_COUNT=0
 for s in "$ROOT"/scripts/game-mode-*-vm-check.sh; do
@@ -36,7 +37,7 @@ if [ "$EXPECTED_VM_CHECKS" -lt "$MIN_VM_SCRIPTS" ]; then
     EXPECTED_VM_CHECKS="$MIN_VM_SCRIPTS"
 fi
 
-gate_begin game-mode-host-suite $((1 + EXPECTED_VM_CHECKS + 18 + 2 + 1 + 1))
+gate_begin game-mode-host-suite $((1 + EXPECTED_VM_CHECKS + 20 + 2 + 1 + 1 + 1))
 
 printf '==> Checking VM gate script syntax (%d discovered, min %d)\n' "$VM_COUNT" "$MIN_VM_SCRIPTS"
 if [ "$VM_COUNT" -ge "$MIN_VM_SCRIPTS" ]; then
@@ -131,9 +132,11 @@ run_cargo_test "forum-wm" "forum-wm"
 run_cargo_test "forum-bar" "forum-bar"
 run_cargo_test "forum-shelf" "forum-shelf"
 run_cargo_test "curia" "curia"
-run_cargo_test "portcullis(-p jaild -p opifex -p portcullis-toml)" "portcullis" -p jaild -p opifex -p portcullis-toml
+run_cargo_test "portcullis(-p jaild -p jaild-policy -p opifex -p portcullis-toml)" "portcullis" -p jaild -p jaild-policy -p opifex -p portcullis-toml
+run_cargo_test "portcullis(-p portcullisd --lib)" "portcullis" -p portcullisd --lib
 run_cargo_test "mail/atrium-mail" "mail/atrium-mail"
 run_cargo_test "atrium-liveupd" "atrium-liveupd"
+run_cargo_test "atrium-tessera/rs(-p tessera-tools)" "atrium-tessera/rs" -p tessera-tools
 run_cargo_test "peregrinus/peregrinus-bridge" "peregrinus/peregrinus-bridge"
 run_cargo_test "fresco-protocol" "fresco-protocol"
 run_cargo_test "fresco-client" "fresco-client"
@@ -147,7 +150,7 @@ LICENCE_LOG="$TMP_WORK/licence-audit.log"
 if python3 "$ROOT/scripts/licence-audit.py" --offline \
     moderamen atrium-inspect atrium-gpu-amd/rs-host-tests atrium-gpu-rs \
     memfed memoryd praeco choragus forum-wm forum-bar forum-shelf \
-    curia portcullis mail/atrium-mail atrium-liveupd \
+    curia portcullis mail/atrium-mail atrium-liveupd atrium-tessera/rs \
     peregrinus/peregrinus-bridge fresco-protocol fresco-client frescod >"$LICENCE_LOG" 2>&1; then
     LICENCE_LINE="$(cat "$LICENCE_LOG" | tr '\n' ' ' | sed 's/ *$//')"
     ok "licence-audit ($LICENCE_LINE)"
@@ -180,6 +183,7 @@ targets = [
     "atrium-gpu-rs/src/bin/game_mode_contention.rs",
     "praeco/src",
     "choragus/src/gamemode.rs",
+    "atrium-tessera/rs/tessera-tools/src/game_mode.rs",
     "peregrinus/peregrinus-bridge/src",
 ]
 
@@ -251,6 +255,155 @@ then
 else
     bad "static SAFETY/wire-unwrap audit"
     cat "$AUDIT_LOG" >&2
+fi
+
+printf '==> Running static manifest & moderamen-wm exclusivity audit\n'
+MANIFEST_LOG="$TMP_WORK/manifest-audit.log"
+if python3 - "$ROOT" >"$MANIFEST_LOG" 2>&1 <<'PY'
+import os
+import pathlib
+import sys
+import tomllib
+
+root = pathlib.Path(sys.argv[1])
+errors = []
+
+def load_toml(rel):
+    p = root / rel
+    if not p.is_file():
+        errors.append(f"missing manifest: {rel}")
+        return {}
+    return tomllib.loads(p.read_text(encoding="utf-8"))
+
+def has_mount(data, source, kind):
+    return any(m.get("source") == source and m.get("kind") == kind for m in data.get("mounts", []))
+
+def has_socket(data, path, owner, group, mode):
+    return any(
+        s.get("path") == path
+        and s.get("owner") == owner
+        and s.get("group") == group
+        and s.get("mode") == mode
+        for s in data.get("sockets", [])
+    )
+
+# 1. moderamend
+m_mod = load_toml("moderamen/etc/services.d/60-atrium-moderamend.toml")
+if m_mod.get("devfs_ruleset") != 34:
+    errors.append("60-atrium-moderamend.toml: devfs_ruleset != 34")
+if m_mod.get("exec", {}).get("uid") != 65059 or m_mod.get("exec", {}).get("gid") != 65059:
+    errors.append("60-atrium-moderamend.toml: exec uid/gid != 65059")
+for src, kind in [
+    ("/var/run/atrium/moderamen-wm", "rw_nullfs"),
+    ("/var/run/atrium/moderamen-status", "rw_nullfs"),
+    ("/atrium/sockets/audio-gamemode", "rw_nullfs"),
+    ("/var/run/atrium/fresco-gamemode", "rw_nullfs"),
+    ("/var/run/atrium/memfed", "rw_nullfs"),
+    ("/var/db/atrium", "ro_nullfs"),
+    ("/var/run/atrium/app-registry", "ro_nullfs"),
+]:
+    if not has_mount(m_mod, src, kind):
+        errors.append(f"60-atrium-moderamend.toml: missing {kind} mount {src}")
+for spath in [
+    "/var/run/atrium/moderamen-wm/moderamend-wm.sock",
+    "/var/run/atrium/moderamen-status/moderamend-status.sock",
+]:
+    if not has_socket(m_mod, spath, 65059, 65059, "0666"):
+        errors.append(f"60-atrium-moderamend.toml: missing socket {spath}")
+
+# 2. choragusd
+m_chor = load_toml("choragus/etc/services.d/36-atrium-choragusd.toml")
+if not has_socket(m_chor, "/atrium/sockets/audio-gamemode/audio-gamemode.sock", 65017, 65017, "0666"):
+    errors.append("36-atrium-choragusd.toml: missing audio-gamemode.sock pre-bind")
+argv = m_chor.get("exec", {}).get("argv", [])
+if not any(i + 1 < len(argv) and argv[i] == "--moderamen-uid" and argv[i + 1] == "65059" for i in range(len(argv))):
+    errors.append("36-atrium-choragusd.toml: missing --moderamen-uid 65059 in argv")
+
+# 3. frescod
+m_fresco = load_toml("frescod/etc/services.d/40-atrium-frescod.toml")
+for src in ["/var/run/atrium/fresco-gamemode", "/var/run/atrium/fresco-stats"]:
+    if not has_mount(m_fresco, src, "rw_nullfs"):
+        errors.append(f"40-atrium-frescod.toml: missing rw_nullfs mount {src}")
+if not has_socket(m_fresco, "/var/run/atrium/fresco-gamemode/fresco-gamemode.sock", 65010, 65010, "0666"):
+    errors.append("40-atrium-frescod.toml: missing fresco-gamemode.sock pre-bind")
+
+# 4. memoryd
+m_memd = load_toml("memoryd/etc/services.d/50-atrium-memoryd.toml")
+if not has_mount(m_memd, "/var/run/atrium/moderamen-status", "ro_nullfs"):
+    errors.append("50-atrium-memoryd.toml: missing ro_nullfs mount /var/run/atrium/moderamen-status")
+
+# 5. memfed
+m_memf = load_toml("memfed/etc/services.d/51-atrium-memfed.toml")
+if not has_mount(m_memf, "/var/run/atrium/memfed", "rw_nullfs"):
+    errors.append("51-atrium-memfed.toml: missing rw_nullfs mount /var/run/atrium/memfed")
+
+# 6. forum-wm
+m_wm = load_toml("portcullis/ostiarius/etc/session.d/org.atrium.forum-wm.toml")
+for src in ["/var/run/atrium/moderamen-wm", "/var/run/atrium/fresco-stats", "/var/db/atrium"]:
+    if not has_mount(m_wm, src, "ro_nullfs"):
+        errors.append(f"org.atrium.forum-wm.toml: missing ro_nullfs mount {src}")
+
+# 7. forum-bar
+m_bar = load_toml("portcullis/ostiarius/etc/session.d/org.atrium.forum-bar.toml")
+if not has_mount(m_bar, "/var/run/atrium/moderamen-status", "ro_nullfs"):
+    errors.append("org.atrium.forum-bar.toml: missing ro_nullfs mount /var/run/atrium/moderamen-status")
+
+# Exclusivity: across every service/session manifest in the repo, only
+# 60-atrium-moderamend.toml (owner rw) and org.atrium.forum-wm.toml (client ro)
+# may mount moderamen-wm.
+all_manifests = []
+skip_dirs = {".git", "freebsd-src", "scratch", "sysroot", "target", "vendor", "third_party"}
+for dp, dn, fn in os.walk(root):
+    dn[:] = [d for d in dn if d not in skip_dirs]
+    p = pathlib.Path(dp)
+    if p.name in ("services.d", "session.d") and p.parent.name == "etc":
+        for name in sorted(fn):
+            if name.endswith(".toml"):
+                all_manifests.append(p / name)
+all_manifests.sort()
+wm_mounters = []
+for mf in all_manifests:
+    rel = mf.relative_to(root).as_posix()
+    d = tomllib.loads(mf.read_text(encoding="utf-8"))
+    for m in d.get("mounts", []):
+        if "moderamen-wm" in m.get("source", "") or "moderamen-wm" in m.get("dest", ""):
+            wm_mounters.append((rel, m.get("kind")))
+expected_mounters = {
+    ("moderamen/etc/services.d/60-atrium-moderamend.toml", "rw_nullfs"),
+    ("portcullis/ostiarius/etc/session.d/org.atrium.forum-wm.toml", "ro_nullfs"),
+}
+if set(wm_mounters) != expected_mounters or len(wm_mounters) != 2:
+    errors.append(f"moderamen-wm exclusivity violation: found {wm_mounters}")
+
+# etc/jaild.policy.toml
+pol = load_toml("etc/jaild.policy.toml")
+ms = pol.get("mount_sources", {})
+for rp in ["/var/run/atrium/fresco-stats", "/var/run/atrium/moderamen-status"]:
+    if rp not in ms.get("ro_paths", []):
+        errors.append(f"etc/jaild.policy.toml: missing {rp} in mount_sources.ro_paths")
+for wp in [
+    "/var/run/atrium/fresco-stats",
+    "/var/run/atrium/moderamen-wm",
+    "/var/run/atrium/moderamen-status",
+    "/var/run/atrium/fresco-gamemode",
+]:
+    if wp not in ms.get("rw_paths", []):
+        errors.append(f"etc/jaild.policy.toml: missing {wp} in mount_sources.rw_paths")
+if 34 not in pol.get("devfs_rulesets", {}).get("allowed_ids", []):
+    errors.append("etc/jaild.policy.toml: missing devfs_ruleset 34")
+
+print(f"checked_manifests=7 scanned_manifests={len(all_manifests)} moderamen_wm_mounters={len(wm_mounters)} errors={len(errors)}")
+for e in errors:
+    print(f"MANIFEST_ERROR: {e}")
+if errors:
+    sys.exit(1)
+PY
+then
+    MANIFEST_LINE="$(head -n 1 "$MANIFEST_LOG")"
+    ok "manifest & moderamen-wm exclusivity audit ($MANIFEST_LINE)"
+else
+    bad "manifest & moderamen-wm exclusivity audit"
+    cat "$MANIFEST_LOG" >&2
 fi
 
 gate_end

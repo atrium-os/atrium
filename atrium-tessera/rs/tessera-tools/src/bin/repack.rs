@@ -37,7 +37,10 @@
 
 use std::process::ExitCode;
 use tessera_sys::*;
-use tessera_tools::{fd_of, make_io, open_file_ro, open_file_rw, rebuild_blob_index, DiskCtx};
+use tessera_tools::{
+    fd_of, game_mode::defer_if_background, make_io, open_file_ro, open_file_rw, rebuild_blob_index,
+    DiskCtx,
+};
 
 /// Read every (key, value) of a b-tree into RAM. Empty vec if root == 0.
 fn read_tree(io: &tessera_block_io_t, root: u64, kind: u8, ksz: u32, vsz: u32)
@@ -640,41 +643,87 @@ fn report_done(v: *mut tessera_volume_t, mr_start: u64, used: u64, new_bump: u64
     let _ = npacks;
 }
 
-fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args().collect();
-    let mut path = None;
-    let mut apply = false;
-    let mut force = false;
-    let mut stage_cap: Option<u64> = None;
-    for a in &args[1..] {
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RepackCli {
+    path: Option<String>,
+    apply: bool,
+    force: bool,
+    stage_cap: Option<u64>,
+    background: bool,
+}
+
+fn parse_cli<I: IntoIterator<Item = String>>(args: I) -> RepackCli {
+    let mut cli = RepackCli::default();
+    for a in args.into_iter().skip(1) {
         match a.as_str() {
-            "-y" | "--apply" => apply = true,
-            "--force"        => { apply = true; force = true; }
-            s if s.starts_with("--stage-cap=") => {
-                stage_cap = s["--stage-cap=".len()..].parse::<u64>().ok();
-                apply = true;
+            "-y" | "--apply" => cli.apply = true,
+            "--force" => {
+                cli.apply = true;
+                cli.force = true;
             }
-            s if !s.starts_with('-') => path = Some(s.to_string()),
+            "--background" | "--defer-game-mode" => cli.background = true,
+            s if s.starts_with("--stage-cap=") => {
+                cli.stage_cap = s["--stage-cap=".len()..].parse::<u64>().ok();
+                cli.apply = true;
+            }
+            s if !s.starts_with('-') => cli.path = Some(s.to_string()),
             _ => {}
         }
     }
-    let path = match path {
+    cli
+}
+
+fn main() -> ExitCode {
+    let cli = parse_cli(std::env::args());
+    let path = match cli.path {
         Some(p) => p,
         None => {
-            eprintln!("usage: tessera-repack [-y|--apply] [--force] PATH");
+            eprintln!("usage: tessera-repack [-y|--apply] [--force] [--background|--defer-game-mode] PATH");
             eprintln!("  offline meta-reserve compaction (volume must be UNMOUNTED)");
             eprintln!("  default: report reserve state");
             eprintln!("  -y:      crash-safe compact — retire snapshots, stage into unreferenced");
             eprintln!("           reserve sectors, lower the bump");
             eprintln!("  --force: in-place overwrite (NOT crash-safe) when the reserve is too");
             eprintln!("           maxed for the staged path — back up first");
+            eprintln!("  --background, --defer-game-mode:");
+            eprintln!("           defer cleanly before touching any volume while Game Mode is active");
             eprintln!("  --stage-cap=N: TESTING — clamp the usable reserve to N sectors so the");
             eprintln!("           all-at-once path fails and the bounded per-tree path is taken");
             return ExitCode::from(2);
         }
     };
-    match run(&path, apply, force, stage_cap) {
+    if defer_if_background("tessera-repack", cli.background) {
+        return ExitCode::SUCCESS;
+    }
+    match run(&path, cli.apply, cli.force, cli.stage_cap) {
         Ok(code) => ExitCode::from(code as u8),
         Err(e) => { eprintln!("tessera-repack: {e}"); ExitCode::from(1) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_cli;
+
+    #[test]
+    fn cli_parses_background_and_alias_without_affecting_default() {
+        let def = parse_cli(["tessera-repack", "/dev/md0"].into_iter().map(String::from));
+        assert!(!def.background);
+        assert_eq!(def.path.as_deref(), Some("/dev/md0"));
+
+        let bg = parse_cli(
+            ["tessera-repack", "--background", "-y", "/dev/md0"]
+                .into_iter()
+                .map(String::from),
+        );
+        assert!(bg.background);
+        assert!(bg.apply);
+
+        let alias = parse_cli(
+            ["tessera-repack", "--defer-game-mode", "/dev/md0"]
+                .into_iter()
+                .map(String::from),
+        );
+        assert!(alias.background);
     }
 }

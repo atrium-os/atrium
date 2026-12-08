@@ -89,6 +89,14 @@ kind   = "ro_nullfs"
 source = "/atrium/sockets"                        # rw: frescod BINDS its sockets here
 dest   = "atrium/sockets"
 kind   = "rw_nullfs"
+[[mounts]]
+source = "/var/run/atrium/fresco-gamemode"        # rw: frescod binds fresco-gamemode.sock
+dest   = "var/run/atrium/fresco-gamemode"
+kind   = "rw_nullfs"
+[[mounts]]
+source = "/var/run/atrium/fresco-stats"           # rw: frescod writes throttled atomic stutter.json
+dest   = "var/run/atrium/fresco-stats"
+kind   = "rw_nullfs"
 
 
 # Bound by the supervisor before anything starts (fast-boot.md §5), so apps,
@@ -112,6 +120,12 @@ mode  = "0666"
 [[sockets]]
 path  = "/atrium/sockets/fresco-activation/fresco-activation.sock"
 owner = 65010
+group = 65010
+mode  = "0666"
+
+[[sockets]]
+path  = "/var/run/atrium/fresco-gamemode/fresco-gamemode.sock"
+owner = 65010   # _frescod
 group = 65010
 mode  = "0666"
 

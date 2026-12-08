@@ -13,6 +13,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;	/* read_at, for the blob-index scan */
 
 pub mod crypt;
+pub mod game_mode;
 
 use tessera_sys::*;
 

@@ -47,6 +47,14 @@ kind   = "ro_nullfs"
 source = "/var/run/atrium/moderamen-wm"
 dest   = "var/run/atrium/moderamen-wm"
 kind   = "ro_nullfs"
+[[mounts]]
+source = "/var/run/atrium/fresco-stats"
+dest   = "var/run/atrium/fresco-stats"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/var/db/atrium"
+dest   = "var/db/atrium"
+kind   = "ro_nullfs"
 
 [exec]
 path = "/usr/local/share/atrium/apps/org.atrium.forum-wm/bin/forum-wm"
