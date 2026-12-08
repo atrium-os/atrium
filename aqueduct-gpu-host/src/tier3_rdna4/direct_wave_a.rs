@@ -3406,7 +3406,12 @@ pub(crate) fn estimate_as_build_sizes(
             "AS primitive count {total_prims} exceeds max {max_limit}"
         ));
     }
-    let leaf_nodes = total_prims.max(1);
+    let has_aabb = req.geometries.iter().any(|g| g.geometry_type == 1);
+    let leaf_nodes = if req.kind == AccelerationStructureKind::TopLevel || has_aabb {
+        total_prims.max(1)
+    } else {
+        (total_prims.div_ceil(2) + req.geometries.len() as u64).max(1)
+    };
     let box_nodes = (leaf_nodes / 2).max(1) + 4;
     let as_size = (256u64 + (leaf_nodes + box_nodes) * (NODE_ALIGN_BYTES as u64))
         .next_multiple_of(256)
@@ -4863,4 +4868,107 @@ pub(crate) fn build_retile_64kb_2d_spv() -> Vec<u8> {
         .into_iter()
         .flat_map(u32::to_le_bytes)
         .collect()
+}
+
+/// Sorted, coalescing byte-range allocator for sub-allocating inside fixed GPU slab BOs.
+#[derive(Debug, Clone)]
+pub(crate) struct SlabFreeList {
+    capacity: u64,
+    free_ranges: Vec<(u64, u64)>, // sorted by start offset, non-overlapping (start, size)
+}
+
+impl SlabFreeList {
+    pub fn new(capacity: u64) -> Self {
+        let free_ranges = if capacity == 0 {
+            Vec::new()
+        } else {
+            vec![(0, capacity)]
+        };
+        Self {
+            capacity,
+            free_ranges,
+        }
+    }
+
+    pub fn alloc(&mut self, size: u64, align: u64) -> Option<u64> {
+        if size == 0 || align == 0 {
+            return None;
+        }
+        let align_mask = if align.is_power_of_two() {
+            Some(align - 1)
+        } else {
+            None
+        };
+        for idx in 0..self.free_ranges.len() {
+            let (r_start, r_size) = self.free_ranges[idx];
+            let r_end = r_start.checked_add(r_size)?;
+            let aligned_start = if let Some(mask) = align_mask {
+                r_start.checked_add(mask)? & !mask
+            } else {
+                r_start.next_multiple_of(align)
+            };
+            let alloc_end = aligned_start.checked_add(size)?;
+            if alloc_end > r_end {
+                continue;
+            }
+            let prefix = aligned_start - r_start;
+            let suffix = r_end - alloc_end;
+            self.free_ranges.remove(idx);
+            let mut insert_at = idx;
+            if prefix > 0 {
+                self.free_ranges.insert(insert_at, (r_start, prefix));
+                insert_at += 1;
+            }
+            if suffix > 0 {
+                self.free_ranges.insert(insert_at, (alloc_end, suffix));
+            }
+            return Some(aligned_start);
+        }
+        None
+    }
+
+    pub fn free(&mut self, offset: u64, size: u64) {
+        if size == 0 {
+            return;
+        }
+        let Some(end) = offset.checked_add(size) else {
+            return;
+        };
+        if end > self.capacity {
+            return;
+        }
+        let mut new_start = offset;
+        let mut new_end = end;
+        let mut insert_idx = self.free_ranges.len();
+        for (i, &(s, _sz)) in self.free_ranges.iter().enumerate() {
+            if s > offset {
+                insert_idx = i;
+                break;
+            }
+        }
+        // Reject double-free or overlapping free defensively.
+        if insert_idx > 0 {
+            let (ps, psz) = self.free_ranges[insert_idx - 1];
+            let pe = ps + psz;
+            if offset < pe {
+                return;
+            }
+            if pe == new_start {
+                new_start = ps;
+                self.free_ranges.remove(insert_idx - 1);
+                insert_idx -= 1;
+            }
+        }
+        if insert_idx < self.free_ranges.len() {
+            let (ns, nsz) = self.free_ranges[insert_idx];
+            if new_end > ns {
+                return;
+            }
+            if new_end == ns {
+                new_end = ns + nsz;
+                self.free_ranges.remove(insert_idx);
+            }
+        }
+        self.free_ranges.insert(insert_idx, (new_start, new_end - new_start));
+    }
 }

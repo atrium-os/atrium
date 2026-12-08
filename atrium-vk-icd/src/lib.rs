@@ -351,6 +351,8 @@ struct AtriumCommandBuffer {
     pending_event_updates: Vec<(u64, bool)>,
     /// Recorded `vkCmdBindDescriptorSets` slices for `UPDATE_AFTER_BIND` late patching.
     bound_set_patches: Vec<BoundSetPatch>,
+    /// True if any extended/dynamic graphics setter was called in this recording.
+    has_ext_dyn_state: bool,
     /// True if command recording failed (e.g., multiview replay overflow, invalid
     /// viewMask/attachment layers, nested render pass, or invalid event/barrier args).
     recording_error: bool,
@@ -386,6 +388,40 @@ struct AtriumRpAttachment {
 struct StaticPipelineViewport {
     viewport: Option<(f32, f32, f32, f32, f32, f32)>,
     scissor: Option<(i32, i32, u32, u32)>,
+}
+
+const EXT_DYN_CULL_MODE: u32 = 1 << 0;
+const EXT_DYN_FRONT_FACE: u32 = 1 << 1;
+const EXT_DYN_TOPOLOGY: u32 = 1 << 2;
+const EXT_DYN_DEPTH_TEST: u32 = 1 << 3;
+const EXT_DYN_DEPTH_WRITE: u32 = 1 << 4;
+const EXT_DYN_DEPTH_COMPARE: u32 = 1 << 5;
+const EXT_DYN_DEPTH_BOUNDS_TEST: u32 = 1 << 6;
+const EXT_DYN_STENCIL_TEST: u32 = 1 << 7;
+const EXT_DYN_STENCIL_OP: u32 = 1 << 8;
+const EXT_DYN_STENCIL_COMPARE_MASK: u32 = 1 << 9;
+const EXT_DYN_STENCIL_WRITE_MASK: u32 = 1 << 10;
+const EXT_DYN_STENCIL_REFERENCE: u32 = 1 << 11;
+
+#[derive(Debug, Clone, Copy)]
+struct StaticPipelineDynState {
+    dyn_mask: u32,
+    cull_mode: u32,
+    front_face: u32,
+    topology: u32,
+    depth_test_enable: u32,
+    depth_write_enable: u32,
+    depth_compare_op: u32,
+    depth_bounds_test_enable: u32,
+    stencil_test_enable: u32,
+    stencil_front_op: [u32; 4],
+    stencil_back_op: [u32; 4],
+    stencil_front_compare_mask: u32,
+    stencil_back_compare_mask: u32,
+    stencil_front_write_mask: u32,
+    stencil_back_write_mask: u32,
+    stencil_front_reference: u32,
+    stencil_back_reference: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -625,6 +661,8 @@ struct AtriumDevice {
     rt_pipelines: std::sync::Mutex<std::collections::HashMap<u64, u32>>,
     /// Per-graphics-pipeline static viewport / scissor state captured when not dynamic.
     static_viewports: std::sync::Mutex<std::collections::HashMap<u64, StaticPipelineViewport>>,
+    /// Per-graphics-pipeline static extended-dynamic state for cross-pipeline reset.
+    static_dyn_states: std::sync::Mutex<std::collections::HashMap<u64, StaticPipelineDynState>>,
     /// Lazily uploaded minimal empty fragment shader used when a depth-only pipeline omits FS.
     dummy_fs_shader_id: std::sync::Mutex<Option<(aqueduct_gpu::ids::ResourceId, [u8; 32])>>,
     /// Allocated `VkPrivateDataSlot` handles on this device.
@@ -1790,6 +1828,7 @@ unsafe fn device_extensions_for(
         exts.push((b"VK_EXT_subgroup_size_control\0".as_slice(), 2));
         exts.push((b"VK_KHR_shader_subgroup_extended_types\0".as_slice(), 1));
         exts.push((b"VK_KHR_vulkan_memory_model\0".as_slice(), 3));
+        exts.push((b"VK_EXT_extended_dynamic_state\0".as_slice(), 1));
     }
     if caps.buffer_device_address {
         exts.push((b"VK_KHR_buffer_device_address\0".as_slice(), 1));
@@ -2416,6 +2455,15 @@ unsafe fn validate_requested_device_features(
                     if (a64.shader_buffer_int64_atomics != 0 && !caps.shader_i64_f16)
                         || a64.shader_shared_int64_atomics != 0
                     {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceExtendedDynamicStateFeaturesEXT.
+                    let eds = std::ptr::read_unaligned(
+                        node as *const ash::vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT,
+                    );
+                    if eds.extended_dynamic_state != 0 && !caps.full_graphics {
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
                 }
@@ -5380,6 +5428,17 @@ unsafe fn populate_features2_pnext(pd: &AtriumPhysicalDevice, p_next: *mut c_voi
                     ..Default::default()
                 });
             }
+            ST::PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceExtendedDynamicStateFeaturesEXT node.
+                write_pnext_node(node, |next| {
+                    ash::vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT {
+                        s_type: ST::PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT,
+                        p_next: next,
+                        extended_dynamic_state: vk_bool(caps.full_graphics),
+                        ..Default::default()
+                    }
+                });
+            }
             ST::PHYSICAL_DEVICE_MULTIVIEW_FEATURES => {
                 // SAFETY: sType identifies a writable VkPhysicalDeviceMultiviewFeatures node.
                 write_pnext_node(node, |next| ash::vk::PhysicalDeviceMultiviewFeatures {
@@ -5727,6 +5786,7 @@ pub unsafe extern "C" fn vkCreateDevice(
         acceleration_structures: std::sync::Mutex::new(std::collections::HashMap::new()),
         rt_pipelines:        std::sync::Mutex::new(std::collections::HashMap::new()),
         static_viewports:    std::sync::Mutex::new(std::collections::HashMap::new()),
+        static_dyn_states:   std::sync::Mutex::new(std::collections::HashMap::new()),
         dummy_fs_shader_id:  std::sync::Mutex::new(None),
         private_data_slots:  std::sync::Mutex::new(std::collections::HashSet::new()),
         next_private_data_slot_id: std::sync::atomic::AtomicU64::new(1),
@@ -6107,11 +6167,16 @@ pub unsafe extern "C" fn vkCreateGraphicsPipelines(
             };
             // SAFETY: `info` is live for this call.
             let static_vp = unsafe { extract_static_pipeline_viewport(info) };
+            // SAFETY: `info` is live for this call.
+            let static_dyn = unsafe { extract_static_pipeline_dyn_state(info) };
             let record_static_vp = |handle: u64| {
                 if static_vp.viewport.is_some() || static_vp.scissor.is_some() {
                     if let Ok(mut svp) = dev.static_viewports.lock() {
                         svp.insert(handle, static_vp);
                     }
+                }
+                if let Ok(mut sds) = dev.static_dyn_states.lock() {
+                    sds.insert(handle, static_dyn);
                 }
             };
             if let Ok(mut pipelines) = dev.pipelines.lock() {
@@ -6272,11 +6337,16 @@ pub unsafe extern "C" fn vkCreateGraphicsPipelines(
             if let Some((shaders, state_blob, key_hash)) = unsafe { build_tier2_pipeline_blob(dev, info) } {
                 // SAFETY: `info` is live for this call.
                 let static_vp = unsafe { extract_static_pipeline_viewport(info) };
+                // SAFETY: `info` is live for this call.
+                let static_dyn = unsafe { extract_static_pipeline_dyn_state(info) };
                 let record_static_vp = |handle: u64| {
                     if static_vp.viewport.is_some() || static_vp.scissor.is_some() {
                         if let Ok(mut svp) = dev.static_viewports.lock() {
                             svp.insert(handle, static_vp);
                         }
+                    }
+                    if let Ok(mut sds) = dev.static_dyn_states.lock() {
+                        sds.insert(handle, static_dyn);
                     }
                 };
                 if let Ok(mut pipelines) = dev.pipelines.lock() {
@@ -6695,20 +6765,22 @@ unsafe fn build_tier2_pipeline_blob(
     }
     let vertex_input = VertexInputState { bindings, attributes };
 
-    // Depth-stencil state (optional).
+    // Depth-stencil state (optional). Sent unconditionally when a
+    // depth-stencil block is present so pipelines that disable depth
+    // testing statically still preserve `depthCompareOp`,
+    // `depthWriteEnable`, and depth-bounds fields for
+    // `vkCmdSetDepthTestEnable(true)`.
     let depth = if info.p_depth_stencil_state.is_null() { None } else {
         // SAFETY: `p_depth_stencil_state` is non-null and points to a valid `VkPipelineDepthStencilStateCreateInfo`.
         let ds = unsafe { &*info.p_depth_stencil_state };
-        if ds.depth_test_enable != 0 {
-            Some(Tier2DepthState {
-                test_enable: true,
-                write_enable: ds.depth_write_enable != 0,
-                compare_op: convert_vk_compare_op(ds.depth_compare_op),
-                bounds_test_enable: ds.depth_bounds_test_enable != 0,
-                min_depth_bounds: ds.min_depth_bounds,
-                max_depth_bounds: ds.max_depth_bounds,
-            })
-        } else { None }
+        Some(Tier2DepthState {
+            test_enable: ds.depth_test_enable != 0,
+            write_enable: ds.depth_write_enable != 0,
+            compare_op: convert_vk_compare_op(ds.depth_compare_op),
+            bounds_test_enable: ds.depth_bounds_test_enable != 0,
+            min_depth_bounds: ds.min_depth_bounds,
+            max_depth_bounds: ds.max_depth_bounds,
+        })
     };
 
     // Color-blend state (optional; take the first attachment).
@@ -6926,9 +6998,13 @@ unsafe fn extract_static_pipeline_viewport(
             for idx in 0..ds.dynamic_state_count as usize {
                 // SAFETY: `p_dynamic_states` holds `dynamic_state_count` elements.
                 let st = unsafe { *ds.p_dynamic_states.add(idx) };
-                if st == ash::vk::DynamicState::VIEWPORT {
+                if st == ash::vk::DynamicState::VIEWPORT
+                    || st == ash::vk::DynamicState::VIEWPORT_WITH_COUNT
+                {
                     dyn_viewport = true;
-                } else if st == ash::vk::DynamicState::SCISSOR {
+                } else if st == ash::vk::DynamicState::SCISSOR
+                    || st == ash::vk::DynamicState::SCISSOR_WITH_COUNT
+                {
                     dyn_scissor = true;
                 }
             }
@@ -6954,6 +7030,192 @@ unsafe fn extract_static_pipeline_viewport(
         None
     };
     StaticPipelineViewport { viewport, scissor }
+}
+
+unsafe fn extract_static_pipeline_dyn_state(
+    info: &ash::vk::GraphicsPipelineCreateInfo,
+) -> StaticPipelineDynState {
+    const MAX_DYN_STATES: u32 = 64;
+    let mut dyn_mask = 0u32;
+    if !info.p_dynamic_state.is_null() {
+        // SAFETY: `p_dynamic_state` points to a caller-owned `VkPipelineDynamicStateCreateInfo`.
+        let ds = unsafe { &*info.p_dynamic_state };
+        if !ds.p_dynamic_states.is_null() && ds.dynamic_state_count <= MAX_DYN_STATES {
+            for idx in 0..ds.dynamic_state_count as usize {
+                // SAFETY: `p_dynamic_states` holds `dynamic_state_count` elements.
+                let st = unsafe { *ds.p_dynamic_states.add(idx) };
+                match st {
+                    ash::vk::DynamicState::CULL_MODE => dyn_mask |= EXT_DYN_CULL_MODE,
+                    ash::vk::DynamicState::FRONT_FACE => dyn_mask |= EXT_DYN_FRONT_FACE,
+                    ash::vk::DynamicState::PRIMITIVE_TOPOLOGY => dyn_mask |= EXT_DYN_TOPOLOGY,
+                    ash::vk::DynamicState::DEPTH_TEST_ENABLE => dyn_mask |= EXT_DYN_DEPTH_TEST,
+                    ash::vk::DynamicState::DEPTH_WRITE_ENABLE => dyn_mask |= EXT_DYN_DEPTH_WRITE,
+                    ash::vk::DynamicState::DEPTH_COMPARE_OP => dyn_mask |= EXT_DYN_DEPTH_COMPARE,
+                    ash::vk::DynamicState::DEPTH_BOUNDS_TEST_ENABLE => {
+                        dyn_mask |= EXT_DYN_DEPTH_BOUNDS_TEST
+                    }
+                    ash::vk::DynamicState::STENCIL_TEST_ENABLE => dyn_mask |= EXT_DYN_STENCIL_TEST,
+                    ash::vk::DynamicState::STENCIL_OP => dyn_mask |= EXT_DYN_STENCIL_OP,
+                    ash::vk::DynamicState::STENCIL_COMPARE_MASK => {
+                        dyn_mask |= EXT_DYN_STENCIL_COMPARE_MASK
+                    }
+                    ash::vk::DynamicState::STENCIL_WRITE_MASK => {
+                        dyn_mask |= EXT_DYN_STENCIL_WRITE_MASK
+                    }
+                    ash::vk::DynamicState::STENCIL_REFERENCE => {
+                        dyn_mask |= EXT_DYN_STENCIL_REFERENCE
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let (cull_mode, front_face) = if info.p_rasterization_state.is_null() {
+        (0u32, 0u32)
+    } else {
+        // SAFETY: `p_rasterization_state` points to a valid `VkPipelineRasterizationStateCreateInfo`.
+        let rs = unsafe { &*info.p_rasterization_state };
+        (rs.cull_mode.as_raw(), rs.front_face.as_raw() as u32)
+    };
+    let topology = if info.p_input_assembly_state.is_null() {
+        ash::vk::PrimitiveTopology::TRIANGLE_LIST.as_raw() as u32
+    } else {
+        // SAFETY: `p_input_assembly_state` points to a valid `VkPipelineInputAssemblyStateCreateInfo`.
+        let ia = unsafe { &*info.p_input_assembly_state };
+        ia.topology.as_raw() as u32
+    };
+    let stencil_op_arr = |s: ash::vk::StencilOpState| -> [u32; 4] {
+        [
+            s.fail_op.as_raw() as u32,
+            s.pass_op.as_raw() as u32,
+            s.depth_fail_op.as_raw() as u32,
+            s.compare_op.as_raw() as u32,
+        ]
+    };
+    if info.p_depth_stencil_state.is_null() {
+        StaticPipelineDynState {
+            dyn_mask,
+            cull_mode,
+            front_face,
+            topology,
+            depth_test_enable: 0,
+            depth_write_enable: 0,
+            depth_compare_op: ash::vk::CompareOp::LESS.as_raw() as u32,
+            depth_bounds_test_enable: 0,
+            stencil_test_enable: 0,
+            stencil_front_op: [0, 0, 0, ash::vk::CompareOp::ALWAYS.as_raw() as u32],
+            stencil_back_op: [0, 0, 0, ash::vk::CompareOp::ALWAYS.as_raw() as u32],
+            stencil_front_compare_mask: 0xff,
+            stencil_back_compare_mask: 0xff,
+            stencil_front_write_mask: 0xff,
+            stencil_back_write_mask: 0xff,
+            stencil_front_reference: 0,
+            stencil_back_reference: 0,
+        }
+    } else {
+        // SAFETY: `p_depth_stencil_state` points to a valid `VkPipelineDepthStencilStateCreateInfo`.
+        let ds = unsafe { &*info.p_depth_stencil_state };
+        StaticPipelineDynState {
+            dyn_mask,
+            cull_mode,
+            front_face,
+            topology,
+            depth_test_enable: u32::from(ds.depth_test_enable != 0),
+            depth_write_enable: u32::from(ds.depth_write_enable != 0),
+            depth_compare_op: ds.depth_compare_op.as_raw() as u32,
+            depth_bounds_test_enable: u32::from(ds.depth_bounds_test_enable != 0),
+            stencil_test_enable: u32::from(ds.stencil_test_enable != 0),
+            stencil_front_op: stencil_op_arr(ds.front),
+            stencil_back_op: stencil_op_arr(ds.back),
+            stencil_front_compare_mask: ds.front.compare_mask,
+            stencil_back_compare_mask: ds.back.compare_mask,
+            stencil_front_write_mask: ds.front.write_mask,
+            stencil_back_write_mask: ds.back.write_mask,
+            stencil_front_reference: ds.front.reference,
+            stencil_back_reference: ds.back.reference,
+        }
+    }
+}
+
+fn emit_static_pipeline_dyn_state(
+    cb: &mut AtriumCommandBuffer,
+    sds: StaticPipelineDynState,
+) {
+    use aqueduct_gpu::opcodes::FrameOp;
+    let dm = sds.dyn_mask;
+    if (dm & EXT_DYN_CULL_MODE) == 0 {
+        let _ = cb.frame.push(FrameOp::SetCullMode, &sds.cull_mode.to_le_bytes());
+    }
+    if (dm & EXT_DYN_FRONT_FACE) == 0 {
+        let _ = cb.frame.push(FrameOp::SetFrontFace, &sds.front_face.to_le_bytes());
+    }
+    if (dm & EXT_DYN_TOPOLOGY) == 0 {
+        let _ = cb.frame.push(FrameOp::SetPrimitiveTopology, &sds.topology.to_le_bytes());
+    }
+    if (dm & EXT_DYN_DEPTH_TEST) == 0 {
+        let _ = cb.frame.push(FrameOp::SetDepthTestEnable, &sds.depth_test_enable.to_le_bytes());
+    }
+    if (dm & EXT_DYN_DEPTH_WRITE) == 0 {
+        let _ = cb.frame.push(FrameOp::SetDepthWriteEnable, &sds.depth_write_enable.to_le_bytes());
+    }
+    if (dm & EXT_DYN_DEPTH_COMPARE) == 0 {
+        let _ = cb.frame.push(FrameOp::SetDepthCompareOp, &sds.depth_compare_op.to_le_bytes());
+    }
+    if (dm & EXT_DYN_DEPTH_BOUNDS_TEST) == 0 {
+        let _ = cb.frame.push(
+            FrameOp::SetDepthBoundsTestEnable,
+            &sds.depth_bounds_test_enable.to_le_bytes(),
+        );
+    }
+    if (dm & EXT_DYN_STENCIL_TEST) == 0 {
+        let _ = cb.frame.push(
+            FrameOp::SetStencilTestEnable,
+            &sds.stencil_test_enable.to_le_bytes(),
+        );
+    }
+    if (dm & EXT_DYN_STENCIL_OP) == 0 {
+        let mut emit_op = |face_mask: u32, ops: [u32; 4]| {
+            let mut body = [0u8; 20];
+            body[0..4].copy_from_slice(&face_mask.to_le_bytes());
+            body[4..8].copy_from_slice(&ops[0].to_le_bytes());
+            body[8..12].copy_from_slice(&ops[1].to_le_bytes());
+            body[12..16].copy_from_slice(&ops[2].to_le_bytes());
+            body[16..20].copy_from_slice(&ops[3].to_le_bytes());
+            let _ = cb.frame.push(FrameOp::SetStencilOp, &body);
+        };
+        emit_op(1, sds.stencil_front_op);
+        emit_op(2, sds.stencil_back_op);
+    }
+    if (dm & EXT_DYN_STENCIL_COMPARE_MASK) == 0 {
+        let mut emit_pair = |face_mask: u32, val: u32| {
+            let mut body = [0u8; 8];
+            body[0..4].copy_from_slice(&face_mask.to_le_bytes());
+            body[4..8].copy_from_slice(&val.to_le_bytes());
+            let _ = cb.frame.push(FrameOp::SetStencilCompareMask, &body);
+        };
+        emit_pair(1, sds.stencil_front_compare_mask);
+        emit_pair(2, sds.stencil_back_compare_mask);
+    }
+    if (dm & EXT_DYN_STENCIL_WRITE_MASK) == 0 {
+        let mut emit_pair = |face_mask: u32, val: u32| {
+            let mut body = [0u8; 8];
+            body[0..4].copy_from_slice(&face_mask.to_le_bytes());
+            body[4..8].copy_from_slice(&val.to_le_bytes());
+            let _ = cb.frame.push(FrameOp::SetStencilWriteMask, &body);
+        };
+        emit_pair(1, sds.stencil_front_write_mask);
+        emit_pair(2, sds.stencil_back_write_mask);
+    }
+    if (dm & EXT_DYN_STENCIL_REFERENCE) == 0 {
+        let mut emit_pair = |face_mask: u32, val: u32| {
+            let mut body = [0u8; 8];
+            body[0..4].copy_from_slice(&face_mask.to_le_bytes());
+            body[4..8].copy_from_slice(&val.to_le_bytes());
+            let _ = cb.frame.push(FrameOp::SetStencilReference, &body);
+        };
+        emit_pair(1, sds.stencil_front_reference);
+        emit_pair(2, sds.stencil_back_reference);
+    }
 }
 
 fn convert_vk_blend_factor(f: ash::vk::BlendFactor) -> aqueduct_gpu::Tier2BlendFactor {
@@ -7051,6 +7313,9 @@ pub unsafe extern "C" fn vkDestroyPipeline(
     }
     if let Ok(mut svp) = dev.static_viewports.lock() {
         svp.remove(&pipeline);
+    }
+    if let Ok(mut sds) = dev.static_dyn_states.lock() {
+        sds.remove(&pipeline);
     }
     let id = dev.pipelines.lock().ok().and_then(|mut p| p.remove(pipeline));
     // SAFETY: `dev.instance` is null or borrows the live owning AtriumInstance.
@@ -7712,6 +7977,16 @@ pub unsafe extern "C" fn vkCmdBindPipeline(
                 let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetScissor, &body);
             }
         }
+        if cb.has_ext_dyn_state {
+            let static_dyn = dev
+                .static_dyn_states
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&pipeline).copied());
+            if let Some(sds) = static_dyn {
+                emit_static_pipeline_dyn_state(cb, sds);
+            }
+        }
     }
 }
 
@@ -7813,6 +8088,9 @@ pub unsafe extern "C" fn vkCmdSetViewportWithCount(
     viewport_count: u32,
     p_viewports:    *const ash::vk::Viewport,
 ) {
+    if let Some(cb) = cmdbuf_recording(command_buffer) {
+        cb.has_ext_dyn_state = true;
+    }
     vkCmdSetViewport(command_buffer, 0, viewport_count, p_viewports)
 }
 
@@ -7822,6 +8100,9 @@ pub unsafe extern "C" fn vkCmdSetScissorWithCount(
     scissor_count:  u32,
     p_scissors:     *const ash::vk::Rect2D,
 ) {
+    if let Some(cb) = cmdbuf_recording(command_buffer) {
+        cb.has_ext_dyn_state = true;
+    }
     vkCmdSetScissor(command_buffer, 0, scissor_count, p_scissors)
 }
 
@@ -7854,6 +8135,7 @@ pub unsafe extern "C" fn vkCmdSetCullMode(
     cull_mode:      u32, /* VkCullModeFlags */
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    cb.has_ext_dyn_state = true;
     let body = cull_mode.to_le_bytes();
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetCullMode, &body);
 }
@@ -7864,6 +8146,7 @@ pub unsafe extern "C" fn vkCmdSetFrontFace(
     front_face:     u32, /* VkFrontFace */
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    cb.has_ext_dyn_state = true;
     let body = front_face.to_le_bytes();
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetFrontFace, &body);
 }
@@ -7877,6 +8160,7 @@ pub unsafe extern "C" fn vkCmdSetPrimitiveTopology(
     topology:       u32, /* VkPrimitiveTopology */
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    cb.has_ext_dyn_state = true;
     let body = topology.to_le_bytes();
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetPrimitiveTopology, &body);
 }
@@ -7892,6 +8176,7 @@ pub unsafe extern "C" fn vkCmdSetDepthTestEnable(
     enable:         u32, /* VkBool32 */
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    cb.has_ext_dyn_state = true;
     let body = enable.to_le_bytes();
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetDepthTestEnable, &body);
 }
@@ -7902,6 +8187,7 @@ pub unsafe extern "C" fn vkCmdSetDepthWriteEnable(
     enable:         u32, /* VkBool32 */
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    cb.has_ext_dyn_state = true;
     let body = enable.to_le_bytes();
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetDepthWriteEnable, &body);
 }
@@ -7915,6 +8201,7 @@ pub unsafe extern "C" fn vkCmdSetDepthCompareOp(
     op:             u32, /* VkCompareOp */
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    cb.has_ext_dyn_state = true;
     let body = op.to_le_bytes();
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetDepthCompareOp, &body);
 }
@@ -7927,6 +8214,7 @@ pub unsafe extern "C" fn vkCmdSetDepthBoundsTestEnable(
     enable:         u32, /* VkBool32 */
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    cb.has_ext_dyn_state = true;
     let body = enable.to_le_bytes();
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetDepthBoundsTestEnable, &body);
 }
@@ -7952,6 +8240,7 @@ pub unsafe extern "C" fn vkCmdSetStencilTestEnable(
     enable:         u32, /* VkBool32 */
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    cb.has_ext_dyn_state = true;
     let body = enable.to_le_bytes();
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetStencilTestEnable, &body);
 }
@@ -8002,6 +8291,7 @@ pub unsafe extern "C" fn vkCmdSetStencilCompareMask(
     compare_mask:   u32,
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    cb.has_ext_dyn_state = true;
     let mut body = [0u8; 8];
     body[0..4].copy_from_slice(&face_mask.to_le_bytes());
     body[4..8].copy_from_slice(&compare_mask.to_le_bytes());
@@ -8015,6 +8305,7 @@ pub unsafe extern "C" fn vkCmdSetStencilWriteMask(
     write_mask:     u32,
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    cb.has_ext_dyn_state = true;
     let mut body = [0u8; 8];
     body[0..4].copy_from_slice(&face_mask.to_le_bytes());
     body[4..8].copy_from_slice(&write_mask.to_le_bytes());
@@ -8028,6 +8319,7 @@ pub unsafe extern "C" fn vkCmdSetStencilReference(
     reference:      u32,
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    cb.has_ext_dyn_state = true;
     let mut body = [0u8; 8];
     body[0..4].copy_from_slice(&face_mask.to_le_bytes());
     body[4..8].copy_from_slice(&reference.to_le_bytes());
@@ -8046,6 +8338,7 @@ pub unsafe extern "C" fn vkCmdSetStencilOp(
     compare_op:     u32,
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    cb.has_ext_dyn_state = true;
     let mut body = [0u8; 20];
     body[ 0.. 4].copy_from_slice(&face_mask.to_le_bytes());
     body[ 4.. 8].copy_from_slice(&fail_op.to_le_bytes());
@@ -14733,6 +15026,7 @@ pub unsafe extern "C" fn vkAllocateCommandBuffers(
             multiview_capture: None,
             pending_event_updates: Vec::new(),
             bound_set_patches: Vec::new(),
+            has_ext_dyn_state: false,
             recording_error: false,
         });
         let cb_raw = Box::into_raw(cb);
@@ -14805,6 +15099,7 @@ pub unsafe extern "C" fn vkBeginCommandBuffer(
     cb.multiview_capture = None;
     cb.pending_event_updates.clear();
     cb.bound_set_patches.clear();
+    cb.has_ext_dyn_state = false;
     cb.recording_error = false;
     VK_SUCCESS
 }
@@ -14863,6 +15158,7 @@ pub unsafe extern "C" fn vkResetCommandBuffer(
     cb.multiview_capture = None;
     cb.pending_event_updates.clear();
     cb.bound_set_patches.clear();
+    cb.has_ext_dyn_state = false;
     cb.recording_error = false;
     VK_SUCCESS
 }
@@ -16785,9 +17081,38 @@ pub unsafe extern "C" fn vkGetAccelerationStructureBuildSizesKHR(
         geometries,
     };
     let total_prims: u64 = max_prims.iter().map(|&p| u64::from(p)).sum();
+    let max_limit = match kind {
+        aqueduct_gpu::payloads::AccelerationStructureKind::TopLevel => 1_048_576u64,
+        aqueduct_gpu::payloads::AccelerationStructureKind::BottomLevel
+        | aqueduct_gpu::payloads::AccelerationStructureKind::Generic => 16_777_216u64,
+    };
+    let fast_as_build = std::env::var("ATRIUM_RDNA4_FAST_AS_BUILD")
+        .map(|v| v != "0")
+        .unwrap_or(true);
 
     // SAFETY: `dev.instance` is null or borrows the live owning AtriumInstance.
-    let resp = if let Some(client_mu) = unsafe { dev.instance.as_ref() }.and_then(|i| i.client.as_ref()) {
+    let resp = if fast_as_build && geom_count > 0 {
+        if total_prims > max_limit {
+            return;
+        }
+        let has_aabb = req.geometries.iter().any(|g| g.geometry_type == 1);
+        let leaf_nodes = if kind == aqueduct_gpu::payloads::AccelerationStructureKind::TopLevel
+            || has_aabb
+        {
+            total_prims.max(1)
+        } else {
+            (total_prims.div_ceil(2) + req.geometries.len() as u64).max(1)
+        };
+        let box_nodes = (leaf_nodes / 2).max(1) + 4;
+        let as_size = (256u64 + (leaf_nodes + box_nodes) * 128u64)
+            .next_multiple_of(256)
+            .max(4096);
+        aqueduct_gpu::payloads::AsBuildSizesResponse {
+            acceleration_structure_size: as_size,
+            update_scratch_size: 4096,
+            build_scratch_size: 4096,
+        }
+    } else if let Some(client_mu) = unsafe { dev.instance.as_ref() }.and_then(|i| i.client.as_ref()) {
         let Ok(mut client) = client_mu.lock() else { return; };
         match client.get_as_build_sizes(req) {
             Ok(r) => r,
@@ -16796,11 +17121,10 @@ pub unsafe extern "C" fn vkGetAccelerationStructureBuildSizesKHR(
     } else {
         // Offline deterministic estimate for unit tests without a daemon.
         let as_size = 4096u64.saturating_add(total_prims.saturating_mul(128));
-        let scratch = 4096u64.saturating_add(total_prims.saturating_mul(64));
         aqueduct_gpu::payloads::AsBuildSizesResponse {
             acceleration_structure_size: as_size,
-            update_scratch_size: scratch,
-            build_scratch_size: scratch,
+            update_scratch_size: 4096,
+            build_scratch_size: 4096,
         }
     };
 
@@ -31141,6 +31465,176 @@ devices: Vec::new(),
             vkDestroyDescriptorSetLayout(dev, dsl, std::ptr::null());
             vkDestroyBufferView(dev, bv, std::ptr::null());
             vkDestroyBuffer(dev, buf, std::ptr::null());
+            vkDestroyDevice(dev, std::ptr::null());
+        }
+    }
+
+    #[test]
+    fn wave22_extended_dynamic_state_features_viewport_count_and_static_restore() {
+        use aqueduct_gpu::GpuVendor;
+        use ash::vk::{self, Handle};
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: false,
+            ray_query: false,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: true,
+            gpu_queries: false,
+            draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
+            shader_i8_i16_dot: false,
+            extended_cmds: true,
+            bc_formats: false,
+            multiview_subpass: false,
+            timeline: std::sync::atomic::AtomicU64::new(0),
+            devices: Vec::new(),
+        };
+        let pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let phys: VkPhysicalDevice = (&pd as *const AtriumPhysicalDevice).cast_mut().cast();
+
+        // 1. Extension and PhysicalDeviceExtendedDynamicStateFeaturesEXT advertised + validated.
+        let mut ext_cnt = 0u32;
+        assert_eq!(
+            unsafe { vkEnumerateDeviceExtensionProperties(phys, std::ptr::null(), &mut ext_cnt, std::ptr::null_mut()) },
+            VK_SUCCESS
+        );
+        let mut exts = vec![
+            VkExtensionProperties { extensionName: [0; 256], specVersion: 0 };
+            ext_cnt as usize
+        ];
+        assert_eq!(
+            unsafe { vkEnumerateDeviceExtensionProperties(phys, std::ptr::null(), &mut ext_cnt, exts.as_mut_ptr()) },
+            VK_SUCCESS
+        );
+        assert!(exts.iter().any(|e| {
+            unsafe { CStr::from_ptr(e.extensionName.as_ptr()) }.to_bytes()
+                == b"VK_EXT_extended_dynamic_state"
+        }));
+
+        let mut eds = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut eds);
+        unsafe { vkGetPhysicalDeviceFeatures2(phys, (&mut f2 as *mut vk::PhysicalDeviceFeatures2).cast()) };
+        assert_eq!(eds.extended_dynamic_state, VK_TRUE);
+
+        let mut eds_req = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default()
+            .extended_dynamic_state(true);
+        let eds_ext = c"VK_EXT_extended_dynamic_state";
+        let ext_ptrs = [eds_ext.as_ptr()];
+        let prio = [1.0f32];
+        let qci = vk::DeviceQueueCreateInfo::default().queue_priorities(&prio);
+        let mut dci = vk::DeviceCreateInfo::default()
+            .queue_create_infos(std::slice::from_ref(&qci))
+            .enabled_extension_names(&ext_ptrs);
+        dci.p_next = (&mut eds_req as *mut vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT).cast();
+        let mut dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, (&dci as *const vk::DeviceCreateInfo).cast(), std::ptr::null(), &mut dev) },
+            VK_SUCCESS
+        );
+
+        // 2. VIEWPORT_WITH_COUNT / SCISSOR_WITH_COUNT suppress static viewport capture.
+        let dyn_states = [
+            vk::DynamicState::VIEWPORT_WITH_COUNT,
+            vk::DynamicState::SCISSOR_WITH_COUNT,
+        ];
+        let ds_ci = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+        let static_vp = vk::Viewport { x: 1.0, y: 2.0, width: 64.0, height: 64.0, min_depth: 0.0, max_depth: 1.0 };
+        let static_sc = vk::Rect2D { offset: vk::Offset2D { x: 3, y: 4 }, extent: vk::Extent2D { width: 32, height: 32 } };
+        let vp_ci = vk::PipelineViewportStateCreateInfo::default()
+            .viewports(std::slice::from_ref(&static_vp))
+            .scissors(std::slice::from_ref(&static_sc));
+        let gp_dyn = vk::GraphicsPipelineCreateInfo::default()
+            .viewport_state(&vp_ci)
+            .dynamic_state(&ds_ci);
+        let captured = unsafe { extract_static_pipeline_viewport(&gp_dyn) };
+        assert!(captured.viewport.is_none());
+        assert!(captured.scissor.is_none());
+
+        // 3. Switching to a static-state pipeline restores static cull/stencil state on cmdbuf.
+        let dev_ref = unsafe { &*(dev as *const AtriumDevice) };
+        let gp_static = vk::GraphicsPipelineCreateInfo::default();
+        let sds = unsafe { extract_static_pipeline_dyn_state(&gp_static) };
+        dev_ref.static_dyn_states.lock().unwrap().insert(77, sds);
+
+        let mut cp = 0u64;
+        assert_eq!(
+            unsafe { vkCreateCommandPool(dev, (&vk::CommandPoolCreateInfo::default() as *const vk::CommandPoolCreateInfo).cast(), std::ptr::null(), &mut cp) },
+            VK_SUCCESS
+        );
+        let mut cb: VkCommandBuffer = std::ptr::null_mut();
+        let cbai = vk::CommandBufferAllocateInfo::default()
+            .command_pool(vk::CommandPool::from_raw(cp))
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        assert_eq!(
+            unsafe { vkAllocateCommandBuffers(dev, (&cbai as *const vk::CommandBufferAllocateInfo).cast(), &mut cb) },
+            VK_SUCCESS
+        );
+        assert_eq!(
+            unsafe { vkBeginCommandBuffer(cb, (&vk::CommandBufferBeginInfo::default() as *const vk::CommandBufferBeginInfo).cast()) },
+            VK_SUCCESS
+        );
+        unsafe { vkCmdSetCullMode(cb, vk::CullModeFlags::BACK.as_raw()) };
+        unsafe { vkCmdBindPipeline(cb, vk::PipelineBindPoint::GRAPHICS.as_raw() as u32, 77) };
+        assert_eq!(unsafe { vkEndCommandBuffer(cb) }, VK_SUCCESS);
+
+        let cb_ref = unsafe { &*(cb as *const AtriumCommandBuffer) };
+        let mut dec = aqueduct_gpu::frame::FrameDecoder::new(cb_ref.frame.as_bytes());
+        let mut cull_vals = Vec::new();
+        while let Some((op, body)) = dec.next().unwrap() {
+            if op == aqueduct_gpu::opcodes::FrameOp::SetCullMode {
+                cull_vals.push(u32::from_le_bytes(body.try_into().unwrap()));
+            }
+        }
+        assert_eq!(cull_vals, vec![vk::CullModeFlags::BACK.as_raw(), 0]);
+
+        // 4. Static depthCompareOp (e.g. NEVER) is preserved even when static depth_test_enable=false.
+        dev_ref.shaders.lock().unwrap().insert(11, AtriumShaderModule {
+            shader_id: Some(aqueduct_gpu::ids::ResourceId(66)),
+            bytecode_hash: [0x66; 32],
+            local_size: None,
+            ssbo_binding_count: 0,
+            workgroup_size: 1,
+            uses_barrier: false,
+            vs_varying_bytes: 0,
+            uses_implicit_lod: false,
+            uses_derivatives: false,
+            writes_frag_depth: false,
+        });
+        let vs_stage = [vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vk::ShaderModule::from_raw(11))];
+        let vi_empty = vk::PipelineVertexInputStateCreateInfo::default();
+        let ds_never = vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(false)
+            .depth_write_enable(false)
+            .depth_compare_op(vk::CompareOp::NEVER);
+        let gp_depth = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&vs_stage)
+            .vertex_input_state(&vi_empty)
+            .depth_stencil_state(&ds_never);
+        let (_, blob_bytes, _) = unsafe { build_tier2_pipeline_blob(dev_ref, &gp_depth) }.unwrap();
+        let decoded: aqueduct_gpu::Tier2PipelineStateBlob =
+            postcard::from_bytes(&blob_bytes).unwrap();
+        let d = decoded.depth.expect("depth state must be preserved when p_depth_stencil_state is non-null");
+        assert!(!d.test_enable);
+        assert_eq!(d.compare_op, aqueduct_gpu::Tier2CompareOp::Never);
+
+        unsafe {
+            vkDestroyCommandPool(dev, cp, std::ptr::null());
             vkDestroyDevice(dev, std::ptr::null());
         }
     }

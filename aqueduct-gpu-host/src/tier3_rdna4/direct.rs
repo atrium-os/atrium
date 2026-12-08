@@ -961,7 +961,7 @@ mod hw {
         validate_indirect_draw_params, validate_resolve_image_cmd, validate_sbt_region,
         vk_format_to_image_kind, vs_push_sgpr_offset, AccelDescSource, BlasLookupInfo,
         BoundDescriptors, DirectImageKind, DynamicGraphicsOverrides, ImageDescSource,
-        ImageLayoutInfo, PreparedRtPipeline, MAX_IMAGE_BYTES, MAX_RT_VARIANTS,
+        ImageLayoutInfo, PreparedRtPipeline, SlabFreeList, MAX_IMAGE_BYTES, MAX_RT_VARIANTS,
     };
     use super::super::isa_cache;
     use super::super::BACKEND_ID;
@@ -1145,6 +1145,15 @@ mod hw {
         })
     }
 
+    fn fast_as_build_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("ATRIUM_RDNA4_FAST_AS_BUILD")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        })
+    }
+
     const FAST_CLEAR_PUSH_SLOTS: usize = 256;
     const FAST_CLEAR_PUSH_SLOT_BYTES: usize = 32;
     const FAST_CLEAR_PUSH_BYTES: u64 = (FAST_CLEAR_PUSH_SLOTS * FAST_CLEAR_PUSH_SLOT_BYTES) as u64;
@@ -1169,16 +1178,51 @@ mod hw {
     const VB_TABLE_RING_BYTES: u64 = (VB_TABLE_RING_SLOTS * VB_TABLE_SLOT_BYTES) as u64;
     const UPDATE_UPLOAD_RING_BYTES: u64 = 1024 * 1024;
     const XFER_BO_BYTES: u64 = 256 * 1024;
+    const VRAM_SLAB_BYTES: u64 = 4 * 1024 * 1024;
+    const VRAM_SLAB_MAX_ALLOC: u64 = 256 * 1024;
+    const STAGING_SLAB_BYTES: u64 = 1024 * 1024;
+    const STAGING_SLAB_MAX_ALLOC: u64 = 64 * 1024;
+    const BUFFER_SHADOW_MAX_BYTES: u64 = 256 * 1024;
     const DEFAULT_CMD_BO_BYTES: u64 = 128 * 1024;
     const SUBMIT_DEADLINE_NS: u32 = 0;
     const WAIT_TIMEOUT_MS: u32 = 5_000;
 
-    struct DirectBuffer {
+    struct BufferSlab {
         // Drop mapped view BEFORE destroying the underlying BO.
         mapped: Option<MappedBo>,
         bo: Bo<'static>,
+        base_va: u64,
+        free: SlabFreeList,
+    }
+
+    enum BufferBacking {
+        Dedicated {
+            // Drop mapped view BEFORE destroying the underlying BO.
+            mapped: Option<MappedBo>,
+            bo: Bo<'static>,
+        },
+        VramSlab {
+            offset: u64,
+            size: u64,
+        },
+        StagingSlab {
+            offset: u64,
+            size: u64,
+        },
+    }
+
+    struct BufferShadow {
+        bytes: Vec<u8>,
+        valid_end: usize,
+    }
+
+    struct DirectBuffer {
+        backing: BufferBacking,
+        base_va: u64,
         logical_size: u64,
         is_vram: bool,
+        gpu_touched: bool,
+        shadow: Option<BufferShadow>,
     }
 
     struct DirectTarget {
@@ -1342,6 +1386,8 @@ mod hw {
         sbt_coalesce_bo: Option<(Option<MappedBo>, Bo<'static>, u64)>,
         upload_bo: Option<(Option<MappedBo>, Bo<'static>)>,
         xfer_bo: Option<(Option<MappedBo>, Bo<'static>)>,
+        vram_slab: Option<BufferSlab>,
+        staging_slab: Option<BufferSlab>,
         cmd_bo: Option<(Option<MappedBo>, Bo<'static>, u64)>,
         exec_slab: Option<ExecSlab>,
         retired_exec_slabs: Vec<ExecSlab>,
@@ -1378,6 +1424,8 @@ mod hw {
             self.sbt_coalesce_bo = None;
             self.upload_bo = None;
             self.xfer_bo = None;
+            self.vram_slab = None;
+            self.staging_slab = None;
             self.cmd_bo = None;
             self.exec_slab = None;
             self.retired_exec_slabs.clear();
@@ -1751,6 +1799,143 @@ mod hw {
             Ok(self.xfer_bo.as_ref().expect("xfer_bo initialized").1.gpu_va())
         }
 
+        fn ensure_vram_slab(&mut self) -> Result<(), String> {
+            if self.vram_slab.is_none() {
+                let bo = self
+                    .vm
+                    .alloc(VRAM_SLAB_BYTES, BO_VRAM)
+                    .map_err(|e| format!("vram_slab alloc failed: {e}"))?;
+                let base_va = bo.gpu_va();
+                // SAFETY: `DirectState::drop` clears `buffers` and `vram_slab` before `vm`/`gpu`.
+                let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
+                self.vram_slab = Some(BufferSlab {
+                    mapped: None,
+                    bo: bo_static,
+                    base_va,
+                    free: SlabFreeList::new(VRAM_SLAB_BYTES),
+                });
+            }
+            Ok(())
+        }
+
+        fn ensure_staging_slab(&mut self) -> Result<(), String> {
+            if self.staging_slab.is_none() {
+                let bo = self
+                    .vm
+                    .alloc(STAGING_SLAB_BYTES, 0)
+                    .map_err(|e| format!("staging_slab alloc failed: {e}"))?;
+                let base_va = bo.gpu_va();
+                let mapped = bo.mmap(true).ok();
+                // SAFETY: `DirectState::drop` clears `buffers` and `staging_slab` before `vm`/`gpu`.
+                let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
+                self.staging_slab = Some(BufferSlab {
+                    mapped,
+                    bo: bo_static,
+                    base_va,
+                    free: SlabFreeList::new(STAGING_SLAB_BYTES),
+                });
+            }
+            Ok(())
+        }
+
+        fn mark_gpu_shader_ran(&mut self) {
+            for buf in self.buffers.values_mut() {
+                buf.gpu_touched = true;
+                buf.shadow = None;
+            }
+        }
+
+        fn update_buffer_shadow_range(
+            buf: &mut DirectBuffer,
+            start: usize,
+            data: &[u8],
+            logical_size: usize,
+        ) {
+            if data.is_empty() {
+                return;
+            }
+            if !fast_as_build_enabled()
+                || buf.gpu_touched
+                || buf.logical_size > BUFFER_SHADOW_MAX_BYTES
+                || start.saturating_add(data.len()) > logical_size
+            {
+                buf.shadow = None;
+                return;
+            }
+            let end = start + data.len();
+            match buf.shadow.as_mut() {
+                Some(sh) => {
+                    if start > sh.valid_end {
+                        buf.shadow = None;
+                        return;
+                    }
+                    let new_end = sh.valid_end.max(end);
+                    if sh.bytes.len() < new_end {
+                        sh.bytes.resize(new_end, 0);
+                    }
+                    sh.bytes[start..end].copy_from_slice(data);
+                    sh.valid_end = new_end;
+                }
+                None => {
+                    if start == 0 {
+                        let mut bytes = vec![0u8; end];
+                        bytes.copy_from_slice(data);
+                        buf.shadow = Some(BufferShadow {
+                            bytes,
+                            valid_end: end,
+                        });
+                    }
+                }
+            }
+        }
+
+        fn try_read_shadow_copy_source(
+            &self,
+            src_id: ResourceId,
+            offset: u64,
+            len: usize,
+        ) -> Option<Vec<u8>> {
+            let start = usize::try_from(offset).ok()?;
+            let end = start.checked_add(len)?;
+            let buf = self.buffers.get(&src_id)?;
+            if buf.gpu_touched || u64::try_from(end).ok()? > buf.logical_size {
+                return None;
+            }
+            match &buf.backing {
+                BufferBacking::Dedicated { mapped, bo } => {
+                    if let Some(m) = mapped.as_ref() {
+                        Some(m.as_slice()[start..end].to_vec())
+                    } else if !buf.is_vram {
+                        let mut out = vec![0u8; len];
+                        bo.read(offset, &mut out).ok()?;
+                        Some(out)
+                    } else if let Some(sh) = buf.shadow.as_ref().filter(|s| end <= s.valid_end) {
+                        Some(sh.bytes[start..end].to_vec())
+                    } else {
+                        None
+                    }
+                }
+                BufferBacking::StagingSlab { offset: slab_off, .. } => {
+                    let slab = self.staging_slab.as_ref()?;
+                    let s_off = slab_off.checked_add(offset)?;
+                    if let Some(m) = slab.mapped.as_ref() {
+                        let m_start = usize::try_from(s_off).ok()?;
+                        let m_end = m_start.checked_add(len)?;
+                        Some(m.as_slice()[m_start..m_end].to_vec())
+                    } else {
+                        let mut out = vec![0u8; len];
+                        slab.bo.read(s_off, &mut out).ok()?;
+                        Some(out)
+                    }
+                }
+                BufferBacking::VramSlab { .. } => buf
+                    .shadow
+                    .as_ref()
+                    .filter(|s| end <= s.valid_end)
+                    .map(|sh| sh.bytes[start..end].to_vec()),
+            }
+        }
+
         fn stage_upload_bytes(&mut self, offset: usize, data: &[u8]) -> Result<u64, String> {
             let end = offset
                 .checked_add(data.len())
@@ -2022,8 +2207,7 @@ mod hw {
                 return Err(format!("offset {offset} exceeds buffer {id} size"));
             }
             let va = buf
-                .bo
-                .gpu_va()
+                .base_va
                 .checked_add(offset)
                 .ok_or("buffer VA overflow")?;
             Ok((va, buf.logical_size - offset))
@@ -2036,7 +2220,7 @@ mod hw {
         ) -> Result<(ResourceId, u64, u64, u64), String> {
             let req_end = va.checked_add(size).ok_or("VA range overflow")?;
             for (&id, buf) in &self.buffers {
-                let base = buf.bo.gpu_va();
+                let base = buf.base_va;
                 let end = base.saturating_add(buf.logical_size);
                 if va >= base && req_end <= end {
                     return Ok((id, va - base, base, buf.logical_size));
@@ -2068,29 +2252,59 @@ mod hw {
             if data.is_empty() {
                 return Ok(());
             }
-            let (is_vram, dst_base) = {
+            let start = usize::try_from(offset).map_err(|_| "buffer offset overflow")?;
+            let (slab_off, dst_base) = {
                 let buf = self
                     .buffers
                     .get_mut(&id)
                     .ok_or_else(|| format!("unknown native buffer {}", id.raw()))?;
-                let start = usize::try_from(offset).map_err(|_| "buffer offset overflow")?;
                 let _end = offset
                     .checked_add(data.len() as u64)
                     .filter(|&e| e <= buf.logical_size)
                     .ok_or("native buffer write out of range")?;
-                if let Some(m) = buf.mapped.as_mut() {
-                    m.as_mut_slice()[start..start + data.len()].copy_from_slice(data);
+                let logical = usize::try_from(buf.logical_size).unwrap_or(usize::MAX);
+                if buf.is_vram {
+                    Self::update_buffer_shadow_range(buf, start, data, logical);
+                }
+                match &mut buf.backing {
+                    BufferBacking::Dedicated { mapped, bo } => {
+                        if let Some(m) = mapped.as_mut() {
+                            m.as_mut_slice()[start..start + data.len()].copy_from_slice(data);
+                            return Ok(());
+                        }
+                        if !buf.is_vram {
+                            return bo
+                                .write(offset, data)
+                                .map_err(|e| format!("bo.write failed: {e}"));
+                        }
+                        (None, buf.base_va)
+                    }
+                    BufferBacking::StagingSlab { offset: slab_off, .. } => (Some(*slab_off), buf.base_va),
+                    BufferBacking::VramSlab { .. } => (None, buf.base_va),
+                }
+            };
+            if let Some(slab_base) = slab_off {
+                let s_off = slab_base
+                    .checked_add(offset)
+                    .ok_or("staging slab write offset overflow")?;
+                let slab = self
+                    .staging_slab
+                    .as_mut()
+                    .ok_or("staging_slab missing for StagingSlab buffer")?;
+                if let Some(m) = slab.mapped.as_mut() {
+                    let s_idx = usize::try_from(s_off).map_err(|_| "staging slab offset overflow")?;
+                    let e_idx = s_idx
+                        .checked_add(data.len())
+                        .filter(|&e| e <= m.as_slice().len())
+                        .ok_or("staging slab write out of range")?;
+                    m.as_mut_slice()[s_idx..e_idx].copy_from_slice(data);
                     return Ok(());
                 }
-                if !buf.is_vram {
-                    return buf
-                        .bo
-                        .write(offset, data)
-                        .map_err(|e| format!("bo.write failed: {e}"));
-                }
-                (true, buf.bo.gpu_va())
-            };
-            let _ = is_vram;
+                return slab
+                    .bo
+                    .write(s_off, data)
+                    .map_err(|e| format!("staging_slab bo.write failed: {e}"));
+            }
             let dst_va = dst_base
                 .checked_add(offset)
                 .ok_or("vram buffer write VA overflow")?;
@@ -2120,7 +2334,7 @@ mod hw {
         fn read_buffer_range(&mut self, id: ResourceId, offset: u64, size: u64) -> Result<Vec<u8>, String> {
             let len = usize::try_from(size).map_err(|_| "buffer read length overflow")?;
             let start = usize::try_from(offset).map_err(|_| "buffer offset overflow")?;
-            let (is_vram, src_base) = {
+            let (slab_off, src_base) = {
                 let buf = self
                     .buffers
                     .get(&id)
@@ -2132,19 +2346,51 @@ mod hw {
                 if len == 0 {
                     return Ok(Vec::new());
                 }
-                if let Some(m) = buf.mapped.as_ref() {
-                    return Ok(m.as_slice()[start..start + len].to_vec());
+                if fast_as_build_enabled() && !buf.gpu_touched {
+                    if let Some(sh) = buf.shadow.as_ref().filter(|s| start + len <= s.valid_end) {
+                        return Ok(sh.bytes[start..start + len].to_vec());
+                    }
                 }
-                if !buf.is_vram {
-                    let mut out = vec![0u8; len];
-                    buf.bo
-                        .read(offset, &mut out)
-                        .map_err(|e| format!("bo.read failed: {e}"))?;
+                match &buf.backing {
+                    BufferBacking::Dedicated { mapped, bo } => {
+                        if let Some(m) = mapped.as_ref() {
+                            return Ok(m.as_slice()[start..start + len].to_vec());
+                        }
+                        if !buf.is_vram {
+                            let mut out = vec![0u8; len];
+                            bo.read(offset, &mut out)
+                                .map_err(|e| format!("bo.read failed: {e}"))?;
+                            return Ok(out);
+                        }
+                        (None, buf.base_va)
+                    }
+                    BufferBacking::StagingSlab { offset: slab_off, .. } => (Some(*slab_off), buf.base_va),
+                    BufferBacking::VramSlab { .. } => (None, buf.base_va),
+                }
+            };
+            if let Some(slab_base) = slab_off {
+                let s_off = slab_base
+                    .checked_add(offset)
+                    .ok_or("staging slab read offset overflow")?;
+                let slab = self
+                    .staging_slab
+                    .as_ref()
+                    .ok_or("staging_slab missing for StagingSlab buffer")?;
+                let mut out = vec![0u8; len];
+                if let Some(m) = slab.mapped.as_ref() {
+                    let s_idx = usize::try_from(s_off).map_err(|_| "staging slab offset overflow")?;
+                    let e_idx = s_idx
+                        .checked_add(len)
+                        .filter(|&e| e <= m.as_slice().len())
+                        .ok_or("staging slab read out of range")?;
+                    out.copy_from_slice(&m.as_slice()[s_idx..e_idx]);
                     return Ok(out);
                 }
-                (true, buf.bo.gpu_va())
-            };
-            let _ = is_vram;
+                slab.bo
+                    .read(s_off, &mut out)
+                    .map_err(|e| format!("staging_slab bo.read failed: {e}"))?;
+                return Ok(out);
+            }
             let src_va = src_base
                 .checked_add(offset)
                 .ok_or("vram buffer read VA overflow")?;
@@ -3849,6 +4095,8 @@ mod hw {
                 sbt_coalesce_bo: None,
                 upload_bo: None,
                 xfer_bo: None,
+                vram_slab: None,
+                staging_slab: None,
                 cmd_bo: None,
                 exec_slab: None,
                 retired_exec_slabs: Vec::new(),
@@ -3862,6 +4110,10 @@ mod hw {
             if vram_dma_xfer_enabled() {
                 state.ensure_xfer_bo()?;
                 state.ensure_upload_bo()?;
+                if fast_as_build_enabled() {
+                    state.ensure_vram_slab()?;
+                    state.ensure_staging_slab()?;
+                }
             }
 
             Ok(Self {
@@ -3958,8 +4210,7 @@ mod hw {
                 .buffers
                 .get(&plan.vertex_buffer_id)
                 .ok_or("missing vertex buffer")?
-                .bo
-                .gpu_va();
+                .base_va;
             let vertex_va = vertex_base_va
                 .checked_add(plan.vertex_offset)
                 .ok_or("vertex_va overflow")?;
@@ -4968,7 +5219,7 @@ mod hw {
             let mut desc_slab_cursor: usize = 0;
             let mut vb_table_slot: usize = 0;
             let mut upload_cursor: usize = 0;
-            let mut last_blend_constants: Option<[f32; 4]> = None;
+            let mut last_dyn_state = DynamicGraphicsOverrides::default();
             let mut last_viewport: Option<Viewport> = None;
             let mut last_scissor: Option<Scissor> = None;
             let mut bound_vbs: HashMap<u32, (u64, u64)> = HashMap::new();
@@ -5194,10 +5445,7 @@ mod hw {
                             pending_fast_clear: false,
                             viewport: last_viewport.unwrap_or_else(|| Viewport::full(width, height)),
                             scissor: last_scissor.unwrap_or_else(|| Scissor::full(width, height)),
-                            dyn_state: DynamicGraphicsOverrides {
-                                blend_constants: last_blend_constants,
-                                ..DynamicGraphicsOverrides::default()
-                            },
+                            dyn_state: last_dyn_state.clone(),
                             dirty_pipeline: true,
                             desc_dirty: true,
                             vb_dirty: true,
@@ -5342,6 +5590,7 @@ mod hw {
                             3 => CullMode::FrontAndBack,
                             _ => return Err(format!("invalid VkCullModeFlags {raw}")),
                         };
+                        last_dyn_state.cull_mode = Some(cm);
                         if let Some(ref mut rp) = active_rp {
                             rp.dyn_state.cull_mode = Some(cm);
                             rp.dirty_pipeline = true;
@@ -5354,6 +5603,7 @@ mod hw {
                             1 => FrontFace::Clockwise,
                             _ => return Err(format!("invalid VkFrontFace {raw}")),
                         };
+                        last_dyn_state.front_face = Some(ff);
                         if let Some(ref mut rp) = active_rp {
                             rp.dyn_state.front_face = Some(ff);
                             rp.dirty_pipeline = true;
@@ -5370,6 +5620,7 @@ mod hw {
                             5 => PrimitiveTopology::TriangleFan,
                             _ => return Err(format!("unsupported VkPrimitiveTopology {raw}")),
                         };
+                        last_dyn_state.topology = Some(top);
                         if let Some(ref mut rp) = active_rp {
                             rp.dyn_state.topology = Some(top);
                             rp.dirty_pipeline = true;
@@ -5377,6 +5628,7 @@ mod hw {
                     }
                     FrameOp::SetDepthTestEnable => {
                         let [raw] = words_exact::<1>(body, "SetDepthTestEnable")?;
+                        last_dyn_state.depth_test_enable = Some(raw != 0);
                         if let Some(ref mut rp) = active_rp {
                             rp.dyn_state.depth_test_enable = Some(raw != 0);
                             rp.dirty_pipeline = true;
@@ -5384,6 +5636,7 @@ mod hw {
                     }
                     FrameOp::SetDepthWriteEnable => {
                         let [raw] = words_exact::<1>(body, "SetDepthWriteEnable")?;
+                        last_dyn_state.depth_write_enable = Some(raw != 0);
                         if let Some(ref mut rp) = active_rp {
                             rp.dyn_state.depth_write_enable = Some(raw != 0);
                             rp.dirty_pipeline = true;
@@ -5392,6 +5645,7 @@ mod hw {
                     FrameOp::SetDepthCompareOp => {
                         let [raw] = words_exact::<1>(body, "SetDepthCompareOp")?;
                         let cmp = map_vk_compare_op(raw)?;
+                        last_dyn_state.depth_compare_op = Some(cmp);
                         if let Some(ref mut rp) = active_rp {
                             rp.dyn_state.depth_compare_op = Some(cmp);
                             rp.dirty_pipeline = true;
@@ -5399,6 +5653,7 @@ mod hw {
                     }
                     FrameOp::SetDepthBoundsTestEnable => {
                         let [raw] = words_exact::<1>(body, "SetDepthBoundsTestEnable")?;
+                        last_dyn_state.depth_bounds_test_enable = Some(raw != 0);
                         if let Some(ref mut rp) = active_rp {
                             rp.dyn_state.depth_bounds_test_enable = Some(raw != 0);
                             rp.dirty_pipeline = true;
@@ -5411,6 +5666,7 @@ mod hw {
                         if !min_f.is_finite() || !max_f.is_finite() {
                             return Err("SetDepthBounds values must be finite".into());
                         }
+                        last_dyn_state.depth_bounds = Some((min_f, max_f));
                         if let Some(ref mut rp) = active_rp {
                             rp.dyn_state.depth_bounds = Some((min_f, max_f));
                             rp.dirty_pipeline = true;
@@ -5418,6 +5674,7 @@ mod hw {
                     }
                     FrameOp::SetRasterizerDiscardEnable => {
                         let [raw] = words_exact::<1>(body, "SetRasterizerDiscardEnable")?;
+                        last_dyn_state.rasterizer_discard_enable = Some(raw != 0);
                         if let Some(ref mut rp) = active_rp {
                             rp.dyn_state.rasterizer_discard_enable = Some(raw != 0);
                             rp.dirty_pipeline = true;
@@ -5425,6 +5682,7 @@ mod hw {
                     }
                     FrameOp::SetStencilTestEnable => {
                         let [raw] = words_exact::<1>(body, "SetStencilTestEnable")?;
+                        last_dyn_state.stencil_test_enable = Some(raw != 0);
                         if let Some(ref mut rp) = active_rp {
                             rp.dyn_state.stencil_test_enable = Some(raw != 0);
                             rp.dirty_pipeline = true;
@@ -5439,6 +5697,12 @@ mod hw {
                             map_vk_stencil_op(dfail)?,
                             map_vk_compare_op(cmp)?,
                         );
+                        if mask & 1 != 0 {
+                            last_dyn_state.stencil_front_op = Some(ops);
+                        }
+                        if mask & 2 != 0 {
+                            last_dyn_state.stencil_back_op = Some(ops);
+                        }
                         if let Some(ref mut rp) = active_rp {
                             if mask & 1 != 0 {
                                 rp.dyn_state.stencil_front_op = Some(ops);
@@ -5452,6 +5716,11 @@ mod hw {
                     FrameOp::SetStencilCompareMask => {
                         let [face, val] = words_exact::<2>(body, "SetStencilCompareMask")?;
                         let m = (val & 0xff) as u8;
+                        let prev_last = last_dyn_state.stencil_compare_mask.unwrap_or((None, None));
+                        last_dyn_state.stencil_compare_mask = Some((
+                            if face & 1 != 0 { Some(m) } else { prev_last.0 },
+                            if face & 2 != 0 { Some(m) } else { prev_last.1 },
+                        ));
                         if let Some(ref mut rp) = active_rp {
                             let prev = rp.dyn_state.stencil_compare_mask.unwrap_or((None, None));
                             rp.dyn_state.stencil_compare_mask = Some((
@@ -5464,6 +5733,11 @@ mod hw {
                     FrameOp::SetStencilWriteMask => {
                         let [face, val] = words_exact::<2>(body, "SetStencilWriteMask")?;
                         let m = (val & 0xff) as u8;
+                        let prev_last = last_dyn_state.stencil_write_mask.unwrap_or((None, None));
+                        last_dyn_state.stencil_write_mask = Some((
+                            if face & 1 != 0 { Some(m) } else { prev_last.0 },
+                            if face & 2 != 0 { Some(m) } else { prev_last.1 },
+                        ));
                         if let Some(ref mut rp) = active_rp {
                             let prev = rp.dyn_state.stencil_write_mask.unwrap_or((None, None));
                             rp.dyn_state.stencil_write_mask = Some((
@@ -5476,6 +5750,11 @@ mod hw {
                     FrameOp::SetStencilReference => {
                         let [face, val] = words_exact::<2>(body, "SetStencilReference")?;
                         let r = (val & 0xff) as u8;
+                        let prev_last = last_dyn_state.stencil_reference.unwrap_or((None, None));
+                        last_dyn_state.stencil_reference = Some((
+                            if face & 1 != 0 { Some(r) } else { prev_last.0 },
+                            if face & 2 != 0 { Some(r) } else { prev_last.1 },
+                        ));
                         if let Some(ref mut rp) = active_rp {
                             let prev = rp.dyn_state.stencil_reference.unwrap_or((None, None));
                             rp.dyn_state.stencil_reference = Some((
@@ -5487,6 +5766,7 @@ mod hw {
                     }
                     FrameOp::SetDepthBiasEnable => {
                         let [raw] = words_exact::<1>(body, "SetDepthBiasEnable")?;
+                        last_dyn_state.depth_bias_enable = Some(raw != 0);
                         if let Some(ref mut rp) = active_rp {
                             rp.dyn_state.depth_bias_enable = Some(raw != 0);
                             rp.dirty_pipeline = true;
@@ -5503,17 +5783,20 @@ mod hw {
                         {
                             return Err("SetDepthBias values must be finite".into());
                         }
+                        let db = DepthBiasState {
+                            constant_factor,
+                            clamp,
+                            slope_factor,
+                        };
+                        last_dyn_state.depth_bias = Some(db);
                         if let Some(ref mut rp) = active_rp {
-                            rp.dyn_state.depth_bias = Some(DepthBiasState {
-                                constant_factor,
-                                clamp,
-                                slope_factor,
-                            });
+                            rp.dyn_state.depth_bias = Some(db);
                             rp.dirty_pipeline = true;
                         }
                     }
                     FrameOp::SetPrimitiveRestartEnable => {
                         let [raw] = words_exact::<1>(body, "SetPrimitiveRestartEnable")?;
+                        last_dyn_state.primitive_restart_enable = Some(raw != 0);
                         if let Some(ref mut rp) = active_rp {
                             rp.dyn_state.primitive_restart_enable = Some(raw != 0);
                             rp.dirty_pipeline = true;
@@ -5525,7 +5808,7 @@ mod hw {
                         if !cmd.constants.iter().all(|c| c.is_finite()) {
                             return Err("SetBlendConstants values must be finite".into());
                         }
-                        last_blend_constants = Some(cmd.constants);
+                        last_dyn_state.blend_constants = Some(cmd.constants);
                         if let Some(ref mut rp) = active_rp {
                             rp.dyn_state.blend_constants = Some(cmd.constants);
                             if let Some(ref mut b) = rp.rp_builder {
@@ -5648,6 +5931,7 @@ mod hw {
                     }
                     FrameOp::Draw => {
                         let cmd = DrawCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        st.mark_gpu_shader_ran();
                         let rp = active_rp
                             .as_mut()
                             .ok_or("Draw outside active render pass")?;
@@ -5683,6 +5967,7 @@ mod hw {
                     }
                     FrameOp::DrawIndexed => {
                         let cmd = DrawIndexedCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        st.mark_gpu_shader_ran();
                         let (ib_va, ib_rem, index_type) =
                             bound_ib.ok_or("DrawIndexed without BindIndexBuf")?;
                         let elem_bytes = match index_type {
@@ -5740,6 +6025,7 @@ mod hw {
                         if body.len() != 24 {
                             return Err(format!("DrawIndirect length {} != 24", body.len()));
                         }
+                        st.mark_gpu_shader_ran();
                         let buf_id = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
                         let off = u64::from_le_bytes([
                             body[8], body[9], body[10], body[11], body[12], body[13], body[14],
@@ -5789,6 +6075,7 @@ mod hw {
                     FrameOp::DrawIndexedIndirect => {
                         let cmd = DrawIndexedIndirectCmd::from_bytes(body)
                             .map_err(|e| e.to_string())?;
+                        st.mark_gpu_shader_ran();
                         let (ib_va, ib_rem, index_type) =
                             bound_ib.ok_or("DrawIndexedIndirect without BindIndexBuf")?;
                         let elem_bytes = match index_type {
@@ -5844,6 +6131,7 @@ mod hw {
                     FrameOp::DrawIndirectCount => {
                         let cmd =
                             DrawIndirectCountCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        st.mark_gpu_shader_ran();
                         if cmd.stride < 16 || cmd.stride % 4 != 0 {
                             return Err("DrawIndirectCount invalid stride".into());
                         }
@@ -5896,6 +6184,7 @@ mod hw {
                     FrameOp::DrawIndexedIndirectCount => {
                         let cmd = DrawIndexedIndirectCountCmd::from_bytes(body)
                             .map_err(|e| e.to_string())?;
+                        st.mark_gpu_shader_ran();
                         if cmd.stride < 20 || cmd.stride % 4 != 0 {
                             return Err("DrawIndexedIndirectCount invalid stride".into());
                         }
@@ -6050,6 +6339,7 @@ mod hw {
                         if active_rp.is_some() {
                             return Err("compute dispatch inside active render pass".into());
                         }
+                        st.mark_gpu_shader_ran();
                         let pid = bound_compute.ok_or("Dispatch without bound compute pipeline")?;
                         let (
                             code_va,
@@ -6272,8 +6562,9 @@ mod hw {
                         let (dst_va, bytes) = {
                             let buf = st
                                 .buffers
-                                .get(&bid)
+                                .get_mut(&bid)
                                 .ok_or_else(|| format!("FillBuffer: unknown buffer {}", bid.raw()))?;
+                            buf.shadow = None;
                             if off > buf.logical_size || off % 4 != 0 {
                                 return Err("FillBuffer: invalid offset".into());
                             }
@@ -6286,8 +6577,7 @@ mod hw {
                             };
                             let bytes = (end - off) & !3u64;
                             let va = buf
-                                .bo
-                                .gpu_va()
+                                .base_va
                                 .checked_add(off)
                                 .ok_or("FillBuffer VA overflow")?;
                             (va, bytes)
@@ -6314,8 +6604,9 @@ mod hw {
                         let dst_va = {
                             let buf = st
                                 .buffers
-                                .get(&bid)
+                                .get_mut(&bid)
                                 .ok_or_else(|| format!("UpdateBuffer: unknown buffer {}", bid.raw()))?;
+                            buf.shadow = None;
                             let end = cmd
                                 .offset
                                 .checked_add(cmd.data.len() as u64)
@@ -6323,8 +6614,7 @@ mod hw {
                             if end > buf.logical_size {
                                 return Err("UpdateBuffer exceeds buffer bounds".into());
                             }
-                            buf.bo
-                                .gpu_va()
+                            buf.base_va
                                 .checked_add(cmd.offset)
                                 .ok_or("UpdateBuffer dst VA overflow")?
                         };
@@ -6634,18 +6924,63 @@ mod hw {
                         validate_copy_buffer(&cmd, |id| {
                             st.buffers.get(&ResourceId(id)).map(|b| b.logical_size)
                         })?;
+                        let src_id = ResourceId(cmd.src_buffer_id);
+                        let dst_id = ResourceId(cmd.dst_buffer_id);
                         let src_base = st
                             .buffers
-                            .get(&ResourceId(cmd.src_buffer_id))
+                            .get(&src_id)
                             .ok_or("CopyBuffer unknown src")?
-                            .bo
-                            .gpu_va();
+                            .base_va;
                         let dst_base = st
                             .buffers
-                            .get(&ResourceId(cmd.dst_buffer_id))
+                            .get(&dst_id)
                             .ok_or("CopyBuffer unknown dst")?
-                            .bo
-                            .gpu_va();
+                            .base_va;
+                        let can_shadow = fast_as_build_enabled()
+                            && src_id != dst_id
+                            && st.buffers.get(&dst_id).is_some_and(|d| {
+                                d.is_vram && !d.gpu_touched && d.logical_size <= BUFFER_SHADOW_MAX_BYTES
+                            });
+                        let mut mirrored: Option<Vec<(usize, Vec<u8>)>> = if can_shadow {
+                            let mut slices = Vec::with_capacity(cmd.regions.len());
+                            let mut ok = true;
+                            for r in &cmd.regions {
+                                if r.size == 0 {
+                                    continue;
+                                }
+                                let Ok(dst_off) = usize::try_from(r.dst_offset) else {
+                                    ok = false;
+                                    break;
+                                };
+                                let Ok(sz_usize) = usize::try_from(r.size) else {
+                                    ok = false;
+                                    break;
+                                };
+                                if let Some(bytes) =
+                                    st.try_read_shadow_copy_source(src_id, r.src_offset, sz_usize)
+                                {
+                                    slices.push((dst_off, bytes));
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok { Some(slices) } else { None }
+                        } else {
+                            None
+                        };
+                        if let Some(slices) = mirrored.take() {
+                            if let Some(dst_buf) = st.buffers.get_mut(&dst_id) {
+                                let logical = usize::try_from(dst_buf.logical_size).unwrap_or(usize::MAX);
+                                for (dst_off, bytes) in slices {
+                                    DirectState::update_buffer_shadow_range(
+                                        dst_buf, dst_off, &bytes, logical,
+                                    );
+                                }
+                            }
+                        } else if let Some(dst_buf) = st.buffers.get_mut(&dst_id) {
+                            dst_buf.shadow = None;
+                        }
                         for r in &cmd.regions {
                             if r.size == 0 {
                                 continue;
@@ -7522,8 +7857,11 @@ mod hw {
                                         && st
                                             .buffers
                                             .get(&dst_buf_id)
-                                            .is_some_and(|b| b.is_vram && b.mapped.is_none());
+                                            .is_some_and(|b| b.is_vram);
                                     if can_batch_vram_dma {
+                                        if let Some(dst_buf) = st.buffers.get_mut(&dst_buf_id) {
+                                            dst_buf.shadow = None;
+                                        }
                                         let aligned_len = built.bytes.len().next_multiple_of(256);
                                         if upload_cursor + aligned_len > UPDATE_UPLOAD_RING_BYTES as usize {
                                             flush_compute(
@@ -7598,6 +7936,7 @@ mod hw {
                         }
                         let cmd = TraceRaysCmd::from_bytes(body).map_err(|e| e.to_string())?;
                         let pid = bound_rt.ok_or("TraceRays without bound RT pipeline")?;
+                        st.mark_gpu_shader_ran();
 
                         if cmd.raygen.device_address == 0
                             || cmd.raygen.size < 4
@@ -8191,25 +8530,94 @@ mod hw {
             {
                 return Err("invalid native buffer id, size, or quota".into());
             }
-            let alloc_size =
-                align_up(size.max(PAGE_SIZE), PAGE_SIZE).ok_or("buffer size overflow")?;
             let is_staging = memory_usage == aqueduct_gpu::payloads::MemoryUsage::Staging as u8;
-            let (bo, is_vram, mapped) = if is_staging {
-                // System/GTT host-visible BO (`flags = 0`, cached `sys_pages` with CPU access).
+            let use_slabs = vram_dma_xfer_enabled() && fast_as_build_enabled();
+            if is_staging {
+                if use_slabs && size <= STAGING_SLAB_MAX_ALLOC {
+                    st.ensure_staging_slab()?;
+                    let slab_alloc = size.next_multiple_of(256);
+                    let sub = st
+                        .staging_slab
+                        .as_mut()
+                        .and_then(|s| s.free.alloc(slab_alloc, 256).map(|off| (off, s.base_va + off)));
+                    if let Some((offset, base_va)) = sub {
+                        st.buffers.insert(
+                            id,
+                            DirectBuffer {
+                                backing: BufferBacking::StagingSlab {
+                                    offset,
+                                    size: slab_alloc,
+                                },
+                                base_va,
+                                logical_size: size,
+                                is_vram: false,
+                                gpu_touched: false,
+                                shadow: None,
+                            },
+                        );
+                        return Ok(());
+                    }
+                }
+                let alloc_size =
+                    align_up(size.max(PAGE_SIZE), PAGE_SIZE).ok_or("buffer size overflow")?;
                 let bo = st
                     .vm
                     .alloc(alloc_size, 0)
                     .map_err(|e| format!("staging buffer vm.alloc failed: {e}"))?;
+                let base_va = bo.gpu_va();
                 let mapped = bo.mmap(true).ok();
-                (bo, false, mapped)
-            } else if vram_dma_xfer_enabled() {
+                // SAFETY: cleared in `DirectState::drop` before `vm`/`gpu`.
+                let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
+                st.buffers.insert(
+                    id,
+                    DirectBuffer {
+                        backing: BufferBacking::Dedicated { mapped, bo: bo_static },
+                        base_va,
+                        logical_size: size,
+                        is_vram: false,
+                        gpu_touched: false,
+                        shadow: None,
+                    },
+                );
+                return Ok(());
+            }
+
+            if use_slabs && size <= VRAM_SLAB_MAX_ALLOC {
+                st.ensure_vram_slab()?;
+                let slab_alloc = size.next_multiple_of(256);
+                let sub = st
+                    .vram_slab
+                    .as_mut()
+                    .and_then(|s| s.free.alloc(slab_alloc, 256).map(|off| (off, s.base_va + off)));
+                if let Some((offset, base_va)) = sub {
+                    st.buffers.insert(
+                        id,
+                        DirectBuffer {
+                            backing: BufferBacking::VramSlab {
+                                offset,
+                                size: slab_alloc,
+                            },
+                            base_va,
+                            logical_size: size,
+                            is_vram: true,
+                            gpu_touched: false,
+                            shadow: None,
+                        },
+                    );
+                    return Ok(());
+                }
+            }
+
+            let alloc_size =
+                align_up(size.max(PAGE_SIZE), PAGE_SIZE).ok_or("buffer size overflow")?;
+            let (bo, mapped) = if vram_dma_xfer_enabled() {
                 // Pure device-local VRAM BO (`BO_VRAM` without `BO_CPU_ACCESS`),
                 // skipping BAR0 fictitious registration and cdev pager mmap.
                 let bo = st
                     .vm
                     .alloc(alloc_size, BO_VRAM)
                     .map_err(|e| format!("vram buffer vm.alloc failed: {e}"))?;
-                (bo, true, None)
+                (bo, None)
             } else {
                 // Legacy path: CPU-visible BAR0 VRAM BO with mmap.
                 let bo = st
@@ -8218,17 +8626,20 @@ mod hw {
                     .or_else(|_| st.vm.alloc(alloc_size, BO_VRAM))
                     .map_err(|e| format!("vram buffer vm.alloc failed: {e}"))?;
                 let mapped = bo.mmap(true).ok();
-                (bo, true, mapped)
+                (bo, mapped)
             };
+            let base_va = bo.gpu_va();
             // SAFETY: cleared in `DirectState::drop` before `vm`/`gpu`.
             let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
             st.buffers.insert(
                 id,
                 DirectBuffer {
-                    mapped,
-                    bo: bo_static,
+                    backing: BufferBacking::Dedicated { mapped, bo: bo_static },
+                    base_va,
                     logical_size: size,
-                    is_vram,
+                    is_vram: true,
+                    gpu_touched: false,
+                    shadow: None,
                 },
             );
             Ok(())
@@ -8237,7 +8648,21 @@ mod hw {
         fn buffer_destroyed(&self, id: ResourceId) {
             if let Ok(mut st) = self.state() {
                 st.accel_structs.retain(|_, a| a.buffer_id != id);
-                st.buffers.remove(&id);
+                if let Some(buf) = st.buffers.remove(&id) {
+                    match buf.backing {
+                        BufferBacking::Dedicated { .. } => {}
+                        BufferBacking::VramSlab { offset, size } => {
+                            if let Some(slab) = st.vram_slab.as_mut() {
+                                slab.free.free(offset, size);
+                            }
+                        }
+                        BufferBacking::StagingSlab { offset, size } => {
+                            if let Some(slab) = st.staging_slab.as_mut() {
+                                slab.free.free(offset, size);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -8265,7 +8690,7 @@ mod hw {
                 .buffers
                 .get(&buffer_id)
                 .ok_or_else(|| format!("unknown buffer {}", buffer_id.raw()))?;
-            Ok(buf.bo.gpu_va())
+            Ok(buf.base_va)
         }
 
         fn image_create_full(
@@ -11373,6 +11798,60 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("3D dst slice"));
+    }
+
+    #[test]
+    fn wave22_slab_freelist_and_triangle_as_size_estimate() {
+        use super::super::direct_wave_a::{estimate_as_build_sizes, SlabFreeList};
+        use aqueduct_gpu::payloads::{
+            AccelerationStructureKind, AsBuildGeometryDesc, AsBuildSizesPayload,
+        };
+
+        // 1. SlabFreeList: allocate, free, coalesce, and bounds checks.
+        let mut freelist = SlabFreeList::new(1024);
+        assert_eq!(freelist.alloc(0, 256), None);
+        assert_eq!(freelist.alloc(256, 0), None);
+        let a = freelist.alloc(256, 256).unwrap();
+        let b = freelist.alloc(256, 256).unwrap();
+        let c = freelist.alloc(512, 256).unwrap();
+        assert_eq!((a, b, c), (0, 256, 512));
+        assert_eq!(freelist.alloc(256, 256), None);
+        freelist.free(a, 256);
+        freelist.free(b, 256); // coalesces with `a` into 0..512
+        let d = freelist.alloc(512, 256).unwrap();
+        assert_eq!(d, 0);
+        freelist.free(d, 512);
+        freelist.free(c, 512); // coalesces back into 0..1024
+        assert_eq!(freelist.alloc(1024, 256), Some(0));
+
+        // 2. Tighter triangle BLAS estimate (< AABB/TLAS per-prim estimate), scratch == 4096.
+        let tri_req = AsBuildSizesPayload {
+            kind: AccelerationStructureKind::BottomLevel,
+            build_flags: 0,
+            build_type: 0,
+            geometries: vec![AsBuildGeometryDesc {
+                geometry_type: 0,
+                flags: 1,
+                max_primitive_count: 512,
+                max_vertex: 1535,
+                vertex_format: 106,
+                index_type: u32::MAX,
+            }],
+        };
+        let tri_sz = estimate_as_build_sizes(&tri_req).unwrap();
+        assert_eq!(tri_sz.build_scratch_size, 4096);
+        assert_eq!(tri_sz.update_scratch_size, 4096);
+        assert_eq!(tri_sz.acceleration_structure_size, 50_176);
+
+        let aabb_req = AsBuildSizesPayload {
+            geometries: vec![AsBuildGeometryDesc {
+                geometry_type: 1,
+                ..tri_req.geometries[0]
+            }],
+            ..tri_req
+        };
+        let aabb_sz = estimate_as_build_sizes(&aabb_req).unwrap();
+        assert!(aabb_sz.acceleration_structure_size > tri_sz.acceleration_structure_size);
     }
 
     #[test]
