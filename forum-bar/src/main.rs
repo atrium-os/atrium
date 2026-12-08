@@ -15,6 +15,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 mod background;
+mod game_mode;
 mod network;
 mod vpn;
 mod bluetooth;
@@ -165,6 +166,10 @@ struct BarView {
     app_menu: Mutable<Option<AppMenuShown>>,
     /// Set after picking an app menu entry so the main loop refreshes promptly.
     app_menu_stale: Arc<AtomicBool>,
+    /// Active Game Mode lease state from `moderamend-status.sock` (fail-open).
+    game_mode: Mutable<game_mode::GameModeShown>,
+    /// Clicking the Game Mode chip sends `Intent::GameMode { Toggle }`.
+    want_game_mode: Mutable<bool>,
 }
 
 /// Focused app's top-bar menu sections plus persistent `MenuState`s.
@@ -433,6 +438,8 @@ enum Shed {
     Idle,
     /// Light/dark and Lock: into the overflow menu.
     Actions,
+    /// Subtle Game Mode indicator chip (`moderamend-status.sock`).
+    GameMode,
     /// The surface chips (the dock and overview reach them too).
     Surfaces,
     /// The word "atrium" (the mark stays).
@@ -539,10 +546,17 @@ impl BarView {
             + 7.0
             + text_w(&format!("#{ws_hash}"), font::MONO, type_size::XS, Weight::Regular);
         let one = |g: char| row_gap + glyph(g, 15.0).max(22.0);
+        let gm_w = if self.game_mode.get_cloned().active {
+            gap + 2.0 * 9.0 + glyph(phosphor::GAME_CONTROLLER, 13.0) + 6.0
+                + text_w("Game Mode", font::SANS, type_size::XS, Weight::Regular)
+        } else {
+            0.0
+        };
         let opt_r = [
             (Shed::NowLine, now_line),
             (Shed::Idle, one(phosphor::BATTERY_CHARGING) + one(phosphor::PULSE) + one(phosphor::BELL)),
             (Shed::Actions, one(phosphor::MOON) + one(phosphor::LOCK_SIMPLE)),
+            (Shed::GameMode, gm_w),
             (Shed::Space, space_w),
             (Shed::Date, (date - time).max(0.0)),
         ];
@@ -836,6 +850,33 @@ impl View for BarView {
             .pad(10.0)
             .on_click(|| {})
             .render(ctx);
+        }
+
+        // Game Mode indicator chip (`moderamend-status.sock`, zero extra `accent_fill` CTA).
+        {
+            let gm = self.game_mode.get_cloned();
+            if gm.active && !gone(Shed::GameMode) {
+                let want = self.want_game_mode.clone();
+                Chip::new(
+                    shell::SPACE_CHIP_H,
+                    Draw(move |ctx: &mut Ctx| {
+                        let t = ctx.theme;
+                        Glyph::new(phosphor::GAME_CONTROLLER)
+                            .size(13.0)
+                            .color(t.accent_fg())
+                            .emit(ctx);
+                        Label::new("Game Mode")
+                            .size(type_size::XS)
+                            .color(t.text_primary())
+                            .emit(ctx);
+                    }),
+                )
+                .active(true)
+                .gap(6.0)
+                .pad(9.0)
+                .on_click(move || want.set(true))
+                .render(ctx);
+            }
         }
 
         // Now playing: a note, what it is, and play/pause.
@@ -1596,6 +1637,9 @@ fn main() -> std::io::Result<()> {
     let mut bg_was_open = false;
     let app_menu = Mutable::with_dirty(None, dirty.clone());
     let app_menu_stale = Arc::new(AtomicBool::new(true));
+    let gm_state = Mutable::with_dirty(game_mode::query_status_fail_open(), dirty.clone());
+    let want_game_mode = Mutable::with_dirty(false, dirty.clone());
+    let gm_events = game_mode::follow();
     // The grants handed to apps for their own panels: token, app.
     let mut drawn: Vec<([u8; 16], String)> = Vec::new();
     let dirty_flag = dirty.clone();
@@ -1643,6 +1687,8 @@ fn main() -> std::io::Result<()> {
         more_open: Mutable::new(MenuState::default()),
         app_menu: app_menu.clone(),
         app_menu_stale: app_menu_stale.clone(),
+        game_mode: gm_state.clone(),
+        want_game_mode: want_game_mode.clone(),
     };
     let mut app = App::new_with_flag(view, dirty).with_theme(mode);
 
@@ -1943,6 +1989,19 @@ fn main() -> std::io::Result<()> {
                 control = None;
             }
         }
+        // Game Mode status snapshots (moderamend-status.sock, fail-open).
+        while let Ok(st) = gm_events.try_recv() {
+            if st != gm_state.get_cloned() {
+                gm_state.set(st);
+            }
+        }
+        // The Game Mode chip click: ask forum-wm to toggle Game Mode.
+        if want_game_mode.get() {
+            want_game_mode.set(false);
+            if let Err(e) = game_mode::toggle_via_sock(&forum_ctl::default_socket_path()) {
+                eprintln!("forum-bar: toggle game mode: {e}");
+            }
+        }
         // The moon/sun click: ask the WM to switch the whole system. The
         // change comes back as an appearance event, which repaints the bar.
         if let Some(dark) = want_dark.get() {
@@ -2013,6 +2072,8 @@ mod tests {
             more_open: Mutable::new(MenuState::default()),
             app_menu: Mutable::new(None),
             app_menu_stale: Arc::new(AtomicBool::new(false)),
+            game_mode: Mutable::new(game_mode::GameModeShown::default()),
+            want_game_mode: Mutable::new(false),
         }
     }
 
@@ -2503,6 +2564,90 @@ mod tests {
                 assert!(
                     tree.iter().any(|(_, n)| matches!(n, Node::Text { content, .. } if content == "»")),
                     "narrow 960px bar with 8 app menus should fold overflow into »"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn game_mode_chip_renders_when_active_uses_semantic_tokens_and_toggles() {
+        pergola::text::clear_measurer();
+        let view = sample_view();
+        view.w.set(1280.0);
+
+        // Inactive -> chip is omitted.
+        let (tree_off, _) = render(&view, Semantic::LIGHT);
+        assert!(!tree_off.iter().any(|(_, n)| matches!(n, Node::Text { content, .. } if content == "Game Mode")));
+
+        // Active -> chip renders with GAME_CONTROLLER glyph + "Game Mode" and zero accent_fill CTA.
+        view.game_mode.set(game_mode::GameModeShown {
+            available: true,
+            active: true,
+            owner: Some("alice".into()),
+            jail_name: Some("app-game".into()),
+        });
+        let gm_glyph = phosphor::GAME_CONTROLLER.to_string();
+        for theme in [Semantic::LIGHT, Semantic::DARK] {
+            let (mut tree, interactions) = render(&view, theme);
+            let roots: Vec<_> = tree.roots().collect();
+            for r in roots {
+                pergola::layout::layout(&mut tree, r);
+            }
+            let text_id = tree
+                .iter()
+                .find_map(|(id, n)| match n {
+                    Node::Text { content, .. } if content == "Game Mode" => Some(id),
+                    _ => None,
+                })
+                .expect("Game Mode chip label must render when active");
+            assert!(
+                tree.iter().any(|(_, n)| matches!(n, Node::Text { content, .. } if *content == gm_glyph)),
+                "Game Mode chip must use phosphor::GAME_CONTROLLER"
+            );
+            let mut has_accent_fill = false;
+            for (_, n) in tree.iter() {
+                if let Node::Rect { fill, .. } = n {
+                    if *fill == theme.accent_fill() {
+                        has_accent_fill = true;
+                    }
+                }
+            }
+            assert!(!has_accent_fill, "forum-bar Game Mode chip must not introduce an accent_fill CTA");
+
+            // Clicking the chip sets `want_game_mode`.
+            view.want_game_mode.set(false);
+            let mut cur = Some(text_id);
+            let mut clicked = false;
+            while let Some(id) = cur {
+                if let Some(h) = interactions.get(id) {
+                    if let Some(cb) = &h.on_click {
+                        cb();
+                        clicked = true;
+                        break;
+                    }
+                }
+                cur = tree.parent_of(id);
+            }
+            assert!(clicked && view.want_game_mode.get(), "clicking Game Mode chip must trigger toggle");
+        }
+
+        // Narrow 960 px bar with active Game Mode chip must never overlap the trusted center capsule.
+        view.w.set(960.0);
+        let (mut narrow_tree, _) = render(&view, Semantic::LIGHT);
+        let roots: Vec<_> = narrow_tree.roots().collect();
+        for r in roots {
+            pergola::layout::layout(&mut narrow_tree, r);
+        }
+        let slot_w = trusted_slot_w(960.0);
+        let slot_l = (960.0 - slot_w) / 2.0;
+        let slot_r = (960.0 + slot_w) / 2.0;
+        for (_, n) in narrow_tree.iter() {
+            if let Node::Text { content, rect, .. } = n {
+                let overlaps = rect.x() + rect.w() > slot_l + 0.5 && rect.x() < slot_r - 0.5;
+                assert!(
+                    !overlaps,
+                    "active Game Mode bar text {content:?} at {:?} overlaps trusted capsule [{slot_l}..{slot_r}]",
+                    rect
                 );
             }
         }

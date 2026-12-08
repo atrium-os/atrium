@@ -589,6 +589,231 @@ pub const IDLE_SECS: i64 = 5 * 60;
 /// drafts, folders other than the inbox).
 pub const PUSHED_SECS: i64 = 30 * 60;
 
+/// Default read-only Game Mode status socket exposed by `moderamend`.
+pub const DEFAULT_MODERAMEN_STATUS_SOCK: &str =
+    "/var/run/atrium/moderamen-status/moderamend-status.sock";
+/// Maximum accepted payload size from `moderamend-status.sock` (16 KiB).
+pub const MAX_MODERAMEN_STATUS_BYTES: usize = 16 * 1024;
+const MODERAMEN_STATUS_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Path to `moderamend-status.sock`, honoring `$MODERAMEN_STATUS_SOCK` when set.
+pub fn moderamen_status_sock() -> PathBuf {
+    match std::env::var_os("MODERAMEN_STATUS_SOCK") {
+        Some(v) if !v.is_empty() => PathBuf::from(v),
+        _ => PathBuf::from(DEFAULT_MODERAMEN_STATUS_SOCK),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncTrigger {
+    /// Explicit user action ("Get mail", outbound send, settings change).
+    UserNow,
+    /// Server IMAP IDLE push notification.
+    ServerPush,
+    /// Automatic background periodic polling timer.
+    PeriodicTimer,
+}
+
+fn skip_ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && b[*i].is_ascii_whitespace() {
+        *i += 1;
+    }
+}
+
+fn read_json_str(b: &[u8], i: &mut usize) -> Option<String> {
+    if *i >= b.len() || b[*i] != b'"' {
+        return None;
+    }
+    *i += 1;
+    let mut out = String::new();
+    while *i < b.len() {
+        let ch = b[*i];
+        *i += 1;
+        if ch == b'"' {
+            return Some(out);
+        }
+        if ch == b'\\' {
+            let esc = *b.get(*i)?;
+            *i += 1;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                _ => return None,
+            }
+        } else if ch < 0x20 {
+            return None;
+        } else {
+            out.push(ch as char);
+        }
+    }
+    None
+}
+
+fn skip_json_val(b: &[u8], i: &mut usize, depth: usize) -> Option<()> {
+    if depth > 16 {
+        return None;
+    }
+    skip_ws(b, i);
+    let first = *b.get(*i)?;
+    match first {
+        b'"' => {
+            let _ = read_json_str(b, i)?;
+            Some(())
+        }
+        b'{' | b'[' => {
+            let close = if first == b'{' { b'}' } else { b']' };
+            *i += 1;
+            skip_ws(b, i);
+            if b.get(*i) == Some(&close) {
+                *i += 1;
+                return Some(());
+            }
+            loop {
+                if first == b'{' {
+                    skip_ws(b, i);
+                    let _ = read_json_str(b, i)?;
+                    skip_ws(b, i);
+                    if b.get(*i) != Some(&b':') {
+                        return None;
+                    }
+                    *i += 1;
+                }
+                skip_json_val(b, i, depth + 1)?;
+                skip_ws(b, i);
+                if b.get(*i) == Some(&b',') {
+                    *i += 1;
+                } else if b.get(*i) == Some(&close) {
+                    *i += 1;
+                    return Some(());
+                } else {
+                    return None;
+                }
+            }
+        }
+        b't' => {
+            b.get(*i..*i + 4).filter(|s| *s == b"true")?;
+            *i += 4;
+            Some(())
+        }
+        b'f' => {
+            b.get(*i..*i + 5).filter(|s| *s == b"false")?;
+            *i += 5;
+            Some(())
+        }
+        b'n' => {
+            b.get(*i..*i + 4).filter(|s| *s == b"null")?;
+            *i += 4;
+            Some(())
+        }
+        b'-' | b'0'..=b'9' => {
+            if b[*i] == b'-' {
+                *i += 1;
+            }
+            let start = *i;
+            while *i < b.len() && matches!(b[*i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') {
+                *i += 1;
+            }
+            if *i == start { None } else { Some(()) }
+        }
+        _ => None,
+    }
+}
+
+/// Parse top-level `"active": bool` from a bounded JSON `StatusSnapshot`.
+pub fn parse_moderamen_active_json(bytes: &[u8]) -> Option<bool> {
+    if bytes.is_empty() || bytes.len() > MAX_MODERAMEN_STATUS_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let b = text.as_bytes();
+    let mut i = 0;
+    skip_ws(b, &mut i);
+    if b.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    let mut active: Option<bool> = None;
+    skip_ws(b, &mut i);
+    if b.get(i) == Some(&b'}') {
+        return None;
+    }
+    loop {
+        skip_ws(b, &mut i);
+        let key = read_json_str(b, &mut i)?;
+        skip_ws(b, &mut i);
+        if b.get(i) != Some(&b':') {
+            return None;
+        }
+        i += 1;
+        skip_ws(b, &mut i);
+        if key == "active" {
+            if b.get(i..i + 4) == Some(b"true") {
+                active = Some(true);
+                i += 4;
+            } else if b.get(i..i + 5) == Some(b"false") {
+                active = Some(false);
+                i += 5;
+            } else {
+                return None;
+            }
+        } else {
+            skip_json_val(b, &mut i, 0)?;
+        }
+        skip_ws(b, &mut i);
+        if b.get(i) == Some(&b',') {
+            i += 1;
+        } else if b.get(i) == Some(&b'}') {
+            i += 1;
+            break;
+        } else {
+            return None;
+        }
+    }
+    skip_ws(b, &mut i);
+    if i != b.len() {
+        return None;
+    }
+    active
+}
+
+/// Query `moderamend-status.sock` fail-open (`EOF`/`ECONNREFUSED`/malformed -> `false`).
+pub fn query_game_mode_active_at(sock: &std::path::Path, timeout: Duration) -> bool {
+    use std::io::Read;
+    let Ok(mut stream) = UnixStream::connect(sock) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let mut hdr = [0u8; 4];
+    if stream.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    let len = u32::from_le_bytes(hdr) as usize;
+    if len == 0 || len > MAX_MODERAMEN_STATUS_BYTES {
+        return false;
+    }
+    let mut body = vec![0u8; len];
+    if stream.read_exact(&mut body).is_err() {
+        return false;
+    }
+    parse_moderamen_active_json(&body).unwrap_or(false)
+}
+
+/// Defer only automatic background periodic polling while Game Mode is active;
+/// explicit user-initiated sync and outbound sending (`SyncTrigger::UserNow`)
+/// and server push wakes are never deferred by Game Mode.
+pub fn should_run_sync_pass(trigger: SyncTrigger, status_sock: &std::path::Path) -> bool {
+    match trigger {
+        SyncTrigger::UserNow | SyncTrigger::ServerPush => true,
+        SyncTrigger::PeriodicTimer => {
+            !query_game_mode_active_at(status_sock, MODERAMEN_STATUS_TIMEOUT)
+        }
+    }
+}
+
 /// What the window (or a watcher) tells the sync thread.
 pub enum Wake {
     /// Look now (a send, an action, a new account, "Get mail").
@@ -732,36 +957,41 @@ pub fn start(store: Store, jail: PathBuf, roots: Vec<Vec<u8>>, net: Arc<dyn Conn
         engine.set_roots(roots);
         engine.set_dns(Box::new(NuntiusDns::default()));
         let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let status_sock = moderamen_status_sock();
         let mut watchers: std::collections::HashMap<AccountId, (AccountConfig, Watcher)> = Default::default();
         // `None`: every account.
         let mut only: Option<AccountId> = None;
+        let mut trigger = SyncTrigger::UserNow;
         loop {
-            let configured = engine.configured();
-            let mut out = if only.is_some() { st.lock().unwrap().clone() } else { Vec::new() };
-            for (id, cfg) in &configured {
-                if only.is_some_and(|o| o != *id) {
-                    continue;
+            if should_run_sync_pass(trigger, &status_sock) {
+                let configured = engine.configured();
+                let mut out = if only.is_some() { st.lock().unwrap().clone() } else { Vec::new() };
+                for (id, cfg) in &configured {
+                    if only.is_some_and(|o| o != *id) {
+                        continue;
+                    }
+                    let r = engine.pass(*id, net.as_ref(), now());
+                    if let Err(e) = &r {
+                        eprintln!("atrium-mail: account {id}: {e:?}");
+                    }
+                    // A watch for each IMAP account that signs in, restarted
+                    // when its settings change.
+                    let wanted = !matches!(r, Err(Reached::SignInAgain { .. }));
+                    let stale = watchers.get(id).is_some_and(|(c, _)| !same_servers(c, cfg));
+                    if stale || !wanted {
+                        watchers.remove(id);
+                    }
+                    if wanted && !watchers.contains_key(id) {
+                        watchers.insert(*id, (cfg.clone(), Watcher::start(*id, cfg.clone(), net.clone(), waker.clone())));
+                    }
+                    out.retain(|(a, _)| a != id);
+                    out.push((*id, r));
+                    ch.store(true, Ordering::Release);
                 }
-                let r = engine.pass(*id, net.as_ref(), now());
-                if let Err(e) = &r {
-                    eprintln!("atrium-mail: account {id}: {e:?}");
-                }
-                // A watch for each IMAP account that signs in, restarted
-                // when its settings change.
-                let wanted = !matches!(r, Err(Reached::SignInAgain { .. }));
-                let stale = watchers.get(id).is_some_and(|(c, _)| !same_servers(c, cfg));
-                if stale || !wanted {
-                    watchers.remove(id);
-                }
-                if wanted && !watchers.contains_key(id) {
-                    watchers.insert(*id, (cfg.clone(), Watcher::start(*id, cfg.clone(), net.clone(), waker.clone())));
-                }
-                out.retain(|(a, _)| a != id);
-                out.push((*id, r));
-                ch.store(true, Ordering::Release);
+                watchers.retain(|id, _| configured.iter().any(|(c, _)| c == id));
+                *st.lock().unwrap() = out;
             }
-            watchers.retain(|id, _| configured.iter().any(|(c, _)| c == id));
-            *st.lock().unwrap() = out;
+            let configured = engine.configured();
             // Every account pushed: passes can be rarer.
             let pushed = !configured.is_empty() && configured.iter().all(|(id, _)| watchers.get(id).is_some_and(|(_, w)| w.idling.load(Ordering::Acquire)));
             let idle = if pushed { PUSHED_SECS } else { IDLE_SECS };
@@ -809,8 +1039,11 @@ pub fn start(store: Store, jail: PathBuf, roots: Vec<Vec<u8>>, net: Arc<dyn Conn
                         }
                     }
                     only = if !pass { Some(0) } else if all { None } else { one };
+                    trigger = if all { SyncTrigger::UserNow } else { SyncTrigger::ServerPush };
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    trigger = SyncTrigger::PeriodicTimer;
+                }
             }
         }
     });
@@ -1058,6 +1291,50 @@ mod tests {
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 3);
         assert!(seen[2].1.starts_with(&w.buf) && seen[2].1.ends_with(&[3; 16]));
+    }
+
+    #[test]
+    fn game_mode_defers_only_periodic_sync_and_fails_open() {
+        use std::io::Write;
+        // Missing / ECONNREFUSED socket fails open (returns inactive -> periodic sync allowed).
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.sock");
+        assert!(!query_game_mode_active_at(&missing, Duration::from_millis(50)));
+        assert!(should_run_sync_pass(SyncTrigger::PeriodicTimer, &missing));
+
+        // Active framed status defers PeriodicTimer, NEVER UserNow.
+        let active_sock = dir.path().join("active.sock");
+        let l = std::os::unix::net::UnixListener::bind(&active_sock).unwrap();
+        std::thread::spawn(move || {
+            for c in l.incoming().take(3) {
+                let mut c = c.unwrap();
+                let payload = br#"{"active":true,"owner":"alice","note":"{\"active\":false}"}"#;
+                let _ = c.write_all(&(payload.len() as u32).to_le_bytes());
+                let _ = c.write_all(payload);
+            }
+        });
+        assert!(!should_run_sync_pass(SyncTrigger::PeriodicTimer, &active_sock));
+        assert!(should_run_sync_pass(SyncTrigger::UserNow, &active_sock));
+        assert!(query_game_mode_active_at(&active_sock, Duration::from_millis(200)));
+
+        // Oversized (>16 KiB) / EOF / malformed payloads fail open (inactive).
+        let bad_sock = dir.path().join("bad.sock");
+        let l2 = std::os::unix::net::UnixListener::bind(&bad_sock).unwrap();
+        std::thread::spawn(move || {
+            // 1: oversized frame length
+            let mut c1 = l2.incoming().next().unwrap().unwrap();
+            let _ = c1.write_all(&((MAX_MODERAMEN_STATUS_BYTES as u32) + 1).to_le_bytes());
+            // 2: immediate EOF
+            drop(l2.incoming().next().unwrap().unwrap());
+            // 3: nested decoy string without top-level active
+            let mut c3 = l2.incoming().next().unwrap().unwrap();
+            let p3 = br#"{"note":"{\"active\":true}","inactive":true}"#;
+            let _ = c3.write_all(&(p3.len() as u32).to_le_bytes());
+            let _ = c3.write_all(p3);
+        });
+        assert!(should_run_sync_pass(SyncTrigger::PeriodicTimer, &bad_sock));
+        assert!(should_run_sync_pass(SyncTrigger::PeriodicTimer, &bad_sock));
+        assert!(should_run_sync_pass(SyncTrigger::PeriodicTimer, &bad_sock));
     }
 }
 

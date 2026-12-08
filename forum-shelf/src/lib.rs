@@ -118,6 +118,15 @@ pub struct DisplayToast {
     pub can_snooze: bool,
 }
 
+/// Audible-only chime signal queued for a Game Mode Tier 2 `chime_only`
+/// notification without creating any visual toast overlay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChimeAlert {
+    pub id: u64,
+    pub app: String,
+    pub urgency: u8,
+}
+
 /// Result of attempting to deliver a notification or live reminder to [`Shelf`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryOutcome {
@@ -131,6 +140,10 @@ pub enum DeliveryOutcome {
     ShownRedactedLocked,
     /// Accepted on an active unlocked seat outside quiet hours.
     ShownUnlocked { audible: bool },
+    /// Tier 2 Game Mode `Event::ChimeOnly`: never opens a visual toast overlay
+    /// (preserving direct scanout), records into [`Shelf::silent_review`], and
+    /// sets `audible` only when `SeatState::is_unlocked()` and outside quiet hours.
+    ChimeOnly { audible: bool },
 }
 
 /// Toasts on screen and waiting, plus authoritative seat, quiet-hours, and
@@ -156,6 +169,8 @@ pub struct Shelf {
     pub silent_review: VecDeque<SilentRecord>,
     /// Active reminders snoozed on this shelf, bounded to `MAX_TOASTS`.
     pub snoozed_queue: VecDeque<SnoozedReminder>,
+    /// Pending audible-only chime alerts queued by [`Self::posted_chime_only`].
+    pub pending_chimes: VecDeque<ChimeAlert>,
 }
 
 impl Default for Shelf {
@@ -179,6 +194,7 @@ impl Shelf {
             toasts: VecDeque::new(),
             silent_review: VecDeque::new(),
             snoozed_queue: VecDeque::new(),
+            pending_chimes: VecDeque::new(),
         }
     }
 
@@ -349,6 +365,41 @@ impl Shelf {
             title: n.title.clone(),
             body: n.body.clone(),
         });
+    }
+
+    /// Handle `praeco::proto::Event::ChimeOnly`: NEVER adds a visual toast overlay
+    /// (keeps direct scanout intact), records in bounded `silent_review`, and queues
+    /// an audible-only chime ONLY when `SeatState::is_unlocked()` and outside quiet hours.
+    pub fn posted_chime_only(&mut self, n: Notification) -> DeliveryOutcome {
+        if n.user != self.user && n.user != praeco::proto::SYSTEM_USER {
+            return DeliveryOutcome::DeniedSeatOrIdentity;
+        }
+        if let Some(ref expected) = self.persona_filter {
+            if n.user != praeco::proto::SYSTEM_USER && n.persona != *expected {
+                return DeliveryOutcome::DeniedSeatOrIdentity;
+            }
+        }
+        if !self.seat_state.is_active_owner() {
+            return DeliveryOutcome::DeniedSeatOrIdentity;
+        }
+        self.record_silent(&n, false);
+        let audible = self.seat_state.is_unlocked() && !self.is_quiet_for(n.persona.as_deref());
+        if audible {
+            if self.pending_chimes.len() >= MAX_SILENT_REVIEW {
+                self.pending_chimes.pop_front();
+            }
+            self.pending_chimes.push_back(ChimeAlert {
+                id: n.id,
+                app: n.app,
+                urgency: n.urgency,
+            });
+        }
+        DeliveryOutcome::ChimeOnly { audible }
+    }
+
+    /// Drain queued audible-only chimes from [`Self::posted_chime_only`].
+    pub fn take_chimes(&mut self) -> Vec<ChimeAlert> {
+        self.pending_chimes.drain(..).collect()
     }
 
     /// Quiet-suppressed silent records strictly scoped to `persona` (`None` = Personal).
@@ -1089,5 +1140,83 @@ mod tests {
             texts.iter().any(|t| t == "Archive") && texts.iter().any(|t| t == "Reply"),
             "{texts:?}"
         );
+    }
+
+    #[test]
+    fn chime_only_never_adds_visual_toast_and_gates_audio_on_unlocked_and_quiet() {
+        let mut s = unlocked_shelf("alice");
+        let alarm = Notification {
+            app: "org.atrium.clock".into(),
+            ..n(42, urgency::NORMAL, "alice")
+        };
+
+        // ActiveUnlocked + outside quiet hours -> audible chime, ZERO visual toasts.
+        assert_eq!(
+            s.posted_chime_only(alarm.clone()),
+            DeliveryOutcome::ChimeOnly { audible: true }
+        );
+        assert!(s.toasts.is_empty(), "ChimeOnly must never queue visual toasts");
+        assert!(s.display_toasts().is_empty(), "ChimeOnly must keep display_toasts empty for direct scanout");
+        assert_eq!(s.silent_review.len(), 1);
+        assert_eq!(s.silent_review[0].id, 42);
+        let chimes = s.take_chimes();
+        assert_eq!(chimes.len(), 1);
+        assert_eq!(chimes[0].id, 42);
+
+        // ActiveLocked -> recorded in silent_review, NO visual toast, NO audible chime.
+        s.set_seat_state(SeatState::ActiveLocked);
+        assert_eq!(
+            s.posted_chime_only(Notification { id: 43, ..alarm.clone() }),
+            DeliveryOutcome::ChimeOnly { audible: false }
+        );
+        assert!(s.toasts.is_empty());
+        assert!(s.display_toasts().is_empty());
+        assert!(s.take_chimes().is_empty(), "locked seat must suppress audible chime");
+        assert_eq!(s.silent_review.len(), 2);
+
+        // ActiveUnlocked during quiet hours -> suppressed chime, kept in silent_review.
+        s.set_seat_state(SeatState::ActiveUnlocked);
+        s.quiet_policy = QuietPolicy {
+            system: QuietWindow {
+                dnd: true,
+                window: None,
+                weekends: false,
+            },
+            personas: Default::default(),
+        };
+        assert_eq!(
+            s.posted_chime_only(Notification { id: 44, ..alarm.clone() }),
+            DeliveryOutcome::ChimeOnly { audible: false }
+        );
+        assert!(s.toasts.is_empty());
+        assert!(s.take_chimes().is_empty(), "quiet hours must suppress audible chime");
+        assert_eq!(s.silent_review.len(), 3);
+
+        // Seat Unavailable / OtherUser / wrong owner -> fail-closed DeniedSeatOrIdentity.
+        s.quiet_policy = QuietPolicy::default();
+        assert_eq!(
+            s.posted_chime_only(Notification {
+                id: 45,
+                user: "bob".into(),
+                ..alarm.clone()
+            }),
+            DeliveryOutcome::DeniedSeatOrIdentity
+        );
+        s.set_seat_state(SeatState::Unavailable);
+        assert_eq!(
+            s.posted_chime_only(Notification { id: 46, ..alarm.clone() }),
+            DeliveryOutcome::DeniedSeatOrIdentity
+        );
+        assert!(s.take_chimes().is_empty());
+        assert_eq!(s.silent_review.len(), 3);
+
+        // Bounded silent_review / pending_chimes capacity even under flood.
+        s.set_seat_state(SeatState::ActiveUnlocked);
+        for i in 100..700u64 {
+            let _ = s.posted_chime_only(Notification { id: i, ..alarm.clone() });
+        }
+        assert_eq!(s.silent_review.len(), MAX_SILENT_REVIEW);
+        assert_eq!(s.pending_chimes.len(), MAX_SILENT_REVIEW);
+        assert!(s.toasts.is_empty());
     }
 }

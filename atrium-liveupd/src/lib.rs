@@ -8,6 +8,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod ab_boot;
+pub mod fde;
+pub mod game_mode;
 pub mod gpu_drain;
 pub mod kexec;
 pub mod kexec_stub;

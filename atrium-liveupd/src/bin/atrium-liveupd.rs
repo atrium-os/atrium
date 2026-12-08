@@ -11,6 +11,9 @@ use atrium_liveupd::ab_boot::{
     DEFAULT_TPM_DEV_PATH, MAX_BUNDLE_TOTAL_BYTES, MAX_ROOTFS_IMAGE_BYTES,
 };
 use atrium_liveupd::collect_live_update_status;
+use atrium_liveupd::game_mode::{
+    check_and_record_deferral, now_unix_secs, status_socket_path, DeferralDecision, UpdateKind,
+};
 use atrium_liveupd::gpu_drain::GpuHotswapDrainOps;
 use atrium_liveupd::kexec::MAX_PHYS_SEGS_SYSCTL_BYTES;
 use atrium_liveupd::klp_driver::{DevKlpBackend, KlpCoordinator, KLP_TIMEOUT_DEFAULT_MS};
@@ -373,6 +376,8 @@ fn cmd_apply_klp(args: &[String]) -> Result<(), String> {
     let sig_path = Path::new(&args[1]);
     let mut boot_key_pem: Option<PathBuf> = None;
     let mut timeout_ms = KLP_TIMEOUT_DEFAULT_MS;
+    let mut unattended = false;
+    let mut security = false;
 
     let mut i = 2;
     while i < args.len() {
@@ -387,9 +392,41 @@ fn cmd_apply_klp(args: &[String]) -> Result<(), String> {
                     .map_err(|e| format!("invalid --timeout-ms: {e}"))?;
                 i += 1;
             }
+            "--unattended" => unattended = true,
+            "--security" => security = true,
             other => return Err(format!("unexpected argument '{other}'")),
         }
         i += 1;
+    }
+
+    let state_path = Path::new(DEFAULT_STATE_PATH);
+    let mut state = OrchestratorState::load_bounded(state_path).map_err(|e| e.to_string())?;
+    if unattended {
+        let kind = if security {
+            UpdateKind::Security
+        } else {
+            UpdateKind::Standard
+        };
+        if let DeferralDecision::Defer {
+            first_deferred_unix_s,
+            remaining_secs,
+            ..
+        } = check_and_record_deferral(
+            &mut state,
+            state_path,
+            &status_socket_path(),
+            now_unix_secs(),
+            kind,
+            true,
+        )
+        .map_err(|e| e.to_string())?
+        {
+            println!(
+                "deferred unattended apply-klp during Game Mode (first_deferred={}, cap_remaining_s={})",
+                first_deferred_unix_s, remaining_secs
+            );
+            return Ok(());
+        }
     }
 
     let keys = match boot_key_pem.as_deref() {
@@ -402,8 +439,6 @@ fn cmd_apply_klp(args: &[String]) -> Result<(), String> {
         .apply_files(elf_path, sig_path, keys.as_deref(), timeout_ms)
         .map_err(|e| e.to_string())?;
 
-    let state_path = Path::new(DEFAULT_STATE_PATH);
-    let mut state = OrchestratorState::load_bounded(state_path).map_err(|e| e.to_string())?;
     state.record_active_patch(ActivePatchStatus {
         name: outcome.patch_name.clone(),
         target: outcome.target_name.clone(),
@@ -539,6 +574,8 @@ fn cmd_stage_ab(args: &[String]) -> Result<(), String> {
     let mut slot_b_root: Option<String> = None;
     let mut fsck_bin: Option<PathBuf> = None;
     let mut json_out = false;
+    let mut unattended = false;
+    let mut security = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -624,6 +661,8 @@ fn cmd_stage_ab(args: &[String]) -> Result<(), String> {
                 fsck_bin = Some(PathBuf::from(&args[i + 1]));
                 i += 1;
             }
+            "--unattended" => unattended = true,
+            "--security" => security = true,
             other => return Err(format!("unexpected argument '{other}'")),
         }
         i += 1;
@@ -632,6 +671,42 @@ fn cmd_stage_ab(args: &[String]) -> Result<(), String> {
     let bundle_dir = bundle_dir.ok_or("stage-ab requires --bundle-dir <dir>")?;
     let manifest_path = manifest_path.ok_or("stage-ab requires --manifest <boot.manifest>")?;
     let sig_path = sig_path.ok_or("stage-ab requires --sig <boot.manifest.sig>")?;
+
+    if unattended {
+        let mut st = OrchestratorState::load_bounded(&state_path).map_err(|e| e.to_string())?;
+        let kind = if security {
+            UpdateKind::Security
+        } else {
+            UpdateKind::Standard
+        };
+        if let DeferralDecision::Defer {
+            first_deferred_unix_s,
+            remaining_secs,
+            ..
+        } = check_and_record_deferral(
+            &mut st,
+            &state_path,
+            &status_socket_path(),
+            now_unix_secs(),
+            kind,
+            true,
+        )
+        .map_err(|e| e.to_string())?
+        {
+            if json_out {
+                println!(
+                    "{{\"deferred\":true,\"first_deferred_unix_s\":{},\"remaining_secs\":{}}}",
+                    first_deferred_unix_s, remaining_secs
+                );
+            } else {
+                println!(
+                    "deferred unattended stage-ab during Game Mode (first_deferred={}, cap_remaining_s={})",
+                    first_deferred_unix_s, remaining_secs
+                );
+            }
+            return Ok(());
+        }
+    }
 
     let boot_keys = load_boot_keys(boot_key_pem.as_deref(), root_toml.as_deref())?;
     let root = if boot_key_pem.is_some()

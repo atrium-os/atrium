@@ -63,6 +63,7 @@ struct ClientConn {
     conn: Connection,
     activity_cache: Option<(std::time::Instant, Vec<fresco_protocol::WmWindowActivity>)>,
     hud_window: Option<(Connection, u32)>,
+    perf_hud_window: Option<(Connection, u32)>,
 }
 
 impl ClientConn {
@@ -71,12 +72,83 @@ impl ClientConn {
             conn,
             activity_cache: None,
             hud_window: None,
+            perf_hud_window: None,
         }
     }
 
-    fn clear_hud_window(&mut self) {
-        if let Some((mut hconn, wid)) = self.hud_window.take() {
+    fn clear_hud_slot(slot: &mut Option<(Connection, u32)>) {
+        if let Some((mut hconn, wid)) = slot.take() {
             let _ = hconn.window_destroy(wid);
+        }
+    }
+
+    fn sync_hud_overlay_window(
+        slot: &mut Option<(Connection, u32)>,
+        visible: bool,
+        non_focusable: bool,
+        width: u32,
+        height: u32,
+        text: &str,
+    ) {
+        if !visible || !non_focusable {
+            Self::clear_hud_slot(slot);
+            return;
+        }
+        if slot.is_none() {
+            let sock = fresco_client::default_socket_path();
+            let Ok(mut hconn) = Connection::connect(&sock) else {
+                return;
+            };
+            let _ = hconn.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+            let hints = fresco_protocol::WindowHints {
+                role: Some(fresco_protocol::WmRole::Hud),
+                server_decorations: Some(false),
+                min_size: Some((width, height)),
+                max_size: Some((width.saturating_add(160), height.saturating_add(12))),
+                ..Default::default()
+            };
+            match hconn.window_create(width, height, text, hints) {
+                Ok(wid) => *slot = Some((hconn, wid)),
+                Err(_) => return,
+            }
+        }
+        let failed = if let Some((hconn, wid)) = slot.as_mut() {
+            let mut ok = hconn.window_set_title(*wid, text).is_ok();
+            if ok && hconn.scene_frame_begin().is_ok() {
+                let bg = fresco_protocol::RectParams {
+                    x: 0.0,
+                    y: 0.0,
+                    w: width as f32,
+                    h: height as f32,
+                    r: 0.08,
+                    g: 0.09,
+                    b: 0.12,
+                    a: 0.92,
+                    radius: (height as f32) / 2.0,
+                };
+                let _ = hconn.scene_node_rect(1, bg);
+                if let Ok(font) = hconn.font_open("system-sans") {
+                    if font.font_id != 0 {
+                        let _ = hconn.text_run_install(
+                            2,
+                            font.font_id,
+                            12.5,
+                            14.0,
+                            (height as f32) * 0.64,
+                            [0.95, 0.96, 0.98, 1.0],
+                            text,
+                            600,
+                        );
+                    }
+                }
+                ok = hconn.scene_frame_end().is_ok() && hconn.window_present(*wid).is_ok();
+            }
+            !ok
+        } else {
+            false
+        };
+        if failed {
+            Self::clear_hud_slot(slot);
         }
     }
 }
@@ -149,67 +221,25 @@ impl FrescoConn for ClientConn {
         Ok(entries)
     }
     fn sync_hud_pill(&mut self, pill: &forum_wm::game_mode::HudPillState) -> io::Result<()> {
-        if !pill.visible || !pill.non_focusable {
-            self.clear_hud_window();
-            return Ok(());
-        }
-        let need_create = self.hud_window.is_none();
-        if need_create {
-            let sock = fresco_client::default_socket_path();
-            let Ok(mut hconn) = Connection::connect(&sock) else {
-                return Ok(());
-            };
-            let _ = hconn.set_read_timeout(Some(std::time::Duration::from_millis(200)));
-            let hints = fresco_protocol::WindowHints {
-                role: Some(fresco_protocol::WmRole::Hud),
-                server_decorations: Some(false),
-                min_size: Some((280, 36)),
-                max_size: Some((400, 48)),
-                ..Default::default()
-            };
-            match hconn.window_create(280, 36, pill.text, hints) {
-                Ok(wid) => self.hud_window = Some((hconn, wid)),
-                Err(_) => return Ok(()),
-            }
-        }
-        let failed = if let Some((hconn, wid)) = self.hud_window.as_mut() {
-            let mut ok = hconn.window_set_title(*wid, pill.text).is_ok();
-            if ok && hconn.scene_frame_begin().is_ok() {
-                let bg = fresco_protocol::RectParams {
-                    x: 0.0,
-                    y: 0.0,
-                    w: 280.0,
-                    h: 36.0,
-                    r: 0.08,
-                    g: 0.09,
-                    b: 0.12,
-                    a: 0.92,
-                    radius: 18.0,
-                };
-                let _ = hconn.scene_node_rect(1, bg);
-                if let Ok(font) = hconn.font_open("system-sans") {
-                    if font.font_id != 0 {
-                        let _ = hconn.text_run_install(
-                            2,
-                            font.font_id,
-                            13.0,
-                            16.0,
-                            23.0,
-                            [0.95, 0.96, 0.98, 1.0],
-                            pill.text,
-                            600,
-                        );
-                    }
-                }
-                ok = hconn.scene_frame_end().is_ok() && hconn.window_present(*wid).is_ok();
-            }
-            !ok
-        } else {
-            false
-        };
-        if failed {
-            self.clear_hud_window();
-        }
+        Self::sync_hud_overlay_window(
+            &mut self.hud_window,
+            pill.visible,
+            pill.non_focusable,
+            280,
+            36,
+            pill.text,
+        );
+        Ok(())
+    }
+    fn sync_perf_hud(&mut self, hud: &forum_wm::game_mode::PerfHudState) -> io::Result<()> {
+        Self::sync_hud_overlay_window(
+            &mut self.perf_hud_window,
+            hud.visible,
+            hud.non_focusable,
+            340,
+            28,
+            &hud.text,
+        );
         Ok(())
     }
 }
@@ -437,7 +467,7 @@ fn maybe_apply_reloaded_config(
     };
     if let Some(cfg) = updated {
         let mut g = core.lock().unwrap_or_else(|p| p.into_inner());
-        let wm = &mut g.0;
+        let (wm, conn) = { let c = &mut *g; (&mut c.0, &mut c.1) };
         wm.spaces = cfg.spaces;
         wm.names = cfg.names;
         wm.apply_game_mode_config(
@@ -446,6 +476,7 @@ fn maybe_apply_reloaded_config(
             cfg.game_mode_apps,
             cfg.game_mode_consented_hints.into_iter().collect(),
         );
+        let _ = wm.sync_perf_hud_state(conn);
     }
 }
 

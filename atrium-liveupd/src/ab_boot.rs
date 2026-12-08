@@ -39,6 +39,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::fde::{is_fde_active, refresh_fde_boot_metadata, FdeUpdateBackend, RealFdeUpdateBackend};
 use crate::kexec::{
     enforce_tier_n_only, exec_kexec_reboot, parse_vm_phys_segs, stage_kexec_kernel_with_options,
     KexecError, KexecOutcome, SecurityTier,
@@ -113,6 +114,8 @@ pub enum AbBootError {
     RollbackIneligible(Slot, String),
     #[error("kexec refused on TPM-enabled system (cold reboot required): {0}")]
     RefusedTpmRequiresColdReboot(String),
+    #[error("kexec refused when Tessera FDE is active (cold reboot required): {0}")]
+    RefusedFdeRequiresColdReboot(String),
     #[error("kexec failed: {0}")]
     Kexec(#[from] KexecError),
     #[error("invalid A/B state: {0}")]
@@ -1337,29 +1340,42 @@ fn write_atomic_boot_file(
         .ok_or_else(|| AbBootError::InvalidState("boot config path has no parent".into()))?;
     ensure_owned_dir(dir, dir_mode)?;
 
-    let seq = AB_SEQ.fetch_add(1, Ordering::Relaxed);
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| AbBootError::InvalidState("invalid boot config filename".into()))?;
-    let tmp = dir.join(format!(".{name}.{}-{seq}.tmp", std::process::id()));
+    atrium_fde::write_boot_file_atomic_with_bak(dir, name, contents.as_bytes(), file_mode)?;
+    Ok(())
+}
 
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(file_mode)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+const MAX_BOOT_POLICY_FILE_BYTES: u64 = 64 * 1024;
 
-    let mut f = opts.open(&tmp)?;
-    f.write_all(contents.as_bytes())?;
-    f.sync_all()?;
-    #[cfg(unix)]
-    f.set_permissions(fs::Permissions::from_mode(file_mode))?;
-    drop(f);
-    fs::rename(&tmp, path)?;
-
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
+fn stage_optional_boot_policies(
+    bundle_dir: &Path,
+    staging_dir: &Path,
+    boot_dir: &Path,
+) -> Result<(), AbBootError> {
+    for pol_name in ["boot.policy", "boot-post.policy"] {
+        let staged_pol = staging_dir.join(pol_name);
+        let src_file = if staged_pol.is_file() {
+            open_bundle_file_nofollow(staging_dir, &[pol_name])?
+        } else if bundle_dir.join(pol_name).is_file() {
+            open_bundle_file_nofollow(bundle_dir, &[pol_name])?
+        } else {
+            continue;
+        };
+        let meta = src_file.metadata()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_BOOT_POLICY_FILE_BYTES {
+            return Err(AbBootError::UnsafeBundle(format!(
+                "invalid policy artifact '{pol_name}' size {}",
+                meta.len()
+            )));
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        src_file
+            .take(MAX_BOOT_POLICY_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        atrium_fde::write_boot_file_atomic_with_bak(boot_dir, pol_name, &bytes, 0o644)?;
     }
     Ok(())
 }
@@ -2275,6 +2291,8 @@ pub fn stage_ab<B: KlpBackend>(
         )));
     }
 
+    let boot_guard = atrium_fde::BootRwGuard::acquire_default(req.boot_dir)?;
+
     let seq = AB_SEQ.fetch_add(1, Ordering::Relaxed);
     let staging_dir = req.boot_dir.join(format!(
         ".{}.stage-{}-{seq}",
@@ -2445,6 +2463,8 @@ pub fn stage_ab<B: KlpBackend>(
         }
     };
 
+    stage_optional_boot_policies(req.bundle_dir, &staging_dir, req.boot_dir)?;
+
     if let Err(e) = swap_staged_slot_into_place(req.boot_dir, &staging_dir, target_slot) {
         let _ = fs::remove_dir_all(&staging_dir);
         return Err(e);
@@ -2454,8 +2474,13 @@ pub fn stage_ab<B: KlpBackend>(
         .as_ref()
         .map(|(rm, dev)| (rm.fstype.as_str(), dev.as_str(), rm.mount_options.as_str()));
     write_nextboot_conf(req.boot_dir, target_slot, nextboot_rootfs)?;
+    boot_guard.commit_ro()?;
 
-    let reboot_mode = req.tpm_tier.reboot_mode();
+    let reboot_mode = if is_fde_active(req.boot_dir) {
+        RebootMode::ColdReboot
+    } else {
+        req.tpm_tier.reboot_mode()
+    };
     let pcr9_hex = hex::encode(verified.pcr9_digest);
     ab_state.active_slot = ab_state.active_slot.or(booted_slot);
     ab_state.pending_slot = Some(target_slot);
@@ -2639,6 +2664,28 @@ pub fn commit_ab<B: KlpBackend, H: HealthChecker>(
     klp_backend: &B,
     health: &H,
 ) -> Result<CommitAbOutcome, AbBootError> {
+    let default_backend = RealFdeUpdateBackend;
+    let use_real_fde = is_fde_active(req.boot_dir)
+        && req.boot_dir.join("fde.hwm").is_file()
+        && (req.boot_dir == Path::new(DEFAULT_BOOT_DIR)
+            || Path::new(atrium_fde::client::DEFAULT_ARCA_SOCKET).exists()
+            || std::env::var_os("ARCA_SOCKET").is_some());
+    commit_ab_with_fde_backend(
+        req,
+        klp_backend,
+        health,
+        use_real_fde.then_some(&default_backend as &dyn FdeUpdateBackend),
+    )
+}
+
+/// [`commit_ab`] with injectable [`FdeUpdateBackend`] so tests can verify
+/// `fde.hdr`/`fde.hwm` + TPM NV `0x01800041` anti-rollback bump on commit.
+pub fn commit_ab_with_fde_backend<B: KlpBackend, H: HealthChecker>(
+    req: &CommitAbRequest<'_>,
+    klp_backend: &B,
+    health: &H,
+    fde_backend: Option<&dyn FdeUpdateBackend>,
+) -> Result<CommitAbOutcome, AbBootError> {
     ensure_owned_dir(req.boot_dir, 0o755)?;
     let mut ab_state = AbBootState::load_bounded(req.ab_state_path)?;
     let mut orch_state = OrchestratorState::load_bounded(req.state_path)?;
@@ -2678,6 +2725,7 @@ pub fn commit_ab<B: KlpBackend, H: HealthChecker>(
     };
 
     if booted_slot == Some(pending) {
+        let boot_guard = atrium_fde::BootRwGuard::acquire_default(req.boot_dir)?;
         let pending_meta = ab_state.slot_meta(pending).cloned();
         let pending_rootfs_spec: Option<(String, String, String)> = match pending_meta.as_ref() {
             Some(m) => m
@@ -2717,6 +2765,10 @@ pub fn commit_ab<B: KlpBackend, H: HealthChecker>(
                     .map(|(ft, dev, opts)| (ft.as_str(), dev.as_str(), opts.as_str()));
                 write_loader_ab_conf(req.boot_dir, pending, spec_refs)?;
                 remove_boot_file_if_present(&req.boot_dir.join("nextboot.conf"))?;
+                if let Some(backend) = fde_backend {
+                    refresh_fde_boot_metadata(req.boot_dir, true, backend)?;
+                }
+                boot_guard.commit_ro()?;
                 let release = pending_meta.as_ref().map(|m| m.release.clone());
                 ab_state.active_slot = Some(pending);
                 ab_state.pending_slot = None;
@@ -2741,6 +2793,7 @@ pub fn commit_ab<B: KlpBackend, H: HealthChecker>(
             Err(err) => {
                 // Do NOT touch loader.conf.d/atrium-ab.conf: keep previous active_slot as default.
                 remove_boot_file_if_present(&req.boot_dir.join("nextboot.conf"))?;
+                boot_guard.commit_ro()?;
                 ab_state.last_failed_slot = Some(pending);
                 ab_state.last_failed_reason = Some(sanitize_reason(&err.to_string()));
                 ab_state.pending_slot = None;
@@ -2761,8 +2814,10 @@ pub fn commit_ab<B: KlpBackend, H: HealthChecker>(
             }
         }
     } else {
+        let boot_guard = atrium_fde::BootRwGuard::acquire_default(req.boot_dir)?;
         // Trial reboot fell back (or never booted trial): clear stale pending_slot without touching active_slot.
         remove_boot_file_if_present(&req.boot_dir.join("nextboot.conf"))?;
+        boot_guard.commit_ro()?;
         ab_state.pending_slot = None;
         ab_state.last_fallback_from_slot = Some(pending);
         ab_state.save_root_only(req.ab_state_path)?;
@@ -2797,6 +2852,7 @@ pub fn rollback_ab<B: KlpBackend>(
 
     let bootfile = resolve_bootfile(req.bootfile_override)?;
     let booted_slot = detect_slot_from_bootfile(&bootfile, req.boot_dir)?;
+    let boot_guard = atrium_fde::BootRwGuard::acquire_default(req.boot_dir)?;
 
     if let Some(pending) = ab_state.pending_slot {
         // Pending trial exists: if we haven't booted into it yet, cancel it cleanly.
@@ -2814,6 +2870,7 @@ pub fn rollback_ab<B: KlpBackend>(
             ab_state.pending_slot = None;
             ab_state.last_fallback_from_slot = Some(pending);
             ab_state.save_root_only(req.ab_state_path)?;
+            boot_guard.commit_ro()?;
 
             orch_state.clear_reboot_required();
             let _ = save_and_publish_ab_status(
@@ -2852,6 +2909,7 @@ pub fn rollback_ab<B: KlpBackend>(
         None => None,
     };
     write_loader_ab_conf(req.boot_dir, fallback_slot, fallback_rootfs)?;
+    boot_guard.commit_ro()?;
 
     if ab_state.pending_slot == Some(current_slot) {
         ab_state.last_failed_slot = Some(current_slot);
@@ -3103,7 +3161,21 @@ pub fn reboot_ab_with_kexec_options<B: KlpBackend>(
         tier_override.unwrap_or(TpmTier::N)
     };
 
-    let (selected_mode, allowed_modes) = if tpm_present || effective_tier != TpmTier::N {
+    let fde_active = is_fde_active(req.boot_dir);
+
+    let (selected_mode, allowed_modes) = if fde_active {
+        if req.prefer_kexec {
+            return Err(AbBootError::RefusedFdeRequiresColdReboot(
+                "kexec is forbidden when Tessera FDE is active: mandatory cold_reboot required"
+                    .into(),
+            ));
+        }
+        ab_state.reboot_mode = RebootMode::ColdReboot;
+        (
+            RebootMethod::ColdReboot,
+            vec![RebootMethod::ColdReboot.as_str().to_owned()],
+        )
+    } else if tpm_present || effective_tier != TpmTier::N {
         if req.prefer_kexec {
             if let Err(KexecError::RefusedTpmRequiresColdReboot(msg)) =
                 enforce_tier_n_only(req.tpm_dev_path, SecurityTier::from(effective_tier))

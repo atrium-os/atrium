@@ -849,11 +849,13 @@ fn game_mode_three_tier_policy_chime_only_raise_block_and_replay_hygiene() {
     assert_eq!(st, status::OK);
     assert!(matches!(next_event_timeout(&mut bob_shelf, Duration::from_secs(2)), Some(Event::Posted(n)) if n.id == bob_id));
 
-    // Tier 2 chime-only: Alarm delivers immediately, but op::RAISE is blocked even with a valid frescod press.
+    // Tier 2 chime-only: Alarm delivers as Event::ChimeOnly immediately, and op::RAISE is blocked even with a valid frescod press.
     let mut alarm = conn(&s, ALARM);
     let (st, alarm_id) = post_actions(&mut alarm, &[("snooze", "Snooze")]);
     assert_eq!(st, status::OK);
-    assert!(matches!(next_event_timeout(&mut alice_shelf, Duration::from_secs(2)), Some(Event::Posted(n)) if n.id == alarm_id));
+    assert!(matches!(next_event_timeout(&mut alice_shelf, Duration::from_secs(2)), Some(Event::ChimeOnly(n)) if n.id == alarm_id));
+    // Bob's shelf must NOT receive Alice's Event::ChimeOnly.
+    assert!(next_event_timeout(&mut bob_shelf, Duration::from_millis(80)).is_none());
     let mut desk = conn(&s, ALICE_SHELF);
     assert_eq!(act(&mut desk, alarm_id, "snooze", frescod.mint(ALARM, kind::GRANTED)), status::NOT_RUNNING);
     let raise_alarm = postcard::to_stdvec(&proto::RaiseMe { id: alarm_id }).unwrap();
@@ -874,11 +876,17 @@ fn game_mode_three_tier_policy_chime_only_raise_block_and_replay_hygiene() {
     let mut alice_reconn = conn(&s, ALICE_SHELF);
     assert_eq!(rpc(&mut alice_reconn, op::SUBSCRIBE, &[]).0, status::OK);
     let mut replay_ids = Vec::new();
-    while let Some(Event::Posted(n)) = next_event_timeout(&mut alice_reconn, Duration::from_millis(120)) {
-        replay_ids.push(n.id);
+    let mut replay_chime_ids = Vec::new();
+    while let Some(ev) = next_event_timeout(&mut alice_reconn, Duration::from_millis(120)) {
+        match ev {
+            Event::Posted(n) => replay_ids.push(n.id),
+            Event::ChimeOnly(n) => replay_chime_ids.push(n.id),
+            _ => {}
+        }
     }
     assert!(replay_ids.contains(&sys_high_id));
-    assert!(replay_ids.contains(&alarm_id));
+    assert!(replay_chime_ids.contains(&alarm_id), "chime-only alert must replay as Event::ChimeOnly");
+    assert!(!replay_ids.contains(&alarm_id), "chime-only alert must not replay as Event::Posted");
     assert!(replay_ids.contains(&chat_id));
     assert!(!replay_ids.contains(&rogue_high_id), "deferred Tier 3 must stay out of SUBSCRIBE replay");
     assert!(!replay_ids.contains(&rogue_withdrawn_id), "withdrawn Tier 3 must stay out");
@@ -904,8 +912,11 @@ fn game_mode_three_tier_policy_chime_only_raise_block_and_replay_hygiene() {
     let mut alice_after = conn(&s, ALICE_SHELF);
     assert_eq!(rpc(&mut alice_after, op::SUBSCRIBE, &[]).0, status::OK);
     let mut after_ids = Vec::new();
-    while let Some(Event::Posted(n)) = next_event_timeout(&mut alice_after, Duration::from_millis(120)) {
-        after_ids.push(n.id);
+    while let Some(ev) = next_event_timeout(&mut alice_after, Duration::from_millis(120)) {
+        match ev {
+            Event::Posted(n) | Event::ChimeOnly(n) => after_ids.push(n.id),
+            _ => {}
+        }
     }
     assert!(after_ids.contains(&rogue_high_id));
     assert!(after_ids.contains(&sys_norm_id));

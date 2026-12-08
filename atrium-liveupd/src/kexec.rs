@@ -140,6 +140,8 @@ pub struct KexecOutcome {
 pub enum KexecError {
     #[error("kexec refused on TPM-enabled system (cold reboot required): {0}")]
     RefusedTpmRequiresColdReboot(String),
+    #[error("kexec refused when Tessera FDE is active (cold reboot required): {0}")]
+    RefusedFdeRequiresColdReboot(String),
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
     #[error("bounded read failed: {0}")]

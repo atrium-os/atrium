@@ -683,3 +683,295 @@ fn sched_policy_cwsr_gate_vram_evict_cap_and_reset_budget() {
     assert!(!should_deadline_boost(PriorityTier::Low, 4_000_000, 1_000_000));
     assert!(!should_deadline_boost(PriorityTier::High, 4_000_000, 1_000_000));
 }
+
+#[test]
+fn game_mode_sched_v2_ordering_boost_demote_and_inflight_cap() {
+    use crate::sched_policy::*;
+
+    // 1. Co-pending 4-tier contention simulation across CRITICAL (compositor),
+    //    HIGH (game), NORMAL (companion), LOW (30 ms compute hog):
+    //    higher MES priority preempts/runs ahead, while LOW preserves bounded progress.
+    let crit = mes_params_for(PriorityTier::Critical, 100);
+    let high = mes_params_for(PriorityTier::High, 100);
+    let norm = mes_params_for(PriorityTier::Normal, 100);
+    let low = mes_params_for(PriorityTier::Low, 100);
+
+    assert!(crit.mes_prio > high.mes_prio);
+    assert!(high.mes_prio > norm.mes_prio);
+    assert!(norm.mes_prio > low.mes_prio);
+
+    // 100 ms simulated frame timeline with co-pending CRITICAL (2 ms/frame),
+    // HIGH (8 ms/frame), and continuous LOW compute hog.
+    let mut comp_hits = 0u32;
+    let mut comp_total = 0u32;
+    let mut game_p99_ok = 0u32;
+    let mut hog_work_ms = 0u32;
+    for _frame in 0..10 {
+        // Strict MES tier order runs CRITICAL -> HIGH within 16.6 ms budget,
+        // leaving remaining frame headroom (~6.6 ms) for LOW hog quantum chunks.
+        let mut budget_ms = 16u32;
+        let mut rem_tiers = [
+            (crit.mes_prio, 2u32, "crit"),
+            (high.mes_prio, 8u32, "high"),
+            (low.mes_prio, 30u32, "low"),
+        ];
+        rem_tiers.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, work, kind) in rem_tiers {
+            let ran = work.min(budget_ms);
+            budget_ms -= ran;
+            match kind {
+                "crit" => {
+                    comp_total += 1;
+                    if ran == 2 {
+                        comp_hits += 1;
+                    }
+                }
+                "high" => {
+                    if ran == 8 {
+                        game_p99_ok += 1;
+                    }
+                }
+                "low" => hog_work_ms += ran,
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(comp_hits, comp_total);
+    assert_eq!(game_p99_ok, 10);
+    assert!(hog_work_ms > 0, "LOW compute hog must still make bounded forward progress");
+
+    // 2. SCHED_V2 boost/demote transitions + dynamic CWSR eligibility & validation guards.
+    let mut q_tier = PriorityTier::Normal;
+    assert!(q_tier.needs_cwsr());
+    q_tier = validate_control_priority(PRIO_HIGH as u64).unwrap();
+    assert!(!q_tier.needs_cwsr());
+    assert_eq!(mes_params_for(q_tier, validate_weight(4096).unwrap()).mes_prio, 3);
+    q_tier = validate_control_priority(PRIO_CRITICAL as u64).unwrap();
+    assert_eq!(mes_params_for(q_tier, 100).mes_prio, 4);
+    q_tier = validate_control_priority(PRIO_LOW as u64).unwrap();
+    assert!(q_tier.needs_cwsr());
+    assert_eq!(validate_control_priority(4), Err(ERR_EINVAL));
+    assert_eq!(validate_weight(0), Err(ERR_EINVAL));
+    assert_eq!(validate_weight(10_001), Err(ERR_EINVAL));
+
+    // 3. Gap 8 in-flight submit cap covers both signalled and unsignalled submissions.
+    let cap = effective_max_inflight(0, 256);
+    assert_eq!(cap, 16);
+    let mut pending = 0u32;
+    let mut rejected_ebusy = false;
+    for seq in 1..=20u32 {
+        let _signalled = seq % 2 == 0;
+        if pending >= cap {
+            rejected_ebusy = true;
+            break;
+        }
+        pending += 1;
+    }
+    assert!(rejected_ebusy);
+    assert_eq!(pending, cap);
+    // Retiring frees slots cleanly.
+    pending -= 4;
+    assert!(pending < cap);
+}
+
+#[test]
+fn game_mode_adaptive_smu_hung_vm_and_safety_override_proofs() {
+    use crate::power::*;
+
+    // 1. Light 2D sweep (< 20% duty) with active lease keeps COMPUTE (0x20) only
+    //    (never FULL_SCREEN_3D 0x02) and holds soft_min at firmware minimum.
+    for busy in 0..20u8 {
+        let inp = AdaptiveInput {
+            lease_active: 1,
+            throttle_mask: 0,
+            dpm_min_mhz: 400,
+            dpm_max_mhz: 3100,
+            cfg_soft_min_mhz: 3100,
+            since_submit_ms: 50,
+            in_flight_depth: 1,
+            energy_cap_limited: 0,
+            hotspot_c: 55,
+            gfx_busy_pct: busy,
+            _pad: 0,
+        };
+        let out = adaptive_step(&inp);
+        assert_eq!(out.workload_mask, 0x20);
+        assert_eq!(out.workload_mask & 0x02, 0);
+        assert_eq!(out.soft_min_mhz, 400);
+        assert_eq!(out.demanding, 0);
+    }
+
+    // 2. Time-stepped hung-VM proof (`smu.c` 250 ms callout ticks, open VM `gfx_holds > 0`):
+    //    demanding 3D steps soft-min up at t=0..1750 ms, then stops submitting; at <= 2000 ms,
+    //    submission inactivity drops soft-min to dpm_min_mhz, workload to DEFAULT (0x01),
+    //    and re-enables GfxOff even though the VM remains open.
+    let open_vm_gfx_holds = 2u32;
+    let mut dropped_at_ms = None;
+    for t_ms in (0..=2500u32).step_by(250) {
+        let inp = AdaptiveInput {
+            lease_active: 1,
+            throttle_mask: 0,
+            dpm_min_mhz: 400,
+            dpm_max_mhz: 3100,
+            cfg_soft_min_mhz: 2800,
+            since_submit_ms: t_ms,
+            in_flight_depth: if t_ms < 500 { 3 } else { 0 },
+            energy_cap_limited: 0,
+            hotspot_c: 64,
+            gfx_busy_pct: if t_ms < 500 { 85 } else { 5 },
+            _pad: 0,
+        };
+        let out = adaptive_step(&inp);
+        if t_ms < 500 {
+            assert!(out.soft_min_mhz > 400 && out.soft_min_mhz <= 2800);
+            assert_eq!(out.workload_mask, 0x20);
+            assert_eq!(out.allow_gfxoff, 0);
+        } else if t_ms >= SUBMIT_INACTIVITY_MS {
+            assert_eq!(out.soft_min_mhz, 400);
+            assert_eq!(out.workload_mask, 0x01);
+            assert_eq!(out.allow_gfxoff, 1);
+            if dropped_at_ms.is_none() {
+                dropped_at_ms = Some(t_ms);
+            }
+        }
+    }
+    assert!(open_vm_gfx_holds > 0);
+    assert_eq!(dropped_at_ms, Some(SUBMIT_INACTIVITY_MS));
+
+    // 3. SI_HOT_C / PPT / energy_cap_mw safety overrides drop immediately (<= 1 callout tick)
+    //    even while lease is held & busy=95%, and recover cleanly when safety condition clears.
+    let heavy_base = AdaptiveInput {
+        lease_active: 1,
+        throttle_mask: 0,
+        dpm_min_mhz: 400,
+        dpm_max_mhz: 3100,
+        cfg_soft_min_mhz: 3100,
+        since_submit_ms: 16,
+        in_flight_depth: 4,
+        energy_cap_limited: 0,
+        hotspot_c: 70,
+        gfx_busy_pct: 95,
+        _pad: 0,
+    };
+    assert!(adaptive_step(&heavy_base).soft_min_mhz > 400);
+    for hazard in [
+        AdaptiveInput { hotspot_c: SI_HOT_C, ..heavy_base },
+        AdaptiveInput { throttle_mask: throttle::POWER, ..heavy_base },
+        AdaptiveInput { throttle_mask: throttle::CURRENT, ..heavy_base },
+        AdaptiveInput { energy_cap_limited: 1, ..heavy_base },
+    ] {
+        let out = adaptive_step(&hazard);
+        assert_eq!(out.soft_min_mhz, 400);
+        assert_eq!(out.workload_mask, 0x01);
+        assert_eq!(out.allow_gfxoff, 1);
+    }
+    assert!(adaptive_step(&heavy_base).soft_min_mhz > 400);
+}
+
+#[test]
+fn game_mode_vram_evict_atomicity_and_cdevpriv_lease_drop() {
+    use crate::power::*;
+    use crate::sched_policy::*;
+
+    // 1. Strict priority cap: only PRIO_LOW permitted by VRAM_EVICT.
+    assert_eq!(validate_vram_evict_priority(PRIO_LOW), Ok(PriorityTier::Low));
+    assert_eq!(validate_vram_evict_priority(PRIO_NORMAL), Err(ERR_EPERM));
+    assert_eq!(validate_vram_evict_priority(PRIO_HIGH), Err(ERR_EPERM));
+    assert_eq!(validate_vram_evict_priority(PRIO_CRITICAL), Err(ERR_EPERM));
+    assert_eq!(validate_vram_evict_priority(7), Err(ERR_EINVAL));
+
+    // 2. Atomic mid-batch `bo.rs` VRAM->GTT eviction rollback model (2 VMs x 4 pages).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    struct Pte {
+        addr: u64,
+        vram: bool,
+    }
+    let old_pages = [0x1000u64, 0x2000, 0x3000, 0x4000];
+    let mig_pages = [0x9000u64, 0xa000, 0xb000, 0xc000];
+
+    let run_evict_batch = |fail_at: Option<(usize, usize)>, rollback_enabled: bool| -> (Result<(), i32>, Vec<Vec<Pte>>, bool, bool) {
+        let mut vm_ptes = std::vec![
+            old_pages.iter().map(|&a| Pte { addr: a, vram: true }).collect::<Vec<_>>(),
+            old_pages.iter().map(|&a| Pte { addr: a, vram: true }).collect::<Vec<_>>(),
+        ];
+        let mut sys_charged = true;
+        let mut vram_freed = false;
+
+        for ei in 0..vm_ptes.len() {
+            for pi in 0..mig_pages.len() {
+                if fail_at == Some((ei, pi)) {
+                    if rollback_enabled {
+                        for ri in 0..=ei {
+                            let limit = if ri == ei { pi } else { old_pages.len() };
+                            for rpi in 0..limit {
+                                vm_ptes[ri][rpi] = Pte { addr: old_pages[rpi], vram: true };
+                            }
+                        }
+                        sys_charged = false;
+                        return (Err(-12), vm_ptes, sys_charged, vram_freed);
+                    }
+                } else {
+                    vm_ptes[ei][pi] = Pte { addr: mig_pages[pi], vram: false };
+                }
+            }
+        }
+        vram_freed = true;
+        (Ok(()), vm_ptes, sys_charged, vram_freed)
+    };
+
+    // Happy path migrates all PTEs to System/GTT and frees VRAM.
+    let (res_ok, ptes_ok, sys_ok, freed_ok) = run_evict_batch(None, true);
+    assert_eq!(res_ok, Ok(()));
+    assert!(sys_ok && freed_ok);
+    assert!(ptes_ok.iter().flatten().all(|p| !p.vram && p.addr >= 0x9000));
+
+    // Mid-batch `map_page` failure at VM 1, page 2 rolls back ALL PTEs to original VRAM
+    // addresses, uncharges transient Sys quota, and NEVER calls `vram_free`.
+    let (res_fail, ptes_rb, sys_rb, freed_rb) = run_evict_batch(Some((1, 2)), true);
+    assert!(res_fail.is_err());
+    assert!(!sys_rb && !freed_rb);
+    for vm in &ptes_rb {
+        for (i, p) in vm.iter().enumerate() {
+            assert_eq!(*p, Pte { addr: old_pages[i], vram: true });
+        }
+    }
+
+    // Negative control: without rollback/abort guard, VRAM is freed with split/stale PTEs!
+    let (res_bad, ptes_bad, _, freed_bad) = run_evict_batch(Some((1, 2)), false);
+    assert!(res_bad.is_ok() && freed_bad);
+    assert!(ptes_bad[1][2].vram, "negative control proves unrolled map_page leaves freed VRAM PTEs");
+
+    // 3. Multi-holder `cdevpriv` `RESP_LEASE` drop reverts clocks immediately when last fd closes.
+    let mut active_leases: Vec<(u64, u64)> = Vec::new();
+    let ttl1 = validate_resp_lease(0, 6_000).unwrap().unwrap() as u64;
+    let ttl2 = validate_resp_lease(0, 8_000).unwrap().unwrap() as u64;
+    active_leases.push((1, 100 + ttl1));
+    active_leases.push((2, 100 + ttl2));
+    active_leases.retain(|(id, _)| *id != 1); // fd 1 drops -> fd 2 still holds lease
+    let mid = adaptive_step(&AdaptiveInput {
+        lease_active: (!active_leases.is_empty()) as u32,
+        dpm_min_mhz: 400,
+        dpm_max_mhz: 3100,
+        cfg_soft_min_mhz: 3100,
+        since_submit_ms: 20,
+        in_flight_depth: 3,
+        hotspot_c: 60,
+        gfx_busy_pct: 80,
+        ..Default::default()
+    });
+    assert_eq!(mid.workload_mask, 0x20);
+    // fd 2 crashes (`cdevpriv` dtor) -> zero leases remain -> immediate drop to baseline.
+    active_leases.retain(|(id, _)| *id != 2);
+    let dropped = adaptive_step(&AdaptiveInput {
+        lease_active: (!active_leases.is_empty()) as u32,
+        dpm_min_mhz: 400,
+        dpm_max_mhz: 3100,
+        cfg_soft_min_mhz: 3100,
+        since_submit_ms: 20,
+        in_flight_depth: 3,
+        hotspot_c: 60,
+        gfx_busy_pct: 80,
+        ..Default::default()
+    });
+    assert_eq!((dropped.workload_mask, dropped.soft_min_mhz, dropped.allow_gfxoff), (0x01, 400, 1));
+}

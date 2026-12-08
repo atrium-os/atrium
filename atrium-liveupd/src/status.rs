@@ -282,6 +282,8 @@ pub struct OrchestratorState {
     pub cas_delta_reused_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cas_delta_wire_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unattended_deferred_since_unix_s: Option<u64>,
 }
 
 impl OrchestratorState {

@@ -216,6 +216,10 @@ pub mod proto {
         /// by `praecod` so jailed shelves without direct Ostiarius socket
         /// access track lock/switch transitions and fail closed.
         Seat(crate::seat::SeatState),
+        /// Tier 2 Game Mode alert with `chime_only: true`: play chime without
+        /// raising/overlaying UI (`op::RAISE` stays blocked). Appended at the end
+        /// so all existing postcard discriminants stay unchanged.
+        ChimeOnly(Notification),
     }
 
     /// `Notification::user` of a post from a system service (praecod's
@@ -768,7 +772,8 @@ pub mod server {
 
         fn broadcast(st: &mut State, ev: Event) {
             st.subscribers.retain(|(p, s)| match (&ev, p) {
-                (Event::Posted(n), Some(p)) if n.user != *p && n.user != proto::SYSTEM_USER => true,
+                (Event::Posted(n) | Event::ChimeOnly(n), Some(p))
+                    if n.user != *p && n.user != proto::SYSTEM_USER => true,
                 _ => s.send(ev.clone()).is_ok(),
             });
         }
@@ -861,6 +866,9 @@ pub mod server {
                     if !policy_quiet {
                         if rule.chime_only {
                             Self::push_chime_only(&mut st, id);
+                            Self::push_history(&mut st, uid, n.clone());
+                            Self::broadcast(&mut st, Event::ChimeOnly(n));
+                            return (status::OK, id);
                         }
                         Self::push_history(&mut st, uid, n.clone());
                         Self::broadcast(&mut st, Event::Posted(n));
@@ -985,8 +993,8 @@ pub mod server {
             Some((held, rx))
         }
 
-        /// A subscriber's stream: the history so far, then what comes.
-        fn subscribe(&self, uid: u32) -> Option<(Option<String>, Vec<Notification>, mpsc::Receiver<Event>)> {
+        /// A subscriber's stream: the history so far (marking chime-only items), then what comes.
+        fn subscribe(&self, uid: u32) -> Option<(Option<String>, Vec<(Notification, bool)>, mpsc::Receiver<Event>)> {
             if !self.subscribers_allowed.contains(&uid) {
                 return None;
             }
@@ -995,8 +1003,8 @@ pub mod server {
             let mut st = self.state.lock().unwrap();
             Self::prune_expired(&mut st, Instant::now());
             st.subscribers.push((person.clone(), tx));
-            let history = st.history.iter().map(|(_, n)| n.clone())
-                .filter(|n| person.as_ref().is_none_or(|p| n.user == *p || n.user == proto::SYSTEM_USER)).collect();
+            let history = st.history.iter().map(|(_, n)| (n.clone(), st.chime_only_ids.contains(&n.id)))
+                .filter(|(n, _)| person.as_ref().is_none_or(|p| n.user == *p || n.user == proto::SYSTEM_USER)).collect();
             Some((person, history, rx))
         }
     }
@@ -1224,8 +1232,9 @@ pub mod server {
                         }
                         _ => None,
                     };
-                    for n in history {
-                        send_ev(&mut conn, &Event::Posted(n))?;
+                    for (n, chime_only) in history {
+                        let ev = if chime_only { Event::ChimeOnly(n) } else { Event::Posted(n) };
+                        send_ev(&mut conn, &ev)?;
                     }
                     let poll = if reminders.is_some() && seat_owner.is_some() {
                         Duration::from_millis(250)

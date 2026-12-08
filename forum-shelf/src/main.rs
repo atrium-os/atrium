@@ -215,8 +215,20 @@ mod desktop {
                 match input {
                     ShelfInput::Event(Event::Posted(n)) => {
                         s.posted(n, now());
+                        changed = true;
                     }
-                    ShelfInput::Event(Event::Withdrawn { id }) => s.withdrawn(id, now()),
+                    ShelfInput::Event(Event::ChimeOnly(n)) => {
+                        let outcome = s.posted_chime_only(n);
+                        for chime in s.take_chimes() {
+                            eprintln!("forum-shelf: chime-only {} ({})", chime.id, chime.app);
+                            let _ = std::io::Write::write_all(&mut std::io::stderr(), b"\x07");
+                        }
+                        let _ = outcome;
+                    }
+                    ShelfInput::Event(Event::Withdrawn { id }) => {
+                        s.withdrawn(id, now());
+                        changed = true;
+                    }
                     // praecod names the person a jailed shelf is for (its own
                     // uid's user is the app's, not the person's) and streams
                     // authoritative seat state when Ostiarius isn't mounted.
@@ -225,26 +237,29 @@ mod desktop {
                         if use_local_seat {
                             s.refresh_seat(&seat_path);
                         }
+                        changed = true;
                     }
                     ShelfInput::Event(Event::Seat(st)) => {
                         praeco_seat = Some(st);
                         if !use_local_seat {
                             s.set_seat_state(st);
                         }
+                        changed = true;
                     }
                     ShelfInput::Disconnected => {
                         praeco_seat = Some(praeco::seat::SeatState::Unavailable);
                         if !use_local_seat {
                             s.set_seat_state(praeco::seat::SeatState::Unavailable);
                         }
+                        changed = true;
                     }
                     ShelfInput::Reminder(n) => {
                         let id = n.id;
                         let outcome = s.posted_reminder(n, now());
                         eprintln!("forum-shelf: reminder {id} -> {outcome:?}");
+                        changed = true;
                     }
                 }
-                changed = true;
             }
             if let Some(p) = acted.get_cloned() {
                 acted.set(None);

@@ -963,6 +963,10 @@ pub mod daemon {
         fn sync_hud_pill(&mut self, _pill: &super::game_mode::HudPillState) -> io::Result<()> {
             Ok(())
         }
+        /// Show, update, or dismiss the optional single-line performance HUD (`game_mode_hud`).
+        fn sync_perf_hud(&mut self, _hud: &super::game_mode::PerfHudState) -> io::Result<()> {
+            Ok(())
+        }
     }
 
     /// A window spanning a group of monitors, as frescod granted it.
@@ -1080,6 +1084,10 @@ pub mod daemon {
         pub game_mode_auto_detect: bool,
         /// Curia › Game Mode lightweight performance HUD setting (`game_mode_hud`, default off).
         pub game_mode_hud: bool,
+        /// Current lightweight performance HUD state (`visible` iff `game_mode_hud && active && unlocked`).
+        pub perf_hud: super::game_mode::PerfHudState,
+        /// Bounded JSON telemetry path read for `perf_hud` (`$FORUM_STUTTER_TELEMETRY`).
+        pub telemetry_path: std::path::PathBuf,
         /// Per-app Game Mode policy overrides (`Auto | Always | Never`).
         pub game_mode_policy: HashMap<String, super::game_mode::AppGameModePolicy>,
         /// Apps with user-consented signed manifest Game Mode hints.
@@ -1087,6 +1095,7 @@ pub mod daemon {
         /// Active seat file path (defaults to `ACTIVE_SESSION`; overridable in tests).
         pub seat_path: Option<String>,
         last_hud_pill_synced: Option<(bool, bool, &'static str, u32)>,
+        last_perf_hud_synced: Option<super::game_mode::PerfHudState>,
     }
 
     pub use forum_ctl::Side;
@@ -1133,10 +1142,13 @@ pub mod daemon {
                 game_mode: super::game_mode::GameModeController::new(sink),
                 game_mode_auto_detect: true,
                 game_mode_hud: false,
+                perf_hud: super::game_mode::PerfHudState::hidden(),
+                telemetry_path: super::game_mode::default_telemetry_path(),
                 game_mode_policy: HashMap::new(),
                 game_mode_consented_hints: HashSet::new(),
                 seat_path: None,
                 last_hud_pill_synced: None,
+                last_perf_hud_synced: None,
             }
         }
 
@@ -1154,8 +1166,37 @@ pub mod daemon {
             self.game_mode_consented_hints = consented_hints;
         }
 
+        /// Re-evaluate and push `perf_hud` (e.g., immediately after `apply_game_mode_config`).
+        pub fn sync_perf_hud_state(&mut self, conn: &mut impl FrescoConn) -> io::Result<()> {
+            self.sync_perf_hud_state_at(conn, std::time::Instant::now())
+        }
+
+        /// Deterministic clock variant of [`Self::sync_perf_hud_state`].
+        pub fn sync_perf_hud_state_at(
+            &mut self,
+            conn: &mut impl FrescoConn,
+            now: std::time::Instant,
+        ) -> io::Result<()> {
+            let unlocked = self.is_seat_unlocked();
+            let pill = if unlocked {
+                self.game_mode.hud_pill(now)
+            } else {
+                super::game_mode::HudPillState::hidden()
+            };
+            if self.sync_hud_outputs(conn, pill, unlocked)? {
+                let surfaces = conn.enumerate()?;
+                if surfaces
+                    .iter()
+                    .any(|s| matches!(s.role, WmRole::Hud | WmRole::Notification))
+                {
+                    self.declare(conn, &surfaces)?;
+                }
+            }
+            Ok(())
+        }
+
         fn hidden_hud_pill_id(&self) -> Option<u32> {
-            if self.hud_pill_output.is_none() && !self.game_mode_hud {
+            if self.hud_pill_output.is_none() && !self.perf_hud.visible {
                 self.hud_pill_surface
             } else {
                 None
@@ -1173,13 +1214,14 @@ pub mod daemon {
 
         /// The monitor surface `s` shows on: chrome and the wallpaper on the
         /// primary; `Hud` and `Notification` target `self.hud_output` (or
-        /// `self.hud_pill_output` during a brief 2 s off-pill) when set
+        /// `self.hud_pill_output` / `self.perf_hud.output_id`) when set
         /// and present, else the primary; an app surface on its home if that
         /// monitor is here, else on the primary.
         pub fn monitor_of(&self, s: &WmSurfaceInfo, mons: &[WmOutput]) -> u64 {
             let primary = mons.first().map_or(0, |m| m.identity);
             if s.role == WmRole::Hud {
-                if let Some(target_out) = self.hud_pill_output.or(self.hud_output) {
+                let perf_out = self.perf_hud.visible.then_some(self.perf_hud.output_id);
+                if let Some(target_out) = self.hud_pill_output.or(perf_out).or(self.hud_output) {
                     if let Some(m) = mons.iter().find(|m| m.output == target_out) {
                         return m.identity;
                     }
@@ -1481,13 +1523,7 @@ pub mod daemon {
             let now = std::time::Instant::now();
             self.game_mode.on_space_switch_at(now);
             let pill = self.game_mode.hud_pill(now);
-            self.hud_output = self.game_mode.active_output_id();
-            self.hud_pill_output = pill.visible.then_some(pill.output_id);
-            let key = (pill.visible, pill.active, pill.text, pill.output_id);
-            if Some(key) != self.last_hud_pill_synced {
-                self.last_hud_pill_synced = Some(key);
-                let _ = conn.sync_hud_pill(&pill);
-            }
+            let _ = self.sync_hud_outputs(conn, pill, true);
             let surfaces = conn.enumerate()?;
             self.declare(conn, &surfaces)?;
             Ok(Some(ws))
@@ -2449,13 +2485,7 @@ pub mod daemon {
                     let now = std::time::Instant::now();
                     self.game_mode.on_space_switch_at(now);
                     let pill = self.game_mode.hud_pill(now);
-                    self.hud_output = self.game_mode.active_output_id();
-                    self.hud_pill_output = pill.visible.then_some(pill.output_id);
-                    let key = (pill.visible, pill.active, pill.text, pill.output_id);
-                    if Some(key) != self.last_hud_pill_synced {
-                        self.last_hud_pill_synced = Some(key);
-                        let _ = conn.sync_hud_pill(&pill);
-                    }
+                    let _ = self.sync_hud_outputs(conn, pill, true);
                 }
             }
             self.focus_intent = Some(id);
@@ -2628,6 +2658,42 @@ pub mod daemon {
             }
         }
 
+        fn sync_hud_outputs(
+            &mut self,
+            conn: &mut impl FrescoConn,
+            pill: super::game_mode::HudPillState,
+            seat_unlocked: bool,
+        ) -> io::Result<bool> {
+            let pill_key = (pill.visible, pill.active, pill.text, pill.output_id);
+            if Some(pill_key) != self.last_hud_pill_synced {
+                self.last_hud_pill_synced = Some(pill_key);
+                let _ = conn.sync_hud_pill(&pill);
+            }
+            let next_perf = if seat_unlocked {
+                super::game_mode::build_perf_hud(
+                    self.game_mode_hud,
+                    self.game_mode.status(),
+                    &self.telemetry_path,
+                )
+            } else {
+                super::game_mode::PerfHudState::hidden()
+            };
+            if self.last_perf_hud_synced.as_ref() != Some(&next_perf) {
+                self.last_perf_hud_synced = Some(next_perf.clone());
+                let _ = conn.sync_perf_hud(&next_perf);
+            }
+            let next_out = self.game_mode.active_output_id();
+            let next_pill_out = pill.visible.then_some(pill.output_id);
+            let layout_changed = next_out != self.hud_output
+                || next_pill_out != self.hud_pill_output
+                || next_perf.visible != self.perf_hud.visible
+                || (next_perf.visible && next_perf.output_id != self.perf_hud.output_id);
+            self.hud_output = next_out;
+            self.hud_pill_output = next_pill_out;
+            self.perf_hud = next_perf;
+            Ok(layout_changed)
+        }
+
         fn apply_hud_output_after_game_mode(
             &mut self,
             conn: &mut impl FrescoConn,
@@ -2635,16 +2701,7 @@ pub mod daemon {
             now: std::time::Instant,
         ) -> io::Result<()> {
             let pill = self.game_mode.hud_pill(now);
-            let pill_key = (pill.visible, pill.active, pill.text, pill.output_id);
-            if Some(pill_key) != self.last_hud_pill_synced {
-                self.last_hud_pill_synced = Some(pill_key);
-                let _ = conn.sync_hud_pill(&pill);
-            }
-            let next_out = self.game_mode.active_output_id();
-            let next_pill_out = pill.visible.then_some(pill.output_id);
-            if next_out != self.hud_output || next_pill_out != self.hud_pill_output {
-                self.hud_output = next_out;
-                self.hud_pill_output = next_pill_out;
+            if self.sync_hud_outputs(conn, pill, true)? {
                 if surfaces
                     .iter()
                     .any(|s| matches!(s.role, WmRole::Hud | WmRole::Notification))
@@ -2665,15 +2722,7 @@ pub mod daemon {
             if !seat_unlocked {
                 self.game_mode.on_seat_locked();
                 let pill = super::game_mode::HudPillState::hidden();
-                let pill_key = (pill.visible, pill.active, pill.text, pill.output_id);
-                if Some(pill_key) != self.last_hud_pill_synced {
-                    self.last_hud_pill_synced = Some(pill_key);
-                    let _ = conn.sync_hud_pill(&pill);
-                }
-                let next_out = self.game_mode.active_output_id();
-                if next_out != self.hud_output || self.hud_pill_output.is_some() {
-                    self.hud_output = next_out;
-                    self.hud_pill_output = None;
+                if self.sync_hud_outputs(conn, pill, false)? {
                     let surfaces = conn.enumerate()?;
                     if surfaces
                         .iter()
@@ -3354,10 +3403,15 @@ mod tests {
         embeds: Vec<[u32; 2]>,
         activities: Vec<fresco_protocol::WmWindowActivity>,
         hud_pills: Vec<crate::game_mode::HudPillState>,
+        perf_huds: Vec<crate::game_mode::PerfHudState>,
     }
     impl FrescoConn for MockConn {
         fn sync_hud_pill(&mut self, pill: &crate::game_mode::HudPillState) -> io::Result<()> {
             self.hud_pills.push(*pill);
+            Ok(())
+        }
+        fn sync_perf_hud(&mut self, hud: &crate::game_mode::PerfHudState) -> io::Result<()> {
+            self.perf_huds.push(hud.clone());
             Ok(())
         }
         fn game_activity(&mut self) -> io::Result<Vec<fresco_protocol::WmWindowActivity>> {
@@ -4712,6 +4766,126 @@ mod pip_tests {
         wm.apply_game_mode_config(false, false, never, std::collections::HashSet::new());
         let st_never = wm.sync_game_mode(&mut conn, t_off_done + Duration::from_millis(100)).unwrap();
         assert!(!st_never.active);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn perf_hud_shows_only_with_game_mode_hud_and_active_lease_and_clears_for_direct_scanout() {
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        #[derive(Clone)]
+        struct OkSink(Arc<Mutex<Vec<crate::game_mode::WmFrame>>>);
+        impl crate::game_mode::ModeramenSink for OkSink {
+            fn send(&mut self, frame: &crate::game_mode::WmFrame) -> io::Result<Option<crate::game_mode::WmReply>> {
+                self.0.lock().unwrap().push(frame.clone());
+                Ok(Some(match frame {
+                    crate::game_mode::WmFrame::Acquire(r) => crate::game_mode::WmReply::Granted {
+                        lease_id: r.lease_id,
+                        owner: "alice".into(),
+                        jail_name: "app-game".into(),
+                        jail_gen: 1,
+                    },
+                    crate::game_mode::WmFrame::Heartbeat { lease_id } => crate::game_mode::WmReply::HeartbeatOk { lease_id: *lease_id },
+                    crate::game_mode::WmFrame::FocusLost { lease_id } => crate::game_mode::WmReply::FocusDebounce { lease_id: *lease_id },
+                    crate::game_mode::WmFrame::FocusRegained { lease_id } => crate::game_mode::WmReply::HeartbeatOk { lease_id: *lease_id },
+                    crate::game_mode::WmFrame::Revoke { lease_id } => crate::game_mode::WmReply::Revoked { lease_id: *lease_id },
+                }))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("forum-wm-wm-perf-hud-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seat_file = dir.join("active-session");
+        let seat_s = seat_file.to_string_lossy().to_string();
+        portcullis_peer::seat::set_active_at(&seat_s, "alice").unwrap();
+        let tele = dir.join("stutter-stats.json");
+        std::fs::write(
+            &tele,
+            r#"{"class":"gpu_workload_bound","frame_stats":{"frames_per_sec":120.0,"frame_p99_9_ms":9.2,"total_vblanks":240,"missed_vblanks":0}}"#,
+        )
+        .unwrap();
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut conn = MockConn {
+            surfaces: vec![
+                WmSurfaceInfo { owner_uid: 50001, owner_app: "org.atrium.game".into(), ..surf(1, WmRole::Document) },
+                WmSurfaceInfo { min_size: (320, 28), ..surf(8, WmRole::Hud) },
+            ],
+            pads: vec![fresco_protocol::WmPad {
+                device_id: 1,
+                name: "Pad".into(),
+                vendor: 1,
+                product: 2,
+                window_id: 1,
+                held_by: 1,
+            }],
+            activities: vec![fresco_protocol::WmWindowActivity {
+                uid: 50001,
+                window_id: 1,
+                f6_active: true,
+                slot_fps: 120,
+                high_cadence: true,
+            }],
+            ..Default::default()
+        };
+
+        let mut wm = Wm::new_with_moderamen(
+            Screen { rect: WmRect { x: 0, y: 0, w: 4480, h: 1440 }, bar_h: 38, dock_h: 0, scale_milli: 1000 },
+            Box::new(OkSink(Arc::clone(&sent))),
+        );
+        wm.seat_path = Some(seat_s.clone());
+        wm.telemetry_path = tele.clone();
+        wm.hud_pill_surface = Some(8);
+        let m0 = mon(0, 10, 0, 1920, 1080);
+        let m1 = mon(1, 20, 1920, 2560, 1440);
+        wm.set_outputs(&mut conn, vec![m0, m1]).unwrap();
+        wm.home.insert(1, 20);
+        wm.focus_intent = Some(1);
+        wm.toggle_zoom(&mut conn).unwrap();
+
+        // 1. Default (`game_mode_hud == false`): after 2 s activation pill expires, perf HUD stays hidden and direct scanout has 1 slot.
+        let t0 = Instant::now();
+        assert!(wm.sync_game_mode(&mut conn, t0).unwrap().active);
+        let t_past_pill = t0 + crate::game_mode::HUD_PILL_DURATION;
+        assert!(wm.sync_game_mode(&mut conn, t_past_pill).unwrap().active);
+        assert!(!wm.perf_hud.visible);
+        assert_eq!(conn.declared.as_ref().unwrap().slots.len(), 1);
+
+        // 2. Flip `game_mode_hud = true` while Game Mode is active -> single-line perf HUD shows on output 1, non-focusable.
+        wm.apply_game_mode_config(true, true, std::collections::HashMap::new(), std::collections::HashSet::new());
+        wm.sync_perf_hud_state_at(&mut conn, t_past_pill).unwrap();
+        assert!(wm.perf_hud.visible && wm.perf_hud.non_focusable && wm.perf_hud.output_id == 1);
+        assert_eq!(wm.perf_hud.text, "GM \u{00b7} 120 fps \u{00b7} p99 9.2 ms \u{00b7} workload-bound");
+        assert_eq!(conn.perf_huds.last().unwrap(), &wm.perf_hud);
+        assert!(slot(conn.declared.as_ref().unwrap(), 8).unwrap().x >= 1920);
+        assert_eq!(wm.focus_click(&mut conn, 8).unwrap(), None);
+
+        // 3. Turn `game_mode_hud = false` live -> perf HUD clears immediately & restores 1-slot direct scanout.
+        wm.apply_game_mode_config(true, false, std::collections::HashMap::new(), std::collections::HashSet::new());
+        wm.sync_perf_hud_state_at(&mut conn, t_past_pill).unwrap();
+        assert!(!wm.perf_hud.visible);
+        assert!(!conn.perf_huds.last().unwrap().visible);
+        assert_eq!(conn.declared.as_ref().unwrap().slots.len(), 1);
+
+        // 4. Re-enable `game_mode_hud = true`, then lock seat -> perf HUD clears immediately.
+        wm.apply_game_mode_config(true, true, std::collections::HashMap::new(), std::collections::HashSet::new());
+        wm.sync_perf_hud_state_at(&mut conn, t_past_pill).unwrap();
+        assert!(wm.perf_hud.visible);
+        portcullis_peer::seat::set_locked_at(&portcullis_peer::seat::locked_path(&seat_s), Some("alice")).unwrap();
+        assert!(!wm.sync_game_mode(&mut conn, t_past_pill + Duration::from_millis(50)).unwrap().active);
+        assert!(!wm.perf_hud.visible);
+        assert!(!conn.perf_huds.last().unwrap().visible);
+
+        // 5. Unlock, re-enable via `toggle_game_mode`, then toggle off -> perf HUD clears immediately once Game Mode turns off.
+        portcullis_peer::seat::set_locked_at(&portcullis_peer::seat::locked_path(&seat_s), None).unwrap();
+        assert!(wm.toggle_game_mode(&mut conn, t_past_pill + Duration::from_millis(100)).unwrap().active);
+        assert!(wm.perf_hud.visible);
+        assert!(!wm.toggle_game_mode(&mut conn, t_past_pill + Duration::from_millis(150)).unwrap().active);
+        assert!(!wm.perf_hud.visible);
+        assert!(!conn.perf_huds.last().unwrap().visible);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

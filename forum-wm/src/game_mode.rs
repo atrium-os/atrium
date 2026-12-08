@@ -9,7 +9,10 @@
 //! Wire format matches `moderamen::proto` (`[u32 LE len][UTF-8 JSON]`,
 //! bounded by `MAX_FRAME_BYTES = 16384`).
 
+use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::FromRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -37,6 +40,28 @@ pub const HUD_PILL_ACTIVE_TEXT: &str = "Game Mode active \u{00b7} Super+G";
 
 /// Text shown on Game Mode deactivation/toggle-off pill.
 pub const HUD_PILL_OFF_TEXT: &str = "Game Mode off";
+
+/// Default telemetry JSON file read for the optional `game_mode_hud` overlay.
+pub const DEFAULT_TELEMETRY_PATH: &str = "/var/run/atrium/frescod/stutter-stats.json";
+
+/// Maximum telemetry snapshot file size (`16 KiB`).
+pub const MAX_TELEMETRY_BYTES: usize = 16 * 1024;
+
+/// Fallback text when `game_mode_hud = true` and no live telemetry snapshot is present.
+pub const PERF_HUD_FALLBACK_TEXT: &str = "GM \u{00b7} HUD active";
+
+/// Resolve telemetry snapshot path (`$FORUM_STUTTER_TELEMETRY` ->
+/// `$FRESCOD_FRAME_STATS_JSON` -> default).
+pub fn default_telemetry_path() -> PathBuf {
+    for var in ["FORUM_STUTTER_TELEMETRY", "FRESCOD_FRAME_STATS_JSON"] {
+        if let Ok(p) = std::env::var(var) {
+            if !p.is_empty() {
+                return PathBuf::from(p);
+            }
+        }
+    }
+    PathBuf::from(DEFAULT_TELEMETRY_PATH)
+}
 
 /// Default socket I/O timeout so `forum-wm`'s 60 Hz poller never stalls on a hung peer.
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_millis(200);
@@ -362,6 +387,154 @@ struct ActiveHudPill {
     text: &'static str,
     output_id: u32,
     expires_at: Instant,
+}
+
+/// Optional lightweight single-line `WmRole::Hud` performance/stutter HUD state.
+/// Visible only when BOTH `game_mode_hud == true` AND Game Mode is active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PerfHudState {
+    pub visible: bool,
+    pub output_id: u32,
+    pub text: String,
+    pub non_focusable: bool,
+}
+
+impl PerfHudState {
+    pub const fn hidden() -> Self {
+        Self {
+            visible: false,
+            output_id: 0,
+            text: String::new(),
+            non_focusable: true,
+        }
+    }
+}
+
+fn read_bounded_regular_telemetry(path: &std::path::Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > MAX_TELEMETRY_BYTES as u64 {
+        return None;
+    }
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `c_path` is valid NUL-terminated UTF-8/bytes; `O_NOFOLLOW | O_CLOEXEC` rejects symlinks.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd >= 0` is a freshly opened owned descriptor.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let fmeta = file.metadata().ok()?;
+    if !fmeta.file_type().is_file() || fmeta.len() > MAX_TELEMETRY_BYTES as u64 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((fmeta.len() as usize).min(MAX_TELEMETRY_BYTES) + 1);
+    file.take((MAX_TELEMETRY_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > MAX_TELEMETRY_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn short_attribution_tag(raw: &str) -> Option<&'static str> {
+    match raw {
+        "smooth" | "Smooth" => Some("smooth"),
+        "gpu_workload_bound" | "workload_bound" | "GPU-Bound Saturation" => Some("workload-bound"),
+        "preventable_contention" | "Preventable Contention" => Some("contention"),
+        "application_or_display_stutter" | "App / Display Stutter" => Some("app-stutter"),
+        _ => None,
+    }
+}
+
+/// Format one compact single-line performance HUD string from either
+/// `atrium-inspect` `StutterReport` JSON or `frescod` `StutterAttributionSnapshot` JSON.
+pub fn format_perf_hud_line(json_text: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(json_text) else {
+        return PERF_HUD_FALLBACK_TEXT.to_string();
+    };
+    let Some(obj) = val.as_object() else {
+        return PERF_HUD_FALLBACK_TEXT.to_string();
+    };
+
+    let fs_obj = obj
+        .get("frame_stats")
+        .and_then(|v| v.as_object())
+        .unwrap_or(obj);
+
+    let f64_field = |k: &str| fs_obj.get(k).and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v >= 0.0);
+    let u64_field = |k: &str| fs_obj.get(k).and_then(|v| v.as_u64());
+
+    let target_us = u64_field("target_period_us").unwrap_or(0);
+    let p50_ms = f64_field("p50_ms").or_else(|| f64_field("frame_p50_ms"));
+    let fps = f64_field("frames_per_sec")
+        .filter(|v| *v > 0.0)
+        .or_else(|| p50_ms.filter(|v| *v > 0.1).map(|ms| 1000.0 / ms))
+        .or_else(|| (target_us > 0).then(|| 1_000_000.0 / target_us as f64));
+    let p99_ms = f64_field("p99_ms")
+        .or_else(|| f64_field("frame_p99_9_ms"))
+        .or_else(|| f64_field("p99_9_ms"))
+        .or_else(|| f64_field("frame_p95_ms"))
+        .or_else(|| f64_field("p95_ms"));
+
+    let total_frames = u64_field("total_frames")
+        .or_else(|| u64_field("total_vblanks"))
+        .unwrap_or(0);
+    let missed = u64_field("missed_vblanks").unwrap_or(0);
+    let tag = obj
+        .get("class")
+        .and_then(|v| v.as_str())
+        .and_then(short_attribution_tag)
+        .or_else(|| {
+            if total_frames == 0 {
+                None
+            } else if missed > 0 {
+                Some("contention")
+            } else {
+                Some("smooth")
+            }
+        });
+
+    let (Some(fps_v), Some(p99_v)) = (fps, p99_ms) else {
+        return PERF_HUD_FALLBACK_TEXT.to_string();
+    };
+    let mut line = format!("GM \u{00b7} {fps_v:.0} fps \u{00b7} p99 {p99_v:.1} ms");
+    if let Some(cls) = tag {
+        line.push_str(" \u{00b7} ");
+        line.push_str(cls);
+    }
+    line.chars().filter(|c| !c.is_control()).take(96).collect()
+}
+
+/// Read bounded `<= 16 KiB` `O_NOFOLLOW` regular telemetry JSON and format it,
+/// falling back to `PERF_HUD_FALLBACK_TEXT` if absent/symlink/oversized/malformed.
+pub fn read_perf_hud_line(path: &std::path::Path) -> String {
+    match read_bounded_regular_telemetry(path) {
+        Some(raw) => format_perf_hud_line(&raw),
+        None => PERF_HUD_FALLBACK_TEXT.to_string(),
+    }
+}
+
+/// Compute `PerfHudState`: visible only when BOTH `hud_enabled` AND `status.active`.
+pub fn build_perf_hud(
+    hud_enabled: bool,
+    status: GameModeStatus,
+    telemetry_path: &std::path::Path,
+) -> PerfHudState {
+    if !hud_enabled || !status.active || status.output_id == 0 {
+        return PerfHudState::hidden();
+    }
+    PerfHudState {
+        visible: true,
+        output_id: status.output_id,
+        text: read_perf_hud_line(telemetry_path),
+        non_focusable: true,
+    }
 }
 
 /// Pure state machine driving `WmLeaseRequest`, heartbeat, focus-loss debounce,
@@ -960,6 +1133,69 @@ mod tests {
         locked.seat_unlocked = false;
         assert!(!gm.tick(&locked, t_re + Duration::from_millis(50)).active);
         assert!(!gm.hud_pill(t_re + Duration::from_millis(50)).visible);
+    }
+
+    #[test]
+    fn perf_hud_parses_bounded_telemetry_rejects_symlinks_oversize_and_requires_both_flags() {
+        let dir = std::env::temp_dir().join(format!("forum-wm-perf-hud-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tele = dir.join("stutter.json");
+
+        let active_st = GameModeStatus {
+            active: true,
+            manual: false,
+            surface_id: 7,
+            output_id: 2,
+        };
+        let inactive_st = GameModeStatus {
+            active: false,
+            manual: false,
+            surface_id: 0,
+            output_id: 0,
+        };
+
+        // Default (`game_mode_hud == false`) stays hidden even when Game Mode is active.
+        assert!(!build_perf_hud(false, active_st, &tele).visible);
+        // `game_mode_hud == true` while Game Mode is inactive stays hidden.
+        assert!(!build_perf_hud(true, inactive_st, &tele).visible);
+
+        // Missing file -> fallback `GM · HUD active`.
+        let fb = build_perf_hud(true, active_st, &tele);
+        assert!(fb.visible && fb.non_focusable && fb.output_id == 2);
+        assert_eq!(fb.text, PERF_HUD_FALLBACK_TEXT);
+
+        // `atrium-inspect` report JSON -> formatted single-line HUD.
+        std::fs::write(
+            &tele,
+            r#"{"class":"gpu_workload_bound","frame_stats":{"frames_per_sec":60.0,"frame_p99_9_ms":16.2,"total_vblanks":120,"missed_vblanks":0}}"#,
+        )
+        .unwrap();
+        let r1 = build_perf_hud(true, active_st, &tele);
+        assert_eq!(r1.text, "GM \u{00b7} 60 fps \u{00b7} p99 16.2 ms \u{00b7} workload-bound");
+
+        // `frescod` `StutterAttributionSnapshot` JSON -> formatted single-line HUD.
+        std::fs::write(
+            &tele,
+            r#"{"total_frames":240,"missed_vblanks":2,"target_period_us":8333,"p50_ms":8.333,"p99_ms":11.4}"#,
+        )
+        .unwrap();
+        let r2 = build_perf_hud(true, active_st, &tele);
+        assert_eq!(r2.text, "GM \u{00b7} 120 fps \u{00b7} p99 11.4 ms \u{00b7} contention");
+
+        // Oversized (> 16 KiB) telemetry falls back safely.
+        let huge = format!("{{\"padding\":\"{}\"}}", "x".repeat(MAX_TELEMETRY_BYTES + 64));
+        std::fs::write(&tele, huge).unwrap();
+        assert_eq!(build_perf_hud(true, active_st, &tele).text, PERF_HUD_FALLBACK_TEXT);
+
+        // Symlink telemetry rejected (`O_NOFOLLOW`) and falls back safely.
+        let real = dir.join("real.json");
+        std::fs::write(&real, r#"{"class":"smooth","frame_stats":{"frames_per_sec":120.0,"frame_p99_9_ms":8.3}}"#).unwrap();
+        std::fs::remove_file(&tele).unwrap();
+        std::os::unix::fs::symlink(&real, &tele).unwrap();
+        assert_eq!(build_perf_hud(true, active_st, &tele).text, PERF_HUD_FALLBACK_TEXT);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
