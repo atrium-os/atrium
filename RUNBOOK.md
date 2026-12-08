@@ -6111,7 +6111,7 @@ sh scripts/game-mode-host-suite.sh
 
 ### 14.3 Live Vaahana VM gates
 
-Each gate holds `/private/tmp/vaahana-mac-heavy.lock`, clones a sparse `.raw` disk with `cp -c`, runs cross-built FreeBSD binaries inside a disposable Vaahana VM, shuts down cleanly (`PSCI SYSTEM_OFF`), and removes its temporary disk via `scripts/disposable-vm-cleanup.py`:
+Each gate holds `/private/tmp/vaahana-mac-heavy.lock`, clones a sparse `.raw` disk with `cp -c`, runs cross-built FreeBSD binaries inside a disposable Vaahana VM, shuts down cleanly (`PSCI SYSTEM_OFF` on `arm64`, `ACPI S5` on `amd64`), and removes its temporary disk via `scripts/disposable-vm-cleanup.py`:
 
 | Script | Arch | Scope |
 |---|---|---|
@@ -6126,3 +6126,4 @@ Each gate holds `/private/tmp/vaahana-mac-heavy.lock`, clones a sparse `.raw` di
 | `scripts/game-mode-gpu-kmod-amd64-vm-check.sh` | `amd64` | `atrium_gpu_amd_{pci,,_display}.ko` kldload/unload + `game_mode_contention` & `atrium-stutter` |
 | `scripts/game-mode-av-shm-vm-check.sh` | `arm64` | `choragusd --gamemode --moderamen-uid 65059`, `frescod` `KEEP_SCREEN_ON`/F6 telemetry & sealed SHM |
 | `scripts/game-mode-commission-vm-check.sh` | `arm64` | Fresh-host commissioning (`devfs` 34, idempotent `moderamen-service.sh`, `check-policy`, `portcullisd --dry-run`, `uid=65059` `moderamend`) |
+| `scripts/game-mode-jailed-boot-vm-check.sh` | `arm64` | Real `atrium-jaild` + `portcullisd` + `atrium-portcullisd-bootstrap` supervising jailed `atrium-moderamend` under Phase 2 `ATRIUM` + `Laminar` kernel, `kill -9` revert & auto-restart socket inode continuity |

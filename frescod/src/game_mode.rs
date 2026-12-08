@@ -1942,10 +1942,204 @@ fn serve_client_inner(
     }
 }
 
-fn spawn_authenticated_server<F>(path: &Path, handler: F) -> io::Result<()>
-where
-    F: Fn(UnixStream, u64) + Send + Sync + 'static,
-{
+const MAX_INHERITED_LISTEN_FDS: usize = 12;
+
+static TAKEN_LISTEN_FDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+/// How a Game Mode socket listener was acquired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// Adopted from supervisor pre-bind (`ATRIUM_LISTEN_FDS` / `ATRIUM_LISTEN_PATHS`).
+    Inherited,
+    /// Freshly bound directly by `frescod` (fallback outside supervisor pre-bind).
+    Bound,
+}
+
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+mod listen_ffi {
+    // Verified identical across FreeBSD 16 (`sys/socket.h`, `sys/fcntl.h`) and macOS SDK.
+    pub(super) const SOL_SOCKET: i32 = 0xffff;
+    pub(super) const SO_ACCEPTCONN: i32 = 0x0002;
+    pub(super) const SO_TYPE: i32 = 0x1008;
+    pub(super) const SOCK_STREAM: i32 = 1;
+    pub(super) const AF_UNIX: u8 = 1;
+    pub(super) const F_GETFD: i32 = 1;
+    pub(super) const F_SETFD: i32 = 2;
+    pub(super) const FD_CLOEXEC: i32 = 1;
+
+    #[repr(C)]
+    pub(super) struct SockAddrBuf {
+        pub(super) sa_len: u8,
+        pub(super) sa_family: u8,
+        pub(super) sa_data: [u8; 254],
+    }
+
+    extern "C" {
+        pub(super) fn getsockopt(
+            socket: i32,
+            level: i32,
+            option_name: i32,
+            option_value: *mut core::ffi::c_void,
+            option_len: *mut u32,
+        ) -> i32;
+        pub(super) fn getsockname(
+            socket: i32,
+            address: *mut SockAddrBuf,
+            address_len: *mut u32,
+        ) -> i32;
+        #[cfg(target_os = "macos")]
+        pub(super) fn getpeername(
+            socket: i32,
+            address: *mut SockAddrBuf,
+            address_len: *mut u32,
+        ) -> i32;
+        pub(super) fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+}
+
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+fn is_inherited_unix_stream_listener(fd: i32) -> bool {
+    if fd < 0 {
+        return false;
+    }
+    let mut socktype: i32 = 0;
+    let mut type_len: u32 = std::mem::size_of::<i32>() as u32;
+    let mut addr = listen_ffi::SockAddrBuf {
+        sa_len: 0,
+        sa_family: 0,
+        sa_data: [0; 254],
+    };
+    let mut addr_len: u32 = std::mem::size_of::<listen_ffi::SockAddrBuf>() as u32;
+    // SAFETY: `getsockopt`, `getsockname`, and `getpeername` only write into stack
+    // locals whose capacities are passed via the corresponding `*_len` out-parameters.
+    unsafe {
+        if listen_ffi::getsockopt(
+            fd,
+            listen_ffi::SOL_SOCKET,
+            listen_ffi::SO_TYPE,
+            (&mut socktype as *mut i32).cast(),
+            &mut type_len,
+        ) != 0
+            || type_len < std::mem::size_of::<i32>() as u32
+            || socktype != listen_ffi::SOCK_STREAM
+        {
+            return false;
+        }
+        if listen_ffi::getsockname(fd, &mut addr, &mut addr_len) != 0
+            || addr_len < 2
+            || addr.sa_family != listen_ffi::AF_UNIX
+        {
+            return false;
+        }
+
+        let mut acceptconn: i32 = 0;
+        let mut accept_len: u32 = std::mem::size_of::<i32>() as u32;
+        let rc = listen_ffi::getsockopt(
+            fd,
+            listen_ffi::SOL_SOCKET,
+            listen_ffi::SO_ACCEPTCONN,
+            (&mut acceptconn as *mut i32).cast(),
+            &mut accept_len,
+        );
+        #[cfg(target_os = "freebsd")]
+        {
+            if rc != 0 || accept_len < std::mem::size_of::<i32>() as u32 || acceptconn == 0 {
+                return false;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // macOS XNU returns ENOPROTOOPT on SO_ACCEPTCONN for AF_UNIX sockets;
+            // if supported, honor it, otherwise verify bound path + unconnected state.
+            if rc == 0 {
+                if accept_len < std::mem::size_of::<i32>() as u32 || acceptconn == 0 {
+                    return false;
+                }
+            } else if addr_len <= 2 {
+                return false;
+            } else {
+                let mut peer = listen_ffi::SockAddrBuf {
+                    sa_len: 0,
+                    sa_family: 0,
+                    sa_data: [0; 254],
+                };
+                let mut peer_len: u32 = std::mem::size_of::<listen_ffi::SockAddrBuf>() as u32;
+                if listen_ffi::getpeername(fd, &mut peer, &mut peer_len) == 0 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+#[cfg(not(any(target_os = "freebsd", target_os = "macos")))]
+fn is_inherited_unix_stream_listener(_fd: i32) -> bool {
+    false
+}
+
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+fn set_cloexec(fd: i32) -> bool {
+    // SAFETY: `fcntl` operates on a validated open file descriptor held by
+    // this process, passing the C-variadic `i32` flag mask on `F_SETFD`.
+    unsafe {
+        let flags = listen_ffi::fcntl(fd, listen_ffi::F_GETFD);
+        if flags < 0 {
+            return false;
+        }
+        if (flags & listen_ffi::FD_CLOEXEC) != 0 {
+            return true;
+        }
+        listen_ffi::fcntl(fd, listen_ffi::F_SETFD, flags | listen_ffi::FD_CLOEXEC) == 0
+    }
+}
+
+#[cfg(not(any(target_os = "freebsd", target_os = "macos")))]
+fn set_cloexec(_fd: i32) -> bool {
+    false
+}
+
+fn adopt_inherited_listener_from(
+    first: i32,
+    path: &Path,
+    fds: Option<&str>,
+    paths: Option<&str>,
+) -> Option<UnixListener> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    if first < 0 || path.as_os_str().is_empty() {
+        return None;
+    }
+    let n: usize = fds?.trim().parse().ok()?;
+    if n == 0 || n > MAX_INHERITED_LISTEN_FDS {
+        return None;
+    }
+    let idx = paths?
+        .split(':')
+        .take(n)
+        .position(|p| !p.is_empty() && Path::new(p) == path)?;
+    let fd = first.checked_add(i32::try_from(idx).ok()?)?;
+
+    let mut taken = TAKEN_LISTEN_FDS.lock().unwrap_or_else(|e| e.into_inner());
+    if taken.contains(&fd) || !is_inherited_unix_stream_listener(fd) || !set_cloexec(fd) {
+        return None;
+    }
+    taken.push(fd);
+    // SAFETY: `jaild` (or unit-test `dup2`) placed a verified listening `AF_UNIX`
+    // `SOCK_STREAM` socket at `fd`, `FD_CLOEXEC` is set, and `TAKEN_LISTEN_FDS`
+    // guarantees at most one `OwnedFd` / `UnixListener` owner is created for `fd`.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    Some(UnixListener::from(owned))
+}
+
+fn adopt_or_bind_listener_from(
+    first: i32,
+    path: &Path,
+    fds: Option<&str>,
+    paths: Option<&str>,
+) -> io::Result<(UnixListener, Origin)> {
+    if let Some(listener) = adopt_inherited_listener_from(first, path, fds, paths) {
+        return Ok((listener, Origin::Inherited));
+    }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             let _ = std::fs::create_dir_all(parent);
@@ -1957,7 +2151,30 @@ where
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666));
     }
-    eprintln!("frescod: game-mode socket on {}", path.display());
+    Ok((listener, Origin::Bound))
+}
+
+/// Adopt a supervisor-inherited listener for `path` if handed via `ATRIUM_LISTEN_FDS`
+/// / `ATRIUM_LISTEN_PATHS`, or fall back to binding `path` directly with mode `0666`.
+pub fn adopt_or_bind_listener(path: &Path) -> io::Result<(UnixListener, Origin)> {
+    let fds = std::env::var("ATRIUM_LISTEN_FDS").ok();
+    let paths = std::env::var("ATRIUM_LISTEN_PATHS").ok();
+    adopt_or_bind_listener_from(3, path, fds.as_deref(), paths.as_deref())
+}
+
+fn spawn_authenticated_server<F>(path: &Path, handler: F) -> io::Result<()>
+where
+    F: Fn(UnixStream, u64) + Send + Sync + 'static,
+{
+    let (listener, origin) = adopt_or_bind_listener(path)?;
+    eprintln!(
+        "frescod: game-mode socket on {} ({})",
+        path.display(),
+        match origin {
+            Origin::Inherited => "inherited",
+            Origin::Bound => "bound",
+        }
+    );
     let handler = Arc::new(handler);
     std::thread::Builder::new()
         .name("frescod-gamemode".into())
@@ -2940,5 +3157,163 @@ mod tests {
             damage: Some([90, 0, 20, 10]),
         });
         assert!(decode_and_validate_shm(&bad_damage).is_err());
+    }
+
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    #[test]
+    fn inherited_listener_adopted_once_and_preserves_inode() {
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        extern "C" {
+            fn dup2(oldfd: i32, newfd: i32) -> i32;
+            fn close(fd: i32) -> i32;
+        }
+
+        let dir = std::env::temp_dir().join(format!("frescod-gm-inherit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("fresco-gamemode.sock");
+
+        // Supervisor pre-binds the socket with 0o660 and connects a client into the backlog.
+        let sup_listener = UnixListener::bind(&sock_path).unwrap();
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o660)).unwrap();
+        let before_ino = std::fs::metadata(&sock_path).unwrap().ino();
+        let mut client = UnixStream::connect(&sock_path).unwrap();
+
+        // Simulate jaild dup2 onto an isolated slot (310); dup2 clears FD_CLOEXEC.
+        let raw = sup_listener.into_raw_fd();
+        let test_fd = 310;
+        // SAFETY: `raw` is a live listening socket owned by this test and `test_fd`
+        // (310) is an isolated slot not used by any other test in this file.
+        unsafe {
+            assert_eq!(dup2(raw, test_fd), test_fd);
+            close(raw);
+            let pre_flags = listen_ffi::fcntl(test_fd, listen_ffi::F_GETFD);
+            assert!(pre_flags >= 0);
+            assert_eq!(pre_flags & listen_ffi::FD_CLOEXEC, 0);
+        }
+
+        let path_str = sock_path.to_str().unwrap();
+        let (adopted, origin) =
+            adopt_or_bind_listener_from(test_fd, &sock_path, Some("1"), Some(path_str)).unwrap();
+        assert_eq!(origin, Origin::Inherited);
+        assert_eq!(adopted.as_raw_fd(), test_fd);
+
+        // SAFETY: `adopted` owns `test_fd` while live, so reading FD flags is valid.
+        let post_flags = unsafe { listen_ffi::fcntl(adopted.as_raw_fd(), listen_ffi::F_GETFD) };
+        assert!(post_flags >= 0);
+        assert_eq!(post_flags & listen_ffi::FD_CLOEXEC, listen_ffi::FD_CLOEXEC);
+
+        // Inode and supervisor permissions (0o660, not overwritten to 0o666) must remain intact.
+        let md = std::fs::metadata(&sock_path).unwrap();
+        assert_eq!(md.ino(), before_ino);
+        assert_eq!(md.permissions().mode() & 0o777, 0o660);
+
+        // Pre-connected backlog client is accepted immediately and passes data.
+        let (mut accepted, _) = adopted.accept().unwrap();
+        client.write_all(b"ping").unwrap();
+        let mut buf = [0u8; 4];
+        accepted.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping");
+
+        // Duplicate adoption of the same slot must be refused.
+        assert!(adopt_inherited_listener_from(test_fd, &sock_path, Some("1"), Some(path_str)).is_none());
+
+        drop(adopted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    #[test]
+    fn inherited_listener_rejects_bad_fds_and_falls_back() {
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixDatagram;
+
+        extern "C" {
+            fn dup2(oldfd: i32, newfd: i32) -> i32;
+            fn close(fd: i32) -> i32;
+        }
+
+        let dir = std::env::temp_dir().join(format!("frescod-gm-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Non-socket regular file fd at slot 311 is rejected.
+        let reg_path = dir.join("plain.txt");
+        let reg_file = std::fs::File::create(&reg_path).unwrap();
+        let reg_raw = reg_file.into_raw_fd();
+        // SAFETY: `reg_raw` is an open regular file owned by this test; slot 311 is isolated.
+        unsafe {
+            assert_eq!(dup2(reg_raw, 311), 311);
+            close(reg_raw);
+        }
+        let target_a = dir.join("a.sock");
+        let target_a_str = target_a.to_str().unwrap();
+        assert!(adopt_inherited_listener_from(311, &target_a, Some("1"), Some(target_a_str)).is_none());
+        // SAFETY: closing isolated test slot 311 after rejection.
+        unsafe { close(311); }
+
+        // 2. Non-listening SOCK_DGRAM Unix socket at slot 312 is rejected.
+        let dgram_path = dir.join("dgram.sock");
+        let dgram = UnixDatagram::bind(&dgram_path).unwrap();
+        let dgram_raw = dgram.into_raw_fd();
+        // SAFETY: `dgram_raw` is a bound SOCK_DGRAM socket owned by this test; slot 312 is isolated.
+        unsafe {
+            assert_eq!(dup2(dgram_raw, 312), 312);
+            close(dgram_raw);
+        }
+        assert!(adopt_inherited_listener_from(312, &target_a, Some("1"), Some(target_a_str)).is_none());
+        // SAFETY: closing isolated test slot 312 after rejection.
+        unsafe { close(312); }
+
+        // 2b. Connected SOCK_STREAM Unix socket (not listening) is rejected.
+        let (peer_a, _peer_b) = UnixStream::pair().unwrap();
+        let peer_raw = peer_a.into_raw_fd();
+        // SAFETY: `peer_raw` is a connected SOCK_STREAM owned by this test; slot 315 is isolated.
+        unsafe {
+            assert_eq!(dup2(peer_raw, 315), 315);
+            close(peer_raw);
+        }
+        assert!(adopt_inherited_listener_from(315, &target_a, Some("1"), Some(target_a_str)).is_none());
+        // SAFETY: closing isolated test slot 315 after rejection.
+        unsafe { close(315); }
+
+        // 3. Closed fd (slot 313), out-of-range index, over-cap count (>12), and missing env
+        // all reject inheritance and fall back cleanly to Origin::Bound with mode 0o666.
+        // SAFETY: closing isolated slot 313 guarantees EBADF.
+        unsafe { close(313); }
+        assert!(adopt_inherited_listener_from(313, &target_a, Some("1"), Some(target_a_str)).is_none());
+
+        // Real listening socket at slot 314, but target path is at index 1 while ATRIUM_LISTEN_FDS=1.
+        let real_path = dir.join("real.sock");
+        let real_listener = UnixListener::bind(&real_path).unwrap();
+        let real_raw = real_listener.into_raw_fd();
+        // SAFETY: `real_raw` is a live listening socket owned by this test; slot 314 is isolated.
+        unsafe {
+            assert_eq!(dup2(real_raw, 314), 314);
+            close(real_raw);
+        }
+        let paths_two = format!("/other.sock:{target_a_str}");
+        assert!(adopt_inherited_listener_from(314, &target_a, Some("1"), Some(&paths_two)).is_none());
+        assert!(adopt_inherited_listener_from(314, &target_a, Some("13"), Some(target_a_str)).is_none());
+        assert!(adopt_inherited_listener_from(314, &target_a, Some("0"), Some(target_a_str)).is_none());
+        assert!(adopt_inherited_listener_from(314, &target_a, None, Some(target_a_str)).is_none());
+        // SAFETY: closing isolated slot 314 after negative checks.
+        unsafe { close(314); }
+
+        // Fallback bind creates parent dir if needed, binds socket, and sets mode 0o666.
+        let fallback_sock = dir.join("nested/fallback.sock");
+        let fallback_str = fallback_sock.to_str().unwrap();
+        let (_bound, origin) =
+            adopt_or_bind_listener_from(313, &fallback_sock, Some("1"), Some(fallback_str)).unwrap();
+        assert_eq!(origin, Origin::Bound);
+        assert_eq!(
+            std::fs::metadata(&fallback_sock).unwrap().permissions().mode() & 0o777,
+            0o666
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
