@@ -574,6 +574,15 @@ pub struct StageAbRequest<'a> {
     pub fsck_bin: Option<&'a Path>,
     pub mountfrom_override: Option<&'a str>,
     pub allow_file_target: bool,
+    pub staged_fde_rootfs: bool,
+}
+
+struct StagedRootfsSpec {
+    fstype: String,
+    dev: String,
+    mount_options: String,
+    sha256: Option<[u8; 32]>,
+    size: Option<u64>,
 }
 
 pub struct CommitAbRequest<'a> {
@@ -1355,9 +1364,12 @@ fn stage_optional_boot_policies(
     staging_dir: &Path,
     boot_dir: &Path,
 ) -> Result<(), AbBootError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
     for pol_name in ["boot.policy", "boot-post.policy"] {
         let staged_pol = staging_dir.join(pol_name);
-        let src_file = if staged_pol.is_file() {
+        let from_staging = staged_pol.is_file();
+        let src_file = if from_staging {
             open_bundle_file_nofollow(staging_dir, &[pol_name])?
         } else if bundle_dir.join(pol_name).is_file() {
             open_bundle_file_nofollow(bundle_dir, &[pol_name])?
@@ -1376,6 +1388,17 @@ fn stage_optional_boot_policies(
             .take(MAX_BOOT_POLICY_FILE_BYTES + 1)
             .read_to_end(&mut bytes)?;
         atrium_fde::write_boot_file_atomic_with_bak(boot_dir, pol_name, &bytes, 0o644)?;
+        if !from_staging {
+            // Preserve per-slot policies inside /boot/kernel.<slot>/ so unattended
+            // fallback rollback still unseals against the prior slot's PCR 9.
+            let mut slot_f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o644)
+                .open(&staged_pol)?;
+            slot_f.write_all(&bytes)?;
+            slot_f.sync_all()?;
+        }
     }
     Ok(())
 }
@@ -2197,6 +2220,17 @@ pub fn stage_ab<B: KlpBackend>(
         ));
     }
     let has_rootfs = rootfs_modes == 1;
+    if req.staged_fde_rootfs && has_rootfs {
+        return Err(AbBootError::InvalidState(
+            "cannot combine --fde-slot-rootfs with --rootfs-image, --rootfs-chunks-dir, or --rootfs-cas-index"
+                .into(),
+        ));
+    }
+    if req.staged_fde_rootfs && !is_fde_active(req.boot_dir) {
+        return Err(AbBootError::InvalidState(
+            "--fde-slot-rootfs requires active Tessera FDE".into(),
+        ));
+    }
     if let Some(seed_p) = req.rootfs_seed {
         if !has_cas_rootfs {
             return Err(AbBootError::InvalidState(
@@ -2209,7 +2243,7 @@ pub fn stage_ab<B: KlpBackend>(
         validate_rootfs_dev_token(seed_s, true)?;
     }
 
-    let slot_roots = match (has_rootfs, req.slot_a_root, req.slot_b_root) {
+    let slot_roots = match (has_rootfs || req.staged_fde_rootfs, req.slot_a_root, req.slot_b_root) {
         (true, Some(a), Some(b)) => {
             validate_rootfs_dev_token(a, req.allow_file_target)?;
             validate_rootfs_dev_token(b, req.allow_file_target)?;
@@ -2222,7 +2256,7 @@ pub fn stage_ab<B: KlpBackend>(
         }
         (true, _, _) => {
             return Err(AbBootError::InvalidState(
-                "--rootfs-image/--rootfs-chunks-dir requires both --slot-a-root and --slot-b-root"
+                "--rootfs-image/--rootfs-chunks-dir/--fde-slot-rootfs requires both --slot-a-root and --slot-b-root"
                     .into(),
             ));
         }
@@ -2253,7 +2287,7 @@ pub fn stage_ab<B: KlpBackend>(
             )));
         }
     }
-    let active_mountfrom = if has_rootfs || slot_roots.is_some() {
+    let active_mountfrom = if has_rootfs || req.staged_fde_rootfs || slot_roots.is_some() {
         resolve_mountfrom_with_opts(req.mountfrom_override)?
     } else {
         None
@@ -2305,7 +2339,7 @@ pub fn stage_ab<B: KlpBackend>(
     fs::create_dir(&staging_dir)?;
 
     let stage_result = (|| -> Result<
-        (u64, String, Option<(RootfsManifest, String)>, Option<CasDeltaStats>),
+        (u64, String, Option<StagedRootfsSpec>, Option<CasDeltaStats>),
         AbBootError,
     > {
         ensure_owned_dir(&staging_dir, 0o755)?;
@@ -2442,7 +2476,41 @@ pub fn stage_ab<B: KlpBackend>(
                 }
                 _ => unreachable!("validated mutual exclusion"),
             };
-            (Some((rm, target_root.to_owned())), stats)
+            let spec = StagedRootfsSpec {
+                fstype: rm.fstype,
+                dev: target_root.to_owned(),
+                mount_options: rm.mount_options,
+                sha256: Some(rm.sha256),
+                size: Some(rm.size),
+            };
+            (Some(spec), stats)
+        } else if req.staged_fde_rootfs {
+            if has_rootfs_manifest {
+                return Err(AbBootError::Manifest(format!(
+                    "--fde-slot-rootfs cannot be combined with '/boot/{kernel_prefix}rootfs.manifest'"
+                )));
+            }
+            let target_root = root_for(target_slot).ok_or_else(|| {
+                AbBootError::InvalidState("missing target slot rootfs device".into())
+            })?;
+            if let Some((_, active_dev, _)) = &active_mountfrom {
+                if active_dev == target_root {
+                    return Err(AbBootError::InvalidState(format!(
+                        "refusing to stage into currently booted rootfs device '{target_root}'"
+                    )));
+                }
+            }
+            if !req.allow_file_target {
+                assert_dev_not_mounted(target_root)?;
+            }
+            let spec = StagedRootfsSpec {
+                fstype: "tessera".into(),
+                dev: target_root.to_owned(),
+                mount_options: "rw".into(),
+                sha256: None,
+                size: None,
+            };
+            (Some(spec), None)
         } else {
             if has_rootfs_manifest {
                 return Err(AbBootError::Manifest(format!(
@@ -2472,7 +2540,7 @@ pub fn stage_ab<B: KlpBackend>(
 
     let nextboot_rootfs = staged_rootfs
         .as_ref()
-        .map(|(rm, dev)| (rm.fstype.as_str(), dev.as_str(), rm.mount_options.as_str()));
+        .map(|s| (s.fstype.as_str(), s.dev.as_str(), s.mount_options.as_str()));
     write_nextboot_conf(req.boot_dir, target_slot, nextboot_rootfs)?;
     boot_guard.commit_ro()?;
 
@@ -2487,12 +2555,12 @@ pub fn stage_ab<B: KlpBackend>(
     ab_state.rollback_pending = false;
     ab_state.reboot_mode = reboot_mode;
     let (rfs_ft, rfs_dev, rfs_opts, rfs_sha, rfs_sz) = match staged_rootfs {
-        Some((rm, dev)) => (
-            Some(rm.fstype),
-            Some(dev),
-            Some(rm.mount_options),
-            Some(hex::encode(rm.sha256)),
-            Some(rm.size),
+        Some(s) => (
+            Some(s.fstype),
+            Some(s.dev),
+            Some(s.mount_options),
+            s.sha256.map(hex::encode),
+            s.size,
         ),
         None => (None, None, None, None, None),
     };
@@ -2665,11 +2733,19 @@ pub fn commit_ab<B: KlpBackend, H: HealthChecker>(
     health: &H,
 ) -> Result<CommitAbOutcome, AbBootError> {
     let default_backend = RealFdeUpdateBackend;
+    let has_arca_socket = Path::new(atrium_fde::client::DEFAULT_ARCA_SOCKET).exists()
+        || std::env::var_os("ARCA_SOCKET").is_some();
+    #[cfg(unix)]
+    let non_root_caller = {
+        // SAFETY: `geteuid()` is always safe to call and inspects process euid.
+        unsafe { libc::geteuid() != 0 }
+    };
+    #[cfg(not(unix))]
+    let non_root_caller = true;
     let use_real_fde = is_fde_active(req.boot_dir)
         && req.boot_dir.join("fde.hwm").is_file()
-        && (req.boot_dir == Path::new(DEFAULT_BOOT_DIR)
-            || Path::new(atrium_fde::client::DEFAULT_ARCA_SOCKET).exists()
-            || std::env::var_os("ARCA_SOCKET").is_some());
+        && has_arca_socket
+        && non_root_caller;
     commit_ab_with_fde_backend(
         req,
         klp_backend,

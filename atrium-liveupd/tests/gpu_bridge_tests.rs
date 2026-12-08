@@ -1068,6 +1068,7 @@ fn status_json_ab_fields_backward_compatible_and_updated_by_ab_lifecycle() {
             fsck_bin: None,
             mountfrom_override: None,
             allow_file_target: false,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     )

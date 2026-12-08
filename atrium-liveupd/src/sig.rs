@@ -416,7 +416,7 @@ pub fn ensure_owned_dir(dir: &Path, expected_mode: u32) -> Result<(), SigVerifyE
         ));
     }
     if let Some(parent) = dir.parent() {
-        if !parent.as_os_str().is_empty() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
             fs::create_dir_all(parent)?;
         }
     }
@@ -461,7 +461,11 @@ pub fn ensure_owned_dir(dir: &Path, expected_mode: u32) -> Result<(), SigVerifyE
                 "directory failed pre-chmod ownership/symlink check".into(),
             ));
         }
-        fs::set_permissions(dir, fs::Permissions::from_mode(expected_mode))?;
+        // Avoid chmod(2) when mode already matches so read-only /boot (0755 root:wheel)
+        // passes verification without EROFS while non-matching modes are still corrected.
+        if (pre.mode() & 0o7777) != expected_mode {
+            fs::set_permissions(dir, fs::Permissions::from_mode(expected_mode))?;
+        }
         let post = fs::symlink_metadata(dir)?;
         if post.file_type().is_symlink() || !post.is_dir() || post.uid() != euid {
             return Err(SigVerifyError::UnsafeStagingPath(
@@ -659,5 +663,36 @@ pub fn cleanup_staged_tx(staged_ko_path: &Path) {
     let _ = fs::remove_file(&sig_path);
     if let Some(tx_dir) = staged_ko_path.parent() {
         let _ = fs::remove_dir(tx_dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_owned_dir_handles_exact_repair_and_symlink() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let existing = root.path().join("boot_exact");
+        fs::create_dir(&existing).expect("mkdir");
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+        ensure_owned_dir(&existing, 0o755).expect("0755 dir must pass");
+
+        let repair = root.path().join("boot_repair");
+        fs::create_dir(&repair).expect("mkdir");
+        fs::set_permissions(&repair, fs::Permissions::from_mode(0o775)).expect("chmod 0775");
+        ensure_owned_dir(&repair, 0o755).expect("0775 dir should repair to 0755");
+        let mode = fs::symlink_metadata(&repair).expect("meta").mode() & 0o7777;
+        assert_eq!(mode, 0o755);
+
+        let link = root.path().join("boot_link");
+        symlink(&existing, &link).expect("symlink");
+        assert!(matches!(
+            ensure_owned_dir(&link, 0o755),
+            Err(SigVerifyError::UnsafeStagingPath(_, _))
+        ));
     }
 }

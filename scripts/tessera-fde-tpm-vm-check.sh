@@ -698,6 +698,10 @@ class SerialReader:
         with self.cond:
             return len(self.buf)
 
+def dual_re(text: str) -> bytes:
+    """Match literal `text` on either single console or OVMF dual comconsole+efi (doubled chars)."""
+    return b"".join(re.escape(bytes([b])) + b"{1,2}" for b in text.encode("ascii"))
+
 def send_cmd(proc, reader, cmd, marker, timeout_s=300):
     p0 = reader.pos()
     full = f"{cmd}; printf '\\n__%s__\\n' {marker}\r".encode()
@@ -1020,7 +1024,7 @@ while [ ! -S /atrium/sockets/arca/arcad.sock ] && [ "$i" -lt 30 ]; do sleep 1; i
     with open(EVIDENCE_DIR / "boot1-sb-serial.log", "wb") as logf:
         proc = subprocess.Popen(vmm_target, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         r1 = SerialReader(proc, logf)
-        _, p0 = r1.wait_for(rb"FDE Passphrase \(or 6x5 Recovery Key\):", 240)
+        _, p0 = r1.wait_for(dual_re("FDE Passphrase (or 6x5 Recovery Key):"), 240)
         proc.stdin.write((PASSPHRASE + "\r").encode())
         proc.stdin.flush()
         _, p1 = r1.wait_for(rb"login:", 240, start_pos=p0)
@@ -1043,7 +1047,7 @@ while [ ! -S /atrium/sockets/arca/arcad.sock ] && [ "$i" -lt 30 ]; do sleep 1; i
     with open(EVIDENCE_DIR / "boot2-enroll-serial.log", "wb") as logf:
         proc = subprocess.Popen(vmm_target, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         r2 = SerialReader(proc, logf)
-        _, p0 = r2.wait_for(rb"FDE Passphrase \(or 6x5 Recovery Key\):", 240)
+        _, p0 = r2.wait_for(dual_re("FDE Passphrase (or 6x5 Recovery Key):"), 240)
         proc.stdin.write((PASSPHRASE + "\r").encode())
         proc.stdin.flush()
         _, p1 = r2.wait_for(rb"login:", 240, start_pos=p0)
@@ -1127,8 +1131,7 @@ fi
         proc = subprocess.Popen(vmm_target, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         r3 = SerialReader(proc, logf)
         pre3, p1 = r3.wait_for(rb"login:", 240)
-        pre3_txt = pre3.decode(errors="replace")
-        saw_prompt = ("FDE Passphrase" in pre3_txt or "FDE Boot PIN" in pre3_txt)
+        saw_prompt = bool(re.search(dual_re("FDE Passphrase"), pre3) or re.search(dual_re("FDE Boot PIN"), pre3))
         proc.stdin.write(b"root\r")
         proc.stdin.flush()
         r3.wait_for(rb"(?:root@.*#|# )", 60, start_pos=p1)
@@ -1213,7 +1216,7 @@ rm -rf /tmp/slotb
         proc = subprocess.Popen(vmm_target, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         r4 = SerialReader(proc, logf)
         pre4, p1 = r4.wait_for(rb"login:", 240)
-        saw_prompt4 = ("FDE Passphrase" in pre4.decode(errors="replace") or "FDE Boot PIN" in pre4.decode(errors="replace"))
+        saw_prompt4 = bool(re.search(dual_re("FDE Passphrase"), pre4) or re.search(dual_re("FDE Boot PIN"), pre4))
         proc.stdin.write(b"root\r")
         proc.stdin.flush()
         r4.wait_for(rb"(?:root@.*#|# )", 60, start_pos=p1)
@@ -1275,10 +1278,10 @@ echo "ROW_B4_SETPIN|pin_rc=$PIN_RC"
     with open(EVIDENCE_DIR / "boot5-pin-serial.log", "wb") as logf:
         proc = subprocess.Popen(vmm_target, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         r5 = SerialReader(proc, logf)
-        _, p0 = r5.wait_for(rb"FDE Boot PIN \(Enter for Recovery\):", 240)
+        _, p0 = r5.wait_for(dual_re("FDE Boot PIN (Enter for Recovery):"), 240)
         proc.stdin.write((PIN_WRONG + "\r").encode())
         proc.stdin.flush()
-        bad_pin_txt, p1 = r5.wait_for(rb"FDE Boot PIN \(Enter for Recovery\):", 120, start_pos=p0)
+        bad_pin_txt, p1 = r5.wait_for(dual_re("FDE Boot PIN (Enter for Recovery):"), 120, start_pos=p0)
         proc.stdin.write((PIN_VALID + "\r").encode())
         proc.stdin.flush()
         _, p2 = r5.wait_for(rb"login:", 240, start_pos=p1)
@@ -1308,7 +1311,7 @@ rm -rf /tmp/badpol
         send_cmd(proc, r5, f"printf '%s' '{b64}' | b64decode -r > /var/tmp/b5.sh", "WB5", 90)
         b5_out = send_cmd(proc, r5, "sh /var/tmp/b5.sh", "RB5", 180)
         (EVIDENCE_DIR / "boot5-verify.log").write_text(b5_out)
-        if ("fde: incorrect Boot PIN." in bad_pin_txt.decode(errors="replace")
+        if (re.search(dual_re("fde: incorrect Boot PIN."), bad_pin_txt)
                 and "ROW_B5_PIN|fm=tpm-pin|pcr11_rc=0" in b5_out):
             add_row("boot5_boot_pin_wrong_then_valid", 0, "wrong Boot PIN rejected, valid PIN unlocked (fde_mode=tpm-pin, PCR 11 matched)")
         else:
@@ -1323,10 +1326,10 @@ rm -rf /tmp/badpol
     with open(EVIDENCE_DIR / "boot6-recovery-serial.log", "wb") as logf:
         proc = subprocess.Popen(vmm_target, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         r6 = SerialReader(proc, logf)
-        _, p0 = r6.wait_for(rb"FDE Boot PIN \(Enter for Recovery\):", 240)
+        _, p0 = r6.wait_for(dual_re("FDE Boot PIN (Enter for Recovery):"), 240)
         proc.stdin.write(b"\r")
         proc.stdin.flush()
-        _, p1 = r6.wait_for(rb"FDE Passphrase \(or 6x5 Recovery Key\):", 120, start_pos=p0)
+        _, p1 = r6.wait_for(dual_re("FDE Passphrase (or 6x5 Recovery Key):"), 120, start_pos=p0)
         proc.stdin.write((RECOVERY_CODE + "\r").encode())
         proc.stdin.flush()
         _, p2 = r6.wait_for(rb"login:", 240, start_pos=p1)
@@ -1400,7 +1403,7 @@ echo "ROW_B6_STALE|clr=$CLR_RC|hwm=$HWM_RC"
         r7 = SerialReader(proc, logf)
         hit_hwm = False
         try:
-            r7.wait_for(rb"fde: /boot/fde\.hwm rollback detected", 180)
+            r7.wait_for(dual_re("fde: /boot/fde.hwm rollback detected"), 180)
             hit_hwm = True
         except Exception:
             pass
@@ -1428,7 +1431,7 @@ echo "ROW_B6_STALE|clr=$CLR_RC|hwm=$HWM_RC"
         r8 = SerialReader(proc, logf)
         hit_tamper = False
         try:
-            r8.wait_for(rb"fde: corrupt or unreadable /boot/fde\.hdr", 180)
+            r8.wait_for(dual_re("fde: corrupt or unreadable /boot/fde.hdr"), 180)
             hit_tamper = True
         except Exception:
             pass

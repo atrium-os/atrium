@@ -405,6 +405,10 @@ class SerialReader:
         with self.cond:
             return len(self.buf)
 
+def dual_re(text: str) -> bytes:
+    """Match literal `text` on either single console or OVMF dual comconsole+efi (doubled chars)."""
+    return b"".join(re.escape(bytes([b])) + b"{1,2}" for b in text.encode("ascii"))
+
 def send_cmd(proc, reader, cmd, marker, timeout_s=240):
     p0 = reader.pos()
     cmd_clean = cmd.rstrip()
@@ -781,7 +785,7 @@ printf 'P2_BOOT su_bad=%s mnt=%s files=%s\n%s\n' "$SU_BAD" "$MNT_RC" "$HAS_FILES
         "--nvme", str(TARGET_NVME_RAW),
     ]
     with vm_session(vmm_nvme, EVIDENCE_DIR / "phase3-fde-coldboot.log") as (proc, reader3):
-        _, p_pw = reader3.wait_for(rb"FDE Passphrase \(or 6x5 Recovery Key\):", 240)
+        _, p_pw = reader3.wait_for(dual_re("FDE Passphrase (or 6x5 Recovery Key):"), 240)
         proc.stdin.write((FDE_PASSPHRASE + "\r").encode())
         proc.stdin.flush()
         _, p_log = reader3.wait_for(rb"login:", 240, start_pos=p_pw)

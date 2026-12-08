@@ -355,15 +355,21 @@ fn find_libcrypto_flags() -> (Vec<String>, Vec<String>) {
 
 fn compile_host_uefisign(out_dir: &Path) -> (PathBuf, PathBuf) {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let uefisign_dir = manifest_dir.join("../../freebsd-src/usr/src/usr.sbin/uefisign");
+    let efisign_dir = manifest_dir.join("../../freebsd-src/usr/src/usr.sbin/efisign");
+    let legacy_dir = manifest_dir.join("../../freebsd-src/usr/src/usr.sbin/uefisign");
+    let (tool_dir, main_c) = if efisign_dir.join("efisign.c").exists() {
+        (efisign_dir, "efisign.c")
+    } else {
+        (legacy_dir, "uefisign.c")
+    };
     assert!(
-        uefisign_dir.join("uefisign.c").exists(),
-        "missing FreeBSD uefisign sources at {}",
-        uefisign_dir.display()
+        tool_dir.join(main_c).exists(),
+        "missing FreeBSD efisign/uefisign sources at {}",
+        tool_dir.display()
     );
 
     let (cflags, libs) = find_libcrypto_flags();
-    let uefisign_bin = out_dir.join("uefisign");
+    let uefisign_bin = out_dir.join("efisign");
     let mock_ext = if cfg!(target_os = "macos") {
         "dylib"
     } else {
@@ -374,19 +380,19 @@ fn compile_host_uefisign(out_dir: &Path) -> (PathBuf, PathBuf) {
     let mut cmd = Command::new("cc");
     cmd.arg("-O2")
         .arg("-Wall")
-        .arg(format!("-I{}", uefisign_dir.display()))
+        .arg(format!("-I{}", tool_dir.display()))
         .args(&cflags)
         .arg("-o")
         .arg(&uefisign_bin)
-        .arg(uefisign_dir.join("uefisign.c"))
-        .arg(uefisign_dir.join("child.c"))
-        .arg(uefisign_dir.join("pe.c"))
-        .arg(uefisign_dir.join("pkcs11.c"))
+        .arg(tool_dir.join(main_c))
+        .arg(tool_dir.join("child.c"))
+        .arg(tool_dir.join("pe.c"))
+        .arg(tool_dir.join("pkcs11.c"))
         .args(&libs);
-    let out = cmd.output().expect("invoke host cc for uefisign");
+    let out = cmd.output().expect("invoke host cc for efisign");
     assert!(
         out.status.success(),
-        "compile uefisign failed: {}",
+        "compile efisign failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 
@@ -396,11 +402,11 @@ fn compile_host_uefisign(out_dir: &Path) -> (PathBuf, PathBuf) {
         .arg("-DMOCK_PKCS11_MODULE")
         .arg("-shared")
         .arg("-fPIC")
-        .arg(format!("-I{}", uefisign_dir.display()))
+        .arg(format!("-I{}", tool_dir.display()))
         .args(&cflags)
         .arg("-o")
         .arg(&mock_lib)
-        .arg(uefisign_dir.join("tests/pkcs11_test.c"))
+        .arg(tool_dir.join("tests/pkcs11_test.c"))
         .args(&libs);
     let mout = mcmd.output().expect("invoke host cc for mock_pkcs11");
     assert!(

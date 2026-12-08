@@ -203,6 +203,7 @@ impl TestPaths {
             fsck_bin: None,
             mountfrom_override: None,
             allow_file_target: false,
+            staged_fde_rootfs: false,
         };
         let out = stage_ab(&req, &MockKlpBackend).unwrap();
         assert_eq!(out.staged_slot, Slot::A);
@@ -262,6 +263,7 @@ fn happy_path_stage_nextboot_healthy_commit_and_permissions() {
             fsck_bin: None,
             mountfrom_override: None,
             allow_file_target: false,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     )
@@ -426,6 +428,7 @@ fn happy_path_stage_nextboot_healthy_commit_and_permissions() {
             fsck_bin: None,
             mountfrom_override: None,
             allow_file_target: false,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     )
@@ -479,6 +482,7 @@ fn stage_ab_supports_atrium_klp_sig_envelope_and_refuses_signature_and_hash_tamp
             fsck_bin: None,
             mountfrom_override: None,
             allow_file_target: false,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     )
@@ -517,6 +521,7 @@ fn stage_ab_supports_atrium_klp_sig_envelope_and_refuses_signature_and_hash_tamp
             fsck_bin: None,
             mountfrom_override: None,
             allow_file_target: false,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     )
@@ -552,6 +557,7 @@ fn stage_ab_supports_atrium_klp_sig_envelope_and_refuses_signature_and_hash_tamp
             fsck_bin: None,
             mountfrom_override: None,
             allow_file_target: false,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     )
@@ -618,6 +624,7 @@ fn stage_ab_supports_atrium_klp_sig_envelope_and_refuses_signature_and_hash_tamp
             fsck_bin: None,
             mountfrom_override: None,
             allow_file_target: false,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     )
@@ -667,6 +674,7 @@ fn stage_ab_refuses_symlinks_setuid_traversal_and_oversized_bundles() {
             fsck_bin: None,
             mountfrom_override: None,
             allow_file_target: false,
+            staged_fde_rootfs: false,
             },
             &MockKlpBackend,
         )
@@ -714,6 +722,7 @@ fn stage_ab_refuses_symlinks_setuid_traversal_and_oversized_bundles() {
             fsck_bin: None,
             mountfrom_override: None,
             allow_file_target: false,
+            staged_fde_rootfs: false,
             },
             &MockKlpBackend,
         )
@@ -754,6 +763,7 @@ fn stage_ab_refuses_symlinks_setuid_traversal_and_oversized_bundles() {
             fsck_bin: None,
             mountfrom_override: None,
             allow_file_target: false,
+            staged_fde_rootfs: false,
                 },
                 &MockKlpBackend,
             )
@@ -789,6 +799,7 @@ fn stage_ab_refuses_symlinks_setuid_traversal_and_oversized_bundles() {
             fsck_bin: None,
             mountfrom_override: None,
             allow_file_target: false,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     )
@@ -824,6 +835,7 @@ fn stage_ab_refuses_symlinks_setuid_traversal_and_oversized_bundles() {
             fsck_bin: None,
             mountfrom_override: None,
             allow_file_target: false,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     )
@@ -867,6 +879,7 @@ fn failed_health_check_preserves_fallback_and_subsequent_fallback_boot_clears_pe
             fsck_bin: None,
             mountfrom_override: None,
             allow_file_target: false,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     )
@@ -938,6 +951,7 @@ fn failed_health_check_preserves_fallback_and_subsequent_fallback_boot_clears_pe
             fsck_bin: None,
             mountfrom_override: None,
             allow_file_target: false,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     )
@@ -999,6 +1013,7 @@ fn failed_health_check_preserves_fallback_and_subsequent_fallback_boot_clears_pe
             fsck_bin: None,
             mountfrom_override: None,
             allow_file_target: false,
+            staged_fde_rootfs: false,
             },
             &MockKlpBackend,
         )
@@ -1053,6 +1068,7 @@ fn failed_health_check_preserves_fallback_and_subsequent_fallback_boot_clears_pe
             fsck_bin: None,
             mountfrom_override: None,
             allow_file_target: false,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     )
@@ -1123,6 +1139,7 @@ fn explicit_rollback_requires_verified_fallback_kernel_and_switches_slot() {
             fsck_bin: None,
             mountfrom_override: None,
             allow_file_target: false,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     )
@@ -1442,6 +1459,7 @@ fn lockstep_rootfs_stage_commit_refresh_base_and_rollback() {
             fsck_bin: None,
             mountfrom_override: Some(&mf_a),
             allow_file_target: true,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     )
@@ -1505,6 +1523,7 @@ fn lockstep_rootfs_stage_commit_refresh_base_and_rollback() {
             fsck_bin: None,
             mountfrom_override: Some(&mf_a),
             allow_file_target: true,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     )
@@ -1625,6 +1644,7 @@ fn lockstep_rootfs_fail_closed_negative_controls() {
             fsck_bin: None,
             mountfrom_override: Some(&mf_b),
             allow_file_target: true,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     );
@@ -1661,6 +1681,7 @@ fn lockstep_rootfs_fail_closed_negative_controls() {
             fsck_bin: None,
             mountfrom_override: Some(&mf_a),
             allow_file_target: true,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     );
@@ -1792,6 +1813,7 @@ fn lockstep_chunked_rootfs_stage_commit_and_rollback() {
             fsck_bin: None,
             mountfrom_override: Some(&mf_a),
             allow_file_target: true,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     )
@@ -1909,6 +1931,7 @@ fn lockstep_chunked_rootfs_negative_controls() {
             fsck_bin: None,
             mountfrom_override: Some(&mf_a),
             allow_file_target: true,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     )
@@ -1945,6 +1968,7 @@ fn lockstep_chunked_rootfs_negative_controls() {
             fsck_bin: None,
             mountfrom_override: Some(&mf_a),
             allow_file_target: true,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     )
@@ -1984,6 +2008,7 @@ fn lockstep_chunked_rootfs_negative_controls() {
                 fsck_bin: None,
                 mountfrom_override: Some(&mf_a),
                 allow_file_target: true,
+            staged_fde_rootfs: false,
             },
             &MockKlpBackend,
         )
@@ -2020,6 +2045,7 @@ fn lockstep_chunked_rootfs_negative_controls() {
             fsck_bin: None,
             mountfrom_override: Some(&mf_a),
             allow_file_target: true,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     )
@@ -2061,6 +2087,7 @@ fn lockstep_chunked_rootfs_negative_controls() {
             fsck_bin: None,
             mountfrom_override: Some(&mf_a),
             allow_file_target: true,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     )
@@ -2184,6 +2211,7 @@ fn lockstep_cas_delta_rootfs_stage_seed_bitrot_and_negative_controls() {
             fsck_bin: None,
             mountfrom_override: Some(&mf_a),
             allow_file_target: true,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     )
@@ -2233,6 +2261,7 @@ fn lockstep_cas_delta_rootfs_stage_seed_bitrot_and_negative_controls() {
             fsck_bin: None,
             mountfrom_override: Some(&mf_a),
             allow_file_target: true,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     )
@@ -2272,6 +2301,7 @@ fn lockstep_cas_delta_rootfs_stage_seed_bitrot_and_negative_controls() {
             fsck_bin: None,
             mountfrom_override: Some(&mf_a),
             allow_file_target: true,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     )
@@ -2287,9 +2317,7 @@ fn lockstep_cas_delta_rootfs_stage_seed_bitrot_and_negative_controls() {
 
 #[test]
 fn fde_refuses_kexec_on_tier_n_stages_policies_with_bak_and_bumps_hwm_on_commit() {
-    use atrium_liveupd::ab_boot::{
-        commit_ab_with_fde_backend, reboot_ab_with_kexec_options, RebootAbRequest,
-    };
+    use atrium_liveupd::ab_boot::{reboot_ab_with_kexec_options, RebootAbRequest};
     use atrium_liveupd::fde::{is_fde_active, FdeUpdateBackend};
     use atrium_tpm::fde::{
         derive_fde_subkeys, seal_passphrase_or_recovery_slot, FdeHeader, FdeHwm, FdeVolumeEntry,
@@ -2415,6 +2443,7 @@ fn fde_refuses_kexec_on_tier_n_stages_policies_with_bak_and_bumps_hwm_on_commit(
             fsck_bin: None,
             mountfrom_override: None,
             allow_file_target: false,
+            staged_fde_rootfs: false,
         },
         &MockKlpBackend,
     )
@@ -2426,6 +2455,8 @@ fn fde_refuses_kexec_on_tier_n_stages_policies_with_bak_and_bumps_hwm_on_commit(
     assert_eq!(fs::read(paths.boot_dir.join("boot.policy.bak")).unwrap(), b"BOOT_POLICY_V2");
     assert_eq!(fs::read(paths.boot_dir.join("boot-post.policy")).unwrap(), b"BOOT_POST_V2");
     assert_eq!(fs::read(paths.boot_dir.join("boot-post.policy.bak")).unwrap(), b"BOOT_POST_V2");
+    assert_eq!(fs::read(paths.boot_dir.join("kernel.B/boot.policy")).unwrap(), b"BOOT_POLICY_V2");
+    assert_eq!(fs::read(paths.boot_dir.join("kernel.B/boot-post.policy")).unwrap(), b"BOOT_POST_V2");
 
     // --kexec MUST be refused under FDE even on Tier N!
     let kexec_err = reboot_ab_with_kexec_options(
@@ -2474,7 +2505,7 @@ fn fde_refuses_kexec_on_tier_n_stages_policies_with_bak_and_bumps_hwm_on_commit(
         bumps: Mutex::new(Vec::new()),
     };
     let b_bootfile = paths.boot_dir.join("kernel.B/kernel");
-    let cout = commit_ab_with_fde_backend(
+    let cout = atrium_liveupd::ab_boot::commit_ab_with_fde_backend(
         &CommitAbRequest {
             boot_dir: &paths.boot_dir,
             ab_state_path: &paths.ab_state_path,
@@ -2498,4 +2529,215 @@ fn fde_refuses_kexec_on_tier_n_stages_policies_with_bak_and_bumps_hwm_on_commit(
     assert!(paths.boot_dir.join("fde.hwm.bak").is_file());
     assert!(paths.boot_dir.join("fde.hdr.bak").is_file());
     assert!(paths.boot_dir.join("loader.conf.d/atrium-ab.conf.bak").is_file());
+}
+
+#[test]
+fn stage_ab_with_fde_slot_rootfs_wires_nextboot_and_requires_active_fde() {
+    use atrium_tpm::fde::{
+        derive_fde_subkeys, seal_passphrase_or_recovery_slot, FdeHeader, FdeHwm, FdeVolumeEntry,
+        FDE_ARGON2_MEM_KIB, FDE_ARGON2_TIME, FDE_HDR_ROOT_REQUIRED, FDE_HDR_VERSION,
+        FDE_HWM_VERSION, FDE_NV_HWM_INDEX, FDE_ROLE_ROOT_A, FDE_SLOT_RECOVERY,
+        FDE_SUITE_XCHACHA20_POLY,
+    };
+    use std::sync::Mutex;
+
+    struct MockFdeBackend {
+        fde_mk: [u8; 32],
+        fde_key_id: [u8; 16],
+        bumps: Mutex<Vec<(u64, bool)>>,
+    }
+
+    impl atrium_liveupd::fde::FdeUpdateBackend for MockFdeBackend {
+        fn update_hdr_mac(
+            &self,
+            hdr_raw: &[u8],
+            nv_counter: u64,
+            gen_root: u64,
+            gen_root_a: u64,
+            gen_root_b: u64,
+            gen_data: u64,
+            bump_tpm_nv: bool,
+        ) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+            self.bumps.lock().unwrap().push((nv_counter, bump_tpm_nv));
+            let mut hdr = FdeHeader::decode(hdr_raw)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            let new_hdr = hdr
+                .seal_and_encode(&self.fde_mk)
+                .map_err(|e| std::io::Error::other(e))?;
+            let (k_hdr, _, _) = derive_fde_subkeys(&self.fde_mk, &self.fde_key_id);
+            let mut hwm = FdeHwm {
+                version: FDE_HWM_VERSION,
+                fde_key_id: self.fde_key_id,
+                nv_counter,
+                gen_root,
+                gen_root_a,
+                gen_root_b,
+                gen_data,
+                hwm_mac: [0; 32],
+            };
+            let new_hwm = hwm.seal_and_encode(&k_hdr);
+            Ok((new_hdr.to_vec(), new_hwm.to_vec()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = TestPaths::new(dir.path());
+    let (_sk, sk_pem, pk_pem, _key_id, bk) = gen_keypair(0x72);
+    paths.seed_slot_a_active("16.0-v1", &sk_pem, &pk_pem, dir.path(), &bk);
+    let fix_v2 = create_signed_bundle(dir.path(), "16.0-v2-fde-rootfs", &sk_pem, &pk_pem);
+    let a_bootfile = paths.boot_dir.join("kernel.A/kernel");
+
+    // Without active FDE, staged_fde_rootfs MUST fail closed.
+    let no_fde_err = stage_ab(
+        &StageAbRequest {
+            bundle_dir: &fix_v2.bundle_dir,
+            manifest_path: &fix_v2.manifest_path,
+            sig_path: &fix_v2.sig_path,
+            boot_keys: std::slice::from_ref(&bk),
+            root: None,
+            boot_dir: &paths.boot_dir,
+            ab_state_path: &paths.ab_state_path,
+            state_path: &paths.state_path,
+            snapshot_path: &paths.snapshot_path,
+            bootfile_override: Some(a_bootfile.to_str().unwrap()),
+            reason: None,
+            tpm_tier: TpmTier::T,
+            max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
+            slot_a_root: Some("/dev/gpt/atrium-root-a-test"),
+            slot_b_root: Some("/dev/gpt/atrium-root-b-test"),
+            fsck_bin: None,
+            mountfrom_override: Some("tessera:/dev/gpt/atrium-root-a-test"),
+            allow_file_target: true,
+            staged_fde_rootfs: true,
+        },
+        &MockKlpBackend,
+    )
+    .unwrap_err();
+    assert!(matches!(no_fde_err, AbBootError::InvalidState(_)));
+
+    // Seed active FDE header + HWM.
+    let fde_mk = [0x43u8; 32];
+    let fde_key_id = [0x22u8; 16];
+    let (k_hdr, _, _) = derive_fde_subkeys(&fde_mk, &fde_key_id);
+    let mut hdr = FdeHeader {
+        version: FDE_HDR_VERSION,
+        flags: FDE_HDR_ROOT_REQUIRED,
+        fde_key_id,
+        fde_check: [0; 32],
+        tpm_nv_index: FDE_NV_HWM_INDEX,
+        enc_suite: FDE_SUITE_XCHACHA20_POLY,
+        srk_pub_x: [0; 32],
+        srk_pub_y: [0; 32],
+        vols: vec![FdeVolumeEntry::set_label(
+            FDE_ROLE_ROOT_A,
+            [0x55u8; 16],
+            [0x66u8; 16],
+            "atrium-root-a-test",
+        )
+        .unwrap()],
+        slots: vec![seal_passphrase_or_recovery_slot(
+            FDE_SLOT_RECOVERY,
+            &fde_key_id,
+            &[0x99u8; 16],
+            &fde_mk,
+            FDE_ARGON2_MEM_KIB,
+            FDE_ARGON2_TIME,
+        )
+        .unwrap()],
+        hdr_mac: [0; 32],
+    };
+    let hdr_raw = hdr.seal_and_encode(&fde_mk).unwrap();
+    let mut hwm = FdeHwm {
+        version: FDE_HWM_VERSION,
+        fde_key_id,
+        nv_counter: 1,
+        gen_root: 10,
+        gen_root_a: 11,
+        gen_root_b: 0,
+        gen_data: 12,
+        hwm_mac: [0; 32],
+    };
+    let hwm_raw = hwm.seal_and_encode(&k_hdr);
+    fs::write(paths.boot_dir.join("fde.hdr"), &hdr_raw).unwrap();
+    fs::write(paths.boot_dir.join("fde.hwm"), &hwm_raw).unwrap();
+
+    let staged = stage_ab(
+        &StageAbRequest {
+            bundle_dir: &fix_v2.bundle_dir,
+            manifest_path: &fix_v2.manifest_path,
+            sig_path: &fix_v2.sig_path,
+            boot_keys: std::slice::from_ref(&bk),
+            root: None,
+            boot_dir: &paths.boot_dir,
+            ab_state_path: &paths.ab_state_path,
+            state_path: &paths.state_path,
+            snapshot_path: &paths.snapshot_path,
+            bootfile_override: Some(a_bootfile.to_str().unwrap()),
+            reason: Some("FDE Slot B rootfs upgrade".into()),
+            tpm_tier: TpmTier::T,
+            max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
+            slot_a_root: Some("/dev/gpt/atrium-root-a-test"),
+            slot_b_root: Some("/dev/gpt/atrium-root-b-test"),
+            fsck_bin: None,
+            mountfrom_override: Some("tessera:/dev/gpt/atrium-root-a-test"),
+            allow_file_target: true,
+            staged_fde_rootfs: true,
+        },
+        &MockKlpBackend,
+    )
+    .unwrap();
+    assert_eq!(staged.staged_slot, Slot::B);
+    assert_eq!(staged.reboot_mode, RebootMode::ColdReboot);
+    let nextboot = fs::read_to_string(paths.boot_dir.join("nextboot.conf")).unwrap();
+    assert!(nextboot.contains("kernel=\"kernel.B\""));
+    assert!(nextboot.contains("vfs.root.mountfrom=\"tessera:/dev/gpt/atrium-root-b-test\""));
+    assert!(nextboot.contains("vfs.root.mountfrom.options=\"rw\""));
+    let ab_state = AbBootState::load_bounded(&paths.ab_state_path).unwrap();
+    let meta_b = ab_state.slot_b.as_ref().unwrap();
+    assert_eq!(meta_b.rootfs_fstype.as_deref(), Some("tessera"));
+    assert_eq!(meta_b.rootfs_dev.as_deref(), Some("/dev/gpt/atrium-root-b-test"));
+    assert_eq!(meta_b.rootfs_mount_options.as_deref(), Some("rw"));
+    assert!(meta_b.rootfs_sha256.is_none());
+    assert!(meta_b.rootfs_size.is_none());
+
+    let fde_backend = MockFdeBackend {
+        fde_mk,
+        fde_key_id,
+        bumps: Mutex::new(Vec::new()),
+    };
+    let b_bootfile = paths.boot_dir.join("kernel.B/kernel");
+    let cout = atrium_liveupd::ab_boot::commit_ab_with_fde_backend(
+        &CommitAbRequest {
+            boot_dir: &paths.boot_dir,
+            ab_state_path: &paths.ab_state_path,
+            state_path: &paths.state_path,
+            snapshot_path: &paths.snapshot_path,
+            bootfile_override: Some(b_bootfile.to_str().unwrap()),
+            health_cmd: None,
+            opifex_bin: None,
+            skip_refresh_base: true,
+            mountfrom_override: Some("tessera:/dev/gpt/atrium-root-b-test"),
+        },
+        &MockKlpBackend,
+        &MockHealthChecker::healthy(),
+        Some(&fde_backend),
+    )
+    .unwrap();
+    assert!(matches!(cout, CommitAbOutcome::Committed { slot: Slot::B, .. }));
+    assert_eq!(*fde_backend.bumps.lock().unwrap(), vec![(2, true)]);
+    let ab_conf = fs::read_to_string(paths.boot_dir.join("loader.conf.d/atrium-ab.conf")).unwrap();
+    assert!(ab_conf.contains("kernel=\"kernel.B\""));
+    assert!(ab_conf.contains("vfs.root.mountfrom=\"tessera:/dev/gpt/atrium-root-b-test\""));
+    let new_hwm = FdeHwm::decode_unverified(&fs::read(paths.boot_dir.join("fde.hwm")).unwrap()).unwrap();
+    assert_eq!(new_hwm.nv_counter, 2);
 }

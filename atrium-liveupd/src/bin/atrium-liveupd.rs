@@ -5,15 +5,15 @@ use std::process::ExitCode;
 
 use atrium_ksig::BootKey;
 use atrium_liveupd::ab_boot::{
-    collect_ab_status, commit_ab, reboot_ab_with_kexec_options, rollback_ab, stage_ab,
-    AbBootError, CommitAbOutcome, CommitAbRequest, RebootAbRequest, RollbackAbRequest,
-    StageAbRequest, SysctlHealthChecker, TpmTier, DEFAULT_AB_STATE_PATH, DEFAULT_BOOT_DIR,
-    DEFAULT_TPM_DEV_PATH, MAX_BUNDLE_TOTAL_BYTES, MAX_ROOTFS_IMAGE_BYTES,
+    collect_ab_status, commit_ab, commit_ab_with_fde_backend, reboot_ab_with_kexec_options,
+    rollback_ab, stage_ab, AbBootError, CommitAbOutcome, CommitAbRequest, RebootAbRequest,
+    RollbackAbRequest, StageAbRequest, SysctlHealthChecker, TpmTier, DEFAULT_AB_STATE_PATH,
+    DEFAULT_BOOT_DIR, DEFAULT_TPM_DEV_PATH, MAX_BUNDLE_TOTAL_BYTES, MAX_ROOTFS_IMAGE_BYTES,
 };
 use atrium_liveupd::collect_live_update_status;
 use atrium_liveupd::fde::{
-    format_inactive_sealed_slot, format_slot_device_only, update_fde_slot_hdr,
-    RealFdeUpdateBackend, TESSERA_FDE_ROLE_DATA, TESSERA_FDE_ROLE_ROOT,
+    format_inactive_sealed_slot, format_slot_device_only, refresh_fde_boot_metadata,
+    update_fde_slot_hdr, RealFdeUpdateBackend, TESSERA_FDE_ROLE_DATA, TESSERA_FDE_ROLE_ROOT,
     TESSERA_FDE_ROLE_ROOT_A, TESSERA_FDE_ROLE_ROOT_B,
 };
 use atrium_liveupd::game_mode::{
@@ -51,11 +51,12 @@ fn print_usage() {
          atrium-liveupd reload-service <name> [--timeout-ms N] [--socket <path>]\n  \
          atrium-liveupd apply-klp <patch.klp.ko> <patch.sig> [--boot-key <pem>] [--timeout-ms N]\n  \
          atrium-liveupd revert-klp <name> [--timeout-ms N]\n  \
-         atrium-liveupd stage-ab --bundle-dir <dir> --manifest <boot.manifest> --sig <boot.manifest.sig> [--boot-key <pem>] [--root-toml <toml>] [--rootfs-image <path> | --rootfs-chunks-dir <dir> | (--rootfs-cas-index <path> --rootfs-cas-store <dir> [--rootfs-seed <path>])] [--slot-a-root <dev> --slot-b-root <dev>] [--fsck-bin <path>] [--reason <str>] [--tpm-tier T|M|N] [--json]\n  \
+         atrium-liveupd stage-ab --bundle-dir <dir> --manifest <boot.manifest> --sig <boot.manifest.sig> [--boot-key <pem>] [--root-toml <toml>] [--rootfs-image <path> | --rootfs-chunks-dir <dir> | (--rootfs-cas-index <path> --rootfs-cas-store <dir> [--rootfs-seed <path>]) | --fde-slot-rootfs] [--slot-a-root <dev> --slot-b-root <dev>] [--fsck-bin <path>] [--reason <str>] [--tpm-tier T|M|N] [--json]\n  \
          atrium-liveupd format-fde-slot [--boot-dir <dir>] --role <root|root-a|root-b|data> --dev <path> --label <gpt_label> --uuid-hex <32hex> --key-id-hex <32hex> [--total-sectors N] [--journal-sectors 256] [--hash-alg blake3|sha256] [--format-only]\n  \
          atrium-liveupd update-fde-slot-hdr [--boot-dir <dir>] --role <root|root-a|root-b|data> --label <gpt_label> --uuid-hex <32hex> --key-id-hex <32hex>\n  \
+         atrium-liveupd commit-fde-hwm [--boot-dir <dir>] [--bump-nv]\n  \
          atrium-liveupd cas-pack <input> --index-out <path> --store-dir <dir> [--encoding raw|deflate]\n  \
-         atrium-liveupd commit-ab [--boot-dir <dir>] [--bootfile <path>] [--health-cmd <path>] [--opifex-bin <path>] [--skip-refresh-base]\n  \
+         atrium-liveupd commit-ab [--boot-dir <dir>] [--bootfile <path>] [--health-cmd <path>] [--opifex-bin <path>] [--skip-refresh-base] [--skip-fde-hwm]\n  \
          atrium-liveupd rollback-ab [--boot-dir <dir>] [--bootfile <path>]\n  \
          atrium-liveupd reboot-ab [--tier-aware] [--dry-run] [--kexec] [--stage-only] [--tpm-dev <path>] [--tpm-tier T|M|N] [--phys-segs-file <path>] [--boot-dir <dir>] [--json]\n  \
          atrium-liveupd ab-status [--json] [--boot-dir <dir>] [--bootfile <path>]\n  \
@@ -83,6 +84,7 @@ fn main() -> ExitCode {
         "stage-ab" => cmd_stage_ab(&args[1..]),
         "format-fde-slot" => cmd_format_fde_slot(&args[1..]),
         "update-fde-slot-hdr" => cmd_update_fde_slot_hdr(&args[1..]),
+        "commit-fde-hwm" => cmd_commit_fde_hwm(&args[1..]),
         "cas-pack" => cmd_cas_pack(&args[1..]),
         "commit-ab" => cmd_commit_ab(&args[1..]),
         "rollback-ab" => cmd_rollback_ab(&args[1..]),
@@ -585,6 +587,7 @@ fn cmd_stage_ab(args: &[String]) -> Result<(), String> {
     let mut json_out = false;
     let mut unattended = false;
     let mut security = false;
+    let mut staged_fde_rootfs = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -670,6 +673,7 @@ fn cmd_stage_ab(args: &[String]) -> Result<(), String> {
                 fsck_bin = Some(PathBuf::from(&args[i + 1]));
                 i += 1;
             }
+            "--fde-slot-rootfs" => staged_fde_rootfs = true,
             "--unattended" => unattended = true,
             "--security" => security = true,
             other => return Err(format!("unexpected argument '{other}'")),
@@ -750,6 +754,7 @@ fn cmd_stage_ab(args: &[String]) -> Result<(), String> {
         fsck_bin: fsck_bin.as_deref(),
         mountfrom_override: None,
         allow_file_target: false,
+        staged_fde_rootfs,
     };
 
     let out = stage_ab(&req, &DevKlpBackend).map_err(|e| e.to_string())?;
@@ -838,6 +843,7 @@ fn cmd_commit_ab(args: &[String]) -> Result<(), String> {
     let mut mountfrom: Option<String> = None;
     let mut opifex_bin: Option<PathBuf> = None;
     let mut skip_refresh_base = false;
+    let mut skip_fde_hwm = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -875,6 +881,7 @@ fn cmd_commit_ab(args: &[String]) -> Result<(), String> {
                 i += 1;
             }
             "--skip-refresh-base" => skip_refresh_base = true,
+            "--skip-fde-hwm" => skip_fde_hwm = true,
             other => return Err(format!("unexpected argument '{other}'")),
         }
         i += 1;
@@ -891,7 +898,13 @@ fn cmd_commit_ab(args: &[String]) -> Result<(), String> {
         opifex_bin: opifex_bin.as_deref(),
         skip_refresh_base,
     };
-    match commit_ab(&req, &DevKlpBackend, &SysctlHealthChecker).map_err(|e| e.to_string())? {
+    let outcome = if skip_fde_hwm {
+        commit_ab_with_fde_backend(&req, &DevKlpBackend, &SysctlHealthChecker, None)
+    } else {
+        commit_ab(&req, &DevKlpBackend, &SysctlHealthChecker)
+    }
+    .map_err(|e| e.to_string())?;
+    match outcome {
         CommitAbOutcome::Committed {
             slot,
             release,
@@ -1319,5 +1332,30 @@ fn cmd_update_fde_slot_hdr(args: &[String]) -> Result<(), String> {
     let nv = update_fde_slot_hdr(&boot_dir, role, &label, uuid, key_id, &RealFdeUpdateBackend)
         .map_err(|e| format!("update-fde-slot-hdr failed: {e}"))?;
     println!("updated FDE header slot role={role} label={label} nv_counter={nv}");
+    Ok(())
+}
+
+fn cmd_commit_fde_hwm(args: &[String]) -> Result<(), String> {
+    let mut boot_dir = PathBuf::from(DEFAULT_BOOT_DIR);
+    let mut bump_nv = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--boot-dir" if i + 1 < args.len() => {
+                boot_dir = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--bump-nv" => bump_nv = true,
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let _boot_guard = atrium_fde::BootRwGuard::acquire_default(&boot_dir)
+        .map_err(|e| format!("acquire /boot rw guard failed: {e}"))?;
+    let nv = refresh_fde_boot_metadata(&boot_dir, bump_nv, &RealFdeUpdateBackend)
+        .map_err(|e| format!("commit-fde-hwm failed: {e}"))?;
+    println!("committed FDE HWM nv_counter={nv}");
     Ok(())
 }

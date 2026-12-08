@@ -1271,7 +1271,8 @@ fn build_and_stage_fde_headers(
     let mut srk_pub_y = [0u8; 32];
     #[cfg_attr(not(target_os = "freebsd"), allow(unused_mut))]
     let mut flags = if ctx.require_root_fde { FDE_HDR_ROOT_REQUIRED } else { 0 };
-    let nv_counter = 1u64;
+    #[cfg_attr(not(target_os = "freebsd"), allow(unused_mut))]
+    let mut nv_counter = 1u64;
 
     if let Some(pw) = ctx.passphrase.as_ref() {
         slots.push(
@@ -1315,13 +1316,12 @@ fn build_and_stage_fde_headers(
                         srk_pub_x = blob.srk_pub_x;
                         srk_pub_y = blob.srk_pub_y;
                         flags |= FDE_HDR_TPM_PINNED;
-                        if atrium_tpm::fde::ensure_fde_nv_counter(
+                        if let Ok(nv_val) = atrium_tpm::fde::ensure_fde_nv_counter(
                             &mut client,
                             FDE_NV_HWM_INDEX,
                             1,
-                        )
-                        .is_ok()
-                        {
+                        ) {
+                            nv_counter = nv_val;
                             flags |= FDE_HDR_HAS_NV_HWM;
                         }
                         if let Ok(slot) = atrium_tpm::fde::tpm_slot_from_blob(

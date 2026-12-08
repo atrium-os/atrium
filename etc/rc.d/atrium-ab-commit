@@ -31,6 +31,8 @@ stop_cmd=":"
 
 atrium_ab_commit_start()
 {
+	local fde_act sock tmp_fde f rc
+
 	if [ ! -x "$atrium_ab_commit_bin" ] || [ -L "$atrium_ab_commit_bin" ]; then
 		warn "atrium_ab_commit: missing executable $atrium_ab_commit_bin"
 		return 1
@@ -53,7 +55,56 @@ atrium_ab_commit_start()
 		set -- "$@" --health-cmd "$atrium_ab_commit_health_cmd"
 	fi
 
+	fde_pending_marker="/var/db/atrium/liveupd-fde-hwm-pending"
+	had_nextboot=0
+	[ -f /boot/nextboot.conf ] && had_nextboot=1
+
+	fde_act=$(/sbin/sysctl -n kern.tessera.fde_active 2>/dev/null || echo 0)
+	if [ "$fde_act" = "1" ]; then
+		set -- "$@" --skip-fde-hwm
+	fi
+
 	"$atrium_ab_commit_bin" "$@"
+	rc=$?
+	if [ "$rc" -ne 0 ]; then
+		return "$rc"
+	fi
+
+	if [ "$fde_act" = "1" ] && [ "$had_nextboot" -eq 1 ] && [ ! -f /boot/nextboot.conf ]; then
+		mkdir -p /var/db/atrium || return 1
+		install -m 0600 -o root -g wheel /dev/null "$fde_pending_marker" || return 1
+	fi
+
+	sock="${ARCA_SOCKET:-/atrium/sockets/arca/arcad.sock}"
+	if [ "$fde_act" = "1" ] && [ -f "$fde_pending_marker" ] && \
+	   [ -f /boot/fde.hdr ] && [ -f /boot/fde.hwm ] && \
+	   [ -S "$sock" ] && id u_liveupd >/dev/null 2>&1; then
+		tmp_fde=$(mktemp -d /tmp/atrium-ab-fde.XXXXXX) || return 1
+		chmod 0700 "$tmp_fde"
+		for f in fde.hdr fde.hdr.bak fde.hwm fde.hwm.bak; do
+			[ -f "/boot/$f" ] && cp -p "/boot/$f" "$tmp_fde/$f"
+		done
+		chown -R u_liveupd:u_liveupd "$tmp_fde"
+		if su -m u_liveupd -c "ARCA_SOCKET='$sock' '$atrium_ab_commit_bin' commit-fde-hwm --boot-dir '$tmp_fde' --bump-nv"; then
+			mount -u -o rw,sync,noatime /boot || {
+				rm -rf "$tmp_fde"
+				return 1
+			}
+			for f in fde.hdr fde.hwm; do
+				install -m 0600 -o root -g wheel "$tmp_fde/$f" "/boot/$f.tmp" && mv -f "/boot/$f.tmp" "/boot/$f"
+				[ -f "$tmp_fde/$f.bak" ] && install -m 0600 -o root -g wheel "$tmp_fde/$f.bak" "/boot/$f.bak.tmp" && mv -f "/boot/$f.bak.tmp" "/boot/$f.bak"
+			done
+			sync
+			mount -u -o ro,noatime /boot || true
+			rm -f "$fde_pending_marker"
+		else
+			warn "atrium_ab_commit: commit-fde-hwm failed"
+			rm -rf "$tmp_fde"
+			return 1
+		fi
+		rm -rf "$tmp_fde"
+	fi
+	return 0
 }
 
 run_rc_command "$1"
