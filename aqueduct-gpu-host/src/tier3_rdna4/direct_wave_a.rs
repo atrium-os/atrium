@@ -59,6 +59,19 @@ pub(crate) fn rt_fast_traversal_enabled() -> bool {
     })
 }
 
+/// Env toggle for Wave 23 RDNA4 RT traversal optimizations (SoA LDS stack,
+/// dead `RayQuery` VGPR pruning, packed-prefix box skip) and lazy GPU shadow
+/// flush (`ATRIUM_RDNA4_WAVE23_RT_OPT`, default `1`).
+pub(crate) fn rt_wave23_opt_enabled() -> bool {
+    std::env::var("ATRIUM_RDNA4_WAVE23_RT_OPT")
+        .ok()
+        .map(|v| {
+            let s = v.trim();
+            !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off"))
+        })
+        .unwrap_or(true)
+}
+
 pub(crate) const MAX_DESCRIPTOR_ARRAY_SLOTS: usize = 1024;
 pub(crate) const MAX_DESCRIPTOR_ARRAY_TOTAL_ENTRIES: usize = 4096;
 
@@ -4225,7 +4238,8 @@ impl PreparedRtPipeline {
         sbt_buffer_bytes: Option<u32>,
     ) -> Result<Binary, String> {
         let want_fast_rt = rt_fast_traversal_enabled();
-        let mut var_bytes = Vec::with_capacity(45);
+        let want_w23 = rt_wave23_opt_enabled();
+        let mut var_bytes = Vec::with_capacity(46);
         var_bytes.extend_from_slice(&(raygen_idx as u32).to_le_bytes());
         var_bytes.extend_from_slice(&sbt_buffer_bytes.unwrap_or(u32::MAX).to_le_bytes());
         if let Some((s, b)) = sbt.sbt_buffer {
@@ -4242,6 +4256,7 @@ impl PreparedRtPipeline {
         var_bytes.extend_from_slice(&sbt.callable_offset.to_le_bytes());
         var_bytes.extend_from_slice(&sbt.callable_stride.to_le_bytes());
         var_bytes.push(u8::from(want_fast_rt));
+        var_bytes.push(u8::from(want_w23));
         let key = super::isa_cache::compute_cache_key(
             b"rt-uber-v2",
             &[&self.pipeline_digest, &var_bytes],
@@ -4275,6 +4290,7 @@ impl PreparedRtPipeline {
             },
             &CompilerOptions {
                 rt_fast_traversal: want_fast_rt,
+                rt_wave23_opt: want_w23,
                 ..CompilerOptions::default()
             },
             sbt_buffer_bytes,

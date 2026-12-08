@@ -1789,3 +1789,169 @@ fn spv_dynamic_indexing_private_ray_query_array_and_copy_logical_e2e() {
         "expected IMAGE_BVH8_INTERSECT_RAY"
     );
 }
+
+#[test]
+fn wave23_rt_soa_lds_stack_and_dead_rq_vgpr_pruning() {
+    let build_rq_gir = |local_x: u32, read_all_fields: bool| -> Function {
+        let mut b = rspirv::dr::Builder::new();
+        b.capability(Capability::Shader);
+        b.capability(Capability::RayQueryKHR);
+        b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+        let void = b.type_void();
+        let bool_ty = b.type_bool();
+        let f32_ty = b.type_float(32, None);
+        let u32_ty = b.type_int(32, 0);
+        let vec2_f = b.type_vector(f32_ty, 2);
+        let vec3_f = b.type_vector(f32_ty, 3);
+        let as_ty = b.type_acceleration_structure_khr();
+        let rq_ty = b.type_ray_query_khr();
+
+        let p_as = b.type_pointer(None, StorageClass::UniformConstant, as_ty);
+        let p_rq = b.type_pointer(None, StorageClass::Private, rq_ty);
+        let v_as = b.variable(p_as, None, StorageClass::UniformConstant, None);
+        let v_rq = b.variable(p_rq, None, StorageClass::Private, None);
+        b.decorate(v_as, Decoration::DescriptorSet, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+        b.decorate(v_as, Decoration::Binding, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+
+        let s_out = b.type_struct(vec![u32_ty]);
+        b.member_decorate(s_out, 0, Decoration::Offset, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+        b.decorate(s_out, Decoration::Block, vec![]);
+        let p_out_block = b.type_pointer(None, StorageClass::StorageBuffer, s_out);
+        let p_out_u32 = b.type_pointer(None, StorageClass::StorageBuffer, u32_ty);
+        let v_out = b.variable(p_out_block, None, StorageClass::StorageBuffer, None);
+        b.decorate(v_out, Decoration::DescriptorSet, vec![rspirv::dr::Operand::LiteralBit32(0)]);
+        b.decorate(v_out, Decoration::Binding, vec![rspirv::dr::Operand::LiteralBit32(1)]);
+
+        let c0 = b.constant_bit32(u32_ty, 0);
+        let c1 = b.constant_bit32(u32_ty, 1);
+        let cmask = b.constant_bit32(u32_ty, 0xff);
+        let c_false = b.constant_false(bool_ty);
+        let c_true = b.constant_true(bool_ty);
+        let cf0 = b.constant_bit32(f32_ty, 0.0f32.to_bits());
+        let cfn1 = b.constant_bit32(f32_ty, (-1.0f32).to_bits());
+        let ctmin = b.constant_bit32(f32_ty, 0.001f32.to_bits());
+        let ctmax = b.constant_bit32(f32_ty, 100.0f32.to_bits());
+        let orig = b.constant_composite(vec3_f, vec![cf0, cf0, ctmax]);
+        let dir = b.constant_composite(vec3_f, vec![cf0, cf0, cfn1]);
+
+        let void_fn = b.type_function(void, vec![]);
+        let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+        b.begin_block(None).unwrap();
+        let accel = b.load(as_ty, None, v_as, None, vec![]).unwrap();
+        b.ray_query_initialize_khr(v_rq, accel, c0, cmask, orig, ctmin, dir, ctmax).unwrap();
+        let loop_hdr = b.id();
+        let loop_body = b.id();
+        let loop_cont = b.id();
+        let loop_merge = b.id();
+        b.branch(loop_hdr).unwrap();
+
+        b.begin_block(Some(loop_hdr)).unwrap();
+        let cont = b.ray_query_proceed_khr(bool_ty, None, v_rq).unwrap();
+        b.loop_merge(loop_merge, loop_cont, rspirv::spirv::LoopControl::NONE, vec![]).unwrap();
+        b.branch_conditional(cont, loop_body, loop_merge, vec![]).unwrap();
+
+        b.begin_block(Some(loop_body)).unwrap();
+        b.ray_query_confirm_intersection_khr(v_rq).unwrap();
+        b.branch(loop_cont).unwrap();
+
+        b.begin_block(Some(loop_cont)).unwrap();
+        b.branch(loop_hdr).unwrap();
+
+        b.begin_block(Some(loop_merge)).unwrap();
+        let mut acc = b.ray_query_get_intersection_type_khr(u32_ty, None, v_rq, c1).unwrap();
+        if read_all_fields {
+            for &comm_bool in &[c_false, c_true] {
+                let ht = b.ray_query_get_intersection_tkhr(f32_ty, None, v_rq, comm_bool).unwrap();
+                let ht_u = b.bitcast(u32_ty, None, ht).unwrap();
+                acc = b.i_add(u32_ty, None, acc, ht_u).unwrap();
+
+                let bary = b.ray_query_get_intersection_barycentrics_khr(vec2_f, None, v_rq, comm_bool).unwrap();
+                let bx = b.composite_extract(f32_ty, None, bary, vec![0]).unwrap();
+                let bx_u = b.bitcast(u32_ty, None, bx).unwrap();
+                acc = b.i_add(u32_ty, None, acc, bx_u).unwrap();
+
+                let ff = b.ray_query_get_intersection_front_face_khr(bool_ty, None, v_rq, comm_bool).unwrap();
+                let ff_u = b.select(u32_ty, None, ff, c1, c0).unwrap();
+                acc = b.i_add(u32_ty, None, acc, ff_u).unwrap();
+
+                let gi = b.ray_query_get_intersection_geometry_index_khr(u32_ty, None, v_rq, comm_bool).unwrap();
+                acc = b.i_add(u32_ty, None, acc, gi).unwrap();
+
+                let pi = b.ray_query_get_intersection_primitive_index_khr(u32_ty, None, v_rq, comm_bool).unwrap();
+                acc = b.i_add(u32_ty, None, acc, pi).unwrap();
+
+                let iid = b.ray_query_get_intersection_instance_id_khr(u32_ty, None, v_rq, comm_bool).unwrap();
+                acc = b.i_add(u32_ty, None, acc, iid).unwrap();
+
+                let icust = b.ray_query_get_intersection_instance_custom_index_khr(u32_ty, None, v_rq, comm_bool).unwrap();
+                acc = b.i_add(u32_ty, None, acc, icust).unwrap();
+
+                let isbt = b.ray_query_get_intersection_instance_shader_binding_table_record_offset_khr(u32_ty, None, v_rq, comm_bool).unwrap();
+                acc = b.i_add(u32_ty, None, acc, isbt).unwrap();
+            }
+            let aabb_op = b.ray_query_get_intersection_candidate_aabb_opaque_khr(bool_ty, None, v_rq).unwrap();
+            let aabb_u = b.select(u32_ty, None, aabb_op, c1, c0).unwrap();
+            acc = b.i_add(u32_ty, None, acc, aabb_u).unwrap();
+        }
+        let ptr = b.access_chain(p_out_u32, None, v_out, vec![c0]).unwrap();
+        b.store(ptr, acc, None, vec![]).unwrap();
+        b.ret().unwrap();
+        b.end_function().unwrap();
+        b.entry_point(ExecutionModel::GLCompute, main, "main", vec![v_as, v_rq, v_out]);
+        b.execution_mode(main, rspirv::spirv::ExecutionMode::LocalSize, vec![local_x, 1, 1]);
+
+        let bytes = assemble_le(&b.module().assemble());
+        let ir = atrium_spv_frontend::translate(&bytes).unwrap();
+        let mut gir = atrium_gir::build::build(&ir, 0).unwrap();
+        passes::optimize(&mut gir);
+        gir
+    };
+
+    let gir_vis = build_rq_gir(64, false);
+    let bin_base = compile_with(
+        &gir_vis,
+        &Options {
+            rt_wave23_opt: false,
+            ..Options::default()
+        },
+    )
+    .expect("baseline fast traversal must compile");
+    let bin_w23 = compile_with(
+        &gir_vis,
+        &Options {
+            rt_wave23_opt: true,
+            ..Options::default()
+        },
+    )
+    .expect("wave23 traversal must compile");
+
+    assert!(
+        bin_w23.vgprs + 15 <= bin_base.vgprs,
+        "expected >= 15 fewer VGPRs in visibility shader: base={} wave23={}",
+        bin_base.vgprs,
+        bin_w23.vgprs
+    );
+    assert_eq!(bin_w23.lds_bytes, bin_base.lds_bytes);
+    let text = listing(&bin_w23.code);
+    assert!(!text.contains('<'), "decode error in wave23 listing:\n{text}");
+    assert!(
+        text.contains("V_LSHLREV_B32"),
+        "expected shift for SoA stack_off = tid << 2:\n{text}"
+    );
+    assert!(
+        text.contains("0x100") || text.contains("256"),
+        "expected SoA step of 256 bytes (64 * 4):\n{text}"
+    );
+
+    let gir_full = build_rq_gir(64, true);
+    let bin_full = compile_with(
+        &gir_full,
+        &Options {
+            rt_wave23_opt: true,
+            ..Options::default()
+        },
+    )
+    .expect("all-field RayQuery shader must compile cleanly");
+    let _ = decode_all(&bin_full.code);
+}

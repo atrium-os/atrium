@@ -685,27 +685,50 @@ impl Bits1024 {
         Self { dw: [0u32; NODE_DWORDS] }
     }
 
+    #[inline]
     fn write_bits(&mut self, bit_offset: usize, width: usize, value: u64) {
         debug_assert!(bit_offset + width <= 1024);
         debug_assert!(width <= 64);
-        for b in 0..width {
-            if ((value >> b) & 1) != 0 {
-                let pos = bit_offset + b;
-                self.dw[pos >> 5] |= 1u32 << (pos & 31);
+        if width == 0 {
+            return;
+        }
+        let val = if width == 64 {
+            value
+        } else {
+            value & ((1u64 << width) - 1)
+        };
+        let word = bit_offset >> 5;
+        let shift = bit_offset & 31;
+        self.dw[word] |= (val << shift) as u32;
+        if shift + width > 32 {
+            self.dw[word + 1] |= (val >> (32 - shift)) as u32;
+            if shift + width > 64 {
+                self.dw[word + 2] |= (val >> (64 - shift)) as u32;
             }
         }
     }
 
+    #[inline]
     fn read_bits(&self, bit_offset: usize, width: usize) -> u64 {
         debug_assert!(bit_offset + width <= 1024);
         debug_assert!(width <= 64);
-        let mut out = 0u64;
-        for b in 0..width {
-            let pos = bit_offset + b;
-            let bit = (self.dw[pos >> 5] >> (pos & 31)) & 1;
-            out |= u64::from(bit) << b;
+        if width == 0 {
+            return 0;
         }
-        out
+        let word = bit_offset >> 5;
+        let shift = bit_offset & 31;
+        let mut out = u64::from(self.dw[word]) >> shift;
+        if shift + width > 32 {
+            out |= u64::from(self.dw[word + 1]) << (32 - shift);
+            if shift + width > 64 {
+                out |= u64::from(self.dw[word + 2]) << (64 - shift);
+            }
+        }
+        if width == 64 {
+            out
+        } else {
+            out & ((1u64 << width) - 1)
+        }
     }
 }
 
@@ -863,6 +886,72 @@ impl PrimitiveStructure {
         }))
     }
 
+    /// Pack an uncompressed 1-or-2-triangle 128-byte [`PrimitiveStructure`] directly without heap allocation.
+    pub fn pack_uncompressed_pair(
+        tri0: PrimitiveTriangle,
+        tri1_opt: Option<PrimitiveTriangle>,
+        prim_range_stop: bool,
+    ) -> Result<[u32; NODE_DWORDS], RtError> {
+        validate_tri_ids(&tri0)?;
+        if let Some(t1) = tri1_opt {
+            validate_tri_ids(&t1)?;
+        }
+        let mut b = Bits1024::new();
+
+        // Header [0..52)
+        b.write_bits(0, 5, 31); // payloadXLengthMinusOne
+        b.write_bits(5, 5, 31); // payloadYLengthMinusOne
+        b.write_bits(10, 5, 31); // payloadZLengthMinusOne
+        b.write_bits(15, 5, 0); // trailingZeroLength
+        b.write_bits(20, 4, 15); // geomIdAnchorSize / 2 -> 30 bits
+        b.write_bits(24, 4, 15); // geomIdPayloadSize / 2 -> 30 bits
+        b.write_bits(28, 3, 0); // triPairCount - 1 = 0
+        b.write_bits(31, 1, 0); // unorm16 = false
+        b.write_bits(32, 5, 31); // primIdAnchorSize = 31
+        b.write_bits(37, 5, 31); // primIdPayloadSize = 31
+        b.write_bits(42, 10, UNCOMPRESSED_INDEX_SECTION_MIDPOINT as u64);
+
+        // Vertices [52..628) (6 * 96 bits = 576 bits)
+        let zero_tri = PrimitiveTriangle {
+            v0: [0.0; 3],
+            v1: [0.0; 3],
+            v2: [0.0; 3],
+            geom_id: 0,
+            prim_id: 0,
+            opaque: false,
+            double_sided: false,
+        };
+        let tri1 = tri1_opt.unwrap_or(zero_tri);
+        let verts = [tri0.v0, tri0.v1, tri0.v2, tri1.v0, tri1.v1, tri1.v2];
+        let mut cursor = PRIM_HEADER_BITS;
+        for v in verts {
+            for &c in &v {
+                b.write_bits(cursor, 32, u64::from(c.to_bits()));
+                cursor += 32;
+            }
+        }
+
+        // IDs around indexSectionMidpoint = 933
+        b.write_bits(873, 30, u64::from(tri1.geom_id));
+        b.write_bits(903, 30, u64::from(tri0.geom_id));
+        b.write_bits(933, 31, u64::from(tri0.prim_id));
+        b.write_bits(964, 31, u64::from(tri1.prim_id));
+
+        // triDesc[0] at 1024 - 29 = 995
+        let v1_idx = if tri1_opt.is_some() { [3, 4, 5] } else { [0, 0, 0] };
+        let tri_desc = pack_tri_pair_desc(
+            [0, 1, 2],
+            tri0.opaque,
+            tri0.double_sided,
+            v1_idx,
+            tri1.opaque,
+            tri1.double_sided,
+            prim_range_stop,
+        );
+        b.write_bits(1024 - TRI_PAIR_DESC_BITS, TRI_PAIR_DESC_BITS, u64::from(tri_desc));
+        Ok(b.dw)
+    }
+
     /// Pack into 32 little-endian 32-bit dwords (128 bytes / 1024 bits).
     pub fn pack(&self) -> Result<[u32; NODE_DWORDS], RtError> {
         if self.pairs.is_empty() || self.pairs.len() > 4 {
@@ -882,60 +971,7 @@ impl PrimitiveStructure {
                 });
             }
             let (tri0, tri1_opt) = self.pairs[0];
-            let mut b = Bits1024::new();
-
-            // Header [0..52)
-            b.write_bits(0, 5, 31); // payloadXLengthMinusOne
-            b.write_bits(5, 5, 31); // payloadYLengthMinusOne
-            b.write_bits(10, 5, 31); // payloadZLengthMinusOne
-            b.write_bits(15, 5, 0); // trailingZeroLength
-            b.write_bits(20, 4, 15); // geomIdAnchorSize / 2 -> 30 bits
-            b.write_bits(24, 4, 15); // geomIdPayloadSize / 2 -> 30 bits
-            b.write_bits(28, 3, 0); // triPairCount - 1 = 0
-            b.write_bits(31, 1, 0); // unorm16 = false
-            b.write_bits(32, 5, 31); // primIdAnchorSize = 31
-            b.write_bits(37, 5, 31); // primIdPayloadSize = 31
-            b.write_bits(42, 10, UNCOMPRESSED_INDEX_SECTION_MIDPOINT as u64);
-
-            // Vertices [52..628) (6 * 96 bits = 576 bits)
-            let zero_tri = PrimitiveTriangle {
-                v0: [0.0; 3],
-                v1: [0.0; 3],
-                v2: [0.0; 3],
-                geom_id: 0,
-                prim_id: 0,
-                opaque: false,
-                double_sided: false,
-            };
-            let tri1 = tri1_opt.unwrap_or(zero_tri);
-            let verts = [tri0.v0, tri0.v1, tri0.v2, tri1.v0, tri1.v1, tri1.v2];
-            let mut cursor = PRIM_HEADER_BITS;
-            for v in verts {
-                for &c in &v {
-                    b.write_bits(cursor, 32, u64::from(c.to_bits()));
-                    cursor += 32;
-                }
-            }
-
-            // IDs around indexSectionMidpoint = 933
-            b.write_bits(873, 30, u64::from(tri1.geom_id));
-            b.write_bits(903, 30, u64::from(tri0.geom_id));
-            b.write_bits(933, 31, u64::from(tri0.prim_id));
-            b.write_bits(964, 31, u64::from(tri1.prim_id));
-
-            // triDesc[0] at 1024 - 29 = 995
-            let v1_idx = if tri1_opt.is_some() { [3, 4, 5] } else { [0, 0, 0] };
-            let tri_desc = pack_tri_pair_desc(
-                [0, 1, 2],
-                tri0.opaque,
-                tri0.double_sided,
-                v1_idx,
-                tri1.opaque,
-                tri1.double_sided,
-                self.prim_range_stop,
-            );
-            b.write_bits(1024 - TRI_PAIR_DESC_BITS, TRI_PAIR_DESC_BITS, u64::from(tri_desc));
-            return Ok(b.dw);
+            return Self::pack_uncompressed_pair(tri0, tri1_opt, self.prim_range_stop);
         }
 
         // Compressed multi-pair encoding.
@@ -1722,4 +1758,37 @@ fn bytes_to_dwords(what: &'static str, bytes: &[u8]) -> Result<[u32; NODE_DWORDS
         ]);
     }
     Ok(dw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave23_bits1024_word_ops_roundtrip() {
+        let cases: &[(usize, usize, u64)] = &[
+            (0, 1, 1),
+            (0, 5, 31),
+            (15, 29, 0x1555_aaaa),
+            (30, 31, 0x7fff_ffff),
+            (31, 32, 0xdead_beef),
+            (31, 64, 0x0123_4567_89ab_cdef),
+            (96, 48, 0xabcd_ef01_2345),
+            (512, 32, 0xcafe_babe),
+            (960, 64, 0xfedc_ba98_7654_3210),
+        ];
+        for &(off, width, val) in cases {
+            let mut b = Bits1024::new();
+            b.write_bits(off, width, val);
+            let mask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
+            assert_eq!(b.read_bits(off, width), val & mask, "off={off} width={width}");
+            // Verify bit-by-bit clear outside the written range.
+            if off > 0 {
+                assert_eq!(b.read_bits(off - 1, 1), 0);
+            }
+            if off + width < 1024 {
+                assert_eq!(b.read_bits(off + width, 1), 0);
+            }
+        }
+    }
 }

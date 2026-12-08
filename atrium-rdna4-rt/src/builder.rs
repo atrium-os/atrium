@@ -348,9 +348,14 @@ pub fn build_blas(tris: &[TriangleInput], opts: BuildOptions) -> Result<BuiltBvh
         child_index: 0,
     });
 
+    enum LeafPacked {
+        Single([u32; 32]),
+        Multi(Vec<[u32; 32]>),
+    }
+
     let mut child_inputs = Vec::with_capacity(8);
     let mut internal_children = Vec::with_capacity(8);
-    let mut leaf_children = Vec::with_capacity(8);
+    let mut leaf_children: Vec<(u8, [f32; 3], [f32; 3], LeafPacked)> = Vec::with_capacity(8);
     let mut leaf_block_map: Vec<(u8, u8)> = Vec::with_capacity(8);
 
     while let Some(pending) = queue.pop_front() {
@@ -366,8 +371,19 @@ pub fn build_blas(tris: &[TriangleInput], opts: BuildOptions) -> Result<BuiltBvh
                 }
                 BinNode::Leaf { start, end, min, max } => {
                     let slice = &order[*start..*end];
-                    let leaf_nodes = pack_leaf_tris(tris, slice, opts.compress_leaves)?;
-                    leaf_children.push((c_idx as u8, *min, *max, leaf_nodes));
+                    let packed = if !opts.compress_leaves && !slice.is_empty() && slice.len() <= 2 {
+                        let t0 = tris[slice[0]].to_primitive();
+                        let t1 = slice.get(1).map(|&i| tris[i].to_primitive());
+                        LeafPacked::Single(PrimitiveStructure::pack_uncompressed_pair(t0, t1, true)?)
+                    } else {
+                        let leaf_nodes = pack_leaf_tris(tris, slice, opts.compress_leaves)?;
+                        let mut dwords = Vec::with_capacity(leaf_nodes.len());
+                        for blk in leaf_nodes {
+                            dwords.push(blk.pack()?);
+                        }
+                        LeafPacked::Multi(dwords)
+                    };
+                    leaf_children.push((c_idx as u8, *min, *max, packed));
                 }
             }
         }
@@ -405,18 +421,31 @@ pub fn build_blas(tris: &[TriangleInput], opts: BuildOptions) -> Result<BuiltBvh
             pack_node_ptr(off, NodeType::Triangle0)?
         };
 
-        for (c_idx, _, _, blocks) in leaf_children.drain(..) {
-            if blocks.is_empty() || blocks.len() > 15 {
-                return Err(RtError::OutOfBounds {
-                    what: "leaf PrimitiveStructure block count",
-                    value: blocks.len() as u64,
-                    max: 15,
-                });
-            }
-            let block_count = blocks.len() as u8;
-            for blk in blocks {
-                node_dwords.push(blk.pack()?);
-                leaf_count += 1;
+        for (c_idx, _, _, packed) in leaf_children.drain(..) {
+            let block_count = match &packed {
+                LeafPacked::Single(_) => 1u8,
+                LeafPacked::Multi(v) => {
+                    if v.is_empty() || v.len() > 15 {
+                        return Err(RtError::OutOfBounds {
+                            what: "leaf PrimitiveStructure block count",
+                            value: v.len() as u64,
+                            max: 15,
+                        });
+                    }
+                    v.len() as u8
+                }
+            };
+            match packed {
+                LeafPacked::Single(dw) => {
+                    node_dwords.push(dw);
+                    leaf_count += 1;
+                }
+                LeafPacked::Multi(dwords) => {
+                    for dw in dwords {
+                        node_dwords.push(dw);
+                        leaf_count += 1;
+                    }
+                }
             }
             leaf_block_map.push((c_idx, block_count));
         }
@@ -1818,7 +1847,7 @@ fn build_sah_recursive(
     out: &mut Vec<BinNode>,
 ) -> usize {
     let count = end - start;
-    let (bmin, bmax) = range_bounds(items, &order[start..end]);
+    let ((bmin, bmax), (cmin, cmax)) = range_and_centroid_bounds(items, &order[start..end]);
     if count <= max_leaf {
         let id = out.len();
         out.push(BinNode::Leaf {
@@ -1830,7 +1859,6 @@ fn build_sah_recursive(
         return id;
     }
 
-    let (cmin, cmax) = centroid_bounds(items, &order[start..end]);
     const BINS: usize = 12;
     let mut best_cost = f32::INFINITY;
     let mut best_axis = 0usize;
@@ -2121,9 +2149,70 @@ fn grow_aabb(bmin: &mut [f32; 3], bmax: &mut [f32; 3], min: [f32; 3], max: [f32;
     }
 }
 
+fn range_and_centroid_bounds(
+    items: &[BuildItem],
+    slice: &[usize],
+) -> (([f32; 3], [f32; 3]), ([f32; 3], [f32; 3])) {
+    let mut bmin = [f32::INFINITY; 3];
+    let mut bmax = [f32::NEG_INFINITY; 3];
+    let mut cmin = [f32::INFINITY; 3];
+    let mut cmax = [f32::NEG_INFINITY; 3];
+    for &i in slice {
+        let it = &items[i];
+        grow_aabb(&mut bmin, &mut bmax, it.min, it.max);
+        for a in 0..3 {
+            cmin[a] = cmin[a].min(it.centroid[a]);
+            cmax[a] = cmax[a].max(it.centroid[a]);
+        }
+    }
+    ((bmin, bmax), (cmin, cmax))
+}
+
 fn surface_area(min: [f32; 3], max: [f32; 3]) -> f32 {
     let dx = (max[0] - min[0]).max(0.0);
     let dy = (max[1] - min[1]).max(0.0);
     let dz = (max[2] - min[2]).max(0.0);
     2.0 * (dx * dy + dy * dz + dz * dx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oracle::{trace_blas, Ray};
+
+    #[test]
+    fn wave23_fast_blas_512_roundtrip() {
+        let mut tris = Vec::with_capacity(512);
+        for i in 0..512u32 {
+            let col = (i % 32) as f32;
+            let row = (i / 32) as f32;
+            let x0 = -1.0 + col * 0.05;
+            let y0 = -1.0 + row * 0.1;
+            tris.push(TriangleInput {
+                v0: [x0, y0, 1.0],
+                v1: [x0 + 0.04, y0, 1.0],
+                v2: [x0, y0 + 0.08, 1.0],
+                geom_id: 0,
+                prim_id: i,
+                opaque: true,
+                double_sided: false,
+            });
+        }
+        let bvh = build_blas(
+            &tris,
+            BuildOptions {
+                quality: BuildQuality::HighQualitySah,
+                compress_leaves: false,
+                base_va: 0x1_0000_0000,
+            },
+        )
+        .unwrap();
+        let hit = trace_blas(
+            &bvh.bytes,
+            Ray::primary([-0.99, -0.99, 0.0], [0.0, 0.0, 1.0], 0.001, 100.0),
+        )
+        .unwrap()
+        .expect("expected BLAS hit on triangle 0");
+        assert_eq!(hit.prim_id, 0);
+    }
 }

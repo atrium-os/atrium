@@ -530,6 +530,9 @@ pub struct Options {
     /// When `true`, emit the low-VGPR, coalesced-push, scalar-budget hardware BVH8
     /// `ray_query_proceed` traversal loop (`ATRIUM_RDNA4_RT_FAST_TRAVERSAL`).
     pub rt_fast_traversal: bool,
+    /// When `true` alongside `rt_fast_traversal`, enable Wave 23 SoA LDS BVH stack,
+    /// dead `RayQuery` VGPR pruning, and packed-prefix box skips (`ATRIUM_RDNA4_WAVE23_RT_OPT`).
+    pub rt_wave23_opt: bool,
 }
 
 impl Default for Options {
@@ -540,6 +543,7 @@ impl Default for Options {
             ps_wave64: false,
             ps_fma_mix: false,
             rt_fast_traversal: true,
+            rt_wave23_opt: true,
         }
     }
 }
@@ -627,6 +631,7 @@ pub fn compile_with_abi_fp16(
     let ps_wave64 = f.stage == Stage::Fragment && o.ps_wave64 && isel::fragment_is_straight_line_pure(f);
     let mut is = isel::Isel::new_with_options(f, &u, &abi, fp16_export_mask, ps_wave64, o.ps_fma_mix);
     is.rt_fast_traversal = o.rt_fast_traversal && f.ray_query_arrays.is_empty();
+    is.rt_wave23_opt = o.rt_wave23_opt && is.rt_fast_traversal;
     is.run()?;
     let total_lds = is.lds_bytes.max(f.workgroup_bytes);
     if total_lds > 64 * 1024 {

@@ -132,6 +132,8 @@ pub(crate) struct Isel<'a> {
     fused_fp16_exports: HashMap<usize, (VR, VR)>,
     /// Enable low-VGPR, coalesced-push `ray_query_proceed` traversal codegen.
     pub(crate) rt_fast_traversal: bool,
+    /// Enable Wave 23 SoA LDS BVH stack, dead `RayQuery` VGPR pruning, and packed-prefix skips.
+    pub(crate) rt_wave23_opt: bool,
 }
 
 /// True when `f` is a straight-line fragment shader with no control flow,
@@ -532,6 +534,7 @@ impl<'a> Isel<'a> {
             fused_ps_loads,
             fused_fp16_exports: HashMap::new(),
             rt_fast_traversal: true,
+            rt_wave23_opt: true,
             addr_only,
             builtin_comps,
             f,

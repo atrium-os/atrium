@@ -956,7 +956,8 @@ mod hw {
         parse_begin_render_pass, parse_bind_color_attachments, parse_blit_regions,
         parse_buf_img_copy_regions, ps_push_sgpr_offset, refit_as_from_entry,
         resolve_query_results, resolve_subresource_ranges, resolve_view_array_slice,
-        rt_fast_traversal_enabled, validate_copy_buffer, validate_copy_image_regions,
+        rt_fast_traversal_enabled, rt_wave23_opt_enabled, validate_copy_buffer,
+        validate_copy_image_regions,
         validate_dispatch_base, validate_dispatch_groups, validate_draw_vertex_bounds,
         validate_indirect_draw_params, validate_resolve_image_cmd, validate_sbt_region,
         vk_format_to_image_kind, vs_push_sgpr_offset, AccelDescSource, BlasLookupInfo,
@@ -1223,6 +1224,9 @@ mod hw {
         is_vram: bool,
         gpu_touched: bool,
         shadow: Option<BufferShadow>,
+        /// True when CPU-mirrored `shadow` contains bytes from `CopyBuffer`
+        /// that have not yet been DMA-copied to VRAM.
+        shadow_dirty_for_gpu: bool,
     }
 
     struct DirectTarget {
@@ -1386,6 +1390,7 @@ mod hw {
         sbt_coalesce_bo: Option<(Option<MappedBo>, Bo<'static>, u64)>,
         upload_bo: Option<(Option<MappedBo>, Bo<'static>)>,
         xfer_bo: Option<(Option<MappedBo>, Bo<'static>)>,
+        dirty_gpu_shadow_bufs: Vec<ResourceId>,
         vram_slab: Option<BufferSlab>,
         staging_slab: Option<BufferSlab>,
         cmd_bo: Option<(Option<MappedBo>, Bo<'static>, u64)>,
@@ -2243,6 +2248,56 @@ mod hw {
             self.read_buffer_range(id, off, size)
         }
 
+        fn dma_write_vram_sync(&mut self, dst_va: u64, data: &[u8]) -> Result<(), String> {
+            let _xfer_va = self.ensure_xfer_bo()?;
+            let xfer_va = self
+                .xfer_bo
+                .as_ref()
+                .map(|(_, bo)| bo.gpu_va())
+                .ok_or("xfer_bo missing")?;
+            let max_chunk = XFER_BO_BYTES as usize;
+            let mut done = 0usize;
+            while done < data.len() {
+                let chunk = (data.len() - done).min(max_chunk);
+                let (mapped, bo) = self.xfer_bo.as_mut().expect("xfer_bo initialized");
+                if let Some(m) = mapped.as_mut() {
+                    m.as_mut_slice()[..chunk].copy_from_slice(&data[done..done + chunk]);
+                } else {
+                    bo.write(0, &data[done..done + chunk])
+                        .map_err(|e| format!("xfer_bo write failed: {e}"))?;
+                }
+                let mut copy_blob = Blob::compute();
+                copy_blob.acquire_all();
+                copy_blob.dma_copy(dst_va + done as u64, xfer_va, chunk as u64);
+                copy_blob.wb_l2();
+                copy_blob.pad(8);
+                self.submit_ib(&copy_blob.dw, ENGINE_COMPUTE, false)?;
+                done += chunk;
+            }
+            Ok(())
+        }
+
+        fn flush_dirty_shadow_sync(&mut self, id: ResourceId) -> Result<(), String> {
+            let flush_info = {
+                let Some(buf) = self.buffers.get_mut(&id) else {
+                    return Ok(());
+                };
+                if !buf.shadow_dirty_for_gpu {
+                    return Ok(());
+                }
+                buf.shadow_dirty_for_gpu = false;
+                buf.shadow
+                    .as_ref()
+                    .filter(|sh| sh.valid_end > 0)
+                    .map(|sh| (buf.base_va, sh.bytes[..sh.valid_end].to_vec()))
+            };
+            self.dirty_gpu_shadow_bufs.retain(|&b| b != id);
+            if let Some((base_va, bytes)) = flush_info {
+                self.dma_write_vram_sync(base_va, &bytes)?;
+            }
+            Ok(())
+        }
+
         fn write_buffer_range(
             &mut self,
             id: ResourceId,
@@ -2253,7 +2308,7 @@ mod hw {
                 return Ok(());
             }
             let start = usize::try_from(offset).map_err(|_| "buffer offset overflow")?;
-            let (slab_off, dst_base) = {
+            let dirty_action = {
                 let buf = self
                     .buffers
                     .get_mut(&id)
@@ -2262,6 +2317,32 @@ mod hw {
                     .checked_add(data.len() as u64)
                     .filter(|&e| e <= buf.logical_size)
                     .ok_or("native buffer write out of range")?;
+                if buf.shadow_dirty_for_gpu {
+                    let full_overwrite = offset == 0
+                        && buf
+                            .shadow
+                            .as_ref()
+                            .is_some_and(|sh| data.len() >= sh.valid_end);
+                    if full_overwrite {
+                        buf.shadow_dirty_for_gpu = false;
+                        1u8
+                    } else {
+                        2u8
+                    }
+                } else {
+                    0u8
+                }
+            };
+            match dirty_action {
+                1 => self.dirty_gpu_shadow_bufs.retain(|&b| b != id),
+                2 => self.flush_dirty_shadow_sync(id)?,
+                _ => {}
+            }
+            let (slab_off, dst_base) = {
+                let buf = self
+                    .buffers
+                    .get_mut(&id)
+                    .ok_or_else(|| format!("unknown native buffer {}", id.raw()))?;
                 let logical = usize::try_from(buf.logical_size).unwrap_or(usize::MAX);
                 if buf.is_vram {
                     Self::update_buffer_shadow_range(buf, start, data, logical);
@@ -2308,33 +2389,13 @@ mod hw {
             let dst_va = dst_base
                 .checked_add(offset)
                 .ok_or("vram buffer write VA overflow")?;
-            let xfer_va = self.ensure_xfer_bo()?;
-            let max_chunk = XFER_BO_BYTES as usize;
-            let mut done = 0usize;
-            while done < data.len() {
-                let chunk = (data.len() - done).min(max_chunk);
-                let (mapped, bo) = self.xfer_bo.as_mut().expect("xfer_bo initialized");
-                if let Some(m) = mapped.as_mut() {
-                    m.as_mut_slice()[..chunk].copy_from_slice(&data[done..done + chunk]);
-                } else {
-                    bo.write(0, &data[done..done + chunk])
-                        .map_err(|e| format!("xfer_bo write failed: {e}"))?;
-                }
-                let mut copy_blob = Blob::compute();
-                copy_blob.acquire_all();
-                copy_blob.dma_copy(dst_va + done as u64, xfer_va, chunk as u64);
-                copy_blob.wb_l2();
-                copy_blob.pad(8);
-                self.submit_ib(&copy_blob.dw, ENGINE_COMPUTE, false)?;
-                done += chunk;
-            }
-            Ok(())
+            self.dma_write_vram_sync(dst_va, data)
         }
 
         fn read_buffer_range(&mut self, id: ResourceId, offset: u64, size: u64) -> Result<Vec<u8>, String> {
             let len = usize::try_from(size).map_err(|_| "buffer read length overflow")?;
             let start = usize::try_from(offset).map_err(|_| "buffer offset overflow")?;
-            let (slab_off, src_base) = {
+            let need_dirty_flush = {
                 let buf = self
                     .buffers
                     .get(&id)
@@ -2351,6 +2412,16 @@ mod hw {
                         return Ok(sh.bytes[start..start + len].to_vec());
                     }
                 }
+                buf.shadow_dirty_for_gpu
+            };
+            if need_dirty_flush {
+                self.flush_dirty_shadow_sync(id)?;
+            }
+            let (slab_off, src_base) = {
+                let buf = self
+                    .buffers
+                    .get(&id)
+                    .ok_or_else(|| format!("unknown native buffer {}", id.raw()))?;
                 match &buf.backing {
                     BufferBacking::Dedicated { mapped, bo } => {
                         if let Some(m) = mapped.as_ref() {
@@ -4095,6 +4166,7 @@ mod hw {
                 sbt_coalesce_bo: None,
                 upload_bo: None,
                 xfer_bo: None,
+                dirty_gpu_shadow_bufs: Vec::new(),
                 vram_slab: None,
                 staging_slab: None,
                 cmd_bo: None,
@@ -5205,6 +5277,58 @@ mod hw {
                 Ok(())
             };
 
+            let flush_dirty_gpu_shadows = |st: &mut DirectState,
+                                           blob: &mut Blob,
+                                           has_work: &mut bool,
+                                           flushed: &mut bool,
+                                           pending: &mut PendingQueryWrites,
+                                           cursor: &mut usize,
+                                           last_state: &mut Option<ComputeStateKey>|
+             -> Result<(), String> {
+                if st.dirty_gpu_shadow_bufs.is_empty() {
+                    return Ok(());
+                }
+                let ids = std::mem::take(&mut st.dirty_gpu_shadow_bufs);
+                let mut emitted = false;
+                for bid in ids {
+                    let Some(buf) = st.buffers.get_mut(&bid) else {
+                        continue;
+                    };
+                    if !buf.shadow_dirty_for_gpu {
+                        continue;
+                    }
+                    buf.shadow_dirty_for_gpu = false;
+                    let base_va = buf.base_va;
+                    let Some(bytes) = buf
+                        .shadow
+                        .as_ref()
+                        .filter(|sh| sh.valid_end > 0)
+                        .map(|sh| sh.bytes[..sh.valid_end].to_vec())
+                    else {
+                        continue;
+                    };
+                    let aligned_len = bytes.len().next_multiple_of(256);
+                    if *cursor + aligned_len > UPDATE_UPLOAD_RING_BYTES as usize {
+                        flush_compute(st, blob, has_work, flushed, pending)?;
+                        *cursor = 0;
+                    }
+                    let src_va = st.stage_upload_bytes(*cursor, &bytes)?;
+                    *cursor += aligned_len;
+                    blob.dma_copy(base_va, src_va, bytes.len() as u64);
+                    blob.acquire_all();
+                    *has_work = true;
+                    *flushed = false;
+                    emitted = true;
+                }
+                if emitted {
+                    *last_state = None;
+                    blob.cs_partial_flush();
+                    blob.acquire_l1();
+                    *flushed = true;
+                }
+                Ok(())
+            };
+
             let mut bound_compute: Option<ResourceId> = None;
             let mut bound_graphics: Option<ResourceId> = None;
             let mut bound_rt: Option<ResourceId> = None;
@@ -5383,6 +5507,15 @@ mod hw {
                         if active_rp.is_some() {
                             return Err("nested BeginRenderPass not supported".into());
                         }
+                        flush_dirty_gpu_shadows(
+                            st,
+                            &mut comp_blob,
+                            &mut comp_has_work,
+                            &mut comp_flushed,
+                            &mut pending_compute_queries,
+                            &mut upload_cursor,
+                            &mut last_compute_state,
+                        )?;
                         if comp_has_work && !deferred_ts.is_empty() {
                             drain_deferred_ts_to_compute(
                                 &mut comp_blob,
@@ -6339,6 +6472,15 @@ mod hw {
                         if active_rp.is_some() {
                             return Err("compute dispatch inside active render pass".into());
                         }
+                        flush_dirty_gpu_shadows(
+                            st,
+                            &mut comp_blob,
+                            &mut comp_has_work,
+                            &mut comp_flushed,
+                            &mut pending_compute_queries,
+                            &mut upload_cursor,
+                            &mut last_compute_state,
+                        )?;
                         st.mark_gpu_shader_ran();
                         let pid = bound_compute.ok_or("Dispatch without bound compute pipeline")?;
                         let (
@@ -6559,6 +6701,15 @@ mod hw {
                             body[23],
                         ]);
                         let word = u32::from_le_bytes([body[24], body[25], body[26], body[27]]);
+                        flush_dirty_gpu_shadows(
+                            st,
+                            &mut comp_blob,
+                            &mut comp_has_work,
+                            &mut comp_flushed,
+                            &mut pending_compute_queries,
+                            &mut upload_cursor,
+                            &mut last_compute_state,
+                        )?;
                         let (dst_va, bytes) = {
                             let buf = st
                                 .buffers
@@ -6601,6 +6752,15 @@ mod hw {
                             return Err("UpdateBuffer invalid offset/length alignment".into());
                         }
                         let bid = ResourceId(cmd.buffer_id);
+                        flush_dirty_gpu_shadows(
+                            st,
+                            &mut comp_blob,
+                            &mut comp_has_work,
+                            &mut comp_flushed,
+                            &mut pending_compute_queries,
+                            &mut upload_cursor,
+                            &mut last_compute_state,
+                        )?;
                         let dst_va = {
                             let buf = st
                                 .buffers
@@ -6969,38 +7129,98 @@ mod hw {
                         } else {
                             None
                         };
-                        if let Some(slices) = mirrored.take() {
-                            if let Some(dst_buf) = st.buffers.get_mut(&dst_id) {
-                                let logical = usize::try_from(dst_buf.logical_size).unwrap_or(usize::MAX);
-                                for (dst_off, bytes) in slices {
-                                    DirectState::update_buffer_shadow_range(
-                                        dst_buf, dst_off, &bytes, logical,
-                                    );
+                        let can_defer_dma = mirrored.as_ref().is_some_and(|slices| {
+                            !slices.is_empty()
+                                && rt_wave23_opt_enabled()
+                                && st.buffers.get(&dst_id).is_some_and(|d| {
+                                    let logical =
+                                        usize::try_from(d.logical_size).unwrap_or(usize::MAX);
+                                    let mut proj_end =
+                                        d.shadow.as_ref().map_or(0, |s| s.valid_end);
+                                    slices.iter().all(|(off, bytes)| {
+                                        if bytes.is_empty() {
+                                            return true;
+                                        }
+                                        let ok = *off <= proj_end
+                                            && off
+                                                .checked_add(bytes.len())
+                                                .is_some_and(|e| e <= logical);
+                                        if ok {
+                                            proj_end = proj_end.max(*off + bytes.len());
+                                        }
+                                        ok
+                                    })
+                                })
+                        });
+                        if can_defer_dma {
+                            if let Some(slices) = mirrored.take() {
+                                if let Some(dst_buf) = st.buffers.get_mut(&dst_id) {
+                                    let logical =
+                                        usize::try_from(dst_buf.logical_size).unwrap_or(usize::MAX);
+                                    for (dst_off, bytes) in slices {
+                                        DirectState::update_buffer_shadow_range(
+                                            dst_buf, dst_off, &bytes, logical,
+                                        );
+                                    }
+                                    if !dst_buf.shadow_dirty_for_gpu {
+                                        dst_buf.shadow_dirty_for_gpu = true;
+                                        st.dirty_gpu_shadow_bufs.push(dst_id);
+                                    }
                                 }
                             }
-                        } else if let Some(dst_buf) = st.buffers.get_mut(&dst_id) {
-                            dst_buf.shadow = None;
-                        }
-                        for r in &cmd.regions {
-                            if r.size == 0 {
-                                continue;
+                        } else {
+                            flush_dirty_gpu_shadows(
+                                st,
+                                &mut comp_blob,
+                                &mut comp_has_work,
+                                &mut comp_flushed,
+                                &mut pending_compute_queries,
+                                &mut upload_cursor,
+                                &mut last_compute_state,
+                            )?;
+                            if let Some(slices) = mirrored.take() {
+                                if let Some(dst_buf) = st.buffers.get_mut(&dst_id) {
+                                    let logical =
+                                        usize::try_from(dst_buf.logical_size).unwrap_or(usize::MAX);
+                                    for (dst_off, bytes) in slices {
+                                        DirectState::update_buffer_shadow_range(
+                                            dst_buf, dst_off, &bytes, logical,
+                                        );
+                                    }
+                                }
+                            } else if let Some(dst_buf) = st.buffers.get_mut(&dst_id) {
+                                dst_buf.shadow = None;
                             }
-                            let sva = src_base
-                                .checked_add(r.src_offset)
-                                .ok_or("CopyBuffer src VA overflow")?;
-                            let dva = dst_base
-                                .checked_add(r.dst_offset)
-                                .ok_or("CopyBuffer dst VA overflow")?;
-                            comp_blob.dma_copy(dva, sva, r.size);
-                            comp_blob.acquire_all();
-                            comp_has_work = true;
-                            comp_flushed = false;
+                            for r in &cmd.regions {
+                                if r.size == 0 {
+                                    continue;
+                                }
+                                let sva = src_base
+                                    .checked_add(r.src_offset)
+                                    .ok_or("CopyBuffer src VA overflow")?;
+                                let dva = dst_base
+                                    .checked_add(r.dst_offset)
+                                    .ok_or("CopyBuffer dst VA overflow")?;
+                                comp_blob.dma_copy(dva, sva, r.size);
+                                comp_blob.acquire_all();
+                                comp_has_work = true;
+                                comp_flushed = false;
+                            }
                         }
                     }
                     FrameOp::CopyBufToImg => {
                         if active_rp.is_some() {
                             return Err("CopyBufToImg inside active render pass".into());
                         }
+                        flush_dirty_gpu_shadows(
+                            st,
+                            &mut comp_blob,
+                            &mut comp_has_work,
+                            &mut comp_flushed,
+                            &mut pending_compute_queries,
+                            &mut upload_cursor,
+                            &mut last_compute_state,
+                        )?;
                         flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                         let (buf_id, img_id, regions) =
                             parse_buf_img_copy_regions(body, "CopyBufToImg")?;
@@ -7149,6 +7369,15 @@ mod hw {
                         if active_rp.is_some() {
                             return Err("CopyImgToBuf inside active render pass".into());
                         }
+                        flush_dirty_gpu_shadows(
+                            st,
+                            &mut comp_blob,
+                            &mut comp_has_work,
+                            &mut comp_flushed,
+                            &mut pending_compute_queries,
+                            &mut upload_cursor,
+                            &mut last_compute_state,
+                        )?;
                         flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                         let (img_id, buf_id, regions) =
                             parse_buf_img_copy_regions(body, "CopyImgToBuf")?;
@@ -7859,6 +8088,21 @@ mod hw {
                                             .get(&dst_buf_id)
                                             .is_some_and(|b| b.is_vram);
                                     if can_batch_vram_dma {
+                                        if st
+                                            .buffers
+                                            .get(&dst_buf_id)
+                                            .is_some_and(|b| b.shadow_dirty_for_gpu)
+                                        {
+                                            flush_dirty_gpu_shadows(
+                                                st,
+                                                &mut comp_blob,
+                                                &mut comp_has_work,
+                                                &mut comp_flushed,
+                                                &mut pending_compute_queries,
+                                                &mut upload_cursor,
+                                                &mut last_compute_state,
+                                            )?;
+                                        }
                                         if let Some(dst_buf) = st.buffers.get_mut(&dst_buf_id) {
                                             dst_buf.shadow = None;
                                         }
@@ -7936,6 +8180,15 @@ mod hw {
                         }
                         let cmd = TraceRaysCmd::from_bytes(body).map_err(|e| e.to_string())?;
                         let pid = bound_rt.ok_or("TraceRays without bound RT pipeline")?;
+                        flush_dirty_gpu_shadows(
+                            st,
+                            &mut comp_blob,
+                            &mut comp_has_work,
+                            &mut comp_flushed,
+                            &mut pending_compute_queries,
+                            &mut upload_cursor,
+                            &mut last_compute_state,
+                        )?;
                         st.mark_gpu_shader_ran();
 
                         if cmd.raygen.device_address == 0
@@ -8397,6 +8650,15 @@ mod hw {
                         if active_rp.is_some() {
                             return Err("CopyQueryPoolResults inside active render pass".into());
                         }
+                        flush_dirty_gpu_shadows(
+                            st,
+                            &mut comp_blob,
+                            &mut comp_has_work,
+                            &mut comp_flushed,
+                            &mut pending_compute_queries,
+                            &mut upload_cursor,
+                            &mut last_compute_state,
+                        )?;
                         flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                         let cmd =
                             CopyQueryPoolResultsCmd::from_bytes(body).map_err(|e| e.to_string())?;
@@ -8553,6 +8815,7 @@ mod hw {
                                 is_vram: false,
                                 gpu_touched: false,
                                 shadow: None,
+                                shadow_dirty_for_gpu: false,
                             },
                         );
                         return Ok(());
@@ -8577,6 +8840,7 @@ mod hw {
                         is_vram: false,
                         gpu_touched: false,
                         shadow: None,
+                        shadow_dirty_for_gpu: false,
                     },
                 );
                 return Ok(());
@@ -8602,6 +8866,7 @@ mod hw {
                             is_vram: true,
                             gpu_touched: false,
                             shadow: None,
+                            shadow_dirty_for_gpu: false,
                         },
                     );
                     return Ok(());
@@ -8640,6 +8905,7 @@ mod hw {
                     is_vram: true,
                     gpu_touched: false,
                     shadow: None,
+                    shadow_dirty_for_gpu: false,
                 },
             );
             Ok(())
@@ -8648,6 +8914,7 @@ mod hw {
         fn buffer_destroyed(&self, id: ResourceId) {
             if let Ok(mut st) = self.state() {
                 st.accel_structs.retain(|_, a| a.buffer_id != id);
+                st.dirty_gpu_shadow_bufs.retain(|&b| b != id);
                 if let Some(buf) = st.buffers.remove(&id) {
                     match buf.backing {
                         BufferBacking::Dedicated { .. } => {}
@@ -9015,9 +9282,10 @@ mod hw {
                 spec_key.extend_from_slice(&v.to_le_bytes());
             }
             let want_fast_rt = rt_fast_traversal_enabled();
+            let want_w23 = rt_wave23_opt_enabled();
             let key = isa_cache::compute_cache_key(
                 b"compute-v2",
-                &[spirv, &spec_key, &[u8::from(want_fast_rt)]],
+                &[spirv, &spec_key, &[u8::from(want_fast_rt), u8::from(want_w23)]],
             );
             let bin: Binary = if let Some(hit) = isa_cache::lookup(&key) {
                 hit.binary
@@ -9033,6 +9301,7 @@ mod hw {
                     &func,
                     &CompilerOptions {
                         rt_fast_traversal: want_fast_rt,
+                        rt_wave23_opt: want_w23,
                         ..CompilerOptions::default()
                     },
                 )
