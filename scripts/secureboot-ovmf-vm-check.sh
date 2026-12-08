@@ -40,7 +40,13 @@ KLP_SYSROOT="${KLP_SYSROOT:-$KLP_OBJ_ROOT/Users/girivs/src/bsd/freebsd-src/usr/s
 USER_SYSROOT="${USER_SYSROOT:-$ROOT/sysroot-amd64}"
 KERNEL_BIN="${KERNEL_BIN:-$KLP_KERNEL_OBJ/kernel}"
 TESSERA_KO="${TESSERA_KO:-$KLP_KERNEL_OBJ/modules/Users/girivs/src/bsd/atrium-tessera/kmod/tessera_fs.ko}"
-ATRIUM_KSIG_KO="${ATRIUM_KSIG_KO:-$KLP_KERNEL_OBJ/modules/Users/girivs/src/bsd/atrium-ksig/kmod/atrium_ksig.ko}"
+if [ -z "${ATRIUM_KSIG_KO:-}" ]; then
+    if [ -f "$KLP_KERNEL_OBJ/modules/Users/girivs/src/bsd/atrium-ksig/kmod/atrium_ksig.ko" ]; then
+        ATRIUM_KSIG_KO="$KLP_KERNEL_OBJ/modules/Users/girivs/src/bsd/atrium-ksig/kmod/atrium_ksig.ko"
+    else
+        ATRIUM_KSIG_KO="$KLP_OBJ_ROOT/atrium_ksig.ko"
+    fi
+fi
 LOADER_LUA_EFI="${LOADER_LUA_EFI:-/tmp/atrium-p5b-obj/Users/girivs/src/bsd/freebsd-src/usr/src/amd64.amd64/stand/efi/loader_lua/loader_lua.efi}"
 MKFS_TESSERA="${MKFS_TESSERA:-$ROOT/atrium-tessera/rs/target/$RUST_TARGET/release/mkfs-tessera}"
 TESSERA_FSCK="${TESSERA_FSCK:-$ROOT/atrium-tessera/rs/target/$RUST_TARGET/release/tessera-fsck}"
@@ -275,14 +281,19 @@ db_esl = build_x509_esl(db_der.read_bytes())
 (bundles_dir / "KEK.auth").write_bytes(build_auth_var_v2("KEK", EFI_GLOBAL_VARIABLE_GUID, kek_esl, pk_pem, pk_key))
 (bundles_dir / "PK.auth").write_bytes(build_auth_var_v2("PK", EFI_GLOBAL_VARIABLE_GUID, pk_esl, pk_pem, pk_key))
 
-# Host uefisign & signed amd64 loader_lua.efi
-uefisign_dir = SRC / "usr.sbin/uefisign"
+# Host efisign/uefisign & signed amd64 loader_lua.efi
+if (SRC / "usr.sbin/efisign/efisign.c").exists():
+    uefisign_dir = SRC / "usr.sbin/efisign"
+    uefisign_main = "efisign.c"
+else:
+    uefisign_dir = SRC / "usr.sbin/uefisign"
+    uefisign_main = "uefisign.c"
 cflags, libs = find_libcrypto_flags()
 uefisign_bin = WORK / "uefisign"
 run_host([
     "cc", "-O2", "-Wall", f"-I{uefisign_dir}", *cflags,
     "-o", str(uefisign_bin),
-    str(uefisign_dir / "uefisign.c"),
+    str(uefisign_dir / uefisign_main),
     str(uefisign_dir / "child.c"),
     str(uefisign_dir / "pe.c"),
     str(uefisign_dir / "pkcs11.c"),

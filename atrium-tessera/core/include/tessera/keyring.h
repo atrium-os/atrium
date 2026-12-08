@@ -126,6 +126,45 @@ struct tessera_ioc_scrub {
 };
 #define TESSERA_IOC_SCRUB        _IOWR('T', 11, struct tessera_ioc_scrub)
 
+/* FDE keyring ioctls (docs/spec/tessera-fde.md). */
+struct tkey_fde_bind {
+	uint8_t  fde_key_id[16];
+	uint8_t  k_arca_bind[32];
+	uint32_t flags;               /* TESSERA_FDE_KBUF_* */
+	uint32_t pad;
+};
+
+struct tkey_fde_export {
+	uint8_t  fde_key_id[16];
+	uint8_t  fde_mk[32];
+	uint32_t flags;
+	uint8_t  enc_suite;
+	uint8_t  pad[3];
+};
+
+struct tkey_fde_format_slot {
+	uint8_t  role;                /* TESSERA_FDE_ROLE_* (1..4) */
+	uint8_t  pad[3];
+	uint32_t suite;               /* 0: default from active FDE */
+	uint32_t hash_alg;
+	int32_t  fd;                  /* target partition, open rw */
+	uint8_t  uuid[16];
+	uint8_t  key_id[16];
+	uint64_t total_sectors;
+	uint64_t journal_sectors;
+	uint64_t high_water;
+};
+
+struct tkey_fde_status {
+	uint8_t  active;
+	uint8_t  enc_suite;
+	uint8_t  nvols;
+	uint8_t  exported;
+	uint32_t flags;
+	uint8_t  fde_key_id[16];
+	char     mode[16];
+};
+
 /* EEXIST if the id is loaded (drop it first); ENOSPC past the limit. */
 #define TKEY_LOAD  _IOW('K', 1, struct tkey_load)
 /* ENOENT if not loaded. Mounts keep a volume's derived keys until unmount;
@@ -133,6 +172,10 @@ struct tessera_ioc_scrub {
 #define TKEY_DROP  _IOW('K', 2, struct tkey_id)
 #define TKEY_GEN   _IOWR('K', 3, struct tkey_gen)
 #define TKEY_FORMAT _IOW('K', 4, struct tkey_format)
+#define TKEY_FDE_GET_ARCA_BIND _IOR('K', 5, struct tkey_fde_bind)
+#define TKEY_FDE_EXPORT_ONCE   _IOR('K', 6, struct tkey_fde_export)
+#define TKEY_FORMAT_FDE_SLOT   _IOWR('K', 7, struct tkey_fde_format_slot)
+#define TKEY_FDE_STATUS        _IOR('K', 8, struct tkey_fde_status)
 
 #ifdef _KERNEL
 /* For the mount path. Copies the key for (key_id, uuid, group) into vk, its
@@ -154,6 +197,9 @@ void tessera_fs_group_closing(const uint8_t uuid[16], uint64_t group,
 void tessera_keyring_note_gen(const uint8_t key_id[16], uint64_t gen);
 struct thread;
 int  tessera_format_dev(struct thread *td, const struct tkey_format *f);
+int  tessera_keyring_fde_active(void);
+int  tessera_keyring_fde_check_mount(int is_rootfs, const char *fspath,
+         int is_sealed, const uint8_t uuid[16]);
 int  tessera_keyring_init(void);
 void tessera_keyring_fini(void);
 #endif

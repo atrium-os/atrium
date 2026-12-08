@@ -7,19 +7,34 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::fd::FromRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use atrium_tpm::crypto::fill_random;
+#[cfg(target_os = "freebsd")]
+use atrium_tpm::fde::{FDE_HDR_HAS_NV_HWM, FDE_HDR_TPM_PINNED, FDE_POLICY_REF};
+use atrium_tpm::fde::{
+    derive_fde_subkeys, derive_volume_key, encode_recovery_key, seal_passphrase_or_recovery_slot,
+    FdeHeader, FdeHwm, FdeVolumeEntry, FDE_ARGON2_MEM_KIB, FDE_ARGON2_TIME,
+    FDE_HDR_ROOT_REQUIRED, FDE_HDR_VERSION, FDE_HWM_VERSION,
+    FDE_NV_HWM_INDEX, FDE_ROLE_DATA, FDE_ROLE_ROOT, FDE_ROLE_ROOT_A,
+    FDE_SLOT_PASSPHRASE, FDE_SLOT_RECOVERY, FDE_SUITE_XCHACHA20_POLY,
+};
+#[cfg(test)]
+use atrium_tpm::fde::FDE_SUITE_XAES_256_GCM;
 use conditor_proto::{
     validate_dev_node, validate_gpt_label, validate_part_dev_node, validate_payload_path,
-    BootLayout, DiskIdentity, ErrorCode, HardwareReport, InstallPlan, InstallProgress,
+    BootLayout, DiskIdentity, ErrorCode, FdeMode, HardwareReport, InstallPlan, InstallProgress,
     InstallStage, InstallState, MatchedGpuDriver, PartitionStrategy, PartitionTableKind,
     PlanValidation, PlannedPartitionRole, ProtoError, TpmTier, DEFAULT_PAYLOAD_DIR,
 };
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::disks::DiskProbe;
 use crate::probe::primary_gpu_choice;
@@ -42,6 +57,13 @@ pub fn resolve_tool_path<'a>(ops: &dyn SystemOps, candidates: &'a [&'a str]) -> 
 /// Abstraction over OS/disk mutations so host tests verify every stage deterministically.
 pub trait SystemOps: Send + Sync {
     fn run_cmd(&self, program: &str, args: &[&str]) -> Result<String, String>;
+    /// Spawn `program` passing `key` (typically 32 bytes) over an inherited pipe fd
+    /// (`--key-fd <fd>` appended after `args`). Key bytes NEVER appear in argv/env/files.
+    fn run_cmd_with_key_fd(&self, program: &str, args: &[&str], key: &[u8]) -> Result<String, String>;
+    /// Load a Tessera volume key into `/dev/tesserakeys` (`TKEY_LOAD`) for Stage 3 mounting.
+    fn load_tessera_key(&self, key_id: &[u8; 16], uuid: &[u8; 16], key: &[u8; 32]) -> Result<(), String>;
+    /// Drop a Tessera volume key from `/dev/tesserakeys` (`TKEY_DROP`) before Stage 4 fsck.
+    fn drop_tessera_key(&self, key_id: &[u8; 16]) -> Result<(), String>;
     fn create_staging_dir(&self, prefix: &str) -> Result<PathBuf, String>;
     fn mount_tessera(&self, dev: &str, mountpoint: &Path) -> Result<(), String>;
     fn mount_ufs(&self, dev: &str, mountpoint: &Path) -> Result<(), String>;
@@ -270,12 +292,152 @@ impl SystemOps for RealFreeBsdOps {
         self.sync_filesystems()?;
         self.run_cmd("/sbin/shutdown", &["-r", "now"]).map(|_| ())
     }
+
+    fn run_cmd_with_key_fd(&self, program: &str, args: &[&str], key: &[u8]) -> Result<String, String> {
+        Self::check_abs_program(program)?;
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-int buffer.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(format!("pipe() failed: {}", std::io::Error::last_os_error()));
+        }
+        let rfd = fds[0];
+        let wfd = fds[1];
+        // SAFETY: clearing FD_CLOEXEC / closing write end across fork+exec on owned descriptors.
+        unsafe {
+            libc::fcntl(wfd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        let fd_str = rfd.to_string();
+        let mut cmd = Command::new(program);
+        cmd.args(args).args(["--key-fd", &fd_str]);
+        // SAFETY: pre_exec runs between fork and exec in async-signal-safe context; clears FD_CLOEXEC on `rfd`.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fcntl(rfd, libc::F_SETFD, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().map_err(|e| {
+            // SAFETY: closing both ends on spawn error.
+            unsafe {
+                libc::close(rfd);
+                libc::close(wfd);
+            }
+            format!("failed to exec {program}: {e}")
+        })?;
+        // SAFETY: `rfd` and `wfd` are valid open descriptors in parent; wrapped `File` closes `wfd` on drop.
+        unsafe { libc::close(rfd) };
+        let write_res = {
+            let mut wf = unsafe { File::from_raw_fd(wfd) };
+            wf.write_all(key)
+        };
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("wait {program} failed: {e}"))?;
+        if let Err(e) = write_res {
+            return Err(format!("writing key to {program} --key-fd failed: {e}"));
+        }
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("{program} {:?} exited {}: {}", args, out.status, stderr.trim()));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn load_tessera_key(&self, key_id: &[u8; 16], uuid: &[u8; 16], key: &[u8; 32]) -> Result<(), String> {
+        #[cfg(target_os = "freebsd")]
+        {
+            use std::os::fd::AsRawFd;
+            #[repr(C)]
+            struct TkeyLoad {
+                key_id: [u8; 16],
+                scope_uuid: [u8; 16],
+                scope_group: u64,
+                key: [u8; 32],
+                high_water: u64,
+                owner_uid: u32,
+                flags: u32,
+                owner_label: [u8; 32],
+            }
+            let cmd = (0x8000_0000u64
+                | ((std::mem::size_of::<TkeyLoad>() as u64 & 0x1fff) << 16)
+                | ((b'K' as u64) << 8)
+                | 1) as libc::c_ulong;
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/tesserakeys")
+                .map_err(|e| format!("open /dev/tesserakeys failed: {e}"))?;
+            let mut arg = TkeyLoad {
+                key_id: *key_id,
+                scope_uuid: *uuid,
+                scope_group: 0,
+                key: *key,
+                high_water: 0,
+                owner_uid: 0,
+                flags: 0,
+                owner_label: [0; 32],
+            };
+            let lbl = b"conditor/install";
+            arg.owner_label[..lbl.len()].copy_from_slice(lbl);
+            // SAFETY: `arg` matches `struct tkey_load` size & alignment for `_IOW('K', 1, struct tkey_load)`.
+            let r = unsafe { libc::ioctl(f.as_raw_fd(), cmd, &mut arg as *mut TkeyLoad) };
+            // SAFETY: volatile wipe stack copy of key.
+            for b in arg.key.iter_mut() {
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+            if r != 0 {
+                return Err(format!("TKEY_LOAD failed: {}", std::io::Error::last_os_error()));
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "freebsd"))]
+        {
+            let _ = (key_id, uuid, key);
+            Ok(())
+        }
+    }
+
+    fn drop_tessera_key(&self, key_id: &[u8; 16]) -> Result<(), String> {
+        #[cfg(target_os = "freebsd")]
+        {
+            use std::os::fd::AsRawFd;
+            #[repr(C)]
+            struct TkeyId {
+                key_id: [u8; 16],
+            }
+            let cmd = (0x8000_0000u64
+                | ((std::mem::size_of::<TkeyId>() as u64 & 0x1fff) << 16)
+                | ((b'K' as u64) << 8)
+                | 2) as libc::c_ulong;
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/tesserakeys")
+                .map_err(|e| format!("open /dev/tesserakeys failed: {e}"))?;
+            let mut arg = TkeyId { key_id: *key_id };
+            // SAFETY: `arg` matches `struct tkey_id` size & alignment for `_IOW('K', 2, struct tkey_id)`.
+            let r = unsafe { libc::ioctl(f.as_raw_fd(), cmd, &mut arg as *mut TkeyId) };
+            if r != 0 {
+                return Err(format!("TKEY_DROP failed: {}", std::io::Error::last_os_error()));
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "freebsd"))]
+        {
+            let _ = key_id;
+            Ok(())
+        }
+    }
 }
 
 /// Recorded operation log entry from [`MockSystemOps`] for strict test assertions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordedOp {
     Cmd(String, Vec<String>),
+    KeyLoad([u8; 16], [u8; 16]),
+    KeyDrop([u8; 16]),
     MountTessera(String, PathBuf),
     MountUfs(String, PathBuf),
     MountMsdos(String, PathBuf),
@@ -373,6 +535,30 @@ impl SystemOps for MockSystemOps {
             }
         }
         Ok(String::new())
+    }
+
+    fn run_cmd_with_key_fd(&self, program: &str, args: &[&str], key: &[u8]) -> Result<String, String> {
+        if key.len() != 32 {
+            return Err(format!("expected 32-byte key on fd, got {}", key.len()));
+        }
+        let mut with_fd: Vec<&str> = Vec::with_capacity(args.len() + 2);
+        with_fd.extend_from_slice(args);
+        with_fd.push("--key-fd");
+        with_fd.push("mock");
+        self.run_cmd(program, &with_fd)
+    }
+
+    fn load_tessera_key(&self, key_id: &[u8; 16], uuid: &[u8; 16], _key: &[u8; 32]) -> Result<(), String> {
+        self.ops
+            .lock()
+            .unwrap()
+            .push(RecordedOp::KeyLoad(*key_id, *uuid));
+        Ok(())
+    }
+
+    fn drop_tessera_key(&self, key_id: &[u8; 16]) -> Result<(), String> {
+        self.ops.lock().unwrap().push(RecordedOp::KeyDrop(*key_id));
+        Ok(())
     }
 
     fn create_staging_dir(&self, prefix: &str) -> Result<PathBuf, String> {
@@ -595,6 +781,9 @@ pub fn render_fstab(validation: &PlanValidation, disk_dev: &str) -> String {
                 "/dev/gpt/{}\t/\ttessera\trw\t0\t0\n",
                 validation.root_gpt_label
             ));
+            if let Some(boot_lbl) = &validation.boot_gpt_label {
+                out.push_str(&format!("/dev/gpt/{boot_lbl}\t/boot\tufs\tro,noatime\t0\t2\n"));
+            }
         }
         BootLayout::BiosGpt { .. } => {
             out.push_str(&format!(
@@ -602,12 +791,12 @@ pub fn render_fstab(validation: &PlanValidation, disk_dev: &str) -> String {
                 validation.root_gpt_label
             ));
             if let Some(boot_lbl) = &validation.boot_gpt_label {
-                out.push_str(&format!("/dev/gpt/{boot_lbl}\t/boot\tufs\trw\t1\t2\n"));
+                out.push_str(&format!("/dev/gpt/{boot_lbl}\t/boot\tufs\tro,noatime\t0\t2\n"));
             }
         }
         BootLayout::BiosMbr => {
             out.push_str(&format!("/dev/{disk_dev}s1d\t/\ttessera\trw\t0\t0\n"));
-            out.push_str(&format!("/dev/{disk_dev}s1a\t/boot\tufs\trw\t1\t2\n"));
+            out.push_str(&format!("/dev/{disk_dev}s1a\t/boot\tufs\tro,noatime\t0\t2\n"));
         }
     }
     out
@@ -645,7 +834,7 @@ pub fn render_ab_fstab(validation: &PlanValidation) -> String {
         .data_gpt_label
         .as_deref()
         .unwrap_or("atrium-data");
-    out.push_str(&format!("/dev/gpt/{boot_lbl}\t/boot\tufs\trw,noatime\t0\t2\n"));
+    out.push_str(&format!("/dev/gpt/{boot_lbl}\t/boot\tufs\tro,noatime\t0\t2\n"));
     out.push_str(&format!("/dev/gpt/{data_lbl}\t/var\ttessera\trw\t0\t0\n"));
     out
 }
@@ -680,6 +869,9 @@ pub fn render_rc_conf(
     }
     out.push_str("atrium_ab_commit_enable=\"YES\"\n");
     out.push_str("atrium_liveupd_enable=\"YES\"\n");
+    out.push_str("entropy_boot_file=\"NO\"\n");
+    out.push_str("background_fsck=\"NO\"\n");
+    out.push_str("fsck_y_enable=\"YES\"\n");
     let _ = validation;
     Ok(out)
 }
@@ -914,6 +1106,274 @@ pub fn same_physical_disk(a: &DiskIdentity, b: &DiskIdentity) -> bool {
         && a.physical_sector_size == b.physical_sector_size
 }
 
+struct FdeVolSecret {
+    role: u8,
+    uuid: [u8; 16],
+    key_id: [u8; 16],
+    gpt_label: String,
+    vk: Zeroizing<[u8; 32]>,
+}
+
+struct FdeInstallContext {
+    fde_mk: Zeroizing<[u8; 32]>,
+    fde_key_id: [u8; 16],
+    enc_suite: u8,
+    mode: FdeMode,
+    require_root_fde: bool,
+    enable_data_fde: bool,
+    passphrase: Option<Zeroizing<String>>,
+    #[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+    pin: Option<Zeroizing<String>>,
+    root_vol: Option<FdeVolSecret>,
+    data_vol: Option<FdeVolSecret>,
+}
+
+impl FdeInstallContext {
+    fn from_plan(plan: &InstallPlan, hw: &HardwareReport) -> Result<Option<Self>, ProtoError> {
+        let Some(fde) = &plan.fde else {
+            return Ok(None);
+        };
+        if fde.mode == FdeMode::None {
+            return Ok(None);
+        }
+        if matches!(fde.mode, FdeMode::TpmUnattended | FdeMode::TpmPin) && hw.tpm.tier == TpmTier::N {
+            return Err(ProtoError::new(
+                ErrorCode::InvalidPlan,
+                "TPM FDE modes require Tier T or Tier M TPM 2.0 hardware",
+            ));
+        }
+        let mut fde_mk = Zeroizing::new([0u8; 32]);
+        let mut fde_key_id = [0u8; 16];
+        fill_random(&mut *fde_mk)
+            .and_then(|()| fill_random(&mut fde_key_id))
+            .map_err(|e| ProtoError::new(ErrorCode::IoError, format!("CSPRNG failed: {e}")))?;
+
+        Ok(Some(Self {
+            fde_mk,
+            fde_key_id,
+            enc_suite: fde.enc_suite,
+            mode: fde.mode,
+            require_root_fde: fde.require_root_fde,
+            enable_data_fde: fde.enable_data_fde,
+            passphrase: fde.passphrase.clone().map(Zeroizing::new),
+            pin: fde.pin.clone().map(Zeroizing::new),
+            root_vol: None,
+            data_vol: None,
+        }))
+    }
+}
+
+fn hex_lower<const N: usize>(b: &[u8; N]) -> String {
+    let mut s = String::with_capacity(N * 2);
+    for &x in b {
+        s.push_str(&format!("{x:02x}"));
+    }
+    s
+}
+
+fn format_tessera_vol(
+    ops: &dyn SystemOps,
+    mkfs_bin: &str,
+    dev_path: &str,
+    gpt_label: &str,
+    role: u8,
+    fde: Option<&mut FdeInstallContext>,
+) -> Result<(), String> {
+    if let Some(ctx) = fde {
+        let mut vol_uuid = [0u8; 16];
+        fill_random(&mut vol_uuid).map_err(|e| format!("UUID CSPRNG failed: {e}"))?;
+        let mut vol_key_id = ctx.fde_key_id;
+        // Differentiate volume key_id per volume while keeping lookup unambiguous for loader/kernel.
+        vol_key_id[15] ^= role;
+        let vk = derive_volume_key(&ctx.fde_mk, role, &vol_uuid)
+            .map_err(|e| format!("derive FDE volume key failed: {e}"))?;
+        let suite_str = match ctx.enc_suite {
+            FDE_SUITE_XCHACHA20_POLY => "xchacha",
+            _ => "xaes",
+        };
+        let kid_hex = hex_lower(&vol_key_id);
+        let uuid_hex = hex_lower(&vol_uuid);
+        ops.run_cmd_with_key_fd(
+            mkfs_bin,
+            &[
+                "--sealed",
+                "--key-groups",
+                "--suite",
+                suite_str,
+                "--key-id",
+                &kid_hex,
+                "--uuid",
+                &uuid_hex,
+                dev_path,
+            ],
+            &*vk,
+        )?;
+        let slot = FdeVolSecret {
+            role,
+            uuid: vol_uuid,
+            key_id: vol_key_id,
+            gpt_label: gpt_label.to_string(),
+            vk,
+        };
+        if role == FDE_ROLE_DATA {
+            ctx.data_vol = Some(slot);
+        } else {
+            ctx.root_vol = Some(slot);
+        }
+        Ok(())
+    } else {
+        ops.run_cmd(mkfs_bin, &[dev_path]).map(|_| ())
+    }
+}
+
+fn build_and_stage_fde_headers(
+    ctx: &FdeInstallContext,
+    ops: &dyn SystemOps,
+    boot_dir: &Path,
+) -> Result<Zeroizing<String>, String> {
+    let mut rec_raw = Zeroizing::new([0u8; 16]);
+    fill_random(&mut *rec_raw).map_err(|e| format!("recovery key RNG failed: {e}"))?;
+    let rec_str = encode_recovery_key(&rec_raw);
+    let rec_slot = seal_passphrase_or_recovery_slot(
+        FDE_SLOT_RECOVERY,
+        &ctx.fde_key_id,
+        &*rec_raw,
+        &ctx.fde_mk,
+        FDE_ARGON2_MEM_KIB,
+        FDE_ARGON2_TIME,
+    )
+    .map_err(|e| format!("seal FDE recovery slot: {e}"))?;
+
+    let mut slots = Vec::new();
+    let mut srk_pub_x = [0u8; 32];
+    let mut srk_pub_y = [0u8; 32];
+    #[cfg_attr(not(target_os = "freebsd"), allow(unused_mut))]
+    let mut flags = if ctx.require_root_fde { FDE_HDR_ROOT_REQUIRED } else { 0 };
+    let nv_counter = 1u64;
+
+    if let Some(pw) = ctx.passphrase.as_ref() {
+        slots.push(
+            seal_passphrase_or_recovery_slot(
+                FDE_SLOT_PASSPHRASE,
+                &ctx.fde_key_id,
+                pw.as_bytes(),
+                &ctx.fde_mk,
+                FDE_ARGON2_MEM_KIB,
+                FDE_ARGON2_TIME,
+            )
+            .map_err(|e| format!("seal FDE passphrase slot: {e}"))?,
+        );
+    }
+
+    if matches!(ctx.mode, FdeMode::TpmUnattended | FdeMode::TpmPin) {
+        // Seal to live TPM2 if `/dev/tpm0` or `ARCA_TPM_SWTPM` is reachable during live install;
+        // otherwise Conditor leaves recovery slot active and `atrium-fde reseal-tpm` enrolls on boot.
+        #[cfg(target_os = "freebsd")]
+        if let Ok(dev) = atrium_tpm::DevTpm::open_default() {
+            let mut client = atrium_tpm::TpmClient::new(dev);
+            use atrium_tpm::crypto::verifying_key_to_point;
+            let mut sk_raw = Zeroizing::new([0u8; 32]);
+            let _ = fill_random(&mut *sk_raw);
+            if let Ok(sk) = p256::ecdsa::SigningKey::from_slice(&*sk_raw) {
+                if let (Ok(srk), Ok(signer_pt)) = (
+                    client.create_primary(
+                        atrium_tpm::wire::TPM_RH_OWNER,
+                        &[],
+                        &atrium_tpm::wire::TpmtPublic::srk_p256(),
+                        atrium_tpm::Auth::empty_password(),
+                    ),
+                    verifying_key_to_point(sk.verifying_key()),
+                ) {
+                    let pin_bytes = ctx.pin.as_deref().map(|s| s.as_bytes());
+                    if let Ok(blob) = atrium_tpm::fde::seal_fde_mk_to_tpm(
+                        &mut client,
+                        srk.handle,
+                        &srk.out_public,
+                        &signer_pt,
+                        FDE_POLICY_REF,
+                        pin_bytes,
+                        &ctx.fde_mk,
+                    ) {
+                        srk_pub_x = blob.srk_pub_x;
+                        srk_pub_y = blob.srk_pub_y;
+                        flags |= FDE_HDR_TPM_PINNED;
+                        if atrium_tpm::fde::ensure_fde_nv_counter(
+                            &mut client,
+                            FDE_NV_HWM_INDEX,
+                            1,
+                        )
+                        .is_ok()
+                        {
+                            flags |= FDE_HDR_HAS_NV_HWM;
+                        }
+                        if let Ok(slot) = atrium_tpm::fde::tpm_slot_from_blob(
+                            &blob,
+                            pin_bytes.is_some(),
+                            false,
+                        ) {
+                            slots.push(slot);
+                        }
+                    }
+                    let _ = client.flush_context(srk.handle);
+                }
+            }
+        }
+        let _ = (&mut srk_pub_x, &mut srk_pub_y, flags);
+    }
+
+    slots.push(rec_slot);
+
+    let mut vols = Vec::new();
+    if let Some(rv) = &ctx.root_vol {
+        vols.push(
+            FdeVolumeEntry::set_label(rv.role, rv.uuid, rv.key_id, &rv.gpt_label)
+                .map_err(|e| format!("FDE root volume entry: {e}"))?,
+        );
+    }
+    if let Some(dv) = &ctx.data_vol {
+        vols.push(
+            FdeVolumeEntry::set_label(dv.role, dv.uuid, dv.key_id, &dv.gpt_label)
+                .map_err(|e| format!("FDE data volume entry: {e}"))?,
+        );
+    }
+
+    let mut hdr = FdeHeader {
+        version: FDE_HDR_VERSION,
+        flags,
+        fde_key_id: ctx.fde_key_id,
+        fde_check: [0; 32],
+        tpm_nv_index: FDE_NV_HWM_INDEX,
+        enc_suite: ctx.enc_suite,
+        srk_pub_x,
+        srk_pub_y,
+        vols,
+        slots,
+        hdr_mac: [0; 32],
+    };
+    let hdr_raw = hdr
+        .seal_and_encode(&ctx.fde_mk)
+        .map_err(|e| format!("encode FDE header: {e}"))?;
+
+    let (k_hdr, _, _) = derive_fde_subkeys(&ctx.fde_mk, &ctx.fde_key_id);
+    let mut hwm = FdeHwm {
+        version: FDE_HWM_VERSION,
+        fde_key_id: ctx.fde_key_id,
+        nv_counter,
+        gen_root: 0,
+        gen_root_a: 0,
+        gen_root_b: 0,
+        gen_data: 0,
+        hwm_mac: [0; 32],
+    };
+    let hwm_raw = hwm.seal_and_encode(&k_hdr);
+
+    ops.write_file_atomic(&boot_dir.join("fde.hdr"), &hdr_raw, 0o600)?;
+    ops.write_file_atomic(&boot_dir.join("fde.hdr.bak"), &hdr_raw, 0o600)?;
+    ops.write_file_atomic(&boot_dir.join("fde.hwm"), &hwm_raw, 0o600)?;
+    ops.write_file_atomic(&boot_dir.join("fde.hwm.bak"), &hwm_raw, 0o600)?;
+    Ok(rec_str)
+}
+
 /// Resolved target partition device paths produced by Stage 2.
 struct ResolvedDevices {
     esp_dev: Option<String>,
@@ -924,6 +1384,14 @@ struct ResolvedDevices {
     root_b_dev: Option<String>,
     data_dev: Option<String>,
     zram_backing_dev: Option<String>,
+}
+
+fn format_plain_ufs_boot(ops: &dyn SystemOps, boot_dev: &str) -> Result<(), String> {
+    // FreeBSD 16 newfs(8) enables Soft Updates by default; explicitly disable -n so
+    // /boot stays plain UFS without Soft Updates or journaling (tessera-fde.md §5).
+    ops.run_cmd("/sbin/newfs", &[boot_dev])?;
+    ops.run_cmd("/sbin/tunefs", &["-n", "disable", boot_dev])?;
+    Ok(())
 }
 
 /// Execute the full 6-stage crash-safe installation pipeline (`docs/spec/conditor.md` §5.5).
@@ -957,8 +1425,11 @@ where
             message: msg.to_string(),
             log_lines: logs,
             error: None,
+            recovery_key: None,
         });
     };
+
+    let mut fde_ctx = FdeInstallContext::from_plan(plan, hw)?;
 
     // ── Stage 1: Pre-flight verify ──────────────────────────────────────────
     report(
@@ -1025,8 +1496,15 @@ where
         )],
     );
 
-    let resolved = stage2_partition_and_format(plan, validation, dev, target_table_kind, ops)
-        .map_err(|e| ProtoError::new(ErrorCode::InstallFailed, e))?;
+    let resolved = stage2_partition_and_format(
+        plan,
+        validation,
+        dev,
+        target_table_kind,
+        ops,
+        fde_ctx.as_mut(),
+    )
+    .map_err(|e| ProtoError::new(ErrorCode::InstallFailed, e))?;
 
     // ── Stage 3: Unpack & configure target root ─────────────────────────────
     report(
@@ -1041,7 +1519,14 @@ where
         .map_err(|e| ProtoError::new(ErrorCode::InstallFailed, e))?;
     let mut boot_mounted = false;
     let mut data_mounted = false;
+    let mut root_key_loaded = false;
+    let mut data_key_loaded = false;
+    let mut recovery_key_once: Option<Zeroizing<String>> = None;
     let stage3_res = (|| -> Result<(), String> {
+        if let Some(rv) = fde_ctx.as_ref().and_then(|c| c.root_vol.as_ref()) {
+            ops.load_tessera_key(&rv.key_id, &rv.uuid, &*rv.vk)?;
+            root_key_loaded = true;
+        }
         ops.mount_tessera(&resolved.root_dev, &stage_dir)?;
         if let Some(boot_dev) = &resolved.ufs_boot_dev {
             let boot_mp = stage_dir.join("boot");
@@ -1049,6 +1534,10 @@ where
             boot_mounted = true;
         }
         if let Some(data_dev) = &resolved.data_dev {
+            if let Some(dv) = fde_ctx.as_ref().and_then(|c| c.data_vol.as_ref()) {
+                ops.load_tessera_key(&dv.key_id, &dv.uuid, &*dv.vk)?;
+                data_key_loaded = true;
+            }
             let var_mp = stage_dir.join("var");
             ops.mount_tessera(data_dev, &var_mp)?;
             data_mounted = true;
@@ -1072,7 +1561,7 @@ where
         };
         ops.write_file_atomic(&stage_dir.join("etc/fstab"), fstab.as_bytes(), 0o644)?;
 
-        if plan.enable_ab_roots && resolved.ufs_boot_dev.is_some() {
+        if resolved.ufs_boot_dev.is_some() {
             let boot_link = stage_dir.join("boot/boot");
             let boot_link_s = boot_link.to_str().ok_or("non-UTF8 /boot symlink")?;
             ops.run_cmd("/bin/ln", &["-sfn", ".", boot_link_s])?;
@@ -1081,7 +1570,8 @@ where
             if ops.path_exists(&etc_root_toml) {
                 ops.copy_file_atomic(&etc_root_toml, &stage_dir.join("boot/root.toml"), 0o644)?;
             }
-
+        }
+        if plan.enable_ab_roots && resolved.ufs_boot_dev.is_some() {
             let ab_conf = format!(
                 "kernel=\"kernel.A\"\nvfs.root.mountfrom=\"tessera:/dev/gpt/{}\"\nvfs.root.mountfrom.options=\"rw\"\n",
                 validation.root_gpt_label
@@ -1091,6 +1581,10 @@ where
                 ab_conf.as_bytes(),
                 0o644,
             )?;
+        }
+        if let Some(ctx) = &fde_ctx {
+            let boot_mp = stage_dir.join("boot");
+            recovery_key_once = Some(build_and_stage_fde_headers(ctx, ops, &boot_mp)?);
         }
 
         // Write /etc/rc.conf (dumpdev="NO", atrium_zram_enable="YES", no conditord!)
@@ -1184,10 +1678,31 @@ where
         }
         ops.unmount(&stage_dir)?;
         let _ = ops.remove_dir_all(&stage_dir);
+        if data_key_loaded {
+            if let Some(dv) = fde_ctx.as_ref().and_then(|c| c.data_vol.as_ref()) {
+                ops.drop_tessera_key(&dv.key_id)?;
+            }
+            data_key_loaded = false;
+        }
+        if root_key_loaded {
+            if let Some(rv) = fde_ctx.as_ref().and_then(|c| c.root_vol.as_ref()) {
+                ops.drop_tessera_key(&rv.key_id)?;
+            }
+            root_key_loaded = false;
+        }
+        let _ = (data_key_loaded, root_key_loaded);
         // Offline fsck MUST succeed before Stage 5 (ESP) or Stage 6 (NVRAM) is touched!
-        ops.run_cmd(fsck_bin, &[&resolved.root_dev])?;
+        if let Some(rv) = fde_ctx.as_ref().and_then(|c| c.root_vol.as_ref()) {
+            ops.run_cmd_with_key_fd(fsck_bin, &[&resolved.root_dev], &*rv.vk)?;
+        } else {
+            ops.run_cmd(fsck_bin, &[&resolved.root_dev])?;
+        }
         if let Some(data_dev) = &resolved.data_dev {
-            ops.run_cmd(fsck_bin, &[data_dev])?;
+            if let Some(dv) = fde_ctx.as_ref().and_then(|c| c.data_vol.as_ref()) {
+                ops.run_cmd_with_key_fd(fsck_bin, &[data_dev], &*dv.vk)?;
+            } else {
+                ops.run_cmd(fsck_bin, &[data_dev])?;
+            }
         }
         Ok(())
     })();
@@ -1251,6 +1766,7 @@ where
             "First boot will complete TPM/Arca enrollment and user OOBE".into(),
         ],
         error: None,
+        recovery_key: recovery_key_once.map(|z| (*z).clone()),
     });
 
     Ok(())
@@ -1262,6 +1778,7 @@ fn stage2_partition_and_format(
     dev: &str,
     target_table_kind: PartitionTableKind,
     ops: &dyn SystemOps,
+    mut fde_ctx: Option<&mut FdeInstallContext>,
 ) -> Result<ResolvedDevices, String> {
     let sector = u64::from(plan.target_disk.logical_sector_size.max(512));
     let mkfs_bin = resolve_tool_path(ops, MKFS_TESSERA_CANDIDATES);
@@ -1392,9 +1909,32 @@ fn stage2_partition_and_format(
                     let root_b_dev = format!("/dev/{dev}p4");
                     let data_dev = format!("/dev/{dev}p5");
                     ops.run_cmd("/sbin/newfs_msdos", &["-F", "32", "-c", "1", &esp_dev])?;
-                    ops.run_cmd("/sbin/newfs", &["-U", &boot_dev])?;
-                    ops.run_cmd(mkfs_bin, &[&root_dev])?;
-                    ops.run_cmd(mkfs_bin, &[&data_dev])?;
+                    format_plain_ufs_boot(ops, &boot_dev)?;
+                    format_tessera_vol(
+                        ops,
+                        mkfs_bin,
+                        &root_dev,
+                        &validation.root_gpt_label,
+                        FDE_ROLE_ROOT_A,
+                        fde_ctx.as_deref_mut(),
+                    )?;
+                    let data_label = validation
+                        .data_gpt_label
+                        .as_deref()
+                        .unwrap_or("atrium-data");
+                    let data_fde = if fde_ctx.as_ref().is_some_and(|c| c.enable_data_fde) {
+                        fde_ctx.as_deref_mut()
+                    } else {
+                        None
+                    };
+                    format_tessera_vol(
+                        ops,
+                        mkfs_bin,
+                        &data_dev,
+                        data_label,
+                        FDE_ROLE_DATA,
+                        data_fde,
+                    )?;
 
                     Ok(ResolvedDevices {
                         esp_dev: Some(esp_dev),
@@ -1418,6 +1958,27 @@ fn stage2_partition_and_format(
                     ops.run_cmd(
                         "/sbin/gpart",
                         &["add", "-t", "efi", "-a", "1m", "-s", "512M", "-l", esp_label, dev],
+                    )?;
+
+                    let boot_label = validation
+                        .boot_gpt_label
+                        .as_deref()
+                        .unwrap_or("atrium-boot");
+                    validate_gpt_label(boot_label)?;
+                    ops.run_cmd(
+                        "/sbin/gpart",
+                        &[
+                            "add",
+                            "-t",
+                            "freebsd-ufs",
+                            "-a",
+                            "1m",
+                            "-s",
+                            "512M",
+                            "-l",
+                            boot_label,
+                            dev,
+                        ],
                     )?;
 
                     let root_part = validation
@@ -1445,14 +2006,23 @@ fn stage2_partition_and_format(
                     let zram_backing_dev = add_gpt_zram_backing_if_planned(validation, dev, ops)?;
 
                     let esp_dev = format!("/dev/{dev}p1");
-                    let root_dev = format!("/dev/{dev}p2");
+                    let boot_dev = format!("/dev/{dev}p2");
+                    let root_dev = format!("/dev/{dev}p3");
                     ops.run_cmd("/sbin/newfs_msdos", &["-F", "32", "-c", "1", &esp_dev])?;
-                    ops.run_cmd(mkfs_bin, &[&root_dev])?;
+                    format_plain_ufs_boot(ops, &boot_dev)?;
+                    format_tessera_vol(
+                        ops,
+                        mkfs_bin,
+                        &root_dev,
+                        &validation.root_gpt_label,
+                        FDE_ROLE_ROOT,
+                        fde_ctx.as_deref_mut(),
+                    )?;
 
                     Ok(ResolvedDevices {
                         esp_dev: Some(esp_dev),
                         esp_is_fresh: true,
-                        ufs_boot_dev: None,
+                        ufs_boot_dev: Some(boot_dev),
                         root_dev,
                         root_b_dev: None,
                         data_dev: None,
@@ -1511,8 +2081,15 @@ fn stage2_partition_and_format(
 
                     let boot_dev = format!("/dev/{dev}p2");
                     let root_dev = format!("/dev/{dev}p3");
-                    ops.run_cmd("/sbin/newfs", &["-U", &boot_dev])?;
-                    ops.run_cmd(mkfs_bin, &[&root_dev])?;
+                    format_plain_ufs_boot(ops, &boot_dev)?;
+                    format_tessera_vol(
+                        ops,
+                        mkfs_bin,
+                        &root_dev,
+                        &validation.root_gpt_label,
+                        FDE_ROLE_ROOT,
+                        fde_ctx.as_deref_mut(),
+                    )?;
 
                     Ok(ResolvedDevices {
                         esp_dev: None,
@@ -1580,8 +2157,15 @@ fn stage2_partition_and_format(
 
                     let boot_dev = format!("/dev/{slice}a");
                     let root_dev = format!("/dev/{slice}d");
-                    ops.run_cmd("/sbin/newfs", &["-U", &boot_dev])?;
-                    ops.run_cmd(mkfs_bin, &[&root_dev])?;
+                    format_plain_ufs_boot(ops, &boot_dev)?;
+                    format_tessera_vol(
+                        ops,
+                        mkfs_bin,
+                        &root_dev,
+                        &root_dev,
+                        FDE_ROLE_ROOT,
+                        fde_ctx.as_deref_mut(),
+                    )?;
 
                     Ok(ResolvedDevices {
                         esp_dev: None,
@@ -1773,7 +2357,7 @@ fn stage2_partition_and_format(
                             ],
                         )?;
                         let d = format!("/dev/gpt/{lbl}");
-                        ops.run_cmd("/sbin/newfs", &["-U", &d])?;
+                        format_plain_ufs_boot(ops, &d)?;
                         ufs_boot_dev = Some(d);
                     }
                     PlannedPartitionRole::TesseraRoot => {
@@ -1798,7 +2382,14 @@ fn stage2_partition_and_format(
                             ],
                         )?;
                         let d = format!("/dev/gpt/{lbl}");
-                        ops.run_cmd(mkfs_bin, &[&d])?;
+                        format_tessera_vol(
+                            ops,
+                            mkfs_bin,
+                            &d,
+                            lbl,
+                            if plan.enable_ab_roots { FDE_ROLE_ROOT_A } else { FDE_ROLE_ROOT },
+                            fde_ctx.as_deref_mut(),
+                        )?;
                         root_dev = Some(d);
                     }
                     PlannedPartitionRole::TesseraRootB => {
@@ -1840,7 +2431,12 @@ fn stage2_partition_and_format(
                             ],
                         )?;
                         let d = format!("/dev/gpt/{lbl}");
-                        ops.run_cmd(mkfs_bin, &[&d])?;
+                        let data_fde = if fde_ctx.as_ref().is_some_and(|c| c.enable_data_fde) {
+                            fde_ctx.as_deref_mut()
+                        } else {
+                            None
+                        };
+                        format_tessera_vol(ops, mkfs_bin, &d, lbl, FDE_ROLE_DATA, data_fde)?;
                         data_dev = Some(d);
                     }
                     PlannedPartitionRole::ZramBackingGeli => {
@@ -2115,6 +2711,7 @@ mod tests {
             zram_geli_backing_bytes: None,
             payload_source: Some("/atrium/install-payload".into()),
             enable_ab_roots: false,
+            fde: None,
         }
     }
 
@@ -2606,5 +3203,98 @@ mod tests {
         assert!(rc.contains(
             "devfs_rulesets=\"/etc/defaults/devfs.rules /etc/devfs.rules /usr/local/etc/atrium/devfs.rules\"\n"
         ));
+    }
+
+    #[test]
+    fn fde_hardened_ufs_boot_and_sealed_install_checks_no_su_no_secret_leak() {
+        let mut hw = MockHardwareProbe::default_uefi().report;
+        hw.tpm.tier = TpmTier::N;
+        let disk_probe = MockDiskProbe::default_dual_disk();
+        let disks = disk_probe.list_disks(1).unwrap();
+        let target = disks.disks.iter().find(|d| d.identity.dev_node == "nda0").unwrap();
+        let mut plan = make_plan(
+            &target.identity,
+            PartitionStrategy::GuidedErase {
+                boot_layout: BootLayout::UefiGpt,
+            },
+        );
+        plan.enable_ab_roots = true;
+        plan.fde = Some(conditor_proto::FdePlan {
+            mode: FdeMode::Passphrase,
+            enc_suite: FDE_SUITE_XAES_256_GCM,
+            passphrase: Some("super-secret-passphrase-99".into()),
+            pin: None,
+            require_root_fde: true,
+            enable_data_fde: true,
+        });
+        let validation = validate_plan_invariants(&plan, target, &hw.firmware);
+        assert!(validation.valid, "errors: {:?}", validation.errors);
+
+        let ops = MockSystemOps::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let tracker = Arc::new(Mutex::new(None));
+        let mut events = Vec::new();
+        execute_install_pipeline(
+            &plan,
+            &validation,
+            &hw,
+            &disk_probe,
+            &ops,
+            &cancel,
+            &tracker,
+            |ev| events.push(ev),
+        )
+        .unwrap();
+
+        let rec = ops.recorded_ops();
+        // Plain UFS /boot: NO -U Soft Updates and NO -j!
+        let newfs_cmds: Vec<_> = rec
+            .iter()
+            .filter_map(|op| match op {
+                RecordedOp::Cmd(p, a) if p == "/sbin/newfs" => Some(a),
+                _ => None,
+            })
+            .collect();
+        assert!(!newfs_cmds.is_empty());
+        for args in newfs_cmds {
+            assert!(!args.iter().any(|a| a == "-U" || a == "-j"), "newfs args: {args:?}");
+        }
+        assert!(rec.iter().any(|op| matches!(op, RecordedOp::Cmd(p, a) if p == "/sbin/tunefs" && a.len() >= 2 && a[0] == "-n" && a[1] == "disable")));
+
+        // No passphrase leak in any recorded command or config file
+        for op in &rec {
+            if let RecordedOp::Cmd(p, a) = op {
+                assert!(!p.contains("super-secret") && !a.iter().any(|x| x.contains("super-secret")));
+            }
+        }
+
+        // /etc/fstab mounts /boot ro,noatime pass 2; rc.conf disables entropy/bg_fsck & sets fsck_y
+        let fstab = ops.written_file("etc/fstab").unwrap();
+        assert!(fstab.contains("\t/boot\tufs\tro,noatime\t0\t2\n"), "fstab:\n{fstab}");
+        let rc = ops.written_file("etc/rc.conf").unwrap();
+        assert!(rc.contains("entropy_boot_file=\"NO\"\n"));
+        assert!(rc.contains("background_fsck=\"NO\"\n"));
+        assert!(rc.contains("fsck_y_enable=\"YES\"\n"));
+
+        // mkfs-tessera --sealed + --key-groups + --key-fd & tessera-fsck --key-fd used
+        assert!(rec.iter().any(|op| matches!(op, RecordedOp::Cmd(p, a) if p.contains("mkfs-tessera") && a.contains(&"--sealed".to_string()) && a.contains(&"--key-groups".to_string()) && a.contains(&"--key-fd".to_string()))));
+        assert!(rec.iter().any(|op| matches!(op, RecordedOp::Cmd(p, a) if p.contains("tessera-fsck") && a.contains(&"--key-fd".to_string()))));
+        assert!(rec.iter().any(|op| matches!(op, RecordedOp::KeyLoad(_, _))));
+        assert!(rec.iter().any(|op| matches!(op, RecordedOp::KeyDrop(_))));
+
+        // Valid fde.hdr / fde.hdr.bak / fde.hwm / fde.hwm.bak written
+        let files = ops.files.lock().unwrap();
+        let hdr_raw = files.iter().find(|(p, _)| p.ends_with("boot/fde.hdr")).unwrap().1.clone();
+        assert_eq!(hdr_raw.len(), atrium_tpm::fde::FDE_HDR_SIZE);
+        let hdr_bak = files.iter().find(|(p, _)| p.ends_with("boot/fde.hdr.bak")).unwrap().1.clone();
+        assert_eq!(hdr_raw, hdr_bak);
+        let hwm_raw = files.iter().find(|(p, _)| p.ends_with("boot/fde.hwm")).unwrap().1.clone();
+        assert_eq!(hwm_raw.len(), atrium_tpm::fde::FDE_HWM_SIZE);
+        let parsed = atrium_tpm::fde::FdeHeader::decode(&hdr_raw).unwrap();
+        assert_eq!(parsed.vols.len(), 2);
+
+        // Final completion event returns valid 6x5 Crockford recovery key
+        let code = events.last().unwrap().recovery_key.as_ref().unwrap();
+        atrium_tpm::fde::decode_recovery_key(code).unwrap();
     }
 }

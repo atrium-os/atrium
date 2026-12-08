@@ -418,12 +418,14 @@ impl WizardView {
             WizardStep::Complete => {
                 let cta_w = 136.0;
                 let st_reb = self.state.clone();
+                let confirmed = self.state.recovery_key_confirmed();
                 Button::primary("Restart Now")
                     .lead(phosphor::POWER)
                     .icon_size(14.0)
                     .at(rx - cta_w, btn_y)
                     .width(cta_w)
                     .height(btn_h)
+                    .enabled(confirmed)
                     .on_click(move || st_reb.request_reboot(true))
                     .render(ctx);
                 right_limit = rx - cta_w - space::SM;

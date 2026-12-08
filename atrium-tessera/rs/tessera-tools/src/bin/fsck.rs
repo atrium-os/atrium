@@ -40,7 +40,9 @@
 //! Exit: 0 = clean, 1 = problems found, 2 = usage / I/O error.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
 use std::os::unix::fs::FileExt;
+use std::os::unix::io::FromRawFd;
 use std::process::ExitCode;
 
 use tessera_sys::*;
@@ -834,6 +836,37 @@ fn run(path: &str, verbose: bool, repair: bool, repair_budget: u32)
     // that do not exist. Skip it; the root is being cleared anyway.
     let quota_root_stale = fsck.stale_clear.contains(&"quota_tree_root");
 
+    // Pre-scan quota tree to identify encrypted key-group domains so Passes A–C
+    // skip locked key-group packs and manifests cleanly when only VK is held.
+    let mut encrypted_domains: HashSet<u64> = HashSet::new();
+    let mut skipped_key_group_packs: u64 = 0;
+    let mut inode_qdom: HashMap<u32, u64> = HashMap::new();
+    if quota_root != 0 && !quota_root_stale {
+        unsafe {
+            let qt = open_tree(&io, seal.as_ref(), quota_root, TESSERA_BTREE_KIND_QUOTA, 8, 128);
+            if !qt.is_null() {
+                let qc = tessera_btree_seek_first(qt);
+                while !qc.is_null() {
+                    let mut qk = [0u8; 8];
+                    let mut qv = [0u8; 128];
+                    if tessera_btree_cursor_get(qc, qk.as_mut_ptr(), qv.as_mut_ptr()) != 0 {
+                        break;
+                    }
+                    if qk[0] != TESSERA_QUOTA_GROUP_PREFIX {
+                        let domain_id = rd_u64(&qv, 0);
+                        let key_group = rd_u64(&qv, 96);
+                        if key_group != 0 {
+                            encrypted_domains.insert(domain_id);
+                        }
+                    }
+                    if tessera_btree_cursor_next(qc) != 0 { break; }
+                }
+                if !qc.is_null() { tessera_btree_cursor_free(qc); }
+                tessera_btree_close(qt);
+            }
+        }
+    }
+
 
     // ── bounds sanity ────────────────────────────────────────────
     for (name, s) in [("inode_root", inode_root), ("pack_registry_root", pack_root),
@@ -930,23 +963,42 @@ fn run(path: &str, verbose: bool, repair: bool, repair_budget: u32)
 
                 // Sealed: the front opens in place under the registry's tag,
                 // leaving a plain pack whose blobs are still sealed units.
-                if seal.is_some() {
+                // Key-group packs (TESSERA_REGISTRY_FLAG_KEY_GROUP) are sealed
+                // under the group's GK rather than VK: validate their prelude
+                // and skip without failing when only VK is loaded.
+                let is_key_group_pack = (flags & TESSERA_REGISTRY_FLAG_KEY_GROUP) != 0;
+                if is_key_group_pack {
+                    if let Some(ref buf) = body {
+                        let mut grp = 0u64;
+                        let mut flen = 0u32;
+                        if tessera_pack_sealed_prelude(buf.as_ptr(), buf.len(), &mut grp, &mut flen) != 0
+                            || grp == 0 {
+                            fsck.problem(format!("pack {pid}: KEY_GROUP pack has invalid sealed prelude"));
+                        } else {
+                            skipped_key_group_packs += 1;
+                        }
+                    }
+                } else if seal.is_some() {
                     let mut tg = [0u8; 16];
                     tg.copy_from_slice(&val[64..80]);
                     sealed_entries.push((key, start, tg));
                 }
-                let body = match (body, seal.as_ref()) {
-                    (Some(mut buf), Some(s)) => {
-                        if tessera_volume_open_pack_front(s.k, val[64..80].as_ptr(),
-                            buf.as_mut_ptr(), buf.len()) != 0 {
-                            bad_fronts.push(sealed_entries.len() - 1);
-                            fsck.problem(format!("pack {pid}: sealed front does not \
-                                open under its registry tag (tampered, stale or \
-                                another pack's)"));
-                            None
-                        } else { Some(buf) }
+                let body = if is_key_group_pack {
+                    None
+                } else {
+                    match (body, seal.as_ref()) {
+                        (Some(mut buf), Some(s)) => {
+                            if tessera_volume_open_pack_front(s.k, val[64..80].as_ptr(),
+                                buf.as_mut_ptr(), buf.len()) != 0 {
+                                bad_fronts.push(sealed_entries.len() - 1);
+                                fsck.problem(format!("pack {pid}: sealed front does not \
+                                    open under its registry tag (tampered, stale or \
+                                    another pack's)"));
+                                None
+                            } else { Some(buf) }
+                        }
+                        (b, _) => b,
                     }
-                    (b, _) => b,
                 };
                 // open + enumerate blobs (content hash + manifest capture)
                 if let Some(buf) = body {
@@ -1044,6 +1096,11 @@ fn run(path: &str, verbose: bool, repair: bool, repair_budget: u32)
             if !c.is_null() { tessera_btree_cursor_free(c); }
             tessera_btree_close(t);
         }
+    }
+    if skipped_key_group_packs > 0 {
+        fsck.notes.push(format!(
+            "key-groups: skipped {skipped_key_group_packs} locked KEY_GROUP pack(s) across {} encrypted domain(s) (GK not held)",
+            encrypted_domains.len()));
     }
     if let (Some(s), false) = (seal.as_ref(), bad_fronts.is_empty()) {
         for line in sealed_front_probe(&f, s, &sealed_entries, &bad_fronts,
@@ -1211,24 +1268,28 @@ fn run(path: &str, verbose: bool, repair: bool, repair_budget: u32)
                         ));
                     }
                 }
-                // An inode whose own manifest blob is gone can't be walked or
-                // read at all (the kmod fails lookups into it with EIO). Record
-                // it as repairable rather than merely reporting it dangling.
-                if !is_null(&manifest) && !fsck.all_blobs.contains(&manifest) {
-                    fsck.dangling_manifests.push((ino, mode));
+                let qdom = rd_u64(&val, 136);
+                let in_locked_group = encrypted_domains.contains(&qdom);
+                inode_qdom.insert(ino, qdom);
+                if !in_locked_group {
+                    // An inode whose own manifest blob is gone can't be walked or
+                    // read at all (the kmod fails lookups into it with EIO). Record
+                    // it as repairable rather than merely reporting it dangling.
+                    if !is_null(&manifest) && !fsck.all_blobs.contains(&manifest) {
+                        fsck.dangling_manifests.push((ino, mode));
+                    }
+                    fsck.current_dir_inode =
+                        if mode & S_IFMT == S_IFDIR { Some(ino) } else { None };
+                    fsck.reach(&manifest, true, &label, 0);
+                    fsck.current_dir_inode = None;
+                    fsck.reach(&xattr, false, &format!("{label} xattr"), 0);
                 }
-                fsck.current_dir_inode =
-                    if mode & S_IFMT == S_IFDIR { Some(ino) } else { None };
-                fsck.reach(&manifest, true, &label, 0);
-                fsck.current_dir_inode = None;
-                fsck.reach(&xattr, false, &format!("{label} xattr"), 0);
                 fsck.inode_map.insert(ino, (mode, nlink, manifest));
                 fsck.inode_raw.insert(ino, (key, val.to_vec()));
                 // quota is charged on logical file bytes; accumulate per domain.
                 // Key 0 collects UNTAGGED files: the kmod charges those to the
                 // mount's default domain (tessera_quota_for_inode), which Pass E
                 // resolves to domain 1 below.
-                let qdom = rd_u64(&val, 136);
                 if mode & S_IFMT == S_IFREG {
                     *fsck.quota_used.entry(qdom).or_insert(0) += size;
                 }
@@ -1397,6 +1458,9 @@ fn run(path: &str, verbose: bool, repair: bool, repair_budget: u32)
         while let Some(ino) = stack.pop() {
             let (mode, _nlink, manifest) = match fsck.inode_map.get(&ino) { Some(x) => *x, None => continue };
             if mode & S_IFMT != S_IFDIR { continue; }
+            if inode_qdom.get(&ino).is_some_and(|d| encrypted_domains.contains(d)) {
+                continue;
+            }
             let mut ents = Vec::new();
             fsck.collect_dirents(&manifest, &mut ents, 0);
             for (child, name) in ents {
@@ -1418,7 +1482,9 @@ fn run(path: &str, verbose: bool, repair: bool, repair_budget: u32)
         for d in dangling { fsck.problem(d); }
         fsck.dangling_dirents = dangling_struct;
         let mut orphans: Vec<u32> = fsck.inode_map.keys().copied()
-            .filter(|k| !reachable.contains(k)).collect();
+            .filter(|k| !reachable.contains(k)
+                && !inode_qdom.get(k).is_some_and(|d| encrypted_domains.contains(d)))
+            .collect();
         orphans.sort_unstable();
         let mut pending_unlinked = 0usize;
         for o in &orphans {
@@ -1518,7 +1584,9 @@ fn run(path: &str, verbose: bool, repair: bool, repair_budget: u32)
             let expected = if is_dir { 2 } else { *links.get(&ino).unwrap_or(&0) };
             // root has no parent dirent but is still nlink 2; only check
             // reachable inodes (orphans already reported separately).
-            if reachable.contains(&ino) && nlink != expected {
+            if reachable.contains(&ino)
+                && !inode_qdom.get(&ino).is_some_and(|d| encrypted_domains.contains(d))
+                && nlink != expected {
                 nlink_problems.push(format!(
                     "inode {ino}: nlink {nlink} but {expected} {} reference(s)",
                     if is_dir { "expected (dir)" } else { "dirent" }));
@@ -1730,6 +1798,10 @@ fn run(path: &str, verbose: bool, repair: bool, repair_budget: u32)
                     let mut val = [0u8; 128];
                     if tessera_btree_cursor_get(cur, k.as_mut_ptr(), val.as_mut_ptr()) != 0 {
                         break;
+                    }
+                    if k[0] == TESSERA_QUOTA_GROUP_PREFIX {
+                        if tessera_btree_cursor_next(cur) != 0 { break; }
+                        continue;
                     }
                     let domain_id = rd_u64(&val, 0);
                     let used = rd_u64(&val, 24);
@@ -2644,6 +2716,7 @@ fn main() -> ExitCode {
     let mut verbose = false;
     let mut repair = false;
     let mut key_next = false;
+    let mut key_fd_next = false;
     for a in &args[1..] {
         match a.as_str() {
             "-v" | "--verbose" => verbose = true,
@@ -2652,12 +2725,17 @@ fn main() -> ExitCode {
             "-y" | "--repair" => repair = true,
             "-n" | "--dry-run" => repair = false,
             "--key-file" => key_next = true,
+            "--key-fd" => key_fd_next = true,
             s if key_next => {
                 key_next = false;
                 match std::fs::read(s) {
-                    Ok(b) if b.len() == 32 => {
+                    Ok(mut b) if b.len() == 32 => {
                         let mut k = [0u8; 32];
                         k.copy_from_slice(&b);
+                        for byte in b.iter_mut() {
+                            unsafe { std::ptr::write_volatile(byte, 0); }
+                        }
+                        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
                         let _ = VOLUME_KEY.set(k);
                     }
                     Ok(_) => { eprintln!("tessera-fsck: {s}: must be exactly 32 bytes");
@@ -2666,16 +2744,52 @@ fn main() -> ExitCode {
                                 return ExitCode::from(2); }
                 }
             }
+            s if key_fd_next => {
+                key_fd_next = false;
+                let fd: i32 = match s.parse() {
+                    Ok(v) if v >= 0 => v,
+                    _ => {
+                        eprintln!("tessera-fsck: --key-fd requires a non-negative integer fd");
+                        return ExitCode::from(2);
+                    }
+                };
+                // SAFETY: caller explicitly passed an open file descriptor via --key-fd.
+                let mut kf = unsafe { std::fs::File::from_raw_fd(fd) };
+                let mut buf = Vec::with_capacity(33);
+                if let Err(e) = kf.by_ref().take(33).read_to_end(&mut buf) {
+                    eprintln!("tessera-fsck: reading --key-fd {fd}: {e}");
+                    return ExitCode::from(2);
+                }
+                if buf.len() != 32 {
+                    for byte in buf.iter_mut() {
+                        unsafe { std::ptr::write_volatile(byte, 0); }
+                    }
+                    eprintln!("tessera-fsck: --key-fd {fd}: must provide exactly 32 bytes (got {})", buf.len());
+                    return ExitCode::from(2);
+                }
+                let mut k = [0u8; 32];
+                k.copy_from_slice(&buf);
+                for byte in buf.iter_mut() {
+                    unsafe { std::ptr::write_volatile(byte, 0); }
+                }
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+                let _ = VOLUME_KEY.set(k);
+            }
             s if !s.starts_with('-') => path = Some(s.to_string()),
             _ => {}
         }
     }
+    if key_next || key_fd_next {
+        eprintln!("tessera-fsck: missing argument for --key-file / --key-fd");
+        return ExitCode::from(2);
+    }
     let path = match path {
         Some(p) => p,
         None => {
-            eprintln!("usage: tessera-fsck [-v] [-y|--repair | -n] [--key-file K] PATH");
+            eprintln!("usage: tessera-fsck [-v] [-y|--repair | -n] [--key-file K | --key-fd FD] PATH");
             eprintln!("  --key-file K: check a sealed volume with its 32-byte key \
                        (developer builds; no repair)");
+            eprintln!("  --key-fd FD:  read 32-byte key from open file descriptor");
             eprintln!("  default: read-only check (exit 1 if problems found)");
             eprintln!("  -y, --repair: apply repairs in place, then re-verify");
             return ExitCode::from(2);

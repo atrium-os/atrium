@@ -466,9 +466,12 @@ seed_root_dirent(const tessera_block_io_t *shim,
 
 static int
 format_impl(const tessera_block_io_t *io, const tessera_format_opts_t *opts,
-            const tessera_seal_keys_t *seal, const uint8_t *recovery_slot)
+            const tessera_seal_keys_t *seal, const uint8_t *recovery_slot,
+            uint32_t extra_incompat)
 {
 	if (io == NULL || opts == NULL) return TESSERA_EINVAL;
+	if ((extra_incompat & ~(uint32_t)TESSERA_INCOMPAT_KEY_GROUPS) != 0)
+		return TESSERA_EINVAL;
 	/* A recovery slot (tessera-encryption.md §7.4) is arcad's wrapped
 	 * key: type 3, Argon2id. Only a sealed volume carries one. */
 	if (recovery_slot != NULL && (seal == NULL ||
@@ -645,8 +648,8 @@ format_impl(const tessera_block_io_t *io, const tessera_format_opts_t *opts,
 	sbp->version_major          = 1;
 	sbp->version_minor          = 0;
 	sbp->feature_flags          = TESSERA_FEATURE_UNLINKED_FLAG;
-	sbp->incompat_flags         = (opts->hash_alg != TESSERA_HASH_ALG_SHA256)
-	    ? TESSERA_INCOMPAT_HASH_ALG : 0;
+	sbp->incompat_flags         = ((opts->hash_alg != TESSERA_HASH_ALG_SHA256)
+	    ? TESSERA_INCOMPAT_HASH_ALG : 0) | extra_incompat;
 	sbp->hash_alg               = opts->hash_alg;
 	sbp->generation             = 1;
 	memcpy(sbp->volume_uuid, opts->volume_uuid, 16);
@@ -704,7 +707,7 @@ int
 tessera_volume_format(const tessera_block_io_t *io,
                       const tessera_format_opts_t *opts)
 {
-	return format_impl(io, opts, NULL, NULL);
+	return format_impl(io, opts, NULL, NULL, 0);
 }
 
 int
@@ -713,7 +716,17 @@ tessera_volume_format_sealed(const tessera_block_io_t *io,
                              const struct tessera_seal_keys *seal)
 {
 	if (seal == NULL || !VOLUME_SEALING) return TESSERA_EINVAL;
-	return format_impl(io, opts, seal, NULL);
+	return format_impl(io, opts, seal, NULL, 0);
+}
+
+int
+tessera_volume_format_sealed_opts(const tessera_block_io_t *io,
+                                  const tessera_format_opts_t *opts,
+                                  const struct tessera_seal_keys *seal,
+                                  uint32_t extra_incompat_flags)
+{
+	if (seal == NULL || !VOLUME_SEALING) return TESSERA_EINVAL;
+	return format_impl(io, opts, seal, NULL, extra_incompat_flags);
 }
 
 int
@@ -724,7 +737,7 @@ tessera_volume_format_sealed_recovery(const tessera_block_io_t *io,
 {
 	if (seal == NULL || recovery_slot == NULL || !VOLUME_SEALING)
 		return TESSERA_EINVAL;
-	return format_impl(io, opts, seal, recovery_slot);
+	return format_impl(io, opts, seal, recovery_slot, 0);
 }
 
 /* ── offline commit (fsck-repair) ─────────────────────────────────── */
@@ -936,7 +949,8 @@ tessera_volume_open_sealed(const tessera_block_io_t *io,
 	        : &sb[1]) : (ok[0] ? &sb[0] : &sb[1]);
 
 	int rc = TESSERA_OK;
-	const uint32_t known = TESSERA_INCOMPAT_HASH_ALG | TESSERA_INCOMPAT_SEALED;
+	const uint32_t known = TESSERA_INCOMPAT_HASH_ALG |
+	    TESSERA_INCOMPAT_SEALED | TESSERA_INCOMPAT_KEY_GROUPS;
 	if (active->version_major != 1 ||
 	    active->sector_size != TESSERA_SECTOR_SIZE)
 		rc = TESSERA_EBADVERSION;
@@ -1033,6 +1047,27 @@ out:
 	if (buf != NULL) tessera_free(buf);
 	if (sb != NULL) tessera_free(sb);
 	if (err != NULL) *err = k != NULL ? TESSERA_OK : r;
+	return k;
+}
+
+struct tessera_seal_keys *
+tessera_seal_keys_make(uint32_t suite, const uint8_t vk[32],
+                       const uint8_t uuid[16], const uint8_t key_id[16],
+                       int *err)
+{
+	tessera_seal_keys_t *k = tessera_zalloc(sizeof(*k));
+	int r = k != NULL ? TESSERA_OK : TESSERA_ENOMEM;
+	if (k != NULL) {
+		r = tessera_seal_keys_init(k, suite, vk, uuid);
+		if (r != TESSERA_OK) {
+			tessera_seal_keys_clear(k);
+			tessera_free(k);
+			k = NULL;
+		} else if (key_id != NULL) {
+			memcpy(k->key_id, key_id, 16);
+		}
+	}
+	if (err != NULL) *err = r;
 	return k;
 }
 

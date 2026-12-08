@@ -8,10 +8,11 @@
 
 use atrium_chrome::{
     format_bytes_binary, HardwareCheckRow, HardwareStatus, PartitionBar, PartitionResizeConfig,
+    RecoveryConfirmMode, RecoveryKeyCard,
 };
 use conditor_proto::{
-    validate_hostname, validate_persona_name, validate_username, BootFbSource, FirmwareKind,
-    HidKind, InstallStage, MatchedGpuDriver, NicKind, TpmTier, MIN_ROOT_BYTES,
+    validate_hostname, validate_persona_name, validate_username, BootFbSource, FdeMode,
+    FirmwareKind, HidKind, InstallStage, MatchedGpuDriver, NicKind, TpmTier, MIN_ROOT_BYTES,
 };
 use pergola::geom::Rect;
 use pergola::node::Node;
@@ -1177,6 +1178,82 @@ pub fn render_step_disks(
         }
     }
 
+    // 4b. Optional Full Disk Encryption (Tessera FDE)
+    if state.selected_disk().is_some() {
+        let tpm_capable = state.tpm_fde_capable();
+        let fde_mode = state.active_fde_mode();
+        let needs_secret = matches!(fde_mode, FdeMode::Passphrase | FdeMode::TpmPin);
+        let fde_h = if needs_secret { 92.0 } else { 52.0 };
+        draw_card_frame(
+            ctx,
+            Rect::new(x, y, w, fde_h),
+            t.border_default(),
+            t.bg_canvas(),
+            radius::SM,
+        );
+        draw_text(
+            ctx,
+            x + space::SM,
+            y + 15.0,
+            210.0,
+            "Full Disk Encryption",
+            font::SANS,
+            type_size::SM,
+            Weight::Semibold,
+            t.text_primary(),
+        );
+        let st_fde = state.clone();
+        if tpm_capable {
+            Segmented::new(
+                state.fde_mode_idx.clone(),
+                ["Off", "TPM Auto", "TPM + PIN", "Passphrase"],
+            )
+            .compact()
+            .at(x + 216.0, y + 10.0)
+            .width((w - 228.0).max(260.0))
+            .on_change(move |_| st_fde.revalidate_plan())
+            .render(ctx);
+        } else {
+            Segmented::new(state.fde_mode_idx.clone(), ["Off", "Passphrase"])
+                .compact()
+                .at(x + w - 212.0, y + 10.0)
+                .width(200.0)
+                .on_change(move |_| st_fde.revalidate_plan())
+                .render(ctx);
+        }
+        if needs_secret {
+            let st_sec = state.clone();
+            let (label, ph, field) = if fde_mode == FdeMode::TpmPin {
+                ("TPM Boot PIN (4-64 chars):", "Enter Boot PIN", state.fde_pin.clone())
+            } else {
+                (
+                    "Disk passphrase (8-256 chars):",
+                    "Enter disk passphrase",
+                    state.fde_passphrase.clone(),
+                )
+            };
+            draw_text(
+                ctx,
+                x + space::SM,
+                y + 52.0,
+                210.0,
+                label,
+                font::SANS,
+                type_size::XS,
+                Weight::Regular,
+                t.text_secondary(),
+            );
+            TextField::new(field)
+                .placeholder(ph)
+                .at(x + 216.0, y + 46.0)
+                .width((w - 228.0).clamp(160.0, 320.0))
+                .key(0x3101)
+                .on_submit(move |_| st_sec.revalidate_plan())
+                .render(ctx);
+        }
+        y += fde_h + space::XS;
+    }
+
     // 5. Validation Warnings (BitLocker, 4Kn, Fast Startup) & Errors
     if let Some(pv) = state.validation.get_cloned() {
         for warn in pv.warnings.iter().take(3) {
@@ -2298,6 +2375,21 @@ pub fn render_step_complete(
         t.text_secondary(),
     );
     y += media_h + space::SM;
+
+    if let Some(code) = state.fde_recovery_key.get_cloned() {
+        let mut card = RecoveryKeyCard::new(
+            state.fde_recovery_card.clone(),
+            Rect::new(x, y, w, 176.0),
+            code,
+        )
+        .title("Tessera Full Disk Encryption Recovery Key")
+        .confirm_mode(RecoveryConfirmMode::Checkbox)
+        .confirm_label("I have saved this 6×5 recovery key offline");
+        let ch = card.height_px();
+        card.rect = Rect::new(x, y, w, ch);
+        card.render(ctx);
+        y += ch + space::SM;
+    }
 
     if let Some(notice) = state.reboot_notice.get_cloned() {
         draw_text(

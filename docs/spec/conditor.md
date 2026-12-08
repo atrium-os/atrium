@@ -297,7 +297,7 @@ Per [atrium-zram-v2.md](atrium-zram-v2.md) §4.5:
 
 Per [tessera-encryption.md](tessera-encryption.md) §§1, 11 and [tpm-boot.md](tpm-boot.md) §§3–4:
 
-- **Internal Tessera root** remains unsealed so `loader.efi` and `arcad` can boot from it (full-disk sealing / GELI is tracked separately under [tpm-boot.md](tpm-boot.md) P7 and surfaced in the UI only as an explicit future/opt-in distinction).
+- **Internal Tessera FDE (`/` and `/var`):** Full disk encryption for Tessera is specified in [tessera-fde.md](tessera-fde.md) ([tpm-boot.md](tpm-boot.md) P7). When enabled (default on TPM Tiers `T`/`M`; opt-in passphrase on Tier `N`), Conditor creates a hardened 512 MiB `UfsBoot` (`/boot`, plain `newfs` without Soft Updates, mounted `ro,noatime`, `entropy_boot_file="NO"`), formats `/` and `/var` sealed from sector zero, writes `/boot/fde.hdr` + `/boot/fde.hwm` (with `.bak`), and requires confirmation of a 6×5 Crockford base-32 FDE recovery key. Non-FDE installs keep `/` unsealed so legacy/non-FDE flows continue unchanged.
 - **All user data is encrypted at rest by default** in per-person, per-persona **Tessera key groups** (XAES-256-GCM default; XChaCha20-Poly1305 fallback without AES hardware) covering both home folders (`/home/<user>/{Documents,Downloads,...}`) and app overlays (`~/.atrium/...`), enforced by `atrium-volumes` + `arcad` + `/dev/tesserakeys`. While logged out, even `root` cannot read user files or filenames.
 
 ### 6.2 First-Boot OOBE Sequence (`atrium-oobe` + `ostiarius` + `arcad` + `portcullisd`)

@@ -473,6 +473,38 @@ pub struct UserAccountConfig {
     pub enable_scratch_workspace: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FdeMode {
+    None,
+    TpmUnattended,
+    TpmPin,
+    Passphrase,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+pub struct FdePlan {
+    #[zeroize(skip)]
+    pub mode: FdeMode,
+    pub enc_suite: u8,
+    pub passphrase: Option<String>,
+    pub pin: Option<String>,
+    pub require_root_fde: bool,
+    pub enable_data_fde: bool,
+}
+
+impl std::fmt::Debug for FdePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FdePlan")
+            .field("mode", &self.mode)
+            .field("enc_suite", &self.enc_suite)
+            .field("has_passphrase", &self.passphrase.is_some())
+            .field("has_pin", &self.pin.is_some())
+            .field("require_root_fde", &self.require_root_fde)
+            .field("enable_data_fde", &self.enable_data_fde)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallPlan {
     pub target_disk: DiskIdentity,
@@ -486,6 +518,9 @@ pub struct InstallPlan {
     /// Provision 5-partition A/B layout (`ESP`, `/boot`, `root-a`, `root-b`, `data` `/var`).
     #[serde(default = "default_true")]
     pub enable_ab_roots: bool,
+    /// Optional native Tessera Full Disk Encryption configuration (`docs/spec/tessera-fde.md`).
+    #[serde(default)]
+    pub fde: Option<FdePlan>,
 }
 
 fn default_true() -> bool {
@@ -578,6 +613,9 @@ pub struct InstallProgress {
     pub message: String,
     pub log_lines: Vec<String>,
     pub error: Option<String>,
+    /// Single-display 6x5 Crockford recovery code emitted only at completion when FDE is active.
+    #[serde(default)]
+    pub recovery_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

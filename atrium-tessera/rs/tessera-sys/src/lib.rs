@@ -180,6 +180,8 @@ pub const TESSERA_INODE_ROOT_DIR:      u32 = 2;
 pub const TESSERA_REGISTRY_FLAG_SEALED:       u32 = 1 << 0;
 pub const TESSERA_REGISTRY_FLAG_RETIRING:     u32 = 1 << 1;
 pub const TESSERA_REGISTRY_FLAG_MULTI_EXTENT: u32 = 1 << 2;
+pub const TESSERA_REGISTRY_FLAG_KEY_GROUP:    u32 = 1 << 3;
+pub const TESSERA_QUOTA_GROUP_PREFIX:         u8  = 0xFF;
 
 extern "C" {
     pub fn tessera_btree_create(io: *const tessera_block_io_t,
@@ -594,6 +596,11 @@ extern "C" {
 
     pub fn tessera_volume_seal_keys_for(io: *const tessera_block_io_t,
         vk: *const u8, err: *mut c_int) -> *mut tessera_seal_keys;
+    pub fn tessera_seal_keys_make(suite: u32, vk: *const u8, uuid: *const u8,
+        key_id: *const u8, err: *mut c_int) -> *mut tessera_seal_keys;
+    pub fn tessera_volume_format_sealed_opts(io: *const tessera_block_io_t,
+        opts: *const tessera_format_opts_t, seal: *const tessera_seal_keys,
+        extra_incompat_flags: u32) -> c_int;
     pub fn tessera_volume_seal_keys_free(k: *mut tessera_seal_keys);
     pub fn tessera_volume_open_sealed(io: *const tessera_block_io_t,
         seal: *const tessera_seal_keys, out: *mut *mut tessera_volume_t) -> c_int;
@@ -606,6 +613,8 @@ extern "C" {
         input: *const u8, len: usize, pt: *mut u8) -> c_int;
     pub fn tessera_volume_keyed_id(k: *const tessera_seal_keys, hash_alg: u32,
         data: *const u8, len: usize, out: *mut u8) -> c_int;
+    pub fn tessera_pack_sealed_prelude(sector0: *const u8, len: usize,
+        out_key_group: *mut u64, out_front_len: *mut u32) -> c_int;
     pub fn tessera_btree_open_sealed(io: *const tessera_block_io_t,
         seal: *const tessera_seal_keys, root_sector: u64, root_tag: *const u8,
         tree_kind: u8, key_size: u32, value_size: u32) -> *mut tessera_btree_t;

@@ -37,6 +37,34 @@ pub struct LoadInfo {
     pub older_read_only: bool,
 }
 
+/// Returned by `TKEY_FDE_GET_ARCA_BIND` (`tessera-fde.md`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FdeBind {
+    pub fde_key_id: [u8; 16],
+    pub k_arca_bind: [u8; 32],
+    pub flags: u32,
+}
+
+/// Returned once by `TKEY_FDE_EXPORT_ONCE`.
+pub struct FdeExport {
+    pub fde_key_id: [u8; 16],
+    pub fde_mk: zeroize::Zeroizing<[u8; 32]>,
+    pub flags: u32,
+    pub enc_suite: u8,
+}
+
+/// Returned by `TKEY_FDE_STATUS`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FdeKernelStatus {
+    pub active: bool,
+    pub enc_suite: u8,
+    pub nvols: u8,
+    pub exported: bool,
+    pub flags: u32,
+    pub fde_key_id: [u8; 16],
+    pub mode: String,
+}
+
 /// The kernel keyring, or a stand-in for tests.
 pub trait Keyring: Send {
     /// Load `key` for `info`'s scope. `Err(EEXIST)` if the id is loaded.
@@ -45,6 +73,18 @@ pub trait Keyring: Send {
     fn drop_key(&mut self, key_id: &[u8; 16]) -> Result<(), i32>;
     /// The highest generation committed under the key since it was loaded.
     fn generation(&mut self, key_id: &[u8; 16]) -> Result<u64, i32>;
+    /// Query `K_arca_bind` if kernel booted under Tessera FDE (`ENOENT` otherwise).
+    fn fde_get_arca_bind(&mut self) -> Result<FdeBind, i32> {
+        Err(libc::ENOENT)
+    }
+    /// Export the kernel's `fde_mk` once (`EALREADY` if already exported; `ENOENT` if no FDE).
+    fn fde_export_once(&mut self) -> Result<FdeExport, i32> {
+        Err(libc::ENOSYS)
+    }
+    /// Read current kernel FDE status (`ENOENT` if no FDE).
+    fn fde_status(&mut self) -> Result<FdeKernelStatus, i32> {
+        Err(libc::ENOENT)
+    }
 }
 
 pub fn encode_scope(key_id: &[u8; 16], uuid: &[u8; 16], group: u64) -> [u8; SCOPE_LEN] {
@@ -106,11 +146,44 @@ pub mod dev {
     const fn ioc(inout: u64, n: u64, len: usize) -> libc::c_ulong {
         (inout | ((len as u64 & 0x1fff) << 16) | ((b'K' as u64) << 8) | n) as libc::c_ulong
     }
+    const IOC_OUT: u64 = 0x4000_0000;
     const IOC_IN: u64 = 0x8000_0000;
     const IOC_INOUT: u64 = 0xc000_0000;
     const TKEY_LOAD: libc::c_ulong = ioc(IOC_IN, 1, std::mem::size_of::<TkeyLoad>());
     const TKEY_DROP: libc::c_ulong = ioc(IOC_IN, 2, std::mem::size_of::<TkeyId>());
     const TKEY_GEN: libc::c_ulong = ioc(IOC_INOUT, 3, std::mem::size_of::<TkeyGen>());
+
+    #[repr(C)]
+    struct TkeyFdeBind {
+        fde_key_id: [u8; 16],
+        k_arca_bind: [u8; 32],
+        flags: u32,
+        pad: u32,
+    }
+    #[repr(C)]
+    struct TkeyFdeExport {
+        fde_key_id: [u8; 16],
+        fde_mk: [u8; 32],
+        flags: u32,
+        enc_suite: u8,
+        pad: [u8; 3],
+    }
+    #[repr(C)]
+    struct TkeyFdeStatus {
+        active: u8,
+        enc_suite: u8,
+        nvols: u8,
+        exported: u8,
+        flags: u32,
+        fde_key_id: [u8; 16],
+        mode: [u8; 16],
+    }
+    const _: () = assert!(std::mem::size_of::<TkeyFdeBind>() == 56);
+    const _: () = assert!(std::mem::size_of::<TkeyFdeExport>() == 56);
+    const _: () = assert!(std::mem::size_of::<TkeyFdeStatus>() == 40);
+    const TKEY_FDE_GET_ARCA_BIND: libc::c_ulong = ioc(IOC_OUT, 5, std::mem::size_of::<TkeyFdeBind>());
+    const TKEY_FDE_EXPORT_ONCE: libc::c_ulong = ioc(IOC_OUT, 6, std::mem::size_of::<TkeyFdeExport>());
+    const TKEY_FDE_STATUS: libc::c_ulong = ioc(IOC_OUT, 8, std::mem::size_of::<TkeyFdeStatus>());
 
     pub const PATH: &str = "/dev/tesserakeys";
 
@@ -162,7 +235,82 @@ pub mod dev {
             self.ioctl(TKEY_GEN, &mut g)?;
             Ok(g.generation)
         }
+        fn fde_get_arca_bind(&mut self) -> Result<FdeBind, i32> {
+            let mut b = TkeyFdeBind {
+                fde_key_id: [0; 16],
+                k_arca_bind: [0; 32],
+                flags: 0,
+                pad: 0,
+            };
+            self.ioctl(TKEY_FDE_GET_ARCA_BIND, &mut b)?;
+            let res = FdeBind {
+                fde_key_id: b.fde_key_id,
+                k_arca_bind: b.k_arca_bind,
+                flags: b.flags,
+            };
+            // SAFETY: plain bytes; volatile wipe so kernel binding does not linger.
+            for x in b.k_arca_bind.iter_mut() {
+                unsafe { std::ptr::write_volatile(x, 0) };
+            }
+            Ok(res)
+        }
+        fn fde_export_once(&mut self) -> Result<FdeExport, i32> {
+            let mut ex = TkeyFdeExport {
+                fde_key_id: [0; 16],
+                fde_mk: [0; 32],
+                flags: 0,
+                enc_suite: 0,
+                pad: [0; 3],
+            };
+            let res = self.ioctl(TKEY_FDE_EXPORT_ONCE, &mut ex);
+            let mk = zeroize::Zeroizing::new(ex.fde_mk);
+            // SAFETY: plain bytes; volatile wipe so FDE_MK leaves stack frame.
+            for x in ex.fde_mk.iter_mut() {
+                unsafe { std::ptr::write_volatile(x, 0) };
+            }
+            res?;
+            Ok(FdeExport {
+                fde_key_id: ex.fde_key_id,
+                fde_mk: mk,
+                flags: ex.flags,
+                enc_suite: ex.enc_suite,
+            })
+        }
+        fn fde_status(&mut self) -> Result<FdeKernelStatus, i32> {
+            let mut st = TkeyFdeStatus {
+                active: 0,
+                enc_suite: 0,
+                nvols: 0,
+                exported: 0,
+                flags: 0,
+                fde_key_id: [0; 16],
+                mode: [0; 16],
+            };
+            self.ioctl(TKEY_FDE_STATUS, &mut st)?;
+            let mlen = st.mode.iter().position(|&b| b == 0).unwrap_or(st.mode.len());
+            Ok(FdeKernelStatus {
+                active: st.active != 0,
+                enc_suite: st.enc_suite,
+                nvols: st.nvols,
+                exported: st.exported != 0,
+                flags: st.flags,
+                fde_key_id: st.fde_key_id,
+                mode: String::from_utf8_lossy(&st.mode[..mlen]).into_owned(),
+            })
+        }
     }
+}
+
+/// Optional FDE state hosted inside [`MemKeyring`] for unit tests.
+#[derive(Clone)]
+pub struct MemFdeState {
+    pub fde_key_id: [u8; 16],
+    pub fde_mk: zeroize::Zeroizing<[u8; 32]>,
+    pub enc_suite: u8,
+    pub nvols: u8,
+    pub flags: u32,
+    pub exported: bool,
+    pub mode: String,
 }
 
 /// A keyring in memory, for tests: what was loaded, and generations to
@@ -171,6 +319,7 @@ pub mod dev {
 pub struct MemKeyring {
     pub loaded: Vec<(LoadInfo, [u8; 32])>,
     pub generations: Vec<([u8; 16], u64)>,
+    pub fde: Option<MemFdeState>,
 }
 
 impl Keyring for MemKeyring {
@@ -196,6 +345,40 @@ impl Keyring for MemKeyring {
         }
         Ok(self.generations.iter().find(|(k, _)| k == key_id).map(|(_, g)| *g).unwrap_or(0))
     }
+    fn fde_get_arca_bind(&mut self) -> Result<FdeBind, i32> {
+        let fde = self.fde.as_ref().ok_or(libc::ENOENT)?;
+        let (_, _, k_bind) = atrium_tpm::fde::derive_fde_subkeys(&fde.fde_mk, &fde.fde_key_id);
+        Ok(FdeBind {
+            fde_key_id: fde.fde_key_id,
+            k_arca_bind: *k_bind,
+            flags: fde.flags,
+        })
+    }
+    fn fde_export_once(&mut self) -> Result<FdeExport, i32> {
+        let fde = self.fde.as_mut().ok_or(libc::ENOENT)?;
+        if fde.exported {
+            return Err(libc::EALREADY);
+        }
+        fde.exported = true;
+        Ok(FdeExport {
+            fde_key_id: fde.fde_key_id,
+            fde_mk: fde.fde_mk.clone(),
+            flags: fde.flags,
+            enc_suite: fde.enc_suite,
+        })
+    }
+    fn fde_status(&mut self) -> Result<FdeKernelStatus, i32> {
+        let fde = self.fde.as_ref().ok_or(libc::ENOENT)?;
+        Ok(FdeKernelStatus {
+            active: true,
+            enc_suite: fde.enc_suite,
+            nvols: fde.nvols,
+            exported: fde.exported,
+            flags: fde.flags,
+            fde_key_id: fde.fde_key_id,
+            mode: fde.mode.clone(),
+        })
+    }
 }
 
 /// Shared in tests: the state owns a boxed keyring, the test keeps a handle.
@@ -208,6 +391,15 @@ impl<K: Keyring> Keyring for std::sync::Arc<std::sync::Mutex<K>> {
     }
     fn generation(&mut self, key_id: &[u8; 16]) -> Result<u64, i32> {
         self.lock().map_err(|_| libc::EIO)?.generation(key_id)
+    }
+    fn fde_get_arca_bind(&mut self) -> Result<FdeBind, i32> {
+        self.lock().map_err(|_| libc::EIO)?.fde_get_arca_bind()
+    }
+    fn fde_export_once(&mut self) -> Result<FdeExport, i32> {
+        self.lock().map_err(|_| libc::EIO)?.fde_export_once()
+    }
+    fn fde_status(&mut self) -> Result<FdeKernelStatus, i32> {
+        self.lock().map_err(|_| libc::EIO)?.fde_status()
     }
 }
 

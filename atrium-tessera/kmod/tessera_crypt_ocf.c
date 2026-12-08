@@ -46,6 +46,7 @@
 #include <sys/smp.h>
 #include <sys/pcpu.h>
 #include <sys/libkern.h>
+#include <machine/atomic.h>
 
 #include <opencrypto/cryptodev.h>
 
@@ -64,7 +65,8 @@ struct ocf_slot {
 };
 
 static struct ocf_slot ocf_slots[OCF_SLOTS_MAX];
-static int ocf_nslots;
+static volatile int ocf_nslots;
+static int ocf_locks_init;
 static int ocf_ready;
 
 enum { OCF_GCM, OCF_CP, OCF_CBC };
@@ -73,7 +75,8 @@ enum { OCF_GCM, OCF_CP, OCF_CBC };
 static struct ocf_slot *
 ocf_slot_get(void)
 {
-	int n = ocf_nslots, start = (int)(curcpu % (u_int)n);
+	int n = atomic_load_acq_int(&ocf_nslots);
+	int start = (int)(curcpu % (u_int)n);
 
 	for (int i = 0; i < n; i++) {
 		struct ocf_slot *sl = &ocf_slots[(start + i) % n];
@@ -406,16 +409,22 @@ ocf_newsession(crypto_session_t *s, int mode, int alg, int ivlen, int mlen)
 static void
 ocf_free_sessions(void)
 {
-	for (int i = 0; i < ocf_nslots; i++) {
+	int n = atomic_load_acq_int(&ocf_nslots);
+
+	for (int i = 0; i < n; i++) {
 		struct ocf_slot *sl = &ocf_slots[i];
 
 		if (sl->gcm != NULL) crypto_freesession(sl->gcm);
 		if (sl->cp != NULL)  crypto_freesession(sl->cp);
 		if (sl->cbc != NULL) crypto_freesession(sl->cbc);
 		sl->gcm = sl->cp = sl->cbc = NULL;
-		sx_destroy(&sl->lock);
 	}
-	ocf_nslots = 0;
+	atomic_store_rel_int(&ocf_nslots, 0);
+	if (ocf_locks_init) {
+		for (int i = 0; i < OCF_SLOTS_MAX; i++)
+			sx_destroy(&ocf_slots[i].lock);
+		ocf_locks_init = 0;
+	}
 }
 
 static const char *
@@ -426,27 +435,45 @@ ocf_driver(crypto_session_t s)
 	return (d != NULL ? device_get_nameunit(d) : "?");
 }
 
+static int
+ocf_init_slot_sessions(struct ocf_slot *sl)
+{
+	int error;
+
+	error = ocf_newsession(&sl->gcm, CSP_MODE_AEAD,
+	    CRYPTO_AES_NIST_GCM_16, 12, 16);
+	if (error == 0)
+		error = ocf_newsession(&sl->cp, CSP_MODE_AEAD,
+		    CRYPTO_CHACHA20_POLY1305, 12, 16);
+	if (error == 0)
+		error = ocf_newsession(&sl->cbc, CSP_MODE_CIPHER,
+		    CRYPTO_AES_CBC, 16, 0);
+	if (error != 0) {
+		if (sl->gcm != NULL) crypto_freesession(sl->gcm);
+		if (sl->cp != NULL)  crypto_freesession(sl->cp);
+		if (sl->cbc != NULL) crypto_freesession(sl->cbc);
+		sl->gcm = sl->cp = sl->cbc = NULL;
+	}
+	return (error);
+}
+
 int
 tessera_crypt_ocf_install(void)
 {
 	int error = 0, kat, n;
 
+	for (int i = 0; i < OCF_SLOTS_MAX; i++) {
+		memset(&ocf_slots[i], 0, sizeof(ocf_slots[i]));
+		sx_init(&ocf_slots[i].lock, "tessera_ocf_slot");
+	}
+	ocf_locks_init = 1;
+
 	n = mp_ncpus < 1 ? 1 : mp_ncpus > OCF_SLOTS_MAX ? OCF_SLOTS_MAX :
 	    mp_ncpus;
 	for (int i = 0; i < n && error == 0; i++) {
-		struct ocf_slot *sl = &ocf_slots[i];
-
-		memset(sl, 0, sizeof *sl);
-		sx_init(&sl->lock, "tessera_ocf_slot");
-		ocf_nslots = i + 1;
-		error = ocf_newsession(&sl->gcm, CSP_MODE_AEAD,
-		    CRYPTO_AES_NIST_GCM_16, 12, 16);
+		error = ocf_init_slot_sessions(&ocf_slots[i]);
 		if (error == 0)
-			error = ocf_newsession(&sl->cp, CSP_MODE_AEAD,
-			    CRYPTO_CHACHA20_POLY1305, 12, 16);
-		if (error == 0)
-			error = ocf_newsession(&sl->cbc, CSP_MODE_CIPHER,
-			    CRYPTO_AES_CBC, 16, 0);
+			atomic_store_rel_int(&ocf_nslots, i + 1);
 	}
 	if (error != 0) {
 		printf("tessera_fs: no OCF driver for sealed volumes (%d); "
@@ -465,9 +492,37 @@ tessera_crypt_ocf_install(void)
 	}
 	printf("tessera_fs: sealed volumes ready (OCF: %s, %s; %d session "
 	    "slots)\n", ocf_driver(ocf_slots[0].gcm), ocf_driver(ocf_slots[0].cp),
-	    ocf_nslots);
+	    atomic_load_acq_int(&ocf_nslots));
 	return (0);
 }
+
+/*
+ * On arm64 (without EARLY_AP_STARTUP), VFS initialization runs before SI_SUB_SMP
+ * so mp_ncpus is 1 during tessera_crypt_ocf_install(). Expand per-CPU OCF slots
+ * once APs come online so sealed rootfs and /var I/O scales across all cores.
+ */
+static void
+tessera_crypt_ocf_smp_expand(void *arg __unused)
+{
+	int target, cur;
+
+	if (!ocf_ready || !ocf_locks_init)
+		return;
+	target = mp_ncpus < 1 ? 1 : mp_ncpus > OCF_SLOTS_MAX ? OCF_SLOTS_MAX :
+	    mp_ncpus;
+	cur = atomic_load_acq_int(&ocf_nslots);
+	if (target <= cur)
+		return;
+	for (int i = cur; i < target; i++) {
+		if (ocf_init_slot_sessions(&ocf_slots[i]) != 0)
+			break;
+		atomic_store_rel_int(&ocf_nslots, i + 1);
+	}
+	printf("tessera_fs: OCF slots expanded to %d (mp_ncpus=%d)\n",
+	    atomic_load_acq_int(&ocf_nslots), mp_ncpus);
+}
+SYSINIT(tessera_ocf_smp, SI_SUB_SMP, SI_ORDER_ANY,
+    tessera_crypt_ocf_smp_expand, NULL);
 
 void
 tessera_crypt_ocf_remove(void)

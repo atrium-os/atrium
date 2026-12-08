@@ -515,6 +515,31 @@ pub mod sb_op {
     pub const SB_PK_SIGN_AUTH: u16 = 0xD3;
 }
 
+/// Tessera Full Disk Encryption ops (`0xE0..=0xE6`, `docs/spec/tessera-fde.md`):
+/// restricted to [`fde_op::SERVICES`] (`atrium-fde`, `atrium-oobe`, `atrium-liveupd`).
+/// `FDE_MK` is stored only in the machine store (`Kind::FdeMasterKey`, `Shape::Key`)
+/// and NEVER leaves `arcad`.
+pub mod fde_op {
+    pub const SERVICES: [&str; 3] = ["atrium-fde", "atrium-oobe", "atrium-liveupd"];
+    pub const ACCOUNT_MK: &str = "tessera-fde-master";
+
+    /// empty -> `u8 active | u8 enc_suite | u8 nvols | u8 exported | u32 flags | key_id[16] | str mode | u8 has_stored_mk`.
+    pub const FDE_STATUS: u16 = 0xE0;
+    /// empty -> `key_id[16] | u8 enc_suite | u32 flags` (consumes `TKEY_FDE_EXPORT_ONCE`).
+    pub const FDE_IMPORT: u16 = 0xE1;
+    /// `bytes hdr[6576] | bytes new_pin | signer_x[32] | signer_y[32] | u8 pcr7_bound` -> `bytes new_hdr[6576]`.
+    pub const FDE_SET_PIN: u16 = 0xE2;
+    /// `bytes hdr[6576] | signer_x[32] | signer_y[32] | u8 pcr7_bound` -> `bytes new_hdr[6576]`.
+    pub const FDE_CLEAR_PIN: u16 = 0xE3;
+    /// `bytes hdr[6576] | bytes new_passphrase | u32 mem_kib | u32 time` -> `bytes new_hdr[6576]`.
+    pub const FDE_CHANGE_PASSPHRASE: u16 = 0xE4;
+    /// `bytes hdr[6576] | u32 mem_kib | u32 time` -> `bytes new_hdr[6576] | str formatted_code`.
+    pub const FDE_ROTATE_RECOVERY: u16 = 0xE5;
+    /// `bytes hdr[6576] | u64 nv_counter | u64 gen_root | u64 gen_root_a | u64 gen_root_b | u64 gen_data | u8 bump_tpm_nv`
+    /// -> `bytes new_hdr[6576] | bytes new_hwm[128]`.
+    pub const FDE_UPDATE_HDR_MAC: u16 = 0xE6;
+}
+
 /// Courier ops (0x80..): only a courier's uid, for its own endpoint.
 pub mod courier_op {
     /// After TLS is up: `u8 n | n × (u8 source | ref[16])` → `n × bytes

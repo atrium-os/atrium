@@ -1,0 +1,26 @@
+[package]
+name = "atrium-fde"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Tessera FDE management CLI, Arca client, and RAII hardened /boot mount guard (docs/spec/tessera-fde.md)."
+
+[lib]
+name = "atrium_fde"
+path = "src/lib.rs"
+
+[[bin]]
+name = "atrium-fde"
+path = "src/main.rs"
+
+[dependencies]
+atrium-tpm = { path = "../arca/atrium-tpm" }
+libc = "0.2"
+p256 = { version = "0.13", features = ["ecdsa"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"

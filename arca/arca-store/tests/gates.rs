@@ -428,6 +428,8 @@ fn persona_wrapping_secret_rotation_invalidates_old_group_blobs() {
 fn device_bound_kinds_have_key_shape() {
     assert_eq!(Kind::DbscKey.shape(), Shape::Key);
     assert_eq!(Kind::DeviceBoundP256.shape(), Shape::Key);
+    assert_eq!(Kind::FdeMasterKey.shape(), Shape::Key);
+    assert_eq!(Kind::from_u16(0x10A).unwrap(), Kind::FdeMasterKey);
 }
 
 #[test]

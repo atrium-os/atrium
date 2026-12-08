@@ -420,6 +420,7 @@ impl DaemonContext {
                 message: fail_msg.clone(),
                 log_lines: vec![fail_msg.clone()],
                 error: Some(fail_msg),
+                recovery_key: None,
             };
             self.push_logs(&fail_ev.log_lines);
             lock_recover(&self.inner).state = final_state;

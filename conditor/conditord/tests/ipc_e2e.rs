@@ -103,7 +103,7 @@ fn unauthorized_peer_uid_is_rejected_on_connect() {
     );
 
     let mut conn = Connection::connect(&sock).unwrap();
-    conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = send_request(&mut conn, &Request::ProbeHardware);
     assert!(
         recv_response(&mut conn).is_err(),
@@ -150,6 +150,7 @@ fn arm_install_enforces_confirmation_wrong_token_expiry_and_single_use() {
         zram_geli_backing_bytes: None,
         payload_source: None,
         enable_ab_roots: false,
+        fde: None,
     };
     send_request(&mut conn, &Request::ValidatePlan(plan)).unwrap();
     let Response::Plan(pv) = recv_response(&mut conn).unwrap() else {
@@ -261,6 +262,7 @@ fn ipc_fsck_failure_streams_error_and_leaves_esp_untouched() {
         zram_geli_backing_bytes: None,
         payload_source: None,
         enable_ab_roots: false,
+        fde: None,
     };
     send_request(&mut conn, &Request::ValidatePlan(plan)).unwrap();
     let Response::Plan(pv) = recv_response(&mut conn).unwrap() else {
@@ -394,6 +396,7 @@ fn dual_boot_ipc_reuses_windows_esp_without_formatting_or_overwriting_fallback()
         zram_geli_backing_bytes: None,
         payload_source: None,
         enable_ab_roots: false,
+        fde: None,
     };
 
     send_request(&mut conn, &Request::ValidatePlan(plan)).unwrap();

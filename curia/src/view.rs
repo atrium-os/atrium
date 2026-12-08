@@ -136,6 +136,7 @@ pub fn palette_entries() -> Vec<PaletteEntry<CuriaCmd>> {
         PaletteEntry::new("Secure Boot — Status & Key Enrolment", CuriaCmd::Page(Which::Devices)).category("Devices"),
         PaletteEntry::new("Graphics Driver — Safe Graphics & GPU Trial", CuriaCmd::Page(Which::Devices)).category("Devices"),
         PaletteEntry::new("Security Keys — Lock-Screen Hardware Keys", CuriaCmd::Page(Which::Devices)).category("Devices"),
+        PaletteEntry::new("Disk Encryption — Tessera FDE & Boot PIN", CuriaCmd::Page(Which::Devices)).category("Devices"),
         PaletteEntry::new("Appearance — Light & Dark Theme", CuriaCmd::Page(Which::Display)).category("Display"),
         PaletteEntry::new("Text Size & Monitor Scaling", CuriaCmd::Page(Which::Display)).category("Display"),
         PaletteEntry::new("Network IP & DNS Details", CuriaCmd::NetworkDetails).category("Network"),
@@ -159,6 +160,8 @@ pub struct CuriaView {
     pub gpu_trial: Mutable<crate::gpu_trial::GpuTrialSection>,
     pub security_keys: Mutable<crate::security_keys::SecurityKeysSection>,
     pub sk_name: Mutable<TextEdit>,
+    pub fde: Mutable<crate::fde::DiskEncryptionSection>,
+    pub fde_pin: Mutable<TextEdit>,
     pub disp: Mutable<DispPage>,
     pub disp_scroll: Mutable<ScrollState>,
     pub sound: Mutable<SoundPage>,
@@ -276,6 +279,7 @@ impl CuriaView {
                 crate::secure_boot::with_sb(&self.secure_boot, |s| s.refresh());
                 crate::gpu_trial::with_gpu(&self.gpu_trial, |g| g.refresh());
                 crate::security_keys::with_sk(&self.security_keys, |k| k.refresh());
+                crate::fde::with_fde(&self.fde, |f| f.refresh());
             }
             Which::Apps | Which::Personas => with_apps(&self.apps, AppsPage::refresh),
             Which::AppUpdates => {
@@ -1313,6 +1317,10 @@ impl CuriaView {
             self.security_keys.get_cloned().phase,
             crate::security_keys::KeyPhase::Adding { .. }
         );
+        let fde_open = matches!(
+            self.fde.get_cloned().phase,
+            crate::fde::FdePhase::EnteringPin { .. }
+        );
         if sb_open && gpu_open {
             crate::gpu_trial::with_gpu(&self.gpu_trial, crate::gpu_trial::GpuTrialSection::cancel);
         }
@@ -1322,9 +1330,13 @@ impl CuriaView {
                 crate::security_keys::SecurityKeysSection::cancel,
             );
         }
+        if (sb_open || gpu_open || sk_open) && fde_open {
+            crate::fde::with_fde(&self.fde, crate::fde::DiskEncryptionSection::cancel);
+        }
         self.secure_boot_section(ctx, x0, pw, &mut y);
         self.gpu_trial_section(ctx, x0, pw, &mut y);
         self.security_keys_section(ctx, x0, pw, &mut y);
+        self.fde_section(ctx, x0, pw, &mut y);
         let rows = d.rows();
         if rows.is_empty() {
             return;
@@ -2930,6 +2942,8 @@ mod tests {
             gpu_trial: Mutable::new(Default::default()),
             security_keys: Mutable::new(Default::default()),
             sk_name: Mutable::new(Default::default()),
+            fde: Mutable::new(Default::default()),
+            fde_pin: Mutable::new(TextEdit::new("").secret(true)),
             disp: Mutable::new(DispPage::default()),
             disp_scroll: Mutable::new(Default::default()),
             sound: Mutable::new(SoundPage::default()),
@@ -3024,7 +3038,7 @@ mod tests {
         p.apply(Got::Status(Some(Status { link: Link::Wifi, online: Online::Unknown, metered: false, bars: Some(3), ssid: Some(b"home".to_vec()), portal: None })));
         let page = m!(p.clone());
         let cred = CredentialField::wifi_passphrase(Mutable::new(Default::default()));
-        let v = CuriaView { updates: m!(Default::default()), updates_scroll: m!(Default::default()), workspaces: m!(Default::default()), workspace_scroll: m!(Default::default()), which: m!(Which::Network), page: page.clone(), devs: m!(DevPage::default()), dev_scroll: m!(Default::default()), secure_boot: m!(Default::default()), sb_confirm: m!(Default::default()), gpu_trial: m!(Default::default()), security_keys: m!(Default::default()), sk_name: m!(Default::default()), disp: m!(DispPage::default()), disp_scroll: m!(Default::default()), sound: m!(SoundPage::default()), sound_scroll: m!(Default::default()), game_mode: m!(GameModePage::new()), game_mode_scroll: m!(Default::default()), apps: m!(AppsPage::default()), apps_scroll: m!(Default::default()), bt: m!(BtPage::default()), bt_scroll: m!(Default::default()), bt_code: m!(Default::default()), persona_field: m!(Default::default()), persona_scroll: m!(Default::default()), net_fields: std::array::from_fn(|_| m!(Default::default())), net_scroll: m!(Default::default()), cred, size: m!((960.0, 720.0)), printers: m!(Default::default()), printers_scroll: m!(Default::default()), printer_fields: std::array::from_fn(|_| m!(Default::default())), vpn: m!(Default::default()), vpn_scroll: m!(Default::default()), vpn_fields: std::array::from_fn(|_| m!(Default::default())), vpn_cred: CredentialField::vpn_secret(Mutable::new(Default::default())), palette: CommandPaletteState::with_dirty(dirty.clone()) };
+        let v = CuriaView { updates: m!(Default::default()), updates_scroll: m!(Default::default()), workspaces: m!(Default::default()), workspace_scroll: m!(Default::default()), which: m!(Which::Network), page: page.clone(), devs: m!(DevPage::default()), dev_scroll: m!(Default::default()), secure_boot: m!(Default::default()), sb_confirm: m!(Default::default()), gpu_trial: m!(Default::default()), security_keys: m!(Default::default()), sk_name: m!(Default::default()), fde: m!(Default::default()), fde_pin: m!(TextEdit::new("").secret(true)), disp: m!(DispPage::default()), disp_scroll: m!(Default::default()), sound: m!(SoundPage::default()), sound_scroll: m!(Default::default()), game_mode: m!(GameModePage::new()), game_mode_scroll: m!(Default::default()), apps: m!(AppsPage::default()), apps_scroll: m!(Default::default()), bt: m!(BtPage::default()), bt_scroll: m!(Default::default()), bt_code: m!(Default::default()), persona_field: m!(Default::default()), persona_scroll: m!(Default::default()), net_fields: std::array::from_fn(|_| m!(Default::default())), net_scroll: m!(Default::default()), cred, size: m!((960.0, 720.0)), printers: m!(Default::default()), printers_scroll: m!(Default::default()), printer_fields: std::array::from_fn(|_| m!(Default::default())), vpn: m!(Default::default()), vpn_scroll: m!(Default::default()), vpn_fields: std::array::from_fn(|_| m!(Default::default())), vpn_cred: CredentialField::vpn_secret(Mutable::new(Default::default())), palette: CommandPaletteState::with_dirty(dirty.clone()) };
         let mut app = pergola::App::new_with_flag(v, dirty.clone());
         let mut s = Model::default();
         let labels = |s: &Model| s.0.values().filter_map(|v| v.0.clone()).filter(|t| t.ends_with(" details")).collect::<Vec<_>>();
@@ -3277,6 +3291,8 @@ mod tests {
             gpu_trial: m!(Default::default()),
             security_keys: m!(Default::default()),
             sk_name: m!(Default::default()),
+            fde: m!(Default::default()),
+            fde_pin: m!(TextEdit::new("").secret(true)),
             disp: m!(DispPage::default()),
             disp_scroll: m!(Default::default()),
             sound: m!(SoundPage::default()),
@@ -3549,5 +3565,55 @@ mod tests {
                 .count();
             assert!(ctas <= 1, "Apps page must use <= 1 accent_fill CTA (got {ctas})");
         }
+    }
+
+    #[test]
+    fn the_devices_page_renders_disk_encryption_with_single_cta_and_budget() {
+        use crate::fde::{with_fde, FdePhase, FdeStatus, Want as FdeWant};
+
+        assert!(palette_entries()
+            .iter()
+            .any(|e| e.label == "Disk Encryption — Tessera FDE & Boot PIN"
+                && e.cmd == CuriaCmd::Page(Which::Devices)));
+
+        let v = make_view(Which::Devices);
+        with_fde(&v.fde, |f| {
+            f.take_wants();
+            f.apply_status(Ok(FdeStatus {
+                active: true,
+                mode: "tpm-sealed".into(),
+                nvols: 2,
+                exported: false,
+                has_stored_mk: true,
+            }));
+        });
+        let all = texts(&v);
+        assert!(all.iter().any(|s| s == "Disk Encryption"));
+        assert!(all.iter().any(|s| s.contains("tpm-sealed")));
+        assert!(all.iter().any(|s| s == "Set PIN…"));
+        assert!(all.iter().any(|s| s == "Rotate recovery"));
+
+        with_fde(&v.fde, |f| f.begin_set_pin());
+        assert_eq!(v.fde.get_cloned().phase, FdePhase::EnteringPin { error: None });
+        for theme in [Semantic::LIGHT, Semantic::DARK] {
+            let (tree, _) = pergola::view::render(&v, theme);
+            let af = theme.accent_fill();
+            let ctas = tree
+                .iter()
+                .filter(|(_, n)| matches!(n, Node::Rect { rect, fill, .. } if *fill == af && rect.w() >= 20.0 && rect.h() >= 16.0))
+                .count();
+            assert!(ctas <= 1, "at most 1 accent_fill CTA allowed (got {ctas})");
+            assert!(tree.len() < 600, "Devices scene ops {} >= 600", tree.len());
+        }
+
+        with_fde(&v.fde, |f| {
+            assert!(f.submit_pin("123456"));
+            assert_eq!(
+                f.take_wants(),
+                vec![FdeWant::SetPin {
+                    pin: "123456".into()
+                }]
+            );
+        });
     }
 }

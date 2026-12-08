@@ -304,7 +304,7 @@ holds on real hardware.
 | **P4** | device-bound keys (§4.5): DBSC and device-bound passkeys | rest of Arca A4 |
 | **P5** | **P5A (userspace/policy, as built):** `boot` key role, signed boot manifest, PCR 4/(7)/9 `PolicyAuthorize` in `opifex-catalog`/`atrium-tpm`/`arcad`<br>**P5B (remaining, `freebsd-src`):** `stand/efi/libefi/tpm.c` measurement, boot manifest check & PCR 9 extend, tunable allowlist in loader | P5A: host + `arca-tpm-vm-check.sh` pass<br>P5B: PCRs match the signed policy in the VM from cold boot; a changed kernel won't open the machine store |
 | **P6** | **P6A + P6B software/OVMF-SB complete (as built):** `EFI_SIGNATURE_LIST`/`EFI_VARIABLE_AUTHENTICATION_2` (`db`/`KEK`/`PK`), Microsoft CA preservation, PE Authenticode P-256 + `uefisign` PKCS#11, `arcad` `PK` (`Kind::P256`), `curia` status/confirmation, `freebsd-src` loader `SecureBoot`/`SetupMode`/`dbx` enforcement (`9/9` ASan+UBSan), `/dev/efi` `EFIIOC_VAR_GET`/`SET` (`sb-status`/`sb-enroll`, `HardwareTier::T`), Vaahana `--efivars` + `vaahana-uefi-x86-tpm2-sb.fd`<br>**Remaining hardware step:** R9700 bare-metal enrolment + YubiKey `"boot"` ceremony | `arca-tpm-vm-check.sh` (**28/28**), `bootless-w6-final-vm-check.sh` (**13/13**), `scripts/secureboot-ovmf-vm-check.sh` (**16/16** Tier T in OVMF-SB off Tessera `/`), `scripts/tessera-default-root-vm-check.sh` (**13/13**); then bare-metal R9700 w/ Ubuntu dual-boot preserved |
-| **P7** | system disk encryption: its own spec (tessera-encryption.md §11) | — |
+| **P7** | system disk encryption: [tessera-fde.md](tessera-fde.md) (Native Sealed Tessera FDE, PCR 11, salted-CFB loader, hardened `/boot`) | In progress (accepted 2026-12-08) |
 
 ## 9. Not in this spec
 

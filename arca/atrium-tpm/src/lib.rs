@@ -5,6 +5,7 @@ pub mod client;
 pub mod crypto;
 pub mod efi_var;
 pub mod error;
+pub mod fde;
 pub mod probe;
 pub mod secureboot;
 pub mod transport;

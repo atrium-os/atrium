@@ -253,7 +253,9 @@ impl OobeEnrollmentBackend for OstiariusEnrollmentBackend {
         recovery_code: &str,
     ) -> Result<(), String> {
         let ost = self.make_ostiarius();
-        ost.create_with_recovery_code(username, passcode, recovery_code)
+        ost.create_with_recovery_code(username, passcode, recovery_code)?;
+        let _ = maybe_import_fde_master_key(&self.arca_socket)?;
+        Ok(())
     }
 
     fn recover_vault(
@@ -273,6 +275,51 @@ impl OobeEnrollmentBackend for OstiariusEnrollmentBackend {
         }
         Ok(())
     }
+}
+
+/// Read `kern.tessera.fde_active == 1` on FreeBSD (`false` on other hosts).
+pub fn kernel_tessera_fde_active() -> bool {
+    #[cfg(target_os = "freebsd")]
+    {
+        let mut val: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>();
+        // SAFETY: NUL-terminated static sysctl name and valid stack buffer `val` of size `len`.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                b"kern.tessera.fde_active\0".as_ptr().cast(),
+                (&mut val as *mut libc::c_int).cast(),
+                &mut len,
+                std::ptr::null(),
+                0,
+            )
+        };
+        rc == 0 && val == 1
+    }
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        false
+    }
+}
+
+/// Idempotently import the active Tessera FDE master key from kernel keyring
+/// into Arca during first-boot sealing (`docs/spec/tessera-fde.md`).
+pub fn maybe_import_fde_master_key_with(
+    arca_socket: &Path,
+    is_active: impl FnOnce() -> bool,
+) -> Result<bool, String> {
+    if !is_active() {
+        return Ok(false);
+    }
+    let mut client = atrium_fde::ArcaFdeClient::connect(arca_socket)
+        .map_err(|e| format!("connect arca FDE socket {}: {e}", arca_socket.display()))?;
+    client
+        .import_once()
+        .map_err(|e| format!("arcad FDE_IMPORT failed: {e}"))
+}
+
+/// Production FDE master-key import check reading `kern.tessera.fde_active`.
+pub fn maybe_import_fde_master_key(arca_socket: &Path) -> Result<bool, String> {
+    maybe_import_fde_master_key_with(arca_socket, kernel_tessera_fde_active)
 }
 
 /// Recorded enrollment invocation for `--demo` and unit tests.

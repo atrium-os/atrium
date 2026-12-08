@@ -169,11 +169,37 @@ fn tui_interactive_and_unattended_reject_live_usb_and_complete_valid_install() {
     assert!(err.contains("blocked"));
 
     // Interactive prompt session completing full install on `nda0`
-    let scripted_input = "nda0\nuefi\nbob\nBob Test\natrium-tty\nUTC\nus\nERASE nda0\n";
+    let scripted_input = "nda0\nuefi\nbob\nBob Test\natrium-tty\nUTC\nus\nnone\nERASE nda0\n";
     let mut reader = Cursor::new(scripted_input.as_bytes());
     let mut output = Vec::new();
     run_interactive(&mut client, &mut reader, &mut output).unwrap();
     let out_text = String::from_utf8(output).unwrap();
+    assert!(out_text.contains("Installation complete!"));
+
+    let st = client.get_status().unwrap();
+    assert_eq!(st.state, InstallState::Completed);
+
+    shutdown.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+    let _ = std::fs::remove_file(&sock);
+}
+
+#[test]
+fn tui_interactive_passphrase_fde_prints_recovery_key_and_requires_ack() {
+    let (sock, _ops, shutdown, handle) = spawn_live_daemon("fde-passphrase");
+    let mut client = InstallerClient::connect(&sock).unwrap();
+
+    // Prompts: disk, layout, user, full name, host, tz, keymap, fde mode,
+    // passphrase, confirm passphrase, confirmation phrase, Enter recovery ack.
+    let scripted_input = "nda0\nuefi\nbob\nBob Test\natrium-fde\nUTC\nus\npassphrase\ncorrect-horse-battery\ncorrect-horse-battery\nERASE nda0\n\n";
+    let mut reader = Cursor::new(scripted_input.as_bytes());
+    let mut output = Vec::new();
+    run_interactive(&mut client, &mut reader, &mut output).unwrap();
+    let out_text = String::from_utf8(output).unwrap();
+    assert!(
+        out_text.contains("Tessera FDE Recovery Key"),
+        "expected recovery key banner in output: {out_text}"
+    );
     assert!(out_text.contains("Installation complete!"));
 
     let st = client.get_status().unwrap();

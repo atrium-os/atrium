@@ -632,9 +632,13 @@ pub fn validate_plan_invariants(
                         }
                     }
                     BootLayout::UefiGpt => {
+                        let b_lbl = format!("atrium-boot-{suffix}");
+                        boot_gpt_label = Some(b_lbl.clone());
                         let esp_offset = ALIGNMENT_BYTES;
                         let esp_size = MIN_ESP_NEW_BYTES;
-                        let root_offset = esp_offset + esp_size;
+                        let ufs_boot_offset = esp_offset + esp_size;
+                        let ufs_boot_size = BIOS_UFS_BOOT_BYTES;
+                        let root_offset = ufs_boot_offset + ufs_boot_size;
                         let root_size = usable_end
                             .saturating_sub(root_offset)
                             .saturating_sub(backing_bytes);
@@ -649,6 +653,13 @@ pub fn validate_plan_invariants(
                                 label: Some(format!("atrium-efi-{suffix}")),
                                 offset_bytes: esp_offset,
                                 size_bytes: esp_size,
+                                existing_dev: None,
+                            });
+                            layout_preview.push(PlannedPartition {
+                                role: PlannedPartitionRole::UfsBoot,
+                                label: Some(b_lbl),
+                                offset_bytes: ufs_boot_offset,
+                                size_bytes: ufs_boot_size,
                                 existing_dev: None,
                             });
                             layout_preview.push(PlannedPartition {
@@ -1125,6 +1136,39 @@ pub fn validate_plan_invariants(
         }
     }
 
+    // Validate FDE configuration if requested.
+    if let Some(fde) = &plan.fde {
+        match fde.mode {
+            crate::FdeMode::None => {}
+            crate::FdeMode::TpmUnattended | crate::FdeMode::TpmPin | crate::FdeMode::Passphrase => {
+                if !matches!(fde.enc_suite, 1 | 2) {
+                    errors.push(format!("unsupported FDE cipher suite {}", fde.enc_suite));
+                }
+                let has_ufs_boot = layout_preview
+                    .iter()
+                    .any(|p| p.role == PlannedPartitionRole::UfsBoot);
+                if !has_ufs_boot && !matches!(boot_layout, BootLayout::BiosMbr) {
+                    errors.push("Tessera FDE requires a dedicated UfsBoot (/boot) partition".into());
+                }
+                match fde.mode {
+                    crate::FdeMode::TpmPin => {
+                        let plen = fde.pin.as_deref().map(str::len).unwrap_or(0);
+                        if !(4..=64).contains(&plen) {
+                            errors.push("FDE TPM Boot PIN must be 4..=64 bytes".into());
+                        }
+                    }
+                    crate::FdeMode::Passphrase => {
+                        let plen = fde.passphrase.as_deref().map(str::len).unwrap_or(0);
+                        if !(8..=256).contains(&plen) {
+                            errors.push("FDE passphrase must be 8..=256 bytes".into());
+                        }
+                    }
+                    crate::FdeMode::TpmUnattended | crate::FdeMode::None => {}
+                }
+            }
+        }
+    }
+
     // Align-up helper sanity check (keeps utility exercised).
     debug_assert_eq!(align_up(1, ALIGNMENT_BYTES), Some(ALIGNMENT_BYTES));
 
@@ -1246,6 +1290,7 @@ mod tests {
             zram_geli_backing_bytes: None,
             payload_source: None,
             enable_ab_roots: false,
+            fde: None,
         };
         let v = validate_plan_invariants(&plan, &disk, &uefi_fw());
         assert!(v.valid, "errors: {:?}", v.errors);
@@ -1253,15 +1298,17 @@ mod tests {
         assert!(v.zram_only_swap);
         assert!(v.dumpdev_disabled);
         assert!(v.warnings.iter().any(|w| w.code == "4KN_DRIVE"));
-        assert_eq!(v.layout_preview.len(), 2);
+        assert_eq!(v.layout_preview.len(), 3);
         assert_eq!(
             v.layout_preview[0].role,
             PlannedPartitionRole::EfiSystem { format: true }
         );
         assert!(v.layout_preview[0].size_bytes >= MIN_ESP_NEW_BYTES);
         assert_eq!(v.layout_preview[0].offset_bytes % ALIGNMENT_BYTES, 0);
-        assert_eq!(v.layout_preview[1].role, PlannedPartitionRole::TesseraRoot);
-        assert_eq!(v.layout_preview[1].offset_bytes % ALIGNMENT_BYTES, 0);
+        assert_eq!(v.layout_preview[1].role, PlannedPartitionRole::UfsBoot);
+        assert_eq!(v.layout_preview[1].size_bytes, BIOS_UFS_BOOT_BYTES);
+        assert_eq!(v.layout_preview[2].role, PlannedPartitionRole::TesseraRoot);
+        assert_eq!(v.layout_preview[2].offset_bytes % ALIGNMENT_BYTES, 0);
     }
 
     #[test]
@@ -1285,6 +1332,7 @@ mod tests {
             zram_geli_backing_bytes: None,
             payload_source: None,
             enable_ab_roots: false,
+            fde: None,
         };
         let v = validate_plan_invariants(&plan, &disk, &uefi_fw());
         assert!(!v.valid);
@@ -1351,6 +1399,7 @@ mod tests {
             zram_geli_backing_bytes: None,
             payload_source: None,
             enable_ab_roots: false,
+            fde: None,
         };
         let v = validate_plan_invariants(&plan, &disk, &uefi_fw());
         assert!(v.valid, "errors: {:?}", v.errors);
@@ -1388,6 +1437,7 @@ mod tests {
             zram_geli_backing_bytes: None,
             payload_source: None,
             enable_ab_roots: false,
+            fde: None,
         };
         let vh = validate_plan_invariants(&hostile_custom, &disk, &uefi_fw());
         assert!(!vh.valid);
@@ -1425,6 +1475,7 @@ mod tests {
             zram_geli_backing_bytes: None,
             payload_source: None,
             enable_ab_roots: false,
+            fde: None,
         };
         let v_gpt = validate_plan_invariants(&gpt_plan, &disk, &bios_fw);
         assert!(v_gpt.valid, "errors: {:?}", v_gpt.errors);
@@ -1448,6 +1499,7 @@ mod tests {
             zram_geli_backing_bytes: None,
             payload_source: None,
             enable_ab_roots: false,
+            fde: None,
         };
         let v_mbr = validate_plan_invariants(&mbr_plan, &disk, &bios_fw);
         assert!(v_mbr.valid, "errors: {:?}", v_mbr.errors);
@@ -1473,6 +1525,7 @@ mod tests {
             zram_geli_backing_bytes: None,
             payload_source: None,
             enable_ab_roots: false,
+            fde: None,
         };
         let v_huge = validate_plan_invariants(&huge_mbr, &huge_disk, &bios_fw);
         assert!(!v_huge.valid);
@@ -1524,6 +1577,7 @@ mod tests {
                 zram_geli_backing_bytes: None,
                 payload_source: None,
                 enable_ab_roots: false,
+                fde: None,
             };
             let v = validate_plan_invariants(&bad_plan, &disk, &uefi_fw());
             assert!(!v.valid, "label {bad_label:?} should fail validation");
@@ -1556,6 +1610,7 @@ mod tests {
             zram_geli_backing_bytes: None,
             payload_source: None,
             enable_ab_roots: false,
+            fde: None,
         };
         let vd = validate_plan_invariants(&dup_plan, &disk, &uefi_fw());
         assert!(!vd.valid);
@@ -1588,6 +1643,7 @@ mod tests {
             zram_geli_backing_bytes: None,
             payload_source: None,
             enable_ab_roots: false,
+            fde: None,
         };
         let vok = validate_plan_invariants(&ok_plan, &disk, &uefi_fw());
         assert!(vok.valid, "errors: {:?}", vok.errors);
@@ -1620,6 +1676,7 @@ mod tests {
             zram_geli_backing_bytes: None,
             payload_source: None,
             enable_ab_roots: false,
+            fde: None,
         };
         let vm = validate_plan_invariants(&mbr_custom, &disk, &uefi_fw());
         assert!(!vm.valid);
@@ -1650,6 +1707,7 @@ mod tests {
             zram_geli_backing_bytes: None,
             payload_source: None,
             enable_ab_roots: true,
+            fde: None,
         };
         let v = validate_plan_invariants(&plan, &disk, &uefi_fw());
         assert!(v.valid, "errors: {:?}", v.errors);
@@ -1668,6 +1726,47 @@ mod tests {
         assert!(v.root_b_gpt_label.as_deref().unwrap().starts_with("atrium-root-b-"));
         assert!(v.boot_gpt_label.as_deref().unwrap().starts_with("atrium-boot-"));
         assert!(v.data_gpt_label.as_deref().unwrap().starts_with("atrium-data-"));
+    }
+
+    #[test]
+    fn fde_plan_validation_enforces_pin_passphrase_and_ufs_boot() {
+        let id = sample_identity("nda0", 64, 512);
+        let disk = DiskInfo {
+            identity: id.clone(),
+            table_kind: PartitionTableKind::Empty,
+            partitions: vec![],
+            free_regions: vec![],
+            blocked_reason: None,
+            is_removable: false,
+        };
+        let mut plan = InstallPlan {
+            target_disk: id,
+            strategy: PartitionStrategy::GuidedErase {
+                boot_layout: BootLayout::UefiGpt,
+            },
+            account: sample_account(),
+            enable_gpu_trial: false,
+            zram_geli_backing_bytes: None,
+            payload_source: None,
+            enable_ab_roots: true,
+            fde: Some(crate::FdePlan {
+                mode: crate::FdeMode::Passphrase,
+                enc_suite: 1,
+                passphrase: Some("too-sht".into()),
+                pin: None,
+                require_root_fde: true,
+                enable_data_fde: true,
+            }),
+        };
+        let bad_pw = validate_plan_invariants(&plan, &disk, &uefi_fw());
+        assert!(!bad_pw.valid);
+
+        plan.fde.as_mut().unwrap().passphrase = Some("good-strong-passphrase".into());
+        let ok_pw = validate_plan_invariants(&plan, &disk, &uefi_fw());
+        assert!(ok_pw.valid, "errors: {:?}", ok_pw.errors);
+
+        let dbg = format!("{:?}", plan.fde);
+        assert!(!dbg.contains("good-strong-passphrase"));
     }
 
     #[test]

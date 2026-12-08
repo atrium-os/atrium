@@ -109,6 +109,15 @@ struct tessera_seal_keys;
 int tessera_volume_format_sealed(const tessera_block_io_t *io,
                                  const tessera_format_opts_t *opts,
                                  const struct tessera_seal_keys *seal);
+int tessera_volume_format_sealed_opts(const tessera_block_io_t *io,
+                                      const tessera_format_opts_t *opts,
+                                      const struct tessera_seal_keys *seal,
+                                      uint32_t extra_incompat_flags);
+struct tessera_seal_keys *tessera_seal_keys_make(uint32_t suite,
+                                                 const uint8_t vk[32],
+                                                 const uint8_t uuid[16],
+                                                 const uint8_t key_id[16],
+                                                 int *err);
 /* The same, with a recovery slot (tessera-encryption.md §7.4: type 3,
  * Argon2id, the volume key wrapped by arcad) in key_slots[0]. */
 int tessera_volume_format_sealed_recovery(const tessera_block_io_t *io,

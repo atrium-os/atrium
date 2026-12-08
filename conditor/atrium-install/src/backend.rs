@@ -881,6 +881,7 @@ impl InstallerBackend for MockBackend {
                             message: "Installation cancelled safely before disk writes".into(),
                             log_lines: vec!["[cancel] Aborted cleanly in pre-flight".into()],
                             error: Some("Cancelled by user".into()),
+                            recovery_key: None,
                         };
                         if let Ok(mut g) = inner_arc.lock() {
                             g.status.state = InstallState::Cancelled;
@@ -905,6 +906,7 @@ impl InstallerBackend for MockBackend {
                                 format!("[diag] root_gpt_label={root_label} (rollback clean)"),
                             ],
                             error: Some(err_msg.clone()),
+                            recovery_key: None,
                         };
                         if let Ok(mut g) = inner_arc.lock() {
                             g.status.state = InstallState::Failed(err_msg);
@@ -933,6 +935,7 @@ impl InstallerBackend for MockBackend {
                         message: msg.to_string(),
                         log_lines: lines.clone(),
                         error: None,
+                        recovery_key: None,
                     };
                     if let Ok(mut g) = inner_arc.lock() {
                         g.status.state = state;

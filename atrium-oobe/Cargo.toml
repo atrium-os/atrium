@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 atrium-chrome   = { path = "../atrium-chrome" }
+atrium-fde      = { path = "../atrium-fde" }
 fresco-client   = { path = "../fresco-client" }
 fresco-protocol = { path = "../fresco-protocol" }
 libc            = "0.2"

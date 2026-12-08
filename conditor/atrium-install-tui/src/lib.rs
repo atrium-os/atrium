@@ -8,11 +8,12 @@ use std::time::Duration;
 use aqueduct::Connection;
 use conditor_proto::{
     default_enable_ab_roots_for_disk, recv_event_or_response, recv_response, send_request,
-    ArmGrant, BootLayout, CancelResult, DaemonStatus, DiskList, Event, HardwareReport,
-    IncomingFrame, InstallPlan, InstallProgress, InstallState, PartitionStrategy, PlanValidation,
-    Request, Response, UserAccountConfig, WorkPersonaConfig,
+    ArmGrant, BootLayout, CancelResult, DaemonStatus, DiskList, Event, FdeMode, FdePlan,
+    HardwareReport, IncomingFrame, InstallPlan, InstallProgress, InstallState, PartitionStrategy,
+    PlanValidation, Request, Response, TpmTier, UserAccountConfig, WorkPersonaConfig,
 };
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 /// Default request timeout for non-streaming RPCs.
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -169,6 +170,9 @@ pub struct UnattendedPlanFile {
     /// Optional explicit A/B root override; defaults to `true` on UEFI GuidedErase disks >= MIN_AB_ROOTS_DISK_BYTES.
     #[serde(default)]
     pub enable_ab_roots: Option<bool>,
+    /// Optional native Tessera Full Disk Encryption plan.
+    #[serde(default)]
+    pub fde: Option<FdePlan>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -271,7 +275,7 @@ pub fn run_unattended<W: Write>(
         _ => false,
     });
 
-    let plan = InstallPlan {
+    let mut plan = InstallPlan {
         target_disk: target.identity.clone(),
         strategy,
         account: UserAccountConfig {
@@ -288,9 +292,12 @@ pub fn run_unattended<W: Write>(
         zram_geli_backing_bytes: spec.zram_geli_backing_bytes,
         payload_source: spec.payload_source,
         enable_ab_roots,
+        fde: spec.fde,
     };
 
-    let validation = client.validate_plan(plan)?;
+    let validation = client.validate_plan(plan.clone())?;
+    // Scrub local passphrase/PIN copy once validation checked; re-send inside ArmInstall/ValidatePlan isn't needed.
+    plan.fde = None;
     for w in &validation.warnings {
         let _ = writeln!(out, "[WARN {}] {}", w.code, w.message);
     }
@@ -328,6 +335,13 @@ pub fn run_unattended<W: Write>(
             let _ = writeln!(out, "    {line}");
         }
     })?;
+
+    if let Some(code) = &final_progress.recovery_key {
+        let _ = writeln!(
+            out,
+            "\nIMPORTANT — Tessera FDE Recovery Key (shown once, save offline):\n  {code}\n"
+        );
+    }
 
     if spec.auto_reboot {
         let _ = writeln!(out, "Requesting reboot...");
@@ -414,11 +428,46 @@ pub fn format_disk_list(list: &DiskList) -> String {
     s
 }
 
+/// Read a bounded secret (passphrase or PIN) from an inherited file descriptor (`>= 3`).
+pub fn read_secret_from_fd(fd: i32, max_bytes: usize) -> Result<Zeroizing<String>, String> {
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    if fd < 3 {
+        return Err(format!("refusing secret fd {fd} (< 3)"));
+    }
+    // SAFETY: Caller passes an open inherited fd >= 3; wrapping in `File` owns closing it once.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut raw = Zeroizing::new(Vec::new());
+    let mut limited = (&mut file).take((max_bytes as u64).saturating_add(2));
+    limited
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read secret fd {fd}: {e}"))?;
+    while matches!(raw.last(), Some(b'\n' | b'\r')) {
+        raw.pop();
+    }
+    if raw.len() > max_bytes {
+        return Err(format!("secret on fd {fd} exceeds {max_bytes} bytes"));
+    }
+    let s = String::from_utf8(std::mem::take(&mut *raw))
+        .map_err(|_| format!("secret on fd {fd} is not valid UTF-8"))?;
+    Ok(Zeroizing::new(s))
+}
+
 /// Interactive serial/console installer session over arbitrary `BufRead`/`Write`.
 pub fn run_interactive<R: BufRead, W: Write>(
     client: &mut InstallerClient,
     input: &mut R,
     out: &mut W,
+) -> Result<(), String> {
+    run_interactive_with_fde(client, input, out, None)
+}
+
+/// Interactive session with an optional pre-populated [`FdePlan`] from `--fde*` CLI flags.
+pub fn run_interactive_with_fde<R: BufRead, W: Write>(
+    client: &mut InstallerClient,
+    input: &mut R,
+    out: &mut W,
+    cli_fde: Option<FdePlan>,
 ) -> Result<(), String> {
     let hw = client.probe_hardware()?;
     writeln!(out, "{}", format_hardware_report(&hw)).map_err(|e| e.to_string())?;
@@ -474,7 +523,76 @@ pub fn run_interactive<R: BufRead, W: Write>(
     let timezone = prompt_line(input, out, "Timezone [UTC]: ", "UTC")?;
     let keymap = prompt_line(input, out, "Keymap [us]: ", "us")?;
 
-    let plan = InstallPlan {
+    let fde = if let Some(preset) = cli_fde {
+        Some(preset)
+    } else {
+        let tpm_capable = matches!(hw.tpm.tier, TpmTier::T | TpmTier::M);
+        let fde_prompt = if tpm_capable {
+            "Full Disk Encryption (none / tpm / tpm-pin / passphrase) [none]: "
+        } else {
+            "Full Disk Encryption (none / passphrase) [none]: "
+        };
+        let choice = prompt_line(input, out, fde_prompt, "none")?;
+        let mode = match choice.as_str() {
+            "none" => FdeMode::None,
+            "tpm" if tpm_capable => FdeMode::TpmUnattended,
+            "tpm-pin" if tpm_capable => FdeMode::TpmPin,
+            "passphrase" => FdeMode::Passphrase,
+            "tpm" | "tpm-pin" => {
+                return Err(format!("FDE mode '{choice}' requires TPM 2.0 (Tier T/M)"));
+            }
+            other => return Err(format!("unknown FDE mode '{other}'")),
+        };
+        match mode {
+            FdeMode::None => None,
+            FdeMode::TpmUnattended => Some(FdePlan {
+                mode,
+                enc_suite: 1,
+                passphrase: None,
+                pin: None,
+                require_root_fde: true,
+                enable_data_fde: true,
+            }),
+            FdeMode::TpmPin => {
+                let pin1 = prompt_secret_line(input, out, "TPM Boot PIN (4-64 chars): ")?;
+                let pin2 = prompt_secret_line(input, out, "Confirm TPM Boot PIN: ")?;
+                if pin1.as_str() != pin2.as_str() {
+                    return Err("TPM Boot PIN entries did not match".into());
+                }
+                if !(4..=64).contains(&pin1.len()) {
+                    return Err("TPM Boot PIN must be 4..=64 bytes".into());
+                }
+                Some(FdePlan {
+                    mode,
+                    enc_suite: 1,
+                    passphrase: None,
+                    pin: Some(pin1.to_string()),
+                    require_root_fde: true,
+                    enable_data_fde: true,
+                })
+            }
+            FdeMode::Passphrase => {
+                let p1 = prompt_secret_line(input, out, "Disk passphrase (8-256 chars): ")?;
+                let p2 = prompt_secret_line(input, out, "Confirm disk passphrase: ")?;
+                if p1.as_str() != p2.as_str() {
+                    return Err("Disk passphrase entries did not match".into());
+                }
+                if !(8..=256).contains(&p1.len()) {
+                    return Err("Disk passphrase must be 8..=256 bytes".into());
+                }
+                Some(FdePlan {
+                    mode,
+                    enc_suite: 1,
+                    passphrase: Some(p1.to_string()),
+                    pin: None,
+                    require_root_fde: true,
+                    enable_data_fde: true,
+                })
+            }
+        }
+    };
+
+    let mut plan = InstallPlan {
         target_disk: target.identity.clone(),
         strategy: PartitionStrategy::GuidedErase { boot_layout },
         account: UserAccountConfig {
@@ -495,9 +613,11 @@ pub fn run_interactive<R: BufRead, W: Write>(
             target.identity.size_bytes,
             None,
         ),
+        fde,
     };
 
-    let validation = client.validate_plan(plan)?;
+    let validation = client.validate_plan(plan.clone())?;
+    plan.fde = None;
     for w in &validation.warnings {
         writeln!(out, "WARNING [{}]: {}", w.code, w.message).map_err(|e| e.to_string())?;
     }
@@ -518,7 +638,7 @@ pub fn run_interactive<R: BufRead, W: Write>(
 
     let typed = prompt_line(input, out, "Confirmation: ", "")?;
     let grant = client.arm_install(validation.plan_hash, typed)?;
-    client.execute_install(grant.arm_token, |p| {
+    let final_progress = client.execute_install(grant.arm_token, |p| {
         let _ = writeln!(
             out,
             "[{}/{} {:>3}%] {}: {}",
@@ -529,6 +649,20 @@ pub fn run_interactive<R: BufRead, W: Write>(
             p.message
         );
     })?;
+
+    if let Some(code) = &final_progress.recovery_key {
+        writeln!(
+            out,
+            "\n=== Tessera FDE Recovery Key (write this down; shown once) ===\n  {code}\n"
+        )
+        .map_err(|e| e.to_string())?;
+        let _ = prompt_line(
+            input,
+            out,
+            "Press Enter after saving your recovery key: ",
+            "",
+        )?;
+    }
 
     writeln!(
         out,
@@ -554,4 +688,19 @@ fn prompt_line<R: BufRead, W: Write>(
     } else {
         Ok(trimmed.to_string())
     }
+}
+
+fn prompt_secret_line<R: BufRead, W: Write>(
+    input: &mut R,
+    out: &mut W,
+    prompt: &str,
+) -> Result<Zeroizing<String>, String> {
+    use zeroize::Zeroize;
+    write!(out, "{prompt}").map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    input.read_line(&mut line).map_err(|e| e.to_string())?;
+    let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+    line.zeroize();
+    Ok(Zeroizing::new(trimmed))
 }

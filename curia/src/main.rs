@@ -656,8 +656,11 @@ fn main() {
     let security_keys = Mutable::with_dirty(curia::security_keys::SecurityKeysSection::new(), dirty.clone());
     let (sk_tx, sk_rx) = channel::<Result<Result<Vec<curia::security_keys::KeySummary>, String>, Result<String, String>>>();
     let mut next_sk = Instant::now();
+    let fde = Mutable::with_dirty(curia::fde::DiskEncryptionSection::new(), dirty.clone());
+    let (fde_tx, fde_rx) = channel::<Result<Result<curia::fde::FdeStatus, String>, Result<String, String>>>();
+    let mut next_fde = Instant::now();
     let palette = CommandPaletteState::with_dirty(dirty.clone());
-    let view = CuriaView { updates: updates.clone(), updates_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), workspaces: workspaces.clone(), workspace_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), which: which.clone(), page: page.clone(), devs: devs.clone(), dev_scroll, secure_boot: secure_boot.clone(), sb_confirm: Mutable::with_dirty(Default::default(), dirty.clone()), gpu_trial: gpu_trial.clone(), security_keys: security_keys.clone(), sk_name: Mutable::with_dirty(Default::default(), dirty.clone()), disp: disp.clone(), disp_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), sound: sound.clone(), sound_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), game_mode: game_mode.clone(), game_mode_scroll, apps: apps.clone(), apps_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt: bt.clone(), bt_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt_code: Mutable::with_dirty(Default::default(), dirty.clone()), persona_field: Mutable::with_dirty(Default::default(), dirty.clone()), persona_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), net_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), net_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), cred: cred.clone(), size: size.clone(), printers: printers.clone(), printers_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), printer_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn: vpn.clone(), vpn_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), vpn_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn_cred: vcred.clone(), palette };
+    let view = CuriaView { updates: updates.clone(), updates_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), workspaces: workspaces.clone(), workspace_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), which: which.clone(), page: page.clone(), devs: devs.clone(), dev_scroll, secure_boot: secure_boot.clone(), sb_confirm: Mutable::with_dirty(Default::default(), dirty.clone()), gpu_trial: gpu_trial.clone(), security_keys: security_keys.clone(), sk_name: Mutable::with_dirty(Default::default(), dirty.clone()), fde: fde.clone(), fde_pin: Mutable::with_dirty(pergola::text_edit::TextEdit::new("").secret(true), dirty.clone()), disp: disp.clone(), disp_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), sound: sound.clone(), sound_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), game_mode: game_mode.clone(), game_mode_scroll, apps: apps.clone(), apps_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt: bt.clone(), bt_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt_code: Mutable::with_dirty(Default::default(), dirty.clone()), persona_field: Mutable::with_dirty(Default::default(), dirty.clone()), persona_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), net_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), net_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), cred: cred.clone(), size: size.clone(), printers: printers.clone(), printers_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), printer_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn: vpn.clone(), vpn_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), vpn_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn_cred: vcred.clone(), palette };
     let view_keys = view.clone();
     let (ptx, prx) = channel();
     let refreshing = Arc::new(AtomicBool::new(false));
@@ -835,6 +838,59 @@ fn main() {
                     curia::security_keys::Want::Remove { cred_id, name } => {
                         std::thread::spawn(move || {
                             let _ = tx.send(Err(run_remove_security_key(&cred_id, &name)));
+                        });
+                    }
+                }
+            }
+        }
+        {
+            let mut fde_sec = fde.get_cloned();
+            let mut fde_ch = false;
+            while let Ok(msg) = fde_rx.try_recv() {
+                match msg {
+                    Ok(st) => fde_sec.apply_status(st),
+                    Err(act) => fde_sec.apply_action_result(act),
+                }
+                fde_ch = true;
+            }
+            if which.get() == curia::view::Which::Devices {
+                if Instant::now() >= next_fde {
+                    next_fde = Instant::now() + Duration::from_secs(10);
+                    fde_sec.refresh();
+                }
+            } else {
+                next_fde = Instant::now();
+            }
+            let fde_wants = fde_sec.take_wants();
+            if fde_ch || !fde_wants.is_empty() {
+                fde.set(fde_sec);
+            }
+            for w in fde_wants {
+                let tx = fde_tx.clone();
+                match w {
+                    curia::fde::Want::Refresh => {
+                        std::thread::spawn(move || {
+                            let _ = tx.send(Ok(probe_fde_status()));
+                        });
+                    }
+                    curia::fde::Want::SetPin { pin } => {
+                        std::thread::spawn(move || {
+                            let _ = tx.send(Err(run_fde_set_pin(&pin)));
+                        });
+                    }
+                    curia::fde::Want::ClearPin => {
+                        std::thread::spawn(move || {
+                            let _ = tx.send(Err(run_fde_simple("clear-pin", "Cleared TPM Boot PIN.")));
+                        });
+                    }
+                    curia::fde::Want::RotateRecovery => {
+                        std::thread::spawn(move || {
+                            let _ = tx.send(Err(run_fde_simple("rotate-recovery", "Rotated FDE recovery key.")));
+                        });
+                    }
+                    curia::fde::Want::ResealTpm => {
+                        std::thread::spawn(move || {
+                            let _ = tx.send(Err(run_fde_simple("reseal-tpm", "Resealed TPM 2.0 FDE slot.")));
                         });
                     }
                 }
@@ -1672,5 +1728,94 @@ fn run_remove_security_key(cred_id: &[u8], name: &str) -> Result<String, String>
         Reply::KeyRemoved { .. } => Ok(format!("Removed \"{name}\".")),
         Reply::Refused { reason, .. } => Err(refusal_message(reason, "key removal")),
         other => Err(format!("unexpected sigillumd reply: {other:?}")),
+    }
+}
+
+fn probe_fde_status() -> Result<curia::fde::FdeStatus, String> {
+    let mut client = atrium_fde::ArcaFdeClient::connect_default()
+        .map_err(|e| format!("arcad FDE status unavailable: {e}"))?;
+    let st = client
+        .status()
+        .map_err(|e| format!("arcad FDE_STATUS failed: {e}"))?;
+    Ok(curia::fde::FdeStatus {
+        active: st.active,
+        mode: st.mode,
+        nvols: st.nvols,
+        exported: st.exported,
+        has_stored_mk: st.has_stored_mk,
+    })
+}
+
+fn run_fde_set_pin(pin: &str) -> Result<String, String> {
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let bin = std::env::var("CURIA_ATRIUM_FDE_BIN").unwrap_or_else(|_| "atrium-fde".into());
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid 2-int stack array for pipe(2).
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(format!("pipe failed: {}", std::io::Error::last_os_error()));
+    }
+    let (rfd, wfd) = (fds[0], fds[1]);
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.arg("set-pin").arg("--pin-fd").arg(rfd.to_string());
+    // SAFETY: `pre_exec` runs in child after fork before exec and clears FD_CLOEXEC on `rfd`.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(rfd, libc::F_SETFD, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().map_err(|e| {
+        // SAFETY: closing pipe fds on spawn failure.
+        unsafe {
+            libc::close(rfd);
+            libc::close(wfd);
+        }
+        format!("spawn atrium-fde: {e}")
+    })?;
+    // SAFETY: `rfd` handed to child, `wfd` wrapped in `File` for single write + close.
+    unsafe { libc::close(rfd) };
+    let write_res = {
+        let mut wf = unsafe { std::fs::File::from_raw_fd(wfd) };
+        wf.write_all(pin.as_bytes())
+    };
+    let out = child.wait_with_output().map_err(|e| format!("wait atrium-fde: {e}"))?;
+    if let Err(e) = write_res {
+        return Err(format!("write PIN pipe: {e}"));
+    }
+    if !out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if msg.is_empty() {
+            format!("atrium-fde exited with {}", out.status)
+        } else {
+            msg
+        });
+    }
+    Ok("Updated TPM Boot PIN.".into())
+}
+
+fn run_fde_simple(subcmd: &str, ok_msg: &str) -> Result<String, String> {
+    let bin = std::env::var("CURIA_ATRIUM_FDE_BIN").unwrap_or_else(|_| "atrium-fde".into());
+    let out = std::process::Command::new(&bin)
+        .arg(subcmd)
+        .output()
+        .map_err(|e| format!("atrium-fde {subcmd}: {e}"))?;
+    if !out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if msg.is_empty() {
+            format!("atrium-fde {subcmd} exited with {}", out.status)
+        } else {
+            msg
+        });
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if stdout.is_empty() {
+        Ok(ok_msg.into())
+    } else {
+        Ok(format!("{ok_msg} {stdout}"))
     }
 }

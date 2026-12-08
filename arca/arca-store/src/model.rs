@@ -104,6 +104,9 @@ pub enum Kind {
     DbscKey = 0x108,
     /// Device-bound WebAuthn passkey (P-256, non-exportable, TPM-resident when TPM present).
     DeviceBoundP256 = 0x109,
+    /// Tessera FDE master key (`FDE_MK`, 32 bytes, `tessera-fde.md`): held in the
+    /// machine store only, used solely by privileged FDE slot/HWM mutations, never released.
+    FdeMasterKey = 0x10A,
 }
 
 impl Kind {
@@ -130,6 +133,7 @@ impl Kind {
             0x107 => SmimeLegacyRsaKey,
             0x108 => DbscKey,
             0x109 => DeviceBoundP256,
+            0x10A => FdeMasterKey,
             _ => return Err(Error::Corrupt("unknown kind")),
         })
     }

@@ -584,3 +584,61 @@ fn live_ipc_against_conditord_socket_runs_full_wizard_end_to_end() {
     let _ = handle.join();
     let _ = std::fs::remove_file(&sock);
 }
+
+#[test]
+fn gui_wizard_fde_passphrase_and_recovery_key_card_gate() {
+    let (sock, _ops, shutdown, handle) = spawn_live_conditord("fde-gui");
+    let backend = Arc::new(IpcBackend::connect(&sock).expect("connect to live conditord"));
+    let (mut app, state, _) = make_demo_app(backend, false);
+    app.tick();
+
+    state.go_to_step(WizardStep::Disks);
+    state.select_disk(1);
+    // Select Passphrase FDE (index 3 when TPM capable, index 1 when Tier N).
+    let pass_idx = if state.tpm_fde_capable() { 3 } else { 1 };
+    state.fde_mode_idx.set(pass_idx);
+    state.revalidate_plan();
+    assert!(!state.can_advance_from(WizardStep::Disks));
+
+    state
+        .fde_passphrase
+        .set(TextEdit::new("correct-horse-battery-99").secret(true));
+    assert!(state.can_advance_from(WizardStep::Disks));
+    state.go_next();
+    assert_eq!(state.current_step(), WizardStep::Account);
+
+    state.go_to_step(WizardStep::Review);
+    app.tick();
+    assert!(state.validation.get_cloned().is_some_and(|v| v.valid));
+
+    state.confirm_input.set(TextEdit::new("ERASE nda0"));
+    state
+        .arm_and_start_install()
+        .expect("arm FDE install");
+    let final_st = state.wait_for_install_completion(Duration::from_secs(10));
+    assert_eq!(final_st, InstallState::Completed);
+    assert_eq!(state.current_step(), WizardStep::Complete);
+
+    assert!(
+        state.fde_recovery_key.get_cloned().is_some(),
+        "completed FDE install must surface 6x5 recovery key"
+    );
+    assert!(
+        !state.recovery_key_confirmed(),
+        "Restart Now must remain locked until recovery key is acknowledged"
+    );
+
+    app.tick();
+    assert!(app.tree().len() < 600);
+    assert_atlas_budget(app.tree(), "fde step7 recovery card");
+
+    state
+        .fde_recovery_card
+        .acknowledged
+        .set(pergola::widgets::Check::On);
+    assert!(state.recovery_key_confirmed());
+
+    shutdown.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+    let _ = std::fs::remove_file(&sock);
+}

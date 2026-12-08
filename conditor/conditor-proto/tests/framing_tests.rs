@@ -70,6 +70,7 @@ fn socket_framing_roundtrip_and_hostile_header_checks() {
         message: "Partitioning nda0".into(),
         log_lines: vec!["gpart create -s gpt nda0".into()],
         error: None,
+        recovery_key: None,
     });
     send_event(&mut server, &ev).unwrap();
     assert_eq!(

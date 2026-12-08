@@ -577,6 +577,12 @@ impl State {
             Label::Service(name) if name == sb_op::SERVICE && (0xD0..=0xD3).contains(&op) => {
                 self.secure_boot_op(op, body, &mut item)
             }
+            Label::Service(name)
+                if crate::proto::fde_op::SERVICES.contains(&name.as_str())
+                    && (0xE0..=0xE6).contains(&op) =>
+            {
+                self.fde_op(name, op, body, &mut item)
+            }
             Label::Service(name) => self.service_op(name, op, body, &mut item),
             Label::PrintWorker if op == op::TAKE_PRINT_PIN => self.take_print_pin(body),
             Label::PrintWorker if op == op::TAKE_PRINT_LOGIN => self.take_print_login(body),
@@ -970,6 +976,7 @@ impl State {
                 key
             };
 
+            let raw = self.apply_fde_arca_bind(raw)?;
             let root = RootKey::from_bytes(raw.as_ref())?;
             drop(raw);
             let store = if has_store_dir {
@@ -1016,6 +1023,7 @@ impl State {
             "arcad: WARNING the machine store's key is a file ({}), not TPM-sealed: root on this machine can read Bluetooth bonds",
             key_path.display()
         );
+        let raw = self.apply_fde_arca_bind(raw)?;
         let root = RootKey::from_bytes(raw.as_ref())?;
         drop(raw);
         let store = if has_store_dir {
@@ -1792,6 +1800,428 @@ impl State {
                 *item = Some(id);
                 tri!(store.delete(&id, &who));
                 ok(Vec::new())
+            }
+            _ => reply(status::DENIED),
+        }
+    }
+
+    fn apply_fde_arca_bind(&mut self, raw: LockedBuf) -> Result<LockedBuf, Error> {
+        let Some(kr) = self.keyring.as_mut() else {
+            return Ok(raw);
+        };
+        match kr.fde_get_arca_bind() {
+            Ok(bind) => crate::tpm::mix_machine_key_with_arca_bind(&raw, &bind.k_arca_bind),
+            Err(libc::ENOENT | libc::ENXIO | libc::ENOSYS) => Ok(raw),
+            Err(_) => Err(Error::Unsealed),
+        }
+    }
+
+    fn load_fde_mk(
+        store: &mut Store,
+        who: &Access<'_>,
+        item: &mut Option<ItemId>,
+    ) -> Result<(zeroize::Zeroizing<[u8; 32]>, [u8; 16]), Reply> {
+        use zeroize::Zeroizing;
+        let items = store.list(who).map_err(map_err)?;
+        let mut found: Option<arca_store::ItemMeta> = None;
+        for m in items {
+            if m.kind == Kind::FdeMasterKey && m.account == crate::proto::fde_op::ACCOUNT_MK {
+                if found.is_some() {
+                    return Err(reply(status::INTERNAL));
+                }
+                found = Some(m);
+            }
+        }
+        let Some(meta) = found else {
+            return Err(reply(status::NO_STORE));
+        };
+        *item = Some(meta.id);
+        if meta.scope.len() != 16 {
+            return Err(reply(status::INTERNAL));
+        }
+        let mut key_id = [0u8; 16];
+        key_id.copy_from_slice(&meta.scope);
+        let (_m, secret) = store.release(&meta.id, who, None).map_err(map_err)?;
+        if secret.as_ref().len() != 32 {
+            return Err(reply(status::INTERNAL));
+        }
+        let mut mk = Zeroizing::new([0u8; 32]);
+        mk.copy_from_slice(secret.as_ref());
+        drop(secret);
+        Ok((mk, key_id))
+    }
+
+    fn fde_op(&mut self, caller: &str, op: u16, body: &[u8], item: &mut Option<ItemId>) -> Reply {
+        use crate::proto::fde_op;
+        use atrium_tpm::crypto::fill_random;
+        use atrium_tpm::fde::{
+            encode_recovery_key, seal_passphrase_or_recovery_slot, tpm_slot_from_blob, FdeHeader,
+            FdeHwm, FDE_ARGON2_MAX_MEM_KIB, FDE_ARGON2_MAX_TIME, FDE_ARGON2_MIN_MEM_KIB,
+            FDE_ARGON2_MIN_TIME, FDE_HDR_HAS_NV_HWM, FDE_HDR_SIZE, FDE_HDR_TPM_PINNED,
+            FDE_POLICY_REF, FDE_SLOT_PASSPHRASE, FDE_SLOT_RECOVERY, FDE_SLOT_TPM2,
+        };
+        use atrium_tpm::wire::TpmsEccPoint;
+        use zeroize::Zeroizing;
+
+        if self.boot_config_failed || self.tpm_failed || self.machine.is_none() {
+            return reply(status::LOCKED);
+        }
+        let Ok(me) = Recipient::service(fde_op::SERVICES[0]) else {
+            return reply(status::UNKNOWN_PEER);
+        };
+        let who = Access {
+            persona: MACHINE_PERSONA,
+            recipient: &me,
+        };
+        let mut r = Reader::new(body);
+        macro_rules! field {
+            ($e:expr) => {
+                match $e {
+                    Ok(v) => v,
+                    Err(_) => return malformed(),
+                }
+            };
+        }
+
+        match op {
+            fde_op::FDE_STATUS => {
+                field!(r.end());
+                let has_stored_mk = {
+                    let Some(store) = self.machine.as_ref() else {
+                        return reply(status::LOCKED);
+                    };
+                    let items = tri!(store.list(&who));
+                    items.iter().any(|m| m.kind == Kind::FdeMasterKey && m.account == fde_op::ACCOUNT_MK)
+                };
+                let (active, enc_suite, nvols, exported, flags, key_id, mode) =
+                    match self.keyring.as_mut().map(|kr| kr.fde_status()) {
+                        Some(Ok(st)) => (
+                            u8::from(st.active),
+                            st.enc_suite,
+                            st.nvols,
+                            u8::from(st.exported),
+                            st.flags,
+                            st.fde_key_id,
+                            st.mode,
+                        ),
+                        Some(Err(libc::ENOENT | libc::ENXIO | libc::ENOSYS)) | None => {
+                            (0, 0, 0, 0, 0, [0u8; 16], "none".to_string())
+                        }
+                        Some(Err(_)) => return reply(status::INTERNAL),
+                    };
+                let mut w = Writer::new();
+                w.u8(active);
+                w.u8(enc_suite);
+                w.u8(nvols);
+                w.u8(exported);
+                w.u32(flags);
+                w.raw(&key_id);
+                w.str(&mode);
+                w.u8(u8::from(has_stored_mk));
+                ok(w.buf)
+            }
+            fde_op::FDE_IMPORT => {
+                field!(r.end());
+                if !matches!(caller, "atrium-oobe" | "atrium-fde") {
+                    return reply(status::DENIED);
+                }
+                let Some(kr) = self.keyring.as_mut() else {
+                    return reply(status::UNSUPPORTED);
+                };
+                let ex = match kr.fde_export_once() {
+                    Ok(v) => v,
+                    Err(libc::EALREADY) => return reply(status::EXISTS),
+                    Err(libc::ENOENT) => return reply(status::NO_STORE),
+                    Err(libc::ENOSYS) => return reply(status::UNSUPPORTED),
+                    Err(_) => return reply(status::INTERNAL),
+                };
+                let id = {
+                    let Some(store) = self.machine.as_mut() else {
+                        return reply(status::LOCKED);
+                    };
+                    let old_items = tri!(store.list(&who));
+                    for m in old_items {
+                        if m.kind == Kind::FdeMasterKey && m.account == fde_op::ACCOUNT_MK {
+                            let _ = store.delete(&m.id, &who);
+                        }
+                    }
+                    tri!(store.add(NewItem {
+                        persona: MACHINE_PERSONA,
+                        recipient: me,
+                        class: Class::AfterFirstUnlock,
+                        kind: Kind::FdeMasterKey,
+                        provenance: Provenance::ArcaGenerated,
+                        account: fde_op::ACCOUNT_MK,
+                        scope: &ex.fde_key_id,
+                        value: &*ex.fde_mk,
+                    }))
+                };
+                *item = Some(id.id);
+                let mut w = Writer::new();
+                w.raw(&ex.fde_key_id);
+                w.u8(ex.enc_suite);
+                w.u32(ex.flags);
+                ok(w.buf)
+            }
+            fde_op::FDE_SET_PIN | fde_op::FDE_CLEAR_PIN => {
+                if caller != "atrium-fde" {
+                    return reply(status::DENIED);
+                }
+                let raw_hdr = field!(r.bytes(FDE_HDR_SIZE));
+                if raw_hdr.len() != FDE_HDR_SIZE {
+                    return malformed();
+                }
+                let pin_bytes = if op == fde_op::FDE_SET_PIN {
+                    let p = field!(r.bytes(64));
+                    if !(4..=64).contains(&p.len()) {
+                        return malformed();
+                    }
+                    Some(Zeroizing::new(p.to_vec()))
+                } else {
+                    None
+                };
+                let sx = field!(r.array::<32>());
+                let sy = field!(r.array::<32>());
+                let pcr7_bound = field!(r.u8());
+                field!(r.end());
+                if !matches!(pcr7_bound, 0 | 1) {
+                    return malformed();
+                }
+                let (mk, key_id) = {
+                    let Some(store) = self.machine.as_mut() else {
+                        return reply(status::LOCKED);
+                    };
+                    match Self::load_fde_mk(store, &who, item) {
+                        Ok(v) => v,
+                        Err(rep) => return rep,
+                    }
+                };
+                let mut hdr = match FdeHeader::decode(raw_hdr) {
+                    Ok(h) => h,
+                    Err(_) => return malformed(),
+                };
+                if hdr.fde_key_id != key_id || hdr.verify_mac(raw_hdr, &mk).is_err() {
+                    return reply(status::DENIED);
+                }
+                let Some(rt) = self.tpm.as_mut() else {
+                    return reply(status::UNSUPPORTED);
+                };
+                let signer_pt = TpmsEccPoint {
+                    x: sx.to_vec(),
+                    y: sy.to_vec(),
+                };
+                let blob = match rt.seal_fde_mk(
+                    &signer_pt,
+                    FDE_POLICY_REF,
+                    pin_bytes.as_deref().map(|v| v.as_slice()),
+                    &mk,
+                ) {
+                    Ok(b) => b,
+                    Err(e) => return map_err(e),
+                };
+                hdr.srk_pub_x = blob.srk_pub_x;
+                hdr.srk_pub_y = blob.srk_pub_y;
+                hdr.flags |= FDE_HDR_TPM_PINNED | FDE_HDR_HAS_NV_HWM;
+                let slot = match tpm_slot_from_blob(&blob, pin_bytes.is_some(), pcr7_bound == 1) {
+                    Ok(s) => s,
+                    Err(_) => return reply(status::INTERNAL),
+                };
+                if hdr.upsert_slot(slot).is_err() {
+                    return reply(status::FULL);
+                }
+                let Ok(new_raw) = hdr.seal_and_encode(&mk) else {
+                    return reply(status::INTERNAL);
+                };
+                let mut w = Writer::new();
+                w.bytes(&new_raw);
+                ok(w.buf)
+            }
+            fde_op::FDE_CHANGE_PASSPHRASE => {
+                if caller != "atrium-fde" {
+                    return reply(status::DENIED);
+                }
+                let raw_hdr = field!(r.bytes(FDE_HDR_SIZE));
+                let new_pass = Zeroizing::new(field!(r.bytes(256)).to_vec());
+                let mem_kib = field!(r.u32());
+                let time = field!(r.u32());
+                field!(r.end());
+                if raw_hdr.len() != FDE_HDR_SIZE
+                    || !(8..=256).contains(&new_pass.len())
+                    || !(FDE_ARGON2_MIN_MEM_KIB..=FDE_ARGON2_MAX_MEM_KIB).contains(&mem_kib)
+                    || !(FDE_ARGON2_MIN_TIME..=FDE_ARGON2_MAX_TIME).contains(&time)
+                {
+                    return malformed();
+                }
+                let (mk, key_id) = {
+                    let Some(store) = self.machine.as_mut() else {
+                        return reply(status::LOCKED);
+                    };
+                    match Self::load_fde_mk(store, &who, item) {
+                        Ok(v) => v,
+                        Err(rep) => return rep,
+                    }
+                };
+                let mut hdr = match FdeHeader::decode(raw_hdr) {
+                    Ok(h) => h,
+                    Err(_) => return malformed(),
+                };
+                if hdr.fde_key_id != key_id || hdr.verify_mac(raw_hdr, &mk).is_err() {
+                    return reply(status::DENIED);
+                }
+                let slot = match seal_passphrase_or_recovery_slot(
+                    FDE_SLOT_PASSPHRASE,
+                    &hdr.fde_key_id,
+                    &new_pass,
+                    &mk,
+                    mem_kib,
+                    time,
+                ) {
+                    Ok(s) => s,
+                    Err(_) => return reply(status::INTERNAL),
+                };
+                if hdr.upsert_slot(slot).is_err() {
+                    return reply(status::FULL);
+                }
+                let Ok(new_raw) = hdr.seal_and_encode(&mk) else {
+                    return reply(status::INTERNAL);
+                };
+                let mut w = Writer::new();
+                w.bytes(&new_raw);
+                ok(w.buf)
+            }
+            fde_op::FDE_ROTATE_RECOVERY => {
+                if caller != "atrium-fde" {
+                    return reply(status::DENIED);
+                }
+                let raw_hdr = field!(r.bytes(FDE_HDR_SIZE));
+                let mem_kib = field!(r.u32());
+                let time = field!(r.u32());
+                field!(r.end());
+                if raw_hdr.len() != FDE_HDR_SIZE
+                    || !(FDE_ARGON2_MIN_MEM_KIB..=FDE_ARGON2_MAX_MEM_KIB).contains(&mem_kib)
+                    || !(FDE_ARGON2_MIN_TIME..=FDE_ARGON2_MAX_TIME).contains(&time)
+                {
+                    return malformed();
+                }
+                let (mk, key_id) = {
+                    let Some(store) = self.machine.as_mut() else {
+                        return reply(status::LOCKED);
+                    };
+                    match Self::load_fde_mk(store, &who, item) {
+                        Ok(v) => v,
+                        Err(rep) => return rep,
+                    }
+                };
+                let mut hdr = match FdeHeader::decode(raw_hdr) {
+                    Ok(h) => h,
+                    Err(_) => return malformed(),
+                };
+                if hdr.fde_key_id != key_id || hdr.verify_mac(raw_hdr, &mk).is_err() {
+                    return reply(status::DENIED);
+                }
+                let mut rec_raw = Zeroizing::new([0u8; 16]);
+                if fill_random(&mut *rec_raw).is_err() {
+                    return reply(status::INTERNAL);
+                }
+                let code = encode_recovery_key(&rec_raw);
+                let slot = match seal_passphrase_or_recovery_slot(
+                    FDE_SLOT_RECOVERY,
+                    &hdr.fde_key_id,
+                    &*rec_raw,
+                    &mk,
+                    mem_kib,
+                    time,
+                ) {
+                    Ok(s) => s,
+                    Err(_) => return reply(status::INTERNAL),
+                };
+                if hdr.upsert_slot(slot).is_err() {
+                    return reply(status::FULL);
+                }
+                let Ok(new_raw) = hdr.seal_and_encode(&mk) else {
+                    return reply(status::INTERNAL);
+                };
+                let mut w = Writer::new();
+                w.bytes(&new_raw);
+                w.str(&code);
+                match LockedBuf::from_slice(&w.buf) {
+                    Ok(lb) => Reply {
+                        status: status::OK,
+                        body: Body::Secret(lb),
+                    },
+                    Err(_) => reply(status::INTERNAL),
+                }
+            }
+            fde_op::FDE_UPDATE_HDR_MAC => {
+                if !matches!(caller, "atrium-fde" | "atrium-liveupd") {
+                    return reply(status::DENIED);
+                }
+                let raw_hdr = field!(r.bytes(FDE_HDR_SIZE));
+                let mut nv_counter = field!(r.u64());
+                let gen_root = field!(r.u64());
+                let gen_root_a = field!(r.u64());
+                let gen_root_b = field!(r.u64());
+                let gen_data = field!(r.u64());
+                let bump_tpm_nv = field!(r.u8());
+                field!(r.end());
+                if raw_hdr.len() != FDE_HDR_SIZE || !matches!(bump_tpm_nv, 0 | 1) {
+                    return malformed();
+                }
+                let (mk, key_id) = {
+                    let Some(store) = self.machine.as_mut() else {
+                        return reply(status::LOCKED);
+                    };
+                    match Self::load_fde_mk(store, &who, item) {
+                        Ok(v) => v,
+                        Err(rep) => return rep,
+                    }
+                };
+                let mut hdr = match FdeHeader::decode(raw_hdr) {
+                    Ok(h) => h,
+                    Err(_) => return malformed(),
+                };
+                let (k_hdr, expected_chk, _) =
+                    atrium_tpm::fde::derive_fde_subkeys(&mk, &hdr.fde_key_id);
+                if hdr.fde_key_id != key_id
+                    || !atrium_tpm::crypto::ct_eq(&expected_chk, &hdr.fde_check)
+                {
+                    return reply(status::DENIED);
+                }
+                if hdr
+                    .slots
+                    .iter()
+                    .any(|s| s.slot_type == FDE_SLOT_TPM2 && (s.tpm_pub.is_empty() || s.tpm_priv.is_empty()))
+                {
+                    return malformed();
+                }
+                if bump_tpm_nv == 1 {
+                    let Some(rt) = self.tpm.as_mut() else {
+                        return reply(status::UNSUPPORTED);
+                    };
+                    let new_nv = match rt.bump_fde_nv(hdr.tpm_nv_index) {
+                        Ok(v) => v,
+                        Err(e) => return map_err(e),
+                    };
+                    nv_counter = new_nv;
+                }
+                let Ok(new_raw) = hdr.seal_and_encode(&mk) else {
+                    return reply(status::INTERNAL);
+                };
+                let mut hwm = FdeHwm {
+                    version: atrium_tpm::fde::FDE_HWM_VERSION,
+                    fde_key_id: hdr.fde_key_id,
+                    nv_counter,
+                    gen_root,
+                    gen_root_a,
+                    gen_root_b,
+                    gen_data,
+                    hwm_mac: [0u8; 32],
+                };
+                let hwm_raw = hwm.seal_and_encode(&k_hdr);
+                let mut w = Writer::new();
+                w.bytes(&new_raw);
+                w.bytes(&hwm_raw);
+                ok(w.buf)
             }
             _ => reply(status::DENIED),
         }

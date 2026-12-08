@@ -7,16 +7,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use atrium_chrome::{
-    format_bytes_binary, PartitionKind, PartitionSegment, StepItem, StepRailState, StepState,
+    format_bytes_binary, PartitionKind, PartitionSegment, RecoveryConfirmMode,
+    RecoveryKeyCardState, StepItem, StepRailState, StepState,
 };
 use conditor_proto::{
     default_enable_ab_roots_for_disk, validate_color_token, validate_hostname, validate_keymap,
     validate_persona_name, validate_timezone, validate_username, BlockReason, BootFbSource,
-    BootLayout, CancelResult, DetectedOs, DiskInfo, DiskList, FirmwareKind, HardwareReport,
-    InstallPlan, InstallProgress, InstallStage, InstallState, MatchedGpuDriver, PartitionStrategy,
-    PlanValidation, PlannedPartition, PlannedPartitionRole, TpmTier, UserAccountConfig,
-    WorkPersonaConfig, ALIGNMENT_BYTES, BIOS_BOOT_PART_BYTES, BIOS_UFS_BOOT_BYTES,
-    GPT_USABLE_OVERHEAD_BYTES, MIN_ESP_NEW_BYTES, MIN_ROOT_BYTES,
+    BootLayout, CancelResult, DetectedOs, DiskInfo, DiskList, FdeMode, FdePlan, FirmwareKind,
+    HardwareReport, InstallPlan, InstallProgress, InstallStage, InstallState, MatchedGpuDriver,
+    PartitionStrategy, PlanValidation, PlannedPartition, PlannedPartitionRole, TpmTier,
+    UserAccountConfig, WorkPersonaConfig, ALIGNMENT_BYTES, BIOS_BOOT_PART_BYTES,
+    BIOS_UFS_BOOT_BYTES, GPT_USABLE_OVERHEAD_BYTES, MIN_ESP_NEW_BYTES, MIN_ROOT_BYTES,
 };
 use pergola::event::{Event, Key, KeyEventKind};
 use pergola::reactive::Mutable;
@@ -256,6 +257,9 @@ pub struct WizardState {
     pub custom_root_gib: Mutable<f64>,
     pub custom_zram_gib: Mutable<f64>,
     pub selected_segment: Mutable<Option<usize>>,
+    pub fde_mode_idx: Mutable<usize>,
+    pub fde_passphrase: Mutable<TextEdit>,
+    pub fde_pin: Mutable<TextEdit>,
 
     // Step 4: Account, Primary Persona & Timezone
     pub full_name: Mutable<TextEdit>,
@@ -288,6 +292,8 @@ pub struct WizardState {
 
     // Step 7: Complete & Reboot
     pub reboot_notice: Mutable<Option<String>>,
+    pub fde_recovery_key: Mutable<Option<String>>,
+    pub fde_recovery_card: RecoveryKeyCardState,
 
     // Outgoing actions queue for `main.rs` / tests
     pending_actions: Arc<Mutex<VecDeque<HostAction>>>,
@@ -352,6 +358,9 @@ impl WizardState {
             custom_root_gib: Mutable::with_dirty(64.0, dirty.clone()),
             custom_zram_gib: Mutable::with_dirty(0.0, dirty.clone()),
             selected_segment: Mutable::with_dirty(None, dirty.clone()),
+            fde_mode_idx: Mutable::with_dirty(0, dirty.clone()),
+            fde_passphrase: Mutable::with_dirty(TextEdit::new("").secret(true), dirty.clone()),
+            fde_pin: Mutable::with_dirty(TextEdit::new("").secret(true), dirty.clone()),
 
             full_name: Mutable::with_dirty(TextEdit::new("Atrium User"), dirty.clone()),
             username: Mutable::with_dirty(TextEdit::new("atrium"), dirty.clone()),
@@ -380,6 +389,8 @@ impl WizardState {
             stream: Arc::new(Mutex::new(None)),
 
             reboot_notice: Mutable::with_dirty(None, dirty.clone()),
+            fde_recovery_key: Mutable::with_dirty(None, dirty.clone()),
+            fde_recovery_card: RecoveryKeyCardState::with_dirty(dirty.clone()),
             pending_actions: Arc::new(Mutex::new(VecDeque::new())),
         };
 
@@ -626,6 +637,53 @@ impl WizardState {
         errs
     }
 
+    pub fn tpm_fde_capable(&self) -> bool {
+        self.hardware
+            .get_cloned()
+            .is_some_and(|h| matches!(h.tpm.tier, TpmTier::T | TpmTier::M))
+    }
+
+    pub fn active_fde_mode(&self) -> FdeMode {
+        if self.tpm_fde_capable() {
+            match self.fde_mode_idx.get() {
+                1 => FdeMode::TpmUnattended,
+                2 => FdeMode::TpmPin,
+                3 => FdeMode::Passphrase,
+                _ => FdeMode::None,
+            }
+        } else if self.fde_mode_idx.get() == 1 {
+            FdeMode::Passphrase
+        } else {
+            FdeMode::None
+        }
+    }
+
+    pub fn build_fde_plan(&self) -> Option<FdePlan> {
+        let mode = self.active_fde_mode();
+        if matches!(mode, FdeMode::None) {
+            return None;
+        }
+        Some(FdePlan {
+            mode,
+            enc_suite: 1,
+            passphrase: (mode == FdeMode::Passphrase)
+                .then(|| self.fde_passphrase.get_cloned().text().to_string()),
+            pin: (mode == FdeMode::TpmPin)
+                .then(|| self.fde_pin.get_cloned().text().to_string()),
+            require_root_fde: true,
+            enable_data_fde: true,
+        })
+    }
+
+    pub fn recovery_key_confirmed(&self) -> bool {
+        match self.fde_recovery_key.get_cloned() {
+            Some(code) => self
+                .fde_recovery_card
+                .is_confirmed(&code, RecoveryConfirmMode::Checkbox),
+            None => true,
+        }
+    }
+
     /// Builds the current [`InstallPlan`] from wizard selections.
     pub fn build_install_plan(&self) -> Option<InstallPlan> {
         let disk = self.selected_disk()?;
@@ -716,6 +774,7 @@ impl WizardState {
             zram_geli_backing_bytes,
             payload_source: None,
             enable_ab_roots,
+            fde: self.build_fde_plan(),
         })
     }
 
@@ -992,6 +1051,11 @@ impl WizardState {
                 }
                 match &prog.state {
                     InstallState::Completed => {
+                        if let Some(code) = prog.recovery_key {
+                            self.fde_recovery_key.set(Some(code));
+                        }
+                        self.fde_passphrase.set(TextEdit::new("").secret(true));
+                        self.fde_pin.set(TextEdit::new("").secret(true));
                         self.install_state.set(InstallState::Completed);
                         self.install_error.set(None);
                         self.rail_state.set_locked(false);
@@ -1167,10 +1231,19 @@ impl WizardState {
         match step {
             WizardStep::Welcome => true,
             WizardStep::Hardware => self.hardware.get_cloned().is_some(),
-            WizardStep::Disks => self
-                .validation
-                .get_cloned()
-                .is_some_and(|v| v.valid),
+            WizardStep::Disks => self.validation.get_cloned().is_some_and(|v| {
+                if v.valid {
+                    return true;
+                }
+                let secret_now_ready = match self.active_fde_mode() {
+                    FdeMode::Passphrase => {
+                        (8..=256).contains(&self.fde_passphrase.get_cloned().text().len())
+                    }
+                    FdeMode::TpmPin => (4..=64).contains(&self.fde_pin.get_cloned().text().len()),
+                    _ => false,
+                };
+                secret_now_ready && !v.errors.is_empty() && v.errors.iter().all(|e| e.starts_with("FDE "))
+            }),
             WizardStep::Account => self.account_validation_errors().is_empty(),
             WizardStep::Review => self.confirmation_matches(),
             WizardStep::Installing => false,

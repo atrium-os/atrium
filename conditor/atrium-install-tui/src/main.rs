@@ -5,9 +5,10 @@ use std::io;
 use std::path::PathBuf;
 
 use atrium_install_tui::{
-    format_disk_list, format_hardware_report, run_interactive, run_unattended, InstallerClient,
-    UnattendedPlanFile,
+    format_disk_list, format_hardware_report, read_secret_from_fd, run_interactive_with_fde,
+    run_unattended, InstallerClient, UnattendedPlanFile,
 };
+use conditor_proto::{FdeMode, FdePlan};
 
 enum Mode {
     Interactive,
@@ -21,6 +22,9 @@ struct Cli {
     socket: PathBuf,
     json: bool,
     mode: Mode,
+    fde_mode: Option<FdeMode>,
+    fde_passphrase_fd: Option<i32>,
+    fde_pin_fd: Option<i32>,
 }
 
 fn usage() {
@@ -33,6 +37,9 @@ fn usage() {
          \x20 --list-disks              List disks and detected OSes\n\
          \x20 --status                  Query conditord daemon status\n\
          \x20 --unattended <plan.json>  Run non-interactive install from JSON plan\n\
+         \x20 --fde <mode>              Encryption mode: none | tpm | tpm-pin | passphrase\n\
+         \x20 --fde-passphrase-fd <fd>  Inherited fd containing disk passphrase\n\
+         \x20 --fde-pin-fd <fd>         Inherited fd containing TPM Boot PIN\n\
          \x20 --json                    Emit JSON output for --probe/--list-disks/--status\n\
          \x20 -h, --help                Show this help",
         conditor_proto::DEFAULT_SOCKET_PATH
@@ -43,6 +50,9 @@ fn parse_cli() -> Result<Cli, String> {
     let mut socket = PathBuf::from(conditor_proto::DEFAULT_SOCKET_PATH);
     let mut json = false;
     let mut mode = Mode::Interactive;
+    let mut fde_mode = None;
+    let mut fde_passphrase_fd = None;
+    let mut fde_pin_fd = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -58,6 +68,30 @@ fn parse_cli() -> Result<Cli, String> {
                 let val = args.next().ok_or("--unattended requires a JSON file path")?;
                 mode = Mode::Unattended(PathBuf::from(val));
             }
+            "--fde" => {
+                let val = args.next().ok_or("--fde requires a mode")?;
+                fde_mode = Some(match val.as_str() {
+                    "none" => FdeMode::None,
+                    "tpm" => FdeMode::TpmUnattended,
+                    "tpm-pin" => FdeMode::TpmPin,
+                    "passphrase" => FdeMode::Passphrase,
+                    other => return Err(format!("unknown --fde mode '{other}'")),
+                });
+            }
+            "--fde-passphrase-fd" => {
+                let val = args.next().ok_or("--fde-passphrase-fd requires an integer fd")?;
+                fde_passphrase_fd = Some(
+                    val.parse::<i32>()
+                        .map_err(|_| format!("invalid --fde-passphrase-fd '{val}'"))?,
+                );
+            }
+            "--fde-pin-fd" => {
+                let val = args.next().ok_or("--fde-pin-fd requires an integer fd")?;
+                fde_pin_fd = Some(
+                    val.parse::<i32>()
+                        .map_err(|_| format!("invalid --fde-pin-fd '{val}'"))?,
+                );
+            }
             "--json" => json = true,
             "-h" | "--help" => {
                 usage();
@@ -66,7 +100,43 @@ fn parse_cli() -> Result<Cli, String> {
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    Ok(Cli { socket, json, mode })
+    Ok(Cli {
+        socket,
+        json,
+        mode,
+        fde_mode,
+        fde_passphrase_fd,
+        fde_pin_fd,
+    })
+}
+
+fn build_cli_fde(
+    mode: Option<FdeMode>,
+    pass_fd: Option<i32>,
+    pin_fd: Option<i32>,
+) -> Result<Option<FdePlan>, String> {
+    let Some(mode) = mode else {
+        if pass_fd.is_some() || pin_fd.is_some() {
+            return Err("--fde-passphrase-fd/--fde-pin-fd requires --fde".into());
+        }
+        return Ok(None);
+    };
+    let passphrase = match pass_fd {
+        Some(fd) => Some(read_secret_from_fd(fd, 256)?.to_string()),
+        None => None,
+    };
+    let pin = match pin_fd {
+        Some(fd) => Some(read_secret_from_fd(fd, 64)?.to_string()),
+        None => None,
+    };
+    Ok(Some(FdePlan {
+        mode,
+        enc_suite: 1,
+        passphrase,
+        pin,
+        require_root_fde: true,
+        enable_data_fde: true,
+    }))
 }
 
 fn main() {
@@ -128,20 +198,28 @@ fn main() {
             Ok(())
         }),
         Mode::Unattended(plan_path) => {
+            let cli_fde = build_cli_fde(cli.fde_mode, cli.fde_passphrase_fd, cli.fde_pin_fd);
             let text = fs::read_to_string(&plan_path)
                 .map_err(|e| format!("read '{}': {e}", plan_path.display()));
-            text.and_then(|t| {
-                let spec: UnattendedPlanFile =
-                    serde_json::from_str(&t).map_err(|e| format!("parse JSON plan: {e}"))?;
-                let mut stdout = io::stdout();
-                run_unattended(&mut client, spec, &mut stdout).map(|_| ())
+            cli_fde.and_then(|fde_override| {
+                text.and_then(|t| {
+                    let mut spec: UnattendedPlanFile =
+                        serde_json::from_str(&t).map_err(|e| format!("parse JSON plan: {e}"))?;
+                    if fde_override.is_some() {
+                        spec.fde = fde_override;
+                    }
+                    let mut stdout = io::stdout();
+                    run_unattended(&mut client, spec, &mut stdout).map(|_| ())
+                })
             })
         }
         Mode::Interactive => {
-            let stdin = io::stdin();
-            let mut reader = stdin.lock();
-            let mut stdout = io::stdout();
-            run_interactive(&mut client, &mut reader, &mut stdout)
+            build_cli_fde(cli.fde_mode, cli.fde_passphrase_fd, cli.fde_pin_fd).and_then(|cli_fde| {
+                let stdin = io::stdin();
+                let mut reader = stdin.lock();
+                let mut stdout = io::stdout();
+                run_interactive_with_fde(&mut client, &mut reader, &mut stdout, cli_fde)
+            })
         }
     };
 

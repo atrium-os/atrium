@@ -55,6 +55,8 @@ fn build_app(which: Which, size: (f32, f32)) -> (App<CuriaView>, CuriaView, Arc<
         gpu_trial: m!(Default::default()),
         security_keys: m!(Default::default()),
         sk_name: m!(Default::default()),
+        fde: m!(Default::default()),
+        fde_pin: m!(Default::default()),
         disp: m!(DispPage::new()),
         disp_scroll: m!(Default::default()),
         sound: m!(SoundPage::default()),

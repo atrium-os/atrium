@@ -11,3 +11,4 @@ aqueduct = { path = "../../aqueduct" }
 postcard = { version = "1", features = ["use-std"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
+zeroize = { version = "1", features = ["derive"] }

@@ -2005,4 +2005,47 @@ cross_persona_crossing = false
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn first_boot_maybe_import_fde_master_key_handles_inactive_and_idempotent_exists() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = temp_dir("fde-import");
+        let sock = dir.join("arcad.sock");
+
+        // Inactive FDE skips connecting cleanly.
+        assert_eq!(
+            crate::first_boot::maybe_import_fde_master_key_with(&sock, || false).unwrap(),
+            false
+        );
+
+        let listener = UnixListener::bind(&sock).unwrap();
+        let handle = std::thread::spawn(move || {
+            for st in [(0u8, vec![0u8; 21]), (10u8, Vec::new())] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut len_b = [0u8; 4];
+                stream.read_exact(&mut len_b).unwrap();
+                let n = u32::from_le_bytes(len_b) as usize;
+                let mut body = vec![0u8; n];
+                stream.read_exact(&mut body).unwrap();
+                assert_eq!(u16::from_le_bytes([body[0], body[1]]), atrium_fde::client::op::FDE_IMPORT);
+                let reply_len = (1 + st.1.len()) as u32;
+                stream.write_all(&reply_len.to_le_bytes()).unwrap();
+                stream.write_all(&[st.0]).unwrap();
+                stream.write_all(&st.1).unwrap();
+            }
+        });
+
+        assert_eq!(
+            crate::first_boot::maybe_import_fde_master_key_with(&sock, || true).unwrap(),
+            true
+        );
+        assert_eq!(
+            crate::first_boot::maybe_import_fde_master_key_with(&sock, || true).unwrap(),
+            false
+        );
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -19,6 +19,8 @@ opifex = { path = "../portcullis/opifex" }
 opifex-sheet = { path = "../opifex-sheet" }
 pergola = { path = "../pergola" }
 atrium-chrome = { path = "../atrium-chrome" }
+atrium-fde = { path = "../atrium-fde" }
+libc = "0.2"
 limen = { path = "../limen" }
 fresco-client = { path = "../fresco-client" }
 fresco-protocol = { path = "../fresco-protocol" }

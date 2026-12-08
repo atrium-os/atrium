@@ -109,6 +109,7 @@ pub fn is_forbidden_tunable(name: &str) -> bool {
         || lower.starts_with("ddb.")
         || lower.starts_with("debug.")
         || lower.starts_with("security.")
+        || lower.starts_with("atrium.fde.")
     {
         return true;
     }
@@ -459,13 +460,35 @@ impl SignedBootManifest {
     }
 }
 
+/// Compute expected post-loader SHA-256 PCR 11 digest for `mode`
+/// (`docs/spec/tessera-fde.md` §4.1):
+/// `SHA256([0u8; 32] || SHA256("atrium-fde-post-loader/1:" || mode))`.
+pub fn pcr11_posture_digest(mode: &str) -> [u8; 32] {
+    let mut ev = Vec::with_capacity(32 + mode.len());
+    ev.extend_from_slice(b"atrium-fde-post-loader/1:");
+    ev.extend_from_slice(mode.as_bytes());
+    let ev_digest = sha256(&ev);
+    let mut ext = [0u8; 64];
+    ext[32..].copy_from_slice(&ev_digest);
+    sha256(&ext)
+}
+
 /// Default PCR selection for P5 boot policy (`PCR 4`, optional `PCR 7` when
 /// Secure Boot is active, and `PCR 9` for the signed boot manifest).
 pub fn pcr_selection(include_pcr7: bool) -> Result<Vec<PcrSelection>> {
-    let sel = if include_pcr7 {
-        PcrSelection::from_pcrs(TPM_ALG_SHA256, &[4, 7, 9])?
-    } else {
-        PcrSelection::from_pcrs(TPM_ALG_SHA256, &[4, 9])?
+    pcr_selection_with_pcr11(include_pcr7, false)
+}
+
+/// PCR selection with optional `PCR 7` (Secure Boot) and optional `PCR 11` (Tessera FDE).
+pub fn pcr_selection_with_pcr11(
+    include_pcr7: bool,
+    include_pcr11: bool,
+) -> Result<Vec<PcrSelection>> {
+    let sel = match (include_pcr7, include_pcr11) {
+        (false, false) => PcrSelection::from_pcrs(TPM_ALG_SHA256, &[4, 9])?,
+        (true, false) => PcrSelection::from_pcrs(TPM_ALG_SHA256, &[4, 7, 9])?,
+        (false, true) => PcrSelection::from_pcrs(TPM_ALG_SHA256, &[4, 9, 11])?,
+        (true, true) => PcrSelection::from_pcrs(TPM_ALG_SHA256, &[4, 7, 9, 11])?,
     };
     Ok(vec![sel])
 }
@@ -476,12 +499,25 @@ pub fn compute_pcr_composite_digest(
     pcr7: Option<&[u8; 32]>,
     pcr9: &[u8; 32],
 ) -> [u8; 32] {
+    compute_pcr_composite_digest_with_pcr11(pcr4, pcr7, pcr9, None)
+}
+
+/// Compute `TPM2_PolicyPCR` `pcrDigest = SHA256(PCR4 || [PCR7 ||] PCR9 [|| PCR11])`.
+pub fn compute_pcr_composite_digest_with_pcr11(
+    pcr4: &[u8; 32],
+    pcr7: Option<&[u8; 32]>,
+    pcr9: &[u8; 32],
+    pcr11: Option<&[u8; 32]>,
+) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(pcr4);
     if let Some(p7) = pcr7 {
         h.update(p7);
     }
     h.update(pcr9);
+    if let Some(p11) = pcr11 {
+        h.update(p11);
+    }
     h.finalize().into()
 }
 
@@ -503,6 +539,17 @@ pub fn compute_offline_policy_pcr_digest(
 
 /// Validate that a `TPML_PCR_SELECTION` covers SHA-256 PCRs `{4, 9}` or `{4, 7, 9}`.
 pub fn validate_boot_pcr_selection(pcrs: &[PcrSelection]) -> Result<bool> {
+    let (include_pcr7, include_pcr11) = validate_boot_pcr_selection_ext(pcrs)?;
+    if include_pcr11 {
+        return Err(TpmError::Protocol(
+            "boot policy must not select PCR 11 for non-FDE validation",
+        ));
+    }
+    Ok(include_pcr7)
+}
+
+/// Validate that `pcrs` covers `{4, [7,] 9}` or `{4, [7,] 9, 11}`, returning `(pcr7, pcr11)`.
+pub fn validate_boot_pcr_selection_ext(pcrs: &[PcrSelection]) -> Result<(bool, bool)> {
     if pcrs.len() != 1 {
         return Err(TpmError::Protocol("boot policy must select exactly one PCR bank"));
     }
@@ -511,14 +558,14 @@ pub fn validate_boot_pcr_selection(pcrs: &[PcrSelection]) -> Result<bool> {
         return Err(TpmError::Protocol("boot policy must use SHA-256 PCR bank"));
     }
     let indices = sel.selected_indices();
-    if indices == [4, 9] {
-        Ok(false)
-    } else if indices == [4, 7, 9] {
-        Ok(true)
-    } else {
-        Err(TpmError::Protocol(
-            "boot policy must bind PCR 4, optional PCR 7, and PCR 9",
-        ))
+    match indices.as_slice() {
+        [4, 9] => Ok((false, false)),
+        [4, 7, 9] => Ok((true, false)),
+        [4, 9, 11] => Ok((false, true)),
+        [4, 7, 9, 11] => Ok((true, true)),
+        _ => Err(TpmError::Protocol(
+            "boot policy must bind PCR 4, optional PCR 7, PCR 9, and optional PCR 11",
+        )),
     }
 }
 
@@ -531,12 +578,26 @@ impl BootPolicy {
         pcr7: Option<&[u8; 32]>,
         policy_ref: &[u8],
     ) -> Result<Self> {
+        Self::sign_for_manifest_with_pcr11(sk, manifest, pcr4, pcr7, None, policy_ref)
+    }
+
+    /// Sign a `PolicyAuthorize` PCR policy optionally binding `PCR 11`
+    /// (`Some(&[0u8; 32])` for loader `boot.policy`, `Some(&pcr11_posture_digest(mode))`
+    /// for `arcad` `boot-post.policy`).
+    pub fn sign_for_manifest_with_pcr11(
+        sk: &SigningKey,
+        manifest: &BootManifest,
+        pcr4: &[u8; 32],
+        pcr7: Option<&[u8; 32]>,
+        pcr11: Option<&[u8; 32]>,
+        policy_ref: &[u8],
+    ) -> Result<Self> {
         if policy_ref.len() > MAX_POLICY_REF_LEN {
             return Err(TpmError::BoundedLimit("boot policy_ref exceeds cap"));
         }
-        let pcrs = pcr_selection(pcr7.is_some())?;
+        let pcrs = pcr_selection_with_pcr11(pcr7.is_some(), pcr11.is_some())?;
         let pcr9 = manifest.expected_pcr9();
-        let composite = compute_pcr_composite_digest(pcr4, pcr7, &pcr9);
+        let composite = compute_pcr_composite_digest_with_pcr11(pcr4, pcr7, &pcr9, pcr11);
         let approved = compute_offline_policy_pcr_digest(&pcrs, &composite)?;
         let a_hash = policy_authorize_ahash(&approved, policy_ref);
         let signature = sign_prehash_p256(sk, &a_hash)?;
@@ -561,15 +622,30 @@ impl BootPolicy {
         pcr4: &[u8; 32],
         pcr7: Option<&[u8; 32]>,
     ) -> Result<()> {
+        self.verify_for_manifest_with_pcr11(manifest, trusted_boot_keys, pcr4, pcr7, None)
+    }
+
+    /// Verify that this `BootPolicy` commits to `(pcr4, pcr7, manifest.expected_pcr9(), pcr11)`.
+    pub fn verify_for_manifest_with_pcr11(
+        &self,
+        manifest: &BootManifest,
+        trusted_boot_keys: &[VerifyingKey],
+        pcr4: &[u8; 32],
+        pcr7: Option<&[u8; 32]>,
+        pcr11: Option<&[u8; 32]>,
+    ) -> Result<()> {
         if self.release != manifest.release {
             return Err(TpmError::Crypto("boot policy release mismatch"));
         }
         if !ct_eq(&self.manifest_digest, &manifest.pcr9_digest()) {
             return Err(TpmError::Crypto("boot policy manifest digest mismatch"));
         }
-        let include_pcr7 = validate_boot_pcr_selection(&self.pcrs)?;
+        let (include_pcr7, include_pcr11) = validate_boot_pcr_selection_ext(&self.pcrs)?;
         if include_pcr7 != pcr7.is_some() {
             return Err(TpmError::Crypto("boot policy PCR 7 selection mismatch"));
+        }
+        if include_pcr11 != pcr11.is_some() {
+            return Err(TpmError::Crypto("boot policy PCR 11 selection mismatch"));
         }
         let matched_key = trusted_boot_keys.iter().any(|vk| {
             verifying_key_to_point(vk)
@@ -585,7 +661,7 @@ impl BootPolicy {
         verify_prehash_p256(&self.boot_pubkey, &a_hash, &self.signature)?;
 
         let pcr9 = manifest.expected_pcr9();
-        let composite = compute_pcr_composite_digest(pcr4, pcr7, &pcr9);
+        let composite = compute_pcr_composite_digest_with_pcr11(pcr4, pcr7, &pcr9, pcr11);
         let expected_approved = compute_offline_policy_pcr_digest(&self.pcrs, &composite)?;
         if !ct_eq(&self.approved_policy, &expected_approved) {
             return Err(TpmError::Crypto(

@@ -2284,3 +2284,218 @@ fn lockstep_cas_delta_rootfs_stage_seed_bitrot_and_negative_controls() {
     assert!(ds.remote_wire_bytes < (v2_bytes.len() as u64) / 3, "ds={ds:?}");
     assert_eq!(fs::read(&root_b_img).unwrap(), v2_bytes);
 }
+
+#[test]
+fn fde_refuses_kexec_on_tier_n_stages_policies_with_bak_and_bumps_hwm_on_commit() {
+    use atrium_liveupd::ab_boot::{
+        commit_ab_with_fde_backend, reboot_ab_with_kexec_options, RebootAbRequest,
+    };
+    use atrium_liveupd::fde::{is_fde_active, FdeUpdateBackend};
+    use atrium_tpm::fde::{
+        derive_fde_subkeys, seal_passphrase_or_recovery_slot, FdeHeader, FdeHwm, FdeVolumeEntry,
+        FDE_ARGON2_MIN_MEM_KIB, FDE_ARGON2_MIN_TIME, FDE_HDR_ROOT_REQUIRED, FDE_HDR_VERSION,
+        FDE_HWM_VERSION, FDE_NV_HWM_INDEX, FDE_ROLE_ROOT, FDE_SLOT_PASSPHRASE,
+        FDE_SUITE_XCHACHA20_POLY,
+    };
+    use std::sync::Mutex;
+
+    struct MockFdeBackend {
+        fde_mk: [u8; 32],
+        fde_key_id: [u8; 16],
+        bumps: Mutex<Vec<(u64, bool)>>,
+    }
+
+    impl FdeUpdateBackend for MockFdeBackend {
+        fn update_hdr_mac(
+            &self,
+            hdr_raw: &[u8],
+            nv_counter: u64,
+            gen_root: u64,
+            gen_root_a: u64,
+            gen_root_b: u64,
+            gen_data: u64,
+            bump_tpm_nv: bool,
+        ) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+            self.bumps.lock().unwrap().push((nv_counter, bump_tpm_nv));
+            let mut hdr = FdeHeader::decode(hdr_raw)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            let new_hdr = hdr
+                .seal_and_encode(&self.fde_mk)
+                .map_err(|e| std::io::Error::other(e))?;
+            let (k_hdr, _, _) = derive_fde_subkeys(&self.fde_mk, &self.fde_key_id);
+            let mut hwm = FdeHwm {
+                version: FDE_HWM_VERSION,
+                fde_key_id: self.fde_key_id,
+                nv_counter,
+                gen_root,
+                gen_root_a,
+                gen_root_b,
+                gen_data,
+                hwm_mac: [0; 32],
+            };
+            let new_hwm = hwm.seal_and_encode(&k_hdr);
+            Ok((new_hdr.to_vec(), new_hwm.to_vec()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = TestPaths::new(dir.path());
+    let (_sk, sk_pem, pk_pem, _key_id, bk) = gen_keypair(0x71);
+    paths.seed_slot_a_active("16.0-v1", &sk_pem, &pk_pem, dir.path(), &bk);
+
+    // Seed /boot/fde.hdr and /boot/fde.hwm at nv_counter = 1.
+    let fde_mk = [0x42u8; 32];
+    let fde_key_id = [0x11u8; 16];
+    let (k_hdr, _, _) = derive_fde_subkeys(&fde_mk, &fde_key_id);
+    let mut hdr = FdeHeader {
+        version: FDE_HDR_VERSION,
+        flags: FDE_HDR_ROOT_REQUIRED,
+        fde_key_id,
+        fde_check: [0; 32],
+        tpm_nv_index: FDE_NV_HWM_INDEX,
+        enc_suite: FDE_SUITE_XCHACHA20_POLY,
+        srk_pub_x: [0; 32],
+        srk_pub_y: [0; 32],
+        vols: vec![FdeVolumeEntry::set_label(FDE_ROLE_ROOT, [0x22; 16], [0x33; 16], "atrium-root").unwrap()],
+        slots: vec![seal_passphrase_or_recovery_slot(
+            FDE_SLOT_PASSPHRASE,
+            &fde_key_id,
+            b"test-pass-99",
+            &fde_mk,
+            FDE_ARGON2_MIN_MEM_KIB,
+            FDE_ARGON2_MIN_TIME,
+        )
+        .unwrap()],
+        hdr_mac: [0; 32],
+    };
+    let hdr_raw = hdr.seal_and_encode(&fde_mk).unwrap();
+    let mut hwm = FdeHwm {
+        version: FDE_HWM_VERSION,
+        fde_key_id,
+        nv_counter: 1,
+        gen_root: 10,
+        gen_root_a: 11,
+        gen_root_b: 0,
+        gen_data: 12,
+        hwm_mac: [0; 32],
+    };
+    let hwm_raw = hwm.seal_and_encode(&k_hdr);
+    fs::write(paths.boot_dir.join("fde.hdr"), &hdr_raw).unwrap();
+    fs::write(paths.boot_dir.join("fde.hwm"), &hwm_raw).unwrap();
+    assert!(is_fde_active(&paths.boot_dir));
+
+    // Bundle v2 includes boot.policy and boot-post.policy for co-staging.
+    let fix_v2 = create_signed_bundle(dir.path(), "16.0-v2-fde", &sk_pem, &pk_pem);
+    fs::write(fix_v2.bundle_dir.join("boot.policy"), b"BOOT_POLICY_V2").unwrap();
+    fs::write(fix_v2.bundle_dir.join("boot-post.policy"), b"BOOT_POST_V2").unwrap();
+
+    let a_bootfile = paths.boot_dir.join("kernel.A/kernel");
+    let staged = stage_ab(
+        &StageAbRequest {
+            bundle_dir: &fix_v2.bundle_dir,
+            manifest_path: &fix_v2.manifest_path,
+            sig_path: &fix_v2.sig_path,
+            boot_keys: std::slice::from_ref(&bk),
+            root: None,
+            boot_dir: &paths.boot_dir,
+            ab_state_path: &paths.ab_state_path,
+            state_path: &paths.state_path,
+            snapshot_path: &paths.snapshot_path,
+            bootfile_override: Some(a_bootfile.to_str().unwrap()),
+            reason: Some("FDE A/B upgrade".into()),
+            tpm_tier: TpmTier::N,
+            max_bundle_bytes: MAX_BUNDLE_TOTAL_BYTES,
+            rootfs_image: None,
+            rootfs_chunks_dir: None,
+            rootfs_cas_index: None,
+            rootfs_cas_store: None,
+            rootfs_seed: None,
+            slot_a_root: None,
+            slot_b_root: None,
+            fsck_bin: None,
+            mountfrom_override: None,
+            allow_file_target: false,
+        },
+        &MockKlpBackend,
+    )
+    .unwrap();
+    assert_eq!(staged.staged_slot, Slot::B);
+    assert_eq!(staged.reboot_mode, RebootMode::ColdReboot);
+    assert!(paths.boot_dir.join("nextboot.conf.bak").is_file());
+    assert_eq!(fs::read(paths.boot_dir.join("boot.policy")).unwrap(), b"BOOT_POLICY_V2");
+    assert_eq!(fs::read(paths.boot_dir.join("boot.policy.bak")).unwrap(), b"BOOT_POLICY_V2");
+    assert_eq!(fs::read(paths.boot_dir.join("boot-post.policy")).unwrap(), b"BOOT_POST_V2");
+    assert_eq!(fs::read(paths.boot_dir.join("boot-post.policy.bak")).unwrap(), b"BOOT_POST_V2");
+
+    // --kexec MUST be refused under FDE even on Tier N!
+    let kexec_err = reboot_ab_with_kexec_options(
+        &RebootAbRequest {
+            boot_dir: &paths.boot_dir,
+            ab_state_path: &paths.ab_state_path,
+            state_path: &paths.state_path,
+            snapshot_path: &paths.snapshot_path,
+            tpm_dev_path: Path::new("/nonexistent-tpm"),
+            tier_aware: true,
+            prefer_kexec: true,
+            dry_run: true,
+        },
+        &MockKlpBackend,
+        Some(TpmTier::N),
+        None,
+        false,
+    )
+    .unwrap_err();
+    assert!(matches!(kexec_err, AbBootError::RefusedFdeRequiresColdReboot(_)));
+
+    let cold_out = reboot_ab_with_kexec_options(
+        &RebootAbRequest {
+            boot_dir: &paths.boot_dir,
+            ab_state_path: &paths.ab_state_path,
+            state_path: &paths.state_path,
+            snapshot_path: &paths.snapshot_path,
+            tpm_dev_path: Path::new("/nonexistent-tpm"),
+            tier_aware: true,
+            prefer_kexec: false,
+            dry_run: true,
+        },
+        &MockKlpBackend,
+        Some(TpmTier::N),
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(cold_out.reboot_mode, "cold_reboot");
+    assert_eq!(cold_out.allowed_modes, vec!["cold_reboot".to_string()]);
+
+    // commit_ab under FDE bumps fde.hwm + TPM NV and preserves .bak copies.
+    let fde_backend = MockFdeBackend {
+        fde_mk,
+        fde_key_id,
+        bumps: Mutex::new(Vec::new()),
+    };
+    let b_bootfile = paths.boot_dir.join("kernel.B/kernel");
+    let cout = commit_ab_with_fde_backend(
+        &CommitAbRequest {
+            boot_dir: &paths.boot_dir,
+            ab_state_path: &paths.ab_state_path,
+            state_path: &paths.state_path,
+            snapshot_path: &paths.snapshot_path,
+            bootfile_override: Some(b_bootfile.to_str().unwrap()),
+            health_cmd: None,
+            opifex_bin: None,
+            skip_refresh_base: true,
+            mountfrom_override: None,
+        },
+        &MockKlpBackend,
+        &MockHealthChecker::healthy(),
+        Some(&fde_backend),
+    )
+    .unwrap();
+    assert!(matches!(cout, CommitAbOutcome::Committed { slot: Slot::B, .. }));
+    assert_eq!(*fde_backend.bumps.lock().unwrap(), vec![(2, true)]);
+    let new_hwm = FdeHwm::decode_unverified(&fs::read(paths.boot_dir.join("fde.hwm")).unwrap()).unwrap();
+    assert_eq!(new_hwm.nv_counter, 2);
+    assert!(paths.boot_dir.join("fde.hwm.bak").is_file());
+    assert!(paths.boot_dir.join("fde.hdr.bak").is_file());
+    assert!(paths.boot_dir.join("loader.conf.d/atrium-ab.conf.bak").is_file());
+}

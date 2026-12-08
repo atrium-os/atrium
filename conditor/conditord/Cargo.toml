@@ -9,7 +9,10 @@ publish.workspace = true
 [dependencies]
 aqueduct = { path = "../../aqueduct" }
 atrium-bootfb-rs = { path = "../../atrium-bootfb-rs" }
+atrium-tpm = { path = "../../arca/atrium-tpm" }
 conditor-proto = { path = "../conditor-proto" }
 libc = "0.2"
+p256 = { version = "0.13", features = ["ecdsa"] }
 portcullis-peer = { path = "../../portcullis/portcullis-peer" }
 sha2 = "0.10"
+zeroize = { version = "1", features = ["derive"] }

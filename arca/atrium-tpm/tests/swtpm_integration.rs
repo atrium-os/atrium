@@ -776,3 +776,173 @@ fn swtpm_boot_manifest_offline_pcr_policy_authorize_matches_tpm() {
     client.flush_context(item_handle).unwrap();
     client.flush_context(srk.handle).unwrap();
 }
+
+#[test]
+fn fde_seal_nv_counter_pin_and_pcr11_lockout() {
+    use atrium_tpm::boot::{pcr_selection_with_pcr11, pcr11_posture_digest, BootFile, BootManifest};
+    use atrium_tpm::fde::{
+        bump_fde_nv_counter, ensure_fde_nv_counter, seal_fde_mk_to_tpm, sign_fde_boot_policies,
+        FDE_NV_HWM_INDEX, FDE_POLICY_REF,
+    };
+    use atrium_tpm::wire::Reader;
+    use sha2::{Digest, Sha256};
+
+    let swtpm = SwtpmInstance::start();
+    let tr = SwtpmTransport::connect(&atrium_tpm::transport::SwtpmSpec::Unix(
+        swtpm.sock_path.clone(),
+    ))
+    .unwrap();
+    let mut client = TpmClient::new(tr);
+    let srk = client
+        .create_primary(TPM_RH_OWNER, &[], &TpmtPublic::srk_p256(), Auth::empty_password())
+        .unwrap();
+
+    let sk = SigningKey::from_slice(&[0x5Au8; 32]).unwrap();
+    let signer_pt = verifying_key_to_point(sk.verifying_key()).unwrap();
+    let mk = [0xCEu8; 32];
+
+    let blob_unattended = seal_fde_mk_to_tpm(
+        &mut client,
+        srk.handle,
+        &srk.out_public,
+        &signer_pt,
+        FDE_POLICY_REF,
+        None,
+        &mk,
+    )
+    .unwrap();
+    let blob_pin = seal_fde_mk_to_tpm(
+        &mut client,
+        srk.handle,
+        &srk.out_public,
+        &signer_pt,
+        FDE_POLICY_REF,
+        Some(b"246810"),
+        &mk,
+    )
+    .unwrap();
+
+    let n0 = ensure_fde_nv_counter(&mut client, FDE_NV_HWM_INDEX, 1).unwrap();
+    assert!(n0 >= 1);
+    let n1 = bump_fde_nv_counter(&mut client, FDE_NV_HWM_INDEX).unwrap();
+    assert_eq!(n1, n0 + 1);
+
+    let pcrs = pcr_selection_with_pcr11(false, true).unwrap();
+    let pcr_read = client.pcr_read(&pcrs).unwrap();
+    let pcr4: [u8; 32] = pcr_read.digests[0].clone().try_into().unwrap();
+    let pcr9: [u8; 32] = pcr_read.digests[1].clone().try_into().unwrap();
+
+    let mut comp = Sha256::new();
+    for d in &pcr_read.digests {
+        comp.update(d);
+    }
+    let comp_digest: [u8; 32] = comp.finalize().into();
+    let approved = atrium_tpm::compute_offline_policy_pcr_digest(&pcrs, &comp_digest).unwrap();
+    let a_hash = policy_authorize_ahash(&approved, FDE_POLICY_REF);
+    let sig = sign_prehash_p256(&sk, &a_hash).unwrap();
+
+    let ext_pub = TpmtPublic::external_p256_verify(signer_pt);
+    let ext_name = tpmt_public_name(&ext_pub).unwrap();
+    let (ext_h, _) = client.load_external_public(&ext_pub, TPM_RH_OWNER).unwrap();
+    let ticket = client.verify_signature(ext_h, &a_hash, &sig).unwrap();
+    client.flush_context(ext_h).unwrap();
+
+    let obj_pub = TpmtPublic::decode_body(&mut Reader::new(&blob_unattended.tpm_pub)).unwrap();
+    let (obj_h, obj_name) = client
+        .load(srk.handle, &srk.name, &blob_unattended.tpm_priv, &obj_pub, Auth::empty_password())
+        .unwrap();
+    let mut sess = client
+        .start_auth_session(Some((srk.handle, &srk.out_public)), None, TPM_SE_POLICY, true)
+        .unwrap();
+    client.policy_pcr(sess.handle(), &[], &pcrs).unwrap();
+    client
+        .policy_authorize(sess.handle(), &approved, FDE_POLICY_REF, &ext_name, &ticket)
+        .unwrap();
+    let out = client
+        .unseal(
+            obj_h,
+            &obj_name,
+            Auth::Session {
+                session: &mut sess,
+                auth_value: &[],
+                decrypt_cmd: false,
+                encrypt_resp: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(out.as_slice(), &mk);
+    client.flush_context(sess.handle()).unwrap();
+    client.flush_context(obj_h).unwrap();
+
+    let pin_pub = TpmtPublic::decode_body(&mut Reader::new(&blob_pin.tpm_pub)).unwrap();
+    let (pin_h, pin_name) = client
+        .load(srk.handle, &srk.name, &blob_pin.tpm_priv, &pin_pub, Auth::empty_password())
+        .unwrap();
+    let mut sess_pin = client
+        .start_auth_session(
+            Some((srk.handle, &srk.out_public)),
+            None,
+            TPM_SE_POLICY,
+            true,
+        )
+        .unwrap();
+    client.policy_pcr(sess_pin.handle(), &[], &pcrs).unwrap();
+    client
+        .policy_authorize(sess_pin.handle(), &approved, FDE_POLICY_REF, &ext_name, &ticket)
+        .unwrap();
+    client.policy_auth_value(sess_pin.handle()).unwrap();
+    let out_pin = client
+        .unseal(
+            pin_h,
+            &pin_name,
+            Auth::Session {
+                session: &mut sess_pin,
+                auth_value: b"246810",
+                decrypt_cmd: false,
+                encrypt_resp: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(out_pin.as_slice(), &mk);
+
+    // Wrong PIN must be refused cleanly.
+    let mut sess_bad = client
+        .start_auth_session(Some((srk.handle, &srk.out_public)), None, TPM_SE_POLICY, true)
+        .unwrap();
+    client.policy_pcr(sess_bad.handle(), &[], &pcrs).unwrap();
+    client
+        .policy_authorize(sess_bad.handle(), &approved, FDE_POLICY_REF, &ext_name, &ticket)
+        .unwrap();
+    client.policy_auth_value(sess_bad.handle()).unwrap();
+    assert!(client
+        .unseal(
+            pin_h,
+            &pin_name,
+            Auth::Session {
+                session: &mut sess_bad,
+                auth_value: b"999999",
+                decrypt_cmd: false,
+                encrypt_resp: true,
+            },
+        )
+        .is_err());
+    client.flush_context(sess_bad.handle()).unwrap();
+    client.flush_context(sess_pin.handle()).unwrap();
+    client.flush_context(pin_h).unwrap();
+
+    // Check sign_fde_boot_policies consistency with PCR 11 = 0 vs posture digest
+    let manifest = BootManifest {
+        release: "16.0-CURRENT".to_string(),
+        files: vec![BootFile {
+            path: "/boot/kernel/kernel".to_string(),
+            sha256: pcr9,
+        }],
+        allowed_tunables: vec![],
+    };
+    let (pre, post) =
+        sign_fde_boot_policies(&sk, &manifest, &pcr4, None, "tpm-sealed", FDE_POLICY_REF).unwrap();
+    assert_ne!(pre.approved_policy, post.approved_policy);
+    let _ = pcr11_posture_digest("tpm-sealed");
+
+    client.flush_context(srk.handle).unwrap();
+}

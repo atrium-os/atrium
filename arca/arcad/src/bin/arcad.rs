@@ -138,15 +138,8 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            // The machine store (§6.4) serves system services at the login
-            // screen; a failure here leaves users' stores working.
-            if let Err(e) = s.open_machine() {
-                eprintln!("arcad: machine store: {e:?}");
-            }
-            // The kernel keyring for Tessera volume keys
-            // (tessera-encryption.md §4.3), opened before serving anyone.
-            // Absent (no tessera_fs, or not this jail's): the volume ops
-            // answer UNSUPPORTED.
+            // Open the Tessera kernel keyring BEFORE `open_machine()` so FDE systems
+            // can query `TKEY_FDE_GET_ARCA_BIND` and bind `machine.tpm` to boot FDE.
             #[cfg(target_os = "freebsd")]
             {
                 let path = std::env::var("ARCA_TESSERA_KEYRING").unwrap_or_else(|_| arcad::volume::dev::PATH.into());
@@ -157,6 +150,22 @@ fn main() -> ExitCode {
                     }
                     Err(e) => eprintln!("arcad: {path}: {e}; volume keys unavailable"),
                 }
+            }
+            // Also prefer `/boot/boot-post.policy` automatically when `ARCA_BOOT_POLICY` is unset on FDE boots.
+            if std::env::var("ARCA_BOOT_POLICY").ok().is_none_or(|v| v.trim().is_empty()) {
+                let post_path = std::path::Path::new("/boot/boot-post.policy");
+                if post_path.exists() {
+                    match arcad::tpm::BootPolicyConfig::load_any_file(post_path) {
+                        Ok((_cfg, Some(v2))) if has_boot_manifest => s.set_boot_policy_v2(v2),
+                        Ok((cfg, None)) => s.set_boot_policy(cfg),
+                        _ => {}
+                    }
+                }
+            }
+            // The machine store (§6.4) serves system services at the login
+            // screen; a failure here leaves users' stores working.
+            if let Err(e) = s.open_machine() {
+                eprintln!("arcad: machine store: {e:?}");
             }
             Arc::new(Mutex::new(s))
         }

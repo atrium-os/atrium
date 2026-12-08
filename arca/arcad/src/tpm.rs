@@ -13,9 +13,10 @@ use arca_store::model::{caps, valid_persona};
 use arca_store::secret::LockedBuf;
 use arca_store::{Error, RootKey};
 use atrium_tpm::boot::{
-    compute_offline_policy_pcr_digest, compute_pcr_composite_digest, parse_root_toml_boot_keys,
-    validate_boot_pcr_selection, BootManifest, BootPolicy, SignedBootManifest,
-    MAX_BOOT_MANIFEST_BYTES, MAX_BOOT_POLICY_BYTES, MAX_ROOT_TOML_BYTES, MAX_SIG_LINE_BYTES,
+    compute_offline_policy_pcr_digest, compute_pcr_composite_digest_with_pcr11,
+    parse_root_toml_boot_keys, validate_boot_pcr_selection_ext, BootManifest, BootPolicy,
+    SignedBootManifest, MAX_BOOT_MANIFEST_BYTES, MAX_BOOT_POLICY_BYTES, MAX_ROOT_TOML_BYTES,
+    MAX_SIG_LINE_BYTES,
 };
 use atrium_tpm::crypto::{
     ct_eq, nv_public_name, pad_p256_coord, policy_authorize_ahash, sign_prehash_p256,
@@ -1210,7 +1211,8 @@ impl TpmRuntime {
     ) -> Result<BootPolicyConfig, Error> {
         let (boot_keys, manifest) = trust.verify_manifest()?;
         let pol = policy.ok_or(Error::Unsealed)?;
-        let include_pcr7 = validate_boot_pcr_selection(&pol.pcrs).map_err(map_tpm_err)?;
+        let (include_pcr7, include_pcr11) =
+            validate_boot_pcr_selection_ext(&pol.pcrs).map_err(map_tpm_err)?;
 
         let authorized_key = boot_keys.iter().any(|vk| {
             verifying_key_to_point(vk)
@@ -1229,28 +1231,44 @@ impl TpmRuntime {
         if pcr_read.selections != pol.pcrs {
             return Err(Error::Corrupt("tpm pcr_read selection mismatch"));
         }
-        let expected_count = if include_pcr7 { 3 } else { 2 };
+        let expected_count = 2 + usize::from(include_pcr7) + usize::from(include_pcr11);
         if pcr_read.digests.len() != expected_count {
             return Err(Error::Corrupt("tpm pcr_read digest count"));
         }
-        let pcr4: [u8; 32] = pcr_read.digests[0]
+        let mut idx = 0usize;
+        let pcr4: [u8; 32] = pcr_read.digests[idx]
             .as_slice()
             .try_into()
             .map_err(|_| Error::Corrupt("tpm pcr4 length"))?;
+        idx += 1;
         let pcr7: Option<[u8; 32]> = if include_pcr7 {
-            Some(
-                pcr_read.digests[1]
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| Error::Corrupt("tpm pcr7 length"))?,
-            )
+            let d: [u8; 32] = pcr_read.digests[idx]
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Corrupt("tpm pcr7 length"))?;
+            idx += 1;
+            Some(d)
         } else {
             None
         };
-        let pcr9: [u8; 32] = pcr_read.digests[expected_count - 1]
+        let pcr9: [u8; 32] = pcr_read.digests[idx]
             .as_slice()
             .try_into()
             .map_err(|_| Error::Corrupt("tpm pcr9 length"))?;
+        idx += 1;
+        let pcr11: Option<[u8; 32]> = if include_pcr11 {
+            let d: [u8; 32] = pcr_read.digests[idx]
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Corrupt("tpm pcr11 length"))?;
+            if ct_eq(&d, &[0u8; 32]) {
+                eprintln!("arcad: PCR 11 is still zero post-loader; refusing FDE unseal");
+                return Err(Error::Unsealed);
+            }
+            Some(d)
+        } else {
+            None
+        };
 
         let expected_pcr9 = manifest.expected_pcr9();
         if !ct_eq(&pcr9, &expected_pcr9) {
@@ -1259,11 +1277,22 @@ impl TpmRuntime {
         }
 
         if let Some(p2) = policy_v2 {
-            p2.verify_for_manifest(&manifest, &boot_keys, &pcr4, pcr7.as_ref())
-                .map_err(map_tpm_err)?;
+            p2.verify_for_manifest_with_pcr11(
+                &manifest,
+                &boot_keys,
+                &pcr4,
+                pcr7.as_ref(),
+                pcr11.as_ref(),
+            )
+            .map_err(map_tpm_err)?;
         }
 
-        let composite = compute_pcr_composite_digest(&pcr4, pcr7.as_ref(), &expected_pcr9);
+        let composite = compute_pcr_composite_digest_with_pcr11(
+            &pcr4,
+            pcr7.as_ref(),
+            &expected_pcr9,
+            pcr11.as_ref(),
+        );
         let expected_approved =
             compute_offline_policy_pcr_digest(&pol.pcrs, &composite).map_err(map_tpm_err)?;
         if !ct_eq(&pol.approved_policy, &expected_approved) {
@@ -1459,6 +1488,40 @@ impl TpmRuntime {
             blob.write_replace_to(&mac_path)?;
         }
         Ok(key)
+    }
+
+    /// Seal `fde_mk` to the verified TPM SRK under `PolicyAuthorize` (+ optional Boot PIN).
+    pub fn seal_fde_mk(
+        &mut self,
+        approved_policy_signer: &TpmsEccPoint,
+        policy_ref: &[u8],
+        pin: Option<&[u8]>,
+        fde_mk: &[u8; 32],
+    ) -> Result<atrium_tpm::fde::FdeTpmBlob, Error> {
+        let srk = self.create_verified_srk()?;
+        let res = atrium_tpm::fde::seal_fde_mk_to_tpm(
+            &mut self.client,
+            srk.handle,
+            &srk.out_public,
+            approved_policy_signer,
+            policy_ref,
+            pin,
+            fde_mk,
+        )
+        .map_err(map_tpm_err);
+        let _ = self.client.flush_context(srk.handle);
+        res
+    }
+
+    /// Ensure and bump the FDE monotonic anti-rollback NV counter (`0x01800041`).
+    pub fn bump_fde_nv(&mut self, nv_index: u32) -> Result<u64, Error> {
+        let _ = atrium_tpm::fde::ensure_fde_nv_counter(&mut self.client, nv_index, 1)
+            .map_err(map_tpm_err)?;
+        atrium_tpm::fde::bump_fde_nv_counter(&mut self.client, nv_index).map_err(map_tpm_err)
+    }
+
+    pub fn read_fde_nv(&mut self, nv_index: u32) -> Result<u64, Error> {
+        atrium_tpm::fde::read_fde_nv_counter(&mut self.client, nv_index).map_err(map_tpm_err)
     }
 
     /// Compute a trial `PolicyPCR` digest for `pcrs` against the live TPM's current PCRs.
@@ -1899,6 +1962,19 @@ impl TpmRuntime {
     pub fn client_mut(&mut self) -> &mut TpmClient<ArcaTransport> {
         &mut self.client
     }
+}
+
+/// Bind `arcad`'s machine store key to kernel FDE unlock (`K_arca_bind`,
+/// `docs/spec/tessera-fde.md` §3.1) so `machine.tpm` cannot unseal standalone.
+pub fn mix_machine_key_with_arca_bind(
+    raw: &LockedBuf,
+    k_arca_bind: &[u8; 32],
+) -> Result<LockedBuf, Error> {
+    let hk = Hkdf::<Sha256>::new(Some(k_arca_bind), raw.as_ref());
+    let mut mixed = LockedBuf::zeroed(32)?;
+    hk.expand(b"atrium-arca-machine-fde/v1", mixed.as_mut())
+        .map_err(|_| Error::Unsealed)?;
+    Ok(mixed)
 }
 
 #[cfg(test)]

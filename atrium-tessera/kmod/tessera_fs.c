@@ -105,7 +105,7 @@ MALLOC_DEFINE(M_TESSERA, "tessera", "Tessera filesystem");
  * before triggering the mutation you want to "crash" mid-commit,
  * then umount + remount and observe the replay log line.
  */
-static SYSCTL_NODE(_kern, OID_AUTO, tessera,
+SYSCTL_NODE(_kern, OID_AUTO, tessera,
     CTLFLAG_RW | CTLFLAG_MPSAFE, NULL, "Tessera filesystem");
 /* Which on-disk decoders this module was built with (D3,
  * atrium-tessera/docs/rust-decoders.md): "rust", or "c" for a
@@ -6128,9 +6128,7 @@ tessera_fs_move_ok(struct tessera_mount *tmp_, uint64_t from_dir,
 static int
 tessera_fs_dedup_is_deferred(struct tessera_mount *tmp_, uint32_t owner_inode_no)
 {
-	/* Not on a sealed volume yet: the dead-extent log is not sealed. */
-	if (tmp_->quota_nnonglobal == 0 || owner_inode_no == 0 ||
-	    tmp_->seal != NULL)
+	if (tmp_->quota_nnonglobal == 0 || owner_inode_no == 0)
 		return (0);
 
 	tessera_inode_record_t ino;
@@ -8458,6 +8456,16 @@ tessera_mountfs(struct vnode *devvp, struct mount *mp, uint64_t requested_gen,
 		if (err != 0)
 			goto fail_close;
 	}
+	err = tessera_keyring_fde_check_mount((mp->mnt_flag & MNT_ROOTFS) != 0,
+	    mp->mnt_stat.f_mntonname, seal != NULL, active->volume_uuid);
+	if (err != 0) {
+		if (seal != NULL) {
+			tessera_seal_keys_clear(seal);
+			zfree(seal, M_TESSERA);
+			seal = NULL;
+		}
+		goto fail_close;
+	}
 
 	if (active->version_major != 1 ||
 	    active->sector_size  != TESSERA_SECTOR_SIZE) {
@@ -9445,6 +9453,8 @@ tessera_mount_impl(struct mount *mp)
 				 * disk so the recovery is durable. */
 				tessera_fs_journal_setup(tmp_);
 				(void)tessera_fs_reap_unlinked(tmp_);
+				if (tmp_->n_const_hashes == 0)
+					tessera_fs_seed_constant_manifests(tmp_);
 				/* Clear MNT_RDONLY ourselves — the generic mount
 				 * code leaves the flag to the fs (FFS does the same
 				 * in its MNT_UPDATE handler). Without this the mount

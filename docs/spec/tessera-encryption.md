@@ -780,14 +780,12 @@ None of that can wait for an Arca key, because Arca runs from it. So:
   `machine.key` on a machine without a TPM (and so the machine store: Bluetooth bonds,
   Wi-Fi passphrases), and change the OS itself.
 
-Closing that is a boot question: either GELI under the Tessera root (the loader asks for
-a passphrase or a TPM-sealed key), or this spec's sealed format applied to the root, with
-the loader given the key by the TPM (FreeBSD's loader has no TPM support today), and
-verified boot. That is the "full disk encryption" layer. It would add to these layers
-rather than replace them: FDE gives one key for the whole machine at boot, while this
-design gives keys per person, persona and stick, crypto-erase, authenticated contents and
-rollback checks. *Recommend a short follow-up spec on the system disk once the TPM work
-(Arca A4) starts.*
+Closing that is a boot question, now specified in [tessera-fde.md](tessera-fde.md)
+(Native Sealed Tessera FDE with PCR 11 sealing, TPM salted-CFB loader unlock,
+and hardened read-only UFS `/boot`, completing [tpm-boot.md](tpm-boot.md) P7).
+It adds to these layers rather than replacing them: FDE gives one machine key
+for `/` and `/var` unlocked at boot, while this design gives keys per person,
+persona and stick, crypto-erase, authenticated contents and rollback checks.
 
 ## 12. Not in this spec
 
