@@ -489,22 +489,35 @@ impl PortcullisLeaseClient {
     }
 
     fn send_req(&mut self, req: &PortcullisReq) -> io::Result<()> {
-        let res = (|| -> io::Result<()> {
-            let stream = self.ensure_conn()?;
-            write_json_line(stream, req)?;
-            match read_json_line::<PortcullisResp>(stream)? {
-                PortcullisResp::Ok => Ok(()),
-                PortcullisResp::Error { message } => Err(io::Error::other(message)),
-                other => Err(io::Error::new(
+        let stream = match self.ensure_conn() {
+            Ok(s) => s,
+            Err(e) => {
+                self.conn = None;
+                return Err(e);
+            }
+        };
+        if let Err(e) = write_json_line(stream, req) {
+            self.conn = None;
+            return Err(e);
+        }
+        match read_json_line::<PortcullisResp>(stream) {
+            Ok(PortcullisResp::Ok) => Ok(()),
+            // Keep the persistent socket open on structured policy/validation errors
+            // (e.g. network.qos_no_routed_net on an isolated build jail) so other jails'
+            // active rctl/dummynet leases are not torn down by a spurious EOF.
+            Ok(PortcullisResp::Error { message }) => Err(io::Error::other(message)),
+            Ok(other) => {
+                self.conn = None;
+                Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("unexpected portcullis reply: {other:?}"),
-                )),
+                ))
             }
-        })();
-        if res.is_err() {
-            self.conn = None;
+            Err(e) => {
+                self.conn = None;
+                Err(e)
+            }
         }
-        res
     }
 
     fn apply_or_refresh(&mut self, lease: &FocusLease) {

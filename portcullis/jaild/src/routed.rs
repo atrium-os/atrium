@@ -328,17 +328,29 @@ pub fn configure_dummynet_bulk(bw_kbps: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Ordered `dnctl(8)` delete argv vectors (`dnctl <kind> delete <id>`,
+/// deleting child queues before schedulers and schedulers before pipes). Note:
+/// `dnctl` rejects ipfw's `-q` option (`getopt` accepts only `hns:v`) and
+/// expects the verb `delete` before the numeric id.
+pub fn dummynet_flush_argvs() -> Vec<Vec<String>> {
+    [
+        ("queue", GAMEMODE_QUEUE_PRIO),
+        ("sched", GAMEMODE_PIPE_PRIO_BASE),
+        ("pipe", GAMEMODE_PIPE_PRIO_BASE),
+        ("sched", GAMEMODE_PIPE_BULK),
+        ("pipe", GAMEMODE_PIPE_BULK),
+    ]
+    .into_iter()
+    .map(|(kind, id)| vec![kind.to_string(), "delete".to_string(), id.to_string()])
+    .collect()
+}
+
 /// Best-effort flush of transient Game Mode dummynet pipes/queues/schedulers
 /// on revert, TTL expiry, EOF, or jaild startup.
 pub fn flush_gamemode_dummynet() {
-    for (kind, id) in [
-        ("queue", GAMEMODE_QUEUE_PRIO),
-        ("pipe", GAMEMODE_PIPE_PRIO_BASE),
-        ("sched", GAMEMODE_PIPE_PRIO_BASE),
-        ("pipe", GAMEMODE_PIPE_BULK),
-        ("sched", GAMEMODE_PIPE_BULK),
-    ] {
-        let _ = sh("dnctl", &["-q", kind, &id.to_string(), "delete"]);
+    for argv in dummynet_flush_argvs() {
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let _ = sh("dnctl", &refs);
     }
 }
 
@@ -728,5 +740,22 @@ mod tests {
         assert_eq!(validate_bulk_bw_kbps(None), Ok(DEFAULT_BULK_BW_KBPS));
         assert!(validate_bulk_bw_kbps(Some(1)).is_err());
         assert!(validate_bulk_bw_kbps(Some(MAX_BULK_BW_KBPS + 1)).is_err());
+    }
+
+    #[test]
+    fn dummynet_flush_deletes_queue_then_sched_then_pipe_with_verb_before_id() {
+        let argvs = dummynet_flush_argvs();
+        assert_eq!(
+            argvs,
+            vec![
+                vec!["queue", "delete", "101"],
+                vec!["sched", "delete", "100"],
+                vec!["pipe", "delete", "100"],
+                vec!["sched", "delete", "102"],
+                vec!["pipe", "delete", "102"],
+            ],
+            "dnctl requires queue -> sched -> pipe delete order without -q"
+        );
+        assert!(argvs.iter().all(|a| !a.iter().any(|s| s == "-q")), "dnctl rejects -q");
     }
 }

@@ -137,12 +137,12 @@ pub fn serve(
         /* Clear any leftover Game Mode transient dummynet/pf/rctl state from
          * an unexpected jaild restart and restore stored manifest ceilings. */
         if !dry_run {
-            crate::routed::flush_gamemode_dummynet();
             for net in &state.routed_nets {
                 if let Err(e) = crate::routed::load_anchor(&net.jail_name, &net.epair_a, net.slot, net.grants.as_ref()) {
                     warn!("jaild: startup reload anchor {}: {e}", net.jail_name);
                 }
             }
+            crate::routed::flush_gamemode_dummynet();
             let clear_all = RctlLimits {
                 memoryuse_mb: Some(1),
                 pcpu: Some(1),
@@ -2998,6 +2998,7 @@ fn handle_set_gamemode_rctl(
             let cleared = diff_cleared_fields(&prev.limits, &effective);
             if !cleared.is_empty() {
                 if let Err(e) = ffi::restore_jail_rctl_limits(&jail.name, &ceilings, &cleared) {
+                    warn!("jaild: SetGameModeRctl restore_jail_rctl_limits {}: {e}", jail.name);
                     return Response::SyscallFailed {
                         name: "restore_jail_rctl_limits".into(),
                         errno: e.raw_os_error().unwrap_or(0),
@@ -3008,6 +3009,7 @@ fn handle_set_gamemode_rctl(
         }
         if !effective.is_empty() {
             if let Err(e) = ffi::set_jail_rctl_limits(&jail.name, &effective) {
+                warn!("jaild: SetGameModeRctl set_jail_rctl_limits {}: {e}", jail.name);
                 return Response::SyscallFailed {
                     name: "set_jail_rctl_limits".into(),
                     errno: e.raw_os_error().unwrap_or(0),
@@ -3015,6 +3017,7 @@ fn handle_set_gamemode_rctl(
                 };
             }
         }
+        info!("jaild: SetGameModeRctl {} (gen={}) -> {effective:?}", jail.name, jail.jail_gen);
     }
 
     leases.rctl.insert(
@@ -3094,6 +3097,7 @@ fn handle_set_gamemode_net_qos(
             NetQosTier::BulkCap => crate::routed::configure_dummynet_bulk(bw_kbps),
         };
         if let Err(e) = cfg_res {
+            warn!("jaild: SetGameModeNetQos dnctl {}: {e}", jail.name);
             return Response::SyscallFailed {
                 name: "dnctl".into(),
                 errno: e.raw_os_error().unwrap_or(0),
@@ -3107,12 +3111,14 @@ fn handle_set_gamemode_net_qos(
             net.grants.as_ref(),
             Some(lease.spec()),
         ) {
+            warn!("jaild: SetGameModeNetQos pfctl {}: {e}", jail.name);
             return Response::SyscallFailed {
                 name: "pfctl".into(),
                 errno: e.raw_os_error().unwrap_or(0),
                 msg: format!("{e}"),
             };
         }
+        info!("jaild: SetGameModeNetQos {} (gen={}) -> {:?}", jail.name, jail.jail_gen, req.tier);
     }
 
     leases.net_qos.insert(jail.name.clone(), lease);

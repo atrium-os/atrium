@@ -42,7 +42,8 @@ pub const HUD_PILL_ACTIVE_TEXT: &str = "Game Mode active \u{00b7} Super+G";
 pub const HUD_PILL_OFF_TEXT: &str = "Game Mode off";
 
 /// Default telemetry JSON file read for the optional `game_mode_hud` overlay.
-pub const DEFAULT_TELEMETRY_PATH: &str = "/var/run/atrium/frescod/stutter-stats.json";
+pub const DEFAULT_TELEMETRY_PATH: &str = "/var/run/atrium/fresco-stats/stutter.json";
+const LEGACY_TELEMETRY_PATH: &str = "/var/run/atrium/frescod/stutter-stats.json";
 
 /// Maximum telemetry snapshot file size (`16 KiB`).
 pub const MAX_TELEMETRY_BYTES: usize = 16 * 1024;
@@ -51,7 +52,7 @@ pub const MAX_TELEMETRY_BYTES: usize = 16 * 1024;
 pub const PERF_HUD_FALLBACK_TEXT: &str = "GM \u{00b7} HUD active";
 
 /// Resolve telemetry snapshot path (`$FORUM_STUTTER_TELEMETRY` ->
-/// `$FRESCOD_FRAME_STATS_JSON` -> default).
+/// `$FRESCOD_FRAME_STATS_JSON` -> `/var/run/atrium/fresco-stats/stutter.json`).
 pub fn default_telemetry_path() -> PathBuf {
     for var in ["FORUM_STUTTER_TELEMETRY", "FRESCOD_FRAME_STATS_JSON"] {
         if let Ok(p) = std::env::var(var) {
@@ -60,7 +61,15 @@ pub fn default_telemetry_path() -> PathBuf {
             }
         }
     }
-    PathBuf::from(DEFAULT_TELEMETRY_PATH)
+    let primary = PathBuf::from(DEFAULT_TELEMETRY_PATH);
+    if std::fs::symlink_metadata(&primary).is_ok() {
+        return primary;
+    }
+    let legacy = PathBuf::from(LEGACY_TELEMETRY_PATH);
+    if std::fs::symlink_metadata(&legacy).is_ok() {
+        return legacy;
+    }
+    primary
 }
 
 /// Default socket I/O timeout so `forum-wm`'s 60 Hz poller never stalls on a hung peer.
@@ -1194,6 +1203,66 @@ mod tests {
         std::fs::remove_file(&tele).unwrap();
         std::os::unix::fs::symlink(&real, &tele).unwrap();
         assert_eq!(build_perf_hud(true, active_st, &tele).text, PERF_HUD_FALLBACK_TEXT);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn e2e_frescod_snapshot_drives_forum_wm_perf_hud_and_clears_on_release_lock_and_config_off() {
+        let dir = std::env::temp_dir().join(format!("forum-wm-e2e-hud-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stutter_json = dir.join("stutter.json");
+
+        // Exact JSON emitted by `frescod::frame_stats::StutterAttributionSnapshot::to_json()`.
+        std::fs::write(
+            &stutter_json,
+            r#"{"total_frames":100,"missed_vblanks":0,"direct_scanout_frames":100,"composed_frames":0,"target_period_us":8333,"p50_ms":8.333,"p95_ms":8.900,"p99_ms":9.200,"p99_9_ms":9.500,"max_ms":9.500,"last_frame_ms":8.333,"sample_count":100}"#,
+        )
+        .unwrap();
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut gm = GameModeController::new(Box::new(MockSink {
+            sent: Arc::clone(&sent),
+            deny_next: false,
+        }));
+        let t0 = Instant::now();
+        let mut ctx = base_ctx(11);
+        ctx.focused_output_id = 1;
+
+        // Activate Game Mode with `game_mode_hud = true`.
+        let st_active = gm.tick(&ctx, t0);
+        assert!(st_active.active);
+        let hud = build_perf_hud(true, st_active, &stutter_json);
+        assert!(hud.visible && hud.non_focusable && hud.output_id == 1);
+        assert_eq!(hud.text, "GM \u{00b7} 120 fps \u{00b7} p99 9.2 ms \u{00b7} smooth");
+
+        // Config flips `game_mode_hud = false` -> immediate hidden state.
+        assert_eq!(
+            build_perf_hud(false, gm.status(), &stutter_json),
+            PerfHudState::hidden()
+        );
+
+        // Seat locks while `game_mode_hud = true` -> Game Mode revokes -> immediate hidden state.
+        let mut locked = ctx.clone();
+        locked.seat_unlocked = false;
+        let st_locked = gm.tick(&locked, t0 + Duration::from_millis(50));
+        assert!(!st_locked.active);
+        assert_eq!(
+            build_perf_hud(true, st_locked, &stutter_json),
+            PerfHudState::hidden()
+        );
+
+        // Re-activate manually and then release via toggle -> immediate hidden state.
+        let st_re = gm.toggle_manual(&ctx, t0 + Duration::from_millis(100));
+        assert!(st_re.active);
+        assert!(build_perf_hud(true, st_re, &stutter_json).visible);
+        let st_off = gm.toggle_manual(&ctx, t0 + Duration::from_millis(150));
+        assert!(!st_off.active);
+        assert_eq!(
+            build_perf_hud(true, st_off, &stutter_json),
+            PerfHudState::hidden()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

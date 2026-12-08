@@ -1365,3 +1365,124 @@ keep_responsive = true
     fre_t.join().unwrap();
     pra_t.join().unwrap();
 }
+
+#[test]
+fn portcullis_error_reply_keeps_persistent_socket_open() {
+    let dir = TempDir::new("port-persist");
+    let port_sock = dir.path.join("port.sock");
+    let listener = UnixListener::bind(&port_sock).unwrap();
+
+    let accepts = Arc::new(AtomicU64::new(0));
+    let eof_teardowns = Arc::new(AtomicU64::new(0));
+    let active_ops = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let acc_c = accepts.clone();
+    let eof_c = eof_teardowns.clone();
+    let ops_c = active_ops.clone();
+
+    let srv = std::thread::spawn(move || {
+        while let Ok((mut s, _)) = listener.accept() {
+            let conn_no = acc_c.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            let mut held_any = false;
+            loop {
+                line.clear();
+                match r.read_line(&mut line) {
+                    Ok(0) | Err(_) => {
+                        if held_any {
+                            eof_c.fetch_add(1, Ordering::Relaxed);
+                        }
+                        break;
+                    }
+                    Ok(_) => {
+                        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let op = v["op"].as_str().unwrap();
+                        match op {
+                            "hello" => {
+                                writeln!(s, r#"{{"kind":"hello","version":1}}"#).unwrap();
+                            }
+                            "govern_game_mode_net_qos"
+                                if v["jail_name"].as_str() == Some("system-fabrica-1") =>
+                            {
+                                writeln!(
+                                    s,
+                                    r#"{{"kind":"error","message":"policy denied: network.qos_no_routed_net"}}"#
+                                )
+                                .unwrap();
+                            }
+                            "govern_game_mode_rctl"
+                            | "govern_game_mode_net_qos"
+                            | "govern_clear_game_mode_rctl"
+                            | "govern_clear_game_mode_net_qos" => {
+                                held_any = true;
+                                ops_c.lock().unwrap().push(format!(
+                                    "c{conn_no}:{op}:{}",
+                                    v["jail_name"].as_str().unwrap_or("")
+                                ));
+                                writeln!(s, r#"{{"kind":"ok"}}"#).unwrap();
+                            }
+                            _ => {
+                                writeln!(s, r#"{{"kind":"error","message":"unknown"}}"#).unwrap();
+                            }
+                        }
+                    }
+                }
+            }
+            if conn_no == 1 {
+                break;
+            }
+        }
+    });
+
+    let mut client = PortcullisLeaseClient::new(port_sock);
+    let lease = FocusLease {
+        lease_id: 77,
+        owner: "alice".into(),
+        persona: None,
+        focused_uid: 50_010,
+        game_jail: ("app-org-atrium-game".into(), 101),
+        worker_jails: vec![],
+        worker_uids: vec![],
+        companion_uids: vec![],
+        companion_jails: vec![],
+        background_jails: vec![
+            ("app-org-atrium-navigator".into(), 104),
+            ("system-fabrica-1".into(), 501),
+        ],
+        tier2_allow: vec![],
+        background_io_shaping: true,
+        background_net_shaping: true,
+        surface_id: 1,
+        output_id: 1,
+        profile: LeaseProfile::InteractiveRealtime,
+        target_period_us: 8_333,
+        activated_by: ActivationSource::Manual,
+        ttl_ms: 8_000,
+    };
+
+    client.apply(&lease);
+    assert_eq!(
+        accepts.load(Ordering::Relaxed),
+        1,
+        "structured PortcullisResp::Error must not drop persistent socket"
+    );
+    assert_eq!(eof_teardowns.load(Ordering::Relaxed), 0);
+
+    client.refresh(&lease);
+    assert_eq!(accepts.load(Ordering::Relaxed), 1);
+    assert_eq!(eof_teardowns.load(Ordering::Relaxed), 0);
+
+    client.revoke(&lease);
+    assert_eq!(accepts.load(Ordering::Relaxed), 1);
+
+    drop(client);
+    srv.join().unwrap();
+    assert_eq!(eof_teardowns.load(Ordering::Relaxed), 1);
+
+    let ops = active_ops.lock().unwrap();
+    assert!(ops.contains(&"c1:govern_game_mode_net_qos:app-org-atrium-game".to_string()));
+    assert!(ops.contains(&"c1:govern_game_mode_rctl:app-org-atrium-navigator".to_string()));
+    assert!(ops.contains(&"c1:govern_game_mode_rctl:system-fabrica-1".to_string()));
+    assert!(ops.contains(&"c1:govern_clear_game_mode_net_qos:app-org-atrium-game".to_string()));
+}

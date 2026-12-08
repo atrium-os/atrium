@@ -103,31 +103,22 @@ fn jail_full_ns() -> std::collections::HashMap<i32, u64> {
 }
 
 // ── /dev/pressure: the jailed sensing path ──────────────────────────────────
-// PRESSURE_GET delivers every jail's RSS + PSI in one ioctl, keyed by NAME, so a
-// jailed memfed (which can't run host `rctl -u`/`jls`, nor resolve sibling jids)
-// reads all its budgeting inputs from this one granted device. Layout MUST match
-// `struct pressure_jail_stat` / `struct pressure_snapshot` in <sys/pressure.h>.
-//
-// KERNEL PREREQUISITE (freebsd-src kernel source is outside this workspace):
-// `/dev/pressure` currently exposes a fixed `PRESSURE_MAX_JAILS = 16` static
-// array without recycling slots from destroyed ephemeral jails. Once >16 jails
-// exist (or churn fills all 16 slots), `s.njails >= PRESSURE_MAX_JAILS` causes
-// later jails (including Tier U0 game / worker jails) to drop from `PRESSURE_GET`.
-// Kernel `kern_pressure.c` + `<sys/pressure.h>` must reclaim exited-jail slots on
-// jail teardown and raise/expand the slot cap. Userspace detects saturation here
-// and warns loudly.
-const PRESSURE_MAX_JAILS: usize = 16;
+// PRESSURE_GET delivers up to 64 jails' RSS + PSI in one ioctl, keyed by NAME,
+// with automatic ENOTTY fallback to legacy PRESSURE_GET_V1 (16-jail ABI) on
+// older kernels. Layout MUST match `struct pressure_jail_stat`,
+// `struct pressure_snapshot`, and `struct pressure_snapshot_v1` in <sys/pressure.h>.
+const PRESSURE_MAX_JAILS: usize = 64;
+const PRESSURE_MAX_JAILS_V1: usize = 16;
 const PRESSURE_JAIL_NAME: usize = 64;
 static PRESSURE_SATURATED_WARNED: AtomicBool = AtomicBool::new(false);
 
-fn check_pressure_saturation(njails: u32) -> bool {
-    let saturated = (njails as usize) >= PRESSURE_MAX_JAILS;
+fn check_pressure_saturation(njails: u32, cap: usize) -> bool {
+    let saturated = (njails as usize) >= cap;
     if saturated {
         if !PRESSURE_SATURATED_WARNED.swap(true, Ordering::Relaxed) {
             eprintln!(
-                "memfed: WARNING /dev/pressure reached {PRESSURE_MAX_JAILS}-jail static slot cap \
-                 (njails={njails}); new jails may be omitted until kernel kern_pressure.c slot \
-                 reclamation and cap lift land"
+                "memfed: WARNING /dev/pressure reached {cap}-jail slot cap \
+                 (njails={njails}); new jails may be omitted"
             );
         }
     } else {
@@ -164,11 +155,49 @@ struct PressureSnapshot {
     jails: [PressureJailStat; PRESSURE_MAX_JAILS],
 }
 
-const fn pressure_get_ioctl() -> libc::c_ulong {
+#[repr(C)]
+struct PressureSnapshotV1 {
+    some_ns: u64,
+    full_ns: u64,
+    some_avg10: u32,
+    some_avg60: u32,
+    some_avg300: u32,
+    full_avg10: u32,
+    full_avg60: u32,
+    full_avg300: u32,
+    nstalled: i32,
+    njails: u32,
+    jails: [PressureJailStat; PRESSURE_MAX_JAILS_V1],
+}
+
+const _: () = assert!(std::mem::size_of::<PressureSnapshot>() <= 8191);
+const _: () = assert!(std::mem::size_of::<PressureSnapshotV1>() <= 8191);
+
+const fn encode_pressure_ior(size: usize) -> libc::c_ulong {
     const IOC_OUT: libc::c_ulong = 0x4000_0000;
     const IOCPARM_MASK: libc::c_ulong = 0x1fff;
-    let size = std::mem::size_of::<PressureSnapshot>() as libc::c_ulong;
-    IOC_OUT | ((size & IOCPARM_MASK) << 16) | ((b'P' as libc::c_ulong) << 8) | 1
+    IOC_OUT | (((size as libc::c_ulong) & IOCPARM_MASK) << 16) | ((b'P' as libc::c_ulong) << 8) | 1
+}
+
+const fn pressure_get_ioctl() -> libc::c_ulong {
+    encode_pressure_ior(std::mem::size_of::<PressureSnapshot>())
+}
+
+const fn pressure_get_v1_ioctl() -> libc::c_ulong {
+    encode_pressure_ior(std::mem::size_of::<PressureSnapshotV1>())
+}
+
+fn collect_pressure_entries(
+    jails: &[PressureJailStat],
+    njails: u32,
+) -> std::collections::HashMap<String, (u64, u64)> {
+    let mut map = std::collections::HashMap::new();
+    for j in &jails[..(njails as usize).min(jails.len())] {
+        let end = j.name.iter().position(|&b| b == 0).unwrap_or(j.name.len());
+        let name = String::from_utf8_lossy(&j.name[..end]).into_owned();
+        map.insert(name, (j.memoryuse / (1024 * 1024), j.full_ns));
+    }
+    map
 }
 
 /// Open /dev/pressure once; `read()` returns name -> (rss_mib, full_ns) for every
@@ -180,26 +209,40 @@ struct Pressure {
 impl Pressure {
     fn open() -> Option<Self> {
         let path = std::ffi::CString::new("/dev/pressure").ok()?;
+        // SAFETY: `path` is a valid NUL-terminated literal.
         let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY) };
         if fd < 0 { None } else { Some(Pressure { fd }) }
     }
     fn read(&self) -> Option<(std::collections::HashMap<String, (u64, u64)>, bool)> {
+        // SAFETY: `PressureSnapshot` is plain `#[repr(C)]` integer/byte data.
         let mut s: PressureSnapshot = unsafe { std::mem::zeroed() };
+        // SAFETY: `self.fd` is an open `/dev/pressure` descriptor and `s` matches `PRESSURE_GET`.
         let r = unsafe {
             libc::ioctl(self.fd, pressure_get_ioctl(), &mut s as *mut PressureSnapshot)
         };
-        if r < 0 {
+        if r >= 0 {
+            let saturated = check_pressure_saturation(s.njails, PRESSURE_MAX_JAILS);
+            return Some((collect_pressure_entries(&s.jails, s.njails), saturated));
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOTTY) {
             return None;
         }
-        let saturated = check_pressure_saturation(s.njails);
-        let mut map = std::collections::HashMap::new();
-        for i in 0..(s.njails as usize).min(PRESSURE_MAX_JAILS) {
-            let j = &s.jails[i];
-            let end = j.name.iter().position(|&b| b == 0).unwrap_or(j.name.len());
-            let name = String::from_utf8_lossy(&j.name[..end]).into_owned();
-            map.insert(name, (j.memoryuse / (1024 * 1024), j.full_ns));
+        // Fallback to legacy v1 (16-jail) ioctl on kernels before PRESSURE_MAX_JAILS = 64.
+        // SAFETY: `PressureSnapshotV1` is plain `#[repr(C)]` integer/byte data.
+        let mut s1: PressureSnapshotV1 = unsafe { std::mem::zeroed() };
+        // SAFETY: `self.fd` is an open `/dev/pressure` descriptor and `s1` matches `PRESSURE_GET_V1`.
+        let r1 = unsafe {
+            libc::ioctl(
+                self.fd,
+                pressure_get_v1_ioctl(),
+                &mut s1 as *mut PressureSnapshotV1,
+            )
+        };
+        if r1 < 0 {
+            return None;
         }
-        Some((map, saturated))
+        let saturated = check_pressure_saturation(s1.njails, PRESSURE_MAX_JAILS_V1);
+        Some((collect_pressure_entries(&s1.jails, s1.njails), saturated))
     }
 }
 impl Drop for Pressure {
@@ -1401,10 +1444,19 @@ mod ctl_tests {
     }
 
     #[test]
-    fn pressure_slot_cap_guard_detects_saturation() {
+    fn pressure_slot_cap_guard_and_dual_abi_layout() {
+        assert!(std::mem::size_of::<PressureSnapshot>() <= 8191);
+        assert!(std::mem::size_of::<PressureSnapshotV1>() <= 8191);
+        assert_eq!(std::mem::size_of::<PressureJailStat>(), 104);
+        assert_eq!(std::mem::size_of::<PressureSnapshot>(), 6704);
+        assert_eq!(std::mem::size_of::<PressureSnapshotV1>(), 1712);
+        assert_ne!(pressure_get_ioctl(), pressure_get_v1_ioctl());
+
         PRESSURE_SATURATED_WARNED.store(false, Ordering::Relaxed);
-        assert!(!check_pressure_saturation(15));
-        assert!(check_pressure_saturation(16));
-        assert!(!check_pressure_saturation(8));
+        assert!(!check_pressure_saturation(63, PRESSURE_MAX_JAILS));
+        assert!(check_pressure_saturation(64, PRESSURE_MAX_JAILS));
+        assert!(!check_pressure_saturation(15, PRESSURE_MAX_JAILS_V1));
+        assert!(check_pressure_saturation(16, PRESSURE_MAX_JAILS_V1));
+        assert!(!check_pressure_saturation(8, PRESSURE_MAX_JAILS));
     }
 }

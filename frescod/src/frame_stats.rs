@@ -7,10 +7,27 @@
 //! frame when on.
 
 use std::collections::{HashMap, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::{self, ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const MAX_TIMING_SAMPLES: usize = 2048;
+
+/// Default path for throttled atomic `StutterAttributionSnapshot` JSON export.
+pub const DEFAULT_FRAME_STATS_JSON_PATH: &str = "/var/run/atrium/fresco-stats/stutter.json";
+
+/// Maximum size in bytes of exported stutter JSON (`16 KiB`).
+pub const MAX_FRAME_STATS_EXPORT_BYTES: usize = 16 * 1024;
+
+/// Minimum cadence between automatic JSON exports (`>= 1 s`).
+pub const EXPORT_THROTTLE: Duration = Duration::from_secs(1);
+
+static LAST_EXPORT: Mutex<Option<Instant>> = Mutex::new(None);
+static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct Win {
     title: String,
@@ -155,6 +172,8 @@ pub fn record_present_timing(
     if ms > w.max_ms {
         w.max_ms = ms;
     }
+    drop(g);
+    let _ = maybe_export_json();
 }
 
 /// Snapshot current stutter-attribution percentiles and counters.
@@ -187,6 +206,131 @@ pub fn snapshot() -> StutterAttributionSnapshot {
 /// Reset stutter-attribution counters and sample ring (primarily for tests).
 pub fn reset_snapshot() {
     *STUTTER.lock().unwrap() = None;
+}
+
+/// Resolve `$FRESCOD_FRAME_STATS_JSON` (default `/var/run/atrium/fresco-stats/stutter.json`).
+pub fn export_json_path() -> PathBuf {
+    if let Ok(p) = std::env::var("FRESCOD_FRAME_STATS_JSON") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    PathBuf::from(DEFAULT_FRAME_STATS_JSON_PATH)
+}
+
+fn ensure_non_symlink_regular_parent(target: &Path) -> io::Result<(&Path, &str)> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "target missing parent directory"))?;
+    let name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "invalid target filename"))?;
+
+    let pmeta = fs::symlink_metadata(parent)?;
+    if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "refusing symlink or non-directory parent",
+        ));
+    }
+
+    match fs::symlink_metadata(target) {
+        Ok(tmeta) => {
+            if tmeta.file_type().is_symlink() || !tmeta.file_type().is_file() {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "refusing symlink or non-regular export target",
+                ));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok((parent, name))
+}
+
+/// Atomically export `snap` JSON (`<= 16 KiB`) to `target` using an `O_EXCL` `0644`
+/// temp file + `rename` inside `target`'s parent directory, refusing symlinks on
+/// both parent and target and failing non-fatally if the parent directory is absent.
+pub fn export_json_to(target: &Path, snap: &StutterAttributionSnapshot) -> io::Result<()> {
+    let json = snap.to_json();
+    if json.len() > MAX_FRAME_STATS_EXPORT_BYTES {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "stutter snapshot JSON ({} bytes) exceeds {} byte cap",
+                json.len(),
+                MAX_FRAME_STATS_EXPORT_BYTES
+            ),
+        ));
+    }
+    let (parent, name) = ensure_non_symlink_regular_parent(target)?;
+    let seq = EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{name}.tmp.{}.{seq}", std::process::id());
+    let tmp_path = parent.join(tmp_name);
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&tmp_path)?;
+
+    let write_res = (|| -> io::Result<()> {
+        file.write_all(json.as_bytes())?;
+        file.flush()?;
+        drop(file);
+        match fs::symlink_metadata(target) {
+            Ok(tmeta) if tmeta.file_type().is_symlink() || !tmeta.file_type().is_file() => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "refusing symlink or non-regular export target",
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        fs::rename(&tmp_path, target)
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn maybe_export_json_with_clock(
+    target: &Path,
+    now: Instant,
+    last_slot: &Mutex<Option<Instant>>,
+) -> io::Result<bool> {
+    {
+        let mut last = last_slot.lock().unwrap();
+        if let Some(prev) = *last {
+            if now.saturating_duration_since(prev) < EXPORT_THROTTLE {
+                return Ok(false);
+            }
+        }
+        *last = Some(now);
+    }
+    let snap = snapshot();
+    export_json_to(target, &snap)?;
+    Ok(true)
+}
+
+/// Throttled (`>= 1 s` cadence) atomic JSON export to `target`.
+pub fn maybe_export_json_to(target: &Path, now: Instant) -> io::Result<bool> {
+    maybe_export_json_with_clock(target, now, &LAST_EXPORT)
+}
+
+/// Throttled (`>= 1 s` cadence) atomic JSON export to `$FRESCOD_FRAME_STATS_JSON`
+/// (default `/var/run/atrium/fresco-stats/stutter.json`).
+pub fn maybe_export_json() -> io::Result<bool> {
+    let target = export_json_path();
+    maybe_export_json_to(&target, Instant::now())
 }
 
 /// One composed frame: each window shown, with a key that changes with
@@ -246,8 +390,11 @@ pub fn frame(windows: impl Iterator<Item = (u32, u64, String)>) {
 mod tests {
     use super::*;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn stutter_attribution_snapshot_tracks_percentiles_and_missed_vblanks() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_snapshot();
         // 100 frames at 60 Hz (16_667 us): 94 normal (16 ms), 5 slow (20 ms), 1 spike (35 ms).
         for _ in 0..94 {
@@ -275,6 +422,92 @@ mod tests {
             record_present_timing(8.0, 8_333, false, true);
         }
         assert_eq!(snapshot().sample_count, MAX_TIMING_SAMPLES);
+        reset_snapshot();
+    }
+
+    #[test]
+    fn atomic_throttled_export_refuses_symlinks_handles_missing_parent_and_keeps_schema() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_snapshot();
+        for _ in 0..10 {
+            record_present_timing(8.333, 8_333, false, true);
+        }
+        let snap = snapshot();
+
+        let dir = std::env::temp_dir().join(format!("frescod-frame-stats-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Missing parent directory fails non-fatally.
+        let missing_parent = dir.join("no-such-dir").join("stutter.json");
+        assert!(export_json_to(&missing_parent, &snap).is_err());
+
+        // Atomic write creates regular file with 0644 mode and exact schema fields.
+        let out = dir.join("stutter.json");
+        let t0 = Instant::now();
+        let throttle = Mutex::new(None);
+        assert_eq!(maybe_export_json_with_clock(&out, t0, &throttle).unwrap(), true);
+        let meta = fs::symlink_metadata(&out).unwrap();
+        assert!(meta.file_type().is_file() && !meta.file_type().is_symlink());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o644);
+        assert!(meta.len() as usize <= MAX_FRAME_STATS_EXPORT_BYTES);
+
+        let body = fs::read_to_string(&out).unwrap();
+        assert_eq!(body, snap.to_json());
+        for key in [
+            "\"total_frames\":",
+            "\"missed_vblanks\":",
+            "\"direct_scanout_frames\":",
+            "\"composed_frames\":",
+            "\"target_period_us\":",
+            "\"p50_ms\":",
+            "\"p95_ms\":",
+            "\"p99_ms\":",
+            "\"p99_9_ms\":",
+            "\"max_ms\":",
+            "\"last_frame_ms\":",
+            "\"sample_count\":",
+        ] {
+            assert!(body.contains(key), "missing key {key} in {body}");
+        }
+        // No leftover tmp files in parent directory.
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["stutter.json".to_string()]);
+
+        // Throttle suppresses calls within < 1 s and exports again at >= 1 s.
+        assert_eq!(
+            maybe_export_json_with_clock(&out, t0 + Duration::from_millis(500), &throttle).unwrap(),
+            false
+        );
+        record_present_timing(12.0, 8_333, true, false);
+        assert_eq!(
+            maybe_export_json_with_clock(&out, t0 + EXPORT_THROTTLE, &throttle).unwrap(),
+            true
+        );
+        let body2 = fs::read_to_string(&out).unwrap();
+        assert!(body2.contains("\"missed_vblanks\":1"));
+
+        // Symlink target is refused and target remains untouched.
+        let real_target = dir.join("real.json");
+        fs::write(&real_target, "sentinel").unwrap();
+        let sym_target = dir.join("link.json");
+        symlink(&real_target, &sym_target).unwrap();
+        assert!(export_json_to(&sym_target, &snap).is_err());
+        assert_eq!(fs::read_to_string(&real_target).unwrap(), "sentinel");
+
+        // Symlink parent directory is also refused.
+        let real_dir = dir.join("real_dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        let sym_dir = dir.join("sym_dir");
+        symlink(&real_dir, &sym_dir).unwrap();
+        assert!(export_json_to(&sym_dir.join("stutter.json"), &snap).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
         reset_snapshot();
     }
 }
