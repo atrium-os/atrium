@@ -1,0 +1,1073 @@
+#!/bin/sh
+# game-mode-desktop-e2e-vm-check.sh: Wave 15 Track 2 full desktop end-to-end
+# Game Mode VM gate on a disposable FreeBSD 16.0-CURRENT arm64 HVF clone under
+# Vaahana (docs/spec/game-mode.md §§2.2–2.3, 7, 9.1, 10, 11, 13).
+#
+# Runs REAL cross-built FreeBSD 16 binaries together:
+#   - /usr/local/bin/frescod (headless compute, FRESCOD_FRAME_STATS_JSON)
+#   - /usr/local/bin/atrium-moderamend (unprivileged uid/gid 65059)
+#   - /usr/local/bin/forum-wm (unprivileged uid/gid 50001 alice, connected to
+#     fresco-wm.sock and moderamend-wm.sock, serving forum-ctl.sock)
+#   - /usr/local/bin/forum-ctl (game-mode status / on / off / surfaces)
+#   - /usr/local/bin/atrium-stutter (--frame-stats ... --status-sock ... --json)
+#   - /usr/local/bin/atrium-jaild (--dry-run) + /usr/local/bin/portcullisd
+#   - real client window (uid 50010) on fresco.sock (surface_id > 0)
+#
+# Verifies:
+#   1. forum-wm focuses the real uid=50010 client window cleanly with Game Mode
+#      initially inactive across both forum-ctl and atrium-stutter.
+#   2. `forum-ctl game-mode on` activates the full desktop pipeline:
+#      forum-ctl status -> active, atrium-stutter --frame-stats --status-sock --json
+#      -> active=true + real frescod frame stats, non-empty headless PNG.
+#   3. `forum-ctl game-mode off` reverts both forum-ctl status and atrium-stutter.
+#   4. `kill -9 forum-wm` mid-lease -> moderamend-wm.sock EOF revokes lease < 500 ms.
+#   5. Restarted `forum-wm` re-acquires lease, and `kill -9 atrium-moderamend`
+#      proves Wave 15 Track 1's fail-closed heartbeat fix live (<= 4 s):
+#      `forum-ctl game-mode status` flips to inactive AND `atrium-stutter` reports
+#      reachable=false, active=false.
+#   6. Zero panics across all daemons/tools, clean PSCI SYSTEM_OFF, zero leftover disks.
+#
+# Usage:
+#   sh scripts/game-mode-desktop-e2e-vm-check.sh [--skip-build]
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/scripts/lib/gate.sh"
+
+SKIP_BUILD=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --skip-build) SKIP_BUILD=1 ;;
+        -h|--help)
+            sed -n '2,35p' "$0"
+            exit 0
+            ;;
+        *)
+            echo "unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+VAAHANA_BIN="${VAAHANA_BIN:-$HOME/src/vaahana/target/release/vaahana}"
+[ -x "$VAAHANA_BIN" ] || VAAHANA_BIN="$(command -v vaahana 2>/dev/null || true)"
+VAAHANA_UEFI="${VAAHANA_UEFI:-$HOME/src/vaahana/guest/uefi/vaahana-uefi.fd}"
+BASE_RAW="${BASE_RAW:-$HOME/atrium-vm/vaahana-arm64/base.raw}"
+VAAHANA_LOCK="${VAAHANA_LOCK:-/private/tmp/vaahana-mac-heavy.lock}"
+LLVM_STRIP="${LLVM_STRIP:-/opt/homebrew/opt/llvm/bin/llvm-strip}"
+EVIDENCE_DIR="${EVIDENCE_DIR:-$ROOT/scratch/game-mode-desktop-e2e-gate}"
+CLEANUP_PY="$ROOT/scripts/disposable-vm-cleanup.py"
+TARGET="aarch64-unknown-freebsd"
+
+gate_begin game-mode-desktop-e2e-vm-check 11
+
+FRESCOD_BIN="$ROOT/frescod/target/$TARGET/release/frescod"
+FORUM_WM_BIN="$ROOT/forum-wm/target/$TARGET/release/forum-wm"
+FORUM_CTL_BIN="$ROOT/forum-ctl/target/$TARGET/release/forum-ctl"
+MODERAMEND_BIN="$ROOT/moderamen/target/$TARGET/release/moderamend"
+STUTTER_BIN="$ROOT/atrium-inspect/target/$TARGET/release/atrium-stutter"
+JAILD_BIN="$ROOT/portcullis/target/$TARGET/release/atrium-jaild"
+RCTL_PROBE_BIN="$ROOT/portcullis/target/$TARGET/release/examples/gm_rctl_dn_probe"
+PORTCULLISD_BIN="$ROOT/portcullis/target/$TARGET/release/portcullisd"
+
+if [ "$SKIP_BUILD" -eq 0 ]; then
+    (cd "$ROOT/forum-wm" && cargo build --offline --release --target "$TARGET" --bin forum-wm) \
+        || gate_abort "cross-build failed for forum-wm ($TARGET)"
+    (cd "$ROOT/forum-ctl" && cargo build --offline --release --target "$TARGET" --bin forum-ctl) \
+        || gate_abort "cross-build failed for forum-ctl ($TARGET)"
+    (cd "$ROOT/moderamen" && cargo build --offline --release --target "$TARGET" --bin moderamend) \
+        || gate_abort "cross-build failed for moderamend ($TARGET)"
+    (cd "$ROOT/atrium-inspect" && cargo build --offline --release --target "$TARGET" --bin atrium-stutter) \
+        || gate_abort "cross-build failed for atrium-stutter ($TARGET)"
+    (cd "$ROOT/portcullis" && cargo build --offline --release --target "$TARGET" \
+        -p jaild --bin atrium-jaild --example gm_rctl_dn_probe -p portcullisd --bin portcullisd) \
+        || gate_abort "cross-build failed for portcullis ($TARGET)"
+    if ! (cd "$ROOT/frescod" && cargo build --offline --release --target "$TARGET" --bin frescod); then
+        if [ -x "$FRESCOD_BIN" ]; then
+            echo "note: reusing already-staged $FRESCOD_BIN after frescod build interruption" >&2
+        else
+            gate_abort "cross-build failed for frescod ($TARGET) and no staged binary exists"
+        fi
+    fi
+fi
+
+# Build ephemeral FreeBSD arm64 helper in /tmp (real client window via fresco-client
+# as uid=50010, and sub-500 ms moderamend-status EOF latency check) without touching any repo crate.
+TMP_HELPER_DIR="$(mktemp -d /tmp/gm-desktop-helper.XXXXXX)"
+cleanup_tmp_helper() {
+    [ -n "${TMP_HELPER_DIR:-}" ] && rm -rf "$TMP_HELPER_DIR"
+}
+trap cleanup_tmp_helper EXIT
+
+mkdir -p "$TMP_HELPER_DIR/src"
+cat > "$TMP_HELPER_DIR/Cargo.toml" <<EOF
+[package]
+name = "gm-desktop-probe"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+libc = "0.2"
+fresco-client = { path = "$ROOT/fresco-client" }
+fresco-protocol = { path = "$ROOT/fresco-protocol" }
+EOF
+cp "$ROOT/forum-wm/Cargo.lock" "$TMP_HELPER_DIR/Cargo.lock"
+
+cat > "$TMP_HELPER_DIR/src/main.rs" <<'EOF'
+use std::env;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::exit;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use fresco_client::Connection;
+use fresco_protocol::{RectParams, WindowHints, WmRole};
+
+const MAX_STATUS_FRAME: usize = 16 * 1024;
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_sig: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() {
+    // SAFETY: `on_signal` only stores to an `AtomicBool`, which is async-signal-safe.
+    unsafe {
+        libc::signal(libc::SIGTERM, on_signal as *const () as usize);
+        libc::signal(libc::SIGINT, on_signal as *const () as usize);
+    }
+}
+
+fn drop_privs(uid: u32) -> io::Result<()> {
+    // SAFETY: `setgid` and `setuid` drop this test helper to `uid`/`gid` using
+    // plain integers with no pointer arguments.
+    unsafe {
+        if libc::setgid(uid) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::setuid(uid) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn cmd_open_window(sock_path: &str, uid: u32, ready_path: &str) -> i32 {
+    install_signal_handlers();
+    if let Err(e) = drop_privs(uid) {
+        eprintln!("gm-desktop-probe: setuid({uid}) failed: {e}");
+        return 1;
+    }
+    let mut conn = match Connection::connect(Path::new(sock_path)) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("gm-desktop-probe: connect {sock_path}: {e}");
+            return 1;
+        }
+    };
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(3)));
+
+    let hints = WindowHints {
+        role: Some(WmRole::Document),
+        min_size: Some((320, 240)),
+        ..Default::default()
+    };
+    let wid = match conn.window_create(800, 600, "Game Mode Live Desktop Probe", hints) {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("gm-desktop-probe: window_create: {e}");
+            return 1;
+        }
+    };
+    if let Err(e) = conn.scene_frame_begin() {
+        eprintln!("gm-desktop-probe: scene_frame_begin: {e}");
+        return 1;
+    }
+    if let Err(e) = conn.scene_node_rect(
+        1,
+        RectParams {
+            x: 0.0,
+            y: 0.0,
+            w: 800.0,
+            h: 600.0,
+            r: 0.10,
+            g: 0.35,
+            b: 0.72,
+            a: 1.0,
+            radius: 0.0,
+        },
+    ) {
+        eprintln!("gm-desktop-probe: scene_node_rect: {e}");
+        return 1;
+    }
+    if let Err(e) = conn.scene_frame_end() {
+        eprintln!("gm-desktop-probe: scene_frame_end: {e}");
+        return 1;
+    }
+    if let Err(e) = conn.window_present(wid) {
+        eprintln!("gm-desktop-probe: window_present: {e}");
+        return 1;
+    }
+
+    let tmp_ready = format!("{ready_path}.tmp");
+    let pid = std::process::id();
+    if let Err(e) = fs::write(&tmp_ready, format!("{pid}\t{wid}\n").as_bytes()) {
+        eprintln!("gm-desktop-probe: write {tmp_ready}: {e}");
+        return 1;
+    }
+    if let Err(e) = fs::rename(&tmp_ready, ready_path) {
+        eprintln!("gm-desktop-probe: rename {ready_path}: {e}");
+        return 1;
+    }
+
+    let _ = conn.set_read_timeout(Some(Duration::from_millis(100)));
+    while !STOP.load(Ordering::SeqCst) {
+        let _ = conn.poll_event();
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    let _ = conn.window_destroy(wid);
+    0
+}
+
+fn read_status_active(sock_path: &str) -> Option<bool> {
+    let mut s = UnixStream::connect(sock_path).ok()?;
+    let _ = s.set_read_timeout(Some(Duration::from_millis(120)));
+    let mut hdr = [0u8; 4];
+    s.read_exact(&mut hdr).ok()?;
+    let len = u32::from_le_bytes(hdr) as usize;
+    if len == 0 || len > MAX_STATUS_FRAME {
+        return None;
+    }
+    let mut body = vec![0u8; len];
+    s.read_exact(&mut body).ok()?;
+    let txt = std::str::from_utf8(&body).ok()?;
+    if txt.contains("\"active\":true") {
+        Some(true)
+    } else if txt.contains("\"active\":false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn cmd_wait_inactive_ms(sock_path: &str, timeout_ms: u64) -> i32 {
+    let start = Instant::now();
+    let limit = Duration::from_millis(timeout_ms);
+    loop {
+        if read_status_active(sock_path) == Some(false) {
+            println!("inactive_ms={}", start.elapsed().as_millis());
+            return 0;
+        }
+        if start.elapsed() >= limit {
+            eprintln!(
+                "wait-inactive-ms timed out after {} ms",
+                start.elapsed().as_millis()
+            );
+            return 1;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn cmd_wm_enum(wm_sock: &str) -> i32 {
+    let mut conn = match Connection::connect(Path::new(wm_sock)) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("wm-enum connect {wm_sock}: {e}");
+            return 1;
+        }
+    };
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+    match conn.wm_enumerate() {
+        Ok(surfs) => {
+            for s in surfs {
+                println!(
+                    "surface={} uid={} app={} role={:?} rect={}x{}+{}+{}",
+                    s.surface_id, s.owner_uid, s.owner_app, s.role, s.rect.w, s.rect.h, s.rect.x, s.rect.y
+                );
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("wm-enum err: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_probe_acquire(wm_sock: &str, uid: u32, focused_uid: u32) -> i32 {
+    if let Err(e) = drop_privs(uid) {
+        eprintln!("probe-acquire setuid({uid}): {e}");
+        return 1;
+    }
+    let mut s = match UnixStream::connect(wm_sock) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("probe-acquire connect {wm_sock}: {e}");
+            return 1;
+        }
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+    let req = format!(
+        r#"{{"op":"acquire","lease_id":77,"focused_uid":{focused_uid},"surface_id":1,"output_id":0,"profile":"interactive_realtime","target_period_us":16667,"activated_by":"manual"}}"#
+    );
+    let len = req.len() as u32;
+    if s.write_all(&len.to_le_bytes()).is_err() || s.write_all(req.as_bytes()).is_err() {
+        eprintln!("probe-acquire write err");
+        return 1;
+    }
+    let _ = s.flush();
+    let mut hdr = [0u8; 4];
+    if let Err(e) = s.read_exact(&mut hdr) {
+        eprintln!("probe-acquire read hdr err: {e}");
+        return 1;
+    }
+    let rlen = u32::from_le_bytes(hdr) as usize;
+    let mut body = vec![0u8; rlen.min(MAX_STATUS_FRAME)];
+    if let Err(e) = s.read_exact(&mut body) {
+        eprintln!("probe-acquire read body err: {e}");
+        return 1;
+    }
+    println!("reply={}", String::from_utf8_lossy(&body));
+    let _ = s.write_all(&27u32.to_le_bytes());
+    let _ = s.write_all(br#"{"op":"revoke","lease_id":77}"#);
+    0
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let code = match args.get(1).map(String::as_str) {
+        Some("--open-window") if args.len() == 5 => {
+            let uid: u32 = args[3].parse().unwrap_or(0);
+            cmd_open_window(&args[2], uid, &args[4])
+        }
+        Some("--wait-inactive-ms") if args.len() == 4 => {
+            let ms: u64 = args[3].parse().unwrap_or(500);
+            cmd_wait_inactive_ms(&args[2], ms)
+        }
+        Some("--wm-enum") if args.len() == 3 => cmd_wm_enum(&args[2]),
+        Some("--probe-acquire") if args.len() == 5 => {
+            let uid: u32 = args[3].parse().unwrap_or(0);
+            let fuid: u32 = args[4].parse().unwrap_or(0);
+            cmd_probe_acquire(&args[2], uid, fuid)
+        }
+        _ => {
+            eprintln!("usage: gm-desktop-probe <--open-window <sock> <uid> <ready>|--wait-inactive-ms <sock> <ms>>");
+            2
+        }
+    };
+    exit(code);
+}
+EOF
+
+(cd "$ROOT" && cargo build --manifest-path "$TMP_HELPER_DIR/Cargo.toml" --offline --release --target "$TARGET") \
+    || gate_abort "cross-build failed for ephemeral gm-desktop-probe ($TARGET)"
+
+HELPER_BIN="$TMP_HELPER_DIR/target/$TARGET/release/gm-desktop-probe"
+
+for f in \
+    "$VAAHANA_BIN" "$VAAHANA_UEFI" "$BASE_RAW" "$LLVM_STRIP" "$CLEANUP_PY" \
+    "$FRESCOD_BIN" "$FORUM_WM_BIN" "$FORUM_CTL_BIN" "$MODERAMEND_BIN" \
+    "$STUTTER_BIN" "$JAILD_BIN" "$RCTL_PROBE_BIN" "$PORTCULLISD_BIN" "$HELPER_BIN" \
+    "$ROOT/etc/jaild.policy.toml" \
+    "$ROOT/moderamen/etc/services.d/60-atrium-moderamend.toml"
+do
+    [ -e "$f" ] || gate_abort "missing required input: $f"
+done
+ok "prerequisites (vaahana arm64 HVF, base.raw, FreeBSD release bins: frescod, forum-wm, forum-ctl, moderamend, atrium-stutter, jaild, portcullisd, probe)"
+
+rm -rf "$EVIDENCE_DIR"
+mkdir -p "$EVIDENCE_DIR"
+RESULTS_FILE="$EVIDENCE_DIR/gate-results.tsv"
+
+python3 - "$ROOT" "$VAAHANA_BIN" "$VAAHANA_UEFI" "$BASE_RAW" "$VAAHANA_LOCK" \
+    "$EVIDENCE_DIR" "$LLVM_STRIP" "$RESULTS_FILE" "$CLEANUP_PY" \
+    "$FRESCOD_BIN" "$FORUM_WM_BIN" "$FORUM_CTL_BIN" "$MODERAMEND_BIN" \
+    "$STUTTER_BIN" "$JAILD_BIN" "$RCTL_PROBE_BIN" "$PORTCULLISD_BIN" "$HELPER_BIN" <<'PY'
+import fcntl
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+
+(
+    ROOT, VAAHANA, UEFI, BASE_RAW, LOCK_PATH, EVIDENCE_DIR,
+    LLVM_STRIP, RESULTS_FILE, CLEANUP_PY,
+    FRESCOD_BIN, FORUM_WM_BIN, FORUM_CTL_BIN, MODERAMEND_BIN,
+    STUTTER_BIN, JAILD_BIN, RCTL_PROBE_BIN, PORTCULLISD_BIN, HELPER_BIN,
+) = sys.argv[1:19]
+
+VM_DIR = os.path.dirname(BASE_RAW)
+PID = os.getpid()
+RUN_RAW_NAME = f"gm-desktop-run-{PID}.raw"
+EVIDENCE_RAW_NAME = f"gm-desktop-out-{PID}.raw"
+RUN_RAW = os.path.join(VM_DIR, RUN_RAW_NAME)
+STAGE_TAR = os.path.join(VM_DIR, f"gm-desktop-stage-{PID}.tar")
+EVIDENCE_RAW = os.path.join(VM_DIR, EVIDENCE_RAW_NAME)
+SERIAL_LOG = os.path.join(EVIDENCE_DIR, "game-mode-desktop-e2e-serial.log")
+
+STAGE_BINS = [
+    ("frescod", FRESCOD_BIN),
+    ("forum-wm", FORUM_WM_BIN),
+    ("forum-ctl", FORUM_CTL_BIN),
+    ("atrium-moderamend", MODERAMEND_BIN),
+    ("atrium-stutter", STUTTER_BIN),
+    ("atrium-jaild", JAILD_BIN),
+    ("gm-rctl-dn-probe", RCTL_PROBE_BIN),
+    ("portcullisd", PORTCULLISD_BIN),
+    ("gm-desktop-probe", HELPER_BIN),
+]
+
+STAGE_FILES = [
+    ("jaild.policy.toml", os.path.join(ROOT, "etc/jaild.policy.toml")),
+    ("60-atrium-moderamend.toml", os.path.join(ROOT, "moderamen/etc/services.d/60-atrium-moderamend.toml")),
+]
+
+GUEST_DRIVER = r'''#!/bin/sh
+set -u
+W=/opt/gm-desktop
+LOGS=$W/logs
+FR=/tmp/fresco-headless
+mkdir -p "$LOGS" "$FR" /tmp/frescod-kernels /usr/local/bin /etc/atrium /etc/atrium/services.d \
+    /var/run/atrium /var/run/atrium/moderamen-wm /var/run/atrium/moderamen-status \
+    /var/run/atrium/fresco-gamemode /var/run/atrium/fresco-stats \
+    /var/db/atrium/alice \
+    /atrium/sockets/ostiarius /atrium/sockets/portcullis \
+    /atrium/sockets/fresco /atrium/sockets/fresco-wm /atrium/sockets/fresco-activation \
+    /atrium/sockets/forum-ctl
+chmod 0755 "$W" "$FR" /var/run/atrium /var/db/atrium /atrium /atrium/sockets \
+    /var/run/atrium/fresco-gamemode /var/run/atrium/fresco-stats \
+    /atrium/sockets/fresco /atrium/sockets/fresco-wm /atrium/sockets/fresco-activation \
+    /atrium/sockets/forum-ctl
+chmod 1777 "$LOGS" /tmp/frescod-kernels
+cd "$W"
+
+: > "$W/results.tsv"
+ok_step() { printf 'CHECK\t%s\t0\t%s\n' "$1" "$2" >> "$W/results.tsv"; }
+fail_step() { printf 'CHECK\t%s\t1\t%s\n' "$1" "$2" >> "$W/results.tsv"; }
+log_step() { printf '[desktop-e2e] %s\n' "$1"; }
+
+JAILD_PID=""
+PORT_PID=""
+
+cleanup_guest() {
+    for pf in "$LOGS/win.pid" "$LOGS/forum-wm.pid" "$LOGS/moderamend.pid" "$LOGS/frescod.pid"; do
+        if [ -f "$pf" ]; then
+            p="$(cat "$pf" 2>/dev/null || true)"
+            [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true
+        fi
+    done
+    for p in "$PORT_PID" "$JAILD_PID"; do
+        [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true
+    done
+    pkill -9 -x gm-desktop-probe 2>/dev/null || true
+    pkill -9 -x forum-wm 2>/dev/null || true
+    pkill -9 -x atrium-moderamend 2>/dev/null || true
+    pkill -9 -x frescod 2>/dev/null || true
+    pkill -9 -x portcullisd 2>/dev/null || true
+    pkill -9 -x atrium-jaild 2>/dev/null || true
+    wait 2>/dev/null || true
+    jail -r app-org-atrium-gm-u0 2>/dev/null || true
+    jail -r app-org-atrium-forum-wm 2>/dev/null || true
+}
+trap cleanup_guest EXIT
+
+for b in frescod forum-wm forum-ctl atrium-moderamend atrium-stutter atrium-jaild gm-rctl-dn-probe portcullisd gm-desktop-probe; do
+    install -m 0755 "$W/$b" "/usr/local/bin/$b"
+done
+install -m 0755 "$W/gm-rctl-dn-probe" /usr/local/bin/atrium-gm-sleeper
+install -m 0644 "$W/jaild.policy.toml" /etc/atrium/jaild.policy.toml
+install -m 0644 "$W/60-atrium-moderamend.toml" /etc/atrium/services.d/60-atrium-moderamend.toml
+
+pw groupshow _moderamen >/dev/null 2>&1 || pw groupadd _moderamen -g 65059
+pw usershow _moderamen >/dev/null 2>&1 || pw useradd _moderamen -u 65059 -g 65059 -d /nonexistent -s /usr/sbin/nologin
+pw groupshow alice >/dev/null 2>&1 || pw groupadd alice -g 50001
+pw usershow alice >/dev/null 2>&1 || pw useradd alice -u 50001 -g 50001 -d /nonexistent -s /usr/sbin/nologin
+
+chown _moderamen:_moderamen /var/run/atrium/moderamen-wm /var/run/atrium/moderamen-status
+chmod 0755 /var/run/atrium/moderamen-wm /var/run/atrium/moderamen-status
+chown alice:alice /var/db/atrium/alice /atrium/sockets/forum-ctl
+chmod 0755 /var/db/atrium/alice /atrium/sockets/forum-ctl
+
+REG="/var/run/atrium/app-registry"
+SEAT="/atrium/sockets/ostiarius/active-session"
+LOCK_FILE="/atrium/sockets/ostiarius/session-locked"
+WM_SOCK="/var/run/atrium/moderamen-wm/moderamend-wm.sock"
+ST_SOCK="/var/run/atrium/moderamen-status/moderamend-status.sock"
+PORT_SOCK="/atrium/sockets/portcullis/portcullis.sock"
+JAILD_SOCK="/var/run/atrium/jaild.sock"
+JAILD_STATE="$W/jaild.state.toml"
+FRE_GM_SOCK="/var/run/atrium/fresco-gamemode/fresco-gamemode.sock"
+STATS_JSON="/var/run/atrium/fresco-stats/stutter.json"
+FRE_SOCK="/atrium/sockets/fresco/fresco.sock"
+FRE_WM_SOCK="/atrium/sockets/fresco-wm/fresco-wm.sock"
+FRE_ACT_SOCK="/atrium/sockets/fresco-activation/fresco-activation.sock"
+FRE_INJ_SOCK="$FR/inject.sock"
+CTL_SOCK="/atrium/sockets/forum-ctl/forum-ctl.sock"
+SET_SOCK="/tmp/gm-display-settings.sock"
+FSTAT_SOCK="/tmp/gm-forum-status.sock"
+
+cat > "$REG" <<'EOF'
+50001 alice org.atrium.forum-wm session
+50010 alice org.atrium.gm-u0
+EOF
+chmod 0644 "$REG"
+printf 'alice\n' > "$SEAT"
+: > "$LOCK_FILE"
+chmod 0644 "$SEAT" "$LOCK_FILE"
+
+cat > /var/db/atrium/alice/game-mode.toml <<'EOF'
+[game_mode]
+auto_activate = true
+background_io_shaping = true
+background_net_shaping = true
+performance_hud = false
+EOF
+cat > /var/db/atrium/alice/forum.toml <<'EOF'
+game_mode_hud = true
+EOF
+chown alice:alice /var/db/atrium/alice/game-mode.toml /var/db/atrium/alice/forum.toml
+chmod 0644 /var/db/atrium/alice/game-mode.toml /var/db/atrium/alice/forum.toml
+
+jail -r app-org-atrium-gm-u0 2>/dev/null || true
+jail -r app-org-atrium-forum-wm 2>/dev/null || true
+jail -c name=app-org-atrium-forum-wm path=/ persist
+jail -c name=app-org-atrium-gm-u0 path=/ persist
+WM_JID="$(jls -j app-org-atrium-forum-wm jid)"
+GM0_JID="$(jls -j app-org-atrium-gm-u0 jid)"
+
+cat > "$JAILD_STATE" <<EOF
+schema_version = 1
+written_at_unix = 1700000000
+next_jail_gen = 200
+
+[[jails]]
+name = "app-org-atrium-forum-wm"
+jid = $WM_JID
+created_at_unix = 1700000000
+path = "/var/lib/atrium/jails/app-org-atrium-forum-wm"
+uid = 50001
+gid = 50001
+jail_gen = 100
+is_build = false
+persistent = true
+filtered = false
+
+[[jails]]
+name = "app-org-atrium-gm-u0"
+jid = $GM0_JID
+created_at_unix = 1700000000
+path = "/var/lib/atrium/jails/app-org-atrium-gm-u0"
+uid = 50010
+gid = 50010
+jail_gen = 101
+is_build = false
+persistent = true
+filtered = false
+
+[jails.rctl_ceilings]
+memoryuse_mb = 4096
+EOF
+
+rm -f "$WM_SOCK" "$ST_SOCK" "$PORT_SOCK" "$JAILD_SOCK" \
+    "$FRE_GM_SOCK" "$STATS_JSON" "$FRE_SOCK" "$FRE_WM_SOCK" "$FRE_ACT_SOCK" "$FRE_INJ_SOCK" \
+    "$CTL_SOCK" "$SET_SOCK" "$FSTAT_SOCK" "$FR/screen.png" "$LOGS/win.ready"
+
+wait_sock() {
+    sp="$1"
+    j=0
+    while [ $j -lt 160 ] && [ ! -S "$sp" ]; do
+        sleep 0.05
+        j=$((j + 1))
+    done
+    [ -S "$sp" ]
+}
+
+start_moderamend() {
+    logf="$1"
+    rm -f "$WM_SOCK" "$ST_SOCK" "$LOGS/moderamend.pid"
+    daemon -f -u _moderamen -p "$LOGS/moderamend.pid" -o "$logf" env \
+        MODERAMEN_WM_SOCKET="$WM_SOCK" \
+        MODERAMEN_STATUS_SOCKET="$ST_SOCK" \
+        MODERAMEN_APP_REGISTRY="$REG" \
+        MODERAMEN_SEAT="$SEAT" \
+        MODERAMEN_PORTCULLIS_SOCK="$PORT_SOCK" \
+        MODERAMEN_MEMFED_SOCK="$W/missing-memfed.sock" \
+        MODERAMEN_PRAECO_SOCK="$W/missing-praeco.sock" \
+        MODERAMEN_CHORAGUS_SOCK="$W/missing-choragus.sock" \
+        MODERAMEN_FRESCOD_SOCK="$FRE_GM_SOCK" \
+        MODERAMEN_LAMINAR_CTL="$W/missing-laminar" \
+        /usr/local/bin/atrium-moderamend </dev/null
+    wait_sock "$WM_SOCK" && wait_sock "$ST_SOCK"
+    chmod 0666 "$WM_SOCK" "$ST_SOCK" 2>/dev/null || true
+    k=0
+    MOD_PID=""
+    while [ $k -lt 80 ]; do
+        MOD_PID="$(cat "$LOGS/moderamend.pid" 2>/dev/null || true)"
+        if [ -n "$MOD_PID" ] && kill -0 "$MOD_PID" 2>/dev/null \
+           && /usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json 2>/dev/null | grep -q '"reachable":true'; then
+            return 0
+        fi
+        sleep 0.05
+        k=$((k + 1))
+    done
+    return 1
+}
+
+start_forum_wm() {
+    logf="$1"
+    rm -f "$CTL_SOCK" "$SET_SOCK" "$FSTAT_SOCK" "$LOGS/forum-wm.pid"
+    daemon -f -u alice -p "$LOGS/forum-wm.pid" -o "$logf" env \
+        USER=alice \
+        FRESCO_SOCKET="$FRE_SOCK" \
+        FRESCO_WM_SOCKET="$FRE_WM_SOCK" \
+        FORUM_CTL_SOCKET="$CTL_SOCK" \
+        DISPLAY_SETTINGS_SOCKET="$SET_SOCK" \
+        FORUM_STATUS_SOCKET="$FSTAT_SOCK" \
+        FORUM_STATUS_APP_REGISTRY="$REG" \
+        MODERAMEN_WM_SOCK="$WM_SOCK" \
+        FORUM_WM_SEAT="$SEAT" \
+        FORUM_CONFIG=/var/db/atrium/alice/forum.toml \
+        FORUM_STATE=/var/db/atrium/alice/forum-spaces.state \
+        FORUM_DISPLAYS=/var/db/atrium/alice/forum-displays.state \
+        FORUM_SCREEN=1280x720 \
+        FORUM_STUTTER_TELEMETRY="$STATS_JSON" \
+        /usr/local/bin/forum-wm </dev/null
+    wait_sock "$CTL_SOCK"
+    chmod 0666 "$CTL_SOCK" 2>/dev/null || true
+    k=0
+    FWM_PID=""
+    while [ $k -lt 80 ]; do
+        FWM_PID="$(cat "$LOGS/forum-wm.pid" 2>/dev/null || true)"
+        if [ -n "$FWM_PID" ] && kill -0 "$FWM_PID" 2>/dev/null \
+           && FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.05
+        k=$((k + 1))
+    done
+    return 1
+}
+
+# Step 1 & 2: Start jaild, portcullisd, real frescod, real atrium-moderamend, real forum-wm
+log_step "starting jaild, portcullisd, frescod, moderamend, forum-wm"
+/usr/local/bin/atrium-jaild serve --policy /etc/atrium/jaild.policy.toml --socket "$JAILD_SOCK" --state "$JAILD_STATE" --dry-run >"$LOGS/jaild.log" 2>&1 </dev/null &
+JAILD_PID=$!
+/usr/local/bin/portcullisd --socket "$PORT_SOCK" >"$LOGS/portcullisd.log" 2>&1 </dev/null &
+PORT_PID=$!
+wait_sock "$JAILD_SOCK"
+wait_sock "$PORT_SOCK"
+chmod 0666 "$PORT_SOCK" 2>/dev/null || true
+
+daemon -f -p "$LOGS/frescod.pid" -o "$LOGS/frescod.log" env \
+    FRESCOD_SPLIT=0 \
+    FRESCOD_DEV_CAPS=all \
+    FRESCOD_RENDERER=compute \
+    FRESCO_COMPUTE_CACHE=/tmp/frescod-kernels \
+    FRESCOD_HEADLESS_OUTPUTS=1280x720 \
+    FRESCOD_HEADLESS_PNG="$FR/screen" \
+    FRESCOD_APP_REGISTRY="$REG" \
+    FRESCOD_SEAT="$SEAT" \
+    FRESCOD_SOCK="$FRE_SOCK" \
+    FRESCOD_WM_SOCK="$FRE_WM_SOCK" \
+    FRESCOD_INPUT_SOCK="$FRE_INJ_SOCK" \
+    FRESCOD_ACTIVATION_SOCK="$FRE_ACT_SOCK" \
+    FRESCOD_GAMEMODE_SOCK="$FRE_GM_SOCK" \
+    FRESCOD_PEER_MODERAMEN_UID=65059 \
+    FRESCOD_FRAME_STATS_JSON="$STATS_JSON" \
+    /usr/local/bin/frescod </dev/null
+
+i=0
+while [ $i -lt 400 ]; do
+    if [ -S "$FRE_SOCK" ] && [ -S "$FRE_WM_SOCK" ] && [ -S "$FRE_GM_SOCK" ] && [ -s "$FR/screen.png" ]; then
+        break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+chmod 0666 "$FRE_SOCK" "$FRE_WM_SOCK" "$FRE_GM_SOCK" "$FRE_ACT_SOCK" 2>/dev/null || true
+FRESCOD_PID="$(cat "$LOGS/frescod.pid" 2>/dev/null || true)"
+
+start_moderamend "$LOGS/moderamend-1.log" || true
+MOD_PID1="${MOD_PID:-}"
+
+start_forum_wm "$LOGS/forum-wm-1.log" || true
+FWM_PID1="${FWM_PID:-}"
+
+# Step 3: Open one real client window (uid=50010) on fresco.sock -> wait for forum-wm focus
+log_step "opening uid=50010 client window on fresco.sock"
+daemon -f -p "$LOGS/win.pid" -o "$LOGS/win.log" \
+    /usr/local/bin/gm-desktop-probe --open-window "$FRE_SOCK" 50010 "$LOGS/win.ready" </dev/null
+
+i=0
+while [ $i -lt 100 ] && [ ! -f "$LOGS/win.ready" ]; do
+    sleep 0.05
+    i=$((i + 1))
+done
+
+WIN_FOCUSED=0
+i=0
+while [ $i -lt 80 ]; do
+    FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl surfaces >"$LOGS/surfaces-1.log" 2>&1 || true
+    if grep -q '^\*' "$LOGS/surfaces-1.log" 2>/dev/null; then
+        WIN_FOCUSED=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+INIT_CTL="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+/usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-idle.log" 2>&1 || true
+if [ -n "$FRESCOD_PID" ] && kill -0 "$FRESCOD_PID" 2>/dev/null \
+   && [ -n "$MOD_PID1" ] && kill -0 "$MOD_PID1" 2>/dev/null \
+   && [ -n "$FWM_PID1" ] && kill -0 "$FWM_PID1" 2>/dev/null \
+   && [ -f "$LOGS/win.ready" ] && [ "$WIN_FOCUSED" -eq 1 ] \
+   && [ "$INIT_CTL" = "game-mode inactive" ] \
+   && grep -q '"reachable":true' "$LOGS/stutter-idle.log" \
+   && grep -q '"active":false' "$LOGS/stutter-idle.log"; then
+    ok_step desktop_daemons_and_real_window_ready "frescod=$FRESCOD_PID moderamend=$MOD_PID1 forum-wm=$FWM_PID1 + uid=50010 window focused; game-mode initially inactive"
+else
+    fail_step desktop_daemons_and_real_window_ready "pids=($FRESCOD_PID,$MOD_PID1,$FWM_PID1) focused=$WIN_FOCUSED init_ctl='$INIT_CTL' surfaces=$(cat "$LOGS/surfaces-1.log" 2>/dev/null) win=$(cat "$LOGS/win.log" 2>/dev/null)"
+fi
+
+# Step 4: `forum-ctl game-mode on` -> active across forum-ctl, atrium-stutter (--frame-stats --status-sock --json),
+# real frescod (zero skipped), and non-empty FRESCOD_HEADLESS_PNG
+log_step "enabling Game Mode via real forum-ctl game-mode on"
+sleep 1.2
+FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode on >"$LOGS/ctl-on-1.log" 2>&1
+CTL_ON_RC=$?
+
+ON_OK=0
+i=0
+while [ $i -lt 50 ]; do
+    CTL_ST1="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+    if [ -s "$STATS_JSON" ]; then
+        /usr/local/bin/atrium-stutter --frame-stats "$STATS_JSON" --status-sock "$ST_SOCK" --json >"$LOGS/stutter-on-1.log" 2>&1 || true
+    fi
+    if [ "$CTL_ON_RC" -eq 0 ] \
+       && printf '%s' "$CTL_ST1" | grep -q '^game-mode active (manual) ' \
+       && grep -q '"game_mode_status":{"reachable":true,"active":true,"owner":"alice","game_jail":"app-org-atrium-gm-u0","game_jail_gen":101' "$LOGS/stutter-on-1.log" 2>/dev/null \
+       && grep -q '"frame_stats":{' "$LOGS/stutter-on-1.log" 2>/dev/null \
+       && ! grep -q '"total_vblanks":0,' "$LOGS/stutter-on-1.log" 2>/dev/null \
+       && [ -s "$FR/screen.png" ] \
+       && ! grep -q "frescod apply .* skipped" "$LOGS/moderamend-1.log" 2>/dev/null; then
+        ON_OK=1
+        break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+
+if [ "$ON_OK" -eq 1 ]; then
+    cp "$STATS_JSON" "$LOGS/stutter-snapshot.json" 2>/dev/null || true
+    ok_step forum_ctl_gamemode_on_and_stutter_active "forum-ctl status='$CTL_ST1'; atrium-stutter active=true + frame_stats; non-empty PNG; 0 frescod skipped"
+else
+    /usr/local/bin/gm-desktop-probe --wm-enum "$FRE_WM_SOCK" >"$LOGS/diag-wm-enum.log" 2>&1 || true
+    /usr/local/bin/gm-desktop-probe --probe-acquire "$WM_SOCK" 50001 50010 >"$LOGS/diag-acquire.log" 2>&1 || true
+    fail_step forum_ctl_gamemode_on_and_stutter_active "rc=$CTL_ON_RC status='$CTL_ST1' wm_enum=$(tr '\n' ' ' < "$LOGS/diag-wm-enum.log" 2>/dev/null) acq=$(cat "$LOGS/diag-acquire.log" 2>/dev/null) stutter=$(cat "$LOGS/stutter-on-1.log" 2>/dev/null)"
+fi
+
+# Step 5: `forum-ctl game-mode off` -> both forum-ctl and atrium-stutter revert to inactive
+log_step "disabling Game Mode via real forum-ctl game-mode off"
+FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode off >"$LOGS/ctl-off-1.log" 2>&1
+CTL_OFF_RC=$?
+OFF_OK=0
+i=0
+while [ $i -lt 40 ]; do
+    CTL_ST_OFF="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+    /usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-off-1.log" 2>&1 || true
+    if [ "$CTL_OFF_RC" -eq 0 ] \
+       && [ "$CTL_ST_OFF" = "game-mode inactive" ] \
+       && grep -q '"reachable":true' "$LOGS/stutter-off-1.log" \
+       && grep -q '"active":false' "$LOGS/stutter-off-1.log"; then
+        OFF_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+if [ "$OFF_OK" -eq 1 ]; then
+    ok_step forum_ctl_gamemode_off_reverts "forum-ctl game-mode off reverted both forum-ctl (inactive) and atrium-stutter (active=false)"
+else
+    fail_step forum_ctl_gamemode_off_reverts "rc=$CTL_OFF_RC ctl='$CTL_ST_OFF' stutter=$(cat "$LOGS/stutter-off-1.log" 2>/dev/null)"
+fi
+
+# Step 6: Re-enable via `forum-ctl game-mode on`, `kill -9` real forum-wm ->
+# moderamend-wm.sock EOF immediately revokes lease (< 500 ms)
+log_step "re-enabling Game Mode and testing SIGKILL forum-wm EOF revocation (< 500 ms)"
+FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode on >"$LOGS/ctl-on-2.log" 2>&1 || true
+i=0
+while [ $i -lt 40 ]; do
+    if /usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json 2>/dev/null | grep -q '"active":true'; then
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+kill -9 "$FWM_PID1" 2>/dev/null || true
+wait "$FWM_PID1" 2>/dev/null || true
+/usr/local/bin/gm-desktop-probe --wait-inactive-ms "$ST_SOCK" 500 >"$LOGS/eof-wait.log" 2>&1
+EOF_RC=$?
+if [ "$EOF_RC" -eq 0 ]; then
+    ok_step sigkill_forum_wm_eof_revokes_moderamend_fast "kill -9 forum-wm ($FWM_PID1) triggered immediate moderamend-wm.sock EOF revocation ($(cat "$LOGS/eof-wait.log"))"
+else
+    fail_step sigkill_forum_wm_eof_revokes_moderamend_fast "rc=$EOF_RC $(cat "$LOGS/eof-wait.log" 2>/dev/null)"
+fi
+
+# Step 7: Restart real forum-wm, re-enable via `forum-ctl game-mode on`,
+# `kill -9` real atrium-moderamend -> wait <= 4 s -> Wave 15 Track 1 fail-closed fix live:
+# forum-wm flips to `game-mode inactive` AND atrium-stutter reports `reachable=false, active=false`
+log_step "restarting forum-wm, re-enabling Game Mode, and testing SIGKILL atrium-moderamend fail-closed (<= 4 s)"
+start_forum_wm "$LOGS/forum-wm-2.log" || true
+FWM_PID2="${FWM_PID:-}"
+
+RE_FOC=0
+i=0
+while [ $i -lt 80 ]; do
+    if FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl surfaces 2>/dev/null | grep -q '^\*'; then
+        RE_FOC=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode on >"$LOGS/ctl-on-3.log" 2>&1 || true
+RE_ACTIVE=0
+i=0
+while [ $i -lt 40 ]; do
+    C3="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+    S3="$(/usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json 2>&1 || true)"
+    if printf '%s' "$C3" | grep -q '^game-mode active (manual) ' \
+       && printf '%s' "$S3" | grep -q '"reachable":true' \
+       && printf '%s' "$S3" | grep -q '"active":true'; then
+        RE_ACTIVE=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+kill -9 "$MOD_PID1" 2>/dev/null || true
+wait "$MOD_PID1" 2>/dev/null || true
+
+FC_OK=0
+CTL_FC=""
+i=0
+while [ $i -lt 40 ]; do
+    CTL_FC="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+    /usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-after-mod-sigkill.log" 2>&1 || true
+    if [ "$CTL_FC" = "game-mode inactive" ] \
+       && grep -q '"reachable":false' "$LOGS/stutter-after-mod-sigkill.log" \
+       && grep -q '"active":false' "$LOGS/stutter-after-mod-sigkill.log"; then
+        FC_OK=1
+        break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+
+if [ "$RE_FOC" -eq 1 ] && [ "$RE_ACTIVE" -eq 1 ] && [ "$FC_OK" -eq 1 ] \
+   && [ "$FWM_PID2" != "$FWM_PID1" ]; then
+    ok_step sigkill_moderamend_forum_wm_fails_closed "restarted forum-wm ($FWM_PID2 != $FWM_PID1) re-enabled Game Mode, and after kill -9 moderamend ($MOD_PID1) failed closed <= 4 s (forum-ctl='$CTL_FC', stutter reachable=false active=false)"
+else
+    fail_step sigkill_moderamend_forum_wm_fails_closed "re_foc=$RE_FOC re_active=$RE_ACTIVE fc_ok=$FC_OK ctl='$CTL_FC' stutter=$(cat "$LOGS/stutter-after-mod-sigkill.log" 2>/dev/null) wm2=$(tail -n 10 "$LOGS/forum-wm-2.log" 2>/dev/null)"
+fi
+
+# Step 8: Zero kernel panics / KASSERTs in dmesg
+dmesg >"$LOGS/dmesg.log" 2>&1 || true
+if ! grep -qiE 'panic:|fatal trap|KASSERT|spin lock.*held too long' "$LOGS/dmesg.log" 2>/dev/null; then
+    ok_step zero_kernel_panics "zero kernel panics, fatal traps, or KASSERTs in dmesg"
+else
+    fail_step zero_kernel_panics "kernel panic/KASSERT detected in dmesg"
+fi
+
+# Step 9: Zero daemon panics across all 5 daemons/tools + helper logs
+if ! grep -qi 'panic' "$LOGS"/*.log 2>/dev/null; then
+    ok_step zero_daemon_panics "zero panics across frescod, forum-wm, forum-ctl, atrium-moderamend, atrium-stutter, jaild, portcullisd, and probe logs"
+else
+    fail_step zero_daemon_panics "panic detected in guest logs"
+fi
+
+# Step 10: Clean guest teardown
+cleanup_guest
+trap - EXIT
+LEFT_PROCS="$(pgrep -x 'frescod|forum-wm|atrium-moderamend|portcullisd|atrium-jaild|gm-desktop-probe' 2>/dev/null || true)"
+LEFT_JAILS="$(jls name 2>/dev/null | grep -E '^(app-org-atrium-gm-u0|app-org-atrium-forum-wm)$' || true)"
+if [ -z "$LEFT_PROCS" ] && [ -z "$LEFT_JAILS" ]; then
+    ok_step guest_teardown_clean "frescod, forum-wm, moderamend, portcullisd, jaild, client probe, and test jails torn down cleanly"
+else
+    fail_step guest_teardown_clean "leftover procs=[$LEFT_PROCS] jails=[$LEFT_JAILS]"
+fi
+'''
+
+class SerialReader:
+    def __init__(self, proc, logf):
+        self.proc = proc
+        self.logf = logf
+        self.buf = bytearray()
+        self.cond = threading.Condition()
+        self.eof = False
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        fd = self.proc.stdout.fileno()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                with self.cond:
+                    self.eof = True
+                    self.cond.notify_all()
+                return
+            self.logf.write(chunk)
+            self.logf.flush()
+            with self.cond:
+                self.buf.extend(chunk)
+                self.cond.notify_all()
+
+    def wait_for(self, pattern, timeout_s, start_pos=0):
+        rx = re.compile(pattern)
+        deadline = time.monotonic() + timeout_s
+        with self.cond:
+            while True:
+                m = rx.search(self.buf, start_pos)
+                if m:
+                    return bytes(self.buf[start_pos:m.end()]), m.end()
+                if self.eof:
+                    raise RuntimeError(f"vaahana EOF waiting for {pattern!r}")
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(f"timeout ({timeout_s}s) waiting for {pattern!r}")
+                self.cond.wait(timeout=min(rem, 1.0))
+
+    def pos(self):
+        with self.cond:
+            return len(self.buf)
+
+def send_cmd(proc, reader, cmd, marker, timeout_s=300):
+    p0 = reader.pos()
+    full = f"{cmd}; printf '\\n__%s__\\n' {marker}\r".encode()
+    for i in range(0, len(full), 16):
+        proc.stdin.write(full[i:i+16])
+        proc.stdin.flush()
+        time.sleep(0.01)
+    out, _ = reader.wait_for(rb"\n__" + marker.encode() + rb"__\r?\n", timeout_s, start_pos=p0)
+    return out.decode(errors="replace")
+
+with tempfile.TemporaryDirectory(prefix="gm-desktop-stage-") as td:
+    with tarfile.open(STAGE_TAR, "w") as tf:
+        for arcname, hostpath in STAGE_BINS:
+            dst = os.path.join(td, arcname)
+            shutil.copy2(hostpath, dst)
+            subprocess.run([LLVM_STRIP, "--strip-debug", dst], check=True)
+            os.chmod(dst, 0o755)
+            tf.add(dst, arcname=arcname)
+        for arcname, hostpath in STAGE_FILES:
+            dst = os.path.join(td, arcname)
+            shutil.copy2(hostpath, dst)
+            os.chmod(dst, 0o644)
+            tf.add(dst, arcname=arcname)
+        drv = os.path.join(td, "run-desktop-e2e.sh")
+        with open(drv, "w") as f:
+            f.write(GUEST_DRIVER)
+        os.chmod(drv, 0o755)
+        tf.add(drv, arcname="run-desktop-e2e.sh")
+
+sz = os.path.getsize(STAGE_TAR)
+pad = (4096 - (sz % 4096)) % 4096
+if pad:
+    with open(STAGE_TAR, "ab") as f:
+        f.write(b"\0" * pad)
+
+with open(EVIDENCE_RAW, "wb") as f:
+    f.truncate(16 * 1024 * 1024)
+
+lock_fd = os.open(LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o666)
+fcntl.flock(lock_fd, fcntl.LOCK_EX)
+proc = None
+poweroff_rc = -1
+guest_rows = []
+try:
+    subprocess.run(["cp", "-c", BASE_RAW, RUN_RAW], check=True)
+    cmd = [
+        VAAHANA, "run", "--kernel", UEFI, "--mem", "4G", "--smp", "4",
+        "--disk", RUN_RAW, "--disk", STAGE_TAR, "--disk", EVIDENCE_RAW,
+    ]
+    with open(SERIAL_LOG, "wb") as logf:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        reader = SerialReader(proc, logf)
+        _, p = reader.wait_for(rb"login:", 300)
+        proc.stdin.write(b"root\r")
+        proc.stdin.flush()
+        reader.wait_for(rb"root@.*#", 60, start_pos=p)
+
+        send_cmd(proc, reader, "rm -rf /opt/gm-desktop && install -d -m 0755 /opt/gm-desktop", "MKD", 30)
+        st = send_cmd(proc, reader, "tar xf /dev/vtbd1 -C /opt/gm-desktop; echo stage_rc=$?", "STG", 120)
+        if "stage_rc=0" not in st:
+            raise RuntimeError(f"stage extract failed: {st}")
+        send_cmd(proc, reader, "timeout 210 sh /opt/gm-desktop/run-desktop-e2e.sh; echo GATE_RC=$?", "GATE", 240)
+        send_cmd(proc, reader, "tar -cf /dev/vtbd2 -C /opt/gm-desktop logs results.tsv; echo ev_rc=$?", "EV", 60)
+
+        proc.stdin.write(b"shutdown -p now\r")
+        proc.stdin.flush()
+        poweroff_rc = proc.wait(timeout=180)
+
+    try:
+        with tarfile.open(EVIDENCE_RAW, "r:") as tf:
+            tf.extractall(EVIDENCE_DIR)
+        res_tsv = os.path.join(EVIDENCE_DIR, "results.tsv")
+        if os.path.exists(res_tsv):
+            with open(res_tsv) as rf:
+                for line in rf:
+                    parts = line.rstrip("\n").split("\t", 3)
+                    if len(parts) == 4 and parts[0] == "CHECK":
+                        guest_rows.append((parts[1], int(parts[2]), parts[3]))
+    except Exception as e:
+        guest_rows.append(("evidence_extract", 1, str(e)))
+finally:
+    if proc is not None and proc.poll() is None:
+        proc.kill()
+        proc.wait()
+    for p_rm in (STAGE_TAR,):
+        if os.path.exists(p_rm):
+            os.unlink(p_rm)
+    subprocess.run(
+        ["python3", CLEANUP_PY, VM_DIR, RUN_RAW_NAME, EVIDENCE_RAW_NAME],
+        check=False,
+    )
+    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    os.close(lock_fd)
+
+cleanup_ok = 0 if not any(os.path.exists(p) for p in (RUN_RAW, STAGE_TAR, EVIDENCE_RAW)) else 1
+with open(RESULTS_FILE, "w") as rf:
+    for name, rc, msg in guest_rows:
+        rf.write(f"{name}\t{rc}\t{msg}\n")
+    rf.write(f"poweroff\t{poweroff_rc}\tPSCI SYSTEM_OFF clean poweroff\n")
+    rf.write(f"cleanup\t{cleanup_ok}\tdisposable clone, stage tar, and evidence image deleted\n")
+PY
+py_rc=$?
+[ "$py_rc" -eq 0 ] && [ -f "$RESULTS_FILE" ] || gate_abort "guest runner failed (rc=$py_rc)"
+
+while IFS='	' read -r name rc msg; do
+    if [ "$rc" = "0" ]; then
+        ok "$name: $msg"
+    else
+        bad "$name (rc=$rc): $msg"
+    fi
+done < "$RESULTS_FILE"
+
+gate_end

@@ -314,7 +314,13 @@ impl ModeramenSocketSink {
             .as_mut()
             .ok_or_else(|| io::Error::new(ErrorKind::NotConnected, "moderamend socket closed"))?;
         write_frame(stream, frame)?;
-        read_frame::<WmReply, _>(stream)
+        match read_frame::<WmReply, _>(stream)? {
+            Some(reply) => Ok(Some(reply)),
+            None => Err(io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "moderamend closed connection without reply",
+            )),
+        }
     }
 }
 
@@ -653,11 +659,15 @@ impl GameModeController {
         id
     }
 
-    fn send_frame(&mut self, frame: &WmFrame) -> Option<WmReply> {
-        match self.sink.send(frame) {
-            Ok(reply) => reply,
-            Err(_) => None,
-        }
+    fn send_frame_result(&mut self, frame: &WmFrame) -> io::Result<Option<WmReply>> {
+        self.sink.send(frame)
+    }
+
+    fn should_drop_active(res: &io::Result<Option<WmReply>>) -> bool {
+        matches!(
+            res,
+            Err(_) | Ok(Some(WmReply::Denied { .. } | WmReply::Revoked { .. }))
+        )
     }
 
     fn acquire(&mut self, ctx: &FocusContext, by: ActivationSource, now: Instant) {
@@ -675,10 +685,13 @@ impl GameModeController {
             target_period_us: ctx.target_period_us,
             activated_by: by,
         };
-        let reply = self.send_frame(&WmFrame::Acquire(req));
-        if !matches!(reply, Some(WmReply::Granted { .. })) {
-            self.active = None;
-            return;
+        // Require explicit Grant; both Ok(None) (NullModeramenSink) and Err(_) fail closed.
+        match self.send_frame_result(&WmFrame::Acquire(req)) {
+            Ok(Some(WmReply::Granted { .. })) => {}
+            Ok(None) | Ok(Some(_)) | Err(_) => {
+                self.active = None;
+                return;
+            }
         }
         self.active = Some(ActiveLease {
             lease_id,
@@ -704,7 +717,7 @@ impl GameModeController {
         let Some(active) = self.active.take() else {
             return false;
         };
-        let _ = self.send_frame(&WmFrame::Revoke { lease_id: active.lease_id });
+        let _ = self.send_frame_result(&WmFrame::Revoke { lease_id: active.lease_id });
         true
     }
 
@@ -712,7 +725,7 @@ impl GameModeController {
     pub fn on_space_switch_at(&mut self, now: Instant) {
         self.suppressed_surface = None;
         if let Some(active) = self.active.take() {
-            let _ = self.send_frame(&WmFrame::Revoke { lease_id: active.lease_id });
+            let _ = self.send_frame_result(&WmFrame::Revoke { lease_id: active.lease_id });
             self.emit_hud_pill(false, active.output_id, now);
         }
     }
@@ -732,7 +745,7 @@ impl GameModeController {
     pub fn toggle_manual(&mut self, ctx: &FocusContext, now: Instant) -> GameModeStatus {
         self.prune_hud_pill(now);
         if let Some(active) = self.active.take() {
-            let _ = self.send_frame(&WmFrame::Revoke { lease_id: active.lease_id });
+            let _ = self.send_frame_result(&WmFrame::Revoke { lease_id: active.lease_id });
             self.suppressed_surface = Some(active.surface_id);
             if ctx.seat_unlocked {
                 self.emit_hud_pill(false, active.output_id, now);
@@ -760,7 +773,7 @@ impl GameModeController {
                 }
             }
         } else if let Some(active) = self.active.take() {
-            let _ = self.send_frame(&WmFrame::Revoke { lease_id: active.lease_id });
+            let _ = self.send_frame_result(&WmFrame::Revoke { lease_id: active.lease_id });
             self.suppressed_surface = Some(active.surface_id);
             if ctx.seat_unlocked {
                 self.emit_hud_pill(false, active.output_id, now);
@@ -779,7 +792,7 @@ impl GameModeController {
 
         if let Some(mut active) = self.active.take() {
             if !ctx.surface_exists(active.surface_id) {
-                let _ = self.send_frame(&WmFrame::Revoke { lease_id: active.lease_id });
+                let _ = self.send_frame_result(&WmFrame::Revoke { lease_id: active.lease_id });
                 if self.suppressed_surface == Some(active.surface_id) {
                     self.suppressed_surface = None;
                 }
@@ -791,16 +804,20 @@ impl GameModeController {
                 let first_loss = active.focus_lost_since.is_none();
                 let lost_at = *active.focus_lost_since.get_or_insert(now);
                 if now.saturating_duration_since(lost_at) >= FOCUS_DEBOUNCE {
-                    let _ = self.send_frame(&WmFrame::Revoke { lease_id: active.lease_id });
+                    let _ = self.send_frame_result(&WmFrame::Revoke { lease_id: active.lease_id });
                     self.emit_hud_pill(false, active.output_id, now);
                     return self.status();
                 }
                 if first_loss {
-                    let _ = self.send_frame(&WmFrame::FocusLost { lease_id: active.lease_id });
+                    let reply = self.send_frame_result(&WmFrame::FocusLost { lease_id: active.lease_id });
+                    if Self::should_drop_active(&reply) {
+                        self.emit_hud_pill(false, active.output_id, now);
+                        return self.status();
+                    }
                 }
                 if now.saturating_duration_since(active.last_heartbeat) >= HEARTBEAT_INTERVAL {
-                    let reply = self.send_frame(&WmFrame::Heartbeat { lease_id: active.lease_id });
-                    if matches!(reply, Some(WmReply::Denied { .. } | WmReply::Revoked { .. })) {
+                    let reply = self.send_frame_result(&WmFrame::Heartbeat { lease_id: active.lease_id });
+                    if Self::should_drop_active(&reply) {
                         self.emit_hud_pill(false, active.output_id, now);
                         return self.status();
                     }
@@ -812,8 +829,8 @@ impl GameModeController {
 
             // Focus is on the leased surface.
             if active.focus_lost_since.take().is_some() {
-                let reply = self.send_frame(&WmFrame::FocusRegained { lease_id: active.lease_id });
-                if matches!(reply, Some(WmReply::Denied { .. } | WmReply::Revoked { .. })) {
+                let reply = self.send_frame_result(&WmFrame::FocusRegained { lease_id: active.lease_id });
+                if Self::should_drop_active(&reply) {
                     self.emit_hud_pill(false, active.output_id, now);
                     return self.status();
                 }
@@ -825,7 +842,7 @@ impl GameModeController {
                 && (ctx.app_policy == AppGameModePolicy::Never
                     || (!ctx.true_fullscreen && ctx.app_policy != AppGameModePolicy::Always))
             {
-                let _ = self.send_frame(&WmFrame::Revoke { lease_id: active.lease_id });
+                let _ = self.send_frame_result(&WmFrame::Revoke { lease_id: active.lease_id });
                 self.emit_hud_pill(false, active.output_id, now);
                 return self.status();
             }
@@ -842,8 +859,8 @@ impl GameModeController {
             }
 
             if now.saturating_duration_since(active.last_heartbeat) >= HEARTBEAT_INTERVAL {
-                let reply = self.send_frame(&WmFrame::Heartbeat { lease_id: active.lease_id });
-                if matches!(reply, Some(WmReply::Denied { .. } | WmReply::Revoked { .. })) {
+                let reply = self.send_frame_result(&WmFrame::Heartbeat { lease_id: active.lease_id });
+                if Self::should_drop_active(&reply) {
                     self.emit_hud_pill(false, active.output_id, now);
                     return self.status();
                 }
@@ -1292,6 +1309,166 @@ mod tests {
         assert!(hud.visible);
         assert_eq!(hud.text, PERF_HUD_FALLBACK_TEXT);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heartbeat_transport_error_fails_closed_when_moderamend_dies() {
+        struct FailNextHeartbeatSink {
+            fail_on_heartbeat: Arc<std::sync::atomic::AtomicBool>,
+            fail_on_regained: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl ModeramenSink for FailNextHeartbeatSink {
+            fn send(&mut self, frame: &WmFrame) -> io::Result<Option<WmReply>> {
+                match frame {
+                    WmFrame::Acquire(r) => Ok(Some(WmReply::Granted {
+                        lease_id: r.lease_id,
+                        owner: "alice".into(),
+                        jail_name: "app-game".into(),
+                        jail_gen: 1,
+                    })),
+                    WmFrame::Heartbeat { lease_id } => {
+                        if self.fail_on_heartbeat.load(std::sync::atomic::Ordering::SeqCst) {
+                            Err(io::Error::new(ErrorKind::BrokenPipe, "moderamend exited"))
+                        } else {
+                            Ok(Some(WmReply::HeartbeatOk { lease_id: *lease_id }))
+                        }
+                    }
+                    WmFrame::FocusLost { lease_id } => Ok(Some(WmReply::FocusDebounce { lease_id: *lease_id })),
+                    WmFrame::FocusRegained { lease_id } => {
+                        if self.fail_on_regained.load(std::sync::atomic::Ordering::SeqCst) {
+                            Err(io::Error::new(ErrorKind::BrokenPipe, "moderamend exited"))
+                        } else {
+                            Ok(Some(WmReply::HeartbeatOk { lease_id: *lease_id }))
+                        }
+                    }
+                    WmFrame::Revoke { lease_id } => Ok(Some(WmReply::Revoked { lease_id: *lease_id })),
+                }
+            }
+        }
+
+        let fail_hb = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_rg = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut gm = GameModeController::new(Box::new(FailNextHeartbeatSink {
+            fail_on_heartbeat: Arc::clone(&fail_hb),
+            fail_on_regained: Arc::clone(&fail_rg),
+        }));
+        let t0 = Instant::now();
+        let mut manual_ctx = base_ctx(5);
+        manual_ctx.true_fullscreen = false;
+        manual_ctx.f6_or_high_cadence = false;
+        manual_ctx.pad_claimed = false;
+
+        // 1. Focused Heartbeat transport error fails closed, emits off pill, and clears Perf HUD.
+        let st = gm.set_manual(true, &manual_ctx, t0);
+        assert!(st.active && st.manual);
+        fail_hb.store(true, std::sync::atomic::Ordering::SeqCst);
+        let t_dead = t0 + HEARTBEAT_INTERVAL;
+        let dead_st = gm.tick(&manual_ctx, t_dead);
+        assert!(!dead_st.active, "focused heartbeat Err must fail closed");
+        assert!(!gm.status().active);
+        let pill = gm.hud_pill(t_dead);
+        assert!(pill.visible && !pill.active && pill.text == HUD_PILL_OFF_TEXT && pill.output_id == 1);
+        assert_eq!(
+            build_perf_hud(true, gm.status(), std::path::Path::new("/nonexistent")),
+            PerfHudState::hidden()
+        );
+
+        // 2. Focus-lost Heartbeat transport error also fails closed.
+        fail_hb.store(false, std::sync::atomic::Ordering::SeqCst);
+        let t1 = t_dead + Duration::from_secs(3);
+        assert!(gm.set_manual(true, &manual_ctx, t1).active);
+        let mut lost_ctx = manual_ctx.clone();
+        lost_ctx.focused_surface_id = 99;
+        assert!(gm.tick(&lost_ctx, t1 + Duration::from_millis(100)).active);
+        fail_hb.store(true, std::sync::atomic::Ordering::SeqCst);
+        let t_lost_hb = t1 + HEARTBEAT_INTERVAL;
+        let dead_lost = gm.tick(&lost_ctx, t_lost_hb);
+        assert!(!dead_lost.active, "focus-lost heartbeat Err must fail closed");
+        assert!(gm.hud_pill(t_lost_hb).visible && !gm.hud_pill(t_lost_hb).active);
+
+        // 3. FocusRegained transport error also fails closed.
+        fail_hb.store(false, std::sync::atomic::Ordering::SeqCst);
+        let t2 = t_lost_hb + Duration::from_secs(3);
+        assert!(gm.set_manual(true, &manual_ctx, t2).active);
+        assert!(gm.tick(&lost_ctx, t2 + Duration::from_millis(100)).active);
+        fail_rg.store(true, std::sync::atomic::Ordering::SeqCst);
+        let t_rg = t2 + Duration::from_millis(200);
+        let dead_rg = gm.tick(&manual_ctx, t_rg);
+        assert!(!dead_rg.active, "FocusRegained Err must fail closed");
+        assert!(gm.hud_pill(t_rg).visible && !gm.hud_pill(t_rg).active);
+    }
+
+    #[test]
+    fn acquire_transport_error_fails_closed() {
+        struct RefusingSink;
+        impl ModeramenSink for RefusingSink {
+            fn send(&mut self, _frame: &WmFrame) -> io::Result<Option<WmReply>> {
+                Err(io::Error::new(ErrorKind::ConnectionRefused, "moderamend down"))
+            }
+        }
+
+        let mut gm = GameModeController::new(Box::new(RefusingSink));
+        let t0 = Instant::now();
+        let ctx = base_ctx(5);
+        assert!(!gm.tick(&ctx, t0).active);
+        assert!(!gm.status().active);
+        assert!(!gm.hud_pill(t0).visible);
+        assert!(!gm.toggle_manual(&ctx, t0 + Duration::from_millis(50)).active);
+        assert!(!gm.set_manual(true, &ctx, t0 + Duration::from_millis(100)).active);
+    }
+
+    #[test]
+    fn moderamen_socket_sink_treats_eof_as_error_and_controller_fails_closed() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("forum-wm-sock-eof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("moderamend-wm.sock");
+
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let frame = read_frame::<WmFrame, _>(&mut conn).unwrap().unwrap();
+            let lease_id = match frame {
+                WmFrame::Acquire(r) => r.lease_id,
+                _ => panic!("expected Acquire"),
+            };
+            write_frame(
+                &mut conn,
+                &WmReply::Granted {
+                    lease_id,
+                    owner: "alice".into(),
+                    jail_name: "app-game".into(),
+                    jail_gen: 1,
+                },
+            )
+            .unwrap();
+            // Read the next frame (Heartbeat) and close on EOF without replying, then exit listener.
+            let _ = read_frame::<WmFrame, _>(&mut conn);
+            drop(conn);
+            drop(listener);
+        });
+
+        let mut gm = GameModeController::new(Box::new(ModeramenSocketSink::new(&sock)));
+        let t0 = Instant::now();
+        let mut ctx = base_ctx(5);
+        ctx.true_fullscreen = false;
+        ctx.f6_or_high_cadence = false;
+        ctx.pad_claimed = false;
+
+        let st = gm.set_manual(true, &ctx, t0);
+        assert!(st.active && st.manual);
+
+        let t_hb = t0 + HEARTBEAT_INTERVAL;
+        let dead = gm.tick(&ctx, t_hb);
+        assert!(!dead.active, "socket EOF on heartbeat must fail closed");
+        assert!(!gm.status().active);
+        let pill = gm.hud_pill(t_hb);
+        assert!(pill.visible && !pill.active && pill.text == HUD_PILL_OFF_TEXT);
+
+        srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
