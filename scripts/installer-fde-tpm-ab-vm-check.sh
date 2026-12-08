@@ -1,10 +1,12 @@
 #!/bin/sh
 # installer-fde-tpm-ab-vm-check.sh: End-to-end live Conditor --fde tpm
 # (OVMF Secure Boot Tier T PolicyAuthorize + NV HWM 0x01800041) A/B install
-# -> unattended Slot A cold boot -> OOBE + arcad FDE_IMPORT -> live
-# TKEY_FORMAT_FDE_SLOT Slot B clone + stage-ab --fde-slot-rootfs
+# -> unattended Slot A cold boot -> OOBE + arcad auto-discovery FDE_IMPORT
+# -> live TKEY_FORMAT_FDE_SLOT Slot B clone + stage-ab --fde-slot-rootfs
 # -> unattended Slot B cold boot WITHOUT TPM reseal -> privilege-separated
-# commit-ab + TPM NV bump (1 -> 2) under Vaahana x86-sys.
+# commit-ab + TPM NV bump (1 -> 2) -> failed Slot A health-check trial
+# -> unattended TPM2 fallback rollback to Slot B + arcad auto-discovery
+# under Vaahana x86-sys.
 #
 # Usage:
 #   sh scripts/installer-fde-tpm-ab-vm-check.sh [--skip-build]
@@ -70,7 +72,7 @@ VAAHANA_LOCK="${VAAHANA_LOCK:-/private/tmp/vaahana-mac-heavy.lock}"
 EVIDENCE_DIR="${EVIDENCE_DIR:-$ROOT/scratch/installer-fde-tpm-ab-gate}"
 FDE_SUITE="${FDE_SUITE:-xchacha}"
 
-gate_begin installer-fde-tpm-ab-vm-check 12
+gate_begin installer-fde-tpm-ab-vm-check 14
 
 [ -x "$VAAHANA_BIN" ] || gate_abort "vaahana missing: $VAAHANA_BIN"
 "$VAAHANA_BIN" x86-sys --help 2>&1 | grep -q -- '--efivars' \
@@ -1124,13 +1126,9 @@ chown _ostiarius:_ostiarius "$AT/oobe"
 chmod 0700 "$AT/oobe"
 : > "$AT/registry"; chmod 0644 "$AT/registry"
 
-SLOT_DIR=$(dirname "$(sysctl -n kern.bootfile)")
 env ARCA_DIR="$AS" ARCA_SOCKET="$AK" ARCA_APP_REGISTRY="$AT/registry" \
     ARCA_SIGILLUM_SOCKET=none ARCA_VESTIBULUM_UID=50093 \
     ARCA_TPM_PATH=/dev/tpm0 ARCA_TESSERA_KEYRING=/dev/tesserakeys \
-    ARCA_BOOT_DIR=/boot \
-    ARCA_BOOT_MANIFEST="$SLOT_DIR/boot.manifest" ARCA_ROOT_TOML=/etc/atrium/opifex/root.toml \
-    ARCA_BOOT_POLICY="$SLOT_DIR/boot-post.policy" \
     ARCA_SERVICES="atrium-fde=65071,atrium-liveupd=65073" \
     daemon -p "$APID" -o "$AT/logs/arcad.log" /usr/local/bin/arcad
 i=0; while [ $i -lt 40 ] && [ ! -S "$AK" ]; do sleep 0.25; i=$((i+1)); done
@@ -1147,6 +1145,7 @@ UHDR=$(dd if="$AS/users/alice/header" bs=8 count=1 2>/dev/null | tr -cd 'A-Z0-9'
 FDE_STAT=$(su -m u_fde -c "ARCA_SOCKET='$AK' /usr/local/bin/atrium-fde status" 2>&1 || true)
 echo "OOBE_TPM fb_rc=$FB_RC hdr=$UHDR"
 echo "$FDE_STAT"
+grep -E 'arcad: (auto-loaded|machine store)' "$AT/logs/arcad.log" || true
 """
         b64_oa = base64.b64encode(oobe_arcad_sh.encode()).decode()
         oa_out = send_cmd(proc, reader3, f"printf '%s' '{b64_oa}' | b64decode -r > /tmp/oa.sh && sh /tmp/oa.sh", "OOBETPM", 120)
@@ -1155,8 +1154,9 @@ echo "$FDE_STAT"
             "OOBE_TPM fb_rc=0 hdr=ARCAHDR3" in oa_out
             and "arca_mk:    present" in oa_out
             and "exported:   true" in oa_out
+            and "auto-loaded boot policy /boot/kernel.A/boot-post.policy + manifest /boot/kernel.A/boot.manifest" in oa_out
         ):
-            add_row("phase3_oobe_and_arcad_fde_import", 0, "OOBE sealed ARCAHDR3 & imported FDE_MK into arcad under Tier T")
+            add_row("phase3_oobe_and_arcad_fde_import", 0, "OOBE sealed ARCAHDR3 & arcad auto-discovered Slot A policy/manifest for FDE_IMPORT under Tier T")
         else:
             add_row("phase3_oobe_and_arcad_fde_import", 1, f"OOBE/arcad FDE_IMPORT failed: {oa_out[-450:]}")
 
@@ -1309,13 +1309,9 @@ chmod 0755 "$AT" "$AT/sock"
 chmod 0700 "$AT/logs"
 : > "$AT/registry"
 chmod 0644 "$AT/registry"
-SLOT_DIR=$(dirname "$(sysctl -n kern.bootfile)")
 env ARCA_DIR="$AS" ARCA_SOCKET="$AK" ARCA_APP_REGISTRY="$AT/registry" \
     ARCA_SIGILLUM_SOCKET=none ARCA_VESTIBULUM_UID=50093 \
     ARCA_TPM_PATH=/dev/tpm0 ARCA_TESSERA_KEYRING=/dev/tesserakeys \
-    ARCA_BOOT_DIR=/boot \
-    ARCA_BOOT_MANIFEST="$SLOT_DIR/boot.manifest" ARCA_ROOT_TOML=/etc/atrium/opifex/root.toml \
-    ARCA_BOOT_POLICY="$SLOT_DIR/boot-post.policy" \
     ARCA_SERVICES="atrium-fde=65071,atrium-liveupd=65073" \
     daemon -p "$APID" -o "$AT/logs/arcad.log" /usr/local/bin/arcad
 i=0; while [ $i -lt 40 ] && [ ! -S "$AK" ]; do sleep 0.25; i=$((i+1)); done
@@ -1340,6 +1336,7 @@ DMESG_ERR=$(dmesg | grep -E 'panic:|fatal trap|instruction pointer|witness_' | w
 echo "COMMIT_AB rc=$RC_RET rc2=$RC_RET2 nb=$NB_EXISTS boot=[$BOOT_AFTER] dmesg_err=$DMESG_ERR"
 echo "$FILE_HWM"
 echo "$NV_HWM"
+grep -E 'arcad: (auto-loaded|machine store)' "$AT/logs/arcad.log" || true
 echo "--- atrium-ab.conf ---"
 echo "$AB_CONF"
 if [ "$RC_RET" -ne 0 ] || [ "$RC_RET2" -ne 0 ]; then
@@ -1355,18 +1352,174 @@ fi
             and "NV_HWM=2" in cm_out
             and 'kernel="kernel.B"' in cm_out
             and f'vfs.root.mountfrom="tessera:/dev/gpt/{slotb_lbl}"' in cm_out
+            and "auto-loaded boot policy /boot/kernel.B/boot-post.policy + manifest /boot/kernel.B/boot.manifest" in cm_out
         ):
-            add_row("phase4_commit_ab_and_nv_hwm_bump", 0, "atrium-ab-commit promoted Slot B & bumped fde.hwm + TPM NV 0x01800041 (1 -> 2, idempotent on re-run), /boot ro,noatime")
+            add_row("phase4_commit_ab_and_nv_hwm_bump", 0, "arcad auto-discovered Slot B policy, atrium-ab-commit promoted Slot B & bumped NV HWM (1 -> 2), /boot ro,noatime")
         else:
             add_row("phase4_commit_ab_and_nv_hwm_bump", 1, f"commit-ab / NV bump failed: {cm_out[-500:]}")
 
-        m_de = re.search(r"dmesg_err=(\d+)", cm_out)
-        dmesg_errs = int(m_de.group(1)) if m_de else 999
+        # Stage a failing Slot A trial while keeping Slot B as committed fallback.
+        # Note: stage-ab overwrites top-level /boot/boot.policy with Slot A's policy
+        # while /boot/kernel.B/boot.policy retains Slot B's policy for fallback!
+        stage_a_fail_sh = f"""set -u
+SLOTA_LBL=$(gpart show -l nda0 | awk '$3 == "3" {{print $4; exit}}')
+SLOTB_LBL=$(gpart show -l nda0 | awk '$3 == "4" {{print $4; exit}}')
+mkdir -p /tmp/slota
+mount -t tessera /dev/nda0p3 /tmp/slota > /tmp/mnt_slota.log 2>&1
+MNT_RC=$?
+if [ "$MNT_RC" -eq 0 ]; then
+    mkdir -p /tmp/slota/usr/local/libexec
+    printf '#!/bin/sh\\nexit 1\\n' > /tmp/slota/usr/local/libexec/atrium-test-fail-health.sh
+    chmod 0755 /tmp/slota/usr/local/libexec/atrium-test-fail-health.sh
+    printf '\\natrium_ab_commit_health_cmd="/usr/local/libexec/atrium-test-fail-health.sh"\\n' >> /tmp/slota/etc/rc.conf
+    sync
+    umount /tmp/slota
+fi
+rmdir /tmp/slota 2>/dev/null || true
+
+rm -rf /tmp/slota_bundle
+mkdir -p /tmp/slota_bundle
+cp /boot/kernel.B/kernel /boot/kernel.B/tessera_fs.ko /boot/kernel.B/atrium_ksig.ko /tmp/slota_bundle/
+cp /boot/kernel.A/boot.manifest /tmp/slota_bundle/boot.manifest.A
+cp /boot/kernel.A/boot.manifest.sig /tmp/slota_bundle/boot.manifest.A.sig
+SK_HEX=$(tr -d '\\r\\n' < /etc/atrium-test/boot_priv_hex.txt)
+/usr/local/bin/fde-gate-helper sign-policies "$SK_HEX" /tmp/slota_bundle/boot.manifest.A "{nvme_pcr4}" "{nvme_pcr7}" "tpm-sealed" /tmp/slota_bundle > /tmp/sign_a.log 2>&1
+SIGNA_RC=$?
+
+/usr/local/bin/atrium-liveupd stage-ab \\
+    --bundle-dir /tmp/slota_bundle \\
+    --manifest /tmp/slota_bundle/boot.manifest.A \\
+    --sig /tmp/slota_bundle/boot.manifest.A.sig \\
+    --root-toml /boot/root.toml \\
+    --slot-a-root "/dev/gpt/$SLOTA_LBL" \\
+    --slot-b-root "/dev/gpt/$SLOTB_LBL" \\
+    --fde-slot-rootfs \\
+    --tpm-tier T \\
+    --reason "Trial Slot A failing health check" > /tmp/stage_a_fail.log 2>&1
+STAGEA_RC=$?
+echo "STAGE_A_FAIL mnt=$MNT_RC signa=$SIGNA_RC stage=$STAGEA_RC slota=[$SLOTA_LBL]"
+cat /boot/nextboot.conf 2>/dev/null || true
+if [ "$MNT_RC" -ne 0 ] || [ "$SIGNA_RC" -ne 0 ] || [ "$STAGEA_RC" -ne 0 ]; then
+    cat /tmp/mnt_slota.log /tmp/sign_a.log /tmp/stage_a_fail.log 2>/dev/null || true
+fi
+"""
+        b64_saf = base64.b64encode(stage_a_fail_sh.encode()).decode()
+        saf_out = send_cmd(proc, reader4, f"printf '%s' '{b64_saf}' | b64decode -r > /tmp/saf.sh && sh /tmp/saf.sh", "STAGEAFAIL", 120)
+        (EVIDENCE_DIR / "phase4-stage-a-fail-trial.log").write_text(saf_out)
+        m_sa = re.search(r"slota=\[([^\]]+)\]", saf_out)
+        slota_lbl = m_sa.group(1) if m_sa else ""
+        if not ("STAGE_A_FAIL mnt=0 signa=0 stage=0" in saf_out and 'kernel="kernel.A"' in saf_out):
+            add_row("phase5_failed_trial_rejects_without_hwm_bump", 1, f"staging failing Slot A trial failed: {saf_out[-400:]}")
         p4_rc = poweroff_vm(proc)
-        if p4_rc == 0 and dmesg_errs == 0:
-            add_row("phase4_clean_poweroff", 0, "clean ACPI shutdown rc=0, 0 dmesg panics/traps")
+
+    # ── Phase 5: Unattended Slot A trial boot -> rc.d/atrium-ab-commit health check fails -> nextboot cleared, NV HWM stays 2 ──
+    with vm_session(vmm_nvme, EVIDENCE_DIR / "phase5-failed-slot-a-trial.log") as (proc, reader5):
+        _, p_log = reader5.wait_for(rb"login:", 240)
+        proc.stdin.write(b"root\r")
+        proc.stdin.flush()
+        reader5.wait_for(rb"(?:root@.*#|# )", 60, start_pos=p_log)
+
+        p5_sh = r"""set -u
+FA=$(sysctl -n kern.tessera.fde_active)
+FM=$(sysctl -n kern.tessera.fde_mode)
+BF=$(sysctl -n kern.bootfile)
+NB_EXISTS=0; test -e /boot/nextboot.conf && NB_EXISTS=1
+PEND_EXISTS=0; test -e /var/db/atrium/liveupd-fde-hwm-pending && PEND_EXISTS=1
+BOOT_MNT=$(mount -p | awk '$2=="/boot"{print $3":"$4; exit}')
+FILE_HWM=$(/usr/local/bin/fde-gate-helper hwm-read /boot/fde.hwm 2>&1 || true)
+NV_HWM=$(/usr/local/bin/fde-gate-helper nv-read 2>&1 || true)
+AB_CONF=$(cat /boot/loader.conf.d/atrium-ab.conf 2>/dev/null || echo MISSING)
+AB_STAT=$(cat /var/db/atrium/liveupd/private/ab-state.json 2>/dev/null || true)
+echo "P5_TRIAL fa=$FA fm=$FM bf=$BF nb=$NB_EXISTS pend=$PEND_EXISTS boot=[$BOOT_MNT]"
+echo "$FILE_HWM"
+echo "$NV_HWM"
+echo "--- atrium-ab.conf ---"
+echo "$AB_CONF"
+echo "--- ab-state.json ---"
+echo "$AB_STAT"
+"""
+        b64_p5 = base64.b64encode(p5_sh.encode()).decode()
+        p5_out = send_cmd(proc, reader5, f"printf '%s' '{b64_p5}' | b64decode -r > /tmp/p5.sh && sh /tmp/p5.sh", "P5TRIAL", 90)
+        (EVIDENCE_DIR / "phase5-trial-verify.log").write_text(p5_out)
+        if not any(r[0] == "phase5_failed_trial_rejects_without_hwm_bump" for r in rows):
+            if (
+                "P5_TRIAL fa=1 fm=tpm-sealed bf=/boot/kernel.A/kernel nb=0 pend=0 boot=[ufs:ro,noatime]" in p5_out
+                and "FILE_HWM=2" in p5_out
+                and "NV_HWM=2" in p5_out
+                and 'kernel="kernel.B"' in p5_out
+                and f'vfs.root.mountfrom="tessera:/dev/gpt/{slotb_lbl}"' in p5_out
+                and '"last_failed_slot": "A"' in p5_out
+            ):
+                add_row("phase5_failed_trial_rejects_without_hwm_bump", 0, f"Slot A trial failed health cmd -> nextboot cleared, ab.conf kept Slot B, NV HWM stayed 2")
+            else:
+                add_row("phase5_failed_trial_rejects_without_hwm_bump", 1, f"Slot A failed-trial state mismatch: {p5_out[-500:]}")
+        poweroff_vm(proc)
+
+    # ── Phase 6: Unattended TPM2 fallback rollback to Slot B (even with top-level /boot/boot.policy set to Slot A) ──
+    with vm_session(vmm_nvme, EVIDENCE_DIR / "phase6-slot-b-fallback.log") as (proc, reader6):
+        _, p_log = reader6.wait_for(rb"login:", 240)
+        proc.stdin.write(b"root\r")
+        proc.stdin.flush()
+        reader6.wait_for(rb"(?:root@.*#|# )", 60, start_pos=p_log)
+
+        p6_sh = r"""set -u
+FA=$(sysctl -n kern.tessera.fde_active)
+FM=$(sysctl -n kern.tessera.fde_mode)
+BF=$(sysctl -n kern.bootfile)
+RM=$(mount -p | awk '$2=="/"{print $1":"$3":"$4}')
+BOOT_MNT=$(mount -p | awk '$2=="/boot"{print $3":"$4}')
+SLB_MARK=$(cat /etc/atrium/slot-b-marker 2>/dev/null || echo MISSING)
+FILE_HWM=$(/usr/local/bin/fde-gate-helper hwm-read /boot/fde.hwm 2>&1 || true)
+NV_HWM=$(/usr/local/bin/fde-gate-helper nv-read 2>&1 || true)
+
+AT=/tmp/oobe-arca
+AS=/var/db/arca-tpm-ab
+AK="$AT/sock/arcad.sock"
+APID="$AT/logs/arcad.pid"
+rm -rf "$AT/sock" "$AT/logs"
+mkdir -p "$AT/sock" "$AT/logs"
+chmod 0755 "$AT" "$AT/sock"
+chmod 0700 "$AT/logs"
+: > "$AT/registry"
+chmod 0644 "$AT/registry"
+env ARCA_DIR="$AS" ARCA_SOCKET="$AK" ARCA_APP_REGISTRY="$AT/registry" \
+    ARCA_SIGILLUM_SOCKET=none ARCA_VESTIBULUM_UID=50093 \
+    ARCA_TPM_PATH=/dev/tpm0 ARCA_TESSERA_KEYRING=/dev/tesserakeys \
+    ARCA_SERVICES="atrium-fde=65071,atrium-liveupd=65073" \
+    daemon -p "$APID" -o "$AT/logs/arcad.log" /usr/local/bin/arcad
+i=0; while [ $i -lt 40 ] && [ ! -S "$AK" ]; do sleep 0.25; i=$((i+1)); done
+chmod 0777 "$AK"
+FDE_STAT=$(su -m u_fde -c "ARCA_SOCKET='$AK' /usr/local/bin/atrium-fde status" 2>&1 || true)
+kill "$(cat "$APID" 2>/dev/null)" 2>/dev/null || true
+
+DMESG_ERR=$(dmesg | grep -E 'panic:|fatal trap|instruction pointer|witness_' | wc -l | tr -d ' ')
+echo "P6_FB fa=$FA fm=$FM bf=$BF root=[$RM] boot=[$BOOT_MNT] mark=[$SLB_MARK] dmesg_err=$DMESG_ERR"
+echo "$FILE_HWM"
+echo "$NV_HWM"
+echo "$FDE_STAT"
+grep -E 'arcad: (auto-loaded|machine store)' "$AT/logs/arcad.log" || true
+"""
+        b64_p6 = base64.b64encode(p6_sh.encode()).decode()
+        p6_out = send_cmd(proc, reader6, f"printf '%s' '{b64_p6}' | b64decode -r > /tmp/p6.sh && sh /tmp/p6.sh", "P6FB", 90)
+        (EVIDENCE_DIR / "phase6-fallback-verify.log").write_text(p6_out)
+        if (
+            f"P6_FB fa=1 fm=tpm-sealed bf=/boot/kernel.B/kernel root=[/dev/gpt/{slotb_lbl}:tessera:rw] boot=[ufs:ro,noatime] mark=[SLOT_B_SEALED_AB_OK]" in p6_out
+            and "FILE_HWM=2" in p6_out
+            and "NV_HWM=2" in p6_out
+            and "arca_mk:    present" in p6_out
+            and "auto-loaded boot policy /boot/kernel.B/boot-post.policy + manifest /boot/kernel.B/boot.manifest" in p6_out
+        ):
+            add_row("phase6_unattended_tpm_fallback_to_slot_b", 0, f"unattended TPM2 fallback rolled back to Slot B + arcad auto-loaded Slot B policy (NV HWM=2)")
         else:
-            add_row("phase4_clean_poweroff", 1, f"Phase 4 poweroff rc={p4_rc} dmesg_errs={dmesg_errs}")
+            add_row("phase6_unattended_tpm_fallback_to_slot_b", 1, f"Slot B fallback rollback mismatch: {p6_out[-500:]}")
+
+        m_de = re.search(r"dmesg_err=(\d+)", p6_out)
+        dmesg_errs = int(m_de.group(1)) if m_de else 999
+        p6_rc = poweroff_vm(proc)
+        if p6_rc == 0 and dmesg_errs == 0 and p4_rc == 0:
+            add_row("phase6_clean_poweroff", 0, "clean ACPI shutdown rc=0, 0 dmesg panics/traps")
+        else:
+            add_row("phase6_clean_poweroff", 1, f"poweroff p4={p4_rc} p6={p6_rc} dmesg_errs={dmesg_errs}")
 
 finally:
     if proc is not None and proc.poll() is None:

@@ -126,7 +126,8 @@ Immediately on ingestion at `SI_SUB_MOUNT_ROOT`, `tessera_keyring.c` copies `FDE
 ### 4.1 PCR 11 Contract (Zero-Reseal A/B Updates)
 
 - Before FDE unlock: `PCR 11 == 0^32`.
-- FDE TPM2 objects bind `boot.policy` (`ATRMBPL2`, signed by offline `"boot"` key) over `PCR [4, (7 if SecureBoot), 9, 11 = 0^32]` with `policyRef = "atrium-fde-v1"` (+ `PolicyAuthValue` if `TPM_PIN_REQUIRED`).
+- In `stand/efi/loader/main.c`, `efi_atrium_secure_boot_init()` stays in `main()`, while `atrium_boot_init()` (manifest + PCR 9) and `atrium_fde_unlock()` are deferred into `atrium_efi_autoload()` after Lua parses `loader.conf`, `loader.conf.d/atrium-ab.conf`, and `nextboot.conf`. An idempotency guard (`fde_unlock_done`) prevents double PCR 11 extension on retried `boot`.
+- FDE TPM2 objects bind `boot.policy` (`ATRMBPL2`, signed by offline `"boot"` key) over `PCR [4, (7 if SecureBoot), 9, 11 = 0^32]` with `policyRef = "atrium-fde-v1"` (+ `PolicyAuthValue` if `TPM_PIN_REQUIRED`). `atrium_fde.c` checks the per-slot `/boot/<kernel>/boot.policy` first (using a validated canonical slot token matching `[A-Za-z0-9._-]+`), falling back to `/boot/boot.policy`, so A/B fallback boots unseal without TPM resealing even when top-level `/boot/boot.policy` belongs to a failed trial slot.
 - Unconditionally before `ExitBootServices`, `loader_lua.efi` extends **PCR 11** via `EFI_TCG2_PROTOCOL.HashLogExtendEvent` with the exact ASCII string (no NUL):
   - `"atrium-fde-post-loader/1:tpm-sealed"`
   - `"atrium-fde-post-loader/1:passphrase"`
@@ -141,7 +142,8 @@ On a TPM machine with empty owner auth, an offline attacker could forge their ow
 
 1. `machine.tpm` sits inside sealed `/var` (`TesseraData`).
 2. `machine.tpm`'s TPM policy combines `PolicyAuthorize(boot-post.policy)` **AND** `PolicyAuthValue(K_arca_bind)`.
-3. `arcad` retrieves `K_arca_bind` from `/dev/tesserakeys` (`TKEY_FDE_GET_ARCA_BIND`, restricted to `allow.tessera_keys`). An `evil_FDE_MK` yields the wrong `K_arca_bind` and fails TPM unseal with `TPM_RC_AUTH_FAIL`.
+3. When `ARCA_BOOT_POLICY` is unset, `arcad` queries FreeBSD's `kern.bootfile` sysctl, validates a regular non-symlink slot path under `ARCA_BOOT_DIR` (default `/boot`), and auto-discovers `<slot_dir>/boot-post.policy` + `<slot_dir>/boot.manifest(.sig)` (falling back to top-level `<boot_dir>/*`) alongside `/etc/atrium/opifex/root.toml` (fallback `<boot_dir>/root.toml`), keeping `machine.tpm` unseal seamless across Slot A, Slot B, and unattended fallback rollbacks.
+4. `arcad` retrieves `K_arca_bind` from `/dev/tesserakeys` (`TKEY_FDE_GET_ARCA_BIND`, restricted to `allow.tessera_keys`). An `evil_FDE_MK` yields the wrong `K_arca_bind` and fails TPM unseal with `TPM_RC_AUTH_FAIL`.
 
 ### 4.3 Loader Salted AES-128-CFB TPM Session
 
@@ -158,7 +160,8 @@ To defeat SPI/LPC bus sniffing of `FDE_MK` and Boot PINs during `loader_lua.efi`
 
 - **Formatting & mounting:** `UfsBoot` is formatted with plain `/sbin/newfs` (NO `-U` Soft Updates, NO `-j` SU+J). Target `/etc/fstab` mounts `/boot` as `ro,noatime`. Target `/etc/rc.conf` sets `entropy_boot_file="NO"`, `background_fsck="NO"`, `fsck_y_enable="YES"`.
 - **RAII write window (`BootRwGuard`):** Only `atrium-liveupd` and `atrium-fde` remount `/boot` writable (`mount -u -o rw,sync,noatime /boot`), write atomic temp + `fsync` + dual `.bak` + `rename` + `fsync(dir)`, then `sync` and remount `ro,noatime` on drop.
-- **A/B Slot B staging under FDE:** `atrium-liveupd stage-ab` refuses `--kexec` when FDE is active (`RefusedFdeRequiresColdReboot`), formats inactive Slot B sealed via `TKEY_FORMAT_FDE_SLOT` (in-kernel derivation from `FDE_MK`), populates and SHA-256 verifies the staged rootfs tree, updates `/boot/fde.hdr` (+ `.bak`) with the Slot B binding while retaining Slot A for auto-rollback, and co-stages `boot.policy` + `boot-post.policy`. `atrium-liveupd commit-ab` bumps `/boot/fde.hwm` and the TPM NV counter (`0x01800041`).
+- **A/B Slot B staging under FDE:** `atrium-liveupd stage-ab` refuses `--kexec` when FDE is active (`RefusedFdeRequiresColdReboot`), formats inactive Slot B sealed via `TKEY_FORMAT_FDE_SLOT` (in-kernel derivation from `FDE_MK`), populates and SHA-256 verifies the staged rootfs tree (or accepts `--fde-slot-rootfs` for an already populated sealed slot), updates `/boot/fde.hdr` (+ `.bak`) with the Slot B binding while retaining Slot A for auto-rollback, and co-stages `boot.policy` + `boot-post.policy` into both `<staging_dir>` (`kernel.<slot>/`) and top-level `/boot/`. `sig::ensure_owned_dir` skips redundant `chmod(2)` on existing directories matching permissions so staging does not fail with `EROFS` before `BootRwGuard` acquires `/boot`.
+- **Privilege-separated trial commit & rollback:** `etc/rc.d/atrium-ab-commit` runs `atrium-liveupd commit-ab --skip-fde-hwm` before `LOGIN`; on trial health-check failure, it clears `nextboot.conf` without promoting `loader.conf.d/atrium-ab.conf` or creating `/var/db/atrium/liveupd-fde-hwm-pending`, so neither `fde.hwm` nor TPM NV `0x01800041` is bumped and the next cold boot rolls back unattended to the fallback slot via `/boot/<fallback_slot>/boot.policy`. On health pass, `atrium-ab-commit` creates `0600 root:wheel` `/var/db/atrium/liveupd-fde-hwm-pending` and runs privilege-separated `u_liveupd` `atrium-liveupd commit-fde-hwm --boot-dir <tmp> --bump-nv` via `arcad`, atomically updating `/boot/fde.hdr`, `/boot/fde.hwm` (+ `.bak`), and TPM NV `0x01800041` idempotently.
 
 ---
 
@@ -174,3 +177,16 @@ To defeat SPI/LPC bus sniffing of `FDE_MK` and Boot PINs during `loader_lua.efi`
 | Whole-disk / `/boot/fde.hwm` rollback | TPM NV counter `0x01800041` + `hwm_mac` + kernel `ESTALE` refusal below `high_water`. |
 | `kexec` or crash dump key bypass | `--kexec` refused when FDE active; `dumpdev="NO"` enforced. |
 | UFS `/boot` `fsck` corruption on power cut | Plain UFS (no `-U`), default `ro,noatime`, `entropy_boot_file="NO"`, `rw,sync` updates, dual `.bak`, `fsck_y_enable="YES"`. |
+
+---
+
+## 7. As-Built Verification
+
+| Gate / Suite | Scope | Result |
+|---|---|---|
+| `arca/arcad` `cargo test` | Machine/user TPM binding, `parse_boot_slot_dir`, `discover_slot_boot_files` symlink/traversal guards, FDE IPC | **PASS** (18 lib unit + all integration tests) |
+| `scripts/tessera-fde-vm-check.sh` | `arm64` HVF `loader_lua.efi` passphrase & 6×5 recovery unlock, plain `ro,noatime` UFS `/boot`, dirty `/boot` auto-`fsck -y`, `TKEY_FDE_EXPORT_ONCE`, tampered header fail-closed | **12/12 PASS** |
+| `scripts/tessera-fde-tpm-vm-check.sh` | `amd64` OVMF-SB + TPM2 salted-CFB unseal, Boot PIN, `arcad` `PolicyAuthorize` + `K_arca_bind`, PCR 11 lockout | **14/14 PASS** |
+| `scripts/installer-fde-vm-check.sh` | `amd64` OVMF-SB Conditor live installer (`xchacha` & `FDE_SUITE=xaes` XAES-256-GCM) -> OOBE `FDE_IMPORT` -> `TKEY_FORMAT_FDE_SLOT` -> `atrium-liveupd` | **12/12 PASS** (`xchacha` & `xaes`) |
+| `scripts/installer-fde-tpm-ab-vm-check.sh` | `amd64` OVMF-SB + TPM2 Tier T Conditor A/B install -> `arcad` slot auto-discovery -> Slot B unattended cold boot without reseal -> `atrium-ab-commit` NV HWM bump `1 -> 2` -> failed Slot A trial non-bump -> unattended Slot B fallback rollback | **14/14 PASS** |
+| `scripts/licence-audit.py` | `atrium-fde`, `atrium-liveupd`, `arca/arcad`, `arca/atrium-tpm`, `conditor` | **0 failing** across all lockfiles |

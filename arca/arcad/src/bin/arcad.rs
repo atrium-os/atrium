@@ -21,9 +21,10 @@
 //! - `ARCA_TPM_PATH` (default `/dev/tpm0`, FreeBSD only): TPM 2.0 device node.
 //! - `ARCA_TPM_SWTPM`: `swtpm` endpoint (`unix:/path` or `tcp:host:port`,
 //!   or `none`), overriding `ARCA_TPM_PATH`.
+//! - `ARCA_BOOT_DIR`: boot directory searched for active slot policy/manifest auto-discovery (default `/boot`).
 //! - `ARCA_BOOT_POLICY`: optional signed boot PCR policy file (`ATRMBPL1` or `ATRMBPL2`).
 //! - `ARCA_BOOT_MANIFEST`: optional signed Atrium boot manifest file (companion `<path>.sig` or `ARCA_BOOT_MANIFEST_SIG`).
-//! - `ARCA_ROOT_TOML`: Opifex `root.toml` holding `"boot"` keys (default `/etc/atrium/opifex/root.toml`).
+//! - `ARCA_ROOT_TOML`: Opifex `root.toml` holding `"boot"` keys (default `/etc/atrium/opifex/root.toml`, fallback `<boot_dir>/root.toml`).
 //! - `ARCA_ALLOW_UNSIGNED=1`: development only; serves apps launched without
 //!   a verified publisher. Logged loudly.
 //!
@@ -43,6 +44,13 @@ const MAX_CONNS: usize = 256;
 
 fn env_uid(name: &str) -> Option<u32> {
     std::env::var(name).ok().and_then(|v| v.parse().ok())
+}
+
+fn env_opt(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 fn main() -> ExitCode {
@@ -89,52 +97,43 @@ fn main() -> ExitCode {
             // the NV monotonic rollback counter. Falls back to Tier N only when
             // no TPM is present and no TPM-enrolled store exists.
             s.set_tpm_config(arcad::tpm::TpmConfig::from_env());
-            let has_boot_manifest = std::env::var("ARCA_BOOT_MANIFEST")
-                .ok()
-                .is_some_and(|v| !v.trim().is_empty());
-            if let Ok(bp_path) = std::env::var("ARCA_BOOT_POLICY") {
-                let trimmed = bp_path.trim();
-                if !trimmed.is_empty() {
-                    match arcad::tpm::BootPolicyConfig::load_any_file(std::path::Path::new(trimmed)) {
-                        Ok((_cfg, Some(v2))) => {
-                            if !has_boot_manifest {
-                                eprintln!("arcad: ARCA_BOOT_POLICY ({trimmed}) is ATRMBPL2 (release-bound) but ARCA_BOOT_MANIFEST is unset; refusing");
-                                s.fail_boot_config();
-                            } else {
-                                s.set_boot_policy_v2(v2);
-                            }
-                        }
-                        Ok((cfg, None)) => s.set_boot_policy(cfg),
-                        Err(e) => {
-                            eprintln!("arcad: ARCA_BOOT_POLICY ({trimmed}): {e:?}");
+            let explicit_policy = env_opt("ARCA_BOOT_POLICY");
+            let explicit_manifest = env_opt("ARCA_BOOT_MANIFEST");
+            let explicit_root_toml = env_opt("ARCA_ROOT_TOML");
+            let boot_dir = env_opt("ARCA_BOOT_DIR").unwrap_or_else(|| "/boot".into());
+            let has_boot_manifest = explicit_manifest.is_some();
+            if let Some(ref bp_path) = explicit_policy {
+                match arcad::tpm::BootPolicyConfig::load_any_file(std::path::Path::new(bp_path)) {
+                    Ok((_cfg, Some(v2))) => {
+                        if !has_boot_manifest {
+                            eprintln!("arcad: ARCA_BOOT_POLICY ({bp_path}) is ATRMBPL2 (release-bound) but ARCA_BOOT_MANIFEST is unset; refusing");
                             s.fail_boot_config();
+                        } else {
+                            s.set_boot_policy_v2(v2);
                         }
+                    }
+                    Ok((cfg, None)) => s.set_boot_policy(cfg),
+                    Err(e) => {
+                        eprintln!("arcad: ARCA_BOOT_POLICY ({bp_path}): {e:?}");
+                        s.fail_boot_config();
                     }
                 }
             }
-            if let Ok(bm_path) = std::env::var("ARCA_BOOT_MANIFEST") {
-                let trimmed = bm_path.trim();
-                if !trimmed.is_empty() {
-                    let sig_path = std::env::var("ARCA_BOOT_MANIFEST_SIG")
-                        .ok()
-                        .map(|v| v.trim().to_string())
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or_else(|| format!("{trimmed}.sig"));
-                    let root_path = std::env::var("ARCA_ROOT_TOML")
-                        .ok()
-                        .map(|v| v.trim().to_string())
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or_else(|| "/etc/atrium/opifex/root.toml".into());
-                    match arcad::tpm::BootTrustConfig::load_files(
-                        std::path::Path::new(&root_path),
-                        std::path::Path::new(trimmed),
-                        std::path::Path::new(&sig_path),
-                    ) {
-                        Ok(bt) => s.set_boot_trust(bt),
-                        Err(e) => {
-                            eprintln!("arcad: ARCA_BOOT_MANIFEST ({trimmed}): {e:?}");
-                            s.fail_boot_config();
-                        }
+            if let Some(ref bm_path) = explicit_manifest {
+                let sig_path = env_opt("ARCA_BOOT_MANIFEST_SIG")
+                    .unwrap_or_else(|| format!("{bm_path}.sig"));
+                let root_path = explicit_root_toml
+                    .clone()
+                    .unwrap_or_else(|| "/etc/atrium/opifex/root.toml".into());
+                match arcad::tpm::BootTrustConfig::load_files(
+                    std::path::Path::new(&root_path),
+                    std::path::Path::new(bm_path),
+                    std::path::Path::new(&sig_path),
+                ) {
+                    Ok(bt) => s.set_boot_trust(bt),
+                    Err(e) => {
+                        eprintln!("arcad: ARCA_BOOT_MANIFEST ({bm_path}): {e:?}");
+                        s.fail_boot_config();
                     }
                 }
             }
@@ -151,14 +150,67 @@ fn main() -> ExitCode {
                     Err(e) => eprintln!("arcad: {path}: {e}; volume keys unavailable"),
                 }
             }
-            // Also prefer `/boot/boot-post.policy` automatically when `ARCA_BOOT_POLICY` is unset on FDE boots.
-            if std::env::var("ARCA_BOOT_POLICY").ok().is_none_or(|v| v.trim().is_empty()) {
-                let post_path = std::path::Path::new("/boot/boot-post.policy");
-                if post_path.exists() {
-                    match arcad::tpm::BootPolicyConfig::load_any_file(post_path) {
-                        Ok((_cfg, Some(v2))) if has_boot_manifest => s.set_boot_policy_v2(v2),
-                        Ok((cfg, None)) => s.set_boot_policy(cfg),
-                        _ => {}
+            // Auto-discover the active A/B slot's boot-post.policy + boot.manifest(.sig)
+            // when `ARCA_BOOT_POLICY` is unset (`docs/spec/tessera-fde.md` §4.2).
+            if explicit_policy.is_none() {
+                let bootfile = arcad::tpm::query_kern_bootfile();
+                if let Some(disc) = arcad::tpm::discover_slot_boot_files(
+                    std::path::Path::new(&boot_dir),
+                    bootfile.as_deref(),
+                    explicit_root_toml.as_deref().map(std::path::Path::new),
+                    std::path::Path::new("/etc/atrium/opifex/root.toml"),
+                ) {
+                    match arcad::tpm::BootPolicyConfig::load_any_file(&disc.policy_path) {
+                        Ok((_cfg, Some(v2))) => {
+                            if has_boot_manifest {
+                                s.set_boot_policy_v2(v2);
+                                eprintln!(
+                                    "arcad: auto-loaded boot policy {}",
+                                    disc.policy_path.display()
+                                );
+                            } else if let (Some(mp), Some(sp), Some(rp)) =
+                                (&disc.manifest_path, &disc.sig_path, &disc.root_toml_path)
+                            {
+                                match arcad::tpm::BootTrustConfig::load_files(rp, mp, sp) {
+                                    Ok(bt) => {
+                                        s.set_boot_trust(bt);
+                                        s.set_boot_policy_v2(v2);
+                                        eprintln!(
+                                            "arcad: auto-loaded boot policy {} + manifest {}",
+                                            disc.policy_path.display(),
+                                            mp.display()
+                                        );
+                                    }
+                                    Err(e) => {
+                                        eprintln!(
+                                            "arcad: auto-discovered boot manifest ({}): {e:?}",
+                                            mp.display()
+                                        );
+                                        s.fail_boot_config();
+                                    }
+                                }
+                            } else {
+                                eprintln!(
+                                    "arcad: auto-discovered {} is ATRMBPL2 (release-bound) but boot.manifest(.sig)/root.toml are missing; refusing",
+                                    disc.policy_path.display()
+                                );
+                                s.fail_boot_config();
+                            }
+                        }
+                        Ok((cfg, None)) => {
+                            s.set_boot_policy(cfg);
+                            eprintln!(
+                                "arcad: auto-loaded boot policy {}",
+                                disc.policy_path.display()
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "arcad: auto-discovered boot policy ({}): {e:?}",
+                                disc.policy_path.display()
+                            );
+                            s.fail_boot_config();
+                        }
                     }
                 }
             }

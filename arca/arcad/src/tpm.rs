@@ -1977,6 +1977,143 @@ pub fn mix_machine_key_with_arca_bind(
     Ok(mixed)
 }
 
+/// Auto-discovered per-slot boot policy and manifest paths for A/B TPM2 `PolicyAuthorize`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredBootFiles {
+    pub policy_path: PathBuf,
+    pub manifest_path: Option<PathBuf>,
+    pub sig_path: Option<PathBuf>,
+    pub root_toml_path: Option<PathBuf>,
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
+/// Extract the canonical slot directory `<boot_dir>/<slot>` from `kern.bootfile`
+/// (e.g. `/boot/kernel.B/kernel` -> `/boot/kernel.B`), rejecting traversal or invalid tokens.
+pub fn parse_boot_slot_dir(boot_dir: &Path, bootfile: &str) -> Option<PathBuf> {
+    let trimmed = bootfile.trim_end_matches('\0').trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.as_bytes().contains(&0) {
+        return None;
+    }
+    let rel = Path::new(trimmed).strip_prefix(boot_dir).ok()?;
+    let mut comps = rel.components();
+    let slot_os = match comps.next() {
+        Some(std::path::Component::Normal(s)) => s,
+        _ => return None,
+    };
+    let mut rest_count = 0usize;
+    for comp in comps {
+        match comp {
+            std::path::Component::Normal(_) => rest_count += 1,
+            _ => return None,
+        }
+    }
+    if rest_count == 0 {
+        return None;
+    }
+    let slot = slot_os.to_str()?;
+    if slot.is_empty()
+        || slot.len() > 64
+        || slot == "."
+        || slot == ".."
+        || !slot
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(boot_dir.join(slot))
+}
+
+/// Query FreeBSD's `kern.bootfile` sysctl into a bounded buffer.
+pub fn query_kern_bootfile() -> Option<String> {
+    #[cfg(target_os = "freebsd")]
+    {
+        let mut buf = [0u8; 256];
+        let mut len = buf.len();
+        // SAFETY: `"kern.bootfile\0"` is NUL-terminated, `buf` points to `len` writable bytes,
+        // `oldp` and `newp` arguments follow `sysctlbyname(3)`, and `len` is bounded to 256 bytes.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"kern.bootfile".as_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                &mut len,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if rc != 0 || len == 0 || len > buf.len() {
+            return None;
+        }
+        let s = std::str::from_utf8(&buf[..len]).ok()?;
+        let trimmed = s.trim_end_matches('\0').trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        None
+    }
+}
+
+/// Locate `<slot_dir>/boot-post.policy` + `<slot_dir>/boot.manifest(.sig)` (preferring the
+/// booted `kern.bootfile` slot, falling back to top-level `<boot_dir>/*`), and `root.toml`.
+pub fn discover_slot_boot_files(
+    boot_dir: &Path,
+    bootfile: Option<&str>,
+    root_toml_override: Option<&Path>,
+    default_root_toml: &Path,
+) -> Option<DiscoveredBootFiles> {
+    let slot_dir = bootfile.and_then(|bf| parse_boot_slot_dir(boot_dir, bf));
+
+    let policy_path = slot_dir
+        .as_ref()
+        .map(|d| d.join("boot-post.policy"))
+        .filter(|p| is_regular_file(p))
+        .or_else(|| {
+            let p = boot_dir.join("boot-post.policy");
+            is_regular_file(&p).then_some(p)
+        })?;
+
+    let (manifest_path, sig_path) = slot_dir
+        .as_ref()
+        .and_then(|d| {
+            let m = d.join("boot.manifest");
+            let s = d.join("boot.manifest.sig");
+            (is_regular_file(&m) && is_regular_file(&s)).then_some((Some(m), Some(s)))
+        })
+        .unwrap_or_else(|| {
+            let m = boot_dir.join("boot.manifest");
+            let s = boot_dir.join("boot.manifest.sig");
+            if is_regular_file(&m) && is_regular_file(&s) {
+                (Some(m), Some(s))
+            } else {
+                (None, None)
+            }
+        });
+
+    let root_toml_path = root_toml_override.map(Path::to_path_buf).or_else(|| {
+        if is_regular_file(default_root_toml) {
+            Some(default_root_toml.to_path_buf())
+        } else {
+            let p = boot_dir.join("root.toml");
+            is_regular_file(&p).then_some(p)
+        }
+    });
+
+    Some(DiscoveredBootFiles {
+        policy_path,
+        manifest_path,
+        sig_path,
+        root_toml_path,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2023,5 +2160,102 @@ mod tests {
         let dec = BootPolicyConfig::from_bytes(&enc).unwrap();
         assert_eq!(pol, dec);
         assert!(BootPolicyConfig::from_bytes(&enc[..enc.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn parse_boot_slot_dir_validates_and_rejects_traversal() {
+        let boot = Path::new("/boot");
+        assert_eq!(
+            parse_boot_slot_dir(boot, "/boot/kernel.A/kernel"),
+            Some(PathBuf::from("/boot/kernel.A"))
+        );
+        assert_eq!(
+            parse_boot_slot_dir(boot, "/boot/kernel.B/kernel\0\0"),
+            Some(PathBuf::from("/boot/kernel.B"))
+        );
+        assert_eq!(parse_boot_slot_dir(boot, "/boot/../tmp/kernel"), None);
+        assert_eq!(parse_boot_slot_dir(boot, "/boot/kernel.A/../evil"), None);
+        assert_eq!(parse_boot_slot_dir(boot, "/boot/kernel$bad/kernel"), None);
+        assert_eq!(parse_boot_slot_dir(boot, "/boot/kernel.A"), None);
+        assert_eq!(parse_boot_slot_dir(boot, "/other/kernel.A/kernel"), None);
+        assert_eq!(parse_boot_slot_dir(boot, ""), None);
+    }
+
+    #[test]
+    fn discover_slot_boot_files_prefers_slot_and_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let boot = dir.path().join("boot");
+        let slot_a = boot.join("kernel.A");
+        let slot_b = boot.join("kernel.B");
+        let default_root = dir.path().join("etc/root.toml");
+        fs::create_dir_all(&slot_a).unwrap();
+        fs::create_dir_all(&slot_b).unwrap();
+        fs::create_dir_all(default_root.parent().unwrap()).unwrap();
+
+        // Missing policy -> None
+        assert_eq!(
+            discover_slot_boot_files(&boot, Some(&format!("{}/kernel.A/kernel", boot.display())), None, &default_root),
+            None
+        );
+
+        // Top-level files present, slot B has per-slot overrides, default_root missing -> falls back to boot/root.toml
+        fs::write(boot.join("boot-post.policy"), b"top-pol").unwrap();
+        fs::write(boot.join("boot.manifest"), b"top-man").unwrap();
+        fs::write(boot.join("boot.manifest.sig"), b"top-sig").unwrap();
+        fs::write(boot.join("root.toml"), b"boot-root").unwrap();
+        fs::write(slot_b.join("boot-post.policy"), b"b-pol").unwrap();
+        fs::write(slot_b.join("boot.manifest"), b"b-man").unwrap();
+        fs::write(slot_b.join("boot.manifest.sig"), b"b-sig").unwrap();
+
+        let disc_b = discover_slot_boot_files(
+            &boot,
+            Some(&format!("{}/kernel.B/kernel", boot.display())),
+            None,
+            &default_root,
+        )
+        .unwrap();
+        assert_eq!(disc_b.policy_path, slot_b.join("boot-post.policy"));
+        assert_eq!(disc_b.manifest_path, Some(slot_b.join("boot.manifest")));
+        assert_eq!(disc_b.sig_path, Some(slot_b.join("boot.manifest.sig")));
+        assert_eq!(disc_b.root_toml_path, Some(boot.join("root.toml")));
+
+        // Slot A has no slot files -> falls back to top-level boot files; default_root exists -> preferred over boot/root.toml
+        fs::write(&default_root, b"etc-root").unwrap();
+        let disc_a = discover_slot_boot_files(
+            &boot,
+            Some(&format!("{}/kernel.A/kernel", boot.display())),
+            None,
+            &default_root,
+        )
+        .unwrap();
+        assert_eq!(disc_a.policy_path, boot.join("boot-post.policy"));
+        assert_eq!(disc_a.manifest_path, Some(boot.join("boot.manifest")));
+        assert_eq!(disc_a.sig_path, Some(boot.join("boot.manifest.sig")));
+        assert_eq!(disc_a.root_toml_path, Some(default_root.clone()));
+
+        // root_toml_override beats default_root
+        let ovr_root = dir.path().join("override-root.toml");
+        let disc_ovr = discover_slot_boot_files(&boot, None, Some(&ovr_root), &default_root).unwrap();
+        assert_eq!(disc_ovr.root_toml_path, Some(ovr_root));
+
+        // Symlinked slot policy/manifest are ignored
+        #[cfg(unix)]
+        {
+            fs::remove_file(slot_b.join("boot-post.policy")).unwrap();
+            fs::remove_file(slot_b.join("boot.manifest")).unwrap();
+            std::os::unix::fs::symlink(boot.join("boot-post.policy"), slot_b.join("boot-post.policy"))
+                .unwrap();
+            std::os::unix::fs::symlink(boot.join("boot.manifest"), slot_b.join("boot.manifest"))
+                .unwrap();
+            let disc_sym = discover_slot_boot_files(
+                &boot,
+                Some(&format!("{}/kernel.B/kernel", boot.display())),
+                None,
+                &default_root,
+            )
+            .unwrap();
+            assert_eq!(disc_sym.policy_path, boot.join("boot-post.policy"));
+            assert_eq!(disc_sym.manifest_path, Some(boot.join("boot.manifest")));
+        }
     }
 }
