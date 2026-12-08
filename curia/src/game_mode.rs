@@ -525,10 +525,15 @@ fn read_bounded_regular(path: &Path, limit: usize) -> Result<String, String> {
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
 
-fn atomic_write_private(path: &Path, content: &str) -> Result<(), String> {
+fn atomic_write_config(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!("refusing symlink or non-regular {}", path.display()));
         }
     }
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -536,10 +541,18 @@ fn atomic_write_private(path: &Path, content: &str) -> Result<(), String> {
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .mode(0o644)
         .open(&tmp)
         .map_err(|e| format!("open {}: {e}", tmp.display()))?;
-    if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
+    // game-mode.toml / forum.toml hold non-secret user preferences and must be readable by
+    // unprivileged _moderamen (uid 65059) and the session's forum-wm UID across ro_nullfs.
+    let write_res = (|| -> std::io::Result<()> {
+        f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
         drop(f);
         let _ = fs::remove_file(&tmp);
         return Err(format!("write {}: {e}", tmp.display()));
@@ -854,7 +867,7 @@ pub fn save_state_to(page: &GameModePage, path: &Path, forum_path: Option<&Path>
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let rendered = render_state_toml(page)?;
-    atomic_write_private(path, &rendered)?;
+    atomic_write_config(path, &rendered)?;
     if let Some(fpath) = forum_path {
         sync_forum_config_at(page, fpath)?;
     }
@@ -975,7 +988,7 @@ pub fn sync_forum_config_at(page: &GameModePage, forum_path: &Path) -> Result<()
     if top.len() > MAX_CONFIG_BYTES {
         return Err("rendered forum.toml exceeds size cap".into());
     }
-    atomic_write_private(forum_path, &top)
+    atomic_write_config(forum_path, &top)
 }
 
 /// Fail-open query against `moderamend-status.sock` (`EOF`/`ECONNREFUSED` -> inactive).

@@ -115,6 +115,18 @@ pub fn evaluate_deferral(
     }
 }
 
+/// Query `sock` for Game Mode activity and evaluate whether an unattended
+/// background tick should defer non-security and/or security updates, failing
+/// open on socket errors and enforcing the hard `24 h` security deferral cap.
+pub fn should_defer_unattended_tick(
+    sock: &Path,
+    security_deferred_since: Option<u64>,
+    now_unix: u64,
+) -> DeferralDecision {
+    let active = is_game_mode_active_at(sock);
+    evaluate_deferral(active, security_deferred_since, now_unix)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,5 +225,32 @@ mod tests {
         assert!(!d3.defer_non_security);
         assert!(!d3.defer_security);
         assert_eq!(d3.new_security_deferred_since, None);
+    }
+
+    #[test]
+    fn should_defer_unattended_tick_enforces_24h_cap_and_fails_open() {
+        let dir = std::env::temp_dir().join(format!("opifex-moderamen-tick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let on_sock = dir.join("on1.sock");
+        let h_on = send_status_frame(&on_sock, Some(br#"{"active":true}"#));
+        let now = 2_000_000;
+        let fresh = should_defer_unattended_tick(&on_sock, None, now);
+        h_on.join().unwrap();
+        assert!(fresh.defer_non_security && fresh.defer_security);
+        assert_eq!(fresh.new_security_deferred_since, Some(now));
+
+        let on_cap_sock = dir.join("on2.sock");
+        let h_cap = send_status_frame(&on_cap_sock, Some(br#"{"active":true}"#));
+        let capped = should_defer_unattended_tick(&on_cap_sock, Some(now - MAX_SECURITY_DEFERRAL_SECS), now);
+        h_cap.join().unwrap();
+        assert!(capped.defer_non_security && !capped.defer_security);
+
+        let missing = should_defer_unattended_tick(&dir.join("missing.sock"), Some(now - 10), now);
+        assert!(!missing.defer_non_security && !missing.defer_security);
+        assert_eq!(missing.new_security_deferred_since, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

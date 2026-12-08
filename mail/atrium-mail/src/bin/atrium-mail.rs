@@ -376,6 +376,19 @@ fn links() -> mpsc::Receiver<String> {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--check-gamemode-sync") {
+        let sock = atrium_mail::accounts::moderamen_status_sock();
+        let periodic = atrium_mail::accounts::should_run_sync_pass(
+            atrium_mail::accounts::SyncTrigger::PeriodicTimer,
+            &sock,
+        );
+        let user_now = atrium_mail::accounts::should_run_sync_pass(
+            atrium_mail::accounts::SyncTrigger::UserNow,
+            &sock,
+        );
+        println!("periodic_allowed={periodic} user_allowed={user_now}");
+        return;
+    }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     let store_dir = std::env::var_os("MAIL_STORE").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share/atrium-mail"));
     let jail = std::env::var_os("MAIL_PARSE_JAIL").map(PathBuf::from).unwrap_or_else(|| {

@@ -312,35 +312,58 @@ impl<'a> JsonCursor<'a> {
     }
 
     fn parse_jail_name(&mut self) -> Result<Option<String>, &'static str> {
-        if self.peek() == Some(b'n') {
-            self.take_literal(b"null")?;
-            return Ok(None);
-        }
-        self.expect_byte(b'{')?;
-        let mut name = None;
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(None);
-        }
-        loop {
-            let key = self.parse_string()?;
-            self.expect_byte(b':')?;
-            if key == "name" {
-                let s = sanitize_token(&self.parse_string()?);
-                if !s.is_empty() {
-                    name = Some(s);
-                }
-            } else {
-                self.skip_value(2)?;
+        match self.peek() {
+            Some(b'n') => {
+                self.take_literal(b"null")?;
+                Ok(None)
             }
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
+            Some(b'[') => {
+                // `moderamen::proto::StatusSnapshot` serializes `game_jail: Option<(String, u64)>`
+                // as `["app-...", gen]`.
+                self.expect_byte(b'[')?;
+                if self.peek() == Some(b']') {
                     self.pos += 1;
-                    return Ok(name);
+                    return Ok(None);
                 }
-                _ => return Err("expected , or }"),
+                let raw = self.parse_string()?;
+                let s = sanitize_token(&raw);
+                let name = (!s.is_empty()).then_some(s);
+                while self.peek() == Some(b',') {
+                    self.pos += 1;
+                    self.skip_value(2)?;
+                }
+                self.expect_byte(b']')?;
+                Ok(name)
             }
+            Some(b'{') => {
+                self.expect_byte(b'{')?;
+                let mut name = None;
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Ok(None);
+                }
+                loop {
+                    let key = self.parse_string()?;
+                    self.expect_byte(b':')?;
+                    if key == "name" {
+                        let s = sanitize_token(&self.parse_string()?);
+                        if !s.is_empty() {
+                            name = Some(s);
+                        }
+                    } else {
+                        self.skip_value(2)?;
+                    }
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return Ok(name);
+                        }
+                        _ => return Err("expected , or }"),
+                    }
+                }
+            }
+            _ => Err("expected null, array, or object for game_jail"),
         }
     }
 }
@@ -525,9 +548,20 @@ mod tests {
 
     #[test]
     fn parses_active_and_inactive_status_snapshots_including_extra_fields() {
-        let active_json = br#"{"active":true,"owner":"alice","game_jail":{"name":"app-game","gen":3},"worker_jails":[{"name":"w0","gen":1}],"profile":"interactive_realtime"}"#;
+        let active_tuple_json = br#"{"active":true,"owner":"alice","game_jail":["app-game",3],"worker_jails":[["w0",1]],"profile":"interactive_realtime"}"#;
         assert_eq!(
-            parse_status_json(active_json),
+            parse_status_json(active_tuple_json),
+            Ok(GameModeShown {
+                available: true,
+                active: true,
+                owner: Some("alice".into()),
+                jail_name: Some("app-game".into()),
+            })
+        );
+
+        let active_obj_json = br#"{"active":true,"owner":"alice","game_jail":{"name":"app-game","gen":3},"worker_jails":[{"name":"w0","gen":1}],"profile":"interactive_realtime"}"#;
+        assert_eq!(
+            parse_status_json(active_obj_json),
             Ok(GameModeShown {
                 available: true,
                 active: true,
