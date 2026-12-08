@@ -209,6 +209,7 @@ TPM_STATE_DIR = WORK / "swtpm-state"
 
 KEY_ID_HEX = "55555555555555555555555555555555"
 VOL_UUID_HEX = "66666666666666666666666666666666"
+FDE_SUITE = os.environ.get("FDE_SUITE", "xchacha")
 PASSPHRASE = "tier-t-bootstrap-passphrase"
 PIN_WRONG = "000000"
 PIN_VALID = "842913"
@@ -624,7 +625,7 @@ try:
         "--vol-uuid-hex", VOL_UUID_HEX,
         "--vol-role", "root",
         "--vol-label", "atrium-fderoot",
-        "--suite", "xaes",
+        "--suite", FDE_SUITE,
         "--passphrase-fd", str(r_fd),
         "--argon2-mem-kib", "16384",
         "--argon2-time", "1",
@@ -818,7 +819,7 @@ umount /mnt/esp
 if /sbin/tunefs -p /dev/vtbd1p2 2>&1 | grep -qiE 'soft updates:.*enabled|soft updates journaling:.*enabled|gjournal.*enabled'; then SU_FLAG=1; else SU_FLAG=0; fi
 
 P3MIB=$(( $(diskinfo /dev/vtbd1p3 | awk '{{print $3}}') / 1048576 ))
-"$D/mkfs-tessera" --create -s "$P3MIB" --sealed --key-groups --suite xaes \\
+"$D/mkfs-tessera" --create -s "$P3MIB" --sealed --key-groups --suite {FDE_SUITE} \\
     --key-id {KEY_ID_HEX} --uuid {VOL_UUID_HEX} --key-fd 3 /dev/vtbd1p3 3< "$D/volkey.bin"
 MK_RC=$?
 "$D/tessera-fsck" --key-fd 3 /dev/vtbd1p3 3< "$D/volkey.bin" >/tmp/mkfsck.log 2>&1

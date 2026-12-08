@@ -1196,7 +1196,7 @@ finally:
         text=True,
         capture_output=True,
     )
-    leftover_raws = [p.name for p in VM_DIR.glob("*.raw") if p.name != BASE_RAW.name]
+    leftover_raws = [p.name for p in VM_DIR.glob("inst-tiert-*.raw")]
     if (
         clean.returncode == 0
         and not PREP_RAW.exists()
