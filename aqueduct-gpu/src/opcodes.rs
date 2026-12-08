@@ -425,6 +425,12 @@ pub enum FrameOp {
     CopyAccelerationStructure = 0x00A2,
     /// Write acceleration structure query properties (`vkCmdWriteAccelerationStructuresPropertiesKHR`).
     WriteAccelerationStructuresProperties = 0x00A3,
+    /// Indirect ray-tracing dispatch (`vkCmdTraceRaysIndirectKHR`).
+    TraceRaysIndirect = 0x00A4,
+    /// Indirect ray-tracing dispatch v2 (`vkCmdTraceRaysIndirect2KHR`).
+    TraceRaysIndirect2 = 0x00A5,
+    /// Copy / serialize an acceleration structure to device memory (`vkCmdCopyAccelerationStructureToMemoryKHR`).
+    CopyAccelerationStructureToMemory = 0x00A6,
 
     /// Reset a range of queries in a query pool (`vkCmdResetQueryPool`).
     ResetQueryPool  = 0x00B0,
@@ -504,6 +510,9 @@ impl FrameOp {
             0x00A1 => FrameOp::TraceRays,
             0x00A2 => FrameOp::CopyAccelerationStructure,
             0x00A3 => FrameOp::WriteAccelerationStructuresProperties,
+            0x00A4 => FrameOp::TraceRaysIndirect,
+            0x00A5 => FrameOp::TraceRaysIndirect2,
+            0x00A6 => FrameOp::CopyAccelerationStructureToMemory,
             0x00B0 => FrameOp::ResetQueryPool,
             0x00B1 => FrameOp::WriteTimestamp,
             0x00B2 => FrameOp::BeginQuery,
@@ -575,6 +584,9 @@ impl FrameOp {
         FrameOp::TraceRays,
         FrameOp::CopyAccelerationStructure,
         FrameOp::WriteAccelerationStructuresProperties,
+        FrameOp::TraceRaysIndirect,
+        FrameOp::TraceRaysIndirect2,
+        FrameOp::CopyAccelerationStructureToMemory,
         FrameOp::ResetQueryPool,
         FrameOp::WriteTimestamp,
         FrameOp::BeginQuery,
@@ -627,6 +639,9 @@ impl FrameOp {
             | FrameOp::TraceRays
             | FrameOp::CopyAccelerationStructure
             | FrameOp::WriteAccelerationStructuresProperties
+            | FrameOp::TraceRaysIndirect
+            | FrameOp::TraceRaysIndirect2
+            | FrameOp::CopyAccelerationStructureToMemory
             | FrameOp::ResetQueryPool
             | FrameOp::CopyQueryPoolResults => false,
 

@@ -1967,6 +1967,8 @@ pub enum BuiltinKind {
     HitKind,
     /// `gl_IncomingRayFlagsEXT` (`IncomingRayFlagsKHR`), u32.
     IncomingRayFlags,
+    /// `gl_CullMaskEXT` (`CullMaskKHR`), u32.
+    CullMask,
     /// `gl_RayGeometryIndexEXT` (`RayGeometryIndexKHR`), u32.
     RayGeometryIndex,
 }

@@ -576,6 +576,9 @@ fn is_allowed_capability(cap: u32, opts: &ValidatorOptions) -> bool {
     if cap == C::RayTracingKHR as u32 {
         return opts.allow_rt_pipeline;
     }
+    if cap == C::RayCullMaskKHR as u32 {
+        return opts.allow_rt_pipeline;
+    }
     if cap == C::RayTraversalPrimitiveCullingKHR as u32 {
         return opts.allow_ray_query || opts.allow_rt_pipeline;
     }
@@ -2231,6 +2234,31 @@ mod tests {
             )
             .expect("texel buffer indexing capabilities allowed when allow_descriptor_indexing=true");
         }
+
+        // SPV_KHR_ray_cull_mask + Capability::RayCullMaskKHR gated on allow_rt_pipeline.
+        let mut m_cull_mask = minimal_header(0x0001_0400);
+        let ext_bytes = b"SPV_KHR_ray_cull_mask\0";
+        let ext_words: Vec<u32> = ext_bytes
+            .chunks(4)
+            .map(|c| {
+                let mut arr = [0u8; 4];
+                arr[..c.len()].copy_from_slice(c);
+                u32::from_le_bytes(arr)
+            })
+            .collect();
+        push_inst(&mut m_cull_mask, op::OP_EXTENSION, &ext_words);
+        push_inst(&mut m_cull_mask, op::OP_CAPABILITY, &[rspirv::spirv::Capability::Shader as u32]);
+        push_inst(&mut m_cull_mask, op::OP_CAPABILITY, &[rspirv::spirv::Capability::RayTracingKHR as u32]);
+        push_inst(&mut m_cull_mask, op::OP_CAPABILITY, &[rspirv::spirv::Capability::RayCullMaskKHR as u32]);
+        assert!(matches!(
+            validate_spirv(&m_cull_mask),
+            Err(ValidatorError::ForbiddenCapability { .. })
+        ));
+        validate_spirv_with_options(
+            &m_cull_mask,
+            &ValidatorOptions { allow_rt_pipeline: true, ..Default::default() },
+        )
+        .expect("SPV_KHR_ray_cull_mask + RayCullMaskKHR allowed when allow_rt_pipeline=true");
     }
 
     #[cfg(feature = "spirv-tools-cross-check")]

@@ -464,6 +464,8 @@ pub enum Builtin {
     HitKind,
     /// `gl_IncomingRayFlagsEXT` (`i32`, ray tracing).
     IncomingRayFlags,
+    /// `gl_CullMaskEXT` (`i32`, ray tracing).
+    CullMask,
     /// `gl_RayGeometryIndexEXT` (`i32`, ray tracing).
     RayGeometryIndex,
 }

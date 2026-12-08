@@ -49,7 +49,7 @@ pub(crate) struct DescriptorWrite {
 
 /// Maximum frame command buffer size supported by `Rdna4DirectBackend`.
 #[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
-pub(crate) const DIRECT_MAX_FRAME_BYTES: u32 = 256 << 10;
+pub(crate) const DIRECT_MAX_FRAME_BYTES: u32 = 1 << 20;
 
 /// Parse a bounded `FrameOp::BindDescriptors` body without panicking on hostile input.
 pub(crate) fn parse_bind_descriptors(body: &[u8]) -> Result<Vec<DescriptorWrite>, String> {
@@ -945,29 +945,31 @@ mod hw {
         build_fast_clear_gir, encode_clear_color_pixel, encode_color_pixel, PendingQueryWrites,
     };
     use super::super::direct_wave_a::{
-        alloc_push_ring_offset, build_as_from_entry, build_detile_64kb_2d_spv,
+        alloc_push_ring_offset, build_as_from_entry_with_pointers, build_detile_64kb_2d_spv,
         build_graphics_pipeline_state_with_kill, build_msaa4x_resolve_compute_spv,
         build_ps_user_sgprs, build_retile_64kb_2d_spv, build_sampler_desc_from_payload,
         build_vs_user_sgprs, blend_blit_z_slices, choose_buffer_slab_tier,
         choose_rt_trace_rays_local_size, clip_clear_rect, compute_blit_z_sample,
-        compute_image_footprint, convert_vertex_attributes, effective_callable_sbt_size,
+        compute_image_footprint, convert_vertex_attributes, decode_trace_rays_indirect2_cmd,
+        decode_trace_rays_indirect_dims, effective_callable_sbt_size,
         estimate_as_build_sizes,
         execute_blit_region_pixels_filtered, extract_static_depth_bias, gir_uses_kill_in_func,
         has_push_ring_space, image_subresource_offset, is_fast_graphics_target, map_vk_compare_op, map_vk_stencil_op,
         map_wire_index_type, pack_full_descriptor_table_with_arrays, pack_query_result_entry,
         pack_rt_handles, parse_begin_render_pass, parse_bind_color_attachments,
         parse_blit_regions, parse_buf_img_copy_regions, pipeline_barrier_needs_l1_acquire,
-        ps_push_sgpr_offset, refit_as_from_entry, resolve_query_results,
+        ps_push_sgpr_offset, refit_as_from_entry_with_pointers, resolve_query_results,
         resolve_subresource_ranges, resolve_view_array_slice, retarget_bvh_header_va,
         rt_fast_traversal_enabled,
         rt_wave23_opt_enabled, rt_wave24_opt_enabled, rt_wave26_pipe_opt_enabled,
-        rt_wave27_multibounce_opt_enabled, should_use_query_pool_staging_slab,
+        rt_wave27_multibounce_opt_enabled, serialize_as_bytes, serialized_as_byte_size,
+        should_use_query_pool_staging_slab, spirv_has_early_fragment_tests,
         stream_nt_opt_enabled, validate_copy_buffer,
         validate_copy_image_regions,
         validate_dispatch_base, validate_dispatch_groups, validate_draw_vertex_bounds,
         validate_indirect_draw_params, validate_resolve_image_cmd, validate_sbt_region,
         vk_format_to_image_kind, vs_push_sgpr_offset, wave28_large_slab_opt_enabled,
-        wave29_opt_enabled,
+        wave29_opt_enabled, wave30_mdi_opt_enabled,
         AccelDescSource, BlasLookupInfo, BoundDescriptors, BufferSlabTier, DirectImageKind,
         DynamicGraphicsOverrides, ImageDescSource, ImageLayoutInfo, PreparedRtPipeline,
         SlabFreeList, LARGE_STAGING_SLAB_BYTES, LARGE_VRAM_SLAB_BYTES, MAX_IMAGE_BYTES,
@@ -987,11 +989,13 @@ mod hw {
         frame::{
             BeginQueryCmd, BindDepthAttachmentCmd, BindDescriptorArrayCmd, BindIndexBufCmd,
             BuildAccelerationStructuresCmd, ClearAttachmentsCmd, ClearColorImageCmd,
-            ClearDepthStencilImageCmd, CopyAccelerationStructureCmd, CopyBufferCmd, CopyImageCmd,
+            ClearDepthStencilImageCmd, CopyAccelerationStructureCmd,
+            CopyAccelerationStructureToMemoryCmd, CopyBufferCmd, CopyImageCmd,
             CopyQueryPoolResultsCmd, DispatchBaseCmd, DispatchCmd, DrawCmd, DrawIndexedCmd,
             DrawIndexedIndirectCmd, DrawIndexedIndirectCountCmd, DrawIndirectCountCmd, EndQueryCmd,
             FrameDecoder, ResetEventCmd, ResetQueryPoolCmd, ResolveImageCmd, SetBlendConstantsCmd,
-            SetEventCmd, SetViewIndexCmd, SetViewportCmd, TraceRaysCmd, UpdateBufferCmd,
+            SetEventCmd, SetViewIndexCmd, SetViewportCmd, TraceRaysCmd, TraceRaysIndirect2Cmd,
+            TraceRaysIndirectCmd, UpdateBufferCmd,
             WaitEventsCmd, WriteAccelerationStructuresPropertiesCmd, WriteTimestampCmd,
             MAX_UPDATE_BUFFER_BYTES, MAX_WAIT_EVENTS,
         },
@@ -1169,11 +1173,11 @@ mod hw {
     const FAST_CLEAR_PUSH_SLOT_BYTES: usize = 32;
     const FAST_CLEAR_PUSH_BYTES: u64 = (FAST_CLEAR_PUSH_SLOTS * FAST_CLEAR_PUSH_SLOT_BYTES) as u64;
 
-    const MAX_BUFFERS: usize = 4096;
+    const MAX_BUFFERS: usize = 16384;
     const MAX_PIPELINES: usize = 1024;
     const MAX_TARGETS: usize = 512;
     const MAX_SAMPLERS: usize = 1024;
-    const MAX_ACCEL_STRUCTS: usize = 1024;
+    const MAX_ACCEL_STRUCTS: usize = 8192;
     const MAX_QUERY_POOLS: usize = 1024;
     const MAX_BUFFER_BYTES: u64 = 2u64 << 30; // 2 GiB per BO
     const PAGE_SIZE: u64 = 4096;
@@ -1352,6 +1356,7 @@ mod hw {
         last_built: Option<(u32, [f32; 3], [f32; 3])>,
         last_size_bytes: Option<u64>,
         last_built_is_tlas: bool,
+        last_tlas_blas_vas: Vec<u64>,
     }
 
     type RtVariantKey = (u32, Option<u32>, u32, u32, u32, u32, u32, u32, [u32; 3]);
@@ -1779,6 +1784,7 @@ mod hw {
                 varyings: Vec::new(),
                 ps_input_ena: ps_bin.ps_input_ena,
                 ps_writes_depth: false,
+                ps_early_fragment_tests: false,
                 ps_uses_kill: false,
                 ps_primitive_id: false,
                 vs_base_vertex_sgpr_offset: Some(vs_bin.abi.attr_ring_sgprs()),
@@ -2386,6 +2392,11 @@ mod hw {
         fn read_va_range(&mut self, va: u64, size: u64) -> Result<Vec<u8>, String> {
             let (id, off, _) = self.find_buffer_covering_va(va, size)?;
             self.read_buffer_range(id, off, size)
+        }
+
+        fn write_va_range(&mut self, va: u64, data: &[u8]) -> Result<(), String> {
+            let (id, off, _) = self.find_buffer_covering_va(va, data.len() as u64)?;
+            self.write_buffer_range(id, off, data)
         }
 
         fn dma_write_vram_sync(&mut self, dst_va: u64, data: &[u8]) -> Result<(), String> {
@@ -4570,7 +4581,8 @@ mod hw {
                 builder
                     .set_rast_tune(gfx_rast_tune_enabled())
                     .set_binning_enabled(gfx_binning_enabled())
-                    .set_draw_state_dedup(wave29_opt_enabled());
+                    .set_draw_state_dedup(wave29_opt_enabled())
+                    .set_multi_draw_indirect(wave30_mdi_opt_enabled());
                 rp.rp_builder = Some(builder);
             }
             if !rp.leading_timestamps.is_empty() && gfx_hoist_preamble_enabled() {
@@ -4612,7 +4624,8 @@ mod hw {
                             .targets
                             .get(&cid)
                             .ok_or_else(|| format!("missing color attachment {}", cid.raw()))?;
-                        if rp.multiview && t.array_layers > 1 {
+                        if t.array_layers > 1 {
+                            let clear_layer = if rp.multiview { rp.view_index } else { 0 };
                             let bo_avail = t
                                 .bo
                                 .size()
@@ -4620,7 +4633,7 @@ mod hw {
                                 .ok_or("color target va_offset exceeds bo")?;
                             let (sub_off, mip0_bytes) = compute_multiview_preclear_span(
                                 &t.layout,
-                                rp.view_index,
+                                clear_layer,
                                 t.array_layers,
                                 bo_avail,
                                 false,
@@ -4629,7 +4642,7 @@ mod hw {
                                 .gpu_va()
                                 .checked_add(sub_off)
                                 .ok_or("multiview color clear VA overflow")?;
-                            (t.kind, va, mip0_bytes, rp.view_index, true)
+                            (t.kind, va, mip0_bytes, clear_layer, true)
                         } else {
                             (t.kind, t.gpu_va(), t.logical_bytes, 0, false)
                         }
@@ -4676,7 +4689,8 @@ mod hw {
                         .kind
                         .depth_format()
                         .ok_or("bound depth attachment does not have a depth format")?;
-                    let (z_va, z_bytes, d_layer) = if rp.multiview && t.array_layers > 1 {
+                    let (z_va, z_bytes, d_layer) = if t.array_layers > 1 {
+                        let d_layer = if rp.multiview { rp.view_index } else { 0 };
                         let bo_avail = t
                             .bo
                             .size()
@@ -4684,7 +4698,7 @@ mod hw {
                             .ok_or("depth target va_offset exceeds bo")?;
                         let (sub_off, z_layer_bytes) = compute_multiview_preclear_span(
                             &t.layout,
-                            rp.view_index,
+                            d_layer,
                             t.array_layers,
                             bo_avail,
                             true,
@@ -4693,16 +4707,17 @@ mod hw {
                             .gpu_va()
                             .checked_add(sub_off)
                             .ok_or("multiview depth clear VA overflow")?;
-                        (va, z_layer_bytes, rp.view_index)
+                        (va, z_layer_bytes, d_layer)
                     } else {
                         (t.gpu_va(), t.logical_bytes, 0)
                     };
                     let s_info = if let Some(sva) = t.stencil_gpu_va() {
-                        if rp.multiview && t.array_layers > 1 {
+                        if t.array_layers > 1 {
+                            let d_layer = if rp.multiview { rp.view_index } else { 0 };
                             let (s_off, s_layer_bytes) = stencil_layer_offset(
                                 t.stencil_one_layer_bytes,
                                 t.stencil_bytes,
-                                rp.view_index,
+                                d_layer,
                                 t.array_layers,
                             )?;
                             let layer_sva = sva
@@ -4901,13 +4916,15 @@ mod hw {
                     let mut b = RenderPassBuilder::new();
                     b.set_rast_tune(gfx_rast_tune_enabled())
                         .set_binning_enabled(gfx_binning_enabled())
-                        .set_draw_state_dedup(wave29_opt_enabled());
+                        .set_draw_state_dedup(wave29_opt_enabled())
+                        .set_multi_draw_indirect(wave30_mdi_opt_enabled());
                     b
                 });
                 builder
                     .set_rast_tune(gfx_rast_tune_enabled())
                     .set_binning_enabled(gfx_binning_enabled())
-                    .set_draw_state_dedup(wave29_opt_enabled());
+                    .set_draw_state_dedup(wave29_opt_enabled())
+                    .set_multi_draw_indirect(wave30_mdi_opt_enabled());
                 for (va, pool_id, query) in rp.leading_timestamps.drain(..) {
                     builder
                         .write_timestamp(va)
@@ -5664,6 +5681,8 @@ mod hw {
                         | FrameOp::BindDescriptorArray
                         | FrameOp::PushConstants
                         | FrameOp::TraceRays
+                        | FrameOp::TraceRaysIndirect
+                        | FrameOp::TraceRaysIndirect2
                 ) && !deferred_ts.is_empty()
                 {
                     drain_deferred_ts_to_compute(
@@ -6280,7 +6299,16 @@ mod hw {
                                                 &pix,
                                             )?;
                                         } else {
-                                            st.fill_target_rect_bytes(cid, x0, y0, w, h, &pix)?;
+                                            let start_layer = r.base_array_layer.min(array_layers);
+                                            let end_layer = r
+                                                .base_array_layer
+                                                .saturating_add(r.layer_count.max(1))
+                                                .min(array_layers);
+                                            for layer in start_layer..end_layer {
+                                                st.fill_target_layer_rect_bytes(
+                                                    cid, layer, x0, y0, w, h, &pix,
+                                                )?;
+                                            }
                                         }
                                     }
                                 }
@@ -6297,11 +6325,17 @@ mod hw {
                                                 .ok_or("ClearAttachments invalid depth target")?;
                                             (fmt, t.array_layers)
                                         };
-                                        let d_layer = if rp.multiview && d_array_layers > 1 {
-                                            rp.view_index
-                                        } else {
-                                            0
-                                        };
+                                        let (d_start_layer, d_end_layer) =
+                                            if rp.multiview && d_array_layers > 1 {
+                                                (rp.view_index, rp.view_index + 1)
+                                            } else {
+                                                let s = r.base_array_layer.min(d_array_layers);
+                                                let e = r
+                                                    .base_array_layer
+                                                    .saturating_add(r.layer_count.max(1))
+                                                    .min(d_array_layers);
+                                                (s, e)
+                                            };
                                         if (att.aspect_mask & 2) != 0 {
                                             let z = rf(0);
                                             let z_bytes: Vec<u8> = match db_fmt {
@@ -6315,15 +6349,17 @@ mod hw {
                                                 }
                                                 _ => z.to_bits().to_le_bytes().to_vec(),
                                             };
-                                            st.fill_target_layer_rect_bytes(
-                                                did,
-                                                d_layer,
-                                                x0,
-                                                y0,
-                                                w,
-                                                h,
-                                                &z_bytes,
-                                            )?;
+                                            for d_layer in d_start_layer..d_end_layer {
+                                                st.fill_target_layer_rect_bytes(
+                                                    did,
+                                                    d_layer,
+                                                    x0,
+                                                    y0,
+                                                    w,
+                                                    h,
+                                                    &z_bytes,
+                                                )?;
+                                            }
                                         }
                                         if (att.aspect_mask & 4) != 0 {
                                             let s = (u32::from_le_bytes([
@@ -6333,7 +6369,11 @@ mod hw {
                                                 att.clear_value[7],
                                             ]) & 0xff)
                                                 as u8;
-                                            st.fill_stencil_layer_rect(did, d_layer, x0, y0, w, h, s)?;
+                                            for d_layer in d_start_layer..d_end_layer {
+                                                st.fill_stencil_layer_rect(
+                                                    did, d_layer, x0, y0, w, h, s,
+                                                )?;
+                                            }
                                         }
                                     }
                                 }
@@ -8460,7 +8500,7 @@ mod hw {
                             };
                             match entry.mode {
                                 0 => {
-                                    let built = build_as_from_entry(
+                                    let (built, blas_vas) = build_as_from_entry_with_pointers(
                                         entry,
                                         expected_kind,
                                         dst_va,
@@ -8486,6 +8526,7 @@ mod hw {
                                         ));
                                         rec.last_size_bytes = Some(built.header.size_bytes);
                                         rec.last_built_is_tlas = entry.as_kind == AccelerationStructureKind::TopLevel as u32;
+                                        rec.last_tlas_blas_vas = blas_vas;
                                     }
                                 }
                                 1 => {
@@ -8519,18 +8560,22 @@ mod hw {
                                     }
                                     let refit_res = (bvh_len <= dst_size)
                                         .then(|| {
-                                            refit_as_from_entry(
+                                            refit_as_from_entry_with_pointers(
                                                 &refit_entry,
                                                 expected_kind,
                                                 &mut bvh_bytes,
                                                 |va, sz| st.read_va_range(va, sz),
                                                 lookup_fn,
                                             )
-                                            .and_then(|_| retarget_bvh_header_va(&mut bvh_bytes, dst_va))
+                                            .and_then(|(hdr_pre, blas_vas)| {
+                                                let hdr = retarget_bvh_header_va(&mut bvh_bytes, dst_va)
+                                                    .unwrap_or(hdr_pre);
+                                                Ok((hdr, blas_vas))
+                                            })
                                         })
                                         .transpose();
                                     match refit_res {
-                                        Ok(Some(hdr)) => {
+                                        Ok(Some((hdr, blas_vas))) => {
                                             write_built_bytes(
                                                 st,
                                                 &mut comp_blob,
@@ -8549,6 +8594,7 @@ mod hw {
                                                 ));
                                                 rec.last_size_bytes = Some(hdr.size_bytes);
                                                 rec.last_built_is_tlas = entry.as_kind == AccelerationStructureKind::TopLevel as u32;
+                                                rec.last_tlas_blas_vas = blas_vas;
                                             }
                                         }
                                         _ => {
@@ -8556,7 +8602,7 @@ mod hw {
                                             // destination buffer is smaller, or topology/inactive set changed.
                                             let mut rebuild_entry = entry.clone();
                                             rebuild_entry.mode = 0;
-                                            let built = build_as_from_entry(
+                                            let (built, blas_vas) = build_as_from_entry_with_pointers(
                                                 &rebuild_entry,
                                                 expected_kind,
                                                 dst_va,
@@ -8582,6 +8628,7 @@ mod hw {
                                                 ));
                                                 rec.last_size_bytes = Some(built.header.size_bytes);
                                                 rec.last_built_is_tlas = entry.as_kind == AccelerationStructureKind::TopLevel as u32;
+                                                rec.last_tlas_blas_vas = blas_vas;
                                             }
                                         }
                                     }
@@ -8606,7 +8653,7 @@ mod hw {
                         }
                         let src_id = ResourceId(cmd.src_as_id);
                         let dst_id = ResourceId(cmd.dst_as_id);
-                        let (src_kind, src_buf_id, src_off, src_last_size, src_is_tlas) = {
+                        let (src_kind, src_buf_id, src_off, src_last_size, src_is_tlas, src_blas_vas) = {
                             let rec = st.accel_structs.get(&src_id).ok_or_else(|| {
                                 format!("unknown source AS {} in CopyAccelerationStructure", cmd.src_as_id)
                             })?;
@@ -8616,6 +8663,7 @@ mod hw {
                                 rec.offset,
                                 rec.last_size_bytes,
                                 rec.last_built_is_tlas,
+                                rec.last_tlas_blas_vas.clone(),
                             )
                         };
                         let (dst_kind, dst_va, dst_size, dst_buf_id, dst_off) = {
@@ -8643,7 +8691,46 @@ mod hw {
                             rec.last_built = Some((hdr.root_node_ptr, hdr.aabb_min, hdr.aabb_max));
                             rec.last_size_bytes = Some(hdr.size_bytes);
                             rec.last_built_is_tlas = src_is_tlas;
+                            rec.last_tlas_blas_vas = src_blas_vas;
                         }
+                    }
+                    FrameOp::CopyAccelerationStructureToMemory => {
+                        if active_rp.is_some() {
+                            return Err("CopyAccelerationStructureToMemory inside render pass".into());
+                        }
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                        let cmd = CopyAccelerationStructureToMemoryCmd::from_bytes(body)
+                            .map_err(|e| e.to_string())?;
+                        if cmd.mode != 2 {
+                            return Err(format!(
+                                "unsupported CopyAccelerationStructureToMemory mode {} (expected Serialize=2)",
+                                cmd.mode
+                            ));
+                        }
+                        if cmd.dst_device_address == 0 || (cmd.dst_device_address & 15) != 0 {
+                            return Err("CopyAccelerationStructureToMemory dst VA must be non-null and 16B-aligned".into());
+                        }
+                        let src_id = ResourceId(cmd.src_as_id);
+                        let (src_buf_id, src_off, src_last_size, src_blas_vas) = {
+                            let rec = st.accel_structs.get(&src_id).ok_or_else(|| {
+                                format!("unknown source AS {} in CopyAccelerationStructureToMemory", cmd.src_as_id)
+                            })?;
+                            (
+                                rec.buffer_id,
+                                rec.offset,
+                                rec.last_size_bytes,
+                                rec.last_tlas_blas_vas.clone(),
+                            )
+                        };
+                        let bvh_len = src_last_size.ok_or_else(|| {
+                            format!("source AS {} has not been built before serialize", cmd.src_as_id)
+                        })?;
+                        if bvh_len < ACCEL_HEADER_BYTES as u64 {
+                            return Err("CopyAccelerationStructureToMemory source BVH size invalid".into());
+                        }
+                        let bvh_bytes = st.read_buffer_range(src_buf_id, src_off, bvh_len)?;
+                        let serialized = serialize_as_bytes(&bvh_bytes, &src_blas_vas);
+                        st.write_va_range(cmd.dst_device_address, &serialized)?;
                     }
                     FrameOp::WriteAccelerationStructuresProperties => {
                         if active_rp.is_some() {
@@ -8659,6 +8746,8 @@ mod hw {
                             qtype,
                             QueryType::AccelerationStructureCompactedSize
                                 | QueryType::AccelerationStructureSerializationSize
+                                | QueryType::AccelerationStructureSize
+                                | QueryType::AccelerationStructureSerializationBottomLevelPointers
                         ) {
                             return Err("WriteAccelerationStructuresProperties requires AS query type".into());
                         }
@@ -8681,19 +8770,32 @@ mod hw {
                                 let rec = st.accel_structs.get(&ResourceId(raw_as_id)).ok_or_else(|| {
                                     format!("unknown AS {raw_as_id} in WriteAccelerationStructuresProperties")
                                 })?;
-                                rec.last_size_bytes
+                                let bvh_len = rec
+                                    .last_size_bytes
                                     .unwrap_or(rec.size)
-                                    .max(ACCEL_HEADER_BYTES as u64)
+                                    .max(ACCEL_HEADER_BYTES as u64);
+                                match qtype {
+                                    QueryType::AccelerationStructureSerializationBottomLevelPointers => {
+                                        rec.last_tlas_blas_vas.len() as u64
+                                    }
+                                    QueryType::AccelerationStructureSerializationSize => {
+                                        serialized_as_byte_size(
+                                            bvh_len,
+                                            rec.last_tlas_blas_vas.len(),
+                                        )
+                                    }
+                                    _ => bvh_len,
+                                }
                             };
                             st.write_u64_query_slot(pool_id, cmd.first_query + i as u32, val)?;
                         }
                     }
-                    FrameOp::TraceRays => {
+                    FrameOp::TraceRays
+                    | FrameOp::TraceRaysIndirect
+                    | FrameOp::TraceRaysIndirect2 => {
                         if active_rp.is_some() {
                             return Err("TraceRays inside active render pass".into());
                         }
-                        let cmd = TraceRaysCmd::from_bytes(body).map_err(|e| e.to_string())?;
-                        let pid = bound_rt.ok_or("TraceRays without bound RT pipeline")?;
                         flush_dirty_gpu_shadows(
                             st,
                             &mut comp_blob,
@@ -8703,8 +8805,75 @@ mod hw {
                             &mut upload_cursor,
                             &mut last_compute_state,
                         )?;
+                        let cmd = match op {
+                            FrameOp::TraceRays => TraceRaysCmd::from_bytes(body)
+                                .map_err(|e| e.to_string())?,
+                            FrameOp::TraceRaysIndirect => {
+                                let ind = TraceRaysIndirectCmd::from_bytes(body)
+                                    .map_err(|e| e.to_string())?;
+                                if ind.indirect_device_address == 0
+                                    || (ind.indirect_device_address & 3) != 0
+                                {
+                                    return Err(
+                                        "TraceRaysIndirect requires 4B-aligned non-null indirect address"
+                                            .into(),
+                                    );
+                                }
+                                flush_compute(
+                                    st,
+                                    &mut comp_blob,
+                                    &mut comp_has_work,
+                                    &mut comp_flushed,
+                                    &mut pending_compute_queries,
+                                )?;
+                                let raw = st.read_va_range(ind.indirect_device_address, 12)?;
+                                let (width, height, depth) = decode_trace_rays_indirect_dims(&raw)?;
+                                TraceRaysCmd {
+                                    raygen: ind.raygen,
+                                    miss: ind.miss,
+                                    hit: ind.hit,
+                                    callable: ind.callable,
+                                    width,
+                                    height,
+                                    depth,
+                                }
+                            }
+                            FrameOp::TraceRaysIndirect2 => {
+                                let ind = TraceRaysIndirect2Cmd::from_bytes(body)
+                                    .map_err(|e| e.to_string())?;
+                                if ind.indirect_device_address == 0
+                                    || (ind.indirect_device_address & 3) != 0
+                                {
+                                    return Err(
+                                        "TraceRaysIndirect2 requires 4B-aligned non-null indirect address"
+                                            .into(),
+                                    );
+                                }
+                                flush_compute(
+                                    st,
+                                    &mut comp_blob,
+                                    &mut comp_has_work,
+                                    &mut comp_flushed,
+                                    &mut pending_compute_queries,
+                                )?;
+                                let raw = st.read_va_range(ind.indirect_device_address, 104)?;
+                                decode_trace_rays_indirect2_cmd(&raw)?
+                            }
+                            _ => unreachable!(),
+                        };
+                        let pid = bound_rt.ok_or("TraceRays without bound RT pipeline")?;
                         st.mark_gpu_shader_ran();
 
+                        if cmd.width == 0 || cmd.height == 0 || cmd.depth == 0 {
+                            drain_deferred_ts_to_compute(
+                                &mut comp_blob,
+                                &mut comp_has_work,
+                                &mut comp_flushed,
+                                &mut pending_compute_queries,
+                                &mut deferred_ts,
+                            )?;
+                            continue;
+                        }
                         if cmd.raygen.device_address == 0
                             || cmd.raygen.size < 4
                             || (cmd.raygen.device_address & 3) != 0
@@ -8901,14 +9070,7 @@ mod hw {
                             };
 
                         if cmd.width == 0 || cmd.height == 0 || cmd.depth == 0 {
-                            drain_deferred_ts_to_compute(
-                                &mut comp_blob,
-                                &mut comp_has_work,
-                                &mut comp_flushed,
-                                &mut pending_compute_queries,
-                                &mut deferred_ts,
-                            )?;
-                            continue;
+                            unreachable!("zero-dimension trace rays short-circuited earlier");
                         }
                         if u64::from(cmd.width)
                             .checked_mul(u64::from(cmd.height))
@@ -9914,6 +10076,7 @@ mod hw {
                     last_built: None,
                     last_size_bytes: None,
                     last_built_is_tlas: false,
+                    last_tlas_blas_vas: Vec::new(),
                 },
             );
             Ok(va)
@@ -10095,7 +10258,7 @@ mod hw {
             let (vs_bo, vs_va) = st.alloc_exec_code(&vs_bin.code)?;
             let (fs_bo, ps_va) = st.alloc_exec_code(&fs_bin.code)?;
             let static_depth_bias = extract_static_depth_bias(state)?;
-            let base_state = build_graphics_pipeline_state_with_kill(
+            let mut base_state = build_graphics_pipeline_state_with_kill(
                 vs_va,
                 ps_va,
                 &vs_bin,
@@ -10103,6 +10266,7 @@ mod hw {
                 ps_uses_kill,
                 state,
             )?;
+            base_state.ps_early_fragment_tests = spirv_has_early_fragment_tests(fs);
             let mut fs_variants = HashMap::new();
             fs_variants.insert(
                 (0, want_ps_wave64, false),
@@ -10307,7 +10471,9 @@ mod hw {
             let slot_bytes = match query_type {
                 QueryType::Timestamp
                 | QueryType::AccelerationStructureCompactedSize
-                | QueryType::AccelerationStructureSerializationSize => 8usize,
+                | QueryType::AccelerationStructureSerializationSize
+                | QueryType::AccelerationStructureSize
+                | QueryType::AccelerationStructureSerializationBottomLevelPointers => 8usize,
                 QueryType::Occlusion => OCCLUSION_SLOT_BYTES as usize,
             };
             let byte_len = (query_count as usize)
@@ -10458,7 +10624,9 @@ mod hw {
             let slot_bytes = match qp.query_type {
                 QueryType::Timestamp
                 | QueryType::AccelerationStructureCompactedSize
-                | QueryType::AccelerationStructureSerializationSize => 8usize,
+                | QueryType::AccelerationStructureSerializationSize
+                | QueryType::AccelerationStructureSize
+                | QueryType::AccelerationStructureSerializationBottomLevelPointers => 8usize,
                 QueryType::Occlusion => OCCLUSION_SLOT_BYTES as usize,
             };
             let byte_off = (first_query as usize) * slot_bytes;
@@ -13049,7 +13217,7 @@ mod tests {
         let tri_sz = estimate_as_build_sizes(&tri_req).unwrap();
         assert_eq!(tri_sz.build_scratch_size, 4096);
         assert_eq!(tri_sz.update_scratch_size, 4096);
-        assert_eq!(tri_sz.acceleration_structure_size, 50_176);
+        assert_eq!(tri_sz.acceleration_structure_size, 66_560);
 
         let aabb_req = AsBuildSizesPayload {
             geometries: vec![AsBuildGeometryDesc {

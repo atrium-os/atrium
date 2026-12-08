@@ -1325,6 +1325,7 @@ impl<'a> Builder<'a> {
                     spv::BuiltinKind::InstanceId => (Builtin::InstanceId, Ty::I32),
                     spv::BuiltinKind::HitKind => (Builtin::HitKind, Ty::I32),
                     spv::BuiltinKind::IncomingRayFlags => (Builtin::IncomingRayFlags, Ty::I32),
+                    spv::BuiltinKind::CullMask => (Builtin::CullMask, Ty::I32),
                     spv::BuiltinKind::RayGeometryIndex => (Builtin::RayGeometryIndex, Ty::I32),
                     other => return unsup(format!("builtin {other:?}")),
                 };

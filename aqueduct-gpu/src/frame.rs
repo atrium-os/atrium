@@ -1721,6 +1721,86 @@ impl TraceRaysCmd {
     }
 }
 
+/// Body of [`FrameOp::TraceRaysIndirect`] — mirrors `vkCmdTraceRaysIndirectKHR`. 104 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TraceRaysIndirectCmd {
+    /// Ray-generation SBT region.
+    pub raygen: StridedDeviceAddressRegion,
+    /// Miss SBT region.
+    pub miss: StridedDeviceAddressRegion,
+    /// Hit-group SBT region.
+    pub hit: StridedDeviceAddressRegion,
+    /// Callable SBT region.
+    pub callable: StridedDeviceAddressRegion,
+    /// GPU device address of `VkTraceRaysIndirectCommandKHR` (`width, height, depth`).
+    pub indirect_device_address: u64,
+}
+
+impl TraceRaysIndirectCmd {
+    /// Serialised body length in bytes.
+    pub const SIZE: usize = 104;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..24].copy_from_slice(&self.raygen.to_bytes());
+        b[24..48].copy_from_slice(&self.miss.to_bytes());
+        b[48..72].copy_from_slice(&self.hit.to_bytes());
+        b[72..96].copy_from_slice(&self.callable.to_bytes());
+        b[96..104].copy_from_slice(&self.indirect_device_address.to_le_bytes());
+        b
+    }
+
+    /// Decode from a 104-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: "TraceRaysIndirect",
+                expected: Self::SIZE,
+                got: body.len(),
+            });
+        }
+        Ok(Self {
+            raygen: StridedDeviceAddressRegion::from_bytes(&body[0..24])?,
+            miss: StridedDeviceAddressRegion::from_bytes(&body[24..48])?,
+            hit: StridedDeviceAddressRegion::from_bytes(&body[48..72])?,
+            callable: StridedDeviceAddressRegion::from_bytes(&body[72..96])?,
+            indirect_device_address: u64::from_le_bytes(body[96..104].try_into().unwrap()),
+        })
+    }
+}
+
+/// Body of [`FrameOp::TraceRaysIndirect2`] — mirrors `vkCmdTraceRaysIndirect2KHR`. 8 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TraceRaysIndirect2Cmd {
+    /// GPU device address of `VkTraceRaysIndirectCommand2KHR`.
+    pub indirect_device_address: u64,
+}
+
+impl TraceRaysIndirect2Cmd {
+    /// Serialised body length in bytes.
+    pub const SIZE: usize = 8;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        self.indirect_device_address.to_le_bytes()
+    }
+
+    /// Decode from an 8-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: "TraceRaysIndirect2",
+                expected: Self::SIZE,
+                got: body.len(),
+            });
+        }
+        Ok(Self {
+            indirect_device_address: u64::from_le_bytes(body[0..8].try_into().unwrap()),
+        })
+    }
+}
+
 /// Body of [`FrameOp::CopyAccelerationStructure`] — mirrors
 /// `vkCmdCopyAccelerationStructureKHR`. 12 bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1759,6 +1839,48 @@ impl CopyAccelerationStructureCmd {
             src_as_id: u32::from_le_bytes(body[0..4].try_into().unwrap()),
             dst_as_id: u32::from_le_bytes(body[4..8].try_into().unwrap()),
             mode: u32::from_le_bytes(body[8..12].try_into().unwrap()),
+        })
+    }
+}
+
+/// Body of [`FrameOp::CopyAccelerationStructureToMemory`] — mirrors
+/// `vkCmdCopyAccelerationStructureToMemoryKHR`. 16 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyAccelerationStructureToMemoryCmd {
+    /// Source acceleration structure native resource ID.
+    pub src_as_id: u32,
+    /// `VkCopyAccelerationStructureModeKHR` (`2` = Serialize).
+    pub mode: u32,
+    /// Destination GPU virtual address.
+    pub dst_device_address: u64,
+}
+
+impl CopyAccelerationStructureToMemoryCmd {
+    /// Serialised body length in bytes.
+    pub const SIZE: usize = 16;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..4].copy_from_slice(&self.src_as_id.to_le_bytes());
+        b[4..8].copy_from_slice(&self.mode.to_le_bytes());
+        b[8..16].copy_from_slice(&self.dst_device_address.to_le_bytes());
+        b
+    }
+
+    /// Decode from a 16-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: "CopyAccelerationStructureToMemory",
+                expected: Self::SIZE,
+                got: body.len(),
+            });
+        }
+        Ok(Self {
+            src_as_id: u32::from_le_bytes(body[0..4].try_into().unwrap()),
+            mode: u32::from_le_bytes(body[4..8].try_into().unwrap()),
+            dst_device_address: u64::from_le_bytes(body[8..16].try_into().unwrap()),
         })
     }
 }
@@ -2001,11 +2123,33 @@ impl FrameBuilder {
         self.push(FrameOp::TraceRays, &cmd.to_bytes())
     }
 
+    /// Encode and append a [`FrameOp::TraceRaysIndirect`] record.
+    pub fn push_trace_rays_indirect(&mut self, cmd: &TraceRaysIndirectCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        self.push(FrameOp::TraceRaysIndirect, &cmd.to_bytes())
+    }
+
+    /// Encode and append a [`FrameOp::TraceRaysIndirect2`] record.
+    pub fn push_trace_rays_indirect2(&mut self, cmd: TraceRaysIndirect2Cmd)
+        -> Result<(), FrameDecodeError>
+    {
+        self.push(FrameOp::TraceRaysIndirect2, &cmd.to_bytes())
+    }
+
     /// Encode and append a [`FrameOp::CopyAccelerationStructure`] record.
     pub fn push_copy_acceleration_structure(&mut self, cmd: CopyAccelerationStructureCmd)
         -> Result<(), FrameDecodeError>
     {
         self.push(FrameOp::CopyAccelerationStructure, &cmd.to_bytes())
+    }
+
+    /// Encode and append a [`FrameOp::CopyAccelerationStructureToMemory`] record.
+    pub fn push_copy_acceleration_structure_to_memory(
+        &mut self,
+        cmd: CopyAccelerationStructureToMemoryCmd,
+    ) -> Result<(), FrameDecodeError> {
+        self.push(FrameOp::CopyAccelerationStructureToMemory, &cmd.to_bytes())
     }
 
     /// Encode and append a [`FrameOp::WriteAccelerationStructuresProperties`] record.
@@ -3860,6 +4004,46 @@ mod tests {
         assert!(matches!(
             WriteAccelerationStructuresPropertiesCmd::from_bytes(&bad_props),
             Err(FrameBodyError::CountTooLarge { op: "WriteAccelerationStructuresProperties", .. }),
+        ));
+
+        let tri1 = TraceRaysIndirectCmd {
+            raygen: StridedDeviceAddressRegion { device_address: 0x1000, stride: 32, size: 32 },
+            miss: StridedDeviceAddressRegion { device_address: 0x2000, stride: 32, size: 64 },
+            hit: StridedDeviceAddressRegion { device_address: 0x3000, stride: 64, size: 128 },
+            callable: StridedDeviceAddressRegion::default(),
+            indirect_device_address: 0x4000,
+        };
+        assert_eq!(TraceRaysIndirectCmd::from_bytes(&tri1.to_bytes()).unwrap(), tri1);
+        assert!(matches!(
+            TraceRaysIndirectCmd::from_bytes(&[0u8; 100]),
+            Err(FrameBodyError::WrongLength { op: "TraceRaysIndirect", expected: 104, got: 100 }),
+        ));
+
+        let tri2 = TraceRaysIndirect2Cmd {
+            indirect_device_address: 0x5000_0080,
+        };
+        assert_eq!(TraceRaysIndirect2Cmd::from_bytes(&tri2.to_bytes()).unwrap(), tri2);
+        assert!(matches!(
+            TraceRaysIndirect2Cmd::from_bytes(&[0u8; 4]),
+            Err(FrameBodyError::WrongLength { op: "TraceRaysIndirect2", expected: 8, got: 4 }),
+        ));
+
+        let to_mem = CopyAccelerationStructureToMemoryCmd {
+            src_as_id: 17,
+            mode: 2,
+            dst_device_address: 0x8000_1200,
+        };
+        assert_eq!(
+            CopyAccelerationStructureToMemoryCmd::from_bytes(&to_mem.to_bytes()).unwrap(),
+            to_mem
+        );
+        assert!(matches!(
+            CopyAccelerationStructureToMemoryCmd::from_bytes(&[0u8; 12]),
+            Err(FrameBodyError::WrongLength {
+                op: "CopyAccelerationStructureToMemory",
+                expected: 16,
+                got: 12,
+            }),
         ));
     }
 }

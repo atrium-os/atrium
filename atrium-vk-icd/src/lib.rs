@@ -269,7 +269,7 @@ type VkCommandPool = u64;
 /// Default FrameBuilder capacity per command buffer. 256 KiB is the
 /// budget per recording; Phase 1.3b+ may grow this or make it
 /// re-allocating.
-const ATRIUM_CMDBUF_INITIAL_CAPACITY: u32 = 256 * 1024;
+const ATRIUM_CMDBUF_INITIAL_CAPACITY: u32 = 1024 * 1024;
 
 /// ICD-side state behind a `VkCommandPool`. Tracks the buffers it
 /// has allocated so `vkDestroyCommandPool` can free them in bulk.
@@ -1867,6 +1867,7 @@ unsafe fn device_extensions_for(
     if caps.ray_tracing_pipeline {
         exts.push((b"VK_KHR_pipeline_library\0".as_slice(), 1));
         exts.push((b"VK_KHR_ray_tracing_pipeline\0".as_slice(), 1));
+        exts.push((b"VK_KHR_ray_tracing_maintenance1\0".as_slice(), 1));
     }
     if caps.descriptor_indexing {
         exts.push((b"VK_EXT_descriptor_indexing\0".as_slice(), 2));
@@ -2353,9 +2354,21 @@ unsafe fn validate_requested_device_features(
                     let rtf = std::ptr::read_unaligned(node as *const ash::vk::PhysicalDeviceRayTracingPipelineFeaturesKHR);
                     if (rtf.ray_tracing_pipeline != 0 && !caps.ray_tracing_pipeline)
                         || (rtf.ray_traversal_primitive_culling != 0 && !caps.ray_tracing_pipeline)
+                        || (rtf.ray_tracing_pipeline_trace_rays_indirect != 0 && !caps.ray_tracing_pipeline)
                         || rtf.ray_tracing_pipeline_shader_group_handle_capture_replay != 0
                         || rtf.ray_tracing_pipeline_shader_group_handle_capture_replay_mixed != 0
-                        || rtf.ray_tracing_pipeline_trace_rays_indirect != 0
+                    {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_RAY_TRACING_MAINTENANCE_1_FEATURES_KHR => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR.
+                    let rm1 = std::ptr::read_unaligned(
+                        node as *const ash::vk::PhysicalDeviceRayTracingMaintenance1FeaturesKHR,
+                    );
+                    if (rm1.ray_tracing_maintenance1 != 0
+                        || rm1.ray_tracing_pipeline_trace_rays_indirect2 != 0)
+                        && !caps.ray_tracing_pipeline
                     {
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
@@ -2872,10 +2885,15 @@ pub unsafe extern "C" fn vkGetDeviceProcAddr(
         | "vkGetAccelerationStructureDeviceAddressKHR"
         | "vkCmdBuildAccelerationStructuresKHR"
         | "vkCmdCopyAccelerationStructureKHR"
+        | "vkCmdCopyAccelerationStructureToMemoryKHR"
         | "vkCmdWriteAccelerationStructuresPropertiesKHR" => caps.accel_struct(),
         "vkCreateRayTracingPipelinesKHR"
         | "vkGetRayTracingShaderGroupHandlesKHR"
-        | "vkCmdTraceRaysKHR" => caps.ray_tracing_pipeline,
+        | "vkGetRayTracingShaderGroupStackSizeKHR"
+        | "vkCmdSetRayTracingPipelineStackSizeKHR"
+        | "vkCmdTraceRaysKHR"
+        | "vkCmdTraceRaysIndirectKHR"
+        | "vkCmdTraceRaysIndirect2KHR" => caps.ray_tracing_pipeline,
         "vkCmdBeginRendering"
         | "vkCmdBeginRenderingKHR"
         | "vkCmdEndRendering"
@@ -3975,6 +3993,10 @@ pub unsafe extern "C" fn vk_icdGetInstanceProcAddr(
             Some(std::mem::transmute::<
                 unsafe extern "C" fn(VkCommandBuffer, *const c_void), FnVoidPtr,
             >(vkCmdCopyAccelerationStructureKHR)),
+        "vkCmdCopyAccelerationStructureToMemoryKHR" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkCommandBuffer, *const c_void), FnVoidPtr,
+            >(vkCmdCopyAccelerationStructureToMemoryKHR)),
         "vkCmdWriteAccelerationStructuresPropertiesKHR" =>
             Some(std::mem::transmute::<
                 unsafe extern "C" fn(VkCommandBuffer, u32, *const u64, u32, u64, u32), FnVoidPtr,
@@ -3988,10 +4010,26 @@ pub unsafe extern "C" fn vk_icdGetInstanceProcAddr(
             Some(std::mem::transmute::<
                 unsafe extern "C" fn(VkDevice, u64, u32, u32, usize, *mut c_void) -> VkResult, FnVoidPtr,
             >(vkGetRayTracingShaderGroupHandlesKHR)),
+        "vkGetRayTracingShaderGroupStackSizeKHR" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkDevice, u64, u32, u32) -> u64, FnVoidPtr,
+            >(vkGetRayTracingShaderGroupStackSizeKHR)),
+        "vkCmdSetRayTracingPipelineStackSizeKHR" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkCommandBuffer, u32), FnVoidPtr,
+            >(vkCmdSetRayTracingPipelineStackSizeKHR)),
         "vkCmdTraceRaysKHR" =>
             Some(std::mem::transmute::<
                 unsafe extern "C" fn(VkCommandBuffer, *const c_void, *const c_void, *const c_void, *const c_void, u32, u32, u32), FnVoidPtr,
             >(vkCmdTraceRaysKHR)),
+        "vkCmdTraceRaysIndirectKHR" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkCommandBuffer, *const c_void, *const c_void, *const c_void, *const c_void, u64), FnVoidPtr,
+            >(vkCmdTraceRaysIndirectKHR)),
+        "vkCmdTraceRaysIndirect2KHR" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkCommandBuffer, u64), FnVoidPtr,
+            >(vkCmdTraceRaysIndirect2KHR)),
         _ => None,
     }
 }
@@ -5198,6 +5236,7 @@ unsafe fn populate_features2_pnext(pd: &AtriumPhysicalDevice, p_next: *mut c_voi
         PhysicalDeviceDynamicRenderingFeatures,
         PhysicalDeviceHostQueryResetFeatures,
         PhysicalDeviceRayQueryFeaturesKHR,
+        PhysicalDeviceRayTracingMaintenance1FeaturesKHR,
         PhysicalDeviceRayTracingPipelineFeaturesKHR,
         PhysicalDeviceScalarBlockLayoutFeatures,
         PhysicalDeviceShaderDrawParametersFeatures,
@@ -5351,8 +5390,19 @@ unsafe fn populate_features2_pnext(pd: &AtriumPhysicalDevice, p_next: *mut c_voi
                 write_pnext_node(node, |next| PhysicalDeviceRayTracingPipelineFeaturesKHR {
                     s_type: ST::PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR,
                     p_next: next,
-                    ray_tracing_pipeline: if caps.ray_tracing_pipeline { VK_TRUE } else { VK_FALSE },
-                    ray_traversal_primitive_culling: if caps.ray_tracing_pipeline { VK_TRUE } else { VK_FALSE },
+                    ray_tracing_pipeline: vk_bool(caps.ray_tracing_pipeline),
+                    ray_tracing_pipeline_trace_rays_indirect: vk_bool(caps.ray_tracing_pipeline),
+                    ray_traversal_primitive_culling: vk_bool(caps.ray_tracing_pipeline),
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_RAY_TRACING_MAINTENANCE_1_FEATURES_KHR => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR node.
+                write_pnext_node(node, |next| PhysicalDeviceRayTracingMaintenance1FeaturesKHR {
+                    s_type: ST::PHYSICAL_DEVICE_RAY_TRACING_MAINTENANCE_1_FEATURES_KHR,
+                    p_next: next,
+                    ray_tracing_maintenance1: vk_bool(caps.ray_tracing_pipeline),
+                    ray_tracing_pipeline_trace_rays_indirect2: vk_bool(caps.ray_tracing_pipeline),
                     ..Default::default()
                 });
             }
@@ -6932,18 +6982,20 @@ unsafe fn build_tier2_pipeline_blob(
             _ => return None,
         };
         let rasterizer_discard = rs.rasterizer_discard_enable != 0;
+        let depth_clamp_enable = rs.depth_clamp_enable != 0;
         let depth_bias_enable  = rs.depth_bias_enable != 0;
         let depth_bias_constant_factor = rs.depth_bias_constant_factor;
         let depth_bias_clamp           = rs.depth_bias_clamp;
         let depth_bias_slope_factor    = rs.depth_bias_slope_factor;
         // Only ship a raster state if the app diverged from
         // the defaults (NONE + CCW + Fill + discard=false + bias
-        // disabled) -- keeps the blob smaller and preserves
-        // blob-bytes for pre-existing rungs.
+        // disabled + depth_clamp=false) -- keeps the blob smaller and
+        // preserves blob-bytes for pre-existing rungs.
         if matches!(cull_mode, Tier2CullMode::None)
             && matches!(front_face, Tier2FrontFace::CounterClockwise)
             && matches!(polygon_mode, aqueduct_gpu::Tier2PolygonMode::Fill)
             && !rasterizer_discard
+            && !depth_clamp_enable
             && !depth_bias_enable
             && depth_bias_constant_factor == 0.0
             && depth_bias_clamp == 0.0
@@ -6957,6 +7009,7 @@ unsafe fn build_tier2_pipeline_blob(
                 depth_bias_constant_factor,
                 depth_bias_clamp,
                 depth_bias_slope_factor,
+                depth_clamp_enable,
             })
         }
     };
@@ -7867,10 +7920,25 @@ pub unsafe extern "C" fn vkDestroyBuffer(
 ) {
     if device.is_null() || buffer == 0 { return; }
     let dev = &*(device as *const AtriumDevice);
+    let mut orphaned_as = Vec::new();
+    if let Ok(mut accel) = dev.acceleration_structures.lock() {
+        for entry in accel.values_mut() {
+            if entry.buffer_handle == buffer && entry.daemon_created {
+                entry.daemon_created = false;
+                orphaned_as.push(entry.as_id);
+            }
+        }
+    }
     let id = dev.buffers.lock().ok().and_then(|mut b| b.remove(&buffer)).and_then(|b| b.buffer_id);
-    if let (Some(id), Some(inst)) = (id, dev.instance.as_ref()) {
+    if (!orphaned_as.is_empty() || id.is_some()) && !dev.instance.is_null() {
+        let inst = &*(dev.instance as *const AtriumInstance);
         if let Some(mut client) = inst.client.as_ref().and_then(|c| c.lock().ok()) {
-            let _ = client.destroy_buffer(id);
+            for as_id in orphaned_as {
+                let _ = client.destroy_acceleration_structure(as_id);
+            }
+            if let Some(id) = id {
+                let _ = client.destroy_buffer(id);
+            }
         }
     }
 }
@@ -9807,7 +9875,7 @@ fn emit_begin_rp_ops(
     Ok(())
 }
 
-const MULTIVIEW_REPLAY_MAX_BYTES: usize = ATRIUM_CMDBUF_INITIAL_CAPACITY as usize;
+const MULTIVIEW_REPLAY_MAX_BYTES: usize = 256 * 1024;
 
 fn validate_view_multiview_layers(dev: &AtriumDevice, view: u64, needed_views: u32) -> bool {
     if view == 0 || needed_views == 0 {
@@ -10626,6 +10694,7 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
     let mut clear_rgba8 = [0u8, 0, 0, 255];
     let mut clear_words = None;
     let mut preserve = is_resuming;
+    let mut layered_clears: Vec<aqueduct_gpu::ClearAttachment> = Vec::new();
 
     for idx in 0..color_count as usize {
         // SAFETY: `p_color` was checked non-null and holds `color_count` 72-byte entries.
@@ -10672,9 +10741,17 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
                 ));
             }
         }
+        // SAFETY: offsets 44 and 52..68 in VkRenderingAttachmentInfo are `loadOp` and `clearValue`.
+        let load_op = unsafe { std::ptr::read_unaligned(att.add(44) as *const u32) };
+        let att_clear_bytes: [u8; 16] = unsafe { std::ptr::read_unaligned(att.add(52) as *const [u8; 16]) };
+        if !is_resuming && load_op == 1 && image_id.is_some() {
+            layered_clears.push(aqueduct_gpu::ClearAttachment {
+                aspect_mask: 1,
+                color_attachment: idx as u32,
+                clear_value: att_clear_bytes,
+            });
+        }
         if idx == 0 {
-            // SAFETY: offsets 44 and 52..68 in VkRenderingAttachmentInfo are `loadOp` and `clearValue`.
-            let load_op = unsafe { std::ptr::read_unaligned(att.add(44) as *const u32) };
             preserve = is_resuming || load_op == 0;
             // SAFETY: clearValue.float32 occupies offsets 52..68.
             let r  = unsafe { std::ptr::read_unaligned(att.add(52) as *const f32) };
@@ -10722,6 +10799,15 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
             preserve_depth = is_resuming || d_load_op == 0;
             // SAFETY: offset 52 in VkRenderingAttachmentInfo is `clearValue.depthStencil.depth`.
             let depth_clear = unsafe { std::ptr::read_unaligned(p_depth.add(52) as *const f32) };
+            if !is_resuming && d_load_op == 1 {
+                let mut cv = [0u8; 16];
+                cv[0..4].copy_from_slice(&depth_clear.to_le_bytes());
+                layered_clears.push(aqueduct_gpu::ClearAttachment {
+                    aspect_mask: 2,
+                    color_attachment: 0,
+                    clear_value: cv,
+                });
+            }
             depth_bind = Some((did, depth_clear));
         }
     }
@@ -10731,6 +10817,15 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
         let s_val = unsafe { std::ptr::read_unaligned(p_stencil.add(56) as *const u32) };
         preserve_stencil = is_resuming || s_load_op == 0;
         stencil_clear = Some((s_val & 0xff) as u8);
+        if !is_resuming && s_load_op == 1 {
+            let mut cv = [0u8; 16];
+            cv[4..8].copy_from_slice(&s_val.to_le_bytes());
+            layered_clears.push(aqueduct_gpu::ClearAttachment {
+                aspect_mask: 4,
+                color_attachment: 0,
+                clear_value: cv,
+            });
+        }
         if p_stencil != p_depth {
             // SAFETY: `p_stencil` points to a readable 72-byte VkRenderingAttachmentInfo.
             let view = unsafe { std::ptr::read_unaligned(p_stencil.add(16) as *const u64) };
@@ -10839,6 +10934,18 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
         cb.in_dynamic_rendering = false;
         cb.recording_error = true;
         return;
+    } else if layer_count > 1 && !layered_clears.is_empty() && area_w > 0 && area_h > 0 && area_x >= 0 && area_y >= 0 {
+        let _ = cb.frame.push_clear_attachments(&aqueduct_gpu::ClearAttachmentsCmd {
+            attachments: layered_clears,
+            rects: vec![aqueduct_gpu::ClearRect {
+                x: area_x,
+                y: area_y,
+                width: area_w,
+                height: area_h,
+                base_array_layer: 1,
+                layer_count: layer_count - 1,
+            }],
+        });
     }
 }
 
@@ -14127,6 +14234,12 @@ pub unsafe extern "C" fn vkCreateQueryPool(
         ash::vk::QueryType::ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR => {
             aqueduct_gpu::payloads::QueryType::AccelerationStructureSerializationSize
         }
+        ash::vk::QueryType::ACCELERATION_STRUCTURE_SIZE_KHR => {
+            aqueduct_gpu::payloads::QueryType::AccelerationStructureSize
+        }
+        ash::vk::QueryType::ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR => {
+            aqueduct_gpu::payloads::QueryType::AccelerationStructureSerializationBottomLevelPointers
+        }
         _ => return VK_ERROR_FEATURE_NOT_PRESENT,
     };
     if ci.query_count == 0
@@ -17353,7 +17466,7 @@ pub unsafe extern "C" fn vkGetAccelerationStructureBuildSizesKHR(
         } else {
             (total_prims.div_ceil(2) + req.geometries.len() as u64).max(1)
         };
-        let box_nodes = (leaf_nodes / 2).max(1) + 4;
+        let box_nodes = leaf_nodes.max(1) + 4;
         let as_size = (256u64 + (leaf_nodes + box_nodes) * 128u64)
             .next_multiple_of(256)
             .max(4096);
@@ -17806,6 +17919,66 @@ pub unsafe extern "C" fn vkCmdCopyAccelerationStructureKHR(
     );
 }
 
+/// `vkCmdCopyAccelerationStructureToMemoryKHR` — serialize an acceleration
+/// structure to device memory (`FrameOp::CopyAccelerationStructureToMemory`).
+///
+/// # Safety
+///
+/// `command_buffer` must be a live recording `VkCommandBuffer`. `p_info` must
+/// point to a readable `VkCopyAccelerationStructureToMemoryInfoKHR`.
+#[no_mangle]
+pub unsafe extern "C" fn vkCmdCopyAccelerationStructureToMemoryKHR(
+    command_buffer: VkCommandBuffer,
+    p_info:         *const c_void,
+) {
+    // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
+    let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
+    if cb.device.is_null() || p_info.is_null() {
+        return;
+    }
+    // SAFETY: `cb.device` borrows the owning live AtriumDevice.
+    if !unsafe { device_extended_caps(cb.device.cast()) }.accel_struct() {
+        return;
+    }
+    // SAFETY: caller passed a non-null `VkCopyAccelerationStructureToMemoryInfoKHR`.
+    let info = unsafe {
+        std::ptr::read_unaligned(p_info as *const ash::vk::CopyAccelerationStructureToMemoryInfoKHR)
+    };
+    if info.mode != ash::vk::CopyAccelerationStructureModeKHR::SERIALIZE {
+        return;
+    }
+    let dst_device_address = unsafe { info.dst.device_address };
+    if dst_device_address == 0 {
+        return;
+    }
+    use ash::vk::Handle;
+    let src_handle = info.src.as_raw();
+    if src_handle == 0 {
+        return;
+    }
+    // SAFETY: `cb.device` borrows the owning live AtriumDevice.
+    let dev = unsafe { &*(cb.device as *const AtriumDevice) };
+    let Ok(as_map) = dev.acceleration_structures.lock() else { return; };
+    let Some(src_entry) = as_map.get(&src_handle).filter(|e| e.daemon_created) else { return; };
+    let src_as_id = src_entry.as_id.raw();
+    let src_buf = src_entry.buffer_handle;
+    drop(as_map);
+    if src_as_id == 0 {
+        return;
+    }
+    if src_buf != 0 {
+        residency::push_unique_bounded(&mut cb.referenced_buffers, src_buf);
+    }
+    cb.has_device_write_work = true;
+    let _ = cb.frame.push_copy_acceleration_structure_to_memory(
+        aqueduct_gpu::CopyAccelerationStructureToMemoryCmd {
+            src_as_id,
+            mode: info.mode.as_raw() as u32,
+            dst_device_address,
+        },
+    );
+}
+
 /// `vkCmdWriteAccelerationStructuresPropertiesKHR` — write compacted or
 /// serialized size properties of acceleration structures into a query pool
 /// (`FrameOp::WriteAccelerationStructuresProperties`).
@@ -17847,6 +18020,13 @@ pub unsafe extern "C" fn vkCmdWriteAccelerationStructuresPropertiesKHR(
         }
         ash::vk::QueryType::ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR => {
             aqueduct_gpu::payloads::QueryType::AccelerationStructureSerializationSize as u32
+        }
+        ash::vk::QueryType::ACCELERATION_STRUCTURE_SIZE_KHR => {
+            aqueduct_gpu::payloads::QueryType::AccelerationStructureSize as u32
+        }
+        ash::vk::QueryType::ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR => {
+            aqueduct_gpu::payloads::QueryType::AccelerationStructureSerializationBottomLevelPointers
+                as u32
         }
         _ => return,
     };
@@ -18305,6 +18485,58 @@ pub unsafe extern "C" fn vkGetRayTracingShaderGroupHandlesKHR(
     VK_SUCCESS
 }
 
+/// `vkGetRayTracingShaderGroupStackSizeKHR` — return the conservative stack
+/// requirement in bytes for a shader group in a ray-tracing pipeline.
+///
+/// # Safety
+///
+/// `device` must be null or a live `VkDevice`.
+#[no_mangle]
+pub unsafe extern "C" fn vkGetRayTracingShaderGroupStackSizeKHR(
+    device:       VkDevice,
+    pipeline:     u64,
+    group:        u32,
+    group_shader: u32,
+) -> u64 {
+    if device.is_null() || pipeline == 0 {
+        return 0;
+    }
+    // SAFETY: `device` is non-null and borrows a live AtriumDevice.
+    if !unsafe { device_extended_caps(device) }.ray_tracing_pipeline {
+        return 0;
+    }
+    // SAFETY: `device` is non-null and borrows a live AtriumDevice.
+    let dev = unsafe { &*(device as *const AtriumDevice) };
+    let Ok(rt_pipes) = dev.rt_pipelines.lock() else { return 0; };
+    let Some(&group_count) = rt_pipes.get(&pipeline) else { return 0; };
+    if group >= group_count || group_shader > 3 {
+        return 0;
+    }
+    128u64
+}
+
+/// `vkCmdSetRayTracingPipelineStackSizeKHR` — validate recording state and
+/// accept dynamic ray-tracing pipeline stack size (`VK_KHR_ray_tracing_pipeline`).
+///
+/// # Safety
+///
+/// `command_buffer` must be a live recording `VkCommandBuffer`.
+#[no_mangle]
+pub unsafe extern "C" fn vkCmdSetRayTracingPipelineStackSizeKHR(
+    command_buffer:       VkCommandBuffer,
+    _pipeline_stack_size: u32,
+) {
+    // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
+    let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
+    if cb.device.is_null() {
+        return;
+    }
+    // SAFETY: `cb.device` borrows a live AtriumDevice.
+    if !unsafe { device_extended_caps(cb.device.cast()) }.ray_tracing_pipeline {
+        cb.recording_error = true;
+    }
+}
+
 /// `vkCmdTraceRaysKHR` — record a ray-tracing dispatch (`FrameOp::TraceRays`).
 ///
 /// # Safety
@@ -18354,6 +18586,80 @@ pub unsafe extern "C" fn vkCmdTraceRaysKHR(
     };
     cb.has_device_write_work = true;
     let _ = cb.frame.push_trace_rays(&cmd);
+}
+
+/// `vkCmdTraceRaysIndirectKHR` — record an indirect ray-tracing dispatch
+/// (`FrameOp::TraceRaysIndirect`).
+///
+/// # Safety
+///
+/// `command_buffer` must be a live recording `VkCommandBuffer`. Each non-null
+/// SBT region pointer must point to a readable `VkStridedDeviceAddressRegionKHR`.
+#[no_mangle]
+pub unsafe extern "C" fn vkCmdTraceRaysIndirectKHR(
+    command_buffer: VkCommandBuffer,
+    p_raygen_shader_binding_table: *const c_void,
+    p_miss_shader_binding_table: *const c_void,
+    p_hit_shader_binding_table: *const c_void,
+    p_callable_shader_binding_table: *const c_void,
+    indirect_device_address: u64,
+) {
+    // SAFETY: `command_buffer` is checked non-null inside `cmdbuf_recording`.
+    let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
+    if cb.device.is_null() {
+        return;
+    }
+    // SAFETY: `cb.device` borrows the owning live AtriumDevice.
+    if !unsafe { device_extended_caps(cb.device.cast()) }.ray_tracing_pipeline {
+        return;
+    }
+    let read_region = |ptr: *const c_void| -> aqueduct_gpu::StridedDeviceAddressRegion {
+        if ptr.is_null() {
+            return aqueduct_gpu::StridedDeviceAddressRegion::default();
+        }
+        // SAFETY: non-null pointer references a readable VkStridedDeviceAddressRegionKHR.
+        let r = unsafe { &*(ptr as *const ash::vk::StridedDeviceAddressRegionKHR) };
+        aqueduct_gpu::StridedDeviceAddressRegion {
+            device_address: r.device_address,
+            stride: r.stride,
+            size: r.size,
+        }
+    };
+    let cmd = aqueduct_gpu::TraceRaysIndirectCmd {
+        raygen: read_region(p_raygen_shader_binding_table),
+        miss: read_region(p_miss_shader_binding_table),
+        hit: read_region(p_hit_shader_binding_table),
+        callable: read_region(p_callable_shader_binding_table),
+        indirect_device_address,
+    };
+    cb.has_device_write_work = true;
+    let _ = cb.frame.push_trace_rays_indirect(&cmd);
+}
+
+/// `vkCmdTraceRaysIndirect2KHR` — record an indirect ray-tracing dispatch v2
+/// (`FrameOp::TraceRaysIndirect2`).
+///
+/// # Safety
+///
+/// `command_buffer` must be a live recording `VkCommandBuffer`.
+#[no_mangle]
+pub unsafe extern "C" fn vkCmdTraceRaysIndirect2KHR(
+    command_buffer: VkCommandBuffer,
+    indirect_device_address: u64,
+) {
+    // SAFETY: `command_buffer` is checked non-null inside `cmdbuf_recording`.
+    let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
+    if cb.device.is_null() {
+        return;
+    }
+    // SAFETY: `cb.device` borrows the owning live AtriumDevice.
+    if !unsafe { device_extended_caps(cb.device.cast()) }.ray_tracing_pipeline {
+        return;
+    }
+    cb.has_device_write_work = true;
+    let _ = cb.frame.push_trace_rays_indirect2(aqueduct_gpu::TraceRaysIndirect2Cmd {
+        indirect_device_address,
+    });
 }
 
 /// # Safety
@@ -18673,7 +18979,7 @@ unsafe fn pull_mapped_ranges(
                     r_offset.saturating_add(r_size).min(mem_size)
                 };
                 for (&buf_handle, buf) in bufs.iter() {
-                    if buf.memory != Some(mem_handle) { continue; }
+                    if buf.memory != Some(mem_handle) || !buf.device_dirty { continue; }
                     let Some(daemon_id) = buf.buffer_id else { continue };
                     let b_start = buf.memory_offset;
                     let b_end   = b_start.saturating_add(buf.size);
@@ -18691,6 +18997,7 @@ unsafe fn pull_mapped_ranges(
                 }
                 for (&img_handle, img) in imgs.iter() {
                     if img.memory != Some(mem_handle)
+                        || !img.device_dirty
                         || img.tiling != 1
                         || img.samples != 1
                         || img.mip_levels != 1
@@ -27727,7 +28034,7 @@ devices: Vec::new(),
             timeline_semaphore: false,
             shader_i64_f16: false,
             shader_i8_i16_dot: false,
-            extended_cmds: false,
+            extended_cmds: true,
             bc_formats: false,
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
@@ -30018,6 +30325,7 @@ devices: Vec::new(),
                 HandshakeResponse::CAPS_CHECKED_COMPUTE
                     | HandshakeResponse::CAPS_CHECKED_GRAPHICS
                     | HandshakeResponse::CAPS_FULL_GRAPHICS
+                    | HandshakeResponse::CAPS_EXTENDED_CMDS
             }
             fn max_frame_bytes(&self) -> u32 { 4 * 1024 * 1024 }
             fn max_fences_inflight(&self) -> u32 { 8 }
@@ -30091,7 +30399,7 @@ devices: Vec::new(),
             timeline_semaphore: false,
             shader_i64_f16: false,
             shader_i8_i16_dot: false,
-            extended_cmds: false,
+            extended_cmds: true,
             bc_formats: false,
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
@@ -32435,6 +32743,7 @@ devices: Vec::new(),
     #[test]
     fn wave29_dynamic_descriptor_offsets_and_relaxed_array_lifetime() {
         use ash::vk::{self, Handle};
+        use aqueduct_gpu::backends::GpuVendor;
         let mut inst = AtriumInstance {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
             client: None,
@@ -32461,7 +32770,7 @@ devices: Vec::new(),
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
-            backend_vendor: aqueduct_gpu::GpuVendor::Amd,
+            backend_vendor: GpuVendor::Amd,
             backend_generation: 0x4609,
             instance: &mut inst as *mut AtriumInstance,
         };
@@ -32653,5 +32962,453 @@ devices: Vec::new(),
             vkDestroyBuffer(dev, b_arr_live, std::ptr::null());
             vkDestroyDevice(dev, std::ptr::null());
         }
+    }
+
+    #[test]
+    fn wave30_rt_maintenance1_and_trace_rays_indirect() {
+        use ash::vk::{self, Handle};
+        use aqueduct_gpu::backends::GpuVendor;
+        use std::ffi::CStr;
+
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: true,
+            ray_query: true,
+            ray_tracing_pipeline: true,
+            descriptor_indexing: true,
+            gpu_queries: true,
+            draw_indirect_count: true,
+            msaa_4x: false,
+            timeline_semaphore: true,
+            shader_i64_f16: true,
+            shader_i8_i16_dot: false,
+            extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
+            timeline: std::sync::atomic::AtomicU64::new(0),
+            devices: Vec::new(),
+        };
+        let pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let rt_phys: VkPhysicalDevice = (&pd as *const AtriumPhysicalDevice).cast_mut().cast();
+
+        let mut count = 0u32;
+        assert_eq!(unsafe { vkEnumerateDeviceExtensionProperties(rt_phys, std::ptr::null(), &mut count, std::ptr::null_mut()) }, VK_SUCCESS);
+        let mut exts = vec![VkExtensionProperties { extensionName: [0; 256], specVersion: 0 }; count as usize];
+        assert_eq!(unsafe { vkEnumerateDeviceExtensionProperties(rt_phys, std::ptr::null(), &mut count, exts.as_mut_ptr()) }, VK_SUCCESS);
+        let names: Vec<String> = exts
+            .iter()
+            .map(|e| unsafe { CStr::from_ptr(e.extensionName.as_ptr()) }.to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().any(|n| n == "VK_KHR_ray_tracing_maintenance1"), "missing maintenance1 in {names:?}");
+
+        let mut rm1 = vk::PhysicalDeviceRayTracingMaintenance1FeaturesKHR::default();
+        let mut rtf = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR {
+            p_next: (&mut rm1 as *mut vk::PhysicalDeviceRayTracingMaintenance1FeaturesKHR).cast::<c_void>(),
+            ..Default::default()
+        };
+        let mut f2 = vk::PhysicalDeviceFeatures2 {
+            s_type: vk::StructureType::PHYSICAL_DEVICE_FEATURES_2,
+            p_next: (&mut rtf as *mut vk::PhysicalDeviceRayTracingPipelineFeaturesKHR).cast::<c_void>(),
+            ..Default::default()
+        };
+        unsafe { vkGetPhysicalDeviceFeatures2(rt_phys, (&mut f2 as *mut vk::PhysicalDeviceFeatures2).cast()) };
+        assert_eq!(rtf.ray_tracing_pipeline_trace_rays_indirect, VK_TRUE);
+        assert_eq!(rm1.ray_tracing_maintenance1, VK_TRUE);
+        assert_eq!(rm1.ray_tracing_pipeline_trace_rays_indirect2, VK_TRUE);
+
+        let prio = [1.0f32];
+        let qci = vk::DeviceQueueCreateInfo::default().queue_priorities(&prio);
+        let req_exts = [
+            c"VK_KHR_buffer_device_address".as_ptr(),
+            c"VK_KHR_deferred_host_operations".as_ptr(),
+            c"VK_KHR_acceleration_structure".as_ptr(),
+            c"VK_KHR_ray_tracing_pipeline".as_ptr(),
+            c"VK_KHR_ray_tracing_maintenance1".as_ptr(),
+        ];
+        let mut dev_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(std::slice::from_ref(&qci))
+            .enabled_extension_names(&req_exts);
+        dev_info.p_next = (&mut rtf as *mut vk::PhysicalDeviceRayTracingPipelineFeaturesKHR).cast();
+        let mut dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkCreateDevice(rt_phys, (&dev_info as *const vk::DeviceCreateInfo).cast(), std::ptr::null(), &mut dev) },
+            VK_SUCCESS
+        );
+        assert!(!unsafe { vkGetDeviceProcAddr(dev, c"vkCmdTraceRaysIndirectKHR".as_ptr()) }.is_none());
+        assert!(!unsafe { vkGetDeviceProcAddr(dev, c"vkCmdTraceRaysIndirect2KHR".as_ptr()) }.is_none());
+        assert!(!unsafe { vkGetDeviceProcAddr(dev, c"vkCmdCopyAccelerationStructureToMemoryKHR".as_ptr()) }.is_none());
+        assert!(!unsafe { vkGetDeviceProcAddr(dev, c"vkGetRayTracingShaderGroupStackSizeKHR".as_ptr()) }.is_none());
+        assert!(!unsafe { vkGetDeviceProcAddr(dev, c"vkCmdSetRayTracingPipelineStackSizeKHR".as_ptr()) }.is_none());
+
+        // AccelerationStructureSize and SerializationBottomLevelPointers query types are accepted
+        // (past feature check; fails only on missing mock client),
+        // while unknown query types fail with VK_ERROR_FEATURE_NOT_PRESENT.
+        for qt in [
+            vk::QueryType::ACCELERATION_STRUCTURE_SIZE_KHR,
+            vk::QueryType::ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR,
+        ] {
+            let qp_ci = vk::QueryPoolCreateInfo::default()
+                .query_type(qt)
+                .query_count(2);
+            let mut qp = 0u64;
+            assert_eq!(
+                unsafe { vkCreateQueryPool(dev, (&qp_ci as *const vk::QueryPoolCreateInfo).cast(), std::ptr::null(), &mut qp) },
+                VK_ERROR_DEVICE_LOST
+            );
+        }
+        let mut qp = 0u64;
+        let bad_qp_ci = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::PIPELINE_STATISTICS)
+            .query_count(2);
+        assert_eq!(
+            unsafe { vkCreateQueryPool(dev, (&bad_qp_ci as *const vk::QueryPoolCreateInfo).cast(), std::ptr::null(), &mut qp) },
+            VK_ERROR_FEATURE_NOT_PRESENT
+        );
+
+        let dev_ref = unsafe { &*(dev as *const AtriumDevice) };
+        dev_ref.rt_pipelines.lock().unwrap().insert(0x42, 3);
+        assert_eq!(unsafe { vkGetRayTracingShaderGroupStackSizeKHR(dev, 0x42, 0, 0) }, 128);
+        assert_eq!(unsafe { vkGetRayTracingShaderGroupStackSizeKHR(dev, 0x42, 3, 0) }, 0);
+        dev_ref.rt_pipelines.lock().unwrap().remove(&0x42);
+
+        let mut cp = 0u64;
+        assert_eq!(unsafe { vkCreateCommandPool(dev, (&vk::CommandPoolCreateInfo::default() as *const vk::CommandPoolCreateInfo).cast(), std::ptr::null(), &mut cp) }, VK_SUCCESS);
+        let mut cb: VkCommandBuffer = std::ptr::null_mut();
+        let cbai = vk::CommandBufferAllocateInfo::default()
+            .command_pool(vk::CommandPool::from_raw(cp))
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        assert_eq!(unsafe { vkAllocateCommandBuffers(dev, (&cbai as *const vk::CommandBufferAllocateInfo).cast(), &mut cb) }, VK_SUCCESS);
+        assert_eq!(unsafe { vkBeginCommandBuffer(cb, (&vk::CommandBufferBeginInfo::default() as *const vk::CommandBufferBeginInfo).cast()) }, VK_SUCCESS);
+        let rg = vk::StridedDeviceAddressRegionKHR { device_address: 0x1000, stride: 32, size: 32 };
+        let empty = vk::StridedDeviceAddressRegionKHR::default();
+        unsafe {
+            vkCmdSetRayTracingPipelineStackSizeKHR(cb, 256);
+            vkCmdTraceRaysIndirectKHR(
+                cb,
+                (&rg as *const vk::StridedDeviceAddressRegionKHR).cast(),
+                (&empty as *const vk::StridedDeviceAddressRegionKHR).cast(),
+                (&empty as *const vk::StridedDeviceAddressRegionKHR).cast(),
+                (&empty as *const vk::StridedDeviceAddressRegionKHR).cast(),
+                0x8000,
+            );
+            vkCmdTraceRaysIndirect2KHR(cb, 0x9000);
+        }
+        assert_eq!(unsafe { vkEndCommandBuffer(cb) }, VK_SUCCESS);
+
+        let cb_ref = unsafe { &*(cb as *const AtriumCommandBuffer) };
+        let mut ops = Vec::new();
+        let mut dec = aqueduct_gpu::frame::FrameDecoder::new(cb_ref.frame.as_bytes());
+        while let Some((op, body)) = dec.next().unwrap() {
+            ops.push((op, body.len()));
+        }
+        assert!(ops.contains(&(aqueduct_gpu::opcodes::FrameOp::TraceRaysIndirect, 104)));
+        assert!(ops.contains(&(aqueduct_gpu::opcodes::FrameOp::TraceRaysIndirect2, 8)));
+
+        unsafe {
+            vkDestroyCommandPool(dev, cp, std::ptr::null());
+            vkDestroyDevice(dev, std::ptr::null());
+        }
+    }
+
+    #[test]
+    fn wave30_explicit_invalidate_preserves_clean_host_writes() {
+        use aqueduct::Connection;
+        use aqueduct_gpu::{
+            backends::BackendId,
+            ids::ResourceId,
+            payloads::{ClientKind, HandshakeResponse},
+            GpuVendor,
+        };
+        use aqueduct_gpu_client::GpuClient;
+        use aqueduct_gpu_host::{Backend, Session};
+        use ash::vk::{self, Handle};
+        use std::collections::HashMap;
+        use std::os::unix::net::UnixStream;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        struct MockCleanBackend {
+            bufs: Mutex<HashMap<u32, Vec<u8>>>,
+        }
+        impl Backend for MockCleanBackend {
+            fn identity(&self) -> BackendId { BackendId::new(GpuVendor::Amd, 0x4609) }
+            fn caps(&self) -> u64 {
+                HandshakeResponse::CAPS_COMPUTE | HandshakeResponse::CAPS_FULL_GRAPHICS
+            }
+            fn max_frame_bytes(&self) -> u32 { 4 * 1024 * 1024 }
+            fn max_fences_inflight(&self) -> u32 { 32 }
+            fn allocate_memory(&self, _: u64, _: u8) -> [u8; 32] { [0x5B; 32] }
+            fn buffer_created(&self, id: ResourceId, size_bytes: u64) {
+                self.bufs.lock().unwrap().insert(id.raw(), vec![0u8; size_bytes as usize]);
+            }
+            fn buffer_write_bytes(&self, id: ResourceId, offset: u64, data: &[u8]) -> Result<(), String> {
+                let mut m = self.bufs.lock().unwrap();
+                let b = m.get_mut(&id.raw()).ok_or("unknown buffer")?;
+                b[offset as usize..offset as usize + data.len()].copy_from_slice(data);
+                Ok(())
+            }
+            fn buffer_read_bytes(&self, id: ResourceId, offset: u64, size_bytes: u64) -> Result<Vec<u8>, String> {
+                let m = self.bufs.lock().unwrap();
+                let b = m.get(&id.raw()).ok_or("unknown buffer")?;
+                Ok(b[offset as usize..offset as usize + size_bytes as usize].to_vec())
+            }
+            fn buffer_destroyed(&self, id: ResourceId) {
+                self.bufs.lock().unwrap().remove(&id.raw());
+            }
+            fn submit_frame(&self, _: ResourceId, _: u64, _: &[u8]) -> bool { true }
+        }
+
+        let (a, b) = UnixStream::pair().unwrap();
+        let backend = Arc::new(MockCleanBackend { bufs: Mutex::new(HashMap::new()) });
+        let server = thread::spawn(move || {
+            let conn = Connection::wrap(b).unwrap();
+            Session::new(conn, backend).run()
+        });
+
+        let mut client = GpuClient::new(Connection::wrap(a).unwrap());
+        let caps = client.handshake(ClientKind::VulkanIcd).unwrap().caps;
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: Some(Mutex::new(client)),
+            checked_compute: (caps & HandshakeResponse::CAPS_CHECKED_COMPUTE) != 0,
+            checked_graphics: (caps & HandshakeResponse::CAPS_CHECKED_GRAPHICS) != 0,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: (caps & HandshakeResponse::CAPS_FULL_GRAPHICS) != 0,
+            buffer_device_address: false,
+            ray_query: false,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
+            shader_i8_i16_dot: false,
+            extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
+            timeline: std::sync::atomic::AtomicU64::new(0),
+            devices: Vec::new(),
+        };
+        let mut pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let qp = 1.0f32;
+        let qci = vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(0)
+            .queue_priorities(std::slice::from_ref(&qp));
+        let dci = vk::DeviceCreateInfo::default().queue_create_infos(std::slice::from_ref(&qci));
+        let mut dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkCreateDevice(&mut pd as *mut _ as VkPhysicalDevice, (&dci as *const vk::DeviceCreateInfo).cast(), std::ptr::null(), &mut dev) },
+            VK_SUCCESS
+        );
+
+        let mut mem: u64 = 0;
+        let mai = vk::MemoryAllocateInfo::default().allocation_size(256).memory_type_index(0);
+        assert_eq!(
+            unsafe { vkAllocateMemory(dev, (&mai as *const vk::MemoryAllocateInfo).cast(), std::ptr::null(), &mut mem) },
+            VK_SUCCESS
+        );
+        let mut mapped_ptr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(unsafe { vkMapMemory(dev, mem, 0, 256, 0, &mut mapped_ptr) }, VK_SUCCESS);
+
+        let bci = vk::BufferCreateInfo::default()
+            .size(256)
+            .usage(vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS);
+        let mut buf: u64 = 0;
+        assert_eq!(
+            unsafe { vkCreateBuffer(dev, (&bci as *const vk::BufferCreateInfo).cast(), std::ptr::null(), &mut buf) },
+            VK_SUCCESS
+        );
+        assert_eq!(unsafe { vkBindBufferMemory(dev, buf, mem, 0) }, VK_SUCCESS);
+
+        // Host writes indirect parameters directly to mapped HOST_COHERENT memory,
+        // then calls vkInvalidateMappedMemoryRanges before submitting (CTS Indirect pattern).
+        // Because the buffer has no pending device writes (`!device_dirty`), the host
+        // bytes must not be overwritten by zero-initialized daemon storage.
+        let pattern = [12u32, 34u32, 56u32, 78u32];
+        // SAFETY: `mapped_ptr` points to 256 writable bytes returned by `vkMapMemory`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(pattern.as_ptr(), mapped_ptr.cast::<u32>(), pattern.len());
+        }
+        let range = vk::MappedMemoryRange::default()
+            .memory(vk::DeviceMemory::from_raw(mem))
+            .offset(0)
+            .size(vk::WHOLE_SIZE);
+        assert_eq!(
+            unsafe { vkInvalidateMappedMemoryRanges(dev, 1, (&range as *const vk::MappedMemoryRange).cast()) },
+            VK_SUCCESS
+        );
+        // SAFETY: `mapped_ptr` remains validly mapped for at least 4 `u32` words.
+        let got = unsafe { std::slice::from_raw_parts(mapped_ptr as *const u32, 4) };
+        assert_eq!(got, &pattern);
+
+        unsafe {
+            vkDestroyBuffer(dev, buf, std::ptr::null());
+            vkUnmapMemory(dev, mem);
+            vkFreeMemory(dev, mem, std::ptr::null());
+            vkDestroyDevice(dev, std::ptr::null());
+        }
+        drop(inst.client.take());
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn wave30_destroy_buffer_before_as_releases_daemon_buffer() {
+        use aqueduct::Connection;
+        use aqueduct_gpu::{
+            backends::BackendId,
+            ids::ResourceId,
+            payloads::{ClientKind, HandshakeResponse},
+            GpuVendor,
+        };
+        use aqueduct_gpu_client::GpuClient;
+        use aqueduct_gpu_host::{Backend, Session};
+        use ash::vk::{self, Handle};
+        use std::os::unix::net::UnixStream;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        struct MockAsBufferOrderBackend {
+            events: Mutex<Vec<(&'static str, u32)>>,
+        }
+        impl Backend for MockAsBufferOrderBackend {
+            fn identity(&self) -> BackendId { BackendId::new(GpuVendor::Amd, 0x4609) }
+            fn caps(&self) -> u64 {
+                HandshakeResponse::CAPS_COMPUTE
+                    | HandshakeResponse::CAPS_FULL_GRAPHICS
+                    | HandshakeResponse::CAPS_RAY_QUERY
+                    | HandshakeResponse::CAPS_RAY_TRACING_PIPELINE
+                    | HandshakeResponse::CAPS_BUFFER_DEVICE_ADDRESS
+            }
+            fn max_frame_bytes(&self) -> u32 { 4 * 1024 * 1024 }
+            fn max_fences_inflight(&self) -> u32 { 8 }
+            fn allocate_memory(&self, _: u64, _: u8) -> [u8; 32] { [0x5A; 32] }
+            fn buffer_created(&self, id: ResourceId, _: u64) {
+                self.events.lock().unwrap().push(("buf_create", id.raw()));
+            }
+            fn buffer_destroyed(&self, id: ResourceId) {
+                self.events.lock().unwrap().push(("buf_destroy", id.raw()));
+            }
+            fn as_create(&self, _: &aqueduct_gpu::payloads::AsCreatePayload) -> Result<u64, String> {
+                Ok(0x1000_0000)
+            }
+            fn as_destroyed(&self, id: ResourceId) {
+                self.events.lock().unwrap().push(("as_destroy", id.raw()));
+            }
+            fn submit_frame(&self, _: ResourceId, _: u64, _: &[u8]) -> bool { true }
+        }
+
+        let (a, b) = UnixStream::pair().unwrap();
+        let backend = Arc::new(MockAsBufferOrderBackend {
+            events: Mutex::new(Vec::new()),
+        });
+        let backend_view = Arc::clone(&backend);
+        let server = thread::spawn(move || {
+            let conn = Connection::wrap(b).unwrap();
+            Session::new(conn, backend).run()
+        });
+
+        let mut client = GpuClient::new(Connection::wrap(a).unwrap());
+        let caps = client.handshake(ClientKind::VulkanIcd).unwrap().caps;
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: Some(Mutex::new(client)),
+            checked_compute: (caps & HandshakeResponse::CAPS_CHECKED_COMPUTE) != 0,
+            checked_graphics: (caps & HandshakeResponse::CAPS_CHECKED_GRAPHICS) != 0,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: (caps & HandshakeResponse::CAPS_FULL_GRAPHICS) != 0,
+            buffer_device_address: (caps & HandshakeResponse::CAPS_BUFFER_DEVICE_ADDRESS) != 0,
+            ray_query: (caps & HandshakeResponse::CAPS_RAY_QUERY) != 0,
+            ray_tracing_pipeline: (caps & HandshakeResponse::CAPS_RAY_TRACING_PIPELINE) != 0,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
+            shader_i8_i16_dot: false,
+            extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
+            timeline: std::sync::atomic::AtomicU64::new(0),
+            devices: Vec::new(),
+        };
+        let mut pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let qp = 1.0f32;
+        let qci = vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(0)
+            .queue_priorities(std::slice::from_ref(&qp));
+        let dci = vk::DeviceCreateInfo::default().queue_create_infos(std::slice::from_ref(&qci));
+        let mut dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkCreateDevice(&mut pd as *mut _ as VkPhysicalDevice, (&dci as *const vk::DeviceCreateInfo).cast(), std::ptr::null(), &mut dev) },
+            VK_SUCCESS
+        );
+
+        let mut mem: u64 = 0;
+        let mai = vk::MemoryAllocateInfo::default().allocation_size(8192).memory_type_index(0);
+        assert_eq!(
+            unsafe { vkAllocateMemory(dev, (&mai as *const vk::MemoryAllocateInfo).cast(), std::ptr::null(), &mut mem) },
+            VK_SUCCESS
+        );
+        let bci = vk::BufferCreateInfo::default()
+            .size(8192)
+            .usage(vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS);
+        let mut buf: u64 = 0;
+        assert_eq!(
+            unsafe { vkCreateBuffer(dev, (&bci as *const vk::BufferCreateInfo).cast(), std::ptr::null(), &mut buf) },
+            VK_SUCCESS
+        );
+        assert_eq!(unsafe { vkBindBufferMemory(dev, buf, mem, 0) }, VK_SUCCESS);
+
+        let asci = vk::AccelerationStructureCreateInfoKHR::default()
+            .buffer(vk::Buffer::from_raw(buf))
+            .offset(0)
+            .size(4096)
+            .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL);
+        let mut accel: u64 = 0;
+        assert_eq!(
+            unsafe { vkCreateAccelerationStructureKHR(dev, (&asci as *const vk::AccelerationStructureCreateInfoKHR).cast(), std::ptr::null(), &mut accel) },
+            VK_SUCCESS
+        );
+
+        // Destroy the backing VkBuffer BEFORE vkDestroyAccelerationStructureKHR (CTS pool order).
+        // ICD must tear down the daemon AS first so Session releases the daemon buffer cleanly.
+        unsafe {
+            vkDestroyBuffer(dev, buf, std::ptr::null());
+            vkDestroyAccelerationStructureKHR(dev, accel, std::ptr::null());
+            vkFreeMemory(dev, mem, std::ptr::null());
+            vkDestroyDevice(dev, std::ptr::null());
+        }
+        drop(inst.client.take());
+        server.join().unwrap().unwrap();
+        let ev = backend_view.events.lock().unwrap();
+        let as_pos = ev.iter().position(|(k, _)| *k == "as_destroy").expect("as_destroy sent");
+        let buf_pos = ev.iter().position(|(k, _)| *k == "buf_destroy").expect("buf_destroy sent");
+        assert!(as_pos < buf_pos, "expected as_destroy before buf_destroy: {ev:?}");
     }
 }

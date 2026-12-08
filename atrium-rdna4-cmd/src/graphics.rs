@@ -1394,6 +1394,8 @@ pub struct GraphicsPipelineState {
     pub ps_input_ena: u32,
     /// True if PS exports depth (`gl_FragDepth` -> `SPI_SHADER_Z_FORMAT` / `Z_EXPORT_ENABLE`).
     pub ps_writes_depth: bool,
+    /// True if PS declares `OpExecutionMode EarlyFragmentTests` (`DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER`).
+    pub ps_early_fragment_tests: bool,
     /// True if PS uses `discard` / `OpKill` / `OpDemoteToHelperInvocation`.
     pub ps_uses_kill: bool,
     /// True if PS reads `BuiltIn::PrimitiveId` via GFX12 per-primitive attribute export
@@ -1467,6 +1469,7 @@ impl Default for GraphicsPipelineState {
             varyings: Vec::new(),
             ps_input_ena: 1 << 1, // PERSP_CENTER
             ps_writes_depth: false,
+            ps_early_fragment_tests: false,
             ps_uses_kill: false,
             ps_primitive_id: false,
             vs_base_vertex_sgpr_offset: None,
@@ -1600,6 +1603,7 @@ pub struct RenderPassBuilder {
     binning_enabled: bool,
     preamble_emitted: bool,
     draw_state_dedup: bool,
+    multi_draw_indirect: bool,
     last_index_type: Option<IndexType>,
     last_instance_count: Option<u32>,
     last_first_vertex: Option<u32>,
@@ -1639,6 +1643,7 @@ impl RenderPassBuilder {
             binning_enabled: true,
             preamble_emitted: false,
             draw_state_dedup: false,
+            multi_draw_indirect: false,
             last_index_type: None,
             last_instance_count: None,
             last_first_vertex: None,
@@ -1652,6 +1657,14 @@ impl RenderPassBuilder {
     /// `NUM_INSTANCES`, and unchanged `first_instance`/`draw_id` user SGPRs).
     pub fn set_draw_state_dedup(&mut self, enabled: bool) -> &mut Self {
         self.draw_state_dedup = enabled;
+        self
+    }
+
+    /// Enable or disable hardware single-packet multi-draw indirect
+    /// (`DRAW_INDIRECT_MULTI` / `DRAW_INDEX_INDIRECT_MULTI` with `COUNT_INDIRECT_ENABLE = 0`)
+    /// when `draw_count > 1`.
+    pub fn set_multi_draw_indirect(&mut self, enabled: bool) -> &mut Self {
+        self.multi_draw_indirect = enabled;
         self
     }
 
@@ -2498,7 +2511,8 @@ impl RenderPassBuilder {
             (u32::from(s.ps_writes_depth))
                 | (1 << 4) // EARLY_Z_THEN_LATE_Z
                 | (u32::from(s.ps_uses_kill) << 6)
-                | (u32::from(exec_on_noop) << 10),
+                | (u32::from(exec_on_noop) << 10)
+                | (u32::from(s.ps_early_fragment_tests) << 12), // DEPTH_BEFORE_SHADER
         );
         if (s.vs_scratch || s.ps_scratch) && s.scratch.is_none() {
             return Err("graphics shader requires scratch ring");
@@ -2927,6 +2941,19 @@ impl RenderPassBuilder {
         if !valid_va(indirect_va, 4, span) {
             return Err("invalid indirect draw buffer VA or range");
         }
+        if self.multi_draw_indirect && draw_count > 1 {
+            self.emit_indirect_multi(
+                op::DRAW_INDIRECT_MULTI,
+                indirect_va,
+                0,
+                draw_count,
+                stride,
+                2, // DI_SRC_SEL_AUTO_INDEX
+                false,
+            );
+            self.mark_db_draw();
+            return Ok(self);
+        }
         let base_sgpr_sh = self.vs_base_vertex_sgpr_offset.map(Self::sh_reg_dword_offset);
         let base_vtx_reg = base_sgpr_sh.unwrap_or(0);
         let base_inst_reg = base_sgpr_sh.map_or(0, |r| r + 1);
@@ -3000,6 +3027,27 @@ impl RenderPassBuilder {
             .ok_or("draw_indexed_indirect span overflow")?;
         if !valid_va(indirect_va, 4, span) {
             return Err("invalid indirect indexed draw buffer VA or range");
+        }
+        if self.multi_draw_indirect && draw_count > 1 {
+            self.reset_draw_state_cache();
+            self.g.packet(
+                op::SET_UCONFIG_REG_INDEX,
+                &[((VGT_INDEX_TYPE - UC_BASE) / 4) | (2 << 28), index_type as u32],
+            );
+            self.g
+                .packet(op::INDEX_BASE, &[index_va as u32, (index_va >> 32) as u32]);
+            self.g.packet(op::INDEX_BUFFER_SIZE, &[max_index_count]);
+            self.emit_indirect_multi(
+                op::DRAW_INDEX_INDIRECT_MULTI,
+                indirect_va,
+                0,
+                draw_count,
+                stride,
+                0, // DI_SRC_SEL_DMA
+                false,
+            );
+            self.mark_db_draw();
+            return Ok(self);
         }
 
         let base_sgpr_sh = self.vs_base_vertex_sgpr_offset.map(Self::sh_reg_dword_offset);
@@ -3084,6 +3132,7 @@ impl RenderPassBuilder {
         max_draw_count: u32,
         stride: u32,
         di_src_sel: u32,
+        count_indirect_enable: bool,
     ) {
         let base_vtx_reg = self
             .vs_base_vertex_sgpr_offset
@@ -3095,8 +3144,13 @@ impl RenderPassBuilder {
             .vs_draw_index_sgpr_offset
             .map_or(0, Self::sh_reg_dword_offset);
         let draw_index_enable = u32::from(self.vs_draw_index_sgpr_offset.is_some()) << 31;
-        let count_indirect_enable = 1u32 << 30;
-        let word5 = draw_id_reg | count_indirect_enable | draw_index_enable;
+        let count_indirect_bit = u32::from(count_indirect_enable) << 30;
+        let word5 = draw_id_reg | count_indirect_bit | draw_index_enable;
+        let (cnt_lo, cnt_hi) = if count_indirect_enable {
+            (count_va as u32, (count_va >> 32) as u32)
+        } else {
+            (0, 0)
+        };
 
         self.reset_draw_state_cache();
         self.g.packet(
@@ -3111,8 +3165,8 @@ impl RenderPassBuilder {
                 base_inst_reg,
                 word5,
                 max_draw_count,
-                count_va as u32,
-                (count_va >> 32) as u32,
+                cnt_lo,
+                cnt_hi,
                 stride,
                 di_src_sel,
             ],
@@ -3143,6 +3197,7 @@ impl RenderPassBuilder {
             max_draw_count,
             stride,
             2, // DI_SRC_SEL_AUTO_INDEX
+            true,
         );
         self.mark_db_draw();
         Ok(self)
@@ -3193,6 +3248,7 @@ impl RenderPassBuilder {
             max_draw_count,
             stride,
             0, // DI_SRC_SEL_DMA
+            true,
         );
         self.mark_db_draw();
         Ok(self)
@@ -5998,5 +6054,109 @@ mod tests {
         let between_stencil = &pkts2[s_draw0..s_draw1];
         assert!(between_stencil.contains(&(op::EVENT_WRITE, &[16 | (4 << 8)][..])));
         assert!(between_stencil.contains(&(op::EVENT_WRITE, &[42][..])));
+    }
+
+    #[test]
+    fn multi_draw_indirect_emits_single_pm4_packet_with_count_indirect_disabled() {
+        let mut rp = RenderPassBuilder::new();
+        let mut pipe = base_pipeline();
+        pipe.vs_base_vertex_sgpr_offset = Some(4);
+        pipe.vs_draw_index_sgpr_offset = Some(6);
+
+        rp.set_multi_draw_indirect(true)
+            .begin_render_pass(&base_render_pass(128, 128))
+            .unwrap()
+            .set_pipeline(&pipe)
+            .unwrap()
+            .draw_indirect(0x5000_0000, 64, 16)
+            .unwrap()
+            .draw_indexed_indirect(0x4000_0000, IndexType::U32, 256, 0x6000_0000, 64, 20)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        let mdi: Vec<&[u32]> = pkts
+            .iter()
+            .filter_map(|(opc, body)| (*opc == op::DRAW_INDIRECT_MULTI).then_some(*body))
+            .collect();
+        let mdii: Vec<&[u32]> = pkts
+            .iter()
+            .filter_map(|(opc, body)| (*opc == op::DRAW_INDEX_INDIRECT_MULTI).then_some(*body))
+            .collect();
+        assert_eq!(mdi.len(), 1);
+        assert_eq!(mdii.len(), 1);
+        assert!(!pkts.iter().any(|(opc, _)| *opc == op::DRAW_INDIRECT));
+        assert!(!pkts.iter().any(|(opc, _)| *opc == op::DRAW_INDEX_INDIRECT));
+
+        let gs0_sh = (SPI_SHADER_USER_DATA_GS_0 - SH_BASE) / 4;
+        let expected_word5 = (gs0_sh + 6) | (1u32 << 31); // draw_index_enable=1, count_indirect_enable=0
+        assert_eq!(mdi[0][3], expected_word5);
+        assert_eq!(mdi[0][4], 64);
+        assert_eq!(mdi[0][5], 0);
+        assert_eq!(mdi[0][6], 0);
+        assert_eq!(mdi[0][7], 16);
+        assert_eq!(mdi[0][8], 2);
+
+        assert_eq!(mdii[0][3], expected_word5);
+        assert_eq!(mdii[0][4], 64);
+        assert_eq!(mdii[0][5], 0);
+        assert_eq!(mdii[0][6], 0);
+        assert_eq!(mdii[0][7], 20);
+        assert_eq!(mdii[0][8], 0);
+    }
+
+    #[test]
+    fn early_fragment_tests_sets_db_shader_control_depth_before_shader() {
+        let mut rp_off = RenderPassBuilder::new();
+        let mut pipe_off = base_pipeline();
+        pipe_off.ps_uses_kill = true;
+        pipe_off.ps_early_fragment_tests = false;
+        rp_off
+            .begin_render_pass(&base_render_pass(64, 64))
+            .unwrap()
+            .set_pipeline(&pipe_off)
+            .unwrap()
+            .draw(3, 1, 0, 0)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw_off = rp_off.into_dwords().unwrap();
+        let pkts_off = packets(&dw_off);
+        let db_off = pkts_off
+            .iter()
+            .filter_map(|(opc, body)| {
+                (*opc == op::SET_CONTEXT_REG && body.len() == 2 && body[0] == (DB_SHADER_CONTROL - CTX_BASE) / 4)
+                    .then(|| body[1])
+            })
+            .last()
+            .expect("DB_SHADER_CONTROL written");
+        assert_eq!(db_off & (1 << 12), 0);
+
+        let mut rp_on = RenderPassBuilder::new();
+        let mut pipe_on = base_pipeline();
+        pipe_on.ps_uses_kill = true;
+        pipe_on.ps_early_fragment_tests = true;
+        rp_on
+            .begin_render_pass(&base_render_pass(64, 64))
+            .unwrap()
+            .set_pipeline(&pipe_on)
+            .unwrap()
+            .draw(3, 1, 0, 0)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw_on = rp_on.into_dwords().unwrap();
+        let pkts_on = packets(&dw_on);
+        let db_on = pkts_on
+            .iter()
+            .filter_map(|(opc, body)| {
+                (*opc == op::SET_CONTEXT_REG && body.len() == 2 && body[0] == (DB_SHADER_CONTROL - CTX_BASE) / 4)
+                    .then(|| body[1])
+            })
+            .last()
+            .expect("DB_SHADER_CONTROL written");
+        assert_ne!(db_on & (1 << 12), 0);
     }
 }

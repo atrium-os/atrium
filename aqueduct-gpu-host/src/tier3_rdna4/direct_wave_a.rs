@@ -124,9 +124,9 @@ pub(crate) fn rt_wave27_multibounce_opt_enabled() -> bool {
         .unwrap_or(true)
 }
 
-pub(crate) const VRAM_SLAB_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const VRAM_SLAB_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const VRAM_SLAB_MAX_ALLOC: u64 = 256 * 1024;
-pub(crate) const STAGING_SLAB_BYTES: u64 = 1024 * 1024;
+pub(crate) const STAGING_SLAB_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const STAGING_SLAB_MAX_ALLOC: u64 = 64 * 1024;
 pub(crate) const LARGE_VRAM_SLAB_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const LARGE_VRAM_SLAB_MAX_ALLOC: u64 = 4 * 1024 * 1024;
@@ -151,6 +151,65 @@ pub(crate) fn parse_opt_env_flag(val: Option<&str>) -> bool {
 /// shortened push-constant uploads, and pre-warmed 16 MiB slabs (`ATRIUM_RDNA4_WAVE29_OPT`, default `1`).
 pub(crate) fn wave29_opt_enabled() -> bool {
     parse_opt_env_flag(std::env::var("ATRIUM_RDNA4_WAVE29_OPT").ok().as_deref())
+}
+
+/// Env toggle for Wave 30 hardware single-packet multi-draw indirect
+/// (`DRAW_INDIRECT_MULTI` / `DRAW_INDEX_INDIRECT_MULTI`, `ATRIUM_RDNA4_WAVE30_MDI_OPT`, default `1`).
+pub(crate) fn wave30_mdi_opt_enabled() -> bool {
+    parse_opt_env_flag(std::env::var("ATRIUM_RDNA4_WAVE30_MDI_OPT").ok().as_deref())
+}
+
+/// Decode `VkTraceRaysIndirectCommandKHR` (`width, height, depth`) from 12 little-endian bytes.
+pub(crate) fn decode_trace_rays_indirect_dims(bytes: &[u8]) -> Result<(u32, u32, u32), String> {
+    if bytes.len() < 12 {
+        return Err(format!("TraceRaysIndirect command length {} < 12", bytes.len()));
+    }
+    let width = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let height = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let depth = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    Ok((width, height, depth))
+}
+
+/// Decode `VkTraceRaysIndirectCommand2KHR` (104 bytes) into [`aqueduct_gpu::TraceRaysCmd`].
+pub(crate) fn decode_trace_rays_indirect2_cmd(
+    bytes: &[u8],
+) -> Result<aqueduct_gpu::TraceRaysCmd, String> {
+    if bytes.len() < 104 {
+        return Err(format!("TraceRaysIndirect2 command length {} < 104", bytes.len()));
+    }
+    let u64_at = |off: usize| -> u64 {
+        u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap())
+    };
+    let u32_at = |off: usize| -> u32 {
+        u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+    };
+    let raygen_addr = u64_at(0);
+    let raygen_size = u64_at(8);
+    Ok(aqueduct_gpu::TraceRaysCmd {
+        raygen: aqueduct_gpu::StridedDeviceAddressRegion {
+            device_address: raygen_addr,
+            stride: raygen_size,
+            size: raygen_size,
+        },
+        miss: aqueduct_gpu::StridedDeviceAddressRegion {
+            device_address: u64_at(16),
+            size: u64_at(24),
+            stride: u64_at(32),
+        },
+        hit: aqueduct_gpu::StridedDeviceAddressRegion {
+            device_address: u64_at(40),
+            size: u64_at(48),
+            stride: u64_at(56),
+        },
+        callable: aqueduct_gpu::StridedDeviceAddressRegion {
+            device_address: u64_at(64),
+            size: u64_at(72),
+            stride: u64_at(80),
+        },
+        width: u32_at(88),
+        height: u32_at(92),
+        depth: u32_at(96),
+    })
 }
 
 /// Number of push-constant bytes to copy into a per-draw push slot.
@@ -2258,6 +2317,37 @@ pub(crate) fn gir_uses_kill_in_func(f: &Function) -> bool {
     gir_uses_kill(f)
 }
 
+/// Return true if a SPIR-V module declares `OpExecutionMode ... EarlyFragmentTests`.
+pub(crate) fn spirv_has_early_fragment_tests(spv: &[u8]) -> bool {
+    if spv.len() < 20 || spv.len() % 4 != 0 {
+        return false;
+    }
+    let words: Vec<u32> = spv
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if words[0] != 0x0723_0203 {
+        return false;
+    }
+    let mut idx = 5usize;
+    while idx < words.len() {
+        let w0 = words[idx];
+        let wc = (w0 >> 16) as usize;
+        let op = (w0 & 0xffff) as u16;
+        if wc == 0 || idx + wc > words.len() {
+            break;
+        }
+        if op == rspirv::spirv::Op::ExecutionMode as u16
+            && wc >= 3
+            && words[idx + 2] == rspirv::spirv::ExecutionMode::EarlyFragmentTests as u32
+        {
+            return true;
+        }
+        idx += wc;
+    }
+    false
+}
+
 pub(crate) fn build_graphics_pipeline_state_with_kill(
     vs_va: u64,
     ps_va: u64,
@@ -2315,6 +2405,7 @@ pub(crate) fn build_graphics_pipeline_state_with_kill(
                 Tier2PolygonMode::Line => PolygonMode::Line,
                 Tier2PolygonMode::Point => PolygonMode::Point,
             },
+            depth_clamp_enable: r.depth_clamp_enable,
             rasterizer_discard_enable: r.rasterizer_discard,
             ..RasterizerState::default()
         },
@@ -2404,6 +2495,7 @@ pub(crate) fn build_graphics_pipeline_state_with_kill(
         varyings,
         ps_input_ena: fs_bin.ps_input_ena,
         ps_writes_depth,
+        ps_early_fragment_tests: false,
         ps_uses_kill,
         ps_primitive_id: fs_bin.ps_primitive_id,
         vs_base_vertex_sgpr_offset: Some(vs_bin.abi.attr_ring_sgprs()),
@@ -3294,7 +3386,9 @@ pub(crate) fn resolve_query_results(
     let slot_bytes = match query_type {
         QueryType::Timestamp
         | QueryType::AccelerationStructureCompactedSize
-        | QueryType::AccelerationStructureSerializationSize => 8usize,
+        | QueryType::AccelerationStructureSerializationSize
+        | QueryType::AccelerationStructureSize
+        | QueryType::AccelerationStructureSerializationBottomLevelPointers => 8usize,
         QueryType::Occlusion => OCCLUSION_SLOT_BYTES as usize,
     };
     let mut all_ready = true;
@@ -3317,7 +3411,9 @@ pub(crate) fn resolve_query_results(
         match query_type {
             QueryType::Timestamp
             | QueryType::AccelerationStructureCompactedSize
-            | QueryType::AccelerationStructureSerializationSize => {
+            | QueryType::AccelerationStructureSerializationSize
+            | QueryType::AccelerationStructureSize
+            | QueryType::AccelerationStructureSerializationBottomLevelPointers => {
                 let ts = u64::from_le_bytes(
                     slice[..8].try_into().map_err(|_| "timestamp slice error")?,
                 );
@@ -3764,7 +3860,7 @@ pub(crate) fn estimate_as_build_sizes(
     } else {
         (total_prims.div_ceil(2) + req.geometries.len() as u64).max(1)
     };
-    let box_nodes = (leaf_nodes / 2).max(1) + 4;
+    let box_nodes = leaf_nodes.max(1) + 4;
     let as_size = (256u64 + (leaf_nodes + box_nodes) * (NODE_ALIGN_BYTES as u64))
         .next_multiple_of(256)
         .max(4096);
@@ -4299,15 +4395,52 @@ pub(crate) fn retarget_bvh_header_va(
     Ok(hdr)
 }
 
+/// Byte header length of a serialized Vulkan acceleration structure (`SerialStorage::AccelerationStructureHeader`).
+pub(crate) const AS_SERIALIZED_HEADER_BYTES: usize = 56;
+/// Driver UUID written into serialized acceleration structures (matching `atrium-vk-icd` `driver_uuid` seed).
+const AS_SERIALIZED_DRIVER_UUID: [u8; 16] = [
+    0x61, 0x74, 0x72, 0x69, 0x75, 0x6d, 0x2d, 0x76,
+    0x6b, 0x2d, 0x64, 0x72, 0x76, 0x30, 0x31, 0x33,
+];
+/// Compatibility UUID written into serialized acceleration structures (`vkGetDeviceAccelerationStructureCompatibilityKHR`).
+const AS_SERIALIZED_COMPAT_UUID: [u8; 16] = *b"ATRIUM-BVH8-V001";
+
+/// Serialized byte size for an AS with `bvh_size` device bytes and `blas_count` BLAS pointers.
+pub(crate) fn serialized_as_byte_size(bvh_size: u64, blas_count: usize) -> u64 {
+    let raw = (AS_SERIALIZED_HEADER_BYTES as u64)
+        .saturating_add((blas_count as u64).saturating_mul(8))
+        .saturating_add(bvh_size);
+    raw.next_multiple_of(256).max(256)
+}
+
+/// Serialize a BVH8 acceleration structure buffer plus its referenced TLAS BLAS VAs into Vulkan §37.7.1 wire format.
+pub(crate) fn serialize_as_bytes(bvh_bytes: &[u8], blas_vas: &[u64]) -> Vec<u8> {
+    let total = usize::try_from(serialized_as_byte_size(bvh_bytes.len() as u64, blas_vas.len()))
+        .unwrap_or(AS_SERIALIZED_HEADER_BYTES + blas_vas.len() * 8 + bvh_bytes.len());
+    let mut out = vec![0u8; total];
+    out[0..16].copy_from_slice(&AS_SERIALIZED_DRIVER_UUID);
+    out[16..32].copy_from_slice(&AS_SERIALIZED_COMPAT_UUID);
+    out[32..40].copy_from_slice(&(total as u64).to_le_bytes());
+    out[40..48].copy_from_slice(&(bvh_bytes.len() as u64).to_le_bytes());
+    out[48..56].copy_from_slice(&(blas_vas.len() as u64).to_le_bytes());
+    let mut cursor = AS_SERIALIZED_HEADER_BYTES;
+    for &va in blas_vas {
+        out[cursor..cursor + 8].copy_from_slice(&va.to_le_bytes());
+        cursor += 8;
+    }
+    out[cursor..cursor + bvh_bytes.len()].copy_from_slice(bvh_bytes);
+    out
+}
+
 /// Refit an existing GFX12 BVH8 BLAS or TLAS (`VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR`),
-/// supporting both in-place (`src == dst`) and out-of-place (`src != dst`) updates.
-pub(crate) fn refit_as_from_entry(
+/// returning the updated header and referenced TLAS BLAS VAs (empty for BLAS).
+pub(crate) fn refit_as_from_entry_with_pointers(
     entry: &BuildAsEntry,
     expected_kind: AccelerationStructureKind,
     bvh_bytes: &mut [u8],
     mut read_va: impl FnMut(u64, u64) -> Result<Vec<u8>, String>,
     lookup_blas: impl Fn(u64) -> Option<BlasLookupInfo>,
-) -> Result<AccelStructHeader, String> {
+) -> Result<(AccelStructHeader, Vec<u64>), String> {
     if entry.mode != 1 {
         return Err(format!("refit_as_from_entry requires mode == 1, got {}", entry.mode));
     }
@@ -4315,10 +4448,12 @@ pub(crate) fn refit_as_from_entry(
         return Err("AS Update (refit) requires non-zero src_as_id".into());
     }
     let is_tlas = validate_as_entry_kind(entry, expected_kind)?;
-    if is_tlas {
+    let blas_vas = if is_tlas {
         let (instances, blas_headers) = extract_tlas_instances(entry, &mut read_va, &lookup_blas)?;
+        let vas: Vec<u64> = blas_headers.iter().map(|h| h.self_va).collect();
         refit_tlas(bvh_bytes, &instances, &blas_headers)
             .map_err(|e| format!("refit_tlas failed: {e}"))?;
+        vas
     } else {
         let geoms = extract_blas_geometries(entry, &mut read_va)?;
         let stripped: Vec<(u32, Vec<[[f32; 3]; 3]>)> = geoms
@@ -4334,19 +4469,35 @@ pub(crate) fn refit_as_from_entry(
             .collect();
         refit_blas_geometries(bvh_bytes, &inputs)
             .map_err(|e| format!("refit_blas_geometries failed: {e}"))?;
-    }
-    AccelStructHeader::from_bytes(bvh_bytes).map_err(|e| format!("refit header parse failed: {e}"))
+        Vec::new()
+    };
+    let hdr =
+        AccelStructHeader::from_bytes(bvh_bytes).map_err(|e| format!("refit header parse failed: {e}"))?;
+    Ok((hdr, blas_vas))
 }
 
-/// Build a GFX12 BVH8 BLAS or TLAS from [`BuildAsEntry`] using a guest-VA reader.
-pub(crate) fn build_as_from_entry(
+/// Refit an existing GFX12 BVH8 BLAS or TLAS (`VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR`),
+/// supporting both in-place (`src == dst`) and out-of-place (`src != dst`) updates.
+pub(crate) fn refit_as_from_entry(
+    entry: &BuildAsEntry,
+    expected_kind: AccelerationStructureKind,
+    bvh_bytes: &mut [u8],
+    read_va: impl FnMut(u64, u64) -> Result<Vec<u8>, String>,
+    lookup_blas: impl Fn(u64) -> Option<BlasLookupInfo>,
+) -> Result<AccelStructHeader, String> {
+    refit_as_from_entry_with_pointers(entry, expected_kind, bvh_bytes, read_va, lookup_blas)
+        .map(|(hdr, _)| hdr)
+}
+
+/// Build a GFX12 BVH8 BLAS or TLAS and return both the BVH and unique referenced TLAS BLAS VAs.
+pub(crate) fn build_as_from_entry_with_pointers(
     entry: &BuildAsEntry,
     expected_kind: AccelerationStructureKind,
     dst_va: u64,
     dst_size: u64,
     mut read_va: impl FnMut(u64, u64) -> Result<Vec<u8>, String>,
     lookup_blas: impl Fn(u64) -> Option<BlasLookupInfo>,
-) -> Result<BuiltBvh, String> {
+) -> Result<(BuiltBvh, Vec<u64>), String> {
     if dst_va == 0 || (dst_va & 0xff) != 0 || dst_size < ACCEL_HEADER_BYTES as u64 {
         return Err("destination AS address unaligned or too small".into());
     }
@@ -4362,16 +4513,18 @@ pub(crate) fn build_as_from_entry(
         compress_leaves: false,
         base_va: dst_va,
     };
-    let built = if is_tlas {
-        let (instances, _) = extract_tlas_instances(entry, &mut read_va, &lookup_blas)?;
-        build_tlas(&instances, opts).map_err(|e| format!("build_tlas failed: {e}"))?
+    let (built, blas_vas) = if is_tlas {
+        let (instances, blas_headers) = extract_tlas_instances(entry, &mut read_va, &lookup_blas)?;
+        let vas: Vec<u64> = blas_headers.iter().map(|h| h.self_va).collect();
+        let b = build_tlas(&instances, opts).map_err(|e| format!("build_tlas failed: {e}"))?;
+        (b, vas)
     } else {
         let has_tri = entry.geometries.iter().any(|g| g.geometry_type == 0);
         let has_aabb = entry.geometries.iter().any(|g| g.geometry_type == 1);
         if has_tri && has_aabb {
             return Err("mixed Triangle and AABB geometries in one BLAS are unsupported".into());
         }
-        if has_aabb {
+        let b = if has_aabb {
             let aabbs = extract_blas_aabbs(entry, &mut read_va)?;
             build_blas_aabbs(&aabbs, opts).map_err(|e| format!("build_blas_aabbs failed: {e}"))?
         } else {
@@ -4392,7 +4545,8 @@ pub(crate) fn build_as_from_entry(
                 }
             }
             build_blas(&tris, opts).map_err(|e| format!("build_blas failed: {e}"))?
-        }
+        };
+        (b, Vec::new())
     };
 
     if built.bytes.len() as u64 > dst_size {
@@ -4402,7 +4556,20 @@ pub(crate) fn build_as_from_entry(
             dst_size
         ));
     }
-    Ok(built)
+    Ok((built, blas_vas))
+}
+
+/// Build a GFX12 BVH8 BLAS or TLAS from [`BuildAsEntry`] using a guest-VA reader.
+pub(crate) fn build_as_from_entry(
+    entry: &BuildAsEntry,
+    expected_kind: AccelerationStructureKind,
+    dst_va: u64,
+    dst_size: u64,
+    read_va: impl FnMut(u64, u64) -> Result<Vec<u8>, String>,
+    lookup_blas: impl Fn(u64) -> Option<BlasLookupInfo>,
+) -> Result<BuiltBvh, String> {
+    build_as_from_entry_with_pointers(entry, expected_kind, dst_va, dst_size, read_va, lookup_blas)
+        .map(|(built, _)| built)
 }
 
 /// Group classification stored per RT pipeline for SBT handle packing.
@@ -5824,5 +5991,187 @@ mod tests {
             alloc_push_ring_offset(&mut legacy_cursor, &mut legacy_slot, 16, false, 256, 512),
             None
         );
+    }
+
+    #[test]
+    fn wave30_mdi_flag_as_size_query_and_indirect_trace_rays_decode() {
+        assert!(wave30_mdi_opt_enabled() || !parse_opt_env_flag(Some("0")));
+
+        // QueryType::AccelerationStructureSize reads back as an 8-byte slot.
+        let mut raw = vec![0u8; 16];
+        raw[8..16].copy_from_slice(&4096u64.to_le_bytes());
+        let (ready, vals, avail) = resolve_query_results(
+            QueryType::AccelerationStructureSize,
+            &raw,
+            &[true, true],
+            1,
+            1,
+        )
+        .unwrap();
+        assert!(ready);
+        assert_eq!(vals, vec![4096]);
+        assert_eq!(avail, vec![1]);
+
+        let mut d1 = [0u8; 12];
+        d1[0..4].copy_from_slice(&8u32.to_le_bytes());
+        d1[4..8].copy_from_slice(&4u32.to_le_bytes());
+        d1[8..12].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(decode_trace_rays_indirect_dims(&d1).unwrap(), (8, 4, 2));
+        assert!(decode_trace_rays_indirect_dims(&[0u8; 8]).is_err());
+
+        let mut d2 = [0u8; 104];
+        d2[0..8].copy_from_slice(&0x1000u64.to_le_bytes());
+        d2[8..16].copy_from_slice(&32u64.to_le_bytes());
+        d2[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+        d2[24..32].copy_from_slice(&64u64.to_le_bytes());
+        d2[32..40].copy_from_slice(&32u64.to_le_bytes());
+        d2[40..48].copy_from_slice(&0x3000u64.to_le_bytes());
+        d2[48..56].copy_from_slice(&128u64.to_le_bytes());
+        d2[56..64].copy_from_slice(&64u64.to_le_bytes());
+        d2[88..92].copy_from_slice(&16u32.to_le_bytes());
+        d2[92..96].copy_from_slice(&16u32.to_le_bytes());
+        d2[96..100].copy_from_slice(&1u32.to_le_bytes());
+        let cmd2 = decode_trace_rays_indirect2_cmd(&d2).unwrap();
+        assert_eq!(cmd2.raygen.device_address, 0x1000);
+        assert_eq!(cmd2.raygen.stride, 32);
+        assert_eq!(cmd2.raygen.size, 32);
+        assert_eq!(cmd2.miss.device_address, 0x2000);
+        assert_eq!(cmd2.hit.stride, 64);
+        assert_eq!((cmd2.width, cmd2.height, cmd2.depth), (16, 16, 1));
+        assert!(decode_trace_rays_indirect2_cmd(&[0u8; 100]).is_err());
+    }
+
+    #[test]
+    fn wave30_cts_fix_helpers_and_as_serialization() {
+        use aqueduct_gpu::payloads::{AsBuildGeometryDesc, AsBuildSizesPayload};
+        use aqueduct_gpu::Tier2RasterState;
+        use rspirv::binary::Assemble;
+
+        // 1. AS build size bound accommodates 256x256 tris (65536) and 64x64 AABBs (4096).
+        let tri_est = estimate_as_build_sizes(&AsBuildSizesPayload {
+            kind: AccelerationStructureKind::BottomLevel,
+            build_flags: 0,
+            build_type: 1,
+            geometries: vec![AsBuildGeometryDesc {
+                geometry_type: 0,
+                flags: 0,
+                max_primitive_count: 65_536,
+                vertex_format: 106,
+                max_vertex: 0,
+                index_type: u32::MAX,
+            }],
+        })
+        .unwrap();
+        assert!(tri_est.acceleration_structure_size >= 1_647_872);
+        let aabb_est = estimate_as_build_sizes(&AsBuildSizesPayload {
+            kind: AccelerationStructureKind::BottomLevel,
+            build_flags: 0,
+            build_type: 1,
+            geometries: vec![AsBuildGeometryDesc {
+                geometry_type: 1,
+                flags: 0,
+                max_primitive_count: 4096,
+                vertex_format: 0,
+                max_vertex: 0,
+                index_type: u32::MAX,
+            }],
+        })
+        .unwrap();
+        assert!(aabb_est.acceleration_structure_size >= 206_080);
+
+        // 2. Depth clamp propagates through Tier2PipelineStateBlob -> GraphicsPipelineState.
+        let dummy_fs = atrium_gir::Function {
+            name: "fs".into(),
+            stage: Stage::Fragment,
+            inputs: vec![],
+            outputs: vec![],
+            local_size: [1, 1, 1],
+            types: vec![],
+            privates: vec![],
+            buffers: vec![],
+            push_bytes: 0,
+            workgroup_bytes: 0,
+            descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
+            body: atrium_gir::Region::default(),
+        };
+        let dummy_bin = Binary {
+            code: Vec::new(),
+            vgprs: 8,
+            sgprs: 16,
+            abi: Abi::for_function(&dummy_fs),
+            local_size: [1, 1, 1],
+            lds_bytes: 0,
+            scratch_dwords: 0,
+            uses_barrier: false,
+            wave64_safe: true,
+            ps_input_ena: 0,
+            exports: Vec::new(),
+            ps_inputs: Vec::new(),
+            vs_params: Vec::new(),
+            ps_primitive_id: false,
+            gs_prim_export: false,
+        };
+        let mut dc_blob = Tier2PipelineStateBlob::default();
+        dc_blob.raster = Some(Tier2RasterState {
+            depth_clamp_enable: true,
+            ..Default::default()
+        });
+        let dc_gps = build_graphics_pipeline_state_with_kill(
+            0x1000,
+            0x2000,
+            &dummy_bin,
+            &dummy_bin,
+            false,
+            &dc_blob,
+        )
+        .unwrap();
+        assert!(dc_gps.rasterizer.depth_clamp_enable);
+
+        // 3. SPIR-V OpExecutionMode EarlyFragmentTests detector.
+        let mut b = rspirv::dr::Builder::new();
+        b.set_version(1, 3);
+        b.capability(rspirv::spirv::Capability::Shader);
+        b.memory_model(
+            rspirv::spirv::AddressingModel::Logical,
+            rspirv::spirv::MemoryModel::GLSL450,
+        );
+        let void = b.type_void();
+        let fn_ty = b.type_function(void, []);
+        let f = b.begin_function(void, None, rspirv::spirv::FunctionControl::NONE, fn_ty).unwrap();
+        b.begin_block(None).unwrap();
+        b.ret().unwrap();
+        b.end_function().unwrap();
+        b.entry_point(rspirv::spirv::ExecutionModel::Fragment, f, "main", []);
+        let words_off = b.module_ref().clone().assemble();
+        let spv_off: Vec<u8> = words_off.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert!(!spirv_has_early_fragment_tests(&spv_off));
+        b.execution_mode(f, rspirv::spirv::ExecutionMode::EarlyFragmentTests, []);
+        let words_on = b.module_ref().clone().assemble();
+        let spv_on: Vec<u8> = words_on.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert!(spirv_has_early_fragment_tests(&spv_on));
+
+        // 4. AS serialization header layout & pointer_count query resolve.
+        let fake_bvh = vec![0xABu8; 256];
+        let blas_vas = [0x1000_0000u64, 0x2000_0000u64];
+        let ser = serialize_as_bytes(&fake_bvh, &blas_vas);
+        assert_eq!(ser.len() as u64, serialized_as_byte_size(256, 2));
+        assert_eq!(u64::from_le_bytes(ser[32..40].try_into().unwrap()), ser.len() as u64);
+        assert_eq!(u64::from_le_bytes(ser[40..48].try_into().unwrap()), 256);
+        assert_eq!(u64::from_le_bytes(ser[48..56].try_into().unwrap()), 2);
+        assert_eq!(u64::from_le_bytes(ser[56..64].try_into().unwrap()), 0x1000_0000);
+        assert_eq!(u64::from_le_bytes(ser[64..72].try_into().unwrap()), 0x2000_0000);
+        let ptr_raw = 2u64.to_le_bytes();
+        let (rdy, vals, avail) = resolve_query_results(
+            QueryType::AccelerationStructureSerializationBottomLevelPointers,
+            &ptr_raw,
+            &[true],
+            0,
+            1,
+        )
+        .unwrap();
+        assert!(rdy);
+        assert_eq!(vals, vec![2]);
+        assert_eq!(avail, vec![1]);
     }
 }

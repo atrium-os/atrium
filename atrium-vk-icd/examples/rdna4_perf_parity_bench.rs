@@ -2706,6 +2706,89 @@ fn spv_w7_quad_vs() -> Vec<u8> {
     assemble(b)
 }
 
+fn spv_w12_indirect_quad_vs() -> Vec<u8> {
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let u32_t = b.type_int(32, 0);
+    let f32_t = b.type_float(32, None);
+    let v2f = b.type_vector(f32_t, 2);
+    let v4f = b.type_vector(f32_t, 4);
+
+    let rt_arr = b.type_runtime_array(v4f);
+    b.decorate(rt_arr, Decoration::ArrayStride, [Operand::LiteralBit32(16)]);
+    let ssbo_st = b.type_struct([rt_arr]);
+    b.decorate(ssbo_st, Decoration::BufferBlock, []);
+    b.member_decorate(ssbo_st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_ssbo_st = b.type_pointer(None, StorageClass::Uniform, ssbo_st);
+    let p_ssbo_v4f = b.type_pointer(None, StorageClass::Uniform, v4f);
+    let v_ssbo = b.variable(p_ssbo_st, None, StorageClass::Uniform, None);
+    b.decorate(v_ssbo, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(v_ssbo, Decoration::Binding, [Operand::LiteralBit32(1)]);
+
+    let p_in2 = b.type_pointer(None, StorageClass::Input, v2f);
+    let p_in_u32 = b.type_pointer(None, StorageClass::Input, u32_t);
+    let p_out2 = b.type_pointer(None, StorageClass::Output, v2f);
+    let p_out4 = b.type_pointer(None, StorageClass::Output, v4f);
+    let in_pos = b.variable(p_in2, None, StorageClass::Input, None);
+    let in_uv = b.variable(p_in2, None, StorageClass::Input, None);
+    let in_inst = b.variable(p_in_u32, None, StorageClass::Input, None);
+    let out_pos = b.variable(p_out4, None, StorageClass::Output, None);
+    let out_uv = b.variable(p_out2, None, StorageClass::Output, None);
+    let out_col = b.variable(p_out4, None, StorageClass::Output, None);
+
+    b.decorate(in_pos, Decoration::Location, [Operand::LiteralBit32(0)]);
+    b.decorate(in_uv, Decoration::Location, [Operand::LiteralBit32(1)]);
+    b.decorate(in_inst, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::InstanceIndex)]);
+    b.decorate(out_pos, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::Position)]);
+    b.decorate(out_uv, Decoration::Location, [Operand::LiteralBit32(0)]);
+    b.decorate(out_col, Decoration::Location, [Operand::LiteralBit32(1)]);
+
+    let c0 = b.constant_bit32(u32_t, 0);
+    let cf_half = b.constant_bit32(f32_t, 0.5f32.to_bits());
+    let cf_075 = b.constant_bit32(f32_t, 0.75f32.to_bits());
+    let cf1 = b.constant_bit32(f32_t, 1.0f32.to_bits());
+
+    let fn_t = b.type_function(void, []);
+    let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let p2 = b.load(v2f, None, in_pos, None, []).unwrap();
+    let uv = b.load(v2f, None, in_uv, None, []).unwrap();
+    let inst_idx = b.load(u32_t, None, in_inst, None, []).unwrap();
+    let ssbo_ptr = b.access_chain(p_ssbo_v4f, None, v_ssbo, [c0, inst_idx]).unwrap();
+    let pc = b.load(v4f, None, ssbo_ptr, None, []).unwrap();
+
+    let px = b.composite_extract(f32_t, None, p2, [0]).unwrap();
+    let py = b.composite_extract(f32_t, None, p2, [1]).unwrap();
+    let dx = b.composite_extract(f32_t, None, pc, [0]).unwrap();
+    let dy = b.composite_extract(f32_t, None, pc, [1]).unwrap();
+    let pz = b.composite_extract(f32_t, None, pc, [2]).unwrap();
+    let tint = b.composite_extract(f32_t, None, pc, [3]).unwrap();
+
+    let ox = b.f_add(f32_t, None, px, dx).unwrap();
+    let oy = b.f_add(f32_t, None, py, dy).unwrap();
+    let pos4 = b.composite_construct(v4f, None, [ox, oy, pz, cf1]).unwrap();
+    let tg = b.f_mul(f32_t, None, tint, cf_half).unwrap();
+    let col = b.composite_construct(v4f, None, [tint, tg, cf_075, cf1]).unwrap();
+
+    b.store(out_pos, pos4, None, []).unwrap();
+    b.store(out_uv, uv, None, []).unwrap();
+    b.store(out_col, col, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+
+    b.entry_point(
+        ExecutionModel::Vertex,
+        m,
+        "main",
+        [v_ssbo, in_pos, in_uv, in_inst, out_pos, out_uv, out_col],
+    );
+    assemble(b)
+}
+
 fn spv_w7_tex_fs() -> Vec<u8> {
     let mut b = Builder::new();
     b.set_version(1, 3);
@@ -2981,6 +3064,23 @@ fn run_vram_bw(ctx: &VkCtx, timed_runs: usize) -> Result<(), String> {
 }
 
 fn run_multi_draw_1080p(ctx: &VkCtx, timed_runs: usize) -> Result<(), String> {
+    run_multi_draw_1080p_inner(ctx, timed_runs, false)
+}
+
+fn run_indirect_draw_1080p(ctx: &VkCtx, timed_runs: usize) -> Result<(), String> {
+    run_multi_draw_1080p_inner(ctx, timed_runs, true)
+}
+
+fn run_multi_draw_1080p_inner(
+    ctx: &VkCtx,
+    timed_runs: usize,
+    indirect: bool,
+) -> Result<(), String> {
+    let label = if indirect {
+        "W12_INDIRECT_DRAW_1080P"
+    } else {
+        "W7_MULTI_DRAW_1080P"
+    };
     let trace = std::env::var_os("W7_TRACE").is_some();
     if trace {
         eprintln!("W7_TRACE: alloc buffers/textures");
@@ -3241,13 +3341,26 @@ fn run_multi_draw_1080p(ctx: &VkCtx, timed_runs: usize) -> Result<(), String> {
     if trace {
         eprintln!("W7_TRACE: shaders");
     }
-    let vs = ctx.create_shader(&spv_w7_quad_vs())?;
+    let vs = ctx.create_shader(&if indirect {
+        spv_w12_indirect_quad_vs()
+    } else {
+        spv_w7_quad_vs()
+    })?;
     let fs = ctx.create_shader(&spv_w7_tex_fs())?;
-    let dsl_bindings = [vk::DescriptorSetLayoutBinding::default()
+    let mut dsl_bindings = vec![vk::DescriptorSetLayoutBinding::default()
         .binding(0)
         .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
         .descriptor_count(1)
         .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+    if indirect {
+        dsl_bindings.push(
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX),
+        );
+    }
     let dsl = unsafe {
         ctx.device.create_descriptor_set_layout(
             &vk::DescriptorSetLayoutCreateInfo::default().bindings(&dsl_bindings),
@@ -3259,20 +3372,25 @@ fn run_multi_draw_1080p(ctx: &VkCtx, timed_runs: usize) -> Result<(), String> {
         .stage_flags(vk::ShaderStageFlags::VERTEX)
         .offset(0)
         .size(16)];
-    let pl = unsafe {
-        ctx.device.create_pipeline_layout(
-            &vk::PipelineLayoutCreateInfo::default()
-                .set_layouts(&[dsl])
-                .push_constant_ranges(&pc_range),
-            None,
-        )
-    }
-    .map_err(|e| format!("W7 create_pl: {e:?}"))?;
+    let pl_ci = vk::PipelineLayoutCreateInfo::default().set_layouts(std::slice::from_ref(&dsl));
+    let pl_ci = if indirect {
+        pl_ci
+    } else {
+        pl_ci.push_constant_ranges(&pc_range)
+    };
+    let pl = unsafe { ctx.device.create_pipeline_layout(&pl_ci, None) }
+        .map_err(|e| format!("W7 create_pl: {e:?}"))?;
 
-    let dpool_sizes = [vk::DescriptorPoolSize {
+    let mut dpool_sizes = vec![vk::DescriptorPoolSize {
         ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
         descriptor_count: 1,
     }];
+    if indirect {
+        dpool_sizes.push(vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::STORAGE_BUFFER,
+            descriptor_count: 1,
+        });
+    }
     let dpool = unsafe {
         ctx.device.create_descriptor_pool(
             &vk::DescriptorPoolCreateInfo::default()
@@ -3402,6 +3520,55 @@ fn run_multi_draw_1080p(ctx: &VkCtx, timed_runs: usize) -> Result<(), String> {
         draw_pcs.push(pc);
     }
 
+    let indirect_bufs = if indirect {
+        let ssbo_bytes: Vec<u8> = draw_pcs.iter().flat_map(|pc| pc.iter().copied()).collect();
+        let stage_ssbo =
+            ctx.alloc_host_buf(ssbo_bytes.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        ctx.write_host(&stage_ssbo, &ssbo_bytes)?;
+        let vram_ssbo = ctx.alloc_vram_buf(
+            ssbo_bytes.len() as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+        )?;
+        ctx.copy_buf_sync(&stage_ssbo, &vram_ssbo, ssbo_bytes.len() as u64)?;
+
+        let ind_bytes: Vec<u8> = (0..W7_DRAWS as u32)
+            .flat_map(|d| {
+                [
+                    6u32.to_le_bytes(),
+                    1u32.to_le_bytes(),
+                    0u32.to_le_bytes(),
+                    0u32.to_le_bytes(),
+                    d.to_le_bytes(),
+                ]
+                .into_iter()
+                .flatten()
+            })
+            .collect();
+        let stage_ind =
+            ctx.alloc_host_buf(ind_bytes.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        ctx.write_host(&stage_ind, &ind_bytes)?;
+        let vram_ind = ctx.alloc_vram_buf(
+            ind_bytes.len() as u64,
+            vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+        )?;
+        ctx.copy_buf_sync(&stage_ind, &vram_ind, ind_bytes.len() as u64)?;
+
+        let ssbo_info = [vk::DescriptorBufferInfo::default()
+            .buffer(vram_ssbo.buf)
+            .offset(0)
+            .range(ssbo_bytes.len() as u64)];
+        let dw_ssbo = [vk::WriteDescriptorSet::default()
+            .dst_set(dset)
+            .dst_binding(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&ssbo_info)];
+        unsafe { ctx.device.update_descriptor_sets(&dw_ssbo, &[]) };
+
+        Some((stage_ssbo, vram_ssbo, stage_ind, vram_ind))
+    } else {
+        None
+    };
+
     let clears = [
         vk::ClearValue {
             color: vk::ClearColorValue {
@@ -3456,10 +3623,20 @@ fn run_multi_draw_1080p(ctx: &VkCtx, timed_runs: usize) -> Result<(), String> {
                 .cmd_bind_vertex_buffers(cb, 0, &[vram_vb.buf], &[0]);
             ctx.device
                 .cmd_bind_index_buffer(cb, vram_ib.buf, 0, vk::IndexType::UINT32);
-            for pc in &draw_pcs {
-                ctx.device
-                    .cmd_push_constants(cb, pl, vk::ShaderStageFlags::VERTEX, 0, pc);
-                ctx.device.cmd_draw_indexed(cb, 6, 1, 0, 0, 0);
+            if let Some((_, _, _, ref vram_ind)) = indirect_bufs {
+                ctx.device.cmd_draw_indexed_indirect(
+                    cb,
+                    vram_ind.buf,
+                    0,
+                    W7_DRAWS as u32,
+                    20,
+                );
+            } else {
+                for pc in &draw_pcs {
+                    ctx.device
+                        .cmd_push_constants(cb, pl, vk::ShaderStageFlags::VERTEX, 0, pc);
+                    ctx.device.cmd_draw_indexed(cb, 6, 1, 0, 0, 0);
+                }
             }
             ctx.device.cmd_end_render_pass(cb);
         })
@@ -3533,9 +3710,16 @@ fn run_multi_draw_1080p(ctx: &VkCtx, timed_runs: usize) -> Result<(), String> {
     let (wall_med, wall_p95) = median_and_p95(&mut wall_samples);
     let fps_gpu = 1_000_000.0 / gpu_med;
     println!(
-        "W7_MULTI_DRAW_1080P res={}x{} draws={} gpu_med_us={:.2} gpu_p95_us={:.2} wall_med_us={:.1} wall_p95_us={:.1} fps_gpu={:.1} corner={:?} center={:?} PASS",
-        W7_WIDTH, W7_HEIGHT, W7_DRAWS, gpu_med, gpu_p95, wall_med, wall_p95, fps_gpu, corner, center
+        "{} res={}x{} draws={} gpu_med_us={:.2} gpu_p95_us={:.2} wall_med_us={:.1} wall_p95_us={:.1} fps_gpu={:.1} corner={:?} center={:?} PASS",
+        label, W7_WIDTH, W7_HEIGHT, W7_DRAWS, gpu_med, gpu_p95, wall_med, wall_p95, fps_gpu, corner, center
     );
+
+    if let Some((stage_ssbo, vram_ssbo, stage_ind, vram_ind)) = indirect_bufs {
+        ctx.free_buf(vram_ind);
+        ctx.free_buf(stage_ind);
+        ctx.free_buf(vram_ssbo);
+        ctx.free_buf(stage_ssbo);
+    }
 
     ctx.free_buf(stage_rb);
     unsafe {
@@ -4960,6 +5144,10 @@ fn main() {
         }
         if let Err(e) = run_rt_multi_hitgroup(&ctx, 30) {
             eprintln!("W11_RT_MULTI_HITGROUP failed: {e}");
+            std::process::exit(1);
+        }
+        if let Err(e) = run_indirect_draw_1080p(&ctx, 30) {
+            eprintln!("W12_INDIRECT_DRAW_1080P failed: {e}");
             std::process::exit(1);
         }
     }

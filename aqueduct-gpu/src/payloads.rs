@@ -1270,6 +1270,10 @@ pub enum QueryType {
     AccelerationStructureCompactedSize = 2,
     /// Acceleration structure serialized byte size (`VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR`).
     AccelerationStructureSerializationSize = 3,
+    /// Acceleration structure build/current byte size (`VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR`).
+    AccelerationStructureSize = 4,
+    /// Serialized TLAS BLAS-pointer count (`VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR`).
+    AccelerationStructureSerializationBottomLevelPointers = 5,
 }
 
 impl QueryType {
@@ -1280,6 +1284,8 @@ impl QueryType {
             1 => Some(Self::Timestamp),
             2 => Some(Self::AccelerationStructureCompactedSize),
             3 => Some(Self::AccelerationStructureSerializationSize),
+            4 => Some(Self::AccelerationStructureSize),
+            5 => Some(Self::AccelerationStructureSerializationBottomLevelPointers),
             _ => None,
         }
     }
@@ -1506,4 +1512,19 @@ pub struct BundleLoadErrEvent {
     pub bundle_local_id: u32,
     /// Diagnostic.
     pub diagnostic: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::QueryType;
+
+    #[test]
+    fn query_type_from_u32_covers_as_size() {
+        assert_eq!(QueryType::from_u32(4), Some(QueryType::AccelerationStructureSize));
+        assert_eq!(
+            QueryType::from_u32(5),
+            Some(QueryType::AccelerationStructureSerializationBottomLevelPointers)
+        );
+        assert_eq!(QueryType::from_u32(6), None);
+    }
 }

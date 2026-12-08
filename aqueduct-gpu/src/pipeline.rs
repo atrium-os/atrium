@@ -302,6 +302,10 @@ pub struct Tier2RasterState {
     /// `depthBiasSlopeFactor`).
     #[serde(default)]
     pub depth_bias_slope_factor: f32,
+    /// When true, fragments outside the viewport depth range `[minDepth, maxDepth]`
+    /// are clamped instead of depth-clipped (`VkPipelineRasterizationStateCreateInfo::depthClampEnable`).
+    #[serde(default)]
+    pub depth_clamp_enable: bool,
 }
 
 /// Tier-2 primitive topology, mirror of
@@ -992,13 +996,16 @@ mod tests {
                 cull_mode: Tier2CullMode::Back,
                 front_face: Tier2FrontFace::Clockwise,
                 polygon_mode: Tier2PolygonMode::Line,
+                depth_clamp_enable: true,
                 ..Default::default()
             }),
             ..Default::default()
         };
         let bytes = postcard::to_allocvec(&blob).unwrap();
         let back: Tier2PipelineStateBlob = postcard::from_bytes(&bytes).unwrap();
-        assert_eq!(back.raster.unwrap().polygon_mode, Tier2PolygonMode::Line);
+        let r = back.raster.unwrap();
+        assert_eq!(r.polygon_mode, Tier2PolygonMode::Line);
+        assert!(r.depth_clamp_enable);
     }
 
     #[test]

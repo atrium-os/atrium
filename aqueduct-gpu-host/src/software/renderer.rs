@@ -795,7 +795,10 @@ impl<'a> TinySkiaRenderer<'a> {
                 | FrameOp::PipelineBarrier
                 | FrameOp::BuildAccelerationStructures
                 | FrameOp::TraceRays
+                | FrameOp::TraceRaysIndirect
+                | FrameOp::TraceRaysIndirect2
                 | FrameOp::CopyAccelerationStructure
+                | FrameOp::CopyAccelerationStructureToMemory
                 | FrameOp::WriteAccelerationStructuresProperties
                 | FrameOp::ResetQueryPool
                 | FrameOp::WriteTimestamp

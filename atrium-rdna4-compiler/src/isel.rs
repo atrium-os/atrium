@@ -5174,6 +5174,7 @@ impl<'a> Isel<'a> {
             | Builtin::InstanceId
             | Builtin::HitKind
             | Builtin::IncomingRayFlags
+            | Builtin::CullMask
             | Builtin::RayGeometryIndex => {
                 let n = self.ty(r).comps() as u8;
                 let d = self.def_v(r);

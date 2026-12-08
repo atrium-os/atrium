@@ -260,6 +260,7 @@ pub fn translate_with_options(
                 | C::RayQueryKHR
                 | C::RayTracingKHR
                 | C::RayTraversalPrimitiveCullingKHR
+                | C::RayCullMaskKHR
                 // 64-bit integer & atomic support (Int64 / Int64Atomics).
                 | C::Int64
                 | C::Int64Atomics

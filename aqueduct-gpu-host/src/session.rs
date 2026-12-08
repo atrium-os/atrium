@@ -22,7 +22,7 @@ use crate::tier2_registry::Tier2Registry;
 
 // Bounds logical IDs retained by one checked worker, including allocations
 // and fences, which do not themselves occupy F6 buffer/code slots.
-const MAX_CHECKED_RESOURCES: usize = 1024;
+const MAX_CHECKED_RESOURCES: usize = 16384;
 const MAX_QUERY_POOLS_PER_SESSION: usize = 64;
 const MAX_QUERIES_PER_SESSION: u64 = 8192;
 

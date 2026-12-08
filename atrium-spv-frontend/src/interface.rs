@@ -514,6 +514,8 @@ impl InterfaceContext {
                                 Some(atrium_spv_ir::BuiltinKind::HitKind),
                             SpvBuiltIn::IncomingRayFlagsKHR =>
                                 Some(atrium_spv_ir::BuiltinKind::IncomingRayFlags),
+                            SpvBuiltIn::CullMaskKHR =>
+                                Some(atrium_spv_ir::BuiltinKind::CullMask),
                             SpvBuiltIn::RayGeometryIndexKHR =>
                                 Some(atrium_spv_ir::BuiltinKind::RayGeometryIndex),
                             // Remaining builtins (e.g. Position, the VS
