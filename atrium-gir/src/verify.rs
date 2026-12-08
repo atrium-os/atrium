@@ -354,6 +354,7 @@ impl<'a> V<'a> {
                     && res == Some(Ty::I32)
             }
             Op::ImageQuerySize { lod, .. } => lod.map_or(true, |l| ty(l) == Ty::I32) && matches!(res, Some(Ty::V(Scalar::I32, _)) | Some(Ty::I32)),
+            Op::ImageQueryLevels { .. } => res == Some(Ty::I32),
             Op::RayQueryInitialize { rq, rq_index, ray_flags, cull_mask, origin, t_min, direction, t_max, .. } => {
                 let idx_ok = match rq_index {
                     Some(idx) => ty(*idx) == Ty::I32 && self.f.ray_query_arrays.iter().any(|(q, _)| q == rq),
@@ -515,6 +516,30 @@ impl<'a> V<'a> {
                     && ty(*array_index) == Ty::I32
                     && lod.map_or(true, |l| ty(l) == Ty::I32)
                     && matches!(res, Some(Ty::V(Scalar::I32, _)) | Some(Ty::I32))
+            }
+            Op::ImageQueryLevelsIndexed { set, binding, array_index, .. } => {
+                (has_desc_array(*set, *binding, DescriptorArrayKind::StorageImage)
+                    || has_desc_array(*set, *binding, DescriptorArrayKind::SampledImage)
+                    || has_desc_array(*set, *binding, DescriptorArrayKind::CombinedImageSampler))
+                    && ty(*array_index) == Ty::I32
+                    && res == Some(Ty::I32)
+            }
+            Op::ImageAtomicIndexed { set, binding, array_index, coord, val, dim, .. } => {
+                has_desc_array(*set, *binding, DescriptorArrayKind::StorageImage)
+                    && !dim.is_subpass()
+                    && ty(*array_index) == Ty::I32
+                    && ty(*coord).scalar() == Scalar::I32
+                    && ty(*val) == Ty::I32
+                    && res == Some(Ty::I32)
+            }
+            Op::ImageAtomicCompareExchangeIndexed { set, binding, array_index, coord, expected, desired, dim, .. } => {
+                has_desc_array(*set, *binding, DescriptorArrayKind::StorageImage)
+                    && !dim.is_subpass()
+                    && ty(*array_index) == Ty::I32
+                    && ty(*coord).scalar() == Scalar::I32
+                    && ty(*expected) == Ty::I32
+                    && ty(*desired) == Ty::I32
+                    && res == Some(Ty::I32)
             }
             Op::ArrayLength { set, binding, array_stride, .. } => {
                 self.f.buffers.contains(&(*set, *binding))

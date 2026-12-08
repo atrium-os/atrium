@@ -885,6 +885,11 @@ pub enum Op {
         /// Optional mip level (`i32`).
         lod: Option<ValueId>,
     },
+    /// Query accessible mipmap levels (`image -> i32`).
+    ImageQueryLevels {
+        /// Image binding `(set, binding)`.
+        image: (u32, u32),
+    },
     /// Initialize a ray query object (`rq` is the `Private` variable / slot id).
     RayQueryInitialize {
         /// Ray query slot id.
@@ -1114,6 +1119,55 @@ pub enum Op {
         /// Optional mip level (`i32`).
         lod: Option<ValueId>,
     },
+    /// Query accessible mipmap levels from an image array.
+    ImageQueryLevelsIndexed {
+        /// Descriptor set.
+        set: u32,
+        /// Binding index.
+        binding: u32,
+        /// Descriptor array index (`i32`).
+        array_index: ValueId,
+        /// True when `NonUniform` across subgroup lanes.
+        non_uniform: bool,
+    },
+    /// Atomic read-modify-write on a storage image array texel (`R32_UINT` / `R32_SINT`).
+    ImageAtomicIndexed {
+        /// Atomic op.
+        op: AtomicOp,
+        /// Descriptor set.
+        set: u32,
+        /// Binding index.
+        binding: u32,
+        /// Descriptor array index (`i32`).
+        array_index: ValueId,
+        /// True when `NonUniform` across subgroup lanes.
+        non_uniform: bool,
+        /// Integer texel coordinate (`i32` / `ivec2` / `ivec3`).
+        coord: ValueId,
+        /// Operand value (`i32`).
+        val: ValueId,
+        /// Image dimensionality (`1D`, `2D`, `3D`, `2DArray`, `Cube`).
+        dim: ImageDim,
+    },
+    /// Atomic compare-exchange on a storage image array texel (`R32_UINT` / `R32_SINT`).
+    ImageAtomicCompareExchangeIndexed {
+        /// Descriptor set.
+        set: u32,
+        /// Binding index.
+        binding: u32,
+        /// Descriptor array index (`i32`).
+        array_index: ValueId,
+        /// True when `NonUniform` across subgroup lanes.
+        non_uniform: bool,
+        /// Integer texel coordinate (`i32` / `ivec2` / `ivec3`).
+        coord: ValueId,
+        /// Expected value (`i32`).
+        expected: ValueId,
+        /// Desired replacement value (`i32`).
+        desired: ValueId,
+        /// Image dimensionality (`1D`, `2D`, `3D`, `2DArray`, `Cube`).
+        dim: ImageDim,
+    },
     /// Element count of a trailing runtime-sized array in a storage buffer (`OpArrayLength`).
     ArrayLength {
         /// Descriptor set.
@@ -1155,6 +1209,7 @@ impl Op {
             | Op::Demote
             | Op::IgnoreIntersection
             | Op::TerminateRay
+            | Op::ImageQueryLevels { .. }
             | Op::ArrayLength { .. } => vec![],
             Op::RayQueryProceed { rq_index, .. }
             | Op::RayQueryTerminate { rq_index, .. }
@@ -1246,6 +1301,13 @@ impl Op {
                 v.extend(lod);
                 v
             }
+            Op::ImageQueryLevelsIndexed { array_index, .. } => vec![*array_index],
+            Op::ImageAtomicIndexed { array_index, coord, val, .. } => {
+                vec![*array_index, *coord, *val]
+            }
+            Op::ImageAtomicCompareExchangeIndexed { array_index, coord, expected, desired, .. } => {
+                vec![*array_index, *coord, *expected, *desired]
+            }
             Op::Construct(v) | Op::Yield(v) | Op::Continue(v) | Op::Break(v) | Op::Subgroup(_, v) | Op::Export(v) => v.clone(),
         }
     }
@@ -1265,6 +1327,7 @@ impl Op {
             | Op::Demote
             | Op::IgnoreIntersection
             | Op::TerminateRay
+            | Op::ImageQueryLevels { .. }
             | Op::ArrayLength { .. } => vec![],
             Op::RayQueryProceed { rq_index, .. }
             | Op::RayQueryTerminate { rq_index, .. }
@@ -1356,6 +1419,13 @@ impl Op {
                 v.extend(lod.iter_mut());
                 v
             }
+            Op::ImageQueryLevelsIndexed { array_index, .. } => vec![array_index],
+            Op::ImageAtomicIndexed { array_index, coord, val, .. } => {
+                vec![array_index, coord, val]
+            }
+            Op::ImageAtomicCompareExchangeIndexed { array_index, coord, expected, desired, .. } => {
+                vec![array_index, coord, expected, desired]
+            }
             Op::Construct(v) | Op::Yield(v) | Op::Continue(v) | Op::Break(v) | Op::Subgroup(_, v) | Op::Export(v) => v.iter_mut().collect(),
         }
     }
@@ -1366,6 +1436,7 @@ impl Op {
         matches!(self, Op::Const(_) | Op::ConstI64(_) | Op::Un(..) | Op::Bin(..) | Op::IntDot { .. }
             | Op::Fma(..) | Op::Cmp(..) | Op::Select(..)
             | Op::Conv(..) | Op::Bitcast(_) | Op::Construct(_) | Op::Extract(..) | Op::Builtin(_) | Op::ImageQuerySize { .. }
+            | Op::ImageQueryLevels { .. }
             | Op::ArrayLength { .. })
     }
 }
@@ -1523,7 +1594,8 @@ fn collect_region_bindings(
                 | Op::ImageStore { image, .. }
                 | Op::ImageAtomic { image, .. }
                 | Op::ImageAtomicCompareExchange { image, .. }
-                | Op::ImageQuerySize { image, .. } => {
+                | Op::ImageQuerySize { image, .. }
+                | Op::ImageQueryLevels { image } => {
                     images.push(*image);
                 }
                 Op::RayQueryInitialize { accel, .. } | Op::TraceRay { accel, .. } => {
@@ -1632,6 +1704,7 @@ impl Function {
                         Op::ImageAtomic { op, image, coord, val, dim } => format!("image_atomic.{op:?}.{dim:?} {image:?} {coord}, {val}"),
                         Op::ImageAtomicCompareExchange { image, coord, expected, desired, dim } => format!("image_atomic.cmpxchg.{dim:?} {image:?} {coord}, {expected}, {desired}"),
                         Op::ImageQuerySize { image, lod } => format!("image_query_size {image:?} lod={lod:?}"),
+                        Op::ImageQueryLevels { image } => format!("image_query_levels {image:?}"),
                         Op::RayQueryInitialize { rq, rq_index, accel, origin, t_min, direction, t_max, .. } => {
                             format!("rq_init rq{rq}{rq_index:?} {accel:?} {origin}..{t_min} {direction}..{t_max}")
                         }
@@ -1670,6 +1743,15 @@ impl Function {
                         }
                         Op::ImageQuerySizeIndexed { set, binding, array_index, non_uniform, lod } => {
                             format!("image_query_size_idx ({set}, {binding})[{array_index} nu={non_uniform}] lod={lod:?}")
+                        }
+                        Op::ImageQueryLevelsIndexed { set, binding, array_index, non_uniform } => {
+                            format!("image_query_levels_idx ({set}, {binding})[{array_index} nu={non_uniform}]")
+                        }
+                        Op::ImageAtomicIndexed { op, set, binding, array_index, non_uniform, coord, val, dim } => {
+                            format!("image_atomic_idx.{op:?}.{dim:?} ({set}, {binding})[{array_index} nu={non_uniform}] {coord}, {val}")
+                        }
+                        Op::ImageAtomicCompareExchangeIndexed { set, binding, array_index, non_uniform, coord, expected, desired, dim } => {
+                            format!("image_atomic_idx.cmpxchg.{dim:?} ({set}, {binding})[{array_index} nu={non_uniform}] {coord}, {expected}, {desired}")
                         }
                         Op::ArrayLength { set, binding, member_offset, array_stride } => {
                             format!("array_length ({set}, {binding}) + {member_offset} / {array_stride}")

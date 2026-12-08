@@ -1027,6 +1027,9 @@ pub enum Op {
     /// holding `(width, height [, depth])`, read directly
     /// from the `ImageDesc`.  No helper call.
     ImageQuerySize(Value),
+    /// Query the number of accessible mipmap levels of a
+    /// sampled or storage image (`OpImageQueryLevels`).
+    ImageQueryLevels(Value),
 
     // ── Fragment derivatives ───────────────────────────────────
     //
@@ -1441,6 +1444,7 @@ impl Op {
             | FAbs(a) | FSqrt(a) | ConvertSToF(a) | ConvertFToS(a)
             | ConvertUToF(a) | ConvertFToU(a) | SConvert(a, _) | UConvert(a, _)
             | FConvert(a, _) | Bitcast(a, _) | AtomicLoad(a) | ImageQuerySize(a)
+            | ImageQueryLevels(a)
             | DPdx(a) | DPdy(a) | Fwidth(a) | ReturnValue(a)
             | BranchCond { cond: a, .. } | Switch { selector: a, .. }
             | AccessChain { base: a, .. } | ArrayLength { base: a, .. }

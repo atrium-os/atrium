@@ -1855,6 +1855,7 @@ impl<'f> Lower<'f> {
             | Op::ImageFetch { .. }
             | Op::SampledImageQuerySizeLod { .. }
             | Op::ImageQuerySize(_)
+            | Op::ImageQueryLevels(_)
             | Op::ImageTexelPointer { .. }
             | Op::ImageRead { .. }
             | Op::ImageWrite { .. }
@@ -2198,6 +2199,17 @@ impl<'f> Lower<'f> {
                 for (i, &v) in d.iter().enumerate() {
                     self.code.push(M::GLoad { d: v, addr: Addr { base: Base::V(desc), off: 8 + 4 * i as i32 } });
                 }
+            }
+            Op::ImageQueryLevels(image) => {
+                if is_subpass_ty(&image.ty) {
+                    return unsupported("SubpassData ImageQueryLevels");
+                }
+                let res = Self::result(inst)?;
+                let d = self.define(res)?;
+                if d.len() != 1 || self.class_of(d[0]) != Class::G {
+                    return unsupported("ImageQueryLevels result type");
+                }
+                self.code.push(M::GConst { d: d[0], imm: 1 });
             }
             Op::ImageQuerySize(image) => {
                 if is_subpass_ty(&image.ty) {

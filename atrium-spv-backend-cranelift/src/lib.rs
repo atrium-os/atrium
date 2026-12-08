@@ -3093,6 +3093,20 @@ impl FnTranslator {
                 self.vectors.insert(result.id, lanes);
                 Ok(())
             }
+            Op::ImageQueryLevels(image) => {
+                if is_subpass_ty(&image.ty) {
+                    return Err(BackendError::Unsupported(
+                        "SubpassData ImageQueryLevels not supported in cranelift backend"
+                            .to_string(),
+                    ));
+                }
+                let result = inst.result.as_ref().ok_or_else(|| {
+                    BackendError::Internal("ImageQueryLevels without result".into())
+                })?;
+                let v = builder.ins().iconst(clif_types::I32, 1);
+                self.scalars.insert(result.id, v);
+                Ok(())
+            }
             // OpImageTexelPointer — form a raw byte pointer
             // to a single storage-image texel, computed inline
             // off the image descriptor table just like the

@@ -945,19 +945,21 @@ mod hw {
         build_fast_clear_gir, encode_clear_color_pixel, encode_color_pixel, PendingQueryWrites,
     };
     use super::super::direct_wave_a::{
-        build_as_from_entry, build_detile_64kb_2d_spv, build_graphics_pipeline_state_with_kill,
-        build_msaa4x_resolve_compute_spv, build_ps_user_sgprs, build_retile_64kb_2d_spv,
-        build_sampler_desc_from_payload, build_vs_user_sgprs, blend_blit_z_slices,
-        choose_buffer_slab_tier, choose_rt_trace_rays_local_size, clip_clear_rect,
-        compute_blit_z_sample, compute_image_footprint, convert_vertex_attributes,
+        alloc_push_ring_offset, build_as_from_entry, build_detile_64kb_2d_spv,
+        build_graphics_pipeline_state_with_kill, build_msaa4x_resolve_compute_spv,
+        build_ps_user_sgprs, build_retile_64kb_2d_spv, build_sampler_desc_from_payload,
+        build_vs_user_sgprs, blend_blit_z_slices, choose_buffer_slab_tier,
+        choose_rt_trace_rays_local_size, clip_clear_rect, compute_blit_z_sample,
+        compute_image_footprint, convert_vertex_attributes, effective_callable_sbt_size,
         estimate_as_build_sizes,
         execute_blit_region_pixels_filtered, extract_static_depth_bias, gir_uses_kill_in_func,
-        image_subresource_offset, is_fast_graphics_target, map_vk_compare_op, map_vk_stencil_op,
+        has_push_ring_space, image_subresource_offset, is_fast_graphics_target, map_vk_compare_op, map_vk_stencil_op,
         map_wire_index_type, pack_full_descriptor_table_with_arrays, pack_query_result_entry,
         pack_rt_handles, parse_begin_render_pass, parse_bind_color_attachments,
         parse_blit_regions, parse_buf_img_copy_regions, pipeline_barrier_needs_l1_acquire,
         ps_push_sgpr_offset, refit_as_from_entry, resolve_query_results,
-        resolve_subresource_ranges, resolve_view_array_slice, rt_fast_traversal_enabled,
+        resolve_subresource_ranges, resolve_view_array_slice, retarget_bvh_header_va,
+        rt_fast_traversal_enabled,
         rt_wave23_opt_enabled, rt_wave24_opt_enabled, rt_wave26_pipe_opt_enabled,
         rt_wave27_multibounce_opt_enabled, should_use_query_pool_staging_slab,
         stream_nt_opt_enabled, validate_copy_buffer,
@@ -965,6 +967,7 @@ mod hw {
         validate_dispatch_base, validate_dispatch_groups, validate_draw_vertex_bounds,
         validate_indirect_draw_params, validate_resolve_image_cmd, validate_sbt_region,
         vk_format_to_image_kind, vs_push_sgpr_offset, wave28_large_slab_opt_enabled,
+        wave29_opt_enabled,
         AccelDescSource, BlasLookupInfo, BoundDescriptors, BufferSlabTier, DirectImageKind,
         DynamicGraphicsOverrides, ImageDescSource, ImageLayoutInfo, PreparedRtPipeline,
         SlabFreeList, LARGE_STAGING_SLAB_BYTES, LARGE_VRAM_SLAB_BYTES, MAX_IMAGE_BYTES,
@@ -984,12 +987,13 @@ mod hw {
         frame::{
             BeginQueryCmd, BindDepthAttachmentCmd, BindDescriptorArrayCmd, BindIndexBufCmd,
             BuildAccelerationStructuresCmd, ClearAttachmentsCmd, ClearColorImageCmd,
-            ClearDepthStencilImageCmd, CopyBufferCmd, CopyImageCmd, CopyQueryPoolResultsCmd,
-            DispatchBaseCmd, DispatchCmd, DrawCmd, DrawIndexedCmd, DrawIndexedIndirectCmd,
-            DrawIndexedIndirectCountCmd, DrawIndirectCountCmd, EndQueryCmd, FrameDecoder,
-            ResetEventCmd, ResetQueryPoolCmd, ResolveImageCmd, SetBlendConstantsCmd, SetEventCmd,
-            SetViewIndexCmd, SetViewportCmd, TraceRaysCmd, UpdateBufferCmd, WaitEventsCmd,
-            WriteTimestampCmd, MAX_UPDATE_BUFFER_BYTES, MAX_WAIT_EVENTS,
+            ClearDepthStencilImageCmd, CopyAccelerationStructureCmd, CopyBufferCmd, CopyImageCmd,
+            CopyQueryPoolResultsCmd, DispatchBaseCmd, DispatchCmd, DrawCmd, DrawIndexedCmd,
+            DrawIndexedIndirectCmd, DrawIndexedIndirectCountCmd, DrawIndirectCountCmd, EndQueryCmd,
+            FrameDecoder, ResetEventCmd, ResetQueryPoolCmd, ResolveImageCmd, SetBlendConstantsCmd,
+            SetEventCmd, SetViewIndexCmd, SetViewportCmd, TraceRaysCmd, UpdateBufferCmd,
+            WaitEventsCmd, WriteAccelerationStructuresPropertiesCmd, WriteTimestampCmd,
+            MAX_UPDATE_BUFFER_BYTES, MAX_WAIT_EVENTS,
         },
         ids::ResourceId,
         opcodes::FrameOp,
@@ -1494,6 +1498,55 @@ mod hw {
             }
         }
 
+        fn write_u64_query_slot(&mut self, pool_id: ResourceId, query: u32, val: u64) -> Result<(), String> {
+            let DirectState {
+                query_pools,
+                staging_slab,
+                ..
+            } = self;
+            let qp = query_pools
+                .get_mut(&pool_id)
+                .ok_or_else(|| format!("unknown query pool {}", pool_id.raw()))?;
+            if query >= qp.query_count {
+                return Err("write_u64_query_slot index out of bounds".into());
+            }
+            if qp.query_type == QueryType::Occlusion {
+                return Err("write_u64_query_slot cannot write to Occlusion query pool".into());
+            }
+            let off = (query as usize) * 8;
+            let bytes = val.to_le_bytes();
+            match &mut qp.backing {
+                QueryPoolBacking::Dedicated { mapped, bo } => {
+                    if let Some(m) = mapped.as_mut() {
+                        checked_mapped_write(m.as_mut_slice(), off, &bytes, "query pool u64 write")?;
+                    } else {
+                        bo.write(off as u64, &bytes)
+                            .map_err(|e| format!("query pool u64 write failed: {e}"))?;
+                    }
+                }
+                QueryPoolBacking::StagingSlab { offset, .. } => {
+                    let s = staging_slab
+                        .as_mut()
+                        .ok_or("staging_slab missing for query pool")?;
+                    let s_off = offset
+                        .checked_add(off as u64)
+                        .ok_or("query pool slab write offset overflow")?;
+                    if let Some(m) = s.mapped.as_mut() {
+                        let start = usize::try_from(s_off)
+                            .map_err(|_| "query pool slab write offset overflow")?;
+                        checked_mapped_write(m.as_mut_slice(), start, &bytes, "query pool slab u64 write")?;
+                    } else {
+                        s.bo.write(s_off, &bytes)
+                            .map_err(|e| format!("query pool slab u64 write failed: {e}"))?;
+                    }
+                }
+            }
+            if let Some(slot) = qp.written.get_mut(query as usize) {
+                *slot = true;
+            }
+            Ok(())
+        }
+
         fn ensure_exec_slab(&mut self) -> Result<(), String> {
             if self.exec_slab.is_some() {
                 return Ok(());
@@ -1780,21 +1833,22 @@ mod hw {
             Ok(self.push_bo.as_ref().expect("push_bo initialized").1.gpu_va())
         }
 
-        fn write_push_slot(
+        fn write_push_bytes(
             &mut self,
-            slot: usize,
+            off: usize,
             data: &[u8; MAX_PUSH_BYTES],
+            copy_len: usize,
         ) -> Result<u64, String> {
-            if slot >= PUSH_RING_SLOTS {
-                return Err("exceeded per-frame push-constant slot cap".into());
-            }
+            let end = off
+                .checked_add(copy_len)
+                .filter(|&e| e <= PUSH_RING_BYTES as usize)
+                .ok_or("exceeded per-frame push-constant ring capacity")?;
             let base_va = self.ensure_push_bo()?;
-            let off = slot * MAX_PUSH_BYTES;
             let (mapped, bo) = self.push_bo.as_mut().expect("push_bo initialized");
             if let Some(m) = mapped.as_mut() {
-                m.as_mut_slice()[off..off + MAX_PUSH_BYTES].copy_from_slice(data);
+                m.as_mut_slice()[off..end].copy_from_slice(&data[..copy_len]);
             } else {
-                bo.write(off as u64, data)
+                bo.write(off as u64, &data[..copy_len])
                     .map_err(|e| format!("push_bo write failed: {e}"))?;
             }
             Ok(base_va + off as u64)
@@ -4159,6 +4213,7 @@ mod hw {
         vs_base_vertex_sgpr_offset: Option<u8>,
         last_base_vertex: u32,
         vb_bindings: Vec<u32>,
+        last_verified_bounds: Option<(u32, u32, u32, u32, bool, i32)>,
     }
 
     struct ActiveRenderPass {
@@ -4285,6 +4340,10 @@ mod hw {
                 if fast_as_build_enabled() {
                     state.ensure_vram_slab()?;
                     state.ensure_staging_slab()?;
+                    if wave28_large_slab_opt_enabled() && wave29_opt_enabled() {
+                        let _ = state.ensure_large_vram_slab();
+                        let _ = state.ensure_large_staging_slab();
+                    }
                 }
             }
 
@@ -4510,7 +4569,8 @@ mod hw {
                 let mut builder = RenderPassBuilder::new();
                 builder
                     .set_rast_tune(gfx_rast_tune_enabled())
-                    .set_binning_enabled(gfx_binning_enabled());
+                    .set_binning_enabled(gfx_binning_enabled())
+                    .set_draw_state_dedup(wave29_opt_enabled());
                 rp.rp_builder = Some(builder);
             }
             if !rp.leading_timestamps.is_empty() && gfx_hoist_preamble_enabled() {
@@ -4840,12 +4900,14 @@ mod hw {
                 let builder = rp.rp_builder.get_or_insert_with(|| {
                     let mut b = RenderPassBuilder::new();
                     b.set_rast_tune(gfx_rast_tune_enabled())
-                        .set_binning_enabled(gfx_binning_enabled());
+                        .set_binning_enabled(gfx_binning_enabled())
+                        .set_draw_state_dedup(wave29_opt_enabled());
                     b
                 });
                 builder
                     .set_rast_tune(gfx_rast_tune_enabled())
-                    .set_binning_enabled(gfx_binning_enabled());
+                    .set_binning_enabled(gfx_binning_enabled())
+                    .set_draw_state_dedup(wave29_opt_enabled());
                 for (va, pool_id, query) in rp.leading_timestamps.drain(..) {
                     builder
                         .write_timestamp(va)
@@ -4862,6 +4924,7 @@ mod hw {
                         sample_count: pass_samples,
                     })
                     .map_err(|e| format!("begin_render_pass failed: {e}"))?;
+                let mut full_vp_emitted = false;
                 if rp.pending_fast_clear {
                     rp.pending_fast_clear = false;
                     let clear_push_va =
@@ -4931,10 +4994,19 @@ mod hw {
                     builder
                         .draw(3, 1, 0, 0)
                         .map_err(|e| format!("fast clear draw failed: {e}"))?;
+                    full_vp_emitted = true;
                 }
-                builder
-                    .set_viewport_scissor(rp.viewport, rp.scissor)
-                    .map_err(|e| format!("set_viewport_scissor failed: {e}"))?;
+                let full_vp = Viewport::full(rp.width, rp.height);
+                let full_sc = Scissor::full(rp.width, rp.height);
+                if !(full_vp_emitted
+                    && wave29_opt_enabled()
+                    && rp.viewport == full_vp
+                    && rp.scissor == full_sc)
+                {
+                    builder
+                        .set_viewport_scissor(rp.viewport, rp.scissor)
+                        .map_err(|e| format!("set_viewport_scissor failed: {e}"))?;
+                }
                 rp.pass_began = true;
                 rp.dirty_pipeline = true;
                 rp.cached_draw = None;
@@ -4993,9 +5065,11 @@ mod hw {
             bound_graphics: Option<ResourceId>,
             bound_desc: &BoundDescriptors,
             push_data: &[u8; MAX_PUSH_BYTES],
+            push_high_water: usize,
             push_dirty: &mut bool,
             last_push_va: &mut Option<u64>,
             push_slot: &mut usize,
+            push_cursor: &mut usize,
             desc_slot: &mut usize,
             desc_slab_cursor: &mut usize,
             vb_table_slot: &mut usize,
@@ -5026,34 +5100,67 @@ mod hw {
                             c.ps_push_sgpr_offset,
                             c.vs_base_vertex_sgpr_offset,
                             c.last_base_vertex,
+                            c.last_verified_bounds,
                         )
                     });
-                if let Some((vs_push_off, ps_push_off, base_off_opt, last_bv)) = cached_hit {
+                if let Some((vs_push_off, ps_push_off, base_off_opt, last_bv, last_bounds)) =
+                    cached_hit
+                {
                     if let Some((vtx_count, inst_count, indexed, vertex_offset)) = draw_bounds {
-                        let p = st
-                            .graphics_pipelines
-                            .get(&gid)
-                            .ok_or("bound graphics pipeline disappeared")?;
-                        let cached_ref = rp.cached_draw.as_ref().expect("checked cached_draw");
-                        validate_draw_vertex_bounds(
-                            &p.vertex_attrs,
-                            &cached_ref.vb_bindings,
-                            bound_vbs,
+                        let bounds_key = (
                             base_vertex,
                             vtx_count,
                             base_instance,
                             inst_count,
                             indexed,
                             vertex_offset,
-                        )?;
+                        );
+                        if !(wave29_opt_enabled() && last_bounds == Some(bounds_key)) {
+                            let p = st
+                                .graphics_pipelines
+                                .get(&gid)
+                                .ok_or("bound graphics pipeline disappeared")?;
+                            let cached_ref = rp.cached_draw.as_ref().expect("checked cached_draw");
+                            validate_draw_vertex_bounds(
+                                &p.vertex_attrs,
+                                &cached_ref.vb_bindings,
+                                bound_vbs,
+                                base_vertex,
+                                vtx_count,
+                                base_instance,
+                                inst_count,
+                                indexed,
+                                vertex_offset,
+                            )?;
+                            if let Some(ref mut c) = rp.cached_draw {
+                                c.last_verified_bounds = Some(bounds_key);
+                            }
+                        }
                     }
                     let need_push = vs_push_off.is_some() || ps_push_off.is_some();
-                    let can_emit_push_in_place =
-                        !need_push || (!*push_dirty && last_push_va.is_some()) || *push_slot < PUSH_RING_SLOTS;
+                    let dense_push = wave29_opt_enabled();
+                    let can_emit_push_in_place = !need_push
+                        || (!*push_dirty && last_push_va.is_some())
+                        || has_push_ring_space(
+                            *push_cursor,
+                            *push_slot,
+                            push_high_water,
+                            dense_push,
+                            MAX_PUSH_BYTES,
+                            PUSH_RING_BYTES as usize,
+                        );
                     if can_emit_push_in_place {
                         let new_push_va = if need_push && (*push_dirty || last_push_va.is_none()) {
-                            let va = st.write_push_slot(*push_slot, push_data)?;
-                            *push_slot += 1;
+                            let (off, n) = alloc_push_ring_offset(
+                                push_cursor,
+                                push_slot,
+                                push_high_water,
+                                dense_push,
+                                MAX_PUSH_BYTES,
+                                PUSH_RING_BYTES as usize,
+                            )
+                            .ok_or("push ring allocation failed despite capacity check")?;
+                            let va = st.write_push_bytes(off, push_data, n)?;
                             *push_dirty = false;
                             *last_push_va = Some(va);
                             Some(va)
@@ -5223,12 +5330,32 @@ mod hw {
             let need_push = vs_abi.push || ps_abi.push;
             let push_va = if need_push {
                 if *push_dirty || last_push_va.is_none() {
-                    if *push_slot >= PUSH_RING_SLOTS {
-                        Self::flush_rp_builder(st, rp)?;
-                        *push_slot = 0;
-                    }
-                    let va = st.write_push_slot(*push_slot, push_data)?;
-                    *push_slot += 1;
+                    let dense_push = wave29_opt_enabled();
+                    let (off, n) = match alloc_push_ring_offset(
+                        push_cursor,
+                        push_slot,
+                        push_high_water,
+                        dense_push,
+                        MAX_PUSH_BYTES,
+                        PUSH_RING_BYTES as usize,
+                    ) {
+                        Some(pair) => pair,
+                        None => {
+                            Self::flush_rp_builder(st, rp)?;
+                            *push_slot = 0;
+                            *push_cursor = 0;
+                            alloc_push_ring_offset(
+                                push_cursor,
+                                push_slot,
+                                push_high_water,
+                                dense_push,
+                                MAX_PUSH_BYTES,
+                                PUSH_RING_BYTES as usize,
+                            )
+                            .ok_or("push ring capacity too small for single push upload")?
+                        }
+                    };
+                    let va = st.write_push_bytes(off, push_data, n)?;
                     *push_dirty = false;
                     *last_push_va = Some(va);
                     Some(va)
@@ -5356,6 +5483,9 @@ mod hw {
                 vs_base_vertex_sgpr_offset: base_vtx_off,
                 last_base_vertex: base_vertex,
                 vb_bindings,
+                last_verified_bounds: draw_bounds.map(|(vc, ic, idx, vo)| {
+                    (base_vertex, vc, base_instance, ic, idx, vo)
+                }),
             };
 
             let builder = Self::ensure_rp_builder_ready(
@@ -5466,9 +5596,11 @@ mod hw {
             let mut desc_dirty = true;
             let mut last_compute_desc_table: Option<(ResourceId, u64)> = None;
             let mut push_data = [0u8; MAX_PUSH_BYTES];
+            let mut push_high_water: usize = 0;
             let mut push_dirty = true;
             let mut last_push_va: Option<u64> = None;
             let mut push_slot: usize = 0;
+            let mut push_cursor: usize = 0;
             let mut desc_slot: usize = 0;
             let mut desc_slab_cursor: usize = 0;
             let mut vb_table_slot: usize = 0;
@@ -5640,6 +5772,7 @@ mod hw {
                     FrameOp::PushConstants => {
                         let (offset, payload) = parse_push_constants(body)?;
                         push_data[offset..offset + payload.len()].copy_from_slice(payload);
+                        push_high_water = push_high_water.max(offset + payload.len());
                         push_dirty = true;
                     }
                     FrameOp::BeginRenderPass => {
@@ -6219,9 +6352,11 @@ mod hw {
                             bound_graphics,
                             &bound_desc,
                             &push_data,
+                            push_high_water,
                             &mut push_dirty,
                             &mut last_push_va,
                             &mut push_slot,
+                            &mut push_cursor,
                             &mut desc_slot,
                             &mut desc_slab_cursor,
                             &mut vb_table_slot,
@@ -6274,9 +6409,11 @@ mod hw {
                             bound_graphics,
                             &bound_desc,
                             &push_data,
+                            push_high_water,
                             &mut push_dirty,
                             &mut last_push_va,
                             &mut push_slot,
+                            &mut push_cursor,
                             &mut desc_slot,
                             &mut desc_slab_cursor,
                             &mut vb_table_slot,
@@ -6333,9 +6470,11 @@ mod hw {
                             bound_graphics,
                             &bound_desc,
                             &push_data,
+                            push_high_water,
                             &mut push_dirty,
                             &mut last_push_va,
                             &mut push_slot,
+                            &mut push_cursor,
                             &mut desc_slot,
                             &mut desc_slab_cursor,
                             &mut vb_table_slot,
@@ -6383,9 +6522,11 @@ mod hw {
                             bound_graphics,
                             &bound_desc,
                             &push_data,
+                            push_high_water,
                             &mut push_dirty,
                             &mut last_push_va,
                             &mut push_slot,
+                            &mut push_cursor,
                             &mut desc_slot,
                             &mut desc_slab_cursor,
                             &mut vb_table_slot,
@@ -6444,9 +6585,11 @@ mod hw {
                             bound_graphics,
                             &bound_desc,
                             &push_data,
+                            push_high_water,
                             &mut push_dirty,
                             &mut last_push_va,
                             &mut push_slot,
+                            &mut push_cursor,
                             &mut desc_slot,
                             &mut desc_slab_cursor,
                             &mut vb_table_slot,
@@ -6509,9 +6652,11 @@ mod hw {
                             bound_graphics,
                             &bound_desc,
                             &push_data,
+                            push_high_water,
                             &mut push_dirty,
                             &mut last_push_va,
                             &mut push_slot,
+                            &mut push_cursor,
                             &mut desc_slot,
                             &mut desc_slab_cursor,
                             &mut vb_table_slot,
@@ -6665,12 +6810,32 @@ mod hw {
                             && (lds_bytes == 0 || (rt_wave24_opt_enabled() && lds_bytes <= 65_536));
                         let push_va = if abi.push {
                             if push_dirty || last_push_va.is_none() {
-                                if push_slot >= PUSH_RING_SLOTS {
-                                    flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
-                                    push_slot = 0;
-                                }
-                                let va = st.write_push_slot(push_slot, &push_data)?;
-                                push_slot += 1;
+                                let dense_push = wave29_opt_enabled();
+                                let (off, n) = match alloc_push_ring_offset(
+                                    &mut push_cursor,
+                                    &mut push_slot,
+                                    push_high_water,
+                                    dense_push,
+                                    MAX_PUSH_BYTES,
+                                    PUSH_RING_BYTES as usize,
+                                ) {
+                                    Some(pair) => pair,
+                                    None => {
+                                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                                        push_slot = 0;
+                                        push_cursor = 0;
+                                        alloc_push_ring_offset(
+                                            &mut push_cursor,
+                                            &mut push_slot,
+                                            push_high_water,
+                                            dense_push,
+                                            MAX_PUSH_BYTES,
+                                            PUSH_RING_BYTES as usize,
+                                        )
+                                        .ok_or("push ring capacity too small for compute dispatch")?
+                                    }
+                                };
+                                let va = st.write_push_bytes(off, &push_data, n)?;
                                 push_dirty = false;
                                 last_push_va = Some(va);
                                 Some(va)
@@ -8133,10 +8298,31 @@ mod hw {
                             let empty_bufs = HashMap::new();
 
                             for r in &cmd.regions {
-                                if push_slot >= PUSH_RING_SLOTS {
-                                    flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
-                                    push_slot = 0;
-                                }
+                                let dense_push = wave29_opt_enabled();
+                                let (off, n) = match alloc_push_ring_offset(
+                                    &mut push_cursor,
+                                    &mut push_slot,
+                                    24,
+                                    dense_push,
+                                    MAX_PUSH_BYTES,
+                                    PUSH_RING_BYTES as usize,
+                                ) {
+                                    Some(pair) => pair,
+                                    None => {
+                                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                                        push_slot = 0;
+                                        push_cursor = 0;
+                                        alloc_push_ring_offset(
+                                            &mut push_cursor,
+                                            &mut push_slot,
+                                            24,
+                                            dense_push,
+                                            MAX_PUSH_BYTES,
+                                            PUSH_RING_BYTES as usize,
+                                        )
+                                        .ok_or("push ring capacity too small for ResolveImage")?
+                                    }
+                                };
                                 let mut resolve_push = [0u8; MAX_PUSH_BYTES];
                                 let words = [
                                     r.src_x,
@@ -8150,8 +8336,7 @@ mod hw {
                                     resolve_push[idx * 4..(idx + 1) * 4]
                                         .copy_from_slice(&w.to_le_bytes());
                                 }
-                                let region_push_va = st.write_push_slot(push_slot, &resolve_push)?;
-                                push_slot += 1;
+                                let region_push_va = st.write_push_bytes(off, &resolve_push, n)?;
                                 push_dirty = true;
                                 last_push_va = None;
 
@@ -8224,6 +8409,55 @@ mod hw {
                             let lookup_fn = |va: u64| -> Option<BlasLookupInfo> {
                                 blas_lookup.iter().find(|(bva, _)| *bva == va).map(|(_, info)| *info)
                             };
+                            let write_built_bytes = |st: &mut DirectState,
+                                                     comp_blob: &mut Blob,
+                                                     comp_has_work: &mut bool,
+                                                     comp_flushed: &mut bool,
+                                                     pending_compute_queries: &mut PendingQueryWrites,
+                                                     upload_cursor: &mut usize,
+                                                     last_compute_state: &mut Option<ComputeStateKey>,
+                                                     bytes: &[u8]|
+                             -> Result<(), String> {
+                                let can_batch_vram_dma = !bytes.is_empty()
+                                    && (bytes.len() as u64) <= UPDATE_UPLOAD_RING_BYTES
+                                    && st.buffers.get(&dst_buf_id).is_some_and(|b| b.is_vram);
+                                if can_batch_vram_dma {
+                                    if st.buffers.get(&dst_buf_id).is_some_and(|b| b.shadow_dirty_for_gpu) {
+                                        flush_dirty_gpu_shadows(
+                                            st,
+                                            comp_blob,
+                                            comp_has_work,
+                                            comp_flushed,
+                                            pending_compute_queries,
+                                            upload_cursor,
+                                            last_compute_state,
+                                        )?;
+                                    }
+                                    if let Some(dst_buf) = st.buffers.get_mut(&dst_buf_id) {
+                                        dst_buf.shadow = None;
+                                    }
+                                    let aligned_len = bytes.len().next_multiple_of(256);
+                                    if *upload_cursor + aligned_len > UPDATE_UPLOAD_RING_BYTES as usize {
+                                        flush_compute(
+                                            st,
+                                            comp_blob,
+                                            comp_has_work,
+                                            comp_flushed,
+                                            pending_compute_queries,
+                                        )?;
+                                        *upload_cursor = 0;
+                                    }
+                                    let src_va = st.stage_upload_bytes(*upload_cursor, bytes)?;
+                                    *upload_cursor += aligned_len;
+                                    comp_blob.dma_copy(dst_va, src_va, bytes.len() as u64);
+                                    comp_blob.acquire_all();
+                                    *comp_has_work = true;
+                                    *comp_flushed = false;
+                                    Ok(())
+                                } else {
+                                    st.write_buffer_range(dst_buf_id, dst_off, bytes)
+                                }
+                            };
                             match entry.mode {
                                 0 => {
                                     let built = build_as_from_entry(
@@ -8234,51 +8468,16 @@ mod hw {
                                         |va, sz| st.read_va_range(va, sz),
                                         lookup_fn,
                                     )?;
-                                    let can_batch_vram_dma = !built.bytes.is_empty()
-                                        && (built.bytes.len() as u64) <= UPDATE_UPLOAD_RING_BYTES
-                                        && st
-                                            .buffers
-                                            .get(&dst_buf_id)
-                                            .is_some_and(|b| b.is_vram);
-                                    if can_batch_vram_dma {
-                                        if st
-                                            .buffers
-                                            .get(&dst_buf_id)
-                                            .is_some_and(|b| b.shadow_dirty_for_gpu)
-                                        {
-                                            flush_dirty_gpu_shadows(
-                                                st,
-                                                &mut comp_blob,
-                                                &mut comp_has_work,
-                                                &mut comp_flushed,
-                                                &mut pending_compute_queries,
-                                                &mut upload_cursor,
-                                                &mut last_compute_state,
-                                            )?;
-                                        }
-                                        if let Some(dst_buf) = st.buffers.get_mut(&dst_buf_id) {
-                                            dst_buf.shadow = None;
-                                        }
-                                        let aligned_len = built.bytes.len().next_multiple_of(256);
-                                        if upload_cursor + aligned_len > UPDATE_UPLOAD_RING_BYTES as usize {
-                                            flush_compute(
-                                                st,
-                                                &mut comp_blob,
-                                                &mut comp_has_work,
-                                                &mut comp_flushed,
-                                                &mut pending_compute_queries,
-                                            )?;
-                                            upload_cursor = 0;
-                                        }
-                                        let src_va = st.stage_upload_bytes(upload_cursor, &built.bytes)?;
-                                        upload_cursor += aligned_len;
-                                        comp_blob.dma_copy(dst_va, src_va, built.bytes.len() as u64);
-                                        comp_blob.acquire_all();
-                                        comp_has_work = true;
-                                        comp_flushed = false;
-                                    } else {
-                                        st.write_buffer_range(dst_buf_id, dst_off, &built.bytes)?;
-                                    }
+                                    write_built_bytes(
+                                        st,
+                                        &mut comp_blob,
+                                        &mut comp_has_work,
+                                        &mut comp_flushed,
+                                        &mut pending_compute_queries,
+                                        &mut upload_cursor,
+                                        &mut last_compute_state,
+                                        &built.bytes,
+                                    )?;
                                     if let Some(rec) = st.accel_structs.get_mut(&as_id) {
                                         rec.last_built = Some((
                                             built.root_node_ptr,
@@ -8290,33 +8489,101 @@ mod hw {
                                     }
                                 }
                                 1 => {
-                                    let bvh_len = last_size.ok_or_else(|| {
+                                    let src_id = if entry.src_as_id != 0 {
+                                        ResourceId(entry.src_as_id)
+                                    } else {
+                                        as_id
+                                    };
+                                    let (src_buf_id, src_off, src_last_size) = if src_id == as_id {
+                                        (dst_buf_id, dst_off, last_size)
+                                    } else {
+                                        let src_rec = st.accel_structs.get(&src_id).ok_or_else(|| {
+                                            format!("unknown source AS {} for Update", entry.src_as_id)
+                                        })?;
+                                        (src_rec.buffer_id, src_rec.offset, src_rec.last_size_bytes)
+                                    };
+                                    let bvh_len = src_last_size.ok_or_else(|| {
                                         format!(
                                             "AS {} cannot be refitted before initial build",
-                                            entry.dst_as_id
+                                            src_id.raw()
                                         )
                                     })?;
-                                    if bvh_len < ACCEL_HEADER_BYTES as u64 || bvh_len > dst_size {
-                                        return Err("AS refit stored BVH size invalid".into());
+                                    if bvh_len < ACCEL_HEADER_BYTES as u64 {
+                                        return Err("AS refit source BVH size invalid".into());
                                     }
                                     let mut bvh_bytes =
-                                        st.read_buffer_range(dst_buf_id, dst_off, bvh_len)?;
-                                    let hdr = refit_as_from_entry(
-                                        entry,
-                                        expected_kind,
-                                        &mut bvh_bytes,
-                                        |va, sz| st.read_va_range(va, sz),
-                                        lookup_fn,
-                                    )?;
-                                    st.write_buffer_range(dst_buf_id, dst_off, &bvh_bytes)?;
-                                    if let Some(rec) = st.accel_structs.get_mut(&as_id) {
-                                        rec.last_built = Some((
-                                            hdr.root_node_ptr,
-                                            hdr.aabb_min,
-                                            hdr.aabb_max,
-                                        ));
-                                        rec.last_size_bytes = Some(hdr.size_bytes);
-                                        rec.last_built_is_tlas = entry.as_kind == AccelerationStructureKind::TopLevel as u32;
+                                        st.read_buffer_range(src_buf_id, src_off, bvh_len)?;
+                                    let mut refit_entry = entry.clone();
+                                    if refit_entry.src_as_id == 0 {
+                                        refit_entry.src_as_id = src_id.raw();
+                                    }
+                                    let refit_res = (bvh_len <= dst_size)
+                                        .then(|| {
+                                            refit_as_from_entry(
+                                                &refit_entry,
+                                                expected_kind,
+                                                &mut bvh_bytes,
+                                                |va, sz| st.read_va_range(va, sz),
+                                                lookup_fn,
+                                            )
+                                            .and_then(|_| retarget_bvh_header_va(&mut bvh_bytes, dst_va))
+                                        })
+                                        .transpose();
+                                    match refit_res {
+                                        Ok(Some(hdr)) => {
+                                            write_built_bytes(
+                                                st,
+                                                &mut comp_blob,
+                                                &mut comp_has_work,
+                                                &mut comp_flushed,
+                                                &mut pending_compute_queries,
+                                                &mut upload_cursor,
+                                                &mut last_compute_state,
+                                                &bvh_bytes,
+                                            )?;
+                                            if let Some(rec) = st.accel_structs.get_mut(&as_id) {
+                                                rec.last_built = Some((
+                                                    hdr.root_node_ptr,
+                                                    hdr.aabb_min,
+                                                    hdr.aabb_max,
+                                                ));
+                                                rec.last_size_bytes = Some(hdr.size_bytes);
+                                                rec.last_built_is_tlas = entry.as_kind == AccelerationStructureKind::TopLevel as u32;
+                                            }
+                                        }
+                                        _ => {
+                                            // Fall back to fresh rebuild into dst when source was empty,
+                                            // destination buffer is smaller, or topology/inactive set changed.
+                                            let mut rebuild_entry = entry.clone();
+                                            rebuild_entry.mode = 0;
+                                            let built = build_as_from_entry(
+                                                &rebuild_entry,
+                                                expected_kind,
+                                                dst_va,
+                                                dst_size,
+                                                |va, sz| st.read_va_range(va, sz),
+                                                lookup_fn,
+                                            )?;
+                                            write_built_bytes(
+                                                st,
+                                                &mut comp_blob,
+                                                &mut comp_has_work,
+                                                &mut comp_flushed,
+                                                &mut pending_compute_queries,
+                                                &mut upload_cursor,
+                                                &mut last_compute_state,
+                                                &built.bytes,
+                                            )?;
+                                            if let Some(rec) = st.accel_structs.get_mut(&as_id) {
+                                                rec.last_built = Some((
+                                                    built.root_node_ptr,
+                                                    built.header.aabb_min,
+                                                    built.header.aabb_max,
+                                                ));
+                                                rec.last_size_bytes = Some(built.header.size_bytes);
+                                                rec.last_built_is_tlas = entry.as_kind == AccelerationStructureKind::TopLevel as u32;
+                                            }
+                                        }
                                     }
                                 }
                                 other => {
@@ -8325,6 +8592,100 @@ mod hw {
                                     ));
                                 }
                             }
+                        }
+                    }
+                    FrameOp::CopyAccelerationStructure => {
+                        if active_rp.is_some() {
+                            return Err("CopyAccelerationStructure inside render pass".into());
+                        }
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                        let cmd = CopyAccelerationStructureCmd::from_bytes(body)
+                            .map_err(|e| e.to_string())?;
+                        if cmd.mode != 0 && cmd.mode != 1 {
+                            return Err(format!("unsupported CopyAccelerationStructure mode {}", cmd.mode));
+                        }
+                        let src_id = ResourceId(cmd.src_as_id);
+                        let dst_id = ResourceId(cmd.dst_as_id);
+                        let (src_kind, src_buf_id, src_off, src_last_size, src_is_tlas) = {
+                            let rec = st.accel_structs.get(&src_id).ok_or_else(|| {
+                                format!("unknown source AS {} in CopyAccelerationStructure", cmd.src_as_id)
+                            })?;
+                            (
+                                rec.kind,
+                                rec.buffer_id,
+                                rec.offset,
+                                rec.last_size_bytes,
+                                rec.last_built_is_tlas,
+                            )
+                        };
+                        let (dst_kind, dst_va, dst_size, dst_buf_id, dst_off) = {
+                            let rec = st.accel_structs.get(&dst_id).ok_or_else(|| {
+                                format!("unknown dst AS {} in CopyAccelerationStructure", cmd.dst_as_id)
+                            })?;
+                            (rec.kind, rec.va, rec.size, rec.buffer_id, rec.offset)
+                        };
+                        if src_kind != dst_kind
+                            && src_kind != AccelerationStructureKind::Generic
+                            && dst_kind != AccelerationStructureKind::Generic
+                        {
+                            return Err("CopyAccelerationStructure source and destination AS kinds mismatch".into());
+                        }
+                        let bvh_len = src_last_size.ok_or_else(|| {
+                            format!("source AS {} has not been built before copy", cmd.src_as_id)
+                        })?;
+                        if bvh_len < ACCEL_HEADER_BYTES as u64 || bvh_len > dst_size {
+                            return Err("CopyAccelerationStructure source BVH size exceeds dst capacity".into());
+                        }
+                        let mut bvh_bytes = st.read_buffer_range(src_buf_id, src_off, bvh_len)?;
+                        let hdr = retarget_bvh_header_va(&mut bvh_bytes, dst_va)?;
+                        st.write_buffer_range(dst_buf_id, dst_off, &bvh_bytes)?;
+                        if let Some(rec) = st.accel_structs.get_mut(&dst_id) {
+                            rec.last_built = Some((hdr.root_node_ptr, hdr.aabb_min, hdr.aabb_max));
+                            rec.last_size_bytes = Some(hdr.size_bytes);
+                            rec.last_built_is_tlas = src_is_tlas;
+                        }
+                    }
+                    FrameOp::WriteAccelerationStructuresProperties => {
+                        if active_rp.is_some() {
+                            return Err("WriteAccelerationStructuresProperties inside render pass".into());
+                        }
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                        let cmd = WriteAccelerationStructuresPropertiesCmd::from_bytes(body)
+                            .map_err(|e| e.to_string())?;
+                        let qtype = QueryType::from_u32(cmd.query_type).ok_or_else(|| {
+                            format!("unknown query type {} in WriteAccelerationStructuresProperties", cmd.query_type)
+                        })?;
+                        if !matches!(
+                            qtype,
+                            QueryType::AccelerationStructureCompactedSize
+                                | QueryType::AccelerationStructureSerializationSize
+                        ) {
+                            return Err("WriteAccelerationStructuresProperties requires AS query type".into());
+                        }
+                        let pool_id = ResourceId(cmd.query_pool_id);
+                        {
+                            let qp = st.query_pools.get(&pool_id).ok_or_else(|| {
+                                format!("unknown query pool {}", cmd.query_pool_id)
+                            })?;
+                            if qp.query_type != qtype {
+                                return Err("WriteAccelerationStructuresProperties query pool type mismatch".into());
+                            }
+                            let count_u32 = u32::try_from(cmd.as_ids.len())
+                                .map_err(|_| "AS query count overflow")?;
+                            if cmd.first_query.checked_add(count_u32).is_none_or(|e| e > qp.query_count) {
+                                return Err("WriteAccelerationStructuresProperties query range out of bounds".into());
+                            }
+                        }
+                        for (i, &raw_as_id) in cmd.as_ids.iter().enumerate() {
+                            let val = {
+                                let rec = st.accel_structs.get(&ResourceId(raw_as_id)).ok_or_else(|| {
+                                    format!("unknown AS {raw_as_id} in WriteAccelerationStructuresProperties")
+                                })?;
+                                rec.last_size_bytes
+                                    .unwrap_or(rec.size)
+                                    .max(ACCEL_HEADER_BYTES as u64)
+                            };
+                            st.write_u64_query_slot(pool_id, cmd.first_query + i as u32, val)?;
                         }
                     }
                     FrameOp::TraceRays => {
@@ -8376,11 +8737,37 @@ mod hw {
                             cmd.hit.stride,
                             cmd.hit.size,
                         )?;
+                        let eff_callable_size = if cmd.callable.device_address != 0
+                            && cmd.callable.size >= u64::from(RT_HANDLE_SIZE)
+                            && cmd.callable.stride > cmd.callable.size
+                        {
+                            let end_va = st
+                                .find_buffer_covering_va_with_size(
+                                    cmd.callable.device_address,
+                                    cmd.callable.size,
+                                )
+                                .ok()
+                                .map(|(_, _, base, sz)| base + sz);
+                            effective_callable_sbt_size(
+                                cmd.callable.device_address,
+                                cmd.callable.stride,
+                                cmd.callable.size,
+                                u64::from(RT_HANDLE_SIZE),
+                                end_va,
+                                1024 * 1024,
+                            )
+                        } else {
+                            cmd.callable.size
+                        };
+                        let eff_callable = aqueduct_gpu::StridedDeviceAddressRegion {
+                            size: eff_callable_size,
+                            ..cmd.callable
+                        };
                         let has_callable = validate_sbt_region(
                             "Callable",
-                            cmd.callable.device_address,
-                            cmd.callable.stride,
-                            cmd.callable.size,
+                            eff_callable.device_address,
+                            eff_callable.stride,
+                            eff_callable.size,
                         )?;
 
                         let mut non_zero_regions = Vec::new();
@@ -8391,7 +8778,7 @@ mod hw {
                             non_zero_regions.push(cmd.hit);
                         }
                         if has_callable {
-                            non_zero_regions.push(cmd.callable);
+                            non_zero_regions.push(eff_callable);
                         }
 
                         let (sbt_base_va, sbt_buf_size, sbt_cfg) =
@@ -8419,8 +8806,8 @@ mod hw {
                                 };
                                 let call_base = if has_callable {
                                     Some(st.find_buffer_covering_va_with_size(
-                                        cmd.callable.device_address,
-                                        cmd.callable.size,
+                                        eff_callable.device_address,
+                                        eff_callable.size,
                                     )?)
                                 } else {
                                     None
@@ -8458,9 +8845,9 @@ mod hw {
                                     }
                                     if has_callable {
                                         cfg.callable_offset =
-                                            u32::try_from(cmd.callable.device_address - base_va)
+                                            u32::try_from(eff_callable.device_address - base_va)
                                                 .map_err(|_| "SBT callable offset overflow")?;
-                                        cfg.callable_stride = u32::try_from(cmd.callable.stride)
+                                        cfg.callable_stride = u32::try_from(eff_callable.stride)
                                             .map_err(|_| "SBT callable stride overflow")?;
                                     }
                                     (Some(base_va), Some(buf_bytes_u32), cfg)
@@ -8500,8 +8887,8 @@ mod hw {
                                             .map_err(|_| "SBT hit stride overflow")?;
                                     }
                                     if has_callable {
-                                        cfg.callable_offset = append_region(cmd.callable.device_address, cmd.callable.size)?;
-                                        cfg.callable_stride = u32::try_from(cmd.callable.stride)
+                                        cfg.callable_offset = append_region(eff_callable.device_address, eff_callable.size)?;
+                                        cfg.callable_stride = u32::try_from(eff_callable.stride)
                                             .map_err(|_| "SBT callable stride overflow")?;
                                     }
                                     let packed_u32 = u32::try_from(packed.len())
@@ -8623,12 +9010,32 @@ mod hw {
 
                         let push_va = if abi.push {
                             if push_dirty || last_push_va.is_none() {
-                                if push_slot >= PUSH_RING_SLOTS {
-                                    flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
-                                    push_slot = 0;
-                                }
-                                let va = st.write_push_slot(push_slot, &push_data)?;
-                                push_slot += 1;
+                                let dense_push = wave29_opt_enabled();
+                                let (off, n) = match alloc_push_ring_offset(
+                                    &mut push_cursor,
+                                    &mut push_slot,
+                                    push_high_water,
+                                    dense_push,
+                                    MAX_PUSH_BYTES,
+                                    PUSH_RING_BYTES as usize,
+                                ) {
+                                    Some(pair) => pair,
+                                    None => {
+                                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                                        push_slot = 0;
+                                        push_cursor = 0;
+                                        alloc_push_ring_offset(
+                                            &mut push_cursor,
+                                            &mut push_slot,
+                                            push_high_water,
+                                            dense_push,
+                                            MAX_PUSH_BYTES,
+                                            PUSH_RING_BYTES as usize,
+                                        )
+                                        .ok_or("push ring capacity too small for compute dispatch")?
+                                    }
+                                };
+                                let va = st.write_push_bytes(off, &push_data, n)?;
                                 push_dirty = false;
                                 last_push_va = Some(va);
                                 Some(va)
@@ -9898,7 +10305,9 @@ mod hw {
                 ));
             }
             let slot_bytes = match query_type {
-                QueryType::Timestamp => 8usize,
+                QueryType::Timestamp
+                | QueryType::AccelerationStructureCompactedSize
+                | QueryType::AccelerationStructureSerializationSize => 8usize,
                 QueryType::Occlusion => OCCLUSION_SLOT_BYTES as usize,
             };
             let byte_len = (query_count as usize)
@@ -10047,7 +10456,9 @@ mod hw {
                 .filter(|&e| e <= qp.query_count)
                 .ok_or("reset_query_pool range out of bounds")?;
             let slot_bytes = match qp.query_type {
-                QueryType::Timestamp => 8usize,
+                QueryType::Timestamp
+                | QueryType::AccelerationStructureCompactedSize
+                | QueryType::AccelerationStructureSerializationSize => 8usize,
                 QueryType::Occlusion => OCCLUSION_SLOT_BYTES as usize,
             };
             let byte_off = (first_query as usize) * slot_bytes;
@@ -10867,6 +11278,28 @@ mod tests {
         assert_eq!(validate_sbt_region("Miss", 0x1000, 32, 0), Ok(false));
         assert_eq!(validate_sbt_region("Miss", 0, 0, 0), Ok(false));
 
+        // Wave 29: multi-record Callable SBT normalization when size == handle_size (< stride).
+        let eff = super::super::direct_wave_a::effective_callable_sbt_size(
+            0x2000,
+            64,
+            32,
+            32,
+            Some(0x2080),
+            1024 * 1024,
+        );
+        assert_eq!(eff, 128);
+        assert_eq!(validate_sbt_region("Callable", 0x2000, 64, eff), Ok(true));
+        let undersized = super::super::direct_wave_a::effective_callable_sbt_size(
+            0x2000,
+            64,
+            32,
+            32,
+            Some(0x2020),
+            1024 * 1024,
+        );
+        assert_eq!(undersized, 32);
+        assert!(validate_sbt_region("Callable", 0x2000, 64, undersized).is_err());
+
         // Sampler rejects unknown filter, address, mip, anisotropy > 1, compare_enable != 0
         let base_samp = SamplerCreatePayload {
             sampler_id: ResourceId(1),
@@ -11515,6 +11948,136 @@ mod tests {
         )
         .unwrap();
         assert!((refit_tlas_hdr.aabb_min[0] - 3.5).abs() < 1e-4);
+
+        // Wave 29: out-of-place TLAS update (src != dst) and header VA retargeting.
+        tlas_entry.dst_as_id = 21;
+        let out_of_place_dst_va = 0x4_0000_0000u64;
+        let out_hdr = refit_as_from_entry(
+            &tlas_entry,
+            AccelerationStructureKind::TopLevel,
+            &mut tlas.bytes,
+            |va, len| {
+                let o = (va - inst_va) as usize;
+                Ok(inst_bytes[o..o + len as usize].to_vec())
+            },
+            lookup,
+        )
+        .unwrap();
+        assert_eq!(out_hdr.self_va, tlas_va);
+        let retargeted = super::super::direct_wave_a::retarget_bvh_header_va(
+            &mut tlas.bytes,
+            out_of_place_dst_va,
+        )
+        .unwrap();
+        assert_eq!(retargeted.self_va, out_of_place_dst_va);
+
+        // Wave 29: AS compacted size query resolution reads 8-byte u64 slots.
+        let as_qbytes = (tlas.bytes.len() as u64).to_le_bytes();
+        let (ready, vals, avail) = super::super::direct_wave_a::resolve_query_results(
+            aqueduct_gpu::payloads::QueryType::AccelerationStructureCompactedSize,
+            &as_qbytes,
+            &[true],
+            0,
+            1,
+        )
+        .unwrap();
+        assert!(ready);
+        assert_eq!(vals, vec![tlas.bytes.len() as u64]);
+        assert_eq!(avail, vec![1]);
+    }
+
+    #[test]
+    fn wave29_inactive_triangles_and_instances_build_empty_bvh() {
+        use super::super::direct_wave_a::build_as_from_entry;
+        use aqueduct_gpu::{
+            frame::{BuildAsEntry, BuildAsGeometry, BuildAsRangeInfo},
+            payloads::AccelerationStructureKind,
+        };
+        use atrium_rdna4_rt::INVALID_NODE;
+
+        let vb_va = 0x1_0000_0000u64;
+        let nan_x = f32::from_bits(0x7fff_ffff);
+        let vtx = [nan_x, 0.0f32, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let vb_bytes: Vec<u8> = vtx.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let blas_entry = BuildAsEntry {
+            as_kind: AccelerationStructureKind::BottomLevel as u32,
+            flags: 0,
+            mode: 0,
+            src_as_id: 0,
+            dst_as_id: 1,
+            scratch_address: 0,
+            geometries: vec![BuildAsGeometry {
+                geometry_type: 0,
+                flags: 1,
+                vertex_format: 106,
+                stride_or_array_of_pointers: 12,
+                max_vertex: 2,
+                data_address: vb_va,
+                index_type: u32::MAX,
+                index_address: 0,
+                transform_address: 0,
+            }],
+            ranges: vec![BuildAsRangeInfo {
+                primitive_count: 1,
+                primitive_offset: 0,
+                first_vertex: 0,
+                transform_offset: 0,
+            }],
+        };
+        let empty_blas = build_as_from_entry(
+            &blas_entry,
+            AccelerationStructureKind::BottomLevel,
+            0x2_0000_0000,
+            4096,
+            |va, len| {
+                let o = (va - vb_va) as usize;
+                Ok(vb_bytes[o..o + len as usize].to_vec())
+            },
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(empty_blas.root_node_ptr, INVALID_NODE);
+
+        let inst_va = 0x1_0010_0000u64;
+        let inst_bytes = [0u8; 64]; // blas_va == 0, mask == 0 => inactive instance
+        let tlas_entry = BuildAsEntry {
+            as_kind: AccelerationStructureKind::TopLevel as u32,
+            flags: 0,
+            mode: 0,
+            src_as_id: 0,
+            dst_as_id: 2,
+            scratch_address: 0,
+            geometries: vec![BuildAsGeometry {
+                geometry_type: 2,
+                flags: 0,
+                vertex_format: 0,
+                stride_or_array_of_pointers: 0,
+                max_vertex: 0,
+                data_address: inst_va,
+                index_type: 0,
+                index_address: 0,
+                transform_address: 0,
+            }],
+            ranges: vec![BuildAsRangeInfo {
+                primitive_count: 1,
+                primitive_offset: 0,
+                first_vertex: 0,
+                transform_offset: 0,
+            }],
+        };
+        let empty_tlas = build_as_from_entry(
+            &tlas_entry,
+            AccelerationStructureKind::TopLevel,
+            0x3_0000_0000,
+            4096,
+            |va, len| {
+                let o = (va - inst_va) as usize;
+                Ok(inst_bytes[o..o + len as usize].to_vec())
+            },
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(empty_tlas.root_node_ptr, INVALID_NODE);
     }
 
     #[test]
@@ -13961,5 +14524,206 @@ mod tests {
         assert!(pipeline_barrier_needs_l1_acquire(0, true));
         assert!(pipeline_barrier_needs_l1_acquire(COMPUTE_SHADER, true));
         assert!(pipeline_barrier_needs_l1_acquire(ALL_COMMANDS, true));
+    }
+
+    #[test]
+    fn wave29_descriptor_array_destroyed_unused_slots_leave_slab_zeroed() {
+        use super::super::direct_wave_a::{
+            pack_full_descriptor_table_with_arrays, BoundDescriptors, ImageDescSource,
+        };
+        use aqueduct_gpu::frame::{
+            DESCRIPTOR_TYPE_SAMPLER, DESCRIPTOR_TYPE_STORAGE_BUFFER, DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        };
+        use aqueduct_gpu::DescriptorWrite;
+        use atrium_gir::{DescriptorArrayDecl, DescriptorArrayKind, Stage};
+        use atrium_rdna4_cmd::descriptors::{
+            ImageFormat, ImageViewType, SamplerDescParams, build_sampler_descriptor, SW_MODE_LINEAR,
+        };
+        use atrium_rdna4_compiler::Abi;
+
+        let mut bound = BoundDescriptors::default();
+        // Element 0 points to live buffer 10; element 1 points to destroyed buffer 99.
+        bound
+            .apply_array_write(
+                0,
+                0,
+                0,
+                &[
+                    DescriptorWrite {
+                        binding: 0,
+                        descriptor_type: DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                        buffer_id: 10,
+                        image_id: 0,
+                        sampler_id: 0,
+                        offset: 64,
+                        range: 128,
+                    },
+                    DescriptorWrite {
+                        binding: 0,
+                        descriptor_type: DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                        buffer_id: 99,
+                        image_id: 0,
+                        sampler_id: 0,
+                        offset: 0,
+                        range: 128,
+                    },
+                ],
+                |bid, off| match bid {
+                    10 => Ok((0x2000_0000 + off, 4096)),
+                    _ => Err(format!("missing buffer {bid}")),
+                },
+            )
+            .expect("destroyed array buffer slot should become None");
+
+        // Storage image array: slot 0 live (11), slot 1 destroyed (98).
+        bound
+            .apply_array_write(
+                0,
+                1,
+                0,
+                &[
+                    DescriptorWrite {
+                        binding: 1,
+                        descriptor_type: DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                        buffer_id: 0,
+                        image_id: 11,
+                        sampler_id: 0,
+                        offset: 0,
+                        range: 0,
+                    },
+                    DescriptorWrite {
+                        binding: 1,
+                        descriptor_type: DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                        buffer_id: 0,
+                        image_id: 98,
+                        sampler_id: 0,
+                        offset: 0,
+                        range: 0,
+                    },
+                ],
+                |_, _| Ok((0, 0)),
+            )
+            .unwrap();
+
+        // Sampler array: slot 0 live (21), slot 1 destroyed (97).
+        bound
+            .apply_array_write(
+                0,
+                2,
+                0,
+                &[
+                    DescriptorWrite {
+                        binding: 2,
+                        descriptor_type: DESCRIPTOR_TYPE_SAMPLER,
+                        buffer_id: 0,
+                        image_id: 0,
+                        sampler_id: 21,
+                        offset: 0,
+                        range: 0,
+                    },
+                    DescriptorWrite {
+                        binding: 2,
+                        descriptor_type: DESCRIPTOR_TYPE_SAMPLER,
+                        buffer_id: 0,
+                        image_id: 0,
+                        sampler_id: 97,
+                        offset: 0,
+                        range: 0,
+                    },
+                ],
+                |_, _| Ok((0, 0)),
+            )
+            .unwrap();
+
+        let f = atrium_gir::Function {
+            name: "arr".into(),
+            stage: Stage::Compute,
+            local_size: [64, 1, 1],
+            inputs: vec![],
+            outputs: vec![],
+            types: vec![],
+            privates: vec![],
+            buffers: vec![],
+            push_bytes: 0,
+            workgroup_bytes: 0,
+            descriptor_arrays: vec![
+                DescriptorArrayDecl {
+                    set: 0,
+                    binding: 0,
+                    kind: DescriptorArrayKind::Buffer,
+                    max_count: Some(2),
+                },
+                DescriptorArrayDecl {
+                    set: 0,
+                    binding: 1,
+                    kind: DescriptorArrayKind::StorageImage,
+                    max_count: Some(2),
+                },
+                DescriptorArrayDecl {
+                    set: 0,
+                    binding: 2,
+                    kind: DescriptorArrayKind::Sampler,
+                    max_count: Some(2),
+                },
+            ],
+            ray_query_arrays: vec![],
+            body: atrium_gir::Region::default(),
+        };
+        let abi = Abi::for_function(&f);
+
+        let mut slabs: Vec<Vec<u8>> = Vec::new();
+        let samp_desc = build_sampler_descriptor(&SamplerDescParams::default()).unwrap();
+        let live_img = ImageDescSource {
+            va: 0x3000_0000,
+            width: 4,
+            height: 4,
+            pitch_bytes: 256,
+            format: ImageFormat::Rgba8Unorm,
+            view_type: ImageViewType::Tex2D,
+            base_level: 0,
+            last_level: 0,
+            mip_levels: 1,
+            array_layers: 1,
+            base_array_layer: 0,
+            byte_size: Some(256 * 4),
+            allow_storage: true,
+            sw_mode: SW_MODE_LINEAR,
+            samples: 1,
+        };
+        let table = pack_full_descriptor_table_with_arrays(
+            &abi,
+            &bound,
+            |iid| match iid {
+                11 => Ok(live_img),
+                _ => Err(format!("missing image {iid}")),
+            },
+            |sid| match sid {
+                21 => Ok(samp_desc),
+                _ => Err(format!("missing sampler {sid}")),
+            },
+            |aid| Err(format!("missing accel {aid}")),
+            |bytes| {
+                let va = 0x5000_0000 + (slabs.len() as u64) * 0x1000;
+                slabs.push(bytes.to_vec());
+                Ok(va)
+            },
+        )
+        .expect("destroyed unused array elements must leave slab zeroed instead of erroring");
+        assert!(!table.is_empty());
+        assert_eq!(slabs.len(), 3);
+        assert_eq!(u64::from_le_bytes(slabs[0][0..8].try_into().unwrap()), 0x2000_0040);
+        assert_eq!(u64::from_le_bytes(slabs[0][8..16].try_into().unwrap()), 0);
+        assert_ne!(&slabs[1][0..32], &[0u8; 32]);
+        assert_eq!(&slabs[1][32..64], &[0u8; 32]);
+        assert_eq!(&slabs[2][0..16], &bytemuck_like_u32_to_bytes(&samp_desc));
+        assert_eq!(&slabs[2][16..32], &[0u8; 16]);
+
+        fn bytemuck_like_u32_to_bytes(d: &[u32; 4]) -> [u8; 16] {
+            let mut out = [0u8; 16];
+            for (i, w) in d.iter().enumerate() {
+                out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            out
+        }
     }
 }

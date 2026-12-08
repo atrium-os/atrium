@@ -72,9 +72,9 @@ enum Val {
     SampledImageDyn(DescriptorSource, Option<DescriptorSource>),
     /// Acceleration structure binding `(set, binding)`.
     Accel(u32, u32),
-    /// Texel pointer into a storage image `(image, coord, dim)`.
+    /// Texel pointer into a storage image `(image_source, coord, dim)`.
     ImageTexelPtr {
-        image: (u32, u32),
+        image: DescriptorSource,
         coord: ValueId,
         dim: ImageDim,
     },
@@ -1400,37 +1400,78 @@ impl<'a> Builder<'a> {
                 }
             }
             S::Load(p) | S::AtomicLoad(p) => {
-                let image_texel = if matches!(&inst.op, S::AtomicLoad(_)) {
-                    match self.vals.get(&p.id).copied() {
-                        Some(Val::ImageTexelPtr { image, coord, dim }) => Some((image, coord, dim)),
-                        _ => None,
+                if matches!(&inst.op, S::Load(_))
+                    && matches!(&p.ty, spv::Type::Pointer(_, inner) if matches!(**inner, spv::Type::RayQuery))
+                {
+                    let (q, rq_index) = self.ray_query_ref(r, p)?;
+                    if rq_index.is_some() {
+                        return unsup("loading bare rayQueryEXT from indexed rayQuery array element");
                     }
+                    Val::RayQuery(q)
                 } else {
-                    None
-                };
-                if let Some((image, coord, dim)) = image_texel {
-                    let t = rt()?;
-                    let vec_ty = Ty::V(t.scalar(), 4);
-                    let tex = self.emit(r, vec_ty, Op::ImageLoad { image, coord, lod: None, sample: None, dim });
-                    Val::V(self.emit(r, t, Op::Extract(tex, 0)))
-                } else {
-                    let (s, o) = self.ptr(p)?;
-                    if let Some(spv::Value { ty: spv::Type::Mat4(spv::VecElement::F32), .. }) = &inst.result {
-                        Val::Mat4(self.load_matrix_cols(r, s, o, 4))
-                    } else if let Some(spv::Value { ty: spv::Type::Mat4x3(spv::VecElement::F32), .. }) = &inst.result {
-                        Val::Mat4x3(self.load_matrix_cols(r, s, o, 3))
+                    let image_texel = if matches!(&inst.op, S::AtomicLoad(_)) {
+                        match self.vals.get(&p.id).copied() {
+                            Some(Val::ImageTexelPtr { image, coord, dim }) => Some((image, coord, dim)),
+                            _ => None,
+                        }
                     } else {
-                        Val::V(self.emit(r, rt()?, Op::Load(s, o)))
+                        None
+                    };
+                    if let Some((image, coord, dim)) = image_texel {
+                        let t = rt()?;
+                        let vec_ty = Ty::V(t.scalar(), 4);
+                        let tex = match image {
+                            DescriptorSource::Scalar(s, b) => self.emit(r, vec_ty, Op::ImageLoad { image: (s, b), coord, lod: None, sample: None, dim }),
+                            DescriptorSource::Array { set, binding, index, non_uniform } => self.emit(r, vec_ty, Op::ImageLoadIndexed {
+                                set,
+                                binding,
+                                array_index: index,
+                                non_uniform,
+                                coord,
+                                lod: None,
+                                sample: None,
+                            }),
+                        };
+                        Val::V(self.emit(r, t, Op::Extract(tex, 0)))
+                    } else {
+                        let (s, o) = self.ptr(p)?;
+                        if let Some(spv::Value { ty: spv::Type::Mat4(spv::VecElement::F32), .. }) = &inst.result {
+                            Val::Mat4(self.load_matrix_cols(r, s, o, 4))
+                        } else if let Some(spv::Value { ty: spv::Type::Mat4x3(spv::VecElement::F32), .. }) = &inst.result {
+                            Val::Mat4x3(self.load_matrix_cols(r, s, o, 3))
+                        } else {
+                            Val::V(self.emit(r, rt()?, Op::Load(s, o)))
+                        }
                     }
                 }
             }
             S::Store { ptr, value } | S::AtomicStore { ptr, value } => {
+                if matches!(&inst.op, S::Store { .. })
+                    && matches!(&ptr.ty, spv::Type::Pointer(_, inner) if matches!(**inner, spv::Type::RayQuery))
+                {
+                    let (src_q, src_idx) = self.ray_query_ref(r, value)?;
+                    if src_idx.is_some() {
+                        return unsup("storing indexed rayQuery array element into rayQuery variable");
+                    }
+                    self.vals.insert(ptr.id, Val::RayQuery(src_q));
+                    return Ok(());
+                }
                 if matches!(&inst.op, S::AtomicStore { .. }) {
                     if let Some(Val::ImageTexelPtr { image, coord, .. }) = self.vals.get(&ptr.id).copied() {
                         let v = self.val(value)?;
                         let z = self.konst(0, self.out.ty(v));
                         let texel = self.emit(r, Ty::V(self.out.ty(v).scalar(), 4), Op::Construct(vec![v, z, z, z]));
-                        Self::emit_void(r, Op::ImageStore { image, coord, texel });
+                        match image {
+                            DescriptorSource::Scalar(s, b) => Self::emit_void(r, Op::ImageStore { image: (s, b), coord, texel }),
+                            DescriptorSource::Array { set, binding, index, non_uniform } => Self::emit_void(r, Op::ImageStoreIndexed {
+                                set,
+                                binding,
+                                array_index: index,
+                                non_uniform,
+                                coord,
+                                texel,
+                            }),
+                        }
                         return Ok(());
                     }
                 }
@@ -1460,7 +1501,20 @@ impl<'a> Builder<'a> {
                 let v = self.val(value)?;
                 let t = rt()?;
                 if let Some(Val::ImageTexelPtr { image, coord, dim }) = self.vals.get(&ptr.id).copied() {
-                    Val::V(self.emit(r, t, Op::ImageAtomic { op: o, image, coord, val: v, dim }))
+                    let op_node = match image {
+                        DescriptorSource::Scalar(s, b) => Op::ImageAtomic { op: o, image: (s, b), coord, val: v, dim },
+                        DescriptorSource::Array { set, binding, index, non_uniform } => Op::ImageAtomicIndexed {
+                            op: o,
+                            set,
+                            binding,
+                            array_index: index,
+                            non_uniform,
+                            coord,
+                            val: v,
+                            dim,
+                        },
+                    };
+                    Val::V(self.emit(r, t, op_node))
                 } else {
                     let (s, off) = self.ptr(ptr)?;
                     Val::V(self.emit(r, t, Op::Atomic(o, s, off, v)))
@@ -1471,13 +1525,26 @@ impl<'a> Builder<'a> {
                 let des = self.val(desired)?;
                 let t = rt()?;
                 if let Some(Val::ImageTexelPtr { image, coord, dim }) = self.vals.get(&ptr.id).copied() {
-                    Val::V(self.emit(r, t, Op::ImageAtomicCompareExchange {
-                        image,
-                        coord,
-                        expected: exp,
-                        desired: des,
-                        dim,
-                    }))
+                    let op_node = match image {
+                        DescriptorSource::Scalar(s, b) => Op::ImageAtomicCompareExchange {
+                            image: (s, b),
+                            coord,
+                            expected: exp,
+                            desired: des,
+                            dim,
+                        },
+                        DescriptorSource::Array { set, binding, index, non_uniform } => Op::ImageAtomicCompareExchangeIndexed {
+                            set,
+                            binding,
+                            array_index: index,
+                            non_uniform,
+                            coord,
+                            expected: exp,
+                            desired: des,
+                            dim,
+                        },
+                    };
+                    Val::V(self.emit(r, t, op_node))
                 } else {
                     let (s, off) = self.ptr(ptr)?;
                     Val::V(self.emit(r, t, Op::AtomicCompareExchange(s, off, exp, des)))
@@ -1830,11 +1897,9 @@ impl<'a> Builder<'a> {
                 if dim.is_subpass() {
                     return unsup("ImageTexelPointer is not supported on SubpassData");
                 }
-                let DescriptorSource::Scalar(s, b) = self.image_source(image)? else {
-                    return unsup("ImageTexelPointer on descriptor array is not supported");
-                };
+                let src = self.image_source(image)?;
                 let c = self.val(coord)?;
-                Val::ImageTexelPtr { image: (s, b), coord: c, dim }
+                Val::ImageTexelPtr { image: src, coord: c, dim }
             }
             S::ImageQuerySize(image) => {
                 Self::reject_subpass_image_ty(&image.ty, "ImageQuerySize")?;
@@ -1842,6 +1907,15 @@ impl<'a> Builder<'a> {
                     DescriptorSource::Scalar(s, b) => Val::V(self.emit(r, rt()?, Op::ImageQuerySize { image: (s, b), lod: None })),
                     DescriptorSource::Array { set, binding, index, non_uniform } => {
                         Val::V(self.emit(r, rt()?, Op::ImageQuerySizeIndexed { set, binding, array_index: index, non_uniform, lod: None }))
+                    }
+                }
+            }
+            S::ImageQueryLevels(image) => {
+                Self::reject_subpass_image_ty(&image.ty, "ImageQueryLevels")?;
+                match self.image_source(image)? {
+                    DescriptorSource::Scalar(s, b) => Val::V(self.emit(r, rt()?, Op::ImageQueryLevels { image: (s, b) })),
+                    DescriptorSource::Array { set, binding, index, non_uniform } => {
+                        Val::V(self.emit(r, rt()?, Op::ImageQueryLevelsIndexed { set, binding, array_index: index, non_uniform }))
                     }
                 }
             }

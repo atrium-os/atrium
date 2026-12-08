@@ -348,6 +348,7 @@ fn translate_one(
                     | Op::ImageWrite { image, .. }
                     | Op::ImageWriteLod { image, .. }
                     | Op::ImageQuerySize(image)
+                    | Op::ImageQueryLevels(image)
                     | Op::SampledImageQuerySizeLod { image, .. }
                     | Op::ImageTexelPointer { image, .. }
                     | Op::CombineSampledImage { image, .. } => is_subpass_image_ty(&image.ty),
@@ -4586,16 +4587,8 @@ fn translate_inst(
             Ok(())
         }
 
-        // OpImageQueryLevels: count of mip levels in a
-        // sampled image.  Atrium's Tier-2 sampled-image path
-        // is single-mip in v1, so the result is a constant 1
-        // regardless of which binding is queried.  No IR op
-        // needed; emit a ConstInt and bind it to the result
-        // id.  (Storage-image mip levels are queried via
-        // OpImageQuerySize on the underlying ImageDesc;
-        // sampled-image mip counts live behind the sampler
-        // helpers which v1 doesn't yet pipe mip metadata
-        // through.)
+        // OpImageQueryLevels: number of mipmap levels accessible
+        // through the image descriptor / view.
         SpvOp::ImageQueryLevels => {
             let result_id = spv_inst.result_id.ok_or_else(||
                 FrontendError::Malformed(
@@ -4604,15 +4597,19 @@ fn translate_inst(
                 FrontendError::Malformed(
                     "ImageQueryLevels without result type".to_string()))?;
             let result_ty = types.get(result_type_id)?.clone();
-            // i32 or u32 result -- both lower the same.
-            let kind = match result_ty {
-                Type::U32 => atrium_spv_ir::IntKind::U32,
-                _ => atrium_spv_ir::IntKind::I32,
-            };
+            let img_id = expect_id(&spv_inst.operands, 0)?;
+            let image = id_map.get(&img_id).cloned().ok_or_else(||
+                FrontendError::Malformed(format!(
+                    "ImageQueryLevels image id {img_id} not yet defined")))?;
+            if is_subpass_image_ty(&image.ty) {
+                return Err(FrontendError::Unsupported(
+                    "OpImageQueryLevels is not allowed on SubpassData".to_string(),
+                ));
+            }
             let result = alloc_or_get_result(
                 result_id, result_ty, id_map, next_value_id);
             insts.push(Inst {
-                op: Op::ConstInt { value: 1, kind },
+                op: Op::ImageQueryLevels(image),
                 result: Some(result),
                 source_spirv_offset,
             });
@@ -4705,41 +4702,73 @@ fn translate_inst(
                     "ImageTexelPointer without result type".to_string()))?;
             let result_ty = types.get(result_type_id)?.clone();
             let img_id   = expect_id(&spv_inst.operands, 0)?;
-            if idx_state.indexed_desc_ptrs.contains_key(&img_id)
-                || idx_state.indexed_image_handles.contains_key(&img_id)
-            {
-                return Err(FrontendError::Unsupported(
-                    "ImageTexelPointer on indexed descriptor array is not supported".to_string(),
-                ));
-            }
             let coord_id = expect_id(&spv_inst.operands, 1)?;
-            let image = match id_map.get(&img_id).cloned() {
-                Some(v) => v,
-                None => {
-                    let (set, binding) = iface.var_binding.get(&img_id)
-                        .copied()
-                        .ok_or_else(|| FrontendError::Malformed(format!(
-                            "ImageTexelPointer image variable {img_id} \
-                             missing DescriptorSet+Binding decorations")))?;
-                    // Result type of the synthetic ImageHandle is
-                    // the variable's pointee (OpTypeImage) type.
-                    let img_ty = iface.variables.get(&img_id)
-                        .and_then(|(_, pointee)|
-                            types.get(*pointee).ok().cloned())
-                        .ok_or_else(|| FrontendError::Malformed(format!(
-                            "ImageTexelPointer image variable {img_id} \
-                             type not found")))?;
-                    let handle = Value {
-                        id: ValueId(*next_value_id),
-                        ty: img_ty,
-                    };
-                    *next_value_id += 1;
-                    insts.push(Inst {
-                        op: Op::ImageHandle { set, binding },
-                        result: Some(handle.clone()),
-                        source_spirv_offset,
-                    });
-                    handle
+            let image = if let Some(desc_ptr) = idx_state.indexed_desc_ptrs.get(&img_id).cloned() {
+                let img_ty = match id_map.get(&img_id).map(|v| &v.ty) {
+                    Some(Type::Pointer(_, pointee)) => (**pointee).clone(),
+                    _ => {
+                        return Err(FrontendError::Malformed(format!(
+                            "ImageTexelPointer indexed variable {img_id} missing pointer type"
+                        )));
+                    }
+                };
+                let non_uniform = desc_ptr.non_uniform
+                    || iface.non_uniform_ids.contains(&img_id)
+                    || iface.non_uniform_ids.contains(&result_id);
+                let handle = Value {
+                    id: ValueId(*next_value_id),
+                    ty: img_ty,
+                };
+                *next_value_id += 1;
+                if non_uniform {
+                    idx_state.non_uniform_vals.insert(handle.id);
+                }
+                insts.push(Inst {
+                    op: Op::ImageHandleIndexed {
+                        set: desc_ptr.set,
+                        binding: desc_ptr.binding,
+                        array_index: desc_ptr.array_index,
+                        non_uniform,
+                    },
+                    result: Some(handle.clone()),
+                    source_spirv_offset,
+                });
+                handle
+            } else if idx_state.indexed_image_handles.contains_key(&img_id) {
+                id_map.get(&img_id).cloned().ok_or_else(|| {
+                    FrontendError::Malformed(format!(
+                        "ImageTexelPointer indexed image {img_id} missing handle"
+                    ))
+                })?
+            } else {
+                match id_map.get(&img_id).cloned() {
+                    Some(v) => v,
+                    None => {
+                        let (set, binding) = iface.var_binding.get(&img_id)
+                            .copied()
+                            .ok_or_else(|| FrontendError::Malformed(format!(
+                                "ImageTexelPointer image variable {img_id} \
+                                 missing DescriptorSet+Binding decorations")))?;
+                        // Result type of the synthetic ImageHandle is
+                        // the variable's pointee (OpTypeImage) type.
+                        let img_ty = iface.variables.get(&img_id)
+                            .and_then(|(_, pointee)|
+                                types.get(*pointee).ok().cloned())
+                            .ok_or_else(|| FrontendError::Malformed(format!(
+                                "ImageTexelPointer image variable {img_id} \
+                                 type not found")))?;
+                        let handle = Value {
+                            id: ValueId(*next_value_id),
+                            ty: img_ty,
+                        };
+                        *next_value_id += 1;
+                        insts.push(Inst {
+                            op: Op::ImageHandle { set, binding },
+                            result: Some(handle.clone()),
+                            source_spirv_offset,
+                        });
+                        handle
+                    }
                 }
             };
             if is_subpass_image_ty(&image.ty) {

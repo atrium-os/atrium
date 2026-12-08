@@ -333,8 +333,8 @@ struct AtriumCommandBuffer {
     push_constants: [u8; residency::MAX_PUSH_CONSTANT_BYTES],
     /// High-water byte length written into `push_constants` during this recording.
     push_constants_len: usize,
-    /// Last emitted `(stage_flags_low_byte, payload_bytes)` in the current pass/scope.
-    last_emitted_push_constants: Option<(u8, Vec<u8>)>,
+    /// Last emitted `(stage_flags_low_byte, payload_len, payload_bytes)` in the current pass/scope.
+    last_emitted_push_constants: Option<(u8, usize, [u8; residency::MAX_PUSH_CONSTANT_BYTES])>,
     /// Deferred `FrameOp::ResolveImage` commands recorded on dynamic rendering attachments
     /// with `resolveMode != NONE`, emitted immediately after `FrameOp::EndRenderPass`.
     pending_resolves: Vec<(
@@ -367,6 +367,7 @@ struct BoundSetPatch {
     set_index:           u32,
     dset_handle:         u64,
     recorded_generation: u64,
+    dynamic_offsets:     Vec<u32>,
 }
 
 const MAX_RP_ATTACHMENTS: usize = 16;
@@ -649,11 +650,10 @@ struct AtriumDevice {
     /// app asked to PRESERVE (LOAD) the framebuffer — the basis of
     /// damage / dirty-rect rendering.
     render_passes: std::sync::Mutex<std::collections::HashMap<u64, AtriumRenderPass>>,
-    /// Per-VkDescriptorSetLayout state. Today: opaque non-zero
-    /// u64 (we don't track per-binding type info — the host's
-    /// pipeline / shader knows its expected layout).
-    /// Per-VkDescriptorSetLayout immutable sampler map `(binding, array_elem) -> VkSampler`.
-    descriptor_set_layouts: std::sync::Mutex<std::collections::HashMap<u64, std::collections::HashMap<(u32, u32), u64>>>,
+    /// Per-VkDescriptorSetLayout metadata needed when allocating and binding sets:
+    /// immutable samplers, sorted dynamic buffer bindings, and bindings whose
+    /// unused array elements may legally be destroyed before submit.
+    descriptor_set_layouts: std::sync::Mutex<std::collections::HashMap<u64, AtriumDescriptorSetLayoutInfo>>,
     next_dsl_id: std::sync::atomic::AtomicU64,
     /// Per-VkDescriptorPool state. Same: opaque non-zero u64.
     next_dpool_id: std::sync::atomic::AtomicU64,
@@ -731,6 +731,17 @@ struct InlineUniformBlockBacking {
     backend_buffer_id: Option<aqueduct_gpu::ids::ResourceId>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct AtriumDescriptorSetLayoutInfo {
+    immutable_samplers: std::collections::HashMap<(u32, u32), u64>,
+    /// `(binding, descriptor_count)` for `UNIFORM_BUFFER_DYNAMIC` / `STORAGE_BUFFER_DYNAMIC`
+    /// bindings, sorted by ascending binding number.
+    dynamic_bindings: Vec<(u32, u32)>,
+    /// Bindings declared with descriptor-indexing flags or `descriptor_count > 1` where
+    /// unaccessed descriptor elements may be destroyed before `vkQueueSubmit`.
+    relaxed_lifetime_bindings: std::collections::HashSet<u32>,
+}
+
 #[allow(dead_code)]
 #[derive(Default)]
 struct AtriumDescriptorSet {
@@ -739,6 +750,8 @@ struct AtriumDescriptorSet {
     writes:      Vec<AtriumDescriptorWrite>,
     inline_ubos: std::collections::HashMap<u32, InlineUniformBlockBacking>,
     immutable_samplers: std::collections::HashMap<(u32, u32), u64>,
+    dynamic_bindings: Vec<(u32, u32)>,
+    relaxed_lifetime_bindings: std::collections::HashSet<u32>,
 }
 
 /// Per-VkSwapchainKHR state. A ring of VkImage handles (allocated
@@ -2857,7 +2870,9 @@ pub unsafe extern "C" fn vkGetDeviceProcAddr(
         | "vkCreateAccelerationStructureKHR"
         | "vkDestroyAccelerationStructureKHR"
         | "vkGetAccelerationStructureDeviceAddressKHR"
-        | "vkCmdBuildAccelerationStructuresKHR" => caps.accel_struct(),
+        | "vkCmdBuildAccelerationStructuresKHR"
+        | "vkCmdCopyAccelerationStructureKHR"
+        | "vkCmdWriteAccelerationStructuresPropertiesKHR" => caps.accel_struct(),
         "vkCreateRayTracingPipelinesKHR"
         | "vkGetRayTracingShaderGroupHandlesKHR"
         | "vkCmdTraceRaysKHR" => caps.ray_tracing_pipeline,
@@ -3956,6 +3971,14 @@ pub unsafe extern "C" fn vk_icdGetInstanceProcAddr(
             Some(std::mem::transmute::<
                 unsafe extern "C" fn(VkCommandBuffer, u32, *const c_void, *const *const c_void), FnVoidPtr,
             >(vkCmdBuildAccelerationStructuresKHR)),
+        "vkCmdCopyAccelerationStructureKHR" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkCommandBuffer, *const c_void), FnVoidPtr,
+            >(vkCmdCopyAccelerationStructureKHR)),
+        "vkCmdWriteAccelerationStructuresPropertiesKHR" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkCommandBuffer, u32, *const u64, u32, u64, u32), FnVoidPtr,
+            >(vkCmdWriteAccelerationStructuresPropertiesKHR)),
         // Ray-tracing pipelines (VK_KHR_ray_tracing_pipeline).
         "vkCreateRayTracingPipelinesKHR" =>
             Some(std::mem::transmute::<
@@ -8502,7 +8525,7 @@ pub unsafe extern "C" fn vkCmdPushConstants(
     if cb
         .last_emitted_push_constants
         .as_ref()
-        .is_some_and(|(s, prev)| *s == stage_byte && prev.as_slice() == effective)
+        .is_some_and(|(s, prev_len, prev)| *s == stage_byte && &prev[..*prev_len] == effective)
     {
         if !cb.device.is_null() {
             // SAFETY: `cb.device` borrows the owning `AtriumDevice` for the cmdbuf lifetime.
@@ -8513,14 +8536,12 @@ pub unsafe extern "C" fn vkCmdPushConstants(
         }
         return;
     }
-    let mut body = Vec::with_capacity(4 + effective.len());
-    body.push(stage_byte);
-    body.push(0); // effective slice starts at offset 0 of the patched shadow buffer
-    body.push(0);
-    body.push(0); // reserved u16
-    body.extend_from_slice(effective);
-    cb.last_emitted_push_constants = Some((stage_byte, effective.to_vec()));
-    let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::PushConstants, &body);
+    let mut body = [0u8; 4 + residency::MAX_PUSH_CONSTANT_BYTES];
+    body[0] = stage_byte;
+    // bytes 1..4 are offset (0) and reserved u16 (0)
+    body[4..4 + effective.len()].copy_from_slice(effective);
+    cb.last_emitted_push_constants = Some((stage_byte, effective.len(), cb.push_constants));
+    let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::PushConstants, &body[..4 + effective.len()]);
 }
 
 /// `vkCmdDraw` — record a non-indexed draw.
@@ -11317,8 +11338,7 @@ pub unsafe extern "C" fn vkCreateDescriptorSetLayout(
     if device.is_null() || p_set_layout.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let mut imm_samplers: std::collections::HashMap<(u32, u32), u64> =
-        std::collections::HashMap::new();
+    let mut dsl_info = AtriumDescriptorSetLayoutInfo::default();
     if !p_create_info.is_null() {
         // SAFETY: `device` is non-null and borrows a live AtriumDevice.
         let caps = unsafe { device_extended_caps(device) };
@@ -11331,6 +11351,7 @@ pub unsafe extern "C" fn vkCreateDescriptorSetLayout(
         {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
+        let mut binding_flags: Vec<u32> = Vec::new();
         // SAFETY: `info.p_next` is null or bounded Vulkan pNext chain.
         let pnext_res = unsafe {
             for_each_pnext_const(info.p_next, |s_type, node| {
@@ -11347,6 +11368,8 @@ pub unsafe extern "C" fn vkCreateDescriptorSetLayout(
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
                     if !bf.p_binding_flags.is_null() && bf.binding_count > 0 {
+                        binding_flags.clear();
+                        binding_flags.reserve(bf.binding_count as usize);
                         for i in 0..bf.binding_count as usize {
                             let raw = std::ptr::read_unaligned(bf.p_binding_flags.add(i)).as_raw();
                             if raw != 0 && !caps.descriptor_indexing {
@@ -11373,6 +11396,7 @@ pub unsafe extern "C" fn vkCreateDescriptorSetLayout(
                                     return VK_ERROR_FEATURE_NOT_PRESENT;
                                 }
                             }
+                            binding_flags.push(raw);
                         }
                     }
                 }
@@ -11386,6 +11410,23 @@ pub unsafe extern "C" fn vkCreateDescriptorSetLayout(
             for i in 0..info.binding_count as usize {
                 // SAFETY: `info.p_bindings` holds `info.binding_count` readable VkDescriptorSetLayoutBinding structs.
                 let b = unsafe { std::ptr::read_unaligned(info.p_bindings.add(i)) };
+                let flags = binding_flags.get(i).copied().unwrap_or(0);
+                // UPDATE_UNUSED_WHILE_PENDING(0x2) | PARTIALLY_BOUND(0x4)
+                // allow unaccessed descriptor slots to be destroyed before submit.
+                if (flags & 0x06u32) != 0 {
+                    dsl_info.relaxed_lifetime_bindings.insert(b.binding);
+                }
+                if matches!(
+                    b.descriptor_type,
+                    ash::vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
+                        | ash::vk::DescriptorType::STORAGE_BUFFER_DYNAMIC
+                ) && b.descriptor_count > 0
+                {
+                    let capped = b
+                        .descriptor_count
+                        .min(aqueduct_gpu::MAX_DESCRIPTOR_ARRAY_WRITES as u32);
+                    dsl_info.dynamic_bindings.push((b.binding, capped));
+                }
                 if matches!(
                     b.descriptor_type,
                     ash::vk::DescriptorType::SAMPLER | ash::vk::DescriptorType::COMBINED_IMAGE_SAMPLER
@@ -11399,21 +11440,25 @@ pub unsafe extern "C" fn vkCreateDescriptorSetLayout(
                         // SAFETY: caller provides `descriptor_count` readable VkSampler handles.
                         let s_handle = unsafe { std::ptr::read_unaligned(b.p_immutable_samplers.add(j as usize)) };
                         let raw = ash::vk::Handle::as_raw(s_handle);
-                        if raw != 0 && imm_samplers.len() < residency::MAX_DESCRIPTOR_WRITES as usize {
-                            imm_samplers.insert((b.binding, j), raw);
+                        if raw != 0 && dsl_info.immutable_samplers.len() < residency::MAX_DESCRIPTOR_WRITES as usize {
+                            dsl_info.immutable_samplers.insert((b.binding, j), raw);
                         }
                     }
                 }
             }
+            dsl_info.dynamic_bindings.sort_by_key(|&(binding, _)| binding);
         }
     }
     let dev = &*(device as *const AtriumDevice);
     let h = dev
         .next_dsl_id
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if !imm_samplers.is_empty() {
+    if !dsl_info.immutable_samplers.is_empty()
+        || !dsl_info.dynamic_bindings.is_empty()
+        || !dsl_info.relaxed_lifetime_bindings.is_empty()
+    {
         if let Ok(mut dsls) = dev.descriptor_set_layouts.lock() {
-            dsls.insert(h, imm_samplers);
+            dsls.insert(h, dsl_info);
         }
     }
     // SAFETY: `p_set_layout` was checked non-null and caller guarantees 8 writable bytes.
@@ -11577,7 +11622,7 @@ pub unsafe extern "C" fn vkAllocateDescriptorSets(
     }
 
     let pool_handle = ash::vk::Handle::as_raw(alloc_info.descriptor_pool);
-    let layout_imm_maps: Vec<std::collections::HashMap<(u32, u32), u64>> =
+    let layout_infos: Vec<AtriumDescriptorSetLayoutInfo> =
         if !alloc_info.p_set_layouts.is_null() && count > 0 {
             let dsls = dev.descriptor_set_layouts.lock().ok();
             (0..count as usize)
@@ -11600,15 +11645,14 @@ pub unsafe extern "C" fn vkAllocateDescriptorSets(
             let h = dev
                 .next_dset_id
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let immutable_samplers = layout_imm_maps
-                .get(i as usize)
-                .cloned()
-                .unwrap_or_default();
+            let layout_info = layout_infos.get(i as usize).cloned().unwrap_or_default();
             sets.insert(
                 h,
                 AtriumDescriptorSet {
                     pool_handle,
-                    immutable_samplers,
+                    immutable_samplers: layout_info.immutable_samplers,
+                    dynamic_bindings: layout_info.dynamic_bindings,
+                    relaxed_lifetime_bindings: layout_info.relaxed_lifetime_bindings,
                     ..AtriumDescriptorSet::default()
                 },
             );
@@ -12126,15 +12170,21 @@ fn descriptor_writes_to_wire(
     mut cb: Option<&mut AtriumCommandBuffer>,
     writes: &[AtriumDescriptorWrite],
     effective_array_binding: bool,
+    is_array_slice: bool,
+    relaxed_bindings: Option<&std::collections::HashSet<u32>>,
 ) -> Vec<aqueduct_gpu::DescriptorWrite> {
     let mut out = Vec::with_capacity(writes.len());
     for w in writes {
+        let track_residency = !is_array_slice
+            && !relaxed_bindings.is_some_and(|relaxed| relaxed.contains(&w.binding));
         if let Some(cmdbuf) = cb.as_deref_mut() {
-            if w.buffer_handle != 0 {
-                residency::push_unique_bounded(&mut cmdbuf.referenced_buffers, w.buffer_handle);
-            }
-            if w.image_handle != 0 {
-                residency::push_unique_bounded(&mut cmdbuf.referenced_images, w.image_handle);
+            if track_residency {
+                if w.buffer_handle != 0 {
+                    residency::push_unique_bounded(&mut cmdbuf.referenced_buffers, w.buffer_handle);
+                }
+                if w.image_handle != 0 {
+                    residency::push_unique_bounded(&mut cmdbuf.referenced_images, w.image_handle);
+                }
             }
             if matches!(w.descriptor_type, 5 | 7 | 9) && w.buffer_id != 0 {
                 residency::push_unique_bounded(&mut cmdbuf.written_buffer_ids, w.buffer_id);
@@ -12163,10 +12213,11 @@ fn emit_descriptor_writes_raw(
     mut cb: Option<&mut AtriumCommandBuffer>,
     set_idx: u32,
     writes: &[AtriumDescriptorWrite],
+    relaxed_bindings: Option<&std::collections::HashSet<u32>>,
     descriptor_indexing: bool,
 ) {
     if !descriptor_indexing {
-        let wire_writes = descriptor_writes_to_wire(cb, writes, true);
+        let wire_writes = descriptor_writes_to_wire(cb, writes, true, false, relaxed_bindings);
         if !wire_writes.is_empty() {
             let _ = frame.push_bind_descriptors(set_idx, &wire_writes);
         }
@@ -12194,7 +12245,13 @@ fn emit_descriptor_writes_raw(
             {
                 end += 1;
             }
-            let wire_entries = descriptor_writes_to_wire(cb.as_deref_mut(), &elems[idx..end], false);
+            let wire_entries = descriptor_writes_to_wire(
+                cb.as_deref_mut(),
+                &elems[idx..end],
+                false,
+                true,
+                relaxed_bindings,
+            );
             let _ = frame.push_bind_descriptor_array(
                 &aqueduct_gpu::BindDescriptorArrayCmd {
                     set: set_idx,
@@ -12208,7 +12265,7 @@ fn emit_descriptor_writes_raw(
     }
 
     if !scalar_writes.is_empty() {
-        let wire_writes = descriptor_writes_to_wire(cb, &scalar_writes, false);
+        let wire_writes = descriptor_writes_to_wire(cb, &scalar_writes, false, false, relaxed_bindings);
         let _ = frame.push_bind_descriptors(set_idx, &wire_writes);
     }
 }
@@ -12217,14 +12274,51 @@ fn emit_descriptor_writes(
     cb: &mut AtriumCommandBuffer,
     set_idx: u32,
     writes: &[AtriumDescriptorWrite],
+    relaxed_bindings: Option<&std::collections::HashSet<u32>>,
     descriptor_indexing: bool,
 ) {
     let mut frame = std::mem::replace(
         &mut cb.frame,
         aqueduct_gpu::frame::FrameBuilder::new(0),
     );
-    emit_descriptor_writes_raw(&mut frame, Some(cb), set_idx, writes, descriptor_indexing);
+    emit_descriptor_writes_raw(
+        &mut frame,
+        Some(cb),
+        set_idx,
+        writes,
+        relaxed_bindings,
+        descriptor_indexing,
+    );
     cb.frame = frame;
+}
+
+fn apply_dynamic_offsets<'a>(
+    writes: &'a [AtriumDescriptorWrite],
+    dynamic_bindings: &[(u32, u32)],
+    dynamic_offsets: &[u32],
+) -> std::borrow::Cow<'a, [AtriumDescriptorWrite]> {
+    if dynamic_offsets.is_empty() || dynamic_bindings.is_empty() {
+        return std::borrow::Cow::Borrowed(writes);
+    }
+    let mut out = writes.to_vec();
+    for w in &mut out {
+        if !matches!(w.descriptor_type, 8 | 9) {
+            continue;
+        }
+        let mut base = 0usize;
+        for &(dyn_binding, desc_count) in dynamic_bindings {
+            if dyn_binding == w.binding {
+                if w.array_element < desc_count {
+                    if let Some(&dyn_off) = dynamic_offsets.get(base + w.array_element as usize) {
+                        w.offset = w.offset.saturating_add(u64::from(dyn_off));
+                    }
+                }
+                break;
+            }
+            base = base.saturating_add(desc_count as usize);
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// `vkUpdateDescriptorSets` — process `descriptorWriteCount`
@@ -12417,8 +12511,8 @@ pub unsafe extern "C" fn vkCmdBindDescriptorSets(
     first_set:             u32,
     descriptor_set_count:  u32,
     p_descriptor_sets:     *const u64,
-    _dynamic_offset_count: u32,
-    _p_dynamic_offsets:    *const u32,
+    dynamic_offset_count:  u32,
+    p_dynamic_offsets:     *const u32,
 ) {
     // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
@@ -12429,22 +12523,50 @@ pub unsafe extern "C" fn vkCmdBindDescriptorSets(
         || cb.device.is_null()
         || descriptor_set_count > residency::MAX_DESCRIPTOR_WRITES
         || first_set.checked_add(descriptor_set_count - 1).is_none()
+        || (dynamic_offset_count > 0
+            && (p_dynamic_offsets.is_null() || dynamic_offset_count > residency::MAX_DESCRIPTOR_WRITES))
     {
         return;
     }
+    let all_dyn_offsets: Vec<u32> = if dynamic_offset_count > 0 {
+        (0..dynamic_offset_count as usize)
+            // SAFETY: validated `p_dynamic_offsets` non-null and bounded above.
+            .map(|i| unsafe { std::ptr::read_unaligned(p_dynamic_offsets.add(i)) })
+            .collect()
+    } else {
+        Vec::new()
+    };
     // SAFETY: `cb.device` is non-null and borrows the owning live AtriumDevice.
     let dev = unsafe { &*(cb.device as *const AtriumDevice) };
     // SAFETY: `cb.device` borrows the owning live `AtriumDevice`.
     let caps = unsafe { device_extended_caps(cb.device.cast()) };
 
     let sets = match dev.descriptor_sets.lock() { Ok(s) => s, Err(_) => return };
+    let mut dyn_cursor = 0usize;
     for i in 0..descriptor_set_count {
         let set_idx = first_set + i;
         // SAFETY: `p_descriptor_sets` holds `descriptor_set_count` u64 handles.
         let h = unsafe { std::ptr::read_unaligned(p_descriptor_sets.add(i as usize)) };
         let Some(set) = sets.get(&h) else { continue; };
+        let set_dyn_count: usize = set
+            .dynamic_bindings
+            .iter()
+            .map(|&(_, c)| c as usize)
+            .sum();
+        let avail_dyn = all_dyn_offsets.len().saturating_sub(dyn_cursor);
+        let take_dyn = set_dyn_count.min(avail_dyn);
+        let set_dyn_offsets = &all_dyn_offsets[dyn_cursor..dyn_cursor + take_dyn];
+        dyn_cursor += take_dyn;
+
+        let eff_writes = apply_dynamic_offsets(&set.writes, &set.dynamic_bindings, set_dyn_offsets);
         let start = cb.frame.len();
-        emit_descriptor_writes(cb, set_idx, &set.writes, caps.descriptor_indexing);
+        emit_descriptor_writes(
+            cb,
+            set_idx,
+            eff_writes.as_ref(),
+            Some(&set.relaxed_lifetime_bindings),
+            caps.descriptor_indexing,
+        );
         let end = cb.frame.len();
         if cb.multiview_capture.is_none()
             && cb.bound_set_patches.len() < residency::MAX_CB_TRACKED_RESOURCES
@@ -12455,6 +12577,7 @@ pub unsafe extern "C" fn vkCmdBindDescriptorSets(
                 set_index: set_idx,
                 dset_handle: h,
                 recorded_generation: set.generation,
+                dynamic_offsets: set_dyn_offsets.to_vec(),
             });
         }
     }
@@ -13998,6 +14121,12 @@ pub unsafe extern "C" fn vkCreateQueryPool(
     let query_type = match ci.query_type {
         ash::vk::QueryType::OCCLUSION => aqueduct_gpu::payloads::QueryType::Occlusion,
         ash::vk::QueryType::TIMESTAMP => aqueduct_gpu::payloads::QueryType::Timestamp,
+        ash::vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR => {
+            aqueduct_gpu::payloads::QueryType::AccelerationStructureCompactedSize
+        }
+        ash::vk::QueryType::ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR => {
+            aqueduct_gpu::payloads::QueryType::AccelerationStructureSerializationSize
+        }
         _ => return VK_ERROR_FEATURE_NOT_PRESENT,
     };
     if ci.query_count == 0
@@ -15680,7 +15809,7 @@ pub unsafe extern "C" fn vkCmdPushDescriptorSet(
         return;
     };
     let writes: Vec<AtriumDescriptorWrite> = resolved.into_iter().map(|(_, w)| w).collect();
-    emit_descriptor_writes(cb, set, &writes, caps.descriptor_indexing);
+    emit_descriptor_writes(cb, set, &writes, None, caps.descriptor_indexing);
 }
 
 #[no_mangle]
@@ -15717,7 +15846,7 @@ pub unsafe extern "C" fn vkCmdPushDescriptorSetWithTemplate(
     let Ok(writes) = (unsafe { resolve_template_writes(dev, &tmpl, p_data) }) else {
         return;
     };
-    emit_descriptor_writes(cb, set, &writes, caps.descriptor_indexing);
+    emit_descriptor_writes(cb, set, &writes, None, caps.descriptor_indexing);
 }
 
 /// `vkResetQueryPool` — 1.2 host-side query-pool reset.
@@ -17612,6 +17741,172 @@ pub unsafe extern "C" fn vkCmdBuildAccelerationStructuresKHR(
     );
 }
 
+/// `vkCmdCopyAccelerationStructureKHR` — clone or compact an acceleration
+/// structure (`FrameOp::CopyAccelerationStructure`).
+///
+/// # Safety
+///
+/// `command_buffer` must be a live recording `VkCommandBuffer`. `p_info` must
+/// point to a readable `VkCopyAccelerationStructureInfoKHR`.
+#[no_mangle]
+pub unsafe extern "C" fn vkCmdCopyAccelerationStructureKHR(
+    command_buffer: VkCommandBuffer,
+    p_info:         *const c_void,
+) {
+    // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
+    let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
+    if cb.device.is_null() || p_info.is_null() {
+        return;
+    }
+    // SAFETY: `cb.device` borrows the owning live AtriumDevice.
+    if !unsafe { device_extended_caps(cb.device.cast()) }.accel_struct() {
+        return;
+    }
+    // SAFETY: caller passed a non-null `VkCopyAccelerationStructureInfoKHR`.
+    let info = unsafe {
+        std::ptr::read_unaligned(p_info as *const ash::vk::CopyAccelerationStructureInfoKHR)
+    };
+    let mode = match info.mode {
+        ash::vk::CopyAccelerationStructureModeKHR::CLONE => 0u32,
+        ash::vk::CopyAccelerationStructureModeKHR::COMPACT => 1u32,
+        _ => return,
+    };
+    use ash::vk::Handle;
+    let src_handle = info.src.as_raw();
+    let dst_handle = info.dst.as_raw();
+    if src_handle == 0 || dst_handle == 0 {
+        return;
+    }
+    // SAFETY: `cb.device` borrows the owning live AtriumDevice.
+    let dev = unsafe { &*(cb.device as *const AtriumDevice) };
+    let Ok(as_map) = dev.acceleration_structures.lock() else { return; };
+    let Some(src_entry) = as_map.get(&src_handle).filter(|e| e.daemon_created) else { return; };
+    let Some(dst_entry) = as_map.get(&dst_handle).filter(|e| e.daemon_created) else { return; };
+    let src_as_id = src_entry.as_id.raw();
+    let dst_as_id = dst_entry.as_id.raw();
+    let src_buf = src_entry.buffer_handle;
+    let dst_buf = dst_entry.buffer_handle;
+    drop(as_map);
+    if src_as_id == 0 || dst_as_id == 0 {
+        return;
+    }
+    if src_buf != 0 {
+        residency::push_unique_bounded(&mut cb.referenced_buffers, src_buf);
+    }
+    if dst_buf != 0 {
+        residency::push_unique_bounded(&mut cb.referenced_buffers, dst_buf);
+    }
+    cb.has_device_write_work = true;
+    let _ = cb.frame.push_copy_acceleration_structure(
+        aqueduct_gpu::CopyAccelerationStructureCmd {
+            src_as_id,
+            dst_as_id,
+            mode,
+        },
+    );
+}
+
+/// `vkCmdWriteAccelerationStructuresPropertiesKHR` — write compacted or
+/// serialized size properties of acceleration structures into a query pool
+/// (`FrameOp::WriteAccelerationStructuresProperties`).
+///
+/// # Safety
+///
+/// `command_buffer` must be a live recording `VkCommandBuffer`.
+/// `p_acceleration_structures` must point to `acceleration_structure_count`
+/// live `VkAccelerationStructureKHR` handles.
+#[no_mangle]
+pub unsafe extern "C" fn vkCmdWriteAccelerationStructuresPropertiesKHR(
+    command_buffer:             VkCommandBuffer,
+    acceleration_structure_count: u32,
+    p_acceleration_structures:  *const u64,
+    query_type:                 u32,
+    query_pool:                 u64,
+    first_query:                u32,
+) {
+    // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
+    let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
+    if cb.device.is_null()
+        || acceleration_structure_count == 0
+        || p_acceleration_structures.is_null()
+        || query_pool == 0
+    {
+        return;
+    }
+    if (acceleration_structure_count as usize) > aqueduct_gpu::frame::MAX_AS_BUILD_ENTRIES {
+        return;
+    }
+    // SAFETY: `cb.device` borrows the owning live AtriumDevice.
+    let caps = unsafe { device_extended_caps(cb.device.cast()) };
+    if !caps.accel_struct() || !caps.gpu_queries {
+        return;
+    }
+    let wire_qtype = match ash::vk::QueryType::from_raw(query_type as i32) {
+        ash::vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR => {
+            aqueduct_gpu::payloads::QueryType::AccelerationStructureCompactedSize as u32
+        }
+        ash::vk::QueryType::ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR => {
+            aqueduct_gpu::payloads::QueryType::AccelerationStructureSerializationSize as u32
+        }
+        _ => return,
+    };
+    // SAFETY: `cb.device` borrows the owning live AtriumDevice.
+    let dev = unsafe { &*(cb.device as *const AtriumDevice) };
+    let qp = dev
+        .query_pools
+        .lock()
+        .ok()
+        .and_then(|qps| qps.get(&query_pool).copied());
+    let Some(AtriumQueryPool {
+        id: Some(pool_id),
+        query_type: pool_qtype,
+        query_count,
+    }) = qp
+    else {
+        return;
+    };
+    if pool_qtype as u32 != wire_qtype
+        || first_query
+            .checked_add(acceleration_structure_count)
+            .is_none_or(|e| e > query_count)
+    {
+        return;
+    }
+    let Ok(as_map) = dev.acceleration_structures.lock() else { return; };
+    let mut as_ids = Vec::with_capacity(acceleration_structure_count as usize);
+    let mut buf_handles = Vec::new();
+    for i in 0..acceleration_structure_count as usize {
+        // SAFETY: `p_acceleration_structures` has `acceleration_structure_count` u64 handles.
+        let h = unsafe { std::ptr::read_unaligned(p_acceleration_structures.add(i)) };
+        let Some(rec) = (h != 0)
+            .then(|| as_map.get(&h).filter(|e| e.daemon_created))
+            .flatten()
+        else {
+            return;
+        };
+        let as_id = rec.as_id.raw();
+        if as_id == 0 {
+            return;
+        }
+        as_ids.push(as_id);
+        if rec.buffer_handle != 0 {
+            buf_handles.push(rec.buffer_handle);
+        }
+    }
+    drop(as_map);
+    for bh in buf_handles {
+        residency::push_unique_bounded(&mut cb.referenced_buffers, bh);
+    }
+    let _ = cb.frame.push_write_acceleration_structures_properties(
+        &aqueduct_gpu::WriteAccelerationStructuresPropertiesCmd {
+            query_type: wire_qtype,
+            query_pool_id: pool_id.raw(),
+            first_query,
+            as_ids,
+        },
+    );
+}
+
 /// `vkCreateRayTracingPipelinesKHR` — compile & register ray-tracing
 /// pipelines (`OP_GPU_RT_PIPELINE_CREATE`).
 ///
@@ -19020,7 +19315,15 @@ fn materialize_frame_bytes_for_submit<'a>(
         match sets.get(&p.dset_handle) {
             Some(ds) if ds.generation != p.recorded_generation => {
                 let mut tmp = aqueduct_gpu::frame::FrameBuilder::new(64 * 1024);
-                emit_descriptor_writes_raw(&mut tmp, None, p.set_index, &ds.writes, caps.descriptor_indexing);
+                let eff_writes = apply_dynamic_offsets(&ds.writes, &ds.dynamic_bindings, &p.dynamic_offsets);
+                emit_descriptor_writes_raw(
+                    &mut tmp,
+                    None,
+                    p.set_index,
+                    eff_writes.as_ref(),
+                    Some(&ds.relaxed_lifetime_bindings),
+                    caps.descriptor_indexing,
+                );
                 out.extend_from_slice(tmp.as_bytes());
             }
             _ => {
@@ -32127,5 +32430,228 @@ devices: Vec::new(),
             VK_SUCCESS
         );
         unsafe { vkDestroyDevice(dev, std::ptr::null()) };
+    }
+
+    #[test]
+    fn wave29_dynamic_descriptor_offsets_and_relaxed_array_lifetime() {
+        use ash::vk::{self, Handle};
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: false,
+            ray_query: false,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: true,
+            gpu_queries: false,
+            draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: true,
+            shader_i64_f16: false,
+            shader_i8_i16_dot: false,
+            extended_cmds: true,
+            bc_formats: false,
+            multiview_subpass: false,
+            timeline: std::sync::atomic::AtomicU64::new(0),
+            devices: Vec::new(),
+        };
+        let pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu::GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let phys: VkPhysicalDevice = (&pd as *const AtriumPhysicalDevice).cast_mut().cast();
+        let prio = [1.0f32];
+        let qci = vk::DeviceQueueCreateInfo::default().queue_priorities(&prio);
+        let req_exts = [
+            c"VK_EXT_descriptor_indexing".as_ptr(),
+            c"VK_KHR_spirv_1_4".as_ptr(),
+        ];
+        let dci = vk::DeviceCreateInfo::default()
+            .queue_create_infos(std::slice::from_ref(&qci))
+            .enabled_extension_names(&req_exts);
+        let mut dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, (&dci as *const vk::DeviceCreateInfo).cast(), std::ptr::null(), &mut dev) },
+            VK_SUCCESS
+        );
+
+        let mk_buf = |size: u64| {
+            let bci = vk::BufferCreateInfo::default()
+                .size(size)
+                .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER);
+            let mut b = 0u64;
+            assert_eq!(
+                unsafe { vkCreateBuffer(dev, (&bci as *const vk::BufferCreateInfo).cast(), std::ptr::null(), &mut b) },
+                VK_SUCCESS
+            );
+            // Attach dummy backend memory & buffer_id so residency checks inspect presence.
+            let dev_ref = unsafe { &*(dev as *const AtriumDevice) };
+            if let Ok(mut bufs) = dev_ref.buffers.lock() {
+                if let Some(entry) = bufs.get_mut(&b) {
+                    entry.memory = Some(1);
+                    entry.buffer_id = Some(aqueduct_gpu::ids::ResourceId(b as u32));
+                }
+            }
+            b
+        };
+        let b_dyn_u = mk_buf(4096);
+        let b_dyn_s0 = mk_buf(4096);
+        let b_dyn_s1 = mk_buf(4096);
+        let b_arr_live = mk_buf(4096);
+        let b_arr_dead = mk_buf(4096);
+
+        // Intentionally register binding 5 before binding 1 to verify ascending-binding sort.
+        let bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(5)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC)
+                .descriptor_count(2)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(7)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(2)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        ];
+        let bflags = [
+            vk::DescriptorBindingFlags::empty(),
+            vk::DescriptorBindingFlags::empty(),
+            vk::DescriptorBindingFlags::PARTIALLY_BOUND,
+        ];
+        let mut bf_ci = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&bflags);
+        let dsl_ci = vk::DescriptorSetLayoutCreateInfo::default()
+            .bindings(&bindings)
+            .push_next(&mut bf_ci);
+        let mut dsl = 0u64;
+        assert_eq!(
+            unsafe { vkCreateDescriptorSetLayout(dev, (&dsl_ci as *const vk::DescriptorSetLayoutCreateInfo).cast(), std::ptr::null(), &mut dsl) },
+            VK_SUCCESS
+        );
+
+        let pool_sizes = [
+            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).descriptor_count(1),
+            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC).descriptor_count(2),
+            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(2),
+        ];
+        let dpci = vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&pool_sizes);
+        let mut dpool = 0u64;
+        assert_eq!(
+            unsafe { vkCreateDescriptorPool(dev, (&dpci as *const vk::DescriptorPoolCreateInfo).cast(), std::ptr::null(), &mut dpool) },
+            VK_SUCCESS
+        );
+        let dsl_handle = vk::DescriptorSetLayout::from_raw(dsl);
+        let dsai = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(vk::DescriptorPool::from_raw(dpool))
+            .set_layouts(std::slice::from_ref(&dsl_handle));
+        let mut dset = 0u64;
+        assert_eq!(
+            unsafe { vkAllocateDescriptorSets(dev, (&dsai as *const vk::DescriptorSetAllocateInfo).cast(), &mut dset) },
+            VK_SUCCESS
+        );
+
+        let bi_u = [vk::DescriptorBufferInfo::default().buffer(vk::Buffer::from_raw(b_dyn_u)).offset(64).range(256)];
+        let bi_s = [
+            vk::DescriptorBufferInfo::default().buffer(vk::Buffer::from_raw(b_dyn_s0)).offset(128).range(512),
+            vk::DescriptorBufferInfo::default().buffer(vk::Buffer::from_raw(b_dyn_s1)).offset(256).range(512),
+        ];
+        let bi_arr = [
+            vk::DescriptorBufferInfo::default().buffer(vk::Buffer::from_raw(b_arr_live)).offset(0).range(256),
+            vk::DescriptorBufferInfo::default().buffer(vk::Buffer::from_raw(b_arr_dead)).offset(0).range(256),
+        ];
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(vk::DescriptorSet::from_raw(dset))
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+                .buffer_info(&bi_u),
+            vk::WriteDescriptorSet::default()
+                .dst_set(vk::DescriptorSet::from_raw(dset))
+                .dst_binding(5)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER_DYNAMIC)
+                .buffer_info(&bi_s),
+            vk::WriteDescriptorSet::default()
+                .dst_set(vk::DescriptorSet::from_raw(dset))
+                .dst_binding(7)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&bi_arr),
+        ];
+        unsafe { vkUpdateDescriptorSets(dev, writes.len() as u32, writes.as_ptr().cast(), 0, std::ptr::null()) };
+
+        let mut cp = 0u64;
+        assert_eq!(unsafe { vkCreateCommandPool(dev, (&vk::CommandPoolCreateInfo::default() as *const vk::CommandPoolCreateInfo).cast(), std::ptr::null(), &mut cp) }, VK_SUCCESS);
+        let mut cb: VkCommandBuffer = std::ptr::null_mut();
+        let cbai = vk::CommandBufferAllocateInfo::default()
+            .command_pool(vk::CommandPool::from_raw(cp))
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        assert_eq!(unsafe { vkAllocateCommandBuffers(dev, (&cbai as *const vk::CommandBufferAllocateInfo).cast(), &mut cb) }, VK_SUCCESS);
+        assert_eq!(unsafe { vkBeginCommandBuffer(cb, (&vk::CommandBufferBeginInfo::default() as *const vk::CommandBufferBeginInfo).cast()) }, VK_SUCCESS);
+        let dyn_offs = [32u32, 640u32, 1024u32];
+        unsafe {
+            vkCmdBindDescriptorSets(
+                cb,
+                vk::PipelineBindPoint::COMPUTE.as_raw() as u32,
+                0,
+                0,
+                1,
+                &dset,
+                dyn_offs.len() as u32,
+                dyn_offs.as_ptr(),
+            );
+        }
+        assert_eq!(unsafe { vkEndCommandBuffer(cb) }, VK_SUCCESS);
+
+        // Destroy unused array element 1 (`b_arr_dead`) before submit residency validation.
+        unsafe { vkDestroyBuffer(dev, b_arr_dead, std::ptr::null()) };
+
+        let dev_ref = unsafe { &*(dev as *const AtriumDevice) };
+        let cb_ref = unsafe { &*(cb as *const AtriumCommandBuffer) };
+        assert!(validate_cmdbuf_resources_live(dev_ref, cb_ref));
+        assert!(!cb_ref.referenced_buffers.contains(&b_arr_dead));
+
+        let mut seen = Vec::new();
+        let mut dec = aqueduct_gpu::frame::FrameDecoder::new(cb_ref.frame.as_bytes());
+        while let Some((op, body)) = dec.next().unwrap() {
+            match op {
+                aqueduct_gpu::opcodes::FrameOp::BindDescriptors => {
+                    let bdc = aqueduct_gpu::frame::BindDescriptorsCmd::from_bytes(body).unwrap();
+                    for w in bdc.writes {
+                        seen.push((w.binding, w.offset));
+                    }
+                }
+                aqueduct_gpu::opcodes::FrameOp::BindDescriptorArray => {
+                    let arr = aqueduct_gpu::frame::BindDescriptorArrayCmd::from_bytes(body).unwrap();
+                    for (i, w) in arr.entries.iter().enumerate() {
+                        seen.push((arr.binding + arr.first_array_element + i as u32, w.offset));
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(seen.contains(&(1, 64 + 32)), "binding 1 expected static 64 + dyn 32: {seen:?}");
+        assert!(seen.contains(&(5, 128 + 640)), "binding 5[0] expected 128 + 640: {seen:?}");
+        assert!(seen.contains(&(6, 256 + 1024)), "binding 5[1] expected 256 + 1024: {seen:?}");
+
+        unsafe {
+            vkDestroyCommandPool(dev, cp, std::ptr::null());
+            vkDestroyDescriptorPool(dev, dpool, std::ptr::null());
+            vkDestroyDescriptorSetLayout(dev, dsl, std::ptr::null());
+            vkDestroyBuffer(dev, b_dyn_u, std::ptr::null());
+            vkDestroyBuffer(dev, b_dyn_s0, std::ptr::null());
+            vkDestroyBuffer(dev, b_dyn_s1, std::ptr::null());
+            vkDestroyBuffer(dev, b_arr_live, std::ptr::null());
+            vkDestroyDevice(dev, std::ptr::null());
+        }
     }
 }

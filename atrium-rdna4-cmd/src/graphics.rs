@@ -1595,9 +1595,17 @@ pub struct RenderPassBuilder {
     ps_view_index_sgpr_offset: Option<u8>,
     active_occlusion_queries: u32,
     deferred_flush_pending: bool,
+    deferred_db_flush: bool,
     rast_tune: bool,
     binning_enabled: bool,
     preamble_emitted: bool,
+    draw_state_dedup: bool,
+    last_index_type: Option<IndexType>,
+    last_instance_count: Option<u32>,
+    last_first_vertex: Option<u32>,
+    last_first_instance: Option<u32>,
+    last_draw_id_zeroed: bool,
+    last_stencil_enable: bool,
 }
 
 impl Default for RenderPassBuilder {
@@ -1626,10 +1634,34 @@ impl RenderPassBuilder {
             ps_view_index_sgpr_offset: None,
             active_occlusion_queries: 0,
             deferred_flush_pending: false,
+            deferred_db_flush: false,
             rast_tune: false,
             binning_enabled: true,
             preamble_emitted: false,
+            draw_state_dedup: false,
+            last_index_type: None,
+            last_instance_count: None,
+            last_first_vertex: None,
+            last_first_instance: None,
+            last_draw_id_zeroed: false,
+            last_stencil_enable: false,
         }
+    }
+
+    /// Enable or disable per-pass PM4 draw-state deduplication (`VGT_INDEX_TYPE`,
+    /// `NUM_INSTANCES`, and unchanged `first_instance`/`draw_id` user SGPRs).
+    pub fn set_draw_state_dedup(&mut self, enabled: bool) -> &mut Self {
+        self.draw_state_dedup = enabled;
+        self
+    }
+
+    fn reset_draw_state_cache(&mut self) {
+        self.last_index_type = None;
+        self.last_instance_count = None;
+        self.last_first_vertex = None;
+        self.last_first_instance = None;
+        self.last_draw_id_zeroed = false;
+        self.last_stencil_enable = false;
     }
 
     /// Enable GFX12 rasterizer/DB tuning (`PA_SC_MODE_CNTL_1` walk-fence / SE prim-discard
@@ -1829,7 +1861,9 @@ impl RenderPassBuilder {
         self.color_formats = desc.color_attachments.iter().map(|a| a.format).collect();
         self.depth_format = desc.depth_stencil.map(|d| d.format);
         self.db_written_since_flush = false;
+        self.deferred_db_flush = false;
         self.active_occlusion_queries = 0;
+        self.reset_draw_state_cache();
         Ok(self)
     }
 
@@ -2193,7 +2227,17 @@ impl RenderPassBuilder {
             }
         }
         // Flush prior DB depth/stencil writes before changing DB pipeline state.
-        self.flush_db_if_dirty();
+        // On GFX12 depth-only passes without stencil, DB cache writes stay coherent across
+        // consecutive draws on the same Z attachment.
+        let need_db_flush = if self.draw_state_dedup {
+            self.depth_format.is_some_and(DepthStencilFormat::has_stencil)
+                && (self.last_stencil_enable || s.depth_stencil.stencil_test_enable)
+        } else {
+            true
+        };
+        if need_db_flush {
+            self.flush_db_if_dirty();
+        }
 
         // Rasterizer & primitive restart
         let (cull_front, cull_back) = match s.rasterizer.cull_mode {
@@ -2484,6 +2528,8 @@ impl RenderPassBuilder {
         self.vs_draw_index_sgpr_offset = s.vs_draw_index_sgpr_offset;
         self.vs_view_index_sgpr_offset = s.vs_view_index_sgpr_offset;
         self.ps_view_index_sgpr_offset = s.ps_view_index_sgpr_offset;
+        self.reset_draw_state_cache();
+        self.last_stencil_enable = s.depth_stencil.stencil_test_enable;
         Ok(self)
     }
 
@@ -2607,6 +2653,22 @@ impl RenderPassBuilder {
         }
         self.g
             .regs(SPI_SHADER_USER_DATA_GS_0 + start_idx * 4, values);
+        let end_idx = start_idx + values.len() as u32;
+        if let Some(base) = self.vs_base_vertex_sgpr_offset {
+            let b = u32::from(base);
+            if start_idx <= b && b < end_idx {
+                self.last_first_vertex = None;
+            }
+            if start_idx <= b + 1 && (b + 1) < end_idx {
+                self.last_first_instance = None;
+            }
+        }
+        if let Some(draw_id) = self.vs_draw_index_sgpr_offset {
+            let d = u32::from(draw_id);
+            if start_idx <= d && d < end_idx {
+                self.last_draw_id_zeroed = false;
+            }
+        }
         Ok(self)
     }
 
@@ -2653,20 +2715,76 @@ impl RenderPassBuilder {
         if !self.in_render_pass || !self.has_pipeline {
             return Err("draw requires an active render pass and bound pipeline");
         }
-        match (self.vs_base_vertex_sgpr_offset, self.vs_draw_index_sgpr_offset) {
-            (Some(base), Some(draw_id)) if draw_id == base + 2 => {
-                self.set_vs_user_sgprs(u32::from(base), &[first_vertex, first_instance, 0])?;
-            }
-            (base, draw_id) => {
-                if let Some(off) = base {
-                    self.set_vs_user_sgprs(u32::from(off), &[first_vertex, first_instance])?;
+        if self.draw_state_dedup {
+            let need_fv =
+                self.vs_base_vertex_sgpr_offset.is_some() && self.last_first_vertex != Some(first_vertex);
+            let need_fi = self.vs_base_vertex_sgpr_offset.is_some()
+                && self.last_first_instance != Some(first_instance);
+            let need_di = self.vs_draw_index_sgpr_offset.is_some() && !self.last_draw_id_zeroed;
+            match (self.vs_base_vertex_sgpr_offset, self.vs_draw_index_sgpr_offset) {
+                (Some(base), Some(draw_id)) if draw_id == base + 2 => {
+                    if need_fv && need_fi && need_di {
+                        self.set_vs_user_sgprs(u32::from(base), &[first_vertex, first_instance, 0])?;
+                    } else if need_fv && need_fi {
+                        self.set_vs_user_sgprs(u32::from(base), &[first_vertex, first_instance])?;
+                    } else if need_fi && need_di {
+                        self.set_vs_user_sgprs(u32::from(base) + 1, &[first_instance, 0])?;
+                    } else {
+                        if need_fv {
+                            self.set_vs_user_sgprs(u32::from(base), &[first_vertex])?;
+                        }
+                        if need_fi {
+                            self.set_vs_user_sgprs(u32::from(base) + 1, &[first_instance])?;
+                        }
+                        if need_di {
+                            self.set_vs_user_sgprs(u32::from(draw_id), &[0])?;
+                        }
+                    }
                 }
-                if let Some(off) = draw_id {
-                    self.set_vs_user_sgprs(u32::from(off), &[0])?;
+                (base, draw_id) => {
+                    if let Some(off) = base {
+                        if need_fv && need_fi {
+                            self.set_vs_user_sgprs(u32::from(off), &[first_vertex, first_instance])?;
+                        } else if need_fv {
+                            self.set_vs_user_sgprs(u32::from(off), &[first_vertex])?;
+                        } else if need_fi {
+                            self.set_vs_user_sgprs(u32::from(off) + 1, &[first_instance])?;
+                        }
+                    }
+                    if need_di {
+                        if let Some(off) = draw_id {
+                            self.set_vs_user_sgprs(u32::from(off), &[0])?;
+                        }
+                    }
                 }
             }
+            if self.vs_base_vertex_sgpr_offset.is_some() {
+                self.last_first_vertex = Some(first_vertex);
+                self.last_first_instance = Some(first_instance);
+            }
+            if self.vs_draw_index_sgpr_offset.is_some() {
+                self.last_draw_id_zeroed = true;
+            }
+            if self.last_instance_count != Some(instance_count) {
+                self.g.packet(op::NUM_INSTANCES, &[instance_count]);
+                self.last_instance_count = Some(instance_count);
+            }
+        } else {
+            match (self.vs_base_vertex_sgpr_offset, self.vs_draw_index_sgpr_offset) {
+                (Some(base), Some(draw_id)) if draw_id == base + 2 => {
+                    self.set_vs_user_sgprs(u32::from(base), &[first_vertex, first_instance, 0])?;
+                }
+                (base, draw_id) => {
+                    if let Some(off) = base {
+                        self.set_vs_user_sgprs(u32::from(off), &[first_vertex, first_instance])?;
+                    }
+                    if let Some(off) = draw_id {
+                        self.set_vs_user_sgprs(u32::from(off), &[0])?;
+                    }
+                }
+            }
+            self.g.packet(op::NUM_INSTANCES, &[instance_count]);
         }
-        self.g.packet(op::NUM_INSTANCES, &[instance_count]);
         self.g.packet(op::DRAW_INDEX_AUTO, &[vertex_count, 2]);
         self.mark_db_draw();
         Ok(self)
@@ -2693,26 +2811,72 @@ impl RenderPassBuilder {
         if !valid_va(index_va, align, byte_size.max(align)) {
             return Err("invalid index buffer VA or alignment");
         }
-        match (self.vs_base_vertex_sgpr_offset, self.vs_draw_index_sgpr_offset) {
-            (Some(base), Some(draw_id)) if draw_id == base + 2 => {
-                // For indexed draws without explicit vertexOffset, caller sets vertexOffset via user SGPRs
-                // or updates first_instance and gl_DrawID = 0 cleanly.
-                self.set_vs_user_sgprs(u32::from(base) + 1, &[first_instance, 0])?;
-            }
-            (base, draw_id) => {
-                if let Some(off) = base {
-                    self.set_vs_user_sgprs(u32::from(off) + 1, &[first_instance])?;
+        if self.draw_state_dedup {
+            let need_fi = self.vs_base_vertex_sgpr_offset.is_some()
+                && self.last_first_instance != Some(first_instance);
+            let need_di = self.vs_draw_index_sgpr_offset.is_some() && !self.last_draw_id_zeroed;
+            match (self.vs_base_vertex_sgpr_offset, self.vs_draw_index_sgpr_offset) {
+                (Some(base), Some(draw_id)) if draw_id == base + 2 => {
+                    if need_fi && need_di {
+                        self.set_vs_user_sgprs(u32::from(base) + 1, &[first_instance, 0])?;
+                    } else if need_fi {
+                        self.set_vs_user_sgprs(u32::from(base) + 1, &[first_instance])?;
+                    } else if need_di {
+                        self.set_vs_user_sgprs(u32::from(draw_id), &[0])?;
+                    }
                 }
-                if let Some(off) = draw_id {
-                    self.set_vs_user_sgprs(u32::from(off), &[0])?;
+                (base, draw_id) => {
+                    if need_fi {
+                        if let Some(off) = base {
+                            self.set_vs_user_sgprs(u32::from(off) + 1, &[first_instance])?;
+                        }
+                    }
+                    if need_di {
+                        if let Some(off) = draw_id {
+                            self.set_vs_user_sgprs(u32::from(off), &[0])?;
+                        }
+                    }
                 }
             }
+            if self.vs_base_vertex_sgpr_offset.is_some() {
+                self.last_first_instance = Some(first_instance);
+            }
+            if self.vs_draw_index_sgpr_offset.is_some() {
+                self.last_draw_id_zeroed = true;
+            }
+            if self.last_index_type != Some(index_type) {
+                self.g.packet(
+                    op::SET_UCONFIG_REG_INDEX,
+                    &[((VGT_INDEX_TYPE - UC_BASE) / 4) | (2 << 28), index_type as u32],
+                );
+                self.last_index_type = Some(index_type);
+            }
+            if self.last_instance_count != Some(instance_count) {
+                self.g.packet(op::NUM_INSTANCES, &[instance_count]);
+                self.last_instance_count = Some(instance_count);
+            }
+        } else {
+            match (self.vs_base_vertex_sgpr_offset, self.vs_draw_index_sgpr_offset) {
+                (Some(base), Some(draw_id)) if draw_id == base + 2 => {
+                    // For indexed draws without explicit vertexOffset, caller sets vertexOffset via user SGPRs
+                    // or updates first_instance and gl_DrawID = 0 cleanly.
+                    self.set_vs_user_sgprs(u32::from(base) + 1, &[first_instance, 0])?;
+                }
+                (base, draw_id) => {
+                    if let Some(off) = base {
+                        self.set_vs_user_sgprs(u32::from(off) + 1, &[first_instance])?;
+                    }
+                    if let Some(off) = draw_id {
+                        self.set_vs_user_sgprs(u32::from(off), &[0])?;
+                    }
+                }
+            }
+            self.g.packet(
+                op::SET_UCONFIG_REG_INDEX,
+                &[((VGT_INDEX_TYPE - UC_BASE) / 4) | (2 << 28), index_type as u32],
+            );
+            self.g.packet(op::NUM_INSTANCES, &[instance_count]);
         }
-        self.g.packet(
-            op::SET_UCONFIG_REG_INDEX,
-            &[((VGT_INDEX_TYPE - UC_BASE) / 4) | (2 << 28), index_type as u32],
-        );
-        self.g.packet(op::NUM_INSTANCES, &[instance_count]);
         self.g.packet(
             op::DRAW_INDEX_2,
             &[
@@ -2767,6 +2931,7 @@ impl RenderPassBuilder {
         let base_vtx_reg = base_sgpr_sh.unwrap_or(0);
         let base_inst_reg = base_sgpr_sh.map_or(0, |r| r + 1);
 
+        self.reset_draw_state_cache();
         self.g.packet(
             op::SET_BASE,
             &[1, indirect_va as u32, (indirect_va >> 32) as u32],
@@ -2841,6 +3006,7 @@ impl RenderPassBuilder {
         let base_vtx_reg = base_sgpr_sh.unwrap_or(0);
         let base_inst_reg = base_sgpr_sh.map_or(0, |r| r + 1);
 
+        self.reset_draw_state_cache();
         self.g.packet(
             op::SET_UCONFIG_REG_INDEX,
             &[((VGT_INDEX_TYPE - UC_BASE) / 4) | (2 << 28), index_type as u32],
@@ -2848,6 +3014,7 @@ impl RenderPassBuilder {
         self.g
             .packet(op::INDEX_BASE, &[index_va as u32, (index_va >> 32) as u32]);
         self.g.packet(op::INDEX_BUFFER_SIZE, &[max_index_count]);
+        self.reset_draw_state_cache();
         self.g.packet(
             op::SET_BASE,
             &[1, indirect_va as u32, (indirect_va >> 32) as u32],
@@ -2931,6 +3098,7 @@ impl RenderPassBuilder {
         let count_indirect_enable = 1u32 << 30;
         let word5 = draw_id_reg | count_indirect_enable | draw_index_enable;
 
+        self.reset_draw_state_cache();
         self.g.packet(
             op::SET_BASE,
             &[1, indirect_va as u32, (indirect_va >> 32) as u32],
@@ -2967,6 +3135,7 @@ impl RenderPassBuilder {
         if max_draw_count == 0 {
             return Ok(self);
         }
+        self.reset_draw_state_cache();
         self.emit_indirect_multi(
             op::DRAW_INDIRECT_MULTI,
             indirect_va,
@@ -3009,6 +3178,7 @@ impl RenderPassBuilder {
         if max_draw_count == 0 {
             return Ok(self);
         }
+        self.reset_draw_state_cache();
         self.g.packet(
             op::SET_UCONFIG_REG_INDEX,
             &[((VGT_INDEX_TYPE - UC_BASE) / 4) | (2 << 28), index_type as u32],
@@ -3183,7 +3353,7 @@ impl RenderPassBuilder {
         const PS_PARTIAL_FLUSH: u32 = 16;
         const DB_CACHE_FLUSH_AND_INV: u32 = 42;
         self.g.packet(op::EVENT_WRITE, &[PS_PARTIAL_FLUSH | (4 << 8)]);
-        if self.depth_format.is_some() {
+        if !defer_cache_flush && self.depth_format.is_some() {
             self.g.packet(op::EVENT_WRITE, &[DB_CACHE_FLUSH_AND_INV]);
         }
         self.db_written_since_flush = false;
@@ -3194,17 +3364,25 @@ impl RenderPassBuilder {
         self.in_render_pass = false;
         self.pass_ended = true;
         if defer_cache_flush {
+            self.deferred_db_flush = self.depth_format.is_some();
             self.deferred_flush_pending = true;
         } else {
+            self.deferred_db_flush = false;
             self.flush_caches()?;
         }
         Ok(self)
     }
 
-    /// Flush CB caches (`CACHE_FLUSH_AND_INV_EVENT` + `ACQUIRE_MEM` `acquire_all`) after a
-    /// [`Self::end_render_pass_deferred_flush`] / trailing timestamp sequence.
+    /// Flush CB/DB caches (`DB_CACHE_FLUSH_AND_INV` when deferred + `CACHE_FLUSH_AND_INV_EVENT`
+    /// + `ACQUIRE_MEM` `acquire_all`) after a [`Self::end_render_pass_deferred_flush`] / trailing
+    /// timestamp sequence.
     pub fn flush_caches(&mut self) -> Result<&mut Self, &'static str> {
+        const DB_CACHE_FLUSH_AND_INV: u32 = 42;
         const CACHE_FLUSH_AND_INV_EVENT: u32 = 22;
+        if self.deferred_db_flush {
+            self.g.packet(op::EVENT_WRITE, &[DB_CACHE_FLUSH_AND_INV]);
+            self.deferred_db_flush = false;
+        }
         self.g.packet(op::EVENT_WRITE, &[CACHE_FLUSH_AND_INV_EVENT]);
         self.g.0.acquire_all();
         self.deferred_flush_pending = false;
@@ -5631,5 +5809,194 @@ mod tests {
             .filter_map(|(op, body)| (op == op::SET_CONTEXT_REG && body.len() == 2 && body[0] == db_reg).then(|| body[1]))
             .last();
         assert_eq!(last_color_db, Some(1 << 4));
+    }
+
+    #[test]
+    fn draw_state_dedup_elides_redundant_index_type_instances_and_sgprs() {
+        let mut pipe = base_pipeline();
+        pipe.vs_base_vertex_sgpr_offset = Some(4);
+        pipe.vs_draw_index_sgpr_offset = Some(6);
+        pipe.vs_user_sgprs = vec![0; 7];
+
+        let ib_va = 0x4000_0000u64;
+        let indirect_va = 0x5000_0000u64;
+
+        let mut rp = RenderPassBuilder::new();
+        rp.set_draw_state_dedup(true)
+            .begin_render_pass(&base_render_pass(64, 64))
+            .unwrap()
+            .set_pipeline(&pipe)
+            .unwrap()
+            // Two identical indexed draws: VGT_INDEX_TYPE & NUM_INSTANCES emitted once, DRAW_INDEX_2 twice.
+            .draw_indexed(ib_va, IndexType::U32, 6, 6, 1, 0)
+            .unwrap()
+            .draw_indexed(ib_va, IndexType::U32, 6, 6, 1, 0)
+            .unwrap()
+            // Changing index_type, instance_count, and first_instance re-emits them.
+            .draw_indexed(ib_va, IndexType::U16, 6, 6, 2, 3)
+            .unwrap()
+            // set_pipeline and draw_indexed_indirect invalidate cached state for subsequent draws.
+            .set_pipeline(&pipe)
+            .unwrap()
+            .draw_indexed(ib_va, IndexType::U16, 6, 6, 2, 3)
+            .unwrap()
+            .draw_indexed_indirect(ib_va, IndexType::U32, 6, indirect_va, 1, 20)
+            .unwrap()
+            .draw_indexed(ib_va, IndexType::U32, 6, 6, 2, 3)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        let idx_type_reg = (VGT_INDEX_TYPE - UC_BASE) / 4;
+        let count_vgt_idx = pkts
+            .iter()
+            .filter(|(opc, body)| *opc == op::SET_UCONFIG_REG_INDEX && (body[0] & 0x0fff_ffff) == idx_type_reg)
+            .count();
+        let count_num_inst = pkts.iter().filter(|(opc, _)| *opc == op::NUM_INSTANCES).count();
+        let count_draw_idx = pkts.iter().filter(|(opc, _)| *opc == op::DRAW_INDEX_2).count();
+        let gs4_sh_reg = (SPI_SHADER_USER_DATA_GS_0 + 5 * 4 - SH_BASE) / 4;
+        let count_first_inst_writes = pkts
+            .iter()
+            .filter(|(opc, body)| {
+                *opc == op::SET_SH_REG && body[0] <= gs4_sh_reg && gs4_sh_reg < body[0] + (body.len() as u32 - 1)
+            })
+            .count();
+
+        // Expected VGT_INDEX_TYPE emissions:
+        // draw 1 (U32), draw 3 (U16), draw 4 after set_pipeline (U16), indirect (U32), draw 5 after indirect (U32) = 5.
+        assert_eq!(count_vgt_idx, 5);
+        // Expected NUM_INSTANCES emissions: draw 1, draw 3, draw 4 (after set_pipeline), draw 5 (after indirect) = 4.
+        assert_eq!(count_num_inst, 4);
+        assert_eq!(count_draw_idx, 5);
+        // 2 set_pipeline bulk writes + 4 draw updates (draw 1, draw 3, draw 4, draw 5; draw 2 elided) = 6.
+        assert_eq!(count_first_inst_writes, 6);
+    }
+
+    #[test]
+    fn deferred_flush_defers_db_cache_flush_until_after_trailing_timestamp() {
+        let mut desc = base_render_pass(64, 64);
+        desc.depth_stencil = Some(DepthStencilAttachment {
+            z_read_va: 0x3000_0000,
+            z_write_va: 0x3000_0000,
+            stencil_read_va: None,
+            stencil_write_va: None,
+            format: DepthStencilFormat::D32Sfloat,
+            width: 64,
+            height: 64,
+            sample_count: 1,
+        });
+        let mut rp = RenderPassBuilder::new();
+        rp.begin_render_pass(&desc)
+            .unwrap()
+            .set_pipeline(&base_pipeline())
+            .unwrap()
+            .draw(3, 1, 0, 0)
+            .unwrap()
+            .end_render_pass_deferred_flush()
+            .unwrap()
+            .write_timestamp(0x4000_0000)
+            .unwrap()
+            .flush_caches()
+            .unwrap();
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        let pos = |pred: &dyn Fn(&(u32, &[u32])) -> bool| {
+            pkts.iter().position(pred).expect("missing expected packet")
+        };
+        let ps_flush_pos = pos(&|(opc, b)| *opc == op::EVENT_WRITE && b.first() == Some(&(16 | (4 << 8))));
+        let ts_pos = pos(&|(opc, _)| *opc == op::RELEASE_MEM);
+        let db_flush_pos = pos(&|(opc, b)| *opc == op::EVENT_WRITE && b.first() == Some(&42));
+        let cb_flush_pos = pos(&|(opc, b)| *opc == op::EVENT_WRITE && b.first() == Some(&22));
+        assert!(ps_flush_pos < ts_pos, "PS_PARTIAL_FLUSH must precede trailing timestamp");
+        assert!(ts_pos < db_flush_pos, "DB_CACHE_FLUSH_AND_INV must be deferred past timestamp");
+        assert!(db_flush_pos < cb_flush_pos, "DB flush should precede CB cache flush in flush_caches");
+    }
+
+    #[test]
+    fn dedup_skips_intra_pass_db_flush_on_depth_only_but_keeps_for_stencil() {
+        let mut depth_desc = base_render_pass(64, 64);
+        depth_desc.depth_stencil = Some(DepthStencilAttachment {
+            z_read_va: 0x3000_0000,
+            z_write_va: 0x3000_0000,
+            stencil_read_va: None,
+            stencil_write_va: None,
+            format: DepthStencilFormat::D32Sfloat,
+            width: 64,
+            height: 64,
+            sample_count: 1,
+        });
+        let mut clear_p = base_pipeline();
+        clear_p.depth_stencil.depth_test_enable = true;
+        clear_p.depth_stencil.depth_write_enable = true;
+        clear_p.depth_stencil.depth_compare_op = CompareOp::Always;
+
+        let mut draw_p = base_pipeline();
+        draw_p.depth_stencil.depth_test_enable = true;
+        draw_p.depth_stencil.depth_write_enable = true;
+        draw_p.depth_stencil.depth_compare_op = CompareOp::Less;
+
+        let mut rp = RenderPassBuilder::new();
+        rp.set_draw_state_dedup(true)
+            .begin_render_pass(&depth_desc)
+            .unwrap()
+            .set_pipeline(&clear_p)
+            .unwrap()
+            .draw(3, 1, 0, 0)
+            .unwrap()
+            .set_pipeline(&draw_p)
+            .unwrap()
+            .draw_indexed(0x2800_0000, IndexType::U32, 6, 6, 1, 0)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        let draw0 = pkts
+            .iter()
+            .position(|(opc, _)| *opc == op::DRAW_INDEX_AUTO)
+            .expect("clear draw");
+        let draw1 = pkts
+            .iter()
+            .position(|(opc, _)| *opc == op::DRAW_INDEX_2)
+            .expect("indexed draw");
+        assert!(draw0 < draw1);
+        let between_depth_only = &pkts[draw0..draw1];
+        assert!(
+            !between_depth_only.contains(&(op::EVENT_WRITE, &[42][..])),
+            "depth-only set_pipeline transition should skip redundant intra-pass DB_CACHE_FLUSH_AND_INV"
+        );
+
+        let mut ds_desc = depth_desc;
+        ds_desc.depth_stencil.as_mut().unwrap().format = DepthStencilFormat::D32SfloatS8Uint;
+        ds_desc.depth_stencil.as_mut().unwrap().stencil_read_va = Some(0x3010_0000);
+        ds_desc.depth_stencil.as_mut().unwrap().stencil_write_va = Some(0x3010_0000);
+        let mut s_write = clear_p;
+        s_write.depth_stencil.stencil_test_enable = true;
+        let mut s_test = draw_p;
+        s_test.depth_stencil.stencil_test_enable = true;
+
+        let mut rp2 = RenderPassBuilder::new();
+        rp2.set_draw_state_dedup(true)
+            .begin_render_pass(&ds_desc)
+            .unwrap()
+            .set_pipeline(&s_write)
+            .unwrap()
+            .draw(3, 1, 0, 0)
+            .unwrap()
+            .set_pipeline(&s_test)
+            .unwrap()
+            .draw_indexed(0x2800_0000, IndexType::U32, 6, 6, 1, 0)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw2 = rp2.into_dwords().unwrap();
+        let pkts2 = packets(&dw2);
+        let s_draw0 = pkts2.iter().position(|(opc, _)| *opc == op::DRAW_INDEX_AUTO).unwrap();
+        let s_draw1 = pkts2.iter().position(|(opc, _)| *opc == op::DRAW_INDEX_2).unwrap();
+        let between_stencil = &pkts2[s_draw0..s_draw1];
+        assert!(between_stencil.contains(&(op::EVENT_WRITE, &[16 | (4 << 8)][..])));
+        assert!(between_stencil.contains(&(op::EVENT_WRITE, &[42][..])));
     }
 }

@@ -421,6 +421,10 @@ pub enum FrameOp {
     BuildAccelerationStructures = 0x00A0,
     /// Dispatch ray-tracing shader grid (`vkCmdTraceRaysKHR`).
     TraceRays       = 0x00A1,
+    /// Copy or compact an acceleration structure (`vkCmdCopyAccelerationStructureKHR`).
+    CopyAccelerationStructure = 0x00A2,
+    /// Write acceleration structure query properties (`vkCmdWriteAccelerationStructuresPropertiesKHR`).
+    WriteAccelerationStructuresProperties = 0x00A3,
 
     /// Reset a range of queries in a query pool (`vkCmdResetQueryPool`).
     ResetQueryPool  = 0x00B0,
@@ -498,6 +502,8 @@ impl FrameOp {
             0x0090 => FrameOp::HostSplit,
             0x00A0 => FrameOp::BuildAccelerationStructures,
             0x00A1 => FrameOp::TraceRays,
+            0x00A2 => FrameOp::CopyAccelerationStructure,
+            0x00A3 => FrameOp::WriteAccelerationStructuresProperties,
             0x00B0 => FrameOp::ResetQueryPool,
             0x00B1 => FrameOp::WriteTimestamp,
             0x00B2 => FrameOp::BeginQuery,
@@ -567,6 +573,8 @@ impl FrameOp {
         FrameOp::HostSplit,
         FrameOp::BuildAccelerationStructures,
         FrameOp::TraceRays,
+        FrameOp::CopyAccelerationStructure,
+        FrameOp::WriteAccelerationStructuresProperties,
         FrameOp::ResetQueryPool,
         FrameOp::WriteTimestamp,
         FrameOp::BeginQuery,
@@ -617,6 +625,8 @@ impl FrameOp {
             | FrameOp::HostSplit
             | FrameOp::BuildAccelerationStructures
             | FrameOp::TraceRays
+            | FrameOp::CopyAccelerationStructure
+            | FrameOp::WriteAccelerationStructuresProperties
             | FrameOp::ResetQueryPool
             | FrameOp::CopyQueryPoolResults => false,
 

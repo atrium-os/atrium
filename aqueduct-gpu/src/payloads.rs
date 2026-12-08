@@ -1266,6 +1266,23 @@ pub enum QueryType {
     Occlusion = 0,
     /// Timestamp query (`VK_QUERY_TYPE_TIMESTAMP`).
     Timestamp = 1,
+    /// Acceleration structure compacted byte size (`VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR`).
+    AccelerationStructureCompactedSize = 2,
+    /// Acceleration structure serialized byte size (`VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR`).
+    AccelerationStructureSerializationSize = 3,
+}
+
+impl QueryType {
+    /// Convert a wire tag (`u32`) to a `QueryType`.
+    pub const fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Occlusion),
+            1 => Some(Self::Timestamp),
+            2 => Some(Self::AccelerationStructureCompactedSize),
+            3 => Some(Self::AccelerationStructureSerializationSize),
+            _ => None,
+        }
+    }
 }
 
 /// Client → server: create a GPU query pool (`OP_GPU_QUERY_POOL_CREATE`).

@@ -840,3 +840,87 @@ fn ray_query_array_dynamic_indexing_interp() {
     assert_eq!(u32::from_le_bytes(out[0..4].try_into().unwrap()), 1);
     assert_eq!(u32::from_le_bytes(out[4..8].try_into().unwrap()), 1);
 }
+
+#[test]
+fn bare_ray_query_load_store_aliases_slot_for_wrapper_calls() {
+    use atrium_gir::{build::build, verify};
+    use atrium_spv_ir as spv;
+    use std::collections::HashMap;
+
+    let rq_ty = spv::Type::RayQuery;
+    let rq_ptr_ty = spv::Type::Pointer(spv::StorageClass::Function, Box::new(rq_ty.clone()));
+    let ptr1 = spv::Value { id: spv::ValueId(1), ty: rq_ptr_ty.clone() };
+    let ptr2 = spv::Value { id: spv::ValueId(2), ty: rq_ptr_ty };
+    let bare = spv::Value { id: spv::ValueId(3), ty: rq_ty };
+    let proceeded = spv::Value { id: spv::ValueId(4), ty: spv::Type::Bool };
+
+    let mk = |res: Option<spv::Value>, op: spv::Op| spv::Inst {
+        result: res,
+        op,
+        source_spirv_offset: 0,
+    };
+    let mut blocks = HashMap::new();
+    blocks.insert(
+        spv::BlockId(0),
+        spv::Block {
+            id: spv::BlockId(0),
+            kind: spv::BlockKind::Linear,
+            insts: vec![
+                mk(Some(ptr1.clone()), spv::Op::LocalAlloc { offset: 0, bytes: 16 }),
+                mk(Some(ptr2.clone()), spv::Op::LocalAlloc { offset: 0, bytes: 16 }),
+                mk(Some(bare.clone()), spv::Op::Load(ptr1.clone())),
+                mk(None, spv::Op::Store { ptr: ptr2.clone(), value: bare }),
+                mk(Some(proceeded), spv::Op::RayQueryProceed(ptr1)),
+                mk(None, spv::Op::RayQueryConfirmIntersection(ptr2.clone())),
+                mk(None, spv::Op::RayQueryTerminate(ptr2)),
+                mk(None, spv::Op::Return),
+            ],
+        },
+    );
+
+    let m = spv::Module {
+        entry_points: vec![spv::EntryPoint {
+            name: "main".into(),
+            stage: spv::ShaderStage::Compute,
+            function_index: 0,
+        }],
+        functions: vec![spv::Function {
+            name: "main".into(),
+            stage: spv::ShaderStage::Compute,
+            params: vec![],
+            return_type: spv::Type::Void,
+            entry_block: spv::BlockId(0),
+            blocks,
+            local_size: Some((1, 1, 1)),
+            ssbo_bindings: Default::default(),
+            ubo_bindings: Default::default(),
+            workgroup_size: 0,
+            scratch_bytes: 0,
+            workgroup_var_offset: Default::default(),
+            output_varying_byte_offset: Default::default(),
+            input_varying_byte_offset: Default::default(),
+            frag_depth_output: None,
+            varying_output_bytes: 0,
+            descriptor_arrays: vec![],
+        }],
+        uniforms: vec![],
+        push_constants_size: 0,
+        vertex_inputs: vec![],
+        varyings: vec![],
+    };
+
+    let gir = build(&m, 0).expect("bare OpTypeRayQueryKHR load/store should alias wrapper variable");
+    verify::verify(&gir).unwrap();
+    let mut rq_ids = Vec::new();
+    for n in &gir.body {
+        if let Node::Inst(i) = n {
+            match i.op {
+                Op::RayQueryProceed { rq, .. }
+                | Op::RayQueryConfirmIntersection { rq, .. }
+                | Op::RayQueryTerminate { rq, .. } => rq_ids.push(rq),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(rq_ids, vec![0, 0, 0]);
+}

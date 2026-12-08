@@ -1721,6 +1721,119 @@ impl TraceRaysCmd {
     }
 }
 
+/// Body of [`FrameOp::CopyAccelerationStructure`] — mirrors
+/// `vkCmdCopyAccelerationStructureKHR`. 12 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyAccelerationStructureCmd {
+    /// Source acceleration structure native resource ID.
+    pub src_as_id: u32,
+    /// Destination acceleration structure native resource ID.
+    pub dst_as_id: u32,
+    /// `VkCopyAccelerationStructureModeKHR` (`0` = Clone, `1` = Compact).
+    pub mode: u32,
+}
+
+impl CopyAccelerationStructureCmd {
+    /// Serialised body length in bytes.
+    pub const SIZE: usize = 12;
+
+    /// Encode into a fixed-size little-endian byte array.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..4].copy_from_slice(&self.src_as_id.to_le_bytes());
+        b[4..8].copy_from_slice(&self.dst_as_id.to_le_bytes());
+        b[8..12].copy_from_slice(&self.mode.to_le_bytes());
+        b
+    }
+
+    /// Decode from a 12-byte slice.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        if body.len() != Self::SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: "CopyAccelerationStructure",
+                expected: Self::SIZE,
+                got: body.len(),
+            });
+        }
+        Ok(Self {
+            src_as_id: u32::from_le_bytes(body[0..4].try_into().unwrap()),
+            dst_as_id: u32::from_le_bytes(body[4..8].try_into().unwrap()),
+            mode: u32::from_le_bytes(body[8..12].try_into().unwrap()),
+        })
+    }
+}
+
+/// Body of [`FrameOp::WriteAccelerationStructuresProperties`] — mirrors
+/// `vkCmdWriteAccelerationStructuresPropertiesKHR`. `16 + 4*N` bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteAccelerationStructuresPropertiesCmd {
+    /// Wire [`QueryType`] tag (`2` = CompactedSize, `3` = SerializationSize).
+    pub query_type: u32,
+    /// Destination query pool native resource ID.
+    pub query_pool_id: u32,
+    /// Starting slot in the query pool.
+    pub first_query: u32,
+    /// Source acceleration structure native resource IDs.
+    pub as_ids: Vec<u32>,
+}
+
+impl WriteAccelerationStructuresPropertiesCmd {
+    /// Encode into a variable-length little-endian byte vector.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let count = self.as_ids.len() as u32;
+        let mut out = Vec::with_capacity(16 + self.as_ids.len() * 4);
+        out.extend_from_slice(&self.query_type.to_le_bytes());
+        out.extend_from_slice(&self.query_pool_id.to_le_bytes());
+        out.extend_from_slice(&self.first_query.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        for &id in &self.as_ids {
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+        out
+    }
+
+    /// Decode from a little-endian body slice, rejecting truncated or oversized lists.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        if body.len() < 16 {
+            return Err(FrameBodyError::WrongLength {
+                op: "WriteAccelerationStructuresProperties",
+                expected: 16,
+                got: body.len(),
+            });
+        }
+        let query_type = u32::from_le_bytes(body[0..4].try_into().unwrap());
+        let query_pool_id = u32::from_le_bytes(body[4..8].try_into().unwrap());
+        let first_query = u32::from_le_bytes(body[8..12].try_into().unwrap());
+        let count = u32::from_le_bytes(body[12..16].try_into().unwrap()) as usize;
+        if count > MAX_AS_BUILD_ENTRIES {
+            return Err(FrameBodyError::CountTooLarge {
+                op: "WriteAccelerationStructuresProperties",
+                count,
+                max: MAX_AS_BUILD_ENTRIES,
+            });
+        }
+        let expected = 16 + count * 4;
+        if body.len() != expected {
+            return Err(FrameBodyError::WrongLength {
+                op: "WriteAccelerationStructuresProperties",
+                expected,
+                got: body.len(),
+            });
+        }
+        let mut as_ids = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = 16 + i * 4;
+            as_ids.push(u32::from_le_bytes(body[off..off + 4].try_into().unwrap()));
+        }
+        Ok(Self {
+            query_type,
+            query_pool_id,
+            first_query,
+            as_ids,
+        })
+    }
+}
+
 /// Errors raised by typed body decoders.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum FrameBodyError {
@@ -1886,6 +1999,27 @@ impl FrameBuilder {
         -> Result<(), FrameDecodeError>
     {
         self.push(FrameOp::TraceRays, &cmd.to_bytes())
+    }
+
+    /// Encode and append a [`FrameOp::CopyAccelerationStructure`] record.
+    pub fn push_copy_acceleration_structure(&mut self, cmd: CopyAccelerationStructureCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        self.push(FrameOp::CopyAccelerationStructure, &cmd.to_bytes())
+    }
+
+    /// Encode and append a [`FrameOp::WriteAccelerationStructuresProperties`] record.
+    pub fn push_write_acceleration_structures_properties(
+        &mut self,
+        cmd: &WriteAccelerationStructuresPropertiesCmd,
+    ) -> Result<(), FrameDecodeError> {
+        if cmd.as_ids.len() > MAX_AS_BUILD_ENTRIES {
+            return Err(FrameDecodeError::InvalidLength {
+                offset: self.buf.len(),
+                length: u32::try_from(cmd.as_ids.len()).unwrap_or(u32::MAX),
+            });
+        }
+        self.push(FrameOp::WriteAccelerationStructuresProperties, &cmd.to_bytes())
     }
 
     /// Encode and append a [`FrameOp::BindDescriptorArray`] record.
@@ -3698,6 +3832,34 @@ mod tests {
         assert!(matches!(
             BuildAccelerationStructuresCmd::from_bytes(&bad_as),
             Err(FrameBodyError::CountTooLarge { op: "BuildAccelerationStructures", .. }),
+        ));
+
+        let copy_as = CopyAccelerationStructureCmd {
+            src_as_id: 7,
+            dst_as_id: 9,
+            mode: 1,
+        };
+        assert_eq!(CopyAccelerationStructureCmd::from_bytes(&copy_as.to_bytes()).unwrap(), copy_as);
+        assert!(matches!(
+            CopyAccelerationStructureCmd::from_bytes(&[0u8; 8]),
+            Err(FrameBodyError::WrongLength { op: "CopyAccelerationStructure", expected: 12, got: 8 }),
+        ));
+
+        let write_props = WriteAccelerationStructuresPropertiesCmd {
+            query_type: 2,
+            query_pool_id: 11,
+            first_query: 3,
+            as_ids: vec![7, 9],
+        };
+        assert_eq!(
+            WriteAccelerationStructuresPropertiesCmd::from_bytes(&write_props.to_bytes()).unwrap(),
+            write_props
+        );
+        let mut bad_props = [0u8; 16];
+        bad_props[12..16].copy_from_slice(&((MAX_AS_BUILD_ENTRIES as u32) + 1).to_le_bytes());
+        assert!(matches!(
+            WriteAccelerationStructuresPropertiesCmd::from_bytes(&bad_props),
+            Err(FrameBodyError::CountTooLarge { op: "WriteAccelerationStructuresProperties", .. }),
         ));
     }
 }

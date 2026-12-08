@@ -39,6 +39,8 @@ const RAY_FLAG_OPAQUE: u32 = 1;
 const RAY_FLAG_NO_OPAQUE: u32 = 2;
 const RAY_FLAG_TERMINATE_ON_FIRST_HIT: u32 = 4;
 const RAY_FLAG_SKIP_CLOSEST_HIT_SHADER: u32 = 8;
+const RAY_FLAG_SKIP_TRIANGLES: u32 = 0x100;
+const RAY_FLAG_SKIP_AABBS: u32 = 0x200;
 
 /// Maximum inline recursion depth when `ClosestHit` issues nested `TraceRay` (e.g., shadow rays).
 const MAX_RT_INLINE_DEPTH: usize = 2;
@@ -1966,9 +1968,18 @@ impl<'a> Isel<'a> {
             self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_after_proc });
         }
         {
-            if let Some(ct) = rq.cand_type {
-                self.copy_vr(ct, O::Imm(2));
-            }
+            let skip_aabb_v = O::R(self.vreg(Class::V, 1), 0);
+            let keep_aabb = O::R(self.vreg(Class::S, 1), 0);
+            self.valu("V_AND_B32", skip_aabb_v, vec![O::R(rq.flags, 0), O::Imm(RAY_FLAG_SKIP_AABBS)], 0);
+            self.valu("V_CMP_EQ_U32", keep_aabb, vec![skip_aabb_v, O::Imm(0)], 0);
+            let save_keep_aabb = O::R(self.vreg(Class::S, 1), 0);
+            let l_skip_aabb_cand = self.label();
+            self.salu("S_AND_SAVEEXEC_B32", save_keep_aabb, vec![keep_aabb]);
+            self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_skip_aabb_cand });
+            {
+                if let Some(ct) = rq.cand_type {
+                    self.copy_vr(ct, O::Imm(2));
+                }
             if rq.cand_prim_id.is_some() || rq.cand_geom_id.is_some() || rq.cand_opaque.is_some() {
                 // Reconstruct active BVH base VA (`cur_bvh_base << 3`) and leaf byte offset
                 // (`(node_ptr & !0xf) << 3`), then load needed `[prim_id, geom_id, opaque]` via waterfall.
@@ -2084,11 +2095,15 @@ impl<'a> Isel<'a> {
             if let Some(d) = rq.cand_obj_orig {
                 for k in 0..3 { self.copy_vr(d[k], rq.cur_orig[k].o()); }
             }
-            if let Some(d) = rq.cand_obj_dir {
-                for k in 0..3 { self.copy_vr(d[k], rq.cur_dir[k].o()); }
+                if let Some(d) = rq.cand_obj_dir {
+                    for k in 0..3 { self.copy_vr(d[k], rq.cur_dir[k].o()); }
+                }
+                self.salu("S_OR_B32", O::R(proceed_mask, 0), vec![O::R(proceed_mask, 0), O::Exec]);
             }
+            self.mi.push(MI::Label(l_skip_aabb_cand));
+            self.salu("S_MOV_B32", O::Exec, vec![save_keep_aabb]);
+            // Advance BVH traversal stack even on lanes that skipped procedural AABBs.
             self.pop_bvh_stack(&rq, rq.node_ptr);
-            self.salu("S_OR_B32", O::R(proceed_mask, 0), vec![O::R(proceed_mask, 0), O::Exec]);
         }
         if fast_tr {
             self.salu("S_MOV_B32", O::Exec, vec![save_proc]);
@@ -2327,6 +2342,11 @@ impl<'a> Isel<'a> {
                     (fo, no, None)
                 };
 
+                let skip_tri_v = O::R(self.vreg(Class::V, 1), 0);
+                let keep_tri = O::R(self.vreg(Class::S, 1), 0);
+                self.valu("V_AND_B32", skip_tri_v, vec![O::R(rq.flags, 0), O::Imm(RAY_FLAG_SKIP_TRIANGLES)], 0);
+                self.valu("V_CMP_EQ_U32", keep_tri, vec![skip_tri_v, O::Imm(0)], 0);
+
                 let any_commit = O::R(self.vreg(Class::S, 1), 0);
                 let any_cand = O::R(self.vreg(Class::S, 1), 0);
                 self.salu("S_MOV_B32", any_commit, vec![O::Imm(0)]);
@@ -2365,6 +2385,7 @@ impl<'a> Isel<'a> {
                         self.valu("V_CMP_GE_F32", c_min, vec![hit_t, O::R(rq.t_min, 0)], 0);
                         self.valu("V_CMP_LT_F32", c_max, vec![hit_t, rq.t_max.o()], 0);
                         self.salu("S_AND_B32", valid, vec![c_min, c_max]);
+                        self.salu("S_AND_B32", valid, vec![valid, keep_tri]);
 
                         let save_valid = O::R(self.vreg(Class::S, 1), 0);
                         let l_next_tri = self.label();
@@ -2514,6 +2535,7 @@ impl<'a> Isel<'a> {
                         self.valu("V_CMP_GE_F32", c_min, vec![hit_t, O::R(rq.t_min, 0)], 0);
                         self.valu("V_CMP_LT_F32", c_max, vec![hit_t, rq.t_max.o()], 0);
                         self.salu("S_AND_B32", valid, vec![c_min, c_max]);
+                        self.salu("S_AND_B32", valid, vec![valid, keep_tri]);
 
                         let hit_u = O::R(self.vreg(Class::V, 1), 0);
                         let hit_v = O::R(self.vreg(Class::V, 1), 0);
@@ -2698,6 +2720,7 @@ struct LinkState<'p, 'r> {
     sbt_buf: Option<(u32, u32)>,
     sbt_buffer_bytes: Option<u32>,
     depth: usize,
+    active_callables: Vec<usize>,
     next_rq: u32,
     consts: HashMap<ValueId, u32>,
     _marker: std::marker::PhantomData<&'r ()>,
@@ -3899,6 +3922,14 @@ impl<'p, 'r> LinkState<'p, 'r> {
             )));
         }
         let n = self.pipeline.callables.len();
+        let eligible: Vec<usize> = (0..n)
+            .filter(|i| !self.active_callables.contains(i))
+            .collect();
+        if eligible.is_empty() {
+            return Err(Error::Unsupported(
+                "ExecuteCallable recursion cycle exceeds acyclic depth".into(),
+            ));
+        }
         let (call_id, rec_off, call_valid) = self.compute_sbt_record_lookup(
             out,
             sbt_index,
@@ -3929,17 +3960,26 @@ impl<'p, 'r> LinkState<'p, 'r> {
             payload_priv: None,
         };
         let mut call_dispatch = vec![];
-        self.emit_switch(&mut call_dispatch, call_id, n, |me, idx, branch| {
-            let cfn = me.pipeline.callables[idx];
+        let mut target = &mut call_dispatch;
+        for &idx in &eligible {
+            let k = self.emit(target, Ty::I32, Op::Const(idx as u32));
+            let eq = self.emit(target, Ty::BOOL, Op::Cmp(CmpOp::IEq, call_id, k));
+            let mut then = vec![];
+            let cfn = self.pipeline.callables[idx];
             let cpriv: HashMap<u32, u32> = (0..cfn.privates.len() as u32)
-                .map(|p| (p, me.alloc_private(cfn.privates[p as usize])))
+                .map(|p| (p, self.alloc_private(cfn.privates[p as usize])))
                 .collect();
-            let (pmap, cmap) = me.build_stage_rt_maps(cfn, None, Some(callable_priv))?;
-            me.depth += 1;
-            let res = me.link_function(cfn, branch, Some(&cenv), &cpriv, &pmap, &cmap);
-            me.depth -= 1;
-            res
-        })?;
+            let (pmap, cmap) = self.build_stage_rt_maps(cfn, None, Some(callable_priv))?;
+            self.active_callables.push(idx);
+            self.depth += 1;
+            let res = self.link_function(cfn, &mut then, Some(&cenv), &cpriv, &pmap, &cmap);
+            self.depth -= 1;
+            self.active_callables.pop();
+            res?;
+            target.push(Node::If { cond: eq, then, els: vec![], results: vec![] });
+            let Some(Node::If { els, .. }) = target.last_mut() else { unreachable!() };
+            target = els;
+        }
         out.push(Node::If { cond: call_valid, then: call_dispatch, els: vec![], results: vec![] });
         Ok(())
     }
@@ -4082,6 +4122,7 @@ pub fn link_rt_uber_gir_with_local_size(
         sbt_buf: desc.sbt.sbt_buffer,
         sbt_buffer_bytes,
         depth: 0,
+        active_callables: Vec::new(),
         next_rq: 0,
         consts: HashMap::new(),
         _marker: std::marker::PhantomData,

@@ -5330,6 +5330,19 @@ fn emit_function(
                 }
                 vectors.insert(result.id, lanes);
             }
+            Op::ImageQueryLevels(image) => {
+                if is_subpass_ty(&image.ty) {
+                    return Err(BackendError::Unsupported(
+                        "SubpassData ImageQueryLevels not supported in bespoke backend".into(),
+                    ));
+                }
+                let result = inst.result.as_ref().ok_or_else(|| {
+                    BackendError::Internal("ImageQueryLevels without result".into())
+                })?;
+                let w = alloc_int_w(&mut int_pool, result.id)?;
+                materialise_u32_into_w(&mut a, w, 1);
+                ints.insert(result.id, w);
+            }
             // OpImageRead / OpImageWrite — storage-image
             // access in a compute shader.  v1-ABI call via
             // the X19-anchored image descriptor table:
@@ -6947,7 +6960,7 @@ fn op_reads(op: &Op, id: ValueId) -> bool {
         LoadBuiltin(_) | ImageHandle { .. } | Barrier => false,
         FFloor(s) | FCeil(s) | FTrunc(s) | FAbs(s) | FSqrt(s)
         | PackHalf2x16(s) | UnpackHalf2x16(s)
-        | AtomicLoad(s) | ImageQuerySize(s)
+        | AtomicLoad(s) | ImageQuerySize(s) | ImageQueryLevels(s)
         | Derivative { value: s, .. } =>
             s.id == id,
         FMin(l, r) | FMax(l, r) => l.id == id || r.id == id,
@@ -7338,7 +7351,7 @@ fn compute_last_use_flat(
                     for lid in &lane_ids { mark(*lid); }
                 }
             }
-            Op::ImageQuerySize(image) => {
+            Op::ImageQuerySize(image) | Op::ImageQueryLevels(image) => {
                 mark(image.id);
             }
             Op::CombineSampledImage { image, sampler } => {

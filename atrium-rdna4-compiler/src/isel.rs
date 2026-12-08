@@ -177,8 +177,12 @@ fn compute_stream_nt_buffers(f: &Function) -> HashSet<(u32, u32)> {
             | Op::ImageStoreIndexed { .. }
             | Op::ImageAtomic { .. }
             | Op::ImageAtomicCompareExchange { .. }
+            | Op::ImageAtomicIndexed { .. }
+            | Op::ImageAtomicCompareExchangeIndexed { .. }
             | Op::ImageQuerySize { .. }
-            | Op::ImageQuerySizeIndexed { .. } => return HashSet::new(),
+            | Op::ImageQuerySizeIndexed { .. }
+            | Op::ImageQueryLevels { .. }
+            | Op::ImageQueryLevelsIndexed { .. } => return HashSet::new(),
             Op::Load(Space::Buffer { set, binding }, _) => {
                 *loads.entry((*set, *binding)).or_default() += 1;
             }
@@ -230,8 +234,14 @@ pub(crate) fn fragment_is_straight_line_pure(f: &Function) -> bool {
                 | Op::Atomic(..)
                 | Op::AtomicCompareExchange(..)
                 | Op::ImageStore { .. }
+                | Op::ImageStoreIndexed { .. }
                 | Op::ImageAtomic { .. }
-                | Op::ImageAtomicCompareExchange { .. } => return false,
+                | Op::ImageAtomicCompareExchange { .. }
+                | Op::ImageAtomicIndexed { .. }
+                | Op::ImageAtomicCompareExchangeIndexed { .. }
+                | Op::AtomicIndexed { .. }
+                | Op::AtomicCompareExchangeIndexed { .. }
+                | Op::StoreIndexed { .. } => return false,
                 Op::Store(sp, ..) if !matches!(sp, Space::Private(_)) => return false,
                 _ => {}
             },
@@ -2973,6 +2983,13 @@ impl<'a> Isel<'a> {
                 let dst = self.def_v(out_id);
                 self.emit_image_query_size(rsrc_vr, *lod, dst, comps)?;
             }
+            Op::ImageQueryLevels { image } => {
+                let O::R(rsrc_vr, _) = self.image_rsrc(*image)? else {
+                    return Err(Error::Internal("image_rsrc did not return a register".into()));
+                };
+                let dst = self.def_v(res.unwrap());
+                self.emit_image_query_levels(rsrc_vr, dst);
+            }
             Op::RayQueryInitialize {
                 rq,
                 rq_index,
@@ -3066,6 +3083,15 @@ impl<'a> Isel<'a> {
             }
             Op::ImageQuerySizeIndexed { set, binding, array_index, non_uniform, lod } => {
                 self.emit_image_query_size_indexed(*set, *binding, *array_index, *non_uniform, *lod, res.unwrap())?;
+            }
+            Op::ImageQueryLevelsIndexed { set, binding, array_index, non_uniform } => {
+                self.emit_image_query_levels_indexed(*set, *binding, *array_index, *non_uniform, res.unwrap())?;
+            }
+            Op::ImageAtomicIndexed { op, set, binding, array_index, non_uniform, coord, val, dim } => {
+                self.emit_image_atomic_indexed(*op, *set, *binding, *array_index, *non_uniform, *coord, *val, *dim, res.unwrap())?;
+            }
+            Op::ImageAtomicCompareExchangeIndexed { set, binding, array_index, non_uniform, coord, expected, desired, dim } => {
+                self.emit_image_atomic_cmpxchg_indexed(*set, *binding, *array_index, *non_uniform, *coord, *expected, *desired, *dim, res.unwrap())?;
             }
             Op::ArrayLength { set, binding, member_offset, array_stride } => {
                 self.emit_array_length(*set, *binding, *member_offset, *array_stride, res.unwrap())?;
@@ -4114,6 +4140,203 @@ impl<'a> Isel<'a> {
             self.valu("V_MOV_B32", O::R(dst, idx as u8), vec![O::Imm(1)], 0);
         }
         Ok(())
+    }
+
+    fn emit_image_query_levels(&mut self, rsrc_vr: VR, dst: VR) {
+        let word1 = O::R(rsrc_vr, 1);
+        let word3 = O::R(rsrc_vr, 3);
+        let base_level = O::R(self.vreg(Class::S, 1), 0);
+        let last_level = O::R(self.vreg(Class::S, 1), 0);
+        let diff = O::R(self.vreg(Class::S, 1), 0);
+        let levels = O::R(self.vreg(Class::S, 1), 0);
+        // GFX12 SQ_IMG_RSRC: WORD1[29:25] = BASE_LEVEL, WORD3[19:15] = LAST_LEVEL.
+        self.salu("S_BFE_U32", base_level, vec![word1, O::Imm(0x5_0019)]);
+        self.salu("S_BFE_U32", last_level, vec![word3, O::Imm(0x5_000f)]);
+        self.salu("S_SUB_CO_U32", diff, vec![last_level, base_level]);
+        self.salu("S_ADD_CO_U32", levels, vec![diff, O::Imm(1)]);
+        self.valu("V_MOV_B32", O::R(dst, 0), vec![levels], 0);
+    }
+
+    fn emit_image_query_levels_indexed(
+        &mut self,
+        set: u32,
+        binding: u32,
+        array_index: ValueId,
+        non_uniform: bool,
+        res: ValueId,
+    ) -> Result<(), Error> {
+        let kind = self.image_array_kind_for(set, binding)?;
+        let dst = self.def_v(res);
+        self.emit_indexed_with_bounds(
+            array_index,
+            non_uniform,
+            set,
+            binding,
+            kind,
+            Some((dst, 1)),
+            false,
+            |me, elem_va| {
+                let rsrc = me.vreg(Class::S, 8);
+                me.mi.push(MI::Smem {
+                    name: "S_LOAD_B256",
+                    sdst: O::R(rsrc, 0),
+                    sbase: elem_va,
+                    soff: None,
+                    ioff: 0,
+                });
+                me.emit_image_query_levels(rsrc, dst);
+                Ok(())
+            },
+        )
+    }
+
+    fn image_atomic_dim_comps(dim: ImageDim) -> Result<(u8, u8), Error> {
+        match dim {
+            ImageDim::Dim1D => Ok((1, 0)),
+            ImageDim::Dim2D => Ok((2, 1)),
+            ImageDim::Dim3D => Ok((3, 2)),
+            ImageDim::Dim2DArray | ImageDim::Cube => Ok((3, 5)),
+            ImageDim::SubpassData | ImageDim::SubpassDataMs => {
+                unsup("SubpassData image atomics are not supported")
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_image_atomic_indexed(
+        &mut self,
+        op: AtomicOp,
+        set: u32,
+        binding: u32,
+        array_index: ValueId,
+        non_uniform: bool,
+        coord: ValueId,
+        val: ValueId,
+        dim: ImageDim,
+        res: ValueId,
+    ) -> Result<(), Error> {
+        let (needed_comps, hw_dim) = Self::image_atomic_dim_comps(dim)?;
+        let mut coords = Vec::with_capacity(needed_comps as usize);
+        for c in 0..needed_comps {
+            coords.push(self.src(coord, c)?);
+        }
+        let vaddr = self.pack_vaddr(&coords);
+        let name = match op {
+            AtomicOp::Add => "IMAGE_ATOMIC_ADD_UINT",
+            AtomicOp::And => "IMAGE_ATOMIC_AND",
+            AtomicOp::Or => "IMAGE_ATOMIC_OR",
+            AtomicOp::Xor => "IMAGE_ATOMIC_XOR",
+            AtomicOp::SMin => "IMAGE_ATOMIC_MIN_INT",
+            AtomicOp::SMax => "IMAGE_ATOMIC_MAX_INT",
+            AtomicOp::UMin => "IMAGE_ATOMIC_MIN_UINT",
+            AtomicOp::UMax => "IMAGE_ATOMIC_MAX_UINT",
+            AtomicOp::Exchange => "IMAGE_ATOMIC_SWAP",
+        };
+        let used = self.uses.get(&res).copied().unwrap_or(0) > 0;
+        let val_op = self.src(val, 0)?;
+        let d = if used { Some(self.def_v(res)) } else { None };
+        self.emit_indexed_with_bounds(
+            array_index,
+            non_uniform,
+            set,
+            binding,
+            DescriptorArrayKind::StorageImage,
+            d.map(|vr| (vr, 1)),
+            true,
+            |me, elem_va| {
+                let rsrc = me.vreg(Class::S, 8);
+                me.mi.push(MI::Smem {
+                    name: "S_LOAD_B256",
+                    sdst: O::R(rsrc, 0),
+                    sbase: elem_va,
+                    soff: None,
+                    ioff: 0,
+                });
+                let data = O::R(me.vreg(Class::V, 1), 0);
+                me.valu("V_MOV_B32", data, vec![val_op], 0);
+                me.mi.push(MI::Image {
+                    name,
+                    vdst: if used { Some(data) } else { None },
+                    vaddr,
+                    rsrc: O::R(rsrc, 0),
+                    data: Some(data),
+                    dim: hw_dim,
+                    dmask: 0x1,
+                    th: used as u8,
+                    scope: 2,
+                    r128: false,
+                    addr_count: needed_comps,
+                });
+                if let Some(dst_vr) = d {
+                    me.valu("V_MOV_B32", O::R(dst_vr, 0), vec![data], 0);
+                }
+                Ok(())
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_image_atomic_cmpxchg_indexed(
+        &mut self,
+        set: u32,
+        binding: u32,
+        array_index: ValueId,
+        non_uniform: bool,
+        coord: ValueId,
+        expected: ValueId,
+        desired: ValueId,
+        dim: ImageDim,
+        res: ValueId,
+    ) -> Result<(), Error> {
+        let (needed_comps, hw_dim) = Self::image_atomic_dim_comps(dim)?;
+        let mut coords = Vec::with_capacity(needed_comps as usize);
+        for c in 0..needed_comps {
+            coords.push(self.src(coord, c)?);
+        }
+        let vaddr = self.pack_vaddr(&coords);
+        let used = self.uses.get(&res).copied().unwrap_or(0) > 0;
+        let des_op = self.src(desired, 0)?;
+        let exp_op = self.src(expected, 0)?;
+        let d = if used { Some(self.def_v(res)) } else { None };
+        self.emit_indexed_with_bounds(
+            array_index,
+            non_uniform,
+            set,
+            binding,
+            DescriptorArrayKind::StorageImage,
+            d.map(|vr| (vr, 1)),
+            true,
+            |me, elem_va| {
+                let rsrc = me.vreg(Class::S, 8);
+                me.mi.push(MI::Smem {
+                    name: "S_LOAD_B256",
+                    sdst: O::R(rsrc, 0),
+                    sbase: elem_va,
+                    soff: None,
+                    ioff: 0,
+                });
+                let pair = me.vreg(Class::V, 2);
+                me.valu("V_MOV_B32", O::R(pair, 0), vec![des_op], 0);
+                me.valu("V_MOV_B32", O::R(pair, 1), vec![exp_op], 0);
+                me.mi.push(MI::Image {
+                    name: "IMAGE_ATOMIC_CMPSWAP",
+                    vdst: if used { Some(O::R(pair, 0)) } else { None },
+                    vaddr,
+                    rsrc: O::R(rsrc, 0),
+                    data: Some(O::R(pair, 0)),
+                    dim: hw_dim,
+                    dmask: 0x3,
+                    th: used as u8,
+                    scope: 2,
+                    r128: false,
+                    addr_count: needed_comps,
+                });
+                if let Some(dst_vr) = d {
+                    me.valu("V_MOV_B32", O::R(dst_vr, 0), vec![O::R(pair, 0)], 0);
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Correctly rounded f32 division (the standard RDNA sequence; exact

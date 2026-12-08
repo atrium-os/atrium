@@ -136,13 +136,79 @@ pub(crate) const LARGE_STAGING_SLAB_MAX_ALLOC: u64 = 4 * 1024 * 1024;
 /// Env toggle for Wave 28 lazy large VRAM & staging sub-allocation slabs
 /// (`ATRIUM_RDNA4_WAVE28_SLAB_OPT`, default `1`).
 pub(crate) fn wave28_large_slab_opt_enabled() -> bool {
-    std::env::var("ATRIUM_RDNA4_WAVE28_SLAB_OPT")
-        .ok()
-        .map(|v| {
-            let s = v.trim();
-            !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off"))
-        })
-        .unwrap_or(true)
+    parse_opt_env_flag(std::env::var("ATRIUM_RDNA4_WAVE28_SLAB_OPT").ok().as_deref())
+}
+
+pub(crate) fn parse_opt_env_flag(val: Option<&str>) -> bool {
+    val.map(|v| {
+        let s = v.trim();
+        !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off"))
+    })
+    .unwrap_or(true)
+}
+
+/// Env toggle for Wave 29 draw-loop optimizations, stack-bounded vertex validation,
+/// shortened push-constant uploads, and pre-warmed 16 MiB slabs (`ATRIUM_RDNA4_WAVE29_OPT`, default `1`).
+pub(crate) fn wave29_opt_enabled() -> bool {
+    parse_opt_env_flag(std::env::var("ATRIUM_RDNA4_WAVE29_OPT").ok().as_deref())
+}
+
+/// Number of push-constant bytes to copy into a per-draw push slot.
+pub(crate) fn effective_push_copy_len(copy_bytes: usize, wave29_opt: bool, max_push: usize) -> usize {
+    if wave29_opt {
+        copy_bytes.next_multiple_of(4).clamp(4, max_push)
+    } else {
+        max_push
+    }
+}
+
+/// Return true when the per-frame push-constant ring has enough capacity for `copy_bytes`.
+pub(crate) fn has_push_ring_space(
+    push_cursor: usize,
+    push_slot: usize,
+    copy_bytes: usize,
+    dense: bool,
+    max_push: usize,
+    ring_bytes: usize,
+) -> bool {
+    if dense {
+        let alloc_len = copy_bytes.next_multiple_of(16).clamp(16, max_push);
+        push_cursor.checked_add(alloc_len).is_some_and(|e| e <= ring_bytes)
+    } else {
+        (push_slot + 1)
+            .checked_mul(max_push)
+            .is_some_and(|e| e <= ring_bytes)
+    }
+}
+
+/// Allocate `(ring_byte_offset, copy_len)` inside the per-frame push-constant ring.
+pub(crate) fn alloc_push_ring_offset(
+    push_cursor: &mut usize,
+    push_slot: &mut usize,
+    copy_bytes: usize,
+    dense: bool,
+    max_push: usize,
+    ring_bytes: usize,
+) -> Option<(usize, usize)> {
+    if dense {
+        let alloc_len = copy_bytes.next_multiple_of(16).clamp(16, max_push);
+        let end = push_cursor.checked_add(alloc_len)?;
+        if end > ring_bytes {
+            return None;
+        }
+        let off = *push_cursor;
+        *push_cursor = end;
+        *push_slot += 1;
+        Some((off, effective_push_copy_len(copy_bytes, true, max_push)))
+    } else {
+        let off = push_slot.checked_mul(max_push)?;
+        let end = off.checked_add(max_push)?;
+        if end > ring_bytes {
+            return None;
+        }
+        *push_slot += 1;
+        Some((off, max_push))
+    }
 }
 
 /// Slab allocation tier selected for a newly created native buffer.
@@ -1360,14 +1426,14 @@ impl BoundDescriptors {
                 end, MAX_DESCRIPTOR_ARRAY_SLOTS
             ));
         }
-        let mut parsed = Vec::with_capacity(entries.len());
+        let mut parsed: Vec<Option<BoundDescEntry>> = Vec::with_capacity(entries.len());
         for w in entries {
             let entry = match w.descriptor_type {
                 DESCRIPTOR_TYPE_SAMPLER => {
                     if w.sampler_id == 0 {
                         return Err("descriptor array SAMPLER missing sampler_id".into());
                     }
-                    BoundDescEntry::Sampler(w.sampler_id)
+                    Some(BoundDescEntry::Sampler(w.sampler_id))
                 }
                 DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER => {
                     if w.image_id == 0 || w.sampler_id == 0 {
@@ -1376,26 +1442,37 @@ impl BoundDescriptors {
                                 .into(),
                         );
                     }
-                    BoundDescEntry::Combined {
+                    Some(BoundDescEntry::Combined {
                         image_id: w.image_id,
                         usage: ImageUsage::Sampled,
                         sampler_id: w.sampler_id,
-                    }
+                    })
                 }
                 DESCRIPTOR_TYPE_SAMPLED_IMAGE => {
                     if w.image_id == 0 {
                         return Err("descriptor array SAMPLED_IMAGE missing image_id".into());
                     }
-                    BoundDescEntry::Image(w.image_id, ImageUsage::Sampled)
+                    Some(BoundDescEntry::Image(w.image_id, ImageUsage::Sampled))
                 }
                 DESCRIPTOR_TYPE_STORAGE_IMAGE => {
                     if w.image_id == 0 {
                         return Err("descriptor array STORAGE_IMAGE missing image_id".into());
                     }
-                    BoundDescEntry::Image(w.image_id, ImageUsage::Storage)
+                    Some(BoundDescEntry::Image(w.image_id, ImageUsage::Storage))
                 }
                 DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER | DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => {
-                    BoundDescEntry::TexelBuffer(resolve_texel_buffer_desc_source(w, &resolve_buf_va)?)
+                    if w.buffer_id == 0 {
+                        return Err("descriptor array texel buffer missing buffer_id".into());
+                    }
+                    if resolve_buf_va(w.buffer_id, w.offset).is_err() {
+                        // Unused array element whose backing buffer was already destroyed.
+                        None
+                    } else {
+                        Some(BoundDescEntry::TexelBuffer(resolve_texel_buffer_desc_source(
+                            w,
+                            &resolve_buf_va,
+                        )?))
+                    }
                 }
                 DESCRIPTOR_TYPE_UNIFORM_BUFFER
                 | DESCRIPTOR_TYPE_STORAGE_BUFFER
@@ -1404,8 +1481,11 @@ impl BoundDescriptors {
                     if w.buffer_id == 0 {
                         return Err("descriptor array buffer missing buffer_id".into());
                     }
-                    let (va, _) = resolve_buf_va(w.buffer_id, w.offset)?;
-                    BoundDescEntry::Buffer(va)
+                    match resolve_buf_va(w.buffer_id, w.offset) {
+                        Ok((va, _)) => Some(BoundDescEntry::Buffer(va)),
+                        // Unused array element whose backing buffer was already destroyed.
+                        Err(_) => None,
+                    }
                 }
                 other => {
                     return Err(format!("unsupported descriptor array element type {other}"));
@@ -1435,7 +1515,7 @@ impl BoundDescriptors {
         }
         self.total_array_entries = new_total;
         for (i, entry) in parsed.into_iter().enumerate() {
-            slots[first_array_element as usize + i] = Some(entry);
+            slots[first_array_element as usize + i] = entry;
         }
         Ok(())
     }
@@ -1626,7 +1706,10 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                             slab[off..off + 8].copy_from_slice(&va.to_le_bytes());
                         }
                         (DescriptorArrayKind::StorageImage, BoundDescEntry::Image(img_id, _)) => {
-                            let info = lookup_image(img_id)?;
+                            let Ok(info) = lookup_image(img_id) else {
+                                // Destroyed unused array element stays zeroed in the slab.
+                                continue;
+                            };
                             if !info.allow_storage {
                                 return Err(format!(
                                     "descriptor array storage image {img_id} cannot be bound as storage"
@@ -1686,7 +1769,9 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                             }
                         }
                         (DescriptorArrayKind::SampledImage, BoundDescEntry::Image(img_id, _)) => {
-                            let info = lookup_image(img_id)?;
+                            let Ok(info) = lookup_image(img_id) else {
+                                continue;
+                            };
                             let desc = build_image_descriptor(&ImageDescParams {
                                 va: info.va,
                                 width: info.width,
@@ -1735,7 +1820,9 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                             }
                         }
                         (DescriptorArrayKind::Sampler, BoundDescEntry::Sampler(samp_id)) => {
-                            let desc = lookup_sampler(samp_id)?;
+                            let Ok(desc) = lookup_sampler(samp_id) else {
+                                continue;
+                            };
                             for (dw_i, dw) in desc.iter().enumerate() {
                                 slab[off + dw_i * 4..off + dw_i * 4 + 4]
                                     .copy_from_slice(&dw.to_le_bytes());
@@ -1749,7 +1836,12 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 sampler_id,
                             },
                         ) => {
-                            let info = lookup_image(image_id)?;
+                            let Ok(info) = lookup_image(image_id) else {
+                                continue;
+                            };
+                            let Ok(samp_desc) = lookup_sampler(sampler_id) else {
+                                continue;
+                            };
                             let img_desc = build_image_descriptor(&ImageDescParams {
                                 va: info.va,
                                 width: info.width,
@@ -1768,7 +1860,6 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 samples: info.samples,
                             })
                             .map_err(|e| e.to_string())?;
-                            let samp_desc = lookup_sampler(sampler_id)?;
                             for (dw_i, dw) in img_desc.iter().enumerate() {
                                 slab[off + dw_i * 4..off + dw_i * 4 + 4]
                                     .copy_from_slice(&dw.to_le_bytes());
@@ -3201,7 +3292,9 @@ pub(crate) fn resolve_query_results(
         return Err("query range exceeds pool query_count".into());
     }
     let slot_bytes = match query_type {
-        QueryType::Timestamp => 8usize,
+        QueryType::Timestamp
+        | QueryType::AccelerationStructureCompactedSize
+        | QueryType::AccelerationStructureSerializationSize => 8usize,
         QueryType::Occlusion => OCCLUSION_SLOT_BYTES as usize,
     };
     let mut all_ready = true;
@@ -3222,7 +3315,9 @@ pub(crate) fn resolve_query_results(
             .get(off..off + slot_bytes)
             .ok_or("query backing buffer too short")?;
         match query_type {
-            QueryType::Timestamp => {
+            QueryType::Timestamp
+            | QueryType::AccelerationStructureCompactedSize
+            | QueryType::AccelerationStructureSerializationSize => {
                 let ts = u64::from_le_bytes(
                     slice[..8].try_into().map_err(|_| "timestamp slice error")?,
                 );
@@ -3491,6 +3586,28 @@ pub(crate) fn validate_sbt_region(
     Ok(true)
 }
 
+/// Normalize the Callable SBT region size when a multi-record callable table passes
+/// `declared_size >= handle_size` (`< stride`), provided the backing buffer has at
+/// least `stride` bytes remaining from `device_address`.
+pub(crate) fn effective_callable_sbt_size(
+    device_address: u64,
+    stride: u64,
+    declared_size: u64,
+    handle_size: u64,
+    backing_end_va: Option<u64>,
+    max_coalesced_bytes: u64,
+) -> u64 {
+    if device_address != 0 && declared_size >= handle_size && stride > declared_size {
+        if let Some(end_va) = backing_end_va {
+            let rem = end_va.saturating_sub(device_address);
+            if rem >= stride {
+                return rem.min(max_coalesced_bytes);
+            }
+        }
+    }
+    declared_size
+}
+
 /// Validate vertex buffer bounds for `Draw` or `DrawIndexed` using [`vertex_fetch::draw_range_for_attrs`].
 pub(crate) fn validate_draw_vertex_bounds(
     attrs: &[vertex_fetch::VertexAttribute],
@@ -3503,12 +3620,41 @@ pub(crate) fn validate_draw_vertex_bounds(
     indexed: bool,
     vertex_offset: i32,
 ) -> Result<(), String> {
+    let mut stack_buf = if let Some(&sample) = attrs.first() {
+        [sample; 16]
+    } else {
+        for &b in vb_bindings {
+            if !bound_vbs.contains_key(&b) {
+                return Err(format!("missing bound vertex buffer for binding {b}"));
+            }
+        }
+        return Ok(());
+    };
     for &b in vb_bindings {
         let &(_, vb_rem) = bound_vbs
             .get(&b)
             .ok_or_else(|| format!("missing bound vertex buffer for binding {b}"))?;
-        let binding_attrs: Vec<vertex_fetch::VertexAttribute> =
-            attrs.iter().copied().filter(|a| a.binding == b).collect();
+        let mut count = 0usize;
+        let mut overflow: Option<Vec<vertex_fetch::VertexAttribute>> = None;
+        for &a in attrs {
+            if a.binding == b {
+                if let Some(ref mut v) = overflow {
+                    v.push(a);
+                } else if count < stack_buf.len() {
+                    stack_buf[count] = a;
+                    count += 1;
+                } else {
+                    let mut v = Vec::with_capacity(32);
+                    v.extend_from_slice(&stack_buf);
+                    v.push(a);
+                    overflow = Some(v);
+                }
+            }
+        }
+        let binding_attrs: &[vertex_fetch::VertexAttribute] = match overflow.as_deref() {
+            Some(v) => v,
+            None => &stack_buf[..count],
+        };
         let Some(first_attr) = binding_attrs.first() else {
             continue;
         };
@@ -3517,7 +3663,7 @@ pub(crate) fn validate_draw_vertex_bounds(
         if per_instance {
             vertex_fetch::draw_range_for_attrs(
                 stride,
-                &binding_attrs,
+                binding_attrs,
                 vb_rem,
                 0,
                 first_instance,
@@ -3530,7 +3676,7 @@ pub(crate) fn validate_draw_vertex_bounds(
             }
             vertex_fetch::draw_range_for_attrs(
                 stride,
-                &binding_attrs,
+                binding_attrs,
                 vb_rem,
                 0,
                 first_vertex,
@@ -3539,12 +3685,12 @@ pub(crate) fn validate_draw_vertex_bounds(
             .map_err(|e| format!("vertex buffer out of bounds (binding {b}): {e:?}"))?;
         } else if vertex_count > 0 && instance_count > 0 {
             if stride == 0 {
-                vertex_fetch::draw_range_for_attrs(0, &binding_attrs, vb_rem, 0, 0, 1)
+                vertex_fetch::draw_range_for_attrs(0, binding_attrs, vb_rem, 0, 0, 1)
                     .map_err(|e| format!("indexed vertex buffer attr out of bounds (binding {b}): {e:?}"))?;
             } else if vertex_offset >= 0 {
                 vertex_fetch::draw_range_for_attrs(
                     stride,
-                    &binding_attrs,
+                    binding_attrs,
                     vb_rem,
                     0,
                     vertex_offset as u32,
@@ -3737,6 +3883,7 @@ fn extract_tlas_instances(
 ) -> Result<(Vec<InstanceInput>, Vec<AccelStructHeader>), String> {
     let mut instances = Vec::new();
     let mut blas_headers: Vec<AccelStructHeader> = Vec::new();
+    let mut global_inst_idx: u32 = 0;
     for (geom, range) in entry.geometries.iter().zip(&entry.ranges) {
         if geom.geometry_type != 2 {
             return Err(format!(
@@ -3758,6 +3905,8 @@ fn extract_tlas_instances(
             .ok_or("TLAS instance data VA overflow")?;
         let array_of_ptrs = geom.stride_or_array_of_pointers != 0;
         for idx in 0..count {
+            let inst_id = global_inst_idx;
+            global_inst_idx += 1;
             let raw_inst = if array_of_ptrs {
                 let ptr_bytes = read_va(
                     base_va
@@ -3766,6 +3915,9 @@ fn extract_tlas_instances(
                     8,
                 )?;
                 let inst_va = u64::from_le_bytes(ptr_bytes[..8].try_into().unwrap());
+                if inst_va == 0 {
+                    continue;
+                }
                 read_va(inst_va, 64)?
             } else {
                 read_va(
@@ -3776,6 +3928,10 @@ fn extract_tlas_instances(
                 )?
             };
             let dec = decode_vk_instance(&raw_inst)?;
+            // Vulkan §37.3: inactive instances (null BLAS VA or zero mask) are ignored.
+            if dec.blas_va == 0 || dec.mask == 0 {
+                continue;
+            }
             let blas = lookup_blas(dec.blas_va).ok_or_else(|| {
                 format!("TLAS instance references unknown BLAS VA {:#x}", dec.blas_va)
             })?;
@@ -3802,7 +3958,7 @@ fn extract_tlas_instances(
                 blas_aabb_min: blas.aabb_min,
                 blas_aabb_max: blas.aabb_max,
                 instance_custom_index: dec.custom_index,
-                instance_id: instances.len() as u32,
+                instance_id: inst_id,
                 mask: dec.mask,
                 sbt_offset: dec.sbt_offset,
                 flags: dec.flags,
@@ -3812,10 +3968,30 @@ fn extract_tlas_instances(
     Ok((instances, blas_headers))
 }
 
+fn push_active_tri(
+    tris: &mut Vec<(u32, [[f32; 3]; 3])>,
+    prim_id: u32,
+    mut v0: [f32; 3],
+    mut v1: [f32; 3],
+    mut v2: [f32; 3],
+    xform: &Option<[[f32; 4]; 3]>,
+) {
+    // Vulkan §37.3: triangles where any vertex has a NaN X coordinate are inactive.
+    if v0[0].is_nan() || v1[0].is_nan() || v2[0].is_nan() {
+        return;
+    }
+    if let Some(m) = xform {
+        v0 = transform_point(m, v0);
+        v1 = transform_point(m, v1);
+        v2 = transform_point(m, v2);
+    }
+    tris.push((prim_id, [v0, v1, v2]));
+}
+
 fn extract_blas_geometries(
     entry: &BuildAsEntry,
     read_va: &mut impl FnMut(u64, u64) -> Result<Vec<u8>, String>,
-) -> Result<Vec<(u32, Vec<[[f32; 3]; 3]>, bool)>, String> {
+) -> Result<Vec<(u32, Vec<(u32, [[f32; 3]; 3])>, bool)>, String> {
     const VK_INDEX_TYPE_NONE_KHR: u32 = 1_000_165_000;
     const MAX_CONTIGUOUS_VTX_BYTES: u64 = 16 * 1024 * 1024;
     let mut total_prims = 0usize;
@@ -3944,15 +4120,10 @@ fn extract_blas_geometries(
                     let off0 = ((indices[p * 3] - min_idx) as usize) * (stride as usize);
                     let off1 = ((indices[p * 3 + 1] - min_idx) as usize) * (stride as usize);
                     let off2 = ((indices[p * 3 + 2] - min_idx) as usize) * (stride as usize);
-                    let mut v0 = read_f32x3_at(&vb, off0)?;
-                    let mut v1 = read_f32x3_at(&vb, off1)?;
-                    let mut v2 = read_f32x3_at(&vb, off2)?;
-                    if let Some(m) = &xform {
-                        v0 = transform_point(m, v0);
-                        v1 = transform_point(m, v1);
-                        v2 = transform_point(m, v2);
-                    }
-                    tris.push([v0, v1, v2]);
+                    let v0 = read_f32x3_at(&vb, off0)?;
+                    let v1 = read_f32x3_at(&vb, off1)?;
+                    let v2 = read_f32x3_at(&vb, off2)?;
+                    push_active_tri(&mut tris, p as u32, v0, v1, v2, &xform);
                 }
             } else {
                 let mut vtx_cache: HashMap<u32, [f32; 3]> = HashMap::new();
@@ -3970,15 +4141,10 @@ fn extract_blas_geometries(
                     }
                 }
                 for p in 0..prim_count {
-                    let mut v0 = vtx_cache[&indices[p * 3]];
-                    let mut v1 = vtx_cache[&indices[p * 3 + 1]];
-                    let mut v2 = vtx_cache[&indices[p * 3 + 2]];
-                    if let Some(m) = &xform {
-                        v0 = transform_point(m, v0);
-                        v1 = transform_point(m, v1);
-                        v2 = transform_point(m, v2);
-                    }
-                    tris.push([v0, v1, v2]);
+                    let v0 = vtx_cache[&indices[p * 3]];
+                    let v1 = vtx_cache[&indices[p * 3 + 1]];
+                    let v2 = vtx_cache[&indices[p * 3 + 2]];
+                    push_active_tri(&mut tris, p as u32, v0, v1, v2, &xform);
                 }
             }
         } else {
@@ -4016,32 +4182,22 @@ fn extract_blas_geometries(
                     let off0 = (p * 3) * stride_us;
                     let off1 = (p * 3 + 1) * stride_us;
                     let off2 = (p * 3 + 2) * stride_us;
-                    let mut v0 = read_f32x3_at(&vb, off0)?;
-                    let mut v1 = read_f32x3_at(&vb, off1)?;
-                    let mut v2 = read_f32x3_at(&vb, off2)?;
-                    if let Some(m) = &xform {
-                        v0 = transform_point(m, v0);
-                        v1 = transform_point(m, v1);
-                        v2 = transform_point(m, v2);
-                    }
-                    tris.push([v0, v1, v2]);
+                    let v0 = read_f32x3_at(&vb, off0)?;
+                    let v1 = read_f32x3_at(&vb, off1)?;
+                    let v2 = read_f32x3_at(&vb, off2)?;
+                    push_active_tri(&mut tris, p as u32, v0, v1, v2, &xform);
                 }
             } else {
                 let mut cur_va = read_base;
-                for _ in 0..prim_count {
+                for p in 0..prim_count {
                     let b0 = read_va(cur_va, 12)?;
                     let b1 = read_va(cur_va + stride, 12)?;
                     let b2 = read_va(cur_va + 2 * stride, 12)?;
                     cur_va = cur_va.saturating_add(3 * stride);
-                    let mut v0 = read_f32x3_at(&b0, 0)?;
-                    let mut v1 = read_f32x3_at(&b1, 0)?;
-                    let mut v2 = read_f32x3_at(&b2, 0)?;
-                    if let Some(m) = &xform {
-                        v0 = transform_point(m, v0);
-                        v1 = transform_point(m, v1);
-                        v2 = transform_point(m, v2);
-                    }
-                    tris.push([v0, v1, v2]);
+                    let v0 = read_f32x3_at(&b0, 0)?;
+                    let v1 = read_f32x3_at(&b1, 0)?;
+                    let v2 = read_f32x3_at(&b2, 0)?;
+                    push_active_tri(&mut tris, p as u32, v0, v1, v2, &xform);
                 }
             }
         }
@@ -4126,7 +4282,25 @@ fn extract_blas_aabbs(
     Ok(aabbs)
 }
 
-/// Refit an existing GFX12 BVH8 BLAS or TLAS in place (`VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR`).
+/// Retarget [`AccelStructHeader::self_va`] inside a BVH8 byte buffer.
+pub(crate) fn retarget_bvh_header_va(
+    bvh_bytes: &mut [u8],
+    new_va: u64,
+) -> Result<AccelStructHeader, String> {
+    if (new_va & 0xff) != 0 || bvh_bytes.len() < ACCEL_HEADER_BYTES {
+        return Err("retarget_bvh_header_va requires 256B-aligned VA and >= 128B BVH".into());
+    }
+    let mut hdr = AccelStructHeader::from_bytes(bvh_bytes)
+        .map_err(|e| format!("AS header parse failed: {e}"))?;
+    if hdr.self_va != new_va {
+        hdr.self_va = new_va;
+        bvh_bytes[..ACCEL_HEADER_BYTES].copy_from_slice(&hdr.to_bytes());
+    }
+    Ok(hdr)
+}
+
+/// Refit an existing GFX12 BVH8 BLAS or TLAS (`VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR`),
+/// supporting both in-place (`src == dst`) and out-of-place (`src != dst`) updates.
 pub(crate) fn refit_as_from_entry(
     entry: &BuildAsEntry,
     expected_kind: AccelerationStructureKind,
@@ -4137,8 +4311,8 @@ pub(crate) fn refit_as_from_entry(
     if entry.mode != 1 {
         return Err(format!("refit_as_from_entry requires mode == 1, got {}", entry.mode));
     }
-    if entry.src_as_id == 0 || entry.src_as_id != entry.dst_as_id {
-        return Err("AS Update (refit) requires src_as_id == dst_as_id".into());
+    if entry.src_as_id == 0 {
+        return Err("AS Update (refit) requires non-zero src_as_id".into());
     }
     let is_tlas = validate_as_entry_kind(entry, expected_kind)?;
     if is_tlas {
@@ -4147,9 +4321,13 @@ pub(crate) fn refit_as_from_entry(
             .map_err(|e| format!("refit_tlas failed: {e}"))?;
     } else {
         let geoms = extract_blas_geometries(entry, &mut read_va)?;
-        let inputs: Vec<BlasGeometryInput<'_>> = geoms
+        let stripped: Vec<(u32, Vec<[[f32; 3]; 3]>)> = geoms
+            .into_iter()
+            .map(|(geom_id, tris, _)| (geom_id, tris.into_iter().map(|(_, t)| t).collect()))
+            .collect();
+        let inputs: Vec<BlasGeometryInput<'_>> = stripped
             .iter()
-            .map(|(geom_id, tris, _)| BlasGeometryInput {
+            .map(|(geom_id, tris)| BlasGeometryInput {
                 geom_id: *geom_id,
                 triangles: tris.as_slice(),
             })
@@ -4201,13 +4379,13 @@ pub(crate) fn build_as_from_entry(
             let total_tris: usize = geoms.iter().map(|(_, g, _)| g.len()).sum();
             let mut tris = Vec::with_capacity(total_tris);
             for (geom_id, gtris, opaque) in geoms {
-                for (p, [v0, v1, v2]) in gtris.into_iter().enumerate() {
+                for (prim_id, [v0, v1, v2]) in gtris {
                     tris.push(TriangleInput {
                         v0,
                         v1,
                         v2,
                         geom_id,
-                        prim_id: p as u32,
+                        prim_id,
                         opaque,
                         double_sided: false,
                     });
@@ -5589,5 +5767,62 @@ mod tests {
         assert!(!should_use_query_pool_staging_slab(true, STAGING_SLAB_MAX_ALLOC + 4096, true));
         assert!(!should_use_query_pool_staging_slab(true, 4096, false));
         assert!(!should_use_query_pool_staging_slab(false, 4096, true));
+    }
+
+    #[test]
+    fn wave29_env_flag_push_copy_len_and_stack_vertex_bounds() {
+        assert!(parse_opt_env_flag(None));
+        assert!(parse_opt_env_flag(Some("1")));
+        assert!(!parse_opt_env_flag(Some("0")));
+        assert!(!parse_opt_env_flag(Some("false")));
+        assert!(!parse_opt_env_flag(Some("off")));
+
+        assert_eq!(effective_push_copy_len(0, true, 128), 4);
+        assert_eq!(effective_push_copy_len(16, true, 128), 16);
+        assert_eq!(effective_push_copy_len(17, true, 128), 20);
+        assert_eq!(effective_push_copy_len(200, true, 128), 128);
+        assert_eq!(effective_push_copy_len(16, false, 128), 128);
+
+        let attrs: Vec<vertex_fetch::VertexAttribute> = (0..18)
+            .map(|i| vertex_fetch::VertexAttribute {
+                location: i,
+                binding: if i < 2 { 0 } else { 1 },
+                format: 103, // R32G32B32_SFLOAT
+                offset: 0,
+                stride: 16,
+                per_instance: false,
+            })
+            .collect();
+        let mut bound = HashMap::new();
+        bound.insert(0u32, (0x1000u64, 160u64));
+        bound.insert(1u32, (0x2000u64, 160u64));
+        assert!(validate_draw_vertex_bounds(&attrs, &[0, 1], &bound, 0, 6, 0, 1, true, 0).is_ok());
+        assert!(validate_draw_vertex_bounds(&attrs, &[0, 2], &bound, 0, 6, 0, 1, true, 0).is_err());
+
+        // Dense 16-byte push ring packing vs fixed 256-byte slots, plus overflow rejection.
+        let mut cursor = 0usize;
+        let mut slot = 0usize;
+        assert_eq!(alloc_push_ring_offset(&mut cursor, &mut slot, 16, true, 256, 48), Some((0, 16)));
+        assert_eq!(alloc_push_ring_offset(&mut cursor, &mut slot, 20, true, 256, 48), Some((16, 20)));
+        assert!(!has_push_ring_space(cursor, slot, 16, true, 256, 48));
+        assert_eq!(alloc_push_ring_offset(&mut cursor, &mut slot, 16, true, 256, 48), None);
+        assert_eq!(cursor, 48);
+        assert_eq!(slot, 2);
+
+        let mut legacy_cursor = 0usize;
+        let mut legacy_slot = 0usize;
+        assert_eq!(
+            alloc_push_ring_offset(&mut legacy_cursor, &mut legacy_slot, 16, false, 256, 512),
+            Some((0, 256))
+        );
+        assert_eq!(
+            alloc_push_ring_offset(&mut legacy_cursor, &mut legacy_slot, 16, false, 256, 512),
+            Some((256, 256))
+        );
+        assert!(!has_push_ring_space(legacy_cursor, legacy_slot, 16, false, 256, 512));
+        assert_eq!(
+            alloc_push_ring_offset(&mut legacy_cursor, &mut legacy_slot, 16, false, 256, 512),
+            None
+        );
     }
 }

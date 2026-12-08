@@ -490,3 +490,86 @@ fn excessive_descriptor_array_count_rejected() {
     let err = compile(&f).expect_err("exceeding MAX_DESC_ARRAYS must return Error::Unsupported");
     assert!(matches!(err, Error::Unsupported(_)));
 }
+
+#[test]
+fn image_query_levels_and_indexed_image_atomics_compile_and_decode() {
+    use atrium_gir::{AtomicOp, Builtin, ImageDim, Space};
+    let mut f = empty_fn("img_levels_and_atomics", Stage::Compute);
+    f.descriptor_arrays = vec![
+        DescriptorArrayDecl {
+            set: 0,
+            binding: 0,
+            kind: DescriptorArrayKind::SampledImage,
+            max_count: Some(8),
+        },
+        DescriptorArrayDecl {
+            set: 0,
+            binding: 1,
+            kind: DescriptorArrayKind::StorageImage,
+            max_count: Some(8),
+        },
+    ];
+    f.buffers = vec![(0, 2)];
+    let c0 = f.new_value(Ty::I32);
+    let c1 = f.new_value(Ty::I32);
+    let gid3 = f.new_value(Ty::V(Scalar::I32, 3));
+    let gid_x = f.new_value(Ty::I32);
+    let coord = f.new_value(Ty::V(Scalar::I32, 2));
+    let lv_scalar = f.new_value(Ty::I32);
+    let lv_idx = f.new_value(Ty::I32);
+    let at_old = f.new_value(Ty::I32);
+    let cas_old = f.new_value(Ty::I32);
+    let s1 = f.new_value(Ty::I32);
+    let s2 = f.new_value(Ty::I32);
+    let sum = f.new_value(Ty::I32);
+
+    f.body.extend([
+        Node::Inst(Inst { result: Some(c0), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(c1), op: Op::Const(1) }),
+        Node::Inst(Inst { result: Some(gid3), op: Op::Builtin(Builtin::GlobalId) }),
+        Node::Inst(Inst { result: Some(gid_x), op: Op::Extract(gid3, 0) }),
+        Node::Inst(Inst { result: Some(coord), op: Op::Construct(vec![gid_x, c0]) }),
+        Node::Inst(Inst { result: Some(lv_scalar), op: Op::ImageQueryLevels { image: (0, 3) } }),
+        Node::Inst(Inst {
+            result: Some(lv_idx),
+            op: Op::ImageQueryLevelsIndexed { set: 0, binding: 0, array_index: gid_x, non_uniform: true },
+        }),
+        Node::Inst(Inst {
+            result: Some(at_old),
+            op: Op::ImageAtomicIndexed {
+                op: AtomicOp::Add,
+                set: 0,
+                binding: 1,
+                array_index: gid_x,
+                non_uniform: true,
+                coord,
+                val: c1,
+                dim: ImageDim::Dim2D,
+            },
+        }),
+        Node::Inst(Inst {
+            result: Some(cas_old),
+            op: Op::ImageAtomicCompareExchangeIndexed {
+                set: 0,
+                binding: 1,
+                array_index: gid_x,
+                non_uniform: true,
+                coord,
+                expected: c0,
+                desired: c1,
+                dim: ImageDim::Dim2D,
+            },
+        }),
+        Node::Inst(Inst { result: Some(s1), op: Op::Bin(atrium_gir::BinOp::IAdd, lv_scalar, lv_idx) }),
+        Node::Inst(Inst { result: Some(s2), op: Op::Bin(atrium_gir::BinOp::IAdd, at_old, cas_old) }),
+        Node::Inst(Inst { result: Some(sum), op: Op::Bin(atrium_gir::BinOp::IAdd, s1, s2) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 2 }, c0, sum) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ]);
+
+    let bin = compile(&f).expect("ImageQueryLevels + indexed ImageAtomic must compile");
+    let ops = assert_all_decode(&bin.code);
+    assert!(ops.contains(&"IMAGE_ATOMIC_ADD_UINT".to_string()));
+    assert!(ops.contains(&"IMAGE_ATOMIC_CMPSWAP".to_string()));
+    assert!(ops.contains(&"S_BFE_U32".to_string()));
+}

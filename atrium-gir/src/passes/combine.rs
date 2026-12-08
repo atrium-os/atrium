@@ -115,6 +115,8 @@ fn region(r: &mut Region, defs: &HashMap<ValueId, Op>, types: &[Ty]) -> bool {
                     | Op::ImageStoreIndexed { .. }
                     | Op::ImageAtomic { .. }
                     | Op::ImageAtomicCompareExchange { .. }
+                    | Op::ImageAtomicIndexed { .. }
+                    | Op::ImageAtomicCompareExchangeIndexed { .. }
                     | Op::RayQueryInitialize { .. }
                     | Op::RayQueryProceed { .. }
                     | Op::RayQueryTerminate { .. }

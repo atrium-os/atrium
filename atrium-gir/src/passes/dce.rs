@@ -112,6 +112,7 @@ fn sweep(r: &mut Region, uses: &HashMap<ValueId, usize>) -> bool {
                             | Op::ImageLoad { .. }
                             | Op::ImageLoadIndexed { .. }
                             | Op::ImageQuerySizeIndexed { .. }
+                            | Op::ImageQueryLevelsIndexed { .. }
                             | Op::RayQueryGet { .. }
                     ))
                     && i.result.map_or(false, |v| !used(&v))
@@ -215,6 +216,7 @@ fn mark(r: &Region, live: &mut std::collections::HashSet<ValueId>, ifs: &mut Vec
                             | Op::ImageLoad { .. }
                             | Op::ImageLoadIndexed { .. }
                             | Op::ImageQuerySizeIndexed { .. }
+                            | Op::ImageQueryLevelsIndexed { .. }
                             | Op::RayQueryGet { .. }
                     ) => {
                     if i.result.is_some_and(|v| live.contains(&v)) {

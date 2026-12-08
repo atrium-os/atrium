@@ -1311,6 +1311,9 @@ impl<'a> Wg<'a> {
                     let img = self.images.get(image).ok_or_else(|| InterpError(format!("image {image:?} not bound")))?;
                     Some([img.width, img.height, img.depth, 0])
                 }
+                Op::ImageQueryLevels { .. } | Op::ImageQueryLevelsIndexed { .. } => {
+                    Some([1, 0, 0, 0])
+                }
                 Op::LoadIndexed { set, binding, array_index, offset, .. } => {
                     let ty = fty.ty(inst.result.unwrap());
                     let idx = s1(self, *array_index) as usize;
@@ -1538,6 +1541,66 @@ impl<'a> Wg<'a> {
                         Some([img.width, img.height, img.depth, 0])
                     } else {
                         Some([0; 4])
+                    }
+                }
+                Op::ImageAtomicIndexed { op, set, binding, array_index, coord, val, .. } => {
+                    if self.demoted[l] {
+                        Some([0; 4])
+                    } else {
+                        let idx = s1(self, *array_index) as usize;
+                        let c = self.get(*coord, l);
+                        let v = s1(self, *val);
+                        let old = match self.image_arrays.get_mut(&(*set, *binding)).and_then(|a| a.get_mut(idx)) {
+                            Some(img) if !img.texels.is_empty() => {
+                                let w = (img.width as usize).max(1);
+                                let h = (img.height as usize).max(1);
+                                let x = (c[0] as usize).min(w - 1);
+                                let y = (c[1] as usize).min(h - 1);
+                                let i = (y * w + x).min(img.texels.len() - 1);
+                                let old = img.texels[i][0].to_bits();
+                                let new = match op {
+                                    AtomicOp::Add => old.wrapping_add(v),
+                                    AtomicOp::And => old & v,
+                                    AtomicOp::Or => old | v,
+                                    AtomicOp::Xor => old ^ v,
+                                    AtomicOp::SMin => (old as i32).min(v as i32) as u32,
+                                    AtomicOp::SMax => (old as i32).max(v as i32) as u32,
+                                    AtomicOp::UMin => old.min(v),
+                                    AtomicOp::UMax => old.max(v),
+                                    AtomicOp::Exchange => v,
+                                };
+                                img.texels[i][0] = f32::from_bits(new);
+                                old
+                            }
+                            _ => 0,
+                        };
+                        Some([old, 0, 0, 0])
+                    }
+                }
+                Op::ImageAtomicCompareExchangeIndexed { set, binding, array_index, coord, expected, desired, .. } => {
+                    if self.demoted[l] {
+                        Some([0; 4])
+                    } else {
+                        let idx = s1(self, *array_index) as usize;
+                        let c = self.get(*coord, l);
+                        let e = s1(self, *expected);
+                        let d = s1(self, *desired);
+                        let old = match self.image_arrays.get_mut(&(*set, *binding)).and_then(|a| a.get_mut(idx)) {
+                            Some(img) if !img.texels.is_empty() => {
+                                let w = (img.width as usize).max(1);
+                                let h = (img.height as usize).max(1);
+                                let x = (c[0] as usize).min(w - 1);
+                                let y = (c[1] as usize).min(h - 1);
+                                let i = (y * w + x).min(img.texels.len() - 1);
+                                let old = img.texels[i][0].to_bits();
+                                if old == e {
+                                    img.texels[i][0] = f32::from_bits(d);
+                                }
+                                old
+                            }
+                            _ => 0,
+                        };
+                        Some([old, 0, 0, 0])
                     }
                 }
                 Op::RayQueryInitialize { rq, rq_index, accel, ray_flags, cull_mask, origin, t_min, direction, t_max } => {

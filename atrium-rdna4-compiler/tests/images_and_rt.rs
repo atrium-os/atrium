@@ -3216,3 +3216,163 @@ fn private_struct_array_dynamic_offset_and_bool_array_with_ray_query_array_compi
     let bin = compile(&f).expect("dynamic Private struct + bool array + rayQuery[] must compile");
     let _ = decode_all(&bin.code);
 }
+
+#[test]
+fn nested_acyclic_callable_rgen_call_call_compiles_and_executes() {
+    use atrium_gir::{Node, Op, Space, Stage, Ty};
+    let mk_fn = |name: &str, stage: Stage| Function {
+        name: name.into(),
+        stage,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        body: vec![],
+    };
+
+    let mut call1 = mk_fn("call1", Stage::Callable);
+    let c0_1 = call1.new_value(Ty::I32);
+    let old_1 = call1.new_value(Ty::I32);
+    let add_k = call1.new_value(Ty::I32);
+    let new_1 = call1.new_value(Ty::I32);
+    call1.body.extend([
+        Node::Inst(Inst { result: Some(c0_1), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(old_1), op: Op::Load(Space::CallableData(0), c0_1) }),
+        Node::Inst(Inst { result: Some(add_k), op: Op::Const(7) }),
+        Node::Inst(Inst { result: Some(new_1), op: Op::Bin(BinOp::IAdd, old_1, add_k) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::CallableData(0), c0_1, new_1) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ]);
+
+    let mut call0 = mk_fn("call0", Stage::Callable);
+    let c0_0 = call0.new_value(Ty::I32);
+    let c1_0 = call0.new_value(Ty::I32);
+    let in_v = call0.new_value(Ty::I32);
+    let k10 = call0.new_value(Ty::I32);
+    let mid_v = call0.new_value(Ty::I32);
+    let out_v = call0.new_value(Ty::I32);
+    call0.body.extend([
+        Node::Inst(Inst { result: Some(c0_0), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(c1_0), op: Op::Const(1) }),
+        Node::Inst(Inst { result: Some(in_v), op: Op::Load(Space::CallableData(0), c0_0) }),
+        Node::Inst(Inst { result: Some(k10), op: Op::Const(10) }),
+        Node::Inst(Inst { result: Some(mid_v), op: Op::Bin(BinOp::IAdd, in_v, k10) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::CallableData(1), c0_0, mid_v) }),
+        Node::Inst(Inst { result: None, op: Op::ExecuteCallable { sbt_index: c1_0, callable_data: 1 } }),
+        Node::Inst(Inst { result: Some(out_v), op: Op::Load(Space::CallableData(1), c0_0) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::CallableData(0), c0_0, out_v) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ]);
+
+    let mut rg = mk_fn("rg", Stage::RayGeneration);
+    rg.buffers = vec![(0, 0)];
+    let cz = rg.new_value(Ty::I32);
+    let v5 = rg.new_value(Ty::I32);
+    let final_v = rg.new_value(Ty::I32);
+    rg.body.extend([
+        Node::Inst(Inst { result: Some(cz), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(v5), op: Op::Const(5) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::CallableData(0), cz, v5) }),
+        Node::Inst(Inst { result: None, op: Op::ExecuteCallable { sbt_index: cz, callable_data: 0 } }),
+        Node::Inst(Inst { result: Some(final_v), op: Op::Load(Space::CallableData(0), cz) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 0 }, cz, final_v) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ]);
+
+    let desc = RtPipelineDesc {
+        raygen: &rg,
+        miss: &[],
+        hit_groups: &[],
+        callables: &[&call0, &call1],
+        sbt: RtSbtConfig::default(),
+    };
+    let linked = link_rt_uber_gir(&desc).expect("acyclic rgen->call0->call1 must link cleanly");
+    let mut res = atrium_gir::interp::Resources::default();
+    res.buffers.insert((0, 0), vec![0u8; 4]);
+    atrium_gir::interp::run_with_resources(&linked, [1, 1, 1], &mut res).unwrap();
+    let got = u32::from_le_bytes(res.buffers[&(0, 0)][0..4].try_into().unwrap());
+    assert_eq!(got, 22, "expected 5 + 10 + 7 = 22, got {got}");
+
+    let bin = compile_rt_uber_kernel(&desc, &Options::default()).unwrap();
+    let _ = decode_all(&bin.code);
+}
+
+#[test]
+fn ray_query_skip_triangles_and_skip_aabbs_emit_flag_masks() {
+    use atrium_gir::{Node, Op, RayQueryField, Scalar, Space, Stage, Ty};
+    let mut f = Function {
+        name: "rq_skip_flags".into(),
+        stage: Stage::Compute,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![(0, 1)],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        body: vec![],
+    };
+    let c0 = f.new_value(Ty::I32);
+    let cm = f.new_value(Ty::I32);
+    let tmin = f.new_value(Ty::F32);
+    let tmax = f.new_value(Ty::F32);
+    let fz = f.new_value(Ty::F32);
+    let orig = f.new_value(Ty::V(Scalar::F32, 3));
+    let dir = f.new_value(Ty::V(Scalar::F32, 3));
+    let rflags = f.new_value(Ty::I32);
+    let p = f.new_value(Ty::BOOL);
+    let c_true = f.new_value(Ty::BOOL);
+    let hit_t = f.new_value(Ty::I32);
+    f.body = vec![
+        Node::Inst(Inst { result: Some(c0), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(cm), op: Op::Const(0xff) }),
+        Node::Inst(Inst { result: Some(tmin), op: Op::Const(0.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(tmax), op: Op::Const(10.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(fz), op: Op::Const(0.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(orig), op: Op::Construct(vec![fz, fz, fz]) }),
+        Node::Inst(Inst { result: Some(dir), op: Op::Construct(vec![fz, fz, tmax]) }),
+        Node::Inst(Inst { result: Some(rflags), op: Op::Load(Space::Buffer { set: 0, binding: 1 }, c0) }),
+        Node::Inst(Inst {
+            result: None,
+            op: Op::RayQueryInitialize {
+                rq: 0,
+                rq_index: None,
+                accel: (0, 0),
+                ray_flags: rflags,
+                cull_mask: cm,
+                origin: orig,
+                t_min: tmin,
+                direction: dir,
+                t_max: tmax,
+            },
+        }),
+        Node::Inst(Inst { result: Some(p), op: Op::RayQueryProceed { rq: 0, rq_index: None } }),
+        Node::Inst(Inst { result: Some(c_true), op: Op::Const(1) }),
+        Node::Inst(Inst {
+            result: Some(hit_t),
+            op: Op::RayQueryGet { rq: 0, rq_index: None, field: RayQueryField::IntersectionType, committed: Some(c_true) },
+        }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 1 }, c0, hit_t) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+    atrium_gir::verify::verify(&f).unwrap();
+    let bin = compile(&f).unwrap();
+    let text = listing(&bin.code);
+    assert!(
+        text.contains("V_AND_B32") && text.contains("0x00000100"),
+        "expected RAY_FLAG_SKIP_TRIANGLES (0x00000100) mask in RayQueryProceed ISA:\n{text}"
+    );
+    assert!(
+        text.contains("V_AND_B32") && text.contains("0x00000200"),
+        "expected RAY_FLAG_SKIP_AABBS (0x00000200) mask in RayQueryProceed ISA:\n{text}"
+    );
+}

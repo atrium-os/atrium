@@ -75,6 +75,7 @@ pub use frame::{
     SetViewIndexCmd, SetEventCmd, ResetEventCmd, WaitEventsCmd, MAX_WAIT_EVENTS,
     BuildAsGeometry, BuildAsRangeInfo, BuildAsEntry, BuildAccelerationStructuresCmd,
     StridedDeviceAddressRegion, TraceRaysCmd,
+    CopyAccelerationStructureCmd, WriteAccelerationStructuresPropertiesCmd,
     DESCRIPTOR_TYPE_SAMPLER, DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
     DESCRIPTOR_TYPE_SAMPLED_IMAGE, DESCRIPTOR_TYPE_STORAGE_IMAGE,
     DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
