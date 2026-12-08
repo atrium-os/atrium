@@ -1035,11 +1035,12 @@ pub fn reader_loop(
                             }
                             _ => u32::from(msg.flags),
                         };
-                        let uid = peer_uid.unwrap_or_else(|| {
+                        if let Some(uid) = peer_uid.or_else(|| {
                             let fe = frontend.lock().unwrap();
                             window_owner_uid(win_id, &fe.compositor_arc())
-                        });
-                        f(win_id, uid);
+                        }) {
+                            f(win_id, uid);
+                        }
                     }
                 } else if msg.op == fresco_protocol::control::OP_WINDOW_DESTROY {
                     if let (Ok(p), Some(f)) = (
@@ -1349,7 +1350,7 @@ fn handle_slot_set_shm(
     conn: &mut AqConn,
     frontend: &Arc<Mutex<EnvelopeFrontend>>,
     out: &Sender<Outbound>,
-    msg: &aqueduct::envelope::Message,
+    msg: &aqueduct::Message,
     client_id: u8,
     peer_uid: Option<u32>,
 ) -> Result<(), DispatchError> {
@@ -1385,11 +1386,12 @@ fn handle_slot_set_shm(
     }
     let win_id = u32::from(msg.flags);
     if let Some(f) = NOTE_FRAME_COMMIT.get() {
-        let uid = peer_uid.unwrap_or_else(|| {
+        if let Some(uid) = peer_uid.or_else(|| {
             let fe = frontend.lock().unwrap();
             window_owner_uid(win_id, &fe.compositor_arc())
-        });
-        f(win_id, uid);
+        }) {
+            f(win_id, uid);
+        }
     }
     let released = fresco_protocol::SlotReleasedEvent {
         window_id: win_id,

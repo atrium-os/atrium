@@ -134,13 +134,26 @@ pub fn observe(ev: &E, comp: &Arc<Mutex<Compositor>>, uid: impl Fn(u32) -> Optio
 }
 
 
+fn wm_game_activity() -> Vec<fresco_protocol::WmWindowActivity> {
+    crate::game_mode::activity_snapshot()
+        .into_iter()
+        .map(|a| fresco_protocol::WmWindowActivity {
+            uid: a.uid,
+            window_id: a.window_id,
+            f6_active: a.f6_active,
+            slot_fps: a.slot_fps,
+            high_cadence: a.high_cadence,
+        })
+        .collect()
+}
+
 /// Hook drags into the event fan-out and the clients' `OP_DRAG_BEGIN`.
 pub fn install(comp: Arc<Mutex<Compositor>>) {
     // Gamepad claims are decided where the pads are (tactus_client).
     let _ = ss::PAD_CLAIM.set(Box::new(|client, c| crate::tactus_client::claim(client, c.window_id, c.device_id, c.claim)));
     let _ = ss::WM_PADS.set(crate::tactus_client::wm_pads);
     let _ = ss::WM_PAD_RELEASE.set(crate::tactus_client::take_back);
-    let _ = ss::WM_GAME_ACTIVITY.set(crate::game_mode::activity_snapshot);
+    let _ = ss::WM_GAME_ACTIVITY.set(wm_game_activity);
     let _ = ss::NOTE_FRAME_COMMIT.set(crate::game_mode::note_frame_commit);
     let _ = ss::NOTE_WINDOW_DESTROYED.set(crate::game_mode::note_window_destroyed);
     let _ = crate::tactus_client::NOTE_USER_ACTIVITY.set(crate::game_mode::note_user_activity);

@@ -949,31 +949,33 @@ pub fn query_moderamen_status_fail_open(
     parse_moderamen_status_json(text).unwrap_or_default()
 }
 
-/// Read a bounded regular file strictly (`symlink_metadata` + `O_NOFOLLOW` + size cap).
+/// Read a bounded regular file strictly (`O_NOFOLLOW | O_NONBLOCK` + fd `fstat` + size cap).
 pub fn read_bounded_regular_file(path: &std::path::Path) -> Result<String, String> {
-    use std::fs::{self, OpenOptions};
+    use std::fs::OpenOptions;
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
 
-    let meta = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let fmeta = f
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if !fmeta.file_type().is_file() {
         return Err(format!(
             "{}: must be a regular non-symlink file",
             path.display()
         ));
     }
-    if meta.len() > MAX_TELEMETRY_BYTES as u64 {
+    if fmeta.len() > MAX_TELEMETRY_BYTES as u64 {
         return Err(format!(
             "{}: exceeds {MAX_TELEMETRY_BYTES} byte cap",
             path.display()
         ));
     }
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|e| format!("open {}: {e}", path.display()))?;
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity((fmeta.len() as usize).min(MAX_TELEMETRY_BYTES) + 1);
     let cap = (MAX_TELEMETRY_BYTES + 1) as u64;
     f.take(cap)
         .read_to_end(&mut buf)
@@ -1241,5 +1243,36 @@ mod tests {
         assert!((parsed_snap.frame_p99_9_ms - 35.0).abs() < 0.01);
         assert!(parsed_snap.pacing_degraded());
         assert!(parse_frescod_snapshot_json(r#"{"unknown":1}"#).is_err());
+    }
+
+    #[test]
+    fn bounded_regular_file_rejects_symlinks_and_fifo_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("atrium-inspect-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let reg = dir.join("stutter.json");
+        std::fs::write(&reg, "{}").unwrap();
+        assert_eq!(read_bounded_regular_file(&reg).unwrap(), "{}");
+
+        let sym = dir.join("stutter-sym.json");
+        std::os::unix::fs::symlink(&reg, &sym).unwrap();
+        assert!(read_bounded_regular_file(&sym).is_err());
+
+        let fifo = dir.join("stutter.fifo");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path inside this test's temp directory.
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+        let t0 = Instant::now();
+        let err = read_bounded_regular_file(&fifo).unwrap_err();
+        assert!(t0.elapsed() < Duration::from_millis(200));
+        assert!(err.contains("regular"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

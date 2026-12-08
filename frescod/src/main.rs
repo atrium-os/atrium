@@ -1629,7 +1629,7 @@ fn run_headless(png: &str) -> std::io::Result<()> {
     if let Err(e) = game_mode::serve(
         &gm_sock,
         Some(Box::new({
-            let r = redraw.clone();
+            let r = redraw2.clone();
             move || r.wake()
         })),
     ) {
@@ -1798,6 +1798,14 @@ fn run_headless(png: &str) -> std::io::Result<()> {
             });
         }
         frame_no += 1;
+        let cost = t_render.elapsed();
+        let frame_interval = if was_animating || video_active { last_render.elapsed() } else { cost };
+        frame_stats::record_present_timing(
+            frame_interval.as_secs_f32() * 1000.0,
+            16_667,
+            false,
+            false,
+        );
         let now_animating = animating();
         if now_animating {
             redraw2.wake();

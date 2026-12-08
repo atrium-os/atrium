@@ -85,6 +85,8 @@ fn stage(stage: Stage, color: Color) -> Result<compiler::Binary, Error> {
         workgroup_bytes: 0,
         buffers: vec![],
         push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
         body: vec![],
     };
     let mut outputs = Vec::new();

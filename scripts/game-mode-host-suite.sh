@@ -16,12 +16,12 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # Expected checks:
-#   1  minimum VM script count guard (>= 15 scripts)
-#   N  sh -n per discovered scripts/game-mode-*-vm-check.sh (>= 15)
+#   1  minimum VM script count guard (>= 16 scripts)
+#   N  sh -n per discovered scripts/game-mode-*-vm-check.sh (>= 16)
 #   2  sh -n for scripts/moderamen-service.sh and scripts/lyra-service.sh
-#   20 host cargo test --offline runs (including jaild-policy, portcullisd --lib, tessera-tools)
+#   21 host cargo test --offline runs (including jaild-policy, portcullisd --lib, tessera-tools, atrium-gpu-app)
 #   2  standalone rustc --edition 2021 --test runs (frescod game_mode + frame_stats)
-#   1  licence-audit.py --offline across all 20 Game Mode crate lockfiles
+#   1  licence-audit.py --offline across all 21 Game Mode crate lockfiles
 #   1  static AGENTS.md SAFETY: / wire unwrap audit across Game Mode Rust files
 #   1  static manifest & exclusive moderamen-wm mount audit across all 7 Game Mode manifests
 #   1  static commissioning-consistency audit (moderamen-service.sh, lyra-service.sh, RUNBOOK.md)
@@ -33,13 +33,13 @@ for s in "$ROOT"/scripts/game-mode-*-vm-check.sh; do
     VM_COUNT=$((VM_COUNT + 1))
 done
 
-MIN_VM_SCRIPTS=15
+MIN_VM_SCRIPTS=16
 EXPECTED_VM_CHECKS="$VM_COUNT"
 if [ "$EXPECTED_VM_CHECKS" -lt "$MIN_VM_SCRIPTS" ]; then
     EXPECTED_VM_CHECKS="$MIN_VM_SCRIPTS"
 fi
 
-gate_begin game-mode-host-suite $((1 + EXPECTED_VM_CHECKS + 2 + 20 + 2 + 1 + 1 + 1 + 1))
+gate_begin game-mode-host-suite $((1 + EXPECTED_VM_CHECKS + 2 + 21 + 2 + 1 + 1 + 1 + 1))
 
 printf '==> Checking VM gate script syntax (%d discovered, min %d)\n' "$VM_COUNT" "$MIN_VM_SCRIPTS"
 if [ "$VM_COUNT" -ge "$MIN_VM_SCRIPTS" ]; then
@@ -152,6 +152,7 @@ run_cargo_test "atrium-tessera/rs(-p tessera-tools)" "atrium-tessera/rs" -p tess
 run_cargo_test "peregrinus/peregrinus-bridge" "peregrinus/peregrinus-bridge"
 run_cargo_test "fresco-protocol" "fresco-protocol"
 run_cargo_test "fresco-client" "fresco-client"
+run_cargo_test "atrium-gpu-app" "atrium-gpu-app"
 
 printf '==> Running standalone rustc --test checks\n'
 run_standalone_rustc_test "frescod/src/game_mode.rs" "frescod/src/game_mode.rs"
@@ -161,7 +162,7 @@ printf '==> Running offline licence-audit across Game Mode crates\n'
 LICENCE_LOG="$TMP_WORK/licence-audit.log"
 if python3 "$ROOT/scripts/licence-audit.py" --offline \
     moderamen atrium-inspect atrium-gpu-amd/rs-host-tests atrium-gpu-rs \
-    memfed memoryd praeco choragus forum-wm forum-bar forum-shelf \
+    atrium-gpu-app memfed memoryd praeco choragus forum-wm forum-bar forum-shelf \
     curia portcullis mail/atrium-mail atrium-liveupd atrium-tessera/rs \
     peregrinus/peregrinus-bridge fresco-protocol fresco-client frescod >"$LICENCE_LOG" 2>&1; then
     LICENCE_LINE="$(cat "$LICENCE_LOG" | tr '\n' ' ' | sed 's/ *$//')"
@@ -194,6 +195,7 @@ targets = [
     "atrium-gpu-amd/rs-host-tests/src",
     "frescod/src/game_mode.rs",
     "frescod/src/frame_stats.rs",
+    "atrium-gpu-app/src/session/graphics.rs",
     "atrium-gpu-rs/src/bin/game_mode_contention.rs",
     "praeco/src",
     "choragus/src/gamemode.rs",
@@ -480,6 +482,7 @@ for ref in [
     "scripts/game-mode-downstream-restart-vm-check.sh",
     "scripts/game-mode-adversarial-vm-check.sh",
     "scripts/game-mode-jailed-boot-amd64-vm-check.sh",
+    "scripts/game-mode-frescod-live-vm-check.sh",
 ]:
     if ref not in runbook:
         errors.append(f"RUNBOOK.md missing reference to {ref}")

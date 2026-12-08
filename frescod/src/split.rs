@@ -1079,7 +1079,7 @@ impl Broker {
                         &[],
                     )?;
                 }
-                crate::game_mode::note_frame_commit(global_u32, uid);
+                crate::game_mode::note_frame_commit(u32::from(global), uid);
                 self.redraw.wake();
             }
             _ => unreachable!("serve() admits only a renderer's records"),
