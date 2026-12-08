@@ -31,6 +31,7 @@ Canonical vocabulary for the Atrium platform. Every component in this table has 
 | **Source-build & recipe orchestrator** *(proposed 2026-12-06)* | **Fabrica** | Roman workshop / manufactory | unified Rust source-build and catalog-rebuild tool (`portcullis/fabrica`, CLI `fabrica`, no daemon): air-gapped 4-phase builds from declarative `recipe.toml` or signed `Release.source` provenance (`opifex source <id>`), always emitting unsigned `.insula` bundles for offline signing or verified local rebuilds. *Fabrica builds the bundle; Opifex verifies and installs it.* See `docs/spec/fabrica.md` |
 | **OS installer** | **Conditor** | founder / builder of a house or city | live-media-only OS installer: privileged host daemon `conditord` (never enabled on installed OS), jailed Pergola GUI `atrium-install`, and serial/console fallback `atrium-install-tui`, plus first-boot OOBE handoff (`atrium-oobe` / `ostiarius` + `arcad`). *Conditor founds the machine; Opifex tends its packages.* See `docs/spec/conditor.md` |
 | **Settings** | **Curia** | senate house | system + per-app settings store |
+| **Performance & posture broker** *(proposed 2026-12-08)* | **Moderamen** | control, governance, helm (*moderāmen*) | `moderamend` (`_moderamen`, unprivileged): session performance, power posture, and Game Mode `FocusLease` coordinator across Laminar (`/dev/laminar-ctl`), `frescod`, `choragusd`, `memfed`, `jaild` (`rctl`/`dummynet`), and `praecod` (fd + TTL-scoped, fail-closed; zero game logic in `portcullisd`). See `docs/spec/game-mode.md` and `docs/spec/atrium-power-posture.md` |
 | **File manager** | **Scrinium** | document chest | jailed file picker + browser |
 | **Shell (wallpaper + statusbar + dock)** | **Forum** | public plaza | the visible desktop chrome |
 | **Persistent session service** | **Stoa** | (Greek) covered colonnade — public gathering space where people came and went | long-lived shell sessions on the host; clients attach/detach/roam, scrollback persists in Tessera; subsumes terminal emulator + remote-shell client |
@@ -96,6 +97,8 @@ These are tagged in the system-services table above; the Latin name signals thei
 | `/var/run/atrium/portcullisd.sock` | Portcullis | jail-management IPC |
 | `/var/run/atrium/castellumd.sock` | Castellum | bus admin |
 | `/var/run/atrium/{lyrad,choragusd,tabulad,praecod,opifexd,curiad,scriniumd,vestibulumd,stoad}.sock` | respective services | service-specific |
+| `/var/run/atrium/moderamen-wm/moderamend-wm.sock` | Moderamen | `forum-wm` Focus Lease IPC (`0666` in `_moderamen`-owned dir outside `/atrium/sockets/`, mounted exclusively into `forum-wm`, planned) |
+| `/var/run/atrium/moderamen-status/moderamend-status.sock` | Moderamen | read-only Game Mode status (`0666` in `_moderamen`-owned dir) for cooperative batch daemons and `memoryd` (planned) |
 | `/var/run/atrium/{limend,tabellariusd,loculusd,concursusd,nomenclatord}.sock` | Insula services | service-specific (planned) |
 | `/atrium/sockets/installer/conditord.sock` | Conditor | live-media-only installer IPC (`0660 root:_installer`, `CLASS_INSTALLER = 22`) |
 | `/var/db/atrium/stoa/<user>/<sess>/` | Stoa | per-session metadata + WAL pointers (blobs live in Tessera) |
@@ -162,7 +165,7 @@ GitHub org: **`atrium-os`**. Repo names mirror service names where applicable.
 - **User-facing apps use plain descriptive names with `atrium-` prefix.** Avoids PATH collisions, doesn't burden users with vocabulary.
 - **Cdevs and ioctls use `atrium-` / `ATRIUM_*` prefix.** They're platform-level, not protocol-level.
 - **Fresco stays "Fresco" — it's the protocol, not the OS.** When in doubt, ask: is this about how apps render, or how the platform is configured? Rendering = Fresco, platform = Atrium.
-- **Daemons end in `d`.** `portcullisd`, `castellumd`, `lyrad`, `choragusd`, `tabulad`, `praecod`, `opifexd`, `conditord`, `curiad`, `scriniumd`, `vestibulumd`, `stoad`, `limend`, `tabellariusd`, `loculusd`, `concursusd`, `nomenclatord`. The dock is a UI app, no `d` suffix needed for `forum`.
+- **Daemons end in `d`.** `portcullisd`, `castellumd`, `lyrad`, `choragusd`, `tabulad`, `praecod`, `opifexd`, `conditord`, `curiad`, `scriniumd`, `vestibulumd`, `stoad`, `moderamend`, `limend`, `tabellariusd`, `loculusd`, `concursusd`, `nomenclatord`. The dock is a UI app, no `d` suffix needed for `forum`.
 
 ## How this reads to a user
 
