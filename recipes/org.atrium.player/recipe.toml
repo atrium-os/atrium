@@ -29,9 +29,16 @@ arch = "aarch64"
 [build]
 kind = "cargo"
 manifest = "atrium.toml"
-bins = ["atrium-player", "atrium-player-decode"]
+package = "atrium-player"
+bins = ["atrium-player"]
 profile = "release"
 target = "aarch64-unknown-freebsd"
+
+[[build.extra_crates]]
+subdir = "atrium-player"
+lock_sha256 = "0f8206db1926d6cb0499016751f985db00842e32d97acd09d92663b0fb2f7d40"
+package = "atrium-player-decode"
+bins = ["atrium-player-decode"]
 
 [output]
 strip = true

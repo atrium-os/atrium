@@ -1,0 +1,20 @@
+# Declarative Fabrica recipe set: bootstrap-userspace
+
+[set]
+name = "bootstrap-userspace"
+description = "Atrium bootstrap userspace set matching scripts/bootstrap-atrium.sh ph_userspace() (portcullis stack, frescod, forum shell, tessera-tools, liveupd, klp)"
+recipes = [
+  "recipes/org.atrium.system.portcullisd/recipe.toml",
+  "recipes/org.atrium.system.portcullis-cli/recipe.toml",
+  "recipes/org.atrium.system.opifex/recipe.toml",
+  "recipes/org.atrium.system.fabrica/recipe.toml",
+  "recipes/org.atrium.system.jaild/recipe.toml",
+  "recipes/org.atrium.system.atrium-volumes/recipe.toml",
+  "recipes/org.atrium.system.frescod/recipe.toml",
+  "recipes/org.atrium.forum-wm/recipe.toml",
+  "recipes/org.atrium.forum-bar/recipe.toml",
+  "recipes/org.atrium.forum-dock/recipe.toml",
+  "recipes/org.atrium.system.tessera-tools/recipe.toml",
+  "recipes/org.atrium.system.liveupd/recipe.toml",
+  "recipes/org.atrium.system.klp/recipe.toml",
+]

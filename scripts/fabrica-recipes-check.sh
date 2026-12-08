@@ -1,24 +1,36 @@
 #!/bin/sh
-# fabrica-recipes-check.sh: host CI validator for recipes/** and the two-build
-# Fabrica -> Opifex -> catalog-repo/publish.sh release pipeline.
+# fabrica-recipes-check.sh: host CI validator for recipes/** (first-party app +
+# system recipes, declarative recipes/sets/*.toml, runnable C/CMake/Meson
+# examples) and the two-build Fabrica -> Opifex -> catalog-repo/publish.sh
+# release pipeline.
 #
 # Checks:
 #   1. Builds `fabrica` and `opifex` once from `portcullis/Cargo.toml`.
-#   2. Discovers every `recipes/**/recipe.toml` (failing if < 14 recipes or < 12
-#      first-party `org.atrium.*` recipes are present) and validates each with
-#      `fabrica check --enforce-license` and `fabrica jail-plan` (`vnet = new`,
-#      `devfs_ruleset = 22`).
-#   3. Verifies every first-party `recipes/org.atrium.*/recipe.toml` against:
-#      - `fabrica provenance --enforce-license` (<= 8192 bytes),
-#      - actual `<subdir>/Cargo.lock` SHA-256,
-#      - `<subdir>/atrium.toml` (`[app].id`, `[app].version`, `[app].entry` +
-#        `[[workers]].entry` + optional `[roles.app-settings].entry`) and
-#        `<subdir>/Cargo.toml` permissive SPDX license.
-#   4. Runs live two-directory `fabrica repro-check` and `fabrica build` on both
+#   2. Discovers every `recipes/**/recipe.toml` (>= 57 recipes: >= 20 app +
+#      >= 35 system + >= 2 examples) and every `recipes/sets/*.toml` (>= 4 sets).
+#   3. Validates every discovered recipe with `fabrica check --enforce-license`
+#      and `fabrica jail-plan` (`vnet = new`, `devfs_ruleset = 22`).
+#   4. Verifies every first-party `recipes/org.atrium.*/recipe.toml` against:
+#      - `fabrica provenance --enforce-license` (`<= 8192` bytes for `app`;
+#        fail-closed refusal for `system`),
+#      - actual `<subdir>/Cargo.lock` SHA-256 AND every
+#        `[[build.extra_crates]].lock_sha256`,
+#      - for `app`: `<subdir>/<manifest>` (`[app].id`, `[app].version`,
+#        `[app].entry` + `[[workers]].entry` + optional `[roles.app-settings].entry`)
+#        and `<subdir>/Cargo.toml` package/bins/license;
+#      - for `system`: empty `[build].manifest`, `[build].package` + `bins` +
+#        `[[build.extra_crates]]` package/bins + version/license parity against
+#        `Cargo.toml`.
+#   5. Validates every `recipes/sets/*.toml` with `fabrica check-set
+#      --enforce-license`, verifies `all.toml` == `system-services.toml` U
+#      `desktop-apps.toml` == all discovered first-party recipes, and checks
+#      `bootstrap-userspace.toml` parity with `scripts/bootstrap-atrium.sh`
+#      (zero binary filename collisions).
+#   6. Runs live two-directory `fabrica repro-check` and `fabrica build` on both
 #      `recipes/examples/hello-cmake` and `recipes/examples/hello-meson`,
 #      executing each built binary to confirm `-ffile-prefix-map` (`/src/main.c`)
 #      and private `$ORIGIN/../lib` shared library loading plus `components.index`.
-#   5. Runs a full two-build `fabrica` -> `opifex sign --expect` -> `opifex archive`
+#   7. Runs a full two-build `fabrica` -> `opifex sign --expect` -> `opifex archive`
 #      -> `portcullis/opifex/catalog-repo/publish.sh` pipeline against a local
 #      ephemeral Python HTTPS server with a self-signed TLS cert (`CURL_CA_BUNDLE`),
 #      including positive and negative `EXPECT_LIST` / `REQUIRE_SOURCE=1` controls
@@ -33,7 +45,7 @@ REPO=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 PUBLISH_SH="$REPO/portcullis/opifex/catalog-repo/publish.sh"
 
 . "$SCRIPT_DIR/lib/gate.sh"
-gate_begin fabrica-recipes 85
+gate_begin fabrica-recipes 307
 
 WORK=$(mktemp -d)
 HTTPS_PID=""
@@ -72,6 +84,10 @@ if cargo build --locked --manifest-path "$REPO/portcullis/Cargo.toml" \
     TARGET_ROOT=${CARGO_TARGET_DIR:-$REPO/portcullis/target}
     FABRICA="$TARGET_ROOT/debug/fabrica"
     OPIFEX="$TARGET_ROOT/debug/opifex"
+    if [ ! -x "$FABRICA" ] || [ ! -x "$OPIFEX" ]; then
+        FABRICA="$REPO/portcullis/target/debug/fabrica"
+        OPIFEX="$REPO/portcullis/target/debug/opifex"
+    fi
     if [ -x "$FABRICA" ] && [ -x "$OPIFEX" ]; then
         ok "built fabrica and opifex binaries"
     else
@@ -82,21 +98,30 @@ else
     gate_abort "cargo build failed for fabrica/opifex"
 fi
 
-echo "=== 2. Discovering recipes under recipes/"
+echo "=== 2. Discovering recipes and sets under recipes/"
 find "$REPO/recipes" -name recipe.toml -type f | LC_ALL=C sort > "$WORK/all_recipes.list"
 find "$REPO/recipes" -maxdepth 2 -path "$REPO/recipes/org.atrium.*/recipe.toml" -type f \
     | LC_ALL=C sort > "$WORK/first_party.list"
+find "$REPO/recipes/sets" -maxdepth 1 -name '*.toml' -type f \
+    | LC_ALL=C sort > "$WORK/sets.list"
 
 recipe_count=$(wc -l < "$WORK/all_recipes.list" | tr -d '[:space:]')
 first_party_count=$(wc -l < "$WORK/first_party.list" | tr -d '[:space:]')
+set_count=$(wc -l < "$WORK/sets.list" | tr -d '[:space:]')
 
-if [ "$recipe_count" -ge 14 ] && [ "$first_party_count" -ge 12 ]; then
+if [ "$recipe_count" -ge 57 ] && [ "$first_party_count" -ge 55 ]; then
     ok "discovered $recipe_count recipes ($first_party_count first-party, $((recipe_count - first_party_count)) examples)"
 else
-    gate_abort "expected >= 14 recipes (>= 12 first-party), found $recipe_count ($first_party_count first-party)"
+    gate_abort "expected >= 57 recipes (>= 55 first-party), found $recipe_count ($first_party_count first-party)"
 fi
 
-EXPECTED_CHECKS=$((2 + recipe_count * 2 + first_party_count * 3 + 8 + 11))
+if [ "$set_count" -ge 4 ]; then
+    ok "discovered $set_count recipe sets under recipes/sets/"
+else
+    gate_abort "expected >= 4 recipe sets under recipes/sets/, found $set_count"
+fi
+
+EXPECTED_CHECKS=$((1 + 2 + recipe_count * 2 + first_party_count * 3 + set_count + 2 + 8 + 11))
 if [ "$EXPECTED_CHECKS" -gt "$GATE_EXPECT" ]; then
     GATE_EXPECT=$EXPECTED_CHECKS
 fi
@@ -119,18 +144,34 @@ while IFS= read -r recipe; do
     fi
 done < "$WORK/all_recipes.list"
 
-echo "=== 4. Verifying all first-party recipes against repo metadata and provenance"
+echo "=== 4. Verifying all first-party recipes against repo metadata, lockfiles, and provenance"
 while IFS= read -r recipe; do
     rel=${recipe#"$REPO/"}
-    if "$FABRICA" provenance "$recipe" --enforce-license >"$WORK/prov.toml" 2>"$WORK/prov.err"; then
-        psz=$(file_size "$WORK/prov.toml")
-        if [ "$psz" -ge 1 ] && [ "$psz" -le 8192 ]; then
-            ok "provenance ($psz bytes <= 8192): $rel"
+    pkg_kind=$(python3 - "$recipe" <<'PYEOF'
+import pathlib, sys, tomllib
+rec = tomllib.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+print(rec["package"]["kind"])
+PYEOF
+)
+    if [ "$pkg_kind" = "system" ]; then
+        if "$FABRICA" provenance "$recipe" --enforce-license >"$WORK/prov.toml" 2>"$WORK/prov.err"; then
+            bad "provenance unexpectedly succeeded for system recipe: $rel"
+        elif grep -q 'not supported for package kind "system"' "$WORK/prov.err"; then
+            ok "provenance fails closed for kind=system: $rel"
         else
-            bad "provenance size out of range ($psz bytes): $rel"
+            bad "provenance failed for wrong reason on system recipe: $rel ($(tr '\n' ' ' < "$WORK/prov.err"))"
         fi
     else
-        bad "provenance failed: $rel ($(tr '\n' ' ' < "$WORK/prov.err"))"
+        if "$FABRICA" provenance "$recipe" --enforce-license >"$WORK/prov.toml" 2>"$WORK/prov.err"; then
+            psz=$(file_size "$WORK/prov.toml")
+            if [ "$psz" -ge 1 ] && [ "$psz" -le 8192 ]; then
+                ok "provenance ($psz bytes <= 8192): $rel"
+            else
+                bad "provenance size out of range ($psz bytes): $rel"
+            fi
+        else
+            bad "provenance failed: $rel ($(tr '\n' ' ' < "$WORK/prov.err"))"
+        fi
     fi
 
     if python3 - "$REPO" "$recipe" <<'PYEOF' >"$WORK/lock.err" 2>&1
@@ -145,16 +186,21 @@ rec = tomllib.loads(recipe_path.read_text(encoding="utf-8"))
 subdir = rec.get("source", {}).get("subdir")
 if not subdir:
     raise SystemExit("missing [source].subdir")
-lock_path = repo / subdir / "Cargo.lock"
-if not lock_path.is_file():
-    raise SystemExit(f"missing {lock_path}")
-expected = rec["source"]["lock_sha256"]
-actual = hashlib.sha256(lock_path.read_bytes()).hexdigest()
-if actual != expected:
-    raise SystemExit(f"{subdir}/Cargo.lock sha256 mismatch: recipe={expected} actual={actual}")
+
+checks = [(subdir, rec["source"]["lock_sha256"])]
+for ec in rec.get("build", {}).get("extra_crates", []):
+    checks.append((ec["subdir"], ec["lock_sha256"]))
+
+for sub, expected in checks:
+    lock_path = repo / sub / "Cargo.lock"
+    if not lock_path.is_file():
+        raise SystemExit(f"missing {lock_path}")
+    actual = hashlib.sha256(lock_path.read_bytes()).hexdigest()
+    if actual != expected:
+        raise SystemExit(f"{sub}/Cargo.lock sha256 mismatch: recipe={expected} actual={actual}")
 PYEOF
     then
-        ok "Cargo.lock sha256 matches: $rel"
+        ok "Cargo.lock sha256 matches (primary + extra_crates): $rel"
     else
         bad "Cargo.lock sha256 mismatch: $rel ($(cat "$WORK/lock.err"))"
     fi
@@ -167,55 +213,198 @@ import tomllib
 repo = pathlib.Path(sys.argv[1])
 recipe_path = pathlib.Path(sys.argv[2])
 rec = tomllib.loads(recipe_path.read_text(encoding="utf-8"))
+kind = rec["package"]["kind"]
 subdir = rec["source"]["subdir"]
 app_dir = repo / subdir
 
-atrium_path = app_dir / "atrium.toml"
-if not atrium_path.is_file():
-    raise SystemExit(f"missing {atrium_path}")
-atrium = tomllib.loads(atrium_path.read_text(encoding="utf-8"))
-app = atrium.get("app", {})
+def resolve_crate(crate_root: pathlib.Path, pkg_name: str | None):
+    root_toml_path = crate_root / "Cargo.toml"
+    if not root_toml_path.is_file():
+        raise SystemExit(f"missing {root_toml_path}")
+    root_toml = tomllib.loads(root_toml_path.read_text(encoding="utf-8"))
+    ws_pkg = root_toml.get("workspace", {}).get("package", {})
 
-if rec["package"]["id"] != app.get("id"):
-    raise SystemExit(f"id mismatch: recipe={rec['package']['id']!r} atrium.toml={app.get('id')!r}")
-if rec["package"]["version"] != app.get("version"):
-    raise SystemExit(f"version mismatch: recipe={rec['package']['version']!r} atrium.toml={app.get('version')!r}")
+    if pkg_name is None:
+        if "package" not in root_toml:
+            raise SystemExit(f"{root_toml_path} is a workspace; [build].package is required")
+        return crate_root, root_toml, ws_pkg
 
-expected_bins = []
-entry = app.get("entry")
-if not entry:
-    raise SystemExit("atrium.toml missing [app].entry")
-expected_bins.append(entry.rsplit("/", 1)[-1])
-for worker in atrium.get("workers", []):
-    w_entry = worker.get("entry")
-    if not w_entry:
-        raise SystemExit("atrium.toml [[workers]] entry missing")
-    expected_bins.append(w_entry.rsplit("/", 1)[-1])
-roles = atrium.get("roles", {})
-if isinstance(roles, dict):
-    app_settings = roles.get("app-settings")
-    if isinstance(app_settings, dict) and app_settings.get("entry"):
-        expected_bins.append(app_settings["entry"].rsplit("/", 1)[-1])
+    if root_toml.get("package", {}).get("name") == pkg_name:
+        return crate_root, root_toml, ws_pkg
 
-if rec["build"]["bins"] != expected_bins:
-    raise SystemExit(f"bins mismatch: recipe={rec['build']['bins']!r} atrium.toml={expected_bins!r}")
+    for m in root_toml.get("workspace", {}).get("members", []):
+        m_dir = crate_root / m
+        m_toml_path = m_dir / "Cargo.toml"
+        if not m_toml_path.is_file():
+            continue
+        m_toml = tomllib.loads(m_toml_path.read_text(encoding="utf-8"))
+        if m_toml.get("package", {}).get("name") == pkg_name:
+            return m_dir, m_toml, ws_pkg
+    raise SystemExit(f"workspace {root_toml_path} has no member with package.name={pkg_name!r}")
 
-cargo_path = app_dir / "Cargo.toml"
-if not cargo_path.is_file():
-    raise SystemExit(f"missing {cargo_path}")
-cargo = tomllib.loads(cargo_path.read_text(encoding="utf-8"))
-cargo_lic = cargo.get("package", {}).get("license") or cargo.get("workspace", {}).get("package", {}).get("license")
+def declared_cargo_bins(crate_dir: pathlib.Path, cargo_toml: dict) -> set[str]:
+    names = set()
+    for b in cargo_toml.get("bin", []):
+        if b.get("name"):
+            names.add(b["name"])
+    pkg_name = cargo_toml.get("package", {}).get("name")
+    if (crate_dir / "src/main.rs").is_file() and pkg_name:
+        names.add(pkg_name)
+    bin_dir = crate_dir / "src/bin"
+    if bin_dir.is_dir():
+        for p in bin_dir.iterdir():
+            if p.is_file() and p.suffix == ".rs":
+                names.add(p.stem)
+            elif p.is_dir() and (p / "main.rs").is_file():
+                names.add(p.name)
+    return names
+
+def resolve_field(pkg_val, ws_val):
+    if isinstance(pkg_val, dict) and pkg_val.get("workspace"):
+        return ws_val
+    return pkg_val if pkg_val is not None else ws_val
+
+# Verify primary crate Cargo.toml + package + bins + license.
+primary_dir, primary_toml, primary_ws = resolve_crate(app_dir, rec["build"].get("package"))
+primary_avail_bins = declared_cargo_bins(primary_dir, primary_toml)
+for b in rec["build"]["bins"]:
+    if b not in primary_avail_bins:
+        raise SystemExit(f"primary bin {b!r} not found in {primary_dir} (available={sorted(primary_avail_bins)})")
+
+cargo_lic = resolve_field(primary_toml.get("package", {}).get("license"), primary_ws.get("license"))
 if rec["package"]["license"] != cargo_lic:
     raise SystemExit(f"license mismatch: recipe={rec['package']['license']!r} Cargo.toml={cargo_lic!r}")
+
+# Verify every [[build.extra_crates]] entry against its Cargo.toml + bins.
+all_recipe_bins = list(rec["build"]["bins"])
+for ec in rec["build"].get("extra_crates", []):
+    ec_root = repo / ec["subdir"]
+    ec_dir, ec_toml, _ec_ws = resolve_crate(ec_root, ec.get("package"))
+    ec_avail_bins = declared_cargo_bins(ec_dir, ec_toml)
+    for b in ec["bins"]:
+        if b not in ec_avail_bins:
+            raise SystemExit(f"extra_crates bin {b!r} not found in {ec_dir} (available={sorted(ec_avail_bins)})")
+        all_recipe_bins.append(b)
+
+if kind == "system":
+    if rec["build"].get("manifest", ""):
+        raise SystemExit("system recipe must omit [build].manifest")
+    cargo_ver = resolve_field(primary_toml.get("package", {}).get("version"), primary_ws.get("version"))
+    if rec["package"]["version"] != cargo_ver:
+        raise SystemExit(f"version mismatch: recipe={rec['package']['version']!r} Cargo.toml={cargo_ver!r}")
+else:
+    manifest_rel = rec["build"].get("manifest", "")
+    if not manifest_rel:
+        raise SystemExit("app recipe missing [build].manifest")
+    atrium_path = app_dir / manifest_rel
+    if not atrium_path.is_file():
+        raise SystemExit(f"missing {atrium_path}")
+    atrium = tomllib.loads(atrium_path.read_text(encoding="utf-8"))
+    app = atrium.get("app", {})
+    if rec["package"]["id"] != app.get("id"):
+        raise SystemExit(f"id mismatch: recipe={rec['package']['id']!r} {manifest_rel}={app.get('id')!r}")
+    if rec["package"]["version"] != app.get("version"):
+        raise SystemExit(f"version mismatch: recipe={rec['package']['version']!r} {manifest_rel}={app.get('version')!r}")
+
+    expected_bins = []
+    entry = app.get("entry")
+    if not entry:
+        raise SystemExit(f"{manifest_rel} missing [app].entry")
+    expected_bins.append(entry.rsplit("/", 1)[-1])
+    for worker in atrium.get("workers", []):
+        w_entry = worker.get("entry")
+        if not w_entry:
+            raise SystemExit(f"{manifest_rel} [[workers]] entry missing")
+        expected_bins.append(w_entry.rsplit("/", 1)[-1])
+    roles = atrium.get("roles", {})
+    if isinstance(roles, dict):
+        app_settings = roles.get("app-settings")
+        if isinstance(app_settings, dict) and app_settings.get("entry"):
+            expected_bins.append(app_settings["entry"].rsplit("/", 1)[-1])
+
+    if all_recipe_bins != expected_bins:
+        raise SystemExit(f"bins mismatch: recipe={all_recipe_bins!r} {manifest_rel}={expected_bins!r}")
 PYEOF
     then
-        ok "atrium.toml + Cargo.toml metadata matches: $rel"
+        ok "repo metadata + Cargo.toml/atrium.toml parity matches: $rel"
     else
         bad "metadata mismatch: $rel ($(cat "$WORK/meta.err"))"
     fi
 done < "$WORK/first_party.list"
 
-echo "=== 5. Live repro-check and build execution on hello-cmake and hello-meson"
+echo "=== 5. Validating all declarative recipe sets (check-set + parity)"
+while IFS= read -r set_file; do
+    rel=${set_file#"$REPO/"}
+    if "$FABRICA" check-set "$set_file" --enforce-license >"$WORK/set.out" 2>&1; then
+        ok "check-set --enforce-license: $rel"
+    else
+        bad "check-set --enforce-license: $rel ($(tr '\n' ' ' < "$WORK/set.out"))"
+    fi
+done < "$WORK/sets.list"
+
+if python3 - "$REPO" <<'PYEOF' >"$WORK/set-part.err" 2>&1
+import pathlib, sys, tomllib
+
+repo = pathlib.Path(sys.argv[1])
+discovered = sorted(p.relative_to(repo).as_posix() for p in repo.glob("recipes/org.atrium.*/recipe.toml"))
+all_set = sorted(tomllib.loads((repo / "recipes/sets/all.toml").read_text())["set"]["recipes"])
+sys_set = sorted(tomllib.loads((repo / "recipes/sets/system-services.toml").read_text())["set"]["recipes"])
+app_set = sorted(tomllib.loads((repo / "recipes/sets/desktop-apps.toml").read_text())["set"]["recipes"])
+
+if all_set != discovered:
+    raise SystemExit(f"all.toml != discovered recipes (missing={set(discovered)-set(all_set)}, extra={set(all_set)-set(discovered)})")
+if set(sys_set) & set(app_set):
+    raise SystemExit(f"overlap between system-services and desktop-apps: {set(sys_set) & set(app_set)}")
+if sorted(sys_set + app_set) != all_set:
+    raise SystemExit("system-services.toml U desktop-apps.toml != all.toml")
+
+for r in sys_set:
+    k = tomllib.loads((repo / r).read_text())["package"]["kind"]
+    if k != "system":
+        raise SystemExit(f"non-system recipe {r} in system-services.toml")
+for r in app_set:
+    k = tomllib.loads((repo / r).read_text())["package"]["kind"]
+    if k != "app":
+        raise SystemExit(f"non-app recipe {r} in desktop-apps.toml")
+PYEOF
+then
+    ok "recipes/sets/{all,system-services,desktop-apps}.toml cleanly partition all first-party recipes"
+else
+    bad "recipe set partition mismatch ($(cat "$WORK/set-part.err"))"
+fi
+
+if python3 - "$REPO" <<'PYEOF' >"$WORK/set-bs.err" 2>&1
+import pathlib, re, sys, tomllib
+
+repo = pathlib.Path(sys.argv[1])
+bs = tomllib.loads((repo / "recipes/sets/bootstrap-userspace.toml").read_text())["set"]["recipes"]
+seen = {}
+for rel in bs:
+    rec = tomllib.loads((repo / rel).read_text())
+    pid = rec["package"]["id"]
+    bins = list(rec["build"]["bins"])
+    for ec in rec["build"].get("extra_crates", []):
+        bins.extend(ec["bins"])
+    for b in bins:
+        if b in seen:
+            raise SystemExit(f"binary collision in bootstrap-userspace.toml: {b} ({seen[b]} vs {pid})")
+        seen[b] = pid
+
+boot_sh = (repo / "scripts/bootstrap-atrium.sh").read_text(encoding="utf-8")
+m = re.search(r'^BOOTSTRAP_USERSPACE_BINS="([^"]+)"', boot_sh, re.MULTILINE)
+if not m:
+    raise SystemExit("scripts/bootstrap-atrium.sh missing BOOTSTRAP_USERSPACE_BINS")
+sh_bins = set(m.group(1).split())
+if set(seen.keys()) != sh_bins:
+    raise SystemExit(f"bootstrap-atrium.sh bins mismatch: only_in_set={sorted(set(seen)-sh_bins)} only_in_sh={sorted(sh_bins-set(seen))}")
+PYEOF
+then
+    ok "bootstrap-userspace.toml has 0 bin collisions and exact parity with scripts/bootstrap-atrium.sh"
+else
+    bad "bootstrap-userspace.toml / bootstrap-atrium.sh parity failed ($(cat "$WORK/set-bs.err"))"
+fi
+
+echo "=== 6. Live repro-check and build execution on hello-cmake and hello-meson"
 for spec in \
     "hello-cmake:hello-cmake:libhellohelper.so" \
     "hello-meson:hello-meson:libhellomeson.so"
@@ -265,7 +454,7 @@ do
     fi
 done
 
-echo "=== 6. Two-build fabrica -> opifex sign --expect -> archive -> publish.sh pipeline"
+echo "=== 7. Two-build fabrica -> opifex sign --expect -> archive -> publish.sh pipeline"
 PIPE="$WORK/pipeline"
 KEYS="$PIPE/keys"
 BLOBS="$PIPE/blobs"
@@ -308,7 +497,7 @@ PYEOF
 "$OPIFEX" catalog root-sign "$CAT_DIR/site" --key "$KEYS/root2.pem" >/dev/null
 ROOT_SHA=$(file_sha256 "$CAT_DIR/site/root.toml")
 
-# 6.1 Independent two-directory builds of hello-cmake.
+# 7.1 Independent two-directory builds of hello-cmake.
 HELLO_CMAKE_DIR="$REPO/recipes/examples/hello-cmake"
 HELLO_CMAKE_RECIPE="$HELLO_CMAKE_DIR/recipe.toml"
 "$FABRICA" build "$HELLO_CMAKE_RECIPE" \
@@ -332,7 +521,7 @@ else
     bad "two-build list mismatch: list1=[$list1] list2=[$list2]"
 fi
 
-# 6.2 Offline signing with --expect list2.
+# 7.2 Offline signing with --expect list2.
 if "$OPIFEX" sign "$BUILD1" --key "$KEYS/platform.pem" --expect "$PIPE/list2" >"$PIPE/sign.log" 2>&1 \
     && [ -s "$BUILD1/atrium.toml.sig" ]; then
     ok "offline opifex sign --expect list2 succeeded"
@@ -340,7 +529,7 @@ else
     bad "offline opifex sign --expect failed ($(tr '\n' ' ' < "$PIPE/sign.log"))"
 fi
 
-# 6.3 Archive to .insula and generate git-pinned SourceProvenance TOML.
+# 7.3 Archive to .insula and generate git-pinned SourceProvenance TOML.
 ARCHIVE_NAME="hello-cmake-0.1.0-aarch64.insula"
 ARCHIVE_PATH="$BLOBS/$ARCHIVE_NAME"
 HEAD_COMMIT=$(git -C "$REPO" rev-parse HEAD)
@@ -367,7 +556,7 @@ else
 fi
 ARCHIVE_SHA=$(file_sha256 "$ARCHIVE_PATH")
 
-# 6.4 Start ephemeral local HTTPS server with self-signed SAN cert.
+# 7.4 Start ephemeral local HTTPS server with self-signed SAN cert.
 (
     umask 077
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
@@ -434,7 +623,7 @@ sha256  = "$ARCHIVE_SHA"
 arch    = "aarch64"
 EOF
 
-# 6.5 publish.sh check with REQUIRE_SOURCE=1 + sibling .source.toml + EXPECT_LIST=list2 PASSES.
+# 7.5 publish.sh check with REQUIRE_SOURCE=1 + sibling .source.toml + EXPECT_LIST=list2 PASSES.
 if (cd "$CAT_DIR" && OPIFEX="$OPIFEX" ATRIUM_ROOT_SHA256="$ROOT_SHA" \
     REQUIRE_SOURCE=1 EXPECT_LIST="$PIPE/list2" sh "$PUBLISH_SH" check) >"$PIPE/pub-check-ok.log" 2>&1 \
     && [ -f "$REQ_TOML" ] && [ -f "$SRC_PROV" ] && [ ! -d "$CAT_DIR/site/entries" ]; then
@@ -443,7 +632,7 @@ else
     bad "publish.sh check failed unexpectedly ($(tr '\n' ' ' < "$PIPE/pub-check-ok.log"))"
 fi
 
-# 6.6 publish.sh check with 1-byte tampered EXPECT_LIST FAILS.
+# 7.6 publish.sh check with 1-byte tampered EXPECT_LIST FAILS.
 python3 - "$PIPE/list2" "$PIPE/list2-tampered" <<'PYEOF'
 import pathlib
 import sys
@@ -467,7 +656,7 @@ else
     bad "publish.sh check failed for wrong reason on tampered EXPECT_LIST ($(tr '\n' ' ' < "$PIPE/pub-check-tamper.log"))"
 fi
 
-# 6.7 publish.sh check with missing .source.toml under default REQUIRE_SOURCE=1 FAILS.
+# 7.7 publish.sh check with missing .source.toml under default REQUIRE_SOURCE=1 FAILS.
 mv "$SRC_PROV" "$PIPE/hello-cmake.source.toml.bak"
 if (cd "$CAT_DIR" && env -u REQUIRE_SOURCE OPIFEX="$OPIFEX" ATRIUM_ROOT_SHA256="$ROOT_SHA" \
     EXPECT_LIST="$PIPE/list2" sh "$PUBLISH_SH" check) >"$PIPE/pub-check-nosrc.log" 2>&1; then
@@ -481,7 +670,7 @@ else
     bad "publish.sh check failed for wrong reason on missing .source.toml ($(tr '\n' ' ' < "$PIPE/pub-check-nosrc.log"))"
 fi
 
-# 6.8 publish.sh publish succeeds.
+# 7.8 publish.sh publish succeeds.
 if (cd "$CAT_DIR" && OPIFEX="$OPIFEX" ATRIUM_ROOT_SHA256="$ROOT_SHA" \
     CATALOG_KEY="$KEYS/catalog.pem" REQUIRE_SOURCE=1 EXPECT_LIST="$PIPE/list2" \
     sh "$PUBLISH_SH" publish) >"$PIPE/pub-run.log" 2>&1; then
@@ -490,7 +679,7 @@ else
     bad "publish.sh publish failed ($(tr '\n' ' ' < "$PIPE/pub-run.log"))"
 fi
 
-# 6.9 Verify publish.sh appended entry, signed head, and moved incoming -> done.
+# 7.9 Verify publish.sh appended entry, signed head, and moved incoming -> done.
 if [ -s "$CAT_DIR/site/head" ] \
     && [ -s "$CAT_DIR/site/head.sig" ] \
     && [ -s "$CAT_DIR/site/entries/000000.p1" ] \
@@ -503,7 +692,7 @@ else
     bad "publish.sh post-publish layout check failed"
 fi
 
-# 6.10 Verify published catalog root + full Merkle log sync via opifex catalog.
+# 7.10 Verify published catalog root + full Merkle log sync via opifex catalog.
 CLIENT_STATE="$PIPE/client-state"
 if "$OPIFEX" catalog verify-root "$CAT_DIR/site" --sha256 "$ROOT_SHA" >"$PIPE/verify-root.log" 2>&1 \
     && "$OPIFEX" catalog sync "$CLIENT_STATE" --from "$CAT_DIR/site" --root "$CAT_DIR/site/root.toml" >"$PIPE/sync.log" 2>&1; then
@@ -512,7 +701,7 @@ else
     bad "catalog verification/sync failed ($(tr '\n' ' ' < "$PIPE/verify-root.log") $(tr '\n' ' ' < "$PIPE/sync.log"))"
 fi
 
-# 6.11 Verify synced catalog release + verified SourceProvenance fields.
+# 7.11 Verify synced catalog release + verified SourceProvenance fields.
 if "$OPIFEX" catalog list "$CLIENT_STATE" >"$PIPE/cat-list.out" 2>&1 \
     && grep -Eq 'org\.example\.hello-cmake +app +0\.1\.0 \(aarch64\)' "$PIPE/cat-list.out" \
     && python3 - "$CLIENT_STATE/catalog.toml" "$HEAD_COMMIT" "$CMAKE_LOCK_SHA" "$HEAD_EPOCH" <<'PYEOF' >"$PIPE/cat-prov.err" 2>&1

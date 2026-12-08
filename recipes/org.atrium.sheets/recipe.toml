@@ -1,0 +1,46 @@
+# First-party Atrium Cargo recipe for Sheets (atrium-sheets/ + officina-convert/).
+# Manifest:  atrium-sheets/atrium.toml (`org.atrium.sheets` 0.1.0; app `bin/atrium-sheets` + worker `bin/officina-convert`)
+#
+# When publishing or building offline, attach a pinned vendor archive
+# (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` / `--vendor-archive`
+# (prepared via `fabrica vendor`).
+
+[package]
+id = "org.atrium.sheets"
+kind = "app"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "284dc0374dd3df81a8db92af0abab087c72b2aca"
+lock_sha256 = "7dddb970e45a0c6aa100534cded4e44a8556273de377a24e4d1f6b83d59b9621"
+subdir = "atrium-sheets"
+source_date_epoch = 1796420283
+
+[toolchain]
+layers = ["rust@1.100.0", "c-dev@2026.11"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+manifest = "atrium.toml"
+bins = ["atrium-sheets"]
+profile = "release"
+target = "aarch64-unknown-freebsd"
+
+[[build.extra_crates]]
+subdir = "officina-convert"
+lock_sha256 = "62d2f2e4ba01a59d058696af69149ba816c697d94aef40d9fe868c8e2c19a6a8"
+bins = ["officina-convert"]
+
+[output]
+strip = true
+
+[limits]
+timeout_secs = 1800
+max_output_bytes = 268435456
+max_ram_mb = 4096
+max_procs = 256
+pcpu = 400
+work_disk_mb = 4096

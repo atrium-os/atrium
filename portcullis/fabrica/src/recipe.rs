@@ -23,8 +23,12 @@ pub const MAX_PATCHES: usize = 32;
 pub const MAX_LAYERS: usize = 8;
 /// Maximum length of a single `<name>@<version>` layer reference.
 pub const MAX_LAYER_REF_BYTES: usize = 128;
-/// Maximum number of binaries in `[build].bins`.
+/// Maximum number of binaries in `[build].bins` (or a single `[[build.extra_crates]]`).
 pub const MAX_BINS: usize = 16;
+/// Maximum number of `[[build.extra_crates]]` entries.
+pub const MAX_EXTRA_CRATES: usize = 8;
+/// Maximum total number of binaries across primary `[build].bins` + all `[[build.extra_crates]]`.
+pub const MAX_TOTAL_BINS: usize = 32;
 /// Maximum number of Cargo feature flags in `[build].features`.
 pub const MAX_FEATURES: usize = 64;
 /// Maximum number of typed configure options in `[build].configure` (CMake/Meson).
@@ -135,7 +139,10 @@ pub struct ToolchainSection {
 #[serde(deny_unknown_fields)]
 pub struct BuildSection {
     pub kind: String,
+    #[serde(default)]
     pub manifest: String,
+    #[serde(default)]
+    pub package: Option<String>,
     pub bins: Vec<String>,
     #[serde(default)]
     pub features: Vec<String>,
@@ -147,6 +154,28 @@ pub struct BuildSection {
     pub target: Option<String>,
     #[serde(default)]
     pub configure: BTreeMap<String, String>,
+    #[serde(default)]
+    pub extra_crates: Vec<ExtraCrateBuild>,
+}
+
+/// Companion crate built in the same Cargo pipeline to produce worker/helper
+/// binaries packaged alongside the primary crate (Cargo builds only).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ExtraCrateBuild {
+    /// Safe relative path inside source root (no `..`, no leading `/`).
+    pub subdir: String,
+    /// Exact 64 lowercase hex SHA-256 of `<subdir>/Cargo.lock`.
+    pub lock_sha256: String,
+    /// Optional validated Cargo workspace package (`-p <pkg>`).
+    #[serde(default)]
+    pub package: Option<String>,
+    /// 1..=16 validated binary names, globally unique across the recipe.
+    pub bins: Vec<String>,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub no_default_features: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -260,12 +289,28 @@ impl Recipe {
             .unwrap_or(DEFAULT_SOURCE_DATE_EPOCH)
     }
 
+    /// All declared binary names across primary `[build].bins` and every
+    /// `[[build.extra_crates]]` in deterministic order.
+    pub fn all_bins(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = self.build.bins.iter().map(String::as_str).collect();
+        for ec in &self.build.extra_crates {
+            out.extend(ec.bins.iter().map(String::as_str));
+        }
+        out
+    }
+
     /// Convert this recipe into a validated `opifex_catalog::SourceProvenance`
     /// suitable for `opifex catalog add --source`.
     ///
-    /// Fails closed if `[source].commit` is absent, if URLs are not `https://`,
-    /// or if any `SourceProvenance` invariant fails validation.
+    /// Fails closed if `[package].kind == "system"`, if `[source].commit` is
+    /// absent, if URLs are not `https://`, or if any `SourceProvenance`
+    /// invariant fails validation.
     pub fn to_source_provenance(&self) -> Result<opifex_catalog::SourceProvenance, String> {
+        if self.package.kind == "system" {
+            return Err(
+                "to_source_provenance is not supported for package kind \"system\"".to_string(),
+            );
+        }
         let commit = self.source.commit.as_ref().ok_or_else(|| {
             "[source].commit is required to emit catalog SourceProvenance".to_string()
         })?;
@@ -408,12 +453,14 @@ impl Recipe {
             build: BuildSection {
                 kind: prov.build_kind.clone(),
                 manifest: opifex::content::MANIFEST.into(),
+                package: None,
                 bins,
                 features: Vec::new(),
                 no_default_features: false,
                 profile: "release".into(),
                 target: None,
                 configure: BTreeMap::new(),
+                extra_crates: Vec::new(),
             },
             output: OutputSection::default(),
             limits: LimitsSection::default(),
@@ -453,10 +500,10 @@ impl Recipe {
         }
         if !matches!(
             p.kind.as_str(),
-            "app" | "runtime" | "font" | "driver" | "layer"
+            "app" | "runtime" | "font" | "driver" | "layer" | "system"
         ) {
             return Err(format!(
-                "[package].kind {:?}: must be one of \"app\", \"runtime\", \"font\", \"driver\", \"layer\"",
+                "[package].kind {:?}: must be one of \"app\", \"runtime\", \"font\", \"driver\", \"layer\", \"system\"",
                 p.kind
             ));
         }
@@ -639,11 +686,31 @@ impl Recipe {
                 b.kind
             ));
         }
-        if !is_safe_rel_path(&b.manifest, MAX_REL_PATH_BYTES) {
+        if self.package.kind == "system" {
+            if !b.manifest.is_empty() {
+                return Err(format!(
+                    "[build].manifest {:?}: must be omitted or empty when [package].kind = \"system\"",
+                    b.manifest
+                ));
+            }
+        } else if !is_safe_rel_path(&b.manifest, MAX_REL_PATH_BYTES) {
             return Err(format!(
                 "[build].manifest {:?}: must be a safe relative path",
                 b.manifest
             ));
+        }
+        if let Some(pkg) = &b.package {
+            if b.kind != "cargo" {
+                return Err(
+                    "[build].package is only allowed for \"cargo\" builds".into(),
+                );
+            }
+            if !is_safe_package_name(pkg) {
+                return Err(format!(
+                    "[build].package {:?}: must be 1..=64 bytes of `[A-Za-z0-9_-]`, not starting with `-`",
+                    pkg
+                ));
+            }
         }
         if b.bins.is_empty() || b.bins.len() > MAX_BINS {
             return Err(format!(
@@ -711,6 +778,106 @@ impl Recipe {
                 validate_configure_entry(&b.kind, k, v)?;
             }
         }
+        if !b.extra_crates.is_empty() {
+            if b.kind != "cargo" {
+                return Err(
+                    "[[build.extra_crates]] is only allowed for \"cargo\" builds".into(),
+                );
+            }
+            if b.extra_crates.len() > MAX_EXTRA_CRATES {
+                return Err(format!(
+                    "[[build.extra_crates]]: {} entries exceeds maximum of {MAX_EXTRA_CRATES}",
+                    b.extra_crates.len()
+                ));
+            }
+            let mut total_bins = b.bins.len();
+            let mut subdir_locks: BTreeMap<&str, &str> = BTreeMap::new();
+            if let Some(primary_sub) = self.source.subdir.as_deref() {
+                subdir_locks.insert(primary_sub, self.source.lock_sha256.as_str());
+            }
+            for (idx, ec) in b.extra_crates.iter().enumerate() {
+                let n = idx + 1;
+                if !is_safe_rel_path(&ec.subdir, MAX_REL_PATH_BYTES) {
+                    return Err(format!(
+                        "[[build.extra_crates]] #{n}: invalid subdir {:?}",
+                        ec.subdir
+                    ));
+                }
+                if !is_lower_hex(&ec.lock_sha256, 64) {
+                    return Err(format!(
+                        "[[build.extra_crates]] #{n}: lock_sha256 {:?} must be 64 lowercase hex characters",
+                        ec.lock_sha256
+                    ));
+                }
+                if let Some(&prev_lock) = subdir_locks.get(ec.subdir.as_str()) {
+                    if prev_lock != ec.lock_sha256 {
+                        return Err(format!(
+                            "[[build.extra_crates]] #{n}: conflicting lock_sha256 for shared subdir {:?}",
+                            ec.subdir
+                        ));
+                    }
+                } else {
+                    subdir_locks.insert(ec.subdir.as_str(), ec.lock_sha256.as_str());
+                }
+                if let Some(pkg) = &ec.package {
+                    if !is_safe_package_name(pkg) {
+                        return Err(format!(
+                            "[[build.extra_crates]] #{n}: package {:?} must be 1..=64 bytes of `[A-Za-z0-9_-]`, not starting with `-`",
+                            pkg
+                        ));
+                    }
+                }
+                if ec.bins.is_empty() || ec.bins.len() > MAX_BINS {
+                    return Err(format!(
+                        "[[build.extra_crates]] #{n}: bins must contain 1..={MAX_BINS} entries (got {})",
+                        ec.bins.len()
+                    ));
+                }
+                for bin in &ec.bins {
+                    if !is_safe_bin_name(bin) {
+                        return Err(format!(
+                            "[[build.extra_crates]] #{n}: bin {:?} must be 1..=64 bytes of `[A-Za-z0-9_-]`, not starting with `-`",
+                            bin
+                        ));
+                    }
+                    if !seen_bins.insert(bin.as_str()) {
+                        return Err(format!(
+                            "[[build.extra_crates]] #{n}: duplicate binary name {:?} collides with another crate in this recipe",
+                            bin
+                        ));
+                    }
+                }
+                total_bins = total_bins
+                    .checked_add(ec.bins.len())
+                    .ok_or_else(|| "total binary count overflow".to_string())?;
+                if total_bins > MAX_TOTAL_BINS {
+                    return Err(format!(
+                        "total binary count across [build].bins and [[build.extra_crates]] ({total_bins}) exceeds maximum of {MAX_TOTAL_BINS}"
+                    ));
+                }
+                if ec.features.len() > MAX_FEATURES {
+                    return Err(format!(
+                        "[[build.extra_crates]] #{n}: {} features exceeds maximum of {MAX_FEATURES}",
+                        ec.features.len()
+                    ));
+                }
+                let mut seen_ec_feats = BTreeSet::new();
+                for feat in &ec.features {
+                    if !is_safe_feature_token(feat) {
+                        return Err(format!(
+                            "[[build.extra_crates]] #{n}: invalid Cargo feature token {:?}",
+                            feat
+                        ));
+                    }
+                    if !seen_ec_feats.insert(feat.as_str()) {
+                        return Err(format!(
+                            "[[build.extra_crates]] #{n}: duplicate feature {:?}",
+                            feat
+                        ));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -745,6 +912,11 @@ impl Recipe {
                 return Err(format!("[output].libs: duplicate library {:?}", lib));
             }
         }
+        let system_bins: BTreeSet<&str> = if self.package.kind == "system" {
+            self.all_bins().into_iter().collect()
+        } else {
+            BTreeSet::new()
+        };
         let mut seen_dst = BTreeSet::new();
         for (i, a) in self.output.assets.iter().enumerate() {
             if !is_safe_rel_path(&a.src, MAX_REL_PATH_BYTES) {
@@ -764,12 +936,24 @@ impl Recipe {
             if opifex::content::TOP.contains(&a.dst.as_str())
                 || a.dst == opifex::inventory::FILE
                 || a.dst == opifex::revision::MARKER
+                || a.dst == "system.toml"
+                || a.dst == "system.toml.sig"
             {
                 return Err(format!(
                     "[output].assets #{}: dst {:?} is reserved",
                     i + 1,
                     a.dst
                 ));
+            }
+            if let Some(bin_name) = a.dst.strip_prefix("bin/") {
+                if system_bins.contains(bin_name) {
+                    return Err(format!(
+                        "[output].assets #{}: dst {:?} collides with built system binary {:?}",
+                        i + 1,
+                        a.dst,
+                        bin_name
+                    ));
+                }
             }
             if let Some(lib_name) = a.dst.strip_prefix("lib/") {
                 if seen_libs.contains(lib_name) {
@@ -871,6 +1055,12 @@ pub fn is_safe_bin_name(s: &str) -> bool {
     }
     b.iter()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
+/// Safe Cargo workspace package name (`-p <pkg>`): 1..=64 bytes of
+/// `[A-Za-z0-9_-]`, never starting with `-`.
+pub fn is_safe_package_name(s: &str) -> bool {
+    is_safe_bin_name(s)
 }
 
 /// Safe Cargo feature token (including `dep/feat` or `dep?/feat` syntax):
@@ -1690,5 +1880,147 @@ profile = "release"
             assert!(is_forbidden_base_system_lib(sys), "expected base lib refusal for {sys:?}");
         }
         assert!(!is_forbidden_base_system_lib("libmyhelper.so.1"));
+    }
+
+    #[test]
+    fn system_kind_package_and_extra_crates_validation() {
+        let hex40 = "a".repeat(40);
+        let hex64 = "b".repeat(64);
+        let hex64_c = "c".repeat(64);
+
+        // Valid `kind = "system"` omits `[build].manifest`, supports `package` & `extra_crates`.
+        let sys_toml = format!(
+            r#"
+[package]
+id = "org.atrium.system.portcullis"
+kind = "system"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "{hex40}"
+lock_sha256 = "{hex64}"
+subdir = "portcullis"
+
+[toolchain]
+layers = ["rust@1.100.0"]
+arch = "amd64"
+
+[build]
+kind = "cargo"
+package = "portcullisd"
+bins = ["portcullisd"]
+
+[[build.extra_crates]]
+subdir = "portcullis"
+lock_sha256 = "{hex64}"
+package = "jaild"
+bins = ["atrium-jaild"]
+features = ["sysfil"]
+no_default_features = false
+
+[[build.extra_crates]]
+subdir = "helper"
+lock_sha256 = "{hex64_c}"
+bins = ["helper-cli"]
+"#
+        );
+        let r = Recipe::from_str(&sys_toml, ValidateOpts::default()).unwrap();
+        assert_eq!(r.package.kind, "system");
+        assert!(r.build.manifest.is_empty());
+        assert_eq!(r.build.package.as_deref(), Some("portcullisd"));
+        assert_eq!(r.all_bins(), vec!["portcullisd", "atrium-jaild", "helper-cli"]);
+
+        // `to_source_provenance` fails closed on `kind = "system"`.
+        assert!(r.to_source_provenance().unwrap_err().contains("system"));
+
+        // `kind = "system"` with non-empty `[build].manifest` fails closed.
+        let sys_with_manifest = sys_toml.replace(
+            "package = \"portcullisd\"",
+            "manifest = \"atrium.toml\"\npackage = \"portcullisd\"",
+        );
+        assert!(Recipe::from_str(&sys_with_manifest, ValidateOpts::default())
+            .unwrap_err()
+            .contains("[build].manifest"));
+
+        // `kind = "app"` omitting `[build].manifest` still fails closed.
+        let app_missing_manifest = valid_recipe_toml().replace("manifest = \"atrium.toml\"\n", "");
+        assert!(Recipe::from_str(&app_missing_manifest, ValidateOpts::default())
+            .unwrap_err()
+            .contains("[build].manifest"));
+
+        // Flag-like `[build].package` and non-cargo `[build].package` fail closed.
+        let bad_pkg = sys_toml.replace("package = \"portcullisd\"", "package = \"--all\"");
+        assert!(Recipe::from_str(&bad_pkg, ValidateOpts::default())
+            .unwrap_err()
+            .contains("[build].package"));
+        let cmake_pkg = valid_recipe_toml()
+            .replace("kind = \"cargo\"", "kind = \"cmake\"")
+            .replace("bins = [\"hello\"]", "package = \"foo\"\nbins = [\"hello\"]");
+        assert!(Recipe::from_str(&cmake_pkg, ValidateOpts::default())
+            .unwrap_err()
+            .contains("[build].package"));
+
+        // Duplicate bin across primary and `extra_crates` fails closed.
+        let dup_bin = sys_toml.replace("\"helper-cli\"", "\"portcullisd\"");
+        assert!(Recipe::from_str(&dup_bin, ValidateOpts::default())
+            .unwrap_err()
+            .contains("duplicate binary name"));
+
+        // Conflicting `lock_sha256` on shared `subdir` fails closed.
+        let conflict_lock = sys_toml.replacen(&hex64, &"d".repeat(64), 2);
+        // First replacement changed primary lock_sha256, second changed extra #1 — restore primary.
+        let conflict_lock = conflict_lock.replacen(&"d".repeat(64), &hex64, 1);
+        assert!(Recipe::from_str(&conflict_lock, ValidateOpts::default())
+            .unwrap_err()
+            .contains("conflicting lock_sha256"));
+
+        // `extra_crates` refused on non-cargo builds.
+        let cmake_extra = format!(
+            "{}\n[[build.extra_crates]]\nsubdir = \"aux\"\nlock_sha256 = \"{hex64_c}\"\nbins = [\"auxbin\"]\n",
+            valid_recipe_toml().replace("kind = \"cargo\"", "kind = \"cmake\"")
+        );
+        assert!(Recipe::from_str(&cmake_extra, ValidateOpts::default())
+            .unwrap_err()
+            .contains("extra_crates"));
+
+        // More than MAX_EXTRA_CRATES (8) entries fails closed.
+        let mut too_many = valid_recipe_toml();
+        for idx in 0..=MAX_EXTRA_CRATES {
+            too_many.push_str(&format!(
+                "\n[[build.extra_crates]]\nsubdir = \"c{idx}\"\nlock_sha256 = \"{hex64_c}\"\nbins = [\"b{idx}\"]\n"
+            ));
+        }
+        assert!(Recipe::from_str(&too_many, ValidateOpts::default())
+            .unwrap_err()
+            .contains("exceeds maximum"));
+
+        // More than MAX_TOTAL_BINS (32) total bins fails closed.
+        let mut too_many_bins = valid_recipe_toml();
+        for idx in 0..3 {
+            let bins: Vec<String> = (0..12).map(|j| format!("\"e{idx}_{j}\"")).collect();
+            too_many_bins.push_str(&format!(
+                "\n[[build.extra_crates]]\nsubdir = \"c{idx}\"\nlock_sha256 = \"{hex64_c}\"\nbins = [{}]\n",
+                bins.join(", ")
+            ));
+        }
+        assert!(Recipe::from_str(&too_many_bins, ValidateOpts::default())
+            .unwrap_err()
+            .contains("total binary count"));
+
+        // System recipe refuses `system.toml` asset and colliding `bin/<bin>` asset.
+        let bad_sys_asset = format!(
+            "{sys_toml}\n[output]\nassets = [{{ src = \"README.md\", dst = \"system.toml\" }}]\n"
+        );
+        assert!(Recipe::from_str(&bad_sys_asset, ValidateOpts::default())
+            .unwrap_err()
+            .contains("reserved"));
+        let bad_bin_asset = format!(
+            "{sys_toml}\n[output]\nassets = [{{ src = \"README.md\", dst = \"bin/portcullisd\" }}]\n"
+        );
+        assert!(Recipe::from_str(&bad_bin_asset, ValidateOpts::default())
+            .unwrap_err()
+            .contains("collides"));
     }
 }

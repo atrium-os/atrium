@@ -2,6 +2,7 @@
 name    = "opifex"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 
 # opifex — Atrium's BINARY app installer for FreeBSD (the pkg-style counterpart to
 # insula, which is the ports/Homebrew-style compile-from-source path). It places a

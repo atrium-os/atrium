@@ -790,6 +790,26 @@ pub fn rebuild_release(
     opts: RebuildReleaseOpts<'_>,
     out_dir: &Path,
 ) -> Result<RebuildReleaseOutcome, String> {
+    if matches!(
+        opts.source,
+        crate::fetch::SourceInput::Checkout(_) | crate::fetch::SourceInput::PreStagedReadOnly(_)
+    ) {
+        return Err(
+            "rebuild-release strictly refuses workspace checkout and pre-staged source inputs".into(),
+        );
+    }
+    if matches!(opts.vendor, crate::fetch::VendorInput::PreStagedReadOnly(_)) {
+        return Err("rebuild-release strictly refuses pre-staged vendor inputs".into());
+    }
+    if let Some(backend) = opts.backend {
+        if backend.has_host_cross_config() {
+            return Err(
+                "rebuild-release strictly refuses backends configured with host cross-build or cache options"
+                    .into(),
+            );
+        }
+    }
+
     let ValidatedRelease {
         recipe,
         sig_file_bytes,
@@ -853,7 +873,7 @@ pub fn rebuild_release(
         allow_in_tree_symlinks: false,
     };
 
-    let default_backend = crate::build::HostIsolated;
+    let default_backend = crate::build::HostIsolated::default();
     let backend: &dyn crate::build::SandboxBackend = opts.backend.unwrap_or(&default_backend);
 
     let _ = crate::build::build_release_in_workdir_with_backend(

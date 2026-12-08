@@ -1,0 +1,56 @@
+# First-party Atrium Cargo recipe for Mail (mail/atrium-mail/ + mail-{parse,sync,office-copy}/).
+# Manifest:  mail/atrium-mail/atrium.toml (`org.atrium.mail` 0.1.0; `bin/atrium-mail` + 3 jailed workers)
+#
+# When publishing or building offline, attach a pinned vendor archive
+# (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` / `--vendor-archive`
+# (prepared via `fabrica vendor`).
+
+[package]
+id = "org.atrium.mail"
+kind = "app"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "cad1fe651181546e873b7c73b4485f4124fb088a"
+lock_sha256 = "2f7d00554e71ac2cda31ef698e2835a01107a2d3f39264f78dd10bc089e07415"
+subdir = "mail/atrium-mail"
+source_date_epoch = 1796738810
+
+[toolchain]
+layers = ["rust@1.100.0", "c-dev@2026.11"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+manifest = "atrium.toml"
+bins = ["atrium-mail"]
+profile = "release"
+target = "aarch64-unknown-freebsd"
+
+[[build.extra_crates]]
+subdir = "mail/mail-parse"
+lock_sha256 = "4dddedecfa69c33ee04e1d4fb497f0e1f9e87037ea638d9a8f615d712166399b"
+bins = ["mail-parse-jail"]
+
+[[build.extra_crates]]
+subdir = "mail/mail-sync"
+lock_sha256 = "b22ac427f6e132a2ec06faa60ca2ffde4da30b2c45dafc8d2dbc12a379e0aad5"
+bins = ["mail-sync-worker"]
+
+[[build.extra_crates]]
+subdir = "mail/mail-office-copy"
+lock_sha256 = "9d5164cc65b4978724332a55d637d3582c30ab6cdccec9c5a4d0a25c23264b16"
+bins = ["mail-office-copy"]
+
+[output]
+strip = true
+
+[limits]
+timeout_secs = 1800
+max_output_bytes = 268435456
+max_ram_mb = 4096
+max_procs = 256
+pcpu = 400
+work_disk_mb = 4096

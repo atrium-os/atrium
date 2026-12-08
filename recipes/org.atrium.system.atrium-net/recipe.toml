@@ -1,0 +1,58 @@
+# First-party Atrium system recipe for atrium-net network manager and jailed workers (atrium-net/).
+#
+# When publishing or building offline, attach a pinned vendor archive
+# (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` / `--vendor-archive`
+# (prepared via `fabrica vendor`).
+
+[package]
+id = "org.atrium.system.atrium-net"
+kind = "system"
+version = "0.1.0"
+license = "BSD-2-Clause"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "284dc0374dd3df81a8db92af0abab087c72b2aca"
+lock_sha256 = "c4d91d9137e1fd564287ce049e5e5037cd93b015c9d65b6ea77ec98d92bb9621"
+subdir = "atrium-net"
+source_date_epoch = 1796420283
+
+[toolchain]
+layers = ["rust@1.100.0"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+package = "atrium-net"
+bins = ["atrium-net", "atrium-netctl"]
+profile = "release"
+target = "aarch64-unknown-freebsd"
+
+[[build.extra_crates]]
+subdir = "atrium-net"
+lock_sha256 = "c4d91d9137e1fd564287ce049e5e5037cd93b015c9d65b6ea77ec98d92bb9621"
+package = "atrium-lease"
+bins = ["atrium-lease", "atrium-probe"]
+
+[[build.extra_crates]]
+subdir = "atrium-net"
+lock_sha256 = "c4d91d9137e1fd564287ce049e5e5037cd93b015c9d65b6ea77ec98d92bb9621"
+package = "atrium-netconf"
+bins = ["atrium-netconf"]
+
+[[build.extra_crates]]
+subdir = "atrium-net"
+lock_sha256 = "c4d91d9137e1fd564287ce049e5e5037cd93b015c9d65b6ea77ec98d92bb9621"
+package = "atrium-mdns"
+bins = ["atrium-mdns"]
+
+[output]
+strip = true
+
+[limits]
+timeout_secs = 1800
+max_output_bytes = 268435456
+max_ram_mb = 4096
+max_procs = 256
+pcpu = 400
+work_disk_mb = 4096

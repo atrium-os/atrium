@@ -95,6 +95,15 @@ impl Default for OpifexFetchConfig {
 #[derive(Debug, Clone, Copy)]
 pub enum SourceInput<'a> {
     Dir(&'a Path),
+    /// Clean host workspace checkout (skips `.git`, `target`, `scratch`,
+    /// `.cargo`, `freebsd-src`, and disk/archive artifacts). Strictly refused
+    /// under `--jail` and `rebuild-release`.
+    Checkout(&'a Path),
+    /// Pre-staged clean read-only source tree (used by `fabrica build-set` so
+    /// the monorepo is staged once instead of per recipe). Strictly refused
+    /// under `--jail` and `rebuild-release`; copied before patching if the
+    /// recipe declares `[[patch]]` entries.
+    PreStagedReadOnly(&'a Path),
     Archive(&'a Path),
     /// Fetch pinned archive (`archive_sha256`) via `opifex-fetch` or pinned git
     /// commit (`commit`) via hardened `git`.
@@ -105,6 +114,9 @@ pub enum SourceInput<'a> {
 pub enum VendorInput<'a> {
     None,
     Dir(&'a Path),
+    /// Pre-staged read-only vendor directory (shared across `fabrica build-set`).
+    /// Strictly refused under `--jail` and `rebuild-release`.
+    PreStagedReadOnly(&'a Path),
     Archive(&'a Path),
     /// Fetch pinned vendor tarball (`vendor_url` + `vendor_sha256`) via `opifex-fetch`.
     Fetch(&'a OpifexFetchConfig),
@@ -130,17 +142,21 @@ pub struct StagedInputs {
     pub vendor_dir: PathBuf,
     pub cargo_home: PathBuf,
     pub cargo_config_path: PathBuf,
+    /// Path to `atrium.toml` for app/layer/etc. bundles; empty for `kind = "system"`.
     pub manifest_path: PathBuf,
     pub lock_sha256: String,
     pub has_vendor: bool,
+    /// True when Phase 1 wrote `<src_dir>/.cargo/config.toml` into a per-recipe
+    /// staging directory; false when `src_dir` is a shared read-only checkout.
+    pub wrote_src_dot_cargo: bool,
 }
 
 /// Execute Phase 1 inside an empty `stage_root`:
-/// 1. Stage source (local dir, local verified tar, hardened `git` commit, or `opifex-fetch` verified tar).
-/// 2. Stage vendor (optional local dir, local verified tar, or `opifex-fetch` verified tar).
-/// 3. Verify backend lockfile (`Cargo.lock` / `CMakeLists.txt` / `meson.build`) SHA-256 matches `recipe.source.lock_sha256`.
-/// 4. Verify and apply every `[[patch]]` in order (pure Rust unified diff).
-/// 5. Verify `atrium.toml` exists as a regular non-symlink file.
+/// 1. Stage source (local dir, workspace checkout, pre-staged tree, verified tar, hardened `git` commit, or `opifex-fetch` verified tar).
+/// 2. Stage vendor (optional local dir, pre-staged tree, verified tar, or `opifex-fetch` verified tar).
+/// 3. Verify primary backend lockfile AND every `[[build.extra_crates]]` `Cargo.lock` SHA-256.
+/// 4. Verify and apply every `[[patch]]` in order (pure Rust unified diff) and re-verify lockfiles.
+/// 5. For non-`system` packages, verify `atrium.toml` exists as a regular non-symlink file; for `kind = "system"`, verify `manifest` is empty.
 /// 6. For Cargo builds, write Fabrica's offline `.cargo/config.toml` pointing `crates-io` to `vendor/`.
 pub fn stage_inputs(
     recipe: &Recipe,
@@ -156,31 +172,67 @@ pub fn stage_inputs(
         ));
     }
 
-    let src_dir = stage_root.join("src");
-    let vendor_dir = stage_root.join("vendor");
     let cargo_home = stage_root.join("cargo_home");
-    create_dir_strict(&src_dir, 0o755)?;
-    create_dir_strict(&vendor_dir, 0o755)?;
     create_dir_strict(&cargo_home, 0o700)?;
 
     // 1. Stage source tree (forbidding upstream `.cargo/` config injection).
-    match opts.source {
+    let (src_dir, src_is_shared_ro) = match opts.source {
         SourceInput::Dir(dir) => {
-            copy_dir_nofollow(dir, &src_dir, opts.limits, true)?;
+            let dst = stage_root.join("src");
+            create_dir_strict(&dst, 0o755)?;
+            copy_dir_nofollow(dir, &dst, opts.limits, true)?;
+            (dst, false)
+        }
+        SourceInput::Checkout(repo_root) => {
+            let dst = stage_root.join("src");
+            create_dir_strict(&dst, 0o755)?;
+            stage_workspace_checkout(repo_root, &dst, opts.limits)?;
+            (dst, false)
+        }
+        SourceInput::PreStagedReadOnly(shared_src) => {
+            let sm = fs::symlink_metadata(shared_src)
+                .map_err(|e| format!("{}: {e}", shared_src.display()))?;
+            if sm.file_type().is_symlink() || !sm.file_type().is_dir() {
+                return Err(format!(
+                    "{}: pre-staged source must be a real directory (not a symlink)",
+                    shared_src.display()
+                ));
+            }
+            if fs::symlink_metadata(shared_src.join(".cargo")).is_ok() {
+                return Err(format!(
+                    "{}: pre-staged source contains forbidden .cargo/ directory",
+                    shared_src.display()
+                ));
+            }
+            if !recipe.patches.is_empty() {
+                // Recipes with patches need an isolated writable copy so patching
+                // never mutates the shared tree.
+                let dst = stage_root.join("src");
+                create_dir_strict(&dst, 0o755)?;
+                copy_dir_nofollow(shared_src, &dst, opts.limits, true)?;
+                (dst, false)
+            } else {
+                (shared_src.to_path_buf(), true)
+            }
         }
         SourceInput::Archive(archive_path) => {
+            let dst = stage_root.join("src");
+            create_dir_strict(&dst, 0o755)?;
             let expected = recipe.source.archive_sha256.as_deref().ok_or_else(|| {
                 "staging a source archive requires [source].archive_sha256 in recipe.toml"
                     .to_string()
             })?;
-            extract_verified_tar(archive_path, expected, &src_dir, opts.limits, true)?;
+            extract_verified_tar(archive_path, expected, &dst, opts.limits, true)?;
+            (dst, false)
         }
         SourceInput::Fetch(cfg) => {
+            let dst = stage_root.join("src");
+            create_dir_strict(&dst, 0o755)?;
             if let Some(expected_sha) = recipe.source.archive_sha256.as_deref() {
                 fetch_via_opifex_fetch(
                     &recipe.source.url,
                     expected_sha,
-                    &src_dir,
+                    &dst,
                     opts.limits,
                     true,
                     cfg,
@@ -189,7 +241,7 @@ pub fn stage_inputs(
                 fetch_git_commit(
                     &recipe.source.url,
                     commit,
-                    &src_dir,
+                    &dst,
                     opts.limits,
                     cfg.allow_local_file_url,
                     cfg.timeout,
@@ -199,11 +251,12 @@ pub fn stage_inputs(
                     "Phase 1 fetch requires [source].archive_sha256 or [source].commit".into(),
                 );
             }
+            (dst, false)
         }
-    }
+    };
 
     // 2. Stage vendor tree (optional, fail-closed when pinned in recipe).
-    let has_vendor = match opts.vendor {
+    let (vendor_dir, has_vendor) = match opts.vendor {
         VendorInput::None => {
             if recipe.source.vendor_sha256.is_some() {
                 return Err(
@@ -211,32 +264,54 @@ pub fn stage_inputs(
                         .into(),
                 );
             }
-            false
+            let dst = stage_root.join("vendor");
+            create_dir_strict(&dst, 0o755)?;
+            (dst, false)
         }
         VendorInput::Dir(dir) => {
-            copy_dir_nofollow(dir, &vendor_dir, opts.limits, false)?;
-            true
+            let dst = stage_root.join("vendor");
+            create_dir_strict(&dst, 0o755)?;
+            copy_dir_nofollow(dir, &dst, opts.limits, false)?;
+            (dst, true)
+        }
+        VendorInput::PreStagedReadOnly(shared_vendor) => {
+            let vm = fs::symlink_metadata(shared_vendor)
+                .map_err(|e| format!("{}: {e}", shared_vendor.display()))?;
+            if vm.file_type().is_symlink() || !vm.file_type().is_dir() {
+                return Err(format!(
+                    "{}: pre-staged vendor must be a real directory (not a symlink)",
+                    shared_vendor.display()
+                ));
+            }
+            (shared_vendor.to_path_buf(), true)
         }
         VendorInput::Archive(archive_path) => {
+            let dst = stage_root.join("vendor");
+            create_dir_strict(&dst, 0o755)?;
             let expected = recipe.source.vendor_sha256.as_deref().ok_or_else(|| {
                 "staging a vendor archive requires [source].vendor_sha256 in recipe.toml"
                     .to_string()
             })?;
-            extract_verified_tar(archive_path, expected, &vendor_dir, opts.limits, false)?;
-            true
+            extract_verified_tar(archive_path, expected, &dst, opts.limits, false)?;
+            (dst, true)
         }
-        VendorInput::Fetch(cfg) => match (&recipe.source.vendor_url, &recipe.source.vendor_sha256) {
-            (Some(url), Some(sha)) => {
-                fetch_via_opifex_fetch(url, sha, &vendor_dir, opts.limits, false, cfg)?;
-                true
-            }
-            (None, None) => false,
-            _ => {
-                return Err(
-                    "recipe [source].vendor_url and vendor_sha256 must be paired".into(),
-                );
-            }
-        },
+        VendorInput::Fetch(cfg) => {
+            let dst = stage_root.join("vendor");
+            create_dir_strict(&dst, 0o755)?;
+            let has = match (&recipe.source.vendor_url, &recipe.source.vendor_sha256) {
+                (Some(url), Some(sha)) => {
+                    fetch_via_opifex_fetch(url, sha, &dst, opts.limits, false, cfg)?;
+                    true
+                }
+                (None, None) => false,
+                _ => {
+                    return Err(
+                        "recipe [source].vendor_url and vendor_sha256 must be paired".into(),
+                    );
+                }
+            };
+            (dst, has)
+        }
     };
 
     // Resolve optional subdir strictly without following symlinks.
@@ -245,8 +320,9 @@ pub fn stage_inputs(
         None => src_dir.clone(),
     };
 
-    // 3. Verify backend lockfile (`Cargo.lock`, `CMakeLists.txt`, or `meson.build`)
-    //    SHA-256 BEFORE applying patches or running any compiler.
+    // 3. Verify primary backend lockfile (`Cargo.lock`, `CMakeLists.txt`, or `meson.build`)
+    //    AND every `[[build.extra_crates]]` `Cargo.lock` SHA-256 BEFORE applying
+    //    patches or running any compiler.
     let lockfile_name = backend_lockfile_name(&recipe.build.kind)?;
     let lock_path = crate_dir.join(lockfile_name);
     let lock_bytes = opifex::content::read_regular_nofollow(&lock_path, MAX_LOCKFILE_BYTES)
@@ -257,6 +333,28 @@ pub fn stage_inputs(
             "{lockfile_name} SHA-256 mismatch: expected {}, got {}",
             recipe.source.lock_sha256, actual_lock_sha
         ));
+    }
+
+    let mut extra_lock_paths: Vec<(PathBuf, &str, &str)> =
+        Vec::with_capacity(recipe.build.extra_crates.len());
+    for extra in &recipe.build.extra_crates {
+        let extra_dir = resolve_safe_subdir(&src_dir, &extra.subdir)?;
+        let extra_lock = extra_dir.join("Cargo.lock");
+        let extra_bytes = opifex::content::read_regular_nofollow(&extra_lock, MAX_LOCKFILE_BYTES)
+            .map_err(|e| {
+                format!(
+                    "failed to read extra_crates {:?} Cargo.lock: {e}",
+                    extra.subdir
+                )
+            })?;
+        let actual_extra_sha = sha256_hex(&extra_bytes);
+        if actual_extra_sha != extra.lock_sha256 {
+            return Err(format!(
+                "extra_crates {:?} Cargo.lock SHA-256 mismatch: expected {}, got {}",
+                extra.subdir, extra.lock_sha256, actual_extra_sha
+            ));
+        }
+        extra_lock_paths.push((extra_lock, extra.subdir.as_str(), extra.lock_sha256.as_str()));
     }
 
     // 4. Verify every [[patch]] SHA-256 before applying.
@@ -280,38 +378,66 @@ pub fn stage_inputs(
             apply_unified_patch_safe(&crate_dir, patch_text)
                 .map_err(|e| format!("patch {:?}: {e}", patch.path))?;
         }
-        // Re-verify Cargo.lock was not altered by any patch for Cargo builds.
+        // Re-verify primary and extra Cargo.lock files were not altered by any patch.
         if recipe.build.kind == "cargo" {
             let lock_after = opifex::content::read_regular_nofollow(&lock_path, MAX_LOCKFILE_BYTES)?;
             if sha256_hex(&lock_after) != recipe.source.lock_sha256 {
                 return Err("Cargo.lock changed after applying patches (refused)".into());
             }
+            for (extra_lock, subdir, expected_sha) in &extra_lock_paths {
+                let after =
+                    opifex::content::read_regular_nofollow(extra_lock, MAX_LOCKFILE_BYTES)?;
+                if sha256_hex(&after) != *expected_sha {
+                    return Err(format!(
+                        "extra_crates {:?} Cargo.lock changed after applying patches (refused)",
+                        subdir
+                    ));
+                }
+            }
         }
     }
 
-    // 5. Verify atrium.toml exists as a regular non-symlink file.
-    let manifest_base = opts.manifest_dir.unwrap_or(&crate_dir);
-    let manifest_path = resolve_safe_rel_file(manifest_base, &recipe.build.manifest)?;
-    let _ = opifex::content::read_regular_nofollow(&manifest_path, opifex::content::MAX_MANIFEST)
-        .map_err(|e| format!("build.manifest {:?}: {e}", recipe.build.manifest))?;
+    // 5. For `kind == "system"`, enforce empty manifest and skip `atrium.toml`.
+    //    For all other kinds, verify `atrium.toml` exists as a regular non-symlink file.
+    let manifest_path = if recipe.package.kind == "system" {
+        if !recipe.build.manifest.is_empty() {
+            return Err(format!(
+                "[build].manifest {:?} must be empty for kind = \"system\"",
+                recipe.build.manifest
+            ));
+        }
+        PathBuf::new()
+    } else {
+        let manifest_base = opts.manifest_dir.unwrap_or(&crate_dir);
+        let mp = resolve_safe_rel_file(manifest_base, &recipe.build.manifest)?;
+        let _ = opifex::content::read_regular_nofollow(&mp, opifex::content::MAX_MANIFEST)
+            .map_err(|e| format!("build.manifest {:?}: {e}", recipe.build.manifest))?;
+        mp
+    };
 
     // 6. For Cargo builds, write authoritative offline Cargo configuration
     //    pointing crates-io strictly to the verified vendor directory (even if
     //    empty, preventing any network access).
     let cargo_config_path = cargo_home.join("config.toml");
+    let mut wrote_src_dot_cargo = false;
     if recipe.build.kind == "cargo" {
         let config_text = render_offline_cargo_config(&vendor_dir)?;
         write_file_excl_nofollow(&cargo_config_path, config_text.as_bytes(), 0o444)?;
 
         // Also place Fabrica's offline config at `<src_dir>/.cargo/config.toml`
-        // (safe because Phase 1 rejected any pre-existing upstream `.cargo/`).
-        let src_dot_cargo = src_dir.join(".cargo");
-        create_dir_strict(&src_dot_cargo, 0o755)?;
-        write_file_excl_nofollow(
-            &src_dot_cargo.join("config.toml"),
-            config_text.as_bytes(),
-            0o444,
-        )?;
+        // when staging into an isolated per-recipe `src_dir` (safe because Phase 1
+        // rejected/skipped any upstream `.cargo/`). For shared read-only checkouts,
+        // `CARGO_HOME/config.toml` is authoritative and `src_dir/.cargo` stays absent.
+        if !src_is_shared_ro {
+            let src_dot_cargo = src_dir.join(".cargo");
+            create_dir_strict(&src_dot_cargo, 0o755)?;
+            write_file_excl_nofollow(
+                &src_dot_cargo.join("config.toml"),
+                config_text.as_bytes(),
+                0o444,
+            )?;
+            wrote_src_dot_cargo = true;
+        }
     }
 
     Ok(StagedInputs {
@@ -323,6 +449,7 @@ pub fn stage_inputs(
         manifest_path,
         lock_sha256: actual_lock_sha,
         has_vendor,
+        wrote_src_dot_cargo,
     })
 }
 
@@ -362,15 +489,10 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     opifex::content::hex(&Sha256::digest(bytes))
 }
 
-/// Stream-hash a regular non-symlink file and verify its SHA-256 matches
-/// `expected_sha256` BEFORE extracting it as `.tar` or `.tar.gz`.
-pub fn extract_verified_tar(
+fn open_and_hash_tar(
     archive_path: &Path,
-    expected_sha256: &str,
-    dest: &Path,
     limits: FetchLimits,
-    forbid_dot_cargo: bool,
-) -> Result<(usize, u64), String> {
+) -> Result<(fs::File, String, [u8; 2], usize), String> {
     let mut file = opifex::content::open_nofollow(archive_path)?;
     let meta = file
         .metadata()
@@ -419,6 +541,19 @@ pub fn extract_verified_tar(
     }
 
     let got_sha = opifex::content::hex(&hasher.finalize());
+    Ok((file, got_sha, magic, magic_len))
+}
+
+/// Stream-hash a regular non-symlink file and verify its SHA-256 matches
+/// `expected_sha256` BEFORE extracting it as `.tar` or `.tar.gz`.
+pub fn extract_verified_tar(
+    archive_path: &Path,
+    expected_sha256: &str,
+    dest: &Path,
+    limits: FetchLimits,
+    forbid_dot_cargo: bool,
+) -> Result<(usize, u64), String> {
+    let (file, got_sha, magic, magic_len) = open_and_hash_tar(archive_path, limits)?;
     if got_sha != expected_sha256 {
         return Err(format!(
             "{}: SHA-256 mismatch before extraction (expected {expected_sha256}, got {got_sha})",
@@ -436,6 +571,38 @@ pub fn extract_verified_tar(
         limits,
         forbid_dot_cargo,
     )
+}
+
+/// Stream-hash a local `.tar`/`.tar.gz` via `open_nofollow`, verify every
+/// optional pinned `expected_shas` digest BEFORE extracting, and extract from
+/// the exact same file descriptor (zero TOCTOU). Used for host `build-set`
+/// shared vendor archives.
+pub(crate) fn extract_local_tar_with_pins(
+    archive_path: &Path,
+    expected_shas: &[(&str, &str)],
+    dest: &Path,
+    limits: FetchLimits,
+    forbid_dot_cargo: bool,
+) -> Result<(String, usize, u64), String> {
+    let (file, got_sha, magic, magic_len) = open_and_hash_tar(archive_path, limits)?;
+    for (recipe_id, expected) in expected_shas {
+        if got_sha != *expected {
+            return Err(format!(
+                "{}: vendor archive SHA-256 mismatch for {recipe_id} (expected {expected}, got {got_sha})",
+                archive_path.display()
+            ));
+        }
+    }
+    let (entries, bytes) = extract_tar_from_verified_fd(
+        file,
+        &archive_path.display().to_string(),
+        magic,
+        magic_len,
+        dest,
+        limits,
+        forbid_dot_cargo,
+    )?;
+    Ok((got_sha, entries, bytes))
 }
 
 /// Extract a `.tar` or `.tar.gz` from an ALREADY SHA-256-verified, open regular
@@ -1921,6 +2088,297 @@ fn copy_dir_inner(
         } else {
             return Err(format!(
                 "{rel_path}: special file (FIFO, socket, or device) refused in source tree"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_skipped_checkout_rel_dir(rel_path: &str, name: &str) -> bool {
+    if matches!(name, ".git" | "target" | "scratch" | "freebsd-src")
+        || name.eq_ignore_ascii_case(".cargo")
+    {
+        return true;
+    }
+    // Top-level generated/bootstrap directories populated by `bootstrap-atrium.sh`
+    // and host VM harnesses (never referenced by any first-party recipe).
+    if !rel_path.contains('/')
+        && matches!(
+            name,
+            ".bootstrap-state"
+                | "sysroot"
+                | "sysroot-amd64"
+                | "tarballs"
+                | "external"
+                | "dist"
+                | "vm"
+        )
+    {
+        return true;
+    }
+    // Generated FreeBSD kmod (`bsd.kmod.mk` `@`/`machine` symlinks) and C core
+    // host/cross build directories (never referenced by userspace recipes).
+    matches!(
+        rel_path,
+        "atrium-tessera/kmod" | "atrium-ksig/kmod" | "atrium-kmod" | "fresco-kmod"
+    ) || rel_path.starts_with("atrium-tessera/core/build-")
+}
+
+fn is_skipped_checkout_artifact(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".raw")
+        || lower.ends_with(".img")
+        || lower.ends_with(".qcow2")
+        || lower.ends_with(".iso")
+        || lower.ends_with(".tar")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".txz")
+        || lower.ends_with(".tbz2")
+        || lower.contains(".tar.")
+}
+
+/// Cleanly stage a local host workspace checkout (`--source-checkout <repo>`)
+/// into empty `dst_src` via `O_NOFOLLOW` + `O_EXCL`.
+///
+/// Explicitly skips VCS/build/developer/bootstrap directories (`.git`,
+/// `target`, `scratch`, `.cargo` top-level or nested, `freebsd-src`, top-level
+/// `.bootstrap-state`/`sysroot`/`sysroot-amd64`/`tarballs`/`external`/`dist`/
+/// `vm`, and generated kmod/`atrium-tessera/core/build-*` outputs), large
+/// VM/archive artifacts (`*.raw`, `*.img`, `*.qcow2`, `*.tar*`, `*.iso`), and
+/// strictly in-tree symlinks so `dst_src` remains symlink-free for downstream
+/// audits. Still fails closed on escaping symlinks, hardlinks, setuid/setgid/
+/// sticky bits, devices/FIFOs/sockets, and `FetchLimits` bounds.
+///
+/// Strictly for explicit host `--source-checkout` builds; refused under
+/// `--jail` and `rebuild-release`.
+pub fn stage_workspace_checkout(
+    repo_root: &Path,
+    dst_src: &Path,
+    limits: FetchLimits,
+) -> Result<(), String> {
+    let src_meta = fs::symlink_metadata(repo_root)
+        .map_err(|e| format!("{}: {e}", repo_root.display()))?;
+    if src_meta.file_type().is_symlink() || !src_meta.file_type().is_dir() {
+        return Err(format!(
+            "{}: workspace checkout root must be a real directory (not a symlink)",
+            repo_root.display()
+        ));
+    }
+    let dst_meta = fs::symlink_metadata(dst_src)
+        .map_err(|e| format!("{}: {e}", dst_src.display()))?;
+    if dst_meta.file_type().is_symlink() || !dst_meta.file_type().is_dir() {
+        return Err(format!(
+            "{}: workspace staging destination must be a real directory (not a symlink)",
+            dst_src.display()
+        ));
+    }
+    if fs::read_dir(dst_src)
+        .map_err(|e| format!("{}: {e}", dst_src.display()))?
+        .next()
+        .is_some()
+    {
+        return Err(format!(
+            "{}: workspace staging destination must be empty",
+            dst_src.display()
+        ));
+    }
+
+    let mut entries = 0usize;
+    let mut total_bytes = 0u64;
+    let mut copy_buf = vec![0u8; 64 * 1024];
+    stage_workspace_checkout_inner(
+        repo_root,
+        dst_src,
+        "",
+        0,
+        limits,
+        &mut entries,
+        &mut total_bytes,
+        &mut copy_buf,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_workspace_checkout_inner(
+    src_root: &Path,
+    dst_root: &Path,
+    rel: &str,
+    depth: usize,
+    limits: FetchLimits,
+    entries: &mut usize,
+    total_bytes: &mut u64,
+    copy_buf: &mut [u8],
+) -> Result<(), String> {
+    if depth > MAX_PATH_DEPTH {
+        return Err(format!(
+            "workspace checkout exceeds max depth {MAX_PATH_DEPTH}"
+        ));
+    }
+    let cur_src = if rel.is_empty() {
+        src_root.to_path_buf()
+    } else {
+        src_root.join(rel)
+    };
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&cur_src).map_err(|e| format!("{}: {e}", cur_src.display()))? {
+        let entry = entry.map_err(|e| format!("{}: {e}", cur_src.display()))?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|n| format!("{}: non-UTF-8 filename {:?}", cur_src.display(), n))?;
+        names.push(name);
+    }
+    names.sort();
+
+    for name in names {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            return Err(format!(
+                "workspace checkout contains unsafe filename {:?}",
+                name
+            ));
+        }
+        let rel_path = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}/{name}")
+        };
+        let from = src_root.join(&rel_path);
+        let to = dst_root.join(&rel_path);
+        let meta =
+            fs::symlink_metadata(&from).map_err(|e| format!("{}: {e}", from.display()))?;
+        let ft = meta.file_type();
+        let mode = meta.mode() & 0o7777;
+
+        if ft.is_symlink() {
+            let target = fs::read_link(&from)
+                .map_err(|e| format!("{rel_path}: readlink failed: {e}"))?;
+            let target_str = target
+                .to_str()
+                .ok_or_else(|| format!("{rel_path}: non-UTF-8 symlink target"))?;
+            if !opifex::content::link_stays_inside(&rel_path, target_str) {
+                return Err(format!(
+                    "{rel_path} -> {target_str}: escaping symlink refused in workspace checkout"
+                ));
+            }
+            // Strictly in-tree symlinks are skipped so the staged tree stays
+            // completely symlink-free for Phase 1/2/3 O_NOFOLLOW audits.
+            continue;
+        }
+
+        if ft.is_dir() {
+            if is_skipped_checkout_rel_dir(&rel_path, &name) {
+                continue;
+            }
+            if mode & 0o7000 != 0 {
+                return Err(format!(
+                    "{rel_path}: setuid/setgid/sticky directory mode ({mode:04o}) refused"
+                ));
+            }
+            *entries = entries
+                .checked_add(1)
+                .ok_or_else(|| "workspace entry count overflow".to_string())?;
+            if *entries > limits.max_entries {
+                return Err(format!(
+                    "workspace checkout exceeds max_entries ({})",
+                    limits.max_entries
+                ));
+            }
+            create_dir_strict(&to, 0o755)?;
+            stage_workspace_checkout_inner(
+                src_root,
+                dst_root,
+                &rel_path,
+                depth + 1,
+                limits,
+                entries,
+                total_bytes,
+                copy_buf,
+            )?;
+        } else if ft.is_file() {
+            if name.eq_ignore_ascii_case(".cargo") || is_skipped_checkout_artifact(&name) {
+                continue;
+            }
+            if mode & 0o7000 != 0 {
+                return Err(format!(
+                    "{rel_path}: setuid/setgid/sticky file mode ({mode:04o}) refused"
+                ));
+            }
+            if meta.nlink() > 1 {
+                return Err(format!(
+                    "{rel_path}: hardlink (nlink={}) refused in workspace checkout",
+                    meta.nlink()
+                ));
+            }
+            *entries = entries
+                .checked_add(1)
+                .ok_or_else(|| "workspace entry count overflow".to_string())?;
+            if *entries > limits.max_entries {
+                return Err(format!(
+                    "workspace checkout exceeds max_entries ({})",
+                    limits.max_entries
+                ));
+            }
+            let mut r = opifex::content::open_nofollow(&from)?;
+            let fmeta = r
+                .metadata()
+                .map_err(|e| format!("{rel_path}: fstat failed: {e}"))?;
+            if !fmeta.is_file() {
+                return Err(format!("{rel_path}: not a regular file"));
+            }
+            let size = fmeta.len();
+            if size > limits.max_file_bytes {
+                return Err(format!(
+                    "{rel_path}: file exceeds max_file_bytes ({size} > {})",
+                    limits.max_file_bytes
+                ));
+            }
+            let final_mode = if mode & 0o111 != 0 { 0o755 } else { 0o644 };
+            let mut w = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .mode(final_mode)
+                .open(&to)
+                .map_err(|e| format!("{rel_path}: create failed: {e}"))?;
+
+            let mut copied = 0u64;
+            loop {
+                let n = r
+                    .read(copy_buf)
+                    .map_err(|e| format!("{rel_path}: read failed: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                copied = copied
+                    .checked_add(n as u64)
+                    .ok_or_else(|| "copied byte overflow".to_string())?;
+                if copied > limits.max_file_bytes {
+                    return Err(format!("{rel_path}: grew past max_file_bytes during copy"));
+                }
+                *total_bytes = total_bytes
+                    .checked_add(n as u64)
+                    .ok_or_else(|| "total byte overflow".to_string())?;
+                if *total_bytes > limits.max_unpacked_bytes {
+                    return Err(format!(
+                        "workspace checkout exceeds max_unpacked_bytes ({})",
+                        limits.max_unpacked_bytes
+                    ));
+                }
+                w.write_all(&copy_buf[..n])
+                    .map_err(|e| format!("{rel_path}: write failed: {e}"))?;
+            }
+            drop(w);
+            fs::set_permissions(&to, fs::Permissions::from_mode(final_mode))
+                .map_err(|e| format!("{rel_path}: chmod failed: {e}"))?;
+        } else {
+            return Err(format!(
+                "{rel_path}: special file (FIFO, socket, or device) refused in workspace checkout"
             ));
         }
     }

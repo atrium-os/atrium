@@ -1,0 +1,39 @@
+# First-party Atrium system recipe for frescod retained-mode scenegraph compositor (frescod/).
+#
+# When publishing or building offline, attach a pinned vendor archive
+# (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` / `--vendor-archive`
+# (prepared via `fabrica vendor`).
+
+[package]
+id = "org.atrium.system.frescod"
+kind = "system"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "f262b65b964265d9a1f7e3fdbc08d43cb5d46ad3"
+lock_sha256 = "de25bf2422c262ea5cbe5db79335f8d091c8d4a685aecafaaa24b13e4211d3db"
+subdir = "frescod"
+source_date_epoch = 1796762069
+
+[toolchain]
+layers = ["rust@1.100.0", "c-dev@2026.11"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+bins = ["frescod"]
+profile = "release"
+target = "aarch64-unknown-freebsd"
+
+[output]
+strip = true
+
+[limits]
+timeout_secs = 1800
+max_output_bytes = 268435456
+max_ram_mb = 4096
+max_procs = 256
+pcpu = 400
+work_disk_mb = 4096

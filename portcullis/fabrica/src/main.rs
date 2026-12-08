@@ -2,13 +2,23 @@
 //!
 //! Subcommands:
 //! - `fabrica check <recipe.toml> [--enforce-license] [--allow-file-url]`
-//! - `fabrica build <recipe.toml> [--source-dir <dir> | --source-archive <tar>]
+//! - `fabrica check-set <set.toml> [--enforce-license] [--allow-file-url]`
+//! - `fabrica vendor <recipe.toml | set.toml> --source-checkout <repo> --out <vendor-dir>
+//!      [--archive <out.tar.gz>] [--allow-file-url]`
+//! - `fabrica build <recipe.toml> [--source-dir <dir> | --source-archive <tar> | --source-checkout <repo>]
 //!      [--vendor-dir <dir> | --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>]
 //!      [--manifest-dir <dir>] [--patch-dir <dir>] --out <dir>
-//!      [--enforce-license] [--allow-file-url] [--keep-work] [--jail] [--jaild-socket <path>]`
-//! - `fabrica repro-check <recipe.toml> [--source-dir <dir> | --source-archive <tar>]
+//!      [--sysroot <dir>] [--target <triple>] [--build-std] [--tessera-core-lib <dir>]
+//!      [--cargo-target-cache <dir>] [--enforce-license] [--allow-file-url] [--keep-work]
+//!      [--jail] [--jaild-socket <path>]`
+//! - `fabrica build-set <set.toml> --source-checkout <repo>
+//!      [--vendor-dir <dir> | --vendor-archive <tar>] --out <dir> [--stage-bin-dir <dir>]
+//!      [--sysroot <dir>] [--target <triple>] [--build-std] [--tessera-core-lib <dir>]
+//!      [--cargo-target-cache <dir>] [--only <id1,id2>] [--enforce-license] [--allow-file-url]`
+//! - `fabrica repro-check <recipe.toml> [--source-dir <dir> | --source-archive <tar> | --source-checkout <repo>]
 //!      [--vendor-dir <dir> | --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>]
-//!      [--manifest-dir <dir>] [--patch-dir <dir>] [--enforce-license] [--allow-file-url]`
+//!      [--manifest-dir <dir>] [--patch-dir <dir>] [--sysroot <dir>] [--target <triple>]
+//!      [--build-std] [--tessera-core-lib <dir>] [--enforce-license] [--allow-file-url]`
 //! - `fabrica provenance <recipe.toml> [--out <file>] [--enforce-license]`
 //! - `fabrica rebuild-release <release.toml> [--source-dir <dir>]
 //!      [--vendor-dir <dir> | --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>]
@@ -22,8 +32,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use fabrica::audit::AuditOpts;
-use fabrica::build::{self, FreeBsdJailOpts, FreeBsdJailPlan, HostIsolated, SandboxBackend};
+use fabrica::build::{
+    self, FreeBsdJailOpts, FreeBsdJailPlan, HostCrossConfig, HostIsolated, SandboxBackend,
+};
 use fabrica::fetch::{self, FetchLimits, OpifexFetchConfig, SourceInput, StageOpts, VendorInput};
+use fabrica::fleet::{self, BuildSetOpts, VendorOpts};
 use fabrica::jail_runner::{self, FreeBsdJailRunner};
 use fabrica::rebuild::{self, RebuildReleaseOpts, RebuildReleaseOutcome};
 use fabrica::recipe::{Recipe, ValidateOpts};
@@ -42,8 +55,11 @@ fn main() -> ExitCode {
 fn usage() -> &'static str {
     "usage:\n\
      \tfabrica check <recipe.toml> [--enforce-license] [--allow-file-url]\n\
-     \tfabrica build <recipe.toml> [--source-dir <dir> | --source-archive <tar>] [--vendor-dir <dir> | --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>] [--manifest-dir <dir>] [--patch-dir <dir>] --out <dir> [--enforce-license] [--allow-file-url] [--keep-work] [--jail] [--jaild-socket <path>]\n\
-     \tfabrica repro-check <recipe.toml> [--source-dir <dir> | --source-archive <tar>] [--vendor-dir <dir> | --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>] [--manifest-dir <dir>] [--patch-dir <dir>] [--enforce-license] [--allow-file-url]\n\
+     \tfabrica check-set <set.toml> [--enforce-license] [--allow-file-url]\n\
+     \tfabrica vendor <recipe.toml | set.toml> --source-checkout <repo> --out <vendor-dir> [--archive <out.tar.gz>] [--allow-file-url]\n\
+     \tfabrica build <recipe.toml> [--source-dir <dir> | --source-archive <tar> | --source-checkout <repo>] [--vendor-dir <dir> | --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>] [--manifest-dir <dir>] [--patch-dir <dir>] --out <dir> [--sysroot <dir>] [--target <triple>] [--build-std] [--tessera-core-lib <dir>] [--cargo-target-cache <dir>] [--enforce-license] [--allow-file-url] [--keep-work] [--jail] [--jaild-socket <path>]\n\
+     \tfabrica build-set <set.toml> --source-checkout <repo> [--vendor-dir <dir> | --vendor-archive <tar>] --out <dir> [--stage-bin-dir <dir>] [--sysroot <dir>] [--target <triple>] [--build-std] [--tessera-core-lib <dir>] [--cargo-target-cache <dir>] [--only <id1,id2>] [--enforce-license] [--allow-file-url]\n\
+     \tfabrica repro-check <recipe.toml> [--source-dir <dir> | --source-archive <tar> | --source-checkout <repo>] [--vendor-dir <dir> | --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>] [--manifest-dir <dir>] [--patch-dir <dir>] [--sysroot <dir>] [--target <triple>] [--build-std] [--tessera-core-lib <dir>] [--enforce-license] [--allow-file-url]\n\
      \tfabrica provenance <recipe.toml> [--out <file>] [--enforce-license]\n\
      \tfabrica rebuild-release <release.toml> [--source-dir <dir>] [--vendor-dir <dir> | --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>] [--expected-index <file>] --out <dir> [--dev-tag <tag>] [--enforce-license] [--keep-work] [--jail] [--jaild-socket <path>]\n\
      \tfabrica jail-plan <recipe.toml> [--run-id <id>] [--root <path>] [--src <path>] [--vendor <path>] [--work <path>] [--toolchains <path>] [--fstab <path>] [--user <name>] [--allow-file-url]"
@@ -56,7 +72,10 @@ fn run(args: &[String]) -> Result<(), String> {
     let rest = &args[1..];
     match cmd {
         "check" => cmd_check(rest),
+        "check-set" => cmd_check_set(rest),
+        "vendor" => cmd_vendor(rest),
         "build" => cmd_build(rest),
+        "build-set" => cmd_build_set(rest),
         "repro-check" => cmd_repro_check(rest),
         "provenance" => cmd_provenance(rest),
         "rebuild-release" => cmd_rebuild_release(rest),
@@ -89,6 +108,14 @@ fn set_unique_path(slot: &mut Option<PathBuf>, val: &str, flag: &str) -> Result<
     Ok(())
 }
 
+fn set_unique_string(slot: &mut Option<String>, val: &str, flag: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("duplicate flag {flag}"));
+    }
+    *slot = Some(val.to_string());
+    Ok(())
+}
+
 fn cmd_check(args: &[String]) -> Result<(), String> {
     let mut recipe_path: Option<PathBuf> = None;
     let mut allow_file_url = false;
@@ -116,6 +143,7 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
             enforce_permissive_license: enforce_license,
         },
     )?;
+    let all_bins = recipe.all_bins();
     println!(
         "ok {} {} ({}, {}, arch={}, build={}, layers=[{}], bins=[{}])",
         recipe.package.id,
@@ -125,8 +153,229 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
         recipe.toolchain.arch,
         recipe.build.kind,
         recipe.toolchain.layers.join(","),
-        recipe.build.bins.join(",")
+        all_bins.join(",")
     );
+    Ok(())
+}
+
+fn cmd_check_set(args: &[String]) -> Result<(), String> {
+    let mut set_path: Option<PathBuf> = None;
+    let mut allow_file_url = false;
+    let mut enforce_license = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--allow-file-url" => allow_file_url = true,
+            "--enforce-license" => enforce_license = true,
+            arg if arg.starts_with('-') => return Err(format!("unknown option {arg:?}")),
+            path => {
+                if set_path.is_some() {
+                    return Err(format!("unexpected extra argument {path:?}"));
+                }
+                set_path = Some(PathBuf::from(path));
+            }
+        }
+        i += 1;
+    }
+    let set_path = set_path.ok_or_else(|| "check-set requires <set.toml>".to_string())?;
+    let (set, loaded) = fleet::load_and_validate_set(
+        &set_path,
+        None,
+        ValidateOpts {
+            allow_local_file_url: allow_file_url,
+            enforce_permissive_license: enforce_license,
+        },
+    )?;
+    println!("ok set {} ({} recipes)", set.set.name, loaded.len());
+    for item in &loaded {
+        let bins = item.recipe.all_bins();
+        println!(
+            "  {} {} ({}, bins=[{}])",
+            item.recipe.package.id,
+            item.recipe.package.version,
+            item.recipe.package.kind,
+            bins.join(",")
+        );
+    }
+    Ok(())
+}
+
+fn cmd_vendor(args: &[String]) -> Result<(), String> {
+    let mut input_path: Option<PathBuf> = None;
+    let mut source_checkout: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut archive_out: Option<PathBuf> = None;
+    let mut allow_file_url = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--source-checkout" => {
+                let v = next_val(args, &mut i, "--source-checkout")?;
+                set_unique_path(&mut source_checkout, v, "--source-checkout")?;
+            }
+            "--out" => {
+                let v = next_val(args, &mut i, "--out")?;
+                set_unique_path(&mut out_dir, v, "--out")?;
+            }
+            "--archive" => {
+                let v = next_val(args, &mut i, "--archive")?;
+                set_unique_path(&mut archive_out, v, "--archive")?;
+            }
+            "--allow-file-url" => allow_file_url = true,
+            arg if arg.starts_with('-') => return Err(format!("unknown option {arg:?}")),
+            path => {
+                if input_path.is_some() {
+                    return Err(format!("unexpected extra argument {path:?}"));
+                }
+                input_path = Some(PathBuf::from(path));
+            }
+        }
+        i += 1;
+    }
+
+    let input_path =
+        input_path.ok_or_else(|| "vendor requires <recipe.toml | set.toml>".to_string())?;
+    let source_checkout = source_checkout
+        .ok_or_else(|| "vendor requires --source-checkout <repo>".to_string())?;
+    let out_dir = out_dir.ok_or_else(|| "vendor requires --out <vendor-dir>".to_string())?;
+
+    let res = fleet::vendor_input(VendorOpts {
+        input_path: &input_path,
+        source_checkout: &source_checkout,
+        out_vendor_dir: &out_dir,
+        archive_out: archive_out.as_deref(),
+        validate_opts: ValidateOpts {
+            allow_local_file_url: allow_file_url,
+            enforce_permissive_license: false,
+        },
+        timeout_secs: fleet::DEFAULT_VENDOR_TIMEOUT_SECS,
+    })?;
+    println!(
+        "vendor ok: {} crate(s) across {} manifest(s) ({} recipe(s)) -> {}",
+        res.vendored_crate_count,
+        res.manifest_count,
+        res.recipe_count,
+        res.out_vendor_dir.display()
+    );
+    if let (Some(sha), Some(arc)) = (&res.archive_sha256, &archive_out) {
+        println!("sha256:{sha}  {}", arc.display());
+    }
+    Ok(())
+}
+
+fn cmd_build_set(args: &[String]) -> Result<(), String> {
+    let mut set_path: Option<PathBuf> = None;
+    let mut source_checkout: Option<PathBuf> = None;
+    let mut vendor_dir: Option<PathBuf> = None;
+    let mut vendor_archive: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut stage_bin_dir: Option<PathBuf> = None;
+    let mut sysroot: Option<PathBuf> = None;
+    let mut target: Option<String> = None;
+    let mut build_std = false;
+    let mut tessera_core_lib: Option<PathBuf> = None;
+    let mut cargo_target_cache: Option<PathBuf> = None;
+    let mut only_raw: Option<String> = None;
+    let mut enforce_license = false;
+    let mut allow_file_url = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--source-checkout" => {
+                let v = next_val(args, &mut i, "--source-checkout")?;
+                set_unique_path(&mut source_checkout, v, "--source-checkout")?;
+            }
+            "--vendor-dir" => {
+                let v = next_val(args, &mut i, "--vendor-dir")?;
+                set_unique_path(&mut vendor_dir, v, "--vendor-dir")?;
+            }
+            "--vendor-archive" => {
+                let v = next_val(args, &mut i, "--vendor-archive")?;
+                set_unique_path(&mut vendor_archive, v, "--vendor-archive")?;
+            }
+            "--out" => {
+                let v = next_val(args, &mut i, "--out")?;
+                set_unique_path(&mut out_dir, v, "--out")?;
+            }
+            "--stage-bin-dir" => {
+                let v = next_val(args, &mut i, "--stage-bin-dir")?;
+                set_unique_path(&mut stage_bin_dir, v, "--stage-bin-dir")?;
+            }
+            "--sysroot" => {
+                let v = next_val(args, &mut i, "--sysroot")?;
+                set_unique_path(&mut sysroot, v, "--sysroot")?;
+            }
+            "--target" => {
+                let v = next_val(args, &mut i, "--target")?;
+                set_unique_string(&mut target, v, "--target")?;
+            }
+            "--build-std" => build_std = true,
+            "--tessera-core-lib" => {
+                let v = next_val(args, &mut i, "--tessera-core-lib")?;
+                set_unique_path(&mut tessera_core_lib, v, "--tessera-core-lib")?;
+            }
+            "--cargo-target-cache" => {
+                let v = next_val(args, &mut i, "--cargo-target-cache")?;
+                set_unique_path(&mut cargo_target_cache, v, "--cargo-target-cache")?;
+            }
+            "--only" => {
+                let v = next_val(args, &mut i, "--only")?;
+                set_unique_string(&mut only_raw, v, "--only")?;
+            }
+            "--enforce-license" => enforce_license = true,
+            "--allow-file-url" => allow_file_url = true,
+            arg if arg.starts_with('-') => return Err(format!("unknown option {arg:?}")),
+            path => {
+                if set_path.is_some() {
+                    return Err(format!("unexpected extra argument {path:?}"));
+                }
+                set_path = Some(PathBuf::from(path));
+            }
+        }
+        i += 1;
+    }
+
+    let set_path = set_path.ok_or_else(|| "build-set requires <set.toml>".to_string())?;
+    let source_checkout = source_checkout
+        .ok_or_else(|| "build-set requires --source-checkout <repo>".to_string())?;
+    let out_dir = out_dir.ok_or_else(|| "build-set requires --out <dir>".to_string())?;
+    if vendor_dir.is_some() && vendor_archive.is_some() {
+        return Err("specify at most one of --vendor-dir or --vendor-archive".into());
+    }
+
+    let only_vec: Option<Vec<String>> = only_raw.map(|raw| {
+        raw.split(',').map(str::to_string).collect()
+    });
+    let cross = HostCrossConfig {
+        sysroot,
+        target,
+        build_std,
+        tessera_core_lib,
+        cargo_target_cache,
+    };
+    let cross_opt = (!cross.is_empty()).then_some(&cross);
+
+    let res = fleet::build_recipe_set(BuildSetOpts {
+        set_path: &set_path,
+        source_checkout: &source_checkout,
+        vendor_dir: vendor_dir.as_deref(),
+        vendor_archive: vendor_archive.as_deref(),
+        out_dir: &out_dir,
+        stage_bin_dir: stage_bin_dir.as_deref(),
+        cross: cross_opt,
+        only: only_vec.as_deref(),
+        validate_opts: ValidateOpts {
+            allow_local_file_url: allow_file_url,
+            enforce_permissive_license: enforce_license,
+        },
+        enforce_license,
+    })?;
+
+    for pkg in &res.built_packages {
+        println!("{}", pkg.line());
+    }
     Ok(())
 }
 
@@ -134,6 +383,7 @@ struct CommonBuildFlags {
     recipe_path: PathBuf,
     source_dir: Option<PathBuf>,
     source_archive: Option<PathBuf>,
+    source_checkout: Option<PathBuf>,
     vendor_dir: Option<PathBuf>,
     vendor_archive: Option<PathBuf>,
     fetch_cmd: Option<PathBuf>,
@@ -141,6 +391,7 @@ struct CommonBuildFlags {
     manifest_dir: Option<PathBuf>,
     patch_dir: Option<PathBuf>,
     out_dir: Option<PathBuf>,
+    cross: HostCrossConfig,
     enforce_license: bool,
     allow_file_url: bool,
     keep_work: bool,
@@ -152,6 +403,7 @@ fn parse_build_flags(args: &[String], require_out: bool) -> Result<CommonBuildFl
     let mut recipe_path: Option<PathBuf> = None;
     let mut source_dir: Option<PathBuf> = None;
     let mut source_archive: Option<PathBuf> = None;
+    let mut source_checkout: Option<PathBuf> = None;
     let mut vendor_dir: Option<PathBuf> = None;
     let mut vendor_archive: Option<PathBuf> = None;
     let mut fetch_cmd: Option<PathBuf> = None;
@@ -159,6 +411,11 @@ fn parse_build_flags(args: &[String], require_out: bool) -> Result<CommonBuildFl
     let mut manifest_dir: Option<PathBuf> = None;
     let mut patch_dir: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
+    let mut sysroot: Option<PathBuf> = None;
+    let mut target: Option<String> = None;
+    let mut build_std = false;
+    let mut tessera_core_lib: Option<PathBuf> = None;
+    let mut cargo_target_cache: Option<PathBuf> = None;
     let mut enforce_license = false;
     let mut allow_file_url = false;
     let mut keep_work = false;
@@ -175,6 +432,10 @@ fn parse_build_flags(args: &[String], require_out: bool) -> Result<CommonBuildFl
             "--source-archive" => {
                 let v = next_val(args, &mut i, "--source-archive")?;
                 set_unique_path(&mut source_archive, v, "--source-archive")?;
+            }
+            "--source-checkout" => {
+                let v = next_val(args, &mut i, "--source-checkout")?;
+                set_unique_path(&mut source_checkout, v, "--source-checkout")?;
             }
             "--vendor-dir" => {
                 let v = next_val(args, &mut i, "--vendor-dir")?;
@@ -204,6 +465,23 @@ fn parse_build_flags(args: &[String], require_out: bool) -> Result<CommonBuildFl
                 let v = next_val(args, &mut i, "--out")?;
                 set_unique_path(&mut out_dir, v, "--out")?;
             }
+            "--sysroot" => {
+                let v = next_val(args, &mut i, "--sysroot")?;
+                set_unique_path(&mut sysroot, v, "--sysroot")?;
+            }
+            "--target" => {
+                let v = next_val(args, &mut i, "--target")?;
+                set_unique_string(&mut target, v, "--target")?;
+            }
+            "--build-std" => build_std = true,
+            "--tessera-core-lib" => {
+                let v = next_val(args, &mut i, "--tessera-core-lib")?;
+                set_unique_path(&mut tessera_core_lib, v, "--tessera-core-lib")?;
+            }
+            "--cargo-target-cache" => {
+                let v = next_val(args, &mut i, "--cargo-target-cache")?;
+                set_unique_path(&mut cargo_target_cache, v, "--cargo-target-cache")?;
+            }
             "--enforce-license" => enforce_license = true,
             "--allow-file-url" => allow_file_url = true,
             "--keep-work" => keep_work = true,
@@ -224,13 +502,19 @@ fn parse_build_flags(args: &[String], require_out: bool) -> Result<CommonBuildFl
     }
 
     let recipe_path = recipe_path.ok_or_else(|| "missing <recipe.toml>".to_string())?;
-    if source_dir.is_some() && source_archive.is_some() {
-        return Err("specify at most one of --source-dir or --source-archive".into());
+    let local_source_count = usize::from(source_dir.is_some())
+        + usize::from(source_archive.is_some())
+        + usize::from(source_checkout.is_some());
+    if local_source_count > 1 {
+        return Err(
+            "specify at most one of --source-dir, --source-archive, or --source-checkout".into(),
+        );
     }
     let has_fetch = fetch_cmd.is_some() || fetch_dir.is_some();
-    if source_dir.is_none() && source_archive.is_none() && !has_fetch {
+    if local_source_count == 0 && !has_fetch {
         return Err(
-            "specify --source-dir <dir>, --source-archive <tar>, or --fetch-cmd/--fetch-dir".into(),
+            "specify --source-dir <dir>, --source-archive <tar>, --source-checkout <repo>, or --fetch-cmd/--fetch-dir"
+                .into(),
         );
     }
     if vendor_dir.is_some() && vendor_archive.is_some() {
@@ -238,6 +522,25 @@ fn parse_build_flags(args: &[String], require_out: bool) -> Result<CommonBuildFl
     }
     if jaild_socket.is_some() && !use_jail {
         return Err("--jaild-socket requires --jail".into());
+    }
+
+    let cross = HostCrossConfig {
+        sysroot,
+        target,
+        build_std,
+        tessera_core_lib,
+        cargo_target_cache,
+    };
+    if use_jail {
+        if source_checkout.is_some() {
+            return Err("--source-checkout is strictly refused under --jail".into());
+        }
+        if !cross.is_empty() {
+            return Err(
+                "host cross-build options (--sysroot, --target, --build-std, --tessera-core-lib, --cargo-target-cache) are strictly refused under --jail"
+                    .into(),
+            );
+        }
     }
     if require_out && out_dir.is_none() {
         return Err("build requires --out <dir>".into());
@@ -252,12 +555,16 @@ fn parse_build_flags(args: &[String], require_out: bool) -> Result<CommonBuildFl
         if use_jail {
             return Err("repro-check does not take --jail".into());
         }
+        if cross.cargo_target_cache.is_some() {
+            return Err("repro-check strictly refuses --cargo-target-cache".into());
+        }
     }
 
     Ok(CommonBuildFlags {
         recipe_path,
         source_dir,
         source_archive,
+        source_checkout,
         vendor_dir,
         vendor_archive,
         fetch_cmd,
@@ -265,6 +572,7 @@ fn parse_build_flags(args: &[String], require_out: bool) -> Result<CommonBuildFl
         manifest_dir,
         patch_dir,
         out_dir,
+        cross,
         enforce_license,
         allow_file_url,
         keep_work,
@@ -299,10 +607,16 @@ fn make_stage_opts<'a>(
     flags: &'a CommonBuildFlags,
     fetch_cfg: Option<&'a OpifexFetchConfig>,
 ) -> Result<StageOpts<'a>, String> {
-    let source = match (&flags.source_dir, &flags.source_archive, fetch_cfg) {
-        (Some(d), None, _) => SourceInput::Dir(d.as_path()),
-        (None, Some(a), _) => SourceInput::Archive(a.as_path()),
-        (None, None, Some(cfg)) => SourceInput::Fetch(cfg),
+    let source = match (
+        &flags.source_dir,
+        &flags.source_archive,
+        &flags.source_checkout,
+        fetch_cfg,
+    ) {
+        (Some(d), None, None, _) => SourceInput::Dir(d.as_path()),
+        (None, Some(a), None, _) => SourceInput::Archive(a.as_path()),
+        (None, None, Some(c), _) => SourceInput::Checkout(c.as_path()),
+        (None, None, None, Some(cfg)) => SourceInput::Fetch(cfg),
         _ => return Err("invalid source input combination".into()),
     };
     let vendor = match (&flags.vendor_dir, &flags.vendor_archive, fetch_cfg) {
@@ -372,6 +686,9 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             enforce_permissive_license: flags.enforce_license,
         },
     )?;
+    if !flags.cross.is_empty() {
+        flags.cross.validate()?;
+    }
     let fetch_cfg = build_fetch_config(&flags.fetch_cmd, &flags.fetch_dir, flags.allow_file_url)?;
     let jail_runner = make_jail_runner(
         flags.use_jail,
@@ -390,7 +707,9 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         max_output_bytes: recipe.limits.max_output_bytes,
         allow_in_tree_symlinks: false,
     };
-    let host_backend = HostIsolated;
+    let host_backend = HostIsolated::with_optional_cross(
+        (!flags.cross.is_empty()).then(|| flags.cross.clone()),
+    );
     let backend: &dyn SandboxBackend = match &jail_runner {
         Some(jr) => jr,
         None => &host_backend,
@@ -426,7 +745,8 @@ fn cmd_repro_check(args: &[String]) -> Result<(), String> {
         max_output_bytes: recipe.limits.max_output_bytes,
         allow_in_tree_symlinks: false,
     };
-    let res = build::repro_check(&recipe, stage_opts, audit_opts)?;
+    let cross_opt = (!flags.cross.is_empty()).then_some(&flags.cross);
+    let res = build::repro_check_with_cross(&recipe, stage_opts, cross_opt, audit_opts)?;
     println!("{}", res.package.line());
     Ok(())
 }

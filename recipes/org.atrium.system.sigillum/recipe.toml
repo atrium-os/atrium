@@ -1,0 +1,46 @@
+# First-party Atrium system recipe for Sigillum security-key daemon and FIDO worker (sigillum/).
+#
+# When publishing or building offline, attach a pinned vendor archive
+# (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` / `--vendor-archive`
+# (prepared via `fabrica vendor`).
+
+[package]
+id = "org.atrium.system.sigillum"
+kind = "system"
+version = "0.1.0"
+license = "BSD-2-Clause"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "56a3a683bcd03dea63ad152d85cd23e36f4a565e"
+lock_sha256 = "dbae4804451b0c34fa76d8bba4a24cb2486ef92f2c947b0cd196e1cc1303c48d"
+subdir = "sigillum"
+source_date_epoch = 1796554235
+
+[toolchain]
+layers = ["rust@1.100.0"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+package = "sigillumd"
+bins = ["sigillumd"]
+profile = "release"
+target = "aarch64-unknown-freebsd"
+
+[[build.extra_crates]]
+subdir = "sigillum"
+lock_sha256 = "dbae4804451b0c34fa76d8bba4a24cb2486ef92f2c947b0cd196e1cc1303c48d"
+package = "sigillum-fido"
+bins = ["sigillum-fido"]
+
+[output]
+strip = true
+
+[limits]
+timeout_secs = 1800
+max_output_bytes = 268435456
+max_ram_mb = 4096
+max_procs = 256
+pcpu = 400
+work_disk_mb = 4096

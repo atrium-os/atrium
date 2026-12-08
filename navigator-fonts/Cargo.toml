@@ -2,6 +2,7 @@
 name = "navigator-fonts"
 version = "0.1.0"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 description = "The producer's web-font step: any fetched font -> one canonical, pinned, unhinted, sanitized sfnt with a content address (Document Profile v1, web fonts)."
 
 [dependencies]

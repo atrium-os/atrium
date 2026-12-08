@@ -1,0 +1,39 @@
+# First-party Atrium system recipe for Praeco notification broker (praeco/).
+#
+# When publishing or building offline, attach a pinned vendor archive
+# (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` / `--vendor-archive`
+# (prepared via `fabrica vendor`).
+
+[package]
+id = "org.atrium.system.praeco"
+kind = "system"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "ca817bd0b29951b39561879b32b7b6a59cdd6b54"
+lock_sha256 = "ad896a47fbbafeb71c671882b18f365bcdf84194bf775a3e19ccdba8637abfee"
+subdir = "praeco"
+source_date_epoch = 1796749756
+
+[toolchain]
+layers = ["rust@1.100.0"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+bins = ["praecod"]
+profile = "release"
+target = "aarch64-unknown-freebsd"
+
+[output]
+strip = true
+
+[limits]
+timeout_secs = 1800
+max_output_bytes = 268435456
+max_ram_mb = 4096
+max_procs = 256
+pcpu = 400
+work_disk_mb = 4096

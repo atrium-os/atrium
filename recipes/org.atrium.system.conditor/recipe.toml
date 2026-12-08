@@ -1,0 +1,52 @@
+# First-party Atrium system recipe for Conditor OS installer daemon and UIs (conditor/).
+#
+# When publishing or building offline, attach a pinned vendor archive
+# (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` / `--vendor-archive`
+# (prepared via `fabrica vendor`).
+
+[package]
+id = "org.atrium.system.conditor"
+kind = "system"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "2a923813a1d2e44ad7262cf9aa469a661e3cbf48"
+lock_sha256 = "656071461e8f295a1dc0069afafbdf92a1bc9c7e64d114c9976b3b33de01d8b2"
+subdir = "conditor"
+source_date_epoch = 1796761187
+
+[toolchain]
+layers = ["rust@1.100.0"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+package = "conditord"
+bins = ["conditord"]
+profile = "release"
+target = "aarch64-unknown-freebsd"
+
+[[build.extra_crates]]
+subdir = "conditor"
+lock_sha256 = "656071461e8f295a1dc0069afafbdf92a1bc9c7e64d114c9976b3b33de01d8b2"
+package = "atrium-install"
+bins = ["atrium-install"]
+
+[[build.extra_crates]]
+subdir = "conditor"
+lock_sha256 = "656071461e8f295a1dc0069afafbdf92a1bc9c7e64d114c9976b3b33de01d8b2"
+package = "atrium-install-tui"
+bins = ["atrium-install-tui"]
+
+[output]
+strip = true
+
+[limits]
+timeout_secs = 1800
+max_output_bytes = 268435456
+max_ram_mb = 4096
+max_procs = 256
+pcpu = 400
+work_disk_mb = 4096

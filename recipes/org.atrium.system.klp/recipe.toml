@@ -1,0 +1,39 @@
+# First-party Atrium system recipe for klpctl kernel live-patch guest CLI (atrium-klp/).
+#
+# When publishing or building offline, attach a pinned vendor archive
+# (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` / `--vendor-archive`
+# (prepared via `fabrica vendor`).
+
+[package]
+id = "org.atrium.system.klp"
+kind = "system"
+version = "0.1.0"
+license = "MIT OR BSD-2-Clause"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "867bb9fc8608c6a007109f950017d7e1adf47290"
+lock_sha256 = "81d2e61d8d6b328cdcf01df74305a617deff1206d2b392ca9df4b41fcf8dc35c"
+subdir = "atrium-klp"
+source_date_epoch = 1796494683
+
+[toolchain]
+layers = ["rust@1.100.0"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+bins = ["klpctl"]
+profile = "release"
+target = "aarch64-unknown-freebsd"
+
+[output]
+strip = true
+
+[limits]
+timeout_secs = 1800
+max_output_bytes = 268435456
+max_ram_mb = 4096
+max_procs = 256
+pcpu = 400
+work_disk_mb = 4096

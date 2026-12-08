@@ -2,6 +2,7 @@
 name = "navigator-fetch"
 version = "0.1.0"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 description = "M1: the Navigator's fetcher — the only component with network, and one that cannot touch a file. Capsicum capability mode + casper cap_net on FreeBSD."
 
 # Cross-building for aarch64-unknown-freebsd: `ring` compiles C and assembly,

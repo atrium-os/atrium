@@ -23,9 +23,34 @@ use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::recipe::Recipe;
+
+/// Top-level manifest filename for `kind = "system"` packages.
+pub const SYSTEM_MANIFEST: &str = "system.toml";
+/// Detached signature filename refused inside build outputs for `kind = "system"`.
+pub const SYSTEM_MANIFEST_SIG: &str = "system.toml.sig";
+/// Schema identifier for `system.toml`.
+pub const SYSTEM_PKG_SCHEMA: &str = "atrium-system-pkg/1";
+
+/// Deterministic manifest written for `kind = "system"` packages.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SystemManifest {
+    pub schema: String,
+    pub system: SystemSection,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SystemSection {
+    pub id: String,
+    pub version: String,
+    pub arch: String,
+    pub content: String,
+    pub bins: Vec<String>,
+}
 
 /// Maximum SPDX expression length accepted.
 pub const MAX_SPDX_BYTES: usize = 256;
@@ -353,6 +378,22 @@ pub fn audit_cargo_licenses(
     audit_cargo_licenses_in_tree(crate_dir, crate_dir, vendor_dir, enforce_permissive_license)
 }
 
+/// Parse `Cargo.lock` via `read_regular_nofollow` and return `(name, version, source)` tuples.
+pub(crate) fn parse_cargo_lock_packages(
+    lock_path: &Path,
+) -> Result<Vec<(String, String, Option<String>)>, String> {
+    let lock_bytes = opifex::content::read_regular_nofollow(lock_path, MAX_LOCKFILE_BYTES)?;
+    let lock_text = std::str::from_utf8(&lock_bytes)
+        .map_err(|_| format!("{}: not valid UTF-8", lock_path.display()))?;
+    let lock: CargoLock = toml::from_str(lock_text)
+        .map_err(|e| format!("{}: parse error: {e}", lock_path.display()))?;
+    Ok(lock
+        .packages
+        .into_iter()
+        .map(|p| (p.name, p.version, p.source))
+        .collect())
+}
+
 /// Audit all local and transitive crate licenses, reading `Cargo.lock` from
 /// `crate_dir` while walking all of `src_dir` (`O_NOFOLLOW`, bounded) for local
 /// workspace/path-dependency `Cargo.toml` manifests (supporting monorepo
@@ -363,12 +404,51 @@ pub fn audit_cargo_licenses_in_tree(
     vendor_dir: Option<&Path>,
     enforce_permissive_license: bool,
 ) -> Result<LicenseAuditReport, String> {
-    let lock_bytes =
-        opifex::content::read_regular_nofollow(&crate_dir.join("Cargo.lock"), MAX_LOCKFILE_BYTES)?;
-    let lock_text = std::str::from_utf8(&lock_bytes)
-        .map_err(|_| "Cargo.lock is not valid UTF-8".to_string())?;
-    let lock: CargoLock =
-        toml::from_str(lock_text).map_err(|e| format!("Cargo.lock parse error: {e}"))?;
+    audit_cargo_licenses_lockfiles(
+        src_dir,
+        &[crate_dir.join("Cargo.lock")],
+        vendor_dir,
+        enforce_permissive_license,
+    )
+}
+
+/// Audit all local and transitive crate licenses for a [`Recipe`], covering
+/// the primary `crate_dir/Cargo.lock` AND EVERY `[[build.extra_crates]]`
+/// `Cargo.lock` (failing closed if ANY crate in primary or extra crates has a
+/// disallowed, missing, or malformed license).
+pub fn audit_cargo_licenses_for_recipe(
+    recipe: &Recipe,
+    src_dir: &Path,
+    crate_dir: &Path,
+    vendor_dir: Option<&Path>,
+    enforce_permissive_license: bool,
+) -> Result<LicenseAuditReport, String> {
+    let mut lock_paths = vec![crate_dir.join("Cargo.lock")];
+    for extra in &recipe.build.extra_crates {
+        let extra_dir = crate::fetch::resolve_safe_subdir(src_dir, &extra.subdir)?;
+        let lp = extra_dir.join("Cargo.lock");
+        if !lock_paths.contains(&lp) {
+            lock_paths.push(lp);
+        }
+    }
+    audit_cargo_licenses_lockfiles(src_dir, &lock_paths, vendor_dir, enforce_permissive_license)
+}
+
+fn audit_cargo_licenses_lockfiles(
+    src_dir: &Path,
+    lock_paths: &[std::path::PathBuf],
+    vendor_dir: Option<&Path>,
+    enforce_permissive_license: bool,
+) -> Result<LicenseAuditReport, String> {
+    let mut all_packages: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut seen_pkgs: BTreeSet<(String, String, Option<String>)> = BTreeSet::new();
+    for lp in lock_paths {
+        for pkg in parse_cargo_lock_packages(lp)? {
+            if seen_pkgs.insert(pkg.clone()) {
+                all_packages.push(pkg);
+            }
+        }
+    }
 
     let mut report = LicenseAuditReport::default();
 
@@ -383,32 +463,31 @@ pub fn audit_cargo_licenses_in_tree(
         None => None,
     };
 
-    // 3. Audit every package in Cargo.lock.
-    for pkg in &lock.packages {
-        if !is_safe_crate_component(&pkg.name) || !is_safe_crate_component(&pkg.version) {
+    // 3. Audit every package across all lockfiles.
+    for (name, version, source) in &all_packages {
+        if !is_safe_crate_component(name) || !is_safe_crate_component(version) {
             report.violations.push(LicenseViolation {
-                name: pkg.name.clone(),
-                version: pkg.version.clone(),
+                name: name.clone(),
+                version: version.clone(),
                 reason: "unsafe crate name or version in Cargo.lock".into(),
             });
             continue;
         }
-        let key = (pkg.name.clone(), pkg.version.clone());
+        let key = (name.clone(), version.clone());
 
-        match pkg.source.as_deref() {
+        match source.as_deref() {
             None => {
                 // Local root crate, workspace member, or sibling path dependency.
                 match local_index.get(&key) {
                     Some(lic) => {
-                        check_crate_license_str(&mut report, &pkg.name, &pkg.version, lic.as_deref());
+                        check_crate_license_str(&mut report, name, version, lic.as_deref());
                     }
                     None => {
                         report.violations.push(LicenseViolation {
-                            name: pkg.name.clone(),
-                            version: pkg.version.clone(),
+                            name: name.clone(),
+                            version: version.clone(),
                             reason: format!(
-                                "local Cargo.lock package {} {} has no matching Cargo.toml under source tree",
-                                pkg.name, pkg.version
+                                "local Cargo.lock package {name} {version} has no matching Cargo.toml under source tree"
                             ),
                         });
                     }
@@ -421,8 +500,8 @@ pub fn audit_cargo_licenses_in_tree(
             {
                 let Some(vidx) = &vendor_index else {
                     report.violations.push(LicenseViolation {
-                        name: pkg.name.clone(),
-                        version: pkg.version.clone(),
+                        name: name.clone(),
+                        version: version.clone(),
                         reason:
                             "third-party crate in Cargo.lock but no vendor directory was provided"
                                 .into(),
@@ -431,15 +510,14 @@ pub fn audit_cargo_licenses_in_tree(
                 };
                 match vidx.get(&key) {
                     Some(lic) => {
-                        check_crate_license_str(&mut report, &pkg.name, &pkg.version, lic.as_deref());
+                        check_crate_license_str(&mut report, name, version, lic.as_deref());
                     }
                     None => {
                         report.violations.push(LicenseViolation {
-                            name: pkg.name.clone(),
-                            version: pkg.version.clone(),
+                            name: name.clone(),
+                            version: version.clone(),
                             reason: format!(
-                                "missing vendored Cargo.toml declaring {} {}",
-                                pkg.name, pkg.version
+                                "missing vendored Cargo.toml declaring {name} {version}"
                             ),
                         });
                     }
@@ -447,8 +525,8 @@ pub fn audit_cargo_licenses_in_tree(
             }
             Some(other) => {
                 report.violations.push(LicenseViolation {
-                    name: pkg.name.clone(),
-                    version: pkg.version.clone(),
+                    name: name.clone(),
+                    version: version.clone(),
                     reason: format!("unsupported/unknown Cargo.lock source scheme {:?}", other),
                 });
             }
@@ -482,7 +560,7 @@ fn is_safe_crate_component(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
 }
 
-fn index_vendor_manifests(
+pub(crate) fn index_vendor_manifests(
     vendor_dir: &Path,
 ) -> Result<BTreeMap<(String, String), Option<String>>, String> {
     let root_meta = fs::symlink_metadata(vendor_dir)
@@ -769,6 +847,17 @@ pub fn audit_bundle_tree_with_libs(
     required_entries: &BTreeSet<String>,
     declared_libs: &BTreeSet<String>,
 ) -> Result<(usize, u64), String> {
+    let (file_count, total_bytes, _seen) =
+        audit_bundle_tree_detailed(bundle_dir, opts, required_entries, declared_libs)?;
+    Ok((file_count, total_bytes))
+}
+
+fn audit_bundle_tree_detailed(
+    bundle_dir: &Path,
+    opts: AuditOpts,
+    required_entries: &BTreeSet<String>,
+    declared_libs: &BTreeSet<String>,
+) -> Result<(usize, u64, BTreeSet<String>), String> {
     let root_meta = fs::symlink_metadata(bundle_dir)
         .map_err(|e| format!("{}: {e}", bundle_dir.display()))?;
     if !root_meta.file_type().is_dir() {
@@ -855,7 +944,7 @@ pub fn audit_bundle_tree_with_libs(
         }
     }
 
-    Ok((file_count, total_bytes))
+    Ok((file_count, total_bytes, seen_regular_files))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -912,11 +1001,10 @@ fn walk_audit(
         {
             return Err(format!("bundle contains unsafe path {:?}", rel_path));
         }
-        if rel.is_empty() && name == opifex::content::SIG {
-            return Err(
-                "bundle output contains pre-existing atrium.toml.sig (builds must never sign)"
-                    .into(),
-            );
+        if rel.is_empty() && (name == opifex::content::SIG || name == SYSTEM_MANIFEST_SIG) {
+            return Err(format!(
+                "bundle output contains pre-existing {name} (builds must never sign)"
+            ));
         }
         if rel.is_empty()
             && (name == opifex::content::CONTENT_INDEX || name == opifex::inventory::FILE)
@@ -1029,9 +1117,10 @@ pub fn audit_and_pack(
 
 /// Phase 3 entry point supporting monorepo `[source].subdir` trees (walks all
 /// of `src_dir` for local workspace/path-dep `Cargo.toml` manifests while
-/// reading `Cargo.lock` from `crate_dir`) and toggling `[package].license`
-/// checks (enabled for `recipe.toml` builds; disabled for `Release` rebuilds
-/// where crate licenses come strictly from `Cargo.lock` + source/vendor trees).
+/// reading `Cargo.lock` from `crate_dir` and any `[[build.extra_crates]]`) and
+/// toggling `[package].license` checks (enabled for `recipe.toml` builds;
+/// disabled for `Release` rebuilds where crate licenses come strictly from
+/// `Cargo.lock` + source/vendor trees).
 pub fn audit_and_pack_in_tree(
     recipe: &Recipe,
     bundle_dir: &Path,
@@ -1041,6 +1130,13 @@ pub fn audit_and_pack_in_tree(
     opts: AuditOpts,
     check_recipe_license: bool,
 ) -> Result<AuditResult, String> {
+    if recipe.package.kind == "system" {
+        return Err(
+            "audit_and_pack_in_tree is for desktop/layer bundles; use audit_and_pack_system_in_tree for kind = \"system\""
+                .into(),
+        );
+    }
+
     // 1. Read and validate atrium.toml before walking / packing.
     let manifest_path = bundle_dir.join(opifex::content::MANIFEST);
     let manifest_bytes =
@@ -1097,43 +1193,22 @@ pub fn audit_and_pack_in_tree(
     let (file_count, total_bytes) =
         audit_bundle_tree_with_libs(bundle_dir, opts, &required_entries, &declared_libs)?;
 
-    // 3. Enforce recipe.package.license (for recipe builds) + transitive license audit.
-    if opts.enforce_permissive_license && check_recipe_license {
-        validate_permissive_spdx(&recipe.package.license)
-            .map_err(|e| format!("[package].license {:?}: {e}", recipe.package.license))?;
-    }
-    let licenses = if recipe.build.kind == "cargo" {
-        audit_cargo_licenses_in_tree(
-            src_dir,
-            crate_dir,
-            vendor_dir,
-            opts.enforce_permissive_license,
-        )?
-    } else {
-        let mut r = LicenseAuditReport::default();
-        if check_recipe_license {
-            check_crate_license_str(
-                &mut r,
-                &recipe.package.id,
-                &recipe.package.version,
-                Some(&recipe.package.license),
-            );
-            if opts.enforce_permissive_license && !r.violations.is_empty() {
-                return Err(format!(
-                    "license audit failed for {} {}: {}",
-                    recipe.package.id,
-                    recipe.package.version,
-                    r.violations[0].reason
-                ));
-            }
-        }
-        r
-    };
+    // 3. Enforce recipe.package.license (for recipe builds) + transitive license audit
+    //    across primary AND every `[[build.extra_crates]]` lockfile.
+    let licenses = run_recipe_license_audit(
+        recipe,
+        src_dir,
+        crate_dir,
+        vendor_dir,
+        opts.enforce_permissive_license,
+        check_recipe_license,
+    )?;
 
     // 4. Render deterministic `components.index` matching `opifex::inventory`
     //    and pack unsigned via `opifex::app::pack_with_components` (NEVER signs!).
-    let inv_text = render_components_index(
+    let inv_text = render_components_index_in_tree(
         recipe,
+        src_dir,
         crate_dir,
         manifest.entry(),
         &required_entries,
@@ -1182,11 +1257,376 @@ pub fn audit_and_pack_in_tree(
     })
 }
 
+/// Phase 3 entry point for `kind = "system"` daemons and system tools.
+///
+/// Audits `bundle_dir` with the exact same hostile-output rules as desktop app
+/// bundles (`O_NOFOLLOW`, no symlinks/hardlinks/setuid/devices/FIFOs, bounded
+/// `max_output_bytes`), refuses stray `atrium.toml` or `.sig` files, verifies
+/// every declared binary (`bin/<name>`) is present and executable, runs full
+/// multi-crate permissive SPDX license auditing, writes deterministic
+/// `components.index`, `content.index`, and `system.toml`
+/// (`schema = "atrium-system-pkg/1"`), and returns a `Package`-equivalent
+/// digest record (`<id> <version> sha256:<content> sha256:<system_toml>`).
+pub fn audit_and_pack_system_in_tree(
+    recipe: &Recipe,
+    bundle_dir: &Path,
+    src_dir: &Path,
+    crate_dir: &Path,
+    vendor_dir: Option<&Path>,
+    opts: AuditOpts,
+    check_recipe_license: bool,
+) -> Result<AuditResult, String> {
+    audit_and_pack_system_in_tree_for_arch(
+        recipe,
+        bundle_dir,
+        src_dir,
+        crate_dir,
+        vendor_dir,
+        None,
+        opts,
+        check_recipe_license,
+    )
+}
+
+/// Phase 3 entry point for `kind = "system"` daemons and system tools with an
+/// optional effective target `arch_override` (`"amd64"` / `"aarch64"` when
+/// cross-building via `--target`).
+#[allow(clippy::too_many_arguments)]
+pub fn audit_and_pack_system_in_tree_for_arch(
+    recipe: &Recipe,
+    bundle_dir: &Path,
+    src_dir: &Path,
+    crate_dir: &Path,
+    vendor_dir: Option<&Path>,
+    arch_override: Option<&str>,
+    opts: AuditOpts,
+    check_recipe_license: bool,
+) -> Result<AuditResult, String> {
+    if recipe.package.kind != "system" {
+        return Err(format!(
+            "audit_and_pack_system_in_tree requires package kind \"system\" (got {:?})",
+            recipe.package.kind
+        ));
+    }
+    if !recipe.build.manifest.is_empty() {
+        return Err(format!(
+            "kind = \"system\" recipe must have empty [build].manifest (got {:?})",
+            recipe.build.manifest
+        ));
+    }
+
+    // 1. Refuse stray desktop manifest, pre-existing system.toml, signatures, or indexes.
+    for forbidden in [
+        opifex::content::MANIFEST,
+        opifex::content::SIG,
+        SYSTEM_MANIFEST,
+        SYSTEM_MANIFEST_SIG,
+        opifex::content::CONTENT_INDEX,
+        opifex::inventory::FILE,
+    ] {
+        if fs::symlink_metadata(bundle_dir.join(forbidden)).is_ok() {
+            return Err(format!(
+                "system package output contains forbidden pre-existing top-level file {forbidden:?}"
+            ));
+        }
+    }
+
+    let all_bins = recipe.all_bins();
+    if all_bins.is_empty() {
+        return Err("system recipe declares zero binaries".into());
+    }
+    let primary_entry = format!("bin/{}", all_bins[0]);
+    let mut required_entries = BTreeSet::new();
+    for bin in &all_bins {
+        required_entries.insert(format!("bin/{bin}"));
+    }
+    let mut declared_libs = BTreeSet::new();
+    for lib in &recipe.output.libs {
+        declared_libs.insert(format!("lib/{lib}"));
+    }
+    let mut declared_assets = BTreeSet::new();
+    for asset in &recipe.output.assets {
+        declared_assets.insert(asset.dst.clone());
+    }
+
+    // 2. Hostile output tree audit, returning the exact set of regular files present.
+    let (file_count, total_bytes, seen_regular_files) =
+        audit_bundle_tree_detailed(bundle_dir, opts, &required_entries, &declared_libs)?;
+
+    // Verify every declared asset exists AND fail closed on ANY undeclared file
+    // outside `required_entries ∪ declared_libs ∪ declared_assets`.
+    for asset_dst in &declared_assets {
+        if !seen_regular_files.contains(asset_dst) {
+            return Err(format!(
+                "system package output is missing declared asset {:?}",
+                asset_dst
+            ));
+        }
+    }
+    for seen in &seen_regular_files {
+        if !required_entries.contains(seen)
+            && !declared_libs.contains(seen)
+            && !declared_assets.contains(seen)
+        {
+            return Err(format!(
+                "system package output contains undeclared file {:?} (refused)",
+                seen
+            ));
+        }
+    }
+
+    // Verify every declared system binary is executable (via O_NOFOLLOW fstat).
+    for req in &required_entries {
+        let f = opifex::content::open_nofollow(&bundle_dir.join(req))?;
+        let fmeta = f
+            .metadata()
+            .map_err(|e| format!("{req}: fstat failed: {e}"))?;
+        if !fmeta.is_file() {
+            return Err(format!("{req}: not a regular file"));
+        }
+        if fmeta.mode() & 0o111 == 0 {
+            return Err(format!(
+                "{req}: declared system binary is not executable (mode {:04o})",
+                fmeta.mode() & 0o7777
+            ));
+        }
+    }
+
+    // 3. Enforce recipe + transitive multi-crate license audit.
+    let licenses = run_recipe_license_audit(
+        recipe,
+        src_dir,
+        crate_dir,
+        vendor_dir,
+        opts.enforce_permissive_license,
+        check_recipe_license,
+    )?;
+
+    // 4. Write deterministic `components.index` before indexing so it is bound
+    //    inside `content.index`.
+    let inv_text = render_components_index_in_tree(
+        recipe,
+        src_dir,
+        crate_dir,
+        &primary_entry,
+        &required_entries,
+        &declared_libs,
+    )?;
+    crate::fetch::write_file_excl_nofollow(
+        &bundle_dir.join(opifex::inventory::FILE),
+        inv_text.as_bytes(),
+        0o444,
+    )?;
+
+    // 5. Index tree deterministically, verify `components.index`, and write `content.index`.
+    let entries = opifex::content::index_tree(bundle_dir)?;
+    let verified_inv = opifex::inventory::verified(bundle_dir, &entries, &primary_entry)?
+        .ok_or_else(|| "components.index missing after writing".to_string())?;
+    if verified_inv.components.is_empty() {
+        return Err("components.index contains zero verified components".into());
+    }
+    let idx_text = opifex::content::index_text(&entries);
+    let content_digest = opifex::content::digest_text(&idx_text);
+    crate::fetch::write_file_excl_nofollow(
+        &bundle_dir.join(opifex::content::CONTENT_INDEX),
+        idx_text.as_bytes(),
+        0o444,
+    )?;
+
+    // 6. Render deterministic `system.toml` with the effective build arch and write
+    //    via O_EXCL | O_NOFOLLOW.
+    let effective_arch = arch_override.unwrap_or(recipe.toolchain.arch.as_str());
+    let sys_toml = render_system_manifest_for_arch(recipe, effective_arch, &content_digest)?;
+    crate::fetch::write_file_excl_nofollow(
+        &bundle_dir.join(SYSTEM_MANIFEST),
+        sys_toml.as_bytes(),
+        0o444,
+    )?;
+
+    // Defense in depth: confirm no desktop manifest or signature exists.
+    for forbidden in [
+        opifex::content::MANIFEST,
+        opifex::content::SIG,
+        SYSTEM_MANIFEST_SIG,
+    ] {
+        if fs::symlink_metadata(bundle_dir.join(forbidden)).is_ok() {
+            return Err(format!(
+                "{forbidden} unexpectedly present after system package pack"
+            ));
+        }
+    }
+
+    let manifest_digest = format!("sha256:{}", crate::fetch::sha256_hex(sys_toml.as_bytes()));
+    let package = opifex::sign::Package {
+        id: recipe.package.id.clone(),
+        version: recipe.package.version.clone(),
+        content: content_digest,
+        manifest: manifest_digest,
+    };
+
+    Ok(AuditResult {
+        package,
+        file_count,
+        total_bytes,
+        licenses,
+    })
+}
+
+fn validate_toml_plain_token(s: &str, what: &str) -> Result<(), String> {
+    if s.is_empty()
+        || s.len() > 128
+        || !s.bytes().all(|b| {
+            b.is_ascii_graphic() && !matches!(b, b'"' | b'\\' | b'\'')
+        })
+    {
+        return Err(format!(
+            "system.toml {what} {:?}: contains disallowed characters (refused rather than escaped)",
+            s
+        ));
+    }
+    Ok(())
+}
+
+/// Render a deterministic `system.toml` (`schema = "atrium-system-pkg/1"`)
+/// strictly from validated tokens (refuses unsafe tokens rather than escaping).
+pub fn render_system_manifest(recipe: &Recipe, content_digest: &str) -> Result<String, String> {
+    render_system_manifest_for_arch(recipe, &recipe.toolchain.arch, content_digest)
+}
+
+/// Render a deterministic `system.toml` for an explicit target `arch`
+/// (`"aarch64"` or `"amd64"`), reflecting cross-build `--target` overrides.
+pub fn render_system_manifest_for_arch(
+    recipe: &Recipe,
+    arch: &str,
+    content_digest: &str,
+) -> Result<String, String> {
+    if recipe.package.kind != "system" {
+        return Err(format!(
+            "render_system_manifest requires package kind \"system\" (got {:?})",
+            recipe.package.kind
+        ));
+    }
+    validate_toml_plain_token(&recipe.package.id, "id")?;
+    validate_toml_plain_token(&recipe.package.version, "version")?;
+    if !matches!(arch, "aarch64" | "amd64") {
+        return Err(format!(
+            "system.toml arch {:?}: must be \"aarch64\" or \"amd64\"",
+            arch
+        ));
+    }
+    if portcullis_toml::layer::content_digest(content_digest).is_none() {
+        return Err(format!(
+            "system.toml content {:?}: invalid sha256:<64 lower hex> digest",
+            content_digest
+        ));
+    }
+    let bins = recipe.all_bins();
+    if bins.is_empty() {
+        return Err("system.toml bins must not be empty".into());
+    }
+    let mut quoted_bins = Vec::with_capacity(bins.len());
+    for bin in &bins {
+        if !crate::recipe::is_safe_bin_name(bin) {
+            return Err(format!("system.toml bin {:?}: unsafe binary name", bin));
+        }
+        quoted_bins.push(format!("\"{bin}\""));
+    }
+
+    let rendered = format!(
+        "schema = \"{SYSTEM_PKG_SCHEMA}\"\n\
+         \n\
+         [system]\n\
+         id = \"{}\"\n\
+         version = \"{}\"\n\
+         arch = \"{arch}\"\n\
+         content = \"{content_digest}\"\n\
+         bins = [{}]\n",
+        recipe.package.id,
+        recipe.package.version,
+        quoted_bins.join(", "),
+    );
+
+    // Round-trip verify with strict `deny_unknown_fields` parser.
+    let parsed: SystemManifest = toml::from_str(&rendered)
+        .map_err(|e| format!("internal error: rendered system.toml failed parse: {e}"))?;
+    if parsed.schema != SYSTEM_PKG_SCHEMA
+        || parsed.system.id != recipe.package.id
+        || parsed.system.version != recipe.package.version
+        || parsed.system.arch != arch
+        || parsed.system.content != content_digest
+    {
+        return Err("internal error: rendered system.toml round-trip mismatch".into());
+    }
+    Ok(rendered)
+}
+
+fn run_recipe_license_audit(
+    recipe: &Recipe,
+    src_dir: &Path,
+    crate_dir: &Path,
+    vendor_dir: Option<&Path>,
+    enforce_permissive_license: bool,
+    check_recipe_license: bool,
+) -> Result<LicenseAuditReport, String> {
+    if enforce_permissive_license && check_recipe_license {
+        validate_permissive_spdx(&recipe.package.license)
+            .map_err(|e| format!("[package].license {:?}: {e}", recipe.package.license))?;
+    }
+    if recipe.build.kind == "cargo" {
+        audit_cargo_licenses_for_recipe(
+            recipe,
+            src_dir,
+            crate_dir,
+            vendor_dir,
+            enforce_permissive_license,
+        )
+    } else {
+        let mut r = LicenseAuditReport::default();
+        if check_recipe_license {
+            check_crate_license_str(
+                &mut r,
+                &recipe.package.id,
+                &recipe.package.version,
+                Some(&recipe.package.license),
+            );
+            if enforce_permissive_license && !r.violations.is_empty() {
+                return Err(format!(
+                    "license audit failed for {} {}: {}",
+                    recipe.package.id,
+                    recipe.package.version,
+                    r.violations[0].reason
+                ));
+            }
+        }
+        Ok(r)
+    }
+}
+
 /// Render a deterministic `atrium-components-v1` inventory matching
 /// `portcullis/opifex/src/inventory.rs` (`FILE = "components.index"`), staying
 /// strictly within `opifex::inventory` row (4096) and byte (256 KiB) bounds.
 pub fn render_components_index(
     recipe: &Recipe,
+    crate_dir: &Path,
+    primary_entry: &str,
+    required_entries: &BTreeSet<String>,
+    declared_libs: &BTreeSet<String>,
+) -> Result<String, String> {
+    render_components_index_in_tree(
+        recipe,
+        crate_dir,
+        crate_dir,
+        primary_entry,
+        required_entries,
+        declared_libs,
+    )
+}
+
+/// Render a deterministic `atrium-components-v1` inventory covering the primary
+/// crate AND every `[[build.extra_crates]]` lockfile under `src_dir`.
+pub fn render_components_index_in_tree(
+    recipe: &Recipe,
+    src_dir: &Path,
     crate_dir: &Path,
     primary_entry: &str,
     required_entries: &BTreeSet<String>,
@@ -1214,9 +1654,14 @@ pub fn render_components_index(
         target_paths.insert(l.as_str());
     }
 
+    let project_ns = if recipe.package.kind == "system" {
+        "system"
+    } else {
+        "app"
+    };
     let mut base_rows: BTreeSet<String> = BTreeSet::new();
     for path in &target_paths {
-        let project = format!("app:{}", recipe.package.id);
+        let project = format!("{project_ns}:{}", recipe.package.id);
         validate_inv_field(&project, "project")?;
         validate_inv_field(&recipe.package.version, "revision")?;
         base_rows.insert(format!(
@@ -1227,28 +1672,37 @@ pub fn render_components_index(
 
     let mut extra_rows: BTreeSet<String> = BTreeSet::new();
     if recipe.build.kind == "cargo" {
-        let lock_bytes = opifex::content::read_regular_nofollow(
-            &crate_dir.join("Cargo.lock"),
-            MAX_LOCKFILE_BYTES,
-        )?;
-        let lock_text = std::str::from_utf8(&lock_bytes)
-            .map_err(|_| "Cargo.lock is not valid UTF-8".to_string())?;
-        let lock: CargoLock =
-            toml::from_str(lock_text).map_err(|e| format!("Cargo.lock parse error: {e}"))?;
-        for pkg in &lock.packages {
-            if !is_safe_crate_component(&pkg.name) || !is_safe_crate_component(&pkg.version) {
-                return Err(format!(
-                    "unsafe crate name/version in Cargo.lock for components.index: {} {}",
-                    pkg.name, pkg.version
+        let mut add_lock_rows = |lock_path: &Path, target_bin: &str| -> Result<(), String> {
+            for (name, version, _) in parse_cargo_lock_packages(lock_path)? {
+                if !is_safe_crate_component(&name) || !is_safe_crate_component(&version) {
+                    return Err(format!(
+                        "unsafe crate name/version in Cargo.lock for components.index: {name} {version}"
+                    ));
+                }
+                let project = format!("cargo:{name}");
+                validate_inv_field(&project, "cargo project")?;
+                validate_inv_field(&version, "cargo version")?;
+                extra_rows.insert(format!(
+                    "component\t{project}\t{version}\t{patch_field}\t{target_bin}"
                 ));
             }
-            let project = format!("cargo:{}", pkg.name);
-            validate_inv_field(&project, "cargo project")?;
-            validate_inv_field(&pkg.version, "cargo version")?;
-            extra_rows.insert(format!(
-                "component\t{project}\t{}\t{patch_field}\t{primary_entry}",
-                pkg.version
-            ));
+            Ok(())
+        };
+
+        add_lock_rows(&crate_dir.join("Cargo.lock"), primary_entry)?;
+        for extra in &recipe.build.extra_crates {
+            let extra_dir = crate::fetch::resolve_safe_subdir(src_dir, &extra.subdir)?;
+            let target_bin = extra
+                .bins
+                .first()
+                .and_then(|b| {
+                    required_entries
+                        .iter()
+                        .find(|e| e.rsplit('/').next() == Some(b.as_str()))
+                        .map(String::as_str)
+                })
+                .unwrap_or(primary_entry);
+            add_lock_rows(&extra_dir.join("Cargo.lock"), target_bin)?;
         }
     } else {
         let source_rev = if let Some(commit) = &recipe.source.commit {

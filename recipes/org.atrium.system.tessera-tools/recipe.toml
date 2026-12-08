@@ -1,0 +1,40 @@
+# First-party Atrium system recipe for Tessera filesystem administration tools (atrium-tessera/rs/).
+#
+# When publishing or building offline, attach a pinned vendor archive
+# (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` / `--vendor-archive`
+# (prepared via `fabrica vendor`).
+
+[package]
+id = "org.atrium.system.tessera-tools"
+kind = "system"
+version = "0.1.0"
+license = "BSD-2-Clause"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "967e01662ff31f6abc41ab4de212953d799b7daf"
+lock_sha256 = "31345da8fd5d9ff64e5fdc3126861ca0691c8dd40c684bf5ac64902b9f75a6eb"
+subdir = "atrium-tessera/rs"
+source_date_epoch = 1796742551
+
+[toolchain]
+layers = ["rust@1.100.0", "c-dev@2026.11"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+package = "tessera-tools"
+bins = ["mkfs-tessera", "tessera-fsck", "tessera-stat", "tessera-repack", "tessera-reindex"]
+profile = "release"
+target = "aarch64-unknown-freebsd"
+
+[output]
+strip = true
+
+[limits]
+timeout_secs = 1800
+max_output_bytes = 268435456
+max_ram_mb = 4096
+max_procs = 256
+pcpu = 400
+work_disk_mb = 4096

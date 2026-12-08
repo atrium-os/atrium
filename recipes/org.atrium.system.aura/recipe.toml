@@ -1,0 +1,64 @@
+# First-party Atrium system recipe for Aura Wi-Fi control plane, EAP peer, and CLI (aura/).
+#
+# When publishing or building offline, attach a pinned vendor archive
+# (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` / `--vendor-archive`
+# (prepared via `fabrica vendor`).
+
+[package]
+id = "org.atrium.system.aura"
+kind = "system"
+version = "0.1.0"
+license = "BSD-2-Clause"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "284dc0374dd3df81a8db92af0abab087c72b2aca"
+lock_sha256 = "9872a3ba9f0fcdac57c93b8c0f61e52f957e1253b970d952f42f33f601804fcf"
+subdir = "aura"
+source_date_epoch = 1796420283
+
+[toolchain]
+layers = ["rust@1.100.0", "c-dev@2026.11"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+package = "aura-keys"
+bins = ["aura-keys"]
+profile = "release"
+target = "aarch64-unknown-freebsd"
+
+[[build.extra_crates]]
+subdir = "aura"
+lock_sha256 = "9872a3ba9f0fcdac57c93b8c0f61e52f957e1253b970d952f42f33f601804fcf"
+package = "aura-mlme"
+bins = ["aura-mlme"]
+
+[[build.extra_crates]]
+subdir = "aura"
+lock_sha256 = "9872a3ba9f0fcdac57c93b8c0f61e52f957e1253b970d952f42f33f601804fcf"
+package = "aura-ctl"
+bins = ["aura-ctl"]
+
+[[build.extra_crates]]
+subdir = "aura"
+lock_sha256 = "9872a3ba9f0fcdac57c93b8c0f61e52f957e1253b970d952f42f33f601804fcf"
+package = "aura-air"
+bins = ["aura-air"]
+
+[[build.extra_crates]]
+subdir = "aura"
+lock_sha256 = "9872a3ba9f0fcdac57c93b8c0f61e52f957e1253b970d952f42f33f601804fcf"
+package = "aura-eap"
+bins = ["atrium-aura-eap"]
+
+[output]
+strip = true
+
+[limits]
+timeout_secs = 1800
+max_output_bytes = 268435456
+max_ram_mb = 4096
+max_procs = 256
+pcpu = 400
+work_disk_mb = 4096

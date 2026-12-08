@@ -2,6 +2,7 @@
 name = "navigator-dom"
 version = "0.1.0"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 description = "The arena DOM and HTML parser shared by the Navigator's converter and backend: one tree, one parser, one notion of what a document is."
 
 [dependencies]

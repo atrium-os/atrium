@@ -1,0 +1,42 @@
+# Declarative Fabrica recipe set: system-services
+
+[set]
+name = "system-services"
+description = "All first-party Atrium kind = system daemons, brokers, workers, and base tools"
+recipes = [
+  "recipes/org.atrium.system.arcad/recipe.toml",
+  "recipes/org.atrium.system.atrium-net/recipe.toml",
+  "recipes/org.atrium.system.atrium-volumes/recipe.toml",
+  "recipes/org.atrium.system.aura/recipe.toml",
+  "recipes/org.atrium.system.capsa/recipe.toml",
+  "recipes/org.atrium.system.choragus/recipe.toml",
+  "recipes/org.atrium.system.conditor/recipe.toml",
+  "recipes/org.atrium.system.crypta/recipe.toml",
+  "recipes/org.atrium.system.dispensator/recipe.toml",
+  "recipes/org.atrium.system.fabrica/recipe.toml",
+  "recipes/org.atrium.system.fastid/recipe.toml",
+  "recipes/org.atrium.system.fenestra/recipe.toml",
+  "recipes/org.atrium.system.frescod/recipe.toml",
+  "recipes/org.atrium.system.image-decode/recipe.toml",
+  "recipes/org.atrium.system.jaild/recipe.toml",
+  "recipes/org.atrium.system.klp/recipe.toml",
+  "recipes/org.atrium.system.limen/recipe.toml",
+  "recipes/org.atrium.system.liveupd/recipe.toml",
+  "recipes/org.atrium.system.moderamen/recipe.toml",
+  "recipes/org.atrium.system.monstrator/recipe.toml",
+  "recipes/org.atrium.system.navigator-ui/recipe.toml",
+  "recipes/org.atrium.system.navigatord/recipe.toml",
+  "recipes/org.atrium.system.oobe/recipe.toml",
+  "recipes/org.atrium.system.opifex-sheetd/recipe.toml",
+  "recipes/org.atrium.system.opifex/recipe.toml",
+  "recipes/org.atrium.system.ostiarius/recipe.toml",
+  "recipes/org.atrium.system.portcullis-cli/recipe.toml",
+  "recipes/org.atrium.system.portcullisd/recipe.toml",
+  "recipes/org.atrium.system.praeco/recipe.toml",
+  "recipes/org.atrium.system.prelum/recipe.toml",
+  "recipes/org.atrium.system.sigillum/recipe.toml",
+  "recipes/org.atrium.system.stoa/recipe.toml",
+  "recipes/org.atrium.system.tabula/recipe.toml",
+  "recipes/org.atrium.system.tessera-tools/recipe.toml",
+  "recipes/org.atrium.system.vinculum/recipe.toml",
+]

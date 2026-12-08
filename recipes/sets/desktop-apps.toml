@@ -1,0 +1,27 @@
+# Declarative Fabrica recipe set: desktop-apps
+
+[set]
+name = "desktop-apps"
+description = "All first-party Atrium kind = app desktop applications and session components"
+recipes = [
+  "recipes/org.atrium.artifex/recipe.toml",
+  "recipes/org.atrium.calendar/recipe.toml",
+  "recipes/org.atrium.curia/recipe.toml",
+  "recipes/org.atrium.diagram/recipe.toml",
+  "recipes/org.atrium.folium.sanitizer/recipe.toml",
+  "recipes/org.atrium.forum-bar/recipe.toml",
+  "recipes/org.atrium.forum-dock/recipe.toml",
+  "recipes/org.atrium.forum-overview/recipe.toml",
+  "recipes/org.atrium.forum-shelf/recipe.toml",
+  "recipes/org.atrium.forum-wm/recipe.toml",
+  "recipes/org.atrium.mail/recipe.toml",
+  "recipes/org.atrium.player/recipe.toml",
+  "recipes/org.atrium.prelum-status/recipe.toml",
+  "recipes/org.atrium.scrinium/recipe.toml",
+  "recipes/org.atrium.sheets/recipe.toml",
+  "recipes/org.atrium.slides/recipe.toml",
+  "recipes/org.atrium.terminal/recipe.toml",
+  "recipes/org.atrium.vestibulum/recipe.toml",
+  "recipes/org.atrium.workspaces/recipe.toml",
+  "recipes/org.atrium.write/recipe.toml",
+]

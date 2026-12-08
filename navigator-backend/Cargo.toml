@@ -2,6 +2,7 @@
 name = "navigator-backend"
 version = "0.1.0"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 description = "Consumes atrium-navigator-recording/1: the converter's output, ingested as UNTRUSTED input (docs/spec/atrium-navigator-backend.md §4.0, §4.2)."
 
 [dependencies]

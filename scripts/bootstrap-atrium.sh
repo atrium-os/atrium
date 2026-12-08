@@ -55,6 +55,9 @@ FBSD_MIRROR="${ATRIUM_FBSD_MIRROR:-https://download.freebsd.org/snapshots/${FBSD
 #   ATRIUM_STATE      where phase stamps and logs live
 #   ATRIUM_DIST       where staged artifacts land
 #   ATRIUM_VM_DIR     where the VM disks and firmware live (default vm/)
+#   FABRICA_VENDOR_DIR optional pre-vendored offline crate directory for Fabrica
+#   ATRIUM_FABRICA_BUILD where Fabrica vendor/out/bin staging directories live
+#   ATRIUM_FABRICA_CACHE persistent host Cargo target cache for Fabrica builds
 #
 # Anything already present at the default path is reused too — the override
 # exists for when it lives somewhere else entirely.
@@ -65,6 +68,8 @@ FBSD_SRC="${ATRIUM_FBSD_SRC:-$REPO/freebsd-src/usr/src}"
 QEMU_DIR="${ATRIUM_QEMU_DIR:-$REPO/external/qemu-build}"
 OBJDIR="${ATRIUM_OBJDIR:-$STATE/fbsdobj}"
 VM_DIR="${ATRIUM_VM_DIR:-$REPO/vm}"
+FABRICA_BUILD="${ATRIUM_FABRICA_BUILD:-$STATE/fabrica}"
+FABRICA_CARGO_CACHE="${ATRIUM_FABRICA_CACHE:-$STATE/fabrica-cargo-cache}"
 
 TARGET_TRIPLE="aarch64-unknown-freebsd"
 JOBS=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
@@ -103,7 +108,7 @@ phase_desc() {
     kmod)      echo "cross-build the Tessera filesystem module";;
     corelib)   echo "cross-build libtessera_core.a (the Rust tools link against it)";;
     corecheck) echo "run the C core test suite natively (every build)";;
-    userspace) echo "cross-build the Rust userspace (frescod, portcullis, forum apps)";;
+    userspace) echo "cross-build the Rust userspace via Fabrica (bootstrap-userspace.toml)";;
     image)     echo "create the VM disks and EFI firmware run-vm.sh needs";;
     stage)     echo "assemble everything under dist/";;
     esac
@@ -568,42 +573,82 @@ ph_corecheck() {
     fi
 }
 
+BOOTSTRAP_USERSPACE_BINS="portcullisd atrium-portcullisd-daemon atrium-portcullisd-bootstrap atrium-portcullisd-jclient atrium-portcullisd-aq portcullis opifex opifexd opifex-check opifex-fetch fabrica atrium-jaild atrium-volumes atrium-volumes-cli frescod forum-wm forum-bar forum-dock mkfs-tessera tessera-fsck tessera-stat tessera-repack tessera-reindex atrium-liveupd klpctl"
+
 ph_userspace() {
-    rustup target add "$TARGET_TRIPLE" >/dev/null 2>&1 || true
-    # tessera-sys/build.rs links the static core only when this points at it.
-    export TESSERA_CORE_LIB="$REPO/atrium-tessera/core"
-    # Each of these is its own cargo workspace with its own target/ dir.
-    # (crate-dir, cargo args, produced binaries)
-    set -- \
-      "portcullis|-p portcullisd|portcullisd atrium-portcullisd-daemon atrium-portcullisd-bootstrap atrium-portcullisd-jclient atrium-portcullisd-aq" \
-      "portcullis|-p portcullis-cli|portcullis" \
-      "portcullis|-p opifex|opifex" \
-      "portcullis|-p jaild|atrium-jaild" \
-      "portcullis|-p atrium-volumes|atrium-volumes atrium-volumes-cli" \
-      "frescod|--bin frescod|frescod" \
-      "forum-wm||forum-wm" \
-      "forum-bar||forum-bar" \
-      "forum-dock||forum-dock" \
-      "atrium-tessera/rs|-p tessera-tools|mkfs-tessera tessera-fsck tessera-stat tessera-repack tessera-reindex" \
-      "atrium-liveupd|--bin atrium-liveupd|atrium-liveupd" \
-      "atrium-klp|--bin klpctl|klpctl"
-    for spec in "$@"; do
-        dir=$(echo "$spec" | cut -d'|' -f1)
-        args=$(echo "$spec" | cut -d'|' -f2)
-        bins=$(echo "$spec" | cut -d'|' -f3)
-        [ -d "$REPO/$dir" ] || { warn "$dir not in this tree, skipping"; continue; }
-        printf '  building %-12s' "$(echo "$bins" | cut -d' ' -f1)"
-        # shellcheck disable=SC2086
-        ( cd "$REPO/$dir" && cargo build --release --target "$TARGET_TRIPLE" $args ) \
+    ( cd "$REPO" && rustup target add "$TARGET_TRIPLE" ) >/dev/null 2>&1 || true
+
+    set_toml="$REPO/recipes/sets/bootstrap-userspace.toml"
+    [ -f "$set_toml" ] || die "missing Fabrica recipe set: $set_toml" \
+        "Check out recipes/sets/bootstrap-userspace.toml before running userspace."
+
+    head_ "building host fabrica orchestrator"
+    ( cd "$REPO" && cargo build --locked --release \
+        --manifest-path "$REPO/portcullis/Cargo.toml" \
+        -p fabrica --bin fabrica ) \
+        > "$LOGS/userspace.log" 2>&1 \
+        || die "cargo build failed for host fabrica" "See $LOGS/userspace.log"
+
+    fabrica_bin="${CARGO_TARGET_DIR:-$REPO/portcullis/target}/release/fabrica"
+    [ -x "$fabrica_bin" ] || fabrica_bin="$REPO/portcullis/target/release/fabrica"
+    [ -x "$fabrica_bin" ] || die "host fabrica binary missing after build" \
+        "Expected $fabrica_bin. See $LOGS/userspace.log"
+    ok "host fabrica built ($fabrica_bin)"
+
+    mkdir -p "$FABRICA_BUILD" \
+        || die "could not create $FABRICA_BUILD" "Check permissions and free disk space."
+    fabrica_out="$FABRICA_BUILD/fabrica-out"
+    fabrica_bins="$FABRICA_BUILD/fabrica-bins"
+    rm -rf "$fabrica_out" "$fabrica_bins"
+
+    if [ -n "${FABRICA_VENDOR_DIR:-}" ]; then
+        [ -d "$FABRICA_VENDOR_DIR" ] || die "FABRICA_VENDOR_DIR=$FABRICA_VENDOR_DIR is not a directory" \
+            "Point FABRICA_VENDOR_DIR at a pre-vendored offline crate tree, or unset it."
+        vendor_dir="$FABRICA_VENDOR_DIR"
+        ok "reusing pre-vendored crates from $vendor_dir"
+    else
+        vendor_dir="$FABRICA_BUILD/fabrica-vendor"
+        rm -rf "$vendor_dir"
+        head_ "vendoring bootstrap-userspace crates via fabrica vendor"
+        ( cd "$REPO" && "$fabrica_bin" vendor "$set_toml" \
+            --source-checkout "$REPO" \
+            --out "$vendor_dir" ) \
             >> "$LOGS/userspace.log" 2>&1 \
-            || die "cargo build failed in $dir" "See $LOGS/userspace.log"
-        for b in $bins; do
-            bp="$REPO/$dir/target/$TARGET_TRIPLE/release/$b"
-            [ -x "$bp" ] || die "$dir built but $b is missing" "Expected $bp"
-        done
-        printf '%sok%s\n' "$GRN" "$R"
+            || die "fabrica vendor failed for bootstrap-userspace" "See $LOGS/userspace.log"
+        ok "vendored crates into $vendor_dir"
+    fi
+
+    head_ "cross-building bootstrap-userspace via fabrica build-set ($TARGET_TRIPLE)"
+    ( cd "$REPO" && "$fabrica_bin" build-set "$set_toml" \
+        --source-checkout "$REPO" \
+        --vendor-dir "$vendor_dir" \
+        --sysroot "$SYSROOT" \
+        --target "$TARGET_TRIPLE" \
+        --tessera-core-lib "$REPO/atrium-tessera/core" \
+        --cargo-target-cache "$FABRICA_CARGO_CACHE" \
+        --out "$fabrica_out" \
+        --stage-bin-dir "$fabrica_bins" \
+        --enforce-license ) \
+        >> "$LOGS/userspace.log" 2>&1 \
+        || die "fabrica build-set failed for bootstrap-userspace" "See $LOGS/userspace.log"
+
+    [ -s "$fabrica_out/build-manifest.list" ] \
+        || die "fabrica build-set did not emit build-manifest.list" "See $LOGS/userspace.log"
+    cp "$fabrica_out/build-manifest.list" "$LOGS/userspace-build-manifest.list" \
+        || die "failed to archive $fabrica_out/build-manifest.list to $LOGS/userspace-build-manifest.list" \
+               "Check permissions and free disk space under $LOGS."
+
+    missing_bins=''
+    for bin_name in $BOOTSTRAP_USERSPACE_BINS; do
+        if [ ! -x "$fabrica_bins/$bin_name" ]; then
+            missing_bins="$missing_bins $bin_name"
+        fi
     done
-    ok "userspace built for $TARGET_TRIPLE"
+    [ -z "$missing_bins" ] \
+        || die "fabrica build-set completed but expected binaries are missing:$missing_bins" \
+               "Expected them under $fabrica_bins. See $LOGS/userspace.log"
+
+    ok "userspace built via Fabrica for $TARGET_TRIPLE (manifest: $LOGS/userspace-build-manifest.list)"
 }
 
 # Disk set run-vm.sh expects. Sizes match the existing dev VM's volumes. These
@@ -753,16 +798,28 @@ ph_stage() {
         [ -n "$tko" ] && [ -f "$tko" ] && cp "$tko" "$DIST/kmod/tessera_fs.ko" || true
     fi
     cp "$REPO/atrium-ksig/kmod/atrium_ksig.ko" "$DIST/kmod/" 2>/dev/null || true
-    for spec in portcullis:portcullisd portcullis:portcullis portcullis:opifex \
-                frescod:frescod forum-wm:forum-wm forum-bar:forum-bar forum-dock:forum-dock \
-                atrium-tessera/rs:mkfs-tessera \
-                atrium-tessera/rs:tessera-fsck atrium-tessera/rs:tessera-stat \
-                atrium-tessera/rs:tessera-repack atrium-tessera/rs:tessera-reindex \
-                atrium-liveupd:atrium-liveupd atrium-klp:klpctl; do
-        d=${spec%%:*}; b=${spec##*:}
-        bp="$REPO/$d/target/$TARGET_TRIPLE/release/$b"
-        [ -x "$bp" ] && cp "$bp" "$DIST/bin/$b"
-    done
+    fabrica_bins="$FABRICA_BUILD/fabrica-bins"
+    fabrica_manifest="$FABRICA_BUILD/fabrica-out/build-manifest.list"
+    if [ -d "$fabrica_bins" ]; then
+        for bin_name in $BOOTSTRAP_USERSPACE_BINS; do
+            bp="$fabrica_bins/$bin_name"
+            [ -x "$bp" ] && cp "$bp" "$DIST/bin/$bin_name"
+        done
+        [ -s "$fabrica_manifest" ] && cp "$fabrica_manifest" "$DIST/build-manifest.list"
+    else
+        for spec in portcullis:portcullisd portcullis:portcullis portcullis:opifex \
+                    portcullis:fabrica portcullis:atrium-jaild \
+                    portcullis:atrium-volumes portcullis:atrium-volumes-cli \
+                    frescod:frescod forum-wm:forum-wm forum-bar:forum-bar forum-dock:forum-dock \
+                    atrium-tessera/rs:mkfs-tessera \
+                    atrium-tessera/rs:tessera-fsck atrium-tessera/rs:tessera-stat \
+                    atrium-tessera/rs:tessera-repack atrium-tessera/rs:tessera-reindex \
+                    atrium-liveupd:atrium-liveupd atrium-klp:klpctl; do
+            d=${spec%%:*}; b=${spec##*:}
+            bp="$REPO/$d/target/$TARGET_TRIPLE/release/$b"
+            [ -x "$bp" ] && cp "$bp" "$DIST/bin/$b"
+        done
+    fi
 
     # ★ The SPIR-V bundles. frescod loads bundles/atrium-core/{compute,pipelines}
     # /*.spv at startup and will not start without them, so staging only the

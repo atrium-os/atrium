@@ -1106,8 +1106,7 @@ impl SandboxBackend for FreeBsdJailRunner {
         bundle_out: &Path,
     ) -> Result<BuildOutput, String> {
         let socket_path = validate_jaild_socket_path(&self.socket_path)?;
-        let (manifest_bytes, manifest, bin_destinations) =
-            build::parse_and_check_bundle_manifest(recipe, staged)?;
+        let (manifest_bytes, bin_destinations) = build::resolve_build_targets(recipe, staged)?;
 
         let build_id = generate_build_id()?;
         let build_dir = self.fabrica_base_dir.join(&build_id);
@@ -1230,13 +1229,36 @@ impl SandboxBackend for FreeBsdJailRunner {
                     &in_jail_cwd,
                     &extra_env,
                 )?;
-                let (out, err) = self.execute_one_jail_step(
+                let (mut out, mut err) = self.execute_one_jail_step(
                     &socket_path,
                     req,
                     overall_deadline,
                     timeout_secs,
                     &mut guard,
                 )?;
+                for extra in &recipe.build.extra_crates {
+                    let extra_cwd = format!("/build/src/{}", extra.subdir);
+                    let mut extra_argv = vec!["cargo".to_string()];
+                    extra_argv.extend(build::cargo_extra_build_args(recipe, extra, None, false)?);
+                    let (_plan, extra_req) = self.build_create_request(
+                        recipe,
+                        &build_id,
+                        staged.has_vendor,
+                        &exec_path,
+                        extra_argv,
+                        &extra_cwd,
+                        &extra_env,
+                    )?;
+                    let (out2, err2) = self.execute_one_jail_step(
+                        &socket_path,
+                        extra_req,
+                        overall_deadline,
+                        timeout_secs,
+                        &mut guard,
+                    )?;
+                    out.push_str(&out2);
+                    err.push_str(&err2);
+                }
                 let profile_rel = match &recipe.build.target {
                     Some(triple) => PathBuf::from("target").join(triple).join("release"),
                     None => PathBuf::from("target").join("release"),
@@ -1460,7 +1482,6 @@ impl SandboxBackend for FreeBsdJailRunner {
             other => return Err(format!("unsupported build.kind {:?}", other)),
         };
 
-        let _ = manifest; // already validated above
         let built_bins = if needs_c_strip {
             let strip_env = vec![
                 ("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into()),
@@ -1474,7 +1495,7 @@ impl SandboxBackend for FreeBsdJailRunner {
                 &host_work,
                 &search_rel_dirs,
                 &bin_destinations,
-                &manifest_bytes,
+                manifest_bytes.as_deref(),
                 bundle_out,
                 work_root,
                 &strip_env,
@@ -1487,7 +1508,7 @@ impl SandboxBackend for FreeBsdJailRunner {
                 &host_work,
                 &search_rel_dirs,
                 &bin_destinations,
-                &manifest_bytes,
+                manifest_bytes.as_deref(),
                 bundle_out,
             )?
         };

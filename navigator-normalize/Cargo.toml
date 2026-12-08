@@ -2,6 +2,7 @@
 name = "navigator-normalize"
 version = "0.1.0"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 description = "The normalizer (Atrium Document Profile v1 §6): accepts real-world HTML and emits a profile-conformant document, or fails. Tolerance lives here so the renderer stays strict."
 
 [dependencies]
