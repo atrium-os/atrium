@@ -170,12 +170,12 @@ impl ForumConfig {
         }
         let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
             .map_err(|_| ConfigLoadError::SymlinkOrNonRegular)?;
-        // SAFETY: `c_path` is a valid NUL-terminated path; `O_NOFOLLOW | O_CLOEXEC`
-        // prevents symlink traversal and descriptor leaks across exec.
+        // SAFETY: `c_path` is a valid NUL-terminated path; `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`
+        // prevents symlink traversal, non-blocking FIFO stalls, and descriptor leaks across exec.
         let fd = unsafe {
             libc::open(
                 c_path.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
             )
         };
         if fd < 0 {
@@ -537,6 +537,41 @@ mod tests {
         std::os::unix::fs::symlink(&target, &cfg_path).unwrap();
         assert!(watcher.force_reload().is_none());
         assert!(!watcher.current().game_mode_hud);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_reload_rejects_fifo_without_blocking_preserving_last_good() {
+        let dir = std::env::temp_dir().join(format!("forum-wm-cfg-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("forum.toml");
+        std::fs::write(
+            &cfg_path,
+            "game_mode_auto_detect = true\ngame_mode_hud = false\n[game_mode_apps]\n\"org.atrium.keep\" = \"always\"\n",
+        )
+        .unwrap();
+
+        let mut watcher = ForumConfigWatcher::load_at(&cfg_path);
+        assert!(watcher.current().game_mode_auto_detect);
+        assert!(!watcher.current().game_mode_hud);
+
+        std::fs::remove_file(&cfg_path).unwrap();
+        let c_fifo = std::ffi::CString::new(cfg_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path inside this test's temp directory.
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+        let t0 = std::time::Instant::now();
+        assert!(watcher.force_reload().is_none());
+        assert!(watcher.reload_if_changed().is_none());
+        assert!(t0.elapsed() < std::time::Duration::from_millis(200));
+        assert!(watcher.current().game_mode_auto_detect);
+        assert_eq!(
+            watcher.current().game_mode_apps.get("org.atrium.keep"),
+            Some(&forum_wm::game_mode::AppGameModePolicy::Always)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

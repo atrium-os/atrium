@@ -425,11 +425,12 @@ fn read_bounded_regular_telemetry(path: &std::path::Path) -> Option<String> {
         return None;
     }
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    // SAFETY: `c_path` is valid NUL-terminated UTF-8/bytes; `O_NOFOLLOW | O_CLOEXEC` rejects symlinks.
+    // SAFETY: `c_path` is valid NUL-terminated UTF-8/bytes; `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`
+    // rejects symlinks and never blocks on a FIFO or device node.
     let fd = unsafe {
         libc::open(
             c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
     };
     if fd < 0 {
@@ -1263,6 +1264,33 @@ mod tests {
             build_perf_hud(true, st_off, &stutter_json),
             PerfHudState::hidden()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn telemetry_fifo_fails_closed_without_blocking() {
+        let dir = std::env::temp_dir().join(format!("forum-wm-fifo-hud-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("stutter.json");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path inside this test's temp directory.
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+        let t0 = Instant::now();
+        assert!(read_bounded_regular_telemetry(&fifo).is_none());
+        let active_status = GameModeStatus {
+            active: true,
+            manual: false,
+            surface_id: 11,
+            output_id: 1,
+        };
+        let hud = build_perf_hud(true, active_status, &fifo);
+        assert!(t0.elapsed() < Duration::from_millis(200));
+        assert!(hud.visible);
+        assert_eq!(hud.text, PERF_HUD_FALLBACK_TEXT);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

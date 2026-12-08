@@ -508,14 +508,22 @@ fn current_user() -> String {
 }
 
 fn read_bounded_regular(path: &Path, limit: usize) -> Result<String, String> {
-    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
     if !meta.file_type().is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
-    if meta.len() as usize > limit {
+    if meta.len() > limit as u64 {
         return Err(format!("{} exceeds {limit} bytes", path.display()));
     }
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(limit) + 1);
+    file.take((limit as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
     if bytes.len() > limit {
         return Err(format!("{} exceeds {limit} bytes", path.display()));
     }
@@ -1435,6 +1443,41 @@ mod tests {
         assert!(escaped.active);
         assert_eq!(escaped.owner.as_deref(), Some("ada:1"));
         assert_eq!(escaped.game_jail, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn symlink_and_fifo_configs_are_rejected_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::time::Instant;
+
+        let dir = std::env::temp_dir().join(format!("curia-gm-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("real.toml");
+        fs::write(&target, "auto_detect = false\n").unwrap();
+        let sym_state = dir.join("game-mode-sym.toml");
+        std::os::unix::fs::symlink(&target, &sym_state).unwrap();
+        assert!(load_state_from(&sym_state).is_err());
+
+        let fifo_state = dir.join("game-mode-fifo.toml");
+        let c_fifo_state = std::ffi::CString::new(fifo_state.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo_state` is a valid NUL-terminated path inside this test's temp directory.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo_state.as_ptr(), 0o600) }, 0);
+
+        let fifo_forum = dir.join("forum-fifo.toml");
+        let c_fifo_forum = std::ffi::CString::new(fifo_forum.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo_forum` is a valid NUL-terminated path inside this test's temp directory.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo_forum.as_ptr(), 0o600) }, 0);
+
+        let page = GameModePage::new();
+        let t0 = Instant::now();
+        assert!(load_state_from(&fifo_state).is_err());
+        assert!(sync_forum_config_at(&page, &fifo_forum).is_err());
+        assert!(sync_forum_config_at(&page, &sym_state).is_err());
+        assert!(t0.elapsed() < Duration::from_millis(200));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
