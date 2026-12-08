@@ -16,13 +16,15 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # Expected checks:
-#   1  minimum VM script count guard (>= 10 scripts)
-#   N  sh -n per discovered scripts/game-mode-*-vm-check.sh (>= 10)
+#   1  minimum VM script count guard (>= 11 scripts)
+#   N  sh -n per discovered scripts/game-mode-*-vm-check.sh (>= 11)
+#   2  sh -n for scripts/moderamen-service.sh and scripts/lyra-service.sh
 #   20 host cargo test --offline runs (including jaild-policy, portcullisd --lib, tessera-tools)
 #   2  standalone rustc --edition 2021 --test runs (frescod game_mode + frame_stats)
 #   1  licence-audit.py --offline across all 20 Game Mode crate lockfiles
 #   1  static AGENTS.md SAFETY: / wire unwrap audit across Game Mode Rust files
 #   1  static manifest & exclusive moderamen-wm mount audit across all 7 Game Mode manifests
+#   1  static commissioning-consistency audit (moderamen-service.sh, lyra-service.sh, RUNBOOK.md)
 VM_SCRIPTS=""
 VM_COUNT=0
 for s in "$ROOT"/scripts/game-mode-*-vm-check.sh; do
@@ -31,13 +33,13 @@ for s in "$ROOT"/scripts/game-mode-*-vm-check.sh; do
     VM_COUNT=$((VM_COUNT + 1))
 done
 
-MIN_VM_SCRIPTS=10
+MIN_VM_SCRIPTS=11
 EXPECTED_VM_CHECKS="$VM_COUNT"
 if [ "$EXPECTED_VM_CHECKS" -lt "$MIN_VM_SCRIPTS" ]; then
     EXPECTED_VM_CHECKS="$MIN_VM_SCRIPTS"
 fi
 
-gate_begin game-mode-host-suite $((1 + EXPECTED_VM_CHECKS + 20 + 2 + 1 + 1 + 1))
+gate_begin game-mode-host-suite $((1 + EXPECTED_VM_CHECKS + 2 + 20 + 2 + 1 + 1 + 1 + 1))
 
 printf '==> Checking VM gate script syntax (%d discovered, min %d)\n' "$VM_COUNT" "$MIN_VM_SCRIPTS"
 if [ "$VM_COUNT" -ge "$MIN_VM_SCRIPTS" ]; then
@@ -47,6 +49,16 @@ else
 fi
 
 for s in $VM_SCRIPTS; do
+    base="$(basename "$s")"
+    if sh -n "$s"; then
+        ok "sh -n $base"
+    else
+        bad "sh -n $base"
+    fi
+done
+
+printf '==> Checking commissioning helper script syntax\n'
+for s in "$ROOT/scripts/moderamen-service.sh" "$ROOT/scripts/lyra-service.sh"; do
     base="$(basename "$s")"
     if sh -n "$s"; then
         ok "sh -n $base"
@@ -404,6 +416,78 @@ then
 else
     bad "manifest & moderamen-wm exclusivity audit"
     cat "$MANIFEST_LOG" >&2
+fi
+
+printf '==> Running static commissioning-consistency audit\n'
+COMM_LOG="$TMP_WORK/commissioning-audit.log"
+if python3 - "$ROOT" >"$COMM_LOG" 2>&1 <<'PY'
+import pathlib
+import re
+import sys
+import tomllib
+
+root = pathlib.Path(sys.argv[1])
+errors = []
+
+def read_req(rel):
+    p = root / rel
+    if not p.is_file():
+        errors.append(f"missing file: {rel}")
+        return ""
+    return p.read_text(encoding="utf-8")
+
+manifest_text = read_req("moderamen/etc/services.d/60-atrium-moderamend.toml")
+mod_svc = read_req("scripts/moderamen-service.sh")
+lyra_svc = read_req("scripts/lyra-service.sh")
+runbook = read_req("RUNBOOK.md")
+
+if manifest_text and mod_svc:
+    m_mod = tomllib.loads(manifest_text)
+    dests = [m.get("dest", "") for m in m_mod.get("mounts", []) if m.get("dest")]
+    for dest in dests:
+        if (
+            f'"$R/{dest}"' not in mod_svc
+            and not re.search(rf"(?<![A-Za-z0-9_/-]){re.escape(dest)}(?![A-Za-z0-9_/-])", mod_svc)
+        ):
+            errors.append(f"scripts/moderamen-service.sh missing mountpoint dest from 60-atrium-moderamend.toml: {dest}")
+    if "var/run/atrium/app-registry" not in mod_svc:
+        errors.append("scripts/moderamen-service.sh missing var/run/atrium/app-registry mountpoint setup")
+    if "_moderamen" not in mod_svc:
+        errors.append("scripts/moderamen-service.sh missing _moderamen account")
+    if not re.search(r"id\s+-u\s+_moderamen.*65059", mod_svc):
+        errors.append("scripts/moderamen-service.sh missing fail-closed `id -u _moderamen` == 65059 check")
+    if not re.search(r"id\s+-g\s+_moderamen.*65059", mod_svc):
+        errors.append("scripts/moderamen-service.sh missing fail-closed `id -g _moderamen` == 65059 check")
+    mount_count = len(dests)
+else:
+    mount_count = 0
+
+if lyra_svc:
+    if not re.search(r"for d in .*\baudio-gamemode\b", lyra_svc):
+        errors.append("scripts/lyra-service.sh missing audio-gamemode in socket dir loop")
+    if "atrium/sockets/audio-gamemode" not in lyra_svc:
+        errors.append("scripts/lyra-service.sh missing choragusd jail mountpoint atrium/sockets/audio-gamemode")
+
+for ref in [
+    "scripts/moderamen-service.sh",
+    "scripts/lyra-service.sh",
+    "scripts/game-mode-commission-vm-check.sh",
+]:
+    if ref not in runbook:
+        errors.append(f"RUNBOOK.md missing reference to {ref}")
+
+print(f"checked_mounts={mount_count} errors={len(errors)}")
+for e in errors:
+    print(f"COMM_ERROR: {e}")
+if errors:
+    sys.exit(1)
+PY
+then
+    COMM_LINE="$(head -n 1 "$COMM_LOG")"
+    ok "commissioning-consistency audit ($COMM_LINE)"
+else
+    bad "commissioning-consistency audit"
+    cat "$COMM_LOG" >&2
 fi
 
 gate_end

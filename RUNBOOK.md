@@ -6079,3 +6079,50 @@ Several threads push to `main` from the cloud and from the Mac.
 - `git fetch` + rebase before every push.
 - Run `git grep '^<<<<<<< '` before pushing: an autostash once committed conflict markers (`7c1ec1b`, fixed in `7767693`).
 - Pull in `~/src/bsd` afterwards. Never delete through a symlink there (`rm`/`unlink` the link itself only).
+
+---
+
+## 14. Game Mode (`Moderamen`) commissioning & verification
+
+Atrium Game Mode (`docs/spec/game-mode.md`) runs `atrium-moderamend` inside a jailed, non-root service (`_moderamen`, `uid/gid 65059`, `ip4 = disable`, devfs ruleset `34`) coordinating `portcullisd`/`atrium-jaild`, `choragusd`, `frescod`, `memoryd`, `memfed`, `praecod`, `forum-wm`, `forum-bar`, `forum-shelf`, `opifex`, `atrium-mail`, `atrium-liveupd`, and `tessera-{repack,defrag,fsck}`.
+
+### 14.1 Host commissioning (inside the FreeBSD guest as `root`)
+
+1. Install `etc/atrium.devfs.rules` into `/etc/devfs.rules` and ensure ruleset `34` (`[atrium_moderamen=34]`) is active in-kernel (`devfs rule -s 34 show`; `scripts/bootstrap-atrium.sh` loads this by default).
+2. Commission Lyra + Choragus with the `audio-gamemode` front-door socket directory (`/atrium/sockets/audio-gamemode` and `/var/lib/atrium/jails/choragusd/atrium/sockets/audio-gamemode`):
+   ```sh
+   sh scripts/lyra-service.sh /path/to/atrium-lyrad /path/to/atrium-choragusd
+   ```
+3. Commission `atrium-moderamend` (and optional `atrium-stutter`):
+   ```sh
+   sh scripts/moderamen-service.sh /path/to/atrium-moderamend /path/to/atrium-stutter
+   ```
+   `moderamen-service.sh` creates `_moderamen` (`65059:65059`, fail-closed `id -u`/`id -g` verification), creates `_moderamen`-owned `/var/run/atrium/moderamen-wm` and `/var/run/atrium/moderamen-status` (`0755`), ensures partner socket/stats directories exist without clobbering existing tighter modes, installs `/usr/local/bin/atrium-moderamend` (and `/usr/local/bin/atrium-stutter`), installs `/etc/atrium/services.d/60-atrium-moderamend.toml`, prepares `/var/lib/atrium/jails/moderamend` mountpoints, and checks in-kernel `devfs rule -s 34 show`.
+
+### 14.2 Unified host verification suite
+
+Run on the macOS/Linux host (no VM required):
+
+```sh
+sh scripts/game-mode-host-suite.sh
+```
+
+`game-mode-host-suite.sh` uses `scripts/lib/gate.sh` and runs `sh -n` across the Game Mode VM gates, offline host `cargo test` across all Game Mode crates/modules, `python3 scripts/licence-audit.py --offline`, static `AGENTS.md` checks (`SAFETY:` comments and absence of wire `unwrap`/`expect`), and static `etc/jaild.policy.toml` / manifest validation (including `moderamen-wm` exclusivity to `60-atrium-moderamend.toml` and `org.atrium.forum-wm.toml`).
+
+### 14.3 Live Vaahana VM gates
+
+Each gate holds `/private/tmp/vaahana-mac-heavy.lock`, clones a sparse `.raw` disk with `cp -c`, runs cross-built FreeBSD binaries inside a disposable Vaahana VM, shuts down cleanly (`PSCI SYSTEM_OFF`), and removes its temporary disk via `scripts/disposable-vm-cleanup.py`:
+
+| Script | Arch | Scope |
+|---|---|---|
+| `scripts/game-mode-p1-vm-check.sh` | `arm64` | Phase 1 daemon, protocol, lease TTL/EOF/revoke & adversarial probes (`atrium-jaild --dry-run`) |
+| `scripts/game-mode-e2e-vm-check.sh` | `arm64` | Wave 4 full end-to-end multi-daemon Game Mode gate (`atrium-jaild --dry-run`) |
+| `scripts/game-mode-p2-kernel-vm-check.sh` | `arm64` | Phase 2 `ATRIUM` kernel (`sched_laminar.c`, `kern_pressure.c`, `kern.sched.name="Laminar"`) + daemon gate |
+| `scripts/game-mode-rctl-dummynet-vm-check.sh` | `arm64` | Real FreeBSD 16 `rctl(8)`, `pfctl(8)`, and `dummynet(4)`/`dnctl(8)` enforcement (no `--dry-run`) |
+| `scripts/game-mode-p2-ab-vm-check.sh` | `arm64` | 4-vCPU Laminar A/B contention sanity (`>= 3` paired OFF/ON runs), asymmetric `cpu0=50`, 1/2-vCPU boot |
+| `scripts/game-mode-shell-vm-check.sh` | `arm64` | `curia::game_mode`, `forum-wm` `ForumConfigWatcher`, `forum-bar`/`forum-shelf`, `atrium-stutter` |
+| `scripts/game-mode-deferral-vm-check.sh` | `arm64` | Cooperative deferral (`opifex`, `atrium-mail`, `atrium-liveupd`, `tessera-{repack,defrag,fsck}`), 24h cap & fail-open |
+| `scripts/game-mode-p2-amd64-vm-check.sh` | `amd64` | Phase 2 x86-64 (`vaahana x86-sys`) `ATRIUM-NODEBUG` + `Laminar` kernel & daemon gate |
+| `scripts/game-mode-gpu-kmod-amd64-vm-check.sh` | `amd64` | `atrium_gpu_amd_{pci,,_display}.ko` kldload/unload + `game_mode_contention` & `atrium-stutter` |
+| `scripts/game-mode-av-shm-vm-check.sh` | `arm64` | `choragusd --gamemode --moderamen-uid 65059`, `frescod` `KEEP_SCREEN_ON`/F6 telemetry & sealed SHM |
+| `scripts/game-mode-commission-vm-check.sh` | `arm64` | Fresh-host commissioning (`devfs` 34, idempotent `moderamen-service.sh`, `check-policy`, `portcullisd --dry-run`, `uid=65059` `moderamend`) |
