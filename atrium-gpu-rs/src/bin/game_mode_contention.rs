@@ -547,6 +547,7 @@ impl KqGuard {
     }
 
     fn wait_one(&self, timeout_secs: libc::time_t) -> io::Result<RawFd> {
+        // SAFETY: `libc::kevent` is a plain C struct where zero-initialization is valid; kernel overwrites it.
         let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
         let ts = libc::timespec {
             tv_sec: timeout_secs,

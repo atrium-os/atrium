@@ -40,7 +40,10 @@ fn has(flag: &str) -> bool {
 fn physmem_mib() -> u64 {
     let mut v: u64 = 0;
     let mut len = std::mem::size_of::<u64>();
-    let name = std::ffi::CString::new("hw.physmem").unwrap();
+    let Ok(name) = std::ffi::CString::new("hw.physmem") else {
+        return 0;
+    };
+    // SAFETY: `name` is NUL-terminated; `v` and `len` are valid stack targets for `sysctlbyname`.
     unsafe {
         libc::sysctlbyname(name.as_ptr(), &mut v as *mut _ as *mut std::os::raw::c_void, &mut len, std::ptr::null_mut(), 0);
     }
@@ -73,8 +76,12 @@ fn jail_jid(name: &str) -> Option<i32> {
 /// weight thrasher still loses the competition and stays contained).
 fn jail_full_ns() -> std::collections::HashMap<i32, u64> {
     let mut m = std::collections::HashMap::new();
-    let name = std::ffi::CString::new("kern.pressure.memory.jails").unwrap();
+    let Ok(name) = std::ffi::CString::new("kern.pressure.memory.jails") else {
+        return m;
+    };
     let mut len: libc::size_t = 0;
+    // SAFETY: `name` is NUL-terminated; the first call queries `len` into a stack `size_t`
+    // and the second call writes at most `len` bytes into the matching heap `buf`.
     unsafe {
         if libc::sysctlbyname(name.as_ptr(), std::ptr::null_mut(), &mut len, std::ptr::null_mut(), 0) != 0 || len == 0 {
             return m;
@@ -247,6 +254,7 @@ impl Pressure {
 }
 impl Drop for Pressure {
     fn drop(&mut self) {
+        // SAFETY: `self.fd` is a live `/dev/pressure` descriptor owned exclusively by `self`.
         unsafe { libc::close(self.fd); }
     }
 }
@@ -1152,6 +1160,7 @@ fn expected_moderamen_uid() -> u32 {
         }
     }
     if let Ok(cname) = std::ffi::CString::new("_moderamen") {
+        // SAFETY: `libc::passwd` is a plain C struct initialized before `getpwnam_r` populates it.
         let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
         let mut buf = [0u8; 4096];
         let mut res = std::ptr::null_mut();
@@ -1166,6 +1175,7 @@ fn expected_moderamen_uid() -> u32 {
             )
         };
         if rc == 0 && !res.is_null() {
+            // SAFETY: `getpwnam_r` succeeded with non-null `res` pointing into `&mut pwd`.
             return unsafe { (*res).pw_uid };
         }
     }
@@ -1207,6 +1217,7 @@ fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
 }
 
 fn is_authorized_peer_uid(uid: u32) -> bool {
+    // SAFETY: `geteuid()` has no pointer arguments or aliasing preconditions.
     let self_uid = unsafe { libc::geteuid() };
     uid == 0 || uid == self_uid || uid == expected_moderamen_uid()
 }

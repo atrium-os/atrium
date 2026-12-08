@@ -1133,7 +1133,7 @@ struct AtriumGpuVramEvict {
 }
 
 extern "C" {
-    fn open(path: *const i8, oflag: i32, ...) -> i32;
+    fn open(path: *const std::ffi::c_char, oflag: i32, ...) -> i32;
     fn close(fd: i32) -> i32;
     fn ioctl(fd: i32, request: u64, ...) -> i32;
 }
@@ -1942,11 +1942,10 @@ fn serve_client_inner(
     }
 }
 
-/// Bind and serve `/var/run/atrium/fresco-gamemode/fresco-gamemode.sock` (or `$FRESCOD_GAMEMODE_SOCK`).
-pub fn serve(path: &Path, wake: Option<Box<dyn Fn() + Send + Sync>>) -> io::Result<()> {
-    if let Some(cb) = wake {
-        let _ = WAKE_CB.set(cb);
-    }
+fn spawn_authenticated_server<F>(path: &Path, handler: F) -> io::Result<()>
+where
+    F: Fn(UnixStream, u64) + Send + Sync + 'static,
+{
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             let _ = std::fs::create_dir_all(parent);
@@ -1959,6 +1958,7 @@ pub fn serve(path: &Path, wake: Option<Box<dyn Fn() + Send + Sync>>) -> io::Resu
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666));
     }
     eprintln!("frescod: game-mode socket on {}", path.display());
+    let handler = Arc::new(handler);
     std::thread::Builder::new()
         .name("frescod-gamemode".into())
         .spawn(move || {
@@ -1976,16 +1976,38 @@ pub fn serve(path: &Path, wake: Option<Box<dyn Fn() + Send + Sync>>) -> io::Resu
                     continue;
                 }
                 let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
+                let h = Arc::clone(&handler);
                 std::thread::Builder::new()
                     .name(format!("frescod-gm-{conn_id}"))
                     .spawn(move || {
-                        serve_connection_global(stream, conn_id);
+                        h(stream, conn_id);
                         ACTIVE_CONNS.fetch_sub(1, Ordering::SeqCst);
                     })
                     .ok();
             }
         })?;
     Ok(())
+}
+
+/// Bind and serve `/var/run/atrium/fresco-gamemode/fresco-gamemode.sock` (or `$FRESCOD_GAMEMODE_SOCK`).
+pub fn serve(path: &Path, wake: Option<Box<dyn Fn() + Send + Sync>>) -> io::Result<()> {
+    if let Some(cb) = wake {
+        let _ = WAKE_CB.set(cb);
+    }
+    spawn_authenticated_server(path, serve_connection_global)
+}
+
+/// Serve peer-authenticated `fresco-gamemode.sock` over caller-owned state (shared
+/// with `serve` so integration probes test the identical auth & 250 ms TTL loop).
+pub fn serve_with_state(
+    path: &Path,
+    keep: Arc<Mutex<KeepScreenOnState>>,
+    activity: Arc<Mutex<RenderActivityTracker>>,
+    gpu: Arc<Mutex<GpuPriorityState>>,
+) -> io::Result<()> {
+    spawn_authenticated_server(path, move |stream, conn_id| {
+        serve_client_inner(stream, conn_id, &keep, &activity, Some(&gpu), None);
+    })
 }
 
 fn serve_connection_global(stream: UnixStream, conn_id: u64) {
