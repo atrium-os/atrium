@@ -198,3 +198,67 @@ fn fde_k_arca_bind_import_rotate_and_policy_denials() {
     assert_eq!(hwm.gen_root_b, 1);
     assert_eq!(final_hdr.vols.len(), 2);
 }
+
+#[test]
+fn vestibulum_oobe_may_status_and_import_fde_mk_but_cannot_mutate_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let mk = Zeroizing::new([0x6Du8; 32]);
+    let key_id = [0xB2u8; 16];
+
+    let mem = Arc::new(Mutex::new(MemKeyring {
+        fde: Some(MemFdeState {
+            fde_key_id: key_id,
+            fde_mk: mk.clone(),
+            enc_suite: FDE_SUITE_XCHACHA20_POLY,
+            nvols: 1,
+            flags: 1,
+            exported: false,
+            mode: "passphrase".to_string(),
+        }),
+        ..Default::default()
+    }));
+
+    let mut st = State::new(dir.path().to_path_buf()).unwrap();
+    st.keyring = Some(Box::new(mem.clone()));
+    st.open_machine().unwrap();
+
+    // Label::Vestibulum (_ostiarius running atrium-oobe --first-boot-cli) can query status
+    // and import FDE_MK once, but MUST NOT mutate passphrase/recovery/headers.
+    let vest = Label::Vestibulum;
+    assert_eq!(st.handle(&vest, fde_op::FDE_STATUS, &[]).status, status::OK);
+    assert_eq!(st.handle(&vest, fde_op::FDE_IMPORT, &[]).status, status::OK);
+    assert!(mem.lock().unwrap().fde.as_ref().unwrap().exported);
+    assert_eq!(st.handle(&vest, fde_op::FDE_IMPORT, &[]).status, status::EXISTS);
+
+    let (hdr_raw, _) = make_test_hdr(&mk, &key_id, b"initial-passphrase-1");
+    let mut wp = Writer::new();
+    wp.bytes(&hdr_raw);
+    wp.bytes(b"new-strong-passphrase-2");
+    wp.u32(FDE_ARGON2_MIN_MEM_KIB);
+    wp.u32(FDE_ARGON2_MIN_TIME);
+    assert_eq!(st.handle(&vest, fde_op::FDE_CHANGE_PASSPHRASE, &wp.buf).status, status::DENIED);
+
+    let mut wr = Writer::new();
+    wr.bytes(&hdr_raw);
+    wr.u32(FDE_ARGON2_MIN_MEM_KIB);
+    wr.u32(FDE_ARGON2_MIN_TIME);
+    assert_eq!(st.handle(&vest, fde_op::FDE_ROTATE_RECOVERY, &wr.buf).status, status::DENIED);
+
+    let mut wpin = Writer::new();
+    wpin.bytes(&hdr_raw);
+    wpin.bytes(b"123456");
+    wpin.bytes(&[1u8; 32]);
+    wpin.bytes(&[2u8; 32]);
+    wpin.u8(0);
+    assert_eq!(st.handle(&vest, fde_op::FDE_SET_PIN, &wpin.buf).status, status::DENIED);
+
+    let mut wu = Writer::new();
+    wu.bytes(&hdr_raw);
+    wu.u64(1);
+    wu.u64(0);
+    wu.u64(0);
+    wu.u64(0);
+    wu.u64(0);
+    wu.u8(0);
+    assert_eq!(st.handle(&vest, fde_op::FDE_UPDATE_HDR_MAC, &wu.buf).status, status::DENIED);
+}

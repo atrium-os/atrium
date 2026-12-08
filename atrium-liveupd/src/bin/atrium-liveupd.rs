@@ -11,6 +11,11 @@ use atrium_liveupd::ab_boot::{
     DEFAULT_TPM_DEV_PATH, MAX_BUNDLE_TOTAL_BYTES, MAX_ROOTFS_IMAGE_BYTES,
 };
 use atrium_liveupd::collect_live_update_status;
+use atrium_liveupd::fde::{
+    format_inactive_sealed_slot, format_slot_device_only, update_fde_slot_hdr,
+    RealFdeUpdateBackend, TESSERA_FDE_ROLE_DATA, TESSERA_FDE_ROLE_ROOT,
+    TESSERA_FDE_ROLE_ROOT_A, TESSERA_FDE_ROLE_ROOT_B,
+};
 use atrium_liveupd::game_mode::{
     check_and_record_deferral, now_unix_secs, status_socket_path, DeferralDecision, UpdateKind,
 };
@@ -47,6 +52,8 @@ fn print_usage() {
          atrium-liveupd apply-klp <patch.klp.ko> <patch.sig> [--boot-key <pem>] [--timeout-ms N]\n  \
          atrium-liveupd revert-klp <name> [--timeout-ms N]\n  \
          atrium-liveupd stage-ab --bundle-dir <dir> --manifest <boot.manifest> --sig <boot.manifest.sig> [--boot-key <pem>] [--root-toml <toml>] [--rootfs-image <path> | --rootfs-chunks-dir <dir> | (--rootfs-cas-index <path> --rootfs-cas-store <dir> [--rootfs-seed <path>])] [--slot-a-root <dev> --slot-b-root <dev>] [--fsck-bin <path>] [--reason <str>] [--tpm-tier T|M|N] [--json]\n  \
+         atrium-liveupd format-fde-slot [--boot-dir <dir>] --role <root|root-a|root-b|data> --dev <path> --label <gpt_label> --uuid-hex <32hex> --key-id-hex <32hex> [--total-sectors N] [--journal-sectors 256] [--hash-alg blake3|sha256] [--format-only]\n  \
+         atrium-liveupd update-fde-slot-hdr [--boot-dir <dir>] --role <root|root-a|root-b|data> --label <gpt_label> --uuid-hex <32hex> --key-id-hex <32hex>\n  \
          atrium-liveupd cas-pack <input> --index-out <path> --store-dir <dir> [--encoding raw|deflate]\n  \
          atrium-liveupd commit-ab [--boot-dir <dir>] [--bootfile <path>] [--health-cmd <path>] [--opifex-bin <path>] [--skip-refresh-base]\n  \
          atrium-liveupd rollback-ab [--boot-dir <dir>] [--bootfile <path>]\n  \
@@ -74,6 +81,8 @@ fn main() -> ExitCode {
         "apply-klp" => cmd_apply_klp(&args[1..]),
         "revert-klp" => cmd_revert_klp(&args[1..]),
         "stage-ab" => cmd_stage_ab(&args[1..]),
+        "format-fde-slot" => cmd_format_fde_slot(&args[1..]),
+        "update-fde-slot-hdr" => cmd_update_fde_slot_hdr(&args[1..]),
         "cas-pack" => cmd_cas_pack(&args[1..]),
         "commit-ab" => cmd_commit_ab(&args[1..]),
         "rollback-ab" => cmd_rollback_ab(&args[1..]),
@@ -1144,5 +1153,171 @@ fn cmd_ab_status(args: &[String]) -> Result<(), String> {
         println!("slot_a_present: {}", report.slot_a_present);
         println!("slot_b_present: {}", report.slot_b_present);
     }
+    Ok(())
+}
+
+fn decode_hex_16(s: &str) -> Result<[u8; 16], String> {
+    let bytes = hex::decode(s).map_err(|e| format!("invalid hex '{s}': {e}"))?;
+    if bytes.len() != 16 {
+        return Err(format!("expected 32 hex chars (16 bytes), got {}", bytes.len() * 2));
+    }
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+fn parse_fde_role(s: &str) -> Result<u8, String> {
+    match s {
+        "root" => Ok(TESSERA_FDE_ROLE_ROOT),
+        "root-a" => Ok(TESSERA_FDE_ROLE_ROOT_A),
+        "root-b" => Ok(TESSERA_FDE_ROLE_ROOT_B),
+        "data" => Ok(TESSERA_FDE_ROLE_DATA),
+        other => Err(format!("unknown FDE role '{other}'")),
+    }
+}
+
+fn cmd_format_fde_slot(args: &[String]) -> Result<(), String> {
+    let mut boot_dir = PathBuf::from(DEFAULT_BOOT_DIR);
+    let mut role: Option<u8> = None;
+    let mut dev: Option<PathBuf> = None;
+    let mut label: Option<String> = None;
+    let mut uuid: Option<[u8; 16]> = None;
+    let mut key_id: Option<[u8; 16]> = None;
+    let mut total_sectors: u64 = 0;
+    let mut journal_sectors: u64 = 256;
+    let mut hash_alg: u32 = 1; // blake3 default
+    let mut format_only = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--boot-dir" if i + 1 < args.len() => {
+                boot_dir = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--role" if i + 1 < args.len() => {
+                role = Some(parse_fde_role(&args[i + 1])?);
+                i += 1;
+            }
+            "--dev" if i + 1 < args.len() => {
+                dev = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--label" if i + 1 < args.len() => {
+                label = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--uuid-hex" if i + 1 < args.len() => {
+                uuid = Some(decode_hex_16(&args[i + 1])?);
+                i += 1;
+            }
+            "--key-id-hex" if i + 1 < args.len() => {
+                key_id = Some(decode_hex_16(&args[i + 1])?);
+                i += 1;
+            }
+            "--total-sectors" if i + 1 < args.len() => {
+                total_sectors = args[i + 1]
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --total-sectors: {e}"))?;
+                i += 1;
+            }
+            "--journal-sectors" if i + 1 < args.len() => {
+                journal_sectors = args[i + 1]
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --journal-sectors: {e}"))?;
+                i += 1;
+            }
+            "--hash-alg" if i + 1 < args.len() => {
+                hash_alg = match args[i + 1].as_str() {
+                    "sha256" => 0,
+                    "blake3" => 1,
+                    other => return Err(format!("unknown --hash-alg '{other}'")),
+                };
+                i += 1;
+            }
+            "--format-only" => format_only = true,
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let role = role.ok_or("--role is required")?;
+    let dev = dev.ok_or("--dev is required")?;
+    let uuid = uuid.ok_or("--uuid-hex is required")?;
+    let key_id = key_id.ok_or("--key-id-hex is required")?;
+
+    if format_only {
+        format_slot_device_only(role, &dev, uuid, key_id, total_sectors, journal_sectors, 0, hash_alg)
+            .map_err(|e| format!("format-fde-slot failed: {e}"))?;
+        println!("formatted FDE slot device role={role}");
+        return Ok(());
+    }
+
+    let label = label.ok_or("--label is required")?;
+    let _boot_guard = atrium_fde::BootRwGuard::acquire_default(&boot_dir)
+        .map_err(|e| format!("acquire /boot rw guard failed: {e}"))?;
+    let nv = format_inactive_sealed_slot(
+        &boot_dir,
+        role,
+        &dev,
+        &label,
+        uuid,
+        key_id,
+        total_sectors,
+        journal_sectors,
+        0,
+        hash_alg,
+        &RealFdeUpdateBackend,
+    )
+    .map_err(|e| format!("format-fde-slot failed: {e}"))?;
+    println!("formatted FDE slot role={role} label={label} nv_counter={nv}");
+    Ok(())
+}
+
+fn cmd_update_fde_slot_hdr(args: &[String]) -> Result<(), String> {
+    let mut boot_dir = PathBuf::from(DEFAULT_BOOT_DIR);
+    let mut role: Option<u8> = None;
+    let mut label: Option<String> = None;
+    let mut uuid: Option<[u8; 16]> = None;
+    let mut key_id: Option<[u8; 16]> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--boot-dir" if i + 1 < args.len() => {
+                boot_dir = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--role" if i + 1 < args.len() => {
+                role = Some(parse_fde_role(&args[i + 1])?);
+                i += 1;
+            }
+            "--label" if i + 1 < args.len() => {
+                label = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--uuid-hex" if i + 1 < args.len() => {
+                uuid = Some(decode_hex_16(&args[i + 1])?);
+                i += 1;
+            }
+            "--key-id-hex" if i + 1 < args.len() => {
+                key_id = Some(decode_hex_16(&args[i + 1])?);
+                i += 1;
+            }
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let role = role.ok_or("--role is required")?;
+    let label = label.ok_or("--label is required")?;
+    let uuid = uuid.ok_or("--uuid-hex is required")?;
+    let key_id = key_id.ok_or("--key-id-hex is required")?;
+
+    let _boot_guard = atrium_fde::BootRwGuard::acquire_default(&boot_dir)
+        .map_err(|e| format!("acquire /boot rw guard failed: {e}"))?;
+    let nv = update_fde_slot_hdr(&boot_dir, role, &label, uuid, key_id, &RealFdeUpdateBackend)
+        .map_err(|e| format!("update-fde-slot-hdr failed: {e}"))?;
+    println!("updated FDE header slot role={role} label={label} nv_counter={nv}");
     Ok(())
 }

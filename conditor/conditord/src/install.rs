@@ -15,13 +15,14 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use atrium_tpm::crypto::fill_random;
+use atrium_tpm::boot::parse_root_toml_boot_keys;
+use atrium_tpm::crypto::{fill_random, verifying_key_to_point};
 #[cfg(target_os = "freebsd")]
-use atrium_tpm::fde::{FDE_HDR_HAS_NV_HWM, FDE_HDR_TPM_PINNED, FDE_POLICY_REF};
+use atrium_tpm::fde::{FDE_HDR_TPM_PINNED, FDE_POLICY_REF};
 use atrium_tpm::fde::{
     derive_fde_subkeys, derive_volume_key, encode_recovery_key, seal_passphrase_or_recovery_slot,
     FdeHeader, FdeHwm, FdeVolumeEntry, FDE_ARGON2_MEM_KIB, FDE_ARGON2_TIME,
-    FDE_HDR_ROOT_REQUIRED, FDE_HDR_VERSION, FDE_HWM_VERSION,
+    FDE_HDR_HAS_NV_HWM, FDE_HDR_ROOT_REQUIRED, FDE_HDR_VERSION, FDE_HWM_VERSION,
     FDE_NV_HWM_INDEX, FDE_ROLE_DATA, FDE_ROLE_ROOT, FDE_ROLE_ROOT_A,
     FDE_SLOT_PASSPHRASE, FDE_SLOT_RECOVERY, FDE_SUITE_XCHACHA20_POLY,
 };
@@ -648,10 +649,14 @@ impl SystemOps for MockSystemOps {
             dst.to_path_buf(),
             mode,
         ));
-        self.files
+        let bytes = self
+            .files
             .lock()
             .unwrap()
-            .insert(dst.to_path_buf(), b"EFI_LOADER_BINARY".to_vec());
+            .get(src)
+            .cloned()
+            .unwrap_or_else(|| b"EFI_LOADER_BINARY".to_vec());
+        self.files.lock().unwrap().insert(dst.to_path_buf(), bytes);
         self.modes.lock().unwrap().insert(dst.to_path_buf(), mode);
         Ok(())
     }
@@ -1226,8 +1231,25 @@ fn format_tessera_vol(
     }
 }
 
+/// Extract the release `"boot"` public key point from `boot/root.toml` when present.
+/// Fails closed if `root.toml` is malformed or lacks an authorized `"boot"` key.
+fn resolve_boot_signer_point(
+    ops: &dyn SystemOps,
+    boot_dir: &Path,
+) -> Result<Option<atrium_tpm::wire::TpmsEccPoint>, String> {
+    let Some(text) = ops.read_file_optional(&boot_dir.join("root.toml"))? else {
+        return Ok(None);
+    };
+    let keys = parse_root_toml_boot_keys(&text)
+        .map_err(|e| format!("invalid /boot/root.toml for TPM FDE PolicyAuthorize: {e}"))?;
+    let pt = verifying_key_to_point(&keys[0])
+        .map_err(|e| format!("invalid /boot/root.toml boot key coordinate: {e}"))?;
+    Ok(Some(pt))
+}
+
 fn build_and_stage_fde_headers(
     ctx: &FdeInstallContext,
+    hw: &HardwareReport,
     ops: &dyn SystemOps,
     boot_dir: &Path,
 ) -> Result<Zeroizing<String>, String> {
@@ -1266,23 +1288,19 @@ fn build_and_stage_fde_headers(
     }
 
     if matches!(ctx.mode, FdeMode::TpmUnattended | FdeMode::TpmPin) {
-        // Seal to live TPM2 if `/dev/tpm0` or `ARCA_TPM_SWTPM` is reachable during live install;
-        // otherwise Conditor leaves recovery slot active and `atrium-fde reseal-tpm` enrolls on boot.
+        // Seal TPM2 PolicyAuthorize to the release `"boot"` public key from `/boot/root.toml`.
+        // If `root.toml` or `/dev/tpm0` is absent during install, leave recovery active so
+        // `atrium-fde reseal-tpm` enrolls cleanly on first boot.
+        let signer_pt_opt = resolve_boot_signer_point(ops, boot_dir)?;
         #[cfg(target_os = "freebsd")]
-        if let Ok(dev) = atrium_tpm::DevTpm::open_default() {
-            let mut client = atrium_tpm::TpmClient::new(dev);
-            use atrium_tpm::crypto::verifying_key_to_point;
-            let mut sk_raw = Zeroizing::new([0u8; 32]);
-            let _ = fill_random(&mut *sk_raw);
-            if let Ok(sk) = p256::ecdsa::SigningKey::from_slice(&*sk_raw) {
-                if let (Ok(srk), Ok(signer_pt)) = (
-                    client.create_primary(
-                        atrium_tpm::wire::TPM_RH_OWNER,
-                        &[],
-                        &atrium_tpm::wire::TpmtPublic::srk_p256(),
-                        atrium_tpm::Auth::empty_password(),
-                    ),
-                    verifying_key_to_point(sk.verifying_key()),
+        if let Some(signer_pt) = signer_pt_opt {
+            if let Ok(dev) = atrium_tpm::DevTpm::open_default() {
+                let mut client = atrium_tpm::TpmClient::new(dev);
+                if let Ok(srk) = client.create_primary(
+                    atrium_tpm::wire::TPM_RH_OWNER,
+                    &[],
+                    &atrium_tpm::wire::TpmtPublic::srk_p256(),
+                    atrium_tpm::Auth::empty_password(),
                 ) {
                     let pin_bytes = ctx.pin.as_deref().map(|s| s.as_bytes());
                     if let Ok(blob) = atrium_tpm::fde::seal_fde_mk_to_tpm(
@@ -1309,7 +1327,7 @@ fn build_and_stage_fde_headers(
                         if let Ok(slot) = atrium_tpm::fde::tpm_slot_from_blob(
                             &blob,
                             pin_bytes.is_some(),
-                            false,
+                            hw.firmware.secure_boot,
                         ) {
                             slots.push(slot);
                         }
@@ -1318,6 +1336,8 @@ fn build_and_stage_fde_headers(
                 }
             }
         }
+        #[cfg(not(target_os = "freebsd"))]
+        let _ = (&signer_pt_opt, hw);
         let _ = (&mut srk_pub_x, &mut srk_pub_y, flags);
     }
 
@@ -1342,7 +1362,11 @@ fn build_and_stage_fde_headers(
         flags,
         fde_key_id: ctx.fde_key_id,
         fde_check: [0; 32],
-        tpm_nv_index: FDE_NV_HWM_INDEX,
+        tpm_nv_index: if (flags & FDE_HDR_HAS_NV_HWM) != 0 {
+            FDE_NV_HWM_INDEX
+        } else {
+            0
+        },
         enc_suite: ctx.enc_suite,
         srk_pub_x,
         srk_pub_y,
@@ -1584,7 +1608,7 @@ where
         }
         if let Some(ctx) = &fde_ctx {
             let boot_mp = stage_dir.join("boot");
-            recovery_key_once = Some(build_and_stage_fde_headers(ctx, ops, &boot_mp)?);
+            recovery_key_once = Some(build_and_stage_fde_headers(ctx, hw, ops, &boot_mp)?);
         }
 
         // Write /etc/rc.conf (dumpdev="NO", atrium_zram_enable="YES", no conditord!)
@@ -1654,6 +1678,16 @@ where
         }
         let _ = ops.unmount(&stage_dir);
         let _ = ops.remove_dir_all(&stage_dir);
+        if data_key_loaded {
+            if let Some(dv) = fde_ctx.as_ref().and_then(|c| c.data_vol.as_ref()) {
+                let _ = ops.drop_tessera_key(&dv.key_id);
+            }
+        }
+        if root_key_loaded {
+            if let Some(rv) = fde_ctx.as_ref().and_then(|c| c.root_vol.as_ref()) {
+                let _ = ops.drop_tessera_key(&rv.key_id);
+            }
+        }
         return Err(ProtoError::new(ErrorCode::InstallFailed, err));
     }
 
@@ -1716,6 +1750,16 @@ where
         }
         let _ = ops.unmount(&stage_dir);
         let _ = ops.remove_dir_all(&stage_dir);
+        if data_key_loaded {
+            if let Some(dv) = fde_ctx.as_ref().and_then(|c| c.data_vol.as_ref()) {
+                let _ = ops.drop_tessera_key(&dv.key_id);
+            }
+        }
+        if root_key_loaded {
+            if let Some(rv) = fde_ctx.as_ref().and_then(|c| c.root_vol.as_ref()) {
+                let _ = ops.drop_tessera_key(&rv.key_id);
+            }
+        }
         return Err(ProtoError::new(
             ErrorCode::InstallFailed,
             format!("Stage 4 verification failed (ESP/NVRAM untouched): {err}"),
@@ -3292,9 +3336,114 @@ mod tests {
         assert_eq!(hwm_raw.len(), atrium_tpm::fde::FDE_HWM_SIZE);
         let parsed = atrium_tpm::fde::FdeHeader::decode(&hdr_raw).unwrap();
         assert_eq!(parsed.vols.len(), 2);
+        assert_eq!(parsed.tpm_nv_index, 0);
+        assert_eq!(parsed.flags & FDE_HDR_HAS_NV_HWM, 0);
 
         // Final completion event returns valid 6x5 Crockford recovery key
         let code = events.last().unwrap().recovery_key.as_ref().unwrap();
         atrium_tpm::fde::decode_recovery_key(code).unwrap();
+    }
+
+    #[test]
+    fn resolve_boot_signer_point_extracts_root_toml_boot_key_and_fails_closed() {
+        let root_sk = p256::ecdsa::SigningKey::from_slice(&[0x40u8; 32]).unwrap();
+        let cat_sk = p256::ecdsa::SigningKey::from_slice(&[0x41u8; 32]).unwrap();
+        let boot_sk = p256::ecdsa::SigningKey::from_slice(&[0x42u8; 32]).unwrap();
+        let root_pem = atrium_tpm::boot::verifying_key_to_pem(root_sk.verifying_key()).unwrap();
+        let cat_pem = atrium_tpm::boot::verifying_key_to_pem(cat_sk.verifying_key()).unwrap();
+        let boot_vk = *boot_sk.verifying_key();
+        let boot_pem = atrium_tpm::boot::verifying_key_to_pem(&boot_vk).unwrap();
+        let root_toml = format!(
+            "schema = \"atrium-catalog-root/1\"\n\
+             name = \"Atrium\"\n\
+             version = 1\n\
+             expires = 2000000000\n\
+             threshold = 1\n\n\
+             [[key]]\n\
+             pem = \"\"\"\n{root_pem}\"\"\"\n\
+             roles = [\"root\"]\n\n\
+             [[key]]\n\
+             pem = \"\"\"\n{cat_pem}\"\"\"\n\
+             roles = [\"catalog\"]\n\n\
+             [[key]]\n\
+             pem = \"\"\"\n{boot_pem}\"\"\"\n\
+             roles = [\"boot\"]\n"
+        );
+
+        let ops = MockSystemOps::new();
+        let boot_dir = PathBuf::from("/mock/boot");
+        assert!(resolve_boot_signer_point(&ops, &boot_dir).unwrap().is_none());
+
+        ops.write_file_atomic(&boot_dir.join("root.toml"), root_toml.as_bytes(), 0o644)
+            .unwrap();
+        let pt = resolve_boot_signer_point(&ops, &boot_dir).unwrap().unwrap();
+        let expected_pt = verifying_key_to_point(&boot_vk).unwrap();
+        assert_eq!(pt, expected_pt);
+
+        ops.write_file_atomic(&boot_dir.join("root.toml"), b"not valid toml [[[", 0o644)
+            .unwrap();
+        assert!(resolve_boot_signer_point(&ops, &boot_dir).is_err());
+    }
+
+    #[test]
+    fn fde_stage3_failure_drops_loaded_volume_keys() {
+        let mut hw = MockHardwareProbe::default_uefi().report;
+        hw.tpm.tier = TpmTier::N;
+        let disk_probe = MockDiskProbe::default_dual_disk();
+        let disks = disk_probe.list_disks(1).unwrap();
+        let target = disks.disks.iter().find(|d| d.identity.dev_node == "nda0").unwrap();
+        let mut plan = make_plan(
+            &target.identity,
+            PartitionStrategy::GuidedErase {
+                boot_layout: BootLayout::UefiGpt,
+            },
+        );
+        plan.enable_ab_roots = true;
+        plan.fde = Some(conditor_proto::FdePlan {
+            mode: FdeMode::Passphrase,
+            enc_suite: FDE_SUITE_XAES_256_GCM,
+            passphrase: Some("super-secret-passphrase-99".into()),
+            pin: None,
+            require_root_fde: true,
+            enable_data_fde: true,
+        });
+        let validation = validate_plan_invariants(&plan, target, &hw.firmware);
+        assert!(validation.valid);
+
+        let ops = MockSystemOps::new();
+        *ops.fail_cmd_substring.lock().unwrap() = Some("kldxref".into());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let tracker = Arc::new(Mutex::new(None));
+        let res = execute_install_pipeline(
+            &plan,
+            &validation,
+            &hw,
+            &disk_probe,
+            &ops,
+            &cancel,
+            &tracker,
+            |_| {},
+        );
+        assert!(res.is_err());
+
+        let rec = ops.recorded_ops();
+        let loaded: Vec<[u8; 16]> = rec
+            .iter()
+            .filter_map(|op| match op {
+                RecordedOp::KeyLoad(kid, _) => Some(*kid),
+                _ => None,
+            })
+            .collect();
+        let dropped: Vec<[u8; 16]> = rec
+            .iter()
+            .filter_map(|op| match op {
+                RecordedOp::KeyDrop(kid) => Some(*kid),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(loaded.len(), 2);
+        for kid in loaded {
+            assert!(dropped.contains(&kid), "missing KeyDrop for {kid:02x?}");
+        }
     }
 }

@@ -605,6 +605,14 @@ elif [ "$DRY_RUN" -eq 0 ] && [ "$STAGE_ONLY" -eq 0 ]; then
 fi
 
 # Stage bootless-update rc.d scripts when present.
+ROOT_RW_RC_SRC="$ROOT/etc/rc.d/atrium-root-rw"
+ROOT_RW_RC_STAGED=0
+if [ -f "$ROOT_RW_RC_SRC" ]; then
+    cp "$ROOT_RW_RC_SRC" "$ROOT_STAGE/etc/rc.d/atrium-root-rw"
+    chmod 0755 "$ROOT_STAGE/etc/rc.d/atrium-root-rw"
+    ROOT_RW_RC_STAGED=1
+fi
+
 AB_COMMIT_RC_SRC="$ROOT/etc/rc.d/atrium-ab-commit"
 AB_COMMIT_RC_STAGED=0
 if [ -f "$AB_COMMIT_RC_SRC" ]; then
@@ -774,6 +782,10 @@ else
     if [ "$OOBE_RC_STAGED" -eq 1 ]; then
         cp "$ROOT_STAGE/etc/rc.d/atrium-oobe" "$PAYLOAD_TREE/etc/rc.d/atrium-oobe"
         chmod 0755 "$PAYLOAD_TREE/etc/rc.d/atrium-oobe"
+    fi
+    if [ "$ROOT_RW_RC_STAGED" -eq 1 ]; then
+        cp "$ROOT_STAGE/etc/rc.d/atrium-root-rw" "$PAYLOAD_TREE/etc/rc.d/atrium-root-rw"
+        chmod 0755 "$PAYLOAD_TREE/etc/rc.d/atrium-root-rw"
     fi
     if [ "$AB_COMMIT_RC_STAGED" -eq 1 ]; then
         cp "$ROOT_STAGE/etc/rc.d/atrium-ab-commit" "$PAYLOAD_TREE/etc/rc.d/atrium-ab-commit"

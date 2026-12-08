@@ -566,6 +566,15 @@ impl State {
                 Err(_) => reply(status::UNKNOWN_PEER),
             },
             Label::Share(sl) => self.share_op(sl, op, body, &mut item),
+            Label::Vestibulum
+                if matches!(
+                    op,
+                    crate::proto::fde_op::FDE_STATUS | crate::proto::fde_op::FDE_IMPORT
+                ) =>
+            {
+                self.fde_op("atrium-oobe", op, body, &mut item)
+            }
+            Label::Vestibulum if (0xE0..=0xE6).contains(&op) => reply(status::DENIED),
             Label::Vestibulum => self.vestibulum_op(op, body),
             Label::TrustedUi => self.ui_op(op, body, &mut item),
             Label::Courier(c) => self.courier_op(c, op, body, &mut item),

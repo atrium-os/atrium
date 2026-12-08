@@ -23,6 +23,7 @@ struct Cli {
     json: bool,
     mode: Mode,
     fde_mode: Option<FdeMode>,
+    fde_suite: Option<u8>,
     fde_passphrase_fd: Option<i32>,
     fde_pin_fd: Option<i32>,
 }
@@ -38,6 +39,7 @@ fn usage() {
          \x20 --status                  Query conditord daemon status\n\
          \x20 --unattended <plan.json>  Run non-interactive install from JSON plan\n\
          \x20 --fde <mode>              Encryption mode: none | tpm | tpm-pin | passphrase\n\
+         \x20 --fde-suite <suite>       Cipher suite: xaes | xchacha (default: xaes)\n\
          \x20 --fde-passphrase-fd <fd>  Inherited fd containing disk passphrase\n\
          \x20 --fde-pin-fd <fd>         Inherited fd containing TPM Boot PIN\n\
          \x20 --json                    Emit JSON output for --probe/--list-disks/--status\n\
@@ -51,6 +53,7 @@ fn parse_cli() -> Result<Cli, String> {
     let mut json = false;
     let mut mode = Mode::Interactive;
     let mut fde_mode = None;
+    let mut fde_suite = None;
     let mut fde_passphrase_fd = None;
     let mut fde_pin_fd = None;
 
@@ -76,6 +79,14 @@ fn parse_cli() -> Result<Cli, String> {
                     "tpm-pin" => FdeMode::TpmPin,
                     "passphrase" => FdeMode::Passphrase,
                     other => return Err(format!("unknown --fde mode '{other}'")),
+                });
+            }
+            "--fde-suite" => {
+                let val = args.next().ok_or("--fde-suite requires a cipher suite")?;
+                fde_suite = Some(match val.as_str() {
+                    "xaes" => 1u8,
+                    "xchacha" => 2u8,
+                    other => return Err(format!("unknown --fde-suite '{other}'")),
                 });
             }
             "--fde-passphrase-fd" => {
@@ -105,6 +116,7 @@ fn parse_cli() -> Result<Cli, String> {
         json,
         mode,
         fde_mode,
+        fde_suite,
         fde_passphrase_fd,
         fde_pin_fd,
     })
@@ -112,12 +124,13 @@ fn parse_cli() -> Result<Cli, String> {
 
 fn build_cli_fde(
     mode: Option<FdeMode>,
+    suite: Option<u8>,
     pass_fd: Option<i32>,
     pin_fd: Option<i32>,
 ) -> Result<Option<FdePlan>, String> {
     let Some(mode) = mode else {
-        if pass_fd.is_some() || pin_fd.is_some() {
-            return Err("--fde-passphrase-fd/--fde-pin-fd requires --fde".into());
+        if suite.is_some() || pass_fd.is_some() || pin_fd.is_some() {
+            return Err("--fde-suite/--fde-passphrase-fd/--fde-pin-fd requires --fde".into());
         }
         return Ok(None);
     };
@@ -131,7 +144,7 @@ fn build_cli_fde(
     };
     Ok(Some(FdePlan {
         mode,
-        enc_suite: 1,
+        enc_suite: suite.unwrap_or(1),
         passphrase,
         pin,
         require_root_fde: true,
@@ -198,7 +211,12 @@ fn main() {
             Ok(())
         }),
         Mode::Unattended(plan_path) => {
-            let cli_fde = build_cli_fde(cli.fde_mode, cli.fde_passphrase_fd, cli.fde_pin_fd);
+            let cli_fde = build_cli_fde(
+                cli.fde_mode,
+                cli.fde_suite,
+                cli.fde_passphrase_fd,
+                cli.fde_pin_fd,
+            );
             let text = fs::read_to_string(&plan_path)
                 .map_err(|e| format!("read '{}': {e}", plan_path.display()));
             cli_fde.and_then(|fde_override| {
@@ -213,14 +231,18 @@ fn main() {
                 })
             })
         }
-        Mode::Interactive => {
-            build_cli_fde(cli.fde_mode, cli.fde_passphrase_fd, cli.fde_pin_fd).and_then(|cli_fde| {
-                let stdin = io::stdin();
-                let mut reader = stdin.lock();
-                let mut stdout = io::stdout();
-                run_interactive_with_fde(&mut client, &mut reader, &mut stdout, cli_fde)
-            })
-        }
+        Mode::Interactive => build_cli_fde(
+            cli.fde_mode,
+            cli.fde_suite,
+            cli.fde_passphrase_fd,
+            cli.fde_pin_fd,
+        )
+        .and_then(|cli_fde| {
+            let stdin = io::stdin();
+            let mut reader = stdin.lock();
+            let mut stdout = io::stdout();
+            run_interactive_with_fde(&mut client, &mut reader, &mut stdout, cli_fde)
+        }),
     };
 
     if let Err(e) = result {

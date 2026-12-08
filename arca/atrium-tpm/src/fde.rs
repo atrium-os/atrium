@@ -504,8 +504,10 @@ pub fn decode_recovery_key(input: &str) -> Result<Zeroizing<[u8; 16]>> {
 }
 
 impl FdeHeader {
-    /// Encode to exact 6,576-byte `ATRMFDE1` wire image and recompute `fde_check` + `hdr_mac`.
-    pub fn seal_and_encode(&mut self, fde_mk: &[u8; 32]) -> Result<[u8; FDE_HDR_SIZE]> {
+    /// Encode header fields to the 6,576-byte `ATRMFDE1` wire image without
+    /// recomputing `fde_check` or `hdr_mac` (zeros trailing MAC bytes; intended
+    /// for sending a modified header to `arcad` `FDE_UPDATE_HDR_MAC`).
+    pub fn encode_unauthenticated(&self) -> Result<[u8; FDE_HDR_SIZE]> {
         if self.vols.is_empty() || self.vols.len() > FDE_MAX_VOLS {
             return Err(TpmError::InvalidArg("FDE volumes count out of range 1..=4"));
         }
@@ -515,10 +517,6 @@ impl FdeHeader {
         if self.enc_suite != FDE_SUITE_XAES_256_GCM && self.enc_suite != FDE_SUITE_XCHACHA20_POLY {
             return Err(TpmError::InvalidArg("unsupported FDE cipher suite"));
         }
-
-        let (k_hdr, fde_check, _) = derive_fde_subkeys(fde_mk, &self.fde_key_id);
-        self.version = FDE_HDR_VERSION;
-        self.fde_check = fde_check;
 
         let mut buf = [0u8; FDE_HDR_SIZE];
         buf[0..8].copy_from_slice(FDE_HDR_MAGIC);
@@ -562,6 +560,16 @@ impl FdeHeader {
             buf[off + 144..off + 144 + s.tpm_pub.len()].copy_from_slice(&s.tpm_pub);
             buf[off + 400..off + 400 + s.tpm_priv.len()].copy_from_slice(&s.tpm_priv);
         }
+
+        Ok(buf)
+    }
+
+    /// Encode to exact 6,576-byte `ATRMFDE1` wire image and recompute `fde_check` + `hdr_mac`.
+    pub fn seal_and_encode(&mut self, fde_mk: &[u8; 32]) -> Result<[u8; FDE_HDR_SIZE]> {
+        let (k_hdr, fde_check, _) = derive_fde_subkeys(fde_mk, &self.fde_key_id);
+        self.version = FDE_HDR_VERSION;
+        self.fde_check = fde_check;
+        let mut buf = self.encode_unauthenticated()?;
 
         let mut mac = <HmacSha256 as KeyInit>::new_from_slice(&*k_hdr).expect("HMAC key");
         mac.update(&buf[..6544]);
