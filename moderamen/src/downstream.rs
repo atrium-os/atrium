@@ -129,10 +129,80 @@ fn read_json_line<T: DeserializeOwned>(stream: &mut UnixStream) -> io::Result<T>
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("portcullis json: {e}")))
 }
 
-fn connect_portcullis(path: &Path) -> io::Result<UnixStream> {
-    let mut stream = UnixStream::connect(path)?;
+/// Outcome of one persistent-socket downstream RPC.
+enum RpcError {
+    /// Transport / framing failure where the cached connection is unusable and
+    /// a reused connection may reconnect and retry once immediately.
+    Transport(io::Error),
+    /// Structured policy/validation refusal received intact from the peer;
+    /// keeps the persistent connection open and must not be retried.
+    Policy(io::Error),
+}
+
+fn connect_unix(path: &Path) -> io::Result<UnixStream> {
+    let stream = UnixStream::connect(path)?;
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    Ok(stream)
+}
+
+/// Run `rpc` on a cached connection in `conn`. If a pre-existing (`reused`)
+/// connection fails with a transport error, clear `conn` and reconnect/retry
+/// at most once immediately with zero sleeps.
+fn call_with_reconnect<C>(
+    conn: &mut Option<C>,
+    mut connect: impl FnMut() -> io::Result<C>,
+    mut rpc: impl FnMut(&mut C) -> Result<(), RpcError>,
+) -> io::Result<()> {
+    let reused = conn.is_some();
+    for attempt in 0..2 {
+        let stream = match conn.as_mut() {
+            Some(c) => c,
+            None => {
+                let fresh = connect()?;
+                conn.insert(fresh)
+            }
+        };
+        match rpc(stream) {
+            Ok(()) => return Ok(()),
+            Err(RpcError::Policy(e)) => return Err(e),
+            Err(RpcError::Transport(e)) => {
+                *conn = None;
+                if reused && attempt == 0 {
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+    Err(io::Error::other("unreachable reconnect attempt"))
+}
+
+fn framed_call<Req: Serialize, Resp: DeserializeOwned>(
+    sock_path: &Path,
+    conn: &mut Option<UnixStream>,
+    peer_name: &'static str,
+    req: &Req,
+    classify: impl Fn(Resp) -> Result<(), RpcError>,
+) -> io::Result<()> {
+    call_with_reconnect(
+        conn,
+        || connect_unix(sock_path),
+        |stream| {
+            write_frame(stream, req).map_err(RpcError::Transport)?;
+            match read_frame::<Resp, _>(stream).map_err(RpcError::Transport)? {
+                Some(resp) => classify(resp),
+                None => Err(RpcError::Transport(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("{peer_name} closed connection"),
+                ))),
+            }
+        },
+    )
+}
+
+fn connect_portcullis(path: &Path) -> io::Result<UnixStream> {
+    let mut stream = connect_unix(path)?;
     write_json_line(&mut stream, &PortcullisReq::Hello { version: 1 })?;
     let resp: PortcullisResp = read_json_line(&mut stream)?;
     match resp {
@@ -313,42 +383,21 @@ impl FrescodClient {
         }
     }
 
-    fn ensure_conn(&mut self) -> io::Result<&mut UnixStream> {
-        if self.conn.is_none() {
-            let stream = UnixStream::connect(&self.sock_path)?;
-            let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-            let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-            self.conn = Some(stream);
-        }
-        self.conn
-            .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "frescod socket closed"))
-    }
-
     fn send_keep_screen_on(&mut self, lease_id: u64, ttl_ms: u64) -> io::Result<()> {
         let req = FrescodRequest::KeepScreenOn { lease_id, ttl_ms };
-        let res = (|| -> io::Result<()> {
-            let stream = self.ensure_conn()?;
-            write_frame(stream, &req)?;
-            match read_frame::<FrescodReply, _>(stream)? {
-                Some(FrescodReply::LeaseOk { .. }) => Ok(()),
-                Some(FrescodReply::Denied { reason }) => {
-                    Err(io::Error::other(format!("frescod denied: {reason}")))
-                }
-                Some(other) => Err(io::Error::new(
+        framed_call::<_, FrescodReply>(&self.sock_path, &mut self.conn, "frescod", &req, |rep| {
+            match rep {
+                FrescodReply::LeaseOk { .. } => Ok(()),
+                FrescodReply::Denied { reason } => Err(RpcError::Policy(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("frescod denied: {reason}"),
+                ))),
+                other => Err(RpcError::Transport(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("unexpected frescod reply: {other:?}"),
-                )),
-                None => Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "frescod closed connection",
-                )),
+                ))),
             }
-        })();
-        if res.is_err() {
-            self.conn = None;
-        }
-        res
+        })
     }
 
     fn send_gpu_priority(&mut self, lease: &FocusLease) -> io::Result<()> {
@@ -359,28 +408,19 @@ impl FrescodClient {
             worker_uids: lease.worker_uids.clone(),
             ttl_ms: lease.ttl_ms,
         };
-        let res = (|| -> io::Result<()> {
-            let stream = self.ensure_conn()?;
-            write_frame(stream, &req)?;
-            match read_frame::<FrescodReply, _>(stream)? {
-                Some(FrescodReply::GpuPriorityOk { .. }) => Ok(()),
-                Some(FrescodReply::Denied { reason }) => {
-                    Err(io::Error::other(format!("frescod gpu priority denied: {reason}")))
-                }
-                Some(other) => Err(io::Error::new(
+        framed_call::<_, FrescodReply>(&self.sock_path, &mut self.conn, "frescod", &req, |rep| {
+            match rep {
+                FrescodReply::GpuPriorityOk { .. } => Ok(()),
+                FrescodReply::Denied { reason } => Err(RpcError::Policy(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("frescod gpu priority denied: {reason}"),
+                ))),
+                other => Err(RpcError::Transport(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("unexpected frescod gpu priority reply: {other:?}"),
-                )),
-                None => Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "frescod closed connection",
-                )),
+                ))),
             }
-        })();
-        if res.is_err() {
-            self.conn = None;
-        }
-        res
+        })
     }
 
     fn send_evict_background_vram(&mut self, target_bytes: u64) {
@@ -388,21 +428,15 @@ impl FrescodClient {
             max_priority: 0, // GPU_PRIO_LOW only (Tier U2)
             target_bytes,
         };
-        let res = (|| -> io::Result<()> {
-            let stream = self.ensure_conn()?;
-            write_frame(stream, &req)?;
-            match read_frame::<FrescodReply, _>(stream)? {
-                Some(FrescodReply::VramEvicted { .. }) | Some(FrescodReply::Denied { .. }) => Ok(()),
-                Some(_) => Ok(()),
-                None => Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "frescod closed connection",
-                )),
-            }
-        })();
-        if res.is_err() {
-            self.conn = None;
-        }
+        let _ = framed_call::<_, FrescodReply>(
+            &self.sock_path,
+            &mut self.conn,
+            "frescod",
+            &req,
+            |rep| match rep {
+                FrescodReply::VramEvicted { .. } | FrescodReply::Denied { .. } | _ => Ok(()),
+            },
+        );
     }
 
     fn send_release(&mut self, lease_id: u64) {
@@ -479,45 +513,33 @@ impl PortcullisLeaseClient {
         }
     }
 
-    fn ensure_conn(&mut self) -> io::Result<&mut UnixStream> {
-        if self.conn.is_none() {
-            self.conn = Some(connect_portcullis(&self.sock_path)?);
-        }
-        self.conn.as_mut().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotConnected, "portcullisd socket closed")
-        })
-    }
-
     fn send_req(&mut self, req: &PortcullisReq) -> io::Result<()> {
-        let stream = match self.ensure_conn() {
-            Ok(s) => s,
-            Err(e) => {
-                self.conn = None;
-                return Err(e);
-            }
-        };
-        if let Err(e) = write_json_line(stream, req) {
-            self.conn = None;
-            return Err(e);
-        }
-        match read_json_line::<PortcullisResp>(stream) {
-            Ok(PortcullisResp::Ok) => Ok(()),
-            // Keep the persistent socket open on structured policy/validation errors
-            // (e.g. network.qos_no_routed_net on an isolated build jail) so other jails'
-            // active rctl/dummynet leases are not torn down by a spurious EOF.
-            Ok(PortcullisResp::Error { message }) => Err(io::Error::other(message)),
-            Ok(other) => {
-                self.conn = None;
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unexpected portcullis reply: {other:?}"),
-                ))
-            }
-            Err(e) => {
-                self.conn = None;
-                Err(e)
-            }
-        }
+        call_with_reconnect(
+            &mut self.conn,
+            || connect_portcullis(&self.sock_path),
+            |stream| {
+                write_json_line(stream, req).map_err(|e| {
+                    if e.kind() == io::ErrorKind::InvalidInput {
+                        RpcError::Policy(e)
+                    } else {
+                        RpcError::Transport(e)
+                    }
+                })?;
+                match read_json_line::<PortcullisResp>(stream).map_err(RpcError::Transport)? {
+                    PortcullisResp::Ok => Ok(()),
+                    // Keep the persistent socket open on structured policy/validation errors
+                    // (e.g. network.qos_no_routed_net on an isolated build jail) so other jails'
+                    // active rctl/dummynet leases are not torn down by a spurious EOF.
+                    PortcullisResp::Error { message } => {
+                        Err(RpcError::Policy(io::Error::new(io::ErrorKind::PermissionDenied, message)))
+                    }
+                    other => Err(RpcError::Transport(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unexpected portcullis reply: {other:?}"),
+                    ))),
+                }
+            },
+        )
     }
 
     fn apply_or_refresh(&mut self, lease: &FocusLease) {
@@ -688,18 +710,6 @@ impl MemfedClient {
         }
     }
 
-    fn ensure_conn(&mut self) -> io::Result<&mut UnixStream> {
-        if self.conn.is_none() {
-            let stream = UnixStream::connect(&self.sock_path)?;
-            let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-            let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-            self.conn = Some(stream);
-        }
-        self.conn
-            .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "memfed socket closed"))
-    }
-
     fn build_overrides(lease: &FocusLease) -> Vec<JailWeightOverride> {
         let mut overrides = Vec::new();
         overrides.push(JailWeightOverride {
@@ -741,28 +751,19 @@ impl MemfedClient {
             ttl_ms: lease.ttl_ms.clamp(5_000, 10_000),
             overrides: Self::build_overrides(lease),
         };
-        let res = (|| -> io::Result<()> {
-            let stream = self.ensure_conn()?;
-            write_frame(stream, &req)?;
-            match read_frame::<MemfedReply, _>(stream)? {
-                Some(MemfedReply::Ok { .. }) => Ok(()),
-                Some(MemfedReply::Denied { reason }) => {
-                    Err(io::Error::other(format!("memfed denied: {reason}")))
-                }
-                Some(other) => Err(io::Error::new(
+        framed_call::<_, MemfedReply>(&self.sock_path, &mut self.conn, "memfed", &req, |rep| {
+            match rep {
+                MemfedReply::Ok { .. } => Ok(()),
+                MemfedReply::Denied { reason } => Err(RpcError::Policy(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("memfed denied: {reason}"),
+                ))),
+                other => Err(RpcError::Transport(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("unexpected memfed reply: {other:?}"),
-                )),
-                None => Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "memfed closed connection",
-                )),
+                ))),
             }
-        })();
-        if res.is_err() {
-            self.conn = None;
-        }
-        res
+        })
     }
 }
 
@@ -847,18 +848,6 @@ impl PraecodClient {
         }
     }
 
-    fn ensure_conn(&mut self) -> io::Result<&mut AqConn> {
-        if self.conn.is_none() {
-            let stream = UnixStream::connect(&self.sock_path)?;
-            let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-            let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-            self.conn = Some(AqConn::wrap(stream)?);
-        }
-        self.conn
-            .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "praecod socket closed"))
-    }
-
     fn send_lease(&mut self, lease: &FocusLease) -> io::Result<()> {
         let tier2_allow = lease
             .tier2_allow
@@ -876,29 +865,39 @@ impl PraecodClient {
         };
         let payload = postcard::to_stdvec(&req)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        let res = (|| -> io::Result<()> {
-            let conn = self.ensure_conn()?;
-            conn.send_message(
-                CLASS_NOTIFY,
-                PRAECO_OP_GAME_MODE_LEASE,
-                flag::RESPONSE_EXPECTED,
-                &payload,
-            )?;
-            let reply = conn.recv_message()?;
-            if reply.opcode_class == CLASS_NOTIFY
-                && reply.op == PRAECO_OP_GAME_MODE_LEASE
-                && reply.flags & flag::IS_RESPONSE != 0
-                && reply.payload.first() == Some(&PRAECO_STATUS_OK)
-            {
-                Ok(())
-            } else {
-                Err(io::Error::other("praecod rejected game_mode_lease"))
-            }
-        })();
-        if res.is_err() {
-            self.conn = None;
-        }
-        res
+        let sock_path = &self.sock_path;
+        call_with_reconnect(
+            &mut self.conn,
+            || AqConn::wrap(connect_unix(sock_path)?),
+            |conn| {
+                conn.send_message(
+                    CLASS_NOTIFY,
+                    PRAECO_OP_GAME_MODE_LEASE,
+                    flag::RESPONSE_EXPECTED,
+                    &payload,
+                )
+                .map_err(RpcError::Transport)?;
+                let reply = conn.recv_message().map_err(RpcError::Transport)?;
+                if reply.opcode_class == CLASS_NOTIFY
+                    && reply.op == PRAECO_OP_GAME_MODE_LEASE
+                    && reply.flags & flag::IS_RESPONSE != 0
+                {
+                    if reply.payload.first() == Some(&PRAECO_STATUS_OK) {
+                        Ok(())
+                    } else {
+                        Err(RpcError::Policy(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "praecod rejected game_mode_lease",
+                        )))
+                    }
+                } else {
+                    Err(RpcError::Transport(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected praecod reply envelope",
+                    )))
+                }
+            },
+        )
     }
 }
 
@@ -1002,18 +1001,6 @@ impl ChoragusdClient {
         }
     }
 
-    fn ensure_conn(&mut self) -> io::Result<&mut UnixStream> {
-        if self.conn.is_none() {
-            let stream = UnixStream::connect(&self.sock_path)?;
-            let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-            let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-            self.conn = Some(stream);
-        }
-        self.conn
-            .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "choragusd socket closed"))
-    }
-
     fn send_lease(&mut self, lease: &FocusLease, is_refresh: bool) -> io::Result<()> {
         let ttl_ms = lease.ttl_ms.clamp(5_000, 10_000);
         let req = if is_refresh {
@@ -1031,28 +1018,23 @@ impl ChoragusdClient {
                 ttl_ms,
             }
         };
-        let res = (|| -> io::Result<()> {
-            let stream = self.ensure_conn()?;
-            write_frame(stream, &req)?;
-            match read_frame::<ChoragusReply, _>(stream)? {
-                Some(ChoragusReply::LeaseOk { .. }) => Ok(()),
-                Some(ChoragusReply::Denied { reason }) => {
-                    Err(io::Error::other(format!("choragusd denied: {reason}")))
-                }
-                Some(other) => Err(io::Error::new(
+        framed_call::<_, ChoragusReply>(
+            &self.sock_path,
+            &mut self.conn,
+            "choragusd",
+            &req,
+            |rep| match rep {
+                ChoragusReply::LeaseOk { .. } => Ok(()),
+                ChoragusReply::Denied { reason } => Err(RpcError::Policy(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("choragusd denied: {reason}"),
+                ))),
+                other => Err(RpcError::Transport(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("unexpected choragusd reply: {other:?}"),
-                )),
-                None => Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "choragusd closed connection",
-                )),
-            }
-        })();
-        if res.is_err() {
-            self.conn = None;
-        }
-        res
+                ))),
+            },
+        )
     }
 }
 
@@ -1253,5 +1235,394 @@ impl IdentityProvider for SocketIdentityProvider {
             })) if reply_owner == owner => Ok(companion_uids),
             _ => Ok(Vec::new()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{ActivationSource, LeaseProfile};
+    use std::fs;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::thread;
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct ShortTempDir(PathBuf);
+
+    impl ShortTempDir {
+        fn new(prefix: &str) -> Self {
+            let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = PathBuf::from(format!("/tmp/md-{prefix}-{}-{id}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ShortTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sample_lease() -> FocusLease {
+        FocusLease {
+            lease_id: 77,
+            owner: "alice".into(),
+            persona: None,
+            focused_uid: 50_010,
+            game_jail: ("app-org-atrium-game".into(), 101),
+            worker_jails: vec![],
+            worker_uids: vec![],
+            companion_uids: vec![50_011],
+            companion_jails: vec![("app-org-atrium-voice".into(), 102)],
+            background_jails: vec![("app-org-atrium-bg".into(), 104)],
+            tier2_allow: vec![],
+            background_io_shaping: true,
+            background_net_shaping: true,
+            surface_id: 1,
+            output_id: 1,
+            profile: LeaseProfile::InteractiveRealtime,
+            target_period_us: 8_333,
+            activated_by: ActivationSource::Manual,
+            ttl_ms: 8_000,
+        }
+    }
+
+    fn rebind(sock: &Path) -> UnixListener {
+        let _ = fs::remove_file(sock);
+        UnixListener::bind(sock).unwrap()
+    }
+
+    #[test]
+    fn frescod_client_reconnects_once_on_refresh_and_does_not_retry_denied() {
+        let dir = ShortTempDir::new("fre");
+        let sock = dir.path().join("f.sock");
+        let lease = sample_lease();
+
+        // Mock server #1 handles apply(), then drops.
+        let l1 = rebind(&sock);
+        let h1 = thread::spawn(move || {
+            let (mut s, _) = l1.accept().unwrap();
+            let r1: FrescodRequest = read_frame(&mut s).unwrap().unwrap();
+            assert!(matches!(r1, FrescodRequest::KeepScreenOn { lease_id: 77, .. }));
+            write_frame(&mut s, &FrescodReply::LeaseOk { lease_id: 77, expires_in_ms: 8_000 }).unwrap();
+            let r2: FrescodRequest = read_frame(&mut s).unwrap().unwrap();
+            assert!(matches!(r2, FrescodRequest::SetGpuPriority { lease_id: 77, .. }));
+            write_frame(&mut s, &FrescodReply::GpuPriorityOk { lease_id: 77, expires_in_ms: 8_000, updated_queues: 1 }).unwrap();
+            let r3: FrescodRequest = read_frame(&mut s).unwrap().unwrap();
+            assert!(matches!(r3, FrescodRequest::EvictBackgroundVram { .. }));
+            write_frame(&mut s, &FrescodReply::VramEvicted { freed_bytes: 0, evicted_bos: 0, suspended_queues: 0 }).unwrap();
+        });
+
+        let mut client = FrescodClient::new(&sock);
+        client.apply(&lease);
+        assert!(client.conn.is_some());
+        h1.join().unwrap();
+
+        // Mock server #2 starts on the same socket path.
+        let l2 = rebind(&sock);
+        let accepts2 = Arc::new(AtomicUsize::new(0));
+        let a2 = Arc::clone(&accepts2);
+        let h2 = thread::spawn(move || {
+            let (mut s, _) = l2.accept().unwrap();
+            a2.fetch_add(1, Ordering::Relaxed);
+            let r1: FrescodRequest = read_frame(&mut s).unwrap().unwrap();
+            assert!(matches!(r1, FrescodRequest::KeepScreenOn { lease_id: 77, .. }));
+            write_frame(&mut s, &FrescodReply::LeaseOk { lease_id: 77, expires_in_ms: 8_000 }).unwrap();
+            let r2: FrescodRequest = read_frame(&mut s).unwrap().unwrap();
+            assert!(matches!(r2, FrescodRequest::SetGpuPriority { lease_id: 77, .. }));
+            write_frame(&mut s, &FrescodReply::GpuPriorityOk { lease_id: 77, expires_in_ms: 8_000, updated_queues: 1 }).unwrap();
+
+            // Structured Denied must keep socket open and must not reconnect/retry.
+            let r3: FrescodRequest = read_frame(&mut s).unwrap().unwrap();
+            assert!(matches!(r3, FrescodRequest::KeepScreenOn { .. }));
+            write_frame(&mut s, &FrescodReply::Denied { reason: "policy".into() }).unwrap();
+            let r4: FrescodRequest = read_frame(&mut s).unwrap().unwrap();
+            assert!(matches!(r4, FrescodRequest::KeepScreenOn { .. }));
+            write_frame(&mut s, &FrescodReply::LeaseOk { lease_id: 77, expires_in_ms: 8_000 }).unwrap();
+            let r5: FrescodRequest = read_frame(&mut s).unwrap().unwrap();
+            assert!(matches!(r5, FrescodRequest::SetGpuPriority { .. }));
+            write_frame(&mut s, &FrescodReply::GpuPriorityOk { lease_id: 77, expires_in_ms: 8_000, updated_queues: 1 }).unwrap();
+        });
+
+        // Single refresh call must immediately reconnect and deliver both frames to #2.
+        client.refresh(&lease);
+        assert!(client.conn.is_some());
+        assert_eq!(accepts2.load(Ordering::Relaxed), 1);
+
+        // Next refresh gets Denied; must not drop conn or trigger a second accept.
+        client.refresh(&lease);
+        assert!(client.conn.is_some());
+        assert_eq!(accepts2.load(Ordering::Relaxed), 1);
+
+        // Same socket still serves subsequent refresh.
+        client.refresh(&lease);
+        assert_eq!(accepts2.load(Ordering::Relaxed), 1);
+        h2.join().unwrap();
+    }
+
+    #[test]
+    fn portcullis_client_reconnects_once_on_refresh_and_preserves_policy_errors() {
+        let dir = ShortTempDir::new("port");
+        let sock = dir.path().join("p.sock");
+        let lease = sample_lease();
+
+        let l1 = rebind(&sock);
+        let h1 = thread::spawn(move || {
+            let (s, _) = l1.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut w = s;
+            for expected in ["hello", "govern_game_mode_net_qos", "govern_game_mode_rctl", "govern_game_mode_net_qos"] {
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                assert!(line.contains(expected), "expected {expected}, got {line}");
+                if expected == "hello" {
+                    writeln!(w, r#"{{"kind":"hello","version":1}}"#).unwrap();
+                } else {
+                    writeln!(w, r#"{{"kind":"ok"}}"#).unwrap();
+                }
+            }
+            // Server #1 crashes immediately after apply() finishes.
+        });
+        let mut client = PortcullisLeaseClient::new(&sock);
+        client.apply(&lease);
+        h1.join().unwrap();
+        assert!(client.conn.is_some());
+
+        let l2 = rebind(&sock);
+        let accepts2 = Arc::new(AtomicUsize::new(0));
+        let a2 = Arc::clone(&accepts2);
+        let seen2 = Arc::new(Mutex::new(Vec::new()));
+        let s2 = Arc::clone(&seen2);
+        let h2 = thread::spawn(move || {
+            let (s, _) = l2.accept().unwrap();
+            a2.fetch_add(1, Ordering::Relaxed);
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut w = s;
+            let mut line = String::new();
+            let mut net_qos_seen = 0usize;
+            while r.read_line(&mut line).unwrap() > 0 {
+                if line.contains("\"hello\"") {
+                    writeln!(w, r#"{{"kind":"hello","version":1}}"#).unwrap();
+                } else {
+                    s2.lock().unwrap().push(line.clone());
+                    if line.contains("govern_game_mode_net_qos") {
+                        net_qos_seen += 1;
+                        if net_qos_seen >= 3 {
+                            writeln!(w, r#"{{"kind":"error","message":"policy refused"}}"#).unwrap();
+                            line.clear();
+                            continue;
+                        }
+                    }
+                    writeln!(w, r#"{{"kind":"ok"}}"#).unwrap();
+                }
+                line.clear();
+            }
+        });
+
+        // Single refresh reconnects once immediately to server #2.
+        client.refresh(&lease);
+        assert!(client.conn.is_some());
+        assert_eq!(accepts2.load(Ordering::Relaxed), 1);
+        assert_eq!(seen2.lock().unwrap().len(), 3);
+
+        // Structured PortcullisResp::Error keeps connection open and sends remaining ops without reconnect.
+        client.refresh(&lease);
+        assert!(client.conn.is_some());
+        assert_eq!(accepts2.load(Ordering::Relaxed), 1);
+        assert!(seen2.lock().unwrap().len() >= 6);
+        drop(client);
+        h2.join().unwrap();
+    }
+
+    #[test]
+    fn memfed_client_reconnects_once_on_refresh_and_does_not_retry_denied() {
+        let dir = ShortTempDir::new("mem");
+        let sock = dir.path().join("m.sock");
+        let lease = sample_lease();
+
+        let l1 = rebind(&sock);
+        let h1 = thread::spawn(move || {
+            let (mut s, _) = l1.accept().unwrap();
+            let req: MemfedRequest = read_frame(&mut s).unwrap().unwrap();
+            assert!(matches!(req, MemfedRequest::SetTierWeights { lease_id: 77, .. }));
+            write_frame(&mut s, &MemfedReply::Ok { lease_id: 77, expires_in_ms: 8_000, active_overrides: 3 }).unwrap();
+        });
+
+        let mut client = MemfedClient::new(&sock);
+        client.apply(&lease);
+        assert!(client.conn.is_some());
+        h1.join().unwrap();
+
+        let l2 = rebind(&sock);
+        let accepts2 = Arc::new(AtomicUsize::new(0));
+        let a2 = Arc::clone(&accepts2);
+        let h2 = thread::spawn(move || {
+            let (mut s, _) = l2.accept().unwrap();
+            a2.fetch_add(1, Ordering::Relaxed);
+            let r1: MemfedRequest = read_frame(&mut s).unwrap().unwrap();
+            assert!(matches!(r1, MemfedRequest::SetTierWeights { lease_id: 77, .. }));
+            write_frame(&mut s, &MemfedReply::Ok { lease_id: 77, expires_in_ms: 8_000, active_overrides: 3 }).unwrap();
+
+            let r2: MemfedRequest = read_frame(&mut s).unwrap().unwrap();
+            assert!(matches!(r2, MemfedRequest::SetTierWeights { lease_id: 77, .. }));
+            write_frame(&mut s, &MemfedReply::Denied { reason: "policy".into() }).unwrap();
+        });
+
+        client.refresh(&lease);
+        assert!(client.conn.is_some());
+        assert_eq!(accepts2.load(Ordering::Relaxed), 1);
+
+        client.refresh(&lease);
+        assert!(client.conn.is_some());
+        assert_eq!(accepts2.load(Ordering::Relaxed), 1);
+        h2.join().unwrap();
+    }
+
+    #[test]
+    fn praecod_client_reconnects_once_on_refresh_and_does_not_retry_rejected() {
+        let dir = ShortTempDir::new("prae");
+        let sock = dir.path().join("pr.sock");
+        let lease = sample_lease();
+
+        let l1 = rebind(&sock);
+        let h1 = thread::spawn(move || {
+            let (s, _) = l1.accept().unwrap();
+            let mut c = AqConn::wrap(s).unwrap();
+            let msg = c.recv_message().unwrap();
+            assert_eq!(msg.op, PRAECO_OP_GAME_MODE_LEASE);
+            let mut rep = Vec::with_capacity(9);
+            rep.push(PRAECO_STATUS_OK);
+            rep.extend_from_slice(&77u64.to_le_bytes());
+            c.send_message(CLASS_NOTIFY, PRAECO_OP_GAME_MODE_LEASE, flag::IS_RESPONSE, &rep).unwrap();
+        });
+
+        let mut client = PraecodClient::new(&sock);
+        client.apply(&lease);
+        assert!(client.conn.is_some());
+        h1.join().unwrap();
+
+        let l2 = rebind(&sock);
+        let accepts2 = Arc::new(AtomicUsize::new(0));
+        let a2 = Arc::clone(&accepts2);
+        let h2 = thread::spawn(move || {
+            let (s, _) = l2.accept().unwrap();
+            a2.fetch_add(1, Ordering::Relaxed);
+            let mut c = AqConn::wrap(s).unwrap();
+            let m1 = c.recv_message().unwrap();
+            assert_eq!(m1.op, PRAECO_OP_GAME_MODE_LEASE);
+            let mut ok_rep = Vec::with_capacity(9);
+            ok_rep.push(PRAECO_STATUS_OK);
+            ok_rep.extend_from_slice(&77u64.to_le_bytes());
+            c.send_message(CLASS_NOTIFY, PRAECO_OP_GAME_MODE_LEASE, flag::IS_RESPONSE, &ok_rep).unwrap();
+
+            // Non-OK status keeps Aqueduct connection open and does not reconnect/retry.
+            let m2 = c.recv_message().unwrap();
+            assert_eq!(m2.op, PRAECO_OP_GAME_MODE_LEASE);
+            let mut rej = Vec::with_capacity(9);
+            rej.push(1);
+            rej.extend_from_slice(&77u64.to_le_bytes());
+            c.send_message(CLASS_NOTIFY, PRAECO_OP_GAME_MODE_LEASE, flag::IS_RESPONSE, &rej).unwrap();
+        });
+
+        client.refresh(&lease);
+        assert!(client.conn.is_some());
+        assert_eq!(accepts2.load(Ordering::Relaxed), 1);
+
+        client.refresh(&lease);
+        assert!(client.conn.is_some());
+        assert_eq!(accepts2.load(Ordering::Relaxed), 1);
+        h2.join().unwrap();
+    }
+
+    #[test]
+    fn choragusd_client_reconnects_once_on_refresh_and_does_not_retry_denied() {
+        let dir = ShortTempDir::new("cho");
+        let sock = dir.path().join("c.sock");
+        let lease = sample_lease();
+
+        let l1 = rebind(&sock);
+        let h1 = thread::spawn(move || {
+            let (mut s, _) = l1.accept().unwrap();
+            let r1: ChoragusRequest = read_frame(&mut s).unwrap().unwrap();
+            assert!(matches!(r1, ChoragusRequest::AcquireLease { lease_id: 77, .. }));
+            write_frame(&mut s, &ChoragusReply::LeaseOk { lease_id: 77, expires_in_ms: 8_000, affected_streams: 1, target_fill_frames: 256 }).unwrap();
+        });
+
+        let mut client = ChoragusdClient::new(&sock);
+        client.apply(&lease);
+        assert!(client.conn.is_some());
+        h1.join().unwrap();
+
+        let l2 = rebind(&sock);
+        let accepts2 = Arc::new(AtomicUsize::new(0));
+        let a2 = Arc::clone(&accepts2);
+        let h2 = thread::spawn(move || {
+            let (mut s, _) = l2.accept().unwrap();
+            a2.fetch_add(1, Ordering::Relaxed);
+            let r1: ChoragusRequest = read_frame(&mut s).unwrap().unwrap();
+            assert!(matches!(r1, ChoragusRequest::RefreshLease { lease_id: 77, .. }));
+            write_frame(&mut s, &ChoragusReply::LeaseOk { lease_id: 77, expires_in_ms: 8_000, affected_streams: 1, target_fill_frames: 256 }).unwrap();
+
+            let r2: ChoragusRequest = read_frame(&mut s).unwrap().unwrap();
+            assert!(matches!(r2, ChoragusRequest::RefreshLease { lease_id: 77, .. }));
+            write_frame(&mut s, &ChoragusReply::Denied { reason: "policy".into() }).unwrap();
+        });
+
+        client.refresh(&lease);
+        assert!(client.conn.is_some());
+        assert_eq!(accepts2.load(Ordering::Relaxed), 1);
+
+        client.refresh(&lease);
+        assert!(client.conn.is_some());
+        assert_eq!(accepts2.load(Ordering::Relaxed), 1);
+        h2.join().unwrap();
+    }
+
+    #[test]
+    fn call_with_reconnect_tries_at_most_once_when_both_connections_fail() {
+        let dir = ShortTempDir::new("bound");
+        let sock = dir.path().join("b.sock");
+        let l = rebind(&sock);
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let a = Arc::clone(&accepts);
+        let (tx, rx) = mpsc::channel();
+        let h = thread::spawn(move || {
+            for _ in 0..2 {
+                let (s, _) = l.accept().unwrap();
+                a.fetch_add(1, Ordering::Relaxed);
+                drop(s);
+            }
+            let _ = tx.send(());
+        });
+
+        let mut conn = Some(connect_unix(&sock).unwrap());
+        let res = call_with_reconnect(
+            &mut conn,
+            || connect_unix(&sock),
+            |s| {
+                write_frame(s, &MemfedRequest::Ping).map_err(RpcError::Transport)?;
+                match read_frame::<MemfedReply, _>(s).map_err(RpcError::Transport)? {
+                    Some(_) => Ok(()),
+                    None => Err(RpcError::Transport(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "eof",
+                    ))),
+                }
+            },
+        );
+        assert!(res.is_err());
+        assert!(conn.is_none());
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(accepts.load(Ordering::Relaxed), 2, "initial connect + at most 1 retry");
+        h.join().unwrap();
     }
 }

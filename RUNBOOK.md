@@ -6127,3 +6127,4 @@ Each gate holds `/private/tmp/vaahana-mac-heavy.lock`, clones a sparse `.raw` di
 | `scripts/game-mode-av-shm-vm-check.sh` | `arm64` | `choragusd --gamemode --moderamen-uid 65059`, `frescod` `KEEP_SCREEN_ON`/F6 telemetry & sealed SHM |
 | `scripts/game-mode-commission-vm-check.sh` | `arm64` | Fresh-host commissioning (`devfs` 34, idempotent `moderamen-service.sh`, `check-policy`, `portcullisd --dry-run`, `uid=65059` `moderamend`) |
 | `scripts/game-mode-jailed-boot-vm-check.sh` | `arm64` | Real `atrium-jaild` + `portcullisd` + `atrium-portcullisd-bootstrap` supervising jailed `atrium-moderamend` under Phase 2 `ATRIUM` + `Laminar` kernel, `kill -9` revert & auto-restart socket inode continuity |
+| `scripts/game-mode-downstream-restart-vm-check.sh` | `arm64` | Downstream crash+restart (`kill -9` `praecod`, `memfed`, `choragusd`, `frescod::game_mode`) immediate reconnect & re-sync within one refresh tick + clean release revert/flush |

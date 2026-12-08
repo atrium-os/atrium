@@ -16,6 +16,7 @@ path = "src/bin/praecod.rs"
 
 [dependencies]
 aqueduct        = { path = "../aqueduct" }
+atrium-listen   = { path = "../atrium-listen" }
 libc            = "0.2"
 portcullis-peer = { path = "../portcullis/portcullis-peer" }
 serde           = { version = "1", features = ["derive"] }

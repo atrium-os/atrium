@@ -67,6 +67,12 @@ source = "/var/run/atrium/memfed"
 dest   = "var/run/atrium/memfed"
 kind   = "rw_nullfs"
 
+[[sockets]]
+path  = "/var/run/atrium/memfed/memfed-ctl.sock"
+owner = 50091   # _memfed
+group = 50091
+mode  = "0666"
+
 [exec]
 path = "/usr/local/bin/atrium-memfed"
 argv = ["atrium-memfed", "--arm", "--broker", "/atrium/sockets/portcullis.sock",

@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -1314,20 +1314,34 @@ fn handle_ctl_client(
     }
 }
 
-fn spawn_ctl_listener(sock: &Path, state: Arc<(Mutex<OverrideTable>, Condvar)>) {
+fn bind_ctl_listener_with<F>(
+    sock: &Path,
+    acquire: F,
+) -> std::io::Result<(std::os::unix::net::UnixListener, atrium_listen::Origin)>
+where
+    F: FnOnce(&Path) -> std::io::Result<(std::os::unix::net::UnixListener, atrium_listen::Origin)>,
+{
     if let Some(parent) = sock.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
     }
-    let _ = std::fs::remove_file(sock);
-    let listener = match UnixListener::bind(sock) {
-        Ok(l) => l,
+    let (listener, origin) = acquire(sock)?;
+    if origin == atrium_listen::Origin::Bound {
+        let _ = std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o666));
+    }
+    Ok((listener, origin))
+}
+
+fn spawn_ctl_listener(sock: &Path, state: Arc<(Mutex<OverrideTable>, Condvar)>) {
+    let (listener, origin) = match bind_ctl_listener_with(sock, |p| atrium_listen::listener(p)) {
+        Ok(r) => r,
         Err(e) => {
             eprintln!("memfed: bind ctl socket {}: {e}", sock.display());
             return;
         }
     };
-    let _ = std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o666));
-    eprintln!("memfed: listening for tier-weight leases on {}", sock.display());
+    eprintln!("memfed: listening for tier-weight leases on {} ({origin:?})", sock.display());
 
     std::thread::spawn(move || {
         let next_conn = AtomicU64::new(1);
@@ -1469,5 +1483,73 @@ mod ctl_tests {
         assert!(!check_pressure_saturation(15, PRESSURE_MAX_JAILS_V1));
         assert!(check_pressure_saturation(16, PRESSURE_MAX_JAILS_V1));
         assert!(!check_pressure_saturation(8, PRESSURE_MAX_JAILS));
+    }
+
+    #[test]
+    fn ctl_listener_preserves_inherited_mode_and_inode_and_sets_0666_when_bound() {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::path::PathBuf::from("/tmp").join(format!("memfed-listen-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Inherited path: must NOT unlink/rebind or overwrite supervisor permissions (0o600).
+        let inh_path = dir.join("inherited.sock");
+        let prebound = UnixListener::bind(&inh_path).unwrap();
+        std::fs::set_permissions(&inh_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let ino_before = std::fs::metadata(&inh_path).unwrap().ino();
+        let _pending_client = UnixStream::connect(&inh_path).unwrap();
+
+        let (adopted, origin) = bind_ctl_listener_with(&inh_path, |_| {
+            Ok((prebound, atrium_listen::Origin::Inherited))
+        })
+        .unwrap();
+        assert_eq!(origin, atrium_listen::Origin::Inherited);
+        let md_after = std::fs::metadata(&inh_path).unwrap();
+        assert_eq!(md_after.ino(), ino_before, "inherited socket must not be unlinked/rebound");
+        assert_eq!(
+            md_after.permissions().mode() & 0o777,
+            0o600,
+            "inherited socket permissions must not be overwritten to 0o666"
+        );
+        adopted.accept().expect("pre-connected client must remain queued");
+
+        // Fresh Bound path: uses real atrium_listen::listener fallback and sets 0o666.
+        let bound_path = dir.join("bound.sock");
+        let (_bound, bound_origin) =
+            bind_ctl_listener_with(&bound_path, |p| atrium_listen::listener(p)).unwrap();
+        assert_eq!(bound_origin, atrium_listen::Origin::Bound);
+        assert_eq!(
+            std::fs::metadata(&bound_path).unwrap().permissions().mode() & 0o777,
+            0o666
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memfed_service_manifest_socket_matches_default_ctl_sock() {
+        let manifest = include_str!("../etc/services.d/51-atrium-memfed.toml");
+        let mut in_sockets = false;
+        let mut socket_paths = Vec::new();
+        for raw in manifest.lines() {
+            let line = raw.trim();
+            if line.starts_with('[') {
+                in_sockets = line == "[[sockets]]";
+                continue;
+            }
+            if in_sockets && line.starts_with("path") {
+                if let Some((_, rhs)) = line.split_once('=') {
+                    let val = rhs.trim().trim_matches('"');
+                    socket_paths.push(val.to_string());
+                }
+            }
+        }
+        assert_eq!(
+            socket_paths,
+            vec![DEFAULT_CTL_SOCK.to_string()],
+            "51-atrium-memfed.toml [[sockets]] must match memfed DEFAULT_CTL_SOCK"
+        );
     }
 }

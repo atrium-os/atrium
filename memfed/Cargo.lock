@@ -18,6 +18,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "atrium-listen"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "atrium-types"
 version = "0.1.0"
 
@@ -264,6 +271,7 @@ checksum = "88904434abc2901f197fe8cc55f0445e7ded921dba5911dad2e2b39b48e663c4"
 name = "memfed"
 version = "0.1.0"
 dependencies = [
+ "atrium-listen",
  "libc",
  "portcullis-ipc",
  "portcullis-jail",

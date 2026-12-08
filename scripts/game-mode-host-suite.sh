@@ -16,8 +16,8 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # Expected checks:
-#   1  minimum VM script count guard (>= 12 scripts)
-#   N  sh -n per discovered scripts/game-mode-*-vm-check.sh (>= 12)
+#   1  minimum VM script count guard (>= 13 scripts)
+#   N  sh -n per discovered scripts/game-mode-*-vm-check.sh (>= 13)
 #   2  sh -n for scripts/moderamen-service.sh and scripts/lyra-service.sh
 #   20 host cargo test --offline runs (including jaild-policy, portcullisd --lib, tessera-tools)
 #   2  standalone rustc --edition 2021 --test runs (frescod game_mode + frame_stats)
@@ -33,7 +33,7 @@ for s in "$ROOT"/scripts/game-mode-*-vm-check.sh; do
     VM_COUNT=$((VM_COUNT + 1))
 done
 
-MIN_VM_SCRIPTS=12
+MIN_VM_SCRIPTS=13
 EXPECTED_VM_CHECKS="$VM_COUNT"
 if [ "$EXPECTED_VM_CHECKS" -lt "$MIN_VM_SCRIPTS" ]; then
     EXPECTED_VM_CHECKS="$MIN_VM_SCRIPTS"
@@ -348,6 +348,8 @@ if not has_mount(m_memd, "/var/run/atrium/moderamen-status", "ro_nullfs"):
 m_memf = load_toml("memfed/etc/services.d/51-atrium-memfed.toml")
 if not has_mount(m_memf, "/var/run/atrium/memfed", "rw_nullfs"):
     errors.append("51-atrium-memfed.toml: missing rw_nullfs mount /var/run/atrium/memfed")
+if not has_socket(m_memf, "/var/run/atrium/memfed/memfed-ctl.sock", 50091, 50091, "0666"):
+    errors.append("51-atrium-memfed.toml: missing memfed-ctl.sock pre-bind (50091:50091 0666)")
 
 # 6. forum-wm
 m_wm = load_toml("portcullis/ostiarius/etc/session.d/org.atrium.forum-wm.toml")
@@ -473,6 +475,7 @@ for ref in [
     "scripts/lyra-service.sh",
     "scripts/game-mode-commission-vm-check.sh",
     "scripts/game-mode-jailed-boot-vm-check.sh",
+    "scripts/game-mode-downstream-restart-vm-check.sh",
 ]:
     if ref not in runbook:
         errors.append(f"RUNBOOK.md missing reference to {ref}")

@@ -14,8 +14,29 @@
 //! notification action (tabula.md §5.3).
 
 use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixListener;
+use std::os::unix::fs::PermissionsExt;
 use std::process::ExitCode;
+
+fn bind_praeco_listener_with<F>(
+    sock: &std::path::Path,
+    acquire: F,
+) -> std::io::Result<(std::os::unix::net::UnixListener, atrium_listen::Origin)>
+where
+    F: FnOnce(
+        &std::path::Path,
+    ) -> std::io::Result<(std::os::unix::net::UnixListener, atrium_listen::Origin)>,
+{
+    if let Some(parent) = sock.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let (listener, origin) = acquire(sock)?;
+    if origin == atrium_listen::Origin::Bound {
+        let _ = std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o666));
+    }
+    Ok((listener, origin))
+}
 
 fn main() -> ExitCode {
     let sock = std::env::var("PRAECO_SOCKET").unwrap_or_else(|_| "/var/run/atrium/praecod.sock".into());
@@ -27,9 +48,11 @@ fn main() -> ExitCode {
             let (uid, name) = s.trim().split_once(':')?;
             Some((uid.parse().ok()?, name.to_string())).filter(|(_, n): &(u32, String)| !n.is_empty())
         }).collect();
-    let _ = std::fs::remove_file(&sock);
-    let listener = match UnixListener::bind(&sock) {
-        Ok(l) => l,
+    let (listener, _origin) = match bind_praeco_listener_with(
+        std::path::Path::new(&sock),
+        |p| atrium_listen::listener(p),
+    ) {
+        Ok(r) => r,
         Err(e) => {
             eprintln!("praecod: bind {sock}: {e}");
             return ExitCode::FAILURE;
@@ -98,4 +121,53 @@ fn main() -> ExitCode {
         });
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bind_praeco_listener_with;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    #[test]
+    fn praeco_listener_preserves_inherited_mode_and_inode_and_sets_0666_when_bound() {
+        let dir = std::path::PathBuf::from("/tmp")
+            .join(format!("praecod-listen-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Inherited path: preserve existing inode, 0o600 mode, and queued backlog clients.
+        let inh_path = dir.join("inherited.sock");
+        let prebound = UnixListener::bind(&inh_path).unwrap();
+        std::fs::set_permissions(&inh_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let ino_before = std::fs::metadata(&inh_path).unwrap().ino();
+        let _pending_client = UnixStream::connect(&inh_path).unwrap();
+
+        let (adopted, origin) = bind_praeco_listener_with(&inh_path, |_| {
+            Ok((prebound, atrium_listen::Origin::Inherited))
+        })
+        .unwrap();
+        assert_eq!(origin, atrium_listen::Origin::Inherited);
+        let md_after = std::fs::metadata(&inh_path).unwrap();
+        assert_eq!(md_after.ino(), ino_before, "inherited socket must not be unlinked/rebound");
+        assert_eq!(
+            md_after.permissions().mode() & 0o777,
+            0o600,
+            "inherited socket permissions must not be overwritten to 0o666"
+        );
+        adopted.accept().expect("pre-connected client must remain queued");
+
+        // Bound path: uses real atrium_listen::listener fallback and sets 0o666.
+        let bound_path = dir.join("bound.sock");
+        let (_bound, bound_origin) =
+            bind_praeco_listener_with(&bound_path, |p| atrium_listen::listener(p)).unwrap();
+        assert_eq!(bound_origin, atrium_listen::Origin::Bound);
+        assert_eq!(
+            std::fs::metadata(&bound_path).unwrap().permissions().mode() & 0o777,
+            0o666
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

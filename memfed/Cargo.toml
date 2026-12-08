@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 libc = "0.2"
+atrium-listen = { path = "../atrium-listen" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The portcullisd app protocol — used in --broker mode to send GovernSetRctl to
