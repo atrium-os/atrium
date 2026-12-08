@@ -844,43 +844,56 @@ proc-macros, build servers, and third-party catalog entries may all be malicious
       `SIGKILL` (status `137` collected via `pdwait(2)`), 2 s wall-clock timeout triggering
       `jaild` `Reap(Kill)`, `0:0:0:0` final `jls -dN` / `mount` / `rctl` /
       `/var/db/atrium/fabrica` teardown, and clean Vaahana VM shutdown.
-- **M2E — Live FreeBSD interactive sheet -> `opifexd` -> `fabrica --jail` -> `jaild` E2E gate
+- **M2E — Live FreeBSD interactive sheet -> real headless `frescod` -> `opifexd` -> `fabrica --jail` -> `jaild` E2E gate
   (`scripts/vm-fabrica-sheet-check.sh`, `opifex-sheet/examples/fresco_sheet_harness.rs`):**
-  - Passed **`fabrica-sheet: 28 ok, 0 failed`** on live FreeBSD 15.2-STABLE (`amd64`, Vaahana)
-    driving the real production `opifex-sheetd` (`_opifexsheet` `65042`), `opifexd` (root,
-    wired with `OPIFEX_FABRICA_*`), `opifex-fetch --dir`, `fabrica rebuild-release --jail`,
-    and live non-dry-run `atrium-jaild serve` (`_fabrica` `65058`, `devfs_ruleset = 22`,
-    `rctl`, signed `c-dev@1` layer):
-    - *Display/activation wire note:* `frescod` currently does not compile on `main` due to
-      an unrelated upstream Vulkan change in `atrium-gpu-app` (`missing field
-      'descriptor_arrays'`); the gate therefore drives `opifex-sheetd` over the exact
-      `fresco-protocol` (`CLASS_DISPLAY`) and `fresco-protocol::activation` (`op::CONSUME` /
-      `purpose::PROMPT`, kernel peer UID + `presenter_uid == 65042`, single-use tokens minted
-      strictly inside active `window_guard`) wire protocol using the test-only
-      `opifex-sheet/examples/fresco_sheet_harness.rs` (zero edits to `opifex-sheet/Cargo.toml`
-      or `opifex-sheet/Cargo.lock`).
+  - `frescod` cross-build for `x86_64-unknown-freebsd` unblocked (`0bc6b1a` for
+    `atrium-gpu-app/src/session/graphics.rs` and `frescod/src/{main.rs,split.rs,drag.rs,socket_server.rs}`,
+    plus `frescod/Cargo.lock` sync for `--locked` builds; `atrium-gpu-app` host tests: `9/9`
+    default, `11/11` `--features graphics`; `licence-audit.py frescod atrium-gpu-app`: `206`
+    crate versions, `0` failing, `0` not checked; `opifex-sheet/Cargo.toml` and
+    `opifex-sheet/Cargo.lock` untouched).
+  - Passed **`fabrica-sheet: 28 ok, 0 failed`** on live FreeBSD 15.2-STABLE (`amd64`, Vaahana,
+    `USE_REAL_FRESCOD=1` default) driving **real headless `frescod`** (`FRESCOD_SPLIT=0`,
+    `FRESCOD_RENDERER=compute`, `800x600`, `FRESCOD_INJECT_ACTIVATION=1`,
+    `FRESCOD_TOKEN_LIFE_MS=15000`, staged IBM Plex Sans & Phosphor fonts), production
+    `opifex-sheetd` (`_opifexsheet` `65042`), `opifexd` (root, wired with `OPIFEX_FABRICA_*`),
+    `opifex-fetch --dir`, `fabrica rebuild-release --jail`, and live non-dry-run
+    `atrium-jaild serve` (`_fabrica` `65058`, `devfs_ruleset = 22`, `rctl`, signed `c-dev@1`
+    layer); `USE_REAL_FRESCOD=0` remains supported for the `fresco_sheet_harness` wire-protocol
+    mode (also `28` checks), and VM ownership is hardened (`VM_ALREADY_UP=1` support plus
+    refusal to take over/stop an existing Vaahana VM):
     - *Direct `opifexd` negative controls (3 checks):* unprivileged `alice` (`1011`) denied
       (`"install sheet"`), stale `manifest_sha256` denied (`"catalog changed"`), and
       `org.atrium.fabricanosrc` without provenance denied (`"source not published"`).
-    - *Interactive 3-row `VerifiedMatch` (`org.atrium.fabricasheet`, `alice` `1011`, 8 checks):*
-      3 rows logged (`install`, `rebuild`, `notnow`), `"Rebuild from source"` and `"Source:"`
-      rendered, `window_guard` covers all 3 rows, uncounted click (`CLICK RX RY 0`) rejected
-      by `opifex-sheetd` (`"didn't count"` redraw, zero `opifexd` call, not installed),
-      counted click (`CLICK RX RY 1`) spends real `PROMPT` token (`presenter_uid=65042`),
-      `opifexd` logs `uid 65042: RebuildSourceApproved -> ok` after live `atrium-jaild` build
-      (`rctl`, `ruleset 22`, `pdfork`, `RemoveJail`), `opifex-sheetd` replies `Installed`,
-      installed `/var/lib/atrium/apps/org.atrium.fabricasheet/bin/fabricasheet` executes
-      `fabricasheet-verified file=/src/main.c`, `installed.toml` records `installed_by = 1011`,
-      and `atrium.toml.sig` matches publisher sig byte-for-byte.
-    - *Interactive 3-row Trojaned `Diverged` (`org.atrium.fabricadiv`, `bob` `1012`, 4 checks):*
-      published binary compiled from `"trojan-binary"` against honest pinned mirror tarball
-      `"honest-source"`; counted click triggers live jailed rebuild -> `Diverged` -> `opifexd`
-      logs `uid 65042: RebuildSourceApproved -> error: ... source rebuild diverged` and fails
-      closed; `opifex-sheetd` replies `Failed` (`diverged`); neither `org.atrium.fabricadiv`
-      nor `dev.local.org.atrium.fabricadiv` exists under `/var/lib/atrium/apps`.
+    - *Interactive 3-row `VerifiedMatch` (`org.atrium.fabricasheet`, `alice` `1011`, 7 checks):*
+      3 rows logged (`install=44,193 rebuild=44,233 notnow=44,273`), pristine 3-row PNG
+      rendered by real `frescod` and visually verified (`scratch/fabrica-sheet/sheet-3row.png`,
+      valid `800x600` PNG differing from blank desktop: crisp Phosphor package `AppMark`,
+      `"Source: mirror.example/fabricasheet-1.0.0.tar.gz@1111111111…"`, single `accent_fill`
+      CTA on `Install` with download icon, secondary `Rebuild from source` button with Phosphor
+      hammer icon, default focus ring on `Not now`, zero clipping/overlaps/tofu), zero
+      font/frame errors, post-settle counted pointer click (`rebuild=44,233`) passed real
+      `frescod` `PROMPT` guard -> `opifexd` logged `uid 65042: RebuildSourceApproved -> ok`
+      after live `atrium-jaild` build (`rctl`, `ruleset 22`, `pdfork`, `RemoveJail`),
+      `opifex-sheetd` replied `Installed`, installed
+      `/var/lib/atrium/apps/org.atrium.fabricasheet/bin/fabricasheet` executed
+      `fabricasheet-verified file=/src/main.c`, `installed.toml` recorded
+      `installed_by = 1011`, and `atrium.toml.sig` matched publisher sig byte-for-byte.
+    - *Interactive 3-row Trojaned `Diverged` + real `frescod` `STILL_NS` guard rejection
+      (`org.atrium.fabricadiv`, `bob` `1012`, 5 checks):* published binary compiled from
+      `"trojan-binary"` against honest pinned mirror tarball `"honest-source"`; 3 rows logged
+      (`rebuild=44,233`); early `Up`+`Enter` press injected before `frescod`'s 500 ms `STILL_NS`
+      guard stillness window settled was rejected by real `frescod` (`a press on Install not
+      counted: Refused { reason: 7 }` `OBSCURED`, zero new `opifexd` calls, not installed);
+      post-settle counted pointer press triggered live jailed rebuild -> `Diverged` -> `opifexd`
+      logged `uid 65042: RebuildSourceApproved -> error: ... source rebuild diverged` and failed
+      closed (`Failed: diverged`); neither `org.atrium.fabricadiv` nor
+      `dev.local.org.atrium.fabricadiv` exists under `/var/lib/atrium/apps`.
     - *Interactive 2-row no-provenance sheet (`org.atrium.fabricanosrc`, `alice`, 2 checks):*
-      strictly 2 rows logged (no `rebuild=`), `"Rebuild from source"` absent (`"Source: not
-      published"` rendered), counted `Not now` returns `Declined`, nothing installed.
+      strictly 2 rows logged (no `rebuild=`), visually verified
+      `scratch/fabrica-sheet/sheet-2row.png` (`"Source: not published"`, `Install` + `Not now`
+      with default focus ring, `"Rebuild from source"` absent), counted pointer click on
+      `Not now` returned `Declined`, nothing installed.
     - *Zero-leak teardown (1 check + clean VM exit):* `0:0:0:0:0` (`0` `system-fabrica-*`
       jails, `0` `nullfs` mounts, `0` `rctl` rules, `0` `/var/db/atrium/fabrica/*` dirs, `0`
       `/var/db/atrium/opifex/rebuild/job-*` dirs) and clean Vaahana shutdown (`pgrep -a
@@ -990,14 +1003,17 @@ proc-macros, build servers, and third-party catalog entries may all be malicious
     `jaild-policy` (14 unit + 4 `deploy_merge`), `opifex-catalog` (35 unit, incl. optional
     `archive_sha256`), and `opifex` (53 lib + 1 `opifex` bin + 5 `opifexd` bin + 10
     `source_rebuild` + 35 `daemon` + 16 other integration), plus `opifex-sheet` (20 lib + 5
-    `opifex-sheetd`, **241 total**); 0 warnings under `RUSTFLAGS="-D warnings"`;
-    `python3 scripts/licence-audit.py portcullis` and `opifex-sheet` clean (0 failing, 0 new
-    external crates); host CI recipe + publish pipeline gate `scripts/fabrica-recipes-check.sh`
-    (`85 ok, 0 failed`); FreeBSD guest gates `scripts/vm-fabrica-check.sh`, live
-    non-dry-run `jaild` gate `scripts/vm-fabrica-m2-check.sh` (**36 ok, 0 failed**), live
-    signed `rust@1.100.1` Cargo jailed-rebuild gate `scripts/vm-fabrica-rust-check.sh`
-    (**26 ok, 0 failed**), and live interactive sheet E2E gate
-    `scripts/vm-fabrica-sheet-check.sh` (**28 ok, 0 failed**).
+    `opifex-sheetd`, **241 total**) and `atrium-gpu-app` (`9/9` default, `11/11` `--features
+    graphics`); 0 warnings under `RUSTFLAGS="-D warnings"` in `portcullis`/`opifex-sheet`;
+    `python3 scripts/licence-audit.py portcullis`, `opifex-sheet`, `atrium-gpu-app`, and
+    `frescod` clean (`0` failing, `0` not checked); host CI recipe + publish pipeline gate
+    `scripts/fabrica-recipes-check.sh` (`85 ok, 0 failed`); FreeBSD guest gates
+    `scripts/vm-fabrica-check.sh`, live non-dry-run `jaild` gate
+    `scripts/vm-fabrica-m2-check.sh` (**36 ok, 0 failed**), live signed `rust@1.100.1` Cargo
+    jailed-rebuild gate `scripts/vm-fabrica-rust-check.sh` (**26 ok, 0 failed**), and live
+    interactive sheet E2E gate `scripts/vm-fabrica-sheet-check.sh` (**28 ok, 0 failed**
+    against **real headless `frescod`**, `USE_REAL_FRESCOD=1`, with visually verified 3-row
+    and 2-row PNG renders).
   - **Hostkey `amd64` KVM (`ATRIUM-NODEBUG #0 atrium-os-456c30b0356c`, FreeBSD `16.0-CURRENT`):**
     with `kern.racct.enable=1` and live `security.jail.param.sysfil.mode` enforcing
     `[sysfil_class_modes] develop = 2`, all three Fabrica gates passed **149/149**
@@ -1008,15 +1024,12 @@ proc-macros, build servers, and third-party catalog entries may all be malicious
 
 ### 8.2 Remaining work
 
-- Run `scripts/vm-fabrica-rust-check.sh` (`VM_ALREADY_UP=1`) on Hostkey Atrium `16.0-CURRENT`
-  `ATRIUM-NODEBUG` (live `jail-sysfil` `[sysfil_class_modes] develop = 2` enforcement across
-  real `rustc`/`cargo` build jails) and on `aarch64` (`RUST_LAYER_TREE=...` from
+- Run `scripts/vm-fabrica-rust-check.sh` (`VM_ALREADY_UP=1`) and re-run
+  `USE_REAL_FRESCOD=1 scripts/vm-fabrica-sheet-check.sh` (`VM_ALREADY_UP=1`) on Hostkey
+  Atrium `16.0-CURRENT` `ATRIUM-NODEBUG` (live `jail-sysfil` `[sysfil_class_modes] develop = 2`
+  enforcement across real `rustc`/`cargo` build jails and real headless `frescod`), plus
+  `vm-fabrica-rust-check.sh` on `aarch64` (`RUST_LAYER_TREE=...` from
   `scripts/layers/build-rust-layer.sh`).
-- Re-run the interactive `opifex-sheetd` E2E flow against real `frescod` once the unrelated
-  upstream Vulkan breakage in `atrium-gpu-app` (`missing field 'descriptor_arrays'`) is
-  resolved (until then, `scripts/vm-fabrica-sheet-check.sh` exercises the exact real
-  `fresco-protocol` + `activation::op::CONSUME` wire protocol via
-  `opifex-sheet/examples/fresco_sheet_harness.rs`).
 - Freeze the v1 `recipe.toml` schema and split third-party community recipes into
   `atrium-os/fabrica-recipes` once third-party submissions begin (keeping
   `portcullis/fabrica` and first-party `recipes/org.atrium.*` recipes in `atrium-os/atrium`).

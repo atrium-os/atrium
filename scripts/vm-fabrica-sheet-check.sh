@@ -1,20 +1,30 @@
 #!/bin/sh
 # Live FreeBSD E2E gate for the interactive Fabrica source-rebuild loop:
 #   opifex-sheetd (_opifexsheet 65042)
-#     -> fresco_sheet_harness (real fresco-protocol + activation PROMPT token)
+#     -> real headless frescod (USE_REAL_FRESCOD=1, default) OR
+#        fresco_sheet_harness (USE_REAL_FRESCOD=0)
 #     -> opifexd (Request::RebuildSourceApproved, root, OPIFEX_FABRICA_*)
 #     -> opifex-fetch --dir <mirror> (Phase 1 verified archive_sha256 fetch)
 #     -> fabrica rebuild-release --jail
 #     -> atrium-jaild serve (_fabrica 65058, vnet=new, devfs_ruleset=22, rctl)
 #
-# Runs on the HOST (boots Vaahana if needed and shuts it down cleanly on EXIT):
+# Runs on the HOST (boots Vaahana if VM_ALREADY_UP!=1 and shuts it down cleanly
+# on EXIT/INT/TERM; refuses to touch or stop an already-running Vaahana VM):
 #
-#   ARCH=amd64 sh scripts/vm-fabrica-sheet-check.sh
+#   ARCH=amd64 sh scripts/vm-fabrica-sheet-check.sh [out-dir]
+#   ARCH=amd64 USE_REAL_FRESCOD=0 sh scripts/vm-fabrica-sheet-check.sh
+#
+# Optional overrides:
+#   USE_REAL_FRESCOD=1|0         1 (default): real headless frescod + PNG capture;
+#                                0: fresco_sheet_harness wire-protocol harness.
+#   VM_ALREADY_UP=1              Use an already-running FreeBSD VM without
+#                                booting or stopping it (e.g. Hostkey wrapper).
 #
 # Reference: docs/spec/fabrica.md §5.2, §6, §8.1; docs/spec/opifex.md §7.1, §10.5.
 set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+OUT=${1:-$ROOT/scratch/fabrica-sheet}
 . "$ROOT/scripts/lib/gate.sh"
 gate_begin fabrica-sheet 28
 
@@ -23,6 +33,21 @@ export MEM=${MEM:-2G}
 export SMP=${SMP:-2}
 export VSSH_CONNECT_TIMEOUT=${VSSH_CONNECT_TIMEOUT:-30}
 VM_SSH_PORT=${VM_SSH_PORT:-2222}
+VM_ALREADY_UP=${VM_ALREADY_UP:-0}
+USE_REAL_FRESCOD=${USE_REAL_FRESCOD:-1}
+WX=${WX:-0}
+WY=${WY:-0}
+FRESCOD_HEADLESS_OUTPUTS=${FRESCOD_HEADLESS_OUTPUTS:-800x600}
+FRESCOD_TOKEN_LIFE_MS=${FRESCOD_TOKEN_LIFE_MS:-15000}
+
+case "$VM_ALREADY_UP" in
+    0|1) ;;
+    *) gate_abort "unsupported VM_ALREADY_UP=$VM_ALREADY_UP (expected 0 or 1)" ;;
+esac
+case "$USE_REAL_FRESCOD" in
+    0|1) ;;
+    *) gate_abort "unsupported USE_REAL_FRESCOD=$USE_REAL_FRESCOD (expected 0 or 1)" ;;
+esac
 
 # Source cloud-vm.sh env without polluting positional parameters.
 set -- env
@@ -46,6 +71,7 @@ V() { "$ROOT/scripts/vssh" "$@"; }
 
 PORT_TGT=${CARGO_TARGET_DIR:-$ROOT/portcullis/target}
 SHEET_TGT=${CARGO_TARGET_DIR:-$ROOT/opifex-sheet/target}
+FRESCOD_TGT=${CARGO_TARGET_DIR:-$ROOT/frescod/target}
 
 B="/var/tmp/fabrica-sheet"
 JAILD_DIR="$B/jaild"
@@ -58,6 +84,8 @@ OPIFEX_SOCK="$RUN_DIR/opifex.sock"
 FRESCO_SOCK="$RUN_DIR/fresco.sock"
 ACT_SOCK="$RUN_DIR/activation.sock"
 CTRL_SOCK="$RUN_DIR/control.sock"
+INJECT_SOCK="$RUN_DIR/inject.sock"
+WM_SOCK="$RUN_DIR/wm.sock"
 SHEET_DIR="$B/sheet"
 SHEET_SOCK="$SHEET_DIR/sheet.sock"
 
@@ -76,7 +104,7 @@ cleanup() {
     fi
     if [ "$GUEST_STAGED" = 1 ]; then
         V "env B='$B' JAILD_PID='$JAILD_PID' RUN_DIR='$RUN_DIR' SHEET_DIR='$SHEET_DIR' sh -s" <<'GUEST_CLEANUP' >/dev/null 2>&1 || true
-for pf in "$SHEET_DIR/sheetd.pid" "$RUN_DIR/harness.pid" "$RUN_DIR/opifexd.pid" "$JAILD_PID"; do
+for pf in "$SHEET_DIR/sheetd.pid" "$RUN_DIR/frescod.pid" "$RUN_DIR/harness.pid" "$RUN_DIR/opifexd.pid" "$JAILD_PID"; do
     if [ -s "$pf" ]; then
         pid=$(cat "$pf" 2>/dev/null || true)
         if [ -n "$pid" ]; then
@@ -87,6 +115,7 @@ for pf in "$SHEET_DIR/sheetd.pid" "$RUN_DIR/harness.pid" "$RUN_DIR/opifexd.pid" 
     fi
 done
 pkill -x opifex-sheetd 2>/dev/null || true
+pkill -x frescod 2>/dev/null || true
 pkill -x fresco_sheet_harness 2>/dev/null || true
 pkill -x opifexd 2>/dev/null || true
 for j in $(jls -N name 2>/dev/null | grep '^system-fabrica-' || true); do
@@ -107,7 +136,9 @@ done
 rm -rf "$B" /var/db/atrium/fabrica /var/db/atrium/opifex
 GUEST_CLEANUP
     fi
-    if [ "$VM_BOOTED" = 1 ]; then
+    if [ "$VM_BOOTED" = 1 ] \
+        && [ -f "$VMDIR/vaahana.pid" ] \
+        && kill -0 "$(cat "$VMDIR/vaahana.pid" 2>/dev/null || true)" 2>/dev/null; then
         ARCH="$ARCH" sh "$ROOT/scripts/cloud-vm.sh" down >/dev/null 2>&1 || true
     fi
 }
@@ -157,6 +188,69 @@ ctrl_cmd() {
     V "printf '%s\n' '$1' | nc -N -U '$CTRL_SOCK'" 2>/dev/null | tr -d '\r\n'
 }
 
+inj() {
+    V "printf '%s\n' $(printf "'%s' " "$@") | nc -N -U '$INJECT_SOCK'" >/dev/null
+}
+
+press_xy() {
+    case "${1:-}:${2:-}" in
+        ''|*:|:*|*[!0-9:]*) return 1 ;;
+    esac
+    inj "MOVE $(($1 + WX)) $(($2 + WY))" "BTN 1 1" "BTN 1 0"
+}
+
+verify_png_file() {
+    f=$1
+    [ -s "$f" ] || return 1
+    python3 - "$f" <<'PY'
+import struct, sys
+with open(sys.argv[1], "rb") as fh:
+    data = fh.read(32)
+if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
+    sys.exit(1)
+w, h = struct.unpack(">II", data[16:24])
+if w < 64 or h < 64:
+    sys.exit(1)
+PY
+}
+
+capture_png() {
+    src=$1
+    dst=$2
+    mkdir -p "$(dirname "$dst")" || return 1
+    rm -f "$dst"
+    # shellcheck disable=SC2086
+    scp -q $SSH_OPTS -P "$VM_SSH_PORT" "root@localhost:$src" "$dst" || return 1
+    verify_png_file "$dst"
+}
+
+png_saved_count() {
+    cur=$(V "c=\$(grep -c 'start-trace frescod png-saved' '$B/frescod.log' 2>/dev/null || true); printf '%s\n' \"\${c:-0}\"" 2>/dev/null | tr -d ' \r\n')
+    case "$cur" in
+        ''|*[!0-9]*) echo 0 ;;
+        *) echo "$cur" ;;
+    esac
+}
+
+wait_frescod_sheet_ready() {
+    app_id=$1
+    prev_png=$2
+    i=0
+    while [ "$i" -lt 120 ]; do
+        ready=$(V "c=\$(grep -c 'start-trace frescod png-saved' '$B/frescod.log' 2>/dev/null || true); c=\${c:-0}; \
+            if grep -q 'asking about $app_id ' '$B/sheet.log' 2>/dev/null \
+            && test -s '$B/screen.png' \
+            && [ \"\$c\" -gt '$prev_png' ]; then \
+                echo yes; else echo no; fi" 2>/dev/null | tr -d '\r\n')
+        if [ "$ready" = "yes" ]; then
+            return 0
+        fi
+        sleep 0.5
+        i=$((i + 1))
+    done
+    return 1
+}
+
 wait_sheet_ready() {
     app_id=$1
     win_id=$2
@@ -193,36 +287,61 @@ wait_answer() {
     return 1
 }
 
-echo "=== 0. Host cross-build ($TARGET), VM boot, and SHA-256 staging"
+echo "=== 0. Host cross-build ($TARGET, USE_REAL_FRESCOD=$USE_REAL_FRESCOD), VM boot, and SHA-256 staging"
 (
     cd "$ROOT/portcullis" && \
-    RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build -q --release --target "$TARGET" \
+    RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build --locked -q ${CARGO_OFFLINE:+--offline} --release --target "$TARGET" \
         -p jaild -p fabrica -p opifex \
         --bin atrium-jaild --bin fabrica --bin opifex --bin opifexd \
         --bin opifex-check --bin opifex-fetch
 ) || gate_abort "portcullis cross-build failed for $TARGET"
 LOCK_BAK=$(mktemp) || gate_abort "mktemp failed for Cargo.lock backup"
 cp "$ROOT/opifex-sheet/Cargo.lock" "$LOCK_BAK" || gate_abort "failed to back up opifex-sheet/Cargo.lock"
-(
-    cd "$ROOT/opifex-sheet" && \
-    RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build -q ${CARGO_OFFLINE:+--offline} --release --target "$TARGET" \
-        --bin opifex-sheetd --example fresco_sheet_harness
-)
-SHEET_BUILD_RC=$?
+if [ "$USE_REAL_FRESCOD" = 1 ]; then
+    (
+        cd "$ROOT/opifex-sheet" && \
+        RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build -q ${CARGO_OFFLINE:+--offline} --release --target "$TARGET" \
+            --bin opifex-sheetd
+    )
+    SHEET_BUILD_RC=$?
+else
+    (
+        cd "$ROOT/opifex-sheet" && \
+        RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build -q ${CARGO_OFFLINE:+--offline} --release --target "$TARGET" \
+            --bin opifex-sheetd --example fresco_sheet_harness
+    )
+    SHEET_BUILD_RC=$?
+fi
 cp "$LOCK_BAK" "$ROOT/opifex-sheet/Cargo.lock"
 rm -f "$LOCK_BAK"
 LOCK_BAK=""
 [ "$SHEET_BUILD_RC" -eq 0 ] || gate_abort "opifex-sheet cross-build failed for $TARGET"
-ok "cross-built portcullis (6 bins) and opifex-sheet (opifex-sheetd + fresco_sheet_harness) ($TARGET)"
-
-if [ -f "$VMDIR/vaahana.pid" ] && kill -0 "$(cat "$VMDIR/vaahana.pid" 2>/dev/null || true)" 2>/dev/null; then
-    gate_abort "another Vaahana VM is already running in $VMDIR; refusing to take over or stop it"
+if [ "$USE_REAL_FRESCOD" = 1 ]; then
+    (
+        cd "$ROOT/frescod" && \
+        RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build --locked -q ${CARGO_OFFLINE:+--offline} --release --target "$TARGET" --bin frescod
+    ) || gate_abort "frescod cross-build failed for $TARGET"
+    mkdir -p "$OUT" || gate_abort "mkdir failed for OUT=$OUT"
+    ok "cross-built portcullis (6 bins), opifex-sheetd, and real frescod ($TARGET)"
+else
+    ok "cross-built portcullis (6 bins) and opifex-sheet (opifex-sheetd + fresco_sheet_harness) ($TARGET)"
 fi
-VM_BOOTED=1
-ARCH="$ARCH" MEM="$MEM" SMP="$SMP" sh "$ROOT/scripts/cloud-vm.sh" up >/dev/null \
-    || gate_abort "failed to boot FreeBSD Vaahana VM ($ARCH)"
 
-V "pkill -x opifex-sheetd 2>/dev/null || true; pkill -x fresco_sheet_harness 2>/dev/null || true; pkill -x opifexd 2>/dev/null || true; \
+if [ "$VM_ALREADY_UP" = 1 ]; then
+    V "true" >/dev/null 2>&1 || gate_abort "VM_ALREADY_UP=1 set, but FreeBSD VM is unreachable via vssh"
+else
+    if [ -f "$VMDIR/vaahana.pid" ] && kill -0 "$(cat "$VMDIR/vaahana.pid" 2>/dev/null || true)" 2>/dev/null; then
+        gate_abort "another Vaahana VM is already running in $VMDIR; refusing to take over or stop it"
+    fi
+    if VSSH_CONNECT_TIMEOUT=3 V "true" >/dev/null 2>&1; then
+        gate_abort "another VM is already listening on localhost:$VM_SSH_PORT; refusing to take over or stop it (set VM_ALREADY_UP=1 to target it intentionally)"
+    fi
+    VM_BOOTED=1
+    ARCH="$ARCH" MEM="$MEM" SMP="$SMP" sh "$ROOT/scripts/cloud-vm.sh" up >/dev/null \
+        || gate_abort "failed to boot FreeBSD Vaahana VM ($ARCH)"
+fi
+
+V "pkill -x opifex-sheetd 2>/dev/null || true; pkill -x frescod 2>/dev/null || true; pkill -x fresco_sheet_harness 2>/dev/null || true; pkill -x opifexd 2>/dev/null || true; \
    if [ -s '$JAILD_PID' ]; then kill \"\$(cat '$JAILD_PID')\" 2>/dev/null || true; sleep 0.5; fi; \
    rm -rf '$B' /var/db/atrium/opifex /var/db/atrium/fabrica; \
    install -d -m 0755 -o root -g wheel '$B' '$MIRROR' '$RUN_DIR' '$B/bin' '$B/stage'; \
@@ -234,13 +353,23 @@ for bin in atrium-jaild fabrica opifex opifexd opifex-check opifex-fetch; do
     stage_file "$PORT_TGT/$TARGET/release/$bin" "$B/stage/$bin"
 done
 stage_file "$SHEET_TGT/$TARGET/release/opifex-sheetd" "$B/stage/opifex-sheetd"
-stage_file "$SHEET_TGT/$TARGET/release/examples/fresco_sheet_harness" "$B/stage/fresco_sheet_harness"
+if [ "$USE_REAL_FRESCOD" = 1 ]; then
+    stage_file "$FRESCOD_TGT/$TARGET/release/frescod" "$B/stage/frescod"
+    stage_file "$ROOT/fonts/ibm-plex/IBMPlexSans.ttf" "$B/stage/IBMPlexSans.ttf"
+    stage_file "$ROOT/fonts/phosphor/Phosphor.ttf" "$B/stage/Phosphor.ttf"
+else
+    stage_file "$SHEET_TGT/$TARGET/release/examples/fresco_sheet_harness" "$B/stage/fresco_sheet_harness"
+fi
 stage_file "$ROOT/etc/atrium.devfs.rules" "$B/stage/atrium.devfs.rules"
 stage_file "$ROOT/etc/jaild.policy.toml" "$B/stage/jaild.policy.toml"
-ok "staged all 8 FreeBSD binaries + devfs rules + jaild policy (sha256 verified)"
+if [ "$USE_REAL_FRESCOD" = 1 ]; then
+    ok "staged all 8 FreeBSD binaries + IBM Plex/Phosphor fonts + devfs rules + jaild policy (sha256 verified)"
+else
+    ok "staged all 8 FreeBSD binaries + devfs rules + jaild policy (sha256 verified)"
+fi
 
 echo "=== 1. Guest prerequisites, live atrium-jaild serve, and signed c-dev@1 layer"
-V "env B='$B' JAILD_DIR='$JAILD_DIR' JAILD_SOCK='$JAILD_SOCK' JAILD_STATE='$JAILD_STATE' JAILD_PID='$JAILD_PID' LAYER_ARCH='$LAYER_ARCH' sh -s" <<'GUEST_SETUP' || gate_abort "guest setup failed"
+V "env B='$B' JAILD_DIR='$JAILD_DIR' JAILD_SOCK='$JAILD_SOCK' JAILD_STATE='$JAILD_STATE' JAILD_PID='$JAILD_PID' LAYER_ARCH='$LAYER_ARCH' USE_REAL_FRESCOD='$USE_REAL_FRESCOD' sh -s" <<'GUEST_SETUP' || gate_abort "guest setup failed"
 set -e
 install -d -m 0755 -o root -g wheel /usr/local/bin /usr/local/sbin /usr/local/libexec
 install -m 0755 -o root -g wheel "$B/stage/atrium-jaild" /usr/local/bin/atrium-jaild
@@ -250,7 +379,14 @@ install -m 0755 -o root -g wheel "$B/stage/opifex-fetch" /usr/local/bin/opifex-f
 install -m 0755 -o root -g wheel "$B/stage/opifex-sheetd" /usr/local/bin/opifex-sheetd
 install -m 0755 -o root -g wheel "$B/stage/opifexd" /usr/local/sbin/opifexd
 install -m 0755 -o root -g wheel "$B/stage/opifex-check" /usr/local/libexec/opifex-check
-install -m 0755 -o root -g wheel "$B/stage/fresco_sheet_harness" "$B/bin/fresco_sheet_harness"
+if [ "$USE_REAL_FRESCOD" = 1 ]; then
+    install -m 0755 -o root -g wheel "$B/stage/frescod" "$B/bin/frescod"
+    install -d -m 0755 -o root -g wheel /usr/local/share/fonts/ibm-plex
+    install -m 0644 -o root -g wheel "$B/stage/IBMPlexSans.ttf" /usr/local/share/fonts/ibm-plex/IBMPlexSans.ttf
+    install -m 0644 -o root -g wheel "$B/stage/Phosphor.ttf" /usr/local/share/fonts/ibm-plex/Phosphor.ttf
+else
+    install -m 0755 -o root -g wheel "$B/stage/fresco_sheet_harness" "$B/bin/fresco_sheet_harness"
+fi
 
 # Ensure system/user accounts exist with canonical Atrium UIDs.
 pw groupshow _fabrica >/dev/null 2>&1 || pw groupadd _fabrica -g 65058
@@ -389,11 +525,14 @@ check "live atrium-jaild serve running (dry_run=false) on 0700/0600 root socket"
 LAYER_OK=$(V "/usr/local/bin/opifex layer list | grep -q 'c-dev@1' && test -x /var/lib/atrium/layers/c-dev@1/bin/cmake && echo yes || echo no" | tr -d '\r\n')
 check "signed c-dev@1 toolchain layer installed into /var/lib/atrium/layers/c-dev@1" "yes" "$LAYER_OK"
 
-echo "=== 2. Build & publish 3 signed catalog apps + mirror + start opifexd, harness, opifex-sheetd"
+echo "=== 2. Build & publish 3 signed catalog apps + mirror + start opifexd, display server, opifex-sheetd"
 V "env B='$B' JAILD_SOCK='$JAILD_SOCK' MIRROR='$MIRROR' RUN_DIR='$RUN_DIR' \
     OPIFEX_SOCK='$OPIFEX_SOCK' FRESCO_SOCK='$FRESCO_SOCK' ACT_SOCK='$ACT_SOCK' \
-    CTRL_SOCK='$CTRL_SOCK' SHEET_DIR='$SHEET_DIR' SHEET_SOCK='$SHEET_SOCK' \
-    LAYER_ARCH='$LAYER_ARCH' sh -s" <<'GUEST_CATALOG_AND_DAEMONS' || gate_abort "catalog/daemon setup failed"
+    CTRL_SOCK='$CTRL_SOCK' INJECT_SOCK='$INJECT_SOCK' WM_SOCK='$WM_SOCK' \
+    SHEET_DIR='$SHEET_DIR' SHEET_SOCK='$SHEET_SOCK' \
+    LAYER_ARCH='$LAYER_ARCH' USE_REAL_FRESCOD='$USE_REAL_FRESCOD' \
+    FRESCOD_HEADLESS_OUTPUTS='$FRESCOD_HEADLESS_OUTPUTS' \
+    FRESCOD_TOKEN_LIFE_MS='$FRESCOD_TOKEN_LIFE_MS' sh -s" <<'GUEST_CATALOG_AND_DAEMONS' || gate_abort "catalog/daemon setup failed"
 set -e
 cd "$B"
 
@@ -631,20 +770,49 @@ done
 test -S "$OPIFEX_SOCK"
 OPIFEX_SOCKET="$OPIFEX_SOCK" /usr/local/bin/opifex sync "$B/cat" >/dev/null
 
-# 2.6 Start fresco_sheet_harness serving FRESCO_SOCKET, ACTIVATION_SOCKET, CONTROL_SOCKET.
-daemon -f -p "$RUN_DIR/harness.pid" -o "$B/harness.log" env \
-    FRESCO_SOCKET="$FRESCO_SOCK" \
-    ACTIVATION_SOCKET="$ACT_SOCK" \
-    CONTROL_SOCKET="$CTRL_SOCK" \
-    HARNESS_SHEET_UID="65042" \
-    "$B/bin/fresco_sheet_harness"
+# 2.6 Start real headless frescod (default) OR fresco_sheet_harness (USE_REAL_FRESCOD=0).
+if [ "$USE_REAL_FRESCOD" = 1 ]; then
+    daemon -f -p "$RUN_DIR/frescod.pid" -o "$B/frescod.log" env \
+        FRESCOD_SPLIT=0 \
+        FRESCOD_RENDERER=compute \
+        FRESCOD_HEADLESS_OUTPUTS="$FRESCOD_HEADLESS_OUTPUTS" \
+        FRESCOD_HEADLESS_PNG="$B/screen" \
+        FRESCOD_SOCK="$FRESCO_SOCK" \
+        FRESCOD_WM_SOCK="$WM_SOCK" \
+        FRESCOD_INPUT_SOCK="$INJECT_SOCK" \
+        FRESCOD_ACTIVATION_SOCK="$ACT_SOCK" \
+        FRESCOD_GAMEMODE_SOCK="$RUN_DIR/gamemode.sock" \
+        FRESCOD_SEAT="$RUN_DIR/seat" \
+        FRESCOD_TACTUS_SOCKET="$RUN_DIR/tactus.sock" \
+        FRESCOD_DEV_CAPS=all \
+        FRESCOD_INJECT_ACTIVATION=1 \
+        FRESCOD_TOKEN_LIFE_MS="$FRESCOD_TOKEN_LIFE_MS" \
+        FRESCOD_START_TRACE=1 \
+        "$B/bin/frescod" </dev/null
 
-i=0
-while [ "$i" -lt 50 ] && { [ ! -S "$FRESCO_SOCK" ] || [ ! -S "$ACT_SOCK" ] || [ ! -S "$CTRL_SOCK" ]; }; do
-    sleep 0.2
-    i=$((i + 1))
-done
-test -S "$FRESCO_SOCK" && test -S "$ACT_SOCK" && test -S "$CTRL_SOCK"
+    i=0
+    while [ "$i" -lt 180 ] && { [ ! -S "$FRESCO_SOCK" ] || [ ! -S "$ACT_SOCK" ] || [ ! -S "$INJECT_SOCK" ] || [ ! -s "$B/screen.png" ]; }; do
+        sleep 1
+        i=$((i + 1))
+    done
+    test -S "$FRESCO_SOCK" && test -S "$ACT_SOCK" && test -S "$INJECT_SOCK" && test -s "$B/screen.png"
+    chmod 0666 "$FRESCO_SOCK" "$ACT_SOCK"
+    cp "$B/screen.png" "$B/blank.png"
+else
+    daemon -f -p "$RUN_DIR/harness.pid" -o "$B/harness.log" env \
+        FRESCO_SOCKET="$FRESCO_SOCK" \
+        ACTIVATION_SOCKET="$ACT_SOCK" \
+        CONTROL_SOCKET="$CTRL_SOCK" \
+        HARNESS_SHEET_UID="65042" \
+        "$B/bin/fresco_sheet_harness"
+
+    i=0
+    while [ "$i" -lt 50 ] && { [ ! -S "$FRESCO_SOCK" ] || [ ! -S "$ACT_SOCK" ] || [ ! -S "$CTRL_SOCK" ]; }; do
+        sleep 0.2
+        i=$((i + 1))
+    done
+    test -S "$FRESCO_SOCK" && test -S "$ACT_SOCK" && test -S "$CTRL_SOCK"
+fi
 
 # 2.7 Start production opifex-sheetd as _opifexsheet (uid 65042).
 install -d -m 0755 -o _opifexsheet -g wheel "$SHEET_DIR"
@@ -666,8 +834,13 @@ GUEST_CATALOG_AND_DAEMONS
 SYNCED_OK=$(V "/usr/local/bin/opifex catalog list /var/db/atrium/opifex/catalog | grep -Ec '^  org\.atrium\.fabrica'" | tr -d '\r\n')
 check "published 3 signed catalog apps (fabricasheet, fabricadiv, fabricanosrc) synced into opifexd" "3" "$SYNCED_OK"
 
-HARNESS_PING=$(ctrl_cmd "PING")
-check "fresco_sheet_harness ready on FRESCO/ACTIVATION/CONTROL sockets" "OK pong" "$HARNESS_PING"
+if [ "$USE_REAL_FRESCOD" = 1 ]; then
+    FRESCOD_UP=$(V "test -S '$FRESCO_SOCK' && test -S '$ACT_SOCK' && test -S '$INJECT_SOCK' && test -s '$B/screen.png' && test -s '$RUN_DIR/frescod.pid' && kill -0 \"\$(cat '$RUN_DIR/frescod.pid')\" 2>/dev/null && echo yes || echo no" | tr -d '\r\n')
+    check "real headless frescod ready on FRESCO/ACTIVATION/INPUT sockets with initial PNG" "yes" "$FRESCOD_UP"
+else
+    HARNESS_PING=$(ctrl_cmd "PING")
+    check "fresco_sheet_harness ready on FRESCO/ACTIVATION/CONTROL sockets" "OK pong" "$HARNESS_PING"
+fi
 
 SHEETD_USER=$(V "ps -o user= -p \"\$(cat '$SHEET_DIR/sheetd.pid')\" | tr -d ' \r\n'")
 check "production opifex-sheetd running as _opifexsheet (uid 65042)" "_opifexsheet" "$SHEETD_USER"
@@ -689,8 +862,15 @@ check "root RebuildSourceApproved for org.atrium.fabricanosrc denied (source not
 
 echo "=== 4. Interactive 3-row sheet: alice rebuilds org.atrium.fabricasheet (VerifiedMatch)"
 JAILD_LINES_BEFORE_MATCH=$(V "wc -l < '$B/jaild.log' | tr -d ' \r\n'")
+if [ "$USE_REAL_FRESCOD" = 1 ]; then
+    PNG_BEFORE_1=$(png_saved_count)
+fi
 V "rm -f '$B/ask-match'; daemon -f -o '$B/ask-match' su -m alice -c 'OPIFEX_SHEET_SOCKET=$SHEET_SOCK /usr/local/bin/opifex-sheetd ask org.atrium.fabricasheet'"
-wait_sheet_ready "org.atrium.fabricasheet" 1 || gate_abort "timed out waiting for fabricasheet sheet"
+if [ "$USE_REAL_FRESCOD" = 1 ]; then
+    wait_frescod_sheet_ready "org.atrium.fabricasheet" "$PNG_BEFORE_1" || gate_abort "timed out waiting for fabricasheet sheet on frescod"
+else
+    wait_sheet_ready "org.atrium.fabricasheet" 1 || gate_abort "timed out waiting for fabricasheet sheet"
+fi
 
 SHEET1_LINE=$(V "grep 'asking about org.atrium.fabricasheet ' '$B/sheet.log' | tail -n 1" | tr -d '\r\n')
 IX1=$(printf '%s\n' "$SHEET1_LINE" | sed -n 's/.*install=\([0-9]*\),.*/\1/p')
@@ -705,13 +885,36 @@ else
     bad "fabricasheet sheet did not log 3 rows: [$SHEET1_LINE]"
 fi
 
-SHEET1_TEXTS=$(V "grep 'HARNESS text_run window=1 ' '$B/harness.log' | grep -q 'text=Rebuild from source\$' \
-    && grep 'HARNESS text_run window=1 ' '$B/harness.log' | grep -q 'text=Source: mirror.example/fabricasheet-1.0.0.tar.gz@11111' \
-    && echo yes || echo no" | tr -d '\r\n')
-check "harness rendered \"Rebuild from source\" and \"Source:\" provenance on 3-row sheet" "yes" "$SHEET1_TEXTS"
+if [ "$USE_REAL_FRESCOD" = 1 ]; then
+    # Let frescod's guard stillness window settle before capturing pristine 3-row PNG and clicking.
+    sleep 4
+    SHOT3_OK="no"
+    if capture_png "$B/screen.png" "$OUT/sheet-3row.png" \
+        && [ "$(V "if ! cmp -s '$B/blank.png' '$B/screen.png'; then echo yes; else echo no; fi" | tr -d '\r\n')" = "yes" ]; then
+        SHOT3_OK="yes"
+    fi
+    check "real frescod rendered pristine 3-row sheet ($OUT/sheet-3row.png, valid PNG differing from blank)" "yes" "$SHOT3_OK"
 
-GUARD1_STATE=$(ctrl_cmd "STATE")
-GUARD1_OK=$(V "env GUARD='$GUARD1_STATE' IX='$IX1' IY='$IY1' RX='$RX1' RY='$RY1' NX='$NX1' NY='$NY1' sh -s" <<'CHECK_GUARD' | tr -d '\r\n'
+    SHEET1_CLEAN=$(V "if ! grep -Eq 'font unavailable|frame refused|frame incomplete' '$B/sheet.log' \
+        && test -s /usr/local/share/fonts/ibm-plex/IBMPlexSans.ttf \
+        && test -s /usr/local/share/fonts/ibm-plex/Phosphor.ttf; then echo yes; else echo no; fi" | tr -d '\r\n')
+    check "opifex-sheetd presented 3-row sheet cleanly with IBM Plex/Phosphor fonts (zero font/frame errors)" "yes" "$SHEET1_CLEAN"
+
+    press_xy "$RX1" "$RY1"
+    ANS_MATCH=$(wait_answer "$B/ask-match" 180 | tr -d '\r\n')
+    if [ "$ANS_MATCH" = "Installed" ]; then
+        ok "counted click (rebuild=$RX1,$RY1) passed real frescod PROMPT guard and opifex-sheetd replied Installed"
+    else
+        bad "counted rebuild failed under real frescod: ans=[$ANS_MATCH] sheet=[$(V "tail -n 3 '$B/sheet.log'" | tr '\n' '|')]"
+    fi
+else
+    SHEET1_TEXTS=$(V "grep 'HARNESS text_run window=1 ' '$B/harness.log' | grep -q 'text=Rebuild from source\$' \
+        && grep 'HARNESS text_run window=1 ' '$B/harness.log' | grep -q 'text=Source: mirror.example/fabricasheet-1.0.0.tar.gz@11111' \
+        && echo yes || echo no" | tr -d '\r\n')
+    check "harness rendered \"Rebuild from source\" and \"Source:\" provenance on 3-row sheet" "yes" "$SHEET1_TEXTS"
+
+    GUARD1_STATE=$(ctrl_cmd "STATE")
+    GUARD1_OK=$(V "env GUARD='$GUARD1_STATE' IX='$IX1' IY='$IY1' RX='$RX1' RY='$RY1' NX='$NX1' NY='$NY1' sh -s" <<'CHECK_GUARD' | tr -d '\r\n'
 rect=$(printf '%s\n' "$GUARD" | sed -n 's/.*guard=\([0-9-]*,[0-9-]*,[0-9]*,[0-9]*\).*/\1/p')
 [ -n "$rect" ] || { echo no; exit 0; }
 OLD_IFS=$IFS; IFS=','; set -- $rect; IFS=$OLD_IFS
@@ -726,34 +929,35 @@ else
     echo "no:$rect"
 fi
 CHECK_GUARD
-)
-check "window_guard covers all 3 rows (install, rebuild, notnow)" "yes" "$GUARD1_OK"
+    )
+    check "window_guard covers all 3 rows (install, rebuild, notnow)" "yes" "$GUARD1_OK"
 
-# Uncounted click on Rebuild from source MUST be rejected by opifex-sheetd (redraws notice, never calls opifexd).
-UNCOUNTED_REPLY=$(ctrl_cmd "CLICK $RX1 $RY1 0")
-i=0
-while [ "$i" -lt 25 ]; do
-    if V "grep 'HARNESS text_run window=1 ' '$B/harness.log' | grep -q \"didn't count\"" >/dev/null 2>&1; then
-        break
+    # Uncounted click on Rebuild from source MUST be rejected by opifex-sheetd (redraws notice, never calls opifexd).
+    UNCOUNTED_REPLY=$(ctrl_cmd "CLICK $RX1 $RY1 0")
+    i=0
+    while [ "$i" -lt 25 ]; do
+        if V "grep 'HARNESS text_run window=1 ' '$B/harness.log' | grep -q \"didn't count\"" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.2
+        i=$((i + 1))
+    done
+    UNCOUNTED_OK=$(V "if [ '$UNCOUNTED_REPLY' = 'OK uncounted' ] \
+        && grep 'HARNESS text_run window=1 ' '$B/harness.log' | grep -q \"didn't count\" \
+        && [ ! -e /var/lib/atrium/apps/org.atrium.fabricasheet ] \
+        && [ \"\$(grep -c 'uid 65042: RebuildSourceApproved' '$B/opifexd.log' || true)\" -eq 0 ]; then \
+            echo yes; else echo no; fi" | tr -d '\r\n')
+    check "uncounted click (CLICK $RX1 $RY1 0) rejected by opifex-sheetd (redraw notice, no opifexd call, not installed)" "yes" "$UNCOUNTED_OK"
+
+    # Counted click on Rebuild from source MUST spend PROMPT token, run opifexd -> opifex-fetch --dir -> fabrica --jail -> jaild, and install!
+    COUNTED1_REPLY=$(ctrl_cmd "CLICK $RX1 $RY1 1")
+    ANS_MATCH=$(wait_answer "$B/ask-match" 120 | tr -d '\r\n')
+    PROMPT1_OK=$(V "grep -q 'HARNESS activation_consume peer_uid=65042 presenter_uid=65042 purpose=PROMPT window=1 result=ok' '$B/harness.log' && echo yes || echo no" | tr -d '\r\n')
+    if [ "$COUNTED1_REPLY" = "OK counted" ] && [ "$PROMPT1_OK" = "yes" ] && [ "$ANS_MATCH" = "Installed" ]; then
+        ok "counted click spent PROMPT token (presenter_uid=65042) and opifex-sheetd replied Installed"
+    else
+        bad "counted rebuild failed: ctrl=[$COUNTED1_REPLY] prompt=[$PROMPT1_OK] ans=[$ANS_MATCH]"
     fi
-    sleep 0.2
-    i=$((i + 1))
-done
-UNCOUNTED_OK=$(V "if [ '$UNCOUNTED_REPLY' = 'OK uncounted' ] \
-    && grep 'HARNESS text_run window=1 ' '$B/harness.log' | grep -q \"didn't count\" \
-    && [ ! -e /var/lib/atrium/apps/org.atrium.fabricasheet ] \
-    && [ \"\$(grep -c 'uid 65042: RebuildSourceApproved' '$B/opifexd.log' || true)\" -eq 0 ]; then \
-        echo yes; else echo no; fi" | tr -d '\r\n')
-check "uncounted click (CLICK $RX1 $RY1 0) rejected by opifex-sheetd (redraw notice, no opifexd call, not installed)" "yes" "$UNCOUNTED_OK"
-
-# Counted click on Rebuild from source MUST spend PROMPT token, run opifexd -> opifex-fetch --dir -> fabrica --jail -> jaild, and install!
-COUNTED1_REPLY=$(ctrl_cmd "CLICK $RX1 $RY1 1")
-ANS_MATCH=$(wait_answer "$B/ask-match" 120 | tr -d '\r\n')
-PROMPT1_OK=$(V "grep -q 'HARNESS activation_consume peer_uid=65042 presenter_uid=65042 purpose=PROMPT window=1 result=ok' '$B/harness.log' && echo yes || echo no" | tr -d '\r\n')
-if [ "$COUNTED1_REPLY" = "OK counted" ] && [ "$PROMPT1_OK" = "yes" ] && [ "$ANS_MATCH" = "Installed" ]; then
-    ok "counted click spent PROMPT token (presenter_uid=65042) and opifex-sheetd replied Installed"
-else
-    bad "counted rebuild failed: ctrl=[$COUNTED1_REPLY] prompt=[$PROMPT1_OK] ans=[$ANS_MATCH]"
 fi
 
 OPIFEX_JAILD_MATCH=$(V "if [ \"\$(grep -c 'uid 65042: RebuildSourceApproved -> ok' '$B/opifexd.log' || true)\" -eq 1 ] \
@@ -775,57 +979,166 @@ check "installed.toml records installed_by = 1011 (alice) and atrium.toml.sig ma
 
 echo "=== 5. Interactive 3-row sheet: bob rebuilds Trojaned org.atrium.fabricadiv (Diverged -> fail closed)"
 JAILD_LINES_BEFORE_DIV=$(V "wc -l < '$B/jaild.log' | tr -d ' \r\n'")
-V "rm -f '$B/ask-div'; daemon -f -o '$B/ask-div' su -m bob -c 'OPIFEX_SHEET_SOCKET=$SHEET_SOCK /usr/local/bin/opifex-sheetd ask org.atrium.fabricadiv'"
-wait_sheet_ready "org.atrium.fabricadiv" 2 || gate_abort "timed out waiting for fabricadiv sheet"
+if [ "$USE_REAL_FRESCOD" = 1 ]; then
+    OPIFEX_REBUILD_BEFORE_DIV=$(V "c=\$(grep -c 'uid 65042: RebuildSourceApproved' '$B/opifexd.log' 2>/dev/null || true); printf '%s\n' \"\${c:-0}\"" | tr -d ' \r\n')
+    case "$OPIFEX_REBUILD_BEFORE_DIV" in
+        ''|*[!0-9]*) OPIFEX_REBUILD_BEFORE_DIV=0 ;;
+    esac
+    SHEET_LINES_BEFORE_DIV=$(V "if [ -f '$B/sheet.log' ]; then wc -l < '$B/sheet.log'; else echo 0; fi" | tr -d ' \r\n')
+    case "$SHEET_LINES_BEFORE_DIV" in
+        ''|*[!0-9]*) SHEET_LINES_BEFORE_DIV=0 ;;
+    esac
+    PNG_BEFORE_2=$(png_saved_count)
+    # Launch bob's ask and inject an immediate Up+Enter on-guest BEFORE frescod's 500ms STILL_NS guard window settles.
+    EARLY_DIV_OK=$(V "env B='$B' SHEET_SOCK='$SHEET_SOCK' INJECT_SOCK='$INJECT_SOCK' SHEET_LINES_BEFORE_DIV='$SHEET_LINES_BEFORE_DIV' sh -s" <<'EARLY_DIV' | tr -d '\r\n'
+rm -f "$B/ask-div"
+daemon -f -o "$B/ask-div" su -m bob -c "OPIFEX_SHEET_SOCKET=$SHEET_SOCK /usr/local/bin/opifex-sheetd ask org.atrium.fabricadiv"
+i=0
+while [ "$i" -lt 400 ]; do
+    if tail -n +$((SHEET_LINES_BEFORE_DIV + 1)) "$B/sheet.log" 2>/dev/null | grep -q 'asking about org.atrium.fabricadiv '; then
+        break
+    fi
+    sleep 0.02
+    i=$((i + 1))
+done
+tail -n +$((SHEET_LINES_BEFORE_DIV + 1)) "$B/sheet.log" 2>/dev/null | grep -q 'asking about org.atrium.fabricadiv ' || { echo "no:timeout-ask"; exit 0; }
+sleep 0.1
+printf 'KEY 0x52 1\nKEY 0x52 0\n' | nc -N -U "$INJECT_SOCK" >/dev/null 2>&1 || true
+sleep 0.05
+printf 'KEY 0x28 1\nKEY 0x28 0\n' | nc -N -U "$INJECT_SOCK" >/dev/null 2>&1 || true
+j=0
+while [ "$j" -lt 100 ]; do
+    if tail -n +$((SHEET_LINES_BEFORE_DIV + 1)) "$B/sheet.log" 2>/dev/null | grep -q 'a press on Install not counted: Refused { reason: 7 }'; then
+        echo "yes"
+        exit 0
+    fi
+    sleep 0.1
+    j=$((j + 1))
+done
+echo "no:$(tail -n 3 "$B/sheet.log" | tr '\n' '|')"
+EARLY_DIV
+    )
+    SHEET2_LINE=$(V "grep 'asking about org.atrium.fabricadiv ' '$B/sheet.log' | tail -n 1" | tr -d '\r\n')
+    RX2=$(printf '%s\n' "$SHEET2_LINE" | sed -n 's/.*rebuild=\([0-9]*\),.*/\1/p')
+    RY2=$(printf '%s\n' "$SHEET2_LINE" | sed -n 's/.*rebuild=[0-9]*,\([0-9]*\).*/\1/p')
+    SHEET2_OK=$([ -n "$RX2" ] && [ -n "$RY2" ] && echo yes || echo no)
+    check "fabricadiv sheet logged 3 rows (rebuild=$RX2,$RY2)" "yes" "$SHEET2_OK"
 
-SHEET2_LINE=$(V "grep 'asking about org.atrium.fabricadiv ' '$B/sheet.log' | tail -n 1" | tr -d '\r\n')
-RX2=$(printf '%s\n' "$SHEET2_LINE" | sed -n 's/.*rebuild=\([0-9]*\),.*/\1/p')
-RY2=$(printf '%s\n' "$SHEET2_LINE" | sed -n 's/.*rebuild=[0-9]*,\([0-9]*\).*/\1/p')
-SHEET2_OK=$(V "if [ -n '$RX2' ] && [ -n '$RY2' ] \
-    && grep 'HARNESS text_run window=2 ' '$B/harness.log' | grep -q 'text=Rebuild from source\$' \
-    && grep 'HARNESS text_run window=2 ' '$B/harness.log' | grep -q 'text=Source: mirror.example/fabricadiv-1.0.0.tar.gz@22222'; then \
-        echo yes; else echo no; fi" | tr -d '\r\n')
-check "fabricadiv sheet rendered 3 rows with \"Rebuild from source\" and \"Source:\"" "yes" "$SHEET2_OK"
+    if [ "$EARLY_DIV_OK" = "yes" ]; then
+        EARLY_GUEST_OK=$(V "c=\$(grep -c 'uid 65042: RebuildSourceApproved' '$B/opifexd.log' 2>/dev/null || true); c=\${c:-0}; \
+            if [ ! -s '$B/ask-div' ] \
+            && [ ! -e /var/lib/atrium/apps/org.atrium.fabricadiv ] \
+            && [ \"\$c\" -eq '$OPIFEX_REBUILD_BEFORE_DIV' ]; then \
+                echo yes; else echo \"no:count=\$c\"; fi" | tr -d '\r\n')
+        EARLY_NO_OPIFEX="$EARLY_GUEST_OK"
+    else
+        EARLY_NO_OPIFEX="no:$EARLY_DIV_OK"
+    fi
+    check "early press before frescod STILL_NS guard settled rejected (Refused reason 7 OBSCURED, no opifexd call, not installed)" "yes" "$EARLY_NO_OPIFEX"
 
-COUNTED2_REPLY=$(ctrl_cmd "CLICK $RX2 $RY2 1")
-ANS_DIV=$(wait_answer "$B/ask-div" 120 | tr -d '\r\n')
-DIV_ANS_OK=$(printf '%s\n' "$ANS_DIV" | grep -q 'Failed' && printf '%s\n' "$ANS_DIV" | grep -q 'diverged' && echo yes || echo "no:$ANS_DIV")
-if [ "$COUNTED2_REPLY" = "OK counted" ] && [ "$DIV_ANS_OK" = "yes" ]; then
-    ok "bob Rebuild from source on Trojaned fabricadiv failed closed (opifex-sheetd replied Failed: diverged)"
+    wait_frescod_sheet_ready "org.atrium.fabricadiv" "$PNG_BEFORE_2" || gate_abort "timed out waiting for fabricadiv sheet render on frescod"
+    sleep 4
+    press_xy "$RX2" "$RY2"
+    ANS_DIV=$(wait_answer "$B/ask-div" 180 | tr -d '\r\n')
+    DIV_ANS_OK=$(printf '%s\n' "$ANS_DIV" | grep -q 'Failed' && printf '%s\n' "$ANS_DIV" | grep -q 'diverged' && echo yes || echo "no:$ANS_DIV")
+    if [ "$DIV_ANS_OK" = "yes" ]; then
+        ok "bob Rebuild from source on Trojaned fabricadiv failed closed (opifex-sheetd replied Failed: diverged)"
+    else
+        bad "expected Failed/diverged for fabricadiv under real frescod: ans=[$ANS_DIV]"
+    fi
+
+    OPIFEX_JAILD_DIV=$(V "if grep -q 'uid 65042: RebuildSourceApproved -> error: org.atrium.fabricadiv: source rebuild diverged' '$B/opifexd.log' \
+        && tail -n +$((JAILD_LINES_BEFORE_DIV + 1)) '$B/jaild.log' | grep -q 'jaild: rctl for system-fabrica-' \
+        && tail -n +$((JAILD_LINES_BEFORE_DIV + 1)) '$B/jaild.log' | grep -q 'jaild: pdfork ok pid=' \
+        && tail -n +$((JAILD_LINES_BEFORE_DIV + 1)) '$B/jaild.log' | grep -q 'jaild: RemoveJail system-fabrica-'; then \
+            echo yes; else echo no; fi" | tr -d '\r\n')
+    check "opifexd logged uid 65042: RebuildSourceApproved -> error (diverged) after live jaild rebuild" "yes" "$OPIFEX_JAILD_DIV"
 else
-    bad "expected Failed/diverged for fabricadiv: ctrl=[$COUNTED2_REPLY] ans=[$ANS_DIV]"
-fi
+    V "rm -f '$B/ask-div'; daemon -f -o '$B/ask-div' su -m bob -c 'OPIFEX_SHEET_SOCKET=$SHEET_SOCK /usr/local/bin/opifex-sheetd ask org.atrium.fabricadiv'"
+    wait_sheet_ready "org.atrium.fabricadiv" 2 || gate_abort "timed out waiting for fabricadiv sheet"
 
-OPIFEX_JAILD_DIV=$(V "if grep -q 'uid 65042: RebuildSourceApproved -> error: org.atrium.fabricadiv: source rebuild diverged' '$B/opifexd.log' \
-    && tail -n +$((JAILD_LINES_BEFORE_DIV + 1)) '$B/jaild.log' | grep -q 'jaild: rctl for system-fabrica-' \
-    && tail -n +$((JAILD_LINES_BEFORE_DIV + 1)) '$B/jaild.log' | grep -q 'jaild: pdfork ok pid=' \
-    && tail -n +$((JAILD_LINES_BEFORE_DIV + 1)) '$B/jaild.log' | grep -q 'jaild: RemoveJail system-fabrica-' \
-    && grep -q 'HARNESS activation_consume peer_uid=65042 presenter_uid=65042 purpose=PROMPT window=2 result=ok' '$B/harness.log'; then \
-        echo yes; else echo no; fi" | tr -d '\r\n')
-check "opifexd logged uid 65042: RebuildSourceApproved -> error (diverged) after live jaild rebuild" "yes" "$OPIFEX_JAILD_DIV"
+    SHEET2_LINE=$(V "grep 'asking about org.atrium.fabricadiv ' '$B/sheet.log' | tail -n 1" | tr -d '\r\n')
+    RX2=$(printf '%s\n' "$SHEET2_LINE" | sed -n 's/.*rebuild=\([0-9]*\),.*/\1/p')
+    RY2=$(printf '%s\n' "$SHEET2_LINE" | sed -n 's/.*rebuild=[0-9]*,\([0-9]*\).*/\1/p')
+    SHEET2_OK=$(V "if [ -n '$RX2' ] && [ -n '$RY2' ] \
+        && grep 'HARNESS text_run window=2 ' '$B/harness.log' | grep -q 'text=Rebuild from source\$' \
+        && grep 'HARNESS text_run window=2 ' '$B/harness.log' | grep -q 'text=Source: mirror.example/fabricadiv-1.0.0.tar.gz@22222'; then \
+            echo yes; else echo no; fi" | tr -d '\r\n')
+    check "fabricadiv sheet rendered 3 rows with \"Rebuild from source\" and \"Source:\"" "yes" "$SHEET2_OK"
+
+    COUNTED2_REPLY=$(ctrl_cmd "CLICK $RX2 $RY2 1")
+    ANS_DIV=$(wait_answer "$B/ask-div" 120 | tr -d '\r\n')
+    DIV_ANS_OK=$(printf '%s\n' "$ANS_DIV" | grep -q 'Failed' && printf '%s\n' "$ANS_DIV" | grep -q 'diverged' && echo yes || echo "no:$ANS_DIV")
+    if [ "$COUNTED2_REPLY" = "OK counted" ] && [ "$DIV_ANS_OK" = "yes" ]; then
+        ok "bob Rebuild from source on Trojaned fabricadiv failed closed (opifex-sheetd replied Failed: diverged)"
+    else
+        bad "expected Failed/diverged for fabricadiv: ctrl=[$COUNTED2_REPLY] ans=[$ANS_DIV]"
+    fi
+
+    OPIFEX_JAILD_DIV=$(V "if grep -q 'uid 65042: RebuildSourceApproved -> error: org.atrium.fabricadiv: source rebuild diverged' '$B/opifexd.log' \
+        && tail -n +$((JAILD_LINES_BEFORE_DIV + 1)) '$B/jaild.log' | grep -q 'jaild: rctl for system-fabrica-' \
+        && tail -n +$((JAILD_LINES_BEFORE_DIV + 1)) '$B/jaild.log' | grep -q 'jaild: pdfork ok pid=' \
+        && tail -n +$((JAILD_LINES_BEFORE_DIV + 1)) '$B/jaild.log' | grep -q 'jaild: RemoveJail system-fabrica-' \
+        && grep -q 'HARNESS activation_consume peer_uid=65042 presenter_uid=65042 purpose=PROMPT window=2 result=ok' '$B/harness.log'; then \
+            echo yes; else echo no; fi" | tr -d '\r\n')
+    check "opifexd logged uid 65042: RebuildSourceApproved -> error (diverged) after live jaild rebuild" "yes" "$OPIFEX_JAILD_DIV"
+fi
 
 DIV_ABSENT=$(V "if [ ! -e /var/lib/atrium/apps/org.atrium.fabricadiv ] && [ ! -e /var/lib/atrium/apps/dev.local.org.atrium.fabricadiv ]; then echo yes; else echo no; fi" | tr -d '\r\n')
 check "neither org.atrium.fabricadiv nor dev.local.org.atrium.fabricadiv installed" "yes" "$DIV_ABSENT"
 
 echo "=== 6. Interactive 2-row sheet: alice asks org.atrium.fabricanosrc (no provenance -> 2 rows, Declined)"
+if [ "$USE_REAL_FRESCOD" = 1 ]; then
+    PNG_BEFORE_3=$(png_saved_count)
+fi
 V "rm -f '$B/ask-nosrc'; daemon -f -o '$B/ask-nosrc' su -m alice -c 'OPIFEX_SHEET_SOCKET=$SHEET_SOCK /usr/local/bin/opifex-sheetd ask org.atrium.fabricanosrc'"
-wait_sheet_ready "org.atrium.fabricanosrc" 3 || gate_abort "timed out waiting for fabricanosrc sheet"
+if [ "$USE_REAL_FRESCOD" = 1 ]; then
+    wait_frescod_sheet_ready "org.atrium.fabricanosrc" "$PNG_BEFORE_3" || gate_abort "timed out waiting for fabricanosrc sheet on frescod"
+else
+    wait_sheet_ready "org.atrium.fabricanosrc" 3 || gate_abort "timed out waiting for fabricanosrc sheet"
+fi
 
 SHEET3_LINE=$(V "grep 'asking about org.atrium.fabricanosrc ' '$B/sheet.log' | tail -n 1" | tr -d '\r\n')
 NX3=$(printf '%s\n' "$SHEET3_LINE" | sed -n 's/.*notnow=\([0-9]*\),.*/\1/p')
 NY3=$(printf '%s\n' "$SHEET3_LINE" | sed -n 's/.*notnow=[0-9]*,\([0-9]*\).*/\1/p')
-SHEET3_2ROW=$(V "if printf '%s\n' '$SHEET3_LINE' | grep -q 'install=' \
-    && printf '%s\n' '$SHEET3_LINE' | grep -q 'notnow=' \
-    && ! printf '%s\n' '$SHEET3_LINE' | grep -q 'rebuild=' \
-    && ! grep 'HARNESS text_run window=3 ' '$B/harness.log' | grep -q 'Rebuild from source' \
-    && grep 'HARNESS text_run window=3 ' '$B/harness.log' | grep -q 'text=Source: not published\$'; then \
-        echo yes; else echo no; fi" | tr -d '\r\n')
-check "fabricanosrc sheet logged strictly 2 rows (no rebuild=) and harness confirms \"Rebuild from source\" ABSENT" "yes" "$SHEET3_2ROW"
+if [ "$USE_REAL_FRESCOD" = 1 ]; then
+    sleep 4
+    SHEET3_2ROW="no"
+    if printf '%s\n' "$SHEET3_LINE" | grep -q 'install=' \
+        && printf '%s\n' "$SHEET3_LINE" | grep -q 'notnow=' \
+        && ! printf '%s\n' "$SHEET3_LINE" | grep -q 'rebuild=' \
+        && capture_png "$B/screen.png" "$OUT/sheet-2row.png" \
+        && [ "$(V "if ! cmp -s '$B/blank.png' '$B/screen.png'; then echo yes; else echo no; fi" | tr -d '\r\n')" = "yes" ]; then
+        SHEET3_2ROW="yes"
+    fi
+    check "fabricanosrc sheet logged strictly 2 rows (no rebuild=) and captured valid $OUT/sheet-2row.png" "yes" "$SHEET3_2ROW"
 
-COUNTED3_REPLY=$(ctrl_cmd "CLICK $NX3 $NY3 1")
-ANS_NOSRC=$(wait_answer "$B/ask-nosrc" 60 | tr -d '\r\n')
-NOSRC_DECLINED=$(V "if [ '$COUNTED3_REPLY' = 'OK counted' ] && [ '$ANS_NOSRC' = 'Declined' ] && [ ! -e /var/lib/atrium/apps/org.atrium.fabricanosrc ]; then echo yes; else echo no; fi" | tr -d '\r\n')
-check "counted click on Not now returned Declined and org.atrium.fabricanosrc not installed" "yes" "$NOSRC_DECLINED"
+    press_xy "$NX3" "$NY3"
+    ANS_NOSRC=$(wait_answer "$B/ask-nosrc" 60 | tr -d '\r\n')
+    if [ "$ANS_NOSRC" = "Declined" ]; then
+        NOSRC_DECLINED=$(V "if [ ! -e /var/lib/atrium/apps/org.atrium.fabricanosrc ]; then echo yes; else echo no:installed; fi" | tr -d '\r\n')
+    else
+        NOSRC_DECLINED="no:$ANS_NOSRC"
+    fi
+    check "counted click on Not now returned Declined and org.atrium.fabricanosrc not installed" "yes" "$NOSRC_DECLINED"
+else
+    SHEET3_2ROW=$(V "if printf '%s\n' '$SHEET3_LINE' | grep -q 'install=' \
+        && printf '%s\n' '$SHEET3_LINE' | grep -q 'notnow=' \
+        && ! printf '%s\n' '$SHEET3_LINE' | grep -q 'rebuild=' \
+        && ! grep 'HARNESS text_run window=3 ' '$B/harness.log' | grep -q 'Rebuild from source' \
+        && grep 'HARNESS text_run window=3 ' '$B/harness.log' | grep -q 'text=Source: not published\$'; then \
+            echo yes; else echo no; fi" | tr -d '\r\n')
+    check "fabricanosrc sheet logged strictly 2 rows (no rebuild=) and harness confirms \"Rebuild from source\" ABSENT" "yes" "$SHEET3_2ROW"
+
+    COUNTED3_REPLY=$(ctrl_cmd "CLICK $NX3 $NY3 1")
+    ANS_NOSRC=$(wait_answer "$B/ask-nosrc" 60 | tr -d '\r\n')
+    if [ "$COUNTED3_REPLY" = "OK counted" ] && [ "$ANS_NOSRC" = "Declined" ]; then
+        NOSRC_DECLINED=$(V "if [ ! -e /var/lib/atrium/apps/org.atrium.fabricanosrc ]; then echo yes; else echo no:installed; fi" | tr -d '\r\n')
+    else
+        NOSRC_DECLINED="no:ctrl=$COUNTED3_REPLY:ans=$ANS_NOSRC"
+    fi
+    check "counted click on Not now returned Declined and org.atrium.fabricanosrc not installed" "yes" "$NOSRC_DECLINED"
+fi
 
 echo "=== 7. Zero-leak teardown check"
 ZERO_LEAK=$(V "printf '%s:%s:%s:%s:%s' \
