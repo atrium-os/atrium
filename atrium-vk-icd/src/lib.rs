@@ -402,13 +402,21 @@ const EXT_DYN_STENCIL_OP: u32 = 1 << 8;
 const EXT_DYN_STENCIL_COMPARE_MASK: u32 = 1 << 9;
 const EXT_DYN_STENCIL_WRITE_MASK: u32 = 1 << 10;
 const EXT_DYN_STENCIL_REFERENCE: u32 = 1 << 11;
+const EXT_DYN_RASTERIZER_DISCARD: u32 = 1 << 12;
+const EXT_DYN_DEPTH_BIAS_ENABLE: u32 = 1 << 13;
+const EXT_DYN_DEPTH_BIAS: u32 = 1 << 14;
+const EXT_DYN_PRIMITIVE_RESTART: u32 = 1 << 15;
 
 #[derive(Debug, Clone, Copy)]
 struct StaticPipelineDynState {
     dyn_mask: u32,
     cull_mode: u32,
     front_face: u32,
+    rasterizer_discard_enable: u32,
+    depth_bias_enable: u32,
+    depth_bias: [f32; 3],
     topology: u32,
+    primitive_restart_enable: u32,
     depth_test_enable: u32,
     depth_write_enable: u32,
     depth_compare_op: u32,
@@ -1829,6 +1837,7 @@ unsafe fn device_extensions_for(
         exts.push((b"VK_KHR_shader_subgroup_extended_types\0".as_slice(), 1));
         exts.push((b"VK_KHR_vulkan_memory_model\0".as_slice(), 3));
         exts.push((b"VK_EXT_extended_dynamic_state\0".as_slice(), 1));
+        exts.push((b"VK_EXT_extended_dynamic_state2\0".as_slice(), 1));
     }
     if caps.buffer_device_address {
         exts.push((b"VK_KHR_buffer_device_address\0".as_slice(), 1));
@@ -2464,6 +2473,18 @@ unsafe fn validate_requested_device_features(
                         node as *const ash::vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT,
                     );
                     if eds.extended_dynamic_state != 0 && !caps.full_graphics {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceExtendedDynamicState2FeaturesEXT.
+                    let eds2 = std::ptr::read_unaligned(
+                        node as *const ash::vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT,
+                    );
+                    if (eds2.extended_dynamic_state2 != 0 && !caps.full_graphics)
+                        || eds2.extended_dynamic_state2_logic_op != 0
+                        || eds2.extended_dynamic_state2_patch_control_points != 0
+                    {
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
                 }
@@ -5439,6 +5460,19 @@ unsafe fn populate_features2_pnext(pd: &AtriumPhysicalDevice, p_next: *mut c_voi
                     }
                 });
             }
+            ST::PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceExtendedDynamicState2FeaturesEXT node.
+                write_pnext_node(node, |next| {
+                    ash::vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT {
+                        s_type: ST::PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT,
+                        p_next: next,
+                        extended_dynamic_state2: vk_bool(caps.full_graphics),
+                        extended_dynamic_state2_logic_op: VK_FALSE,
+                        extended_dynamic_state2_patch_control_points: VK_FALSE,
+                        ..Default::default()
+                    }
+                });
+            }
             ST::PHYSICAL_DEVICE_MULTIVIEW_FEATURES => {
                 // SAFETY: sType identifies a writable VkPhysicalDeviceMultiviewFeatures node.
                 write_pnext_node(node, |next| ash::vk::PhysicalDeviceMultiviewFeatures {
@@ -6876,6 +6910,9 @@ unsafe fn build_tier2_pipeline_blob(
             && matches!(polygon_mode, aqueduct_gpu::Tier2PolygonMode::Fill)
             && !rasterizer_discard
             && !depth_bias_enable
+            && depth_bias_constant_factor == 0.0
+            && depth_bias_clamp == 0.0
+            && depth_bias_slope_factor == 0.0
         {
             None
         } else {
@@ -7065,24 +7102,53 @@ unsafe fn extract_static_pipeline_dyn_state(
                     ash::vk::DynamicState::STENCIL_REFERENCE => {
                         dyn_mask |= EXT_DYN_STENCIL_REFERENCE
                     }
+                    ash::vk::DynamicState::RASTERIZER_DISCARD_ENABLE => {
+                        dyn_mask |= EXT_DYN_RASTERIZER_DISCARD
+                    }
+                    ash::vk::DynamicState::DEPTH_BIAS_ENABLE => {
+                        dyn_mask |= EXT_DYN_DEPTH_BIAS_ENABLE
+                    }
+                    ash::vk::DynamicState::DEPTH_BIAS => dyn_mask |= EXT_DYN_DEPTH_BIAS,
+                    ash::vk::DynamicState::PRIMITIVE_RESTART_ENABLE => {
+                        dyn_mask |= EXT_DYN_PRIMITIVE_RESTART
+                    }
                     _ => {}
                 }
             }
         }
     }
-    let (cull_mode, front_face) = if info.p_rasterization_state.is_null() {
-        (0u32, 0u32)
+    let (
+        cull_mode,
+        front_face,
+        rasterizer_discard_enable,
+        depth_bias_enable,
+        depth_bias,
+    ) = if info.p_rasterization_state.is_null() {
+        (0u32, 0u32, 0u32, 0u32, [0.0f32; 3])
     } else {
         // SAFETY: `p_rasterization_state` points to a valid `VkPipelineRasterizationStateCreateInfo`.
         let rs = unsafe { &*info.p_rasterization_state };
-        (rs.cull_mode.as_raw(), rs.front_face.as_raw() as u32)
+        (
+            rs.cull_mode.as_raw(),
+            rs.front_face.as_raw() as u32,
+            u32::from(rs.rasterizer_discard_enable != 0),
+            u32::from(rs.depth_bias_enable != 0),
+            [
+                rs.depth_bias_constant_factor,
+                rs.depth_bias_clamp,
+                rs.depth_bias_slope_factor,
+            ],
+        )
     };
-    let topology = if info.p_input_assembly_state.is_null() {
-        ash::vk::PrimitiveTopology::TRIANGLE_LIST.as_raw() as u32
+    let (topology, primitive_restart_enable) = if info.p_input_assembly_state.is_null() {
+        (ash::vk::PrimitiveTopology::TRIANGLE_LIST.as_raw() as u32, 0u32)
     } else {
         // SAFETY: `p_input_assembly_state` points to a valid `VkPipelineInputAssemblyStateCreateInfo`.
         let ia = unsafe { &*info.p_input_assembly_state };
-        ia.topology.as_raw() as u32
+        (
+            ia.topology.as_raw() as u32,
+            u32::from(ia.primitive_restart_enable != 0),
+        )
     };
     let stencil_op_arr = |s: ash::vk::StencilOpState| -> [u32; 4] {
         [
@@ -7097,7 +7163,11 @@ unsafe fn extract_static_pipeline_dyn_state(
             dyn_mask,
             cull_mode,
             front_face,
+            rasterizer_discard_enable,
+            depth_bias_enable,
+            depth_bias,
             topology,
+            primitive_restart_enable,
             depth_test_enable: 0,
             depth_write_enable: 0,
             depth_compare_op: ash::vk::CompareOp::LESS.as_raw() as u32,
@@ -7119,7 +7189,11 @@ unsafe fn extract_static_pipeline_dyn_state(
             dyn_mask,
             cull_mode,
             front_face,
+            rasterizer_discard_enable,
+            depth_bias_enable,
+            depth_bias,
             topology,
+            primitive_restart_enable,
             depth_test_enable: u32::from(ds.depth_test_enable != 0),
             depth_write_enable: u32::from(ds.depth_write_enable != 0),
             depth_compare_op: ds.depth_compare_op.as_raw() as u32,
@@ -7215,6 +7289,33 @@ fn emit_static_pipeline_dyn_state(
         };
         emit_pair(1, sds.stencil_front_reference);
         emit_pair(2, sds.stencil_back_reference);
+    }
+    if (dm & EXT_DYN_RASTERIZER_DISCARD) == 0 {
+        let _ = cb.frame.push(
+            FrameOp::SetRasterizerDiscardEnable,
+            &sds.rasterizer_discard_enable.to_le_bytes(),
+        );
+    }
+    if (dm & EXT_DYN_DEPTH_BIAS_ENABLE) == 0 {
+        let _ = cb.frame.push(
+            FrameOp::SetDepthBiasEnable,
+            &sds.depth_bias_enable.to_le_bytes(),
+        );
+    }
+    if (dm & EXT_DYN_DEPTH_BIAS) == 0
+        && sds.depth_bias.iter().all(|v| v.is_finite())
+    {
+        let mut body = [0u8; 12];
+        body[0..4].copy_from_slice(&sds.depth_bias[0].to_le_bytes());
+        body[4..8].copy_from_slice(&sds.depth_bias[1].to_le_bytes());
+        body[8..12].copy_from_slice(&sds.depth_bias[2].to_le_bytes());
+        let _ = cb.frame.push(FrameOp::SetDepthBias, &body);
+    }
+    if (dm & EXT_DYN_PRIMITIVE_RESTART) == 0 {
+        let _ = cb.frame.push(
+            FrameOp::SetPrimitiveRestartEnable,
+            &sds.primitive_restart_enable.to_le_bytes(),
+        );
     }
 }
 
@@ -8254,6 +8355,7 @@ pub unsafe extern "C" fn vkCmdSetRasterizerDiscardEnable(
     enable:         u32, /* VkBool32 */
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    cb.has_ext_dyn_state = true;
     let body = enable.to_le_bytes();
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetRasterizerDiscardEnable, &body);
 }
@@ -8264,6 +8366,7 @@ pub unsafe extern "C" fn vkCmdSetDepthBiasEnable(
     enable:         u32, /* VkBool32 */
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    cb.has_ext_dyn_state = true;
     let body = enable.to_le_bytes();
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetDepthBiasEnable, &body);
 }
@@ -8275,6 +8378,7 @@ pub unsafe extern "C" fn vkCmdSetPrimitiveRestartEnable(
     enable:         u32,
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    cb.has_ext_dyn_state = true;
     let body = enable.to_le_bytes();
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetPrimitiveRestartEnable, &body);
 }
@@ -13333,6 +13437,7 @@ pub unsafe extern "C" fn vkCmdSetDepthBias(
     slope_factor:    f32,
 ) {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    cb.has_ext_dyn_state = true;
     let mut body = [0u8; 12];
     body[0..4].copy_from_slice(&constant_factor.to_le_bytes());
     body[4..8].copy_from_slice(&clamp.to_le_bytes());
@@ -31632,6 +31737,197 @@ devices: Vec::new(),
         let d = decoded.depth.expect("depth state must be preserved when p_depth_stencil_state is non-null");
         assert!(!d.test_enable);
         assert_eq!(d.compare_op, aqueduct_gpu::Tier2CompareOp::Never);
+
+        unsafe {
+            vkDestroyCommandPool(dev, cp, std::ptr::null());
+            vkDestroyDevice(dev, std::ptr::null());
+        }
+    }
+
+    #[test]
+    fn wave25_extended_dynamic_state2_features_validation_and_static_restore() {
+        use aqueduct_gpu::GpuVendor;
+        use ash::vk::{self, Handle};
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: false,
+            ray_query: false,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: true,
+            gpu_queries: false,
+            draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
+            shader_i8_i16_dot: false,
+            extended_cmds: true,
+            bc_formats: false,
+            multiview_subpass: false,
+            timeline: std::sync::atomic::AtomicU64::new(0),
+            devices: Vec::new(),
+        };
+        let pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let phys: VkPhysicalDevice = (&pd as *const AtriumPhysicalDevice).cast_mut().cast();
+
+        // 1. VK_EXT_extended_dynamic_state2 advertised & GetPhysicalDeviceFeatures2 sets extendedDynamicState2=TRUE.
+        let mut ext_cnt = 0u32;
+        assert_eq!(
+            unsafe { vkEnumerateDeviceExtensionProperties(phys, std::ptr::null(), &mut ext_cnt, std::ptr::null_mut()) },
+            VK_SUCCESS
+        );
+        let mut exts = vec![
+            VkExtensionProperties { extensionName: [0; 256], specVersion: 0 };
+            ext_cnt as usize
+        ];
+        assert_eq!(
+            unsafe { vkEnumerateDeviceExtensionProperties(phys, std::ptr::null(), &mut ext_cnt, exts.as_mut_ptr()) },
+            VK_SUCCESS
+        );
+        assert!(exts.iter().any(|e| {
+            unsafe { CStr::from_ptr(e.extensionName.as_ptr()) }.to_bytes()
+                == b"VK_EXT_extended_dynamic_state2"
+        }));
+
+        let mut eds2 = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut eds2);
+        unsafe { vkGetPhysicalDeviceFeatures2(phys, (&mut f2 as *mut vk::PhysicalDeviceFeatures2).cast()) };
+        assert_eq!(eds2.extended_dynamic_state2, VK_TRUE);
+        assert_eq!(eds2.extended_dynamic_state2_logic_op, VK_FALSE);
+        assert_eq!(eds2.extended_dynamic_state2_patch_control_points, VK_FALSE);
+
+        // 2. vkCreateDevice accepts extended_dynamic_state2=true, rejects unsupported logic_op=true.
+        let eds2_ext = c"VK_EXT_extended_dynamic_state2";
+        let ext_ptrs = [eds2_ext.as_ptr()];
+        let prio = [1.0f32];
+        let qci = vk::DeviceQueueCreateInfo::default().queue_priorities(&prio);
+
+        let mut bad_eds2 = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default()
+            .extended_dynamic_state2(true)
+            .extended_dynamic_state2_logic_op(true);
+        let mut bad_dci = vk::DeviceCreateInfo::default()
+            .queue_create_infos(std::slice::from_ref(&qci))
+            .enabled_extension_names(&ext_ptrs);
+        bad_dci.p_next = (&mut bad_eds2 as *mut vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT).cast();
+        let mut bad_dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, (&bad_dci as *const vk::DeviceCreateInfo).cast(), std::ptr::null(), &mut bad_dev) },
+            VK_ERROR_FEATURE_NOT_PRESENT
+        );
+
+        let mut good_eds2 = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default()
+            .extended_dynamic_state2(true);
+        let mut dci = vk::DeviceCreateInfo::default()
+            .queue_create_infos(std::slice::from_ref(&qci))
+            .enabled_extension_names(&ext_ptrs);
+        dci.p_next = (&mut good_eds2 as *mut vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT).cast();
+        let mut dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, (&dci as *const vk::DeviceCreateInfo).cast(), std::ptr::null(), &mut dev) },
+            VK_SUCCESS
+        );
+
+        // 3. Static rasterizer bias factors are preserved even when depth_bias_enable=false.
+        let dev_ref = unsafe { &*(dev as *const AtriumDevice) };
+        dev_ref.shaders.lock().unwrap().insert(12, AtriumShaderModule {
+            shader_id: Some(aqueduct_gpu::ids::ResourceId(77)),
+            bytecode_hash: [0x77; 32],
+            local_size: None,
+            ssbo_binding_count: 0,
+            workgroup_size: 1,
+            uses_barrier: false,
+            vs_varying_bytes: 0,
+            uses_implicit_lod: false,
+            uses_derivatives: false,
+            writes_frag_depth: false,
+        });
+        let vs_stage = [vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vk::ShaderModule::from_raw(12))];
+        let vi_empty = vk::PipelineVertexInputStateCreateInfo::default();
+        let rs_bias = vk::PipelineRasterizationStateCreateInfo::default()
+            .depth_bias_enable(false)
+            .depth_bias_constant_factor(2.0)
+            .depth_bias_clamp(0.5)
+            .depth_bias_slope_factor(1.25);
+        let ia_restart = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_STRIP)
+            .primitive_restart_enable(true);
+        let gp_eds2 = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&vs_stage)
+            .vertex_input_state(&vi_empty)
+            .rasterization_state(&rs_bias)
+            .input_assembly_state(&ia_restart);
+        let (_, blob_bytes, _) = unsafe { build_tier2_pipeline_blob(dev_ref, &gp_eds2) }.unwrap();
+        let decoded: aqueduct_gpu::Tier2PipelineStateBlob =
+            postcard::from_bytes(&blob_bytes).unwrap();
+        let r = decoded.raster.expect("raster state with non-zero static bias factors must be preserved");
+        assert!(!r.depth_bias_enable);
+        assert_eq!(r.depth_bias_constant_factor, 2.0);
+        assert_eq!(r.depth_bias_clamp, 0.5);
+        assert_eq!(r.depth_bias_slope_factor, 1.25);
+        assert!(decoded.primitive_restart_enable);
+
+        // 4. Static-state pipeline bind restores depth_bias_enable / primitive_restart / rasterizer_discard.
+        let sds = unsafe { extract_static_pipeline_dyn_state(&gp_eds2) };
+        dev_ref.static_dyn_states.lock().unwrap().insert(88, sds);
+
+        let mut cp = 0u64;
+        assert_eq!(
+            unsafe { vkCreateCommandPool(dev, (&vk::CommandPoolCreateInfo::default() as *const vk::CommandPoolCreateInfo).cast(), std::ptr::null(), &mut cp) },
+            VK_SUCCESS
+        );
+        let mut cb: VkCommandBuffer = std::ptr::null_mut();
+        let cbai = vk::CommandBufferAllocateInfo::default()
+            .command_pool(vk::CommandPool::from_raw(cp))
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        assert_eq!(
+            unsafe { vkAllocateCommandBuffers(dev, (&cbai as *const vk::CommandBufferAllocateInfo).cast(), &mut cb) },
+            VK_SUCCESS
+        );
+        assert_eq!(
+            unsafe { vkBeginCommandBuffer(cb, (&vk::CommandBufferBeginInfo::default() as *const vk::CommandBufferBeginInfo).cast()) },
+            VK_SUCCESS
+        );
+        unsafe { vkCmdSetDepthBiasEnable(cb, VK_TRUE) };
+        unsafe { vkCmdSetPrimitiveRestartEnable(cb, VK_FALSE) };
+        unsafe { vkCmdSetRasterizerDiscardEnable(cb, VK_TRUE) };
+        unsafe { vkCmdBindPipeline(cb, vk::PipelineBindPoint::GRAPHICS.as_raw() as u32, 88) };
+        assert_eq!(unsafe { vkEndCommandBuffer(cb) }, VK_SUCCESS);
+
+        let cb_ref = unsafe { &*(cb as *const AtriumCommandBuffer) };
+        let mut dec = aqueduct_gpu::frame::FrameDecoder::new(cb_ref.frame.as_bytes());
+        let mut dbe = Vec::new();
+        let mut pre = Vec::new();
+        let mut rde = Vec::new();
+        while let Some((op, body)) = dec.next().unwrap() {
+            match op {
+                aqueduct_gpu::opcodes::FrameOp::SetDepthBiasEnable => {
+                    dbe.push(u32::from_le_bytes(body.try_into().unwrap()));
+                }
+                aqueduct_gpu::opcodes::FrameOp::SetPrimitiveRestartEnable => {
+                    pre.push(u32::from_le_bytes(body.try_into().unwrap()));
+                }
+                aqueduct_gpu::opcodes::FrameOp::SetRasterizerDiscardEnable => {
+                    rde.push(u32::from_le_bytes(body.try_into().unwrap()));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(dbe, vec![VK_TRUE, VK_FALSE]);
+        assert_eq!(pre, vec![VK_FALSE, VK_TRUE]);
+        assert_eq!(rde, vec![VK_TRUE, VK_FALSE]);
 
         unsafe {
             vkDestroyCommandPool(dev, cp, std::ptr::null());

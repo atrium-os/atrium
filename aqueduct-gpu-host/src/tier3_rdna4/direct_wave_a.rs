@@ -86,6 +86,60 @@ pub(crate) fn rt_wave24_opt_enabled() -> bool {
         .unwrap_or(true)
 }
 
+/// Env toggle for Wave 25 RDNA4 streaming bandwidth optimizations (`TH_NT` on
+/// straight-line disjoint compute SSBOs and scoped `PipelineBarrier` L1
+/// invalidation) (`ATRIUM_RDNA4_WAVE25_STREAM_OPT`, default `1`).
+pub(crate) fn stream_nt_opt_enabled() -> bool {
+    std::env::var("ATRIUM_RDNA4_WAVE25_STREAM_OPT")
+        .ok()
+        .map(|v| {
+            let s = v.trim();
+            !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off"))
+        })
+        .unwrap_or(true)
+}
+
+/// Return true when a `PipelineBarrier` destination stage mask needs an L1
+/// invalidation (`acquire_l1()`). When `stream_opt` is true, pure
+/// `TRANSFER | BOTTOM_OF_PIPE | HOST` destinations read L2/memory directly after
+/// `cs_partial_flush()` so L1 invalidation can be skipped.
+pub(crate) fn pipeline_barrier_needs_l1_acquire(dst_stage_mask: u32, stream_opt: bool) -> bool {
+    if !stream_opt || dst_stage_mask == 0 {
+        return true;
+    }
+    const L2_ONLY_DST_STAGES: u32 = 0x0000_1000 | 0x0000_2000 | 0x0000_4000;
+    (dst_stage_mask & !L2_ONLY_DST_STAGES) != 0
+}
+
+/// Extract validated static depth-bias factors from `Tier2PipelineStateBlob`,
+/// even when `depth_bias_enable` is initially false so a later dynamic
+/// `vkCmdSetDepthBiasEnable(VK_TRUE)` restores them.
+pub(crate) fn extract_static_depth_bias(
+    state: &Tier2PipelineStateBlob,
+) -> Result<Option<DepthBiasState>, String> {
+    let Some(r) = &state.raster else {
+        return Ok(None);
+    };
+    if !r.depth_bias_enable
+        && r.depth_bias_constant_factor == 0.0
+        && r.depth_bias_clamp == 0.0
+        && r.depth_bias_slope_factor == 0.0
+    {
+        return Ok(None);
+    }
+    if !r.depth_bias_constant_factor.is_finite()
+        || !r.depth_bias_clamp.is_finite()
+        || !r.depth_bias_slope_factor.is_finite()
+    {
+        return Err("non-finite depth_bias state".into());
+    }
+    Ok(Some(DepthBiasState {
+        constant_factor: r.depth_bias_constant_factor,
+        clamp: r.depth_bias_clamp,
+        slope_factor: r.depth_bias_slope_factor,
+    }))
+}
+
 pub(crate) const MAX_DESCRIPTOR_ARRAY_SLOTS: usize = 1024;
 pub(crate) const MAX_DESCRIPTOR_ARRAY_TOTAL_ENTRIES: usize = 4096;
 
@@ -2201,7 +2255,11 @@ pub(crate) struct DynamicGraphicsOverrides {
 }
 
 impl DynamicGraphicsOverrides {
-    pub fn apply_to(&self, state: &mut GraphicsPipelineState) {
+    pub fn apply_to(
+        &self,
+        state: &mut GraphicsPipelineState,
+        static_depth_bias: Option<DepthBiasState>,
+    ) {
         if let Some(c) = self.cull_mode {
             state.rasterizer.cull_mode = c;
         }
@@ -2272,8 +2330,12 @@ impl DynamicGraphicsOverrides {
         match self.depth_bias_enable {
             Some(false) => state.depth_stencil.depth_bias = None,
             Some(true) => {
-                state.depth_stencil.depth_bias =
-                    Some(self.depth_bias.unwrap_or(state.depth_stencil.depth_bias.unwrap_or_default()));
+                state.depth_stencil.depth_bias = Some(
+                    self.depth_bias
+                        .or(state.depth_stencil.depth_bias)
+                        .or(static_depth_bias)
+                        .unwrap_or_default(),
+                );
             }
             None => {
                 if let Some(bias) = self.depth_bias {

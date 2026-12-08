@@ -136,6 +136,73 @@ pub(crate) struct Isel<'a> {
     pub(crate) rt_wave23_opt: bool,
     /// Enable Wave 24 2x-occupancy LDS depth, fast `is_bvh` dispatch, and batched child pushes.
     pub(crate) rt_wave24_opt: bool,
+    /// Disjoint streaming compute SSBOs `(set, binding)` eligible for `TH_NT = 1`.
+    pub(crate) stream_nt_buffers: HashSet<(u32, u32)>,
+}
+
+fn compute_stream_nt_buffers(f: &Function) -> HashSet<(u32, u32)> {
+    if f.stage != Stage::Compute || f.workgroup_bytes != 0 || !f.ray_query_arrays.is_empty() {
+        return HashSet::new();
+    }
+    let mut loads: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut stores: HashMap<(u32, u32), usize> = HashMap::new();
+    for node in &f.body {
+        let Node::Inst(inst) = node else {
+            return HashSet::new();
+        };
+        match &inst.op {
+            Op::Barrier
+            | Op::MemoryBarrier
+            | Op::Atomic(..)
+            | Op::AtomicCompareExchange(..)
+            | Op::AtomicIndexed { .. }
+            | Op::AtomicCompareExchangeIndexed { .. }
+            | Op::RayQueryInitialize { .. }
+            | Op::RayQueryProceed { .. }
+            | Op::RayQueryTerminate { .. }
+            | Op::RayQueryGenerateIntersection { .. }
+            | Op::RayQueryConfirmIntersection { .. }
+            | Op::RayQueryGet { .. }
+            | Op::TraceRay { .. }
+            | Op::ImageSample { .. }
+            | Op::ImageSampleBias { .. }
+            | Op::ImageSampleLod { .. }
+            | Op::ImageSampleDref { .. }
+            | Op::ImageSampleIndexed { .. }
+            | Op::ImageLoad { .. }
+            | Op::ImageLoadIndexed { .. }
+            | Op::ImageStore { .. }
+            | Op::ImageStoreIndexed { .. }
+            | Op::ImageAtomic { .. }
+            | Op::ImageAtomicCompareExchange { .. }
+            | Op::ImageQuerySize { .. }
+            | Op::ImageQuerySizeIndexed { .. } => return HashSet::new(),
+            Op::Load(Space::Buffer { set, binding }, _) => {
+                *loads.entry((*set, *binding)).or_default() += 1;
+            }
+            Op::Store(Space::Buffer { set, binding }, _, _) => {
+                *stores.entry((*set, *binding)).or_default() += 1;
+            }
+            Op::LoadIndexed { .. } | Op::StoreIndexed { .. } => return HashSet::new(),
+            _ => {}
+        }
+    }
+    let mut accessed: HashSet<(u32, u32)> = loads.keys().copied().collect();
+    accessed.extend(stores.keys().copied());
+    let ro: HashSet<(u32, u32)> = accessed
+        .iter()
+        .copied()
+        .filter(|b| loads.get(b).copied().unwrap_or(0) == 1 && !stores.contains_key(b))
+        .collect();
+    let wo: HashSet<(u32, u32)> = accessed
+        .iter()
+        .copied()
+        .filter(|b| stores.get(b).copied().unwrap_or(0) == 1 && !loads.contains_key(b))
+        .collect();
+    if ro.is_empty() || wo.is_empty() || ro.len() + wo.len() != accessed.len() {
+        return HashSet::new();
+    }
+    ro.union(&wo).copied().collect()
 }
 
 /// True when `f` is a straight-line fragment shader with no control flow,
@@ -352,6 +419,10 @@ impl<'a> Isel<'a> {
         Self::new_with_options(f, u, abi, fp16_export_mask, false, false)
     }
 
+    pub fn enable_stream_nt_buffers(&mut self) {
+        self.stream_nt_buffers = compute_stream_nt_buffers(self.f);
+    }
+
     pub fn new_with_options(
         f: &'a Function,
         u: &'a Uniformity,
@@ -538,6 +609,7 @@ impl<'a> Isel<'a> {
             rt_fast_traversal: true,
             rt_wave23_opt: true,
             rt_wave24_opt: true,
+            stream_nt_buffers: HashSet::new(),
             addr_only,
             builtin_comps,
             f,
@@ -1414,7 +1486,21 @@ impl<'a> Isel<'a> {
                         self.mask_sub32(d, ty);
                     }
                     BinOp::IMul => {
-                        self.valu("V_MUL_LO_U32", d, vec![x, y], 0);
+                        if let Some(k) = self.consts.get(b).copied().filter(|k| k.is_power_of_two()) {
+                            if k == 1 {
+                                self.valu("V_MOV_B32", d, vec![x], 0);
+                            } else {
+                                self.valu("V_LSHLREV_B32", d, vec![O::Imm(k.trailing_zeros()), x], 0);
+                            }
+                        } else if let Some(k) = self.consts.get(a).copied().filter(|k| k.is_power_of_two()) {
+                            if k == 1 {
+                                self.valu("V_MOV_B32", d, vec![y], 0);
+                            } else {
+                                self.valu("V_LSHLREV_B32", d, vec![O::Imm(k.trailing_zeros()), y], 0);
+                            }
+                        } else {
+                            self.valu("V_MUL_LO_U32", d, vec![x, y], 0);
+                        }
                         self.mask_sub32(d, ty);
                     }
                     BinOp::And => self.valu("V_AND_B32", d, vec![x, y], 0),
@@ -1521,6 +1607,27 @@ impl<'a> Isel<'a> {
                     && self.is_scalar_operand(*a)
                     && self.is_scalar_operand(*b)
                 {
+                    if *o == BinOp::IMul {
+                        if let Some(k) = self.consts.get(b).copied().filter(|k| k.is_power_of_two()) {
+                            let sx = self.in_sgpr(*a)?;
+                            let d = O::R(self.def_s(r), 0);
+                            if k == 1 {
+                                self.salu("S_MOV_B32", d, vec![sx]);
+                            } else {
+                                self.salu("S_LSHL_B32", d, vec![sx, O::Imm(k.trailing_zeros())]);
+                            }
+                            return Ok(());
+                        } else if let Some(k) = self.consts.get(a).copied().filter(|k| k.is_power_of_two()) {
+                            let sy = self.in_sgpr(*b)?;
+                            let d = O::R(self.def_s(r), 0);
+                            if k == 1 {
+                                self.salu("S_MOV_B32", d, vec![sy]);
+                            } else {
+                                self.salu("S_LSHL_B32", d, vec![sy, O::Imm(k.trailing_zeros())]);
+                            }
+                            return Ok(());
+                        }
+                    }
                     if let Some(sname) = match o {
                         BinOp::IAdd => Some("S_ADD_CO_U32"),
                         BinOp::ISub => Some("S_SUB_CO_U32"),
@@ -1542,6 +1649,24 @@ impl<'a> Isel<'a> {
                 }
                 let (x, y) = (self.src(*a, 0)?, self.src(*b, 0)?);
                 let d = O::R(self.def_v(r), 0);
+                if *o == BinOp::IMul {
+                    if let Some(k) = self.consts.get(b).copied().filter(|k| k.is_power_of_two()) {
+                        if k == 1 {
+                            self.valu("V_MOV_B32", d, vec![x], 0);
+                        } else {
+                            self.valu("V_LSHLREV_B32", d, vec![O::Imm(k.trailing_zeros()), x], 0);
+                        }
+                        return Ok(());
+                    }
+                    if let Some(k) = self.consts.get(a).copied().filter(|k| k.is_power_of_two()) {
+                        if k == 1 {
+                            self.valu("V_MOV_B32", d, vec![y], 0);
+                        } else {
+                            self.valu("V_LSHLREV_B32", d, vec![O::Imm(k.trailing_zeros()), y], 0);
+                        }
+                        return Ok(());
+                    }
+                }
                 let (name, swap) = match o {
                     BinOp::IAdd => ("V_ADD_NC_U32", false),
                     BinOp::ISub => ("V_SUB_NC_U32", false),
@@ -2222,6 +2347,10 @@ impl<'a> Isel<'a> {
                     return unsup("bool load");
                 }
                 let d = self.def_v(r);
+                let th = match *space {
+                    Space::Buffer { set, binding } if self.stream_nt_buffers.contains(&(set, binding)) => 1,
+                    _ => 0,
+                };
                 if matches!(ty.scalar(), Scalar::I8 | Scalar::I16 | Scalar::F16) && ty.comps() > 1 {
                     let elem = ty.scalar().bytes() as usize;
                     let name = if elem == 1 { "GLOBAL_LOAD_U8" } else { "GLOBAL_LOAD_U16" };
@@ -2234,7 +2363,7 @@ impl<'a> Isel<'a> {
                             saddr,
                             data: None,
                             ioff: ik,
-                            th: 0,
+                            th,
                             scope: 0,
                         });
                     }
@@ -2249,7 +2378,7 @@ impl<'a> Isel<'a> {
                             _ => "GLOBAL_LOAD_B128",
                         },
                     };
-                    self.mi.push(MI::Global { name, vdst: Some(O::R(d, 0)), vaddr, saddr, data: None, ioff, th: 0, scope: 0 });
+                    self.mi.push(MI::Global { name, vdst: Some(O::R(d, 0)), vaddr, saddr, data: None, ioff, th, scope: 0 });
                 }
             }
             Op::Store(space, off, v) => {
@@ -2264,6 +2393,10 @@ impl<'a> Isel<'a> {
                 if ty == Ty::BOOL {
                     return unsup("bool store");
                 }
+                let th = match *space {
+                    Space::Buffer { set, binding } if self.stream_nt_buffers.contains(&(set, binding)) => 1,
+                    _ => 0,
+                };
                 if matches!(ty.scalar(), Scalar::I8 | Scalar::I16 | Scalar::F16) && ty.comps() > 1 {
                     let elem = ty.scalar().bytes() as usize;
                     let name = if elem == 1 { "GLOBAL_STORE_B8" } else { "GLOBAL_STORE_B16" };
@@ -2285,7 +2418,7 @@ impl<'a> Isel<'a> {
                             saddr,
                             data: Some(dk),
                             ioff: ik,
-                            th: 0,
+                            th,
                             scope: 0,
                         });
                     }
@@ -2301,7 +2434,7 @@ impl<'a> Isel<'a> {
                         },
                     };
                     let data = self.vgroup(*v)?;
-                    self.mi.push(MI::Global { name, vdst: None, vaddr, saddr, data: Some(data), ioff, th: 0, scope: 0 });
+                    self.mi.push(MI::Global { name, vdst: None, vaddr, saddr, data: Some(data), ioff, th, scope: 0 });
                 }
                 self.mask_fragment_side_effect_end(save);
             }
@@ -4670,11 +4803,16 @@ impl<'a> Isel<'a> {
             Builtin::LocalId | Builtin::GlobalId => {
                 let d = self.def_v(r);
                 for k in (0..3u8).filter(|k| want & (1 << k) != 0) {
-                    // Packed local id: x [9:0], y [19:10], z [29:20] in v0.
-                    self.valu("V_BFE_U32", O::R(d, k), vec![O::PV(0), O::Imm(10 * k as u32), O::Imm(10)], 0);
-                    if b == Builtin::GlobalId {
+                    if b == Builtin::GlobalId && ls[k as usize] == 1 {
                         let g = self.tgid(k);
-                        self.valu("V_MAD_U32_U24", O::R(d, k), vec![g, O::Imm(ls[k as usize]), O::R(d, k)], 0);
+                        self.valu("V_MOV_B32", O::R(d, k), vec![g], 0);
+                    } else {
+                        // Packed local id: x [9:0], y [19:10], z [29:20] in v0.
+                        self.valu("V_BFE_U32", O::R(d, k), vec![O::PV(0), O::Imm(10 * k as u32), O::Imm(10)], 0);
+                        if b == Builtin::GlobalId {
+                            let g = self.tgid(k);
+                            self.valu("V_MAD_U32_U24", O::R(d, k), vec![g, O::Imm(ls[k as usize]), O::R(d, k)], 0);
+                        }
                     }
                 }
             }

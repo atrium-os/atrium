@@ -162,3 +162,118 @@ fn descriptor_table_abi_supports_ten_buffers() {
     assert!(asm.contains("S_WAIT_KMCNT"), "expected S_WAIT_KMCNT before global access:\n{asm}");
     assert!(asm.contains("GLOBAL_STORE_B32"), "expected GLOBAL_STORE_B32:\n{asm}");
 }
+
+#[test]
+fn wave25_streaming_triad_uses_th_nt_shift_and_unit_global_id() {
+    use atrium_rdna4_compiler::{compile_with, Options};
+    use atrium_rdna4_isa::decode;
+
+    fn field(d: &atrium_rdna4_isa::Decoded, key: &str) -> u64 {
+        d.fields
+            .iter()
+            .find(|(k, _)| *k == key)
+            .unwrap_or_else(|| panic!("missing field {key} in {:?}", d.fields))
+            .1
+    }
+
+    fn decode_all(code: &[u32]) -> Vec<atrium_rdna4_isa::Decoded> {
+        let text = listing(code);
+        assert!(!text.contains('<'), "decode error in listing:\n{text}");
+        text.lines()
+            .map(|line| {
+                let pc: usize = line.split_once(':').unwrap().0.trim().parse().unwrap();
+                decode(&code[pc..]).unwrap()
+            })
+            .collect()
+    }
+
+    let mut f = Function {
+        name: "w6_triad".into(),
+        stage: Stage::Compute,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [64, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![(0, 0), (0, 1), (0, 2)],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        body: vec![],
+    };
+    let gid = f.new_value(Ty::V(Scalar::I32, 3));
+    let gx = f.new_value(Ty::I32);
+    let gy = f.new_value(Ty::I32);
+    let c_stride = f.new_value(Ty::I32);
+    let c4 = f.new_value(Ty::I32);
+    let c2f = f.new_value(Ty::F32);
+    let row_off = f.new_value(Ty::I32);
+    let idx = f.new_value(Ty::I32);
+    let byte_off = f.new_value(Ty::I32);
+    let a = f.new_value(Ty::F32);
+    let b = f.new_value(Ty::F32);
+    let scaled = f.new_value(Ty::F32);
+    let sum = f.new_value(Ty::F32);
+    f.body = vec![
+        Node::Inst(Inst { result: Some(gid), op: Op::Builtin(Builtin::GlobalId) }),
+        Node::Inst(Inst { result: Some(gx), op: Op::Extract(gid, 0) }),
+        Node::Inst(Inst { result: Some(gy), op: Op::Extract(gid, 1) }),
+        Node::Inst(Inst { result: Some(c_stride), op: Op::Const(262_144) }),
+        Node::Inst(Inst { result: Some(c4), op: Op::Const(4) }),
+        Node::Inst(Inst { result: Some(c2f), op: Op::Const(2.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(row_off), op: Op::Bin(BinOp::IMul, gy, c_stride) }),
+        Node::Inst(Inst { result: Some(idx), op: Op::Bin(BinOp::IAdd, row_off, gx) }),
+        Node::Inst(Inst { result: Some(byte_off), op: Op::Bin(BinOp::IMul, idx, c4) }),
+        Node::Inst(Inst { result: Some(a), op: Op::Load(Space::Buffer { set: 0, binding: 0 }, byte_off) }),
+        Node::Inst(Inst { result: Some(b), op: Op::Load(Space::Buffer { set: 0, binding: 1 }, byte_off) }),
+        Node::Inst(Inst { result: Some(scaled), op: Op::Bin(BinOp::FMul, a, c2f) }),
+        Node::Inst(Inst { result: Some(sum), op: Op::Bin(BinOp::FAdd, scaled, b) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 2 }, byte_off, sum) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+
+    let mut opt = f.clone();
+    atrium_gir::passes::optimize(&mut opt);
+    let bin_base = compile_with(
+        &opt,
+        &Options {
+            stream_nt_opt: false,
+            ..Options::default()
+        },
+    )
+    .expect("base triad");
+    let bin_nt = compile_with(
+        &opt,
+        &Options {
+            stream_nt_opt: true,
+            ..Options::default()
+        },
+    )
+    .expect("stream_nt triad");
+
+    assert!(bin_base.wave64_safe);
+    assert!(bin_nt.wave64_safe);
+    assert!(bin_nt.code.len() <= bin_base.code.len());
+
+    let asm_nt = listing(&bin_nt.code);
+    assert!(!asm_nt.contains('<'), "undecodable words:\n{asm_nt}");
+    assert!(asm_nt.contains("V_LSHLREV_B32"), "expected pow2 shift:\n{asm_nt}");
+    assert!(!asm_nt.contains("V_MUL_LO_U32"), "unexpected V_MUL_LO_U32:\n{asm_nt}");
+
+    let dec_nt = decode_all(&bin_nt.code);
+    let mut saw_global_nt = 0usize;
+    for d in &dec_nt {
+        if matches!(d.inst, "GLOBAL_LOAD_B32" | "GLOBAL_STORE_B32") {
+            assert_eq!(field(d, "TH"), 1, "expected TH=1 (TH_NT) on {}:\n{asm_nt}", d.inst);
+            saw_global_nt += 1;
+        }
+    }
+    assert_eq!(saw_global_nt, 3);
+
+    for d in &decode_all(&bin_base.code) {
+        if matches!(d.inst, "GLOBAL_LOAD_B32" | "GLOBAL_STORE_B32") {
+            assert_eq!(field(d, "TH"), 0, "expected TH=0 when stream_nt_opt=false on {}", d.inst);
+        }
+    }
+}

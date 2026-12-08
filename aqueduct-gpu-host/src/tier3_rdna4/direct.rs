@@ -950,13 +950,14 @@ mod hw {
         build_sampler_desc_from_payload, build_vs_user_sgprs, blend_blit_z_slices, clip_clear_rect,
         compute_blit_z_sample, compute_image_footprint, convert_vertex_attributes,
         estimate_as_build_sizes,
-        execute_blit_region_pixels_filtered, gir_uses_kill_in_func, image_subresource_offset,
-        is_fast_graphics_target, map_vk_compare_op, map_vk_stencil_op, map_wire_index_type,
-        pack_full_descriptor_table_with_arrays, pack_query_result_entry, pack_rt_handles,
-        parse_begin_render_pass, parse_bind_color_attachments, parse_blit_regions,
-        parse_buf_img_copy_regions, ps_push_sgpr_offset, refit_as_from_entry,
-        resolve_query_results, resolve_subresource_ranges, resolve_view_array_slice,
-        rt_fast_traversal_enabled, rt_wave23_opt_enabled, rt_wave24_opt_enabled, validate_copy_buffer,
+        execute_blit_region_pixels_filtered, extract_static_depth_bias, gir_uses_kill_in_func,
+        image_subresource_offset, is_fast_graphics_target, map_vk_compare_op, map_vk_stencil_op,
+        map_wire_index_type, pack_full_descriptor_table_with_arrays, pack_query_result_entry,
+        pack_rt_handles, parse_begin_render_pass, parse_bind_color_attachments,
+        parse_blit_regions, parse_buf_img_copy_regions, pipeline_barrier_needs_l1_acquire,
+        ps_push_sgpr_offset, refit_as_from_entry, resolve_query_results,
+        resolve_subresource_ranges, resolve_view_array_slice, rt_fast_traversal_enabled,
+        rt_wave23_opt_enabled, rt_wave24_opt_enabled, stream_nt_opt_enabled, validate_copy_buffer,
         validate_copy_image_regions,
         validate_dispatch_base, validate_dispatch_groups, validate_draw_vertex_bounds,
         validate_indirect_draw_params, validate_resolve_image_cmd, validate_sbt_region,
@@ -1322,6 +1323,7 @@ mod hw {
         fs_f32_output_mask: u8,
         fs_variants: HashMap<(u8, bool, bool), CompiledFsVariant>,
         base_state: GraphicsPipelineState,
+        static_depth_bias: Option<DepthBiasState>,
         legacy_mode: Option<GraphicsVertexMode>,
         vertex_attrs: Vec<vertex_fetch::VertexAttribute>,
     }
@@ -4900,6 +4902,7 @@ mod hw {
             desc_slab_cursor: &mut usize,
             vb_table_slot: &mut usize,
             bound_vbs: &HashMap<u32, (u64, u64)>,
+            bound_ib_type: Option<IndexType>,
             base_vertex: u32,
             base_instance: u32,
             draw_bounds: Option<(u32, u32, bool, i32)>,
@@ -4987,7 +4990,7 @@ mod hw {
                     }
                 }
             }
-            let (vs_abi, ps_abi, fs_f32_output_mask, mut gfx_state, vertex_attrs) = {
+            let (vs_abi, ps_abi, fs_f32_output_mask, mut gfx_state, static_depth_bias, vertex_attrs) = {
                 let p = st
                     .graphics_pipelines
                     .get(&gid)
@@ -4997,6 +5000,7 @@ mod hw {
                     p.ps_abi.clone(),
                     p.fs_f32_output_mask,
                     p.base_state.clone(),
+                    p.static_depth_bias,
                     p.vertex_attrs.clone(),
                 )
             };
@@ -5204,7 +5208,11 @@ mod hw {
                 push_va,
             )?;
 
-            rp.dyn_state.apply_to(&mut gfx_state);
+            rp.dyn_state.apply_to(&mut gfx_state, static_depth_bias);
+            gfx_state.primitive_restart_index = match bound_ib_type {
+                Some(IndexType::U16) => 0xffff,
+                _ => 0xffff_ffff,
+            };
             let pass_samples = if rp.sample_count == 0 {
                 1
             } else {
@@ -5421,22 +5429,26 @@ mod hw {
                         }
                     }
                     FrameOp::PipelineBarrier => {
-                        match body.len() {
+                        let dst_stage = match body.len() {
                             12 => {
-                                let _ = words_exact::<3>(body, "PipelineBarrier")?;
+                                let w = words_exact::<3>(body, "PipelineBarrier")?;
+                                w[1]
                             }
                             20 => {
-                                let _ = words_exact::<5>(body, "PipelineBarrier")?;
+                                let w = words_exact::<5>(body, "PipelineBarrier")?;
+                                w[1]
                             }
                             n => {
                                 return Err(format!(
                                     "PipelineBarrier: expected 12 or 20 bytes, got {n}"
                                 ));
                             }
-                        }
+                        };
                         if comp_has_work {
                             comp_blob.cs_partial_flush();
-                            comp_blob.acquire_l1();
+                            if pipeline_barrier_needs_l1_acquire(dst_stage, stream_nt_opt_enabled()) {
+                                comp_blob.acquire_l1();
+                            }
                             comp_flushed = true;
                         }
                     }
@@ -5676,7 +5688,13 @@ mod hw {
                     FrameOp::BindIndexBuf => {
                         let cmd = BindIndexBufCmd::from_bytes(body).map_err(|e| e.to_string())?;
                         let (va, rem) = st.resolve_buffer_va(cmd.buffer_id, cmd.offset)?;
-                        bound_ib = Some((va, rem, map_wire_index_type(cmd.index_type)));
+                        let new_ty = map_wire_index_type(cmd.index_type);
+                        if bound_ib.map(|(_, _, t)| t) != Some(new_ty) {
+                            if let Some(ref mut rp) = active_rp {
+                                rp.dirty_pipeline = true;
+                            }
+                        }
+                        bound_ib = Some((va, rem, new_ty));
                     }
                     FrameOp::SetViewport => {
                         let vp_cmd = SetViewportCmd::from_bytes(body).map_err(|e| e.to_string())?;
@@ -6081,6 +6099,7 @@ mod hw {
                             &mut desc_slab_cursor,
                             &mut vb_table_slot,
                             &bound_vbs,
+                            bound_ib.map(|(_, _, t)| t),
                             cmd.first_vertex,
                             cmd.first_instance,
                             Some((cmd.vertex_count, cmd.instance_count, false, 0)),
@@ -6135,6 +6154,7 @@ mod hw {
                             &mut desc_slab_cursor,
                             &mut vb_table_slot,
                             &bound_vbs,
+                            Some(index_type),
                             cmd.vertex_offset as u32,
                             cmd.first_instance,
                             Some((cmd.index_count, cmd.instance_count, true, cmd.vertex_offset)),
@@ -6193,6 +6213,7 @@ mod hw {
                             &mut desc_slab_cursor,
                             &mut vb_table_slot,
                             &bound_vbs,
+                            bound_ib.map(|(_, _, t)| t),
                             0,
                             0,
                             None,
@@ -6242,6 +6263,7 @@ mod hw {
                             &mut desc_slab_cursor,
                             &mut vb_table_slot,
                             &bound_vbs,
+                            Some(index_type),
                             0,
                             0,
                             None,
@@ -6302,6 +6324,7 @@ mod hw {
                             &mut desc_slab_cursor,
                             &mut vb_table_slot,
                             &bound_vbs,
+                            bound_ib.map(|(_, _, t)| t),
                             0,
                             0,
                             None,
@@ -6366,6 +6389,7 @@ mod hw {
                             &mut desc_slab_cursor,
                             &mut vb_table_slot,
                             &bound_vbs,
+                            Some(index_type),
                             0,
                             0,
                             None,
@@ -9286,9 +9310,19 @@ mod hw {
             let want_fast_rt = rt_fast_traversal_enabled();
             let want_w23 = rt_wave23_opt_enabled();
             let want_w24 = rt_wave24_opt_enabled();
+            let want_stream_nt = stream_nt_opt_enabled();
             let key = isa_cache::compute_cache_key(
                 b"compute-v2",
-                &[spirv, &spec_key, &[u8::from(want_fast_rt), u8::from(want_w23), u8::from(want_w24)]],
+                &[
+                    spirv,
+                    &spec_key,
+                    &[
+                        u8::from(want_fast_rt),
+                        u8::from(want_w23),
+                        u8::from(want_w24),
+                        u8::from(want_stream_nt),
+                    ],
+                ],
             );
             let bin: Binary = if let Some(hit) = isa_cache::lookup(&key) {
                 hit.binary
@@ -9306,6 +9340,7 @@ mod hw {
                         rt_fast_traversal: want_fast_rt,
                         rt_wave23_opt: want_w23,
                         rt_wave24_opt: want_w24,
+                        stream_nt_opt: want_stream_nt,
                         ..CompilerOptions::default()
                     },
                 )
@@ -9421,6 +9456,7 @@ mod hw {
             let legacy_mode = validate_graphics_state(state, vs_input_len).ok();
             let (vs_bo, vs_va) = st.alloc_exec_code(&vs_bin.code)?;
             let (fs_bo, ps_va) = st.alloc_exec_code(&fs_bin.code)?;
+            let static_depth_bias = extract_static_depth_bias(state)?;
             let base_state = build_graphics_pipeline_state_with_kill(
                 vs_va,
                 ps_va,
@@ -9452,6 +9488,7 @@ mod hw {
                     fs_f32_output_mask,
                     fs_variants,
                     base_state,
+                    static_depth_bias,
                     legacy_mode,
                     vertex_attrs: attrs,
                 },
@@ -12732,7 +12769,7 @@ mod tests {
             blend_constants: Some([0.25, 0.5, 0.75, 1.0]),
             ..Default::default()
         };
-        ov.apply_to(&mut gfx_state);
+        ov.apply_to(&mut gfx_state, None);
         assert_eq!(gfx_state.blend_constants, [0.25, 0.5, 0.75, 1.0]);
 
         // 3. validate_dispatch_base & resolve_subresource_ranges bounds.
@@ -13540,5 +13577,54 @@ mod tests {
         assert_eq!(fp_bc1_7.mip_extents[0], (51, 65));
         assert_eq!(fp_bc1_7.mip_extents[1], (25, 32));
         assert_eq!(fp_bc1_7.one_layer_bytes, 9728);
+    }
+
+    #[test]
+    fn wave25_eds2_depth_bias_restore_and_scoped_pipeline_barrier() {
+        use super::super::direct_wave_a::{
+            extract_static_depth_bias, pipeline_barrier_needs_l1_acquire, DynamicGraphicsOverrides,
+        };
+        use aqueduct_gpu::{Tier2PipelineStateBlob, Tier2RasterState};
+        use atrium_rdna4_cmd::graphics::GraphicsPipelineState;
+
+        let static_blob = Tier2PipelineStateBlob {
+            raster: Some(Tier2RasterState {
+                depth_bias_enable: false,
+                depth_bias_constant_factor: 2.5,
+                depth_bias_clamp: 0.25,
+                depth_bias_slope_factor: 1.5,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let static_bias = extract_static_depth_bias(&static_blob)
+            .unwrap()
+            .expect("static depth bias should be retained even when initially disabled");
+        assert_eq!(static_bias.constant_factor, 2.5);
+        assert_eq!(static_bias.clamp, 0.25);
+        assert_eq!(static_bias.slope_factor, 1.5);
+
+        let mut gfx_state = GraphicsPipelineState::default();
+        let mut dyn_ov = DynamicGraphicsOverrides::default();
+        dyn_ov.depth_bias_enable = Some(false);
+        dyn_ov.apply_to(&mut gfx_state, Some(static_bias));
+        assert!(gfx_state.depth_stencil.depth_bias.is_none());
+
+        dyn_ov.depth_bias_enable = Some(true);
+        dyn_ov.apply_to(&mut gfx_state, Some(static_bias));
+        assert_eq!(gfx_state.depth_stencil.depth_bias, Some(static_bias));
+
+        // Scoped PipelineBarrier L1 acquire gating:
+        const TRANSFER: u32 = 0x0000_1000;
+        const BOTTOM_OF_PIPE: u32 = 0x0000_2000;
+        const HOST: u32 = 0x0000_4000;
+        const COMPUTE_SHADER: u32 = 0x0000_0800;
+        const ALL_COMMANDS: u32 = 0x0001_0000;
+        assert!(!pipeline_barrier_needs_l1_acquire(TRANSFER, true));
+        assert!(!pipeline_barrier_needs_l1_acquire(TRANSFER | HOST | BOTTOM_OF_PIPE, true));
+        assert!(pipeline_barrier_needs_l1_acquire(TRANSFER, false));
+        assert!(pipeline_barrier_needs_l1_acquire(0, true));
+        assert!(pipeline_barrier_needs_l1_acquire(COMPUTE_SHADER, true));
+        assert!(pipeline_barrier_needs_l1_acquire(ALL_COMMANDS, true));
     }
 }
