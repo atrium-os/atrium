@@ -3,15 +3,17 @@
 > *Fabrica* (Latin): a Roman workshop or manufactory. *"Fabrica builds the bundle; Opifex
 > verifies and installs it."*
 
-**Status:** M1 + M2 + M3 built & verified 2026-12-06 (§8), including interactive
-`opifex-sheetd` -> `opifexd` (`Request::RebuildSourceApproved`) -> `opifex-fetch` ->
-`fabrica rebuild-release --jail` -> `atrium-jaild serve` E2E gate
+**Status:** M1 + M2 + M3 built & verified (§8), including live signed `rust@1.100.1`
+toolchain-layer Cargo jailed-rebuild gate (`scripts/vm-fabrica-rust-check.sh` 26/26),
+interactive `opifex-sheetd` -> `opifexd` (`Request::RebuildSourceApproved`) -> `opifex-fetch`
+-> `fabrica rebuild-release --jail` -> `atrium-jaild serve` E2E gate
 (`scripts/vm-fabrica-sheet-check.sh` 28/28), live non-dry-run FreeBSD `jaild` M2 gate
-(`scripts/vm-fabrica-m2-check.sh` 36/36), and 14-recipe `recipes/` catalog + host CI gate
-(`scripts/fabrica-recipes-check.sh` 85/85). Full Atrium-kernel `jail-sysfil` + signed
-production `rust` toolchain-layer rehearsal on an Atrium devroot, re-running the sheet
-gate against real `frescod` once upstream `atrium-gpu-app` compiles again, and splitting
-community third-party recipes into `atrium-os/fabrica-recipes` remain.
+(`scripts/vm-fabrica-m2-check.sh` 36/36), 14-recipe `recipes/` catalog + host CI gate
+(`scripts/fabrica-recipes-check.sh` 85/85), and Hostkey Atrium `16.0-CURRENT` `jail-sysfil`
+(`develop = 2`) verification (149/149 across `recipes`, `m2`, and `sheet`). Running
+`vm-fabrica-rust-check.sh` under Atrium `16.0-CURRENT` `jail-sysfil` (and `aarch64`),
+re-running the sheet gate against real `frescod` once upstream `atrium-gpu-app` compiles
+again, and splitting community third-party recipes into `atrium-os/fabrica-recipes` remain.
 **Scope:** Atrium's unified Rust source-build and catalog-rebuild orchestrator
 (`portcullis/fabrica`, CLI binary `fabrica`), the signed `Release.source` provenance schema
 (`opifex_catalog::source::SourceProvenance`), the declarative `recipe.toml` format, the
@@ -915,19 +917,87 @@ proc-macros, build servers, and third-party catalog entries may all be malicious
     sign --expect` -> `opifex archive` -> `publish.sh` pipeline over ephemeral HTTPS
     (including tampered `EXPECT_LIST` and missing `.source.toml` negative controls + catalog
     sync verification).
+- **M2F — Live signed production `rust@1.100.1` toolchain-layer Cargo jailed-rebuild gate
+  (`scripts/vm-fabrica-rust-check.sh`, `portcullis/fabrica/src/build.rs`):**
+  - Passed **`fabrica-rust: 26 ok, 0 failed`** on live FreeBSD 15.2-STABLE (`amd64`,
+    Vaahana, `MEM=2G SMP=2`) driving real official Rust `1.100.1` (`rustc 1.100.1
+    (20ddd0171 2026-11-25)` + `cargo 1.100.1 (3acc79c0c 2026-11-05)`) packaged, signed with
+    an ephemeral P-256 key via `opifex layer pack`, and installed via `opifex layer install`
+    into `/var/lib/atrium/layers/rust@1.100.1`:
+    - *Host layer assembly, SHA-256 pinning & staging (4 checks):* downloads/caches the 3
+      pinned official FreeBSD `amd64` `1.100.1` `.tar.xz` dist tarballs (`cargo`, `rust-std`,
+      `rustc`, verified against exact SHA-256 before extraction; supports `RUST_LAYER_TREE`
+      override and `VM_ALREADY_UP=1`), assembles via `install.sh --prefix=/ --destdir=...`,
+      strips docs/man/etc, verifies guest `df -m / /var/tmp >= 1600 MiB` (`1930 MiB` observed), and
+      stages binaries + policy + layer tarball with SHA-256 verification (removing staging
+      tarball and unpacked stage tree immediately after install).
+    - *Guest kernel, `atrium-jaild serve` & native `rust@1.100.1` execution (7 checks):*
+      `kern.racct.enable=1`, `devfs_ruleset = 22`, `_fabrica` (`65058:65058`), guest-local
+      policy (`check-policy`), live `atrium-jaild serve` (`dry_run=false`) on `0700`/`0600`
+      root socket, signed `rust@1.100.1` layer installed, and native `rustc`/`cargo --version`
+      execution on FreeBSD.
+    - *Real two-crate Cargo build, hostile `build.rs` isolation & reproducibility (7 checks):*
+      Run 1 fetches BOTH `source.tar.gz` (`archive_sha256`) and vendored `hello-dep 0.1.0`
+      `vendor.tar.gz` (`vendor_sha256`) through `opifex-fetch --dir` (zero host `git`) with
+      poisoned host env (`ARCA_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `SSH_AUTH_SOCK`,
+      `RUSTC_WRAPPER=/usr/bin/false`, `RUSTC_WORKSPACE_WRAPPER=/usr/bin/false`); live kernel
+      `mount` table confirms `/var/lib/atrium/layers/rust@1.100.1` (`nullfs, read-only,
+      nosuid`), `/build/src` (`ro,nosuid,noexec`), `/build/vendor` (`ro,nosuid,noexec`), and
+      `/build/work` (`rw,nosuid`); `build.rs` asserts inside the live jail that ambient
+      secrets are absent, `RUSTC_WRAPPER`/`RUSTC_WORKSPACE_WRAPPER` are cleared,
+      `TcpStream::connect("1.1.1.1:80")` fails with `NetworkUnreachable`/`ENETUNREACH` (51),
+      and writing `/build/src/Cargo.toml` fails strictly with `EROFS` (30); built artifact is
+      a real stripped FreeBSD ELF64 binary executing `fabricarust dep=hello-dep-ok
+      dep_file=/vendor/hello-dep-0.1.0/src/lib.rs file=src/main.rs
+      proof=env_clean:vnet_unreachable:src_ro` (positively proving
+      `--remap-path-prefix=/build/vendor=/vendor`); `components.index` is bound in
+      `content.index` and records both `cargo:hello-dep 0.1.0` and `cargo:fabricarust 1.0.0`;
+      Run 2 from distinct host path `$B/deep/other-rust-src-b` + `--vendor-archive` reproduces
+      byte-identical `content` + `manifest` SHA-256 (`opifex sign --expect` passes and writes
+      `atrium.toml.sig`).
+    - *SPDX `--enforce-license` negative control & `build.rs` zero-emission fix (1 check):*
+      live gate uncovered that `build_in_workdir_inner` (`portcullis/fabrica/src/build.rs`)
+      previously passed `bundle_out` directly to Phase 2 before Phase 3 SPDX/hostile-output
+      audit ran, leaving partial unaudited files (`bin/` + `atrium.toml`) in `--out` on
+      refusal. Fixed `build_in_workdir_inner` to enforce permissive SPDX checks before Phase 2
+      starts, stage Phase 2/3 privately into `0700` `work_root/out_stage`, validate `built_bins`
+      and both `atrium.toml` + `content.index` digests, re-verify `bundle_out` `(dev, ino)`
+      and emptiness immediately before commit (closing TOCTOU symlink-swap and dirty-dir races),
+      and commit verified files via `opifex::content::{place,write_top_verified}` with error
+      rollback so any failure leaves `bundle_out` empty (with host tests
+      `failed_license_or_phase3_audit_emits_zero_bundle_files`,
+      `bundle_out_rejects_symlink_nonempty_toctou_swap_and_bad_built_bins`,
+      `commit_staged_bundle_rolls_back_partial_writes_on_error`, and
+      `commit_staged_bundle_refuses_toctou_swap_dirty_dir_and_bad_bins`). Re-run confirmed
+      vendored `GPL-3.0-only` `hello-dep` fails closed with non-zero status and `0` files
+      emitted into `--out`.
+    - *End-to-end `opifex source --fetch-cmd --fetch-dir --jail --install` (5 checks):*
+      signed catalog with Cargo `SourceProvenance` (`rust@1.100.1`, `archive_sha256`,
+      `vendor_sha256`) achieves `VerifiedMatch` (preserving `org.atrium.fabricarust` +
+      byte-identical `atrium.toml.sig`) and executes cleanly; modified source triggers
+      `Diverged` (rewriting `dev.local.org.atrium.fabricarust`, writing zero `.sig`, refusing
+      publisher install without `--dev-key`), and with `--dev-key` installs strictly as
+      `dev.local.org.atrium.fabricarust` and executes cleanly.
+    - *Live `jaild` log audit & zero-leak teardown (2 checks):* `jaild.log` confirms
+      `dry_run=false`, `devfs ruleset 22`, `rctl`, and `RemoveJail dropped 12 runtime
+      mount(s)`; final state is `0:0:0:0` (`0` jails, `0` mounts, `0` `rctl` rules, `0`
+      `/var/db/atrium/fabrica/*` dirs) with `rust@1.100.1` removed and clean Vaahana shutdown.
 - **Verification:**
-  - Host suites: **233 passed, 0 failed, 2 pre-existing ignored** (Vulkan host fixture)
-    across `fabrica` (16 unit + 23 integration, incl. two-directory CMake & Meson
+  - Host suites: **216 passed, 0 failed, 2 pre-existing ignored** (Vulkan host fixture) in
+    `portcullis` across `fabrica` (18 unit + 25 integration, incl. two-directory CMake & Meson
     `repro-check`, real `opifex-fetch --dir`, hardened `git`, `archive_sha256` round-trip,
-    and mock-`jaild` lifecycle), `jaild-policy` (14 unit + 4 `deploy_merge`), `opifex-catalog`
-    (35 unit, incl. optional `archive_sha256`), `opifex` (49 lib + 1 `opifex` bin + 5
-    `opifexd` bin + 10 `source_rebuild` + 35 `daemon` + 16 other integration), and
-    `opifex-sheet` (20 lib + 5 `opifex-sheetd`); 0 warnings under `RUSTFLAGS="-D warnings"`;
+    mock-`jaild` lifecycle, and staged-commit TOCTOU/rollback/zero-emission tests),
+    `jaild-policy` (14 unit + 4 `deploy_merge`), `opifex-catalog` (35 unit, incl. optional
+    `archive_sha256`), and `opifex` (53 lib + 1 `opifex` bin + 5 `opifexd` bin + 10
+    `source_rebuild` + 35 `daemon` + 16 other integration), plus `opifex-sheet` (20 lib + 5
+    `opifex-sheetd`, **241 total**); 0 warnings under `RUSTFLAGS="-D warnings"`;
     `python3 scripts/licence-audit.py portcullis` and `opifex-sheet` clean (0 failing, 0 new
     external crates); host CI recipe + publish pipeline gate `scripts/fabrica-recipes-check.sh`
     (`85 ok, 0 failed`); FreeBSD guest gates `scripts/vm-fabrica-check.sh`, live
-    non-dry-run `jaild` gate `scripts/vm-fabrica-m2-check.sh` (**36 ok, 0 failed**), and live
-    interactive sheet E2E gate `scripts/vm-fabrica-sheet-check.sh` (**28 ok, 0 failed**).
+    non-dry-run `jaild` gate `scripts/vm-fabrica-m2-check.sh` (**36 ok, 0 failed**), live
+    signed `rust@1.100.1` Cargo jailed-rebuild gate `scripts/vm-fabrica-rust-check.sh`
+    (**26 ok, 0 failed**), and live interactive sheet E2E gate
+    `scripts/vm-fabrica-sheet-check.sh` (**28 ok, 0 failed**).
   - **Hostkey `amd64` KVM (`ATRIUM-NODEBUG #0 atrium-os-456c30b0356c`, FreeBSD `16.0-CURRENT`):**
     with `kern.racct.enable=1` and live `security.jail.param.sysfil.mode` enforcing
     `[sysfil_class_modes] develop = 2`, all three Fabrica gates passed **149/149**
@@ -938,10 +1008,10 @@ proc-macros, build servers, and third-party catalog entries may all be malicious
 
 ### 8.2 Remaining work
 
-- Rehearse a signed production `rust` toolchain-layer Cargo app rebuild on a devroot guest
-  (live `jail-sysfil` `[sysfil_class_modes] develop = 2` enforcement across CMake/cc build
-  jails + `VerifiedMatch`/`Diverged` installs is now verified on Hostkey Atrium
-  `16.0-CURRENT` `ATRIUM-NODEBUG`).
+- Run `scripts/vm-fabrica-rust-check.sh` (`VM_ALREADY_UP=1`) on Hostkey Atrium `16.0-CURRENT`
+  `ATRIUM-NODEBUG` (live `jail-sysfil` `[sysfil_class_modes] develop = 2` enforcement across
+  real `rustc`/`cargo` build jails) and on `aarch64` (`RUST_LAYER_TREE=...` from
+  `scripts/layers/build-rust-layer.sh`).
 - Re-run the interactive `opifex-sheetd` E2E flow against real `frescod` once the unrelated
   upstream Vulkan breakage in `atrium-gpu-app` (`missing field 'descriptor_arrays'`) is
   resolved (until then, `scripts/vm-fabrica-sheet-check.sh` exercises the exact real
@@ -950,4 +1020,3 @@ proc-macros, build servers, and third-party catalog entries may all be malicious
 - Freeze the v1 `recipe.toml` schema and split third-party community recipes into
   `atrium-os/fabrica-recipes` once third-party submissions begin (keeping
   `portcullis/fabrica` and first-party `recipes/org.atrium.*` recipes in `atrium-os/atrium`).
-

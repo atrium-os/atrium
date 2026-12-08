@@ -2171,6 +2171,162 @@ pub(crate) fn build_release_in_workdir_with_backend(
     )
 }
 
+fn validate_empty_bundle_out(bundle_out: &Path) -> Result<(u64, u64), String> {
+    let meta = fs::symlink_metadata(bundle_out)
+        .map_err(|e| format!("{}: {e}", bundle_out.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!(
+            "{}: bundle output path must be an existing real directory (not a symlink)",
+            bundle_out.display()
+        ));
+    }
+    if fs::read_dir(bundle_out)
+        .map_err(|e| format!("{}: {e}", bundle_out.display()))?
+        .next()
+        .is_some()
+    {
+        return Err(format!(
+            "{}: bundle output directory must be empty",
+            bundle_out.display()
+        ));
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+fn map_staged_bins_for_commit(
+    built_bins: &[(String, PathBuf)],
+    out_stage: &Path,
+    bundle_out: &Path,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    use std::path::Component;
+
+    let mut committed = Vec::with_capacity(built_bins.len());
+    for (name, staged_path) in built_bins {
+        let rel = staged_path
+            .strip_prefix(out_stage)
+            .map_err(|_| format!("staged bin {} outside out_stage", staged_path.display()))?;
+        let mut comp_count = 0usize;
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(_) => comp_count += 1,
+                _ => {
+                    return Err(format!(
+                        "staged bin relative path {:?} contains disallowed path component",
+                        rel
+                    ));
+                }
+            }
+        }
+        if comp_count == 0 {
+            return Err(format!(
+                "staged bin {} resolves to empty relative path",
+                staged_path.display()
+            ));
+        }
+        committed.push((name.clone(), bundle_out.join(rel)));
+    }
+    Ok(committed)
+}
+
+fn rollback_committed_bundle(
+    bundle_out: &Path,
+    expected_dev_ino: (u64, u64),
+    entries: &[opifex::content::Entry],
+) {
+    let Ok(meta) = fs::symlink_metadata(bundle_out) else {
+        return;
+    };
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_dir()
+        || (meta.dev(), meta.ino()) != expected_dev_ino
+    {
+        return;
+    }
+    // Ensure created subdirectories are owner-writable before unlinking files.
+    for e in entries {
+        if e.kind == opifex::content::Kind::Dir {
+            let p = bundle_out.join(&e.path);
+            if let Ok(dm) = fs::symlink_metadata(&p) {
+                if !dm.file_type().is_symlink() && dm.file_type().is_dir() {
+                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+    }
+    for top in opifex::content::TOP {
+        let p = bundle_out.join(top);
+        if let Ok(tm) = fs::symlink_metadata(&p) {
+            if !tm.file_type().is_dir() {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+    // `entries` is topologically ordered (parent dirs precede children), so
+    // reverse order unlinks files/links before their enclosing directories.
+    for e in entries.iter().rev() {
+        let p = bundle_out.join(&e.path);
+        let Ok(em) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if e.kind == opifex::content::Kind::Dir {
+            if !em.file_type().is_symlink() && em.file_type().is_dir() {
+                let _ = fs::remove_dir(&p);
+            }
+        } else if !em.file_type().is_dir() {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
+fn commit_staged_bundle(
+    out_stage: &Path,
+    bundle_out: &Path,
+    expected_dev_ino: (u64, u64),
+    expected_content: &str,
+    expected_manifest: &str,
+) -> Result<(), String> {
+    let staged_manifest = opifex::content::read_regular_nofollow(
+        &out_stage.join(opifex::content::MANIFEST),
+        opifex::content::MAX_MANIFEST,
+    )?;
+    let actual_manifest_digest = format!("sha256:{}", fetch::sha256_hex(&staged_manifest));
+    if actual_manifest_digest != expected_manifest {
+        return Err(format!(
+            "staged atrium.toml digest mismatch before commit (expected {expected_manifest}, got {actual_manifest_digest})"
+        ));
+    }
+
+    let staged_idx = opifex::content::read_regular_nofollow(
+        &out_stage.join(opifex::content::CONTENT_INDEX),
+        opifex::content::MAX_INDEX,
+    )?;
+    let staged_idx_str = std::str::from_utf8(&staged_idx)
+        .map_err(|_| "staged content.index is not UTF-8".to_string())?;
+    if opifex::content::digest_text(staged_idx_str) != expected_content {
+        return Err("staged content.index digest mismatch before commit".into());
+    }
+    let entries = opifex::content::parse_index(staged_idx_str)?;
+
+    // Re-validate `bundle_out` immediately before writing to close TOCTOU
+    // symlink-swap and dirty-directory races across Phase 1/2.
+    let cur_dev_ino = validate_empty_bundle_out(bundle_out)?;
+    if cur_dev_ino != expected_dev_ino {
+        return Err(format!(
+            "{}: bundle output directory identity changed before commit (TOCTOU refusal)",
+            bundle_out.display()
+        ));
+    }
+
+    let commit_res = opifex::content::place(out_stage, bundle_out, &entries).and_then(|()| {
+        opifex::content::write_top_verified(bundle_out, &staged_manifest, None, Some(&staged_idx))
+    });
+    if let Err(err) = commit_res {
+        rollback_committed_bundle(bundle_out, expected_dev_ino, &entries);
+        return Err(err);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_in_workdir_inner(
     recipe: &Recipe,
@@ -2181,22 +2337,46 @@ fn build_in_workdir_inner(
     audit_opts: AuditOpts,
     check_recipe_license: bool,
 ) -> Result<FullBuildResult, String> {
+    let out_dev_ino = validate_empty_bundle_out(bundle_out)?;
+
     let stage_root = work_root.join("stage");
     let build_root = work_root.join("build");
+    let out_stage = work_root.join("out_stage");
     create_dir_strict(&stage_root, 0o700)?;
     create_dir_strict(&build_root, 0o700)?;
+    create_dir_strict(&out_stage, 0o700)?;
 
     let staged = fetch::stage_inputs(recipe, &stage_root, stage_opts)?;
-    let built = backend.build_bundle(recipe, &staged, &build_root, bundle_out)?;
 
     let effective_audit = AuditOpts {
         max_output_bytes: audit_opts.max_output_bytes.min(recipe.limits.max_output_bytes),
         ..audit_opts
     };
     let vendor_arg = staged.has_vendor.then_some(staged.vendor_dir.as_path());
+
+    // Fail closed on non-permissive SPDX licenses BEFORE invoking Phase 2
+    // compilers/build.rs (Phase 3 repeats the check as defense in depth).
+    if effective_audit.enforce_permissive_license {
+        if check_recipe_license {
+            audit::validate_permissive_spdx(&recipe.package.license)
+                .map_err(|e| format!("[package].license {:?}: {e}", recipe.package.license))?;
+        }
+        if recipe.build.kind == "cargo" {
+            let _ = audit::audit_cargo_licenses_in_tree(
+                &staged.src_dir,
+                &staged.crate_dir,
+                vendor_arg,
+                true,
+            )?;
+        }
+    }
+
+    // Run Phase 2 and Phase 3 inside a private staging directory so any build
+    // or audit refusal leaves `bundle_out` completely empty.
+    let built = backend.build_bundle(recipe, &staged, &build_root, &out_stage)?;
     let audit_res = audit::audit_and_pack_in_tree(
         recipe,
-        bundle_out,
+        &out_stage,
         &staged.src_dir,
         &staged.crate_dir,
         vendor_arg,
@@ -2204,9 +2384,20 @@ fn build_in_workdir_inner(
         check_recipe_license,
     )?;
 
+    // Validate and map built_bins BEFORE touching `bundle_out`.
+    let committed_bins = map_staged_bins_for_commit(&built.built_bins, &out_stage, bundle_out)?;
+
+    commit_staged_bundle(
+        &out_stage,
+        bundle_out,
+        out_dev_ino,
+        &audit_res.package.content,
+        &audit_res.package.manifest,
+    )?;
+
     Ok(FullBuildResult {
         audit: audit_res,
-        built_bins: built.built_bins,
+        built_bins: committed_bins,
         lock_sha256: staged.lock_sha256,
         kept_work_dir: None,
     })
@@ -2409,5 +2600,114 @@ bins = ["demo"]
                 "expected refusal for run_id={bad_run:?}"
             );
         }
+    }
+
+    #[test]
+    fn commit_staged_bundle_rolls_back_partial_writes_on_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stage = tmp.path().join("out_stage");
+        let out = tmp.path().join("bundle_out");
+        fs::create_dir_all(stage.join("bin")).unwrap();
+        fs::create_dir_all(stage.join("share")).unwrap();
+        fs::create_dir(&out).unwrap();
+
+        let bin = stage.join("bin/demo");
+        fs::write(&bin, b"\x7fELFdemo").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(stage.join("share/data.txt"), b"original-data\n").unwrap();
+        fs::write(
+            stage.join(opifex::content::MANIFEST),
+            "[app]\nid = \"org.atrium.demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\nentry = \"bin/demo\"\n",
+        )
+        .unwrap();
+        opifex::app::pack(&stage, None).unwrap();
+        let pkg = opifex::sign::read(&stage).unwrap();
+
+        // Corrupt `share/data.txt` AFTER packing so `opifex::content::place`
+        // writes `bin/demo` and `share/` into `out`, then fails midway on hash check.
+        fs::write(stage.join("share/data.txt"), b"tampered-data\n").unwrap();
+
+        let dev_ino = validate_empty_bundle_out(&out).unwrap();
+        let err = commit_staged_bundle(&stage, &out, dev_ino, &pkg.content, &pkg.manifest)
+            .unwrap_err();
+        assert!(err.contains("share/data.txt"), "{err}");
+        assert!(
+            fs::read_dir(&out).unwrap().next().is_none(),
+            "partial commit failure must roll back all created entries in bundle_out"
+        );
+    }
+
+    #[test]
+    fn commit_staged_bundle_refuses_toctou_swap_dirty_dir_and_bad_bins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stage = tmp.path().join("out_stage");
+        let target = tmp.path().join("real_target");
+        fs::create_dir_all(stage.join("bin")).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep.txt"), b"untouched").unwrap();
+
+        let bin = stage.join("bin/demo");
+        fs::write(&bin, b"\x7fELFdemo").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            stage.join(opifex::content::MANIFEST),
+            "[app]\nid = \"org.atrium.demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\nentry = \"bin/demo\"\n",
+        )
+        .unwrap();
+        opifex::app::pack(&stage, None).unwrap();
+        let pkg = opifex::sign::read(&stage).unwrap();
+
+        // 1. Symlink bundle_out is refused.
+        let sym_out = tmp.path().join("sym_out");
+        std::os::unix::fs::symlink(&target, &sym_out).unwrap();
+        assert!(validate_empty_bundle_out(&sym_out).is_err());
+
+        // 2. Non-empty bundle_out is refused and existing files stay untouched.
+        assert!(validate_empty_bundle_out(&target).is_err());
+        assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"untouched");
+
+        // 3. TOCTOU directory replacement (different inode) is refused before write.
+        let swap_out = tmp.path().join("swap_out");
+        fs::create_dir(&swap_out).unwrap();
+        let orig_dev_ino = validate_empty_bundle_out(&swap_out).unwrap();
+        // Hold original inode via backup dir so OS assigns a fresh inode to replacement.
+        let holder = tmp.path().join("orig_holder");
+        fs::rename(&swap_out, &holder).unwrap();
+        fs::create_dir(&swap_out).unwrap();
+        let err = commit_staged_bundle(&stage, &swap_out, orig_dev_ino, &pkg.content, &pkg.manifest)
+            .unwrap_err();
+        assert!(err.contains("TOCTOU"), "{err}");
+        assert!(fs::read_dir(&swap_out).unwrap().next().is_none());
+
+        // 4. Manifest digest mismatch is refused before touching bundle_out.
+        let clean_out = tmp.path().join("clean_out");
+        fs::create_dir(&clean_out).unwrap();
+        let clean_dev_ino = validate_empty_bundle_out(&clean_out).unwrap();
+        let wrong_manifest = format!("sha256:{}", "0".repeat(64));
+        let err = commit_staged_bundle(&stage, &clean_out, clean_dev_ino, &pkg.content, &wrong_manifest)
+            .unwrap_err();
+        assert!(err.contains("atrium.toml digest mismatch"), "{err}");
+        assert!(fs::read_dir(&clean_out).unwrap().next().is_none());
+
+        // 5. `map_staged_bins_for_commit` rejects traversal and out-of-stage paths.
+        assert!(map_staged_bins_for_commit(
+            &[("demo".into(), stage.join("../escape/demo"))],
+            &stage,
+            &clean_out,
+        )
+        .is_err());
+        assert!(map_staged_bins_for_commit(
+            &[("demo".into(), tmp.path().join("outside"))],
+            &stage,
+            &clean_out,
+        )
+        .is_err());
+        let mapped = map_staged_bins_for_commit(
+            &[("demo".into(), stage.join("bin/demo"))],
+            &stage,
+            &clean_out,
+        )
+        .unwrap();
+        assert_eq!(mapped, vec![("demo".into(), clean_out.join("bin/demo"))]);
     }
 }

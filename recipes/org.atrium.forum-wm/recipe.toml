@@ -16,10 +16,10 @@ license = "MIT OR Apache-2.0"
 
 [source]
 url = "https://github.com/atrium-os/atrium.git"
-commit = "be9636138c03f344b94783eaf666ad8a8aee83dd"
-lock_sha256 = "846936057eb8d902359ea45de391b12d8678897aa87ff25535daafc2acc4398a"
+commit = "cad1fe651181546e873b7c73b4485f4124fb088a"
+lock_sha256 = "e05487a47410f8038feee4b63b6b2e57a5d59ed122ab3c64ca0e5cead5068a48"
 subdir = "forum-wm"
-source_date_epoch = 1796589394
+source_date_epoch = 1796738810
 
 [toolchain]
 layers = ["rust@1.100.0"]

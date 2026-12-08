@@ -1151,6 +1151,10 @@ license = "GPL-3.0"
         err.contains("license audit failed") && err.contains("vendhelper 0.1.0"),
         "{err}"
     );
+    assert!(
+        fs::read_dir(&out_gpl).unwrap().next().is_none(),
+        "failed license audit must emit zero files into bundle_out"
+    );
 }
 
 #[test]
@@ -3623,4 +3627,352 @@ strip = false
     assert!(steps[1].iter().any(|a| a == "--build"));
     assert!(steps[2].iter().any(|a| a == "--install"));
     assert!(steps[2].iter().any(|a| a == "/build/work/destdir/atrium"));
+}
+
+#[test]
+fn failed_license_or_phase3_audit_emits_zero_bundle_files() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingHostileBackend {
+        calls: AtomicUsize,
+        plant_sig: bool,
+    }
+
+    impl build::SandboxBackend for CountingHostileBackend {
+        fn name(&self) -> &'static str {
+            "counting-hostile-backend"
+        }
+
+        fn build_bundle(
+            &self,
+            _recipe: &Recipe,
+            staged: &fetch::StagedInputs,
+            _work_root: &Path,
+            bundle_out: &Path,
+        ) -> Result<build::BuildOutput, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            fs::create_dir_all(bundle_out.join("bin")).unwrap();
+            let bin = bundle_out.join("bin/hello");
+            fs::write(&bin, b"\x7fELFfake").unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::copy(&staged.manifest_path, bundle_out.join("atrium.toml")).unwrap();
+            if self.plant_sig {
+                // Phase 3 audit MUST reject pre-existing atrium.toml.sig.
+                fs::write(bundle_out.join("atrium.toml.sig"), b"forged-sig\n").unwrap();
+            }
+            Ok(build::BuildOutput {
+                bundle_dir: bundle_out.to_path_buf(),
+                built_bins: vec![("hello".into(), bin)],
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = create_fixture_crate(
+        &tmp.path().join("src"),
+        "org.atrium.emptyfail",
+        "1.0.0",
+        "ok",
+        None,
+        "",
+    );
+    let recipe = Recipe::from_str(
+        &format!(
+            r#"[package]
+id = "org.atrium.emptyfail"
+kind = "app"
+version = "1.0.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://github.com/atrium-os/emptyfail.git"
+commit = "{SAMPLE_COMMIT}"
+lock_sha256 = "{}"
+
+[toolchain]
+layers = ["rust@1.100.1"]
+arch = "amd64"
+
+[build]
+kind = "cargo"
+manifest = "atrium.toml"
+bins = ["hello"]
+"#,
+            fixture.lock_sha256
+        ),
+        ValidateOpts::default(),
+    )
+    .unwrap();
+
+    // Case A: GPL Cargo.toml fails BEFORE Phase 2 runs and emits zero files into bundle_out.
+    let gpl_src = tmp.path().join("src_gpl");
+    fs::create_dir_all(gpl_src.join("src")).unwrap();
+    fs::write(
+        gpl_src.join("Cargo.toml"),
+        "[package]\nname = \"fabrica-fixture\"\nversion = \"1.0.0\"\nedition = \"2021\"\nlicense = \"GPL-3.0-only\"\n[[bin]]\nname = \"hello\"\npath = \"src/main.rs\"\n",
+    )
+    .unwrap();
+    fs::copy(fixture.src_dir.join("src/main.rs"), gpl_src.join("src/main.rs")).unwrap();
+    fs::copy(fixture.src_dir.join("Cargo.lock"), gpl_src.join("Cargo.lock")).unwrap();
+    fs::copy(fixture.src_dir.join("atrium.toml"), gpl_src.join("atrium.toml")).unwrap();
+
+    let out_a = tmp.path().join("out_a");
+    fs::create_dir(&out_a).unwrap();
+    let backend_a = CountingHostileBackend {
+        calls: AtomicUsize::new(0),
+        plant_sig: false,
+    };
+    let err_a = build::build_from_recipe_with_backend(
+        &recipe,
+        StageOpts {
+            source: SourceInput::Dir(&gpl_src),
+            vendor: VendorInput::None,
+            patch_dir: None,
+            manifest_dir: None,
+            limits: FetchLimits::default(),
+        },
+        &backend_a,
+        &out_a,
+        AuditOpts::default(),
+        false,
+    )
+    .unwrap_err();
+    assert!(err_a.contains("license audit failed"), "{err_a}");
+    assert_eq!(
+        backend_a.calls.load(Ordering::SeqCst),
+        0,
+        "Phase 2 must not execute when pre-build SPDX enforcement fails"
+    );
+    assert!(
+        fs::read_dir(&out_a).unwrap().next().is_none(),
+        "bundle_out must remain empty after license audit failure"
+    );
+
+    // Case B: Phase 2 writes a hostile pre-existing atrium.toml.sig -> Phase 3 refuses
+    //         and caller's bundle_out remains completely empty (zero partial files leaked).
+    let out_b = tmp.path().join("out_b");
+    fs::create_dir(&out_b).unwrap();
+    let backend_b = CountingHostileBackend {
+        calls: AtomicUsize::new(0),
+        plant_sig: true,
+    };
+    let err_b = build::build_from_recipe_with_backend(
+        &recipe,
+        StageOpts {
+            source: SourceInput::Dir(&fixture.src_dir),
+            vendor: VendorInput::None,
+            patch_dir: None,
+            manifest_dir: None,
+            limits: FetchLimits::default(),
+        },
+        &backend_b,
+        &out_b,
+        AuditOpts::default(),
+        false,
+    )
+    .unwrap_err();
+    assert!(err_b.contains("atrium.toml.sig"), "{err_b}");
+    assert_eq!(backend_b.calls.load(Ordering::SeqCst), 1);
+    assert!(
+        fs::read_dir(&out_b).unwrap().next().is_none(),
+        "bundle_out must remain empty after Phase 3 hostile-output refusal"
+    );
+}
+
+#[test]
+fn bundle_out_rejects_symlink_nonempty_toctou_swap_and_bad_built_bins() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    enum FaultMode {
+        None,
+        SwapToSymlink {
+            bundle_out: PathBuf,
+            symlink_target: PathBuf,
+        },
+        ReturnTraversalBin,
+    }
+
+    struct FaultBackend {
+        calls: AtomicUsize,
+        mode: FaultMode,
+    }
+
+    impl build::SandboxBackend for FaultBackend {
+        fn name(&self) -> &'static str {
+            "fault-backend"
+        }
+
+        fn build_bundle(
+            &self,
+            _recipe: &Recipe,
+            staged: &fetch::StagedInputs,
+            _work_root: &Path,
+            out_stage: &Path,
+        ) -> Result<build::BuildOutput, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            fs::create_dir_all(out_stage.join("bin")).unwrap();
+            let bin = out_stage.join("bin/hello");
+            fs::write(&bin, b"\x7fELFok").unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::copy(&staged.manifest_path, out_stage.join("atrium.toml")).unwrap();
+
+            let built_bins = match &self.mode {
+                FaultMode::None => vec![("hello".into(), bin)],
+                FaultMode::SwapToSymlink {
+                    bundle_out,
+                    symlink_target,
+                } => {
+                    fs::remove_dir(bundle_out).unwrap();
+                    std::os::unix::fs::symlink(symlink_target, bundle_out).unwrap();
+                    vec![("hello".into(), bin)]
+                }
+                FaultMode::ReturnTraversalBin => {
+                    vec![("hello".into(), out_stage.join("bin/../../escape"))]
+                }
+            };
+
+            Ok(build::BuildOutput {
+                bundle_dir: out_stage.to_path_buf(),
+                built_bins,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = create_fixture_crate(
+        &tmp.path().join("src"),
+        "org.atrium.toctoutest",
+        "1.0.0",
+        "ok",
+        None,
+        "",
+    );
+    let recipe = Recipe::from_str(
+        &format!(
+            r#"[package]
+id = "org.atrium.toctoutest"
+kind = "app"
+version = "1.0.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://github.com/atrium-os/toctoutest.git"
+commit = "{SAMPLE_COMMIT}"
+lock_sha256 = "{}"
+
+[toolchain]
+layers = ["rust@1.100.1"]
+arch = "amd64"
+
+[build]
+kind = "cargo"
+manifest = "atrium.toml"
+bins = ["hello"]
+"#,
+            fixture.lock_sha256
+        ),
+        ValidateOpts::default(),
+    )
+    .unwrap();
+    let stage_opts = StageOpts {
+        source: SourceInput::Dir(&fixture.src_dir),
+        vendor: VendorInput::None,
+        patch_dir: None,
+        manifest_dir: None,
+        limits: FetchLimits::default(),
+    };
+
+    // 1. Symlink bundle_out refused before Phase 2 runs, target untouched.
+    let target = tmp.path().join("victim_dir");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("sentinel"), b"keep").unwrap();
+    let sym = tmp.path().join("sym_bundle_out");
+    std::os::unix::fs::symlink(&target, &sym).unwrap();
+    let b1 = FaultBackend {
+        calls: AtomicUsize::new(0),
+        mode: FaultMode::None,
+    };
+    let err1 = build::build_from_recipe_with_backend(
+        &recipe,
+        stage_opts,
+        &b1,
+        &sym,
+        AuditOpts::default(),
+        false,
+    )
+    .unwrap_err();
+    assert!(err1.contains("real directory"), "{err1}");
+    assert_eq!(b1.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fs::read(target.join("sentinel")).unwrap(), b"keep");
+
+    // 2. Non-empty bundle_out refused before Phase 2 runs, existing file untouched.
+    let b2 = FaultBackend {
+        calls: AtomicUsize::new(0),
+        mode: FaultMode::None,
+    };
+    let err2 = build::build_from_recipe_with_backend(
+        &recipe,
+        stage_opts,
+        &b2,
+        &target,
+        AuditOpts::default(),
+        false,
+    )
+    .unwrap_err();
+    assert!(err2.contains("must be empty"), "{err2}");
+    assert_eq!(b2.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fs::read(target.join("sentinel")).unwrap(), b"keep");
+
+    // 3. TOCTOU swap of bundle_out to a symlink during Phase 2 refused on commit.
+    let toctou_out = tmp.path().join("toctou_out");
+    fs::create_dir(&toctou_out).unwrap();
+    let victim2 = tmp.path().join("victim2");
+    fs::create_dir(&victim2).unwrap();
+    let b3 = FaultBackend {
+        calls: AtomicUsize::new(0),
+        mode: FaultMode::SwapToSymlink {
+            bundle_out: toctou_out.clone(),
+            symlink_target: victim2.clone(),
+        },
+    };
+    let err3 = build::build_from_recipe_with_backend(
+        &recipe,
+        stage_opts,
+        &b3,
+        &toctou_out,
+        AuditOpts::default(),
+        false,
+    )
+    .unwrap_err();
+    assert!(err3.contains("real directory"), "{err3}");
+    assert!(
+        fs::read_dir(&victim2).unwrap().next().is_none(),
+        "TOCTOU symlink target must remain untouched"
+    );
+
+    // 4. Traversal in built.built_bins fails BEFORE committing into bundle_out.
+    let bad_bins_out = tmp.path().join("bad_bins_out");
+    fs::create_dir(&bad_bins_out).unwrap();
+    let b4 = FaultBackend {
+        calls: AtomicUsize::new(0),
+        mode: FaultMode::ReturnTraversalBin,
+    };
+    let err4 = build::build_from_recipe_with_backend(
+        &recipe,
+        stage_opts,
+        &b4,
+        &bad_bins_out,
+        AuditOpts::default(),
+        false,
+    )
+    .unwrap_err();
+    assert!(err4.contains("disallowed path component"), "{err4}");
+    assert!(
+        fs::read_dir(&bad_bins_out).unwrap().next().is_none(),
+        "invalid built_bins must fail before touching bundle_out"
+    );
 }
