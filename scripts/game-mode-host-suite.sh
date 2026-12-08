@@ -16,8 +16,8 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # Expected checks:
-#   1  minimum VM script count guard (>= 13 scripts)
-#   N  sh -n per discovered scripts/game-mode-*-vm-check.sh (>= 13)
+#   1  minimum VM script count guard (>= 14 scripts)
+#   N  sh -n per discovered scripts/game-mode-*-vm-check.sh (>= 14)
 #   2  sh -n for scripts/moderamen-service.sh and scripts/lyra-service.sh
 #   20 host cargo test --offline runs (including jaild-policy, portcullisd --lib, tessera-tools)
 #   2  standalone rustc --edition 2021 --test runs (frescod game_mode + frame_stats)
@@ -33,7 +33,7 @@ for s in "$ROOT"/scripts/game-mode-*-vm-check.sh; do
     VM_COUNT=$((VM_COUNT + 1))
 done
 
-MIN_VM_SCRIPTS=13
+MIN_VM_SCRIPTS=14
 EXPECTED_VM_CHECKS="$VM_COUNT"
 if [ "$EXPECTED_VM_CHECKS" -lt "$MIN_VM_SCRIPTS" ]; then
     EXPECTED_VM_CHECKS="$MIN_VM_SCRIPTS"
@@ -476,6 +476,7 @@ for ref in [
     "scripts/game-mode-commission-vm-check.sh",
     "scripts/game-mode-jailed-boot-vm-check.sh",
     "scripts/game-mode-downstream-restart-vm-check.sh",
+    "scripts/game-mode-adversarial-vm-check.sh",
 ]:
     if ref not in runbook:
         errors.append(f"RUNBOOK.md missing reference to {ref}")

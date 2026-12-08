@@ -7,8 +7,9 @@
 //! - Unreadable, oversized, or malformed `session-locked` fails closed to
 //!   `SeatState::ActiveLocked`.
 
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::proto::valid_owner;
@@ -53,14 +54,25 @@ pub fn locked_path(seat_path: &Path) -> PathBuf {
     seat_path.with_file_name("session-locked")
 }
 
-/// Read at most `max` bytes from `path`.
-/// Returns `Ok(None)` only when `path` does not exist (`NotFound`).
+/// Read at most `max` bytes from `path` without following symlinks or blocking
+/// on FIFOs/device nodes. Returns `Ok(None)` only when `path` does not exist.
 fn read_bounded(path: &Path, max: usize) -> io::Result<Option<Vec<u8>>> {
-    let file = match File::open(path) {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "seat file is not a regular file",
+        ));
+    }
     let mut buf = Vec::new();
     let limit = u64::try_from(max)
         .unwrap_or(u64::MAX)
@@ -149,5 +161,103 @@ pub fn state_for(seat_path: &Path, owner: &str) -> SeatState {
             ParsedSeatFile::Malformed => SeatState::ActiveLocked,
         },
         Err(_) => SeatState::ActiveLocked,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct SeatTmpDir(PathBuf);
+
+    impl SeatTmpDir {
+        fn new(tag: &str) -> Self {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let p = PathBuf::from(format!("/tmp/mod-seat-{tag}-{}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for SeatTmpDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_fifo(path: &Path) {
+        let c_path = CString::new(path.to_str().expect("utf8 fifo path")).expect("cstr");
+        // SAFETY: `c_path` is a valid NUL-terminated path inside our owned temp dir.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
+    }
+
+    #[test]
+    fn symlink_active_session_and_lock_fail_closed() {
+        let dir = SeatTmpDir::new("sym");
+        let real_seat = dir.path().join("real-seat");
+        fs::write(&real_seat, "alice\n").unwrap();
+
+        let sym_seat = dir.path().join("active-session");
+        symlink(&real_seat, &sym_seat).unwrap();
+        assert_eq!(state_for(&sym_seat, "alice"), SeatState::Unavailable);
+        assert_eq!(active_unlocked_owner(&sym_seat), None);
+
+        // Regular unlocked seat followed by symlinked session-locked -> ActiveLocked.
+        let reg_seat = dir.path().join("reg-dir");
+        fs::create_dir_all(&reg_seat).unwrap();
+        let active = reg_seat.join("active-session");
+        fs::write(&active, "alice\n").unwrap();
+        assert_eq!(state_for(&active, "alice"), SeatState::ActiveUnlocked);
+
+        let decoys = reg_seat.join("decoy");
+        fs::write(&decoys, "").unwrap();
+        let sym_lock = locked_path(&active);
+        symlink(&decoys, &sym_lock).unwrap();
+        assert_eq!(state_for(&active, "alice"), SeatState::ActiveLocked);
+        assert_eq!(active_unlocked_owner(&active), None);
+    }
+
+    #[test]
+    fn fifo_active_session_and_lock_fail_closed_without_blocking() {
+        let dir = SeatTmpDir::new("fifo");
+
+        // Case 1: FIFO at active-session must fail closed to Unavailable without blocking.
+        let fifo_seat = dir.path().join("active-session");
+        make_fifo(&fifo_seat);
+        let t0 = Instant::now();
+        assert_eq!(state_for(&fifo_seat, "alice"), SeatState::Unavailable);
+        assert_eq!(active_unlocked_owner(&fifo_seat), None);
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "FIFO active-session took {:?}",
+            t0.elapsed()
+        );
+
+        // Case 2: FIFO at session-locked must fail closed to ActiveLocked without blocking.
+        let sub = dir.path().join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let real_seat = sub.join("active-session");
+        fs::write(&real_seat, "alice\n").unwrap();
+        make_fifo(&locked_path(&real_seat));
+        let t1 = Instant::now();
+        assert_eq!(state_for(&real_seat, "alice"), SeatState::ActiveLocked);
+        assert_eq!(active_unlocked_owner(&real_seat), None);
+        assert!(
+            t1.elapsed() < Duration::from_millis(200),
+            "FIFO session-locked took {:?}",
+            t1.elapsed()
+        );
     }
 }

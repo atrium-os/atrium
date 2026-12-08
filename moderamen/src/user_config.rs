@@ -228,7 +228,7 @@ pub fn load_from_path(path: &Path) -> Result<Option<UserGameModeConfig>, String>
 
     let file = match OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
     {
         Ok(f) => f,
@@ -456,4 +456,56 @@ pub fn parse_state_toml(text: &str) -> Result<UserGameModeConfig, String> {
         }
     }
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct CfgTmpDir(PathBuf);
+
+    impl CfgTmpDir {
+        fn new(tag: &str) -> Self {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let p = PathBuf::from(format!("/tmp/mod-cfg-{tag}-{}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for CfgTmpDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn fifo_user_config_fails_safe_to_defaults_without_blocking() {
+        let dir = CfgTmpDir::new("fifo");
+        let fifo = dir.path().join("game-mode.toml");
+        let c_path = CString::new(fifo.to_str().expect("utf8 fifo path")).expect("cstr");
+        // SAFETY: `c_path` is a valid NUL-terminated path inside our owned temp dir.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
+
+        let t0 = Instant::now();
+        let strict = load_from_path(&fifo);
+        assert!(strict.is_err(), "strict load must reject FIFO: {strict:?}");
+        let safe = load_from_path_fail_safe(&fifo);
+        assert_eq!(safe, UserGameModeConfig::default());
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "FIFO user config took {:?}",
+            t0.elapsed()
+        );
+    }
 }
