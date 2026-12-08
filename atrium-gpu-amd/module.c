@@ -184,6 +184,10 @@ amd_teardown(struct atrium_amd_softc *sc)
 	amd_ih_set_handler(sc, ATRIUM_AMD_IH_CAUSE_VM_FAULT, NULL);
 	if (!amd_is_si(sc))
 		amd_reset_register(sc, ATRIUM_AMD_IP_GPU, NULL, NULL);
+	if (sc->sched_cdev != NULL) {
+		destroy_dev(sc->sched_cdev);
+		sc->sched_cdev = NULL;
+	}
 	if (sc->ctl_cdev != NULL) {
 		destroy_dev(sc->ctl_cdev);
 		sc->ctl_cdev = NULL;
@@ -252,6 +256,8 @@ amd_energy_actuate(void *arg, uint64_t mw, int posture)
 	    posture < 0 ? 0 : (posture > 10 ? 10 : (uint32_t)posture));
 	amd_mmio_write32(sc, regSCHED_POWER_BUDGET_MW,
 	    mw > UINT32_MAX ? UINT32_MAX : (uint32_t)mw);
+	if (amd_is_si(sc))
+		amd_si_power_set_energy_limited(sc, mw > 0 && posture < 9);
 }
 
 static int atrium_amd_publish(device_t dev, struct atrium_amd_softc *sc);
@@ -439,6 +445,23 @@ atrium_amd_publish(device_t dev, struct atrium_amd_softc *sc)
 		return (err);
 	}
 	sc->ctl_cdev->si_drv1 = sc;
+
+	/*
+	 * Scoped compositor/display-broker control node (/dev/atrium-gpuNsched):
+	 * root-only 0600 on host, unhidden in [atrium_display=23] for frescod
+	 * queue priority/weight/deadline scheduling, responsiveness leases, and
+	 * occluded VRAM eviction without exposing reset/quota/client-open.
+	 */
+	err = make_dev_p(MAKEDEV_CHECKNAME, &sc->sched_cdev,
+	    &atrium_amd_sched_cdevsw, NULL, UID_ROOT, GID_WHEEL, 0600,
+	    "atrium-gpu%dsched", device_get_unit(dev));
+	if (err != 0) {
+		device_printf(dev, "failed to create /dev/atrium-gpu%dsched: %d\n",
+		    device_get_unit(dev), err);
+		amd_teardown(sc);
+		return (err);
+	}
+	sc->sched_cdev->si_drv1 = sc;
 
 	device_printf(dev, "ready: /dev/atrium-gpu%d (%s backend)\n",
 	    device_get_unit(dev), sc->backend->name);

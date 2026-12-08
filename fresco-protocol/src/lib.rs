@@ -81,6 +81,13 @@ pub mod control {
     /// in-app dirty rect stays cheap end-to-end (render + transport +
     /// recomposite all scale with the damage, not the surface).
     pub const OP_SLOT_UPDATE_REGION: u16 = 0x0022;
+    /// Bind a sealed shared-memory buffer (`memfd_create` + `F_SEAL_SHRINK |
+    /// F_SEAL_GROW | F_SEAL_SEAL`, 1 SCM_RIGHTS fd) to `slot_id` without
+    /// CAS hashing or 16 MiB blob chunking (`docs/spec/peregrinus.md` §3.1).
+    pub const OP_SLOT_SET_SHM:       u16 = 0x0023;
+    /// Server -> client async event releasing an SHM buffer (`SlotReleasedEvent`)
+    /// so double/triple-buffered zero-copy producers may rewrite `buffer_index`.
+    pub const EV_SLOT_RELEASED:      u16 = 0x0029;
 
     // Scene frame boundaries
     pub const OP_SCENE_FRAME_BEGIN:  u16 = 0x0030;
@@ -855,7 +862,7 @@ pub struct SlotSetPayload {
 
 /// Resource shape for `SlotSetPayload`. Extend with new variants as
 /// new bundles need new resource types (mesh buffers, etc.).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SlotKind {
     Texture(TextureDesc),
     // Future:
@@ -863,7 +870,7 @@ pub enum SlotKind {
     //   Buffer(BufferDesc)     — generic compute-input buffer
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextureDesc {
     pub width:  u32,
     pub height: u32,
@@ -872,7 +879,7 @@ pub struct TextureDesc {
 
 /// Pixel format for a texture slot. Limited to one variant in the POC;
 /// extend as bundles need more (BC7 compressed, FP16 HDR, etc.).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextureFormat {
     /// 8-bit-per-channel RGBA, sRGB-decoded on sample.
     Rgba8UnormSrgb,
@@ -909,6 +916,30 @@ pub struct SlotUpdateRegionPayload {
     pub width:   u32,
     pub height:  u32,
     pub bytes:   Vec<u8>,
+}
+
+/// `OP_SLOT_SET_SHM` — bind a sealed `memfd` shared-memory buffer (attached as
+/// 1 SCM_RIGHTS fd) to per-window texture `slot_id`, bypassing CAS upload and
+/// 16 MiB blob chunking (`docs/spec/peregrinus.md` §3.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotSetShmPayload {
+    pub slot_id:      u32,
+    pub buffer_index: u32,
+    pub seq:          u32,
+    pub kind:         SlotKind,
+    pub byte_len:     u64,
+    /// Optional dirty sub-rectangle `[x, y, width, height]` within the texture.
+    pub damage:       Option<[u32; 4]>,
+}
+
+/// `EV_SLOT_RELEASED` — async event notifying a producer that SHM buffer
+/// `(slot_id, buffer_index, seq)` is no longer held by the compositor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotReleasedEvent {
+    pub window_id:    u32,
+    pub slot_id:      u32,
+    pub buffer_index: u32,
+    pub seq:          u32,
 }
 
 // ── Scene payloads ───────────────────────────────────────────────────
@@ -3341,6 +3372,8 @@ mod tests {
             control::OP_SLOT_SET,
             control::OP_SLOT_CLEAR,
             control::OP_SLOT_UPDATE_REGION,
+            control::OP_SLOT_SET_SHM,
+            control::EV_SLOT_RELEASED,
             control::OP_SCENE_FRAME_BEGIN,
             control::OP_SCENE_FRAME_END,
             control::OP_SCENE_NODE_SET,
@@ -3455,6 +3488,28 @@ mod tests {
             }],
         };
         assert_eq!(decode::<WmGameActivityReply>(&encode(&ga).unwrap()).unwrap(), ga);
+
+        let shm = SlotSetShmPayload {
+            slot_id: 3,
+            buffer_index: 1,
+            seq: 42,
+            kind: SlotKind::Texture(TextureDesc {
+                width: 1920,
+                height: 1080,
+                format: TextureFormat::Rgba8UnormSrgb,
+            }),
+            byte_len: 1920 * 1080 * 4,
+            damage: Some([0, 0, 640, 480]),
+        };
+        assert_eq!(decode::<SlotSetShmPayload>(&encode(&shm).unwrap()).unwrap(), shm);
+
+        let rel = SlotReleasedEvent {
+            window_id: 7,
+            slot_id: 3,
+            buffer_index: 1,
+            seq: 42,
+        };
+        assert_eq!(decode::<SlotReleasedEvent>(&encode(&rel).unwrap()).unwrap(), rel);
     }
 }
 

@@ -146,7 +146,20 @@ struct cdevsw atrium_amd_cdevsw = {
 struct cdevsw atrium_amd_ctl_cdevsw = {
 	.d_version =	D_VERSION,
 	.d_name =	"atrium-gpuctl",
+	.d_open =	amd_rs_ctl_open,
 	.d_ioctl =	amd_rs_ctl_ioctl,
+};
+
+/*
+ * /dev/atrium-gpuNsched — scoped compositor/display-broker scheduler and
+ * responsiveness lease node (atrium_display=23). Never allows GPU_RESET,
+ * CLIENT_OPEN, SET_QUOTA, or POWERGATE.
+ */
+struct cdevsw atrium_amd_sched_cdevsw = {
+	.d_version =	D_VERSION,
+	.d_name =	"atrium-gpusched",
+	.d_open =	amd_rs_sched_open,
+	.d_ioctl =	amd_rs_sched_ioctl,
 };
 
 /*
@@ -185,6 +198,22 @@ int
 amd_rs_is_si(struct atrium_amd_softc *sc)
 {
 	return (amd_is_si(sc) ? 1 : 0);
+}
+
+int
+amd_rs_power_lease_acquire(struct atrium_amd_softc *sc, uint64_t lease_id,
+    uint32_t ttl_ms)
+{
+	if (!amd_is_si(sc))
+		return (0);
+	return (amd_si_power_lease_acquire(sc, lease_id, ttl_ms));
+}
+
+void
+amd_rs_power_lease_release(struct atrium_amd_softc *sc, uint64_t lease_id)
+{
+	if (amd_is_si(sc))
+		amd_si_power_lease_release(sc, lease_id);
 }
 
 /*

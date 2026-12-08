@@ -10,6 +10,7 @@ use moderamen::downstream::{
     PraecodClient, SocketIdentityProvider, DEFAULT_CHORAGUS_GAMEMODE_SOCK,
     DEFAULT_FRESCOD_GAMEMODE_SOCK, DEFAULT_MEMFED_SOCK,
 };
+use moderamen::laminar_ctl::{DevLaminarCtl, LaminarCtlClient, LAMINAR_CTL_DEV_PATH};
 use moderamen::lease::LeaseConfig;
 use moderamen::proto::{DEFAULT_STATUS_SOCKET, DEFAULT_WM_SOCKET};
 use moderamen::seat;
@@ -56,6 +57,11 @@ fn main() -> ExitCode {
 
     let frescod_sock = env_path("MODERAMEN_FRESCOD_SOCK", DEFAULT_FRESCOD_GAMEMODE_SOCK);
     downstream.push(Box::new(FrescodClient::new(frescod_sock)));
+
+    let laminar_dev = env_path("MODERAMEN_LAMINAR_CTL", LAMINAR_CTL_DEV_PATH);
+    downstream.push(Box::new(LaminarCtlClient::new(DevLaminarCtl::new(
+        laminar_dev.to_string_lossy().into_owned(),
+    ))));
 
     let stop = Arc::new(AtomicBool::new(false));
     eprintln!(

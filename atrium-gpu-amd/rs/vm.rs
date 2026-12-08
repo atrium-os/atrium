@@ -20,6 +20,7 @@ use crate::quota::AccountKey;
 use crate::sys;
 use core::ffi::c_int;
 use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicU32, Ordering};
 use kpi::bindings;
 use kpi::boxed::Box;
 use kpi::file as kfile;
@@ -36,6 +37,8 @@ pub struct Vm {
     pub account: AccountKey,
     pub minted: bool,
     pub allow_user_queues: bool,
+    /// Per-VM scheduler weight (1..=10000; default 100), applied to queues on creation/SET_WEIGHT.
+    pub sched_weight: AtomicU32,
     /// vm_setup succeeded, so drop must run vm_teardown.
     live: bool,
 }
@@ -78,7 +81,7 @@ const VA_SIZE: u64 = sys::ATRIUM_AMD_VM_MAX_BO as u64 * bindings::PAGE_SIZE as u
 
 /// VM_CREATE: stand up a hardware address space and return it as an fd.
 pub fn create_fd(dev: Dev) -> Result<c_int> {
-    create_fd_with_profile(dev, AccountKey::Uid(dev.cur_ruid()), false, false)
+    create_fd_with_profile(dev, AccountKey::Uid(dev.cur_ruid()), false, false, 100)
 }
 
 pub fn create_fd_with_profile(
@@ -86,7 +89,9 @@ pub fn create_fd_with_profile(
     account: AccountKey,
     minted: bool,
     allow_user_queues: bool,
+    sched_weight: u32,
 ) -> Result<c_int> {
+    let weight = if sched_weight == 0 { 100 } else { sched_weight.min(10_000) };
     let caps = dev.caps();
     let va_base = if caps.va_size != 0 { caps.va_base } else { VA_BASE };
     let va_size = if caps.va_size != 0 { caps.va_size } else { VA_SIZE };
@@ -95,7 +100,18 @@ pub fn create_fd_with_profile(
     // which all-zero is the state vm_setup expects (the C front-end used M_ZERO).
     let mut hw: sys::atrium_amd_vm = unsafe { MaybeUninit::zeroed().assume_init() };
     hw.sc = dev.raw();
-    let mut vm: Box<Vm> = Box::new(Vm { hw, arena, account, minted, allow_user_queues, live: false }, M_WAITOK);
+    let mut vm: Box<Vm> = Box::new(
+        Vm {
+            hw,
+            arena,
+            account,
+            minted,
+            allow_user_queues,
+            sched_weight: AtomicU32::new(weight),
+            live: false,
+        },
+        M_WAITOK,
+    );
     // Self-cleaning on failure (vm.c), so a failed setup leaves nothing to tear down.
     dev.vm_setup(&mut vm.hw)?;
     vm.live = true;

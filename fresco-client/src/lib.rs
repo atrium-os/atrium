@@ -195,6 +195,9 @@ pub enum Event {
     /// Frescod is done with buffer `buffer` of video layer `layer`: fill
     /// it again.
     VideoReleased { window_id: u32, layer: u32, buffer: u32 },
+    /// Frescod finished reading zero-copy SHM slot buffer `(slot_id, buffer_index, seq)`:
+    /// safe to overwrite in a double/triple-buffered ring.
+    SlotReleased { window_id: u32, slot_id: u32, buffer_index: u32, seq: u32 },
     /// Op-id outside the events fresco-client knows about. App can
     /// either decode it itself or ignore.
     Unknown        { op: u16, payload: Vec<u8> },
@@ -451,6 +454,25 @@ impl Connection {
         self.send_routable(control::OP_SLOT_UPDATE_REGION, &SlotUpdateRegionPayload {
             slot_id, dst_x, dst_y, width, height, bytes,
         })
+    }
+
+    /// Zero-copy sealed shared-memory slot bind (`OP_SLOT_SET_SHM`, 1 SCM_RIGHTS fd).
+    /// Bypasses CAS hashing and 16 MiB blob chunking (`docs/spec/peregrinus.md` §3.1).
+    pub fn slot_set_shm(
+        &mut self,
+        payload: &fresco_protocol::SlotSetShmPayload,
+        memfd: std::os::fd::RawFd,
+    ) -> io::Result<()> {
+        let bytes = encode(payload)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("encode OP_SLOT_SET_SHM: {e}")))?;
+        self.inner.send_message_with_fds(
+            CLASS_DISPLAY,
+            control::OP_SLOT_SET_SHM,
+            self.default_window,
+            &bytes,
+            &[memfd],
+        )?;
+        Ok(())
     }
 
     // ── Frame boundaries ───────────────────────────────────────────
@@ -1450,6 +1472,15 @@ fn decode_event(op: u16, payload: &[u8]) -> Event {
         },
         EV_VIDEO_RELEASED => match decode::<fresco_protocol::video::VideoReleasedEvent>(payload) {
             Ok(p) => Event::VideoReleased { window_id: p.window_id, layer: p.layer, buffer: p.buffer },
+            Err(_) => Event::Unknown { op, payload: payload.to_vec() },
+        },
+        EV_SLOT_RELEASED => match decode::<fresco_protocol::SlotReleasedEvent>(payload) {
+            Ok(p) => Event::SlotReleased {
+                window_id: p.window_id,
+                slot_id: p.slot_id,
+                buffer_index: p.buffer_index,
+                seq: p.seq,
+            },
             Err(_) => Event::Unknown { op, payload: payload.to_vec() },
         },
         EV_WINDOW_CREATED => match decode::<WindowCreatedEvent>(payload) {

@@ -98,9 +98,10 @@ pub fn translate(ev: &fresco_client::Event) -> Option<Event> {
         | fresco_client::Event::DragOver { .. }
         | fresco_client::Event::DragLeave { .. }
         | fresco_client::Event::DragEnd { .. }
-        // Video layers: Pergola makes none yet.
+        // Video layers & zero-copy SHM slots: Pergola makes none yet.
         | fresco_client::Event::VideoPresented { .. }
         | fresco_client::Event::VideoReleased { .. }
+        | fresco_client::Event::SlotReleased { .. }
         // Gamepads: the app reads them with pergola-gamepad, at the loop
         // level, as it does focus.
         | fresco_client::Event::GamepadConnect { .. }

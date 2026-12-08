@@ -866,6 +866,27 @@ pub fn reader_loop(
             }
         }
 
+        if msg.op == fresco_protocol::control::OP_SLOT_SET_SHM {
+            let reply_err = match handle_slot_set_shm(
+                &mut conn,
+                &frontend,
+                &out,
+                &msg,
+                client_id,
+                peer_uid,
+            ) {
+                Ok(()) => {
+                    redraw.wake();
+                    None
+                }
+                Err(e) => Some(error_reply(msg.op, &e)),
+            };
+            if let Some(err_out) = reply_err {
+                let _ = out.send(err_out);
+            }
+            continue;
+        }
+
         /* A drag out of one of the client's windows (tabula.md §4). No
          * reply; a refusal ends the drag at once. */
         if msg.op == fresco_protocol::control::OP_DRAG_BEGIN {
@@ -1227,4 +1248,162 @@ fn op_can_mutate(op: u16) -> bool {
         op,
         OP_FONT_OPEN | OP_FONT_CLOSE | OP_TEXT_MEASURE | OP_DISPLAY_INFO | OP_WM_ENUMERATE | OP_WM_GAME_ACTIVITY
     )
+}
+
+fn validate_shm_slot_payload(p: &fresco_protocol::SlotSetShmPayload) -> Result<usize, DispatchError> {
+    let fresco_protocol::SlotKind::Texture(desc) = p.kind;
+    if desc.width == 0 || desc.width > 8192 || desc.height == 0 || desc.height > 8192 {
+        return Err(DispatchError::BadPayload);
+    }
+    let bpp = match desc.format {
+        fresco_protocol::TextureFormat::Rgba8UnormSrgb => 4u64,
+        fresco_protocol::TextureFormat::R8Unorm => 1u64,
+    };
+    let expected = u64::from(desc.width)
+        .checked_mul(u64::from(desc.height))
+        .and_then(|px| px.checked_mul(bpp))
+        .ok_or(DispatchError::BadPayload)?;
+    if expected == 0
+        || expected != p.byte_len
+        || expected > fresco_protocol::budget::MAX_TEXTURE_BYTES
+    {
+        return Err(DispatchError::BadPayload);
+    }
+    if let Some([dx, dy, dw, dh]) = p.damage {
+        if dw == 0
+            || dh == 0
+            || dx.checked_add(dw).is_none_or(|r| r > desc.width)
+            || dy.checked_add(dh).is_none_or(|b| b > desc.height)
+        {
+            return Err(DispatchError::BadPayload);
+        }
+    }
+    usize::try_from(expected).map_err(|_| DispatchError::BadPayload)
+}
+
+fn read_sealed_shm_fd(fd: std::os::fd::OwnedFd, expected_len: usize) -> Result<Vec<u8>, DispatchError> {
+    use std::os::fd::AsRawFd;
+    let raw = fd.as_raw_fd();
+    // SAFETY: `raw` is a live `OwnedFd` received over SCM_RIGHTS; `st` is zeroed POD.
+    let size = unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::fstat(raw, &mut st) != 0 {
+            return Err(DispatchError::BadPayload);
+        }
+        st.st_size
+    };
+    if size < 0 || size as u64 != expected_len as u64 {
+        return Err(DispatchError::BadPayload);
+    }
+    #[cfg(any(target_os = "freebsd", target_os = "linux"))]
+    {
+        const REQUIRED_SEALS: libc::c_int =
+            libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+        // SAFETY: `raw` is a live descriptor; `F_GET_SEALS` returns bitmask or -1.
+        let seals = unsafe { libc::fcntl(raw, libc::F_GET_SEALS) };
+        if seals < 0 || (seals & REQUIRED_SEALS) != REQUIRED_SEALS {
+            return Err(DispatchError::BadPayload);
+        }
+    }
+    // SAFETY: `mmap` maps `expected_len` bytes read-only from validated `raw` fd; unmapped before return.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            expected_len,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            raw,
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return Err(DispatchError::BadPayload);
+    }
+    let mut bytes = vec![0u8; expected_len];
+    let src = ptr as *const u8;
+    let chunks = expected_len / 8;
+    for i in 0..chunks {
+        let off = i * 8;
+        // SAFETY: `mmap` returns a page-aligned pointer, so `src.add(off)` is 8-byte aligned
+        // and lies within `0..expected_len` of a sealed mmap whose size == `expected_len`.
+        let word = unsafe { std::ptr::read_volatile(src.add(off) as *const u64) };
+        if let Some(dst) = bytes.get_mut(off..off + 8) {
+            dst.copy_from_slice(&word.to_ne_bytes());
+        }
+    }
+    for i in (chunks * 8)..expected_len {
+        // SAFETY: `i < expected_len` within the sealed mmap.
+        let b = unsafe { std::ptr::read_volatile(src.add(i)) };
+        if let Some(dst) = bytes.get_mut(i) {
+            *dst = b;
+        }
+    }
+    // SAFETY: `ptr` and `expected_len` came directly from `mmap` above.
+    unsafe {
+        libc::munmap(ptr, expected_len);
+    }
+    Ok(bytes)
+}
+
+fn handle_slot_set_shm(
+    conn: &mut AqConn,
+    frontend: &Arc<Mutex<EnvelopeFrontend>>,
+    out: &Sender<Outbound>,
+    msg: &aqueduct::envelope::Message,
+    client_id: u8,
+    peer_uid: Option<u32>,
+) -> Result<(), DispatchError> {
+    let mut fds = conn.take_fds(1).ok_or(DispatchError::BadPayload)?;
+    if fds.len() != 1 {
+        return Err(DispatchError::BadPayload);
+    }
+    let fd = fds.remove(0);
+    let p: fresco_protocol::SlotSetShmPayload =
+        fresco_protocol::decode(&msg.payload).map_err(|_| DispatchError::BadPayload)?;
+    let expected_len = validate_shm_slot_payload(&p)?;
+    let bytes = read_sealed_shm_fd(fd, expected_len)?;
+    let hash = aqueduct::cas::hash(&bytes);
+    let slot_set = fresco_protocol::SlotSetPayload {
+        slot_id: p.slot_id,
+        hash,
+        kind: p.kind,
+    };
+    let slot_payload = fresco_protocol::encode(&slot_set).map_err(|_| DispatchError::BadPayload)?;
+    let mut syn = msg.clone();
+    syn.op = fresco_protocol::control::OP_SLOT_SET;
+    syn.payload = slot_payload;
+
+    let outs = {
+        let mut fe = frontend.lock().unwrap();
+        crate::fenrec::blob(&bytes);
+        fe.ingest_blob(&bytes);
+        crate::fenrec::msg(client_id, &syn);
+        fe.dispatch(&syn, client_id)?
+    };
+    for o in outs {
+        let _ = out.send(o);
+    }
+    let win_id = u32::from(msg.flags);
+    if let Some(f) = NOTE_FRAME_COMMIT.get() {
+        let uid = peer_uid.unwrap_or_else(|| {
+            let fe = frontend.lock().unwrap();
+            window_owner_uid(win_id, &fe.compositor_arc())
+        });
+        f(win_id, uid);
+    }
+    let released = fresco_protocol::SlotReleasedEvent {
+        window_id: win_id,
+        slot_id: p.slot_id,
+        buffer_index: p.buffer_index,
+        seq: p.seq,
+    };
+    if let Ok(payload) = fresco_protocol::encode(&released) {
+        let _ = out.send(Outbound {
+            op: fresco_protocol::control::EV_SLOT_RELEASED,
+            flags: flag::ASYNC_EVENT,
+            payload,
+            fds: Vec::new(),
+        });
+    }
+    Ok(())
 }

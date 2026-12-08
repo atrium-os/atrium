@@ -136,6 +136,68 @@ struct QueueSubmit {
 const QUEUE_FAMILY_COMPUTE: u32 = 0;
 /// gpusim only: silicon has no gfx queue, so gfx work runs on compute there.
 const QUEUE_FAMILY_GFX: u32 = 1;
+
+/// Four-tier GPU queue priority classes (`atrium_gpu_amd_abi.h` / `game-mode.md` §6.1).
+pub const PRIORITY_LOW: u32 = 0;
+pub const PRIORITY_NORMAL: u32 = 1;
+pub const PRIORITY_HIGH: u32 = 2;
+pub const PRIORITY_CRITICAL: u32 = 3;
+pub const PRIORITY_LEVELS: u32 = 4;
+
+/// `QUEUE_CREATE` flags.
+pub const QUEUE_FLAG_USER_MODE: u32 = 0x1;
+pub const QUEUE_FLAG_EXPLICIT_PRIO: u32 = 0x2;
+pub const QUEUE_FLAG_LONG_RUNNING: u32 = 0x4;
+
+/// `SCHED_V2` ops (`ATRIUM_GPU_SCHED_*`, `'A'`, 91).
+pub const SCHED_SET_WEIGHT: u32 = 1;
+pub const SCHED_SET_PRIORITY: u32 = 2;
+pub const SCHED_DEADLINE_WINDOW: u32 = 3;
+pub const SCHED_WATCHDOG: u32 = 4;
+pub const SCHED_RESET_BUDGET: u32 = 5;
+
+/// `RESP_LEASE` bounds (`ATRIUM_GPU_RESP_LEASE_*`, `'A'`, 94).
+pub const RESP_LEASE_MIN_MS: u32 = 5_000;
+pub const RESP_LEASE_MAX_MS: u32 = 10_000;
+pub const RESP_LEASE_RELEASE: u32 = 0x1;
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct SchedCtl {
+    struct_size: u32,
+    op: u32,
+    target_fd: i32,
+    pad: u32,
+    value: u64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct RespLease {
+    struct_size: u32,
+    flags: u32,
+    ttl_ms: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct VramEvict {
+    struct_size: u32,
+    max_priority: u32,
+    target_bytes: u64,
+    out_freed_bytes: u64,
+    out_evicted_bos: u32,
+    out_suspended_queues: u32,
+}
+
+/// Result of a proactive `ATRIUM_GPU_IOC_VRAM_EVICT` request (Gap 5).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct VramEvictStats {
+    pub freed_bytes: u64,
+    pub evicted_bos: u32,
+    pub suspended_queues: u32,
+}
 #[repr(C)]
 #[derive(Default)]
 struct SyncobjCreate { out_fd: u32, pad: u32 }
@@ -846,10 +908,153 @@ impl GpuCtl {
         unsafe { call(self.fd, iowr(G, 67, std::mem::size_of::<QueryUsage>()), &mut q)? };
         Ok((q.out_used, q.out_limit))
     }
+
+    pub fn set_weight(&self, target_fd: RawFd, weight: u32) -> io::Result<()> {
+        ioctl_sched_ctl(self.fd, SCHED_SET_WEIGHT, target_fd, weight as u64)
+    }
+
+    pub fn set_priority(&self, queue_fd: RawFd, priority: u32) -> io::Result<()> {
+        ioctl_sched_ctl(self.fd, SCHED_SET_PRIORITY, queue_fd, priority as u64)
+    }
+
+    pub fn set_deadline_window(&self, window_ns: u64) -> io::Result<()> {
+        ioctl_sched_ctl(self.fd, SCHED_DEADLINE_WINDOW, -1, window_ns)
+    }
+
+    pub fn set_watchdog(&self, queue_fd: RawFd, timeout_ns: u64) -> io::Result<()> {
+        ioctl_sched_ctl(self.fd, SCHED_WATCHDOG, queue_fd, timeout_ns)
+    }
+
+    pub fn set_reset_budget(&self, count: u32, window_s: u32) -> io::Result<()> {
+        ioctl_sched_ctl(self.fd, SCHED_RESET_BUDGET, -1, ((count as u64) << 32) | (window_s as u64))
+    }
+
+    pub fn acquire_resp_lease(&self, ttl_ms: u32) -> io::Result<()> {
+        ioctl_resp_lease(self.fd, 0, ttl_ms)
+    }
+
+    pub fn release_resp_lease(&self) -> io::Result<()> {
+        ioctl_resp_lease(self.fd, RESP_LEASE_RELEASE, 0)
+    }
+
+    pub fn vram_evict(&self, max_priority: u32, target_bytes: u64) -> io::Result<VramEvictStats> {
+        ioctl_vram_evict(self.fd, max_priority, target_bytes)
+    }
 }
 
 impl AsRawFd for GpuCtl { fn as_raw_fd(&self) -> RawFd { self.fd } }
 impl Drop for GpuCtl { fn drop(&mut self) { unsafe { libc::close(self.fd) }; } }
+
+// ---------------------------------------------------------------------------
+// GpuSched — /dev/atrium-gpu0sched: scoped compositor/Game-Mode scheduler &
+// responsiveness lease control node (atrium_display=23).
+// ---------------------------------------------------------------------------
+
+pub struct GpuSched {
+    fd: RawFd,
+}
+
+impl GpuSched {
+    pub fn open() -> io::Result<Self> {
+        let c = CString::new("/dev/atrium-gpu0sched").unwrap();
+        // SAFETY: valid NUL-terminated path, O_CLOEXEC prevents leaking scoped sched fd across execve.
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Self { fd })
+        }
+    }
+
+    pub fn set_weight(&self, target_fd: RawFd, weight: u32) -> io::Result<()> {
+        ioctl_sched_ctl(self.fd, SCHED_SET_WEIGHT, target_fd, weight as u64)
+    }
+
+    pub fn set_priority(&self, queue_fd: RawFd, priority: u32) -> io::Result<()> {
+        ioctl_sched_ctl(self.fd, SCHED_SET_PRIORITY, queue_fd, priority as u64)
+    }
+
+    pub fn set_deadline_window(&self, window_ns: u64) -> io::Result<()> {
+        ioctl_sched_ctl(self.fd, SCHED_DEADLINE_WINDOW, -1, window_ns)
+    }
+
+    pub fn set_watchdog(&self, queue_fd: RawFd, timeout_ns: u64) -> io::Result<()> {
+        ioctl_sched_ctl(self.fd, SCHED_WATCHDOG, queue_fd, timeout_ns)
+    }
+
+    pub fn set_reset_budget(&self, count: u32, window_s: u32) -> io::Result<()> {
+        ioctl_sched_ctl(self.fd, SCHED_RESET_BUDGET, -1, ((count as u64) << 32) | (window_s as u64))
+    }
+
+    /// Acquire or renew a `cdevpriv`-scoped responsiveness lease (`5000..=10000 ms`).
+    pub fn acquire_resp_lease(&self, ttl_ms: u32) -> io::Result<()> {
+        ioctl_resp_lease(self.fd, 0, ttl_ms)
+    }
+
+    /// Explicitly release the responsiveness lease (also released automatically on drop/close).
+    pub fn release_resp_lease(&self) -> io::Result<()> {
+        ioctl_resp_lease(self.fd, RESP_LEASE_RELEASE, 0)
+    }
+
+    /// Proactively suspend `<= max_priority` queues and migrate non-pinned VRAM BOs to GTT.
+    pub fn vram_evict(&self, max_priority: u32, target_bytes: u64) -> io::Result<VramEvictStats> {
+        ioctl_vram_evict(self.fd, max_priority, target_bytes)
+    }
+}
+
+impl AsRawFd for GpuSched {
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd
+    }
+}
+
+impl Drop for GpuSched {
+    fn drop(&mut self) {
+        unsafe { libc::close(self.fd) };
+    }
+}
+
+fn ioctl_sched_ctl(fd: RawFd, op: u32, target_fd: RawFd, value: u64) -> io::Result<()> {
+    let mut s = SchedCtl {
+        struct_size: std::mem::size_of::<SchedCtl>() as u32,
+        op,
+        target_fd,
+        pad: 0,
+        value,
+    };
+    unsafe { call(fd, iow(G, 91, std::mem::size_of::<SchedCtl>()), &mut s) }
+}
+
+fn ioctl_resp_lease(fd: RawFd, flags: u32, ttl_ms: u32) -> io::Result<()> {
+    if flags == 0 && !(RESP_LEASE_MIN_MS..=RESP_LEASE_MAX_MS).contains(&ttl_ms) {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    if flags == RESP_LEASE_RELEASE && ttl_ms != 0 {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    let mut l = RespLease {
+        struct_size: std::mem::size_of::<RespLease>() as u32,
+        flags,
+        ttl_ms,
+        pad: 0,
+    };
+    unsafe { call(fd, iow(G, 94, std::mem::size_of::<RespLease>()), &mut l) }
+}
+
+fn ioctl_vram_evict(fd: RawFd, max_priority: u32, target_bytes: u64) -> io::Result<VramEvictStats> {
+    let mut ev = VramEvict {
+        struct_size: std::mem::size_of::<VramEvict>() as u32,
+        max_priority,
+        target_bytes,
+        ..Default::default()
+    };
+    unsafe { call(fd, iowr(G, 95, std::mem::size_of::<VramEvict>()), &mut ev)? };
+    Ok(VramEvictStats {
+        freed_bytes: ev.out_freed_bytes,
+        evicted_bos: ev.out_evicted_bos,
+        suspended_queues: ev.out_suspended_queues,
+    })
+}
 
 // ---------------------------------------------------------------------------
 // Vm — a per-process GPU address space
@@ -1017,6 +1222,33 @@ impl<'a> Vm<'a> {
                 Ok(other)
             }
         }
+    }
+
+    /// Return the cached queue fd for `engine` (creating it on first use).
+    pub fn queue_fd(&self, engine: u32, require_graphics: bool) -> io::Result<RawFd> {
+        self.queue(engine, require_graphics)
+    }
+
+    /// Create an explicit queue fd with caller-specified `priority` and `flags`.
+    pub fn create_queue_fd(&self, engine: u32, priority: u32, flags: u32) -> io::Result<OwnedFd> {
+        if engine != ENGINE_COMPUTE && engine != ENGINE_GFX {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        let family = if engine == ENGINE_GFX { QUEUE_FAMILY_GFX } else { QUEUE_FAMILY_COMPUTE };
+        let mut c = QueueCreate {
+            struct_size: std::mem::size_of::<QueueCreate>() as u32,
+            family_id: family,
+            priority,
+            flags,
+            out_queue_fd: -1,
+            pad: 0,
+        };
+        unsafe { call(self.fd, iowr(G, 79, std::mem::size_of::<QueueCreate>()), &mut c)? };
+        if c.out_queue_fd < 0 {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        // SAFETY: freshly created queue fd owned by caller.
+        Ok(unsafe { OwnedFd::from_raw_fd(c.out_queue_fd) })
     }
 
     /// Submit a PM4 ring (already laid into `ring`) on an engine, optionally
@@ -2232,5 +2464,26 @@ mod tests {
         assert_eq!(iow(G, 75, 24) & 0xff, 75);
         assert_eq!(iowr(G, 76, 16) & 0xff, 76);
         assert_eq!(iowr(G, 77, 16) & 0xff, 77);
+    }
+
+    #[test]
+    fn game_mode_phase3_abi_and_lease_bounds() {
+        assert_eq!(std::mem::size_of::<SchedCtl>(), 24);
+        assert_eq!(std::mem::size_of::<RespLease>(), 16);
+        assert_eq!(std::mem::size_of::<VramEvict>(), 32);
+        assert_eq!(iow(G, 91, 24) & 0xff, 91);
+        assert_eq!(iow(G, 94, 16) & 0xff, 94);
+        assert_eq!(iowr(G, 95, 32) & 0xff, 95);
+        assert_eq!((PRIORITY_LOW, PRIORITY_NORMAL, PRIORITY_HIGH, PRIORITY_CRITICAL), (0, 1, 2, 3));
+        assert_eq!(PRIORITY_LEVELS, 4);
+
+        // Client-side bounds validation on responsiveness leases without opening a device.
+        let low = ioctl_resp_lease(-1, 0, 1000).unwrap_err();
+        assert_eq!(low.raw_os_error(), Some(libc::EINVAL));
+        let high = ioctl_resp_lease(-1, 0, 15_000).unwrap_err();
+        assert_eq!(high.raw_os_error(), Some(libc::EINVAL));
+        let bad_rel = ioctl_resp_lease(-1, RESP_LEASE_RELEASE, 5_000).unwrap_err();
+        assert_eq!(bad_rel.raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(SCHED_RESET_BUDGET, 5);
     }
 }

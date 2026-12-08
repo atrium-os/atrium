@@ -23,7 +23,7 @@
 
 use crate::backend::Dev;
 use crate::defer::{self, BusyAt};
-use crate::quota::{AccountKey, Charge};
+use crate::quota::{AccountKey, Charge, Quotas};
 use crate::syncobj::SyncObj;
 use crate::sys;
 use crate::vm::Vm;
@@ -43,7 +43,121 @@ use kpi::vmem::Fit;
 use kpi::ErrCode;
 
 const MAX_BIND: usize = sys::ATRIUM_AMD_BO_MAX_BIND as usize;
+const EVICT_MAX_BIND: usize = MAX_BIND * 4;
 const PAGE_SIZE: u64 = bindings::PAGE_SIZE as u64;
+
+struct EvictBind {
+    vm: FileRef<Vm>,
+    gpu_va: u64,
+    prot: u32,
+}
+
+pub(crate) struct EvictBinds {
+    entries: [Option<EvictBind>; EVICT_MAX_BIND],
+    overflow: bool,
+}
+
+struct VramNode {
+    id: u64,
+    bo: NonNull<Bo>,
+    next: Option<Box<VramNode>>,
+}
+
+struct VramList {
+    next_id: u64,
+    head: Option<Box<VramNode>>,
+}
+
+/// Live VRAM-resident BOs registered on `DevState` for Gap 5 proactive eviction.
+pub struct VramBos(SxLock<VramList>);
+
+// SAFETY: pointers are only dereferenced while protected by `VramBos` lock or after
+// `try_inc_ref` succeeds while `Bo::dec_ref` unregisters under this lock before freeing.
+unsafe impl Send for VramBos {}
+unsafe impl Sync for VramBos {}
+
+impl VramBos {
+    pub fn new() -> Self {
+        Self(SxLock::new(VramList { next_id: 1, head: None }))
+    }
+
+    /// # Safety
+    /// `self` does not move again.
+    pub unsafe fn init(&self) {
+        unsafe { sx_init(Pin::new_unchecked(&self.0), c"amdvrambos") };
+    }
+
+    pub fn register(&self, bo: NonNull<Bo>) {
+        let mut node = Box::new(VramNode { id: 0, bo, next: None }, M_WAITOK);
+        let mut list = sx_xlock(&self.0);
+        node.id = list.next_id;
+        list.next_id = list.next_id.saturating_add(1);
+        node.next = list.head.take();
+        list.head = Some(node);
+    }
+
+    pub fn unregister(&self, target: NonNull<Bo>) {
+        let mut list = sx_xlock(&self.0);
+        let mut keep: Option<Box<VramNode>> = None;
+        let mut cur = list.head.take();
+        while let Some(mut n) = cur {
+            cur = n.next.take();
+            if n.bo != target {
+                n.next = keep.take();
+                keep = Some(n);
+            }
+        }
+        // Reverse `keep` back onto `list.head`? Wait: `unregister` reverses list order!
+        // Preserving descending `id` order keeps `snapshot_next` cursor traversal exact.
+        let mut ordered: Option<Box<VramNode>> = None;
+        while let Some(mut n) = keep {
+            keep = n.next.take();
+            n.next = ordered.take();
+            ordered = Some(n);
+        }
+        list.head = ordered;
+    }
+
+    fn snapshot_next(&self, cursor: &mut u64) -> ([Option<BoRef>; 64], usize) {
+        let mut out: [Option<BoRef>; 64] = [const { None }; 64];
+        let mut count = 0usize;
+        let bound = *cursor;
+        if bound == 0 {
+            return (out, 0);
+        }
+        let list = sx_xlock(&self.0);
+        let mut cur = list.head.as_deref();
+        let mut last_id = 0u64;
+        while let Some(n) = cur {
+            if n.id >= bound {
+                cur = n.next.as_deref();
+                continue;
+            }
+            if count >= out.len() {
+                break;
+            }
+            last_id = n.id;
+            // SAFETY: node is removed in `Bo::dec_ref` under this lock before freeing `Bo`.
+            let bo_ref = unsafe { n.bo.as_ref() };
+            if bo_ref.try_inc_ref() {
+                out[count] = Some(BoRef(n.bo));
+                count += 1;
+            }
+            cur = n.next.as_deref();
+        }
+        *cursor = if cur.is_some() { last_id } else { 0 };
+        (out, count)
+    }
+}
+
+struct BoRef(NonNull<Bo>);
+
+impl Drop for BoRef {
+    fn drop(&mut self) {
+        // SAFETY: `BoRef` owns one incremented ref on `Bo`.
+        unsafe { Bo::dec_ref(self.0.as_ptr()) };
+    }
+}
 
 /// One mapping of the BO into a VM: the VM (held), and the range it occupies there.
 struct Binding {
@@ -70,8 +184,12 @@ pub struct Bo {
     sealed: AtomicBool,
     /// Busy GPU queues collected by `BoFile::drop` / `unbind` before refcount drops to 0.
     stale: Mutex<Option<BusyAt>>,
+    /// Active CPU mmap pager references (blocks Gap 5 VRAM->GTT eviction).
+    mmap_refs: AtomicUsize,
+    /// Active VM bindings mirrored for Gap 5 VRAM->GTT PTE migration.
+    pub(crate) evict_binds: SxLock<EvictBinds>,
     /// What the BO holds against its allocator's account (quota.rs); `None` until charged.
-    charge: Option<Charge>,
+    charge: Mutex<Option<Charge>>,
 }
 
 // SAFETY: backing pages are immutable until refcount hits 0; mutable fields use atomics/mutex.
@@ -106,6 +224,35 @@ impl Bo {
         debug_assert!(prev > 0);
     }
 
+    pub fn try_inc_ref(&self) -> bool {
+        self.refs
+            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |cur| {
+                if cur > 0 { Some(cur + 1) } else { None }
+            })
+            .is_ok()
+    }
+
+    fn record_evict_bind(eb: &mut EvictBinds, vm: FileRef<Vm>, gpu_va: u64, prot: u32) {
+        if let Some(slot) = eb.entries.iter_mut().find(|e| e.is_none()) {
+            *slot = Some(EvictBind { vm, gpu_va, prot });
+        } else {
+            eb.overflow = true;
+        }
+    }
+
+    fn remove_evict_bind(&self, vm: &Vm, gpu_va: u64) {
+        let mut eb = sx_xlock(&self.evict_binds);
+        for slot in eb.entries.iter_mut() {
+            if slot
+                .as_ref()
+                .is_some_and(|e| core::ptr::eq(&*e.vm, vm) && e.gpu_va == gpu_va)
+            {
+                *slot = None;
+                break;
+            }
+        }
+    }
+
     fn note_stale(&self, at: BusyAt) {
         if at.mask == 0 && at.uq == 0 {
             return;
@@ -120,8 +267,10 @@ impl Bo {
     unsafe fn dec_ref(raw: *mut Bo) {
         if unsafe { (*raw).refs.fetch_sub(1, Ordering::Release) } == 1 {
             core::sync::atomic::fence(Ordering::Acquire);
+            let dev = unsafe { (*raw).dev() };
+            let ptr = unsafe { NonNull::new_unchecked(raw) };
+            dev.state().vram_bos.unregister(ptr);
             let mut bo = unsafe { Box::<Bo>::from_raw(raw) };
-            let dev = bo.dev();
             let at = bo.stale.get_mut().take();
             if let Some(at) = at {
                 if at.mask != 0 || at.uq != 0 {
@@ -237,6 +386,7 @@ impl BoFile {
             vm.arena.alloc(span, Fit::Next).map_err(|_| ENOSPC)?
         };
 
+        let mut eb = sx_xlock(&self.evict_binds);
         let dev = self.dev();
         let vram = self.hw.vram != 0;
         for (i, &page) in self.pages().iter().enumerate() {
@@ -248,6 +398,7 @@ impl BoFile {
                 if i > 0 {
                     dev.vm_flush(vm.as_c());
                 }
+                drop(eb);
                 // SAFETY: [addr, addr + span) was reserved above and unmapped.
                 unsafe { vm.arena.free(addr, span) };
                 return Err(e);
@@ -255,6 +406,7 @@ impl BoFile {
         }
         dev.vm_flush(vm.as_c());
         binds.slots[slot] = Some(Binding { vm: vm.clone(), gpu_va: addr });
+        Bo::record_evict_bind(&mut eb, vm.clone(), addr, prot);
         Ok(addr)
     }
 
@@ -288,6 +440,7 @@ impl BoFile {
             });
         }
         drop(binds);
+        self.remove_evict_bind(&b.vm, b.gpu_va);
         drop(b);
         Ok(())
     }
@@ -323,7 +476,9 @@ impl Drop for BoFile {
         }
         bo.note_stale(at);
         for b in binds.slots.iter_mut() {
-            *b = None;
+            if let Some(binding) = b.take() {
+                bo.remove_evict_bind(&binding.vm, binding.gpu_va);
+            }
         }
         // SAFETY: `self.bo` holds one refcount on `Bo`.
         unsafe { Bo::dec_ref(self.bo.as_ptr()) };
@@ -460,6 +615,7 @@ unsafe extern "C" fn bo_mmap(
     td: *mut thread,
 ) -> c_int {
     let bf = unsafe { &*(*fp).f_data.cast::<BoFile>() };
+    let _eb = sx_xlock(&bf.evict_binds);
     unsafe { bf.dev().bo_mmap(bf.as_c(), map, addr, size, prot, cap_maxprot, flags, foff, td) }
 }
 
@@ -478,9 +634,135 @@ pub fn import_share_fd(dev: Dev, share_fd: c_int) -> Result<c_int> {
 /// still reach it: at the last close, or from the deferred-free reaper.
 pub(crate) fn free_backing(dev: Dev, bo: &mut Bo) {
     dev.bo_free(&mut bo.hw);
-    if let Some(c) = bo.charge.take() {
+    if let Some(c) = bo.charge.get_mut().take() {
         dev.state().quotas.uncharge(c);
     }
+}
+
+struct EvictGuard(Dev);
+
+impl EvictGuard {
+    fn enter(dev: Dev) -> Self {
+        dev.uq_evict_begin();
+        Self(dev)
+    }
+}
+
+impl Drop for EvictGuard {
+    fn drop(&mut self) {
+        self.0.uq_evict_end();
+    }
+}
+
+/// Gap 5 proactive VRAM eviction: hold `evict_sx` against concurrent queue
+/// create/reconfigure, `MES SUSPEND` occluded queues with priority `<= max_priority`,
+/// and migrate their non-pinned, non-CPU-mmap'd VRAM BOs to System/GTT with
+/// atomic prepare/commit/rollback so `map_page` errors never leave stale VRAM freed.
+pub fn evict_low_vram(
+    dev: Dev,
+    max_priority: u32,
+    target_bytes: u64,
+) -> Result<(u64, u32, u32)> {
+    let _evict_guard = EvictGuard::enter(dev);
+    let suspended = dev.uq_suspend_low(max_priority)?;
+    let mut freed_bytes = 0u64;
+    let mut evicted_bos = 0u32;
+    let mut cursor = u64::MAX;
+
+    loop {
+        if (target_bytes != 0 && freed_bytes >= target_bytes) || cursor == 0 {
+            break;
+        }
+        let (refs, count) = dev.state().vram_bos.snapshot_next(&mut cursor);
+        if count == 0 {
+            break;
+        }
+        for r in refs[..count].iter().flatten() {
+            if target_bytes != 0 && freed_bytes >= target_bytes {
+                break;
+            }
+            // SAFETY: `BoRef` guarantees `refs > 0`.
+            let bo = unsafe { r.0.as_ref() };
+            let eb = sx_xlock(&bo.evict_binds);
+            if bo.hw.vram == 0
+                || bo.hw.pinned != 0
+                || bo.mmap_refs.load(Ordering::Acquire) != 0
+                || eb.overflow
+            {
+                continue;
+            }
+            let mut eligible = true;
+            for entry in eb.entries.iter().flatten() {
+                // SAFETY: `entry.vm` holds a live reference on `Vm`.
+                let vmid = unsafe { (*entry.vm.as_c()).vmid };
+                if !dev.uq_vm_eligible_evict(vmid, max_priority) {
+                    eligible = false;
+                    break;
+                }
+            }
+            if !eligible {
+                continue;
+            }
+            let account = {
+                let g = mtx_lock(&bo.charge);
+                g.as_ref().map(Quotas::charge_key)
+            };
+            let Some(acct) = account else {
+                continue;
+            };
+            let span = bo.span();
+            let Ok(sys_charge) = dev.state().quotas.charge_for(dev, acct, false, span) else {
+                continue;
+            };
+            let Ok(mut mig) = dev.bo_migrate_prepare(bo.as_c()) else {
+                dev.state().quotas.uncharge(sys_charge);
+                continue;
+            };
+            // SAFETY: `bo_migrate_prepare` populated `mig.pages` with `mig.npages` bus addrs.
+            let mig_pages = unsafe { core::slice::from_raw_parts(mig.pages, mig.npages as usize) };
+            let old_pages = bo.pages();
+            for (ei, entry) in eb.entries.iter().flatten().enumerate() {
+                for (pi, &page) in mig_pages.iter().enumerate() {
+                    let pva = entry.gpu_va + pi as u64 * PAGE_SIZE;
+                    if let Err(err) = dev.map_page(entry.vm.as_c(), pva, page as u64, false, entry.prot) {
+                        for (ri, r_entry) in eb.entries.iter().flatten().enumerate() {
+                            if ri > ei {
+                                break;
+                            }
+                            let limit = if ri == ei { pi } else { old_pages.len() };
+                            for rpi in 0..limit {
+                                let rpva = r_entry.gpu_va + rpi as u64 * PAGE_SIZE;
+                                let _ = dev.map_page(
+                                    r_entry.vm.as_c(),
+                                    rpva,
+                                    old_pages[rpi] as u64,
+                                    true,
+                                    r_entry.prot,
+                                );
+                            }
+                            dev.vm_flush(r_entry.vm.as_c());
+                        }
+                        dev.bo_migrate_abort(&mut mig);
+                        dev.state().quotas.uncharge(sys_charge);
+                        return Err(err);
+                    }
+                }
+                dev.vm_flush(entry.vm.as_c());
+            }
+            let old_vram_off = dev.bo_migrate_commit(bo.as_c(), &mut mig);
+            dev.vram_free(old_vram_off, span);
+            let old_charge = {
+                let mut g = mtx_lock(&bo.charge);
+                g.replace(sys_charge)
+            };
+            if let Some(old) = old_charge {
+                dev.state().quotas.uncharge(old);
+            }
+            freed_bytes += span;
+            evicted_bos += 1;
+        }
+    }
+    Ok((freed_bytes, evicted_bos, suspended))
 }
 
 /// BO_ALLOC: a BO of `size` bytes with placement `flags`, as an fd.
@@ -506,17 +788,29 @@ pub fn create_fd_with_account(dev: Dev, account: AccountKey, size: u64, flags: u
             refs: AtomicUsize::new(1),
             sealed: AtomicBool::new(false),
             stale: Mutex::new(None),
-            charge: None,
+            mmap_refs: AtomicUsize::new(0),
+            evict_binds: SxLock::new(EvictBinds {
+                entries: [const { None }; EVICT_MAX_BIND],
+                overflow: false,
+            }),
+            charge: Mutex::new(None),
         },
         M_WAITOK,
     );
-    unsafe { mtx_init(Pin::new_unchecked(&bo.stale), c"amdbostale", None, None) };
+    unsafe {
+        mtx_init(Pin::new_unchecked(&bo.stale), c"amdbostale", None, None);
+        mtx_init(Pin::new_unchecked(&bo.charge), c"amdbochg", None, None);
+        sx_init(Pin::new_unchecked(&bo.evict_binds), c"amdboevict");
+    }
     if let Err(e) = dev.bo_alloc(&mut bo.hw, size, flags) {
         dev.state().quotas.uncharge(charge);
         return Err(e);
     }
-    bo.charge = Some(charge);
+    *bo.charge.get_mut() = Some(charge);
     let raw = unsafe { NonNull::new_unchecked(Box::into_raw(bo)) };
+    if vram {
+        dev.state().vram_bos.register(raw);
+    }
     let f = BoFile::from_bo_ref(raw, false);
     kfile::install(f, (bindings::FREAD | bindings::FWRITE) as c_int)
 }
@@ -525,13 +819,37 @@ pub fn create_fd_with_account(dev: Dev, account: AccountKey, size: u64, flags: u
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn amd_rs_bo_ref(bo: *mut c_void) {
     let bo = unsafe { &*bo.cast::<Bo>() };
+    bo.mmap_refs.fetch_add(1, Ordering::Relaxed);
     bo.inc_ref();
 }
 
 /// Exported to C `amd_bo_pg_dtor`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn amd_rs_bo_unref(bo: *mut c_void) {
+    let b = unsafe { &*bo.cast::<Bo>() };
+    b.mmap_refs.fetch_sub(1, Ordering::Release);
     unsafe { Bo::dec_ref(bo.cast::<Bo>()) };
+}
+
+/// Exported to C `amd_export_scanout`: serialize against Gap 5 eviction and pin VRAM BO.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn amd_rs_bo_export_scanout(
+    bo: *mut c_void,
+    vram_offset: *mut u64,
+    size: *mut u64,
+) -> c_int {
+    let b = unsafe { &*bo.cast::<Bo>() };
+    let _eb = sx_xlock(&b.evict_binds);
+    if b.hw.vram == 0 || b.hw.npages <= 0 || b.hw.pages.is_null() {
+        return bindings::EINVAL;
+    }
+    // SAFETY: `evict_binds` exclusive lock serializes `hw.pinned` and `hw.vram`/`hw.pages` reads.
+    unsafe {
+        core::ptr::addr_of_mut!((*b.as_c()).pinned).write(1);
+        *vram_offset = *b.hw.pages as u64;
+        *size = b.hw.size;
+    }
+    0
 }
 
 // --- exports for C ---

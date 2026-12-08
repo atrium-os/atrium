@@ -495,3 +495,191 @@ fn mes_start_real_file() {
     assert_eq!(f.ucode_start_addr & 3, 0, "start not dword aligned");
     assert!(f.ucode.size > 0);
 }
+
+#[test]
+fn sched_policy_four_tiers_and_privilege_gates() {
+    use crate::sched_policy::*;
+
+    // Default legacy queue_create (prio=0, flags=0) maps cleanly to NORMAL (1).
+    assert_eq!(resolve_create_priority(0, 0, false), Ok((PriorityTier::Normal, false)));
+    assert_eq!(
+        resolve_create_priority(PRIO_LOW, QFLAG_EXPLICIT_PRIO, false),
+        Ok((PriorityTier::Low, false))
+    );
+    assert_eq!(
+        resolve_create_priority(PRIO_NORMAL, QFLAG_EXPLICIT_PRIO, false),
+        Ok((PriorityTier::Normal, false))
+    );
+
+    // Adversarial: unprivileged clients cannot mint HIGH or CRITICAL queues.
+    assert_eq!(resolve_create_priority(PRIO_HIGH, QFLAG_EXPLICIT_PRIO, false), Err(ERR_EPERM));
+    assert_eq!(resolve_create_priority(PRIO_CRITICAL, QFLAG_EXPLICIT_PRIO, false), Err(ERR_EPERM));
+    assert_eq!(resolve_create_priority(PRIO_HIGH, 0, false), Err(ERR_EPERM));
+    assert_eq!(resolve_create_priority(PRIO_CRITICAL, 0, false), Err(ERR_EPERM));
+
+    // Privileged broker / control plane can create HIGH and CRITICAL.
+    assert_eq!(
+        resolve_create_priority(PRIO_HIGH, QFLAG_EXPLICIT_PRIO, true),
+        Ok((PriorityTier::High, false))
+    );
+    assert_eq!(
+        resolve_create_priority(PRIO_CRITICAL, QFLAG_EXPLICIT_PRIO, true),
+        Ok((PriorityTier::Critical, false))
+    );
+
+    // Gap 3 long-running compute exemption trades off priority -> LOW unless elevated by control plane.
+    assert_eq!(resolve_create_priority(0, QFLAG_LONG_RUNNING, false), Ok((PriorityTier::Low, true)));
+    assert_eq!(
+        resolve_create_priority(PRIO_NORMAL, QFLAG_EXPLICIT_PRIO | QFLAG_LONG_RUNNING, false),
+        Err(ERR_EPERM)
+    );
+    assert_eq!(
+        resolve_create_priority(PRIO_NORMAL, QFLAG_EXPLICIT_PRIO | QFLAG_LONG_RUNNING, true),
+        Ok((PriorityTier::Normal, true))
+    );
+
+    // Unknown flags / invalid tiers rejected with EINVAL.
+    assert_eq!(resolve_create_priority(4, 0, true), Err(ERR_EINVAL));
+    assert_eq!(resolve_create_priority(0, 0x80, true), Err(ERR_EINVAL));
+    assert_eq!(validate_control_priority(3), Ok(PriorityTier::Critical));
+    assert_eq!(validate_control_priority(4), Err(ERR_EINVAL));
+    assert_eq!(validate_weight(0), Err(ERR_EINVAL));
+    assert_eq!(validate_weight(10_001), Err(ERR_EINVAL));
+    assert_eq!(validate_weight(4096), Ok(4096));
+
+    // MES hardware priority & quantum separation across all 4 tiers.
+    let low = mes_params_for(PriorityTier::Low, 100);
+    let norm = mes_params_for(PriorityTier::Normal, 100);
+    let high = mes_params_for(PriorityTier::High, 100);
+    let crit = mes_params_for(PriorityTier::Critical, 100);
+    assert!(low.mes_prio < norm.mes_prio && norm.mes_prio < high.mes_prio && high.mes_prio < crit.mes_prio);
+    assert!((10_000..=20_000).contains(&low.proc_quantum_100ns));
+    assert_eq!(norm.proc_quantum_100ns, 100_000);
+    assert!((160_000..=200_000).contains(&high.proc_quantum_100ns));
+    assert!(PriorityTier::Low.needs_cwsr());
+    assert!(PriorityTier::Normal.needs_cwsr());
+    assert!(!PriorityTier::High.needs_cwsr());
+    assert!(!PriorityTier::Critical.needs_cwsr());
+    let _ = crit;
+}
+
+#[test]
+fn sched_policy_inflight_cap_and_lease_bounds() {
+    use crate::sched_policy::*;
+
+    // Gap 8: default cap is 16 on silicon, honoring explicit jail quota up to hw max.
+    assert_eq!(effective_max_inflight(0, 256), 16);
+    assert_eq!(effective_max_inflight(8, 256), 8);
+    assert_eq!(effective_max_inflight(512, 256), 256);
+
+    // cdevpriv lease TTL strictly 5..=10 s on acquire, 0 on release.
+    assert_eq!(validate_resp_lease(0, 4999), Err(ERR_EINVAL));
+    assert_eq!(validate_resp_lease(0, 5000), Ok(Some(5000)));
+    assert_eq!(validate_resp_lease(0, 10_000), Ok(Some(10_000)));
+    assert_eq!(validate_resp_lease(0, 10_001), Err(ERR_EINVAL));
+    assert_eq!(validate_resp_lease(RESP_LEASE_RELEASE, 0), Ok(None));
+    assert_eq!(validate_resp_lease(RESP_LEASE_RELEASE, 5000), Err(ERR_EINVAL));
+    assert_eq!(validate_resp_lease(0x2, 5000), Err(ERR_EINVAL));
+}
+
+#[test]
+fn adaptive_power_compute_only_inactivity_and_thermal_drop() {
+    use crate::power::*;
+
+    // Light 2D active submission with lease: COMPUTE (0x20) alone (never FULL_SCREEN_3D 0x02!),
+    // soft_min remains at firmware dpm_min_mhz.
+    let light = AdaptiveInput {
+        lease_active: 1,
+        throttle_mask: 0,
+        dpm_min_mhz: 400,
+        dpm_max_mhz: 3100,
+        cfg_soft_min_mhz: 3100,
+        since_submit_ms: 100,
+        in_flight_depth: 1,
+        energy_cap_limited: 0,
+        hotspot_c: 62,
+        gfx_busy_pct: 15,
+        _pad: 0,
+    };
+    let out_light = adaptive_step(&light);
+    assert_eq!(out_light.workload_mask, 0x20);
+    assert_eq!(out_light.workload_mask & 0x02, 0, "must never OR FULL_SCREEN_3D");
+    assert_eq!(out_light.soft_min_mhz, 400);
+    assert_eq!(out_light.allow_gfxoff, 0);
+    assert_eq!(out_light.demanding, 0);
+
+    // Demanding GPU load: steps bounded soft-min inside [dpm_min_mhz, dpm_max_mhz].
+    let heavy = AdaptiveInput { in_flight_depth: 4, gfx_busy_pct: 85, ..light };
+    let out_heavy = adaptive_step(&heavy);
+    assert_eq!(out_heavy.workload_mask, 0x20);
+    assert!(out_heavy.soft_min_mhz > 400 && out_heavy.soft_min_mhz <= 3100);
+    assert_eq!(out_heavy.allow_gfxoff, 0);
+    assert_eq!(out_heavy.demanding, 1);
+
+    // Hung VM / submission inactivity >= 2000 ms: drops clocks to min_mhz + DEFAULT (0x01) + GfxOff!
+    let idle = AdaptiveInput { since_submit_ms: SUBMIT_INACTIVITY_MS, ..heavy };
+    let out_idle = adaptive_step(&idle);
+    assert_eq!(out_idle.workload_mask, 0x01);
+    assert_eq!(out_idle.soft_min_mhz, 400);
+    assert_eq!(out_idle.allow_gfxoff, 1);
+
+    // Hotspot >= SI_HOT_C unconditionally drops back to min_mhz + DEFAULT (0x01) + GfxOff.
+    let hot = AdaptiveInput { hotspot_c: SI_HOT_C, ..heavy };
+    let out_hot = adaptive_step(&hot);
+    assert_eq!(out_hot.workload_mask, 0x01);
+    assert_eq!(out_hot.soft_min_mhz, 400);
+    assert_eq!(out_hot.allow_gfxoff, 1);
+
+    // PPT/power throttle or energy_cap_limited unconditionally drops to defaults too.
+    let ppt = AdaptiveInput { throttle_mask: throttle::POWER, ..heavy };
+    let out_ppt = adaptive_step(&ppt);
+    assert_eq!((out_ppt.workload_mask, out_ppt.soft_min_mhz, out_ppt.allow_gfxoff), (0x01, 400, 1));
+
+    let ecap = AdaptiveInput { energy_cap_limited: 1, ..heavy };
+    let out_ecap = adaptive_step(&ecap);
+    assert_eq!((out_ecap.workload_mask, out_ecap.soft_min_mhz, out_ecap.allow_gfxoff), (0x01, 400, 1));
+
+    // Released/expired cdevpriv lease drops immediately even with in-flight depth.
+    let no_lease = AdaptiveInput { lease_active: 0, ..heavy };
+    let out_nl = adaptive_step(&no_lease);
+    assert_eq!((out_nl.workload_mask, out_nl.soft_min_mhz, out_nl.allow_gfxoff), (0x01, 400, 1));
+}
+
+#[test]
+fn sched_policy_cwsr_gate_vram_evict_cap_and_reset_budget() {
+    use crate::sched_policy::*;
+
+    // Un-armed HW CWSR (`cwsr_ready = false`) never reserves/charges client VRAM quota.
+    assert_eq!(cwsr_reserve_bytes(true, false, 1 << 30, false, PriorityTier::Low, 256 * 1024), 0);
+    assert_eq!(cwsr_reserve_bytes(true, false, 1 << 30, false, PriorityTier::Normal, 256 * 1024), 0);
+    // Armed HW CWSR (`cwsr_ready = true`) charges Low/Normal compute queues, skips High/Critical & Gfx.
+    assert_eq!(cwsr_reserve_bytes(true, false, 1 << 30, true, PriorityTier::Low, 256 * 1024), 256 * 1024);
+    assert_eq!(cwsr_reserve_bytes(true, false, 1 << 30, true, PriorityTier::Normal, 256 * 1024), 256 * 1024);
+    assert_eq!(cwsr_reserve_bytes(true, false, 1 << 30, true, PriorityTier::High, 256 * 1024), 0);
+    assert_eq!(cwsr_reserve_bytes(true, false, 1 << 30, true, PriorityTier::Critical, 256 * 1024), 0);
+    assert_eq!(cwsr_reserve_bytes(true, true, 1 << 30, true, PriorityTier::Normal, 256 * 1024), 0);
+    assert_eq!(cwsr_reserve_bytes(false, false, 1 << 30, true, PriorityTier::Normal, 256 * 1024), 0);
+
+    // VRAM_EVICT strictly caps max_priority at PRIO_LOW (0).
+    assert_eq!(validate_vram_evict_priority(PRIO_LOW), Ok(PriorityTier::Low));
+    assert_eq!(validate_vram_evict_priority(PRIO_NORMAL), Err(ERR_EPERM));
+    assert_eq!(validate_vram_evict_priority(PRIO_HIGH), Err(ERR_EPERM));
+    assert_eq!(validate_vram_evict_priority(PRIO_CRITICAL), Err(ERR_EPERM));
+    assert_eq!(validate_vram_evict_priority(99), Err(ERR_EINVAL));
+
+    // SCHED_RESET_BUDGET validation: (count << 32) | window_s, nonzero bounded.
+    assert_eq!(validate_reset_budget((3u64 << 32) | 600), Ok((3, 600)));
+    assert_eq!(validate_reset_budget(0), Err(ERR_EINVAL));
+    assert_eq!(validate_reset_budget(600), Err(ERR_EINVAL));
+    assert_eq!(validate_reset_budget(3u64 << 32), Err(ERR_EINVAL));
+    assert_eq!(validate_reset_budget((65u64 << 32) | 600), Err(ERR_EINVAL));
+    assert_eq!(validate_reset_budget((3u64 << 32) | 90_000), Err(ERR_EINVAL));
+
+    // Deadline boost applies only to Normal within window (never Low, never High/Critical).
+    assert!(should_deadline_boost(PriorityTier::Normal, 4_000_000, 3_000_000));
+    assert!(!should_deadline_boost(PriorityTier::Normal, 4_000_000, 5_000_000));
+    assert!(!should_deadline_boost(PriorityTier::Normal, 0, 1_000_000));
+    assert!(!should_deadline_boost(PriorityTier::Normal, 4_000_000, 0));
+    assert!(!should_deadline_boost(PriorityTier::Low, 4_000_000, 1_000_000));
+    assert!(!should_deadline_boost(PriorityTier::High, 4_000_000, 1_000_000));
+}

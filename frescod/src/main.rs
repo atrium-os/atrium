@@ -967,6 +967,21 @@ fn main() -> std::io::Result<()> {
         }
 
         let cost = t_render.elapsed();
+        let target_period_us = 1_000_000_000u64 / u64::from(refresh.max(1));
+        let frame_interval = if animating() { last_render.elapsed() } else { cost };
+        let active_pacing = animating() || video_due || raster_due || cur != last_gen;
+        if active_pacing || flipped_any {
+            let present_attempted = !heads.is_empty() && (compose || last_direct.is_some());
+            let missed_vblank = (active_pacing && present_attempted && !flipped_any)
+                || (animating()
+                    && frame_interval.as_micros() as u64 > target_period_us.saturating_mul(5) / 4);
+            frame_stats::record_present_timing(
+                frame_interval.as_secs_f32() * 1000.0,
+                target_period_us,
+                missed_vblank,
+                last_direct.is_some(),
+            );
+        }
         heartbeat = IDLE_HEARTBEAT.max(cost * HEARTBEAT_COST_FACTOR);
         if heartbeat > IDLE_HEARTBEAT && !slow_render_warned {
             slow_render_warned = true;
@@ -2200,7 +2215,7 @@ pub(crate) fn render_one_frame(
     /* A window drawn as pixels (split pixel mode) answers from them. */
     let drawn: std::collections::HashSet<u32> =
         windows.iter().filter(|w| w.pixels.is_some()).map(|w| w.id).collect();
-    {
+    let owners: HashMap<u32, u32> = {
         let c = comp.lock().unwrap();
         frame_stats::frame(windows.iter().filter(|w| w.id != 0).map(|w| {
             let key = match (&w.pixels, split.and_then(|b| b.frame(w.id))) {
@@ -2211,7 +2226,18 @@ pub(crate) fn render_one_frame(
             let title = u16::try_from(w.id).ok().and_then(|id| c.windows.get(&id)).map(|w| w.title.clone()).unwrap_or_default();
             (w.id, key, title)
         }));
-    }
+        windows
+            .iter()
+            .filter(|w| w.id != 0)
+            .filter_map(|w| {
+                let id = u16::try_from(w.id).ok()?;
+                let win = c.windows.get(&id)?;
+                let uid = crate::socket_server::client_uid(win.owner).unwrap_or(win.owner_uid);
+                Some((w.id, uid))
+            })
+            .collect()
+    };
+    renderer.set_window_owners(owners);
     if let (Some(b), Some(seq)) = (split, compose_seq) {
         let win_ids: Vec<u32> = windows.iter().map(|w| w.id).collect();
         let pinned = b.begin_output_compose(&win_ids, seq);

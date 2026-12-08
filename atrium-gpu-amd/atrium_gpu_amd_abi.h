@@ -281,6 +281,20 @@ struct atrium_gpu_vm_unbind {
 /* gpusim only (its rasterizer runs on the GFX engine); silicon: EINVAL. */
 #define ATRIUM_GPU_QUEUE_FAMILY_GFX	1u
 #define ATRIUM_GPU_QUEUE_FLAG_USER_MODE	0x1u
+#define ATRIUM_GPU_QUEUE_FLAG_EXPLICIT_PRIO 0x2u
+#define ATRIUM_GPU_QUEUE_FLAG_LONG_RUNNING  0x4u
+
+/*
+ * Four-tier GPU queue priority classes (docs/spec/game-mode.md §6.1).
+ * Legacy callers passing priority=0 without EXPLICIT_PRIO default to NORMAL
+ * (1) so existing queues are unaffected. HIGH and CRITICAL require a
+ * control-plane / privileged fd (refused with EPERM on client fds).
+ */
+#define ATRIUM_GPU_PRIORITY_LOW		0u
+#define ATRIUM_GPU_PRIORITY_NORMAL	1u
+#define ATRIUM_GPU_PRIORITY_HIGH	2u
+#define ATRIUM_GPU_PRIORITY_CRITICAL	3u
+#define ATRIUM_GPU_PRIORITY_LEVELS	4u
 
 struct atrium_gpu_queue_create {	/* on vm_fd */
 	uint32_t	struct_size;
@@ -501,5 +515,59 @@ struct atrium_gpu_bo_import_share {		/* on device_fd */
 #define ATRIUM_GPU_IOC_BO_SEAL		_IOW('A', 75, struct atrium_gpu_bo_seal)
 #define ATRIUM_GPU_IOC_BO_EXPORT_SHARE	_IOWR('A', 76, struct atrium_gpu_bo_export_share)
 #define ATRIUM_GPU_IOC_BO_IMPORT_SHARE	_IOWR('A', 77, struct atrium_gpu_bo_import_share)
+
+/*
+ * Control-plane dynamic scheduler ioctl ('A', 91 — matches
+ * include/atrium/gpu_abi_v2.h ATRIUM_GPU_SCHED). Exposed on /dev/atrium-gpuNctl
+ * and the scoped compositor control node /dev/atrium-gpuNsched (atrium_display=23);
+ * refused with EPERM on /dev/atrium-gpuN and minted client device_fds.
+ */
+#define ATRIUM_GPU_SCHED_SET_WEIGHT		1u /* target: device_fd/vm_fd/queue_fd; value: weight 1..=10000 */
+#define ATRIUM_GPU_SCHED_SET_PRIORITY		2u /* target: queue_fd; value: ATRIUM_GPU_PRIORITY_* (0..=3) */
+#define ATRIUM_GPU_SCHED_DEADLINE_WINDOW	3u /* target: -1; value: ns (0 = fair) */
+#define ATRIUM_GPU_SCHED_WATCHDOG		4u /* target: queue_fd; value: ns (0 = default, ~0 = exempt) */
+#define ATRIUM_GPU_SCHED_RESET_BUDGET		5u /* target: -1; value: (count << 32) | window_s */
+
+struct atrium_gpu_sched_ctl {
+	uint32_t	struct_size;
+	uint32_t	op;			/* ATRIUM_GPU_SCHED_* */
+	int32_t		target_fd;
+	uint32_t	_pad;
+	uint64_t	value;
+};
+#define ATRIUM_GPU_IOC_SCHED_V2		_IOW('A', 91, struct atrium_gpu_sched_ctl)
+
+/*
+ * cdevpriv-scoped GPU responsiveness lease ('A', 94; game-mode.md §6.4).
+ * Bound to the open /dev/atrium-gpuNsched (or ctl) fd: drops automatically on
+ * fd close, crash, TTL expiry, or >= 2 s submission inactivity, and never mutates
+ * persistent cfg_soft_min_*_mhz sysctls.
+ */
+#define ATRIUM_GPU_RESP_LEASE_MIN_MS	5000u
+#define ATRIUM_GPU_RESP_LEASE_MAX_MS	10000u
+#define ATRIUM_GPU_RESP_LEASE_RELEASE	0x1u
+
+struct atrium_gpu_resp_lease {
+	uint32_t	struct_size;
+	uint32_t	flags;			/* 0 = acquire/renew, ATRIUM_GPU_RESP_LEASE_RELEASE */
+	uint32_t	ttl_ms;			/* 5000..=10000 when acquiring; 0 when releasing */
+	uint32_t	_pad;
+};
+#define ATRIUM_GPU_IOC_RESP_LEASE	_IOW('A', 94, struct atrium_gpu_resp_lease)
+
+/*
+ * Proactive VRAM eviction for occluded LOW-priority contexts ('A', 95;
+ * game-mode.md §6.3, gpu-arbitration.md Gap 5): MES SUSPEND -> migrate
+ * non-pinned VRAM BOs to System/GTT -> RESUME when raised/needed.
+ */
+struct atrium_gpu_vram_evict {
+	uint32_t	struct_size;
+	uint32_t	max_priority;		/* evict contexts with priority <= max_priority */
+	uint64_t	target_bytes;		/* 0 = evict all eligible non-pinned BOs */
+	uint64_t	out_freed_bytes;
+	uint32_t	out_evicted_bos;
+	uint32_t	out_suspended_queues;
+};
+#define ATRIUM_GPU_IOC_VRAM_EVICT	_IOWR('A', 95, struct atrium_gpu_vram_evict)
 
 #endif /* _ATRIUM_GPU_AMD_ABI_H_ */

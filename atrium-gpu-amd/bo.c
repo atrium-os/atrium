@@ -121,13 +121,94 @@ amd_dma_page_free(struct atrium_amd_dma_page *p)
  * per page for the GPUVM to map. Self-cleaning on failure; fills pages/size and
  * bumps bo_count on success.
  */
+static int
+amd_bo_alloc_sys_backing(struct atrium_amd_softc *sc, int npages,
+    uint64_t rounded, vm_page_t **sys_out, bus_addr_t **pages_out,
+    bus_dma_tag_t *dmat_out, bus_dmamap_t *dmamap_out)
+{
+	struct amd_bo_load load;
+	vm_page_t *sys_pages;
+	bus_addr_t *pages;
+	bus_dma_tag_t dmat = NULL;
+	bus_dmamap_t dmamap = NULL;
+	int err;
+
+	pages = malloc((size_t)npages * sizeof(bus_addr_t), M_DEVBUF,
+	    M_WAITOK | M_ZERO);
+	sys_pages = malloc((size_t)npages * sizeof(vm_page_t), M_DEVBUF,
+	    M_WAITOK | M_ZERO);
+	for (int i = 0; i < npages; i++) {
+		vm_page_t m = vm_page_alloc_noobj(VM_ALLOC_WAITOK |
+		    VM_ALLOC_ZERO | VM_ALLOC_WIRED);
+		if (m == NULL) {
+			for (int j = 0; j < i; j++) {
+				sys_pages[j]->oflags = VPO_UNMANAGED;
+				if (vm_page_unwire_noq(sys_pages[j]))
+					vm_page_free(sys_pages[j]);
+			}
+			free(sys_pages, M_DEVBUF);
+			free(pages, M_DEVBUF);
+			return (ENOMEM);
+		}
+		m->oflags &= ~VPO_UNMANAGED;
+		sys_pages[i] = m;
+	}
+
+	err = bus_dma_tag_create(bus_get_dma_tag(sc->dev),
+	    PAGE_SIZE, 0,
+	    BUS_SPACE_MAXADDR, BUS_SPACE_MAXADDR, NULL, NULL,
+	    rounded, npages, PAGE_SIZE,
+	    0, NULL, NULL, &dmat);
+	if (err == 0)
+		err = bus_dmamap_create(dmat, 0, &dmamap);
+	if (err != 0) {
+		if (dmat != NULL)
+			bus_dma_tag_destroy(dmat);
+		for (int i = 0; i < npages; i++) {
+			sys_pages[i]->oflags = VPO_UNMANAGED;
+			if (vm_page_unwire_noq(sys_pages[i]))
+				vm_page_free(sys_pages[i]);
+		}
+		free(sys_pages, M_DEVBUF);
+		free(pages, M_DEVBUF);
+		return (err);
+	}
+
+	load.pages = pages;
+	load.npages = 0;
+	load.max = npages;
+	load.error = 0;
+	{
+		struct memdesc mem = memdesc_vmpages(sys_pages, rounded, 0);
+		err = bus_dmamap_load_mem(dmat, dmamap, &mem, amd_bo_load_cb,
+		    &load, BUS_DMA_NOWAIT);
+	}
+	if (err != 0 || load.error != 0 || load.npages != npages) {
+		if (err == 0 && load.error == 0)
+			bus_dmamap_unload(dmat, dmamap);
+		bus_dmamap_destroy(dmat, dmamap);
+		bus_dma_tag_destroy(dmat);
+		for (int i = 0; i < npages; i++) {
+			sys_pages[i]->oflags = VPO_UNMANAGED;
+			if (vm_page_unwire_noq(sys_pages[i]))
+				vm_page_free(sys_pages[i]);
+		}
+		free(sys_pages, M_DEVBUF);
+		free(pages, M_DEVBUF);
+		return (err != 0 ? err : (load.error != 0 ? load.error : EIO));
+	}
+
+	*sys_out = sys_pages;
+	*pages_out = pages;
+	*dmat_out = dmat;
+	*dmamap_out = dmamap;
+	return (0);
+}
+
 int
 amd_bo_backing_alloc(struct atrium_amd_softc *sc, struct atrium_amd_bo *bo,
     uint64_t size, uint32_t flags)
 {
-	struct amd_bo_load load;
-	bus_dma_tag_t dmat;
-	bus_dmamap_t dmamap;
 	uint64_t rounded;
 	int err, npages;
 
@@ -136,17 +217,14 @@ amd_bo_backing_alloc(struct atrium_amd_softc *sc, struct atrium_amd_bo *bo,
 	rounded = round_page(size);
 	npages = rounded / PAGE_SIZE;
 
-	/* Page list sized to THIS BO. It used to be an inline array in every
-	 * struct, which is what forced a 2 MiB ceiling on all BOs and capped
-	 * the display at VGA (see ATRIUM_AMD_BO_MAX_PAGES). */
-	bo->pages = malloc((size_t)npages * sizeof(bus_addr_t), M_DEVBUF,
-	    M_WAITOK | M_ZERO);
-
 	if ((flags & ATRIUM_GPU_BO_VRAM) != 0) {
 		uint64_t vram_off;
 		int alloc_flags = 0;
 		bool cpu_access = (flags & ATRIUM_GPU_BO_CPU_ACCESS) != 0;
 		int i;
+
+		bo->pages = malloc((size_t)npages * sizeof(bus_addr_t), M_DEVBUF,
+		    M_WAITOK | M_ZERO);
 
 		if (cpu_access)
 			alloc_flags |= AMD_VRAM_CPU_VISIBLE;
@@ -192,86 +270,14 @@ amd_bo_backing_alloc(struct atrium_amd_softc *sc, struct atrium_amd_bo *bo,
 		return (0);
 	}
 
-	/*
-	 * System BO: scatter-gather wired zeroed pages (no contiguous RAM
-	 * requirement so multi-hundred-MiB BOs succeed under fragmentation),
-	 * cleared of VPO_UNMANAGED so OBJT_MGTDEVICE can map them directly.
-	 */
-	bo->sys_pages = malloc((size_t)npages * sizeof(vm_page_t), M_DEVBUF,
-	    M_WAITOK | M_ZERO);
-	for (int i = 0; i < npages; i++) {
-		vm_page_t m = vm_page_alloc_noobj(VM_ALLOC_WAITOK |
-		    VM_ALLOC_ZERO | VM_ALLOC_WIRED);
-		if (m == NULL) {
-			for (int j = 0; j < i; j++) {
-				bo->sys_pages[j]->oflags = VPO_UNMANAGED;
-				if (vm_page_unwire_noq(bo->sys_pages[j]))
-					vm_page_free(bo->sys_pages[j]);
-			}
-			free(bo->sys_pages, M_DEVBUF);
-			bo->sys_pages = NULL;
-			free(bo->pages, M_DEVBUF);
-			bo->pages = NULL;
-			return (ENOMEM);
-		}
-		m->oflags &= ~VPO_UNMANAGED;
-		bo->sys_pages[i] = m;
-	}
-
-	err = bus_dma_tag_create(bus_get_dma_tag(sc->dev),
-	    PAGE_SIZE, 0,			/* alignment, boundary */
-	    BUS_SPACE_MAXADDR, BUS_SPACE_MAXADDR, NULL, NULL,
-	    rounded, npages, PAGE_SIZE,		/* maxsize, nsegments, maxsegsz */
-	    0, NULL, NULL, &dmat);
-	if (err == 0)
-		err = bus_dmamap_create(dmat, 0, &dmamap);
-	if (err != 0) {
-		if (dmat != NULL)
-			bus_dma_tag_destroy(dmat);
-		for (int i = 0; i < npages; i++) {
-			bo->sys_pages[i]->oflags = VPO_UNMANAGED;
-			if (vm_page_unwire_noq(bo->sys_pages[i]))
-				vm_page_free(bo->sys_pages[i]);
-		}
-		free(bo->sys_pages, M_DEVBUF);
-		bo->sys_pages = NULL;
-		free(bo->pages, M_DEVBUF);
-		bo->pages = NULL;
+	err = amd_bo_alloc_sys_backing(sc, npages, rounded, &bo->sys_pages,
+	    &bo->pages, &bo->dmat, &bo->dmamap);
+	if (err != 0)
 		return (err);
-	}
-	bo->dmat = dmat;
-	bo->dmamap = dmamap;
 	bo->size = size;
 	bo->cpu_access = 1;
-
-	load.pages = bo->pages;
-	load.npages = 0;
-	load.max = npages;
-	load.error = 0;
-	{
-		struct memdesc mem = memdesc_vmpages(bo->sys_pages, rounded, 0);
-		err = bus_dmamap_load_mem(dmat, dmamap, &mem, amd_bo_load_cb,
-		    &load, BUS_DMA_NOWAIT);
-	}
-	if (err != 0 || load.error != 0 || load.npages != npages) {
-		if (err == 0 && load.error == 0)
-			bus_dmamap_unload(dmat, dmamap);
-		bus_dmamap_destroy(dmat, dmamap);
-		bus_dma_tag_destroy(dmat);
-		bo->dmat = NULL;
-		for (int i = 0; i < npages; i++) {
-			bo->sys_pages[i]->oflags = VPO_UNMANAGED;
-			if (vm_page_unwire_noq(bo->sys_pages[i]))
-				vm_page_free(bo->sys_pages[i]);
-		}
-		free(bo->sys_pages, M_DEVBUF);
-		bo->sys_pages = NULL;
-		free(bo->pages, M_DEVBUF);
-		bo->pages = NULL;
-		return (err != 0 ? err : (load.error != 0 ? load.error : EIO));
-	}
 	bo->dmamap_loaded = 1;
-	bo->npages = load.npages;
+	bo->npages = npages;
 
 	mtx_lock(&sc->lock);
 	sc->bo_count++;
@@ -279,20 +285,151 @@ amd_bo_backing_alloc(struct atrium_amd_softc *sc, struct atrium_amd_bo *bo,
 	return (0);
 }
 
+static void
+amd_bo_free_sys_pages_array(struct atrium_amd_softc *sc, int npages,
+    vm_page_t *sys_pages, bus_addr_t *pages, bus_dma_tag_t dmat,
+    bus_dmamap_t dmamap, int loaded)
+{
+	if (sys_pages != NULL) {
+		if (loaded && dmat != NULL)
+			bus_dmamap_unload(dmat, dmamap);
+		if (dmat != NULL) {
+			bus_dmamap_destroy(dmat, dmamap);
+			bus_dma_tag_destroy(dmat);
+		}
+		for (int i = 0; i < npages; i++) {
+			vm_page_t m = sys_pages[i];
+
+			if (m == NULL)
+				continue;
+			if (m->object != NULL || pmap_page_is_mapped(m)) {
+				if (sc != NULL)
+					device_printf(sc->dev,
+					    "bo: page %d still mapped at free; leaking\n",
+					    i);
+				continue;
+			}
+			m->oflags = VPO_UNMANAGED;
+			if (vm_page_unwire_noq(m))
+				vm_page_free(m);
+		}
+		free(sys_pages, M_DEVBUF);
+	}
+	if (pages != NULL)
+		free(pages, M_DEVBUF);
+}
+
+/*
+ * Gap 5 VRAM eviction helper (phase 1): allocate System/GTT pages and copy
+ * non-pinned BAR0-visible VRAM into them without mutating `bo` yet. If
+ * GPUVM remapping later fails, `amd_bo_migrate_abort` drops the unused
+ * System backing while `bo` remains intact in VRAM.
+ */
+int
+amd_bo_migrate_prepare(struct atrium_amd_softc *sc, struct atrium_amd_bo *bo,
+    struct amd_bo_migrate *mig)
+{
+	vm_page_t *sys_pages = NULL;
+	bus_addr_t *pages = NULL;
+	bus_dma_tag_t dmat = NULL;
+	bus_dmamap_t dmamap = NULL;
+	struct resource *bar = NULL;
+	uint64_t vram_off, rounded;
+	int err;
+
+	memset(mig, 0, sizeof(*mig));
+	if (!bo->vram || bo->pinned || bo->npages <= 0 || bo->pages == NULL)
+		return (EINVAL);
+	vram_off = bo->pages[0];
+	rounded = (uint64_t)bo->npages * PAGE_SIZE;
+
+	if (amd_is_si(sc)) {
+		struct amd_gart *gt = amd_si_gart(sc);
+		bar = gt != NULL ? gt->vram : NULL;
+	}
+	if (bar == NULL || vram_off > rman_get_size(bar) ||
+	    rounded > rman_get_size(bar) - vram_off)
+		return (EOPNOTSUPP);
+
+	err = amd_bo_alloc_sys_backing(sc, bo->npages, rounded, &sys_pages,
+	    &pages, &dmat, &dmamap);
+	if (err != 0)
+		return (err);
+
+	amd_hdp_flush(sc);
+	for (int i = 0; i < bo->npages; i++) {
+		uint32_t *dst = (uint32_t *)VM_PAGE_TO_DMAP(sys_pages[i]);
+		bus_read_region_4(bar, vram_off + (uint64_t)i * PAGE_SIZE,
+		    dst, PAGE_SIZE / 4);
+	}
+	wmb();
+
+	mig->sys_pages = sys_pages;
+	mig->pages = pages;
+	mig->dmat = dmat;
+	mig->dmamap = dmamap;
+	mig->vram_off = vram_off;
+	mig->npages = bo->npages;
+	return (0);
+}
+
+/*
+ * Gap 5 VRAM eviction helper (phase 2): commit prepared System backing after
+ * all GPUVM PTEs have been remapped and TLBs flushed. Returns the old VRAM
+ * offset so the caller frees VRAM only after the GPU can no longer touch it.
+ */
+void
+amd_bo_migrate_commit(struct atrium_amd_bo *bo, struct amd_bo_migrate *mig,
+    uint64_t *old_vram_off)
+{
+	bus_addr_t *old_pages = bo->pages;
+
+	if (bo->vram_fict_start < bo->vram_fict_end) {
+		vm_phys_fictitious_unreg_range(bo->vram_fict_start,
+		    bo->vram_fict_end);
+		bo->vram_fict_start = 0;
+		bo->vram_fict_end = 0;
+	}
+
+	bo->pages = mig->pages;
+	bo->sys_pages = (vm_page_t *)mig->sys_pages;
+	bo->dmat = (bus_dma_tag_t)mig->dmat;
+	bo->dmamap = (bus_dmamap_t)mig->dmamap;
+	bo->dmamap_loaded = 1;
+	bo->cpu_access = 1;
+	bo->vram = 0;
+	free(old_pages, M_DEVBUF);
+	*old_vram_off = mig->vram_off;
+	memset(mig, 0, sizeof(*mig));
+}
+
+void
+amd_bo_migrate_abort(struct amd_bo_migrate *mig)
+{
+	if (mig->sys_pages != NULL || mig->pages != NULL) {
+		/*
+		 * sc is only logged if a page is still mapped, which is
+		 * impossible for an aborted migration that never exposed its
+		 * sys_pages to mmap.
+		 */
+		amd_bo_free_sys_pages_array(NULL, mig->npages,
+		    (vm_page_t *)mig->sys_pages, mig->pages,
+		    (bus_dma_tag_t)mig->dmat, (bus_dmamap_t)mig->dmamap, 1);
+	}
+	memset(mig, 0, sizeof(*mig));
+}
+
 /*
  * amd backend: export a BO as a scanout handle — the absolute VRAM offset +
  * size the display module imports (dma-buf-equivalent). Only VRAM is scannable;
- * System/GTT BOs have no contiguous VRAM offset.
+ * System/GTT BOs have no contiguous VRAM offset. Serialized with eviction via
+ * amd_rs_bo_export_scanout so a BO cannot migrate concurrently with pinning.
  */
 int
 amd_export_scanout(struct atrium_amd_bo *bo, uint64_t *vram_offset,
     uint64_t *size)
 {
-	if (!bo->vram)
-		return (EINVAL);
-	*vram_offset = bo->pages[0];
-	*size = bo->size;
-	return (0);
+	return (amd_rs_bo_export_scanout(bo, vram_offset, size));
 }
 
 /* amd backend: release a BO's backing store and drop the device's BO count.
@@ -330,9 +467,10 @@ amd_bo_backing_free(struct atrium_amd_bo *bo)
 			if (m == NULL)
 				continue;
 			if (m->object != NULL || pmap_page_is_mapped(m)) {
-				device_printf(sc->dev,
-				    "bo: page %d still mapped at free; leaking\n",
-				    i);
+				if (sc != NULL)
+					device_printf(sc->dev,
+					    "bo: page %d still mapped at free; leaking\n",
+					    i);
 				continue;
 			}
 			m->oflags = VPO_UNMANAGED;

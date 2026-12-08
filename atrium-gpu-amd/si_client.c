@@ -79,6 +79,7 @@
 #define SI_KCQ_DOORBELL		(0x03u << 1)	/* mes12.c KCQ_DOORBELL */
 #define SI_UQ_VA		0x2000000000ull	/* above the 64 GiB BO window */
 #define SI_UQ_VA_STRIDE		0x20000ull	/* gfx: + shadow, CSA (7a) */
+#define SI_CWSR_VA_BASE		0x3000000000ull	/* CWSR save-area VA range */
 #define SI_SCRUB_TIMEOUT_MS	2000	/* one fill of AMD_KQ_FILL_MAX */
 #define SI_UNROUTED_KEEP	4	/* distinct unrouted EOP values kept */
 #define SI_MES_INT_TYPES	16	/* MES host interrupt types counted */
@@ -108,6 +109,19 @@ struct si_uq {
 	struct si_uq_owed owed[ATRIUM_AMD_MAX_PENDING];
 	u_int	 head, n;
 	uint64_t submits;
+	uint32_t prio_tier;		/* 0=LOW, 1=NORMAL, 2=HIGH, 3=CRITICAL */
+	uint32_t mes_prio;		/* MES priority level */
+	uint32_t weight;		/* 1..=10000 (default 100) */
+	uint32_t max_inflight;		/* Gap 8 per-queue in-flight cap */
+	uint64_t proc_quantum;		/* 100 ns */
+	uint64_t gang_quantum;		/* 100 ns */
+	uint64_t watchdog_ns;		/* 0 = default, UINT64_MAX = exempt */
+	bool	 long_running;		/* Gap 3 long-running compute exemption */
+	bool	 deadline_boosted;	/* currently boosted by submit deadline */
+	bool	 deadline_active;	/* HW currently reconfigured to HIGH */
+	uint32_t deadline_seq;		/* HW seq at which deadline boost ends */
+	uint64_t cwsr_vram_off;		/* Gap 3 CWSR save-area VRAM offset */
+	uint64_t cwsr_bytes;		/* Gap 3 CWSR save-area size */
 };
 
 /* Uids remembered as having forced a GPU reset (the oldest is replaced). */
@@ -142,8 +156,10 @@ struct amd_si_client {
 	 * progress clears it. */
 	bool	 mes_suspect;
 
-	/* 5c-2b: client queue fds on MES user queues (uq_sx serialises
-	 * create and destroy; the slots' bookkeeping is under sc->lock). */
+	/* 5c-2b: client queue fds on MES user queues (evict_sx protects Gap 5
+	 * suspend/migrate against concurrent create/destroy/set_sched; uq_sx
+	 * serialises create and destroy; slots' bookkeeping is under sc->lock). */
+	struct sx evict_sx;
 	struct sx uq_sx;
 	struct si_uq uq[AMD_UQ_SLOTS];
 	u_int	 uq_live;		/* slots taken, stale ones too */
@@ -160,6 +176,10 @@ struct amd_si_client {
 	uint32_t uq_int_saved[4];	/* MEC1 pipes' INT_CNTL before */
 	struct callout uq_poll;
 	struct task uq_task;		/* evicts lost queues (taskqueue_thread) */
+	struct task uq_power_task;	/* updates SMU submission activity */
+	struct task uq_deadline_task;	/* deadline-window NORMAL->HIGH boost */
+	bool	 power_progress;	/* recent fence/rptr progress seen */
+	uint64_t deadline_window_ns;	/* global SCHED DEADLINE_WINDOW (ns) */
 	uint64_t uq_hangs, uq_faults;
 	uint64_t uq_preempts, uq_preempt_fails;	/* the free rule */
 	uint64_t uq_eop_preempt;	/* MES's suspend/resume EOPs */
@@ -256,6 +276,12 @@ si_uq_retire(struct amd_si_client *c, u_int slot)
 		u->n--;
 		n++;
 	}
+	if (u->deadline_boosted && fence_passed(fence, u->deadline_seq))
+		taskqueue_enqueue(taskqueue_thread, &c->uq_deadline_task);
+	if (n > 0) {
+		c->power_progress = true;
+		taskqueue_enqueue(taskqueue_thread, &c->uq_power_task);
+	}
 	return (n);
 }
 
@@ -266,6 +292,7 @@ si_uq_owes(struct amd_si_client *c)
 
 	for (i = 0; i < AMD_UQ_SLOTS; i++)
 		if (c->uq[i].hw != NULL && (c->uq[i].n > 0 ||
+		    c->uq[i].deadline_boosted ||
 		    (c->uq[i].user && !c->uq[i].dead)))
 			return (true);
 	return (false);
@@ -396,6 +423,28 @@ si_uq_hang_check(struct amd_si_client *c, u_int slot)
 
 	if (u->hw == NULL || u->dead)
 		return;
+	if (u->long_running || u->watchdog_ns == UINT64_MAX) {
+		/* Gap 3: long-running compute exempt from 5s hang clock, while
+		 * still refreshing progress telemetry if fence/rptr moves. */
+		if (u->user) {
+			if (!amd_mes12_uq_user_busy(u->hw, &rptr, &fence) ||
+			    rptr != u->prog_rptr || fence != u->prog_fence) {
+				u->prog_rptr = rptr;
+				u->prog_fence = fence;
+				u->prog_tick = ticks;
+				c->power_progress = true;
+				taskqueue_enqueue(taskqueue_thread,
+				    &c->uq_power_task);
+			}
+		} else if ((fence = amd_mes12_uq_fence(u->hw)) != u->prog_fence) {
+			u->prog_fence = fence;
+			u->prog_tick = ticks;
+			c->mes_suspect = false;
+			c->power_progress = true;
+			taskqueue_enqueue(taskqueue_thread, &c->uq_power_task);
+		}
+		return;
+	}
 	if (u->user) {
 		/* Behind (wptr not fetched, fence short of what the client
 		 * emitted), and neither rptr nor fence moving. */
@@ -404,6 +453,8 @@ si_uq_hang_check(struct amd_si_client *c, u_int slot)
 			u->prog_rptr = rptr;
 			u->prog_fence = fence;
 			u->prog_tick = ticks;
+			c->power_progress = true;
+			taskqueue_enqueue(taskqueue_thread, &c->uq_power_task);
 			return;
 		}
 	} else if (u->n == 0)
@@ -412,9 +463,15 @@ si_uq_hang_check(struct amd_si_client *c, u_int slot)
 		u->prog_fence = fence;
 		u->prog_tick = ticks;
 		c->mes_suspect = false;		/* the card runs work */
+		c->power_progress = true;
+		taskqueue_enqueue(taskqueue_thread, &c->uq_power_task);
 		return;
 	}
-	limit = MAX(1, (int)(((int64_t)sc->hang_ms * hz) / 1000));
+	if (u->watchdog_ns != 0)
+		limit = MAX(1, (int)(((int64_t)u->watchdog_ns / 1000000 * hz) /
+		    1000));
+	else
+		limit = MAX(1, (int)(((int64_t)sc->hang_ms * hz) / 1000));
 	if (ticks - u->prog_tick < limit)
 		return;
 	device_printf(sc->dev, "si: uq%u hung%s: fence %u, no progress for "
@@ -577,6 +634,94 @@ si_recover(struct amd_si_client *c, const char *why, uid_t blamed)
  * the queue stays mapped. The fd stays open and lost; its close frees.
  */
 static void
+si_uq_power_task(void *arg, int pending __unused)
+{
+	struct amd_si_client *c = arg;
+	struct atrium_amd_softc *sc = c->sc;
+	uint32_t depth = 0, rptr, fence;
+	bool prog;
+	u_int i;
+
+	mtx_lock(&sc->lock);
+	prog = c->power_progress;
+	c->power_progress = false;
+	for (i = 0; i < AMD_UQ_SLOTS; i++) {
+		struct si_uq *u = &c->uq[i];
+		if (u->hw == NULL || u->dead)
+			continue;
+		if (u->user) {
+			if (amd_mes12_uq_user_busy(u->hw, &rptr, &fence))
+				depth++;
+		} else {
+			uint32_t inflight = amd_mes12_uq_seq(u->hw) -
+			    amd_mes12_uq_fence(u->hw);
+			depth += inflight;
+		}
+	}
+	mtx_unlock(&sc->lock);
+	amd_si_power_note_submit(sc, depth, prog);
+}
+
+static void
+si_uq_deadline_task(void *arg, int pending __unused)
+{
+	struct amd_si_client *c = arg;
+	struct atrium_amd_softc *sc = c->sc;
+	struct amd_uq *hw;
+	u_int i;
+
+	if (!amd_si_usable(sc))
+		return;
+	sx_slock(&c->evict_sx);
+	if (amd_si_gfx_hold(sc) != 0) {
+		sx_sunlock(&c->evict_sx);
+		return;
+	}
+	sx_xlock(&c->uq_sx);
+	for (i = 0; i < AMD_UQ_SLOTS; i++) {
+		struct si_uq *u = &c->uq[i];
+		uint32_t target_prio = 0, fence;
+		uint64_t target_pq = 0, target_gq = 0;
+		bool do_boost = false, do_restore = false;
+
+		mtx_lock(&sc->lock);
+		hw = u->hw;
+		if (hw != NULL && !u->dead && !u->stale &&
+		    u->prio_tier == ATRIUM_GPU_PRIORITY_NORMAL) {
+			fence = amd_mes12_uq_fence(hw);
+			if (u->deadline_boosted &&
+			    fence_passed(fence, u->deadline_seq)) {
+				u->deadline_boosted = false;
+				if (u->deadline_active) {
+					do_restore = true;
+					target_prio = u->mes_prio;
+					target_pq = u->proc_quantum;
+					target_gq = u->gang_quantum;
+				}
+			} else if (u->deadline_boosted && !u->deadline_active) {
+				do_boost = true;
+				target_prio = 3; /* MES_PRIORITY_LEVEL_HIGH */
+				target_pq = 180000;
+				target_gq = 20000;
+			}
+		}
+		mtx_unlock(&sc->lock);
+		if (!do_boost && !do_restore)
+			continue;
+		if (amd_mes12_uq_reconfigure(hw, target_prio, target_pq,
+		    target_gq) == 0) {
+			mtx_lock(&sc->lock);
+			if (u->hw == hw)
+				u->deadline_active = do_boost;
+			mtx_unlock(&sc->lock);
+		}
+	}
+	sx_xunlock(&c->uq_sx);
+	amd_si_gfx_release(sc);
+	sx_sunlock(&c->evict_sx);
+}
+
+static void
 si_uq_evict_task(void *arg, int pending __unused)
 {
 	struct amd_si_client *c = arg;
@@ -587,6 +732,8 @@ si_uq_evict_task(void *arg, int pending __unused)
 	int err;
 	bool hung, suspect;
 
+	if (amd_si_gfx_hold(sc) != 0)
+		return;
 	sx_xlock(&c->uq_sx);
 	for (i = 0; i < AMD_UQ_SLOTS; i++) {
 		mtx_lock(&sc->lock);
@@ -620,6 +767,7 @@ si_uq_evict_task(void *arg, int pending __unused)
 		}
 	}
 	sx_xunlock(&c->uq_sx);
+	amd_si_gfx_release(sc);
 }
 
 /*
@@ -1139,24 +1287,47 @@ si_vm_flush(struct amd_si_client *c, uint16_t id)
 	mtx_lock(&c->sc->lock);
 	has = si_vm_has_uq_locked(c, id);
 	mtx_unlock(&c->sc->lock);
-	if (has)
+	if (has) {
+		if ((err = amd_si_gfx_hold(c->sc)) != 0)
+			return (err);
 		for (vmid = 8; vmid < 16; vmid++)
 			if (amd_gmc12_vm_flush(c->gt, vmid) != 0)
 				err = ETIMEDOUT;
+		amd_si_gfx_release(c->sc);
+	}
 	return (err);
 }
 
 /*
- * `upg`/`upa`: a user-mode queue on the caller's pages (rs/uqueue.rs maps
- * them, and the doorbell page, into the client); NULL for kernel mode.
+ * HW CWSR readiness gate (Gap 3): arming RDNA4 CWSR in MES/MQD requires the
+ * MIT-licensed `v12_structs.h` MQD field offsets (`cp_hqd_ctx_save_base_address_*`,
+ * `cp_hqd_cntl_stack_*`, `cp_hqd_wg_state_offset`), `mes_v12_api_def.h`
+ * (`tba_addr`/`tma_addr`), and the RDNA4 CWSR trap-handler shader binary (TBA).
+ * Until those files are imported (compile-gated under `ATRIUM_MES12_CWSR_HW`),
+ * return 0 so clients are never charged 256 KiB of VRAM quota for un-armed CWSR
+ * buffers while keeping the full dynamic attach/quota path wired.
  */
 int
-amd_si_uq_create(struct atrium_amd_softc *sc, struct atrium_amd_vm *vm,
-    uint32_t prio, int gfx, uint8_t *upg, uint64_t upa, int *slotp)
+amd_rs_cwsr_ready(struct atrium_amd_softc *sc)
+{
+#ifdef ATRIUM_MES12_CWSR_HW
+	return (sc != NULL && amd_is_si(sc) ? 1 : 0);
+#else
+	(void)sc;
+	return (0);
+#endif
+}
+
+int
+amd_si_uq_create2(struct atrium_amd_softc *sc, struct atrium_amd_vm *vm,
+    uint32_t tier, uint32_t mes_prio, uint64_t proc_quantum,
+    uint64_t gang_quantum, uint32_t max_inflight, int long_running,
+    int alloc_cwsr, int gfx, uint8_t *upg, uint64_t upa, int *slotp)
 {
 	struct amd_si_client *c = sc->si_client;
 	struct amd_uq *hw;
 	struct si_uq *u;
+	uint64_t cwsr_off = 0, cwsr_bytes = 0, cwsr_va = 0;
 	u_int slot;
 	int err;
 
@@ -1166,12 +1337,28 @@ amd_si_uq_create(struct atrium_amd_softc *sc, struct atrium_amd_vm *vm,
 		return (ENXIO);
 	if (vm->hw12 == NULL || vm->vmid == 0 || vm->vmid >= SI_VM_IDS)
 		return (EINVAL);
+	if (alloc_cwsr != 0 && amd_rs_cwsr_ready(sc) != 0 && sc->vram.inited) {
+		cwsr_bytes = ATRIUM_AMD_CWSR_SAVE_BYTES;
+		if (amd_vram_alloc(sc, cwsr_bytes, 0, &cwsr_off) != 0)
+			return (ENOMEM);
+	}
+	sx_slock(&c->evict_sx);
+	if ((err = amd_si_gfx_hold(sc)) != 0) {
+		sx_sunlock(&c->evict_sx);
+		if (cwsr_bytes != 0)
+			amd_vram_free(sc, cwsr_off, cwsr_bytes);
+		return (err);
+	}
 	sx_xlock(&c->uq_sx);
 	mtx_lock(&sc->lock);
 	if (si_vm_lost(c, vm->vmid)) {
 		/* A VM of a generation a GPU re-init ended. */
 		mtx_unlock(&sc->lock);
 		sx_xunlock(&c->uq_sx);
+		amd_si_gfx_release(sc);
+		sx_sunlock(&c->evict_sx);
+		if (cwsr_bytes != 0)
+			amd_vram_free(sc, cwsr_off, cwsr_bytes);
 		return (EIO);
 	}
 	if (si_blamed(c, curthread->td_ucred->cr_ruid)) {
@@ -1179,6 +1366,10 @@ amd_si_uq_create(struct atrium_amd_softc *sc, struct atrium_amd_vm *vm,
 		sc->iso.lockout_refused++;
 		mtx_unlock(&sc->lock);
 		sx_xunlock(&c->uq_sx);
+		amd_si_gfx_release(sc);
+		sx_sunlock(&c->evict_sx);
+		if (cwsr_bytes != 0)
+			amd_vram_free(sc, cwsr_off, cwsr_bytes);
 		return (EPERM);
 	}
 	for (slot = 0; slot < AMD_UQ_SLOTS; slot++)
@@ -1187,25 +1378,44 @@ amd_si_uq_create(struct atrium_amd_softc *sc, struct atrium_amd_vm *vm,
 	if (slot == AMD_UQ_SLOTS) {
 		mtx_unlock(&sc->lock);
 		sx_xunlock(&c->uq_sx);
+		amd_si_gfx_release(sc);
+		sx_sunlock(&c->evict_sx);
+		if (cwsr_bytes != 0)
+			amd_vram_free(sc, cwsr_off, cwsr_bytes);
 		return (ENOSPC);
 	}
+	if (cwsr_bytes != 0)
+		cwsr_va = SI_CWSR_VA_BASE + (uint64_t)slot * cwsr_bytes;
 	u = &c->uq[slot];
 	memset(u, 0, sizeof(*u));
 	u->busy = true;
 	u->kvmid = vm->vmid;
 	u->ruid = curthread->td_ucred->cr_ruid;
+	u->prio_tier = tier;
+	u->mes_prio = mes_prio;
+	u->weight = 100;
+	u->max_inflight = max_inflight != 0 &&
+	    max_inflight <= ATRIUM_AMD_MAX_PENDING ?
+	    max_inflight : ATRIUM_AMD_SI_MAX_PENDING;
+	u->proc_quantum = proc_quantum;
+	u->gang_quantum = gang_quantum;
+	u->long_running = long_running != 0;
+	u->cwsr_vram_off = cwsr_off;
+	u->cwsr_bytes = cwsr_bytes;
 	mtx_unlock(&sc->lock);
 
 	if (c->uq_cur == 0)
 		amd_mes12_uq_ints(amd_si_mes(sc), true, c->uq_int_saved);
-	/* MES priority: NORMAL (1) for every client in 5c-2b. */
 	err = amd_mes12_uq_create(amd_si_mes(sc), vm->hw12, vm->vmid, slot,
-	    SI_UQ_VA + slot * SI_UQ_VA_STRIDE, prio + 1, gfx != 0, upg,
+	    SI_UQ_VA + slot * SI_UQ_VA_STRIDE, mes_prio, proc_quantum,
+	    gang_quantum, cwsr_off, cwsr_bytes, cwsr_va, gfx != 0, upg,
 	    (vm_paddr_t)upa, &hw);
 	mtx_lock(&sc->lock);
 	if (err != 0) {
 		u->busy = false;
 		u->kvmid = 0;
+		u->cwsr_vram_off = 0;
+		u->cwsr_bytes = 0;
 	} else {
 		u->hw = hw;
 		u->user = upg != NULL;
@@ -1220,9 +1430,84 @@ amd_si_uq_create(struct atrium_amd_softc *sc, struct atrium_amd_vm *vm,
 	if (err != 0 && c->uq_cur == 0)
 		amd_mes12_uq_ints(amd_si_mes(sc), false, c->uq_int_saved);
 	sx_xunlock(&c->uq_sx);
+	amd_si_gfx_release(sc);
+	sx_sunlock(&c->evict_sx);
+	if (err != 0 && cwsr_bytes != 0)
+		amd_vram_free(sc, cwsr_off, cwsr_bytes);
 	if (err == 0)
 		*slotp = (int)slot;
 	return (err);
+}
+
+int
+amd_si_uq_attach_cwsr(struct atrium_amd_softc *sc, int slot,
+    uint64_t cwsr_bytes)
+{
+	struct amd_si_client *c = sc != NULL ? sc->si_client : NULL;
+	struct si_uq *u;
+	struct amd_uq *hw;
+	uint64_t cwsr_off = 0, cwsr_va;
+	int err, held;
+
+	if (c == NULL || slot < 0 || slot >= AMD_UQ_SLOTS ||
+	    cwsr_bytes == 0 || (cwsr_bytes & PAGE_MASK) != 0)
+		return (EINVAL);
+	if (amd_rs_cwsr_ready(sc) == 0)
+		return (EOPNOTSUPP);
+	if (!amd_si_usable(sc) || !sc->vram.inited)
+		return (ENXIO);
+	if (amd_vram_alloc(sc, cwsr_bytes, 0, &cwsr_off) != 0)
+		return (ENOMEM);
+	sx_slock(&c->evict_sx);
+	held = amd_si_gfx_hold(sc);
+	if (held != 0) {
+		sx_sunlock(&c->evict_sx);
+		amd_vram_free(sc, cwsr_off, cwsr_bytes);
+		return (held);
+	}
+	sx_xlock(&c->uq_sx);
+	mtx_lock(&sc->lock);
+	u = &c->uq[slot];
+	hw = u->hw;
+	if (hw == NULL || u->dead || u->stale) {
+		mtx_unlock(&sc->lock);
+		sx_xunlock(&c->uq_sx);
+		amd_si_gfx_release(sc);
+		sx_sunlock(&c->evict_sx);
+		amd_vram_free(sc, cwsr_off, cwsr_bytes);
+		return (EIO);
+	}
+	if (u->cwsr_bytes != 0) {
+		mtx_unlock(&sc->lock);
+		sx_xunlock(&c->uq_sx);
+		amd_si_gfx_release(sc);
+		sx_sunlock(&c->evict_sx);
+		amd_vram_free(sc, cwsr_off, cwsr_bytes);
+		return (0);
+	}
+	mtx_unlock(&sc->lock);
+	cwsr_va = SI_CWSR_VA_BASE + (uint64_t)slot * cwsr_bytes;
+	err = amd_mes12_uq_attach_cwsr(hw, cwsr_off, cwsr_bytes, cwsr_va);
+	if (err == 0) {
+		mtx_lock(&sc->lock);
+		u->cwsr_vram_off = cwsr_off;
+		u->cwsr_bytes = cwsr_bytes;
+		mtx_unlock(&sc->lock);
+	}
+	sx_xunlock(&c->uq_sx);
+	amd_si_gfx_release(sc);
+	sx_sunlock(&c->evict_sx);
+	if (err != 0)
+		amd_vram_free(sc, cwsr_off, cwsr_bytes);
+	return (err);
+}
+
+int
+amd_si_uq_create(struct atrium_amd_softc *sc, struct atrium_amd_vm *vm,
+    uint32_t prio, int gfx, uint8_t *upg, uint64_t upa, int *slotp)
+{
+	return (amd_si_uq_create2(sc, vm, 1u, prio + 1u, 100000, 10000,
+	    ATRIUM_AMD_SI_MAX_PENDING, 0, 0, gfx, upg, upa, slotp));
 }
 
 /*
@@ -1237,15 +1522,17 @@ amd_si_uq_destroy(struct atrium_amd_softc *sc, int slot)
 	struct amd_si_client *c = sc->si_client;
 	struct si_uq *u;
 	struct amd_uq *hw;
-	uint64_t submits;
+	uint64_t submits, cwsr_off = 0, cwsr_bytes = 0;
 	uint16_t kvmid;
 	u_int done;
 	bool stale;
-	int err;
+	int err, held;
 
 	if (c == NULL || slot < 0 || slot >= AMD_UQ_SLOTS)
 		return (EINVAL);
 	u = &c->uq[slot];
+	sx_slock(&c->evict_sx);
+	held = amd_si_gfx_hold(sc);
 	sx_xlock(&c->uq_sx);
 	mtx_lock(&sc->lock);
 	done = si_uq_retire(c, slot);
@@ -1262,9 +1549,14 @@ amd_si_uq_destroy(struct atrium_amd_softc *sc, int slot)
 	kvmid = u->kvmid;
 	submits = u->submits;
 	stale = u->stale;
+	cwsr_off = u->cwsr_vram_off;
+	cwsr_bytes = u->cwsr_bytes;
 	mtx_unlock(&sc->lock);
 	if (hw == NULL) {
 		sx_xunlock(&c->uq_sx);
+		if (held == 0)
+			amd_si_gfx_release(sc);
+		sx_sunlock(&c->evict_sx);
 		return (EINVAL);
 	}
 	if (stale) {
@@ -1322,15 +1614,22 @@ amd_si_uq_destroy(struct atrium_amd_softc *sc, int slot)
 		u->busy = false;
 		u->kvmid = 0;
 		u->stale = false;
+		u->cwsr_vram_off = 0;
+		u->cwsr_bytes = 0;
 		c->uq_live--;
 		if (!stale)
 			c->uq_cur--;
 		mtx_unlock(&sc->lock);
+		if (cwsr_bytes != 0)
+			amd_vram_free(sc, cwsr_off, cwsr_bytes);
 		if (!stale && c->uq_cur == 0 && amd_si_usable(sc))
 			amd_mes12_uq_ints(amd_si_mes(sc), false,
 			    c->uq_int_saved);
 	}
 	sx_xunlock(&c->uq_sx);
+	if (held == 0)
+		amd_si_gfx_release(sc);
+	sx_sunlock(&c->evict_sx);
 	return (err);
 }
 
@@ -1341,19 +1640,21 @@ amd_si_uq_submit(struct atrium_amd_softc *sc, int slot, uint64_t ib,
 {
 	if (so == NULL)
 		return (amd_si_uq_submit_multi(sc, slot, ib, ib_dw, NULL, NULL,
-		    0, seqno));
+		    0, 0, seqno));
 	return (amd_si_uq_submit_multi(sc, slot, ib, ib_dw, &so, &value, 1,
-	    seqno));
+	    0, seqno));
 }
 
 int
 amd_si_uq_submit_multi(struct atrium_amd_softc *sc, int slot, uint64_t ib,
     uint32_t ib_dw, struct atrium_amd_syncobj *const *sos,
-    const uint64_t *values, uint32_t n_out, uint64_t *seqno)
+    const uint64_t *values, uint32_t n_out, uint64_t deadline_ns,
+    uint64_t *seqno)
 {
 	struct amd_si_client *c = sc->si_client;
 	struct si_uq *u;
-	uint32_t i, seq;
+	uint32_t i, seq, cap, hw_inflight = 0, total_depth = 0;
+	bool submitted = false;
 	int err;
 
 	if (c == NULL || slot < 0 || slot >= AMD_UQ_SLOTS ||
@@ -1361,40 +1662,72 @@ amd_si_uq_submit_multi(struct atrium_amd_softc *sc, int slot, uint64_t ib,
 		return (EINVAL);
 	u = &c->uq[slot];
 	mtx_lock(&sc->lock);
+	cap = u->max_inflight != 0 && u->max_inflight <= ATRIUM_AMD_MAX_PENDING ?
+	    u->max_inflight : ATRIUM_AMD_SI_MAX_PENDING;
 	if (u->hw == NULL)
 		err = ENXIO;
 	else if (u->user)
 		err = EOPNOTSUPP;		/* the client rings it itself */
 	else if (u->dead || !amd_si_usable(sc))
 		err = EIO;
-	else if (n_out > 0 && u->n + n_out > ATRIUM_AMD_MAX_PENDING &&
-	    (si_uq_retire(c, slot) == 0 ||
-	    u->n + n_out > ATRIUM_AMD_MAX_PENDING))
-		err = EBUSY;
-	else if ((err = amd_mes12_uq_submit(u->hw, ib, ib_dw, &seq)) == 0) {
-		u->submits++;
-		*seqno = u->submits;
-		if (n_out > 0) {
-			if (u->n == 0) {
-				u->prog_fence = amd_mes12_uq_fence(u->hw);
-				u->prog_tick = ticks;
+	else {
+		hw_inflight = amd_mes12_uq_seq(u->hw) - amd_mes12_uq_fence(u->hw);
+		if (hw_inflight >= cap ||
+		    (n_out > 0 && u->n + n_out > cap)) {
+			(void)si_uq_retire(c, slot);
+			hw_inflight = amd_mes12_uq_seq(u->hw) -
+			    amd_mes12_uq_fence(u->hw);
+		}
+		if (hw_inflight >= cap ||
+		    (n_out > 0 && u->n + n_out > cap))
+			err = EBUSY;
+		else if ((err = amd_mes12_uq_submit(u->hw, ib, ib_dw, &seq)) ==
+		    0) {
+			submitted = true;
+			u->submits++;
+			*seqno = u->submits;
+			if (n_out > 0) {
+				if (u->n == 0) {
+					u->prog_fence = amd_mes12_uq_fence(u->hw);
+					u->prog_tick = ticks;
+				}
+				for (i = 0; i < n_out; i++) {
+					u->owed[(u->head + u->n) %
+					    ATRIUM_AMD_MAX_PENDING] =
+					    (struct si_uq_owed){
+						sos[i], values[i], seq
+					    };
+					u->n++;
+					if (sos[i] != NULL)
+						amd_syncobj_hint_uq(sos[i],
+						    slot, seq);
+				}
+				if (!callout_pending(&c->uq_poll))
+					callout_reset(&c->uq_poll, hz / 20,
+					    si_uq_poll, c);
 			}
-			for (i = 0; i < n_out; i++) {
-				u->owed[(u->head + u->n) %
-				    ATRIUM_AMD_MAX_PENDING] =
-				    (struct si_uq_owed){
-					sos[i], values[i], seq
-				    };
-				u->n++;
-				if (sos[i] != NULL)
-					amd_syncobj_hint_uq(sos[i], slot, seq);
+			if (c->deadline_window_ns != 0 && deadline_ns != 0 &&
+			    deadline_ns <= c->deadline_window_ns &&
+			    u->prio_tier == ATRIUM_GPU_PRIORITY_NORMAL) {
+				u->deadline_seq = seq;
+				u->deadline_boosted = true;
+				taskqueue_enqueue(taskqueue_thread,
+				    &c->uq_deadline_task);
+				if (!callout_pending(&c->uq_poll))
+					callout_reset(&c->uq_poll, hz / 20,
+					    si_uq_poll, c);
 			}
-			if (!callout_pending(&c->uq_poll))
-				callout_reset(&c->uq_poll, hz / 20,
-				    si_uq_poll, c);
+			for (i = 0; i < AMD_UQ_SLOTS; i++) {
+				if (c->uq[i].hw != NULL && !c->uq[i].dead)
+					total_depth += amd_mes12_uq_seq(
+					    c->uq[i].hw) -
+					    amd_mes12_uq_fence(c->uq[i].hw);
+			}
 		}
 	}
 	mtx_unlock(&sc->lock);
+	if (submitted)
+		amd_si_power_note_submit(sc, total_depth, true);
 	return (err);
 }
 
@@ -1448,6 +1781,8 @@ amd_si_uq_preempt(struct atrium_amd_softc *sc, uint64_t mask)
 	 * dead here is not suspended, only left for its close.
 	 */
 	DELAY(SI_PREEMPT_IH_US);
+	if (amd_si_gfx_hold(sc) != 0)
+		return (mask);
 	sx_xlock(&c->uq_sx);		/* c->ih changes only under it */
 	amd_ih7_consume_now(c->ih);
 	for (i = 0; i < AMD_UQ_SLOTS; i++) {
@@ -1481,7 +1816,223 @@ amd_si_uq_preempt(struct atrium_amd_softc *sc, uint64_t mask)
 			    err);
 	}
 	sx_xunlock(&c->uq_sx);
+	amd_si_gfx_release(sc);
 	return (left);
+}
+
+int
+amd_si_uq_set_sched(struct atrium_amd_softc *sc, int slot, uint32_t tier,
+    uint32_t mes_prio, uint64_t proc_quantum, uint64_t gang_quantum,
+    uint32_t weight)
+{
+	struct amd_si_client *c = sc != NULL ? sc->si_client : NULL;
+	struct si_uq *u;
+	struct amd_uq *hw;
+	int err, held;
+
+	if (c == NULL || slot < 0 || slot >= AMD_UQ_SLOTS)
+		return (EINVAL);
+	if (!amd_si_usable(sc))
+		return (ENXIO);
+	sx_slock(&c->evict_sx);
+	held = amd_si_gfx_hold(sc);
+	if (held != 0) {
+		sx_sunlock(&c->evict_sx);
+		return (held);
+	}
+	sx_xlock(&c->uq_sx);
+	mtx_lock(&sc->lock);
+	u = &c->uq[slot];
+	hw = u->hw;
+	if (hw == NULL || u->dead || u->stale) {
+		mtx_unlock(&sc->lock);
+		sx_xunlock(&c->uq_sx);
+		amd_si_gfx_release(sc);
+		sx_sunlock(&c->evict_sx);
+		return (EIO);
+	}
+	mtx_unlock(&sc->lock);
+	err = amd_mes12_uq_reconfigure(hw, mes_prio, proc_quantum, gang_quantum);
+	if (err == 0) {
+		mtx_lock(&sc->lock);
+		u->prio_tier = tier;
+		u->mes_prio = mes_prio;
+		u->proc_quantum = proc_quantum;
+		u->gang_quantum = gang_quantum;
+		u->weight = weight;
+		u->deadline_boosted = false;
+		u->deadline_active = false;
+		mtx_unlock(&sc->lock);
+	}
+	sx_xunlock(&c->uq_sx);
+	amd_si_gfx_release(sc);
+	sx_sunlock(&c->evict_sx);
+	return (err);
+}
+
+int
+amd_si_uq_set_watchdog(struct atrium_amd_softc *sc, int slot,
+    uint64_t watchdog_ns)
+{
+	struct amd_si_client *c = sc != NULL ? sc->si_client : NULL;
+	struct si_uq *u;
+
+	if (c == NULL || slot < 0 || slot >= AMD_UQ_SLOTS)
+		return (EINVAL);
+	mtx_lock(&sc->lock);
+	u = &c->uq[slot];
+	if (u->hw == NULL || u->dead) {
+		mtx_unlock(&sc->lock);
+		return (EIO);
+	}
+	u->watchdog_ns = watchdog_ns;
+	mtx_unlock(&sc->lock);
+	return (0);
+}
+
+int
+amd_si_uq_set_deadline_window(struct atrium_amd_softc *sc, uint64_t window_ns)
+{
+	struct amd_si_client *c = sc != NULL ? sc->si_client : NULL;
+
+	if (c == NULL)
+		return (ENXIO);
+	mtx_lock(&sc->lock);
+	c->deadline_window_ns = window_ns;
+	mtx_unlock(&sc->lock);
+	return (0);
+}
+
+void
+amd_si_uq_evict_begin(struct atrium_amd_softc *sc)
+{
+	struct amd_si_client *c = sc != NULL ? sc->si_client : NULL;
+
+	if (c != NULL)
+		sx_xlock(&c->evict_sx);
+}
+
+void
+amd_si_uq_evict_end(struct atrium_amd_softc *sc)
+{
+	struct amd_si_client *c = sc != NULL ? sc->si_client : NULL;
+
+	if (c != NULL)
+		sx_xunlock(&c->evict_sx);
+}
+
+int
+amd_si_uq_suspend_low(struct atrium_amd_softc *sc, uint32_t max_tier,
+    uint32_t *suspended_count)
+{
+	struct amd_si_client *c = sc != NULL ? sc->si_client : NULL;
+	struct amd_uq *hw;
+	uint32_t count = 0;
+	u_int i;
+	int err = 0, first_err = 0, held;
+
+	*suspended_count = 0;
+	if (!amd_is_si(sc))
+		return (0);
+	if (c == NULL || !amd_si_usable(sc))
+		return (ENXIO);
+	held = amd_si_gfx_hold(sc);
+	if (held != 0)
+		return (held);
+	sx_xlock(&c->uq_sx);
+	for (i = 0; i < AMD_UQ_SLOTS; i++) {
+		mtx_lock(&sc->lock);
+		hw = (c->uq[i].busy && !c->uq[i].dead && !c->uq[i].stale &&
+		    c->uq[i].prio_tier <= max_tier) ? c->uq[i].hw : NULL;
+		mtx_unlock(&sc->lock);
+		if (hw == NULL)
+			continue;
+		err = amd_mes12_uq_suspend_hold(hw);
+		if (err == 0)
+			count++;
+		else if (first_err == 0) {
+			first_err = err;
+			break;
+		}
+	}
+	sx_xunlock(&c->uq_sx);
+	amd_si_gfx_release(sc);
+	*suspended_count = count;
+	return (first_err);
+}
+
+int
+amd_si_uq_vm_eligible_evict(struct atrium_amd_softc *sc, uint16_t vmid,
+    uint32_t max_tier)
+{
+	struct amd_si_client *c = sc != NULL ? sc->si_client : NULL;
+	u_int i;
+	int eligible = 1;
+
+	if (!amd_is_si(sc))
+		return (1);
+	if (c == NULL || vmid == 0)
+		return (0);
+	mtx_lock(&sc->lock);
+	for (i = 0; i < AMD_UQ_SLOTS; i++) {
+		struct si_uq *u = &c->uq[i];
+		if (!u->busy || u->dead || u->stale || u->kvmid != vmid)
+			continue;
+		if (u->prio_tier > max_tier || u->hw == NULL ||
+		    !amd_mes12_uq_suspended(u->hw)) {
+			eligible = 0;
+			break;
+		}
+	}
+	mtx_unlock(&sc->lock);
+	return (eligible);
+}
+
+uint32_t
+amd_si_uq_vm_max_prio(struct atrium_amd_softc *sc, uint16_t vmid)
+{
+	struct amd_si_client *c = sc != NULL ? sc->si_client : NULL;
+	uint32_t max_p = 0;
+	u_int i;
+
+	if (c == NULL || vmid == 0)
+		return (0);
+	mtx_lock(&sc->lock);
+	for (i = 0; i < AMD_UQ_SLOTS; i++) {
+		if (c->uq[i].busy && !c->uq[i].dead && c->uq[i].kvmid == vmid) {
+			if (c->uq[i].prio_tier > max_p)
+				max_p = c->uq[i].prio_tier;
+		}
+	}
+	mtx_unlock(&sc->lock);
+	return (max_p);
+}
+
+uint64_t
+amd_si_uq_cwsr_bytes(struct atrium_amd_softc *sc, int slot)
+{
+	struct amd_si_client *c = sc != NULL ? sc->si_client : NULL;
+	uint64_t bytes = 0;
+
+	if (c == NULL || slot < 0 || slot >= AMD_UQ_SLOTS)
+		return (0);
+	mtx_lock(&sc->lock);
+	bytes = c->uq[slot].cwsr_bytes;
+	mtx_unlock(&sc->lock);
+	return (bytes);
+}
+
+void
+amd_si_uq_set_max_inflight(struct atrium_amd_softc *sc, int slot, uint32_t cap)
+{
+	struct amd_si_client *c = sc != NULL ? sc->si_client : NULL;
+
+	if (c == NULL || slot < 0 || slot >= AMD_UQ_SLOTS)
+		return;
+	mtx_lock(&sc->lock);
+	if (cap > 0 && cap <= ATRIUM_AMD_MAX_PENDING)
+		c->uq[slot].max_inflight = cap;
+	mtx_unlock(&sc->lock);
 }
 
 /* A user-mode queue's fence, as a VA of its VM (QUEUE_MAP2). */
@@ -1596,14 +2147,15 @@ si_vm_setup(struct atrium_amd_softc *sc, struct atrium_amd_vm *vm)
 	v = malloc(sizeof(*v), M_DEVBUF, M_WAITOK | M_ZERO);
 	/* Tables from the VRAM allocator (the whole BO window); the fixed
 	 * pool only if the allocator is not up. */
-	err = amd_gmc12_vm_init(c->gt, v, sc->vram.inited ? AMD_VM12_4L_HEAP :
-	    AMD_VM12_4L_VRAM, 0);
-	if (err != 0)
-		goto fail;
 	if ((err = amd_si_gfx_hold(sc)) != 0)
 		goto fail;
-	/* 6b: bound to no kernel VMID. Its queues give MES the tables'
-	 * base (ADD_QUEUE), and MES binds them to one of its VMIDs. */
+	err = amd_gmc12_vm_init(c->gt, v, sc->vram.inited ? AMD_VM12_4L_HEAP :
+	    AMD_VM12_4L_VRAM, 0);
+	amd_si_gfx_release(sc);
+	if (err != 0)
+		goto fail;
+	/* 6b: bound to no kernel VMID, and GfxOff stays decoupled from open VM
+	 * lifetime so idle VMs/hung games drop clocks & GfxOff in <= 2 s. */
 	vm->vmid = vmid;
 	vm->hw12 = v;
 	sx_sunlock(&c->uq_sx);
@@ -1632,11 +2184,13 @@ si_vm_teardown(struct atrium_amd_vm *vm)
 	 * calls back into amd_si_q_stop and amd_si_vm_unbind). */
 	amd_hwq_vm_gone(sc, vm->vmid);
 	if (v != NULL) {
+		int held = amd_si_gfx_hold(sc);
 		amd_gmc12_vm_fini(v);
+		if (held == 0)
+			amd_si_gfx_release(sc);
 		free(v, M_DEVBUF);
 		vm->hw12 = NULL;
 	}
-	amd_si_gfx_release(sc);
 	mtx_lock(&sc->lock);
 	si_vm_put(c->vmids, vm->vmid, false);
 	si_vm_put(c->vm_lost, vm->vmid, false);
@@ -1873,11 +2427,15 @@ amd_si_client_up(struct atrium_amd_softc *sc)
 	c->sc = sc;
 	c->gt = amd_si_gart(sc);
 	c->ih = amd_si_ih(sc);
+	sx_init(&c->evict_sx, "atrium_si_evict");
 	sx_init(&c->uq_sx, "atrium_si_uq");
 	callout_init_mtx(&c->uq_poll, &sc->lock, 0);
 	TASK_INIT(&c->uq_task, 0, si_uq_evict_task, c);
+	TASK_INIT(&c->uq_power_task, 0, si_uq_power_task, c);
+	TASK_INIT(&c->uq_deadline_task, 0, si_uq_deadline_task, c);
 	if ((err = amd_si_gfx_hold(sc)) != 0) {
 		sx_destroy(&c->uq_sx);
+		sx_destroy(&c->evict_sx);
 		free(c, M_DEVBUF);
 		return (err);
 	}
@@ -1885,6 +2443,7 @@ amd_si_client_up(struct atrium_amd_softc *sc)
 	amd_si_gfx_release(sc);
 	if (err != 0) {
 		sx_destroy(&c->uq_sx);
+		sx_destroy(&c->evict_sx);
 		free(c, M_DEVBUF);
 		return (err);
 	}
@@ -1922,6 +2481,8 @@ amd_si_client_down(struct atrium_amd_softc *sc)
 		amd_ih7_set_consumer(c->ih, NULL, NULL);
 	callout_drain(&c->uq_poll);
 	taskqueue_drain(taskqueue_thread, &c->uq_task);
+	taskqueue_drain(taskqueue_thread, &c->uq_power_task);
+	taskqueue_drain(taskqueue_thread, &c->uq_deadline_task);
 	if (c->uq_live != 0)
 		device_printf(sc->dev, "si: %u user queue(s) leaked at client "
 		    "detach\n", c->uq_live);
@@ -1935,5 +2496,6 @@ amd_si_client_down(struct atrium_amd_softc *sc)
 	sc->si_client = NULL;
 	amd_si_client_attached(sc, false);
 	sx_destroy(&c->uq_sx);
+	sx_destroy(&c->evict_sx);
 	free(c, M_DEVBUF);
 }

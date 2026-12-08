@@ -13,8 +13,8 @@ use std::time::Instant;
 
 use fresco_client::{Connection as FrescoConn, DamageRect, Event};
 use fresco_protocol::{
-    popup_align, popup_side, PopupPlacedEvent, RectParams, TextureFormat, TextureParams,
-    WindowHints,
+    popup_align, popup_side, PopupPlacedEvent, RectParams, SlotKind, SlotSetShmPayload,
+    TextureDesc, TextureFormat, TextureParams, WindowHints,
 };
 use peregrinus_input::{point_in_device_px, ActivationLedger, DEFAULT_SCALE_MILLI};
 use peregrinus_wire::{
@@ -28,6 +28,7 @@ use crate::pixel::{
     convert_to_rgba8, extract_subrect_rgba8, plan_horizontal_bands, HorizontalBand, TextureBudget,
     MAX_BAND_BYTES,
 };
+use crate::shm::{ShmSlotRing, MAX_RING_BUFFERS, MIN_RING_BUFFERS};
 use crate::tabula::TabulaClient;
 
 const MAX_EVENTS_PER_POLL: usize = 256;
@@ -115,6 +116,8 @@ struct GuestWindow {
     pending_damage: Option<DamageRect>,
     /// Last node_id bound via `NODE_SET_SURFACE` per slot (when using explicit single-slot op).
     surface_nodes: HashMap<u32, u32>,
+    /// Guest slot_id -> double/triple-buffered sealed SHM ring (`OP_SLOT_SET_SHM`).
+    shm_rings: HashMap<u32, ShmSlotRing>,
 }
 
 #[derive(Debug)]
@@ -179,6 +182,8 @@ pub enum ClipboardOutcome {
 pub struct FrescoBridge {
     fresco: FrescoConn,
     config: FrescoBridgeConfig,
+    use_shm_slots: bool,
+    shm_buffers: usize,
     tabula: Option<TabulaClient>,
     ledger: ActivationLedger,
     budget: TextureBudget,
@@ -199,6 +204,8 @@ impl FrescoBridge {
         Self {
             fresco,
             config,
+            use_shm_slots: false,
+            shm_buffers: MIN_RING_BUFFERS,
             tabula: None,
             ledger: ActivationLedger::new(),
             budget: TextureBudget::new(),
@@ -285,6 +292,7 @@ impl FrescoBridge {
                 active_frame: None,
                 pending_damage: None,
                 surface_nodes: HashMap::new(),
+                shm_rings: HashMap::new(),
             },
         );
         self.fresco_to_guest.insert(fresco_id, guest_window);
@@ -350,6 +358,7 @@ impl FrescoBridge {
                 active_frame: None,
                 pending_damage: None,
                 surface_nodes: HashMap::new(),
+                shm_rings: HashMap::new(),
             },
         );
         self.fresco_to_guest.insert(fresco_id, guest_popup);
@@ -407,12 +416,163 @@ impl FrescoBridge {
         Ok(id)
     }
 
+    /// Enable or disable zero-copy sealed `memfd` slots (`OP_SLOT_SET_SHM` /
+    /// `EV_SLOT_RELEASED`) with `buffers` ring depth (clamped to `2..=3`).
+    pub fn set_shm_slots(&mut self, enabled: bool, buffers: usize) {
+        self.use_shm_slots = enabled;
+        self.shm_buffers = buffers.clamp(MIN_RING_BUFFERS, MAX_RING_BUFFERS);
+    }
+
+    pub fn shm_ring_in_flight(&self, guest_window: u32, guest_slot: u32) -> Option<usize> {
+        self.windows
+            .get(&guest_window)
+            .and_then(|w| w.shm_rings.get(&guest_slot))
+            .map(|r| r.in_flight_count())
+    }
+
+    pub fn shm_ring_bytes(&self, guest_window: u32, guest_slot: u32) -> Option<u64> {
+        self.windows
+            .get(&guest_window)
+            .and_then(|w| w.shm_rings.get(&guest_slot))
+            .map(|r| r.total_bytes())
+    }
+
+    /// Upload and bind an RGBA8 surface via zero-copy double/triple-buffered
+    /// sealed `memfd` (`OP_SLOT_SET_SHM` + `EV_SLOT_RELEASED`), enforcing
+    /// `MAX_TEXTURE_BYTES = 96 MiB` accounting across all ring buffers.
+    pub fn upload_rgba_shm_surface(
+        &mut self,
+        guest_window: u32,
+        guest_slot: u32,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        damage: Option<DamageRect>,
+    ) -> Result<(), BridgeError> {
+        let expected_len = usize::try_from(width)
+            .ok()
+            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .and_then(|p| p.checked_mul(4))
+            .ok_or(BridgeError::Overflow("w * h * 4"))?;
+        if rgba.len() != expected_len {
+            return Err(BridgeError::Invalid("RGBA buffer length mismatch"));
+        }
+        if let Some(d) = damage {
+            if d.w == 0
+                || d.h == 0
+                || d.x.checked_add(d.w).is_none_or(|r| r > width)
+                || d.y.checked_add(d.h).is_none_or(|b| b > height)
+            {
+                return Err(BridgeError::Invalid("damage rect exceeds SHM surface"));
+            }
+        }
+
+        let fresco_id = self.ensure_window(guest_window, width, height)?;
+        let need_new_ring = match self
+            .windows
+            .get(&guest_window)
+            .and_then(|w| w.shm_rings.get(&guest_slot))
+        {
+            Some(r) if r.width == width && r.height == height => None,
+            Some(old) => Some((old.fresco_slot_id, old.fresco_node_id)),
+            None => Some((self.alloc_fresco_slot()?, self.alloc_fresco_node()?)),
+        };
+        if let Some((fslot, fnode)) = need_new_ring {
+            let buf_count = self
+                .shm_buffers
+                .clamp(MIN_RING_BUFFERS, MAX_RING_BUFFERS);
+            let ring = ShmSlotRing::allocate(
+                &mut self.budget,
+                fresco_id,
+                guest_slot,
+                fslot,
+                fnode,
+                width,
+                height,
+                buf_count,
+            )?;
+            if let Some(w) = self.windows.get_mut(&guest_window) {
+                w.shm_rings.insert(guest_slot, ring);
+            }
+        }
+
+        let (fslot, fnode, frame_bytes, buffer_index, seq, raw_fd) = {
+            let w = self
+                .windows
+                .get_mut(&guest_window)
+                .ok_or(BridgeError::Invalid("missing guest window"))?;
+            let ring = w
+                .shm_rings
+                .get_mut(&guest_slot)
+                .ok_or(BridgeError::Invalid("missing SHM ring"))?;
+            let (bi, sq, fd) = ring.write_next(&rgba)?;
+            (ring.fresco_slot_id, ring.fresco_node_id, ring.frame_bytes, bi, sq, fd)
+        };
+
+        let win_u16 = u16::try_from(fresco_id)
+            .map_err(|_| BridgeError::Overflow("fresco window_id u16"))?;
+        self.fresco.set_default_window(win_u16);
+        self.fresco.scene_frame_begin()?;
+        let res = (|| -> Result<(), BridgeError> {
+            self.fresco.slot_set_shm(
+                &SlotSetShmPayload {
+                    slot_id: fslot,
+                    buffer_index,
+                    seq,
+                    kind: SlotKind::Texture(TextureDesc {
+                        width,
+                        height,
+                        format: TextureFormat::Rgba8UnormSrgb,
+                    }),
+                    byte_len: frame_bytes,
+                    damage: damage.map(|d| [d.x, d.y, d.w, d.h]),
+                },
+                raw_fd,
+            )?;
+            self.fresco.scene_node_texture(
+                fnode,
+                TextureParams {
+                    x: 0.0,
+                    y: 0.0,
+                    w: width as f32,
+                    h: height as f32,
+                    slot_id: fslot,
+                },
+            )?;
+            Ok(())
+        })();
+        let end_res = if res.is_ok() {
+            self.fresco.scene_frame_end()
+        } else {
+            Ok(())
+        };
+        if res.is_err() || end_res.is_err() {
+            if let Some(ring) = self
+                .windows
+                .get_mut(&guest_window)
+                .and_then(|w| w.shm_rings.get_mut(&guest_slot))
+            {
+                ring.cancel_in_flight(buffer_index, seq);
+            }
+        }
+        res?;
+        end_res?;
+
+        if let Some(w) = self.windows.get_mut(&guest_window) {
+            w.pending_damage = Some(damage.unwrap_or(DamageRect {
+                x: 0,
+                y: 0,
+                w: width,
+                h: height,
+            }));
+        }
+        Ok(())
+    }
+
     /// Upload and bind an RGBA8 surface to `guest_slot` inside `guest_window`.
     ///
-    /// Automatically tiles any surface `> MAX_BAND_BYTES` (`<= 16 MiB`) into
-    /// horizontal bands using `upload_blob` + `slot_set_texture` + `scene_node_texture`,
-    /// or `slot_update_region` when updating an already-bound slot with a damage rect.
-    /// Enforces `MAX_TEXTURE_BYTES = 96 MiB` accounting per client.
+    /// Routes through zero-copy `OP_SLOT_SET_SHM` when `config.use_shm_slots` is
+    /// enabled; otherwise tiles `> MAX_BAND_BYTES` into Path A `upload_blob` bands.
     pub fn upload_rgba_surface(
         &mut self,
         guest_window: u32,
@@ -422,6 +582,16 @@ impl FrescoBridge {
         rgba: Vec<u8>,
         damage: Option<DamageRect>,
     ) -> Result<(), BridgeError> {
+        if self.use_shm_slots {
+            return self.upload_rgba_shm_surface(
+                guest_window,
+                guest_slot,
+                width,
+                height,
+                rgba,
+                damage,
+            );
+        }
         let expected_len = usize::try_from(width)
             .ok()
             .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
@@ -806,6 +976,10 @@ impl FrescoBridge {
                             self.fresco.slot_clear(b.fresco_slot_id)?;
                         }
                     }
+                    if let Some(ring) = w.shm_rings.remove(&slot_id) {
+                        self.fresco.scene_node_clear(ring.fresco_node_id)?;
+                        self.fresco.slot_clear(ring.fresco_slot_id)?;
+                    }
                     w.rgba_cache.remove(&slot_id);
                     self.budget.release(fresco_id, slot_id);
                 }
@@ -1141,6 +1315,24 @@ impl FrescoBridge {
                         dy: sdy,
                     })
                     .write_to(guest_writer)?;
+                }
+            }
+            Event::SlotReleased {
+                window_id,
+                slot_id,
+                buffer_index,
+                seq,
+            } => {
+                if let Some(&guest_win) = self.fresco_to_guest.get(&window_id) {
+                    if let Some(w) = self.windows.get_mut(&guest_win) {
+                        if let Some(ring) = w
+                            .shm_rings
+                            .values_mut()
+                            .find(|r| r.fresco_slot_id == slot_id)
+                        {
+                            ring.on_released(buffer_index, seq);
+                        }
+                    }
                 }
             }
             _ => {}

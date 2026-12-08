@@ -17,7 +17,7 @@
  */
 
 use crate::backend::Dev;
-use crate::bo::Bo;
+use crate::bo::{Bo, VramBos};
 use crate::queue::Queues;
 use crate::quota::Quotas;
 use crate::pending::Pending;
@@ -84,6 +84,8 @@ pub struct DevState {
     pub quotas: Quotas,
     /// The completions each queue owes (pending.rs; guarded by sc->lock).
     pub pending: Pending,
+    /// Live VRAM BO registry for Gap 5 proactive eviction.
+    pub vram_bos: VramBos,
 }
 
 // SAFETY: everything is behind the mutex; a Bo is Send.
@@ -150,7 +152,13 @@ pub fn reap(dev: Dev) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn amd_rs_dev_init() -> *mut c_void {
     let s: Box<DevState> = Box::new(
-        DevState { deferred: Mutex::new(None), queues: Queues::new(), quotas: Quotas::new(), pending: Pending::new() },
+        DevState {
+            deferred: Mutex::new(None),
+            queues: Queues::new(),
+            quotas: Quotas::new(),
+            pending: Pending::new(),
+            vram_bos: VramBos::new(),
+        },
         M_WAITOK,
     );
     // SAFETY: boxed, never moves again; the locks are destroyed by their drops.
@@ -158,6 +166,7 @@ pub extern "C" fn amd_rs_dev_init() -> *mut c_void {
         mtx_init(Pin::new_unchecked(&s.deferred), c"amd_defer", None, None);
         s.queues.init();
         s.quotas.init();
+        s.vram_bos.init();
     }
     Box::into_raw(s).cast()
 }

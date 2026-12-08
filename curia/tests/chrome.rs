@@ -59,6 +59,8 @@ fn build_app(which: Which, size: (f32, f32)) -> (App<CuriaView>, CuriaView, Arc<
         disp_scroll: m!(Default::default()),
         sound: m!(SoundPage::default()),
         sound_scroll: m!(Default::default()),
+        game_mode: m!(curia::game_mode::GameModePage::new()),
+        game_mode_scroll: m!(Default::default()),
         apps: m!(AppsPage::default()),
         apps_scroll: m!(Default::default()),
         bt: m!(BtPage::default()),
@@ -609,7 +611,7 @@ fn rail_icons_are_all_distinct_and_verified_in_phosphor() {
             w
         );
     }
-    assert_eq!(seen.len(), 11);
+    assert_eq!(seen.len(), Which::ALL.len());
 }
 
 #[test]

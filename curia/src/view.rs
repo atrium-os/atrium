@@ -23,6 +23,7 @@ use crate::bluetooth::{self as bt, BtPage};
 use vinculum_control::Prompt;
 use crate::devices::{self, DevPage, Group, Row};
 use crate::display::{self as disp, DispPage, Place};
+use crate::game_mode::{with_game_mode, AppGameModePolicy, GameModePage};
 use crate::sound::{self as snd, SoundPage};
 use crate::network::{headline, manual_fields, name, security_label, Check, NetPage, EAP_METHODS, MAC_POLICIES};
 use atrium_netconf::Target;
@@ -44,6 +45,7 @@ pub enum Which {
     Bluetooth,
     Display,
     Sound,
+    GameMode,
     Devices,
     Apps,
     AppUpdates,
@@ -55,11 +57,12 @@ pub enum Which {
 
 impl Which {
     /// Every settings category in sidebar order.
-    pub const ALL: [Which; 11] = [
+    pub const ALL: [Which; 12] = [
         Which::Network,
         Which::Bluetooth,
         Which::Display,
         Which::Sound,
+        Which::GameMode,
         Which::Devices,
         Which::Apps,
         Which::AppUpdates,
@@ -76,6 +79,7 @@ impl Which {
             Which::Bluetooth => "Bluetooth",
             Which::Display => "Display",
             Which::Sound => "Sound",
+            Which::GameMode => "Game Mode",
             Which::Devices => "Devices",
             Which::Apps => "Apps",
             Which::AppUpdates => "App updates",
@@ -93,6 +97,7 @@ impl Which {
             Which::Bluetooth => ph::BLUETOOTH,
             Which::Display => ph::MONITOR,
             Which::Sound => ph::SPEAKER_HIGH,
+            Which::GameMode => ph::GAME_CONTROLLER,
             Which::Devices => ph::DEVICES,
             Which::Apps => ph::SQUARES_FOUR,
             Which::AppUpdates => ph::CLOUD_ARROW_DOWN,
@@ -120,6 +125,7 @@ pub fn palette_entries() -> Vec<PaletteEntry<CuriaCmd>> {
         PaletteEntry::new("Bluetooth — Devices & Pairing", CuriaCmd::Page(Which::Bluetooth)).category("Settings"),
         PaletteEntry::new("Display — Appearance, Text Size & Monitors", CuriaCmd::Page(Which::Display)).category("Settings"),
         PaletteEntry::new("Sound — Volume, Outputs & App Levels", CuriaCmd::Page(Which::Sound)).category("Settings"),
+        PaletteEntry::new("Game Mode — Fullscreen Priority, Notifications & HUD", CuriaCmd::Page(Which::GameMode)).category("Settings"),
         PaletteEntry::new("Devices — Hardware & Secure Boot", CuriaCmd::Page(Which::Devices)).category("Settings"),
         PaletteEntry::new("Apps — Permissions, Links & Share Sheet", CuriaCmd::Page(Which::Apps)).category("Settings"),
         PaletteEntry::new("App updates — Live Patches, Revisions & Security Findings", CuriaCmd::Page(Which::AppUpdates)).category("Settings"),
@@ -157,6 +163,8 @@ pub struct CuriaView {
     pub disp_scroll: Mutable<ScrollState>,
     pub sound: Mutable<SoundPage>,
     pub sound_scroll: Mutable<ScrollState>,
+    pub game_mode: Mutable<GameModePage>,
+    pub game_mode_scroll: Mutable<ScrollState>,
     pub apps: Mutable<AppsPage>,
     pub apps_scroll: Mutable<ScrollState>,
     pub bt: Mutable<BtPage>,
@@ -263,6 +271,7 @@ impl CuriaView {
             Which::Bluetooth => with_bt(&self.bt, BtPage::refresh),
             Which::Display => with_disp(&self.disp, |d| d.wants.push(crate::display::Want::Refresh)),
             Which::Sound => {}
+            Which::GameMode => with_game_mode(&self.game_mode, GameModePage::refresh),
             Which::Devices => {
                 crate::secure_boot::with_sb(&self.secure_boot, |s| s.refresh());
                 crate::gpu_trial::with_gpu(&self.gpu_trial, |g| g.refresh());
@@ -345,6 +354,14 @@ impl CuriaView {
                     (format!("choragusd · Volume {pct}{muted}"), false)
                 } else {
                     ("Connecting to choragusd…".into(), false)
+                }
+            }
+            Which::GameMode => {
+                let gm = self.game_mode.get_cloned();
+                if let Some((err, msg)) = &gm.note {
+                    (msg.clone(), *err)
+                } else {
+                    (format!("moderamen · {}", gm.summary()), false)
                 }
             }
             Which::Devices => {
@@ -688,6 +705,7 @@ impl View for CuriaView {
             Which::Bluetooth => self.bluetooth(ctx, x0, pw, body_y, y_end),
             Which::Display => self.display(ctx, x0, pw, body_y, y_end),
             Which::Sound => self.sound(ctx, x0, pw, body_y, y_end),
+            Which::GameMode => self.game_mode(ctx, x0, pw, body_y, y_end),
             Which::Devices => self.devices(ctx, x0, pw, body_y, y_end),
             Which::AppUpdates => self.app_updates(ctx, x0, pw, body_y, y_end),
             Which::Apps => self.apps(ctx, x0, pw, body_y, y_end),
@@ -1842,6 +1860,216 @@ impl CuriaView {
             .backdrop(t.bg_canvas())
             .emit(ctx);
     }
+
+    /// Curia › Game Mode (`docs/spec/game-mode.md` §10): fullscreen activation,
+    /// notification breakthrough allowlist, background I/O & network shaping,
+    /// and performance HUD toggles. At most 1 `accent_fill` CTA.
+    fn game_mode(&self, ctx: &mut Ctx, x0: f32, pw: f32, y0: f32, y_end: f32) {
+        let gm = self.game_mode.get_cloned();
+        let t = ctx.theme;
+        let mut y = y0 + em(18.0);
+        text(ctx, x0, y + em(12.0), "Game Mode", type_size::MD, Weight::Semibold, t.text_primary());
+        y += em(28.0);
+        text(
+            ctx,
+            x0,
+            y + em(10.0),
+            "Prioritizes fullscreen games across CPU, GPU, audio, display, I/O, and notifications.",
+            type_size::SM,
+            Weight::Regular,
+            t.text_secondary(),
+        );
+        y += em(28.0);
+
+        let top = y;
+        let content = pergola::view::Draw(|ctx: &mut Ctx| {
+            let t = ctx.theme;
+            let g = ctx.push(Node::stack(pergola::geom::Axis::Vertical, Rect::new(0.0, 0.0, pw, 0.0), 0.0));
+            ctx.set_flex(g, FlexStyle { free: true, ..FlexStyle::default() });
+            let pad = em(16.0);
+            let mut y = em(2.0);
+
+            // Live Focus Lease status card.
+            let status_h = em(64.0);
+            card(ctx, 0.0, y, pw, status_h);
+            icon(
+                ctx,
+                pad,
+                y + (status_h - 20.0) / 2.0,
+                ph::GAME_CONTROLLER,
+                20.0,
+                if gm.live.active { t.accent_fg() } else { t.text_secondary() },
+            );
+            let status_title = if gm.live.active {
+                "Game Mode active"
+            } else {
+                "Game Mode standing by"
+            };
+            let status_sub = if gm.live.active {
+                match &gm.live.game_jail {
+                    Some(j) => format!("Focus Lease held by {j} · Super+G to toggle"),
+                    None => "Focus Lease active · Super+G to toggle".into(),
+                }
+            } else if gm.auto_activate {
+                "Automatically shields true-fullscreen consented games (or press Super+G)".into()
+            } else {
+                "Auto-activation is off · Use Super+G or per-app Always rules in Apps".into()
+            };
+            text(ctx, pad + em(36.0), y + em(23.0), status_title, type_size::MD, Weight::Medium, t.text_primary());
+            text(ctx, pad + em(36.0), y + em(43.0), &status_sub, type_size::SM, Weight::Regular, t.text_secondary());
+            if gm.dirty {
+                let save_label = if gm.busy { "Saving…" } else { "Save changes" };
+                let sw = width(save_label, type_size::SM, Weight::Medium) + em(24.0);
+                let pg = self.game_mode.clone();
+                button(
+                    ctx,
+                    pw - pad - sw,
+                    y + (status_h - em(30.0)) / 2.0,
+                    save_label,
+                    Look::Primary,
+                    !gm.busy,
+                    move || with_game_mode(&pg, GameModePage::save_now),
+                );
+            }
+            y += status_h + em(14.0);
+
+            // Activation & Performance HUD card.
+            let opt_h = em(114.0);
+            card(ctx, 0.0, y, pw, opt_h);
+            let mut cy = y + em(14.0);
+
+            let auto_label = if gm.auto_activate { "On" } else { "Off" };
+            text(ctx, pad, cy + em(12.0), "Auto-activate on fullscreen games", type_size::SM, Weight::Medium, t.text_primary());
+            text(ctx, pad, cy + em(30.0), "Detects true fullscreen consented games; excludes stacked windows.", type_size::XS, Weight::Regular, t.text_secondary());
+            let pg = self.game_mode.clone();
+            let auto_w = width(auto_label, type_size::SM, Weight::Medium) + em(40.0);
+            pill_check(ctx, pw - pad - auto_w, cy + em(4.0), auto_label, gm.auto_activate, true, move || {
+                with_game_mode(&pg, GameModePage::toggle_auto_activate);
+            });
+            cy += em(48.0);
+            rect(ctx, pad, cy, pw - 2.0 * pad, stroke::DEFAULT, t.border_default(), 0.0);
+            cy += em(10.0);
+
+            let hud_label = if gm.performance_hud { "On" } else { "Off" };
+            text(ctx, pad, cy + em(12.0), "Performance & stutter-attribution HUD", type_size::SM, Weight::Medium, t.text_primary());
+            text(ctx, pad, cy + em(30.0), "Shows frame pacing, GPU busy vs preemption, and reclaim attribution.", type_size::XS, Weight::Regular, t.text_secondary());
+            let pg = self.game_mode.clone();
+            let hud_w = width(hud_label, type_size::SM, Weight::Medium) + em(40.0);
+            pill_check(ctx, pw - pad - hud_w, cy + em(4.0), hud_label, gm.performance_hud, true, move || {
+                with_game_mode(&pg, GameModePage::toggle_performance_hud);
+            });
+            y += opt_h + em(14.0);
+
+            // Background I/O & network shaping card.
+            text(ctx, 0.0, y + em(10.0), "Background contention controls", type_size::SM, Weight::Semibold, t.text_secondary());
+            y += em(28.0);
+            card(ctx, 0.0, y, pw, opt_h);
+            let mut cy = y + em(14.0);
+
+            let io_label = if gm.background_io_shaping { "Throttled" } else { "Unthrottled" };
+            text(ctx, pad, cy + em(12.0), "Background storage I/O shaping", type_size::SM, Weight::Medium, t.text_primary());
+            text(ctx, pad, cy + em(30.0), "Applies transient RCTL read/write bandwidth caps to background jails.", type_size::XS, Weight::Regular, t.text_secondary());
+            let pg = self.game_mode.clone();
+            let io_w = width(io_label, type_size::SM, Weight::Medium) + em(40.0);
+            pill_check(ctx, pw - pad - io_w, cy + em(4.0), io_label, gm.background_io_shaping, true, move || {
+                with_game_mode(&pg, GameModePage::toggle_io_shaping);
+            });
+            cy += em(48.0);
+            rect(ctx, pad, cy, pw - 2.0 * pad, stroke::DEFAULT, t.border_default(), 0.0);
+            cy += em(10.0);
+
+            let net_label = if gm.background_net_shaping { "Shaped" } else { "Unshaped" };
+            text(ctx, pad, cy + em(12.0), "Background network download shaping", type_size::SM, Weight::Medium, t.text_primary());
+            text(ctx, pad, cy + em(30.0), "Applies dummynet fq_codel queue weighting and bulk caps.", type_size::XS, Weight::Regular, t.text_secondary());
+            let pg = self.game_mode.clone();
+            let net_w = width(net_label, type_size::SM, Weight::Medium) + em(40.0);
+            pill_check(ctx, pw - pad - net_w, cy + em(4.0), net_label, gm.background_net_shaping, true, move || {
+                with_game_mode(&pg, GameModePage::toggle_net_shaping);
+            });
+            y += opt_h + em(18.0);
+
+            // Notification breakthrough allowlist card.
+            text(ctx, 0.0, y + em(10.0), "Notification breakthrough allowlist", type_size::SM, Weight::Semibold, t.text_secondary());
+            y += em(24.0);
+            text(
+                ctx,
+                0.0,
+                y + em(8.0),
+                "Critical system alerts always show. Choose which apps can notify visually or by chime only.",
+                type_size::XS,
+                Weight::Regular,
+                t.text_secondary(),
+            );
+            y += em(24.0);
+
+            for rule in &gm.notification_rules {
+                let rh = em(50.0);
+                card(ctx, 0.0, y, pw, rh);
+                let ry = y + (rh - em(30.0)) / 2.0;
+                icon(ctx, pad, y + (rh - 16.0) / 2.0, ph::BELL, 16.0, if rule.allowed { t.accent_fg() } else { t.text_secondary() });
+                text(ctx, pad + em(28.0), y + em(17.0), &rule.label, type_size::SM, Weight::Medium, t.text_primary());
+                let sub = if rule.is_system_default {
+                    format!("{} · Default allowlist", rule.app_id)
+                } else {
+                    rule.app_id.clone()
+                };
+                text(ctx, pad + em(28.0), y + em(34.0), &sub, type_size::XS, Weight::Regular, t.text_secondary());
+
+                let mut rx = pw - pad;
+                let allow_lab = if rule.allowed { "Allowed" } else { "Deferred" };
+                let allow_w = width(allow_lab, type_size::SM, Weight::Medium) + em(40.0);
+                rx -= allow_w;
+                let (pg, id) = (self.game_mode.clone(), rule.app_id.clone());
+                pill_check(ctx, rx, ry, allow_lab, rule.allowed, true, move || {
+                    with_game_mode(&pg, |p| p.toggle_notification_allow(&id));
+                });
+
+                if rule.allowed {
+                    rx -= em(8.0);
+                    let chime_lab = if rule.chime_only { "Chime only" } else { "Visual + chime" };
+                    let chime_w = width(chime_lab, type_size::SM, Weight::Medium) + em(24.0);
+                    rx -= chime_w;
+                    let (pg, id) = (self.game_mode.clone(), rule.app_id.clone());
+                    button(ctx, rx, ry, chime_lab, if rule.chime_only { Look::Active } else { Look::Secondary }, true, move || {
+                        with_game_mode(&pg, |p| p.toggle_notification_chime_only(&id));
+                    });
+                }
+                y += rh + em(6.0);
+            }
+
+            // Link card to Apps for per-app overrides & companions.
+            y += em(12.0);
+            let link_h = em(58.0);
+            card(ctx, 0.0, y, pw, link_h);
+            let overridden = gm.apps.values().filter(|a| a.policy != AppGameModePolicy::Auto || a.keep_responsive || a.declared_game_hint).count();
+            text(ctx, pad, y + em(20.0), "Per-app rules & responsive companions", type_size::SM, Weight::Medium, t.text_primary());
+            text(
+                ctx,
+                pad,
+                y + em(39.0),
+                &format!("{overridden} app override(s) or companion toggle(s) configured in Apps"),
+                type_size::XS,
+                Weight::Regular,
+                t.text_secondary(),
+            );
+            let btn_lab = "Open Apps";
+            let bw = width(btn_lab, type_size::SM, Weight::Medium) + em(24.0);
+            let wh = self.which.clone();
+            button(ctx, pw - pad - bw, y + (link_h - em(30.0)) / 2.0, btn_lab, Look::Secondary, true, move || {
+                wh.set(Which::Apps);
+            });
+            y += link_h + em(12.0);
+
+            if let Some(Node::Stack { rect, .. }) = ctx.tree.get_mut(g) {
+                rect.size.h = y;
+            }
+            ctx.pop();
+        });
+        ScrollView::new(self.game_mode_scroll.clone(), Rect::new(x0, top, pw, (y_end - top - em(8.0)).max(em(60.0))), content)
+            .key(94)
+            .backdrop(t.bg_canvas())
+            .emit(ctx);
+    }
 }
 
 pub fn with_apps(page: &Mutable<AppsPage>, f: impl FnOnce(&mut AppsPage)) {
@@ -2048,6 +2276,77 @@ impl CuriaView {
                         });
                         y += em(40.0);
                     }
+                    // Per-app Game Mode controls (`game-mode.md` §10): policy + consent + companion opt-in.
+                    let gm = self.game_mode.get_cloned();
+                    let gm_entry = gm.app_entry(&e.id, &e.name);
+                    y += em(8.0);
+                    text(ctx, em(38.0), y + em(15.0), "Game Mode", type_size::SM, Weight::Medium, t.text_primary());
+                    let seg_labels: Vec<String> = AppGameModePolicy::ALL.iter().map(|m| m.label().to_string()).collect();
+                    let (gm_m, eid, ename) = (self.game_mode.clone(), e.id.clone(), e.name.clone());
+                    segmented_row(
+                        ctx,
+                        em(140.0),
+                        y,
+                        (pw - em(152.0)).max(em(180.0)),
+                        seg_labels,
+                        gm_entry.policy.index(),
+                        move |idx| {
+                            let pol = AppGameModePolicy::from_index(idx);
+                            with_game_mode(&gm_m, |p| p.set_app_policy(&eid, &ename, pol));
+                        },
+                    );
+                    y += em(36.0);
+                    if let Some(note) = apps::game_mode_hint_note(gm_entry.declared_game_hint, gm_entry.hint_consented) {
+                        text(ctx, em(38.0), y + em(11.0), note, type_size::XS, Weight::Regular, t.text_secondary());
+                        y += em(22.0);
+                    }
+                    if gm_entry.declared_game_hint && !gm_entry.hint_consented {
+                        if gm.confirm_hint.as_deref() == Some(e.id.as_str()) {
+                            text(
+                                ctx,
+                                em(38.0),
+                                y + em(14.0),
+                                &format!("Confirm allowing {}'s game category hint for auto Game Mode?", e.name),
+                                type_size::XS,
+                                Weight::Medium,
+                                t.text_primary(),
+                            );
+                            y += em(24.0);
+                            let mut bx = em(38.0);
+                            let (gm_m, eid, ename) = (self.game_mode.clone(), e.id.clone(), e.name.clone());
+                            bx += button(ctx, bx, y, "Confirm game hint", Look::Primary, true, move || {
+                                with_game_mode(&gm_m, |p| p.confirm_hint_consent(&eid, &ename));
+                            }) + em(8.0);
+                            let gm_m = self.game_mode.clone();
+                            button(ctx, bx, y, "Cancel", Look::Ghost, true, move || {
+                                with_game_mode(&gm_m, GameModePage::cancel_hint_consent);
+                            });
+                            y += em(36.0);
+                        } else {
+                            let (gm_m, eid) = (self.game_mode.clone(), e.id.clone());
+                            button(ctx, em(38.0), y, "Allow game hint", Look::Secondary, true, move || {
+                                with_game_mode(&gm_m, |p| p.request_hint_consent(&eid));
+                            });
+                            y += em(36.0);
+                        }
+                    } else if gm_entry.hint_consented {
+                        let (gm_m, eid) = (self.game_mode.clone(), e.id.clone());
+                        button(ctx, em(38.0), y, "Revoke game hint consent", Look::Ghost, true, move || {
+                            with_game_mode(&gm_m, |p| p.revoke_hint_consent(&eid));
+                        });
+                        y += em(36.0);
+                    }
+                    let (gm_m, eid, ename) = (self.game_mode.clone(), e.id.clone(), e.name.clone());
+                    pill_check(
+                        ctx,
+                        em(38.0),
+                        y,
+                        "Keep responsive during Game Mode",
+                        gm_entry.keep_responsive,
+                        true,
+                        move || with_game_mode(&gm_m, |p| p.toggle_keep_responsive(&eid, &ename)),
+                    );
+                    y += em(36.0);
                     line(ctx, &mut y, &e.id, t.text_tertiary());
                     y += em(8.0);
                 }
@@ -2635,6 +2934,8 @@ mod tests {
             disp_scroll: Mutable::new(Default::default()),
             sound: Mutable::new(SoundPage::default()),
             sound_scroll: Mutable::new(Default::default()),
+            game_mode: Mutable::new(GameModePage::new()),
+            game_mode_scroll: Mutable::new(Default::default()),
             apps: Mutable::new(AppsPage::default()),
             apps_scroll: Mutable::new(Default::default()),
             bt: Mutable::new(BtPage::default()),
@@ -2723,7 +3024,7 @@ mod tests {
         p.apply(Got::Status(Some(Status { link: Link::Wifi, online: Online::Unknown, metered: false, bars: Some(3), ssid: Some(b"home".to_vec()), portal: None })));
         let page = m!(p.clone());
         let cred = CredentialField::wifi_passphrase(Mutable::new(Default::default()));
-        let v = CuriaView { updates: m!(Default::default()), updates_scroll: m!(Default::default()), workspaces: m!(Default::default()), workspace_scroll: m!(Default::default()), which: m!(Which::Network), page: page.clone(), devs: m!(DevPage::default()), dev_scroll: m!(Default::default()), secure_boot: m!(Default::default()), sb_confirm: m!(Default::default()), gpu_trial: m!(Default::default()), security_keys: m!(Default::default()), sk_name: m!(Default::default()), disp: m!(DispPage::default()), disp_scroll: m!(Default::default()), sound: m!(SoundPage::default()), sound_scroll: m!(Default::default()), apps: m!(AppsPage::default()), apps_scroll: m!(Default::default()), bt: m!(BtPage::default()), bt_scroll: m!(Default::default()), bt_code: m!(Default::default()), persona_field: m!(Default::default()), persona_scroll: m!(Default::default()), net_fields: std::array::from_fn(|_| m!(Default::default())), net_scroll: m!(Default::default()), cred, size: m!((960.0, 720.0)), printers: m!(Default::default()), printers_scroll: m!(Default::default()), printer_fields: std::array::from_fn(|_| m!(Default::default())), vpn: m!(Default::default()), vpn_scroll: m!(Default::default()), vpn_fields: std::array::from_fn(|_| m!(Default::default())), vpn_cred: CredentialField::vpn_secret(Mutable::new(Default::default())), palette: CommandPaletteState::with_dirty(dirty.clone()) };
+        let v = CuriaView { updates: m!(Default::default()), updates_scroll: m!(Default::default()), workspaces: m!(Default::default()), workspace_scroll: m!(Default::default()), which: m!(Which::Network), page: page.clone(), devs: m!(DevPage::default()), dev_scroll: m!(Default::default()), secure_boot: m!(Default::default()), sb_confirm: m!(Default::default()), gpu_trial: m!(Default::default()), security_keys: m!(Default::default()), sk_name: m!(Default::default()), disp: m!(DispPage::default()), disp_scroll: m!(Default::default()), sound: m!(SoundPage::default()), sound_scroll: m!(Default::default()), game_mode: m!(GameModePage::new()), game_mode_scroll: m!(Default::default()), apps: m!(AppsPage::default()), apps_scroll: m!(Default::default()), bt: m!(BtPage::default()), bt_scroll: m!(Default::default()), bt_code: m!(Default::default()), persona_field: m!(Default::default()), persona_scroll: m!(Default::default()), net_fields: std::array::from_fn(|_| m!(Default::default())), net_scroll: m!(Default::default()), cred, size: m!((960.0, 720.0)), printers: m!(Default::default()), printers_scroll: m!(Default::default()), printer_fields: std::array::from_fn(|_| m!(Default::default())), vpn: m!(Default::default()), vpn_scroll: m!(Default::default()), vpn_fields: std::array::from_fn(|_| m!(Default::default())), vpn_cred: CredentialField::vpn_secret(Mutable::new(Default::default())), palette: CommandPaletteState::with_dirty(dirty.clone()) };
         let mut app = pergola::App::new_with_flag(v, dirty.clone());
         let mut s = Model::default();
         let labels = |s: &Model| s.0.values().filter_map(|v| v.0.clone()).filter(|t| t.ends_with(" details")).collect::<Vec<_>>();
@@ -2980,6 +3281,8 @@ mod tests {
             disp_scroll: m!(Default::default()),
             sound: m!(SoundPage::default()),
             sound_scroll: m!(Default::default()),
+            game_mode: m!(GameModePage::new()),
+            game_mode_scroll: m!(Default::default()),
             apps: m!(AppsPage::default()),
             apps_scroll: m!(Default::default()),
             bt: m!(BtPage::default()),
@@ -3154,5 +3457,97 @@ mod tests {
             k.apply_action_result(Ok("Enrolled \"Travel Key\".".into()));
         });
         assert!(texts(&v).iter().any(|s| s == "Enrolled \"Travel Key\"."));
+    }
+
+    #[test]
+    fn the_game_mode_page_and_apps_controls_render_with_at_most_one_cta() {
+        use crate::apps::Got as AppsGot;
+        use crate::game_mode::{with_game_mode, AppGameModePolicy, Got as GmGot};
+        use portcullis_ipc::{AccessBy, AccessEntry};
+        use std::collections::BTreeSet;
+
+        assert!(palette_entries().iter().any(|e| {
+            e.label == "Game Mode — Fullscreen Priority, Notifications & HUD"
+                && e.cmd == CuriaCmd::Page(Which::GameMode)
+        }));
+
+        let v = make_view(Which::GameMode);
+        with_game_mode(&v.game_mode, |gm| {
+            let mut hints = BTreeSet::new();
+            hints.insert("org.example.game".into());
+            gm.apply(GmGot::Hints(hints));
+            gm.sync_apps(&[
+                ("org.example.game".into(), "Space Game".into()),
+                ("org.example.chat".into(), "Team Chat".into()),
+            ]);
+            gm.toggle_performance_hud();
+        });
+
+        let all = texts(&v);
+        for want in [
+            "Game Mode",
+            "Auto-activate on fullscreen games",
+            "Performance & stutter-attribution HUD",
+            "Background storage I/O shaping",
+            "Background network download shaping",
+            "Notification breakthrough allowlist",
+            "Calls",
+            "Alarms",
+            "Save changes",
+        ] {
+            assert!(all.iter().any(|s| s == want), "{want} missing from {all:?}");
+        }
+
+        for theme in [Semantic::LIGHT, Semantic::DARK] {
+            let (tree, _) = pergola::view::render(&v, theme);
+            let af = theme.accent_fill();
+            let ctas = tree
+                .iter()
+                .filter(|(_, n)| matches!(n, Node::Rect { rect, fill, .. } if *fill == af && rect.w() >= 20.0 && rect.h() >= 16.0))
+                .count();
+            assert!(ctas <= 1, "Game Mode page must use <= 1 accent_fill CTA (got {ctas})");
+            assert!(tree.len() < 600, "Game Mode scene ops {} >= 600", tree.len());
+        }
+
+        // Switch to Apps: verify Auto | Always | Never, category="game" consent, and Tier U1 companion.
+        v.which.set(Which::Apps);
+        with_apps(&v.apps, |a| {
+            a.apply(AppsGot::List(Ok(vec![AccessEntry {
+                id: "org.example.game".into(),
+                name: "Space Game".into(),
+                by: Some(AccessBy::You),
+                asks: vec![],
+                missing: vec![],
+                yours: Some("2026-12-08T00:00:00Z".into()),
+                restricted: vec![],
+                settings: false,
+                background: None,
+                listen: None,
+            }])));
+            a.toggle_open("org.example.game");
+        });
+        with_game_mode(&v.game_mode, |gm| {
+            gm.set_app_policy("org.example.game", "Space Game", AppGameModePolicy::Always);
+        });
+        let apps_texts = texts(&v);
+        for want in [
+            "Game Mode",
+            "Auto",
+            "Always",
+            "Never",
+            "Confirm game hint",
+            "Keep responsive during Game Mode",
+        ] {
+            assert!(apps_texts.iter().any(|s| s == want), "{want} missing from {apps_texts:?}");
+        }
+        for theme in [Semantic::LIGHT, Semantic::DARK] {
+            let (tree, _) = pergola::view::render(&v, theme);
+            let af = theme.accent_fill();
+            let ctas = tree
+                .iter()
+                .filter(|(_, n)| matches!(n, Node::Rect { rect, fill, .. } if *fill == af && rect.w() >= 20.0 && rect.h() >= 16.0))
+                .count();
+            assert!(ctas <= 1, "Apps page must use <= 1 accent_fill CTA (got {ctas})");
+        }
     }
 }

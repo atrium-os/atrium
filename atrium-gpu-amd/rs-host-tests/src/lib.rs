@@ -17,6 +17,8 @@ pub mod ip_fw;
 pub mod power;
 #[path = "../../rs/smu_metrics.rs"]
 pub mod smu_metrics;
+#[path = "../../rs/sched_policy.rs"]
+pub mod sched_policy;
 
 #[cfg(test)]
 extern crate std;

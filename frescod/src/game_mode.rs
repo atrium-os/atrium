@@ -133,6 +133,15 @@ pub enum FrescodRequest {
     KeepScreenOn { lease_id: u64, ttl_ms: u64 },
     ReleaseKeepScreenOn { lease_id: u64 },
     QueryActivity,
+    SetGpuPriority {
+        lease_id: u64,
+        u0_uid: u32,
+        u1_uids: Vec<u32>,
+        worker_uids: Vec<u32>,
+        ttl_ms: u64,
+    },
+    ClearGpuPriority { lease_id: u64 },
+    EvictBackgroundVram { max_priority: u32, target_bytes: u64 },
 }
 
 /// Read-only per-window/UID activity entry reported by `QueryActivity`.
@@ -152,6 +161,8 @@ pub enum FrescodReply {
     LeaseOk { lease_id: u64, expires_in_ms: u64 },
     Released { lease_id: u64 },
     Activity { entries: Vec<WindowActivity> },
+    GpuPriorityOk { lease_id: u64, expires_in_ms: u64, updated_queues: u32 },
+    VramEvicted { freed_bytes: u64, evicted_bos: u32, suspended_queues: u32 },
     Denied { reason: String },
 }
 
@@ -266,6 +277,49 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+const MAX_UID_LIST: usize = 64;
+
+fn format_u32_array(vals: &[u32]) -> String {
+    let mut s = String::from("[");
+    for (idx, v) in vals.iter().enumerate() {
+        if idx > 0 {
+            s.push(',');
+        }
+        s.push_str(&v.to_string());
+    }
+    s.push(']');
+    s
+}
+
+fn parse_u32_array(bytes: &[u8], i: &mut usize) -> Result<Vec<u32>, &'static str> {
+    if bytes.get(*i) != Some(&b'[') {
+        return Err("expected u32 array");
+    }
+    *i += 1;
+    let mut out = Vec::new();
+    let mut first = true;
+    loop {
+        skip_ws(bytes, i);
+        if bytes.get(*i) == Some(&b']') {
+            *i += 1;
+            return Ok(out);
+        }
+        if !first {
+            if bytes.get(*i) != Some(&b',') {
+                return Err("expected comma in u32 array");
+            }
+            *i += 1;
+            skip_ws(bytes, i);
+        }
+        first = false;
+        if out.len() >= MAX_UID_LIST {
+            return Err("uid array exceeds MAX_UID_LIST");
+        }
+        let v = parse_json_u64(bytes, i)?;
+        out.push(u32::try_from(v).map_err(|_| "uid overflow")?);
+    }
+}
+
 impl FrescodRequest {
     pub fn to_json_bytes(&self) -> Vec<u8> {
         match self {
@@ -277,6 +331,28 @@ impl FrescodRequest {
                 format!(r#"{{"op":"release_keep_screen_on","lease_id":{lease_id}}}"#).into_bytes()
             }
             Self::QueryActivity => br#"{"op":"query_activity"}"#.to_vec(),
+            Self::SetGpuPriority {
+                lease_id,
+                u0_uid,
+                u1_uids,
+                worker_uids,
+                ttl_ms,
+            } => format!(
+                r#"{{"op":"set_gpu_priority","lease_id":{lease_id},"u0_uid":{u0_uid},"u1_uids":{},"worker_uids":{},"ttl_ms":{ttl_ms}}}"#,
+                format_u32_array(u1_uids),
+                format_u32_array(worker_uids),
+            )
+            .into_bytes(),
+            Self::ClearGpuPriority { lease_id } => {
+                format!(r#"{{"op":"clear_gpu_priority","lease_id":{lease_id}}}"#).into_bytes()
+            }
+            Self::EvictBackgroundVram {
+                max_priority,
+                target_bytes,
+            } => format!(
+                r#"{{"op":"evict_background_vram","max_priority":{max_priority},"target_bytes":{target_bytes}}}"#
+            )
+            .into_bytes(),
         }
     }
 
@@ -290,6 +366,11 @@ impl FrescodRequest {
         let mut op: Option<String> = None;
         let mut lease_id: Option<u64> = None;
         let mut ttl_ms: Option<u64> = None;
+        let mut u0_uid: Option<u32> = None;
+        let mut u1_uids: Option<Vec<u32>> = None;
+        let mut worker_uids: Option<Vec<u32>> = None;
+        let mut max_priority: Option<u32> = None;
+        let mut target_bytes: Option<u64> = None;
         let mut first = true;
         loop {
             skip_ws(bytes, &mut i);
@@ -331,6 +412,38 @@ impl FrescodRequest {
                     }
                     ttl_ms = Some(parse_json_u64(bytes, &mut i)?);
                 }
+                "u0_uid" => {
+                    if u0_uid.is_some() {
+                        return Err("duplicate u0_uid");
+                    }
+                    let v = parse_json_u64(bytes, &mut i)?;
+                    u0_uid = Some(u32::try_from(v).map_err(|_| "u0_uid overflow")?);
+                }
+                "u1_uids" => {
+                    if u1_uids.is_some() {
+                        return Err("duplicate u1_uids");
+                    }
+                    u1_uids = Some(parse_u32_array(bytes, &mut i)?);
+                }
+                "worker_uids" => {
+                    if worker_uids.is_some() {
+                        return Err("duplicate worker_uids");
+                    }
+                    worker_uids = Some(parse_u32_array(bytes, &mut i)?);
+                }
+                "max_priority" => {
+                    if max_priority.is_some() {
+                        return Err("duplicate max_priority");
+                    }
+                    let v = parse_json_u64(bytes, &mut i)?;
+                    max_priority = Some(u32::try_from(v).map_err(|_| "max_priority overflow")?);
+                }
+                "target_bytes" => {
+                    if target_bytes.is_some() {
+                        return Err("duplicate target_bytes");
+                    }
+                    target_bytes = Some(parse_json_u64(bytes, &mut i)?);
+                }
                 _ => return Err("unknown field"),
             }
         }
@@ -339,23 +452,57 @@ impl FrescodRequest {
             return Err("trailing bytes after json object");
         }
         match op.as_deref() {
-            Some("keep_screen_on") => Ok(Self::KeepScreenOn {
-                lease_id: lease_id.ok_or("missing lease_id")?,
-                ttl_ms: ttl_ms.ok_or("missing ttl_ms")?,
-            }),
+            Some("keep_screen_on") => {
+                if u0_uid.is_some() || u1_uids.is_some() || worker_uids.is_some() || max_priority.is_some() || target_bytes.is_some() {
+                    return Err("unexpected field");
+                }
+                Ok(Self::KeepScreenOn {
+                    lease_id: lease_id.ok_or("missing lease_id")?,
+                    ttl_ms: ttl_ms.ok_or("missing ttl_ms")?,
+                })
+            }
             Some("release_keep_screen_on") => {
-                if ttl_ms.is_some() {
-                    return Err("unexpected ttl_ms");
+                if ttl_ms.is_some() || u0_uid.is_some() || u1_uids.is_some() || worker_uids.is_some() || max_priority.is_some() || target_bytes.is_some() {
+                    return Err("unexpected field");
                 }
                 Ok(Self::ReleaseKeepScreenOn {
                     lease_id: lease_id.ok_or("missing lease_id")?,
                 })
             }
             Some("query_activity") => {
-                if lease_id.is_some() || ttl_ms.is_some() {
+                if lease_id.is_some() || ttl_ms.is_some() || u0_uid.is_some() || u1_uids.is_some() || worker_uids.is_some() || max_priority.is_some() || target_bytes.is_some() {
                     return Err("unexpected field for query_activity");
                 }
                 Ok(Self::QueryActivity)
+            }
+            Some("set_gpu_priority") => {
+                if max_priority.is_some() || target_bytes.is_some() {
+                    return Err("unexpected field");
+                }
+                Ok(Self::SetGpuPriority {
+                    lease_id: lease_id.ok_or("missing lease_id")?,
+                    u0_uid: u0_uid.ok_or("missing u0_uid")?,
+                    u1_uids: u1_uids.unwrap_or_default(),
+                    worker_uids: worker_uids.unwrap_or_default(),
+                    ttl_ms: ttl_ms.unwrap_or(0),
+                })
+            }
+            Some("clear_gpu_priority") => {
+                if ttl_ms.is_some() || u0_uid.is_some() || u1_uids.is_some() || worker_uids.is_some() || max_priority.is_some() || target_bytes.is_some() {
+                    return Err("unexpected field");
+                }
+                Ok(Self::ClearGpuPriority {
+                    lease_id: lease_id.ok_or("missing lease_id")?,
+                })
+            }
+            Some("evict_background_vram") => {
+                if lease_id.is_some() || ttl_ms.is_some() || u0_uid.is_some() || u1_uids.is_some() || worker_uids.is_some() {
+                    return Err("unexpected field");
+                }
+                Ok(Self::EvictBackgroundVram {
+                    max_priority: max_priority.ok_or("missing max_priority")?,
+                    target_bytes: target_bytes.ok_or("missing target_bytes")?,
+                })
             }
             _ => Err("unknown or missing op"),
         }
@@ -386,6 +533,22 @@ impl FrescodReply {
                 out.push_str("]}");
                 out.into_bytes()
             }
+            Self::GpuPriorityOk {
+                lease_id,
+                expires_in_ms,
+                updated_queues,
+            } => format!(
+                r#"{{"kind":"gpu_priority_ok","lease_id":{lease_id},"expires_in_ms":{expires_in_ms},"updated_queues":{updated_queues}}}"#
+            )
+            .into_bytes(),
+            Self::VramEvicted {
+                freed_bytes,
+                evicted_bos,
+                suspended_queues,
+            } => format!(
+                r#"{{"kind":"vram_evicted","freed_bytes":{freed_bytes},"evicted_bos":{evicted_bos},"suspended_queues":{suspended_queues}}}"#
+            )
+            .into_bytes(),
             Self::Denied { reason } => {
                 let escaped = json_escape(reason);
                 format!(r#"{{"kind":"denied","reason":{escaped}}}"#).into_bytes()
@@ -403,6 +566,10 @@ impl FrescodReply {
         let mut kind: Option<String> = None;
         let mut lease_id: Option<u64> = None;
         let mut expires_in_ms: Option<u64> = None;
+        let mut updated_queues: Option<u32> = None;
+        let mut freed_bytes: Option<u64> = None;
+        let mut evicted_bos: Option<u32> = None;
+        let mut suspended_queues: Option<u32> = None;
         let mut reason: Option<String> = None;
         let mut entries: Option<Vec<WindowActivity>> = None;
         let mut first = true;
@@ -431,6 +598,20 @@ impl FrescodReply {
                 "kind" => kind = Some(parse_json_string(bytes, &mut i)?),
                 "lease_id" => lease_id = Some(parse_json_u64(bytes, &mut i)?),
                 "expires_in_ms" => expires_in_ms = Some(parse_json_u64(bytes, &mut i)?),
+                "updated_queues" => {
+                    let v = parse_json_u64(bytes, &mut i)?;
+                    updated_queues = Some(u32::try_from(v).map_err(|_| "updated_queues overflow")?);
+                }
+                "freed_bytes" => freed_bytes = Some(parse_json_u64(bytes, &mut i)?),
+                "evicted_bos" => {
+                    let v = parse_json_u64(bytes, &mut i)?;
+                    evicted_bos = Some(u32::try_from(v).map_err(|_| "evicted_bos overflow")?);
+                }
+                "suspended_queues" => {
+                    let v = parse_json_u64(bytes, &mut i)?;
+                    suspended_queues =
+                        Some(u32::try_from(v).map_err(|_| "suspended_queues overflow")?);
+                }
                 "reason" => reason = Some(parse_json_string(bytes, &mut i)?),
                 "entries" => entries = Some(parse_entries_array(bytes, &mut i)?),
                 _ => return Err("unknown reply field"),
@@ -450,6 +631,16 @@ impl FrescodReply {
             }),
             Some("activity") => Ok(Self::Activity {
                 entries: entries.ok_or("missing entries")?,
+            }),
+            Some("gpu_priority_ok") => Ok(Self::GpuPriorityOk {
+                lease_id: lease_id.ok_or("missing lease_id")?,
+                expires_in_ms: expires_in_ms.ok_or("missing expires_in_ms")?,
+                updated_queues: updated_queues.ok_or("missing updated_queues")?,
+            }),
+            Some("vram_evicted") => Ok(Self::VramEvicted {
+                freed_bytes: freed_bytes.ok_or("missing freed_bytes")?,
+                evicted_bos: evicted_bos.ok_or("missing evicted_bos")?,
+                suspended_queues: suspended_queues.ok_or("missing suspended_queues")?,
             }),
             Some("denied") => Ok(Self::Denied {
                 reason: reason.ok_or("missing reason")?,
@@ -563,6 +754,12 @@ pub fn read_frame_bytes<R: Read>(reader: &mut R, max_bytes: u32) -> io::Result<O
             }
             Ok(n) => read += n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if read > 0 && matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "partial frame header timed out",
+                ));
+            }
             Err(e) => return Err(e),
         }
     }
@@ -577,7 +774,13 @@ pub fn read_frame_bytes<R: Read>(reader: &mut R, max_bytes: u32) -> io::Result<O
     let len_usize = usize::try_from(len)
         .map_err(|_| io::Error::new(ErrorKind::InvalidData, "frame length exceeds usize"))?;
     let mut body = vec![0u8; len_usize];
-    reader.read_exact(&mut body)?;
+    reader.read_exact(&mut body).map_err(|e| {
+        if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+            io::Error::new(ErrorKind::UnexpectedEof, "partial frame body timed out")
+        } else {
+            e
+        }
+    })?;
     Ok(Some(body))
 }
 
@@ -872,6 +1075,574 @@ impl RenderActivityTracker {
     }
 }
 
+// ── Phase 3 GPU arbitration (`uid -> QueueHandles`, `/dev/atrium-gpu0sched`) & direct scanout ──
+
+/// Scoped GPU scheduler/power control device unhidden in `atrium_display=23`.
+pub const DEFAULT_GPU_SCHED_DEV: &str = "/dev/atrium-gpu0sched";
+
+pub const GPU_PRIO_LOW: u32 = 0;
+pub const GPU_PRIO_NORMAL: u32 = 1;
+pub const GPU_PRIO_HIGH: u32 = 2;
+pub const GPU_PRIO_CRITICAL: u32 = 3;
+
+pub const GPU_WEIGHT_U0: u64 = 4096;
+pub const GPU_WEIGHT_U1: u64 = 1024;
+pub const GPU_WEIGHT_U2: u64 = 64;
+pub const GPU_WEIGHT_COMPOSITOR: u64 = 8192;
+
+pub const GPU_SCHED_OP_SET_WEIGHT: u32 = 1;
+pub const GPU_SCHED_OP_SET_PRIORITY: u32 = 2;
+pub const GPU_SCHED_OP_DEADLINE_WINDOW: u32 = 3;
+pub const GPU_SCHED_OP_WATCHDOG: u32 = 4;
+
+const ATRIUM_GPU_IOC_SCHED_V2: u64 =
+    0x8000_0000u64 | (24u64 << 16) | ((b'A' as u64) << 8) | 91;
+const ATRIUM_GPU_IOC_RESP_LEASE: u64 =
+    0x8000_0000u64 | (16u64 << 16) | ((b'A' as u64) << 8) | 94;
+const ATRIUM_GPU_IOC_VRAM_EVICT: u64 =
+    0xC000_0000u64 | (32u64 << 16) | ((b'A' as u64) << 8) | 95;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct AtriumGpuSchedCtl {
+    struct_size: u32,
+    op: u32,
+    target_fd: i32,
+    _pad: u32,
+    value: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct AtriumGpuRespLease {
+    struct_size: u32,
+    flags: u32,
+    ttl_ms: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct AtriumGpuVramEvict {
+    struct_size: u32,
+    max_priority: u32,
+    target_bytes: u64,
+    out_freed_bytes: u64,
+    out_evicted_bos: u32,
+    out_suspended_queues: u32,
+}
+
+extern "C" {
+    fn open(path: *const i8, oflag: i32, ...) -> i32;
+    fn close(fd: i32) -> i32;
+    fn ioctl(fd: i32, request: u64, ...) -> i32;
+}
+
+/// Live GPU queue/VM handles registered per UID (`frescod/src/gpu_app.rs` & `render_backend.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueueHandles {
+    pub vm_fd: i32,
+    pub queue_fd: Option<i32>,
+    pub engine: u32,
+    /// Gap 7: ONLY `frescod`'s own final composite queue may hold `true` (`GPU_PRIO_CRITICAL`).
+    pub is_compositor: bool,
+}
+
+/// Abstract `/dev/atrium-gpu0sched` driver backend (real cdev or host test mock).
+pub trait GpuSchedBackend: Send + Sync {
+    fn set_priority(&mut self, queue_fd: i32, prio: u32) -> io::Result<()>;
+    fn set_weight(&mut self, target_fd: i32, weight: u64) -> io::Result<()>;
+    fn acquire_resp_lease(&mut self, ttl_ms: u32) -> io::Result<()>;
+    fn release_resp_lease(&mut self) -> io::Result<()>;
+    fn evict_vram(&mut self, max_priority: u32, target_bytes: u64) -> io::Result<(u64, u32, u32)>;
+}
+
+/// Real `/dev/atrium-gpu0sched` `cdevpriv` client (`atrium_display=23`).
+pub struct DevGpuSched {
+    path: PathBuf,
+    fd: Option<i32>,
+}
+
+#[cfg(target_os = "freebsd")]
+const O_RDWR_CLOEXEC: i32 = 0x0002 | 0x0010_0000;
+#[cfg(target_os = "macos")]
+const O_RDWR_CLOEXEC: i32 = 0x0002 | 0x0100_0000;
+#[cfg(not(any(target_os = "freebsd", target_os = "macos")))]
+const O_RDWR_CLOEXEC: i32 = 0x0002 | 0x0008_0000;
+
+impl DevGpuSched {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            fd: None,
+        }
+    }
+
+    fn ensure_open(&mut self) -> io::Result<i32> {
+        if let Some(fd) = self.fd {
+            return Ok(fd);
+        }
+        let Ok(cstr) = std::ffi::CString::new(self.path.to_string_lossy().as_bytes()) else {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "nul in gpu sched path"));
+        };
+        // SAFETY: `cstr` is a valid NUL-terminated path; opens read-write with `O_CLOEXEC`.
+        let fd = unsafe { open(cstr.as_ptr(), O_RDWR_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.fd = Some(fd);
+        Ok(fd)
+    }
+
+    fn close_fd(&mut self) {
+        if let Some(fd) = self.fd.take() {
+            // SAFETY: `fd` was opened by `ensure_open` and has not been closed yet.
+            unsafe {
+                close(fd);
+            }
+        }
+    }
+}
+
+impl Drop for DevGpuSched {
+    fn drop(&mut self) {
+        self.close_fd();
+    }
+}
+
+impl GpuSchedBackend for DevGpuSched {
+    fn set_priority(&mut self, queue_fd: i32, prio: u32) -> io::Result<()> {
+        let fd = self.ensure_open()?;
+        let mut ctl = AtriumGpuSchedCtl {
+            struct_size: std::mem::size_of::<AtriumGpuSchedCtl>() as u32,
+            op: GPU_SCHED_OP_SET_PRIORITY,
+            target_fd: queue_fd,
+            _pad: 0,
+            value: u64::from(prio),
+        };
+        // SAFETY: `fd` is an open `/dev/atrium-gpu0sched` descriptor and `ctl` matches `ATRIUM_GPU_IOC_SCHED_V2`.
+        let rc = unsafe { ioctl(fd, ATRIUM_GPU_IOC_SCHED_V2, &mut ctl) };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn set_weight(&mut self, target_fd: i32, weight: u64) -> io::Result<()> {
+        let fd = self.ensure_open()?;
+        let mut ctl = AtriumGpuSchedCtl {
+            struct_size: std::mem::size_of::<AtriumGpuSchedCtl>() as u32,
+            op: GPU_SCHED_OP_SET_WEIGHT,
+            target_fd,
+            _pad: 0,
+            value: weight,
+        };
+        // SAFETY: `fd` is open and `ctl` matches `ATRIUM_GPU_IOC_SCHED_V2`.
+        let rc = unsafe { ioctl(fd, ATRIUM_GPU_IOC_SCHED_V2, &mut ctl) };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn acquire_resp_lease(&mut self, ttl_ms: u32) -> io::Result<()> {
+        let fd = self.ensure_open()?;
+        let mut req = AtriumGpuRespLease {
+            struct_size: std::mem::size_of::<AtriumGpuRespLease>() as u32,
+            flags: 0,
+            ttl_ms,
+            _pad: 0,
+        };
+        // SAFETY: `fd` is open and `req` matches `ATRIUM_GPU_IOC_RESP_LEASE`.
+        let rc = unsafe { ioctl(fd, ATRIUM_GPU_IOC_RESP_LEASE, &mut req) };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn release_resp_lease(&mut self) -> io::Result<()> {
+        let Some(fd) = self.fd else {
+            return Ok(());
+        };
+        let mut req = AtriumGpuRespLease {
+            struct_size: std::mem::size_of::<AtriumGpuRespLease>() as u32,
+            flags: 1,
+            ttl_ms: 0,
+            _pad: 0,
+        };
+        // SAFETY: `fd` is open and `req` matches `ATRIUM_GPU_IOC_RESP_LEASE`.
+        let rc = unsafe { ioctl(fd, ATRIUM_GPU_IOC_RESP_LEASE, &mut req) };
+        self.close_fd();
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn evict_vram(&mut self, max_priority: u32, target_bytes: u64) -> io::Result<(u64, u32, u32)> {
+        let fd = self.ensure_open()?;
+        let mut req = AtriumGpuVramEvict {
+            struct_size: std::mem::size_of::<AtriumGpuVramEvict>() as u32,
+            max_priority,
+            target_bytes,
+            out_freed_bytes: 0,
+            out_evicted_bos: 0,
+            out_suspended_queues: 0,
+        };
+        // SAFETY: `fd` is open and `req` matches `ATRIUM_GPU_IOC_VRAM_EVICT`.
+        let rc = unsafe { ioctl(fd, ATRIUM_GPU_IOC_VRAM_EVICT, &mut req) };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok((
+                req.out_freed_bytes,
+                req.out_evicted_bos,
+                req.out_suspended_queues,
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct GpuLease {
+    u0_uid: u32,
+    u1_uids: Vec<u32>,
+    worker_uids: Vec<u32>,
+    expires_at: Instant,
+}
+
+/// Live `uid -> QueueHandles` registry + `SetGpuPriority` lease controller.
+///
+/// Enforces Gap 7: non-compositor app queues never exceed `GPU_PRIO_HIGH (2)`;
+/// `GPU_PRIO_CRITICAL (3)` stays strictly reserved for `frescod`'s own composite pass.
+pub struct GpuPriorityState {
+    next_ctx_id: u64,
+    /// `ctx_id -> (uid, handles)`
+    queues: HashMap<u64, (u32, QueueHandles)>,
+    /// Active `(conn_id, lease_id) -> GpuLease`
+    leases: HashMap<(u64, u64), GpuLease>,
+    backend: Box<dyn GpuSchedBackend>,
+    lease_held: bool,
+}
+
+impl GpuPriorityState {
+    pub fn new(backend: Box<dyn GpuSchedBackend>) -> Self {
+        Self {
+            next_ctx_id: 1,
+            queues: HashMap::new(),
+            leases: HashMap::new(),
+            backend,
+            lease_held: false,
+        }
+    }
+
+    /// Register a non-compositor app GPU context/queue (`is_compositor` forced false per Gap 7).
+    pub fn register_app_context(&mut self, uid: u32, mut handles: QueueHandles) -> u64 {
+        handles.is_compositor = false;
+        let id = self.next_ctx_id;
+        self.next_ctx_id = self.next_ctx_id.wrapping_add(1).max(1);
+        if self.queues.len() < MAX_TRACKED_UIDS * 8 {
+            self.queues.insert(id, (uid, handles));
+        }
+        id
+    }
+
+    /// Register `frescod`'s final composite queue (`GPU_PRIO_CRITICAL` exclusive).
+    pub fn register_compositor_queue(&mut self, mut handles: QueueHandles) -> u64 {
+        handles.is_compositor = true;
+        let id = self.next_ctx_id;
+        self.next_ctx_id = self.next_ctx_id.wrapping_add(1).max(1);
+        self.queues.insert(id, (0, handles));
+        let _ = self.apply_handle_policy(&handles, GPU_PRIO_CRITICAL, GPU_WEIGHT_COMPOSITOR);
+        id
+    }
+
+    pub fn unregister_context(&mut self, ctx_id: u64) {
+        self.queues.remove(&ctx_id);
+    }
+
+    pub fn registered_for_uid(&self, uid: u32) -> Vec<QueueHandles> {
+        self.queues
+            .values()
+            .filter(|(u, h)| *u == uid && !h.is_compositor)
+            .map(|(_, h)| *h)
+            .collect()
+    }
+
+    fn apply_handle_policy(&mut self, h: &QueueHandles, req_prio: u32, weight: u64) -> bool {
+        // Gap 7: never elevate any app/scene VM queue to CRITICAL.
+        let prio = if h.is_compositor {
+            GPU_PRIO_CRITICAL
+        } else {
+            req_prio.min(GPU_PRIO_HIGH)
+        };
+        let mut applied = false;
+        if let Some(qfd) = h.queue_fd {
+            if self.backend.set_priority(qfd, prio).is_ok() {
+                applied = true;
+            }
+            if self.backend.set_weight(qfd, weight).is_ok() {
+                applied = true;
+            }
+        }
+        if h.vm_fd >= 0 && self.backend.set_weight(h.vm_fd, weight).is_ok() {
+            applied = true;
+        }
+        applied
+    }
+
+    fn reconcile_priorities(&mut self, now: Instant) -> u32 {
+        self.leases.retain(|_, l| l.expires_at > now);
+        let entries: Vec<(u64, u32, QueueHandles)> =
+            self.queues.iter().map(|(&id, &(u, h))| (id, u, h)).collect();
+        let active: Vec<GpuLease> = self.leases.values().cloned().collect();
+        let mut updated = 0u32;
+
+        if active.is_empty() {
+            if self.lease_held {
+                let _ = self.backend.release_resp_lease();
+                self.lease_held = false;
+            }
+            for (_, _, h) in entries {
+                if h.is_compositor {
+                    if self.apply_handle_policy(&h, GPU_PRIO_CRITICAL, GPU_WEIGHT_COMPOSITOR) {
+                        updated += 1;
+                    }
+                } else if self.apply_handle_policy(&h, GPU_PRIO_NORMAL, GPU_WEIGHT_U1) {
+                    updated += 1;
+                }
+            }
+            return updated;
+        }
+
+        for (_, uid, h) in entries {
+            if h.is_compositor {
+                if self.apply_handle_policy(&h, GPU_PRIO_CRITICAL, GPU_WEIGHT_COMPOSITOR) {
+                    updated += 1;
+                }
+                continue;
+            }
+            let is_u0 = active
+                .iter()
+                .any(|l| l.u0_uid == uid || l.worker_uids.contains(&uid));
+            let is_u1 = !is_u0 && active.iter().any(|l| l.u1_uids.contains(&uid));
+            let (prio, weight) = if is_u0 {
+                (GPU_PRIO_HIGH, GPU_WEIGHT_U0)
+            } else if is_u1 {
+                (GPU_PRIO_NORMAL, GPU_WEIGHT_U1)
+            } else {
+                (GPU_PRIO_LOW, GPU_WEIGHT_U2)
+            };
+            if self.apply_handle_policy(&h, prio, weight) {
+                updated += 1;
+            }
+        }
+        updated
+    }
+
+    pub fn set_priority_lease(
+        &mut self,
+        conn_id: u64,
+        lease_id: u64,
+        u0_uid: u32,
+        u1_uids: Vec<u32>,
+        worker_uids: Vec<u32>,
+        ttl_ms: u64,
+        now: Instant,
+    ) -> FrescodReply {
+        if lease_id == 0 {
+            return FrescodReply::Denied {
+                reason: "lease_id must be non-zero".into(),
+            };
+        }
+        if !self.leases.contains_key(&(conn_id, lease_id)) && self.leases.len() >= MAX_LEASES {
+            return FrescodReply::Denied {
+                reason: "too many gpu priority leases".into(),
+            };
+        }
+        let eff_ms = if ttl_ms == 0 {
+            DEFAULT_TTL_MS
+        } else {
+            ttl_ms.clamp(MIN_TTL_MS, MAX_TTL_MS)
+        };
+        if let Err(e) = self.backend.acquire_resp_lease(eff_ms as u32) {
+            if e.kind() != ErrorKind::NotFound {
+                return FrescodReply::Denied {
+                    reason: format!("gpu resp lease failed: {e}"),
+                };
+            }
+        } else {
+            self.lease_held = true;
+        }
+        self.leases.insert(
+            (conn_id, lease_id),
+            GpuLease {
+                u0_uid,
+                u1_uids,
+                worker_uids,
+                expires_at: now + Duration::from_millis(eff_ms),
+            },
+        );
+        let updated_queues = self.reconcile_priorities(now);
+        FrescodReply::GpuPriorityOk {
+            lease_id,
+            expires_in_ms: eff_ms,
+            updated_queues,
+        }
+    }
+
+    pub fn clear_priority_lease(&mut self, conn_id: u64, lease_id: u64, now: Instant) -> FrescodReply {
+        self.leases.remove(&(conn_id, lease_id));
+        self.reconcile_priorities(now);
+        FrescodReply::Released { lease_id }
+    }
+
+    pub fn on_disconnect(&mut self, conn_id: u64, now: Instant) -> usize {
+        let before = self.leases.len();
+        self.leases.retain(|&(cid, _), _| cid != conn_id);
+        let dropped = before.saturating_sub(self.leases.len());
+        if dropped > 0 {
+            self.reconcile_priorities(now);
+        }
+        dropped
+    }
+
+    pub fn prune_expired(&mut self, now: Instant) -> usize {
+        let before = self.leases.len();
+        self.leases.retain(|_, l| l.expires_at > now);
+        let dropped = before.saturating_sub(self.leases.len());
+        if dropped > 0 {
+            self.reconcile_priorities(now);
+        }
+        dropped
+    }
+
+    pub fn has_live_lease_for(&self, conn_id: u64, now: Instant) -> bool {
+        self.leases
+            .iter()
+            .any(|(&(cid, _), l)| cid == conn_id && l.expires_at > now)
+    }
+
+    /// Proactive VRAM eviction strictly capped to occluded background (`LOW` only, never `NORMAL`/`HIGH`/`CRITICAL`).
+    pub fn evict_background_vram(&mut self, max_priority: u32, target_bytes: u64) -> FrescodReply {
+        if max_priority > GPU_PRIO_LOW {
+            return FrescodReply::Denied {
+                reason: "evict_background_vram only targets LOW background queues".into(),
+            };
+        }
+        match self.backend.evict_vram(max_priority, target_bytes) {
+            Ok((freed_bytes, evicted_bos, suspended_queues)) => FrescodReply::VramEvicted {
+                freed_bytes,
+                evicted_bos,
+                suspended_queues,
+            },
+            Err(e) => FrescodReply::Denied {
+                reason: format!("vram evict failed: {e}"),
+            },
+        }
+    }
+}
+
+/// Geometry and VRR state of one display output head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadGeometry {
+    pub output_id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_mhz: u32,
+    pub vrr_enabled: bool,
+    pub present: bool,
+    pub mirrored: bool,
+}
+
+/// Candidate fullscreen client surface for single-output primary-plane direct scanout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FullscreenOutputSurface {
+    pub surface_id: u32,
+    pub uid: u32,
+    pub output_id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub opaque: bool,
+    pub scanout_compatible_format: bool,
+    pub has_covering_overlay: bool,
+    pub active_viewer: bool,
+    pub mirrored: bool,
+}
+
+/// Per-output primary-plane scanout decision (`docs/spec/game-mode.md` §7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanoutPathDecision {
+    DirectPrimaryPlane {
+        output_id: u32,
+        surface_id: u32,
+        uid: u32,
+        preserve_vrr: bool,
+        issue_modeset: bool,
+    },
+    CompositedFallback {
+        reason: &'static str,
+        preserve_vrr: bool,
+        issue_modeset: bool,
+    },
+}
+
+/// Evaluate whether `head` can scan out `candidate` directly on its primary plane
+/// without issuing a `MODESET` (preserving VRR across Game Mode transitions).
+pub fn decide_per_output_direct_scanout(
+    head: &HeadGeometry,
+    candidate: Option<&FullscreenOutputSurface>,
+) -> ScanoutPathDecision {
+    let fallback = |reason: &'static str| ScanoutPathDecision::CompositedFallback {
+        reason,
+        preserve_vrr: head.vrr_enabled,
+        issue_modeset: false,
+    };
+    if !head.present {
+        return fallback("output not present");
+    }
+    if head.mirrored {
+        return fallback("output is mirrored");
+    }
+    let Some(c) = candidate else {
+        return fallback("no fullscreen surface on output");
+    };
+    if c.output_id != head.output_id {
+        return fallback("surface on another output");
+    }
+    if c.active_viewer {
+        return fallback("remote viewer active");
+    }
+    if c.mirrored || !c.opaque {
+        return fallback("non-opaque surface");
+    }
+    if !c.scanout_compatible_format {
+        return fallback("incompatible pixel format");
+    }
+    if c.has_covering_overlay {
+        return fallback("composited overlay above surface");
+    }
+    if (c.x, c.y, c.width, c.height) != (head.x, head.y, head.width, head.height) {
+        return fallback("geometry does not cover output");
+    }
+    ScanoutPathDecision::DirectPrimaryPlane {
+        output_id: head.output_id,
+        surface_id: c.surface_id,
+        uid: c.uid,
+        preserve_vrr: head.vrr_enabled,
+        issue_modeset: false,
+    }
+}
+
 // ── Global compositor-wide instances & socket server ──────────────────────────
 
 fn idle_blank_timeout_from_env() -> Option<Duration> {
@@ -902,6 +1673,43 @@ fn notify_wake() {
     if let Some(cb) = WAKE_CB.get() {
         cb();
     }
+}
+
+fn gpu_state() -> &'static Mutex<GpuPriorityState> {
+    static GPU: OnceLock<Mutex<GpuPriorityState>> = OnceLock::new();
+    GPU.get_or_init(|| {
+        Mutex::new(GpuPriorityState::new(Box::new(DevGpuSched::new(
+            DEFAULT_GPU_SCHED_DEV,
+        ))))
+    })
+}
+
+/// Register a non-compositor F6/scene GPU context (`uid -> QueueHandles`).
+pub fn register_gpu_context(uid: u32, vm_fd: i32, queue_fd: Option<i32>, engine: u32) -> u64 {
+    gpu_state().lock().unwrap().register_app_context(
+        uid,
+        QueueHandles {
+            vm_fd,
+            queue_fd,
+            engine,
+            is_compositor: false,
+        },
+    )
+}
+
+/// Register `frescod`'s own composite queue (Gap 7: `GPU_PRIO_CRITICAL` exclusive).
+pub fn register_compositor_queue(vm_fd: i32, queue_fd: Option<i32>) -> u64 {
+    gpu_state().lock().unwrap().register_compositor_queue(QueueHandles {
+        vm_fd,
+        queue_fd,
+        engine: 0,
+        is_compositor: true,
+    })
+}
+
+/// Unregister a previously registered GPU context/queue.
+pub fn unregister_gpu_context(ctx_id: u64) {
+    gpu_state().lock().unwrap().unregister_context(ctx_id);
 }
 
 pub fn note_f6_open(uid: u32) {
@@ -955,6 +1763,7 @@ fn handle_request(
     req: FrescodRequest,
     keep: &Mutex<KeepScreenOnState>,
     activity: &Mutex<RenderActivityTracker>,
+    gpu: Option<&Mutex<GpuPriorityState>>,
     now: Instant,
 ) -> (FrescodReply, bool) {
     match req {
@@ -971,49 +1780,138 @@ fn handle_request(
             let entries = activity.lock().unwrap().snapshot(now);
             (FrescodReply::Activity { entries }, false)
         }
+        FrescodRequest::SetGpuPriority {
+            lease_id,
+            u0_uid,
+            u1_uids,
+            worker_uids,
+            ttl_ms,
+        } => {
+            let reply = match gpu {
+                Some(g) => g.lock().unwrap().set_priority_lease(
+                    conn_id,
+                    lease_id,
+                    u0_uid,
+                    u1_uids,
+                    worker_uids,
+                    ttl_ms,
+                    now,
+                ),
+                None => FrescodReply::Denied {
+                    reason: "gpu priority state unavailable".into(),
+                },
+            };
+            (reply, false)
+        }
+        FrescodRequest::ClearGpuPriority { lease_id } => {
+            let reply = match gpu {
+                Some(g) => g.lock().unwrap().clear_priority_lease(conn_id, lease_id, now),
+                None => FrescodReply::Released { lease_id },
+            };
+            (reply, false)
+        }
+        FrescodRequest::EvictBackgroundVram {
+            max_priority,
+            target_bytes,
+        } => {
+            let reply = match gpu {
+                Some(g) => g.lock().unwrap().evict_background_vram(max_priority, target_bytes),
+                None => FrescodReply::Denied {
+                    reason: "gpu priority state unavailable".into(),
+                },
+            };
+            (reply, false)
+        }
     }
 }
 
 fn serve_client(
-    mut stream: UnixStream,
+    stream: UnixStream,
     conn_id: u64,
     keep: Arc<Mutex<KeepScreenOnState>>,
     activity: Arc<Mutex<RenderActivityTracker>>,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
+    serve_client_inner(
+        stream,
+        conn_id,
+        &keep,
+        &activity,
+        None,
+        wake.as_deref().map(|f| f as &dyn Fn()),
+    );
+}
+
+fn serve_client_inner(
+    mut stream: UnixStream,
+    conn_id: u64,
+    keep: &Mutex<KeepScreenOnState>,
+    activity: &Mutex<RenderActivityTracker>,
+    gpu: Option<&Mutex<GpuPriorityState>>,
+    wake: Option<&dyn Fn()>,
+) {
+    // Poll at <= 250 ms so SIGSTOP'd clients' TTL-scoped GPU and blanking
+    // leases expire promptly (`<= ttl_ms + 250 ms <= 10.25 s`) even without EOF.
+    const POLL_TIMEOUT: Duration = Duration::from_millis(250);
+    const IDLE_CLOSE: Duration = Duration::from_secs(12);
+    let _ = stream.set_read_timeout(Some(POLL_TIMEOUT));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let mut idle_since: Option<Instant> = None;
     loop {
         match read_frame_bytes(&mut stream, MAX_FRAME_BYTES) {
             Ok(None) => break,
             Ok(Some(bytes)) => {
+                idle_since = None;
+                let now = Instant::now();
                 let (reply, changed) = match FrescodRequest::from_json_bytes(&bytes) {
-                    Ok(req) => handle_request(conn_id, req, &keep, &activity, Instant::now()),
+                    Ok(req) => handle_request(conn_id, req, keep, activity, gpu, now),
                     Err(reason) => (FrescodReply::Denied { reason: reason.into() }, false),
                 };
                 if write_frame_bytes(&mut stream, &reply.to_json_bytes()).is_err() {
                     break;
                 }
                 if changed {
-                    if let Some(w) = &wake {
+                    if let Some(w) = wake {
                         w();
                     }
                 }
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                // After 12 s (> MAX_TTL_MS = 10 s) of silence, close idle/hung
-                // connections so they cannot pin MAX_CONNECTIONS slots.
-                if !keep.lock().unwrap().has_live_lease_for(conn_id, Instant::now()) {
-                    break;
+                let now = Instant::now();
+                let (keep_pruned, keep_live) = {
+                    let mut k = keep.lock().unwrap();
+                    let pruned = k.prune_expired(now);
+                    let live = k.has_live_lease_for(conn_id, now);
+                    (pruned, live)
+                };
+                if keep_pruned > 0 {
+                    if let Some(w) = wake {
+                        w();
+                    }
                 }
-                continue;
+                let gpu_live = gpu.map_or(false, |gm| {
+                    let mut g = gm.lock().unwrap();
+                    g.prune_expired(now);
+                    g.has_live_lease_for(conn_id, now)
+                });
+                if keep_live || gpu_live {
+                    idle_since = None;
+                } else {
+                    let since = *idle_since.get_or_insert(now);
+                    if now.saturating_duration_since(since) >= IDLE_CLOSE {
+                        break;
+                    }
+                }
             }
             Err(_) => break,
         }
     }
-    let dropped = keep.lock().unwrap().on_disconnect(conn_id);
-    if dropped > 0 {
-        if let Some(w) = &wake {
+    let now = Instant::now();
+    if let Some(gm) = gpu {
+        gm.lock().unwrap().on_disconnect(conn_id, now);
+    }
+    if keep.lock().unwrap().on_disconnect(conn_id) > 0 {
+        if let Some(w) = wake {
             w();
         }
     }
@@ -1065,38 +1963,15 @@ pub fn serve(path: &Path, wake: Option<Box<dyn Fn() + Send + Sync>>) -> io::Resu
     Ok(())
 }
 
-fn serve_connection_global(mut stream: UnixStream, conn_id: u64) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let keep = keep_screen_state();
-    let activity = activity_state();
-    loop {
-        match read_frame_bytes(&mut stream, MAX_FRAME_BYTES) {
-            Ok(None) => break,
-            Ok(Some(bytes)) => {
-                let (reply, changed) = match FrescodRequest::from_json_bytes(&bytes) {
-                    Ok(req) => handle_request(conn_id, req, keep, activity, Instant::now()),
-                    Err(reason) => (FrescodReply::Denied { reason: reason.into() }, false),
-                };
-                if write_frame_bytes(&mut stream, &reply.to_json_bytes()).is_err() {
-                    break;
-                }
-                if changed {
-                    notify_wake();
-                }
-            }
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                if !keep.lock().unwrap().has_live_lease_for(conn_id, Instant::now()) {
-                    break;
-                }
-                continue;
-            }
-            Err(_) => break,
-        }
-    }
-    if keep.lock().unwrap().on_disconnect(conn_id) > 0 {
-        notify_wake();
-    }
+fn serve_connection_global(stream: UnixStream, conn_id: u64) {
+    serve_client_inner(
+        stream,
+        conn_id,
+        keep_screen_state(),
+        activity_state(),
+        Some(gpu_state()),
+        Some(&notify_wake),
+    );
 }
 
 /// Spawn a test-scoped server using isolated `keep` and `activity` state.
@@ -1318,5 +2193,282 @@ mod tests {
             FrescodReply::from_json_bytes(&bytes).unwrap(),
             FrescodReply::Denied { .. }
         ));
+    }
+
+    #[derive(Default)]
+    struct MockSched {
+        prios: HashMap<i32, u32>,
+        weights: HashMap<i32, u64>,
+        lease_active: bool,
+        lease_ttls: Vec<u32>,
+        evictions: Vec<(u32, u64)>,
+    }
+
+    struct SharedMock(Arc<Mutex<MockSched>>);
+
+    impl GpuSchedBackend for SharedMock {
+        fn set_priority(&mut self, queue_fd: i32, prio: u32) -> io::Result<()> {
+            self.0.lock().unwrap().prios.insert(queue_fd, prio);
+            Ok(())
+        }
+        fn set_weight(&mut self, target_fd: i32, weight: u64) -> io::Result<()> {
+            self.0.lock().unwrap().weights.insert(target_fd, weight);
+            Ok(())
+        }
+        fn acquire_resp_lease(&mut self, ttl_ms: u32) -> io::Result<()> {
+            let mut g = self.0.lock().unwrap();
+            g.lease_active = true;
+            g.lease_ttls.push(ttl_ms);
+            Ok(())
+        }
+        fn release_resp_lease(&mut self) -> io::Result<()> {
+            self.0.lock().unwrap().lease_active = false;
+            Ok(())
+        }
+        fn evict_vram(&mut self, max_priority: u32, target_bytes: u64) -> io::Result<(u64, u32, u32)> {
+            self.0.lock().unwrap().evictions.push((max_priority, target_bytes));
+            Ok((target_bytes, 4, 2))
+        }
+    }
+
+    #[test]
+    fn gpu_priority_registry_enforces_gap7_tiers_and_reverts_on_eof_or_ttl() {
+        let mock = Arc::new(Mutex::new(MockSched::default()));
+        let mut st = GpuPriorityState::new(Box::new(SharedMock(Arc::clone(&mock))));
+        // Compositor queue starts CRITICAL (3).
+        let _comp_id = st.register_compositor_queue(QueueHandles {
+            vm_fd: 10,
+            queue_fd: Some(100),
+            engine: 0,
+            is_compositor: true,
+        });
+        // Even if an app tries to pass is_compositor=true, Gap 7 strips it to false.
+        let _u0 = st.register_app_context(
+            50001,
+            QueueHandles {
+                vm_fd: 20,
+                queue_fd: Some(200),
+                engine: 0,
+                is_compositor: true,
+            },
+        );
+        let _worker = st.register_app_context(
+            50004,
+            QueueHandles {
+                vm_fd: 21,
+                queue_fd: Some(201),
+                engine: 0,
+                is_compositor: false,
+            },
+        );
+        let _u1 = st.register_app_context(
+            50002,
+            QueueHandles {
+                vm_fd: 22,
+                queue_fd: Some(202),
+                engine: 0,
+                is_compositor: false,
+            },
+        );
+        let _u2 = st.register_app_context(
+            50003,
+            QueueHandles {
+                vm_fd: 23,
+                queue_fd: Some(203),
+                engine: 0,
+                is_compositor: false,
+            },
+        );
+
+        let t0 = Instant::now();
+        let rep = st.set_priority_lease(1, 42, 50001, vec![50002], vec![50004], 7_500, t0);
+        assert_eq!(
+            rep,
+            FrescodReply::GpuPriorityOk {
+                lease_id: 42,
+                expires_in_ms: 7_500,
+                updated_queues: 5,
+            }
+        );
+        {
+            let m = mock.lock().unwrap();
+            assert!(m.lease_active);
+            assert_eq!(m.prios.get(&100), Some(&GPU_PRIO_CRITICAL));
+            assert_eq!(m.prios.get(&200), Some(&GPU_PRIO_HIGH));
+            assert_eq!(m.prios.get(&201), Some(&GPU_PRIO_HIGH));
+            assert_eq!(m.prios.get(&202), Some(&GPU_PRIO_NORMAL));
+            assert_eq!(m.prios.get(&203), Some(&GPU_PRIO_LOW));
+            assert_eq!(m.weights.get(&200), Some(&GPU_WEIGHT_U0));
+            assert_eq!(m.weights.get(&203), Some(&GPU_WEIGHT_U2));
+        }
+
+        // VRAM eviction refuses NORMAL/HIGH/CRITICAL and evicts LOW only.
+        assert!(matches!(
+            st.evict_background_vram(GPU_PRIO_NORMAL, 64 << 20),
+            FrescodReply::Denied { .. }
+        ));
+        assert!(matches!(
+            st.evict_background_vram(GPU_PRIO_HIGH, 64 << 20),
+            FrescodReply::Denied { .. }
+        ));
+        assert_eq!(
+            st.evict_background_vram(GPU_PRIO_LOW, 64 << 20),
+            FrescodReply::VramEvicted {
+                freed_bytes: 64 << 20,
+                evicted_bos: 4,
+                suspended_queues: 2,
+            }
+        );
+
+        // TTL expiry reverts all non-compositor queues to NORMAL and releases RESP_LEASE.
+        assert_eq!(st.prune_expired(t0 + Duration::from_secs(8)), 1);
+        {
+            let m = mock.lock().unwrap();
+            assert!(!m.lease_active);
+            assert_eq!(m.prios.get(&100), Some(&GPU_PRIO_CRITICAL));
+            assert_eq!(m.prios.get(&200), Some(&GPU_PRIO_NORMAL));
+            assert_eq!(m.prios.get(&203), Some(&GPU_PRIO_NORMAL));
+        }
+
+        // Re-acquire and drop via socket EOF (`on_disconnect`) -> immediate revert.
+        assert!(matches!(
+            st.set_priority_lease(9, 43, 50001, vec![], vec![], 0, t0 + Duration::from_secs(9)),
+            FrescodReply::GpuPriorityOk { expires_in_ms: DEFAULT_TTL_MS, .. }
+        ));
+        assert!(mock.lock().unwrap().lease_active);
+        assert_eq!(st.on_disconnect(9, t0 + Duration::from_secs(10)), 1);
+        assert!(!mock.lock().unwrap().lease_active);
+
+        // Wire round-trip and oversized array rejection.
+        let req = FrescodRequest::SetGpuPriority {
+            lease_id: 7,
+            u0_uid: 50001,
+            u1_uids: vec![50002],
+            worker_uids: vec![50004],
+            ttl_ms: 8000,
+        };
+        assert_eq!(FrescodRequest::from_json_bytes(&req.to_json_bytes()).unwrap(), req);
+        let too_many = vec![1u32; MAX_UID_LIST + 1];
+        let bad = format!(r#"{{"op":"set_gpu_priority","lease_id":1,"u0_uid":1,"u1_uids":{}}}"#, format_u32_array(&too_many));
+        assert!(FrescodRequest::from_json_bytes(bad.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn direct_scanout_fast_path_preserves_vrr_without_modeset() {
+        let h0 = HeadGeometry {
+            output_id: 0,
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            refresh_mhz: 120_000,
+            vrr_enabled: true,
+            present: true,
+            mirrored: false,
+        };
+        let surf = FullscreenOutputSurface {
+            surface_id: 5,
+            uid: 50001,
+            output_id: 0,
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            opaque: true,
+            scanout_compatible_format: true,
+            has_covering_overlay: false,
+            active_viewer: false,
+            mirrored: false,
+        };
+        assert_eq!(
+            decide_per_output_direct_scanout(&h0, Some(&surf)),
+            ScanoutPathDecision::DirectPrimaryPlane {
+                output_id: 0,
+                surface_id: 5,
+                uid: 50001,
+                preserve_vrr: true,
+                issue_modeset: false,
+            }
+        );
+        // Allowed overlay above game falls back to composited without MODESET and keeps VRR.
+        let overlaid = FullscreenOutputSurface {
+            has_covering_overlay: true,
+            ..surf
+        };
+        assert_eq!(
+            decide_per_output_direct_scanout(&h0, Some(&overlaid)),
+            ScanoutPathDecision::CompositedFallback {
+                reason: "composited overlay above surface",
+                preserve_vrr: true,
+                issue_modeset: false,
+            }
+        );
+    }
+
+    #[test]
+    fn sigstop_silent_gpu_lease_reverts_promptly_within_ttl() {
+        let mock = Arc::new(Mutex::new(MockSched::default()));
+        let mut st = GpuPriorityState::new(Box::new(SharedMock(Arc::clone(&mock))));
+        st.register_compositor_queue(QueueHandles {
+            vm_fd: 10,
+            queue_fd: Some(100),
+            engine: 0,
+            is_compositor: true,
+        });
+        st.register_app_context(
+            50001,
+            QueueHandles {
+                vm_fd: 20,
+                queue_fd: Some(200),
+                engine: 0,
+                is_compositor: false,
+            },
+        );
+        let gpu = Arc::new(Mutex::new(st));
+        let keep = Arc::new(Mutex::new(KeepScreenOnState::new(None, Instant::now())));
+        let act = Arc::new(Mutex::new(RenderActivityTracker::new()));
+
+        let (server, mut client) = UnixStream::pair().expect("socketpair");
+        let gpu_srv = Arc::clone(&gpu);
+        let h = std::thread::spawn(move || {
+            serve_client_inner(server, 1, &keep, &act, Some(&gpu_srv), None);
+        });
+
+        let req = FrescodRequest::SetGpuPriority {
+            lease_id: 55,
+            u0_uid: 50001,
+            u1_uids: vec![],
+            worker_uids: vec![],
+            ttl_ms: 1000,
+        };
+        write_frame_bytes(&mut client, &req.to_json_bytes()).unwrap();
+        let reply_bytes = read_frame_bytes(&mut client, MAX_FRAME_BYTES).unwrap().unwrap();
+        assert!(matches!(
+            FrescodReply::from_json_bytes(&reply_bytes),
+            Ok(FrescodReply::GpuPriorityOk {
+                lease_id: 55,
+                expires_in_ms: 1000,
+                ..
+            })
+        ));
+        assert!(mock.lock().unwrap().lease_active);
+        assert_eq!(mock.lock().unwrap().prios.get(&200), Some(&GPU_PRIO_HIGH));
+
+        // Keep `client` open without sending heartbeats or EOF (simulating SIGSTOP).
+        // The 250 ms poll loop must revert the GPU lease within ttl_ms + ~500 ms.
+        let start = Instant::now();
+        let mut reverted = false;
+        while start.elapsed() < Duration::from_millis(2500) {
+            let m = mock.lock().unwrap();
+            if !m.lease_active && m.prios.get(&200) == Some(&GPU_PRIO_NORMAL) {
+                reverted = true;
+                break;
+            }
+            drop(m);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(reverted, "SIGSTOP silent lease did not revert within 2.5 s");
+        drop(client);
+        h.join().unwrap();
     }
 }

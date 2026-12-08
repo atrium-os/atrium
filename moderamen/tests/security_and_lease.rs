@@ -712,9 +712,7 @@ fn live_server_auth_status_eof_and_lock_revert() {
 
     // While seat is locked, a new connection attempt is refused.
     let mut wm_locked = UnixStream::connect(&wm_sock).unwrap();
-    wm_locked
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
+    let _ = wm_locked.set_read_timeout(Some(Duration::from_secs(2)));
     let denied: WmReply = read_frame(&mut wm_locked).unwrap().unwrap();
     assert!(matches!(denied, WmReply::Denied { .. }));
 
@@ -722,9 +720,7 @@ fn live_server_auth_status_eof_and_lock_revert() {
     fs::remove_file(&lock_path).unwrap();
     fs::write(&registry_path, format!("{my_uid} alice org.atrium.forum-wm\n")).unwrap();
     let mut wm_spoof = UnixStream::connect(&wm_sock).unwrap();
-    wm_spoof
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
+    let _ = wm_spoof.set_read_timeout(Some(Duration::from_secs(2)));
     let denied_spoof: WmReply = read_frame(&mut wm_spoof).unwrap().unwrap();
     assert!(matches!(denied_spoof, WmReply::Denied { .. }));
 

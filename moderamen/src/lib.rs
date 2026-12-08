@@ -6,6 +6,7 @@
 pub mod auth;
 pub mod downstream;
 pub mod identity;
+pub mod laminar_ctl;
 pub mod lease;
 pub mod proto;
 pub mod seat;

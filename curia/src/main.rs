@@ -597,6 +597,31 @@ fn main() {
     let bt_send: BtSend = Arc::new(std::sync::Mutex::new(None));
     follow_bt(btx, bt_send.clone());
     let mut next_bt = Instant::now();
+    let initial_gm = curia::game_mode::load_state_from(&curia::game_mode::state_path()).unwrap_or_else(|e| {
+        eprintln!("curia: load game-mode.toml: {e}");
+        curia::game_mode::GameModePage::new()
+    });
+    let game_mode = Mutable::with_dirty(initial_gm, dirty.clone());
+    let game_mode_scroll = Mutable::with_dirty(Default::default(), dirty.clone());
+    let (gm_tx, gm_rx) = channel::<curia::game_mode::Got>();
+    // Serialize background Game Mode persistence through a single FIFO worker
+    // so rapid toggles cannot race or overwrite newer snapshots out of order.
+    let (gm_save_tx, gm_save_rx) = channel::<curia::game_mode::GameModePage>();
+    {
+        let tx = gm_tx.clone();
+        let st = curia::game_mode::state_path();
+        let fc = curia::game_mode::forum_config_path();
+        std::thread::spawn(move || {
+            while let Ok(mut latest) = gm_save_rx.recv() {
+                while let Ok(newer) = gm_save_rx.try_recv() {
+                    latest = newer;
+                }
+                let res = curia::game_mode::save_state_to(&latest, &st, Some(&fc));
+                let _ = tx.send(curia::game_mode::Got::Saved(res));
+            }
+        });
+    }
+    let mut next_gm = Instant::now();
     let apps = Mutable::with_dirty(curia::apps::AppsPage::default(), dirty.clone());
     let (atx, arx) = channel();
     let apps_refreshing = Arc::new(AtomicBool::new(false));
@@ -632,7 +657,7 @@ fn main() {
     let (sk_tx, sk_rx) = channel::<Result<Result<Vec<curia::security_keys::KeySummary>, String>, Result<String, String>>>();
     let mut next_sk = Instant::now();
     let palette = CommandPaletteState::with_dirty(dirty.clone());
-    let view = CuriaView { updates: updates.clone(), updates_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), workspaces: workspaces.clone(), workspace_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), which: which.clone(), page: page.clone(), devs: devs.clone(), dev_scroll, secure_boot: secure_boot.clone(), sb_confirm: Mutable::with_dirty(Default::default(), dirty.clone()), gpu_trial: gpu_trial.clone(), security_keys: security_keys.clone(), sk_name: Mutable::with_dirty(Default::default(), dirty.clone()), disp: disp.clone(), disp_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), sound: sound.clone(), sound_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), apps: apps.clone(), apps_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt: bt.clone(), bt_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt_code: Mutable::with_dirty(Default::default(), dirty.clone()), persona_field: Mutable::with_dirty(Default::default(), dirty.clone()), persona_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), net_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), net_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), cred: cred.clone(), size: size.clone(), printers: printers.clone(), printers_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), printer_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn: vpn.clone(), vpn_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), vpn_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn_cred: vcred.clone(), palette };
+    let view = CuriaView { updates: updates.clone(), updates_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), workspaces: workspaces.clone(), workspace_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), which: which.clone(), page: page.clone(), devs: devs.clone(), dev_scroll, secure_boot: secure_boot.clone(), sb_confirm: Mutable::with_dirty(Default::default(), dirty.clone()), gpu_trial: gpu_trial.clone(), security_keys: security_keys.clone(), sk_name: Mutable::with_dirty(Default::default(), dirty.clone()), disp: disp.clone(), disp_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), sound: sound.clone(), sound_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), game_mode: game_mode.clone(), game_mode_scroll, apps: apps.clone(), apps_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt: bt.clone(), bt_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt_code: Mutable::with_dirty(Default::default(), dirty.clone()), persona_field: Mutable::with_dirty(Default::default(), dirty.clone()), persona_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), net_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), net_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), cred: cred.clone(), size: size.clone(), printers: printers.clone(), printers_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), printer_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn: vpn.clone(), vpn_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), vpn_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn_cred: vcred.clone(), palette };
     let view_keys = view.clone();
     let (ptx, prx) = channel();
     let refreshing = Arc::new(AtomicBool::new(false));
@@ -942,7 +967,10 @@ fn main() {
                 a.apply(g);
                 ach = true;
             }
-            let shown = matches!(which.get(), curia::view::Which::Apps | curia::view::Which::Personas);
+            let shown = matches!(
+                which.get(),
+                curia::view::Which::Apps | curia::view::Which::Personas | curia::view::Which::GameMode
+            );
             if shown && Instant::now() >= next_apps {
                 next_apps = Instant::now() + Duration::from_secs(10);
                 a.refresh();
@@ -950,12 +978,65 @@ fn main() {
                 // Shown again: asked at once.
                 next_apps = Instant::now();
             }
+            if let Some(Ok(ref list)) = a.list {
+                let pairs: Vec<(String, String)> = list
+                    .iter()
+                    .filter(|e| !e.restricted.iter().any(|r| r == "app-grants"))
+                    .map(|e| (e.id.clone(), e.name.clone()))
+                    .collect();
+                if !pairs.is_empty() {
+                    curia::game_mode::with_game_mode(&game_mode, |gm| gm.sync_apps(&pairs));
+                }
+            }
             let wants = a.take_wants();
             if ach || !wants.is_empty() {
                 apps.set(a);
             }
             for w in wants {
                 apps_work(w, atx.clone(), apps_refreshing.clone());
+            }
+        }
+        // Game Mode page: poll moderamend-status, manifest hints, and save changes atomically.
+        {
+            let mut gm = game_mode.get_cloned();
+            let mut gm_changed = false;
+            while let Ok(g) = gm_rx.try_recv() {
+                gm.apply(g);
+                gm_changed = true;
+            }
+            let gm_shown = matches!(
+                which.get(),
+                curia::view::Which::GameMode | curia::view::Which::Apps
+            );
+            if gm_shown && Instant::now() >= next_gm {
+                next_gm = Instant::now() + Duration::from_secs(3);
+                gm.refresh();
+            } else if !gm_shown {
+                next_gm = Instant::now();
+            }
+            let gm_wants = gm.take_wants();
+            if gm_changed || !gm_wants.is_empty() {
+                game_mode.set(gm.clone());
+            }
+            for w in gm_wants {
+                match w {
+                    curia::game_mode::Want::Refresh => {
+                        let tx = gm_tx.clone();
+                        std::thread::spawn(move || {
+                            let status = curia::game_mode::query_live_status_at(
+                                &curia::game_mode::status_socket_path(),
+                            );
+                            let _ = tx.send(curia::game_mode::Got::Status(status));
+                            let hints = curia::game_mode::scan_declared_game_hints_in(
+                                &curia::game_mode::apps_dir_path(),
+                            );
+                            let _ = tx.send(curia::game_mode::Got::Hints(hints));
+                        });
+                    }
+                    curia::game_mode::Want::Save => {
+                        let _ = gm_save_tx.send(gm.clone());
+                    }
+                }
             }
         }
         // The Printers page: asked again every 5 s while it shows, and

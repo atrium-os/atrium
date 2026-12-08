@@ -29,7 +29,10 @@ void	amd_rs_quota_refused(struct atrium_amd_softc *sc);
 d_open_t	amd_rs_open;
 d_ioctl_t	amd_rs_ioctl;
 d_mmap_single_t	amd_rs_mmap_single;
+d_open_t	amd_rs_ctl_open;
 d_ioctl_t	amd_rs_ctl_ioctl;
+d_open_t	amd_rs_sched_open;
+d_ioctl_t	amd_rs_sched_ioctl;
 
 /* C, for Rust (queue.c): queue registers, counters, and sc->lock, which
  * guards the completions each queue owes (rs/pending.rs). The _locked ones
@@ -75,6 +78,29 @@ void	amd_rs_q_faulted_locked(struct atrium_amd_softc *sc, uint32_t qid);
  * queues (5c-2b). EOPNOTSUPP/0 on a backend without them. */
 int	amd_si_uq_create(struct atrium_amd_softc *sc, struct atrium_amd_vm *vm,
 	    uint32_t prio, int gfx, uint8_t *upg, uint64_t upa, int *slot);
+int	amd_si_uq_create2(struct atrium_amd_softc *sc, struct atrium_amd_vm *vm,
+	    uint32_t tier, uint32_t mes_prio, uint64_t proc_quantum,
+	    uint64_t gang_quantum, uint32_t max_inflight, int long_running,
+	    int alloc_cwsr, int gfx, uint8_t *upg, uint64_t upa, int *slot);
+int	amd_si_uq_attach_cwsr(struct atrium_amd_softc *sc, int slot,
+	    uint64_t cwsr_bytes);
+int	amd_rs_cwsr_ready(struct atrium_amd_softc *sc);
+int	amd_si_uq_set_sched(struct atrium_amd_softc *sc, int slot,
+	    uint32_t tier, uint32_t mes_prio, uint64_t proc_quantum,
+	    uint64_t gang_quantum, uint32_t weight);
+int	amd_si_uq_set_watchdog(struct atrium_amd_softc *sc, int slot,
+	    uint64_t watchdog_ns);
+int	amd_si_uq_set_deadline_window(struct atrium_amd_softc *sc,
+	    uint64_t window_ns);
+int	amd_si_set_reset_budget(struct atrium_amd_softc *sc, uint32_t count,
+	    uint32_t window_s);
+void	amd_si_uq_evict_begin(struct atrium_amd_softc *sc);
+void	amd_si_uq_evict_end(struct atrium_amd_softc *sc);
+int	amd_si_uq_suspend_low(struct atrium_amd_softc *sc,
+	    uint32_t max_tier, uint32_t *suspended_count);
+int	amd_si_uq_vm_eligible_evict(struct atrium_amd_softc *sc,
+	    uint16_t vmid, uint32_t max_tier);
+uint32_t amd_si_uq_vm_max_prio(struct atrium_amd_softc *sc, uint16_t vmid);
 uint64_t amd_si_uq_doorbell_pa(struct atrium_amd_softc *sc, int slot);
 uint64_t amd_si_uq_fence_va(struct atrium_amd_softc *sc, int slot);
 int	amd_si_uq_alive(struct atrium_amd_softc *sc, int slot);
@@ -95,6 +121,26 @@ int	amd_rs_bo_mmap(struct atrium_amd_bo *bo, vm_map_t map,
 int	amd_bo_xfer_user(struct atrium_amd_bo *bo, uint64_t offset,
 	    uint64_t user_ptr, uint64_t len, int write);
 void	amd_bo_seal_revoke_writes(struct atrium_amd_bo *bo);
+struct amd_bo_migrate {
+	void		*sys_pages;
+	bus_addr_t	*pages;
+	void		*dmat;
+	void		*dmamap;
+	uint64_t	 vram_off;
+	int		 npages;
+};
+int	amd_bo_migrate_prepare(struct atrium_amd_softc *sc,
+	    struct atrium_amd_bo *bo, struct amd_bo_migrate *mig);
+void	amd_bo_migrate_commit(struct atrium_amd_bo *bo,
+	    struct amd_bo_migrate *mig, uint64_t *old_vram_off);
+void	amd_bo_migrate_abort(struct amd_bo_migrate *mig);
+int	amd_rs_power_lease_acquire(struct atrium_amd_softc *sc,
+	    uint64_t lease_id, uint32_t ttl_ms);
+void	amd_rs_power_lease_release(struct atrium_amd_softc *sc,
+	    uint64_t lease_id);
+uint64_t amd_si_uq_cwsr_bytes(struct atrium_amd_softc *sc, int slot);
+void	amd_si_uq_set_max_inflight(struct atrium_amd_softc *sc, int slot,
+	    uint32_t cap);
 int	amd_si_uq_destroy(struct atrium_amd_softc *sc, int slot);
 int	amd_si_uq_submit(struct atrium_amd_softc *sc, int slot, uint64_t ib,
 	    uint32_t ib_dw, struct atrium_amd_syncobj *so, uint64_t value,
@@ -102,7 +148,7 @@ int	amd_si_uq_submit(struct atrium_amd_softc *sc, int slot, uint64_t ib,
 int	amd_si_uq_submit_multi(struct atrium_amd_softc *sc, int slot,
 	    uint64_t ib, uint32_t ib_dw,
 	    struct atrium_amd_syncobj *const *sos, const uint64_t *values,
-	    uint32_t n_out, uint64_t *seqno);
+	    uint32_t n_out, uint64_t deadline_ns, uint64_t *seqno);
 int	amd_si_uq_try_retire(struct atrium_amd_softc *sc, int slot,
 	    uint32_t seq);
 void	amd_si_uq_scrub(struct atrium_amd_softc *sc,

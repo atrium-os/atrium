@@ -609,6 +609,7 @@ struct atrium_amd_bo {
 	int		 cpu_access;	/* 1 = CPU-mappable (System or BAR0 VRAM) */
 	int		 dmamap_loaded;	/* 1 = dmamap holds a live mapping */
 	int		 sealed;	/* 1 = sealed read-only after BO_SEAL */
+	int		 pinned;	/* 1 = scanout/pinned, never evict VRAM->GTT */
 	int		 npages;	/* pages backing this BO */
 	int		 vram;		/* 1 = VRAM-resident (pages[] are VRAM offsets,
 					 * no sys_pages); 0 = System/GTT (bus_dma) */
@@ -636,7 +637,9 @@ struct atrium_amd_syncobj;	/* rs/syncobj.rs; opaque here */
  * doorbell unblocks it, not inline. The syncobj's fo_close scrubs its entries
  * under sc->lock, which serializes against the ISR (no refcount / no ISR free).
  */
-#define ATRIUM_AMD_MAX_PENDING	256	/* signalled submits in flight per queue */
+#define ATRIUM_AMD_MAX_PENDING	256	/* ring upper bound per queue */
+#define ATRIUM_AMD_SI_MAX_PENDING 16	/* default silicon per-queue in-flight cap (Gap 8) */
+#define ATRIUM_AMD_CWSR_SAVE_BYTES (256u * 1024u) /* CWSR VRAM save area per queue */
 /* The completions each queue owes, and its hang clock, are rs/pending.rs
  * (guarded by sc->lock, which the ISR holds). */
 
@@ -988,8 +991,17 @@ void	amd_mes12_kq_report(struct amd_kq *kq, const char *when);
 #define AMD_MES_CTXID_FLAG	0x20000000u	/* MES's own EOPs (silicon) */
 struct amd_uq;
 int	amd_mes12_uq_create(struct mes *m, struct amd_vm12 *vm, u_int kvmid,
-	    u_int slot, uint64_t va, uint32_t prio, bool gfx, uint8_t *upg,
+	    u_int slot, uint64_t va, uint32_t prio, uint64_t proc_quantum,
+	    uint64_t gang_quantum, uint64_t cwsr_vram_off,
+	    uint64_t cwsr_bytes, uint64_t cwsr_va, bool gfx, uint8_t *upg,
 	    vm_paddr_t upa, struct amd_uq **out);
+int	amd_mes12_uq_attach_cwsr(struct amd_uq *q, uint64_t cwsr_vram_off,
+	    uint64_t cwsr_bytes, uint64_t cwsr_va);
+int	amd_mes12_uq_reconfigure(struct amd_uq *q, uint32_t prio,
+	    uint64_t proc_quantum, uint64_t gang_quantum);
+int	amd_mes12_uq_suspend_hold(struct amd_uq *q);
+int	amd_mes12_uq_resume_hold(struct amd_uq *q);
+bool	amd_mes12_uq_suspended(struct amd_uq *q);
 bool	amd_mes12_uq_gfx(struct amd_uq *q);
 vm_paddr_t amd_mes12_uq_doorbell_pa(struct amd_uq *q);
 bool	amd_mes12_uq_user_busy(struct amd_uq *q, uint32_t *rptr,
@@ -1038,6 +1050,16 @@ bool	amd_si_usable(struct atrium_amd_softc *sc);
 void	amd_si_client_attached(struct atrium_amd_softc *sc, bool on);
 int	amd_si_gfx_hold(struct atrium_amd_softc *sc);
 void	amd_si_gfx_release(struct atrium_amd_softc *sc);
+int	amd_si_power_lease_acquire(struct atrium_amd_softc *sc,
+	    uint64_t lease_id, uint32_t ttl_ms);
+void	amd_si_power_lease_release(struct atrium_amd_softc *sc,
+	    uint64_t lease_id);
+void	amd_si_power_note_submit(struct atrium_amd_softc *sc, uint32_t depth,
+	    bool progress);
+void	amd_si_power_set_energy_limited(struct atrium_amd_softc *sc,
+	    bool limited);
+int	amd_si_set_reset_budget(struct atrium_amd_softc *sc, uint32_t count,
+	    uint32_t window_s);
 
 /*
  * One vendor-neutral GPU power telemetry sample (rs/power.rs Telemetry;
@@ -1062,6 +1084,30 @@ struct atrium_gpu_power_telemetry {
 	uint16_t gfx_preds_mhz;
 	uint16_t _pad1;
 };
+struct atrium_gpu_adaptive_input {
+	uint32_t lease_active;
+	uint32_t throttle_mask;
+	uint32_t dpm_min_mhz;
+	uint32_t dpm_max_mhz;
+	uint32_t cfg_soft_min_mhz;
+	uint32_t since_submit_ms;
+	uint32_t in_flight_depth;
+	uint32_t energy_cap_limited;
+	uint16_t hotspot_c;
+	uint8_t  gfx_busy_pct;
+	uint8_t  _pad;
+};
+
+struct atrium_gpu_adaptive_output {
+	uint32_t workload_mask;
+	uint32_t soft_min_mhz;
+	uint32_t allow_gfxoff;
+	uint32_t demanding;
+};
+
+void	atrium_gpu_power_adaptive_step(
+	    const struct atrium_gpu_adaptive_input *in,
+	    struct atrium_gpu_adaptive_output *out);	/* Rust */
 int	atrium_gpu_power_idle_suspicious(
 	    const struct atrium_gpu_power_telemetry *t);	/* Rust */
 
@@ -1163,6 +1209,7 @@ struct atrium_amd_softc {
 
 	/* GPU isolation state (queue.c). */
 	struct cdev	*ctl_cdev;	/* /dev/atrium-gpuNctl: reset/sched/powergate */
+	struct cdev	*sched_cdev;	/* /dev/atrium-gpuNsched: scoped broker sched/lease node */
 	int		 hwq_inited;
 	struct atrium_amd_dma_page null_pd; /* all-invalid page directory */
 	int		 db_fict_registered;
@@ -1253,9 +1300,11 @@ void	 amd_bo_backing_free(struct atrium_amd_bo *bo);
 /* amd backend: export a VRAM BO as a {vram_offset, size} scanout handle. */
 int	 amd_export_scanout(struct atrium_amd_bo *bo, uint64_t *vram_offset,
 	    uint64_t *size);
-/* Front-end (Rust, rs/bo.rs): BO refcount helpers for mmap / share objects. */
+/* Front-end (Rust, rs/bo.rs): BO refcount and evict-locked scanout helpers. */
 void	 amd_rs_bo_ref(void *bo);
 void	 amd_rs_bo_unref(void *bo);
+int	 amd_rs_bo_export_scanout(void *bo, uint64_t *vram_offset,
+	    uint64_t *size);
 
 /* vm.c — the backend's GPUVM: VMIDs, page tables, PTEs. The VM fd object is
  * the front-end's (rs/vm.rs). */
@@ -1422,6 +1471,7 @@ void	 amd_hwq_kick_watchdog(struct atrium_amd_softc *sc);
 /* glue.c — the client and control cdevsws (entry points in rs/ioctl.rs) */
 extern struct cdevsw atrium_amd_cdevsw;
 extern struct cdevsw atrium_amd_ctl_cdevsw;
+extern struct cdevsw atrium_amd_sched_cdevsw;
 
 /*
  * si_client.c (gpu module, stage 5c-2): the client node on silicon. The

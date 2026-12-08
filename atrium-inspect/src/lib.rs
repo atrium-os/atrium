@@ -12,6 +12,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod stutter;
+
 /// The largest frame either side takes.
 pub const MAX_FRAME: usize = 8 << 20;
 /// The most nodes a tree answer lists.

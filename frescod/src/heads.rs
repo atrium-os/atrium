@@ -468,3 +468,28 @@ fn parts<'b, 'a>(heads: &'b [Head<'a>], plans: &[Plan], fresh: &'b [Buf<'a>], of
     }
     v
 }
+
+/// Build an atomic primary-plane page-flip for `output_id` without issuing a
+/// `MODESET` (`docs/spec/game-mode.md` §7.2: Game Mode toggles must never emit a
+/// modeset or drop VRR).
+pub fn direct_flip_commit_no_modeset<'a>(
+    head: &'a Head<'a>,
+    bo: &'a atrium_gpu::amd::Bo<'a>,
+) -> OutputCommit<'a, 'a> {
+    OutputCommit::flip(head.output, Some(bo), true)
+}
+
+/// Verify that a Game Mode transition keeps VRR state unchanged without forcing
+/// a modeset when mode index and VRR support are unchanged.
+pub fn preserves_vrr_without_modeset(
+    conn: &ConnectorV2,
+    mode_index: usize,
+    identity: u64,
+) -> (bool, bool) {
+    let vrr_wanted = conn
+        .modes
+        .get(mode_index)
+        .is_some_and(|m| crate::use_vrr(conn, m, identity));
+    let needs_modeset = conn.current != Some(mode_index) || conn.vrr_active != vrr_wanted;
+    (vrr_wanted, needs_modeset)
+}

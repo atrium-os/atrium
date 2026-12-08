@@ -36,18 +36,21 @@
 
 use crate::backend::Dev;
 use crate::quota::Charge;
+use crate::sched_policy::{cwsr_reserve_bytes, mes_params_for, resolve_create_priority, PriorityTier};
 use crate::syncobj::SyncObj;
 use crate::sys;
 use crate::vm::Vm;
 use core::ffi::{c_int, c_void};
 use core::mem::{ManuallyDrop, size_of};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use kpi::bindings::{self, file, thread, u_long, ucred, vm_map_t, vm_offset_t, vm_ooffset_t, vm_prot_t, vm_size_t};
 use kpi::boxed::Box;
 use kpi::file::{self as kfile, FileRef};
 use kpi::kobj::AsCType;
 use kpi::pager::{Backing, MgtDevHandle, RamPages, VmObject};
 use kpi::prelude::*;
+use kpi::sync::mtx::{Mutex, mtx_init, mtx_lock};
 use kpi::usercopy::UserSlice;
 use kpi::ErrCode;
 
@@ -121,13 +124,21 @@ pub struct Queue {
     slot: c_int,
     /// gpusim: the engine the queue runs on (ATRIUM_GPU_ENGINE_*).
     engine: u32,
+    /// True if GFX queue (never uses compute CWSR).
+    gfx: bool,
     /// gpusim: submits so far (out_seqno counts from 1).
     sim_seq: AtomicU64,
+    /// Current 4-tier priority class (`0=LOW..3=CRITICAL`).
+    prio_tier: AtomicU32,
+    /// Current scheduling weight (`1..=10000`, default 100).
+    weight: AtomicU32,
     /// A user-mode queue's pager object; leaked with the VM if the hardware kept the queue.
     map: ManuallyDrop<Option<VmObject<UqMap>>>,
     /// The live-queue charge against the creating uid (quota.rs); kept if the hardware kept
     /// the queue, since its slot stays taken.
     charge: Option<Charge>,
+    /// VRAM quota charge for this queue's CWSR save area (Gap 3).
+    cwsr_charge: Mutex<Option<Charge>>,
 }
 
 // SAFETY: the backend serialises its queue state (sc->lock, its own sx).
@@ -167,6 +178,9 @@ impl Drop for Queue {
                 if let Some(c) = self.charge.take() {
                     self.dev.state().quotas.uncharge(c);
                 }
+                if let Some(c) = self.cwsr_charge.get_mut().take() {
+                    self.dev.state().quotas.uncharge(c);
+                }
             }
             // The VM and the pages stay for good (si_client.c logged why).
             Err(_) => {}
@@ -191,9 +205,9 @@ fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> 
         return Err(EINVAL);
     }
     let user_mode = sys::ATRIUM_GPU_QUEUE_FLAG_USER_MODE as u32;
-    if a.flags & !user_mode != 0 || a.priority != 0 {
-        return Err(EINVAL); // one class (NORMAL) until the priority mapping lands
-    }
+    let privileged = unsafe { sys::amd_rs_priv_driver() } == 0;
+    let (tier, long_running) =
+        resolve_create_priority(a.priority, a.flags, privileged).map_err(ErrCode::from)?;
     let user = a.flags & user_mode != 0;
     // SAFETY: the kernel holds vm_fp for the duration of its fo_ioctl.
     let vm = unsafe { FileRef::<Vm>::from_file(vm_fp)? };
@@ -201,7 +215,7 @@ fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> 
         let allowed = if vm.minted {
             vm.allow_user_queues
         } else {
-            unsafe { sys::amd_rs_priv_driver() == 0 }
+            privileged
         };
         if !allowed {
             return Err(EPERM);
@@ -217,11 +231,42 @@ fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> 
     // One live queue more for the VM's quota account (quota.rs); given back when the queue goes.
     let charge = dev.state().quotas.charge_queue_for(dev, vm.account)?;
     let charged = ChargeGuard { dev, charge: Some(charge) };
+    let cwsr_bytes = cwsr_reserve_bytes(
+        si,
+        gfx,
+        dev.caps().vram_bytes,
+        dev.cwsr_ready(),
+        tier,
+        sys::ATRIUM_AMD_CWSR_SAVE_BYTES as u64,
+    );
+    let alloc_cwsr = cwsr_bytes != 0;
+    let cwsr_charge = if alloc_cwsr {
+        Some(dev.state().quotas.charge_for(dev, vm.account, true, cwsr_bytes)?)
+    } else {
+        None
+    };
+    let cwsr_guarded = ChargeGuard { dev, charge: cwsr_charge };
+    let weight = vm.sched_weight.load(Ordering::Relaxed);
+    let mes_params = mes_params_for(tier, weight);
+    let max_inflight = dev.state().quotas.max_inflight_for(vm.account);
     let map = if user { Some(user_map(dev)?) } else { None };
     let pages = map.as_ref().map(|m| (m.handle().ram.kva(), m.handle().ram.pa()));
     // On failure `map` drops: nothing mapped it yet, so its pages free.
     // No MES user queues (gpusim): a kernel-mode queue on the device's own queue.
-    let slot = if si { dev.uq_create(vm.as_c(), a.priority, gfx, pages)? } else if user {
+    let slot = if si {
+        dev.uq_create2(
+            vm.as_c(),
+            tier.as_u32(),
+            mes_params.mes_prio,
+            mes_params.proc_quantum_100ns,
+            mes_params.gang_quantum_100ns,
+            max_inflight,
+            long_running,
+            alloc_cwsr,
+            gfx,
+            pages,
+        )?
+    } else if user {
         return Err(EOPNOTSUPP);
     } else {
         SIM_SLOT
@@ -233,19 +278,26 @@ fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> 
         m.handle().slot.store(slot, Ordering::Relaxed);
     }
     // From here the Box owns the queue: on any failure its drop takes it off the GPU.
-    let q: Box<Queue> =
+    let mut q: Box<Queue> =
         Box::new(
             Queue {
                 dev,
                 vm: ManuallyDrop::new(vm),
                 slot,
                 engine,
+                gfx,
                 sim_seq: AtomicU64::new(0),
+                prio_tier: AtomicU32::new(tier.as_u32()),
+                weight: AtomicU32::new(weight),
                 map: ManuallyDrop::new(map),
                 charge: charged.take(),
+                cwsr_charge: Mutex::new(None),
             },
             M_WAITOK,
         );
+    // SAFETY: `q` lives in its pinned Box allocation until `Drop` after last close.
+    unsafe { mtx_init(Pin::new_unchecked(&q.cwsr_charge), c"amdqcwsr", None, None) };
+    *q.cwsr_charge.get_mut() = cwsr_guarded.take();
     let fd = kfile::install(q, (bindings::FREAD | bindings::FWRITE) as c_int)?;
     a.out_queue_fd = fd;
     Ok(())
@@ -299,6 +351,61 @@ fn user_map(dev: Dev) -> Result<VmObject<UqMap>> {
 }
 
 impl Queue {
+    pub fn dev(&self) -> Dev {
+        self.dev
+    }
+
+    pub fn set_sched(&self, new_tier: Option<PriorityTier>, new_weight: Option<u32>) -> Result<()> {
+        let tier = new_tier.unwrap_or_else(|| {
+            PriorityTier::from_u32(self.prio_tier.load(Ordering::Relaxed)).unwrap_or(PriorityTier::Normal)
+        });
+        let weight = new_weight.unwrap_or_else(|| self.weight.load(Ordering::Relaxed));
+        let params = mes_params_for(tier, weight);
+        if self.slot != SIM_SLOT {
+            let need_cwsr = cwsr_reserve_bytes(
+                true,
+                self.gfx,
+                self.dev.caps().vram_bytes,
+                self.dev.cwsr_ready(),
+                tier,
+                sys::ATRIUM_AMD_CWSR_SAVE_BYTES as u64,
+            );
+            if need_cwsr != 0 && mtx_lock(&self.cwsr_charge).is_none() {
+                let charge = self.dev.state().quotas.charge_for(
+                    self.dev,
+                    self.vm.account,
+                    true,
+                    need_cwsr,
+                )?;
+                let cwsr_guard = ChargeGuard { dev: self.dev, charge: Some(charge) };
+                self.dev.uq_attach_cwsr(self.slot, need_cwsr)?;
+                let mut g = mtx_lock(&self.cwsr_charge);
+                if g.is_none() {
+                    *g = cwsr_guard.take();
+                }
+            }
+            self.dev.uq_set_sched(
+                self.slot,
+                tier.as_u32(),
+                params.mes_prio,
+                params.proc_quantum_100ns,
+                params.gang_quantum_100ns,
+                weight,
+            )?;
+        }
+        self.prio_tier.store(tier.as_u32(), Ordering::Relaxed);
+        self.weight.store(weight, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn set_watchdog(&self, ns: u64) -> Result<()> {
+        if self.slot != SIM_SLOT {
+            self.dev.uq_set_watchdog(self.slot, ns)
+        } else {
+            Ok(())
+        }
+    }
+
     /// QUEUE_MAP2: the mmap layout of a user-mode queue.
     fn map_info(&self, a: &mut sys::atrium_gpu_queue_map2) -> Result<()> {
         if a.struct_size as usize != size_of::<sys::atrium_gpu_queue_map2>() || a._reserved != 0 {
@@ -397,9 +504,14 @@ impl Queue {
             a.out_seqno = self.sim_seq.fetch_add(1, Ordering::Relaxed) + 1;
             return Ok(());
         }
-        a.out_seqno = self
-            .dev
-            .uq_submit_multi(self.slot, a.blob_va, dw, &out_ptrs[..n_out], &out_vals[..n_out])?;
+        a.out_seqno = self.dev.uq_submit_multi(
+            self.slot,
+            a.blob_va,
+            dw,
+            &out_ptrs[..n_out],
+            &out_vals[..n_out],
+            a.deadline_ns as u64,
+        )?;
         Ok(())
     }
 }

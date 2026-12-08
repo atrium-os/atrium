@@ -2198,7 +2198,8 @@ uq_mqd_init(struct uqp *u, u_int p)
  */
 static int
 uq_add_raw(struct mes *m, struct amd_vm12 *vm, uint64_t gva, uint32_t pid,
-    uint32_t db, uint32_t prio, uint32_t qtype)
+    uint32_t db, uint32_t prio, uint64_t proc_quantum, uint64_t gang_quantum,
+    uint32_t qtype)
 {
 	uint32_t pkt[API_DW];
 	uint8_t *b = (uint8_t *)pkt;
@@ -2209,9 +2210,9 @@ uq_add_raw(struct mes *m, struct amd_vm12 *vm, uint64_t gva, uint32_t pid,
 	put64(b, AQ_PTB, amd_gmc12_vm_pd_addr(vm));
 	put64(b, AQ_VA_START, 0);
 	put64(b, AQ_VA_END, (1ull << 36) - 1);		/* max_pfn - 1 */
-	put64(b, AQ_PROC_QUANTUM, 100000);		/* 10 ms */
+	put64(b, AQ_PROC_QUANTUM, proc_quantum != 0 ? proc_quantum : 100000);
 	put64(b, AQ_PROC_CTX, gva + UQ_G_PROC);
-	put64(b, AQ_GANG_QUANTUM, 10000);		/* 1 ms */
+	put64(b, AQ_GANG_QUANTUM, gang_quantum != 0 ? gang_quantum : 10000);
 	put64(b, AQ_GANG_CTX, gva + UQ_G_GANG);
 	put32(b, AQ_INPROC_PRIO, prio);
 	put32(b, AQ_GANG_PRIO, prio);
@@ -2265,7 +2266,7 @@ static int
 uq_add(struct mes *m, struct uqp *u, u_int p)
 {
 	return (uq_add_raw(m, &u->vm, u->gva, 0x100 + p, UQ_DOORBELL(p), 1,
-	    QUEUE_TYPE_COMPUTE));
+	    100000, 10000, QUEUE_TYPE_COMPUTE));
 }
 
 static int
@@ -2583,6 +2584,13 @@ struct amd_uq {
 	uint32_t qtype;		/* QUEUE_TYPE_GFX or _COMPUTE, for MES */
 	uint8_t	*xpg;		/* gfx: shadow + CSA pages, or NULL */
 	vm_paddr_t xpg_pa;
+	uint32_t prio;		/* MES inproc/gang priority */
+	uint64_t proc_quantum;	/* 100 ns units */
+	uint64_t gang_quantum;	/* 100 ns units */
+	uint64_t cwsr_vram_off;	/* CWSR save area VRAM offset, or 0 */
+	uint64_t cwsr_bytes;	/* mapped CWSR save area size, or 0 */
+	uint64_t cwsr_va;	/* CWSR GPU-VA in client VM */
+	bool	 suspended;	/* held suspended by Gap 5 VRAM eviction */
 };
 
 static bool
@@ -2845,6 +2853,10 @@ uq2_unmap_vm(struct amd_uq *q, u_int kvmid)
 		for (i = 0; i < UQ2_XPAGES; i++)
 			(void)amd_gmc12_vm_unmap(q->vm, q->va + UQ2_SHADOW +
 			    i * PAGE_SIZE);
+	if (q->cwsr_bytes != 0 && q->cwsr_va != 0)
+		for (i = 0; i < q->cwsr_bytes / PAGE_SIZE; i++)
+			(void)amd_gmc12_vm_unmap(q->vm, q->cwsr_va +
+			    (uint64_t)i * PAGE_SIZE);
 	/* Every MES VMID may hold a translation of these pages (6b: the VM
 	 * is bound to no kernel VMID; `kvmid` is the driver's VM id). */
 	(void)kvmid;
@@ -2875,16 +2887,21 @@ uq2_free(struct amd_uq *q, u_int kvmid)
  */
 int
 amd_mes12_uq_create(struct mes *m, struct amd_vm12 *vm, u_int kvmid,
-    u_int slot, uint64_t va, uint32_t prio, bool gfx, uint8_t *upg,
-    vm_paddr_t upa, struct amd_uq **out)
+    u_int slot, uint64_t va, uint32_t prio, uint64_t proc_quantum,
+    uint64_t gang_quantum, uint64_t cwsr_vram_off, uint64_t cwsr_bytes,
+    uint64_t cwsr_va, bool gfx, uint8_t *upg, vm_paddr_t upa,
+    struct amd_uq **out)
 {
 	struct amd_gart *gt = m->gt;
 	struct amd_uq *q;
-	u_int i;
+	u_int i, cwsr_pages;
 	int err;
 
 	*out = NULL;
 	if (slot >= AMD_UQ_SLOTS || (va & PAGE_MASK) != 0)
+		return (EINVAL);
+	if (cwsr_bytes != 0 && ((cwsr_bytes & PAGE_MASK) != 0 ||
+	    (cwsr_va & PAGE_MASK) != 0))
 		return (EINVAL);
 	if (upg != NULL && !m->udb_registered)
 		return (ENXIO);
@@ -2896,6 +2913,12 @@ amd_mes12_uq_create(struct mes *m, struct amd_vm12 *vm, u_int kvmid,
 	q->slot = slot;
 	q->gfx = gfx;
 	q->qtype = gfx ? QUEUE_TYPE_GFX : QUEUE_TYPE_COMPUTE;
+	q->prio = prio;
+	q->proc_quantum = proc_quantum != 0 ? proc_quantum : 100000;
+	q->gang_quantum = gang_quantum != 0 ? gang_quantum : 10000;
+	q->cwsr_vram_off = cwsr_vram_off;
+	q->cwsr_bytes = cwsr_bytes;
+	q->cwsr_va = cwsr_va;
 	q->user = upg != NULL;
 	q->db = q->user ? AMD_UQ_DOORBELL_USER(slot) : gfx ?
 	    AMD_UQ_GFX_DOORBELL(slot) : AMD_UQ_DOORBELL(slot);
@@ -2952,21 +2975,31 @@ amd_mes12_uq_create(struct mes *m, struct amd_vm12 *vm, u_int kvmid,
 			    i * PAGE_SIZE, q->xpg_pa + i * PAGE_SIZE,
 			    AMD_VM_READ | AMD_VM_WRITE)) != 0)
 				goto fail;
+	if (cwsr_bytes != 0) {
+		cwsr_pages = (u_int)(cwsr_bytes / PAGE_SIZE);
+		for (i = 0; i < cwsr_pages; i++)
+			if ((err = amd_gmc12_vm_map(vm, cwsr_va +
+			    (uint64_t)i * PAGE_SIZE, gt->vram_base_offset +
+			    cwsr_vram_off + (uint64_t)i * PAGE_SIZE,
+			    AMD_VM_READ | AMD_VM_WRITE | AMD_VM_VRAM)) != 0)
+				goto fail;
+	}
 	/* A walk by another queue of the VM may have cached what these
 	 * pages replaced: flush every MES VMID (6b: no kernel VMID). */
 	for (i = 8; i < 16; i++)
 		if ((err = amd_gmc12_vm_flush(gt, i)) != 0)
 			goto fail;
 
-	if (gfx)
+	if (gfx) {
 		uq_gfx_mqd_build(q->g + UQ_G_MQD, q->gva + UQ_G_MQD,
 		    va + UQ2_RING, va + UQ2_WB, va + UQ2_SHADOW, va + UQ2_CSA,
 		    q->db);
-	else
+		((uint32_t *)(q->g + UQ_G_MQD))[GMQD_QUEUE_PRIORITY] = prio;
+	} else
 		uq_mqd_build(q->g + UQ_G_MQD, q->gva + UQ_G_MQD,
 		    va + UQ2_RING, va + UQ2_EOP, va + UQ2_WB, q->db);
 	if ((err = uq_add_raw(m, vm, q->gva, UQ2_PID(slot), q->db,
-	    prio, q->qtype)) != 0)
+	    prio, q->proc_quantum, q->gang_quantum, q->qtype)) != 0)
 		goto fail;
 	q->added = true;
 	device_printf(m->sc->dev, "uq%u: added%s%s: VM base %#jx, queue pages "
@@ -3514,10 +3547,143 @@ amd_mes12_uq_evict(struct amd_uq *q)
 }
 
 int
+amd_mes12_uq_attach_cwsr(struct amd_uq *q, uint64_t cwsr_vram_off,
+    uint64_t cwsr_bytes, uint64_t cwsr_va)
+{
+	struct mes *m;
+	struct amd_gart *gt;
+	u_int i, mapped = 0, pages;
+	int err;
+
+	if (q == NULL || q->m == NULL || q->vm == NULL || q->gfx)
+		return (EINVAL);
+	if (q->cwsr_bytes != 0)
+		return (0);
+	if (cwsr_bytes == 0 || (cwsr_bytes & PAGE_MASK) != 0 ||
+	    (cwsr_va & PAGE_MASK) != 0)
+		return (EINVAL);
+	m = q->m;
+	gt = m->gt;
+	pages = (u_int)(cwsr_bytes / PAGE_SIZE);
+	for (i = 0; i < pages; i++) {
+		err = amd_gmc12_vm_map(q->vm, cwsr_va + (uint64_t)i * PAGE_SIZE,
+		    gt->vram_base_offset + cwsr_vram_off +
+		    (uint64_t)i * PAGE_SIZE,
+		    AMD_VM_READ | AMD_VM_WRITE | AMD_VM_VRAM);
+		if (err != 0)
+			goto rollback;
+		mapped++;
+	}
+	for (i = 8; i < 16; i++) {
+		err = amd_gmc12_vm_flush(gt, i);
+		if (err != 0)
+			goto rollback;
+	}
+	q->cwsr_vram_off = cwsr_vram_off;
+	q->cwsr_bytes = cwsr_bytes;
+	q->cwsr_va = cwsr_va;
+	return (0);
+rollback:
+	for (i = 0; i < mapped; i++)
+		(void)amd_gmc12_vm_unmap(q->vm,
+		    cwsr_va + (uint64_t)i * PAGE_SIZE);
+	return (err);
+}
+
+int
+amd_mes12_uq_reconfigure(struct amd_uq *q, uint32_t prio,
+    uint64_t proc_quantum, uint64_t gang_quantum)
+{
+	struct mes *m = q->m;
+	int err;
+
+	if (!q->added)
+		return (ENXIO);
+	if (q->suspended) {
+		err = amd_mes12_uq_resume_hold(q);
+		if (err != 0)
+			return (err);
+	}
+	err = uq_remove_raw(m, q->gva, q->db, q->qtype);
+	if (err != 0)
+		return (err);
+	q->added = false;
+	if (q->gfx)
+		((uint32_t *)(q->g + UQ_G_MQD))[GMQD_QUEUE_PRIORITY] = prio;
+	q->prio = prio;
+	q->proc_quantum = proc_quantum != 0 ? proc_quantum : 100000;
+	q->gang_quantum = gang_quantum != 0 ? gang_quantum : 10000;
+	err = uq_add_raw(m, q->vm, q->gva, UQ2_PID(q->slot), q->db, prio,
+	    q->proc_quantum, q->gang_quantum, q->qtype);
+	if (err == 0)
+		q->added = true;
+	return (err);
+}
+
+int
+amd_mes12_uq_suspend_hold(struct amd_uq *q)
+{
+	struct mes *m = q->m;
+	uint32_t pkt[API_DW], v;
+	uint8_t *b = (uint8_t *)pkt;
+	int serr, us;
+
+	if (!q->added)
+		return (0);
+	if (q->suspended)
+		return (0);
+	v = ++m->suspend_seq;
+	memset(pkt, 0, sizeof(pkt));
+	pkt[0] = HDR_SUSPEND;
+	put64(b, SU_GANG_CTX, q->gva + UQ_G_GANG);
+	put64(b, SU_FENCE_ADDR, m->va + BLK_WB(0) + WB_SUSPEND_FENCE);
+	put32(b, SU_FENCE_VALUE, v);
+	serr = mes_api(m, 0, pkt, SU_API_STATUS, "SUSPEND (evict hold)");
+	for (us = 0; serr == 0 && us < UQ2_SUSPEND_WAIT_US &&
+	    (uint32_t)*p64(m, BLK_WB(0) + WB_SUSPEND_FENCE) != v; us += 10)
+		DELAY(10);
+	if (serr != 0)
+		return (serr);
+	if ((uint32_t)*p64(m, BLK_WB(0) + WB_SUSPEND_FENCE) != v) {
+		(void)amd_mes12_uq_resume_hold(q);
+		return (ETIMEDOUT);
+	}
+	q->suspended = true;
+	return (0);
+}
+
+int
+amd_mes12_uq_resume_hold(struct amd_uq *q)
+{
+	struct mes *m = q->m;
+	uint32_t pkt[API_DW];
+	uint8_t *b = (uint8_t *)pkt;
+	int err;
+
+	if (!q->added || !q->suspended)
+		return (0);
+	memset(pkt, 0, sizeof(pkt));
+	pkt[0] = HDR_RESUME;
+	put64(b, RS_GANG_CTX, q->gva + UQ_G_GANG);
+	err = mes_api(m, 0, pkt, RS_API_STATUS, "RESUME (evict hold)");
+	if (err == 0)
+		q->suspended = false;
+	return (err);
+}
+
+bool
+amd_mes12_uq_suspended(struct amd_uq *q)
+{
+	return (q != NULL && q->suspended);
+}
+
+int
 amd_mes12_uq_destroy(struct amd_uq *q, u_int kvmid)
 {
 	int err;
 
+	if (q->suspended)
+		(void)amd_mes12_uq_resume_hold(q);
 	if ((err = amd_mes12_uq_evict(q)) != 0)
 		return (err);
 	uq2_free(q, kvmid);

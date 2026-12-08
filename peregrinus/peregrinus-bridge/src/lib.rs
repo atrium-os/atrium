@@ -8,6 +8,7 @@ pub mod lyra;
 pub mod mock_guest;
 pub mod monstrator;
 pub mod pixel;
+pub mod shm;
 pub mod tabula;
 
 pub use cli::{run_cli_bundle, CliGuestBackend};
@@ -31,6 +32,10 @@ pub use monstrator::{
 pub use pixel::{
     convert_to_rgba8, extract_subrect_rgba8, plan_horizontal_bands, HorizontalBand, TextureBudget,
     MAX_BAND_BYTES, MAX_TEXTURE_BYTES,
+};
+pub use shm::{
+    validate_shm_fd_metadata, SealedShmBuffer, ShmSlotRing, MAX_RING_BUFFERS, MIN_RING_BUFFERS,
+    REQUIRED_SHM_SEALS,
 };
 pub use tabula::{
     default_socket_path as default_tabula_socket, TabulaClient, JAILED_TABULA_SOCKET,

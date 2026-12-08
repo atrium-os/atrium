@@ -296,3 +296,90 @@ pub fn cap_change(cur: u32, want: u32, since_last_ms: u64, l: &Limits) -> bool {
     }
     since_last_ms >= CAP_MIN_INTERVAL_MS && want.abs_diff(cur) >= CAP_HYSTERESIS_W
 }
+
+/// Thermal trip threshold on R9700 / SMU 14.0.x (matches `SI_HOT_C` in `smu.c`).
+pub const SI_HOT_C: u16 = 95;
+/// Submission-inactivity drop threshold (ms) decoupled from open-VM `gfx_holds` (game-mode.md §6.4).
+pub const SUBMIT_INACTIVITY_MS: u32 = 2000;
+
+/// Inputs to the driver-internal adaptive SMU clock/workload policy (C layout matches
+/// `struct atrium_gpu_adaptive_input` in `atrium_gpu_amd.h`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AdaptiveInput {
+    pub lease_active: u32,
+    pub throttle_mask: u32,
+    pub dpm_min_mhz: u32,
+    pub dpm_max_mhz: u32,
+    pub cfg_soft_min_mhz: u32,
+    pub since_submit_ms: u32,
+    pub in_flight_depth: u32,
+    pub energy_cap_limited: u32,
+    pub hotspot_c: u16,
+    pub gfx_busy_pct: u8,
+    pub _pad: u8,
+}
+
+/// Outputs from the driver-internal adaptive SMU clock/workload policy (C layout matches
+/// `struct atrium_gpu_adaptive_output` in `atrium_gpu_amd.h`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdaptiveOutput {
+    pub workload_mask: u32,
+    pub soft_min_mhz: u32,
+    pub allow_gfxoff: u32,
+    pub demanding: u32,
+}
+
+/// Compute the demand-adaptive workload mask (`COMPUTE = 0x20` alone, never `FULL_SCREEN_3D = 0x02`),
+/// bounded DPM soft-min floor inside `[dpm_min_mhz, dpm_max_mhz]`, and `AllowGfxOff` policy.
+///
+/// Safety invariants (game-mode.md §6.4):
+/// - Thermal (`hotspot_c >= SI_HOT_C`), PPT/current throttle, or binding `energy_cap_limited`
+///   unconditionally drop to `dpm_min_mhz`, `DEFAULT (0x01)`, and `allow_gfxoff = 1`.
+/// - Missing/expired lease or `since_submit_ms >= 2000` drop cleanly regardless of open-VM holds.
+/// - Light 2D demand keeps `soft_min_mhz == dpm_min_mhz` with `COMPUTE (0x20)`.
+pub fn adaptive_step(input: &AdaptiveInput) -> AdaptiveOutput {
+    let default_wl = workload_mask_smu14(Profile::Default);
+    let min = input.dpm_min_mhz;
+    let max = input.dpm_max_mhz;
+    let valid_bounds = min != 0 && max >= min;
+
+    let hot = input.hotspot_c != UNKNOWN && input.hotspot_c >= SI_HOT_C;
+    let hw_throttled =
+        input.throttle_mask & (throttle::THERMAL | throttle::POWER | throttle::CURRENT) != 0;
+    let throttled = hot || hw_throttled || input.energy_cap_limited != 0;
+    let active = input.lease_active != 0 && input.since_submit_ms < SUBMIT_INACTIVITY_MS && !throttled;
+
+    if !active {
+        return AdaptiveOutput {
+            workload_mask: default_wl,
+            soft_min_mhz: if valid_bounds { min } else { 0 },
+            allow_gfxoff: 1,
+            demanding: 0,
+        };
+    }
+
+    let demanding =
+        input.in_flight_depth >= 2 || (input.gfx_busy_pct != 0xff && input.gfx_busy_pct >= 50);
+    let soft_min_mhz = if !valid_bounds {
+        0
+    } else if !demanding {
+        min
+    } else {
+        let stepped = min + ((max - min) * 2) / 3;
+        let capped = if input.cfg_soft_min_mhz >= min && input.cfg_soft_min_mhz <= max {
+            stepped.min(input.cfg_soft_min_mhz)
+        } else {
+            stepped
+        };
+        clamp_soft_min_mhz(capped, min, max)
+    };
+
+    AdaptiveOutput {
+        workload_mask: workload_mask_smu14(Profile::Active3dCompute),
+        soft_min_mhz,
+        allow_gfxoff: 0,
+        demanding: demanding as u32,
+    }
+}

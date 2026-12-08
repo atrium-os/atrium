@@ -30,6 +30,8 @@ pub mod defer;
 pub mod queue;
 #[path = "../rs/quota.rs"]
 pub mod quota;
+#[path = "../rs/sched_policy.rs"]
+pub mod sched_policy;
 #[path = "../rs/pending.rs"]
 pub mod pending;
 #[path = "../rs/uqueue.rs"]

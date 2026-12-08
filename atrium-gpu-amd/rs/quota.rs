@@ -41,6 +41,7 @@ pub struct Limits {
     pub vram_bytes: Option<u64>,
     pub sys_bytes: Option<u64>,
     pub max_queues: Option<u64>,
+    pub max_inflight: Option<u32>,
 }
 
 /// One uid or jail's charges, in bytes (whole pages) / queue counts.
@@ -85,6 +86,7 @@ impl Account {
         self.limits.vram_bytes.is_some()
             || self.limits.sys_bytes.is_some()
             || self.limits.max_queues.is_some()
+            || self.limits.max_inflight.is_some()
     }
 
     fn effective_limit(&self, dev: Dev, kind: Kind) -> u64 {
@@ -119,6 +121,11 @@ impl Quotas {
         self.charge_kind(dev, key, kind, bytes)
     }
 
+    /// Key for an existing charge.
+    pub fn charge_key(c: &Charge) -> AccountKey {
+        c.key
+    }
+
     /// Charge one live queue to the calling thread's uid, or EDQUOT over its cap.
     pub fn charge_queue(&self, dev: Dev) -> Result<Charge> {
         self.charge_queue_for(dev, AccountKey::Uid(dev.cur_ruid()))
@@ -145,8 +152,16 @@ impl Quotas {
             vram_bytes: if q.vram_bytes > 0 { Some(q.vram_bytes) } else { None },
             sys_bytes: if q.system_bytes > 0 { Some(q.system_bytes) } else { None },
             max_queues: if q.max_queues > 0 { Some(q.max_queues as u64) } else { None },
+            max_inflight: if q.max_inflight > 0 { Some(q.max_inflight) } else { None },
         };
         prune(&mut head);
+    }
+
+    /// Effective per-queue in-flight submission cap for `key` (Gap 8).
+    pub fn max_inflight_for(&self, key: AccountKey) -> u32 {
+        let mut head = sx_xlock(&self.0);
+        let q_cap = find(&mut head, key).and_then(|a| a.limits.max_inflight).unwrap_or(0);
+        crate::sched_policy::effective_max_inflight(q_cap, sys::ATRIUM_AMD_MAX_PENDING as u32)
     }
 
     pub fn query_usage(&self, dev: Dev, key: AccountKey) -> (sys::atrium_gpu_quota, sys::atrium_gpu_quota) {
@@ -160,6 +175,7 @@ impl Quotas {
                     vram_bytes: Some(a.effective_limit(dev, Kind::Vram)),
                     sys_bytes: Some(a.effective_limit(dev, Kind::Sys)),
                     max_queues: Some(a.effective_limit(dev, Kind::Queue)),
+                    max_inflight: a.limits.max_inflight,
                 },
             ),
             None => (
@@ -170,6 +186,7 @@ impl Quotas {
                     vram_bytes: Some(dev.quota_limit(true)),
                     sys_bytes: Some(dev.quota_limit(false)),
                     max_queues: Some(dev.queue_limit()),
+                    max_inflight: None,
                 },
             ),
         };
@@ -189,7 +206,10 @@ impl Quotas {
             max_vms: 0,
             max_queues: lim.max_queues.unwrap_or(0) as u32,
             max_syncobjs: 0,
-            max_inflight: sys::ATRIUM_AMD_MAX_PENDING as u32,
+            max_inflight: crate::sched_policy::effective_max_inflight(
+                lim.max_inflight.unwrap_or(0),
+                sys::ATRIUM_AMD_MAX_PENDING as u32,
+            ),
         };
         (used, limit)
     }

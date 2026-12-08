@@ -360,6 +360,14 @@ impl<'a> Backend<'a> {
         }
     }
 
+    /// Propagate window `owner_uid` values into per-window `WinVm` registrations so Game Mode
+    /// elevates the active game's `WinVm` to Tier U0 instead of leaving it under UID 0.
+    pub fn set_window_owners(&mut self, owners: HashMap<u32, u32>) {
+        if let Backend::Gpu(g) = self {
+            g.set_window_owners(owners);
+        }
+    }
+
     /// GPU renderer: a window's raster finished and is not on screen yet.
     pub fn raster_landed(&self) -> bool {
         matches!(self, Backend::Gpu(g) if g.raster_landed())
@@ -910,6 +918,8 @@ pub struct GpuCompute<'a> {
     ring: Ring<'a>,
     /// Each window's VM and what it holds, by window id.
     wins: HashMap<u32, WinVm<'a>>,
+    /// Known `window_id -> owner_uid` for Game Mode GPU priority registration.
+    win_owners: HashMap<u32, u32>,
     /// Retained renderer outputs imported into frescod's compositor VM.
     /// Dropping a `Bo` triggers `VM_UNBIND` (via its dup'd VM fd) and closes
     /// the imported BO fd deterministically on compositor retirement.
@@ -951,6 +961,17 @@ pub struct GpuCompute<'a> {
     /// Submits of a frame's own work so far: a slice timed while none went
     /// ran alone, and its time is the GPU's.
     fg_submits: u64,
+    /// RAII registration id for compositor CRITICAL queue isolation (Gap 7).
+    _compositor_ctx: GpuCtxGuard,
+}
+
+/// RAII handle unregistering a VM/queue from `game_mode` on drop (Gap 7).
+struct GpuCtxGuard(u64);
+
+impl Drop for GpuCtxGuard {
+    fn drop(&mut self) {
+        crate::game_mode::unregister_gpu_context(self.0);
+    }
 }
 
 /// A window's raster on the GPU, not finished yet: compose keeps showing
@@ -1038,6 +1059,10 @@ struct WinVm<'a> {
     seq: u64,
     /// The pixel-mode drawing (`Pixels::gen`) the front surface holds.
     pixel_gen: Option<u64>,
+    /// Window owner UID for Gap 7 / Game Mode GPU priority tracking.
+    owner_uid: u32,
+    /// Gap 7: per-window scene VM registered as a non-compositor app context.
+    _ctx_guard: GpuCtxGuard,
 }
 
 impl<'a> WinVm<'a> {
@@ -1046,8 +1071,22 @@ impl<'a> WinVm<'a> {
     /// until the BO goes, so sharing one long-lived BO into every window VM
     /// kept each closed window's VM alive until exit (R9700 run fc-70bb02c3:
     /// ENOSPC once the kernel's VMs ran out, and a BO binds into at most 8).
-    fn new(gpu: &'a atrium_gpu::amd::Gpu, main: &Vm<'a>, arch: &dyn fresco_compute::gpu::Arch, w: u32, h: u32) -> std::io::Result<Self> {
+    fn new(
+        gpu: &'a atrium_gpu::amd::Gpu,
+        main: &Vm<'a>,
+        arch: &dyn fresco_compute::gpu::Arch,
+        w: u32,
+        h: u32,
+        owner_uid: u32,
+    ) -> std::io::Result<Self> {
+        use std::os::fd::AsRawFd;
         let vm = gpu.create_vm()?;
+        let _ctx_guard = GpuCtxGuard(crate::game_mode::register_gpu_context(
+            owner_uid,
+            vm.as_raw_fd(),
+            None,
+            ENGINE_GFX,
+        ));
         let bytes = (w as u64 * h as u64 * 4).next_multiple_of(4096);
         let surfaces = [vm.alloc(bytes, BO_VRAM)?, vm.alloc(bytes, BO_VRAM)?];
         let code = code_bo(&vm, arch)?;
@@ -1073,6 +1112,8 @@ impl<'a> WinVm<'a> {
             seq: 0,
             pixel_gen: None,
             vm,
+            owner_uid,
+            _ctx_guard,
         })
     }
 }
@@ -1169,8 +1210,13 @@ fn run<'a>(vm: &Vm<'a>, ring: &Ring<'a>, ib: &dyn fresco_compute::gpu::Stream, s
 
 impl<'a> GpuCompute<'a> {
     pub fn new(vm: &'a Vm<'a>, arch: Box<dyn fresco_compute::gpu::Arch>, width: u32, height: u32) -> Result<Self> {
+        use std::os::fd::AsRawFd;
         // frescod's own copy of the code (compose); each window VM has its
         // own (WinVm::new).
+        let _compositor_ctx = GpuCtxGuard(crate::game_mode::register_compositor_queue(
+            vm.as_raw_fd(),
+            None,
+        ));
         let code = code_bo(vm, &*arch)?;
         let staging = vm.alloc_readonly(1 << 20, 0)?;
         let ring = Ring::new(vm)?;
@@ -1188,6 +1234,7 @@ impl<'a> GpuCompute<'a> {
             staging,
             ring,
             wins: HashMap::new(),
+            win_owners: HashMap::new(),
             imported_outputs: HashMap::new(),
             version: HashMap::new(),
             changes: HashMap::new(),
@@ -1203,6 +1250,7 @@ impl<'a> GpuCompute<'a> {
             bg: None,
             bg_last: 0,
             fg_submits: 0,
+            _compositor_ctx,
         })
     }
 
@@ -1337,6 +1385,24 @@ impl<'a> GpuCompute<'a> {
         Ok(())
     }
 
+    pub fn set_window_owners(&mut self, owners: HashMap<u32, u32>) {
+        use std::os::fd::AsRawFd;
+        for (id, wvm) in &mut self.wins {
+            if let Some(&uid) = owners.get(id) {
+                if wvm.owner_uid != uid {
+                    wvm.owner_uid = uid;
+                    wvm._ctx_guard = GpuCtxGuard(crate::game_mode::register_gpu_context(
+                        uid,
+                        wvm.vm.as_raw_fd(),
+                        None,
+                        ENGINE_GFX,
+                    ));
+                }
+            }
+        }
+        self.win_owners = owners;
+    }
+
     /// Apply the frame's uploads, give each window a VM and a surface of its
     /// size, and pack each window's scene; `submit` records and runs it.
     fn prepare(&mut self, f: ScreenInput) -> Result<()> {
@@ -1359,7 +1425,8 @@ impl<'a> GpuCompute<'a> {
             if self.wins.get(&w.id).is_none_or(|v| v.size != (sw, sh)) {
                 // New, or resized: a fresh VM and surface (its contents are gone).
                 self.wins.remove(&w.id);
-                self.wins.insert(w.id, WinVm::new(gpu, self.vm, &*self.arch, sw, sh)?);
+                let owner_uid = self.win_owners.get(&w.id).copied().unwrap_or(0);
+                self.wins.insert(w.id, WinVm::new(gpu, self.vm, &*self.arch, sw, sh, owner_uid)?);
                 *self.version.entry(w.id).or_insert(0) += 1;
                 self.changes.remove(&w.id);
                 self.composed.clear();

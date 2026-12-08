@@ -188,6 +188,23 @@ pub unsafe extern "C" fn atrium_gpu_power_idle_suspicious(t: *const power::Telem
     power::idle_suspicious(unsafe { &*t }) as i32
 }
 
+/// # Safety
+/// `inp` points to a readable `struct atrium_gpu_adaptive_input` and `out` to a writable
+/// `struct atrium_gpu_adaptive_output`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atrium_gpu_power_adaptive_step(
+    inp: *const power::AdaptiveInput,
+    out: *mut power::AdaptiveOutput,
+) {
+    if inp.is_null() || out.is_null() {
+        return;
+    }
+    // SAFETY: per the contract above.
+    let res = power::adaptive_step(unsafe { &*inp });
+    // SAFETY: `out` is non-null and writable per the contract above.
+    unsafe { *out = res };
+}
+
 /// The RS64 program start address (`ucode_start_addr`, 64-bit) of a PFP, ME
 /// or MEC image (`gfx_firmware_header_v2_0`). 0 ok, -1 refused.
 ///

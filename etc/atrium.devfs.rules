@@ -55,6 +55,8 @@ add include $devfsrules_hide_all
 add include $devfsrules_unhide_basic
 add path 'atrium-gpu0' unhide
 add path 'atrium-gpu0' mode 0666
+add path 'atrium-gpu0sched' unhide
+add path 'atrium-gpu0sched' mode 0666
 add path 'atrium-display0' unhide
 add path 'atrium-display0' mode 0666
 

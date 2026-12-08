@@ -9,17 +9,19 @@ use aqueduct::{classes::CLASS_DISPLAY, flag, Connection as AqConn, MAX_PAYLOAD};
 use fresco_client::Connection as FrescoConn;
 use fresco_protocol::{
     control, decode, encode, popup_align, popup_side, InputKeyEvent, InputPointerButtonEvent,
-    InputPointerMotionEvent, InputPointerScrollEvent, PopupPlacedEvent, SlotSetPayload,
-    SlotUpdateRegionPayload, WindowCloseRequestedEvent, WindowCreateReply,
-    WindowFocusChangedEvent, WindowPresentDamagePayload, WindowResizedEvent,
+    InputPointerMotionEvent, InputPointerScrollEvent, PopupPlacedEvent, SlotReleasedEvent,
+    SlotSetPayload, SlotSetShmPayload, SlotUpdateRegionPayload, WindowCloseRequestedEvent,
+    WindowCreateReply, WindowFocusChangedEvent, WindowPresentDamagePayload, WindowResizedEvent,
     WindowSetTitlePayload,
 };
+use peregrinus_bridge::shm::{REQUIRED_SHM_SEALS, SHM_SEAL_GROW, SHM_SEAL_SHRINK};
 use peregrinus_bridge::{
     convert_to_rgba8, encode_vaud, open_url_on_stream, plan_horizontal_bands, pump_vaud_stream,
-    run_cli_bundle, run_mock_guest_on_stream, validate_http_url, AudioSink, BridgeError,
-    ClipboardOutcome, FrescoBridge, FrescoBridgeConfig, MockCliGuestBackend, MockGuestScenario,
-    SilenceSink, SliceGuestMemory, TabulaClient, TextureBudget, VaudRecord, MAX_BAND_BYTES,
-    MAX_TEXTURE_BYTES,
+    run_cli_bundle, run_mock_guest_on_stream, validate_http_url, validate_shm_fd_metadata,
+    AudioSink, BridgeError, ClipboardOutcome, FrescoBridge, FrescoBridgeConfig,
+    MockCliGuestBackend, MockGuestScenario, SealedShmBuffer, ShmSlotRing, SilenceSink,
+    SliceGuestMemory, TabulaClient, TextureBudget, VaudRecord, MAX_BAND_BYTES,
+    MAX_RING_BUFFERS, MAX_TEXTURE_BYTES, MIN_RING_BUFFERS,
 };
 use peregrinus_manifest::PeregrinusManifest;
 use peregrinus_wire::{
@@ -965,4 +967,210 @@ fn _unused_silence_check(_m: HashMap<u32, u32>) {
             side: 0,
         },
     );
+}
+
+#[test]
+fn zero_copy_shm_slot_double_and_triple_buffer_with_ev_slot_released() {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let (client_s, server_s) = UnixStream::pair().unwrap();
+    client_s
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    server_s
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    let (tx, rx) = mpsc::channel::<(SlotSetShmPayload, Vec<u8>)>();
+    let (all_ops_tx, all_ops_rx) = mpsc::channel::<u16>();
+    let server_thread = thread::spawn(move || {
+        let mut conn = AqConn::wrap(server_s).unwrap();
+        let mut next_win = 10u32;
+        loop {
+            match conn.recv_message() {
+                Ok(msg) => {
+                    let _ = all_ops_tx.send(msg.op);
+                    match msg.op {
+                        control::OP_WINDOW_CREATE => {
+                            let id = next_win;
+                            next_win += 1;
+                            let reply = encode(&WindowCreateReply {
+                                window_id: id,
+                                scale_milli: 1000,
+                            })
+                            .unwrap();
+                            let _ = conn.send_message(CLASS_DISPLAY, msg.op, flag::IS_RESPONSE, &reply);
+                        }
+                        control::OP_SLOT_SET_SHM => {
+                            let p: SlotSetShmPayload = decode(&msg.payload).unwrap();
+                            let fds = conn.take_fds(1).expect("OP_SLOT_SET_SHM must pass 1 fd");
+                            assert_eq!(fds.len(), 1);
+                            let mut file = std::fs::File::from(fds.into_iter().next().unwrap());
+                            let meta_len = file.metadata().unwrap().len();
+                            assert_eq!(meta_len, p.byte_len);
+                            file.seek(SeekFrom::Start(0)).unwrap();
+                            let mut buf = vec![0u8; p.byte_len as usize];
+                            file.read_exact(&mut buf).unwrap();
+                            let _ = tx.send((p.clone(), buf));
+                            // Immediately release buffer 0 & 1 once read so producer can reuse ring.
+                            if p.seq == 1 || p.seq == 2 {
+                                let rel = SlotReleasedEvent {
+                                    window_id: u32::from(msg.flags),
+                                    slot_id: p.slot_id,
+                                    buffer_index: p.buffer_index,
+                                    seq: p.seq,
+                                };
+                                let _ = conn.send_message(
+                                    CLASS_DISPLAY,
+                                    control::EV_SLOT_RELEASED,
+                                    flag::ASYNC_EVENT,
+                                    &encode(&rel).unwrap(),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let fresco = FrescoConn::wrap(client_s).unwrap();
+    let mut bridge = FrescoBridge::new(fresco, FrescoBridgeConfig::default());
+    bridge.set_shm_slots(true, MIN_RING_BUFFERS);
+
+    let (width, height) = (16u32, 16u32);
+    let frame_bytes = (width * height * 4) as usize;
+    let f1 = vec![0xA1u8; frame_bytes];
+    let f2 = vec![0xB2u8; frame_bytes];
+    bridge
+        .upload_rgba_surface(1, 7, width, height, f1.clone(), None)
+        .unwrap();
+    bridge
+        .upload_rgba_surface(1, 7, width, height, f2.clone(), None)
+        .unwrap();
+    // Both buffers (0 and 1) are now in-flight: a 3rd write MUST refuse before EV_SLOT_RELEASED!
+    assert_eq!(bridge.shm_ring_in_flight(1, 7), Some(2));
+    assert_eq!(bridge.shm_ring_bytes(1, 7), Some(frame_bytes as u64 * 2));
+    assert_eq!(bridge.texture_used_bytes(), frame_bytes as u64 * 2);
+    let busy = bridge
+        .upload_rgba_surface(1, 7, width, height, vec![0xC3u8; frame_bytes], None)
+        .unwrap_err();
+    assert!(matches!(busy, BridgeError::Invalid(_)));
+
+    // Receive EV_SLOT_RELEASED from server (bounded wait) -> frees both buffers for reuse!
+    let mut out_buf = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut ev_count = 0usize;
+    while Instant::now() < deadline && bridge.shm_ring_in_flight(1, 7) != Some(0) {
+        let n = bridge.poll_fresco_events(&mut out_buf, Instant::now()).unwrap();
+        ev_count += n;
+        if n == 0 {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert_eq!(ev_count, 2);
+    assert_eq!(bridge.shm_ring_in_flight(1, 7), Some(0));
+
+    // 3rd frame now succeeds reusing buffer 0 cleanly without CAS upload_blob!
+    let f3 = vec![0xD4u8; frame_bytes];
+    bridge
+        .upload_rgba_surface(1, 7, width, height, f3.clone(), None)
+        .unwrap();
+    assert_eq!(bridge.shm_ring_in_flight(1, 7), Some(1));
+
+    drop(bridge);
+    let _ = server_thread.join();
+
+    let received: Vec<_> = rx.try_iter().collect();
+    assert_eq!(received.len(), 3);
+    assert_eq!((received[0].0.buffer_index, received[0].0.seq), (0, 1));
+    assert_eq!(received[0].1, f1);
+    assert_eq!((received[1].0.buffer_index, received[1].0.seq), (1, 2));
+    assert_eq!(received[1].1, f2);
+    assert_eq!((received[2].0.buffer_index, received[2].0.seq), (0, 3));
+    assert_eq!(received[2].1, f3);
+
+    // Must never invoke CAS OP_SLOT_SET when OP_SLOT_SET_SHM is active.
+    let ops: Vec<u16> = all_ops_rx.try_iter().collect();
+    assert!(ops.contains(&control::OP_SLOT_SET_SHM));
+    assert!(!ops.contains(&control::OP_SLOT_SET));
+}
+
+#[test]
+fn shm_slot_ring_adversarial_seals_bounds_budget_and_forged_release() {
+    // 1. F_SEAL_* metadata validation fails closed on missing/partial seals or mismatched size.
+    assert!(validate_shm_fd_metadata(4096, 4096, REQUIRED_SHM_SEALS).is_ok());
+    assert!(validate_shm_fd_metadata(4096, 4096, 0).is_err());
+    assert!(validate_shm_fd_metadata(4096, 4096, SHM_SEAL_SHRINK | SHM_SEAL_GROW).is_err());
+    assert!(validate_shm_fd_metadata(4095, 4096, REQUIRED_SHM_SEALS).is_err());
+    assert!(validate_shm_fd_metadata(0, 0, REQUIRED_SHM_SEALS).is_err());
+    assert!(validate_shm_fd_metadata(MAX_TEXTURE_BYTES + 4, MAX_TEXTURE_BYTES + 4, REQUIRED_SHM_SEALS).is_err());
+
+    // 2. SealedShmBuffer::create produces a non-empty mmap'd buffer with REQUIRED_SHM_SEALS.
+    let mut b = SealedShmBuffer::create(4096).unwrap();
+    assert_eq!(b.seals() & REQUIRED_SHM_SEALS, REQUIRED_SHM_SEALS);
+    b.as_mut_slice()[0] = 0x5A;
+    assert_eq!(b.as_slice()[0], 0x5A);
+
+    // 3. Budget accounting covers ALL buffers in double/triple rings (`<= 96 MiB`).
+    let mut budget = TextureBudget::new();
+    // 4096 x 2560 x 4 = 40 MiB/frame; triple buffer = 120 MiB > 96 MiB -> refused!
+    assert!(matches!(
+        ShmSlotRing::allocate(&mut budget, 1, 1, 1, 1, 4096, 2560, MAX_RING_BUFFERS),
+        Err(BridgeError::TextureBudgetExceeded { .. })
+    ));
+    assert_eq!(budget.used_bytes(), 0);
+    // Double buffer 4096 x 2560 (80 MiB total) fits; adding another 20 MiB fails closed.
+    let mut ring = ShmSlotRing::allocate(&mut budget, 1, 1, 1, 1, 4096, 2560, MIN_RING_BUFFERS).unwrap();
+    assert_eq!(budget.used_bytes(), 80 * 1024 * 1024);
+    assert!(matches!(
+        ShmSlotRing::allocate(&mut budget, 2, 1, 2, 2, 2560, 2048, MIN_RING_BUFFERS),
+        Err(BridgeError::TextureBudgetExceeded { .. })
+    ));
+
+    // 4. Forged / wrong-seq / out-of-range EV_SLOT_RELEASED cannot clear in-flight slot.
+    let frame = vec![0u8; 4096 * 2560 * 4];
+    let (bi, seq, _) = ring.write_next(&frame).unwrap();
+    assert!(!ring.on_released(bi, seq + 99));
+    assert!(!ring.on_released(99, seq));
+    assert_eq!(ring.in_flight_count(), 1);
+    assert!(ring.on_released(bi, seq));
+    assert_eq!(ring.in_flight_count(), 0);
+
+    // 5. Failed OP_SLOT_SET_SHM IPC rolls back `in_flight` so buffers do not leak.
+    let (client_s, server_s) = UnixStream::pair().unwrap();
+    let srv = thread::spawn(move || {
+        let mut conn = AqConn::wrap(server_s).unwrap();
+        if let Ok(msg) = conn.recv_message() {
+            if msg.op == control::OP_WINDOW_CREATE {
+                let reply = encode(&WindowCreateReply {
+                    window_id: 22,
+                    scale_milli: 1000,
+                })
+                .unwrap();
+                let _ = conn.send_message(CLASS_DISPLAY, msg.op, flag::IS_RESPONSE, &reply);
+            }
+        }
+        drop(conn); // Close socket before receiving OP_SLOT_SET_SHM -> triggers BrokenPipe on send/end.
+    });
+    let mut b_err = FrescoBridge::new(
+        FrescoConn::wrap(client_s).unwrap(),
+        FrescoBridgeConfig::default(),
+    );
+    b_err.set_shm_slots(true, MIN_RING_BUFFERS);
+    b_err.ensure_window(1, 16, 16).unwrap();
+    let _ = srv.join();
+    let err = b_err
+        .upload_rgba_surface(1, 7, 16, 16, vec![0u8; 16 * 16 * 4], None)
+        .unwrap_err();
+    assert!(matches!(err, BridgeError::Io(_)));
+    assert_eq!(b_err.shm_ring_in_flight(1, 7), Some(0));
 }

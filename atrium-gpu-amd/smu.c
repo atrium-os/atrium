@@ -783,6 +783,8 @@ amd_smu_mode1_reset(struct atrium_amd_softc *sc)
 #define SI_GFXOFF_DELAY_MAX_MS		1000
 #define SI_WORKLOAD_MODE_MAX		4
 #define SI_TELEMETRY_STALE_MS		250
+#define SI_RESP_LEASES_MAX		16
+#define SI_SUBMIT_INACTIVITY_MS		2000
 
 struct amd_si {
 	struct atrium_amd_softc *sc;
@@ -796,8 +798,12 @@ struct amd_si {
 	struct amd_ih7 *ih;
 	struct mes *mes;
 	struct sx lock;			/* one SMU sender (A3.5) */
+	u_int reinit_max;		/* SCHED_RESET_BUDGET max resets per window */
+	u_int reinit_window_s;		/* SCHED_RESET_BUDGET window (seconds) */
 	struct timeout_task watch;
 	struct timeout_task gfxoff_task; /* bounded release hysteresis */
+	struct timeout_task lease_task;	/* cdevpriv lease TTL expiry */
+	struct timeout_task submit_idle_task; /* <= 2 s submit-inactivity drop */
 	bool stopping, lost;
 	bool dma_off;		/* lost: bus mastering off for good */
 	bool gfxoff_pending;		/* AllowGfxOff deferred by hysteresis */
@@ -821,7 +827,14 @@ struct amd_si {
 	bool last_telemetry_valid;
 	sbintime_t last_telemetry_at;
 	u_int nsample, strikes;
-	u_int gfx_holds;		/* GfxOff disallowed while > 0 (5c-2) */
+	u_int gfx_holds;		/* GfxOff disallowed for GC regs (5c-2) */
+	bool resp_gfxoff_held;		/* GfxOff held by active submit + lease */
+	bool submit_active;		/* active/recent submissions within <= 2 s */
+	bool energy_cap_limited;	/* binding energy_budget cap active */
+	uint32_t submit_depth;		/* aggregate in-flight depth hint */
+	sbintime_t last_submit_at;	/* last submission or fence progress */
+	uint64_t lease_ids[SI_RESP_LEASES_MAX];
+	sbintime_t lease_exp[SI_RESP_LEASES_MAX];
 	bool client;			/* the client node is attached (5c-2) */
 	u_int reinits;			/* amd_si_reinit runs in the window */
 	u_int reinit_total;		/* amd_si_reinit runs since attach */
@@ -933,8 +946,8 @@ si_clamp_soft_min(uint32_t want, uint32_t min_mhz, uint32_t max_mhz)
 }
 
 static void
-si_set_one_soft_min(struct amd_si *si, uint32_t clk, bool active,
-    uint32_t min_mhz, uint32_t max_mhz, uint32_t cfg_mhz, uint32_t *curp)
+si_set_one_soft_min_val(struct amd_si *si, uint32_t clk, uint32_t min_mhz,
+    uint32_t max_mhz, uint32_t want_mhz, uint32_t *curp)
 {
 	uint32_t want, resp;
 	uint8_t bit = clk < 8 ? (uint8_t)(1u << clk) : 0;
@@ -942,11 +955,11 @@ si_set_one_soft_min(struct amd_si *si, uint32_t clk, bool active,
 
 	if (max_mhz == 0 || min_mhz == 0 || min_mhz > max_mhz)
 		return;
-	want = (active && cfg_mhz > 0) ?
-	    si_clamp_soft_min(cfg_mhz, min_mhz, max_mhz) : min_mhz;
+	want = si_clamp_soft_min(want_mhz, min_mhz, max_mhz);
 	if (*curp == want)
 		return;
-	log_this = active && bit != 0 && (si->soft_min_logged_mask & bit) == 0;
+	log_this = want > min_mhz && bit != 0 &&
+	    (si->soft_min_logged_mask & bit) == 0;
 	resp = smu_send_ex(&si->link, SMU_SET_SOFT_MIN_BY_FREQ,
 	    (clk << 16) | (want & 0xffffu), NULL, true, !log_this);
 	if (resp == SMU_RESP_OK) {
@@ -959,6 +972,18 @@ si_set_one_soft_min(struct amd_si *si, uint32_t clk, bool active,
 		    clk, want);
 		si->soft_min_unsupported = true;
 	}
+}
+
+static void
+si_set_one_soft_min(struct amd_si *si, uint32_t clk, bool active,
+    uint32_t min_mhz, uint32_t max_mhz, uint32_t cfg_mhz, uint32_t *curp)
+{
+	uint32_t want;
+
+	if (max_mhz == 0 || min_mhz == 0 || min_mhz > max_mhz)
+		return;
+	want = (active && cfg_mhz > 0) ? cfg_mhz : min_mhz;
+	si_set_one_soft_min_val(si, clk, min_mhz, max_mhz, want, curp);
 }
 
 /*
@@ -990,6 +1015,168 @@ si_set_soft_min_locked(struct amd_si *si, bool active)
 	    &si->cur_soft_min_fclk_mhz);
 }
 
+static void si_set_cgcg_locked(struct amd_si *si, bool allow_cgcg);
+
+static bool
+si_sweep_leases_locked(struct amd_si *si, sbintime_t now, sbintime_t *next_exp)
+{
+	bool any = false;
+	sbintime_t earliest = 0;
+
+	for (u_int i = 0; i < SI_RESP_LEASES_MAX; i++) {
+		if (si->lease_ids[i] == 0)
+			continue;
+		if (now >= si->lease_exp[i]) {
+			si->lease_ids[i] = 0;
+			si->lease_exp[i] = 0;
+			continue;
+		}
+		any = true;
+		if (earliest == 0 || si->lease_exp[i] < earliest)
+			earliest = si->lease_exp[i];
+	}
+	if (next_exp != NULL)
+		*next_exp = earliest;
+	return (any);
+}
+
+static void
+si_schedule_lease_timer_locked(struct amd_si *si, sbintime_t now,
+    sbintime_t earliest)
+{
+	int tks;
+
+	(void)taskqueue_cancel_timeout(taskqueue_thread, &si->lease_task, NULL);
+	if (earliest == 0 || si->stopping)
+		return;
+	tks = (int)((earliest - now + SBT_1S / hz - 1) / (SBT_1S / hz));
+	if (tks < 1)
+		tks = 1;
+	taskqueue_enqueue_timeout(taskqueue_thread, &si->lease_task, tks);
+}
+
+/*
+ * Driver-internal demand-adaptive SMU clock/workload reconciliation
+ * (game-mode.md §6.4). Driven strictly by active cdevpriv responsiveness
+ * leases + queue submission activity (<= 2 s inactivity release), decoupled
+ * from open-VM gfx_holds. Thermal/PPT/energy caps unconditionally win.
+ */
+static void
+si_power_apply_adaptive_locked(struct amd_si *si)
+{
+	struct atrium_gpu_adaptive_input inp;
+	struct atrium_gpu_adaptive_output out;
+	sbintime_t now = sbinuptime(), next_exp = 0, rem_sbt = 0;
+	uint32_t since_ms = SI_SUBMIT_INACTIVITY_MS;
+	bool lease_active;
+
+	if (si->stopping || si->lost || si->link.failed)
+		return;
+	lease_active = si_sweep_leases_locked(si, now, &next_exp);
+	if (si->submit_active && si->last_submit_at != 0) {
+		sbintime_t diff = now - si->last_submit_at;
+		sbintime_t limit = (sbintime_t)SI_SUBMIT_INACTIVITY_MS * SBT_1MS;
+		if (diff < limit) {
+			since_ms = (uint32_t)(diff / SBT_1MS);
+			rem_sbt = limit - diff;
+		} else {
+			si->submit_active = false;
+		}
+	}
+	memset(&inp, 0, sizeof(inp));
+	inp.lease_active = lease_active ? 1u : 0u;
+	inp.throttle_mask = si->last_telemetry_valid ?
+	    si->last_telemetry.throttle : 0u;
+	inp.dpm_min_mhz = si->gfx_min_mhz;
+	inp.dpm_max_mhz = si->gfx_max_mhz;
+	inp.cfg_soft_min_mhz = si->cfg_soft_min_gfx_mhz;
+	inp.since_submit_ms = since_ms;
+	inp.in_flight_depth = si->submit_depth;
+	inp.energy_cap_limited = si->energy_cap_limited ? 1u : 0u;
+	inp.hotspot_c = si->last_telemetry_valid ?
+	    si->last_telemetry.hotspot_c : GPU_POWER_UNKNOWN;
+	inp.gfx_busy_pct = si->last_telemetry_valid ?
+	    si->last_telemetry.gfx_busy_pct : 0xffu;
+
+	atrium_gpu_power_adaptive_step(&inp, &out);
+
+	if (out.allow_gfxoff == 0) {
+		if (!si->resp_gfxoff_held) {
+			if (si->gfxoff_pending) {
+				(void)taskqueue_cancel_timeout(taskqueue_thread,
+				    &si->gfxoff_task, NULL);
+				si->gfxoff_pending = false;
+			} else if (si->gfx_holds == 0) {
+				if (smu_send_ex(&si->link, SMU_DISALLOW_GFXOFF,
+				    0, NULL, false, true) != SMU_RESP_OK)
+					return;
+			}
+			si->resp_gfxoff_held = true;
+		}
+		si_set_cgcg_locked(si, false);
+		si_set_workload_locked(si, out.workload_mask);
+		if (!si->soft_min_unsupported) {
+			si_set_one_soft_min_val(si, SMU14_PPCLK_GFXCLK,
+			    si->gfx_min_mhz, si->gfx_max_mhz, out.soft_min_mhz,
+			    &si->cur_soft_min_gfx_mhz);
+			si_set_one_soft_min(si, SMU14_PPCLK_SOCCLK,
+			    out.demanding != 0, si->socclk_min_mhz,
+			    si->socclk_max_mhz, si->cfg_soft_min_socclk_mhz,
+			    &si->cur_soft_min_socclk_mhz);
+			si_set_one_soft_min(si, SMU14_PPCLK_UCLK,
+			    out.demanding != 0, si->uclk_min_mhz,
+			    si->uclk_max_mhz, si->cfg_soft_min_uclk_mhz,
+			    &si->cur_soft_min_uclk_mhz);
+			si_set_one_soft_min(si, SMU14_PPCLK_FCLK,
+			    out.demanding != 0, si->fclk_min_mhz,
+			    si->fclk_max_mhz, si->cfg_soft_min_fclk_mhz,
+			    &si->cur_soft_min_fclk_mhz);
+		}
+	} else {
+		si_set_soft_min_locked(si, false);
+		si_set_workload_locked(si, out.workload_mask);
+		if (si->resp_gfxoff_held) {
+			si->resp_gfxoff_held = false;
+			if (si->gfx_holds == 0) {
+				si_set_cgcg_locked(si, true);
+				(void)smu_send_ex(&si->link, SMU_ALLOW_GFXOFF,
+				    0, NULL, false, true);
+			}
+		}
+	}
+	si_schedule_lease_timer_locked(si, now, next_exp);
+	if (si->submit_active && rem_sbt > 0 && !si->stopping) {
+		int rem_tks = (int)((rem_sbt + SBT_1S / hz - 1) /
+		    (SBT_1S / hz));
+		if (rem_tks < 1)
+			rem_tks = 1;
+		(void)taskqueue_cancel_timeout(taskqueue_thread,
+		    &si->submit_idle_task, NULL);
+		taskqueue_enqueue_timeout(taskqueue_thread,
+		    &si->submit_idle_task, rem_tks);
+	}
+}
+
+static void
+si_lease_cb(void *arg, int pending __unused)
+{
+	struct amd_si *si = arg;
+
+	sx_xlock(&si->lock);
+	si_power_apply_adaptive_locked(si);
+	sx_xunlock(&si->lock);
+}
+
+static void
+si_submit_idle_cb(void *arg, int pending __unused)
+{
+	struct amd_si *si = arg;
+
+	sx_xlock(&si->lock);
+	si_power_apply_adaptive_locked(si);
+	sx_xunlock(&si->lock);
+}
+
 static void
 si_set_cgcg_locked(struct amd_si *si, bool allow_cgcg)
 {
@@ -1010,8 +1197,9 @@ si_gfxoff_cb(void *arg, int pending __unused)
 	struct amd_si *si = arg;
 
 	sx_xlock(&si->lock);
-	if (!si->gfxoff_pending || si->gfx_holds > 0 || si->stopping ||
-	    si->lost || si->link.failed) {
+	if (!si->gfxoff_pending || si->gfx_holds > 0 ||
+	    si->resp_gfxoff_held || si->stopping || si->lost ||
+	    si->link.failed) {
 		sx_xunlock(&si->lock);
 		return;
 	}
@@ -1105,9 +1293,11 @@ si_watch(void *arg, int pending __unused)
 		si->last_telemetry = t;
 		si->last_telemetry_valid = true;
 		si->last_telemetry_at = sbinuptime();
+		si_power_apply_adaptive_locked(si);
 		hot = t.hotspot_c != 0xffff && t.hotspot_c >= SI_HOT_C;
-		/* Clients' VMs exist (gfx_holds): work may be running. */
-		busy = si->gfx_holds == 0 &&
+		/* Only check idle-suspicious when no register hold and no recent submit. */
+		busy = si->gfx_holds == 0 && !si->resp_gfxoff_held &&
+		    !si->submit_active &&
 		    atrium_gpu_power_idle_suspicious(&t);
 		si->strikes = busy ? si->strikes + 1 : 0;
 	}
@@ -1785,11 +1975,17 @@ amd_si_attach(struct atrium_amd_softc *sc)
 	si->active_workload_mode = 2;
 	si->cgcg_active_disable = 0;
 	si->workload_mask = SMU14_WL_DEFAULT;
+	si->reinit_max = SI_REINIT_MAX;
+	si->reinit_window_s = SI_REINIT_WINDOW;
 	atomic_store_int(&sc->syncobj_spin_us, 250);
 	sx_init(&si->lock, "atrium-gpu-si");
 	TIMEOUT_TASK_INIT(taskqueue_thread, &si->watch, 0, si_watch, si);
 	TIMEOUT_TASK_INIT(taskqueue_thread, &si->gfxoff_task, 0, si_gfxoff_cb,
 	    si);
+	TIMEOUT_TASK_INIT(taskqueue_thread, &si->lease_task, 0, si_lease_cb,
+	    si);
+	TIMEOUT_TASK_INIT(taskqueue_thread, &si->submit_idle_task, 0,
+	    si_submit_idle_cb, si);
 
 	err = smu_open(sc, &si->link, &si->vram, &si->vram_rid,
 	    &si->table_mc);
@@ -1989,15 +2185,18 @@ amd_si_reinit(struct atrium_amd_softc *sc)
 	si->cur_soft_min_fclk_mhz = 0;
 	si->soft_min_logged_mask = 0;
 	si->soft_min_unsupported = false;
+	u_int max_r = si->reinit_max != 0 ? si->reinit_max : SI_REINIT_MAX;
+	u_int win_s = si->reinit_window_s != 0 ?
+	    si->reinit_window_s : SI_REINIT_WINDOW;
 	if (si->reinits == 0 ||
-	    now - si->reinit_first > SI_REINIT_WINDOW * SBT_1S) {
+	    now - si->reinit_first > (sbintime_t)win_s * SBT_1S) {
 		si->reinits = 0;
 		si->reinit_first = now;
 	}
-	if (si->reinits >= SI_REINIT_MAX) {
-		device_printf(sc->dev, "si: %u GPU re-inits in %d s; the GPU "
+	if (si->reinits >= max_r) {
+		device_printf(sc->dev, "si: %u GPU re-inits in %u s; the GPU "
 		    "stays lost until the driver is reloaded\n", si->reinits,
-		    SI_REINIT_WINDOW);
+		    win_s);
 		sx_xunlock(&si->lock);
 		return (EIO);
 	}
@@ -2051,25 +2250,23 @@ amd_si_reinit(struct atrium_amd_softc *sc)
 		sx_xunlock(&si->lock);
 		return (err);
 	}
-	/* Old VMs still hold GfxOff off; keep that true on the new card. */
 	if (si->gfx_holds > 0) {
 		(void)smu_send(&si->link, SMU_DISALLOW_GFXOFF, 0, NULL, false);
 		for (us = 0; us < GC_WAIT_US &&
 		    gc_rd(sc, 0, GC12_GB_ADDR_CONFIG) == 0; us += 100)
 			DELAY(100);
 		si_set_cgcg_locked(si, false);
-		si_set_workload_locked(si,
-		    si_active_workload_mask(si->active_workload_mode));
-		si_set_soft_min_locked(si, true);
 	}
 	si->lost = false;
 	si->strikes = 0;
+	si->resp_gfxoff_held = false;
+	si_power_apply_adaptive_locked(si);
 	/* The watcher stops itself once the card is lost: start it again. */
 	taskqueue_enqueue_timeout(taskqueue_thread, &si->watch,
 	    SI_WATCH_SECS * hz);
-	device_printf(sc->dev, "si: GPU re-init %u of %d in this window: "
+	device_printf(sc->dev, "si: GPU re-init %u of %u in this window: "
 	    "PASS (MES up, kernel compute queue ready)\n", si->reinits,
-	    SI_REINIT_MAX);
+	    max_r);
 	sx_xunlock(&si->lock);
 	return (0);
 }
@@ -2101,10 +2298,7 @@ amd_si_gfx_hold(struct atrium_amd_softc *sc)
 			    &si->gfxoff_task, NULL);
 			si->gfxoff_pending = false;
 			si_set_cgcg_locked(si, false);
-			si_set_workload_locked(si,
-			    si_active_workload_mask(si->active_workload_mode));
-			si_set_soft_min_locked(si, true);
-		} else {
+		} else if (!si->resp_gfxoff_held) {
 			err = smu_send_ex(&si->link, SMU_DISALLOW_GFXOFF, 0,
 			    NULL, false, true) == SMU_RESP_OK ? 0 : EIO;
 			for (us = 0; err == 0 && us < GC_WAIT_US &&
@@ -2114,10 +2308,6 @@ amd_si_gfx_hold(struct atrium_amd_softc *sc)
 				err = ETIMEDOUT;
 			if (err == 0) {
 				si_set_cgcg_locked(si, false);
-				si_set_workload_locked(si,
-				    si_active_workload_mask(
-				    si->active_workload_mode));
-				si_set_soft_min_locked(si, true);
 			} else {
 				device_printf(sc->dev, "si: DisallowGfxOff "
 				    "failed (%d)\n", err);
@@ -2139,7 +2329,8 @@ amd_si_gfx_release(struct atrium_amd_softc *sc)
 		return;
 	sx_xlock(&si->lock);
 	KASSERT(si->gfx_holds > 0, ("si: GfxOff hold underflow"));
-	if (--si->gfx_holds == 0 && !si->lost && !si->link.failed) {
+	if (--si->gfx_holds == 0 && !si->resp_gfxoff_held &&
+	    !si->lost && !si->link.failed) {
 		if (!si->stopping && si->gfxoff_delay_ms > 0) {
 			si->gfxoff_pending = true;
 			ticks = MAX(1, (si->gfxoff_delay_ms * hz + 999) / 1000);
@@ -2159,6 +2350,125 @@ amd_si_gfx_release(struct atrium_amd_softc *sc)
 	sx_xunlock(&si->lock);
 }
 
+int
+amd_si_power_lease_acquire(struct atrium_amd_softc *sc, uint64_t lease_id,
+    uint32_t ttl_ms)
+{
+	struct amd_si *si = sc->si;
+	sbintime_t now, exp;
+	int empty = -1, found = -1;
+
+	if (si == NULL || lease_id == 0 || ttl_ms < 5000 || ttl_ms > 10000)
+		return (EINVAL);
+	sx_xlock(&si->lock);
+	if (si->stopping || si->lost || si->link.failed) {
+		sx_xunlock(&si->lock);
+		return (ENXIO);
+	}
+	now = sbinuptime();
+	(void)si_sweep_leases_locked(si, now, NULL);
+	exp = now + (sbintime_t)ttl_ms * SBT_1MS;
+	for (int i = 0; i < SI_RESP_LEASES_MAX; i++) {
+		if (si->lease_ids[i] == lease_id) {
+			found = i;
+			break;
+		}
+		if (si->lease_ids[i] == 0 && empty < 0)
+			empty = i;
+	}
+	if (found >= 0)
+		si->lease_exp[found] = exp;
+	else if (empty >= 0) {
+		si->lease_ids[empty] = lease_id;
+		si->lease_exp[empty] = exp;
+	} else {
+		sx_xunlock(&si->lock);
+		return (ENOSPC);
+	}
+	si_power_apply_adaptive_locked(si);
+	sx_xunlock(&si->lock);
+	return (0);
+}
+
+void
+amd_si_power_lease_release(struct atrium_amd_softc *sc, uint64_t lease_id)
+{
+	struct amd_si *si = sc->si;
+
+	if (si == NULL || lease_id == 0)
+		return;
+	sx_xlock(&si->lock);
+	for (u_int i = 0; i < SI_RESP_LEASES_MAX; i++) {
+		if (si->lease_ids[i] == lease_id) {
+			si->lease_ids[i] = 0;
+			si->lease_exp[i] = 0;
+		}
+	}
+	if (!si->stopping)
+		si_power_apply_adaptive_locked(si);
+	sx_xunlock(&si->lock);
+}
+
+void
+amd_si_power_note_submit(struct atrium_amd_softc *sc, uint32_t depth,
+    bool progress)
+{
+	struct amd_si *si = sc->si;
+	int tks;
+
+	if (si == NULL)
+		return;
+	sx_xlock(&si->lock);
+	if (si->stopping || si->lost || si->link.failed) {
+		sx_xunlock(&si->lock);
+		return;
+	}
+	si->submit_depth = depth;
+	if (progress) {
+		si->last_submit_at = sbinuptime();
+		si->submit_active = true;
+		tks = MAX(1, (SI_SUBMIT_INACTIVITY_MS * hz + 999) / 1000);
+		(void)taskqueue_cancel_timeout(taskqueue_thread,
+		    &si->submit_idle_task, NULL);
+		taskqueue_enqueue_timeout(taskqueue_thread,
+		    &si->submit_idle_task, tks);
+	}
+	si_power_apply_adaptive_locked(si);
+	sx_xunlock(&si->lock);
+}
+
+void
+amd_si_power_set_energy_limited(struct atrium_amd_softc *sc, bool limited)
+{
+	struct amd_si *si = sc->si;
+
+	if (si == NULL)
+		return;
+	sx_xlock(&si->lock);
+	if (si->energy_cap_limited != limited) {
+		si->energy_cap_limited = limited;
+		si_power_apply_adaptive_locked(si);
+	}
+	sx_xunlock(&si->lock);
+}
+
+int
+amd_si_set_reset_budget(struct atrium_amd_softc *sc, uint32_t count,
+    uint32_t window_s)
+{
+	struct amd_si *si = sc != NULL ? sc->si : NULL;
+
+	if (count == 0 || window_s == 0 || count > 64 || window_s > 86400)
+		return (EINVAL);
+	if (si == NULL)
+		return (0);
+	sx_xlock(&si->lock);
+	si->reinit_max = count;
+	si->reinit_window_s = window_s;
+	sx_xunlock(&si->lock);
+	return (0);
+}
+
 /* Detach: everything down, idle proven, the caller resets the card. */
 void
 amd_si_detach(struct atrium_amd_softc *sc)
@@ -2176,6 +2486,12 @@ amd_si_detach(struct atrium_amd_softc *sc)
 	while (taskqueue_cancel_timeout(taskqueue_thread, &si->gfxoff_task,
 	    NULL) != 0)
 		taskqueue_drain_timeout(taskqueue_thread, &si->gfxoff_task);
+	while (taskqueue_cancel_timeout(taskqueue_thread, &si->lease_task,
+	    NULL) != 0)
+		taskqueue_drain_timeout(taskqueue_thread, &si->lease_task);
+	while (taskqueue_cancel_timeout(taskqueue_thread, &si->submit_idle_task,
+	    NULL) != 0)
+		taskqueue_drain_timeout(taskqueue_thread, &si->submit_idle_task);
 	if (!si->lost && !si->link.failed) {
 		si_down(si, true);
 		if (smu_sample(&si->link, si->vram, si->ifver, 5,

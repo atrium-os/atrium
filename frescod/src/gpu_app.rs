@@ -232,6 +232,13 @@ fn context(c: &Chan, conn: u64, uid: u32, accounting: bool) -> String {
             return format!("VM: {e}");
         }
     };
+    struct GpuCtxGuard(u64);
+    impl Drop for GpuCtxGuard {
+        fn drop(&mut self) {
+            crate::game_mode::unregister_gpu_context(self.0);
+        }
+    }
+    let _gpu_ctx_guard = GpuCtxGuard(crate::game_mode::register_gpu_context(uid, vm_fd, None, 0));
     let (upload, work) = match (Shm::create(UPLOAD_BYTES), Shm::create(WORK_BYTES)) {
         (Ok(u), Ok(w)) => (u, w),
         _ => {

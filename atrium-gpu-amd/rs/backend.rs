@@ -351,6 +351,125 @@ impl Dev {
         Ok(slot)
     }
 
+    pub fn uq_create2(
+        self,
+        vm: *mut sys::atrium_amd_vm,
+        tier: u32,
+        mes_prio: u32,
+        proc_quantum: u64,
+        gang_quantum: u64,
+        max_inflight: u32,
+        long_running: bool,
+        alloc_cwsr: bool,
+        gfx: bool,
+        user: Option<(*mut u8, u64)>,
+    ) -> Result<c_int> {
+        let mut slot: c_int = -1;
+        let (pg, pa) = user.unwrap_or((core::ptr::null_mut(), 0));
+        check(unsafe {
+            sys::amd_si_uq_create2(
+                self.0,
+                vm,
+                tier,
+                mes_prio,
+                proc_quantum,
+                gang_quantum,
+                max_inflight,
+                long_running as c_int,
+                alloc_cwsr as c_int,
+                gfx as c_int,
+                pg,
+                pa,
+                &mut slot,
+            )
+        })?;
+        Ok(slot)
+    }
+
+    pub fn cwsr_ready(self) -> bool {
+        unsafe { sys::amd_rs_cwsr_ready(self.0) != 0 }
+    }
+
+    pub fn uq_attach_cwsr(self, slot: c_int, cwsr_bytes: u64) -> Result<()> {
+        check(unsafe { sys::amd_si_uq_attach_cwsr(self.0, slot, cwsr_bytes) })
+    }
+
+    pub fn uq_set_sched(
+        self,
+        slot: c_int,
+        tier: u32,
+        mes_prio: u32,
+        proc_quantum: u64,
+        gang_quantum: u64,
+        weight: u32,
+    ) -> Result<()> {
+        check(unsafe {
+            sys::amd_si_uq_set_sched(self.0, slot, tier, mes_prio, proc_quantum, gang_quantum, weight)
+        })
+    }
+
+    pub fn uq_set_watchdog(self, slot: c_int, watchdog_ns: u64) -> Result<()> {
+        check(unsafe { sys::amd_si_uq_set_watchdog(self.0, slot, watchdog_ns) })
+    }
+
+    pub fn uq_set_deadline_window(self, window_ns: u64) -> Result<()> {
+        check(unsafe { sys::amd_si_uq_set_deadline_window(self.0, window_ns) })
+    }
+
+    pub fn set_reset_budget(self, count: u32, window_s: u32) -> Result<()> {
+        check(unsafe { sys::amd_si_set_reset_budget(self.0, count, window_s) })
+    }
+
+    pub fn uq_evict_begin(self) {
+        unsafe { sys::amd_si_uq_evict_begin(self.0) };
+    }
+
+    pub fn uq_evict_end(self) {
+        unsafe { sys::amd_si_uq_evict_end(self.0) };
+    }
+
+    pub fn uq_suspend_low(self, max_tier: u32) -> Result<u32> {
+        let mut n = 0u32;
+        check(unsafe { sys::amd_si_uq_suspend_low(self.0, max_tier, &mut n) })?;
+        Ok(n)
+    }
+
+    pub fn uq_vm_eligible_evict(self, vmid: u16, max_tier: u32) -> bool {
+        unsafe { sys::amd_si_uq_vm_eligible_evict(self.0, vmid, max_tier) != 0 }
+    }
+
+    pub fn bo_migrate_prepare(self, bo: *mut sys::atrium_amd_bo) -> Result<sys::amd_bo_migrate> {
+        let mut mig = unsafe { core::mem::MaybeUninit::<sys::amd_bo_migrate>::zeroed().assume_init() };
+        check(unsafe { sys::amd_bo_migrate_prepare(self.0, bo, &mut mig) })?;
+        Ok(mig)
+    }
+
+    pub fn bo_migrate_commit(
+        self,
+        bo: *mut sys::atrium_amd_bo,
+        mig: &mut sys::amd_bo_migrate,
+    ) -> u64 {
+        let mut old_off = 0u64;
+        unsafe { sys::amd_bo_migrate_commit(bo, mig, &mut old_off) };
+        old_off
+    }
+
+    pub fn bo_migrate_abort(self, mig: &mut sys::amd_bo_migrate) {
+        unsafe { sys::amd_bo_migrate_abort(mig) };
+    }
+
+    pub fn vram_free(self, off: u64, size: u64) {
+        unsafe { sys::amd_vram_free(self.0, off, size) };
+    }
+
+    pub fn power_lease_acquire(self, lease_id: u64, ttl_ms: u32) -> Result<()> {
+        check(unsafe { sys::amd_rs_power_lease_acquire(self.0, lease_id, ttl_ms) })
+    }
+
+    pub fn power_lease_release(self, lease_id: u64) {
+        unsafe { sys::amd_rs_power_lease_release(self.0, lease_id) };
+    }
+
     /// A user-mode queue's doorbell page (0 if none).
     pub fn uq_doorbell_pa(self, slot: c_int) -> u64 {
         unsafe { sys::amd_si_uq_doorbell_pa(self.0, slot) }
@@ -386,6 +505,7 @@ impl Dev {
         ib_dw: u32,
         sos: &[*mut sys::atrium_amd_syncobj],
         values: &[u64],
+        deadline_ns: u64,
     ) -> Result<u64> {
         let mut seqno = 0u64;
         check(unsafe {
@@ -397,6 +517,7 @@ impl Dev {
                 sos.as_ptr(),
                 values.as_ptr(),
                 sos.len() as u32,
+                deadline_ns,
                 &mut seqno,
             )
         })?;

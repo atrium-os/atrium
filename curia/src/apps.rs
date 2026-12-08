@@ -280,6 +280,16 @@ pub fn can_remove(e: &AccessEntry) -> bool {
     e.yours.is_some()
 }
 
+/// Human-readable Game Mode hint status shown inside an app's Apps details.
+pub fn game_mode_hint_note(declared: bool, consented: bool) -> Option<&'static str> {
+    match (declared, consented) {
+        (true, false) => Some("Manifest declares category = \"game\" — confirmation required for auto Game Mode."),
+        (true, true) => Some("Game category confirmed for automatic fullscreen Game Mode."),
+        (false, true) => Some("Automatic Game Mode hint confirmed."),
+        (false, false) => None,
+    }
+}
+
 impl AppsPage {
     pub fn take_wants(&mut self) -> Vec<Want> {
         std::mem::take(&mut self.wants)
