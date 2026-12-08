@@ -36,11 +36,15 @@ use std::collections::HashMap;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Level for a stream held silent (seat switch), in dB.
 pub const HELD_DB: f32 = -120.0;
+
+/// Maximum concurrent connections accepted on `audio-gamemode.sock`.
+const MAX_GAMEMODE_CONNECTIONS: usize = 16;
 
 pub struct Config {
     /// `(socket path, capability bits it allows)`.
@@ -441,6 +445,11 @@ impl State {
             }
             Request::AcquireLease { lease_id, owner, game_uid, ttl_ms }
             | Request::RefreshLease { lease_id, owner, game_uid, ttl_ms } => {
+                if lease_id == 0 || game_uid == 0 {
+                    return Reply::Denied {
+                        reason: "invalid lease_id or game_uid".into(),
+                    };
+                }
                 if !valid_owner(&owner) {
                     return Reply::Denied { reason: "invalid owner".into() };
                 }
@@ -1435,6 +1444,23 @@ impl Drop for GameModeConnGuard {
     }
 }
 
+struct GameModeConnSlot(Arc<AtomicUsize>);
+
+impl Drop for GameModeConnSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_gamemode_slot(counter: &Arc<AtomicUsize>) -> Option<GameModeConnSlot> {
+    counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            (cur < MAX_GAMEMODE_CONNECTIONS).then_some(cur + 1)
+        })
+        .ok()
+        .map(|_| GameModeConnSlot(Arc::clone(counter)))
+}
+
 /// Serve `_moderamen` on `audio-gamemode/` (`docs/spec/game-mode.md` §5, §11).
 /// Strictly peer-UID gated; every lease is scoped to both socket `EOF` and a
 /// `5–10 s` TTL. Never touches `/dev/dsp` or OSS fragments.
@@ -1443,6 +1469,7 @@ fn serve_gamemode(mut c: UnixStream, state: Shared, cfg: Arc<Config>) {
         Ok(u) => u,
         Err(_) => return,
     };
+    let _ = c.set_write_timeout(Some(Duration::from_secs(1)));
     if cfg.moderamen_uid != Some(uid) {
         eprintln!("choragusd: uid {uid} refused on audio-gamemode (not moderamend)");
         let _ = send_msg(
@@ -1453,7 +1480,6 @@ fn serve_gamemode(mut c: UnixStream, state: Shared, cfg: Arc<Config>) {
         );
         return;
     }
-    let _ = c.set_write_timeout(Some(Duration::from_secs(1)));
     let conn_id = {
         let mut st = state.lock().unwrap();
         st.next_conn += 1;
@@ -1682,14 +1708,28 @@ pub fn run(cfg: Config) -> io::Error {
         }
         eprintln!("choragusd: apps at {path} (allows {:?})", crate::app::cap_names(*caps));
         let (state, cfg, caps) = (state.clone(), cfg.clone(), *caps);
+        let gm_conns = Arc::new(AtomicUsize::new(0));
         std::thread::spawn(move || {
             for app in listener.incoming() {
-                let Ok(app) = app else { continue };
+                let Ok(mut app) = app else { continue };
                 let (state, cfg) = (state.clone(), cfg.clone());
                 if caps == CAP_ATTRIBUTION {
                     std::thread::spawn(move || serve_attribution(app, state, cfg));
                 } else if caps == CAP_GAMEMODE {
-                    std::thread::spawn(move || serve_gamemode(app, state, cfg));
+                    let Some(slot) = try_acquire_gamemode_slot(&gm_conns) else {
+                        let _ = app.set_write_timeout(Some(Duration::from_millis(200)));
+                        let _ = send_msg(
+                            &mut app,
+                            &Reply::Denied {
+                                reason: "too many gamemode connections".into(),
+                            },
+                        );
+                        continue;
+                    };
+                    std::thread::spawn(move || {
+                        let _slot = slot;
+                        serve_gamemode(app, state, cfg);
+                    });
                 } else if caps == CAP_CONTROL {
                     std::thread::spawn(move || serve_control(app, state, cfg, caps));
                 } else if caps == CAP_MEDIA {
@@ -1922,5 +1962,67 @@ mod gamemode_tests {
         assert_eq!(st.streams[&1].target_fill_frames, 2400);
         assert!(!st.streams[&1].duck_protected);
         assert_eq!(st.streams[&1].policy_db, -18.0);
+    }
+
+    #[test]
+    fn acquire_and_refresh_reject_zero_lease_id_or_game_uid() {
+        let mut st = test_state();
+        let now = Instant::now();
+        for req in [
+            Request::AcquireLease {
+                lease_id: 0,
+                owner: "alice".into(),
+                game_uid: 50_001,
+                ttl_ms: 5_000,
+            },
+            Request::AcquireLease {
+                lease_id: 1,
+                owner: "alice".into(),
+                game_uid: 0,
+                ttl_ms: 5_000,
+            },
+            Request::RefreshLease {
+                lease_id: 0,
+                owner: "alice".into(),
+                game_uid: 50_001,
+                ttl_ms: 5_000,
+            },
+            Request::RefreshLease {
+                lease_id: 1,
+                owner: "alice".into(),
+                game_uid: 0,
+                ttl_ms: 5_000,
+            },
+        ] {
+            assert_eq!(
+                st.handle_gamemode_req(9, req, now),
+                Reply::Denied {
+                    reason: "invalid lease_id or game_uid".into(),
+                }
+            );
+            assert!(st.gamemode_leases.is_empty());
+        }
+    }
+
+    #[test]
+    fn gamemode_connection_slot_caps_at_max_and_releases_on_drop() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut slots = Vec::with_capacity(MAX_GAMEMODE_CONNECTIONS);
+        for _ in 0..MAX_GAMEMODE_CONNECTIONS {
+            slots.push(try_acquire_gamemode_slot(&counter).expect("slot within cap"));
+        }
+        assert_eq!(counter.load(Ordering::Acquire), MAX_GAMEMODE_CONNECTIONS);
+        assert!(try_acquire_gamemode_slot(&counter).is_none());
+
+        // Dropping one slot frees capacity for exactly one more connection.
+        slots.pop();
+        assert_eq!(counter.load(Ordering::Acquire), MAX_GAMEMODE_CONNECTIONS - 1);
+        let replacement = try_acquire_gamemode_slot(&counter).expect("freed slot available");
+        assert_eq!(counter.load(Ordering::Acquire), MAX_GAMEMODE_CONNECTIONS);
+        assert!(try_acquire_gamemode_slot(&counter).is_none());
+
+        drop(replacement);
+        drop(slots);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
     }
 }

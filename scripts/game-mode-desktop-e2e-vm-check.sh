@@ -11,6 +11,7 @@
 #   - /usr/local/bin/forum-ctl (game-mode status / on / off / surfaces)
 #   - /usr/local/bin/atrium-stutter (--frame-stats ... --status-sock ... --json)
 #   - /usr/local/bin/atrium-jaild (--dry-run) + /usr/local/bin/portcullisd
+#   - /usr/local/bin/praecod + /usr/local/bin/gm-praeco-probe (Tier 1/3 + summary)
 #   - real client windows (uid 50010, uid 50012) on fresco.sock (surface_id > 0)
 #
 # Verifies:
@@ -35,12 +36,18 @@
 #      `FocusRegained` cancels `2.5 s` debounce; sustained focus loss expires
 #      debounce; `Super+2` Space switch and `SIGTERM` leased-window exit revoke
 #      immediately (`< 500 ms`).
-#   9. `kill -9 forum-wm` mid-lease -> moderamend-wm.sock EOF revokes lease < 500 ms.
-#  10. Restarted `forum-wm` re-acquires lease, and `kill -9 atrium-moderamend`
+#   9. Live `praecod` (`MODERAMEN_PRAECO_SOCK`): during active Game Mode, Tier 1
+#      critical system alert delivers immediately while Tier 3 app notification
+#      is held, then `forum-ctl game-mode off` flushes `1 notification held
+#      during Game Mode` summary (`org.atrium.praeco`).
+#  10. Live Ostiarius seat lock (`session-locked` = `"alice\n"`) immediately
+#      revokes an active Game Mode lease and refuses `forum-ctl game-mode on`.
+#  11. `kill -9 forum-wm` mid-lease -> moderamend-wm.sock EOF revokes lease < 500 ms.
+#  12. Restarted `forum-wm` re-acquires lease, and `kill -9 atrium-moderamend`
 #      proves fail-closed heartbeat revocation live (<= 4 s):
 #      `forum-ctl game-mode status` flips to inactive AND `atrium-stutter` reports
 #      reachable=false, active=false.
-#  11. Zero panics across all daemons/tools, clean PSCI SYSTEM_OFF, zero leftover disks.
+#  13. Zero panics across all daemons/tools, clean PSCI SYSTEM_OFF, zero leftover disks.
 #
 # Usage:
 #   sh scripts/game-mode-desktop-e2e-vm-check.sh [--skip-build]
@@ -75,7 +82,7 @@ EVIDENCE_DIR="${EVIDENCE_DIR:-$ROOT/scratch/game-mode-desktop-e2e-gate}"
 CLEANUP_PY="$ROOT/scripts/disposable-vm-cleanup.py"
 TARGET="aarch64-unknown-freebsd"
 
-gate_begin game-mode-desktop-e2e-vm-check 18
+gate_begin game-mode-desktop-e2e-vm-check 20
 
 FRESCOD_BIN="$ROOT/frescod/target/$TARGET/release/frescod"
 FORUM_WM_BIN="$ROOT/forum-wm/target/$TARGET/release/forum-wm"
@@ -86,6 +93,7 @@ BAR_PROBE_BIN="$ROOT/forum-bar/target/$TARGET/release/examples/gm_bar_probe"
 JAILD_BIN="$ROOT/portcullis/target/$TARGET/release/atrium-jaild"
 RCTL_PROBE_BIN="$ROOT/portcullis/target/$TARGET/release/examples/gm_rctl_dn_probe"
 PORTCULLISD_BIN="$ROOT/portcullis/target/$TARGET/release/portcullisd"
+PRAECOD_BIN="$ROOT/praeco/target/$TARGET/release/praecod"
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
     (cd "$ROOT/forum-wm" && cargo build --offline --release --target "$TARGET" --bin forum-wm) \
@@ -101,15 +109,19 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     (cd "$ROOT/portcullis" && cargo build --offline --release --target "$TARGET" \
         -p jaild --bin atrium-jaild --example gm_rctl_dn_probe -p portcullisd --bin portcullisd) \
         || gate_abort "cross-build failed for portcullis ($TARGET)"
+    (cd "$ROOT/praeco" && cargo build --offline --release --target "$TARGET" --bin praecod) \
+        || gate_abort "cross-build failed for praecod ($TARGET)"
     (cd "$ROOT/frescod" && cargo build --offline --release --target "$TARGET" --bin frescod) \
         || gate_abort "cross-build failed for frescod ($TARGET)"
 fi
 
-# Build ephemeral FreeBSD arm64 helper in /tmp (real client window via fresco-client
-# as uid=50010, and sub-500 ms moderamend-status EOF latency check) without touching any repo crate.
+# Build ephemeral FreeBSD arm64 helpers in /tmp (desktop window/key/status probe
+# and praeco subscriber/poster probe) without touching any repo crate.
 TMP_HELPER_DIR="$(mktemp -d /tmp/gm-desktop-helper.XXXXXX)"
+TMP_PRAECO_DIR="$(mktemp -d /tmp/gm-praeco-helper.XXXXXX)"
 cleanup_tmp_helper() {
     [ -n "${TMP_HELPER_DIR:-}" ] && rm -rf "$TMP_HELPER_DIR"
+    [ -n "${TMP_PRAECO_DIR:-}" ] && rm -rf "$TMP_PRAECO_DIR"
 }
 trap cleanup_tmp_helper EXIT
 
@@ -505,16 +517,209 @@ EOF
 
 HELPER_BIN="$TMP_HELPER_DIR/target/$TARGET/release/gm-desktop-probe"
 
+mkdir -p "$TMP_PRAECO_DIR/src"
+cat > "$TMP_PRAECO_DIR/Cargo.toml" <<EOF
+[package]
+name = "gm-praeco-probe"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+libc = "0.2"
+postcard = { version = "1", features = ["use-std"] }
+praeco = { path = "$ROOT/praeco" }
+aqueduct = { path = "$ROOT/aqueduct" }
+EOF
+cp "$ROOT/praeco/Cargo.lock" "$TMP_PRAECO_DIR/Cargo.lock"
+
+cat > "$TMP_PRAECO_DIR/src/main.rs" <<'EOF'
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
+use std::process::exit;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use aqueduct::{flag, Connection};
+use praeco::proto::{self, op, status, Event};
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_sig: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() {
+    // SAFETY: `on_signal` only stores to an `AtomicBool`, which is async-signal-safe.
+    unsafe {
+        libc::signal(libc::SIGTERM, on_signal as *const () as usize);
+        libc::signal(libc::SIGINT, on_signal as *const () as usize);
+    }
+}
+
+fn drop_privs(uid: u32) -> io::Result<()> {
+    // SAFETY: `setgid` and `setuid` pass plain integer IDs with no pointer arguments.
+    unsafe {
+        if libc::setgid(uid) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::setuid(uid) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn cmd_subscribe(sock: &str, uid: u32, ready_file: &str, events_log: &str) -> i32 {
+    install_signal_handlers();
+    if let Err(e) = drop_privs(uid) {
+        eprintln!("gm-praeco-probe: drop_privs({uid}) failed: {e}");
+        return 1;
+    }
+    let mut conn = match Connection::connect(Path::new(sock)) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("gm-praeco-probe: connect {sock}: {e}");
+            return 1;
+        }
+    };
+    if let Err(e) = conn.send_message(proto::CLASS, op::SUBSCRIBE, flag::RESPONSE_EXPECTED, &[]) {
+        eprintln!("gm-praeco-probe: send SUBSCRIBE: {e}");
+        return 1;
+    }
+    loop {
+        match conn.recv_message() {
+            Ok(m)
+                if m.opcode_class == proto::CLASS
+                    && m.op == op::SUBSCRIBE
+                    && (m.flags & flag::IS_RESPONSE) != 0 =>
+            {
+                if m.payload.first() != Some(&status::OK) {
+                    eprintln!("gm-praeco-probe: SUBSCRIBE rejected: {:?}", m.payload);
+                    return 1;
+                }
+                break;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("gm-praeco-probe: SUBSCRIBE reply error: {e}");
+                return 1;
+            }
+        }
+    }
+
+    let mut log = match OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(events_log)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("gm-praeco-probe: open {events_log}: {e}");
+            return 1;
+        }
+    };
+
+    let tmp_ready = format!("{ready_file}.tmp");
+    let pid = std::process::id();
+    if let Err(e) = fs::write(&tmp_ready, format!("{pid}\n").as_bytes()) {
+        eprintln!("gm-praeco-probe: write {tmp_ready}: {e}");
+        return 1;
+    }
+    if let Err(e) = fs::rename(&tmp_ready, ready_file) {
+        eprintln!("gm-praeco-probe: rename {ready_file}: {e}");
+        return 1;
+    }
+
+    while !STOP.load(Ordering::SeqCst) {
+        match conn.recv_message_or_timeout(Duration::from_millis(50)) {
+            Ok(None) => {}
+            Ok(Some(m)) if m.opcode_class == proto::CLASS && m.op == op::EV => {
+                if let Ok(ev) = postcard::from_bytes::<Event>(&m.payload) {
+                    match ev {
+                        Event::Posted(n) => {
+                            let _ = writeln!(
+                                log,
+                                "POSTED app={} urgency={} title={} body={}",
+                                n.app, n.urgency, n.title, n.body
+                            );
+                            let _ = log.flush();
+                        }
+                        Event::ChimeOnly(n) => {
+                            let _ = writeln!(
+                                log,
+                                "CHIME app={} urgency={} title={}",
+                                n.app, n.urgency, n.title
+                            );
+                            let _ = log.flush();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Some(_)) => {}
+            Err(_) => break,
+        }
+    }
+    0
+}
+
+fn cmd_post(sock: &str, uid: u32, urgency: u8, title: &str, body: &str) -> i32 {
+    if let Err(e) = drop_privs(uid) {
+        eprintln!("gm-praeco-probe: drop_privs({uid}) failed: {e}");
+        return 1;
+    }
+    match praeco::client::post(Path::new(sock), urgency, title, body) {
+        Ok(id) => {
+            println!("POST_ID={id}");
+            0
+        }
+        Err(e) => {
+            eprintln!("gm-praeco-probe: post failed: {e}");
+            1
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let code = match args.get(1).map(String::as_str) {
+        Some("--subscribe") if args.len() == 6 => {
+            let uid: u32 = args[3].parse().unwrap_or(u32::MAX);
+            cmd_subscribe(&args[2], uid, &args[4], &args[5])
+        }
+        Some("--post") if args.len() == 7 => {
+            let uid: u32 = args[3].parse().unwrap_or(u32::MAX);
+            let urgency: u8 = args[4].parse().unwrap_or(1);
+            cmd_post(&args[2], uid, urgency, &args[5], &args[6])
+        }
+        _ => {
+            eprintln!("usage: gm-praeco-probe <--subscribe sock uid ready log|--post sock uid urg title body>");
+            2
+        }
+    };
+    exit(code);
+}
+EOF
+
+(cd "$ROOT" && cargo build --manifest-path "$TMP_PRAECO_DIR/Cargo.toml" --offline --release --target "$TARGET") \
+    || gate_abort "cross-build failed for ephemeral gm-praeco-probe ($TARGET)"
+
+PRAECO_HELPER_BIN="$TMP_PRAECO_DIR/target/$TARGET/release/gm-praeco-probe"
+
 for f in \
     "$VAAHANA_BIN" "$VAAHANA_UEFI" "$BASE_RAW" "$LLVM_STRIP" "$CLEANUP_PY" \
     "$FRESCOD_BIN" "$FORUM_WM_BIN" "$FORUM_CTL_BIN" "$MODERAMEND_BIN" \
-    "$STUTTER_BIN" "$BAR_PROBE_BIN" "$JAILD_BIN" "$RCTL_PROBE_BIN" "$PORTCULLISD_BIN" "$HELPER_BIN" \
+    "$STUTTER_BIN" "$BAR_PROBE_BIN" "$JAILD_BIN" "$RCTL_PROBE_BIN" "$PORTCULLISD_BIN" \
+    "$PRAECOD_BIN" "$HELPER_BIN" "$PRAECO_HELPER_BIN" \
     "$ROOT/etc/jaild.policy.toml" \
     "$ROOT/moderamen/etc/services.d/60-atrium-moderamend.toml"
 do
     [ -e "$f" ] || gate_abort "missing required input: $f"
 done
-ok "prerequisites (vaahana arm64 HVF, base.raw, FreeBSD release bins: frescod, forum-wm, forum-ctl, moderamend, atrium-stutter, gm-bar-probe, jaild, portcullisd, probe)"
+ok "prerequisites (vaahana arm64 HVF, base.raw, FreeBSD release bins: frescod, forum-wm, forum-ctl, moderamend, atrium-stutter, gm-bar-probe, jaild, portcullisd, praecod, probe, praeco-probe)"
 
 rm -rf "$EVIDENCE_DIR"
 mkdir -p "$EVIDENCE_DIR"
@@ -523,7 +728,8 @@ RESULTS_FILE="$EVIDENCE_DIR/gate-results.tsv"
 python3 - "$ROOT" "$VAAHANA_BIN" "$VAAHANA_UEFI" "$BASE_RAW" "$VAAHANA_LOCK" \
     "$EVIDENCE_DIR" "$LLVM_STRIP" "$RESULTS_FILE" "$CLEANUP_PY" \
     "$FRESCOD_BIN" "$FORUM_WM_BIN" "$FORUM_CTL_BIN" "$MODERAMEND_BIN" \
-    "$STUTTER_BIN" "$JAILD_BIN" "$RCTL_PROBE_BIN" "$PORTCULLISD_BIN" "$HELPER_BIN" <<'PY'
+    "$STUTTER_BIN" "$JAILD_BIN" "$RCTL_PROBE_BIN" "$PORTCULLISD_BIN" "$PRAECOD_BIN" \
+    "$HELPER_BIN" "$PRAECO_HELPER_BIN" <<'PY'
 import fcntl
 import os
 import re
@@ -539,8 +745,9 @@ import time
     ROOT, VAAHANA, UEFI, BASE_RAW, LOCK_PATH, EVIDENCE_DIR,
     LLVM_STRIP, RESULTS_FILE, CLEANUP_PY,
     FRESCOD_BIN, FORUM_WM_BIN, FORUM_CTL_BIN, MODERAMEND_BIN,
-    STUTTER_BIN, JAILD_BIN, RCTL_PROBE_BIN, PORTCULLISD_BIN, HELPER_BIN,
-) = sys.argv[1:19]
+    STUTTER_BIN, JAILD_BIN, RCTL_PROBE_BIN, PORTCULLISD_BIN, PRAECOD_BIN,
+    HELPER_BIN, PRAECO_HELPER_BIN,
+) = sys.argv[1:21]
 
 VM_DIR = os.path.dirname(BASE_RAW)
 PID = os.getpid()
@@ -560,7 +767,9 @@ STAGE_BINS = [
     ("atrium-jaild", JAILD_BIN),
     ("gm-rctl-dn-probe", RCTL_PROBE_BIN),
     ("portcullisd", PORTCULLISD_BIN),
+    ("praecod", PRAECOD_BIN),
     ("gm-desktop-probe", HELPER_BIN),
+    ("gm-praeco-probe", PRAECO_HELPER_BIN),
 ]
 
 STAGE_FILES = [
@@ -597,7 +806,7 @@ PORT_PID=""
 BAR_PID=""
 
 cleanup_guest() {
-    for pf in "$LOGS/win2.pid" "$LOGS/win.pid" "$LOGS/forum-wm.pid" "$LOGS/moderamend.pid" "$LOGS/frescod.pid"; do
+    for pf in "$LOGS/praeco-sub.pid" "$LOGS/praecod.pid" "$LOGS/win2.pid" "$LOGS/win.pid" "$LOGS/forum-wm.pid" "$LOGS/moderamend.pid" "$LOGS/frescod.pid"; do
         if [ -f "$pf" ]; then
             p="$(cat "$pf" 2>/dev/null || true)"
             [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true
@@ -606,7 +815,9 @@ cleanup_guest() {
     for p in "$BAR_PID" "$PORT_PID" "$JAILD_PID"; do
         [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true
     done
+    pkill -9 -x gm-praeco-probe 2>/dev/null || true
     pkill -9 -x gm-desktop-probe 2>/dev/null || true
+    pkill -9 -x praecod 2>/dev/null || true
     pkill -9 -x forum-wm 2>/dev/null || true
     pkill -9 -x atrium-moderamend 2>/dev/null || true
     pkill -9 -x frescod 2>/dev/null || true
@@ -619,7 +830,7 @@ cleanup_guest() {
 }
 trap cleanup_guest EXIT
 
-for b in frescod forum-wm forum-ctl atrium-moderamend atrium-stutter atrium-jaild gm-rctl-dn-probe portcullisd gm-desktop-probe; do
+for b in frescod forum-wm forum-ctl atrium-moderamend atrium-stutter atrium-jaild gm-rctl-dn-probe portcullisd praecod gm-desktop-probe gm-praeco-probe; do
     install -m 0755 "$W/$b" "/usr/local/bin/$b"
 done
 install -m 0755 "$W/gm-rctl-dn-probe" /usr/local/bin/atrium-gm-sleeper
@@ -642,6 +853,7 @@ LOCK_FILE="/atrium/sockets/ostiarius/session-locked"
 WM_SOCK="/var/run/atrium/moderamen-wm/moderamend-wm.sock"
 ST_SOCK="/var/run/atrium/moderamen-status/moderamend-status.sock"
 PORT_SOCK="/atrium/sockets/portcullis/portcullis.sock"
+PRAECO_SOCK="/var/run/atrium/praecod.sock"
 JAILD_SOCK="/var/run/atrium/jaild.sock"
 JAILD_STATE="$W/jaild.state.toml"
 FRE_GM_SOCK="/var/run/atrium/fresco-gamemode/fresco-gamemode.sock"
@@ -824,7 +1036,7 @@ start_moderamend() {
         MODERAMEN_SEAT="$SEAT" \
         MODERAMEN_PORTCULLIS_SOCK="$PORT_SOCK" \
         MODERAMEN_MEMFED_SOCK="$W/missing-memfed.sock" \
-        MODERAMEN_PRAECO_SOCK="$W/missing-praeco.sock" \
+        MODERAMEN_PRAECO_SOCK="$PRAECO_SOCK" \
         MODERAMEN_CHORAGUS_SOCK="$W/missing-choragus.sock" \
         MODERAMEN_FRESCOD_SOCK="$FRE_GM_SOCK" \
         MODERAMEN_LAMINAR_CTL="$W/missing-laminar" \
@@ -918,6 +1130,19 @@ while [ $i -lt 400 ]; do
 done
 chmod 0666 "$FRE_SOCK" "$FRE_WM_SOCK" "$FRE_GM_SOCK" "$FRE_ACT_SOCK" 2>/dev/null || true
 FRESCOD_PID="$(cat "$LOGS/frescod.pid" 2>/dev/null || true)"
+
+rm -f "$PRAECO_SOCK" "$LOGS/praecod.pid"
+daemon -f -p "$LOGS/praecod.pid" -o "$LOGS/praecod.log" env \
+    PRAECO_SOCKET="$PRAECO_SOCK" \
+    PRAECO_APP_REGISTRY="$REG" \
+    PRAECO_SEAT="$SEAT" \
+    PRAECO_MODERAMEN_UID=65059 \
+    PRAECO_SUBSCRIBERS=50001 \
+    PRAECO_SYSTEM_POSTERS=0:sys \
+    PRAECO_FRESCOD_ACTIVATION="$FRE_ACT_SOCK" \
+    /usr/local/bin/praecod </dev/null
+wait_sock "$PRAECO_SOCK"
+chmod 0666 "$PRAECO_SOCK" 2>/dev/null || true
 
 start_moderamend "$LOGS/moderamend-1.log" || true
 MOD_PID1="${MOD_PID:-}"
@@ -1522,6 +1747,154 @@ else
     fail_step space_switch_and_window_exit_revoke_immediately "sp_on=$SP_ON_OK sp2_rc=$SP2_WAIT_RC('$SP2_CTL' $(cat "$LOGS/sp2-wait.log" 2>/dev/null)) w2_foc=$W2_FOC_OK w2_on=$W2_ON_OK w2_rc=$W2_EXIT_WAIT_RC('$W2_EXIT_CTL' $(cat "$LOGS/w2-exit-wait.log" 2>/dev/null)) s1=$SURF1_SOLE_OK"
 fi
 
+# Step 5i: Live praecod Tier 1 immediate alert, Tier 3 deferral, and Game Mode off deferred_summary
+log_step "testing live praecod Tier 1 immediate delivery, Tier 3 deferral, and Game Mode off summary flush"
+wait_single_surface_focus || true
+rm -f "$LOGS/praeco-sub.pid" "$LOGS/praeco-sub.ready" "$LOGS/praeco-events.log"
+daemon -f -p "$LOGS/praeco-sub.pid" -o "$LOGS/praeco-sub.log" \
+    /usr/local/bin/gm-praeco-probe --subscribe "$PRAECO_SOCK" 50001 "$LOGS/praeco-sub.ready" "$LOGS/praeco-events.log" </dev/null
+
+PSUB_READY=0
+i=0
+while [ $i -lt 80 ]; do
+    if [ -f "$LOGS/praeco-sub.ready" ]; then
+        PSUB_READY=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+PSUB_PID="$(cat "$LOGS/praeco-sub.pid" 2>/dev/null || true)"
+
+FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode on >"$LOGS/ctl-praeco-on.log" 2>&1 || true
+PR_ON_OK=0
+i=0
+while [ $i -lt 40 ]; do
+    C_PR="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+    /usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-praeco-on.log" 2>&1 || true
+    if printf '%s' "$C_PR" | grep -q '^game-mode active (manual) ' \
+       && grep -q '"reachable":true' "$LOGS/stutter-praeco-on.log" \
+       && grep -q '"active":true' "$LOGS/stutter-praeco-on.log"; then
+        PR_ON_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+sleep 0.2
+
+/usr/local/bin/gm-praeco-probe --post "$PRAECO_SOCK" 50012 1 "Build finished" "crate ok" >"$LOGS/post-t3.log" 2>&1
+POST_T3_RC=$?
+/usr/local/bin/gm-praeco-probe --post "$PRAECO_SOCK" 0 2 "Battery critical" "3% remaining" >"$LOGS/post-t1.log" 2>&1
+POST_T1_RC=$?
+
+T1_IMMED_OK=0
+i=0
+while [ $i -lt 30 ]; do
+    if grep -Fq 'POSTED app=sys urgency=2 title=Battery critical' "$LOGS/praeco-events.log" 2>/dev/null; then
+        T1_IMMED_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+sleep 0.5
+T3_HELD_OK=0
+if ! grep -Fq 'Build finished' "$LOGS/praeco-events.log" 2>/dev/null; then
+    T3_HELD_OK=1
+fi
+
+FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode off >"$LOGS/ctl-praeco-off.log" 2>&1 || true
+SUMMARY_OK=0
+i=0
+while [ $i -lt 40 ]; do
+    if grep -Eq '^POSTED app=org\.atrium\.praeco urgency=[0-9]+ title=1 notification held during Game Mode body=.*Build finished' "$LOGS/praeco-events.log" 2>/dev/null; then
+        SUMMARY_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+if [ -n "$PSUB_PID" ]; then
+    kill -TERM "$PSUB_PID" 2>/dev/null || true
+    i=0
+    while [ $i -lt 40 ] && kill -0 "$PSUB_PID" 2>/dev/null; do
+        sleep 0.05
+        i=$((i + 1))
+    done
+fi
+wait_single_surface_focus || true
+
+if [ "$PSUB_READY" -eq 1 ] && [ "$PR_ON_OK" -eq 1 ] && [ "$POST_T3_RC" -eq 0 ] && [ "$POST_T1_RC" -eq 0 ] \
+   && [ "$T1_IMMED_OK" -eq 1 ] && [ "$T3_HELD_OK" -eq 1 ] && [ "$SUMMARY_OK" -eq 1 ]; then
+    ok_step live_praecod_tier1_tier3_deferral_and_summary "Tier 1 sys urgency=2 delivered immediately while Tier 3 gm-u2 held; game-mode off flushed org.atrium.praeco summary ('1 notification held during Game Mode')"
+else
+    fail_step live_praecod_tier1_tier3_deferral_and_summary "ready=$PSUB_READY on=$PR_ON_OK t3_rc=$POST_T3_RC t1_rc=$POST_T1_RC t1_ok=$T1_IMMED_OK t3_held=$T3_HELD_OK summary=$SUMMARY_OK events='$(tr '\n' ';' < "$LOGS/praeco-events.log" 2>/dev/null)'"
+fi
+
+# Step 5j: Live Ostiarius seat lock revokes active lease and refuses subsequent acquire
+log_step "testing live seat lock (session-locked=alice) fail-closed revocation and acquire refusal"
+wait_single_surface_focus || true
+FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode on >"$LOGS/ctl-lock-on.log" 2>&1 || true
+LOCK_PRE_OK=0
+i=0
+while [ $i -lt 40 ]; do
+    C_LP="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+    /usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-lock-pre.log" 2>&1 || true
+    if printf '%s' "$C_LP" | grep -q '^game-mode active (manual) ' \
+       && grep -q '"reachable":true' "$LOGS/stutter-lock-pre.log" \
+       && grep -q '"active":true' "$LOGS/stutter-lock-pre.log"; then
+        LOCK_PRE_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+printf 'alice\n' > "${LOCK_FILE}.tmp"
+chmod 0644 "${LOCK_FILE}.tmp"
+mv -f "${LOCK_FILE}.tmp" "$LOCK_FILE"
+
+LOCK_REV_OK=0
+LOCK_REV_CTL=""
+i=0
+while [ $i -lt 40 ]; do
+    LOCK_REV_CTL="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+    /usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-lock-rev.log" 2>&1 || true
+    if [ "$LOCK_REV_CTL" = "game-mode inactive" ] \
+       && grep -q '"reachable":true' "$LOGS/stutter-lock-rev.log" \
+       && grep -q '"active":false' "$LOGS/stutter-lock-rev.log"; then
+        LOCK_REV_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode on >"$LOGS/ctl-lock-denied.log" 2>&1 || true
+sleep 0.4
+LOCK_DENY_CTL="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+/usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-lock-deny.log" 2>&1 || true
+LOCK_DENY_OK=0
+if [ "$LOCK_DENY_CTL" = "game-mode inactive" ] \
+   && grep -q '"reachable":true' "$LOGS/stutter-lock-deny.log" \
+   && grep -q '"active":false' "$LOGS/stutter-lock-deny.log"; then
+    LOCK_DENY_OK=1
+fi
+
+: > "${LOCK_FILE}.tmp"
+chmod 0644 "${LOCK_FILE}.tmp"
+mv -f "${LOCK_FILE}.tmp" "$LOCK_FILE"
+wait_single_surface_focus || true
+
+if [ "$LOCK_PRE_OK" -eq 1 ] && [ "$LOCK_REV_OK" -eq 1 ] && [ "$LOCK_DENY_OK" -eq 1 ]; then
+    ok_step live_seat_lock_revokes_and_refuses_acquire "session-locked='alice' revoked active lease ('$LOCK_REV_CTL') and blocked game-mode on ('$LOCK_DENY_CTL', stutter active=false)"
+else
+    fail_step live_seat_lock_revokes_and_refuses_acquire "pre=$LOCK_PRE_OK rev=$LOCK_REV_OK('$LOCK_REV_CTL') deny=$LOCK_DENY_OK('$LOCK_DENY_CTL')"
+fi
+
 # Step 6: Re-enable via `forum-ctl game-mode on`, `kill -9` real forum-wm ->
 # moderamend-wm.sock EOF immediately revokes lease (< 500 ms)
 log_step "re-enabling Game Mode and testing SIGKILL forum-wm EOF revocation (< 500 ms)"
@@ -1615,7 +1988,7 @@ fi
 
 # Step 9: Zero daemon panics across all 5 daemons/tools + helper logs
 if ! grep -qi 'panic' "$LOGS"/*.log 2>/dev/null; then
-    ok_step zero_daemon_panics "zero panics across frescod, forum-wm, forum-ctl, atrium-moderamend, atrium-stutter, jaild, portcullisd, and probe logs"
+    ok_step zero_daemon_panics "zero panics across frescod, forum-wm, forum-ctl, atrium-moderamend, atrium-stutter, jaild, portcullisd, praecod, and probe logs"
 else
     fail_step zero_daemon_panics "panic detected in guest logs"
 fi
@@ -1623,10 +1996,10 @@ fi
 # Step 10: Clean guest teardown
 cleanup_guest
 trap - EXIT
-LEFT_PROCS="$(pgrep -x 'frescod|forum-wm|atrium-moderamend|portcullisd|atrium-jaild|gm-desktop-probe' 2>/dev/null || true)"
+LEFT_PROCS="$(pgrep -x 'frescod|forum-wm|atrium-moderamend|portcullisd|atrium-jaild|praecod|gm-desktop-probe|gm-praeco-probe' 2>/dev/null || true)"
 LEFT_JAILS="$(jls name 2>/dev/null | grep -E '^(app-org-atrium-gm-u0|app-org-atrium-gm-u2|app-org-atrium-forum-wm)$' || true)"
 if [ -z "$LEFT_PROCS" ] && [ -z "$LEFT_JAILS" ]; then
-    ok_step guest_teardown_clean "frescod, forum-wm, moderamend, portcullisd, jaild, client probe, and test jails torn down cleanly"
+    ok_step guest_teardown_clean "frescod, forum-wm, moderamend, portcullisd, jaild, praecod, client probes, and test jails torn down cleanly"
 else
     fail_step guest_teardown_clean "leftover procs=[$LEFT_PROCS] jails=[$LEFT_JAILS]"
 fi
@@ -1736,7 +2109,7 @@ try:
         st = send_cmd(proc, reader, "tar xf /dev/vtbd1 -C /opt/gm-desktop; echo stage_rc=$?", "STG", 120)
         if "stage_rc=0" not in st:
             raise RuntimeError(f"stage extract failed: {st}")
-        send_cmd(proc, reader, "timeout 240 sh /opt/gm-desktop/run-desktop-e2e.sh; echo GATE_RC=$?", "GATE", 270)
+        send_cmd(proc, reader, "timeout 270 sh /opt/gm-desktop/run-desktop-e2e.sh; echo GATE_RC=$?", "GATE", 300)
         send_cmd(proc, reader, "tar -cf /dev/vtbd2 -C /opt/gm-desktop logs results.tsv; echo ev_rc=$?", "EV", 60)
 
         proc.stdin.write(b"shutdown -p now\r")

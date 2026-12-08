@@ -8,8 +8,10 @@
 //! - An unreadable, oversized or malformed `session-locked` file reports
 //!   `SeatState::ActiveLocked` so private details are never exposed.
 
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{self, Read};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// Environment variable overriding the authoritative seat path for Praeco.
@@ -74,15 +76,26 @@ pub fn locked_path(seat_path: &Path) -> PathBuf {
     seat_path.with_file_name("session-locked")
 }
 
-/// Read at most `max` bytes from `path`.
+/// Read at most `max` bytes from a regular file at `path` (non-blocking, no
+/// symlink follow, verified via `fstat` before reading).
 /// Returns `Ok(None)` only when `path` does not exist (`NotFound`).
-/// Returns `Err` for any I/O error or when the file exceeds `max` bytes.
+/// Returns `Err` for symlinks, FIFOs, directories, any I/O error, or > `max` bytes.
 pub(crate) fn read_bounded(path: &Path, max: usize) -> io::Result<Option<Vec<u8>>> {
-    let file = match File::open(path) {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = match opts.open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file is not a regular file",
+        ));
+    }
     let mut buf = Vec::new();
     file.take((max as u64).saturating_add(1))
         .read_to_end(&mut buf)?;
@@ -250,6 +263,84 @@ mod tests {
         fs::remove_dir(&lock).unwrap();
         fs::write(&lock, "\n").unwrap();
         assert_eq!(state_for(&seat, "alice"), SeatState::ActiveUnlocked);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_and_fifo_fail_closed_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        use std::time::{Duration, Instant};
+
+        let dir = tmp_dir("symlink-fifo");
+        let real = dir.join("real-user");
+        fs::write(&real, "alice\n").unwrap();
+
+        // 1. Symlink at active-session -> Unavailable.
+        let seat = dir.join("active-session");
+        symlink(&real, &seat).unwrap();
+        let t0 = Instant::now();
+        assert_eq!(state_for(&seat, "alice"), SeatState::Unavailable);
+        assert!(t0.elapsed() < Duration::from_millis(200));
+
+        // 2. Real active-session + symlink at session-locked -> ActiveLocked.
+        fs::remove_file(&seat).unwrap();
+        fs::write(&seat, "alice\n").unwrap();
+        let lock = locked_path(&seat);
+        symlink(&real, &lock).unwrap();
+        let t1 = Instant::now();
+        assert_eq!(state_for(&seat, "alice"), SeatState::ActiveLocked);
+        assert!(t1.elapsed() < Duration::from_millis(200));
+        fs::remove_file(&lock).unwrap();
+
+        // 3. Symlink at PRAECO_QUIET_POLICY -> Err + fail-closed quiet=true.
+        let policy_link = dir.join("quiet-link.policy");
+        symlink(&real, &policy_link).unwrap();
+        let t2 = Instant::now();
+        assert!(crate::quiet::QuietPolicy::load(&policy_link).is_err());
+        assert!(crate::quiet::QuietPolicy::is_quiet_at_path(
+            Some(&policy_link),
+            Some("personal"),
+            None
+        ));
+        assert!(t2.elapsed() < Duration::from_millis(200));
+
+        // 4. FIFO at active-session, session-locked, and PRAECO_QUIET_POLICY must
+        // never block open/read and must fail closed immediately.
+        let make_fifo = |p: &Path| {
+            let c_path = CString::new(p.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `c_path` is a valid NUL-terminated path inside our private test tempdir.
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
+        };
+
+        fs::remove_file(&seat).unwrap();
+        make_fifo(&seat);
+        let t3 = Instant::now();
+        assert_eq!(state_for(&seat, "alice"), SeatState::Unavailable);
+        assert!(t3.elapsed() < Duration::from_millis(200));
+
+        fs::remove_file(&seat).unwrap();
+        fs::write(&seat, "alice\n").unwrap();
+        make_fifo(&lock);
+        let t4 = Instant::now();
+        assert_eq!(state_for(&seat, "alice"), SeatState::ActiveLocked);
+        assert!(t4.elapsed() < Duration::from_millis(200));
+
+        let policy_fifo = dir.join("quiet-fifo.policy");
+        make_fifo(&policy_fifo);
+        let t5 = Instant::now();
+        let res = crate::quiet::QuietPolicy::load(&policy_fifo);
+        assert!(res.is_err());
+        assert!(crate::quiet::QuietPolicy::is_quiet_at_path(
+            Some(&policy_fifo),
+            Some("personal"),
+            None
+        ));
+        assert!(t5.elapsed() < Duration::from_millis(200));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -692,7 +692,8 @@ pub mod server {
             if allowed != Some(caller_uid) {
                 return (status::NOT_ALLOWED, 0);
             }
-            if !crate::seat::valid_username(&req.owner)
+            if req.lease_id == 0
+                || !crate::seat::valid_username(&req.owner)
                 || req.tier2_allow.len() > proto::TIER2_ALLOW_MAX
                 || req.tier2_allow.iter().any(|e| !proto::valid_app_id(&e.app_id))
             {
@@ -1493,5 +1494,24 @@ mod tests {
         assert!(!r.allow(1, t));
         assert!(r.allow(2, t), "per app");
         assert!(r.allow(1, t + Duration::from_secs(12)), "one back after 12 s");
+    }
+
+    #[test]
+    fn game_mode_lease_rejects_zero_lease_id() {
+        let sh = super::server::Shared::new(Box::new(|_| None), vec![]);
+        sh.set_moderamen_uid(Some(65_059));
+        let now = Instant::now();
+        let req = super::proto::GameModeLeaseReq {
+            lease_id: 0,
+            owner: "alice".into(),
+            ttl_ms: 8_000,
+            tier2_allow: vec![],
+        };
+        assert_eq!(
+            sh.game_mode_lease(65_059, 1, req, now),
+            (super::proto::status::MALFORMED, 0)
+        );
+        assert!(!sh.has_active_game_mode("alice", now));
+        assert!(!sh.blocks_reminder("alice", "org.atrium.calendar", now));
     }
 }
