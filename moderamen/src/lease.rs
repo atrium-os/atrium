@@ -175,6 +175,25 @@ impl LeaseCoordinator {
         Ok(AcquireOutcome { lease, superseded })
     }
 
+    fn active_for_peer_unlocked(
+        &mut self,
+        peer_id: u64,
+        lease_id: u64,
+        seat_state: SeatState,
+    ) -> Result<&mut ActiveLease, (String, Option<FocusLease>)> {
+        if !seat_state.is_unlocked() {
+            let dropped = self.active.take().map(|a| a.lease);
+            return Err(("seat locked or inactive".into(), dropped));
+        }
+        let Some(active) = self.active.as_mut() else {
+            return Err(("no active lease".into(), None));
+        };
+        if active.peer_id != peer_id || active.lease.lease_id != lease_id {
+            return Err(("lease_id or peer mismatch".into(), None));
+        }
+        Ok(active)
+    }
+
     /// Handle a periodic `Heartbeat` from `peer_id` for `lease_id`.
     ///
     /// Returns `Ok(())` when accepted, or `Err((reason, dropped_lease))` if
@@ -186,33 +205,23 @@ impl LeaseCoordinator {
         lease_id: u64,
         seat_state: SeatState,
     ) -> Result<(), (String, Option<FocusLease>)> {
-        if !seat_state.is_unlocked() {
-            let dropped = self.active.take().map(|a| a.lease);
-            return Err(("seat locked or inactive".into(), dropped));
-        }
-        let Some(active) = self.active.as_mut() else {
-            return Err(("no active lease".into(), None));
-        };
-        if active.peer_id != peer_id || active.lease.lease_id != lease_id {
-            return Err(("lease_id or peer mismatch".into(), None));
-        }
+        let active = self.active_for_peer_unlocked(peer_id, lease_id, seat_state)?;
         active.last_heartbeat = now;
         Ok(())
     }
 
     /// Start (or keep running) the 2–3 s transient focus-loss debounce timer.
+    ///
+    /// Fails closed if `seat_state` is locked or inactive, immediately revoking
+    /// any active lease rather than leaving it in focus-loss debounce.
     pub fn focus_lost(
         &mut self,
         now: Instant,
         peer_id: u64,
         lease_id: u64,
-    ) -> Result<(), String> {
-        let Some(active) = self.active.as_mut() else {
-            return Err("no active lease".into());
-        };
-        if active.peer_id != peer_id || active.lease.lease_id != lease_id {
-            return Err("lease_id or peer mismatch".into());
-        }
+        seat_state: SeatState,
+    ) -> Result<(), (String, Option<FocusLease>)> {
+        let active = self.active_for_peer_unlocked(peer_id, lease_id, seat_state)?;
         active.focus_lost_since.get_or_insert(now);
         Ok(())
     }
@@ -225,16 +234,7 @@ impl LeaseCoordinator {
         lease_id: u64,
         seat_state: SeatState,
     ) -> Result<(), (String, Option<FocusLease>)> {
-        if !seat_state.is_unlocked() {
-            let dropped = self.active.take().map(|a| a.lease);
-            return Err(("seat locked or inactive".into(), dropped));
-        }
-        let Some(active) = self.active.as_mut() else {
-            return Err(("no active lease".into(), None));
-        };
-        if active.peer_id != peer_id || active.lease.lease_id != lease_id {
-            return Err(("lease_id or peer mismatch".into(), None));
-        }
+        let active = self.active_for_peer_unlocked(peer_id, lease_id, seat_state)?;
         active.focus_lost_since = None;
         active.last_heartbeat = now;
         Ok(())
@@ -317,4 +317,58 @@ impl LeaseCoordinator {
 
 fn resolve_err_msg(err: &ResolveError) -> String {
     err.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::JailInstanceInfo;
+    use crate::proto::{ActivationSource, LeaseProfile, FORUM_WM_APP_ID};
+
+    #[test]
+    fn focus_lost_while_seat_locked_immediately_revokes_active_lease() {
+        let reg = AppRegistry::parse("50010 alice org.atrium.game\n");
+        let snap = SystemSnapshot {
+            instances: vec![JailInstanceInfo {
+                uid: 50_010,
+                owner: "alice".into(),
+                app_id: "org.atrium.game".into(),
+                persona: None,
+                jail_name: "app-org-atrium-game".into(),
+                jail_gen: 101,
+                worker_jails: vec![],
+                tier_s1: false,
+                batch_worker: false,
+            }],
+        };
+        let peer = WmPeer {
+            uid: 50_001,
+            owner: "alice".into(),
+            app_id: FORUM_WM_APP_ID.into(),
+        };
+        let req = WmLeaseRequest {
+            lease_id: 42,
+            focused_uid: 50_010,
+            surface_id: 7,
+            output_id: 1,
+            profile: LeaseProfile::InteractiveRealtime,
+            target_period_us: 8_333,
+            activated_by: ActivationSource::Auto,
+        };
+        let mut coord = LeaseCoordinator::new(LeaseConfig::default());
+        let t0 = Instant::now();
+        coord
+            .acquire(t0, 1, &peer, &req, &snap, &[], &[], &reg, SeatState::ActiveUnlocked)
+            .unwrap();
+        assert!(coord.active().is_some());
+
+        let err = coord
+            .focus_lost(t0 + Duration::from_millis(50), 1, 42, SeatState::ActiveLocked)
+            .expect_err("locked seat on focus_lost must fail closed");
+        assert!(err.0.contains("locked"), "unexpected reason: {}", err.0);
+        let dropped = err.1.expect("active lease must be dropped and returned");
+        assert_eq!(dropped.lease_id, 42);
+        assert!(coord.active().is_none(), "active lease must be cleared");
+        assert!(!coord.status_snapshot().active);
+    }
 }

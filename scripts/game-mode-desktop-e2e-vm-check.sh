@@ -11,7 +11,7 @@
 #   - /usr/local/bin/forum-ctl (game-mode status / on / off / surfaces)
 #   - /usr/local/bin/atrium-stutter (--frame-stats ... --status-sock ... --json)
 #   - /usr/local/bin/atrium-jaild (--dry-run) + /usr/local/bin/portcullisd
-#   - real client window (uid 50010) on fresco.sock (surface_id > 0)
+#   - real client windows (uid 50010, uid 50012) on fresco.sock (surface_id > 0)
 #
 # Verifies:
 #   1. forum-wm focuses the real uid=50010 client window cleanly with Game Mode
@@ -27,12 +27,20 @@
 #      tracks the `GAME_CONTROLLER` chip state (`inactive -> active alice /
 #      app-org-atrium-gm-u0 -> inactive`) across the `Super+G` toggle (`gm_bar_probe`
 #      also built & verified).
-#   6. `kill -9 forum-wm` mid-lease -> moderamend-wm.sock EOF revokes lease < 500 ms.
-#   7. Restarted `forum-wm` re-acquires lease, and `kill -9 atrium-moderamend`
-#      proves Wave 15 Track 1's fail-closed heartbeat fix live (<= 4 s):
+#   6. `Super+F` fullscreen auto-trigger (`game_mode_auto_detect = true` +
+#      `game_mode_consented_hints`) activates `active (auto)` and unzoom revokes.
+#   7. `forum.toml` hot-reload `[game_mode_apps]` `"never"` / `"always"` policies
+#      and `Super+G` manual suppression.
+#   8. Multi-window (`uid=50010` + `uid=50012`): `Super+Tab` focus loss +
+#      `FocusRegained` cancels `2.5 s` debounce; sustained focus loss expires
+#      debounce; `Super+2` Space switch and `SIGTERM` leased-window exit revoke
+#      immediately (`< 500 ms`).
+#   9. `kill -9 forum-wm` mid-lease -> moderamend-wm.sock EOF revokes lease < 500 ms.
+#  10. Restarted `forum-wm` re-acquires lease, and `kill -9 atrium-moderamend`
+#      proves fail-closed heartbeat revocation live (<= 4 s):
 #      `forum-ctl game-mode status` flips to inactive AND `atrium-stutter` reports
 #      reachable=false, active=false.
-#   8. Zero panics across all daemons/tools, clean PSCI SYSTEM_OFF, zero leftover disks.
+#  11. Zero panics across all daemons/tools, clean PSCI SYSTEM_OFF, zero leftover disks.
 #
 # Usage:
 #   sh scripts/game-mode-desktop-e2e-vm-check.sh [--skip-build]
@@ -67,7 +75,7 @@ EVIDENCE_DIR="${EVIDENCE_DIR:-$ROOT/scratch/game-mode-desktop-e2e-gate}"
 CLEANUP_PY="$ROOT/scripts/disposable-vm-cleanup.py"
 TARGET="aarch64-unknown-freebsd"
 
-gate_begin game-mode-desktop-e2e-vm-check 15
+gate_begin game-mode-desktop-e2e-vm-check 18
 
 FRESCOD_BIN="$ROOT/frescod/target/$TARGET/release/frescod"
 FORUM_WM_BIN="$ROOT/forum-wm/target/$TARGET/release/forum-wm"
@@ -589,7 +597,7 @@ PORT_PID=""
 BAR_PID=""
 
 cleanup_guest() {
-    for pf in "$LOGS/win.pid" "$LOGS/forum-wm.pid" "$LOGS/moderamend.pid" "$LOGS/frescod.pid"; do
+    for pf in "$LOGS/win2.pid" "$LOGS/win.pid" "$LOGS/forum-wm.pid" "$LOGS/moderamend.pid" "$LOGS/frescod.pid"; do
         if [ -f "$pf" ]; then
             p="$(cat "$pf" 2>/dev/null || true)"
             [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true
@@ -605,6 +613,7 @@ cleanup_guest() {
     pkill -9 -x portcullisd 2>/dev/null || true
     pkill -9 -x atrium-jaild 2>/dev/null || true
     wait 2>/dev/null || true
+    jail -r app-org-atrium-gm-u2 2>/dev/null || true
     jail -r app-org-atrium-gm-u0 2>/dev/null || true
     jail -r app-org-atrium-forum-wm 2>/dev/null || true
 }
@@ -648,6 +657,7 @@ FSTAT_SOCK="/tmp/gm-forum-status.sock"
 cat > "$REG" <<'EOF'
 50001 alice org.atrium.forum-wm session
 50010 alice org.atrium.gm-u0
+50012 alice org.atrium.gm-u2
 EOF
 chmod 0644 "$REG"
 printf 'alice\n' > "$SEAT"
@@ -667,12 +677,15 @@ EOF
 chown alice:alice /var/db/atrium/alice/game-mode.toml /var/db/atrium/alice/forum.toml
 chmod 0644 /var/db/atrium/alice/game-mode.toml /var/db/atrium/alice/forum.toml
 
+jail -r app-org-atrium-gm-u2 2>/dev/null || true
 jail -r app-org-atrium-gm-u0 2>/dev/null || true
 jail -r app-org-atrium-forum-wm 2>/dev/null || true
 jail -c name=app-org-atrium-forum-wm path=/ persist
 jail -c name=app-org-atrium-gm-u0 path=/ persist
+jail -c name=app-org-atrium-gm-u2 path=/ persist
 WM_JID="$(jls -j app-org-atrium-forum-wm jid)"
 GM0_JID="$(jls -j app-org-atrium-gm-u0 jid)"
+GM2_JID="$(jls -j app-org-atrium-gm-u2 jid)"
 
 cat > "$JAILD_STATE" <<EOF
 schema_version = 1
@@ -699,6 +712,21 @@ path = "/var/lib/atrium/jails/app-org-atrium-gm-u0"
 uid = 50010
 gid = 50010
 jail_gen = 101
+is_build = false
+persistent = true
+filtered = false
+
+[jails.rctl_ceilings]
+memoryuse_mb = 4096
+
+[[jails]]
+name = "app-org-atrium-gm-u2"
+jid = $GM2_JID
+created_at_unix = 1700000000
+path = "/var/lib/atrium/jails/app-org-atrium-gm-u2"
+uid = 50012
+gid = 50012
+jail_gen = 102
 is_build = false
 persistent = true
 filtered = false
@@ -751,18 +779,39 @@ wait_log_matches_gt() {
     return 1
 }
 
-wait_single_surface_focus() {
+wait_surfaces_focus() {
+    want_cnt="$1"
+    want_id="$2"
     j=0
     while [ $j -lt 80 ]; do
         SURF_NOW="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl surfaces 2>/dev/null || true)"
         SURF_CNT="$(printf '%s\n' "$SURF_NOW" | sed '/^$/d' | wc -l | tr -d ' ')"
-        if [ "$SURF_CNT" = "1" ] && printf '%s\n' "$SURF_NOW" | grep -q '^\* *1 '; then
+        if [ "$SURF_CNT" = "$want_cnt" ] && printf '%s\n' "$SURF_NOW" | grep -q "^\* *${want_id} "; then
             return 0
         fi
         sleep 0.1
         j=$((j + 1))
     done
     return 1
+}
+
+wait_surfaces_count() {
+    want_cnt="$1"
+    j=0
+    while [ $j -lt 80 ]; do
+        SURF_NOW="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl surfaces 2>/dev/null || true)"
+        SURF_CNT="$(printf '%s\n' "$SURF_NOW" | sed '/^$/d' | wc -l | tr -d ' ')"
+        if [ "$SURF_CNT" = "$want_cnt" ]; then
+            return 0
+        fi
+        sleep 0.1
+        j=$((j + 1))
+    done
+    return 1
+}
+
+wait_single_surface_focus() {
+    wait_surfaces_focus 1 1
 }
 
 start_moderamend() {
@@ -1258,6 +1307,221 @@ else
     fail_step forum_toml_hot_reload_never_and_always_policies "never_reload=$NEVER_RELOAD_OK nz_on=$NEVER_ZOOM_ON_OK never_blocked=$NEVER_BLOCKED_OK('$NEVER_CTL') nz_off=$NEVER_ZOOM_OFF_OK always_reload=$ALWAYS_RELOAD_OK always_on=$ALWAYS_ON_OK('$ALWAYS_ON_CTL') suppress=$ALWAYS_SUPPRESS_OK('$ALWAYS_SUPPRESS_CTL')"
 fi
 
+# Step 5f: Multi-window transient focus loss + FocusRegained cancels 2.5 s debounce
+log_step "testing multi-window Super+Tab focus loss + FocusRegained cancels 2.5 s debounce"
+wait_single_surface_focus || true
+RELOAD_MW_BASE="$(count_log_matches 'forum-wm: reloaded config' "$LOGS/forum-wm-1.log")"
+write_forum_toml <<'EOF'
+# multi-window debounce checks (no perf_hud Document surface under FRESCOD_SPLIT=0)
+game_mode_hud = false
+EOF
+wait_log_matches_gt 'forum-wm: reloaded config' "$RELOAD_MW_BASE" "$LOGS/forum-wm-1.log" 30 || true
+
+daemon -f -p "$LOGS/win2.pid" -o "$LOGS/win2.log" \
+    /usr/local/bin/gm-desktop-probe --open-window "$FRE_SOCK" 50012 "$LOGS/win2.ready" </dev/null
+i=0
+while [ $i -lt 100 ] && [ ! -f "$LOGS/win2.ready" ]; do
+    sleep 0.05
+    i=$((i + 1))
+done
+WIN2_PID="$(cat "$LOGS/win2.pid" 2>/dev/null || true)"
+SURF2_ID="$(cut -f2 "$LOGS/win2.ready" 2>/dev/null || true)"
+
+MW_OPEN_OK=0
+if [ -n "$SURF2_ID" ] && wait_surfaces_count 2; then
+    MW_OPEN_OK=1
+fi
+
+if ! FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl surfaces 2>/dev/null | grep -q '^\* *1 '; then
+    /usr/local/bin/gm-desktop-probe --inject-keys "$FRE_INJ_SOCK" "KEY 0x2b 1 0x08" "KEY 0x2b 0 0x08" >"$LOGS/inject-mw-prefoc1.log" 2>&1 || true
+fi
+MW_PREFOC1_OK=0
+if wait_surfaces_focus 2 1; then
+    MW_PREFOC1_OK=1
+fi
+
+FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode on >"$LOGS/ctl-mw-on1.log" 2>&1 || true
+MW_ON_OK=0
+i=0
+while [ $i -lt 40 ]; do
+    C_MW1="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+    /usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-mw-on1.log" 2>&1 || true
+    if printf '%s' "$C_MW1" | grep -q '^game-mode active (manual) surface 1 ' \
+       && grep -q '"reachable":true' "$LOGS/stutter-mw-on1.log" \
+       && grep -q '"active":true' "$LOGS/stutter-mw-on1.log" \
+       && grep -q '"game_jail":"app-org-atrium-gm-u0"' "$LOGS/stutter-mw-on1.log"; then
+        MW_ON_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+MW_PILL_CLEAR_OK=0
+if wait_surfaces_focus 2 1; then
+    sleep 0.3
+    MW_PILL_CLEAR_OK=1
+fi
+
+/usr/local/bin/gm-desktop-probe --inject-keys "$FRE_INJ_SOCK" "KEY 0x2b 1 0x08" "KEY 0x2b 0 0x08" >"$LOGS/inject-mw-tab1.log" 2>&1 || true
+MW_SW2_OK=0
+if wait_surfaces_focus 2 "$SURF2_ID"; then
+    MW_SW2_OK=1
+fi
+sleep 1.0
+MW_HOLD_CTL="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+/usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-mw-hold.log" 2>&1 || true
+MW_HOLD_OK=0
+if printf '%s' "$MW_HOLD_CTL" | grep -q '^game-mode active (manual) surface 1 ' \
+   && grep -q '"reachable":true' "$LOGS/stutter-mw-hold.log" \
+   && grep -q '"active":true' "$LOGS/stutter-mw-hold.log" \
+   && grep -q '"game_jail":"app-org-atrium-gm-u0"' "$LOGS/stutter-mw-hold.log"; then
+    MW_HOLD_OK=1
+fi
+
+/usr/local/bin/gm-desktop-probe --inject-keys "$FRE_INJ_SOCK" "KEY 0x2b 1 0x08" "KEY 0x2b 0 0x08" >"$LOGS/inject-mw-tab2.log" 2>&1 || true
+MW_BACK1_OK=0
+if wait_surfaces_focus 2 1; then
+    MW_BACK1_OK=1
+fi
+sleep 2.0
+MW_REG_CTL="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+/usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-mw-regained.log" 2>&1 || true
+MW_REG_OK=0
+if printf '%s' "$MW_REG_CTL" | grep -q '^game-mode active (manual) surface 1 ' \
+   && grep -q '"reachable":true' "$LOGS/stutter-mw-regained.log" \
+   && grep -q '"active":true' "$LOGS/stutter-mw-regained.log" \
+   && grep -q '"game_jail":"app-org-atrium-gm-u0"' "$LOGS/stutter-mw-regained.log"; then
+    MW_REG_OK=1
+fi
+
+if [ "$MW_OPEN_OK" -eq 1 ] && [ "$MW_PREFOC1_OK" -eq 1 ] && [ "$MW_ON_OK" -eq 1 ] \
+   && [ "$MW_PILL_CLEAR_OK" -eq 1 ] && [ "$MW_SW2_OK" -eq 1 ] && [ "$MW_HOLD_OK" -eq 1 ] \
+   && [ "$MW_BACK1_OK" -eq 1 ] && [ "$MW_REG_OK" -eq 1 ]; then
+    ok_step multi_window_focus_lost_regained_within_debounce "2 windows active (1,$SURF2_ID); Super+Tab->$SURF2_ID held 1.0s ('$MW_HOLD_CTL'); Super+Tab->1 FocusRegained held past 3.0s ('$MW_REG_CTL')"
+else
+    fail_step multi_window_focus_lost_regained_within_debounce "surf2=$SURF2_ID open=$MW_OPEN_OK p1=$MW_PREFOC1_OK on=$MW_ON_OK pill=$MW_PILL_CLEAR_OK sw2=$MW_SW2_OK hold=$MW_HOLD_OK('$MW_HOLD_CTL') b1=$MW_BACK1_OK reg=$MW_REG_OK('$MW_REG_CTL')"
+fi
+
+# Step 5g: Multi-window sustained focus loss expires 2.5 s debounce and revokes
+log_step "testing multi-window sustained focus loss past 2.5 s debounce expires lease"
+/usr/local/bin/gm-desktop-probe --inject-keys "$FRE_INJ_SOCK" "KEY 0x2b 1 0x08" "KEY 0x2b 0 0x08" >"$LOGS/inject-mw-tab-exp.log" 2>&1 || true
+EXP_SW2_OK=0
+if wait_surfaces_focus 2 "$SURF2_ID"; then
+    EXP_SW2_OK=1
+fi
+
+sleep 0.5
+/usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-mw-exp-early.log" 2>&1 || true
+EXP_EARLY_OK=0
+if grep -q '"reachable":true' "$LOGS/stutter-mw-exp-early.log" \
+   && grep -q '"active":true' "$LOGS/stutter-mw-exp-early.log"; then
+    EXP_EARLY_OK=1
+fi
+
+EXP_REVOKED_OK=0
+EXP_CTL=""
+i=0
+while [ $i -lt 45 ]; do
+    EXP_CTL="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+    /usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-mw-exp-done.log" 2>&1 || true
+    if [ "$EXP_CTL" = "game-mode inactive" ] \
+       && grep -q '"reachable":true' "$LOGS/stutter-mw-exp-done.log" \
+       && grep -q '"active":false' "$LOGS/stutter-mw-exp-done.log"; then
+        EXP_REVOKED_OK=1
+        break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+
+if [ "$EXP_SW2_OK" -eq 1 ] && [ "$EXP_EARLY_OK" -eq 1 ] && [ "$EXP_REVOKED_OK" -eq 1 ]; then
+    ok_step multi_window_focus_lost_debounce_expires "Super+Tab->$SURF2_ID held at +0.5s then auto-revoked after 2.5s debounce ('$EXP_CTL', stutter active=false)"
+else
+    fail_step multi_window_focus_lost_debounce_expires "sw2=$EXP_SW2_OK early=$EXP_EARLY_OK revoked=$EXP_REVOKED_OK('$EXP_CTL') early_st=$(cat "$LOGS/stutter-mw-exp-early.log" 2>/dev/null) done_st=$(cat "$LOGS/stutter-mw-exp-done.log" 2>/dev/null)"
+fi
+
+# Step 5h: Space switch (Super+2) and leased window exit (SIGTERM -> window_destroy) revoke immediately
+log_step "testing Super+2 Space-switch and SIGTERM leased-window exit immediate revocations"
+wait_surfaces_count 2 || true
+if ! FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl surfaces 2>/dev/null | grep -q '^\* *1 '; then
+    /usr/local/bin/gm-desktop-probe --inject-keys "$FRE_INJ_SOCK" "KEY 0x2b 1 0x08" "KEY 0x2b 0 0x08" >"$LOGS/inject-sp-prefoc1.log" 2>&1 || true
+fi
+wait_surfaces_focus 2 1 || true
+
+FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode on >"$LOGS/ctl-sp-on1.log" 2>&1 || true
+SP_ON_OK=0
+i=0
+while [ $i -lt 40 ]; do
+    if /usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json 2>/dev/null | grep -q '"active":true'; then
+        SP_ON_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+/usr/local/bin/gm-desktop-probe --inject-keys "$FRE_INJ_SOCK" "KEY 0x1f 1 0x08" "KEY 0x1f 0 0x08" >"$LOGS/inject-sp2.log" 2>&1 || true
+/usr/local/bin/gm-desktop-probe --wait-inactive-ms "$ST_SOCK" 500 >"$LOGS/sp2-wait.log" 2>&1
+SP2_WAIT_RC=$?
+SP2_CTL="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+
+/usr/local/bin/gm-desktop-probe --inject-keys "$FRE_INJ_SOCK" "KEY 0x1e 1 0x08" "KEY 0x1e 0 0x08" >"$LOGS/inject-sp1.log" 2>&1 || true
+wait_surfaces_count 2 || true
+if ! FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl surfaces 2>/dev/null | grep -q "^\* *${SURF2_ID} "; then
+    /usr/local/bin/gm-desktop-probe --inject-keys "$FRE_INJ_SOCK" "KEY 0x2b 1 0x08" "KEY 0x2b 0 0x08" >"$LOGS/inject-w2-prefoc.log" 2>&1 || true
+fi
+W2_FOC_OK=0
+if wait_surfaces_focus 2 "$SURF2_ID"; then
+    W2_FOC_OK=1
+fi
+
+FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode on >"$LOGS/ctl-w2-on.log" 2>&1 || true
+W2_ON_OK=0
+i=0
+while [ $i -lt 40 ]; do
+    C_W2="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+    /usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-w2-on.log" 2>&1 || true
+    if printf '%s' "$C_W2" | grep -q "^game-mode active (manual) surface ${SURF2_ID} " \
+       && grep -q '"reachable":true' "$LOGS/stutter-w2-on.log" \
+       && grep -q '"active":true' "$LOGS/stutter-w2-on.log" \
+       && grep -q '"game_jail":"app-org-atrium-gm-u2"' "$LOGS/stutter-w2-on.log"; then
+        W2_ON_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+kill -TERM "$WIN2_PID" 2>/dev/null || true
+i=0
+while [ $i -lt 40 ] && kill -0 "$WIN2_PID" 2>/dev/null; do
+    sleep 0.05
+    i=$((i + 1))
+done
+/usr/local/bin/gm-desktop-probe --wait-inactive-ms "$ST_SOCK" 500 >"$LOGS/w2-exit-wait.log" 2>&1
+W2_EXIT_WAIT_RC=$?
+W2_EXIT_CTL="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+
+RELOAD_MW_RESTORE="$(count_log_matches 'forum-wm: reloaded config' "$LOGS/forum-wm-1.log")"
+write_forum_toml <<'EOF'
+game_mode_hud = true
+EOF
+wait_log_matches_gt 'forum-wm: reloaded config' "$RELOAD_MW_RESTORE" "$LOGS/forum-wm-1.log" 30 || true
+SURF1_SOLE_OK=0
+if wait_single_surface_focus; then
+    SURF1_SOLE_OK=1
+fi
+
+if [ "$SP_ON_OK" -eq 1 ] && [ "$SP2_WAIT_RC" -eq 0 ] && [ "$SP2_CTL" = "game-mode inactive" ] \
+   && [ "$W2_FOC_OK" -eq 1 ] && [ "$W2_ON_OK" -eq 1 ] \
+   && [ "$W2_EXIT_WAIT_RC" -eq 0 ] && [ "$W2_EXIT_CTL" = "game-mode inactive" ] \
+   && [ "$SURF1_SOLE_OK" -eq 1 ]; then
+    ok_step space_switch_and_window_exit_revoke_immediately "Super+2 revoked ($(cat "$LOGS/sp2-wait.log")); surface 2 (gm-u2) SIGTERM revoked ($(cat "$LOGS/w2-exit-wait.log")); surface 1 sole focus restored"
+else
+    fail_step space_switch_and_window_exit_revoke_immediately "sp_on=$SP_ON_OK sp2_rc=$SP2_WAIT_RC('$SP2_CTL' $(cat "$LOGS/sp2-wait.log" 2>/dev/null)) w2_foc=$W2_FOC_OK w2_on=$W2_ON_OK w2_rc=$W2_EXIT_WAIT_RC('$W2_EXIT_CTL' $(cat "$LOGS/w2-exit-wait.log" 2>/dev/null)) s1=$SURF1_SOLE_OK"
+fi
+
 # Step 6: Re-enable via `forum-ctl game-mode on`, `kill -9` real forum-wm ->
 # moderamend-wm.sock EOF immediately revokes lease (< 500 ms)
 log_step "re-enabling Game Mode and testing SIGKILL forum-wm EOF revocation (< 500 ms)"
@@ -1360,7 +1624,7 @@ fi
 cleanup_guest
 trap - EXIT
 LEFT_PROCS="$(pgrep -x 'frescod|forum-wm|atrium-moderamend|portcullisd|atrium-jaild|gm-desktop-probe' 2>/dev/null || true)"
-LEFT_JAILS="$(jls name 2>/dev/null | grep -E '^(app-org-atrium-gm-u0|app-org-atrium-forum-wm)$' || true)"
+LEFT_JAILS="$(jls name 2>/dev/null | grep -E '^(app-org-atrium-gm-u0|app-org-atrium-gm-u2|app-org-atrium-forum-wm)$' || true)"
 if [ -z "$LEFT_PROCS" ] && [ -z "$LEFT_JAILS" ]; then
     ok_step guest_teardown_clean "frescod, forum-wm, moderamend, portcullisd, jaild, client probe, and test jails torn down cleanly"
 else
@@ -1472,7 +1736,7 @@ try:
         st = send_cmd(proc, reader, "tar xf /dev/vtbd1 -C /opt/gm-desktop; echo stage_rc=$?", "STG", 120)
         if "stage_rc=0" not in st:
             raise RuntimeError(f"stage extract failed: {st}")
-        send_cmd(proc, reader, "timeout 210 sh /opt/gm-desktop/run-desktop-e2e.sh; echo GATE_RC=$?", "GATE", 240)
+        send_cmd(proc, reader, "timeout 240 sh /opt/gm-desktop/run-desktop-e2e.sh; echo GATE_RC=$?", "GATE", 270)
         send_cmd(proc, reader, "tar -cf /dev/vtbd2 -C /opt/gm-desktop logs results.tsv; echo ev_rc=$?", "EV", 60)
 
         proc.stdin.write(b"shutdown -p now\r")

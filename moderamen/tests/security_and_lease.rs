@@ -462,7 +462,9 @@ fn lease_heartbeat_debounce_and_seat_lock_lifecycle() {
     assert!(coord.status_snapshot().active);
 
     // Transient focus loss + quick regain within 1500 ms keeps lease alive.
-    coord.focus_lost(t0 + Duration::from_millis(500), 1, 42).unwrap();
+    coord
+        .focus_lost(t0 + Duration::from_millis(500), 1, 42, SeatState::ActiveUnlocked)
+        .unwrap();
     let tick1 = coord.tick(t0 + Duration::from_millis(2000), |_| SeatState::ActiveUnlocked);
     assert!(tick1.revoked.is_none());
     assert!(tick1.refresh_due.is_some());
@@ -496,7 +498,9 @@ fn lease_heartbeat_debounce_and_seat_lock_lifecycle() {
             SeatState::ActiveUnlocked,
         )
         .unwrap();
-    coord.focus_lost(t1 + Duration::from_millis(200), 1, 42).unwrap();
+    coord
+        .focus_lost(t1 + Duration::from_millis(200), 1, 42, SeatState::ActiveUnlocked)
+        .unwrap();
     coord
         .heartbeat(t1 + Duration::from_millis(1500), 1, 42, SeatState::ActiveUnlocked)
         .unwrap();

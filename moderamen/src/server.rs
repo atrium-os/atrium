@@ -25,7 +25,7 @@ use crate::identity::{
     apply_user_config_to_lease, resolve_keep_responsive_uids, IdentityProvider,
 };
 use crate::lease::{LeaseConfig, LeaseCoordinator};
-use crate::proto::{bound_reason, write_frame, WmFrame, WmReply, MAX_FRAME_BYTES};
+use crate::proto::{bound_reason, write_frame, FocusLease, WmFrame, WmReply, MAX_FRAME_BYTES};
 use crate::seat;
 use crate::status::StatusHub;
 use crate::user_config;
@@ -442,49 +442,49 @@ fn handle_wm_frame(
                         jail_gen: outcome.lease.game_jail.1,
                     }
                 }
-                Err((reason, dropped)) => {
-                    if let Some(old) = dropped {
-                        downstream.revoke(&old);
-                        status_hub.publish(coordinator.status_snapshot());
-                    }
-                    WmReply::Denied {
-                        reason: bound_reason(&reason),
-                    }
-                }
+                Err((reason, dropped)) => deny_with_optional_revoke(
+                    &reason,
+                    dropped,
+                    coordinator,
+                    downstream,
+                    status_hub,
+                ),
             }
         }
         WmFrame::Heartbeat { lease_id } => {
             match coordinator.heartbeat(now, peer_id, lease_id, seat_state) {
                 Ok(()) => WmReply::HeartbeatOk { lease_id },
-                Err((reason, dropped)) => {
-                    if let Some(old) = dropped {
-                        downstream.revoke(&old);
-                        status_hub.publish(coordinator.status_snapshot());
-                    }
-                    WmReply::Denied {
-                        reason: bound_reason(&reason),
-                    }
-                }
+                Err((reason, dropped)) => deny_with_optional_revoke(
+                    &reason,
+                    dropped,
+                    coordinator,
+                    downstream,
+                    status_hub,
+                ),
             }
         }
-        WmFrame::FocusLost { lease_id } => match coordinator.focus_lost(now, peer_id, lease_id) {
-            Ok(()) => WmReply::FocusDebounce { lease_id },
-            Err(reason) => WmReply::Denied {
-                reason: bound_reason(&reason),
-            },
-        },
+        WmFrame::FocusLost { lease_id } => {
+            match coordinator.focus_lost(now, peer_id, lease_id, seat_state) {
+                Ok(()) => WmReply::FocusDebounce { lease_id },
+                Err((reason, dropped)) => deny_with_optional_revoke(
+                    &reason,
+                    dropped,
+                    coordinator,
+                    downstream,
+                    status_hub,
+                ),
+            }
+        }
         WmFrame::FocusRegained { lease_id } => {
             match coordinator.focus_regained(now, peer_id, lease_id, seat_state) {
                 Ok(()) => WmReply::HeartbeatOk { lease_id },
-                Err((reason, dropped)) => {
-                    if let Some(old) = dropped {
-                        downstream.revoke(&old);
-                        status_hub.publish(coordinator.status_snapshot());
-                    }
-                    WmReply::Denied {
-                        reason: bound_reason(&reason),
-                    }
-                }
+                Err((reason, dropped)) => deny_with_optional_revoke(
+                    &reason,
+                    dropped,
+                    coordinator,
+                    downstream,
+                    status_hub,
+                ),
             }
         }
         WmFrame::Revoke { lease_id } => {
@@ -498,5 +498,154 @@ fn handle_wm_frame(
                 }
             }
         }
+    }
+}
+
+fn deny_with_optional_revoke(
+    reason: &str,
+    dropped: Option<FocusLease>,
+    coordinator: &LeaseCoordinator,
+    downstream: &mut dyn DownstreamSink,
+    status_hub: &mut StatusHub,
+) -> WmReply {
+    if let Some(old) = dropped {
+        downstream.revoke(&old);
+        status_hub.publish(coordinator.status_snapshot());
+    }
+    WmReply::Denied {
+        reason: bound_reason(reason),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::identity::{JailInstanceInfo, SystemSnapshot};
+    use crate::proto::{ActivationSource, LeaseProfile, WmLeaseRequest, FORUM_WM_APP_ID};
+
+    struct StaticIdentity {
+        snapshot: SystemSnapshot,
+    }
+
+    impl IdentityProvider for StaticIdentity {
+        fn snapshot(&self) -> io::Result<SystemSnapshot> {
+            Ok(self.snapshot.clone())
+        }
+
+        fn active_audio_uids(&self, _owner: &str) -> io::Result<Vec<u32>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[derive(Default)]
+    struct SpyDownstream {
+        revoked: Vec<u64>,
+    }
+
+    impl DownstreamSink for SpyDownstream {
+        fn apply(&mut self, _lease: &FocusLease) {}
+
+        fn refresh(&mut self, _lease: &FocusLease) {}
+
+        fn revoke(&mut self, lease: &FocusLease) {
+            self.revoked.push(lease.lease_id);
+        }
+    }
+
+    #[test]
+    fn handle_wm_frame_focus_lost_while_seat_locked_revokes_downstream_and_denies() {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let base = option_env!("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!(
+            "moderamen-srv-focus-lost-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let reg_path = dir.join("app-registry");
+        let seat_path = dir.join("active-session");
+        let lock_path = dir.join("session-locked");
+        fs::write(&reg_path, "50010 alice org.atrium.game\n").unwrap();
+        fs::write(&seat_path, "alice\n").unwrap();
+        fs::write(&lock_path, "").unwrap();
+
+        let cfg = ServerConfig {
+            wm_socket: dir.join("wm.sock"),
+            status_socket: dir.join("st.sock"),
+            registry_path: reg_path,
+            seat_path,
+            lease: LeaseConfig::default(),
+        };
+        let peer = WmPeer {
+            uid: 50_001,
+            owner: "alice".into(),
+            app_id: FORUM_WM_APP_ID.into(),
+        };
+        let id = StaticIdentity {
+            snapshot: SystemSnapshot {
+                instances: vec![JailInstanceInfo {
+                    uid: 50_010,
+                    owner: "alice".into(),
+                    app_id: "org.atrium.game".into(),
+                    persona: None,
+                    jail_name: "app-org-atrium-game".into(),
+                    jail_gen: 101,
+                    worker_jails: vec![],
+                    tier_s1: false,
+                    batch_worker: false,
+                }],
+            },
+        };
+        let mut coord = LeaseCoordinator::new(LeaseConfig::default());
+        let mut downstream = SpyDownstream::default();
+        let mut hub = StatusHub::new();
+
+        let t0 = Instant::now();
+        let acq = handle_wm_frame(
+            t0,
+            1,
+            &peer,
+            WmFrame::Acquire(WmLeaseRequest {
+                lease_id: 42,
+                focused_uid: 50_010,
+                surface_id: 7,
+                output_id: 1,
+                profile: LeaseProfile::InteractiveRealtime,
+                target_period_us: 8_333,
+                activated_by: ActivationSource::Auto,
+            }),
+            &cfg,
+            &id,
+            &mut coord,
+            &mut downstream,
+            &mut hub,
+        );
+        assert!(matches!(acq, WmReply::Granted { lease_id: 42, .. }));
+        assert!(hub.current().active);
+
+        // Lock seat, then send FocusLost -> must fail closed and revoke immediately.
+        fs::write(&lock_path, "alice\n").unwrap();
+        let reply = handle_wm_frame(
+            t0 + Duration::from_millis(50),
+            1,
+            &peer,
+            WmFrame::FocusLost { lease_id: 42 },
+            &cfg,
+            &id,
+            &mut coord,
+            &mut downstream,
+            &mut hub,
+        );
+        assert!(matches!(reply, WmReply::Denied { .. }), "expected Denied, got {reply:?}");
+        assert_eq!(downstream.revoked, vec![42]);
+        assert!(coord.active().is_none());
+        assert!(!hub.current().active);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

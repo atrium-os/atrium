@@ -1553,6 +1553,12 @@ pub mod daemon {
             if focus == 0 {
                 return Ok(None); // nothing to move
             }
+            if self.game_mode.status().active && self.game_mode.status().surface_id == focus {
+                let now = std::time::Instant::now();
+                self.game_mode.on_space_switch_at(now);
+                let pill = self.game_mode.hud_pill(now);
+                let _ = self.sync_hud_outputs(conn, pill, self.is_seat_unlocked());
+            }
             self.assignment.insert(focus, ws);
             // Remember the placement by app-id so it persists: future launches of
             // this app (and the next reboot) land it here. The binary writes
@@ -2697,10 +2703,15 @@ pub mod daemon {
         fn apply_hud_output_after_game_mode(
             &mut self,
             conn: &mut impl FrescoConn,
+            seat_unlocked: bool,
             now: std::time::Instant,
         ) -> io::Result<()> {
-            let pill = self.game_mode.hud_pill(now);
-            if self.sync_hud_outputs(conn, pill, true)? {
+            let pill = if seat_unlocked {
+                self.game_mode.hud_pill(now)
+            } else {
+                super::game_mode::HudPillState::hidden()
+            };
+            if self.sync_hud_outputs(conn, pill, seat_unlocked)? {
                 let fresh = conn.enumerate()?;
                 if fresh
                     .iter()
@@ -2721,22 +2732,13 @@ pub mod daemon {
             let seat_unlocked = self.is_seat_unlocked();
             if !seat_unlocked {
                 self.game_mode.on_seat_locked();
-                let pill = super::game_mode::HudPillState::hidden();
-                if self.sync_hud_outputs(conn, pill, false)? {
-                    let surfaces = conn.enumerate()?;
-                    if surfaces
-                        .iter()
-                        .any(|s| matches!(s.role, WmRole::Hud | WmRole::Notification))
-                    {
-                        self.declare(conn, &surfaces)?;
-                    }
-                }
+                self.apply_hud_output_after_game_mode(conn, false, now)?;
                 return Ok(self.game_mode.status());
             }
             let surfaces = conn.enumerate()?;
             let ctx = self.build_focus_context(conn, &surfaces, seat_unlocked);
             let status = self.game_mode.tick(&ctx, now);
-            self.apply_hud_output_after_game_mode(conn, now)?;
+            self.apply_hud_output_after_game_mode(conn, seat_unlocked, now)?;
             Ok(status)
         }
 
@@ -2747,10 +2749,15 @@ pub mod daemon {
             now: std::time::Instant,
         ) -> io::Result<super::game_mode::GameModeStatus> {
             let seat_unlocked = self.is_seat_unlocked();
-            let surfaces = conn.enumerate()?;
-            let ctx = self.build_focus_context(conn, &surfaces, seat_unlocked);
-            let status = self.game_mode.toggle_manual(&ctx, now);
-            self.apply_hud_output_after_game_mode(conn, now)?;
+            let status = if !seat_unlocked {
+                self.game_mode.on_seat_locked();
+                self.game_mode.status()
+            } else {
+                let surfaces = conn.enumerate()?;
+                let ctx = self.build_focus_context(conn, &surfaces, seat_unlocked);
+                self.game_mode.toggle_manual(&ctx, now)
+            };
+            self.apply_hud_output_after_game_mode(conn, seat_unlocked, now)?;
             Ok(status)
         }
 
@@ -2762,10 +2769,15 @@ pub mod daemon {
             now: std::time::Instant,
         ) -> io::Result<super::game_mode::GameModeStatus> {
             let seat_unlocked = self.is_seat_unlocked();
-            let surfaces = conn.enumerate()?;
-            let ctx = self.build_focus_context(conn, &surfaces, seat_unlocked);
-            let status = self.game_mode.set_manual(on, &ctx, now);
-            self.apply_hud_output_after_game_mode(conn, now)?;
+            let status = if !seat_unlocked {
+                self.game_mode.on_seat_locked();
+                self.game_mode.status()
+            } else {
+                let surfaces = conn.enumerate()?;
+                let ctx = self.build_focus_context(conn, &surfaces, seat_unlocked);
+                self.game_mode.set_manual(on, &ctx, now)
+            };
+            self.apply_hud_output_after_game_mode(conn, seat_unlocked, now)?;
             Ok(status)
         }
 
@@ -4971,6 +4983,167 @@ mod pip_tests {
             slot(declared, 77).is_some(),
             "newly spawned WmRole::Hud surface 77 must be placed on first activation"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toggle_and_set_game_mode_while_seat_locked_keeps_perf_hud_hidden() {
+        use std::time::{Duration, Instant};
+
+        struct GrantSink;
+        impl crate::game_mode::ModeramenSink for GrantSink {
+            fn send(&mut self, frame: &crate::game_mode::WmFrame) -> io::Result<Option<crate::game_mode::WmReply>> {
+                Ok(Some(match frame {
+                    crate::game_mode::WmFrame::Acquire(r) => crate::game_mode::WmReply::Granted {
+                        lease_id: r.lease_id,
+                        owner: "alice".into(),
+                        jail_name: "app-game".into(),
+                        jail_gen: 1,
+                    },
+                    crate::game_mode::WmFrame::Heartbeat { lease_id }
+                    | crate::game_mode::WmFrame::FocusRegained { lease_id } => {
+                        crate::game_mode::WmReply::HeartbeatOk { lease_id: *lease_id }
+                    }
+                    crate::game_mode::WmFrame::FocusLost { lease_id } => {
+                        crate::game_mode::WmReply::FocusDebounce { lease_id: *lease_id }
+                    }
+                    crate::game_mode::WmFrame::Revoke { lease_id } => {
+                        crate::game_mode::WmReply::Revoked { lease_id: *lease_id }
+                    }
+                }))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("forum-wm-locked-hud-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seat_file = dir.join("active-session");
+        let seat_s = seat_file.to_string_lossy().to_string();
+        let lock_file = portcullis_peer::seat::locked_path(&seat_s);
+        portcullis_peer::seat::set_active_at(&seat_s, "alice").unwrap();
+
+        let mut conn = MockConn {
+            surfaces: vec![WmSurfaceInfo {
+                owner_uid: 50010,
+                owner_app: "org.atrium.game".into(),
+                ..surf(1, WmRole::Document)
+            }],
+            ..Default::default()
+        };
+
+        let mut wm = Wm::new_with_moderamen(
+            Screen { rect: WmRect { x: 0, y: 0, w: 1920, h: 1080 }, bar_h: 38, dock_h: 0, scale_milli: 1000 },
+            Box::new(GrantSink),
+        );
+        wm.seat_path = Some(seat_s);
+        wm.game_mode_hud = true;
+        wm.set_outputs(&mut conn, vec![mon(1, 10, 0, 1920, 1080)]).unwrap();
+        wm.reconcile(&mut conn).unwrap();
+
+        // Activate while unlocked -> Perf HUD becomes visible.
+        let t0 = Instant::now();
+        assert!(wm.set_game_mode(&mut conn, true, t0).unwrap().active);
+        assert!(wm.perf_hud.visible);
+
+        // Lock seat -> calling toggle_game_mode or set_game_mode(true) revokes/refuses & hides Perf HUD.
+        std::fs::write(&lock_file, "alice\n").unwrap();
+        let st_toggle = wm.toggle_game_mode(&mut conn, t0 + Duration::from_millis(50)).unwrap();
+        assert!(!st_toggle.active);
+        assert!(!wm.perf_hud.visible);
+        assert!(!conn.perf_huds.last().unwrap().visible);
+
+        let st_set = wm.set_game_mode(&mut conn, true, t0 + Duration::from_millis(100)).unwrap();
+        assert!(!st_set.active);
+        assert!(!wm.perf_hud.visible);
+        assert!(!conn.perf_huds.last().unwrap().visible);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_focused_to_space_revokes_leased_surface_immediately() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Instant;
+
+        struct TrackingSink(Arc<Mutex<Vec<crate::game_mode::WmFrame>>>);
+        impl crate::game_mode::ModeramenSink for TrackingSink {
+            fn send(&mut self, frame: &crate::game_mode::WmFrame) -> io::Result<Option<crate::game_mode::WmReply>> {
+                self.0.lock().unwrap().push(frame.clone());
+                Ok(Some(match frame {
+                    crate::game_mode::WmFrame::Acquire(r) => crate::game_mode::WmReply::Granted {
+                        lease_id: r.lease_id,
+                        owner: "alice".into(),
+                        jail_name: "app-game".into(),
+                        jail_gen: 1,
+                    },
+                    crate::game_mode::WmFrame::Heartbeat { lease_id }
+                    | crate::game_mode::WmFrame::FocusRegained { lease_id } => {
+                        crate::game_mode::WmReply::HeartbeatOk { lease_id: *lease_id }
+                    }
+                    crate::game_mode::WmFrame::FocusLost { lease_id } => {
+                        crate::game_mode::WmReply::FocusDebounce { lease_id: *lease_id }
+                    }
+                    crate::game_mode::WmFrame::Revoke { lease_id } => {
+                        crate::game_mode::WmReply::Revoked { lease_id: *lease_id }
+                    }
+                }))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("forum-wm-move-space-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seat_file = dir.join("active-session");
+        let seat_s = seat_file.to_string_lossy().to_string();
+        portcullis_peer::seat::set_active_at(&seat_s, "alice").unwrap();
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut conn = MockConn {
+            surfaces: vec![
+                WmSurfaceInfo { owner_uid: 50010, owner_app: "org.atrium.game".into(), ..surf(1, WmRole::Document) },
+                WmSurfaceInfo { owner_uid: 50011, owner_app: "org.atrium.other".into(), ..surf(2, WmRole::Document) },
+            ],
+            ..Default::default()
+        };
+
+        let mut wm = Wm::new_with_moderamen(
+            Screen { rect: WmRect { x: 0, y: 0, w: 1920, h: 1080 }, bar_h: 38, dock_h: 0, scale_milli: 1000 },
+            Box::new(TrackingSink(Arc::clone(&sent))),
+        );
+        wm.seat_path = Some(seat_s);
+        wm.game_mode_hud = true;
+        wm.set_outputs(&mut conn, vec![mon(1, 10, 0, 1920, 1080)]).unwrap();
+        wm.assignment.insert(1, 0);
+        wm.assignment.insert(2, 1);
+
+        // Focus surface 1 on space 0 and activate Game Mode on surface 1.
+        wm.focus_intent = Some(1);
+        wm.reconcile(&mut conn).unwrap();
+        let t0 = Instant::now();
+        assert!(wm.set_game_mode(&mut conn, true, t0).unwrap().active);
+        assert!(wm.perf_hud.visible);
+        assert_eq!(wm.game_mode.status().surface_id, 1);
+
+        // Move focused non-leased surface? First test moving a *different* space's focus:
+        // switch to space 1? Wait: switching space revokes; test moving surface 2 while surface 1
+        // is leased on space 0 (put surface 2 on space 0 and focus surface 2 via focus_intent
+        // WITHOUT running sync_game_mode so surface 1 is still active lease).
+        wm.assignment.insert(2, 0);
+        wm.focus_intent = Some(2);
+        assert_eq!(wm.move_focused_to_space(&mut conn, 1).unwrap(), Some(2));
+        assert!(
+            wm.game_mode.status().active && wm.game_mode.status().surface_id == 1,
+            "moving a different surface must leave surface 1 lease intact"
+        );
+        assert!(!matches!(sent.lock().unwrap().last(), Some(crate::game_mode::WmFrame::Revoke { .. })));
+
+        // Now move the leased surface 1 itself to space 1 -> must revoke immediately inside move_focused_to_space.
+        wm.focus_intent = Some(1);
+        assert_eq!(wm.move_focused_to_space(&mut conn, 1).unwrap(), Some(1));
+        assert!(!wm.game_mode.status().active, "moving leased surface must revoke immediately");
+        assert!(!wm.perf_hud.visible);
+        assert!(matches!(sent.lock().unwrap().last(), Some(crate::game_mode::WmFrame::Revoke { .. })));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
