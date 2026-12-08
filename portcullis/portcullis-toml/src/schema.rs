@@ -55,6 +55,9 @@ pub struct Manifest {
     pub roles:        Option<RolesSection>,
     /// `[ipc]` (app-composition.md §5.1): Aqueduct services it provides and uses.
     pub ipc:          Option<IpcSection>,
+    /// `[performance]` (game-mode.md §2.3): advisory workload profile hint.
+    /// Never grants capabilities or bypasses user consent.
+    pub performance:  Option<PerformanceSection>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -404,10 +407,27 @@ pub struct AppSection {
     /// default), `"notify"` (the person picks when), `"required"` (installed
     /// before the next start). A person may choose more care, never less.
     pub updates:     Option<String>,
+    /// Optional app category hint (e.g. `"game"`, game-mode.md §2.3).
+    /// Advisory only; never grants privileges or bypasses user consent.
+    pub category:    Option<String>,
 }
 
 /// The update timing classes [`AppSection::updates`] may name.
 pub const UPDATE_CLASSES: [&str; 3] = ["auto", "notify", "required"];
+
+/// Permitted `[app].category` values (game-mode.md §2.3).
+pub const APP_CATEGORIES: [&str; 1] = ["game"];
+
+/// Permitted `[performance].profile` values (game-mode.md §§2.2–2.3).
+pub const PERFORMANCE_PROFILES: [&str; 2] = ["interactive-realtime", "media-playback"];
+
+/// `[performance]` (game-mode.md §2.3): advisory workload profile hint.
+/// Never grants privileges or bypasses user consent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PerformanceSection {
+    pub profile: Option<String>,
+}
 
 /// Capability set. Used in two places: top-level `[capabilities]`
 /// (runtime) and `[setup.capabilities]` (overrides during setup).
@@ -928,6 +948,14 @@ impl Manifest {
         self.bundle.as_ref()
             .and_then(|b| b.entry.as_deref())
             .unwrap_or(&self.app.entry)
+    }
+
+    /// Whether the manifest declares an advisory Game Mode hint (`[app].category = "game"`
+    /// or `[performance].profile = "interactive-realtime"`). Advisory only: never
+    /// grants capabilities or bypasses user consent (game-mode.md §2.3).
+    pub fn has_game_hint(&self) -> bool {
+        self.app.category.as_deref() == Some("game")
+            || self.performance.as_ref().and_then(|p| p.profile.as_deref()) == Some("interactive-realtime")
     }
 }
 

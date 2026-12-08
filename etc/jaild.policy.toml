@@ -99,6 +99,9 @@ ro_paths = [
     "/usr/local/share/atrium/firmware/bluetooth",
     "/var/lib/atrium/apps",          # limend: installed manifests (embeds, roles); the share sheet: share-targets and icons
     "/etc/pwd.db",                   # Arca SSH agent: public account names for socket peers
+    "/atrium/sockets/ostiarius",     # moderamend reads seat ACTIVE_SESSION state
+    "/var/run/atrium/moderamen-wm",  # forum-wm exclusively connects to moderamend-wm.sock
+    "/var/run/atrium/moderamen-status", # memoryd / opifexd read-only Game Mode status subscriber
 ]
 rw_paths = [
     # Aqueduct service-socket directory (all jails that talk to
@@ -148,6 +151,12 @@ rw_paths = [
     "/atrium/sockets/opifex-sheet",
     "/atrium/sockets/limen",
     "/atrium/sockets/audio-attribution",
+    "/atrium/sockets/audio-gamemode", # choragusd / moderamend audio lease socket
+    "/atrium/sockets/notify",         # praecod / moderamend DND deferral socket
+    "/var/run/atrium/fresco-gamemode", # frescod / moderamend keep-screen-on & activity socket
+    "/var/run/atrium/memfed",         # memfed / moderamend tier-weight lease socket
+    "/var/run/atrium/moderamen-wm",   # moderamend binds moderamend-wm.sock
+    "/var/run/atrium/moderamen-status", # moderamend binds moderamend-status.sock
 
     # vinculumd's sockets (bluetooth.md §5, §10, §13): the controller
     # transport, the trusted UI's control socket and HID devices for tactusd,
@@ -260,6 +269,7 @@ allowed = [
     "atrium-arca",       # baseline + tesserakeys; pinned to arcad
     "atrium-driver",     # baseline (+ one device per jail); catalog drivers
     "atrium-bluetooth",  # baseline (+ one USB controller per jail); pinned to vinculum-hci
+    "atrium-moderamen",  # baseline (+ optional laminar-ctl); pinned to atrium-moderamend
 ]
 # Numeric ruleset ids jaild may mount a jail's devfs with. The rulesets
 # themselves live in etc/atrium.devfs.rules (installed and loaded at boot by
@@ -295,7 +305,8 @@ allowed = [
 # 32 = atrium_arca     — basics + tesserakeys: arcad's alone (pinned below).
 # 33 = atrium_driver   — basics only: the catalog's drivers, one jail per
 #      device, each shown its own device through devfs_grant (pinned below).
-allowed_ids = [4, 20, 22, 23, 24, 25, 26, 27, 28, 29, 31, 32, 33]
+# 34 = atrium_moderamen — basics (+ optional laminar-ctl, group 65059): moderamend's alone (pinned below).
+allowed_ids = [4, 20, 22, 23, 24, 25, 26, 27, 28, 29, 31, 32, 33, 34]
 
 # The display belongs to frescod. Only the frescod service may mount the
 # ruleset that shows /dev/atrium-display0, and before it starts jaild writes
@@ -403,6 +414,14 @@ exec_dir    = true
 uid         = 61000
 uid_last    = 61499
 grant_nodes = ["ugen#.#", "usb/#.#.0", "hidraw#"]
+
+# Moderamen (atrium-moderamend, game-mode.md §11): basics (+ optional
+# laminar-ctl when present); runs non-root as _moderamen (65059).
+[[devfs_rulesets.pinned]]
+id        = 34
+jail_name = "atrium-moderamend"
+exec_path = "/usr/local/bin/atrium-moderamend"
+uid       = 65059
 
 
 # ---------------------------------------------------------------
@@ -673,6 +692,7 @@ allowed_system_uids = [
              # ([fenestra_daemon])
     65058,   # _fabrica: disposable air-gapped build jails ([build_jails];
              # docs/spec/fabrica.md §4.2.1)
+    65059,   # _moderamen: Game Mode Focus Lease coordinator (docs/spec/game-mode.md §11)
     65056,   # _imagedec: the system's image decoder, started per call by
              # portcullisd (SystemWorker) under the system worker rule
              # (image-decode-bundle.sh; app-composition.md C6)
@@ -745,6 +765,7 @@ allowed_system_gids = [
     65056,   # _imagedec
     65057,   # _fenestra
     65058,   # _fabrica
+    65059,   # _moderamen
     # mirrors uid table
     65010,   # _frescod
     65011,   # _fresco-render

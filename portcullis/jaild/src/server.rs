@@ -13,7 +13,9 @@
 //! ("timeout waiting for reply") and jaild accepted the daemon's connection
 //! 54 s later, the instant the bootstrap logged "all services retired".
 
-use std::os::unix::io::{AsRawFd, OwnedFd};
+use std::collections::HashMap;
+use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
+use std::time::{Duration, Instant};
 
 use sockmux::{LengthPrefixed, Mux};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -25,7 +27,8 @@ use log::{error, info, warn};
 use crate::ffi::{self, JailCreateSpec};
 use crate::protocol::{
     self, AttachMountRequest, CreateJailRequest, CreateJailResponse,
-    DetachMountRequest, ExecSpec, JailClass, MountKind, NetworkConfig, ReapRequest, Request,
+    DetachMountRequest, ExecSpec, GameModeNetQosRequest, GameModeRctlRequest, JailClass,
+    JailSnapshotEntry, MountKind, NetQosTier, NetworkConfig, RctlLimits, ReapRequest, Request,
     Response, SetRctlRequest,
 };
 use crate::state::PersistentState;
@@ -130,6 +133,30 @@ pub fn serve(
             }
             info!("jaild: reconcile dropped {dropped} orphan runtime mount(s)");
         }
+
+        /* Clear any leftover Game Mode transient dummynet/pf/rctl state from
+         * an unexpected jaild restart and restore stored manifest ceilings. */
+        if !dry_run {
+            crate::routed::flush_gamemode_dummynet();
+            for net in &state.routed_nets {
+                if let Err(e) = crate::routed::load_anchor(&net.jail_name, &net.epair_a, net.slot, net.grants.as_ref()) {
+                    warn!("jaild: startup reload anchor {}: {e}", net.jail_name);
+                }
+            }
+            let clear_all = RctlLimits {
+                memoryuse_mb: Some(1),
+                pcpu: Some(1),
+                readbps: Some(1),
+                writebps: Some(1),
+                readiops: Some(1),
+                writeiops: Some(1),
+            };
+            for j in &state.jails {
+                if let Err(e) = ffi::restore_jail_rctl_limits(&j.name, &j.rctl_ceilings, &clear_all) {
+                    warn!("jaild: startup rctl ceiling restore {}: {e}", j.name);
+                }
+            }
+        }
     }
 
     let mut mux: Mux<LengthPrefixed> = Mux::new(listener.try_clone()?)?;
@@ -158,13 +185,16 @@ pub fn serve(
             .with_fds(protocol::MAX_LISTEN_FDS.max(3 + protocol::MAX_EXTRA_FDS)))
     };
 
+    let mut leases = RuntimeLeases::default();
     loop {
-        /* One request per connection per round. */
-        for fd in mux.next_round(&mut admit)? {
+        /* One request per connection per round; wake periodically while
+         * transient Game Mode leases are armed so TTLs expire fail-closed. */
+        let timeout = leases.poll_interval();
+        for fd in mux.next_round_timeout(timeout, &mut admit)? {
             let Some(conn) = mux.session_mut(fd) else { continue };
             let served = match conn.take_frame_with_fds() {
-                Ok(Some((body, fds))) => serve_request(conn.stream(), &body, fds, policy,
-                    dry_run, &mut state, state_path),
+                Ok(Some((body, fds))) => serve_request(conn.stream(), fd, &body, fds, policy,
+                    dry_run, &mut state, state_path, &mut leases),
                 Ok(None) => Ok(()),
                 Err(e) => Err(JaildError::Io(e)),
             };
@@ -173,18 +203,21 @@ pub fn serve(
                 mux.close(fd);
             }
         }
+        leases.sweep(&mux, &state, dry_run);
     }
 }
 
 /// Decode one request, dispatch it, and send the reply.
 fn serve_request(
     stream:     &UnixStream,
+    conn_fd:    RawFd,
     body:       &[u8],
     fds:        Vec<OwnedFd>,
     policy:     &Policy,
     dry_run:    bool,
     state:      &mut PersistentState,
     state_path: &Path,
+    leases:     &mut RuntimeLeases,
 ) -> Result<(), JaildError> {
     let req: Request = match serde_json::from_slice(body) {
         Ok(r) => r,
@@ -199,7 +232,7 @@ fn serve_request(
     /* dispatch returns any fds to pass via SCM_RIGHTS:
      * CreateJail-with-exec → [procdesc]; ExecInJail →
      * [procdesc, pty_master]; everything else → []. */
-    let (resp, fds_to_attach) = dispatch(req, fds, policy, dry_run, state, state_path);
+    let (resp, fds_to_attach) = dispatch(req, conn_fd, fds, policy, dry_run, state, state_path, leases);
     let sent = send_response(stream.as_raw_fd(), &resp, &fds_to_attach);
 
     /* Our copies are no longer needed once sent — the kernel keeps
@@ -212,11 +245,13 @@ fn serve_request(
 
 fn dispatch(
     req:        Request,
+    conn_fd:    RawFd,
     fds:        Vec<OwnedFd>,
     policy:     &Policy,
     dry_run:    bool,
     state:      &mut PersistentState,
     state_path: &Path,
+    leases:     &mut RuntimeLeases,
 ) -> (Response, Vec<i32>) {
     /* ★ Descriptors are accepted for exactly one request shape — a CreateJail
      * whose exec asks for the caller's stdio — and then exactly three. Any
@@ -354,7 +389,13 @@ fn dispatch(
         }
 
         Request::RemoveJail { jid, name } => {
+            let removed_name = name.clone().or_else(|| {
+                jid.and_then(|j| state.jails.iter().find(|r| r.jid == j).map(|r| r.name.clone()))
+            });
             let (resp, fd) = handle_remove(jid, name, dry_run, state, state_path);
+            if let Some(jname) = removed_name {
+                leases.drop_jail(&jname, dry_run);
+            }
             (resp, fd.into_iter().collect())
         }
 
@@ -368,18 +409,22 @@ fn dispatch(
 
         Request::Reap(req) => (handle_reap(req, policy, dry_run, state), Vec::new()),
 
-        Request::SetRctl(req) => (handle_set_rctl(req, policy, dry_run, state), Vec::new()),
+        Request::SetRctl(req) => (handle_set_rctl(req, policy, dry_run, state, leases), Vec::new()),
 
         Request::AllocateNet { jail_name, mac, grants, fib } =>
             (handle_allocate_net(&jail_name, &mac, grants.as_ref(), fib, dry_run, state, state_path), Vec::new()),
 
         Request::ReleaseNet { jail_name } => {
+            leases.net_qos.remove(&jail_name);
+            if !dry_run && leases.net_qos.is_empty() {
+                crate::routed::flush_gamemode_dummynet();
+            }
             release_routed(&jail_name, state, state_path);
             (Response::Ok, Vec::new())
         }
 
         Request::SetListen { jail_name, listen } =>
-            (handle_set_listen(&jail_name, listen, dry_run, state, state_path), Vec::new()),
+            (handle_set_listen(&jail_name, listen, dry_run, state, state_path, leases), Vec::new()),
 
         Request::ListenTarget { jail_name, port } => (listen_target(state, &jail_name, port), Vec::new()),
 
@@ -395,6 +440,28 @@ fn dispatch(
             };
             (r, Vec::new())
         }
+
+        Request::JailSnapshot => (handle_jail_snapshot(state), Vec::new()),
+
+        Request::SetGameModeRctl(req) => (
+            handle_set_gamemode_rctl(req, conn_fd, policy, dry_run, state, leases),
+            Vec::new(),
+        ),
+
+        Request::ClearGameModeRctl { jail_name, jail_gen } => (
+            handle_clear_gamemode_rctl(&jail_name, jail_gen, dry_run, state, leases),
+            Vec::new(),
+        ),
+
+        Request::SetGameModeNetQos(req) => (
+            handle_set_gamemode_net_qos(req, conn_fd, dry_run, state, leases),
+            Vec::new(),
+        ),
+
+        Request::ClearGameModeNetQos { jail_name, jail_gen } => (
+            handle_clear_gamemode_net_qos(&jail_name, jail_gen, dry_run, state, leases),
+            Vec::new(),
+        ),
     }
 }
 
@@ -492,6 +559,7 @@ fn handle_set_rctl(
     policy:  &Policy,
     dry_run: bool,
     state:   &PersistentState,
+    leases:  &RuntimeLeases,
 ) -> Response {
     if !policy.resource_control.allow_rctl {
         return Response::PolicyDenied {
@@ -506,24 +574,35 @@ fn handle_set_rctl(
             detail: format!("no jail named {:?} in jaild state", req.jail_name),
         },
     };
-    if policy.build_jails.as_ref().is_some_and(|b| jail.name.starts_with(&b.name_prefix)) {
+    if jail.is_build
+        || policy.build_jails.as_ref().is_some_and(|b| jail.name.starts_with(&b.name_prefix))
+    {
         return Response::PolicyDenied {
             rule:   "rctl.build_jail".into(),
             detail: format!("jail {:?} is a disposable build jail; runtime SetRctl is forbidden", req.jail_name),
         };
     }
+    let active_gm = leases
+        .active_rctl(&jail.name, jail.jail_gen, Instant::now())
+        .map(|o| &o.limits);
+    let mut ceilings = jail.rctl_ceilings.clone();
+    if ceilings.memoryuse_mb.is_none() {
+        ceilings.memoryuse_mb = jail.memory_ceiling_mb;
+    }
+    let effective = effective_set_rctl(&ceilings, &req, active_gm);
+    let mb = effective.memoryuse_mb.unwrap_or(req.memoryuse_mb);
     if dry_run {
-        info!("[dry-run] set rctl jail {} memoryuse={}M pcpu={:?}", jail.name, req.memoryuse_mb, req.pcpu);
+        info!(
+            "[dry-run] set rctl jail {} memoryuse={}M pcpu={:?} readbps={:?} writebps={:?}",
+            jail.name, mb, effective.pcpu, effective.readbps, effective.writebps
+        );
         return Response::Ok;
     }
-    // ★ A static ceiling from create time wins: the federation may tighten a
-    // capped jail, never loosen it past what its creator demanded.
-    let mb = match jail.memory_ceiling_mb { Some(c) => req.memoryuse_mb.min(c), None => req.memoryuse_mb };
-    match ffi::set_jail_rctl(&jail.name, mb, req.pcpu) {
+    match ffi::set_jail_rctl_limits(&jail.name, &effective) {
         Ok(()) => {
             info!("set rctl jail {} memoryuse={}M (sigkill){}{}", jail.name, mb,
-                  if mb < req.memoryuse_mb { " [clamped to its creation ceiling]" } else { "" },
-                  req.pcpu.map(|p| format!(" pcpu={p}% (deny)")).unwrap_or_default());
+                  if mb < req.memoryuse_mb { " [clamped to its creation/lease ceiling]" } else { "" },
+                  effective.pcpu.map(|p| format!(" pcpu={p}% (deny)")).unwrap_or_default());
             Response::Ok
         }
         Err(e) => Response::SyscallFailed {
@@ -990,6 +1069,14 @@ fn handle_create(
         });
     }
     let limits = req.rctl.clone().filter(|l| !l.is_empty());
+    let perm_ceilings = build_rctl
+        .as_ref()
+        .map(|br| RctlLimits {
+            memoryuse_mb: Some(br.memoryuse_mb),
+            pcpu: Some(br.pcpu),
+            ..Default::default()
+        })
+        .or_else(|| limits.clone());
     if let Some(l) = &limits {
         check_rctl_limits(l, policy)?;
     }
@@ -1001,7 +1088,7 @@ fn handle_create(
             req.exec.is_some());
         return Ok(CreateOutcome {
             resp: CreateJailResponse {
-                jid: 99, pid: 0, procdesc_attached: false,
+                jid: 99, pid: 0, procdesc_attached: false, jail_gen: 1,
             },
             procdesc_fd: None,
             filtered: false,
@@ -1290,9 +1377,16 @@ fn handle_create(
             policy.mount_sources.max_tmpfs_mb, pre_created, sysfil, is_build,
         );
         match &r {
-            Ok(_) if limits.is_some() => {
-                state.set_memory_ceiling(&req.name, limits.as_ref().and_then(|l| l.memoryuse_mb));
-                if let Err(e) = state.save(state_path) { warn!("jaild: state save after rctl ceiling: {e}"); }
+            Ok(_) => {
+                state.set_build(&req.name, is_build);
+                if let Some(ceil) = &perm_ceilings {
+                    state.set_rctl_ceilings(&req.name, ceil.clone());
+                }
+                if is_build || perm_ceilings.is_some() {
+                    if let Err(e) = state.save(state_path) {
+                        warn!("jaild: state save after rctl ceiling: {e}");
+                    }
+                }
             }
             Err(_) => {
                 if !build_mounted.is_empty() {
@@ -1310,15 +1404,18 @@ fn handle_create(
                     let _ = ffi::ifconfig_lo0_alias_del(addr);
                 }
             }
-            _ => {}
         }
         return r;
     }
     if let Some(jid) = pre_created {
-        state.add(&req.name, jid, None, &req.path);
+        let jail_gen = state.add(&req.name, jid, None, &req.path);
+        state.set_build(&req.name, is_build);
+        if let Some(ceil) = &perm_ceilings {
+            state.set_rctl_ceilings(&req.name, ceil.clone());
+        }
         if let Err(e) = state.save(state_path) { warn!("jaild: state save after routed create: {e}"); }
         return Ok(CreateOutcome {
-            resp: CreateJailResponse { jid, pid: 0, procdesc_attached: false },
+            resp: CreateJailResponse { jid, pid: 0, procdesc_attached: false, jail_gen },
             procdesc_fd: None,
             filtered: sysfil.is_some(),
         });
@@ -1356,7 +1453,11 @@ fn handle_create(
     info!("jaild: jail_set OK name={} jid={} lo0_alias={:?}",
         req.name, created.jid, lo0_alias);
 
-    state.add(&req.name, created.jid, lo0_alias, &req.path);
+    let jail_gen = state.add(&req.name, created.jid, lo0_alias, &req.path);
+    state.set_build(&req.name, is_build);
+    if let Some(ceil) = &perm_ceilings {
+        state.set_rctl_ceilings(&req.name, ceil.clone());
+    }
     if let Err(e) = state.save(state_path) {
         /* The kernel has the jail; we just couldn't persist a
          * record. Log loudly but return success to the caller —
@@ -1367,7 +1468,7 @@ fn handle_create(
 
     Ok(CreateOutcome {
         resp: CreateJailResponse {
-            jid: created.jid, pid: 0, procdesc_attached: false,
+            jid: created.jid, pid: 0, procdesc_attached: false, jail_gen,
         },
         procdesc_fd: None,
         filtered: sysfil.is_some(),
@@ -1491,7 +1592,7 @@ fn listen_ok(state: &PersistentState, jail: &str, listen: &[crate::protocol::Net
 /// swapped in one pfctl transaction; flows to the app are cut when a rule
 /// goes, so a connection never outlives the grant or the network.
 fn handle_set_listen(jail: &str, listen: Vec<crate::protocol::NetListen>, dry_run: bool,
-                     state: &mut PersistentState, state_path: &Path) -> Response {
+                     state: &mut PersistentState, state_path: &Path, leases: &RuntimeLeases) -> Response {
     let Some(i) = state.routed_nets.iter().position(|n| n.jail_name == jail) else {
         return Response::PolicyDenied { rule: "network.listen".into(), detail: format!("{jail} holds no network") };
     };
@@ -1509,7 +1610,8 @@ fn handle_set_listen(jail: &str, listen: Vec<crate::protocol::NetListen>, dry_ru
     g.listen = listen;
     let n = &state.routed_nets[i];
     let (slot, ea) = (n.slot, n.epair_a.clone());
-    if let Err(e) = crate::routed::load_anchor(jail, &ea, slot, Some(&g)) {
+    let qos = leases.active_dummynet_spec(jail, Instant::now());
+    if let Err(e) = crate::routed::load_anchor_with_qos(jail, &ea, slot, Some(&g), qos) {
         // Fail closed: what we can't render, we don't leave half-loaded.
         crate::listen::stop(jail);
         crate::routed::kill_inbound_states(slot);
@@ -2118,7 +2220,7 @@ fn handle_create_with_exec(
      * (looks up the jail's chroot path) and for lo0-alias
      * cleanup at RemoveJail. Exec'd jails use jid sentinel 0;
      * handle_remove special-cases this. */
-    state.add_exec(&req.name, pre_created.unwrap_or(0), lo0_alias, &req.path, exec.uid, exec.gid);
+    let jail_gen = state.add_exec(&req.name, pre_created.unwrap_or(0), lo0_alias, &req.path, exec.uid, exec.gid);
     if let (Some(f), Some(r)) = (&req.fuse, state.jails.last_mut()) {
         r.fuse_mount = Some(f.mountpoint.clone());
     }
@@ -2134,6 +2236,7 @@ fn handle_create_with_exec(
             jid: 0,
             pid: pdf.pid,
             procdesc_attached: true,
+            jail_gen,
         },
         procdesc_fd: Some(pdf.procdesc_fd),
         filtered: sysfil.is_some(),
@@ -2525,14 +2628,14 @@ mod rctl_tests {
     #[test]
     fn out_of_range_limits_are_refused_before_anything_else() {
         let p = policy(true);
-        assert_eq!(rule(check_rctl_limits(&RctlLimits { memoryuse_mb: Some(1), pcpu: None }, &p)), "rctl.memoryuse.range");
-        assert_eq!(rule(check_rctl_limits(&RctlLimits { memoryuse_mb: None, pcpu: Some(0) }, &p)), "rctl.pcpu.range");
-        assert_eq!(rule(check_rctl_limits(&RctlLimits { memoryuse_mb: None, pcpu: Some(6401) }, &p)), "rctl.pcpu.range");
+        assert_eq!(rule(check_rctl_limits(&RctlLimits { memoryuse_mb: Some(1), ..Default::default() }, &p)), "rctl.memoryuse.range");
+        assert_eq!(rule(check_rctl_limits(&RctlLimits { pcpu: Some(0), ..Default::default() }, &p)), "rctl.pcpu.range");
+        assert_eq!(rule(check_rctl_limits(&RctlLimits { pcpu: Some(6401), ..Default::default() }, &p)), "rctl.pcpu.range");
     }
 
     #[test]
     fn a_limit_jaild_may_not_apply_is_a_refusal_not_an_uncapped_jail() {
-        let l = RctlLimits { memoryuse_mb: Some(512), pcpu: Some(100) };
+        let l = RctlLimits { memoryuse_mb: Some(512), pcpu: Some(100), ..Default::default() };
         assert_eq!(rule(check_rctl_limits(&l, &policy(false))), "rctl.disabled");
         // With the policy allowing it, a host whose kernel has no RACCT
         // (this test host, unless it is a FreeBSD booted with it) refuses
@@ -2631,5 +2734,605 @@ mod listen_target_tests {
         for (j, p) in [("a", 9000), ("a", 8081), ("b", 8080), ("c", 8080)] {
             assert!(matches!(listen_target(&st, j, p), Response::PolicyDenied { .. }), "{j}:{p} must be refused");
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RctlOverride {
+    jail_gen: u64,
+    conn_fd: RawFd,
+    expires_at: Instant,
+    limits: RctlLimits,
+}
+
+#[derive(Debug, Clone)]
+struct NetQosLease {
+    jail_gen: u64,
+    conn_fd: RawFd,
+    expires_at: Instant,
+    tier: NetQosTier,
+}
+
+impl NetQosLease {
+    fn spec(&self) -> crate::routed::DummynetSpec {
+        match self.tier {
+            NetQosTier::Priority => crate::routed::DummynetSpec::Queue(crate::routed::GAMEMODE_QUEUE_PRIO),
+            NetQosTier::BulkCap => crate::routed::DummynetSpec::Pipe(crate::routed::GAMEMODE_PIPE_BULK),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct RuntimeLeases {
+    rctl: HashMap<String, RctlOverride>,
+    net_qos: HashMap<String, NetQosLease>,
+}
+
+impl RuntimeLeases {
+    fn poll_interval(&self) -> Option<Duration> {
+        (!self.rctl.is_empty() || !self.net_qos.is_empty()).then_some(Duration::from_millis(500))
+    }
+
+    fn active_rctl(&self, jail_name: &str, jail_gen: u64, now: Instant) -> Option<&RctlOverride> {
+        self.rctl
+            .get(jail_name)
+            .filter(|o| o.jail_gen == jail_gen && o.expires_at > now)
+    }
+
+    fn active_dummynet_spec(&self, jail_name: &str, now: Instant) -> Option<crate::routed::DummynetSpec> {
+        self.net_qos
+            .get(jail_name)
+            .filter(|q| q.expires_at > now)
+            .map(NetQosLease::spec)
+    }
+
+    fn drop_jail(&mut self, jail_name: &str, dry_run: bool) {
+        self.rctl.remove(jail_name);
+        let removed_qos = self.net_qos.remove(jail_name).is_some();
+        if !dry_run && removed_qos && self.net_qos.is_empty() {
+            crate::routed::flush_gamemode_dummynet();
+        }
+    }
+
+    fn sweep(&mut self, mux: &Mux<LengthPrefixed>, state: &PersistentState, dry_run: bool) {
+        let now = Instant::now();
+        let dead_rctl: Vec<(String, RctlOverride)> = self
+            .rctl
+            .iter()
+            .filter(|(_, o)| !mux.contains_fd(o.conn_fd) || o.expires_at <= now)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (jail_name, ov) in dead_rctl {
+            self.rctl.remove(&jail_name);
+            restore_rctl_after_override(&jail_name, ov.jail_gen, &ov.limits, state, dry_run);
+        }
+
+        let dead_qos: Vec<String> = self
+            .net_qos
+            .iter()
+            .filter(|(_, q)| !mux.contains_fd(q.conn_fd) || q.expires_at <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        if !dead_qos.is_empty() {
+            for jail_name in dead_qos {
+                self.net_qos.remove(&jail_name);
+                reload_baseline_anchor(&jail_name, state, dry_run);
+            }
+            if !dry_run && self.net_qos.is_empty() {
+                crate::routed::flush_gamemode_dummynet();
+            }
+        }
+    }
+}
+
+fn min_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+fn min_opt_u32(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+/// Apply `min(manifest_ceiling, gamemode_cap)` across every requested limit so
+/// a transient Game Mode lease never loosens a static manifest/build ceiling.
+fn clamp_gamemode_limits(ceilings: &RctlLimits, req: &GameModeRctlRequest) -> RctlLimits {
+    RctlLimits {
+        memoryuse_mb: req.memoryuse_mb.map(|v| ceilings.memoryuse_mb.map_or(v, |c| v.min(c))),
+        pcpu: req.pcpu.map(|v| ceilings.pcpu.map_or(v, |c| v.min(c))),
+        readbps: req.readbps.map(|v| ceilings.readbps.map_or(v, |c| v.min(c))),
+        writebps: req.writebps.map(|v| ceilings.writebps.map_or(v, |c| v.min(c))),
+        readiops: req.readiops.map(|v| ceilings.readiops.map_or(v, |c| v.min(c))),
+        writeiops: req.writeiops.map(|v| ceilings.writeiops.map_or(v, |c| v.min(c))),
+    }
+}
+
+/// Compute effective `memfed` RCTL limits clamped against both permanent
+/// manifest ceilings and any active transient Game Mode override.
+fn effective_set_rctl(
+    ceilings: &RctlLimits,
+    req: &SetRctlRequest,
+    active_gm: Option<&RctlLimits>,
+) -> RctlLimits {
+    let clamp_u64 = |req_v: Option<u64>, ceil_v: Option<u64>, gm_v: Option<u64>| -> Option<u64> {
+        let bound = min_opt_u64(ceil_v, gm_v);
+        req_v.map(|v| bound.map_or(v, |b| v.min(b)))
+    };
+    let clamp_u32 = |req_v: Option<u32>, ceil_v: Option<u32>, gm_v: Option<u32>| -> Option<u32> {
+        let bound = min_opt_u32(ceil_v, gm_v);
+        req_v.map(|v| bound.map_or(v, |b| v.min(b)))
+    };
+    let gm_mem = active_gm.and_then(|g| g.memoryuse_mb);
+    let gm_pcpu = active_gm.and_then(|g| g.pcpu);
+    let gm_rbps = active_gm.and_then(|g| g.readbps);
+    let gm_wbps = active_gm.and_then(|g| g.writebps);
+    let gm_riops = active_gm.and_then(|g| g.readiops);
+    let gm_wiops = active_gm.and_then(|g| g.writeiops);
+
+    RctlLimits {
+        memoryuse_mb: clamp_u64(Some(req.memoryuse_mb), ceilings.memoryuse_mb, gm_mem),
+        pcpu: clamp_u32(req.pcpu, ceilings.pcpu, gm_pcpu),
+        readbps: clamp_u64(req.readbps, ceilings.readbps, gm_rbps),
+        writebps: clamp_u64(req.writebps, ceilings.writebps, gm_wbps),
+        readiops: clamp_u64(req.readiops, ceilings.readiops, gm_riops),
+        writeiops: clamp_u64(req.writeiops, ceilings.writeiops, gm_wiops),
+    }
+}
+
+fn diff_cleared_fields(prev: &RctlLimits, next: &RctlLimits) -> RctlLimits {
+    RctlLimits {
+        memoryuse_mb: prev.memoryuse_mb.filter(|_| next.memoryuse_mb.is_none()),
+        pcpu: prev.pcpu.filter(|_| next.pcpu.is_none()),
+        readbps: prev.readbps.filter(|_| next.readbps.is_none()),
+        writebps: prev.writebps.filter(|_| next.writebps.is_none()),
+        readiops: prev.readiops.filter(|_| next.readiops.is_none()),
+        writeiops: prev.writeiops.filter(|_| next.writeiops.is_none()),
+    }
+}
+
+fn clamp_gamemode_rctl_ttl(ttl_ms: u64) -> Duration {
+    let ms = if ttl_ms == 0 { 8_000 } else { ttl_ms.clamp(5_000, 10_000) };
+    Duration::from_millis(ms)
+}
+
+fn clamp_gamemode_net_qos_ttl(ttl_ms: u64) -> Duration {
+    let ms = if ttl_ms == 0 { 5_000 } else { ttl_ms.clamp(1_000, 5_000) };
+    Duration::from_millis(ms)
+}
+
+fn restore_rctl_after_override(
+    jail_name: &str,
+    jail_gen: u64,
+    prev_limits: &RctlLimits,
+    state: &PersistentState,
+    dry_run: bool,
+) {
+    if dry_run {
+        info!("[dry-run] restore rctl ceilings for {jail_name} (gen {jail_gen})");
+        return;
+    }
+    let Some(jail) = state.jails.iter().rev().find(|j| j.name == jail_name && j.jail_gen == jail_gen) else {
+        return;
+    };
+    let mut ceilings = jail.rctl_ceilings.clone();
+    if ceilings.memoryuse_mb.is_none() {
+        ceilings.memoryuse_mb = jail.memory_ceiling_mb;
+    }
+    if let Err(e) = ffi::restore_jail_rctl_limits(&jail.name, &ceilings, prev_limits) {
+        warn!("jaild: restore rctl ceilings for {} (gen {jail_gen}): {e}", jail.name);
+    }
+}
+
+fn reload_baseline_anchor(jail_name: &str, state: &PersistentState, dry_run: bool) {
+    if dry_run {
+        info!("[dry-run] reload baseline pf anchor for {jail_name}");
+        return;
+    }
+    if let Some(net) = state.routed_nets.iter().find(|n| n.jail_name == jail_name) {
+        if let Err(e) = crate::routed::load_anchor(&net.jail_name, &net.epair_a, net.slot, net.grants.as_ref()) {
+            warn!("jaild: reload baseline pf anchor {}: {e}", net.jail_name);
+        }
+    }
+}
+
+fn handle_jail_snapshot(state: &PersistentState) -> Response {
+    let jails = state
+        .jails
+        .iter()
+        .map(|j| JailSnapshotEntry {
+            jail_name: j.name.clone(),
+            jail_gen: j.jail_gen,
+            uid: j.uid,
+            class: j.class.clone(),
+            is_build: j.is_build,
+        })
+        .collect();
+    Response::JailSnapshot { jails }
+}
+
+fn handle_set_gamemode_rctl(
+    req: GameModeRctlRequest,
+    conn_fd: RawFd,
+    policy: &Policy,
+    dry_run: bool,
+    state: &PersistentState,
+    leases: &mut RuntimeLeases,
+) -> Response {
+    if !policy.resource_control.allow_rctl {
+        return Response::PolicyDenied {
+            rule: "rctl.disabled".into(),
+            detail: "policy.resource_control.allow_rctl = false".into(),
+        };
+    }
+    let Some(jail) = state.jails.iter().rev().find(|j| j.name == req.jail_name) else {
+        return Response::PolicyDenied {
+            rule: "rctl.unknown_jail".into(),
+            detail: format!("no jail named {:?} in jaild state", req.jail_name),
+        };
+    };
+    if jail.jail_gen != req.jail_gen {
+        return Response::PolicyDenied {
+            rule: "rctl.stale_generation".into(),
+            detail: format!(
+                "jail {:?} generation mismatch: got {}, live {}",
+                req.jail_name, req.jail_gen, jail.jail_gen
+            ),
+        };
+    }
+    let mut ceilings = jail.rctl_ceilings.clone();
+    if ceilings.memoryuse_mb.is_none() {
+        ceilings.memoryuse_mb = jail.memory_ceiling_mb;
+    }
+    let effective = clamp_gamemode_limits(&ceilings, &req);
+    let ttl = clamp_gamemode_rctl_ttl(req.ttl_ms);
+
+    if !dry_run {
+        if let Some(prev) = leases.rctl.get(&jail.name) {
+            let cleared = diff_cleared_fields(&prev.limits, &effective);
+            if !cleared.is_empty() {
+                if let Err(e) = ffi::restore_jail_rctl_limits(&jail.name, &ceilings, &cleared) {
+                    return Response::SyscallFailed {
+                        name: "restore_jail_rctl_limits".into(),
+                        errno: e.raw_os_error().unwrap_or(0),
+                        msg: format!("{e}"),
+                    };
+                }
+            }
+        }
+        if !effective.is_empty() {
+            if let Err(e) = ffi::set_jail_rctl_limits(&jail.name, &effective) {
+                return Response::SyscallFailed {
+                    name: "set_jail_rctl_limits".into(),
+                    errno: e.raw_os_error().unwrap_or(0),
+                    msg: format!("{e}"),
+                };
+            }
+        }
+    }
+
+    leases.rctl.insert(
+        jail.name.clone(),
+        RctlOverride {
+            jail_gen: jail.jail_gen,
+            conn_fd,
+            expires_at: Instant::now() + ttl,
+            limits: effective,
+        },
+    );
+    Response::Ok
+}
+
+fn handle_clear_gamemode_rctl(
+    jail_name: &str,
+    jail_gen: u64,
+    dry_run: bool,
+    state: &PersistentState,
+    leases: &mut RuntimeLeases,
+) -> Response {
+    if let Some(ov) = leases.rctl.get(jail_name).cloned() {
+        if ov.jail_gen == jail_gen {
+            leases.rctl.remove(jail_name);
+            restore_rctl_after_override(jail_name, jail_gen, &ov.limits, state, dry_run);
+        }
+    }
+    Response::Ok
+}
+
+fn handle_set_gamemode_net_qos(
+    req: GameModeNetQosRequest,
+    conn_fd: RawFd,
+    dry_run: bool,
+    state: &PersistentState,
+    leases: &mut RuntimeLeases,
+) -> Response {
+    let Some(jail) = state.jails.iter().rev().find(|j| j.name == req.jail_name) else {
+        return Response::PolicyDenied {
+            rule: "network.qos_unknown_jail".into(),
+            detail: format!("no jail named {:?} in jaild state", req.jail_name),
+        };
+    };
+    if jail.jail_gen != req.jail_gen {
+        return Response::PolicyDenied {
+            rule: "network.qos_stale_generation".into(),
+            detail: format!(
+                "jail {:?} generation mismatch: got {}, live {}",
+                req.jail_name, req.jail_gen, jail.jail_gen
+            ),
+        };
+    }
+    let Some(net) = state.routed_nets.iter().find(|n| n.jail_name == req.jail_name) else {
+        return Response::PolicyDenied {
+            rule: "network.qos_no_routed_net".into(),
+            detail: format!("jail {:?} holds no routed vnet interface", req.jail_name),
+        };
+    };
+    let bw_kbps = match req.tier {
+        NetQosTier::Priority => 0,
+        NetQosTier::BulkCap => match crate::routed::validate_bulk_bw_kbps(req.bw_kbps) {
+            Ok(bw) => bw,
+            Err(detail) => return Response::PolicyDenied { rule: "network.qos_bw".into(), detail },
+        },
+    };
+    let ttl = clamp_gamemode_net_qos_ttl(req.ttl_ms);
+    let lease = NetQosLease {
+        jail_gen: jail.jail_gen,
+        conn_fd,
+        expires_at: Instant::now() + ttl,
+        tier: req.tier,
+    };
+
+    if !dry_run {
+        let cfg_res = match req.tier {
+            NetQosTier::Priority => crate::routed::configure_dummynet_priority(),
+            NetQosTier::BulkCap => crate::routed::configure_dummynet_bulk(bw_kbps),
+        };
+        if let Err(e) = cfg_res {
+            return Response::SyscallFailed {
+                name: "dnctl".into(),
+                errno: e.raw_os_error().unwrap_or(0),
+                msg: format!("{e}"),
+            };
+        }
+        if let Err(e) = crate::routed::load_anchor_with_qos(
+            &net.jail_name,
+            &net.epair_a,
+            net.slot,
+            net.grants.as_ref(),
+            Some(lease.spec()),
+        ) {
+            return Response::SyscallFailed {
+                name: "pfctl".into(),
+                errno: e.raw_os_error().unwrap_or(0),
+                msg: format!("{e}"),
+            };
+        }
+    }
+
+    leases.net_qos.insert(jail.name.clone(), lease);
+    Response::Ok
+}
+
+fn handle_clear_gamemode_net_qos(
+    jail_name: &str,
+    jail_gen: u64,
+    dry_run: bool,
+    state: &PersistentState,
+    leases: &mut RuntimeLeases,
+) -> Response {
+    if let Some(q) = leases.net_qos.get(jail_name) {
+        if q.jail_gen == jail_gen {
+            leases.net_qos.remove(jail_name);
+            reload_baseline_anchor(jail_name, state, dry_run);
+            if !dry_run && leases.net_qos.is_empty() {
+                crate::routed::flush_gamemode_dummynet();
+            }
+        }
+    }
+    Response::Ok
+}
+
+#[cfg(test)]
+mod gamemode_lease_tests {
+    use super::*;
+    use crate::state::JailRecord;
+
+    fn make_jail(name: &str, gen: u64, is_build: bool, ceilings: RctlLimits) -> JailRecord {
+        JailRecord {
+            name: name.into(),
+            jid: 42,
+            created_at_unix: 0,
+            lo0_alias: None,
+            path: format!("/jails/{name}"),
+            uid: 1001,
+            gid: 1001,
+            memory_ceiling_mb: ceilings.memoryuse_mb,
+            rctl_ceilings: ceilings,
+            jail_gen: gen,
+            is_build,
+            fuse_mount: None,
+            class: None,
+            persistent: false,
+            filtered: false,
+        }
+    }
+
+    fn policy_with_rctl() -> Policy {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../etc/jaild.policy.toml");
+        let mut p = Policy::load(path).expect("load etc/jaild.policy.toml");
+        p.resource_control.allow_rctl = true;
+        p
+    }
+
+    #[test]
+    fn gamemode_rctl_clamps_to_manifest_ceiling_and_permits_build_jail_tightening() {
+        let mut st = PersistentState::empty();
+        st.jails.push(make_jail(
+            "build-fabrica-1",
+            7,
+            true,
+            RctlLimits {
+                memoryuse_mb: Some(2048),
+                pcpu: Some(400),
+                readbps: Some(50_000_000),
+                ..Default::default()
+            },
+        ));
+        let policy = policy_with_rctl();
+        let mut leases = RuntimeLeases::default();
+
+        // Build jail allows SetGameModeRctl tightening even while regular SetRctl refuses build jails.
+        let req = GameModeRctlRequest {
+            jail_name: "build-fabrica-1".into(),
+            jail_gen: 7,
+            ttl_ms: 8_000,
+            // Tries to loosen memoryuse (8192 > 2048) and pcpu (800 > 400), while tightening readbps.
+            memoryuse_mb: Some(8192),
+            pcpu: Some(800),
+            readbps: Some(10_000_000),
+            writebps: Some(5_000_000),
+            readiops: None,
+            writeiops: None,
+        };
+        let resp = handle_set_gamemode_rctl(req, 10, &policy, true, &st, &mut leases);
+        assert!(matches!(resp, Response::Ok), "{resp:?}");
+        let ov = leases.rctl.get("build-fabrica-1").expect("override stored");
+        assert_eq!(ov.limits.memoryuse_mb, Some(2048), "clamped to permanent manifest ceiling");
+        assert_eq!(ov.limits.pcpu, Some(400), "clamped to build-jail pcpu ceiling");
+        assert_eq!(ov.limits.readbps, Some(10_000_000));
+        assert_eq!(ov.limits.writebps, Some(5_000_000));
+
+        // Normal SetRctl still denies build jails.
+        let memfed_req = SetRctlRequest {
+            jail_name: "build-fabrica-1".into(),
+            memoryuse_mb: 1024,
+            pcpu: Some(100),
+            readbps: None,
+            writebps: None,
+            readiops: None,
+            writeiops: None,
+        };
+        assert!(matches!(
+            handle_set_rctl(memfed_req, &policy, true, &st, &leases),
+            Response::PolicyDenied { rule, .. } if rule == "rctl.build_jail"
+        ));
+    }
+
+    #[test]
+    fn stale_generation_is_rejected_for_rctl_and_net_qos() {
+        let mut st = PersistentState::empty();
+        st.jails.push(make_jail("app-game--1", 9, false, RctlLimits::default()));
+        let policy = policy_with_rctl();
+        let mut leases = RuntimeLeases::default();
+
+        let resp = handle_set_gamemode_rctl(
+            GameModeRctlRequest {
+                jail_name: "app-game--1".into(),
+                jail_gen: 8,
+                ttl_ms: 6_000,
+                memoryuse_mb: None,
+                pcpu: Some(25),
+                readbps: None,
+                writebps: None,
+                readiops: None,
+                writeiops: None,
+            },
+            11,
+            &policy,
+            true,
+            &st,
+            &mut leases,
+        );
+        assert!(matches!(resp, Response::PolicyDenied { rule, .. } if rule == "rctl.stale_generation"));
+        assert!(leases.rctl.is_empty());
+
+        let qresp = handle_set_gamemode_net_qos(
+            GameModeNetQosRequest {
+                jail_name: "app-game--1".into(),
+                jail_gen: 8,
+                tier: NetQosTier::Priority,
+                bw_kbps: None,
+                ttl_ms: 5_000,
+            },
+            11,
+            true,
+            &st,
+            &mut leases,
+        );
+        assert!(matches!(qresp, Response::PolicyDenied { rule, .. } if rule == "network.qos_stale_generation"));
+    }
+
+    #[test]
+    fn memfed_set_rctl_honors_active_gamemode_override_without_loosening() {
+        let ceilings = RctlLimits {
+            memoryuse_mb: Some(4096),
+            pcpu: Some(200),
+            readbps: Some(100_000_000),
+            ..Default::default()
+        };
+        let gm = RctlLimits {
+            memoryuse_mb: Some(1536),
+            pcpu: Some(50),
+            writebps: Some(4_000_000),
+            ..Default::default()
+        };
+        let req = SetRctlRequest {
+            jail_name: "bg-app".into(),
+            memoryuse_mb: 3072,
+            pcpu: Some(150),
+            readbps: Some(200_000_000),
+            writebps: Some(10_000_000),
+            readiops: Some(500),
+            writeiops: None,
+        };
+        let eff = effective_set_rctl(&ceilings, &req, Some(&gm));
+        assert_eq!(eff.memoryuse_mb, Some(1536));
+        assert_eq!(eff.pcpu, Some(50));
+        assert_eq!(eff.readbps, Some(100_000_000));
+        assert_eq!(eff.writebps, Some(4_000_000));
+        assert_eq!(eff.readiops, Some(500));
+        assert_eq!(eff.writeiops, None);
+    }
+
+    #[test]
+    fn ttl_expiry_and_eof_drop_transient_leases_while_preserving_ceilings() {
+        let mut st = PersistentState::empty();
+        let ceil = RctlLimits {
+            memoryuse_mb: Some(2048),
+            pcpu: Some(100),
+            ..Default::default()
+        };
+        st.jails.push(make_jail("bg-worker", 5, false, ceil.clone()));
+        let mut leases = RuntimeLeases::default();
+        leases.rctl.insert(
+            "bg-worker".into(),
+            RctlOverride {
+                jail_gen: 5,
+                conn_fd: 9999,
+                expires_at: Instant::now() - Duration::from_secs(1),
+                limits: RctlLimits {
+                    pcpu: Some(25),
+                    writebps: Some(1_000_000),
+                    ..Default::default()
+                },
+            },
+        );
+        let dir = std::env::temp_dir().join(format!("jaild-mux-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock = dir.join("l.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let mux: Mux<LengthPrefixed> = Mux::new(listener).unwrap();
+        leases.sweep(&mux, &st, true);
+        assert!(leases.rctl.is_empty(), "expired/dead lease swept");
+        assert_eq!(st.jails[0].rctl_ceilings, ceil, "permanent ceilings never wiped");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1257,6 +1257,7 @@ fn clone_manifest_with(
             description: base.app.description.clone(),
             icon:        base.app.icon.clone(),
             updates:     base.app.updates.clone(),
+            category:    base.app.category.clone(),
         },
         /* The setup phase runs a script entry, not the bundled app — bundle/arch
          * facts don't apply, so it carries no [bundle] section. */
@@ -1272,6 +1273,7 @@ fn clone_manifest_with(
         workers:      Vec::new(),
         roles:        None,
         ipc:          None,
+        performance:  None,
     }
 }
 
@@ -1335,6 +1337,7 @@ pub fn background_rctl(m: &Manifest) -> Result<Option<jaild::protocol::RctlLimit
         (Some(b), Some(c)) => Ok(Some(jaild::protocol::RctlLimits {
             memoryuse_mb: Some((b / (1024 * 1024)).max(1)),
             pcpu: Some(c),
+            ..Default::default()
         })),
         _ => Err(LaunchError::Failed("resources", "a background app must name [resources] memory and cpu".into())),
     }

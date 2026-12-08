@@ -721,3 +721,377 @@ fn jailed_subscriber_receives_authoritative_seat_transitions() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn gm_lease(
+    c: &mut Connection,
+    lease_id: u64,
+    owner: &str,
+    ttl_ms: u64,
+    tier2_allow: Vec<proto::Tier2Entry>,
+) -> (u8, u64) {
+    let req = proto::GameModeLeaseReq {
+        lease_id,
+        owner: owner.into(),
+        ttl_ms,
+        tier2_allow,
+    };
+    rpc(c, op::GAME_MODE_LEASE, &postcard::to_stdvec(&req).unwrap())
+}
+
+fn gm_release(c: &mut Connection, lease_id: u64, owner: &str) -> (u8, u64) {
+    let req = proto::GameModeReleaseReq {
+        lease_id,
+        owner: owner.into(),
+    };
+    rpc(c, op::GAME_MODE_RELEASE, &postcard::to_stdvec(&req).unwrap())
+}
+
+fn next_event_timeout(c: &mut Connection, wait: Duration) -> Option<Event> {
+    loop {
+        let m = c.recv_message_or_timeout(wait).unwrap()?;
+        if m.op == op::EV {
+            match postcard::from_bytes::<Event>(&m.payload).unwrap() {
+                Event::Person { .. } | Event::Seat(_) => continue,
+                ev => return Some(ev),
+            }
+        }
+    }
+}
+
+#[test]
+fn game_mode_three_tier_policy_chime_only_raise_block_and_replay_hygiene() {
+    const MODERAMEN: u32 = 65_059;
+    const SYS_THERMAL: u32 = 10;
+    const SYS_UPDATES: u32 = 11;
+    const ALARM: u32 = 1003;
+    const CHAT: u32 = 1004;
+    const BOB_MAIL: u32 = 1005;
+    const ALICE_SHELF: u32 = 900;
+    const BOB_SHELF: u32 = 901;
+
+    let frescod = Fake::default();
+    let resolve = |uid: u32| match uid {
+        SYS_THERMAL => Some((proto::SYSTEM_USER.into(), "Thermal".into())),
+        SYS_UPDATES => Some((proto::SYSTEM_USER.into(), "Updates".into())),
+        ALARM => Some(("alice".into(), "org.atrium.clock".into())),
+        CHAT => Some(("alice".into(), "org.atrium.chat".into())),
+        ROGUE => Some(("alice".into(), "com.example.rogue".into())),
+        BOB_MAIL => Some(("bob".into(), "org.atrium.mail".into())),
+        ALICE_SHELF => Some(("alice".into(), "org.atrium.forum-shelf".into())),
+        BOB_SHELF => Some(("bob".into(), "org.atrium.forum-shelf".into())),
+        _ => None,
+    };
+    let s = Shared::with(
+        Box::new(resolve),
+        vec![ALICE_SHELF, BOB_SHELF],
+        Box::new(|_| None),
+        Box::new(frescod.clone()),
+    );
+    s.set_moderamen_uid(Some(MODERAMEN));
+
+    let mut alice_shelf = conn(&s, ALICE_SHELF);
+    assert_eq!(rpc(&mut alice_shelf, op::SUBSCRIBE, &[]).0, status::OK);
+    let mut bob_shelf = conn(&s, BOB_SHELF);
+    assert_eq!(rpc(&mut bob_shelf, op::SUBSCRIBE, &[]).0, status::OK);
+
+    // Unprivileged app cannot forge a Game Mode lease.
+    let mut rogue = conn(&s, ROGUE);
+    assert_eq!(gm_lease(&mut rogue, 1, "alice", 8_000, vec![]).0, status::NOT_ALLOWED);
+    assert!(!s.has_active_game_mode("alice", std::time::Instant::now()));
+
+    // Authorized _moderamen acquires Game Mode for alice: Alarm (chime-only) + Chat (visual).
+    let mut mod_conn = conn(&s, MODERAMEN);
+    assert_eq!(
+        gm_lease(
+            &mut mod_conn,
+            7,
+            "alice",
+            8_000,
+            vec![
+                proto::Tier2Entry { app_id: "org.atrium.clock".into(), chime_only: true },
+                proto::Tier2Entry { app_id: "org.atrium.chat".into(), chime_only: false },
+            ],
+        ),
+        (status::OK, 7)
+    );
+
+    // Tier 1: SYSTEM_USER + HIGH cannot be silenced.
+    let mut sys_therm = conn(&s, SYS_THERMAL);
+    let (st, sys_high_id) = rpc(&mut sys_therm, op::POST, &proto::encode_post(proto::urgency::HIGH, "Thermal Emergency", "98C"));
+    assert_eq!(st, status::OK);
+    assert!(matches!(next_event_timeout(&mut alice_shelf, Duration::from_secs(2)), Some(Event::Posted(n)) if n.id == sys_high_id));
+    assert!(matches!(next_event_timeout(&mut bob_shelf, Duration::from_secs(2)), Some(Event::Posted(n)) if n.id == sys_high_id));
+
+    // Non-critical SYSTEM_USER (NORMAL) is deferred for leased alice (and not in alice's SUBSCRIBE replay).
+    let mut sys_upd = conn(&s, SYS_UPDATES);
+    let (st, sys_norm_id) = rpc(&mut sys_upd, op::POST, &proto::encode_post(proto::urgency::NORMAL, "OS Update Ready", ""));
+    assert_eq!(st, status::OK);
+    assert_eq!(next_event_timeout(&mut alice_shelf, Duration::from_millis(120)), None);
+    // Unleased user bob still gets it immediately.
+    assert!(matches!(next_event_timeout(&mut bob_shelf, Duration::from_secs(2)), Some(Event::Posted(n)) if n.id == sys_norm_id));
+
+    // Untrusted app posting HIGH urgency stays deferred (Tier 3).
+    let (st, rogue_high_id) = rpc(&mut rogue, op::POST, &proto::encode_post(proto::urgency::HIGH, "FAKE URGENT", "Click me"));
+    assert_eq!(st, status::OK);
+    assert_eq!(next_event_timeout(&mut alice_shelf, Duration::from_millis(120)), None);
+
+    // Another Tier 3 notification that will be withdrawn while deferred.
+    let (st, rogue_withdrawn_id) = rpc(&mut rogue, op::POST, &proto::encode_post(proto::urgency::NORMAL, "Withdrawn Msg", "gone"));
+    assert_eq!(st, status::OK);
+    let w_bytes = postcard::to_stdvec(&proto::Withdraw { id: rogue_withdrawn_id }).unwrap();
+    // Bob's app cannot withdraw alice's deferred item.
+    let mut bob_mail = conn(&s, BOB_MAIL);
+    assert_eq!(rpc(&mut bob_mail, op::WITHDRAW, &w_bytes).0, status::NOT_YOURS);
+    assert_eq!(rpc(&mut rogue, op::WITHDRAW, &w_bytes).0, status::OK);
+
+    // Cross-user isolation: bob's notifications are NOT deferred by alice's Game Mode hold.
+    let (st, bob_id) = rpc(&mut bob_mail, op::POST, &proto::encode_post(proto::urgency::NORMAL, "Bob Mail", ""));
+    assert_eq!(st, status::OK);
+    assert!(matches!(next_event_timeout(&mut bob_shelf, Duration::from_secs(2)), Some(Event::Posted(n)) if n.id == bob_id));
+
+    // Tier 2 chime-only: Alarm delivers immediately, but op::RAISE is blocked even with a valid frescod press.
+    let mut alarm = conn(&s, ALARM);
+    let (st, alarm_id) = post_actions(&mut alarm, &[("snooze", "Snooze")]);
+    assert_eq!(st, status::OK);
+    assert!(matches!(next_event_timeout(&mut alice_shelf, Duration::from_secs(2)), Some(Event::Posted(n)) if n.id == alarm_id));
+    let mut desk = conn(&s, ALICE_SHELF);
+    assert_eq!(act(&mut desk, alarm_id, "snooze", frescod.mint(ALARM, kind::GRANTED)), status::NOT_RUNNING);
+    let raise_alarm = postcard::to_stdvec(&proto::RaiseMe { id: alarm_id }).unwrap();
+    assert_eq!(rpc(&mut alarm, op::RAISE, &raise_alarm).0, status::NOT_ALLOWED);
+    assert!(frescod.raised().is_empty(), "chime-only Tier 2 alert must never raise window");
+
+    // Tier 2 visual (chime_only: false): Chat delivers AND op::RAISE works.
+    let mut chat = conn(&s, CHAT);
+    let (st, chat_id) = post_actions(&mut chat, &[("reply", "Reply")]);
+    assert_eq!(st, status::OK);
+    assert!(matches!(next_event_timeout(&mut alice_shelf, Duration::from_secs(2)), Some(Event::Posted(n)) if n.id == chat_id));
+    assert_eq!(act(&mut desk, chat_id, "reply", frescod.mint(CHAT, kind::GRANTED)), status::NOT_RUNNING);
+    let raise_chat = postcard::to_stdvec(&proto::RaiseMe { id: chat_id }).unwrap();
+    assert_eq!(rpc(&mut chat, op::RAISE, &raise_chat).0, status::OK);
+    assert_eq!(frescod.raised(), vec![CHAT]);
+
+    // SUBSCRIBE replay hygiene while Game Mode is active: deferred items must NOT replay.
+    let mut alice_reconn = conn(&s, ALICE_SHELF);
+    assert_eq!(rpc(&mut alice_reconn, op::SUBSCRIBE, &[]).0, status::OK);
+    let mut replay_ids = Vec::new();
+    while let Some(Event::Posted(n)) = next_event_timeout(&mut alice_reconn, Duration::from_millis(120)) {
+        replay_ids.push(n.id);
+    }
+    assert!(replay_ids.contains(&sys_high_id));
+    assert!(replay_ids.contains(&alarm_id));
+    assert!(replay_ids.contains(&chat_id));
+    assert!(!replay_ids.contains(&rogue_high_id), "deferred Tier 3 must stay out of SUBSCRIBE replay");
+    assert!(!replay_ids.contains(&rogue_withdrawn_id), "withdrawn Tier 3 must stay out");
+    assert!(!replay_ids.contains(&sys_norm_id), "deferred system NORMAL must stay out of SUBSCRIBE replay");
+
+    // Release Game Mode -> bounded deferred_summary emitted quietly (LOW urgency), excluding withdrawn item.
+    assert_eq!(gm_release(&mut mod_conn, 7, "alice"), (status::OK, 7));
+    match next_event_timeout(&mut alice_shelf, Duration::from_secs(2)) {
+        Some(Event::Posted(sum)) => {
+            assert_eq!(sum.user, "alice");
+            assert_eq!(sum.app, proto::GAME_MODE_SUMMARY_APP);
+            assert_eq!(sum.urgency, proto::urgency::LOW);
+            assert!(sum.title.contains("2 notifications"), "got {:?}", sum.title);
+            assert!(!sum.body.contains("Withdrawn Msg"), "withdrawn alert leaked into summary: {:?}", sum.body);
+            assert!(sum.body.contains("FAKE URGENT") && sum.body.contains("OS Update Ready"), "got {:?}", sum.body);
+        }
+        other => panic!("expected deferred_summary on release, got {other:?}"),
+    }
+    // Bob's shelf must NOT receive alice's deferred_summary.
+    assert_eq!(next_event_timeout(&mut bob_shelf, Duration::from_millis(120)), None);
+
+    // Subsequent SUBSCRIBE after release sees deferred (non-withdrawn) items moved into st.history.
+    let mut alice_after = conn(&s, ALICE_SHELF);
+    assert_eq!(rpc(&mut alice_after, op::SUBSCRIBE, &[]).0, status::OK);
+    let mut after_ids = Vec::new();
+    while let Some(Event::Posted(n)) = next_event_timeout(&mut alice_after, Duration::from_millis(120)) {
+        after_ids.push(n.id);
+    }
+    assert!(after_ids.contains(&rogue_high_id));
+    assert!(after_ids.contains(&sys_norm_id));
+    assert!(!after_ids.contains(&rogue_withdrawn_id));
+}
+
+#[test]
+fn game_mode_ors_with_quiet_policy_never_unmutes_persona_dnd_and_gates_reminders() {
+    const MODERAMEN: u32 = 65_059;
+    const WORK_CAL: u32 = 2101;
+    const PERS_CAL: u32 = 2102;
+    const WORK_SHELF: u32 = 2103;
+    const PERS_SHELF: u32 = 2104;
+    const WORK_MAIL: u32 = 2105;
+
+    let (dir, reg, seat, quiet) = temp_reminder_env("gm_quiet_or");
+    std::fs::write(
+        &reg,
+        format!(
+            "{WORK_CAL} alice org.atrium.calendar persona=work\n\
+             {PERS_CAL} alice org.atrium.calendar\n\
+             {WORK_SHELF} alice org.atrium.forum-shelf persona=work\n\
+             {PERS_SHELF} alice org.atrium.forum-shelf\n\
+             {WORK_MAIL} alice org.atrium.mail persona=work\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(&seat, "alice\n").unwrap();
+    std::fs::write(&quiet, "persona=work dnd\n").unwrap();
+
+    let reg2 = reg.clone();
+    let resolve = move |uid: u32| {
+        let r = portcullis_peer::AppRegistry::load(reg2.to_str().unwrap()).ok()?;
+        r.resolve(uid).map(|(u, a)| (u.into(), a.into()))
+    };
+    let reg3 = reg.clone();
+    let persona_of = move |uid: u32| {
+        let r = portcullis_peer::AppRegistry::load(reg3.to_str().unwrap()).ok()?;
+        r.persona(uid).flatten().map(str::to_string)
+    };
+    let s = Shared::with(
+        Box::new(resolve),
+        vec![WORK_SHELF, PERS_SHELF],
+        Box::new(persona_of),
+        Box::new(Fake::default()),
+    );
+    s.set_moderamen_uid(Some(MODERAMEN));
+    s.set_quiet_policy_path(Some(quiet.clone()));
+    s.set_clock(praeco::quiet::LocalClock::new(0, 12, 0));
+
+    let mailbox = std::sync::Arc::new(praeco::reminders::Mailbox::with_policy(
+        reg.to_str().unwrap().to_owned(),
+        seat.clone(),
+        Some(quiet.clone()),
+    ));
+    mailbox.set_clock(praeco::quiet::LocalClock::new(0, 12, 0));
+
+    let mut work_shelf_sub = reminder_conn(&s, &mailbox, WORK_SHELF);
+    assert_eq!(rpc(&mut work_shelf_sub, op::SUBSCRIBE, &[]).0, status::OK);
+    let mut pers_shelf_rem = reminder_conn(&s, &mailbox, PERS_SHELF);
+    assert_eq!(rpc(&mut pers_shelf_rem, op::WAIT_REMINDER, &[]).0, status::OK);
+    let mut work_shelf_rem = reminder_conn(&s, &mailbox, WORK_SHELF);
+    assert_eq!(rpc(&mut work_shelf_rem, op::WAIT_REMINDER, &[]).0, status::OK);
+
+    let mut work_cal = reminder_conn(&s, &mailbox, WORK_CAL);
+    let mut pers_cal = reminder_conn(&s, &mailbox, PERS_CAL);
+    let mut work_mail = conn(&s, WORK_MAIL);
+    let mut mod_conn = conn(&s, MODERAMEN);
+
+    // 1. Game Mode active WITHOUT Calendar in Tier 2: Personal reminder returns status::QUIET too.
+    assert_eq!(gm_lease(&mut mod_conn, 10, "alice", 8_000, vec![]), (status::OK, 10));
+    let rem_post = || {
+        postcard::to_stdvec(&proto::ReminderPost {
+            due_ms: now_ms(),
+            title: "Standup".into(),
+            location: "Room 1".into(),
+            body: String::new(),
+        })
+        .unwrap()
+    };
+    assert_eq!(rpc(&mut pers_cal, op::POST_REMINDER_DETAIL, &rem_post()).0, status::QUIET);
+    assert_eq!(rpc(&mut work_cal, op::POST_REMINDER_DETAIL, &rem_post()).0, status::QUIET);
+    assert_eq!(rpc(&mut pers_cal, op::POST_REMINDER, &now_ms().to_le_bytes()).0, status::QUIET);
+
+    // 2. Opt Calendar into Tier 2: Personal delivers, but persona=work DND stays QUIET (never un-muted!).
+    assert_eq!(
+        gm_lease(
+            &mut mod_conn,
+            10,
+            "alice",
+            8_000,
+            vec![proto::Tier2Entry { app_id: "org.atrium.calendar".into(), chime_only: false }],
+        ),
+        (status::OK, 10)
+    );
+    assert_eq!(rpc(&mut work_cal, op::POST_REMINDER_DETAIL, &rem_post()).0, status::QUIET, "existing persona DND must NEVER be un-muted");
+    assert_eq!(rpc(&mut pers_cal, op::POST_REMINDER_DETAIL, &rem_post()).0, status::OK);
+    let got_pers = recv_reminder_event(&mut pers_shelf_rem).expect("personal reminder delivers in Tier 2");
+    assert_eq!(got_pers.title, "Standup");
+
+    // Work app POST (even if allowlisted in Tier 2) must NOT break through while persona=work is in DND.
+    assert_eq!(
+        gm_lease(
+            &mut mod_conn,
+            10,
+            "alice",
+            8_000,
+            vec![
+                proto::Tier2Entry { app_id: "org.atrium.calendar".into(), chime_only: false },
+                proto::Tier2Entry { app_id: "org.atrium.mail".into(), chime_only: false },
+            ],
+        ),
+        (status::OK, 10)
+    );
+    let (st, _) = rpc(&mut work_mail, op::POST, &proto::encode_post(proto::urgency::HIGH, "Work Alert", "during dnd"));
+    assert_eq!(st, status::OK);
+    assert_eq!(next_event_timeout(&mut work_shelf_sub, Duration::from_millis(120)), None);
+
+    // 3. After Game Mode releases, persona=work DND STILL holds in PRAECO_QUIET_POLICY.
+    assert_eq!(gm_release(&mut mod_conn, 10, "alice"), (status::OK, 10));
+    assert_eq!(rpc(&mut work_cal, op::POST_REMINDER_DETAIL, &rem_post()).0, status::QUIET);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn game_mode_cleans_up_on_socket_eof_and_ttl_expiry() {
+    const MODERAMEN: u32 = 65_059;
+    const ALICE_SHELF: u32 = 900;
+
+    let resolve = |uid: u32| match uid {
+        MAIL => Some(("alice".into(), "org.atrium.mail".into())),
+        ALICE_SHELF => Some(("alice".into(), "org.atrium.forum-shelf".into())),
+        _ => None,
+    };
+    let s = Shared::new(Box::new(resolve), vec![ALICE_SHELF]);
+    s.set_moderamen_uid(Some(MODERAMEN));
+
+    let mut shelf = conn(&s, ALICE_SHELF);
+    assert_eq!(rpc(&mut shelf, op::SUBSCRIBE, &[]).0, status::OK);
+
+    // 1. Socket EOF cleanup: dropping moderamend's socket immediately releases hold and flushes summary.
+    let mut mod_conn = conn(&s, MODERAMEN);
+    assert_eq!(gm_lease(&mut mod_conn, 21, "alice", 8_000, vec![]), (status::OK, 21));
+    let mut mail = conn(&s, MAIL);
+    assert_eq!(rpc(&mut mail, op::POST, &proto::encode_post(proto::urgency::NORMAL, "EOF Test", "held")).0, status::OK);
+    assert_eq!(next_event_timeout(&mut shelf, Duration::from_millis(100)), None);
+
+    drop(mod_conn);
+    match next_event_timeout(&mut shelf, Duration::from_secs(2)) {
+        Some(Event::Posted(sum)) => assert!(sum.body.contains("EOF Test"), "got {:?}", sum.body),
+        other => panic!("expected EOF flush summary, got {other:?}"),
+    }
+    assert!(!s.has_active_game_mode("alice", std::time::Instant::now()));
+
+    // 2. TTL expiry (SIGSTOP fail-closed): deterministic sweep_expired after clamped 5-10s TTL flushes summary.
+    let t0 = std::time::Instant::now();
+    // Requested 500ms is clamped up to GAME_MODE_MIN_TTL_MS (5000ms), requested 999s clamped to 10000ms.
+    assert_eq!(
+        s.game_mode_lease(
+            MODERAMEN,
+            99,
+            proto::GameModeLeaseReq {
+                lease_id: 22,
+                owner: "alice".into(),
+                ttl_ms: 500,
+                tier2_allow: vec![],
+            },
+            t0,
+        ),
+        (status::OK, 22)
+    );
+    assert_eq!(
+        s.post(MAIL, &proto::encode_post(proto::urgency::NORMAL, "TTL Test", "held"), t0 + Duration::from_secs(1)).0,
+        status::OK
+    );
+    // At +4s (below 5s minimum clamp), still active!
+    s.sweep_expired(t0 + Duration::from_secs(4));
+    assert!(s.has_active_game_mode("alice", t0 + Duration::from_secs(4)));
+    assert_eq!(next_event_timeout(&mut shelf, Duration::from_millis(80)), None);
+
+    // At +5s, TTL expires and flushes summary!
+    s.sweep_expired(t0 + Duration::from_millis(proto::GAME_MODE_MIN_TTL_MS));
+    assert!(!s.has_active_game_mode("alice", t0 + Duration::from_millis(proto::GAME_MODE_MIN_TTL_MS)));
+    match next_event_timeout(&mut shelf, Duration::from_secs(2)) {
+        Some(Event::Posted(sum)) => assert!(sum.body.contains("TTL Test"), "got {:?}", sum.body),
+        other => panic!("expected TTL flush summary, got {other:?}"),
+    }
+}

@@ -175,3 +175,12 @@ add path 'tpm0' mode 0600 user 65020
 [atrium_driver=33]
 add include $devfsrules_hide_all
 add include $devfsrules_unhide_basic
+
+# Moderamen (atrium-moderamend, game-mode.md §11): the basics (and optional
+# laminar-ctl when present, numeric group 65059 = _moderamen); no GPU,
+# display, audio, or input nodes.
+[atrium_moderamen=34]
+add include $devfsrules_hide_all
+add include $devfsrules_unhide_basic
+add path 'laminar-ctl' unhide
+add path 'laminar-ctl' mode 0660 user 0 group 65059

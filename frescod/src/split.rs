@@ -814,7 +814,11 @@ impl Broker {
                     };
                     let mut commits = self.commits.lock().unwrap();
                     match self.take_pixels(r, local, global, width, height, s as usize) {
-                        Ok(()) => { commits.insert(u32::from(global), commit); self.redraw.wake(); }
+                        Ok(()) => {
+                            commits.insert(u32::from(global), commit);
+                            crate::game_mode::note_frame_commit(u32::from(global), uid);
+                            self.redraw.wake();
+                        }
                         Err(e) => log::debug!("frescod: client {} window {local}: {e}", r.client_id),
                     }
                     drop(commits);
@@ -831,6 +835,7 @@ impl Broker {
                         let mut commits = self.commits.lock().unwrap();
                         commits.insert(u32::from(global), commit);
                         self.frames.lock().unwrap().insert(global as u32, Arc::new(frame));
+                        crate::game_mode::note_frame_commit(u32::from(global), uid);
                         self.redraw.wake();
                     }
                     // A frame drawn before the latest GEOMETRY arrived has the
@@ -1047,6 +1052,7 @@ impl Broker {
                         &[],
                     )?;
                 }
+                crate::game_mode::note_frame_commit(global_u32, uid);
                 self.redraw.wake();
             }
             Msg::OutputRetire { output_id, generation, .. } => {
@@ -1073,6 +1079,7 @@ impl Broker {
                         &[],
                     )?;
                 }
+                crate::game_mode::note_frame_commit(global_u32, uid);
                 self.redraw.wake();
             }
             _ => unreachable!("serve() admits only a renderer's records"),
@@ -1112,6 +1119,7 @@ impl Broker {
     }
 
     fn drop_window(&self, r: &Renderer, global: u16) {
+        crate::game_mode::note_window_destroyed(u32::from(global));
         let released = self
             .output_imports
             .lock()

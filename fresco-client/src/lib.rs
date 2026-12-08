@@ -952,6 +952,15 @@ impl Connection {
         self.wm_response(control::OP_WM_PAD_RELEASE).map(|_| ())
     }
 
+    /// Read-only active F6 / slot-cadence snapshot (WM only; `OP_WM_GAME_ACTIVITY`).
+    pub fn wm_game_activity(&mut self) -> io::Result<Vec<fresco_protocol::WmWindowActivity>> {
+        self.send_window_managed(control::OP_WM_GAME_ACTIVITY, &())?;
+        let m = self.wm_response(control::OP_WM_GAME_ACTIVITY)?;
+        let r: fresco_protocol::WmGameActivityReply = decode(&m.payload)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        Ok(r.entries)
+    }
+
     /// Set a monitor's UI size in thousandths (`UI_SIZES`, 0 = its
     /// default), by identity (WM only; `OP_WM_SET_OUTPUT_UI_SIZE`).
     pub fn wm_set_output_ui_size(&mut self, identity: u64, ui_size_milli: u32) -> io::Result<()> {

@@ -29,6 +29,7 @@ const MANIFEST_DIRS: &[&str] = &[
     "portcullis/ostiarius/etc/session.d",
     "memoryd/etc/services.d",
     "memfed/etc/services.d",
+    "moderamen/etc/services.d",
     "stoa/etc/services.d",
     "frescod/etc/services.d",
     "lyra/etc/services.d",
@@ -140,4 +141,77 @@ fn ssh_agent_manifest_passes_the_shipped_policy() {
         panic!("atrium-ssh-agent: jaild would refuse it: {e:?}");
     }
     assert_eq!(m.exec.as_ref().map(|e| e.uid), Some(65047));
+}
+
+#[test]
+fn moderamend_manifest_passes_the_shipped_policy_and_isolates_wm_socket() {
+    let p = policy();
+    let out = load_dir(&repo().join("moderamen/etc/services.d")).expect("read moderamen/etc/services.d");
+    assert!(out.errors.is_empty(), "unparseable: {:?}", out.errors);
+    let m = out
+        .manifests
+        .iter()
+        .find(|m| m.name == "atrium-moderamend")
+        .expect("atrium-moderamend manifest");
+    let req = m.to_create_request().unwrap();
+    if let Err(e) = validate_create(&req, &p) {
+        panic!("atrium-moderamend: jaild would refuse it: {e:?}");
+    }
+    assert_eq!(m.exec.as_ref().map(|e| e.uid), Some(65059));
+    assert!(m.capabilities.instance_snapshot, "moderamend needs instance_snapshot");
+    assert!(m.capabilities.lease_control, "moderamend needs lease_control");
+    let pin = p.devfs_rulesets.pin(34).expect("ruleset 34 is pinned");
+    assert_eq!((pin.jail_name.as_str(), pin.uid), ("atrium-moderamend", 65059));
+    assert!(
+        !req.mounts.iter().any(|mnt| {
+            mnt.source.contains("/home") || mnt.source.contains("/arca") || mnt.source == "/var/db/atrium"
+        }),
+        "moderamend must never mount user homes or secrets"
+    );
+
+    // Verify forum-wm mounts /var/run/atrium/moderamen-wm while other session components do not.
+    let session_out = load_dir(&repo().join("portcullis/ostiarius/etc/session.d")).expect("read session.d");
+    assert!(session_out.errors.is_empty(), "session.d errors: {:?}", session_out.errors);
+    let wm = session_out
+        .manifests
+        .iter()
+        .find(|s| s.app_id.as_deref() == Some("org.atrium.forum-wm"))
+        .expect("forum-wm session manifest");
+    let wm_req = wm.to_create_request().unwrap();
+    if let Err(e) = validate_create(&wm_req, &p) {
+        panic!("forum-wm: jaild would refuse it: {e:?}");
+    }
+    assert!(
+        wm_req
+            .mounts
+            .iter()
+            .any(|mnt| mnt.source == "/var/run/atrium/moderamen-wm"
+                && matches!(mnt.kind, jaild::protocol::MountKind::RoNullfs)),
+        "forum-wm must ro-mount /var/run/atrium/moderamen-wm"
+    );
+    for other in session_out
+        .manifests
+        .iter()
+        .filter(|s| s.app_id.as_deref() != Some("org.atrium.forum-wm"))
+    {
+        assert!(
+            !other.mounts.iter().any(|mnt| mnt.source.contains("moderamen-wm")),
+            "{:?} ({}) must never mount /var/run/atrium/moderamen-wm",
+            other.app_id,
+            other.name
+        );
+    }
+
+    // Verify memoryd mounts /var/run/atrium/moderamen-status ro_nullfs and passes policy.
+    let mem_out = load_dir(&repo().join("memoryd/etc/services.d")).expect("read memoryd/etc/services.d");
+    let mem_m = mem_out.manifests.iter().find(|s| s.name == "atrium-memoryd").expect("atrium-memoryd");
+    let mem_req = mem_m.to_create_request().unwrap();
+    if let Err(e) = validate_create(&mem_req, &p) {
+        panic!("atrium-memoryd: jaild would refuse it: {e:?}");
+    }
+    assert!(
+        mem_req.mounts.iter().any(|mnt| mnt.source == "/var/run/atrium/moderamen-status"
+            && matches!(mnt.kind, jaild::protocol::MountKind::RoNullfs)),
+        "memoryd must ro-mount /var/run/atrium/moderamen-status"
+    );
 }

@@ -102,6 +102,7 @@ fn start_with(tag: &'static str, registry: &str, grants: &str, listeners: &[(&st
         state_dir: state_dir.map(|p| p.to_string_lossy().into()),
         device_driver_uid: None,
         limen_uid: Some(me()),
+        moderamen_uid: None,
     };
     std::thread::spawn(move || daemon::run(cfg));
     for _ in 0..200 {
@@ -600,6 +601,7 @@ fn start_custom(
         state_dir: None,
         device_driver_uid,
         limen_uid,
+        moderamen_uid: None,
     };
     std::thread::spawn(move || daemon::run(cfg));
     for _ in 0..200 {

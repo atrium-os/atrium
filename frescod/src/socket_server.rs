@@ -419,6 +419,12 @@ pub static POPUP_GRANTED: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std
 /// no pads.
 pub static WM_PADS: std::sync::OnceLock<fn() -> Vec<fresco_protocol::WmPad>> = std::sync::OnceLock::new();
 pub static WM_PAD_RELEASE: std::sync::OnceLock<fn(u32)> = std::sync::OnceLock::new();
+/// Read-only F6 / slot-cadence snapshot for Game Mode (`OP_WM_GAME_ACTIVITY`).
+pub static WM_GAME_ACTIVITY: std::sync::OnceLock<fn() -> Vec<fresco_protocol::WmWindowActivity>> = std::sync::OnceLock::new();
+/// Record genuine slot/frame commits `(window_id, owner_uid)` (never `OP_WM_SET_RENDERING`).
+pub static NOTE_FRAME_COMMIT: std::sync::OnceLock<fn(u32, u32)> = std::sync::OnceLock::new();
+/// Remove cadence tracking when a window is destroyed.
+pub static NOTE_WINDOW_DESTROYED: std::sync::OnceLock<fn(u32)> = std::sync::OnceLock::new();
 
 /// Who an event goes to (threat model §2.5.2 "input splits the same way").
 /// Every event names a window. It reaches that window's owner and the WM
@@ -806,7 +812,8 @@ pub fn reader_loop(
      * to an app-id (launch registry) for workspace assignment. Identity only,
      * not a capability decision (window-management stays reachability-gated), so
      * frescod needs no registry/portcullis-peer dependency here. */
-    if let Some((_, uid)) = peer_xucred(&stream) {
+    let peer_uid = peer_xucred(&stream).map(|(_, uid)| uid);
+    if let Some(uid) = peer_uid {
         // An embed-only connection's peer is limend; its owner was named
         // when it was handed over (S1) and is already registered.
         let mut fe = frontend.lock().unwrap();
@@ -929,6 +936,12 @@ pub fn reader_loop(
             let _ = out.send(reply);
             continue;
         }
+        if wm_grant && msg.op == fresco_protocol::control::OP_WM_GAME_ACTIVITY {
+            let entries = WM_GAME_ACTIVITY.get().map(|f| f()).unwrap_or_default();
+            let payload = fresco_protocol::encode(&fresco_protocol::WmGameActivityReply { entries }).unwrap_or_default();
+            let _ = out.send(Outbound { op: msg.op, flags: flag::IS_RESPONSE, payload, fds: Vec::new() });
+            continue;
+        }
 
         /* Deadline-lane sponsorship (phase J): broker concern, not a
          * scene op — handled here, never reaches the frontend. */
@@ -974,7 +987,49 @@ pub fn reader_loop(
             fe.dispatch(&msg, client_id)
         };
         let outs = match dispatched {
-            Ok(v)  => v,
+            Ok(v)  => {
+                // Record genuine slot/frame commits for Game Mode eligibility.
+                // Never key on OP_WM_SET_RENDERING or read-only queries.
+                if matches!(
+                    msg.op,
+                    fresco_protocol::control::OP_SCENE_FRAME_END
+                        | fresco_protocol::control::OP_WINDOW_PRESENT
+                        | fresco_protocol::control::OP_WINDOW_PRESENT_DAMAGE
+                        | fresco_protocol::control::OP_SLOT_SET
+                        | fresco_protocol::control::OP_SLOT_UPDATE_REGION
+                ) {
+                    if let Some(f) = NOTE_FRAME_COMMIT.get() {
+                        let win_id = match msg.op {
+                            fresco_protocol::control::OP_WINDOW_PRESENT => fresco_protocol::decode::<
+                                fresco_protocol::WindowPresentPayload,
+                            >(
+                                &msg.payload
+                            )
+                            .map_or_else(|_| u32::from(msg.flags), |p| p.window_id),
+                            fresco_protocol::control::OP_WINDOW_PRESENT_DAMAGE => {
+                                fresco_protocol::decode::<
+                                    fresco_protocol::WindowPresentDamagePayload,
+                                >(&msg.payload)
+                                .map_or_else(|_| u32::from(msg.flags), |p| p.window_id)
+                            }
+                            _ => u32::from(msg.flags),
+                        };
+                        let uid = peer_uid.unwrap_or_else(|| {
+                            let fe = frontend.lock().unwrap();
+                            window_owner_uid(win_id, &fe.compositor_arc())
+                        });
+                        f(win_id, uid);
+                    }
+                } else if msg.op == fresco_protocol::control::OP_WINDOW_DESTROY {
+                    if let (Ok(p), Some(f)) = (
+                        fresco_protocol::decode::<fresco_protocol::WindowDestroyPayload>(&msg.payload),
+                        NOTE_WINDOW_DESTROYED.get(),
+                    ) {
+                        f(p.window_id);
+                    }
+                }
+                v
+            }
             Err(e) => {
                 eprintln!("frescod: client {client_id} op={:#x}: {e:?}", msg.op);
                 // Reply with an error so a client awaiting a response on this op
@@ -1061,6 +1116,9 @@ pub fn cleanup_client(frontend: &Arc<Mutex<EnvelopeFrontend>>, client_id: u8) {
             .collect()
     };
     for id in owned {
+        if let Some(f) = NOTE_WINDOW_DESTROYED.get() {
+            f(id);
+        }
         {
             let mut comp = comp_arc.lock().unwrap();
             let _ = comp.destroy_with_focus_shift(id as u16, client_id as u32);
@@ -1167,6 +1225,6 @@ fn op_can_mutate(op: u16) -> bool {
     use fresco_protocol::control::*;
     !matches!(
         op,
-        OP_FONT_OPEN | OP_FONT_CLOSE | OP_TEXT_MEASURE | OP_DISPLAY_INFO | OP_WM_ENUMERATE
+        OP_FONT_OPEN | OP_FONT_CLOSE | OP_TEXT_MEASURE | OP_DISPLAY_INFO | OP_WM_ENUMERATE | OP_WM_GAME_ACTIVITY
     )
 }

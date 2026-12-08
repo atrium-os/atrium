@@ -202,13 +202,24 @@ fn daily(d: &Daemon) {
     let r = u32::from_le_bytes(b) as u64;
     std::thread::sleep(Duration::from_secs(600 + r % 3600));
     loop {
+        let gm_active = opifex::moderamen::is_game_mode_active();
         match d.tick(true) {
-            Ok(Response::Ticked { installed, waiting }) =>
-                eprintln!("opifexd: daily: {} updated in the background, {waiting} waiting", installed.len()),
+            Ok(Response::Ticked { installed, waiting }) => {
+                if gm_active && installed.is_empty() && waiting == 0 {
+                    eprintln!("opifexd: daily: deferred while Game Mode is active; rechecking in 30m");
+                } else {
+                    eprintln!("opifexd: daily: {} updated in the background, {waiting} waiting", installed.len());
+                }
+            }
             Ok(_) => {}
             Err(e) => eprintln!("opifexd: daily: {e}"),
         }
-        std::thread::sleep(Duration::from_secs(86_400 - 1800 + (r >> 12) % 3600));
+        let sleep_secs = if gm_active {
+            1_800
+        } else {
+            86_400 - 1800 + (r >> 12) % 3600
+        };
+        std::thread::sleep(Duration::from_secs(sleep_secs));
     }
 }
 

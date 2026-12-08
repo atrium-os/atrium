@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Generic title used whenever reminder details are redacted for a locked seat.
@@ -118,6 +118,7 @@ pub struct Mailbox {
     waiters: Mutex<BTreeMap<u32, Waiter>>,
     snooze_waiters: Mutex<BTreeMap<u32, SnoozeWaiter>>,
     active: Mutex<BTreeMap<u64, ActiveReminder>>,
+    shared: Mutex<Option<Weak<crate::server::Shared>>>,
 }
 
 impl Mailbox {
@@ -148,7 +149,25 @@ impl Mailbox {
             waiters: Mutex::new(BTreeMap::new()),
             snooze_waiters: Mutex::new(BTreeMap::new()),
             active: Mutex::new(BTreeMap::new()),
+            shared: Mutex::new(None),
         }
+    }
+
+    /// Link the shared `praeco::server::Shared` state so live reminders obey
+    /// additive `game_mode_leases` (ORed with `PRAECO_QUIET_POLICY`).
+    pub fn attach_shared(&self, shared: &std::sync::Arc<crate::server::Shared>) {
+        if let Ok(mut g) = self.shared.lock() {
+            *g = Some(std::sync::Arc::downgrade(shared));
+        }
+    }
+
+    fn gm_blocks_from_shared(&self, owner: &str, app_id: &str) -> bool {
+        let shared = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(Weak::upgrade));
+        shared.is_some_and(|s| s.blocks_reminder(owner, app_id, Instant::now()))
     }
 
     /// Override the quiet-hours policy in memory (used by tests and callers
@@ -229,15 +248,35 @@ impl Mailbox {
     }
 
     /// Deliver a bare (generic) live reminder for `uid` with due timestamp.
-    pub(crate) fn deliver(&self, uid: u32, id: u64, due: u64) -> u8 {
-        self.deliver_inner(uid, id, due, None)
+    pub fn deliver(&self, uid: u32, id: u64, due: u64) -> u8 {
+        self.deliver_inner(uid, id, due, None, &|_, _| false)
+    }
+
+    pub(crate) fn deliver_with_game_mode(
+        &self,
+        uid: u32,
+        id: u64,
+        due: u64,
+        gm_blocks: &dyn Fn(&str, &str) -> bool,
+    ) -> u8 {
+        self.deliver_inner(uid, id, due, None, gm_blocks)
     }
 
     /// Deliver a detailed live reminder for `uid`, enforcing authoritative
     /// seat presence, quiet-hours suppression, persona isolation, and
     /// lock-screen redaction before dispatching to any waiting receiver.
-    pub(crate) fn deliver_detailed(&self, uid: u32, id: u64, post: &ReminderPost) -> u8 {
-        self.deliver_inner(uid, id, post.due_ms, Some(post))
+    pub fn deliver_detailed(&self, uid: u32, id: u64, post: &ReminderPost) -> u8 {
+        self.deliver_inner(uid, id, post.due_ms, Some(post), &|_, _| false)
+    }
+
+    pub(crate) fn deliver_detailed_with_game_mode(
+        &self,
+        uid: u32,
+        id: u64,
+        post: &ReminderPost,
+        gm_blocks: &dyn Fn(&str, &str) -> bool,
+    ) -> u8 {
+        self.deliver_inner(uid, id, post.due_ms, Some(post), gm_blocks)
     }
 
     fn deliver_inner(
@@ -246,6 +285,7 @@ impl Mailbox {
         id: u64,
         due: u64,
         detail: Option<&ReminderPost>,
+        gm_blocks: &dyn Fn(&str, &str) -> bool,
     ) -> u8 {
         let Ok(reg) = AppRegistry::load(&self.registry) else {
             return status::NOT_ALLOWED;
@@ -257,7 +297,10 @@ impl Mailbox {
         if !seat.is_active_owner() {
             return status::NOT_ALLOWED;
         }
-        if self.is_quiet(poster.persona.as_deref()) {
+        if self.is_quiet(poster.persona.as_deref())
+            || self.gm_blocks_from_shared(&poster.owner, &poster.app)
+            || gm_blocks(&poster.owner, &poster.app)
+        {
             return status::QUIET;
         }
 
@@ -450,17 +493,32 @@ impl Mailbox {
     /// Re-verify freshness, binding, authoritative seat, lock state, and quiet
     /// hours immediately before transmitting `op::REMINDER` on the wire so a
     /// lock or user switch during the wait cannot leak private details.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn prepare_delivery(
         &self,
         uid: u32,
         expected: &Binding,
         n: Notification,
     ) -> Option<Notification> {
+        self.prepare_delivery_with_game_mode(uid, expected, n, &|_, _| false)
+    }
+
+    pub(crate) fn prepare_delivery_with_game_mode(
+        &self,
+        uid: u32,
+        expected: &Binding,
+        n: Notification,
+        gm_blocks: &dyn Fn(&str, &str) -> bool,
+    ) -> Option<Notification> {
         if !fresh(n.at_ms) || self.binding(uid).as_ref() != Some(expected) {
             return None;
         }
         let seat = self.seat_state(&expected.owner);
-        if !seat.is_active_owner() || self.is_quiet(expected.persona.as_deref()) {
+        if !seat.is_active_owner()
+            || self.is_quiet(expected.persona.as_deref())
+            || self.gm_blocks_from_shared(&expected.owner, &n.app)
+            || gm_blocks(&expected.owner, &n.app)
+        {
             return None;
         }
         if seat.is_locked() {

@@ -15,6 +15,7 @@ pub mod health;
 pub mod installed;
 pub mod inventory;
 pub mod layer;
+pub mod moderamen;
 pub mod proto;
 pub mod renderer;
 pub mod revision;

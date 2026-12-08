@@ -53,7 +53,13 @@ pub struct PersistentState {
     /// slot and which epair. Freed on RemoveJail; reconciled at startup.
     #[serde(default)]
     pub routed_nets: Vec<RoutedNet>,
+    /// Monotonic generation counter for immutable `(jail_name, jail_gen)`
+    /// identification across jaild restarts and name reuses.
+    #[serde(default = "default_next_jail_gen")]
+    pub next_jail_gen: u64,
 }
+
+fn default_next_jail_gen() -> u64 { 1 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RoutedNet {
@@ -107,6 +113,17 @@ pub struct JailRecord {
     /// tighten a capped jail and never loosen it.
     #[serde(default)]
     pub memory_ceiling_mb: Option<u64>,
+    /// Full permanent manifest/create-time RCTL ceilings (`memoryuse_mb`, `pcpu`,
+    /// `readbps`, `writebps`, `readiops`, `writeiops`). Restored on Game Mode
+    /// revert, TTL expiry, EOF, or startup.
+    #[serde(default)]
+    pub rctl_ceilings: crate::protocol::RctlLimits,
+    /// Monotonic jail generation assigned at creation.
+    #[serde(default)]
+    pub jail_gen: u64,
+    /// True when created under `[build_jails]` (`fabrica`).
+    #[serde(default)]
+    pub is_build: bool,
     /// A fusefs mount jaild made for this jail (`CreateJailRequest::fuse`):
     /// force-unmounted at RemoveJail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -147,7 +164,14 @@ impl PersistentState {
             jails: Vec::new(),
             runtime_mounts: Vec::new(),
             routed_nets: Vec::new(),
+            next_jail_gen: 1,
         }
+    }
+
+    fn alloc_jail_gen(&mut self) -> u64 {
+        let g = self.next_jail_gen.max(1);
+        self.next_jail_gen = g.saturating_add(1);
+        g
     }
 
     /// Load from `path` if it exists. Missing file → empty state
@@ -168,6 +192,20 @@ impl PersistentState {
                             "state schema_version {} unsupported (expect {})",
                             st.schema_version, SCHEMA_VERSION),
                     )));
+                }
+                let mut st = st;
+                let max_gen = st.jails.iter().map(|r| r.jail_gen).max().unwrap_or(0);
+                if st.next_jail_gen <= max_gen {
+                    st.next_jail_gen = max_gen.saturating_add(1);
+                }
+                for r in &mut st.jails {
+                    if r.jail_gen == 0 {
+                        r.jail_gen = st.next_jail_gen.max(1);
+                        st.next_jail_gen = r.jail_gen.saturating_add(1);
+                    }
+                    if r.rctl_ceilings.memoryuse_mb.is_none() && r.memory_ceiling_mb.is_some() {
+                        r.rctl_ceilings.memoryuse_mb = r.memory_ceiling_mb;
+                    }
                 }
                 Ok(st)
             }
@@ -203,8 +241,8 @@ impl PersistentState {
         Ok(())
     }
 
-    pub fn add(&mut self, name: &str, jid: i32, lo0_alias: Option<String>, path: &str) {
-        self.add_exec(name, jid, lo0_alias, path, 0, 0);
+    pub fn add(&mut self, name: &str, jid: i32, lo0_alias: Option<String>, path: &str) -> u64 {
+        self.add_exec(name, jid, lo0_alias, path, 0, 0)
     }
 
     /// Like [`add`](Self::add) but records the exec'd process's app
@@ -218,7 +256,12 @@ impl PersistentState {
         path: &str,
         uid: u32,
         gid: u32,
-    ) {
+    ) -> u64 {
+        // An exec'd jail that exited without RemoveJail may have left a stale
+        // record with the same name; drop superseded non-persistent records so
+        // the new instance gets a fresh monotonic jail_gen without duplicates.
+        self.jails.retain(|r| !(r.name == name && !r.persistent));
+        let jail_gen = self.alloc_jail_gen();
         self.jails.push(JailRecord {
             name: name.to_string(),
             jid,
@@ -228,16 +271,19 @@ impl PersistentState {
             uid,
             gid,
             memory_ceiling_mb: None,
+            rctl_ceilings: crate::protocol::RctlLimits::default(),
+            jail_gen,
+            is_build: false,
             fuse_mount: None,
             class: None,
             persistent: false,
             filtered: false,
         });
         self.written_at_unix = now_unix();
+        jail_gen
     }
 
-    /// Record the class, whether it persists and whether it is filtered, of
-    /// the most recent record named `name`.
+    /// Record the class, whether it persists, whether it is filtered, and whether it is a build jail.
     pub fn set_class(&mut self, name: &str, class: Option<crate::protocol::JailClass>, persistent: bool, filtered: bool) {
         if let Some(r) = self.jails.iter_mut().rev().find(|r| r.name == name) {
             r.class = class;
@@ -246,9 +292,27 @@ impl PersistentState {
         }
     }
 
+    /// Record whether the most recent record named `name` is a build jail.
+    pub fn set_build(&mut self, name: &str, is_build: bool) {
+        if let Some(r) = self.jails.iter_mut().rev().find(|r| r.name == name) {
+            r.is_build = is_build;
+        }
+    }
+
     /// Record the static memory ceiling of the most recent record named `name`.
     pub fn set_memory_ceiling(&mut self, name: &str, mb: Option<u64>) {
-        if let Some(r) = self.jails.iter_mut().rev().find(|r| r.name == name) { r.memory_ceiling_mb = mb }
+        if let Some(r) = self.jails.iter_mut().rev().find(|r| r.name == name) {
+            r.memory_ceiling_mb = mb;
+            r.rctl_ceilings.memoryuse_mb = mb;
+        }
+    }
+
+    /// Record the full static RCTL ceilings of the most recent record named `name`.
+    pub fn set_rctl_ceilings(&mut self, name: &str, ceilings: crate::protocol::RctlLimits) {
+        if let Some(r) = self.jails.iter_mut().rev().find(|r| r.name == name) {
+            r.memory_ceiling_mb = ceilings.memoryuse_mb;
+            r.rctl_ceilings = ceilings;
+        }
     }
 
     pub fn add_runtime_mount(

@@ -166,6 +166,8 @@ fn guide_held(device: u32, press: u64) {
 /// The connected seat's pads and where its events go, for claims.
 type Active = (Arc<Mutex<Pads>>, Sender<DisplayEvent>, Arc<Mutex<Compositor>>);
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
+/// Hook notified on genuine HID input activity (resets idle-blanking timer).
+pub static NOTE_USER_ACTIVITY: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
 /// `OP_PAD_CLAIM` from client `client` (fresco-capabilities.md §4): answered
 /// with `EV_GAMEPAD_CLAIM` to `window` unless the window is not the client's.
@@ -365,6 +367,11 @@ impl Seat {
                 Err(e) => return e,
             };
             let pad = matches!(m, Message::PadButton { .. } | Message::PadAxis { .. } | Message::PadLayout { .. });
+            if !matches!(m, Message::Device { .. } | Message::PadLayout { .. }) {
+                if let Some(f) = NOTE_USER_ACTIVITY.get() {
+                    f();
+                }
+            }
             self.handle(m, sink, comp);
             if !pad {
                 self.pads_follow(sink, comp);

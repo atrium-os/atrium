@@ -1324,8 +1324,37 @@ impl Daemon {
         stager: &dyn OsStager,
         auto_stage_os: bool,
     ) -> Result<Response, String> {
-        self.locked(|| { crate::revision::collect_unused(&self.root, &self.state)?; self.collect_runtimes()?; Ok(Response::Ok) })?;
+        let game_mode_active = crate::moderamen::is_game_mode_active();
+        self.tick_with_all_and_gamemode(net, applier, host, stager, auto_stage_os, game_mode_active)
+    }
+
+    pub fn tick_with_all_and_gamemode(
+        &self,
+        net: bool,
+        applier: &dyn KlpApplier,
+        host: &dyn KlpHost,
+        stager: &dyn OsStager,
+        auto_stage_os: bool,
+        game_mode_active: bool,
+    ) -> Result<Response, String> {
         let ps = self.prefs();
+        let mut p = ps.load();
+        let decision = crate::moderamen::evaluate_deferral(
+            game_mode_active,
+            p.security_deferred_since,
+            now(),
+        );
+        if p.security_deferred_since != decision.new_security_deferred_since {
+            p.security_deferred_since = decision.new_security_deferred_since;
+            ps.save(&p)?;
+        }
+        if decision.defer_non_security && decision.defer_security {
+            eprintln!("opifexd: tick deferred while Game Mode is active");
+            return Ok(Response::Ticked { installed: Vec::new(), waiting: 0 });
+        }
+        if !decision.defer_non_security {
+            self.locked(|| { crate::revision::collect_unused(&self.root, &self.state)?; self.collect_runtimes()?; Ok(Response::Ok) })?;
+        }
         if net {
             let r = self.locked(|| self.sync(Path::new("")));
             let mut p = ps.load();
@@ -1339,6 +1368,12 @@ impl Daemon {
         for u in self.updates()? {
             match u.action {
                 Action::Background => {
+                    let is_required = fs::read_to_string(self.root.join("apps").join(&u.id).join("atrium.toml"))
+                        .ok()
+                        .is_some_and(|m| updates::class(&m) == "required");
+                    if decision.defer_non_security && !is_required {
+                        continue;
+                    }
                     let by = self.store().get(&u.id)?.map(|r| r.installed_by).unwrap_or(0);
                     match self.locked(|| {
                         let rec = self.store().get(&u.id)?.ok_or("app no longer installed")?;
@@ -1470,6 +1505,10 @@ impl Daemon {
             }
         }
 
+        if p.security_deferred_since.is_some() && !decision.defer_security {
+            p.security_deferred_since = None;
+            prefs_dirty = true;
+        }
         if prefs_dirty {
             ps.save(&p)?;
         }
@@ -4785,5 +4824,72 @@ mod rebuild_security_tests {
             "infinite output flood bypassed timeout: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn tick_defers_while_game_mode_active_and_forces_security_after_24h() {
+        let base = std::env::temp_dir().join(format!("opifex-defer-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let daemon = Daemon {
+            root: base.join("root"),
+            state: base.join("state"),
+            root_toml: base.join("root.toml"),
+            check_bin: base.join("opifex-check"),
+            sandbox: false,
+            worker_uid: 0,
+            sheet_uid: Some(65042),
+            trust: portcullis_trust::Trust::new(base.join("pubs"), true),
+            require_content: true,
+            fetch_cmd: vec!["/usr/bin/true".into()],
+            catalog_url: "https://example.org/cat/".into(),
+            fetch_any_cmd: vec!["/usr/bin/true".into()],
+            praeco: None,
+            fonts: base.join("fonts"),
+            system: base.join("sys"),
+            sysroot: base.join("sysroot"),
+            app_registry: base.join("reg"),
+            lock: Mutex::new(()),
+        };
+        let _ = fs::create_dir_all(&daemon.state);
+        let _ = fs::create_dir_all(&daemon.root);
+
+        // Place a sentinel unused directory under revisions that GC would collect if not deferred.
+        let orphan_rev = daemon.root.join("revisions/org.example.unused/dead-rev");
+        fs::create_dir_all(&orphan_rev).unwrap();
+
+        struct DummyHost;
+        impl KlpHost for DummyHost {
+            fn arch(&self) -> &str { "aarch64" }
+            fn min_epoch(&self) -> Result<u64, String> { Ok(0) }
+            fn target_build_id(&self, _target_name: &str) -> Result<Option<Vec<u8>>, String> { Ok(None) }
+        }
+        struct DummyApplier;
+        impl KlpApplier for DummyApplier {
+            fn apply_klp(&self, _ko: &Path, _sig: &Path, _e: &oc::boot::KlpCatalogEntry) -> Result<(), String> { Ok(()) }
+        }
+        struct DummyStager;
+        impl OsStager for DummyStager {
+            fn stage_os(&self, _args: &OsStageArgs<'_>) -> Result<String, String> { Ok("ok".into()) }
+        }
+
+        // First active Game Mode tick (< 24h): defers and records security_deferred_since.
+        let r1 = daemon.tick_with_all_and_gamemode(false, &DummyApplier, &DummyHost, &DummyStager, false, true).unwrap();
+        assert!(matches!(r1, Response::Ticked { ref installed, waiting: 0 } if installed.is_empty()));
+        assert!(orphan_rev.exists(), "non-security GC must be deferred");
+        let prefs1 = daemon.prefs().load();
+        assert!(prefs1.security_deferred_since.is_some());
+
+        // Simulate > 24h elapsed deferral: security path runs and resets security_deferred_since,
+        // while non-security GC still stays deferred as long as Game Mode is active.
+        let mut prefs_old = prefs1.clone();
+        prefs_old.security_deferred_since = Some(now().saturating_sub(crate::moderamen::MAX_SECURITY_DEFERRAL_SECS + 5));
+        daemon.prefs().save(&prefs_old).unwrap();
+
+        let _r2 = daemon.tick_with_all_and_gamemode(false, &DummyApplier, &DummyHost, &DummyStager, false, true).unwrap();
+        assert!(orphan_rev.exists(), "non-security GC remains deferred while Game Mode is active");
+        assert_eq!(daemon.prefs().load().security_deferred_since, None, "24h cap forced security path & cleared timer");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

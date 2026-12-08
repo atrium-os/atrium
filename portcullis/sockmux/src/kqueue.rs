@@ -52,11 +52,21 @@ impl Kqueue {
     /// Wait for readable fds and return them. `block = false` polls.
     /// EINTR is reported as an empty wakeup, not an error.
     pub fn wait(&self, block: bool) -> io::Result<Vec<RawFd>> {
+        let timeout = if block { None } else { Some(std::time::Duration::ZERO) };
+        self.wait_timeout(timeout)
+    }
+
+    /// Wait up to `timeout` (`None` blocks until an event arrives) for readable fds.
+    /// EINTR is reported as an empty wakeup, not an error.
+    pub fn wait_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<Vec<RawFd>> {
         const MAX_EVENTS: usize = 64;
         // SAFETY: as in `change`.
         let mut evs: [libc::kevent; MAX_EVENTS] = unsafe { std::mem::zeroed() };
-        let zero = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        let timeout: *const libc::timespec = if block { std::ptr::null() } else { &zero };
+        let ts = timeout.map(|d| libc::timespec {
+            tv_sec: d.as_secs().min(i64::MAX as u64) as libc::time_t,
+            tv_nsec: d.subsec_nanos() as libc::c_long,
+        });
+        let timeout: *const libc::timespec = ts.as_ref().map_or(std::ptr::null(), |t| t as *const _);
         // SAFETY: evs holds MAX_EVENTS entries; timeout is null or a live local.
         let n = unsafe {
             libc::kevent(self.fd, std::ptr::null(), 0,

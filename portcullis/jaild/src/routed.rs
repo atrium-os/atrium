@@ -265,6 +265,83 @@ fn host_resolvers() -> Vec<String> {
         .collect()
 }
 
+/// Validated dummynet(4) attachment for an existing `atrium/<jail>` anchor.
+/// Only static numeric pipe/queue IDs are ever emitted; never arbitrary rule text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DummynetSpec {
+    Pipe(u32),
+    Queue(u32),
+}
+
+pub const GAMEMODE_PIPE_PRIO_BASE: u32 = 100;
+pub const GAMEMODE_QUEUE_PRIO: u32 = 101;
+pub const GAMEMODE_PIPE_BULK: u32 = 102;
+pub const DEFAULT_BULK_BW_KBPS: u32 = 10_000;
+pub const MIN_BULK_BW_KBPS: u32 = 64;
+pub const MAX_BULK_BW_KBPS: u32 = 10_000_000;
+
+/// Validate and normalize bulk bandwidth cap in Kbit/s.
+pub fn validate_bulk_bw_kbps(bw_kbps: Option<u32>) -> Result<u32, String> {
+    let bw = bw_kbps.unwrap_or(DEFAULT_BULK_BW_KBPS);
+    if !(MIN_BULK_BW_KBPS..=MAX_BULK_BW_KBPS).contains(&bw) {
+        return Err(format!(
+            "bw_kbps {bw} is outside {MIN_BULK_BW_KBPS}..={MAX_BULK_BW_KBPS}"
+        ));
+    }
+    Ok(bw)
+}
+
+/// Configure the Tier U0 priority `fq_codel` dummynet queue (unthrottled).
+pub fn configure_dummynet_priority() -> io::Result<()> {
+    let _ = crate::ffi::kld_ensure("dummynet");
+    sh("dnctl", &["pipe", &GAMEMODE_PIPE_PRIO_BASE.to_string(), "config", "bw", "0"])?;
+    sh("dnctl", &["sched", &GAMEMODE_PIPE_PRIO_BASE.to_string(), "config", "type", "fq_codel"])?;
+    sh("dnctl", &[
+        "queue",
+        &GAMEMODE_QUEUE_PRIO.to_string(),
+        "config",
+        "sched",
+        &GAMEMODE_PIPE_PRIO_BASE.to_string(),
+        "weight",
+        "100",
+    ])?;
+    Ok(())
+}
+
+/// Configure the Tier U2 soft-capped bulk `fq_codel` dummynet pipe.
+pub fn configure_dummynet_bulk(bw_kbps: u32) -> io::Result<()> {
+    if !(MIN_BULK_BW_KBPS..=MAX_BULK_BW_KBPS).contains(&bw_kbps) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("bw_kbps {bw_kbps} out of range"),
+        ));
+    }
+    let _ = crate::ffi::kld_ensure("dummynet");
+    sh("dnctl", &[
+        "pipe",
+        &GAMEMODE_PIPE_BULK.to_string(),
+        "config",
+        "bw",
+        &format!("{bw_kbps}Kbit/s"),
+    ])?;
+    sh("dnctl", &["sched", &GAMEMODE_PIPE_BULK.to_string(), "config", "type", "fq_codel"])?;
+    Ok(())
+}
+
+/// Best-effort flush of transient Game Mode dummynet pipes/queues/schedulers
+/// on revert, TTL expiry, EOF, or jaild startup.
+pub fn flush_gamemode_dummynet() {
+    for (kind, id) in [
+        ("queue", GAMEMODE_QUEUE_PRIO),
+        ("pipe", GAMEMODE_PIPE_PRIO_BASE),
+        ("sched", GAMEMODE_PIPE_PRIO_BASE),
+        ("pipe", GAMEMODE_PIPE_BULK),
+        ("sched", GAMEMODE_PIPE_BULK),
+    ] {
+        let _ = sh("dnctl", &["-q", kind, &id.to_string(), "delete"]);
+    }
+}
+
 /// Render the app's anchor. ★ Its STRUCTURE is what bounds it, whatever the
 /// grants say: peers can only name consent tables; then every other packet
 /// to 100.64.0.0/16 (another app) is blocked; only then do outbound passes
@@ -273,6 +350,18 @@ fn host_resolvers() -> Vec<String> {
 /// listening peer: consented port allowed, unconsented port blocked while
 /// 0/0 outbound worked.)
 pub fn render_anchor(ea: &str, app: &str, g: Option<&crate::protocol::NetGrants>) -> String {
+    render_anchor_with_qos(ea, app, g, None)
+}
+
+/// Same as [`render_anchor`], optionally attaching a validated `dnpipe`/`dnqueue`
+/// token onto the anchor's existing outbound `pass` rules while preserving every
+/// firewall allowlist and `block` rule unchanged.
+pub fn render_anchor_with_qos(
+    ea: &str,
+    app: &str,
+    g: Option<&crate::protocol::NetGrants>,
+    qos: Option<DummynetSpec>,
+) -> String {
     let mut r = String::new();
     // Translation first (pf wants it before filtering): devices on an
     // allowed network reach the app's port on the host's own address there.
@@ -286,10 +375,15 @@ pub fn render_anchor(ea: &str, app: &str, g: Option<&crate::protocol::NetGrants>
         }
     }
     let tag = g.and_then(|g| g.tag.as_deref()).map(|t| format!(" tag {t}")).unwrap_or_default();
+    let dn = match qos {
+        None => String::new(),
+        Some(DummynetSpec::Pipe(id)) => format!(" dnpipe {id}"),
+        Some(DummynetSpec::Queue(id)) => format!(" dnqueue {id}"),
+    };
     let pass = |proto: &str, to: &str, port: Option<u16>| {
         let proto = if proto.is_empty() { String::new() } else { format!(" proto {proto}") };
         let port = port.map(|p| format!(" port {p}")).unwrap_or_default();
-        format!("pass in quick on {ea} inet{proto} from {app} to {to}{port}{tag} keep state\n")
+        format!("pass in quick on {ea} inet{proto} from {app} to {to}{port}{tag}{dn} keep state\n")
     };
     if let Some(g) = g {
         for p in &g.peers {
@@ -357,8 +451,19 @@ pub fn apply_grants(jail: &str, ea: &str, slot: u32, g: Option<&crate::protocol:
 /// Load (or replace) the app's anchor from `g`. pfctl -f swaps the anchor's
 /// rules in one transaction.
 pub fn load_anchor(jail: &str, ea: &str, slot: u32, g: Option<&crate::protocol::NetGrants>) -> io::Result<()> {
+    load_anchor_with_qos(jail, ea, slot, g, None)
+}
+
+/// Same as [`load_anchor`], with optional transient `dummynet(4)` attachment.
+pub fn load_anchor_with_qos(
+    jail: &str,
+    ea: &str,
+    slot: u32,
+    g: Option<&crate::protocol::NetGrants>,
+    qos: Option<DummynetSpec>,
+) -> io::Result<()> {
     let (_, app) = slot_addrs(slot);
-    let text = render_anchor(ea, &app, g);
+    let text = render_anchor_with_qos(ea, &app, g, qos);
     let mut child = Command::new("pfctl").args(["-a", &format!("atrium/{jail}"), "-f", "-"])
         .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped()).spawn()?;
@@ -589,5 +694,39 @@ mod tests {
         assert!(!valid_mac("03:00:00:00:00:01"), "multicast");
         assert!(!valid_mac("02:A7:10:00:00:01"), "uppercase");
         assert!(!valid_mac("02:a7:10:00:00"), "short");
+    }
+
+    #[test]
+    fn dummynet_qos_attaches_inside_existing_anchor_and_preserves_allowlist() {
+        let mut g = grants();
+        g.no_resolver = true;
+        let baseline = render_anchor("epair3a", "100.64.0.14", Some(&g));
+        let prio = render_anchor_with_qos(
+            "epair3a",
+            "100.64.0.14",
+            Some(&g),
+            Some(DummynetSpec::Queue(GAMEMODE_QUEUE_PRIO)),
+        );
+        let bulk = render_anchor_with_qos(
+            "epair3a",
+            "100.64.0.14",
+            Some(&g),
+            Some(DummynetSpec::Pipe(GAMEMODE_PIPE_BULK)),
+        );
+        // App->app block and restricted outbound allowlist remain intact, in exact order.
+        let lines: Vec<&str> = prio.lines().collect();
+        assert!(lines[0].contains("to <atrium_p_fedcba9876543210_5432> port 5432 dnqueue 101 keep state"), "{prio}");
+        assert_eq!(lines[1], "block in quick on epair3a inet from any to 100.64.0.0/16");
+        assert_eq!(
+            lines[2],
+            "pass in quick on epair3a inet proto tcp from 100.64.0.14 to 140.82.112.3/32 port 443 dnqueue 101 keep state"
+        );
+        assert!(bulk.lines().nth(2).unwrap().ends_with("dnpipe 102 keep state"), "{bulk}");
+        // Reverting QoS to None produces byte-for-byte identical baseline rules.
+        assert_eq!(render_anchor_with_qos("epair3a", "100.64.0.14", Some(&g), None), baseline);
+        // Bandwidth validator bounds out-of-range values.
+        assert_eq!(validate_bulk_bw_kbps(None), Ok(DEFAULT_BULK_BW_KBPS));
+        assert!(validate_bulk_bw_kbps(Some(1)).is_err());
+        assert!(validate_bulk_bw_kbps(Some(MAX_BULK_BW_KBPS + 1)).is_err());
     }
 }

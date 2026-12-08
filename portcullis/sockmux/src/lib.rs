@@ -114,6 +114,17 @@ impl<S: Session> Mux<S> {
         &mut self,
         admit: &mut dyn FnMut(UnixStream) -> Option<S>,
     ) -> io::Result<Vec<RawFd>> {
+        self.next_round_timeout(None, admit)
+    }
+
+    /// Like [`next_round`](Self::next_round), but waits at most `timeout` when
+    /// no session is already ready, returning `Ok(Vec::new())` on timeout so
+    /// callers can expire TTL leases even while all sockets are idle.
+    pub fn next_round_timeout(
+        &mut self,
+        timeout: Option<Duration>,
+        admit: &mut dyn FnMut(UnixStream) -> Option<S>,
+    ) -> io::Result<Vec<RawFd>> {
         let listen_fd = self.listener.as_raw_fd();
         loop {
             /* Always look at the kqueue, blocking only when nothing is
@@ -122,7 +133,11 @@ impl<S: Session> Mux<S> {
              * clients' bytes waiting for as many rounds. */
             self.reap();
             let any_ready = self.sessions.values().any(|e| e.session.ready());
-            for fd in self.kq.wait(!any_ready)? {
+            let wait_for = if any_ready { Some(Duration::ZERO) } else { timeout };
+            let events = self.kq.wait_timeout(wait_for)?;
+            let timed_out = events.is_empty() && timeout.is_some() && !any_ready;
+            let count_before = self.sessions.len();
+            for fd in events {
                 if fd == listen_fd {
                     self.accept_ready(admit);
                 } else {
@@ -130,6 +145,7 @@ impl<S: Session> Mux<S> {
                 }
             }
             self.reap();
+            let reaped_any = self.sessions.len() < count_before;
             let ready: Vec<RawFd> = self.order.iter().copied()
                 .filter(|fd| self.sessions.get(fd).is_some_and(|e| e.session.ready()))
                 .collect();
@@ -139,7 +155,15 @@ impl<S: Session> Mux<S> {
                 }
                 return Ok(ready);
             }
+            if timed_out || (timeout.is_some() && reaped_any) {
+                return Ok(Vec::new());
+            }
         }
+    }
+
+    /// Whether `fd` is currently an open (not closed/reaped) session.
+    pub fn contains_fd(&self, fd: RawFd) -> bool {
+        self.sessions.contains_key(&fd)
     }
 
     pub fn session_mut(&mut self, fd: RawFd) -> Option<&mut S> {

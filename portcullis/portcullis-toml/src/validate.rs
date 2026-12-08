@@ -49,6 +49,26 @@ pub fn validate(m: &Manifest) -> Report {
             r.errors.push(format!("[app].updates {u:?}: one of \"auto\", \"notify\", \"required\""));
         }
     }
+    if let Some(cat) = &m.app.category {
+        if !crate::schema::APP_CATEGORIES.contains(&cat.as_str()) {
+            r.errors.push(format!(
+                "[app].category {cat:?}: must be one of {:?}",
+                crate::schema::APP_CATEGORIES
+            ));
+        }
+    }
+    if let Some(perf) = &m.performance {
+        match &perf.profile {
+            None => r.errors.push("[performance].profile: must be set when [performance] is present".into()),
+            Some(p) if !crate::schema::PERFORMANCE_PROFILES.contains(&p.as_str()) => {
+                r.errors.push(format!(
+                    "[performance].profile {p:?}: must be one of {:?}",
+                    crate::schema::PERFORMANCE_PROFILES
+                ));
+            }
+            Some(_) => {}
+        }
+    }
     /* entry: relative path within the tree (no leading /, no ..) */
     let e = &m.app.entry;
     if e.starts_with('/') {
@@ -795,5 +815,42 @@ mod extra_libs_tests {
         for good in ["bin/atrium-mail", "bin/a.b_c+d-e", "y"] {
             assert!(crate::validate::is_safe_entry(good), "{good:?}");
         }
+    }
+
+    #[test]
+    fn game_mode_hints_parse_and_validate_strictly() {
+        let base = "[app]\nid = \"org.example.game\"\nname = \"Game\"\nversion = \"1.0.0\"\nentry = \"bin/game\"\n";
+        let m_cat = crate::Manifest::from_str(&format!("{base}category = \"game\"\n")).unwrap();
+        assert!(crate::validate(&m_cat).is_ok());
+        assert!(m_cat.has_game_hint());
+
+        let m_perf = crate::Manifest::from_str(&format!("{base}\n[performance]\nprofile = \"interactive-realtime\"\n")).unwrap();
+        assert!(crate::validate(&m_perf).is_ok());
+        assert!(m_perf.has_game_hint());
+
+        let m_media = crate::Manifest::from_str(&format!("{base}\n[performance]\nprofile = \"media-playback\"\n")).unwrap();
+        assert!(crate::validate(&m_media).is_ok());
+        assert!(!m_media.has_game_hint());
+
+        let m_none = crate::Manifest::from_str(base).unwrap();
+        assert!(crate::validate(&m_none).is_ok());
+        assert!(!m_none.has_game_hint());
+
+        // Strict validation rejects unknown categories, unknown profiles, empty [performance], or unknown keys.
+        for bad_cat in ["\"Game\"", "\"system\"", "\"\"", "\"game\\n\""] {
+            let m = crate::Manifest::from_str(&format!("{base}category = {bad_cat}\n")).unwrap();
+            let rep = crate::validate(&m);
+            assert!(!rep.is_ok(), "bad category {bad_cat} must fail: {rep:?}");
+            assert!(rep.errors.iter().any(|e| e.contains("[app].category")), "{rep:?}");
+        }
+        for bad_prof in ["\"realtime\"", "\"Interactive-Realtime\"", "\"\"", "\"unlimited\""] {
+            let m = crate::Manifest::from_str(&format!("{base}\n[performance]\nprofile = {bad_prof}\n")).unwrap();
+            let rep = crate::validate(&m);
+            assert!(!rep.is_ok(), "bad profile {bad_prof} must fail: {rep:?}");
+            assert!(rep.errors.iter().any(|e| e.contains("[performance].profile")), "{rep:?}");
+        }
+        let empty_perf = crate::Manifest::from_str(&format!("{base}\n[performance]\n")).unwrap();
+        assert!(!crate::validate(&empty_perf).is_ok());
+        assert!(crate::Manifest::from_str(&format!("{base}\n[performance]\nextra = 1\n")).is_err());
     }
 }

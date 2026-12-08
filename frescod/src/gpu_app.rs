@@ -114,12 +114,14 @@ impl Slot {
             return None;
         }
         *mine += 1;
+        crate::game_mode::note_f6_open(uid);
         Some(Slot(uid))
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
+        crate::game_mode::note_f6_close(self.0);
         if let Some(m) = CONTEXTS.lock().unwrap().as_mut() {
             if let Some(n) = m.get_mut(&self.0) {
                 *n -= 1;
@@ -272,7 +274,10 @@ fn context(c: &Chan, conn: u64, uid: u32, accounting: bool) -> String {
         };
         rate.take();
         let fence = match m {
-            GpuMsg::Submit { fence, .. } | GpuMsg::Render { fence, .. } => fence,
+            GpuMsg::Submit { fence, .. } | GpuMsg::Render { fence, .. } => {
+                crate::game_mode::note_f6_submit(uid);
+                fence
+            }
             _ => 0,
         };
         let (reply, fd) = match serve_one(&mut s, &upload, &work, &mut staging, m) {

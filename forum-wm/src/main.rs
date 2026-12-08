@@ -45,6 +45,9 @@ const MOD_SHIFT: u8 = 0x02 | 0x20;
 const KEY_S: u16 = 0x16;
 /// Super+F toggles zoom (fullscreen) for the focused surface. HID 0x09 = 'F'.
 const KEY_F: u16 = 0x09;
+/// Super+G manually toggles Game Mode on the focused surface (`docs/spec/game-mode.md` §2.3).
+/// HID 0x0A = 'G'.
+const KEY_G: u16 = 0x0A;
 /// Snap the focused document: Super+Left/Right snap to a half, Super+Up un-snaps.
 /// HID arrow usages: Right 0x4F, Left 0x50, Up 0x52.
 const KEY_RIGHT: u16 = 0x4F;
@@ -58,6 +61,16 @@ const KEY_A: u16 = 0x04;
 /// reconcile loop drives. Each method is one window-management protocol op.
 struct ClientConn {
     conn: Connection,
+    activity_cache: Option<(std::time::Instant, Vec<fresco_protocol::WmWindowActivity>)>,
+}
+
+impl ClientConn {
+    fn new(conn: Connection) -> Self {
+        Self {
+            conn,
+            activity_cache: None,
+        }
+    }
 }
 
 impl FrescoConn for ClientConn {
@@ -115,6 +128,17 @@ impl FrescoConn for ClientConn {
     }
     fn pad_release(&mut self, device_id: u32) -> io::Result<()> {
         self.conn.wm_pad_release(device_id)
+    }
+    fn game_activity(&mut self) -> io::Result<Vec<fresco_protocol::WmWindowActivity>> {
+        let now = std::time::Instant::now();
+        if let Some((at, ref cached)) = self.activity_cache {
+            if now.saturating_duration_since(at) < Duration::from_millis(250) {
+                return Ok(cached.clone());
+            }
+        }
+        let entries = self.conn.wm_game_activity()?;
+        self.activity_cache = Some((now, entries.clone()));
+        Ok(entries)
     }
 }
 
@@ -199,11 +223,20 @@ fn main() -> io::Result<()> {
     // is the secondary safety net for a genuinely unresponsive server (crash /
     // stall), so the reconcile can't block forever.
     conn.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
-    let mut io_conn = ClientConn { conn };
+    let mut io_conn = ClientConn::new(conn);
 
     // Per-user space config (count / names / app rules); defaults if absent.
     let cfg = config::ForumConfig::load();
-    let mut wm = Wm::new(screen(&mut io_conn.conn));
+    let mut wm = Wm::new_with_moderamen(
+        screen(&mut io_conn.conn),
+        Box::new(forum_wm::game_mode::ModeramenSocketSink::new(
+            forum_wm::game_mode::default_moderamen_socket_path(),
+        )),
+    );
+    wm.game_mode_auto_detect = cfg.game_mode_auto_detect;
+    wm.game_mode_policy = cfg.game_mode_apps;
+    wm.game_mode_consented_hints = cfg.game_mode_consented_hints.into_iter().collect();
+    wm.seat_path = std::env::var("FORUM_WM_SEAT").ok().filter(|s| !s.is_empty());
     wm.spaces = cfg.spaces;
     // The monitors (display 3.0); the first reconcile lays out on them.
     // and how the session last left them (arrangement per set, scales).
@@ -321,6 +354,9 @@ fn spawn_input_poller(core: Core) {
           let mut media = forum_wm::media::Link::new(|| lyra_protocol::client::Media::connect(forum_wm::media::SOCKET, false));
           let mut told_focus = u32::MAX;
           let mut media_down = false;
+          let mut last_gm_sync = std::time::Instant::now()
+              .checked_sub(Duration::from_secs(1))
+              .unwrap_or_else(std::time::Instant::now);
           let volume = forum_wm::media::VolumeLink::spawn();
           loop {
             // Drain the event backlog under one short lock; keep the last
@@ -337,6 +373,7 @@ fn spawn_input_poller(core: Core) {
             let mut swipe: Option<(f32, f32)> = None;
             let mut split = false;
             let mut zoom = false;
+            let mut toggle_game_mode = false;
             let mut snap_dir: Option<Snap> = None;
             let mut unsnap = false;
             let mut next_monitor = false;
@@ -388,6 +425,9 @@ fn spawn_input_poller(core: Core) {
                         // Super+F: toggle zoom (fullscreen) for the focused surface.
                         Ok(Some(Event::Key { hid_usage: KEY_F, pressed: true, repeat: false, modifiers, .. }))
                             if modifiers & MOD_GUI != 0 => zoom = true,
+                        // Super+G: toggle Game Mode on the focused surface.
+                        Ok(Some(Event::Key { hid_usage: KEY_G, pressed: true, repeat: false, modifiers, .. }))
+                            if modifiers & MOD_GUI != 0 => toggle_game_mode = true,
                         // Super+Left / Right: snap the focused document to a half.
                         // Super+Shift+Right: send the focused window to the next monitor
                         // (must precede the plain Super+Right snap arm).
@@ -436,6 +476,7 @@ fn spawn_input_poller(core: Core) {
                             // the compositor at all. Nothing here works without
                             // frescod — say so once and go.
                             eprintln!("forum-wm: compositor connection lost ({e}) — exiting");
+                            g.0.game_mode.revoke_immediate();
                             remove_ctl_socket();
                             std::process::exit(1);
                         }
@@ -557,6 +598,21 @@ fn spawn_input_poller(core: Core) {
                 }
             }
 
+            if toggle_game_mode {
+                let mut g = core.lock().unwrap();
+                let (wm, conn) = { let c = &mut *g; (&mut c.0, &mut c.1) };
+                match wm.toggle_game_mode(conn, std::time::Instant::now()) {
+                    Ok(st) => eprintln!(
+                        "forum-wm: game-mode {} (surface={}, output={})",
+                        if st.active { "ON" } else { "OFF" },
+                        st.surface_id,
+                        st.output_id
+                    ),
+                    Err(e) => eprintln!("forum-wm: toggle_game_mode error: {e}"),
+                }
+                last_gm_sync = std::time::Instant::now();
+            }
+
             if let Some(d) = snap_dir {
                 let mut g = core.lock().unwrap();
                 let (wm, conn) = { let c = &mut *g; (&mut c.0, &mut c.1) };
@@ -626,10 +682,28 @@ fn spawn_input_poller(core: Core) {
             }
 
             {
+                let now = std::time::Instant::now();
+                let wm_changed = surfaces_changed
+                    || clicked.is_some()
+                    || switch_ws.is_some()
+                    || move_ws.is_some()
+                    || zoom
+                    || split
+                    || snap_dir.is_some()
+                    || unsnap
+                    || next_monitor
+                    || cycle
+                    || activate.is_some();
                 let mut g = core.lock().unwrap();
                 let (wm, conn) = { let c = &mut *g; (&mut c.0, &mut c.1) };
                 if let Err(e) = wm.tick_dock_preview(conn) {
                     eprintln!("forum-wm: dock preview tick error: {e}");
+                }
+                if wm_changed || now.saturating_duration_since(last_gm_sync) >= Duration::from_millis(250) {
+                    last_gm_sync = now;
+                    if let Err(e) = wm.sync_game_mode(conn, now) {
+                        eprintln!("forum-wm: game-mode sync error: {e}");
+                    }
                 }
             }
 

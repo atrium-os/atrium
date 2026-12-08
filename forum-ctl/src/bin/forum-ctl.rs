@@ -24,14 +24,15 @@
 //!   forum-ctl status-pick APP I   pick entry I of APP's bar menu
 //!   forum-ctl status-press APP ID press button ID of APP's bar panel
 //!   forum-ctl app-menu            show the focused app's top-bar menus
+//!   forum-ctl game-mode [on|off|status] toggle, set, or query Game Mode
 
-use forum_ctl::{default_socket_path, encode, read_frame, request, status_socket_path, write_frame, AppMenuSection, DockMode, Intent, Reply, StatusEntry, ToStatus};
+use forum_ctl::{default_socket_path, encode, read_frame, request, status_socket_path, write_frame, AppMenuSection, DockMode, GameModeCommand, Intent, Reply, StatusEntry, ToStatus};
 
 fn usage() -> ! {
     eprintln!("usage: forum-ctl surfaces | focus ID | modes | mode WxH[@Hz] | outputs \
                | arrange A right-of|left-of|above|below B | move-monitor | ui-size N smaller|default|larger|F | text-size 85..200 | appearance [light|dark] | dock-size [8|10|12|15] | dock-mode [auto|always] | dock-reveal on|off | mirror A B|off \
                | zoom | span A [B..] [gap PX | bezel MM] | spans | span-app APP on|off \
-               | pads | take-back [ID] | status | status-pick APP I | status-press APP ID | app-menu | demo-app-menu NAME");
+               | pads | take-back [ID] | status | status-pick APP I | status-press APP ID | app-menu | demo-app-menu NAME | game-mode [on|off|status]");
     std::process::exit(2)
 }
 
@@ -149,6 +150,10 @@ fn main() {
         ["take-back"] => Intent::TakeBackPad { device_id: 0 },
         ["take-back", id] => Intent::TakeBackPad { device_id: id.parse().ok().filter(|&d| d != 0).unwrap_or_else(|| usage()) },
         ["app-menu"] => Intent::GetAppMenu,
+        ["game-mode"] => Intent::GameMode { action: GameModeCommand::Toggle },
+        ["game-mode", "on"] => Intent::GameMode { action: GameModeCommand::On },
+        ["game-mode", "off"] => Intent::GameMode { action: GameModeCommand::Off },
+        ["game-mode", "status"] => Intent::GameMode { action: GameModeCommand::Status },
         _ => usage(),
     };
     let sock = default_socket_path();
@@ -213,6 +218,14 @@ fn main() {
         Ok(Reply::AppMenu { menu: Some(m) }) => {
             let titles: Vec<&str> = m.menus.iter().map(|s| s.title.as_str()).collect();
             println!("{} ({}): {}", m.app_name, m.app_id, titles.join(" "));
+        }
+        Ok(Reply::GameMode { active, manual, surface_id, output_id }) => {
+            if active {
+                let mode = if manual { "manual" } else { "auto" };
+                println!("game-mode active ({mode}) surface {surface_id} output {output_id}");
+            } else {
+                println!("game-mode inactive");
+            }
         }
         Ok(Reply::StatusItems { items }) => {
             if items.is_empty() { println!("no status items"); }

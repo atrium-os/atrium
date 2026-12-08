@@ -71,6 +71,7 @@ pub(crate) fn strip_pt_from_env() -> u32 {
 mod lock;
 mod viewed;
 mod frame_stats;
+mod game_mode;
 
 use atrium_gpu::amd::{Display, EventWatch, Gpu, ModeV2, OutputCommit, MODE_PREFERRED, NOTE_HOTPLUG, NOTE_RESET};
 
@@ -291,6 +292,16 @@ fn main() -> std::io::Result<()> {
     if let Ok(p) = std::env::var("FRESCOD_GPU_SOCK") {
         gpu_app::serve(Path::new(&p))?;
     }
+    let gm_sock = game_mode::default_socket_path();
+    if let Err(e) = game_mode::serve(
+        &gm_sock,
+        Some(Box::new({
+            let r = redraw.clone();
+            move || r.wake()
+        })),
+    ) {
+        eprintln!("frescod: game-mode socket {} unavailable ({e}); continuing without KEEP_SCREEN_ON socket", gm_sock.display());
+    }
     socket_server::install_embed_client(socket_server::Shared {
         frontend: frontend.clone(),
         lane: None,
@@ -398,6 +409,7 @@ fn main() -> std::io::Result<()> {
         .checked_sub(IDLE_HEARTBEAT)
         .unwrap_or_else(Instant::now);
     let mut last_present_ns = 0u64;
+    let mut was_blanked = false;
     let island_idle = island_idle_timeout();
     loop {
         let next_island = socket_server::retire_idle_islands(&comp, island_idle);
@@ -746,7 +758,13 @@ fn main() -> std::io::Result<()> {
                 renderer.release_retained_outputs(released);
             });
         }
-        if cur == last_gen && !heartbeat_due && !reset_due && !video_due && !strip_end_due && !raster_due && !warm_due {
+        let blanked_now = game_mode::should_blank();
+        let blank_toggled = blanked_now != was_blanked;
+        if blank_toggled {
+            was_blanked = blanked_now;
+            eprintln!("frescod: display idle blanking {}", if blanked_now { "ACTIVE" } else { "cleared" });
+        }
+        if cur == last_gen && !blank_toggled && !heartbeat_due && !reset_due && !video_due && !strip_end_due && !raster_due && !warm_due {
             /* Heads that missed the newest frame get it once they land. */
             let mut stale = false;
             if multi {
@@ -803,6 +821,7 @@ fn main() -> std::io::Result<()> {
             }
             if heads.iter().any(|h| !h.guard_frames.is_empty()) { until_beat = until_beat.min(STALE_POLL); }
             if let Some(left) = next_island { until_beat = until_beat.min(left); }
+            if let Some(left) = game_mode::next_wake() { until_beat = until_beat.min(left); }
             redraw.wait_past(last_gen, until_beat);
             continue;
         }
@@ -1136,6 +1155,17 @@ fn upload_head(
     let next = h.frame + 1;
     if let Some(x) = h.direct.get_mut(back) {
         *x = None;
+    }
+    /* Idle blanking (game-mode.md §9.1): blank output unless KEEP_SCREEN_ON
+     * lease inhibits it. */
+    if game_mode::should_blank() {
+        h.staging.fill(0);
+        if h.hdr_on {
+            enc.encode(&mut h.staging);
+        }
+        h.scan.upload_range(back, &h.staging, 0..h.staging.len(), deadline_ns, Some((&h.copy_done, next)))?;
+        h.dirty.forget();
+        return Ok((back, next));
     }
     /* Viewed from elsewhere (viewed.rs, decision 3): the monitor shows
      * frescod's viewed screen, or black, never the desktop. */
@@ -1579,6 +1609,16 @@ fn run_headless(png: &str) -> std::io::Result<()> {
     }
     if let Ok(p) = std::env::var("FRESCOD_GPU_SOCK") {
         gpu_app::serve(Path::new(&p))?;
+    }
+    let gm_sock = game_mode::default_socket_path();
+    if let Err(e) = game_mode::serve(
+        &gm_sock,
+        Some(Box::new({
+            let r = redraw.clone();
+            move || r.wake()
+        })),
+    ) {
+        eprintln!("frescod: game-mode socket {} unavailable ({e}); continuing without KEEP_SCREEN_ON socket", gm_sock.display());
     }
     socket_server::install_embed_client(socket_server::Shared {
         frontend: frontend.clone(),

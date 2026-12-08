@@ -217,6 +217,16 @@ pub struct Capabilities {
     /// `ReloadService` on the supervisor admin control socket. Default-deny.
     #[serde(default)]
     pub service_reload: bool,
+
+    /// If true, the service (`atrium-moderamend`) may query the read-only
+    /// `InstanceSnapshot` endpoint. Default-deny.
+    #[serde(default)]
+    pub instance_snapshot: bool,
+
+    /// If true, the service (`atrium-moderamend`) may hold transient Game Mode
+    /// RCTL and `dummynet` leases forwarded to `jaild`. Default-deny.
+    #[serde(default)]
+    pub lease_control: bool,
 }
 
 fn default_true() -> bool { true }

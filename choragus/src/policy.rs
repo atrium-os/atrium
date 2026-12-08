@@ -46,11 +46,13 @@ pub struct Stream {
     /// Requires sole ownership of its device (bit-perfect / passthrough / DSD,
     /// §4.3): a second stream cannot share the device while this is open.
     pub exclusive: bool,
+    /// Protected from background `Communication` ducking while Game Mode is active.
+    pub duck_protected: bool,
 }
 
 impl Stream {
     pub fn new(id: StreamId, role: Role) -> Self {
-        Stream { id, role, user_sink: None, user_gain_db: None, exclusive: false }
+        Stream { id, role, user_sink: None, user_gain_db: None, exclusive: false, duck_protected: false }
     }
 }
 
@@ -136,6 +138,17 @@ impl Session {
         self.streams.retain(|s| s.id != id);
     }
 
+    /// Update anti-ducking protection on stream `id`; returns `true` if changed.
+    pub fn set_duck_protected(&mut self, id: StreamId, protected: bool) -> bool {
+        if let Some(s) = self.streams.iter_mut().find(|s| s.id == id) {
+            if s.duck_protected != protected {
+                s.duck_protected = protected;
+                return true;
+            }
+        }
+        false
+    }
+
     /// Device hotplug: a new device appears (a headset becomes the default).
     pub fn plug(&mut self, dev: Device) {
         let becomes_default = dev.kind == DeviceKind::Headset;
@@ -161,8 +174,9 @@ impl Session {
             .iter()
             .map(|s| {
                 let base = s.user_gain_db.unwrap_or(0.0);
-                // Communication ducks Media and Game (not itself, not Pro).
-                let duck = if comms_active && matches!(s.role, Role::Media | Role::Game) {
+                // Communication ducks Media and Game (not itself, not Pro, and not
+                // streams protected by an active Game Mode lease).
+                let duck = if !s.duck_protected && comms_active && matches!(s.role, Role::Media | Role::Game) {
                     self.policy.duck_db
                 } else {
                     0.0
@@ -303,5 +317,24 @@ mod tests {
         assert!(changes
             .iter()
             .all(|c| matches!(c, Change::GainRamp { .. } | Change::Reroute { .. })));
+    }
+
+    #[test]
+    fn duck_protection_shields_game_from_communication_ducking_and_reverts() {
+        let mut s = speakers_only();
+        let mut game = Stream::new(0, Role::Game);
+        game.duck_protected = true;
+        s.open(game).unwrap();
+        s.open(Stream::new(1, Role::Media)).unwrap();
+        s.open(Stream::new(2, Role::Communication)).unwrap();
+
+        let d = s.resolve();
+        assert_eq!(gain_of(&d, 0), 0.0, "protected game stream must not duck");
+        assert_eq!(gain_of(&d, 1), -18.0, "unprotected background media still ducks");
+        assert_eq!(gain_of(&d, 2), 0.0, "voice call stays full");
+
+        // Releasing protection restores standard Communication ducking on the game stream.
+        assert!(s.set_duck_protected(0, false));
+        assert_eq!(gain_of(&s.resolve(), 0), -18.0);
     }
 }

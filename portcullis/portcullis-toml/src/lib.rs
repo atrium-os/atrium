@@ -23,9 +23,10 @@ pub mod validate;
 pub use schema::{
     merge_capabilities,
     AppSection, Capabilities, FontsCap, GpuCaps, InputCaps, InstancesPolicy, Manifest,
-    NetworkCap, OpenMode, OpensSection, PoolSection, ResourcesSection, RestartPolicy, SetupSection,
-    SupervisionSection, WorkerSection, WorkerInput, WorkerLifetime, WorkerIsolation,
-    RolesSection, IpcSection, BackgroundSection, ResidentSection, ResidentStart, ResidentRestart,
+    NetworkCap, OpenMode, OpensSection, PerformanceSection, PoolSection, ResourcesSection,
+    RestartPolicy, SetupSection, SupervisionSection, WorkerSection, WorkerInput, WorkerLifetime,
+    WorkerIsolation, RolesSection, IpcSection, BackgroundSection, ResidentSection, ResidentStart,
+    ResidentRestart, APP_CATEGORIES, PERFORMANCE_PROFILES,
 };
 pub use validate::{validate, Report};
 pub use network::{Dest, Listen, ListenFrom, NetworkGrants, NetworkSpec, Outbound, Peer, Proto};

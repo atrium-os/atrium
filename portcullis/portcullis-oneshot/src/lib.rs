@@ -183,7 +183,7 @@ pub fn resolve_limits_noted(manifest: Option<&portcullis_toml::ResourcesSection>
         return Err("a memory limit is required and none was given (neither --memory nor \
                     the manifest's [resources].memory)".into());
     }
-    let limits = jaild::protocol::RctlLimits { memoryuse_mb: mem, pcpu: cpu };
+    let limits = jaild::protocol::RctlLimits { memoryuse_mb: mem, pcpu: cpu, ..Default::default() };
     if limits.is_empty() { return Ok((None, None)) }
     if !racct {
         if require_memory_limit {

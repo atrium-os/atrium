@@ -47,7 +47,7 @@ fn main() -> ExitCode {
     let reminders = std::sync::Arc::new(praeco::reminders::Mailbox::with_policy(
         registry.clone(),
         seat,
-        quiet,
+        quiet.clone(),
     ));
     let registry2 = registry.clone();
     let resolve = move |uid: u32| {
@@ -55,16 +55,37 @@ fn main() -> ExitCode {
             return Some((praeco::proto::SYSTEM_USER.to_string(), name.clone()));
         }
         let reg = portcullis_peer::AppRegistry::load(&registry2).ok()?;
-        reg.resolve(uid).map(|(u, a)| (u.to_string(), a.to_string()))
+        let (u, a) = reg.resolve(uid)?;
+        if u == praeco::proto::SYSTEM_USER {
+            return None;
+        }
+        Some((u.to_string(), a.to_string()))
     };
     let reg2 = registry.clone();
     let persona_of = move |uid: u32| {
         let reg = portcullis_peer::AppRegistry::load(&reg2).ok()?;
         reg.persona(uid).flatten().map(str::to_string)
     };
+    let moderamen_uid = match std::env::var("PRAECO_MODERAMEN_UID") {
+        Ok(v) if !v.trim().is_empty() => v.trim().parse::<u32>().ok(),
+        _ => portcullis_peer::account_uid("_moderamen")
+            .ok()
+            .flatten()
+            .or(Some(praeco::proto::DEFAULT_MODERAMEN_UID)),
+    };
     let act = std::env::var("PRAECO_FRESCOD_ACTIVATION").unwrap_or_else(|_| "/var/run/atrium/fresco-activation.sock".into());
     let gate = tabula::gate::Frescod::new(&act);
     let shared = praeco::server::Shared::with(Box::new(resolve), subscribers, Box::new(persona_of), Box::new(gate));
+    shared.set_quiet_policy_path(quiet);
+    shared.set_moderamen_uid(moderamen_uid);
+    reminders.attach_shared(&shared);
+    {
+        let shared_sweep = shared.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            shared_sweep.sweep_expired(std::time::Instant::now());
+        });
+    }
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let Ok((uid, _)) = portcullis_peer::uid_gid(stream.as_raw_fd()) else { continue };

@@ -18,6 +18,15 @@ pub use fresco_protocol::{WmDisplayMode, WmOutput, WmPad, WmSurfaceInfo};
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Side { RightOf, LeftOf, Above, Below }
 
+/// Manual Game Mode action requested over `forum-ctl` (`docs/spec/game-mode.md` §2.3).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum GameModeCommand {
+    Toggle,
+    On,
+    Off,
+    Status,
+}
+
 impl std::str::FromStr for Side {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, String> {
@@ -212,6 +221,8 @@ pub enum Intent {
     GetAppMenu,
     /// User picked entry `index` of menu section `menu` in `app_id`'s app menu bar.
     PickAppMenu { app_id: String, menu: u32, index: u32 },
+    /// Toggle, enable, disable, or query Game Mode (`docs/spec/game-mode.md` §2.3).
+    GameMode { action: GameModeCommand },
 }
 
 /// Dock visibility mode (docs/design/atrium-visual-language.md §14.4).
@@ -642,6 +653,8 @@ pub enum Reply {
     DockMode { mode: DockMode },
     /// Focused application's menu bar — answer to `GetAppMenu`.
     AppMenu { menu: Option<AppMenuBar> },
+    /// Game Mode lease state — answer to `GameMode`.
+    GameMode { active: bool, manual: bool, surface_id: u32, output_id: u32 },
 }
 
 /// Encode a message for the wire.
@@ -711,7 +724,9 @@ mod tests {
                   Intent::GetDockMode, Intent::SetDockMode { mode: DockMode::Always },
                   Intent::DockOverlay { surface_id: 4, w_pt: 337, h_pt: 62, margin_pt: 11 },
                   Intent::DockReveal { show: true },
-                  Intent::GetAppMenu, Intent::PickAppMenu { app_id: "org.atrium.write".into(), menu: 0, index: 1 }] {
+                  Intent::GetAppMenu, Intent::PickAppMenu { app_id: "org.atrium.write".into(), menu: 0, index: 1 },
+                  Intent::GameMode { action: GameModeCommand::Toggle },
+                  Intent::GameMode { action: GameModeCommand::Status }] {
             let b = encode(&i).unwrap();
             assert_eq!(decode::<Intent>(&b).unwrap(), i);
         }
@@ -741,6 +756,8 @@ mod tests {
     fn replies_round_trip() {
         let r = Reply::Surfaces { surfaces: Vec::new(), focus: 3 };
         assert_eq!(decode::<Reply>(&encode(&r).unwrap()).unwrap(), r);
+        let gm = Reply::GameMode { active: true, manual: true, surface_id: 5, output_id: 1 };
+        assert_eq!(decode::<Reply>(&encode(&gm).unwrap()).unwrap(), gm);
         assert_eq!(decode::<Reply>(&encode(&Reply::Ack).unwrap()).unwrap(), Reply::Ack);
         let m = WmDisplayMode { width: 1920, height: 1080, refresh_mhz: 60000, preferred: true };
         let r = Reply::DisplayModes { modes: vec![m], current: 0 };
@@ -759,7 +776,8 @@ mod tests {
         for i in [Intent::ListSurfaces, Intent::Focus { surface_id: 1 }, Intent::ReserveTop { pt: 30 },
                   Intent::ReserveBottom { pt: 200 }, Intent::DockOverlay { surface_id: 2, w_pt: 300, h_pt: 62, margin_pt: 11 },
                   Intent::DockReveal { show: true }, Intent::TakeBackPad { device_id: 0 }, Intent::WaitAppsKey,
-                  Intent::ToggleZoom, Intent::MoveToNextMonitor] {
+                  Intent::ToggleZoom, Intent::MoveToNextMonitor,
+                  Intent::GameMode { action: GameModeCommand::Toggle }] {
             assert!(!settings_intent(&i), "{i:?}");
         }
         let r = Reply::Appearance { dark: true, text_size_milli: 1300 };

@@ -14,6 +14,7 @@
 pub mod app;
 pub mod capability;
 pub mod daemon;
+pub mod gamemode;
 pub mod grant;
 pub mod identity;
 pub mod media;

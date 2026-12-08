@@ -3450,7 +3450,7 @@ mod tests {
             r.network = NetworkConfig::Isolated;
             r.devfs_ruleset = 22;
             r.syscall_profile = Some("develop".into());
-            r.rctl = Some(RctlLimits { memoryuse_mb: Some(4096), pcpu: Some(400) });
+            r.rctl = Some(RctlLimits { memoryuse_mb: Some(4096), pcpu: Some(400), ..Default::default() });
             r.mounts = vec![
                 m("/var/db/atrium/fabrica/edit-r1/src", "/build/src", MountKind::RoNullfs, true),
                 m("/var/db/atrium/fabrica/edit-r1/vendor", "/build/vendor", MountKind::RoNullfs, true),

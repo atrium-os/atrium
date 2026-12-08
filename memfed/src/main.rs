@@ -15,7 +15,18 @@
 //! would kill it) — an over-budget jail is *frozen* at its current use, to converge
 //! down as it shrinks or memoryd reaps, not killed outright.
 
+use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 fn arg(flag: &str, default: &str) -> String {
     let a: Vec<String> = std::env::args().collect();
@@ -96,8 +107,34 @@ fn jail_full_ns() -> std::collections::HashMap<i32, u64> {
 // jailed memfed (which can't run host `rctl -u`/`jls`, nor resolve sibling jids)
 // reads all its budgeting inputs from this one granted device. Layout MUST match
 // `struct pressure_jail_stat` / `struct pressure_snapshot` in <sys/pressure.h>.
+//
+// KERNEL PREREQUISITE (freebsd-src kernel source is outside this workspace):
+// `/dev/pressure` currently exposes a fixed `PRESSURE_MAX_JAILS = 16` static
+// array without recycling slots from destroyed ephemeral jails. Once >16 jails
+// exist (or churn fills all 16 slots), `s.njails >= PRESSURE_MAX_JAILS` causes
+// later jails (including Tier U0 game / worker jails) to drop from `PRESSURE_GET`.
+// Kernel `kern_pressure.c` + `<sys/pressure.h>` must reclaim exited-jail slots on
+// jail teardown and raise/expand the slot cap. Userspace detects saturation here
+// and warns loudly.
 const PRESSURE_MAX_JAILS: usize = 16;
 const PRESSURE_JAIL_NAME: usize = 64;
+static PRESSURE_SATURATED_WARNED: AtomicBool = AtomicBool::new(false);
+
+fn check_pressure_saturation(njails: u32) -> bool {
+    let saturated = (njails as usize) >= PRESSURE_MAX_JAILS;
+    if saturated {
+        if !PRESSURE_SATURATED_WARNED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "memfed: WARNING /dev/pressure reached {PRESSURE_MAX_JAILS}-jail static slot cap \
+                 (njails={njails}); new jails may be omitted until kernel kern_pressure.c slot \
+                 reclamation and cap lift land"
+            );
+        }
+    } else {
+        PRESSURE_SATURATED_WARNED.store(false, Ordering::Relaxed);
+    }
+    saturated
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -146,7 +183,7 @@ impl Pressure {
         let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY) };
         if fd < 0 { None } else { Some(Pressure { fd }) }
     }
-    fn read(&self) -> Option<std::collections::HashMap<String, (u64, u64)>> {
+    fn read(&self) -> Option<(std::collections::HashMap<String, (u64, u64)>, bool)> {
         let mut s: PressureSnapshot = unsafe { std::mem::zeroed() };
         let r = unsafe {
             libc::ioctl(self.fd, pressure_get_ioctl(), &mut s as *mut PressureSnapshot)
@@ -154,6 +191,7 @@ impl Pressure {
         if r < 0 {
             return None;
         }
+        let saturated = check_pressure_saturation(s.njails);
         let mut map = std::collections::HashMap::new();
         for i in 0..(s.njails as usize).min(PRESSURE_MAX_JAILS) {
             let j = &s.jails[i];
@@ -161,7 +199,7 @@ impl Pressure {
             let name = String::from_utf8_lossy(&j.name[..end]).into_owned();
             map.insert(name, (j.memoryuse / (1024 * 1024), j.full_ns));
         }
-        Some(map)
+        Some((map, saturated))
     }
 }
 impl Drop for Pressure {
@@ -388,17 +426,22 @@ fn set_cap(broker: Option<&str>, name: &str, cap: u64) {
 /// water-fill the budget (a thrashing jail's demand is boosted), and (if armed) set
 /// the per-jail RCTL caps. Returns the per-jail `full` snapshot to use as the next
 /// tick's baseline for the thrash delta.
-fn rebudget(jails: &[Jail], pools: &[Pool], budget: u64, headroom: u64, thrash_boost: u64,
-            prev_full: &std::collections::HashMap<String, u64>, armed: bool,
-            broker: Option<&str>, pressure: Option<&Pressure>)
-    -> std::collections::HashMap<String, u64>
-{
-    // ★ POOL MEMBERSHIP IS RESOLVED EVERY TICK, not configured. That is the
-    // whole point: these jails come and go with the documents that need them,
-    // so the federation has to look rather than be told. A member that
-    // vanished between ticks simply is not there next time — no bookkeeping
-    // to leak, and no stale name to cap.
-    let sensed = pressure.and_then(|p| p.read());
+fn rebudget(
+    base_jails: &[Jail],
+    pools: &[Pool],
+    overrides: &BTreeMap<String, EffectiveWeightOverride>,
+    budget: u64,
+    headroom: u64,
+    thrash_boost: u64,
+    prev_full: &std::collections::HashMap<String, u64>,
+    armed: bool,
+    broker: Option<&str>,
+    pressure: Option<&Pressure>,
+) -> std::collections::HashMap<String, u64> {
+    let jails = merge_weight_overrides(base_jails, overrides);
+    let sensed_pair = pressure.and_then(|p| p.read());
+    let saturated = sensed_pair.as_ref().is_some_and(|(_, sat)| *sat);
+    let sensed = sensed_pair.map(|(m, _)| m);
     // Reuse the one snapshot for liveness, membership and budgeting.
     let live: Vec<String> = match &sensed {
         Some(m) => m.keys().cloned().collect(),
@@ -431,7 +474,7 @@ fn rebudget(jails: &[Jail], pools: &[Pool], budget: u64, headroom: u64, thrash_b
     // Every pool member is budgeted through its pool, so they enter the
     // water-fill as ONE entry carrying the pool's weight and the SUM of its
     // members' demand.
-    let mut all: Vec<Jail> = jails.to_vec();
+    let mut all: Vec<Jail> = jails.clone();
     for (pi, p) in pools.iter().enumerate() {
         all.push(Jail { name: format!("[pool {}*×{}]", p.prefix, members[pi].len()),
                         weight: p.weight, floor: p.floor });
@@ -440,11 +483,27 @@ fn rebudget(jails: &[Jail], pools: &[Pool], budget: u64, headroom: u64, thrash_b
     let pool_members = &members;
     // Sense RSS + per-jail `full` keyed by NAME. Primary path = one PRESSURE_GET on
     // /dev/pressure (the jailed governor read: no host rctl/jls, no sibling-jid
-    // resolution). Fallback (no device) = host `rctl -u` + the per-jail sysctl.
+    // resolution). Fallback (no device / saturated 16-jail slot table) preserves
+    // RSS lookup for explicit entries where host rctl is reachable.
     let (rss, cur_full): (Vec<u64>, std::collections::HashMap<String, u64>) =
         if let Some(ref m) = sensed {
-            (jails.iter().map(|j| m.get(&j.name).map(|&(r, _)| r).unwrap_or(0)).collect(),
-             jails.iter().filter_map(|j| m.get(&j.name).map(|&(_, f)| (j.name.clone(), f))).collect())
+            let rvec = jails
+                .iter()
+                .map(|j| {
+                    m.get(&j.name).map(|&(r, _)| r).unwrap_or_else(|| {
+                        if saturated && !j.name.starts_with("[pool ") {
+                            jail_rss_mib(&j.name)
+                        } else {
+                            0
+                        }
+                    })
+                })
+                .collect();
+            let fvec = jails
+                .iter()
+                .filter_map(|j| m.get(&j.name).map(|&(_, f)| (j.name.clone(), f)))
+                .collect();
+            (rvec, fvec)
         } else {
             let fns = jail_full_ns();
             (jails.iter().map(|j| jail_rss_mib(&j.name)).collect(),
@@ -593,14 +652,42 @@ fn main() {
         budget, headroom, thrash_boost, jails.len(),
         if interval > 0 { format!("daemon, re-budget every {}s", interval) } else { "one-shot".into() });
 
+    let ctl_state = Arc::new((Mutex::new(OverrideTable::default()), Condvar::new()));
+    let ctl_sock_opt = if has("--ctl-sock") {
+        Some(arg("--ctl-sock", DEFAULT_CTL_SOCK))
+    } else if interval > 0 || std::env::var_os("ATRIUM_MEMFED_SOCK").is_some() {
+        Some(ctl_sock_path())
+    } else {
+        None
+    };
+    if let Some(sock) = &ctl_sock_opt {
+        spawn_ctl_listener(Path::new(sock), Arc::clone(&ctl_state));
+    }
+
     let mut prev_full = std::collections::HashMap::new();
     loop {
-        prev_full = rebudget(&jails, &pools, budget, headroom, thrash_boost, &prev_full, armed,
+        let now = Instant::now();
+        let (overrides, next_expiry, generation) = {
+            let mut tbl = ctl_state.0.lock().unwrap_or_else(|e| e.into_inner());
+            let (ov, exp) = tbl.snapshot_active(now);
+            (ov, exp, tbl.generation)
+        };
+        prev_full = rebudget(&jails, &pools, &overrides, budget, headroom, thrash_boost, &prev_full, armed,
             broker.as_deref(), pressure.as_ref());
         if interval == 0 {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_secs(interval));
+        let mut wait_dur = Duration::from_secs(interval);
+        if let Some(exp) = next_expiry {
+            let rem = exp.saturating_duration_since(Instant::now());
+            if rem < wait_dur {
+                wait_dur = rem.max(Duration::from_millis(50));
+            }
+        }
+        let guard = ctl_state.0.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.generation == generation {
+            let _ = ctl_state.1.wait_timeout(guard, wait_dur);
+        }
     }
 }
 
@@ -773,5 +860,551 @@ mod pool_tests {
     fn degenerate_pools_do_not_panic() {
         assert!(split_pool(500, &[], &[]).is_empty());
         assert_eq!(split_pool(400, &[0, 0], &[0, 0]), vec![200, 200]);
+    }
+}
+
+const DEFAULT_CTL_SOCK: &str = "/var/run/atrium/memfed/memfed-ctl.sock";
+const MODERAMEN_UID_DEFAULT: u32 = 65059;
+const MAX_CTL_FRAME_BYTES: usize = 16 * 1024;
+const MAX_OVERRIDES_PER_LEASE: usize = 256;
+const MAX_CTL_CONNECTIONS: usize = 16;
+const CTL_IO_TIMEOUT: Duration = Duration::from_millis(1_000);
+
+fn ctl_sock_path() -> String {
+    match std::env::var("ATRIUM_MEMFED_SOCK") {
+        Ok(p) if !p.trim().is_empty() => p,
+        _ => DEFAULT_CTL_SOCK.to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum CtlRequest {
+    SetTierWeights {
+        lease_id: u64,
+        ttl_ms: u64,
+        overrides: Vec<JailWeightOverride>,
+    },
+    ClearTierWeights {
+        lease_id: u64,
+    },
+    Ping,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct JailWeightOverride {
+    jail_name: String,
+    #[serde(default)]
+    jail_gen: u64,
+    weight: f64,
+    #[serde(default)]
+    floor_mb: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum CtlReply {
+    Ok {
+        lease_id: u64,
+        expires_in_ms: u64,
+        active_overrides: usize,
+    },
+    Cleared {
+        lease_id: u64,
+    },
+    Pong,
+    Denied {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct EffectiveWeightOverride {
+    jail_gen: u64,
+    weight: f64,
+    floor_mb: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct WeightLeaseEntry {
+    expires_at: Instant,
+    overrides: Vec<JailWeightOverride>,
+}
+
+#[derive(Debug, Default)]
+struct OverrideTable {
+    generation: u64,
+    leases: BTreeMap<(u64, u64), WeightLeaseEntry>,
+}
+
+impl OverrideTable {
+    fn prune_expired(&mut self, now: Instant) -> bool {
+        let before = self.leases.len();
+        self.leases.retain(|_, v| v.expires_at > now);
+        if self.leases.len() != before {
+            self.generation = self.generation.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn set_lease(
+        &mut self,
+        conn_id: u64,
+        lease_id: u64,
+        ttl_ms: u64,
+        overrides: Vec<JailWeightOverride>,
+        now: Instant,
+    ) -> Result<(u64, usize), String> {
+        if overrides.len() > MAX_OVERRIDES_PER_LEASE {
+            return Err(format!("too many overrides ({} > {MAX_OVERRIDES_PER_LEASE})", overrides.len()));
+        }
+        for o in &overrides {
+            if !valid_jail_name(&o.jail_name) {
+                return Err(format!("invalid jail name {:?}", o.jail_name));
+            }
+            if !(o.weight.is_finite() && o.weight > 0.0 && o.weight <= 10_000.0) {
+                return Err(format!("invalid weight {} for {:?}", o.weight, o.jail_name));
+            }
+        }
+        let clamped_ms = if ttl_ms == 0 { 8_000 } else { ttl_ms.clamp(5_000, 10_000) };
+        self.prune_expired(now);
+        let count = overrides.len();
+        self.leases.insert(
+            (conn_id, lease_id),
+            WeightLeaseEntry {
+                expires_at: now + Duration::from_millis(clamped_ms),
+                overrides,
+            },
+        );
+        self.generation = self.generation.wrapping_add(1);
+        Ok((clamped_ms, count))
+    }
+
+    fn clear_lease(&mut self, conn_id: u64, lease_id: u64) -> bool {
+        if self.leases.remove(&(conn_id, lease_id)).is_some() {
+            self.generation = self.generation.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_conn(&mut self, conn_id: u64) -> bool {
+        let before = self.leases.len();
+        self.leases.retain(|&(cid, _), _| cid != conn_id);
+        if self.leases.len() != before {
+            self.generation = self.generation.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn snapshot_active(
+        &mut self,
+        now: Instant,
+    ) -> (BTreeMap<String, EffectiveWeightOverride>, Option<Instant>) {
+        self.prune_expired(now);
+        let mut out = BTreeMap::new();
+        let mut earliest: Option<Instant> = None;
+        for entry in self.leases.values() {
+            earliest = Some(match earliest {
+                Some(t) => t.min(entry.expires_at),
+                None => entry.expires_at,
+            });
+            for o in &entry.overrides {
+                out.insert(
+                    o.jail_name.clone(),
+                    EffectiveWeightOverride {
+                        jail_gen: o.jail_gen,
+                        weight: o.weight,
+                        floor_mb: o.floor_mb,
+                    },
+                );
+            }
+        }
+        (out, earliest)
+    }
+}
+
+fn valid_jail_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+/// Overlay transient Game Mode tier weights/floors onto configured base jails
+/// without erasing or permanently mutating baseline weights/floors.
+fn merge_weight_overrides(
+    base_jails: &[Jail],
+    overrides: &BTreeMap<String, EffectiveWeightOverride>,
+) -> Vec<Jail> {
+    let mut out = Vec::with_capacity(base_jails.len() + overrides.len());
+    let mut seen = HashMap::new();
+    for j in base_jails {
+        let mut eff = j.clone();
+        if let Some(ov) = overrides.get(&j.name) {
+            eff.weight = ov.weight;
+            if let Some(f) = ov.floor_mb {
+                eff.floor = f;
+            }
+        }
+        seen.insert(eff.name.clone(), ());
+        out.push(eff);
+    }
+    for (name, ov) in overrides {
+        if !seen.contains_key(name) {
+            out.push(Jail {
+                name: name.clone(),
+                weight: ov.weight,
+                floor: ov.floor_mb.unwrap_or(0),
+            });
+        }
+    }
+    out
+}
+
+fn read_ctl_frame<R: Read>(r: &mut R) -> std::io::Result<Option<Vec<u8>>> {
+    let mut hdr = [0u8; 4];
+    match r.read(&mut hdr)? {
+        0 => return Ok(None),
+        n if n < 4 => r.read_exact(&mut hdr[n..])?,
+        _ => {}
+    }
+    let len = u32::from_le_bytes(hdr) as usize;
+    if len == 0 || len > MAX_CTL_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("ctl frame length {len} out of 1..={MAX_CTL_FRAME_BYTES}"),
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)?;
+    Ok(Some(buf))
+}
+
+fn write_ctl_frame<W: Write>(w: &mut W, reply: &CtlReply) -> std::io::Result<()> {
+    let body = serde_json::to_vec(reply).map_err(std::io::Error::other)?;
+    if body.len() > MAX_CTL_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "outbound ctl frame oversize",
+        ));
+    }
+    let hdr = (body.len() as u32).to_le_bytes();
+    w.write_all(&hdr)?;
+    w.write_all(&body)?;
+    w.flush()
+}
+
+fn expected_moderamen_uid() -> u32 {
+    if let Ok(val) = std::env::var("ATRIUM_MODERAMEN_UID") {
+        if let Ok(uid) = val.trim().parse::<u32>() {
+            return uid;
+        }
+    }
+    if let Ok(cname) = std::ffi::CString::new("_moderamen") {
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut buf = [0u8; 4096];
+        let mut res = std::ptr::null_mut();
+        // SAFETY: cname is NUL-terminated; pwd, buf, and res remain valid across getpwnam_r.
+        let rc = unsafe {
+            libc::getpwnam_r(
+                cname.as_ptr(),
+                &mut pwd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut res,
+            )
+        };
+        if rc == 0 && !res.is_null() {
+            return unsafe { (*res).pw_uid };
+        }
+    }
+    MODERAMEN_UID_DEFAULT
+}
+
+#[cfg(target_os = "linux")]
+fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
+    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: cred and len point to initialized stack storage for SO_PEERCRED.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if rc < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(cred.uid)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    // SAFETY: stream holds an open Unix socket fd and uid/gid point to valid stack slots.
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+    if rc < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(uid)
+    }
+}
+
+fn is_authorized_peer_uid(uid: u32) -> bool {
+    let self_uid = unsafe { libc::geteuid() };
+    uid == 0 || uid == self_uid || uid == expected_moderamen_uid()
+}
+
+fn handle_ctl_client(
+    mut stream: UnixStream,
+    conn_id: u64,
+    state: Arc<(Mutex<OverrideTable>, Condvar)>,
+    allow_uid: impl FnOnce(u32) -> bool,
+) {
+    let _ = stream.set_read_timeout(Some(CTL_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CTL_IO_TIMEOUT));
+
+    match peer_uid(&stream) {
+        Ok(uid) if allow_uid(uid) => {}
+        Ok(uid) => {
+            let _ = write_ctl_frame(
+                &mut stream,
+                &CtlReply::Denied {
+                    reason: format!("unauthorized peer uid {uid}"),
+                },
+            );
+            return;
+        }
+        Err(e) => {
+            let _ = write_ctl_frame(
+                &mut stream,
+                &CtlReply::Denied {
+                    reason: format!("peer credential check failed: {e}"),
+                },
+            );
+            return;
+        }
+    }
+
+    loop {
+        let frame = match read_ctl_frame(&mut stream) {
+            Ok(Some(f)) => f,
+            Ok(None) | Err(_) => break,
+        };
+        let req: CtlRequest = match serde_json::from_slice(&frame) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = write_ctl_frame(
+                    &mut stream,
+                    &CtlReply::Denied {
+                        reason: format!("malformed request: {e}"),
+                    },
+                );
+                break;
+            }
+        };
+
+        let mut wake = false;
+        let reply = match req {
+            CtlRequest::Ping => CtlReply::Pong,
+            CtlRequest::SetTierWeights {
+                lease_id,
+                ttl_ms,
+                overrides,
+            } => {
+                let mut tbl = state.0.lock().unwrap_or_else(|e| e.into_inner());
+                match tbl.set_lease(conn_id, lease_id, ttl_ms, overrides, Instant::now()) {
+                    Ok((expires_in_ms, active_overrides)) => {
+                        wake = true;
+                        CtlReply::Ok {
+                            lease_id,
+                            expires_in_ms,
+                            active_overrides,
+                        }
+                    }
+                    Err(reason) => CtlReply::Denied { reason },
+                }
+            }
+            CtlRequest::ClearTierWeights { lease_id } => {
+                let mut tbl = state.0.lock().unwrap_or_else(|e| e.into_inner());
+                if tbl.clear_lease(conn_id, lease_id) {
+                    wake = true;
+                }
+                CtlReply::Cleared { lease_id }
+            }
+        };
+        if wake {
+            state.1.notify_all();
+        }
+        if write_ctl_frame(&mut stream, &reply).is_err() {
+            break;
+        }
+    }
+
+    let mut tbl = state.0.lock().unwrap_or_else(|e| e.into_inner());
+    if tbl.clear_conn(conn_id) {
+        state.1.notify_all();
+    }
+}
+
+fn spawn_ctl_listener(sock: &Path, state: Arc<(Mutex<OverrideTable>, Condvar)>) {
+    if let Some(parent) = sock.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::remove_file(sock);
+    let listener = match UnixListener::bind(sock) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("memfed: bind ctl socket {}: {e}", sock.display());
+            return;
+        }
+    };
+    let _ = std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o666));
+    eprintln!("memfed: listening for tier-weight leases on {}", sock.display());
+
+    std::thread::spawn(move || {
+        let next_conn = AtomicU64::new(1);
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        for stream in listener.incoming().flatten() {
+            if active_conns.load(Ordering::Acquire) >= MAX_CTL_CONNECTIONS {
+                let mut s = stream;
+                let _ = write_ctl_frame(
+                    &mut s,
+                    &CtlReply::Denied {
+                        reason: "ctl connection limit reached".into(),
+                    },
+                );
+                continue;
+            }
+            let conn_id = next_conn.fetch_add(1, Ordering::Relaxed);
+            let st = Arc::clone(&state);
+            let ac = Arc::clone(&active_conns);
+            ac.fetch_add(1, Ordering::Release);
+            std::thread::spawn(move || {
+                handle_ctl_client(stream, conn_id, st, is_authorized_peer_uid);
+                ac.fetch_sub(1, Ordering::Release);
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod ctl_tests {
+    use super::*;
+
+    fn send_ctl(stream: &mut UnixStream, req: &CtlRequest) -> std::io::Result<CtlReply> {
+        let body = serde_json::to_vec(req).unwrap();
+        stream.write_all(&(body.len() as u32).to_le_bytes())?;
+        stream.write_all(&body)?;
+        stream.flush()?;
+        let raw = read_ctl_frame(stream)?.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof reading reply")
+        })?;
+        Ok(serde_json::from_slice(&raw).unwrap())
+    }
+
+    #[test]
+    fn unauthorized_peer_is_denied_and_authorized_peer_roundtrips_and_eof_clears() {
+        let state = Arc::new((Mutex::new(OverrideTable::default()), Condvar::new()));
+
+        // Unauthorized peer gets Denied immediately and mutates nothing.
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let st1 = Arc::clone(&state);
+        let h1 = std::thread::spawn(move || handle_ctl_client(a, 1, st1, |_| false));
+        let raw = read_ctl_frame(&mut b).unwrap().unwrap();
+        let reply: CtlReply = serde_json::from_slice(&raw).unwrap();
+        assert!(matches!(reply, CtlReply::Denied { .. }), "{reply:?}");
+        h1.join().unwrap();
+
+        // Authorized peer sets weights, validates merge, then EOF reverts leases cleanly.
+        let (c, mut d) = UnixStream::pair().unwrap();
+        let st2 = Arc::clone(&state);
+        let h2 = std::thread::spawn(move || handle_ctl_client(c, 2, st2, |_| true));
+
+        assert!(matches!(send_ctl(&mut d, &CtlRequest::Ping).unwrap(), CtlReply::Pong));
+
+        let resp = send_ctl(
+            &mut d,
+            &CtlRequest::SetTierWeights {
+                lease_id: 99,
+                ttl_ms: 8_000,
+                overrides: vec![
+                    JailWeightOverride {
+                        jail_name: "app-game--0".into(),
+                        jail_gen: 3,
+                        weight: 100.0,
+                        floor_mb: Some(2048),
+                    },
+                    JailWeightOverride {
+                        jail_name: "app-bg--1".into(),
+                        jail_gen: 4,
+                        weight: 0.25,
+                        floor_mb: Some(128),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            resp,
+            CtlReply::Ok { lease_id: 99, expires_in_ms: 8_000, active_overrides: 2 }
+        ));
+
+        {
+            let mut tbl = state.0.lock().unwrap();
+            let (ov, _) = tbl.snapshot_active(Instant::now());
+            let base = vec![Jail { name: "app-bg--1".into(), weight: 2.0, floor: 512 }];
+            let merged = merge_weight_overrides(&base, &ov);
+            assert_eq!(merged.len(), 2);
+            let bg = merged.iter().find(|j| j.name == "app-bg--1").unwrap();
+            assert_eq!((bg.weight, bg.floor), (0.25, 128));
+            let game = merged.iter().find(|j| j.name == "app-game--0").unwrap();
+            assert_eq!((game.weight, game.floor), (100.0, 2048));
+        }
+
+        // Invalid jail name / non-finite weight refused without wiping valid lease.
+        let bad = send_ctl(
+            &mut d,
+            &CtlRequest::SetTierWeights {
+                lease_id: 100,
+                ttl_ms: 6_000,
+                overrides: vec![JailWeightOverride {
+                    jail_name: "../evil".into(),
+                    jail_gen: 1,
+                    weight: 1.0,
+                    floor_mb: None,
+                }],
+            },
+        )
+        .unwrap();
+        assert!(matches!(bad, CtlReply::Denied { .. }));
+
+        // Closing socket (EOF) immediately revokes connection's leases.
+        drop(d);
+        h2.join().unwrap();
+        let mut tbl = state.0.lock().unwrap();
+        let (ov_after, _) = tbl.snapshot_active(Instant::now());
+        assert!(ov_after.is_empty(), "EOF must clear transient tier weight leases");
+    }
+
+    #[test]
+    fn pressure_slot_cap_guard_detects_saturation() {
+        PRESSURE_SATURATED_WARNED.store(false, Ordering::Relaxed);
+        assert!(!check_pressure_saturation(15));
+        assert!(check_pressure_saturation(16));
+        assert!(!check_pressure_saturation(8));
     }
 }

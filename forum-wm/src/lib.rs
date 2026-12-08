@@ -227,7 +227,11 @@ fn rect_for(screen: &Screen, role: WmRole) -> WmRect {
             let (dw, dh) = (screen.px(480), screen.px(320));
             WmRect { x: wa.x + (wa.w - dw) / 2, y: wa.y + (wa.h - dh) / 2, w: dw, h: dh }
         }
-        WmRole::Hud | WmRole::Chrome => {
+        WmRole::Hud => {
+            let h = screen.px(if screen.bar_h > 0 { screen.bar_h } else { 38 });
+            WmRect { x: screen.rect.x, y: screen.rect.y, w: screen.rect.w, h }
+        }
+        WmRole::Chrome => {
             WmRect { x: screen.rect.x, y: screen.rect.y, w: screen.rect.w, h: screen.px(screen.bar_h) }
         }
         // The default corner and aspect; `Wm` places it by the player's
@@ -240,6 +244,25 @@ fn rect_for(screen: &Screen, role: WmRole) -> WmRect {
             WmRect { x: screen.rect.x + x, y: screen.rect.y + y, w, h }
         }
     }
+}
+
+fn rect_for_surface(screen: &Screen, s: &WmSurfaceInfo) -> WmRect {
+    if s.role == WmRole::Hud && s.min_size != (0, 0) {
+        let pw = screen
+            .px(s.min_size.0.min(i32::MAX as u32) as i32)
+            .clamp(1, screen.rect.w.max(1));
+        let ph = screen
+            .px(s.min_size.1.min(i32::MAX as u32) as i32)
+            .clamp(1, screen.rect.h.max(1));
+        let margin = screen.px(12);
+        return WmRect {
+            x: screen.rect.x + (screen.rect.w - pw) / 2,
+            y: (screen.rect.y + margin).min(screen.rect.y + screen.rect.h - ph),
+            w: pw,
+            h: ph,
+        };
+    }
+    rect_for(screen, s.role)
 }
 
 /// Place the session's surfaces by role → the atomic layout + focus. A dialog
@@ -328,7 +351,7 @@ pub fn arrange_front(
         .iter()
         .map(|s| WmSlot {
             surface_id: s.surface_id,
-            rect: doc_rect.get(&s.surface_id).copied().unwrap_or_else(|| rect_for(screen, s.role)),
+            rect: doc_rect.get(&s.surface_id).copied().unwrap_or_else(|| rect_for_surface(screen, s)),
             layer: slot_layer(s, front, tiled),
         })
         .collect();
@@ -440,7 +463,7 @@ pub fn arrange_snapped(
                 }
                 // unsnapped documents are omitted → render-gated by the caller.
             }
-            r => slots.push(WmSlot { surface_id: s.surface_id, rect: rect_for(screen, r), layer: layer(r) }),
+            r => slots.push(WmSlot { surface_id: s.surface_id, rect: rect_for_surface(screen, s), layer: layer(r) }),
         }
     }
     WmDeclareLayoutPayload { slots, focus, focus_cause: 0 }
@@ -523,6 +546,7 @@ fn subtract(r: &WmRect, cut: &WmRect) -> Vec<WmRect> {
 /// scale <identity> <thousandths>
 /// set <identity>@<x>,<y>:<w>x<h> ... [mirror <identity>=<source> ...]
 /// ```
+pub mod game_mode;
 pub mod media;
 pub mod status;
 
@@ -825,7 +849,7 @@ pub mod displays {
 }
 
 pub mod daemon {
-    use super::{arrange, arrange_for, arrange_snapped, rendering_decisions, resolve_focus, Screen, Snap};
+    use super::{arrange, arrange_snapped, rendering_decisions, resolve_focus, Screen, Snap};
     use fresco_protocol::{WmDeclareLayoutPayload, WmOutput, WmOutputPlacement, WmRect, WmRole, WmSetRenderingPayload, WmSlot, WmSurfaceInfo};
     use std::cell::RefCell;
     use portcullis_peer::AppRegistry;
@@ -930,6 +954,11 @@ pub mod daemon {
         /// Take a pad back from its holder, 0 every held one
         /// (OP_WM_PAD_RELEASE, fresco-capabilities.md §4).
         fn pad_release(&mut self, device_id: u32) -> io::Result<()>;
+        /// Read-only F6 / slot-cadence activity signal from frescod
+        /// (`game-mode.md` §2.3, never keyed on `OP_WM_SET_RENDERING`).
+        fn game_activity(&mut self) -> io::Result<Vec<fresco_protocol::WmWindowActivity>> {
+            Ok(Vec::new())
+        }
     }
 
     /// A window spanning a group of monitors, as frescod granted it.
@@ -1034,12 +1063,29 @@ pub mod daemon {
         dock_preview_until: std::cell::Cell<Option<std::time::Instant>>,
         /// Last declared slot rects + monitor scale for pointer hit-mapping.
         last_slots: std::cell::RefCell<Vec<(u32, WmRect, u32)>>,
+        /// Target output id for `WmRole::Hud` pills and Game Mode Tier 1/2
+        /// toasts (extending `mons.first()` pinning; `game-mode.md` §§7, 9.3).
+        pub hud_output: Option<u32>,
+        /// Game Mode lease controller (`forum-wm -> moderamend`).
+        pub game_mode: super::game_mode::GameModeController,
+        /// Curia › Game Mode auto-detect setting (default on).
+        pub game_mode_auto_detect: bool,
+        /// Per-app Game Mode policy overrides (`Auto | Always | Never`).
+        pub game_mode_policy: HashMap<String, super::game_mode::AppGameModePolicy>,
+        /// Apps with user-consented signed manifest Game Mode hints.
+        pub game_mode_consented_hints: HashSet<String>,
+        /// Active seat file path (defaults to `ACTIVE_SESSION`; overridable in tests).
+        pub seat_path: Option<String>,
     }
 
     pub use forum_ctl::Side;
 
     impl Wm {
         pub fn new(screen: Screen) -> Self {
+            Self::new_with_moderamen(screen, Box::new(super::game_mode::NullModeramenSink))
+        }
+
+        pub fn new_with_moderamen(screen: Screen, sink: Box<dyn super::game_mode::ModeramenSink>) -> Self {
             Wm {
                 screen,
                 focus_intent: None,
@@ -1070,6 +1116,12 @@ pub mod daemon {
                 dock_pinned_open: false,
                 dock_preview_until: std::cell::Cell::new(None),
                 last_slots: RefCell::new(Vec::new()),
+                hud_output: None,
+                game_mode: super::game_mode::GameModeController::new(sink),
+                game_mode_auto_detect: true,
+                game_mode_policy: HashMap::new(),
+                game_mode_consented_hints: HashSet::new(),
+                seat_path: None,
             }
         }
 
@@ -1082,12 +1134,21 @@ pub mod daemon {
             v
         }
 
-        /// The monitor surface `s` shows on: chrome, hud and the wallpaper on
-        /// the primary; an app surface on its home if that monitor is here,
-        /// else on the primary.
+        /// The monitor surface `s` shows on: chrome and the wallpaper on the
+        /// primary; `Hud` and `Notification` target `self.hud_output` when set
+        /// and present, else the primary; an app surface on its home if that
+        /// monitor is here, else on the primary.
         pub fn monitor_of(&self, s: &WmSurfaceInfo, mons: &[WmOutput]) -> u64 {
             let primary = mons.first().map_or(0, |m| m.identity);
-            if matches!(s.role, WmRole::Chrome | WmRole::Hud | WmRole::Background | WmRole::Notification) {
+            if matches!(s.role, WmRole::Hud | WmRole::Notification) {
+                if let Some(target_out) = self.hud_output {
+                    if let Some(m) = mons.iter().find(|m| m.output == target_out) {
+                        return m.identity;
+                    }
+                }
+                return primary;
+            }
+            if matches!(s.role, WmRole::Chrome | WmRole::Background) {
                 return primary;
             }
             // Full screen on a monitor the app named (a slideshow on the
@@ -1369,6 +1430,8 @@ pub mod daemon {
             self.active = ws;
             self.focus_intent = None; // resolve focus within the newly-active space
             self.zoomed = None;       // a zoom belonged to the space we left
+            self.game_mode.on_space_switch();
+            self.hud_output = self.game_mode.active_output_id();
             let surfaces = conn.enumerate()?;
             self.declare(conn, &surfaces)?;
             Ok(Some(ws))
@@ -2042,21 +2105,49 @@ pub mod daemon {
             l
         }
 
+        fn fullscreen_with_overlays(
+            screen: &Screen,
+            active: &[WmSurfaceInfo],
+            fs_id: u32,
+        ) -> WmDeclareLayoutPayload {
+            let overlays: Vec<&WmSurfaceInfo> = active
+                .iter()
+                .filter(|s| matches!(s.role, WmRole::Hud | WmRole::Notification))
+                .collect();
+            if overlays.is_empty() {
+                return WmDeclareLayoutPayload {
+                    slots: vec![WmSlot { surface_id: fs_id, rect: screen.rect, layer: 0 }],
+                    focus: fs_id,
+                    focus_cause: 0,
+                };
+            }
+            let mut slots = Vec::with_capacity(1 + overlays.len());
+            for s in overlays {
+                slots.push(WmSlot {
+                    surface_id: s.surface_id,
+                    rect: super::rect_for_surface(screen, s),
+                    layer: super::layer(s.role),
+                });
+            }
+            // Place the fullscreen window below Hud (1) and Notification (-1)
+            // so Game Mode HUD pills and Tier 1/2 toasts render on output_id
+            // without being occluded behind the fullscreen surface.
+            slots.push(WmSlot { surface_id: fs_id, rect: screen.rect, layer: 2 });
+            slots.sort_by_key(|s| s.layer);
+            WmDeclareLayoutPayload { slots, focus: fs_id, focus_cause: 0 }
+        }
+
         fn layout_on_roles(&self, screen: &Screen, active: &[WmSurfaceInfo], focus_intent: Option<u32>)
             -> WmDeclareLayoutPayload
         {
             // A window the app put full screen (a slideshow) fills its
-            // monitor alone, as a zoom does.
+            // monitor alone, as a zoom does (keeping Hud/Notification overlays).
             if let Some(f) = active.iter().filter(|s| s.full_screen_on != 0 && s.role == WmRole::Document).map(|s| s.surface_id).max() {
-                return WmDeclareLayoutPayload { slots: vec![WmSlot { surface_id: f, rect: screen.rect, layer: 0 }], focus: f, focus_cause: 0 };
+                return Self::fullscreen_with_overlays(screen, active, f);
             }
             // Zoom wins: the zoomed surface alone fills the whole screen.
             if let Some(zid) = self.zoomed.filter(|z| active.iter().any(|s| s.surface_id == *z)) {
-                return WmDeclareLayoutPayload {
-                    slots: vec![WmSlot { surface_id: zid, rect: screen.rect, layer: 0 }],
-                    focus: zid,
-                    focus_cause: 0,
-                };
+                return Self::fullscreen_with_overlays(screen, active, zid);
             }
             // Snap: if any visible document is snapped, enter snap mode.
             if active.iter().any(|s| s.role == WmRole::Document && self.snapped.contains_key(&s.surface_id)) {
@@ -2068,6 +2159,48 @@ pub mod daemon {
                 self.front_doc.set(Some(f));
             }
             crate::arrange_front(screen, active, focus_intent, self.front_doc.get(), tiled)
+        }
+
+        /// Compute occlusion-driven rendering decisions independently per
+        /// monitor so fullscreen/stacked occlusion on Monitor 0 never gates
+        /// visible Tier U1 surfaces on Monitor 1 (`game-mode.md` §7.3).
+        pub fn rendering_decisions_for_monitors(
+            &self,
+            layout: &WmDeclareLayoutPayload,
+            active: &[WmSurfaceInfo],
+            mons: &[WmOutput],
+        ) -> Vec<WmSetRenderingPayload> {
+            if mons.len() <= 1 {
+                return rendering_decisions(layout);
+            }
+            let primary = mons.first().map_or(0, |m| m.identity);
+            let span_win = self.span_up.borrow().as_ref().map(|su| su.window);
+            let mut by_mon: HashMap<u64, Vec<WmSlot>> = HashMap::new();
+            let mut spanned_slots = Vec::new();
+            for slot in &layout.slots {
+                if span_win == Some(slot.surface_id) {
+                    spanned_slots.push(slot.clone());
+                    continue;
+                }
+                let mid = active
+                    .iter()
+                    .find(|s| s.surface_id == slot.surface_id)
+                    .map_or(primary, |s| self.monitor_of(s, mons));
+                by_mon.entry(mid).or_default().push(slot.clone());
+            }
+            let mut out = Vec::with_capacity(layout.slots.len());
+            for s in spanned_slots {
+                out.push(WmSetRenderingPayload { surface_id: s.surface_id, rendering: true });
+            }
+            for slots in by_mon.into_values() {
+                let sub_layout = WmDeclareLayoutPayload {
+                    slots,
+                    focus: layout.focus,
+                    focus_cause: layout.focus_cause,
+                };
+                out.extend(rendering_decisions(&sub_layout));
+            }
+            out
         }
 
         /// The space-aware placement step shared by every reconcile path:
@@ -2139,11 +2272,11 @@ pub mod daemon {
             let mut decisions = if let Some(did) = dock_id.filter(|_| !dock_visible) {
                 let mut vis_layout = layout.clone();
                 vis_layout.slots.retain(|s| s.surface_id != did);
-                let mut d = rendering_decisions(&vis_layout);
+                let mut d = self.rendering_decisions_for_monitors(&vis_layout, &active, &mons);
                 d.push(WmSetRenderingPayload { surface_id: did, rendering: false });
                 d
             } else {
-                let mut d = rendering_decisions(&layout); // occlusion among placed
+                let mut d = self.rendering_decisions_for_monitors(&layout, &active, &mons);
                 if let Some(did) = dock_id {
                     if let Some(entry) = d.iter_mut().find(|x| x.surface_id == did) {
                         entry.rendering = true;
@@ -2245,6 +2378,8 @@ pub mod daemon {
                 if ws != self.active && ws < self.spaces {
                     self.active = ws;
                     self.zoomed = None;
+                    self.game_mode.on_space_switch();
+                    self.hud_output = self.game_mode.active_output_id();
                 }
             }
             self.focus_intent = Some(id);
@@ -2302,6 +2437,193 @@ pub mod daemon {
                 }
             }
             self.declare(conn, &surfaces)
+        }
+
+        /// Whether the active seat exists, is valid, and is unlocked (`portcullis_peer::seat`).
+        ///
+        /// Fails closed (`false`) if `active-session` is missing/empty/oversized/malformed,
+        /// or if `session-locked` is unreadable/oversized/malformed or matches the active user.
+        pub fn is_seat_unlocked(&self) -> bool {
+            let path = self
+                .seat_path
+                .as_deref()
+                .unwrap_or(portcullis_peer::seat::ACTIVE_SESSION);
+            crate::is_seat_unlocked_at(path)
+        }
+
+        /// Resolve output_id (`WmOutput::output`, 0 when single/headless) for `surface`.
+        pub fn output_id_of(&self, surface: &WmSurfaceInfo, mons: &[WmOutput]) -> u32 {
+            if mons.is_empty() {
+                return 0;
+            }
+            let mid = self.monitor_of(surface, mons);
+            mons.iter().find(|m| m.identity == mid).map_or(0, |m| m.output)
+        }
+
+        /// Frame period in microseconds for `output_id` (default 16_667 us for 60 Hz).
+        pub fn target_period_us_of(&self, output_id: u32, mons: &[WmOutput]) -> u64 {
+            let refresh_mhz = mons
+                .iter()
+                .find(|m| m.output == output_id)
+                .or_else(|| mons.first())
+                .map(|m| m.refresh_mhz)
+                .unwrap_or(0);
+            if refresh_mhz == 0 {
+                16_667
+            } else {
+                1_000_000_000 / u64::from(refresh_mhz)
+            }
+        }
+
+        /// Build authoritative WM focus/fullscreen/eligibility context for Game Mode.
+        pub fn build_focus_context(
+            &self,
+            conn: &mut impl FrescoConn,
+            surfaces: &[WmSurfaceInfo],
+            seat_unlocked: bool,
+        ) -> super::game_mode::FocusContext {
+            let active: Vec<WmSurfaceInfo> = surfaces
+                .iter()
+                .filter(|s| shown_in_space(s, &self.assignment, self.active))
+                .cloned()
+                .collect();
+            let mons = self.monitors();
+            let layout = self.layout_active(&active);
+            let focus = layout.focus;
+            let active_surfaces: Vec<u32> = active.iter().map(|s| s.surface_id).collect();
+            let Some(s) = active.iter().find(|s| s.surface_id == focus) else {
+                return super::game_mode::FocusContext {
+                    focused_surface_id: 0,
+                    focused_uid: 0,
+                    focused_app_id: String::new(),
+                    focused_output_id: 0,
+                    target_period_us: self.target_period_us_of(0, &mons),
+                    true_fullscreen: false,
+                    app_policy: super::game_mode::AppGameModePolicy::Auto,
+                    consented_manifest_hint: false,
+                    auto_detect_enabled: self.game_mode_auto_detect,
+                    f6_or_high_cadence: false,
+                    pad_claimed: false,
+                    seat_unlocked,
+                    active_surfaces,
+                };
+            };
+            let app_id = self
+                .registry
+                .resolve(s.owner_uid)
+                .map(|(_, a)| a.to_string())
+                .unwrap_or_else(|| s.owner_app.clone());
+            let output_id = self.output_id_of(s, &mons);
+            let target_period_us = self.target_period_us_of(output_id, &mons);
+            let true_fullscreen = super::game_mode::is_true_fullscreen(s, self.zoomed, &mons);
+            let app_policy = self
+                .game_mode_policy
+                .get(&app_id)
+                .copied()
+                .unwrap_or_default();
+            let consented_manifest_hint = self.game_mode_consented_hints.contains(&app_id);
+            let pad_claimed = conn
+                .pads()
+                .map(|pads| pads.iter().any(|p| p.held_by == s.surface_id))
+                .unwrap_or(false);
+            let f6_or_high_cadence = if true_fullscreen && self.game_mode_auto_detect {
+                conn.game_activity()
+                    .map(|acts| super::game_mode::has_f6_or_high_cadence(s, &acts))
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            super::game_mode::FocusContext {
+                focused_surface_id: s.surface_id,
+                focused_uid: s.owner_uid,
+                focused_app_id: app_id,
+                focused_output_id: output_id,
+                target_period_us,
+                true_fullscreen,
+                app_policy,
+                consented_manifest_hint,
+                auto_detect_enabled: self.game_mode_auto_detect,
+                f6_or_high_cadence,
+                pad_claimed,
+                seat_unlocked,
+                active_surfaces,
+            }
+        }
+
+        fn apply_hud_output_after_game_mode(
+            &mut self,
+            conn: &mut impl FrescoConn,
+            surfaces: &[WmSurfaceInfo],
+        ) -> io::Result<()> {
+            let next_out = self.game_mode.active_output_id();
+            if next_out != self.hud_output {
+                self.hud_output = next_out;
+                if surfaces
+                    .iter()
+                    .any(|s| matches!(s.role, WmRole::Hud | WmRole::Notification))
+                {
+                    self.declare(conn, surfaces)?;
+                }
+            }
+            Ok(())
+        }
+
+        /// Reconcile Game Mode Focus Lease, heartbeat, focus-loss debounce, and HUD target.
+        pub fn sync_game_mode(
+            &mut self,
+            conn: &mut impl FrescoConn,
+            now: std::time::Instant,
+        ) -> io::Result<super::game_mode::GameModeStatus> {
+            let seat_unlocked = self.is_seat_unlocked();
+            if !seat_unlocked {
+                self.game_mode.on_seat_locked();
+                let next_out = self.game_mode.active_output_id();
+                if next_out != self.hud_output {
+                    self.hud_output = next_out;
+                    let surfaces = conn.enumerate()?;
+                    if surfaces
+                        .iter()
+                        .any(|s| matches!(s.role, WmRole::Hud | WmRole::Notification))
+                    {
+                        self.declare(conn, &surfaces)?;
+                    }
+                }
+                return Ok(self.game_mode.status());
+            }
+            let surfaces = conn.enumerate()?;
+            let ctx = self.build_focus_context(conn, &surfaces, seat_unlocked);
+            let status = self.game_mode.tick(&ctx, now);
+            self.apply_hud_output_after_game_mode(conn, &surfaces)?;
+            Ok(status)
+        }
+
+        /// Toggle Game Mode manually (`Super+G` / `forum-ctl game-mode`).
+        pub fn toggle_game_mode(
+            &mut self,
+            conn: &mut impl FrescoConn,
+            now: std::time::Instant,
+        ) -> io::Result<super::game_mode::GameModeStatus> {
+            let seat_unlocked = self.is_seat_unlocked();
+            let surfaces = conn.enumerate()?;
+            let ctx = self.build_focus_context(conn, &surfaces, seat_unlocked);
+            let status = self.game_mode.toggle_manual(&ctx, now);
+            self.apply_hud_output_after_game_mode(conn, &surfaces)?;
+            Ok(status)
+        }
+
+        /// Explicitly force Game Mode on or off (`forum-ctl game-mode on|off`).
+        pub fn set_game_mode(
+            &mut self,
+            conn: &mut impl FrescoConn,
+            on: bool,
+            now: std::time::Instant,
+        ) -> io::Result<super::game_mode::GameModeStatus> {
+            let seat_unlocked = self.is_seat_unlocked();
+            let surfaces = conn.enumerate()?;
+            let ctx = self.build_focus_context(conn, &surfaces, seat_unlocked);
+            let status = self.game_mode.set_manual(on, &ctx, now);
+            self.apply_hud_output_after_game_mode(conn, &surfaces)?;
+            Ok(status)
         }
 
         /// The switcher (forum.md §2.3): cycle keyboard focus to the next
@@ -2554,7 +2876,92 @@ pub mod control {
                     Ok(()) => Reply::Ack,
                     Err(e) => Reply::Err { message: e.to_string() },
                 },
+            Intent::GameMode { action } => {
+                use forum_ctl::GameModeCommand;
+                let now = std::time::Instant::now();
+                let res = match action {
+                    GameModeCommand::Toggle => wm.toggle_game_mode(conn, now),
+                    GameModeCommand::On => wm.set_game_mode(conn, true, now),
+                    GameModeCommand::Off => wm.set_game_mode(conn, false, now),
+                    GameModeCommand::Status => Ok(wm.game_mode.status()),
+                };
+                match res {
+                    Ok(st) => Reply::GameMode {
+                        active: st.active,
+                        manual: st.manual,
+                        surface_id: st.surface_id,
+                        output_id: st.output_id,
+                    },
+                    Err(e) => Reply::Err { message: e.to_string() },
+                }
+            }
         }
+    }
+}
+
+const MAX_SEAT_FILE_BYTES: usize = 256;
+
+fn read_seat_file_bounded(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut buf = Vec::new();
+    file.take((MAX_SEAT_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_SEAT_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "seat state file exceeds MAX_SEAT_FILE_BYTES",
+        ));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "non-utf8 seat file"))
+}
+
+fn valid_seat_owner_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s != "."
+        && s != ".."
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn parse_single_owner_line(raw: &str) -> Option<&str> {
+    let s = raw.strip_suffix('\n').unwrap_or(raw);
+    let s = s.strip_suffix('\r').unwrap_or(s);
+    valid_seat_owner_token(s).then_some(s)
+}
+
+/// Fail-closed seat lock check matching `moderamen::seat`:
+/// - Missing, empty, oversized, unreadable, or malformed `active-session` -> `false`.
+/// - Missing or empty `session-locked`, or a valid single-token lock for another user -> `true`.
+/// - Unreadable, oversized, or malformed `session-locked`, or matching `active-user` -> `false`.
+pub fn is_seat_unlocked_at(active_path: &str) -> bool {
+    let Ok(Some(active_raw)) = read_seat_file_bounded(std::path::Path::new(active_path)) else {
+        return false;
+    };
+    let Some(active_user) = parse_single_owner_line(&active_raw) else {
+        return false;
+    };
+    let locked = portcullis_peer::seat::locked_path(active_path);
+    match read_seat_file_bounded(&locked) {
+        Ok(None) => true,
+        Ok(Some(lock_raw)) => {
+            if matches!(lock_raw.as_str(), "" | "\n" | "\r\n") {
+                return true;
+            }
+            match parse_single_owner_line(&lock_raw) {
+                Some(locked_user) => locked_user != active_user,
+                None => false,
+            }
+        }
+        Err(_) => false,
     }
 }
 
@@ -2849,8 +3256,12 @@ mod tests {
         pads: Vec<fresco_protocol::WmPad>,
         released: Vec<u32>,
         embeds: Vec<[u32; 2]>,
+        activities: Vec<fresco_protocol::WmWindowActivity>,
     }
     impl FrescoConn for MockConn {
+        fn game_activity(&mut self) -> io::Result<Vec<fresco_protocol::WmWindowActivity>> {
+            Ok(self.activities.clone())
+        }
         fn embed_parent(&mut self, child: u32) -> io::Result<Option<u32>> {
             Ok(self.embeds.iter().find(|e| e[0] == child).map(|e| e[1]))
         }
@@ -3872,6 +4283,186 @@ mod pip_tests {
         assert_eq!(p.rect.w * 3, p.rect.h * 4, "its own 4:3");
         assert_eq!(l.focus, 1, "keyboard focus stays with the document until the PiP is clicked");
         assert!(click_focusable_role(WmRole::Pip), "a click gives it focus (for its keys)");
+    }
+
+    #[test]
+    fn game_mode_requires_true_fullscreen_not_stacked_and_targets_hud_and_keeps_2nd_monitor_alive() {
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        #[derive(Clone)]
+        struct RecSink(Arc<Mutex<Vec<crate::game_mode::WmFrame>>>);
+        impl crate::game_mode::ModeramenSink for RecSink {
+            fn send(&mut self, frame: &crate::game_mode::WmFrame) -> io::Result<Option<crate::game_mode::WmReply>> {
+                self.0.lock().unwrap().push(frame.clone());
+                Ok(Some(match frame {
+                    crate::game_mode::WmFrame::Acquire(r) => crate::game_mode::WmReply::Granted {
+                        lease_id: r.lease_id,
+                        owner: "alice".into(),
+                        jail_name: "app-game".into(),
+                        jail_gen: 1,
+                    },
+                    crate::game_mode::WmFrame::Heartbeat { lease_id } => crate::game_mode::WmReply::HeartbeatOk { lease_id: *lease_id },
+                    crate::game_mode::WmFrame::FocusLost { lease_id } => crate::game_mode::WmReply::FocusDebounce { lease_id: *lease_id },
+                    crate::game_mode::WmFrame::FocusRegained { lease_id } => crate::game_mode::WmReply::HeartbeatOk { lease_id: *lease_id },
+                    crate::game_mode::WmFrame::Revoke { lease_id } => crate::game_mode::WmReply::Revoked { lease_id: *lease_id },
+                }))
+            }
+        }
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut conn = MockConn {
+            surfaces: vec![
+                WmSurfaceInfo { owner_uid: 50001, ..surf(1, WmRole::Document) }, // game on mon 1
+                WmSurfaceInfo { owner_uid: 50002, ..surf(2, WmRole::Document) }, // Tier U1 companion on mon 0
+                WmSurfaceInfo { owner_uid: 50003, ..surf(3, WmRole::Document) }, // stacked behind game on mon 1
+                WmSurfaceInfo { min_size: (280, 36), ..surf(8, WmRole::Hud) },
+                surf(9, WmRole::Notification),
+            ],
+            pads: vec![fresco_protocol::WmPad {
+                device_id: 1,
+                name: "Pad".into(),
+                vendor: 1,
+                product: 2,
+                window_id: 1,
+                held_by: 1,
+            }],
+            activities: vec![fresco_protocol::WmWindowActivity {
+                uid: 50001,
+                window_id: 1,
+                f6_active: true,
+                slot_fps: 60,
+                high_cadence: true,
+            }],
+            ..Default::default()
+        };
+
+        let mut wm = Wm::new_with_moderamen(
+            Screen { rect: WmRect { x: 0, y: 0, w: 4480, h: 1440 }, bar_h: 38, dock_h: 0, scale_milli: 1000 },
+            Box::new(RecSink(Arc::clone(&sent))),
+        );
+        let seat_dir = std::env::temp_dir().join(format!("forum-wm-gm-seat-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&seat_dir);
+        let seat_file = seat_dir.join("active-session");
+        let seat_s = seat_file.to_string_lossy().to_string();
+        portcullis_peer::seat::set_active_at(&seat_s, "alice").unwrap();
+        wm.seat_path = Some(seat_s.clone());
+
+        let m0 = mon(0, 10, 0, 1920, 1080);
+        let m1 = fresco_protocol::WmOutput { refresh_mhz: 120_000, ..mon(1, 20, 1920, 2560, 1440) };
+        wm.set_outputs(&mut conn, vec![m0, m1]).unwrap();
+        wm.home.insert(1, 20);
+        wm.home.insert(2, 10);
+        wm.home.insert(3, 20);
+        wm.focus_intent = Some(1);
+        wm.reconcile(&mut conn).unwrap();
+
+        // 1. Default stacked layout fills work area on mon 1, NOT true fullscreen -> no auto lease!
+        let t0 = Instant::now();
+        let st = wm.sync_game_mode(&mut conn, t0).unwrap();
+        assert!(!st.active, "default stacked layout must NOT auto-trigger Game Mode");
+        assert!(sent.lock().unwrap().is_empty());
+        // Before Game Mode, Hud pins to primary (mon 0: x < 1920).
+        let layout_pre = conn.declared.as_ref().unwrap();
+        assert!(slot(layout_pre, 8).unwrap().x < 1920);
+
+        // 2. Toggle true fullscreen (zoom) on surface 1 (on mon 1) -> auto-acquires lease for output_id = 1!
+        wm.toggle_zoom(&mut conn).unwrap();
+        let st = wm.sync_game_mode(&mut conn, t0 + Duration::from_millis(10)).unwrap();
+        assert!(st.active && !st.manual && st.surface_id == 1 && st.output_id == 1);
+        assert_eq!(wm.hud_output, Some(1));
+        match sent.lock().unwrap().last() {
+            Some(crate::game_mode::WmFrame::Acquire(req)) => {
+                assert_eq!((req.surface_id, req.focused_uid, req.output_id, req.target_period_us), (1, 50001, 1, 8_333));
+            }
+            other => panic!("expected Acquire, got {other:?}"),
+        }
+
+        // Hud (8) and Notification (9) now target output 1 (x >= 1920), rendering OVER fullscreen game (1),
+        // while Tier U1 surface (2) on monitor 0 stays rendered and occluded surface (3) on monitor 1 is gated!
+        let l = conn.declared.as_ref().unwrap();
+        let r_hud = slot(l, 8).expect("Hud placed on output 1");
+        let r_toast = slot(l, 9).expect("Notification placed on output 1");
+        assert!(r_hud.x >= 1920 && r_hud.w > 0 && r_hud.h > 0, "Hud on monitor 1: {r_hud:?}");
+        assert!(r_toast.x >= 1920 && r_toast.w > 0 && r_toast.h > 0, "Toast on monitor 1: {r_toast:?}");
+        let renders = |id| conn.rendering.iter().find(|r| r.surface_id == id).map(|r| r.rendering);
+        assert_eq!(renders(1), Some(true), "fullscreen game renders");
+        assert_eq!(renders(8), Some(true), "Hud pill renders on output_id");
+        assert_eq!(renders(9), Some(true), "Toast renders on output_id");
+        assert_eq!(renders(2), Some(true), "Tier U1 2nd-monitor window stays rendered");
+        assert_eq!(renders(3), Some(false), "occluded doc on game monitor is gated");
+
+        // 3. Verify per-monitor occlusion isolation even if monitor rects overlap.
+        let overlapped = WmDeclareLayoutPayload {
+            slots: vec![
+                WmSlot { surface_id: 1, rect: WmRect { x: 0, y: 0, w: 1920, h: 1080 }, layer: 0 },
+                WmSlot { surface_id: 2, rect: WmRect { x: 0, y: 0, w: 1920, h: 1080 }, layer: 5 },
+            ],
+            focus: 1,
+            focus_cause: 0,
+        };
+        let dec = wm.rendering_decisions_for_monitors(&overlapped, &conn.surfaces, &[m0, m1]);
+        assert!(dec.iter().find(|r| r.surface_id == 2).unwrap().rendering, "monitor 0 occlusion must not gate monitor 1");
+
+        // 4. Locking the seat revokes immediately!
+        portcullis_peer::seat::set_locked_at(&portcullis_peer::seat::locked_path(&seat_s), Some("alice")).unwrap();
+        let st = wm.sync_game_mode(&mut conn, t0 + Duration::from_millis(50)).unwrap();
+        assert!(!st.active && wm.hud_output.is_none());
+        assert!(matches!(sent.lock().unwrap().last(), Some(crate::game_mode::WmFrame::Revoke { .. })));
+
+        // Unlock, test forum-ctl hook & Space switch immediate revoke.
+        portcullis_peer::seat::set_locked_at(&portcullis_peer::seat::locked_path(&seat_s), None).unwrap();
+        let r = handle_intent(&mut wm, &mut conn, Intent::GameMode { action: forum_ctl::GameModeCommand::On });
+        assert!(matches!(r, Reply::GameMode { active: true, manual: true, surface_id: 1, output_id: 1 }));
+        wm.switch_space(&mut conn, 1).unwrap();
+        assert!(!wm.game_mode.status().active && wm.hud_output.is_none());
+
+        let _ = std::fs::remove_dir_all(&seat_dir);
+    }
+
+    #[test]
+    fn seat_unlock_check_fails_closed_on_missing_oversized_and_malformed_files() {
+        let dir = std::env::temp_dir().join(format!("forum-wm-seat-closed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let active = dir.join("active-session");
+        let active_s = active.to_string_lossy().to_string();
+        let locked = portcullis_peer::seat::locked_path(&active_s);
+
+        // 1. Missing active-session -> fail closed.
+        assert!(!is_seat_unlocked_at(&active_s));
+
+        // 2. Empty or malformed active-session -> fail closed.
+        std::fs::write(&active, "").unwrap();
+        assert!(!is_seat_unlocked_at(&active_s));
+        std::fs::write(&active, "alice\nbob\n").unwrap();
+        assert!(!is_seat_unlocked_at(&active_s));
+        std::fs::write(&active, "../root").unwrap();
+        assert!(!is_seat_unlocked_at(&active_s));
+        std::fs::write(&active, "a".repeat(300)).unwrap();
+        assert!(!is_seat_unlocked_at(&active_s));
+
+        // 3. Valid active-session + missing lock -> unlocked.
+        portcullis_peer::seat::set_active_at(&active_s, "alice").unwrap();
+        assert!(is_seat_unlocked_at(&active_s));
+
+        // 4. Matching lock -> locked; stale other-user lock -> unlocked; empty -> unlocked.
+        portcullis_peer::seat::set_locked_at(&locked, Some("alice")).unwrap();
+        assert!(!is_seat_unlocked_at(&active_s));
+        portcullis_peer::seat::set_locked_at(&locked, Some("bob")).unwrap();
+        assert!(is_seat_unlocked_at(&active_s));
+        std::fs::write(&locked, "").unwrap();
+        assert!(is_seat_unlocked_at(&active_s));
+
+        // 5. Malformed or oversized lock file -> fail closed.
+        std::fs::write(&locked, "alice\nbob\n").unwrap();
+        assert!(!is_seat_unlocked_at(&active_s));
+        std::fs::write(&locked, "invalid user!").unwrap();
+        assert!(!is_seat_unlocked_at(&active_s));
+        std::fs::write(&locked, "x".repeat(300)).unwrap();
+        assert!(!is_seat_unlocked_at(&active_s));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

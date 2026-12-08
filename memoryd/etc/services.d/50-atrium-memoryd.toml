@@ -64,6 +64,10 @@ kind   = "ro_nullfs"
 source = "/atrium/sockets"
 dest   = "atrium/sockets"
 kind   = "ro_nullfs"
+[[mounts]]
+source = "/var/run/atrium/moderamen-status"
+dest   = "var/run/atrium/moderamen-status"
+kind   = "ro_nullfs"
 
 [exec]
 path = "/usr/local/bin/atrium-memoryd"

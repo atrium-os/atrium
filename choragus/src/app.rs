@@ -16,6 +16,8 @@ pub const CAP_MEDIA: u8 = 0x10;
 /// An output device driver (vinculum-audio; lyra-external-device.md): adds
 /// an output and reads its mix. No other app's samples or levels.
 pub const CAP_DEVICE: u8 = 0x20;
+/// Not a grant: marks `_moderamen`'s Game Mode control socket among the listeners.
+pub const CAP_GAMEMODE: u8 = 0x40;
 /// Not a grant: marks limend's attribution socket among the listeners.
 pub const CAP_ATTRIBUTION: u8 = 0x80;
 

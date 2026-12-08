@@ -887,6 +887,75 @@ pub enum Request {
     /// `SetPersonaColour`, and refused while any of its apps runs: an
     /// instance's routing table is fixed when it starts.
     SetPersonaVpn { name: String, vpn: Option<String>, activation: [u8; 16] },
+    /// Read-only `(owner, persona, app_id, jail_name, jail_gen, worker_jails[])`
+    /// snapshot for authorized system observers (`instance_snapshot` / `memory_govern` / root).
+    InstanceSnapshot,
+    /// Transient Game Mode RCTL lease forwarded to `jaild` (`ttl_ms` + EOF revert).
+    GovernGameModeRctl {
+        jail_name: String,
+        jail_gen: u64,
+        ttl_ms: u64,
+        #[serde(default)]
+        memoryuse_mb: Option<u64>,
+        #[serde(default)]
+        pcpu: Option<u32>,
+        #[serde(default)]
+        readbps: Option<u64>,
+        #[serde(default)]
+        writebps: Option<u64>,
+        #[serde(default)]
+        readiops: Option<u64>,
+        #[serde(default)]
+        writeiops: Option<u64>,
+    },
+    /// Clear a transient Game Mode RCTL lease on `(jail_name, jail_gen)`.
+    GovernClearGameModeRctl {
+        jail_name: String,
+        jail_gen: u64,
+    },
+    /// Transient `dummynet(4)` network shaping lease forwarded to `jaild`.
+    GovernGameModeNetQos {
+        jail_name: String,
+        jail_gen: u64,
+        tier: NetQosTier,
+        #[serde(default)]
+        bw_kbps: Option<u32>,
+        ttl_ms: u64,
+    },
+    /// Clear a transient `dummynet(4)` lease on `(jail_name, jail_gen)`.
+    GovernClearGameModeNetQos {
+        jail_name: String,
+        jail_gen: u64,
+    },
+}
+
+/// Network QoS shaping tier for [`Request::GovernGameModeNetQos`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetQosTier {
+    Priority,
+    BulkCap,
+}
+
+/// Immutable `(jail_name, jail_gen)` reference to a worker or build jail.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerJailRef {
+    pub jail_name: String,
+    pub jail_gen: u64,
+}
+
+/// Read-only live instance entry returned by [`Response::InstanceSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceSnapshotEntry {
+    pub uid: u32,
+    pub owner: String,
+    pub app_id: String,
+    #[serde(default)]
+    pub persona: Option<String>,
+    pub jail_name: String,
+    pub jail_gen: u64,
+    #[serde(default)]
+    pub worker_jails: Vec<WorkerJailRef>,
 }
 
 /// A persona in the launch question.
@@ -1345,6 +1414,12 @@ pub enum Response {
     },
     /// PersonaVpns → (persona, tunnel) for each persona that uses one.
     PersonaVpns { routes: Vec<(String, String)> },
+    /// Answer to [`Request::InstanceSnapshot`].
+    InstanceSnapshot {
+        instances: Vec<InstanceSnapshotEntry>,
+        #[serde(default)]
+        build_jails: Vec<WorkerJailRef>,
+    },
 }
 
 /// Send one request and read one response over a connected stream.
@@ -1561,5 +1636,70 @@ mod tests {
         let cut = &ok.as_bytes()[..ok.len() - 1];
         assert!(read_request(&mut &cut[..]).unwrap_err().to_string().contains("cut off"));
         assert_eq!(read_request(&mut &b""[..]).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn gamemode_snapshot_and_lease_requests_roundtrip() {
+        let reqs = [
+            Request::InstanceSnapshot,
+            Request::GovernGameModeRctl {
+                jail_name: "build-fabrica-1".into(),
+                jail_gen: 7,
+                ttl_ms: 8_000,
+                memoryuse_mb: None,
+                pcpu: Some(25),
+                readbps: Some(10_000_000),
+                writebps: Some(5_000_000),
+                readiops: None,
+                writeiops: Some(200),
+            },
+            Request::GovernClearGameModeRctl {
+                jail_name: "build-fabrica-1".into(),
+                jail_gen: 7,
+            },
+            Request::GovernGameModeNetQos {
+                jail_name: "app-game--0".into(),
+                jail_gen: 12,
+                tier: NetQosTier::Priority,
+                bw_kbps: None,
+                ttl_ms: 5_000,
+            },
+            Request::GovernClearGameModeNetQos {
+                jail_name: "app-game--0".into(),
+                jail_gen: 12,
+            },
+        ];
+        for r in reqs {
+            let mut buf = Vec::new();
+            write_request(&mut buf, &r).unwrap();
+            let mut br = io::BufReader::new(std::io::Cursor::new(buf));
+            let decoded = read_request(&mut br).unwrap();
+            assert_eq!(
+                serde_json::to_string(&decoded).unwrap(),
+                serde_json::to_string(&r).unwrap()
+            );
+        }
+
+        let resp = Response::InstanceSnapshot {
+            instances: vec![InstanceSnapshotEntry {
+                uid: 41001,
+                owner: "ada".into(),
+                app_id: "org.example.game".into(),
+                persona: Some("work".into()),
+                jail_name: "app-org-example-game--0".into(),
+                jail_gen: 12,
+                worker_jails: vec![WorkerJailRef {
+                    jail_name: "w-helper-41001-1".into(),
+                    jail_gen: 13,
+                }],
+            }],
+            build_jails: vec![WorkerJailRef {
+                jail_name: "build-fabrica-1".into(),
+                jail_gen: 7,
+            }],
+        };
+        let encoded = serde_json::to_string(&resp).unwrap();
+        let back: Response = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(serde_json::to_string(&back).unwrap(), encoded);
     }
 }

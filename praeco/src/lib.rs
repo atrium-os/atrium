@@ -50,6 +50,12 @@ pub mod proto {
         /// Apps: [`super::RaiseMe`], bring my window forward for the action
         /// I was just told of (within [`super::RAISE_MS`], once).
         pub const RAISE: u16 = 0x12;
+        /// Moderamen (`_moderamen` uid): acquire/refresh a per-owner Game Mode
+        /// notification hold (`GameModeLeaseReq`, postcard).
+        pub const GAME_MODE_LEASE: u16 = 0x20;
+        /// Moderamen (`_moderamen` uid): release a per-owner Game Mode
+        /// notification hold (`GameModeReleaseReq`, postcard).
+        pub const GAME_MODE_RELEASE: u16 = 0x21;
         /// Pushed to subscribers.
         pub const EV: u16 = 0x80;
         /// Pushed to a listening app.
@@ -216,6 +222,57 @@ pub mod proto {
     /// `PRAECO_SYSTEM_POSTERS`): shown to every user's shelf.
     pub const SYSTEM_USER: &str = "*";
 
+    /// Default `_moderamen` system UID permitted to manage Game Mode leases.
+    pub const DEFAULT_MODERAMEN_UID: u32 = 65_059;
+    /// Maximum raw wire bytes accepted for `GAME_MODE_LEASE` / `GAME_MODE_RELEASE`.
+    pub const GAME_MODE_REQ_MAX: usize = 8192;
+    /// Maximum Tier 2 allowlist entries in a single `GameModeLeaseReq`.
+    pub const TIER2_ALLOW_MAX: usize = 64;
+    /// Maximum byte length of an `app_id` in `Tier2Entry`.
+    pub const APP_ID_MAX: usize = 128;
+    /// Minimum Game Mode lease TTL (5 s, fail-closed on `SIGSTOP`).
+    pub const GAME_MODE_MIN_TTL_MS: u64 = 5_000;
+    /// Maximum Game Mode lease TTL (10 s, fail-closed on `SIGSTOP`).
+    pub const GAME_MODE_MAX_TTL_MS: u64 = 10_000;
+    /// Default Game Mode lease TTL when caller specifies `0`.
+    pub const GAME_MODE_DEFAULT_TTL_MS: u64 = 8_000;
+    /// Maximum deferred Tier 3 notifications buffered per owner while Game Mode is active.
+    pub const DEFERRED_PER_OWNER_MAX: usize = 64;
+    /// Maximum concurrent owners tracked in `game_mode_leases` / `deferred`.
+    pub const DEFERRED_OWNERS_MAX: usize = 16;
+    /// Synthetic `Notification::app` for the quiet summary emitted on lease release.
+    pub const GAME_MODE_SUMMARY_APP: &str = "org.atrium.praeco";
+
+    /// One Tier 2 allowlist rule for an owner's Game Mode hold.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Tier2Entry {
+        pub app_id: String,
+        pub chime_only: bool,
+    }
+
+    /// Moderamen -> Praeco: acquire or refresh an owner's Game Mode hold.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct GameModeLeaseReq {
+        pub lease_id: u64,
+        pub owner: String,
+        pub ttl_ms: u64,
+        pub tier2_allow: Vec<Tier2Entry>,
+    }
+
+    /// Moderamen -> Praeco: release an owner's Game Mode hold.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct GameModeReleaseReq {
+        pub lease_id: u64,
+        pub owner: String,
+    }
+
+    /// Validate a Tier 2 `app_id` token: non-empty, bounded, ASCII printable without whitespace.
+    pub fn valid_app_id(app_id: &str) -> bool {
+        !app_id.is_empty()
+            && app_id.len() <= APP_ID_MAX
+            && app_id.bytes().all(|b| b.is_ascii_graphic())
+    }
+
     /// Encode a v0 POST payload.
     pub fn encode_post(urgency: u8, title: &str, body: &str) -> Vec<u8> {
         let mut p = Vec::with_capacity(5 + title.len() + body.len());
@@ -323,8 +380,9 @@ pub mod policy {
 }
 
 pub mod server {
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, VecDeque};
     use std::io;
+    use std::path::PathBuf;
     use std::sync::{mpsc, Arc, Mutex};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -332,6 +390,7 @@ pub mod server {
 
     use crate::policy::{RateLimit, HISTORY};
     use crate::proto::{self, op, status, Acted, Event, Notification};
+    use crate::quiet::{LocalClock, QuietPolicy};
     use fresco_protocol::activation::{purpose, Consume, ConsumeResult};
     use tabula::gate::Gate;
     use crate::text;
@@ -343,6 +402,45 @@ pub mod server {
     /// uid → its persona (None: Personal).
     pub type PersonaOf = dyn Fn(u32) -> Option<String> + Send + Sync;
 
+    /// Per-owner additive Game Mode notification hold (`5–10 s` TTL + `EOF`).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct GameModeHold {
+        pub lease_id: u64,
+        pub conn_id: u64,
+        pub expires_at: Instant,
+        pub tier2_allow: Vec<proto::Tier2Entry>,
+    }
+
+    impl GameModeHold {
+        pub fn is_expired(&self, now: Instant) -> bool {
+            now >= self.expires_at
+        }
+
+        pub fn tier2_rule(&self, app_id: &str) -> Option<&proto::Tier2Entry> {
+            self.tier2_allow.iter().find(|e| e.app_id == app_id)
+        }
+    }
+
+    #[derive(Default)]
+    struct DeferredQueue {
+        items: VecDeque<(u32, Notification)>,
+        dropped_overflow: usize,
+    }
+
+    impl DeferredQueue {
+        fn push(&mut self, uid: u32, n: Notification) {
+            if self.items.len() >= proto::DEFERRED_PER_OWNER_MAX {
+                self.items.pop_front();
+                self.dropped_overflow = self.dropped_overflow.saturating_add(1);
+            }
+            self.items.push_back((uid, n));
+        }
+
+        fn is_empty(&self) -> bool {
+            self.items.is_empty() && self.dropped_overflow == 0
+        }
+    }
+
     pub struct Shared {
         resolve: Box<Resolve>,
         persona_of: Box<PersonaOf>,
@@ -350,12 +448,17 @@ pub mod server {
         gate: Mutex<Box<dyn Gate>>,
         /// The uids allowed to subscribe (Forum's).
         subscribers_allowed: Vec<u32>,
+        moderamen_uid: Mutex<Option<u32>>,
+        quiet_policy_path: Mutex<Option<PathBuf>>,
+        quiet_override: Mutex<Option<QuietPolicy>>,
+        clock_override: Mutex<Option<LocalClock>>,
         state: Mutex<State>,
     }
 
     #[derive(Default)]
     struct State {
         next_id: u64,
+        next_conn_id: u64,
         rate: RateLimit,
         history: VecDeque<(u32, Notification)>,
         /// Each with the person it is for (None: a host subscriber, all).
@@ -366,23 +469,315 @@ pub mod server {
         held: Vec<(u32, Acted, Instant)>,
         /// (uid, notification) whose press may still raise that app's window.
         raisable: Vec<(u32, u64, Instant)>,
+        /// Per-owner Game Mode holds, ORed with `PRAECO_QUIET_POLICY`.
+        game_mode_leases: HashMap<String, GameModeHold>,
+        /// Per-owner bounded deferred Tier 3 notifications (never in `history` while active).
+        deferred: HashMap<String, DeferredQueue>,
+        /// Notification IDs delivered as Tier 2 chime-only (`op::RAISE` blocked).
+        chime_only_ids: VecDeque<u64>,
     }
 
     impl Shared {
         pub fn new(resolve: Box<Resolve>, subscribers_allowed: Vec<u32>) -> Arc<Self> {
-            Arc::new(Self { resolve, persona_of: Box::new(|_| None), gate: Mutex::new(Box::new(tabula::gate::DenyAll)), subscribers_allowed, state: Mutex::new(State::default()) })
+            Arc::new(Self {
+                resolve,
+                persona_of: Box::new(|_| None),
+                gate: Mutex::new(Box::new(tabula::gate::DenyAll)),
+                subscribers_allowed,
+                moderamen_uid: Mutex::new(None),
+                quiet_policy_path: Mutex::new(None),
+                quiet_override: Mutex::new(None),
+                clock_override: Mutex::new(None),
+                state: Mutex::new(State::default()),
+            })
         }
 
         /// With `persona_of` telling each uid's persona and `gate` (frescod)
         /// vouching for action presses; without a gate every action is
         /// refused.
         pub fn with(resolve: Box<Resolve>, subscribers_allowed: Vec<u32>, persona_of: Box<PersonaOf>, gate: Box<dyn Gate>) -> Arc<Self> {
-            Arc::new(Self { resolve, persona_of, gate: Mutex::new(gate), subscribers_allowed, state: Mutex::new(State::default()) })
+            Arc::new(Self {
+                resolve,
+                persona_of,
+                gate: Mutex::new(gate),
+                subscribers_allowed,
+                moderamen_uid: Mutex::new(None),
+                quiet_policy_path: Mutex::new(None),
+                quiet_override: Mutex::new(None),
+                clock_override: Mutex::new(None),
+                state: Mutex::new(State::default()),
+            })
+        }
+
+        /// Configure the UID allowed to acquire/release Game Mode holds (`_moderamen`).
+        pub fn set_moderamen_uid(&self, uid: Option<u32>) {
+            if let Ok(mut g) = self.moderamen_uid.lock() {
+                *g = uid;
+            }
+        }
+
+        /// Configure the `PRAECO_QUIET_POLICY` file path (additive with Game Mode).
+        pub fn set_quiet_policy_path(&self, path: Option<PathBuf>) {
+            if let Ok(mut g) = self.quiet_policy_path.lock() {
+                *g = path;
+            }
+        }
+
+        /// Override the quiet-hours policy in memory (tests).
+        pub fn set_quiet_policy(&self, policy: Option<QuietPolicy>) {
+            if let Ok(mut g) = self.quiet_override.lock() {
+                *g = policy;
+            }
+        }
+
+        /// Override the local wall clock (for deterministic quiet-hours testing).
+        pub fn set_clock(&self, clock: Option<LocalClock>) {
+            if let Ok(mut g) = self.clock_override.lock() {
+                *g = clock;
+            }
+        }
+
+        /// Evaluate `PRAECO_QUIET_POLICY` for `persona` (fails closed).
+        pub fn is_quiet(&self, persona: Option<&str>) -> bool {
+            let clock = match self.clock_override.lock() {
+                Ok(g) => (*g).or_else(LocalClock::now_local),
+                Err(_) => return true,
+            };
+            match self.quiet_override.lock() {
+                Ok(g) => {
+                    if let Some(policy) = g.as_ref() {
+                        if policy.is_empty() {
+                            return false;
+                        }
+                        return match clock {
+                            Some(c) => policy.is_quiet(persona, c),
+                            None => true,
+                        };
+                    }
+                }
+                Err(_) => return true,
+            }
+            let path = self.quiet_policy_path.lock().ok().and_then(|g| g.clone());
+            QuietPolicy::is_quiet_at_path(path.as_deref(), persona, clock)
+        }
+
+        fn next_conn_id(&self) -> u64 {
+            let mut st = self.state.lock().unwrap();
+            st.next_conn_id = st.next_conn_id.wrapping_add(1).max(1);
+            st.next_conn_id
+        }
+
+        fn push_history(st: &mut State, uid: u32, n: Notification) {
+            if st.history.iter().any(|(_, existing)| existing.id == n.id) {
+                return;
+            }
+            if st.history.len() == HISTORY {
+                if let Some((_, evicted)) = st.history.pop_front() {
+                    st.chime_only_ids.retain(|&id| id != evicted.id);
+                }
+            }
+            st.history.push_back((uid, n));
+        }
+
+        fn push_chime_only(st: &mut State, id: u64) {
+            if st.chime_only_ids.len() >= HISTORY {
+                st.chime_only_ids.pop_front();
+            }
+            st.chime_only_ids.push_back(id);
+        }
+
+        fn build_deferred_summary(owner: &str, id: u64, q: &DeferredQueue) -> Notification {
+            let total = q.items.len().saturating_add(q.dropped_overflow);
+            let raw_title = if total == 1 {
+                "1 notification held during Game Mode".to_string()
+            } else {
+                format!("{total} notifications held during Game Mode")
+            };
+            let title = text::clean(raw_title.as_bytes(), text::TITLE_MAX, false);
+            let mut parts: Vec<String> = Vec::new();
+            for (_, item) in q.items.iter().take(4) {
+                if item.title.is_empty() {
+                    parts.push(item.app.clone());
+                } else {
+                    parts.push(format!("{}: {}", item.app, item.title));
+                }
+            }
+            let extra = q.items.len().saturating_sub(4).saturating_add(q.dropped_overflow);
+            if extra > 0 {
+                parts.push(format!("+{extra} more"));
+            }
+            let raw_body = parts.join("; ");
+            let body = text::clean(raw_body.as_bytes(), text::BODY_MAX, true);
+            let at_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+            Notification {
+                id,
+                app: proto::GAME_MODE_SUMMARY_APP.to_string(),
+                user: owner.to_string(),
+                urgency: proto::urgency::LOW,
+                title,
+                body,
+                at_ms,
+                actions: Vec::new(),
+                uid: 0,
+                persona: None,
+            }
+        }
+
+        fn release_owner_hold(st: &mut State, owner: &str) {
+            st.game_mode_leases.remove(owner);
+            let Some(q) = st.deferred.remove(owner) else {
+                return;
+            };
+            if q.is_empty() {
+                return;
+            }
+            st.next_id += 1;
+            let summary_id = st.next_id;
+            let summary = Self::build_deferred_summary(owner, summary_id, &q);
+            for (u, n) in q.items {
+                Self::push_history(st, u, n);
+            }
+            Self::broadcast(st, Event::Posted(summary));
+        }
+
+        fn prune_expired(st: &mut State, now: Instant) {
+            let expired: Vec<String> = st
+                .game_mode_leases
+                .iter()
+                .filter(|(_, h)| h.is_expired(now))
+                .map(|(owner, _)| owner.clone())
+                .collect();
+            for owner in expired {
+                Self::release_owner_hold(st, &owner);
+            }
+        }
+
+        /// Sweep any expired Game Mode leases and flush their `deferred_summary`.
+        pub fn sweep_expired(&self, now: Instant) {
+            if let Ok(mut st) = self.state.lock() {
+                Self::prune_expired(&mut st, now);
+            }
+        }
+
+        /// Release any Game Mode holds owned by `conn_id` (socket `EOF` cleanup).
+        pub fn release_leases_for_conn(&self, conn_id: u64, now: Instant) {
+            let Ok(mut st) = self.state.lock() else {
+                return;
+            };
+            Self::prune_expired(&mut st, now);
+            let owners: Vec<String> = st
+                .game_mode_leases
+                .iter()
+                .filter(|(_, h)| h.conn_id == conn_id)
+                .map(|(owner, _)| owner.clone())
+                .collect();
+            for owner in owners {
+                Self::release_owner_hold(&mut st, &owner);
+            }
+        }
+
+        /// Acquire or refresh a per-`owner` Game Mode hold (`_moderamen` only).
+        pub fn game_mode_lease(
+            &self,
+            caller_uid: u32,
+            conn_id: u64,
+            req: proto::GameModeLeaseReq,
+            now: Instant,
+        ) -> (u8, u64) {
+            let allowed = self.moderamen_uid.lock().ok().and_then(|g| *g);
+            if allowed != Some(caller_uid) {
+                return (status::NOT_ALLOWED, 0);
+            }
+            if !crate::seat::valid_username(&req.owner)
+                || req.tier2_allow.len() > proto::TIER2_ALLOW_MAX
+                || req.tier2_allow.iter().any(|e| !proto::valid_app_id(&e.app_id))
+            {
+                return (status::MALFORMED, 0);
+            }
+            let ttl_ms = if req.ttl_ms == 0 {
+                proto::GAME_MODE_DEFAULT_TTL_MS
+            } else {
+                req.ttl_ms.clamp(proto::GAME_MODE_MIN_TTL_MS, proto::GAME_MODE_MAX_TTL_MS)
+            };
+            let expires_at = now + Duration::from_millis(ttl_ms);
+            let mut st = self.state.lock().unwrap();
+            Self::prune_expired(&mut st, now);
+            if !st.game_mode_leases.contains_key(&req.owner)
+                && st.game_mode_leases.len() >= proto::DEFERRED_OWNERS_MAX
+            {
+                return (status::RATE_LIMITED, 0);
+            }
+            st.game_mode_leases.insert(
+                req.owner,
+                GameModeHold {
+                    lease_id: req.lease_id,
+                    conn_id,
+                    expires_at,
+                    tier2_allow: req.tier2_allow,
+                },
+            );
+            (status::OK, req.lease_id)
+        }
+
+        /// Release a per-`owner` Game Mode hold (`_moderamen` only).
+        pub fn game_mode_release(
+            &self,
+            caller_uid: u32,
+            req: proto::GameModeReleaseReq,
+            now: Instant,
+        ) -> (u8, u64) {
+            let allowed = self.moderamen_uid.lock().ok().and_then(|g| *g);
+            if allowed != Some(caller_uid) {
+                return (status::NOT_ALLOWED, 0);
+            }
+            if !crate::seat::valid_username(&req.owner) {
+                return (status::MALFORMED, 0);
+            }
+            let mut st = self.state.lock().unwrap();
+            Self::prune_expired(&mut st, now);
+            if st
+                .game_mode_leases
+                .get(&req.owner)
+                .is_some_and(|h| req.lease_id == 0 || h.lease_id == req.lease_id)
+            {
+                Self::release_owner_hold(&mut st, &req.owner);
+            }
+            (status::OK, req.lease_id)
+        }
+
+        /// Whether an active Game Mode hold blocks live reminder delivery for
+        /// `(owner, app_id)` (blocked unless `app_id` is in `owner`'s Tier 2).
+        pub fn blocks_reminder(&self, owner: &str, app_id: &str, now: Instant) -> bool {
+            let Ok(mut st) = self.state.lock() else {
+                return true;
+            };
+            Self::prune_expired(&mut st, now);
+            st.game_mode_leases
+                .get(owner)
+                .is_some_and(|h| h.tier2_rule(app_id).is_none())
+        }
+
+        /// Snapshot of active Game Mode lease owners (for tests/observability).
+        pub fn has_active_game_mode(&self, owner: &str, now: Instant) -> bool {
+            let Ok(mut st) = self.state.lock() else {
+                return false;
+            };
+            Self::prune_expired(&mut st, now);
+            st.game_mode_leases.contains_key(owner)
         }
 
         fn broadcast(st: &mut State, ev: Event) {
             st.subscribers.retain(|(p, s)| match (&ev, p) {
                 (Event::Posted(n), Some(p)) if n.user != *p && n.user != proto::SYSTEM_USER => true,
+                _ => s.send(ev.clone()).is_ok(),
+            });
+        }
+
+        fn broadcast_unleased_system(st: &mut State, n: &Notification) {
+            let ev = Event::Posted(n.clone());
+            st.subscribers.retain(|(p, s)| match p {
+                Some(owner) if st.game_mode_leases.contains_key(owner) => true,
+                None if !st.game_mode_leases.is_empty() => true,
                 _ => s.send(ev.clone()).is_ok(),
             });
         }
@@ -424,31 +819,83 @@ pub mod server {
             if title.is_empty() && body.is_empty() {
                 return (status::MALFORMED, 0);
             }
+            let persona = (self.persona_of)(uid);
+            let policy_quiet = self.is_quiet(persona.as_deref());
             let mut st = self.state.lock().unwrap();
+            Self::prune_expired(&mut st, now);
             if !st.rate.allow(uid, now) {
                 return (status::RATE_LIMITED, 0);
             }
             st.next_id += 1;
+            let id = st.next_id;
             let at_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-            let persona = (self.persona_of)(uid);
-            let n = Notification { id: st.next_id, app, user, urgency, title, body, at_ms, actions, uid, persona };
-            if st.history.len() == HISTORY {
-                st.history.pop_front();
+            let n = Notification { id, app, user: user.clone(), urgency, title, body, at_ms, actions, uid, persona };
+
+            // Tier 1: critical system alerts (`user == SYSTEM_USER && urgency == HIGH`)
+            // are unconditionally delivered immediately regardless of Game Mode.
+            if user == proto::SYSTEM_USER && urgency == proto::urgency::HIGH {
+                Self::push_history(&mut st, uid, n.clone());
+                Self::broadcast(&mut st, Event::Posted(n));
+                return (status::OK, id);
             }
-            st.history.push_back((uid, n.clone()));
+
+            // Non-critical system alerts (`NORMAL`/`LOW`) are deferred for active
+            // Game Mode owners and held out of `st.history` while any hold is active.
+            if user == proto::SYSTEM_USER {
+                if st.game_mode_leases.is_empty() {
+                    Self::push_history(&mut st, uid, n.clone());
+                    Self::broadcast(&mut st, Event::Posted(n));
+                } else {
+                    let owners: Vec<String> = st.game_mode_leases.keys().cloned().collect();
+                    for owner in owners {
+                        st.deferred.entry(owner).or_default().push(uid, n.clone());
+                    }
+                    Self::broadcast_unleased_system(&mut st, &n);
+                }
+                return (status::OK, id);
+            }
+
+            // App notifications: check per-owner `game_mode_leases` ORed with `PRAECO_QUIET_POLICY`.
+            if let Some(hold) = st.game_mode_leases.get(&user) {
+                if let Some(rule) = hold.tier2_rule(&n.app) {
+                    if !policy_quiet {
+                        if rule.chime_only {
+                            Self::push_chime_only(&mut st, id);
+                        }
+                        Self::push_history(&mut st, uid, n.clone());
+                        Self::broadcast(&mut st, Event::Posted(n));
+                        return (status::OK, id);
+                    }
+                }
+                st.deferred.entry(user).or_default().push(uid, n);
+                return (status::OK, id);
+            }
+
+            Self::push_history(&mut st, uid, n.clone());
             Self::broadcast(&mut st, Event::Posted(n));
-            (status::OK, st.next_id)
+            (status::OK, id)
         }
 
         /// Withdraw `id`, if `uid` posted it.
         pub fn withdraw(&self, uid: u32, id: u64) -> u8 {
             let mut st = self.state.lock().unwrap();
-            let Some(i) = st.history.iter().position(|(u, n)| n.id == id && *u == uid) else {
-                return status::NOT_YOURS;
-            };
-            st.history.remove(i);
-            Self::broadcast(&mut st, Event::Withdrawn { id });
-            status::OK
+            let mut removed_deferred = false;
+            for q in st.deferred.values_mut() {
+                if let Some(i) = q.items.iter().position(|(u, n)| n.id == id && *u == uid) {
+                    q.items.remove(i);
+                    removed_deferred = true;
+                }
+            }
+            if let Some(i) = st.history.iter().position(|(u, n)| n.id == id && *u == uid) {
+                st.history.remove(i);
+                st.chime_only_ids.retain(|&x| x != id);
+                Self::broadcast(&mut st, Event::Withdrawn { id });
+                return status::OK;
+            }
+            if removed_deferred {
+                return status::OK;
+            }
+            status::NOT_YOURS
         }
 
         /// Forum (`by`, a subscriber): the person pressed `a.action` on
@@ -478,7 +925,9 @@ pub mod server {
             let mut st = self.state.lock().unwrap();
             let keep = Duration::from_millis(proto::RAISE_MS);
             st.raisable.retain(|(_, _, at)| now.saturating_duration_since(*at) < keep);
-            st.raisable.push((uid, acted.id, now));
+            if !st.chime_only_ids.contains(&acted.id) {
+                st.raisable.push((uid, acted.id, now));
+            }
             let mut heard = false;
             st.listeners.retain(|(u, tx)| *u != uid || match tx.send(acted.clone()) {
                 Ok(()) => { heard = true; true }
@@ -498,6 +947,9 @@ pub mod server {
         pub fn raise(&self, uid: u32, id: u64, now: Instant) -> u8 {
             {
                 let mut st = self.state.lock().unwrap();
+                if st.chime_only_ids.contains(&id) {
+                    return status::NOT_ALLOWED;
+                }
                 let keep = Duration::from_millis(proto::RAISE_MS);
                 st.raisable.retain(|(_, _, at)| now.saturating_duration_since(*at) < keep);
                 let Some(i) = st.raisable.iter().position(|(u, n, _)| *u == uid && *n == id) else { return status::NOT_ALLOWED };
@@ -541,6 +993,7 @@ pub mod server {
             let person = (self.resolve)(uid).map(|(u, _)| u).filter(|u| u != proto::SYSTEM_USER);
             let (tx, rx) = mpsc::channel();
             let mut st = self.state.lock().unwrap();
+            Self::prune_expired(&mut st, Instant::now());
             st.subscribers.push((person.clone(), tx));
             let history = st.history.iter().map(|(_, n)| n.clone())
                 .filter(|n| person.as_ref().is_none_or(|p| n.user == *p || n.user == proto::SYSTEM_USER)).collect();
@@ -560,7 +1013,20 @@ pub mod server {
         serve_with_reminders(conn, uid, shared, None)
     }
 
+    struct ConnLeaseGuard {
+        shared: Arc<Shared>,
+        conn_id: u64,
+    }
+
+    impl Drop for ConnLeaseGuard {
+        fn drop(&mut self) {
+            self.shared.release_leases_for_conn(self.conn_id, Instant::now());
+        }
+    }
+
     pub fn serve_with_reminders(mut conn: Connection, uid: u32, shared: Arc<Shared>, reminders: Option<&crate::reminders::Mailbox>) -> io::Result<()> {
+        let conn_id = shared.next_conn_id();
+        let _lease_guard = ConnLeaseGuard { shared: shared.clone(), conn_id };
         loop {
             let m = conn.recv_message()?;
             if m.opcode_class != proto::CLASS {
@@ -576,7 +1042,9 @@ pub mod server {
                                 state.next_id = state.next_id.checked_add(1).ok_or_else(|| io::Error::other("ID limit"))?;
                                 let id = state.next_id;
                                 drop(state);
-                                mailbox.deliver(uid, id, due)
+                                mailbox.deliver_with_game_mode(uid, id, due, &|owner, app| {
+                                    shared.blocks_reminder(owner, app, Instant::now())
+                                })
                             } else { status::RATE_LIMITED }
                         }
                         (_, None) => status::MALFORMED,
@@ -595,7 +1063,9 @@ pub mod server {
                                     state.next_id = state.next_id.checked_add(1).ok_or_else(|| io::Error::other("ID limit"))?;
                                     let id = state.next_id;
                                     drop(state);
-                                    let st = mailbox.deliver_detailed(uid, id, &post);
+                                    let st = mailbox.deliver_detailed_with_game_mode(uid, id, &post, &|owner, app| {
+                                        shared.blocks_reminder(owner, app, Instant::now())
+                                    });
                                     (st, if st == status::OK { id } else { 0 })
                                 } else { (status::RATE_LIMITED, 0) }
                             }
@@ -650,7 +1120,11 @@ pub mod server {
                     mailbox.finish(uid);
                     ready?;
                     let mut payload = Vec::new();
-                    if let Some(n) = event.and_then(|n| mailbox.prepare_delivery(uid, &binding, n)) {
+                    if let Some(n) = event.and_then(|n| {
+                        mailbox.prepare_delivery_with_game_mode(uid, &binding, n, &|owner, app| {
+                            shared.blocks_reminder(owner, app, Instant::now())
+                        })
+                    }) {
                         payload = postcard::to_stdvec(&n).map_err(io::Error::other)?;
                     }
                     return conn.send_message(proto::CLASS, op::REMINDER, flag::ASYNC_EVENT, &payload);
@@ -708,6 +1182,26 @@ pub mod server {
                         Err(_) => status::MALFORMED,
                     };
                     reply(&mut conn, op::WITHDRAW, st, 0)?;
+                }
+                op::GAME_MODE_LEASE => {
+                    let (st, id) = if m.payload.len() > proto::GAME_MODE_REQ_MAX {
+                        (status::MALFORMED, 0)
+                    } else if let Ok(req) = postcard::from_bytes::<proto::GameModeLeaseReq>(&m.payload) {
+                        shared.game_mode_lease(uid, conn_id, req, Instant::now())
+                    } else {
+                        (status::MALFORMED, 0)
+                    };
+                    reply(&mut conn, op::GAME_MODE_LEASE, st, id)?;
+                }
+                op::GAME_MODE_RELEASE => {
+                    let (st, id) = if m.payload.len() > proto::GAME_MODE_REQ_MAX {
+                        (status::MALFORMED, 0)
+                    } else if let Ok(req) = postcard::from_bytes::<proto::GameModeReleaseReq>(&m.payload) {
+                        shared.game_mode_release(uid, req, Instant::now())
+                    } else {
+                        (status::MALFORMED, 0)
+                    };
+                    reply(&mut conn, op::GAME_MODE_RELEASE, st, id)?;
                 }
                 op::SUBSCRIBE => {
                     let Some((person, history, rx)) = shared.subscribe(uid) else {
@@ -919,6 +1413,46 @@ pub mod client {
                     Some(&st) => Err(io::Error::other(format!("praecod refused the withdraw (status {st})"))),
                     None => Err(io::Error::new(io::ErrorKind::InvalidData, "short reply")),
                 };
+            }
+        }
+    }
+
+    /// Persistent connection for `_moderamen` to hold/refresh/release per-owner Game Mode leases.
+    pub struct GameModeClient {
+        c: Connection,
+    }
+
+    impl GameModeClient {
+        pub fn connect(sock: &Path) -> io::Result<Self> {
+            Ok(Self { c: Connection::connect(sock)? })
+        }
+
+        pub fn lease(&mut self, req: &proto::GameModeLeaseReq) -> io::Result<(u8, u64)> {
+            let p = postcard::to_stdvec(req)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            self.c.send_message(proto::CLASS, op::GAME_MODE_LEASE, flag::RESPONSE_EXPECTED, &p)?;
+            self.recv_reply(op::GAME_MODE_LEASE)
+        }
+
+        pub fn release(&mut self, req: &proto::GameModeReleaseReq) -> io::Result<(u8, u64)> {
+            let p = postcard::to_stdvec(req)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            self.c.send_message(proto::CLASS, op::GAME_MODE_RELEASE, flag::RESPONSE_EXPECTED, &p)?;
+            self.recv_reply(op::GAME_MODE_RELEASE)
+        }
+
+        fn recv_reply(&mut self, want_op: u16) -> io::Result<(u8, u64)> {
+            loop {
+                let m = self.c.recv_message()?;
+                if m.opcode_class == proto::CLASS && m.op == want_op && m.flags & flag::IS_RESPONSE != 0 {
+                    let Some(&st) = m.payload.first() else {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "short reply"));
+                    };
+                    let id_bytes: [u8; 8] = m.payload.get(1..9)
+                        .and_then(|s| s.try_into().ok())
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short reply"))?;
+                    return Ok((st, u64::from_le_bytes(id_bytes)));
+                }
             }
         }
     }

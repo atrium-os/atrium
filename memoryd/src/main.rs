@@ -29,9 +29,17 @@
 
 use std::ffi::CString;
 use std::fs;
+use std::io::Read;
 use std::os::raw::c_void;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 fn sysctl_i32(name: &str) -> Option<i32> {
     let c = CString::new(name).ok()?;
@@ -61,6 +69,27 @@ fn sysctl_string(name: &str) -> Result<String, ()> {
         }
         buf.truncate(len.saturating_sub(1)); // drop the trailing NUL
         String::from_utf8(buf).map_err(|_| ())
+    }
+}
+
+fn physmem_mib() -> u64 {
+    let mut v: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    let name = CString::new("hw.physmem").unwrap();
+    // SAFETY: `v` and `len` point to writable stack storage matching `u64` size.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&mut v as *mut u64).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 {
+        v / (1024 * 1024)
+    } else {
+        0
     }
 }
 
@@ -251,7 +280,30 @@ struct PressureJailStat {
     name: [u8; PRESSURE_JAIL_NAME],
 }
 
+// KERNEL PREREQUISITE (freebsd-src kernel source is outside this workspace):
+// `/dev/pressure` exposes a fixed `PRESSURE_MAX_JAILS = 16` static array and
+// does not yet recycle slots when ephemeral jails exit. Once >= 16 slots are
+// occupied, `s.njails >= PRESSURE_MAX_JAILS` drops newly created jails from the
+// snapshot until `kern_pressure.c` + `<sys/pressure.h>` reclaim dead slots and
+// lift the cap. Clamp all indexing to `PRESSURE_MAX_JAILS` and warn loudly.
 const PRESSURE_MAX_JAILS: usize = 16;
+static PRESSURE_SATURATED_WARNED: AtomicBool = AtomicBool::new(false);
+
+fn check_pressure_saturation(njails: u32) -> bool {
+    let saturated = (njails as usize) >= PRESSURE_MAX_JAILS;
+    if saturated {
+        if !PRESSURE_SATURATED_WARNED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "memoryd: WARNING /dev/pressure reached {PRESSURE_MAX_JAILS}-jail static slot cap \
+                 (njails={njails}); new jails may be omitted until kernel kern_pressure.c slot \
+                 reclamation and cap lift land"
+            );
+        }
+    } else {
+        PRESSURE_SATURATED_WARNED.store(false, Ordering::Relaxed);
+    }
+    saturated
+}
 
 /// The complete pressure state, read in one PRESSURE_GET ioctl on /dev/pressure —
 /// the jailed-governor read path (sysctls aren't reachable from inside a jail).
@@ -289,10 +341,11 @@ const fn pressure_get_ioctl() -> libc::c_ulong {
 struct PressureKq {
     kq: i32,
     fd: i32,
+    wake_r: Option<OwnedFd>,
 }
 
 impl PressureKq {
-    fn new(trip_bp: i64) -> Option<Self> {
+    fn new(trip_bp: i64, wake_r: Option<OwnedFd>) -> Option<Self> {
         let path = CString::new("/dev/pressure").ok()?;
         let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY) };
         if fd < 0 {
@@ -307,7 +360,7 @@ impl PressureKq {
         kev.ident = fd as usize;
         kev.filter = libc::EVFILT_READ;
         kev.flags = (libc::EV_ADD | libc::EV_CLEAR) as u16;
-        kev.data = trip_bp; // threshold delivered to the knote as kn_sdata
+        kev.data = trip_bp as _; // threshold delivered to the knote as kn_sdata
         let r = unsafe {
             libc::kevent(kq, &kev, 1, std::ptr::null_mut(), 0, std::ptr::null())
         };
@@ -315,19 +368,41 @@ impl PressureKq {
             unsafe { libc::close(kq); libc::close(fd) };
             return None;
         }
-        Some(PressureKq { kq, fd })
+        if let Some(ref wfd) = wake_r {
+            let mut wkev: libc::kevent = unsafe { std::mem::zeroed() };
+            wkev.ident = wfd.as_raw_fd() as usize;
+            wkev.filter = libc::EVFILT_READ;
+            wkev.flags = libc::EV_ADD as u16;
+            // SAFETY: wfd stays open for the lifetime of PressureKq; kq is valid.
+            let _ = unsafe {
+                libc::kevent(kq, &wkev, 1, std::ptr::null_mut(), 0, std::ptr::null())
+            };
+        }
+        Some(PressureKq { kq, fd, wake_r })
     }
 
-    /// Block until a pressure edge (or `timeout`, if given). `None` = sleep
-    /// indefinitely — the zero-wakeup idle path.
+    /// Block until a pressure edge, status wake pipe, or `timeout`, draining
+    /// any pending wake bytes. `None` = sleep indefinitely — zero-wakeup idle.
     fn wait(&self, timeout: Option<Duration>) {
-        let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
+        let mut evs: [libc::kevent; 2] = unsafe { std::mem::zeroed() };
         let ts = timeout.map(|d| libc::timespec {
             tv_sec: d.as_secs() as libc::time_t,
             tv_nsec: d.subsec_nanos() as libc::c_long,
         });
         let tsp = ts.as_ref().map_or(std::ptr::null(), |t| t as *const _);
-        unsafe { libc::kevent(self.kq, std::ptr::null(), 0, &mut ev, 1, tsp) };
+        let n = unsafe { libc::kevent(self.kq, std::ptr::null(), 0, evs.as_mut_ptr(), 2, tsp) };
+        if n > 0 {
+            if let Some(ref wfd) = self.wake_r {
+                let mut drain = [0u8; 64];
+                loop {
+                    // SAFETY: wfd is a non-blocking pipe fd owned by self.
+                    let r = unsafe { libc::read(wfd.as_raw_fd(), drain.as_mut_ptr().cast(), drain.len()) };
+                    if r <= 0 {
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     /// Read the full pressure snapshot via PRESSURE_GET. This is the jailed read
@@ -338,7 +413,12 @@ impl PressureKq {
         let r = unsafe {
             libc::ioctl(self.fd, pressure_get_ioctl(), &mut s as *mut PressureSnapshot)
         };
-        if r < 0 { None } else { Some(s) }
+        if r < 0 {
+            None
+        } else {
+            let _ = check_pressure_saturation(s.njails);
+            Some(s)
+        }
     }
 }
 
@@ -353,7 +433,7 @@ impl Drop for PressureKq {
 /// the operator's window onto what memfed/memoryd see. Run as root on the host
 /// (or jailed with /dev/pressure granted).
 fn dump_snapshot() {
-    let pkq = match PressureKq::new(4000) {
+    let pkq = match PressureKq::new(4000, None) {
         Some(k) => k,
         None => { eprintln!("memoryd --dump: cannot open /dev/pressure"); std::process::exit(1); }
     };
@@ -390,11 +470,15 @@ fn main() {
         None
     };
 
+    let (wake_r, wake_w) = nonblock_wake_pipe();
+    let gm_state = Arc::new(Mutex::new(GameModeState::default()));
+    spawn_status_subscriber(status_sock_path(), Arc::clone(&gm_state), wake_w);
+
     let have_full = full_avg10_pct().is_some();
     // Edge-trigger when the kernel exposes `full` (the trip is on full_avg10, which
     // is exactly what /dev/pressure fires on). Without `full` the gate is some+free,
     // which the trigger does not track, so fall back to the 1 s poll.
-    let pkq = if have_full { PressureKq::new((full_trip * 100.0) as i64) } else { None };
+    let pkq = if have_full { PressureKq::new((full_trip * 100.0) as i64, wake_r) } else { None };
     eprintln!(
         "memoryd: {} | thrash = {} | wakeup = {} | posture {} | cascade TRIM->EXIT->KILL | registry {}",
         if armed { "ARMED" } else { "dry-run" },
@@ -429,6 +513,8 @@ fn main() {
     let mut thrash_run = 0u32;
     let mut pending: Option<Pending> = None;
     let mut prev_jail_full: std::collections::HashMap<i32, u64> = std::collections::HashMap::new();
+    let mut last_pretrim_gen = 0u64;
+    let phys_mib = physmem_mib();
     loop {
         // Primary read path: one PRESSURE_GET ioctl on /dev/pressure delivers the
         // whole state (global + per-jail) — the jailed governor never touches a host
@@ -445,11 +531,26 @@ fn main() {
             || sysctl_i32("kern.pressure.memory.nstalled").unwrap_or(0),
             |s| s.nstalled);
         let members = read_members(&registry);
+        let gm_snap = {
+            gm_state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        };
+        if gm_snap.active && gm_snap.lease_gen != last_pretrim_gen {
+            last_pretrim_gen = gm_snap.lease_gen;
+            if below_pretrim_watermark(free, phys_mib) {
+                for m in pretrim_candidates(&members, &gm_snap.exempt_jails) {
+                    let r = signal(m.pid, m.jail.as_deref(), libc::SIGINFO);
+                    eprintln!(
+                        "GAME_MODE PRE-TRIM pid={} tier={} name={} jail={:?} -> SIGINFO{}",
+                        m.pid, m.tier, m.name, m.jail, dry(&format!("rc={r}"))
+                    );
+                }
+            }
+        }
         // The culprit jail = the one whose per-jail `full` climbed most since the
         // last tick (locally stalled, not merely RAM-hungry). Used only to bias the
         // within-tier tie-break — tier still dominates. None if no jail is thrashing.
         let cur_jail_full = match &snap {
-            Some(s) => s.jails[..s.njails as usize].iter()
+            Some(s) => s.jails[..(s.njails as usize).min(PRESSURE_MAX_JAILS)].iter()
                 .map(|j| (j.jid, j.full_ns)).collect(),
             None => jail_full_ns(),
         };
@@ -520,20 +621,12 @@ fn main() {
                 eprintln!("full={} some={:.1}% free={}MB nstalled={} members={} culprit={:?} posture={}(tol {}s) thrash_run={}{}",
                     fulls, avg10, free, nstalled, members.len(), culprit, posture, tolerance, thrash_run, if thrash { " [THRASH]" } else { "" });
                 if thrash_run >= tolerance {
-                    if !members.is_empty() {
-                        // Victim = lowest lifecycle tier (tier dominates — never shed
-                        // a higher-tier app to spare a lower one). Within that tier,
-                        // bias toward a member of the CULPRIT jail (the one actually
-                        // thrashing, per per-jail `full`) — shedding it addresses the
-                        // cause, not an innocent member of a healthy jail. Failing
-                        // that, the largest RSS (frees the most, fastest). NEVER the
-                        // largest RSS overall (the kernel's blunt vm_pageout_oom).
-                        let min_tier = members.iter().map(|m| m.tier).min().unwrap();
+                    let physical_oom = free <= free_floor.min(128);
+                    let exempt = if gm_snap.active { &gm_snap.exempt_jails[..] } else { &[] };
+                    if let Some(v) = select_victim(&members, culprit, exempt, physical_oom, |pid| rss_kb(pid)).cloned() {
+                        let min_tier = v.tier;
                         let culprit_in_tier = culprit.is_some()
-                            && members.iter().any(|m| m.tier == min_tier && m.jid == culprit);
-                        let v = members.iter()
-                            .filter(|m| m.tier == min_tier && (!culprit_in_tier || m.jid == culprit))
-                            .max_by_key(|m| rss_kb(m.pid)).unwrap().clone();
+                            && v.jid == culprit;
                         if culprit_in_tier {
                             eprintln!("ATTRIBUTION culprit jail {} (highest per-jail full delta); biasing the tier-{} tie-break toward it",
                                 culprit.unwrap(), min_tier);
@@ -546,6 +639,8 @@ fn main() {
                             v.pid, v.tier, v.name, dry(&format!("rc={}", r)));
                         pending = Some(Pending { pid: v.pid, tier: v.tier, name: v.name.clone(), jail: v.jail.clone(), stage: Stage::Trim, since: Instant::now() });
                         thrash_run = 0;
+                    } else if !members.is_empty() {
+                        eprintln!("thrash but all live members are Tier U0 Game Mode exempt (no physical OOM)");
                     } else {
                         eprintln!("thrash but no registered members to shed");
                     }
@@ -562,5 +657,321 @@ fn main() {
             Some(kq) => kq.wait(Some(Duration::from_secs(1))),
             None => sleep(Duration::from_secs(1)),
         }
+    }
+}
+
+const DEFAULT_STATUS_SOCK: &str = "/var/run/atrium/moderamen-status/moderamend-status.sock";
+const MAX_STATUS_FRAME_BYTES: usize = 16 * 1024;
+const STATUS_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn status_sock_path() -> PathBuf {
+    match std::env::var("MODERAMEN_STATUS_SOCK") {
+        Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
+        _ => PathBuf::from(DEFAULT_STATUS_SOCK),
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct StatusSnapshot {
+    #[serde(default)]
+    active: bool,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    game_jail: Option<(String, u64)>,
+    #[serde(default)]
+    worker_jails: Vec<(String, u64)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct GameModeState {
+    active: bool,
+    exempt_jails: Vec<(String, u64)>,
+    lease_gen: u64,
+}
+
+impl GameModeState {
+    fn apply_snapshot(&mut self, snap: StatusSnapshot) -> bool {
+        let mut next_exempt = Vec::new();
+        if snap.active {
+            if let Some(gj) = snap.game_jail.clone() {
+                next_exempt.push(gj);
+            }
+            next_exempt.extend(snap.worker_jails);
+        }
+        let entered = snap.active
+            && (!self.active
+                || next_exempt.first() != self.exempt_jails.first());
+        self.active = snap.active;
+        self.exempt_jails = next_exempt;
+        if entered {
+            self.lease_gen = self.lease_gen.wrapping_add(1);
+        }
+        entered
+    }
+
+    fn reset_fail_open(&mut self) {
+        self.active = false;
+        self.exempt_jails.clear();
+    }
+}
+
+fn below_pretrim_watermark(free: u64, phys_mib: u64) -> bool {
+    free < 1024 || (phys_mib > 0 && free * 100 < phys_mib * 15)
+}
+
+fn is_exempt_member(m: &Member, exempt: &[(String, u64)]) -> bool {
+    m.jail
+        .as_deref()
+        .is_some_and(|jname| exempt.iter().any(|(name, _)| name == jname))
+}
+
+fn pretrim_candidates<'a>(members: &'a [Member], exempt: &[(String, u64)]) -> Vec<&'a Member> {
+    let Some(min_tier) = members
+        .iter()
+        .filter(|m| !is_exempt_member(m, exempt))
+        .map(|m| m.tier)
+        .min()
+    else {
+        return Vec::new();
+    };
+    members
+        .iter()
+        .filter(|m| !is_exempt_member(m, exempt) && m.tier == min_tier)
+        .collect()
+}
+
+fn select_victim<'a, F>(
+    members: &'a [Member],
+    culprit: Option<i32>,
+    exempt: &[(String, u64)],
+    physical_oom: bool,
+    mut rss_fn: F,
+) -> Option<&'a Member>
+where
+    F: FnMut(i32) -> u64,
+{
+    let non_exempt: Vec<&'a Member> = members
+        .iter()
+        .filter(|m| !is_exempt_member(m, exempt))
+        .collect();
+    let pool: Vec<&'a Member> = if !non_exempt.is_empty() {
+        non_exempt
+    } else if physical_oom {
+        members.iter().collect()
+    } else {
+        return None;
+    };
+    let min_tier = pool.iter().map(|m| m.tier).min()?;
+    let culprit_in_tier = culprit.is_some()
+        && pool.iter().any(|m| m.tier == min_tier && m.jid == culprit);
+    pool.into_iter()
+        .filter(|m| m.tier == min_tier && (!culprit_in_tier || m.jid == culprit))
+        .max_by_key(|m| rss_fn(m.pid))
+}
+
+fn read_status_frame<R: Read>(r: &mut R) -> std::io::Result<Option<StatusSnapshot>> {
+    let mut hdr = [0u8; 4];
+    match r.read(&mut hdr)? {
+        0 => return Ok(None),
+        n if n < 4 => r.read_exact(&mut hdr[n..])?,
+        _ => {}
+    }
+    let len = u32::from_le_bytes(hdr) as usize;
+    if len == 0 || len > MAX_STATUS_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("status frame length {len} out of 1..={MAX_STATUS_FRAME_BYTES}"),
+        ));
+    }
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body)?;
+    let snap = serde_json::from_slice::<StatusSnapshot>(&body)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(Some(snap))
+}
+
+fn nonblock_wake_pipe() -> (Option<OwnedFd>, Option<OwnedFd>) {
+    let mut fds = [-1i32; 2];
+    // SAFETY: fds points to a 2-element i32 array for pipe().
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return (None, None);
+    }
+    for fd in fds {
+        // SAFETY: fd was just returned open by pipe().
+        unsafe {
+            let fl = libc::fcntl(fd, libc::F_GETFL);
+            if fl >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+            }
+            let fd_fl = libc::fcntl(fd, libc::F_GETFD);
+            if fd_fl >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFD, fd_fl | libc::FD_CLOEXEC);
+            }
+        }
+    }
+    // SAFETY: fds[0] and fds[1] are valid newly opened descriptors.
+    unsafe { (Some(OwnedFd::from_raw_fd(fds[0])), Some(OwnedFd::from_raw_fd(fds[1]))) }
+}
+
+fn wake_loop(wake_w: Option<&OwnedFd>) {
+    if let Some(w) = wake_w {
+        let b = [1u8; 1];
+        // SAFETY: non-blocking write of 1 byte to wake kqueue waiter.
+        let _ = unsafe { libc::write(w.as_raw_fd(), b.as_ptr().cast(), 1) };
+    }
+}
+
+fn run_status_connection(
+    mut stream: UnixStream,
+    state: &Mutex<GameModeState>,
+    wake_w: Option<&OwnedFd>,
+) {
+    let _ = stream.set_read_timeout(Some(STATUS_READ_TIMEOUT));
+    loop {
+        match read_status_frame(&mut stream) {
+            Ok(Some(snap)) => {
+                let entered = {
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.apply_snapshot(snap)
+                };
+                if entered {
+                    wake_loop(wake_w);
+                }
+            }
+            Ok(None) | Err(_) => {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.reset_fail_open();
+                return;
+            }
+        }
+    }
+}
+
+fn spawn_status_subscriber(
+    sock: PathBuf,
+    state: Arc<Mutex<GameModeState>>,
+    wake_w: Option<OwnedFd>,
+) {
+    std::thread::spawn(move || loop {
+        match UnixStream::connect(&sock) {
+            Ok(stream) => {
+                run_status_connection(stream, &state, wake_w.as_ref());
+            }
+            Err(_) => {
+                state.lock().unwrap_or_else(|e| e.into_inner()).reset_fail_open();
+            }
+        }
+        sleep(Duration::from_millis(500));
+    });
+}
+
+#[cfg(test)]
+mod gamemode_tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::net::UnixListener;
+
+    fn member(pid: i32, tier: i32, name: &str, jail: Option<&str>) -> Member {
+        Member {
+            pid,
+            tier,
+            name: name.into(),
+            jid: None,
+            jail: jail.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn tier_u0_exempts_game_and_workers_until_physical_oom() {
+        let members = vec![
+            member(101, 100, "game", Some("app-game--0")),
+            member(102, 100, "game-worker", Some("w-dec-101-1")),
+            member(201, 200, "bg-app", Some("app-bg--0")),
+        ];
+        let exempt = vec![
+            ("app-game--0".into(), 11),
+            ("w-dec-101-1".into(), 12),
+        ];
+
+        // Even though game + worker have lower tier (100 < 200), non-OOM thrash must pick bg-app!
+        let v = select_victim(&members, None, &exempt, false, |pid| pid as u64 * 1024).unwrap();
+        assert_eq!(v.pid, 201);
+
+        // If ONLY exempt members exist and not physical OOM, select_victim returns None.
+        let only_u0 = &members[..2];
+        assert!(select_victim(only_u0, None, &exempt, false, |pid| pid as u64).is_none());
+
+        // Under physical OOM with zero non-exempt left, fallback may shed.
+        assert!(select_victim(only_u0, None, &exempt, true, |pid| pid as u64).is_some());
+    }
+
+    #[test]
+    fn pretrim_targets_lowest_non_exempt_tier_when_below_watermark() {
+        assert!(below_pretrim_watermark(900, 16384));
+        assert!(below_pretrim_watermark(1500, 16384)); // < 15% of 16 GiB (2457 MiB)
+        assert!(!below_pretrim_watermark(4096, 16384));
+
+        let members = vec![
+            member(1, 50, "game", Some("app-game--0")),
+            member(2, 100, "bg-tab", Some("app-bg--1")),
+            member(3, 500, "fg-music", Some("app-music--0")),
+        ];
+        let exempt = vec![("app-game--0".into(), 7)];
+        let cands = pretrim_candidates(&members, &exempt);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].pid, 2);
+    }
+
+    #[test]
+    fn status_subscriber_parses_frames_and_resets_fail_open_on_eof() {
+        let dir = std::env::temp_dir().join(format!("memoryd-gm-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("status.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let state = Arc::new(Mutex::new(GameModeState::default()));
+        let t_server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let msg = serde_json::to_vec(&StatusSnapshot {
+                active: true,
+                owner: Some("ada".into()),
+                game_jail: Some(("app-game--0".into(), 5)),
+                worker_jails: vec![("w-game-1".into(), 6)],
+            })
+            .unwrap();
+            conn.write_all(&(msg.len() as u32).to_le_bytes()).unwrap();
+            conn.write_all(&msg).unwrap();
+            conn.flush().unwrap();
+            // Brief wait before closing to let client observe active state.
+            std::thread::sleep(Duration::from_millis(80));
+            drop(conn);
+        });
+
+        let stream = UnixStream::connect(&sock).unwrap();
+        let st_clone = Arc::clone(&state);
+        let h_client = std::thread::spawn(move || run_status_connection(stream, &st_clone, None));
+        std::thread::sleep(Duration::from_millis(30));
+        {
+            let st = state.lock().unwrap();
+            assert!(st.active);
+            assert_eq!(st.lease_gen, 1);
+            assert_eq!(st.exempt_jails.len(), 2);
+        }
+        t_server.join().unwrap();
+        h_client.join().unwrap();
+        let st = state.lock().unwrap();
+        assert!(!st.active, "EOF must fail open and drop Game Mode exemptions");
+        assert!(st.exempt_jails.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pressure_slot_cap_guard_detects_saturation() {
+        PRESSURE_SATURATED_WARNED.store(false, Ordering::Relaxed);
+        assert!(!check_pressure_saturation(15));
+        assert!(check_pressure_saturation(16));
+        assert!(!check_pressure_saturation(2));
     }
 }

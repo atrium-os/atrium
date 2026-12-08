@@ -465,6 +465,8 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
         }
     }
 
+    let mut govern_jaild: Option<portcullisd::jaild_client::Client> = None;
+
     loop {
         let req = match read_request(&mut reader) {
             Ok(r) => r,
@@ -562,7 +564,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             };
             handle_exec_instance(app_id.clone(), instance.clone(), 16, (Some(PANE_MEMORY_MB), None, true), Some(rule), Vec::new(),
                                  &owner, &user, &shared, &LIMITER, &mut writer, &reader, None, Some(pane_uid), None, None, false,
-                                 Some(data), None)?;
+                                 Some(data), None, Some(*serves))?;
             continue;
         }
         if let Request::ExecInstance { app_id, instance, tmpfs_mb, memory_mb, cpu_pct, require_memory_limit, serves, persona: into, workspace } = req {
@@ -718,8 +720,9 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
                     continue;
                 }
             };
+            let parent_uid = serves.or_else(|| registry.resolve(uid).map(|_| uid));
             handle_exec_instance(app_id, instance, tmpfs_mb, limits, rule, Vec::new(), &owner, &user, &shared,
-                                 &LIMITER, &mut writer, &reader, None, as_uid, None, domain, false, None, work)?;
+                                 &LIMITER, &mut writer, &reader, None, as_uid, None, domain, false, None, work, parent_uid)?;
             continue;
         }
         /* ★ WorkerCall (app-composition.md §4, dev-tools-plan.md M5): one
@@ -773,7 +776,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             };
             handle_exec_instance(app, Some(instance), 32, (None, None, false), Some(rule), Vec::new(),
                                  &person, &user, &shared, &LIMITER, &mut writer, &reader, None, None, Some(worker.clone()),
-                                 Some((person.clone(), persona.clone())), false, None, None)?;
+                                 Some((person.clone(), persona.clone())), false, None, None, Some(uid))?;
             continue;
         }
         /* ★ SystemWorker (app-composition.md C6, dev-tools.md §3.5): one of
@@ -839,7 +842,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             let instance = fetcher_instance(uid);
             eprintln!("portcullisd: system worker {bundle} {instance} for {app} ({person}) runs as {}", rule.run_as);
             handle_exec_instance(bundle.to_string(), Some(instance), 16, (None, None, true), Some(rule), Vec::new(),
-                                 &owner, &user, &shared, &LIMITER, &mut writer, &reader, None, None, None, None, false, None, None)?;
+                                 &owner, &user, &shared, &LIMITER, &mut writer, &reader, None, None, None, None, false, None, None, Some(uid))?;
             continue;
         }
         /* ★ OpenFetcher (docs/spec/nuntius.md §2): a Nuntius of the caller's
@@ -883,7 +886,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             eprintln!("portcullisd: fetcher {instance} for {app} (uid {uid})");
             // A fetcher needs no scratch space beyond its own small tmpfs.
             handle_exec_instance(portcullis_ipc::NUNTIUS_APP.to_string(), Some(instance), 16, (None, None, true), Some(rule), extra_env,
-                                 &owner, &user, &shared, &LIMITER, &mut writer, &reader, None, None, None, caller_domain(uid), true, None, None)?;
+                                 &owner, &user, &shared, &LIMITER, &mut writer, &reader, None, None, None, caller_domain(uid), true, None, None, Some(uid))?;
             continue;
         }
         /* ★ OpenPortalFetcher (atrium-net.md §8.1): a captive portal's
@@ -940,7 +943,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             portcullisd::portal::watch(true);
             // The sign-in page is the network's own: never in a tunnel.
             let r = handle_exec_instance(portcullis_ipc::NUNTIUS_APP.to_string(), Some(instance), 16, (None, None, true), Some(rule), extra_env,
-                                         &owner, &user, &shared, &LIMITER, &mut writer, &reader, None, None, None, None, false, None, None);
+                                         &owner, &user, &shared, &LIMITER, &mut writer, &reader, None, None, None, None, false, None, None, Some(uid));
             portcullisd::portal::watch(false);
             r?;
             continue;
@@ -990,7 +993,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             let instance = fetcher_instance(uid);
             eprintln!("portcullisd: CDM {instance} ({key_system}) for {app} (uid {uid})");
             handle_exec_instance(portcullis_ipc::HOSPES_CDM_APP.to_string(), Some(instance), 16, (None, None, true), Some(rule), Vec::new(),
-                                 &owner, &user, &shared, &LIMITER, &mut writer, &reader, Some(&prepare), None, None, caller_domain(uid), false, None, None)?;
+                                 &owner, &user, &shared, &LIMITER, &mut writer, &reader, Some(&prepare), None, None, caller_domain(uid), false, None, None, Some(uid))?;
             continue;
         }
         /* ★ Opening files (opening-files.md §6.2): gated on the PEER UID, as
@@ -1240,6 +1243,22 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             write_response(&mut writer, &resp)?;
             continue;
         }
+        if matches!(req, Request::InstanceSnapshot) {
+            let resp = handle_instance_snapshot(uid);
+            write_response(&mut writer, &resp)?;
+            continue;
+        }
+        if matches!(
+            req,
+            Request::GovernGameModeRctl { .. }
+                | Request::GovernClearGameModeRctl { .. }
+                | Request::GovernGameModeNetQos { .. }
+                | Request::GovernClearGameModeNetQos { .. }
+        ) {
+            let resp = handle_govern_lease(uid, req, &mut govern_jaild);
+            write_response(&mut writer, &resp)?;
+            continue;
+        }
         /* Session-launcher broker verbs — same peer-uid gating shape as the
          * governor verbs (the caller must be a `session_launch` service, i.e.
          * the jailed, non-root _ostiarius). docs/spec/ostiarius-privsep.md. */
@@ -1389,6 +1408,9 @@ fn handle_exec_instance(
     /* Some: an editor plugin's granted workspace `work`, read-only at
      * /work (checked by the caller, ide::plugin_work). */
     work:     Option<(PathBuf, u32)>,
+    /* Some: parent app uid that owns this worker/helper jail, for read-only
+     * InstanceSnapshot attribution. */
+    parent_uid: Option<u32>,
 ) -> std::io::Result<()> {
     /* ★ LIMITED BEFORE THE FD HANDSHAKE, not after. Answering ReadyForFds
      * first would have the client send three descriptors the daemon is about
@@ -1620,6 +1642,7 @@ fn handle_exec_instance(
     }
     // A worker's caller has its answer once the jail is removed; its mounts
     // are unwound after (a dying jail can pin them for seconds).
+    let _worker_guard = WorkerJailGuard::register(jail_name_for(&spec), parent_uid);
     let run = if spec.worker.is_some() { portcullis_oneshot::run_with_fds_detached } else { portcullis_oneshot::run_with_fds };
     let resp = match run(&spec, Some(stdio), extra_fds) {
         // The worker's own status (jaild reaps it); None = killed by a signal.
@@ -2941,6 +2964,7 @@ fn vpn_window_busy(app: &str) -> bool {
 /// Wait for the stale window without changing the attempt it sees.
 fn open_queued_vpn_sign_in(app: String) {
     use std::time::{Duration, Instant};
+
     loop {
         let mut queue = QUEUED_VPN_SIGN_IN.lock().unwrap();
         let Some(((_, sign_in, attempt), queued_at)) = queue.as_ref() else { return };
@@ -4290,6 +4314,10 @@ fn handle_govern(uid: u32, req: Request) -> Response {
                 pcpu: None,
                 jail_name,
                 memoryuse_mb,
+                readbps: None,
+                writebps: None,
+                readiops: None,
+                writeiops: None,
             }),
         _ => return Response::Error { message: "not a govern request".into() },
     };
@@ -4305,6 +4333,121 @@ fn handle_govern(uid: u32, req: Request) -> Response {
             Response::Error { message: format!("jaild denied [{rule}]: {detail}") },
         Ok((other, _)) => Response::Error { message: format!("jaild: {other:?}") },
         Err(e) => Response::Error { message: format!("jaild send: {e}") },
+    }
+}
+
+static ACTIVE_WORKERS: std::sync::LazyLock<Mutex<HashMap<String, u32>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct WorkerJailGuard {
+    jail_name: Option<String>,
+}
+
+impl WorkerJailGuard {
+    fn register(jail_name: Option<String>, parent_uid: Option<u32>) -> Self {
+        if let (Some(name), Some(uid)) = (&jail_name, parent_uid) {
+            ACTIVE_WORKERS.lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone(), uid);
+        }
+        Self { jail_name }
+    }
+}
+
+impl Drop for WorkerJailGuard {
+    fn drop(&mut self) {
+        if let Some(name) = self.jail_name.take() {
+            ACTIVE_WORKERS.lock().unwrap_or_else(|e| e.into_inner()).remove(&name);
+        }
+    }
+}
+
+fn check_service_cap(
+    uid: u32,
+    cap_name: &str,
+    predicate: impl Fn(&portcullisd::system_services::Capabilities) -> bool,
+) -> Result<(), Response> {
+    if uid == 0 {
+        return Ok(());
+    }
+    let outcome = match portcullisd::system_services::load_dir(std::path::Path::new(SERVICES_DIR)) {
+        Ok(o) => o,
+        Err(e) => return Err(Response::Error { message: format!("services.d load: {e}") }),
+    };
+    let ok = outcome.manifests.iter().any(|m| {
+        m.exec.as_ref().is_some_and(|e| e.uid == uid) && predicate(&m.capabilities)
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(Response::Error {
+            message: format!("cap.{cap_name}.denied: uid {uid} is not authorized"),
+        })
+    }
+}
+
+fn handle_instance_snapshot(uid: u32) -> Response {
+    use portcullisd::jaild_client::Client;
+
+    if let Err(resp) = check_service_cap(uid, "instance_snapshot", |c| {
+        c.instance_snapshot || c.memory_govern
+    }) {
+        return resp;
+    }
+
+    let mut client = match Client::connect(JAILD_SOCK) {
+        Ok(c) => c,
+        Err(e) => return Response::Error { message: format!("jaild connect: {e}") },
+    };
+    let jails = match client.send(&jaild::protocol::Request::JailSnapshot) {
+        Ok((jaild::protocol::Response::JailSnapshot { jails }, _)) => jails,
+        Ok((jaild::protocol::Response::PolicyDenied { rule, detail }, _)) => {
+            return Response::Error { message: format!("jaild denied [{rule}]: {detail}") };
+        }
+        Ok((other, _)) => return Response::Error { message: format!("jaild: {other:?}") },
+        Err(e) => return Response::Error { message: format!("jaild send: {e}") },
+    };
+
+    let registry = load_registry();
+    let workers = ACTIVE_WORKERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    portcullisd::govern::build_instance_snapshot(jails, &registry, &workers)
+}
+
+/// Broker transient RCTL / dummynet leases over a per-connection `jaild` socket
+/// so peer EOF immediately drops the upstream `jaild` socket and reverts leases.
+fn handle_govern_lease(
+    uid: u32,
+    req: Request,
+    conn: &mut Option<portcullisd::jaild_client::Client>,
+) -> Response {
+    use portcullisd::jaild_client::Client;
+
+    if let Err(resp) = check_service_cap(uid, "lease_control", |c| c.lease_control) {
+        return resp;
+    }
+
+    let jreq = match portcullisd::govern::translate_lease_request(req) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+
+    if conn.is_none() {
+        match Client::connect(JAILD_SOCK) {
+            Ok(c) => *conn = Some(c),
+            Err(e) => return Response::Error { message: format!("jaild connect: {e}") },
+        }
+    }
+    let client = conn.as_mut().expect("connected above");
+    match client.send(&jreq) {
+        Ok((jaild::protocol::Response::Ok, _)) => Response::Ok,
+        Ok((jaild::protocol::Response::PolicyDenied { rule, detail }, _)) => {
+            Response::Error { message: format!("jaild denied [{rule}]: {detail}") }
+        }
+        Ok((other, _)) => Response::Error { message: format!("jaild: {other:?}") },
+        Err(e) => {
+            // Drop the cached upstream fd so no stale lease connection lingers
+            // across reconnect; let caller retry cleanly on next heartbeat.
+            *conn = None;
+            Response::Error { message: format!("jaild send: {e}") }
+        }
     }
 }
 
@@ -4976,8 +5119,14 @@ fn handle(req: Request, user: &str, shared: &Mutex<Tenants>) -> Response {
             /* Caught by serve() before reaching here. */
             message: "internal: Launch must go through handle_launch".into(),
         },
-        Request::GovernReap { .. } | Request::GovernSetRctl { .. } => Response::Error {
-            /* Caught by serve() before reaching here (routed to handle_govern). */
+        Request::GovernReap { .. }
+        | Request::GovernSetRctl { .. }
+        | Request::InstanceSnapshot
+        | Request::GovernGameModeRctl { .. }
+        | Request::GovernClearGameModeRctl { .. }
+        | Request::GovernGameModeNetQos { .. }
+        | Request::GovernClearGameModeNetQos { .. } => Response::Error {
+            /* Caught by serve() before reaching here (routed to handle_govern / handle_instance_snapshot). */
             message: "internal: governor verbs must go through handle_govern".into(),
         },
         Request::LaunchSessionComponent { .. }

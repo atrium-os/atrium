@@ -12,6 +12,7 @@
 /// Boot order: `after` edges, classes, held dependents (fast-boot.md §6).
 pub mod boot_graph;
 pub mod cdm;
+pub mod govern;
 pub mod home;
 pub mod host_mount;
 pub mod init_phase;

@@ -229,6 +229,10 @@ pub mod control {
     // which it follows focus again (WmPadRelease, no payload in the reply).
     pub const OP_WM_PADS:               u16 = 0x052c;
     pub const OP_WM_PAD_RELEASE:        u16 = 0x052d;
+    /// Read-only F6 GPU context / slot-cadence activity snapshot for Game Mode
+    /// auto-detect eligibility (`docs/spec/game-mode.md` §2.3); never keys on
+    /// `OP_WM_SET_RENDERING`.
+    pub const OP_WM_GAME_ACTIVITY:      u16 = 0x052e;
 
     // Async events (server → client). Sent with envelope flag
     // ASYNC_EVENT (aqueduct::envelope::flags::ASYNC_EVENT).
@@ -719,6 +723,23 @@ pub struct WmPadsReply {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WmPadRelease {
     pub device_id: u32,
+}
+
+/// Read-only per-window/UID rendering cadence & F6 GPU context signal
+/// returned by `OP_WM_GAME_ACTIVITY` (`docs/spec/game-mode.md` §2.3).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WmWindowActivity {
+    pub uid: u32,
+    pub window_id: u32,
+    pub f6_active: bool,
+    pub slot_fps: u32,
+    pub high_cadence: bool,
+}
+
+/// Reply to `OP_WM_GAME_ACTIVITY`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct WmGameActivityReply {
+    pub entries: Vec<WmWindowActivity>,
 }
 
 pub const APPEARANCE_LIGHT: u32 = 0;
@@ -3370,6 +3391,7 @@ mod tests {
             control::OP_PAD_CLAIM,
             control::OP_WM_PADS,
             control::OP_WM_PAD_RELEASE,
+            control::OP_WM_GAME_ACTIVITY,
             control::OP_DRAG_BEGIN,
             control::OP_WM_CREDENTIAL_SLOT,
             control::EV_DRAG_ENTER,
@@ -3422,6 +3444,17 @@ mod tests {
             embeds: vec![[7, 1]],
         };
         assert_eq!(decode::<WmEnumerateReply>(&encode(&en).unwrap()).unwrap(), en);
+
+        let ga = WmGameActivityReply {
+            entries: vec![WmWindowActivity {
+                uid: 1001,
+                window_id: 5,
+                f6_active: true,
+                slot_fps: 60,
+                high_cadence: true,
+            }],
+        };
+        assert_eq!(decode::<WmGameActivityReply>(&encode(&ga).unwrap()).unwrap(), ga);
     }
 }
 

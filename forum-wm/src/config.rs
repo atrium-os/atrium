@@ -44,15 +44,35 @@ pub struct ForumConfig {
     /// Per-app space assignment: app-id → space index (0-based).
     #[serde(default)]
     pub assign: HashMap<String, usize>,
+    /// Automatic fullscreen Game Mode detection (Curia › Game Mode, default on).
+    #[serde(default = "default_game_mode_auto")]
+    pub game_mode_auto_detect: bool,
+    /// Per-app Game Mode policy override (`auto | always | never`).
+    #[serde(default)]
+    pub game_mode_apps: HashMap<String, forum_wm::game_mode::AppGameModePolicy>,
+    /// App IDs with user-consented signed manifest Game Mode hints.
+    #[serde(default)]
+    pub game_mode_consented_hints: Vec<String>,
 }
 
 fn default_spaces() -> usize {
     DEFAULT_SPACES
 }
 
+fn default_game_mode_auto() -> bool {
+    true
+}
+
 impl Default for ForumConfig {
     fn default() -> Self {
-        Self { spaces: DEFAULT_SPACES, names: Vec::new(), assign: HashMap::new() }
+        Self {
+            spaces: DEFAULT_SPACES,
+            names: Vec::new(),
+            assign: HashMap::new(),
+            game_mode_auto_detect: true,
+            game_mode_apps: HashMap::new(),
+            game_mode_consented_hints: Vec::new(),
+        }
     }
 }
 
@@ -195,13 +215,14 @@ mod tests {
 
     #[test]
     fn out_of_range_count_and_rules_are_clamped() {
-        let cfg = ForumConfig { spaces: 999, names: vec![], assign: HashMap::new() }.sanitized();
+        let cfg = ForumConfig { spaces: 999, names: vec![], assign: HashMap::new(), ..Default::default() }.sanitized();
         assert_eq!(cfg.spaces, MAX_SPACES);
         // a rule pointing past the (clamped) range is dropped.
         let cfg = ForumConfig {
             spaces: 2,
             names: vec![],
             assign: HashMap::from([("a".into(), 5usize), ("b".into(), 1usize)]),
+            ..Default::default()
         }
         .sanitized();
         assert_eq!(cfg.assign.get("a"), None, "rule past range dropped");

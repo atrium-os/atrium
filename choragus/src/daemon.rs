@@ -16,7 +16,11 @@
 //! tickets: an embedded player that says one in `Hello` plays as its parent
 //! app, and only if the parent holds `audio` (lyra-v1.md §4, decision 4).
 
-use crate::app::{role_from_wire, CAP_ATTRIBUTION, CAP_AUDIO, CAP_CONTROL, CAP_DEVICE, CAP_MEDIA};
+use crate::app::{role_from_wire, CAP_ATTRIBUTION, CAP_AUDIO, CAP_CONTROL, CAP_DEVICE, CAP_GAMEMODE, CAP_MEDIA};
+use crate::gamemode::{
+    baseline_target_fill_frames, clamp_ttl_ms, gamemode_target_fill_frames, recv_msg, send_msg,
+    valid_owner, GameModeHold, Reply, Request, MAX_COMPANION_UIDS, MAX_LEASES,
+};
 use crate::media::MediaRegistry;
 use crate::grant::GrantStore;
 use crate::policy::{Device, DeviceKind, Session, Stream};
@@ -61,6 +65,8 @@ pub struct Config {
     pub device_driver_uid: Option<u32>,
     /// limend's uid: the only peer served on the attribution socket.
     pub limen_uid: Option<u32>,
+    /// moderamend's uid: the only peer served on the Game Mode control socket.
+    pub moderamen_uid: Option<u32>,
 }
 
 /// Tickets one limend connection may hold at once.
@@ -80,12 +86,18 @@ struct TicketRec {
 
 struct StreamRec {
     conn: u64,
+    uid: u32,
     user: String,
     app_id: String,
     label: String,
     role: WireRole,
     tag: u32,
+    rate: u32,
+    ring_frames: u64,
     ring_bytes: usize,
+    baseline_fill_frames: u64,
+    target_fill_frames: u64,
+    duck_protected: bool,
     policy_db: f32,
     app_gain: f32,
     /// The user's level × master for this app, linear (from [`VolumeStore`]).
@@ -198,8 +210,10 @@ struct State {
     lyrad: UnixStream,
     next_stream: u32,
     next_conn: u64,
+    period_frames: u32,
     streams: HashMap<u32, StreamRec>,
     apps: HashMap<u64, AppConn>,
+    gamemode_leases: HashMap<(String, u32), GameModeHold>,
 }
 
 impl State {
@@ -358,6 +372,135 @@ impl State {
         for (conn, u) in conns {
             let m = self.apps_for(&u);
             self.to_control(conn, &m);
+        }
+    }
+
+    fn prune_expired_gamemode(&mut self, now: Instant) -> bool {
+        let before = self.gamemode_leases.len();
+        self.gamemode_leases.retain(|_, h| !h.is_expired(now));
+        self.gamemode_leases.len() != before
+    }
+
+    fn apply_gamemode_streams(&mut self, now: Instant) {
+        self.prune_expired_gamemode(now);
+        let mut duck_changed = false;
+        for (id, r) in self.streams.iter_mut() {
+            let active = self
+                .gamemode_leases
+                .get(&(r.user.clone(), r.uid))
+                .is_some_and(|h| !h.is_expired(now));
+            r.target_fill_frames = if active {
+                gamemode_target_fill_frames(
+                    r.rate,
+                    self.period_frames,
+                    r.baseline_fill_frames,
+                    r.ring_frames,
+                )
+            } else {
+                r.baseline_fill_frames
+            };
+            if r.duck_protected != active {
+                r.duck_protected = active;
+                if self.sess.set_duck_protected(*id, active) {
+                    duck_changed = true;
+                }
+            }
+        }
+        if duck_changed {
+            self.recompute();
+        }
+    }
+
+    fn companion_uids_for(
+        &mut self,
+        owner: &str,
+        exclude_uid: Option<u32>,
+        now: Instant,
+    ) -> Vec<u32> {
+        self.prune_expired_gamemode(now);
+        let mut uids: Vec<u32> = self
+            .streams
+            .values()
+            .filter(|r| r.open && r.user == owner && Some(r.uid) != exclude_uid)
+            .map(|r| r.uid)
+            .collect();
+        uids.sort_unstable();
+        uids.dedup();
+        uids.truncate(MAX_COMPANION_UIDS);
+        uids
+    }
+
+    fn handle_gamemode_req(&mut self, conn_id: u64, req: Request, now: Instant) -> Reply {
+        match req {
+            Request::QueryCompanions { owner, exclude_uid } => {
+                if !valid_owner(&owner) {
+                    return Reply::Denied { reason: "invalid owner".into() };
+                }
+                let companion_uids = self.companion_uids_for(&owner, exclude_uid, now);
+                Reply::Companions { owner, companion_uids }
+            }
+            Request::AcquireLease { lease_id, owner, game_uid, ttl_ms }
+            | Request::RefreshLease { lease_id, owner, game_uid, ttl_ms } => {
+                if !valid_owner(&owner) {
+                    return Reply::Denied { reason: "invalid owner".into() };
+                }
+                self.prune_expired_gamemode(now);
+                let key = (owner.clone(), game_uid);
+                if !self.gamemode_leases.contains_key(&key) && self.gamemode_leases.len() >= MAX_LEASES {
+                    return Reply::Denied { reason: "lease limit reached".into() };
+                }
+                let ttl = clamp_ttl_ms(ttl_ms);
+                self.gamemode_leases.insert(
+                    key,
+                    GameModeHold {
+                        lease_id,
+                        conn_id,
+                        owner: owner.clone(),
+                        game_uid,
+                        expires_at: now + Duration::from_millis(ttl),
+                    },
+                );
+                self.apply_gamemode_streams(now);
+                let mut affected_streams = 0usize;
+                let mut first_target = None;
+                for r in self.streams.values() {
+                    if r.open && r.user == owner && r.uid == game_uid {
+                        affected_streams += 1;
+                        if first_target.is_none() {
+                            first_target = Some(r.target_fill_frames);
+                        }
+                    }
+                }
+                let target_fill_frames = first_target.unwrap_or_else(|| {
+                    gamemode_target_fill_frames(48_000, self.period_frames, 48_000 / 20, 4096)
+                });
+                Reply::LeaseOk {
+                    lease_id,
+                    expires_in_ms: ttl,
+                    affected_streams,
+                    target_fill_frames,
+                }
+            }
+            Request::ReleaseLease { lease_id, owner } => {
+                if !valid_owner(&owner) {
+                    return Reply::Denied { reason: "invalid owner".into() };
+                }
+                self.prune_expired_gamemode(now);
+                self.gamemode_leases
+                    .retain(|_, h| !(h.owner == owner && (lease_id == 0 || h.lease_id == lease_id)));
+                self.apply_gamemode_streams(now);
+                Reply::Released { lease_id }
+            }
+        }
+    }
+
+    fn release_gamemode_for_conn(&mut self, conn_id: u64, now: Instant) {
+        let mut removed = self.prune_expired_gamemode(now);
+        let before = self.gamemode_leases.len();
+        self.gamemode_leases.retain(|_, h| h.conn_id != conn_id);
+        removed |= self.gamemode_leases.len() != before;
+        if removed {
+            self.apply_gamemode_streams(now);
         }
     }
 }
@@ -679,14 +822,30 @@ fn serve_app(mut app: UnixStream, state: Shared, cfg: Arc<Config>, socket_caps: 
                 }
                 let id = st.next_stream;
                 st.next_stream = st.next_stream.wrapping_add(1);
-                if st.sess.open(Stream::new(id, role_from_wire(params.role))).is_err() {
+                let ring_frames = params.ring_frames();
+                let baseline_fill_frames = baseline_target_fill_frames(params.rate, params.buffer_ms, ring_frames);
+                let now = Instant::now();
+                st.prune_expired_gamemode(now);
+                let gm_active = st
+                    .gamemode_leases
+                    .get(&(v.user.clone(), uid))
+                    .is_some_and(|h| !h.is_expired(now));
+                let target_fill_frames = if gm_active {
+                    gamemode_target_fill_frames(params.rate, st.period_frames, baseline_fill_frames, ring_frames)
+                } else {
+                    baseline_fill_frames
+                };
+                let mut policy_stream = Stream::new(id, role_from_wire(params.role));
+                policy_stream.duck_protected = gm_active;
+                if st.sess.open(policy_stream).is_err() {
                     deny(&mut st, DenyCode::EngineUnavailable);
                     continue;
                 }
                 let held = cfg.seat && portcullis_peer::seat::active_at(&cfg.seat_path).as_deref() != Some(v.user.as_str());
                 st.streams.insert(id, StreamRec {
-                    conn, user: v.user.clone(), app_id: v.app_id.clone(), label: params.label.clone(),
-                    role: params.role, tag, ring_bytes: params.ring_bytes(),
+                    conn, uid, user: v.user.clone(), app_id: v.app_id.clone(), label: params.label.clone(),
+                    role: params.role, tag, rate: params.rate, ring_frames, ring_bytes: params.ring_bytes(),
+                    baseline_fill_frames, target_fill_frames, duck_protected: gm_active,
                     policy_db: 0.0, app_gain: 1.0, user_gain: 1.0, held, sent_db: None, sent_spatial: None, open: false,
                 });
                 st.apps.get_mut(&conn).unwrap().streams.push(id);
@@ -1262,6 +1421,59 @@ fn cancel(st: &mut State, t: &Ticket) {
     }
 }
 
+struct GameModeConnGuard {
+    state: Shared,
+    conn_id: u64,
+}
+
+impl Drop for GameModeConnGuard {
+    fn drop(&mut self) {
+        self.state
+            .lock()
+            .unwrap()
+            .release_gamemode_for_conn(self.conn_id, Instant::now());
+    }
+}
+
+/// Serve `_moderamen` on `audio-gamemode/` (`docs/spec/game-mode.md` §5, §11).
+/// Strictly peer-UID gated; every lease is scoped to both socket `EOF` and a
+/// `5–10 s` TTL. Never touches `/dev/dsp` or OSS fragments.
+fn serve_gamemode(mut c: UnixStream, state: Shared, cfg: Arc<Config>) {
+    let uid = match lyra_protocol::peer::peer_uid(c.as_raw_fd()) {
+        Ok(u) => u,
+        Err(_) => return,
+    };
+    if cfg.moderamen_uid != Some(uid) {
+        eprintln!("choragusd: uid {uid} refused on audio-gamemode (not moderamend)");
+        let _ = send_msg(
+            &mut c,
+            &Reply::Denied {
+                reason: "unauthorized peer".into(),
+            },
+        );
+        return;
+    }
+    let _ = c.set_write_timeout(Some(Duration::from_secs(1)));
+    let conn_id = {
+        let mut st = state.lock().unwrap();
+        st.next_conn += 1;
+        st.next_conn
+    };
+    let _guard = GameModeConnGuard {
+        state: state.clone(),
+        conn_id,
+    };
+    while let Ok(req) = recv_msg::<_, Request>(&mut c) {
+        let reply = state
+            .lock()
+            .unwrap()
+            .handle_gamemode_req(conn_id, req, Instant::now());
+        if send_msg(&mut c, &reply).is_err() {
+            break;
+        }
+    }
+}
+
 /// Read lyrad's messages: hand ring fds to apps, forward events. Returns when
 /// lyrad hangs up.
 fn serve_lyrad(mut rd: UnixStream, state: Shared) -> io::Error {
@@ -1432,10 +1644,23 @@ pub fn run(cfg: Config) -> io::Error {
         lyrad,
         next_stream: 1,
         next_conn: 0,
+        period_frames: cfg.period_frames,
         streams: HashMap::new(),
         apps: HashMap::new(),
+        gamemode_leases: HashMap::new(),
     }));
     let cfg = Arc::new(cfg);
+    {
+        let sweep_state = state.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let mut st = sweep_state.lock().unwrap();
+            let now = Instant::now();
+            if st.prune_expired_gamemode(now) {
+                st.apply_gamemode_streams(now);
+            }
+        });
+    }
     if cfg.seat {
         let (state, path) = (state.clone(), cfg.seat_path.clone());
         std::thread::spawn(move || loop {
@@ -1463,6 +1688,8 @@ pub fn run(cfg: Config) -> io::Error {
                 let (state, cfg) = (state.clone(), cfg.clone());
                 if caps == CAP_ATTRIBUTION {
                     std::thread::spawn(move || serve_attribution(app, state, cfg));
+                } else if caps == CAP_GAMEMODE {
+                    std::thread::spawn(move || serve_gamemode(app, state, cfg));
                 } else if caps == CAP_CONTROL {
                     std::thread::spawn(move || serve_control(app, state, cfg, caps));
                 } else if caps == CAP_MEDIA {
@@ -1514,5 +1741,186 @@ mod volume_mode_tests {
         assert_eq!(master_in_mix(VolumeMode::Fixed, 0.25, true), 0.0, "mute still mutes");
         // A muted Digital master is already 0 in master_gain; Hardware mutes on the device.
         assert_eq!(master_in_mix(VolumeMode::Hardware, 0.0, true), 1.0);
+    }
+}
+
+#[cfg(test)]
+mod gamemode_tests {
+    use super::*;
+    use crate::gamemode::MIN_TTL_MS;
+    use std::os::unix::net::UnixStream;
+
+    fn test_state() -> State {
+        let (lyrad, _peer) = UnixStream::pair().unwrap();
+        let spk = Device { id: 0, kind: DeviceKind::Speakers };
+        State {
+            sess: Session::new(vec![spk], spk.id),
+            ext: HashMap::new(),
+            pending_devices: HashMap::new(),
+            next_output: 1,
+            next_engine: 1,
+            gone_seq: 0,
+            last_user: None,
+            media: MediaRegistry::default(),
+            media_conns: HashMap::new(),
+            volumes: VolumeStore::new(None),
+            outputs: OutputSettings::default(),
+            state_dir: None,
+            device_channels: 2,
+            builtin_card: String::new(),
+            builtin_hw: false,
+            seat: None,
+            controls: HashMap::new(),
+            tickets: HashMap::new(),
+            lyrad,
+            next_stream: 1,
+            next_conn: 0,
+            period_frames: 128,
+            streams: HashMap::new(),
+            apps: HashMap::new(),
+            gamemode_leases: HashMap::new(),
+        }
+    }
+
+    fn insert_stream(
+        st: &mut State,
+        id: u32,
+        conn: u64,
+        uid: u32,
+        user: &str,
+        role: WireRole,
+        buffer_ms: u32,
+        open: bool,
+    ) {
+        let rate = 48_000;
+        let ring_frames = ((rate as u64 * buffer_ms as u64).div_ceil(1000)).max(1).next_power_of_two();
+        let baseline = baseline_target_fill_frames(rate, buffer_ms, ring_frames);
+        st.sess.open(Stream::new(id, role_from_wire(role))).unwrap();
+        st.streams.insert(
+            id,
+            StreamRec {
+                conn,
+                uid,
+                user: user.into(),
+                app_id: format!("app.{uid}"),
+                label: "Stream".into(),
+                role,
+                tag: id,
+                rate,
+                ring_frames,
+                ring_bytes: (ring_frames as usize) * 8,
+                baseline_fill_frames: baseline,
+                target_fill_frames: baseline,
+                duck_protected: false,
+                policy_db: 0.0,
+                app_gain: 1.0,
+                user_gain: 1.0,
+                held: false,
+                sent_db: None,
+                sent_spatial: None,
+                open,
+            },
+        );
+    }
+
+    #[test]
+    fn companion_uids_are_strictly_scoped_to_owner() {
+        let mut st = test_state();
+        let now = Instant::now();
+        insert_stream(&mut st, 1, 1, 50_001, "alice", WireRole::Game, 50, true);
+        insert_stream(&mut st, 2, 2, 50_002, "alice", WireRole::Communication, 50, true);
+        insert_stream(&mut st, 3, 2, 50_002, "alice", WireRole::Media, 50, true);
+        insert_stream(&mut st, 4, 3, 50_003, "alice", WireRole::Media, 50, false); // not open yet
+        insert_stream(&mut st, 5, 4, 50_010, "bob", WireRole::Communication, 50, true);
+        insert_stream(&mut st, 6, 5, 50_011, "bob", WireRole::Media, 50, true);
+
+        assert_eq!(
+            st.handle_gamemode_req(
+                9,
+                Request::QueryCompanions { owner: "alice".into(), exclude_uid: Some(50_001) },
+                now,
+            ),
+            Reply::Companions { owner: "alice".into(), companion_uids: vec![50_002] }
+        );
+        assert_eq!(
+            st.handle_gamemode_req(
+                9,
+                Request::QueryCompanions { owner: "bob".into(), exclude_uid: None },
+                now,
+            ),
+            Reply::Companions { owner: "bob".into(), companion_uids: vec![50_010, 50_011] }
+        );
+        assert!(matches!(
+            st.handle_gamemode_req(
+                9,
+                Request::QueryCompanions { owner: "*".into(), exclude_uid: None },
+                now,
+            ),
+            Reply::Denied { .. }
+        ));
+    }
+
+    #[test]
+    fn ring_fill_target_and_anti_ducking_apply_and_revert_on_ttl_and_eof() {
+        let mut st = test_state();
+        let t0 = Instant::now();
+        insert_stream(&mut st, 1, 1, 50_001, "alice", WireRole::Game, 50, true);
+        insert_stream(&mut st, 2, 2, 50_002, "alice", WireRole::Communication, 50, true);
+        insert_stream(&mut st, 3, 3, 50_003, "alice", WireRole::Media, 50, true);
+        st.recompute();
+        assert_eq!(st.streams[&1].policy_db, -18.0, "baseline game stream ducked by comms");
+        assert_eq!(st.streams[&1].target_fill_frames, 2400);
+
+        // Acquire lease (requested 500ms clamped up to 5000ms).
+        let rep = st.handle_gamemode_req(
+            77,
+            Request::AcquireLease {
+                lease_id: 1,
+                owner: "alice".into(),
+                game_uid: 50_001,
+                ttl_ms: 500,
+            },
+            t0,
+        );
+        assert_eq!(
+            rep,
+            Reply::LeaseOk {
+                lease_id: 1,
+                expires_in_ms: MIN_TTL_MS,
+                affected_streams: 1,
+                target_fill_frames: 256,
+            }
+        );
+        assert_eq!(st.streams[&1].target_fill_frames, 256);
+        assert!(st.streams[&1].duck_protected);
+        assert_eq!(st.streams[&1].policy_db, 0.0, "game stream protected from comms ducking");
+        // Voice chat & background media keep baseline fill targets; background media still ducks.
+        assert_eq!(st.streams[&2].target_fill_frames, 2400);
+        assert_eq!(st.streams[&3].target_fill_frames, 2400);
+        assert_eq!(st.streams[&3].policy_db, -18.0);
+
+        // Before 5s TTL expires, still active; at 5s TTL expires and reverts!
+        assert!(!st.prune_expired_gamemode(t0 + Duration::from_secs(4)));
+        assert!(st.prune_expired_gamemode(t0 + Duration::from_millis(MIN_TTL_MS)));
+        st.apply_gamemode_streams(t0 + Duration::from_millis(MIN_TTL_MS));
+        assert_eq!(st.streams[&1].target_fill_frames, 2400);
+        assert!(!st.streams[&1].duck_protected);
+        assert_eq!(st.streams[&1].policy_db, -18.0);
+
+        // Re-acquire on conn 88, then simulate socket EOF cleanup.
+        let t1 = t0 + Duration::from_secs(6);
+        assert!(matches!(
+            st.handle_gamemode_req(
+                88,
+                Request::AcquireLease { lease_id: 2, owner: "alice".into(), game_uid: 50_001, ttl_ms: 8_000 },
+                t1,
+            ),
+            Reply::LeaseOk { affected_streams: 1, target_fill_frames: 256, .. }
+        ));
+        assert_eq!(st.streams[&1].policy_db, 0.0);
+        st.release_gamemode_for_conn(88, t1 + Duration::from_secs(1));
+        assert_eq!(st.streams[&1].target_fill_frames, 2400);
+        assert!(!st.streams[&1].duck_protected);
+        assert_eq!(st.streams[&1].policy_db, -18.0);
     }
 }

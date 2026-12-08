@@ -62,6 +62,10 @@ kind   = "ro_nullfs"
 source = "/atrium/sockets"
 dest   = "atrium/sockets"
 kind   = "ro_nullfs"
+[[mounts]]
+source = "/var/run/atrium/memfed"
+dest   = "var/run/atrium/memfed"
+kind   = "rw_nullfs"
 
 [exec]
 path = "/usr/local/bin/atrium-memfed"

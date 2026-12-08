@@ -1,0 +1,304 @@
+//! Focus Lease state machine (`docs/spec/game-mode.md` §§2.3, 11).
+//!
+//! Pure, clock-injected state machine enforcing:
+//! - `2–3 s` `forum-wm` heartbeat timeout (live-hang / `SIGSTOP` safety)
+//! - `2–3 s` transient focus-loss debounce
+//! - Immediate revocation on `EOF`, explicit `Revoke`, or `ACTIVE_SESSION` lock/switch
+//! - Periodic `5–10 s` downstream TTL refresh cadence
+
+use std::time::{Duration, Instant};
+
+use portcullis_peer::AppRegistry;
+
+use crate::auth::WmPeer;
+use crate::identity::{resolve_focus_lease, ResolveError, SystemSnapshot};
+use crate::proto::{
+    validate_wm_request, FocusLease, StatusSnapshot, WmLeaseRequest, DEFAULT_DOWNSTREAM_REFRESH_MS,
+    DEFAULT_DOWNSTREAM_TTL_MS, DEFAULT_FOCUS_DEBOUNCE_MS, DEFAULT_WM_HEARTBEAT_TIMEOUT_MS,
+};
+use crate::seat::SeatState;
+
+/// Configuration for `LeaseCoordinator` timers and multi-user throttling policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseConfig {
+    pub heartbeat_timeout: Duration,
+    pub focus_debounce: Duration,
+    pub downstream_ttl: Duration,
+    pub downstream_refresh: Duration,
+    pub throttle_other_users: bool,
+}
+
+impl Default for LeaseConfig {
+    fn default() -> Self {
+        Self {
+            heartbeat_timeout: Duration::from_millis(DEFAULT_WM_HEARTBEAT_TIMEOUT_MS),
+            focus_debounce: Duration::from_millis(DEFAULT_FOCUS_DEBOUNCE_MS),
+            downstream_ttl: Duration::from_millis(DEFAULT_DOWNSTREAM_TTL_MS),
+            downstream_refresh: Duration::from_millis(DEFAULT_DOWNSTREAM_REFRESH_MS),
+            throttle_other_users: false,
+        }
+    }
+}
+
+/// Active lease tracked by `LeaseCoordinator`.
+#[derive(Debug, Clone)]
+pub struct ActiveLease {
+    pub lease: FocusLease,
+    pub peer_id: u64,
+    pub last_heartbeat: Instant,
+    pub last_downstream_refresh: Instant,
+    pub focus_lost_since: Option<Instant>,
+}
+
+/// Why an active lease was revoked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevokeReason {
+    ExplicitRevoke,
+    PeerDisconnected,
+    HeartbeatTimeout,
+    FocusLostDebounceExpired,
+    SeatLockedOrChanged,
+    Superseded,
+}
+
+/// Result of a successful `acquire` transition.
+#[derive(Debug, Clone)]
+pub struct AcquireOutcome {
+    pub lease: FocusLease,
+    pub superseded: Option<FocusLease>,
+}
+
+/// Result of `LeaseCoordinator::tick`.
+#[derive(Debug, Clone, Default)]
+pub struct TickOutcome {
+    pub revoked: Option<(FocusLease, RevokeReason)>,
+    pub refresh_due: Option<FocusLease>,
+}
+
+/// Deterministic coordinator for the single active Focus Lease.
+#[derive(Debug)]
+pub struct LeaseCoordinator {
+    config: LeaseConfig,
+    active: Option<ActiveLease>,
+}
+
+impl LeaseCoordinator {
+    /// Construct a new coordinator with `config`.
+    pub fn new(config: LeaseConfig) -> Self {
+        Self {
+            config,
+            active: None,
+        }
+    }
+
+    /// Borrow the active lease, if any.
+    pub fn active(&self) -> Option<&ActiveLease> {
+        self.active.as_ref()
+    }
+
+    /// Current read-only `StatusSnapshot`.
+    pub fn status_snapshot(&self) -> StatusSnapshot {
+        match &self.active {
+            Some(a) => StatusSnapshot::from_lease(&a.lease),
+            None => StatusSnapshot::inactive(),
+        }
+    }
+
+    /// Attempt to acquire (or replace) the active Focus Lease.
+    ///
+    /// If the seat is locked or belongs to another user, any currently active
+    /// lease is revoked fail-closed and an error is returned.
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire(
+        &mut self,
+        now: Instant,
+        peer_id: u64,
+        peer: &WmPeer,
+        req: &WmLeaseRequest,
+        snapshot: &SystemSnapshot,
+        choragus_uids: &[u32],
+        curia_companions: &[u32],
+        registry: &AppRegistry,
+        seat_state: SeatState,
+    ) -> Result<AcquireOutcome, (String, Option<FocusLease>)> {
+        if !seat_state.is_unlocked() {
+            let dropped = self.active.take().map(|a| a.lease);
+            return Err(("active seat locked or changed".into(), dropped));
+        }
+
+        if let Err(msg) = validate_wm_request(req) {
+            return Err((msg.into(), None));
+        }
+
+        let mut lease = match resolve_focus_lease(
+            peer,
+            req,
+            snapshot,
+            choragus_uids,
+            curia_companions,
+            registry,
+            self.config.throttle_other_users,
+        ) {
+            Ok(l) => l,
+            Err(e) => return Err((resolve_err_msg(&e), None)),
+        };
+
+        lease.ttl_ms = u64::try_from(self.config.downstream_ttl.as_millis())
+            .unwrap_or(DEFAULT_DOWNSTREAM_TTL_MS)
+            .clamp(5_000, 10_000);
+
+        let superseded = self.active.take().map(|a| a.lease);
+        self.active = Some(ActiveLease {
+            lease: lease.clone(),
+            peer_id,
+            last_heartbeat: now,
+            last_downstream_refresh: now,
+            focus_lost_since: None,
+        });
+
+        Ok(AcquireOutcome { lease, superseded })
+    }
+
+    /// Handle a periodic `Heartbeat` from `peer_id` for `lease_id`.
+    ///
+    /// Returns `Ok(())` when accepted, or `Err((reason, dropped_lease))` if
+    /// rejected (revoking the active lease if the seat locked).
+    pub fn heartbeat(
+        &mut self,
+        now: Instant,
+        peer_id: u64,
+        lease_id: u64,
+        seat_state: SeatState,
+    ) -> Result<(), (String, Option<FocusLease>)> {
+        if !seat_state.is_unlocked() {
+            let dropped = self.active.take().map(|a| a.lease);
+            return Err(("seat locked or inactive".into(), dropped));
+        }
+        let Some(active) = self.active.as_mut() else {
+            return Err(("no active lease".into(), None));
+        };
+        if active.peer_id != peer_id || active.lease.lease_id != lease_id {
+            return Err(("lease_id or peer mismatch".into(), None));
+        }
+        active.last_heartbeat = now;
+        Ok(())
+    }
+
+    /// Start (or keep running) the 2–3 s transient focus-loss debounce timer.
+    pub fn focus_lost(
+        &mut self,
+        now: Instant,
+        peer_id: u64,
+        lease_id: u64,
+    ) -> Result<(), String> {
+        let Some(active) = self.active.as_mut() else {
+            return Err("no active lease".into());
+        };
+        if active.peer_id != peer_id || active.lease.lease_id != lease_id {
+            return Err("lease_id or peer mismatch".into());
+        }
+        active.focus_lost_since.get_or_insert(now);
+        Ok(())
+    }
+
+    /// Cancel the transient focus-loss debounce timer when focus returns.
+    pub fn focus_regained(
+        &mut self,
+        now: Instant,
+        peer_id: u64,
+        lease_id: u64,
+        seat_state: SeatState,
+    ) -> Result<(), (String, Option<FocusLease>)> {
+        if !seat_state.is_unlocked() {
+            let dropped = self.active.take().map(|a| a.lease);
+            return Err(("seat locked or inactive".into(), dropped));
+        }
+        let Some(active) = self.active.as_mut() else {
+            return Err(("no active lease".into(), None));
+        };
+        if active.peer_id != peer_id || active.lease.lease_id != lease_id {
+            return Err(("lease_id or peer mismatch".into(), None));
+        }
+        active.focus_lost_since = None;
+        active.last_heartbeat = now;
+        Ok(())
+    }
+
+    /// Explicit revoke by the owning `forum-wm` peer.
+    pub fn revoke(&mut self, peer_id: u64, lease_id: u64) -> Option<FocusLease> {
+        let matches = self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.peer_id == peer_id && a.lease.lease_id == lease_id);
+        if matches {
+            self.active.take().map(|a| a.lease)
+        } else {
+            None
+        }
+    }
+
+    /// Immediate fail-closed revocation on owning `forum-wm` socket `EOF`.
+    pub fn peer_disconnected(&mut self, peer_id: u64) -> Option<FocusLease> {
+        let matches = self.active.as_ref().is_some_and(|a| a.peer_id == peer_id);
+        if matches {
+            self.active.take().map(|a| a.lease)
+        } else {
+            None
+        }
+    }
+
+    /// Advance timers: checks seat state, heartbeat timeout, focus-loss debounce,
+    /// and downstream TTL refresh cadence.
+    pub fn tick<F>(&mut self, now: Instant, seat_check: F) -> TickOutcome
+    where
+        F: FnOnce(&str) -> SeatState,
+    {
+        let Some(active) = self.active.as_ref() else {
+            return TickOutcome::default();
+        };
+
+        if !seat_check(&active.lease.owner).is_unlocked() {
+            let dropped = self.active.take().map(|a| a.lease);
+            return TickOutcome {
+                revoked: dropped.map(|l| (l, RevokeReason::SeatLockedOrChanged)),
+                refresh_due: None,
+            };
+        }
+
+        if now.saturating_duration_since(active.last_heartbeat) >= self.config.heartbeat_timeout {
+            let dropped = self.active.take().map(|a| a.lease);
+            return TickOutcome {
+                revoked: dropped.map(|l| (l, RevokeReason::HeartbeatTimeout)),
+                refresh_due: None,
+            };
+        }
+
+        if let Some(lost_at) = active.focus_lost_since {
+            if now.saturating_duration_since(lost_at) >= self.config.focus_debounce {
+                let dropped = self.active.take().map(|a| a.lease);
+                return TickOutcome {
+                    revoked: dropped.map(|l| (l, RevokeReason::FocusLostDebounceExpired)),
+                    refresh_due: None,
+                };
+            }
+        }
+
+        if let Some(active_mut) = self.active.as_mut() {
+            if now.saturating_duration_since(active_mut.last_downstream_refresh)
+                >= self.config.downstream_refresh
+            {
+                active_mut.last_downstream_refresh = now;
+                return TickOutcome {
+                    revoked: None,
+                    refresh_due: Some(active_mut.lease.clone()),
+                };
+            }
+        }
+
+        TickOutcome::default()
+    }
+}
+
+fn resolve_err_msg(err: &ResolveError) -> String {
+    err.to_string()
+}

@@ -1640,6 +1640,10 @@ pub fn rctl_rules(name: &str, limits: &crate::protocol::RctlLimits) -> io::Resul
     let mut v = vec![];
     if let Some(mb) = limits.memoryuse_mb { v.push(format!("jail:{name}:memoryuse:sigkill={mb}M")) }
     if let Some(p) = limits.pcpu { v.push(format!("jail:{name}:pcpu:deny={p}")) }
+    if let Some(r) = limits.readbps { v.push(format!("jail:{name}:readbps:throttle={r}")) }
+    if let Some(w) = limits.writebps { v.push(format!("jail:{name}:writebps:throttle={w}")) }
+    if let Some(r) = limits.readiops { v.push(format!("jail:{name}:readiops:throttle={r}")) }
+    if let Some(w) = limits.writeiops { v.push(format!("jail:{name}:writeiops:throttle={w}")) }
     Ok(v)
 }
 
@@ -1740,14 +1744,28 @@ fn no_matching_rule(stderr: &str) -> bool {
 /// The new rule goes in FIRST and the superseded ones come out after it, so
 /// the jail is never uncapped in between.
 pub fn set_jail_rctl(name: &str, mb: u64, pcpu: Option<u32>) -> io::Result<()> {
-    let rules = rctl_rules(name, &crate::protocol::RctlLimits { memoryuse_mb: Some(mb), pcpu })?;
+    set_jail_rctl_limits(name, &crate::protocol::RctlLimits {
+        memoryuse_mb: Some(mb),
+        pcpu,
+        ..Default::default()
+    })
+}
+
+/// Set any subset of RCTL limits on jail `name` (`memoryuse`, `pcpu`, `readbps`,
+/// `writebps`, `readiops`, `writeiops`), adding new rules FIRST and then removing
+/// superseded rules for the specified resources so the jail is never uncapped.
+pub fn set_jail_rctl_limits(name: &str, limits: &crate::protocol::RctlLimits) -> io::Result<()> {
+    let rules = rctl_rules(name, limits)?;
+    if rules.is_empty() {
+        return Ok(());
+    }
     add_rctl_rules(&rules)?;
     let out = std::process::Command::new("rctl").arg(format!("jail:{name}")).output()?;
     if !out.status.success() {
         return Err(io::Error::new(io::ErrorKind::Other,
             format!("rctl jail:{name}: {}", String::from_utf8_lossy(&out.stderr).trim())));
     }
-    for old in superseded_rules(&String::from_utf8_lossy(&out.stdout), name, mb, pcpu) {
+    for old in superseded_rules_for_limits(&String::from_utf8_lossy(&out.stdout), name, limits) {
         let o = std::process::Command::new("rctl").arg("-r").arg(&old).output()?;
         if !o.status.success() {
             return Err(io::Error::new(io::ErrorKind::Other,
@@ -1757,18 +1775,141 @@ pub fn set_jail_rctl(name: &str, mb: u64, pcpu: Option<u32>) -> io::Result<()> {
     Ok(())
 }
 
+/// Restore stored permanent `ceilings` on jail `name` after a transient Game Mode
+/// override ends/expires, removing ONLY transient rules for resources in `clear_if_none`
+/// that have no permanent ceiling. Never deletes permanent `[resources]` rules.
+pub fn restore_jail_rctl_limits(
+    name: &str,
+    ceilings: &crate::protocol::RctlLimits,
+    clear_if_none: &crate::protocol::RctlLimits,
+) -> io::Result<()> {
+    if !is_safe_jail_name(name) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            format!("jail name {name:?} contains unsafe characters")));
+    }
+    if !racct_enabled() {
+        return Ok(());
+    }
+    let permanent_rules = rctl_rules(name, ceilings)?;
+    if !permanent_rules.is_empty() {
+        add_rctl_rules(&permanent_rules)?;
+    }
+    let out = std::process::Command::new("rctl").arg(format!("jail:{name}")).output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if no_matching_rule(&stderr) {
+            return Ok(());
+        }
+        return Err(io::Error::new(io::ErrorKind::Other,
+            format!("rctl jail:{name}: {}", stderr.trim())));
+    }
+    for old in rules_to_remove_on_restore(&String::from_utf8_lossy(&out.stdout), name, ceilings, clear_if_none) {
+        let o = std::process::Command::new("rctl").arg("-r").arg(&old).output()?;
+        if !o.status.success() {
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            if !no_matching_rule(&stderr) {
+                return Err(io::Error::new(io::ErrorKind::Other,
+                    format!("rctl -r {old}: {}", stderr.trim())));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The rules in `listing` (`rctl jail:<name>` output, amounts in bytes or
 /// percent) that a new memoryuse `mb` / pcpu `pcpu` supersedes: same jail,
 /// resource and action, another amount. Pure, so it is tested without a kernel.
 pub fn superseded_rules(listing: &str, name: &str, mb: u64, pcpu: Option<u32>) -> Vec<String> {
-    let mem = format!("jail:{name}:memoryuse:sigkill=");
-    let cpu = format!("jail:{name}:pcpu:deny=");
+    superseded_rules_for_limits(
+        listing,
+        name,
+        &crate::protocol::RctlLimits {
+            memoryuse_mb: Some(mb),
+            pcpu,
+            ..Default::default()
+        },
+    )
+}
+
+/// Pure helper returning rules superseded by `limits` (only for resources where
+/// `limits` specifies `Some(...)`).
+pub fn superseded_rules_for_limits(
+    listing: &str,
+    name: &str,
+    limits: &crate::protocol::RctlLimits,
+) -> Vec<String> {
+    let checks = [
+        (format!("jail:{name}:memoryuse:sigkill="), limits.memoryuse_mb.map(|mb| (mb * 1024 * 1024).to_string())),
+        (format!("jail:{name}:pcpu:deny="), limits.pcpu.map(|p| p.to_string())),
+        (format!("jail:{name}:readbps:throttle="), limits.readbps.map(|v| v.to_string())),
+        (format!("jail:{name}:writebps:throttle="), limits.writebps.map(|v| v.to_string())),
+        (format!("jail:{name}:readiops:throttle="), limits.readiops.map(|v| v.to_string())),
+        (format!("jail:{name}:writeiops:throttle="), limits.writeiops.map(|v| v.to_string())),
+    ];
     listing.lines().map(str::trim).filter_map(|l| {
-        if let Some(amt) = l.strip_prefix(&mem) {
-            (amt != (mb * 1024 * 1024).to_string()).then(|| l.to_string())
-        } else if let (Some(amt), Some(p)) = (l.strip_prefix(&cpu), pcpu) {
-            (amt != p.to_string()).then(|| l.to_string())
-        } else { None }
+        for (pfx, expected) in &checks {
+            if let (Some(amt), Some(exp)) = (l.strip_prefix(pfx.as_str()), expected.as_ref()) {
+                if amt != exp {
+                    return Some(l.to_string());
+                }
+            }
+        }
+        None
+    }).collect()
+}
+
+/// Pure helper returning rules to remove when restoring `ceilings`: keeps every
+/// rule matching `ceilings`, drops superseded amounts, and drops transient rules
+/// for resources in `clear_if_none` when `ceilings` has `None`.
+pub fn rules_to_remove_on_restore(
+    listing: &str,
+    name: &str,
+    ceilings: &crate::protocol::RctlLimits,
+    clear_if_none: &crate::protocol::RctlLimits,
+) -> Vec<String> {
+    let specs = [
+        (
+            format!("jail:{name}:memoryuse:sigkill="),
+            ceilings.memoryuse_mb.map(|mb| (mb * 1024 * 1024).to_string()),
+            clear_if_none.memoryuse_mb.is_some(),
+        ),
+        (
+            format!("jail:{name}:pcpu:deny="),
+            ceilings.pcpu.map(|p| p.to_string()),
+            clear_if_none.pcpu.is_some(),
+        ),
+        (
+            format!("jail:{name}:readbps:throttle="),
+            ceilings.readbps.map(|v| v.to_string()),
+            clear_if_none.readbps.is_some(),
+        ),
+        (
+            format!("jail:{name}:writebps:throttle="),
+            ceilings.writebps.map(|v| v.to_string()),
+            clear_if_none.writebps.is_some(),
+        ),
+        (
+            format!("jail:{name}:readiops:throttle="),
+            ceilings.readiops.map(|v| v.to_string()),
+            clear_if_none.readiops.is_some(),
+        ),
+        (
+            format!("jail:{name}:writeiops:throttle="),
+            ceilings.writeiops.map(|v| v.to_string()),
+            clear_if_none.writeiops.is_some(),
+        ),
+    ];
+    listing.lines().map(str::trim).filter_map(|l| {
+        for (pfx, ceil, clear) in &specs {
+            if let Some(amt) = l.strip_prefix(pfx.as_str()) {
+                match ceil {
+                    Some(exp) if amt != exp => return Some(l.to_string()),
+                    None if *clear => return Some(l.to_string()),
+                    _ => {}
+                }
+            }
+        }
+        None
     }).collect()
 }
 
@@ -1890,16 +2031,58 @@ mod privilege_drop_tests {
     #[test]
     fn rctl_rules_are_exactly_these_strings() {
         use crate::protocol::RctlLimits;
-        let r = rctl_rules("app-org-x--7", &RctlLimits { memoryuse_mb: Some(512), pcpu: Some(150) }).unwrap();
+        let r = rctl_rules("app-org-x--7", &RctlLimits { memoryuse_mb: Some(512), pcpu: Some(150), ..Default::default() }).unwrap();
         assert_eq!(r, vec!["jail:app-org-x--7:memoryuse:sigkill=512M", "jail:app-org-x--7:pcpu:deny=150"]);
         assert!(rctl_rules("app-x--7", &RctlLimits::default()).unwrap().is_empty());
-        assert_eq!(rctl_rules("a", &RctlLimits { memoryuse_mb: None, pcpu: Some(100) }).unwrap(),
+        assert_eq!(rctl_rules("a", &RctlLimits { memoryuse_mb: None, pcpu: Some(100), ..Default::default() }).unwrap(),
                    vec!["jail:a:pcpu:deny=100"]);
+        let io_r = rctl_rules("a", &RctlLimits {
+            memoryuse_mb: None,
+            pcpu: None,
+            readbps: Some(10_000_000),
+            writebps: Some(5_000_000),
+            readiops: Some(500),
+            writeiops: Some(250),
+        }).unwrap();
+        assert_eq!(io_r, vec![
+            "jail:a:readbps:throttle=10000000",
+            "jail:a:writebps:throttle=5000000",
+            "jail:a:readiops:throttle=500",
+            "jail:a:writeiops:throttle=250",
+        ]);
         // The name is spliced into a rule, so a metacharacter is refused.
         for bad in ["a;rm", "a:b", "a b", "", "a/b"] {
-            assert!(rctl_rules(bad, &RctlLimits { memoryuse_mb: Some(1), pcpu: None }).is_err(), "{bad}");
+            assert!(rctl_rules(bad, &RctlLimits { memoryuse_mb: Some(1), ..Default::default() }).is_err(), "{bad}");
             assert!(remove_jail_rctl(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn restore_preserves_permanent_ceilings_and_clears_only_transient_io() {
+        let listing = "\
+jail:system-fabrica-1:memoryuse:sigkill=4294967296\n\
+jail:system-fabrica-1:pcpu:deny=400\n\
+jail:system-fabrica-1:pcpu:deny=50\n\
+jail:system-fabrica-1:writebps:throttle=1000000\n\
+jail:system-fabrica-1:readbps:throttle=2000000\n";
+        let ceilings = crate::protocol::RctlLimits {
+            memoryuse_mb: Some(4096),
+            pcpu: Some(400),
+            ..Default::default()
+        };
+        let transient_touched = crate::protocol::RctlLimits {
+            pcpu: Some(50),
+            writebps: Some(1_000_000),
+            readbps: Some(2_000_000),
+            ..Default::default()
+        };
+        let rm = super::rules_to_remove_on_restore(listing, "system-fabrica-1", &ceilings, &transient_touched);
+        assert_eq!(rm, vec![
+            "jail:system-fabrica-1:pcpu:deny=50",
+            "jail:system-fabrica-1:writebps:throttle=1000000",
+            "jail:system-fabrica-1:readbps:throttle=2000000",
+        ]);
+        assert!(!rm.iter().any(|r| r.contains("memoryuse") || r.contains("pcpu:deny=400")));
     }
 
     use super::*;

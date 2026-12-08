@@ -140,6 +140,10 @@ pub fn install(comp: Arc<Mutex<Compositor>>) {
     let _ = ss::PAD_CLAIM.set(Box::new(|client, c| crate::tactus_client::claim(client, c.window_id, c.device_id, c.claim)));
     let _ = ss::WM_PADS.set(crate::tactus_client::wm_pads);
     let _ = ss::WM_PAD_RELEASE.set(crate::tactus_client::take_back);
+    let _ = ss::WM_GAME_ACTIVITY.set(crate::game_mode::activity_snapshot);
+    let _ = ss::NOTE_FRAME_COMMIT.set(crate::game_mode::note_frame_commit);
+    let _ = ss::NOTE_WINDOW_DESTROYED.set(crate::game_mode::note_window_destroyed);
+    let _ = crate::tactus_client::NOTE_USER_ACTIVITY.set(crate::game_mode::note_user_activity);
     use crate::socket_server as ss;
     let _ = ss::OBSERVE.set(|ev, comp| observe(ev, comp, |w| ss::window_owner_uid(w, comp)));
     let _ = ss::DRAG_BEGIN.set(Box::new(move |client, b| match begin(&comp, client, b) {

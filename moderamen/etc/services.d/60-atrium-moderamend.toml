@@ -1,0 +1,102 @@
+# /etc/atrium/services.d/60-atrium-moderamend.toml
+#
+# Jailed launch of moderamend — the unprivileged Focus Lease coordinator
+# for Atrium Game Mode (docs/spec/game-mode.md §§2, 11).
+#
+# moderamend runs NON-ROOT (_moderamen, uid/gid 65059) with:
+#   - no direct rctl(4) or pf(4) privileges
+#   - no network (ip4 = disable)
+#   - no device nodes (atrium_moderamen ruleset 34 = basics only)
+#   - no access to user home directories, Arca secrets, or app pixels
+#
+# Two separated sockets outside /atrium/sockets/:
+#   1. /var/run/atrium/moderamen-wm/moderamend-wm.sock (0666 inside
+#      _moderamen-owned directory, mounted exclusively into forum-wm).
+#   2. /var/run/atrium/moderamen-status/moderamend-status.sock (0666 inside
+#      _moderamen-owned directory, read-only status for opifexd/memoryd).
+
+enabled       = true
+name          = "atrium-moderamend"
+class         = "system"
+path          = "/var/lib/atrium/jails/moderamend"
+children_max  = 0
+devfs_ruleset = 34                               # atrium_moderamen: basics only
+
+[[mounts]]
+source = "/libexec"
+dest   = "libexec"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/lib"
+dest   = "lib"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/usr/lib"
+dest   = "usr/lib"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/usr/local/lib"
+dest   = "usr/local/lib"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/usr/local/bin"
+dest   = "usr/local/bin"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/var/run/atrium/app-registry"
+dest   = "var/run/atrium/app-registry"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/atrium/sockets/ostiarius"
+dest   = "atrium/sockets/ostiarius"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/atrium/sockets/portcullis"
+dest   = "atrium/sockets/portcullis"
+kind   = "rw_nullfs"
+[[mounts]]
+source = "/atrium/sockets/audio-gamemode"
+dest   = "atrium/sockets/audio-gamemode"
+kind   = "rw_nullfs"
+[[mounts]]
+source = "/atrium/sockets/notify"
+dest   = "atrium/sockets/notify"
+kind   = "rw_nullfs"
+[[mounts]]
+source = "/var/run/atrium/fresco-gamemode"
+dest   = "var/run/atrium/fresco-gamemode"
+kind   = "rw_nullfs"
+[[mounts]]
+source = "/var/run/atrium/memfed"
+dest   = "var/run/atrium/memfed"
+kind   = "rw_nullfs"
+[[mounts]]
+source = "/var/run/atrium/moderamen-wm"
+dest   = "var/run/atrium/moderamen-wm"
+kind   = "rw_nullfs"
+[[mounts]]
+source = "/var/run/atrium/moderamen-status"
+dest   = "var/run/atrium/moderamen-status"
+kind   = "rw_nullfs"
+
+[[sockets]]
+path  = "/var/run/atrium/moderamen-wm/moderamend-wm.sock"
+owner = 65059   # _moderamen
+group = 65059
+mode  = "0666"
+
+[[sockets]]
+path  = "/var/run/atrium/moderamen-status/moderamend-status.sock"
+owner = 65059   # _moderamen
+group = 65059
+mode  = "0666"
+
+[exec]
+path = "/usr/local/bin/atrium-moderamend"
+argv = ["atrium-moderamend"]
+uid  = 65059   # _moderamen
+gid  = 65059
+
+[capabilities]
+instance_snapshot = true
+lease_control     = true

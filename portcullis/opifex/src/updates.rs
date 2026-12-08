@@ -273,6 +273,10 @@ pub struct Prefs {
     pub last_sync: u64,
     #[serde(default)]
     pub last_error: String,
+    /// Unix timestamp when security updates (KLP/OS/required) were first
+    /// cooperatively deferred while Game Mode was active (capped at 24 h).
+    #[serde(default)]
+    pub security_deferred_since: Option<u64>,
 }
 
 pub struct PrefStore { pub path: PathBuf }

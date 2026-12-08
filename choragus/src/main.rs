@@ -48,6 +48,7 @@ fn main() {
         state_dir: None,
         device_driver_uid: None,
         limen_uid: None,
+        moderamen_uid: None,
     };
 
     if args.iter().any(|a| a == "--serve") {
@@ -59,10 +60,37 @@ fn main() {
             .collect();
         // limend's door for attribution tickets; no app jail mounts it.
         listeners.push((format!("{root}/audio-attribution/audio-attribution.sock"), choragus::app::CAP_ATTRIBUTION));
+        // moderamend's Game Mode door (`_moderamen` 65059); optional if directory is absent.
+        let gm_sock = match std::env::var("ATRIUM_CHORAGUS_GAMEMODE_SOCK") {
+            Ok(p) if !p.is_empty() => Some(p),
+            _ => {
+                let default_dir = format!("{root}/{}", choragus::gamemode::DEFAULT_GAMEMODE_SOCKET_NAME);
+                let default_sock = format!("{default_dir}/{}.sock", choragus::gamemode::DEFAULT_GAMEMODE_SOCKET_NAME);
+                let inherited = std::env::var("ATRIUM_LISTEN_PATHS")
+                    .ok()
+                    .is_some_and(|ps| ps.split(':').any(|p| p == default_sock));
+                if inherited || std::path::Path::new(&default_dir).exists() || std::fs::create_dir_all(&default_dir).is_ok() {
+                    Some(default_sock)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(p) = gm_sock {
+            listeners.push((p, choragus::app::CAP_GAMEMODE));
+        }
+        let moderamen_uid = match arg(&args, "--moderamen-uid")
+            .map(str::to_string)
+            .or_else(|| std::env::var("ATRIUM_MODERAMEN_UID").ok().filter(|v| !v.trim().is_empty()))
+        {
+            Some(v) => v.trim().parse::<u32>().ok(),
+            None => Some(choragus::gamemode::DEFAULT_MODERAMEN_UID),
+        };
         let cfg = Config {
             listeners,
             device_driver_uid: arg(&args, "--device-driver-uid").and_then(|v| v.parse().ok()),
             limen_uid: arg(&args, "--limen-uid").and_then(|v| v.parse().ok()),
+            moderamen_uid,
             lyrad: env("ATRIUM_LYRAD_SOCK", "/atrium/sockets/lyrad/lyrad.sock"),
             registry: Some(env("ATRIUM_APP_REGISTRY", portcullis_peer::DEFAULT_REGISTRY)),
             policy_base: Some(env("ATRIUM_POLICY_BASE", "/var/db/atrium")),
@@ -100,11 +128,22 @@ fn main() {
         if let Some(p) = arg(&args, "--attribution") {
             listeners.push((p.to_string(), choragus::app::CAP_ATTRIBUTION));
         }
+        if let Some(p) = arg(&args, "--gamemode") {
+            listeners.push((p.to_string(), choragus::app::CAP_GAMEMODE));
+        }
+        let moderamen_uid = match arg(&args, "--moderamen-uid")
+            .map(str::to_string)
+            .or_else(|| std::env::var("ATRIUM_MODERAMEN_UID").ok().filter(|v| !v.trim().is_empty()))
+        {
+            Some(v) => v.trim().parse::<u32>().ok(),
+            None => Some(choragus::gamemode::DEFAULT_MODERAMEN_UID),
+        };
         let cfg = Config {
             listeners,
             state_dir: arg(&args, "--state").map(String::from),
             device_driver_uid: arg(&args, "--device-driver-uid").and_then(|v| v.parse().ok()),
             limen_uid: arg(&args, "--limen-uid").and_then(|v| v.parse().ok()),
+            moderamen_uid,
             lyrad,
             registry: arg(&args, "--app-registry").map(String::from),
             policy_base: arg(&args, "--portcullis-grants").map(String::from),

@@ -146,6 +146,27 @@ pub enum Request {
     /// with `Response::Ok`. For a workspace's egress proxy: the socket is
     /// bound in the jail, served from the host.
     ListenInJail { name: String, port: u16 },
+
+    /// Read-only snapshot of all jaild-managed jails with their immutable
+    /// generation counter `(jail_name, jail_gen)` (game-mode.md §2.2).
+    JailSnapshot,
+
+    /// Apply or refresh a transient Game Mode RCTL override keyed by
+    /// `(jail_name, jail_gen)` with a bounded heartbeat TTL (5–10 s).
+    /// Applies `min(manifest_ceiling, gamemode_cap)` and restores stored
+    /// manifest ceilings on clear, TTL expiry, connection EOF, or startup.
+    SetGameModeRctl(GameModeRctlRequest),
+
+    /// Explicitly revert a transient Game Mode RCTL override for `(jail_name, jail_gen)`
+    /// and restore stored manifest ceilings.
+    ClearGameModeRctl { jail_name: String, jail_gen: u64 },
+
+    /// Attach or refresh FreeBSD `dummynet(4)` (`fq_codel`) inside an
+    /// existing `atrium/<jail>` pf anchor for `(jail_name, jail_gen)` (5 s TTL + EOF).
+    SetGameModeNetQos(GameModeNetQosRequest),
+
+    /// Revert `dummynet(4)` shaping on `atrium/<jail>` and restore baseline anchor rules.
+    ClearGameModeNetQos { jail_name: String, jail_gen: u64 },
 }
 
 /// What kind of jail a [`CreateJailRequest`] is, when it is one portcullisd
@@ -328,6 +349,74 @@ pub struct SetRctlRequest {
     /// leaves the jail's CPU rule as it is.
     #[serde(default)]
     pub pcpu: Option<u32>,
+    /// Storage read bytes/sec cap (`readbps:throttle`).
+    #[serde(default)]
+    pub readbps: Option<u64>,
+    /// Storage write bytes/sec cap (`writebps:throttle`).
+    #[serde(default)]
+    pub writebps: Option<u64>,
+    /// Storage read IOPS cap (`readiops:throttle`).
+    #[serde(default)]
+    pub readiops: Option<u64>,
+    /// Storage write IOPS cap (`writeiops:throttle`).
+    #[serde(default)]
+    pub writeiops: Option<u64>,
+}
+
+/// Transient Game Mode RCTL override (game-mode.md §8.2), keyed by immutable
+/// `(jail_name, jail_gen)` with a bounded `5–10 s` TTL + socket EOF lifetime.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct GameModeRctlRequest {
+    pub jail_name: String,
+    pub jail_gen: u64,
+    /// Lease TTL in milliseconds (clamped to `1_000..=10_000`, default `8_000`).
+    #[serde(default)]
+    pub ttl_ms: u64,
+    #[serde(default)]
+    pub memoryuse_mb: Option<u64>,
+    #[serde(default)]
+    pub pcpu: Option<u32>,
+    #[serde(default)]
+    pub readbps: Option<u64>,
+    #[serde(default)]
+    pub writebps: Option<u64>,
+    #[serde(default)]
+    pub readiops: Option<u64>,
+    #[serde(default)]
+    pub writeiops: Option<u64>,
+}
+
+/// Per-jail `dummynet(4)` shaping tier attached inside `atrium/<jail>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetQosTier {
+    /// Tier U0 low-latency priority `fq_codel` queue (unthrottled).
+    Priority,
+    /// Tier U2 soft-capped bulk `fq_codel` pipe (`bw_kbps`).
+    BulkCap,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct GameModeNetQosRequest {
+    pub jail_name: String,
+    pub jail_gen: u64,
+    pub tier: NetQosTier,
+    #[serde(default)]
+    pub bw_kbps: Option<u32>,
+    /// Lease TTL in milliseconds (clamped to `1_000..=5_000`, default `5_000`).
+    #[serde(default)]
+    pub ttl_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct JailSnapshotEntry {
+    pub jail_name: String,
+    pub jail_gen: u64,
+    pub uid: u32,
+    #[serde(default)]
+    pub class: Option<JailClass>,
+    #[serde(default)]
+    pub is_build: bool,
 }
 
 /// Resource limits a jail is CREATED with, applied by jaild before the jail
@@ -349,10 +438,29 @@ pub struct RctlLimits {
     /// `pcpu` in percent of one CPU (200 = two cores), action deny.
     #[serde(default)]
     pub pcpu: Option<u32>,
+    /// `readbps` in bytes/sec, action throttle.
+    #[serde(default)]
+    pub readbps: Option<u64>,
+    /// `writebps` in bytes/sec, action throttle.
+    #[serde(default)]
+    pub writebps: Option<u64>,
+    /// `readiops` in ops/sec, action throttle.
+    #[serde(default)]
+    pub readiops: Option<u64>,
+    /// `writeiops` in ops/sec, action throttle.
+    #[serde(default)]
+    pub writeiops: Option<u64>,
 }
 
 impl RctlLimits {
-    pub fn is_empty(&self) -> bool { self.memoryuse_mb.is_none() && self.pcpu.is_none() }
+    pub fn is_empty(&self) -> bool {
+        self.memoryuse_mb.is_none()
+            && self.pcpu.is_none()
+            && self.readbps.is_none()
+            && self.writebps.is_none()
+            && self.readiops.is_none()
+            && self.writeiops.is_none()
+    }
 }
 
 /// Create-jail spec.
@@ -754,6 +862,9 @@ pub enum Response {
     /// configuration issue.
     SyscallFailed { name: String, errno: i32, msg: String },
 
+    /// Answer to [`Request::JailSnapshot`].
+    JailSnapshot { jails: Vec<JailSnapshotEntry> },
+
     /// Catch-all for anything that doesn't fit the above. Used
     /// for malformed JSON, oversize frames, etc. Caller should
     /// treat this as fatal.
@@ -772,6 +883,10 @@ pub struct CreateJailResponse {
     /// buffer; the JSON body merely flags its presence.
     #[serde(default)]
     pub procdesc_attached: bool,
+    /// Monotonic jail generation assigned by `jaild` for `(jail_name, jail_gen)`
+    /// identity (prevents JID recycling TOCTOU).
+    #[serde(default)]
+    pub jail_gen: u64,
 }
 
 // -----------------------------------------------------------------
@@ -832,8 +947,12 @@ mod tests {
         let set: SetRctlRequest = serde_json::from_str(r#"{"jail_name":"a","memoryuse_mb":5}"#).unwrap();
         assert_eq!((set.memoryuse_mb, set.pcpu), (5, None));
         let l: RctlLimits = serde_json::from_str(r#"{"pcpu":200}"#).unwrap();
-        assert_eq!(l, RctlLimits { memoryuse_mb: None, pcpu: Some(200) });
+        assert_eq!(l, RctlLimits { memoryuse_mb: None, pcpu: Some(200), ..Default::default() });
         assert!(RctlLimits::default().is_empty() && !l.is_empty());
+        let io_set: SetRctlRequest = serde_json::from_str(
+            r#"{"jail_name":"a","memoryuse_mb":512,"pcpu":50,"readbps":1048576,"writebps":524288,"readiops":100,"writeiops":50}"#
+        ).unwrap();
+        assert_eq!((io_set.readbps, io_set.writebps, io_set.readiops, io_set.writeiops), (Some(1048576), Some(524288), Some(100), Some(50)));
     }
 
     /// Lock the wire format of the governor-broker verbs (the portcullisd client
@@ -858,6 +977,10 @@ mod tests {
             pcpu: None,
             jail_name: "app-org-atrium-web".into(),
             memoryuse_mb: 2048,
+            readbps: None,
+            writebps: None,
+            readiops: None,
+            writeiops: None,
         });
         let back: Request = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
         match back {
