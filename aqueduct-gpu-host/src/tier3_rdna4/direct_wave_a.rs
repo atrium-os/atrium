@@ -72,6 +72,20 @@ pub(crate) fn rt_wave23_opt_enabled() -> bool {
         .unwrap_or(true)
 }
 
+/// Env toggle for Wave 24 RDNA4 RT traversal optimizations (16-entry SoA
+/// LDS stack for 2x occupancy, fast BVH-only dispatch, batched child pushes,
+/// no private-stack LDS zero-init/barrier, LDS WGP_MODE)
+/// (`ATRIUM_RDNA4_WAVE24_RT_OPT`, default `1`).
+pub(crate) fn rt_wave24_opt_enabled() -> bool {
+    std::env::var("ATRIUM_RDNA4_WAVE24_RT_OPT")
+        .ok()
+        .map(|v| {
+            let s = v.trim();
+            !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off"))
+        })
+        .unwrap_or(true)
+}
+
 pub(crate) const MAX_DESCRIPTOR_ARRAY_SLOTS: usize = 1024;
 pub(crate) const MAX_DESCRIPTOR_ARRAY_TOTAL_ENTRIES: usize = 4096;
 
@@ -4239,7 +4253,8 @@ impl PreparedRtPipeline {
     ) -> Result<Binary, String> {
         let want_fast_rt = rt_fast_traversal_enabled();
         let want_w23 = rt_wave23_opt_enabled();
-        let mut var_bytes = Vec::with_capacity(46);
+        let want_w24 = rt_wave24_opt_enabled();
+        let mut var_bytes = Vec::with_capacity(47);
         var_bytes.extend_from_slice(&(raygen_idx as u32).to_le_bytes());
         var_bytes.extend_from_slice(&sbt_buffer_bytes.unwrap_or(u32::MAX).to_le_bytes());
         if let Some((s, b)) = sbt.sbt_buffer {
@@ -4257,6 +4272,7 @@ impl PreparedRtPipeline {
         var_bytes.extend_from_slice(&sbt.callable_stride.to_le_bytes());
         var_bytes.push(u8::from(want_fast_rt));
         var_bytes.push(u8::from(want_w23));
+        var_bytes.push(u8::from(want_w24));
         let key = super::isa_cache::compute_cache_key(
             b"rt-uber-v2",
             &[&self.pipeline_digest, &var_bytes],
@@ -4291,6 +4307,7 @@ impl PreparedRtPipeline {
             &CompilerOptions {
                 rt_fast_traversal: want_fast_rt,
                 rt_wave23_opt: want_w23,
+                rt_wave24_opt: want_w24,
                 ..CompilerOptions::default()
             },
             sbt_buffer_bytes,

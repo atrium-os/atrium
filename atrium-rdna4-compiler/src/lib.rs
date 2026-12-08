@@ -531,8 +531,11 @@ pub struct Options {
     /// `ray_query_proceed` traversal loop (`ATRIUM_RDNA4_RT_FAST_TRAVERSAL`).
     pub rt_fast_traversal: bool,
     /// When `true` alongside `rt_fast_traversal`, enable Wave 23 SoA LDS BVH stack,
-    /// dead `RayQuery` VGPR pruning, and packed-prefix box skips (`ATRIUM_RDNA4_WAVE23_RT_OPT`).
+    /// dead `RayQuery` VGPR pruning, and box-only skips (`ATRIUM_RDNA4_WAVE23_RT_OPT`).
     pub rt_wave23_opt: bool,
+    /// When `true` alongside `rt_wave23_opt`, enable Wave 24 2x-occupancy LDS depth (16),
+    /// fast `is_bvh` dispatch, and batched `V_CMP_NE_U32` box pushes (`ATRIUM_RDNA4_WAVE24_RT_OPT`).
+    pub rt_wave24_opt: bool,
 }
 
 impl Default for Options {
@@ -544,6 +547,7 @@ impl Default for Options {
             ps_fma_mix: false,
             rt_fast_traversal: true,
             rt_wave23_opt: true,
+            rt_wave24_opt: true,
         }
     }
 }
@@ -632,6 +636,7 @@ pub fn compile_with_abi_fp16(
     let mut is = isel::Isel::new_with_options(f, &u, &abi, fp16_export_mask, ps_wave64, o.ps_fma_mix);
     is.rt_fast_traversal = o.rt_fast_traversal && f.ray_query_arrays.is_empty();
     is.rt_wave23_opt = o.rt_wave23_opt && is.rt_fast_traversal;
+    is.rt_wave24_opt = o.rt_wave24_opt && is.rt_wave23_opt;
     is.run()?;
     let total_lds = is.lds_bytes.max(f.workgroup_bytes);
     if total_lds > 64 * 1024 {

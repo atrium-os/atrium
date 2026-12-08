@@ -132,8 +132,10 @@ pub(crate) struct Isel<'a> {
     fused_fp16_exports: HashMap<usize, (VR, VR)>,
     /// Enable low-VGPR, coalesced-push `ray_query_proceed` traversal codegen.
     pub(crate) rt_fast_traversal: bool,
-    /// Enable Wave 23 SoA LDS BVH stack, dead `RayQuery` VGPR pruning, and packed-prefix skips.
+    /// Enable Wave 23 SoA LDS BVH stack, dead `RayQuery` VGPR pruning, and box-only skips.
     pub(crate) rt_wave23_opt: bool,
+    /// Enable Wave 24 2x-occupancy LDS depth, fast `is_bvh` dispatch, and batched child pushes.
+    pub(crate) rt_wave24_opt: bool,
 }
 
 /// True when `f` is a straight-line fragment shader with no control flow,
@@ -535,6 +537,7 @@ impl<'a> Isel<'a> {
             fused_fp16_exports: HashMap::new(),
             rt_fast_traversal: true,
             rt_wave23_opt: true,
+            rt_wave24_opt: true,
             addr_only,
             builtin_comps,
             f,
@@ -6482,11 +6485,21 @@ impl<'a> Isel<'a> {
 
     /// Cooperative workgroup LDS zero-initialization prelude for compute shaders.
     fn emit_lds_zero_init(&mut self) -> Result<(), Error> {
-        if self.lds_bytes == 0 {
+        // In Wave 24+, only shader-declared workgroup LDS (`self.f.workgroup_bytes`)
+        // needs cooperative zero-init and a startup barrier; private per-lane
+        // RayQuery BVH stack slices allocated after `workgroup_bytes` are always
+        // written before read and omitting the clear avoids both startup overhead
+        // and an unnecessary `uses_barrier = true` that blocks `WGP_MODE`.
+        let clear_bytes = if self.rt_wave24_opt {
+            self.f.workgroup_bytes
+        } else {
+            self.lds_bytes
+        };
+        if clear_bytes == 0 {
             return Ok(());
         }
-        let aligned = self.lds_bytes.next_multiple_of(4);
-        self.lds_bytes = aligned;
+        let aligned = clear_bytes.next_multiple_of(4);
+        self.lds_bytes = self.lds_bytes.max(aligned);
         let ls = self.f.local_size;
         let lx = ls[0].max(1);
         let ly = ls[1].max(1);

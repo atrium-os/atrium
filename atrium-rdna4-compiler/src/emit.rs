@@ -36,6 +36,10 @@ struct E<'a> {
     /// Outstanding LDS ops in issue order (returned registers; empty for
     /// stores). DSCNT counts them all and LDS returns in order.
     ds: VecDeque<Vec<u16>>,
+    /// True if an unwaited `DS_STORE` has been issued since the last full `S_WAIT_DSCNT 0`.
+    has_ds_store: bool,
+    /// Pre-scanned once for the function so `Barrier` / `MemoryBarrier` still wait across branches.
+    any_ds_store: bool,
     /// Outstanding sample ops in issue order (SAMPLECNT).
     samples: VecDeque<Vec<u16>>,
     /// Outstanding BVH intersection ops in issue order (BVHCNT).
@@ -90,6 +94,9 @@ impl<'a> E<'a> {
             let left = self.ds.len() - 1 - i;
             self.a.sopp("S_WAIT_DSCNT", left as u16);
             self.ds.drain(..=i);
+            if left == 0 {
+                self.has_ds_store = false;
+            }
         }
         if let Some(i) = self.samples.iter().rposition(|l| l.iter().any(|r| regs.contains(r))) {
             let left = self.samples.len() - 1 - i;
@@ -132,13 +139,22 @@ impl<'a> E<'a> {
             self.a.sopp("S_WAIT_STORECNT", 0);
             self.has_store = false;
         }
-        self.drain_ds();
+        self.drain_ds_loads();
+    }
+
+    fn drain_ds_loads(&mut self) {
+        if self.ds.iter().any(|r| !r.is_empty()) {
+            self.a.sopp("S_WAIT_DSCNT", 0);
+            self.has_ds_store = false;
+        }
+        self.ds.clear();
     }
 
     fn drain_ds(&mut self) {
-        if !self.ds.is_empty() {
+        if !self.ds.is_empty() || self.has_ds_store || self.any_ds_store {
             self.a.sopp("S_WAIT_DSCNT", 0);
             self.ds.clear();
+            self.has_ds_store = false;
         }
     }
 
@@ -476,7 +492,14 @@ impl<'a> E<'a> {
                     f.push(("DATA1", (self.code(*x) - 256) as u64));
                 }
                 self.a.emit(name, "ENC_VDS", &f);
-                self.ds.push_back(dregs);
+                if dregs.is_empty() {
+                    self.has_ds_store = true;
+                    if !self.ds.is_empty() {
+                        self.ds.push_back(dregs);
+                    }
+                } else {
+                    self.ds.push_back(dregs);
+                }
             }
             MI::Scratch { name, vdst, vaddr, data, ioff } => {
                 let w: u16 = if name.ends_with("B128") { 4 } else if name.ends_with("B96") { 3 } else if name.ends_with("B64") { 2 } else { 1 };
@@ -746,6 +769,7 @@ impl<'a> E<'a> {
             }
             MI::Sopp { name, imm } => {
                 self.drain();
+                self.drain_ds();
                 self.a.sopp(name, *imm);
             }
             MI::LoopBegin | MI::LoopEnd => {}
@@ -762,6 +786,8 @@ pub fn emit(mi: &[MI], vregs: &[VRegInfo], asg: &Assignment) -> Vec<u32> {
         vregs,
         loads: VecDeque::new(),
         ds: VecDeque::new(),
+        has_ds_store: false,
+        any_ds_store: mi.iter().any(|m| matches!(m, MI::Ds { vdst: None, .. })),
         samples: VecDeque::new(),
         bvh: VecDeque::new(),
         has_store: false,

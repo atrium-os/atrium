@@ -22,6 +22,8 @@ const DEFAULT_ROOT_NODE_PTR: u32 = ((128 >> 3) & !0xf) | 5;
 const INVALID_NODE: u32 = 0xffff_ffff;
 /// Maximum number of 32-bit node pointers stored in a lane's LDS traversal stack.
 const BVH_STACK_DEPTH: u32 = 32;
+/// Compact per-lane LDS stack depth for Wave 24 (`wg_threads >= 64`), halving LDS for 2x occupancy.
+const BVH_STACK_DEPTH_W24: u32 = 16;
 /// Per-invocation LDS traversal stack stride in bytes (32 dwords per lane).
 pub const BVH_STACK_STRIDE_BYTES: u32 = BVH_STACK_DEPTH * 4;
 /// Maximum BVH traversal loop iterations per `ray_query_proceed` call (GPU hang guard).
@@ -76,9 +78,11 @@ pub(crate) struct RayQueryRegs {
     stack_base_v: VR,
     /// Step in bytes added/subtracted on each push/pop (`4` AoS, `wg_threads * 4` SoA).
     stack_step_bytes: u32,
+    /// Stack depth in dwords per lane (`16` in Wave 24 SoA `>=64` threads, else `32`).
+    stack_depth: u32,
     /// When `true`, LDS traversal stack uses SoA addressing (`tid * 4`, step `wg_threads * 4`).
     stack_soa: bool,
-    /// When `Some`, direct byte-pointer end bound (`stack_base_v + BVH_STACK_DEPTH * stack_step_bytes`).
+    /// When `Some`, direct byte-pointer end bound (`stack_base_v + stack_depth * stack_step_bytes`).
     stack_limit_v: Option<VR>,
     /// Per-lane LDS traversal stack depth (`0..32`) or direct LDS byte pointer when `stack_limit_v.is_some()`.
     stack_sp: VR,
@@ -362,7 +366,13 @@ fn rq_state_operands(rq: &RayQueryRegs) -> [O; RQ_STATE_DWORDS] {
 }
 
 impl<'a> Isel<'a> {
-    fn alloc_rq_regs(&mut self, used: RqUsedFields, stack_step_bytes: u32, stack_soa: bool) -> RayQueryRegs {
+    fn alloc_rq_regs(
+        &mut self,
+        used: RqUsedFields,
+        stack_step_bytes: u32,
+        stack_depth: u32,
+        stack_soa: bool,
+    ) -> RayQueryRegs {
         let tlas_va = self.vreg(Class::V, 2);
         let (bvh_vaddr, cur_bvh_base, t_max, cull_mask, cur_orig, cur_dir, node_ptr, stack_limit_v) =
             if self.rt_fast_traversal {
@@ -424,6 +434,7 @@ impl<'a> Isel<'a> {
             node_ptr,
             stack_base_v,
             stack_step_bytes,
+            stack_depth,
             stack_soa,
             stack_limit_v,
             stack_sp,
@@ -636,6 +647,41 @@ impl<'a> Isel<'a> {
         self.salu("S_MOV_B32", O::Exec, vec![save]);
     }
 
+    /// Push one BVH node pointer using a precomputed `node_v != INVALID_NODE` lane mask.
+    fn push_bvh_stack_masked(&mut self, rq: &RayQueryRegs, node_v: O, not_inv_mask: O) {
+        let Some(limit_v) = rq.stack_limit_v else {
+            self.push_bvh_stack_ex(rq, node_v, true);
+            return;
+        };
+        let save = O::R(self.vreg(Class::S, 1), 0);
+        let l_restore = self.label();
+        let l_skip = self.label();
+        self.sopc("S_CMP_EQ_U32", [not_inv_mask, O::Imm(0)]);
+        self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: l_skip });
+        self.salu("S_AND_SAVEEXEC_B32", save, vec![not_inv_mask]);
+        let has_room = O::R(self.vreg(Class::S, 1), 0);
+        self.valu("V_CMP_LT_U32", has_room, vec![O::R(rq.stack_sp, 0), O::R(limit_v, 0)], 0);
+        self.salu("S_AND_B32", O::Exec, vec![O::Exec, has_room]);
+        self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_restore });
+        self.mi.push(MI::Ds {
+            name: "DS_STORE_B32",
+            vdst: None,
+            addr: O::R(rq.stack_sp, 0),
+            data: Some(node_v),
+            data1: None,
+            off: 0,
+        });
+        self.valu(
+            "V_ADD_NC_U32",
+            O::R(rq.stack_sp, 0),
+            vec![O::R(rq.stack_sp, 0), O::Imm(rq.stack_step_bytes)],
+            0,
+        );
+        self.mi.push(MI::Label(l_restore));
+        self.salu("S_MOV_B32", O::Exec, vec![save]);
+        self.mi.push(MI::Label(l_skip));
+    }
+
     /// Pop one BVH node pointer from the bounded per-lane LDS stack, returning `INVALID_NODE`
     /// when `stack_sp <= (in_blas != 0 ? tlas_sp : floor)`.
     fn pop_bvh_stack(&mut self, rq: &RayQueryRegs, dst_node_ptr: VSlot) {
@@ -713,6 +759,11 @@ impl<'a> Isel<'a> {
         };
         let tid = self.linear_thread_id();
         let stack_soa = self.rt_wave23_opt && self.rq_array_scratch.is_empty();
+        let stack_depth = if self.rt_wave24_opt && self.rq_array_scratch.is_empty() && wg_threads >= 64 {
+            BVH_STACK_DEPTH_W24
+        } else {
+            BVH_STACK_DEPTH
+        };
         let stack_step_bytes = if stack_soa {
             wg_threads.saturating_mul(4)
         } else {
@@ -724,7 +775,7 @@ impl<'a> Isel<'a> {
             }
             let _ = self.accel_rsrc(accel)?;
             let used = compute_rq_used_fields(self.f, rq_id, self.rt_wave23_opt);
-            let regs = self.alloc_rq_regs(used, stack_step_bytes, stack_soa);
+            let regs = self.alloc_rq_regs(used, stack_step_bytes, stack_depth, stack_soa);
             self.zero_rq_regs(&regs);
             let stack_off = O::R(self.vreg(Class::V, 1), 0);
             if stack_soa {
@@ -736,11 +787,11 @@ impl<'a> Isel<'a> {
             if let Some(lim) = regs.stack_limit_v {
                 self.copy_vr(regs.stack_sp, O::R(regs.stack_base_v, 0));
                 self.copy_vr(regs.tlas_sp, O::R(regs.stack_base_v, 0));
-                let total_bytes = BVH_STACK_DEPTH.saturating_mul(stack_step_bytes);
+                let total_bytes = stack_depth.saturating_mul(stack_step_bytes);
                 self.valu("V_ADD_NC_U32", O::R(lim, 0), vec![O::R(regs.stack_base_v, 0), O::Imm(total_bytes)], 0);
             }
             self.rq_stack_base.insert(rq_id, lds);
-            lds = lds.saturating_add(wg_threads.saturating_mul(BVH_STACK_STRIDE_BYTES));
+            lds = lds.saturating_add(wg_threads.saturating_mul(stack_depth * 4));
             self.ray_queries.insert(rq_id, regs);
         }
         self.lds_bytes = lds;
@@ -929,7 +980,7 @@ impl<'a> Isel<'a> {
         if let Some(lim) = rq.stack_limit_v {
             self.copy_vr(rq.stack_sp, O::R(rq.stack_base_v, 0));
             self.copy_vr(rq.tlas_sp, O::R(rq.stack_base_v, 0));
-            let total_bytes = BVH_STACK_DEPTH.saturating_mul(rq.stack_step_bytes);
+            let total_bytes = rq.stack_depth.saturating_mul(rq.stack_step_bytes);
             self.valu(
                 "V_ADD_NC_U32",
                 O::R(lim, 0),
@@ -1356,6 +1407,17 @@ impl<'a> Isel<'a> {
         let node_type = O::R(self.vreg(Class::V, 1), 0);
         self.valu("V_AND_B32", node_type, vec![rq.node_ptr.o(), O::Imm(0xf)], 0);
 
+        let is_bvh = O::R(self.vreg(Class::S, 1), 0);
+        let save_bvh = O::R(self.vreg(Class::S, 1), 0);
+        let l_bvh_body = self.label();
+        let l_after_bvh = self.label();
+        if self.rt_wave24_opt {
+            self.valu("V_CMP_LE_U32", is_bvh, vec![node_type, O::Imm(5)], 0);
+            self.salu("S_MOV_B32", save_bvh, vec![O::Exec]);
+            self.sopc("S_CMP_EQ_U32", [is_bvh, O::Exec]);
+            self.mi.push(MI::Branch { name: "S_CBRANCH_SCC1", target: l_bvh_body });
+        }
+
         // 3) Case Instance node (node_type == 6): load HwInstanceNode and enter BLAS.
         let is_inst = O::R(self.vreg(Class::S, 1), 0);
         self.valu("V_CMP_EQ_U32", is_inst, vec![node_type, O::Imm(6)], 0);
@@ -1671,12 +1733,15 @@ impl<'a> Isel<'a> {
         }
 
         // 5) Case BVH8 Box / Triangle (node_type <= 5): IMAGE_BVH8_INTERSECT_RAY!
-        let is_bvh = O::R(self.vreg(Class::S, 1), 0);
-        self.valu("V_CMP_LE_U32", is_bvh, vec![node_type, O::Imm(5)], 0);
-        let save_bvh = O::R(self.vreg(Class::S, 1), 0);
-        let l_after_bvh = self.label();
-        self.salu("S_AND_SAVEEXEC_B32", save_bvh, vec![is_bvh]);
-        self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_after_bvh });
+        if self.rt_wave24_opt {
+            self.salu("S_AND_SAVEEXEC_B32", save_bvh, vec![is_bvh]);
+            self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_after_bvh });
+            self.mi.push(MI::Label(l_bvh_body));
+        } else {
+            self.valu("V_CMP_LE_U32", is_bvh, vec![node_type, O::Imm(5)], 0);
+            self.salu("S_AND_SAVEEXEC_B32", save_bvh, vec![is_bvh]);
+            self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_after_bvh });
+        }
         {
             let vaddr = if let Some(bv) = rq.bvh_vaddr {
                 bv
@@ -1761,8 +1826,22 @@ impl<'a> Isel<'a> {
                         {
                             let save_hi = O::R(self.vreg(Class::S, 1), 0);
                             self.salu("S_AND_SAVEEXEC_B32", save_hi, vec![any_hi]);
-                            for idx in [7u8, 6, 5, 4] {
-                                self.push_bvh_stack_ex(&rq, O::R(bvh_out, idx), true);
+                            if self.rt_wave24_opt {
+                                let m7 = O::R(self.vreg(Class::S, 1), 0);
+                                let m6 = O::R(self.vreg(Class::S, 1), 0);
+                                let m5 = O::R(self.vreg(Class::S, 1), 0);
+                                let m4 = O::R(self.vreg(Class::S, 1), 0);
+                                self.valu("V_CMP_NE_U32", m7, vec![O::R(bvh_out, 7), O::Imm(INVALID_NODE)], 0);
+                                self.valu("V_CMP_NE_U32", m6, vec![O::R(bvh_out, 6), O::Imm(INVALID_NODE)], 0);
+                                self.valu("V_CMP_NE_U32", m5, vec![O::R(bvh_out, 5), O::Imm(INVALID_NODE)], 0);
+                                self.valu("V_CMP_NE_U32", m4, vec![O::R(bvh_out, 4), O::Imm(INVALID_NODE)], 0);
+                                for (idx, mask) in [(7u8, m7), (6, m6), (5, m5), (4, m4)] {
+                                    self.push_bvh_stack_masked(&rq, O::R(bvh_out, idx), mask);
+                                }
+                            } else {
+                                for idx in [7u8, 6, 5, 4] {
+                                    self.push_bvh_stack_ex(&rq, O::R(bvh_out, idx), true);
+                                }
                             }
                             self.salu("S_MOV_B32", O::Exec, vec![save_hi]);
                         }
@@ -1776,8 +1855,20 @@ impl<'a> Isel<'a> {
                         {
                             let save_lo = O::R(self.vreg(Class::S, 1), 0);
                             self.salu("S_AND_SAVEEXEC_B32", save_lo, vec![any_lo]);
-                            for idx in [3u8, 2, 1] {
-                                self.push_bvh_stack_ex(&rq, O::R(bvh_out, idx), true);
+                            if self.rt_wave24_opt {
+                                let m3 = O::R(self.vreg(Class::S, 1), 0);
+                                let m2 = O::R(self.vreg(Class::S, 1), 0);
+                                let m1 = O::R(self.vreg(Class::S, 1), 0);
+                                self.valu("V_CMP_NE_U32", m3, vec![O::R(bvh_out, 3), O::Imm(INVALID_NODE)], 0);
+                                self.valu("V_CMP_NE_U32", m2, vec![O::R(bvh_out, 2), O::Imm(INVALID_NODE)], 0);
+                                self.valu("V_CMP_NE_U32", m1, vec![O::R(bvh_out, 1), O::Imm(INVALID_NODE)], 0);
+                                for (idx, mask) in [(3u8, m3), (2, m2), (1, m1)] {
+                                    self.push_bvh_stack_masked(&rq, O::R(bvh_out, idx), mask);
+                                }
+                            } else {
+                                for idx in [3u8, 2, 1] {
+                                    self.push_bvh_stack_ex(&rq, O::R(bvh_out, idx), true);
+                                }
                             }
                             self.salu("S_MOV_B32", O::Exec, vec![save_lo]);
                         }

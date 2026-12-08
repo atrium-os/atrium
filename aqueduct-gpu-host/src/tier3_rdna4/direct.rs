@@ -956,7 +956,7 @@ mod hw {
         parse_begin_render_pass, parse_bind_color_attachments, parse_blit_regions,
         parse_buf_img_copy_regions, ps_push_sgpr_offset, refit_as_from_entry,
         resolve_query_results, resolve_subresource_ranges, resolve_view_array_slice,
-        rt_fast_traversal_enabled, rt_wave23_opt_enabled, validate_copy_buffer,
+        rt_fast_traversal_enabled, rt_wave23_opt_enabled, rt_wave24_opt_enabled, validate_copy_buffer,
         validate_copy_image_regions,
         validate_dispatch_base, validate_dispatch_groups, validate_draw_vertex_bounds,
         validate_indirect_draw_params, validate_resolve_image_cmd, validate_sbt_region,
@@ -6509,7 +6509,9 @@ mod hw {
                             )
                         };
                         let use_wave32 = !(wave64_enabled() && wave64_safe);
-                        let use_wgp = wgp_mode_enabled() && !uses_barrier && lds_bytes == 0;
+                        let use_wgp = wgp_mode_enabled()
+                            && !uses_barrier
+                            && (lds_bytes == 0 || (rt_wave24_opt_enabled() && lds_bytes <= 65_536));
                         let push_va = if abi.push {
                             if push_dirty || last_push_va.is_none() {
                                 if push_slot >= PUSH_RING_SLOTS {
@@ -9283,9 +9285,10 @@ mod hw {
             }
             let want_fast_rt = rt_fast_traversal_enabled();
             let want_w23 = rt_wave23_opt_enabled();
+            let want_w24 = rt_wave24_opt_enabled();
             let key = isa_cache::compute_cache_key(
                 b"compute-v2",
-                &[spirv, &spec_key, &[u8::from(want_fast_rt), u8::from(want_w23)]],
+                &[spirv, &spec_key, &[u8::from(want_fast_rt), u8::from(want_w23), u8::from(want_w24)]],
             );
             let bin: Binary = if let Some(hit) = isa_cache::lookup(&key) {
                 hit.binary
@@ -9302,6 +9305,7 @@ mod hw {
                     &CompilerOptions {
                         rt_fast_traversal: want_fast_rt,
                         rt_wave23_opt: want_w23,
+                        rt_wave24_opt: want_w24,
                         ..CompilerOptions::default()
                     },
                 )

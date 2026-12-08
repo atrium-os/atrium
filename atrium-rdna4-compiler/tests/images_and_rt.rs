@@ -1790,10 +1790,8 @@ fn spv_dynamic_indexing_private_ray_query_array_and_copy_logical_e2e() {
     );
 }
 
-#[test]
-fn wave23_rt_soa_lds_stack_and_dead_rq_vgpr_pruning() {
-    let build_rq_gir = |local_x: u32, read_all_fields: bool| -> Function {
-        let mut b = rspirv::dr::Builder::new();
+fn build_wave23_test_rq_gir(local_x: u32, read_all_fields: bool) -> Function {
+    let mut b = rspirv::dr::Builder::new();
         b.capability(Capability::Shader);
         b.capability(Capability::RayQueryKHR);
         b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
@@ -1901,18 +1899,21 @@ fn wave23_rt_soa_lds_stack_and_dead_rq_vgpr_pruning() {
         b.entry_point(ExecutionModel::GLCompute, main, "main", vec![v_as, v_rq, v_out]);
         b.execution_mode(main, rspirv::spirv::ExecutionMode::LocalSize, vec![local_x, 1, 1]);
 
-        let bytes = assemble_le(&b.module().assemble());
-        let ir = atrium_spv_frontend::translate(&bytes).unwrap();
-        let mut gir = atrium_gir::build::build(&ir, 0).unwrap();
-        passes::optimize(&mut gir);
-        gir
-    };
+    let bytes = assemble_le(&b.module().assemble());
+    let ir = atrium_spv_frontend::translate(&bytes).unwrap();
+    let mut gir = atrium_gir::build::build(&ir, 0).unwrap();
+    passes::optimize(&mut gir);
+    gir
+}
 
-    let gir_vis = build_rq_gir(64, false);
+#[test]
+fn wave23_rt_soa_lds_stack_and_dead_rq_vgpr_pruning() {
+    let gir_vis = build_wave23_test_rq_gir(64, false);
     let bin_base = compile_with(
         &gir_vis,
         &Options {
             rt_wave23_opt: false,
+            rt_wave24_opt: false,
             ..Options::default()
         },
     )
@@ -1921,6 +1922,7 @@ fn wave23_rt_soa_lds_stack_and_dead_rq_vgpr_pruning() {
         &gir_vis,
         &Options {
             rt_wave23_opt: true,
+            rt_wave24_opt: false,
             ..Options::default()
         },
     )
@@ -1944,14 +1946,75 @@ fn wave23_rt_soa_lds_stack_and_dead_rq_vgpr_pruning() {
         "expected SoA step of 256 bytes (64 * 4):\n{text}"
     );
 
-    let gir_full = build_rq_gir(64, true);
+    let gir_full = build_wave23_test_rq_gir(64, true);
     let bin_full = compile_with(
         &gir_full,
         &Options {
             rt_wave23_opt: true,
+            rt_wave24_opt: false,
             ..Options::default()
         },
     )
     .expect("all-field RayQuery shader must compile cleanly");
+    let _ = decode_all(&bin_full.code);
+}
+
+#[test]
+fn wave24_rt_lds_occupancy_fast_bvh_dispatch_and_pipelined_ds_stores() {
+    let gir_vis = build_wave23_test_rq_gir(64, false);
+    let bin_w23 = compile_with(
+        &gir_vis,
+        &Options {
+            rt_wave23_opt: true,
+            rt_wave24_opt: false,
+            ..Options::default()
+        },
+    )
+    .expect("wave23 traversal must compile");
+    let bin_w24 = compile_with(
+        &gir_vis,
+        &Options {
+            rt_wave23_opt: true,
+            rt_wave24_opt: true,
+            ..Options::default()
+        },
+    )
+    .expect("wave24 traversal must compile");
+
+    assert_eq!(bin_w23.lds_bytes, 8192);
+    assert_eq!(bin_w24.lds_bytes, 4096);
+    assert!(bin_w23.uses_barrier, "wave23 still emits LDS zero-init barrier");
+    assert!(!bin_w24.uses_barrier, "wave24 skips zero-init barrier for private RQ stack");
+
+    let w23_text = listing(&bin_w23.code);
+    let w24_text = listing(&bin_w24.code);
+    assert!(!w24_text.contains('<'), "decode error in wave24 listing:\n{w24_text}");
+    assert!(
+        !w24_text.contains("S_BARRIER_SIGNAL"),
+        "expected no S_BARRIER_SIGNAL in wave24 listing:\n{w24_text}"
+    );
+    let w23_dscnt = w23_text.matches("S_WAIT_DSCNT").count();
+    let w24_dscnt = w24_text.matches("S_WAIT_DSCNT").count();
+    let w24_loads = w24_text.matches("DS_LOAD_B32").count();
+    let w24_stores = w24_text.matches("DS_STORE_B32").count();
+    assert!(
+        w24_stores >= 7,
+        "expected >= 7 DS_STORE_B32 instructions, got {w24_stores}\n{w24_text}"
+    );
+    assert!(
+        w24_dscnt < w23_dscnt && w24_dscnt <= w24_loads && w24_dscnt <= 5,
+        "expected S_WAIT_DSCNT only for DS_LOAD_B32 (0 on DS_STORE_B32, 0 on barrier): w23={w23_dscnt} w24={w24_dscnt} loads={w24_loads}\n{w24_text}"
+    );
+
+    let gir_full = build_wave23_test_rq_gir(64, true);
+    let bin_full = compile_with(
+        &gir_full,
+        &Options {
+            rt_wave23_opt: true,
+            rt_wave24_opt: true,
+            ..Options::default()
+        },
+    )
+    .expect("all-field Wave 24 RayQuery shader must compile cleanly");
     let _ = decode_all(&bin_full.code);
 }
