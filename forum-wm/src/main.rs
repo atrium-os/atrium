@@ -57,13 +57,24 @@ const KEY_UP: u16 = 0x52;
 /// HID 0x04 = 'A'.
 const KEY_A: u16 = 0x04;
 
+struct HudOverlaySlot {
+    conn: Connection,
+    wid: u32,
+    font_id: Option<u32>,
+    last_text: String,
+}
+
+fn hud_overlay_needs_repaint(last_text: Option<&str>, next_text: &str) -> bool {
+    last_text != Some(next_text)
+}
+
 /// The live frescod connection — the production implementation of the seam the
 /// reconcile loop drives. Each method is one window-management protocol op.
 struct ClientConn {
     conn: Connection,
     activity_cache: Option<(std::time::Instant, Vec<fresco_protocol::WmWindowActivity>)>,
-    hud_window: Option<(Connection, u32)>,
-    perf_hud_window: Option<(Connection, u32)>,
+    hud_window: Option<HudOverlaySlot>,
+    perf_hud_window: Option<HudOverlaySlot>,
 }
 
 impl ClientConn {
@@ -76,14 +87,14 @@ impl ClientConn {
         }
     }
 
-    fn clear_hud_slot(slot: &mut Option<(Connection, u32)>) {
-        if let Some((mut hconn, wid)) = slot.take() {
-            let _ = hconn.window_destroy(wid);
+    fn clear_hud_slot(slot: &mut Option<HudOverlaySlot>) {
+        if let Some(mut s) = slot.take() {
+            let _ = s.conn.window_destroy(s.wid);
         }
     }
 
     fn sync_hud_overlay_window(
-        slot: &mut Option<(Connection, u32)>,
+        slot: &mut Option<HudOverlaySlot>,
         visible: bool,
         non_focusable: bool,
         width: u32,
@@ -94,7 +105,12 @@ impl ClientConn {
             Self::clear_hud_slot(slot);
             return;
         }
-        if slot.is_none() {
+        if let Some(existing) = slot.as_ref() {
+            if !hud_overlay_needs_repaint(Some(existing.last_text.as_str()), text) {
+                return;
+            }
+        } else {
+            let _ = hud_overlay_needs_repaint(None, text);
             let sock = fresco_client::default_socket_path();
             let Ok(mut hconn) = Connection::connect(&sock) else {
                 return;
@@ -107,14 +123,24 @@ impl ClientConn {
                 max_size: Some((width.saturating_add(160), height.saturating_add(12))),
                 ..Default::default()
             };
-            match hconn.window_create(width, height, text, hints) {
-                Ok(wid) => *slot = Some((hconn, wid)),
-                Err(_) => return,
-            }
+            let Ok(wid) = hconn.window_create(width, height, text, hints) else {
+                return;
+            };
+            let font_id = hconn
+                .font_open("system-sans")
+                .ok()
+                .and_then(|f| (f.font_id != 0).then_some(f.font_id));
+            *slot = Some(HudOverlaySlot {
+                conn: hconn,
+                wid,
+                font_id,
+                last_text: String::new(),
+            });
         }
-        let failed = if let Some((hconn, wid)) = slot.as_mut() {
-            let mut ok = hconn.window_set_title(*wid, text).is_ok();
-            if ok && hconn.scene_frame_begin().is_ok() {
+        let failed = if let Some(s) = slot.as_mut() {
+            let mut ok = s.conn.window_set_title(s.wid, text).is_ok()
+                && s.conn.scene_frame_begin().is_ok();
+            if ok {
                 let bg = fresco_protocol::RectParams {
                     x: 0.0,
                     y: 0.0,
@@ -126,22 +152,31 @@ impl ClientConn {
                     a: 0.92,
                     radius: (height as f32) / 2.0,
                 };
-                let _ = hconn.scene_node_rect(1, bg);
-                if let Ok(font) = hconn.font_open("system-sans") {
-                    if font.font_id != 0 {
-                        let _ = hconn.text_run_install(
-                            2,
-                            font.font_id,
-                            12.5,
-                            14.0,
-                            (height as f32) * 0.64,
-                            [0.95, 0.96, 0.98, 1.0],
-                            text,
-                            600,
-                        );
+                ok = s.conn.scene_node_rect(1, bg).is_ok();
+                if ok {
+                    if let Some(font_id) = s.font_id {
+                        ok = s
+                            .conn
+                            .text_run_install(
+                                2,
+                                font_id,
+                                12.5,
+                                14.0,
+                                (height as f32) * 0.64,
+                                [0.95, 0.96, 0.98, 1.0],
+                                text,
+                                600,
+                            )
+                            .is_ok();
                     }
                 }
-                ok = hconn.scene_frame_end().is_ok() && hconn.window_present(*wid).is_ok();
+                ok = ok
+                    && s.conn.scene_frame_end().is_ok()
+                    && s.conn.window_present(s.wid).is_ok();
+            }
+            if ok {
+                s.last_text.clear();
+                s.last_text.push_str(text);
             }
             !ok
         } else {
@@ -915,6 +950,8 @@ static CTL_SOCKET: std::sync::OnceLock<(std::ffi::CString, u64, u64)> = std::syn
 /// handler.
 fn remove_ctl_socket() {
     let Some((path, dev, ino)) = CTL_SOCKET.get() else { return };
+    // SAFETY: `path` is a NUL-terminated CString stored in OnceLock (`stat`/`unlink`
+    // are async-signal-safe), and `st` is POD zeroed before passing `&mut st`.
     unsafe {
         let mut st: libc::stat = std::mem::zeroed();
         if libc::stat(path.as_ptr(), &mut st) == 0
@@ -931,6 +968,7 @@ fn remove_ctl_socket() {
 /// `_exit` — the only async-signal-safe way out.
 extern "C" fn on_terminate(sig: libc::c_int) {
     remove_ctl_socket();
+    // SAFETY: `_exit` is async-signal-safe and immediately terminates after socket cleanup.
     unsafe { libc::_exit(128 + sig) };
 }
 
@@ -949,6 +987,8 @@ fn serve_forum_ctl(
             let _ = CTL_SOCKET.set((c, md.dev() as u64, md.ino() as u64));
         }
     }
+    // SAFETY: `on_terminate` is an `extern "C"` async-signal-safe handler installed for
+    // SIGTERM, SIGINT, and SIGHUP.
     unsafe {
         for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
             libc::signal(sig, on_terminate as libc::sighandler_t);
@@ -1123,6 +1163,8 @@ fn serve_status(mut s: std::os::unix::net::UnixStream, conn: u64, any: bool) {
 fn peer_uid(s: &std::os::unix::net::UnixStream) -> Option<u32> {
     use std::os::fd::AsRawFd;
     let (mut uid, mut gid) = (0u32, 0u32);
+    // SAFETY: `s.as_raw_fd()` is a live Unix-domain socket descriptor and `uid`/`gid`
+    // are valid aligned stack out-parameters for `getpeereid(2)`.
     let rc = unsafe { libc::getpeereid(s.as_raw_fd(), &mut uid, &mut gid) };
     (rc == 0).then_some(uid)
 }
@@ -1172,5 +1214,20 @@ mod tests {
         let err = (&[1u8, 2, 3][..]).read_exact(&mut buf).unwrap_err();
         assert_eq!(err.to_string(), "failed to fill whole buffer");
         assert!(is_compositor_gone(&err));
+    }
+
+    #[test]
+    fn hud_overlay_needs_repaint_skips_unchanged_text_and_redraws_on_change() {
+        assert!(hud_overlay_needs_repaint(None, "Game Mode active · Super+G"));
+        assert!(hud_overlay_needs_repaint(None, ""));
+        assert!(!hud_overlay_needs_repaint(
+            Some("Game Mode active · Super+G"),
+            "Game Mode active · Super+G"
+        ));
+        assert!(hud_overlay_needs_repaint(
+            Some("GM · 60 fps · p99 8.4 ms · smooth"),
+            "GM · 120 fps · p99 8.1 ms · smooth"
+        ));
+        assert!(hud_overlay_needs_repaint(Some(""), "Game Mode off"));
     }
 }

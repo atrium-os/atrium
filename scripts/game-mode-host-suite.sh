@@ -205,6 +205,7 @@ targets = [
 
 safety_only_targets = [
     "choragus/src",
+    "forum-wm/src/main.rs",
 ]
 
 missing_safety = []

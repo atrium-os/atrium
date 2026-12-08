@@ -20,12 +20,19 @@
 #      forum-ctl status -> active, atrium-stutter --frame-stats --status-sock --json
 #      -> active=true + real frescod frame stats, non-empty headless PNG.
 #   3. `forum-ctl game-mode off` reverts both forum-ctl status and atrium-stutter.
-#   4. `kill -9 forum-wm` mid-lease -> moderamend-wm.sock EOF revokes lease < 500 ms.
-#   5. Restarted `forum-wm` re-acquires lease, and `kill -9 atrium-moderamend`
+#   4. `Super+G` hotkey injected over `FRESCOD_INPUT_SOCK` toggles Game Mode ON
+#      and OFF cleanly end-to-end across `frescod` -> `forum-wm` -> `moderamend`
+#      -> `forum-ctl` & `atrium-stutter`.
+#   5. Live `forum-bar::game_mode` (`follow()` + `query_status_fail_open()`)
+#      tracks the `GAME_CONTROLLER` chip state (`inactive -> active alice /
+#      app-org-atrium-gm-u0 -> inactive`) across the `Super+G` toggle (`gm_bar_probe`
+#      also built & verified).
+#   6. `kill -9 forum-wm` mid-lease -> moderamend-wm.sock EOF revokes lease < 500 ms.
+#   7. Restarted `forum-wm` re-acquires lease, and `kill -9 atrium-moderamend`
 #      proves Wave 15 Track 1's fail-closed heartbeat fix live (<= 4 s):
 #      `forum-ctl game-mode status` flips to inactive AND `atrium-stutter` reports
 #      reachable=false, active=false.
-#   6. Zero panics across all daemons/tools, clean PSCI SYSTEM_OFF, zero leftover disks.
+#   8. Zero panics across all daemons/tools, clean PSCI SYSTEM_OFF, zero leftover disks.
 #
 # Usage:
 #   sh scripts/game-mode-desktop-e2e-vm-check.sh [--skip-build]
@@ -60,13 +67,14 @@ EVIDENCE_DIR="${EVIDENCE_DIR:-$ROOT/scratch/game-mode-desktop-e2e-gate}"
 CLEANUP_PY="$ROOT/scripts/disposable-vm-cleanup.py"
 TARGET="aarch64-unknown-freebsd"
 
-gate_begin game-mode-desktop-e2e-vm-check 11
+gate_begin game-mode-desktop-e2e-vm-check 13
 
 FRESCOD_BIN="$ROOT/frescod/target/$TARGET/release/frescod"
 FORUM_WM_BIN="$ROOT/forum-wm/target/$TARGET/release/forum-wm"
 FORUM_CTL_BIN="$ROOT/forum-ctl/target/$TARGET/release/forum-ctl"
 MODERAMEND_BIN="$ROOT/moderamen/target/$TARGET/release/moderamend"
 STUTTER_BIN="$ROOT/atrium-inspect/target/$TARGET/release/atrium-stutter"
+BAR_PROBE_BIN="$ROOT/forum-bar/target/$TARGET/release/examples/gm_bar_probe"
 JAILD_BIN="$ROOT/portcullis/target/$TARGET/release/atrium-jaild"
 RCTL_PROBE_BIN="$ROOT/portcullis/target/$TARGET/release/examples/gm_rctl_dn_probe"
 PORTCULLISD_BIN="$ROOT/portcullis/target/$TARGET/release/portcullisd"
@@ -80,16 +88,13 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
         || gate_abort "cross-build failed for moderamend ($TARGET)"
     (cd "$ROOT/atrium-inspect" && cargo build --offline --release --target "$TARGET" --bin atrium-stutter) \
         || gate_abort "cross-build failed for atrium-stutter ($TARGET)"
+    (cd "$ROOT/forum-bar" && cargo build --offline --release --target "$TARGET" --example gm_bar_probe) \
+        || gate_abort "cross-build failed for gm_bar_probe ($TARGET)"
     (cd "$ROOT/portcullis" && cargo build --offline --release --target "$TARGET" \
         -p jaild --bin atrium-jaild --example gm_rctl_dn_probe -p portcullisd --bin portcullisd) \
         || gate_abort "cross-build failed for portcullis ($TARGET)"
-    if ! (cd "$ROOT/frescod" && cargo build --offline --release --target "$TARGET" --bin frescod); then
-        if [ -x "$FRESCOD_BIN" ]; then
-            echo "note: reusing already-staged $FRESCOD_BIN after frescod build interruption" >&2
-        else
-            gate_abort "cross-build failed for frescod ($TARGET) and no staged binary exists"
-        fi
-    fi
+    (cd "$ROOT/frescod" && cargo build --offline --release --target "$TARGET" --bin frescod) \
+        || gate_abort "cross-build failed for frescod ($TARGET)"
 fi
 
 # Build ephemeral FreeBSD arm64 helper in /tmp (real client window via fresco-client
@@ -111,19 +116,28 @@ edition = "2021"
 libc = "0.2"
 fresco-client = { path = "$ROOT/fresco-client" }
 fresco-protocol = { path = "$ROOT/fresco-protocol" }
+forum-ctl = { path = "$ROOT/forum-ctl" }
 EOF
 cp "$ROOT/forum-wm/Cargo.lock" "$TMP_HELPER_DIR/Cargo.lock"
 
-cat > "$TMP_HELPER_DIR/src/main.rs" <<'EOF'
+cat > "$TMP_HELPER_DIR/src/main.rs" <<EOF
+#[path = "$ROOT/forum-bar/src/game_mode.rs"]
+#[allow(dead_code)]
+mod bar_gm;
+EOF
+
+cat >> "$TMP_HELPER_DIR/src/main.rs" <<'EOF'
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
+use bar_gm::{follow, query_status_fail_open, GameModeShown};
 use fresco_client::Connection;
 use fresco_protocol::{RectParams, WindowHints, WmRole};
 
@@ -340,6 +354,114 @@ fn cmd_probe_acquire(wm_sock: &str, uid: u32, focused_uid: u32) -> i32 {
     0
 }
 
+fn cmd_inject_keys(sock_path: &str, lines: &[String]) -> i32 {
+    let mut s = match UnixStream::connect(sock_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("inject-keys connect {sock_path}: {e}");
+            return 1;
+        }
+    };
+    let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+    let mut payload = Vec::new();
+    for line in lines {
+        payload.extend_from_slice(line.as_bytes());
+        payload.push(b'\n');
+    }
+    if let Err(e) = s.write_all(&payload) {
+        eprintln!("inject-keys write {sock_path}: {e}");
+        return 1;
+    }
+    let _ = s.flush();
+    0
+}
+
+fn bar_wait<F>(
+    rx: &Receiver<GameModeShown>,
+    timeout: Duration,
+    seen: &mut Vec<GameModeShown>,
+    mut pred: F,
+) -> Option<GameModeShown>
+where
+    F: FnMut(&GameModeShown) -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let rem = deadline.saturating_duration_since(now);
+        match rx.recv_timeout(rem.min(Duration::from_millis(200))) {
+            Ok(st) => {
+                seen.push(st.clone());
+                if pred(&st) {
+                    return Some(st);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
+fn write_marker(path: &Path, text: &str) -> bool {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, text.as_bytes()).is_ok() && fs::rename(&tmp, path).is_ok()
+}
+
+fn cmd_bar_chip_cycle(work_dir: &str, expected_owner: &str, expected_jail: &str) -> i32 {
+    let dir = PathBuf::from(work_dir);
+    let rx = follow();
+    let mut seen = Vec::new();
+    let Some(init) = bar_wait(&rx, Duration::from_secs(8), &mut seen, |s| {
+        s.available && !s.active
+    }) else {
+        eprintln!("bar-chip-cycle: timed out waiting for initial inactive snapshot ({seen:?})");
+        return 1;
+    };
+    if !write_marker(&dir.join("bar.ready"), &format!("{init:?}\n")) {
+        return 1;
+    }
+
+    let Some(p1) = bar_wait(&rx, Duration::from_secs(8), &mut seen, |s| {
+        s.available && s.active
+    }) else {
+        eprintln!("bar-chip-cycle: timed out waiting for active=true ({seen:?})");
+        return 1;
+    };
+    let q1 = query_status_fail_open();
+    if p1.owner.as_deref() != Some(expected_owner)
+        || p1.jail_name.as_deref() != Some(expected_jail)
+        || q1 != p1
+    {
+        eprintln!("bar-chip-cycle: active mismatch p1={p1:?} q1={q1:?}");
+        return 1;
+    }
+    if !write_marker(&dir.join("bar.active"), &format!("{p1:?}\n")) {
+        return 1;
+    }
+
+    let Some(p2) = bar_wait(&rx, Duration::from_secs(8), &mut seen, |s| {
+        s.available && !s.active
+    }) else {
+        eprintln!("bar-chip-cycle: timed out waiting for inactive after Super+G off ({seen:?})");
+        return 1;
+    };
+    let q2 = query_status_fail_open();
+    if p2.owner.is_some() || p2.jail_name.is_some() || q2 != p2 {
+        eprintln!("bar-chip-cycle: inactive mismatch p2={p2:?} q2={q2:?}");
+        return 1;
+    }
+    let summary = format!(
+        "BAR_CHIP_OK on=({},owner={:?},jail={:?}) off=({},active={})\n",
+        p1.available, p1.owner, p1.jail_name, p2.available, p2.active
+    );
+    let _ = write_marker(&dir.join("bar.passed"), &summary);
+    print!("{summary}");
+    0
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let code = match args.get(1).map(String::as_str) {
@@ -351,6 +473,10 @@ fn main() {
             let ms: u64 = args[3].parse().unwrap_or(500);
             cmd_wait_inactive_ms(&args[2], ms)
         }
+        Some("--inject-keys") if args.len() >= 4 => cmd_inject_keys(&args[2], &args[3..]),
+        Some("--bar-chip-cycle") if args.len() == 5 => {
+            cmd_bar_chip_cycle(&args[2], &args[3], &args[4])
+        }
         Some("--wm-enum") if args.len() == 3 => cmd_wm_enum(&args[2]),
         Some("--probe-acquire") if args.len() == 5 => {
             let uid: u32 = args[3].parse().unwrap_or(0);
@@ -358,7 +484,7 @@ fn main() {
             cmd_probe_acquire(&args[2], uid, fuid)
         }
         _ => {
-            eprintln!("usage: gm-desktop-probe <--open-window <sock> <uid> <ready>|--wait-inactive-ms <sock> <ms>>");
+            eprintln!("usage: gm-desktop-probe <--open-window|--wait-inactive-ms|--inject-keys|--bar-chip-cycle>");
             2
         }
     };
@@ -374,13 +500,13 @@ HELPER_BIN="$TMP_HELPER_DIR/target/$TARGET/release/gm-desktop-probe"
 for f in \
     "$VAAHANA_BIN" "$VAAHANA_UEFI" "$BASE_RAW" "$LLVM_STRIP" "$CLEANUP_PY" \
     "$FRESCOD_BIN" "$FORUM_WM_BIN" "$FORUM_CTL_BIN" "$MODERAMEND_BIN" \
-    "$STUTTER_BIN" "$JAILD_BIN" "$RCTL_PROBE_BIN" "$PORTCULLISD_BIN" "$HELPER_BIN" \
+    "$STUTTER_BIN" "$BAR_PROBE_BIN" "$JAILD_BIN" "$RCTL_PROBE_BIN" "$PORTCULLISD_BIN" "$HELPER_BIN" \
     "$ROOT/etc/jaild.policy.toml" \
     "$ROOT/moderamen/etc/services.d/60-atrium-moderamend.toml"
 do
     [ -e "$f" ] || gate_abort "missing required input: $f"
 done
-ok "prerequisites (vaahana arm64 HVF, base.raw, FreeBSD release bins: frescod, forum-wm, forum-ctl, moderamend, atrium-stutter, jaild, portcullisd, probe)"
+ok "prerequisites (vaahana arm64 HVF, base.raw, FreeBSD release bins: frescod, forum-wm, forum-ctl, moderamend, atrium-stutter, gm-bar-probe, jaild, portcullisd, probe)"
 
 rm -rf "$EVIDENCE_DIR"
 mkdir -p "$EVIDENCE_DIR"
@@ -460,6 +586,7 @@ log_step() { printf '[desktop-e2e] %s\n' "$1"; }
 
 JAILD_PID=""
 PORT_PID=""
+BAR_PID=""
 
 cleanup_guest() {
     for pf in "$LOGS/win.pid" "$LOGS/forum-wm.pid" "$LOGS/moderamend.pid" "$LOGS/frescod.pid"; do
@@ -468,7 +595,7 @@ cleanup_guest() {
             [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true
         fi
     done
-    for p in "$PORT_PID" "$JAILD_PID"; do
+    for p in "$BAR_PID" "$PORT_PID" "$JAILD_PID"; do
         [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true
     done
     pkill -9 -x gm-desktop-probe 2>/dev/null || true
@@ -803,6 +930,88 @@ if [ "$OFF_OK" -eq 1 ]; then
     ok_step forum_ctl_gamemode_off_reverts "forum-ctl game-mode off reverted both forum-ctl (inactive) and atrium-stutter (active=false)"
 else
     fail_step forum_ctl_gamemode_off_reverts "rc=$CTL_OFF_RC ctl='$CTL_ST_OFF' stutter=$(cat "$LOGS/stutter-off-1.log" 2>/dev/null)"
+fi
+
+# Step 5b & 5c: Live Super+G hotkey toggle (frescod input -> forum-wm -> moderamend -> forum-ctl/stutter)
+# + live forum-bar::game_mode subscriber tracking GAME_CONTROLLER chip state across Super+G ON -> OFF.
+log_step "starting forum-bar subscriber and injecting Super+G hotkey toggle ON -> OFF"
+rm -f "$LOGS/bar.ready" "$LOGS/bar.active" "$LOGS/bar.passed"
+MODERAMEN_STATUS_SOCK="$ST_SOCK" /usr/local/bin/gm-desktop-probe \
+    --bar-chip-cycle "$LOGS" alice app-org-atrium-gm-u0 >"$LOGS/bar-chip.log" 2>&1 </dev/null &
+BAR_PID=$!
+
+i=0
+while [ $i -lt 80 ] && [ ! -f "$LOGS/bar.ready" ]; do
+    sleep 0.05
+    i=$((i + 1))
+done
+
+# Wait for the 2s "Game Mode off" HUD pill window from Step 5 to dismiss so
+# surface 1 (uid=50010) is focused cleanly before injecting Super+G.
+i=0
+while [ $i -lt 80 ]; do
+    SURF_NOW="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl surfaces 2>/dev/null || true)"
+    SURF_CNT="$(printf '%s\n' "$SURF_NOW" | sed '/^$/d' | wc -l | tr -d ' ')"
+    if [ "$SURF_CNT" = "1" ] && printf '%s\n' "$SURF_NOW" | grep -q '^\* *1 '; then
+        break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+
+# Inject Super+G press + release (HID KEY_G=0x0a, MOD_GUI=0x08) to toggle ON
+/usr/local/bin/gm-desktop-probe --inject-keys "$FRE_INJ_SOCK" "KEY 0x0a 1 0x08" "KEY 0x0a 0 0x08" >"$LOGS/inject-sg-on.log" 2>&1 || true
+
+SG_ON_OK=0
+SG_ON_CTL=""
+i=0
+while [ $i -lt 60 ]; do
+    SG_ON_CTL="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+    /usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-sg-on.log" 2>&1 || true
+    if printf '%s' "$SG_ON_CTL" | grep -q '^game-mode active (manual) ' \
+       && grep -q '"reachable":true' "$LOGS/stutter-sg-on.log" \
+       && grep -q '"active":true' "$LOGS/stutter-sg-on.log" \
+       && [ -f "$LOGS/bar.active" ]; then
+        SG_ON_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+# Inject Super+G press + release again to toggle OFF
+/usr/local/bin/gm-desktop-probe --inject-keys "$FRE_INJ_SOCK" "KEY 0x0a 1 0x08" "KEY 0x0a 0 0x08" >"$LOGS/inject-sg-off.log" 2>&1 || true
+
+SG_OFF_OK=0
+SG_OFF_CTL=""
+i=0
+while [ $i -lt 60 ]; do
+    SG_OFF_CTL="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+    /usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-sg-off.log" 2>&1 || true
+    if [ "$SG_OFF_CTL" = "game-mode inactive" ] \
+       && grep -q '"reachable":true' "$LOGS/stutter-sg-off.log" \
+       && grep -q '"active":false' "$LOGS/stutter-sg-off.log" \
+       && [ -f "$LOGS/bar.passed" ]; then
+        SG_OFF_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+wait "$BAR_PID" 2>/dev/null
+BAR_RC=$?
+BAR_PID=""
+if [ "$SG_ON_OK" -eq 1 ] && [ "$SG_OFF_OK" -eq 1 ]; then
+    ok_step super_g_hotkey_toggles_on_and_off "Super+G (KEY 0x0a mod 0x08) toggled Game Mode ON ('$SG_ON_CTL', stutter active=true) -> OFF ('$SG_OFF_CTL', active=false)"
+else
+    fail_step super_g_hotkey_toggles_on_and_off "on_ok=$SG_ON_OK('$SG_ON_CTL') off_ok=$SG_OFF_OK('$SG_OFF_CTL') sg_on=$(cat "$LOGS/stutter-sg-on.log" 2>/dev/null) sg_off=$(cat "$LOGS/stutter-sg-off.log" 2>/dev/null)"
+fi
+
+if [ "$BAR_RC" -eq 0 ] && [ -f "$LOGS/bar.passed" ]; then
+    ok_step forum_bar_game_controller_chip_live "real forum-bar::game_mode tracked GAME_CONTROLLER chip across Super+G toggle: $(cat "$LOGS/bar.passed")"
+else
+    fail_step forum_bar_game_controller_chip_live "bar_rc=$BAR_RC log=$(cat "$LOGS/bar-chip.log" 2>/dev/null)"
 fi
 
 # Step 6: Re-enable via `forum-ctl game-mode on`, `kill -9` real forum-wm ->
