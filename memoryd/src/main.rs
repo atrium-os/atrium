@@ -770,14 +770,81 @@ where
         .max_by_key(|m| rss_fn(m.pid))
 }
 
-fn read_status_frame<R: Read>(r: &mut R) -> std::io::Result<Option<StatusSnapshot>> {
-    let mut hdr = [0u8; 4];
-    match r.read(&mut hdr)? {
-        0 => return Ok(None),
-        n if n < 4 => r.read_exact(&mut hdr[n..])?,
-        _ => {}
+/// One read attempt on `moderamend-status.sock`.
+#[derive(Debug)]
+enum StatusRead {
+    /// A complete, validated snapshot.
+    Frame(StatusSnapshot),
+    /// The idle timeout elapsed on a frame boundary with zero bytes read.
+    /// `moderamend` publishes only on state change, so silence is normal and
+    /// the last snapshot stays authoritative.
+    IdleTimeout,
+    /// The peer closed the connection on a frame boundary.
+    Eof,
+}
+
+/// A byte source whose per-read timeout can be changed, so a frame that has
+/// started must finish within one bounded deadline.
+trait TimedRead: Read {
+    fn set_read_timeout_for(&mut self, t: Duration) -> std::io::Result<()>;
+}
+
+impl TimedRead for UnixStream {
+    fn set_read_timeout_for(&mut self, t: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(t))
     }
-    let len = u32::from_le_bytes(hdr) as usize;
+}
+
+fn is_timeout(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+}
+
+/// Fill `buf` before `deadline`; running out of time, EOF, or any error is `Err`.
+fn read_exact_by<R: TimedRead>(r: &mut R, mut buf: &mut [u8], deadline: Instant) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "status frame not completed within its deadline",
+            ));
+        }
+        r.set_read_timeout_for(remaining)?;
+        match r.read(buf) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "status peer closed mid-frame",
+                ))
+            }
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Read one status frame. Waiting for the first header byte may time out
+/// (`IdleTimeout`, state kept); once a byte has arrived the rest of the frame
+/// must arrive within `timeout` or the read is an error (caller fails open).
+fn read_status_frame<R: TimedRead>(r: &mut R, timeout: Duration) -> std::io::Result<StatusRead> {
+    r.set_read_timeout_for(timeout)?;
+    let mut hdr = [0u8; 4];
+    let first = loop {
+        match r.read(&mut hdr) {
+            Ok(0) => return Ok(StatusRead::Eof),
+            Ok(n) => break n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if is_timeout(&e) => return Ok(StatusRead::IdleTimeout),
+            Err(e) => return Err(e),
+        }
+    };
+    let deadline = Instant::now() + timeout;
+    if first < hdr.len() {
+        read_exact_by(r, &mut hdr[first..], deadline)?;
+    }
+    let len = usize::try_from(u32::from_le_bytes(hdr)).unwrap_or(usize::MAX);
     if len == 0 || len > MAX_STATUS_FRAME_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -785,10 +852,10 @@ fn read_status_frame<R: Read>(r: &mut R) -> std::io::Result<Option<StatusSnapsho
         ));
     }
     let mut body = vec![0u8; len];
-    r.read_exact(&mut body)?;
+    read_exact_by(r, &mut body, deadline)?;
     let snap = serde_json::from_slice::<StatusSnapshot>(&body)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    Ok(Some(snap))
+    Ok(StatusRead::Frame(snap))
 }
 
 fn nonblock_wake_pipe() -> (Option<OwnedFd>, Option<OwnedFd>) {
@@ -823,14 +890,25 @@ fn wake_loop(wake_w: Option<&OwnedFd>) {
 }
 
 fn run_status_connection(
-    mut stream: UnixStream,
+    stream: UnixStream,
     state: &Mutex<GameModeState>,
     wake_w: Option<&OwnedFd>,
 ) {
-    let _ = stream.set_read_timeout(Some(STATUS_READ_TIMEOUT));
+    run_status_connection_with_timeout(stream, state, wake_w, STATUS_READ_TIMEOUT);
+}
+
+/// Follow `moderamend-status.sock` until EOF or a protocol/I-O error, then
+/// fail open (drop every Tier U0 exemption). An idle connection keeps the
+/// last snapshot; a frame that stalls part-way fails open.
+fn run_status_connection_with_timeout(
+    mut stream: UnixStream,
+    state: &Mutex<GameModeState>,
+    wake_w: Option<&OwnedFd>,
+    timeout: Duration,
+) {
     loop {
-        match read_status_frame(&mut stream) {
-            Ok(Some(snap)) => {
+        match read_status_frame(&mut stream, timeout) {
+            Ok(StatusRead::Frame(snap)) => {
                 let entered = {
                     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                     st.apply_snapshot(snap)
@@ -839,7 +917,8 @@ fn run_status_connection(
                     wake_loop(wake_w);
                 }
             }
-            Ok(None) | Err(_) => {
+            Ok(StatusRead::IdleTimeout) => {}
+            Ok(StatusRead::Eof) | Err(_) => {
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 st.reset_fail_open();
                 return;
@@ -965,6 +1044,133 @@ mod gamemode_tests {
         assert!(!st.active, "EOF must fail open and drop Game Mode exemptions");
         assert!(st.exempt_jails.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn active_frame(game: &str, gen: u64) -> Vec<u8> {
+        let msg = serde_json::to_vec(&StatusSnapshot {
+            active: true,
+            owner: Some("alice".into()),
+            game_jail: Some((game.into(), gen)),
+            worker_jails: vec![("w-game-1".into(), gen + 1)],
+        })
+        .unwrap();
+        let mut out = (msg.len() as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(&msg);
+        out
+    }
+
+    const TEST_TIMEOUT: Duration = Duration::from_millis(50);
+
+    fn spawn_client(
+        state: &Arc<Mutex<GameModeState>>,
+    ) -> (UnixStream, std::thread::JoinHandle<()>) {
+        let (peer, ours) = UnixStream::pair().unwrap();
+        let st = Arc::clone(state);
+        let h = std::thread::spawn(move || {
+            run_status_connection_with_timeout(ours, &st, None, TEST_TIMEOUT)
+        });
+        (peer, h)
+    }
+
+    fn wait_until<F: Fn() -> bool>(f: F, limit: Duration) -> bool {
+        let t0 = Instant::now();
+        while t0.elapsed() < limit {
+            if f() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        f()
+    }
+
+    #[test]
+    fn idle_silent_status_peer_keeps_active_past_read_timeout() {
+        let state = Arc::new(Mutex::new(GameModeState::default()));
+        let (mut peer, h) = spawn_client(&state);
+
+        peer.write_all(&active_frame("app-game--0", 5)).unwrap();
+        assert!(wait_until(|| state.lock().unwrap().active, Duration::from_secs(2)));
+
+        // Stay silent for more than 3x the read timeout, sampling throughout.
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_millis(180) {
+            {
+                let st = state.lock().unwrap();
+                assert!(st.active, "idle peer must not drop the Tier U0 exemption");
+                assert_eq!(st.exempt_jails.len(), 2);
+                assert_eq!(st.lease_gen, 1);
+            }
+            assert!(!h.is_finished(), "reader must keep following an idle connection");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // The stream is still in frame sync: a new lease after the silence is applied.
+        peer.write_all(&active_frame("app-game--1", 9)).unwrap();
+        assert!(wait_until(|| state.lock().unwrap().lease_gen == 2, Duration::from_secs(2)));
+        assert!(state.lock().unwrap().active);
+
+        // EOF fails open promptly.
+        let t_close = Instant::now();
+        drop(peer);
+        h.join().unwrap();
+        assert!(t_close.elapsed() < Duration::from_millis(500));
+        let st = state.lock().unwrap();
+        assert!(!st.active, "EOF must fail open");
+        assert!(st.exempt_jails.is_empty());
+    }
+
+    #[test]
+    fn partial_frame_timeout_fails_open() {
+        let state = Arc::new(Mutex::new(GameModeState::default()));
+        let (mut peer, h) = spawn_client(&state);
+
+        peer.write_all(&active_frame("app-game--0", 5)).unwrap();
+        assert!(wait_until(|| state.lock().unwrap().active, Duration::from_secs(2)));
+
+        // Start a header, then stall past the timeout while keeping the socket open.
+        let next = active_frame("app-game--1", 9);
+        let t0 = Instant::now();
+        peer.write_all(&next[..2]).unwrap();
+        assert!(
+            wait_until(|| h.is_finished(), Duration::from_millis(500)),
+            "a stalled partial header must end the connection"
+        );
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        h.join().unwrap();
+        let st = state.lock().unwrap();
+        assert!(!st.active, "partial-frame timeout must fail open");
+        assert!(st.exempt_jails.is_empty());
+        drop(peer);
+    }
+
+    #[test]
+    fn trickled_frame_exceeding_frame_deadline_fails_open() {
+        let state = Arc::new(Mutex::new(GameModeState::default()));
+        let (mut peer, h) = spawn_client(&state);
+
+        peer.write_all(&active_frame("app-game--0", 5)).unwrap();
+        assert!(wait_until(|| state.lock().unwrap().active, Duration::from_secs(2)));
+
+        // One byte every 20 ms: each read beats the 50 ms timeout, but the
+        // whole frame cannot finish inside one 50 ms frame deadline.
+        let next = active_frame("app-game--1", 9);
+        let t0 = Instant::now();
+        for b in &next {
+            if h.is_finished() || peer.write_all(std::slice::from_ref(b)).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            wait_until(|| h.is_finished(), Duration::from_millis(500)),
+            "a trickled frame must hit the frame deadline"
+        );
+        assert!(t0.elapsed() < Duration::from_secs(2), "deadline bounds the whole frame");
+        h.join().unwrap();
+        let st = state.lock().unwrap();
+        assert!(!st.active, "trickled frame must fail open");
+        assert_eq!(st.lease_gen, 1, "the trickled frame must never be applied");
+        drop(peer);
     }
 
     #[test]

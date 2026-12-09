@@ -13,6 +13,8 @@
 #   - /usr/local/bin/atrium-jaild (--dry-run) + /usr/local/bin/portcullisd
 #   - /usr/local/bin/praecod + /usr/local/bin/gm-praeco-probe (Tier 1/2/3 + summary)
 #   - /usr/local/bin/memfed (plan-only tier-weight lease governor)
+#   - /usr/local/bin/choragusd (--daemon, audio-gamemode door, lyrad stub from gm-e2e-probe)
+#   - /usr/local/bin/memoryd (dry-run, forced some+free thrash, Tier U0 exemption)
 #   - real client windows (uid 50010, uid 50012) on fresco.sock (surface_id > 0)
 #
 # Verifies:
@@ -48,14 +50,21 @@
 #  11. Live `memfed` (`MODERAMEN_MEMFED_SOCK`): baseline `w=1` -> active Game
 #      Mode applies `u0 w=10` (512 MB floor) and `u2 w=0.25` (32 MB floor) ->
 #      release cleanly reverts both jails to `w=1`.
-#  12. Live Ostiarius seat lock (`session-locked` = `"alice\n"`) immediately
+#  12. Live `choragusd` (`MODERAMEN_CHORAGUS_SOCK`): non-`_moderamen` peer
+#      (uid 50010) is refused on `audio-gamemode` with `"kind":"denied"`, and a
+#      Game Mode on/off cycle holds a live `moderamend` -> `choragusd` connection
+#      with zero `choragusd ... skipped` downstream errors.
+#  13. Live `memoryd` under forced pressure: a Tier U0 member in
+#      `app-org-atrium-gm-u0` is exempt while Game Mode is active, and once
+#      Game Mode is released `memoryd` drops the exemption and logs `REAP`.
+#  14. Live Ostiarius seat lock (`session-locked` = `"alice\n"`) immediately
 #      revokes an active Game Mode lease and refuses `forum-ctl game-mode on`.
-#  13. `kill -9 forum-wm` mid-lease -> moderamend-wm.sock EOF revokes lease < 500 ms.
-#  14. Restarted `forum-wm` re-acquires lease, and `kill -9 atrium-moderamend`
+#  15. `kill -9 forum-wm` mid-lease -> moderamend-wm.sock EOF revokes lease < 500 ms.
+#  16. Restarted `forum-wm` re-acquires lease, and `kill -9 atrium-moderamend`
 #      proves fail-closed heartbeat revocation live (<= 4 s):
 #      `forum-ctl game-mode status` flips to inactive AND `atrium-stutter` reports
 #      reachable=false, active=false.
-#  15. Zero panics across all daemons/tools, clean PSCI SYSTEM_OFF, zero leftover disks.
+#  17. Zero panics across all daemons/tools, clean PSCI SYSTEM_OFF, zero leftover disks.
 #
 # Usage:
 #   sh scripts/game-mode-desktop-e2e-vm-check.sh [--skip-build]
@@ -90,7 +99,7 @@ EVIDENCE_DIR="${EVIDENCE_DIR:-$ROOT/scratch/game-mode-desktop-e2e-gate}"
 CLEANUP_PY="$ROOT/scripts/disposable-vm-cleanup.py"
 TARGET="aarch64-unknown-freebsd"
 
-gate_begin game-mode-desktop-e2e-vm-check 22
+gate_begin game-mode-desktop-e2e-vm-check 24
 
 FRESCOD_BIN="$ROOT/frescod/target/$TARGET/release/frescod"
 FORUM_WM_BIN="$ROOT/forum-wm/target/$TARGET/release/forum-wm"
@@ -103,14 +112,17 @@ RCTL_PROBE_BIN="$ROOT/portcullis/target/$TARGET/release/examples/gm_rctl_dn_prob
 PORTCULLISD_BIN="$ROOT/portcullis/target/$TARGET/release/portcullisd"
 PRAECOD_BIN="$ROOT/praeco/target/$TARGET/release/praecod"
 MEMFED_BIN="$ROOT/memfed/target/$TARGET/release/memfed"
+CHORAGUSD_BIN="$ROOT/choragus/target/$TARGET/release/choragusd"
+MEMORYD_BIN="$ROOT/memoryd/target/$TARGET/release/memoryd"
+E2E_PROBE_BIN="$ROOT/moderamen/target/$TARGET/release/examples/gm_e2e_probe"
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
     (cd "$ROOT/forum-wm" && cargo build --offline --release --target "$TARGET" --bin forum-wm) \
         || gate_abort "cross-build failed for forum-wm ($TARGET)"
     (cd "$ROOT/forum-ctl" && cargo build --offline --release --target "$TARGET" --bin forum-ctl) \
         || gate_abort "cross-build failed for forum-ctl ($TARGET)"
-    (cd "$ROOT/moderamen" && cargo build --offline --release --target "$TARGET" --bin moderamend) \
-        || gate_abort "cross-build failed for moderamend ($TARGET)"
+    (cd "$ROOT/moderamen" && cargo build --offline --release --target "$TARGET" --bin moderamend --example gm_e2e_probe) \
+        || gate_abort "cross-build failed for moderamend + gm_e2e_probe ($TARGET)"
     (cd "$ROOT/atrium-inspect" && cargo build --offline --release --target "$TARGET" --bin atrium-stutter) \
         || gate_abort "cross-build failed for atrium-stutter ($TARGET)"
     (cd "$ROOT/forum-bar" && cargo build --offline --release --target "$TARGET" --example gm_bar_probe) \
@@ -122,6 +134,10 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
         || gate_abort "cross-build failed for praecod ($TARGET)"
     (cd "$ROOT/memfed" && cargo build --offline --release --target "$TARGET" --bin memfed) \
         || gate_abort "cross-build failed for memfed ($TARGET)"
+    (cd "$ROOT/choragus" && cargo build --offline --release --target "$TARGET" --bin choragusd) \
+        || gate_abort "cross-build failed for choragusd ($TARGET)"
+    (cd "$ROOT/memoryd" && cargo build --offline --release --target "$TARGET" --bin memoryd) \
+        || gate_abort "cross-build failed for memoryd ($TARGET)"
     (cd "$ROOT/frescod" && cargo build --offline --release --target "$TARGET" --bin frescod) \
         || gate_abort "cross-build failed for frescod ($TARGET)"
 fi
@@ -514,12 +530,71 @@ fn main() {
             let fuid: u32 = args[4].parse().unwrap_or(0);
             cmd_probe_acquire(&args[2], uid, fuid)
         }
+        Some("--probe-choragus-denied") if args.len() == 4 => {
+            let uid: u32 = args[3].parse().unwrap_or(u32::MAX);
+            cmd_probe_choragus_denied(&args[2], uid)
+        }
         _ => {
-            eprintln!("usage: gm-desktop-probe <--open-window|--wait-inactive-ms|--inject-keys|--bar-chip-cycle>");
+            eprintln!("usage: gm-desktop-probe <--open-window|--wait-inactive-ms|--inject-keys|--bar-chip-cycle|--probe-choragus-denied>");
             2
         }
     };
     exit(code);
+}
+
+/// Maximum choragusd `audio-gamemode` reply frame accepted (matches
+/// `choragus::gamemode::MAX_FRAME_BYTES`).
+const MAX_CHORAGUS_FRAME: usize = 16_384;
+
+/// Connect to choragusd's `audio-gamemode` door as `uid` (never `_moderamen`)
+/// and succeed only if choragusd answers with a `denied` reply.
+fn cmd_probe_choragus_denied(sock_path: &str, uid: u32) -> i32 {
+    if let Err(e) = drop_privs(uid) {
+        eprintln!("gm-desktop-probe: setuid({uid}) failed: {e}");
+        return 1;
+    }
+    let mut s = match UnixStream::connect(sock_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("gm-desktop-probe: connect {sock_path}: {e}");
+            return 1;
+        }
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+    let body: &[u8] = br#"{"op":"query_companions","owner":"alice","exclude_uid":null}"#;
+    let len = match u32::try_from(body.len()) {
+        Ok(n) => n.to_le_bytes(),
+        Err(_) => return 1,
+    };
+    // choragusd checks the peer uid before reading, so it may already have
+    // replied and closed: a failed write is expected and the reply decides.
+    let _ = s.write_all(&len);
+    let _ = s.write_all(body);
+    let mut hdr = [0u8; 4];
+    if let Err(e) = s.read_exact(&mut hdr) {
+        eprintln!("gm-desktop-probe: choragus reply header: {e}");
+        return 1;
+    }
+    let n = match usize::try_from(u32::from_le_bytes(hdr)) {
+        Ok(n) if n > 0 && n <= MAX_CHORAGUS_FRAME => n,
+        _ => {
+            eprintln!("gm-desktop-probe: choragus reply length out of bounds");
+            return 1;
+        }
+    };
+    let mut buf = vec![0u8; n];
+    if let Err(e) = s.read_exact(&mut buf) {
+        eprintln!("gm-desktop-probe: choragus reply body: {e}");
+        return 1;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    println!("CHORAGUS_REPLY {text}");
+    if text.contains("\"kind\":\"denied\"") {
+        0
+    } else {
+        1
+    }
 }
 EOF
 
@@ -724,13 +799,14 @@ for f in \
     "$VAAHANA_BIN" "$VAAHANA_UEFI" "$BASE_RAW" "$LLVM_STRIP" "$CLEANUP_PY" \
     "$FRESCOD_BIN" "$FORUM_WM_BIN" "$FORUM_CTL_BIN" "$MODERAMEND_BIN" \
     "$STUTTER_BIN" "$BAR_PROBE_BIN" "$JAILD_BIN" "$RCTL_PROBE_BIN" "$PORTCULLISD_BIN" \
-    "$PRAECOD_BIN" "$MEMFED_BIN" "$HELPER_BIN" "$PRAECO_HELPER_BIN" \
+    "$PRAECOD_BIN" "$MEMFED_BIN" "$CHORAGUSD_BIN" "$MEMORYD_BIN" "$E2E_PROBE_BIN" \
+    "$HELPER_BIN" "$PRAECO_HELPER_BIN" \
     "$ROOT/etc/jaild.policy.toml" \
     "$ROOT/moderamen/etc/services.d/60-atrium-moderamend.toml"
 do
     [ -e "$f" ] || gate_abort "missing required input: $f"
 done
-ok "prerequisites (vaahana arm64 HVF, base.raw, FreeBSD release bins: frescod, forum-wm, forum-ctl, moderamend, atrium-stutter, gm-bar-probe, jaild, portcullisd, praecod, memfed, probe, praeco-probe)"
+ok "prerequisites (vaahana arm64 HVF, base.raw, FreeBSD release bins: frescod, forum-wm, forum-ctl, moderamend, atrium-stutter, gm-bar-probe, jaild, portcullisd, praecod, memfed, choragusd, memoryd, gm-e2e-probe, probe, praeco-probe)"
 
 rm -rf "$EVIDENCE_DIR"
 mkdir -p "$EVIDENCE_DIR"
@@ -740,7 +816,8 @@ python3 - "$ROOT" "$VAAHANA_BIN" "$VAAHANA_UEFI" "$BASE_RAW" "$VAAHANA_LOCK" \
     "$EVIDENCE_DIR" "$LLVM_STRIP" "$RESULTS_FILE" "$CLEANUP_PY" \
     "$FRESCOD_BIN" "$FORUM_WM_BIN" "$FORUM_CTL_BIN" "$MODERAMEND_BIN" \
     "$STUTTER_BIN" "$JAILD_BIN" "$RCTL_PROBE_BIN" "$PORTCULLISD_BIN" "$PRAECOD_BIN" \
-    "$MEMFED_BIN" "$HELPER_BIN" "$PRAECO_HELPER_BIN" <<'PY'
+    "$MEMFED_BIN" "$CHORAGUSD_BIN" "$MEMORYD_BIN" "$E2E_PROBE_BIN" \
+    "$HELPER_BIN" "$PRAECO_HELPER_BIN" <<'PY'
 import fcntl
 import os
 import re
@@ -757,8 +834,9 @@ import time
     LLVM_STRIP, RESULTS_FILE, CLEANUP_PY,
     FRESCOD_BIN, FORUM_WM_BIN, FORUM_CTL_BIN, MODERAMEND_BIN,
     STUTTER_BIN, JAILD_BIN, RCTL_PROBE_BIN, PORTCULLISD_BIN, PRAECOD_BIN,
-    MEMFED_BIN, HELPER_BIN, PRAECO_HELPER_BIN,
-) = sys.argv[1:22]
+    MEMFED_BIN, CHORAGUSD_BIN, MEMORYD_BIN, E2E_PROBE_BIN,
+    HELPER_BIN, PRAECO_HELPER_BIN,
+) = sys.argv[1:25]
 
 VM_DIR = os.path.dirname(BASE_RAW)
 PID = os.getpid()
@@ -780,6 +858,9 @@ STAGE_BINS = [
     ("portcullisd", PORTCULLISD_BIN),
     ("praecod", PRAECOD_BIN),
     ("memfed", MEMFED_BIN),
+    ("choragusd", CHORAGUSD_BIN),
+    ("memoryd", MEMORYD_BIN),
+    ("gm-e2e-probe", E2E_PROBE_BIN),
     ("gm-desktop-probe", HELPER_BIN),
     ("gm-praeco-probe", PRAECO_HELPER_BIN),
 ]
@@ -817,6 +898,10 @@ JAILD_PID=""
 PORT_PID=""
 BAR_PID=""
 MEMFED_PID=""
+CHO_PID=""
+LYRA_STUB_PID=""
+MEMD_PID=""
+MEMD_TARGET_PID=""
 
 cleanup_guest() {
     for pf in "$LOGS/praeco-sub2.pid" "$LOGS/praeco-sub.pid" "$LOGS/praecod.pid" "$LOGS/win2.pid" "$LOGS/win.pid" "$LOGS/forum-wm.pid" "$LOGS/moderamend.pid" "$LOGS/frescod.pid"; do
@@ -825,11 +910,14 @@ cleanup_guest() {
             [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true
         fi
     done
-    for p in "$BAR_PID" "$MEMFED_PID" "$PORT_PID" "$JAILD_PID"; do
+    for p in "$BAR_PID" "$MEMD_PID" "$MEMD_TARGET_PID" "$CHO_PID" "$LYRA_STUB_PID" "$MEMFED_PID" "$PORT_PID" "$JAILD_PID"; do
         [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true
     done
     pkill -9 -x gm-praeco-probe 2>/dev/null || true
     pkill -9 -x gm-desktop-probe 2>/dev/null || true
+    pkill -9 -x memoryd 2>/dev/null || true
+    pkill -9 -x choragusd 2>/dev/null || true
+    pkill -9 -x gm-e2e-probe 2>/dev/null || true
     pkill -9 -x memfed 2>/dev/null || true
     pkill -9 -x praecod 2>/dev/null || true
     pkill -9 -x forum-wm 2>/dev/null || true
@@ -844,7 +932,7 @@ cleanup_guest() {
 }
 trap cleanup_guest EXIT
 
-for b in frescod forum-wm forum-ctl atrium-moderamend atrium-stutter atrium-jaild gm-rctl-dn-probe portcullisd praecod memfed gm-desktop-probe gm-praeco-probe; do
+for b in frescod forum-wm forum-ctl atrium-moderamend atrium-stutter atrium-jaild gm-rctl-dn-probe portcullisd praecod memfed choragusd memoryd gm-e2e-probe gm-desktop-probe gm-praeco-probe; do
     install -m 0755 "$W/$b" "/usr/local/bin/$b"
 done
 install -m 0755 "$W/gm-rctl-dn-probe" /usr/local/bin/atrium-gm-sleeper
@@ -869,6 +957,10 @@ ST_SOCK="/var/run/atrium/moderamen-status/moderamend-status.sock"
 PORT_SOCK="/atrium/sockets/portcullis/portcullis.sock"
 PRAECO_SOCK="/var/run/atrium/praecod.sock"
 MEMFED_SOCK="/var/run/atrium/memfed-ctl.sock"
+CHO_SOCK="/var/run/atrium/choragus-gamemode.sock"
+LYRA_STUB_SOCK="$W/lyra-stub.sock"
+CHO_APP_SOCK="$W/chor-app.sock"
+MEMD_MEMBERS="$W/memoryd.members"
 USER_GM_CFG="$W/alice-game-mode.toml"
 JAILD_SOCK="/var/run/atrium/jaild.sock"
 JAILD_STATE="$W/jaild.state.toml"
@@ -1071,7 +1163,7 @@ start_moderamend() {
         MODERAMEN_PORTCULLIS_SOCK="$PORT_SOCK" \
         MODERAMEN_MEMFED_SOCK="$MEMFED_SOCK" \
         MODERAMEN_PRAECO_SOCK="$PRAECO_SOCK" \
-        MODERAMEN_CHORAGUS_SOCK="$W/missing-choragus.sock" \
+        MODERAMEN_CHORAGUS_SOCK="$CHO_SOCK" \
         MODERAMEN_FRESCOD_SOCK="$FRE_GM_SOCK" \
         MODERAMEN_LAMINAR_CTL="$W/missing-laminar" \
         /usr/local/bin/atrium-moderamend </dev/null
@@ -1185,6 +1277,17 @@ ATRIUM_MODERAMEN_UID=65059 /usr/local/bin/memfed \
 MEMFED_PID=$!
 wait_sock "$MEMFED_SOCK"
 chmod 0666 "$MEMFED_SOCK" 2>/dev/null || true
+
+rm -f "$LYRA_STUB_SOCK" "$CHO_APP_SOCK" "$CHO_SOCK"
+/usr/local/bin/gm-e2e-probe --child-lyra-stub "$LYRA_STUB_SOCK" >"$LOGS/lyra-stub.log" 2>&1 </dev/null &
+LYRA_STUB_PID=$!
+wait_sock "$LYRA_STUB_SOCK"
+/usr/local/bin/choragusd --daemon "$CHO_APP_SOCK" "$LYRA_STUB_SOCK" \
+    --gamemode "$CHO_SOCK" --moderamen-uid 65059 --app-registry "$REG" \
+    >"$LOGS/choragusd.log" 2>&1 </dev/null &
+CHO_PID=$!
+wait_sock "$CHO_SOCK"
+chmod 0666 "$CHO_SOCK" 2>/dev/null || true
 
 start_moderamend "$LOGS/moderamend-1.log" || true
 MOD_PID1="${MOD_PID:-}"
@@ -2053,6 +2156,194 @@ else
     fail_step live_memfed_tier_weights_apply_and_revert "alive=$MEM_ALIVE on=$MEM_CTL_ON apply=$MEM_APPLY_OK('$U0_LINE'|'$U2_LINE') off=$MEM_CTL_OFF rev=$MEM_REVERT_OK no_skip=$MEM_NO_SKIP tail='$(tail -n 10 "$LOGS/memfed.log" 2>/dev/null | tr '\n' ';')'"
 fi
 
+# Step 5m: Live choragusd audio-gamemode peer auth + live moderamend lease connection
+log_step "testing live choragusd audio-gamemode peer auth and moderamend lease path"
+wait_single_surface_focus || true
+CHO_ALIVE=0
+if [ -n "$CHO_PID" ] && kill -0 "$CHO_PID" 2>/dev/null && [ -S "$CHO_SOCK" ]; then
+    CHO_ALIVE=1
+fi
+CHO_SKIP_PAT='choragusd (apply|refresh) lease [0-9]+ skipped'
+CHO_SKIPS_PRE="$(grep -Ec "$CHO_SKIP_PAT" "$LOGS/moderamend-1.log" 2>/dev/null || true)"
+CHO_SKIPS_PRE="${CHO_SKIPS_PRE:-0}"
+
+/usr/local/bin/gm-desktop-probe --probe-choragus-denied "$CHO_SOCK" 50010 >"$LOGS/choragus-denied.log" 2>&1
+CHO_DENY_RC=$?
+CHO_DENY_LOGGED=0
+i=0
+while [ $i -lt 20 ]; do
+    if grep -Fq 'uid 50010 refused on audio-gamemode' "$LOGS/choragusd.log" 2>/dev/null; then
+        CHO_DENY_LOGGED=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode on >"$LOGS/ctl-cho-on.log" 2>&1 || true
+CHO_ON_OK=0
+i=0
+while [ $i -lt 40 ]; do
+    C_CHO="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+    /usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-cho-on.log" 2>&1 || true
+    if printf '%s' "$C_CHO" | grep -q '^game-mode active (manual) ' \
+       && grep -q '"active":true' "$LOGS/stutter-cho-on.log"; then
+        CHO_ON_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+# Positive control: choragusd's audio-gamemode listener (/var/run/atrium/chora...,
+# sockstat truncates the path) holds a connected peer owned by moderamend's PID
+# while the lease is active.
+CHO_CONN_OK=0
+i=0
+while [ $i -lt 30 ]; do
+    sockstat -u >"$LOGS/sockstat-cho.log" 2>&1 || true
+    if grep -E "^[^ ]+ +choragusd +${CHO_PID} +[0-9]+ +stream +/var/run/atrium/chora[^ ]* +-> \[${MOD_PID1} [0-9]+\]" "$LOGS/sockstat-cho.log" >/dev/null 2>&1; then
+        CHO_CONN_OK=1
+        break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+
+FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode off >"$LOGS/ctl-cho-off.log" 2>&1 || true
+CHO_OFF_OK=0
+i=0
+while [ $i -lt 40 ]; do
+    C_CHO_OFF="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+    /usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-cho-off.log" 2>&1 || true
+    if [ "$C_CHO_OFF" = "game-mode inactive" ] \
+       && grep -q '"active":false' "$LOGS/stutter-cho-off.log"; then
+        CHO_OFF_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+sleep 0.3
+
+CHO_SKIPS_POST="$(grep -Ec "$CHO_SKIP_PAT" "$LOGS/moderamend-1.log" 2>/dev/null || true)"
+CHO_SKIPS_POST="${CHO_SKIPS_POST:-0}"
+CHO_STILL_ALIVE=0
+if [ -n "$CHO_PID" ] && kill -0 "$CHO_PID" 2>/dev/null; then
+    CHO_STILL_ALIVE=1
+fi
+wait_single_surface_focus || true
+
+if [ "$CHO_ALIVE" -eq 1 ] && [ "$CHO_SKIPS_PRE" -eq 0 ] && [ "$CHO_DENY_RC" -eq 0 ] \
+   && [ "$CHO_DENY_LOGGED" -eq 1 ] && [ "$CHO_ON_OK" -eq 1 ] && [ "$CHO_CONN_OK" -eq 1 ] \
+   && [ "$CHO_OFF_OK" -eq 1 ] && [ "$CHO_SKIPS_POST" -eq 0 ] && [ "$CHO_STILL_ALIVE" -eq 1 ]; then
+    ok_step live_choragusd_audio_lease_and_peer_auth "uid 50010 denied on audio-gamemode ($(tr '\n' ' ' < "$LOGS/choragus-denied.log")); moderamend held live choragusd connection during lease; 0 choragusd skips; choragusd alive"
+else
+    fail_step live_choragusd_audio_lease_and_peer_auth "alive=$CHO_ALIVE skips_pre=$CHO_SKIPS_PRE deny_rc=$CHO_DENY_RC deny_log=$CHO_DENY_LOGGED on=$CHO_ON_OK conn=$CHO_CONN_OK off=$CHO_OFF_OK skips_post=$CHO_SKIPS_POST still_alive=$CHO_STILL_ALIVE probe='$(tr '\n' ' ' < "$LOGS/choragus-denied.log" 2>/dev/null)' sockstat='$(grep -E 'choragusd|atrium-mod' "$LOGS/sockstat-cho.log" 2>/dev/null | tr '\n' ';')' cho='$(tail -n 5 "$LOGS/choragusd.log" 2>/dev/null | tr '\n' ';')'"
+fi
+
+# Step 5n: Live memoryd Tier U0 exemption while active, fail-open reap after release
+log_step "testing live memoryd Tier U0 exemption and fail-open after release"
+wait_single_surface_focus || true
+FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode on >"$LOGS/ctl-memd-on.log" 2>&1 || true
+MEMD_ON_OK=0
+i=0
+while [ $i -lt 40 ]; do
+    /usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-memd-on.log" 2>&1 || true
+    if grep -q '"active":true' "$LOGS/stutter-memd-on.log" \
+       && grep -q '"game_jail":"app-org-atrium-gm-u0"' "$LOGS/stutter-memd-on.log"; then
+        MEMD_ON_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+sleep 600 </dev/null >/dev/null 2>&1 &
+MEMD_TARGET_PID=$!
+printf '%s 100 app-org-atrium-gm-u0 101 app-org-atrium-gm-u0\n' "$MEMD_TARGET_PID" > "$MEMD_MEMBERS"
+chmod 0644 "$MEMD_MEMBERS"
+MODERAMEN_STATUS_SOCK="$ST_SOCK" /usr/local/bin/memoryd --trip 0 --free-floor 999999 --posture 1 \
+    --registry "$MEMD_MEMBERS" >"$LOGS/memoryd.log" 2>&1 </dev/null &
+MEMD_PID=$!
+
+# Positive control: memoryd reached its thrash tolerance and chose NOT to
+# shed because the only member is the exempt Tier U0 game jail.
+MEMD_EXEMPT_OK=0
+i=0
+while [ $i -lt 50 ]; do
+    if grep -Fq 'thrash but all live members are Tier U0 Game Mode exempt' "$LOGS/memoryd.log" 2>/dev/null; then
+        MEMD_EXEMPT_OK=1
+        break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+# Hold active past memoryd's status read timeout (2 s) + reconnect (0.5 s) +
+# one 1 s tick: an idle-but-connected status socket must keep the exemption.
+sleep 4.0
+MEMD_STILL_ACTIVE=0
+/usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-memd-hold.log" 2>&1 || true
+if grep -q '"active":true' "$LOGS/stutter-memd-hold.log" \
+   && grep -q '"game_jail":"app-org-atrium-gm-u0"' "$LOGS/stutter-memd-hold.log"; then
+    MEMD_STILL_ACTIVE=1
+fi
+MEMD_TARGET_ALIVE=0
+if kill -0 "$MEMD_TARGET_PID" 2>/dev/null; then
+    MEMD_TARGET_ALIVE=1
+fi
+MEMD_NO_REAP_ACTIVE=0
+if ! grep -Eq "(REAP|ESCALATE|GAME_MODE PRE-TRIM) pid=$MEMD_TARGET_PID " "$LOGS/memoryd.log" 2>/dev/null; then
+    MEMD_NO_REAP_ACTIVE=1
+fi
+
+FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode off >"$LOGS/ctl-memd-off.log" 2>&1 || true
+MEMD_OFF_OK=0
+i=0
+while [ $i -lt 40 ]; do
+    /usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-memd-off.log" 2>&1 || true
+    if grep -q '"reachable":true' "$LOGS/stutter-memd-off.log" \
+       && grep -q '"active":false' "$LOGS/stutter-memd-off.log"; then
+        MEMD_OFF_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+MEMD_REAP_OK=0
+MEMD_REAP_LINE=""
+i=0
+while [ $i -lt 60 ]; do
+    MEMD_REAP_LINE="$(grep -E "^REAP pid=$MEMD_TARGET_PID tier=100 name=app-org-atrium-gm-u0 " "$LOGS/memoryd.log" 2>/dev/null | head -n 1 || true)"
+    if [ -n "$MEMD_REAP_LINE" ]; then
+        MEMD_REAP_OK=1
+        break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+
+kill -TERM "$MEMD_PID" 2>/dev/null || true
+kill -TERM "$MEMD_TARGET_PID" 2>/dev/null || true
+wait "$MEMD_PID" 2>/dev/null || true
+wait "$MEMD_TARGET_PID" 2>/dev/null || true
+MEMD_REAPED_CLEAN=0
+if ! kill -0 "$MEMD_PID" 2>/dev/null && ! kill -0 "$MEMD_TARGET_PID" 2>/dev/null; then
+    MEMD_REAPED_CLEAN=1
+fi
+MEMD_PID=""
+MEMD_TARGET_PID=""
+wait_single_surface_focus || true
+
+if [ "$MEMD_ON_OK" -eq 1 ] && [ "$MEMD_EXEMPT_OK" -eq 1 ] && [ "$MEMD_STILL_ACTIVE" -eq 1 ] && [ "$MEMD_TARGET_ALIVE" -eq 1 ] \
+   && [ "$MEMD_NO_REAP_ACTIVE" -eq 1 ] && [ "$MEMD_OFF_OK" -eq 1 ] && [ "$MEMD_REAP_OK" -eq 1 ] \
+   && [ "$MEMD_REAPED_CLEAN" -eq 1 ]; then
+    ok_step live_memoryd_u0_exemption_and_fail_open_on_release "active: Tier U0 gm-u0 member exempt under forced thrash (no REAP); released: $MEMD_REAP_LINE"
+else
+    fail_step live_memoryd_u0_exemption_and_fail_open_on_release "on=$MEMD_ON_OK exempt=$MEMD_EXEMPT_OK still_active_after_hold=$MEMD_STILL_ACTIVE alive=$MEMD_TARGET_ALIVE no_reap_active=$MEMD_NO_REAP_ACTIVE off=$MEMD_OFF_OK reap=$MEMD_REAP_OK clean=$MEMD_REAPED_CLEAN tail='$(tail -n 8 "$LOGS/memoryd.log" 2>/dev/null | tr '\n' ';')'"
+fi
+
 # Step 5j: Live Ostiarius seat lock revokes active lease and refuses subsequent acquire
 log_step "testing live seat lock (session-locked=alice) fail-closed revocation and acquire refusal"
 wait_single_surface_focus || true
@@ -2207,7 +2498,7 @@ fi
 
 # Step 9: Zero daemon panics across all 5 daemons/tools + helper logs
 if ! grep -qi 'panic' "$LOGS"/*.log 2>/dev/null; then
-    ok_step zero_daemon_panics "zero panics across frescod, forum-wm, forum-ctl, atrium-moderamend, atrium-stutter, jaild, portcullisd, praecod, memfed, and probe logs"
+    ok_step zero_daemon_panics "zero panics across frescod, forum-wm, forum-ctl, atrium-moderamend, atrium-stutter, jaild, portcullisd, praecod, memfed, choragusd, memoryd, lyra stub, and probe logs"
 else
     fail_step zero_daemon_panics "panic detected in guest logs"
 fi
@@ -2215,10 +2506,10 @@ fi
 # Step 10: Clean guest teardown
 cleanup_guest
 trap - EXIT
-LEFT_PROCS="$(pgrep -x 'frescod|forum-wm|atrium-moderamend|portcullisd|atrium-jaild|praecod|memfed|gm-desktop-probe|gm-praeco-probe' 2>/dev/null || true)"
+LEFT_PROCS="$(pgrep -x 'frescod|forum-wm|atrium-moderamend|portcullisd|atrium-jaild|praecod|memfed|choragusd|memoryd|gm-e2e-probe|gm-desktop-probe|gm-praeco-probe' 2>/dev/null || true)"
 LEFT_JAILS="$(jls name 2>/dev/null | grep -E '^(app-org-atrium-gm-u0|app-org-atrium-gm-u2|app-org-atrium-forum-wm)$' || true)"
 if [ -z "$LEFT_PROCS" ] && [ -z "$LEFT_JAILS" ]; then
-    ok_step guest_teardown_clean "frescod, forum-wm, moderamend, portcullisd, jaild, praecod, memfed, client probes, and test jails torn down cleanly"
+    ok_step guest_teardown_clean "frescod, forum-wm, moderamend, portcullisd, jaild, praecod, memfed, choragusd, memoryd, lyra stub, client probes, and test jails torn down cleanly"
 else
     fail_step guest_teardown_clean "leftover procs=[$LEFT_PROCS] jails=[$LEFT_JAILS]"
 fi
@@ -2328,7 +2619,7 @@ try:
         st = send_cmd(proc, reader, "tar xf /dev/vtbd1 -C /opt/gm-desktop; echo stage_rc=$?", "STG", 120)
         if "stage_rc=0" not in st:
             raise RuntimeError(f"stage extract failed: {st}")
-        send_cmd(proc, reader, "timeout 300 sh /opt/gm-desktop/run-desktop-e2e.sh; echo GATE_RC=$?", "GATE", 330)
+        send_cmd(proc, reader, "timeout 330 sh /opt/gm-desktop/run-desktop-e2e.sh; echo GATE_RC=$?", "GATE", 360)
         send_cmd(proc, reader, "tar -cf /dev/vtbd2 -C /opt/gm-desktop logs results.tsv; echo ev_rc=$?", "EV", 60)
 
         proc.stdin.write(b"shutdown -p now\r")
