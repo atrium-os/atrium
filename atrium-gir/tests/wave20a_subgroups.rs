@@ -206,6 +206,7 @@ fn build_f16_alu_cmp_and_subgroups_verify_and_interp() {
             output_varying_byte_offset: HashMap::new(),
             input_varying_byte_offset: HashMap::new(),
             frag_depth_output: None,
+            sample_mask_output: None,
             ubo_bindings: HashMap::new(),
             varying_output_bytes: 0,
             scratch_bytes: 0,

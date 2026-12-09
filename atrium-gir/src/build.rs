@@ -2557,6 +2557,10 @@ impl<'a> Builder<'a> {
             let var = add(self, OutputKind::FragDepth, Ty::F32);
             self.vals.insert(vid, Val::Ptr(Space::Private(var), zero));
         }
+        if let Some(vid) = f.sample_mask_output {
+            let var = add(self, OutputKind::SampleMask, Ty::I32);
+            self.vals.insert(vid, Val::Ptr(Space::Private(var), zero));
+        }
         Ok(())
     }
 

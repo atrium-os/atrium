@@ -32,6 +32,7 @@ fn spv_graphics_module(
             output_varying_byte_offset: outputs,
             input_varying_byte_offset: HashMap::new(),
             frag_depth_output: None,
+            sample_mask_output: None,
             ubo_bindings: HashMap::new(),
             varying_output_bytes: if has_out { 16 } else { 0 },
             scratch_bytes: 0,

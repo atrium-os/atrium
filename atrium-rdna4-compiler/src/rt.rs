@@ -4168,7 +4168,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
             term_flag: None,
             report_flag: None,
             is_candidate: false,
-            override_ray_tmax: None,
+            override_ray_tmax: Some(t_max),
             override_hit_kind: None,
             committed_hit_kind: None,
             hit_group_any_hit: None,

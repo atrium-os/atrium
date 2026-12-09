@@ -28,6 +28,7 @@ fn make_spv_module(blocks: HashMap<spv::BlockId, spv::Block>) -> spv::Module {
             output_varying_byte_offset: Default::default(),
             input_varying_byte_offset: Default::default(),
             frag_depth_output: None,
+            sample_mask_output: None,
             varying_output_bytes: 0,
             descriptor_arrays: vec![],
         }],

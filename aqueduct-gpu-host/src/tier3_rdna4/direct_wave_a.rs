@@ -881,7 +881,7 @@ pub(crate) fn compute_image_footprint(
                 req.mip_levels,
                 req.array_layers,
                 1,
-                bpp == 4,
+                bpp == 4 || bpp == 8,
             )
         {
             let total_bytes = cb_format
@@ -2477,7 +2477,9 @@ pub(crate) fn build_graphics_pipeline_state_with_kill(
         ));
     }
 
-    let ps_writes_depth = state.fs_writes_depth || fs_bin.exports.iter().any(|&(t, _)| t == 8);
+    let ps_writes_depth =
+        state.fs_writes_depth || fs_bin.exports.iter().any(|&(t, m)| t == 8 && (m & 0x1) != 0);
+    let ps_writes_sample_mask = fs_bin.exports.iter().any(|&(t, m)| t == 8 && (m & 0x4) != 0);
     let sample_count = match state.sample_count {
         0 | 1 => 1u8,
         4 => 4u8,
@@ -2507,6 +2509,7 @@ pub(crate) fn build_graphics_pipeline_state_with_kill(
         varyings,
         ps_input_ena: fs_bin.ps_input_ena,
         ps_writes_depth,
+        ps_writes_sample_mask,
         ps_early_fragment_tests: false,
         ps_uses_kill,
         ps_primitive_id: fs_bin.ps_primitive_id,
@@ -5229,6 +5232,16 @@ pub(crate) fn build_msaa4x_resolve_compute_spv() -> Vec<u8> {
 /// Build compute SPIR-V that detiles `[src_x, src_y, width, height]` from a 4 bpp
 /// `SW_MODE_64KB_2D` `R32_UINT` sampled image `(0, 0)` into a linear u32 SSBO `(0, 1)`.
 pub(crate) fn build_detile_64kb_2d_spv() -> Vec<u8> {
+    build_detile_64kb_2d_spv_bpp(false)
+}
+
+/// Build compute SPIR-V that detiles `[src_x, src_y, width, height]` from an 8 bpp
+/// `SW_MODE_64KB_2D` `R32G32_UINT` sampled image `(0, 0)` into a linear u32x2 SSBO `(0, 1)`.
+pub(crate) fn build_detile_64kb_2d_8bpp_spv() -> Vec<u8> {
+    build_detile_64kb_2d_spv_bpp(true)
+}
+
+fn build_detile_64kb_2d_spv_bpp(bpp8: bool) -> Vec<u8> {
     use rspirv::binary::Assemble;
     use rspirv::dr::{Builder, Operand};
     use rspirv::spirv::{
@@ -5328,14 +5341,29 @@ pub(crate) fn build_detile_64kb_2d_spv() -> Vec<u8> {
             vec![Operand::IdRef(c_i0)],
         )
         .unwrap();
-    let px_bits = b.composite_extract(u32_ty, None, texel, vec![0]).unwrap();
     let row_off = b.i_mul(i32_ty, None, gy, w_i).unwrap();
     let elem_idx = b.i_add(i32_ty, None, row_off, gx).unwrap();
     let elem_u = b.bitcast(u32_ty, None, elem_idx).unwrap();
-    let dst_ptr = b
-        .access_chain(ptr_ssbo_u32, None, dst_var, vec![c_u[0], elem_u])
-        .unwrap();
-    b.store(dst_ptr, px_bits, None, vec![]).unwrap();
+    if bpp8 {
+        let lo = b.composite_extract(u32_ty, None, texel, vec![0]).unwrap();
+        let hi = b.composite_extract(u32_ty, None, texel, vec![1]).unwrap();
+        let base_u = b.i_mul(u32_ty, None, elem_u, c_u[2]).unwrap();
+        let idx_hi = b.i_add(u32_ty, None, base_u, c_u[1]).unwrap();
+        let dst_lo = b
+            .access_chain(ptr_ssbo_u32, None, dst_var, vec![c_u[0], base_u])
+            .unwrap();
+        let dst_hi = b
+            .access_chain(ptr_ssbo_u32, None, dst_var, vec![c_u[0], idx_hi])
+            .unwrap();
+        b.store(dst_lo, lo, None, vec![]).unwrap();
+        b.store(dst_hi, hi, None, vec![]).unwrap();
+    } else {
+        let px_bits = b.composite_extract(u32_ty, None, texel, vec![0]).unwrap();
+        let dst_ptr = b
+            .access_chain(ptr_ssbo_u32, None, dst_var, vec![c_u[0], elem_u])
+            .unwrap();
+        b.store(dst_ptr, px_bits, None, vec![]).unwrap();
+    }
     b.branch(merge_blk).unwrap();
 
     b.begin_block(Some(merge_blk)).unwrap();
@@ -5359,6 +5387,16 @@ pub(crate) fn build_detile_64kb_2d_spv() -> Vec<u8> {
 /// Build compute SPIR-V that retiles `[dst_x, dst_y, width, height]` from a linear u32
 /// SSBO `(0, 0)` into a 4 bpp `SW_MODE_64KB_2D` `R32_UINT` storage image `(0, 1)`.
 pub(crate) fn build_retile_64kb_2d_spv() -> Vec<u8> {
+    build_retile_64kb_2d_spv_bpp(false)
+}
+
+/// Build compute SPIR-V that retiles `[dst_x, dst_y, width, height]` from a linear u32x2
+/// SSBO `(0, 0)` into an 8 bpp `SW_MODE_64KB_2D` `R32G32_UINT` storage image `(0, 1)`.
+pub(crate) fn build_retile_64kb_2d_8bpp_spv() -> Vec<u8> {
+    build_retile_64kb_2d_spv_bpp(true)
+}
+
+fn build_retile_64kb_2d_spv_bpp(bpp8: bool) -> Vec<u8> {
     use rspirv::binary::Assemble;
     use rspirv::dr::{Builder, Operand};
     use rspirv::spirv::{
@@ -5370,6 +5408,9 @@ pub(crate) fn build_retile_64kb_2d_spv() -> Vec<u8> {
     let mut b = Builder::new();
     b.set_version(1, 3);
     b.capability(Capability::Shader);
+    if bpp8 {
+        b.capability(Capability::StorageImageExtendedFormats);
+    }
     b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
 
     let void = b.type_void();
@@ -5392,7 +5433,12 @@ pub(crate) fn build_retile_64kb_2d_spv() -> Vec<u8> {
     b.decorate(src_var, Decoration::DescriptorSet, vec![Operand::LiteralBit32(0)]);
     b.decorate(src_var, Decoration::Binding, vec![Operand::LiteralBit32(0)]);
 
-    let dst_img_ty = b.type_image(u32_ty, Dim::Dim2D, 0, 0, 0, 2, SpvImageFormat::R32ui, None);
+    let dst_fmt = if bpp8 {
+        SpvImageFormat::Rg32ui
+    } else {
+        SpvImageFormat::R32ui
+    };
+    let dst_img_ty = b.type_image(u32_ty, Dim::Dim2D, 0, 0, 0, 2, dst_fmt, None);
     let ptr_dst = b.type_pointer(None, StorageClass::UniformConstant, dst_img_ty);
     let dst_var = b.variable(ptr_dst, None, StorageClass::UniformConstant, None);
     b.decorate(dst_var, Decoration::DescriptorSet, vec![Operand::LiteralBit32(0)]);
@@ -5449,13 +5495,27 @@ pub(crate) fn build_retile_64kb_2d_spv() -> Vec<u8> {
     let row_off = b.i_mul(i32_ty, None, gy, w_i).unwrap();
     let elem_idx = b.i_add(i32_ty, None, row_off, gx).unwrap();
     let elem_u = b.bitcast(u32_ty, None, elem_idx).unwrap();
-    let src_ptr = b
-        .access_chain(ptr_ssbo_u32, None, src_var, vec![c_u[0], elem_u])
-        .unwrap();
-    let px_bits = b.load(u32_ty, None, src_ptr, None, vec![]).unwrap();
-    let texel = b
-        .composite_construct(uvec4, None, vec![px_bits, c_u[0], c_u[0], c_u[0]])
-        .unwrap();
+    let texel = if bpp8 {
+        let base_u = b.i_mul(u32_ty, None, elem_u, c_u[2]).unwrap();
+        let idx_hi = b.i_add(u32_ty, None, base_u, c_u[1]).unwrap();
+        let src_lo = b
+            .access_chain(ptr_ssbo_u32, None, src_var, vec![c_u[0], base_u])
+            .unwrap();
+        let src_hi = b
+            .access_chain(ptr_ssbo_u32, None, src_var, vec![c_u[0], idx_hi])
+            .unwrap();
+        let lo = b.load(u32_ty, None, src_lo, None, vec![]).unwrap();
+        let hi = b.load(u32_ty, None, src_hi, None, vec![]).unwrap();
+        b.composite_construct(uvec4, None, vec![lo, hi, c_u[0], c_u[0]])
+            .unwrap()
+    } else {
+        let src_ptr = b
+            .access_chain(ptr_ssbo_u32, None, src_var, vec![c_u[0], elem_u])
+            .unwrap();
+        let px_bits = b.load(u32_ty, None, src_ptr, None, vec![]).unwrap();
+        b.composite_construct(uvec4, None, vec![px_bits, c_u[0], c_u[0], c_u[0]])
+            .unwrap()
+    };
     let dst_img = b.load(dst_img_ty, None, dst_var, None, vec![]).unwrap();
     b.image_write(dst_img, coord, texel, None, vec![]).unwrap();
     b.branch(merge_blk).unwrap();

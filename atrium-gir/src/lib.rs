@@ -532,6 +532,8 @@ pub enum OutputKind {
     Location(u32),
     /// `gl_FragDepth` (`f32`).
     FragDepth,
+    /// `gl_SampleMask[0]` (`i32` / `u32`).
+    SampleMask,
 }
 
 /// A stage output.

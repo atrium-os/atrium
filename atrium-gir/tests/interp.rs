@@ -311,6 +311,7 @@ fn builds_and_runs_ubo_matrix_times_vector_srem_and_frem() {
         output_varying_byte_offset: HashMap::new(),
         input_varying_byte_offset: HashMap::new(),
         frag_depth_output: None,
+        sample_mask_output: None,
         varying_output_bytes: 0,
         descriptor_arrays: vec![],
     };
@@ -900,6 +901,7 @@ fn bare_ray_query_load_store_aliases_slot_for_wrapper_calls() {
             output_varying_byte_offset: Default::default(),
             input_varying_byte_offset: Default::default(),
             frag_depth_output: None,
+        sample_mask_output: None,
             varying_output_bytes: 0,
             descriptor_arrays: vec![],
         }],
