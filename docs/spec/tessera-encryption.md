@@ -337,22 +337,22 @@ Profiling warm sequential reads on `tessera-io-bench` after E2 (`3.83 GB/s` seal
 2. **Zero-malloc `dst` reuse & Tier A/B/C CAS caching (`key_group == 0` only):**
    - `tessera_fs_fetch_blob_ex` passes `dst`/`dst_cap` through `tessera_fs_fetch_blob_sealed` -> `tessera_fs_sealed_fetch_from` -> `tessera_fs_sealed_pack_find` across both `key_group == 0` and `key_group != 0` packs.
    - Authenticated `key_group == 0` packs load into Tier C (`struct tessera_cas_pack_entry`, `sealed = 1`, `refcnt`-protected outside `c->mtx`, `evict_q` lock-free `zfree` teardown) via one coalesced read + one `tessera_pack_open_front(..., front_tag)` check, warming Tier A (`cas_loc`) and Tier B (`cas_byte`, `sealed = 1` -> `zfree`). Blobs lazily decrypt once under per-blob `blob_state` (`0 -> 1 -> 2`, wiping nonce/tag slots).
-3. **Direct Tier C slice reads (`tessera_fs_sealed_pack_read_slice`):** Sub-chunk reads (`n_copy < uncompressed_size`) against already-decrypted Tier C blobs (`blob_state[idx] == 2`) copy only `[lo, lo + n_copy)` directly into `read_scratch` when `verify_reads < TESSERA_VERIFY_ALL`.
+3. **Direct Tier C slice reads (`tessera_fs_sealed_pack_read_slice` & `tessera_fs_pack_read_slice`):** Sub-chunk reads (`n_copy < uncompressed_size`) against already-decrypted/verified Tier C blobs (`blob_state[idx] == 2`) copy only `[lo, lo + n_copy)` directly into `read_scratch` when `verify_reads < TESSERA_VERIFY_ALL`. Plain Tier C (`tessera_fs_pack_fetch_cached` / `tessera_fs_plain_pack_extract`) mirrors sealed Tier C by caching validated `pe->geom` once on insert (skipping per-chunk header CRC32), extracting lock-free via `refcnt`, and marking `blob_state[idx] = 2` once `tessera_verify_reads >= TESSERA_VERIFY_COLD` passes.
 4. **Strict `key_group != 0` exclusion:** Persona key-group packs (`TESSERA_REGISTRY_FLAG_KEY_GROUP` or `grp != 0`) never enter Tier A, B, or C and always go directly through `tessera_fs_sealed_pack_find` / `tessera_fs_wctx_group` (ensuring `TKEY_DROP` lockout immediately answers `EACCES`).
 
-Measured back-to-back on idle `hostkey-r9700` native KVM (`70097f46`, load before `[0.0, 0.02, 0.03]`, after `[0.64, 0.22, 0.1]`, 256 MiB seq / 4,096 × 4 KiB randread, **median of 3 runs per arm**; `sealed-xaes` run 1 positive control: `cas_pack_hits +4,482`, `cas_loc_hits +4,662`):
+Measured back-to-back on idle `hostkey-r9700` native KVM (`2ff1e068`, load before `[0.05, 0.18, 0.12]`, after `[0.87, 0.42, 0.21]`, 256 MiB seq / 4,096 × 4 KiB randread, **median of 3 runs per arm**; positive-control `cas_pack_hits +4,250..4,456`, `cas_loc_hits +4,432..4,635` across all three arms):
 
-| Arm (Median of 3 runs) | Metric | E2 OCF (`bb0a507e`) | E3 Initial CAS (`30debafa`) | E3 Final + `read_scratch`/Slice (`70097f46`) | Vs Plain |
+| Arm (Median of 3 runs) | Metric | E2 OCF (`bb0a507e`) | E3 Initial Sealed CAS (`70097f46`) | E3 Unified Plain+Sealed Tier C (`2ff1e068`) | Vs Plain |
 |---|---|---|---|---|---|
-| `plain` | Write / Cold SeqRead | 1643.60 / 1552.58 MiB/s | 1618.42 / 1922.48 MiB/s | **1597.72 / 2117.89 MiB/s** | baseline |
-| `plain` | Warm SeqRead | 6040.59 MiB/s | 5915.71 MiB/s | **15543.20 MiB/s** | baseline |
-| `plain` | Cold 4K RandRead | 7206.5 IOPS (28.15 MiB/s) | 7742.0 IOPS (30.24 MiB/s) | **38777.7 IOPS** (151.48 MiB/s) | baseline |
-| `sealed-xaes` | Write / Cold SeqRead | 1825.21 / 1480.65 MiB/s | 1512.12 / 1798.50 MiB/s | **1499.12 / 2585.20 MiB/s** | **93.8% / 122.1%** |
-| `sealed-xaes` | Warm SeqRead | 3826.20 MiB/s | 5719.82 MiB/s | **28011.65 MiB/s** | **180.2%** (cached `pe->geom`) |
-| `sealed-xaes` | Cold 4K RandRead | 6523.2 IOPS (25.48 MiB/s) | 6056.8 IOPS (23.66 MiB/s) | **39059.8 IOPS** (152.58 MiB/s) | **100.7%** (+6.4×) |
-| `sealed-xchacha` | Write / Cold SeqRead | 1501.83 / 1492.75 MiB/s | 1478.72 / 1755.49 MiB/s | **1493.51 / 3025.81 MiB/s** | **93.5% / 142.9%** |
-| `sealed-xchacha` | Warm SeqRead | 3524.57 MiB/s | 5714.16 MiB/s | **28674.50 MiB/s** | **184.5%** (cached `pe->geom`) |
-| `sealed-xchacha` | Cold 4K RandRead | 6504.6 IOPS (25.41 MiB/s) | 6060.1 IOPS (23.67 MiB/s) | **46175.7 IOPS** (180.37 MiB/s) | **119.1%** (+7.6×) |
+| `plain` | Write / Cold SeqRead | 1643.60 / 1552.58 MiB/s | 1597.72 / 2117.89 MiB/s | **2057.49 / 2555.99 MiB/s** | baseline |
+| `plain` | Warm SeqRead | 6040.59 MiB/s | 15543.20 MiB/s | **28310.49 MiB/s** (+82.1%) | baseline |
+| `plain` | Cold 4K RandRead | 7206.5 IOPS (28.15 MiB/s) | 38777.7 IOPS (151.48 MiB/s) | **40564.3 IOPS** (158.45 MiB/s) | baseline |
+| `sealed-xaes` | Write / Cold SeqRead | 1825.21 / 1480.65 MiB/s | 1499.12 / 2585.20 MiB/s | **1796.73 / 2325.53 MiB/s** | **87.3% / 91.0%** |
+| `sealed-xaes` | Warm SeqRead | 3826.20 MiB/s | 28011.65 MiB/s | **28101.15 MiB/s** | **99.3%** |
+| `sealed-xaes` | Cold 4K RandRead | 6523.2 IOPS (25.48 MiB/s) | 39059.8 IOPS (152.58 MiB/s) | **37670.4 IOPS** (147.15 MiB/s) | **92.9%** |
+| `sealed-xchacha` | Write / Cold SeqRead | 1501.83 / 1492.75 MiB/s | 1493.51 / 3025.81 MiB/s | **1477.80 / 2266.73 MiB/s** | **71.8% / 88.7%** |
+| `sealed-xchacha` | Warm SeqRead | 3524.57 MiB/s | 28674.50 MiB/s | **27777.99 MiB/s** | **98.1%** |
+| `sealed-xchacha` | Cold 4K RandRead | 6504.6 IOPS (25.41 MiB/s) | 46175.7 IOPS (180.37 MiB/s) | **37864.5 IOPS** (147.91 MiB/s) | **93.3%** |
 
 ### 5.2 Superblock
 

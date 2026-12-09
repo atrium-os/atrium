@@ -2370,6 +2370,9 @@ static int tessera_fs_fetch_blob_ex(struct tessera_mount *tmp_,
 static int tessera_fs_sealed_pack_read_slice(struct tessera_mount *tmp_,
     const tessera_hash_t id, uint64_t lo, size_t n_copy,
     uint32_t expected_min_len, uint8_t *dst, uint64_t dst_cap);
+static int tessera_fs_pack_read_slice(struct tessera_mount *tmp_,
+    const tessera_hash_t hash, uint64_t lo, size_t n_copy,
+    uint32_t expected_min_len, uint8_t *dst, uint64_t dst_cap);
 static int tessera_commit_sb    (struct tessera_mount *tmp_);
 
 /* BLAKE3 load-time KAT result — defined with its SYSINIT below. */
@@ -11970,6 +11973,19 @@ tessera_fs_read_into_uio(struct tessera_mount *tmp_,
 				int err = uiomove(scratch, n_copy, uio);
 				if (err != 0) return (err);
 				continue;
+			} else if (tmp_->seal == NULL &&
+			    n_copy < cr.uncompressed_size &&
+			    scratch != NULL && n_copy <= scratch_cap &&
+			    tessera_fs_pack_read_slice(tmp_,
+			    cr.chunk_hash, lo, n_copy, cr.uncompressed_size,
+			    scratch, scratch_cap) == 0) {
+				if (scratch_used != NULL &&
+				    (uint32_t)n_copy > *scratch_used)
+					*scratch_used = (uint32_t)n_copy;
+				tessera_stat_chunk_cache_misses++;
+				int err = uiomove(scratch, n_copy, uio);
+				if (err != 0) return (err);
+				continue;
 			} else {
 				/* Leaf data — copy into the reusable scratch
 				 * buffer when it fits (avoids the per-chunk
@@ -20385,6 +20401,150 @@ tessera_fs_pack_extract_blob(const uint8_t *pack, uint32_t packlen,
 	return (0);
 }
 
+/* Binary-search an already-validated plain pack image using cached pe->geom
+ * and Rust index/descriptor decoders (skipping per-chunk header CRC32). */
+static int
+tessera_fs_plain_index_find(const uint8_t *pack, size_t packlen,
+    const tessera_pack_geom_t *g, const tessera_hash_t hash,
+    uint32_t *out_idx, uint64_t *out_blob_off, uint32_t *out_dlen)
+{
+	if (pack == NULL || g == NULL || g->blob_count == 0 ||
+	    g->index_off > packlen ||
+	    (packlen - g->index_off) / TESSERA_PACK_INDEX_ENTRY_SIZE <
+	    g->blob_count)
+		return (TESSERA_ECORRUPT);
+	int64_t lo = 0, hi = (int64_t)g->blob_count - 1;
+	while (lo <= hi) {
+		const int64_t mid = lo + (hi - lo) / 2;
+		tessera_pack_index_entry_t ie;
+		if (tessera_decode_pack_index_entry(pack + g->index_off +
+		    (size_t)mid * TESSERA_PACK_INDEX_ENTRY_SIZE, &ie) !=
+		    TESSERA_OK)
+			return (TESSERA_ECORRUPT);
+		const int cmp = memcmp(ie.blob_hash, hash, 32);
+		if (cmp < 0) { lo = mid + 1; continue; }
+		if (cmp > 0) { hi = mid - 1; continue; }
+		if (ie.data_offset > g->data_len)
+			return (TESSERA_ECORRUPT);
+		const uint64_t avail = g->data_len - ie.data_offset;
+		const uint64_t desc = sizeof(tessera_blob_descriptor_t);
+		if (avail < desc || ie.data_size > avail - desc ||
+		    ie.data_offset > UINT64_MAX - g->data_off)
+			return (TESSERA_ECORRUPT);
+		const uint64_t blob_off = g->data_off + ie.data_offset;
+		if (blob_off > (uint64_t)packlen ||
+		    desc > (size_t)packlen - blob_off ||
+		    ie.data_size > (size_t)packlen - blob_off - desc)
+			return (TESSERA_ECORRUPT);
+		tessera_blob_descriptor_t bd;
+		if (tessera_decode_blob_descriptor(pack + blob_off, &bd) !=
+		    TESSERA_OK || bd.uncompressed_size != ie.data_size)
+			return (TESSERA_ECORRUPT);
+		*out_idx = (uint32_t)mid;
+		*out_blob_off = blob_off;
+		*out_dlen = ie.data_size;
+		return (TESSERA_OK);
+	}
+	return (TESSERA_ENOENT);
+}
+
+/* Lock-free extraction from a refcounted plain Tier C pack entry. Uses cached
+ * pe->geom and per-blob verified-once blob_state[idx] == 2 (only marked when
+ * tessera_verify_reads >= TESSERA_VERIFY_COLD). Caller does NOT hold c->mtx. */
+static int
+tessera_fs_plain_pack_extract(struct tessera_mount *tmp_,
+    struct tessera_cas_pack_entry *pe, const tessera_hash_t hash,
+    uint8_t *dst, uint64_t dst_cap, uint8_t **out_buf, uint32_t *out_len)
+{
+	uint64_t blob_off;
+	uint32_t idx, dlen;
+	int fr, verified;
+	uint8_t *buf;
+
+	fr = tessera_fs_plain_index_find(pe->bytes, pe->len, &pe->geom, hash,
+	    &idx, &blob_off, &dlen);
+	if (fr == TESSERA_ENOENT)
+		return (ENOENT);
+	if (fr != TESSERA_OK)
+		return (EIO);
+	if (dst != NULL && (uint64_t)dlen <= dst_cap)
+		buf = dst;
+	else
+		buf = malloc(dlen ? dlen : 1, M_TESSERA, M_WAITOK);
+	if (dlen > 0)
+		memcpy(buf, pe->bytes + blob_off +
+		    sizeof(tessera_blob_descriptor_t), dlen);
+	verified = (pe->blob_state != NULL && idx < pe->blob_count &&
+	    atomic_load_acq_8(&pe->blob_state[idx]) == 2);
+	if (tessera_fs_verify_blob(tmp_->sb.hash_alg, NULL, buf, dlen, hash,
+	    verified) != 0) {
+		if (buf != dst)
+			free(buf, M_TESSERA);
+		return (EIO);
+	}
+	if (!verified && pe->blob_state != NULL && idx < pe->blob_count &&
+	    tessera_verify_reads >= TESSERA_VERIFY_COLD)
+		atomic_store_rel_8(&pe->blob_state[idx], 2);
+	*out_buf = buf;
+	*out_len = dlen;
+	return (0);
+}
+
+/* Direct slice read [lo, lo + n_copy) from an already-verified blob
+ * (blob_state == 2) in plain Tier C. Returns EAGAIN on miss, unverified blob,
+ * or mode-3 full re-hashing. */
+static int
+tessera_fs_pack_read_slice(struct tessera_mount *tmp_,
+    const tessera_hash_t hash, uint64_t lo, size_t n_copy,
+    uint32_t expected_min_len, uint8_t *dst, uint64_t dst_cap)
+{
+	struct tessera_cas_cache *c = &tmp_->cas_cache;
+	struct tessera_cas_loc_snap snap;
+	struct tessera_cas_pack_entry *pe, *hit = NULL;
+	uint64_t blob_off;
+	uint32_t pb, idx, dlen;
+	int fr;
+
+	if (tmp_->seal != NULL || !tessera_cas_enable || !c->mtx_init ||
+	    tessera_verify_reads >= TESSERA_VERIFY_ALL || dst == NULL ||
+	    n_copy == 0 || n_copy > dst_cap)
+		return (EAGAIN);
+	if (!tessera_cas_loc_lookup(c, hash, &snap))
+		return (EAGAIN);
+	memcpy(&pb, snap.pack_id, sizeof pb);
+	pb &= (TESSERA_CAS_PACK_BUCKETS - 1u);
+
+	mtx_lock(&c->mtx);
+	LIST_FOREACH(pe, &c->pack_buckets[pb], hash_link) {
+		if (pe->sealed == 0 && memcmp(pe->pack_id, snap.pack_id, 16) == 0) {
+			TAILQ_REMOVE(&c->pack_lru, pe, lru_link);
+			TAILQ_INSERT_HEAD(&c->pack_lru, pe, lru_link);
+			atomic_add_32(&pe->refcnt, 1);
+			hit = pe;
+			break;
+		}
+	}
+	mtx_unlock(&c->mtx);
+	if (hit == NULL)
+		return (EAGAIN);
+
+	fr = tessera_fs_plain_index_find(hit->bytes, hit->len, &hit->geom,
+	    hash, &idx, &blob_off, &dlen);
+	if (fr != TESSERA_OK || hit->blob_state == NULL ||
+	    idx >= hit->blob_count ||
+	    atomic_load_acq_8(&hit->blob_state[idx]) != 2 ||
+	    dlen < expected_min_len || lo > (uint64_t)dlen ||
+	    n_copy > (size_t)((uint64_t)dlen - lo)) {
+		tessera_cas_pack_release(hit);
+		return (EAGAIN);
+	}
+	memcpy(dst, hit->bytes + blob_off + sizeof(tessera_blob_descriptor_t) +
+	    lo, n_copy);
+	tessera_stat_cas_pack_hits++;
+	tessera_cas_pack_release(hit);
+	return (0);
+}
+
 /* Whole-pack-cached blob fetch. Serves `hash` from a RAM copy of the entire
  * pack, reading (and caching) the pack once on a miss instead of doing a
  * per-blob header+index+data read. Only for BULK-class packs (their sectors
@@ -20410,25 +20570,24 @@ tessera_fs_pack_fetch_cached(struct tessera_mount *tmp_,
 
 	mtx_lock(&c->mtx);
 	struct tessera_cas_pack_lru evict_q = TAILQ_HEAD_INITIALIZER(evict_q);
-	struct tessera_cas_pack_entry *pe;
+	struct tessera_cas_pack_entry *pe, *hit = NULL;
 	LIST_FOREACH(pe, &c->pack_buckets[pb], hash_link) {
 		if (pe->sealed == 0 && memcmp(pe->pack_id, pack_id, 16) == 0) {
 			TAILQ_REMOVE(&c->pack_lru, pe, lru_link);
 			TAILQ_INSERT_HEAD(&c->pack_lru, pe, lru_link);
-			/* M_NOWAIT: never sleep while holding c->mtx. If the
-			 * fallback buffer alloc fails (dst too small AND memory
-			 * pressure), drop the lock and re-extract via the miss
-			 * path, which allocs M_WAITOK outside the lock. */
-			int rc = tessera_fs_pack_extract_blob(pe->bytes, pe->len,
-			    tmp_->sb.hash_alg, hash, dst, dst_cap, out_buf,
-			    out_len, M_NOWAIT);
-			mtx_unlock(&c->mtx);
-			if (rc == ENOMEM) break;   /* -> miss path (M_WAITOK) */
-			if (rc == 0) tessera_stat_cas_pack_hits++;
-			return (rc);
+			atomic_add_32(&pe->refcnt, 1);
+			hit = pe;
+			break;
 		}
 	}
-	if (pe == NULL) mtx_unlock(&c->mtx);
+	mtx_unlock(&c->mtx);
+	if (hit != NULL) {
+		int rc = tessera_fs_plain_pack_extract(tmp_, hit, hash, dst,
+		    dst_cap, out_buf, out_len);
+		tessera_cas_pack_release(hit);
+		if (rc == 0) tessera_stat_cas_pack_hits++;
+		return (rc);
+	}
 	tessera_stat_cas_pack_misses++;
 
 	/* Miss — read the whole pack (coalesced g_read_data for bulk packs). */
@@ -20439,45 +20598,73 @@ tessera_fs_pack_fetch_cached(struct tessera_mount *tmp_,
 		free(wbuf, M_TESSERA);
 		return (ENOENT);
 	}
-	int rc = tessera_fs_pack_extract_blob(wbuf, (uint32_t)packlen,
-	    tmp_->sb.hash_alg, hash, dst, dst_cap, out_buf, out_len, M_WAITOK);
-	if (rc != 0) { free(wbuf, M_TESSERA); return (rc); }
+
+	tessera_pack_geom_t geom;
+	if (packlen < 2 * TESSERA_SECTOR_SIZE ||
+	    tessera_pack_geom_from_header(wbuf, packlen, &geom) != TESSERA_OK ||
+	    geom.blob_count == 0 || geom.index_off > packlen ||
+	    (packlen - geom.index_off) / TESSERA_PACK_INDEX_ENTRY_SIZE <
+	    geom.blob_count) {
+		free(wbuf, M_TESSERA);
+		return (EIO);
+	}
+
+	struct tessera_cas_pack_entry *ne =
+	    malloc(sizeof *ne, M_TESSERA, M_NOWAIT | M_ZERO);
+	uint8_t *bstate = (ne != NULL)
+	    ? malloc(geom.blob_count, M_TESSERA, M_NOWAIT | M_ZERO) : NULL;
+	if (ne == NULL || bstate == NULL) {
+		if (bstate != NULL) free(bstate, M_TESSERA);
+		if (ne != NULL) free(ne, M_TESSERA);
+		int rc = tessera_fs_pack_extract_blob(wbuf, (uint32_t)packlen,
+		    tmp_->sb.hash_alg, hash, dst, dst_cap, out_buf, out_len,
+		    M_WAITOK);
+		free(wbuf, M_TESSERA);
+		return (rc);
+	}
+
+	ne->refcnt = 1;
+	ne->sealed = 0;
+	memcpy(ne->pack_id, pack_id, 16);
+	ne->geom = geom;
+	ne->blob_count = geom.blob_count;
+	ne->blob_state = bstate;
+	ne->bytes = wbuf;
+	ne->len = (uint32_t)packlen;
+
+	int rc = tessera_fs_plain_pack_extract(tmp_, ne, hash, dst, dst_cap,
+	    out_buf, out_len);
+	if (rc != 0) {
+		tessera_cas_pack_release(ne);
+		return (rc);
+	}
 
 	/* Insert into the pack cache (evict LRU past the cap). */
 	mtx_lock(&c->mtx);
 	LIST_FOREACH(pe, &c->pack_buckets[pb], hash_link)
 		if (pe->sealed == 0 && memcmp(pe->pack_id, pack_id, 16) == 0)
 			break;
-	if (pe != NULL) {   /* another thread cached it first */
-		mtx_unlock(&c->mtx);
-		free(wbuf, M_TESSERA);
-		return (0);
-	}
-	struct tessera_cas_pack_entry *ne =
-	    malloc(sizeof *ne, M_TESSERA, M_NOWAIT | M_ZERO);
-	if (ne == NULL) { mtx_unlock(&c->mtx); free(wbuf, M_TESSERA); return (0); }
-	ne->refcnt = 1;
-	ne->sealed = 0;
-	memcpy(ne->pack_id, pack_id, 16);
-	ne->bytes = wbuf;
-	ne->len   = (uint32_t)packlen;
-	LIST_INSERT_HEAD(&c->pack_buckets[pb], ne, hash_link);
-	TAILQ_INSERT_HEAD(&c->pack_lru, ne, lru_link);
-	c->pack_bytes += packlen;
-	tessera_stat_cas_pack_inserts++;
-	while (c->pack_bytes > tessera_cas_pack_max_bytes) {
-		struct tessera_cas_pack_entry *v =
-		    TAILQ_LAST(&c->pack_lru, tessera_cas_pack_lru);
-		if (v == NULL || v == ne) break;
-		TAILQ_REMOVE(&c->pack_lru, v, lru_link);
-		LIST_REMOVE(v, hash_link);
-		if (c->pack_bytes >= v->len) c->pack_bytes -= v->len;
-		else c->pack_bytes = 0;
-		TAILQ_INSERT_TAIL(&evict_q, v, lru_link);
-		tessera_stat_cas_pack_evicts++;
+	if (pe == NULL) {
+		atomic_add_32(&ne->refcnt, 1);
+		LIST_INSERT_HEAD(&c->pack_buckets[pb], ne, hash_link);
+		TAILQ_INSERT_HEAD(&c->pack_lru, ne, lru_link);
+		c->pack_bytes += packlen;
+		tessera_stat_cas_pack_inserts++;
+		while (c->pack_bytes > tessera_cas_pack_max_bytes) {
+			struct tessera_cas_pack_entry *v =
+			    TAILQ_LAST(&c->pack_lru, tessera_cas_pack_lru);
+			if (v == NULL || v == ne) break;
+			TAILQ_REMOVE(&c->pack_lru, v, lru_link);
+			LIST_REMOVE(v, hash_link);
+			if (c->pack_bytes >= v->len) c->pack_bytes -= v->len;
+			else c->pack_bytes = 0;
+			TAILQ_INSERT_TAIL(&evict_q, v, lru_link);
+			tessera_stat_cas_pack_evicts++;
+		}
 	}
 	mtx_unlock(&c->mtx);
 	tessera_cas_pack_drain_evicted(&evict_q);
+	tessera_cas_pack_release(ne);
 	return (0);
 }
 
