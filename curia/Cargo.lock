@@ -1836,6 +1836,7 @@ name = "praeco"
 version = "0.1.0"
 dependencies = [
  "aqueduct",
+ "atrium-listen",
  "fresco-protocol",
  "libc",
  "portcullis-peer",

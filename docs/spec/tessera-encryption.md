@@ -329,6 +329,29 @@ FreeBSD 16.0-CURRENT `ATRIUM-NODEBUG`, `ossl0` + `aesni0`, `bench.raw` pre-warme
 | `sealed-xchacha` | Cold SeqRead / Warm SeqRead | 1151.83 / 3251.22 MiB/s | **1492.75 / 3524.57 MiB/s** | **+29.6%** / **+8.4%** |
 | `sealed-xchacha` | Cold 4K RandRead | 6036.9 IOPS (23.58 MiB/s) | **6504.6 IOPS** (25.41 MiB/s) | **+7.7%** |
 
+#### E3: Sealed CAS Tier A/B/C pack cache & zero-malloc read path (`hostkey-r9700`, 2026-12-09)
+
+Profiling warm sequential reads on `tessera-io-bench` after E2 (`3.83 GB/s` sealed vs `6.04 GB/s` plain) showed that `tessera_fs_fetch_blob_sealed()` bypassed `tmp_->cas_cache` and dropped caller `dst`/`dst_cap` scratch buffers, forcing per-chunk B+tree lookups, front re-opens, two `>64 KiB` kmem allocations, and repeated payload AEAD decryptions even on hot packs. `atrium-tessera/kmod/tessera_fs.c` now closes that gap while preserving all AEAD, relocation-retry, and key-group security invariants:
+
+1. **Zero-malloc `dst` scratch reuse (`tessera_fs_sealed_pack_find` + `tessera_fs_sealed_pack_extract`):** Threads caller `dst`/`dst_cap` through `tessera_fs_fetch_blob_ex` -> `tessera_fs_fetch_blob_sealed` -> `tessera_fs_sealed_fetch_from`, using `dst + TESSERA_NONCE_SIZE` in-place decryption + `memmove` (or direct disjoint decryption into `dst` from Tier C) across both `key_group == 0` and `key_group != 0` packs, with `zfree` cleanup on read scratch.
+2. **Tier A/B/C CAS caching for volume-key packs (`key_group == 0` only):**
+   - Authenticated `key_group == 0` packs load into Tier C (`struct tessera_cas_pack_entry`, `sealed = 1`, `refcnt`-protected outside `c->mtx`, `evict_q` lock-free `zfree` teardown) via one coalesced read + one `tessera_pack_open_front(..., front_tag)` check, warming Tier A (`cas_loc`) for every pack entry and Tier B (`cas_byte`, `sealed = 1` -> `zfree`) for manifests and small blobs.
+   - Blobs inside a cached Tier C pack lazily authenticate/decrypt once under per-blob `blob_state` (`0 -> 1 -> 2`, wiping nonce/tag slots) and serve subsequent warm hits by pure `memcpy` (retaining `TESSERA_VERIFY_ALL` re-hash support in mode 3 and `pack_reloc_gen` invalidation on concurrent GC/repack).
+3. **Strict `key_group != 0` exclusion:** Persona key-group packs (`TESSERA_REGISTRY_FLAG_KEY_GROUP` or `grp != 0`) are excluded from Tier A, Tier B, and Tier C caching and always go directly through `tessera_fs_sealed_pack_find` / `tessera_fs_wctx_group` (ensuring `TKEY_DROP` lockout immediately answers `EACCES` with zero cached group plaintext).
+
+Measured back-to-back on idle `hostkey-r9700` native KVM (`30debafa`, load before `[0.24, 0.14, 0.11]`, after `[1.09, 0.45, 0.22]`, 256 MiB seq / 4,096 × 4 KiB randread, **median of 3 runs per arm**; positive control `cas_pack_hits +1,430` / `cas_loc_hits +1,458` / `cas_byte_hits +5,157` per sealed run):
+
+| Arm (Median of 3 runs) | Metric | E2 OCF (`bb0a507e`) | E3 OCF + Sealed CAS (`30debafa`) | Vs Plain |
+|---|---|---|---|---|
+| `plain` | Write / Cold SeqRead / Warm SeqRead | 1643.60 / 1552.58 / 6040.59 MiB/s | 1618.42 / 1922.48 / 5915.71 MiB/s | baseline |
+| `plain` | Cold 4K RandRead | 7206.5 IOPS (28.15 MiB/s) | 7742.0 IOPS (30.24 MiB/s) | baseline |
+| `sealed-xaes` | Write | **1825.21 MiB/s** | **1512.12 MiB/s** | **93.4%** |
+| `sealed-xaes` | Cold SeqRead / Warm SeqRead | 1480.65 / 3826.20 MiB/s | **1798.50 / 5719.82 MiB/s** | **93.6% / 96.7%** (+49.5% warm vs E2) |
+| `sealed-xaes` | Cold 4K RandRead | 6523.2 IOPS (25.48 MiB/s) | **6056.8 IOPS** (23.66 MiB/s) | 78.2% |
+| `sealed-xchacha` | Write | 1501.83 MiB/s | **1478.72 MiB/s** | 91.4% |
+| `sealed-xchacha` | Cold SeqRead / Warm SeqRead | 1492.75 / 3524.57 MiB/s | **1755.49 / 5714.16 MiB/s** | **91.3% / 96.6%** (+62.1% warm vs E2) |
+| `sealed-xchacha` | Cold 4K RandRead | 6504.6 IOPS (25.41 MiB/s) | **6060.1 IOPS** (23.67 MiB/s) | 78.3% |
+
 ### 5.2 Superblock
 
 The superblock stays in the clear: it holds sector numbers, generations and sizes, but
