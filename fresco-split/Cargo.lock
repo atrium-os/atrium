@@ -335,6 +335,7 @@ dependencies = [
  "atrium-spv-ir",
  "atrium-spv-loader",
  "atrium-spv-runtime",
+ "rspirv",
 ]
 
 [[package]]
