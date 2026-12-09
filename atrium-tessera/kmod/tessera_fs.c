@@ -2367,6 +2367,9 @@ static int tessera_fs_fetch_blob_ex(struct tessera_mount *tmp_,
                                   const tessera_hash_t hash, uint8_t *dst,
                                   uint64_t dst_cap,
                                   uint8_t **out_buf, uint32_t *out_len);
+static int tessera_fs_sealed_pack_read_slice(struct tessera_mount *tmp_,
+    const tessera_hash_t id, uint64_t lo, size_t n_copy,
+    uint32_t expected_min_len, uint8_t *dst, uint64_t dst_cap);
 static int tessera_commit_sb    (struct tessera_mount *tmp_);
 
 /* BLAKE3 load-time KAT result — defined with its SYSINIT below. */
@@ -3194,7 +3197,8 @@ static int tessera_fs_read_into_uio(struct tessera_mount *tmp_,
                                     tessera_manifest_parser_t *p,
                                     struct uio *uio, uint8_t *scratch,
                                     uint64_t scratch_cap,
-                                    struct tessera_node *tn);
+                                    struct tessera_node *tn,
+                                    uint32_t *scratch_used);
 static int tessera_fs_publish_directory(struct tessera_mount *tmp_,
     const struct tessera_fs_wctx *w,
                                          uint32_t owner_inode_no,
@@ -4448,6 +4452,7 @@ struct tessera_mount {
 
 	/* CAS read cache (see struct tessera_cas_cache + cas_cache_plan.md). */
 	struct tessera_cas_cache cas_cache;
+	uint8_t                  *read_scratch; /* reusable 2 MiB buffer under flush_gate */
 
 	/* v2 step-2b: pending-manifest cache. Same flush_mtx covers
 	 * both. */
@@ -8760,6 +8765,7 @@ tessera_mountfs(struct vnode *devvp, struct mount *mp, uint64_t requested_gen,
 		LIST_INIT(&tmp_->dirty_content[_b]);
 	tmp_->dirty_content_bytes = 0;
 	tessera_cas_cache_init(&tmp_->cas_cache);
+	tmp_->read_scratch = NULL;
 	LIST_INIT(&tmp_->journal_pending);
 	tmp_->journal_pending_count = 0;
 	LIST_INIT(&tmp_->jname_backlog);
@@ -9950,6 +9956,13 @@ tessera_unmount_impl(struct mount *mp, int mntflags)
 			}
 			tmp_->dirty_content_bytes = 0;
 			tessera_cas_cache_drain(&tmp_->cas_cache);
+			if (tmp_->read_scratch != NULL) {
+				if (tmp_->seal != NULL || tmp_->ngroups != 0)
+					zfree(tmp_->read_scratch, M_TESSERA);
+				else
+					free(tmp_->read_scratch, M_TESSERA);
+				tmp_->read_scratch = NULL;
+			}
 			/* Drain any still-queued journal-pending entries.
 			 * The synchronous drain above should have cleared
 			 * them, but flush_unmounting / closed-journal paths
@@ -11880,7 +11893,7 @@ static int
 tessera_fs_read_into_uio(struct tessera_mount *tmp_,
                         tessera_manifest_parser_t *p,
                         struct uio *uio, uint8_t *scratch, uint64_t scratch_cap,
-                        struct tessera_node *tn)
+                        struct tessera_node *tn, uint32_t *scratch_used)
 {
 	const tessera_manifest_kind_t k = tessera_manifest_parser_kind(p);
 
@@ -11944,6 +11957,19 @@ tessera_fs_read_into_uio(struct tessera_mount *tmp_,
 				cb_len = tn->chunk_len;
 				cb_cached = 1;
 				tessera_stat_chunk_cache_hits++;
+			} else if (tmp_->seal != NULL &&
+			    n_copy < cr.uncompressed_size &&
+			    scratch != NULL && n_copy <= scratch_cap &&
+			    tessera_fs_sealed_pack_read_slice(tmp_,
+			    cr.chunk_hash, lo, n_copy, cr.uncompressed_size,
+			    scratch, scratch_cap) == 0) {
+				if (scratch_used != NULL &&
+				    (uint32_t)n_copy > *scratch_used)
+					*scratch_used = (uint32_t)n_copy;
+				tessera_stat_chunk_cache_misses++;
+				int err = uiomove(scratch, n_copy, uio);
+				if (err != 0) return (err);
+				continue;
 			} else {
 				/* Leaf data — copy into the reusable scratch
 				 * buffer when it fits (avoids the per-chunk
@@ -11953,6 +11979,9 @@ tessera_fs_read_into_uio(struct tessera_mount *tmp_,
 				if (tessera_fs_fetch_blob_ex(tmp_, NULL,
 				    cr.chunk_hash, scratch, scratch_cap,
 				    &cb, &cb_len) != 0) return (EIO);
+				if (cb == scratch && scratch_used != NULL &&
+				    cb_len > *scratch_used)
+					*scratch_used = cb_len;
 				tessera_stat_chunk_cache_misses++;
 			}
 			if (cb_len < cr.uncompressed_size) {
@@ -12035,7 +12064,7 @@ tessera_fs_read_into_uio(struct tessera_mount *tmp_,
 				return (EIO);
 			}
 			int err = tessera_fs_read_into_uio(tmp_, cp, uio,
-			    scratch, scratch_cap, tn);
+			    scratch, scratch_cap, tn, scratch_used);
 			tessera_manifest_parser_free(cp);
 			free(cblob, M_TESSERA);
 			if (err != 0) return (err);
@@ -12142,19 +12171,40 @@ tessera_fs_read_inode_uio(struct tessera_mount *tmp_,
 		    n, uio);
 	} else if (kind == TESSERA_MFT_CHUNK_LIST ||
 	           kind == TESSERA_MFT_CHUNK_TREE) {
-		/* One reusable scratch buffer for the whole read, so chunk data
-		 * is served without a >64 KiB malloc per chunk (the kmem-slow
-		 * path). Sized to cover the max chunk tier (1 MiB) + CDC slack;
-		 * larger blobs fall back to malloc inside pack_extract. */
-		uint8_t *scratch = malloc(TESSERA_READ_SCRATCH_BYTES, M_TESSERA,
-		    M_NOWAIT);
+		/* One reusable 2 MiB scratch buffer for chunk reads. Gated
+		 * callers (tn != NULL) borrow tmp_->read_scratch under the
+		 * exclusive flush_gate, avoiding per-read >64 KiB kmem
+		 * allocs and 2 MiB zfree wipes. Ungated paths (getpages/
+		 * snapshot) allocate locally and wipe exact bytes touched. */
+		uint8_t *scratch;
+		int scratch_owned = 0;
+		uint32_t scratch_used = 0;
+
+		if (tn != NULL) {
+			if (tmp_->read_scratch == NULL)
+				tmp_->read_scratch = malloc(
+				    TESSERA_READ_SCRATCH_BYTES, M_TESSERA,
+				    M_NOWAIT);
+			scratch = tmp_->read_scratch;
+		} else {
+			scratch = malloc(TESSERA_READ_SCRATCH_BYTES, M_TESSERA,
+			    M_NOWAIT);
+			scratch_owned = 1;
+		}
 		err = tessera_fs_read_into_uio(tmp_, p, uio, scratch,
-		    scratch ? TESSERA_READ_SCRATCH_BYTES : 0, tn);
+		    scratch ? TESSERA_READ_SCRATCH_BYTES : 0, tn,
+		    &scratch_used);
 		if (scratch != NULL) {
-			if (tmp_->seal != NULL || tmp_->ngroups != 0)
-				zfree(scratch, M_TESSERA);
-			else
+			if (scratch_used > TESSERA_READ_SCRATCH_BYTES)
+				scratch_used = TESSERA_READ_SCRATCH_BYTES;
+			if (scratch_owned) {
+				if ((tmp_->seal != NULL || tmp_->ngroups != 0) &&
+				    scratch_used > 0)
+					explicit_bzero(scratch, scratch_used);
 				free(scratch, M_TESSERA);
+			} else if (tmp_->ngroups != 0 && scratch_used > 0) {
+				explicit_bzero(scratch, scratch_used);
+			}
 		}
 	} else {
 		err = EIO;
@@ -20933,6 +20983,71 @@ tessera_fs_sealed_pack_try_hit(struct tessera_mount *tmp_,
 	}
 	mtx_unlock(&c->mtx);
 	return (EAGAIN);
+}
+
+/* Direct slice read [lo, lo + n_copy) from an already-decrypted blob
+ * (blob_state == 2) in Tier C. Avoids copying a full 1 MiB chunk when a
+ * small pread/randread only needs 4 KiB. Returns EAGAIN on any miss or when
+ * mode-3 full re-hashing is enabled. */
+static int
+tessera_fs_sealed_pack_read_slice(struct tessera_mount *tmp_,
+    const tessera_hash_t id, uint64_t lo, size_t n_copy,
+    uint32_t expected_min_len, uint8_t *dst, uint64_t dst_cap)
+{
+	struct tessera_cas_cache *c = &tmp_->cas_cache;
+	struct tessera_cas_loc_snap snap;
+	struct tessera_cas_pack_entry *pe, *hit = NULL;
+	uint64_t desc_off;
+	uint32_t pb, idx, dsize, pt_len;
+	int rc;
+
+	if (tmp_->seal == NULL || !tessera_cas_enable || !c->mtx_init ||
+	    tessera_verify_reads >= TESSERA_VERIFY_ALL || dst == NULL ||
+	    n_copy == 0 || n_copy > dst_cap)
+		return (EAGAIN);
+	if (!tessera_cas_loc_lookup(c, id, &snap))
+		return (EAGAIN);
+	memcpy(&pb, snap.pack_id, sizeof pb);
+	pb &= (TESSERA_CAS_PACK_BUCKETS - 1u);
+
+	mtx_lock(&c->mtx);
+	LIST_FOREACH(pe, &c->pack_buckets[pb], hash_link) {
+		if (pe->sealed && memcmp(pe->pack_id, snap.pack_id, 16) == 0) {
+			TAILQ_REMOVE(&c->pack_lru, pe, lru_link);
+			TAILQ_INSERT_HEAD(&c->pack_lru, pe, lru_link);
+			atomic_add_32(&pe->refcnt, 1);
+			hit = pe;
+			break;
+		}
+	}
+	mtx_unlock(&c->mtx);
+	if (hit == NULL)
+		return (EAGAIN);
+
+	rc = tessera_fs_sealed_index_find(hit->bytes, hit->len, &hit->geom,
+	    id, &idx, &desc_off, &dsize);
+	if (rc != TESSERA_OK || idx >= hit->blob_count ||
+	    hit->blob_state == NULL ||
+	    desc_off > (uint64_t)hit->len ||
+	    sizeof(tessera_blob_descriptor_t) > (size_t)hit->len - desc_off ||
+	    dsize > (size_t)hit->len - desc_off -
+	    sizeof(tessera_blob_descriptor_t) ||
+	    atomic_load_acq_8(&hit->blob_state[idx]) != 2) {
+		tessera_cas_pack_release(hit);
+		return (EAGAIN);
+	}
+	pt_len = dsize - TESSERA_SEAL_OVERHEAD;
+	if (pt_len < expected_min_len || lo > (uint64_t)pt_len ||
+	    n_copy > (size_t)((uint64_t)pt_len - lo)) {
+		tessera_cas_pack_release(hit);
+		return (EAGAIN);
+	}
+	const uint8_t *pt_ptr = hit->bytes + desc_off +
+	    sizeof(tessera_blob_descriptor_t) + TESSERA_NONCE_SIZE;
+	memcpy(dst, pt_ptr + lo, n_copy);
+	tessera_stat_cas_pack_hits++;
+	tessera_cas_pack_release(hit);
+	return (0);
 }
 
 /* Tier C whole-pack cache path for sealed volume-key (key_group == 0) packs.
@@ -31085,7 +31200,8 @@ tessera_fs_read_full_content(struct tessera_mount *tmp_,
 		_uio.uio_rw     = UIO_READ;
 		_uio.uio_td     = curthread;
 		/* ungated helper: no per-vnode caching (#91/#93) */
-		err = tessera_fs_read_into_uio(tmp_, p, &_uio, NULL, 0, NULL);
+		err = tessera_fs_read_into_uio(tmp_, p, &_uio, NULL, 0, NULL,
+		    NULL);
 	} else {
 		err = EIO;  /* SYMLINK / DIRECTORY not handled here */
 	}
@@ -37171,6 +37287,13 @@ tessera_fs_group_closing_mount(struct mount *mp, const uint8_t uuid[16],
 			n++;
 		}
 		vput(vp);
+	}
+	if (tmp_->flush_mtx_init) {
+		tessera_fs_flush_gate_enter(tmp_);
+		if (tmp_->read_scratch != NULL)
+			explicit_bzero(tmp_->read_scratch,
+			    TESSERA_READ_SCRATCH_BYTES);
+		tessera_fs_flush_gate_exit(tmp_);
 	}
 	if ((mp->mnt_flag & MNT_RDONLY) == 0 && tessera_fs_flush(tmp_) != 0)
 		printf("tessera_fs: key group %ju: the flush before its key "
