@@ -11,6 +11,7 @@
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use aqueduct::classes::CLASS_NOTIFY;
@@ -1109,6 +1110,137 @@ impl DownstreamSink for MultiDownstream {
     }
 }
 
+#[derive(Debug, Clone)]
+enum DesiredAction {
+    Active {
+        lease: FocusLease,
+        force_apply: bool,
+    },
+    Inactive,
+}
+
+#[derive(Default)]
+struct AsyncSlot {
+    desired: Option<DesiredAction>,
+    shutdown: bool,
+}
+
+/// Non-blocking coalescing wrapper around a `DownstreamSink`.
+///
+/// Decouples `moderamend`'s `moderamend-wm.sock` poll loop from slow downstream
+/// daemon RPCs (`portcullisd`/`jaild`, `memfed`, `praecod`, `choragusd`, `frescod`).
+/// Latest state wins in a bounded single-slot mailbox; `Drop` drains any pending
+/// action and joins the `"moderamen-ds"` worker thread so teardown revokes cleanly.
+pub struct AsyncDownstream {
+    shared: Arc<(Mutex<AsyncSlot>, Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AsyncDownstream {
+    /// Spawn the `"moderamen-ds"` worker driving `inner`.
+    pub fn new(inner: Box<dyn DownstreamSink + Send>) -> Self {
+        let shared = Arc::new((Mutex::new(AsyncSlot::default()), Condvar::new()));
+        let worker_shared = Arc::clone(&shared);
+        let worker = std::thread::Builder::new()
+            .name("moderamen-ds".into())
+            .spawn(move || Self::worker_loop(worker_shared, inner))
+            .map_err(|e| {
+                eprintln!("moderamend: warning: failed to spawn async downstream worker: {e}");
+                e
+            })
+            .ok();
+        Self { shared, worker }
+    }
+
+    fn worker_loop(
+        shared: Arc<(Mutex<AsyncSlot>, Condvar)>,
+        mut inner: Box<dyn DownstreamSink + Send>,
+    ) {
+        let mut applied: Option<FocusLease> = None;
+        loop {
+            let action = {
+                let mut slot = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(act) = slot.desired.take() {
+                        break act;
+                    }
+                    if slot.shutdown {
+                        return;
+                    }
+                    slot = shared.1.wait(slot).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+
+            match action {
+                DesiredAction::Active { lease, force_apply } => {
+                    if let Some(prev) = applied.take() {
+                        if !force_apply && prev.lease_id == lease.lease_id {
+                            inner.refresh(&lease);
+                        } else {
+                            inner.revoke(&prev);
+                            inner.apply(&lease);
+                        }
+                    } else {
+                        inner.apply(&lease);
+                    }
+                    applied = Some(lease);
+                }
+                DesiredAction::Inactive => {
+                    if let Some(prev) = applied.take() {
+                        inner.revoke(&prev);
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_desired(&self, action: DesiredAction) {
+        let mut slot = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        slot.desired = Some(action);
+        self.shared.1.notify_one();
+    }
+}
+
+impl DownstreamSink for AsyncDownstream {
+    fn apply(&mut self, lease: &FocusLease) {
+        self.set_desired(DesiredAction::Active {
+            lease: lease.clone(),
+            force_apply: true,
+        });
+    }
+
+    fn refresh(&mut self, lease: &FocusLease) {
+        let mut slot = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let preserve_force = matches!(
+            &slot.desired,
+            Some(DesiredAction::Active { lease: cur, force_apply: true })
+                if cur.lease_id == lease.lease_id
+        );
+        slot.desired = Some(DesiredAction::Active {
+            lease: lease.clone(),
+            force_apply: preserve_force,
+        });
+        self.shared.1.notify_one();
+    }
+
+    fn revoke(&mut self, _lease: &FocusLease) {
+        self.set_desired(DesiredAction::Inactive);
+    }
+}
+
+impl Drop for AsyncDownstream {
+    fn drop(&mut self) {
+        {
+            let mut slot = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            slot.shutdown = true;
+            self.shared.1.notify_one();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 // ── Authoritative IdentityProvider (`portcullisd` + `choragusd`) ──────────────
 
 /// Live `IdentityProvider` querying `portcullisd`'s read-only `InstanceSnapshot`
@@ -1624,5 +1756,254 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(accepts.load(Ordering::Relaxed), 2, "initial connect + at most 1 retry");
         h.join().unwrap();
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum OpEvent {
+        Apply(u64),
+        Refresh(u64),
+        Revoke(u64),
+    }
+
+    struct SlowGateSink {
+        log: Arc<Mutex<Vec<OpEvent>>>,
+        delay: Duration,
+        entered_tx: Option<mpsc::Sender<u64>>,
+        gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+        done_tx: Option<mpsc::Sender<OpEvent>>,
+    }
+
+    impl SlowGateSink {
+        fn wait_gate(&self) {
+            if let Some(g) = &self.gate {
+                let mut open = g.0.lock().unwrap();
+                while !*open {
+                    open = g.1.wait(open).unwrap();
+                }
+            }
+        }
+    }
+
+    impl DownstreamSink for SlowGateSink {
+        fn apply(&mut self, lease: &FocusLease) {
+            if let Some(tx) = &self.entered_tx {
+                let _ = tx.send(lease.lease_id);
+            }
+            self.wait_gate();
+            if !self.delay.is_zero() {
+                thread::sleep(self.delay);
+            }
+            let ev = OpEvent::Apply(lease.lease_id);
+            self.log.lock().unwrap().push(ev.clone());
+            if let Some(tx) = &self.done_tx {
+                let _ = tx.send(ev);
+            }
+        }
+
+        fn refresh(&mut self, lease: &FocusLease) {
+            if let Some(tx) = &self.entered_tx {
+                let _ = tx.send(lease.lease_id);
+            }
+            self.wait_gate();
+            if !self.delay.is_zero() {
+                thread::sleep(self.delay);
+            }
+            let ev = OpEvent::Refresh(lease.lease_id);
+            self.log.lock().unwrap().push(ev.clone());
+            if let Some(tx) = &self.done_tx {
+                let _ = tx.send(ev);
+            }
+        }
+
+        fn revoke(&mut self, lease: &FocusLease) {
+            if !self.delay.is_zero() {
+                thread::sleep(self.delay);
+            }
+            let ev = OpEvent::Revoke(lease.lease_id);
+            self.log.lock().unwrap().push(ev.clone());
+            if let Some(tx) = &self.done_tx {
+                let _ = tx.send(ev);
+            }
+        }
+    }
+
+    fn lease_with_id(id: u64) -> FocusLease {
+        let mut l = sample_lease();
+        l.lease_id = id;
+        l
+    }
+
+    #[test]
+    fn async_downstream_returns_immediately_while_slow_sink_runs() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (done_tx, done_rx) = mpsc::channel();
+        let sink = SlowGateSink {
+            log: Arc::clone(&log),
+            delay: Duration::from_millis(120),
+            entered_tx: None,
+            gate: None,
+            done_tx: Some(done_tx),
+        };
+        let mut ds = AsyncDownstream::new(Box::new(sink));
+        let l1 = lease_with_id(1);
+
+        let t0 = std::time::Instant::now();
+        ds.apply(&l1);
+        assert!(t0.elapsed() < Duration::from_millis(25), "apply must not block poll loop");
+
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), OpEvent::Apply(1));
+
+        let t1 = std::time::Instant::now();
+        ds.revoke(&l1);
+        assert!(t1.elapsed() < Duration::from_millis(25), "revoke must not block poll loop");
+
+        drop(ds);
+        assert_eq!(*log.lock().unwrap(), vec![OpEvent::Apply(1), OpEvent::Revoke(1)]);
+    }
+
+    #[test]
+    fn async_downstream_coalesces_rapid_acquire_revoke_without_stale_apply() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let sink = SlowGateSink {
+            log: Arc::clone(&log),
+            delay: Duration::ZERO,
+            entered_tx: Some(entered_tx),
+            gate: Some(Arc::clone(&gate)),
+            done_tx: None,
+        };
+        let mut ds = AsyncDownstream::new(Box::new(sink));
+        let (l1, l2, l3) = (lease_with_id(1), lease_with_id(2), lease_with_id(3));
+
+        ds.apply(&l1);
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+
+        // Worker is blocked inside apply(1); enqueue apply(2) -> apply(3) -> revoke(3).
+        ds.apply(&l2);
+        ds.apply(&l3);
+        ds.revoke(&l3);
+
+        {
+            let mut open = gate.0.lock().unwrap();
+            *open = true;
+            gate.1.notify_all();
+        }
+        drop(ds);
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![OpEvent::Apply(1), OpEvent::Revoke(1)],
+            "unstarted coalesced apply(2)/apply(3) must not run after revoke(3)"
+        );
+    }
+
+    #[test]
+    fn async_downstream_supersede_revokes_old_before_applying_new() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (done_tx, done_rx) = mpsc::channel();
+        let sink = SlowGateSink {
+            log: Arc::clone(&log),
+            delay: Duration::ZERO,
+            entered_tx: None,
+            gate: None,
+            done_tx: Some(done_tx),
+        };
+        let mut ds = AsyncDownstream::new(Box::new(sink));
+        let (l1, l2) = (lease_with_id(1), lease_with_id(2));
+
+        ds.apply(&l1);
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), OpEvent::Apply(1));
+
+        ds.apply(&l2);
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), OpEvent::Revoke(1));
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), OpEvent::Apply(2));
+
+        ds.revoke(&l2);
+        drop(ds);
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                OpEvent::Apply(1),
+                OpEvent::Revoke(1),
+                OpEvent::Apply(2),
+                OpEvent::Revoke(2),
+            ]
+        );
+    }
+
+    #[test]
+    fn async_downstream_same_lease_id_supersede_revokes_prev_and_refresh_preserves_force() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (done_tx, done_rx) = mpsc::channel();
+        let sink = SlowGateSink {
+            log: Arc::clone(&log),
+            delay: Duration::ZERO,
+            entered_tx: Some(entered_tx),
+            gate: Some(Arc::clone(&gate)),
+            done_tx: Some(done_tx),
+        };
+        let mut ds = AsyncDownstream::new(Box::new(sink));
+
+        let mut l1 = lease_with_id(1);
+        l1.game_jail = ("app-gm-u0".into(), 101);
+        let mut l2 = lease_with_id(1);
+        l2.game_jail = ("app-gm-u2".into(), 102);
+
+        // 1. Apply L1 (`lease_id == 1`) and let worker complete it cleanly.
+        ds.apply(&l1);
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        {
+            let mut open = gate.0.lock().unwrap();
+            *open = true;
+            gate.1.notify_all();
+        }
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), OpEvent::Apply(1));
+
+        // 2. While worker is blocked inside refresh(L1) with applied == Some(L1) (lease_id == 1),
+        // enqueue apply(L2) (colliding lease_id == 1) followed by refresh(L2):
+        // refresh(L2) must preserve force_apply=true, and same-lease_id supersede must
+        // emit Revoke(1) before Apply(1) rather than Refresh(1) or [Apply(1), Apply(1)].
+        {
+            let mut open = gate.0.lock().unwrap();
+            *open = false;
+        }
+        ds.refresh(&l1);
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+
+        ds.revoke(&l1);
+        ds.apply(&l2);
+        ds.refresh(&l2);
+
+        {
+            let mut open = gate.0.lock().unwrap();
+            *open = true;
+            gate.1.notify_all();
+        }
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), OpEvent::Refresh(1));
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), OpEvent::Revoke(1));
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), OpEvent::Apply(1));
+
+        // 3. Direct same-lease_id supersede (L2 -> L1, both lease_id = 1): must emit Revoke(1) before Apply(1).
+        ds.revoke(&l2);
+        ds.apply(&l1);
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), OpEvent::Revoke(1));
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), OpEvent::Apply(1));
+
+        drop(ds);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                OpEvent::Apply(1),
+                OpEvent::Refresh(1),
+                OpEvent::Revoke(1),
+                OpEvent::Apply(1),
+                OpEvent::Revoke(1),
+                OpEvent::Apply(1),
+            ]
+        );
     }
 }

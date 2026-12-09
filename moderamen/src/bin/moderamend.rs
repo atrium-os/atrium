@@ -6,8 +6,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use moderamen::downstream::{
-    ChoragusdClient, FrescodClient, MemfedClient, MultiDownstream, PortcullisLeaseClient,
-    PraecodClient, SocketIdentityProvider, DEFAULT_CHORAGUS_GAMEMODE_SOCK,
+    AsyncDownstream, ChoragusdClient, FrescodClient, MemfedClient, MultiDownstream,
+    PortcullisLeaseClient, PraecodClient, SocketIdentityProvider, DEFAULT_CHORAGUS_GAMEMODE_SOCK,
     DEFAULT_FRESCOD_GAMEMODE_SOCK, DEFAULT_MEMFED_SOCK,
 };
 use moderamen::laminar_ctl::{DevLaminarCtl, LaminarCtlClient, LAMINAR_CTL_DEV_PATH};
@@ -64,6 +64,7 @@ fn main() -> ExitCode {
     ))));
 
     let stop = Arc::new(AtomicBool::new(false));
+    let mut async_downstream = AsyncDownstream::new(Box::new(downstream));
     eprintln!(
         "moderamend: wm_sock={} status_sock={} registry={} seat={}",
         cfg.wm_socket.display(),
@@ -72,7 +73,7 @@ fn main() -> ExitCode {
         cfg.seat_path.display()
     );
 
-    match run_server(cfg, &identity, &mut downstream, stop) {
+    match run_server(cfg, &identity, &mut async_downstream, stop) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("moderamend: fatal: {e}");

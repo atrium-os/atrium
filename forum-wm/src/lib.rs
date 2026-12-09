@@ -1543,12 +1543,11 @@ pub mod daemon {
             self.active = ws;
             self.focus_intent = None; // resolve focus within the newly-active space
             self.restore_active_zoom();
-            let now = std::time::Instant::now();
-            self.game_mode.on_space_switch_at(now);
-            let pill = self.game_mode.hud_pill(now);
-            let _ = self.sync_hud_outputs(conn, pill, true);
             let surfaces = conn.enumerate()?;
             self.declare(conn, &surfaces)?;
+            let now = std::time::Instant::now();
+            self.game_mode.on_space_switch_at(now);
+            let _ = self.apply_hud_output_after_game_mode(conn, self.is_seat_unlocked(), now);
             Ok(Some(ws))
         }
 
@@ -1576,12 +1575,8 @@ pub mod daemon {
             if focus == 0 {
                 return Ok(None); // nothing to move
             }
-            if self.game_mode.status().active && self.game_mode.status().surface_id == focus {
-                let now = std::time::Instant::now();
-                self.game_mode.on_space_switch_at(now);
-                let pill = self.game_mode.hud_pill(now);
-                let _ = self.sync_hud_outputs(conn, pill, self.is_seat_unlocked());
-            }
+            let was_leased =
+                self.game_mode.status().active && self.game_mode.status().surface_id == focus;
             self.assignment.insert(focus, ws);
             // Remember the placement by app-id so it persists: future launches of
             // this app (and the next reboot) land it here. The binary writes
@@ -1596,6 +1591,11 @@ pub mod daemon {
             self.clear_zoom_for_surface(focus); // a moved window can't stay zoomed here
             self.focus_intent = None; // it left this space; re-resolve focus among the rest
             self.declare(conn, &surfaces)?;
+            if was_leased {
+                let now = std::time::Instant::now();
+                self.game_mode.on_space_switch_at(now);
+                let _ = self.apply_hud_output_after_game_mode(conn, self.is_seat_unlocked(), now);
+            }
             Ok(Some(focus))
         }
 
@@ -2558,20 +2558,23 @@ pub mod daemon {
             if !click_focusable(s.role) {
                 return Ok(None);
             }
+            let mut switched_space = false;
             if let Some(&ws) = self.assignment.get(&id) {
                 if ws != self.active && ws < self.spaces {
+                    switched_space = true;
                     self.save_active_zoom();
                     self.active = ws;
                     self.restore_active_zoom();
-                    let now = std::time::Instant::now();
-                    self.game_mode.on_space_switch_at(now);
-                    let pill = self.game_mode.hud_pill(now);
-                    let _ = self.sync_hud_outputs(conn, pill, true);
                 }
             }
             self.focus_intent = Some(id);
             self.focus_cause.set(fresco_protocol::focus_cause::PROGRAM);
             let layout = self.declare(conn, &surfaces)?;
+            if switched_space {
+                let now = std::time::Instant::now();
+                self.game_mode.on_space_switch_at(now);
+                let _ = self.apply_hud_output_after_game_mode(conn, self.is_seat_unlocked(), now);
+            }
             Ok(Some(layout.focus))
         }
 
@@ -3492,6 +3495,7 @@ mod tests {
         hud_pills: Vec<crate::game_mode::HudPillState>,
         perf_huds: Vec<crate::game_mode::PerfHudState>,
         spawn_hud_on_sync: Option<WmSurfaceInfo>,
+        declare_log: Option<std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>>,
     }
     impl FrescoConn for MockConn {
         fn sync_hud_pill(&mut self, pill: &crate::game_mode::HudPillState) -> io::Result<()> {
@@ -3553,6 +3557,9 @@ mod tests {
             Ok(self.surfaces.clone())
         }
         fn declare_layout(&mut self, layout: &WmDeclareLayoutPayload) -> io::Result<()> {
+            if let Some(log) = &self.declare_log {
+                log.lock().unwrap().push("declare_layout");
+            }
             self.declared = Some(layout.clone());
             Ok(())
         }
@@ -5418,6 +5425,98 @@ mod pip_tests {
             slot(conn.declared.as_ref().unwrap(), 1),
             Some(WmRect { x: 0, y: 0, w: 3880, h: 1080 })
         );
+    }
+
+    #[test]
+    fn space_switch_declares_layout_before_revoking_game_mode() {
+        use std::collections::{HashMap, HashSet};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        #[derive(Clone)]
+        struct OrderedSink(Arc<Mutex<Vec<&'static str>>>);
+        impl crate::game_mode::ModeramenSink for OrderedSink {
+            fn send(&mut self, frame: &crate::game_mode::WmFrame) -> io::Result<Option<crate::game_mode::WmReply>> {
+                let tag = match frame {
+                    crate::game_mode::WmFrame::Acquire(_) => "acquire",
+                    crate::game_mode::WmFrame::Heartbeat { .. } => "heartbeat",
+                    crate::game_mode::WmFrame::FocusLost { .. } => "focus_lost",
+                    crate::game_mode::WmFrame::FocusRegained { .. } => "focus_regained",
+                    crate::game_mode::WmFrame::Revoke { .. } => "revoke",
+                };
+                self.0.lock().unwrap().push(tag);
+                Ok(Some(match frame {
+                    crate::game_mode::WmFrame::Acquire(r) => crate::game_mode::WmReply::Granted {
+                        lease_id: r.lease_id,
+                        owner: "alice".into(),
+                        jail_name: "app-game".into(),
+                        jail_gen: 1,
+                    },
+                    crate::game_mode::WmFrame::Heartbeat { lease_id } => crate::game_mode::WmReply::HeartbeatOk { lease_id: *lease_id },
+                    crate::game_mode::WmFrame::FocusLost { lease_id } => crate::game_mode::WmReply::FocusDebounce { lease_id: *lease_id },
+                    crate::game_mode::WmFrame::FocusRegained { lease_id } => crate::game_mode::WmReply::HeartbeatOk { lease_id: *lease_id },
+                    crate::game_mode::WmFrame::Revoke { lease_id } => crate::game_mode::WmReply::Revoked { lease_id: *lease_id },
+                }))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("forum-wm-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seat_file = dir.join("active-session");
+        let seat_s = seat_file.to_string_lossy().to_string();
+        portcullis_peer::seat::set_active_at(&seat_s, "alice").unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut conn = MockConn {
+            surfaces: vec![
+                WmSurfaceInfo { owner_app: "org.atrium.game".into(), owner_uid: 50001, ..surf(1, WmRole::Document) },
+                surf(2, WmRole::Document),
+                surf(9, WmRole::Chrome),
+            ],
+            outputs: vec![mon(0, 10, 0, 1920, 1080)],
+            declare_log: Some(Arc::clone(&events)),
+            ..Default::default()
+        };
+        let mut wm = Wm::new_with_moderamen(screen(), Box::new(OrderedSink(Arc::clone(&events))));
+        wm.seat_path = Some(seat_s);
+        let outs = conn.outputs.clone();
+        wm.set_outputs(&mut conn, outs).unwrap();
+        wm.assignment.insert(1, 0);
+        wm.assignment.insert(2, 1);
+        wm.apply_game_mode_config(
+            true,
+            false,
+            HashMap::from([("org.atrium.game".into(), crate::game_mode::AppGameModePolicy::Always)]),
+            HashSet::new(),
+        );
+
+        wm.focus_intent = Some(1);
+        assert!(wm.toggle_zoom(&mut conn).unwrap());
+        let t0 = Instant::now();
+        assert!(wm.sync_game_mode(&mut conn, t0).unwrap().active);
+
+        // 1. switch_space must declare the new layout before sending WmFrame::Revoke.
+        events.lock().unwrap().clear();
+        wm.switch_space(&mut conn, 1).unwrap();
+        assert!(!wm.game_mode.status().active);
+        let log = events.lock().unwrap().clone();
+        let dec_pos = log.iter().position(|&e| e == "declare_layout").expect("declare_layout logged");
+        let rev_pos = log.iter().position(|&e| e == "revoke").expect("revoke logged");
+        assert!(dec_pos < rev_pos, "expected declare_layout before revoke, got {log:?}");
+
+        // 2. activate() across spaces also declares layout before revoking Game Mode.
+        wm.switch_space(&mut conn, 0).unwrap();
+        assert!(wm.sync_game_mode(&mut conn, t0 + Duration::from_secs(1)).unwrap().active);
+        events.lock().unwrap().clear();
+        assert_eq!(wm.activate(&mut conn, 2).unwrap(), Some(2));
+        assert!(!wm.game_mode.status().active);
+        let log2 = events.lock().unwrap().clone();
+        let dec2 = log2.iter().position(|&e| e == "declare_layout").expect("declare_layout logged");
+        let rev2 = log2.iter().position(|&e| e == "revoke").expect("revoke logged");
+        assert!(dec2 < rev2, "expected declare_layout before revoke on activate, got {log2:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
