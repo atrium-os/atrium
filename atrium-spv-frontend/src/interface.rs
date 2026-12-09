@@ -144,6 +144,9 @@ pub struct InterfaceContext {
     /// records its ValueId on `Function::frag_depth_output` so
     /// the backend routes the store to the `out_depth` pointer.
     pub frag_depth_var: Option<Word>,
+    /// SPIR-V variable id of the `Output`-storage variable decorated
+    /// `BuiltIn SampleMask`, if the fragment shader writes `gl_SampleMask`.
+    pub sample_mask_var: Option<Word>,
     /// Translate `OpGroupNonUniform*` and the subgroup builtins
     /// with real multi-lane semantics (`Op::Subgroup`), for GPU
     /// backends.  False (the default) lowers them to
@@ -534,6 +537,9 @@ impl InterfaceContext {
                         if matches!(b, SpvBuiltIn::FragDepth) {
                             d.frag_depth = true;
                         }
+                        if matches!(b, SpvBuiltIn::SampleMask) {
+                            d.sample_mask = true;
+                        }
                     }
                 }
                 _ => {}
@@ -601,6 +607,10 @@ impl InterfaceContext {
                 // the backend routes its store to `out_depth`.
                 if d.frag_depth {
                     ctx.frag_depth_var = Some(*var_id);
+                    continue;
+                }
+                if d.sample_mask && matches!(storage, SpvStorageClass::Output) {
+                    ctx.sample_mask_var = Some(*var_id);
                     continue;
                 }
                 if let Some(kind) = d.builtin {
@@ -853,6 +863,8 @@ struct VarDecorations {
     /// *output* the shader stores to (routed to `out_depth`),
     /// not a `LoadBuiltin` input.
     frag_depth: bool,
+    /// True when the variable is decorated `BuiltIn SampleMask`.
+    sample_mask: bool,
     /// `Decoration::Flat`.
     flat: bool,
     /// `Decoration::NoPerspective`.

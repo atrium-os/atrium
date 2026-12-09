@@ -4309,3 +4309,119 @@ fn spv_transpose_object_to_world_3x4_and_ray_flags_cull_compile_clean() {
     let text_skip = listing(&bin_skip.code);
     assert!(!text_skip.contains('<'), "decode error:\n{text_skip}");
 }
+
+#[test]
+fn miss_shader_ray_tmax_uses_trace_tmax() {
+    use atrium_rdna4_compiler::rt::{
+        link_rt_uber_gir_with_local_size, RtHitGroup, RtPipelineDesc, RtSbtConfig,
+    };
+
+    fn empty_fn(name: &str, stage: Stage, buffers: Vec<(u32, u32)>) -> Function {
+        Function {
+            name: name.into(),
+            stage,
+            inputs: vec![],
+            outputs: vec![],
+            local_size: [8, 8, 1],
+            types: vec![],
+            privates: vec![4],
+            workgroup_bytes: 0,
+            buffers,
+            push_bytes: 0,
+            descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
+            body: vec![],
+        }
+    }
+
+    let mut rg = empty_fn("rgen_tmax", Stage::RayGeneration, vec![(0, 1)]);
+    let z = rg.new_value(Ty::I32);
+    let cull = rg.new_value(Ty::I32);
+    let ff = rg.new_value(Ty::I32);
+    let f0 = rg.new_value(Ty::F32);
+    let f1 = rg.new_value(Ty::F32);
+    let fmax = rg.new_value(Ty::F32);
+    let orig = rg.new_value(Ty::V(Scalar::F32, 3));
+    let dir = rg.new_value(Ty::V(Scalar::F32, 3));
+    let p_val = rg.new_value(Ty::F32);
+    rg.body = vec![
+        Node::Inst(Inst { result: Some(z), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(cull), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(ff), op: Op::Const(0xff) }),
+        Node::Inst(Inst { result: Some(f0), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(f1), op: Op::Const(1.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(fmax), op: Op::Const(7.25f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(orig), op: Op::Construct(vec![f0, f0, f0]) }),
+        Node::Inst(Inst { result: Some(dir), op: Op::Construct(vec![f0, f0, f1]) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::RayPayload(0), z, f0) }),
+        Node::Inst(Inst {
+            result: None,
+            op: Op::TraceRay {
+                accel: (0, 0),
+                ray_flags: cull,
+                cull_mask: ff,
+                sbt_offset: z,
+                sbt_stride: z,
+                miss_index: z,
+                origin: orig,
+                t_min: f0,
+                direction: dir,
+                t_max: fmax,
+                payload: 0,
+            },
+        }),
+        Node::Inst(Inst { result: Some(p_val), op: Op::Load(Space::RayPayload(0), z) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 1 }, z, p_val) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+
+    let mut miss = empty_fn("miss_tmax", Stage::Miss, vec![]);
+    let mz = miss.new_value(Ty::I32);
+    let m_one = miss.new_value(Ty::F32);
+    let tmax_val = miss.new_value(Ty::F32);
+    let sum = miss.new_value(Ty::F32);
+    miss.body = vec![
+        Node::Inst(Inst { result: Some(mz), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(m_one), op: Op::Const(1.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(tmax_val), op: Op::Builtin(Builtin::RayTmax) }),
+        Node::Inst(Inst { result: Some(sum), op: Op::Bin(BinOp::FAdd, tmax_val, m_one) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::RayPayload(0), mz, sum) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+
+    let mut ch = empty_fn("ch_noop", Stage::ClosestHit, vec![]);
+    ch.body = vec![Node::Inst(Inst { result: None, op: Op::Return })];
+
+    let mut linked = link_rt_uber_gir_with_local_size(
+        &RtPipelineDesc {
+            raygen: &rg,
+            miss: &[&miss],
+            hit_groups: &[RtHitGroup {
+                closest_hit: Some(&ch),
+                any_hit: None,
+                intersection: None,
+            }],
+            callables: &[],
+            sbt: RtSbtConfig::default(),
+        },
+        None,
+        Some([8, 8, 1]),
+    )
+    .expect("link miss RayTmax pipeline");
+    atrium_gir::passes::optimize(&mut linked);
+    fn contains_const(nodes: &[Node], target: u32) -> bool {
+        nodes.iter().any(|n| match n {
+            Node::Inst(i) => matches!(i.op, Op::Const(b) if b == target),
+            Node::If { then, els, .. } => contains_const(then, target) || contains_const(els, target),
+            Node::Loop { body, .. } => contains_const(body, target),
+        })
+    }
+    // 7.25 + 1.0 == 8.25 only folds if miss Builtin::RayTmax bound trace t_max, not RayQueryGet(T).
+    assert!(
+        contains_const(&linked.body, 8.25f32.to_bits()),
+        "miss shader Builtin::RayTmax did not bind trace t_max"
+    );
+    let bin = compile_with(&linked, &Options::default()).expect("compile miss RayTmax pipeline");
+    let text = listing(&bin.code);
+    assert!(!text.contains('<'), "decode error:\n{text}");
+}

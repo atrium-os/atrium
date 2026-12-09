@@ -63,6 +63,7 @@ fn draw_index_builds_verifies_is_uniform_and_interprets() {
             output_varying_byte_offset,
             input_varying_byte_offset: HashMap::new(),
             frag_depth_output: None,
+            sample_mask_output: None,
             varying_output_bytes: 4,
             descriptor_arrays: vec![],
         }],
@@ -194,6 +195,7 @@ fn indexed_ssbo_and_images_build_verify_uniformity_and_interp() {
             output_varying_byte_offset: HashMap::new(),
             input_varying_byte_offset: HashMap::new(),
             frag_depth_output: None,
+            sample_mask_output: None,
             varying_output_bytes: 0,
             descriptor_arrays: vec![
                 s::DescriptorArrayBinding { set: 0, binding: 0, kind: s::DescriptorArrayKind::Buffer, array_len: None },

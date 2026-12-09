@@ -459,6 +459,8 @@ pub fn draw(d: &Draw) -> Result<Vec<u32>, &'static str> {
 /// Color render-target formats supported by GFX12 CB attachments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorFormat {
+    /// Unused attachment slot (`VK_ATTACHMENT_UNUSED`): disables CB target and export mask bits.
+    Unused,
     /// 8-bit single-channel R UNORM (`COLOR_8`, `NUMBER_UNORM`, `SWAP_STD`).
     R8Unorm,
     /// 8-bit single-channel R SNORM (`COLOR_8`, `NUMBER_SNORM`, `SWAP_STD`).
@@ -575,6 +577,7 @@ impl ColorFormat {
     /// Bytes per pixel.
     pub const fn bytes_per_pixel(self) -> u32 {
         match self {
+            Self::Unused => 0,
             Self::R8Unorm | Self::R8Snorm | Self::R8Uint | Self::R8Sint => 1,
             Self::Rg8Unorm
             | Self::Rg8Snorm
@@ -645,6 +648,7 @@ impl ColorFormat {
         // SurfaceNumber: UNORM = 0, SNORM = 1, UINT = 4, SINT = 5, SRGB = 6, FLOAT = 7
         // SurfaceSwap: SWAP_STD = 0, SWAP_ALT = 1
         let (fmt, num_type, swap, blend_clamp) = match self {
+            Self::Unused => return 0,
             Self::R8Unorm => (1u32, 0u32, 0u32, 1u32),
             Self::R8Snorm => (1, 1, 0, 1),
             Self::R8Uint => (1, 4, 0, 0),
@@ -696,10 +700,12 @@ impl ColorFormat {
             | (1 << 17) // SIMPLE_FLOAT = 1
     }
 
-    /// `SPI_SHADER_COL_FORMAT` nibble (`SPI_SHADER_32_ABGR = 9` for uncompressed 32-bit PS exports).
+    /// `SPI_SHADER_COL_FORMAT` nibble (`SPI_SHADER_32_ABGR = 9` for active color targets, `0` if `Unused`).
     pub const fn spi_shader_col_format(self) -> u32 {
-        let _ = self;
-        9
+        match self {
+            Self::Unused => 0,
+            _ => 9,
+        }
     }
 
     /// True if this format supports (and on GFX12 requires for full separate
@@ -767,7 +773,7 @@ impl ColorFormat {
     /// - `4` bpp, `4x` (`16` B/px): `64 x 64` pixels per 64 KiB block
     /// - `8` bpp, `4x` (`32` B/px): `64 x 32` pixels per 64 KiB block
     pub const fn sw_64kb_2d_msaa_bytes(self, width: u32, height: u32, samples: u8) -> Option<u64> {
-        if width == 0 || height == 0 || (samples != 1 && samples != 4) {
+        if matches!(self, Self::Unused) || width == 0 || height == 0 || (samples != 1 && samples != 4) {
             return None;
         }
         let log2_bpp = self.bytes_per_pixel().trailing_zeros();
@@ -1394,6 +1400,8 @@ pub struct GraphicsPipelineState {
     pub ps_input_ena: u32,
     /// True if PS exports depth (`gl_FragDepth` -> `SPI_SHADER_Z_FORMAT` / `Z_EXPORT_ENABLE`).
     pub ps_writes_depth: bool,
+    /// True if PS exports sample coverage mask (`gl_SampleMask` -> MRTZ channel 2 / `MASK_EXPORT_ENABLE`).
+    pub ps_writes_sample_mask: bool,
     /// True if PS declares `OpExecutionMode EarlyFragmentTests` (`DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER`).
     pub ps_early_fragment_tests: bool,
     /// True if PS uses `discard` / `OpKill` / `OpDemoteToHelperInvocation`.
@@ -1469,6 +1477,7 @@ impl Default for GraphicsPipelineState {
             varyings: Vec::new(),
             ps_input_ena: 1 << 1, // PERSP_CENTER
             ps_writes_depth: false,
+            ps_writes_sample_mask: false,
             ps_early_fragment_tests: false,
             ps_uses_kill: false,
             ps_primitive_id: false,
@@ -1727,6 +1736,9 @@ impl RenderPassBuilder {
             return Err("invalid NGG ring GPU address or range");
         }
         for att in &desc.color_attachments {
+            if att.format == ColorFormat::Unused {
+                continue;
+            }
             if !(1..=MAX_EXTENT).contains(&att.width) || !(1..=MAX_EXTENT).contains(&att.height) {
                 return Err("color attachment extent must be within 1..=4096");
             }
@@ -1859,9 +1871,10 @@ impl RenderPassBuilder {
             // BINNING_MODE: 0 = BINNING_ALLOWED, 3 = DISABLE_BINNING_USE_LEGACY_SC.
             binning_mode | (2 << 4) | (2 << 7) | (1 << 18) | (63 << 19) | (1 << 27) | (1 << 28),
         );
+        let any_active_color = desc.color_attachments.iter().any(|a| a.format != ColorFormat::Unused);
         self.g.reg(
             SX_PS_DOWNCONVERT,
-            if desc.color_attachments.is_empty() { 1 } else { 0 },
+            if any_active_color { 0 } else { 1 },
         );
         self.g.reg(SX_BLEND_OPT_EPSILON, 0);
         self.g.reg(SX_BLEND_OPT_CONTROL, 0);
@@ -1958,8 +1971,9 @@ impl RenderPassBuilder {
             ),
         ];
 
-        if atts.is_empty() {
-            // Enable RB+ for depth-only rendering (CB_DISABLE + dummy COLOR_32 FLOAT MRT0).
+        let active_count = atts.iter().filter(|a| a.format != ColorFormat::Unused).count();
+        if active_count == 0 {
+            // Enable RB+ for depth-only / unused-color rendering (CB_DISABLE + dummy COLOR_32 FLOAT MRT0).
             self.g.reg(CB_COLOR0_INFO, 4 | (7 << 8));
             for i in 1..8 {
                 self.g.reg(CB_COLOR0_INFO + 4 * (i as u32), 0);
@@ -1973,6 +1987,10 @@ impl RenderPassBuilder {
         for (i, att) in atts.iter().enumerate() {
             let (r_base, r_view, r_view2, r_attrib, r_fdcc, r_attrib2, r_attrib3, r_ext, r_info) =
                 CB_BASE_REGS[i];
+            if att.format == ColorFormat::Unused {
+                self.g.reg(r_info, 0);
+                continue;
+            }
             let (num_fragments, mip0_width, color_sw_mode) = if att.sample_count == 4 {
                 (2u32, att.width - 1, DB_SW_MODE_64KB_2D)
             } else if att.tiled_64kb {
@@ -2010,8 +2028,10 @@ impl RenderPassBuilder {
         let mut spi_col_fmt = 0u32;
 
         for (i, att) in atts.iter().enumerate() {
-            mask |= 0xf << (4 * i);
-            spi_col_fmt |= att.format.spi_shader_col_format() << (4 * i);
+            if att.format != ColorFormat::Unused {
+                mask |= 0xf << (4 * i);
+                spi_col_fmt |= att.format.spi_shader_col_format() << (4 * i);
+            }
         }
         self.g.reg(CB_TARGET_MASK, mask);
         self.g.reg(CB_SHADER_MASK, mask);
@@ -2300,10 +2320,15 @@ impl RenderPassBuilder {
         let mut target_mask = 0u32;
         let mut shader_mask = 0u32;
         for i in 0..self.num_color_attachments {
+            let fmt = self.color_formats.get(i).copied().unwrap_or(ColorFormat::Unused);
+            if fmt == ColorFormat::Unused {
+                self.g.reg(CB_BLEND0_CONTROL + 4 * (i as u32), 0);
+                continue;
+            }
             let b = s.blend_attachments.get(i).copied().unwrap_or_default();
             target_mask |= u32::from(b.color_write_mask & 0xf) << (4 * i);
             shader_mask |= 0xf << (4 * i);
-            let is_integer_att = self.color_formats.get(i).is_some_and(|f| f.is_integer());
+            let is_integer_att = fmt.is_integer();
             // GFX12 CB_BLENDn_CONTROL.ENABLE overrides ROP3 when set; keep 0 when logic_op_enable
             // is true or when the bound attachment is an integer format.
             let reg_val = if !s.logic_op_enable && !is_integer_att && b.blend_enable {
@@ -2330,7 +2355,8 @@ impl RenderPassBuilder {
         if (s.ps_fp16_export_mask & !valid_mask) != 0 {
             return Err("ps_fp16_export_mask references unbound color attachment");
         }
-        if self.num_color_attachments > 0 {
+        let any_active_color = self.color_formats.iter().any(|&f| f != ColorFormat::Unused);
+        if any_active_color {
             let mut spi_col_fmt = 0u32;
             let mut sx_downconvert = 0u32;
             let mut sx_epsilon = 0u32;
@@ -2350,7 +2376,7 @@ impl RenderPassBuilder {
             self.g.reg(SX_PS_DOWNCONVERT, sx_downconvert);
             self.g.reg(SX_BLEND_OPT_EPSILON, sx_epsilon);
         }
-        let cb_mode = if self.num_color_attachments > 0 { 1u32 } else { 0u32 }; // CB_NORMAL vs CB_DISABLE
+        let cb_mode = if any_active_color { 1u32 } else { 0u32 }; // CB_NORMAL vs CB_DISABLE
         let rop3 = if s.logic_op_enable {
             s.logic_op.rop3()
         } else {
@@ -2501,17 +2527,24 @@ impl RenderPassBuilder {
         self.g
             .reg(SPI_PS_IN_CONTROL, if s.ps_wave32 { 1 << 15 } else { 0 }); // PS_W32_EN
         self.g.reg(PA_SC_HISZ_CONTROL, 2);
-        self.g
-            .reg(SPI_SHADER_Z_FORMAT, u32::from(s.ps_writes_depth));
+        let z_format = if s.ps_writes_sample_mask {
+            9u32 // SPI_SHADER_32_ABGR for MRTZ channel 2 (Mask)
+        } else if s.ps_writes_depth {
+            1u32 // SPI_SHADER_32_R
+        } else {
+            0u32
+        };
+        self.g.reg(SPI_SHADER_Z_FORMAT, z_format);
         // Set EXEC_ON_NOOP (bit 10) when the pass has no color or depth/stencil
         // attachments so DB executes fragment shaders with memory side effects
         // instead of culling attachment-less draws as no-ops.
-        let exec_on_noop = self.num_color_attachments == 0 && self.depth_format.is_none();
+        let exec_on_noop = !any_active_color && self.depth_format.is_none();
         self.g.reg(
             DB_SHADER_CONTROL,
             (u32::from(s.ps_writes_depth))
                 | (1 << 4) // EARLY_Z_THEN_LATE_Z
                 | (u32::from(s.ps_uses_kill) << 6)
+                | (u32::from(s.ps_writes_sample_mask) << 8) // MASK_EXPORT_ENABLE
                 | (u32::from(exec_on_noop) << 10)
                 | (u32::from(s.ps_early_fragment_tests) << 12), // DEPTH_BEFORE_SHADER
         );
@@ -6200,5 +6233,86 @@ mod tests {
             .last()
             .expect("DB_SHADER_CONTROL written");
         assert_ne!(db_on & (1 << 12), 0);
+    }
+
+    #[test]
+    fn wave33_unused_mrt_slots_and_sample_mask_regs() {
+        let mut rp = RenderPassBuilder::new();
+        let mut desc = RenderPassDesc {
+            width: 64,
+            height: 64,
+            sample_count: 1,
+            color_attachments: vec![
+                ColorAttachment {
+                    va: 0,
+                    format: ColorFormat::Unused,
+                    ..ColorAttachment::default()
+                },
+                ColorAttachment {
+                    va: 0x2000_0000,
+                    width: 64,
+                    height: 64,
+                    pitch_bytes: 0,
+                    format: ColorFormat::Rgba8Unorm,
+                    sample_count: 1,
+                    tiled_64kb: false,
+                },
+                ColorAttachment {
+                    va: 0,
+                    format: ColorFormat::Unused,
+                    ..ColorAttachment::default()
+                },
+                ColorAttachment {
+                    va: 0,
+                    format: ColorFormat::Unused,
+                    ..ColorAttachment::default()
+                },
+            ],
+            depth_stencil: None,
+            rings_va: 0x1000_0000,
+        };
+        let mut pipe = base_pipeline();
+        pipe.ps_writes_sample_mask = true;
+        pipe.blend_attachments = vec![
+            BlendAttachmentState::default(),
+            BlendAttachmentState {
+                color_write_mask: 0xf,
+                ..BlendAttachmentState::default()
+            },
+        ];
+        rp.begin_render_pass(&desc)
+            .unwrap()
+            .set_pipeline(&pipe)
+            .unwrap()
+            .draw(3, 1, 0, 0)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        let reg_val = |reg: u32| -> u32 {
+            pkts.iter()
+                .filter_map(|(opc, body)| {
+                    (*opc == op::SET_CONTEXT_REG && body.len() == 2 && body[0] == (reg - CTX_BASE) / 4)
+                        .then(|| body[1])
+                })
+                .last()
+                .unwrap_or_else(|| panic!("missing register 0x{reg:05x}"))
+        };
+        assert_eq!(reg_val(CB_COLOR0_INFO), 0);
+        assert_eq!(reg_val(CB_COLOR1_INFO), ColorFormat::Rgba8Unorm.cb_color_info());
+        assert_eq!(reg_val(CB_TARGET_MASK), 0x00f0);
+        assert_eq!(reg_val(CB_SHADER_MASK), 0x00f0);
+        assert_eq!(reg_val(SPI_SHADER_COL_FORMAT), 0x0090);
+        assert_eq!(reg_val(SPI_SHADER_Z_FORMAT), 9);
+        assert_ne!(reg_val(DB_SHADER_CONTROL) & (1 << 8), 0);
+
+        // Reject FP16 export bit targeting an Unused slot.
+        desc.color_attachments[0].format = ColorFormat::Unused;
+        let mut bad_pipe = base_pipeline();
+        bad_pipe.ps_fp16_export_mask = 1;
+        let mut bad_rp = RenderPassBuilder::new();
+        bad_rp.begin_render_pass(&desc).unwrap();
+        assert!(bad_rp.set_pipeline(&bad_pipe).is_err());
     }
 }

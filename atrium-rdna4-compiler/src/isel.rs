@@ -6371,17 +6371,28 @@ impl<'a> Isel<'a> {
                 }
             }
         }
-        // Exports: depth first, then colours / position; the last is `done`.
-        let mut order: Vec<usize> = (0..f.outputs.len()).collect();
-        order.sort_by_key(|i| !matches!(f.outputs[*i].kind, OutputKind::FragDepth));
+        // Exports: MRTZ (depth/sample_mask) first, then colours / position; the last is `done`.
         let mut ex: Vec<(u8, [Option<O>; 4])> = vec![];
-        for i in order {
-            let o = f.outputs[i];
+        if f.stage == Stage::Fragment {
+            let depth_idx = f.outputs.iter().position(|o| matches!(o.kind, OutputKind::FragDepth));
+            let mask_idx = f.outputs.iter().position(|o| matches!(o.kind, OutputKind::SampleMask));
+            if depth_idx.is_some() || mask_idx.is_some() {
+                let mut src = [None; 4];
+                if let Some(di) = depth_idx {
+                    src[0] = Some(O::R(self.exp_regs[di], 0));
+                }
+                if let Some(mi) = mask_idx {
+                    src[2] = Some(O::R(self.exp_regs[mi], 0));
+                }
+                ex.push((TGT_MRTZ, src));
+            }
+        }
+        for (i, o) in f.outputs.iter().enumerate() {
             let tgt = match (f.stage, o.kind) {
                 (Stage::Vertex, OutputKind::Position) => TGT_POS0,
                 (Stage::Vertex, OutputKind::Location(_)) => continue,
                 (Stage::Fragment, OutputKind::Location(n)) if n < 8 => n as u8,
-                (Stage::Fragment, OutputKind::FragDepth) => TGT_MRTZ,
+                (Stage::Fragment, OutputKind::FragDepth | OutputKind::SampleMask) => continue,
                 (st, k) => return unsup(format!("{k:?} output in a {st:?} shader")),
             };
             let mut src = [None; 4];

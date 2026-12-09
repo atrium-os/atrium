@@ -992,3 +992,85 @@ fn modf_frexp_interp_oracle_and_array_length_compile() {
     assert!(f32::from_bits(rd(9 * 4 + 1)).is_nan());
     assert!(f32::from_bits(rd(9 * 4 + 2)).is_nan());
 }
+
+#[test]
+fn fragment_sample_mask_output_exports_mrtz_channel_2() {
+    use rspirv::binary::Assemble;
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, ExecutionModel, FunctionControl,
+        MemoryModel, StorageClass,
+    };
+
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let i32_t = b.type_int(32, 1);
+    let u32_t = b.type_int(32, 0);
+    let f32_t = b.type_float(32, None);
+    let v4f = b.type_vector(f32_t, 4);
+
+    let c1_u = b.constant_bit32(u32_t, 1);
+    let arr_i32 = b.type_array(i32_t, c1_u);
+    let p_out_arr = b.type_pointer(None, StorageClass::Output, arr_i32);
+    let p_out_i32 = b.type_pointer(None, StorageClass::Output, i32_t);
+    let p_out_v4f = b.type_pointer(None, StorageClass::Output, v4f);
+
+    let v_mask = b.variable(p_out_arr, None, StorageClass::Output, None);
+    b.decorate(
+        v_mask,
+        Decoration::BuiltIn,
+        [rspirv::dr::Operand::BuiltIn(BuiltIn::SampleMask)],
+    );
+    let v_col = b.variable(p_out_v4f, None, StorageClass::Output, None);
+    b.decorate(
+        v_col,
+        Decoration::Location,
+        [rspirv::dr::Operand::LiteralBit32(0)],
+    );
+
+    let c0_i = b.constant_bit32(i32_t, 0);
+    let c_mask = b.constant_bit32(i32_t, 0b1010);
+    let cf1 = b.constant_bit32(f32_t, 1.0f32.to_bits());
+    let col_one = b.constant_composite(v4f, [cf1, cf1, cf1, cf1]);
+
+    let fn_t = b.type_function(void, []);
+    let m = b
+        .begin_function(void, None, FunctionControl::NONE, fn_t)
+        .unwrap();
+    b.begin_block(None).unwrap();
+    let ptr0 = b
+        .access_chain(p_out_i32, None, v_mask, [c0_i])
+        .unwrap();
+    b.store(ptr0, c_mask, None, []).unwrap();
+    b.store(v_col, col_one, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::Fragment, m, "main", [v_mask, v_col]);
+    b.execution_mode(m, rspirv::spirv::ExecutionMode::OriginUpperLeft, []);
+
+    let spv: Vec<u8> = b
+        .module()
+        .assemble()
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let ir = atrium_spv_frontend::translate_with_options(
+        &spv,
+        &atrium_spv_frontend::Options {
+            native_subgroups: true,
+            builtin_blocks: true,
+            ..Default::default()
+        },
+    )
+    .expect("translate fragment gl_SampleMask shader");
+    let mut gir = atrium_gir::build::build(&ir, 0).expect("build GIR for SampleMask");
+    atrium_gir::verify::verify(&gir).expect("verify GIR for SampleMask");
+    passes::optimize(&mut gir);
+    let bin = compile(&gir).expect("compile SampleMask FS");
+    assert_eq!(bin.exports, vec![(8, 0x4), (0, 0xf)]);
+    let text = listing(&bin.code);
+    assert!(!text.contains('<'), "decode error:\n{text}");
+}

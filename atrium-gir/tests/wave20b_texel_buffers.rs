@@ -125,6 +125,7 @@ fn gir_lowers_and_verifies_scalar_and_indexed_texel_buffers_without_samplers() {
             output_varying_byte_offset: HashMap::new(),
             input_varying_byte_offset: HashMap::new(),
             frag_depth_output: None,
+            sample_mask_output: None,
             varying_output_bytes: 0,
             descriptor_arrays: vec![
                 s::DescriptorArrayBinding {

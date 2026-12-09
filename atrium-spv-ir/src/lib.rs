@@ -1825,6 +1825,9 @@ pub struct Function {
     /// late depth test against the shader-written value.  `None`
     /// for VS / CS and for FS that don't write depth.
     pub frag_depth_output: Option<ValueId>,
+    /// IR ValueId of the `Output`-storage OpVariable decorated
+    /// `BuiltIn SampleMask`, if this fragment shader writes `gl_SampleMask`.
+    pub sample_mask_output: Option<ValueId>,
     /// Total bytes this stage writes to `out_varyings` — the sum of every
     /// Location-decorated `Output` varying's size, in Location order. For a
     /// VS this is the per-vertex interpolant stride the rasterizer must

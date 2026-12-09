@@ -8927,9 +8927,10 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements(
                     }
                     let slices = u64::from(img.depth.max(img.array_layers).max(1));
                     let logical = one_layer.saturating_mul(slices);
-                    let is_color_4bpp = i32::try_from(img.format).is_ok_and(|raw| {
-                        matches!(
-                            ash::vk::Format::from_raw(raw),
+                    let raw_fmt = i32::try_from(img.format).ok().map(ash::vk::Format::from_raw);
+                    let is_color_4bpp = matches!(
+                        raw_fmt,
+                        Some(
                             ash::vk::Format::R8G8B8A8_UNORM
                                 | ash::vk::Format::R8G8B8A8_SNORM
                                 | ash::vk::Format::R8G8B8A8_UINT
@@ -8948,7 +8949,20 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements(
                                 | ash::vk::Format::R32_SFLOAT
                                 | ash::vk::Format::B10G11R11_UFLOAT_PACK32
                         )
-                    });
+                    );
+                    let is_color_8bpp = matches!(
+                        raw_fmt,
+                        Some(
+                            ash::vk::Format::R16G16B16A16_UNORM
+                                | ash::vk::Format::R16G16B16A16_SNORM
+                                | ash::vk::Format::R16G16B16A16_UINT
+                                | ash::vk::Format::R16G16B16A16_SINT
+                                | ash::vk::Format::R16G16B16A16_SFLOAT
+                                | ash::vk::Format::R32G32_UINT
+                                | ash::vk::Format::R32G32_SINT
+                                | ash::vk::Format::R32G32_SFLOAT
+                        )
+                    );
                     if img.image_type == 1
                         && img.depth == 1
                         && img.width >= 64
@@ -8956,10 +8970,11 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements(
                         && (img.width > 64 || img.height > 64)
                         && img.mip_levels == 1
                         && img.array_layers == 1
-                        && is_color_4bpp
+                        && (is_color_4bpp || is_color_8bpp)
                     {
                         let bx = (img.width as u64).div_ceil(128);
-                        let by = (img.height as u64).div_ceil(128);
+                        let tile_h = if is_color_8bpp { 64 } else { 128 };
+                        let by = (img.height as u64).div_ceil(tile_h);
                         (bx.saturating_mul(by).saturating_mul(65_536), 65_536u64)
                     } else {
                         let min_alloc = if img.image_type == 1
@@ -12884,6 +12899,7 @@ pub unsafe extern "C" fn vkCmdCopyBuffer(
     let dst_id = resolve_buffer(cb, dst_buffer).raw();
     if dst_id != 0 {
         residency::push_unique_bounded(&mut cb.written_buffer_ids, dst_id);
+        cb.has_device_write_work = true;
     }
     let mut regions = Vec::with_capacity(region_count as usize);
     let regions_base = p_regions as *const u8;
@@ -17361,6 +17377,7 @@ pub unsafe extern "C" fn vkCmdCopyBuffer2(
     let dst_id = resolve_buffer(cb, dst_handle).raw();
     if dst_id != 0 {
         residency::push_unique_bounded(&mut cb.written_buffer_ids, dst_id);
+        cb.has_device_write_work = true;
     }
     // SAFETY: `info.p_regions` holds `info.region_count` VkBufferCopy2 structs bounded above.
     let raw_regions = unsafe {
@@ -29471,6 +29488,40 @@ devices: Vec::new(),
             assert_eq!(req.alignment, 256, "unexpected alignment for {fmt:?}");
             unsafe { vkDestroyImage(dev, img, std::ptr::null()) };
         }
+        // Wave 33: 1080p 8 bpp color images use SW_MODE_64KB_2D (128x64 tiles, 65536 align).
+        let ici_8bpp = ash::vk::ImageCreateInfo::default()
+            .image_type(ash::vk::ImageType::TYPE_2D)
+            .format(ash::vk::Format::R16G16B16A16_SFLOAT)
+            .extent(ash::vk::Extent3D {
+                width: 1920,
+                height: 1080,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(ash::vk::SampleCountFlags::TYPE_1)
+            .tiling(ash::vk::ImageTiling::OPTIMAL)
+            .usage(
+                ash::vk::ImageUsageFlags::COLOR_ATTACHMENT | ash::vk::ImageUsageFlags::SAMPLED,
+            );
+        let mut img_8bpp: u64 = 0;
+        assert_eq!(
+            unsafe {
+                vkCreateImage(
+                    dev,
+                    (&ici_8bpp as *const ash::vk::ImageCreateInfo).cast(),
+                    std::ptr::null(),
+                    &mut img_8bpp,
+                )
+            },
+            VK_SUCCESS,
+            "vkCreateImage failed for 1080p R16G16B16A16_SFLOAT"
+        );
+        let mut req_8bpp = ash::vk::MemoryRequirements::default();
+        unsafe { vkGetImageMemoryRequirements(dev, img_8bpp, &mut req_8bpp) };
+        assert_eq!(req_8bpp.size, 16_711_680);
+        assert_eq!(req_8bpp.alignment, 65_536);
+        unsafe { vkDestroyImage(dev, img_8bpp, std::ptr::null()) };
         unsafe { vkDestroyDevice(dev, std::ptr::null()) };
         let _ = ash::vk::Image::null().as_raw();
     }

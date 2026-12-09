@@ -794,6 +794,7 @@ fn encode_color_pixel(kind: super::direct_wave_a::DirectImageKind, rgba: [f32; 4
     let clamp_i32_int = |f: f32| f.round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
     match kind {
         DirectImageKind::Color { cb_format, .. } => match cb_format {
+            ColorFormat::Unused => Vec::new(),
             ColorFormat::R5G6B5Unorm => {
                 let r5 = (rgba[0].clamp(0.0, 1.0) * 31.0 + 0.5) as u16 & 0x1f;
                 let g6 = (rgba[1].clamp(0.0, 1.0) * 63.0 + 0.5) as u16 & 0x3f;
@@ -998,9 +999,10 @@ mod hw {
         PendingQueryWrites,
     };
     use super::super::direct_wave_a::{
-        alloc_push_ring_offset, build_as_from_entry_with_pointers, build_detile_64kb_2d_spv,
-        build_graphics_pipeline_state_with_kill, build_msaa4x_resolve_compute_spv,
-        build_ps_user_sgprs, build_retile_64kb_2d_spv, build_sampler_desc_from_payload,
+        alloc_push_ring_offset, build_as_from_entry_with_pointers, build_detile_64kb_2d_8bpp_spv,
+        build_detile_64kb_2d_spv, build_graphics_pipeline_state_with_kill,
+        build_msaa4x_resolve_compute_spv, build_ps_user_sgprs, build_retile_64kb_2d_8bpp_spv,
+        build_retile_64kb_2d_spv, build_sampler_desc_from_payload,
         build_vs_user_sgprs, blend_blit_z_slices, choose_buffer_slab_tier,
         choose_rt_trace_rays_local_size, clip_clear_rect, compute_blit_z_sample,
         compute_image_footprint, convert_vertex_attributes, decode_trace_rays_indirect2_cmd,
@@ -1465,8 +1467,10 @@ mod hw {
         resolve_kernel: Option<DirectComputePipeline>,
         detile_kernel: Option<DirectComputePipeline>,
         retile_kernel: Option<DirectComputePipeline>,
+        detile_8bpp_kernel: Option<DirectComputePipeline>,
+        retile_8bpp_kernel: Option<DirectComputePipeline>,
         fast_clear_pipeline: Option<FastClearPipeline>,
-        fast_clear_mrt_pipelines: [Option<FastClearPipeline>; 3],
+        fast_clear_mrt_pipelines: HashMap<(usize, u8), FastClearPipeline>,
         fast_clear_push_bo: Option<(Option<MappedBo>, Bo<'static>)>,
         fast_clear_slot: usize,
         tile_scratch_bo: Option<(Option<MappedBo>, Bo<'static>, u64)>,
@@ -1508,8 +1512,10 @@ mod hw {
             self.resolve_kernel = None;
             self.detile_kernel = None;
             self.retile_kernel = None;
+            self.detile_8bpp_kernel = None;
+            self.retile_8bpp_kernel = None;
             self.fast_clear_pipeline = None;
-            self.fast_clear_mrt_pipelines = [None, None, None];
+            self.fast_clear_mrt_pipelines.clear();
             self.fast_clear_push_bo = None;
             self.tile_scratch_bo = None;
             self.rings_bo = None;
@@ -1541,6 +1547,7 @@ mod hw {
     fn tiled_plane_desc_format(kind: DirectImageKind) -> Option<(CmdImageFormat, u32)> {
         match kind {
             DirectImageKind::Color { bpp: 4, .. } => Some((CmdImageFormat::R32Uint, 4)),
+            DirectImageKind::Color { bpp: 8, .. } => Some((CmdImageFormat::Rg32Uint, 8)),
             DirectImageKind::DepthStencil { db_format, .. } => match db_format {
                 DepthStencilFormat::D16Unorm => Some((CmdImageFormat::R16Uint, 2)),
                 DepthStencilFormat::D32Sfloat
@@ -1834,6 +1841,7 @@ mod hw {
             &mut self,
             vs_func: &atrium_gir::Function,
             ps_func: &atrium_gir::Function,
+            base_fp16_mask: u8,
             compile_fp16: bool,
         ) -> Result<FastClearPipeline, String> {
             let want_ps_wave64 = ps_wave64_enabled();
@@ -1844,7 +1852,7 @@ mod hw {
                 ps_fma_mix: false,
                 ..CompilerOptions::default()
             };
-            let ps_bin = compile_rdna4_with_fp16(ps_func, &ps_opts, 0)
+            let ps_bin = compile_rdna4_with_fp16(ps_func, &ps_opts, base_fp16_mask)
                 .map_err(|e| format!("fast clear PS compile failed: {e:?}"))?;
             let (ps_fp16_bo, ps_fp16_va, ps_fp16_vgprs, ps_fp16_lds_bytes, ps_fp16_scratch, ps_fp16_wave64_safe) =
                 if compile_fp16 {
@@ -1880,6 +1888,7 @@ mod hw {
                 varyings: Vec::new(),
                 ps_input_ena: ps_bin.ps_input_ena,
                 ps_writes_depth: false,
+                ps_writes_sample_mask: false,
                 ps_early_fragment_tests: false,
                 ps_uses_kill: false,
                 ps_primitive_id: false,
@@ -1900,7 +1909,7 @@ mod hw {
                 logic_op: atrium_rdna4_cmd::graphics::LogicOp::Copy,
                 blend_constants: [0.0; 4],
                 sample_count: 1,
-                ps_fp16_export_mask: 0,
+                ps_fp16_export_mask: base_fp16_mask,
                 ps_wave32: !(want_ps_wave64 && ps_bin.wave64_safe),
                 ps_sched_tune: ps_sched_tune_enabled(),
             };
@@ -1925,22 +1934,30 @@ mod hw {
                 return Ok(());
             }
             let (vs_func, ps_func) = build_fast_clear_gir();
-            let entry = self.build_fast_clear_pipeline_entry(&vs_func, &ps_func, true)?;
+            let entry = self.build_fast_clear_pipeline_entry(&vs_func, &ps_func, 0, true)?;
             self.fast_clear_pipeline = Some(entry);
             Ok(())
         }
 
-        fn ensure_fast_clear_mrt_pipeline(&mut self, num_outputs: usize) -> Result<(), String> {
-            let idx = num_outputs
-                .checked_sub(2)
-                .filter(|&i| i < 3)
-                .ok_or_else(|| format!("invalid MRT fast clear attachment count {num_outputs}"))?;
-            if self.fast_clear_mrt_pipelines[idx].is_some() {
+        fn ensure_fast_clear_mrt_pipeline(
+            &mut self,
+            num_outputs: usize,
+            fp16_mask: u8,
+        ) -> Result<(), String> {
+            if !(2..=4).contains(&num_outputs) {
+                return Err(format!("invalid MRT fast clear attachment count {num_outputs}"));
+            }
+            if self
+                .fast_clear_mrt_pipelines
+                .contains_key(&(num_outputs, fp16_mask))
+            {
                 return Ok(());
             }
             let (vs_func, ps_func) = build_fast_clear_mrt_gir(num_outputs);
-            let entry = self.build_fast_clear_pipeline_entry(&vs_func, &ps_func, false)?;
-            self.fast_clear_mrt_pipelines[idx] = Some(entry);
+            let entry =
+                self.build_fast_clear_pipeline_entry(&vs_func, &ps_func, fp16_mask, false)?;
+            self.fast_clear_mrt_pipelines
+                .insert((num_outputs, fp16_mask), entry);
             Ok(())
         }
 
@@ -3190,18 +3207,24 @@ mod hw {
                     return Err("clear rect out of bounds".into());
                 }
                 if x == 0 && y == 0 && w == t_w && h == t_h && mip_level == 0 {
-                    let word = match bpp {
-                        4 => u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]),
-                        2 => u32::from_le_bytes([pixel[0], pixel[1], pixel[0], pixel[1]]),
-                        1 => u32::from_le_bytes([pixel[0]; 4]),
+                    let uniform_word = match bpp {
+                        8 if pixel[..4] == pixel[4..8] => {
+                            Some(u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]))
+                        }
+                        8 => None,
+                        4 => Some(u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]])),
+                        2 => Some(u32::from_le_bytes([pixel[0], pixel[1], pixel[0], pixel[1]])),
+                        1 => Some(u32::from_le_bytes([pixel[0]; 4])),
                         _ => return Err("unsupported tiled clear bpp".into()),
                     };
-                    let mut blob = Blob::compute();
-                    blob.acquire_all();
-                    blob.dma_fill(layer_va, layer_bytes, word);
-                    blob.acquire_all();
-                    blob.pad(8);
-                    return self.submit_ib(&blob.dw, ENGINE_COMPUTE, false);
+                    if let Some(word) = uniform_word {
+                        let mut blob = Blob::compute();
+                        blob.acquire_all();
+                        blob.dma_fill(layer_va, layer_bytes, word);
+                        blob.acquire_all();
+                        blob.pad(8);
+                        return self.submit_ib(&blob.dw, ENGINE_COMPUTE, false);
+                    }
                 }
                 let count = (w as usize)
                     .checked_mul(h as usize)
@@ -4074,6 +4097,7 @@ mod hw {
             img_w: u32,
             img_h: u32,
             fmt: CmdImageFormat,
+            bpp: u32,
             surface_bytes: u64,
             x: u32,
             y: u32,
@@ -4083,16 +4107,29 @@ mod hw {
             const PUSH_OFF: usize = 0;
             const DESC_OFF: usize = 256;
             const PIX_OFF: usize = 4096;
+            let slot_bytes = if bpp == 8 { 8u64 } else { 4u64 };
             let pixel_bytes = u64::from(w)
                 .checked_mul(u64::from(h))
-                .and_then(|n| n.checked_mul(4))
+                .and_then(|n| n.checked_mul(slot_bytes))
                 .ok_or("tiled rect byte size overflow")?;
             let base_va = self.ensure_tile_scratch_bo(pixel_bytes)?;
             let push_va = base_va + PUSH_OFF as u64;
             let desc_va = base_va + DESC_OFF as u64;
             let ssbo_va = base_va + PIX_OFF as u64;
 
-            if detile {
+            if bpp == 8 {
+                if detile {
+                    if self.detile_8bpp_kernel.is_none() {
+                        let spv = build_detile_64kb_2d_8bpp_spv();
+                        self.detile_8bpp_kernel =
+                            Some(self.compile_internal_compute_spv(&spv, "detile_8bpp")?);
+                    }
+                } else if self.retile_8bpp_kernel.is_none() {
+                    let spv = build_retile_64kb_2d_8bpp_spv();
+                    self.retile_8bpp_kernel =
+                        Some(self.compile_internal_compute_spv(&spv, "retile_8bpp")?);
+                }
+            } else if detile {
                 if self.detile_kernel.is_none() {
                     let spv = build_detile_64kb_2d_spv();
                     self.detile_kernel = Some(self.compile_internal_compute_spv(&spv, "detile")?);
@@ -4103,10 +4140,11 @@ mod hw {
             }
 
             let (code_va, abi, vgprs, local_size, lds_bytes, scratch_dwords) = {
-                let p = if detile {
-                    self.detile_kernel.as_ref().expect("detile_kernel")
-                } else {
-                    self.retile_kernel.as_ref().expect("retile_kernel")
+                let p = match (detile, bpp == 8) {
+                    (true, true) => self.detile_8bpp_kernel.as_ref().expect("detile_8bpp_kernel"),
+                    (false, true) => self.retile_8bpp_kernel.as_ref().expect("retile_8bpp_kernel"),
+                    (true, false) => self.detile_kernel.as_ref().expect("detile_kernel"),
+                    (false, false) => self.retile_kernel.as_ref().expect("retile_kernel"),
                 };
                 (p.code_va, p.abi.clone(), p.vgprs, p.local_size, p.lds_bytes, p.scratch_dwords)
             };
@@ -4212,6 +4250,7 @@ mod hw {
                 img_w,
                 img_h,
                 fmt,
+                bpp,
                 surface_bytes,
                 src_x,
                 src_y,
@@ -4221,7 +4260,7 @@ mod hw {
             let mut raw = vec![0u8; pixel_bytes as usize];
             self.read_tile_scratch(pix_off, &mut raw)?;
             match bpp {
-                4 => Ok(raw),
+                8 | 4 => Ok(raw),
                 2 => {
                     let mut out = Vec::with_capacity((w as usize) * (h as usize) * 2);
                     for c in raw.chunks_exact(4) {
@@ -4267,12 +4306,13 @@ mod hw {
                     tight_pixels.len()
                 ));
             }
+            let slot_bytes = if bpp == 8 { 8usize } else { 4usize };
             let expanded_len = count
-                .checked_mul(4)
+                .checked_mul(slot_bytes)
                 .ok_or("tiled retile expanded byte size overflow")?;
             self.ensure_tile_scratch_bo(expanded_len as u64)?;
             match bpp {
-                4 => self.write_tile_scratch(4096, tight_pixels)?,
+                8 | 4 => self.write_tile_scratch(4096, tight_pixels)?,
                 2 => {
                     let mut expanded = Vec::with_capacity(expanded_len);
                     for c in tight_pixels.chunks_exact(2) {
@@ -4295,6 +4335,7 @@ mod hw {
                 img_w,
                 img_h,
                 fmt,
+                bpp,
                 surface_bytes,
                 dst_x,
                 dst_y,
@@ -4357,7 +4398,7 @@ mod hw {
     }
 
     struct ActiveRenderPass {
-        color_ids: Vec<ResourceId>,
+        color_ids: Vec<Option<ResourceId>>,
         depth_id: Option<ResourceId>,
         sample_count: u8,
         clear_f32: [f32; 4],
@@ -4447,8 +4488,10 @@ mod hw {
                 resolve_kernel: None,
                 detile_kernel: None,
                 retile_kernel: None,
+                detile_8bpp_kernel: None,
+                retile_8bpp_kernel: None,
                 fast_clear_pipeline: None,
-                fast_clear_mrt_pipelines: [None, None, None],
+                fast_clear_mrt_pipelines: HashMap::new(),
                 fast_clear_push_bo: None,
                 fast_clear_slot: 0,
                 tile_scratch_bo: None,
@@ -4639,7 +4682,10 @@ mod hw {
                     return false;
                 }
             }
-            let Some(t) = st.targets.get(&rp.color_ids[0]) else {
+            let Some(Some(cid0)) = rp.color_ids.first().copied() else {
+                return false;
+            };
+            let Some(t) = st.targets.get(&cid0) else {
                 return false;
             };
             if t.samples != 1 || t.width != rp.width || t.height != rp.height {
@@ -4758,7 +4804,10 @@ mod hw {
                 }
             }
             let mut formats = [ColorFormat::Rgba8Unorm; 4];
-            for (i, &cid) in rp.color_ids.iter().enumerate() {
+            for (i, &cid_opt) in rp.color_ids.iter().enumerate() {
+                let Some(cid) = cid_opt else {
+                    return Ok(false);
+                };
                 let Some(t) = st.targets.get(&cid) else {
                     return Ok(false);
                 };
@@ -4874,7 +4923,7 @@ mod hw {
                 return Ok(());
             }
             rp.pre_clears_applied = true;
-            let need_color_clear = !rp.preserve && !rp.color_ids.is_empty();
+            let need_color_clear = !rp.preserve && rp.color_ids.iter().any(Option::is_some);
             let need_depth_clear = !rp.preserve_depth && rp.depth_id.is_some();
             let need_stencil_clear = !rp.preserve_stencil
                 && rp.depth_id.is_some_and(|did| {
@@ -4928,7 +4977,7 @@ mod hw {
             };
             let is_full_rect = cx == 0 && cy == 0 && cw == rp.width && ch == rp.height;
             if need_color_clear {
-                for &cid in &rp.color_ids.clone() {
+                for cid in rp.color_ids.iter().flatten().copied().collect::<Vec<_>>() {
                     let (kind, bo_va, logical_bytes, clear_layer, is_layered) = {
                         let t = st
                             .targets
@@ -5122,7 +5171,19 @@ mod hw {
                     rp.sample_count
                 };
                 let mut color_atts = Vec::with_capacity(rp.color_ids.len());
-                for &cid in &rp.color_ids {
+                for &cid_opt in &rp.color_ids {
+                    let Some(cid) = cid_opt else {
+                        color_atts.push(ColorAttachment {
+                            va: 0,
+                            width: rp.width,
+                            height: rp.height,
+                            pitch_bytes: 0,
+                            format: ColorFormat::Unused,
+                            sample_count: pass_samples,
+                            tiled_64kb: false,
+                        });
+                        continue;
+                    };
                     let t = st
                         .targets
                         .get(&cid)
@@ -5256,15 +5317,16 @@ mod hw {
                     rp.pending_fast_clear = false;
                     let clear_push_va =
                         st.write_fast_clear_push_slot(rp.clear_f32, rp.depth_clear)?;
-                    let use_fp16_clear = rp.color_ids.first().is_some_and(|cid| {
-                        st.targets.get(cid).is_some_and(|t| {
-                            matches!(
-                                t.kind,
-                                DirectImageKind::Color { cb_format, .. }
-                                    if cb_format.prefers_fp16_export()
-                            )
-                        })
-                    });
+                    let use_fp16_clear =
+                        rp.color_ids.first().and_then(|c| c.as_ref()).is_some_and(|cid| {
+                            st.targets.get(cid).is_some_and(|t| {
+                                matches!(
+                                    t.kind,
+                                    DirectImageKind::Color { cb_format, .. }
+                                        if cb_format.prefers_fp16_export()
+                                )
+                            })
+                        });
                     st.ensure_fast_clear_pipeline()?;
                     let fc = st
                         .fast_clear_pipeline
@@ -5296,12 +5358,26 @@ mod hw {
                         num_outputs,
                         mrt_clear.depth_clear,
                     )?;
-                    st.ensure_fast_clear_mrt_pipeline(num_outputs)?;
-                    let fc = st.fast_clear_mrt_pipelines[num_outputs - 2]
-                        .as_ref()
+                    let mut fp16_mask = 0u8;
+                    for (i, cid_opt) in rp.color_ids.iter().enumerate().take(4) {
+                        if let Some(cid) = cid_opt {
+                            if st.targets.get(cid).is_some_and(|t| {
+                                matches!(
+                                    t.kind,
+                                    DirectImageKind::Color { cb_format, .. }
+                                        if cb_format.prefers_fp16_export()
+                                )
+                            }) {
+                                fp16_mask |= 1u8 << (i as u8);
+                            }
+                        }
+                    }
+                    st.ensure_fast_clear_mrt_pipeline(num_outputs, fp16_mask)?;
+                    let fc = st
+                        .fast_clear_mrt_pipelines
+                        .get(&(num_outputs, fp16_mask))
                         .expect("fast_clear_mrt_pipeline initialized");
                     let mut state = fc.base_state.clone();
-                    state.ps_fp16_export_mask = 0;
                     let all_mask = (1u8 << num_outputs) - 1;
                     if mrt_clear.color_mask != all_mask {
                         state.blend_attachments = (0..num_outputs)
@@ -5584,12 +5660,14 @@ mod hw {
                 )
             };
             let mut fp16_mask = 0u8;
-            for (i, &cid) in rp.color_ids.iter().enumerate().take(4) {
-                if let Some(t) = st.targets.get(&cid) {
-                    if let DirectImageKind::Color { cb_format, .. } = t.kind {
-                        let bit = 1u8 << (i as u8);
-                        if cb_format.prefers_fp16_export() && (fs_f32_output_mask & bit) != 0 {
-                            fp16_mask |= bit;
+            for (i, &cid_opt) in rp.color_ids.iter().enumerate().take(4) {
+                if let Some(cid) = cid_opt {
+                    if let Some(t) = st.targets.get(&cid) {
+                        if let DirectImageKind::Color { cb_format, .. } = t.kind {
+                            let bit = 1u8 << (i as u8);
+                            if cb_format.prefers_fp16_export() && (fs_f32_output_mask & bit) != 0 {
+                                fp16_mask |= bit;
+                            }
                         }
                     }
                 }
@@ -6202,7 +6280,7 @@ mod hw {
                                     );
                                 }
                             }
-                            (vec![tid], t.samples, t.width, t.height)
+                            (vec![Some(tid)], t.samples, t.width, t.height)
                         } else if let Some((_, _, w, h)) = parsed.area {
                             (Vec::new(), 0, w, h)
                         } else {
@@ -6250,7 +6328,18 @@ mod hw {
                         if rp.rp_builder.is_some() {
                             return Err("BindColorAttachments after first draw".into());
                         }
+                        if rp.color_ids.is_empty() {
+                            // Slot 0 was VK_ATTACHMENT_UNUSED (`target_image_id == 0`).
+                            rp.color_ids.push(None);
+                        }
                         for raw in parse_bind_color_attachments(body)? {
+                            if rp.color_ids.len() >= 4 {
+                                return Err("total color attachments exceeds 4".into());
+                            }
+                            if raw == 0 {
+                                rp.color_ids.push(None);
+                                continue;
+                            }
                             let id = ResourceId(raw);
                             let t = st
                                 .targets
@@ -6275,10 +6364,7 @@ mod hw {
                                     t.samples, rp.sample_count
                                 ));
                             }
-                            if rp.color_ids.len() >= 4 {
-                                return Err("total color attachments exceeds 4".into());
-                            }
-                            rp.color_ids.push(id);
+                            rp.color_ids.push(Some(id));
                         }
                     }
                     FrameOp::BindDepthAttachment => {
@@ -6649,7 +6735,7 @@ mod hw {
                                 };
                                 if (att.aspect_mask & 1) != 0 {
                                     let idx = att.color_attachment as usize;
-                                    if let Some(&cid) = rp.color_ids.get(idx) {
+                                    if let Some(&Some(cid)) = rp.color_ids.get(idx) {
                                         let (kind, array_layers) = {
                                             let t = st
                                                 .targets
@@ -7122,7 +7208,7 @@ mod hw {
                         let rp = active_rp
                             .as_mut()
                             .ok_or("SetViewIndex outside active render pass")?;
-                        for &cid in &rp.color_ids {
+                        for &cid in rp.color_ids.iter().flatten() {
                             let t = st
                                 .targets
                                 .get(&cid)
@@ -7932,6 +8018,11 @@ mod hw {
                                 }
                             } else if let Some(dst_buf) = st.buffers.get_mut(&dst_id) {
                                 dst_buf.shadow = None;
+                                dst_buf.gpu_touched = true;
+                            }
+                            if comp_has_work && !comp_flushed {
+                                comp_blob.cs_partial_flush();
+                                comp_flushed = true;
                             }
                             for r in &cmd.regions {
                                 if r.size == 0 {
@@ -7943,6 +8034,7 @@ mod hw {
                                 let dva = dst_base
                                     .checked_add(r.dst_offset)
                                     .ok_or("CopyBuffer dst VA overflow")?;
+                                comp_blob.acquire_all();
                                 comp_blob.dma_copy(dva, sva, r.size);
                                 comp_blob.acquire_all();
                                 comp_has_work = true;
@@ -8573,18 +8665,18 @@ mod hw {
                         flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
                         let cmd = ResolveImageCmd::from_bytes(body).map_err(|e| e.to_string())?;
 
-                        let src_target_id = if let Some(v) = st.image_views.get(&ResourceId(cmd.src_image_id)) {
-                            if v.view_type != WireImageViewType::Tex2D {
-                                return Err("ResolveImage src view must be Tex2D".into());
+                        let (src_target_id, src_layer) = if let Some(v) = st.image_views.get(&ResourceId(cmd.src_image_id)) {
+                            if !matches!(v.view_type, WireImageViewType::Tex2D | WireImageViewType::Tex2DArray) {
+                                return Err("ResolveImage src view must be Tex2D or Tex2DArray".into());
                             }
-                            v.image_id
+                            (v.image_id, v.base_array_layer)
                         } else {
-                            ResourceId(cmd.src_image_id)
+                            (ResourceId(cmd.src_image_id), 0)
                         };
                         let (dst_target_id, dst_mip, dst_layer, dst_view_fmt) =
                             if let Some(v) = st.image_views.get(&ResourceId(cmd.dst_image_id)) {
-                                if v.view_type != WireImageViewType::Tex2D {
-                                    return Err("ResolveImage dst view must be Tex2D".into());
+                                if !matches!(v.view_type, WireImageViewType::Tex2D | WireImageViewType::Tex2DArray) {
+                                    return Err("ResolveImage dst view must be Tex2D or Tex2DArray".into());
                                 }
                                 (v.image_id, v.base_mip_level, v.base_array_layer, v.format)
                             } else {
@@ -8596,17 +8688,30 @@ mod hw {
                                 .targets
                                 .get(&src_target_id)
                                 .ok_or_else(|| format!("ResolveImage unknown src {}", cmd.src_image_id))?;
+                            if src_layer >= t.array_layers {
+                                return Err(format!(
+                                    "ResolveImage src layer {src_layer} >= array_layers {}",
+                                    t.array_layers
+                                ));
+                            }
                             let fmt = t
                                 .kind
                                 .desc_format()
                                 .ok_or("ResolveImage src has no descriptor format")?;
+                            let layer_off = u64::from(src_layer)
+                                .checked_mul(t.layout.one_layer_bytes)
+                                .ok_or("ResolveImage src layer offset overflow")?;
+                            let src_va = t
+                                .gpu_va()
+                                .checked_add(layer_off)
+                                .ok_or("ResolveImage src layer VA overflow")?;
                             (
                                 t.kind,
                                 t.samples,
                                 t.width,
                                 t.height,
                                 ImageDescSource {
-                                    va: t.gpu_va(),
+                                    va: src_va,
                                     width: t.width,
                                     height: t.height,
                                     pitch_bytes: 0,
@@ -8617,7 +8722,7 @@ mod hw {
                                     mip_levels: 1,
                                     array_layers: 1,
                                     base_array_layer: 0,
-                                    byte_size: Some(t.logical_bytes),
+                                    byte_size: Some(t.layout.one_layer_bytes),
                                     allow_storage: false,
                                     sw_mode: SW_MODE_64KB_2D,
                                     samples: t.samples,
@@ -8640,37 +8745,37 @@ mod hw {
                             let fmt = dst_kind
                                 .desc_format()
                                 .ok_or("ResolveImage dst has no descriptor format")?;
-                            let (sub_off, sub_pitch, mip_w, mip_h) = image_subresource_offset(
+                            let (_, _, mip_w, mip_h) = image_subresource_offset(
                                 &t.layout,
                                 dst_mip,
                                 dst_layer,
                                 t.array_layers,
                             )?;
-                            let byte_size = if t.tiled_64kb {
-                                t.logical_bytes
-                            } else {
-                                u64::from(sub_pitch)
-                                    .checked_mul(u64::from(mip_h))
-                                    .ok_or("ResolveImage dst byte size overflow")?
-                            };
+                            let layer_off = u64::from(dst_layer)
+                                .checked_mul(t.layout.one_layer_bytes)
+                                .ok_or("ResolveImage dst layer offset overflow")?;
+                            let layer_va = t
+                                .gpu_va()
+                                .checked_add(layer_off)
+                                .ok_or("ResolveImage dst layer VA overflow")?;
                             (
                                 dst_kind,
                                 t.samples,
                                 mip_w,
                                 mip_h,
                                 ImageDescSource {
-                                    va: t.gpu_va() + sub_off,
-                                    width: mip_w,
-                                    height: mip_h,
-                                    pitch_bytes: if t.tiled_64kb { 0 } else { sub_pitch },
+                                    va: layer_va,
+                                    width: t.width,
+                                    height: t.height,
+                                    pitch_bytes: if t.tiled_64kb { 0 } else { t.pitch_bytes },
                                     format: fmt,
                                     view_type: ImageViewType::Tex2D,
-                                    base_level: 0,
-                                    last_level: 0,
-                                    mip_levels: 1,
+                                    base_level: dst_mip,
+                                    last_level: dst_mip,
+                                    mip_levels: t.mip_levels,
                                     array_layers: 1,
                                     base_array_layer: 0,
-                                    byte_size: Some(byte_size),
+                                    byte_size: Some(t.layout.one_layer_bytes),
                                     allow_storage: matches!(
                                         dst_kind,
                                         DirectImageKind::Color { .. } | DirectImageKind::StorageOnly { .. }
@@ -13626,7 +13731,8 @@ mod tests {
     #[test]
     fn wave12_tiled_1x_color_footprint_and_detile_retile_kernels_compile() {
         use super::super::direct_wave_a::{
-            build_detile_64kb_2d_spv, build_retile_64kb_2d_spv, compute_image_footprint,
+            build_detile_64kb_2d_8bpp_spv, build_detile_64kb_2d_spv,
+            build_retile_64kb_2d_8bpp_spv, build_retile_64kb_2d_spv, compute_image_footprint,
             pack_full_descriptor_table_with_arrays, BoundDescriptors, ImageDescSource,
         };
         use aqueduct_gpu::payloads::ImageCreatePayload;
@@ -13721,6 +13827,83 @@ mod tests {
                         array_layers: 1,
                         base_array_layer: 0,
                         byte_size: Some(1_048_576),
+                        allow_storage: !is_detile,
+                        sw_mode: SW_MODE_64KB_2D,
+                        samples: 1,
+                    })
+                },
+                |_| unreachable!(),
+                |_| unreachable!(),
+                |_| unreachable!(),
+            )
+            .unwrap();
+            assert!(!table.is_empty());
+        }
+
+        // Wave 33: 1920x1080 1x R16G16B16A16_SFLOAT (8 bpp) -> SW_MODE_64KB_2D (128x64 tiles).
+        let fp1080_8bpp = compute_image_footprint(&ImageCreatePayload {
+            image_id: ResourceId(3),
+            backing_region: ResourceId(3),
+            region_offset: 0,
+            format: 97,
+            width: 1920,
+            height: 1080,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            samples: 1,
+            usage: 0x11,
+        })
+        .unwrap();
+        assert!(fp1080_8bpp.tiled_64kb);
+        assert_eq!(fp1080_8bpp.pitch_bytes, 0);
+        assert_eq!(fp1080_8bpp.alloc_bytes, 16_711_680);
+
+        for (label, spv, is_detile) in [
+            ("detile_8bpp", build_detile_64kb_2d_8bpp_spv(), true),
+            ("retile_8bpp", build_retile_64kb_2d_8bpp_spv(), false),
+        ] {
+            let module = translate_with_options(
+                &spv,
+                &SpvOptions {
+                    native_subgroups: true,
+                    builtin_blocks: true,
+                    ..SpvOptions::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label} translate failed: {e:?}"));
+            let mut func = gir_build(&module, 0).unwrap();
+            gir_optimize(&mut func);
+            let bin = compile_rdna4(&func).unwrap_or_else(|e| panic!("{label} compile: {e:?}"));
+            assert!(!bin.code.is_empty());
+            assert!(bin.abi.push);
+            assert!(bin.abi.descriptor_table);
+
+            let mut bound = BoundDescriptors::default();
+            if is_detile {
+                bound.images.insert((0, 0), (1, ImageUsage::Sampled));
+                bound.buffers.insert((0, 1), 0x3_0000_0000);
+            } else {
+                bound.images.insert((0, 1), (1, ImageUsage::Storage));
+                bound.buffers.insert((0, 0), 0x3_0000_0000);
+            }
+            let table = pack_full_descriptor_table_with_arrays(
+                &bin.abi,
+                &bound,
+                |_| {
+                    Ok(ImageDescSource {
+                        va: 0x2_0000_0000,
+                        width: 1920,
+                        height: 1080,
+                        pitch_bytes: 0,
+                        format: ImageFormat::Rg32Uint,
+                        view_type: ImageViewType::Tex2D,
+                        base_level: 0,
+                        last_level: 0,
+                        mip_levels: 1,
+                        array_layers: 1,
+                        base_array_layer: 0,
+                        byte_size: Some(16_711_680),
                         allow_storage: !is_detile,
                         sw_mode: SW_MODE_64KB_2D,
                         samples: 1,
@@ -14638,6 +14821,22 @@ mod tests {
             assert!(ps_dis.contains("S_LOAD_B128"), "expected S_LOAD_B128:\n{ps_dis}");
             assert!(ps_dis.contains("EXPORT"), "missing EXPORT:\n{ps_dis}");
         }
+
+        // Wave 33: mixed per-attachment FP16 export mask (MRT 0..2 FP16, MRT 3 32_ABGR).
+        let (_, ps4_func) = build_fast_clear_mrt_gir(4);
+        let ps4_mixed = atrium_rdna4_compiler::compile_with_fp16(
+            &ps4_func,
+            &atrium_rdna4_compiler::Options {
+                ps_wave64: true,
+                ..Default::default()
+            },
+            0b0111,
+        )
+        .expect("fast clear MRT4 mixed fp16 compile");
+        assert!(ps4_mixed.wave64_safe);
+        assert_eq!(ps4_mixed.exports, vec![(0, 0x3), (1, 0x3), (2, 0x3), (3, 0xf)]);
+        let ps4_dis = atrium_rdna4_compiler::listing(&ps4_mixed.code);
+        assert!(!ps4_dis.contains('<'), "undecodable mixed PS words:\n{ps4_dis}");
     }
 
     #[test]
