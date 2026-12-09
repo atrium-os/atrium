@@ -37,8 +37,10 @@
 #      and `Super+G` manual suppression.
 #   8. Multi-window (`uid=50010` + `uid=50012`): `Super+Tab` focus loss +
 #      `FocusRegained` cancels `2.5 s` debounce; sustained focus loss expires
-#      debounce; `Super+2` Space switch and `SIGTERM` leased-window exit revoke
-#      immediately (`< 500 ms`).
+#      debounce; `Super+Tab` escapes fullscreen (`zoomed`) to `surface 2` and
+#      restores on return; `Super+2`/`Super+1` preserves per-space zoom and
+#      auto-restores `game-mode active (auto)`; `Super+2` Space switch and
+#      `SIGTERM` leased-window exit revoke immediately (`< 500 ms`).
 #   9. Live `praecod` (`MODERAMEN_PRAECO_SOCK`): during active Game Mode, Tier 1
 #      critical system alert delivers immediately while Tier 3 app notification
 #      is held, then `forum-ctl game-mode off` flushes `1 notification held
@@ -99,7 +101,7 @@ EVIDENCE_DIR="${EVIDENCE_DIR:-$ROOT/scratch/game-mode-desktop-e2e-gate}"
 CLEANUP_PY="$ROOT/scripts/disposable-vm-cleanup.py"
 TARGET="aarch64-unknown-freebsd"
 
-gate_begin game-mode-desktop-e2e-vm-check 24
+gate_begin game-mode-desktop-e2e-vm-check 25
 
 FRESCOD_BIN="$ROOT/frescod/target/$TARGET/release/frescod"
 FORUM_WM_BIN="$ROOT/forum-wm/target/$TARGET/release/forum-wm"
@@ -1809,6 +1811,144 @@ if [ "$EXP_SW2_OK" -eq 1 ] && [ "$EXP_EARLY_OK" -eq 1 ] && [ "$EXP_REVOKED_OK" -
     ok_step multi_window_focus_lost_debounce_expires "Super+Tab->$SURF2_ID held at +0.5s then auto-revoked after 2.5s debounce ('$EXP_CTL', stutter active=false)"
 else
     fail_step multi_window_focus_lost_debounce_expires "sw2=$EXP_SW2_OK early=$EXP_EARLY_OK revoked=$EXP_REVOKED_OK('$EXP_CTL') early_st=$(cat "$LOGS/stutter-mw-exp-early.log" 2>/dev/null) done_st=$(cat "$LOGS/stutter-mw-exp-done.log" 2>/dev/null)"
+fi
+
+# Step 5g2: Fullscreen Super+Tab escape/restore + per-space zoom persistence across Super+2 / Super+1
+log_step "testing fullscreen Super+Tab escape/restore and per-space zoom restore across Super+2 / Super+1"
+wait_surfaces_count 2 || true
+RELOAD_FS_BASE="$(count_log_matches 'forum-wm: reloaded config' "$LOGS/forum-wm-1.log")"
+write_forum_toml <<'EOF'
+# multi-window fullscreen escape and per-space zoom restore check
+game_mode_hud = false
+game_mode_auto_detect = true
+game_mode_consented_hints = ["org.atrium.gm-u0"]
+EOF
+FS_RELOAD_OK=0
+if wait_log_matches_gt 'forum-wm: reloaded config' "$RELOAD_FS_BASE" "$LOGS/forum-wm-1.log" 30; then
+    FS_RELOAD_OK=1
+fi
+
+if ! FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl surfaces 2>/dev/null | grep -q '^\* *1 '; then
+    /usr/local/bin/gm-desktop-probe --inject-keys "$FRE_INJ_SOCK" "KEY 0x2b 1 0x08" "KEY 0x2b 0 0x08" >"$LOGS/inject-fs-prefoc1.log" 2>&1 || true
+fi
+wait_surfaces_focus 2 1 || true
+
+FS_ZOOM_ON_BASE="$(count_log_matches 'forum-wm: zoom ON (fullscreen)' "$LOGS/forum-wm-1.log")"
+/usr/local/bin/gm-desktop-probe --inject-keys "$FRE_INJ_SOCK" "KEY 0x09 1 0x08" "KEY 0x09 0 0x08" >"$LOGS/inject-fs-sf-on.log" 2>&1 || true
+FS_ZOOM_ON_OK=0
+if wait_log_matches_gt 'forum-wm: zoom ON (fullscreen)' "$FS_ZOOM_ON_BASE" "$LOGS/forum-wm-1.log" 40; then
+    FS_ZOOM_ON_OK=1
+fi
+
+FS_AUTO_ON_OK=0
+FS_AUTO_ON_CTL=""
+i=0
+while [ $i -lt 40 ]; do
+    FS_AUTO_ON_CTL="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+    /usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-fs-on.log" 2>&1 || true
+    if printf '%s' "$FS_AUTO_ON_CTL" | grep -q '^game-mode active (auto) surface 1 ' \
+       && grep -q '"reachable":true' "$LOGS/stutter-fs-on.log" \
+       && grep -q '"active":true' "$LOGS/stutter-fs-on.log"; then
+        FS_AUTO_ON_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+wait_surfaces_focus 2 1 || true
+sleep 0.3
+
+# Super+Tab must escape fullscreen onto SURF2_ID while debounce holds active
+/usr/local/bin/gm-desktop-probe --inject-keys "$FRE_INJ_SOCK" "KEY 0x2b 1 0x08" "KEY 0x2b 0 0x08" >"$LOGS/inject-fs-tab-esc.log" 2>&1 || true
+FS_ESC_OK=0
+if wait_surfaces_focus 2 "$SURF2_ID"; then
+    FS_ESC_OK=1
+fi
+sleep 0.8
+FS_ESC_HOLD_CTL="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+/usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-fs-esc.log" 2>&1 || true
+FS_ESC_HOLD_OK=0
+if printf '%s' "$FS_ESC_HOLD_CTL" | grep -q '^game-mode active (auto) surface 1 ' \
+   && grep -q '"active":true' "$LOGS/stutter-fs-esc.log"; then
+    FS_ESC_HOLD_OK=1
+fi
+
+# Super+Tab back must restore focus to surface 1 and keep auto fullscreen active
+/usr/local/bin/gm-desktop-probe --inject-keys "$FRE_INJ_SOCK" "KEY 0x2b 1 0x08" "KEY 0x2b 0 0x08" >"$LOGS/inject-fs-tab-ret.log" 2>&1 || true
+FS_RET_OK=0
+if wait_surfaces_focus 2 1; then
+    FS_RET_OK=1
+fi
+sleep 0.4
+FS_RET_CTL="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+/usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-fs-ret.log" 2>&1 || true
+FS_RET_HOLD_OK=0
+if printf '%s' "$FS_RET_CTL" | grep -q '^game-mode active (auto) surface 1 ' \
+   && grep -q '"active":true' "$LOGS/stutter-fs-ret.log"; then
+    FS_RET_HOLD_OK=1
+fi
+
+# Super+2 immediately revokes (< 500 ms); Super+1 restores per-space zoom -> auto-acquires WITHOUT pressing Super+F again
+/usr/local/bin/gm-desktop-probe --inject-keys "$FRE_INJ_SOCK" "KEY 0x1f 1 0x08" "KEY 0x1f 0 0x08" >"$LOGS/inject-fs-sp2.log" 2>&1 || true
+/usr/local/bin/gm-desktop-probe --wait-inactive-ms "$ST_SOCK" 500 >"$LOGS/fs-sp2-wait.log" 2>&1
+FS_SP2_RC=$?
+FS_SP2_CTL="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+
+/usr/local/bin/gm-desktop-probe --inject-keys "$FRE_INJ_SOCK" "KEY 0x1e 1 0x08" "KEY 0x1e 0 0x08" >"$LOGS/inject-fs-sp1.log" 2>&1 || true
+FS_SP1_RESTORE_OK=0
+FS_SP1_CTL=""
+i=0
+while [ $i -lt 50 ]; do
+    FS_SP1_CTL="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+    /usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-fs-sp1.log" 2>&1 || true
+    if printf '%s' "$FS_SP1_CTL" | grep -q '^game-mode active (auto) surface 1 ' \
+       && grep -q '"reachable":true' "$LOGS/stutter-fs-sp1.log" \
+       && grep -q '"active":true' "$LOGS/stutter-fs-sp1.log"; then
+        FS_SP1_RESTORE_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+wait_surfaces_focus 2 1 || true
+FS_ZOOM_OFF_BASE="$(count_log_matches 'forum-wm: zoom OFF' "$LOGS/forum-wm-1.log")"
+/usr/local/bin/gm-desktop-probe --inject-keys "$FRE_INJ_SOCK" "KEY 0x09 1 0x08" "KEY 0x09 0 0x08" >"$LOGS/inject-fs-sf-off.log" 2>&1 || true
+FS_ZOOM_OFF_OK=0
+if wait_log_matches_gt 'forum-wm: zoom OFF' "$FS_ZOOM_OFF_BASE" "$LOGS/forum-wm-1.log" 40; then
+    FS_ZOOM_OFF_OK=1
+fi
+FS_OFF_OK=0
+FS_OFF_CTL=""
+i=0
+while [ $i -lt 40 ]; do
+    FS_OFF_CTL="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+    /usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-fs-off.log" 2>&1 || true
+    if [ "$FS_OFF_CTL" = "game-mode inactive" ] \
+       && grep -q '"active":false' "$LOGS/stutter-fs-off.log"; then
+        FS_OFF_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+# Restore stacked multi-window config (game_mode_hud = false) before Step 5h; Step 5h restores game_mode_hud = true
+RELOAD_FS_RESTORE="$(count_log_matches 'forum-wm: reloaded config' "$LOGS/forum-wm-1.log")"
+write_forum_toml <<'EOF'
+# post-fullscreen multi-window checks
+game_mode_hud = false
+EOF
+wait_log_matches_gt 'forum-wm: reloaded config' "$RELOAD_FS_RESTORE" "$LOGS/forum-wm-1.log" 30 || true
+
+if [ "$FS_RELOAD_OK" -eq 1 ] && [ "$FS_ZOOM_ON_OK" -eq 1 ] && [ "$FS_AUTO_ON_OK" -eq 1 ] \
+   && [ "$FS_ESC_OK" -eq 1 ] && [ "$FS_ESC_HOLD_OK" -eq 1 ] && [ "$FS_RET_OK" -eq 1 ] && [ "$FS_RET_HOLD_OK" -eq 1 ] \
+   && [ "$FS_SP2_RC" -eq 0 ] && [ "$FS_SP2_CTL" = "game-mode inactive" ] \
+   && [ "$FS_SP1_RESTORE_OK" -eq 1 ] && [ "$FS_ZOOM_OFF_OK" -eq 1 ] && [ "$FS_OFF_OK" -eq 1 ]; then
+    ok_step fullscreen_super_tab_escape_and_space_zoom_restore "Super+F->auto; Super+Tab->$SURF2_ID escaped & returned; Super+2 revoked ($(cat "$LOGS/fs-sp2-wait.log")); Super+1 restored zoom & auto-acquired ('$FS_SP1_CTL'); Super+F unzoomed ('$FS_OFF_CTL')"
+else
+    fail_step fullscreen_super_tab_escape_and_space_zoom_restore "rel=$FS_RELOAD_OK z_on=$FS_ZOOM_ON_OK a_on=$FS_AUTO_ON_OK('$FS_AUTO_ON_CTL') esc=$FS_ESC_OK esc_h=$FS_ESC_HOLD_OK('$FS_ESC_HOLD_CTL') ret=$FS_RET_OK ret_h=$FS_RET_HOLD_OK('$FS_RET_CTL') sp2_rc=$FS_SP2_RC('$FS_SP2_CTL') sp1=$FS_SP1_RESTORE_OK('$FS_SP1_CTL') z_off=$FS_ZOOM_OFF_OK off=$FS_OFF_OK('$FS_OFF_CTL')"
 fi
 
 # Step 5h: Space switch (Super+2) and leased window exit (SIGTERM -> window_destroy) revoke immediately

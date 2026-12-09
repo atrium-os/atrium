@@ -1027,6 +1027,8 @@ pub mod daemon {
         /// intent, forum.md §2.3) — a true fullscreen that even covers chrome;
         /// everything else render-gates. `None` = the normal arrangement.
         pub zoomed: Option<u32>,
+        /// Per-space zoom state so switching spaces restores zoom on return.
+        zoomed_spaces: HashMap<usize, u32>,
         /// Documents snapped to a half of the work area (the snap intent). When
         /// any document on the active space is snapped, it enters snap mode
         /// (manual tile: snapped docs show in their halves, the rest gate).
@@ -1119,6 +1121,7 @@ pub mod daemon {
                 registry: AppRegistry::default(),
                 tiled_spaces: HashSet::new(),
                 zoomed: None,
+                zoomed_spaces: HashMap::new(),
                 snapped: HashMap::new(),
                 pip_corner: forum_ctl::Corner::default(),
                 declared_focus: std::cell::Cell::new(0),
@@ -1511,15 +1514,35 @@ pub mod daemon {
         /// compositing); the new space's surfaces are arranged + composited.
         /// Focus resets so `arrange` picks the topmost document there. No-op
         /// (returns `None`) for an out-of-range or already-active space.
+        fn save_active_zoom(&mut self) {
+            if let Some(id) = self.zoomed {
+                self.zoomed_spaces.insert(self.active, id);
+            } else {
+                self.zoomed_spaces.remove(&self.active);
+            }
+        }
+
+        fn restore_active_zoom(&mut self) {
+            self.zoomed = self.zoomed_spaces.get(&self.active).copied();
+        }
+
+        fn clear_zoom_for_surface(&mut self, id: u32) {
+            if self.zoomed == Some(id) {
+                self.zoomed = None;
+            }
+            self.zoomed_spaces.retain(|_, &mut z| z != id);
+        }
+
         pub fn switch_space(&mut self, conn: &mut impl FrescoConn, ws: usize)
             -> io::Result<Option<usize>>
         {
             if ws >= self.spaces || ws == self.active {
                 return Ok(None);
             }
+            self.save_active_zoom();
             self.active = ws;
             self.focus_intent = None; // resolve focus within the newly-active space
-            self.zoomed = None;       // a zoom belonged to the space we left
+            self.restore_active_zoom();
             let now = std::time::Instant::now();
             self.game_mode.on_space_switch_at(now);
             let pill = self.game_mode.hud_pill(now);
@@ -1570,7 +1593,7 @@ pub mod daemon {
             {
                 self.assign_rules.insert(app.to_string(), ws);
             }
-            self.zoomed = self.zoomed.filter(|z| *z != focus); // a moved window can't stay zoomed here
+            self.clear_zoom_for_surface(focus); // a moved window can't stay zoomed here
             self.focus_intent = None; // it left this space; re-resolve focus among the rest
             self.declare(conn, &surfaces)?;
             Ok(Some(focus))
@@ -1906,16 +1929,18 @@ pub mod daemon {
                 .filter(|s| Some(s.surface_id) != hidden_hud)
                 .cloned()
                 .collect();
-            let focus = arrange(&self.screen, &active, self.focus_intent).focus;
+            let focus = self.layout_active(&active).focus;
             let now_zoomed = if self.zoomed == Some(focus) {
                 self.zoomed = None;
                 false
             } else if focus != 0 {
                 self.zoomed = Some(focus);
+                self.focus_intent = Some(focus);
                 true
             } else {
                 false // nothing to zoom
             };
+            self.save_active_zoom();
             self.declare(conn, &surfaces)?;
             Ok(now_zoomed)
         }
@@ -1947,6 +1972,14 @@ pub mod daemon {
                 .collect();
             if members.len() < 2 {
                 return None;
+            }
+            if let Some(fi) = self.focus_intent.filter(|&fi| fi != z) {
+                if let Some(other) = active.iter().find(|d| d.surface_id == fi && d.role == WmRole::Document) {
+                    let other_mon = self.monitor_of(other, &mons);
+                    if other_mon == home || members.contains(&other_mon) {
+                        return None;
+                    }
+                }
             }
             let gaps = if g.gap_mm == 0 {
                 (g.gap, g.gap)
@@ -2109,7 +2142,7 @@ pub mod daemon {
                 return Ok(None);
             }
             self.snapped.insert(focus, snap);
-            self.zoomed = self.zoomed.filter(|z| *z != focus); // snap supersedes zoom for this surface
+            self.clear_zoom_for_surface(focus); // snap supersedes zoom for this surface
             self.declare(conn, &surfaces)?;
             Ok(Some(focus))
         }
@@ -2170,7 +2203,20 @@ pub mod daemon {
                 [m] => return self.layout_on(&self.screen_of(m, true), active, self.focus_intent),
                 _ => {}
             }
-            let focus = resolve_focus(active, self.focus_intent);
+            let focus = if self.focus_intent.is_none() && !active.iter().any(|s| s.role == WmRole::Dialog) {
+                self.zoomed
+                    .filter(|z| active.iter().any(|s| s.surface_id == *z))
+                    .or_else(|| {
+                        active
+                            .iter()
+                            .filter(|s| s.full_screen_on != 0 && s.role == WmRole::Document)
+                            .map(|s| s.surface_id)
+                            .max()
+                    })
+                    .unwrap_or_else(|| resolve_focus(active, None))
+            } else {
+                resolve_focus(active, self.focus_intent)
+            };
             let mut slots = Vec::new();
             for (i, m) in mons.iter().enumerate() {
                 let sub: Vec<WmSurfaceInfo> =
@@ -2246,14 +2292,42 @@ pub mod daemon {
         fn layout_on_roles(&self, screen: &Screen, active: &[WmSurfaceInfo], focus_intent: Option<u32>)
             -> WmDeclareLayoutPayload
         {
+            let focused_other_doc = |fs_id: u32| {
+                focus_intent.is_some_and(|fi| {
+                    self.focus_intent == Some(fi)
+                        && fi != fs_id
+                        && active
+                            .iter()
+                            .any(|s| s.surface_id == fi && s.role == WmRole::Document)
+                })
+            };
             // A window the app put full screen (a slideshow) fills its
-            // monitor alone, as a zoom does (keeping Hud/Notification overlays).
-            if let Some(f) = active.iter().filter(|s| s.full_screen_on != 0 && s.role == WmRole::Document).map(|s| s.surface_id).max() {
-                return Self::fullscreen_with_overlays(screen, active, f);
+            // monitor alone, as a zoom does (keeping Hud/Notification overlays),
+            // unless another document on this monitor is explicitly focused.
+            if let Some(f) = focus_intent
+                .filter(|fi| {
+                    active.iter().any(|s| {
+                        s.surface_id == *fi && s.full_screen_on != 0 && s.role == WmRole::Document
+                    })
+                })
+                .or_else(|| {
+                    active
+                        .iter()
+                        .filter(|s| s.full_screen_on != 0 && s.role == WmRole::Document)
+                        .map(|s| s.surface_id)
+                        .max()
+                })
+            {
+                if !focused_other_doc(f) {
+                    return Self::fullscreen_with_overlays(screen, active, f);
+                }
             }
-            // Zoom wins: the zoomed surface alone fills the whole screen.
+            // Zoom wins: the zoomed surface alone fills the whole screen,
+            // unless another document on this monitor is explicitly focused.
             if let Some(zid) = self.zoomed.filter(|z| active.iter().any(|s| s.surface_id == *z)) {
-                return Self::fullscreen_with_overlays(screen, active, zid);
+                if !focused_other_doc(zid) {
+                    return Self::fullscreen_with_overlays(screen, active, zid);
+                }
             }
             // Snap: if any visible document is snapped, enter snap mode.
             if active.iter().any(|s| s.role == WmRole::Document && self.snapped.contains_key(&s.surface_id)) {
@@ -2486,8 +2560,9 @@ pub mod daemon {
             }
             if let Some(&ws) = self.assignment.get(&id) {
                 if ws != self.active && ws < self.spaces {
+                    self.save_active_zoom();
                     self.active = ws;
-                    self.zoomed = None;
+                    self.restore_active_zoom();
                     let now = std::time::Instant::now();
                     self.game_mode.on_space_switch_at(now);
                     let pill = self.game_mode.hud_pill(now);
@@ -2802,7 +2877,7 @@ pub mod daemon {
                 .map(|s| s.surface_id)
                 .collect();
             docs.sort_unstable();
-            let current = arrange(&self.screen, &active, self.focus_intent).focus;
+            let current = self.layout_active(&active).focus;
             match next_document(&docs, current) {
                 Some(next) if next != current => {
                     self.focus_intent = Some(next);
@@ -5146,6 +5221,203 @@ mod pip_tests {
         assert!(matches!(sent.lock().unwrap().last(), Some(crate::game_mode::WmFrame::Revoke { .. })));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn super_tab_escapes_zoomed_fullscreen_and_restores_on_return() {
+        let mut conn = MockConn {
+            surfaces: vec![
+                surf(1, WmRole::Document),
+                surf(2, WmRole::Document),
+                surf(9, WmRole::Chrome),
+            ],
+            ..Default::default()
+        };
+        let mut wm = Wm::new(screen());
+        // Zoom doc 2 while starting with focus_intent = None.
+        wm.zoomed = Some(2);
+        wm.focus_intent = None;
+        wm.reconcile(&mut conn).unwrap();
+        let l0 = conn.declared.as_ref().unwrap();
+        assert_eq!(l0.focus, 2);
+        assert_eq!(l0.slots.len(), 1, "chrome is gated while zoomed");
+
+        // First Super+Tab from focus_intent = None escapes zoomed doc 2 -> doc 1 + chrome.
+        assert_eq!(wm.cycle_focus(&mut conn).unwrap(), Some(1));
+        let l1 = conn.declared.as_ref().unwrap();
+        assert_eq!(l1.focus, 1);
+        assert!(slot(l1, 9).is_some(), "chrome Bar/Dock restored on Super+Tab away");
+        assert!(
+            conn.rendering.iter().any(|r| r.surface_id == 9 && r.rendering),
+            "chrome un-gated on Super+Tab away"
+        );
+        assert_eq!(wm.zoomed, Some(2), "zoom intent remains remembered on the space");
+
+        // Second Super+Tab cycles back to doc 2 and re-enters zoomed fullscreen.
+        assert_eq!(wm.cycle_focus(&mut conn).unwrap(), Some(2));
+        let l2 = conn.declared.as_ref().unwrap();
+        assert_eq!(l2.focus, 2);
+        assert_eq!(l2.slots.len(), 1, "zoomed fullscreen + chrome gating restored on return");
+    }
+
+    #[test]
+    fn super_tab_and_activate_escape_app_claimed_fullscreen_and_restore_on_return() {
+        let mut conn = MockConn {
+            surfaces: vec![
+                surf(1, WmRole::Document),
+                WmSurfaceInfo { full_screen_on: 10, ..surf(2, WmRole::Document) },
+                surf(9, WmRole::Chrome),
+            ],
+            outputs: vec![mon(0, 10, 0, 1920, 1080)],
+            ..Default::default()
+        };
+        let mut wm = Wm::new(screen());
+        let outs = conn.outputs.clone();
+        wm.set_outputs(&mut conn, outs).unwrap();
+        wm.focus_intent = None;
+        wm.reconcile(&mut conn).unwrap();
+        assert_eq!(conn.declared.as_ref().unwrap().focus, 2);
+        assert_eq!(conn.declared.as_ref().unwrap().slots.len(), 1);
+
+        // Super+Tab escapes app-claimed fullscreen doc 2 -> doc 1 + chrome.
+        assert_eq!(wm.cycle_focus(&mut conn).unwrap(), Some(1));
+        let l1 = conn.declared.as_ref().unwrap();
+        assert_eq!(l1.focus, 1);
+        assert!(slot(l1, 9).is_some(), "chrome restored when Super+Tab escapes app fullscreen");
+
+        // Super+Tab back restores app-claimed fullscreen.
+        assert_eq!(wm.cycle_focus(&mut conn).unwrap(), Some(2));
+        assert_eq!(conn.declared.as_ref().unwrap().focus, 2);
+        assert_eq!(conn.declared.as_ref().unwrap().slots.len(), 1);
+
+        // Programmatic activate(1) also escapes, and activate(2) restores.
+        assert_eq!(wm.activate(&mut conn, 1).unwrap(), Some(1));
+        assert!(slot(conn.declared.as_ref().unwrap(), 9).is_some());
+        assert_eq!(wm.activate(&mut conn, 2).unwrap(), Some(2));
+        assert_eq!(conn.declared.as_ref().unwrap().slots.len(), 1);
+    }
+
+    #[test]
+    fn space_switch_preserves_zoom_per_space_and_restores_on_return() {
+        use std::collections::{HashMap, HashSet};
+        use std::sync::{Arc, Mutex};
+        use std::time::Instant;
+
+        #[derive(Clone)]
+        struct CaptureSink(Arc<Mutex<Vec<crate::game_mode::WmFrame>>>);
+        impl crate::game_mode::ModeramenSink for CaptureSink {
+            fn send(&mut self, frame: &crate::game_mode::WmFrame) -> io::Result<Option<crate::game_mode::WmReply>> {
+                self.0.lock().unwrap().push(frame.clone());
+                Ok(Some(match frame {
+                    crate::game_mode::WmFrame::Acquire(r) => crate::game_mode::WmReply::Granted {
+                        lease_id: r.lease_id,
+                        owner: "alice".into(),
+                        jail_name: "app-game".into(),
+                        jail_gen: 1,
+                    },
+                    crate::game_mode::WmFrame::Heartbeat { lease_id } => crate::game_mode::WmReply::HeartbeatOk { lease_id: *lease_id },
+                    crate::game_mode::WmFrame::FocusLost { lease_id } => crate::game_mode::WmReply::FocusDebounce { lease_id: *lease_id },
+                    crate::game_mode::WmFrame::FocusRegained { lease_id } => crate::game_mode::WmReply::HeartbeatOk { lease_id: *lease_id },
+                    crate::game_mode::WmFrame::Revoke { lease_id } => crate::game_mode::WmReply::Revoked { lease_id: *lease_id },
+                }))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("forum-wm-space-zoom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seat_file = dir.join("active-session");
+        let seat_s = seat_file.to_string_lossy().to_string();
+        portcullis_peer::seat::set_active_at(&seat_s, "alice").unwrap();
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut conn = MockConn {
+            surfaces: vec![
+                WmSurfaceInfo { owner_app: "org.atrium.game".into(), owner_uid: 50001, ..surf(1, WmRole::Document) },
+                surf(2, WmRole::Document),
+                surf(9, WmRole::Chrome),
+            ],
+            outputs: vec![mon(0, 10, 0, 1920, 1080)],
+            ..Default::default()
+        };
+        let mut wm = Wm::new_with_moderamen(screen(), Box::new(CaptureSink(Arc::clone(&sent))));
+        wm.seat_path = Some(seat_s);
+        let outs = conn.outputs.clone();
+        wm.set_outputs(&mut conn, outs).unwrap();
+        wm.assignment.insert(1, 0);
+        wm.assignment.insert(2, 1);
+        wm.apply_game_mode_config(
+            true,
+            false,
+            HashMap::from([("org.atrium.game".into(), crate::game_mode::AppGameModePolicy::Always)]),
+            HashSet::new(),
+        );
+
+        // Zoom doc 1 on space 0 and acquire Game Mode.
+        wm.focus_intent = Some(1);
+        assert!(wm.toggle_zoom(&mut conn).unwrap());
+        assert_eq!(wm.zoomed, Some(1));
+        assert_eq!(conn.declared.as_ref().unwrap().slots.len(), 1);
+        let t0 = Instant::now();
+        assert!(wm.sync_game_mode(&mut conn, t0).unwrap().active);
+
+        // Switch to space 1 -> regular desktop with chrome + doc 2, and Game Mode revoked.
+        wm.switch_space(&mut conn, 1).unwrap();
+        assert_eq!(wm.active, 1);
+        assert_eq!(wm.zoomed, None);
+        assert!(!wm.game_mode.status().active, "space switch revokes Game Mode");
+        assert!(matches!(sent.lock().unwrap().last(), Some(crate::game_mode::WmFrame::Revoke { .. })));
+        let l1 = conn.declared.as_ref().unwrap();
+        assert_eq!(l1.focus, 2);
+        assert!(slot(l1, 9).is_some(), "chrome renders on space 1");
+
+        // Switch back to space 0 -> doc 1 zoom and fullscreen layout restore automatically.
+        wm.switch_space(&mut conn, 0).unwrap();
+        assert_eq!(wm.active, 0);
+        assert_eq!(wm.zoomed, Some(1));
+        let l0 = conn.declared.as_ref().unwrap();
+        assert_eq!(l0.focus, 1);
+        assert_eq!(l0.slots.len(), 1, "doc 1 fullscreen restored on return to space 0");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn super_tab_away_from_spanned_zoom_ends_span_and_restores_on_return() {
+        let mut conn = MockConn {
+            surfaces: vec![surf(1, WmRole::Document), surf(2, WmRole::Document)],
+            ..Default::default()
+        };
+        let mut wm = Wm::new(Screen {
+            rect: WmRect { x: 0, y: 0, w: 3840, h: 1080 },
+            bar_h: 24,
+            dock_h: 48,
+            scale_milli: 1000,
+        });
+        let mons = vec![mon(0, 10, 0, 1920, 1080), mon(1, 11, 1920, 1920, 1080)];
+        conn.outputs = mons.clone();
+        wm.set_outputs(&mut conn, mons).unwrap();
+        wm.set_span_group(&mut conn, &[0, 1], 40, 0).unwrap();
+        wm.focus_new(&mut conn, 1).unwrap();
+        assert!(wm.toggle_zoom(&mut conn).unwrap());
+        assert_eq!(wm.span_groups().1, 1);
+        assert_eq!(conn.spans.last().unwrap().members, vec![10, 11]);
+
+        // Super+Tab away ends the span and reveals doc 2 normally.
+        assert_eq!(wm.cycle_focus(&mut conn).unwrap(), Some(2));
+        assert_eq!(wm.span_groups().1, 0, "span ends while Super+Tab focused doc 2");
+        assert_eq!(conn.spans.last().unwrap().members, Vec::<u64>::new());
+        let l_away = conn.declared.as_ref().unwrap();
+        assert_eq!(l_away.focus, 2);
+
+        // Super+Tab back restores the spanned zoom.
+        assert_eq!(wm.cycle_focus(&mut conn).unwrap(), Some(1));
+        assert_eq!(wm.span_groups().1, 1, "span re-requested when returning to doc 1");
+        assert_eq!(conn.spans.last().unwrap().members, vec![10, 11]);
+        assert_eq!(
+            slot(conn.declared.as_ref().unwrap(), 1),
+            Some(WmRect { x: 0, y: 0, w: 3880, h: 1080 })
+        );
     }
 }
 
