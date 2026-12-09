@@ -43,6 +43,10 @@ pub const MAX_ASSETS: usize = 64;
 pub const MAX_LIBS: usize = 32;
 /// Maximum length of a single private shared library filename in `[output].libs`.
 pub const MAX_LIB_NAME_BYTES: usize = 128;
+/// Maximum number of static libraries in `[output].static_libs`.
+pub const MAX_STATIC_LIBS: usize = 8;
+/// Maximum length of a single static library filename in `[output].static_libs`.
+pub const MAX_STATIC_LIB_NAME_BYTES: usize = 64;
 
 /// Default deterministic `SOURCE_DATE_EPOCH` when a recipe omits it (2023-11-14T22:13:20Z).
 pub const DEFAULT_SOURCE_DATE_EPOCH: u64 = 1_700_000_000;
@@ -143,7 +147,14 @@ pub struct BuildSection {
     pub manifest: String,
     #[serde(default)]
     pub package: Option<String>,
+    #[serde(default)]
     pub bins: Vec<String>,
+    #[serde(default)]
+    pub lib: bool,
+    #[serde(default)]
+    pub soname: Option<String>,
+    #[serde(default)]
+    pub no_std_static: bool,
     #[serde(default)]
     pub features: Vec<String>,
     #[serde(default)]
@@ -187,6 +198,8 @@ pub struct OutputSection {
     pub assets: Vec<AssetCopy>,
     #[serde(default)]
     pub libs: Vec<String>,
+    #[serde(default)]
+    pub static_libs: Vec<String>,
 }
 
 impl Default for OutputSection {
@@ -195,6 +208,7 @@ impl Default for OutputSection {
             strip: true,
             assets: Vec::new(),
             libs: Vec::new(),
+            static_libs: Vec::new(),
         }
     }
 }
@@ -455,6 +469,9 @@ impl Recipe {
                 manifest: opifex::content::MANIFEST.into(),
                 package: None,
                 bins,
+                lib: false,
+                soname: None,
+                no_std_static: false,
                 features: Vec::new(),
                 no_default_features: false,
                 profile: "release".into(),
@@ -712,7 +729,63 @@ impl Recipe {
                 ));
             }
         }
-        if b.bins.is_empty() || b.bins.len() > MAX_BINS {
+        if b.lib {
+            if self.package.kind != "system" {
+                return Err(
+                    "[build].lib = true is only allowed when [package].kind = \"system\"".into(),
+                );
+            }
+            if b.kind != "cargo" {
+                return Err("[build].lib = true is only allowed for \"cargo\" builds".into());
+            }
+        }
+        if b.no_std_static {
+            if self.package.kind != "system" {
+                return Err(
+                    "[build].no_std_static = true is only allowed when [package].kind = \"system\""
+                        .into(),
+                );
+            }
+            if b.kind != "cargo" {
+                return Err(
+                    "[build].no_std_static = true is only allowed for \"cargo\" builds".into(),
+                );
+            }
+        }
+        if b.lib && b.no_std_static {
+            return Err("[build].lib and [build].no_std_static are mutually exclusive".into());
+        }
+        if let Some(soname) = &b.soname {
+            if !b.lib {
+                return Err("[build].soname is only allowed when [build].lib = true".into());
+            }
+            if !is_safe_private_lib_name(soname) {
+                return Err(format!(
+                    "[build].soname {:?}: must be a safe private shared library filename (e.g. libatrium.so.0)",
+                    soname
+                ));
+            }
+            if is_forbidden_base_system_lib(soname) {
+                return Err(format!(
+                    "[build].soname {:?}: base system libraries must never be used as soname",
+                    soname
+                ));
+            }
+        }
+        if b.lib {
+            if !b.bins.is_empty() {
+                return Err(format!(
+                    "[build].lib = true requires empty [build].bins (got {} entries; library recipes must not mix executable binaries and shared libraries)",
+                    b.bins.len()
+                ));
+            }
+            if self.output.libs.is_empty() && self.output.static_libs.is_empty() {
+                return Err(
+                    "[build].lib = true requires at least one entry in [output].libs or [output].static_libs"
+                        .into(),
+                );
+            }
+        } else if b.bins.is_empty() || b.bins.len() > MAX_BINS {
             return Err(format!(
                 "[build].bins: must contain 1..={MAX_BINS} entries (got {})",
                 b.bins.len()
@@ -782,6 +855,11 @@ impl Recipe {
             if b.kind != "cargo" {
                 return Err(
                     "[[build.extra_crates]] is only allowed for \"cargo\" builds".into(),
+                );
+            }
+            if b.lib {
+                return Err(
+                    "[[build.extra_crates]] is not allowed when [build].lib = true".into(),
                 );
             }
             if b.extra_crates.len() > MAX_EXTRA_CRATES {
@@ -912,6 +990,51 @@ impl Recipe {
                 return Err(format!("[output].libs: duplicate library {:?}", lib));
             }
         }
+        let mut seen_static_libs = BTreeSet::new();
+        if !self.output.static_libs.is_empty() {
+            if self.package.kind != "system" {
+                return Err(
+                    "[output].static_libs is only allowed when [package].kind = \"system\"".into(),
+                );
+            }
+            if self.build.kind == "cargo" && !self.build.lib {
+                return Err(
+                    "[output].static_libs requires [build].lib = true for \"cargo\" builds".into(),
+                );
+            }
+            if self.output.static_libs.len() > MAX_STATIC_LIBS {
+                return Err(format!(
+                    "[output].static_libs: {} entries exceeds maximum of {MAX_STATIC_LIBS}",
+                    self.output.static_libs.len()
+                ));
+            }
+            for slib in &self.output.static_libs {
+                if !is_safe_static_lib_name(slib) {
+                    return Err(format!(
+                        "[output].static_libs {:?}: must match `lib[A-Za-z0-9._-]+.a` (<= {MAX_STATIC_LIB_NAME_BYTES} bytes, no `/`, no `..`, no leading `-`)",
+                        slib
+                    ));
+                }
+                if is_forbidden_base_system_static_lib(slib) {
+                    return Err(format!(
+                        "[output].static_libs {:?}: base system static libraries must never be bundled",
+                        slib
+                    ));
+                }
+                if !seen_static_libs.insert(slib.as_str()) {
+                    return Err(format!(
+                        "[output].static_libs: duplicate static library {:?}",
+                        slib
+                    ));
+                }
+                if seen_libs.contains(slib.as_str()) {
+                    return Err(format!(
+                        "[output].static_libs {:?}: collides with [output].libs entry",
+                        slib
+                    ));
+                }
+            }
+        }
         let system_bins: BTreeSet<&str> = if self.package.kind == "system" {
             self.all_bins().into_iter().collect()
         } else {
@@ -959,6 +1082,14 @@ impl Recipe {
                 if seen_libs.contains(lib_name) {
                     return Err(format!(
                         "[output].assets #{}: dst {:?} collides with [output].libs entry {:?}",
+                        i + 1,
+                        a.dst,
+                        lib_name
+                    ));
+                }
+                if seen_static_libs.contains(lib_name) {
+                    return Err(format!(
+                        "[output].assets #{}: dst {:?} collides with [output].static_libs entry {:?}",
                         i + 1,
                         a.dst,
                         lib_name
@@ -1276,6 +1407,50 @@ pub fn is_safe_private_lib_name(name: &str) -> bool {
             .is_some_and(|(stem, ver)| !stem.is_empty() && !ver.is_empty())
 }
 
+/// Safe static archive library filename: matches `lib[A-Za-z0-9._-]+\.a`,
+/// max 64 bytes, no `/`, `\`, `..`, or leading `-`.
+pub fn is_safe_static_lib_name(name: &str) -> bool {
+    if name.len() > MAX_STATIC_LIB_NAME_BYTES
+        || name.starts_with('-')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+    {
+        return false;
+    }
+    let Some(rest) = name.strip_prefix("lib") else {
+        return false;
+    };
+    let Some(stem) = rest.strip_suffix(".a") else {
+        return false;
+    };
+    !stem.is_empty()
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+const BASE_SYSTEM_LIB_STEMS: &[&str] = &[
+    "libc",
+    "libm",
+    "libthr",
+    "libpthread",
+    "librt",
+    "libdl",
+    "libutil",
+    "libkvm",
+    "libgcc_s",
+    "libcompiler_rt",
+    "libsys",
+    "libc++",
+    "libcxxrt",
+    "libstdc++",
+    "libresolv",
+    "libnsl",
+    "libanl",
+    "libcrypt",
+];
+
 /// Return true if `name` (basename or path) refers to a base system shared
 /// library or dynamic linker that bundles must NEVER ship (`opifex.md` §7.5).
 pub fn is_forbidden_base_system_lib(name: &str) -> bool {
@@ -1287,25 +1462,7 @@ pub fn is_forbidden_base_system_lib(name: &str) -> bool {
     {
         return true;
     }
-    const BASE_STEMS: &[&str] = &[
-        "libc",
-        "libm",
-        "libthr",
-        "libpthread",
-        "librt",
-        "libdl",
-        "libutil",
-        "libkvm",
-        "libgcc_s",
-        "libc++",
-        "libcxxrt",
-        "libstdc++",
-        "libresolv",
-        "libnsl",
-        "libanl",
-        "libcrypt",
-    ];
-    for stem in BASE_STEMS {
+    for stem in BASE_SYSTEM_LIB_STEMS {
         let exact = format!("{stem}.so");
         let prefixed = format!("{stem}.so.");
         if base == exact || base.starts_with(&prefixed) {
@@ -1313,6 +1470,104 @@ pub fn is_forbidden_base_system_lib(name: &str) -> bool {
         }
     }
     false
+}
+
+/// Return true if `name` (basename or path) refers to a base system static
+/// archive (`libc.a`, `libm.a`, `libthr.a`, `libgcc.a`, `libcompiler_rt.a`,
+/// `libsys.a`, etc.) that recipes must NEVER bundle or stage.
+pub fn is_forbidden_base_system_static_lib(name: &str) -> bool {
+    let base = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
+    if matches!(
+        base.as_str(),
+        "libsystem.a" | "libgcc.a" | "libgcc_eh.a"
+    ) {
+        return true;
+    }
+    for stem in BASE_SYSTEM_LIB_STEMS {
+        if base == format!("{stem}.a") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Library-level defense-in-depth validation of system-only build/output fields
+/// (`lib`, `soname`, `no_std_static`, `static_libs`) so callers constructing a
+/// [`Recipe`] struct directly cannot bypass `Recipe::from_str` validation.
+pub(crate) fn validate_system_only_build_fields(recipe: &Recipe) -> Result<(), String> {
+    let b = &recipe.build;
+    if b.lib {
+        if recipe.package.kind != "system" {
+            return Err(
+                "[build].lib = true is only allowed when [package].kind = \"system\"".into(),
+            );
+        }
+        if b.kind != "cargo" {
+            return Err("[build].lib = true is only allowed for \"cargo\" builds".into());
+        }
+        if !b.bins.is_empty() {
+            return Err(
+                "[build].lib = true requires empty [build].bins".into(),
+            );
+        }
+        if b.no_std_static {
+            return Err("[build].lib and [build].no_std_static are mutually exclusive".into());
+        }
+        if recipe.output.libs.is_empty() && recipe.output.static_libs.is_empty() {
+            return Err(
+                "[build].lib = true requires at least one entry in [output].libs or [output].static_libs"
+                    .into(),
+            );
+        }
+    }
+    if let Some(soname) = &b.soname {
+        if recipe.package.kind != "system" || !b.lib {
+            return Err(
+                "[build].soname is only allowed when [package].kind = \"system\" and [build].lib = true"
+                    .into(),
+            );
+        }
+        if !is_safe_private_lib_name(soname) || is_forbidden_base_system_lib(soname) {
+            return Err(format!("unsafe or base-system [build].soname {:?}", soname));
+        }
+    }
+    if b.no_std_static {
+        if recipe.package.kind != "system" {
+            return Err(
+                "[build].no_std_static = true is only allowed when [package].kind = \"system\""
+                    .into(),
+            );
+        }
+        if b.kind != "cargo" {
+            return Err(
+                "[build].no_std_static = true is only allowed for \"cargo\" builds".into(),
+            );
+        }
+        if b.lib {
+            return Err("[build].lib and [build].no_std_static are mutually exclusive".into());
+        }
+    }
+    if !recipe.output.static_libs.is_empty() {
+        if recipe.package.kind != "system" {
+            return Err(
+                "[output].static_libs is only allowed when [package].kind = \"system\"".into(),
+            );
+        }
+        if b.kind == "cargo" && !b.lib {
+            return Err(
+                "[output].static_libs requires [build].lib = true for \"cargo\" builds".into(),
+            );
+        }
+        for slib in &recipe.output.static_libs {
+            if !is_safe_static_lib_name(slib) || is_forbidden_base_system_static_lib(slib) {
+                return Err(format!(
+                    "[output].static_libs {:?}: unsafe or base-system static library refused",
+                    slib
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Strict URL validator aligned with `opifex_catalog::source::SourceProvenance`:
@@ -2022,5 +2277,247 @@ bins = ["helper-cli"]
         assert!(Recipe::from_str(&bad_bin_asset, ValidateOpts::default())
             .unwrap_err()
             .contains("collides"));
+    }
+
+    #[test]
+    fn library_and_no_std_static_recipe_validation_and_refusals() {
+        let hex40 = "a".repeat(40);
+        let hex64 = "b".repeat(64);
+
+        // Valid pure library system recipe (`libatrium` shape).
+        let lib_toml = format!(
+            r#"
+[package]
+id = "org.atrium.system.libatrium"
+kind = "system"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "{hex40}"
+lock_sha256 = "{hex64}"
+subdir = "libatrium"
+
+[toolchain]
+layers = ["rust@1.100.0", "c-dev@2026.11"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+lib = true
+soname = "libatrium.so.0"
+bins = []
+target = "aarch64-unknown-freebsd"
+
+[output]
+strip = true
+libs = ["libatrium.so"]
+static_libs = ["libatrium.a"]
+"#
+        );
+        let r = Recipe::from_str(&lib_toml, ValidateOpts::default()).unwrap();
+        assert!(r.build.lib);
+        assert_eq!(r.build.soname.as_deref(), Some("libatrium.so.0"));
+        assert!(r.build.bins.is_empty());
+        assert_eq!(r.output.libs, vec!["libatrium.so"]);
+        assert_eq!(r.output.static_libs, vec!["libatrium.a"]);
+
+        // Omitting `bins` completely also works when `lib = true`.
+        let lib_no_bins_key = lib_toml.replace("bins = []\n", "");
+        assert!(Recipe::from_str(&lib_no_bins_key, ValidateOpts::default()).is_ok());
+
+        // Refusal: `lib = true` on `kind = "app"`.
+        let app_lib = lib_toml
+            .replace("kind = \"system\"", "kind = \"app\"")
+            .replace("lib = true", "manifest = \"atrium.toml\"\nlib = true");
+        assert!(Recipe::from_str(&app_lib, ValidateOpts::default())
+            .unwrap_err()
+            .contains("[build].lib"));
+
+        // Refusal: `lib = true` on non-cargo (`cmake`).
+        let cmake_lib = lib_toml.replace("kind = \"cargo\"", "kind = \"cmake\"");
+        assert!(Recipe::from_str(&cmake_lib, ValidateOpts::default())
+            .unwrap_err()
+            .contains("[build].lib"));
+
+        // Refusal: `lib = true` with empty `bins`, `libs`, and `static_libs`.
+        let empty_lib = lib_toml
+            .replace("libs = [\"libatrium.so\"]\n", "")
+            .replace("static_libs = [\"libatrium.a\"]\n", "");
+        assert!(Recipe::from_str(&empty_lib, ValidateOpts::default())
+            .unwrap_err()
+            .contains("[output].libs or [output].static_libs"));
+
+        // Refusal: `soname` when `lib = false`.
+        let soname_no_lib = lib_toml
+            .replace("lib = true\n", "")
+            .replace("bins = []", "bins = [\"foo\"]");
+        assert!(Recipe::from_str(&soname_no_lib, ValidateOpts::default())
+            .unwrap_err()
+            .contains("[build].soname"));
+
+        // Refusal: base system lib or unsafe path as `soname`.
+        for bad_so in ["libc.so.7", "ld-elf.so.1", "../libevil.so", "notalib.txt"] {
+            let s = lib_toml.replace("libatrium.so.0", bad_so);
+            assert!(
+                Recipe::from_str(&s, ValidateOpts::default()).is_err(),
+                "expected refusal for soname={bad_so:?}"
+            );
+        }
+
+        // Refusal: invalid `static_libs` names, duplicates, >8 entries, asset collision, non-system.
+        for bad_slib in [
+            "atrium.a",
+            "lib.a",
+            "libfoo.so",
+            "../libfoo.a",
+            "lib/foo.a",
+            "libfoo..bar.a",
+            "-libfoo.a",
+            &format!("lib{}.a", "a".repeat(60)),
+        ] {
+            let s = lib_toml.replace("libatrium.a", bad_slib);
+            assert!(
+                Recipe::from_str(&s, ValidateOpts::default()).is_err(),
+                "expected refusal for static_lib={bad_slib:?}"
+            );
+        }
+        let dup_slib = lib_toml.replace(
+            "static_libs = [\"libatrium.a\"]",
+            "static_libs = [\"libatrium.a\", \"libatrium.a\"]",
+        );
+        assert!(Recipe::from_str(&dup_slib, ValidateOpts::default())
+            .unwrap_err()
+            .contains("duplicate static library"));
+        let too_many_slibs = lib_toml.replace(
+            "static_libs = [\"libatrium.a\"]",
+            "static_libs = [\"lib1.a\", \"lib2.a\", \"lib3.a\", \"lib4.a\", \"lib5.a\", \"lib6.a\", \"lib7.a\", \"lib8.a\", \"lib9.a\"]",
+        );
+        assert!(Recipe::from_str(&too_many_slibs, ValidateOpts::default())
+            .unwrap_err()
+            .contains("exceeds maximum"));
+        let collide_asset = format!(
+            "{lib_toml}assets = [{{ src = \"README.md\", dst = \"lib/libatrium.a\" }}]\n"
+        );
+        assert!(Recipe::from_str(&collide_asset, ValidateOpts::default())
+            .unwrap_err()
+            .contains("collides with [output].static_libs"));
+        let app_slib = format!(
+            "{}\n[output]\nstatic_libs = [\"libdemo.a\"]\n",
+            valid_recipe_toml()
+        );
+        assert!(Recipe::from_str(&app_slib, ValidateOpts::default())
+            .unwrap_err()
+            .contains("[output].static_libs"));
+
+        // Valid `no_std_static = true` with `extra_crates` (`hospes` shape).
+        let hospes_toml = format!(
+            r#"
+[package]
+id = "org.atrium.system.hospes"
+kind = "system"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "{hex40}"
+lock_sha256 = "{hex64}"
+subdir = "hospes"
+
+[toolchain]
+layers = ["rust@1.100.0"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+no_std_static = true
+package = "hospes-codec"
+bins = ["hospes-codec"]
+target = "aarch64-unknown-freebsd"
+
+[[build.extra_crates]]
+subdir = "hospes"
+lock_sha256 = "{hex64}"
+package = "hospes-cdm"
+bins = ["hospes-cdm"]
+
+[[build.extra_crates]]
+subdir = "hospes"
+lock_sha256 = "{hex64}"
+package = "sigillum-p11"
+bins = ["sigillum-p11"]
+"#
+        );
+        let hr = Recipe::from_str(&hospes_toml, ValidateOpts::default()).unwrap();
+        assert!(hr.build.no_std_static);
+        assert_eq!(hr.all_bins(), vec!["hospes-codec", "hospes-cdm", "sigillum-p11"]);
+
+        // Refusal: `no_std_static` + `lib = true` mutually exclusive.
+        let both = lib_toml.replace("lib = true", "lib = true\nno_std_static = true");
+        assert!(Recipe::from_str(&both, ValidateOpts::default())
+            .unwrap_err()
+            .contains("mutually exclusive"));
+
+        // Refusal: `no_std_static` on `kind = "app"` or `cmake`.
+        let app_ns = valid_recipe_toml().replace("bins = [\"hello\"]", "no_std_static = true\nbins = [\"hello\"]");
+        assert!(Recipe::from_str(&app_ns, ValidateOpts::default())
+            .unwrap_err()
+            .contains("[build].no_std_static"));
+        let cmake_ns = hospes_toml
+            .replace("kind = \"cargo\"", "kind = \"cmake\"")
+            .replace("package = \"hospes-codec\"\n", "");
+        assert!(Recipe::from_str(&cmake_ns, ValidateOpts::default())
+            .unwrap_err()
+            .contains("[build].no_std_static"));
+
+        // P1-3: `lib = true` with non-empty `bins` MUST fail closed.
+        let lib_with_bins = lib_toml.replace("bins = []", "bins = [\"helper\"]");
+        assert!(Recipe::from_str(&lib_with_bins, ValidateOpts::default())
+            .unwrap_err()
+            .contains("requires empty [build].bins"));
+
+        // P0-2: `libsys.so.7` and `libcompiler_rt.so` blocked in libs/soname.
+        for bad_so in ["libsys.so.7", "libcompiler_rt.so"] {
+            let s1 = lib_toml.replace("libatrium.so.0", bad_so);
+            assert!(
+                Recipe::from_str(&s1, ValidateOpts::default()).is_err(),
+                "expected base-system soname refusal for {bad_so:?}"
+            );
+            let s2 = lib_toml.replace("libs = [\"libatrium.so\"]", &format!("libs = [\"{bad_so}\"]"));
+            assert!(
+                Recipe::from_str(&s2, ValidateOpts::default()).is_err(),
+                "expected base-system lib refusal for {bad_so:?}"
+            );
+        }
+
+        // P0-2: base-system static archives refused in `[output].static_libs`.
+        for bad_a in [
+            "libc.a",
+            "libm.a",
+            "libthr.a",
+            "libgcc.a",
+            "libgcc_s.a",
+            "libcompiler_rt.a",
+            "libsys.a",
+        ] {
+            let s = lib_toml.replace("libatrium.a", bad_a);
+            assert!(
+                Recipe::from_str(&s, ValidateOpts::default())
+                    .unwrap_err()
+                    .contains("base system static libraries"),
+                "expected base-system static lib refusal for {bad_a:?}"
+            );
+        }
+
+        // P0-2: `[output].static_libs` on Cargo recipe with `lib = false` refused.
+        let cargo_no_lib_slib = lib_toml
+            .replace("lib = true\n", "")
+            .replace("soname = \"libatrium.so.0\"\n", "")
+            .replace("bins = []", "bins = [\"tool\"]");
+        assert!(Recipe::from_str(&cargo_no_lib_slib, ValidateOpts::default())
+            .unwrap_err()
+            .contains("requires [build].lib = true"));
     }
 }

@@ -6,8 +6,8 @@
 #
 # Checks:
 #   1. Builds `fabrica` and `opifex` once from `portcullis/Cargo.toml`.
-#   2. Discovers every `recipes/**/recipe.toml` (>= 57 recipes: >= 20 app +
-#      >= 35 system + >= 2 examples) and every `recipes/sets/*.toml` (>= 4 sets).
+#   2. Discovers every `recipes/**/recipe.toml` (>= 83 recipes: >= 20 app +
+#      >= 61 system + >= 2 examples) and every `recipes/sets/*.toml` (>= 11 sets).
 #   3. Validates every discovered recipe with `fabrica check --enforce-license`
 #      and `fabrica jail-plan` (`vnet = new`, `devfs_ruleset = 22`).
 #   4. Verifies every first-party `recipes/org.atrium.*/recipe.toml` against:
@@ -19,6 +19,7 @@
 #        `[app].entry` + `[[workers]].entry` + optional `[roles.app-settings].entry`)
 #        and `<subdir>/Cargo.toml` package/bins/license;
 #      - for `system`: empty `[build].manifest`, `[build].package` + `bins` +
+#        optional `lib`/`soname`/`output.{libs,static_libs}` + `no_std_static` +
 #        `[[build.extra_crates]]` package/bins + version/license parity against
 #        `Cargo.toml`.
 #   5. Validates every `recipes/sets/*.toml` with `fabrica check-set
@@ -45,7 +46,7 @@ REPO=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 PUBLISH_SH="$REPO/portcullis/opifex/catalog-repo/publish.sh"
 
 . "$SCRIPT_DIR/lib/gate.sh"
-gate_begin fabrica-recipes 307
+gate_begin fabrica-recipes 444
 
 WORK=$(mktemp -d)
 HTTPS_PID=""
@@ -109,16 +110,16 @@ recipe_count=$(wc -l < "$WORK/all_recipes.list" | tr -d '[:space:]')
 first_party_count=$(wc -l < "$WORK/first_party.list" | tr -d '[:space:]')
 set_count=$(wc -l < "$WORK/sets.list" | tr -d '[:space:]')
 
-if [ "$recipe_count" -ge 57 ] && [ "$first_party_count" -ge 55 ]; then
+if [ "$recipe_count" -ge 83 ] && [ "$first_party_count" -ge 81 ]; then
     ok "discovered $recipe_count recipes ($first_party_count first-party, $((recipe_count - first_party_count)) examples)"
 else
-    gate_abort "expected >= 57 recipes (>= 55 first-party), found $recipe_count ($first_party_count first-party)"
+    gate_abort "expected >= 83 recipes (>= 81 first-party), found $recipe_count ($first_party_count first-party)"
 fi
 
-if [ "$set_count" -ge 4 ]; then
+if [ "$set_count" -ge 11 ]; then
     ok "discovered $set_count recipe sets under recipes/sets/"
 else
-    gate_abort "expected >= 4 recipe sets under recipes/sets/, found $set_count"
+    gate_abort "expected >= 11 recipe sets under recipes/sets/, found $set_count"
 fi
 
 EXPECTED_CHECKS=$((1 + 2 + recipe_count * 2 + first_party_count * 3 + set_count + 2 + 8 + 11))
@@ -264,19 +265,40 @@ def resolve_field(pkg_val, ws_val):
         return ws_val
     return pkg_val if pkg_val is not None else ws_val
 
-# Verify primary crate Cargo.toml + package + bins + license.
+# Verify primary crate Cargo.toml + package + bins/lib + license.
 primary_dir, primary_toml, primary_ws = resolve_crate(app_dir, rec["build"].get("package"))
 primary_avail_bins = declared_cargo_bins(primary_dir, primary_toml)
-for b in rec["build"]["bins"]:
+for b in rec["build"].get("bins", []):
     if b not in primary_avail_bins:
         raise SystemExit(f"primary bin {b!r} not found in {primary_dir} (available={sorted(primary_avail_bins)})")
+
+if rec["build"].get("lib", False):
+    lib_tbl = primary_toml.get("lib")
+    if lib_tbl is None and not (primary_dir / "src/lib.rs").is_file():
+        raise SystemExit(f"lib=true recipe but {primary_dir} has no [lib] or src/lib.rs")
+    lib_name = (lib_tbl or {}).get("name") or primary_toml["package"]["name"].replace("-", "_")
+    crate_types = set((lib_tbl or {}).get("crate-type", []))
+    out_libs = rec.get("output", {}).get("libs", [])
+    out_static = rec.get("output", {}).get("static_libs", [])
+    if not out_libs and not out_static:
+        raise SystemExit("lib=true recipe must declare output.libs or output.static_libs")
+    for so in out_libs:
+        if "cdylib" not in crate_types:
+            raise SystemExit(f"output.libs {so!r} requires cdylib in {primary_dir}/Cargo.toml (crate-type={sorted(crate_types)})")
+        if so != f"lib{lib_name}.so":
+            raise SystemExit(f"output.libs {so!r} != expected lib{lib_name}.so")
+    for a in out_static:
+        if "staticlib" not in crate_types:
+            raise SystemExit(f"output.static_libs {a!r} requires staticlib in {primary_dir}/Cargo.toml (crate-type={sorted(crate_types)})")
+        if a != f"lib{lib_name}.a":
+            raise SystemExit(f"output.static_libs {a!r} != expected lib{lib_name}.a")
 
 cargo_lic = resolve_field(primary_toml.get("package", {}).get("license"), primary_ws.get("license"))
 if rec["package"]["license"] != cargo_lic:
     raise SystemExit(f"license mismatch: recipe={rec['package']['license']!r} Cargo.toml={cargo_lic!r}")
 
 # Verify every [[build.extra_crates]] entry against its Cargo.toml + bins.
-all_recipe_bins = list(rec["build"]["bins"])
+all_recipe_bins = list(rec["build"].get("bins", []))
 for ec in rec["build"].get("extra_crates", []):
     ec_root = repo / ec["subdir"]
     ec_dir, ec_toml, _ec_ws = resolve_crate(ec_root, ec.get("package"))

@@ -1,0 +1,14 @@
+# Declarative Fabrica recipe set: portcullis-stack
+
+[set]
+name = "portcullis-stack"
+description = "Atrium Portcullis confinement, volume, login, and device-assignment stack matching scripts/deploy-portcullis.sh"
+recipes = [
+  "recipes/org.atrium.system.portcullisd/recipe.toml",
+  "recipes/org.atrium.system.portcullis-cli/recipe.toml",
+  "recipes/org.atrium.system.opifex/recipe.toml",
+  "recipes/org.atrium.system.jaild/recipe.toml",
+  "recipes/org.atrium.system.atrium-volumes/recipe.toml",
+  "recipes/org.atrium.system.ostiarius/recipe.toml",
+  "recipes/org.atrium.system.dispensator/recipe.toml",
+]

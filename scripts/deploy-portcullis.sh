@@ -20,42 +20,81 @@
 #                                  -> atrium-portcullisd-bootstrap
 #   atrium-jaild -> atrium-dispensatord (devices; docs/spec/device-assignment.md)
 #
-#   sh scripts/deploy-portcullis.sh              # deploy + enable + start
+#   sh scripts/deploy-portcullis.sh              # build via Fabrica + deploy + enable + start
+#   FABRICA_BINS=/path/to/bins sh scripts/deploy-portcullis.sh   # deploy prebuilt Fabrica bins
 #   START=0 sh scripts/deploy-portcullis.sh      # install only
 #   EGRESS_IF=vtnet0 sh scripts/deploy-portcullis.sh   # NAT interface, when
 #                     the guest has no default route and several interfaces
 set -u
 EGRESS_IF="${EGRESS_IF:-}"
 case "$EGRESS_IF" in *[!a-z0-9]*) echo "EGRESS_IF must be an interface name" >&2; exit 2;; esac
-BSD="$(cd "$(dirname "$0")/.." && pwd)"
+BSD="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)"
 TARGET="${TARGET:-aarch64-unknown-freebsd}"
-T="$BSD/portcullis/target/$TARGET/release"
-DT="$BSD/dispensator/target/$TARGET/release"
 KEY="$HOME/.ssh/fresco_bsd_ed25519"
 START=${START:-1}
 SSHOPT="-i $KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 g() { ssh $SSHOPT -p 2222 root@localhost "$@"; }
 
-# ── build anything missing ──────────────────────────────────────────
-if [ ! -x "$DT/atrium-dispensatord" ]; then
-    echo "=== building atrium-dispensatord (cross) ==="
-    # The sysroot link flags cloud-vm.sh computes (a plain cargo build has no
-    # FreeBSD libc to link against); CROSS_RUSTFLAGS in the environment wins.
-    case "$TARGET" in x86_64-*) VMARCH=amd64 ;; *) VMARCH=aarch64 ;; esac
-    : "${CROSS_RUSTFLAGS:=$(cd "$BSD" && ARCH=$VMARCH sh -c '. ./scripts/cloud-vm.sh >/dev/null 2>&1; printf %s "$CROSS_RUSTFLAGS"' sh env)}"
-    ( cd "$BSD/dispensator" && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build --release --target "$TARGET" ) || {
-        echo "ABORT: dispensatord cross-build failed"; exit 1; }
-fi
+host_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    elif command -v sha256 >/dev/null 2>&1; then
+        sha256 -q "$1"
+    else
+        echo "ABORT: no SHA-256 tool found (need sha256sum, shasum, or sha256)" >&2
+        return 1
+    fi
+}
+
+FABRICA_WORK=""
+tmpd=""
+cleanup() {
+    if [ -n "$FABRICA_WORK" ] && [ -d "$FABRICA_WORK" ]; then
+        rm -rf "$FABRICA_WORK"
+    fi
+    if [ -n "$tmpd" ] && [ -d "$tmpd" ]; then
+        rm -rf "$tmpd"
+    fi
+}
+trap cleanup EXIT INT TERM
+
+PORTCULLIS_STACK_BINS="atrium-jaild atrium-volumes atrium-volumes-cli atrium-portcullisd-daemon atrium-portcullisd-bootstrap atrium-portcullisd-jclient atrium-portcullisd-aq portcullisd portcullis opifex ostiarius atrium-dispensatord"
+
+# ── build via Fabrica (or reuse prebuilt FABRICA_BINS) ──────────────
 # ★ Cross-build on the HOST, never in the VM (feedback_always_cross_build).
 # portcullis and opifex too: a guest base's older opifex refuses manifests
 # with roles it doesn't know (e.g. [roles.app-settings]), so skipping them
 # leaves the guest unable to install this tree's bundles.
-if [ ! -x "$T/atrium-jaild" ] || [ ! -x "$T/atrium-volumes" ] || [ ! -x "$T/portcullis" ] || [ ! -x "$T/opifex" ]; then
-    echo "=== building missing daemons and tools (cross) ==="
-    ( cd "$BSD/portcullis" && TESSERA_CORE_LIB="$BSD/atrium-tessera/core" \
-        cargo build --release --target "$TARGET" \
-        -p jaild -p atrium-volumes -p portcullisd -p portcullis-cli -p opifex ) || {
-        echo "ABORT: cross-build failed"; exit 1; }
+if [ -n "${FABRICA_BINS:-}" ]; then
+    if [ -L "$FABRICA_BINS" ] || [ ! -d "$FABRICA_BINS" ]; then
+        echo "ABORT: FABRICA_BINS='$FABRICA_BINS' is not an existing real directory (symlinks refused)" >&2
+        exit 1
+    fi
+    BIN_DIR="$FABRICA_BINS"
+    echo "=== reusing prebuilt Fabrica binaries from $BIN_DIR ==="
+else
+    . "$BSD/scripts/lib/fabrica-build.sh"
+    SYSROOT_RESOLVED="$(fabrica_resolve_sysroot "$TARGET" "$BSD")" || {
+        echo "ABORT: could not resolve FreeBSD sysroot for $TARGET" >&2; exit 1; }
+    FABRICA_WORK="$(mktemp -d "${TMPDIR:-/tmp}/deploy-portcullis-fabrica.XXXXXX")" || {
+        echo "ABORT: mktemp -d failed" >&2; exit 1; }
+    chmod 0700 "$FABRICA_WORK" || { echo "ABORT: chmod 0700 failed" >&2; exit 1; }
+    echo "=== building portcullis-stack via Fabrica ($TARGET) ==="
+    fabrica_build_set "$BSD" "$BSD/recipes/sets/portcullis-stack.toml" \
+        "$TARGET" "$SYSROOT_RESOLVED" "$FABRICA_WORK/out" "$FABRICA_WORK/bins" || {
+        echo "ABORT: Fabrica portcullis-stack build failed" >&2; exit 1; }
+    BIN_DIR="$FABRICA_WORK/bins"
+fi
+
+missing_stack=""
+for b in $PORTCULLIS_STACK_BINS; do
+    [ -x "$BIN_DIR/$b" ] || missing_stack="$missing_stack $b"
+done
+if [ -n "$missing_stack" ]; then
+    echo "ABORT: missing portcullis-stack binaries in $BIN_DIR:$missing_stack" >&2
+    exit 1
 fi
 
 # ★ Stop the daemons BEFORE copying. FreeBSD refuses to write a running
@@ -84,17 +123,14 @@ done
 
 echo "=== binaries -> /usr/local/bin ==="
 rc=0
-for b in atrium-jaild atrium-volumes atrium-volumes-cli \
-         atrium-portcullisd-daemon atrium-portcullisd-bootstrap \
-         atrium-portcullisd-jclient atrium-portcullisd-aq \
-         portcullisd portcullis opifex ostiarius; do
-    if [ -x "$T/$b" ]; then
-        if scp $SSHOPT -P 2222 "$T/$b" root@localhost:/usr/local/bin/ >/dev/null 2>&1; then
+for b in $PORTCULLIS_STACK_BINS; do
+    if [ -x "$BIN_DIR/$b" ]; then
+        if scp $SSHOPT -P 2222 "$BIN_DIR/$b" root@localhost:/usr/local/bin/ >/dev/null 2>&1; then
             # Gate on the INPUT landing, not on scp's exit status: assert the
             # bytes AT THE DESTINATION are the bytes we built.
-            want=$(shasum -a 256 "$T/$b" | awk '{print $1}')
+            want=$(host_sha256 "$BIN_DIR/$b")
             got=$(g "sha256 -q /usr/local/bin/$b" 2>/dev/null | tr -d '\r')
-            if [ "$want" = "$got" ]; then
+            if [ -n "$want" ] && [ "$want" = "$got" ]; then
                 printf '  %-34s ok\n' "$b"
             else
                 printf '  %-34s SHA MISMATCH (want %.12s got %.12s)\n' "$b" "$want" "$got"
@@ -103,11 +139,9 @@ for b in atrium-jaild atrium-volumes atrium-volumes-cli \
         else printf '  %-34s COPY FAILED\n' "$b"; rc=1; fi
     else
         printf '  %-34s not built (skipped)\n' "$b"
+        rc=1
     fi
 done
-
-scp $SSHOPT -P 2222 "$DT/atrium-dispensatord" root@localhost:/usr/local/bin/ >/dev/null 2>&1 \
-    && printf '  %-34s ok\n' atrium-dispensatord || { printf '  %-34s COPY FAILED\n' atrium-dispensatord; rc=1; }
 g 'mkdir -p /usr/local/etc/atrium/devices.d' >/dev/null 2>&1
 
 echo "=== rc.d scripts -> /usr/local/etc/rc.d ==="
@@ -224,7 +258,7 @@ g 'mkdir -p /var/lib/atrium/storage/jails/atrium-attach-source &&
 
 g 'chmod 0755 /usr/local/etc/rc.d/atrium-* /usr/local/bin/atrium-* \
               /usr/local/bin/portcullisd /usr/local/bin/portcullis \
-              /usr/local/bin/opifex 2>/dev/null' >/dev/null 2>&1
+              /usr/local/bin/opifex /usr/local/bin/ostiarius 2>/dev/null' >/dev/null 2>&1
 
 [ "$START" = 1 ] || { echo "=== install only (START=0) ==="; exit $rc; }
 

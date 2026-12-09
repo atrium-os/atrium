@@ -13,7 +13,7 @@ license = "MIT OR Apache-2.0"
 [source]
 url = "https://github.com/atrium-os/atrium.git"
 commit = "284dc0374dd3df81a8db92af0abab087c72b2aca"
-lock_sha256 = "d656db0153e2a1f2835abeba1ed915119911451e05cb6bbd8f61ec54e9687f28"
+lock_sha256 = "37b01edc85d593d8b71ade0a17f31014782c57d8ade1ba3011f09daf35f9b441"
 subdir = "prelum"
 source_date_epoch = 1796420283
 
@@ -30,19 +30,19 @@ target = "aarch64-unknown-freebsd"
 
 [[build.extra_crates]]
 subdir = "prelum"
-lock_sha256 = "d656db0153e2a1f2835abeba1ed915119911451e05cb6bbd8f61ec54e9687f28"
+lock_sha256 = "37b01edc85d593d8b71ade0a17f31014782c57d8ade1ba3011f09daf35f9b441"
 package = "prelum-render"
 bins = ["atrium-prelum-render"]
 
 [[build.extra_crates]]
 subdir = "prelum"
-lock_sha256 = "d656db0153e2a1f2835abeba1ed915119911451e05cb6bbd8f61ec54e9687f28"
+lock_sha256 = "37b01edc85d593d8b71ade0a17f31014782c57d8ade1ba3011f09daf35f9b441"
 package = "prelum-ipp"
 bins = ["atrium-prelum-ipp"]
 
 [[build.extra_crates]]
 subdir = "prelum"
-lock_sha256 = "d656db0153e2a1f2835abeba1ed915119911451e05cb6bbd8f61ec54e9687f28"
+lock_sha256 = "37b01edc85d593d8b71ade0a17f31014782c57d8ade1ba3011f09daf35f9b441"
 package = "prelum-browse"
 bins = ["atrium-prelum-browse"]
 

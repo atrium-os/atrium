@@ -33,6 +33,13 @@ fn main() {
         if let Ok(libdir) = env::var("TESSERA_CORE_LIB") {
             println!("cargo:rustc-link-search=native={libdir}");
             println!("cargo:rustc-link-lib=static=tessera_core");
+            // On FreeBSD amd64, libtessera_core compiled with -DBLAKE3_USE_X86=1
+            // uses __builtin_cpu_init/__builtin_cpu_supports, whose runtime
+            // symbols (__cpu_indicator_init/__cpu_model) live in libcompiler_rt.a
+            // rather than libgcc_s.so.1.
+            if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
+                println!("cargo:rustc-link-lib=compiler_rt");
+            }
         }
     } else {
         build_core_for_host();

@@ -13,7 +13,7 @@ license = "MIT OR Apache-2.0"
 [source]
 url = "https://github.com/atrium-os/atrium.git"
 commit = "284dc0374dd3df81a8db92af0abab087c72b2aca"
-lock_sha256 = "cc94b3343012c2b7f4ef1913edab436a7b942c3626260ad637a9e30d85e8e245"
+lock_sha256 = "8700e3b01065ea22c76a9a77a0684ef2fcfa2247d752cad8ecfbdcea31e64965"
 subdir = "crypta"
 source_date_epoch = 1796420283
 
@@ -30,13 +30,13 @@ target = "aarch64-unknown-freebsd"
 
 [[build.extra_crates]]
 subdir = "crypta"
-lock_sha256 = "cc94b3343012c2b7f4ef1913edab436a7b942c3626260ad637a9e30d85e8e245"
+lock_sha256 = "8700e3b01065ea22c76a9a77a0684ef2fcfa2247d752cad8ecfbdcea31e64965"
 package = "crypta-engine"
 bins = ["atrium-crypta-wg", "atrium-crypta-ac"]
 
 [[build.extra_crates]]
 subdir = "crypta"
-lock_sha256 = "cc94b3343012c2b7f4ef1913edab436a7b942c3626260ad637a9e30d85e8e245"
+lock_sha256 = "8700e3b01065ea22c76a9a77a0684ef2fcfa2247d752cad8ecfbdcea31e64965"
 package = "crypta-ctl"
 bins = ["atrium-crypta-ctl", "atrium-vpnctl"]
 

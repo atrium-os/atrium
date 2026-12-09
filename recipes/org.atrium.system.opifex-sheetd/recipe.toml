@@ -13,7 +13,7 @@ license = "MIT OR Apache-2.0"
 [source]
 url = "https://github.com/atrium-os/atrium.git"
 commit = "f6df1a2b9f990d5f4a4c7dea15a12cd9e101a912"
-lock_sha256 = "87bf72db6fea209562ae866194673f07e2e9bf3a62ab58767f1c5a9008c7d58e"
+lock_sha256 = "318bbc119cec64750b390beb6630d29d38d9be09f0b1625eb48c4a52dcbc71a2"
 subdir = "opifex-sheet"
 source_date_epoch = 1796594189
 

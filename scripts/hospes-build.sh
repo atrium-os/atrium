@@ -157,13 +157,41 @@ cdm_check() {
 }
 
 # build_bin TRIPLE PACKAGE: a static no_std Hospes binary.
+# Shipping FreeBSD binaries (hospes-codec, hospes-cdm, sigillum-p11) build
+# hermetically via Fabrica (recipes/org.atrium.system.hospes/recipe.toml) and
+# are staged into hospes/target/<TRIPLE>/release/ for downstream callers.
+# Linux test targets and the test-only hospes-fixture-runner use direct cargo.
 build_bin() {
     triple="$1"; pkg="$2"
-    cd "$H"
-    RUSTFLAGS="-C relocation-model=static -C force-unwind-tables=yes -C target-feature=+crt-static -C linker=rust-lld -C linker-flavor=ld.lld -C link-arg=-static -C link-arg=--no-dynamic-linker -C link-arg=-z -C link-arg=noexecstack" \
-        cargo build --release -p "$pkg" --target "$triple" \
-        -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem \
-        --config 'profile.release.panic="abort"' >&2
+    case "$triple:$pkg" in
+        aarch64-unknown-freebsd:hospes-codec|x86_64-unknown-freebsd:hospes-codec|\
+        aarch64-unknown-freebsd:hospes-cdm|x86_64-unknown-freebsd:hospes-cdm|\
+        aarch64-unknown-freebsd:sigillum-p11|x86_64-unknown-freebsd:sigillum-p11)
+            . "$ROOT/scripts/lib/fabrica-build.sh"
+            _hb_stage="$H/target/$triple/release"
+            (
+                _hb_work="$(mktemp -d "${TMPDIR:-/tmp}/hospes-fabrica.XXXXXX")" || exit 1
+                trap 'rm -rf "$_hb_work"' EXIT INT TERM
+                chmod 0700 "$_hb_work" || exit 1
+                fabrica_build_recipe "$ROOT" \
+                    "$ROOT/recipes/org.atrium.system.hospes/recipe.toml" \
+                    "$triple" none "$_hb_work/out" "$_hb_stage" >&2
+            ) || return $?
+            if [ ! -x "$_hb_stage/$pkg" ]; then
+                echo "hospes-build: Fabrica did not stage $_hb_stage/$pkg" >&2
+                return 1
+            fi
+            echo "$_hb_stage/$pkg"
+            return 0
+            ;;
+    esac
+    (
+        cd "$H"
+        RUSTFLAGS="-C relocation-model=static -C force-unwind-tables=yes -C target-feature=+crt-static -C linker=rust-lld -C linker-flavor=ld.lld -C link-arg=-static -C link-arg=--no-dynamic-linker -C link-arg=-z -C link-arg=noexecstack" \
+            cargo build --release -p "$pkg" --target "$triple" \
+            -Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem \
+            --config 'profile.release.panic="abort"' >&2
+    )
     echo "$H/target/$triple/release/$pkg"
 }
 

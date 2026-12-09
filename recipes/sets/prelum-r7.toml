@@ -1,0 +1,18 @@
+# Declarative Fabrica recipe set: prelum-r7
+
+[set]
+name = "prelum-r7"
+description = "Atrium Prelum desktop IPPS printing cohort matching scripts/prelum-r7-build.sh"
+recipes = [
+  "recipes/org.atrium.scrinium/recipe.toml",
+  "recipes/org.atrium.sheets/recipe.toml",
+  "recipes/org.atrium.slides/recipe.toml",
+  "recipes/org.atrium.mail/recipe.toml",
+  "recipes/org.atrium.folium.sanitizer/recipe.toml",
+  "recipes/org.atrium.system.navigator-workers/recipe.toml",
+  "recipes/org.atrium.system.frescod/recipe.toml",
+  "recipes/org.atrium.system.limen/recipe.toml",
+  "recipes/org.atrium.system.prelum-sheet/recipe.toml",
+  "recipes/org.atrium.system.prelum/recipe.toml",
+  "recipes/org.atrium.system.arcad/recipe.toml",
+]

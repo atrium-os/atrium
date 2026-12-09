@@ -14,7 +14,7 @@ license = "MIT OR Apache-2.0"
 [source]
 url = "https://github.com/atrium-os/atrium.git"
 commit = "284dc0374dd3df81a8db92af0abab087c72b2aca"
-lock_sha256 = "9340bccda55434ba58a00e2df9eb395e6f93a21d5737b8c85ed42790f7ebfb49"
+lock_sha256 = "e593ef45647e639668ca49b50622b88e1953069ffdd60ff63980ba996a501758"
 subdir = "artifex"
 source_date_epoch = 1796420283
 

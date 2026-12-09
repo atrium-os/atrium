@@ -23,9 +23,22 @@ VER=0.4.4
 PKGVER=2.004        # the fonts' own version (name table of the 0.4.4 TTFs)
 BLOBS=https://github.com/atrium-os/catalog-blobs/releases/download/fonts-noto-cjk-$PKGVER
 OPIFEX=${OPIFEX:-}
+OPIFEX_FABRICA_WORK=""
+cleanup() {
+    if [ -n "$OPIFEX_FABRICA_WORK" ] && [ -d "$OPIFEX_FABRICA_WORK" ]; then
+        rm -rf "$OPIFEX_FABRICA_WORK"
+    fi
+}
+trap cleanup EXIT INT TERM
 if [ -z "$OPIFEX" ]; then
-    (cd "$ROOT/portcullis" && cargo build -q --bin opifex)
-    OPIFEX=${CARGO_TARGET_DIR:-$ROOT/portcullis/target}/debug/opifex
+    . "$ROOT/scripts/lib/fabrica-build.sh"
+    OPIFEX_FABRICA_WORK="$(mktemp -d "${TMPDIR:-/tmp}/opifex-cjk-fabrica.XXXXXX")"
+    chmod 0700 "$OPIFEX_FABRICA_WORK"
+    fabrica_build_recipe "$ROOT" \
+        "$ROOT/recipes/org.atrium.system.opifex/recipe.toml" \
+        host "" "$OPIFEX_FABRICA_WORK/out" "$OPIFEX_FABRICA_WORK/bin" >&2
+    OPIFEX="$OPIFEX_FABRICA_WORK/bin/opifex"
+    [ -x "$OPIFEX" ] || { echo "opifex-cjk-fonts: Fabrica build did not produce $OPIFEX" >&2; exit 1; }
 fi
 mkdir -p "$OUT/dl" "$OUT/incoming"
 

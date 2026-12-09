@@ -1,0 +1,39 @@
+# First-party Atrium system recipe for Atrium boot splash renderer (atrium-splash/).
+#
+# When publishing or building offline, attach a pinned vendor archive
+# (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` / `--vendor-archive`
+# (prepared via `fabrica vendor`).
+
+[package]
+id = "org.atrium.system.atrium-splash"
+kind = "system"
+version = "0.1.0"
+license = "BSD-2-Clause"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "284dc0374dd3df81a8db92af0abab087c72b2aca"
+lock_sha256 = "b9138981295e892ecb7bcb70f5a10b722aab069b72572c1b1b9b440d5b825191"
+subdir = "atrium-splash"
+source_date_epoch = 1796420283
+
+[toolchain]
+layers = ["rust@1.100.0"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+bins = ["atrium-splash"]
+profile = "release"
+target = "aarch64-unknown-freebsd"
+
+[output]
+strip = true
+
+[limits]
+timeout_secs = 1800
+max_output_bytes = 268435456
+max_ram_mb = 4096
+max_procs = 256
+pcpu = 400
+work_disk_mb = 4096

@@ -13,7 +13,7 @@ license = "MIT OR Apache-2.0"
 [source]
 url = "https://github.com/atrium-os/atrium.git"
 commit = "284dc0374dd3df81a8db92af0abab087c72b2aca"
-lock_sha256 = "fd02816ef85e77cdeede97df3dc1a205d19e2aa4fbc7b0239dcf9875cd7759d8"
+lock_sha256 = "d771e8462bfc4605f47e20cf7c0ac8882c2ed9083c1a81a7201b138bb600c035"
 subdir = "navigatord"
 source_date_epoch = 1796420283
 

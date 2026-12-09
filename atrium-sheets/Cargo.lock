@@ -148,6 +148,8 @@ dependencies = [
 name = "atrium-chrome"
 version = "0.1.0"
 dependencies = [
+ "fresco-client",
+ "fresco-protocol",
  "pergola",
 ]
 
@@ -1267,6 +1269,7 @@ name = "monstrator"
 version = "0.1.0"
 dependencies = [
  "aqueduct",
+ "atrium-chrome",
  "atrium-links",
  "fresco-client",
  "fresco-protocol",

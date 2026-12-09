@@ -1,0 +1,49 @@
+# First-party Atrium system recipe for Peregrinus sandbox launcher, packer, and wrapper tools (peregrinus/).
+#
+# When publishing or building offline, attach a pinned vendor archive
+# (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` / `--vendor-archive`
+# (prepared via `fabrica vendor`).
+
+[package]
+id = "org.atrium.system.peregrinus"
+kind = "system"
+version = "0.1.0"
+license = "MIT"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "96cd9510efa8a9f1552cb44f32d69e7373522bc1"
+lock_sha256 = "11e7d5783dfd56b1f853864d43b3966e05ff4c47dc717f0c991e1e2f73f3ec26"
+subdir = "peregrinus/peregrinus-launch"
+source_date_epoch = 1796615730
+
+[toolchain]
+layers = ["rust@1.100.0", "c-dev@2026.11"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+bins = ["launch", "vaahana-worker"]
+profile = "release"
+target = "aarch64-unknown-freebsd"
+
+[[build.extra_crates]]
+subdir = "peregrinus/peregrinus-pack"
+lock_sha256 = "93d31e4c97383c3c3a4d752df1ae100cc1a1c7a963c3e18993e61ffbb4771ddb"
+bins = ["peregrinus-pack"]
+
+[[build.extra_crates]]
+subdir = "peregrinus/peregrinus-wrap"
+lock_sha256 = "c4acba580f5c11d054559a9d27fa811361e9cbdff601d55a9f7088715ee9ed1a"
+bins = ["peregrinus-wrap", "peregrinus-wrap-inspect"]
+
+[output]
+strip = true
+
+[limits]
+timeout_secs = 1800
+max_output_bytes = 268435456
+max_ram_mb = 4096
+max_procs = 256
+pcpu = 400
+work_disk_mb = 4096

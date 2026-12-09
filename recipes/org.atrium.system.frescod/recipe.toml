@@ -1,4 +1,4 @@
-# First-party Atrium system recipe for frescod retained-mode scenegraph compositor (frescod/).
+# First-party Atrium system recipe for frescod retained-mode scenegraph compositor and split renderer (frescod/).
 #
 # When publishing or building offline, attach a pinned vendor archive
 # (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` / `--vendor-archive`
@@ -23,7 +23,7 @@ arch = "aarch64"
 
 [build]
 kind = "cargo"
-bins = ["frescod"]
+bins = ["frescod", "fresco-renderer"]
 profile = "release"
 target = "aarch64-unknown-freebsd"
 

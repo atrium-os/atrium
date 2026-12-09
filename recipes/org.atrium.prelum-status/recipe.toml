@@ -17,7 +17,7 @@ license = "MIT OR Apache-2.0"
 [source]
 url = "https://github.com/atrium-os/atrium.git"
 commit = "b60ea3c15f2011ed8592c0933c846e0d2c386d60"
-lock_sha256 = "4615626067509430a06e92f0b659190a90bb365526bcd65eccedab194de2fe22"
+lock_sha256 = "04e5b4c655ef756bd96dfe828132bdc6a81b05cc63eed6770a48d4a2b031e0ce"
 subdir = "prelum-status"
 source_date_epoch = 1796585987
 

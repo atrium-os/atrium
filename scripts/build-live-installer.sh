@@ -28,6 +28,8 @@
 #   --root-image <PATH>     Prebuilt root filesystem image (required with --root-fs tessera)
 #   --loader <PATH>         Override path to loader_lua.efi / loader.efi
 #   --payload-tar <PATH>    Use prebuilt base OS tarball for /atrium/install-payload
+#   --fabrica-bins <DIR>    Stage Fabrica-built userspace binaries from DIR (env: FABRICA_BINS)
+#   --build-fabrica         Build recipes/sets/live-installer.toml via Fabrica and stage from it
 #   -h, --help              Show this help text
 set -eu
 
@@ -55,6 +57,9 @@ ROOT_IMAGE=""
 LOADER_PATH="${LOADER_PATH:-}"
 PAYLOAD_TAR="${PAYLOAD_TAR:-}"
 PAYLOAD_TAR_SET=0
+FABRICA_BINS="${FABRICA_BINS:-}"
+FABRICA_BINS_FLAG_SET=0
+BUILD_FABRICA=0
 
 usage() {
     awk 'NR >= 2 && !/^#/ { exit } NR >= 2 { print }' "$0"
@@ -159,6 +164,16 @@ while [ "$#" -gt 0 ]; do
             PAYLOAD_TAR_SET=1
             shift
             ;;
+        --fabrica-bins)
+            [ "$#" -ge 2 ] || die "--fabrica-bins requires a directory path"
+            [ -n "$2" ] || die "--fabrica-bins requires a non-empty directory path"
+            FABRICA_BINS="$2"
+            FABRICA_BINS_FLAG_SET=1
+            shift
+            ;;
+        --build-fabrica)
+            BUILD_FABRICA=1
+            ;;
         -h|--help)
             usage
             exit 0
@@ -193,6 +208,10 @@ if [ "$FROM_STAGE_SET" -eq 1 ]; then
         || die "--from-stage cannot be combined with --stage-dir"
     [ "$PAYLOAD_TAR_SET" -eq 0 ] && [ -z "$PAYLOAD_TAR" ] \
         || die "--from-stage cannot be combined with --payload-tar"
+    [ "$BUILD_FABRICA" -eq 0 ] \
+        || die "--from-stage cannot be combined with --build-fabrica"
+    [ "$FABRICA_BINS_FLAG_SET" -eq 0 ] \
+        || die "--from-stage cannot be combined with --fabrica-bins"
 
     [ -d "$FROM_STAGE" ] || die "--from-stage directory not found: $FROM_STAGE"
     STAGE="$FROM_STAGE"
@@ -305,6 +324,12 @@ if [ "$FROM_STAGE_SET" -eq 1 ]; then
     OWNED_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/atrium-live-imgwork.XXXXXX")"
     IMG_WORK="$OWNED_TMP_DIR"
 else
+    if [ "$BUILD_FABRICA" -eq 1 ] && [ -n "$FABRICA_BINS" ]; then
+        die "--build-fabrica cannot be combined with --fabrica-bins / FABRICA_BINS"
+    fi
+    if [ -n "$FABRICA_BINS" ] && { [ -L "$FABRICA_BINS" ] || [ ! -d "$FABRICA_BINS" ]; }; then
+        die "--fabrica-bins must be an existing real directory (symlinks refused): $FABRICA_BINS"
+    fi
     if [ -n "$STAGE_DIR" ]; then
         mkdir -p "$STAGE_DIR"
         STAGE="$STAGE_DIR"
@@ -667,21 +692,112 @@ for bundle_name in atrium-core atrium-text; do
     fi
 done
 
-# ── 6. Stage cross-built userspace binaries ──
+# ── 6. Stage cross-built userspace binaries (Fabrica-first, legacy fallback) ──
+FABRICA_BINS_SOURCE="auto"
+if [ "$BUILD_FABRICA" -eq 1 ]; then
+    [ -f "$ROOT/scripts/lib/fabrica-build.sh" ] \
+        || die "--build-fabrica requires $ROOT/scripts/lib/fabrica-build.sh"
+    . "$ROOT/scripts/lib/fabrica-build.sh"
+    _live_sysroot="$(fabrica_resolve_sysroot "$ARCH" "$ROOT")" \
+        || die "--build-fabrica could not resolve FreeBSD $ARCH sysroot (set SYSROOT)"
+    if [ -n "${TESSERA_CORE_LIB:-}" ]; then
+        [ -f "$TESSERA_CORE_LIB/libtessera_core.a" ] \
+            || die "TESSERA_CORE_LIB='$TESSERA_CORE_LIB' is missing libtessera_core.a"
+        _live_tcore="$TESSERA_CORE_LIB"
+    else
+        _live_tcore="$IMG_WORK/tessera-core"
+        fabrica_build_tessera_core "$ROOT" "$RUST_TARGET" "$_live_sysroot" "$_live_tcore" \
+            || die "--build-fabrica failed to cross-build libtessera_core.a"
+    fi
+    fabrica_build_set "$ROOT" "$ROOT/recipes/sets/live-installer.toml" \
+        "$RUST_TARGET" "$_live_sysroot" \
+        "$IMG_WORK/fabrica-out" "$IMG_WORK/fabrica-bins" "" "$_live_tcore" \
+        || die "--build-fabrica failed for recipes/sets/live-installer.toml"
+    FABRICA_BINS="$IMG_WORK/fabrica-bins"
+    FABRICA_BINS_SOURCE="build-fabrica"
+elif [ -n "$FABRICA_BINS" ]; then
+    FABRICA_BINS_SOURCE="fabrica-bins:$FABRICA_BINS"
+fi
+
 STAGED_BINS=0
+STAGED_FABRICA_BINS=0
+STAGED_LEGACY_BINS=0
 MISSING_BINS=""
+BOOTSTRAP_FABRICA_BINS="${ATRIUM_FABRICA_BUILD:-$ROOT/.bootstrap-state/fabrica}/fabrica-bins"
+if [ "$ARCH" = "arm64" ]; then
+    EXPECTED_ELF_ARCH="ARM aarch64"
+else
+    EXPECTED_ELF_ARCH="x86-64"
+fi
+
+verify_staged_elf_arch() {
+    _vpath="$1"
+    _vsrc_label="$2"
+    if command -v file >/dev/null 2>&1; then
+        _vinfo="$(file "$_vpath" 2>/dev/null || true)"
+        case "$_vinfo" in
+            *"ELF 64-bit"*"$EXPECTED_ELF_ARCH"*) ;;
+            *)
+                die "cross-arch or non-ELF binary rejected from $_vsrc_label: $_vpath (expected ELF 64-bit $EXPECTED_ELF_ARCH for --arch $ARCH; got: $_vinfo)"
+                ;;
+        esac
+    fi
+}
+
 stage_bin() {
     _name="$1"
-    _src="$2"
+    _legacy_src="$2"
     _req="$3"
-    if [ -f "$_src" ]; then
-        cp "$_src" "$ROOT_STAGE/usr/local/bin/$_name"
+    _chosen=""
+    _from_fabrica=0
+    _src_label=""
+
+    if [ -n "$FABRICA_BINS" ]; then
+        if [ -f "$FABRICA_BINS/$_name" ] && [ ! -L "$FABRICA_BINS/$_name" ]; then
+            _chosen="$FABRICA_BINS/$_name"
+            _from_fabrica=1
+            _src_label="fabrica-bins"
+        fi
+    else
+        if [ -f "$ROOT/build/fabrica-bins-$ARCH/$_name" ] && [ ! -L "$ROOT/build/fabrica-bins-$ARCH/$_name" ]; then
+            _chosen="$ROOT/build/fabrica-bins-$ARCH/$_name"
+            _from_fabrica=1
+            _src_label="build/fabrica-bins-$ARCH"
+        elif [ "$ARCH" = "arm64" ] && [ -f "$ROOT/build/fabrica-bins/$_name" ] && [ ! -L "$ROOT/build/fabrica-bins/$_name" ]; then
+            _chosen="$ROOT/build/fabrica-bins/$_name"
+            _from_fabrica=1
+            _src_label="build/fabrica-bins"
+        elif [ "$ARCH" = "arm64" ] && [ -f "$BOOTSTRAP_FABRICA_BINS/$_name" ] && [ ! -L "$BOOTSTRAP_FABRICA_BINS/$_name" ]; then
+            _chosen="$BOOTSTRAP_FABRICA_BINS/$_name"
+            _from_fabrica=1
+            _src_label="bootstrap fabrica-bins"
+        elif [ "$BUILD_FABRICA" -eq 0 ] && [ -f "$_legacy_src" ]; then
+            _chosen="$_legacy_src"
+            _from_fabrica=0
+            _src_label="legacy target"
+        fi
+    fi
+
+    if [ -n "$_chosen" ]; then
+        if [ "$_from_fabrica" -eq 1 ]; then
+            verify_staged_elf_arch "$_chosen" "$_src_label"
+        fi
+        cp "$_chosen" "$ROOT_STAGE/usr/local/bin/$_name"
         chmod 0755 "$ROOT_STAGE/usr/local/bin/$_name"
         STAGED_BINS=$((STAGED_BINS + 1))
+        if [ "$_from_fabrica" -eq 1 ]; then
+            STAGED_FABRICA_BINS=$((STAGED_FABRICA_BINS + 1))
+        else
+            STAGED_LEGACY_BINS=$((STAGED_LEGACY_BINS + 1))
+        fi
     else
         MISSING_BINS="${MISSING_BINS} ${_name}"
-        if [ "$_req" = "1" ] && [ "$DRY_RUN" -eq 0 ] && [ "$STAGE_ONLY" -eq 0 ]; then
-            die "missing cross-built binary for $RUST_TARGET: $_src"
+        if [ "$BUILD_FABRICA" -eq 1 ]; then
+            die "--build-fabrica did not produce binary for $RUST_TARGET: $_name"
+        elif [ -n "$FABRICA_BINS" ] && [ "$_req" = "1" ]; then
+            die "missing required binary for $RUST_TARGET in --fabrica-bins ($FABRICA_BINS): $_name"
+        elif [ "$_req" = "1" ] && [ "$DRY_RUN" -eq 0 ] && [ "$STAGE_ONLY" -eq 0 ]; then
+            die "missing cross-built binary for $RUST_TARGET: $_name (checked Fabrica bins and $_legacy_src)"
         fi
     fi
 }
@@ -914,6 +1030,9 @@ oobe_rc_staged=${OOBE_RC_STAGED}
 atrium_core_spv=${CORE_SPV_COUNT}
 atrium_text_spv=${TEXT_SPV_COUNT}
 staged_binaries=${STAGED_BINS}
+staged_fabrica_binaries=${STAGED_FABRICA_BINS}
+staged_legacy_binaries=${STAGED_LEGACY_BINS}
+fabrica_bins_source=${FABRICA_BINS_SOURCE}
 missing_binaries=${MISSING_BINS:-none}
 payload=${PAYLOAD_NAME}
 payload_sha256=${PAYLOAD_SHA}
@@ -928,7 +1047,8 @@ if [ "$DRY_RUN" -eq 1 ] || [ "$STAGE_ONLY" -eq 1 ]; then
     printf '  Safe graphics:   atrium_bootfb_load="YES", FRESCOD_SCANOUT=bootfb (atrium_gpu_* excluded)\n'
     printf '  Shader bundles:  atrium-core (%s .spv), atrium-text (%s .spv)\n' "$CORE_SPV_COUNT" "$TEXT_SPV_COUNT"
     printf '  Payload:         %s (sha256=%s, verified)\n' "$PAYLOAD_NAME" "$PAYLOAD_SHA"
-    printf '  Binaries staged: %s (missing in dry-run:%s)\n' "$STAGED_BINS" "${MISSING_BINS:- none}"
+    printf '  Binaries staged: %s (fabrica=%s, legacy=%s, source=%s, missing:%s)\n' \
+        "$STAGED_BINS" "$STAGED_FABRICA_BINS" "$STAGED_LEGACY_BINS" "$FABRICA_BINS_SOURCE" "${MISSING_BINS:- none}"
     if [ -n "$STAGE_DIR" ]; then
         printf '  Stage directory: %s\n' "$STAGE"
     fi

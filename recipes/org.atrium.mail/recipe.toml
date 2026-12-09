@@ -14,7 +14,7 @@ license = "MIT OR Apache-2.0"
 [source]
 url = "https://github.com/atrium-os/atrium.git"
 commit = "cad1fe651181546e873b7c73b4485f4124fb088a"
-lock_sha256 = "2f7d00554e71ac2cda31ef698e2835a01107a2d3f39264f78dd10bc089e07415"
+lock_sha256 = "60ee150deb4919187b1d96e17939ffb1a84e90e254a036b324e2d0e7cecf212b"
 subdir = "mail/atrium-mail"
 source_date_epoch = 1796738810
 
@@ -31,7 +31,7 @@ target = "aarch64-unknown-freebsd"
 
 [[build.extra_crates]]
 subdir = "mail/mail-parse"
-lock_sha256 = "4dddedecfa69c33ee04e1d4fb497f0e1f9e87037ea638d9a8f615d712166399b"
+lock_sha256 = "93644616d7deef440589786cbd4491c7eaaba73fb0c477d6ea08a11788c7708b"
 bins = ["mail-parse-jail"]
 
 [[build.extra_crates]]
@@ -41,7 +41,7 @@ bins = ["mail-sync-worker"]
 
 [[build.extra_crates]]
 subdir = "mail/mail-office-copy"
-lock_sha256 = "9d5164cc65b4978724332a55d637d3582c30ab6cdccec9c5a4d0a25c23264b16"
+lock_sha256 = "063509e7cde04ec1a26994bfdb9b36f3042afc21217ec909e8e05623859e308c"
 bins = ["mail-office-copy"]
 
 [output]

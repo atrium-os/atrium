@@ -918,6 +918,7 @@ dependencies = [
  "navigator-dom",
  "navigator-image",
  "officina-core",
+ "officina-diagram",
  "officina-grid",
  "officina-pict",
  "officina-shapes",
@@ -935,6 +936,16 @@ dependencies = [
 [[package]]
 name = "officina-core"
 version = "0.1.0"
+
+[[package]]
+name = "officina-diagram"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "officina-core",
+ "officina-shapes",
+ "officina-text",
+]
 
 [[package]]
 name = "officina-draw"
@@ -961,6 +972,7 @@ dependencies = [
  "folium-font",
  "folium-syntax",
  "navigator-image",
+ "officina-diagram",
  "officina-draw",
  "officina-slides",
  "officina-text",
@@ -984,6 +996,7 @@ name = "officina-slides"
 version = "0.1.0"
 dependencies = [
  "officina-core",
+ "officina-diagram",
  "officina-shapes",
  "officina-text",
 ]

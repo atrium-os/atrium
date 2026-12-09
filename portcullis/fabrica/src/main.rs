@@ -8,16 +8,17 @@
 //! - `fabrica build <recipe.toml> [--source-dir <dir> | --source-archive <tar> | --source-checkout <repo>]
 //!      [--vendor-dir <dir> | --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>]
 //!      [--manifest-dir <dir>] [--patch-dir <dir>] --out <dir>
-//!      [--sysroot <dir>] [--target <triple>] [--build-std] [--tessera-core-lib <dir>]
+//!      [--sysroot <dir>] [--target <triple|host>] [--build-std] [--tessera-core-lib <dir>]
 //!      [--cargo-target-cache <dir>] [--enforce-license] [--allow-file-url] [--keep-work]
 //!      [--jail] [--jaild-socket <path>]`
 //! - `fabrica build-set <set.toml> --source-checkout <repo>
 //!      [--vendor-dir <dir> | --vendor-archive <tar>] --out <dir> [--stage-bin-dir <dir>]
-//!      [--sysroot <dir>] [--target <triple>] [--build-std] [--tessera-core-lib <dir>]
-//!      [--cargo-target-cache <dir>] [--only <id1,id2>] [--enforce-license] [--allow-file-url]`
+//!      [--stage-lib-dir <dir>] [--sysroot <dir>] [--target <triple|host>] [--build-std]
+//!      [--tessera-core-lib <dir>] [--cargo-target-cache <dir>] [--only <id1,id2>]
+//!      [--enforce-license] [--allow-file-url]`
 //! - `fabrica repro-check <recipe.toml> [--source-dir <dir> | --source-archive <tar> | --source-checkout <repo>]
 //!      [--vendor-dir <dir> | --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>]
-//!      [--manifest-dir <dir>] [--patch-dir <dir>] [--sysroot <dir>] [--target <triple>]
+//!      [--manifest-dir <dir>] [--patch-dir <dir>] [--sysroot <dir>] [--target <triple|host>]
 //!      [--build-std] [--tessera-core-lib <dir>] [--enforce-license] [--allow-file-url]`
 //! - `fabrica provenance <recipe.toml> [--out <file>] [--enforce-license]`
 //! - `fabrica rebuild-release <release.toml> [--source-dir <dir>]
@@ -57,9 +58,9 @@ fn usage() -> &'static str {
      \tfabrica check <recipe.toml> [--enforce-license] [--allow-file-url]\n\
      \tfabrica check-set <set.toml> [--enforce-license] [--allow-file-url]\n\
      \tfabrica vendor <recipe.toml | set.toml> --source-checkout <repo> --out <vendor-dir> [--archive <out.tar.gz>] [--allow-file-url]\n\
-     \tfabrica build <recipe.toml> [--source-dir <dir> | --source-archive <tar> | --source-checkout <repo>] [--vendor-dir <dir> | --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>] [--manifest-dir <dir>] [--patch-dir <dir>] --out <dir> [--sysroot <dir>] [--target <triple>] [--build-std] [--tessera-core-lib <dir>] [--cargo-target-cache <dir>] [--enforce-license] [--allow-file-url] [--keep-work] [--jail] [--jaild-socket <path>]\n\
-     \tfabrica build-set <set.toml> --source-checkout <repo> [--vendor-dir <dir> | --vendor-archive <tar>] --out <dir> [--stage-bin-dir <dir>] [--sysroot <dir>] [--target <triple>] [--build-std] [--tessera-core-lib <dir>] [--cargo-target-cache <dir>] [--only <id1,id2>] [--enforce-license] [--allow-file-url]\n\
-     \tfabrica repro-check <recipe.toml> [--source-dir <dir> | --source-archive <tar> | --source-checkout <repo>] [--vendor-dir <dir> | --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>] [--manifest-dir <dir>] [--patch-dir <dir>] [--sysroot <dir>] [--target <triple>] [--build-std] [--tessera-core-lib <dir>] [--enforce-license] [--allow-file-url]\n\
+     \tfabrica build <recipe.toml> [--source-dir <dir> | --source-archive <tar> | --source-checkout <repo>] [--vendor-dir <dir> | --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>] [--manifest-dir <dir>] [--patch-dir <dir>] --out <dir> [--sysroot <dir>] [--target <triple|host>] [--build-std] [--tessera-core-lib <dir>] [--cargo-target-cache <dir>] [--enforce-license] [--allow-file-url] [--keep-work] [--jail] [--jaild-socket <path>]\n\
+     \tfabrica build-set <set.toml> --source-checkout <repo> [--vendor-dir <dir> | --vendor-archive <tar>] --out <dir> [--stage-bin-dir <dir>] [--stage-lib-dir <dir>] [--sysroot <dir>] [--target <triple|host>] [--build-std] [--tessera-core-lib <dir>] [--cargo-target-cache <dir>] [--only <id1,id2>] [--enforce-license] [--allow-file-url]\n\
+     \tfabrica repro-check <recipe.toml> [--source-dir <dir> | --source-archive <tar> | --source-checkout <repo>] [--vendor-dir <dir> | --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>] [--manifest-dir <dir>] [--patch-dir <dir>] [--sysroot <dir>] [--target <triple|host>] [--build-std] [--tessera-core-lib <dir>] [--enforce-license] [--allow-file-url]\n\
      \tfabrica provenance <recipe.toml> [--out <file>] [--enforce-license]\n\
      \tfabrica rebuild-release <release.toml> [--source-dir <dir>] [--vendor-dir <dir> | --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>] [--expected-index <file>] --out <dir> [--dev-tag <tag>] [--enforce-license] [--keep-work] [--jail] [--jaild-socket <path>]\n\
      \tfabrica jail-plan <recipe.toml> [--run-id <id>] [--root <path>] [--src <path>] [--vendor <path>] [--work <path>] [--toolchains <path>] [--fstab <path>] [--user <name>] [--allow-file-url]"
@@ -271,6 +272,7 @@ fn cmd_build_set(args: &[String]) -> Result<(), String> {
     let mut vendor_archive: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut stage_bin_dir: Option<PathBuf> = None;
+    let mut stage_lib_dir: Option<PathBuf> = None;
     let mut sysroot: Option<PathBuf> = None;
     let mut target: Option<String> = None;
     let mut build_std = false;
@@ -302,6 +304,10 @@ fn cmd_build_set(args: &[String]) -> Result<(), String> {
             "--stage-bin-dir" => {
                 let v = next_val(args, &mut i, "--stage-bin-dir")?;
                 set_unique_path(&mut stage_bin_dir, v, "--stage-bin-dir")?;
+            }
+            "--stage-lib-dir" => {
+                let v = next_val(args, &mut i, "--stage-lib-dir")?;
+                set_unique_path(&mut stage_lib_dir, v, "--stage-lib-dir")?;
             }
             "--sysroot" => {
                 let v = next_val(args, &mut i, "--sysroot")?;
@@ -364,6 +370,7 @@ fn cmd_build_set(args: &[String]) -> Result<(), String> {
         vendor_archive: vendor_archive.as_deref(),
         out_dir: &out_dir,
         stage_bin_dir: stage_bin_dir.as_deref(),
+        stage_lib_dir: stage_lib_dir.as_deref(),
         cross: cross_opt,
         only: only_vec.as_deref(),
         validate_opts: ValidateOpts {

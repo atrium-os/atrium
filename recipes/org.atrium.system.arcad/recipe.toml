@@ -1,4 +1,4 @@
-# First-party Atrium system recipe for Arca secret store daemon (arca/arcad/).
+# First-party Atrium system recipe for Arca secret store daemon and probe (arca/arcad/).
 #
 # When publishing or building offline, attach a pinned vendor archive
 # (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` / `--vendor-archive`
@@ -12,10 +12,10 @@ license = "MIT OR Apache-2.0"
 
 [source]
 url = "https://github.com/atrium-os/atrium.git"
-commit = "47a782234f3f0710bd537b2ec0f937f542fcd8be"
+commit = "73b1fa99fc6cafc19ff7655029ad8db0521efe51"
 lock_sha256 = "cf97c3e77b31b1dc8e64cc211aa293440edf70a898a7cd6d8e395a9174403c4f"
 subdir = "arca/arcad"
-source_date_epoch = 1796750790
+source_date_epoch = 1796766582
 
 [toolchain]
 layers = ["rust@1.100.0", "c-dev@2026.11"]
@@ -23,7 +23,7 @@ arch = "aarch64"
 
 [build]
 kind = "cargo"
-bins = ["arcad"]
+bins = ["arcad", "arca-probe"]
 profile = "release"
 target = "aarch64-unknown-freebsd"
 

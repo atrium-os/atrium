@@ -14,7 +14,7 @@ license = "MIT OR Apache-2.0"
 [source]
 url = "https://github.com/atrium-os/atrium.git"
 commit = "284dc0374dd3df81a8db92af0abab087c72b2aca"
-lock_sha256 = "36b14c56f8383bd5fb24997c29a4b60240283b173d0c22ecdd78a18535f0a1c5"
+lock_sha256 = "0d9dea1f22166bf7889ca7e92c7d409bde0a99220c25a0c20fa62362166e56e1"
 subdir = "atrium-calendar"
 source_date_epoch = 1796420283
 

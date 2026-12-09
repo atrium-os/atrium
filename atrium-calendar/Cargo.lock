@@ -70,6 +70,8 @@ dependencies = [
 name = "atrium-chrome"
 version = "0.1.0"
 dependencies = [
+ "fresco-client",
+ "fresco-protocol",
  "pergola",
 ]
 
@@ -989,6 +991,7 @@ name = "praeco"
 version = "0.1.0"
 dependencies = [
  "aqueduct",
+ "atrium-listen",
  "fresco-protocol",
  "libc",
  "portcullis-peer",

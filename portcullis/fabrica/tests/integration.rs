@@ -5364,7 +5364,7 @@ bins = ["helperd"]
                     if let Some(pos) = exec.argv.iter().position(|a| a == "--bin") {
                         let bin_name = &exec.argv[pos + 1];
                         let p = rel_dir.join(bin_name);
-                        fs::write(&p, format!("\x7fELF-{bin_name}")).unwrap();
+                        fs::write(&p, minimal_elf64_pie("amd64", bin_name.as_bytes())).unwrap();
                         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
                     }
                     // Create mock procdesc pipe that immediately hits EOF (status 0).
@@ -5567,14 +5567,15 @@ bins = ["cleanbin"]
         }
         fn build_bundle(
             &self,
-            _recipe: &Recipe,
+            recipe: &Recipe,
             _staged: &fetch::StagedInputs,
             _work_root: &Path,
             out_stage: &Path,
         ) -> Result<build::BuildOutput, String> {
             fs::create_dir_all(out_stage.join("bin")).unwrap();
             let b = out_stage.join("bin/cleanbin");
-            fs::write(&b, b"\x7fELFclean").unwrap();
+            let arch = self.override_arch.unwrap_or(&recipe.toolchain.arch);
+            fs::write(&b, minimal_elf64_pie(arch, b"clean")).unwrap();
             fs::set_permissions(&b, fs::Permissions::from_mode(0o755)).unwrap();
             if !self.rogue_rel.is_empty() {
                 let rogue = out_stage.join(self.rogue_rel);
@@ -5780,4 +5781,700 @@ bins = ["cleanbin"]
     })
     .unwrap_err();
     assert!(v_err.contains("must not start with `-`"), "{v_err}");
+}
+
+/// Construct a minimal valid ELF64 little-endian PIE (`ET_DYN`) with 1 `PT_LOAD`
+/// segment matching `arch` (`"amd64"` / `"aarch64"`) for mock-backend tests.
+fn minimal_elf64_pie(arch: &str, tag: &[u8]) -> Vec<u8> {
+    let total = 64 + 56 + tag.len();
+    let mut buf = vec![0u8; total];
+    buf[0..4].copy_from_slice(b"\x7fELF");
+    buf[4] = 2; // ELFCLASS64
+    buf[5] = 1; // ELFDATA2LSB
+    buf[6] = 1; // EV_CURRENT
+    buf[16..18].copy_from_slice(&audit::ELF_TYPE_DYN.to_le_bytes());
+    let machine = match arch {
+        "aarch64" => audit::ELF_MACHINE_AARCH64,
+        _ => audit::ELF_MACHINE_X86_64,
+    };
+    buf[18..20].copy_from_slice(&machine.to_le_bytes());
+    buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    buf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    buf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum = 1
+    // PT_LOAD covering the entire file at vaddr 0
+    buf[64..68].copy_from_slice(&1u32.to_le_bytes()); // p_type = PT_LOAD
+    buf[68..72].copy_from_slice(&5u32.to_le_bytes()); // p_flags = PF_R | PF_X
+    buf[96..104].copy_from_slice(&(total as u64).to_le_bytes()); // p_filesz
+    buf[104..112].copy_from_slice(&(total as u64).to_le_bytes()); // p_memsz
+    buf[120..].copy_from_slice(tag);
+    buf
+}
+
+#[test]
+fn library_cargo_recipe_builds_cdylib_staticlib_soname_repro_and_stage_lib_dir() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("libatrium_demo/src")).unwrap();
+    fs::create_dir_all(repo.join("libdup_demo/src")).unwrap();
+    fs::create_dir_all(repo.join("recipes/org.atrium.system.libdemo")).unwrap();
+    fs::create_dir_all(repo.join("recipes/org.atrium.system.libdup")).unwrap();
+    fs::create_dir_all(repo.join("recipes/sets")).unwrap();
+
+    fs::write(
+        repo.join("libatrium_demo/Cargo.toml"),
+        r#"[package]
+name = "fablib"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "fablib"
+crate-type = ["cdylib", "rlib", "staticlib"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("libatrium_demo/src/lib.rs"),
+        r#"#[no_mangle]
+pub extern "C" fn fablib_version() -> u32 {
+    let _loc = file!();
+    42
+}
+"#,
+    )
+    .unwrap();
+    let lib_lock = "version = 3\n\n[[package]]\nname = \"fablib\"\nversion = \"0.1.0\"\n";
+    fs::write(repo.join("libatrium_demo/Cargo.lock"), lib_lock).unwrap();
+    let lib_lock_sha = fetch::sha256_hex(lib_lock.as_bytes());
+
+    let host_arch = build::host_atrium_arch().unwrap();
+    let lib_recipe_text = format!(
+        r#"[package]
+id = "org.atrium.system.libdemo"
+kind = "system"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "{SAMPLE_COMMIT}"
+lock_sha256 = "{lib_lock_sha}"
+subdir = "libatrium_demo"
+source_date_epoch = 1700000000
+
+[toolchain]
+layers = ["rust@1.100.0", "c-dev@2026.11"]
+arch = "{host_arch}"
+
+[build]
+kind = "cargo"
+lib = true
+soname = "libfablib.so.0"
+bins = []
+
+[output]
+strip = true
+libs = ["libfablib.so"]
+static_libs = ["libfablib.a"]
+"#
+    );
+    fs::write(
+        repo.join("recipes/org.atrium.system.libdemo/recipe.toml"),
+        &lib_recipe_text,
+    )
+    .unwrap();
+    let recipe = Recipe::from_str(&lib_recipe_text, ValidateOpts::default()).unwrap();
+
+    // 1. Two-directory repro-check confirms byte-identical `.so` + `.a` + `system.toml`
+    //    with zero host build-directory path leaks.
+    let stage_opts = StageOpts {
+        source: SourceInput::Checkout(&repo),
+        vendor: VendorInput::None,
+        patch_dir: None,
+        manifest_dir: None,
+        limits: FetchLimits::default(),
+    };
+    let repro = build::repro_check(&recipe, stage_opts, AuditOpts::default()).unwrap();
+    assert_eq!(repro.build1, repro.build2);
+
+    // 2. Full build stages lib/libfablib.so (0644, ET_DYN, DT_SONAME = libfablib.so.0)
+    //    and lib/libfablib.a (0644, valid ar archive), indexed cleanly with system.toml.
+    let out = tmp.path().join("out_lib");
+    fs::create_dir(&out).unwrap();
+    let res = build::build_from_recipe(&recipe, stage_opts, &out, AuditOpts::default()).unwrap();
+    assert_eq!(res.audit.package, repro.package);
+
+    let so_path = out.join("lib/libfablib.so");
+    let a_path = out.join("lib/libfablib.a");
+    assert_eq!(fs::symlink_metadata(&so_path).unwrap().mode() & 0o7777, 0o644);
+    assert_eq!(fs::symlink_metadata(&a_path).unwrap().mode() & 0o7777, 0o644);
+
+    let so_bytes = fs::read(&so_path).unwrap();
+    let so_info = audit::parse_elf64_le(&so_bytes, "lib/libfablib.so").unwrap();
+    assert_eq!(so_info.e_type, audit::ELF_TYPE_DYN);
+    assert_eq!(so_info.machine_arch(), Some(host_arch));
+    assert_eq!(so_info.soname.as_deref(), Some("libfablib.so.0"));
+    assert!(!so_info.has_interp);
+
+    let a_bytes = fs::read(&a_path).unwrap();
+    assert!(a_bytes.starts_with(b"!<arch>\n") && a_bytes.len() > 64);
+
+    let sys_toml: audit::SystemManifest =
+        toml::from_str(&fs::read_to_string(out.join("system.toml")).unwrap()).unwrap();
+    assert!(sys_toml.system.bins.is_empty());
+    assert_eq!(sys_toml.system.libs, vec!["libfablib.so"]);
+    assert_eq!(sys_toml.system.static_libs, vec!["libfablib.a"]);
+
+    let idx_text = fs::read_to_string(out.join(opifex::content::CONTENT_INDEX)).unwrap();
+    let entries = opifex::content::parse_index(&idx_text).unwrap();
+    assert!(entries.iter().any(|e| e.path == "lib/libfablib.so"));
+    assert!(entries.iter().any(|e| e.path == "lib/libfablib.a"));
+    let inv = opifex::inventory::verified(&out, &entries, "lib/libfablib.so")
+        .unwrap()
+        .expect("components.index present");
+    assert!(inv.incomplete.is_empty(), "unexpected partial entries: {:?}", inv.incomplete);
+
+    // 3. `fabrica build-set --stage-lib-dir` stages both `.so` and `.a` with mode 0644
+    //    and SHA-256 parity, and refuses pre-existing files and duplicate lib collisions.
+    let lib_set = repo.join("recipes/sets/libs.toml");
+    fs::write(
+        &lib_set,
+        r#"[set]
+name = "libs-test"
+recipes = ["recipes/org.atrium.system.libdemo/recipe.toml"]
+"#,
+    )
+    .unwrap();
+    let exe = env!("CARGO_BIN_EXE_fabrica");
+    let set_out = tmp.path().join("set_lib_out");
+    let stage_lib_dir = tmp.path().join("staged_libs");
+    let cmd = Command::new(exe)
+        .args([
+            "build-set",
+            lib_set.to_str().unwrap(),
+            "--source-checkout",
+            repo.to_str().unwrap(),
+            "--out",
+            set_out.to_str().unwrap(),
+            "--stage-lib-dir",
+            stage_lib_dir.to_str().unwrap(),
+            "--enforce-license",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cmd.status.success(),
+        "build-set --stage-lib-dir failed: {}",
+        String::from_utf8_lossy(&cmd.stderr)
+    );
+    assert_eq!(
+        fs::symlink_metadata(stage_lib_dir.join("libfablib.so")).unwrap().mode() & 0o7777,
+        0o644
+    );
+    assert_eq!(
+        fs::symlink_metadata(stage_lib_dir.join("libfablib.a")).unwrap().mode() & 0o7777,
+        0o644
+    );
+    assert_eq!(fs::read(stage_lib_dir.join("libfablib.so")).unwrap(), so_bytes);
+    assert_eq!(fs::read(stage_lib_dir.join("libfablib.a")).unwrap(), a_bytes);
+
+    // Pre-existing file in `--stage-lib-dir` fails closed BEFORE compiling.
+    let set_out_exists = tmp.path().join("set_lib_exists_out");
+    let cmd_exists = Command::new(exe)
+        .args([
+            "build-set",
+            lib_set.to_str().unwrap(),
+            "--source-checkout",
+            repo.to_str().unwrap(),
+            "--out",
+            set_out_exists.to_str().unwrap(),
+            "--stage-lib-dir",
+            stage_lib_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!cmd_exists.status.success());
+    assert!(String::from_utf8_lossy(&cmd_exists.stderr).contains("already exists"));
+    assert!(!set_out_exists.exists());
+
+    // Library collision across two recipes fails closed BEFORE compiling.
+    let dup_recipe_text = lib_recipe_text.replace("org.atrium.system.libdemo", "org.atrium.system.libdup");
+    fs::write(
+        repo.join("recipes/org.atrium.system.libdup/recipe.toml"),
+        &dup_recipe_text,
+    )
+    .unwrap();
+    let dup_set = repo.join("recipes/sets/libs-dup.toml");
+    fs::write(
+        &dup_set,
+        r#"[set]
+name = "libs-dup"
+recipes = [
+  "recipes/org.atrium.system.libdemo/recipe.toml",
+  "recipes/org.atrium.system.libdup/recipe.toml",
+]
+"#,
+    )
+    .unwrap();
+    let dup_out = tmp.path().join("dup_lib_out");
+    let dup_stage = tmp.path().join("dup_lib_stage");
+    let cmd_dup = Command::new(exe)
+        .args([
+            "build-set",
+            dup_set.to_str().unwrap(),
+            "--source-checkout",
+            repo.to_str().unwrap(),
+            "--out",
+            dup_out.to_str().unwrap(),
+            "--stage-lib-dir",
+            dup_stage.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!cmd_dup.status.success());
+    assert!(String::from_utf8_lossy(&cmd_dup.stderr).contains("collision"));
+    assert!(!dup_out.exists());
+}
+
+#[test]
+fn no_std_static_workspace_with_extra_crates_builds_and_audits_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("hospes_demo/codec/src")).unwrap();
+    fs::create_dir_all(repo.join("hospes_demo/cdm/src")).unwrap();
+
+    fs::write(
+        repo.join("hospes_demo/Cargo.toml"),
+        r#"[workspace]
+resolver = "2"
+members = ["codec", "cdm"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[profile.release]
+opt-level = 2
+"#,
+    )
+    .unwrap();
+    for (dir, pkg) in [("codec", "mini-codec"), ("cdm", "mini-cdm")] {
+        fs::write(
+            repo.join(format!("hospes_demo/{dir}/Cargo.toml")),
+            format!(
+                r#"[package]
+name = "{pkg}"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "{pkg}"
+path = "src/main.rs"
+test = false
+"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            repo.join(format!("hospes_demo/{dir}/src/main.rs")),
+            format!(
+                r#"#![no_std]
+#![no_main]
+
+use core::panic::PanicInfo;
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {{
+    loop {{}}
+}}
+
+#[no_mangle]
+pub extern "C" fn _start() -> ! {{
+    let _tag = "{pkg}";
+    loop {{}}
+}}
+"#
+            ),
+        )
+        .unwrap();
+    }
+
+    let lock = r#"version = 3
+
+[[package]]
+name = "mini-cdm"
+version = "0.1.0"
+
+[[package]]
+name = "mini-codec"
+version = "0.1.0"
+"#;
+    fs::write(repo.join("hospes_demo/Cargo.lock"), lock).unwrap();
+    let lock_sha = fetch::sha256_hex(lock.as_bytes());
+
+    let recipe_text = format!(
+        r#"[package]
+id = "org.atrium.system.hospes-mini"
+kind = "system"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "{SAMPLE_COMMIT}"
+lock_sha256 = "{lock_sha}"
+subdir = "hospes_demo"
+source_date_epoch = 1700000000
+
+[toolchain]
+layers = ["rust@1.100.0"]
+arch = "amd64"
+
+[build]
+kind = "cargo"
+no_std_static = true
+package = "mini-codec"
+bins = ["mini-codec"]
+target = "x86_64-unknown-freebsd"
+
+[[build.extra_crates]]
+subdir = "hospes_demo"
+lock_sha256 = "{lock_sha}"
+package = "mini-cdm"
+bins = ["mini-cdm"]
+
+[output]
+strip = true
+"#
+    );
+    let recipe = Recipe::from_str(&recipe_text, ValidateOpts::default()).unwrap();
+
+    let stage_opts = StageOpts {
+        source: SourceInput::Checkout(&repo),
+        vendor: VendorInput::None,
+        patch_dir: None,
+        manifest_dir: None,
+        limits: FetchLimits::default(),
+    };
+
+    // 1. Build both static `#![no_std]` binaries for `x86_64-unknown-freebsd` (zero sysroot needed!).
+    let out = tmp.path().join("out_hospes");
+    fs::create_dir(&out).unwrap();
+    let res = build::build_from_recipe(&recipe, stage_opts, &out, AuditOpts::default()).unwrap();
+    assert_eq!(res.built_bins.len(), 2);
+
+    for bin_name in ["mini-codec", "mini-cdm"] {
+        let bytes = fs::read(out.join("bin").join(bin_name)).unwrap();
+        let info = audit::parse_elf64_le(&bytes, bin_name).unwrap();
+        assert_eq!(info.e_type, audit::ELF_TYPE_EXEC);
+        assert_eq!(info.machine_arch(), Some("amd64"));
+        assert!(!info.has_interp);
+        assert!(info.needed.is_empty());
+        assert!(info.has_gnu_stack && !info.stack_executable);
+        assert!(!info.has_symtab, "{bin_name} must be stripped");
+
+        // Standard (`no_std_static = false`) PIE auditor MUST refuse this ET_EXEC binary!
+        let err = audit::audit_dynamic_bin_elf(
+            &bytes,
+            &format!("bin/{bin_name}"),
+            Some("amd64"),
+            &std::collections::BTreeSet::new(),
+        )
+        .unwrap_err();
+        assert!(err.contains("PIE"), "{err}");
+    }
+
+    // 2. Two-directory repro-check confirms bit-for-bit identical static output.
+    let repro = build::repro_check(&recipe, stage_opts, AuditOpts::default()).unwrap();
+    assert_eq!(repro.build1, repro.build2);
+    assert_eq!(repro.package, res.audit.package);
+}
+
+#[test]
+fn build_set_target_host_and_identical_companion_bin_dedup_and_mismatch_refusal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("tools/hosttool/src")).unwrap();
+    fs::create_dir_all(repo.join("apps/app_a/src")).unwrap();
+    fs::create_dir_all(repo.join("apps/app_b/src")).unwrap();
+    fs::create_dir_all(repo.join("worker_shared/src")).unwrap();
+    fs::create_dir_all(repo.join("worker_alt/src")).unwrap();
+    fs::create_dir_all(repo.join("recipes/org.atrium.system.hosttool")).unwrap();
+    fs::create_dir_all(repo.join("recipes/org.atrium.appa")).unwrap();
+    fs::create_dir_all(repo.join("recipes/org.atrium.appb")).unwrap();
+    fs::create_dir_all(repo.join("recipes/org.atrium.appc")).unwrap();
+    fs::create_dir_all(repo.join("recipes/sets")).unwrap();
+
+    // 1. Host tool recipe pinning FreeBSD aarch64 in recipe.toml, overridden via `--target host`.
+    fs::write(
+        repo.join("tools/hosttool/Cargo.toml"),
+        "[package]\nname = \"hosttool\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlicense = \"MIT\"\n\n[[bin]]\nname = \"hosttool\"\npath = \"src/main.rs\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tools/hosttool/src/main.rs"),
+        "fn main() { println!(\"host-tool-ok\"); }\n",
+    )
+    .unwrap();
+    let ht_lock = "version = 3\n\n[[package]]\nname = \"hosttool\"\nversion = \"0.1.0\"\n";
+    fs::write(repo.join("tools/hosttool/Cargo.lock"), ht_lock).unwrap();
+    let ht_lock_sha = fetch::sha256_hex(ht_lock.as_bytes());
+
+    let ht_recipe_path = repo.join("recipes/org.atrium.system.hosttool/recipe.toml");
+    fs::write(
+        &ht_recipe_path,
+        format!(
+            r#"[package]
+id = "org.atrium.system.hosttool"
+kind = "system"
+version = "0.1.0"
+license = "MIT"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "{SAMPLE_COMMIT}"
+lock_sha256 = "{ht_lock_sha}"
+subdir = "tools/hosttool"
+
+[toolchain]
+layers = ["rust@1.100.0"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+bins = ["hosttool"]
+target = "aarch64-unknown-freebsd"
+"#
+        ),
+    )
+    .unwrap();
+    let host_set = repo.join("recipes/sets/host-tools.toml");
+    fs::write(
+        &host_set,
+        "[set]\nname = \"host-tools\"\nrecipes = [\"recipes/org.atrium.system.hosttool/recipe.toml\"]\n",
+    )
+    .unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_fabrica");
+    let host_out = tmp.path().join("host_out");
+    let host_bins = tmp.path().join("host_bins");
+    let hcmd = Command::new(exe)
+        .args([
+            "build-set",
+            host_set.to_str().unwrap(),
+            "--source-checkout",
+            repo.to_str().unwrap(),
+            "--out",
+            host_out.to_str().unwrap(),
+            "--stage-bin-dir",
+            host_bins.to_str().unwrap(),
+            "--target",
+            "host",
+            "--enforce-license",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        hcmd.status.success(),
+        "build-set --target host failed: {}",
+        String::from_utf8_lossy(&hcmd.stderr)
+    );
+    let run_ht = Command::new(host_bins.join("hosttool")).output().unwrap();
+    assert!(run_ht.status.success());
+    assert_eq!(String::from_utf8(run_ht.stdout).unwrap().trim(), "host-tool-ok");
+    let ht_sys: audit::SystemManifest = toml::from_str(
+        &fs::read_to_string(host_out.join("org.atrium.system.hosttool/system.toml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ht_sys.system.arch, build::host_atrium_arch().unwrap());
+
+    // `--jail --target host` is strictly refused.
+    let jail_host_out = tmp.path().join("jail_host_out");
+    let jcmd = Command::new(exe)
+        .args([
+            "build",
+            ht_recipe_path.to_str().unwrap(),
+            "--source-dir",
+            repo.join("tools/hosttool").to_str().unwrap(),
+            "--out",
+            jail_host_out.to_str().unwrap(),
+            "--jail",
+            "--target",
+            "host",
+        ])
+        .output()
+        .unwrap();
+    assert!(!jcmd.status.success());
+    assert!(String::from_utf8_lossy(&jcmd.stderr).contains("strictly refused under --jail"));
+
+    // 2. Identical shared `[[build.extra_crates]]` companion worker (`shared-convert`)
+    //    across two app recipes deduplicates cleanly under `--stage-bin-dir` with
+    //    SHA-256 verification, while a differing companion spec fails closed!
+    for (dir, pkg_name, bin) in [
+        ("worker_shared", "shared-convert", "shared-convert"),
+        ("worker_alt", "shared-convert-alt", "shared-convert"),
+    ] {
+        fs::write(
+            repo.join(format!("{dir}/Cargo.toml")),
+            format!(
+                "[package]\nname = \"{pkg_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlicense = \"MIT\"\n\n[[bin]]\nname = \"{bin}\"\npath = \"src/main.rs\"\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            repo.join(format!("{dir}/src/main.rs")),
+            format!("fn main() {{ println!(\"{dir}\"); }}\n"),
+        )
+        .unwrap();
+        let wlock =
+            format!("version = 3\n\n[[package]]\nname = \"{pkg_name}\"\nversion = \"0.1.0\"\n");
+        fs::write(repo.join(format!("{dir}/Cargo.lock")), &wlock).unwrap();
+    }
+    let shared_wlock_sha =
+        fetch::sha256_hex(&fs::read(repo.join("worker_shared/Cargo.lock")).unwrap());
+    let alt_wlock_sha = fetch::sha256_hex(&fs::read(repo.join("worker_alt/Cargo.lock")).unwrap());
+
+    for (subdir, pkg, id, rec_dir, worker_sub, worker_sha) in [
+        ("apps/app_a", "appa", "org.atrium.appa", "org.atrium.appa", "worker_shared", &shared_wlock_sha),
+        ("apps/app_b", "appb", "org.atrium.appb", "org.atrium.appb", "worker_shared", &shared_wlock_sha),
+        ("apps/app_b", "appb", "org.atrium.appc", "org.atrium.appc", "worker_alt", &alt_wlock_sha),
+    ] {
+        if id != "org.atrium.appc" {
+            fs::write(
+                repo.join(format!("{subdir}/Cargo.toml")),
+                format!(
+                    "[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlicense = \"MIT\"\n\n[[bin]]\nname = \"{pkg}\"\npath = \"src/main.rs\"\n"
+                ),
+            )
+            .unwrap();
+            fs::write(
+                repo.join(format!("{subdir}/src/main.rs")),
+                format!("fn main() {{ println!(\"{pkg}\"); }}\n"),
+            )
+            .unwrap();
+            let alock = format!("version = 3\n\n[[package]]\nname = \"{pkg}\"\nversion = \"0.1.0\"\n");
+            fs::write(repo.join(format!("{subdir}/Cargo.lock")), &alock).unwrap();
+            fs::write(
+                repo.join(format!("{subdir}/atrium.toml")),
+                format!(
+                    "[app]\nid = \"{id}\"\nname = \"{pkg}\"\nversion = \"0.1.0\"\nentry = \"bin/{pkg}\"\n\n[[workers]]\nname = \"convert\"\nentry = \"bin/shared-convert\"\n"
+                ),
+            )
+            .unwrap();
+        }
+        let alock_sha = fetch::sha256_hex(&fs::read(repo.join(format!("{subdir}/Cargo.lock"))).unwrap());
+        let host_arch = build::host_atrium_arch().unwrap();
+        fs::write(
+            repo.join(format!("recipes/{rec_dir}/recipe.toml")),
+            format!(
+                r#"[package]
+id = "{id}"
+kind = "app"
+version = "0.1.0"
+license = "MIT"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "{SAMPLE_COMMIT}"
+lock_sha256 = "{alock_sha}"
+subdir = "{subdir}"
+source_date_epoch = 1700000000
+
+[toolchain]
+layers = ["rust@1.100.0"]
+arch = "{host_arch}"
+
+[build]
+kind = "cargo"
+manifest = "atrium.toml"
+bins = ["{pkg}"]
+
+[[build.extra_crates]]
+subdir = "{worker_sub}"
+lock_sha256 = "{worker_sha}"
+bins = ["shared-convert"]
+"#
+            ),
+        )
+        .unwrap();
+    }
+
+    let dedup_set = repo.join("recipes/sets/dedup.toml");
+    fs::write(
+        &dedup_set,
+        r#"[set]
+name = "dedup-ok"
+recipes = [
+  "recipes/org.atrium.appa/recipe.toml",
+  "recipes/org.atrium.appb/recipe.toml",
+]
+"#,
+    )
+    .unwrap();
+    let dedup_out = tmp.path().join("dedup_out");
+    let dedup_bins = tmp.path().join("dedup_bins");
+    let dcmd = Command::new(exe)
+        .args([
+            "build-set",
+            dedup_set.to_str().unwrap(),
+            "--source-checkout",
+            repo.to_str().unwrap(),
+            "--out",
+            dedup_out.to_str().unwrap(),
+            "--stage-bin-dir",
+            dedup_bins.to_str().unwrap(),
+            "--enforce-license",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dcmd.status.success(),
+        "identical companion dedup build-set failed: {}",
+        String::from_utf8_lossy(&dcmd.stderr)
+    );
+    assert!(dedup_bins.join("appa").is_file());
+    assert!(dedup_bins.join("appb").is_file());
+    assert!(dedup_bins.join("shared-convert").is_file());
+    // Verify identical bytes in both app bundles and staged dir.
+    let w_a = fs::read(dedup_out.join("org.atrium.appa/bin/shared-convert")).unwrap();
+    let w_b = fs::read(dedup_out.join("org.atrium.appb/bin/shared-convert")).unwrap();
+    let w_s = fs::read(dedup_bins.join("shared-convert")).unwrap();
+    assert_eq!(w_a, w_b);
+    assert_eq!(w_a, w_s);
+
+    // Differing companion subdir (`worker_shared` vs `worker_alt`) MUST fail closed BEFORE compiling!
+    let mismatch_set = repo.join("recipes/sets/dedup-mismatch.toml");
+    fs::write(
+        &mismatch_set,
+        r#"[set]
+name = "dedup-mismatch"
+recipes = [
+  "recipes/org.atrium.appa/recipe.toml",
+  "recipes/org.atrium.appc/recipe.toml",
+]
+"#,
+    )
+    .unwrap();
+    let mismatch_out = tmp.path().join("mismatch_out");
+    let mismatch_bins = tmp.path().join("mismatch_bins");
+    let mcmd = Command::new(exe)
+        .args([
+            "build-set",
+            mismatch_set.to_str().unwrap(),
+            "--source-checkout",
+            repo.to_str().unwrap(),
+            "--out",
+            mismatch_out.to_str().unwrap(),
+            "--stage-bin-dir",
+            mismatch_bins.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!mcmd.status.success());
+    assert!(String::from_utf8_lossy(&mcmd.stderr).contains("collision"));
+    assert!(!mismatch_out.exists());
 }

@@ -69,9 +69,11 @@ name = "arcad"
 version = "0.1.0"
 dependencies = [
  "arca-store",
+ "atrium-tpm",
  "chacha20poly1305",
  "ed25519-dalek",
  "getrandom 0.2.17",
+ "hkdf",
  "libc",
  "p256",
  "portcullis-peer",
@@ -116,6 +118,23 @@ version = "0.1.0"
 dependencies = [
  "idna",
  "url",
+]
+
+[[package]]
+name = "atrium-tpm"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "argon2",
+ "chacha20poly1305",
+ "getrandom 0.2.17",
+ "hkdf",
+ "hmac",
+ "libc",
+ "p256",
+ "sha2",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -754,6 +773,7 @@ dependencies = [
 name = "navigator-fetch"
 version = "0.1.0"
 dependencies = [
+ "atrium-fdpass",
  "libc",
  "navigator-control",
  "nuntius",

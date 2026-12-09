@@ -1,0 +1,64 @@
+# First-party Atrium system recipe for Navigator jailed page, fetch, normalize, prerender, render, and settings workers (navigator-*/).
+#
+# When publishing or building offline, attach a pinned vendor archive
+# (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` / `--vendor-archive`
+# (prepared via `fabrica vendor`).
+
+[package]
+id = "org.atrium.system.navigator-workers"
+kind = "system"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "284dc0374dd3df81a8db92af0abab087c72b2aca"
+lock_sha256 = "4d2f7a8d7c0732830ea797afb3b395ec4fac59e4ad4bec4b3af7ccf2ccdf037d"
+subdir = "navigator-page"
+source_date_epoch = 1796420283
+
+[toolchain]
+layers = ["rust@1.100.0", "c-dev@2026.11"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+bins = ["navigator-page"]
+profile = "release"
+target = "aarch64-unknown-freebsd"
+
+[[build.extra_crates]]
+subdir = "navigator-fetch"
+lock_sha256 = "a67dd3acb8be798f3fb47cac0b832fd3392c30e039dd35801683050ff12909ba"
+bins = ["nuntiusd", "nuntius-egress", "navigator-fetchd"]
+
+[[build.extra_crates]]
+subdir = "navigator-normalize"
+lock_sha256 = "187b7e246b0e158005d85bc3e6c363a2fb2004003964eb1392bc83b0ee6f3cf6"
+bins = ["navigator-normalize"]
+
+[[build.extra_crates]]
+subdir = "navigator-prerender"
+lock_sha256 = "17974cd467a15b0c8dcb6b20c7bffd741384cd18046542bdfaf220256b7bfc50"
+bins = ["prerender"]
+
+[[build.extra_crates]]
+subdir = "navigator-render"
+lock_sha256 = "557359c421084cd0800a243265c7f1667a507922e4f82cfbbe4f282a5643fbc1"
+bins = ["nsg-render"]
+
+[[build.extra_crates]]
+subdir = "navigator-settings"
+lock_sha256 = "9f742f420b41520c19ceb0d939864411f26f9fd28b048735400b277a5f8933b2"
+bins = ["navigator-settings"]
+
+[output]
+strip = true
+
+[limits]
+timeout_secs = 1800
+max_output_bytes = 268435456
+max_ram_mb = 4096
+max_procs = 256
+pcpu = 400
+work_disk_mb = 4096

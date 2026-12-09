@@ -13,7 +13,7 @@ license = "BSD-2-Clause"
 [source]
 url = "https://github.com/atrium-os/atrium.git"
 commit = "56a3a683bcd03dea63ad152d85cd23e36f4a565e"
-lock_sha256 = "dbae4804451b0c34fa76d8bba4a24cb2486ef92f2c947b0cd196e1cc1303c48d"
+lock_sha256 = "8e0635e29cf1175637375abd5e12215a02a5ee1c8e2c912d3999df344ce7b0e3"
 subdir = "sigillum"
 source_date_epoch = 1796554235
 
@@ -30,7 +30,7 @@ target = "aarch64-unknown-freebsd"
 
 [[build.extra_crates]]
 subdir = "sigillum"
-lock_sha256 = "dbae4804451b0c34fa76d8bba4a24cb2486ef92f2c947b0cd196e1cc1303c48d"
+lock_sha256 = "8e0635e29cf1175637375abd5e12215a02a5ee1c8e2c912d3999df344ce7b0e3"
 package = "sigillum-fido"
 bins = ["sigillum-fido"]
 

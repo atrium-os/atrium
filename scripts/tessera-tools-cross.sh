@@ -19,15 +19,38 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CORE="$ROOT/atrium-tessera/core"
 RS="$ROOT/atrium-tessera/rs"
 LLVM="${LLVM:-18}"
-# LLVMBIN: a directory with clang, llvm-ar and llvm-nm (default the distro's
-# llvm-$LLVM; on the Mac, $(brew --prefix llvm)/bin).
-LLVMBIN="${LLVMBIN:-/usr/lib/llvm-$LLVM/bin}"
+# LLVMBIN: a directory with clang (and optionally llvm-ar / llvm-nm; defaults
+# to the distro's llvm-$LLVM or Homebrew llvm on macOS).
+if [ -z "${LLVMBIN:-}" ]; then
+    if [ -x "/usr/lib/llvm-$LLVM/bin/clang" ]; then
+        LLVMBIN="/usr/lib/llvm-$LLVM/bin"
+    elif command -v brew >/dev/null 2>&1 && [ -x "$(brew --prefix llvm 2>/dev/null)/bin/clang" ]; then
+        LLVMBIN="$(brew --prefix llvm)/bin"
+    else
+        LLVMBIN="$(dirname "$(command -v clang)")"
+    fi
+fi
+CLANG="$LLVMBIN/clang"
+if [ -x "$LLVMBIN/llvm-ar" ]; then
+    AR_BIN="$LLVMBIN/llvm-ar"
+else
+    AR_BIN="$(command -v llvm-ar 2>/dev/null || command -v ar)"
+fi
+if [ -x "$LLVMBIN/llvm-nm" ]; then
+    NM="$LLVMBIN/llvm-nm"
+else
+    NM="$(command -v llvm-nm 2>/dev/null || command -v nm)"
+fi
+
+. "$ROOT/scripts/lib/fabrica-build.sh"
+
 case "${ARCH:-arm64}" in
-    arm64) TRIPLE=aarch64-unknown-freebsd; SYSROOT="${SYSROOT:-$HOME/atrium-vm/sysroot}" ;;
-    amd64) TRIPLE=x86_64-unknown-freebsd; SYSROOT="${SYSROOT:-$HOME/atrium-vm/sysroot-amd64}" ;;
+    arm64|aarch64) ARCH_NORM=arm64; TRIPLE=aarch64-unknown-freebsd ;;
+    amd64|x86_64)  ARCH_NORM=amd64; TRIPLE=x86_64-unknown-freebsd ;;
     *) echo "unsupported FreeBSD architecture: $ARCH" >&2; exit 1 ;;
 esac
-[ -d "$SYSROOT/usr/include" ] || { echo "no sysroot at $SYSROOT (scripts/cloud-vm.sh setup)" >&2; exit 1; }
+SYSROOT="$(fabrica_resolve_sysroot "$ARCH_NORM" "$ROOT")"
+[ -d "$SYSROOT/usr/include" ] || { echo "no sysroot headers at $SYSROOT/usr/include (scripts/cloud-vm.sh setup)" >&2; exit 1; }
 
 DEFS="-D__libtessera_core__"
 OUT="$CORE/build-cross-rs"
@@ -36,7 +59,7 @@ if [ "${TESSERA_C_DECODE:-}" = 1 ]; then
 else
     DEFS="$DEFS -DTESSERA_RUST_DECODE"
 fi
-if [ "${ARCH:-arm64}" = amd64 ]; then
+if [ "$ARCH_NORM" = amd64 ]; then
     DEFS="$DEFS -DBLAKE3_USE_X86=1"
     OUT="$OUT-amd64"
 fi
@@ -49,31 +72,70 @@ rm -rf "$OUT"
 mkdir -p "$OUT"
 for f in $SRCS; do
     set --
-    if [ "${ARCH:-arm64}" = amd64 ]; then
+    if [ "$ARCH_NORM" = amd64 ]; then
         case "$f" in
             b3_blake3_sse41.c) set -- -msse4.1 ;;
             b3_blake3_avx2.c) set -- -mavx2 ;;
         esac
     fi
-    "$LLVMBIN/clang" --target="${TRIPLE}16.0" --sysroot="$SYSROOT" "$@" \
+    "$CLANG" --target="${TRIPLE}16.0" --sysroot="$SYSROOT" "$@" \
         -isystem "$SYSROOT/usr/include" -O2 -fPIC -fno-strict-aliasing \
         -I"$CORE/include" -I"$CORE/src" $DEFS -c "$CORE/src/$f" -o "$OUT/${f%.c}.o"
 done
-"$LLVMBIN/llvm-ar" rcs "$OUT/libtessera_core.a" "$OUT"/*.o
+"$AR_BIN" rcs "$OUT/libtessera_core.a" "$OUT"/*.o
 echo "core: $(ls "$OUT"/*.o | wc -l) objects -> $OUT/libtessera_core.a ($DEFS)"
 
-S="$SYSROOT"
-CROSS_RUSTFLAGS="-C link-arg=--sysroot=$S -C link-arg=-L$S/lib -C link-arg=-L$S/usr/lib -C link-arg=--dynamic-linker=/libexec/ld-elf.so.1 -C link-arg=$S/usr/lib/Scrt1.o -C link-arg=$S/usr/lib/crti.o -C link-arg=$S/usr/lib/crtbeginS.o -C link-arg=-lc -C link-arg=$S/usr/lib/crtendS.o -C link-arg=$S/usr/lib/crtn.o"
-(cd "$RS" && TESSERA_CORE_LIB="$OUT" RUSTFLAGS="$CROSS_RUSTFLAGS" \
-    cargo build --quiet --release --target "$TRIPLE" \
-    -Z build-std=std,panic_abort -p tessera-tools)
+if [ "${TESSERA_C_DECODE:-}" != 1 ]; then
+    core_u=$("$NM" -u "$OUT/libtessera_core.a" 2>/dev/null | grep -c ' tessera_rs_' || true)
+    if [ "$core_u" -eq 0 ]; then
+        echo "libtessera_core.a has no tessera_rs_ references (-DTESSERA_RUST_DECODE failed)" >&2
+        exit 1
+    fi
+fi
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/tessera-tools-fabrica.XXXXXX")"
+chmod 0700 "$WORK"
+trap 'rm -rf "$WORK"' EXIT INT TERM
 
 BIN="$RS/target/$TRIPLE/release"
-NM="$LLVMBIN/llvm-nm"
+mkdir -p "$BIN"
+fabrica_build_recipe "$ROOT" \
+    "$ROOT/recipes/org.atrium.system.tessera-tools/recipe.toml" \
+    "$TRIPLE" "$SYSROOT" "$WORK/out" "$BIN" "" "$OUT"
+
+CACHE_REL_DIR="${FABRICA_CARGO_CACHE:-$HOME/.cache/fabrica-cargo-cache}/$TRIPLE/release"
+rlib_defs=0
+for rlib in \
+    "$CACHE_REL_DIR/deps"/libtessera_decode-*.rlib \
+    "$CACHE_REL_DIR/build/tessera-decode"/*/out/libtessera_decode-*.rlib; do
+    [ -f "$rlib" ] || continue
+    c=$("$NM" "$rlib" 2>/dev/null | grep -c ' [tT] tessera_rs_' || true)
+    if [ "$c" -gt "$rlib_defs" ]; then
+        rlib_defs="$c"
+    fi
+done
+
 for b in mkfs-tessera tessera-fsck; do
+    [ -x "$BIN/$b" ] || { echo "Fabrica did not stage $BIN/$b" >&2; exit 1; }
+    # Fabrica strips staged release binaries (`strip = true` -> `-C strip=symbols`),
+    # removing .symtab. Check .symtab first (unstripped builds), then verify
+    # stripped binaries linked cleanly against libtessera_core.a's U tessera_rs_*
+    # references with zero unresolved tessera_rs_* symbols in .dynsym.
     n=$("$NM" "$BIN/$b" 2>/dev/null | grep -c ' [tT] tessera_rs_' || true)
-    echo "$b: $n Rust decoder entry points"
-    if [ "${TESSERA_C_DECODE:-}" != 1 ] && [ "$n" -eq 0 ]; then
-        echo "$b has no Rust decoders" >&2; exit 1
+    if [ "$n" -gt 0 ]; then
+        echo "$b: $n Rust decoder entry points"
+    elif [ "${TESSERA_C_DECODE:-}" != 1 ]; then
+        undef_dyn=$("$NM" -D -u "$BIN/$b" 2>/dev/null | grep -c ' tessera_rs_' || true)
+        if [ "$undef_dyn" -ne 0 ]; then
+            echo "$b has $undef_dyn unresolved tessera_rs_ dynamic symbols" >&2
+            exit 1
+        fi
+        if [ "$core_u" -eq 0 ]; then
+            echo "$b has no Rust decoders" >&2
+            exit 1
+        fi
+        echo "$b: stripped FreeBSD ELF (resolved $core_u tessera_rs_ refs from libtessera_core.a; tessera-decode defines $rlib_defs)"
+    else
+        echo "$b: 0 Rust decoder entry points (TESSERA_C_DECODE=1)"
     fi
 done

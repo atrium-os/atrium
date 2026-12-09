@@ -480,6 +480,7 @@ pub struct BuildSetOpts<'a> {
     pub vendor_archive: Option<&'a Path>,
     pub out_dir: &'a Path,
     pub stage_bin_dir: Option<&'a Path>,
+    pub stage_lib_dir: Option<&'a Path>,
     pub cross: Option<&'a HostCrossConfig>,
     pub only: Option<&'a [String]>,
     pub validate_opts: ValidateOpts,
@@ -491,7 +492,75 @@ pub struct BuildSetResult {
     pub set_name: String,
     pub built_packages: Vec<opifex::sign::Package>,
     pub staged_bins: Vec<(String, PathBuf)>,
+    pub staged_libs: Vec<(String, PathBuf)>,
     pub manifest_list_path: PathBuf,
+}
+
+/// Full provenance key for a binary declared in a recipe, used by
+/// `--stage-bin-dir` to distinguish genuine collisions from identical shared
+/// `[[build.extra_crates]]` companion workers (e.g. `officina-convert`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BinStageSpec {
+    is_extra_crate: bool,
+    build_kind: String,
+    subdir: Option<String>,
+    lock_sha256: String,
+    package: Option<String>,
+    features: Vec<String>,
+    no_default_features: bool,
+    profile: String,
+    target: Option<String>,
+    source_date_epoch: u64,
+    no_std_static: bool,
+    strip: bool,
+    patches: Vec<crate::recipe::PatchSpec>,
+}
+
+fn recipe_bin_specs(recipe: &Recipe) -> Vec<(String, BinStageSpec)> {
+    let mut out = Vec::new();
+    let mut primary_feats = recipe.build.features.clone();
+    primary_feats.sort();
+    let primary_spec = BinStageSpec {
+        is_extra_crate: false,
+        build_kind: recipe.build.kind.clone(),
+        subdir: recipe.source.subdir.clone(),
+        lock_sha256: recipe.source.lock_sha256.clone(),
+        package: recipe.build.package.clone(),
+        features: primary_feats,
+        no_default_features: recipe.build.no_default_features,
+        profile: recipe.build.profile.clone(),
+        target: recipe.build.target.clone(),
+        source_date_epoch: recipe.effective_source_date_epoch(),
+        no_std_static: recipe.build.no_std_static,
+        strip: recipe.output.strip,
+        patches: recipe.patches.clone(),
+    };
+    for bin in &recipe.build.bins {
+        out.push((bin.clone(), primary_spec.clone()));
+    }
+    for ec in &recipe.build.extra_crates {
+        let mut ec_feats = ec.features.clone();
+        ec_feats.sort();
+        let ec_spec = BinStageSpec {
+            is_extra_crate: true,
+            build_kind: recipe.build.kind.clone(),
+            subdir: Some(ec.subdir.clone()),
+            lock_sha256: ec.lock_sha256.clone(),
+            package: ec.package.clone(),
+            features: ec_feats,
+            no_default_features: ec.no_default_features,
+            profile: recipe.build.profile.clone(),
+            target: recipe.build.target.clone(),
+            source_date_epoch: recipe.effective_source_date_epoch(),
+            no_std_static: recipe.build.no_std_static,
+            strip: recipe.output.strip,
+            patches: recipe.patches.clone(),
+        };
+        for bin in &ec.bins {
+            out.push((bin.clone(), ec_spec.clone()));
+        }
+    }
+    out
 }
 
 /// Execute `fabrica build-set`:
@@ -500,8 +569,9 @@ pub struct BuildSetResult {
 ///    `.cargo`, `freebsd-src`, and VM/archive artifacts) and optional vendor tree ONCE.
 /// 3. Builds every selected recipe in deterministic order through Fabrica's real
 ///    offline `--locked` pipeline into `<out>/<pkg-id>/`.
-/// 4. Optionally stages all verified binaries into `<stage-bin-dir>/` (failing closed
-///    on any filename collision across recipes!).
+/// 4. Optionally stages all verified binaries into `<stage-bin-dir>/` (mode 0755)
+///    and verified shared/static libraries into `<stage-lib-dir>/` (mode 0644),
+///    failing closed on collisions and verifying SHA-256 on every staged file.
 /// 5. Writes `<out>/build-manifest.list` (`<id> <version> sha256:<content> sha256:<manifest>`).
 pub fn build_recipe_set(opts: BuildSetOpts<'_>) -> Result<BuildSetResult, String> {
     if opts.vendor_dir.is_some() && opts.vendor_archive.is_some() {
@@ -530,23 +600,45 @@ pub fn build_recipe_set(opts: BuildSetOpts<'_>) -> Result<BuildSetResult, String
         None => all_loaded,
     };
 
-    // Pre-check binary collisions across ALL selected recipes BEFORE compiling when
-    // `--stage-bin-dir` is requested.
-    if let Some(stage_dir) = opts.stage_bin_dir {
-        let mut owner_by_bin: BTreeMap<String, String> = BTreeMap::new();
+    let host_native = opts
+        .cross
+        .and_then(|c| c.target.as_deref())
+        == Some(build::HOST_TARGET_SENTINEL);
+    if host_native {
         for item in &selected {
-            for bin in item.recipe.all_bins() {
-                if let Some(prev_pkg) =
-                    owner_by_bin.insert(bin.to_string(), item.recipe.package.id.clone())
-                {
-                    return Err(format!(
-                        "--stage-bin-dir binary filename collision on {:?}: declared by both {} and {}",
-                        bin, prev_pkg, item.recipe.package.id
-                    ));
+            if item.recipe.build.no_std_static {
+                return Err(format!(
+                    "build-set recipe {} ({}): [build].no_std_static requires an explicit target triple (cannot use --target host)",
+                    item.recipe.package.id, item.rel_path
+                ));
+            }
+        }
+    }
+
+    // Pre-check binary collisions across ALL selected recipes BEFORE compiling when
+    // `--stage-bin-dir` is requested. A duplicate bin name is permitted ONLY when
+    // both recipes declare an identical `[[build.extra_crates]]` companion build
+    // spec (and is later SHA-256 verified byte-identical without overwriting).
+    let mut allowed_dedup_bins: BTreeSet<String> = BTreeSet::new();
+    let stage_bin_dev_ino = if let Some(stage_dir) = opts.stage_bin_dir {
+        let mut owner_by_bin: BTreeMap<String, (String, BinStageSpec)> = BTreeMap::new();
+        for item in &selected {
+            for (bin, spec) in recipe_bin_specs(&item.recipe) {
+                if let Some((prev_pkg, prev_spec)) = owner_by_bin.get(&bin) {
+                    if prev_spec.is_extra_crate && spec.is_extra_crate && *prev_spec == spec {
+                        allowed_dedup_bins.insert(bin);
+                    } else {
+                        return Err(format!(
+                            "--stage-bin-dir binary filename collision on {:?}: declared by both {} and {}",
+                            bin, prev_pkg, item.recipe.package.id
+                        ));
+                    }
+                } else {
+                    owner_by_bin.insert(bin, (item.recipe.package.id.clone(), spec));
                 }
             }
         }
-        ensure_creatable_real_dir(stage_dir, "--stage-bin-dir")?;
+        let dev_ino = ensure_creatable_real_dir(stage_dir, "--stage-bin-dir")?;
         for bin in owner_by_bin.keys() {
             if fs::symlink_metadata(stage_dir.join(bin)).is_ok() {
                 return Err(format!(
@@ -556,7 +648,47 @@ pub fn build_recipe_set(opts: BuildSetOpts<'_>) -> Result<BuildSetResult, String
                 ));
             }
         }
-    }
+        Some(dev_ino)
+    } else {
+        None
+    };
+
+    // Pre-check library collisions across ALL selected recipes BEFORE compiling when
+    // `--stage-lib-dir` is requested.
+    let stage_lib_dev_ino = if let Some(stage_lib_dir) = opts.stage_lib_dir {
+        let mut owner_by_lib: BTreeMap<String, String> = BTreeMap::new();
+        for item in &selected {
+            for lib in item
+                .recipe
+                .output
+                .libs
+                .iter()
+                .chain(item.recipe.output.static_libs.iter())
+            {
+                if let Some(prev_pkg) =
+                    owner_by_lib.insert(lib.clone(), item.recipe.package.id.clone())
+                {
+                    return Err(format!(
+                        "--stage-lib-dir library filename collision on {:?}: declared by both {} and {}",
+                        lib, prev_pkg, item.recipe.package.id
+                    ));
+                }
+            }
+        }
+        let dev_ino = ensure_creatable_real_dir(stage_lib_dir, "--stage-lib-dir")?;
+        for lib in owner_by_lib.keys() {
+            if fs::symlink_metadata(stage_lib_dir.join(lib)).is_ok() {
+                return Err(format!(
+                    "--stage-lib-dir {}: library {:?} already exists (refusing to overwrite)",
+                    stage_lib_dir.display(),
+                    lib
+                ));
+            }
+        }
+        Some(dev_ino)
+    } else {
+        None
+    };
 
     ensure_empty_real_dir(opts.out_dir, "--out")?;
 
@@ -606,20 +738,27 @@ pub fn build_recipe_set(opts: BuildSetOpts<'_>) -> Result<BuildSetResult, String
     };
 
     // Pre-build a single shared `build_std_vendor` inside `set_tmp` whenever
-    // any selected Cargo recipe will use `-Z build-std`, avoiding both
-    // per-recipe vendor re-copying and per-recipe `RUSTFLAGS` drift.
+    // any selected Cargo recipe will use `-Z build-std` (including `no_std_static`),
+    // avoiding both per-recipe vendor re-copying and per-recipe `RUSTFLAGS` drift.
     let (_cargo_bin, _rustc_bin, rustc_sysroot) = build::resolve_host_toolchain()?;
-    let any_build_std = selected.iter().any(|item| {
-        if item.recipe.build.kind != "cargo" {
-            return false;
-        }
-        let eff_target = opts
-            .cross
-            .and_then(|c| c.target.as_deref())
-            .or(item.recipe.build.target.as_deref());
-        let explicit_bs = opts.cross.is_some_and(|c| c.build_std);
-        build::effective_build_std(explicit_bs, eff_target, rustc_sysroot.as_deref())
-    });
+    let any_build_std = if host_native {
+        false
+    } else {
+        selected.iter().any(|item| {
+            if item.recipe.build.kind != "cargo" {
+                return false;
+            }
+            if item.recipe.build.no_std_static {
+                return true;
+            }
+            let eff_target = opts
+                .cross
+                .and_then(|c| c.target.as_deref())
+                .or(item.recipe.build.target.as_deref());
+            let explicit_bs = opts.cross.is_some_and(|c| c.build_std);
+            build::effective_build_std(explicit_bs, eff_target, rustc_sysroot.as_deref())
+        })
+    };
     let shared_build_std_vendor = if any_build_std {
         if let Some(ref sr) = rustc_sysroot {
             let dst = set_tmp.path().join("build_std_vendor");
@@ -666,7 +805,9 @@ pub fn build_recipe_set(opts: BuildSetOpts<'_>) -> Result<BuildSetResult, String
 
     let mut built_packages = Vec::with_capacity(selected.len());
     let mut staged_bins = Vec::new();
-    let mut seen_staged_bins = BTreeSet::new();
+    let mut staged_bin_hashes: BTreeMap<String, String> = BTreeMap::new();
+    let mut staged_libs = Vec::new();
+    let mut seen_staged_libs = BTreeSet::new();
     let mut manifest_lines = String::new();
 
     for item in &selected {
@@ -712,22 +853,77 @@ pub fn build_recipe_set(opts: BuildSetOpts<'_>) -> Result<BuildSetResult, String
         )
         .map_err(|e| format!("build-set recipe {} ({}): {e}", recipe.package.id, item.rel_path))?;
 
-        if let Some(stage_dir) = opts.stage_bin_dir {
+        if let (Some(stage_dir), Some(ref pinned_dir)) = (opts.stage_bin_dir, &stage_bin_dev_ino) {
+            verify_dir_dev_ino(stage_dir, pinned_dir, "--stage-bin-dir")?;
             let declared_bins: BTreeSet<&str> = recipe.all_bins().into_iter().collect();
             for (bin_name, built_path) in &res.built_bins {
                 if !declared_bins.contains(bin_name.as_str()) {
-                    // Skip private `.so` libraries listed in `built_bins`.
+                    // Skip `.so` / `.a` libraries listed in `built_bins`.
                     continue;
                 }
-                if !seen_staged_bins.insert(bin_name.clone()) {
+                let dst = stage_dir.join(bin_name);
+                if let Some(expected_sha) = staged_bin_hashes.get(bin_name) {
+                    if !allowed_dedup_bins.contains(bin_name) {
+                        return Err(format!(
+                            "--stage-bin-dir collision on binary {:?}",
+                            bin_name
+                        ));
+                    }
+                    verify_identical_staged_bin(
+                        built_path,
+                        &dst,
+                        bin_name,
+                        expected_sha,
+                        recipe.limits.max_output_bytes,
+                    )?;
+                } else {
+                    let sha = copy_verified_file_excl(
+                        built_path,
+                        &dst,
+                        0o755,
+                        recipe.limits.max_output_bytes,
+                        "bin",
+                    )?;
+                    staged_bin_hashes.insert(bin_name.clone(), sha);
+                    staged_bins.push((bin_name.clone(), dst));
+                }
+            }
+        }
+
+        if let (Some(stage_lib_dir), Some(ref pinned_dir)) =
+            (opts.stage_lib_dir, &stage_lib_dev_ino)
+        {
+            verify_dir_dev_ino(stage_lib_dir, pinned_dir, "--stage-lib-dir")?;
+            let declared_libs: BTreeSet<&str> = recipe
+                .output
+                .libs
+                .iter()
+                .chain(recipe.output.static_libs.iter())
+                .map(String::as_str)
+                .collect();
+            for (lib_name, built_path) in &res.built_bins {
+                if !declared_libs.contains(lib_name.as_str()) {
+                    continue;
+                }
+                let expected_rel = PathBuf::from("lib").join(lib_name);
+                if built_path.strip_prefix(&pkg_out).ok() != Some(expected_rel.as_path()) {
+                    continue;
+                }
+                if !seen_staged_libs.insert(lib_name.clone()) {
                     return Err(format!(
-                        "--stage-bin-dir collision on binary {:?}",
-                        bin_name
+                        "--stage-lib-dir collision on library {:?}",
+                        lib_name
                     ));
                 }
-                let dst = stage_dir.join(bin_name);
-                copy_verified_bin_excl(built_path, &dst, recipe.limits.max_output_bytes)?;
-                staged_bins.push((bin_name.clone(), dst));
+                let dst = stage_lib_dir.join(lib_name);
+                let _sha = copy_verified_file_excl(
+                    built_path,
+                    &dst,
+                    0o644,
+                    recipe.limits.max_output_bytes,
+                    "lib",
+                )?;
+                staged_libs.push((lib_name.clone(), dst));
             }
         }
 
@@ -743,11 +939,81 @@ pub fn build_recipe_set(opts: BuildSetOpts<'_>) -> Result<BuildSetResult, String
         set_name: set.set.name,
         built_packages,
         staged_bins,
+        staged_libs,
         manifest_list_path,
     })
 }
 
-fn copy_verified_bin_excl(src: &Path, dst: &Path, max_bytes: u64) -> Result<(), String> {
+fn hash_verified_regular_nofollow(path: &Path, max_bytes: u64, label: &str) -> Result<String, String> {
+    let mut r = opifex::content::open_nofollow(path)?;
+    let meta = r
+        .metadata()
+        .map_err(|e| format!("{}: stat failed: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    if meta.mode() & 0o7000 != 0 {
+        return Err(format!(
+            "{}: setuid/setgid/sticky {label} refused",
+            path.display()
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "{}: {label} exceeds max_output_bytes ({} > {max_bytes})",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = r
+            .read(&mut buf)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        total = total
+            .checked_add(n as u64)
+            .ok_or_else(|| format!("hashed {label} byte count overflow"))?;
+        if total > max_bytes {
+            return Err(format!(
+                "{}: grew past max_output_bytes during SHA-256 verification",
+                path.display()
+            ));
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(opifex::content::hex(&hasher.finalize()))
+}
+
+fn verify_identical_staged_bin(
+    built_path: &Path,
+    staged_dst: &Path,
+    bin_name: &str,
+    expected_sha: &str,
+    max_bytes: u64,
+) -> Result<(), String> {
+    let src_sha = hash_verified_regular_nofollow(built_path, max_bytes, "bin")?;
+    let dst_sha = hash_verified_regular_nofollow(staged_dst, max_bytes, "bin")?;
+    if src_sha != expected_sha || dst_sha != expected_sha {
+        return Err(format!(
+            "--stage-bin-dir binary {:?} SHA-256 mismatch across recipes (expected {}, got built={}, staged={})",
+            bin_name, expected_sha, src_sha, dst_sha
+        ));
+    }
+    Ok(())
+}
+
+fn copy_verified_file_excl(
+    src: &Path,
+    dst: &Path,
+    mode: u32,
+    max_bytes: u64,
+    label: &str,
+) -> Result<String, String> {
     let mut r = opifex::content::open_nofollow(src)?;
     let meta = r
         .metadata()
@@ -756,11 +1022,14 @@ fn copy_verified_bin_excl(src: &Path, dst: &Path, max_bytes: u64) -> Result<(), 
         return Err(format!("{}: not a regular file", src.display()));
     }
     if meta.mode() & 0o7000 != 0 {
-        return Err(format!("{}: setuid/setgid/sticky binary refused", src.display()));
+        return Err(format!(
+            "{}: setuid/setgid/sticky {label} refused",
+            src.display()
+        ));
     }
     if meta.len() > max_bytes {
         return Err(format!(
-            "{}: binary exceeds max_output_bytes ({} > {max_bytes})",
+            "{}: {label} exceeds max_output_bytes ({} > {max_bytes})",
             src.display(),
             meta.len()
         ));
@@ -769,39 +1038,85 @@ fn copy_verified_bin_excl(src: &Path, dst: &Path, max_bytes: u64) -> Result<(), 
         .write(true)
         .create_new(true)
         .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o755)
+        .mode(mode)
         .open(dst)
-        .map_err(|e| format!("stage bin {}: {e}", dst.display()))?;
+        .map_err(|e| format!("stage {label} {}: {e}", dst.display()))?;
+    let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut total = 0u64;
-    loop {
-        let n = r
-            .read(&mut buf)
-            .map_err(|e| format!("read {}: {e}", src.display()))?;
-        if n == 0 {
-            break;
+    let write_res = (|| -> Result<String, String> {
+        loop {
+            let n = r
+                .read(&mut buf)
+                .map_err(|e| format!("read {}: {e}", src.display()))?;
+            if n == 0 {
+                break;
+            }
+            total = total
+                .checked_add(n as u64)
+                .ok_or_else(|| format!("staged {label} byte count overflow"))?;
+            if total > max_bytes {
+                return Err(format!(
+                    "{}: grew past max_output_bytes during stage",
+                    src.display()
+                ));
+            }
+            hasher.update(&buf[..n]);
+            w.write_all(&buf[..n])
+                .map_err(|e| format!("write {}: {e}", dst.display()))?;
         }
-        total = total
-            .checked_add(n as u64)
-            .ok_or_else(|| "staged bin byte count overflow".to_string())?;
-        if total > max_bytes {
+        w.set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("fchmod {}: {e}", dst.display()))?;
+        Ok(opifex::content::hex(&hasher.finalize()))
+    })();
+    drop(w);
+    let src_sha = match write_res {
+        Ok(sha) => sha,
+        Err(err) => {
             let _ = fs::remove_file(dst);
-            return Err(format!("{}: grew past max_output_bytes during stage", src.display()));
+            return Err(err);
         }
-        w.write_all(&buf[..n])
-            .map_err(|e| format!("write {}: {e}", dst.display()))?;
+    };
+    let dst_sha = match hash_verified_regular_nofollow(dst, max_bytes, label) {
+        Ok(sha) => sha,
+        Err(err) => {
+            let _ = fs::remove_file(dst);
+            return Err(err);
+        }
+    };
+    if dst_sha != src_sha {
+        let _ = fs::remove_file(dst);
+        return Err(format!(
+            "stage {label} {}: SHA-256 verification failed after copy (expected {src_sha}, got {dst_sha})",
+            dst.display()
+        ));
     }
-    w.set_permissions(fs::Permissions::from_mode(0o755))
-        .map_err(|e| format!("fchmod {}: {e}", dst.display()))?;
-    Ok(())
+    Ok(src_sha)
 }
 
-fn ensure_creatable_real_dir(dir: &Path, label: &str) -> Result<(), String> {
+fn open_real_dir_pinned(dir: &Path, label: &str) -> Result<fs::File, String> {
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)
+        .map_err(|e| format!("{label} {}: open directory failed: {e}", dir.display()))?;
+    let m = f
+        .metadata()
+        .map_err(|e| format!("{label} {}: fstat failed: {e}", dir.display()))?;
+    if !m.file_type().is_dir() {
+        return Err(format!("{label} {}: not a real directory", dir.display()));
+    }
+    Ok(f)
+}
+
+fn ensure_creatable_real_dir(dir: &Path, label: &str) -> Result<fs::File, String> {
     if dir.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(format!("{label} {}: must not contain `..`", dir.display()));
     }
     match fs::symlink_metadata(dir) {
-        Ok(m) if !m.file_type().is_symlink() && m.file_type().is_dir() => Ok(()),
+        Ok(m) if !m.file_type().is_symlink() && m.file_type().is_dir() => {
+            open_real_dir_pinned(dir, label)
+        }
         Ok(_) => Err(format!(
             "{label} {}: exists and is not a real directory (symlinks refused)",
             dir.display()
@@ -827,19 +1142,35 @@ fn ensure_creatable_real_dir(dir: &Path, label: &str) -> Result<(), String> {
             }
             fs::create_dir_all(dir)
                 .map_err(|ce| format!("mkdir {label} {}: {ce}", dir.display()))?;
-            let m = fs::symlink_metadata(dir)
-                .map_err(|me| format!("{label} {}: {me}", dir.display()))?;
-            if m.file_type().is_symlink() || !m.file_type().is_dir() {
-                return Err(format!("{label} {}: not a real directory", dir.display()));
-            }
-            Ok(())
+            open_real_dir_pinned(dir, label)
         }
         Err(e) => Err(format!("{label} {}: {e}", dir.display())),
     }
 }
 
+fn verify_dir_dev_ino(dir: &Path, pinned: &fs::File, label: &str) -> Result<(), String> {
+    let expected = pinned
+        .metadata()
+        .map_err(|e| format!("{label} {}: fstat pinned dir failed: {e}", dir.display()))?;
+    let m = fs::symlink_metadata(dir)
+        .map_err(|e| format!("{label} {}: {e}", dir.display()))?;
+    if m.file_type().is_symlink() || !m.file_type().is_dir() {
+        return Err(format!(
+            "{label} {}: replaced with non-directory or symlink (TOCTOU refused)",
+            dir.display()
+        ));
+    }
+    if (m.dev(), m.ino()) != (expected.dev(), expected.ino()) {
+        return Err(format!(
+            "{label} {}: directory identity (dev, ino) changed during build-set (TOCTOU refused)",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_empty_real_dir(dir: &Path, label: &str) -> Result<(), String> {
-    ensure_creatable_real_dir(dir, label)?;
+    let _ = ensure_creatable_real_dir(dir, label)?;
     if fs::read_dir(dir)
         .map_err(|e| format!("{label} {}: {e}", dir.display()))?
         .next()
@@ -1380,5 +1711,54 @@ recipes = [
             fs::read(extracted.join("some-very-long-crate-name-1.2.3/nested-directory-for-pax-testing/another-subdirectory-segment/src/very_long_source_filename_exceeding_one_hundred_bytes.rs")).unwrap(),
             b"pub fn ok() {}\n"
         );
+    }
+
+    #[test]
+    fn stage_file_excl_and_identical_bin_sha256_verification() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src1 = tmp.path().join("src1");
+        let src2_same = tmp.path().join("src2_same");
+        let src3_diff = tmp.path().join("src3_diff");
+        let staged = tmp.path().join("staged_bin");
+        fs::write(&src1, b"\x7fELFidentical-payload").unwrap();
+        fs::write(&src2_same, b"\x7fELFidentical-payload").unwrap();
+        fs::write(&src3_diff, b"\x7fELFd tampered-payload").unwrap();
+
+        let sha = copy_verified_file_excl(&src1, &staged, 0o644, 1024 * 1024, "lib").unwrap();
+        assert_eq!(fs::symlink_metadata(&staged).unwrap().mode() & 0o7777, 0o644);
+        // O_EXCL refuses overwriting existing staged file.
+        assert!(copy_verified_file_excl(&src2_same, &staged, 0o644, 1024 * 1024, "lib").is_err());
+
+        // Identical SHA-256 passes verification without overwriting.
+        verify_identical_staged_bin(&src2_same, &staged, "officina-convert", &sha, 1024 * 1024)
+            .unwrap();
+        // Different built file SHA-256 fails closed.
+        let err =
+            verify_identical_staged_bin(&src3_diff, &staged, "officina-convert", &sha, 1024 * 1024)
+                .unwrap_err();
+        assert!(err.contains("SHA-256 mismatch"), "{err}");
+        // Tampered on-disk staged file also fails closed.
+        fs::write(&staged, b"\x7fELFcorrupted").unwrap();
+        let err2 =
+            verify_identical_staged_bin(&src2_same, &staged, "officina-convert", &sha, 1024 * 1024)
+                .unwrap_err();
+        assert!(err2.contains("SHA-256 mismatch"), "{err2}");
+
+        // P2-10: verify_dir_dev_ino detects TOCTOU directory replacement (real dir or symlink).
+        let sdir = tmp.path().join("stage_dir");
+        let pinned = ensure_creatable_real_dir(&sdir, "--stage-bin-dir").unwrap();
+        verify_dir_dev_ino(&sdir, &pinned, "--stage-bin-dir").unwrap();
+        fs::remove_dir(&sdir).unwrap();
+        fs::create_dir(&sdir).unwrap();
+        assert!(verify_dir_dev_ino(&sdir, &pinned, "--stage-bin-dir")
+            .unwrap_err()
+            .contains("TOCTOU"));
+        fs::remove_dir(&sdir).unwrap();
+        let decoy = tmp.path().join("decoy_dir");
+        fs::create_dir(&decoy).unwrap();
+        std::os::unix::fs::symlink(&decoy, &sdir).unwrap();
+        assert!(verify_dir_dev_ino(&sdir, &pinned, "--stage-bin-dir")
+            .unwrap_err()
+            .contains("TOCTOU"));
     }
 }

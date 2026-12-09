@@ -1,0 +1,39 @@
+# First-party Atrium system recipe for Aqueduct GPU host endpoint and shader tool (aqueduct-gpu-host/).
+#
+# When publishing or building offline, attach a pinned vendor archive
+# (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` / `--vendor-archive`
+# (prepared via `fabrica vendor`).
+
+[package]
+id = "org.atrium.system.aqueduct-gpu-host"
+kind = "system"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "a5f28593d1498586c3c389c917dd0b7f07b1b331"
+lock_sha256 = "70993980fff827fc07270a6924b9af9dd9477fe687a84a4a41b27a29d3e4d440"
+subdir = "aqueduct-gpu-host"
+source_date_epoch = 1796757755
+
+[toolchain]
+layers = ["rust@1.100.0", "c-dev@2026.11"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+bins = ["aqueduct-gpu-host", "aqueduct-shader-tool"]
+profile = "release"
+target = "aarch64-unknown-freebsd"
+
+[output]
+strip = true
+
+[limits]
+timeout_secs = 1800
+max_output_bytes = 268435456
+max_ram_mb = 4096
+max_procs = 256
+pcpu = 400
+work_disk_mb = 4096

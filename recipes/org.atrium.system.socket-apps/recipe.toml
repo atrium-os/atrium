@@ -1,0 +1,49 @@
+# First-party Atrium system recipe for Atrium minimal socket desktop tools (atrium-clock-socket/, atrium-edit-socket/, atrium-find-socket/).
+#
+# When publishing or building offline, attach a pinned vendor archive
+# (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` / `--vendor-archive`
+# (prepared via `fabrica vendor`).
+
+[package]
+id = "org.atrium.system.socket-apps"
+kind = "system"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "284dc0374dd3df81a8db92af0abab087c72b2aca"
+lock_sha256 = "ef77372fe2bc733da87b903f5c3b23a951c0ce36a92addedf515d8eb031545b2"
+subdir = "atrium-clock-socket"
+source_date_epoch = 1796420283
+
+[toolchain]
+layers = ["rust@1.100.0"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+bins = ["atrium-clock-socket"]
+profile = "release"
+target = "aarch64-unknown-freebsd"
+
+[[build.extra_crates]]
+subdir = "atrium-edit-socket"
+lock_sha256 = "db1486ffe49a75887fd48e35b85f5a084ddaf9ac7d7e0d9a89757f8c6286e8be"
+bins = ["atrium-edit-socket"]
+
+[[build.extra_crates]]
+subdir = "atrium-find-socket"
+lock_sha256 = "96155bb14b02c8a0ac9b2d921c18adbb2cd664b8f10f9551433a457901b56953"
+bins = ["atrium-find-socket"]
+
+[output]
+strip = true
+
+[limits]
+timeout_secs = 1800
+max_output_bytes = 268435456
+max_ram_mb = 4096
+max_procs = 256
+pcpu = 400
+work_disk_mb = 4096

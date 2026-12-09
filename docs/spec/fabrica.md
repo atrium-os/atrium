@@ -239,7 +239,10 @@ user-supplied `RUSTFLAGS`**.
 | `kind` | `String` | Typed backend: `"cargo"` \| `"cmake"` \| `"meson"` (all three implemented). |
 | `manifest` | `String` (default `""`) | Safe relative path to the bundle's `atrium.toml` manifest overlay (required non-empty for `"app"` / non-`"system"`; **must** be omitted or empty when `[package].kind = "system"` so desktop manifests cannot masquerade as system builds). |
 | `package` | `String` (optional) | Cargo-only (`1..=64` ASCII `[A-Za-z0-9_-]`, cannot start with `-`). Selects an explicit workspace member via `cargo build -p <pkg>`. |
-| `bins` | `Vec<String>` | `1..=16` unique validated binary names (ASCII alphanumerics, `-`, `_`; cannot start with `-`). |
+| `bins` | `Vec<String>` | `1..=16` unique validated binary names (ASCII alphanumerics, `-`, `_`; cannot start with `-`), or required empty `[]` when `lib = true`. |
+| `lib` | `bool` | Default `false`. Cargo + `kind = "system"` only (mutually exclusive with `no_std_static` and non-empty `bins`). Requires `output.libs` or `output.static_libs` non-empty, builds Cargo `--lib` targets (`cdylib`/`staticlib`), omits `Scrt1.o` and `--dynamic-linker` on cross-builds, and stages declared `output.libs` / `output.static_libs`. |
+| `soname` | `String` (optional) | Allowed only when `lib = true`. Must pass the private shared-library name validator (forbids base system libs including `libsys` and `libcompiler_rt`). Emits `-C link-arg=-soname=<soname>` (cross `rust-lld`) or `-Wl,-soname=<soname>` (native ELF) and is verified against `DT_SONAME` in Phase 3 ELF64 audit. |
+| `no_std_static` | `bool` | Default `false`. Cargo + `kind = "system"` only (mutually exclusive with `lib`). Builds `#![no_std]` static non-PIE Hospes ELFs without requiring a FreeBSD sysroot using fixed audited static `RUSTFLAGS`, `-Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem --config profile.release.panic="abort"`, and strict Phase 3 static ELF audit (`>= 1` `PT_LOAD`, `0` `DT_NEEDED`, no `PT_INTERP`, no `DT_RUNPATH`/`DT_SONAME`, NX `PT_GNU_STACK`). Supports `extra_crates`. |
 | `features` | `Vec<String>` | `0..=64` validated feature tokens (cannot start with `-`, no whitespace/control chars). Default `[]`. |
 | `no_default_features` | `bool` | Default `false`. Passes `--no-default-features` to Cargo when `true`. |
 | `profile` | `String` | Default `"release"`. Safe allowlisted profile token (cannot start with `-`). |
@@ -256,9 +259,10 @@ Compiled binaries in `[build].bins` are placed at the executable paths declared 
 
 | Field | Type | Default / Validation rules |
 |---|---|---|
-| `strip` | `bool` | Default `true`. Deterministically strips debug symbols from staged ELF binaries when `llvm-strip` / `strip` is available. |
+| `strip` | `bool` | Default `true`. Deterministically strips debug symbols from staged ELF binaries (and uses `--strip-unneeded` for C `.so` libs; never strips `.a` static archives). |
 | `assets` | `Vec<{ src, dst }>` | Default `[]`, `0..=64` entries. Copies static regular files from verified source (`src`) into bundle staging (`dst`). Both `src` and `dst` must be safe relative paths (`O_NOFOLLOW`, no `..`, no symlinks). `dst` forbids reserved top-level bundle files (`atrium.toml`, `atrium.toml.sig`, `content.index`, `components.index`, and `opifexd`'s revision marker) and forbids colliding with staged binaries or duplicate destinations. |
-| `libs` | `Vec<String>` | Default `[]`, `0..=32` (`MAX_LIBS`) unique private shared library filenames (`1..=128` ASCII bytes starting with `[A-Za-z]`, ending with `.so` or `.so.<ver>`, no `/`, `\`, or `..`). Audited via `O_NOFOLLOW`, ELF magic `\x7fELF`, non-setuid, `nlink == 1`, rejecting undeclared `.so` files and base system libraries (`libc.so*`, `libm.so*`, `libthr.so*`, `ld-elf*`), and staged under bundle `lib/<name>`. |
+| `libs` | `Vec<String>` | Default `[]`, `0..=32` (`MAX_LIBS`) unique private shared library filenames (`1..=128` ASCII bytes starting with `[A-Za-z]`, ending with `.so` or `.so.<ver>`, no `/`, `\`, or `..`). Audited via `O_NOFOLLOW`, hardened ELF64 LE parser (`>= 1` non-overlapping `PT_LOAD`, `ET_DYN`, target arch, optional `DT_SONAME`, `!PT_INTERP`, NX `PT_GNU_STACK`, `DT_STRSZ`-bounded dynamic strings, refusal of duplicate `PT_DYNAMIC`/`DT_STRTAB`/`DT_STRSZ`/`DT_SONAME`/`DT_RUNPATH`/`PT_GNU_STACK`, refusal of `DT_RPATH`/`DT_AUXILIARY`/`DT_FILTER`/`DT_AUDIT`/`DT_DEPAUDIT`/`SHN_XINDEX`, allowlisted `DT_NEEDED`), non-setuid, `nlink == 1`, rejecting undeclared `.so` files and base system libraries (`libc.so*`, `libm.so*`, `libthr.so*`, `libsys.so*`, `libcompiler_rt*`, `ld-elf*`), and staged under `lib/<name>` (`0o644`). |
+| `static_libs` | `Vec<String>` | Default `[]`, `0..=8` entries, `kind = "system"` only (and requires `build.lib = true` for Cargo recipes). Each entry matches `lib[A-Za-z0-9._-]+\.a` (`<= 64` bytes, no `/`, `..`, or leading `-`; forbids base-system archives `libc.a`, `libm.a`, `libthr.a`, `libgcc*.a`, `libcompiler_rt.a`, `libsys.a`, etc.; no collision with `libs` or `assets`). Verified via full bounded POSIX/GNU/BSD `ar` parser to exact EOF (`>= 1` object member, 60-byte headers, 2-byte alignment, ELF64 LE `ET_REL` + `expected_arch` check on object members), staged at `lib/<name>` (`0o644`, never stripped), and recorded in `content.index`, `components.index`, and `system.toml`. |
 
 #### `[limits]` (optional, `#[serde(default)]`)
 
@@ -570,9 +574,9 @@ capabilities, worker entries, or metadata) to inherit a publisher signature.
 | `fabrica check <recipe.toml> [--enforce-license] [--allow-file-url]` | Parse and strictly validate `recipe.toml`, bounds, paths, `[build].package`, `[[build.extra_crates]]`, `[build].configure` blocklists, `[output].libs`, SPDX syntax (and permissive allowlist with `--enforce-license`), and manifest reference (omitted for `"system"`, required otherwise) without running a build. |
 | `fabrica check-set <set.toml> [--enforce-license] [--allow-file-url]` | Validate a declarative `RecipeSet` (`recipes/sets/*.toml`: `#[serde(deny_unknown_fields)]`, `<= 256 KiB`, `1..=128` unique safe relative recipe paths), validate every referenced `recipe.toml`, and refuse duplicate `[package].id` entries across the set. |
 | `fabrica vendor <recipe.toml \| set.toml> --source-checkout <repo> --out <vendor-dir> [--archive <out.tar.gz>] [--allow-file-url]` | Explicit Phase 1 prep helper (separate from offline `build` / `build-set`): collects every Cargo `Cargo.toml` manifest (primary + `extra_crates`) from a single recipe or set, runs `cargo vendor --locked --sync ...` via `Command::arg`, verifies every third-party lockfile crate exists in `<vendor-dir>`, and optionally writes a deterministic `.tar.gz` via `O_EXCL \| O_NOFOLLOW` printing its SHA-256. |
-| `fabrica build <recipe.toml> [--source-dir <dir> \| --source-archive <tar> \| --source-checkout <repo>] [--vendor-dir <dir> \| --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>] [--manifest-dir <dir>] [--patch-dir <dir>] --out <dir> [--sysroot <dir>] [--target <triple>] [--build-std] [--tessera-core-lib <dir>] [--cargo-target-cache <dir>] [--enforce-license] [--allow-file-url] [--keep-work] [--jail] [--jaild-socket <path>]` | Execute Phases 1–3 on verified local, clean monorepo checkout (`--source-checkout`, `HostIsolated`-only), or Phase 1 fetched (`--fetch-cmd`/`--fetch-dir`, hardened `git` + `opifex-fetch` streaming SHA-256) inputs under `HostIsolated` or `--jail` (`FreeBsdJailRunner` over `--jaild-socket`, default `/var/run/atrium/jaild.sock`), writing an unsigned `atrium.toml` (`app`) or `system.toml` (`system`) tree with deterministic `components.index` and `content.index` into `--out` and printing the 4-field `<id> <version> sha256:<content> sha256:<manifest>` line. `--source-checkout` and host cross-build options are strictly refused under `--jail`. |
-| `fabrica build-set <set.toml> --source-checkout <repo> [--vendor-dir <dir> \| --vendor-archive <tar>] --out <dir> [--stage-bin-dir <dir>] [--sysroot <dir>] [--target <triple>] [--build-std] [--tessera-core-lib <dir>] [--cargo-target-cache <dir>] [--only <id1,id2>] [--enforce-license] [--allow-file-url]` | Stage the clean monorepo checkout (skipping `.git`, `target`, `scratch`, `.cargo`, `freebsd-src`, and VM/archive files) and vendor tree ONCE, share a single `build_std_vendor` + `cargo_home` when `--cargo-target-cache` is set so `RUSTFLAGS` stays byte-identical across recipes, build every selected recipe offline (`--offline --locked`) into `<out>/<pkg-id>/`, optionally copy all verified binaries into `<stage-bin-dir>/` (failing closed on any filename collision), and write `<out>/build-manifest.list`. |
-| `fabrica repro-check <recipe.toml> [--source-dir <dir> \| --source-archive <tar> \| --source-checkout <repo>] [--vendor-dir <dir> \| --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>] [--manifest-dir <dir>] [--patch-dir <dir>] [--sysroot <dir>] [--target <triple>] [--build-std] [--tessera-core-lib <dir>] [--enforce-license] [--allow-file-url]` | Run two independent builds in two differently named temporary directories (distinct path lengths) for Cargo, CMake, or Meson recipes and assert byte-identical `content` and `manifest` SHA-256 digests (strictly refuses `--cargo-target-cache`). Exits non-zero with file-level diffs on any divergence. |
+| `fabrica build <recipe.toml> [--source-dir <dir> \| --source-archive <tar> \| --source-checkout <repo>] [--vendor-dir <dir> \| --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>] [--manifest-dir <dir>] [--patch-dir <dir>] --out <dir> [--sysroot <dir>] [--target <triple \| host>] [--build-std] [--tessera-core-lib <dir>] [--cargo-target-cache <dir>] [--enforce-license] [--allow-file-url] [--keep-work] [--jail] [--jaild-socket <path>]` | Execute Phases 1–3 on verified local, clean monorepo checkout (`--source-checkout`, `HostIsolated`-only), or Phase 1 fetched (`--fetch-cmd`/`--fetch-dir`, hardened `git` + `opifex-fetch` streaming SHA-256) inputs under `HostIsolated` or `--jail` (`FreeBsdJailRunner` over `--jaild-socket`, default `/var/run/atrium/jaild.sock`), writing an unsigned `atrium.toml` (`app`) or `system.toml` (`system`) tree with deterministic `components.index` and `content.index` into `--out` and printing the 4-field `<id> <version> sha256:<content> sha256:<manifest>` line. `--source-checkout`, `--target host`, and host cross-build options are strictly refused under `--jail`. |
+| `fabrica build-set <set.toml> --source-checkout <repo> [--vendor-dir <dir> \| --vendor-archive <tar>] --out <dir> [--stage-bin-dir <dir>] [--stage-lib-dir <dir>] [--sysroot <dir>] [--target <triple \| host>] [--build-std] [--tessera-core-lib <dir>] [--cargo-target-cache <dir>] [--only <id1,id2>] [--enforce-license] [--allow-file-url]` | Stage the clean monorepo checkout (skipping `.git`, `target`, `scratch`, `.cargo`, `freebsd-src`, and VM/archive files) and vendor tree ONCE, share a single `build_std_vendor` + `cargo_home` when `--cargo-target-cache` is set so `RUSTFLAGS` stays byte-identical across recipes, build every selected recipe offline (`--offline --locked`) into `<out>/<pkg-id>/`, optionally stage verified binaries into `<stage-bin-dir>/` (failing closed on collisions except identical `extra_crates` companions with verified byte-identical SHA-256) and declared libraries into `<stage-lib-dir>/` (`O_EXCL \| O_NOFOLLOW`, `0o644`), and write `<out>/build-manifest.list`. |
+| `fabrica repro-check <recipe.toml> [--source-dir <dir> \| --source-archive <tar> \| --source-checkout <repo>] [--vendor-dir <dir> \| --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>] [--manifest-dir <dir>] [--patch-dir <dir>] [--sysroot <dir>] [--target <triple \| host>] [--build-std] [--tessera-core-lib <dir>] [--enforce-license] [--allow-file-url]` | Run two independent builds in two differently named temporary directories (distinct path lengths) for Cargo, CMake, or Meson recipes and assert byte-identical `content` and `manifest` SHA-256 digests (strictly refuses `--cargo-target-cache`). Exits non-zero with file-level diffs on any divergence. |
 | `fabrica provenance <recipe.toml> [--out <file>] [--enforce-license]` | Derive and emit canonical `opifex_catalog::SourceProvenance` TOML from a recipe (requiring a pinned `commit` and `https://` URLs; fails closed for `kind = "system"`; writes via `O_EXCL \| O_NOFOLLOW` when `--out` is set, otherwise stdout). Output feeds `opifex catalog add --source`. |
 | `fabrica rebuild-release <release.toml> [--source-dir <dir>] [--vendor-dir <dir> \| --vendor-archive <tar>] [--fetch-cmd <bin>] [--fetch-dir <dir>] [--expected-index <file>] --out <dir> [--dev-tag <tag>] [--enforce-license] [--keep-work] [--jail] [--jaild-socket <path>]` | Read a serialized `opifex_catalog::Release` TOML (`O_NOFOLLOW <= 512 KiB`), synthesize the recipe strictly from the signed `Release` + `SourceProvenance` (staging `release.manifest` privately so source-tree `atrium.toml` is never trusted), fetch inputs via `--fetch-cmd`/`--fetch-dir` when `--source-dir` is omitted (or combine `--source-dir` with `--fetch-cmd`/`--fetch-dir` for vendor fetch), run Phases 1–3 (`HostIsolated` or `--jail`; strictly refuses `--source-checkout` and host cross-build options), and apply Phase 4: on `VerifiedMatch` copy hash-verified files into empty `--out` and attach verified `release.sig` (`O_EXCL \| O_NOFOLLOW`); on `Diverged` downgrade into unsigned `dev.<tag>.<id>` (default `--dev-tag local`) with file diffs. |
 | `fabrica jail-plan <recipe.toml> [--run-id <id>] [--root <path>] [--src <path>] [--vendor <path>] [--work <path>] [--toolchains <path>] [--fstab <path>] [--user <name>] [--allow-file-url]` | Validate and render the FreeBSD `FreeBsdJailPlan` (`jail.conf` parameters, `nullfs` mounts, `rctl` rules, and `jaild` `sysfil_class = "develop"` metadata) without calling `jail_set(2)`. |
@@ -605,41 +609,60 @@ recipes = [
 ]
 ```
 
-First-party sets checked into `recipes/sets/`:
-- `recipes/sets/bootstrap-userspace.toml` (13 recipes, 25 unique binaries, 0 filename collisions)
-- `recipes/sets/system-services.toml` (35 `kind = "system"` recipes, 75 unique binaries, 0 collisions)
-- `recipes/sets/desktop-apps.toml` (20 `kind = "app"` recipes)
-- `recipes/sets/all.toml` (55 first-party `org.atrium.*` recipes = `system-services.toml` ∪ `desktop-apps.toml`)
+First-party sets checked into `recipes/sets/` (11 sets):
+- `recipes/sets/bootstrap-userspace.toml` (13 recipes, 26 unique binaries, 0 filename collisions)
+- `recipes/sets/live-installer.toml` (9 recipes, 18 unique binaries covering all 13 live-installer binaries)
+- `recipes/sets/portcullis-stack.toml` (7 recipes, 15 unique binaries matching `scripts/deploy-portcullis.sh`)
+- `recipes/sets/runtime-clients.toml` (6 recipes, 14 unique binaries matching `scripts/opifex-runtime-clients.sh`)
+- `recipes/sets/runtime-host-tools.toml` (2 recipes, 6 unique binaries built natively via `--target host`)
+- `recipes/sets/prelum-r7.toml` (11 recipes, 28 unique binaries with deduped `officina-convert`)
+- `recipes/sets/c-sdk.toml` (1 recipe: `libatrium.so` with `SONAME=libatrium.so.0` + `libatrium.a`)
+- `recipes/sets/hospes.toml` (2 recipes, 4 binaries: 3 static `#![no_std]` Hospes hosts + `hospes-install`)
+- `recipes/sets/system-services.toml` (61 `kind = "system"` recipes, 129 unique binaries, 2 `.so`, 1 `.a`, 0 collisions)
+- `recipes/sets/desktop-apps.toml` (20 `kind = "app"` recipes, 26 unique binaries)
+- `recipes/sets/all.toml` (81 first-party `org.atrium.*` recipes = `system-services.toml` ∪ `desktop-apps.toml`, 155 unique binaries, 2 `.so`, 1 `.a`)
 
-### 5.4 Host cross-builds, `kind = "system"` packaging, and `bootstrap-atrium.sh` cutover
+### 5.4 Host cross-builds, `kind = "system"` packaging, and production build-script cutover
 
-- **`kind = "system"` packaging (`atrium-system-pkg/1`):** System daemons and base tools run
-  under `audit_and_pack_system_in_tree` using the exact same hostile-output (`O_NOFOLLOW`,
-  zero symlinks/hardlinks/setuid/devices/FIFOs, `max_output_bytes`) and multi-crate SPDX
-  permissive checks as desktop apps, refuse any stray `atrium.toml`/`.sig`, and commit
-  deterministic `bin/*`, `components.index`, `content.index`, and `system.toml` (`schema =
-  "atrium-system-pkg/1"`, `[system]` `id`, `version`, `arch`, `content`, `bins`) via the
+- **`kind = "system"` packaging (`atrium-system-pkg/1`):** System daemons, C-ABI libraries
+  (`lib = true`), static `#![no_std]` Hospes hosts (`no_std_static = true`), and base tools
+  run under `audit_and_pack_system_in_tree_with_options` using the exact same hostile-output
+  (`O_NOFOLLOW`, zero symlinks/hardlinks/setuid/devices/FIFOs, `max_output_bytes`), hardened
+  pure-Rust ELF64 LE auditing (`>= 1` non-overlapping `PT_LOAD`, `DT_STRSZ`-bounded dynamic
+  string lookup, refusal of duplicate `PT_DYNAMIC`/`PT_GNU_STACK`/`DT_STRTAB`/`DT_STRSZ`/`DT_SONAME`/`DT_RUNPATH`
+  and `DT_RPATH`/`DT_AUXILIARY`/`DT_FILTER`/`DT_AUDIT`/`DT_DEPAUDIT`/`SHN_XINDEX`; `ET_DYN` PIE
+  for standard binaries; `ET_DYN` + `DT_SONAME` + `!PT_INTERP` + allowlisted `DT_NEEDED` for
+  `.so` libs; static `0` `DT_NEEDED` + NX `PT_GNU_STACK` for `no_std_static`; full bounded
+  POSIX/GNU/BSD `ar` parser to exact EOF + `ET_REL` target-arch verification for
+  `output.static_libs`, rejecting base-system static archives), and multi-crate SPDX permissive
+  checks as desktop apps, refuse any stray `atrium.toml`/`.sig` or undeclared regular files,
+  and commit deterministic `bin/*`, `lib/*`, `components.index`, `content.index`, and
+  `system.toml` (`schema = "atrium-system-pkg/1"`, `[system]` `id`, `version`, `arch`,
+  `content`, `bins`, optional `libs`/`static_libs`) via the `O_DIRECTORY | O_NOFOLLOW`-pinned
   TOCTOU-rechecked rollback-protected `commit_staged_bundle`.
 - **Host cross-build options (`HostCrossConfig`, strictly `HostIsolated`-only):**
   `--sysroot <dir>` (validated real directory with `lib/`, `usr/lib/`, and FreeBSD CRT
-  objects `Scrt1.o`, `crti.o`, `crtbeginS.o`, `crtendS.o`, `crtn.o`), allowlisted
-  `--target` (`x86_64-unknown-freebsd` \| `aarch64-unknown-freebsd`), `--build-std`
-  (auto-enabled for Tier 3 `aarch64-unknown-freebsd` or when prebuilt `rust-std` is absent
-  while `rust-src` is present, merging `rust-src`'s std vendor crates privately **after**
-  verifying every recipe lockfile crate already lives in `staged.vendor_dir`),
-  `--tessera-core-lib <dir>` (strictly passes `TESSERA_CORE_LIB` only after validating
-  `libtessera_core.a`), and `--cargo-target-cache <dir>` (developer/bootstrap cache reuse;
-  strictly refused under `--jail`, `repro-check`, and `rebuild-release`). In `build-set`
-  with `--cargo-target-cache`, Fabrica shares one `cargo_home` and one `build_std_vendor`
-  across the set and keeps `--remap-path-prefix` / `RUSTFLAGS` byte-identical across recipes
-  so `core`/`std` and shared dependency rlibs compile once per run.
-- **`scripts/bootstrap-atrium.sh` cutover:** `ph_userspace()` builds `fabrica` once on the
-  host (`cargo build --locked --release -p fabrica --bin fabrica`), prepares or reuses the
-  offline vendor directory (`FABRICA_VENDOR_DIR` or `fabrica vendor`), cross-builds
-  `recipes/sets/bootstrap-userspace.toml` via `fabrica build-set --sysroot --target
-  --tessera-core-lib --cargo-target-cache --stage-bin-dir --enforce-license`, copies
-  `build-manifest.list` into `$LOGS/userspace-build-manifest.list`, and verifies all 25
-  expected binaries before `ph_stage()` copies them (and `build-manifest.list`) into `dist/`.
+  objects `Scrt1.o`, `crti.o`, `crtbeginS.o`, `crtendS.o`, `crtn.o`; omitted for `no_std_static`
+  Hospes builds which require no FreeBSD sysroot), allowlisted `--target`
+  (`x86_64-unknown-freebsd` \| `aarch64-unknown-freebsd` \| `host`), `--build-std`
+  (auto-enabled for Tier 3 `aarch64-unknown-freebsd`, `no_std_static = true`, or when prebuilt
+  `rust-std` is absent while `rust-src` is present, merging `rust-src`'s std vendor crates
+  privately **after** verifying every recipe lockfile crate already lives in `staged.vendor_dir`),
+  automatic clean cross C/C++ env (`CC_`, `CXX_`, `AR_`, `CFLAGS_`, `CXXFLAGS_` with `-g0` and
+  `-ffile-prefix-map`/`-fdebug-prefix-map`/`-fmacro-prefix-map`, `ZERO_AR_DATE=1`) for crates
+  with C build scripts (`ring`, `zstd-sys`, `cc`), `--tessera-core-lib <dir>` (strictly passes
+  `TESSERA_CORE_LIB` only after validating `libtessera_core.a`), and `--cargo-target-cache <dir>`
+  (developer/bootstrap cache reuse; strictly refused under `--jail`, `repro-check`, and
+  `rebuild-release`). `--target host` (strictly refused under `--jail`, `rebuild-release`,
+  `--sysroot`, `--build-std`, and `no_std_static`) builds host-native tools offline under
+  `--locked --enforce-license`.
+- **Production build-script cutover (`scripts/lib/fabrica-build.sh`):** All production Atrium
+  userspace build, deploy, and staging scripts (`bootstrap-atrium.sh`, `build-live-installer.sh`,
+  `deploy-portcullis.sh`, `tessera-tools-cross.sh`, `opifex-runtime-clients.sh`,
+  `prelum-r7-build.sh`, `install-c-sdk.sh`, `hospes-build.sh` using `sysroot="none"` for
+  sysroot-less `#![no_std]` FreeBSD targets, `opifex-cjk-fonts.sh`) drive builds through
+  `fabrica vendor` + `fabrica build-set --enforce-license` against the 11 declarative sets
+  under `recipes/sets/`.
 
 ---
 
@@ -1068,29 +1091,38 @@ proc-macros, build servers, and third-party catalog entries may all be malicious
     - Run 2 (`bootstrap-userspace.toml`, 458 s, `libstd=1`): `opifex`, `opifexd`, `opifex-check`, `opifex-fetch`, `fabrica` (self-cross-built), `atrium-jaild`, `atrium-volumes`, `atrium-volumes-cli`.
     - Run 3 (`bootstrap-userspace.toml`, 527 s, `libstd=1`): `atrium-liveupd`, `klpctl`, `forum-bar`, `forum-dock`.
     - Run 4 (multi-crate `extra_crates` + apps, 504 s, `libstd=1`): `conditord`, `atrium-install`, `atrium-install-tui` (`org.atrium.system.conditor`), `forum-wm` (`org.atrium.forum-wm`), `atrium-term-socket` (`org.atrium.terminal`).
+- **Full-fleet expansion — C-ABI libraries (`lib`/`soname`/`static_libs`), static `#![no_std]` Hospes (`no_std_static`), `--target host`, `--stage-lib-dir`, 83-recipe catalog, 11 sets, production script cutover, and full 81-recipe FreeBSD cross-build verification (`portcullis/fabrica/`, `recipes/`, `atrium-tessera/rs/tessera-sys/build.rs`, `scripts/lib/fabrica-build.sh`, `scripts/fabrica-recipes-check.sh`):**
+  - *Engine extensions & hardening (`portcullis/fabrica/src/{recipe,audit,build,fleet,main}.rs`, `tests/integration.rs`, 0 new external crates):* added `[build].lib` / `[build].soname` / `[output].static_libs` (pure library recipes with `bins = []`, `Scrt1.o` + `--dynamic-linker` omitted on cross-builds, `-soname`, base-system `.so`/`.a` blocklist incl. `libsys` and `libcompiler_rt`, hardened pure-Rust ELF64 LE auditor rejecting duplicate `PT_DYNAMIC`/`PT_GNU_STACK`/`DT_STRTAB`/`DT_STRSZ`/`DT_SONAME`/`DT_RUNPATH`, overlapping `PT_LOAD`, `DT_RPATH`/`DT_AUXILIARY`/`DT_FILTER`/`DT_AUDIT`/`DT_DEPAUDIT`/`SHN_XINDEX`, and bounding dynamic strings inside `DT_STRSZ`, plus full bounded POSIX/GNU/BSD `ar` parser to exact EOF verifying ELF64 LE `ET_REL` target arch), `[build].no_std_static = true` (sysroot-less fixed static non-PIE `RUSTFLAGS`, `-Z build-std=core,alloc -Z build-std-features=compiler-builtins-mem --config profile.release.panic="abort"`, 0 `DT_NEEDED` + NX `PT_GNU_STACK` audit, multi-crate `extra_crates` support for `hospes`), library-level `kind = "system"` enforcement (`validate_system_only_build_fields`), `--stage-lib-dir` (`O_EXCL | O_NOFOLLOW`, `0o644`, SHA-256 verified) + open `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` FD pinning on `--stage-bin-dir`/`--stage-lib-dir`/`bundle_out`, `--stage-bin-dir` identical-companion `extra_crates` deduplication (full spec incl. `target`/`source_date_epoch` + byte-identical SHA-256 verification without overwrite; fail-closed on any mismatch), `--target host` (strictly refused under `--jail`/`rebuild-release`/`--sysroot`/`--build-std`/`no_std_static`), and automatic clean cross C/C++ env (`CC_`, `CXX_`, `AR_`, `CFLAGS_`/`CXXFLAGS_` with `-g0` and `-f*-prefix-map`, `ZERO_AR_DATE=1`). Host `portcullis` suite: **236 passed, 0 failed, 2 ignored** (`fabrica` **28 unit + 35 integration = 63/63**), FreeBSD `x86_64-unknown-freebsd` `--all-targets` check clean with `-D warnings`.
+  - *Full first-party catalog (`recipes/`, `recipes/sets/`):* expanded from 57 to **83 recipes** (**20 `kind = "app"`** + **61 `kind = "system"`** + **2 runnable examples**, covering **155 unique binaries + 2 shared `.so` libs + 1 static `.a` archive**) and **11 declarative sets**: `bootstrap-userspace.toml` (13 / 26 bins incl. `fresco-renderer`), `live-installer.toml` (9 / 18 bins), `portcullis-stack.toml` (7 / 15 bins), `runtime-clients.toml` (6 / 14 bins), `runtime-host-tools.toml` (2 / 6 bins), `prelum-r7.toml` (11 / 28 unique bins), `c-sdk.toml` (1: `libatrium.so` + `libatrium.a`), `hospes.toml` (2 / 4 bins, supporting sysroot-less `no_std` FreeBSD builds via `sysroot="none"` in `scripts/lib/fabrica-build.sh` / `scripts/hospes-build.sh`), `system-services.toml` (61 / 129 bins + 2 `.so` + 1 `.a`), `desktop-apps.toml` (20 / 26 unique bins), and `all.toml` (81 first-party recipes). Minimally refreshed **37 drifted `Cargo.lock`** files, added tracked `lyra/Cargo.lock` (un-ignoring it in `lyra/.gitignore`), and added FreeBSD `x86_64` `compiler_rt` linkage in `atrium-tessera/rs/tessera-sys/build.rs` so `tessera-tools` links `-DBLAKE3_USE_X86=1` `__builtin_cpu_supports` cleanly with `rust-lld`. `python3 scripts/licence-audit.py` across all 124 lockfiles (**1,011 crate versions**): **0 failing, 0 not checked**. `fabrica vendor recipes/sets/all.toml` vendored **992 crates across 91 manifests (81 recipes)** cleanly under `--locked`. `scripts/fabrica-recipes-check.sh` expanded to **444 ok, 0 failed** (including `lib = true` `Cargo.toml` `cdylib`/`staticlib` + output name parity and all 11 sets).
+  - *Exhaustive 81-recipe `x86_64-unknown-freebsd` cross-build + host-tools proof (`~/atrium-vm-amd64/sysroot`, `--enforce-license`):*
+    - **77 / 81 first-party recipes PASSED end-to-end** -> **142 unique stripped FreeBSD `x86_64` ELFs** (139 PIE + 3 static `no_std` Hospes: `hospes-codec`, `hospes-cdm`, `sigillum-p11`) **+ 2 shared C-ABI `.so` libs** (`libatrium.so` with verified `DT_SONAME = libatrium.so.0`, `libatrium_vk_icd.so`) **+ 1 static `ar` archive** (`libatrium.a`, full `ar` + `ET_REL` `EM_X86_64` verified to exact EOF), including live identical-companion deduplication on `officina-convert` across `sheets` + `slides` + `write` in a single `fabrica build-set --stage-bin-dir` run, and **100% pass** on `bootstrap-userspace` (**13/13**), `live-installer` (**9/9**), `portcullis-stack` (**7/7**), `runtime-clients` (**6/6**), `runtime-host-tools` (**2/2** both FreeBSD and `--target host` = 6 host ELFs), `c-sdk` (**1/1**), and `hospes` (**2/2**).
+    - **4 / 81 recipes with upstream / external-dep blockers** (transparently documented): `org.atrium.system.carillon-guest` (`carillon-guest/src/main.rs:146,216,298` missing `samples` in `ImageCreatePayload`), `org.atrium.system.prelum` (`prelum/prelumd/src/jail.rs:176,192` missing `readbps`/`readiops`/`writebps`/`writeiops` in `RctlLimits`), `org.atrium.player` (`atrium-player/decode/build.rs:8` external `libdav1d` via `pkg-config` absent from base sysroot), and `org.atrium.system.peregrinus` (`peregrinus/peregrinus-launch/build.rs:33` requires prebuilt `libperegrinus.so` / `PEREGRINUS_LIB_DIR`).
+    - *Deferred / non-FreeBSD omissions:* `atrium-spv-compile` deferred while `atrium-spv-backend-bespoke` references out-of-repo `../../pptk/crates/pptk-codegen-arm64`; `hospes/sigillum-p11-usb` omitted from `hospes-tools` (Linux-only `usbfs` `libc::Ioctl` test tool); `navigator-render/nsg-raster` omitted from `navigator-workers` (review-only `required-features = ["raster"]`).
 - **Verification:**
-  - Host suites: **229 passed, 0 failed, 2 pre-existing ignored** (Vulkan host fixture) in
-    `portcullis` across `fabrica` (24 unit + 32 integration = **56/56**, incl. `kind = "system"`,
-    `[[build.extra_crates]]`, `[build].package`, `HostCrossConfig` `0700`/non-world-writable
-    cache + target-derived `system.toml` `arch`, `rebuild_release` library-level cross refusal,
+  - Host suites: **236 passed, 0 failed, 2 pre-existing ignored** (Vulkan host fixture) in
+    `portcullis` across `fabrica` (**28 unit + 35 integration = 63/63**, incl. `kind = "system"`,
+    `[build].lib`/`soname`/`output.static_libs`, `[build].no_std_static`, hardened ELF64 LE &
+    full POSIX/GNU/BSD `ar` + `ET_REL` auditors, `--stage-lib-dir`, open `O_DIRECTORY` FD
+    pinning, `--target host`, identical-companion deduplication, `[[build.extra_crates]]`,
+    `[build].package`, `HostCrossConfig` `0700`/non-world-writable cache + target-derived
+    `system.toml` `arch` + cross C/C++ env, `rebuild_release` library-level cross refusal,
     strict undeclared `system` file refusal, bootstrap/kmod checkout staging exclusions,
     `RecipeSet`, `build-set`, cross-subdir `--cargo-target-cache` `RUSTFLAGS` parity,
     two-directory CMake & Meson `repro-check`, real `opifex-fetch --dir`, hardened `git`,
     `archive_sha256` round-trip, mock-`jaild` lifecycle, and staged-commit TOCTOU/rollback/zero-emission
-    tests), `jaild-policy` (14 unit + 4 `deploy_merge`), `opifex-catalog` (35 unit, incl.
+    tests), `jaild-policy` (14 unit + 4 `deploy_merge` = 18), `opifex-catalog` (35 unit, incl.
     optional `archive_sha256`), and `opifex` (53 lib + 1 `opifex` bin + 5 `opifexd` bin + 10
-    `source_rebuild` + 35 `daemon` + 16 other integration), plus `opifex-sheet` (20 lib + 5
-    `opifex-sheetd`, **254 total**) and `atrium-gpu-app` (`9/9` default, `11/11` `--features
+    `source_rebuild` + 35 `daemon` + 16 other integration = 120), plus `opifex-sheet` (20 lib + 5
+    `opifex-sheetd` = 25, **261 total**) and `atrium-gpu-app` (`9/9` default, `11/11` `--features
     graphics`); 0 warnings under `RUSTFLAGS="-D warnings"` in `portcullis`/`opifex-sheet`;
-    `python3 scripts/licence-audit.py portcullis`, `opifex-sheet`, `atrium-gpu-app`,
-    `frescod`, and `forum-wm` clean (`0` failing, `0` not checked); host CI recipe + set +
-    publish pipeline gate `scripts/fabrica-recipes-check.sh` (**307 ok, 0 failed**); FreeBSD
-    guest gates `scripts/vm-fabrica-check.sh`, live non-dry-run `jaild` gate
-    `scripts/vm-fabrica-m2-check.sh` (**36 ok, 0 failed**), live signed `rust@1.100.1` Cargo
-    jailed-rebuild gate `scripts/vm-fabrica-rust-check.sh` (**26 ok, 0 failed**), and live
-    interactive sheet E2E gate `scripts/vm-fabrica-sheet-check.sh` (**28 ok, 0 failed**
-    against **real headless `frescod`**, `USE_REAL_FRESCOD=1`, with visually verified 3-row
-    and 2-row PNG renders).
+    `python3 scripts/licence-audit.py` across all 124 fleet lockfiles (**1,011 crate versions**:
+    `0` failing, `0` not checked); host CI recipe + set + publish pipeline gate
+    `scripts/fabrica-recipes-check.sh` (**444 ok, 0 failed**); FreeBSD guest gates
+    `scripts/vm-fabrica-check.sh`, live non-dry-run `jaild` gate `scripts/vm-fabrica-m2-check.sh`
+    (**36 ok, 0 failed**), live signed `rust@1.100.1` Cargo jailed-rebuild gate
+    `scripts/vm-fabrica-rust-check.sh` (**26 ok, 0 failed**), and live interactive sheet E2E
+    gate `scripts/vm-fabrica-sheet-check.sh` (**28 ok, 0 failed** against **real headless
+    `frescod`**, `USE_REAL_FRESCOD=1`, with visually verified 3-row and 2-row PNG renders).
   - **Hostkey `amd64` KVM (`ATRIUM-NODEBUG #0 atrium-os-456c30b0356c`, FreeBSD `16.0-CURRENT`):**
     with `kern.racct.enable=1` and live `security.jail.param.sysfil.mode` enforcing
     `[sysfil_class_modes] develop = 2`, all three Fabrica gates passed **149/149**
@@ -1101,6 +1133,11 @@ proc-macros, build servers, and third-party catalog entries may all be malicious
 
 ### 8.2 Remaining work
 
+- Fix the 2 upstream Rust struct-drift compile bugs (`carillon-guest/src/main.rs`
+  `ImageCreatePayload.samples`, `prelum/prelumd/src/jail.rs` `RctlLimits` I/O fields), provide
+  target `libdav1d` (`org.atrium.player`) and `libperegrinus.so` (`org.atrium.system.peregrinus`)
+  in cross-build/runtime layers, and bring `pptk-codegen-arm64` in-tree/vendored to add
+  `org.atrium.system.atrium-spv-compile`.
 - Run `scripts/vm-fabrica-rust-check.sh` (`VM_ALREADY_UP=1`) and re-run
   `USE_REAL_FRESCOD=1 scripts/vm-fabrica-sheet-check.sh` (`VM_ALREADY_UP=1`) on Hostkey
   Atrium `16.0-CURRENT` `ATRIUM-NODEBUG` (live `jail-sysfil` `[sysfil_class_modes] develop = 2`

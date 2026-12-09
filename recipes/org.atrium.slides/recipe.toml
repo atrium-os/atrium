@@ -14,7 +14,7 @@ license = "MIT OR Apache-2.0"
 [source]
 url = "https://github.com/atrium-os/atrium.git"
 commit = "284dc0374dd3df81a8db92af0abab087c72b2aca"
-lock_sha256 = "e8f975a8b3fcbd2dfbe542ed7074db66ddd0684d2755e40632b7bdee7110b6da"
+lock_sha256 = "a2cd0b92c1ac9e939a37f0b9a9aaf84196c329680ab89a234563e18a420d289e"
 subdir = "atrium-slides"
 source_date_epoch = 1796420283
 

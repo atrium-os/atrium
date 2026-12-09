@@ -573,7 +573,7 @@ ph_corecheck() {
     fi
 }
 
-BOOTSTRAP_USERSPACE_BINS="portcullisd atrium-portcullisd-daemon atrium-portcullisd-bootstrap atrium-portcullisd-jclient atrium-portcullisd-aq portcullis opifex opifexd opifex-check opifex-fetch fabrica atrium-jaild atrium-volumes atrium-volumes-cli frescod forum-wm forum-bar forum-dock mkfs-tessera tessera-fsck tessera-stat tessera-repack tessera-reindex atrium-liveupd klpctl"
+BOOTSTRAP_USERSPACE_BINS="portcullisd atrium-portcullisd-daemon atrium-portcullisd-bootstrap atrium-portcullisd-jclient atrium-portcullisd-aq portcullis opifex opifexd opifex-check opifex-fetch fabrica atrium-jaild atrium-volumes atrium-volumes-cli frescod fresco-renderer forum-wm forum-bar forum-dock mkfs-tessera tessera-fsck tessera-stat tessera-repack tessera-reindex atrium-liveupd klpctl"
 
 ph_userspace() {
     ( cd "$REPO" && rustup target add "$TARGET_TRIPLE" ) >/dev/null 2>&1 || true
@@ -582,18 +582,20 @@ ph_userspace() {
     [ -f "$set_toml" ] || die "missing Fabrica recipe set: $set_toml" \
         "Check out recipes/sets/bootstrap-userspace.toml before running userspace."
 
-    head_ "building host fabrica orchestrator"
-    ( cd "$REPO" && cargo build --locked --release \
-        --manifest-path "$REPO/portcullis/Cargo.toml" \
-        -p fabrica --bin fabrica ) \
-        > "$LOGS/userspace.log" 2>&1 \
-        || die "cargo build failed for host fabrica" "See $LOGS/userspace.log"
+    [ -f "$REPO/scripts/lib/fabrica-build.sh" ] \
+        || die "missing Fabrica helper: $REPO/scripts/lib/fabrica-build.sh" \
+               "Check out scripts/lib/fabrica-build.sh before running userspace."
+    . "$REPO/scripts/lib/fabrica-build.sh"
 
-    fabrica_bin="${CARGO_TARGET_DIR:-$REPO/portcullis/target}/release/fabrica"
-    [ -x "$fabrica_bin" ] || fabrica_bin="$REPO/portcullis/target/release/fabrica"
-    [ -x "$fabrica_bin" ] || die "host fabrica binary missing after build" \
-        "Expected $fabrica_bin. See $LOGS/userspace.log"
-    ok "host fabrica built ($fabrica_bin)"
+    head_ "building host fabrica orchestrator"
+    prev_force_build="${FABRICA_FORCE_BUILD:-0}"
+    if [ -n "${FORCE:-}" ]; then
+        FABRICA_FORCE_BUILD=1
+    fi
+    fabrica_ensure_host_bin "$REPO" > "$LOGS/userspace.log" 2>&1 \
+        || die "cargo build failed for host fabrica" "See $LOGS/userspace.log"
+    FABRICA_FORCE_BUILD="$prev_force_build"
+    ok "host fabrica ready ($FABRICA_BIN)"
 
     mkdir -p "$FABRICA_BUILD" \
         || die "could not create $FABRICA_BUILD" "Check permissions and free disk space."
@@ -601,39 +603,12 @@ ph_userspace() {
     fabrica_bins="$FABRICA_BUILD/fabrica-bins"
     rm -rf "$fabrica_out" "$fabrica_bins"
 
-    if [ -n "${FABRICA_VENDOR_DIR:-}" ]; then
-        [ -d "$FABRICA_VENDOR_DIR" ] || die "FABRICA_VENDOR_DIR=$FABRICA_VENDOR_DIR is not a directory" \
-            "Point FABRICA_VENDOR_DIR at a pre-vendored offline crate tree, or unset it."
-        vendor_dir="$FABRICA_VENDOR_DIR"
-        ok "reusing pre-vendored crates from $vendor_dir"
-    else
-        vendor_dir="$FABRICA_BUILD/fabrica-vendor"
-        rm -rf "$vendor_dir"
-        head_ "vendoring bootstrap-userspace crates via fabrica vendor"
-        ( cd "$REPO" && "$fabrica_bin" vendor "$set_toml" \
-            --source-checkout "$REPO" \
-            --out "$vendor_dir" ) \
-            >> "$LOGS/userspace.log" 2>&1 \
-            || die "fabrica vendor failed for bootstrap-userspace" "See $LOGS/userspace.log"
-        ok "vendored crates into $vendor_dir"
-    fi
-
     head_ "cross-building bootstrap-userspace via fabrica build-set ($TARGET_TRIPLE)"
-    ( cd "$REPO" && "$fabrica_bin" build-set "$set_toml" \
-        --source-checkout "$REPO" \
-        --vendor-dir "$vendor_dir" \
-        --sysroot "$SYSROOT" \
-        --target "$TARGET_TRIPLE" \
-        --tessera-core-lib "$REPO/atrium-tessera/core" \
-        --cargo-target-cache "$FABRICA_CARGO_CACHE" \
-        --out "$fabrica_out" \
-        --stage-bin-dir "$fabrica_bins" \
-        --enforce-license ) \
+    fabrica_build_set "$REPO" "$set_toml" "$TARGET_TRIPLE" "$SYSROOT" \
+        "$fabrica_out" "$fabrica_bins" "" "$REPO/atrium-tessera/core" \
         >> "$LOGS/userspace.log" 2>&1 \
         || die "fabrica build-set failed for bootstrap-userspace" "See $LOGS/userspace.log"
 
-    [ -s "$fabrica_out/build-manifest.list" ] \
-        || die "fabrica build-set did not emit build-manifest.list" "See $LOGS/userspace.log"
     cp "$fabrica_out/build-manifest.list" "$LOGS/userspace-build-manifest.list" \
         || die "failed to archive $fabrica_out/build-manifest.list to $LOGS/userspace-build-manifest.list" \
                "Check permissions and free disk space under $LOGS."
@@ -810,7 +785,7 @@ ph_stage() {
         for spec in portcullis:portcullisd portcullis:portcullis portcullis:opifex \
                     portcullis:fabrica portcullis:atrium-jaild \
                     portcullis:atrium-volumes portcullis:atrium-volumes-cli \
-                    frescod:frescod forum-wm:forum-wm forum-bar:forum-bar forum-dock:forum-dock \
+                    frescod:frescod frescod:fresco-renderer forum-wm:forum-wm forum-bar:forum-bar forum-dock:forum-dock \
                     atrium-tessera/rs:mkfs-tessera \
                     atrium-tessera/rs:tessera-fsck atrium-tessera/rs:tessera-stat \
                     atrium-tessera/rs:tessera-repack atrium-tessera/rs:tessera-reindex \

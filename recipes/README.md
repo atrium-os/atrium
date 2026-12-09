@@ -16,21 +16,28 @@ limits, and permissive SPDX license expression
 | Path | Ownership & purpose |
 |---|---|
 | `recipes/org.atrium.<name>/` | **First-party Atrium desktop app recipes** (`kind = "app"`, 20 recipes). Each builds an unsigned `.insula` app bundle (`atrium.toml` + `content.index` + `components.index`) including any jailed companion worker binaries via `[[build.extra_crates]]`. |
-| `recipes/org.atrium.system.<name>/` | **First-party Atrium system daemon & base tool recipes** (`kind = "system"`, 35 recipes). Each builds an unsigned `atrium-system-pkg/1` tree (`system.toml` + `content.index` + `components.index` + `bin/*`) for bootstrap userspace and jailed OS services. |
-| `recipes/sets/*.toml` | **Declarative recipe sets** (4 sets) consumed by `fabrica check-set`, `fabrica vendor`, `fabrica build-set`, and `scripts/bootstrap-atrium.sh`. |
+| `recipes/org.atrium.system.<name>/` | **First-party Atrium system daemon, C-ABI library, `no_std_static` host, & base tool recipes** (`kind = "system"`, 61 recipes). Each builds an unsigned `atrium-system-pkg/1` tree (`system.toml` + `content.index` + `components.index` + `bin/*` and/or `lib/*`) for bootstrap userspace, live installer, jailed OS services, C SDK, and Hospes. |
+| `recipes/sets/*.toml` | **Declarative recipe sets** (11 sets) consumed by `fabrica check-set`, `fabrica vendor`, `fabrica build-set`, and Atrium production build/deploy scripts (`scripts/lib/fabrica-build.sh`). |
 | `recipes/examples/<name>/` | **Reference templates** (2 runnable fixtures) demonstrating C/CMake and C/Meson `[build.configure]`, private `[output].libs`, and out-of-tree `atrium.toml` overlays. |
 | `atrium-os/fabrica-recipes` *(future)* | **Community third-party recipes** will split into a dedicated repository once the v1 `recipe.toml` schema freezes and third-party submissions begin, while `portcullis/fabrica`, `recipes/org.atrium.*`, and `recipes/sets/` remain here. |
 
 ## Declarative recipe sets (`recipes/sets/`)
 
-| Set manifest | Recipes | Scope & purpose |
-|---|---:|---|
-| [`sets/bootstrap-userspace.toml`](sets/bootstrap-userspace.toml) | 13 | Exact parity with `scripts/bootstrap-atrium.sh` `ph_userspace()` (25 unique binaries, 0 filename collisions): `portcullisd` (+ helpers), `portcullis-cli`, `opifex` (+ `opifexd`, `opifex-check`, `opifex-fetch`), `fabrica`, `jaild`, `atrium-volumes`, `frescod`, `forum-wm`, `forum-bar`, `forum-dock`, `tessera-tools`, `liveupd`, `klp`. |
-| [`sets/system-services.toml`](sets/system-services.toml) | 35 | All first-party `kind = "system"` daemons, brokers, jailed workers, and base tools (75 unique binaries, 0 filename collisions). |
-| [`sets/desktop-apps.toml`](sets/desktop-apps.toml) | 20 | All first-party `kind = "app"` desktop applications, Officina suite apps (with `officina-convert`), Mail (with 3 jailed workers), Artifex IDE, Calendar, Terminal, and Forum shell components. |
-| [`sets/all.toml`](sets/all.toml) | 55 | Complete first-party Atrium catalog (`system-services.toml` ∪ `desktop-apps.toml`). |
+| Set manifest | Recipes | Outputs | Scope & purpose |
+|---|---:|---|---|
+| [`sets/bootstrap-userspace.toml`](sets/bootstrap-userspace.toml) | 13 | 26 bins | Exact parity with `scripts/bootstrap-atrium.sh` `ph_userspace()`: `portcullisd` (+ 4 helpers), `portcullis-cli`, `opifex` (+ `opifexd`, `opifex-check`, `opifex-fetch`), `fabrica`, `jaild`, `atrium-volumes`, `frescod` (+ `fresco-renderer`), `forum-wm`, `forum-bar`, `forum-dock`, `tessera-tools`, `liveupd`, `klp`. |
+| [`sets/live-installer.toml`](sets/live-installer.toml) | 9 | 18 bins | Live installer ISO/USB cohort matching `scripts/build-live-installer.sh` (all 13 staged live-installer binaries + companion tools): `conditor`, `oobe`, `frescod`, `tactus`, `tessera-tools`, `liveupd`, `klp`, `atrium-tpm`, `arcad`. |
+| [`sets/portcullis-stack.toml`](sets/portcullis-stack.toml) | 7 | 15 bins | Confinement, volume, login, and device-assignment stack matching `scripts/deploy-portcullis.sh`: `portcullisd`, `portcullis-cli`, `opifex`, `jaild`, `atrium-volumes`, `ostiarius`, `dispensator`. |
+| [`sets/runtime-clients.toml`](sets/runtime-clients.toml) | 6 | 14 bins | Shared-runtime target client binaries matching `scripts/opifex-runtime-clients.sh`: `portcullisd`, `portcullis-cli`, `opifex`, `frescod`, `curia`, `opifex-sheetd`. |
+| [`sets/runtime-host-tools.toml`](sets/runtime-host-tools.toml) | 2 | 6 bins | Host-native packaging & SDK CLI tools (`--target host`): `opifex` (+ `opifexd`, `opifex-check`, `opifex-fetch`), `sdk-tools` (`cargo-atrium`, `atrium-schema`). |
+| [`sets/prelum-r7.toml`](sets/prelum-r7.toml) | 11 | 28 unique bins | Desktop IPPS printing cohort matching `scripts/prelum-r7-build.sh` (with identical-companion deduplication on `officina-convert` across `sheets`/`slides`). |
+| [`sets/c-sdk.toml`](sets/c-sdk.toml) | 1 | `libatrium.so`, `libatrium.a` | Atrium C-ABI platform library (`SONAME = libatrium.so.0` + static archive) matching `scripts/install-c-sdk.sh`. |
+| [`sets/hospes.toml`](sets/hospes.toml) | 2 | 4 bins | Static `#![no_std]` Hospes foreign-library hosts (`hospes-codec`, `hospes-cdm`, `sigillum-p11`) + `hospes-install` matching `scripts/hospes-build.sh`. |
+| [`sets/system-services.toml`](sets/system-services.toml) | 61 | 129 bins, 2 `.so`, 1 `.a` | All first-party `kind = "system"` daemons, brokers, jailed workers, C-ABI libraries, `no_std_static` hosts, and base tools (0 filename collisions). |
+| [`sets/desktop-apps.toml`](sets/desktop-apps.toml) | 20 | 26 unique bins | All first-party `kind = "app"` desktop applications, Officina suite apps (deduped `officina-convert`), Mail (+ 3 workers), Artifex IDE, Calendar, Terminal, and Forum shell components. |
+| [`sets/all.toml`](sets/all.toml) | 81 | 155 unique bins, 2 `.so`, 1 `.a` | Complete first-party Atrium catalog (`system-services.toml` ∪ `desktop-apps.toml`). |
 
-## Catalog (57 recipes: 20 `app` + 35 `system` + 2 runnable examples)
+## Catalog (83 recipes: 20 `app` + 61 `system` + 2 runnable examples)
 
 ### First-party desktop apps (`kind = "app"`, 20 recipes)
 
@@ -57,45 +64,71 @@ limits, and permissive SPDX license expression
 | [`org.atrium.workspaces/recipe.toml`](org.atrium.workspaces/recipe.toml) | `org.atrium.workspaces` | `rust@1.100.0` | `atrium-workspaces` | `atrium-workspaces` |
 | [`org.atrium.write/recipe.toml`](org.atrium.write/recipe.toml) | `org.atrium.write` | `rust@1.100.0`, `c-dev@2026.11` | `atrium-write`, `officina-convert` | `atrium-write` + `officina-convert` |
 
-### First-party system daemons & base tools (`kind = "system"`, 35 recipes)
+### First-party system daemons, libraries, & base tools (`kind = "system"`, 61 recipes)
 
-| Recipe | Package ID | License | Binaries | Source subdir (`-p <pkg>`) |
+| Recipe | Package ID | License | Binaries / Libraries | Source subdir (`-p <pkg>`) |
 |---|---|---|---|---|
-| [`org.atrium.system.arcad/recipe.toml`](org.atrium.system.arcad/recipe.toml) | `org.atrium.system.arcad` | `MIT OR Apache-2.0` | `arcad` | `arca/arcad` |
-| [`org.atrium.system.atrium-net/recipe.toml`](org.atrium.system.atrium-net/recipe.toml) | `org.atrium.system.atrium-net` | `BSD-2-Clause` | `atrium-net`, `atrium-netctl`, `atrium-lease`, `atrium-probe`, `atrium-netconf`, `atrium-mdns` | `atrium-net` (4 workspace members) |
+| [`org.atrium.system.aqueduct-gpu-host/recipe.toml`](org.atrium.system.aqueduct-gpu-host/recipe.toml) | `org.atrium.system.aqueduct-gpu-host` | `MIT OR Apache-2.0` | `aqueduct-gpu-host`, `aqueduct-shader-tool` | `aqueduct-gpu-host` |
+| [`org.atrium.system.arca-courier/recipe.toml`](org.atrium.system.arca-courier/recipe.toml) | `org.atrium.system.arca-courier` | `MIT OR Apache-2.0` | `arca-courier`, `arca-courierd` | `arca/arca-courier` (+ `arca/arca-courierd`) |
+| [`org.atrium.system.arca-ssh-agent/recipe.toml`](org.atrium.system.arca-ssh-agent/recipe.toml) | `org.atrium.system.arca-ssh-agent` | `MIT OR Apache-2.0` | `atrium-ssh-agent`, `arca-ssh`, `git-credential-arca` | `arca/arca-ssh-agent` |
+| [`org.atrium.system.arca-ui/recipe.toml`](org.atrium.system.arca-ui/recipe.toml) | `org.atrium.system.arca-ui` | `MIT OR Apache-2.0` | `arca-ui` | `arca/arca-ui` |
+| [`org.atrium.system.arcad/recipe.toml`](org.atrium.system.arcad/recipe.toml) | `org.atrium.system.arcad` | `MIT OR Apache-2.0` | `arcad`, `arca-probe` | `arca/arcad` |
+| [`org.atrium.system.atrium-fde/recipe.toml`](org.atrium.system.atrium-fde/recipe.toml) | `org.atrium.system.atrium-fde` | `MIT OR Apache-2.0` | `atrium-fde` | `atrium-fde` |
+| [`org.atrium.system.atrium-gpu-probe/recipe.toml`](org.atrium.system.atrium-gpu-probe/recipe.toml) | `org.atrium.system.atrium-gpu-probe` | `BSD-2-Clause` | `atrium-gpu-probe` | `atrium-gpu-amd/probe` |
+| [`org.atrium.system.atrium-net/recipe.toml`](org.atrium.system.atrium-net/recipe.toml) | `org.atrium.system.atrium-net` | `BSD-2-Clause` | `atrium-net`, `atrium-netctl`, `atrium-lease`, `atrium-probe`, `atrium-netconf`, `atrium-mdns` | `atrium-net` (`-p atrium-net`, 4 workspace members) |
+| [`org.atrium.system.atrium-splash/recipe.toml`](org.atrium.system.atrium-splash/recipe.toml) | `org.atrium.system.atrium-splash` | `BSD-2-Clause` | `atrium-splash` | `atrium-splash` |
+| [`org.atrium.system.atrium-tpm/recipe.toml`](org.atrium.system.atrium-tpm/recipe.toml) | `org.atrium.system.atrium-tpm` | `MIT OR Apache-2.0` | `atrium-tpm` | `arca/atrium-tpm` |
+| [`org.atrium.system.atrium-vk-icd/recipe.toml`](org.atrium.system.atrium-vk-icd/recipe.toml) | `org.atrium.system.atrium-vk-icd` | `MIT OR Apache-2.0` | `lib/libatrium_vk_icd.so` | `atrium-vk-icd` (lib) |
 | [`org.atrium.system.atrium-volumes/recipe.toml`](org.atrium.system.atrium-volumes/recipe.toml) | `org.atrium.system.atrium-volumes` | `MIT OR Apache-2.0` | `atrium-volumes`, `atrium-volumes-cli` | `portcullis` (`-p atrium-volumes`) |
-| [`org.atrium.system.aura/recipe.toml`](org.atrium.system.aura/recipe.toml) | `org.atrium.system.aura` | `BSD-2-Clause` | `aura-keys`, `aura-mlme`, `aura-ctl`, `aura-air`, `atrium-aura-eap` | `aura` (5 workspace members) |
-| [`org.atrium.system.capsa/recipe.toml`](org.atrium.system.capsa/recipe.toml) | `org.atrium.system.capsa` | `MIT OR Apache-2.0` | `atrium-capsa-fuse`, `atrium-capsa-local`, `atrium-share-sftp`, `atrium-share-smb`, `atrium-share-webdav` | `capsa` (`capsa-fuse`, `capsa-share`) |
+| [`org.atrium.system.aura/recipe.toml`](org.atrium.system.aura/recipe.toml) | `org.atrium.system.aura` | `BSD-2-Clause` | `aura-keys`, `aura-mlme`, `aura-ctl`, `aura-air`, `atrium-aura-eap` | `aura` (`-p aura-keys`, 5 workspace members) |
+| [`org.atrium.system.capsa/recipe.toml`](org.atrium.system.capsa/recipe.toml) | `org.atrium.system.capsa` | `MIT OR Apache-2.0` | `atrium-capsa-fuse`, `atrium-capsa-local`, `atrium-share-sftp`, `atrium-share-smb`, `atrium-share-webdav` | `capsa` (`-p capsa-fuse`, 2 workspace members) |
+| [`org.atrium.system.carillon-guest/recipe.toml`](org.atrium.system.carillon-guest/recipe.toml) | `org.atrium.system.carillon-guest` | `MIT OR Apache-2.0` | `carillon-guest` | `carillon-guest` |
 | [`org.atrium.system.choragus/recipe.toml`](org.atrium.system.choragus/recipe.toml) | `org.atrium.system.choragus` | `MIT OR Apache-2.0` | `choragusd` | `choragus` |
-| [`org.atrium.system.conditor/recipe.toml`](org.atrium.system.conditor/recipe.toml) | `org.atrium.system.conditor` | `MIT OR Apache-2.0` | `conditord`, `atrium-install`, `atrium-install-tui` | `conditor` (3 workspace members) |
-| [`org.atrium.system.crypta/recipe.toml`](org.atrium.system.crypta/recipe.toml) | `org.atrium.system.crypta` | `MIT OR Apache-2.0` | `atrium-cryptad`, `atrium-crypta-wg`, `atrium-crypta-ac`, `atrium-crypta-ctl`, `atrium-vpnctl` | `crypta` (3 workspace members) |
+| [`org.atrium.system.conditor/recipe.toml`](org.atrium.system.conditor/recipe.toml) | `org.atrium.system.conditor` | `MIT OR Apache-2.0` | `conditord`, `atrium-install`, `atrium-install-tui` | `conditor` (`-p conditord`, 3 workspace members) |
+| [`org.atrium.system.crypta/recipe.toml`](org.atrium.system.crypta/recipe.toml) | `org.atrium.system.crypta` | `MIT OR Apache-2.0` | `atrium-cryptad`, `atrium-crypta-wg`, `atrium-crypta-ac`, `atrium-crypta-ctl`, `atrium-vpnctl` | `crypta` (`-p cryptad`, 3 workspace members) |
 | [`org.atrium.system.dispensator/recipe.toml`](org.atrium.system.dispensator/recipe.toml) | `org.atrium.system.dispensator` | `MIT OR Apache-2.0` | `atrium-dispensatord` | `dispensator` |
 | [`org.atrium.system.fabrica/recipe.toml`](org.atrium.system.fabrica/recipe.toml) | `org.atrium.system.fabrica` | `MIT OR Apache-2.0` | `fabrica` | `portcullis` (`-p fabrica`) |
 | [`org.atrium.system.fastid/recipe.toml`](org.atrium.system.fastid/recipe.toml) | `org.atrium.system.fastid` | `MIT OR Apache-2.0` | `fastid` | `atrium-calendar` |
-| [`org.atrium.system.fenestra/recipe.toml`](org.atrium.system.fenestra/recipe.toml) | `org.atrium.system.fenestra` | `MIT OR Apache-2.0` | `fenestra-session` | `fenestra-session` |
-| [`org.atrium.system.frescod/recipe.toml`](org.atrium.system.frescod/recipe.toml) | `org.atrium.system.frescod` | `MIT OR Apache-2.0` | `frescod` | `frescod` |
+| [`org.atrium.system.fenestra/recipe.toml`](org.atrium.system.fenestra/recipe.toml) | `org.atrium.system.fenestra` | `MIT OR Apache-2.0` | `fenestra-session`, `fenestrad`, `fenestra-shell`, `fenestra-view` | `fenestra-session` (+ `fenestrad`, `fenestra-view`) |
+| [`org.atrium.system.forum-ctl/recipe.toml`](org.atrium.system.forum-ctl/recipe.toml) | `org.atrium.system.forum-ctl` | `MIT OR Apache-2.0` | `forum-ctl` | `forum-ctl` |
+| [`org.atrium.system.frescod/recipe.toml`](org.atrium.system.frescod/recipe.toml) | `org.atrium.system.frescod` | `MIT OR Apache-2.0` | `frescod`, `fresco-renderer` | `frescod` |
+| [`org.atrium.system.hospes/recipe.toml`](org.atrium.system.hospes/recipe.toml) | `org.atrium.system.hospes` | `MIT OR Apache-2.0` | `hospes-codec`, `hospes-cdm`, `sigillum-p11` | `hospes` (`no_std_static`, `-p hospes-codec`, 3 workspace members) |
+| [`org.atrium.system.hospes-tools/recipe.toml`](org.atrium.system.hospes-tools/recipe.toml) | `org.atrium.system.hospes-tools` | `MIT OR Apache-2.0` | `hospes-install` | `hospes` (`-p hospes-install`) |
 | [`org.atrium.system.image-decode/recipe.toml`](org.atrium.system.image-decode/recipe.toml) | `org.atrium.system.image-decode` | `MIT OR Apache-2.0` | `atrium-image-decode` | `atrium-image-decode` |
 | [`org.atrium.system.jaild/recipe.toml`](org.atrium.system.jaild/recipe.toml) | `org.atrium.system.jaild` | `MIT OR Apache-2.0` | `atrium-jaild` | `portcullis` (`-p jaild`) |
 | [`org.atrium.system.klp/recipe.toml`](org.atrium.system.klp/recipe.toml) | `org.atrium.system.klp` | `MIT OR BSD-2-Clause` | `klpctl` | `atrium-klp` |
+| [`org.atrium.system.libatrium/recipe.toml`](org.atrium.system.libatrium/recipe.toml) | `org.atrium.system.libatrium` | `MIT OR Apache-2.0` | `lib/libatrium.so`, `lib/libatrium.a` | `libatrium` (lib, `soname = "libatrium.so.0"`) |
 | [`org.atrium.system.limen/recipe.toml`](org.atrium.system.limen/recipe.toml) | `org.atrium.system.limen` | `MIT OR Apache-2.0` | `limend` | `limen` |
 | [`org.atrium.system.liveupd/recipe.toml`](org.atrium.system.liveupd/recipe.toml) | `org.atrium.system.liveupd` | `MIT OR BSD-2-Clause` | `atrium-liveupd` | `atrium-liveupd` |
+| [`org.atrium.system.lyra/recipe.toml`](org.atrium.system.lyra/recipe.toml) | `org.atrium.system.lyra` | `MIT OR Apache-2.0` | `lyrad`, `lyra-effect`, `lyra-play` | `lyra` |
+| [`org.atrium.system.memory/recipe.toml`](org.atrium.system.memory/recipe.toml) | `org.atrium.system.memory` | `MIT OR Apache-2.0` | `memoryd`, `memfed`, `memprobe` | `memoryd` (+ `memfed`, `memprobe`) |
 | [`org.atrium.system.moderamen/recipe.toml`](org.atrium.system.moderamen/recipe.toml) | `org.atrium.system.moderamen` | `MIT OR Apache-2.0` | `moderamend` | `moderamen` |
 | [`org.atrium.system.monstrator/recipe.toml`](org.atrium.system.monstrator/recipe.toml) | `org.atrium.system.monstrator` | `MIT OR Apache-2.0` | `monstratord` | `monstrator` |
 | [`org.atrium.system.navigator-ui/recipe.toml`](org.atrium.system.navigator-ui/recipe.toml) | `org.atrium.system.navigator-ui` | `MIT OR Apache-2.0` | `navigator-ui` | `navigator-ui` |
+| [`org.atrium.system.navigator-workers/recipe.toml`](org.atrium.system.navigator-workers/recipe.toml) | `org.atrium.system.navigator-workers` | `MIT OR Apache-2.0` | `navigator-page`, `nuntiusd`, `nuntius-egress`, `navigator-fetchd`, `navigator-normalize`, `prerender`, `nsg-render`, `navigator-settings` | `navigator-page` (+ 5 `navigator-*` worker crates) |
 | [`org.atrium.system.navigatord/recipe.toml`](org.atrium.system.navigatord/recipe.toml) | `org.atrium.system.navigatord` | `MIT OR Apache-2.0` | `navigatord` | `navigatord` |
 | [`org.atrium.system.oobe/recipe.toml`](org.atrium.system.oobe/recipe.toml) | `org.atrium.system.oobe` | `MIT OR Apache-2.0` | `atrium-oobe` | `atrium-oobe` |
 | [`org.atrium.system.opifex/recipe.toml`](org.atrium.system.opifex/recipe.toml) | `org.atrium.system.opifex` | `MIT OR Apache-2.0` | `opifex`, `opifexd`, `opifex-check`, `opifex-fetch` | `portcullis` (`-p opifex`) |
 | [`org.atrium.system.opifex-sheetd/recipe.toml`](org.atrium.system.opifex-sheetd/recipe.toml) | `org.atrium.system.opifex-sheetd` | `MIT OR Apache-2.0` | `opifex-sheetd` | `opifex-sheet` |
 | [`org.atrium.system.ostiarius/recipe.toml`](org.atrium.system.ostiarius/recipe.toml) | `org.atrium.system.ostiarius` | `MIT OR Apache-2.0` | `ostiarius` | `portcullis` (`-p ostiarius`) |
+| [`org.atrium.system.paint/recipe.toml`](org.atrium.system.paint/recipe.toml) | `org.atrium.system.paint` | `MIT OR Apache-2.0` | `atrium-paint` | `atrium-paint` |
+| [`org.atrium.system.peregrinus/recipe.toml`](org.atrium.system.peregrinus/recipe.toml) | `org.atrium.system.peregrinus` | `MIT` | `launch`, `vaahana-worker`, `peregrinus-pack`, `peregrinus-wrap`, `peregrinus-wrap-inspect` | `peregrinus/peregrinus-launch` (+ `peregrinus-pack`, `peregrinus-wrap`) |
 | [`org.atrium.system.portcullis-cli/recipe.toml`](org.atrium.system.portcullis-cli/recipe.toml) | `org.atrium.system.portcullis-cli` | `MIT OR Apache-2.0` | `portcullis` | `portcullis` (`-p portcullis-cli`) |
 | [`org.atrium.system.portcullisd/recipe.toml`](org.atrium.system.portcullisd/recipe.toml) | `org.atrium.system.portcullisd` | `MIT OR Apache-2.0` | `portcullisd`, `atrium-portcullisd-daemon`, `atrium-portcullisd-bootstrap`, `atrium-portcullisd-jclient`, `atrium-portcullisd-aq` | `portcullis` (`-p portcullisd`) |
 | [`org.atrium.system.praeco/recipe.toml`](org.atrium.system.praeco/recipe.toml) | `org.atrium.system.praeco` | `MIT OR Apache-2.0` | `praecod` | `praeco` |
-| [`org.atrium.system.prelum/recipe.toml`](org.atrium.system.prelum/recipe.toml) | `org.atrium.system.prelum` | `MIT OR Apache-2.0` | `atrium-prelumd`, `prelumctl`, `atrium-prelum-render`, `atrium-prelum-ipp`, `atrium-prelum-browse` | `prelum` (4 workspace members) |
-| [`org.atrium.system.sigillum/recipe.toml`](org.atrium.system.sigillum/recipe.toml) | `org.atrium.system.sigillum` | `BSD-2-Clause` | `sigillumd`, `sigillum-fido` | `sigillum` (`sigillumd`, `sigillum-fido`) |
+| [`org.atrium.system.prelum/recipe.toml`](org.atrium.system.prelum/recipe.toml) | `org.atrium.system.prelum` | `MIT OR Apache-2.0` | `atrium-prelumd`, `prelumctl`, `atrium-prelum-render`, `atrium-prelum-ipp`, `atrium-prelum-browse` | `prelum` (`-p prelumd`, 4 workspace members) |
+| [`org.atrium.system.prelum-sheet/recipe.toml`](org.atrium.system.prelum-sheet/recipe.toml) | `org.atrium.system.prelum-sheet` | `MIT OR Apache-2.0` | `atrium-prelum-sheet` | `prelum-sheet` |
+| [`org.atrium.system.sdk-tools/recipe.toml`](org.atrium.system.sdk-tools/recipe.toml) | `org.atrium.system.sdk-tools` | `MIT OR Apache-2.0` | `cargo-atrium`, `atrium-schema` | `sdk` (`-p cargo-atrium`, 2 workspace members) |
+| [`org.atrium.system.share-sheet/recipe.toml`](org.atrium.system.share-sheet/recipe.toml) | `org.atrium.system.share-sheet` | `MIT OR Apache-2.0` | `share-sheet` | `share-sheet` |
+| [`org.atrium.system.sigillum/recipe.toml`](org.atrium.system.sigillum/recipe.toml) | `org.atrium.system.sigillum` | `BSD-2-Clause` | `sigillumd`, `sigillum-fido` | `sigillum` (`-p sigillumd`, 2 workspace members) |
+| [`org.atrium.system.socket-apps/recipe.toml`](org.atrium.system.socket-apps/recipe.toml) | `org.atrium.system.socket-apps` | `MIT OR Apache-2.0` | `atrium-clock-socket`, `atrium-edit-socket`, `atrium-find-socket` | `atrium-clock-socket` (+ `atrium-edit-socket`, `atrium-find-socket`) |
 | [`org.atrium.system.stoa/recipe.toml`](org.atrium.system.stoa/recipe.toml) | `org.atrium.system.stoa` | `MIT OR Apache-2.0` | `stoad`, `stoactl`, `stoa-shell` | `stoa` (`-p stoa`) |
+| [`org.atrium.system.tabellarius-relay/recipe.toml`](org.atrium.system.tabellarius-relay/recipe.toml) | `org.atrium.system.tabellarius-relay` | `MIT OR Apache-2.0` | `tabellarius-relay` | `tabellarius-relay` |
 | [`org.atrium.system.tabula/recipe.toml`](org.atrium.system.tabula/recipe.toml) | `org.atrium.system.tabula` | `MIT OR Apache-2.0` | `tabulad` | `tabula` |
+| [`org.atrium.system.tactus/recipe.toml`](org.atrium.system.tactus/recipe.toml) | `org.atrium.system.tactus` | `MIT OR Apache-2.0` | `tactusd`, `tactus-console` | `tactus` |
 | [`org.atrium.system.tessera-tools/recipe.toml`](org.atrium.system.tessera-tools/recipe.toml) | `org.atrium.system.tessera-tools` | `BSD-2-Clause` | `mkfs-tessera`, `tessera-fsck`, `tessera-stat`, `tessera-repack`, `tessera-reindex` | `atrium-tessera/rs` (`-p tessera-tools`) |
-| [`org.atrium.system.vinculum/recipe.toml`](org.atrium.system.vinculum/recipe.toml) | `org.atrium.system.vinculum` | `BSD-2-Clause` | `vinculumd`, `vinculum-hci`, `vinculum-ctl` | `vinculum` (3 workspace members) |
+| [`org.atrium.system.vinculum/recipe.toml`](org.atrium.system.vinculum/recipe.toml) | `org.atrium.system.vinculum` | `BSD-2-Clause` | `vinculumd`, `vinculum-hci`, `vinculum-ctl` | `vinculum` (`-p vinculumd`, 3 workspace members) |
+| [`org.atrium.system.vinculum-audio/recipe.toml`](org.atrium.system.vinculum-audio/recipe.toml) | `org.atrium.system.vinculum-audio` | `BSD-2-Clause` | `vinculum-audio` | `vinculum-atrium-audio` |
 
 ### Runnable reference examples (`recipes/examples/`, 2 recipes)
 
@@ -103,6 +136,17 @@ limits, and permissive SPDX license expression
 |---|---|---|---|---|
 | [`examples/hello-cmake/recipe.toml`](examples/hello-cmake/recipe.toml) | `org.example.hello-cmake` | `cmake` | `c-dev@2026.11` | Self-contained C/CMake reference with `[build.configure]`, private `[output].libs = ["libhellohelper.so"]`, `atrium.toml` overlay, and runnable `src/` fixture. |
 | [`examples/hello-meson/recipe.toml`](examples/hello-meson/recipe.toml) | `org.example.hello-meson` | `meson` | `c-dev@2026.11` | Self-contained C/Meson reference with `[build.configure]`, private `[output].libs = ["libhellomeson.so"]` (`$ORIGIN/../lib`), `atrium.toml` overlay, and runnable `src/` fixture. |
+
+### Deferred & known upstream / external-dependency notes
+
+- **`atrium-spv-compile` (deferred):** unconditionally depends on `atrium-spv-backend-bespoke`, which currently references an out-of-repo sibling path dependency (`../../pptk/crates/pptk-codegen-arm64`). Deferred so `recipes/sets/all.toml` stays 100% hermetic on a single `atrium-os/atrium` checkout; add once `pptk-codegen-arm64` lives in-tree or in a pinned registry/vendor archive.
+- **`hospes/sigillum-p11-usb` (omitted from `hospes-tools`):** Linux-guest-only `usbfs` test harness (`libc::Ioctl` / `/dev/bus/usb`), not a FreeBSD shipping binary (`org.atrium.system.hospes-tools` builds `hospes-install`).
+- **`navigator-render/nsg-raster` (omitted from `navigator-workers`):** optional review-only binary (`required-features = ["raster"]`, explicitly excluded from the jailed worker build).
+- **4 recipes currently failing FreeBSD `x86_64-unknown-freebsd` cross-compilation due to upstream/external-dep issues** (77/81 first-party recipes pass end-to-end):
+  - `org.atrium.system.carillon-guest`: `carillon-guest/src/main.rs:146,216,298` missing `samples` field in `ImageCreatePayload`.
+  - `org.atrium.system.prelum`: `prelum/prelumd/src/jail.rs:176,192` missing `readbps`/`readiops`/`writebps`/`writeiops` fields in `RctlLimits`.
+  - `org.atrium.player`: `atrium-player/decode/build.rs:8` requires external `libdav1d` via `pkg-config` (not in base FreeBSD sysroot).
+  - `org.atrium.system.peregrinus`: `peregrinus/peregrinus-launch/build.rs:33` requires prebuilt `libperegrinus.so` (`PEREGRINUS_LIB_DIR`).
 
 ## Host CI / pipeline validator
 
@@ -114,12 +158,12 @@ sh scripts/fabrica-recipes-check.sh
 ```
 
 `scripts/fabrica-recipes-check.sh` validates every `recipes/**/recipe.toml`
-(`fabrica check --enforce-license`, `fabrica jail-plan`), verifies all 55
+(`fabrica check --enforce-license`, `fabrica jail-plan`), verifies all 81
 first-party recipes against their checked-in primary and `extra_crates`
-`Cargo.lock` SHA-256 digests, `Cargo.toml` package/bins/license, and (for
-`app`) `atrium.toml` (`id`, `version`, `[app].entry` + `[[workers]].entry`),
+`Cargo.lock` SHA-256 digests, `Cargo.toml` package/bins/lib/crate-type/license,
+and (for `app`) `atrium.toml` (`id`, `version`, `[app].entry` + `[[workers]].entry`),
 confirms `fabrica provenance` succeeds for `app` and fails closed for `system`,
-validates all 4 `recipes/sets/*.toml` via `fabrica check-set --enforce-license`
+validates all 11 `recipes/sets/*.toml` via `fabrica check-set --enforce-license`
 (including set partition and `bootstrap-atrium.sh` parity), runs live
 two-directory `fabrica repro-check` + `fabrica build` execution checks on
 `hello-cmake` and `hello-meson`, and exercises the end-to-end two-build
@@ -135,7 +179,8 @@ with `cargo run --manifest-path portcullis/Cargo.toml -p fabrica -- <subcommand>
 
 ```sh
 fabrica check recipes/org.atrium.write/recipe.toml --enforce-license
-fabrica check recipes/org.atrium.system.portcullisd/recipe.toml --enforce-license
+fabrica check recipes/org.atrium.system.libatrium/recipe.toml --enforce-license
+fabrica check recipes/org.atrium.system.hospes/recipe.toml --enforce-license
 fabrica check-set recipes/sets/bootstrap-userspace.toml --enforce-license
 fabrica check-set recipes/sets/all.toml --enforce-license
 ```
@@ -149,7 +194,7 @@ fabrica check-set recipes/sets/all.toml --enforce-license
 crate exists in the output directory:
 
 ```sh
-fabrica vendor recipes/sets/bootstrap-userspace.toml \
+fabrica vendor recipes/sets/all.toml \
   --source-checkout . \
   --out /tmp/atrium-vendor
 
@@ -158,17 +203,27 @@ fabrica build-set recipes/sets/bootstrap-userspace.toml \
   --vendor-dir /tmp/atrium-vendor \
   --sysroot ~/atrium-vm-amd64/sysroot \
   --target x86_64-unknown-freebsd \
-  --tessera-core-lib ./atrium-tessera/core \
+  --tessera-core-lib /tmp/fabrica-core-amd64 \
   --cargo-target-cache "$HOME/.cache/fabrica-cargo-cache" \
   --out /tmp/fabrica-out \
   --stage-bin-dir /tmp/fabrica-bins \
+  --stage-lib-dir /tmp/fabrica-libs \
+  --enforce-license
+
+# Host-native SDK & packaging tools:
+fabrica build-set recipes/sets/runtime-host-tools.toml \
+  --source-checkout . \
+  --vendor-dir /tmp/atrium-vendor \
+  --target host \
+  --out /tmp/fabrica-host-out \
+  --stage-bin-dir /tmp/fabrica-host-bins \
   --enforce-license
 ```
 
 Use `--only id1,id2` to cross-build a deterministic subset of a set.
-`scripts/bootstrap-atrium.sh` drives `ph_userspace()` directly through
-`recipes/sets/bootstrap-userspace.toml` (honoring `FABRICA_VENDOR_DIR` for
-fully offline pre-vendored builds).
+`scripts/lib/fabrica-build.sh` wraps `fabrica vendor` + `fabrica build-set
+--enforce-license` for all Atrium production build, deploy, and staging scripts
+(honoring `FABRICA_VENDOR_DIR` for fully offline pre-vendored builds).
 
 ### 3. Inspect the FreeBSD `jaild` build-jail plan
 

@@ -1,0 +1,49 @@
+# First-party Atrium system recipe for Atrium memory governor, federation daemon, and probe (memoryd/, memfed/, memprobe/).
+#
+# When publishing or building offline, attach a pinned vendor archive
+# (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` / `--vendor-archive`
+# (prepared via `fabrica vendor`).
+
+[package]
+id = "org.atrium.system.memory"
+kind = "system"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "2be581cefceb168b82bdeb197472431c40c74b09"
+lock_sha256 = "74f01cdd17ea4af3ecd69848ab29f1140c27f94594f776a6a5305c38b676ce3c"
+subdir = "memoryd"
+source_date_epoch = 1796726351
+
+[toolchain]
+layers = ["rust@1.100.0", "c-dev@2026.11"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+bins = ["memoryd"]
+profile = "release"
+target = "aarch64-unknown-freebsd"
+
+[[build.extra_crates]]
+subdir = "memfed"
+lock_sha256 = "e657058dadb52a871aba9baadfa480dfd714eb8fbf0de35b19b19691c30b2472"
+bins = ["memfed"]
+
+[[build.extra_crates]]
+subdir = "memprobe"
+lock_sha256 = "6a3f9eb600ee4c3bc84c88d25aa81172078ce574f4a80d7344b7767398a4bba4"
+bins = ["memprobe"]
+
+[output]
+strip = true
+
+[limits]
+timeout_secs = 1800
+max_output_bytes = 268435456
+max_ram_mb = 4096
+max_procs = 256
+pcpu = 400
+work_disk_mb = 4096

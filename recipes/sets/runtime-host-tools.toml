@@ -1,0 +1,9 @@
+# Declarative Fabrica recipe set: runtime-host-tools
+
+[set]
+name = "runtime-host-tools"
+description = "Host-native Atrium packaging and SDK CLI tools (opifex, cargo-atrium, atrium-schema) matching scripts/opifex-runtime-clients.sh"
+recipes = [
+  "recipes/org.atrium.system.opifex/recipe.toml",
+  "recipes/org.atrium.system.sdk-tools/recipe.toml",
+]

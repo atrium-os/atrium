@@ -10,21 +10,30 @@
 #   /usr/share/mk/atrium.app.mk
 # The image builders call the same steps for an image.
 set -eu
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
-export ARCH=${ARCH:-amd64}
-set -- env
-. "$ROOT/scripts/cloud-vm.sh" >/dev/null
-set --
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)"
+export ARCH="${ARCH:-amd64}"
+case "$ARCH" in
+    arm64|aarch64) TARGET="aarch64-unknown-freebsd" ;;
+    amd64|x86_64)  TARGET="x86_64-unknown-freebsd" ;;
+    *) echo "install-c-sdk: unsupported ARCH='$ARCH' (expected arm64 or amd64)" >&2; exit 2 ;;
+esac
 K="-i $HOME/.ssh/fresco_bsd_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 V() { "$ROOT/scripts/vssh" "$@"; }
 S=/var/tmp/c-sdk
 
-echo "=== libatrium (cross)"
-# A shared object: the cross flags without the executable's start file.
-F=$(echo "$CROSS_RUSTFLAGS" | sed 's# -C link-arg=[^ ]*/Scrt1.o##')
-(cd "$ROOT/libatrium" && RUSTFLAGS="$F -C link-arg=-soname=libatrium.so.0" \
-    cargo build -q --release --target "$TARGET" --lib)
-LA=$ROOT/libatrium/target/$TARGET/release
+. "$ROOT/scripts/lib/fabrica-build.sh"
+SYSROOT_RESOLVED="$(fabrica_resolve_sysroot "$ARCH" "$ROOT")"
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/install-c-sdk-fabrica.XXXXXX")"
+chmod 0700 "$WORK"
+trap 'rm -rf "$WORK"' EXIT INT TERM
+
+echo "=== libatrium (cross via Fabrica: recipes/sets/c-sdk.toml)"
+fabrica_build_set "$ROOT" "$ROOT/recipes/sets/c-sdk.toml" \
+    "$TARGET" "$SYSROOT_RESOLVED" "$WORK/out" "" "$WORK/lib"
+LA="$WORK/lib"
+[ -f "$LA/libatrium.so" ] && [ -f "$LA/libatrium.a" ] \
+    || { echo "install-c-sdk: Fabrica build did not stage libatrium.so and libatrium.a in $LA" >&2; exit 1; }
 
 echo "=== copy"
 V "rm -rf $S; mkdir -p $S/libfresco"

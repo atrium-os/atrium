@@ -1,0 +1,16 @@
+# Declarative Fabrica recipe set: live-installer
+
+[set]
+name = "live-installer"
+description = "Atrium live installer ISO/USB userspace set matching scripts/build-live-installer.sh (13 staged binaries across 9 recipes)"
+recipes = [
+  "recipes/org.atrium.system.conditor/recipe.toml",
+  "recipes/org.atrium.system.oobe/recipe.toml",
+  "recipes/org.atrium.system.frescod/recipe.toml",
+  "recipes/org.atrium.system.tactus/recipe.toml",
+  "recipes/org.atrium.system.tessera-tools/recipe.toml",
+  "recipes/org.atrium.system.liveupd/recipe.toml",
+  "recipes/org.atrium.system.klp/recipe.toml",
+  "recipes/org.atrium.system.atrium-tpm/recipe.toml",
+  "recipes/org.atrium.system.arcad/recipe.toml",
+]

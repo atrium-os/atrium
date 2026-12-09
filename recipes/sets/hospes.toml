@@ -1,0 +1,9 @@
+# Declarative Fabrica recipe set: hospes
+
+[set]
+name = "hospes"
+description = "Atrium Hospes static no_std foreign-library hosts (hospes-codec, hospes-cdm, sigillum-p11) and hospes-install tool matching scripts/hospes-build.sh"
+recipes = [
+  "recipes/org.atrium.system.hospes/recipe.toml",
+  "recipes/org.atrium.system.hospes-tools/recipe.toml",
+]

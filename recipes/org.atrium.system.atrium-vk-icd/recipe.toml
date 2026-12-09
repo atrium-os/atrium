@@ -1,0 +1,41 @@
+# First-party Atrium system Vulkan ICD shared-library recipe (atrium-vk-icd/).
+#
+# When publishing or building offline, attach a pinned vendor archive
+# (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` / `--vendor-archive`
+# (prepared via `fabrica vendor`).
+
+[package]
+id = "org.atrium.system.atrium-vk-icd"
+kind = "system"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "a5f28593d1498586c3c389c917dd0b7f07b1b331"
+lock_sha256 = "8460208c42e7a53c1c4cb93cfd2f9b9c0ee08478e92985fd4fcdd15f7b5f743d"
+subdir = "atrium-vk-icd"
+source_date_epoch = 1796757755
+
+[toolchain]
+layers = ["rust@1.100.0"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+lib = true
+bins = []
+profile = "release"
+target = "aarch64-unknown-freebsd"
+
+[output]
+strip = true
+libs = ["libatrium_vk_icd.so"]
+
+[limits]
+timeout_secs = 1800
+max_output_bytes = 268435456
+max_ram_mb = 4096
+max_procs = 256
+pcpu = 400
+work_disk_mb = 4096

@@ -1,4 +1,4 @@
-# First-party Atrium system recipe for Fenestra remote-compositor session daemon (fenestra-session/).
+# First-party Atrium system recipe for Fenestra remote-compositor session daemon, host daemon, and viewer (fenestra-session/, fenestrad/, fenestra-view/).
 #
 # When publishing or building offline, attach a pinned vendor archive
 # (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` / `--vendor-archive`
@@ -13,7 +13,7 @@ license = "MIT OR Apache-2.0"
 [source]
 url = "https://github.com/atrium-os/atrium.git"
 commit = "284dc0374dd3df81a8db92af0abab087c72b2aca"
-lock_sha256 = "e4d7eac383ca01a22b2b398c5f9f16f1dfc11d9f3acfb2099cd200540673cd80"
+lock_sha256 = "f7374121519f685c105eb101f77864f35ca1355f2ad91fd7f7632d3a7001296b"
 subdir = "fenestra-session"
 source_date_epoch = 1796420283
 
@@ -26,6 +26,16 @@ kind = "cargo"
 bins = ["fenestra-session"]
 profile = "release"
 target = "aarch64-unknown-freebsd"
+
+[[build.extra_crates]]
+subdir = "fenestrad"
+lock_sha256 = "f3c74825cbc1bb310367c028e86f413b1ffa3b14fb0d38bf6c485fb2e7ae243f"
+bins = ["fenestrad", "fenestra-shell"]
+
+[[build.extra_crates]]
+subdir = "fenestra-view"
+lock_sha256 = "317dd6ac817c15071bad16a21d6687ddadaf036fb7ad80e555869fcf446eeca5"
+bins = ["fenestra-view"]
 
 [output]
 strip = true

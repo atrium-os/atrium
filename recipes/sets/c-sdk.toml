@@ -1,0 +1,8 @@
+# Declarative Fabrica recipe set: c-sdk
+
+[set]
+name = "c-sdk"
+description = "Atrium C-ABI platform library (libatrium.so with SONAME libatrium.so.0 + libatrium.a) matching scripts/install-c-sdk.sh"
+recipes = [
+  "recipes/org.atrium.system.libatrium/recipe.toml",
+]

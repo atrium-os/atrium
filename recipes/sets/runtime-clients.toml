@@ -1,0 +1,13 @@
+# Declarative Fabrica recipe set: runtime-clients
+
+[set]
+name = "runtime-clients"
+description = "Atrium shared-runtime target client binaries matching scripts/opifex-runtime-clients.sh"
+recipes = [
+  "recipes/org.atrium.system.portcullisd/recipe.toml",
+  "recipes/org.atrium.system.portcullis-cli/recipe.toml",
+  "recipes/org.atrium.system.opifex/recipe.toml",
+  "recipes/org.atrium.system.frescod/recipe.toml",
+  "recipes/org.atrium.curia/recipe.toml",
+  "recipes/org.atrium.system.opifex-sheetd/recipe.toml",
+]

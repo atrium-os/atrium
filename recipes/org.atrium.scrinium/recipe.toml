@@ -17,7 +17,7 @@ license = "MIT OR Apache-2.0"
 [source]
 url = "https://github.com/atrium-os/atrium.git"
 commit = "be9636138c03f344b94783eaf666ad8a8aee83dd"
-lock_sha256 = "41013bde9d309319ea6f4ae55bfdf592aa78b6fd281791d72389fff5547779a2"
+lock_sha256 = "31ea041435366ae2fc22a6789c65ea4c46de25089d312f33b1b2dc29f3067ffa"
 subdir = "scrinium"
 source_date_epoch = 1796589394
 

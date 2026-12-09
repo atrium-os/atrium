@@ -44,6 +44,23 @@ pub const ALLOWED_CROSS_TARGETS: &[&str] = &[
     "aarch64-unknown-freebsd",
 ];
 
+/// Explicit `--target host` sentinel selecting the host toolchain's native
+/// target (allowed ONLY under `HostIsolated`, strictly refused under `--jail`
+/// and `rebuild-release`).
+pub const HOST_TARGET_SENTINEL: &str = "host";
+
+/// Map the current host CPU architecture to Atrium's canonical architecture token
+/// (`"amd64"` or `"aarch64"`).
+pub fn host_atrium_arch() -> Result<&'static str, String> {
+    match std::env::consts::ARCH {
+        "x86_64" => Ok("amd64"),
+        "aarch64" => Ok("aarch64"),
+        other => Err(format!(
+            "unsupported host architecture {other:?} for --target host"
+        )),
+    }
+}
+
 /// Required CRT object files inside a FreeBSD cross-build `--sysroot`.
 const FREEBSD_SYSROOT_CRT_FILES: &[&str] = &[
     "usr/lib/Scrt1.o",
@@ -60,8 +77,8 @@ const FREEBSD_SYSROOT_CRT_FILES: &[&str] = &[
 pub struct HostCrossConfig {
     /// FreeBSD target sysroot directory containing `lib/`, `usr/lib/`, and CRT objects.
     pub sysroot: Option<PathBuf>,
-    /// Optional target triple override allowlisted to `x86_64-unknown-freebsd`
-    /// or `aarch64-unknown-freebsd` (or host native when omitted and recipe sets none).
+    /// Optional target triple override allowlisted to `x86_64-unknown-freebsd`,
+    /// `aarch64-unknown-freebsd`, or `"host"` (native host tools without `--sysroot`).
     pub target: Option<String>,
     /// Explicitly pass `-Z build-std` to Cargo (also auto-enabled when the
     /// effective target is `aarch64-unknown-freebsd` or when `x86_64-unknown-freebsd`
@@ -79,6 +96,7 @@ pub struct HostCrossConfig {
 pub(crate) struct ValidatedHostCross {
     pub sysroot: Option<PathBuf>,
     pub effective_target: Option<String>,
+    pub host_native: bool,
     pub build_std: bool,
     pub tessera_core_lib: Option<PathBuf>,
     pub cargo_target_cache: Option<PathBuf>,
@@ -99,9 +117,17 @@ impl HostCrossConfig {
             let _ = validate_freebsd_sysroot_dir(sr)?;
         }
         if let Some(t) = &self.target {
-            if !ALLOWED_CROSS_TARGETS.contains(&t.as_str()) {
+            if t == HOST_TARGET_SENTINEL {
+                let _ = host_atrium_arch()?;
+                if self.sysroot.is_some() {
+                    return Err("--target host cannot be combined with --sysroot".into());
+                }
+                if self.build_std {
+                    return Err("--target host cannot be combined with --build-std".into());
+                }
+            } else if !ALLOWED_CROSS_TARGETS.contains(&t.as_str()) {
                 return Err(format!(
-                    "--target {:?}: must be one of {}",
+                    "--target {:?}: must be one of {}, {HOST_TARGET_SENTINEL}",
                     t,
                     ALLOWED_CROSS_TARGETS.join(", ")
                 ));
@@ -122,19 +148,43 @@ impl HostCrossConfig {
         rustc_sysroot: Option<&Path>,
         create_cache_dir: bool,
     ) -> Result<ValidatedHostCross, String> {
-        if let Some(t) = &self.target {
-            if !ALLOWED_CROSS_TARGETS.contains(&t.as_str()) {
-                return Err(format!(
-                    "--target {:?}: must be one of {}",
-                    t,
-                    ALLOWED_CROSS_TARGETS.join(", ")
-                ));
+        let host_native = match self.target.as_deref() {
+            Some(HOST_TARGET_SENTINEL) => {
+                let _ = host_atrium_arch()?;
+                if self.sysroot.is_some() {
+                    return Err("--target host cannot be combined with --sysroot".into());
+                }
+                if self.build_std {
+                    return Err("--target host cannot be combined with --build-std".into());
+                }
+                if recipe.build.no_std_static {
+                    return Err(
+                        "[build].no_std_static requires an explicit target triple (cannot use --target host)"
+                            .into(),
+                    );
+                }
+                true
             }
-        }
-        let effective_target = self
-            .target
-            .clone()
-            .or_else(|| recipe.build.target.clone());
+            Some(t) => {
+                if !ALLOWED_CROSS_TARGETS.contains(&t) {
+                    return Err(format!(
+                        "--target {:?}: must be one of {}, {HOST_TARGET_SENTINEL}",
+                        t,
+                        ALLOWED_CROSS_TARGETS.join(", ")
+                    ));
+                }
+                false
+            }
+            None => false,
+        };
+
+        let effective_target = if host_native {
+            None
+        } else {
+            self.target
+                .clone()
+                .or_else(|| recipe.build.target.clone())
+        };
 
         let sysroot = match &self.sysroot {
             Some(sr) => {
@@ -167,15 +217,21 @@ impl HostCrossConfig {
             None => None,
         };
 
-        let build_std = effective_build_std(
-            self.build_std,
-            effective_target.as_deref(),
-            rustc_sysroot,
-        );
+        let build_std = if host_native {
+            false
+        } else {
+            recipe.build.no_std_static
+                || effective_build_std(
+                    self.build_std,
+                    effective_target.as_deref(),
+                    rustc_sysroot,
+                )
+        };
 
         Ok(ValidatedHostCross {
             sysroot,
             effective_target,
+            host_native,
             build_std,
             tessera_core_lib,
             cargo_target_cache,
@@ -443,7 +499,9 @@ pub struct BuildEnv {
     pub tmp_dir: PathBuf,
     /// Effective `--target` triple (override or recipe target, or `None` for native).
     pub effective_target: Option<String>,
-    /// Whether `-Z build-std` is active for this build.
+    /// True when `--target host` explicitly forced the host toolchain's native target.
+    pub host_native: bool,
+    /// Whether `-Z build-std` (or `-Z build-std=core,alloc`) is active for this build.
     pub build_std: bool,
     /// Additional `--config` CLI arguments (e.g. merged `build-std` vendor directory).
     pub cargo_extra_config: Vec<String>,
@@ -502,6 +560,8 @@ impl BuildEnv {
             _ => None,
         };
 
+        let host_native = validated_cross.as_ref().is_some_and(|c| c.host_native);
+
         let use_stable_cache_remaps = validated_cross
             .as_ref()
             .is_some_and(|c| c.cargo_target_cache.is_some());
@@ -518,16 +578,31 @@ impl BuildEnv {
             }
         };
 
-        let effective_target = validated_cross
-            .as_ref()
-            .and_then(|c| c.effective_target.clone())
-            .or_else(|| recipe.build.target.clone());
-        let build_std = validated_cross
-            .as_ref()
-            .map(|c| c.build_std)
-            .unwrap_or_else(|| {
-                effective_build_std(false, effective_target.as_deref(), sysroot.as_deref())
-            });
+        let effective_target = if host_native {
+            None
+        } else {
+            validated_cross
+                .as_ref()
+                .and_then(|c| c.effective_target.clone())
+                .or_else(|| recipe.build.target.clone())
+        };
+        if recipe.build.no_std_static && effective_target.is_none() {
+            return Err(
+                "[build].no_std_static requires an explicit target triple ([build].target or --target)"
+                    .into(),
+            );
+        }
+        let build_std = if host_native {
+            false
+        } else {
+            validated_cross
+                .as_ref()
+                .map(|c| c.build_std)
+                .unwrap_or_else(|| {
+                    recipe.build.no_std_static
+                        || effective_build_std(false, effective_target.as_deref(), sysroot.as_deref())
+                })
+        };
 
         // Always verify EVERY third-party crate in this recipe's lockfiles
         // exists in `staged.vendor_dir` whenever `-Z build-std` is active OR a
@@ -639,6 +714,90 @@ impl BuildEnv {
             ));
         }
 
+        // Automatically configure clean target-qualified C/C++ cross-compiler
+        // environment variables (`CC_<triple>`, `CXX_<triple>`, `AR_<triple>`,
+        // `CFLAGS_<triple>`, `CXXFLAGS_<triple>`) when `--sysroot` + an
+        // allowlisted FreeBSD `--target` are set so crates with C build scripts
+        // (`ring`, `zstd-sys`, `cc`) cross-compile hermetically and reproducibly.
+        if let (Some(fbsd_sr), Some(triple)) = (freebsd_sysroot, effective_target.as_deref()) {
+            if ALLOWED_CROSS_TARGETS.contains(&triple) {
+                let s = validate_cross_dir_path(fbsd_sr, "--sysroot")?;
+                let triple_under = triple.replace('-', "_");
+                let mut cflags_parts = vec![
+                    format!("--target={triple}"),
+                    format!("--sysroot={s}"),
+                    "-isystem".into(),
+                    format!("{s}/usr/include"),
+                    "-g0".into(),
+                ];
+                let mut add_c_remap = |path: &Path, to: &str, label: &str| -> Result<(), String> {
+                    let raw = safe_rustflag_path(path, label)?;
+                    for flag in ["-ffile-prefix-map", "-fdebug-prefix-map", "-fmacro-prefix-map"] {
+                        cflags_parts.push(format!("{flag}={raw}={to}"));
+                    }
+                    if let Ok(canon) = fs::canonicalize(path) {
+                        let canon_str = safe_rustflag_path(&canon, label)?;
+                        if canon_str != raw {
+                            for flag in [
+                                "-ffile-prefix-map",
+                                "-fdebug-prefix-map",
+                                "-fmacro-prefix-map",
+                            ] {
+                                cflags_parts.push(format!("{flag}={canon_str}={to}"));
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+                if use_stable_cache_remaps {
+                    add_c_remap(&staged.src_dir, "/src", "src_dir")?;
+                    if let Some(mv) = merged_vendor_dir.as_deref() {
+                        add_c_remap(mv, "/vendor", "merged_vendor_dir")?;
+                    } else if staged.has_vendor {
+                        add_c_remap(&staged.vendor_dir, "/vendor", "vendor_dir")?;
+                    }
+                    add_c_remap(&target_dir, "/target", "target_dir")?;
+                    add_c_remap(fbsd_sr, "/sysroot", "--sysroot")?;
+                } else {
+                    add_c_remap(&staged.crate_dir, "/src", "crate_dir")?;
+                    if staged.src_dir != staged.crate_dir {
+                        add_c_remap(&staged.src_dir, "/src", "src_dir")?;
+                    }
+                    add_c_remap(&staged.vendor_dir, "/vendor", "vendor_dir")?;
+                    if let Some(mv) = merged_vendor_dir.as_deref() {
+                        add_c_remap(mv, "/vendor", "merged_vendor_dir")?;
+                    }
+                    add_c_remap(&target_dir, "/target", "target_dir")?;
+                    add_c_remap(work_root, "/build", "work_root")?;
+                    add_c_remap(fbsd_sr, "/sysroot", "--sysroot")?;
+                }
+                let cflags = cflags_parts.join(" ");
+                vars.push(("ZERO_AR_DATE".into(), "1".into()));
+                vars.push((format!("CFLAGS_{triple_under}"), cflags.clone()));
+                vars.push((format!("CXXFLAGS_{triple_under}"), cflags));
+                if let Some(cc) = resolve_cross_llvm_tool(&["clang"]) {
+                    vars.push((
+                        format!("CC_{triple_under}"),
+                        safe_env_path(&cc, "cross CC")?,
+                    ));
+                }
+                if let Some(cxx) = resolve_cross_llvm_tool(&["clang++"]) {
+                    vars.push((
+                        format!("CXX_{triple_under}"),
+                        safe_env_path(&cxx, "cross CXX")?,
+                    ));
+                }
+                if let Some(ar) =
+                    resolve_cross_llvm_tool(&["llvm-ar", "llvm-ar-19", "llvm-ar-18", "ar"])
+                {
+                    vars.push((
+                        format!("AR_{triple_under}"),
+                        safe_env_path(&ar, "cross AR")?,
+                    ));
+                }
+            }
+        }
+
         Ok(Self {
             cargo_bin,
             rustc_bin,
@@ -647,11 +806,62 @@ impl BuildEnv {
             home_dir,
             tmp_dir,
             effective_target,
+            host_native,
             build_std,
             cargo_extra_config,
             vars,
         })
     }
+}
+
+fn is_executable_regular_file(p: &Path) -> bool {
+    fs::metadata(p).is_ok_and(|m| m.is_file() && (m.mode() & 0o111 != 0))
+}
+
+/// Locate an LLVM/C cross-compilation tool (`clang`, `clang++`, `llvm-ar`, `ar`)
+/// across a strictly validated `LLVMBIN` (if set), distro LLVM directories,
+/// Homebrew LLVM, and host `PATH`, without leaking arbitrary host environment.
+fn resolve_cross_llvm_tool(names: &[&str]) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(raw_llvm) = std::env::var_os("LLVMBIN") {
+        let p = PathBuf::from(raw_llvm);
+        if validate_cross_dir_path(&p, "LLVMBIN").is_ok() {
+            if let Ok(m) = fs::symlink_metadata(&p) {
+                if !m.file_type().is_symlink()
+                    && m.file_type().is_dir()
+                    && (m.mode() & 0o002 == 0)
+                {
+                    dirs.push(p);
+                }
+            }
+        }
+    }
+    for std_llvm in [
+        "/usr/lib/llvm-19/bin",
+        "/usr/lib/llvm-18/bin",
+        "/opt/homebrew/opt/llvm/bin",
+        "/usr/local/opt/llvm/bin",
+    ] {
+        let p = PathBuf::from(std_llvm);
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+
+    for name in names {
+        for dir in &dirs {
+            let candidate = dir.join(name);
+            if is_executable_regular_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+        if let Some(p) = find_in_path(name) {
+            if is_executable_regular_file(&p) {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 /// Verify all third-party crates in a recipe's primary and `extra_crates`
@@ -793,6 +1003,29 @@ fn build_minimal_path(cargo_dir: &str) -> String {
     dirs.join(":")
 }
 
+/// Fixed audited `RUSTFLAGS` tokens for `#![no_std]` static Hospes binaries
+/// (`[build].no_std_static = true`).
+const NO_STD_STATIC_RUSTFLAGS: &[&str] = &[
+    "-C",
+    "relocation-model=static",
+    "-C",
+    "force-unwind-tables=yes",
+    "-C",
+    "target-feature=+crt-static",
+    "-C",
+    "linker=rust-lld",
+    "-C",
+    "linker-flavor=ld.lld",
+    "-C",
+    "link-arg=-static",
+    "-C",
+    "link-arg=--no-dynamic-linker",
+    "-C",
+    "link-arg=-z",
+    "-C",
+    "link-arg=noexecstack",
+];
+
 #[allow(clippy::too_many_arguments)]
 fn build_rustflags_with_cross(
     recipe: &Recipe,
@@ -806,6 +1039,8 @@ fn build_rustflags_with_cross(
     use_stable_cache_remaps: bool,
     cargo_home_is_shared: bool,
 ) -> Result<String, String> {
+    crate::recipe::validate_system_only_build_fields(recipe)?;
+
     let mut flags: Vec<String> = Vec::new();
     let mut add_remap = |path: &Path, to: &str, label: &str| -> Result<(), String> {
         let raw = safe_rustflag_path(path, label)?;
@@ -866,27 +1101,62 @@ fn build_rustflags_with_cross(
         flags.push("strip=symbols".into());
     }
 
-    // Append Atrium's exact FreeBSD CRT/lld linker flags when cross-building
-    // with a validated `--sysroot` (ZERO arbitrary user RUSTFLAGS).
-    if let Some(fbsd_sr) = freebsd_sysroot {
+    if recipe.build.no_std_static {
+        // Static `#![no_std]` Hospes binaries use fixed audited static linker
+        // flags and NEVER link FreeBSD sysroot CRT objects or a dynamic linker.
+        for tok in NO_STD_STATIC_RUSTFLAGS {
+            flags.push((*tok).into());
+        }
+    } else if let Some(fbsd_sr) = freebsd_sysroot {
+        // Append Atrium's exact FreeBSD CRT/lld linker flags when cross-building
+        // with a validated `--sysroot` (ZERO arbitrary user RUSTFLAGS).
         let s = validate_cross_dir_path(fbsd_sr, "--sysroot")?;
         flags.push(format!("--remap-path-prefix={s}=/sysroot"));
         flags.push("-C".into());
         flags.push("linker=rust-lld".into());
-        for link_arg in [
+
+        let pure_lib = recipe.build.lib && recipe.build.bins.is_empty();
+        let mut link_args = vec![
             format!("--sysroot={s}"),
             format!("-L{s}/lib"),
             format!("-L{s}/usr/lib"),
-            "--dynamic-linker=/libexec/ld-elf.so.1".to_string(),
-            format!("{s}/usr/lib/Scrt1.o"),
+        ];
+        if !pure_lib {
+            link_args.push("--dynamic-linker=/libexec/ld-elf.so.1".to_string());
+            link_args.push(format!("{s}/usr/lib/Scrt1.o"));
+        }
+        link_args.extend([
             format!("{s}/usr/lib/crti.o"),
             format!("{s}/usr/lib/crtbeginS.o"),
             "-lc".to_string(),
             format!("{s}/usr/lib/crtendS.o"),
             format!("{s}/usr/lib/crtn.o"),
-        ] {
+        ]);
+        if recipe.build.lib {
+            if let Some(soname) = &recipe.build.soname {
+                if !crate::recipe::is_safe_private_lib_name(soname)
+                    || crate::recipe::is_forbidden_base_system_lib(soname)
+                {
+                    return Err(format!("unsafe [build].soname {:?}", soname));
+                }
+                link_args.push(format!("-soname={soname}"));
+            }
+        }
+        for link_arg in link_args {
             flags.push("-C".into());
             flags.push(format!("link-arg={link_arg}"));
+        }
+    } else if recipe.build.lib {
+        if let Some(soname) = &recipe.build.soname {
+            if !crate::recipe::is_safe_private_lib_name(soname)
+                || crate::recipe::is_forbidden_base_system_lib(soname)
+            {
+                return Err(format!("unsafe [build].soname {:?}", soname));
+            }
+            if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+                flags.push("-C".into());
+                flags.push(format!("link-arg=-Wl,-soname={soname}"));
+            }
         }
     }
 
@@ -958,12 +1228,16 @@ pub struct BuildOutput {
     pub stderr: String,
 }
 
-/// Map an effective target triple to Atrium's canonical architecture token
-/// (`"amd64"` or `"aarch64"`), falling back to `recipe.toolchain.arch`.
+/// Map an effective target triple (or `"host"`) to Atrium's canonical
+/// architecture token (`"amd64"` or `"aarch64"`), falling back to
+/// `recipe.toolchain.arch`.
 pub fn effective_system_arch(recipe: &Recipe, effective_target: Option<&str>) -> String {
     match effective_target {
         Some("x86_64-unknown-freebsd") => "amd64".to_string(),
         Some("aarch64-unknown-freebsd") => "aarch64".to_string(),
+        Some(HOST_TARGET_SENTINEL) => host_atrium_arch()
+            .unwrap_or(recipe.toolchain.arch.as_str())
+            .to_string(),
         _ => recipe.toolchain.arch.clone(),
     }
 }
@@ -984,6 +1258,13 @@ pub trait SandboxBackend {
     /// Effective architecture token (`"amd64"` / `"aarch64"`) for `system.toml`.
     fn effective_arch(&self, recipe: &Recipe) -> String {
         effective_system_arch(recipe, recipe.build.target.as_deref())
+    }
+
+    /// Whether built binaries and shared libraries are expected to be ELF64
+    /// (true on Linux, FreeBSD, and all FreeBSD cross-builds; false only for
+    /// native host-tool builds on non-ELF hosts such as macOS).
+    fn expect_elf_output(&self, _recipe: &Recipe) -> bool {
+        true
     }
 
     fn build_bundle(
@@ -1045,6 +1326,17 @@ impl SandboxBackend for HostIsolated {
         effective_system_arch(recipe, eff_target)
     }
 
+    fn expect_elf_output(&self, recipe: &Recipe) -> bool {
+        let target_override = self.cross.as_ref().and_then(|c| c.target.as_deref());
+        if target_override == Some(HOST_TARGET_SENTINEL) {
+            return cfg!(any(target_os = "linux", target_os = "freebsd"));
+        }
+        if target_override.or(recipe.build.target.as_deref()).is_some() {
+            return true;
+        }
+        cfg!(any(target_os = "linux", target_os = "freebsd"))
+    }
+
     fn build_bundle(
         &self,
         recipe: &Recipe,
@@ -1082,10 +1374,15 @@ impl SandboxBackend for HostIsolated {
                     self.shared_cargo_home.as_deref(),
                 )?;
                 let deadline = Instant::now() + Duration::from_secs(recipe.limits.timeout_secs);
+                let arg_target = if build_env.host_native {
+                    Some(HOST_TARGET_SENTINEL)
+                } else {
+                    build_env.effective_target.as_deref()
+                };
 
                 let mut args = cargo_build_args_with_options(
                     recipe,
-                    build_env.effective_target.as_deref(),
+                    arg_target,
                     build_env.build_std,
                 )?;
                 args.extend(build_env.cargo_extra_config.iter().cloned());
@@ -1111,7 +1408,7 @@ impl SandboxBackend for HostIsolated {
                     let mut extra_args = cargo_extra_build_args(
                         recipe,
                         extra,
-                        build_env.effective_target.as_deref(),
+                        arg_target,
                         build_env.build_std,
                     )?;
                     extra_args.extend(build_env.cargo_extra_config.iter().cloned());
@@ -1915,9 +2212,30 @@ fn verify_elf_magic_nofollow(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn verify_ar_archive_nofollow(path: &Path, max_bytes: u64) -> Result<(), String> {
+    let f = opifex::content::open_nofollow(path)?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("{}: stat failed: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    if meta.mode() & 0o7000 != 0 {
+        return Err(format!(
+            "{}: setuid/setgid/sticky bits refused",
+            path.display()
+        ));
+    }
+    drop(f);
+    let label = path.display().to_string();
+    let bytes = opifex::content::read_regular_nofollow(path, max_bytes)?;
+    let _ = audit::audit_ar_archive(&bytes, &label, None, false)?;
+    Ok(())
+}
+
 /// Stage declared binaries, private shared libraries (`[output].libs`), static
-/// assets, and (for non-`system` bundles) `atrium.toml` into `bundle_out` using
-/// `O_NOFOLLOW` + `O_EXCL`.
+/// libraries (`[output].static_libs`), static assets, and (for non-`system`
+/// bundles) `atrium.toml` into `bundle_out` using `O_NOFOLLOW` + `O_EXCL`.
 pub(crate) fn stage_bundle_outputs(
     recipe: &Recipe,
     staged: &StagedInputs,
@@ -2051,8 +2369,8 @@ fn stage_bundle_outputs_inner(
         built_bins.push((bin_name.clone(), dst_path));
     }
 
-    // Stage optional private shared libraries under `lib/<name>`, verifying
-    // non-base-system-lib, O_NOFOLLOW, non-setuid, and ELF magic.
+    // Stage optional private shared libraries under `lib/<name>` (mode 0644),
+    // verifying non-base-system-lib, O_NOFOLLOW, non-setuid, and ELF magic.
     for (idx, lib_name) in recipe.output.libs.iter().enumerate() {
         if !crate::recipe::is_safe_private_lib_name(lib_name) {
             return Err(format!("[output].libs {:?}: invalid library name", lib_name));
@@ -2073,7 +2391,7 @@ fn stage_bundle_outputs_inner(
                 &compiled_lib,
                 sdir,
                 &tmp_name,
-                0o755,
+                0o644,
                 recipe.limits.max_output_bytes,
                 &mut dummy_bytes,
                 true,
@@ -2096,12 +2414,43 @@ fn stage_bundle_outputs_inner(
             &src_to_stage,
             bundle_out,
             &rel_dst,
-            0o755,
+            0o644,
             recipe.limits.max_output_bytes,
             &mut total_staged,
             true,
         )?;
         built_bins.push((lib_name.clone(), dst_path));
+    }
+
+    // Stage declared static libraries under `lib/<name>.a` (mode 0644, NEVER
+    // stripped as `.a`), verifying non-base-system-lib, O_NOFOLLOW, non-setuid,
+    // and full POSIX/BSD ar archive framing.
+    for slib_name in &recipe.output.static_libs {
+        if !crate::recipe::is_safe_static_lib_name(slib_name) {
+            return Err(format!(
+                "[output].static_libs {:?}: invalid static library name",
+                slib_name
+            ));
+        }
+        if crate::recipe::is_forbidden_base_system_static_lib(slib_name) {
+            return Err(format!(
+                "[output].static_libs {:?}: base system static library refused",
+                slib_name
+            ));
+        }
+        let compiled_slib = find_built_artifact(trusted_root, search_rel_dirs, slib_name)?;
+        verify_ar_archive_nofollow(&compiled_slib, recipe.limits.max_output_bytes)?;
+        let rel_dst = format!("lib/{slib_name}");
+        let dst_path = stage_regular_file(
+            &compiled_slib,
+            bundle_out,
+            &rel_dst,
+            0o644,
+            recipe.limits.max_output_bytes,
+            &mut total_staged,
+            true,
+        )?;
+        built_bins.push((slib_name.clone(), dst_path));
     }
 
     for asset in &recipe.output.assets {
@@ -2200,7 +2549,8 @@ pub fn cargo_build_args(recipe: &Recipe) -> Result<Vec<String>, String> {
     cargo_build_args_with_options(recipe, None, false)
 }
 
-/// Build the argv list for `cargo build` with optional target override and
+/// Build the argv list for `cargo build` with optional target override
+/// (pass `Some("host")` to build natively and ignore `[build].target`) and
 /// `-Z build-std` flag (never passes through a shell).
 pub fn cargo_build_args_with_options(
     recipe: &Recipe,
@@ -2213,12 +2563,20 @@ pub fn cargo_build_args_with_options(
             recipe.build.kind
         ));
     }
+    crate::recipe::validate_system_only_build_fields(recipe)?;
+    let effective_target = match target_override {
+        Some(HOST_TARGET_SENTINEL) => None,
+        Some(t) => Some(t),
+        None => recipe.build.target.as_deref(),
+    };
     build_cargo_argv(
         recipe.build.package.as_deref(),
         &recipe.build.bins,
+        recipe.build.lib,
+        recipe.build.no_std_static,
         &recipe.build.features,
         recipe.build.no_default_features,
-        target_override.or(recipe.build.target.as_deref()),
+        effective_target,
         cross_build_std,
     )
 }
@@ -2237,19 +2595,30 @@ pub fn cargo_extra_build_args(
             recipe.build.kind
         ));
     }
+    crate::recipe::validate_system_only_build_fields(recipe)?;
+    let effective_target = match target_override {
+        Some(HOST_TARGET_SENTINEL) => None,
+        Some(t) => Some(t),
+        None => recipe.build.target.as_deref(),
+    };
     build_cargo_argv(
         extra.package.as_deref(),
         &extra.bins,
+        false,
+        recipe.build.no_std_static,
         &extra.features,
         extra.no_default_features,
-        target_override.or(recipe.build.target.as_deref()),
+        effective_target,
         cross_build_std,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_cargo_argv(
     package: Option<&str>,
     bins: &[String],
+    build_lib: bool,
+    no_std_static: bool,
     features: &[String],
     no_default_features: bool,
     effective_target: Option<&str>,
@@ -2268,7 +2637,20 @@ fn build_cargo_argv(
         "--config".to_string(),
         "net.offline=true".to_string(),
     ];
-    if cross_build_std {
+    if no_std_static {
+        if effective_target.is_none() {
+            return Err(
+                "[build].no_std_static requires an explicit target triple ([build].target or --target)"
+                    .into(),
+            );
+        }
+        args.push("-Z".to_string());
+        args.push("build-std=core,alloc".to_string());
+        args.push("-Z".to_string());
+        args.push("build-std-features=compiler-builtins-mem".to_string());
+        args.push("--config".to_string());
+        args.push("profile.release.panic=\"abort\"".to_string());
+    } else if cross_build_std {
         args.push("-Z".to_string());
         args.push("build-std".to_string());
     }
@@ -2292,6 +2674,9 @@ fn build_cargo_argv(
         }
         args.push("--target".to_string());
         args.push(target.to_string());
+    }
+    if build_lib {
+        args.push("--lib".to_string());
     }
     for bin in bins {
         if !crate::recipe::is_safe_bin_name(bin) {
@@ -2693,6 +3078,8 @@ impl FreeBsdJailPlan {
             ),
         ];
 
+        crate::recipe::validate_system_only_build_fields(recipe)?;
+
         let mut rustflags = String::from(
             "--remap-path-prefix=/build/src=/src \
              --remap-path-prefix=/build/vendor=/vendor \
@@ -2702,6 +3089,21 @@ impl FreeBsdJailPlan {
         );
         if recipe.output.strip {
             rustflags.push_str(" -C strip=symbols");
+        }
+        if recipe.build.no_std_static {
+            for tok in NO_STD_STATIC_RUSTFLAGS {
+                rustflags.push(' ');
+                rustflags.push_str(tok);
+            }
+        } else if recipe.build.lib {
+            if let Some(soname) = &recipe.build.soname {
+                if !crate::recipe::is_safe_private_lib_name(soname)
+                    || crate::recipe::is_forbidden_base_system_lib(soname)
+                {
+                    return Err(format!("unsafe [build].soname {:?}", soname));
+                }
+                rustflags.push_str(&format!(" -C link-arg=-Wl,-soname={soname}"));
+            }
         }
 
         let env = vec![
@@ -3131,10 +3533,24 @@ pub(crate) fn build_release_in_workdir_with_backend(
     )
 }
 
-fn validate_empty_bundle_out(bundle_out: &Path) -> Result<(u64, u64), String> {
+fn validate_empty_bundle_out(bundle_out: &Path) -> Result<((u64, u64), fs::File), String> {
     let meta = fs::symlink_metadata(bundle_out)
         .map_err(|e| format!("{}: {e}", bundle_out.display()))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!(
+            "{}: bundle output path must be an existing real directory (not a symlink)",
+            bundle_out.display()
+        ));
+    }
+    let dir_pin = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(bundle_out)
+        .map_err(|e| format!("{}: open bundle_out dir failed: {e}", bundle_out.display()))?;
+    let fd_meta = dir_pin
+        .metadata()
+        .map_err(|e| format!("{}: fstat bundle_out dir failed: {e}", bundle_out.display()))?;
+    if !fd_meta.file_type().is_dir() {
         return Err(format!(
             "{}: bundle output path must be an existing real directory (not a symlink)",
             bundle_out.display()
@@ -3150,7 +3566,7 @@ fn validate_empty_bundle_out(bundle_out: &Path) -> Result<(u64, u64), String> {
             bundle_out.display()
         ));
     }
-    Ok((meta.dev(), meta.ino()))
+    Ok(((fd_meta.dev(), fd_meta.ino()), dir_pin))
 }
 
 fn map_staged_bins_for_commit(
@@ -3301,7 +3717,7 @@ fn commit_staged_bundle_with_manifest(
 
     // Re-validate `bundle_out` immediately before writing to close TOCTOU
     // symlink-swap and dirty-directory races across Phase 1/2.
-    let cur_dev_ino = validate_empty_bundle_out(bundle_out)?;
+    let (cur_dev_ino, _cur_pin) = validate_empty_bundle_out(bundle_out)?;
     if cur_dev_ino != expected_dev_ino {
         return Err(format!(
             "{}: bundle output directory identity changed before commit (TOCTOU refusal)",
@@ -3369,7 +3785,9 @@ fn build_in_workdir_inner(
         ));
     }
 
-    let out_dev_ino = validate_empty_bundle_out(bundle_out)?;
+    crate::recipe::validate_system_only_build_fields(recipe)?;
+
+    let (out_dev_ino, out_pin) = validate_empty_bundle_out(bundle_out)?;
 
     let stage_root = work_root.join("stage");
     let build_root = work_root.join("build");
@@ -3410,7 +3828,7 @@ fn build_in_workdir_inner(
     let (audit_res, manifest_filename) = if recipe.package.kind == "system" {
         let eff_arch = backend.effective_arch(recipe);
         (
-            audit::audit_and_pack_system_in_tree_for_arch(
+            audit::audit_and_pack_system_in_tree_with_options(
                 recipe,
                 &out_stage,
                 &staged.src_dir,
@@ -3419,6 +3837,7 @@ fn build_in_workdir_inner(
                 Some(eff_arch.as_str()),
                 effective_audit,
                 check_recipe_license,
+                backend.expect_elf_output(recipe),
             )?,
             audit::SYSTEM_MANIFEST,
         )
@@ -3448,6 +3867,7 @@ fn build_in_workdir_inner(
         &audit_res.package.manifest,
         manifest_filename,
     )?;
+    drop(out_pin);
 
     Ok(FullBuildResult {
         audit: audit_res,
@@ -3704,7 +4124,7 @@ bins = ["demo"]
         // writes `bin/demo` and `share/` into `out`, then fails midway on hash check.
         fs::write(stage.join("share/data.txt"), b"tampered-data\n").unwrap();
 
-        let dev_ino = validate_empty_bundle_out(&out).unwrap();
+        let (dev_ino, _pin) = validate_empty_bundle_out(&out).unwrap();
         let err = commit_staged_bundle(&stage, &out, dev_ino, &pkg.content, &pkg.manifest)
             .unwrap_err();
         assert!(err.contains("share/data.txt"), "{err}");
@@ -3746,7 +4166,7 @@ bins = ["demo"]
         // 3. TOCTOU directory replacement (different inode) is refused before write.
         let swap_out = tmp.path().join("swap_out");
         fs::create_dir(&swap_out).unwrap();
-        let orig_dev_ino = validate_empty_bundle_out(&swap_out).unwrap();
+        let (orig_dev_ino, _orig_pin) = validate_empty_bundle_out(&swap_out).unwrap();
         // Hold original inode via backup dir so OS assigns a fresh inode to replacement.
         let holder = tmp.path().join("orig_holder");
         fs::rename(&swap_out, &holder).unwrap();
@@ -3759,7 +4179,7 @@ bins = ["demo"]
         // 4. Manifest digest mismatch is refused before touching bundle_out.
         let clean_out = tmp.path().join("clean_out");
         fs::create_dir(&clean_out).unwrap();
-        let clean_dev_ino = validate_empty_bundle_out(&clean_out).unwrap();
+        let (clean_dev_ino, _clean_pin) = validate_empty_bundle_out(&clean_out).unwrap();
         let wrong_manifest = format!("sha256:{}", "0".repeat(64));
         let err = commit_staged_bundle(&stage, &clean_out, clean_dev_ino, &pkg.content, &wrong_manifest)
             .unwrap_err();
@@ -4218,5 +4638,246 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         .unwrap();
         let parsed: audit::SystemManifest = toml::from_str(&sys_toml).unwrap();
         assert_eq!(parsed.system.arch, "amd64");
+    }
+
+    #[test]
+    fn lib_soname_no_std_static_cross_c_env_and_target_host_unit_checks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sr = tmp.path().join("fbsd-sysroot");
+        fs::create_dir_all(sr.join("lib")).unwrap();
+        fs::create_dir_all(sr.join("usr/lib")).unwrap();
+        fs::create_dir_all(sr.join("usr/include")).unwrap();
+        for crt in FREEBSD_SYSROOT_CRT_FILES {
+            fs::write(sr.join(crt), b"\x7fELFcrt").unwrap();
+        }
+        let stage_dir = tmp.path().join("stage");
+        fs::create_dir_all(stage_dir.join("src")).unwrap();
+        fs::create_dir_all(stage_dir.join("vendor")).unwrap();
+        fs::create_dir_all(stage_dir.join("cargo_home")).unwrap();
+        fs::write(
+            stage_dir.join("src/Cargo.lock"),
+            "version = 3\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let staged = StagedInputs {
+            src_dir: stage_dir.join("src"),
+            crate_dir: stage_dir.join("src"),
+            vendor_dir: stage_dir.join("vendor"),
+            cargo_home: stage_dir.join("cargo_home"),
+            cargo_config_path: stage_dir.join("cargo_home/config.toml"),
+            manifest_path: PathBuf::new(),
+            lock_sha256: "b".repeat(64),
+            has_vendor: false,
+            wrote_src_dot_cargo: false,
+        };
+
+        // 1. Library cross-build omits Scrt1.o, passes -soname, passes --lib, and sets cross C env.
+        let mut lib_r = sample_recipe();
+        lib_r.package.kind = "system".into();
+        lib_r.build.manifest.clear();
+        lib_r.build.lib = true;
+        lib_r.build.soname = Some("libatrium.so.0".into());
+        lib_r.build.bins.clear();
+        lib_r.output.libs = vec!["libatrium.so".into()];
+        lib_r.output.static_libs = vec!["libatrium.a".into()];
+
+        let cross_amd64 = HostCrossConfig {
+            sysroot: Some(sr.clone()),
+            target: Some("x86_64-unknown-freebsd".into()),
+            ..HostCrossConfig::default()
+        };
+        let work_lib = tmp.path().join("work_lib");
+        fs::create_dir(&work_lib).unwrap();
+        let env_lib =
+            BuildEnv::for_host_isolated_with_cross(&lib_r, &staged, &work_lib, Some(&cross_amd64))
+                .unwrap();
+        let rf_lib = env_lib
+            .vars
+            .iter()
+            .find(|(k, _)| k == "RUSTFLAGS")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert!(
+            !rf_lib.contains("Scrt1.o") && !rf_lib.contains("--dynamic-linker="),
+            "pure library cross RUSTFLAGS must omit Scrt1.o and --dynamic-linker: {rf_lib}"
+        );
+        assert!(
+            rf_lib.contains("-C link-arg=-soname=libatrium.so.0"),
+            "missing -soname in cross RUSTFLAGS: {rf_lib}"
+        );
+        let canon_sr = fs::canonicalize(&sr).unwrap();
+        let sr_s = canon_sr.to_str().unwrap();
+        let cflags_v = env_lib
+            .vars
+            .iter()
+            .find(|(k, _)| k == "CFLAGS_x86_64_unknown_freebsd")
+            .map(|(_, v)| v.as_str())
+            .expect("CFLAGS_x86_64_unknown_freebsd must be configured");
+        assert!(
+            cflags_v.starts_with(&format!(
+                "--target=x86_64-unknown-freebsd --sysroot={sr_s} -isystem {sr_s}/usr/include -g0"
+            )),
+            "unexpected CFLAGS prefix: {cflags_v}"
+        );
+        for want_map in ["-ffile-prefix-map=", "-fdebug-prefix-map=", "-fmacro-prefix-map="] {
+            assert!(cflags_v.contains(want_map), "missing {want_map} in {cflags_v}");
+        }
+        assert!(env_lib
+            .vars
+            .iter()
+            .any(|(k, _)| k == "CXXFLAGS_x86_64_unknown_freebsd"));
+        assert!(env_lib
+            .vars
+            .iter()
+            .any(|(k, v)| k == "ZERO_AR_DATE" && v == "1"));
+
+        let lib_args =
+            cargo_build_args_with_options(&lib_r, Some("x86_64-unknown-freebsd"), true).unwrap();
+        assert!(lib_args.iter().any(|a| a == "--lib"), "{lib_args:?}");
+        assert!(!lib_args.iter().any(|a| a == "--bin"), "{lib_args:?}");
+
+        // 2. `no_std_static = true` uses fixed static RUSTFLAGS and core,alloc build-std.
+        let mut ns_r = sample_recipe();
+        ns_r.package.kind = "system".into();
+        ns_r.build.manifest.clear();
+        ns_r.build.no_std_static = true;
+        ns_r.build.target = Some("x86_64-unknown-freebsd".into());
+        let work_ns = tmp.path().join("work_ns");
+        fs::create_dir(&work_ns).unwrap();
+        let env_ns =
+            BuildEnv::for_host_isolated_with_cross(&ns_r, &staged, &work_ns, Some(&cross_amd64))
+                .unwrap();
+        assert!(env_ns.build_std, "no_std_static must enable build_std vendor merging");
+        let rf_ns = env_ns
+            .vars
+            .iter()
+            .find(|(k, _)| k == "RUSTFLAGS")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        for want in [
+            "-C relocation-model=static",
+            "-C force-unwind-tables=yes",
+            "-C target-feature=+crt-static",
+            "-C linker=rust-lld",
+            "-C linker-flavor=ld.lld",
+            "-C link-arg=-static",
+            "-C link-arg=--no-dynamic-linker",
+            "-C link-arg=-z -C link-arg=noexecstack",
+        ] {
+            assert!(rf_ns.contains(want), "missing {want:?} in {rf_ns}");
+        }
+        assert!(
+            !rf_ns.contains("Scrt1.o") && !rf_ns.contains("ld-elf.so.1"),
+            "no_std_static must not embed dynamic CRT/rtld: {rf_ns}"
+        );
+        let ns_args =
+            cargo_build_args_with_options(&ns_r, Some("x86_64-unknown-freebsd"), true).unwrap();
+        assert!(
+            ns_args
+                .windows(2)
+                .any(|w| w == ["-Z", "build-std=core,alloc"]),
+            "{ns_args:?}"
+        );
+        assert!(
+            ns_args
+                .windows(2)
+                .any(|w| w == ["-Z", "build-std-features=compiler-builtins-mem"]),
+            "{ns_args:?}"
+        );
+        assert!(
+            ns_args
+                .windows(2)
+                .any(|w| w == ["--config", "profile.release.panic=\"abort\""]),
+            "{ns_args:?}"
+        );
+        assert!(
+            !ns_args.windows(2).any(|w| w == ["-Z", "build-std"]),
+            "no_std_static must not also pass plain -Z build-std: {ns_args:?}"
+        );
+        let ns_extra = ExtraCrateBuild {
+            subdir: "hospes".into(),
+            lock_sha256: "b".repeat(64),
+            package: Some("hospes-cdm".into()),
+            bins: vec!["hospes-cdm".into()],
+            features: Vec::new(),
+            no_default_features: false,
+        };
+        let ns_extra_args =
+            cargo_extra_build_args(&ns_r, &ns_extra, Some("x86_64-unknown-freebsd"), true).unwrap();
+        assert!(ns_extra_args
+            .windows(2)
+            .any(|w| w == ["-Z", "build-std=core,alloc"]));
+
+        // 3. `--target host`: valid without --sysroot, overrides recipe [build].target, refuses --sysroot/--build-std/no_std_static.
+        let host_cfg = HostCrossConfig {
+            target: Some(HOST_TARGET_SENTINEL.into()),
+            ..HostCrossConfig::default()
+        };
+        host_cfg.validate().unwrap();
+        assert!(HostIsolated::with_cross(host_cfg.clone()).has_host_cross_config());
+
+        let mut fbsd_recipe = sample_recipe();
+        fbsd_recipe.package.kind = "system".into();
+        fbsd_recipe.build.manifest.clear();
+        fbsd_recipe.toolchain.arch = "aarch64".into();
+        fbsd_recipe.build.target = Some("aarch64-unknown-freebsd".into());
+
+        let host_backend = HostIsolated::with_cross(host_cfg.clone());
+        assert_eq!(
+            host_backend.effective_arch(&fbsd_recipe),
+            host_atrium_arch().unwrap()
+        );
+        let host_args =
+            cargo_build_args_with_options(&fbsd_recipe, Some(HOST_TARGET_SENTINEL), false).unwrap();
+        assert!(
+            !host_args.iter().any(|a| a == "--target"),
+            "--target host must omit --target from cargo argv even when recipe sets [build].target: {host_args:?}"
+        );
+
+        let host_with_sr = HostCrossConfig {
+            sysroot: Some(sr),
+            target: Some(HOST_TARGET_SENTINEL.into()),
+            ..HostCrossConfig::default()
+        };
+        assert!(host_with_sr
+            .validate()
+            .unwrap_err()
+            .contains("cannot be combined with --sysroot"));
+        let host_with_bs = HostCrossConfig {
+            target: Some(HOST_TARGET_SENTINEL.into()),
+            build_std: true,
+            ..HostCrossConfig::default()
+        };
+        assert!(host_with_bs
+            .validate()
+            .unwrap_err()
+            .contains("cannot be combined with --build-std"));
+        assert!(host_cfg
+            .validate_for_recipe(&ns_r, None, false)
+            .unwrap_err()
+            .contains("no_std_static"));
+
+        // 4. P1-3 & P1-8 library-level defense-in-depth refusals on programmatic `Recipe` structs.
+        let mut bad_app_ns = ns_r.clone();
+        bad_app_ns.package.kind = "app".into();
+        assert!(cargo_build_args_with_options(&bad_app_ns, Some("x86_64-unknown-freebsd"), true)
+            .unwrap_err()
+            .contains("kind = \"system\""));
+        let work_bad = tmp.path().join("work_bad");
+        fs::create_dir(&work_bad).unwrap();
+        assert!(
+            BuildEnv::for_host_isolated_with_cross(&bad_app_ns, &staged, &work_bad, Some(&cross_amd64))
+                .unwrap_err()
+                .contains("kind = \"system\"")
+        );
+        assert!(FreeBsdJailPlan::from_recipe(&bad_app_ns, &FreeBsdJailOpts::default())
+            .unwrap_err()
+            .contains("kind = \"system\""));
+
+        let mut bad_mixed_lib = lib_r.clone();
+        bad_mixed_lib.build.bins = vec!["mixbin".into()];
+        assert!(cargo_build_args_with_options(&bad_mixed_lib, Some("x86_64-unknown-freebsd"), true)
+            .unwrap_err()
+            .contains("empty [build].bins"));
     }
 }
