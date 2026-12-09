@@ -485,6 +485,7 @@ for ref in [
     "scripts/game-mode-jailed-boot-amd64-vm-check.sh",
     "scripts/game-mode-frescod-live-vm-check.sh",
     "scripts/game-mode-desktop-e2e-vm-check.sh",
+    "scripts/game-mode-two-games-stress-vm-check.sh",
 ]:
     if ref not in runbook:
         errors.append(f"RUNBOOK.md missing reference to {ref}")

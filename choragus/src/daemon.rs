@@ -32,7 +32,7 @@ use lyra_protocol::wire::{
     ToEngine, ToMedia,
 };
 use portcullis_peer::AppRegistry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -422,10 +422,28 @@ impl State {
         now: Instant,
     ) -> Vec<u32> {
         self.prune_expired_gamemode(now);
+        // Any UID actively running a `Role::Game` stream belongs to a game
+        // rather than a background audio companion; exclude it even if it also
+        // holds a `Media` or `Communication` stream (e.g. menu music / voice).
+        let game_uids: HashSet<u32> = self
+            .streams
+            .values()
+            .filter(|r| r.open && r.user == owner && r.role == WireRole::Game)
+            .map(|r| r.uid)
+            .collect();
         let mut uids: Vec<u32> = self
             .streams
             .values()
-            .filter(|r| r.open && r.user == owner && Some(r.uid) != exclude_uid)
+            .filter(|r| {
+                r.open
+                    && r.user == owner
+                    && Some(r.uid) != exclude_uid
+                    && !game_uids.contains(&r.uid)
+                    && matches!(
+                        r.role,
+                        WireRole::Communication | WireRole::Media | WireRole::Pro
+                    )
+            })
             .map(|r| r.uid)
             .collect();
         uids.sort_unstable();
@@ -1873,6 +1891,12 @@ mod gamemode_tests {
         insert_stream(&mut st, 4, 3, 50_003, "alice", WireRole::Media, 50, false); // not open yet
         insert_stream(&mut st, 5, 4, 50_010, "bob", WireRole::Communication, 50, true);
         insert_stream(&mut st, 6, 5, 50_011, "bob", WireRole::Media, 50, true);
+        // Unfocused second game (Game + Media streams) and transient Notification app
+        // must NOT be auto-promoted into Tier U1 companions.
+        insert_stream(&mut st, 7, 6, 50_004, "alice", WireRole::Game, 50, true);
+        insert_stream(&mut st, 8, 6, 50_004, "alice", WireRole::Media, 50, true);
+        insert_stream(&mut st, 9, 7, 50_005, "alice", WireRole::Notification, 50, true);
+        insert_stream(&mut st, 10, 8, 50_006, "alice", WireRole::Pro, 50, true);
 
         assert_eq!(
             st.handle_gamemode_req(
@@ -1880,7 +1904,16 @@ mod gamemode_tests {
                 Request::QueryCompanions { owner: "alice".into(), exclude_uid: Some(50_001) },
                 now,
             ),
-            Reply::Companions { owner: "alice".into(), companion_uids: vec![50_002] }
+            Reply::Companions { owner: "alice".into(), companion_uids: vec![50_002, 50_006] }
+        );
+        // Even with `exclude_uid: None`, game UIDs (50_001, 50_004) are never companions.
+        assert_eq!(
+            st.handle_gamemode_req(
+                9,
+                Request::QueryCompanions { owner: "alice".into(), exclude_uid: None },
+                now,
+            ),
+            Reply::Companions { owner: "alice".into(), companion_uids: vec![50_002, 50_006] }
         );
         assert_eq!(
             st.handle_gamemode_req(

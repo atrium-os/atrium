@@ -132,6 +132,7 @@ fn sample_snapshot() -> SystemSnapshot {
                 worker_jails: vec![("worker-game-physics".into(), 102)],
                 tier_s1: false,
                 batch_worker: false,
+                interactive_realtime: true,
             },
             JailInstanceInfo {
                 uid: 50_011,
@@ -143,6 +144,7 @@ fn sample_snapshot() -> SystemSnapshot {
                 worker_jails: vec![],
                 tier_s1: false,
                 batch_worker: false,
+                interactive_realtime: false,
             },
             JailInstanceInfo {
                 uid: 50_012,
@@ -154,6 +156,7 @@ fn sample_snapshot() -> SystemSnapshot {
                 worker_jails: vec![],
                 tier_s1: false,
                 batch_worker: false,
+                interactive_realtime: false,
             },
             JailInstanceInfo {
                 uid: 50_020,
@@ -165,6 +168,7 @@ fn sample_snapshot() -> SystemSnapshot {
                 worker_jails: vec![],
                 tier_s1: false,
                 batch_worker: false,
+                interactive_realtime: false,
             },
             JailInstanceInfo {
                 uid: 65_010,
@@ -176,6 +180,7 @@ fn sample_snapshot() -> SystemSnapshot {
                 worker_jails: vec![],
                 tier_s1: true,
                 batch_worker: false,
+                interactive_realtime: false,
             },
             JailInstanceInfo {
                 uid: 65_041,
@@ -187,6 +192,7 @@ fn sample_snapshot() -> SystemSnapshot {
                 worker_jails: vec![],
                 tier_s1: false,
                 batch_worker: true,
+                interactive_realtime: false,
             },
         ],
     }
@@ -345,6 +351,7 @@ fn identity_resolution_isolates_cross_user_and_protects_s1() {
         worker_jails: vec![],
         tier_s1: false,
         batch_worker: false,
+        interactive_realtime: false,
     });
     assert_eq!(
         resolve_focus_lease(&peer, &sample_req(50_099), &s1_snap, &[], &[], &reg, false),
@@ -371,6 +378,7 @@ fn identity_resolution_isolates_cross_user_and_protects_s1() {
         worker_jails: vec![],
         tier_s1: false,
         batch_worker: false,
+        interactive_realtime: false,
     });
     session_snap.instances.push(JailInstanceInfo {
         uid: 50_005,
@@ -382,6 +390,7 @@ fn identity_resolution_isolates_cross_user_and_protects_s1() {
         worker_jails: vec![],
         tier_s1: false,
         batch_worker: false,
+        interactive_realtime: false,
     });
     assert_eq!(
         resolve_focus_lease(
@@ -909,7 +918,7 @@ fn downstream_clients_and_identity_provider_speak_peer_wire_protocols() {
                     "hello" => writeln!(s, r#"{{"kind":"hello","version":1}}"#).unwrap(),
                     "instance_snapshot" => writeln!(
                         s,
-                        r#"{{"kind":"instance_snapshot","instances":[{{"uid":50010,"owner":"alice","app_id":"org.atrium.game","persona":null,"jail_name":"app-org-atrium-game","jail_gen":101,"worker_jails":[{{"jail_name":"worker-phys","jail_gen":102}}]}},{{"uid":50012,"owner":"alice","app_id":"org.atrium.nav","persona":"work","jail_name":"app-org-atrium-nav","jail_gen":104,"worker_jails":[]}},{{"uid":50099,"owner":"alice","app_id":"bad","persona":null,"jail_name":"../escape","jail_gen":1,"worker_jails":[]}}],"build_jails":[{{"jail_name":"system-fabrica-1","jail_gen":501}}]}}"#
+                        r#"{{"kind":"instance_snapshot","instances":[{{"uid":50010,"owner":"alice","app_id":"org.atrium.game","persona":null,"jail_name":"app-org-atrium-game","jail_gen":101,"worker_jails":[{{"jail_name":"worker-phys","jail_gen":102}}],"interactive_realtime":true}},{{"uid":50012,"owner":"alice","app_id":"org.atrium.nav","persona":"work","jail_name":"app-org-atrium-nav","jail_gen":104,"worker_jails":[]}},{{"uid":50099,"owner":"alice","app_id":"bad","persona":null,"jail_name":"../escape","jail_gen":1,"worker_jails":[]}}],"build_jails":[{{"jail_name":"system-fabrica-1","jail_gen":501}}]}}"#
                     )
                     .unwrap(),
                     _ => writeln!(s, r#"{{"kind":"ok"}}"#).unwrap(),
@@ -1085,6 +1094,8 @@ fn downstream_clients_and_identity_provider_speak_peer_wire_protocols() {
     };
     let snap = id.snapshot().unwrap();
     assert_eq!(snap.instances.len(), 3); // "../escape" filtered out, build_jails included!
+    assert!(snap.instances.iter().any(|i| i.uid == 50_010 && i.interactive_realtime));
+    assert!(snap.instances.iter().any(|i| i.uid == 50_012 && !i.interactive_realtime));
     assert!(snap.instances.iter().any(|i| i.jail_name == "system-fabrica-1" && i.batch_worker));
     let companions = id.active_audio_uids("alice").unwrap();
     assert_eq!(companions, vec![50_011]);
@@ -1131,5 +1142,100 @@ fn downstream_clients_and_identity_provider_speak_peer_wire_protocols() {
     mem_t.join().unwrap();
     fre_t.join().unwrap();
     pra_t.join().unwrap();
+}
+
+#[test]
+fn choragus_companions_exclude_unfocused_interactive_realtime_unless_curia_pinned() {
+    let reg = AppRegistry::parse(concat!(
+        "50001 alice org.atrium.forum-wm session\n",
+        "50010 alice org.atrium.game-a\n",
+        "50011 alice org.atrium.voice\n",
+        "50015 alice org.atrium.game-b\n",
+    ));
+    let snap = SystemSnapshot {
+        instances: vec![
+            JailInstanceInfo {
+                uid: 50_010,
+                owner: "alice".into(),
+                app_id: "org.atrium.game-a".into(),
+                persona: None,
+                jail_name: "app-org-atrium-game-a".into(),
+                jail_gen: 101,
+                worker_jails: vec![],
+                tier_s1: false,
+                batch_worker: false,
+                interactive_realtime: true,
+            },
+            JailInstanceInfo {
+                uid: 50_011,
+                owner: "alice".into(),
+                app_id: "org.atrium.voice".into(),
+                persona: None,
+                jail_name: "app-org-atrium-voice".into(),
+                jail_gen: 102,
+                worker_jails: vec![],
+                tier_s1: false,
+                batch_worker: false,
+                interactive_realtime: false,
+            },
+            JailInstanceInfo {
+                uid: 50_015,
+                owner: "alice".into(),
+                app_id: "org.atrium.game-b".into(),
+                persona: None,
+                jail_name: "app-org-atrium-game-b".into(),
+                jail_gen: 103,
+                worker_jails: vec![],
+                tier_s1: false,
+                batch_worker: false,
+                interactive_realtime: true,
+            },
+        ],
+    };
+    let peer = WmPeer {
+        uid: 50_001,
+        owner: "alice".into(),
+        app_id: FORUM_WM_APP_ID.into(),
+    };
+
+    // Unfocused Game B holding an open Media stream in choragus_uids MUST NOT
+    // be auto-promoted into Tier U1 companions; it falls through to Tier U2.
+    let lease_auto = resolve_focus_lease(
+        &peer,
+        &sample_req(50_010),
+        &snap,
+        &[50_011, 50_015],
+        &[],
+        &reg,
+        false,
+    )
+    .unwrap();
+    assert_eq!(lease_auto.companion_uids, vec![50_011]);
+    assert_eq!(
+        lease_auto.companion_jails,
+        vec![("app-org-atrium-voice".to_string(), 102)]
+    );
+    assert_eq!(
+        lease_auto.background_jails,
+        vec![("app-org-atrium-game-b".to_string(), 103)]
+    );
+
+    // Explicit Curia keep_responsive pin still allows 50015 into Tier U1 even when
+    // also present in choragus_uids.
+    let lease_curia = resolve_focus_lease(
+        &peer,
+        &sample_req(50_010),
+        &snap,
+        &[50_011, 50_015],
+        &[50_015],
+        &reg,
+        false,
+    )
+    .unwrap();
+    assert_eq!(lease_curia.companion_uids, vec![50_011, 50_015]);
+    assert!(lease_curia
+        .companion_jails
+        .contains(&("app-org-atrium-game-b".to_string(), 103)));
+    assert!(lease_curia.background_jails.is_empty());
 }
 

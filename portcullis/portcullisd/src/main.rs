@@ -4408,7 +4408,12 @@ fn handle_instance_snapshot(uid: u32) -> Response {
 
     let registry = load_registry();
     let workers = ACTIVE_WORKERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    portcullisd::govern::build_instance_snapshot(jails, &registry, &workers)
+    portcullisd::govern::build_instance_snapshot(
+        jails,
+        &registry,
+        &workers,
+        launch::is_interactive_realtime,
+    )
 }
 
 /// Broker transient RCTL / dummynet leases over a per-connection `jaild` socket

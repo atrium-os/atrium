@@ -916,6 +916,7 @@ keep_responsive = false
                 worker_jails: vec![],
                 tier_s1: false,
                 batch_worker: false,
+                interactive_realtime: true,
             },
             JailInstanceInfo {
                 uid: 50_011,
@@ -927,6 +928,7 @@ keep_responsive = false
                 worker_jails: vec![],
                 tier_s1: false,
                 batch_worker: false,
+                interactive_realtime: false,
             },
             JailInstanceInfo {
                 uid: 50_020,
@@ -938,6 +940,7 @@ keep_responsive = false
                 worker_jails: vec![],
                 tier_s1: false,
                 batch_worker: false,
+                interactive_realtime: false,
             },
         ],
     };

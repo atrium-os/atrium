@@ -273,6 +273,8 @@ struct PortcullisSnapshotEntry {
     jail_gen: u64,
     #[serde(default)]
     worker_jails: Vec<PortcullisWorkerRef>,
+    #[serde(default)]
+    interactive_realtime: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1315,6 +1317,7 @@ impl IdentityProvider for SocketIdentityProvider {
                         worker_jails,
                         tier_s1: false,
                         batch_worker: false,
+                        interactive_realtime: entry.interactive_realtime,
                     });
                 }
                 for b in build_jails {
@@ -1331,6 +1334,7 @@ impl IdentityProvider for SocketIdentityProvider {
                         worker_jails: Vec::new(),
                         tier_s1: false,
                         batch_worker: true,
+                        interactive_realtime: false,
                     });
                 }
                 Ok(SystemSnapshot { instances: out })

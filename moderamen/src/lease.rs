@@ -339,6 +339,7 @@ mod tests {
                 worker_jails: vec![],
                 tier_s1: false,
                 batch_worker: false,
+                interactive_realtime: true,
             }],
         };
         let peer = WmPeer {

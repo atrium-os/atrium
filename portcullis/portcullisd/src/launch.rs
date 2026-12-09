@@ -2021,6 +2021,12 @@ fn installed(app_id: &str) -> Option<Manifest> {
     Manifest::from_str(&text).ok()
 }
 
+/// True when `app_id`'s installed manifest declares an interactive-realtime
+/// workload (`category = "game"` or `[performance].profile = "interactive-realtime"`).
+pub fn is_interactive_realtime(app_id: &str) -> bool {
+    installed(app_id).is_some_and(|m| m.has_game_hint())
+}
+
 /// Is `app_id` a file manager (`removable-files` in its INSTALLED
 /// manifest)? The only caller of OpenApps and OpenFile (opening-files.md
 /// §6.2), as of dispensatord's CONNECT.

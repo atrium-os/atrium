@@ -350,6 +350,21 @@ fn spawn_stream_client(exe: &Path, uid: u32, app_sock: &Path, role: &str) -> io:
     Ok((child, sid))
 }
 
+fn run_mock_lyrad_daemon(sock_path: &str) -> i32 {
+    let stop = Arc::new(AtomicBool::new(false));
+    let Ok((_obs, h)) = spawn_mock_lyrad(Path::new(sock_path), Arc::clone(&stop)) else {
+        println!("ERR:mock-lyrad");
+        return 1;
+    };
+    println!("READY");
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    let _ = io::stdin().read_line(&mut line);
+    stop.store(true, Ordering::Relaxed);
+    let _ = h.join();
+    0
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if let Some(flag) = args.get(1).map(String::as_str).filter(|s| s.starts_with("--")) {
@@ -361,6 +376,9 @@ fn main() {
             "--child-gm" => run_gm_client_child(
                 args.get(2).map(String::as_str).unwrap_or(""),
                 args.get(3).map(String::as_str).unwrap_or(""),
+            ),
+            "--mock-lyrad" => run_mock_lyrad_daemon(
+                args.get(2).map(String::as_str).unwrap_or("/tmp/lyra-stub.sock"),
             ),
             _ => 2,
         };

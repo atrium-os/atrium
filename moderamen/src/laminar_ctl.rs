@@ -155,6 +155,7 @@ fn is_protected_jail_name(name: &str) -> bool {
         worker_jails: Vec::new(),
         tier_s1: false,
         batch_worker: false,
+        interactive_realtime: false,
     };
     is_protected_s1(&probe)
 }

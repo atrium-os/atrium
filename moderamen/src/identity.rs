@@ -72,6 +72,10 @@ pub struct JailInstanceInfo {
     /// builds, Tessera scrub) eligible for Tier U2 throttling during Game Mode.
     #[serde(default)]
     pub batch_worker: bool,
+    /// True when the app's manifest declares `category = "game"` or
+    /// `[performance].profile = "interactive-realtime"`.
+    #[serde(default)]
+    pub interactive_realtime: bool,
 }
 
 /// Authoritative read-only snapshot of active jails keyed by `(jail_name, jail_gen)`.
@@ -269,25 +273,33 @@ pub fn resolve_focus_lease(
     }
 
     // Filter companion UIDs strictly to `peer.owner`, checking both registry and snapshot.
+    // Preserves `[choragus_uids..., curia_companion_uids...]` ordering while ensuring
+    // automatic `choragusd` entries never promote an unfocused `interactive_realtime`
+    // app unless it is also explicitly pinned in `curia_companion_uids`.
+    let curia_set: BTreeSet<u32> = curia_companion_uids.iter().copied().collect();
     let mut companion_uids = Vec::new();
     let mut seen_uids: BTreeSet<u32> = BTreeSet::new();
     for &cuid in choragus_uids.iter().chain(curia_companion_uids.iter()) {
         if companion_uids.len() >= MAX_COMPANIONS_PER_LEASE {
             break;
         }
-        if cuid == req.focused_uid || cuid == 0 || !seen_uids.insert(cuid) {
+        if cuid == req.focused_uid || cuid == 0 || seen_uids.contains(&cuid) {
             continue;
         }
         let snap_match = snapshot.instances.iter().find(|inst| inst.uid == cuid);
         let allowed = match snap_match {
-            Some(inst) => inst.owner == peer.owner && !is_protected_instance(inst, peer, registry),
+            Some(inst) => {
+                inst.owner == peer.owner
+                    && !is_protected_instance(inst, peer, registry)
+                    && (curia_set.contains(&cuid) || !inst.interactive_realtime)
+            }
             None => registry
                 .resolve(cuid)
                 .is_some_and(|(u, _)| u == peer.owner)
                 && cuid != peer.uid
                 && !registry.is_session(cuid),
         };
-        if allowed {
+        if allowed && seen_uids.insert(cuid) {
             companion_uids.push(cuid);
         }
     }

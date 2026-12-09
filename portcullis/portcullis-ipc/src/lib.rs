@@ -956,6 +956,10 @@ pub struct InstanceSnapshotEntry {
     pub jail_gen: u64,
     #[serde(default)]
     pub worker_jails: Vec<WorkerJailRef>,
+    /// True when the app's manifest declares an interactive-realtime workload
+    /// (`category = "game"` or `[performance].profile = "interactive-realtime"`).
+    #[serde(default)]
+    pub interactive_realtime: bool,
 }
 
 /// A persona in the launch question.
@@ -1692,6 +1696,7 @@ mod tests {
                     jail_name: "w-helper-41001-1".into(),
                     jail_gen: 13,
                 }],
+                interactive_realtime: true,
             }],
             build_jails: vec![WorkerJailRef {
                 jail_name: "build-fabrica-1".into(),

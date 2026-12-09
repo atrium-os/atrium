@@ -198,19 +198,7 @@ fn gamemode_socket_anti_ducking_companion_query_and_eof_revert_without_device_re
     let (d, audio_sock, gm_sock, eng) = start_daemon("e2e", &reg, "org.atrium.game audio\n", Some(uid));
 
     let mut app = Client::connect(audio_sock.to_str().unwrap(), None).unwrap();
-    let game_stream = app
-        .open(StreamParams {
-            role: Role::Game,
-            rate: 48_000,
-            channels: 2,
-            buffer_ms: 50,
-            label: "Game".into(),
-        })
-        .unwrap();
-    // Wait for initial unity gain and spatial setup.
-    next_engine(&eng, |m| matches!(m, ToEngine::SetGain { stream, db } if *stream == game_stream.id && (*db - 0.0).abs() < 0.05));
-
-    // Open a Communication stream (simulating active voice chat) -> baseline ducks Game to -18 dB.
+    // Open a Communication stream first (simulating active voice chat) -> visible as companion.
     let comms_stream = app
         .open(StreamParams {
             role: Role::Communication,
@@ -220,7 +208,6 @@ fn gamemode_socket_anti_ducking_companion_query_and_eof_revert_without_device_re
             label: "Voice".into(),
         })
         .unwrap();
-    next_engine(&eng, |m| matches!(m, ToEngine::SetGain { stream, db } if *stream == game_stream.id && (*db + 18.0).abs() < 0.05));
 
     // Connect as _moderamen: query companions for alice vs bob (zero cross-user leakage).
     let mut gm = UnixStream::connect(&gm_sock).unwrap();
@@ -234,6 +221,24 @@ fn gamemode_socket_anti_ducking_companion_query_and_eof_revert_without_device_re
     assert_eq!(
         recv_msg::<_, Reply>(&mut gm).unwrap(),
         Reply::Companions { owner: "bob".into(), companion_uids: vec![] }
+    );
+
+    // Once the same UID opens a Game stream, it is no longer returned as an audio companion,
+    // and baseline policy ducks Game by -18 dB while Communication is active.
+    let game_stream = app
+        .open(StreamParams {
+            role: Role::Game,
+            rate: 48_000,
+            channels: 2,
+            buffer_ms: 50,
+            label: "Game".into(),
+        })
+        .unwrap();
+    next_engine(&eng, |m| matches!(m, ToEngine::SetGain { stream, db } if *stream == game_stream.id && (*db + 18.0).abs() < 0.05));
+    send_msg(&mut gm, &Request::QueryCompanions { owner: "alice".into(), exclude_uid: None }).unwrap();
+    assert_eq!(
+        recv_msg::<_, Reply>(&mut gm).unwrap(),
+        Reply::Companions { owner: "alice".into(), companion_uids: vec![] }
     );
 
     // Acquire Game Mode lease for alice/uid with 500ms (clamped up to MIN_TTL_MS = 5000ms) ->

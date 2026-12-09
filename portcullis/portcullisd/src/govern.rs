@@ -15,6 +15,7 @@ pub fn build_instance_snapshot(
     jaild_jails: Vec<jaild::protocol::JailSnapshotEntry>,
     registry: &AppRegistry,
     workers: &HashMap<String, u32>,
+    is_interactive_realtime: impl Fn(&str) -> bool,
 ) -> Response {
     let mut instances: Vec<InstanceSnapshotEntry> = Vec::new();
     let mut build_jails: Vec<WorkerJailRef> = Vec::new();
@@ -47,6 +48,7 @@ pub fn build_instance_snapshot(
         };
         if let Some((owner, app_id)) = identity {
             let persona = registry.persona(j.uid).flatten().map(String::from);
+            let interactive_realtime = is_interactive_realtime(&app_id);
             instances.push(InstanceSnapshotEntry {
                 uid: j.uid,
                 owner,
@@ -55,6 +57,7 @@ pub fn build_instance_snapshot(
                 jail_name: j.jail_name,
                 jail_gen: j.jail_gen,
                 worker_jails: Vec::new(),
+                interactive_realtime,
             });
         }
     }
@@ -196,7 +199,7 @@ mod tests {
         let Response::InstanceSnapshot {
             instances,
             build_jails,
-        } = build_instance_snapshot(jails, &reg, &workers)
+        } = build_instance_snapshot(jails, &reg, &workers, |app_id| app_id == "org.example.game")
         else {
             panic!("expected InstanceSnapshot");
         };
@@ -204,10 +207,12 @@ mod tests {
         assert_eq!(instances[0].jail_name, "app-org-example-game--0");
         assert_eq!(instances[0].jail_gen, 11);
         assert_eq!(instances[0].persona, None);
+        assert!(instances[0].interactive_realtime);
         assert_eq!(instances[0].worker_jails.len(), 1);
         assert_eq!(instances[0].worker_jails[0].jail_name, "w-dec-50010-1");
         assert_eq!(instances[0].worker_jails[0].jail_gen, 12);
         assert_eq!(instances[1].persona.as_deref(), Some("work"));
+        assert!(!instances[1].interactive_realtime);
         assert!(instances[1].worker_jails.is_empty());
         assert_eq!(build_jails.len(), 1);
         assert_eq!(build_jails[0].jail_name, "build-fabrica-0");
