@@ -1747,6 +1747,25 @@ impl RenderPassBuilder {
         Ok(self)
     }
 
+    /// Synchronize prior inline compute packets with subsequent draws inside an
+    /// active render pass (e.g. deferred until after an independent fullscreen fast clear).
+    pub fn compute_to_gfx_barrier_in_pass(
+        &mut self,
+        need_cs_flush: bool,
+        need_l1_acquire: bool,
+    ) -> Result<&mut Self, &'static str> {
+        if !self.in_render_pass || self.pass_ended {
+            return Err("compute_to_gfx_barrier_in_pass requires an active render pass");
+        }
+        if need_cs_flush {
+            self.g.0.cs_partial_flush();
+        }
+        if need_l1_acquire {
+            self.g.0.acquire_l1();
+        }
+        Ok(self)
+    }
+
     /// Begin a render pass: emit GFX12 preamble, NGG rings, color targets (`CB_COLOR0..3`),
     /// and depth/stencil targets (`DB_*`).
     pub fn begin_render_pass(&mut self, desc: &RenderPassDesc) -> Result<&mut Self, &'static str> {
@@ -6436,5 +6455,81 @@ mod tests {
         after_begin.begin_render_pass(&desc).unwrap();
         assert!(after_begin.append_compute_blob(&comp.dw).is_err());
         assert!(after_begin.compute_to_gfx_barrier(true, true).is_err());
+    }
+
+    #[test]
+    fn wave35_strip_trailing_cs_barrier_and_in_pass_barrier() {
+        let mut comp = crate::Blob::compute();
+        comp.acquire_all();
+        comp.set_sh(crate::regs::COMPUTE_PGM_LO, &[0x1234, 0]);
+        comp.packet(op::DISPATCH_DIRECT, &[1, 1, 1, 0x21]);
+        // Mid-blob barrier must stay intact when trailing barrier is stripped.
+        comp.cs_partial_flush();
+        comp.acquire_l1();
+        comp.packet(op::DISPATCH_DIRECT, &[2, 1, 1, 0x21]);
+        let before_trailing = comp.dw.len();
+        comp.cs_partial_flush();
+        comp.acquire_l1();
+        assert!(comp.ends_with_acquire_l1());
+        assert_eq!(comp.strip_trailing_cs_barrier(), (true, true));
+        assert_eq!(comp.dw.len(), before_trailing);
+        assert_eq!(comp.strip_trailing_cs_barrier(), (false, false));
+
+        // Trailing write_timestamp must NOT be stripped.
+        let mut comp_ts = crate::Blob::compute();
+        comp_ts.packet(op::DISPATCH_DIRECT, &[1, 1, 1, 0x21]);
+        comp_ts.cs_partial_flush();
+        comp_ts.acquire_l1();
+        comp_ts.write_timestamp(0x1_0000, false).unwrap();
+        let ts_len = comp_ts.dw.len();
+        assert_eq!(comp_ts.strip_trailing_cs_barrier(), (false, false));
+        assert_eq!(comp_ts.dw.len(), ts_len);
+
+        // In-pass barrier must fail outside an active render pass and succeed after fast clear inside one.
+        let mut outside = RenderPassBuilder::new();
+        assert!(outside.compute_to_gfx_barrier_in_pass(true, true).is_err());
+
+        let desc = RenderPassDesc {
+            rings_va: RING_ALIGN,
+            width: 64,
+            height: 64,
+            color_attachments: vec![ColorAttachment {
+                va: 0x20_0000,
+                width: 64,
+                height: 64,
+                pitch_bytes: 256,
+                format: ColorFormat::Rgba8Unorm,
+                sample_count: 1,
+                tiled_64kb: false,
+            }],
+            depth_stencil: None,
+            sample_count: 1,
+        };
+        let mut rp = RenderPassBuilder::new();
+        rp.emit_preamble_and_rings(RING_ALIGN)
+            .unwrap()
+            .append_compute_blob(&comp.dw)
+            .unwrap()
+            .begin_render_pass(&desc)
+            .unwrap()
+            .set_pipeline(&base_pipeline())
+            .unwrap()
+            .draw(3, 1, 0, 0)
+            .unwrap()
+            .compute_to_gfx_barrier_in_pass(true, true)
+            .unwrap()
+            .draw(3, 1, 0, 0)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw = rp.into_dwords().unwrap();
+        assert!(!dw.is_empty());
+        assert!(rp_ended_barrier_err_check(&desc));
+    }
+
+    fn rp_ended_barrier_err_check(desc: &RenderPassDesc) -> bool {
+        let mut rp = RenderPassBuilder::new();
+        rp.begin_render_pass(desc).unwrap().end_render_pass().unwrap();
+        rp.compute_to_gfx_barrier_in_pass(true, true).is_err()
     }
 }

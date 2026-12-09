@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const CACHE_VERSION_TAG: &[u8] = b"atrium-rdna4-isa-w18e-v1";
+const CACHE_VERSION_TAG: &[u8] = b"atrium-rdna4-isa-w35-v1";
 const MAX_MEM_ENTRIES: usize = 256;
 const MAX_DISK_ENTRIES: usize = 256;
 const MAX_ENTRY_BYTES: usize = 1024 * 1024;
@@ -106,6 +106,7 @@ enum SerDescKind {
     StorageImage,
     Sampler,
     CombinedImageSampler,
+    AccelerationStructure,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,6 +168,7 @@ impl From<&Abi> for SerAbi {
                         DescriptorArrayKind::StorageImage => SerDescKind::StorageImage,
                         DescriptorArrayKind::Sampler => SerDescKind::Sampler,
                         DescriptorArrayKind::CombinedImageSampler => SerDescKind::CombinedImageSampler,
+                        DescriptorArrayKind::AccelerationStructure => SerDescKind::AccelerationStructure,
                     },
                     max_count: d.max_count,
                 })
@@ -210,6 +212,7 @@ impl From<SerAbi> for Abi {
                     SerDescKind::StorageImage => DescriptorArrayKind::StorageImage,
                     SerDescKind::Sampler => DescriptorArrayKind::Sampler,
                     SerDescKind::CombinedImageSampler => DescriptorArrayKind::CombinedImageSampler,
+                    SerDescKind::AccelerationStructure => DescriptorArrayKind::AccelerationStructure,
                 },
                 max_count: d.max_count,
             })
@@ -713,6 +716,9 @@ mod tests {
             push_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: vec![atrium_gir::Node::Inst(atrium_gir::Inst {
                 result: None,
                 op: Op::Return,

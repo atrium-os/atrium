@@ -450,6 +450,9 @@ fn compile_rt_uber_kernel_links_and_executes_hit_miss_and_sbt() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let lid = rg.new_value(Ty::V(Scalar::I32, 3));
@@ -523,6 +526,9 @@ fn compile_rt_uber_kernel_links_and_executes_hit_miss_and_sbt() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let mz = miss.new_value(Ty::I32);
@@ -554,6 +560,9 @@ fn compile_rt_uber_kernel_links_and_executes_hit_miss_and_sbt() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let cz = ch.new_value(Ty::I32);
@@ -968,6 +977,9 @@ fn compute_implicit_sample_uses_lz() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let z = f.new_value(Ty::I32);
@@ -1003,6 +1015,9 @@ fn rt_multi_bounce_reflection_and_depth_limit_error() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
 
@@ -1190,6 +1205,9 @@ fn procedural_hit_attribute_16_bytes_and_optional_closest_hit_with_nested_ray_qu
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let mut rg = mk_fn("rg", Stage::RayGeneration);
@@ -1279,7 +1297,7 @@ fn procedural_hit_attribute_16_bytes_and_optional_closest_hit_with_nested_ray_qu
             op: Op::RayQueryInitialize {
                 rq: 0,
                 rq_index: None,
-                accel: (0, 2),
+                accel: AccelTarget::Binding(0, 2),
                 ray_flags: cz,
                 cull_mask: c_ff2,
                 origin: c_vec0,
@@ -1439,6 +1457,9 @@ fn ray_query_get_integer_committed_coercion_links_rt_uber_kernel() {
             push_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: vec![Node::Inst(atrium_gir::Inst { result: None, op: Op::Return })],
         };
         if stage == Stage::RayGeneration {
@@ -1525,6 +1546,9 @@ fn rdna4_compiles_storage_image_atomics_and_store_scope() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let lid = f.new_value(Ty::I32);
@@ -1579,6 +1603,9 @@ fn rdna4_compiles_dynamically_indexed_ray_query_array_with_scratch() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![(0, 48)],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let lid = f.new_value(Ty::I32);
@@ -1619,7 +1646,7 @@ fn rdna4_compiles_dynamically_indexed_ray_query_array_with_scratch() {
             op: Op::RayQueryInitialize {
                 rq: 0,
                 rq_index: Some(q_idx),
-                accel: (0, 0),
+                accel: AccelTarget::Binding(0, 0),
                 ray_flags: c0,
                 cull_mask: c255,
                 origin: orig,
@@ -2066,6 +2093,9 @@ fn wave26_rt_uber_local_size_override_and_hit_attribute_pruning() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let c0 = rg.new_value(Ty::I32);
@@ -2120,6 +2150,9 @@ fn wave26_rt_uber_local_size_override_and_hit_attribute_pruning() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let m0 = ms.new_value(Ty::I32);
@@ -2142,6 +2175,9 @@ fn wave26_rt_uber_local_size_override_and_hit_attribute_pruning() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let h0 = ch_const.new_value(Ty::I32);
@@ -2233,6 +2269,9 @@ fn wave27_multibounce_rt_aliases_non_overlapping_lds_stacks() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
 
@@ -2377,7 +2416,7 @@ fn wave27_multibounce_rt_aliases_non_overlapping_lds_stacks() {
             op: Op::RayQueryInitialize {
                 rq: 7,
                 rq_index: None,
-                accel: (0, 0),
+                accel: AccelTarget::Binding(0, 0),
                 ray_flags: a0,
                 cull_mask: aff,
                 origin: aorig,
@@ -2548,6 +2587,9 @@ fn wave27_ray_query_generate_intersection_and_rgen_array_linking() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![(0, 2)],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let c0 = rg.new_value(Ty::I32);
@@ -2576,7 +2618,7 @@ fn wave27_ray_query_generate_intersection_and_rgen_array_linking() {
             op: Op::RayQueryInitialize {
                 rq: 0,
                 rq_index: Some(c0),
-                accel: (0, 0),
+                accel: AccelTarget::Binding(0, 0),
                 ray_flags: c0,
                 cull_mask: cmask,
                 origin: orig,
@@ -2699,6 +2741,9 @@ fn rt_trace_ray_masks_extra_sbt_offset_stride_miss_bits() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
 
@@ -2850,6 +2895,9 @@ fn rt_shader_record_buffer_adds_handle_size_offset() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let cz = rg.new_value(Ty::I32);
@@ -2904,6 +2952,9 @@ fn rt_shader_record_buffer_adds_handle_size_offset() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let cz2 = ch.new_value(Ty::I32);
@@ -2979,6 +3030,9 @@ fn rt_procedural_aabb_anyhit_ignore_intersection_does_not_commit() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
 
@@ -3104,6 +3158,9 @@ fn private_struct_array_dynamic_offset_and_bool_array_with_ray_query_array_compi
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![(0, 3)],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
 
@@ -3172,7 +3229,7 @@ fn private_struct_array_dynamic_offset_and_bool_array_with_ray_query_array_compi
                             op: Op::RayQueryInitialize {
                                 rq: 0,
                                 rq_index: Some(p_i),
-                                accel: (0, 0),
+                                accel: AccelTarget::Binding(0, 0),
                                 ray_flags: c0,
                                 cull_mask: cm,
                                 origin: v0,
@@ -3235,6 +3292,9 @@ fn nested_acyclic_callable_rgen_call_call_compiles_and_executes() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
 
@@ -3321,6 +3381,9 @@ fn ray_query_skip_triangles_and_skip_aabbs_emit_flag_masks() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let c0 = f.new_value(Ty::I32);
@@ -3348,7 +3411,7 @@ fn ray_query_skip_triangles_and_skip_aabbs_emit_flag_masks() {
             op: Op::RayQueryInitialize {
                 rq: 0,
                 rq_index: None,
-                accel: (0, 0),
+                accel: AccelTarget::Binding(0, 0),
                 ray_flags: rflags,
                 cull_mask: cm,
                 origin: orig,
@@ -3935,6 +3998,9 @@ fn deep_bvh_hybrid_lds_scratch_spill_preserves_compact_lds() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let c0 = f.new_value(Ty::I32);
@@ -3959,7 +4025,7 @@ fn deep_bvh_hybrid_lds_scratch_spill_preserves_compact_lds() {
             op: Op::RayQueryInitialize {
                 rq: 0,
                 rq_index: None,
-                accel: (0, 0),
+                accel: AccelTarget::Binding(0, 0),
                 ray_flags: c0,
                 cull_mask: cff,
                 origin: orig,
@@ -4043,6 +4109,9 @@ fn nested_ray_query_in_any_hit_and_callable_compiles_with_distinct_slots() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
 
@@ -4111,7 +4180,7 @@ fn nested_ray_query_in_any_hit_and_callable_compiles_with_distinct_slots() {
                 op: Op::RayQueryInitialize {
                     rq: 0,
                     rq_index: None,
-                    accel: (0, 2),
+                    accel: AccelTarget::Binding(0, 2),
                     ray_flags: z,
                     cull_mask: ff,
                     origin: o,
@@ -4233,6 +4302,9 @@ fn spv_transpose_object_to_world_3x4_and_ray_flags_cull_compile_clean() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let z = rg.new_value(Ty::I32);
@@ -4330,6 +4402,9 @@ fn miss_shader_ray_tmax_uses_trace_tmax() {
             push_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: vec![],
         }
     }
@@ -4424,4 +4499,220 @@ fn miss_shader_ray_tmax_uses_trace_tmax() {
     let bin = compile_with(&linked, &Options::default()).expect("compile miss RayTmax pipeline");
     let text = listing(&bin.code);
     assert!(!text.contains('<'), "decode error:\n{text}");
+}
+
+#[test]
+fn wave35_callable_with_incoming_and_unused_outgoing_callable_data_compiles() {
+    use atrium_rdna4_compiler::rt::{compile_rt_uber_kernel, RtPipelineDesc, RtSbtConfig};
+    use atrium_spv_frontend::{translate_with_options, Options as SpvOptions};
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{AddressingModel, Capability, Decoration, ExecutionModel, FunctionControl, MemoryModel, StorageClass};
+
+    let build_spv_gir = |spv_words: Vec<u32>| -> Function {
+        let bytes: Vec<u8> = spv_words.into_iter().flat_map(|w| w.to_le_bytes()).collect();
+        let opts = SpvOptions { native_subgroups: true, builtin_blocks: true, ..Default::default() };
+        let m = translate_with_options(&bytes, &opts).unwrap();
+        let mut f = atrium_gir::build::build(&m, 0).unwrap();
+        atrium_gir::passes::optimize(&mut f);
+        f
+    };
+
+    // RayGen stage: executeCallable(0, out_call) and write out_call to storage buffer.
+    let rg = {
+        let mut b = rspirv::dr::Builder::new();
+        b.set_version(1, 4);
+        b.capability(Capability::RayTracingKHR);
+        b.extension("SPV_KHR_ray_tracing");
+        b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+        let void = b.type_void();
+        let u32_t = b.type_int(32, 0);
+        let fn_t = b.type_function(void, []);
+        let ptr_call = b.type_pointer(None, StorageClass::CallableDataKHR, u32_t);
+        let v_call = b.variable(ptr_call, None, StorageClass::CallableDataKHR, None);
+        let st = b.type_struct([u32_t]);
+        b.decorate(st, Decoration::Block, []);
+        b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+        let ptr_st = b.type_pointer(None, StorageClass::StorageBuffer, st);
+        let ptr_u = b.type_pointer(None, StorageClass::StorageBuffer, u32_t);
+        let v_buf = b.variable(ptr_st, None, StorageClass::StorageBuffer, None);
+        b.decorate(v_buf, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+        b.decorate(v_buf, Decoration::Binding, [Operand::LiteralBit32(0)]);
+        let c0 = b.constant_bit32(u32_t, 0);
+        let c7 = b.constant_bit32(u32_t, 7);
+        let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+        b.begin_block(None).unwrap();
+        b.store(v_call, c7, None, []).unwrap();
+        b.execute_callable_khr(c0, v_call).unwrap();
+        let res = b.load(u32_t, None, v_call, None, []).unwrap();
+        let p = b.access_chain(ptr_u, None, v_buf, [c0]).unwrap();
+        b.store(p, res, None, []).unwrap();
+        b.ret().unwrap();
+        b.end_function().unwrap();
+        b.entry_point(ExecutionModel::RayGenerationKHR, m, "main", [v_call]);
+        build_spv_gir(b.module().assemble())
+    };
+
+    // Callable stage declaring BOTH IncomingCallableDataKHR AND CallableDataKHR without ExecuteCallable
+    // (this mirrors complexcontrolflow.if.execute_callable.call where a branch didn't emit OpExecuteCallable).
+    let callable = {
+        let mut b = rspirv::dr::Builder::new();
+        b.set_version(1, 4);
+        b.capability(Capability::RayTracingKHR);
+        b.extension("SPV_KHR_ray_tracing");
+        b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+        let void = b.type_void();
+        let u32_t = b.type_int(32, 0);
+        let fn_t = b.type_function(void, []);
+        let ptr_in = b.type_pointer(None, StorageClass::IncomingCallableDataKHR, u32_t);
+        let ptr_out = b.type_pointer(None, StorageClass::CallableDataKHR, u32_t);
+        let v_in = b.variable(ptr_in, None, StorageClass::IncomingCallableDataKHR, None);
+        let v_out = b.variable(ptr_out, None, StorageClass::CallableDataKHR, None);
+        let c5 = b.constant_bit32(u32_t, 5);
+        let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+        b.begin_block(None).unwrap();
+        b.store(v_out, c5, None, []).unwrap();
+        let x = b.load(u32_t, None, v_in, None, []).unwrap();
+        let y = b.load(u32_t, None, v_out, None, []).unwrap();
+        let sum = b.i_add(u32_t, None, x, y).unwrap();
+        b.store(v_in, sum, None, []).unwrap();
+        b.ret().unwrap();
+        b.end_function().unwrap();
+        b.entry_point(ExecutionModel::CallableKHR, m, "main", [v_in, v_out]);
+        build_spv_gir(b.module().assemble())
+    };
+
+    let miss = Function {
+        name: "miss".into(),
+        stage: Stage::Miss,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
+        body: vec![Node::Inst(Inst { result: None, op: Op::Return })],
+    };
+    let bin = compile_rt_uber_kernel(
+        &RtPipelineDesc {
+            raygen: &rg,
+            miss: &[&miss],
+            hit_groups: &[],
+            callables: &[&callable],
+            sbt: RtSbtConfig::default(),
+        },
+        &Options::default(),
+    )
+    .expect("callable with both IncomingCallableDataKHR and CallableDataKHR must compile");
+    let text = listing(&bin.code);
+    assert!(!text.contains('<'), "decode error:\n{text}");
+}
+
+#[test]
+fn dynamic_accel_array_and_bda_ray_query_compile() {
+    let mut f = Function {
+        name: "rq_dyn_as".into(),
+        stage: Stage::Compute,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [64, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![(0, 1), (0, 2)],
+        push_bytes: 0,
+        descriptor_arrays: vec![DescriptorArrayDecl {
+            set: 0,
+            binding: 0,
+            kind: DescriptorArrayKind::AccelerationStructure,
+            max_count: Some(500),
+        }],
+        ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
+        body: vec![],
+    };
+    let c0 = f.new_value(Ty::I32);
+    let c8 = f.new_value(Ty::I32);
+    let cff = f.new_value(Ty::I32);
+    let f0 = f.new_value(Ty::F32);
+    let f1 = f.new_value(Ty::F32);
+    let orig = f.new_value(Ty::V(Scalar::F32, 3));
+    let dir = f.new_value(Ty::V(Scalar::F32, 3));
+    let idx = f.new_value(Ty::I32);
+    let va_arr = f.new_value(Ty::V(Scalar::I32, 2));
+    let p1 = f.new_value(Ty::BOOL);
+    let va_bda = f.new_value(Ty::V(Scalar::I32, 2));
+    let p2 = f.new_value(Ty::BOOL);
+    let p1_i = f.new_value(Ty::I32);
+    let p2_i = f.new_value(Ty::I32);
+    let out_v = f.new_value(Ty::I32);
+    f.body = vec![
+        Node::Inst(Inst { result: Some(c0), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(c8), op: Op::Const(8) }),
+        Node::Inst(Inst { result: Some(cff), op: Op::Const(0xff) }),
+        Node::Inst(Inst { result: Some(f0), op: Op::Const(0.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(f1), op: Op::Const(1.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(orig), op: Op::Construct(vec![f0, f0, f0]) }),
+        Node::Inst(Inst { result: Some(dir), op: Op::Construct(vec![f0, f0, f1]) }),
+        Node::Inst(Inst { result: Some(idx), op: Op::Load(Space::Buffer { set: 0, binding: 1 }, c0) }),
+        Node::Inst(Inst {
+            result: Some(va_arr),
+            op: Op::LoadAccelStructVa { set: 0, binding: 0, array_index: idx, non_uniform: true },
+        }),
+        Node::Inst(Inst {
+            result: None,
+            op: Op::RayQueryInitialize {
+                rq: 0,
+                rq_index: None,
+                accel: AccelTarget::DynamicVa(va_arr),
+                ray_flags: c0,
+                cull_mask: cff,
+                origin: orig,
+                t_min: f0,
+                direction: dir,
+                t_max: f1,
+            },
+        }),
+        Node::Inst(Inst { result: Some(p1), op: Op::RayQueryProceed { rq: 0, rq_index: None } }),
+        Node::Inst(Inst { result: Some(va_bda), op: Op::Load(Space::Buffer { set: 0, binding: 1 }, c8) }),
+        Node::Inst(Inst {
+            result: None,
+            op: Op::RayQueryInitialize {
+                rq: 0,
+                rq_index: None,
+                accel: AccelTarget::DynamicVa(va_bda),
+                ray_flags: c0,
+                cull_mask: cff,
+                origin: orig,
+                t_min: f0,
+                direction: dir,
+                t_max: f1,
+            },
+        }),
+        Node::Inst(Inst { result: Some(p2), op: Op::RayQueryProceed { rq: 0, rq_index: None } }),
+        Node::Inst(Inst { result: Some(p1_i), op: Op::Conv(ConvOp::BoolToI, p1) }),
+        Node::Inst(Inst { result: Some(p2_i), op: Op::Conv(ConvOp::BoolToI, p2) }),
+        Node::Inst(Inst { result: Some(out_v), op: Op::Bin(BinOp::IAdd, p1_i, p2_i) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 2 }, c0, out_v) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+
+    atrium_gir::verify::verify(&f).unwrap();
+    let bin = compile(&f).expect("dynamic AS + BDA RayQuery must compile");
+    assert_eq!(bin.abi.descriptor_arrays.len(), 1);
+    assert!(bin.abi.accel_structs.is_empty());
+    let text = listing(&bin.code);
+    assert!(!text.contains('<'), "decode error:\n{text}");
+    assert!(text.contains("S_LOAD_B64"), "expected S_LOAD_B64 for AS descriptor array slab:\n{text}");
+    assert!(text.contains("V_READFIRSTLANE_B32"), "expected waterfall readfirstlane:\n{text}");
+    assert!(text.contains("S_LOAD_B32"), "expected S_LOAD_B32 root node fetch:\n{text}");
 }

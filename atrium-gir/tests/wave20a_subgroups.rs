@@ -16,6 +16,9 @@ fn subgroup_i64_cs(local_x: u32) -> Function {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     }
 }

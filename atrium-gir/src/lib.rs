@@ -320,6 +320,17 @@ pub enum DescriptorArrayKind {
     SampledImage,
     /// Sampler descriptor array (`SQ_IMG_SAMP`, 16B).
     Sampler,
+    /// Acceleration structure descriptor array (8B TLAS GPU VA per slot).
+    AccelerationStructure,
+}
+
+/// Acceleration structure reference for `RayQueryInitialize`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AccelTarget {
+    /// Statically bound acceleration structure descriptor `(set, binding)`.
+    Binding(u32, u32),
+    /// Dynamic 64-bit TLAS GPU virtual address passed as `vec2<i32>` `(lo, hi)`.
+    DynamicVa(ValueId),
 }
 
 /// Declaration of a descriptor array binding on [`Function`].
@@ -904,8 +915,8 @@ pub enum Op {
         rq: u32,
         /// Dynamic element index when addressing a `rayQueryEXT[]` array.
         rq_index: Option<ValueId>,
-        /// Acceleration structure binding `(set, binding)`.
-        accel: (u32, u32),
+        /// Acceleration structure target: static binding or dynamic 64-bit TLAS VA (`vec2<i32>`).
+        accel: AccelTarget,
         /// Ray flags (`i32`).
         ray_flags: ValueId,
         /// Cull mask (`i32`).
@@ -1187,6 +1198,17 @@ pub enum Op {
         /// Stride of each array element in bytes (`> 0`).
         array_stride: u32,
     },
+    /// Load 64-bit TLAS GPU VA (`vec2<i32>`) from an indexed acceleration structure descriptor array.
+    LoadAccelStructVa {
+        /// Descriptor set.
+        set: u32,
+        /// Binding index.
+        binding: u32,
+        /// Descriptor array index (`i32`).
+        array_index: ValueId,
+        /// True when `NonUniform` across subgroup lanes.
+        non_uniform: bool,
+    },
 }
 
 impl Op {
@@ -1269,9 +1291,12 @@ impl Op {
                 v.extend(acc);
                 v
             }
-            Op::RayQueryInitialize { rq_index, ray_flags, cull_mask, origin, t_min, direction, t_max, .. } => {
+            Op::RayQueryInitialize { rq_index, accel, ray_flags, cull_mask, origin, t_min, direction, t_max, .. } => {
                 let mut v = vec![*ray_flags, *cull_mask, *origin, *t_min, *direction, *t_max];
                 v.extend(rq_index);
+                if let AccelTarget::DynamicVa(va) = accel {
+                    v.push(*va);
+                }
                 v
             }
             Op::TraceRay { ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max, .. } => {
@@ -1309,7 +1334,8 @@ impl Op {
                 v.extend(lod);
                 v
             }
-            Op::ImageQueryLevelsIndexed { array_index, .. } => vec![*array_index],
+            Op::ImageQueryLevelsIndexed { array_index, .. }
+            | Op::LoadAccelStructVa { array_index, .. } => vec![*array_index],
             Op::ImageAtomicIndexed { array_index, coord, val, .. } => {
                 vec![*array_index, *coord, *val]
             }
@@ -1387,9 +1413,12 @@ impl Op {
                 v.extend(acc.iter_mut());
                 v
             }
-            Op::RayQueryInitialize { rq_index, ray_flags, cull_mask, origin, t_min, direction, t_max, .. } => {
+            Op::RayQueryInitialize { rq_index, accel, ray_flags, cull_mask, origin, t_min, direction, t_max, .. } => {
                 let mut v = vec![ray_flags, cull_mask, origin, t_min, direction, t_max];
                 v.extend(rq_index.iter_mut());
+                if let AccelTarget::DynamicVa(va) = accel {
+                    v.push(va);
+                }
                 v
             }
             Op::TraceRay { ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max, .. } => {
@@ -1427,7 +1456,8 @@ impl Op {
                 v.extend(lod.iter_mut());
                 v
             }
-            Op::ImageQueryLevelsIndexed { array_index, .. } => vec![array_index],
+            Op::ImageQueryLevelsIndexed { array_index, .. }
+            | Op::LoadAccelStructVa { array_index, .. } => vec![array_index],
             Op::ImageAtomicIndexed { array_index, coord, val, .. } => {
                 vec![array_index, coord, val]
             }
@@ -1538,6 +1568,13 @@ pub struct Function {
     pub descriptor_arrays: Vec<DescriptorArrayDecl>,
     /// Dynamically-indexed ray query arrays `(rq_slot, element_count)`.
     pub ray_query_arrays: Vec<(u32, u32)>,
+    /// Slot index of the `IncomingRayPayloadKHR` variable, if declared by SPIR-V.
+    pub incoming_ray_payload: Option<u32>,
+    /// Slot index of the `IncomingCallableDataKHR` variable, if declared by SPIR-V.
+    pub incoming_callable_data: Option<u32>,
+    /// True when built from SPIR-V (distinguishes explicit incoming vs outgoing RT storage classes
+    /// from hand-constructed GIR unit tests).
+    pub has_explicit_rt_storage_classes: bool,
     /// The body.
     pub body: Region,
 }
@@ -1606,7 +1643,12 @@ fn collect_region_bindings(
                 | Op::ImageQueryLevels { image } => {
                     images.push(*image);
                 }
-                Op::RayQueryInitialize { accel, .. } | Op::TraceRay { accel, .. } => {
+                Op::RayQueryInitialize { accel, .. } => {
+                    if let AccelTarget::Binding(s, b) = *accel {
+                        accels.push((s, b));
+                    }
+                }
+                Op::TraceRay { accel, .. } => {
                     accels.push(*accel);
                 }
                 Op::ImageSampleIndexed { image, sampler, .. } => {
@@ -1763,6 +1805,9 @@ impl Function {
                         }
                         Op::ArrayLength { set, binding, member_offset, array_stride } => {
                             format!("array_length ({set}, {binding}) + {member_offset} / {array_stride}")
+                        }
+                        Op::LoadAccelStructVa { set, binding, array_index, non_uniform } => {
+                            format!("load_accel_va ({set}, {binding})[{array_index} nu={non_uniform}]")
                         }
                     };
                     out.push_str(&body);

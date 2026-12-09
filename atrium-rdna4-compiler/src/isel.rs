@@ -191,7 +191,9 @@ fn compute_stream_nt_buffers(f: &Function) -> HashSet<(u32, u32)> {
             Op::Store(Space::Buffer { set, binding }, _, _) => {
                 *stores.entry((*set, *binding)).or_default() += 1;
             }
-            Op::LoadIndexed { .. } | Op::StoreIndexed { .. } => return HashSet::new(),
+            Op::LoadIndexed { .. }
+            | Op::StoreIndexed { .. }
+            | Op::LoadAccelStructVa { .. } => return HashSet::new(),
             _ => {}
         }
     }
@@ -3132,6 +3134,31 @@ impl<'a> Isel<'a> {
             Op::ArrayLength { set, binding, member_offset, array_stride } => {
                 self.emit_array_length(*set, *binding, *member_offset, *array_stride, res.unwrap())?;
             }
+            Op::LoadAccelStructVa { set, binding, array_index, non_uniform } => {
+                let d = self.def_v(res.unwrap());
+                self.emit_indexed_with_bounds(
+                    *array_index,
+                    *non_uniform,
+                    *set,
+                    *binding,
+                    DescriptorArrayKind::AccelerationStructure,
+                    Some((d, 2)),
+                    false,
+                    |me, elem_va| {
+                        let as_va = me.vreg(Class::S, 2);
+                        me.mi.push(MI::Smem {
+                            name: "S_LOAD_B64",
+                            sdst: O::R(as_va, 0),
+                            sbase: elem_va,
+                            soff: None,
+                            ioff: 0,
+                        });
+                        me.valu("V_MOV_B32", O::R(d, 0), vec![O::R(as_va, 0)], 0);
+                        me.valu("V_MOV_B32", O::R(d, 1), vec![O::R(as_va, 1)], 0);
+                        Ok(())
+                    },
+                )?;
+            }
         }
         Ok(())
     }
@@ -5746,7 +5773,7 @@ impl<'a> Isel<'a> {
         const MAX_ENTRY_STATE_SLOT_DWORDS: u32 = 1024;
         const MAX_ENTRY_STATE_TOTAL_DWORDS: u32 = 4096;
 
-        let mut rq_accels: Vec<(u32, (u32, u32))> = vec![];
+        let mut rq_accels: Vec<(u32, Option<(u32, u32)>)> = vec![];
         let mut priv_sizes: HashMap<(u8, u32), u32> = HashMap::new();
         let f = self.f;
         let mut consts_pre: HashMap<ValueId, u32> = HashMap::new();
@@ -5762,8 +5789,12 @@ impl<'a> Isel<'a> {
             }
             match &i.op {
                 Op::RayQueryInitialize { rq, accel, .. } => {
-                    if !rq_accels.iter().any(|(q, _)| q == rq) {
-                        rq_accels.push((*rq, *accel));
+                    let opt_b = match *accel {
+                        AccelTarget::Binding(s, b) => Some((s, b)),
+                        AccelTarget::DynamicVa(_) => None,
+                    };
+                    if !rq_accels.iter().any(|(q, b)| *q == *rq && *b == opt_b) {
+                        rq_accels.push((*rq, opt_b));
                     }
                 }
                 Op::Load(sp @ (Space::Private(idx) | Space::RayPayload(idx) | Space::HitAttribute(idx) | Space::CallableData(idx)), off) => {
@@ -7038,6 +7069,9 @@ mod tests {
             push_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: vec![],
         };
         let c = f.new_value(Ty::F32);
@@ -7072,6 +7106,9 @@ mod tests {
                 push_bytes: 0,
                 descriptor_arrays: vec![],
                 ray_query_arrays: vec![],
+                incoming_ray_payload: None,
+                incoming_callable_data: None,
+                has_explicit_rt_storage_classes: false,
                 body: vec![],
             };
             let z = f.new_value(Ty::I32);
@@ -7111,6 +7148,9 @@ mod tests {
             push_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: vec![Node::Inst(Inst { result: None, op: Op::Return })],
         };
         let u = atrium_gir::passes::uniformity::analyse(&f);
@@ -7135,6 +7175,9 @@ mod tests {
             push_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: vec![],
         };
         let lid = f.new_value(Ty::I32);
@@ -7222,6 +7265,9 @@ mod tests {
             push_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: vec![],
         };
         let z = f.new_value(Ty::I32);

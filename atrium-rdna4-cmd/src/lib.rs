@@ -246,6 +246,26 @@ impl Blob {
         self.dw.ends_with(&[h, 0, 0xffff_ffff, 0x00ff_ffff, 0, 0, 0xa, gcr])
     }
 
+    /// Strip a trailing `cs_partial_flush` + `acquire_l1` barrier sequence if present
+    /// at the end of this blob so a caller can overlap compute with an independent
+    /// render-pass fast clear and re-emit the barrier before dependent draws.
+    pub fn strip_trailing_cs_barrier(&mut self) -> (bool, bool) {
+        let mut had_l1 = false;
+        let mut had_cs_flush = false;
+        if self.ends_with_acquire_l1() {
+            let new_len = self.dw.len() - 8;
+            self.dw.truncate(new_len);
+            had_l1 = true;
+        }
+        let cs_flush_pkt = [self.header(op::EVENT_WRITE, 1), 0x07 | (4 << 8)];
+        if self.dw.ends_with(&cs_flush_pkt) {
+            let new_len = self.dw.len() - 2;
+            self.dw.truncate(new_len);
+            had_cs_flush = true;
+        }
+        (had_cs_flush, had_l1)
+    }
+
     /// Write back dirty L2/MALL lines to memory at IB end so host CPU reads
     /// observe GPU writes without invalidating live shader L2/I$ state mid-IB.
     pub fn wb_l2(&mut self) -> &mut Self {

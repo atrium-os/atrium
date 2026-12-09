@@ -185,15 +185,21 @@ impl TypeContext {
                 let col_ty = self.types.get(&column_type_id).ok_or_else(||
                     FrontendError::Malformed(format!(
                         "TypeMatrix column type {column_type_id} unknown")))?;
-                match (column_count, col_ty) {
-                    (4, Type::Vec4(VecElement::F32)) => Ok(Type::Mat4(VecElement::F32)),
-                    (4, Type::Vec3(VecElement::F32)) => Ok(Type::Mat4x3(VecElement::F32)),
-                    (3, Type::Vec4(VecElement::F32)) => Ok(Type::Mat3x4(VecElement::F32)),
-                    (count, other) => Err(FrontendError::Unsupported(format!(
-                        "TypeMatrix ({count} cols of {other:?}) not supported \
-                         (4x4, 4x3, 3x4 f32 only)",
-                    ))),
+                let rows = match col_ty {
+                    Type::Vec2(VecElement::F32) => Some(2u8),
+                    Type::Vec3(VecElement::F32) => Some(3u8),
+                    Type::Vec4(VecElement::F32) => Some(4u8),
+                    _ => None,
+                };
+                if let (Ok(cols), Some(rows)) = (u8::try_from(column_count), rows) {
+                    if let Some(mat_ty) = Type::matrix(cols, rows, VecElement::F32) {
+                        return Ok(mat_ty);
+                    }
                 }
+                Err(FrontendError::Unsupported(format!(
+                    "TypeMatrix ({column_count} cols of {col_ty:?}) not supported \
+                     (2..=4 x 2..=4 f32 only)",
+                )))
             }
             Op::TypePointer => {
                 let storage = read_storage(&inst.operands, 0)?;
@@ -401,11 +407,11 @@ pub(crate) fn translate_storage(sc: SpvStorageClass) -> Result<StorageClass, Fro
         SpvStorageClass::Private       => Ok(StorageClass::Private),
         SpvStorageClass::Workgroup     => Ok(StorageClass::Workgroup),
         SpvStorageClass::Image         => Ok(StorageClass::Image),
-        SpvStorageClass::RayPayloadKHR
-        | SpvStorageClass::IncomingRayPayloadKHR => Ok(StorageClass::RayPayload),
+        SpvStorageClass::RayPayloadKHR => Ok(StorageClass::RayPayload),
+        SpvStorageClass::IncomingRayPayloadKHR => Ok(StorageClass::IncomingRayPayload),
         SpvStorageClass::HitAttributeKHR => Ok(StorageClass::HitAttribute),
-        SpvStorageClass::CallableDataKHR
-        | SpvStorageClass::IncomingCallableDataKHR => Ok(StorageClass::CallableData),
+        SpvStorageClass::CallableDataKHR => Ok(StorageClass::CallableData),
+        SpvStorageClass::IncomingCallableDataKHR => Ok(StorageClass::IncomingCallableData),
         SpvStorageClass::ShaderRecordBufferKHR => Ok(StorageClass::ShaderRecordBuffer),
         other => Err(FrontendError::Unsupported(format!(
             "storage class {other:?} not supported",

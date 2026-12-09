@@ -668,6 +668,8 @@ struct AtriumDevice {
     acceleration_structures: std::sync::Mutex<std::collections::HashMap<u64, AtriumAccelerationStructure>>,
     /// Per-ray-tracing-pipeline shader group counts (for handle queries).
     rt_pipelines: std::sync::Mutex<std::collections::HashMap<u64, u32>>,
+    /// Per-ray-tracing-pipeline-library stage & group descriptors for linking.
+    rt_pipeline_libraries: std::sync::Mutex<std::collections::HashMap<u64, AtriumRtPipelineLibrary>>,
     /// Per-graphics-pipeline static viewport / scissor state captured when not dynamic.
     static_viewports: std::sync::Mutex<std::collections::HashMap<u64, StaticPipelineViewport>>,
     /// Per-graphics-pipeline static extended-dynamic state for cross-pipeline reset.
@@ -680,6 +682,19 @@ struct AtriumDevice {
     next_private_data_slot_id: std::sync::atomic::AtomicU64,
     /// Per-`(slot, object_type, object_handle)` private-data u64 storage.
     private_data: std::sync::Mutex<std::collections::HashMap<(u64, u32, u64), u64>>,
+}
+
+/// ICD-side state for an unlinked or nested `VK_KHR_pipeline_library` RT pipeline.
+#[derive(Clone)]
+struct AtriumRtPipelineLibrary {
+    /// Flattened stages: `(bytecode_hash, stage_bits, daemon_shader_id, entry_point, spec_overrides)`.
+    stages: Vec<([u8; 32], u32, Option<aqueduct_gpu::ids::ResourceId>, Vec<u8>, Vec<(u32, u32)>)>,
+    /// Flattened groups with shader indices already remapped into `self.stages`.
+    groups: Vec<aqueduct_gpu::payloads::RtShaderGroupDesc>,
+    /// Preserved RT pipeline flags (excluding `VK_PIPELINE_CREATE_LIBRARY_BIT_KHR`).
+    flags: u32,
+    /// Max ray recursion depth across this library and nested libraries.
+    max_ray_recursion_depth: u32,
 }
 
 /// ICD-side state for a `VkAccelerationStructureKHR`.
@@ -5905,6 +5920,7 @@ pub unsafe extern "C" fn vkCreateDevice(
         next_dset_id:        std::sync::atomic::AtomicU64::new(1),
         acceleration_structures: std::sync::Mutex::new(std::collections::HashMap::new()),
         rt_pipelines:        std::sync::Mutex::new(std::collections::HashMap::new()),
+        rt_pipeline_libraries: std::sync::Mutex::new(std::collections::HashMap::new()),
         static_viewports:    std::sync::Mutex::new(std::collections::HashMap::new()),
         static_dyn_states:   std::sync::Mutex::new(std::collections::HashMap::new()),
         dummy_fs_shader_id:  std::sync::Mutex::new(None),
@@ -7500,6 +7516,9 @@ pub unsafe extern "C" fn vkDestroyPipeline(
     let dev = unsafe { &*(device as *const AtriumDevice) };
     if let Ok(mut rt) = dev.rt_pipelines.lock() {
         rt.remove(&pipeline);
+    }
+    if let Ok(mut libs) = dev.rt_pipeline_libraries.lock() {
+        libs.remove(&pipeline);
     }
     if let Ok(mut svp) = dev.static_viewports.lock() {
         svp.remove(&pipeline);
@@ -18306,28 +18325,38 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
     let infos = p_create_infos as *const ash::vk::RayTracingPipelineCreateInfoKHR;
     use ash::vk::Handle;
 
-    let mut created: Vec<(u64, aqueduct_gpu::ids::ResourceId)> = Vec::with_capacity(create_info_count as usize);
+    let mut created: Vec<(u64, Option<aqueduct_gpu::ids::ResourceId>)> =
+        Vec::with_capacity(create_info_count as usize);
     let rollback = |dev: &AtriumDevice,
-                    created: &[(u64, aqueduct_gpu::ids::ResourceId)],
+                    created: &[(u64, Option<aqueduct_gpu::ids::ResourceId>)],
                     p_pipelines: *mut u64,
                     create_info_count: u32| {
-        for &(handle, id) in created {
+        for &(handle, id_opt) in created {
+            if let Ok(mut libs) = dev.rt_pipeline_libraries.lock() {
+                libs.remove(&handle);
+            }
             if let Ok(mut rt_pipes) = dev.rt_pipelines.lock() {
                 rt_pipes.remove(&handle);
             }
             if let Ok(mut pipelines) = dev.pipelines.lock() {
                 pipelines.remove(handle);
             }
-            // SAFETY: `dev.instance` is null or borrows the live owning AtriumInstance.
-            if let Some(client_mu) = unsafe { dev.instance.as_ref() }.and_then(|i| i.client.as_ref()) {
-                if let Ok(mut client) = client_mu.lock() {
-                    let _ = client.destroy_pipeline(id);
+            if let Some(id) = id_opt {
+                // SAFETY: `dev.instance` is null or borrows the live owning AtriumInstance.
+                if let Some(client_mu) = unsafe { dev.instance.as_ref() }.and_then(|i| i.client.as_ref()) {
+                    if let Ok(mut client) = client_mu.lock() {
+                        let _ = client.destroy_pipeline(id);
+                    }
                 }
             }
         }
         // SAFETY: `p_pipelines` holds `create_info_count` writable u64 slots.
         unsafe { std::ptr::write_bytes(p_pipelines, 0, create_info_count as usize); }
     };
+
+    const VK_PIPELINE_CREATE_LIBRARY_BIT_KHR: u32 = 0x0000_0800;
+    const VK_PIPELINE_RT_SKIP_FLAGS_MASK: u32 = 0x0000_1000 | 0x0000_2000;
+    const VK_PIPELINE_RT_INHERIT_FLAGS_MASK: u32 = 0x0003_F000;
 
     let mut overall_result = VK_SUCCESS;
     for i in 0..create_info_count as usize {
@@ -18340,6 +18369,7 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
         let early_return = info
             .flags
             .contains(ash::vk::PipelineCreateFlags::EARLY_RETURN_ON_FAILURE);
+        let is_library = (info.flags.as_raw() & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) != 0;
         if info.stage_count > residency::MAX_RT_STAGES || info.group_count > residency::MAX_RT_GROUPS {
             rollback(dev, &created, p_pipelines, create_info_count);
             return VK_ERROR_INITIALIZATION_FAILED;
@@ -18363,30 +18393,27 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
         } else {
             &[]
         };
-        let mut group_bytes = Vec::with_capacity(groups_slice.len() * 20);
-        for g in groups_slice {
-            group_bytes.extend_from_slice(&(g.ty.as_raw() as u32).to_le_bytes());
-            group_bytes.extend_from_slice(&g.general_shader.to_le_bytes());
-            group_bytes.extend_from_slice(&g.closest_hit_shader.to_le_bytes());
-            group_bytes.extend_from_slice(&g.any_hit_shader.to_le_bytes());
-            group_bytes.extend_from_slice(&g.intersection_shader.to_le_bytes());
-        }
-        let mut key_stages: Vec<([u8; 32], u32, Vec<u8>, Vec<(u32, u32)>)> =
-            Vec::with_capacity(stages_slice.len());
+
+        let mut merged_stages: Vec<(
+            [u8; 32],
+            u32,
+            Option<aqueduct_gpu::ids::ResourceId>,
+            Vec<u8>,
+            Vec<(u32, u32)>,
+        )> = Vec::with_capacity(stages_slice.len());
         {
             let Ok(shaders_map) = dev.shaders.lock() else {
                 rollback(dev, &created, p_pipelines, create_info_count);
                 return VK_ERROR_INITIALIZATION_FAILED;
             };
             for s in stages_slice {
-                let sh_hash = shaders_map
-                    .get(&s.module.as_raw())
-                    .map(|m| m.bytecode_hash)
-                    .unwrap_or_else(|| {
-                        let mut h = [0u8; 32];
-                        h[..8].copy_from_slice(&s.module.as_raw().to_le_bytes());
-                        h
-                    });
+                let entry = shaders_map.get(&s.module.as_raw());
+                let sh_hash = entry.map(|m| m.bytecode_hash).unwrap_or_else(|| {
+                    let mut h = [0u8; 32];
+                    h[..8].copy_from_slice(&s.module.as_raw().to_le_bytes());
+                    h
+                });
+                let shader_id = entry.and_then(|m| m.shader_id);
                 let entry_bytes = if s.p_name.is_null() {
                     b"main".to_vec()
                 } else {
@@ -18402,20 +18429,146 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
                         return e;
                     }
                 };
-                key_stages.push((sh_hash, s.stage.as_raw(), entry_bytes, spec_overrides));
+                merged_stages.push((sh_hash, s.stage.as_raw(), shader_id, entry_bytes, spec_overrides));
             }
         }
-        let key_stage_refs: Vec<([u8; 32], u32, &[u8], &[(u32, u32)])> = key_stages
+
+        let mut merged_groups: Vec<aqueduct_gpu::payloads::RtShaderGroupDesc> = groups_slice
             .iter()
-            .map(|(h, f, e, so)| (*h, *f, e.as_slice(), so.as_slice()))
+            .map(|g| aqueduct_gpu::payloads::RtShaderGroupDesc {
+                group_type: g.ty.as_raw() as u32,
+                general_shader: g.general_shader,
+                closest_hit_shader: g.closest_hit_shader,
+                any_hit_shader: g.any_hit_shader,
+                intersection_shader: g.intersection_shader,
+            })
             .collect();
-        const VK_PIPELINE_RT_SKIP_FLAGS_MASK: u32 = 0x0000_1000 | 0x0000_2000;
+        let mut merged_flags = info.flags.as_raw() & !VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+        let mut merged_max_recursion = info.max_pipeline_ray_recursion_depth;
+
+        if !info.p_library_info.is_null() {
+            // SAFETY: caller provides a valid `VkPipelineLibraryCreateInfoKHR`.
+            let lib_info = unsafe { &*info.p_library_info };
+            if lib_info.library_count > residency::MAX_RT_STAGES
+                || (lib_info.library_count > 0 && lib_info.p_libraries.is_null())
+            {
+                rollback(dev, &created, p_pipelines, create_info_count);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            let libs_slice = if lib_info.library_count > 0 {
+                // SAFETY: `p_libraries` holds `library_count` valid `VkPipeline` handles.
+                unsafe { std::slice::from_raw_parts(lib_info.p_libraries, lib_info.library_count as usize) }
+            } else {
+                &[]
+            };
+            let referenced_libs: Vec<AtriumRtPipelineLibrary> = {
+                let Ok(lib_map) = dev.rt_pipeline_libraries.lock() else {
+                    rollback(dev, &created, p_pipelines, create_info_count);
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                };
+                let mut out = Vec::with_capacity(libs_slice.len());
+                for &lib_pipe in libs_slice {
+                    let Some(lib) = lib_map.get(&lib_pipe.as_raw()) else {
+                        drop(lib_map);
+                        rollback(dev, &created, p_pipelines, create_info_count);
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    };
+                    out.push(lib.clone());
+                }
+                out
+            };
+            for lib in referenced_libs {
+                if merged_stages.len().saturating_add(lib.stages.len()) > residency::MAX_RT_STAGES as usize
+                    || merged_groups.len().saturating_add(lib.groups.len()) > residency::MAX_RT_GROUPS as usize
+                {
+                    rollback(dev, &created, p_pipelines, create_info_count);
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                let stage_offset = merged_stages.len() as u32;
+                merged_stages.extend(lib.stages);
+                let remap = |idx: u32| -> Option<u32> {
+                    if idx == u32::MAX {
+                        Some(u32::MAX)
+                    } else {
+                        idx.checked_add(stage_offset)
+                    }
+                };
+                for g in lib.groups {
+                    let (Some(gs), Some(ch), Some(ah), Some(is)) = (
+                        remap(g.general_shader),
+                        remap(g.closest_hit_shader),
+                        remap(g.any_hit_shader),
+                        remap(g.intersection_shader),
+                    ) else {
+                        rollback(dev, &created, p_pipelines, create_info_count);
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    };
+                    merged_groups.push(aqueduct_gpu::payloads::RtShaderGroupDesc {
+                        group_type: g.group_type,
+                        general_shader: gs,
+                        closest_hit_shader: ch,
+                        any_hit_shader: ah,
+                        intersection_shader: is,
+                    });
+                }
+                merged_flags |= lib.flags & VK_PIPELINE_RT_INHERIT_FLAGS_MASK;
+                merged_max_recursion = merged_max_recursion.max(lib.max_ray_recursion_depth);
+            }
+        }
+
+        if is_library {
+            let lib_handle = dev
+                .next_pipeline_alias_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut lib_map) = dev.rt_pipeline_libraries.lock() {
+                lib_map.insert(
+                    lib_handle,
+                    AtriumRtPipelineLibrary {
+                        stages: merged_stages,
+                        groups: merged_groups,
+                        flags: merged_flags,
+                        max_ray_recursion_depth: merged_max_recursion,
+                    },
+                );
+            } else {
+                rollback(dev, &created, p_pipelines, create_info_count);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            created.push((lib_handle, None));
+            // SAFETY: `p_pipelines` has `create_info_count` writable u64 slots.
+            unsafe { *p_pipelines.add(i) = lib_handle; }
+            let ns = t0.elapsed().as_nanos() as u64;
+            // SAFETY: `info.p_next` is valid for this call.
+            unsafe {
+                write_pipeline_creation_feedback(
+                    info.p_next,
+                    info.stage_count as usize,
+                    false,
+                    ns,
+                );
+            }
+            continue;
+        }
+
+        let mut group_bytes = Vec::with_capacity(merged_groups.len() * 20);
+        for g in &merged_groups {
+            group_bytes.extend_from_slice(&g.group_type.to_le_bytes());
+            group_bytes.extend_from_slice(&g.general_shader.to_le_bytes());
+            group_bytes.extend_from_slice(&g.closest_hit_shader.to_le_bytes());
+            group_bytes.extend_from_slice(&g.any_hit_shader.to_le_bytes());
+            group_bytes.extend_from_slice(&g.intersection_shader.to_le_bytes());
+        }
+        let key_stage_refs: Vec<([u8; 32], u32, &[u8], &[(u32, u32)])> = merged_stages
+            .iter()
+            .map(|(h, f, _, e, so)| (*h, *f, e.as_slice(), so.as_slice()))
+            .collect();
         let rt_key_hash = residency::rt_pipeline_key_hash(
             &key_stage_refs,
             &group_bytes,
-            info.max_pipeline_ray_recursion_depth,
-            info.flags.as_raw() & VK_PIPELINE_RT_SKIP_FLAGS_MASK,
+            merged_max_recursion,
+            merged_flags & VK_PIPELINE_RT_SKIP_FLAGS_MASK,
         );
+        let merged_group_count = merged_groups.len() as u32;
 
         if let Ok(mut pipelines) = dev.pipelines.lock() {
             if let Some(existing_id) = pipelines.acquire_live(&rt_key_hash) {
@@ -18425,7 +18578,7 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
                 pipelines.insert_alias(alias_handle, existing_id, rt_key_hash);
                 drop(pipelines);
                 if let Ok(mut rt_pipes) = dev.rt_pipelines.lock() {
-                    rt_pipes.insert(alias_handle, info.group_count);
+                    rt_pipes.insert(alias_handle, merged_group_count);
                 }
                 if pipeline_cache != 0 {
                     if let Ok(mut caches) = dev.pipeline_caches.lock() {
@@ -18438,7 +18591,7 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
                         }
                     }
                 }
-                created.push((alias_handle, existing_id));
+                created.push((alias_handle, Some(existing_id)));
                 // SAFETY: `p_pipelines` has `create_info_count` writable u64 slots.
                 unsafe { *p_pipelines.add(i) = alias_handle; }
                 let ns = t0.elapsed().as_nanos() as u64;
@@ -18494,45 +18647,26 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
         // SAFETY: `dev.instance` is null or borrows the live owning AtriumInstance.
         let live_client = unsafe { dev.instance.as_ref() }.and_then(|inst| inst.client.as_ref());
         if let Some(client_mu) = live_client {
-            let mut stages = Vec::with_capacity(stages_slice.len());
-            let Ok(shaders_map) = dev.shaders.lock() else {
-                rollback(dev, &created, p_pipelines, create_info_count);
-                return VK_ERROR_INITIALIZATION_FAILED;
-            };
-            for (idx, s) in stages_slice.iter().enumerate() {
-                let Some(shader_id) = shaders_map.get(&s.module.as_raw()).and_then(|m| m.shader_id) else {
-                    drop(shaders_map);
+            let mut stages = Vec::with_capacity(merged_stages.len());
+            for (_, stage_bits, shader_id_opt, entry_bytes, spec_overrides) in &merged_stages {
+                let Some(shader_id) = *shader_id_opt else {
                     rollback(dev, &created, p_pipelines, create_info_count);
                     return VK_ERROR_INITIALIZATION_FAILED;
                 };
-                let entry_point = String::from_utf8_lossy(&key_stages[idx].2).into_owned();
-                let spec_overrides = key_stages[idx].3.clone();
                 stages.push(aqueduct_gpu::payloads::RtShaderStageDesc {
-                    stage: s.stage.as_raw(),
+                    stage: *stage_bits,
                     shader_id,
-                    entry_point,
-                    spec_overrides,
+                    entry_point: String::from_utf8_lossy(entry_bytes).into_owned(),
+                    spec_overrides: spec_overrides.clone(),
                 });
             }
-            drop(shaders_map);
-
-            let groups = groups_slice
-                .iter()
-                .map(|g| aqueduct_gpu::payloads::RtShaderGroupDesc {
-                    group_type: g.ty.as_raw() as u32,
-                    general_shader: g.general_shader,
-                    closest_hit_shader: g.closest_hit_shader,
-                    any_hit_shader: g.any_hit_shader,
-                    intersection_shader: g.intersection_shader,
-                })
-                .collect();
 
             let payload = aqueduct_gpu::payloads::RtPipelineCreatePayload {
                 pipeline_id: id,
-                flags: info.flags.as_raw(),
+                flags: merged_flags,
                 stages,
-                groups,
-                max_ray_recursion_depth: info.max_pipeline_ray_recursion_depth,
+                groups: merged_groups,
+                max_ray_recursion_depth: merged_max_recursion,
                 state_blob: Vec::new(),
             };
             let Ok(mut client) = client_mu.lock() else {
@@ -18554,7 +18688,7 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         if let Ok(mut rt_pipes) = dev.rt_pipelines.lock() {
-            rt_pipes.insert(handle, info.group_count);
+            rt_pipes.insert(handle, merged_group_count);
         } else {
             if let Ok(mut pipelines) = dev.pipelines.lock() {
                 pipelines.remove(handle);
@@ -18573,7 +18707,7 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
                 }
             }
         }
-        created.push((handle, id));
+        created.push((handle, Some(id)));
         // SAFETY: `p_pipelines` has `create_info_count` writable u64 slots.
         unsafe { *p_pipelines.add(i) = handle; }
         let ns = t0.elapsed().as_nanos() as u64;
@@ -18693,8 +18827,20 @@ pub unsafe extern "C" fn vkGetRayTracingShaderGroupStackSizeKHR(
     }
     // SAFETY: `device` is non-null and borrows a live AtriumDevice.
     let dev = unsafe { &*(device as *const AtriumDevice) };
-    let Ok(rt_pipes) = dev.rt_pipelines.lock() else { return 0; };
-    let Some(&group_count) = rt_pipes.get(&pipeline) else { return 0; };
+    let group_count = match dev.rt_pipelines.lock().ok().and_then(|m| m.get(&pipeline).copied()) {
+        Some(g) => g,
+        None => {
+            match dev
+                .rt_pipeline_libraries
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&pipeline).map(|l| l.groups.len() as u32))
+            {
+                Some(g) => g,
+                None => return 0,
+            }
+        }
+    };
     if group >= group_count || group_shader > 3 {
         return 0;
     }
@@ -34072,5 +34218,328 @@ devices: Vec::new(),
             for im in imgs { vkDestroyImage(dev, im, std::ptr::null()); }
             vkDestroyDevice(dev, std::ptr::null());
         }
+    }
+
+    #[test]
+    fn wave35_rt_pipeline_library_linking_and_nested_remap() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        use aqueduct::Connection;
+        use aqueduct_gpu::backends::{BackendId, GpuVendor};
+        use aqueduct_gpu::payloads::{ClientKind, HandshakeResponse, RtPipelineCreatePayload};
+        use aqueduct_gpu::ResourceId;
+        use aqueduct_gpu_client::GpuClient;
+        use aqueduct_gpu_host::{Backend, Session};
+        use ash::vk;
+        use vk::Handle;
+
+        #[derive(Default)]
+        struct RtLibOps {
+            rt_creates: Vec<RtPipelineCreatePayload>,
+        }
+
+        struct MockRtLibBackend {
+            ops: Arc<Mutex<RtLibOps>>,
+        }
+
+        impl Backend for MockRtLibBackend {
+            fn identity(&self) -> BackendId {
+                BackendId::new(GpuVendor::Amd, 0x4609)
+            }
+            fn caps(&self) -> u64 {
+                HandshakeResponse::CAPS_FULL_GRAPHICS
+                    | HandshakeResponse::CAPS_CHECKED_COMPUTE
+                    | HandshakeResponse::CAPS_RAY_TRACING_PIPELINE
+                    | HandshakeResponse::CAPS_RAY_QUERY
+            }
+            fn max_frame_bytes(&self) -> u32 {
+                4 * 1024 * 1024
+            }
+            fn max_fences_inflight(&self) -> u32 {
+                32
+            }
+            fn allocate_memory(&self, _size: u64, _usage: u8) -> [u8; 32] {
+                [0x5B; 32]
+            }
+            fn submit_frame(
+                &self,
+                _fence_id: ResourceId,
+                _timeline: u64,
+                _frame_buf: &[u8],
+            ) -> bool {
+                true
+            }
+            fn rt_pipeline_create(
+                &self,
+                req: &RtPipelineCreatePayload,
+                _stage_spirvs: &[Vec<u8>],
+            ) -> Result<(), String> {
+                self.ops.lock().unwrap().rt_creates.push(req.clone());
+                Ok(())
+            }
+            fn rt_shader_group_handles(
+                &self,
+                id: ResourceId,
+                first_group: u32,
+                group_count: u32,
+            ) -> Result<(Vec<u8>, u32), String> {
+                let mut out = vec![0u8; group_count as usize * 32];
+                for i in 0..group_count as usize {
+                    let g = first_group + i as u32;
+                    out[i * 32..i * 32 + 4].copy_from_slice(&g.to_le_bytes());
+                    out[i * 32 + 4..i * 32 + 8].copy_from_slice(&id.raw().to_le_bytes());
+                }
+                Ok((out, 32))
+            }
+        }
+
+        let ops = Arc::new(Mutex::new(RtLibOps::default()));
+        let (srv_sock, cli_sock) = UnixStream::pair().unwrap();
+        let backend = Arc::new(MockRtLibBackend { ops: Arc::clone(&ops) });
+        let server = thread::spawn(move || {
+            let conn = Connection::wrap(srv_sock).unwrap();
+            Session::new(conn, backend).run()
+        });
+
+        let mut client = GpuClient::new(Connection::wrap(cli_sock).unwrap());
+        let caps = client.handshake(ClientKind::VulkanIcd).unwrap().caps;
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: Some(std::sync::Mutex::new(client)),
+            checked_compute: (caps & HandshakeResponse::CAPS_CHECKED_COMPUTE) != 0,
+            checked_graphics: (caps & HandshakeResponse::CAPS_CHECKED_GRAPHICS) != 0,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: (caps & HandshakeResponse::CAPS_FULL_GRAPHICS) != 0,
+            buffer_device_address: (caps & HandshakeResponse::CAPS_BUFFER_DEVICE_ADDRESS) != 0,
+            ray_query: (caps & HandshakeResponse::CAPS_RAY_QUERY) != 0,
+            ray_tracing_pipeline: (caps & HandshakeResponse::CAPS_RAY_TRACING_PIPELINE) != 0,
+            descriptor_indexing: (caps & HandshakeResponse::CAPS_DESCRIPTOR_INDEXING) != 0,
+            gpu_queries: (caps & HandshakeResponse::CAPS_GPU_QUERIES) != 0,
+            draw_indirect_count: (caps & HandshakeResponse::CAPS_DRAW_INDIRECT_COUNT) != 0,
+            msaa_4x: (caps & HandshakeResponse::CAPS_MSAA_4X) != 0,
+            timeline_semaphore: (caps & HandshakeResponse::CAPS_TIMELINE_SEMAPHORE) != 0,
+            shader_i64_f16: (caps & HandshakeResponse::CAPS_SHADER_I64_F16) != 0,
+            shader_i8_i16_dot: (caps & HandshakeResponse::CAPS_SHADER_I8_I16_DOT) != 0,
+            extended_cmds: (caps & HandshakeResponse::CAPS_EXTENDED_CMDS) != 0,
+            bc_formats: (caps & HandshakeResponse::CAPS_BC_FORMATS) != 0,
+            multiview_subpass: (caps & HandshakeResponse::CAPS_MULTIVIEW_SUBPASS) != 0,
+            timeline: std::sync::atomic::AtomicU64::new(0),
+            devices: Vec::new(),
+        };
+        let pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let phys: VkPhysicalDevice = (&pd as *const AtriumPhysicalDevice).cast_mut().cast();
+        let mut dev: VkDevice = std::ptr::null_mut();
+        let prio = [1.0f32];
+        let qci = vk::DeviceQueueCreateInfo::default().queue_priorities(&prio);
+        let mut rtf = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default()
+            .ray_tracing_pipeline(true);
+        let exts = [
+            c"VK_KHR_pipeline_library".as_ptr(),
+            c"VK_KHR_deferred_host_operations".as_ptr(),
+            c"VK_KHR_acceleration_structure".as_ptr(),
+            c"VK_KHR_ray_tracing_pipeline".as_ptr(),
+        ];
+        let mut dci = vk::DeviceCreateInfo::default()
+            .queue_create_infos(std::slice::from_ref(&qci))
+            .enabled_extension_names(&exts);
+        dci.p_next = (&mut rtf as *mut vk::PhysicalDeviceRayTracingPipelineFeaturesKHR).cast();
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, (&dci as *const vk::DeviceCreateInfo).cast(), std::ptr::null(), &mut dev) },
+            VK_SUCCESS
+        );
+
+        let make_shader = |tag: u32| -> u64 {
+            let words = [0x0723_0203u32, 0x0001_0300, 0, 1, tag];
+            let sm_ci = vk::ShaderModuleCreateInfo::default().code(&words);
+            let mut sm = 0u64;
+            assert_eq!(
+                unsafe { vkCreateShaderModule(dev, (&sm_ci as *const vk::ShaderModuleCreateInfo).cast(), std::ptr::null(), &mut sm) },
+                VK_SUCCESS
+            );
+            sm
+        };
+        let sm_rg = make_shader(1);
+        let sm_ms = make_shader(2);
+        let sm_ch = make_shader(3);
+        let sm_ah = make_shader(4);
+
+        let st1 = [vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::RAYGEN_KHR)
+            .module(vk::ShaderModule::from_raw(sm_rg))
+            .name(c"main")];
+        let gp1 = [vk::RayTracingShaderGroupCreateInfoKHR::default()
+            .ty(vk::RayTracingShaderGroupTypeKHR::GENERAL)
+            .general_shader(0)
+            .closest_hit_shader(u32::MAX)
+            .any_hit_shader(u32::MAX)
+            .intersection_shader(u32::MAX)];
+        let ci_lib1 = vk::RayTracingPipelineCreateInfoKHR::default()
+            .flags(
+                vk::PipelineCreateFlags::LIBRARY_KHR
+                    | vk::PipelineCreateFlags::RAY_TRACING_SKIP_TRIANGLES_KHR,
+            )
+            .stages(&st1)
+            .groups(&gp1)
+            .max_pipeline_ray_recursion_depth(1);
+
+        let st2 = [vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::MISS_KHR)
+            .module(vk::ShaderModule::from_raw(sm_ms))
+            .name(c"miss_main")];
+        let gp2 = [vk::RayTracingShaderGroupCreateInfoKHR::default()
+            .ty(vk::RayTracingShaderGroupTypeKHR::GENERAL)
+            .general_shader(0)
+            .closest_hit_shader(u32::MAX)
+            .any_hit_shader(u32::MAX)
+            .intersection_shader(u32::MAX)];
+        let ci_lib2 = vk::RayTracingPipelineCreateInfoKHR::default()
+            .flags(
+                vk::PipelineCreateFlags::LIBRARY_KHR
+                    | vk::PipelineCreateFlags::RAY_TRACING_NO_NULL_MISS_SHADERS_KHR,
+            )
+            .stages(&st2)
+            .groups(&gp2)
+            .max_pipeline_ray_recursion_depth(2);
+
+        let mut libs_12 = [0u64; 2];
+        let cis_12 = [ci_lib1, ci_lib2];
+        assert_eq!(
+            unsafe { vkCreateRayTracingPipelinesKHR(dev, 0, 0, 2, cis_12.as_ptr().cast(), std::ptr::null(), libs_12.as_mut_ptr()) },
+            VK_SUCCESS
+        );
+        assert!(ops.lock().unwrap().rt_creates.is_empty());
+
+        // Destroy original shader modules before linking to prove libraries retained daemon shader IDs.
+        unsafe {
+            vkDestroyShaderModule(dev, sm_rg, std::ptr::null());
+            vkDestroyShaderModule(dev, sm_ms, std::ptr::null());
+        }
+
+        // Case A (`s0_l2_l3`): link lib1 + lib2 with 0 own stages and 0 own groups.
+        let lib_handles_12 = [vk::Pipeline::from_raw(libs_12[0]), vk::Pipeline::from_raw(libs_12[1])];
+        let lib_info_s0 = vk::PipelineLibraryCreateInfoKHR::default().libraries(&lib_handles_12);
+        let ci_s0 = vk::RayTracingPipelineCreateInfoKHR::default()
+            .library_info(&lib_info_s0)
+            .max_pipeline_ray_recursion_depth(1);
+        let mut pipe_s0 = 0u64;
+        assert_eq!(
+            unsafe { vkCreateRayTracingPipelinesKHR(dev, 0, 0, 1, (&ci_s0 as *const vk::RayTracingPipelineCreateInfoKHR).cast(), std::ptr::null(), &mut pipe_s0) },
+            VK_SUCCESS
+        );
+        let mut all_handles = [0u8; 64];
+        assert_eq!(
+            unsafe { vkGetRayTracingShaderGroupHandlesKHR(dev, pipe_s0, 0, 2, 64, all_handles.as_mut_ptr().cast()) },
+            VK_SUCCESS
+        );
+        assert_eq!(u32::from_le_bytes(all_handles[0..4].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(all_handles[32..36].try_into().unwrap()), 1);
+
+        // Case B (`s2_l23` nested libraries): l3 (ch+ah) -> lib_nested ([lib2, l3]) -> final ([lib_nested]) + own rg
+        let st3 = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::CLOSEST_HIT_KHR)
+                .module(vk::ShaderModule::from_raw(sm_ch))
+                .name(c"chit"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::ANY_HIT_KHR)
+                .module(vk::ShaderModule::from_raw(sm_ah))
+                .name(c"ahit"),
+        ];
+        let gp3 = [vk::RayTracingShaderGroupCreateInfoKHR::default()
+            .ty(vk::RayTracingShaderGroupTypeKHR::TRIANGLES_HIT_GROUP)
+            .general_shader(u32::MAX)
+            .closest_hit_shader(0)
+            .any_hit_shader(1)
+            .intersection_shader(u32::MAX)];
+        let ci_lib3 = vk::RayTracingPipelineCreateInfoKHR::default()
+            .flags(vk::PipelineCreateFlags::LIBRARY_KHR)
+            .stages(&st3)
+            .groups(&gp3)
+            .max_pipeline_ray_recursion_depth(3);
+        let mut lib3 = 0u64;
+        assert_eq!(
+            unsafe { vkCreateRayTracingPipelinesKHR(dev, 0, 0, 1, (&ci_lib3 as *const vk::RayTracingPipelineCreateInfoKHR).cast(), std::ptr::null(), &mut lib3) },
+            VK_SUCCESS
+        );
+        let lib23_handles = [vk::Pipeline::from_raw(libs_12[1]), vk::Pipeline::from_raw(lib3)];
+        let lib23_info = vk::PipelineLibraryCreateInfoKHR::default().libraries(&lib23_handles);
+        let ci_lib23 = vk::RayTracingPipelineCreateInfoKHR::default()
+            .flags(vk::PipelineCreateFlags::LIBRARY_KHR)
+            .library_info(&lib23_info)
+            .max_pipeline_ray_recursion_depth(1);
+        let mut lib23 = 0u64;
+        assert_eq!(
+            unsafe { vkCreateRayTracingPipelinesKHR(dev, 0, 0, 1, (&ci_lib23 as *const vk::RayTracingPipelineCreateInfoKHR).cast(), std::ptr::null(), &mut lib23) },
+            VK_SUCCESS
+        );
+        let sm_rg2 = make_shader(5);
+        let st_rg2 = [vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::RAYGEN_KHR)
+            .module(vk::ShaderModule::from_raw(sm_rg2))
+            .name(c"rg2")];
+        let gp_rg2 = [vk::RayTracingShaderGroupCreateInfoKHR::default()
+            .ty(vk::RayTracingShaderGroupTypeKHR::GENERAL)
+            .general_shader(0)
+            .closest_hit_shader(u32::MAX)
+            .any_hit_shader(u32::MAX)
+            .intersection_shader(u32::MAX)];
+        let nested_ref = [vk::Pipeline::from_raw(lib23)];
+        let nested_info = vk::PipelineLibraryCreateInfoKHR::default().libraries(&nested_ref);
+        let ci_s2_l23 = vk::RayTracingPipelineCreateInfoKHR::default()
+            .stages(&st_rg2)
+            .groups(&gp_rg2)
+            .library_info(&nested_info)
+            .max_pipeline_ray_recursion_depth(1);
+        let mut pipe_nested = 0u64;
+        assert_eq!(
+            unsafe { vkCreateRayTracingPipelinesKHR(dev, 0, 0, 1, (&ci_s2_l23 as *const vk::RayTracingPipelineCreateInfoKHR).cast(), std::ptr::null(), &mut pipe_nested) },
+            VK_SUCCESS
+        );
+
+        {
+            let guard = ops.lock().unwrap();
+            assert_eq!(guard.rt_creates.len(), 2);
+            let p0 = &guard.rt_creates[0];
+            assert_eq!(p0.stages.len(), 2);
+            assert_eq!(p0.groups.len(), 2);
+            assert_eq!(p0.groups[0].general_shader, 0);
+            assert_eq!(p0.groups[1].general_shader, 1);
+            assert_eq!(p0.max_ray_recursion_depth, 2);
+            assert_ne!(p0.flags & vk::PipelineCreateFlags::RAY_TRACING_SKIP_TRIANGLES_KHR.as_raw(), 0);
+            assert_ne!(p0.flags & vk::PipelineCreateFlags::RAY_TRACING_NO_NULL_MISS_SHADERS_KHR.as_raw(), 0);
+
+            let p1 = &guard.rt_creates[1];
+            assert_eq!(p1.stages.len(), 4);
+            assert_eq!(p1.groups.len(), 3);
+            assert_eq!(p1.groups[0].general_shader, 0);
+            assert_eq!(p1.groups[1].general_shader, 1);
+            assert_eq!(p1.groups[2].closest_hit_shader, 2);
+            assert_eq!(p1.groups[2].any_hit_shader, 3);
+            assert_eq!(p1.groups[2].intersection_shader, u32::MAX);
+            assert_eq!(p1.max_ray_recursion_depth, 3);
+        }
+
+        unsafe {
+            vkDestroyShaderModule(dev, sm_ch, std::ptr::null());
+            vkDestroyShaderModule(dev, sm_ah, std::ptr::null());
+            vkDestroyShaderModule(dev, sm_rg2, std::ptr::null());
+            vkDestroyPipeline(dev, pipe_s0, std::ptr::null());
+            vkDestroyPipeline(dev, pipe_nested, std::ptr::null());
+            vkDestroyPipeline(dev, libs_12[0], std::ptr::null());
+            vkDestroyPipeline(dev, libs_12[1], std::ptr::null());
+            vkDestroyPipeline(dev, lib3, std::ptr::null());
+            vkDestroyPipeline(dev, lib23, std::ptr::null());
+            vkDestroyDevice(dev, std::ptr::null());
+        }
+        drop(inst);
+        server.join().unwrap().unwrap();
     }
 }

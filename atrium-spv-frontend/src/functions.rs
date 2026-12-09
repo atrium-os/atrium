@@ -156,6 +156,9 @@ fn translate_one(
     // `instances[slot].member`) recover where its base points
     // so it can keep walking struct members.
     let mut ptr_pointee: HashMap<Word, Word> = HashMap::new();
+    // SPIR-V id → active `(matrix_stride, row_major)` inherited across
+    // `OpAccessChain` from an `OpTypeStruct` member onto matrix/column pointers.
+    let mut ptr_matrix_layout: HashMap<Word, (Option<u32>, bool)> = HashMap::new();
     // Function-local scratch cursor (LocalAlloc offsets) — see
     // the SpvOp::Variable arm. Capped at 4 KiB (sandbox).
     let mut scratch_bytes: u32 = 0;
@@ -323,6 +326,7 @@ fn translate_one(
                 &mut next_value_id,
                 &mut insts,
                 &mut ptr_pointee,
+                &mut ptr_matrix_layout,
                 &mut scratch_bytes,
                 &mut idx_state,
                 &mut struct_ssa,
@@ -475,6 +479,7 @@ fn translate_inst_with_cfg(
     next_value_id: &mut u32,
     insts: &mut Vec<Inst>,
     ptr_pointee: &mut HashMap<Word, Word>,
+    ptr_matrix_layout: &mut HashMap<Word, (Option<u32>, bool)>,
     scratch_bytes: &mut u32,
     idx_state: &mut IndexedState,
     struct_ssa: &mut HashMap<Word, Vec<Value>>,
@@ -569,7 +574,7 @@ fn translate_inst_with_cfg(
         }
         _ => translate_inst(
             spv_inst, types, constants, iface, label_to_block_id,
-            id_map, next_value_id, insts, ptr_pointee, scratch_bytes,
+            id_map, next_value_id, insts, ptr_pointee, ptr_matrix_layout, scratch_bytes,
             idx_state, struct_ssa, source_spirv_offset,
         ),
     }
@@ -593,6 +598,7 @@ fn translate_inst(
     next_value_id: &mut u32,
     insts: &mut Vec<Inst>,
     ptr_pointee: &mut HashMap<Word, Word>,
+    ptr_matrix_layout: &mut HashMap<Word, (Option<u32>, bool)>,
     scratch_bytes: &mut u32,
     idx_state: &mut IndexedState,
     struct_ssa: &mut HashMap<Word, Vec<Value>>,
@@ -695,29 +701,17 @@ fn translate_inst(
                     )));
                 }
                 if let Some(buf) = idx_state.indexed_buf_ptrs.get(&ptr_id).cloned() {
-                    for (field_val, (_, member_off)) in fields.into_iter().zip(member_offs) {
-                        let base_off = buf.const_offset.checked_add(member_off).ok_or_else(|| {
-                            FrontendError::Malformed("indexed struct Store offset overflow".into())
-                        })?;
-                        let offset = materialize_indexed_offset(
-                            base_off,
-                            buf.dyn_byte_offset.as_ref(),
-                            source_spirv_offset,
+                    let field_target = PointerTarget::Indexed(&buf);
+                    for (field_val, (_, member_off, mat_stride, row_major)) in fields.into_iter().zip(member_offs) {
+                        emit_layout_store(
+                            &field_target,
+                            member_off,
+                            field_val,
+                            (mat_stride, row_major),
                             insts,
                             next_value_id,
-                        );
-                        insts.push(Inst {
-                            op: Op::StoreIndexed {
-                                set: buf.set,
-                                binding: buf.binding,
-                                array_index: buf.array_index.clone(),
-                                non_uniform: buf.non_uniform,
-                                offset,
-                                value: field_val,
-                            },
-                            result: None,
                             source_spirv_offset,
-                        });
+                        )?;
                     }
                     return Ok(());
                 }
@@ -736,58 +730,36 @@ fn translate_inst(
                         "struct Store target is not a pointer: {other:?}"
                     ))),
                 };
-                for (field_val, (_, member_off)) in fields.into_iter().zip(member_offs) {
-                    let field_ptr = if member_off == 0 {
-                        ptr_value.clone()
-                    } else {
-                        let pid = ValueId(*next_value_id);
-                        *next_value_id += 1;
-                        let pv = Value {
-                            id: pid,
-                            ty: Type::Pointer(ptr_sc, Box::new(field_val.ty.clone())),
-                        };
-                        insts.push(Inst {
-                            op: Op::AccessChain {
-                                base: ptr_value.clone(),
-                                byte_offset: member_off,
-                            },
-                            result: Some(pv.clone()),
-                            source_spirv_offset,
-                        });
-                        pv
-                    };
-                    insts.push(Inst {
-                        op: Op::Store { ptr: field_ptr, value: field_val },
-                        result: None,
+                for (field_val, (_, member_off, mat_stride, row_major)) in fields.into_iter().zip(member_offs) {
+                    let field_target = PointerTarget::Direct(&ptr_value, ptr_sc);
+                    emit_layout_store(
+                        &field_target,
+                        member_off,
+                        field_val,
+                        (mat_stride, row_major),
+                        insts,
+                        next_value_id,
                         source_spirv_offset,
-                    });
+                    )?;
                 }
                 return Ok(());
             }
+            let mat_layout = ptr_matrix_layout.get(&ptr_id).copied().unwrap_or((None, false));
             if let Some(buf) = idx_state.indexed_buf_ptrs.get(&ptr_id).cloned() {
-                let offset = materialize_indexed_offset(
-                    buf.const_offset,
-                    buf.dyn_byte_offset.as_ref(),
-                    source_spirv_offset,
-                    insts,
-                    next_value_id,
-                );
                 let value = resolve_value(
                     value_id, types, constants, id_map, next_value_id, insts,
                     source_spirv_offset,
                 )?;
-                insts.push(Inst {
-                    op: Op::StoreIndexed {
-                        set: buf.set,
-                        binding: buf.binding,
-                        array_index: buf.array_index,
-                        non_uniform: buf.non_uniform,
-                        offset,
-                        value,
-                    },
-                    result: None,
+                let target = PointerTarget::Indexed(&buf);
+                emit_layout_store(
+                    &target,
+                    0,
+                    value,
+                    mat_layout,
+                    insts,
+                    next_value_id,
                     source_spirv_offset,
-                });
+                )?;
                 return Ok(());
             }
             // The pointer operand is usually a variable;
@@ -833,11 +805,24 @@ fn translate_inst(
                 value_id, types, constants, id_map, next_value_id, insts,
                 source_spirv_offset,
             )?;
-            insts.push(Inst {
-                op: Op::Store { ptr: ptr_value, value: value_value },
-                result: None,
+            let ptr_sc = match &ptr_value.ty {
+                Type::Pointer(sc, _) => *sc,
+                other => {
+                    return Err(FrontendError::Malformed(format!(
+                        "Store target is not a pointer: {other:?}"
+                    )))
+                }
+            };
+            let target = PointerTarget::Direct(&ptr_value, ptr_sc);
+            emit_layout_store(
+                &target,
+                0,
+                value_value,
+                mat_layout,
+                insts,
+                next_value_id,
                 source_spirv_offset,
-            });
+            )?;
             Ok(())
             })()?;
             if need_release_fence {
@@ -1709,6 +1694,53 @@ fn translate_inst(
             spv_inst, types, constants, iface,
             id_map, next_value_id, insts, source_spirv_offset,
             Op::ConvertFToU),
+        SpvOp::ConvertUToAccelerationStructureKHR => {
+            let result_id = spv_inst.result_id.ok_or_else(|| {
+                FrontendError::Malformed(
+                    "ConvertUToAccelerationStructureKHR without result id".to_string(),
+                )
+            })?;
+            let result_type_id = spv_inst.result_type.ok_or_else(|| {
+                FrontendError::Malformed(
+                    "ConvertUToAccelerationStructureKHR without result type".to_string(),
+                )
+            })?;
+            let result_ty = types.get(result_type_id)?.clone();
+            if !matches!(result_ty, Type::AccelerationStructure) {
+                return Err(FrontendError::Malformed(format!(
+                    "ConvertUToAccelerationStructureKHR result must be AccelerationStructure, got {result_ty:?}"
+                )));
+            }
+            let addr_id = expect_id(&spv_inst.operands, 0)?;
+            let addr = resolve_value(
+                addr_id,
+                types,
+                constants,
+                id_map,
+                next_value_id,
+                insts,
+                source_spirv_offset,
+            )?;
+            let addr_ok = matches!(
+                addr.ty,
+                Type::U64
+                    | Type::I64
+                    | Type::Vec2(atrium_spv_ir::VecElement::U32 | atrium_spv_ir::VecElement::I32)
+            );
+            if !addr_ok {
+                return Err(FrontendError::Malformed(format!(
+                    "ConvertUToAccelerationStructureKHR expects u64/i64 or uvec2/ivec2, got {:?}",
+                    addr.ty
+                )));
+            }
+            let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+            insts.push(Inst {
+                op: Op::ConvertUToAccelStruct(addr),
+                result: Some(result),
+                source_spirv_offset,
+            });
+            Ok(())
+        }
         SpvOp::FAdd => emit_binop_float(
             spv_inst, types, constants, iface,
             id_map, next_value_id, insts, source_spirv_offset,
@@ -1888,10 +1920,8 @@ fn translate_inst(
                 insts, source_spirv_offset,
             )?;
             let valid_shape = matches!(
-                (&mat.ty, &result_ty),
-                (Type::Mat4(_), Type::Mat4(_))
-                    | (Type::Mat4x3(_), Type::Mat3x4(_))
-                    | (Type::Mat3x4(_), Type::Mat4x3(_))
+                (mat.ty.matrix_shape(), result_ty.matrix_shape()),
+                (Some((c, r, e1)), Some((r2, c2, e2))) if c == c2 && r == r2 && e1 == e2
             );
             if !valid_shape {
                 return Err(FrontendError::Unsupported(format!(
@@ -2388,6 +2418,9 @@ fn translate_inst(
             if let Some(&pt) = ptr_pointee.get(&src_id) {
                 ptr_pointee.insert(result_id, pt);
             }
+            if let Some(&ml) = ptr_matrix_layout.get(&src_id) {
+                ptr_matrix_layout.insert(result_id, ml);
+            }
             if let Some(fields) = struct_ssa.get(&src_id).cloned() {
                 struct_ssa.insert(result_id, fields);
                 return Ok(());
@@ -2525,16 +2558,12 @@ fn translate_inst(
                 insts, source_spirv_offset,
             )?;
             if indices.len() == 2 {
-                let col_ty = match vector.ty {
-                    Type::Mat4(e) | Type::Mat3x4(e) => Type::Vec4(e),
-                    Type::Mat4x3(e) => Type::Vec3(e),
-                    _ => {
-                        return Err(FrontendError::Unsupported(format!(
-                            "CompositeExtract with {} indices on {:?}; only single-level vector or 2-level matrix extract supported",
-                            indices.len(),
-                            vector.ty
-                        )))
-                    }
+                let Some(col_ty) = vector.ty.matrix_col_type() else {
+                    return Err(FrontendError::Unsupported(format!(
+                        "CompositeExtract with {} indices on {:?}; only single-level vector or 2-level matrix extract supported",
+                        indices.len(),
+                        vector.ty
+                    )));
                 };
                 let col = fresh_value(col_ty, next_value_id);
                 insts.push(Inst {
@@ -2694,10 +2723,11 @@ fn translate_inst(
                     DescriptorArrayKind::StorageImage
                     | DescriptorArrayKind::SampledImage
                     | DescriptorArrayKind::CombinedImageSampler
-                    | DescriptorArrayKind::Sampler => {
+                    | DescriptorArrayKind::Sampler
+                    | DescriptorArrayKind::AccelerationStructure => {
                         if spv_inst.operands.len() != 2 {
                             return Err(FrontendError::Unsupported(
-                                "multi-index AccessChain on image/sampler descriptor array".to_string(),
+                                "multi-index AccessChain on descriptor array".to_string(),
                             ));
                         }
                         idx_state.indexed_desc_ptrs.insert(
@@ -2713,6 +2743,8 @@ fn translate_inst(
                     }
                     DescriptorArrayKind::Buffer => {
                         let tail_ops: Vec<&Operand> = spv_inst.operands.iter().skip(2).collect();
+                        let (mut active_mat_stride, mut active_row_major) =
+                            ptr_matrix_layout.get(&base_id).copied().unwrap_or((None, false));
                         let (const_offset, dyn_byte_offset, current_pointee_id) =
                             walk_access_chain_steps(
                                 &tail_ops,
@@ -2726,6 +2758,8 @@ fn translate_inst(
                                 source_spirv_offset,
                                 &mut non_uniform,
                                 &idx_state.non_uniform_vals,
+                                &mut active_mat_stride,
+                                &mut active_row_major,
                             )?;
                         idx_state.indexed_buf_ptrs.insert(
                             result_id,
@@ -2739,6 +2773,11 @@ fn translate_inst(
                             },
                         );
                         ptr_pointee.insert(result_id, current_pointee_id);
+                        if active_mat_stride.is_some() || active_row_major {
+                            ptr_matrix_layout.insert(result_id, (active_mat_stride, active_row_major));
+                        } else {
+                            ptr_matrix_layout.remove(&result_id);
+                        }
                         return Ok(());
                     }
                 }
@@ -2751,6 +2790,8 @@ fn translate_inst(
                 })?;
                 let mut non_uniform = prev.non_uniform || iface.non_uniform_ids.contains(&result_id);
                 let tail_ops: Vec<&Operand> = spv_inst.operands.iter().skip(1).collect();
+                let (mut active_mat_stride, mut active_row_major) =
+                    ptr_matrix_layout.get(&base_id).copied().unwrap_or((None, false));
                 let (step_off, step_dyn, current_pointee_id) = walk_access_chain_steps(
                     &tail_ops,
                     start_pointee,
@@ -2763,6 +2804,8 @@ fn translate_inst(
                     source_spirv_offset,
                     &mut non_uniform,
                     &idx_state.non_uniform_vals,
+                    &mut active_mat_stride,
+                    &mut active_row_major,
                 )?;
                 let const_offset = prev.const_offset.checked_add(step_off).ok_or_else(|| {
                     FrontendError::Malformed("indexed AccessChain byte offset overflow".into())
@@ -2789,6 +2832,11 @@ fn translate_inst(
                     },
                 );
                 ptr_pointee.insert(result_id, current_pointee_id);
+                if active_mat_stride.is_some() || active_row_major {
+                    ptr_matrix_layout.insert(result_id, (active_mat_stride, active_row_major));
+                } else {
+                    ptr_matrix_layout.remove(&result_id);
+                }
                 return Ok(());
             }
             // Indexing into a composite builtin (`gl_WorkGroupID.x` or
@@ -2897,6 +2945,8 @@ fn translate_inst(
             // and applying each `PtrOffsetDynamic` step on top.
             let mut byte_offset: u32 = 0;
             let mut dynamic_steps: Vec<(Word, u32, Option<u32>)> = Vec::new();
+            let (mut active_mat_stride, mut active_row_major) =
+                ptr_matrix_layout.get(&base_id).copied().unwrap_or((None, false));
             let operands: Vec<&Operand> = spv_inst.operands.iter().skip(1).collect();
             for op in &operands {
                 let idx_id = match op {
@@ -2961,13 +3011,22 @@ fn translate_inst(
                                     "Vector type missing component id: {other:?}",
                                 ))),
                             };
-                            let stride = crate::interface::ir_type_size_bytes_for(
-                                &types.types, elem_type_id);
+                            let stride = if active_row_major {
+                                active_mat_stride.ok_or_else(|| {
+                                    FrontendError::Unsupported(
+                                        "RowMajor matrix AccessChain missing MatrixStride".into(),
+                                    )
+                                })?
+                            } else {
+                                crate::interface::ir_type_size_bytes_for(&types.types, elem_type_id)
+                            };
                             if stride == 0 {
                                 return Err(FrontendError::Unsupported(format!(
                                     "dynamic AccessChain into vector of unsized component {elem_type_id}",
                                 )));
                             }
+                            active_mat_stride = None;
+                            active_row_major = false;
                             let arr_len = raw.operands.get(1).and_then(|op| match op {
                                 Operand::LiteralBit32(n) => Some(*n),
                                 _ => None,
@@ -2981,12 +3040,27 @@ fn translate_inst(
                                     "Matrix type missing column id: {other:?}",
                                 ))),
                             };
-                            let stride = crate::interface::ir_type_size_bytes_for(
-                                &types.types, elem_type_id);
+                            let elem_size = match types.get(elem_type_id) {
+                                Ok(Type::Vec2(e) | Type::Vec3(e) | Type::Vec4(e)) => {
+                                    crate::interface::elem_byte_size(*e)
+                                }
+                                _ => 4,
+                            };
+                            let stride = if active_row_major {
+                                elem_size
+                            } else {
+                                active_mat_stride.unwrap_or_else(|| {
+                                    crate::interface::ir_type_size_bytes_for(
+                                        &types.types, elem_type_id)
+                                })
+                            };
                             if stride == 0 {
                                 return Err(FrontendError::Unsupported(format!(
                                     "dynamic AccessChain into matrix of unsized column {elem_type_id}",
                                 )));
+                            }
+                            if !active_row_major {
+                                active_mat_stride = None;
                             }
                             let arr_len = raw.operands.get(1).and_then(|op| match op {
                                 Operand::LiteralBit32(n) => Some(*n),
@@ -3031,6 +3105,8 @@ fn translate_inst(
                         )))?;
                     byte_offset = byte_offset.saturating_add(member.byte_offset);
                     current_pointee_id = member.type_id;
+                    active_mat_stride = member.matrix_stride;
+                    active_row_major = member.row_major;
                 } else if let Ok(raw) = types.get_raw(current_pointee_id) {
                     match raw.class.opcode {
                         rspirv::spirv::Op::TypeRuntimeArray
@@ -3087,8 +3163,15 @@ fn translate_inst(
                                     "Vector type missing component id: {other:?}",
                                 ))),
                             };
-                            let size = crate::interface::ir_type_size_bytes_for(
-                                &types.types, elem_type_id);
+                            let size = if active_row_major {
+                                active_mat_stride.ok_or_else(|| {
+                                    FrontendError::Unsupported(
+                                        "RowMajor matrix AccessChain missing MatrixStride".into(),
+                                    )
+                                })?
+                            } else {
+                                crate::interface::ir_type_size_bytes_for(&types.types, elem_type_id)
+                            };
                             if size == 0 {
                                 return Err(FrontendError::Unsupported(format!(
                                     "AccessChain into vector of unsized component {elem_type_id}",
@@ -3096,6 +3179,8 @@ fn translate_inst(
                             }
                             byte_offset = byte_offset.saturating_add(idx_val.saturating_mul(size));
                             current_pointee_id = elem_type_id;
+                            active_mat_stride = None;
+                            active_row_major = false;
                         }
                         rspirv::spirv::Op::TypeMatrix => {
                             let elem_type_id = match raw.operands.first() {
@@ -3104,8 +3189,20 @@ fn translate_inst(
                                     "Matrix type missing column id: {other:?}",
                                 ))),
                             };
-                            let size = crate::interface::ir_type_size_bytes_for(
-                                &types.types, elem_type_id);
+                            let elem_size = match types.get(elem_type_id) {
+                                Ok(Type::Vec2(e) | Type::Vec3(e) | Type::Vec4(e)) => {
+                                    crate::interface::elem_byte_size(*e)
+                                }
+                                _ => 4,
+                            };
+                            let size = if active_row_major {
+                                elem_size
+                            } else {
+                                active_mat_stride.unwrap_or_else(|| {
+                                    crate::interface::ir_type_size_bytes_for(
+                                        &types.types, elem_type_id)
+                                })
+                            };
                             if size == 0 {
                                 return Err(FrontendError::Unsupported(format!(
                                     "AccessChain into matrix of unsized column {elem_type_id}",
@@ -3113,6 +3210,9 @@ fn translate_inst(
                             }
                             byte_offset = byte_offset.saturating_add(idx_val.saturating_mul(size));
                             current_pointee_id = elem_type_id;
+                            if !active_row_major {
+                                active_mat_stride = None;
+                            }
                         }
                         rspirv::spirv::Op::TypeStruct => {
                             let mut off = 0u32;
@@ -3140,6 +3240,8 @@ fn translate_inst(
                                 FrontendError::Malformed("AccessChain byte offset overflow".into())
                             })?;
                             current_pointee_id = elem_type_id;
+                            active_mat_stride = None;
+                            active_row_major = false;
                         }
                         other => return Err(FrontendError::Unsupported(format!(
                             "AccessChain constant step through non-struct \
@@ -3250,6 +3352,11 @@ fn translate_inst(
             // Record where this pointer lands so a chained
             // AccessChain (`base = result_id`) can keep walking.
             ptr_pointee.insert(result_id, current_pointee_id);
+            if active_mat_stride.is_some() || active_row_major {
+                ptr_matrix_layout.insert(result_id, (active_mat_stride, active_row_major));
+            } else {
+                ptr_matrix_layout.remove(&result_id);
+            }
             Ok(())
         }
 
@@ -3446,17 +3553,26 @@ fn translate_inst(
                 | atrium_spv_ir::Type::AccelerationStructure)
             {
                 if let Some(desc_ptr) = idx_state.indexed_desc_ptrs.get(&ptr_id).cloned() {
-                    if matches!(&result_ty, atrium_spv_ir::Type::AccelerationStructure) {
-                        return Err(FrontendError::Unsupported(
-                            "indexed AccelerationStructure arrays are not supported".to_string(),
-                        ));
-                    }
                     let non_uniform = desc_ptr.non_uniform
                         || iface.non_uniform_ids.contains(&result_id)
                         || iface.non_uniform_ids.contains(&ptr_id);
+                    let is_accel = matches!(&result_ty, atrium_spv_ir::Type::AccelerationStructure);
                     let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
                     if non_uniform {
                         idx_state.non_uniform_vals.insert(result.id);
+                    }
+                    if is_accel {
+                        insts.push(Inst {
+                            op: Op::AccelStructHandleIndexed {
+                                set: desc_ptr.set,
+                                binding: desc_ptr.binding,
+                                array_index: desc_ptr.array_index,
+                                non_uniform,
+                            },
+                            result: Some(result),
+                            source_spirv_offset,
+                        });
+                        return Ok(());
                     }
                     idx_state.indexed_image_handles.insert(
                         result_id,
@@ -3494,29 +3610,24 @@ fn translate_inst(
                 return Ok(());
             }
 
+            let mat_layout = ptr_matrix_layout.get(&ptr_id).copied().unwrap_or((None, false));
             if let Some(buf) = idx_state.indexed_buf_ptrs.get(&ptr_id).cloned() {
-                let non_uniform = buf.non_uniform
+                let mut adjusted_buf = buf;
+                adjusted_buf.non_uniform = adjusted_buf.non_uniform
                     || iface.non_uniform_ids.contains(&result_id)
                     || iface.non_uniform_ids.contains(&ptr_id);
-                let offset = materialize_indexed_offset(
-                    buf.const_offset,
-                    buf.dyn_byte_offset.as_ref(),
-                    source_spirv_offset,
+                let result = alloc_or_get_result(result_id, result_ty.clone(), id_map, next_value_id);
+                let target = PointerTarget::Indexed(&adjusted_buf);
+                emit_layout_load(
+                    result_ty,
+                    &target,
+                    0,
+                    mat_layout,
+                    Some(result),
                     insts,
                     next_value_id,
-                );
-                let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
-                insts.push(Inst {
-                    op: Op::LoadIndexed {
-                        set: buf.set,
-                        binding: buf.binding,
-                        array_index: buf.array_index,
-                        non_uniform,
-                        offset,
-                    },
-                    result: Some(result),
                     source_spirv_offset,
-                });
+                )?;
                 return Ok(());
             }
 
@@ -3587,12 +3698,26 @@ fn translate_inst(
                     source_spirv_offset,
                 });
             }
-            let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
-            insts.push(Inst {
-                op: Op::Load(ptr_value),
-                result: Some(result),
+            let ptr_sc = match &ptr_value.ty {
+                Type::Pointer(sc, _) => *sc,
+                other => {
+                    return Err(FrontendError::Malformed(format!(
+                        "Load target is not a pointer: {other:?}"
+                    )))
+                }
+            };
+            let result = alloc_or_get_result(result_id, result_ty.clone(), id_map, next_value_id);
+            let target = PointerTarget::Direct(&ptr_value, ptr_sc);
+            emit_layout_load(
+                result_ty,
+                &target,
+                0,
+                mat_layout,
+                Some(result),
+                insts,
+                next_value_id,
                 source_spirv_offset,
-            });
+            )?;
             Ok(())
         }
 
@@ -5361,29 +5486,24 @@ fn translate_inst(
                     "AtomicLoad without result type".to_string()))?;
             let result_ty = types.get(result_type_id)?.clone();
             let ptr_id = expect_id(&spv_inst.operands, 0)?;
+            let mat_layout = ptr_matrix_layout.get(&ptr_id).copied().unwrap_or((None, false));
             if let Some(buf) = idx_state.indexed_buf_ptrs.get(&ptr_id).cloned() {
-                let non_uniform = buf.non_uniform
+                let mut adjusted_buf = buf;
+                adjusted_buf.non_uniform = adjusted_buf.non_uniform
                     || iface.non_uniform_ids.contains(&result_id)
                     || iface.non_uniform_ids.contains(&ptr_id);
-                let offset = materialize_indexed_offset(
-                    buf.const_offset,
-                    buf.dyn_byte_offset.as_ref(),
-                    source_spirv_offset,
+                let result = alloc_or_get_result(result_id, result_ty.clone(), id_map, next_value_id);
+                let target = PointerTarget::Indexed(&adjusted_buf);
+                emit_layout_load(
+                    result_ty,
+                    &target,
+                    0,
+                    mat_layout,
+                    Some(result),
                     insts,
                     next_value_id,
-                );
-                let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
-                insts.push(Inst {
-                    op: Op::LoadIndexed {
-                        set: buf.set,
-                        binding: buf.binding,
-                        array_index: buf.array_index,
-                        non_uniform,
-                        offset,
-                    },
-                    result: Some(result),
                     source_spirv_offset,
-                });
+                )?;
                 return Ok(());
             }
             let ptr_value = match resolve_variable(
@@ -8109,14 +8229,15 @@ fn extract_builtin_step(
         Type::Vec2(e) => (2u32, scalar_elem_type(e)),
         Type::Vec3(e) => (3u32, scalar_elem_type(e)),
         Type::Vec4(e) => (4u32, scalar_elem_type(e)),
-        Type::Mat4(e) => (4u32, Type::Vec4(e)),
-        Type::Mat4x3(e) => (4u32, Type::Vec3(e)),
-        Type::Mat3x4(e) => (3u32, Type::Vec4(e)),
-        ref other => {
-            return Err(FrontendError::Unsupported(format!(
-                "indexing into builtin type {other:?}",
-            )));
-        }
+        _ => match (cur.ty.matrix_shape(), cur.ty.matrix_col_type()) {
+            (Some((cols, _, _)), Some(col_ty)) => (u32::from(cols), col_ty),
+            _ => {
+                return Err(FrontendError::Unsupported(format!(
+                    "indexing into builtin type {:?}",
+                    cur.ty
+                )));
+            }
+        },
     };
     let const_lane = match constants.get(idx_id).map(|c| &c.kind) {
         Some(crate::constants::ConstantKind::Scalar(Op::ConstInt { value, .. })) => {
@@ -9604,10 +9725,12 @@ fn local_type_size_inner(
             Type::Vec2(e) => return Some(2 * crate::interface::elem_byte_size(*e)),
             Type::Vec3(e) => return Some(3 * crate::interface::elem_byte_size(*e)),
             Type::Vec4(e) => return Some(4 * crate::interface::elem_byte_size(*e)),
-            Type::Mat4(e) => return Some(16 * crate::interface::elem_byte_size(*e)),
-            Type::Mat4x3(e) | Type::Mat3x4(e) => return Some(12 * crate::interface::elem_byte_size(*e)),
             Type::RayQuery => return Some(16),
-            _ => {}
+            _ => {
+                if let Some((cols, rows, e)) = t.matrix_shape() {
+                    return Some(u32::from(cols) * u32::from(rows) * crate::interface::elem_byte_size(e));
+                }
+            }
         }
     }
     visiting.push(type_id);
@@ -9647,6 +9770,7 @@ fn local_type_size_inner(
     res
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_access_chain_steps(
     operands: &[&Operand],
     mut current_pointee_id: Word,
@@ -9659,6 +9783,8 @@ fn walk_access_chain_steps(
     source_spirv_offset: u32,
     non_uniform: &mut bool,
     non_uniform_vals: &HashSet<ValueId>,
+    active_mat_stride: &mut Option<u32>,
+    active_row_major: &mut bool,
 ) -> Result<(u32, Option<Value>, Word), FrontendError> {
     let mut byte_offset: u32 = 0;
     let mut dyn_byte_offset: Option<Value> = None;
@@ -9692,6 +9818,8 @@ fn walk_access_chain_steps(
                     FrontendError::Malformed("AccessChain byte offset overflow".into())
                 })?;
                 current_pointee_id = member.type_id;
+                *active_mat_stride = member.matrix_stride;
+                *active_row_major = member.row_major;
             } else if let Ok(raw) = types.get_raw(current_pointee_id) {
                 match raw.class.opcode {
                     SpvOp::TypeRuntimeArray | SpvOp::TypeArray => {
@@ -9750,7 +9878,15 @@ fn walk_access_chain_steps(
                                 )))
                             }
                         };
-                        let size = crate::interface::ir_type_size_bytes_for(&types.types, elem_type_id);
+                        let size = if *active_row_major {
+                            active_mat_stride.ok_or_else(|| {
+                                FrontendError::Unsupported(
+                                    "RowMajor matrix AccessChain missing MatrixStride".into(),
+                                )
+                            })?
+                        } else {
+                            crate::interface::ir_type_size_bytes_for(&types.types, elem_type_id)
+                        };
                         if size == 0 {
                             return Err(FrontendError::Unsupported(format!(
                                 "AccessChain into vector of unsized component {elem_type_id}",
@@ -9764,6 +9900,47 @@ fn walk_access_chain_steps(
                                 FrontendError::Malformed("AccessChain vector offset overflow".into())
                             })?;
                         current_pointee_id = elem_type_id;
+                        *active_mat_stride = None;
+                        *active_row_major = false;
+                    }
+                    SpvOp::TypeMatrix => {
+                        let elem_type_id = match raw.operands.first() {
+                            Some(Operand::IdRef(id)) => *id,
+                            other => {
+                                return Err(FrontendError::Malformed(format!(
+                                    "Matrix type missing column id: {other:?}",
+                                )))
+                            }
+                        };
+                        let elem_size = match types.get(elem_type_id) {
+                            Ok(Type::Vec2(e) | Type::Vec3(e) | Type::Vec4(e)) => {
+                                crate::interface::elem_byte_size(*e)
+                            }
+                            _ => 4,
+                        };
+                        let size = if *active_row_major {
+                            elem_size
+                        } else {
+                            active_mat_stride.unwrap_or_else(|| {
+                                crate::interface::ir_type_size_bytes_for(&types.types, elem_type_id)
+                            })
+                        };
+                        if size == 0 {
+                            return Err(FrontendError::Unsupported(format!(
+                                "AccessChain into matrix of unsized column {elem_type_id}",
+                            )));
+                        }
+                        byte_offset = byte_offset
+                            .checked_add(idx_val.checked_mul(size).ok_or_else(|| {
+                                FrontendError::Malformed("AccessChain matrix offset overflow".into())
+                            })?)
+                            .ok_or_else(|| {
+                                FrontendError::Malformed("AccessChain matrix offset overflow".into())
+                            })?;
+                        current_pointee_id = elem_type_id;
+                        if !*active_row_major {
+                            *active_mat_stride = None;
+                        }
                     }
                     SpvOp::TypeStruct => {
                         let mut off = 0u32;
@@ -9794,6 +9971,8 @@ fn walk_access_chain_steps(
                             FrontendError::Malformed("AccessChain byte offset overflow".into())
                         })?;
                         current_pointee_id = elem_type_id;
+                        *active_mat_stride = None;
+                        *active_row_major = false;
                     }
                     other => {
                         return Err(FrontendError::Unsupported(format!(
@@ -9812,31 +9991,116 @@ fn walk_access_chain_steps(
                     "dynamic AccessChain index but pointee type {current_pointee_id} has no raw type info",
                 ))
             })?;
-            let elem_type_id = match raw.class.opcode {
-                SpvOp::TypeRuntimeArray | SpvOp::TypeArray => match raw.operands.first() {
-                    Some(Operand::IdRef(id)) => *id,
-                    other => {
-                        return Err(FrontendError::Malformed(format!(
-                            "Array type missing element id: {other:?}",
-                        )))
+            let (elem_type_id, stride, arr_len) = match raw.class.opcode {
+                SpvOp::TypeRuntimeArray | SpvOp::TypeArray => {
+                    let elem = match raw.operands.first() {
+                        Some(Operand::IdRef(id)) => *id,
+                        other => {
+                            return Err(FrontendError::Malformed(format!(
+                                "Array type missing element id: {other:?}",
+                            )))
+                        }
+                    };
+                    let stride = types
+                        .array_stride(current_pointee_id)
+                        .unwrap_or_else(|| {
+                            crate::interface::ir_type_size_bytes_for(&types.types, elem)
+                        });
+                    if stride == 0 {
+                        return Err(FrontendError::Unsupported(format!(
+                            "dynamic AccessChain element type {elem} has no IR size and no ArrayStride decoration",
+                        )));
                     }
-                },
+                    let arr_len = if raw.class.opcode == SpvOp::TypeArray {
+                        raw.operands.get(1).and_then(|op| match op {
+                            Operand::IdRef(id) => constants.get(*id).and_then(|c| {
+                                match &c.kind {
+                                    ConstantKind::Scalar(Op::ConstInt { value, .. }) => {
+                                        u32::try_from(*value).ok()
+                                    }
+                                    _ => None,
+                                }
+                            }),
+                            _ => None,
+                        })
+                    } else {
+                        None
+                    };
+                    (elem, stride, arr_len)
+                }
+                SpvOp::TypeVector => {
+                    let elem = match raw.operands.first() {
+                        Some(Operand::IdRef(id)) => *id,
+                        other => {
+                            return Err(FrontendError::Malformed(format!(
+                                "Vector type missing component id: {other:?}",
+                            )))
+                        }
+                    };
+                    let stride = if *active_row_major {
+                        active_mat_stride.ok_or_else(|| {
+                            FrontendError::Unsupported(
+                                "RowMajor matrix AccessChain missing MatrixStride".into(),
+                            )
+                        })?
+                    } else {
+                        crate::interface::ir_type_size_bytes_for(&types.types, elem)
+                    };
+                    if stride == 0 {
+                        return Err(FrontendError::Unsupported(format!(
+                            "dynamic AccessChain into vector of unsized component {elem}",
+                        )));
+                    }
+                    *active_mat_stride = None;
+                    *active_row_major = false;
+                    let arr_len = raw.operands.get(1).and_then(|op| match op {
+                        Operand::LiteralBit32(n) => Some(*n),
+                        _ => None,
+                    });
+                    (elem, stride, arr_len)
+                }
+                SpvOp::TypeMatrix => {
+                    let elem = match raw.operands.first() {
+                        Some(Operand::IdRef(id)) => *id,
+                        other => {
+                            return Err(FrontendError::Malformed(format!(
+                                "Matrix type missing column id: {other:?}",
+                            )))
+                        }
+                    };
+                    let elem_size = match types.get(elem) {
+                        Ok(Type::Vec2(e) | Type::Vec3(e) | Type::Vec4(e)) => {
+                            crate::interface::elem_byte_size(*e)
+                        }
+                        _ => 4,
+                    };
+                    let stride = if *active_row_major {
+                        elem_size
+                    } else {
+                        active_mat_stride.unwrap_or_else(|| {
+                            crate::interface::ir_type_size_bytes_for(&types.types, elem)
+                        })
+                    };
+                    if stride == 0 {
+                        return Err(FrontendError::Unsupported(format!(
+                            "dynamic AccessChain into matrix of unsized column {elem}",
+                        )));
+                    }
+                    if !*active_row_major {
+                        *active_mat_stride = None;
+                    }
+                    let arr_len = raw.operands.get(1).and_then(|op| match op {
+                        Operand::LiteralBit32(n) => Some(*n),
+                        _ => None,
+                    });
+                    (elem, stride, arr_len)
+                }
                 other => {
                     return Err(FrontendError::Unsupported(format!(
                         "dynamic AccessChain through non-array pointee (opcode {other:?}) not supported",
                     )))
                 }
             };
-            let stride = types
-                .array_stride(current_pointee_id)
-                .unwrap_or_else(|| {
-                    crate::interface::ir_type_size_bytes_for(&types.types, elem_type_id)
-                });
-            if stride == 0 {
-                return Err(FrontendError::Unsupported(format!(
-                    "dynamic AccessChain element type {elem_type_id} has no IR size and no ArrayStride decoration",
-                )));
-            }
             let dyn_idx_raw = resolve_value(
                 idx_id,
                 types,
@@ -9851,48 +10115,37 @@ fn walk_access_chain_steps(
             {
                 *non_uniform = true;
             }
-            let dyn_idx = if raw.class.opcode == SpvOp::TypeArray {
-                let arr_len = raw.operands.get(1).and_then(|op| match op {
-                    Operand::IdRef(id) => constants.get(*id).and_then(|c| match &c.kind {
-                        ConstantKind::Scalar(Op::ConstInt { value, .. }) => u32::try_from(*value).ok(),
-                        _ => None,
-                    }),
-                    _ => None,
-                });
-                if let Some(len) = arr_len {
-                    let len_c = push_ci(
-                        len as i64,
-                        atrium_spv_ir::IntKind::U32,
-                        source_spirv_offset,
-                        insts,
-                        next_value_id,
-                    );
-                    let max_c = push_ci(
-                        len.saturating_sub(1) as i64,
-                        atrium_spv_ir::IntKind::U32,
-                        source_spirv_offset,
-                        insts,
-                        next_value_id,
-                    );
-                    let in_range = push_bool(
-                        Op::ULt(dyn_idx_raw.clone(), len_c),
-                        source_spirv_offset,
-                        insts,
-                        next_value_id,
-                    );
-                    push_u32(
-                        Op::Select {
-                            cond: in_range,
-                            t_val: dyn_idx_raw,
-                            f_val: max_c,
-                        },
-                        source_spirv_offset,
-                        insts,
-                        next_value_id,
-                    )
-                } else {
-                    dyn_idx_raw
-                }
+            let dyn_idx = if let Some(len) = arr_len {
+                let len_c = push_ci(
+                    len as i64,
+                    atrium_spv_ir::IntKind::U32,
+                    source_spirv_offset,
+                    insts,
+                    next_value_id,
+                );
+                let max_c = push_ci(
+                    len.saturating_sub(1) as i64,
+                    atrium_spv_ir::IntKind::U32,
+                    source_spirv_offset,
+                    insts,
+                    next_value_id,
+                );
+                let in_range = push_bool(
+                    Op::ULt(dyn_idx_raw.clone(), len_c),
+                    source_spirv_offset,
+                    insts,
+                    next_value_id,
+                );
+                push_u32(
+                    Op::Select {
+                        cond: in_range,
+                        t_val: dyn_idx_raw,
+                        f_val: max_c,
+                    },
+                    source_spirv_offset,
+                    insts,
+                    next_value_id,
+                )
             } else {
                 dyn_idx_raw
             };
@@ -9976,14 +10229,343 @@ fn is_pointer_operand(
         || id_map.get(&id).is_some_and(|v| matches!(v.ty, Type::Pointer(..)))
 }
 
+enum PointerTarget<'a> {
+    Direct(&'a Value, atrium_spv_ir::StorageClass),
+    Indexed(&'a IndexedBufPtr),
+}
+
+fn emit_offset_load(
+    target: &PointerTarget<'_>,
+    extra_off: u32,
+    load_ty: Type,
+    result_override: Option<Value>,
+    insts: &mut Vec<Inst>,
+    next_value_id: &mut u32,
+    source_spirv_offset: u32,
+) -> Result<Value, FrontendError> {
+    let val = result_override.unwrap_or_else(|| fresh_value(load_ty.clone(), next_value_id));
+    match target {
+        PointerTarget::Direct(base_ptr, ptr_sc) => {
+            let load_ptr = if extra_off == 0
+                && matches!(&base_ptr.ty, Type::Pointer(_, inner) if **inner == load_ty)
+            {
+                (*base_ptr).clone()
+            } else {
+                let pv = fresh_value(Type::Pointer(*ptr_sc, Box::new(load_ty)), next_value_id);
+                insts.push(Inst {
+                    op: Op::AccessChain {
+                        base: (*base_ptr).clone(),
+                        byte_offset: extra_off,
+                    },
+                    result: Some(pv.clone()),
+                    source_spirv_offset,
+                });
+                pv
+            };
+            insts.push(Inst {
+                op: Op::Load(load_ptr),
+                result: Some(val.clone()),
+                source_spirv_offset,
+            });
+        }
+        PointerTarget::Indexed(buf) => {
+            let base_off = buf.const_offset.checked_add(extra_off).ok_or_else(|| {
+                FrontendError::Malformed("indexed Load byte offset overflow".into())
+            })?;
+            let offset = materialize_indexed_offset(
+                base_off,
+                buf.dyn_byte_offset.as_ref(),
+                source_spirv_offset,
+                insts,
+                next_value_id,
+            );
+            insts.push(Inst {
+                op: Op::LoadIndexed {
+                    set: buf.set,
+                    binding: buf.binding,
+                    array_index: buf.array_index.clone(),
+                    non_uniform: buf.non_uniform,
+                    offset,
+                },
+                result: Some(val.clone()),
+                source_spirv_offset,
+            });
+        }
+    }
+    Ok(val)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_layout_load(
+    result_ty: Type,
+    target: &PointerTarget<'_>,
+    extra_off: u32,
+    mat_layout: (Option<u32>, bool),
+    result_override: Option<Value>,
+    insts: &mut Vec<Inst>,
+    next_value_id: &mut u32,
+    source_spirv_offset: u32,
+) -> Result<Value, FrontendError> {
+    use atrium_spv_ir::VecElement;
+    let (matrix_stride, row_major) = mat_layout;
+    if let Some((cols, rows, VecElement::F32)) = result_ty.matrix_shape() {
+        let tight_col_bytes = u32::from(rows) * 4;
+        if row_major || matrix_stride.is_some_and(|s| s != tight_col_bytes) {
+            let stride = matrix_stride.unwrap_or(tight_col_bytes);
+            let col_ty = result_ty.matrix_col_type().ok_or_else(|| {
+                FrontendError::Malformed("matrix missing column type".into())
+            })?;
+            let mut col_vals = Vec::with_capacity(cols as usize);
+            if !row_major {
+                for c in 0..u32::from(cols) {
+                    let c_off = extra_off.checked_add(c * stride).ok_or_else(|| {
+                        FrontendError::Malformed("matrix Load byte offset overflow".into())
+                    })?;
+                    col_vals.push(emit_offset_load(
+                        target,
+                        c_off,
+                        col_ty.clone(),
+                        None,
+                        insts,
+                        next_value_id,
+                        source_spirv_offset,
+                    )?);
+                }
+            } else {
+                for c in 0..u32::from(cols) {
+                    let mut row_elems = Vec::with_capacity(rows as usize);
+                    for r in 0..u32::from(rows) {
+                        let e_off = extra_off
+                            .checked_add(r * stride + c * 4)
+                            .ok_or_else(|| {
+                                FrontendError::Malformed("row-major matrix Load offset overflow".into())
+                            })?;
+                        row_elems.push(emit_offset_load(
+                            target,
+                            e_off,
+                            Type::F32,
+                            None,
+                            insts,
+                            next_value_id,
+                            source_spirv_offset,
+                        )?);
+                    }
+                    let col_val = fresh_value(col_ty.clone(), next_value_id);
+                    insts.push(Inst {
+                        op: Op::ConstVec(row_elems),
+                        result: Some(col_val.clone()),
+                        source_spirv_offset,
+                    });
+                    col_vals.push(col_val);
+                }
+            }
+            let out = result_override.unwrap_or_else(|| fresh_value(result_ty, next_value_id));
+            insts.push(Inst {
+                op: Op::ConstVec(col_vals),
+                result: Some(out.clone()),
+                source_spirv_offset,
+            });
+            return Ok(out);
+        }
+    } else if row_major {
+        let rows = match result_ty {
+            Type::Vec2(VecElement::F32) => Some(2u32),
+            Type::Vec3(VecElement::F32) => Some(3u32),
+            Type::Vec4(VecElement::F32) => Some(4u32),
+            _ => None,
+        };
+        if let Some(rows) = rows {
+            let stride = matrix_stride.ok_or_else(|| {
+                FrontendError::Unsupported(
+                    "RowMajor vector Load missing MatrixStride".into(),
+                )
+            })?;
+            let mut elems = Vec::with_capacity(rows as usize);
+            for r in 0..rows {
+                let e_off = extra_off.checked_add(r * stride).ok_or_else(|| {
+                    FrontendError::Malformed("row-major column Load offset overflow".into())
+                })?;
+                elems.push(emit_offset_load(
+                    target,
+                    e_off,
+                    Type::F32,
+                    None,
+                    insts,
+                    next_value_id,
+                    source_spirv_offset,
+                )?);
+            }
+            let out = result_override.unwrap_or_else(|| fresh_value(result_ty, next_value_id));
+            insts.push(Inst {
+                op: Op::ConstVec(elems),
+                result: Some(out.clone()),
+                source_spirv_offset,
+            });
+            return Ok(out);
+        }
+    }
+    emit_offset_load(
+        target,
+        extra_off,
+        result_ty,
+        result_override,
+        insts,
+        next_value_id,
+        source_spirv_offset,
+    )
+}
+
+fn emit_offset_store(
+    target: &PointerTarget<'_>,
+    extra_off: u32,
+    value: Value,
+    insts: &mut Vec<Inst>,
+    next_value_id: &mut u32,
+    source_spirv_offset: u32,
+) -> Result<(), FrontendError> {
+    match target {
+        PointerTarget::Direct(base_ptr, ptr_sc) => {
+            let store_ptr = if extra_off == 0
+                && matches!(&base_ptr.ty, Type::Pointer(_, inner) if **inner == value.ty)
+            {
+                (*base_ptr).clone()
+            } else {
+                let pv = fresh_value(Type::Pointer(*ptr_sc, Box::new(value.ty.clone())), next_value_id);
+                insts.push(Inst {
+                    op: Op::AccessChain {
+                        base: (*base_ptr).clone(),
+                        byte_offset: extra_off,
+                    },
+                    result: Some(pv.clone()),
+                    source_spirv_offset,
+                });
+                pv
+            };
+            insts.push(Inst {
+                op: Op::Store { ptr: store_ptr, value },
+                result: None,
+                source_spirv_offset,
+            });
+        }
+        PointerTarget::Indexed(buf) => {
+            let base_off = buf.const_offset.checked_add(extra_off).ok_or_else(|| {
+                FrontendError::Malformed("indexed Store byte offset overflow".into())
+            })?;
+            let offset = materialize_indexed_offset(
+                base_off,
+                buf.dyn_byte_offset.as_ref(),
+                source_spirv_offset,
+                insts,
+                next_value_id,
+            );
+            insts.push(Inst {
+                op: Op::StoreIndexed {
+                    set: buf.set,
+                    binding: buf.binding,
+                    array_index: buf.array_index.clone(),
+                    non_uniform: buf.non_uniform,
+                    offset,
+                    value,
+                },
+                result: None,
+                source_spirv_offset,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn emit_layout_store(
+    target: &PointerTarget<'_>,
+    extra_off: u32,
+    value: Value,
+    mat_layout: (Option<u32>, bool),
+    insts: &mut Vec<Inst>,
+    next_value_id: &mut u32,
+    source_spirv_offset: u32,
+) -> Result<(), FrontendError> {
+    use atrium_spv_ir::VecElement;
+    let (matrix_stride, row_major) = mat_layout;
+    if let Some((cols, rows, VecElement::F32)) = value.ty.matrix_shape() {
+        let tight_col_bytes = u32::from(rows) * 4;
+        if row_major || matrix_stride.is_some_and(|s| s != tight_col_bytes) {
+            let stride = matrix_stride.unwrap_or(tight_col_bytes);
+            let col_ty = value.ty.matrix_col_type().ok_or_else(|| {
+                FrontendError::Malformed("matrix missing column type".into())
+            })?;
+            for c in 0..u32::from(cols) {
+                let col_val = fresh_value(col_ty.clone(), next_value_id);
+                insts.push(Inst {
+                    op: Op::VectorExtract { vector: value.clone(), index: c },
+                    result: Some(col_val.clone()),
+                    source_spirv_offset,
+                });
+                if !row_major {
+                    let c_off = extra_off.checked_add(c * stride).ok_or_else(|| {
+                        FrontendError::Malformed("matrix Store byte offset overflow".into())
+                    })?;
+                    emit_offset_store(target, c_off, col_val, insts, next_value_id, source_spirv_offset)?;
+                } else {
+                    for r in 0..u32::from(rows) {
+                        let elem = fresh_value(Type::F32, next_value_id);
+                        insts.push(Inst {
+                            op: Op::VectorExtract { vector: col_val.clone(), index: r },
+                            result: Some(elem.clone()),
+                            source_spirv_offset,
+                        });
+                        let e_off = extra_off
+                            .checked_add(r * stride + c * 4)
+                            .ok_or_else(|| {
+                                FrontendError::Malformed("row-major matrix Store offset overflow".into())
+                            })?;
+                        emit_offset_store(target, e_off, elem, insts, next_value_id, source_spirv_offset)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+    } else if row_major {
+        let rows = match value.ty {
+            Type::Vec2(VecElement::F32) => Some(2u32),
+            Type::Vec3(VecElement::F32) => Some(3u32),
+            Type::Vec4(VecElement::F32) => Some(4u32),
+            _ => None,
+        };
+        if let Some(rows) = rows {
+            let stride = matrix_stride.ok_or_else(|| {
+                FrontendError::Unsupported(
+                    "RowMajor vector Store missing MatrixStride".into(),
+                )
+            })?;
+            for r in 0..rows {
+                let elem = fresh_value(Type::F32, next_value_id);
+                insts.push(Inst {
+                    op: Op::VectorExtract { vector: value.clone(), index: r },
+                    result: Some(elem.clone()),
+                    source_spirv_offset,
+                });
+                let e_off = extra_off.checked_add(r * stride).ok_or_else(|| {
+                    FrontendError::Malformed("row-major column Store offset overflow".into())
+                })?;
+                emit_offset_store(target, e_off, elem, insts, next_value_id, source_spirv_offset)?;
+            }
+            return Ok(());
+        }
+    }
+    emit_offset_store(target, extra_off, value, insts, next_value_id, source_spirv_offset)
+}
+
 fn compute_struct_member_layouts(
     struct_id: Word,
     types: &TypeContext,
     constants: &ConstantContext,
     iface: &InterfaceContext,
-) -> Result<Vec<(Word, u32)>, FrontendError> {
+) -> Result<Vec<(Word, u32, Option<u32>, bool)>, FrontendError> {
     if let Some(layout) = iface.struct_layouts.get(&struct_id) {
-        return Ok(layout.iter().map(|m| (m.type_id, m.byte_offset)).collect());
+        return Ok(layout
+            .iter()
+            .map(|m| (m.type_id, m.byte_offset, m.matrix_stride, m.row_major))
+            .collect());
     }
     let raw = types.get_raw(struct_id)?;
     if raw.class.opcode != SpvOp::TypeStruct {
@@ -10007,7 +10589,7 @@ fn compute_struct_member_layouts(
         off = off.checked_next_multiple_of(align).ok_or_else(|| {
             FrontendError::Malformed("struct member offset overflow".into())
         })?;
-        out.push((*mid, off));
+        out.push((*mid, off, None, false));
         off = off.checked_add(msz).ok_or_else(|| {
             FrontendError::Malformed("struct size overflow".into())
         })?;
@@ -10043,7 +10625,8 @@ fn load_struct_ssa(
     };
     let member_offs = compute_struct_member_layouts(struct_type_id, types, constants, iface)?;
     let mut fields = Vec::with_capacity(member_offs.len());
-    for (mid, member_off) in member_offs {
+    let target = PointerTarget::Direct(ptr_value, ptr_sc);
+    for (mid, member_off, mat_stride, row_major) in member_offs {
         if let Ok(mty) = types.get(mid).cloned() {
             if matches!(
                 mty,
@@ -10059,33 +10642,16 @@ fn load_struct_ssa(
                     "struct Load of member type {mty:?} unsupported"
                 )));
             }
-            let field_ptr = if member_off == 0 {
-                ptr_value.clone()
-            } else {
-                let pid = ValueId(*next_value_id);
-                *next_value_id += 1;
-                let pv = Value {
-                    id: pid,
-                    ty: Type::Pointer(ptr_sc, Box::new(mty.clone())),
-                };
-                insts.push(Inst {
-                    op: Op::AccessChain {
-                        base: ptr_value.clone(),
-                        byte_offset: member_off,
-                    },
-                    result: Some(pv.clone()),
-                    source_spirv_offset,
-                });
-                pv
-            };
-            let vid = ValueId(*next_value_id);
-            *next_value_id += 1;
-            let val = Value { id: vid, ty: mty };
-            insts.push(Inst {
-                op: Op::Load(field_ptr),
-                result: Some(val.clone()),
+            let val = emit_layout_load(
+                mty,
+                &target,
+                member_off,
+                (mat_stride, row_major),
+                None,
+                insts,
+                next_value_id,
                 source_spirv_offset,
-            });
+            )?;
             fields.push(val);
         } else if types
             .get_raw(mid)
@@ -10156,35 +10722,22 @@ fn load_indexed_struct_ssa(
     }
     let member_offs = compute_struct_member_layouts(struct_type_id, types, constants, iface)?;
     let mut fields = Vec::with_capacity(member_offs.len());
-    for (mid, member_off) in member_offs {
+    let target = PointerTarget::Indexed(buf);
+    for (mid, member_off, mat_stride, row_major) in member_offs {
         let total_off = extra_off.checked_add(member_off).ok_or_else(|| {
             FrontendError::Malformed("indexed struct Load offset overflow".into())
         })?;
         if let Ok(mty) = types.get(mid).cloned() {
-            let base_off = buf.const_offset.checked_add(total_off).ok_or_else(|| {
-                FrontendError::Malformed("indexed struct Load offset overflow".into())
-            })?;
-            let offset = materialize_indexed_offset(
-                base_off,
-                buf.dyn_byte_offset.as_ref(),
-                source_spirv_offset,
+            let val = emit_layout_load(
+                mty,
+                &target,
+                total_off,
+                (mat_stride, row_major),
+                None,
                 insts,
                 next_value_id,
-            );
-            let vid = ValueId(*next_value_id);
-            *next_value_id += 1;
-            let val = Value { id: vid, ty: mty };
-            insts.push(Inst {
-                op: Op::LoadIndexed {
-                    set: buf.set,
-                    binding: buf.binding,
-                    array_index: buf.array_index.clone(),
-                    non_uniform: buf.non_uniform,
-                    offset,
-                },
-                result: Some(val.clone()),
                 source_spirv_offset,
-            });
+            )?;
             fields.push(val);
         } else if types
             .get_raw(mid)

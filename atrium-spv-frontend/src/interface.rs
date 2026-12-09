@@ -184,6 +184,10 @@ pub struct StructMember {
     /// SPIR-V id of the member's type (looked up via
     /// [`TypeContext::get`] to materialise an IR `Type`).
     pub type_id: Word,
+    /// `OpMemberDecorate MatrixStride` literal, if any.
+    pub matrix_stride: Option<u32>,
+    /// True if `OpMemberDecorate RowMajor` is set on this member.
+    pub row_major: bool,
 }
 
 impl InterfaceContext {
@@ -355,6 +359,8 @@ impl InterfaceContext {
         // resolution to flatten member indices → byte
         // offsets (constraint B5).
         let mut member_offsets: HashMap<(Word, u32), u32> = HashMap::new();
+        let mut member_matrix_strides: HashMap<(Word, u32), u32> = HashMap::new();
+        let mut member_row_major: HashMap<(Word, u32), bool> = HashMap::new();
         for inst in &module.annotations {
             if inst.class.opcode != SpvOp::MemberDecorate { continue; }
             // Operands: struct_id, member_idx, Decoration, [literal].
@@ -367,10 +373,24 @@ impl InterfaceContext {
                 Some(Operand::Decoration(d)) => *d,
                 _ => continue,
             };
-            if kind == Decoration::Offset {
-                if let Some(Operand::LiteralBit32(off)) = inst.operands.get(3) {
-                    member_offsets.insert((struct_id, member_idx), *off);
+            match kind {
+                Decoration::Offset => {
+                    if let Some(Operand::LiteralBit32(off)) = inst.operands.get(3) {
+                        member_offsets.insert((struct_id, member_idx), *off);
+                    }
                 }
+                Decoration::MatrixStride => {
+                    if let Some(Operand::LiteralBit32(stride)) = inst.operands.get(3) {
+                        member_matrix_strides.insert((struct_id, member_idx), *stride);
+                    }
+                }
+                Decoration::RowMajor => {
+                    member_row_major.insert((struct_id, member_idx), true);
+                }
+                Decoration::ColMajor => {
+                    member_row_major.insert((struct_id, member_idx), false);
+                }
+                _ => {}
             }
         }
 
@@ -391,6 +411,8 @@ impl InterfaceContext {
                     Some(off) => members.push(StructMember {
                         byte_offset: *off,
                         type_id,
+                        matrix_stride: member_matrix_strides.get(&(struct_id, idx as u32)).copied(),
+                        row_major: member_row_major.get(&(struct_id, idx as u32)).copied().unwrap_or(false),
                     }),
                     None => { all_have_offsets = false; break; }
                 }
@@ -929,8 +951,10 @@ pub(crate) fn ir_type_size_bytes_for(
         Some(Type::Vec2(e)) => 2 * elem_byte_size(*e),
         Some(Type::Vec3(e)) => 3 * elem_byte_size(*e),
         Some(Type::Vec4(e)) => 4 * elem_byte_size(*e),
-        Some(Type::Mat4(e)) => 16 * elem_byte_size(*e),
-        Some(Type::Mat4x3(e)) | Some(Type::Mat3x4(e)) => 12 * elem_byte_size(*e),
+        Some(t) if t.matrix_shape().is_some() => {
+            let (cols, rows, e) = t.matrix_shape().unwrap();
+            u32::from(cols) * u32::from(rows) * elem_byte_size(e)
+        }
         _ => 0,
     }
 }
@@ -1128,7 +1152,7 @@ impl InterfaceContext {
                     Some(Bi::CullDistance) => BUILTIN_BLOCK_CULL_DISTANCE,
                     _ => { layout.clear(); break }
                 };
-                layout.push(StructMember { byte_offset: off, type_id: *ty });
+                layout.push(StructMember { byte_offset: off, type_id: *ty, matrix_stride: None, row_major: false });
             }
             if !layout.is_empty() {
                 self.struct_layouts.insert(id, layout);
@@ -1205,6 +1229,7 @@ fn classify_descriptor_array(
                 }
             }
             SpvOp::TypeSampler => DescriptorArrayKind::Sampler,
+            SpvOp::TypeAccelerationStructureKHR => DescriptorArrayKind::AccelerationStructure,
             SpvOp::TypeImage => {
                 let sampled = match elem_raw.operands.get(5) {
                     Some(Operand::LiteralBit32(v)) => *v,
