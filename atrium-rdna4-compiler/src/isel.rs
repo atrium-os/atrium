@@ -1098,8 +1098,10 @@ impl<'a> Isel<'a> {
                 self.aligned_user_pair(sg);
             }
         }
-        if let Some(p) = self.abi.push_sgpr() {
-            self.aligned_user_pair(p);
+        if self.abi.inline_push_dwords == 0 {
+            if let Some(p) = self.abi.push_sgpr() {
+                self.aligned_user_pair(p);
+            }
         }
         if let Some(vb) = self.abi.vertex_buffer_sgpr() {
             self.aligned_user_pair(vb);
@@ -2375,6 +2377,37 @@ impl<'a> Isel<'a> {
                             }
                         }
                     }
+                }
+            }
+            Op::Load(Space::Push, off) if self.abi.inline_push_dwords > 0 => {
+                let base_sgpr = self
+                    .abi
+                    .push_sgpr()
+                    .ok_or_else(|| Error::Internal("inline push load without push_sgpr".into()))?;
+                let byte_off = self
+                    .consts
+                    .get(off)
+                    .copied()
+                    .ok_or_else(|| Error::Internal("inline push load requires constant offset".into()))?;
+                let r = res.unwrap();
+                let ty = self.ty(r);
+                if (byte_off % 4) != 0
+                    || !matches!(ty.scalar(), atrium_gir::Scalar::F32 | atrium_gir::Scalar::I32)
+                {
+                    return Err(Error::Internal("inline push load alignment or scalar mismatch".into()));
+                }
+                let word_off = byte_off / 4;
+                let n = Self::dwords(ty);
+                if word_off + u32::from(n) > u32::from(self.abi.inline_push_dwords) {
+                    return Err(Error::Internal("inline push load out of bounds".into()));
+                }
+                let first_sgpr = base_sgpr + (word_off as u8);
+                if n == 1 && ty == Ty::I32 {
+                    self.smem_sgpr.insert(r, O::PS(first_sgpr));
+                }
+                let d = self.def_v(r);
+                for k in 0..n {
+                    self.valu("V_MOV_B32", O::R(d, k), vec![O::PS(first_sgpr + k)], 0);
                 }
             }
             Op::Load(space, off) if self.smem_ok(*space, *off, res.unwrap()) => {

@@ -135,11 +135,24 @@ pub(crate) fn pack_descriptor_table(
 }
 
 /// Pack user SGPR dwords (`<= 16`) for a compiled RDNA4 compute dispatch.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_compute_user_sgprs(
     abi: &Abi,
     bindings: &HashMap<(u32, u32), u64>,
     desc_table_va: Option<u64>,
     push_va: Option<u64>,
+    groups: [u32; 3],
+) -> Result<Vec<u32>, String> {
+    build_compute_user_sgprs_with_push(abi, bindings, desc_table_va, push_va, &[], groups)
+}
+
+/// Pack user SGPR dwords (`<= 16`) for a compiled RDNA4 compute dispatch, supporting inline push constants.
+pub(crate) fn build_compute_user_sgprs_with_push(
+    abi: &Abi,
+    bindings: &HashMap<(u32, u32), u64>,
+    desc_table_va: Option<u64>,
+    push_va: Option<u64>,
+    push_bytes: &[u8],
     groups: [u32; 3],
 ) -> Result<Vec<u32>, String> {
     let mut sgprs = Vec::with_capacity(abi.user_sgprs() as usize);
@@ -158,7 +171,12 @@ pub(crate) fn build_compute_user_sgprs(
             sgprs.push((va >> 32) as u32);
         }
     }
-    if abi.push {
+    if abi.inline_push_dwords > 0 {
+        sgprs.extend(super::direct_wave_a::pack_inline_push_words(
+            push_bytes,
+            abi.inline_push_dwords,
+        ));
+    } else if abi.push {
         let va = push_va.ok_or_else(|| "shader requires push constants".to_string())?;
         sgprs.push(va as u32);
         sgprs.push((va >> 32) as u32);
@@ -423,6 +441,10 @@ impl PendingQueryWrites {
         for (pid, q) in self.entries.drain(..) {
             mark_written(pid, q);
         }
+    }
+
+    fn take_all(&mut self) -> Vec<(ResourceId, u32)> {
+        std::mem::take(&mut self.entries)
     }
 }
 
@@ -1001,9 +1023,9 @@ mod hw {
     use super::super::direct_wave_a::{
         alloc_push_ring_offset, build_as_from_entry_with_pointers, build_detile_64kb_2d_8bpp_spv,
         build_detile_64kb_2d_spv, build_graphics_pipeline_state_with_kill,
-        build_msaa4x_resolve_compute_spv, build_ps_user_sgprs, build_retile_64kb_2d_8bpp_spv,
-        build_retile_64kb_2d_spv, build_sampler_desc_from_payload,
-        build_vs_user_sgprs, blend_blit_z_slices, choose_buffer_slab_tier,
+        build_msaa4x_resolve_compute_spv, build_ps_user_sgprs, build_ps_user_sgprs_with_push,
+        build_retile_64kb_2d_8bpp_spv, build_retile_64kb_2d_spv, build_sampler_desc_from_payload,
+        build_vs_user_sgprs, build_vs_user_sgprs_with_push, blend_blit_z_slices, choose_buffer_slab_tier,
         choose_rt_trace_rays_local_size, clip_clear_rect, compute_blit_z_sample,
         compute_image_footprint, convert_vertex_attributes, decode_trace_rays_indirect2_cmd,
         decode_trace_rays_indirect_dims, effective_callable_sbt_size,
@@ -1012,7 +1034,7 @@ mod hw {
         has_push_ring_space, image_subresource_offset, is_fast_graphics_target, map_vk_compare_op, map_vk_stencil_op,
         map_wire_index_type, pack_full_descriptor_table_with_arrays, pack_query_result_entry,
         pack_rt_handles, parse_begin_render_pass, parse_bind_color_attachments,
-        parse_blit_regions, parse_buf_img_copy_regions, pipeline_barrier_needs_l1_acquire,
+        pack_inline_push_words, parse_blit_regions, parse_buf_img_copy_regions, pipeline_barrier_needs_l1_acquire,
         ps_push_sgpr_offset, refit_as_from_entry_with_pointers, resolve_query_results,
         resolve_subresource_ranges, resolve_view_array_slice, retarget_bvh_header_va,
         rt_fast_traversal_enabled,
@@ -1034,7 +1056,8 @@ mod hw {
     use super::super::isa_cache;
     use super::super::BACKEND_ID;
     use super::{
-        align_up, build_compute_user_sgprs, parse_bind_descriptors, parse_push_constants,
+        align_up, build_compute_user_sgprs, build_compute_user_sgprs_with_push,
+        parse_bind_descriptors, parse_push_constants,
         plan_direct_graphics, validate_graphics_state, words_exact, DirectGraphicsPlan,
         GraphicsVertexMode, DIRECT_MAX_FRAME_BYTES, MAX_PUSH_BYTES,
     };
@@ -1172,12 +1195,33 @@ mod hw {
         })
     }
 
-    fn gfx_binning_enabled() -> bool {
+    fn gfx_binning_for_pass(active_colors: usize) -> bool {
+        static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+        if let Some(forced) = *OVERRIDE.get_or_init(|| match std::env::var("ATRIUM_RDNA4_GFX_BINNING") {
+            Ok(v) if v == "1" => Some(true),
+            Ok(v) if v == "0" => Some(false),
+            _ => None,
+        }) {
+            return forced;
+        }
+        active_colors >= 2
+    }
+
+    fn unified_comp_gfx_enabled() -> bool {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
-            std::env::var("ATRIUM_RDNA4_GFX_BINNING")
-                .map(|v| v == "1")
-                .unwrap_or(false)
+            std::env::var("ATRIUM_RDNA4_UNIFIED_COMP_GFX")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        })
+    }
+
+    fn inline_push_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("ATRIUM_RDNA4_INLINE_PUSH")
+                .map(|v| v != "0")
+                .unwrap_or(true)
         })
     }
 
@@ -4383,6 +4427,9 @@ mod hw {
         pipeline_id: ResourceId,
         vs_push_sgpr_offset: Option<u32>,
         ps_push_sgpr_offset: Option<u32>,
+        vs_inline_push_dwords: u8,
+        ps_inline_push_dwords: u8,
+        inline_push_dirty: bool,
         vs_base_vertex_sgpr_offset: Option<u8>,
         last_base_vertex: u32,
         vb_bindings: Vec<u32>,
@@ -4933,13 +4980,14 @@ mod hw {
                 });
             let need_any_clear = need_color_clear || need_depth_clear || need_stencil_clear;
             let fast_clear = allow_fast_clear && Self::can_use_fast_rb_clear(st, rp);
+            let active_colors = rp.color_ids.iter().filter(|c| c.is_some()).count();
             if rp.rp_builder.is_none()
                 && ((need_any_clear && !fast_clear) || !rp.leading_timestamps.is_empty())
             {
                 let mut builder = RenderPassBuilder::new();
                 builder
                     .set_rast_tune(gfx_rast_tune_enabled())
-                    .set_binning_enabled(gfx_binning_enabled())
+                    .set_binning_enabled(gfx_binning_for_pass(active_colors))
                     .set_draw_state_dedup(wave29_opt_enabled())
                     .set_multi_draw_indirect(wave30_mdi_opt_enabled());
                 rp.rp_builder = Some(builder);
@@ -5152,15 +5200,64 @@ mod hw {
             rp: &'a mut ActiveRenderPass,
             comp_blob: &mut Blob,
             comp_has_work: &mut bool,
+            comp_flushed: &mut bool,
             pending_compute: &mut PendingQueryWrites,
         ) -> Result<&'a mut RenderPassBuilder, String> {
+            let active_colors = rp.color_ids.iter().filter(|c| c.is_some()).count();
+            let binning = gfx_binning_for_pass(active_colors);
             if *comp_has_work {
-                comp_blob.pad(8);
-                st.submit_ib(&comp_blob.dw, ENGINE_COMPUTE, false)?;
-                pending_compute.commit(|pid, q| st.mark_query_written(pid, q));
-                *comp_blob = Blob::compute();
-                comp_blob.acquire_all();
-                *comp_has_work = false;
+                let need_color_clear = !rp.preserve && rp.color_ids.iter().any(Option::is_some);
+                let need_depth_clear = !rp.preserve_depth && rp.depth_id.is_some();
+                let need_stencil_clear = !rp.preserve_stencil
+                    && rp.depth_id.is_some_and(|did| {
+                        st.targets
+                            .get(&did)
+                            .is_some_and(|t| t.stencil_gpu_va().is_some())
+                    });
+                let need_any_clear = need_color_clear || need_depth_clear || need_stencil_clear;
+                let can_inline_compute = unified_comp_gfx_enabled()
+                    && !rp.pass_began
+                    && rp.rp_builder.is_none()
+                    && (rp.pre_clears_applied
+                        || !need_any_clear
+                        || Self::can_use_fast_rb_clear(st, rp));
+                if can_inline_compute {
+                    let mut builder = RenderPassBuilder::new();
+                    builder
+                        .set_rast_tune(gfx_rast_tune_enabled())
+                        .set_binning_enabled(binning)
+                        .set_draw_state_dedup(wave29_opt_enabled())
+                        .set_multi_draw_indirect(wave30_mdi_opt_enabled());
+                    if gfx_hoist_preamble_enabled() {
+                        let rings_va = st.ensure_rings_bo()?;
+                        builder
+                            .emit_preamble_and_rings(rings_va)
+                            .map_err(|e| format!("rp.emit_preamble_and_rings failed: {e}"))?;
+                    }
+                    builder
+                        .append_compute_blob(&comp_blob.dw)
+                        .map_err(|e| format!("rp.append_compute_blob failed: {e}"))?;
+                    let need_l1 = !comp_blob.ends_with_acquire_l1();
+                    builder
+                        .compute_to_gfx_barrier(!*comp_flushed, need_l1)
+                        .map_err(|e| format!("rp.compute_to_gfx_barrier failed: {e}"))?;
+                    for (pid, q) in pending_compute.take_all() {
+                        rp.pending_queries.push(pid, q);
+                    }
+                    *comp_blob = Blob::compute();
+                    comp_blob.acquire_all();
+                    *comp_has_work = false;
+                    *comp_flushed = false;
+                    rp.rp_builder = Some(builder);
+                } else {
+                    comp_blob.pad(8);
+                    st.submit_ib(&comp_blob.dw, ENGINE_COMPUTE, false)?;
+                    pending_compute.commit(|pid, q| st.mark_query_written(pid, q));
+                    *comp_blob = Blob::compute();
+                    comp_blob.acquire_all();
+                    *comp_has_work = false;
+                    *comp_flushed = false;
+                }
             }
             Self::apply_rp_pre_clears(st, rp, true)?;
             if !rp.pass_began {
@@ -5286,16 +5383,21 @@ mod hw {
                 let builder = rp.rp_builder.get_or_insert_with(|| {
                     let mut b = RenderPassBuilder::new();
                     b.set_rast_tune(gfx_rast_tune_enabled())
-                        .set_binning_enabled(gfx_binning_enabled())
+                        .set_binning_enabled(binning)
                         .set_draw_state_dedup(wave29_opt_enabled())
                         .set_multi_draw_indirect(wave30_mdi_opt_enabled());
                     b
                 });
                 builder
                     .set_rast_tune(gfx_rast_tune_enabled())
-                    .set_binning_enabled(gfx_binning_enabled())
+                    .set_binning_enabled(binning)
                     .set_draw_state_dedup(wave29_opt_enabled())
                     .set_multi_draw_indirect(wave30_mdi_opt_enabled());
+                if !rp.leading_timestamps.is_empty() && gfx_hoist_preamble_enabled() {
+                    builder
+                        .emit_preamble_and_rings(rings_va)
+                        .map_err(|e| format!("rp.emit_preamble_and_rings(leading) failed: {e}"))?;
+                }
                 for (va, pool_id, query) in rp.leading_timestamps.drain(..) {
                     builder
                         .write_timestamp(va)
@@ -5529,6 +5631,7 @@ mod hw {
             draw_bounds: Option<(u32, u32, bool, i32)>,
             comp_blob: &mut Blob,
             comp_has_work: &mut bool,
+            comp_flushed: &mut bool,
             pending_compute: &mut PendingQueryWrites,
         ) -> Result<(), String> {
             let gid = bound_graphics.ok_or("Draw without bound graphics pipeline")?;
@@ -5547,13 +5650,24 @@ mod hw {
                         (
                             c.vs_push_sgpr_offset,
                             c.ps_push_sgpr_offset,
+                            c.vs_inline_push_dwords,
+                            c.ps_inline_push_dwords,
+                            c.inline_push_dirty,
                             c.vs_base_vertex_sgpr_offset,
                             c.last_base_vertex,
                             c.last_verified_bounds,
                         )
                     });
-                if let Some((vs_push_off, ps_push_off, base_off_opt, last_bv, last_bounds)) =
-                    cached_hit
+                if let Some((
+                    vs_push_off,
+                    ps_push_off,
+                    vs_inline_dwords,
+                    ps_inline_dwords,
+                    inline_dirty,
+                    base_off_opt,
+                    last_bv,
+                    last_bounds,
+                )) = cached_hit
                 {
                     if let Some((vtx_count, inst_count, indexed, vertex_offset)) = draw_bounds {
                         let bounds_key = (
@@ -5586,10 +5700,14 @@ mod hw {
                             }
                         }
                     }
-                    let need_push = vs_push_off.is_some() || ps_push_off.is_some();
+                    let vs_needs_ring = vs_push_off.is_some() && vs_inline_dwords == 0;
+                    let ps_needs_ring = ps_push_off.is_some() && ps_inline_dwords == 0;
+                    let need_push_ring = vs_needs_ring || ps_needs_ring;
+                    let ring_stale = need_push_ring && (*push_dirty || last_push_va.is_none());
+                    let inline_stale =
+                        inline_dirty && (vs_inline_dwords > 0 || ps_inline_dwords > 0);
                     let dense_push = wave29_opt_enabled();
-                    let can_emit_push_in_place = !need_push
-                        || (!*push_dirty && last_push_va.is_some())
+                    let can_emit_push_in_place = !ring_stale
                         || has_push_ring_space(
                             *push_cursor,
                             *push_slot,
@@ -5599,7 +5717,7 @@ mod hw {
                             PUSH_RING_BYTES as usize,
                         );
                     if can_emit_push_in_place {
-                        let new_push_va = if need_push && (*push_dirty || last_push_va.is_none()) {
+                        let new_push_va = if ring_stale {
                             let (off, n) = alloc_push_ring_offset(
                                 push_cursor,
                                 push_slot,
@@ -5619,15 +5737,37 @@ mod hw {
                         let builder = rp.rp_builder.as_mut().expect("rp_builder active");
                         if let Some(va) = new_push_va {
                             let pair = [va as u32, (va >> 32) as u32];
-                            if let Some(off) = vs_push_off {
-                                builder
-                                    .set_vs_user_sgprs(off, &pair)
-                                    .map_err(|e| format!("fast set_vs_user_sgprs(push) failed: {e}"))?;
+                            if vs_needs_ring {
+                                if let Some(off) = vs_push_off {
+                                    builder
+                                        .set_vs_user_sgprs(off, &pair)
+                                        .map_err(|e| format!("fast set_vs_user_sgprs(push) failed: {e}"))?;
+                                }
                             }
-                            if let Some(off) = ps_push_off {
-                                builder
-                                    .set_ps_user_sgprs(off, &pair)
-                                    .map_err(|e| format!("fast set_ps_user_sgprs(push) failed: {e}"))?;
+                            if ps_needs_ring {
+                                if let Some(off) = ps_push_off {
+                                    builder
+                                        .set_ps_user_sgprs(off, &pair)
+                                        .map_err(|e| format!("fast set_ps_user_sgprs(push) failed: {e}"))?;
+                                }
+                            }
+                        }
+                        if inline_stale {
+                            if vs_inline_dwords > 0 {
+                                if let Some(off) = vs_push_off {
+                                    let words = pack_inline_push_words(push_data, vs_inline_dwords);
+                                    builder
+                                        .set_vs_user_sgprs(off, &words)
+                                        .map_err(|e| format!("fast set_vs_user_sgprs(inline push) failed: {e}"))?;
+                                }
+                            }
+                            if ps_inline_dwords > 0 {
+                                if let Some(off) = ps_push_off {
+                                    let words = pack_inline_push_words(push_data, ps_inline_dwords);
+                                    builder
+                                        .set_ps_user_sgprs(off, &words)
+                                        .map_err(|e| format!("fast set_ps_user_sgprs(inline push) failed: {e}"))?;
+                                }
                             }
                         }
                         if let Some(base_off) = base_off_opt {
@@ -5638,6 +5778,11 @@ mod hw {
                                 if let Some(ref mut c) = rp.cached_draw {
                                     c.last_base_vertex = base_vertex;
                                 }
+                            }
+                        }
+                        if inline_stale {
+                            if let Some(ref mut c) = rp.cached_draw {
+                                c.inline_push_dirty = false;
                             }
                         }
                         return Ok(());
@@ -5694,8 +5839,9 @@ mod hw {
                         (p.fs_func.clone(), p.fs_spirv.clone())
                     };
                     let want_w31_spill = rt_wave31_bvh_spill_enabled();
+                    let want_inline_push = inline_push_enabled();
                     let fs_key = isa_cache::compute_cache_key(
-                        b"graphics-fs-v5",
+                        b"graphics-fs-v6",
                         &[
                             &fs_spirv,
                             &[
@@ -5703,6 +5849,7 @@ mod hw {
                                 u8::from(want_ps_wave64),
                                 u8::from(want_ps_fma_mix),
                                 u8::from(want_w31_spill),
+                                u8::from(want_inline_push),
                             ],
                         ],
                     );
@@ -5719,6 +5866,7 @@ mod hw {
                                 ps_wave64: want_ps_wave64,
                                 ps_fma_mix: want_ps_fma_mix,
                                 rt_wave31_bvh_spill: want_w31_spill,
+                                inline_push_constants: want_inline_push,
                                 ..CompilerOptions::default()
                             },
                             fp16_mask,
@@ -5770,6 +5918,7 @@ mod hw {
                     rp,
                     comp_blob,
                     comp_has_work,
+                    comp_flushed,
                     pending_compute,
                 )?;
                 let wave_bytes = Scratch::wave_bytes(max_scratch_dwords, 32);
@@ -5785,7 +5934,8 @@ mod hw {
             }
             let rings_va = st.ensure_rings_bo()?;
 
-            let need_push = vs_abi.push || ps_abi.push;
+            let need_push = (vs_abi.push && vs_abi.inline_push_dwords == 0)
+                || (ps_abi.push && ps_abi.inline_push_dwords == 0);
             let push_va = if need_push {
                 if *push_dirty || last_push_va.is_none() {
                     let dense_push = wave29_opt_enabled();
@@ -5896,7 +6046,7 @@ mod hw {
                 Some(va)
             };
 
-            let vs_sgprs = build_vs_user_sgprs(
+            let vs_sgprs = build_vs_user_sgprs_with_push(
                 &vs_abi,
                 rings_va,
                 base_vertex,
@@ -5905,14 +6055,16 @@ mod hw {
                 &bound_desc.buffers,
                 vs_desc_va,
                 push_va,
+                push_data,
                 vb_va,
             )?;
-            let ps_sgprs = build_ps_user_sgprs(
+            let ps_sgprs = build_ps_user_sgprs_with_push(
                 &ps_abi,
                 rp.view_index,
                 &bound_desc.buffers,
                 ps_desc_va,
                 push_va,
+                push_data,
             )?;
 
             rp.dyn_state.apply_to(&mut gfx_state, static_depth_bias);
@@ -5938,6 +6090,9 @@ mod hw {
                 pipeline_id: gid,
                 vs_push_sgpr_offset: vs_push_sgpr_offset(&vs_abi),
                 ps_push_sgpr_offset: ps_push_sgpr_offset(&ps_abi),
+                vs_inline_push_dwords: vs_abi.inline_push_dwords,
+                ps_inline_push_dwords: ps_abi.inline_push_dwords,
+                inline_push_dirty: false,
                 vs_base_vertex_sgpr_offset: base_vtx_off,
                 last_base_vertex: base_vertex,
                 vb_bindings,
@@ -5951,6 +6106,7 @@ mod hw {
                 rp,
                 comp_blob,
                 comp_has_work,
+                comp_flushed,
                 pending_compute,
             )?;
             builder
@@ -6234,6 +6390,11 @@ mod hw {
                         push_data[offset..offset + payload.len()].copy_from_slice(payload);
                         push_high_water = push_high_water.max(offset + payload.len());
                         push_dirty = true;
+                        if let Some(ref mut rp) = active_rp {
+                            if let Some(ref mut c) = rp.cached_draw {
+                                c.inline_push_dirty = true;
+                            }
+                        }
                     }
                     FrameOp::BeginRenderPass => {
                         if active_rp.is_some() {
@@ -6257,7 +6418,9 @@ mod hw {
                                 &mut deferred_ts,
                             )?;
                         }
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                        if !(unified_comp_gfx_enabled() && comp_has_work) {
+                            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                        }
                         let parsed = parse_begin_render_pass(body)?;
                         let (color_ids, sample_count, width, height) = if parsed.target_image_id != 0 {
                             let tid = ResourceId(parsed.target_image_id);
@@ -6710,6 +6873,7 @@ mod hw {
                                     rp,
                                     &mut comp_blob,
                                     &mut comp_has_work,
+                                    &mut comp_flushed,
                                     &mut pending_compute_queries,
                                 )?;
                             }
@@ -6868,6 +7032,7 @@ mod hw {
                             Some((cmd.vertex_count, cmd.instance_count, false, 0)),
                             &mut comp_blob,
                             &mut comp_has_work,
+                            &mut comp_flushed,
                             &mut pending_compute_queries,
                         )?;
                         let builder = rp.rp_builder.as_mut().expect("rp_builder active");
@@ -6925,6 +7090,7 @@ mod hw {
                             Some((cmd.index_count, cmd.instance_count, true, cmd.vertex_offset)),
                             &mut comp_blob,
                             &mut comp_has_work,
+                            &mut comp_flushed,
                             &mut pending_compute_queries,
                         )?;
                         let builder = rp.rp_builder.as_mut().expect("rp_builder active");
@@ -6986,6 +7152,7 @@ mod hw {
                             None,
                             &mut comp_blob,
                             &mut comp_has_work,
+                            &mut comp_flushed,
                             &mut pending_compute_queries,
                         )?;
                         let builder = rp.rp_builder.as_mut().expect("rp_builder active");
@@ -7038,6 +7205,7 @@ mod hw {
                             None,
                             &mut comp_blob,
                             &mut comp_has_work,
+                            &mut comp_flushed,
                             &mut pending_compute_queries,
                         )?;
                         let builder = rp.rp_builder.as_mut().expect("rp_builder active");
@@ -7101,6 +7269,7 @@ mod hw {
                             None,
                             &mut comp_blob,
                             &mut comp_has_work,
+                            &mut comp_flushed,
                             &mut pending_compute_queries,
                         )?;
                         let builder = rp.rp_builder.as_mut().expect("rp_builder active");
@@ -7168,6 +7337,7 @@ mod hw {
                             None,
                             &mut comp_blob,
                             &mut comp_has_work,
+                            &mut comp_flushed,
                             &mut pending_compute_queries,
                         )?;
                         let builder = rp.rp_builder.as_mut().expect("rp_builder active");
@@ -7195,6 +7365,7 @@ mod hw {
                                 &mut rp,
                                 &mut comp_blob,
                                 &mut comp_has_work,
+                                &mut comp_flushed,
                                 &mut pending_compute_queries,
                             )?;
                         }
@@ -7318,7 +7489,7 @@ mod hw {
                         let use_wgp = wgp_mode_enabled()
                             && !uses_barrier
                             && (lds_bytes == 0 || (rt_wave24_opt_enabled() && lds_bytes <= 65_536));
-                        let push_va = if abi.push {
+                        let push_va = if abi.push && abi.inline_push_dwords == 0 {
                             if push_dirty || last_push_va.is_none() {
                                 let dense_push = wave29_opt_enabled();
                                 let (off, n) = match alloc_push_ring_offset(
@@ -7389,11 +7560,12 @@ mod hw {
                             let cmd = DispatchCmd::from_bytes(body).map_err(|e| e.to_string())?;
                             let groups = [cmd.group_count_x, cmd.group_count_y, cmd.group_count_z];
                             validate_dispatch_groups(groups, "Dispatch")?;
-                            let user_sgprs = build_compute_user_sgprs(
+                            let user_sgprs = build_compute_user_sgprs_with_push(
                                 &abi,
                                 &bound_desc.buffers,
                                 desc_table_va,
                                 push_va,
+                                &push_data,
                                 groups,
                             )?;
                             let scratch_key = scratch.map(|s| (s.va, s.wave_bytes, s.waves));
@@ -7438,11 +7610,12 @@ mod hw {
                             let groups = [cmd.group_x, cmd.group_y, cmd.group_z];
                             validate_dispatch_base(base, groups)?;
                             if !groups.contains(&0) {
-                                let user_sgprs = build_compute_user_sgprs(
+                                let user_sgprs = build_compute_user_sgprs_with_push(
                                     &abi,
                                     &bound_desc.buffers,
                                     desc_table_va,
                                     push_va,
+                                    &push_data,
                                     groups,
                                 )?;
                                 emit_dispatch_at(
@@ -7484,11 +7657,12 @@ mod hw {
                                     "DispatchIndirect offset unaligned or range < 12 bytes".into(),
                                 );
                             }
-                            let user_sgprs = build_compute_user_sgprs(
+                            let user_sgprs = build_compute_user_sgprs_with_push(
                                 &abi,
                                 &bound_desc.buffers,
                                 desc_table_va,
                                 push_va,
+                                &push_data,
                                 [0; 3],
                             )?;
                             dispatch_indirect(
@@ -9660,7 +9834,7 @@ mod hw {
                         }
                         validate_dispatch_groups([gx, gy, gz], "TraceRays")?;
 
-                        let push_va = if abi.push {
+                        let push_va = if abi.push && abi.inline_push_dwords == 0 {
                             if push_dirty || last_push_va.is_none() {
                                 let dense_push = wave29_opt_enabled();
                                 let (off, n) = match alloc_push_ring_offset(
@@ -9799,6 +9973,7 @@ mod hw {
                                     rp,
                                     &mut comp_blob,
                                     &mut comp_has_work,
+                                    &mut comp_flushed,
                                     &mut pending_compute_queries,
                                 )?;
                                 builder
@@ -9850,6 +10025,7 @@ mod hw {
                             rp,
                             &mut comp_blob,
                             &mut comp_has_work,
+                            &mut comp_flushed,
                             &mut pending_compute_queries,
                         )?;
                         builder
@@ -9880,6 +10056,7 @@ mod hw {
                             rp,
                             &mut comp_blob,
                             &mut comp_has_work,
+                            &mut comp_flushed,
                             &mut pending_compute_queries,
                         )?;
                         builder
@@ -10601,8 +10778,9 @@ mod hw {
             let want_w27 = rt_wave27_multibounce_opt_enabled();
             let want_w31_spill = rt_wave31_bvh_spill_enabled();
             let want_stream_nt = stream_nt_opt_enabled();
+            let want_inline_push = inline_push_enabled();
             let key = isa_cache::compute_cache_key(
-                b"compute-v5",
+                b"compute-v6",
                 &[
                     spirv,
                     &spec_key,
@@ -10613,6 +10791,7 @@ mod hw {
                         u8::from(want_w27),
                         u8::from(want_stream_nt),
                         u8::from(want_w31_spill),
+                        u8::from(want_inline_push),
                     ],
                 ],
             );
@@ -10635,6 +10814,7 @@ mod hw {
                         rt_wave27_opt: want_w27,
                         stream_nt_opt: want_stream_nt,
                         rt_wave31_bvh_spill: want_w31_spill,
+                        inline_push_constants: want_inline_push,
                         ..CompilerOptions::default()
                     },
                 )
@@ -10685,9 +10865,19 @@ mod hw {
             }
             let want_ps_wave64 = ps_wave64_enabled();
             let want_w31_spill = rt_wave31_bvh_spill_enabled();
+            let want_inline_push = inline_push_enabled();
             let fs_key = isa_cache::compute_cache_key(
-                b"graphics-fs-v5",
-                &[fs, &[0u8, u8::from(want_ps_wave64), 0u8, u8::from(want_w31_spill)]],
+                b"graphics-fs-v6",
+                &[
+                    fs,
+                    &[
+                        0u8,
+                        u8::from(want_ps_wave64),
+                        0u8,
+                        u8::from(want_w31_spill),
+                        u8::from(want_inline_push),
+                    ],
+                ],
             );
             let (fs_bin, mut fs_func, fs_f32_output_mask, ps_uses_kill) =
                 if let Some(hit) = isa_cache::lookup(&fs_key) {
@@ -10706,6 +10896,7 @@ mod hw {
                             ps_wave64: want_ps_wave64,
                             ps_fma_mix: false,
                             rt_wave31_bvh_spill: want_w31_spill,
+                            inline_push_constants: want_inline_push,
                             ..CompilerOptions::default()
                         },
                         0,
@@ -10725,8 +10916,16 @@ mod hw {
                 };
             let _ = &mut fs_func;
             let vs_key = isa_cache::compute_cache_key(
-                b"graphics-vs-v3",
-                &[vs, &attr_key, &[u8::from(fs_bin.ps_primitive_id), u8::from(want_w31_spill)]],
+                b"graphics-vs-v4",
+                &[
+                    vs,
+                    &attr_key,
+                    &[
+                        u8::from(fs_bin.ps_primitive_id),
+                        u8::from(want_w31_spill),
+                        u8::from(want_inline_push),
+                    ],
+                ],
             );
             let (vs_bin, vs_input_len) = if let Some(hit) = isa_cache::lookup(&vs_key) {
                 (hit.binary, hit.extra_u32 as usize)
@@ -10745,6 +10944,7 @@ mod hw {
                     fs_bin.ps_primitive_id,
                     &CompilerOptions {
                         rt_wave31_bvh_spill: want_w31_spill,
+                        inline_push_constants: want_inline_push,
                         ..CompilerOptions::default()
                     },
                 )
@@ -14923,6 +15123,91 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wave34_inline_push_user_sgprs_pack_layout_and_offsets() {
+        use super::super::direct_wave_a::{
+            build_vs_user_sgprs_with_push, vs_push_sgpr_offset,
+        };
+        use atrium_rdna4_compiler::Abi;
+        use std::collections::HashMap;
+
+        let mut push_bytes = [0u8; 16];
+        for (i, val) in [0x1122_3344u32, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff00]
+            .into_iter()
+            .enumerate()
+        {
+            push_bytes[i * 4..i * 4 + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        let vs_abi = Abi::from_parts(
+            atrium_gir::Stage::Vertex,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            true,
+            false,
+            false,
+            false,
+            false,
+            2,
+            false,
+            Vec::new(),
+        )
+        .with_inline_push_dwords(4);
+        assert_eq!(vs_abi.push_user_sgprs_usize(), 4);
+        let vs_sgprs = build_vs_user_sgprs_with_push(
+            &vs_abi,
+            0x2000_0000,
+            0,
+            0,
+            0,
+            &HashMap::new(),
+            None,
+            None,
+            &push_bytes,
+            None,
+        )
+        .unwrap();
+        let off = vs_push_sgpr_offset(&vs_abi).unwrap() as usize;
+        assert_eq!(
+            &vs_sgprs[off..off + 4],
+            &[0x1122_3344u32, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff00]
+        );
+
+        let cs_abi = Abi::from_parts(
+            atrium_gir::Stage::Compute,
+            vec![(0, 0)],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            true,
+            true,
+            false,
+            false,
+            false,
+            0,
+            false,
+            Vec::new(),
+        )
+        .with_inline_push_dwords(1);
+        let mut cmap = HashMap::new();
+        cmap.insert((0, 0), 0x8000_0000_1000u64);
+        let cs_sgprs = build_compute_user_sgprs_with_push(
+            &cs_abi,
+            &cmap,
+            None,
+            None,
+            &0x3f80_0000u32.to_le_bytes(),
+            [7, 1, 1],
+        )
+        .unwrap();
+        assert_eq!(cs_abi.push_sgpr(), Some(2));
+        assert_eq!(cs_abi.num_workgroups_sgpr(), Some(3));
+        assert_eq!(cs_sgprs, vec![0x1000, 0x8000, 0x3f80_0000, 7, 1, 1]);
     }
 
     #[test]

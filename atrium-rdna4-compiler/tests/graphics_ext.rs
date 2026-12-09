@@ -1074,3 +1074,56 @@ fn fragment_sample_mask_output_exports_mrtz_channel_2() {
     let text = listing(&bin.code);
     assert!(!text.contains('<'), "decode error:\n{text}");
 }
+
+#[test]
+fn inline_push_constants_vs_uses_user_sgprs_without_smem_load() {
+    use atrium_gir::{
+        Function, Inst, Node, Op, Output, OutputKind, Scalar, Space, Stage, Ty,
+    };
+    let mut f = Function {
+        name: "inline_push_vs".into(),
+        stage: Stage::Vertex,
+        inputs: vec![],
+        outputs: vec![Output {
+            kind: OutputKind::Position,
+            ty: Ty::V(Scalar::F32, 4),
+        }],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 16,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        body: vec![],
+    };
+    let c0 = f.new_value(Ty::I32);
+    let pc = f.new_value(Ty::V(Scalar::F32, 4));
+    f.body.push(Node::Inst(Inst {
+        result: Some(c0),
+        op: Op::Const(0),
+    }));
+    f.body.push(Node::Inst(Inst {
+        result: Some(pc),
+        op: Op::Load(Space::Push, c0),
+    }));
+    f.body.push(Node::Inst(Inst {
+        result: None,
+        op: Op::Export(vec![pc]),
+    }));
+    f.body.push(Node::Inst(Inst {
+        result: None,
+        op: Op::Return,
+    }));
+    let opts = atrium_rdna4_compiler::Options {
+        inline_push_constants: true,
+        ..Default::default()
+    };
+    let bin = atrium_rdna4_compiler::compile_with(&f, &opts).expect("compile inline push VS");
+    assert_eq!(bin.abi.inline_push_dwords, 4);
+    assert!(bin.abi.user_sgprs() <= 16);
+    let text = listing(&bin.code);
+    assert!(!text.contains("S_LOAD"), "unexpected SMEM load:\n{text}");
+    assert!(!text.contains('<'), "decode error:\n{text}");
+}

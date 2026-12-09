@@ -1981,6 +1981,31 @@ pub(crate) fn attr_ring_descriptor(rings_va: u64, vs_params: u8) -> [u32; 4] {
     ]
 }
 
+/// Pack up to `dwords` (`1..=8`) little-endian `u32` words from raw push bytes (zero-padded).
+pub(crate) fn pack_inline_push_words(push_bytes: &[u8], dwords: u8) -> Vec<u32> {
+    let mut words = Vec::with_capacity(usize::from(dwords));
+    for i in 0..usize::from(dwords) {
+        let base = i * 4;
+        let w = if base + 4 <= push_bytes.len() {
+            u32::from_le_bytes([
+                push_bytes[base],
+                push_bytes[base + 1],
+                push_bytes[base + 2],
+                push_bytes[base + 3],
+            ])
+        } else {
+            let mut tmp = [0u8; 4];
+            if base < push_bytes.len() {
+                let avail = push_bytes.len() - base;
+                tmp[..avail].copy_from_slice(&push_bytes[base..]);
+            }
+            u32::from_le_bytes(tmp)
+        };
+        words.push(w);
+    }
+    words
+}
+
 /// Pack VS user SGPRs (`SPI_SHADER_USER_DATA_GS_0..15`, max 16 dwords).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_vs_user_sgprs(
@@ -1992,6 +2017,34 @@ pub(crate) fn build_vs_user_sgprs(
     buffers: &HashMap<(u32, u32), u64>,
     desc_table_va: Option<u64>,
     push_va: Option<u64>,
+    vb_single_or_table_va: Option<u64>,
+) -> Result<Vec<u32>, String> {
+    build_vs_user_sgprs_with_push(
+        abi,
+        rings_va,
+        base_vertex,
+        base_instance,
+        view_index,
+        buffers,
+        desc_table_va,
+        push_va,
+        &[],
+        vb_single_or_table_va,
+    )
+}
+
+/// Pack VS user SGPRs with raw push bytes for inline user-SGPR push constants.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_vs_user_sgprs_with_push(
+    abi: &Abi,
+    rings_va: u64,
+    base_vertex: u32,
+    base_instance: u32,
+    view_index: u32,
+    buffers: &HashMap<(u32, u32), u64>,
+    desc_table_va: Option<u64>,
+    push_va: Option<u64>,
+    push_bytes: &[u8],
     vb_single_or_table_va: Option<u64>,
 ) -> Result<Vec<u32>, String> {
     let mut sgprs = Vec::with_capacity(abi.user_sgprs() as usize);
@@ -2022,7 +2075,9 @@ pub(crate) fn build_vs_user_sgprs(
             sgprs.push((va >> 32) as u32);
         }
     }
-    if abi.push {
+    if abi.inline_push_dwords > 0 {
+        sgprs.extend(pack_inline_push_words(push_bytes, abi.inline_push_dwords));
+    } else if abi.push {
         let va = push_va.ok_or_else(|| "VS requires push constants".to_string())?;
         sgprs.push(va as u32);
         sgprs.push((va >> 32) as u32);
@@ -2050,6 +2105,18 @@ pub(crate) fn build_ps_user_sgprs(
     desc_table_va: Option<u64>,
     push_va: Option<u64>,
 ) -> Result<Vec<u32>, String> {
+    build_ps_user_sgprs_with_push(abi, view_index, buffers, desc_table_va, push_va, &[])
+}
+
+/// Pack PS user SGPRs with raw push bytes for inline user-SGPR push constants.
+pub(crate) fn build_ps_user_sgprs_with_push(
+    abi: &Abi,
+    view_index: u32,
+    buffers: &HashMap<(u32, u32), u64>,
+    desc_table_va: Option<u64>,
+    push_va: Option<u64>,
+    push_bytes: &[u8],
+) -> Result<Vec<u32>, String> {
     let mut sgprs = Vec::with_capacity(abi.user_sgprs() as usize);
     if abi.view_index {
         sgprs.push(view_index);
@@ -2069,7 +2136,9 @@ pub(crate) fn build_ps_user_sgprs(
             sgprs.push((va >> 32) as u32);
         }
     }
-    if abi.push {
+    if abi.inline_push_dwords > 0 {
+        sgprs.extend(pack_inline_push_words(push_bytes, abi.inline_push_dwords));
+    } else if abi.push {
         let va = push_va.ok_or_else(|| "PS requires push constants".to_string())?;
         sgprs.push(va as u32);
         sgprs.push((va >> 32) as u32);

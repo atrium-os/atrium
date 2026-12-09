@@ -75,6 +75,9 @@ pub struct Abi {
     pub descriptor_arrays: Vec<atrium_gir::DescriptorArrayDecl>,
     /// The kernel reads push constants.
     pub push: bool,
+    /// When `> 0`, push constants (`1..=8` dwords) are passed inline directly in
+    /// user SGPRs starting at `push_sgpr()` instead of a 64-bit `push_va` pointer.
+    pub inline_push_dwords: u8,
     /// Compute shader: reads `NumWorkgroups` (three user SGPRs after `push`).
     pub num_workgroups: bool,
     /// Vertex shader: reads `Builtin::DrawIndex` (`base_vertex_sgpr() + 2`).
@@ -133,6 +136,7 @@ impl Abi {
             accel_structs: f.accel_structs(),
             descriptor_arrays,
             push: f.push_bytes > 0,
+            inline_push_dwords: 0,
             num_workgroups,
             draw_index,
             view_index,
@@ -174,6 +178,22 @@ impl Abi {
         self.vertex_attributes = attrs;
         self
     }
+    /// Use inline user-SGPR push constants (`1..=8` dwords) when `push` is enabled.
+    pub fn with_inline_push_dwords(mut self, dwords: u8) -> Self {
+        self.inline_push_dwords = dwords;
+        if dwords > 0 {
+            self.push = true;
+        }
+        self
+    }
+    /// Number of user SGPRs consumed by push constants (inline dwords or 64-bit pointer).
+    pub fn push_user_sgprs_usize(&self) -> usize {
+        if self.inline_push_dwords > 0 {
+            usize::from(self.inline_push_dwords)
+        } else {
+            2 * usize::from(self.push)
+        }
+    }
     /// Construct an [`Abi`] from all fields (used by deserializing pipeline caches).
     #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
@@ -200,6 +220,7 @@ impl Abi {
             accel_structs,
             descriptor_arrays,
             push,
+            inline_push_dwords: 0,
             num_workgroups,
             draw_index,
             view_index,
@@ -340,7 +361,7 @@ impl Abi {
                 usize::from(self.user_base())
                     + usize::from(self.fixed_user())
                     + self.buf_user_sgprs_usize()
-                    + 2 * usize::from(self.push),
+                    + self.push_user_sgprs_usize(),
             )
             .unwrap_or(u8::MAX)
         })
@@ -353,7 +374,7 @@ impl Abi {
                 usize::from(self.user_base())
                     + usize::from(self.fixed_user())
                     + self.buf_user_sgprs_usize()
-                    + 2 * usize::from(self.push),
+                    + self.push_user_sgprs_usize(),
             )
             .unwrap_or(u8::MAX)
         })
@@ -362,7 +383,7 @@ impl Abi {
     pub fn user_sgprs_usize(&self) -> usize {
         usize::from(self.fixed_user())
             + self.buf_user_sgprs_usize()
-            + 2 * usize::from(self.push)
+            + self.push_user_sgprs_usize()
             + 3 * usize::from(self.num_workgroups)
             + 2 * usize::from(!self.vertex_attributes.is_empty())
     }
@@ -396,7 +417,7 @@ impl Abi {
                 usize::from(self.user_base())
                     + usize::from(self.fixed_user())
                     + self.buf_user_sgprs_usize()
-                    + 2 * usize::from(self.push),
+                    + self.push_user_sgprs_usize(),
             )
             .unwrap_or(u8::MAX)
         })
@@ -547,6 +568,9 @@ pub struct Options {
     /// When `true` alongside `rt_fast_traversal`, overflow deep BVH node pushes past the
     /// compact LDS stack into per-lane scratch (`ATRIUM_RDNA4_WAVE31_BVH_SPILL`).
     pub rt_wave31_bvh_spill: bool,
+    /// When `true`, pass eligible small push-constant blocks (`<= 32` bytes, 32-bit aligned
+    /// scalar/vector `f32`/`i32` loads) inline in user SGPRs instead of a 64-bit `push_va` pointer.
+    pub inline_push_constants: bool,
 }
 
 impl Default for Options {
@@ -562,6 +586,7 @@ impl Default for Options {
             stream_nt_opt: true,
             rt_wave27_opt: true,
             rt_wave31_bvh_spill: true,
+            inline_push_constants: false,
         }
     }
 }
@@ -597,15 +622,118 @@ pub fn compile_with_abi(f: &Function, o: &Options, abi: Abi) -> Result<Binary, E
     compile_with_abi_fp16(f, o, abi, 0)
 }
 
+fn eligible_inline_push_dwords(f: &Function, base_abi: &Abi) -> u8 {
+    use atrium_gir::{Node, Op, Scalar, Space};
+    if !matches!(f.stage, Stage::Vertex | Stage::Fragment | Stage::Compute)
+        || !base_abi.push
+        || f.push_bytes == 0
+        || f.push_bytes > 32
+        || (f.push_bytes % 4) != 0
+    {
+        return 0;
+    }
+    let push_dwords = f.push_bytes / 4;
+    let mut consts: std::collections::HashMap<atrium_gir::ValueId, u32> =
+        std::collections::HashMap::new();
+    fn collect_consts(
+        region: &atrium_gir::Region,
+        consts: &mut std::collections::HashMap<atrium_gir::ValueId, u32>,
+    ) {
+        for n in region {
+            match n {
+                Node::Inst(inst) => {
+                    if let (Some(res), Op::Const(v)) = (inst.result, &inst.op) {
+                        consts.insert(res, *v);
+                    }
+                }
+                Node::If { then, els, .. } => {
+                    collect_consts(then, consts);
+                    collect_consts(els, consts);
+                }
+                Node::Loop { body, .. } => {
+                    collect_consts(body, consts);
+                }
+            }
+        }
+    }
+    fn check_push_loads(
+        f: &Function,
+        region: &atrium_gir::Region,
+        consts: &std::collections::HashMap<atrium_gir::ValueId, u32>,
+        push_dwords: u32,
+    ) -> bool {
+        for n in region {
+            match n {
+                Node::Inst(inst) => {
+                    if let Op::Load(Space::Push, off) = inst.op {
+                        let Some(&byte_off) = consts.get(&off) else {
+                            return false;
+                        };
+                        let Some(res) = inst.result else {
+                            return false;
+                        };
+                        let ty = f.ty(res);
+                        if (byte_off % 4) != 0
+                            || !matches!(ty.scalar(), Scalar::F32 | Scalar::I32)
+                        {
+                            return false;
+                        }
+                        let word_off = byte_off / 4;
+                        let Ok(comps) = u32::try_from(ty.comps()) else {
+                            return false;
+                        };
+                        if word_off
+                            .checked_add(comps)
+                            .is_none_or(|end| end > push_dwords)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                Node::If { then, els, .. } => {
+                    if !check_push_loads(f, then, consts, push_dwords)
+                        || !check_push_loads(f, els, consts, push_dwords)
+                    {
+                        return false;
+                    }
+                }
+                Node::Loop { body, .. } => {
+                    if !check_push_loads(f, body, consts, push_dwords) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+    collect_consts(&f.body, &mut consts);
+    if !check_push_loads(f, &f.body, &consts, push_dwords) {
+        return 0;
+    }
+    let d = push_dwords as u8;
+    let candidate = base_abi.clone().with_inline_push_dwords(d);
+    if candidate.user_sgprs_usize() <= 16 {
+        d
+    } else {
+        0
+    }
+}
+
 /// Compile `f` using an explicit [`Abi`] and a fragment FP16 export mask (`bit n`
 /// packs `OutputKind::Location(n)` as 2×f16 for `SPI_SHADER_FP16_ABGR`).
 pub fn compile_with_abi_fp16(
     f: &Function,
     o: &Options,
-    abi: Abi,
+    mut abi: Abi,
     fp16_export_mask: u8,
 ) -> Result<Binary, Error> {
     atrium_gir::verify::verify(f).map_err(|e| Error::Internal(format!("invalid GIR: {e:?}")))?;
+    if o.inline_push_constants && abi.inline_push_dwords == 0 {
+        let d = eligible_inline_push_dwords(f, &abi);
+        if d > 0 {
+            abi.inline_push_dwords = d;
+        }
+    }
     if f.workgroup_bytes > 64 * 1024 {
         return Err(Error::Unsupported("more than 64 KiB of workgroup memory".into()));
     }

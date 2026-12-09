@@ -1717,6 +1717,36 @@ impl RenderPassBuilder {
         Ok(self)
     }
 
+    /// Append PM4 compute-queue packets (`Blob::compute()`) to the GFX IB before
+    /// `begin_render_pass` so compute-to-graphics chains execute in one submission.
+    pub fn append_compute_blob(&mut self, comp_dw: &[u32]) -> Result<&mut Self, &'static str> {
+        if self.in_render_pass || self.pass_ended {
+            return Err("append_compute_blob called after render pass began");
+        }
+        self.g.0.dw.extend_from_slice(comp_dw);
+        Ok(self)
+    }
+
+    /// Synchronize prior inline compute packets with subsequent graphics work inside
+    /// the same GFX IB (`CS_PARTIAL_FLUSH` if needed + scoped per-WGP `ACQUIRE_MEM`
+    /// `acquire_l1` if needed).
+    pub fn compute_to_gfx_barrier(
+        &mut self,
+        need_cs_flush: bool,
+        need_l1_acquire: bool,
+    ) -> Result<&mut Self, &'static str> {
+        if self.in_render_pass || self.pass_ended {
+            return Err("compute_to_gfx_barrier called after render pass began");
+        }
+        if need_cs_flush {
+            self.g.0.cs_partial_flush();
+        }
+        if need_l1_acquire {
+            self.g.0.acquire_l1();
+        }
+        Ok(self)
+    }
+
     /// Begin a render pass: emit GFX12 preamble, NGG rings, color targets (`CB_COLOR0..3`),
     /// and depth/stencil targets (`DB_*`).
     pub fn begin_render_pass(&mut self, desc: &RenderPassDesc) -> Result<&mut Self, &'static str> {
@@ -6314,5 +6344,97 @@ mod tests {
         let mut bad_rp = RenderPassBuilder::new();
         bad_rp.begin_render_pass(&desc).unwrap();
         assert!(bad_rp.set_pipeline(&bad_pipe).is_err());
+    }
+
+    #[test]
+    fn wave34_append_compute_blob_and_barrier_before_render_pass() {
+        let mut comp = crate::Blob::compute();
+        comp.acquire_all();
+        comp.set_sh(crate::regs::COMPUTE_PGM_LO, &[0x1234, 0]);
+        comp.packet(op::DISPATCH_DIRECT, &[1, 1, 1, 0x21]);
+
+        let desc = RenderPassDesc {
+            rings_va: RING_ALIGN,
+            width: 64,
+            height: 64,
+            color_attachments: vec![ColorAttachment {
+                va: 0x20_0000,
+                width: 64,
+                height: 64,
+                pitch_bytes: 256,
+                format: ColorFormat::Rgba8Unorm,
+                sample_count: 1,
+                tiled_64kb: false,
+            }],
+            depth_stencil: None,
+            sample_count: 1,
+        };
+        assert!(!comp.ends_with_acquire_l1());
+        let mut rp = RenderPassBuilder::new();
+        rp.emit_preamble_and_rings(RING_ALIGN)
+            .unwrap()
+            .append_compute_blob(&comp.dw)
+            .unwrap()
+            .compute_to_gfx_barrier(true, true)
+            .unwrap()
+            .begin_render_pass(&desc)
+            .unwrap()
+            .set_viewport_scissor(Viewport::full(64, 64), Scissor::full(64, 64))
+            .unwrap()
+            .set_pipeline(&base_pipeline())
+            .unwrap()
+            .draw(3, 1, 0, 0)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw = rp.into_dwords().unwrap();
+        let mut pkts = Vec::new();
+        let mut rest = dw.as_slice();
+        while let Some((&h, tail)) = rest.split_first() {
+            assert_eq!(h >> 30, 3);
+            let is_compute = (h & 2) == 2;
+            let count = ((h >> 16) & 0x3fff) as usize + 1;
+            let (payload, next) = tail.split_at(count);
+            pkts.push(((h >> 8) & 255, is_compute, payload));
+            rest = next;
+        }
+        let pos_dispatch = pkts
+            .iter()
+            .position(|(o, is_comp, _)| *o == op::DISPATCH_DIRECT && *is_comp)
+            .unwrap();
+        let pos_cs_flush = pkts
+            .iter()
+            .position(|(o, is_comp, b)| {
+                *o == op::EVENT_WRITE && !*is_comp && b.first() == Some(&(0x07 | (4 << 8)))
+            })
+            .unwrap();
+        let pos_acquire = pkts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (o, is_comp, _))| (*o == op::ACQUIRE_MEM && !*is_comp).then_some(i))
+            .find(|&i| i > pos_cs_flush)
+            .unwrap();
+        assert_eq!(pkts[pos_acquire].2.last().copied(), Some((1 << 7) | (1 << 8) | (1 << 9)));
+        let pos_draw = pkts
+            .iter()
+            .position(|(o, is_comp, _)| *o == op::DRAW_INDEX_AUTO && !*is_comp)
+            .unwrap();
+        assert!(pos_dispatch < pos_cs_flush);
+        assert!(pos_cs_flush < pos_acquire);
+        assert!(pos_acquire < pos_draw);
+
+        let mut comp_flushed = comp.clone();
+        comp_flushed.acquire_l1();
+        assert!(comp_flushed.ends_with_acquire_l1());
+        let mut rp_noop = RenderPassBuilder::new();
+        rp_noop.append_compute_blob(&comp_flushed.dw).unwrap();
+        let len_before = rp_noop.g.0.dw.len();
+        rp_noop.compute_to_gfx_barrier(false, false).unwrap();
+        assert_eq!(rp_noop.g.0.dw.len(), len_before);
+
+        let mut after_begin = RenderPassBuilder::new();
+        after_begin.begin_render_pass(&desc).unwrap();
+        assert!(after_begin.append_compute_blob(&comp.dw).is_err());
+        assert!(after_begin.compute_to_gfx_barrier(true, true).is_err());
     }
 }

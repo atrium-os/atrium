@@ -236,6 +236,16 @@ impl Blob {
         self.packet(op::ACQUIRE_MEM, &[0, 0xffff_ffff, 0x00ff_ffff, 0, 0, 0xa, gcr])
     }
 
+    /// Returns true if this blob's last PM4 packet is [`Blob::acquire_l1`].
+    pub fn ends_with_acquire_l1(&self) -> bool {
+        const GLK_INV: u32 = 1 << 7;
+        const GLV_INV: u32 = 1 << 8;
+        const GL1_INV: u32 = 1 << 9;
+        let gcr = GLK_INV | GLV_INV | GL1_INV;
+        let h = self.header(op::ACQUIRE_MEM, 7);
+        self.dw.ends_with(&[h, 0, 0xffff_ffff, 0x00ff_ffff, 0, 0, 0xa, gcr])
+    }
+
     /// Write back dirty L2/MALL lines to memory at IB end so host CPU reads
     /// observe GPU writes without invalidating live shader L2/I$ state mid-IB.
     pub fn wb_l2(&mut self) -> &mut Self {

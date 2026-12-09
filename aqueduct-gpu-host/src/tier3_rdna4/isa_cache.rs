@@ -135,6 +135,8 @@ struct SerAbi {
     accel_structs: Vec<(u32, u32)>,
     descriptor_arrays: Vec<SerDescArrayDecl>,
     push: bool,
+    #[serde(default)]
+    inline_push_dwords: u8,
     num_workgroups: bool,
     draw_index: bool,
     view_index: bool,
@@ -170,6 +172,7 @@ impl From<&Abi> for SerAbi {
                 })
                 .collect(),
             push: a.push,
+            inline_push_dwords: a.inline_push_dwords,
             num_workgroups: a.num_workgroups,
             draw_index: a.draw_index,
             view_index: a.view_index,
@@ -240,6 +243,7 @@ impl From<SerAbi> for Abi {
             attrs,
         )
         .with_buffer_sizes(s.buffer_sizes)
+        .with_inline_push_dwords(s.inline_push_dwords)
     }
 }
 
