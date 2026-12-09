@@ -40,11 +40,11 @@
 #include <sys/bus.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
-#include <sys/malloc.h>
 #include <sys/mutex.h>
 #include <sys/sx.h>
 #include <sys/smp.h>
 #include <sys/pcpu.h>
+#include <sys/uio.h>
 #include <sys/libkern.h>
 #include <machine/atomic.h>
 
@@ -55,13 +55,14 @@
 
 #include "tessera_crypt_ocf.h"
 
-static MALLOC_DEFINE(M_TESSERA_CRYPT, "tessera_crypt", "Tessera OCF buffers");
-
 #define OCF_SLOTS_MAX 16
 
 struct ocf_slot {
 	struct sx        lock;
+	struct mtx       wait_lock;
 	crypto_session_t gcm, cp, cbc;
+	volatile int     done;
+	volatile int     waiting;
 };
 
 static struct ocf_slot ocf_slots[OCF_SLOTS_MAX];
@@ -104,46 +105,46 @@ ocf_slot_session(const struct ocf_slot *sl, int which)
 	}
 }
 
-struct ocf_wait {
-	struct mtx lock;
-	int        done;
-};
-
 static int
 ocf_cb(struct cryptop *crp)
 {
-	struct ocf_wait *w = crp->crp_opaque;
+	struct ocf_slot *sl = crp->crp_opaque;
 
-	mtx_lock(&w->lock);
-	w->done = 1;
-	mtx_unlock(&w->lock);
-	wakeup(w);
+	atomic_store_rel_int(&sl->done, 1);
+	atomic_thread_fence_seq_cst();
+	if (atomic_load_acq_int(&sl->waiting) != 0) {
+		mtx_lock(&sl->wait_lock);
+		wakeup(sl);
+		mtx_unlock(&sl->wait_lock);
+	}
 	return (0);
 }
 
-/* Dispatch and wait; the OCF errno (0, EBADMSG on a tag mismatch, ...). */
+/* Dispatch and wait; skip mutex/wakeup completely when the driver completes
+ * synchronously inside crypto_dispatch() (`CRYPTO_F_CBIFSYNC`). */
 static int
-ocf_run(struct cryptop *crp)
+ocf_run(struct ocf_slot *sl, struct cryptop *crp)
 {
-	struct ocf_wait w;
 	int error;
 
-	/* Zeroed first: mtx_init on stack garbage panics an INVARIANTS kernel
-	 * ("already initialized") when an old lock's bits are still there. */
-	bzero(&w, sizeof(w));
-	mtx_init(&w.lock, "tessera_ocf", NULL, MTX_DEF);
 	crp->crp_callback = ocf_cb;
-	crp->crp_opaque = &w;
+	crp->crp_opaque = sl;
 	crp->crp_flags |= CRYPTO_F_CBIFSYNC;
 	for (;;) {
-		w.done = 0;
+		sl->waiting = 0;
+		atomic_store_rel_int(&sl->done, 0);
 		error = crypto_dispatch(crp);
 		if (error != 0)
 			break;
-		mtx_lock(&w.lock);
-		while (!w.done)
-			mtx_sleep(&w, &w.lock, 0, "tsocf", 0);
-		mtx_unlock(&w.lock);
+		if (atomic_load_acq_int(&sl->done) == 0) {
+			mtx_lock(&sl->wait_lock);
+			atomic_store_rel_int(&sl->waiting, 1);
+			atomic_thread_fence_seq_cst();
+			while (atomic_load_acq_int(&sl->done) == 0)
+				mtx_sleep(sl, &sl->wait_lock, 0, "tsocf", 0);
+			sl->waiting = 0;
+			mtx_unlock(&sl->wait_lock);
+		}
 		if (crp->crp_etype == EAGAIN) {
 			/* the driver went away and OCF moved the session */
 			crp->crp_etype = 0;
@@ -152,7 +153,6 @@ ocf_run(struct cryptop *crp)
 		error = crp->crp_etype;
 		break;
 	}
-	mtx_destroy(&w.lock);
 	return (error);
 }
 
@@ -160,30 +160,29 @@ static int
 ocf_aes256_ecb(const uint8_t key[32], const uint8_t *in, uint8_t *out,
     size_t nblocks)
 {
-	uint8_t blk[16];
+	struct cryptop crp;
+	struct ocf_slot *sl;
 	int error = 0;
 
 	if (!ocf_ready)
 		return (TESSERA_ENOTIMPL);
-	struct ocf_slot *sl = ocf_slot_get();
+	sl = ocf_slot_get();
 	for (size_t i = 0; i < nblocks && error == 0; i++) {
-		struct cryptop *crp = crypto_getreq(sl->cbc, M_WAITOK);
-
-		memcpy(blk, in + 16 * i, 16);
-		crp->crp_op = CRYPTO_OP_ENCRYPT;
-		crp->crp_flags = CRYPTO_F_IV_SEPARATE;
-		memset(crp->crp_iv, 0, 16);
-		crp->crp_cipher_key = key;
-		crypto_use_buf(crp, blk, 16);
-		crp->crp_payload_start = 0;
-		crp->crp_payload_length = 16;
-		error = ocf_run(crp);
-		crypto_freereq(crp);
-		if (error == 0)
-			memcpy(out + 16 * i, blk, 16);
+		crypto_initreq(&crp, sl->cbc);
+		crp.crp_op = CRYPTO_OP_ENCRYPT;
+		crp.crp_flags = CRYPTO_F_IV_SEPARATE;
+		memset(crp.crp_iv, 0, 16);
+		crp.crp_cipher_key = key;
+		crypto_use_buf(&crp, __DECONST(void *, in + 16 * i), 16);
+		if (in != out)
+			crypto_use_output_buf(&crp, out + 16 * i, 16);
+		crp.crp_payload_start = 0;
+		crp.crp_payload_length = 16;
+		error = ocf_run(sl, &crp);
+		crypto_destroyreq(&crp);
 	}
 	ocf_slot_put(sl);
-	explicit_bzero(blk, sizeof blk);
+	explicit_bzero(&crp, sizeof(crp));
 	return (error == 0 ? TESSERA_OK : TESSERA_EIO);
 }
 
@@ -198,34 +197,19 @@ ocf_aead_session(uint32_t alg)
 	}
 }
 
-/* One AEAD request over tmp = payload[len] | tag[16], on a slot of its own
- * for the whole request (see the top of this file). */
-static int
-ocf_aead(int which, int op, const uint8_t key[32],
-    const uint8_t nonce[12], const uint8_t *aad, size_t aad_len,
-    uint8_t *tmp, size_t len)
+static void
+ocf_aead_prep(struct cryptop *crp, int op, const uint8_t key[32],
+    const uint8_t nonce[12], const uint8_t *aad, size_t aad_len, size_t len)
 {
-	struct cryptop *crp;
-	int error;
-
-	if (len > INT_MAX - 16 || aad_len > INT_MAX)
-		return (EFBIG);
-	struct ocf_slot *sl = ocf_slot_get();
-	crp = crypto_getreq(ocf_slot_session(sl, which), M_WAITOK);
 	crp->crp_op = op;
 	crp->crp_flags = CRYPTO_F_IV_SEPARATE;
 	memcpy(crp->crp_iv, nonce, 12);
 	crp->crp_cipher_key = key;
-	crypto_use_buf(crp, tmp, (int)len + 16);
 	crp->crp_aad = aad_len > 0 ? __DECONST(void *, aad) : NULL;
 	crp->crp_aad_length = (int)aad_len;
 	crp->crp_payload_start = 0;
 	crp->crp_payload_length = (int)len;
 	crp->crp_digest_start = (int)len;
-	error = ocf_run(crp);
-	crypto_freereq(crp);
-	ocf_slot_put(sl);
-	return (error);
 }
 
 static int
@@ -234,24 +218,49 @@ ocf_seal(uint32_t alg, const uint8_t key[32], const uint8_t nonce[12],
     uint8_t *ct, uint8_t tag[16])
 {
 	int s = ocf_aead_session(alg);
-	uint8_t *tmp;
+	struct cryptop crp;
+	struct iovec out_iov[2];
+	struct uio out_uio;
+	struct ocf_slot *sl;
 	int error;
 
 	if (!ocf_ready)
 		return (TESSERA_ENOTIMPL);
 	if (s < 0)
 		return (TESSERA_EINCOMPAT);
-	tmp = malloc(len + 16, M_TESSERA_CRYPT, M_WAITOK);
-	if (len > 0)
-		memcpy(tmp, pt, len);
-	error = ocf_aead(s, CRYPTO_OP_ENCRYPT | CRYPTO_OP_COMPUTE_DIGEST, key,
-	    nonce, aad, aad_len, tmp, len);
-	if (error == 0) {
-		if (len > 0)
-			memcpy(ct, tmp, len);
-		memcpy(tag, tmp + len, 16);
+	if (len > INT_MAX - 16 || aad_len > INT_MAX)
+		return (TESSERA_ETOOBIG);
+
+	memset(&out_uio, 0, sizeof(out_uio));
+	if (len > 0) {
+		out_iov[0].iov_base = ct;
+		out_iov[0].iov_len = len;
+		out_iov[1].iov_base = tag;
+		out_iov[1].iov_len = 16;
+		out_uio.uio_iovcnt = 2;
+	} else {
+		out_iov[0].iov_base = tag;
+		out_iov[0].iov_len = 16;
+		out_uio.uio_iovcnt = 1;
 	}
-	zfree(tmp, M_TESSERA_CRYPT);
+	out_uio.uio_iov = out_iov;
+	out_uio.uio_resid = (ssize_t)(len + 16);
+	out_uio.uio_segflg = UIO_SYSSPACE;
+	out_uio.uio_rw = UIO_WRITE;
+
+	sl = ocf_slot_get();
+	crypto_initreq(&crp, ocf_slot_session(sl, s));
+	ocf_aead_prep(&crp, CRYPTO_OP_ENCRYPT | CRYPTO_OP_COMPUTE_DIGEST,
+	    key, nonce, aad, aad_len, len);
+	if (len > 0 && pt != ct) {
+		crypto_use_buf(&crp, __DECONST(void *, pt), (int)len);
+		crypto_use_output_uio(&crp, &out_uio);
+	} else {
+		crypto_use_uio(&crp, &out_uio);
+	}
+	error = ocf_run(sl, &crp);
+	crypto_destroyreq(&crp);
+	ocf_slot_put(sl);
 	return (error == 0 ? TESSERA_OK :
 	    error == EFBIG ? TESSERA_ETOOBIG : TESSERA_EIO);
 }
@@ -262,22 +271,46 @@ ocf_open(uint32_t alg, const uint8_t key[32], const uint8_t nonce[12],
     const uint8_t tag[16], uint8_t *pt)
 {
 	int s = ocf_aead_session(alg);
-	uint8_t *tmp;
+	struct cryptop crp;
+	struct iovec in_iov[2];
+	struct uio in_uio;
+	struct ocf_slot *sl;
 	int error;
 
 	if (!ocf_ready)
 		return (TESSERA_ENOTIMPL);
 	if (s < 0)
 		return (TESSERA_EINCOMPAT);
-	tmp = malloc(len + 16, M_TESSERA_CRYPT, M_WAITOK);
-	if (len > 0)
-		memcpy(tmp, ct, len);
-	memcpy(tmp + len, tag, 16);
-	error = ocf_aead(s, CRYPTO_OP_DECRYPT | CRYPTO_OP_VERIFY_DIGEST, key,
-	    nonce, aad, aad_len, tmp, len);
-	if (error == 0 && len > 0)
-		memcpy(pt, tmp, len);
-	zfree(tmp, M_TESSERA_CRYPT);
+	if (len > INT_MAX - 16 || aad_len > INT_MAX)
+		return (TESSERA_ETOOBIG);
+
+	memset(&in_uio, 0, sizeof(in_uio));
+	if (len > 0) {
+		in_iov[0].iov_base = __DECONST(void *, ct);
+		in_iov[0].iov_len = len;
+		in_iov[1].iov_base = __DECONST(void *, tag);
+		in_iov[1].iov_len = 16;
+		in_uio.uio_iovcnt = 2;
+	} else {
+		in_iov[0].iov_base = __DECONST(void *, tag);
+		in_iov[0].iov_len = 16;
+		in_uio.uio_iovcnt = 1;
+	}
+	in_uio.uio_iov = in_iov;
+	in_uio.uio_resid = (ssize_t)(len + 16);
+	in_uio.uio_segflg = UIO_SYSSPACE;
+	in_uio.uio_rw = UIO_READ;
+
+	sl = ocf_slot_get();
+	crypto_initreq(&crp, ocf_slot_session(sl, s));
+	ocf_aead_prep(&crp, CRYPTO_OP_DECRYPT | CRYPTO_OP_VERIFY_DIGEST,
+	    key, nonce, aad, aad_len, len);
+	crypto_use_uio(&crp, &in_uio);
+	if (len > 0 && ct != pt)
+		crypto_use_output_buf(&crp, pt, (int)len);
+	error = ocf_run(sl, &crp);
+	crypto_destroyreq(&crp);
+	ocf_slot_put(sl);
 	if (error == 0)
 		return (TESSERA_OK);
 	if (len > 0)
@@ -347,6 +380,30 @@ kat_one(uint32_t suite, const uint8_t key[32], const uint8_t nonce[24],
 	if (!bad && tessera_aead_open(&k, nonce, aad, aad_len, ct, len, tag,
 	    back) != TESSERA_EAUTH)
 		bad = 1;
+	tag[5] ^= 0x10;
+	/* Exercise in-place (pt == ct) and zero-length AAD-only buffer paths. */
+	if (!bad && len > 0) {
+		uint8_t inplace[128], itag[16], empty_tag[16];
+
+		memcpy(inplace, pt, len);
+		if (tessera_aead_seal_nonce(&k, nonce, aad, aad_len, inplace,
+		    len, inplace, itag) != TESSERA_OK ||
+		    memcmp(inplace, want, len) != 0 ||
+		    memcmp(itag, want + len, 16) != 0 ||
+		    tessera_aead_open(&k, nonce, aad, aad_len, inplace, len,
+		    itag, inplace) != TESSERA_OK ||
+		    memcmp(inplace, pt, len) != 0)
+			bad = 1;
+		if (!bad && (tessera_aead_seal_nonce(&k, nonce, aad, aad_len,
+		    NULL, 0, NULL, empty_tag) != TESSERA_OK ||
+		    tessera_aead_open(&k, nonce, aad, aad_len, NULL, 0,
+		    empty_tag, NULL) != TESSERA_OK))
+			bad = 1;
+		empty_tag[0] ^= 0x01;
+		if (!bad && tessera_aead_open(&k, nonce, aad, aad_len, NULL, 0,
+		    empty_tag, NULL) != TESSERA_EAUTH)
+			bad = 1;
+	}
 	tessera_aead_key_clear(&k);
 	return (bad);
 }
@@ -396,7 +453,8 @@ ocf_newsession(crypto_session_t *s, int mode, int alg, int ivlen, int mlen)
 
 	memset(&csp, 0, sizeof csp);
 	csp.csp_mode = mode;
-	csp.csp_flags = mode == CSP_MODE_AEAD ? CSP_F_SEPARATE_AAD : 0;
+	csp.csp_flags = CSP_F_SEPARATE_OUTPUT |
+	    (mode == CSP_MODE_AEAD ? CSP_F_SEPARATE_AAD : 0);
 	csp.csp_cipher_alg = alg;
 	csp.csp_cipher_klen = 32;
 	csp.csp_cipher_key = NULL;      /* per request */
@@ -421,8 +479,10 @@ ocf_free_sessions(void)
 	}
 	atomic_store_rel_int(&ocf_nslots, 0);
 	if (ocf_locks_init) {
-		for (int i = 0; i < OCF_SLOTS_MAX; i++)
+		for (int i = 0; i < OCF_SLOTS_MAX; i++) {
+			mtx_destroy(&ocf_slots[i].wait_lock);
 			sx_destroy(&ocf_slots[i].lock);
+		}
 		ocf_locks_init = 0;
 	}
 }
@@ -465,6 +525,8 @@ tessera_crypt_ocf_install(void)
 	for (int i = 0; i < OCF_SLOTS_MAX; i++) {
 		memset(&ocf_slots[i], 0, sizeof(ocf_slots[i]));
 		sx_init(&ocf_slots[i].lock, "tessera_ocf_slot");
+		mtx_init(&ocf_slots[i].wait_lock, "tessera_ocf_wait", NULL,
+		    MTX_DEF);
 	}
 	ocf_locks_init = 1;
 

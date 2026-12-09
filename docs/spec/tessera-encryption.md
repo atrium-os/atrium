@@ -298,6 +298,37 @@ written with tags no reader could reproduce, which surfaced only under concurren
 The kernel backend (kmod/tessera_crypt_ocf.c) holds one set of sessions per CPU (up to
 16), each under its own lock for the whole request.
 
+#### E2: OCF fast path on native x86_64 KVM (`hostkey-r9700`, 2026-12-09)
+
+To cut per-request OCF dispatch overhead without changing any on-disk format,
+`atrium-tessera/kmod/tessera_crypt_ocf.c` was updated with:
+
+1. **Zero-copy `CSP_F_SEPARATE_OUTPUT` + scatter-gather `struct uio`:** removes per-call
+   `malloc(len + 16)` / `memcpy` / `zfree` in `ocf_seal` and `ocf_open` (passing `pt` or
+   `pt`->`ct|tag` directly when `pt != ct`, and single `uio` when in-place or `len == 0`).
+2. **Stack `struct cryptop` (`crypto_initreq`/`crypto_destroyreq`):** eliminates per-request
+   UMA zone allocations across `ocf_seal`, `ocf_open`, and `ocf_aes256_ecb`.
+3. **Lockless synchronous completion fast path:** persistent `wait_lock` on `struct ocf_slot`
+   with `CRYPTO_F_CBIFSYNC` skips `mtx_init`/`mtx_lock`/`wakeup`/`mtx_destroy` whenever
+   `ossl(4)` completes synchronously inside `crypto_dispatch()`, while keeping atomic `waiting`
+   + `wait_lock` coordination for asynchronous drivers. `ocf_kat()` validates separate-buffer,
+   in-place, and zero-length AAD-only paths plus tag-tamper `TESSERA_EAUTH` at load time.
+
+Measured back-to-back on idle `hostkey-r9700` native KVM (Intel Core i9-9900K, 4 vCPUs, 4 GiB,
+FreeBSD 16.0-CURRENT `ATRIUM-NODEBUG`, `ossl0` + `aesni0`, `bench.raw` pre-warmed, 256 MiB seq /
+4,096 × 4 KiB random reads, **median of 3 runs per arm**):
+
+| Arm (Median of 3 runs) | Metric | Baseline (`e31859fb`) | Optimized (`bb0a507e`) | Delta |
+|---|---|---|---|---|
+| `plain` | Write / Cold SeqRead / Warm SeqRead | 1567.06 / 1891.95 / 5997.42 MiB/s | 1643.60 / 1552.58 / 6040.59 MiB/s | +4.9% / host read var. / +0.7% |
+| `plain` | Cold 4K RandRead | 7885.0 IOPS (30.80 MiB/s) | 7206.5 IOPS (28.15 MiB/s) | — |
+| `sealed-xaes` | Write | 1450.88 MiB/s | **1825.21 MiB/s** | **+25.8%** (plain parity) |
+| `sealed-xaes` | Cold SeqRead / Warm SeqRead | 1458.36 / 3555.57 MiB/s | **1480.65 / 3826.20 MiB/s** | +1.5% (**95.4%** of plain) / **+7.6%** |
+| `sealed-xaes` | Cold 4K RandRead | 6306.4 IOPS (24.63 MiB/s) | **6523.2 IOPS** (25.48 MiB/s) | **+3.4%** (90.5% of plain) |
+| `sealed-xchacha` | Write | 1444.51 MiB/s | **1501.83 MiB/s** | **+4.0%** |
+| `sealed-xchacha` | Cold SeqRead / Warm SeqRead | 1151.83 / 3251.22 MiB/s | **1492.75 / 3524.57 MiB/s** | **+29.6%** / **+8.4%** |
+| `sealed-xchacha` | Cold 4K RandRead | 6036.9 IOPS (23.58 MiB/s) | **6504.6 IOPS** (25.41 MiB/s) | **+7.7%** |
+
 ### 5.2 Superblock
 
 The superblock stays in the clear: it holds sector numbers, generations and sizes, but
