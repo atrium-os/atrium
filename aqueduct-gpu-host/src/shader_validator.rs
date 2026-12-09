@@ -554,6 +554,7 @@ fn is_allowed_capability(cap: u32, opts: &ValidatorOptions) -> bool {
         || cap == C::ImageCubeArray as u32
         || cap == C::StorageImageReadWithoutFormat as u32
         || cap == C::StorageImageWriteWithoutFormat as u32
+        || cap == C::StorageImageExtendedFormats as u32
         || cap == C::DerivativeControl as u32
         || cap == C::DemoteToHelperInvocation as u32
         || cap == C::DrawParameters as u32
@@ -1554,6 +1555,7 @@ mod tests {
             rspirv::spirv::Capability::ImageCubeArray as u32,
             rspirv::spirv::Capability::StorageImageReadWithoutFormat as u32,
             rspirv::spirv::Capability::StorageImageWriteWithoutFormat as u32,
+            rspirv::spirv::Capability::StorageImageExtendedFormats as u32,
         ] {
             let m = header_with_capability(cap);
             validate_spirv(&m).unwrap_or_else(|e| panic!("capability {cap} should pass: {e:?}"));

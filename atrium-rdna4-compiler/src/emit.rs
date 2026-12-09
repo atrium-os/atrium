@@ -51,6 +51,8 @@ struct E<'a> {
     trans: HashSet<u16>,
     /// SGPRs an outstanding SMEM load will write (KMCNT; out of order).
     smem: HashSet<u16>,
+    /// Outstanding export ops in issue order (source VGPRs; EXPCNT).
+    exports: VecDeque<Vec<u16>>,
     labels: HashMap<u32, usize>,
     fixups: Vec<(usize, u32)>,
 }
@@ -107,6 +109,15 @@ impl<'a> E<'a> {
             let left = self.bvh.len() - 1 - i;
             self.a.sopp("S_WAIT_BVHCNT", left as u16);
             self.bvh.drain(..=i);
+        }
+    }
+
+    /// Wait on `EXPCNT` before overwriting any VGPR still being read by an in-flight `EXPORT`.
+    fn wait_exp_for(&mut self, writes: &[u16]) {
+        if let Some(i) = self.exports.iter().rposition(|l| l.iter().any(|r| writes.contains(r))) {
+            let left = self.exports.len() - 1 - i;
+            self.a.sopp("S_WAIT_EXPCNT", left as u16);
+            self.exports.drain(..=i);
         }
     }
 
@@ -209,7 +220,9 @@ impl<'a> E<'a> {
                 let d = self.code(*dst);
                 let mut touch = vreads.clone();
                 if d >= 256 {
-                    touch.extend(d..d + dw as u16);
+                    let vwrites: Vec<u16> = (d..d + dw as u16).collect();
+                    self.wait_exp_for(&vwrites);
+                    touch.extend(vwrites);
                 }
                 self.wait_for(&touch);
                 let mut kregs = sreads.clone();
@@ -401,6 +414,9 @@ impl<'a> E<'a> {
                     touch.extend(self.regs(*x, sw));
                 }
                 let dregs = vdst.map(|x| self.regs(x, dw)).unwrap_or_default();
+                if !dregs.is_empty() {
+                    self.wait_exp_for(&dregs);
+                }
                 touch.extend(dregs.iter().copied());
                 self.wait_for(&touch);
                 let sa = self.code(*saddr) as u8;
@@ -475,6 +491,9 @@ impl<'a> E<'a> {
                     touch.extend(self.regs(*x, d1w));
                 }
                 let dregs = vdst.map(|x| self.regs(x, dw)).unwrap_or_default();
+                if !dregs.is_empty() {
+                    self.wait_exp_for(&dregs);
+                }
                 touch.extend(dregs.iter().copied());
                 self.wait_for(&touch);
                 let mut f: Vec<(&str, u64)> = vec![
@@ -511,6 +530,9 @@ impl<'a> E<'a> {
                     touch.extend(self.regs(*x, w));
                 }
                 let dregs = vdst.map(|x| self.regs(x, w)).unwrap_or_default();
+                if !dregs.is_empty() {
+                    self.wait_exp_for(&dregs);
+                }
                 touch.extend(dregs.iter().copied());
                 self.wait_for(&touch);
                 // Dynamic scratch loads may alias earlier dynamic stores on the same
@@ -582,6 +604,10 @@ impl<'a> E<'a> {
             }
             MI::Branch { name, target } => {
                 self.drain();
+                if !self.exports.is_empty() {
+                    self.a.sopp("S_WAIT_EXPCNT", 0);
+                    self.exports.clear();
+                }
                 self.flush_alu();
                 let p = self.a.branch(name);
                 self.fixups.push((p, *target));
@@ -601,6 +627,9 @@ impl<'a> E<'a> {
                 }
                 f.push(("EN", en));
                 self.a.emit("EXPORT", "ENC_VEXPORT", &f);
+                if !regs.is_empty() {
+                    self.exports.push_back(regs);
+                }
             }
             MI::BufStore { data, vindex, rsrc, soff, ioff } => {
                 let mut regs = self.regs(*data, 4);
@@ -625,6 +654,8 @@ impl<'a> E<'a> {
                 ]);
             }
             MI::ParamLoad { vdst, attr, chan } => {
+                let dregs = self.regs(*vdst, 1);
+                self.wait_exp_for(&dregs);
                 self.flush_alu();
                 self.a.emit("DS_PARAM_LOAD", "ENC_VDSDIR", &[
                     ("VDST", (self.code(*vdst) - 256) as u64),
@@ -635,6 +666,8 @@ impl<'a> E<'a> {
                 ]);
             }
             MI::Interp { name, vdst, src, wait_exp } => {
+                let dregs = self.regs(*vdst, 1);
+                self.wait_exp_for(&dregs);
                 let regs: Vec<u16> = src.iter().flat_map(|x| self.regs(*x, 1)).collect();
                 self.wait_for(&regs);
                 self.flush_alu();
@@ -647,8 +680,10 @@ impl<'a> E<'a> {
                 ]);
             }
             MI::MovDpp { vdst, src, ctrl } => {
+                let dregs = self.regs(*vdst, 1);
+                self.wait_exp_for(&dregs);
                 let mut regs = self.regs(*src, 1);
-                regs.extend(self.regs(*vdst, 1));
+                regs.extend(dregs);
                 self.wait_for(&regs);
                 self.flush_alu();
                 self.a.emit_cond("V_MOV_B32", "VOP1_VOP_DPP16", "has_dpp16", &[
@@ -661,10 +696,12 @@ impl<'a> E<'a> {
                 ]);
             }
             MI::FmaMixF16Dpp { hi, vdst, p, bary_j, t, ctrl } => {
+                let dregs = self.regs(*vdst, 1);
+                self.wait_exp_for(&dregs);
                 let mut regs = self.regs(*p, 1);
                 regs.extend(self.regs(*bary_j, 1));
                 regs.extend(self.regs(*t, 1));
-                regs.extend(self.regs(*vdst, 1));
+                regs.extend(dregs);
                 self.wait_for(&regs);
                 self.flush_alu();
                 let inst = if *hi { "V_FMA_MIXHI_F16" } else { "V_FMA_MIXLO_F16" };
@@ -694,6 +731,9 @@ impl<'a> E<'a> {
                     touch.extend(self.regs(*x, dw));
                 }
                 let dregs = vdst.map(|x| self.regs(x, dw)).unwrap_or_default();
+                if !dregs.is_empty() {
+                    self.wait_exp_for(&dregs);
+                }
                 touch.extend(dregs.iter().copied());
                 self.wait_for(&touch);
                 let rsrc_words = if *r128 { 4 } else { 8 };
@@ -740,6 +780,7 @@ impl<'a> E<'a> {
                 let dw = (*dmask).count_ones().clamp(1, 4) as u16;
                 let mut touch = self.regs(*vaddr, *addr_count as u16);
                 let dregs = self.regs(*vdst, dw);
+                self.wait_exp_for(&dregs);
                 touch.extend(dregs.iter().copied());
                 self.wait_for(&touch);
                 let rs = self.code(*rsrc);
@@ -795,6 +836,7 @@ pub fn emit(mi: &[MI], vregs: &[VRegInfo], asg: &Assignment) -> Vec<u32> {
         valu_read_s: HashSet::new(),
         trans: HashSet::new(),
         smem: HashSet::new(),
+        exports: VecDeque::new(),
         labels: HashMap::new(),
         fixups: vec![],
     };
@@ -922,5 +964,29 @@ mod tests {
         let d1 = atrium_rdna4_isa::decode(&words[2..4]).unwrap();
         assert_eq!(d1.inst, "V_FMAMK_F32");
         assert!(d1.fields.contains(&("LITERAL", k_mul as u64)));
+    }
+
+    #[test]
+    fn export_wait_before_vgpr_overwrite_only() {
+        let (vregs, asg) = dummy_asg(6, 0);
+        // Overwriting v0 after exporting v[0..3] must insert `S_WAIT_EXPCNT 0`.
+        // Overwriting unrelated v5 first must not insert a spurious wait.
+        let words = emit(
+            &[
+                MI::Export { tgt: 12, src: [Some(O::R(0, 0)), Some(O::R(1, 0)), Some(O::R(2, 0)), Some(O::R(3, 0))], done: true },
+                MI::Valu { name: "V_MOV_B32", dst: O::R(5, 0), sdst: None, src: vec![O::R(4, 0)], neg: 0 },
+                MI::Valu { name: "V_MOV_B32", dst: O::R(0, 0), sdst: None, src: vec![O::R(5, 0)], neg: 0 },
+            ],
+            &vregs,
+            &asg,
+        );
+        let mut insts = Vec::new();
+        let mut off = 0usize;
+        while off < words.len() {
+            let d = atrium_rdna4_isa::decode(&words[off..]).unwrap();
+            insts.push(d.inst.to_string());
+            off += d.words;
+        }
+        assert_eq!(insts, vec!["EXPORT", "V_MOV_B32", "S_WAIT_EXPCNT", "V_MOV_B32"]);
     }
 }

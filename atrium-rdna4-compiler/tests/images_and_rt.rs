@@ -589,6 +589,7 @@ fn compile_rt_uber_kernel_links_and_executes_hit_miss_and_sbt() {
             callable_offset: 0,
             callable_stride: 0,
             handle_size: 0,
+            pipeline_ray_flags: 0,
         },
     };
 
@@ -2928,6 +2929,7 @@ fn rt_shader_record_buffer_adds_handle_size_offset() {
             callable_offset: 0,
             callable_stride: 0,
             handle_size: 32,
+            pipeline_ray_flags: 0,
         },
     };
     let linked = link_rt_uber_gir_with_bounds(&desc, Some(96)).unwrap();
@@ -4286,4 +4288,24 @@ fn spv_transpose_object_to_world_3x4_and_ray_flags_cull_compile_clean() {
     .expect("RT uber pipeline with OpTranspose 3x4 + ray_flags cull must compile cleanly");
     let text = listing(&bin.code);
     assert!(!text.contains('<'), "decode error:\n{text}");
+
+    // Pipeline-level skip flags (VK_PIPELINE_CREATE_RAY_TRACING_SKIP_*) must compile cleanly.
+    let bin_skip = compile_rt_uber_kernel_with_local_size(
+        &RtPipelineDesc {
+            raygen: &rg,
+            miss: &[],
+            hit_groups: &[RtHitGroup { closest_hit: Some(&ch_gir), any_hit: None, intersection: None }],
+            callables: &[],
+            sbt: RtSbtConfig {
+                pipeline_ray_flags: 0x100 | 0x200,
+                ..RtSbtConfig::default()
+            },
+        },
+        &Options::default(),
+        None,
+        Some([8, 8, 1]),
+    )
+    .expect("RT uber pipeline with pipeline_ray_flags skip bits must compile cleanly");
+    let text_skip = listing(&bin_skip.code);
+    assert!(!text_skip.contains('<'), "decode error:\n{text_skip}");
 }

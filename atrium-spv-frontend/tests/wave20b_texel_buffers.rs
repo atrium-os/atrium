@@ -153,3 +153,32 @@ fn frontend_classifies_texel_buffer_arrays_and_propagates_op_image_non_uniform()
     assert!(seen_nu_sampled, "OpDecorate NonUniform on OpImage must propagate");
     assert!(seen_nu_storage, "OpDecorate NonUniform on OpLoad must propagate");
 }
+
+#[test]
+fn storage_image_extended_formats_r16ui_translates() {
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 5);
+    b.capability(Capability::Shader);
+    b.capability(Capability::StorageImageExtendedFormats);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let u32_ty = b.type_int(32, 0);
+    let void_fn = b.type_function(void, vec![]);
+    let t_r16ui = b.type_image(u32_ty, Dim::Dim2D, 0, 0, 0, 2, ImageFormat::R16ui, None);
+    let p_img = b.type_pointer(None, StorageClass::UniformConstant, t_r16ui);
+    let img_var = b.variable(p_img, None, StorageClass::UniformConstant, None);
+    b.decorate(img_var, Decoration::DescriptorSet, vec![Operand::LiteralBit32(0)]);
+    b.decorate(img_var, Decoration::Binding, vec![Operand::LiteralBit32(0)]);
+
+    let f = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute, f, "main", vec![]);
+    b.execution_mode(f, ExecutionMode::LocalSize, vec![1, 1, 1]);
+
+    let bytes = assemble(b);
+    let m = translate(&bytes).expect("StorageImageExtendedFormats r16ui shader should translate");
+    assert_eq!(m.functions.len(), 1);
+}

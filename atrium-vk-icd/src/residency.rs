@@ -174,9 +174,11 @@ pub(crate) fn rt_pipeline_key_hash(
     stage_entries: &[([u8; 32], u32, &[u8], &[(u32, u32)])],
     group_bytes: &[u8],
     max_recursion: u32,
+    rt_skip_flags: u32,
 ) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"atrium-pipe-rt-v1");
+    h.update(b"atrium-pipe-rt-v2");
+    h.update(rt_skip_flags.to_le_bytes());
     h.update((stage_entries.len() as u64).to_le_bytes());
     for (shader_hash, stage_flags, entry_name, spec_overrides) in stage_entries {
         h.update(shader_hash);

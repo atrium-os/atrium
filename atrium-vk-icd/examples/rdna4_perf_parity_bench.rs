@@ -180,6 +180,7 @@ struct VkCtx {
     mem_props: vk::PhysicalDeviceMemoryProperties,
     timestamp_period_ns: f64,
     has_rt: bool,
+    has_dynamic_rendering: bool,
     sbt_handle_size: u32,
     sbt_handle_align: u32,
     sbt_base_align: u32,
@@ -355,10 +356,13 @@ impl VkCtx {
             .queue_priorities(&q_prio)];
 
         let mut avail_v12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut avail_v13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut avail_as = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
         let mut avail_rq = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
         let mut avail_rtp = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default();
-        let mut avail_f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut avail_v12);
+        let mut avail_f2 = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut avail_v12)
+            .push_next(&mut avail_v13);
         if has_rt || has_rt_pipe_ext {
             avail_f2 = avail_f2.push_next(&mut avail_as);
             if has_rt {
@@ -373,6 +377,8 @@ impl VkCtx {
         let mut v12 = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(has_bda && avail_v12.buffer_device_address == vk::TRUE)
             .host_query_reset(avail_v12.host_query_reset == vk::TRUE);
+        let mut v13 = vk::PhysicalDeviceVulkan13Features::default()
+            .dynamic_rendering(avail_v13.dynamic_rendering == vk::TRUE);
         let mut as_feats = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
             .acceleration_structure((has_rt || has_rt_pipe_ext) && avail_as.acceleration_structure == vk::TRUE);
         let mut rq_feats = vk::PhysicalDeviceRayQueryFeaturesKHR::default()
@@ -383,7 +389,8 @@ impl VkCtx {
         let mut dev_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&q_info)
             .enabled_extension_names(&exts)
-            .push_next(&mut v12);
+            .push_next(&mut v12)
+            .push_next(&mut v13);
         if has_rt || has_rt_pipe_ext {
             dev_info = dev_info.push_next(&mut as_feats);
             if has_rt {
@@ -421,6 +428,7 @@ impl VkCtx {
             mem_props,
             timestamp_period_ns: props.limits.timestamp_period as f64,
             has_rt: has_rt && avail_as.acceleration_structure == vk::TRUE && avail_rq.ray_query == vk::TRUE,
+            has_dynamic_rendering: avail_v13.dynamic_rendering == vk::TRUE,
             sbt_handle_size,
             sbt_handle_align,
             sbt_base_align,
@@ -5689,6 +5697,786 @@ fn main() {
             eprintln!("W13_RT_INSTANCED_TRANSFORMS failed: {e}");
             std::process::exit(1);
         }
+        if let Err(e) = run_dynamic_rendering_mrt(&ctx, 30) {
+            eprintln!("W14_DYNAMIC_RENDERING_MRT failed: {e}");
+            std::process::exit(1);
+        }
     }
     println!("BENCH_COMPLETE run_id={} ALL_PASS", cfg.run_id);
+}
+
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = ((bits >> 10) & 0x1f) as u32;
+    let frac = (bits & 0x03ff) as u32;
+    let f_bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut e = 127 - 14;
+            let mut m = frac;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            sign | (e << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | (0xff << 23) | (frac << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (frac << 13)
+    };
+    f32::from_bits(f_bits)
+}
+
+fn spv_w14_mrt_vs() -> Vec<u8> {
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let u32_t = b.type_int(32, 0);
+    let f32_t = b.type_float(32, None);
+    let v2f = b.type_vector(f32_t, 2);
+    let v4f = b.type_vector(f32_t, 4);
+
+    let pc_st = b.type_struct([v4f]);
+    b.decorate(pc_st, Decoration::Block, []);
+    b.member_decorate(pc_st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_pc_st = b.type_pointer(None, StorageClass::PushConstant, pc_st);
+    let p_pc_v4f = b.type_pointer(None, StorageClass::PushConstant, v4f);
+    let v_pc = b.variable(p_pc_st, None, StorageClass::PushConstant, None);
+
+    let p_in2 = b.type_pointer(None, StorageClass::Input, v2f);
+    let p_out2 = b.type_pointer(None, StorageClass::Output, v2f);
+    let p_out4 = b.type_pointer(None, StorageClass::Output, v4f);
+    let in_pos = b.variable(p_in2, None, StorageClass::Input, None);
+    let in_uv = b.variable(p_in2, None, StorageClass::Input, None);
+    let out_pos = b.variable(p_out4, None, StorageClass::Output, None);
+    let out_uv = b.variable(p_out2, None, StorageClass::Output, None);
+    let out_col = b.variable(p_out4, None, StorageClass::Output, None);
+
+    b.decorate(in_pos, Decoration::Location, [Operand::LiteralBit32(0)]);
+    b.decorate(in_uv, Decoration::Location, [Operand::LiteralBit32(1)]);
+    b.decorate(out_pos, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::Position)]);
+    b.decorate(out_uv, Decoration::Location, [Operand::LiteralBit32(0)]);
+    b.decorate(out_col, Decoration::Location, [Operand::LiteralBit32(1)]);
+
+    let c0 = b.constant_bit32(u32_t, 0);
+    let cf_001 = b.constant_bit32(f32_t, 0.01f32.to_bits());
+    let cf1 = b.constant_bit32(f32_t, 1.0f32.to_bits());
+
+    let fn_t = b.type_function(void, []);
+    let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let p2 = b.load(v2f, None, in_pos, None, []).unwrap();
+    let uv = b.load(v2f, None, in_uv, None, []).unwrap();
+    let pc_ptr = b.access_chain(p_pc_v4f, None, v_pc, [c0]).unwrap();
+    let pc = b.load(v4f, None, pc_ptr, None, []).unwrap();
+
+    let px = b.composite_extract(f32_t, None, p2, [0]).unwrap();
+    let py = b.composite_extract(f32_t, None, p2, [1]).unwrap();
+    let u = b.composite_extract(f32_t, None, uv, [0]).unwrap();
+    let v = b.composite_extract(f32_t, None, uv, [1]).unwrap();
+    let dx = b.composite_extract(f32_t, None, pc, [0]).unwrap();
+    let dy = b.composite_extract(f32_t, None, pc, [1]).unwrap();
+    let pz = b.composite_extract(f32_t, None, pc, [2]).unwrap();
+    let id_f = b.composite_extract(f32_t, None, pc, [3]).unwrap();
+
+    let ox = b.f_add(f32_t, None, px, dx).unwrap();
+    let oy = b.f_add(f32_t, None, py, dy).unwrap();
+    let pos4 = b.composite_construct(v4f, None, [ox, oy, pz, cf1]).unwrap();
+    let c_r = b.f_mul(f32_t, None, id_f, cf_001).unwrap();
+    let col = b.composite_construct(v4f, None, [c_r, u, v, id_f]).unwrap();
+
+    b.store(out_pos, pos4, None, []).unwrap();
+    b.store(out_uv, uv, None, []).unwrap();
+    b.store(out_col, col, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+
+    b.entry_point(
+        ExecutionModel::Vertex,
+        m,
+        "main",
+        [v_pc, in_pos, in_uv, out_pos, out_uv, out_col],
+    );
+    assemble(b)
+}
+
+fn spv_w14_mrt_fs() -> Vec<u8> {
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let u32_t = b.type_int(32, 0);
+    let f32_t = b.type_float(32, None);
+    let v2f = b.type_vector(f32_t, 2);
+    let v4f = b.type_vector(f32_t, 4);
+
+    let p_in2 = b.type_pointer(None, StorageClass::Input, v2f);
+    let p_in4 = b.type_pointer(None, StorageClass::Input, v4f);
+    let p_out4 = b.type_pointer(None, StorageClass::Output, v4f);
+    let p_out_u = b.type_pointer(None, StorageClass::Output, u32_t);
+
+    let in_uv = b.variable(p_in2, None, StorageClass::Input, None);
+    let in_col = b.variable(p_in4, None, StorageClass::Input, None);
+    let out_albedo = b.variable(p_out4, None, StorageClass::Output, None);
+    let out_normal = b.variable(p_out4, None, StorageClass::Output, None);
+    let out_hdr = b.variable(p_out4, None, StorageClass::Output, None);
+    let out_id = b.variable(p_out_u, None, StorageClass::Output, None);
+
+    b.decorate(in_uv, Decoration::Location, [Operand::LiteralBit32(0)]);
+    b.decorate(in_col, Decoration::Location, [Operand::LiteralBit32(1)]);
+    b.decorate(out_albedo, Decoration::Location, [Operand::LiteralBit32(0)]);
+    b.decorate(out_normal, Decoration::Location, [Operand::LiteralBit32(1)]);
+    b.decorate(out_hdr, Decoration::Location, [Operand::LiteralBit32(2)]);
+    b.decorate(out_id, Decoration::Location, [Operand::LiteralBit32(3)]);
+
+    let cf025 = b.constant_bit32(f32_t, 0.25f32.to_bits());
+    let cf05 = b.constant_bit32(f32_t, 0.5f32.to_bits());
+    let cf1 = b.constant_bit32(f32_t, 1.0f32.to_bits());
+    let cf15 = b.constant_bit32(f32_t, 1.5f32.to_bits());
+    let cf2 = b.constant_bit32(f32_t, 2.0f32.to_bits());
+
+    let fn_t = b.type_function(void, []);
+    let m = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let uv = b.load(v2f, None, in_uv, None, []).unwrap();
+    let col = b.load(v4f, None, in_col, None, []).unwrap();
+    let u = b.composite_extract(f32_t, None, uv, [0]).unwrap();
+    let v = b.composite_extract(f32_t, None, uv, [1]).unwrap();
+    let cx = b.composite_extract(f32_t, None, col, [0]).unwrap();
+    let cy = b.composite_extract(f32_t, None, col, [1]).unwrap();
+    let cz = b.composite_extract(f32_t, None, col, [2]).unwrap();
+    let cw = b.composite_extract(f32_t, None, col, [3]).unwrap();
+
+    let albedo = b.composite_construct(v4f, None, [u, v, cx, cf1]).unwrap();
+    let nu = b.f_mul(f32_t, None, u, cf05).unwrap();
+    let nx = b.f_add(f32_t, None, nu, cf025).unwrap();
+    let nv = b.f_mul(f32_t, None, v, cf05).unwrap();
+    let ny = b.f_add(f32_t, None, nv, cf025).unwrap();
+    let normal = b.composite_construct(v4f, None, [nx, ny, cf1, cf1]).unwrap();
+
+    let hx = b.f_mul(f32_t, None, cx, cf2).unwrap();
+    let hy = b.f_mul(f32_t, None, cy, cf15).unwrap();
+    let hz = b.f_mul(f32_t, None, cz, cf05).unwrap();
+    let hdr = b.composite_construct(v4f, None, [hx, hy, hz, cf1]).unwrap();
+
+    let cw_round = b.f_add(f32_t, None, cw, cf05).unwrap();
+    let id_val = b.convert_f_to_u(u32_t, None, cw_round).unwrap();
+
+    b.store(out_albedo, albedo, None, []).unwrap();
+    b.store(out_normal, normal, None, []).unwrap();
+    b.store(out_hdr, hdr, None, []).unwrap();
+    b.store(out_id, id_val, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+
+    b.entry_point(
+        ExecutionModel::Fragment,
+        m,
+        "main",
+        [in_uv, in_col, out_albedo, out_normal, out_hdr, out_id],
+    );
+    assemble(b)
+}
+
+fn run_dynamic_rendering_mrt(ctx: &VkCtx, timed_runs: usize) -> Result<(), String> {
+    if !ctx.has_dynamic_rendering {
+        return Err("W14 requires VK_KHR_dynamic_rendering / Vulkan 1.3 dynamicRendering".into());
+    }
+    const W: u32 = 1920;
+    const H: u32 = 1080;
+    const DRAWS: usize = 192;
+
+    // Centered quad [-0.20, 0.20]^2 with UVs [0, 1]^2 (leaves corners cleared at (4,4))
+    let verts: [[f32; 4]; 4] = [
+        [-0.20, -0.20, 0.0, 0.0],
+        [0.20, -0.20, 1.0, 0.0],
+        [0.20, 0.20, 1.0, 1.0],
+        [-0.20, 0.20, 0.0, 1.0],
+    ];
+    let idxs: [u32; 6] = [0, 1, 2, 0, 2, 3];
+    let vbytes: Vec<u8> = verts.iter().flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())).collect();
+    let ibytes: Vec<u8> = idxs.iter().flat_map(|i| i.to_le_bytes()).collect();
+
+    let stage_vb = ctx.alloc_host_buf(vbytes.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
+    let stage_ib = ctx.alloc_host_buf(ibytes.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
+    ctx.write_host(&stage_vb, &vbytes)?;
+    ctx.write_host(&stage_ib, &ibytes)?;
+    let vram_vb = ctx.alloc_vram_buf(
+        vbytes.len() as u64,
+        vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+    )?;
+    let vram_ib = ctx.alloc_vram_buf(
+        ibytes.len() as u64,
+        vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+    )?;
+    ctx.copy_buf_sync(&stage_vb, &vram_vb, vbytes.len() as u64)?;
+    ctx.copy_buf_sync(&stage_ib, &vram_ib, ibytes.len() as u64)?;
+
+    let alloc_vram_img = |format: vk::Format,
+                          usage: vk::ImageUsageFlags,
+                          aspect: vk::ImageAspectFlags|
+     -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), String> {
+        let ici = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D { width: W, height: H, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let im = unsafe { ctx.device.create_image(&ici, None) }
+            .map_err(|e| format!("W14 create_image({format:?}): {e:?}"))?;
+        let req = unsafe { ctx.device.get_image_memory_requirements(im) };
+        let mem_idx = find_mem_type(
+            &ctx.mem_props,
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::HOST_VISIBLE,
+        )
+        .ok_or("W14 no DEVICE_LOCAL memory type for image")?;
+        let mem = unsafe {
+            ctx.device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(mem_idx),
+                None,
+            )
+        }
+        .map_err(|e| format!("W14 allocate_memory(img): {e:?}"))?;
+        unsafe { ctx.device.bind_image_memory(im, mem, 0) }
+            .map_err(|e| format!("W14 bind_image_memory: {e:?}"))?;
+        let iv = unsafe {
+            ctx.device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(im)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: aspect,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }),
+                None,
+            )
+        }
+        .map_err(|e| format!("W14 create_image_view: {e:?}"))?;
+        Ok((im, mem, iv))
+    };
+
+    let color_fmts = [
+        vk::Format::R8G8B8A8_UNORM,
+        vk::Format::R8G8B8A8_UNORM,
+        vk::Format::R16G16B16A16_SFLOAT,
+        vk::Format::R32_UINT,
+    ];
+    let mut color_targets = Vec::with_capacity(color_fmts.len());
+    for &fmt in &color_fmts {
+        color_targets.push(alloc_vram_img(
+            fmt,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+            vk::ImageAspectFlags::COLOR,
+        )?);
+    }
+    let (dep_img, dep_mem, dep_iv) = alloc_vram_img(
+        vk::Format::D32_SFLOAT,
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        vk::ImageAspectFlags::DEPTH,
+    )?;
+
+    let vs = ctx.create_shader(&spv_w14_mrt_vs())?;
+    let fs = ctx.create_shader(&spv_w14_mrt_fs())?;
+    let pc_range = [vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::VERTEX)
+        .offset(0)
+        .size(16)];
+    let pl = unsafe {
+        ctx.device.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pc_range),
+            None,
+        )
+    }
+    .map_err(|e| format!("W14 create_pl: {e:?}"))?;
+
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vs)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(fs)
+            .name(c"main"),
+    ];
+    let v_bind = [vk::VertexInputBindingDescription::default()
+        .binding(0)
+        .stride(16)
+        .input_rate(vk::VertexInputRate::VERTEX)];
+    let v_attr = [
+        vk::VertexInputAttributeDescription::default()
+            .location(0)
+            .binding(0)
+            .format(vk::Format::R32G32_SFLOAT)
+            .offset(0),
+        vk::VertexInputAttributeDescription::default()
+            .location(1)
+            .binding(0)
+            .format(vk::Format::R32G32_SFLOAT)
+            .offset(8),
+    ];
+    let vi = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&v_bind)
+        .vertex_attribute_descriptions(&v_attr);
+    let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let vp_st = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let rs = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let ms = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let ds = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(true)
+        .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
+    let cb_atts = [vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA); 4];
+    let cb_st = vk::PipelineColorBlendStateCreateInfo::default().attachments(&cb_atts);
+    let dyn_st = vk::PipelineDynamicStateCreateInfo::default()
+        .dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
+    let mut pr_ci = vk::PipelineRenderingCreateInfo::default()
+        .color_attachment_formats(&color_fmts)
+        .depth_attachment_format(vk::Format::D32_SFLOAT);
+    let gpi = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vi)
+        .input_assembly_state(&ia)
+        .viewport_state(&vp_st)
+        .rasterization_state(&rs)
+        .multisample_state(&ms)
+        .depth_stencil_state(&ds)
+        .color_blend_state(&cb_st)
+        .dynamic_state(&dyn_st)
+        .layout(pl)
+        .render_pass(vk::RenderPass::null())
+        .push_next(&mut pr_ci);
+    let pipe = unsafe {
+        ctx.device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &[gpi], None)
+    }
+    .map_err(|(_, e)| format!("W14 create_graphics_pipelines: {e:?}"))?[0];
+
+    let qp = unsafe {
+        ctx.device.create_query_pool(
+            &vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(2),
+            None,
+        )
+    }
+    .map_err(|e| format!("W14 create_qp: {e:?}"))?;
+
+    // Build 192 push-constant transforms: keep quads comfortably inside [-0.70, 0.70]^2 so
+    // corner pixel (4, 4) preserves the distinct MRT clear values while center (960, 540)
+    // deterministically resolves to draw 96 (z = 0.25, id = 42).
+    let mut draw_pcs: Vec<[u8; 16]> = Vec::with_capacity(DRAWS);
+    for d in 0..DRAWS {
+        let (dx, dy, z, id_f) = if d == 96 {
+            (0.0f32, 0.0f32, 0.25f32, 42.0f32)
+        } else {
+            let gx = (d % 16) as f32;
+            let gy = (d / 16) as f32;
+            let fx = (gx / 15.0 - 0.5) * 0.90;
+            let fy = (gy / 11.0 - 0.5) * 0.90;
+            let fz = 0.40 + ((d as f32) / (DRAWS as f32)) * 0.50;
+            let fid = (10 + (d % 31)) as f32;
+            (fx, fy, fz, fid)
+        };
+        let mut pc = [0u8; 16];
+        pc[0..4].copy_from_slice(&dx.to_le_bytes());
+        pc[4..8].copy_from_slice(&dy.to_le_bytes());
+        pc[8..12].copy_from_slice(&z.to_le_bytes());
+        pc[12..16].copy_from_slice(&id_f.to_le_bytes());
+        draw_pcs.push(pc);
+    }
+
+    let vp = [vk::Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: W as f32,
+        height: H as f32,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    }];
+    let sc = [vk::Rect2D {
+        offset: vk::Offset2D { x: 0, y: 0 },
+        extent: vk::Extent2D { width: W, height: H },
+    }];
+    let color_atts = [
+        vk::RenderingAttachmentInfo::default()
+            .image_view(color_targets[0].2)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue {
+                color: vk::ClearColorValue {
+                    float32: [0.05, 0.10, 0.15, 1.0],
+                },
+            }),
+        vk::RenderingAttachmentInfo::default()
+            .image_view(color_targets[1].2)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue {
+                color: vk::ClearColorValue {
+                    float32: [0.50, 0.50, 1.00, 1.0],
+                },
+            }),
+        vk::RenderingAttachmentInfo::default()
+            .image_view(color_targets[2].2)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue {
+                color: vk::ClearColorValue {
+                    float32: [0.25, 0.50, 0.75, 1.0],
+                },
+            }),
+        vk::RenderingAttachmentInfo::default()
+            .image_view(color_targets[3].2)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue {
+                color: vk::ClearColorValue {
+                    uint32: [7, 0, 0, 0],
+                },
+            }),
+    ];
+    let depth_att = vk::RenderingAttachmentInfo::default()
+        .image_view(dep_iv)
+        .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+        .load_op(vk::AttachmentLoadOp::CLEAR)
+        .store_op(vk::AttachmentStoreOp::DONT_CARE)
+        .clear_value(vk::ClearValue {
+            depth_stencil: vk::ClearDepthStencilValue {
+                depth: 1.0,
+                stencil: 0,
+            },
+        });
+    let color_subr = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let depth_subr = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::DEPTH,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+
+    let run_draw = || -> Result<(f64, f64), String> {
+        ctx.submit_timed(qp, |cb| unsafe {
+            let pre_barriers = [
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(color_targets[0].0)
+                    .subresource_range(color_subr),
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(color_targets[1].0)
+                    .subresource_range(color_subr),
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(color_targets[2].0)
+                    .subresource_range(color_subr),
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(color_targets[3].0)
+                    .subresource_range(color_subr),
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(dep_img)
+                    .subresource_range(depth_subr),
+            ];
+            ctx.device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &pre_barriers,
+            );
+            let ri = vk::RenderingInfo::default()
+                .render_area(sc[0])
+                .layer_count(1)
+                .color_attachments(&color_atts)
+                .depth_attachment(&depth_att);
+            ctx.device.cmd_begin_rendering(cb, &ri);
+            ctx.device
+                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipe);
+            ctx.device.cmd_set_viewport(cb, 0, &vp);
+            ctx.device.cmd_set_scissor(cb, 0, &sc);
+            ctx.device
+                .cmd_bind_vertex_buffers(cb, 0, &[vram_vb.buf], &[0]);
+            ctx.device
+                .cmd_bind_index_buffer(cb, vram_ib.buf, 0, vk::IndexType::UINT32);
+            for pc in &draw_pcs {
+                ctx.device
+                    .cmd_push_constants(cb, pl, vk::ShaderStageFlags::VERTEX, 0, pc);
+                ctx.device.cmd_draw_indexed(cb, 6, 1, 0, 0, 0);
+            }
+            ctx.device.cmd_end_rendering(cb);
+        })
+    };
+
+    for _ in 0..3.min(timed_runs) {
+        let _ = run_draw()?;
+    }
+    let mut gpu_samples = Vec::with_capacity(timed_runs);
+    let mut wall_samples = Vec::with_capacity(timed_runs);
+    for _ in 0..timed_runs {
+        let (g, w) = run_draw()?;
+        gpu_samples.push(g);
+        wall_samples.push(w);
+    }
+
+    // Readback verification across all 4 color attachments (corner clear + center drawn pixel)
+    let bpp_per_att = [4usize, 4, 8, 4];
+    let mut rb_bufs = Vec::with_capacity(4);
+    for &bpp in &bpp_per_att {
+        rb_bufs.push(ctx.alloc_host_buf(
+            (W as usize * H as usize * bpp) as u64,
+            vk::BufferUsageFlags::TRANSFER_DST,
+        )?);
+    }
+    ctx.submit_sync(|cb| unsafe {
+        let to_src = [
+            vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(color_targets[0].0)
+                .subresource_range(color_subr),
+            vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(color_targets[1].0)
+                .subresource_range(color_subr),
+            vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(color_targets[2].0)
+                .subresource_range(color_subr),
+            vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(color_targets[3].0)
+                .subresource_range(color_subr),
+        ];
+        ctx.device.cmd_pipeline_barrier(
+            cb,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_src,
+        );
+        let reg = [vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .image_extent(vk::Extent3D {
+                width: W,
+                height: H,
+                depth: 1,
+            })];
+        for i in 0..4 {
+            ctx.device.cmd_copy_image_to_buffer(
+                cb,
+                color_targets[i].0,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                rb_bufs[i].buf,
+                &reg,
+            );
+        }
+    })?;
+
+    let clear_idx = (4 * W + 4) as usize;
+    let center_idx = ((H / 2) * W + (W / 2)) as usize;
+
+    let rb0 = ctx.read_host(&rb_bufs[0], W as usize * H as usize * 4)?;
+    let rb1 = ctx.read_host(&rb_bufs[1], W as usize * H as usize * 4)?;
+    let rb2 = ctx.read_host(&rb_bufs[2], W as usize * H as usize * 8)?;
+    let rb3 = ctx.read_host(&rb_bufs[3], W as usize * H as usize * 4)?;
+
+    let clr0 = &rb0[clear_idx * 4..clear_idx * 4 + 4];
+    if clr0[0].abs_diff(13) > 2
+        || clr0[1].abs_diff(26) > 2
+        || clr0[2].abs_diff(38) > 2
+        || clr0[3] < 253
+    {
+        return Err(format!("W14 att0 clear mismatch at (4,4): got {:?}", clr0));
+    }
+    let clr1 = &rb1[clear_idx * 4..clear_idx * 4 + 4];
+    if clr1[0].abs_diff(128) > 2
+        || clr1[1].abs_diff(128) > 2
+        || clr1[2] < 253
+        || clr1[3] < 253
+    {
+        return Err(format!("W14 att1 clear mismatch at (4,4): got {:?}", clr1));
+    }
+    let clr2: [f32; 4] = [
+        f16_bits_to_f32(u16::from_le_bytes([rb2[clear_idx * 8], rb2[clear_idx * 8 + 1]])),
+        f16_bits_to_f32(u16::from_le_bytes([rb2[clear_idx * 8 + 2], rb2[clear_idx * 8 + 3]])),
+        f16_bits_to_f32(u16::from_le_bytes([rb2[clear_idx * 8 + 4], rb2[clear_idx * 8 + 5]])),
+        f16_bits_to_f32(u16::from_le_bytes([rb2[clear_idx * 8 + 6], rb2[clear_idx * 8 + 7]])),
+    ];
+    if (clr2[0] - 0.25).abs() > 0.02
+        || (clr2[1] - 0.50).abs() > 0.02
+        || (clr2[2] - 0.75).abs() > 0.02
+        || (clr2[3] - 1.00).abs() > 0.02
+    {
+        return Err(format!("W14 att2 fp16 clear mismatch at (4,4): got {:?}", clr2));
+    }
+    let clr3 = u32::from_le_bytes(rb3[clear_idx * 4..clear_idx * 4 + 4].try_into().unwrap());
+    if clr3 != 7 {
+        return Err(format!("W14 att3 uint clear mismatch at (4,4): got {}, expected 7", clr3));
+    }
+
+    // Center pixel (960, 540): draw 96 has (dx=0, dy=0, z=0.25, id=42), uv ≈ (0.5, 0.5)
+    // Att 0: (u=0.5, v=0.5, cx=0.42, 1.0) -> ~(128, 128, 107, 255)
+    // Att 1: (0.5, 0.5, 1.0, 1.0) -> ~(128, 128, 255, 255)
+    // Att 2: (0.84, 0.75, 0.25, 1.0)
+    // Att 3: 42u32
+    let pix0 = &rb0[center_idx * 4..center_idx * 4 + 4];
+    if pix0[0].abs_diff(128) > 4
+        || pix0[1].abs_diff(128) > 4
+        || pix0[2].abs_diff(107) > 4
+        || pix0[3] < 253
+    {
+        return Err(format!("W14 att0 draw mismatch at center: got {:?}", pix0));
+    }
+    let pix1 = &rb1[center_idx * 4..center_idx * 4 + 4];
+    if pix1[0].abs_diff(128) > 4
+        || pix1[1].abs_diff(128) > 4
+        || pix1[2] < 253
+        || pix1[3] < 253
+    {
+        return Err(format!("W14 att1 draw mismatch at center: got {:?}", pix1));
+    }
+    let pix2: [f32; 4] = [
+        f16_bits_to_f32(u16::from_le_bytes([rb2[center_idx * 8], rb2[center_idx * 8 + 1]])),
+        f16_bits_to_f32(u16::from_le_bytes([rb2[center_idx * 8 + 2], rb2[center_idx * 8 + 3]])),
+        f16_bits_to_f32(u16::from_le_bytes([rb2[center_idx * 8 + 4], rb2[center_idx * 8 + 5]])),
+        f16_bits_to_f32(u16::from_le_bytes([rb2[center_idx * 8 + 6], rb2[center_idx * 8 + 7]])),
+    ];
+    if (pix2[0] - 0.84).abs() > 0.03
+        || (pix2[1] - 0.75).abs() > 0.03
+        || (pix2[2] - 0.25).abs() > 0.03
+        || (pix2[3] - 1.00).abs() > 0.03
+    {
+        return Err(format!("W14 att2 fp16 draw mismatch at center: got {:?}", pix2));
+    }
+    let pix3 = u32::from_le_bytes(rb3[center_idx * 4..center_idx * 4 + 4].try_into().unwrap());
+    if pix3 != 42 {
+        return Err(format!("W14 att3 uint draw mismatch at center: got {}, expected 42", pix3));
+    }
+
+    let (gpu_med, gpu_p95) = median_and_p95(&mut gpu_samples);
+    let (wall_med, wall_p95) = median_and_p95(&mut wall_samples);
+    println!(
+        "W14_DYNAMIC_RENDERING_MRT res={}x{} targets=4+depth draws={} gpu_med_us={:.2} gpu_p95_us={:.2} wall_med_us={:.1} wall_p95_us={:.1} PASS",
+        W, H, DRAWS, gpu_med, gpu_p95, wall_med, wall_p95
+    );
+
+    unsafe {
+        ctx.device.destroy_query_pool(qp, None);
+        ctx.device.destroy_pipeline(pipe, None);
+        ctx.device.destroy_pipeline_layout(pl, None);
+        ctx.device.destroy_shader_module(fs, None);
+        ctx.device.destroy_shader_module(vs, None);
+        ctx.device.destroy_image_view(dep_iv, None);
+        ctx.device.destroy_image(dep_img, None);
+        ctx.device.free_memory(dep_mem, None);
+        for (im, mem, iv) in color_targets {
+            ctx.device.destroy_image_view(iv, None);
+            ctx.device.destroy_image(im, None);
+            ctx.device.free_memory(mem, None);
+        }
+    }
+    for b in rb_bufs {
+        ctx.free_buf(b);
+    }
+    ctx.free_buf(vram_ib);
+    ctx.free_buf(vram_vb);
+    ctx.free_buf(stage_ib);
+    ctx.free_buf(stage_vb);
+    Ok(())
 }

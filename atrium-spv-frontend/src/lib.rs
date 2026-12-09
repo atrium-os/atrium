@@ -256,6 +256,8 @@ pub fn translate_with_options(
                 // Texel buffers (samplerBuffer / imageBuffer).
                 | C::SampledBuffer
                 | C::ImageBuffer
+                // Extended storage image formats (r16ui, r16i, rg16f, etc.).
+                | C::StorageImageExtendedFormats
                 // Hardware ray tracing & ray queries (SPV_KHR_ray_query / SPV_KHR_ray_tracing).
                 | C::RayQueryKHR
                 | C::RayTracingKHR

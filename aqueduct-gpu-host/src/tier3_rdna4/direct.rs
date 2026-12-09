@@ -567,10 +567,7 @@ pub(crate) fn checked_mapped_read(
     Ok(())
 }
 
-/// Build the internal GFX12 RB fast-clear vertex and fragment GIR functions:
-/// 3-vertex full-screen triangle (`DRAW_INDEX_AUTO`) + 16-byte push constant `vec4<f32>` clear colour.
-#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
-pub(crate) fn build_fast_clear_gir() -> (atrium_gir::Function, atrium_gir::Function) {
+fn build_fast_clear_vs_gir(z_push_offset: u32) -> atrium_gir::Function {
     use atrium_gir::{
         BinOp, Builtin, ConvOp, Function, Inst, Node, Op, Output, OutputKind, Scalar, Space, Stage,
         Ty,
@@ -597,7 +594,7 @@ pub(crate) fn build_fast_clear_gir() -> (atrium_gir::Function, atrium_gir::Funct
     let vid = vs.new_value(Ty::I32);
     let c1 = vs.new_value(Ty::I32);
     let c2 = vs.new_value(Ty::I32);
-    let c16 = vs.new_value(Ty::I32);
+    let cz = vs.new_value(Ty::I32);
     let z_clear = vs.new_value(Ty::F32);
     let one_f = vs.new_value(Ty::F32);
     let b0 = vs.new_value(Ty::I32);
@@ -609,12 +606,12 @@ pub(crate) fn build_fast_clear_gir() -> (atrium_gir::Function, atrium_gir::Funct
     let x = vs.new_value(Ty::F32);
     let y = vs.new_value(Ty::F32);
     let pos = vs.new_value(Ty::V(Scalar::F32, 4));
-    vs.push_bytes = 20;
+    vs.push_bytes = z_push_offset + 4;
     vs.body.push(Node::Inst(Inst { result: Some(vid), op: Op::Builtin(Builtin::VertexIndex) }));
     vs.body.push(Node::Inst(Inst { result: Some(c1), op: Op::Const(1) }));
     vs.body.push(Node::Inst(Inst { result: Some(c2), op: Op::Const(2) }));
-    vs.body.push(Node::Inst(Inst { result: Some(c16), op: Op::Const(16) }));
-    vs.body.push(Node::Inst(Inst { result: Some(z_clear), op: Op::Load(Space::Push, c16) }));
+    vs.body.push(Node::Inst(Inst { result: Some(cz), op: Op::Const(z_push_offset) }));
+    vs.body.push(Node::Inst(Inst { result: Some(z_clear), op: Op::Load(Space::Push, cz) }));
     vs.body.push(Node::Inst(Inst { result: Some(one_f), op: Op::Const(1.0f32.to_bits()) }));
     vs.body.push(Node::Inst(Inst { result: Some(b0), op: Op::Bin(BinOp::And, vid, c1) }));
     vs.body.push(Node::Inst(Inst { result: Some(xi), op: Op::Bin(BinOp::Shl, b0, c2) }));
@@ -627,6 +624,16 @@ pub(crate) fn build_fast_clear_gir() -> (atrium_gir::Function, atrium_gir::Funct
     vs.body.push(Node::Inst(Inst { result: Some(pos), op: Op::Construct(vec![x, y, z_clear, one_f]) }));
     vs.body.push(Node::Inst(Inst { result: None, op: Op::Export(vec![pos]) }));
     vs.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+    vs
+}
+
+/// Build the internal GFX12 RB fast-clear vertex and fragment GIR functions:
+/// 3-vertex full-screen triangle (`DRAW_INDEX_AUTO`) + 16-byte push constant `vec4<f32>` clear colour.
+#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+pub(crate) fn build_fast_clear_gir() -> (atrium_gir::Function, atrium_gir::Function) {
+    use atrium_gir::{Function, Inst, Node, Op, Output, OutputKind, Scalar, Space, Stage, Ty};
+
+    let vs = build_fast_clear_vs_gir(16);
 
     let mut ps = Function {
         name: "atrium_fast_clear_ps".into(),
@@ -653,6 +660,51 @@ pub(crate) fn build_fast_clear_gir() -> (atrium_gir::Function, atrium_gir::Funct
     ps.body.push(Node::Inst(Inst { result: None, op: Op::Export(vec![col]) }));
     ps.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
 
+    (vs, ps)
+}
+
+/// Build the internal GFX12 MRT RB fast-clear vertex and fragment GIR functions
+/// for `num_outputs` (`2..=4`) color targets. Push layout (96 B):
+/// - `0..64`: four `vec4` raw 32-bit clear words for MRT `0..3`
+/// - `64..68`: `f32` depth clear value
+#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+pub(crate) fn build_fast_clear_mrt_gir(
+    num_outputs: usize,
+) -> (atrium_gir::Function, atrium_gir::Function) {
+    use atrium_gir::{Function, Inst, Node, Op, Output, OutputKind, Scalar, Space, Stage, Ty};
+
+    assert!((2..=4).contains(&num_outputs), "MRT fast clear expects 2..=4 outputs");
+    let vs = build_fast_clear_vs_gir(64);
+    let mut ps = Function {
+        name: format!("atrium_fast_clear_mrt{num_outputs}_ps"),
+        stage: Stage::Fragment,
+        inputs: vec![],
+        outputs: (0..num_outputs)
+            .map(|i| Output {
+                kind: OutputKind::Location(i as u32),
+                ty: Ty::V(Scalar::F32, 4),
+            })
+            .collect(),
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: (num_outputs as u32) * 16,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        body: vec![],
+    };
+    let mut cols = Vec::with_capacity(num_outputs);
+    for i in 0..num_outputs {
+        let off = ps.new_value(Ty::I32);
+        let col = ps.new_value(Ty::V(Scalar::F32, 4));
+        ps.body.push(Node::Inst(Inst { result: Some(off), op: Op::Const((i * 16) as u32) }));
+        ps.body.push(Node::Inst(Inst { result: Some(col), op: Op::Load(Space::Push, off) }));
+        cols.push(col);
+    }
+    ps.body.push(Node::Inst(Inst { result: None, op: Op::Export(cols) }));
+    ps.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
     (vs, ps)
 }
 
@@ -942,7 +994,8 @@ mod hw {
     use super::{
         checked_mapped_read, checked_mapped_write, compute_layered_stencil_layout,
         compute_multiview_preclear_span, stencil_layer_offset, validate_view_index_against_layers,
-        build_fast_clear_gir, encode_clear_color_pixel, encode_color_pixel, PendingQueryWrites,
+        build_fast_clear_gir, build_fast_clear_mrt_gir, encode_clear_color_pixel, encode_color_pixel,
+        PendingQueryWrites,
     };
     use super::super::direct_wave_a::{
         alloc_push_ring_offset, build_as_from_entry_with_pointers, build_detile_64kb_2d_spv,
@@ -1023,7 +1076,8 @@ mod hw {
         },
         dispatch_indirect, emit_dispatch_at, emit_dispatch_direct_only,
         graphics::{
-            draw, ColorAttachment, ColorFormat, CompareOp, CullMode, DepthBiasState,
+            draw, BlendAttachmentState, ColorAttachment, ColorFormat, CompareOp, CullMode,
+            DepthBiasState,
             DepthStencilAttachment, DepthStencilFormat, DepthStencilState, Draw, FrontFace,
             GraphicsPipelineState, IndexType, PrimitiveTopology, RasterizerState,
             RenderPassBuilder, RenderPassDesc, Scissor, Viewport, COLOR_PITCH, DB_ALIGN_BYTES,
@@ -1171,7 +1225,7 @@ mod hw {
     }
 
     const FAST_CLEAR_PUSH_SLOTS: usize = 256;
-    const FAST_CLEAR_PUSH_SLOT_BYTES: usize = 32;
+    const FAST_CLEAR_PUSH_SLOT_BYTES: usize = 96;
     const FAST_CLEAR_PUSH_BYTES: u64 = (FAST_CLEAR_PUSH_SLOTS * FAST_CLEAR_PUSH_SLOT_BYTES) as u64;
 
     const MAX_BUFFERS: usize = 16384;
@@ -1412,6 +1466,7 @@ mod hw {
         detile_kernel: Option<DirectComputePipeline>,
         retile_kernel: Option<DirectComputePipeline>,
         fast_clear_pipeline: Option<FastClearPipeline>,
+        fast_clear_mrt_pipelines: [Option<FastClearPipeline>; 3],
         fast_clear_push_bo: Option<(Option<MappedBo>, Bo<'static>)>,
         fast_clear_slot: usize,
         tile_scratch_bo: Option<(Option<MappedBo>, Bo<'static>, u64)>,
@@ -1454,6 +1509,7 @@ mod hw {
             self.detile_kernel = None;
             self.retile_kernel = None;
             self.fast_clear_pipeline = None;
+            self.fast_clear_mrt_pipelines = [None, None, None];
             self.fast_clear_push_bo = None;
             self.tile_scratch_bo = None;
             self.rings_bo = None;
@@ -1719,10 +1775,9 @@ mod hw {
                 .gpu_va())
         }
 
-        fn write_fast_clear_push_slot(
+        fn write_fast_clear_slot_bytes(
             &mut self,
-            clear_f32: [f32; 4],
-            depth_clear: f32,
+            bytes: &[u8; FAST_CLEAR_PUSH_SLOT_BYTES],
         ) -> Result<u64, String> {
             let slot = self.fast_clear_slot;
             if slot >= FAST_CLEAR_PUSH_SLOTS {
@@ -1731,44 +1786,84 @@ mod hw {
             self.fast_clear_slot = slot + 1;
             let base_va = self.ensure_fast_clear_push_bo()?;
             let off = slot * FAST_CLEAR_PUSH_SLOT_BYTES;
-            let mut bytes = [0u8; FAST_CLEAR_PUSH_SLOT_BYTES];
-            for (i, c) in clear_f32.iter().enumerate() {
-                bytes[i * 4..(i + 1) * 4].copy_from_slice(&c.to_le_bytes());
-            }
-            bytes[16..20].copy_from_slice(&depth_clear.to_le_bytes());
             let (mapped, bo) = self
                 .fast_clear_push_bo
                 .as_mut()
                 .expect("fast_clear_push_bo initialized");
             if let Some(m) = mapped.as_mut() {
-                m.as_mut_slice()[off..off + FAST_CLEAR_PUSH_SLOT_BYTES].copy_from_slice(&bytes);
+                m.as_mut_slice()[off..off + FAST_CLEAR_PUSH_SLOT_BYTES].copy_from_slice(bytes);
             } else {
-                bo.write(off as u64, &bytes)
+                bo.write(off as u64, bytes)
                     .map_err(|e| format!("fast_clear_push_bo write failed: {e}"))?;
             }
             Ok(base_va + off as u64)
         }
 
-        fn ensure_fast_clear_pipeline(&mut self) -> Result<(), String> {
-            if self.fast_clear_pipeline.is_some() {
-                return Ok(());
+        fn write_fast_clear_push_slot(
+            &mut self,
+            clear_f32: [f32; 4],
+            depth_clear: f32,
+        ) -> Result<u64, String> {
+            let mut bytes = [0u8; FAST_CLEAR_PUSH_SLOT_BYTES];
+            for (i, c) in clear_f32.iter().enumerate() {
+                bytes[i * 4..(i + 1) * 4].copy_from_slice(&c.to_le_bytes());
             }
-            let (vs_func, ps_func) = build_fast_clear_gir();
+            bytes[16..20].copy_from_slice(&depth_clear.to_le_bytes());
+            self.write_fast_clear_slot_bytes(&bytes)
+        }
+
+        fn write_fast_clear_mrt_push_slot(
+            &mut self,
+            color_words: &[[u32; 4]; 4],
+            num_outputs: usize,
+            depth_clear: f32,
+        ) -> Result<u64, String> {
+            let mut bytes = [0u8; FAST_CLEAR_PUSH_SLOT_BYTES];
+            for (att_i, words) in color_words.iter().take(num_outputs).enumerate() {
+                let base = att_i * 16;
+                for (c_i, w) in words.iter().enumerate() {
+                    bytes[base + c_i * 4..base + (c_i + 1) * 4]
+                        .copy_from_slice(&w.to_le_bytes());
+                }
+            }
+            bytes[64..68].copy_from_slice(&depth_clear.to_le_bytes());
+            self.write_fast_clear_slot_bytes(&bytes)
+        }
+
+        fn build_fast_clear_pipeline_entry(
+            &mut self,
+            vs_func: &atrium_gir::Function,
+            ps_func: &atrium_gir::Function,
+            compile_fp16: bool,
+        ) -> Result<FastClearPipeline, String> {
             let want_ps_wave64 = ps_wave64_enabled();
-            let vs_bin = compile_rdna4(&vs_func)
+            let vs_bin = compile_rdna4(vs_func)
                 .map_err(|e| format!("fast clear VS compile failed: {e:?}"))?;
             let ps_opts = CompilerOptions {
                 ps_wave64: want_ps_wave64,
                 ps_fma_mix: false,
                 ..CompilerOptions::default()
             };
-            let ps_bin = compile_rdna4_with_fp16(&ps_func, &ps_opts, 0)
+            let ps_bin = compile_rdna4_with_fp16(ps_func, &ps_opts, 0)
                 .map_err(|e| format!("fast clear PS compile failed: {e:?}"))?;
-            let ps_fp16_bin = compile_rdna4_with_fp16(&ps_func, &ps_opts, 1)
-                .map_err(|e| format!("fast clear FP16 PS compile failed: {e:?}"))?;
+            let (ps_fp16_bo, ps_fp16_va, ps_fp16_vgprs, ps_fp16_lds_bytes, ps_fp16_scratch, ps_fp16_wave64_safe) =
+                if compile_fp16 {
+                    let ps_fp16_bin = compile_rdna4_with_fp16(ps_func, &ps_opts, 1)
+                        .map_err(|e| format!("fast clear FP16 PS compile failed: {e:?}"))?;
+                    let (bo, va) = self.alloc_exec_code(&ps_fp16_bin.code)?;
+                    (
+                        bo,
+                        va,
+                        ps_fp16_bin.vgprs.max(1),
+                        ps_fp16_bin.lds_bytes,
+                        ps_fp16_bin.scratch_dwords > 0,
+                        ps_fp16_bin.wave64_safe,
+                    )
+                } else {
+                    (None, 0, 1, 0, false, false)
+                };
             let (vs_bo, vs_va) = self.alloc_exec_code(&vs_bin.code)?;
             let (ps_bo, ps_va) = self.alloc_exec_code(&ps_bin.code)?;
-            let (ps_fp16_bo, ps_fp16_va) = self.alloc_exec_code(&ps_fp16_bin.code)?;
             let base_state = GraphicsPipelineState {
                 vs_va,
                 ps_va,
@@ -1809,7 +1904,7 @@ mod hw {
                 ps_wave32: !(want_ps_wave64 && ps_bin.wave64_safe),
                 ps_sched_tune: ps_sched_tune_enabled(),
             };
-            self.fast_clear_pipeline = Some(FastClearPipeline {
+            Ok(FastClearPipeline {
                 _vs_bo: vs_bo,
                 _ps_bo: ps_bo,
                 _ps_fp16_bo: ps_fp16_bo,
@@ -1817,12 +1912,35 @@ mod hw {
                 ps_abi: ps_bin.abi,
                 ps_wave64_safe: ps_bin.wave64_safe,
                 ps_fp16_va,
-                ps_fp16_vgprs: ps_fp16_bin.vgprs.max(1),
-                ps_fp16_lds_bytes: ps_fp16_bin.lds_bytes,
-                ps_fp16_scratch: ps_fp16_bin.scratch_dwords > 0,
-                ps_fp16_wave64_safe: ps_fp16_bin.wave64_safe,
+                ps_fp16_vgprs,
+                ps_fp16_lds_bytes,
+                ps_fp16_scratch,
+                ps_fp16_wave64_safe,
                 base_state,
-            });
+            })
+        }
+
+        fn ensure_fast_clear_pipeline(&mut self) -> Result<(), String> {
+            if self.fast_clear_pipeline.is_some() {
+                return Ok(());
+            }
+            let (vs_func, ps_func) = build_fast_clear_gir();
+            let entry = self.build_fast_clear_pipeline_entry(&vs_func, &ps_func, true)?;
+            self.fast_clear_pipeline = Some(entry);
+            Ok(())
+        }
+
+        fn ensure_fast_clear_mrt_pipeline(&mut self, num_outputs: usize) -> Result<(), String> {
+            let idx = num_outputs
+                .checked_sub(2)
+                .filter(|&i| i < 3)
+                .ok_or_else(|| format!("invalid MRT fast clear attachment count {num_outputs}"))?;
+            if self.fast_clear_mrt_pipelines[idx].is_some() {
+                return Ok(());
+            }
+            let (vs_func, ps_func) = build_fast_clear_mrt_gir(num_outputs);
+            let entry = self.build_fast_clear_pipeline_entry(&vs_func, &ps_func, false)?;
+            self.fast_clear_mrt_pipelines[idx] = Some(entry);
             Ok(())
         }
 
@@ -4230,6 +4348,14 @@ mod hw {
         last_verified_bounds: Option<(u32, u32, u32, u32, bool, i32)>,
     }
 
+    #[derive(Debug, Clone)]
+    struct PendingMrtRbClear {
+        color_mask: u8,
+        color_words: [[u32; 4]; 4],
+        clear_depth: bool,
+        depth_clear: f32,
+    }
+
     struct ActiveRenderPass {
         color_ids: Vec<ResourceId>,
         depth_id: Option<ResourceId>,
@@ -4249,6 +4375,7 @@ mod hw {
         rp_builder: Option<RenderPassBuilder>,
         pre_clears_applied: bool,
         pending_fast_clear: bool,
+        pending_mrt_fast_clear: Option<PendingMrtRbClear>,
         viewport: Viewport,
         scissor: Scissor,
         dyn_state: DynamicGraphicsOverrides,
@@ -4321,6 +4448,7 @@ mod hw {
                 detile_kernel: None,
                 retile_kernel: None,
                 fast_clear_pipeline: None,
+                fast_clear_mrt_pipelines: [None, None, None],
                 fast_clear_push_bo: None,
                 fast_clear_slot: 0,
                 tile_scratch_bo: None,
@@ -4556,6 +4684,185 @@ mod hw {
                 }
             }
             true
+        }
+
+        fn mrt_fast_clear_format_supported(cb_format: ColorFormat) -> bool {
+            !matches!(cb_format, ColorFormat::Rgba8Srgb | ColorFormat::Bgra8Srgb)
+                && matches!(
+                    cb_format,
+                    ColorFormat::R8Unorm
+                        | ColorFormat::R8Snorm
+                        | ColorFormat::Rg8Unorm
+                        | ColorFormat::Rg8Snorm
+                        | ColorFormat::Rgba8Unorm
+                        | ColorFormat::Rgba8Snorm
+                        | ColorFormat::Bgra8Unorm
+                        | ColorFormat::R16Unorm
+                        | ColorFormat::R16Snorm
+                        | ColorFormat::R16Sfloat
+                        | ColorFormat::Rg16Unorm
+                        | ColorFormat::Rg16Snorm
+                        | ColorFormat::Rg16Sfloat
+                        | ColorFormat::Rgba16Unorm
+                        | ColorFormat::Rgba16Snorm
+                        | ColorFormat::Rgba16F
+                        | ColorFormat::R32Sfloat
+                        | ColorFormat::Rg32Sfloat
+                        | ColorFormat::Rgba32F
+                        | ColorFormat::Rgb10A2Unorm
+                        | ColorFormat::B10G11R11Ufloat
+                        | ColorFormat::R5G6B5Unorm
+                        | ColorFormat::R32Uint
+                        | ColorFormat::R32Sint
+                        | ColorFormat::Rg32Uint
+                        | ColorFormat::Rg32Sint
+                        | ColorFormat::Rgba32Uint
+                        | ColorFormat::Rgba32Sint
+                )
+        }
+
+        fn validate_fast_clear_words(cb_format: ColorFormat, words: [u32; 4]) -> bool {
+            cb_format.is_integer() || words.iter().all(|&w| f32::from_bits(w).is_finite())
+        }
+
+        fn try_queue_mrt_fast_clear(
+            st: &DirectState,
+            rp: &mut ActiveRenderPass,
+            cmd: &ClearAttachmentsCmd,
+        ) -> Result<bool, String> {
+            if !gfx_fast_clear_enabled()
+                || rp.pass_began
+                || rp.pre_clears_applied
+                || rp.pending_fast_clear
+                || rp.pending_mrt_fast_clear.is_some()
+                || rp.multiview
+                || rp.sample_count > 1
+                || !(2..=4).contains(&rp.color_ids.len())
+                || st.fast_clear_slot >= FAST_CLEAR_PUSH_SLOTS
+                || cmd.attachments.is_empty()
+                || cmd.rects.len() != 1
+            {
+                return Ok(false);
+            }
+            let r = &cmd.rects[0];
+            if r.base_array_layer != 0
+                || r.layer_count.max(1) != 1
+                || clip_clear_rect(r.x, r.y, r.width, r.height, rp.width, rp.height)
+                    != Some((0, 0, rp.width, rp.height))
+            {
+                return Ok(false);
+            }
+            if let Some((ax, ay, aw, ah)) = rp.render_area {
+                if ax != 0 || ay != 0 || aw != rp.width || ah != rp.height {
+                    return Ok(false);
+                }
+            }
+            let mut formats = [ColorFormat::Rgba8Unorm; 4];
+            for (i, &cid) in rp.color_ids.iter().enumerate() {
+                let Some(t) = st.targets.get(&cid) else {
+                    return Ok(false);
+                };
+                if t.samples != 1 || t.width != rp.width || t.height != rp.height {
+                    return Ok(false);
+                }
+                let DirectImageKind::Color { cb_format, .. } = t.kind else {
+                    return Ok(false);
+                };
+                if !Self::mrt_fast_clear_format_supported(cb_format) {
+                    return Ok(false);
+                }
+                formats[i] = cb_format;
+            }
+            let mut color_mask = 0u8;
+            let mut color_words = [[0u32; 4]; 4];
+            let mut clear_depth = false;
+            let mut depth_clear = rp.depth_clear;
+            for att in &cmd.attachments {
+                if (att.aspect_mask & 4) != 0 {
+                    return Ok(false);
+                }
+                let rw = |o: usize| {
+                    u32::from_le_bytes([
+                        att.clear_value[o],
+                        att.clear_value[o + 1],
+                        att.clear_value[o + 2],
+                        att.clear_value[o + 3],
+                    ])
+                };
+                if (att.aspect_mask & 1) != 0 {
+                    let idx = att.color_attachment as usize;
+                    if idx >= rp.color_ids.len() {
+                        return Ok(false);
+                    }
+                    let words = [rw(0), rw(4), rw(8), rw(12)];
+                    if !Self::validate_fast_clear_words(formats[idx], words) {
+                        return Ok(false);
+                    }
+                    color_mask |= 1u8 << (idx as u8);
+                    color_words[idx] = words;
+                }
+                if (att.aspect_mask & 2) != 0 && rp.depth_id.is_some() {
+                    depth_clear = f32::from_bits(rw(0));
+                    clear_depth = true;
+                }
+            }
+            if color_mask == 0 {
+                return Ok(false);
+            }
+            if !rp.preserve {
+                let pre_words = rp.clear_words.unwrap_or_else(|| rp.clear_f32.map(f32::to_bits));
+                for (i, fmt) in formats.iter().enumerate().take(rp.color_ids.len()) {
+                    let bit = 1u8 << (i as u8);
+                    if (color_mask & bit) == 0 {
+                        if !Self::validate_fast_clear_words(*fmt, pre_words) {
+                            return Ok(false);
+                        }
+                        color_mask |= bit;
+                        color_words[i] = pre_words;
+                    }
+                }
+            }
+            if !rp.preserve_depth && rp.depth_id.is_some() && !clear_depth {
+                clear_depth = true;
+                depth_clear = rp.depth_clear;
+            }
+            if let Some(did) = rp.depth_id {
+                let Some(dt) = st.targets.get(&did) else {
+                    return Ok(false);
+                };
+                if !rp.preserve_stencil && dt.stencil_gpu_va().is_some() {
+                    return Ok(false);
+                }
+                if clear_depth {
+                    if !gfx_fast_depth_clear_enabled()
+                        || !depth_clear.is_finite()
+                        || !(0.0..=1.0).contains(&depth_clear)
+                        || dt.samples != 1
+                        || dt.width != rp.width
+                        || dt.height != rp.height
+                    {
+                        return Ok(false);
+                    }
+                    if !matches!(
+                        dt.kind,
+                        DirectImageKind::DepthStencil {
+                            db_format: DepthStencilFormat::D32Sfloat | DepthStencilFormat::D16Unorm,
+                            has_stencil: false,
+                            ..
+                        }
+                    ) {
+                        return Ok(false);
+                    }
+                }
+            }
+            rp.pre_clears_applied = true;
+            rp.pending_mrt_fast_clear = Some(PendingMrtRbClear {
+                color_mask,
+                color_words,
+                clear_depth,
+                depth_clear,
+            });
+            Ok(true)
         }
 
         fn apply_rp_pre_clears(
@@ -4945,7 +5252,7 @@ mod hw {
                     })
                     .map_err(|e| format!("begin_render_pass failed: {e}"))?;
                 let mut full_vp_emitted = false;
-                if rp.pending_fast_clear {
+                let fast_clear_req = if rp.pending_fast_clear {
                     rp.pending_fast_clear = false;
                     let clear_push_va =
                         st.write_fast_clear_push_slot(rp.clear_f32, rp.depth_clear)?;
@@ -4959,24 +5266,69 @@ mod hw {
                         })
                     });
                     st.ensure_fast_clear_pipeline()?;
-                    let (mut clear_state, vs_abi, ps_abi, ps_wave64_safe) = {
-                        let fc = st
-                            .fast_clear_pipeline
-                            .as_ref()
-                            .expect("fast_clear_pipeline initialized");
-                        let mut state = fc.base_state.clone();
-                        let safe = if use_fp16_clear {
-                            state.ps_va = fc.ps_fp16_va;
-                            state.ps_vgprs = fc.ps_fp16_vgprs;
-                            state.ps_lds_bytes = fc.ps_fp16_lds_bytes;
-                            state.ps_scratch = fc.ps_fp16_scratch;
-                            state.ps_fp16_export_mask = 1;
-                            fc.ps_fp16_wave64_safe
-                        } else {
-                            fc.ps_wave64_safe
-                        };
-                        (state, fc.vs_abi.clone(), fc.ps_abi.clone(), safe)
+                    let fc = st
+                        .fast_clear_pipeline
+                        .as_ref()
+                        .expect("fast_clear_pipeline initialized");
+                    let mut state = fc.base_state.clone();
+                    let safe = if use_fp16_clear {
+                        state.ps_va = fc.ps_fp16_va;
+                        state.ps_vgprs = fc.ps_fp16_vgprs;
+                        state.ps_lds_bytes = fc.ps_fp16_lds_bytes;
+                        state.ps_scratch = fc.ps_fp16_scratch;
+                        state.ps_fp16_export_mask = 1;
+                        fc.ps_fp16_wave64_safe
+                    } else {
+                        fc.ps_wave64_safe
                     };
+                    Some((
+                        clear_push_va,
+                        state,
+                        fc.vs_abi.clone(),
+                        fc.ps_abi.clone(),
+                        safe,
+                        rp.depth_id.is_some(),
+                    ))
+                } else if let Some(mrt_clear) = rp.pending_mrt_fast_clear.take() {
+                    let num_outputs = rp.color_ids.len();
+                    let clear_push_va = st.write_fast_clear_mrt_push_slot(
+                        &mrt_clear.color_words,
+                        num_outputs,
+                        mrt_clear.depth_clear,
+                    )?;
+                    st.ensure_fast_clear_mrt_pipeline(num_outputs)?;
+                    let fc = st.fast_clear_mrt_pipelines[num_outputs - 2]
+                        .as_ref()
+                        .expect("fast_clear_mrt_pipeline initialized");
+                    let mut state = fc.base_state.clone();
+                    state.ps_fp16_export_mask = 0;
+                    let all_mask = (1u8 << num_outputs) - 1;
+                    if mrt_clear.color_mask != all_mask {
+                        state.blend_attachments = (0..num_outputs)
+                            .map(|i| BlendAttachmentState {
+                                color_write_mask: if (mrt_clear.color_mask & (1u8 << (i as u8))) != 0 {
+                                    0xf
+                                } else {
+                                    0
+                                },
+                                ..BlendAttachmentState::default()
+                            })
+                            .collect();
+                    }
+                    Some((
+                        clear_push_va,
+                        state,
+                        fc.vs_abi.clone(),
+                        fc.ps_abi.clone(),
+                        fc.ps_wave64_safe,
+                        mrt_clear.clear_depth,
+                    ))
+                } else {
+                    None
+                };
+                if let Some((clear_push_va, mut clear_state, vs_abi, ps_abi, ps_wave64_safe, clear_depth)) =
+                    fast_clear_req
+                {
                     clear_state.ps_wave32 = !(ps_wave64_enabled() && ps_wave64_safe);
                     clear_state.ps_sched_tune = ps_sched_tune_enabled();
                     clear_state.vs_user_sgprs = build_vs_user_sgprs(
@@ -4997,7 +5349,7 @@ mod hw {
                         None,
                         Some(clear_push_va),
                     )?;
-                    if rp.depth_id.is_some() {
+                    if clear_depth {
                         clear_state.depth_stencil.depth_test_enable = true;
                         clear_state.depth_stencil.depth_write_enable = true;
                         clear_state.depth_stencil.depth_compare_op = CompareOp::Always;
@@ -5051,6 +5403,7 @@ mod hw {
                 }
                 rp.pass_began = false;
                 rp.pending_fast_clear = false;
+                rp.pending_mrt_fast_clear = None;
                 rp.dirty_pipeline = true;
                 rp.desc_dirty = true;
                 rp.vb_dirty = true;
@@ -5877,6 +6230,7 @@ mod hw {
                             rp_builder: None,
                             pre_clears_applied: false,
                             pending_fast_clear: false,
+                            pending_mrt_fast_clear: None,
                             viewport: last_viewport.unwrap_or_else(|| Viewport::full(width, height)),
                             scissor: last_scissor.unwrap_or_else(|| Scissor::full(width, height)),
                             dyn_state: last_dyn_state.clone(),
@@ -6263,11 +6617,21 @@ mod hw {
                         let rp = active_rp
                             .as_mut()
                             .ok_or("ClearAttachments outside render pass")?;
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
-                        Self::apply_rp_pre_clears(st, rp, false)?;
-                        Self::flush_rp_builder(st, rp)?;
+                        if !Self::try_queue_mrt_fast_clear(st, rp, &cmd)? {
+                            if rp.pending_fast_clear || rp.pending_mrt_fast_clear.is_some() {
+                                Self::ensure_rp_builder_ready(
+                                    st,
+                                    rp,
+                                    &mut comp_blob,
+                                    &mut comp_has_work,
+                                    &mut pending_compute_queries,
+                                )?;
+                            }
+                            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                            Self::apply_rp_pre_clears(st, rp, false)?;
+                            Self::flush_rp_builder(st, rp)?;
 
-                        for att in &cmd.attachments {
+                            for att in &cmd.attachments {
                             let rw = |o: usize| {
                                 u32::from_le_bytes([
                                     att.clear_value[o],
@@ -6388,6 +6752,7 @@ mod hw {
                                     }
                                 }
                             }
+                        }
                         }
                     }
                     FrameOp::Draw => {
@@ -6738,6 +7103,15 @@ mod hw {
                         }
                         let mut rp = active_rp.take().ok_or("EndRenderPass without active pass")?;
                         flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                        if rp.pending_mrt_fast_clear.is_some() {
+                            Self::ensure_rp_builder_ready(
+                                st,
+                                &mut rp,
+                                &mut comp_blob,
+                                &mut comp_has_work,
+                                &mut pending_compute_queries,
+                            )?;
+                        }
                         Self::apply_rp_pre_clears(st, &mut rp, false)?;
                         if let Some(built) = Self::finish_rp_builder(&mut rp)? {
                             trailing_gfx = Some(built);
@@ -9004,6 +9378,7 @@ mod hw {
                                     callable_offset: 0,
                                     callable_stride: 0,
                                     handle_size: RT_HANDLE_SIZE,
+                                    pipeline_ray_flags: 0,
                                 };
                                 if all_same_bo {
                                     let buf_bytes_u32 = u32::try_from(buf_size)
@@ -14221,6 +14596,43 @@ mod tests {
             assert!(ps_bin.abi.push, "expected fast clear PS to use push constants");
             let exp_en = if fp16_mask == 0 { 0xf } else { 0x3 };
             assert_eq!(ps_bin.exports, vec![(0, exp_en)]);
+            let ps_dis = atrium_rdna4_compiler::listing(&ps_bin.code);
+            assert!(!ps_dis.contains('<'), "undecodable PS words:\n{ps_dis}");
+            assert!(ps_dis.contains("S_LOAD_B128"), "expected S_LOAD_B128:\n{ps_dis}");
+            assert!(ps_dis.contains("EXPORT"), "missing EXPORT:\n{ps_dis}");
+        }
+    }
+
+    #[test]
+    fn fast_clear_mrt_gir_verifies_and_compiles_cleanly() {
+        for num_outputs in 2..=4 {
+            let (vs_func, ps_func) = build_fast_clear_mrt_gir(num_outputs);
+            assert_eq!(vs_func.push_bytes, 68);
+            assert_eq!(ps_func.push_bytes, (num_outputs as u32) * 16);
+            atrium_gir::verify::verify(&vs_func).expect("fast clear MRT VS GIR verify");
+            atrium_gir::verify::verify(&ps_func).expect("fast clear MRT PS GIR verify");
+
+            let vs_bin = atrium_rdna4_compiler::compile(&vs_func).expect("fast clear MRT VS compile");
+            assert_eq!(vs_bin.abi.vs_params, 0);
+            assert!(vs_bin.abi.push, "expected fast clear MRT VS to use push constants");
+            assert_eq!(vs_bin.exports, vec![(12, 0xf)]);
+            let vs_dis = atrium_rdna4_compiler::listing(&vs_bin.code);
+            assert!(!vs_dis.contains('<'), "undecodable VS words:\n{vs_dis}");
+            assert!(vs_dis.contains("S_LOAD_B32"), "expected S_LOAD_B32 for depth clear:\n{vs_dis}");
+
+            let ps_bin = atrium_rdna4_compiler::compile_with_fp16(
+                &ps_func,
+                &atrium_rdna4_compiler::Options {
+                    ps_wave64: true,
+                    ..Default::default()
+                },
+                0,
+            )
+            .expect("fast clear MRT PS compile");
+            assert!(ps_bin.wave64_safe, "expected fast clear MRT PS (n={num_outputs}) to be wave64_safe");
+            assert!(ps_bin.abi.push, "expected fast clear MRT PS to use push constants");
+            let expected_exports: Vec<(u8, u8)> = (0..num_outputs as u8).map(|i| (i, 0xfu8)).collect();
+            assert_eq!(ps_bin.exports, expected_exports);
             let ps_dis = atrium_rdna4_compiler::listing(&ps_bin.code);
             assert!(!ps_dis.contains('<'), "undecodable PS words:\n{ps_dis}");
             assert!(ps_dis.contains("S_LOAD_B128"), "expected S_LOAD_B128:\n{ps_dis}");

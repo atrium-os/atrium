@@ -2071,7 +2071,7 @@ mod tests {
                 miss: &[&ms],
                 hit_groups: &[RtHitGroup { closest_hit: Some(&ch), any_hit: None, intersection: None }],
                 callables: &[],
-                sbt: RtSbtConfig { sbt_buffer: Some((0xFFFF, 0)), miss_offset: 64, miss_stride: 32, hit_offset: 128, hit_stride: 32, callable_offset: 0, callable_stride: 0, handle_size: 0 },
+                sbt: RtSbtConfig { sbt_buffer: Some((0xFFFF, 0)), miss_offset: 64, miss_stride: 32, hit_offset: 128, hit_stride: 32, callable_offset: 0, callable_stride: 0, handle_size: 0, pipeline_ray_flags: 0 },
             },
             &Options::default(),
             Some(4096),

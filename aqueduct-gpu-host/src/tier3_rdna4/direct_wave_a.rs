@@ -4628,6 +4628,7 @@ pub(crate) struct PreparedRtPipeline {
     pub hit_groups_stages: Vec<(Option<Function>, Option<Function>, Option<Function>)>,
     pub callables: Vec<Function>,
     pub group_handles: Vec<RtGroupHandleKind>,
+    pub pipeline_ray_flags: u32,
     pub pipeline_digest: [u8; 32],
 }
 
@@ -4746,8 +4747,21 @@ impl PreparedRtPipeline {
             return Err("RT pipeline requires at least one RayGeneration group".into());
         }
 
+        // Map VK_PIPELINE_CREATE_RAY_TRACING_SKIP_{TRIANGLES,AABBS}_BIT_KHR
+        // (`0x1000` / `0x2000`) to SPIR-V `RayFlagsSkip{Triangles,AABBs}KHR` (`0x100` / `0x200`).
+        const VK_PIPELINE_RT_SKIP_TRIANGLES_BIT_KHR: u32 = 0x0000_1000;
+        const VK_PIPELINE_RT_SKIP_AABBS_BIT_KHR: u32 = 0x0000_2000;
+        let mut pipeline_ray_flags = 0u32;
+        if (req.flags & VK_PIPELINE_RT_SKIP_TRIANGLES_BIT_KHR) != 0 {
+            pipeline_ray_flags |= 0x100;
+        }
+        if (req.flags & VK_PIPELINE_RT_SKIP_AABBS_BIT_KHR) != 0 {
+            pipeline_ray_flags |= 0x200;
+        }
+
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
+        h.update(&pipeline_ray_flags.to_le_bytes());
         h.update(&req.max_ray_recursion_depth.to_le_bytes());
         for (desc, spv) in req.stages.iter().zip(stage_spirvs) {
             h.update(&desc.stage.to_le_bytes());
@@ -4775,6 +4789,7 @@ impl PreparedRtPipeline {
             hit_groups_stages,
             callables,
             group_handles,
+            pipeline_ray_flags,
             pipeline_digest,
         })
     }
@@ -4795,10 +4810,11 @@ impl PreparedRtPipeline {
     pub fn compile_variant_with_local_size(
         &self,
         raygen_idx: usize,
-        sbt: RtSbtConfig,
+        mut sbt: RtSbtConfig,
         sbt_buffer_bytes: Option<u32>,
         local_size: [u32; 3],
     ) -> Result<Binary, String> {
+        sbt.pipeline_ray_flags |= self.pipeline_ray_flags;
         let want_fast_rt = rt_fast_traversal_enabled();
         let want_w23 = rt_wave23_opt_enabled();
         let want_w24 = rt_wave24_opt_enabled();
@@ -5689,6 +5705,7 @@ mod tests {
             hit_groups_stages: vec![(Some(ch), None, None)],
             callables: vec![],
             group_handles: vec![],
+            pipeline_ray_flags: 0,
             pipeline_digest: [7u8; 32],
         };
         let bin_1x1 = prep
@@ -5838,6 +5855,7 @@ mod tests {
             hit_groups_stages: vec![(Some(ch), None, None)],
             callables: vec![],
             group_handles: vec![],
+            pipeline_ray_flags: 0,
             pipeline_digest: [9u8; 32],
         };
         let bin_8x8 = prep
@@ -5845,6 +5863,65 @@ mod tests {
             .expect("2-bounce 8x8 variant compiles");
         assert_eq!(bin_8x8.lds_bytes, 4096);
         assert!(!bin_8x8.uses_barrier);
+
+        // Verify pipeline-level RT skip flags map to SPIR-V ray flags and digest.
+        use rspirv::binary::Assemble as _;
+        let mut rgen_b = rspirv::dr::Builder::new();
+        rgen_b.set_version(1, 5);
+        rgen_b.capability(rspirv::spirv::Capability::Shader);
+        rgen_b.capability(rspirv::spirv::Capability::RayTracingKHR);
+        rgen_b.extension("SPV_KHR_ray_tracing");
+        rgen_b.memory_model(
+            rspirv::spirv::AddressingModel::Logical,
+            rspirv::spirv::MemoryModel::GLSL450,
+        );
+        let void_ty = rgen_b.type_void();
+        let fn_ty = rgen_b.type_function(void_ty, vec![]);
+        let rgen_fn = rgen_b
+            .begin_function(void_ty, None, rspirv::spirv::FunctionControl::NONE, fn_ty)
+            .unwrap();
+        rgen_b.begin_block(None).unwrap();
+        rgen_b.ret().unwrap();
+        rgen_b.end_function().unwrap();
+        rgen_b.entry_point(
+            rspirv::spirv::ExecutionModel::RayGenerationKHR,
+            rgen_fn,
+            "main",
+            vec![],
+        );
+        let rgen_spv: Vec<u8> = rgen_b
+            .module()
+            .assemble()
+            .into_iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let mk_req = |flags: u32| RtPipelineCreatePayload {
+            pipeline_id: aqueduct_gpu::ids::ResourceId(1),
+            flags,
+            stages: vec![aqueduct_gpu::payloads::RtShaderStageDesc {
+                stage: 0x0100,
+                shader_id: aqueduct_gpu::ids::ResourceId(2),
+                entry_point: "main".into(),
+                spec_overrides: vec![],
+            }],
+            groups: vec![aqueduct_gpu::payloads::RtShaderGroupDesc {
+                group_type: 0,
+                general_shader: 0,
+                closest_hit_shader: u32::MAX,
+                any_hit_shader: u32::MAX,
+                intersection_shader: u32::MAX,
+            }],
+            max_ray_recursion_depth: 1,
+            state_blob: vec![],
+        };
+        let p_none = PreparedRtPipeline::from_payload(&mk_req(0), &[rgen_spv.clone()]).unwrap();
+        let p_tri = PreparedRtPipeline::from_payload(&mk_req(0x0000_1000), &[rgen_spv.clone()]).unwrap();
+        let p_aabb = PreparedRtPipeline::from_payload(&mk_req(0x0000_2000), &[rgen_spv]).unwrap();
+        assert_eq!(p_none.pipeline_ray_flags, 0);
+        assert_eq!(p_tri.pipeline_ray_flags, 0x100);
+        assert_eq!(p_aabb.pipeline_ray_flags, 0x200);
+        assert_ne!(p_none.pipeline_digest, p_tri.pipeline_digest);
+        assert_ne!(p_tri.pipeline_digest, p_aabb.pipeline_digest);
     }
 
     #[test]

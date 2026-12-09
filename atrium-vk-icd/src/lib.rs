@@ -470,6 +470,7 @@ struct ActiveMultiviewCapture {
     clear_color_views: u32,
     clear_depth_views: u32,
     clear_stencil_views: u32,
+    mrt_color_clears: Vec<(u32, aqueduct_gpu::ClearAttachment)>,
     saved_outer_frame: aqueduct_gpu::frame::FrameBuilder,
 }
 
@@ -9943,6 +9944,39 @@ fn replay_multiview_capture(
             cb.recording_error = true;
             return;
         }
+        let view_mrt_clears: Vec<aqueduct_gpu::ClearAttachment> = cap
+            .mrt_color_clears
+            .iter()
+            .filter(|(views, _)| (*views & v_bit) != 0)
+            .map(|(_, att)| att.clone())
+            .collect();
+        if !view_mrt_clears.is_empty() {
+            if let Some((ax, ay, aw, ah)) = cap.clear.render_area {
+                if ax >= 0
+                    && ay >= 0
+                    && aw > 0
+                    && ah > 0
+                    && cb
+                        .frame
+                        .push_clear_attachments(&aqueduct_gpu::ClearAttachmentsCmd {
+                            attachments: view_mrt_clears,
+                            rects: vec![aqueduct_gpu::ClearRect {
+                                x: ax,
+                                y: ay,
+                                width: aw,
+                                height: ah,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            }],
+                        })
+                        .is_err()
+                {
+                    cb.frame = rollback;
+                    cb.recording_error = true;
+                    return;
+                }
+            }
+        }
         let mut decoder = aqueduct_gpu::frame::FrameDecoder::new(captured_bytes);
         loop {
             match decoder.next() {
@@ -10061,6 +10095,7 @@ fn begin_rp_subpass(
     };
 
     let mut color_ids: Vec<u32> = Vec::new();
+    let mut color_att_slots: Vec<(u32, usize)> = Vec::new();
     let mut color_srgb = false;
     let mut first_color_att_idx: Option<usize> = None;
     let mut depth_att_idx: Option<usize> = None;
@@ -10133,6 +10168,8 @@ fn begin_rp_subpass(
                         first_color_att_idx = Some(a_usize);
                         color_srgb = srgb;
                     }
+                    let slot = color_ids.len() as u32;
+                    color_att_slots.push((slot, a_usize));
                     color_ids.push(id.raw());
                     src_id_opt = Some(id);
                 }
@@ -10210,6 +10247,8 @@ fn begin_rp_subpass(
                         first_color_att_idx = Some(idx);
                         color_srgb = srgb;
                     }
+                    let slot = color_ids.len() as u32;
+                    color_att_slots.push((slot, idx));
                     color_ids.push(id.raw());
                 }
             }
@@ -10218,7 +10257,44 @@ fn begin_rp_subpass(
 
     let active_views: u32 = if view_mask != 0 { view_mask } else { 1u32 };
 
-    let (clear_color_views, preserve) = if let Some(ci) = first_color_att_idx {
+    let is_mrt = color_ids.len() > 1;
+    let mut mrt_color_clears: Vec<(u32, aqueduct_gpu::ClearAttachment)> = Vec::new();
+    let (clear_color_views, preserve) = if is_mrt {
+        let mut cleared_indices: Vec<usize> = Vec::new();
+        for &(slot, ci) in &color_att_slots {
+            let is_clear = state
+                .rp
+                .attachments
+                .get(ci)
+                .is_some_and(|a| a.load_op == 1);
+            if !is_clear {
+                continue;
+            }
+            let prev = state.cleared_attachments.get(ci).copied().unwrap_or(0);
+            let to_clear = active_views & !prev;
+            if to_clear != 0 {
+                if let Some(&cv) = state.clear_values.get(ci) {
+                    mrt_color_clears.push((
+                        to_clear,
+                        aqueduct_gpu::ClearAttachment {
+                            aspect_mask: 1,
+                            color_attachment: slot,
+                            clear_value: cv,
+                        },
+                    ));
+                }
+            }
+            if !cleared_indices.contains(&ci) {
+                cleared_indices.push(ci);
+            }
+        }
+        for ci in cleared_indices {
+            if ci < state.cleared_attachments.len() {
+                state.cleared_attachments[ci] |= active_views;
+            }
+        }
+        (0u32, true)
+    } else if let Some(ci) = first_color_att_idx {
         let load_is_preserve = state
             .rp
             .attachments
@@ -10364,6 +10440,7 @@ fn begin_rp_subpass(
             clear_color_views,
             clear_depth_views,
             clear_stencil_views,
+            mrt_color_clears,
             saved_outer_frame: saved_outer,
         });
     } else if emit_begin_rp_ops(
@@ -10377,6 +10454,31 @@ fn begin_rp_subpass(
     {
         cb.recording_error = true;
         return false;
+    } else if !mrt_color_clears.is_empty() {
+        if let Some((ax, ay, aw, ah)) = render_area {
+            if ax >= 0 && ay >= 0 && aw > 0 && ah > 0 {
+                let atts: Vec<aqueduct_gpu::ClearAttachment> =
+                    mrt_color_clears.into_iter().map(|(_, a)| a).collect();
+                if cb
+                    .frame
+                    .push_clear_attachments(&aqueduct_gpu::ClearAttachmentsCmd {
+                        attachments: atts,
+                        rects: vec![aqueduct_gpu::ClearRect {
+                            x: ax,
+                            y: ay,
+                            width: aw,
+                            height: ah,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        }],
+                    })
+                    .is_err()
+                {
+                    cb.recording_error = true;
+                    return false;
+                }
+            }
+        }
     }
     true
 }
@@ -10721,6 +10823,7 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
     let mut clear_rgba8 = [0u8, 0, 0, 255];
     let mut clear_words = None;
     let mut preserve = is_resuming;
+    let mut color_clears: Vec<aqueduct_gpu::ClearAttachment> = Vec::new();
     let mut layered_clears: Vec<aqueduct_gpu::ClearAttachment> = Vec::new();
 
     for idx in 0..color_count as usize {
@@ -10772,11 +10875,13 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
         let load_op = unsafe { std::ptr::read_unaligned(att.add(44) as *const u32) };
         let att_clear_bytes: [u8; 16] = unsafe { std::ptr::read_unaligned(att.add(52) as *const [u8; 16]) };
         if !is_resuming && load_op == 1 && image_id.is_some() {
-            layered_clears.push(aqueduct_gpu::ClearAttachment {
+            let clear_att = aqueduct_gpu::ClearAttachment {
                 aspect_mask: 1,
                 color_attachment: idx as u32,
                 clear_value: att_clear_bytes,
-            });
+            };
+            color_clears.push(clear_att.clone());
+            layered_clears.push(clear_att);
         }
         if idx == 0 {
             preserve = is_resuming || load_op == 0;
@@ -10882,6 +10987,15 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
         }
     }
 
+    let is_mrt = color_slots.len() > 1;
+    if is_mrt {
+        preserve = true;
+    }
+    let mrt_color_clears: Vec<(u32, aqueduct_gpu::ClearAttachment)> = if is_mrt && view_mask != 0 {
+        color_clears.iter().cloned().map(|att| (view_mask, att)).collect()
+    } else {
+        Vec::new()
+    };
     cb.last_emitted_push_constants = None;
     cb.pending_resolves = if is_suspending {
         Vec::new()
@@ -10947,6 +11061,7 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
             clear_color_views: if preserve { 0 } else { view_mask },
             clear_depth_views: if preserve_depth { 0 } else { view_mask },
             clear_stencil_views: if preserve_stencil { 0 } else { view_mask },
+            mrt_color_clears,
             saved_outer_frame: saved_outer,
         });
     } else if emit_begin_rp_ops(
@@ -10961,18 +11076,42 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
         cb.in_dynamic_rendering = false;
         cb.recording_error = true;
         return;
-    } else if layer_count > 1 && !layered_clears.is_empty() && area_w > 0 && area_h > 0 && area_x >= 0 && area_y >= 0 {
-        let _ = cb.frame.push_clear_attachments(&aqueduct_gpu::ClearAttachmentsCmd {
-            attachments: layered_clears,
-            rects: vec![aqueduct_gpu::ClearRect {
-                x: area_x,
-                y: area_y,
-                width: area_w,
-                height: area_h,
-                base_array_layer: 1,
-                layer_count: layer_count - 1,
-            }],
-        });
+    } else {
+        if is_mrt && !color_clears.is_empty() && area_w > 0 && area_h > 0 && area_x >= 0 && area_y >= 0 {
+            if cb
+                .frame
+                .push_clear_attachments(&aqueduct_gpu::ClearAttachmentsCmd {
+                    attachments: color_clears,
+                    rects: vec![aqueduct_gpu::ClearRect {
+                        x: area_x,
+                        y: area_y,
+                        width: area_w,
+                        height: area_h,
+                        base_array_layer: 0,
+                        layer_count: layer_count.max(1),
+                    }],
+                })
+                .is_err()
+            {
+                cb.in_dynamic_rendering = false;
+                cb.recording_error = true;
+                return;
+            }
+            layered_clears.retain(|a| a.aspect_mask != 1);
+        }
+        if layer_count > 1 && !layered_clears.is_empty() && area_w > 0 && area_h > 0 && area_x >= 0 && area_y >= 0 {
+            let _ = cb.frame.push_clear_attachments(&aqueduct_gpu::ClearAttachmentsCmd {
+                attachments: layered_clears,
+                rects: vec![aqueduct_gpu::ClearRect {
+                    x: area_x,
+                    y: area_y,
+                    width: area_w,
+                    height: area_h,
+                    base_array_layer: 1,
+                    layer_count: layer_count - 1,
+                }],
+            });
+        }
     }
 }
 
@@ -15286,6 +15425,7 @@ pub unsafe extern "C" fn vkCmdExecuteCommands(
         }
         primary.has_compute_dispatch |= sec.has_compute_dispatch;
         primary.has_device_write_work |= sec.has_device_write_work;
+        primary.last_emitted_push_constants = None;
         let bytes = sec.frame.as_bytes();
         let mut off = 0;
         while off + 8 <= bytes.len() {
@@ -18252,10 +18392,12 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
             .iter()
             .map(|(h, f, e, so)| (*h, *f, e.as_slice(), so.as_slice()))
             .collect();
+        const VK_PIPELINE_RT_SKIP_FLAGS_MASK: u32 = 0x0000_1000 | 0x0000_2000;
         let rt_key_hash = residency::rt_pipeline_key_hash(
             &key_stage_refs,
             &group_bytes,
             info.max_pipeline_ray_recursion_depth,
+            info.flags.as_raw() & VK_PIPELINE_RT_SKIP_FLAGS_MASK,
         );
 
         if let Ok(mut pipelines) = dev.pipelines.lock() {
@@ -33562,6 +33704,321 @@ devices: Vec::new(),
             vkDestroyCommandPool(dev, pool, std::ptr::null());
             vkDestroyImageView(dev, view, std::ptr::null());
             vkDestroyImage(dev, img, std::ptr::null());
+            vkDestroyDevice(dev, std::ptr::null());
+        }
+    }
+
+    #[test]
+    fn wave32_mrt_per_attachment_clears_and_execute_commands_push_reset() {
+        use ash::vk::{self, Handle};
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: true,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: false,
+            ray_query: false,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
+            shader_i8_i16_dot: false,
+            extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: true,
+            timeline: std::sync::atomic::AtomicU64::new(0),
+            devices: Vec::new(),
+        };
+        let mut pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu_client::GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let qp = 1.0f32;
+        let qci = vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(0)
+            .queue_priorities(std::slice::from_ref(&qp));
+        let dci = vk::DeviceCreateInfo::default().queue_create_infos(std::slice::from_ref(&qci));
+        let mut dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkCreateDevice(&mut pd as *mut _ as VkPhysicalDevice, (&dci as *const vk::DeviceCreateInfo).cast(), std::ptr::null(), &mut dev) },
+            VK_SUCCESS
+        );
+        let dev_ref = unsafe { &*(dev as *const AtriumDevice) };
+
+        let mut imgs = [0u64; 3];
+        let mut views = [0u64; 3];
+        for i in 0..3 {
+            let ici = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(vk::Format::R16G16_SINT)
+                .extent(vk::Extent3D { width: 16, height: 16, depth: 1 })
+                .mip_levels(1)
+                .array_layers(4)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT);
+            assert_eq!(unsafe { vkCreateImage(dev, (&ici as *const vk::ImageCreateInfo).cast(), std::ptr::null(), &mut imgs[i]) }, VK_SUCCESS);
+            dev_ref.images.lock().unwrap().get_mut(&imgs[i]).unwrap().image_id = Some(aqueduct_gpu::ids::ResourceId(10 + i as u32));
+            let vci = vk::ImageViewCreateInfo::default()
+                .image(vk::Image::from_raw(imgs[i]))
+                .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
+                .format(vk::Format::R16G16_SINT)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 4,
+                });
+            assert_eq!(unsafe { vkCreateImageView(dev, (&vci as *const vk::ImageViewCreateInfo).cast(), std::ptr::null(), &mut views[i]) }, VK_SUCCESS);
+        }
+
+        let mut pool: u64 = 0;
+        assert_eq!(unsafe { vkCreateCommandPool(dev, std::ptr::null(), std::ptr::null(), &mut pool) }, VK_SUCCESS);
+        let ai_pri = vk::CommandBufferAllocateInfo::default()
+            .command_pool(vk::CommandPool::from_raw(pool))
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let mut cb: VkCommandBuffer = std::ptr::null_mut();
+        assert_eq!(unsafe { vkAllocateCommandBuffers(dev, (&ai_pri as *const vk::CommandBufferAllocateInfo).cast(), &mut cb) }, VK_SUCCESS);
+
+        // 1) Mixed MRT dynamic rendering: att0 DONT_CARE (dirty words), att1 CLEAR (1, 1, 0, 0), att2 LOAD, layerCount = 2.
+        assert_eq!(unsafe { vkBeginCommandBuffer(cb, std::ptr::null()) }, VK_SUCCESS);
+        let att_mixed = [
+            vk::RenderingAttachmentInfo::default()
+                .image_view(vk::ImageView::from_raw(views[0]))
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .clear_value(vk::ClearValue { color: vk::ClearColorValue { int32: [99, 77, 55, 33] } }),
+            vk::RenderingAttachmentInfo::default()
+                .image_view(vk::ImageView::from_raw(views[1]))
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .clear_value(vk::ClearValue { color: vk::ClearColorValue { int32: [1, 1, 0, 0] } }),
+            vk::RenderingAttachmentInfo::default()
+                .image_view(vk::ImageView::from_raw(views[2]))
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::LOAD),
+        ];
+        let ri_mixed = vk::RenderingInfo::default()
+            .render_area(vk::Rect2D { offset: vk::Offset2D { x: 2, y: 3 }, extent: vk::Extent2D { width: 8, height: 6 } })
+            .layer_count(2)
+            .color_attachments(&att_mixed);
+        unsafe {
+            vkCmdBeginRendering(cb, (&ri_mixed as *const vk::RenderingInfo).cast());
+            vkCmdEndRendering(cb);
+        }
+        assert_eq!(unsafe { vkEndCommandBuffer(cb) }, VK_SUCCESS);
+        {
+            let bytes = cmdbuf_recorded_bytes(cb);
+            let mut dec = aqueduct_gpu::frame::FrameDecoder::new(&bytes);
+            let mut rp_preserve = None;
+            let mut clears = Vec::new();
+            while let Ok(Some((op, body))) = dec.next() {
+                match op {
+                    aqueduct_gpu::opcodes::FrameOp::BeginRenderPass => {
+                        let flags = u32::from_le_bytes(body[8..12].try_into().unwrap());
+                        rp_preserve = Some((flags & 0x01) != 0);
+                    }
+                    aqueduct_gpu::opcodes::FrameOp::ClearAttachments => {
+                        clears.push(aqueduct_gpu::ClearAttachmentsCmd::from_bytes(body).unwrap());
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(rp_preserve, Some(true), "MRT pass must preserve color in BeginRenderPass");
+            assert_eq!(clears.len(), 1, "MRT layered pass must emit exactly one color ClearAttachments without double-clearing layers");
+            assert_eq!(clears[0].attachments.len(), 1);
+            assert_eq!(clears[0].attachments[0].color_attachment, 1);
+            assert_eq!(
+                clears[0].attachments[0].clear_value,
+                [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            );
+            assert_eq!(clears[0].rects[0].base_array_layer, 0);
+            assert_eq!(clears[0].rects[0].layer_count, 2);
+        }
+
+        // 2) Distinct CLEAR values across att0 and att1 + multiview (view_mask = 0b101).
+        assert_eq!(unsafe { vkBeginCommandBuffer(cb, std::ptr::null()) }, VK_SUCCESS);
+        let att_mv = [
+            vk::RenderingAttachmentInfo::default()
+                .image_view(vk::ImageView::from_raw(views[0]))
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .clear_value(vk::ClearValue { color: vk::ClearColorValue { int32: [7, 8, 9, 10] } }),
+            vk::RenderingAttachmentInfo::default()
+                .image_view(vk::ImageView::from_raw(views[1]))
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .clear_value(vk::ClearValue { color: vk::ClearColorValue { int32: [11, 12, 13, 14] } }),
+        ];
+        let ri_mv = vk::RenderingInfo::default()
+            .render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: 16, height: 16 } })
+            .layer_count(1)
+            .view_mask(0b101)
+            .color_attachments(&att_mv);
+        unsafe {
+            vkCmdBeginRendering(cb, (&ri_mv as *const vk::RenderingInfo).cast());
+            vkCmdEndRendering(cb);
+        }
+        assert_eq!(unsafe { vkEndCommandBuffer(cb) }, VK_SUCCESS);
+        {
+            let bytes = cmdbuf_recorded_bytes(cb);
+            let mut dec = aqueduct_gpu::frame::FrameDecoder::new(&bytes);
+            let mut view_clears = Vec::new();
+            let mut cur_view = None;
+            while let Ok(Some((op, body))) = dec.next() {
+                match op {
+                    aqueduct_gpu::opcodes::FrameOp::BeginRenderPass => {
+                        let flags = u32::from_le_bytes(body[8..12].try_into().unwrap());
+                        assert_ne!(flags & 0x01, 0, "multiview MRT must preserve color in BeginRenderPass");
+                    }
+                    aqueduct_gpu::opcodes::FrameOp::SetViewIndex => {
+                        cur_view = Some(aqueduct_gpu::SetViewIndexCmd::from_bytes(body).unwrap().view_index);
+                    }
+                    aqueduct_gpu::opcodes::FrameOp::ClearAttachments => {
+                        let c = aqueduct_gpu::ClearAttachmentsCmd::from_bytes(body).unwrap();
+                        view_clears.push((cur_view, c));
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(view_clears.len(), 2);
+            assert_eq!(view_clears[0].0, Some(0));
+            assert_eq!(view_clears[1].0, Some(2));
+            for (_, c) in &view_clears {
+                assert_eq!(c.attachments.len(), 2);
+                assert_eq!(c.attachments[0].color_attachment, 0);
+                assert_eq!(c.attachments[0].clear_value[0..8], [7, 0, 0, 0, 8, 0, 0, 0]);
+                assert_eq!(c.attachments[1].color_attachment, 1);
+                assert_eq!(c.attachments[1].clear_value[0..8], [11, 0, 0, 0, 12, 0, 0, 0]);
+            }
+        }
+
+        // 3) Traditional VkRenderPass MRT mixed LOAD / CLEAR.
+        let rp_atts = [
+            vk::AttachmentDescription::default()
+                .format(vk::Format::R16G16_SINT)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+            vk::AttachmentDescription::default()
+                .format(vk::Format::R16G16_SINT)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+        ];
+        let rp_refs = [
+            vk::AttachmentReference::default().attachment(0).layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+            vk::AttachmentReference::default().attachment(1).layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+        ];
+        let rp_subpass = vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&rp_refs);
+        let rp_ci = vk::RenderPassCreateInfo::default()
+            .attachments(&rp_atts)
+            .subpasses(std::slice::from_ref(&rp_subpass));
+        let mut rp: u64 = 0;
+        assert_eq!(unsafe { vkCreateRenderPass(dev, (&rp_ci as *const vk::RenderPassCreateInfo).cast(), std::ptr::null(), &mut rp) }, VK_SUCCESS);
+        let fb_views = [vk::ImageView::from_raw(views[0]), vk::ImageView::from_raw(views[1])];
+        let fb_ci = vk::FramebufferCreateInfo::default()
+            .render_pass(vk::RenderPass::from_raw(rp))
+            .attachments(&fb_views)
+            .width(16)
+            .height(16)
+            .layers(1);
+        let mut fb: u64 = 0;
+        assert_eq!(unsafe { vkCreateFramebuffer(dev, (&fb_ci as *const vk::FramebufferCreateInfo).cast(), std::ptr::null(), &mut fb) }, VK_SUCCESS);
+        let rp_clear_vals = [
+            vk::ClearValue { color: vk::ClearColorValue { int32: [9, 9, 9, 9] } },
+            vk::ClearValue { color: vk::ClearColorValue { int32: [3, 4, 5, 6] } },
+        ];
+        let rp_begin = vk::RenderPassBeginInfo::default()
+            .render_pass(vk::RenderPass::from_raw(rp))
+            .framebuffer(vk::Framebuffer::from_raw(fb))
+            .render_area(vk::Rect2D { offset: vk::Offset2D { x: 1, y: 2 }, extent: vk::Extent2D { width: 10, height: 12 } })
+            .clear_values(&rp_clear_vals);
+        assert_eq!(unsafe { vkBeginCommandBuffer(cb, std::ptr::null()) }, VK_SUCCESS);
+        unsafe {
+            vkCmdBeginRenderPass(cb, (&rp_begin as *const vk::RenderPassBeginInfo).cast(), vk::SubpassContents::INLINE.as_raw() as u32);
+            vkCmdEndRenderPass(cb);
+        }
+        assert_eq!(unsafe { vkEndCommandBuffer(cb) }, VK_SUCCESS);
+        {
+            let bytes = cmdbuf_recorded_bytes(cb);
+            let mut dec = aqueduct_gpu::frame::FrameDecoder::new(&bytes);
+            let mut clears = Vec::new();
+            while let Ok(Some((op, body))) = dec.next() {
+                match op {
+                    aqueduct_gpu::opcodes::FrameOp::BeginRenderPass => {
+                        let flags = u32::from_le_bytes(body[8..12].try_into().unwrap());
+                        assert_ne!(flags & 0x01, 0, "renderpass MRT must preserve att0 LOAD");
+                    }
+                    aqueduct_gpu::opcodes::FrameOp::ClearAttachments => {
+                        clears.push(aqueduct_gpu::ClearAttachmentsCmd::from_bytes(body).unwrap());
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(clears.len(), 1);
+            assert_eq!(clears[0].attachments.len(), 1);
+            assert_eq!(clears[0].attachments[0].color_attachment, 1);
+            assert_eq!(clears[0].attachments[0].clear_value[0..8], [3, 0, 0, 0, 4, 0, 0, 0]);
+        }
+
+        // 4) vkCmdExecuteCommands invalidates primary.last_emitted_push_constants.
+        let ai_sec = vk::CommandBufferAllocateInfo::default()
+            .command_pool(vk::CommandPool::from_raw(pool))
+            .level(vk::CommandBufferLevel::SECONDARY)
+            .command_buffer_count(1);
+        let mut sec_cb: VkCommandBuffer = std::ptr::null_mut();
+        assert_eq!(unsafe { vkAllocateCommandBuffers(dev, (&ai_sec as *const vk::CommandBufferAllocateInfo).cast(), &mut sec_cb) }, VK_SUCCESS);
+        let pc_a = [1u32, 2, 3, 4];
+        let pc_b = [9u32, 9, 9, 9];
+        assert_eq!(unsafe { vkBeginCommandBuffer(sec_cb, std::ptr::null()) }, VK_SUCCESS);
+        unsafe { vkCmdPushConstants(sec_cb, 0, 1, 0, 16, pc_b.as_ptr().cast()); }
+        assert_eq!(unsafe { vkEndCommandBuffer(sec_cb) }, VK_SUCCESS);
+
+        assert_eq!(unsafe { vkBeginCommandBuffer(cb, std::ptr::null()) }, VK_SUCCESS);
+        unsafe {
+            vkCmdPushConstants(cb, 0, 1, 0, 16, pc_a.as_ptr().cast());
+            vkCmdExecuteCommands(cb, 1, &sec_cb);
+            vkCmdPushConstants(cb, 0, 1, 0, 16, pc_a.as_ptr().cast());
+        }
+        assert_eq!(unsafe { vkEndCommandBuffer(cb) }, VK_SUCCESS);
+        {
+            let bytes = cmdbuf_recorded_bytes(cb);
+            let mut dec = aqueduct_gpu::frame::FrameDecoder::new(&bytes);
+            let mut pushes = Vec::new();
+            while let Ok(Some((op, body))) = dec.next() {
+                if op == aqueduct_gpu::opcodes::FrameOp::PushConstants {
+                    pushes.push(body[4..20].to_vec());
+                }
+            }
+            assert_eq!(pushes.len(), 3, "primary push after secondary ExecuteCommands must not be wrongly deduped");
+            assert_eq!(pushes[0], pc_a.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+            assert_eq!(pushes[1], pc_b.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+            assert_eq!(pushes[2], pc_a.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+        }
+
+        unsafe {
+            vkDestroyFramebuffer(dev, fb, std::ptr::null());
+            vkDestroyRenderPass(dev, rp, std::ptr::null());
+            vkDestroyCommandPool(dev, pool, std::ptr::null());
+            for v in views { vkDestroyImageView(dev, v, std::ptr::null()); }
+            for im in imgs { vkDestroyImage(dev, im, std::ptr::null()); }
             vkDestroyDevice(dev, std::ptr::null());
         }
     }

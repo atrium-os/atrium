@@ -2889,6 +2889,10 @@ pub struct RtSbtConfig {
     /// Byte size of the leading opaque shader group handle inside each SBT
     /// record (`0` in synthetic unit tests; `32` for Vulkan SBT buffers).
     pub handle_size: u32,
+    /// Pipeline-level `VkPipelineCreateFlags` mapped to SPIR-V ray flags
+    /// (`RAY_FLAG_SKIP_TRIANGLES` = `0x100`, `RAY_FLAG_SKIP_AABBS` = `0x200`),
+    /// ORed into every `TraceRay` `ray_flags` in the pipeline.
+    pub pipeline_ray_flags: u32,
 }
 
 /// Complete ray-tracing pipeline inputs for [`compile_rt_uber_kernel`].
@@ -3891,6 +3895,16 @@ impl<'p, 'r> LinkState<'p, 'r> {
         t_max: ValueId,
         payload_priv: u32,
     ) -> Result<(), Error> {
+        let traversal_ray_flags = if self.pipeline.sbt.pipeline_ray_flags != 0 {
+            let pf = self.emit(out, Ty::I32, Op::Const(self.pipeline.sbt.pipeline_ray_flags));
+            let combined = self.emit(out, Ty::I32, Op::Bin(BinOp::Or, ray_flags, pf));
+            if let Some(&c) = self.consts.get(&ray_flags) {
+                self.consts.insert(combined, c | self.pipeline.sbt.pipeline_ray_flags);
+            }
+            combined
+        } else {
+            ray_flags
+        };
         let m4 = self.emit(out, Ty::I32, Op::Const(0xF));
         let sbt_offset = self.emit(out, Ty::I32, Op::Bin(BinOp::And, sbt_offset, m4));
         let sbt_stride = self.emit(out, Ty::I32, Op::Bin(BinOp::And, sbt_stride, m4));
@@ -3919,7 +3933,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
                 rq,
                 rq_index: None,
                 accel,
-                ray_flags,
+                ray_flags: traversal_ray_flags,
                 cull_mask,
                 origin,
                 t_min,
