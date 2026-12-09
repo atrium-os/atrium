@@ -452,6 +452,9 @@ mod tests {
             push_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: vec![],
         };
         let zero = f.new_value(Ty::I32);

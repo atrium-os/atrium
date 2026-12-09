@@ -153,7 +153,8 @@ impl<'a> U<'a> {
                         | Op::RayQueryGet { .. }
                         | Op::ReportIntersection { .. } => true,
                         Op::ImageQuerySizeIndexed { non_uniform, .. }
-                        | Op::ImageQueryLevelsIndexed { non_uniform, .. } => *non_uniform,
+                        | Op::ImageQueryLevelsIndexed { non_uniform, .. }
+                        | Op::LoadAccelStructVa { non_uniform, .. } => *non_uniform,
                         Op::LoadIndexed { set, binding, non_uniform, .. } => {
                             *non_uniform || self.written_arrays.contains(&(*set, *binding))
                         }

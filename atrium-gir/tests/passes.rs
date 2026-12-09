@@ -182,6 +182,9 @@ fn unroll_4x_counted_loop_matches_interpreter_for_all_trip_counts() {
             buffers: vec![(0, 0), (0, 1)],
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: vec![],
         };
         let c0 = f.new_value(Ty::I32);
@@ -273,6 +276,9 @@ fn unroll_4x_counted_loop_matches_interpreter_for_all_trip_counts() {
             buffers: vec![(0, 0), (0, 1)],
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: vec![],
         };
         let c0 = f.new_value(Ty::I32);

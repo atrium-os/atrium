@@ -18,6 +18,9 @@ fn empty_cs(name: &str) -> Function {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     }
 }
@@ -271,6 +274,9 @@ fn gir_verify_rejects_invalid_int_dot_and_allows_vertex_atomics() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let mut r = vec![];

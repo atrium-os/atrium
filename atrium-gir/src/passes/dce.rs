@@ -102,6 +102,7 @@ fn sweep(r: &mut Region, uses: &HashMap<ValueId, usize>) -> bool {
                         i.op,
                         Op::Load(..)
                             | Op::LoadIndexed { .. }
+                            | Op::LoadAccelStructVa { .. }
                             | Op::Subgroup(..)
                             | Op::Deriv(..)
                             | Op::ImageSample { .. }
@@ -206,6 +207,7 @@ fn mark(r: &Region, live: &mut std::collections::HashSet<ValueId>, ifs: &mut Vec
                         op,
                         Op::Load(..)
                             | Op::LoadIndexed { .. }
+                            | Op::LoadAccelStructVa { .. }
                             | Op::Subgroup(..)
                             | Op::Deriv(..)
                             | Op::ImageSample { .. }

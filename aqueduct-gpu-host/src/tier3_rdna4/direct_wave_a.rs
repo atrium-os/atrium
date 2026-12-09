@@ -1298,6 +1298,7 @@ pub(crate) enum BoundDescEntry {
         usage: ImageUsage,
         sampler_id: u32,
     },
+    AccelStruct(u32),
 }
 
 /// Element stride in bytes of a GPU descriptor array slab matching `isel.rs`.
@@ -1307,6 +1308,7 @@ pub(crate) fn descriptor_array_stride(kind: DescriptorArrayKind) -> usize {
         DescriptorArrayKind::StorageImage | DescriptorArrayKind::SampledImage => 32,
         DescriptorArrayKind::Sampler => 16,
         DescriptorArrayKind::CombinedImageSampler => 48,
+        DescriptorArrayKind::AccelerationStructure => 8,
     }
 }
 
@@ -1475,8 +1477,8 @@ impl BoundDescriptors {
         resolve_buf_va: impl Fn(u32, u64) -> Result<(u64, u64), String>,
     ) -> Result<(), String> {
         use aqueduct_gpu::frame::{
-            DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-            DESCRIPTOR_TYPE_SAMPLER, DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            DESCRIPTOR_TYPE_SAMPLED_IMAGE, DESCRIPTOR_TYPE_SAMPLER, DESCRIPTOR_TYPE_STORAGE_BUFFER,
             DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, DESCRIPTOR_TYPE_STORAGE_IMAGE,
             DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, DESCRIPTOR_TYPE_UNIFORM_BUFFER,
             DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
@@ -1556,6 +1558,13 @@ impl BoundDescriptors {
                         Ok((va, _)) => Some(BoundDescEntry::Buffer(va)),
                         // Unused array element whose backing buffer was already destroyed.
                         Err(_) => None,
+                    }
+                }
+                DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
+                    if w.buffer_id == 0 {
+                        None
+                    } else {
+                        Some(BoundDescEntry::AccelStruct(w.buffer_id))
                     }
                 }
                 other => {
@@ -1746,6 +1755,9 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                             }),
                             _ => None,
                         }
+                    }
+                    DescriptorArrayKind::AccelerationStructure => {
+                        bound.accels.get(&key).map(|&id| BoundDescEntry::AccelStruct(id))
                     }
                 }
             };
@@ -1939,6 +1951,16 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 slab[off + 32 + dw_i * 4..off + 32 + dw_i * 4 + 4]
                                     .copy_from_slice(&dw.to_le_bytes());
                             }
+                        }
+                        (
+                            DescriptorArrayKind::AccelerationStructure,
+                            BoundDescEntry::AccelStruct(as_id),
+                        ) => {
+                            let Ok(src) = lookup_accel(as_id) else {
+                                // Destroyed or empty array slot stays zeroed (INVALID_NODE in shader).
+                                continue;
+                            };
+                            slab[off..off + 8].copy_from_slice(&src.va.to_le_bytes());
                         }
                         _ => {
                             return Err(format!(
@@ -3766,6 +3788,42 @@ pub(crate) fn validate_sbt_region(
     Ok(true)
 }
 
+/// Normalize an SBT region (`Miss`, `HitGroup`, or `Callable`) when `declared_size >= handle_size`
+/// and `stride > declared_size`.
+///
+/// Vulkan `vkCmdTraceRaysKHR` allows single-record SBT regions to pass `size == shaderGroupHandleSize`
+/// with a padded `stride` (for example `size = 32, stride = 64`). When the backing buffer still has
+/// at least `stride` bytes from `device_address`, round `size` up to `stride` (bounded by one record);
+/// if only `[device_address .. device_address + declared_size]` is mapped, set `stride = 0` so all
+/// lookups safely alias record 0 within the mapped slice. Invalid inputs (zero VA, sub-handle size,
+/// unaligned VA/stride, or unmapped backing buffer) are returned unchanged for `validate_sbt_region`
+/// to reject.
+pub(crate) fn normalize_single_record_sbt_region(
+    device_address: u64,
+    stride: u64,
+    declared_size: u64,
+    handle_size: u64,
+    backing_end_va: Option<u64>,
+) -> (u64, u64) {
+    if device_address != 0
+        && (device_address & 3) == 0
+        && (stride & 3) == 0
+        && declared_size >= handle_size
+        && stride > declared_size
+    {
+        if let Some(end_va) = backing_end_va {
+            let rem = end_va.saturating_sub(device_address);
+            if rem >= stride {
+                return (stride, stride);
+            }
+            if rem >= declared_size {
+                return (0, declared_size);
+            }
+        }
+    }
+    (stride, declared_size)
+}
+
 /// Normalize the Callable SBT region size when a multi-record callable table passes
 /// `declared_size >= handle_size` (`< stride`), provided the backing buffer has at
 /// least `stride` bytes remaining from `device_address`.
@@ -4663,6 +4721,7 @@ pub(crate) enum RtGroupHandleKind {
     Miss(u32),
     HitGroup(u32),
     Callable(u32),
+    Unused,
 }
 
 /// Compile a SPIR-V module to GIR, selecting `entry_point` and applying `spec_overrides`.
@@ -4761,6 +4820,10 @@ impl PreparedRtPipeline {
             match g.group_type {
                 0 => {
                     // VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR
+                    if g.general_shader == u32::MAX {
+                        group_handles.push(RtGroupHandleKind::Unused);
+                        continue;
+                    }
                     let f = stage_funcs
                         .get(g.general_shader as usize)
                         .ok_or_else(|| {
@@ -5002,6 +5065,7 @@ pub(crate) fn pack_rt_handles(
             | RtGroupHandleKind::Miss(id)
             | RtGroupHandleKind::HitGroup(id)
             | RtGroupHandleKind::Callable(id) => id,
+            RtGroupHandleKind::Unused => u32::MAX,
         };
         let dst = &mut out[i * hs..(i + 1) * hs];
         dst[0..4].copy_from_slice(&local_id.to_le_bytes());
@@ -5741,6 +5805,9 @@ mod tests {
             push_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: vec![],
         };
         let c0 = rg.new_value(Ty::I32);
@@ -5795,6 +5862,9 @@ mod tests {
             push_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: vec![],
         };
         let m0 = ms.new_value(Ty::I32);
@@ -5817,6 +5887,9 @@ mod tests {
             push_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: vec![],
         };
         let h0 = ch.new_value(Ty::I32);
@@ -5864,6 +5937,9 @@ mod tests {
             push_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: vec![],
         };
         let c0 = rg.new_value(Ty::I32);
@@ -5918,6 +5994,9 @@ mod tests {
             push_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: vec![],
         };
         let m0 = ms.new_value(Ty::I32);
@@ -5940,6 +6019,9 @@ mod tests {
             push_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: vec![],
         };
         let h0 = ch.new_value(Ty::I32);
@@ -6314,6 +6396,9 @@ mod tests {
             workgroup_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: atrium_gir::Region::default(),
         };
         let dummy_bin = Binary {
@@ -6394,5 +6479,74 @@ mod tests {
         assert!(rdy);
         assert_eq!(vals, vec![2]);
         assert_eq!(avail, vec![1]);
+
+        // 5. Null GENERAL shader group (VK_SHADER_UNUSED_KHR) packs local_id = u32::MAX.
+        use aqueduct_gpu::ResourceId;
+        let mut b_rg = rspirv::dr::Builder::new();
+        b_rg.set_version(1, 4);
+        b_rg.capability(rspirv::spirv::Capability::RayTracingKHR);
+        b_rg.extension("SPV_KHR_ray_tracing");
+        b_rg.memory_model(
+            rspirv::spirv::AddressingModel::Logical,
+            rspirv::spirv::MemoryModel::GLSL450,
+        );
+        let void_t = b_rg.type_void();
+        let fn_t = b_rg.type_function(void_t, []);
+        let rg_fn = b_rg
+            .begin_function(void_t, None, rspirv::spirv::FunctionControl::NONE, fn_t)
+            .unwrap();
+        b_rg.begin_block(None).unwrap();
+        b_rg.ret().unwrap();
+        b_rg.end_function().unwrap();
+        b_rg.entry_point(
+            rspirv::spirv::ExecutionModel::RayGenerationKHR,
+            rg_fn,
+            "main",
+            [],
+        );
+        let spv_rg: Vec<u8> = b_rg
+            .module_ref()
+            .clone()
+            .assemble()
+            .into_iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let req = RtPipelineCreatePayload {
+            pipeline_id: ResourceId(77),
+            flags: 0,
+            stages: vec![aqueduct_gpu::payloads::RtShaderStageDesc {
+                stage: 0x0100,
+                shader_id: ResourceId(1),
+                entry_point: "main".into(),
+                spec_overrides: vec![],
+            }],
+            groups: vec![
+                aqueduct_gpu::payloads::RtShaderGroupDesc {
+                    group_type: 0,
+                    general_shader: 0,
+                    closest_hit_shader: u32::MAX,
+                    any_hit_shader: u32::MAX,
+                    intersection_shader: u32::MAX,
+                },
+                aqueduct_gpu::payloads::RtShaderGroupDesc {
+                    group_type: 0,
+                    general_shader: u32::MAX,
+                    closest_hit_shader: u32::MAX,
+                    any_hit_shader: u32::MAX,
+                    intersection_shader: u32::MAX,
+                },
+            ],
+            max_ray_recursion_depth: 1,
+            state_blob: Vec::new(),
+        };
+        let prep = PreparedRtPipeline::from_payload(&req, &[spv_rg]).unwrap();
+        assert_eq!(
+            prep.group_handles,
+            vec![RtGroupHandleKind::RayGen(0), RtGroupHandleKind::Unused]
+        );
+        let (packed, stride) = pack_rt_handles(77, &prep.group_handles, 0, 2).unwrap();
+        assert_eq!(stride, 32);
+        assert_eq!(u32::from_le_bytes(packed[0..4].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(packed[32..36].try_into().unwrap()), u32::MAX);
     }
 }

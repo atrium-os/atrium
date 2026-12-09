@@ -1067,7 +1067,7 @@ impl<'a> Isel<'a> {
     }
 
     /// Reserve LDS stack space for `num_rqs` ray queries and allocate their VGPR state at entry.
-    pub(crate) fn preallocate_ray_queries(&mut self, rq_accels: &[(u32, (u32, u32))]) -> Result<(), Error> {
+    pub(crate) fn preallocate_ray_queries(&mut self, rq_accels: &[(u32, Option<(u32, u32)>)]) -> Result<(), Error> {
         for &(rq_id, count) in &self.f.ray_query_arrays {
             let base_bytes = self
                 .extra_scratch_dwords
@@ -1131,11 +1131,13 @@ impl<'a> Isel<'a> {
         };
         let mut next_spill_slot = 0u32;
         let mut max_spill_slots = 0u32;
-        for &(rq_id, accel) in rq_accels {
+        for &(rq_id, opt_accel) in rq_accels {
+            if let Some(accel) = opt_accel {
+                let _ = self.accel_rsrc(accel)?;
+            }
             if self.ray_queries.contains_key(&rq_id) {
                 continue;
             }
-            let _ = self.accel_rsrc(accel)?;
             let slot_idx = match alias_slots.as_ref().and_then(|m| m.get(&rq_id).copied()) {
                 Some(slot) => slot,
                 None => {
@@ -1349,7 +1351,7 @@ impl<'a> Isel<'a> {
     pub(crate) fn ray_query_init(
         &mut self,
         rq_id: u32,
-        accel: (u32, u32),
+        accel: AccelTarget,
         ray_flags: ValueId,
         cull_mask: ValueId,
         origin: ValueId,
@@ -1357,7 +1359,6 @@ impl<'a> Isel<'a> {
         direction: ValueId,
         t_max: ValueId,
     ) -> Result<(), Error> {
-        let rsrc_s = self.accel_rsrc(accel)?;
         let rq = self.ray_queries.get(&rq_id).cloned().ok_or_else(|| {
             Error::Internal(format!("ray query {rq_id} was not preallocated"))
         })?;
@@ -1416,29 +1417,97 @@ impl<'a> Isel<'a> {
 
         // Load root_node_ptr from AccelStructHeader dword 2 (offset 8): 0x15 or INVALID_NODE,
         // save tlas_va for later BLAS->TLAS returns / re-init, and initialize cur_bvh_base = tlas_va >> 3.
-        let base_va = self.bvh_base_va_sgpr(rsrc_s);
-        self.valu("V_MOV_B32", O::R(rq.tlas_va, 0), vec![O::R(base_va, 0)], 0);
-        self.valu("V_MOV_B32", O::R(rq.tlas_va, 1), vec![O::R(base_va, 1)], 0);
-        self.set_bvh_base_from_sgpr(rq.cur_bvh_base, base_va);
-        let root_s = self.vreg(Class::S, 1);
-        self.mi.push(MI::Smem {
-            name: "S_LOAD_B32",
-            sdst: O::R(root_s, 0),
-            sbase: O::R(base_va, 0),
-            soff: None,
-            ioff: ACCEL_ROOT_NODE_OFFSET,
-        });
-        let root_v = O::R(self.vreg(Class::V, 1), 0);
-        self.valu("V_MOV_B32", root_v, vec![O::R(root_s, 0)], 0);
-        // Guard against uninitialized zero header in dry tests: 0 maps to DEFAULT_ROOT_NODE_PTR.
-        let is_zero = O::R(self.vreg(Class::S, 1), 0);
-        self.valu("V_CMP_EQ_U32", is_zero, vec![root_v, O::Imm(0)], 0);
-        self.valu(
-            "V_CNDMASK_B32",
-            rq.node_ptr.o(),
-            vec![root_v, O::Imm(DEFAULT_ROOT_NODE_PTR), is_zero],
-            0,
-        );
+        match accel {
+            AccelTarget::Binding(s, b) => {
+                let rsrc_s = self.accel_rsrc((s, b))?;
+                let base_va = self.bvh_base_va_sgpr(rsrc_s);
+                self.valu("V_MOV_B32", O::R(rq.tlas_va, 0), vec![O::R(base_va, 0)], 0);
+                self.valu("V_MOV_B32", O::R(rq.tlas_va, 1), vec![O::R(base_va, 1)], 0);
+                self.set_bvh_base_from_sgpr(rq.cur_bvh_base, base_va);
+                let root_s = self.vreg(Class::S, 1);
+                self.mi.push(MI::Smem {
+                    name: "S_LOAD_B32",
+                    sdst: O::R(root_s, 0),
+                    sbase: O::R(base_va, 0),
+                    soff: None,
+                    ioff: ACCEL_ROOT_NODE_OFFSET,
+                });
+                let root_v = O::R(self.vreg(Class::V, 1), 0);
+                self.valu("V_MOV_B32", root_v, vec![O::R(root_s, 0)], 0);
+                // Guard against uninitialized zero header in dry tests: 0 maps to DEFAULT_ROOT_NODE_PTR.
+                let is_zero = O::R(self.vreg(Class::S, 1), 0);
+                self.valu("V_CMP_EQ_U32", is_zero, vec![root_v, O::Imm(0)], 0);
+                self.valu(
+                    "V_CNDMASK_B32",
+                    rq.node_ptr.o(),
+                    vec![root_v, O::Imm(DEFAULT_ROOT_NODE_PTR), is_zero],
+                    0,
+                );
+            }
+            AccelTarget::DynamicVa(va_val) => {
+                let va_lo = self.src(va_val, 0)?;
+                let va_hi = self.src(va_val, 1)?;
+                self.valu("V_MOV_B32", O::R(rq.tlas_va, 0), vec![va_lo], 0);
+                self.valu("V_MOV_B32", O::R(rq.tlas_va, 1), vec![va_hi], 0);
+                self.set_bvh_base_from_vgpr(rq.cur_bvh_base, rq.tlas_va);
+
+                let root_v = O::R(self.vreg(Class::V, 1), 0);
+                self.valu("V_MOV_B32", root_v, vec![O::Imm(INVALID_NODE)], 0);
+                let va_or = O::R(self.vreg(Class::V, 1), 0);
+                self.valu("V_OR_B32", va_or, vec![O::R(rq.tlas_va, 0), O::R(rq.tlas_va, 1)], 0);
+                let nz_mask = O::R(self.vreg(Class::S, 1), 0);
+                self.valu("V_CMP_NE_U32", nz_mask, vec![va_or, O::Imm(0)], 0);
+                let save_nz = O::R(self.vreg(Class::S, 1), 0);
+                let l_root_done = self.label();
+                self.salu("S_AND_SAVEEXEC_B32", save_nz, vec![nz_mask]);
+                self.mi.push(MI::Branch { name: "S_CBRANCH_EXECZ", target: l_root_done });
+                let l_wf = self.label();
+                self.mi.push(MI::LoopBegin);
+                self.mi.push(MI::Label(l_wf));
+                let s_va = self.vreg(Class::S, 2);
+                self.mi.push(MI::Valu {
+                    name: "V_READFIRSTLANE_B32",
+                    dst: O::R(s_va, 0),
+                    sdst: None,
+                    src: vec![O::R(rq.tlas_va, 0)],
+                    neg: 0,
+                });
+                self.mi.push(MI::Valu {
+                    name: "V_READFIRSTLANE_B32",
+                    dst: O::R(s_va, 1),
+                    sdst: None,
+                    src: vec![O::R(rq.tlas_va, 1)],
+                    neg: 0,
+                });
+                let eq_lo = O::R(self.vreg(Class::S, 1), 0);
+                let eq_hi = O::R(self.vreg(Class::S, 1), 0);
+                let eq_va = O::R(self.vreg(Class::S, 1), 0);
+                self.valu("V_CMP_EQ_U32", eq_lo, vec![O::R(rq.tlas_va, 0), O::R(s_va, 0)], 0);
+                self.valu("V_CMP_EQ_U32", eq_hi, vec![O::R(rq.tlas_va, 1), O::R(s_va, 1)], 0);
+                self.salu("S_AND_B32", eq_va, vec![eq_lo, eq_hi]);
+                let iter_save = O::R(self.vreg(Class::S, 1), 0);
+                self.salu("S_AND_SAVEEXEC_B32", iter_save, vec![eq_va]);
+                let root_s = self.vreg(Class::S, 1);
+                self.mi.push(MI::Smem {
+                    name: "S_LOAD_B32",
+                    sdst: O::R(root_s, 0),
+                    sbase: O::R(s_va, 0),
+                    soff: None,
+                    ioff: ACCEL_ROOT_NODE_OFFSET,
+                });
+                let tmp_v = O::R(self.vreg(Class::V, 1), 0);
+                let is_zero = O::R(self.vreg(Class::S, 1), 0);
+                self.valu("V_MOV_B32", tmp_v, vec![O::R(root_s, 0)], 0);
+                self.valu("V_CMP_EQ_U32", is_zero, vec![tmp_v, O::Imm(0)], 0);
+                self.valu("V_CNDMASK_B32", root_v, vec![tmp_v, O::Imm(DEFAULT_ROOT_NODE_PTR), is_zero], 0);
+                self.salu("S_AND_NOT1_B32", O::Exec, vec![iter_save, eq_va]);
+                self.mi.push(MI::Branch { name: "S_CBRANCH_EXECNZ", target: l_wf });
+                self.mi.push(MI::LoopEnd);
+                self.mi.push(MI::Label(l_root_done));
+                self.salu("S_MOV_B32", O::Exec, vec![save_nz]);
+                self.copy_slot(rq.node_ptr, root_v);
+            }
+        }
 
         self.copy_vr(rq.in_blas, O::Imm(0));
         self.copy_vr(rq.cur_inst_flags, O::Imm(0));
@@ -3076,6 +3145,29 @@ impl<'p, 'r> LinkState<'p, 'r> {
             &mut outgoing_callables,
         );
         let mut payload_map = HashMap::new();
+        let mut callable_map = HashMap::new();
+        if src.has_explicit_rt_storage_classes {
+            for s in payload_slots {
+                if Some(s) == src.incoming_ray_payload {
+                    if let Some(inc) = incoming_payload {
+                        payload_map.insert(s, inc);
+                        continue;
+                    }
+                }
+                payload_map.insert(s, self.alloc_private(64));
+            }
+            for c in callable_slots {
+                if Some(c) == src.incoming_callable_data {
+                    if let Some(inc) = incoming_callable {
+                        callable_map.insert(c, inc);
+                        continue;
+                    }
+                }
+                callable_map.insert(c, self.alloc_private(64));
+            }
+            return Ok((payload_map, callable_map));
+        }
+
         let mut used_incoming_payload = false;
         for s in payload_slots {
             if outgoing_payloads.contains(&s) {
@@ -3092,7 +3184,6 @@ impl<'p, 'r> LinkState<'p, 'r> {
                 payload_map.insert(s, self.alloc_private(64));
             }
         }
-        let mut callable_map = HashMap::new();
         let mut used_incoming_callable = false;
         for c in callable_slots {
             if outgoing_callables.contains(&c) {
@@ -3932,7 +4023,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
             Op::RayQueryInitialize {
                 rq,
                 rq_index: None,
-                accel,
+                accel: AccelTarget::Binding(accel.0, accel.1),
                 ray_flags: traversal_ray_flags,
                 cull_mask,
                 origin,
@@ -4456,6 +4547,9 @@ pub fn link_rt_uber_gir_with_local_size(
         push_bytes: desc.raygen.push_bytes,
         descriptor_arrays: desc.raygen.descriptor_arrays.clone(),
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     if let Some(sbt_b) = desc.sbt.sbt_buffer {

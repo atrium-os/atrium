@@ -67,6 +67,9 @@ fn verify_rejects_oob_private_index() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let z = f.new_value(Ty::I32);
@@ -130,6 +133,9 @@ fn sample_coord_component_count_must_match_image_dim() {
             push_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: vec![],
         };
         let c0 = f.new_value(Ty::F32);
@@ -220,6 +226,9 @@ fn interp_and_fold_mixed32_shifts_with_i64_rhs() {
             push_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: vec![],
         };
         let z = f.new_value(Ty::I32);
@@ -261,6 +270,9 @@ fn interp_and_fold_mixed32_shifts_with_i64_rhs() {
             push_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: vec![],
         };
         let z2 = ff.new_value(Ty::I32);
@@ -308,6 +320,9 @@ fn verify_rejects_bitcast_with_bool() {
             push_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: vec![],
         };
         let z = f.new_value(Ty::I32);

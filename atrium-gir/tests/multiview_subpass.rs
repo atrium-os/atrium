@@ -118,6 +118,9 @@ fn gir_view_index_vs_and_fs_build_verify_uniformity_and_interp() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let v = f_cs.new_value(Ty::I32);
@@ -200,6 +203,9 @@ fn gir_subpass_data_fragment_interp_and_non_fragment_rejected() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let z = f_vs.new_value(Ty::I32);
@@ -315,6 +321,9 @@ fn gir_subpass_data_ms_and_disallowed_ops_rejected() {
             push_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: vec![],
         };
         let z = f_fs.new_value(Ty::I32);

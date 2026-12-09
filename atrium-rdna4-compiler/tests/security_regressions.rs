@@ -19,6 +19,9 @@ fn empty_fn(name: &str, stage: Stage) -> Function {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     }
 }
@@ -278,7 +281,7 @@ fn ray_query_with_preceding_dynamic_private_compiles() {
         op: Op::RayQueryInitialize {
             rq: 0,
             rq_index: None,
-            accel: (0, 0),
+            accel: AccelTarget::Binding(0, 0),
             ray_flags: z,
             cull_mask: mask,
             origin: orig,
@@ -523,7 +526,7 @@ fn ray_query_reinit_with_distinct_as_and_multi_hit_group_anyhit_intersection() {
         op: Op::RayQueryInitialize {
             rq: 0,
             rq_index: None,
-            accel: (0, 0),
+            accel: AccelTarget::Binding(0, 0),
             ray_flags: z,
             cull_mask: mask,
             origin: orig,
@@ -538,7 +541,7 @@ fn ray_query_reinit_with_distinct_as_and_multi_hit_group_anyhit_intersection() {
         op: Op::RayQueryInitialize {
             rq: 0,
             rq_index: None,
-            accel: (0, 1),
+            accel: AccelTarget::Binding(0, 1),
             ray_flags: z,
             cull_mask: mask,
             origin: orig,

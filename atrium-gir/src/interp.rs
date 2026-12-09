@@ -1613,8 +1613,14 @@ impl<'a> Wg<'a> {
                     });
                     let o = self.get(*origin, l);
                     let d = self.get(*direction, l);
+                    let accel_binding = match *accel {
+                        AccelTarget::Binding(s, b) => (s, b),
+                        AccelTarget::DynamicVa(_) => {
+                            return err("dynamic/BDA acceleration structure unsupported in GIR interpreter".into());
+                        }
+                    };
                     let st = RqState {
-                        accel: *accel,
+                        accel: accel_binding,
                         ray_flags: s1(self, *ray_flags),
                         cull_mask: s1(self, *cull_mask),
                         origin: [f(o[0]), f(o[1]), f(o[2])],
@@ -1777,6 +1783,9 @@ impl<'a> Wg<'a> {
                     let len = buf.len().saturating_sub(*member_offset as usize) / (*array_stride as usize);
                     let len_u32 = u32::try_from(len).unwrap_or(u32::MAX);
                     Some([len_u32, 0, 0, 0])
+                }
+                Op::LoadAccelStructVa { .. } => {
+                    return err("LoadAccelStructVa unsupported in GIR interpreter".into());
                 }
             };
             if let (Some(r), Some(x)) = (inst.result, x) {

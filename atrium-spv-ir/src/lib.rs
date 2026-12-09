@@ -132,19 +132,31 @@ pub enum Type {
     Vec3(VecElement),
     /// Four-lane vector.
     Vec4(VecElement),
+    /// 2×2 matrix, column-major.
+    Mat2(VecElement),
+    /// 2×3 matrix (2 columns × 3 rows), column-major.
+    Mat2x3(VecElement),
+    /// 2×4 matrix (2 columns × 4 rows), column-major.
+    Mat2x4(VecElement),
+    /// 3×2 matrix (3 columns × 2 rows), column-major.
+    Mat3x2(VecElement),
+    /// 3×3 matrix, column-major.
+    Mat3(VecElement),
+    /// 3×4 matrix (3 columns × 4 rows), column-major (SPIR-V's
+    /// `OpTypeMatrix (OpTypeVector elem 4) 3`), used by Vulkan ray tracing
+    /// `ObjectToWorld3x4EXT` / `WorldToObject3x4EXT` transforms.
+    Mat3x4(VecElement),
+    /// 4×2 matrix (4 columns × 2 rows), column-major.
+    Mat4x2(VecElement),
+    /// 4×3 matrix (4 columns × 3 rows), column-major (SPIR-V's
+    /// `OpTypeMatrix (OpTypeVector elem 3) 4`), used by Vulkan ray tracing
+    /// `ObjectToWorld` / `WorldToObject` transforms.
+    Mat4x3(VecElement),
     /// 4×4 matrix, column-major (SPIR-V's
     /// `OpTypeMatrix (OpTypeVector elem 4) 4`). Backends
     /// lower a `Mat4` value into four column vec4s; the
     /// matrix never has its own register file.
     Mat4(VecElement),
-    /// 4×3 matrix (4 columns × 3 rows), column-major (SPIR-V's
-    /// `OpTypeMatrix (OpTypeVector elem 3) 4`), used by Vulkan ray tracing
-    /// `ObjectToWorld` / `WorldToObject` transforms.
-    Mat4x3(VecElement),
-    /// 3×4 matrix (3 columns × 4 rows), column-major (SPIR-V's
-    /// `OpTypeMatrix (OpTypeVector elem 4) 3`), used by Vulkan ray tracing
-    /// `ObjectToWorld3x4EXT` / `WorldToObject3x4EXT` transforms.
-    Mat3x4(VecElement),
     /// Typed offset into a flat storage block. Box keeps Type
     /// finite-sized.
     Pointer(StorageClass, Box<Type>),
@@ -160,6 +172,51 @@ pub enum Type {
     AccelerationStructure,
     /// Opaque ray query object (`OpTypeRayQueryKHR`).
     RayQuery,
+}
+
+impl Type {
+    /// If `self` is a matrix type, returns `(cols, rows, elem)`.
+    pub fn matrix_shape(&self) -> Option<(u8, u8, VecElement)> {
+        match *self {
+            Type::Mat2(e) => Some((2, 2, e)),
+            Type::Mat2x3(e) => Some((2, 3, e)),
+            Type::Mat2x4(e) => Some((2, 4, e)),
+            Type::Mat3x2(e) => Some((3, 2, e)),
+            Type::Mat3(e) => Some((3, 3, e)),
+            Type::Mat3x4(e) => Some((3, 4, e)),
+            Type::Mat4x2(e) => Some((4, 2, e)),
+            Type::Mat4x3(e) => Some((4, 3, e)),
+            Type::Mat4(e) => Some((4, 4, e)),
+            _ => None,
+        }
+    }
+
+    /// Construct a matrix `Type` from `(cols, rows, elem)` for `2..=4`.
+    pub fn matrix(cols: u8, rows: u8, elem: VecElement) -> Option<Self> {
+        match (cols, rows) {
+            (2, 2) => Some(Type::Mat2(elem)),
+            (2, 3) => Some(Type::Mat2x3(elem)),
+            (2, 4) => Some(Type::Mat2x4(elem)),
+            (3, 2) => Some(Type::Mat3x2(elem)),
+            (3, 3) => Some(Type::Mat3(elem)),
+            (3, 4) => Some(Type::Mat3x4(elem)),
+            (4, 2) => Some(Type::Mat4x2(elem)),
+            (4, 3) => Some(Type::Mat4x3(elem)),
+            (4, 4) => Some(Type::Mat4(elem)),
+            _ => None,
+        }
+    }
+
+    /// Column vector `Type` for a matrix type.
+    pub fn matrix_col_type(&self) -> Option<Self> {
+        let (_, rows, e) = self.matrix_shape()?;
+        match rows {
+            2 => Some(Type::Vec2(e)),
+            3 => Some(Type::Vec3(e)),
+            4 => Some(Type::Vec4(e)),
+            _ => None,
+        }
+    }
 }
 
 /// Scalar element type for vectors.
@@ -218,12 +275,16 @@ pub enum StorageClass {
     /// `OpImageTexelPointer`. The pointee is one image
     /// texel; the only legal consumers are atomic ops.
     Image,
-    /// Ray payload (`RayPayloadKHR` / `IncomingRayPayloadKHR`).
+    /// Outgoing ray payload (`RayPayloadKHR`).
     RayPayload,
+    /// Incoming ray payload (`IncomingRayPayloadKHR`).
+    IncomingRayPayload,
     /// Intersection hit attribute (`HitAttributeKHR`).
     HitAttribute,
-    /// Callable shader data (`CallableDataKHR` / `IncomingCallableDataKHR`).
+    /// Outgoing callable shader data (`CallableDataKHR`).
     CallableData,
+    /// Incoming callable shader data (`IncomingCallableDataKHR`).
+    IncomingCallableData,
     /// Shader record buffer (`ShaderRecordBufferKHR`).
     ShaderRecordBuffer,
 }
@@ -1161,6 +1222,21 @@ pub enum Op {
         /// SPIR-V `Binding` decoration value.
         binding: u32,
     },
+    /// Indexed acceleration structure handle from a descriptor array
+    /// (`OpAccessChain` into `OpTypeArray`/`OpTypeRuntimeArray` of `OpTypeAccelerationStructureKHR`).
+    AccelStructHandleIndexed {
+        /// SPIR-V `DescriptorSet` decoration value.
+        set: u32,
+        /// SPIR-V `Binding` decoration value.
+        binding: u32,
+        /// Dynamic or constant descriptor array element index (`i32` / `u32`).
+        array_index: Value,
+        /// True when indexed with `Decoration::NonUniform`.
+        non_uniform: bool,
+    },
+    /// Convert a 64-bit integer or `uvec2` device address to an acceleration
+    /// structure handle (`OpConvertUToAccelerationStructureKHR`).
+    ConvertUToAccelStruct(Value),
     /// `OpRayQueryInitializeKHR`.
     RayQueryInitialize {
         /// Ray query variable pointer.
@@ -1283,6 +1359,8 @@ pub enum DescriptorArrayKind {
     SampledImage,
     /// Sampler array (`OpTypeSampler`).
     Sampler,
+    /// Acceleration structure array (`OpTypeAccelerationStructureKHR`).
+    AccelerationStructure,
 }
 
 /// A declared descriptor array binding on a [`Function`].
@@ -1456,7 +1534,8 @@ impl Op {
             | AccessChain { base: a, .. } | ArrayLength { base: a, .. }
             | VectorExtract { vector: a, .. }
             | Transpose(a)
-            | Derivative { value: a, .. } => out.push(a.id),
+            | Derivative { value: a, .. }
+            | ConvertUToAccelStruct(a) => out.push(a.id),
 
             IAdd(a, b) | ISub(a, b) | IMul(a, b) | UDiv(a, b) | SDiv(a, b)
             | UMod(a, b) | SMod(a, b) | FAdd(a, b) | FSub(a, b) | FMul(a, b)
@@ -1521,7 +1600,8 @@ impl Op {
                 out.push(texel.id);
                 out.push(lod.id);
             }
-            ImageHandleIndexed { array_index, .. } => out.push(array_index.id),
+            ImageHandleIndexed { array_index, .. }
+            | AccelStructHandleIndexed { array_index, .. } => out.push(array_index.id),
             LoadIndexed { array_index, offset, .. } => {
                 out.push(array_index.id);
                 out.push(offset.id);

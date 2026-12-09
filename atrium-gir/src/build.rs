@@ -41,12 +41,12 @@ struct LoopInfo {
 enum Val {
     V(ValueId),
     Ptr(Space, ValueId),
-    /// Loaded column-major 4x4 float matrix (four `vec4<f32>` columns).
-    Mat4([ValueId; 4]),
-    /// Loaded column-major 4x3 float matrix (four `vec3<f32>` columns).
-    Mat4x3([ValueId; 4]),
-    /// Loaded column-major 3x4 float matrix (three `vec4<f32>` columns = rows of the affine transform).
-    Mat3x4([ValueId; 3]),
+    /// Loaded column-major float matrix (`cols, rows in 2..=4`, columns in `data[0..cols]`).
+    Mat {
+        cols: u8,
+        rows: u8,
+        data: [ValueId; 4],
+    },
     /// A vertex shader's built-in output block (`gl_PerVertex`, laid out
     /// at the frontend's canonical offsets) or a lone `gl_Position`.
     Block,
@@ -74,6 +74,8 @@ enum Val {
     SampledImageDyn(DescriptorSource, Option<DescriptorSource>),
     /// Acceleration structure binding `(set, binding)`.
     Accel(u32, u32),
+    /// Dynamic 64-bit TLAS GPU virtual address (`vec2<i32>` `(lo, hi)`).
+    AccelVa(ValueId),
     /// Texel pointer into a storage image `(image_source, coord, dim)`.
     ImageTexelPtr {
         image: DescriptorSource,
@@ -155,19 +157,15 @@ fn successors(b: &spv::Block) -> Vec<B> {
 
 /// Byte size of an SPV data/matrix type stored in private/function memory.
 fn spv_data_bytes(t: &spv::Type) -> Result<u32, BuildError> {
-    match t {
-        spv::Type::Mat4(e) => match e {
-            spv::VecElement::F16 => Ok(32),
-            spv::VecElement::F32 => Ok(64),
-            _ => unsup("non-f16/f32 matrix"),
-        },
-        spv::Type::Mat4x3(e) | spv::Type::Mat3x4(e) => match e {
-            spv::VecElement::F16 => Ok(24),
-            spv::VecElement::F32 => Ok(48),
-            _ => unsup("non-f16/f32 matrix"),
-        },
-        other => Ok(map_ty(other)?.bytes()),
+    if let Some((cols, rows, e)) = t.matrix_shape() {
+        let elem_bytes = match e {
+            spv::VecElement::F16 => 2u32,
+            spv::VecElement::F32 => 4u32,
+            _ => return unsup("non-f16/f32 matrix"),
+        };
+        return Ok(u32::from(cols) * u32::from(rows) * elem_bytes);
     }
+    Ok(map_ty(t)?.bytes())
 }
 
 /// Map a frontend type to GIR.
@@ -407,36 +405,28 @@ impl<'a> Builder<'a> {
                 Self::emit_void(r, Op::Store(s, base_off, x));
                 Ok(())
             }
-            Val::Mat4(cols) => {
-                store_cols(&cols, 16);
-                Ok(())
-            }
-            Val::Mat4x3(cols) => {
-                store_cols(&cols, 12);
-                Ok(())
-            }
-            Val::Mat3x4(cols) => {
-                store_cols(&cols, 16);
+            Val::Mat { cols, rows, data } => {
+                store_cols(&data[..usize::from(cols)], u32::from(rows) * 4);
                 Ok(())
             }
             _ => unsup("store of non-data value"),
         }
     }
 
-    fn load_matrix_cols<const N: usize>(&mut self, r: &mut Region, s: Space, base_off: ValueId, rows: u8) -> [ValueId; N] {
+    fn load_matrix_cols(&mut self, r: &mut Region, s: Space, base_off: ValueId, cols: u8, rows: u8) -> Val {
         let col_ty = Ty::V(Scalar::F32, rows);
         let col_bytes = u32::from(rows) * 4;
-        let mut cols = [ValueId(0); N];
-        for i in 0..N {
+        let mut data = [ValueId(0); 4];
+        for (i, dst) in data.iter_mut().take(usize::from(cols)).enumerate() {
             let off = if i == 0 {
                 base_off
             } else {
                 let k = self.konst((i as u32) * col_bytes, Ty::I32);
                 self.emit(r, Ty::I32, Op::Bin(BinOp::IAdd, base_off, k))
             };
-            cols[i] = self.emit(r, col_ty, Op::Load(s, off));
+            *dst = self.emit(r, col_ty, Op::Load(s, off));
         }
-        cols
+        Val::Mat { cols, rows, data }
     }
 
     fn emit_void(r: &mut Region, op: Op) {
@@ -449,9 +439,7 @@ impl<'a> Builder<'a> {
             Some(
                 Val::Ptr(..)
                 | Val::Block
-                | Val::Mat4(_)
-                | Val::Mat4x3(_)
-                | Val::Mat3x4(_)
+                | Val::Mat { .. }
                 | Val::Image(..)
                 | Val::Sampler(..)
                 | Val::SampledImage(..)
@@ -459,6 +447,7 @@ impl<'a> Builder<'a> {
                 | Val::SamplerIndexed { .. }
                 | Val::SampledImageDyn(..)
                 | Val::Accel(..)
+                | Val::AccelVa(_)
                 | Val::ImageTexelPtr { .. }
                 | Val::RayQuery(_),
             ) => {
@@ -484,6 +473,17 @@ impl<'a> Builder<'a> {
                     let slot = *self.ray_payloads.entry(v.id).or_insert(next);
                     Space::RayPayload(slot)
                 }
+                spv::StorageClass::IncomingRayPayload => {
+                    let next = self.ray_payloads.len() as u32;
+                    let slot = *self.ray_payloads.entry(v.id).or_insert(next);
+                    if let Some(prev) = self.out.incoming_ray_payload {
+                        if prev != slot {
+                            return unsup("multiple incoming RayPayload variables in one RT stage");
+                        }
+                    }
+                    self.out.incoming_ray_payload = Some(slot);
+                    Space::RayPayload(slot)
+                }
                 spv::StorageClass::HitAttribute => {
                     let next = self.hit_attrs.len() as u32;
                     let slot = *self.hit_attrs.entry(v.id).or_insert(next);
@@ -492,6 +492,17 @@ impl<'a> Builder<'a> {
                 spv::StorageClass::CallableData => {
                     let next = self.callable_data.len() as u32;
                     let slot = *self.callable_data.entry(v.id).or_insert(next);
+                    Space::CallableData(slot)
+                }
+                spv::StorageClass::IncomingCallableData => {
+                    let next = self.callable_data.len() as u32;
+                    let slot = *self.callable_data.entry(v.id).or_insert(next);
+                    if let Some(prev) = self.out.incoming_callable_data {
+                        if prev != slot {
+                            return unsup("multiple incoming CallableData variables in one RT stage");
+                        }
+                    }
+                    self.out.incoming_callable_data = Some(slot);
                     Space::CallableData(slot)
                 }
                 spv::StorageClass::ShaderRecordBuffer => Space::ShaderRecordBuffer,
@@ -579,6 +590,15 @@ impl<'a> Builder<'a> {
     fn accel_handle(&self, v: &spv::Value) -> Result<(u32, u32), BuildError> {
         match self.vals.get(&v.id) {
             Some(Val::Accel(s, b)) => Ok((*s, *b)),
+            Some(Val::AccelVa(_)) => unsup("dynamic/BDA acceleration structure in TraceRay"),
+            _ => malformed(format!("value {:?} is not an acceleration structure handle", v.id)),
+        }
+    }
+
+    fn accel_target(&self, v: &spv::Value) -> Result<AccelTarget, BuildError> {
+        match self.vals.get(&v.id) {
+            Some(Val::Accel(s, b)) => Ok(AccelTarget::Binding(*s, *b)),
+            Some(Val::AccelVa(va)) => Ok(AccelTarget::DynamicVa(*va)),
             _ => malformed(format!("value {:?} is not an acceleration structure handle", v.id)),
         }
     }
@@ -716,19 +736,17 @@ impl<'a> Builder<'a> {
         use spv::Op as S;
         let res_ty = match &inst.result {
             Some(v)
-                if !matches!(
-                    v.ty,
-                    spv::Type::Pointer(..)
-                        | spv::Type::Void
-                        | spv::Type::Mat4(..)
-                        | spv::Type::Mat4x3(..)
-                        | spv::Type::Mat3x4(..)
-                        | spv::Type::Image(..)
-                        | spv::Type::Sampler
-                        | spv::Type::SampledImage(..)
-                        | spv::Type::AccelerationStructure
-                        | spv::Type::RayQuery
-                ) =>
+                if v.ty.matrix_shape().is_none()
+                    && !matches!(
+                        v.ty,
+                        spv::Type::Pointer(..)
+                            | spv::Type::Void
+                            | spv::Type::Image(..)
+                            | spv::Type::Sampler
+                            | spv::Type::SampledImage(..)
+                            | spv::Type::AccelerationStructure
+                            | spv::Type::RayQuery
+                    ) =>
             {
                 Some(map_ty(&v.ty)?)
             }
@@ -762,18 +780,12 @@ impl<'a> Builder<'a> {
                 spv::FloatKind::F64 => return unsup("f64 constant"),
             },
             S::ConstNull => {
-                if let Some(spv::Value { ty: spv::Type::Mat4(spv::VecElement::F32), .. }) = &inst.result {
+                if let Some((cols, rows, spv::VecElement::F32)) =
+                    inst.result.as_ref().and_then(|v| v.ty.matrix_shape())
+                {
                     let z = self.konst(0, Ty::F32);
-                    let z4 = self.emit(r, Ty::V(Scalar::F32, 4), Op::Construct(vec![z; 4]));
-                    Val::Mat4([z4; 4])
-                } else if let Some(spv::Value { ty: spv::Type::Mat4x3(spv::VecElement::F32), .. }) = &inst.result {
-                    let z = self.konst(0, Ty::F32);
-                    let z3 = self.emit(r, Ty::V(Scalar::F32, 3), Op::Construct(vec![z; 3]));
-                    Val::Mat4x3([z3; 4])
-                } else if let Some(spv::Value { ty: spv::Type::Mat3x4(spv::VecElement::F32), .. }) = &inst.result {
-                    let z = self.konst(0, Ty::F32);
-                    let z4 = self.emit(r, Ty::V(Scalar::F32, 4), Op::Construct(vec![z; 4]));
-                    Val::Mat3x4([z4; 3])
+                    let zcol = self.emit(r, Ty::V(Scalar::F32, rows), Op::Construct(vec![z; usize::from(rows)]));
+                    Val::Mat { cols, rows, data: [zcol; 4] }
                 } else {
                     let t = rt()?;
                     if t == Ty::I64 {
@@ -785,33 +797,17 @@ impl<'a> Builder<'a> {
                 }
             }
             S::ConstVec(elems) => {
-                if let Some(spv::Value { ty: spv::Type::Mat4(spv::VecElement::F32), .. }) = &inst.result {
-                    if elems.len() != 4 {
-                        return malformed("Mat4 construct size mismatch");
+                if let Some((cols, rows, spv::VecElement::F32)) =
+                    inst.result.as_ref().and_then(|v| v.ty.matrix_shape())
+                {
+                    if elems.len() != usize::from(cols) {
+                        return malformed("matrix construct size mismatch");
                     }
-                    let mut cols = [ValueId(0); 4];
+                    let mut data = [ValueId(0); 4];
                     for (i, e) in elems.iter().enumerate() {
-                        cols[i] = self.val(e)?;
+                        data[i] = self.val(e)?;
                     }
-                    Val::Mat4(cols)
-                } else if let Some(spv::Value { ty: spv::Type::Mat4x3(spv::VecElement::F32), .. }) = &inst.result {
-                    if elems.len() != 4 {
-                        return malformed("Mat4x3 construct size mismatch");
-                    }
-                    let mut cols = [ValueId(0); 4];
-                    for (i, e) in elems.iter().enumerate() {
-                        cols[i] = self.val(e)?;
-                    }
-                    Val::Mat4x3(cols)
-                } else if let Some(spv::Value { ty: spv::Type::Mat3x4(spv::VecElement::F32), .. }) = &inst.result {
-                    if elems.len() != 3 {
-                        return malformed("Mat3x4 construct size mismatch");
-                    }
-                    let mut cols = [ValueId(0); 3];
-                    for (i, e) in elems.iter().enumerate() {
-                        cols[i] = self.val(e)?;
-                    }
-                    Val::Mat3x4(cols)
+                    Val::Mat { cols, rows, data }
                 } else {
                     let t = rt()?;
                     let mut parts = vec![];
@@ -855,56 +851,30 @@ impl<'a> Builder<'a> {
                     let va = self.vals.get(&a.id).copied();
                     let vb = self.vals.get(&b.id).copied();
                     match (va, vb) {
-                        (Some(Val::Mat4(ac)), Some(Val::Mat4(bc))) => {
-                            let col_ty = Ty::V(Scalar::F32, 4);
-                            let mut cols = [ValueId(0); 4];
-                            for i in 0..4 {
-                                cols[i] = self.map_float_n(r, col_ty, &[ac[i], bc[i]], &bin(o));
+                        (
+                            Some(Val::Mat { cols: ac, rows: ar, data: ad }),
+                            Some(Val::Mat { cols: bc, rows: br, data: bd }),
+                        ) if ac == bc && ar == br => {
+                            let col_ty = Ty::V(Scalar::F32, ar);
+                            let mut data = [ValueId(0); 4];
+                            for i in 0..usize::from(ac) {
+                                data[i] = self.map_float_n(r, col_ty, &[ad[i], bd[i]], &bin(o));
                             }
-                            return self.finish_inst(r, inst, Val::Mat4(cols));
+                            return self.finish_inst(r, inst, Val::Mat { cols: ac, rows: ar, data });
                         }
-                        (Some(Val::Mat4x3(ac)), Some(Val::Mat4x3(bc))) => {
-                            let col_ty = Ty::V(Scalar::F32, 3);
-                            let mut cols = [ValueId(0); 4];
-                            for i in 0..4 {
-                                cols[i] = self.map_float_n(r, col_ty, &[ac[i], bc[i]], &bin(o));
+                        (Some(Val::Mat { cols, rows, data }), _)
+                        | (_, Some(Val::Mat { cols, rows, data })) => {
+                            let s = if matches!(va, Some(Val::Mat { .. })) {
+                                self.val(b)?
+                            } else {
+                                self.val(a)?
+                            };
+                            let col_ty = Ty::V(Scalar::F32, rows);
+                            let mut out_data = [ValueId(0); 4];
+                            for i in 0..usize::from(cols) {
+                                out_data[i] = self.map_float_n(r, col_ty, &[data[i], s], &bin(o));
                             }
-                            return self.finish_inst(r, inst, Val::Mat4x3(cols));
-                        }
-                        (Some(Val::Mat3x4(ac)), Some(Val::Mat3x4(bc))) => {
-                            let col_ty = Ty::V(Scalar::F32, 4);
-                            let mut cols = [ValueId(0); 3];
-                            for i in 0..3 {
-                                cols[i] = self.map_float_n(r, col_ty, &[ac[i], bc[i]], &bin(o));
-                            }
-                            return self.finish_inst(r, inst, Val::Mat3x4(cols));
-                        }
-                        (Some(Val::Mat4(cols)), _) | (_, Some(Val::Mat4(cols))) => {
-                            let s = if matches!(va, Some(Val::Mat4(_))) { self.val(b)? } else { self.val(a)? };
-                            let col_ty = Ty::V(Scalar::F32, 4);
-                            let mut out_cols = [ValueId(0); 4];
-                            for i in 0..4 {
-                                out_cols[i] = self.map_float_n(r, col_ty, &[cols[i], s], &bin(o));
-                            }
-                            return self.finish_inst(r, inst, Val::Mat4(out_cols));
-                        }
-                        (Some(Val::Mat4x3(cols)), _) | (_, Some(Val::Mat4x3(cols))) => {
-                            let s = if matches!(va, Some(Val::Mat4x3(_))) { self.val(b)? } else { self.val(a)? };
-                            let col_ty = Ty::V(Scalar::F32, 3);
-                            let mut out_cols = [ValueId(0); 4];
-                            for i in 0..4 {
-                                out_cols[i] = self.map_float_n(r, col_ty, &[cols[i], s], &bin(o));
-                            }
-                            return self.finish_inst(r, inst, Val::Mat4x3(out_cols));
-                        }
-                        (Some(Val::Mat3x4(cols)), _) | (_, Some(Val::Mat3x4(cols))) => {
-                            let s = if matches!(va, Some(Val::Mat3x4(_))) { self.val(b)? } else { self.val(a)? };
-                            let col_ty = Ty::V(Scalar::F32, 4);
-                            let mut out_cols = [ValueId(0); 3];
-                            for i in 0..3 {
-                                out_cols[i] = self.map_float_n(r, col_ty, &[cols[i], s], &bin(o));
-                            }
-                            return self.finish_inst(r, inst, Val::Mat3x4(out_cols));
+                            return self.finish_inst(r, inst, Val::Mat { cols, rows, data: out_data });
                         }
                         _ => {}
                     }
@@ -946,33 +916,26 @@ impl<'a> Builder<'a> {
                 Val::V(if parts.len() == 1 { parts[0] } else { self.emit(r, t, Op::Construct(parts)) })
             }
             S::MatrixTimesVector { matrix, vector } => {
-                let is_mat4x3 = matches!(
-                    matrix.ty,
-                    spv::Type::Mat4x3(_)
-                ) || matches!(
-                    &matrix.ty,
-                    spv::Type::Pointer(_, inner) if matches!(**inner, spv::Type::Mat4x3(_))
-                ) || matches!(self.vals.get(&matrix.id), Some(Val::Mat4x3(_)));
-                let is_mat3x4 = matches!(
-                    matrix.ty,
-                    spv::Type::Mat3x4(_)
-                ) || matches!(
-                    &matrix.ty,
-                    spv::Type::Pointer(_, inner) if matches!(**inner, spv::Type::Mat3x4(_))
-                ) || matches!(self.vals.get(&matrix.id), Some(Val::Mat3x4(_)));
-                let rows: usize = if is_mat4x3 { 3 } else { 4 };
-                let cols_vec: Vec<ValueId> = match self.vals.get(&matrix.id).copied() {
-                    Some(Val::Mat4(c)) | Some(Val::Mat4x3(c)) => c.to_vec(),
-                    Some(Val::Mat3x4(c)) => c.to_vec(),
-                    _ if is_mat3x4 => {
+                let (mat_cols, rows, cols_vec): (u8, usize, Vec<ValueId>) =
+                    if let Some(Val::Mat { cols, rows, data }) = self.vals.get(&matrix.id).copied() {
+                        (cols, usize::from(rows), data[..usize::from(cols)].to_vec())
+                    } else {
+                        let shape = matrix.ty.matrix_shape().or_else(|| match &matrix.ty {
+                            spv::Type::Pointer(_, inner) => inner.matrix_shape(),
+                            _ => None,
+                        });
+                        let (cols, rows, _) = shape.ok_or_else(|| {
+                            BuildError::Malformed("MatrixTimesVector operand is not a matrix".into())
+                        })?;
                         let (s, o) = self.ptr(matrix)?;
-                        self.load_matrix_cols::<3>(r, s, o, 4).to_vec()
-                    }
-                    _ => {
-                        let (s, o) = self.ptr(matrix)?;
-                        self.load_matrix_cols::<4>(r, s, o, rows as u8).to_vec()
-                    }
-                };
+                        let Val::Mat { cols: lc, rows: lr, data } =
+                            self.load_matrix_cols(r, s, o, cols, rows)
+                        else {
+                            unreachable!()
+                        };
+                        (lc, usize::from(lr), data[..usize::from(lc)].to_vec())
+                    };
+                let _ = mat_cols;
                 let v = self.val(vector)?;
                 let mut acc = Vec::with_capacity(rows);
                 let c0 = cols_vec[0];
@@ -992,28 +955,18 @@ impl<'a> Builder<'a> {
             }
             S::Transpose(matrix) => {
                 let mat_val = self.vals.get(&matrix.id).copied();
-                let mut rows_vec = |cols: &[ValueId], col_count: usize, row_count: usize| -> Vec<ValueId> {
-                    (0..row_count)
-                        .map(|row| {
-                            let elems: Vec<ValueId> = (0..col_count)
-                                .map(|col| self.comp(r, cols[col], row))
-                                .collect();
-                            self.emit(r, Ty::V(Scalar::F32, col_count as u8), Op::Construct(elems))
-                        })
-                        .collect()
-                };
                 match mat_val {
-                    Some(Val::Mat4(cols)) => {
-                        let out = rows_vec(&cols, 4, 4);
-                        Val::Mat4([out[0], out[1], out[2], out[3]])
-                    }
-                    Some(Val::Mat4x3(cols)) => {
-                        let out = rows_vec(&cols, 4, 3);
-                        Val::Mat3x4([out[0], out[1], out[2]])
-                    }
-                    Some(Val::Mat3x4(cols)) => {
-                        let out = rows_vec(&cols, 3, 4);
-                        Val::Mat4x3([out[0], out[1], out[2], out[3]])
+                    Some(Val::Mat { cols, rows, data }) => {
+                        let col_count = usize::from(cols);
+                        let row_count = usize::from(rows);
+                        let mut out_data = [ValueId(0); 4];
+                        for (row, dst) in out_data.iter_mut().take(row_count).enumerate() {
+                            let elems: Vec<ValueId> = (0..col_count)
+                                .map(|col| self.comp(r, data[col], row))
+                                .collect();
+                            *dst = self.emit(r, Ty::V(Scalar::F32, cols), Op::Construct(elems));
+                        }
+                        Val::Mat { cols: rows, rows: cols, data: out_data }
                     }
                     _ => return malformed("Transpose operand must be a matrix value"),
                 }
@@ -1304,15 +1257,11 @@ impl<'a> Builder<'a> {
             }
             S::VectorExtract { vector, index } => {
                 match self.vals.get(&vector.id).copied() {
-                    Some(Val::Mat4(cols)) | Some(Val::Mat4x3(cols)) => {
-                        let col = cols.get(*index as usize).copied()
-                            .ok_or_else(|| BuildError::Malformed("Matrix column index out of range".into()))?;
-                        Val::V(col)
-                    }
-                    Some(Val::Mat3x4(cols)) => {
-                        let col = cols.get(*index as usize).copied()
-                            .ok_or_else(|| BuildError::Malformed("Mat3x4 column index out of range".into()))?;
-                        Val::V(col)
+                    Some(Val::Mat { cols, data, .. }) => {
+                        if (*index as usize) >= usize::from(cols) {
+                            return Err(BuildError::Malformed("Matrix column index out of range".into()));
+                        }
+                        Val::V(data[*index as usize])
                     }
                     _ => {
                         let v = self.val(vector)?;
@@ -1423,18 +1372,18 @@ impl<'a> Builder<'a> {
                             *dst = self.emit(r, col_ty, Op::Builtin(b));
                         }
                         let val = if matches!(&inst.result, Some(spv::Value { ty: spv::Type::Mat3x4(_), .. })) {
-                            let mut rows = [ValueId(0); 3];
+                            let mut rows = [ValueId(0); 4];
                             let row_ty = Ty::V(Scalar::F32, 4);
-                            for (row_idx, row_dst) in rows.iter_mut().enumerate() {
+                            for (row_idx, row_dst) in rows.iter_mut().take(3).enumerate() {
                                 let mut comps = Vec::with_capacity(4);
                                 for &col_v in &cols {
                                     comps.push(self.comp(r, col_v, row_idx));
                                 }
                                 *row_dst = self.emit(r, row_ty, Op::Construct(comps));
                             }
-                            Val::Mat3x4(rows)
+                            Val::Mat { cols: 3, rows: 4, data: rows }
                         } else {
-                            Val::Mat4x3(cols)
+                            Val::Mat { cols: 4, rows: 3, data: cols }
                         };
                         return self.finish_inst(r, inst, val);
                     }
@@ -1547,12 +1496,10 @@ impl<'a> Builder<'a> {
                         Val::V(self.emit(r, t, Op::Extract(tex, 0)))
                     } else {
                         let (s, o) = self.ptr(p)?;
-                        if let Some(spv::Value { ty: spv::Type::Mat4(spv::VecElement::F32), .. }) = &inst.result {
-                            Val::Mat4(self.load_matrix_cols::<4>(r, s, o, 4))
-                        } else if let Some(spv::Value { ty: spv::Type::Mat4x3(spv::VecElement::F32), .. }) = &inst.result {
-                            Val::Mat4x3(self.load_matrix_cols::<4>(r, s, o, 3))
-                        } else if let Some(spv::Value { ty: spv::Type::Mat3x4(spv::VecElement::F32), .. }) = &inst.result {
-                            Val::Mat3x4(self.load_matrix_cols::<3>(r, s, o, 4))
+                        if let Some((cols, rows, spv::VecElement::F32)) =
+                            inst.result.as_ref().and_then(|v| v.ty.matrix_shape())
+                        {
+                            self.load_matrix_cols(r, s, o, cols, rows)
                         } else {
                             Val::V(self.emit(r, rt()?, Op::Load(s, o)))
                         }
@@ -1667,16 +1614,20 @@ impl<'a> Builder<'a> {
             S::LoadIndexed { set, binding, array_index, non_uniform, offset } => {
                 let idx = self.val(array_index)?;
                 let off = self.val(offset)?;
-                if let Some(spv::Value { ty: spv::Type::Mat4(spv::VecElement::F32), .. }) = &inst.result {
-                    let mut cols = [ValueId(0); 4];
-                    for i in 0..4u32 {
+                if let Some((cols, rows, spv::VecElement::F32)) =
+                    inst.result.as_ref().and_then(|v| v.ty.matrix_shape())
+                {
+                    let col_bytes = u32::from(rows) * 4;
+                    let col_ty = Ty::V(Scalar::F32, rows);
+                    let mut data = [ValueId(0); 4];
+                    for i in 0..u32::from(cols) {
                         let c_off = if i == 0 {
                             off
                         } else {
-                            let k = self.konst(i * 16, Ty::I32);
+                            let k = self.konst(i * col_bytes, Ty::I32);
                             self.emit(r, Ty::I32, Op::Bin(BinOp::IAdd, off, k))
                         };
-                        cols[i as usize] = self.emit(r, Ty::V(Scalar::F32, 4), Op::LoadIndexed {
+                        data[i as usize] = self.emit(r, col_ty, Op::LoadIndexed {
                             set: *set,
                             binding: *binding,
                             array_index: idx,
@@ -1684,43 +1635,7 @@ impl<'a> Builder<'a> {
                             offset: c_off,
                         });
                     }
-                    Val::Mat4(cols)
-                } else if let Some(spv::Value { ty: spv::Type::Mat4x3(spv::VecElement::F32), .. }) = &inst.result {
-                    let mut cols = [ValueId(0); 4];
-                    for i in 0..4u32 {
-                        let c_off = if i == 0 {
-                            off
-                        } else {
-                            let k = self.konst(i * 12, Ty::I32);
-                            self.emit(r, Ty::I32, Op::Bin(BinOp::IAdd, off, k))
-                        };
-                        cols[i as usize] = self.emit(r, Ty::V(Scalar::F32, 3), Op::LoadIndexed {
-                            set: *set,
-                            binding: *binding,
-                            array_index: idx,
-                            non_uniform: *non_uniform,
-                            offset: c_off,
-                        });
-                    }
-                    Val::Mat4x3(cols)
-                } else if let Some(spv::Value { ty: spv::Type::Mat3x4(spv::VecElement::F32), .. }) = &inst.result {
-                    let mut cols = [ValueId(0); 3];
-                    for i in 0..3u32 {
-                        let c_off = if i == 0 {
-                            off
-                        } else {
-                            let k = self.konst(i * 16, Ty::I32);
-                            self.emit(r, Ty::I32, Op::Bin(BinOp::IAdd, off, k))
-                        };
-                        cols[i as usize] = self.emit(r, Ty::V(Scalar::F32, 4), Op::LoadIndexed {
-                            set: *set,
-                            binding: *binding,
-                            array_index: idx,
-                            non_uniform: *non_uniform,
-                            offset: c_off,
-                        });
-                    }
-                    Val::Mat3x4(cols)
+                    Val::Mat { cols, rows, data }
                 } else {
                     Val::V(self.emit(r, rt()?, Op::LoadIndexed {
                         set: *set,
@@ -2062,9 +1977,42 @@ impl<'a> Builder<'a> {
                 }
             }
             S::AccelStructHandle { set, binding } => Val::Accel(*set, *binding),
+            S::AccelStructHandleIndexed { set, binding, array_index, non_uniform } => {
+                let idx = self.val(array_index)?;
+                let va = self.emit(
+                    r,
+                    Ty::V(Scalar::I32, 2),
+                    Op::LoadAccelStructVa {
+                        set: *set,
+                        binding: *binding,
+                        array_index: idx,
+                        non_uniform: *non_uniform,
+                    },
+                );
+                Val::AccelVa(va)
+            }
+            S::ConvertUToAccelStruct(addr) => {
+                let a = self.val(addr)?;
+                let va = match self.out.ty(a) {
+                    Ty::V(Scalar::I32, 2) => a,
+                    Ty::I64 => {
+                        let sh32 = self.konst(32, Ty::I32);
+                        let hi64 = self.emit(r, Ty::I64, Op::Bin(BinOp::LShr, a, sh32));
+                        let lo = self.emit(r, Ty::I32, Op::Conv(ConvOp::I64ToI32, a));
+                        let hi = self.emit(r, Ty::I32, Op::Conv(ConvOp::I64ToI32, hi64));
+                        self.emit(r, Ty::V(Scalar::I32, 2), Op::Construct(vec![lo, hi]))
+                    }
+                    other => {
+                        return malformed(format!(
+                            "ConvertUToAccelStruct expects vec2<u32/i32> or u64/i64, got {other}"
+                        ));
+                    }
+                };
+                Val::AccelVa(va)
+            }
             S::RayQueryInitialize { ray_query, accel_struct, ray_flags, cull_mask, origin, t_min, direction, t_max } => {
                 let (rq, rq_index) = self.ray_query_ref(r, ray_query)?;
-                let accel = self.accel_handle(accel_struct)?;
+                let accel = self.accel_target(accel_struct)?;
                 let ray_flags = self.val(ray_flags)?;
                 let cull_mask = self.val(cull_mask)?;
                 let origin = self.val(origin)?;
@@ -2122,7 +2070,7 @@ impl<'a> Builder<'a> {
                             };
                             *dst = self.emit(r, col_ty, Op::RayQueryGet { rq, rq_index, field, committed });
                         }
-                        Val::Mat4x3(cols)
+                        Val::Mat { cols: 4, rows: 3, data: cols }
                     }
                     _ => {
                         let field = match query {
@@ -2182,11 +2130,10 @@ impl<'a> Builder<'a> {
                 let res = inst.result.as_ref().unwrap();
                 let var = self.phi_var[&res.id];
                 let z = self.konst(0, Ty::I32);
-                match res.ty {
-                    spv::Type::Mat4(spv::VecElement::F32) => Val::Mat4(self.load_matrix_cols::<4>(r, Space::Private(var), z, 4)),
-                    spv::Type::Mat4x3(spv::VecElement::F32) => Val::Mat4x3(self.load_matrix_cols::<4>(r, Space::Private(var), z, 3)),
-                    spv::Type::Mat3x4(spv::VecElement::F32) => Val::Mat3x4(self.load_matrix_cols::<3>(r, Space::Private(var), z, 4)),
-                    _ => Val::V(self.emit(r, rt()?, Op::Load(Space::Private(var), z))),
+                if let Some((cols, rows, spv::VecElement::F32)) = res.ty.matrix_shape() {
+                    self.load_matrix_cols(r, Space::Private(var), z, cols, rows)
+                } else {
+                    Val::V(self.emit(r, rt()?, Op::Load(Space::Private(var), z)))
                 }
             }
             other => return unsup(format!("op {other:?}")),
@@ -2432,20 +2379,10 @@ impl<'a> Builder<'a> {
                                 let y = self.emit(&mut r, t, Op::Load(Space::Private(var), z));
                                 self.vals.insert(v, Val::V(y));
                             }
-                            Some(Val::Mat4(_)) => {
+                            Some(Val::Mat { cols, rows, .. }) => {
                                 let z = self.konst(0, Ty::I32);
-                                let cols = self.load_matrix_cols::<4>(&mut r, Space::Private(var), z, 4);
-                                self.vals.insert(v, Val::Mat4(cols));
-                            }
-                            Some(Val::Mat4x3(_)) => {
-                                let z = self.konst(0, Ty::I32);
-                                let cols = self.load_matrix_cols::<4>(&mut r, Space::Private(var), z, 3);
-                                self.vals.insert(v, Val::Mat4x3(cols));
-                            }
-                            Some(Val::Mat3x4(_)) => {
-                                let z = self.konst(0, Ty::I32);
-                                let cols = self.load_matrix_cols::<3>(&mut r, Space::Private(var), z, 4);
-                                self.vals.insert(v, Val::Mat3x4(cols));
+                                let mat = self.load_matrix_cols(&mut r, Space::Private(var), z, cols, rows);
+                                self.vals.insert(v, mat);
                             }
                             _ => {}
                         }
@@ -2609,6 +2546,7 @@ pub fn build(m: &spv::Module, entry: usize) -> Result<Function, BuildError> {
                 spv::DescriptorArrayKind::CombinedImageSampler => DescriptorArrayKind::CombinedImageSampler,
                 spv::DescriptorArrayKind::SampledImage => DescriptorArrayKind::SampledImage,
                 spv::DescriptorArrayKind::Sampler => DescriptorArrayKind::Sampler,
+                spv::DescriptorArrayKind::AccelerationStructure => DescriptorArrayKind::AccelerationStructure,
             },
             max_count: d.array_len,
         })
@@ -2630,6 +2568,9 @@ pub fn build(m: &spv::Module, entry: usize) -> Result<Function, BuildError> {
             push_bytes: m.push_constants_size,
             descriptor_arrays,
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: true,
             body: vec![],
         },
         succ: HashMap::new(),

@@ -39,6 +39,9 @@ fn sixteen_varyings_flat_smooth_noperspective() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let z = vs.new_value(Ty::I32);
@@ -105,6 +108,9 @@ fn sixteen_varyings_flat_smooth_noperspective() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let pz = ps.new_value(Ty::I32);
@@ -165,6 +171,9 @@ fn mrt0_to_mrt3_fragdepth_fragcoord_frontfacing() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let fc = ps.new_value(Ty::V(Scalar::F32, 4));
@@ -226,6 +235,9 @@ fn quad_derivatives_kill_demote_and_descriptor_table_in_vs_ps() {
         push_bytes: 16,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let z = ps.new_value(Ty::I32);
@@ -296,6 +308,9 @@ fn quad_derivatives_kill_demote_and_descriptor_table_in_vs_ps() {
         push_bytes: 16,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let vz = vs.new_value(Ty::I32);
@@ -1096,6 +1111,9 @@ fn inline_push_constants_vs_uses_user_sgprs_without_smem_load() {
         push_bytes: 16,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let c0 = f.new_value(Ty::I32);

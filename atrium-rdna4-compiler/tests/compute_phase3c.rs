@@ -28,6 +28,9 @@ fn num_workgroups_reserves_three_user_sgprs_after_buffers_and_push() {
         push_bytes: 16,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let z = f.new_value(Ty::I32);
@@ -74,6 +77,9 @@ fn atomic_compare_exchange_global_and_lds_encode_and_decode() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let z = f.new_value(Ty::I32);
@@ -123,6 +129,9 @@ fn descriptor_table_abi_supports_ten_buffers() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let z = f.new_value(Ty::I32);
@@ -200,6 +209,9 @@ fn wave25_streaming_triad_uses_th_nt_shift_and_unit_global_id() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let gid = f.new_value(Ty::V(Scalar::I32, 3));

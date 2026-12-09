@@ -611,6 +611,9 @@ fn build_fast_clear_vs_gir(z_push_offset: u32) -> atrium_gir::Function {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let vid = vs.new_value(Ty::I32);
@@ -673,6 +676,9 @@ pub(crate) fn build_fast_clear_gir() -> (atrium_gir::Function, atrium_gir::Funct
         push_bytes: 16,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let z = ps.new_value(Ty::I32);
@@ -715,6 +721,9 @@ pub(crate) fn build_fast_clear_mrt_gir(
         push_bytes: (num_outputs as u32) * 16,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let mut cols = Vec::with_capacity(num_outputs);
@@ -1023,9 +1032,9 @@ mod hw {
     use super::super::direct_wave_a::{
         alloc_push_ring_offset, build_as_from_entry_with_pointers, build_detile_64kb_2d_8bpp_spv,
         build_detile_64kb_2d_spv, build_graphics_pipeline_state_with_kill,
-        build_msaa4x_resolve_compute_spv, build_ps_user_sgprs, build_ps_user_sgprs_with_push,
+        build_msaa4x_resolve_compute_spv, build_ps_user_sgprs_with_push,
         build_retile_64kb_2d_8bpp_spv, build_retile_64kb_2d_spv, build_sampler_desc_from_payload,
-        build_vs_user_sgprs, build_vs_user_sgprs_with_push, blend_blit_z_slices, choose_buffer_slab_tier,
+        build_vs_user_sgprs_with_push, blend_blit_z_slices, choose_buffer_slab_tier,
         choose_rt_trace_rays_local_size, clip_clear_rect, compute_blit_z_sample,
         compute_image_footprint, convert_vertex_attributes, decode_trace_rays_indirect2_cmd,
         decode_trace_rays_indirect_dims, effective_callable_sbt_size,
@@ -1195,7 +1204,7 @@ mod hw {
         })
     }
 
-    fn gfx_binning_for_pass(active_colors: usize) -> bool {
+    fn gfx_binning_for_pass(active_colors: usize, inlined_compute: bool) -> bool {
         static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
         if let Some(forced) = *OVERRIDE.get_or_init(|| match std::env::var("ATRIUM_RDNA4_GFX_BINNING") {
             Ok(v) if v == "1" => Some(true),
@@ -1204,13 +1213,22 @@ mod hw {
         }) {
             return forced;
         }
-        active_colors >= 2
+        active_colors >= 2 || inlined_compute
     }
 
     fn unified_comp_gfx_enabled() -> bool {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
             std::env::var("ATRIUM_RDNA4_UNIFIED_COMP_GFX")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        })
+    }
+
+    fn comp_fastclear_overlap_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("ATRIUM_RDNA4_COMP_FASTCLEAR_OVERLAP")
                 .map(|v| v != "0")
                 .unwrap_or(true)
         })
@@ -1889,11 +1907,20 @@ mod hw {
             compile_fp16: bool,
         ) -> Result<FastClearPipeline, String> {
             let want_ps_wave64 = ps_wave64_enabled();
-            let vs_bin = compile_rdna4(vs_func)
-                .map_err(|e| format!("fast clear VS compile failed: {e:?}"))?;
+            let want_inline_push = inline_push_enabled();
+            let vs_bin = compile_rdna4_with_fp16(
+                vs_func,
+                &CompilerOptions {
+                    inline_push_constants: want_inline_push,
+                    ..CompilerOptions::default()
+                },
+                0,
+            )
+            .map_err(|e| format!("fast clear VS compile failed: {e:?}"))?;
             let ps_opts = CompilerOptions {
                 ps_wave64: want_ps_wave64,
                 ps_fma_mix: false,
+                inline_push_constants: want_inline_push,
                 ..CompilerOptions::default()
             };
             let ps_bin = compile_rdna4_with_fp16(ps_func, &ps_opts, base_fp16_mask)
@@ -4987,7 +5014,7 @@ mod hw {
                 let mut builder = RenderPassBuilder::new();
                 builder
                     .set_rast_tune(gfx_rast_tune_enabled())
-                    .set_binning_enabled(gfx_binning_for_pass(active_colors))
+                    .set_binning_enabled(gfx_binning_for_pass(active_colors, false))
                     .set_draw_state_dedup(wave29_opt_enabled())
                     .set_multi_draw_indirect(wave30_mdi_opt_enabled());
                 rp.rp_builder = Some(builder);
@@ -5201,10 +5228,14 @@ mod hw {
             comp_blob: &mut Blob,
             comp_has_work: &mut bool,
             comp_flushed: &mut bool,
+            comp_wrote_image: &mut bool,
             pending_compute: &mut PendingQueryWrites,
         ) -> Result<&'a mut RenderPassBuilder, String> {
             let active_colors = rp.color_ids.iter().filter(|c| c.is_some()).count();
-            let binning = gfx_binning_for_pass(active_colors);
+            let mut inlined_compute = false;
+            let mut defer_comp_barrier_after_fast_clear = false;
+            let mut defer_cs_flush = false;
+            let mut defer_l1 = false;
             if *comp_has_work {
                 let need_color_clear = !rp.preserve && rp.color_ids.iter().any(Option::is_some);
                 let need_depth_clear = !rp.preserve_depth && rp.depth_id.is_some();
@@ -5222,6 +5253,13 @@ mod hw {
                         || !need_any_clear
                         || Self::can_use_fast_rb_clear(st, rp));
                 if can_inline_compute {
+                    inlined_compute = true;
+                    let binning = gfx_binning_for_pass(active_colors, true);
+                    let will_fast_clear = rp.pending_mrt_fast_clear.is_some()
+                        || (!rp.pre_clears_applied && Self::can_use_fast_rb_clear(st, rp));
+                    let overlap_fc = comp_fastclear_overlap_enabled()
+                        && !*comp_wrote_image
+                        && will_fast_clear;
                     let mut builder = RenderPassBuilder::new();
                     builder
                         .set_rast_tune(gfx_rast_tune_enabled())
@@ -5234,13 +5272,21 @@ mod hw {
                             .emit_preamble_and_rings(rings_va)
                             .map_err(|e| format!("rp.emit_preamble_and_rings failed: {e}"))?;
                     }
+                    if overlap_fc {
+                        let (stripped_flush, stripped_l1) = comp_blob.strip_trailing_cs_barrier();
+                        defer_cs_flush = !*comp_flushed || stripped_flush;
+                        defer_l1 = stripped_l1 || !comp_blob.ends_with_acquire_l1();
+                        defer_comp_barrier_after_fast_clear = true;
+                    }
                     builder
                         .append_compute_blob(&comp_blob.dw)
                         .map_err(|e| format!("rp.append_compute_blob failed: {e}"))?;
-                    let need_l1 = !comp_blob.ends_with_acquire_l1();
-                    builder
-                        .compute_to_gfx_barrier(!*comp_flushed, need_l1)
-                        .map_err(|e| format!("rp.compute_to_gfx_barrier failed: {e}"))?;
+                    if !overlap_fc {
+                        let need_l1 = !comp_blob.ends_with_acquire_l1();
+                        builder
+                            .compute_to_gfx_barrier(!*comp_flushed, need_l1)
+                            .map_err(|e| format!("rp.compute_to_gfx_barrier failed: {e}"))?;
+                    }
                     for (pid, q) in pending_compute.take_all() {
                         rp.pending_queries.push(pid, q);
                     }
@@ -5248,6 +5294,7 @@ mod hw {
                     comp_blob.acquire_all();
                     *comp_has_work = false;
                     *comp_flushed = false;
+                    *comp_wrote_image = false;
                     rp.rp_builder = Some(builder);
                 } else {
                     comp_blob.pad(8);
@@ -5257,6 +5304,7 @@ mod hw {
                     comp_blob.acquire_all();
                     *comp_has_work = false;
                     *comp_flushed = false;
+                    *comp_wrote_image = false;
                 }
             }
             Self::apply_rp_pre_clears(st, rp, true)?;
@@ -5380,6 +5428,7 @@ mod hw {
                     None
                 };
 
+                let binning = gfx_binning_for_pass(active_colors, inlined_compute);
                 let builder = rp.rp_builder.get_or_insert_with(|| {
                     let mut b = RenderPassBuilder::new();
                     b.set_rast_tune(gfx_rast_tune_enabled())
@@ -5417,8 +5466,11 @@ mod hw {
                 let mut full_vp_emitted = false;
                 let fast_clear_req = if rp.pending_fast_clear {
                     rp.pending_fast_clear = false;
-                    let clear_push_va =
-                        st.write_fast_clear_push_slot(rp.clear_f32, rp.depth_clear)?;
+                    let mut fc_push_bytes = [0u8; MAX_PUSH_BYTES];
+                    for (i, c) in rp.clear_f32.iter().enumerate() {
+                        fc_push_bytes[i * 4..(i + 1) * 4].copy_from_slice(&c.to_le_bytes());
+                    }
+                    fc_push_bytes[16..20].copy_from_slice(&rp.depth_clear.to_le_bytes());
                     let use_fp16_clear =
                         rp.color_ids.first().and_then(|c| c.as_ref()).is_some_and(|cid| {
                             st.targets.get(cid).is_some_and(|t| {
@@ -5430,36 +5482,51 @@ mod hw {
                             })
                         });
                     st.ensure_fast_clear_pipeline()?;
-                    let fc = st
-                        .fast_clear_pipeline
-                        .as_ref()
-                        .expect("fast_clear_pipeline initialized");
-                    let mut state = fc.base_state.clone();
-                    let safe = if use_fp16_clear {
-                        state.ps_va = fc.ps_fp16_va;
-                        state.ps_vgprs = fc.ps_fp16_vgprs;
-                        state.ps_lds_bytes = fc.ps_fp16_lds_bytes;
-                        state.ps_scratch = fc.ps_fp16_scratch;
-                        state.ps_fp16_export_mask = 1;
-                        fc.ps_fp16_wave64_safe
+                    let (need_push_slot, state, vs_abi, ps_abi, safe) = {
+                        let fc = st
+                            .fast_clear_pipeline
+                            .as_ref()
+                            .expect("fast_clear_pipeline initialized");
+                        let need_slot = fc.vs_abi.inline_push_dwords == 0
+                            || fc.ps_abi.inline_push_dwords == 0;
+                        let mut s = fc.base_state.clone();
+                        let safe = if use_fp16_clear {
+                            s.ps_va = fc.ps_fp16_va;
+                            s.ps_vgprs = fc.ps_fp16_vgprs;
+                            s.ps_lds_bytes = fc.ps_fp16_lds_bytes;
+                            s.ps_scratch = fc.ps_fp16_scratch;
+                            s.ps_fp16_export_mask = 1;
+                            fc.ps_fp16_wave64_safe
+                        } else {
+                            fc.ps_wave64_safe
+                        };
+                        (need_slot, s, fc.vs_abi.clone(), fc.ps_abi.clone(), safe)
+                    };
+                    let clear_push_va = if need_push_slot {
+                        Some(st.write_fast_clear_push_slot(rp.clear_f32, rp.depth_clear)?)
                     } else {
-                        fc.ps_wave64_safe
+                        None
                     };
                     Some((
                         clear_push_va,
+                        fc_push_bytes,
                         state,
-                        fc.vs_abi.clone(),
-                        fc.ps_abi.clone(),
+                        vs_abi,
+                        ps_abi,
                         safe,
                         rp.depth_id.is_some(),
                     ))
                 } else if let Some(mrt_clear) = rp.pending_mrt_fast_clear.take() {
                     let num_outputs = rp.color_ids.len();
-                    let clear_push_va = st.write_fast_clear_mrt_push_slot(
-                        &mrt_clear.color_words,
-                        num_outputs,
-                        mrt_clear.depth_clear,
-                    )?;
+                    let mut fc_push_bytes = [0u8; MAX_PUSH_BYTES];
+                    for (att_i, words) in mrt_clear.color_words.iter().take(num_outputs).enumerate() {
+                        let base = att_i * 16;
+                        for (c_i, w) in words.iter().enumerate() {
+                            fc_push_bytes[base + c_i * 4..base + (c_i + 1) * 4]
+                                .copy_from_slice(&w.to_le_bytes());
+                        }
+                    }
+                    fc_push_bytes[64..68].copy_from_slice(&mrt_clear.depth_clear.to_le_bytes());
                     let mut fp16_mask = 0u8;
                     for (i, cid_opt) in rp.color_ids.iter().enumerate().take(4) {
                         if let Some(cid) = cid_opt {
@@ -5475,41 +5542,56 @@ mod hw {
                         }
                     }
                     st.ensure_fast_clear_mrt_pipeline(num_outputs, fp16_mask)?;
-                    let fc = st
-                        .fast_clear_mrt_pipelines
-                        .get(&(num_outputs, fp16_mask))
-                        .expect("fast_clear_mrt_pipeline initialized");
-                    let mut state = fc.base_state.clone();
-                    let all_mask = (1u8 << num_outputs) - 1;
-                    if mrt_clear.color_mask != all_mask {
-                        state.blend_attachments = (0..num_outputs)
-                            .map(|i| BlendAttachmentState {
-                                color_write_mask: if (mrt_clear.color_mask & (1u8 << (i as u8))) != 0 {
-                                    0xf
-                                } else {
-                                    0
-                                },
-                                ..BlendAttachmentState::default()
-                            })
-                            .collect();
-                    }
+                    let (need_push_slot, state, vs_abi, ps_abi, safe) = {
+                        let fc = st
+                            .fast_clear_mrt_pipelines
+                            .get(&(num_outputs, fp16_mask))
+                            .expect("fast_clear_mrt_pipeline initialized");
+                        let need_slot = fc.vs_abi.inline_push_dwords == 0
+                            || fc.ps_abi.inline_push_dwords == 0;
+                        let mut s = fc.base_state.clone();
+                        let all_mask = (1u8 << num_outputs) - 1;
+                        if mrt_clear.color_mask != all_mask {
+                            s.blend_attachments = (0..num_outputs)
+                                .map(|i| BlendAttachmentState {
+                                    color_write_mask: if (mrt_clear.color_mask & (1u8 << (i as u8))) != 0 {
+                                        0xf
+                                    } else {
+                                        0
+                                    },
+                                    ..BlendAttachmentState::default()
+                                })
+                                .collect();
+                        }
+                        (need_slot, s, fc.vs_abi.clone(), fc.ps_abi.clone(), fc.ps_wave64_safe)
+                    };
+                    let clear_push_va = if need_push_slot {
+                        Some(st.write_fast_clear_mrt_push_slot(
+                            &mrt_clear.color_words,
+                            num_outputs,
+                            mrt_clear.depth_clear,
+                        )?)
+                    } else {
+                        None
+                    };
                     Some((
                         clear_push_va,
+                        fc_push_bytes,
                         state,
-                        fc.vs_abi.clone(),
-                        fc.ps_abi.clone(),
-                        fc.ps_wave64_safe,
+                        vs_abi,
+                        ps_abi,
+                        safe,
                         mrt_clear.clear_depth,
                     ))
                 } else {
                     None
                 };
-                if let Some((clear_push_va, mut clear_state, vs_abi, ps_abi, ps_wave64_safe, clear_depth)) =
+                if let Some((clear_push_va, fc_push_bytes, mut clear_state, vs_abi, ps_abi, ps_wave64_safe, clear_depth)) =
                     fast_clear_req
                 {
                     clear_state.ps_wave32 = !(ps_wave64_enabled() && ps_wave64_safe);
                     clear_state.ps_sched_tune = ps_sched_tune_enabled();
-                    clear_state.vs_user_sgprs = build_vs_user_sgprs(
+                    clear_state.vs_user_sgprs = build_vs_user_sgprs_with_push(
                         &vs_abi,
                         rings_va,
                         0,
@@ -5517,15 +5599,17 @@ mod hw {
                         rp.view_index,
                         &HashMap::new(),
                         None,
-                        Some(clear_push_va),
+                        clear_push_va,
+                        &fc_push_bytes,
                         None,
                     )?;
-                    clear_state.ps_user_sgprs = build_ps_user_sgprs(
+                    clear_state.ps_user_sgprs = build_ps_user_sgprs_with_push(
                         &ps_abi,
                         rp.view_index,
                         &HashMap::new(),
                         None,
-                        Some(clear_push_va),
+                        clear_push_va,
+                        &fc_push_bytes,
                     )?;
                     if clear_depth {
                         clear_state.depth_stencil.depth_test_enable = true;
@@ -5533,18 +5617,23 @@ mod hw {
                         clear_state.depth_stencil.depth_compare_op = CompareOp::Always;
                     }
                     builder
-                        .set_viewport_scissor(
-                            Viewport::full(rp.width, rp.height),
-                            Scissor::full(rp.width, rp.height),
-                        )
-                        .map_err(|e| format!("fast clear viewport_scissor failed: {e}"))?;
-                    builder
                         .set_pipeline(&clear_state)
                         .map_err(|e| format!("fast clear set_pipeline failed: {e}"))?;
                     builder
                         .draw(3, 1, 0, 0)
                         .map_err(|e| format!("fast clear draw failed: {e}"))?;
+                    if defer_comp_barrier_after_fast_clear {
+                        builder
+                            .compute_to_gfx_barrier_in_pass(defer_cs_flush, defer_l1)
+                            .map_err(|e| format!("rp.compute_to_gfx_barrier_in_pass failed: {e}"))?;
+                        defer_comp_barrier_after_fast_clear = false;
+                    }
                     full_vp_emitted = true;
+                }
+                if defer_comp_barrier_after_fast_clear {
+                    builder
+                        .compute_to_gfx_barrier_in_pass(defer_cs_flush, defer_l1)
+                        .map_err(|e| format!("rp.compute_to_gfx_barrier_in_pass(fallback) failed: {e}"))?;
                 }
                 let full_vp = Viewport::full(rp.width, rp.height);
                 let full_sc = Scissor::full(rp.width, rp.height);
@@ -5632,6 +5721,7 @@ mod hw {
             comp_blob: &mut Blob,
             comp_has_work: &mut bool,
             comp_flushed: &mut bool,
+            comp_wrote_image: &mut bool,
             pending_compute: &mut PendingQueryWrites,
         ) -> Result<(), String> {
             let gid = bound_graphics.ok_or("Draw without bound graphics pipeline")?;
@@ -5919,6 +6009,7 @@ mod hw {
                     comp_blob,
                     comp_has_work,
                     comp_flushed,
+                    comp_wrote_image,
                     pending_compute,
                 )?;
                 let wave_bytes = Scratch::wave_bytes(max_scratch_dwords, 32);
@@ -6107,6 +6198,7 @@ mod hw {
                 comp_blob,
                 comp_has_work,
                 comp_flushed,
+                comp_wrote_image,
                 pending_compute,
             )?;
             builder
@@ -6125,6 +6217,7 @@ mod hw {
             comp_blob.acquire_all();
             let mut comp_has_work = false;
             let mut comp_flushed = false;
+            let mut comp_wrote_image = false;
             type ComputeStateKey = (u64, u32, Vec<u32>, [u32; 3], u32, Option<(u64, u32, u32)>, bool, bool);
             let mut last_compute_state: Option<ComputeStateKey> = None;
             let mut pending_compute_queries = PendingQueryWrites::default();
@@ -6133,6 +6226,7 @@ mod hw {
                                  blob: &mut Blob,
                                  has_work: &mut bool,
                                  flushed: &mut bool,
+                                 wrote_image: &mut bool,
                                  pending: &mut PendingQueryWrites|
              -> Result<(), String> {
                 if *has_work {
@@ -6147,6 +6241,7 @@ mod hw {
                     blob.acquire_all();
                     *has_work = false;
                     *flushed = false;
+                    *wrote_image = false;
                 }
                 Ok(())
             };
@@ -6155,6 +6250,7 @@ mod hw {
                                            blob: &mut Blob,
                                            has_work: &mut bool,
                                            flushed: &mut bool,
+                                           wrote_image: &mut bool,
                                            pending: &mut PendingQueryWrites,
                                            cursor: &mut usize,
                                            last_state: &mut Option<ComputeStateKey>|
@@ -6183,7 +6279,7 @@ mod hw {
                     };
                     let aligned_len = bytes.len().next_multiple_of(256);
                     if *cursor + aligned_len > UPDATE_UPLOAD_RING_BYTES as usize {
-                        flush_compute(st, blob, has_work, flushed, pending)?;
+                        flush_compute(st, blob, has_work, flushed, wrote_image, pending)?;
                         *cursor = 0;
                     }
                     let src_va = st.stage_upload_bytes(*cursor, &bytes)?;
@@ -6405,6 +6501,7 @@ mod hw {
                             &mut comp_blob,
                             &mut comp_has_work,
                             &mut comp_flushed,
+                            &mut comp_wrote_image,
                             &mut pending_compute_queries,
                             &mut upload_cursor,
                             &mut last_compute_state,
@@ -6419,7 +6516,7 @@ mod hw {
                             )?;
                         }
                         if !(unified_comp_gfx_enabled() && comp_has_work) {
-                            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                         }
                         let parsed = parse_begin_render_pass(body)?;
                         let (color_ids, sample_count, width, height) = if parsed.target_image_id != 0 {
@@ -6874,10 +6971,11 @@ mod hw {
                                     &mut comp_blob,
                                     &mut comp_has_work,
                                     &mut comp_flushed,
+                                    &mut comp_wrote_image,
                                     &mut pending_compute_queries,
                                 )?;
                             }
-                            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                             Self::apply_rp_pre_clears(st, rp, false)?;
                             Self::flush_rp_builder(st, rp)?;
 
@@ -7033,6 +7131,7 @@ mod hw {
                             &mut comp_blob,
                             &mut comp_has_work,
                             &mut comp_flushed,
+                            &mut comp_wrote_image,
                             &mut pending_compute_queries,
                         )?;
                         let builder = rp.rp_builder.as_mut().expect("rp_builder active");
@@ -7091,6 +7190,7 @@ mod hw {
                             &mut comp_blob,
                             &mut comp_has_work,
                             &mut comp_flushed,
+                            &mut comp_wrote_image,
                             &mut pending_compute_queries,
                         )?;
                         let builder = rp.rp_builder.as_mut().expect("rp_builder active");
@@ -7153,6 +7253,7 @@ mod hw {
                             &mut comp_blob,
                             &mut comp_has_work,
                             &mut comp_flushed,
+                            &mut comp_wrote_image,
                             &mut pending_compute_queries,
                         )?;
                         let builder = rp.rp_builder.as_mut().expect("rp_builder active");
@@ -7206,6 +7307,7 @@ mod hw {
                             &mut comp_blob,
                             &mut comp_has_work,
                             &mut comp_flushed,
+                            &mut comp_wrote_image,
                             &mut pending_compute_queries,
                         )?;
                         let builder = rp.rp_builder.as_mut().expect("rp_builder active");
@@ -7270,6 +7372,7 @@ mod hw {
                             &mut comp_blob,
                             &mut comp_has_work,
                             &mut comp_flushed,
+                            &mut comp_wrote_image,
                             &mut pending_compute_queries,
                         )?;
                         let builder = rp.rp_builder.as_mut().expect("rp_builder active");
@@ -7338,6 +7441,7 @@ mod hw {
                             &mut comp_blob,
                             &mut comp_has_work,
                             &mut comp_flushed,
+                            &mut comp_wrote_image,
                             &mut pending_compute_queries,
                         )?;
                         let builder = rp.rp_builder.as_mut().expect("rp_builder active");
@@ -7358,7 +7462,7 @@ mod hw {
                             return Err("EndRenderPass non-empty body".into());
                         }
                         let mut rp = active_rp.take().ok_or("EndRenderPass without active pass")?;
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                         if rp.pending_mrt_fast_clear.is_some() {
                             Self::ensure_rp_builder_ready(
                                 st,
@@ -7366,6 +7470,7 @@ mod hw {
                                 &mut comp_blob,
                                 &mut comp_has_work,
                                 &mut comp_flushed,
+                                &mut comp_wrote_image,
                                 &mut pending_compute_queries,
                             )?;
                         }
@@ -7421,7 +7526,7 @@ mod hw {
                             return Err("SetEvent inside active render pass".into());
                         }
                         let _cmd = SetEventCmd::from_bytes(body).map_err(|e| e.to_string())?;
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                         comp_blob.acquire_all();
                     }
                     FrameOp::ResetEvent => {
@@ -7429,7 +7534,7 @@ mod hw {
                             return Err("ResetEvent inside active render pass".into());
                         }
                         let _cmd = ResetEventCmd::from_bytes(body).map_err(|e| e.to_string())?;
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                     }
                     FrameOp::WaitEvents => {
                         let cmd = WaitEventsCmd::from_bytes(body).map_err(|e| e.to_string())?;
@@ -7437,11 +7542,11 @@ mod hw {
                             return Err("WaitEvents event count out of bounds".into());
                         }
                         if let Some(ref mut rp) = active_rp {
-                            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                             Self::apply_rp_pre_clears(st, rp, false)?;
                             Self::flush_rp_builder(st, rp)?;
                         } else {
-                            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                             comp_blob.acquire_all();
                         }
                     }
@@ -7454,6 +7559,7 @@ mod hw {
                             &mut comp_blob,
                             &mut comp_has_work,
                             &mut comp_flushed,
+                            &mut comp_wrote_image,
                             &mut pending_compute_queries,
                             &mut upload_cursor,
                             &mut last_compute_state,
@@ -7502,7 +7608,7 @@ mod hw {
                                 ) {
                                     Some(pair) => pair,
                                     None => {
-                                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                                         push_slot = 0;
                                         push_cursor = 0;
                                         alloc_push_ring_offset(
@@ -7534,7 +7640,7 @@ mod hw {
                                 Some(cached_va)
                             } else {
                                 if desc_slab_cursor + DESC_SLAB_RESERVE > DESC_SLAB_RING_BYTES as usize {
-                                    flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                                    flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                                     desc_slab_cursor = 0;
                                 }
                                 let table = st.pack_descriptor_table(
@@ -7543,7 +7649,7 @@ mod hw {
                                     &mut desc_slab_cursor,
                                 )?;
                                 if desc_slot >= DESC_RING_SLOTS {
-                                    flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                                    flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                                     desc_slot = 0;
                                 }
                                 let va = st.write_desc_slot(desc_slot, &table)?;
@@ -7601,6 +7707,13 @@ mod hw {
                                 );
                             }
                             last_compute_state = Some(state_key);
+                            if abi.descriptor_table
+                                || !bound_desc.images.is_empty()
+                                || !bound_desc.texel_buffers.is_empty()
+                                || !bound_desc.descriptor_arrays.is_empty()
+                            {
+                                comp_wrote_image = true;
+                            }
                             comp_has_work = true;
                             comp_flushed = false;
                         } else if op == FrameOp::DispatchBase {
@@ -7636,6 +7749,13 @@ mod hw {
                                 comp_blob.cs_partial_flush();
                                 comp_blob.acquire_l1();
                                 last_compute_state = None;
+                                if abi.descriptor_table
+                                    || !bound_desc.images.is_empty()
+                                    || !bound_desc.texel_buffers.is_empty()
+                                    || !bound_desc.descriptor_arrays.is_empty()
+                                {
+                                    comp_wrote_image = true;
+                                }
                                 comp_has_work = true;
                                 comp_flushed = false;
                             }
@@ -7681,6 +7801,13 @@ mod hw {
                             )
                             .map_err(|e| format!("dispatch_indirect failed: {e}"))?;
                             last_compute_state = None;
+                            if abi.descriptor_table
+                                || !bound_desc.images.is_empty()
+                                || !bound_desc.texel_buffers.is_empty()
+                                || !bound_desc.descriptor_arrays.is_empty()
+                            {
+                                comp_wrote_image = true;
+                            }
                             comp_has_work = true;
                             comp_flushed = false;
                         }
@@ -7708,6 +7835,7 @@ mod hw {
                             &mut comp_blob,
                             &mut comp_has_work,
                             &mut comp_flushed,
+                            &mut comp_wrote_image,
                             &mut pending_compute_queries,
                             &mut upload_cursor,
                             &mut last_compute_state,
@@ -7759,6 +7887,7 @@ mod hw {
                             &mut comp_blob,
                             &mut comp_has_work,
                             &mut comp_flushed,
+                            &mut comp_wrote_image,
                             &mut pending_compute_queries,
                             &mut upload_cursor,
                             &mut last_compute_state,
@@ -7787,6 +7916,7 @@ mod hw {
                                 &mut comp_blob,
                                 &mut comp_has_work,
                                 &mut comp_flushed,
+                                &mut comp_wrote_image,
                                 &mut pending_compute_queries,
                             )?;
                             upload_cursor = 0;
@@ -7871,6 +8001,7 @@ mod hw {
                                     comp_blob.acquire_all();
                                     comp_has_work = true;
                                     comp_flushed = false;
+                                    comp_wrote_image = true;
                                 }
                             } else {
                                 for r in &resolved {
@@ -7901,6 +8032,7 @@ mod hw {
                                                         &mut comp_blob,
                                                         &mut comp_has_work,
                                                         &mut comp_flushed,
+                                                        &mut comp_wrote_image,
                                                         &mut pending_compute_queries,
                                                     )?;
                                                 }
@@ -7909,6 +8041,7 @@ mod hw {
                                                 comp_blob.acquire_all();
                                                 comp_has_work = true;
                                                 comp_flushed = false;
+                                                comp_wrote_image = true;
                                             }
                                         }
                                     }
@@ -7920,6 +8053,7 @@ mod hw {
                                 &mut comp_blob,
                                 &mut comp_has_work,
                                 &mut comp_flushed,
+                                &mut comp_wrote_image,
                                 &mut pending_compute_queries,
                             )?;
                             if samples == 4 || tiled_64kb {
@@ -8036,6 +8170,7 @@ mod hw {
                                                 &mut comp_blob,
                                                 &mut comp_has_work,
                                                 &mut comp_flushed,
+                                                &mut comp_wrote_image,
                                                 &mut pending_compute_queries,
                                             )?;
                                         }
@@ -8043,6 +8178,7 @@ mod hw {
                                         comp_blob.acquire_all();
                                         comp_has_work = true;
                                         comp_flushed = false;
+                                        comp_wrote_image = true;
                                     }
                                 }
                             }
@@ -8065,6 +8201,7 @@ mod hw {
                                                     &mut comp_blob,
                                                     &mut comp_has_work,
                                                     &mut comp_flushed,
+                                                    &mut comp_wrote_image,
                                                     &mut pending_compute_queries,
                                                 )?;
                                             }
@@ -8072,6 +8209,7 @@ mod hw {
                                             comp_blob.acquire_all();
                                             comp_has_work = true;
                                             comp_flushed = false;
+                                            comp_wrote_image = true;
                                         }
                                     }
                                 }
@@ -8176,6 +8314,7 @@ mod hw {
                                 &mut comp_blob,
                                 &mut comp_has_work,
                                 &mut comp_flushed,
+                                &mut comp_wrote_image,
                                 &mut pending_compute_queries,
                                 &mut upload_cursor,
                                 &mut last_compute_state,
@@ -8225,11 +8364,12 @@ mod hw {
                             &mut comp_blob,
                             &mut comp_has_work,
                             &mut comp_flushed,
+                            &mut comp_wrote_image,
                             &mut pending_compute_queries,
                             &mut upload_cursor,
                             &mut last_compute_state,
                         )?;
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                         let (buf_id, img_id, regions) =
                             parse_buf_img_copy_regions(body, "CopyBufToImg")?;
                         let img = ResourceId(img_id);
@@ -8382,11 +8522,12 @@ mod hw {
                             &mut comp_blob,
                             &mut comp_has_work,
                             &mut comp_flushed,
+                            &mut comp_wrote_image,
                             &mut pending_compute_queries,
                             &mut upload_cursor,
                             &mut last_compute_state,
                         )?;
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                         let (img_id, buf_id, regions) =
                             parse_buf_img_copy_regions(body, "CopyImgToBuf")?;
                         let img = ResourceId(img_id);
@@ -8527,7 +8668,7 @@ mod hw {
                         if active_rp.is_some() {
                             return Err("CopyImage inside active render pass".into());
                         }
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                         let cmd = CopyImageCmd::from_bytes(body).map_err(|e| e.to_string())?;
                         let src_id = ResourceId(cmd.src_image_id);
                         let dst_id = ResourceId(cmd.dst_image_id);
@@ -8613,7 +8754,7 @@ mod hw {
                         if active_rp.is_some() {
                             return Err("Blit inside active render pass".into());
                         }
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                         let (src_id_raw, dst_id_raw, filter, regions) = parse_blit_regions(body)?;
                         let src_id = ResourceId(src_id_raw);
                         let dst_id = ResourceId(dst_id_raw);
@@ -8836,7 +8977,7 @@ mod hw {
                         if active_rp.is_some() {
                             return Err("ResolveImage inside active render pass".into());
                         }
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                         let cmd = ResolveImageCmd::from_bytes(body).map_err(|e| e.to_string())?;
 
                         let (src_target_id, src_layer) = if let Some(v) = st.image_views.get(&ResourceId(cmd.src_image_id)) {
@@ -8992,7 +9133,7 @@ mod hw {
                                 |_| Err("unexpected ResolveImage slab lookup".into()),
                             )?;
                             if desc_slot >= DESC_RING_SLOTS {
-                                flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                                flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                                 desc_slot = 0;
                             }
                             let desc_table_va = st.write_desc_slot(desc_slot, &table)?;
@@ -9012,7 +9153,7 @@ mod hw {
                                 ) {
                                     Some(pair) => pair,
                                     None => {
-                                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                                         push_slot = 0;
                                         push_cursor = 0;
                                         alloc_push_ring_offset(
@@ -9070,6 +9211,7 @@ mod hw {
                                 last_compute_state = None;
                                 comp_has_work = true;
                                 comp_flushed = false;
+                                comp_wrote_image = true;
                             }
                             if comp_has_work {
                                 comp_blob.cs_partial_flush();
@@ -9085,7 +9227,7 @@ mod hw {
                         let cmd = BuildAccelerationStructuresCmd::from_bytes(body)
                             .map_err(|e| e.to_string())?;
                         for entry in &cmd.entries {
-                            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                             let as_id = ResourceId(entry.dst_as_id);
                             let (expected_kind, dst_va, dst_size, dst_buf_id, dst_off, last_size) = {
                                 let rec = st
@@ -9116,6 +9258,7 @@ mod hw {
                                                      comp_blob: &mut Blob,
                                                      comp_has_work: &mut bool,
                                                      comp_flushed: &mut bool,
+                                                     comp_wrote_image: &mut bool,
                                                      pending_compute_queries: &mut PendingQueryWrites,
                                                      upload_cursor: &mut usize,
                                                      last_compute_state: &mut Option<ComputeStateKey>,
@@ -9131,6 +9274,7 @@ mod hw {
                                             comp_blob,
                                             comp_has_work,
                                             comp_flushed,
+                                            comp_wrote_image,
                                             pending_compute_queries,
                                             upload_cursor,
                                             last_compute_state,
@@ -9146,6 +9290,7 @@ mod hw {
                                             comp_blob,
                                             comp_has_work,
                                             comp_flushed,
+                                            comp_wrote_image,
                                             pending_compute_queries,
                                         )?;
                                         *upload_cursor = 0;
@@ -9176,6 +9321,7 @@ mod hw {
                                         &mut comp_blob,
                                         &mut comp_has_work,
                                         &mut comp_flushed,
+                                        &mut comp_wrote_image,
                                         &mut pending_compute_queries,
                                         &mut upload_cursor,
                                         &mut last_compute_state,
@@ -9244,6 +9390,7 @@ mod hw {
                                                 &mut comp_blob,
                                                 &mut comp_has_work,
                                                 &mut comp_flushed,
+                                                &mut comp_wrote_image,
                                                 &mut pending_compute_queries,
                                                 &mut upload_cursor,
                                                 &mut last_compute_state,
@@ -9278,6 +9425,7 @@ mod hw {
                                                 &mut comp_blob,
                                                 &mut comp_has_work,
                                                 &mut comp_flushed,
+                                                &mut comp_wrote_image,
                                                 &mut pending_compute_queries,
                                                 &mut upload_cursor,
                                                 &mut last_compute_state,
@@ -9308,7 +9456,7 @@ mod hw {
                         if active_rp.is_some() {
                             return Err("CopyAccelerationStructure inside render pass".into());
                         }
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                         let cmd = CopyAccelerationStructureCmd::from_bytes(body)
                             .map_err(|e| e.to_string())?;
                         if cmd.mode != 0 && cmd.mode != 1 {
@@ -9361,7 +9509,7 @@ mod hw {
                         if active_rp.is_some() {
                             return Err("CopyAccelerationStructureToMemory inside render pass".into());
                         }
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                         let cmd = CopyAccelerationStructureToMemoryCmd::from_bytes(body)
                             .map_err(|e| e.to_string())?;
                         if cmd.mode != 2 {
@@ -9399,7 +9547,7 @@ mod hw {
                         if active_rp.is_some() {
                             return Err("WriteAccelerationStructuresProperties inside render pass".into());
                         }
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                         let cmd = WriteAccelerationStructuresPropertiesCmd::from_bytes(body)
                             .map_err(|e| e.to_string())?;
                         let qtype = QueryType::from_u32(cmd.query_type).ok_or_else(|| {
@@ -9464,6 +9612,7 @@ mod hw {
                             &mut comp_blob,
                             &mut comp_has_work,
                             &mut comp_flushed,
+                            &mut comp_wrote_image,
                             &mut pending_compute_queries,
                             &mut upload_cursor,
                             &mut last_compute_state,
@@ -9487,6 +9636,7 @@ mod hw {
                                     &mut comp_blob,
                                     &mut comp_has_work,
                                     &mut comp_flushed,
+                                    &mut comp_wrote_image,
                                     &mut pending_compute_queries,
                                 )?;
                                 let raw = st.read_va_range(ind.indirect_device_address, 12)?;
@@ -9517,6 +9667,7 @@ mod hw {
                                     &mut comp_blob,
                                     &mut comp_has_work,
                                     &mut comp_flushed,
+                                    &mut comp_wrote_image,
                                     &mut pending_compute_queries,
                                 )?;
                                 let raw = st.read_va_range(ind.indirect_device_address, 104)?;
@@ -9552,46 +9703,92 @@ mod hw {
                             &mut comp_blob,
                             &mut comp_has_work,
                             &mut comp_flushed,
+                            &mut comp_wrote_image,
                             &mut pending_compute_queries,
                         )?;
                         let b4 = st.read_va_range(cmd.raygen.device_address, 4)?;
                         let raygen_idx = u32::from_le_bytes([b4[0], b4[1], b4[2], b4[3]]);
 
+                        let normalize_single_sbt =
+                            |rgn: aqueduct_gpu::StridedDeviceAddressRegion| {
+                                if rgn.device_address != 0
+                                    && rgn.size >= u64::from(RT_HANDLE_SIZE)
+                                    && rgn.stride > rgn.size
+                                {
+                                    let end_va = st
+                                        .find_buffer_covering_va_with_size(
+                                            rgn.device_address,
+                                            rgn.size,
+                                        )
+                                        .ok()
+                                        .map(|(_, _, base, sz)| base + sz);
+                                    let (eff_stride, eff_size) =
+                                        super::super::direct_wave_a::normalize_single_record_sbt_region(
+                                            rgn.device_address,
+                                            rgn.stride,
+                                            rgn.size,
+                                            u64::from(RT_HANDLE_SIZE),
+                                            end_va,
+                                        );
+                                    aqueduct_gpu::StridedDeviceAddressRegion {
+                                        stride: eff_stride,
+                                        size: eff_size,
+                                        ..rgn
+                                    }
+                                } else {
+                                    rgn
+                                }
+                            };
+                        let eff_miss = normalize_single_sbt(cmd.miss);
+                        let eff_hit = normalize_single_sbt(cmd.hit);
                         let has_miss = validate_sbt_region(
                             "Miss",
-                            cmd.miss.device_address,
-                            cmd.miss.stride,
-                            cmd.miss.size,
+                            eff_miss.device_address,
+                            eff_miss.stride,
+                            eff_miss.size,
                         )?;
                         let has_hit = validate_sbt_region(
                             "HitGroup",
-                            cmd.hit.device_address,
-                            cmd.hit.stride,
-                            cmd.hit.size,
+                            eff_hit.device_address,
+                            eff_hit.stride,
+                            eff_hit.size,
                         )?;
-                        let eff_callable_size = if cmd.callable.device_address != 0
-                            && cmd.callable.size >= u64::from(RT_HANDLE_SIZE)
-                            && cmd.callable.stride > cmd.callable.size
-                        {
-                            let end_va = st
-                                .find_buffer_covering_va_with_size(
+                        let (eff_callable_stride, eff_callable_size) =
+                            if cmd.callable.device_address != 0
+                                && cmd.callable.size >= u64::from(RT_HANDLE_SIZE)
+                                && cmd.callable.stride > cmd.callable.size
+                            {
+                                let end_va = st
+                                    .find_buffer_covering_va_with_size(
+                                        cmd.callable.device_address,
+                                        cmd.callable.size,
+                                    )
+                                    .ok()
+                                    .map(|(_, _, base, sz)| base + sz);
+                                let sz = effective_callable_sbt_size(
                                     cmd.callable.device_address,
+                                    cmd.callable.stride,
                                     cmd.callable.size,
-                                )
-                                .ok()
-                                .map(|(_, _, base, sz)| base + sz);
-                            effective_callable_sbt_size(
-                                cmd.callable.device_address,
-                                cmd.callable.stride,
-                                cmd.callable.size,
-                                u64::from(RT_HANDLE_SIZE),
-                                end_va,
-                                1024 * 1024,
-                            )
-                        } else {
-                            cmd.callable.size
-                        };
+                                    u64::from(RT_HANDLE_SIZE),
+                                    end_va,
+                                    1024 * 1024,
+                                );
+                                if sz > cmd.callable.size {
+                                    (cmd.callable.stride, sz)
+                                } else {
+                                    super::super::direct_wave_a::normalize_single_record_sbt_region(
+                                        cmd.callable.device_address,
+                                        cmd.callable.stride,
+                                        cmd.callable.size,
+                                        u64::from(RT_HANDLE_SIZE),
+                                        end_va,
+                                    )
+                                }
+                            } else {
+                                (cmd.callable.stride, cmd.callable.size)
+                            };
                         let eff_callable = aqueduct_gpu::StridedDeviceAddressRegion {
+                            stride: eff_callable_stride,
                             size: eff_callable_size,
                             ..cmd.callable
                         };
@@ -9604,10 +9801,10 @@ mod hw {
 
                         let mut non_zero_regions = Vec::new();
                         if has_miss {
-                            non_zero_regions.push(cmd.miss);
+                            non_zero_regions.push(eff_miss);
                         }
                         if has_hit {
-                            non_zero_regions.push(cmd.hit);
+                            non_zero_regions.push(eff_hit);
                         }
                         if has_callable {
                             non_zero_regions.push(eff_callable);
@@ -9622,16 +9819,16 @@ mod hw {
                                     )?;
                                 let miss_base = if has_miss {
                                     Some(st.find_buffer_covering_va_with_size(
-                                        cmd.miss.device_address,
-                                        cmd.miss.size,
+                                        eff_miss.device_address,
+                                        eff_miss.size,
                                     )?)
                                 } else {
                                     None
                                 };
                                 let hit_base = if has_hit {
                                     Some(st.find_buffer_covering_va_with_size(
-                                        cmd.hit.device_address,
-                                        cmd.hit.size,
+                                        eff_hit.device_address,
+                                        eff_hit.size,
                                     )?)
                                 } else {
                                     None
@@ -9664,16 +9861,16 @@ mod hw {
                                         .map_err(|_| "SBT buffer exceeds 4 GiB")?;
                                     if has_miss {
                                         cfg.miss_offset =
-                                            u32::try_from(cmd.miss.device_address - base_va)
+                                            u32::try_from(eff_miss.device_address - base_va)
                                                 .map_err(|_| "SBT miss offset overflow")?;
-                                        cfg.miss_stride = u32::try_from(cmd.miss.stride)
+                                        cfg.miss_stride = u32::try_from(eff_miss.stride)
                                             .map_err(|_| "SBT miss stride overflow")?;
                                     }
                                     if has_hit {
                                         cfg.hit_offset =
-                                            u32::try_from(cmd.hit.device_address - base_va)
+                                            u32::try_from(eff_hit.device_address - base_va)
                                                 .map_err(|_| "SBT hit offset overflow")?;
-                                        cfg.hit_stride = u32::try_from(cmd.hit.stride)
+                                        cfg.hit_stride = u32::try_from(eff_hit.stride)
                                             .map_err(|_| "SBT hit stride overflow")?;
                                     }
                                     if has_callable {
@@ -9690,6 +9887,7 @@ mod hw {
                                         &mut comp_blob,
                                         &mut comp_has_work,
                                         &mut comp_flushed,
+                                        &mut comp_wrote_image,
                                         &mut pending_compute_queries,
                                     )?;
                                     const MAX_COALESCED_SBT_BYTES: usize = 1024 * 1024;
@@ -9710,13 +9908,13 @@ mod hw {
                                         Ok(off)
                                     };
                                     if has_miss {
-                                        cfg.miss_offset = append_region(cmd.miss.device_address, cmd.miss.size)?;
-                                        cfg.miss_stride = u32::try_from(cmd.miss.stride)
+                                        cfg.miss_offset = append_region(eff_miss.device_address, eff_miss.size)?;
+                                        cfg.miss_stride = u32::try_from(eff_miss.stride)
                                             .map_err(|_| "SBT miss stride overflow")?;
                                     }
                                     if has_hit {
-                                        cfg.hit_offset = append_region(cmd.hit.device_address, cmd.hit.size)?;
-                                        cfg.hit_stride = u32::try_from(cmd.hit.stride)
+                                        cfg.hit_offset = append_region(eff_hit.device_address, eff_hit.size)?;
+                                        cfg.hit_stride = u32::try_from(eff_hit.stride)
                                             .map_err(|_| "SBT hit stride overflow")?;
                                     }
                                     if has_callable {
@@ -9847,7 +10045,7 @@ mod hw {
                                 ) {
                                     Some(pair) => pair,
                                     None => {
-                                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                                         push_slot = 0;
                                         push_cursor = 0;
                                         alloc_push_ring_offset(
@@ -9873,7 +10071,7 @@ mod hw {
                         };
                         let desc_table_va = if abi.descriptor_table {
                             if desc_slab_cursor + DESC_SLAB_RESERVE > DESC_SLAB_RING_BYTES as usize {
-                                flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                                flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                                 desc_slab_cursor = 0;
                             }
                             let table = st.pack_descriptor_table(
@@ -9882,7 +10080,7 @@ mod hw {
                                 &mut desc_slab_cursor,
                             )?;
                             if desc_slot >= DESC_RING_SLOTS {
-                                flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                                flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                                 desc_slot = 0;
                             }
                             let va = st.write_desc_slot(desc_slot, &table)?;
@@ -9929,12 +10127,13 @@ mod hw {
                         last_compute_state = None;
                         comp_has_work = true;
                         comp_flushed = false;
+                        comp_wrote_image = true;
                     }
                     FrameOp::ResetQueryPool => {
                         if active_rp.is_some() {
                             return Err("ResetQueryPool inside active render pass".into());
                         }
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                         let cmd = ResetQueryPoolCmd::from_bytes(body).map_err(|e| e.to_string())?;
                         pending_compute_queries.remove_range(
                             ResourceId(cmd.pool_id),
@@ -9974,6 +10173,7 @@ mod hw {
                                     &mut comp_blob,
                                     &mut comp_has_work,
                                     &mut comp_flushed,
+                                    &mut comp_wrote_image,
                                     &mut pending_compute_queries,
                                 )?;
                                 builder
@@ -10026,6 +10226,7 @@ mod hw {
                             &mut comp_blob,
                             &mut comp_has_work,
                             &mut comp_flushed,
+                            &mut comp_wrote_image,
                             &mut pending_compute_queries,
                         )?;
                         builder
@@ -10057,6 +10258,7 @@ mod hw {
                             &mut comp_blob,
                             &mut comp_has_work,
                             &mut comp_flushed,
+                            &mut comp_wrote_image,
                             &mut pending_compute_queries,
                         )?;
                         builder
@@ -10073,11 +10275,12 @@ mod hw {
                             &mut comp_blob,
                             &mut comp_has_work,
                             &mut comp_flushed,
+                            &mut comp_wrote_image,
                             &mut pending_compute_queries,
                             &mut upload_cursor,
                             &mut last_compute_state,
                         )?;
-                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+                        flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
                         let cmd =
                             CopyQueryPoolResultsCmd::from_bytes(body).map_err(|e| e.to_string())?;
                         let (_ready, values, availability) = Self::read_query_pool_results_state(
@@ -10143,7 +10346,7 @@ mod hw {
                 &mut pending_compute_queries,
                 &mut deferred_ts,
             )?;
-            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut pending_compute_queries)?;
+            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
             Ok(())
         }
     }
@@ -11478,6 +11681,9 @@ mod tests {
             workgroup_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: atrium_gir::Region::default(),
         };
         let mut abi = Abi::for_function(&f);
@@ -11635,6 +11841,9 @@ mod tests {
             workgroup_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: atrium_gir::Region::default(),
         };
         let mut abi = Abi::for_function(&f);
@@ -12166,6 +12375,29 @@ mod tests {
         assert_eq!(undersized, 32);
         assert!(validate_sbt_region("Callable", 0x2000, 64, undersized).is_err());
 
+        // Wave 35: single-record Miss/Hit/Callable SBT normalization when size >= handle_size (< stride).
+        use super::super::direct_wave_a::normalize_single_record_sbt_region;
+        assert_eq!(
+            normalize_single_record_sbt_region(0x2000, 64, 32, 32, Some(0x2040)),
+            (64, 64)
+        );
+        assert_eq!(validate_sbt_region("Miss", 0x2000, 64, 64), Ok(true));
+        assert_eq!(
+            normalize_single_record_sbt_region(0x2000, 64, 32, 32, Some(0x2020)),
+            (0, 32)
+        );
+        assert_eq!(validate_sbt_region("Miss", 0x2000, 0, 32), Ok(true));
+        assert_eq!(
+            normalize_single_record_sbt_region(0x2000, 64, 16, 32, Some(0x2040)),
+            (64, 16)
+        );
+        assert!(validate_sbt_region("Miss", 0x2000, 64, 16).is_err());
+        assert_eq!(
+            normalize_single_record_sbt_region(0x2000, 64, 32, 32, None),
+            (64, 32)
+        );
+        assert!(validate_sbt_region("Miss", 0x2000, 64, 32).is_err());
+
         // Sampler rejects unknown filter, address, mip, anisotropy > 1, compare_enable != 0
         let base_samp = SamplerCreatePayload {
             sampler_id: ResourceId(1),
@@ -12289,6 +12521,9 @@ mod tests {
             workgroup_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: atrium_gir::Region::default(),
         };
         let dummy_fs = atrium_gir::Function {
@@ -12500,6 +12735,9 @@ mod tests {
             workgroup_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: atrium_gir::Region::default(),
         };
         let mut abi = Abi::for_function(&fs_func);
@@ -13186,6 +13424,9 @@ mod tests {
                 },
             ],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: atrium_gir::Region::default(),
         };
         let abi = Abi::for_function(&f);
@@ -13252,6 +13493,9 @@ mod tests {
             workgroup_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: atrium_gir::Region::default(),
         };
         let mut vs_abi = Abi::for_function(&vs_func);
@@ -13417,6 +13661,9 @@ mod tests {
                 max_count: Some(4),
             }],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: atrium_gir::Region::default(),
         };
         let abi = Abi::for_function(&f);
@@ -13496,6 +13743,9 @@ mod tests {
                 max_count: Some(2),
             }],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: atrium_gir::Region::default(),
         };
         let mut abi = Abi::for_function(&f);
@@ -14309,6 +14559,9 @@ mod tests {
             workgroup_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: atrium_gir::Region::default(),
         };
         let mut s4 = Tier2PipelineStateBlob::default();
@@ -14716,6 +14969,9 @@ mod tests {
             workgroup_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: atrium_gir::Region::default(),
         };
         let mut vs_abi = Abi::for_function(&vs_func);
@@ -15208,6 +15464,43 @@ mod tests {
         assert_eq!(cs_abi.push_sgpr(), Some(2));
         assert_eq!(cs_abi.num_workgroups_sgpr(), Some(3));
         assert_eq!(cs_sgprs, vec![0x1000, 0x8000, 0x3f80_0000, 7, 1, 1]);
+    }
+
+    #[test]
+    fn wave35_fast_clear_compiles_with_inline_push_constants_and_zero_s_load() {
+        let (vs_func, ps_func) = build_fast_clear_gir();
+        let vs_bin = atrium_rdna4_compiler::compile_with_fp16(
+            &vs_func,
+            &atrium_rdna4_compiler::Options {
+                inline_push_constants: true,
+                ..Default::default()
+            },
+            0,
+        )
+        .expect("fast clear VS inline push compile");
+        assert_eq!(vs_bin.abi.inline_push_dwords, 5);
+        assert_eq!(vs_bin.abi.attr_ring_sgprs(), 0);
+        assert_eq!(vs_bin.abi.user_sgprs(), 7);
+        let vs_dis = atrium_rdna4_compiler::listing(&vs_bin.code);
+        assert!(!vs_dis.contains("S_LOAD"), "expected zero SMEM S_LOAD in VS:\n{vs_dis}");
+
+        for fp16_mask in [0u8, 1u8] {
+            let ps_bin = atrium_rdna4_compiler::compile_with_fp16(
+                &ps_func,
+                &atrium_rdna4_compiler::Options {
+                    ps_wave64: true,
+                    inline_push_constants: true,
+                    ..Default::default()
+                },
+                fp16_mask,
+            )
+            .expect("fast clear PS inline push compile");
+            assert_eq!(ps_bin.abi.inline_push_dwords, 4);
+            assert!(ps_bin.wave64_safe);
+            assert_eq!(ps_bin.abi.user_sgprs(), 4);
+            let ps_dis = atrium_rdna4_compiler::listing(&ps_bin.code);
+            assert!(!ps_dis.contains("S_LOAD"), "expected zero SMEM S_LOAD in PS:\n{ps_dis}");
+        }
     }
 
     #[test]
@@ -15749,6 +16042,9 @@ mod tests {
                 },
             ],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: atrium_gir::Region::default(),
         };
         let abi = Abi::for_function(&f);
@@ -15799,6 +16095,75 @@ mod tests {
         assert_eq!(&slabs[1][32..64], &[0u8; 32]);
         assert_eq!(&slabs[2][0..16], &bytemuck_like_u32_to_bytes(&samp_desc));
         assert_eq!(&slabs[2][16..32], &[0u8; 16]);
+
+        // Acceleration structure array: slot 0 live (31 -> 0x4000_1200), slot 1 empty/destroyed (0).
+        use aqueduct_gpu::DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+        use super::super::direct_wave_a::AccelDescSource;
+        bound
+            .apply_array_write(
+                0,
+                3,
+                0,
+                &[
+                    DescriptorWrite {
+                        binding: 3,
+                        descriptor_type: DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+                        buffer_id: 31,
+                        image_id: 0,
+                        sampler_id: 0,
+                        offset: 0,
+                        range: 0,
+                    },
+                    DescriptorWrite {
+                        binding: 3,
+                        descriptor_type: DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+                        buffer_id: 99,
+                        image_id: 0,
+                        sampler_id: 0,
+                        offset: 0,
+                        range: 0,
+                    },
+                ],
+                |_, _| Ok((0, 0)),
+            )
+            .unwrap();
+        let mut f_as = f.clone();
+        f_as.descriptor_arrays.push(DescriptorArrayDecl {
+            set: 0,
+            binding: 3,
+            kind: DescriptorArrayKind::AccelerationStructure,
+            max_count: Some(2),
+        });
+        let abi_as = Abi::for_function(&f_as);
+        let mut slabs_as: Vec<Vec<u8>> = Vec::new();
+        pack_full_descriptor_table_with_arrays(
+            &abi_as,
+            &bound,
+            |iid| match iid {
+                11 => Ok(live_img),
+                _ => Err(format!("missing image {iid}")),
+            },
+            |sid| match sid {
+                21 => Ok(samp_desc),
+                _ => Err(format!("missing sampler {sid}")),
+            },
+            |aid| match aid {
+                31 => Ok(AccelDescSource {
+                    va: 0x4000_1200,
+                    size_bytes: 4096,
+                }),
+                _ => Err(format!("missing accel {aid}")),
+            },
+            |bytes| {
+                let va = 0x6000_0000 + (slabs_as.len() as u64) * 0x1000;
+                slabs_as.push(bytes.to_vec());
+                Ok(va)
+            },
+        )
+        .expect("AS array slab packing with destroyed slot succeeds");
+        assert_eq!(slabs_as.len(), 4);
+        assert_eq!(u64::from_le_bytes(slabs_as[3][0..8].try_into().unwrap()), 0x4000_1200);
+        assert_eq!(u64::from_le_bytes(slabs_as[3][8..16].try_into().unwrap()), 0);
 
         fn bytemuck_like_u32_to_bytes(d: &[u32; 4]) -> [u8; 16] {
             let mut out = [0u8; 16];

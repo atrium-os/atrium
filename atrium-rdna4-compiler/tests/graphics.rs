@@ -133,6 +133,9 @@ fn fragment_fp16_export_pads_narrow_f32_and_rejects_int() {
             push_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: vec![],
         };
         let half = f.new_value(Ty::F32);
@@ -182,6 +185,9 @@ fn fragment_fp16_export_pads_narrow_f32_and_rejects_int() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let one = fi.new_value(Ty::I32);
@@ -233,6 +239,9 @@ fn fragment_smooth_wave64_clean_prologue_epilogue() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let z = f.new_value(Ty::I32);
@@ -293,6 +302,9 @@ fn fragment_smooth_wave64_fma_mix_dpp_matches_radv_16_ops() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let z = f.new_value(Ty::I32);

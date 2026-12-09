@@ -225,6 +225,9 @@ fn rdna4_f16_subword_private_load_store_and_broadcast_compiles() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let c0 = f.new_value(g::Ty::I32);
@@ -279,6 +282,9 @@ fn rdna4_dynamic_f16_private_array_load_and_broadcast_compiles() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let c0 = f.new_value(g::Ty::I32);

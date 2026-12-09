@@ -190,6 +190,9 @@ fn rdna4_lds_zero_init_prelude_alignment_zero_trip_and_v0_preservation() {
             push_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: vec![],
         };
         let mut r = vec![];
@@ -577,6 +580,9 @@ fn rdna4_int_dot_matches_gir_interp_bit_exact() {
             push_bytes: 0,
             descriptor_arrays: vec![],
             ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
             body: vec![],
         };
         let mut r = vec![];

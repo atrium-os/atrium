@@ -10,7 +10,7 @@ struct K {
 
 impl K {
     fn new() -> Self {
-        K { f: Function { name: "t".into(), stage: Stage::Compute, inputs: vec![], outputs: vec![], local_size: [8, 1, 1], types: vec![], privates: vec![], workgroup_bytes: 0, buffers: vec![(0, 0)], push_bytes: 0, descriptor_arrays: vec![], ray_query_arrays: vec![], body: vec![] } }
+        K { f: Function { name: "t".into(), stage: Stage::Compute, inputs: vec![], outputs: vec![], local_size: [8, 1, 1], types: vec![], privates: vec![], workgroup_bytes: 0, buffers: vec![(0, 0)], push_bytes: 0, descriptor_arrays: vec![], ray_query_arrays: vec![], incoming_ray_payload: None, incoming_callable_data: None, has_explicit_rt_storage_classes: false, body: vec![] } }
     }
     fn v(&mut self, ty: Ty) -> ValueId {
         self.f.new_value(ty)
@@ -365,6 +365,9 @@ fn image_sample_and_storage_interp() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let z = f.new_value(Ty::I32);
@@ -461,6 +464,9 @@ fn ray_query_triangle_hit_and_miss_interp() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let lid = f.new_value(Ty::V(Scalar::I32, 3));
@@ -504,7 +510,7 @@ fn ray_query_triangle_hit_and_miss_interp() {
 
     f.body.push(Node::Inst(Inst {
         result: None,
-        op: Op::RayQueryInitialize { rq: 0, rq_index: None, accel: (0, 0), ray_flags: flags, cull_mask: mask, origin: orig, t_min: tmin, direction: dir, t_max: tmax },
+        op: Op::RayQueryInitialize { rq: 0, rq_index: None, accel: AccelTarget::Binding(0, 0), ray_flags: flags, cull_mask: mask, origin: orig, t_min: tmin, direction: dir, t_max: tmax },
     }));
     // Loop proceed() and confirm non-opaque candidates too:
     let proc = f.new_value(Ty::BOOL);
@@ -597,6 +603,9 @@ fn fragment_quad_derivatives_and_demote_interp() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let z = f.new_value(Ty::I32);
@@ -653,6 +662,9 @@ fn array_length_verify_and_interp() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let z = f.new_value(Ty::I32);
@@ -698,6 +710,9 @@ fn storage_image_atomic_and_cmpxchg_interp() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let lid = f.new_value(Ty::I32);
@@ -763,6 +778,9 @@ fn ray_query_array_dynamic_indexing_interp() {
         push_bytes: 0,
         descriptor_arrays: vec![],
         ray_query_arrays: vec![(0, 4)],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
         body: vec![],
     };
     let lid = f.new_value(Ty::I32);
@@ -803,7 +821,7 @@ fn ray_query_array_dynamic_indexing_interp() {
             op: Op::RayQueryInitialize {
                 rq: 0,
                 rq_index: Some(idx),
-                accel: (0, 0),
+                accel: AccelTarget::Binding(0, 0),
                 ray_flags: c0,
                 cull_mask: c255,
                 origin: orig,

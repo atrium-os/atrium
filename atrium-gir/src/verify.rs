@@ -358,12 +358,17 @@ impl<'a> V<'a> {
             }
             Op::ImageQuerySize { lod, .. } => lod.map_or(true, |l| ty(l) == Ty::I32) && matches!(res, Some(Ty::V(Scalar::I32, _)) | Some(Ty::I32)),
             Op::ImageQueryLevels { .. } => res == Some(Ty::I32),
-            Op::RayQueryInitialize { rq, rq_index, ray_flags, cull_mask, origin, t_min, direction, t_max, .. } => {
+            Op::RayQueryInitialize { rq, rq_index, accel, ray_flags, cull_mask, origin, t_min, direction, t_max } => {
                 let idx_ok = match rq_index {
                     Some(idx) => ty(*idx) == Ty::I32 && self.f.ray_query_arrays.iter().any(|(q, _)| q == rq),
                     None => true,
                 };
+                let accel_ok = match accel {
+                    AccelTarget::Binding(_, _) => true,
+                    AccelTarget::DynamicVa(va) => ty(*va) == Ty::V(Scalar::I32, 2),
+                };
                 idx_ok
+                    && accel_ok
                     && ty(*ray_flags) == Ty::I32
                     && ty(*cull_mask) == Ty::I32
                     && ty(*origin) == Ty::V(Scalar::F32, 3)
@@ -548,6 +553,11 @@ impl<'a> V<'a> {
                 self.f.buffers.contains(&(*set, *binding))
                     && *array_stride > 0
                     && res == Some(Ty::I32)
+            }
+            Op::LoadAccelStructVa { set, binding, array_index, .. } => {
+                has_desc_array(*set, *binding, DescriptorArrayKind::AccelerationStructure)
+                    && ty(*array_index) == Ty::I32
+                    && res == Some(Ty::V(Scalar::I32, 2))
             }
             Op::Export(v) => v.len() == self.f.outputs.len() && v.iter().zip(&self.f.outputs).all(|(x, o)| ty(*x) == o.ty),
             Op::Subgroup(o, v) => {
