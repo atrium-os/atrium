@@ -919,6 +919,7 @@ const MODERAMEN_UID_DEFAULT: u32 = 65059;
 const MAX_CTL_FRAME_BYTES: usize = 16 * 1024;
 const MAX_OVERRIDES_PER_LEASE: usize = 256;
 const MAX_CTL_CONNECTIONS: usize = 16;
+const MAX_CTL_LEASES: usize = 64;
 const CTL_IO_TIMEOUT: Duration = Duration::from_millis(1_000);
 
 fn ctl_sock_path() -> String {
@@ -1008,6 +1009,9 @@ impl OverrideTable {
         overrides: Vec<JailWeightOverride>,
         now: Instant,
     ) -> Result<(u64, usize), String> {
+        if lease_id == 0 {
+            return Err("lease_id must be non-zero".into());
+        }
         if overrides.len() > MAX_OVERRIDES_PER_LEASE {
             return Err(format!("too many overrides ({} > {MAX_OVERRIDES_PER_LEASE})", overrides.len()));
         }
@@ -1021,6 +1025,9 @@ impl OverrideTable {
         }
         let clamped_ms = if ttl_ms == 0 { 8_000 } else { ttl_ms.clamp(5_000, 10_000) };
         self.prune_expired(now);
+        if !self.leases.contains_key(&(conn_id, lease_id)) && self.leases.len() >= MAX_CTL_LEASES {
+            return Err(format!("too many active tier-weight leases ({MAX_CTL_LEASES})"));
+        }
         let count = overrides.len();
         self.leases.insert(
             (conn_id, lease_id),
@@ -1333,6 +1340,27 @@ where
     Ok((listener, origin))
 }
 
+struct CtlConnSlot(Arc<AtomicUsize>);
+
+impl Drop for CtlConnSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn try_acquire_ctl_slot(active: &Arc<AtomicUsize>) -> Option<CtlConnSlot> {
+    let mut cur = active.load(Ordering::Acquire);
+    loop {
+        if cur >= MAX_CTL_CONNECTIONS {
+            return None;
+        }
+        match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(CtlConnSlot(Arc::clone(active))),
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
 fn spawn_ctl_listener(sock: &Path, state: Arc<(Mutex<OverrideTable>, Condvar)>) {
     let (listener, origin) = match bind_ctl_listener_with(sock, |p| atrium_listen::listener(p)) {
         Ok(r) => r,
@@ -1347,8 +1375,9 @@ fn spawn_ctl_listener(sock: &Path, state: Arc<(Mutex<OverrideTable>, Condvar)>) 
         let next_conn = AtomicU64::new(1);
         let active_conns = Arc::new(AtomicUsize::new(0));
         for stream in listener.incoming().flatten() {
-            if active_conns.load(Ordering::Acquire) >= MAX_CTL_CONNECTIONS {
+            let Some(slot) = try_acquire_ctl_slot(&active_conns) else {
                 let mut s = stream;
+                let _ = s.set_write_timeout(Some(Duration::from_millis(200)));
                 let _ = write_ctl_frame(
                     &mut s,
                     &CtlReply::Denied {
@@ -1356,15 +1385,15 @@ fn spawn_ctl_listener(sock: &Path, state: Arc<(Mutex<OverrideTable>, Condvar)>) 
                     },
                 );
                 continue;
-            }
+            };
             let conn_id = next_conn.fetch_add(1, Ordering::Relaxed);
             let st = Arc::clone(&state);
-            let ac = Arc::clone(&active_conns);
-            ac.fetch_add(1, Ordering::Release);
-            std::thread::spawn(move || {
+            if let Err(e) = std::thread::Builder::new().spawn(move || {
+                let _guard = slot;
                 handle_ctl_client(stream, conn_id, st, is_authorized_peer_uid);
-                ac.fetch_sub(1, Ordering::Release);
-            });
+            }) {
+                eprintln!("memfed: spawn ctl client thread failed: {e}");
+            }
         }
     });
 }
@@ -1551,5 +1580,69 @@ mod ctl_tests {
             vec![DEFAULT_CTL_SOCK.to_string()],
             "51-atrium-memfed.toml [[sockets]] must match memfed DEFAULT_CTL_SOCK"
         );
+    }
+
+    #[test]
+    fn set_lease_rejects_zero_lease_id_and_caps_at_max_ctl_leases() {
+        let mut tbl = OverrideTable::default();
+        let now = Instant::now();
+
+        let err_zero = tbl
+            .set_lease(1, 0, 8_000, vec![], now)
+            .expect_err("lease_id 0 must be rejected");
+        assert!(err_zero.contains("lease_id must be non-zero"), "{err_zero}");
+        assert!(tbl.leases.is_empty());
+
+        for id in 1..=(MAX_CTL_LEASES as u64) {
+            tbl.set_lease(1, id, 8_000, vec![], now)
+                .unwrap_or_else(|e| panic!("lease {id} should succeed: {e}"));
+        }
+        assert_eq!(tbl.leases.len(), MAX_CTL_LEASES);
+
+        // Refreshing an existing lease at capacity succeeds cleanly.
+        tbl.set_lease(1, 1, 8_000, vec![], now)
+            .expect("refreshing existing lease at cap should succeed");
+
+        // Inserting a new lease at capacity fails closed.
+        let err_cap = tbl
+            .set_lease(1, (MAX_CTL_LEASES as u64) + 1, 8_000, vec![], now)
+            .expect_err("exceeding MAX_CTL_LEASES must fail");
+        assert!(
+            err_cap.contains("too many active tier-weight leases"),
+            "{err_cap}"
+        );
+
+        // Once previous leases expire, pruning frees capacity for a new lease.
+        tbl.set_lease(
+            1,
+            (MAX_CTL_LEASES as u64) + 1,
+            8_000,
+            vec![],
+            now + Duration::from_secs(11),
+        )
+        .expect("expired leases must be pruned before cap check");
+        assert_eq!(tbl.leases.len(), 1);
+    }
+
+    #[test]
+    fn ctl_connection_slot_caps_at_max_and_releases_on_drop() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let mut held = Vec::with_capacity(MAX_CTL_CONNECTIONS);
+        for _ in 0..MAX_CTL_CONNECTIONS {
+            held.push(try_acquire_ctl_slot(&active).expect("slot within cap"));
+        }
+        assert_eq!(active.load(Ordering::Acquire), MAX_CTL_CONNECTIONS);
+        assert!(try_acquire_ctl_slot(&active).is_none());
+        assert_eq!(active.load(Ordering::Acquire), MAX_CTL_CONNECTIONS);
+
+        held.pop();
+        assert_eq!(active.load(Ordering::Acquire), MAX_CTL_CONNECTIONS - 1);
+        let replacement = try_acquire_ctl_slot(&active).expect("slot freed on drop");
+        assert_eq!(active.load(Ordering::Acquire), MAX_CTL_CONNECTIONS);
+        assert!(try_acquire_ctl_slot(&active).is_none());
+
+        drop(replacement);
+        drop(held);
+        assert_eq!(active.load(Ordering::Acquire), 0);
     }
 }

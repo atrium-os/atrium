@@ -101,6 +101,9 @@ pub const MAX_TTL_MS: u64 = 10_000;
 pub const MAX_LEASES: usize = 64;
 /// Maximum concurrent Game Mode control socket connections.
 pub const MAX_CONNECTIONS: usize = 16;
+/// Maximum UIDs permitted in `u1_uids` or `worker_uids` per GPU priority lease
+/// (aligned with `moderamen::proto::MAX_COMPANIONS_PER_LEASE` / `MAX_WORKERS_PER_LEASE`).
+pub const MAX_UIDS_PER_TIER: usize = 64;
 
 /// Sliding window for slot/frame cadence measurement.
 pub const CADENCE_WINDOW: Duration = Duration::from_secs(1);
@@ -277,7 +280,7 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-const MAX_UID_LIST: usize = 64;
+const MAX_UID_LIST: usize = MAX_UIDS_PER_TIER;
 
 fn format_u32_array(vals: &[u32]) -> String {
     let mut s = String::from("[");
@@ -1460,6 +1463,16 @@ impl GpuPriorityState {
                 reason: "lease_id must be non-zero".into(),
             };
         }
+        if u0_uid == 0 {
+            return FrescodReply::Denied {
+                reason: "u0_uid must be non-zero".into(),
+            };
+        }
+        if u1_uids.len() > MAX_UIDS_PER_TIER || worker_uids.len() > MAX_UIDS_PER_TIER {
+            return FrescodReply::Denied {
+                reason: "too many uids in gpu priority lease".into(),
+            };
+        }
         if !self.leases.contains_key(&(conn_id, lease_id)) && self.leases.len() >= MAX_LEASES {
             return FrescodReply::Denied {
                 reason: "too many gpu priority leases".into(),
@@ -1693,6 +1706,27 @@ fn activity_state() -> &'static Mutex<RenderActivityTracker> {
 static WAKE_CB: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII guard holding one slot in `ACTIVE_CONNS` (or a test counter) until the
+/// connection handler returns, fails to spawn, or unwinds.
+struct ActiveConnGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl Drop for ActiveConnGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn try_acquire_conn_slot(counter: &AtomicUsize) -> Option<ActiveConnGuard<'_>> {
+    counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            (cur < MAX_CONNECTIONS).then_some(cur + 1)
+        })
+        .ok()
+        .map(|_| ActiveConnGuard { counter })
+}
 
 fn notify_wake() {
     if let Some(cb) = WAKE_CB.get() {
@@ -2186,21 +2220,29 @@ where
                     drop(stream);
                     continue;
                 }
-                let prev = ACTIVE_CONNS.fetch_add(1, Ordering::SeqCst);
-                if prev >= MAX_CONNECTIONS {
-                    ACTIVE_CONNS.fetch_sub(1, Ordering::SeqCst);
+                let Some(conn_guard) = try_acquire_conn_slot(&ACTIVE_CONNS) else {
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                    let _ = write_frame_bytes(
+                        &mut stream,
+                        &FrescodReply::Denied {
+                            reason: "too many gamemode connections".into(),
+                        }
+                        .to_json_bytes(),
+                    );
                     drop(stream);
                     continue;
-                }
+                };
                 let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
                 let h = Arc::clone(&handler);
-                std::thread::Builder::new()
+                if let Err(err) = std::thread::Builder::new()
                     .name(format!("frescod-gm-{conn_id}"))
                     .spawn(move || {
+                        let _conn_guard = conn_guard;
                         h(stream, conn_id);
-                        ACTIVE_CONNS.fetch_sub(1, Ordering::SeqCst);
                     })
-                    .ok();
+                {
+                    eprintln!("frescod: failed to spawn gamemode client thread {conn_id}: {err}");
+                }
             }
         })?;
     Ok(())
@@ -3315,5 +3357,75 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_priority_lease_rejects_zero_u0_uid_and_oversized_uid_lists() {
+        let mock = Arc::new(Mutex::new(MockSched::default()));
+        let mut st = GpuPriorityState::new(Box::new(SharedMock(Arc::clone(&mock))));
+        let t0 = Instant::now();
+
+        assert_eq!(
+            st.set_priority_lease(1, 1, 0, vec![50002], vec![50004], 5_000, t0),
+            FrescodReply::Denied {
+                reason: "u0_uid must be non-zero".into(),
+            }
+        );
+        assert!(!mock.lock().unwrap().lease_active);
+
+        let too_many_u1: Vec<u32> = (1..=(MAX_UIDS_PER_TIER as u32 + 1)).collect();
+        assert_eq!(
+            st.set_priority_lease(1, 2, 50001, too_many_u1, vec![], 5_000, t0),
+            FrescodReply::Denied {
+                reason: "too many uids in gpu priority lease".into(),
+            }
+        );
+        assert!(!mock.lock().unwrap().lease_active);
+
+        let too_many_workers: Vec<u32> = (1..=(MAX_UIDS_PER_TIER as u32 + 1)).collect();
+        assert_eq!(
+            st.set_priority_lease(1, 3, 50001, vec![], too_many_workers, 5_000, t0),
+            FrescodReply::Denied {
+                reason: "too many uids in gpu priority lease".into(),
+            }
+        );
+        assert!(!mock.lock().unwrap().lease_active);
+
+        let exact_cap: Vec<u32> = (10_000..10_000 + MAX_UIDS_PER_TIER as u32).collect();
+        assert!(matches!(
+            st.set_priority_lease(1, 4, 50001, exact_cap.clone(), exact_cap, 5_000, t0),
+            FrescodReply::GpuPriorityOk { lease_id: 4, .. }
+        ));
+    }
+
+    #[test]
+    fn active_conn_guard_caps_at_max_connections_and_releases_on_drop() {
+        let counter = AtomicUsize::new(0);
+        let mut guards = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            guards.push(
+                try_acquire_conn_slot(&counter).expect("slot below MAX_CONNECTIONS should succeed"),
+            );
+        }
+        assert_eq!(counter.load(Ordering::Acquire), MAX_CONNECTIONS);
+        assert!(try_acquire_conn_slot(&counter).is_none());
+        assert_eq!(counter.load(Ordering::Acquire), MAX_CONNECTIONS);
+
+        // Normal drop frees one slot immediately.
+        guards.pop();
+        assert_eq!(counter.load(Ordering::Acquire), MAX_CONNECTIONS - 1);
+
+        // Unwinding drop (simulating a panicked handler thread) also frees the slot.
+        let panicking_guard = try_acquire_conn_slot(&counter).expect("freed slot reacquirable");
+        assert_eq!(counter.load(Ordering::Acquire), MAX_CONNECTIONS);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _g = panicking_guard;
+            panic!("simulated handler panic");
+        }));
+        assert!(res.is_err());
+        assert_eq!(counter.load(Ordering::Acquire), MAX_CONNECTIONS - 1);
+
+        guards.clear();
+        assert_eq!(counter.load(Ordering::Acquire), 0);
     }
 }

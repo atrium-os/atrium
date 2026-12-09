@@ -11,7 +11,8 @@
 #   - /usr/local/bin/forum-ctl (game-mode status / on / off / surfaces)
 #   - /usr/local/bin/atrium-stutter (--frame-stats ... --status-sock ... --json)
 #   - /usr/local/bin/atrium-jaild (--dry-run) + /usr/local/bin/portcullisd
-#   - /usr/local/bin/praecod + /usr/local/bin/gm-praeco-probe (Tier 1/3 + summary)
+#   - /usr/local/bin/praecod + /usr/local/bin/gm-praeco-probe (Tier 1/2/3 + summary)
+#   - /usr/local/bin/memfed (plan-only tier-weight lease governor)
 #   - real client windows (uid 50010, uid 50012) on fresco.sock (surface_id > 0)
 #
 # Verifies:
@@ -40,14 +41,21 @@
 #      critical system alert delivers immediately while Tier 3 app notification
 #      is held, then `forum-ctl game-mode off` flushes `1 notification held
 #      during Game Mode` summary (`org.atrium.praeco`).
-#  10. Live Ostiarius seat lock (`session-locked` = `"alice\n"`) immediately
+#  10. Live Curia Tier 2 breakthrough (`MODERAMEN_USER_CONFIG` with
+#      `org.atrium.calls` `chime_only = true`): delivers `Event::ChimeOnly`
+#      immediately without visual toast or double-queuing into `deferred_summary`
+#      while Tier 3 `gm-u2` (`"Background sync"`) stays deferred until release.
+#  11. Live `memfed` (`MODERAMEN_MEMFED_SOCK`): baseline `w=1` -> active Game
+#      Mode applies `u0 w=10` (512 MB floor) and `u2 w=0.25` (32 MB floor) ->
+#      release cleanly reverts both jails to `w=1`.
+#  12. Live Ostiarius seat lock (`session-locked` = `"alice\n"`) immediately
 #      revokes an active Game Mode lease and refuses `forum-ctl game-mode on`.
-#  11. `kill -9 forum-wm` mid-lease -> moderamend-wm.sock EOF revokes lease < 500 ms.
-#  12. Restarted `forum-wm` re-acquires lease, and `kill -9 atrium-moderamend`
+#  13. `kill -9 forum-wm` mid-lease -> moderamend-wm.sock EOF revokes lease < 500 ms.
+#  14. Restarted `forum-wm` re-acquires lease, and `kill -9 atrium-moderamend`
 #      proves fail-closed heartbeat revocation live (<= 4 s):
 #      `forum-ctl game-mode status` flips to inactive AND `atrium-stutter` reports
 #      reachable=false, active=false.
-#  13. Zero panics across all daemons/tools, clean PSCI SYSTEM_OFF, zero leftover disks.
+#  15. Zero panics across all daemons/tools, clean PSCI SYSTEM_OFF, zero leftover disks.
 #
 # Usage:
 #   sh scripts/game-mode-desktop-e2e-vm-check.sh [--skip-build]
@@ -82,7 +90,7 @@ EVIDENCE_DIR="${EVIDENCE_DIR:-$ROOT/scratch/game-mode-desktop-e2e-gate}"
 CLEANUP_PY="$ROOT/scripts/disposable-vm-cleanup.py"
 TARGET="aarch64-unknown-freebsd"
 
-gate_begin game-mode-desktop-e2e-vm-check 20
+gate_begin game-mode-desktop-e2e-vm-check 22
 
 FRESCOD_BIN="$ROOT/frescod/target/$TARGET/release/frescod"
 FORUM_WM_BIN="$ROOT/forum-wm/target/$TARGET/release/forum-wm"
@@ -94,6 +102,7 @@ JAILD_BIN="$ROOT/portcullis/target/$TARGET/release/atrium-jaild"
 RCTL_PROBE_BIN="$ROOT/portcullis/target/$TARGET/release/examples/gm_rctl_dn_probe"
 PORTCULLISD_BIN="$ROOT/portcullis/target/$TARGET/release/portcullisd"
 PRAECOD_BIN="$ROOT/praeco/target/$TARGET/release/praecod"
+MEMFED_BIN="$ROOT/memfed/target/$TARGET/release/memfed"
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
     (cd "$ROOT/forum-wm" && cargo build --offline --release --target "$TARGET" --bin forum-wm) \
@@ -111,6 +120,8 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
         || gate_abort "cross-build failed for portcullis ($TARGET)"
     (cd "$ROOT/praeco" && cargo build --offline --release --target "$TARGET" --bin praecod) \
         || gate_abort "cross-build failed for praecod ($TARGET)"
+    (cd "$ROOT/memfed" && cargo build --offline --release --target "$TARGET" --bin memfed) \
+        || gate_abort "cross-build failed for memfed ($TARGET)"
     (cd "$ROOT/frescod" && cargo build --offline --release --target "$TARGET" --bin frescod) \
         || gate_abort "cross-build failed for frescod ($TARGET)"
 fi
@@ -713,13 +724,13 @@ for f in \
     "$VAAHANA_BIN" "$VAAHANA_UEFI" "$BASE_RAW" "$LLVM_STRIP" "$CLEANUP_PY" \
     "$FRESCOD_BIN" "$FORUM_WM_BIN" "$FORUM_CTL_BIN" "$MODERAMEND_BIN" \
     "$STUTTER_BIN" "$BAR_PROBE_BIN" "$JAILD_BIN" "$RCTL_PROBE_BIN" "$PORTCULLISD_BIN" \
-    "$PRAECOD_BIN" "$HELPER_BIN" "$PRAECO_HELPER_BIN" \
+    "$PRAECOD_BIN" "$MEMFED_BIN" "$HELPER_BIN" "$PRAECO_HELPER_BIN" \
     "$ROOT/etc/jaild.policy.toml" \
     "$ROOT/moderamen/etc/services.d/60-atrium-moderamend.toml"
 do
     [ -e "$f" ] || gate_abort "missing required input: $f"
 done
-ok "prerequisites (vaahana arm64 HVF, base.raw, FreeBSD release bins: frescod, forum-wm, forum-ctl, moderamend, atrium-stutter, gm-bar-probe, jaild, portcullisd, praecod, probe, praeco-probe)"
+ok "prerequisites (vaahana arm64 HVF, base.raw, FreeBSD release bins: frescod, forum-wm, forum-ctl, moderamend, atrium-stutter, gm-bar-probe, jaild, portcullisd, praecod, memfed, probe, praeco-probe)"
 
 rm -rf "$EVIDENCE_DIR"
 mkdir -p "$EVIDENCE_DIR"
@@ -729,7 +740,7 @@ python3 - "$ROOT" "$VAAHANA_BIN" "$VAAHANA_UEFI" "$BASE_RAW" "$VAAHANA_LOCK" \
     "$EVIDENCE_DIR" "$LLVM_STRIP" "$RESULTS_FILE" "$CLEANUP_PY" \
     "$FRESCOD_BIN" "$FORUM_WM_BIN" "$FORUM_CTL_BIN" "$MODERAMEND_BIN" \
     "$STUTTER_BIN" "$JAILD_BIN" "$RCTL_PROBE_BIN" "$PORTCULLISD_BIN" "$PRAECOD_BIN" \
-    "$HELPER_BIN" "$PRAECO_HELPER_BIN" <<'PY'
+    "$MEMFED_BIN" "$HELPER_BIN" "$PRAECO_HELPER_BIN" <<'PY'
 import fcntl
 import os
 import re
@@ -746,8 +757,8 @@ import time
     LLVM_STRIP, RESULTS_FILE, CLEANUP_PY,
     FRESCOD_BIN, FORUM_WM_BIN, FORUM_CTL_BIN, MODERAMEND_BIN,
     STUTTER_BIN, JAILD_BIN, RCTL_PROBE_BIN, PORTCULLISD_BIN, PRAECOD_BIN,
-    HELPER_BIN, PRAECO_HELPER_BIN,
-) = sys.argv[1:21]
+    MEMFED_BIN, HELPER_BIN, PRAECO_HELPER_BIN,
+) = sys.argv[1:22]
 
 VM_DIR = os.path.dirname(BASE_RAW)
 PID = os.getpid()
@@ -768,6 +779,7 @@ STAGE_BINS = [
     ("gm-rctl-dn-probe", RCTL_PROBE_BIN),
     ("portcullisd", PORTCULLISD_BIN),
     ("praecod", PRAECOD_BIN),
+    ("memfed", MEMFED_BIN),
     ("gm-desktop-probe", HELPER_BIN),
     ("gm-praeco-probe", PRAECO_HELPER_BIN),
 ]
@@ -804,19 +816,21 @@ log_step() { printf '[desktop-e2e] %s\n' "$1"; }
 JAILD_PID=""
 PORT_PID=""
 BAR_PID=""
+MEMFED_PID=""
 
 cleanup_guest() {
-    for pf in "$LOGS/praeco-sub.pid" "$LOGS/praecod.pid" "$LOGS/win2.pid" "$LOGS/win.pid" "$LOGS/forum-wm.pid" "$LOGS/moderamend.pid" "$LOGS/frescod.pid"; do
+    for pf in "$LOGS/praeco-sub2.pid" "$LOGS/praeco-sub.pid" "$LOGS/praecod.pid" "$LOGS/win2.pid" "$LOGS/win.pid" "$LOGS/forum-wm.pid" "$LOGS/moderamend.pid" "$LOGS/frescod.pid"; do
         if [ -f "$pf" ]; then
             p="$(cat "$pf" 2>/dev/null || true)"
             [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true
         fi
     done
-    for p in "$BAR_PID" "$PORT_PID" "$JAILD_PID"; do
+    for p in "$BAR_PID" "$MEMFED_PID" "$PORT_PID" "$JAILD_PID"; do
         [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true
     done
     pkill -9 -x gm-praeco-probe 2>/dev/null || true
     pkill -9 -x gm-desktop-probe 2>/dev/null || true
+    pkill -9 -x memfed 2>/dev/null || true
     pkill -9 -x praecod 2>/dev/null || true
     pkill -9 -x forum-wm 2>/dev/null || true
     pkill -9 -x atrium-moderamend 2>/dev/null || true
@@ -830,7 +844,7 @@ cleanup_guest() {
 }
 trap cleanup_guest EXIT
 
-for b in frescod forum-wm forum-ctl atrium-moderamend atrium-stutter atrium-jaild gm-rctl-dn-probe portcullisd praecod gm-desktop-probe gm-praeco-probe; do
+for b in frescod forum-wm forum-ctl atrium-moderamend atrium-stutter atrium-jaild gm-rctl-dn-probe portcullisd praecod memfed gm-desktop-probe gm-praeco-probe; do
     install -m 0755 "$W/$b" "/usr/local/bin/$b"
 done
 install -m 0755 "$W/gm-rctl-dn-probe" /usr/local/bin/atrium-gm-sleeper
@@ -854,6 +868,8 @@ WM_SOCK="/var/run/atrium/moderamen-wm/moderamend-wm.sock"
 ST_SOCK="/var/run/atrium/moderamen-status/moderamend-status.sock"
 PORT_SOCK="/atrium/sockets/portcullis/portcullis.sock"
 PRAECO_SOCK="/var/run/atrium/praecod.sock"
+MEMFED_SOCK="/var/run/atrium/memfed-ctl.sock"
+USER_GM_CFG="$W/alice-game-mode.toml"
 JAILD_SOCK="/var/run/atrium/jaild.sock"
 JAILD_STATE="$W/jaild.state.toml"
 FRE_GM_SOCK="/var/run/atrium/fresco-gamemode/fresco-gamemode.sock"
@@ -870,11 +886,28 @@ cat > "$REG" <<'EOF'
 50001 alice org.atrium.forum-wm session
 50010 alice org.atrium.gm-u0
 50012 alice org.atrium.gm-u2
+50013 alice org.atrium.calls
 EOF
 chmod 0644 "$REG"
 printf 'alice\n' > "$SEAT"
 : > "$LOCK_FILE"
 chmod 0644 "$SEAT" "$LOCK_FILE"
+
+cat > "$USER_GM_CFG" <<'EOF'
+[game_mode]
+auto_activate = true
+background_io_shaping = true
+background_net_shaping = true
+performance_hud = false
+
+[[notifications]]
+app_id = "org.atrium.calls"
+label = "Calls"
+system_default = true
+allowed = true
+chime_only = true
+EOF
+chmod 0644 "$USER_GM_CFG"
 
 cat > /var/db/atrium/alice/game-mode.toml <<'EOF'
 [game_mode]
@@ -1034,8 +1067,9 @@ start_moderamend() {
         MODERAMEN_STATUS_SOCKET="$ST_SOCK" \
         MODERAMEN_APP_REGISTRY="$REG" \
         MODERAMEN_SEAT="$SEAT" \
+        MODERAMEN_USER_CONFIG="$USER_GM_CFG" \
         MODERAMEN_PORTCULLIS_SOCK="$PORT_SOCK" \
-        MODERAMEN_MEMFED_SOCK="$W/missing-memfed.sock" \
+        MODERAMEN_MEMFED_SOCK="$MEMFED_SOCK" \
         MODERAMEN_PRAECO_SOCK="$PRAECO_SOCK" \
         MODERAMEN_CHORAGUS_SOCK="$W/missing-choragus.sock" \
         MODERAMEN_FRESCOD_SOCK="$FRE_GM_SOCK" \
@@ -1143,6 +1177,14 @@ daemon -f -p "$LOGS/praecod.pid" -o "$LOGS/praecod.log" env \
     /usr/local/bin/praecod </dev/null
 wait_sock "$PRAECO_SOCK"
 chmod 0666 "$PRAECO_SOCK" 2>/dev/null || true
+
+rm -f "$MEMFED_SOCK"
+ATRIUM_MODERAMEN_UID=65059 /usr/local/bin/memfed \
+    --interval 1 --budget 2048 --ctl-sock "$MEMFED_SOCK" \
+    app-org-atrium-gm-u0:1:64 app-org-atrium-gm-u2:1:64 >"$LOGS/memfed.log" 2>&1 </dev/null &
+MEMFED_PID=$!
+wait_sock "$MEMFED_SOCK"
+chmod 0666 "$MEMFED_SOCK" 2>/dev/null || true
 
 start_moderamend "$LOGS/moderamend-1.log" || true
 MOD_PID1="${MOD_PID:-}"
@@ -1834,6 +1876,183 @@ else
     fail_step live_praecod_tier1_tier3_deferral_and_summary "ready=$PSUB_READY on=$PR_ON_OK t3_rc=$POST_T3_RC t1_rc=$POST_T1_RC t1_ok=$T1_IMMED_OK t3_held=$T3_HELD_OK summary=$SUMMARY_OK events='$(tr '\n' ';' < "$LOGS/praeco-events.log" 2>/dev/null)'"
 fi
 
+# Step 5k: Live Curia Tier 2 chime_only breakthrough (org.atrium.calls) without double-queuing
+log_step "testing live Curia Tier 2 chime_only breakthrough vs Tier 3 deferral"
+wait_single_surface_focus || true
+rm -f "$LOGS/praeco-sub2.pid" "$LOGS/praeco-sub2.ready" "$LOGS/praeco-tier2-events.log"
+daemon -f -p "$LOGS/praeco-sub2.pid" -o "$LOGS/praeco-sub2.log" \
+    /usr/local/bin/gm-praeco-probe --subscribe "$PRAECO_SOCK" 50001 "$LOGS/praeco-sub2.ready" "$LOGS/praeco-tier2-events.log" </dev/null
+
+PSUB2_READY=0
+i=0
+while [ $i -lt 80 ]; do
+    if [ -f "$LOGS/praeco-sub2.ready" ]; then
+        PSUB2_READY=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+PSUB2_PID="$(cat "$LOGS/praeco-sub2.pid" 2>/dev/null || true)"
+
+FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode on >"$LOGS/ctl-tier2-on.log" 2>&1 || true
+T2_GM_ON=0
+i=0
+while [ $i -lt 40 ]; do
+    C_T2="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+    /usr/local/bin/atrium-stutter --status-sock "$ST_SOCK" --json >"$LOGS/stutter-tier2-on.log" 2>&1 || true
+    if printf '%s' "$C_T2" | grep -q '^game-mode active (manual) ' \
+       && grep -q '"reachable":true' "$LOGS/stutter-tier2-on.log" \
+       && grep -q '"active":true' "$LOGS/stutter-tier2-on.log"; then
+        T2_GM_ON=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+sleep 0.2
+
+/usr/local/bin/gm-praeco-probe --post "$PRAECO_SOCK" 50013 1 "Incoming call" "Alice calling" >"$LOGS/post-t2-call.log" 2>&1
+POST_T2_RC=$?
+/usr/local/bin/gm-praeco-probe --post "$PRAECO_SOCK" 50012 1 "Background sync" "done" >"$LOGS/post-t3-bg.log" 2>&1
+POST_T3_BG_RC=$?
+
+T2_CHIME_OK=0
+i=0
+while [ $i -lt 30 ]; do
+    if grep -Fq 'CHIME app=org.atrium.calls urgency=1 title=Incoming call' "$LOGS/praeco-tier2-events.log" 2>/dev/null; then
+        T2_CHIME_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+sleep 0.5
+T2_NO_TOAST=0
+if ! grep -Fq 'POSTED app=org.atrium.calls' "$LOGS/praeco-tier2-events.log" 2>/dev/null; then
+    T2_NO_TOAST=1
+fi
+T3_BG_HELD=0
+if ! grep -Fq 'Background sync' "$LOGS/praeco-tier2-events.log" 2>/dev/null; then
+    T3_BG_HELD=1
+fi
+
+FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode off >"$LOGS/ctl-tier2-off.log" 2>&1 || true
+T2_SUMMARY_OK=0
+i=0
+while [ $i -lt 40 ]; do
+    if grep -Eq '^POSTED app=org\.atrium\.praeco urgency=[0-9]+ title=1 notification held during Game Mode body=org\.atrium\.gm-u2: Background sync$' "$LOGS/praeco-tier2-events.log" 2>/dev/null; then
+        T2_SUMMARY_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+T2_NOT_IN_SUMMARY=0
+if ! grep -F 'held during Game Mode' "$LOGS/praeco-tier2-events.log" 2>/dev/null | grep -Fq 'Incoming call'; then
+    T2_NOT_IN_SUMMARY=1
+fi
+
+if [ -n "$PSUB2_PID" ]; then
+    kill -TERM "$PSUB2_PID" 2>/dev/null || true
+    i=0
+    while [ $i -lt 40 ] && kill -0 "$PSUB2_PID" 2>/dev/null; do
+        sleep 0.05
+        i=$((i + 1))
+    done
+fi
+wait_single_surface_focus || true
+
+if [ "$PSUB2_READY" -eq 1 ] && [ "$T2_GM_ON" -eq 1 ] && [ "$POST_T2_RC" -eq 0 ] && [ "$POST_T3_BG_RC" -eq 0 ] \
+   && [ "$T2_CHIME_OK" -eq 1 ] && [ "$T2_NO_TOAST" -eq 1 ] && [ "$T3_BG_HELD" -eq 1 ] \
+   && [ "$T2_SUMMARY_OK" -eq 1 ] && [ "$T2_NOT_IN_SUMMARY" -eq 1 ]; then
+    ok_step live_curia_tier2_chime_only_breakthrough "Tier 2 org.atrium.calls emitted CHIME without visual toast or summary double-queue while Tier 3 gm-u2 flushed cleanly"
+else
+    fail_step live_curia_tier2_chime_only_breakthrough "ready=$PSUB2_READY on=$T2_GM_ON t2_rc=$POST_T2_RC bg_rc=$POST_T3_BG_RC chime=$T2_CHIME_OK no_toast=$T2_NO_TOAST bg_held=$T3_BG_HELD summary=$T2_SUMMARY_OK no_dbl=$T2_NOT_IN_SUMMARY events='$(tr '\n' ';' < "$LOGS/praeco-tier2-events.log" 2>/dev/null)'"
+fi
+
+# Step 5l: Live memfed tier-weight lease apply (u0 w=10, u2 w=0.25) and revert (w=1)
+log_step "testing live memfed tier-weight lease apply and revert"
+wait_single_surface_focus || true
+MEM_ALIVE=0
+if [ -n "$MEMFED_PID" ] && kill -0 "$MEMFED_PID" 2>/dev/null \
+   && grep -Fq 'listening for tier-weight leases on' "$LOGS/memfed.log" 2>/dev/null \
+   && grep -Fq 'app-org-atrium-gm-u0 w=1 ' "$LOGS/memfed.log" 2>/dev/null \
+   && grep -Fq 'app-org-atrium-gm-u2 w=1 ' "$LOGS/memfed.log" 2>/dev/null; then
+    MEM_ALIVE=1
+fi
+
+MEM_BASE1="$(wc -l < "$LOGS/memfed.log" | tr -d ' ')"
+FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode on >"$LOGS/ctl-memfed-on.log" 2>&1 || true
+MEM_CTL_ON=0
+i=0
+while [ $i -lt 40 ]; do
+    C_MF="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+    if printf '%s' "$C_MF" | grep -q '^game-mode active (manual) '; then
+        MEM_CTL_ON=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+MEM_APPLY_OK=0
+U0_LINE=""
+U2_LINE=""
+i=0
+while [ $i -lt 40 ]; do
+    NEW_ON="$(sed -n "$((MEM_BASE1 + 1)),\$p" "$LOGS/memfed.log" 2>/dev/null || true)"
+    U0_LINE="$(printf '%s\n' "$NEW_ON" | grep -E 'jail app-org-atrium-gm-u0 w=10 ' | tail -n 1 || true)"
+    U2_LINE="$(printf '%s\n' "$NEW_ON" | grep -E 'jail app-org-atrium-gm-u2 w=0\.25 ' | tail -n 1 || true)"
+    if [ -n "$U0_LINE" ] && [ -n "$U2_LINE" ]; then
+        MEM_APPLY_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+MEM_BASE2="$(wc -l < "$LOGS/memfed.log" | tr -d ' ')"
+FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode off >"$LOGS/ctl-memfed-off.log" 2>&1 || true
+MEM_CTL_OFF=0
+i=0
+while [ $i -lt 40 ]; do
+    C_MF_OFF="$(FORUM_CTL_SOCKET="$CTL_SOCK" /usr/local/bin/forum-ctl game-mode status 2>&1 || true)"
+    if [ "$C_MF_OFF" = "game-mode inactive" ]; then
+        MEM_CTL_OFF=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+MEM_REVERT_OK=0
+i=0
+while [ $i -lt 40 ]; do
+    NEW_OFF="$(sed -n "$((MEM_BASE2 + 1)),\$p" "$LOGS/memfed.log" 2>/dev/null || true)"
+    if printf '%s\n' "$NEW_OFF" | grep -Fq 'app-org-atrium-gm-u0 w=1 ' \
+       && printf '%s\n' "$NEW_OFF" | grep -Fq 'app-org-atrium-gm-u2 w=1 '; then
+        MEM_REVERT_OK=1
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+
+MEM_NO_SKIP=0
+if ! grep -Eq 'memfed .* skipped|memfed .* error|memfed .* failed' "$LOGS/moderamend-1.log" 2>/dev/null; then
+    MEM_NO_SKIP=1
+fi
+wait_single_surface_focus || true
+
+if [ "$MEM_ALIVE" -eq 1 ] && [ "$MEM_CTL_ON" -eq 1 ] && [ "$MEM_APPLY_OK" -eq 1 ] \
+   && [ "$MEM_CTL_OFF" -eq 1 ] && [ "$MEM_REVERT_OK" -eq 1 ] && [ "$MEM_NO_SKIP" -eq 1 ]; then
+    ok_step live_memfed_tier_weights_apply_and_revert "memfed applied ($U0_LINE | $U2_LINE) and reverted both to w=1 cleanly"
+else
+    fail_step live_memfed_tier_weights_apply_and_revert "alive=$MEM_ALIVE on=$MEM_CTL_ON apply=$MEM_APPLY_OK('$U0_LINE'|'$U2_LINE') off=$MEM_CTL_OFF rev=$MEM_REVERT_OK no_skip=$MEM_NO_SKIP tail='$(tail -n 10 "$LOGS/memfed.log" 2>/dev/null | tr '\n' ';')'"
+fi
+
 # Step 5j: Live Ostiarius seat lock revokes active lease and refuses subsequent acquire
 log_step "testing live seat lock (session-locked=alice) fail-closed revocation and acquire refusal"
 wait_single_surface_focus || true
@@ -1988,7 +2207,7 @@ fi
 
 # Step 9: Zero daemon panics across all 5 daemons/tools + helper logs
 if ! grep -qi 'panic' "$LOGS"/*.log 2>/dev/null; then
-    ok_step zero_daemon_panics "zero panics across frescod, forum-wm, forum-ctl, atrium-moderamend, atrium-stutter, jaild, portcullisd, praecod, and probe logs"
+    ok_step zero_daemon_panics "zero panics across frescod, forum-wm, forum-ctl, atrium-moderamend, atrium-stutter, jaild, portcullisd, praecod, memfed, and probe logs"
 else
     fail_step zero_daemon_panics "panic detected in guest logs"
 fi
@@ -1996,10 +2215,10 @@ fi
 # Step 10: Clean guest teardown
 cleanup_guest
 trap - EXIT
-LEFT_PROCS="$(pgrep -x 'frescod|forum-wm|atrium-moderamend|portcullisd|atrium-jaild|praecod|gm-desktop-probe|gm-praeco-probe' 2>/dev/null || true)"
+LEFT_PROCS="$(pgrep -x 'frescod|forum-wm|atrium-moderamend|portcullisd|atrium-jaild|praecod|memfed|gm-desktop-probe|gm-praeco-probe' 2>/dev/null || true)"
 LEFT_JAILS="$(jls name 2>/dev/null | grep -E '^(app-org-atrium-gm-u0|app-org-atrium-gm-u2|app-org-atrium-forum-wm)$' || true)"
 if [ -z "$LEFT_PROCS" ] && [ -z "$LEFT_JAILS" ]; then
-    ok_step guest_teardown_clean "frescod, forum-wm, moderamend, portcullisd, jaild, praecod, client probes, and test jails torn down cleanly"
+    ok_step guest_teardown_clean "frescod, forum-wm, moderamend, portcullisd, jaild, praecod, memfed, client probes, and test jails torn down cleanly"
 else
     fail_step guest_teardown_clean "leftover procs=[$LEFT_PROCS] jails=[$LEFT_JAILS]"
 fi
@@ -2109,7 +2328,7 @@ try:
         st = send_cmd(proc, reader, "tar xf /dev/vtbd1 -C /opt/gm-desktop; echo stage_rc=$?", "STG", 120)
         if "stage_rc=0" not in st:
             raise RuntimeError(f"stage extract failed: {st}")
-        send_cmd(proc, reader, "timeout 270 sh /opt/gm-desktop/run-desktop-e2e.sh; echo GATE_RC=$?", "GATE", 300)
+        send_cmd(proc, reader, "timeout 300 sh /opt/gm-desktop/run-desktop-e2e.sh; echo GATE_RC=$?", "GATE", 330)
         send_cmd(proc, reader, "tar -cf /dev/vtbd2 -C /opt/gm-desktop logs results.tsv; echo ev_rc=$?", "EV", 60)
 
         proc.stdin.write(b"shutdown -p now\r")
