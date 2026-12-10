@@ -627,7 +627,7 @@ fn eligible_inline_push_dwords(f: &Function, base_abi: &Abi) -> u8 {
     if !matches!(f.stage, Stage::Vertex | Stage::Fragment | Stage::Compute)
         || !base_abi.push
         || f.push_bytes == 0
-        || f.push_bytes > 32
+        || f.push_bytes > 64
         || (f.push_bytes % 4) != 0
     {
         return 0;

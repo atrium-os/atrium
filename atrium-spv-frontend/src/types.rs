@@ -158,6 +158,8 @@ impl TypeContext {
                     Type::U16 => VecElement::U16,
                     Type::I32 => VecElement::I32,
                     Type::U32 => VecElement::U32,
+                    Type::I64 => VecElement::I64,
+                    Type::U64 => VecElement::U64,
                     // Arc 46: bvec<N> aliased to uvec<N>.
                     // Bools are i32-backed (0 or 1) per
                     // constraint B4, so the bit-level layout

@@ -692,27 +692,21 @@ fn translate_inst(
                     .ok_or_else(|| FrontendError::Unsupported(format!(
                         "struct Store into untracked pointer id {ptr_id}"
                     )))?;
-                let member_offs = compute_struct_member_layouts(pointee_id, types, constants, iface)?;
-                if member_offs.len() != fields.len() {
-                    return Err(FrontendError::Malformed(format!(
-                        "struct Store field count mismatch ({} vs {})",
-                        fields.len(),
-                        member_offs.len(),
-                    )));
-                }
                 if let Some(buf) = idx_state.indexed_buf_ptrs.get(&ptr_id).cloned() {
-                    let field_target = PointerTarget::Indexed(&buf);
-                    for (field_val, (_, member_off, mat_stride, row_major)) in fields.into_iter().zip(member_offs) {
-                        emit_layout_store(
-                            &field_target,
-                            member_off,
-                            field_val,
-                            (mat_stride, row_major),
-                            insts,
-                            next_value_id,
-                            source_spirv_offset,
-                        )?;
-                    }
+                    let target = PointerTarget::Indexed(&buf);
+                    store_composite_ssa_fields(
+                        pointee_id,
+                        0,
+                        &fields,
+                        &target,
+                        types,
+                        constants,
+                        iface,
+                        struct_ssa,
+                        insts,
+                        next_value_id,
+                        source_spirv_offset,
+                    )?;
                     return Ok(());
                 }
                 let ptr_value = match resolve_variable(
@@ -730,18 +724,20 @@ fn translate_inst(
                         "struct Store target is not a pointer: {other:?}"
                     ))),
                 };
-                for (field_val, (_, member_off, mat_stride, row_major)) in fields.into_iter().zip(member_offs) {
-                    let field_target = PointerTarget::Direct(&ptr_value, ptr_sc);
-                    emit_layout_store(
-                        &field_target,
-                        member_off,
-                        field_val,
-                        (mat_stride, row_major),
-                        insts,
-                        next_value_id,
-                        source_spirv_offset,
-                    )?;
-                }
+                let target = PointerTarget::Direct(&ptr_value, ptr_sc);
+                store_composite_ssa_fields(
+                    pointee_id,
+                    0,
+                    &fields,
+                    &target,
+                    types,
+                    constants,
+                    iface,
+                    struct_ssa,
+                    insts,
+                    next_value_id,
+                    source_spirv_offset,
+                )?;
                 return Ok(());
             }
             let mat_layout = ptr_matrix_layout.get(&ptr_id).copied().unwrap_or((None, false));
@@ -1279,6 +1275,8 @@ fn translate_inst(
                             VecElement::U16 => Ok(IntKind::U16),
                             VecElement::I32 => Ok(IntKind::I32),
                             VecElement::U32 => Ok(IntKind::U32),
+                            VecElement::I64 => Ok(IntKind::I64),
+                            VecElement::U64 => Ok(IntKind::U64),
                             other => Err(FrontendError::Unsupported(format!(
                                 "[SU]Convert vector element {other:?}",
                             ))),
@@ -2593,7 +2591,7 @@ fn translate_inst(
             Ok(())
         }
 
-        // OpCompositeConstruct: build a vector (or struct SSA tuple)
+        // OpCompositeConstruct: build a vector (or struct/array SSA tuple)
         // from N element Values.
         SpvOp::CompositeConstruct => {
             let result_id = spv_inst.result_id.ok_or_else(||
@@ -2602,9 +2600,9 @@ fn translate_inst(
             let result_type_id = spv_inst.result_type.ok_or_else(||
                 FrontendError::Malformed(
                     "CompositeConstruct without result type".to_string()))?;
-            let is_struct = types
+            let is_composite = types
                 .get_raw(result_type_id)
-                .is_ok_and(|raw| raw.class.opcode == SpvOp::TypeStruct);
+                .is_ok_and(|raw| matches!(raw.class.opcode, SpvOp::TypeStruct | SpvOp::TypeArray));
             let mut elements = Vec::with_capacity(spv_inst.operands.len());
             for op in &spv_inst.operands {
                 let elem_id = match op {
@@ -2613,13 +2611,17 @@ fn translate_inst(
                         "CompositeConstruct expected IdRef, got {other:?}",
                     ))),
                 };
+                if is_composite && struct_ssa.contains_key(&elem_id) {
+                    elements.push(Value { id: ValueId(elem_id), ty: Type::Void });
+                    continue;
+                }
                 let v = resolve_value(
                     elem_id, types, constants, id_map, next_value_id, insts,
                     source_spirv_offset,
                 )?;
                 elements.push(v);
             }
-            if is_struct {
+            if is_composite {
                 struct_ssa.insert(result_id, elements);
                 return Ok(());
             }
@@ -3081,13 +3083,7 @@ fn translate_inst(
                     FrontendError::Unsupported(format!(
                         "AccessChain non-constant index id {idx_id}",
                     )))?;
-                let idx_val: u32 = match &idx_const.kind {
-                    ConstantKind::Scalar(Op::ConstInt { value, .. }) =>
-                        *value as u32,
-                    other => return Err(FrontendError::Unsupported(format!(
-                        "AccessChain index must be a scalar int constant, got {other:?}",
-                    ))),
-                };
+                let idx_val: u32 = constant_access_chain_index_u32(idx_const, types)?;
 
                 // Step through the pointee.  Three cases:
                 //   - Struct: descend via the recorded
@@ -3479,13 +3475,13 @@ fn translate_inst(
                     | rspirv::spirv::MemoryAccess::VOLATILE,
             );
 
-            // Whole-struct Load: scalarize into SSA member values stored in `struct_ssa`.
+            // Whole-struct / whole-array Load: scalarize into SSA member values stored in `struct_ssa`.
             let result_ty = match types.get(result_type_id) {
                 Ok(ty) => ty.clone(),
                 Err(orig_err) => {
                     if types
                         .get_raw(result_type_id)
-                        .is_ok_and(|raw| raw.class.opcode == SpvOp::TypeStruct)
+                        .is_ok_and(|raw| matches!(raw.class.opcode, SpvOp::TypeStruct | SpvOp::TypeArray))
                     {
                         if iface.builtin_vars.contains_key(&ptr_id) {
                             return Err(FrontendError::Unsupported(
@@ -8210,6 +8206,8 @@ fn scalar_elem_type(e: atrium_spv_ir::VecElement) -> Type {
         atrium_spv_ir::VecElement::U16 => Type::U16,
         atrium_spv_ir::VecElement::I32 => Type::I32,
         atrium_spv_ir::VecElement::U32 => Type::U32,
+        atrium_spv_ir::VecElement::I64 => Type::I64,
+        atrium_spv_ir::VecElement::U64 => Type::U64,
     }
 }
 
@@ -9799,14 +9797,7 @@ fn walk_access_chain_steps(
             }
         };
         if let Some(idx_const) = constants.get(idx_id) {
-            let idx_val: u32 = match &idx_const.kind {
-                ConstantKind::Scalar(Op::ConstInt { value, .. }) => *value as u32,
-                other => {
-                    return Err(FrontendError::Unsupported(format!(
-                        "AccessChain index must be a scalar int constant, got {other:?}",
-                    )))
-                }
-            };
+            let idx_val: u32 = constant_access_chain_index_u32(idx_const, types)?;
             if let Some(layout) = iface.struct_layouts.get(&current_pointee_id) {
                 let member = layout.get(idx_val as usize).ok_or_else(|| {
                     FrontendError::Malformed(format!(
@@ -10555,12 +10546,100 @@ fn emit_layout_store(
     emit_offset_store(target, extra_off, value, insts, next_value_id, source_spirv_offset)
 }
 
+fn constant_access_chain_index_u32(
+    idx_const: &crate::constants::StoredConstant,
+    types: &TypeContext,
+) -> Result<u32, FrontendError> {
+    match &idx_const.kind {
+        ConstantKind::Scalar(Op::ConstInt { value, .. }) => Ok(*value as u32),
+        ConstantKind::Null => {
+            let ty = types.get(idx_const.type_id)?;
+            if matches!(
+                ty,
+                Type::I8
+                    | Type::U8
+                    | Type::I16
+                    | Type::U16
+                    | Type::I32
+                    | Type::U32
+                    | Type::I64
+                    | Type::U64
+            ) {
+                Ok(0)
+            } else {
+                Err(FrontendError::Unsupported(format!(
+                    "AccessChain Null index must have scalar integer type, got {ty:?}"
+                )))
+            }
+        }
+        other => Err(FrontendError::Unsupported(format!(
+            "AccessChain index must be a scalar int constant, got {other:?}"
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_composite_ssa_fields(
+    agg_type_id: Word,
+    base_off: u32,
+    fields: &[Value],
+    target: &PointerTarget<'_>,
+    types: &TypeContext,
+    constants: &ConstantContext,
+    iface: &InterfaceContext,
+    struct_ssa: &HashMap<Word, Vec<Value>>,
+    insts: &mut Vec<Inst>,
+    next_value_id: &mut u32,
+    source_spirv_offset: u32,
+) -> Result<(), FrontendError> {
+    let member_offs = compute_struct_member_layouts(agg_type_id, types, constants, iface)?;
+    if member_offs.len() != fields.len() {
+        return Err(FrontendError::Malformed(format!(
+            "struct Store field count mismatch ({} vs {})",
+            fields.len(),
+            member_offs.len(),
+        )));
+    }
+    for (field_val, (member_ty_id, member_off, mat_stride, row_major)) in fields.iter().zip(member_offs) {
+        let off = base_off.checked_add(member_off).ok_or_else(|| {
+            FrontendError::Malformed("composite Store byte offset overflow".into())
+        })?;
+        if let Some(sub_fields) = struct_ssa.get(&field_val.id.0) {
+            store_composite_ssa_fields(
+                member_ty_id,
+                off,
+                sub_fields,
+                target,
+                types,
+                constants,
+                iface,
+                struct_ssa,
+                insts,
+                next_value_id,
+                source_spirv_offset,
+            )?;
+        } else {
+            emit_layout_store(
+                target,
+                off,
+                field_val.clone(),
+                (mat_stride, row_major),
+                insts,
+                next_value_id,
+                source_spirv_offset,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn compute_struct_member_layouts(
     struct_id: Word,
     types: &TypeContext,
     constants: &ConstantContext,
     iface: &InterfaceContext,
 ) -> Result<Vec<(Word, u32, Option<u32>, bool)>, FrontendError> {
+    const MAX_COMPOSITE_ARRAY_ELEMS: u32 = 1024;
     if let Some(layout) = iface.struct_layouts.get(&struct_id) {
         return Ok(layout
             .iter()
@@ -10568,6 +10647,58 @@ fn compute_struct_member_layouts(
             .collect());
     }
     let raw = types.get_raw(struct_id)?;
+    if raw.class.opcode == SpvOp::TypeArray {
+        let elem_id = match raw.operands.first() {
+            Some(Operand::IdRef(id)) => *id,
+            other => {
+                return Err(FrontendError::Malformed(format!(
+                    "array type {struct_id} missing element id: {other:?}",
+                )));
+            }
+        };
+        let len_id = match raw.operands.get(1) {
+            Some(Operand::IdRef(id)) => *id,
+            other => {
+                return Err(FrontendError::Malformed(format!(
+                    "array type {struct_id} missing length id: {other:?}",
+                )));
+            }
+        };
+        let len = constants
+            .get(len_id)
+            .and_then(|c| match &c.kind {
+                ConstantKind::Scalar(Op::ConstInt { value, .. }) => u32::try_from(*value).ok(),
+                ConstantKind::Null => Some(0),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                FrontendError::Unsupported(format!(
+                    "array type {struct_id} length id {len_id} is not a constant u32"
+                ))
+            })?;
+        if len == 0 || len > MAX_COMPOSITE_ARRAY_ELEMS {
+            return Err(FrontendError::Unsupported(format!(
+                "array type {struct_id} length {len} unsupported (expected 1..={MAX_COMPOSITE_ARRAY_ELEMS})"
+            )));
+        }
+        let stride = types.array_stride(struct_id).unwrap_or_else(|| {
+            local_type_size(types, constants, elem_id)
+                .unwrap_or_else(|| crate::interface::ir_type_size_bytes_for(&types.types, elem_id))
+        });
+        if stride == 0 {
+            return Err(FrontendError::Unsupported(format!(
+                "array member type {elem_id} has unknown size"
+            )));
+        }
+        let mut out = Vec::with_capacity(len as usize);
+        for i in 0..len {
+            let byte_off = i.checked_mul(stride).ok_or_else(|| {
+                FrontendError::Malformed("array element offset overflow".into())
+            })?;
+            out.push((elem_id, byte_off, None, false));
+        }
+        return Ok(out);
+    }
     if raw.class.opcode != SpvOp::TypeStruct {
         return Err(FrontendError::Malformed(format!(
             "expected OpTypeStruct for {struct_id}, got {:?}",
@@ -10655,7 +10786,7 @@ fn load_struct_ssa(
             fields.push(val);
         } else if types
             .get_raw(mid)
-            .is_ok_and(|raw| raw.class.opcode == SpvOp::TypeStruct)
+            .is_ok_and(|raw| matches!(raw.class.opcode, SpvOp::TypeStruct | SpvOp::TypeArray))
         {
             let sub_ptr = if member_off == 0 {
                 ptr_value.clone()
@@ -10741,7 +10872,7 @@ fn load_indexed_struct_ssa(
             fields.push(val);
         } else if types
             .get_raw(mid)
-            .is_ok_and(|raw| raw.class.opcode == SpvOp::TypeStruct)
+            .is_ok_and(|raw| matches!(raw.class.opcode, SpvOp::TypeStruct | SpvOp::TypeArray))
         {
             let sub_fields = load_indexed_struct_ssa(
                 mid,

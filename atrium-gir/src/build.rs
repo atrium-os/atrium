@@ -177,6 +177,7 @@ fn map_ty(t: &spv::Type) -> Result<Ty, BuildError> {
         E::I8 | E::U8 => Ok(Scalar::I8),
         E::I16 | E::U16 => Ok(Scalar::I16),
         E::I32 | E::U32 => Ok(Scalar::I32),
+        E::I64 | E::U64 => Ok(Scalar::I64),
         E::F64 => unsup("f64 vectors"),
     };
     Ok(match t {
@@ -790,6 +791,9 @@ impl<'a> Builder<'a> {
                     let t = rt()?;
                     if t == Ty::I64 {
                         Val::V(self.konst64(0))
+                    } else if t.scalar() == Scalar::I64 {
+                        let z = self.konst64(0);
+                        Val::V(self.emit(r, t, Op::Construct(vec![z; t.comps()])))
                     } else {
                         let z = self.konst(0, Ty::S(t.scalar()));
                         if t.comps() == 1 { Val::V(z) } else { Val::V(self.emit(r, t, Op::Construct(vec![z; t.comps()]))) }

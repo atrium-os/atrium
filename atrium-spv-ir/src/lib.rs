@@ -240,6 +240,10 @@ pub enum VecElement {
     I32,
     /// Unsigned 32-bit integer lane.
     U32,
+    /// Signed 64-bit integer lane.
+    I64,
+    /// Unsigned 64-bit integer lane.
+    U64,
 }
 
 /// Storage class for a pointer.

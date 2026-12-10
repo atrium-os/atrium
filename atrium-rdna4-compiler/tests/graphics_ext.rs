@@ -1145,3 +1145,179 @@ fn inline_push_constants_vs_uses_user_sgprs_without_smem_load() {
     assert!(!text.contains("S_LOAD"), "unexpected SMEM load:\n{text}");
     assert!(!text.contains('<'), "decode error:\n{text}");
 }
+
+#[test]
+fn inline_push_64b_ps_fits_16_user_sgprs_and_drops_with_buffer() {
+    use atrium_gir::{Output, OutputKind, Space};
+
+    let build_ps = |with_buffer: bool| {
+        let mut f = Function {
+            name: "inline_push_64b_ps".into(),
+            stage: Stage::Fragment,
+            inputs: vec![],
+            outputs: (0..4)
+                .map(|i| Output {
+                    kind: OutputKind::Location(i),
+                    ty: Ty::V(Scalar::F32, 4),
+                })
+                .collect(),
+            local_size: [1, 1, 1],
+            types: vec![],
+            privates: vec![],
+            workgroup_bytes: 0,
+            buffers: if with_buffer { vec![(0, 0)] } else { vec![] },
+            push_bytes: 64,
+            descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
+            body: vec![],
+        };
+        let mut cols = Vec::with_capacity(4);
+        for i in 0..4 {
+            let off = f.new_value(Ty::I32);
+            let col = f.new_value(Ty::V(Scalar::F32, 4));
+            f.body.push(Node::Inst(Inst {
+                result: Some(off),
+                op: Op::Const((i * 16) as u32),
+            }));
+            f.body.push(Node::Inst(Inst {
+                result: Some(col),
+                op: Op::Load(Space::Push, off),
+            }));
+            cols.push(col);
+        }
+        f.body.push(Node::Inst(Inst {
+            result: None,
+            op: Op::Export(cols),
+        }));
+        f.body.push(Node::Inst(Inst {
+            result: None,
+            op: Op::Return,
+        }));
+        f
+    };
+
+    let opts = atrium_rdna4_compiler::Options {
+        inline_push_constants: true,
+        ps_wave64: true,
+        ..Default::default()
+    };
+
+    let f_no_buf = build_ps(false);
+    let bin_inline = atrium_rdna4_compiler::compile_with(&f_no_buf, &opts).expect("64B PS compile");
+    assert_eq!(bin_inline.abi.inline_push_dwords, 16);
+    assert_eq!(bin_inline.abi.user_sgprs(), 16);
+    let dis_inline = listing(&bin_inline.code);
+    assert!(!dis_inline.contains("S_LOAD"), "unexpected SMEM load:\n{dis_inline}");
+    assert!(!dis_inline.contains('<'), "decode error:\n{dis_inline}");
+
+    let f_with_buf = build_ps(true);
+    let bin_smem = atrium_rdna4_compiler::compile_with(&f_with_buf, &opts).expect("64B+buf PS compile");
+    assert_eq!(bin_smem.abi.inline_push_dwords, 0);
+    assert!(bin_smem.abi.push);
+    let dis_smem = listing(&bin_smem.code);
+    assert!(dis_smem.contains("S_LOAD"), "expected SMEM load when user SGPRs exceed 16:\n{dis_smem}");
+    assert!(!dis_smem.contains('<'), "decode error:\n{dis_smem}");
+}
+
+#[test]
+fn i64vec4_broadcast_and_compare_compiles_with_chunked_loads() {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, ExecutionModel, FunctionControl,
+        MemoryModel, Scope, StorageClass,
+    };
+
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 5);
+    b.capability(Capability::Shader);
+    b.capability(Capability::Int64);
+    b.capability(Capability::GroupNonUniform);
+    b.capability(Capability::GroupNonUniformBallot);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let bool_t = b.type_bool();
+    let u32_t = b.type_int(32, 0);
+    let i64_t = b.type_int(64, 1);
+    let i64v4 = b.type_vector(i64_t, 4);
+    let bvec4 = b.type_vector(bool_t, 4);
+    let fn_t = b.type_function(void, []);
+
+    let ssbo_st = b.type_struct([i64v4, u32_t]);
+    b.decorate(ssbo_st, Decoration::Block, []);
+    b.member_decorate(ssbo_st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    b.member_decorate(ssbo_st, 1, Decoration::Offset, [Operand::LiteralBit32(32)]);
+    let p_ssbo = b.type_pointer(None, StorageClass::StorageBuffer, ssbo_st);
+    let p_i64v4 = b.type_pointer(None, StorageClass::StorageBuffer, i64v4);
+    let p_u32 = b.type_pointer(None, StorageClass::StorageBuffer, u32_t);
+    let ssbo = b.variable(p_ssbo, None, StorageClass::StorageBuffer, None);
+    b.decorate(ssbo, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(ssbo, Decoration::Binding, [Operand::LiteralBit32(0)]);
+
+    let p_sgid = b.type_pointer(None, StorageClass::Input, u32_t);
+    let sgid = b.variable(p_sgid, None, StorageClass::Input, None);
+    b.decorate(
+        sgid,
+        Decoration::BuiltIn,
+        [Operand::BuiltIn(BuiltIn::SubgroupLocalInvocationId)],
+    );
+
+    let c0 = b.constant_bit32(u32_t, 0);
+    let c1 = b.constant_bit32(u32_t, 1);
+    let c_sg = b.constant_bit32(u32_t, Scope::Subgroup as u32);
+    let c_mask = b.constant_bit32(u32_t, 0x1f);
+
+    let main = b
+        .begin_function(void, None, FunctionControl::NONE, fn_t)
+        .unwrap();
+    b.begin_block(None).unwrap();
+    let lane = b.load(u32_t, None, sgid, None, []).unwrap();
+    let dyn_lane = b.bitwise_and(u32_t, None, lane, c_mask).unwrap();
+    let offset = b.i_mul(u32_t, None, lane, c0).unwrap();
+    let _ = offset;
+    // Dynamic byte index via lane forces non-uniform GLOBAL_LOAD_B128 x2 instead of SMEM.
+    let p_vec = b.access_chain(p_i64v4, None, ssbo, [c0]).unwrap();
+    let v = b.load(i64v4, None, p_vec, None, []).unwrap();
+    let p_ref = b.access_chain(p_i64v4, None, ssbo, [c0]).unwrap();
+    let v_ref = b.load(i64v4, None, p_ref, None, []).unwrap();
+    let bc = b
+        .group_non_uniform_broadcast(i64v4, None, c_sg, v, dyn_lane)
+        .unwrap();
+    let cmp = b.i_not_equal(bvec4, None, bc, v_ref).unwrap();
+    let any_ne = b.any(bool_t, None, cmp).unwrap();
+    let out_u = b.select(u32_t, None, any_ne, c1, c0).unwrap();
+    let p_out = b.access_chain(p_u32, None, ssbo, [c1]).unwrap();
+    b.store(p_out, out_u, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute, main, "main", [sgid]);
+
+    let words = b.module().assemble();
+    let spv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let spv_opts = atrium_spv_frontend::Options {
+        native_subgroups: true,
+        ..Default::default()
+    };
+    let module = atrium_spv_frontend::translate_with_options(&spv, &spv_opts).expect("spv translate");
+    let gir = atrium_gir::build::build(&module, 0).expect("gir build");
+    let bin = atrium_rdna4_compiler::compile(&gir).expect("rdna4 compile");
+    let dis = listing(&bin.code);
+    assert!(
+        dis.matches("GLOBAL_LOAD_B128").count() >= 2,
+        "expected chunked GLOBAL_LOAD_B128 for 256-bit i64vec4:\n{dis}"
+    );
+    assert_eq!(
+        dis.matches("DS_BPERMUTE_B32").count(),
+        8,
+        "expected 8x DS_BPERMUTE_B32 (4 i64 lanes * 2 dwords):\n{dis}"
+    );
+    assert!(
+        dis.contains("V_CMP_NE_U64"),
+        "expected 64-bit integer compare:\n{dis}"
+    );
+    assert!(!dis.contains('<'), "decode error:\n{dis}");
+}

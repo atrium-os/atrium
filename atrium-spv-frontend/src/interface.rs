@@ -929,7 +929,7 @@ pub(crate) fn elem_byte_size(e: atrium_spv_ir::VecElement) -> u32 {
         E::I8 | E::U8 => 1,
         E::I16 | E::U16 | E::F16 => 2,
         E::F32 | E::I32 | E::U32 => 4,
-        E::F64 => 8,
+        E::F64 | E::I64 | E::U64 => 8,
     }
 }
 

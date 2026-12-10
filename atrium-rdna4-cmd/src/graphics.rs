@@ -198,7 +198,8 @@ impl Graphics {
         self.reg(GE_SE_ENHANCE, 0);
         self.reg(GE_IA_ENHANCE, 0);
         self.reg(GE_WD_ENHANCE, 0);
-        self.reg(VGT_REUSE_OFF, 0);
+        // Disable VGT vertex reuse on GFX12 NGG so indexed draws never drop vertices past per-subgroup slot 18.
+        self.reg(VGT_REUSE_OFF, 1);
         self.reg(VGT_DRAW_PAYLOAD_CNTL, 0);
         self.reg(DB_HTILE_SURFACE, 0);
         self.reg(
@@ -1610,6 +1611,8 @@ pub struct RenderPassBuilder {
     deferred_db_flush: bool,
     rast_tune: bool,
     binning_enabled: bool,
+    bin_size_extend: Option<(u8, u8)>,
+    depth_render_override: Option<u32>,
     preamble_emitted: bool,
     draw_state_dedup: bool,
     multi_draw_indirect: bool,
@@ -1650,6 +1653,8 @@ impl RenderPassBuilder {
             deferred_db_flush: false,
             rast_tune: false,
             binning_enabled: true,
+            bin_size_extend: None,
+            depth_render_override: None,
             preamble_emitted: false,
             draw_state_dedup: false,
             multi_draw_indirect: false,
@@ -1696,6 +1701,18 @@ impl RenderPassBuilder {
     /// Enable or disable primitive batch binning (`PA_SC_BINNER_CNTL_0.BINNING_MODE`).
     pub fn set_binning_enabled(&mut self, enabled: bool) -> &mut Self {
         self.binning_enabled = enabled;
+        self
+    }
+
+    /// Override `PA_SC_BINNER_CNTL_0.BIN_SIZE_X_EXTEND` / `BIN_SIZE_Y_EXTEND` (2-bit shifts above 32 px).
+    pub fn set_bin_size_extend(&mut self, x_ext: u8, y_ext: u8) -> &mut Self {
+        self.bin_size_extend = Some((x_ext & 3, y_ext & 3));
+        self
+    }
+
+    /// Override `DB_RENDER_OVERRIDE` when a depth/stencil attachment is bound.
+    pub fn set_depth_render_override(&mut self, value: u32) -> &mut Self {
+        self.depth_render_override = Some(value);
         self
     }
 
@@ -1915,10 +1932,17 @@ impl RenderPassBuilder {
         self.g.reg(PA_SC_LINE_CNTL, 0);
         self.g.reg(PA_SU_LINE_CNTL, 8);
         let binning_mode = if self.binning_enabled { 0u32 } else { 3u32 };
+        let (bx, by) = self.bin_size_extend.unwrap_or((3, 3));
         self.g.reg(
             PA_SC_BINNER_CNTL_0,
             // BINNING_MODE: 0 = BINNING_ALLOWED, 3 = DISABLE_BINNING_USE_LEGACY_SC.
-            binning_mode | (2 << 4) | (2 << 7) | (1 << 18) | (63 << 19) | (1 << 27) | (1 << 28),
+            binning_mode
+                | (u32::from(bx) << 4)
+                | (u32::from(by) << 7)
+                | (1 << 18)
+                | (63 << 19)
+                | (1 << 27)
+                | (1 << 28),
         );
         let any_active_color = desc.color_attachments.iter().any(|a| a.format != ColorFormat::Unused);
         self.g.reg(
@@ -2151,7 +2175,8 @@ impl RenderPassBuilder {
                 self.g.reg(PA_SC_HIZ_INFO, 0);
                 self.g.reg(PA_SC_HIS_INFO, 0);
                 self.g.reg(DB_RENDER_OVERRIDE2, 1 << 27);
-                self.g.reg(DB_RENDER_OVERRIDE, 1 << 12);
+                self.g
+                    .reg(DB_RENDER_OVERRIDE, self.depth_render_override.unwrap_or(1 << 12));
                 self.g.reg(DB_EQAA, db_eqaa);
                 self.g.reg(DB_COUNT_CONTROL, 0);
                 self.g.reg(DB_ALPHA_TO_MASK, 0);
@@ -5849,12 +5874,47 @@ mod tests {
             op::SET_CONTEXT_REG,
             &[
                 (PA_SC_BINNER_CNTL_0 - CTX_BASE) / 4,
-                3 | (2 << 4) | (2 << 7) | (1 << 18) | (63 << 19) | (1 << 27) | (1 << 28),
+                3 | (3 << 4) | (3 << 7) | (1 << 18) | (63 << 19) | (1 << 27) | (1 << 28),
             ][..]
         )));
         assert!(pkts.contains(&(
             op::SET_CONTEXT_REG,
             &[(DB_Z_INFO - CTX_BASE) / 4, 0][..]
+        )));
+        assert!(pkts.contains(&(
+            op::SET_CONTEXT_REG,
+            &[(DB_RENDER_OVERRIDE - CTX_BASE) / 4, 0][..]
+        )));
+    }
+
+    #[test]
+    fn bin_size_extend_and_depth_override_emit_expected_packets() {
+        let mut desc = base_render_pass(64, 64);
+        desc.depth_stencil = Some(DepthStencilAttachment {
+            z_read_va: 0x3000_0000,
+            z_write_va: 0x3000_0000,
+            stencil_read_va: None,
+            stencil_write_va: None,
+            width: 64,
+            height: 64,
+            format: DepthStencilFormat::D32Sfloat,
+            sample_count: 1,
+        });
+        let mut rp = RenderPassBuilder::new();
+        rp.set_bin_size_extend(1, 1)
+            .set_depth_render_override(0)
+            .begin_render_pass(&desc)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        assert!(pkts.contains(&(
+            op::SET_CONTEXT_REG,
+            &[
+                (PA_SC_BINNER_CNTL_0 - CTX_BASE) / 4,
+                0 | (1 << 4) | (1 << 7) | (1 << 18) | (63 << 19) | (1 << 27) | (1 << 28),
+            ][..]
         )));
         assert!(pkts.contains(&(
             op::SET_CONTEXT_REG,
@@ -6531,5 +6591,25 @@ mod tests {
         let mut rp = RenderPassBuilder::new();
         rp.begin_render_pass(desc).unwrap().end_render_pass().unwrap();
         rp.compute_to_gfx_barrier_in_pass(true, true).is_err()
+    }
+
+    #[test]
+    fn wave36_vgt_reuse_off_enabled_in_preamble() {
+        let mut rp = RenderPassBuilder::new();
+        rp.emit_preamble_and_rings(RING_ALIGN).unwrap();
+        rp.begin_render_pass(&base_render_pass(64, 64))
+            .unwrap()
+            .set_pipeline(&base_pipeline())
+            .unwrap()
+            .draw_indexed(0x4000_0000, IndexType::U32, 384, 384, 1, 0)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        assert!(
+            pkts.contains(&(0x69, &[(VGT_REUSE_OFF - CTX_BASE) / 4, 1][..])),
+            "preamble must set VGT_REUSE_OFF=1 to avoid indexed NGG vertex drop"
+        );
     }
 }

@@ -682,6 +682,10 @@ struct AtriumDevice {
     next_private_data_slot_id: std::sync::atomic::AtomicU64,
     /// Per-`(slot, object_type, object_handle)` private-data u64 storage.
     private_data: std::sync::Mutex<std::collections::HashMap<(u64, u32, u64), u64>>,
+    /// Per-`VkDeferredOperationKHR` completion results (`VK_KHR_deferred_host_operations`).
+    deferred_ops: std::sync::Mutex<std::collections::HashMap<u64, VkResult>>,
+    /// Monotonic generator for `VkDeferredOperationKHR` handles.
+    next_deferred_op_id: std::sync::atomic::AtomicU64,
 }
 
 /// ICD-side state for an unlinked or nested `VK_KHR_pipeline_library` RT pipeline.
@@ -2902,7 +2906,12 @@ pub unsafe extern "C" fn vkGetDeviceProcAddr(
         | "vkCmdBuildAccelerationStructuresKHR"
         | "vkCmdCopyAccelerationStructureKHR"
         | "vkCmdCopyAccelerationStructureToMemoryKHR"
-        | "vkCmdWriteAccelerationStructuresPropertiesKHR" => caps.accel_struct(),
+        | "vkCmdWriteAccelerationStructuresPropertiesKHR"
+        | "vkCreateDeferredOperationKHR"
+        | "vkDestroyDeferredOperationKHR"
+        | "vkGetDeferredOperationMaxConcurrencyKHR"
+        | "vkGetDeferredOperationResultKHR"
+        | "vkDeferredOperationJoinKHR" => caps.accel_struct(),
         "vkCreateRayTracingPipelinesKHR"
         | "vkGetRayTracingShaderGroupHandlesKHR"
         | "vkGetRayTracingShaderGroupStackSizeKHR"
@@ -4046,6 +4055,27 @@ pub unsafe extern "C" fn vk_icdGetInstanceProcAddr(
             Some(std::mem::transmute::<
                 unsafe extern "C" fn(VkCommandBuffer, u64), FnVoidPtr,
             >(vkCmdTraceRaysIndirect2KHR)),
+        // Deferred host operations (VK_KHR_deferred_host_operations).
+        "vkCreateDeferredOperationKHR" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkDevice, *const c_void, *mut u64) -> VkResult, FnVoidPtr,
+            >(vkCreateDeferredOperationKHR)),
+        "vkDestroyDeferredOperationKHR" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkDevice, u64, *const c_void), FnVoidPtr,
+            >(vkDestroyDeferredOperationKHR)),
+        "vkGetDeferredOperationMaxConcurrencyKHR" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkDevice, u64) -> u32, FnVoidPtr,
+            >(vkGetDeferredOperationMaxConcurrencyKHR)),
+        "vkGetDeferredOperationResultKHR" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkDevice, u64) -> VkResult, FnVoidPtr,
+            >(vkGetDeferredOperationResultKHR)),
+        "vkDeferredOperationJoinKHR" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkDevice, u64) -> VkResult, FnVoidPtr,
+            >(vkDeferredOperationJoinKHR)),
         _ => None,
     }
 }
@@ -5927,6 +5957,8 @@ pub unsafe extern "C" fn vkCreateDevice(
         private_data_slots:  std::sync::Mutex::new(std::collections::HashSet::new()),
         next_private_data_slot_id: std::sync::atomic::AtomicU64::new(1),
         private_data:        std::sync::Mutex::new(std::collections::HashMap::new()),
+        deferred_ops:        std::sync::Mutex::new(std::collections::HashMap::new()),
+        next_deferred_op_id: std::sync::atomic::AtomicU64::new(1),
         descriptor_set_layouts: std::sync::Mutex::new(std::collections::HashMap::new()),
         query_pools:         std::sync::Mutex::new(std::collections::HashMap::new()),
         next_query_pool_id:  std::sync::atomic::AtomicU64::new(1),
@@ -18290,6 +18322,128 @@ pub unsafe extern "C" fn vkCmdWriteAccelerationStructuresPropertiesKHR(
     );
 }
 
+const MAX_DEFERRED_OPERATIONS: usize = 4096;
+
+/// `vkCreateDeferredOperationKHR` — allocate a deferred-operation handle (`VK_KHR_deferred_host_operations`).
+///
+/// # Safety
+///
+/// `device` must be a live `VkDevice` and `p_deferred_operation` must point to writable `u64` storage.
+#[no_mangle]
+pub unsafe extern "C" fn vkCreateDeferredOperationKHR(
+    device:               VkDevice,
+    _p_allocator:         *const c_void,
+    p_deferred_operation: *mut u64,
+) -> VkResult {
+    if device.is_null() || p_deferred_operation.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    // SAFETY: `device` is non-null and borrows a live AtriumDevice.
+    if !unsafe { device_extended_caps(device) }.accel_struct() {
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    // SAFETY: `device` is non-null and borrows a live AtriumDevice.
+    let dev = unsafe { &*(device as *const AtriumDevice) };
+    let Ok(mut ops) = dev.deferred_ops.lock() else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    if ops.len() >= MAX_DEFERRED_OPERATIONS {
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    let mut id = dev
+        .next_deferred_op_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if id == 0 {
+        id = dev
+            .next_deferred_op_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    ops.insert(id, VK_SUCCESS);
+    // SAFETY: caller guarantees `p_deferred_operation` is non-null and writable.
+    unsafe { *p_deferred_operation = id; }
+    VK_SUCCESS
+}
+
+/// `vkDestroyDeferredOperationKHR` — destroy a deferred-operation handle.
+///
+/// # Safety
+///
+/// `device` must be null or a live `VkDevice`.
+#[no_mangle]
+pub unsafe extern "C" fn vkDestroyDeferredOperationKHR(
+    device:       VkDevice,
+    operation:    u64,
+    _p_allocator: *const c_void,
+) {
+    if device.is_null() || operation == 0 {
+        return;
+    }
+    // SAFETY: `device` is non-null and borrows a live AtriumDevice.
+    let dev = unsafe { &*(device as *const AtriumDevice) };
+    if let Ok(mut ops) = dev.deferred_ops.lock() {
+        ops.remove(&operation);
+    }
+}
+
+/// `vkGetDeferredOperationMaxConcurrencyKHR` — return 0 because deferred operations complete synchronously.
+///
+/// # Safety
+///
+/// `device` must be null or a live `VkDevice`.
+#[no_mangle]
+pub unsafe extern "C" fn vkGetDeferredOperationMaxConcurrencyKHR(
+    _device:    VkDevice,
+    _operation: u64,
+) -> u32 {
+    0
+}
+
+/// `vkGetDeferredOperationResultKHR` — query completion status for a deferred operation.
+///
+/// # Safety
+///
+/// `device` must be a live `VkDevice`.
+#[no_mangle]
+pub unsafe extern "C" fn vkGetDeferredOperationResultKHR(
+    device:    VkDevice,
+    operation: u64,
+) -> VkResult {
+    if device.is_null() || operation == 0 {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    // SAFETY: `device` is non-null and borrows a live AtriumDevice.
+    let dev = unsafe { &*(device as *const AtriumDevice) };
+    let Ok(ops) = dev.deferred_ops.lock() else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    ops.get(&operation).copied().unwrap_or(VK_ERROR_INITIALIZATION_FAILED)
+}
+
+/// `vkDeferredOperationJoinKHR` — complete/join a deferred operation synchronously.
+///
+/// # Safety
+///
+/// `device` must be a live `VkDevice`.
+#[no_mangle]
+pub unsafe extern "C" fn vkDeferredOperationJoinKHR(
+    device:    VkDevice,
+    operation: u64,
+) -> VkResult {
+    if device.is_null() || operation == 0 {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    // SAFETY: `device` is non-null and borrows a live AtriumDevice.
+    let dev = unsafe { &*(device as *const AtriumDevice) };
+    let Ok(ops) = dev.deferred_ops.lock() else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    if ops.contains_key(&operation) {
+        VK_SUCCESS
+    } else {
+        VK_ERROR_INITIALIZATION_FAILED
+    }
+}
+
 /// `vkCreateRayTracingPipelinesKHR` — compile & register ray-tracing
 /// pipelines (`OP_GPU_RT_PIPELINE_CREATE`).
 ///
@@ -18300,7 +18454,7 @@ pub unsafe extern "C" fn vkCmdWriteAccelerationStructuresPropertiesKHR(
 #[no_mangle]
 pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
     device:              VkDevice,
-    _deferred_operation: u64,
+    deferred_operation:  u64,
     pipeline_cache:      u64,
     create_info_count:   u32,
     p_create_infos:      *const c_void,
@@ -18358,6 +18512,7 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
     const VK_PIPELINE_RT_SKIP_FLAGS_MASK: u32 = 0x0000_1000 | 0x0000_2000;
     const VK_PIPELINE_RT_INHERIT_FLAGS_MASK: u32 = 0x0003_F000;
 
+    let overall_result = (|| -> VkResult {
     let mut overall_result = VK_SUCCESS;
     for i in 0..create_info_count as usize {
         let t0 = std::time::Instant::now();
@@ -18719,6 +18874,15 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
                 hit_pcache,
                 ns,
             );
+        }
+    }
+    overall_result
+    })();
+    if deferred_operation != 0 {
+        if let Ok(mut ops) = dev.deferred_ops.lock() {
+            if let Some(slot) = ops.get_mut(&deferred_operation) {
+                *slot = overall_result;
+            }
         }
     }
     overall_result
@@ -33416,6 +33580,16 @@ devices: Vec::new(),
         assert!(!unsafe { vkGetDeviceProcAddr(dev, c"vkCmdCopyAccelerationStructureToMemoryKHR".as_ptr()) }.is_none());
         assert!(!unsafe { vkGetDeviceProcAddr(dev, c"vkGetRayTracingShaderGroupStackSizeKHR".as_ptr()) }.is_none());
         assert!(!unsafe { vkGetDeviceProcAddr(dev, c"vkCmdSetRayTracingPipelineStackSizeKHR".as_ptr()) }.is_none());
+        for proc_name in [
+            c"vkCreateDeferredOperationKHR".as_ptr(),
+            c"vkDestroyDeferredOperationKHR".as_ptr(),
+            c"vkGetDeferredOperationMaxConcurrencyKHR".as_ptr(),
+            c"vkGetDeferredOperationResultKHR".as_ptr(),
+            c"vkDeferredOperationJoinKHR".as_ptr(),
+        ] {
+            assert!(!unsafe { vkGetDeviceProcAddr(dev, proc_name) }.is_none());
+            assert!(unsafe { vkGetDeviceProcAddr(std::ptr::null_mut(), proc_name) }.is_none());
+        }
 
         // AccelerationStructureSize and SerializationBottomLevelPointers query types are accepted
         // (past feature check; fails only on missing mock client),
@@ -34498,10 +34672,24 @@ devices: Vec::new(),
             .groups(&gp_rg2)
             .library_info(&nested_info)
             .max_pipeline_ray_recursion_depth(1);
+        let mut deferred_op = 0u64;
+        assert_eq!(
+            unsafe { vkCreateDeferredOperationKHR(dev, std::ptr::null(), &mut deferred_op) },
+            VK_SUCCESS
+        );
+        assert_ne!(deferred_op, 0);
         let mut pipe_nested = 0u64;
         assert_eq!(
-            unsafe { vkCreateRayTracingPipelinesKHR(dev, 0, 0, 1, (&ci_s2_l23 as *const vk::RayTracingPipelineCreateInfoKHR).cast(), std::ptr::null(), &mut pipe_nested) },
+            unsafe { vkCreateRayTracingPipelinesKHR(dev, deferred_op, 0, 1, (&ci_s2_l23 as *const vk::RayTracingPipelineCreateInfoKHR).cast(), std::ptr::null(), &mut pipe_nested) },
             VK_SUCCESS
+        );
+        assert_eq!(unsafe { vkGetDeferredOperationMaxConcurrencyKHR(dev, deferred_op) }, 0);
+        assert_eq!(unsafe { vkDeferredOperationJoinKHR(dev, deferred_op) }, VK_SUCCESS);
+        assert_eq!(unsafe { vkGetDeferredOperationResultKHR(dev, deferred_op) }, VK_SUCCESS);
+        unsafe { vkDestroyDeferredOperationKHR(dev, deferred_op, std::ptr::null()) };
+        assert_eq!(
+            unsafe { vkGetDeferredOperationResultKHR(dev, deferred_op) },
+            VK_ERROR_INITIALIZATION_FAILED
         );
 
         {

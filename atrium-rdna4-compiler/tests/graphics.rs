@@ -106,8 +106,8 @@ fn fragment_fp16_export_packs_two_vgprs() {
     assert_eq!(bin16.exports, vec![(0, 0x3)]);
     let dis16 = listing(&bin16.code);
     assert!(!dis16.contains('<'), "undecodable words:\n{dis16}");
-    let pack_count = dis16.matches("V_CVT_PK_RTZ_F16_F32").count();
-    assert!(pack_count >= 2, "expected 2 pack ops, got {pack_count}:\n{dis16}");
+    assert!(!dis16.contains("V_CVT_PK_RTZ_F16_F32"), "expected const FP16 fold:\n{dis16}");
+    assert!(dis16.contains("0x3c003c00") && dis16.contains("0x3c000000"), "{dis16}");
     assert!(dis16.contains("EXPORT"), "missing EXPORT:\n{dis16}");
 }
 
@@ -166,7 +166,9 @@ fn fragment_fp16_export_pads_narrow_f32_and_rejects_int() {
         assert_eq!(bin.exports, vec![(0, 0x3)]);
         let dis = listing(&bin.code);
         assert!(!dis.contains('<'), "undecodable words:\n{dis}");
-        assert!(dis.matches("V_CVT_PK_RTZ_F16_F32").count() >= 2, "{dis}");
+        assert!(!dis.contains("V_CVT_PK_RTZ_F16_F32"), "expected constant FP16 fold:\n{dis}");
+        assert!(dis.contains("0x00003800") || dis.contains("0x38003800"), "{dis}");
+        assert!(dis.contains("EXPORT"), "{dis}");
     }
 
     let mut fi = Function {
@@ -335,4 +337,105 @@ fn fragment_smooth_wave64_fma_mix_dpp_matches_radv_16_ops() {
     assert!(dis.contains("S_WQM_B64"), "{dis}");
     assert!(dis.contains("EXPORT"), "{dis}");
     assert!(bin.vgprs <= 12, "expected <= 12 vgprs (single Wave64 granule <= 3), got {}:\n{dis}", bin.vgprs);
+}
+
+#[test]
+fn fragment_direct_fp16_pack_folds_const_pairs_and_prepacked_i32x2_skips_cvt() {
+    use atrium_gir::{Function, Input, Inst, Interp, Node, Op, Output, OutputKind, Scalar, Space, Stage, Ty};
+
+    // 1. Straight-line PS exporting vec4(u, v, 1.0, 1.0): (1.0, 1.0) folds directly to 0x3c00_3c00.
+    let mut f = Function {
+        name: "direct_fp16_const_fold".into(),
+        stage: Stage::Fragment,
+        inputs: vec![Input {
+            location: 0,
+            ty: Ty::V(Scalar::F32, 2),
+            interp: Interp::Smooth,
+        }],
+        outputs: vec![Output {
+            kind: OutputKind::Location(0),
+            ty: Ty::V(Scalar::F32, 4),
+        }],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
+        body: vec![],
+    };
+    let z = f.new_value(Ty::I32);
+    let uv = f.new_value(Ty::V(Scalar::F32, 2));
+    let u = f.new_value(Ty::F32);
+    let v = f.new_value(Ty::F32);
+    let one = f.new_value(Ty::F32);
+    let col = f.new_value(Ty::V(Scalar::F32, 4));
+    f.body.push(Node::Inst(Inst { result: Some(z), op: Op::Const(0) }));
+    f.body.push(Node::Inst(Inst { result: Some(uv), op: Op::Load(Space::Input(0), z) }));
+    f.body.push(Node::Inst(Inst { result: Some(u), op: Op::Extract(uv, 0) }));
+    f.body.push(Node::Inst(Inst { result: Some(v), op: Op::Extract(uv, 1) }));
+    f.body.push(Node::Inst(Inst { result: Some(one), op: Op::Const(1.0f32.to_bits()) }));
+    f.body.push(Node::Inst(Inst { result: Some(col), op: Op::Construct(vec![u, v, one, one]) }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Export(vec![col]) }));
+    f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    let bin = compile_with_fp16(&f, &Options { ps_wave64: true, ..Default::default() }, 1).unwrap();
+    assert!(bin.wave64_safe);
+    assert_eq!(bin.exports, vec![(0, 0x3)]);
+    let dis = listing(&bin.code);
+    assert!(!dis.contains('<'), "undecodable words:\n{dis}");
+    assert_eq!(dis.matches("V_CVT_PK_RTZ_F16_F32").count(), 1, "expected only 1 cvt_pk:\n{dis}");
+    assert!(dis.contains("0x3c003c00"), "expected folded 1.0/1.0 f16 pair:\n{dis}");
+
+    // 2. Pre-packed V(I32, 2) FP16 export emits en=0x3 with zero V_CVT_PK_RTZ_F16_F32 instructions.
+    let mut g = Function {
+        name: "prepacked_fp16_ps".into(),
+        stage: Stage::Fragment,
+        inputs: vec![],
+        outputs: vec![Output {
+            kind: OutputKind::Location(0),
+            ty: Ty::V(Scalar::I32, 2),
+        }],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 8,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
+        body: vec![],
+    };
+    let pz = g.new_value(Ty::I32);
+    let pk = g.new_value(Ty::V(Scalar::I32, 2));
+    g.body.push(Node::Inst(Inst { result: Some(pz), op: Op::Const(0) }));
+    g.body.push(Node::Inst(Inst { result: Some(pk), op: Op::Load(Space::Push, pz) }));
+    g.body.push(Node::Inst(Inst { result: None, op: Op::Export(vec![pk]) }));
+    g.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
+
+    let bin_pk = compile_with_fp16(
+        &g,
+        &Options {
+            ps_wave64: true,
+            inline_push_constants: true,
+            ..Default::default()
+        },
+        1,
+    )
+    .unwrap();
+    assert!(bin_pk.wave64_safe);
+    assert_eq!(bin_pk.abi.inline_push_dwords, 2);
+    assert_eq!(bin_pk.exports, vec![(0, 0x3)]);
+    let dis_pk = listing(&bin_pk.code);
+    assert!(!dis_pk.contains('<'), "undecodable words:\n{dis_pk}");
+    assert!(!dis_pk.contains("V_CVT_PK_RTZ_F16_F32"), "unexpected cvt_pk:\n{dis_pk}");
+    assert!(!dis_pk.contains("S_LOAD"), "unexpected S_LOAD:\n{dis_pk}");
 }

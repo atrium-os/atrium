@@ -2003,7 +2003,7 @@ pub(crate) fn attr_ring_descriptor(rings_va: u64, vs_params: u8) -> [u32; 4] {
     ]
 }
 
-/// Pack up to `dwords` (`1..=8`) little-endian `u32` words from raw push bytes (zero-padded).
+/// Pack up to `dwords` (`1..=16`) little-endian `u32` words from raw push bytes (zero-padded).
 pub(crate) fn pack_inline_push_words(push_bytes: &[u8], dwords: u8) -> Vec<u32> {
     let mut words = Vec::with_capacity(usize::from(dwords));
     for i in 0..usize::from(dwords) {
